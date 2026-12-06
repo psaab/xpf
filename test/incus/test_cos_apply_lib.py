@@ -255,9 +255,21 @@ class ConsumerWiringTests(unittest.TestCase):
         ).read_text()
         self.assertIn("cos-apply-lib.sh", text)
         self.assertIn("incus_exec_shell", text)
+        self.assertIn("cos_port_is_exact", text)
+        self.assertIn("cos_port_to_class", text)
         # Its always-through-sg operator contract is preserved via the
         # force knob, not by restating the sg incus invocation.
         self.assertNotIn('sg incus-admin -c "incus', text)
+        # #19542: default port must resolve to an unshaped class in the
+        # canonical CoS fixture, never an exact-shaped port like 5201.
+        m = re.search(r'^IPERF_PORT="\$\{IPERF_PORT:-(\d+)\}"$', text, re.M)
+        self.assertIsNotNone(m, "userspace-perf-compare.sh must define IPERF_PORT default")
+        port = int(m.group(1))
+        self.assertIn(port, GRID, f"default port {port} not in canonical CoS fixture")
+        self.assertFalse(
+            GRID[port]["exact"],
+            f"default port {port} maps to exact-shaped class {GRID[port]['class']}",
+        )
 
     def test_python_consumers_import_the_spec_module(self):
         validator = self._text("cos_be_contention_validate.py")

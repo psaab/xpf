@@ -1,6 +1,6 @@
 # Userspace Perf Compare
 
-Use [userspace-perf-compare.sh](/home/ps/git/codex-xpf/scripts/userspace-perf-compare.sh) when you need a repeatable IPv4/IPv6 performance capture on the isolated userspace cluster without coupling the result to the pass/fail thresholds in `userspace-ha-validation.sh`.
+Use [userspace-perf-compare.sh](../scripts/userspace-perf-compare.sh) when you need a repeatable IPv4/IPv6 performance capture on the isolated userspace cluster without coupling the result to the pass/fail thresholds in `userspace-ha-validation.sh`.
 
 This is the authoritative workflow for current-tree measurements. During active
 performance work, do not cite the validation doc’s `22-23 Gbps` target as if it
@@ -13,30 +13,56 @@ This is the right tool when:
 - you need to confirm whether a run is truly sustained or only bursts in the first second
 
 Inputs:
-- env: [loss-userspace-cluster.env](/home/ps/git/codex-xpf/test/incus/loss-userspace-cluster.env)
-- isolated config: [ha-cluster-userspace.conf](/home/ps/git/codex-xpf/docs/ha-cluster-userspace.conf)
-- validator: [userspace-ha-validation.sh](/home/ps/git/codex-xpf/scripts/userspace-ha-validation.sh)
-- compare script: [userspace-perf-compare.sh](/home/ps/git/codex-xpf/scripts/userspace-perf-compare.sh)
+- env: [loss-userspace-cluster.env](../test/incus/loss-userspace-cluster.env)
+- isolated config: [ha-cluster-userspace.conf](ha-cluster-userspace.conf)
+- validator: [userspace-ha-validation.sh](../scripts/userspace-ha-validation.sh)
+- compare script: [userspace-perf-compare.sh](../scripts/userspace-perf-compare.sh)
+- CoS port schedule: [cos-iperf-config.set](../test/incus/cos-iperf-config.set)
 
 Run:
 
 ```bash
 ./scripts/userspace-perf-compare.sh
 ./scripts/userspace-perf-compare.sh --duration 12 --parallel 4
+./scripts/userspace-perf-compare.sh --port 5211 --duration 8 --parallel 12
 ```
 
-What it does:
-1. waits for CLI readiness on both isolated firewalls
-2. ensures `cluster-userspace-host` is still accepting IPv6 RAs
-3. detects the active userspace firewall instead of assuming `fw0`
-4. records basic IPv4 and IPv6 reachability from `cluster-userspace-host`
-5. runs one IPv4 `iperf3` capture to `$IPERF_TARGET4`
-6. runs one IPv6 `iperf3` capture to `2001:559:8585:80::200`
-7. records `perf` on the active firewall for each family
-8. computes interval-level sustain metrics from the `iperf3 -J` artifacts
-9. writes a compact markdown summary to `/tmp/userspace-perf-compare/summary.md`
+Port and CoS guard (`#19542`):
+- `IPERF_PORT` (or `--port`) defaults to `5211` (`iperf-uncapped` /
+  `scheduler-uncapped` on both `inet` and `inet6` in
+  `test/incus/cos-iperf-config.set`).
+- Never run bare `iperf3` on port `5201` for dataplane profiling: under the
+  standard CoS fixture on `reth0.80`, destination port `5201` classifies into
+  `iperf-100m` (`transmit-rate 100m exact`) and silently caps the capture to
+  ~96 Mb/s.
+- The script refuses canonical exact-shaped CoS ports (`5201..5210`,
+  `6201..6210`) during preflight unless you explicitly opt in with
+  `--allow-shaped-port` or `ALLOW_SHAPED_PORT=1`.
+- `summary.md` records the selected port, its canonical CoS class, and the live
+  `show class-of-service interface` state (`active` / `inactive` / `unknown`,
+  saved in `cos.txt`). Runs whose `iperf3` JSON reports an error or empty
+  intervals emit `error` / `no-intervals`, and runs whose peak stays below
+  `IPERF_MIN_PEAK_GBPS` (default `2.0` Gbps, where `iperf-json-metrics.py`
+  skips collapse detection) are reported as `below-collapse-floor (<2.0 Gbps)`
+  rather than `steady`.
 
-Artifacts written under `/tmp/userspace-perf-compare`:
+What it does:
+1. validates duration, parallel streams, port, and the exact-shaped CoS port guard
+2. waits for CLI readiness on both isolated firewalls
+3. ensures `cluster-userspace-host` is still accepting IPv6 RAs
+4. detects the active userspace firewall instead of assuming `fw0`
+5. captures live CoS interface state on the active firewall (`cos.txt`)
+6. records basic IPv4 and IPv6 reachability from `cluster-userspace-host`
+7. runs one IPv4 `iperf3` capture to `$V4_TARGET` on `-p $IPERF_PORT` (default `5211`)
+8. runs one IPv6 `iperf3` capture to `$V6_TARGET` on `-p $IPERF_PORT` (default `5211`)
+9. records `perf` on the active firewall for each family
+10. computes interval-level sustain metrics from the `iperf3 -J` artifacts
+11. writes a compact markdown summary to `$OUTPUT_DIR/summary.md` (default
+    `/var/worktrees/.cache/tmpdir/userspace-perf-compare/summary.md`)
+
+Artifacts written under `$OUTPUT_DIR` (default
+`/var/worktrees/.cache/tmpdir/userspace-perf-compare`):
+- `cos.txt`
 - `ipv4.json`
 - `ipv4.err`
 - `ipv4.perf.txt`

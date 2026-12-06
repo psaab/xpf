@@ -25,9 +25,9 @@ ok()   { PASS=$((PASS + 1)); echo "PASS ($PASS): $*"; }
 bad()  { echo "FAIL: $*" >&2; exit 1; }
 
 SELFTEST_HARNESS="${1:-}"
-if [[ $# -gt 1 ]]; then bad "usage: $0 [test-double-failover.sh|test-chained-crash.sh|test-active-active.sh]"; fi
+if [[ $# -gt 1 ]]; then bad "usage: $0 [test-double-failover.sh|test-chained-crash.sh|test-active-active.sh|userspace-perf-compare.sh]"; fi
 case "$SELFTEST_HARNESS" in
-	""|test-double-failover.sh|test-chained-crash.sh|test-active-active.sh) ;;
+	""|test-double-failover.sh|test-chained-crash.sh|test-active-active.sh|userspace-perf-compare.sh) ;;
 	*) bad "unknown harness self-test target: $SELFTEST_HARNESS" ;;
 esac
 
@@ -1630,6 +1630,41 @@ for smoke in "${SMOKES[@]}"; do
 	ok "$smoke: -p \${IPERF_PORT} default $port -> term $term -> $fc/$sched, unshaped"
 
 done
+
+# --- #19542: userspace-perf-compare.sh unshaped port & CoS guard -------------
+# Sibling of #9691: userspace-perf-compare.sh ran bare iperf3 (port 5201 ->
+# iperf-100m 100m exact on reth0.80), silently profiling the shaper. Pin its
+# default port against cos-iperf-config.set on BOTH inet and inet6, require
+# explicit -p ${IPERF_PORT} on every iperf3 invocation, and require the
+# cos_port_is_exact preflight guard.
+if [[ -z "$SELFTEST_HARNESS" || "$SELFTEST_HARNESS" == "userspace-perf-compare.sh" ]]; then
+	perf_compare="${SCRIPT_DIR}/../../scripts/userspace-perf-compare.sh"
+	[[ -f "$perf_compare" ]] || bad "userspace-perf-compare.sh not found at $perf_compare"
+	pc_port=$(sed -n 's/^IPERF_PORT="\${IPERF_PORT:-\([0-9]*\)}"/\1/p' "$perf_compare")
+	[ -n "$pc_port" ] || bad "could not read the IPERF_PORT default out of userspace-perf-compare.sh (#19542)"
+	pc_iperf_lines=$(grep -vE '^[[:space:]]*#' "$perf_compare" | grep -E '(^|[[:space:]"])iperf3[[:space:]]+-' || true)
+	[ -n "$pc_iperf_lines" ] || bad "userspace-perf-compare.sh has no iperf3 invocation lines to check"
+	if printf '%s\n' "$pc_iperf_lines" | grep -qFv -- '-p ${IPERF_PORT}'; then
+		bad "userspace-perf-compare.sh has an iperf3 invocation without -p \${IPERF_PORT} (#19542)"
+	fi
+	if [[ "$(printf '%s\n' "$pc_iperf_lines" | wc -l)" -lt 2 ]]; then
+		bad "userspace-perf-compare.sh must pass -p \${IPERF_PORT} on both IPv4 and IPv6 iperf3 calls (#19542)"
+	fi
+	awk '!/^[[:space:]]*#/ && index($0, "cos_port_is_exact") { found = 1; exit } END { exit !found }' "$perf_compare" \
+		|| bad "userspace-perf-compare.sh does not guard exact-shaped CoS ports with cos_port_is_exact (#19542)"
+	for pc_fam in inet inet6; do
+		pc_term=$(sed -n "s/^set firewall family ${pc_fam} filter bandwidth-output term \([0-9]*\) from destination-port ${pc_port}$/\1/p" "$COS_SET" | head -1)
+		[ -n "$pc_term" ] || bad "userspace-perf-compare.sh: port $pc_port matches no ${pc_fam} destination-port term in cos-iperf-config.set (#19542)"
+		pc_fc=$(sed -n "s/^set firewall family ${pc_fam} filter bandwidth-output term ${pc_term} then forwarding-class \(.*\)$/\1/p" "$COS_SET" | head -1)
+		[ -n "$pc_fc" ] || bad "userspace-perf-compare.sh: ${pc_fam} term $pc_term has no forwarding-class (#19542)"
+		pc_sched=$(sed -n "s/^set class-of-service scheduler-maps [^ ]* forwarding-class ${pc_fc} scheduler \(.*\)$/\1/p" "$COS_SET" | head -1)
+		[ -n "$pc_sched" ] || bad "userspace-perf-compare.sh: forwarding-class $pc_fc has no scheduler (#19542)"
+		if grep -q "^set class-of-service schedulers ${pc_sched} transmit-rate" "$COS_SET"; then
+			bad "userspace-perf-compare.sh: port $pc_port (${pc_fam}) lands in $pc_fc/$pc_sched which HAS a transmit-rate (#19542)"
+		fi
+	done
+	ok "userspace-perf-compare.sh: -p \${IPERF_PORT} default $pc_port -> unshaped on inet+inet6 with cos_port_is_exact guard (#19542)"
+fi
 
 
 # --- #18617: planned moves are SCORED, not excused (seat Y) -----------------
