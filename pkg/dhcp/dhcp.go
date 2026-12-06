@@ -619,6 +619,10 @@ type Manager struct {
 	doV4ExchangeForTest func(ctx context.Context, ifaceName string, mode dhcpExchangeMode, prev *Lease) (*Lease, error)
 	doV6ExchangeForTest func(ctx context.Context, ifaceName string, mode dhcpExchangeMode, prev *Lease, prevPDs []DelegatedPrefix) (*dhcpv6Result, error)
 	afterForTest        func(d time.Duration) <-chan time.Time
+	// nowForTest overrides wall-clock reads in renewal scheduling so unit
+	// tests can pin elapsed-age and clock-skew calculations deterministically
+	// (#19283). nil in production.
+	nowForTest func() time.Time
 	// removeAddressForTest observes address removal without a live netlink
 	// handle. nil in production.
 	removeAddressForTest func(ifaceName string, lease *Lease)

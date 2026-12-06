@@ -231,6 +231,18 @@ func (m *Manager) runDHCPv4(ctx context.Context, ifaceName string) {
 	}
 }
 
+// cleanupV4OnCancel tears down inline ctx.Done() state for a DHCPv4 client,
+// mirroring cleanupV6OnCancel (#19282, #19283).
+func (m *Manager) cleanupV4OnCancel(key clientKey, ifaceName string, committed *Lease) {
+	if committed != nil && committed.Address.IsValid() {
+		m.removeAddress(ifaceName, committed)
+	}
+	m.mu.Lock()
+	delete(m.leases, key)
+	m.mu.Unlock()
+	m.deletePersistedLease(key)
+}
+
 // runV4RenewalCycle runs the T1/T2 renewal cycle for a committed v4
 // lease until it breaks to re-acquire or the client is cancelled.
 // Returns false when the client goroutine must return (cancellation
@@ -257,41 +269,194 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 			select {
 			case <-m.after(reacquireBackstop):
 			case <-ctx.Done():
-				if (*committed) != nil && (*committed).Address.IsValid() {
-					m.removeAddress(ifaceName, (*committed))
-				}
-				m.mu.Lock()
-				delete(m.leases, key)
-				m.mu.Unlock()
-				m.deletePersistedLease(key)
+				m.cleanupV4OnCancel(key, ifaceName, (*committed))
 				return false
 			}
 			break
 		}
 
-		deadline := (*committed).Obtained.Add((*committed).LeaseTime)
-		if !time.Now().Before(deadline) {
+		// #19283: check parent cancellation before expiry so a cancelled
+		// client always tears down via cleanupV4OnCancel and returns false
+		// rather than abandoning as expired and re-entering DISCOVER.
+		if ctx.Err() != nil {
+			m.cleanupV4OnCancel(key, ifaceName, (*committed))
+			return false
+		}
+
+		// #19283: anchor T1, T2, and lease expiry to the lease's original
+		// Obtained timestamp via now-relative remaining durations (preserving
+		// Go's monotonic clock on persisted time.Unix leases and clamping
+		// backward clock jumps to elapsed=0) so a re-adopted lease resumes at
+		// its remaining T1/T2 wait rather than sleeping a full relative T1
+		// from process start past lease expiry.
+		now := m.now()
+		t1At, t2At, deadline := anchoredRenewalDeadlines((*committed).Obtained, now, t1, t2Remaining, (*committed).LeaseTime)
+		if !now.Before(deadline) {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*leaseExpiryPending) = false
 			break
 		}
-		leaseCtx, cancelLease := context.WithDeadline(ctx, deadline)
+		leaseCtx, cancelLease := context.WithTimeout(ctx, deadline.Sub(now))
+		if ctx.Err() != nil {
+			cancelLease()
+			m.cleanupV4OnCancel(key, ifaceName, (*committed))
+			return false
+		}
+		if leaseCtx.Err() != nil {
+			m.abandonLeaseAfterExpiry(key, (*committed))
+			(*committed) = nil
+			(*leaseExpiryPending) = false
+			cancelLease()
+			return true
+		}
 
-		// Wait for T1 (50% of lease time) for renewal.
+		if now.Before(t2At) {
+			// Wait for T1 (anchored to Obtained) for renewal. When T1 has
+			// already elapsed (t1At <= now < t2At), t1Wait is 0 and RENEW
+			// starts immediately (#19283).
+			t1Wait := remainingTimerCapped(t1At, now, t1)
+			select {
+			case <-m.after(t1Wait):
+				slog.Info("DHCPv4: T1 expired, renewing", "interface", ifaceName)
+			case <-leaseCtx.Done():
+				if ctx.Err() != nil {
+					cancelLease()
+					m.cleanupV4OnCancel(key, ifaceName, (*committed))
+					return false
+				}
+				m.abandonLeaseAfterExpiry(key, (*committed))
+				(*committed) = nil
+				(*leaseExpiryPending) = false
+				cancelLease()
+				return true
+			}
+			if ctx.Err() != nil {
+				cancelLease()
+				m.cleanupV4OnCancel(key, ifaceName, (*committed))
+				return false
+			}
+			if leaseCtx.Err() != nil {
+				m.abandonLeaseAfterExpiry(key, (*committed))
+				(*committed) = nil
+				(*leaseExpiryPending) = false
+				cancelLease()
+				return true
+			}
+
+			renewNow := m.now()
+			if renewNow.Before(t2At) {
+				// T1 renewal attempt — unicast RENEW to the granting server,
+				// NOT a fresh DISCOVER (#2994) — unless `force-discover` is
+				// set (#15692), in which case a full DORA replaces it. Bound
+				// by remainingTimerCapped(t2At, renewNow, t2Remaining) so an
+				// unreachable granting server yields to T2 REBIND instead of
+				// consuming the lease up to expiry, and a backward wall-clock
+				// step cannot inflate the RENEW budget (#19283).
+				t1Mode := exchangeRenew
+				if forceDiscover {
+					t1Mode = exchangeAcquire
+				}
+				renewBudget := remainingTimerCapped(t2At, renewNow, t2Remaining)
+				renewCtx, cancelRenew := context.WithTimeout(leaseCtx, renewBudget)
+				renewed, rerr := m.v4Exchange(renewCtx, ifaceName, t1Mode, (*committed))
+				cancelRenew()
+				if rerr == nil {
+					if ctx.Err() != nil {
+						cancelLease()
+						m.cleanupV4OnCancel(key, ifaceName, (*committed))
+						return false
+					}
+					if leaseCtx.Err() != nil {
+						m.abandonLeaseAfterExpiry(key, (*committed))
+						(*committed) = nil
+						(*leaseExpiryPending) = false
+						cancelLease()
+						break
+					}
+					if cerr := m.commitLease(key, renewed, (*committed), nil, nil, false); cerr != nil {
+						slog.Warn("DHCPv4: failed to apply renewed lease, re-acquiring",
+							"interface", ifaceName, "err", cerr)
+						(*leaseExpiryAt) = deadline
+						(*leaseExpiryPending) = true
+						cancelLease()
+						break
+					}
+					(*committed) = renewed
+					(*leaseExpiryPending) = false
+					cancelLease()
+					slog.Info("DHCPv4: lease renewed",
+						"interface", ifaceName, "address", renewed.Address,
+						"lease_time", renewed.LeaseTime)
+					continue
+				}
+				if ctx.Err() != nil {
+					cancelLease()
+					m.cleanupV4OnCancel(key, ifaceName, (*committed))
+					return false
+				}
+				if leaseCtx.Err() != nil {
+					m.abandonLeaseAfterExpiry(key, (*committed))
+					(*committed) = nil
+					(*leaseExpiryPending) = false
+					cancelLease()
+					break
+				}
+				// A DHCPNAK accepted by v4RenewMatcher is an explicit lease
+				// revocation: the address is no longer valid (reassigned /
+				// moved subnet). Per RFC 2131 §4.4.5 abandon it immediately and
+				// return to INIT (fresh DISCOVER) — do NOT keep using it until
+				// T2 (#3956). In RENEWING only the granting server's NAK
+				// matches; in REBINDING any server's NAK matches (#14600). A
+				// genuine renew TIMEOUT still falls through to the T2 rebind.
+				// Under force-discover the T1 exchange is a DORA, whose NAK
+				// handling lives inside the acquire exchange (nclient4's
+				// Request rejects it / re-discovers) and never surfaces as
+				// errDHCPNAK; the `!forceDiscover` guard keeps that contract
+				// explicit rather than relying on it implicitly.
+				if !forceDiscover && errors.Is(rerr, errDHCPNAK) {
+					slog.Warn("DHCPv4: RENEWING NAK — lease revoked, deconfiguring and restarting DISCOVER",
+						"interface", ifaceName)
+					m.abandonLeaseAfterNAK(key, (*committed))
+					(*committed) = nil
+					(*leaseExpiryPending) = false
+					cancelLease()
+					break
+				}
+				slog.Warn("DHCPv4: T1 renewal failed, waiting for T2",
+					"interface", ifaceName, "err", rerr)
+			} else {
+				slog.Info("DHCPv4: T2 reached during T1 wait, proceeding to rebind",
+					"interface", ifaceName)
+			}
+		} else {
+			slog.Info("DHCPv4: T2 already elapsed, skipping T1 renew for immediate rebind",
+				"interface", ifaceName)
+		}
+
+		if ctx.Err() != nil {
+			cancelLease()
+			m.cleanupV4OnCancel(key, ifaceName, (*committed))
+			return false
+		}
+		if leaseCtx.Err() != nil {
+			m.abandonLeaseAfterExpiry(key, (*committed))
+			(*committed) = nil
+			(*leaseExpiryPending) = false
+			cancelLease()
+			return true
+		}
+
+		// Wait for T2 (anchored to Obtained) before entering REBINDING. When
+		// T2 has already elapsed (re-adopted past T2 or T1 ran until T2),
+		// t2Wait is 0 and REBIND runs immediately (#19283).
+		t2Wait := remainingTimerCapped(t2At, m.now(), t2Remaining)
 		select {
-		case <-m.after(t1):
-			slog.Info("DHCPv4: T1 expired, renewing", "interface", ifaceName)
+		case <-m.after(t2Wait):
 		case <-leaseCtx.Done():
 			if ctx.Err() != nil {
 				cancelLease()
-				if (*committed) != nil && (*committed).Address.IsValid() {
-					m.removeAddress(ifaceName, (*committed))
-				}
-				m.mu.Lock()
-				delete(m.leases, key)
-				m.mu.Unlock()
-				m.deletePersistedLease(key)
+				m.cleanupV4OnCancel(key, ifaceName, (*committed))
 				return false
 			}
 			m.abandonLeaseAfterExpiry(key, (*committed))
@@ -300,80 +465,12 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 			cancelLease()
 			return true
 		}
-
-		// T1 renewal attempt — unicast RENEW to the granting server,
-		// NOT a fresh DISCOVER (#2994) — unless `force-discover` is
-		// set (#15692), in which case a full DORA replaces it. The
-		// held lease stays installed either way until the exchange
-		// replaces it or the lease deadline below is reached.
-		t1Mode := exchangeRenew
-		if forceDiscover {
-			t1Mode = exchangeAcquire
-		}
-		renewed, rerr := m.v4Exchange(leaseCtx, ifaceName, t1Mode, (*committed))
-		if rerr == nil {
-			if cerr := m.commitLease(key, renewed, (*committed), nil, nil, false); cerr != nil {
-				slog.Warn("DHCPv4: failed to apply renewed lease, re-acquiring",
-					"interface", ifaceName, "err", cerr)
-				(*leaseExpiryAt) = deadline
-				(*leaseExpiryPending) = true
-				cancelLease()
-				break
-			}
-			(*committed) = renewed
-			(*leaseExpiryPending) = false
+		if ctx.Err() != nil {
 			cancelLease()
-			slog.Info("DHCPv4: lease renewed",
-				"interface", ifaceName, "address", renewed.Address,
-				"lease_time", renewed.LeaseTime)
-			continue
+			m.cleanupV4OnCancel(key, ifaceName, (*committed))
+			return false
 		}
-		if ctx.Err() == nil && leaseCtx.Err() != nil {
-			m.abandonLeaseAfterExpiry(key, (*committed))
-			(*committed) = nil
-			(*leaseExpiryPending) = false
-			cancelLease()
-			break
-		}
-		// A DHCPNAK accepted by v4RenewMatcher is an explicit lease
-		// revocation: the address is no longer valid (reassigned /
-		// moved subnet). Per RFC 2131 §4.4.5 abandon it immediately and
-		// return to INIT (fresh DISCOVER) — do NOT keep using it until
-		// T2 (#3956). In RENEWING only the granting server's NAK
-		// matches; in REBINDING any server's NAK matches (#14600). A
-		// genuine renew TIMEOUT still falls through to the T2 rebind.
-		// Under force-discover the T1 exchange is a DORA, whose NAK
-		// handling lives inside the acquire exchange (nclient4's
-		// Request rejects it / re-discovers) and never surfaces as
-		// errDHCPNAK; the `!forceDiscover` guard keeps that contract
-		// explicit rather than relying on it implicitly.
-		if !forceDiscover && errors.Is(rerr, errDHCPNAK) {
-			slog.Warn("DHCPv4: RENEWING NAK — lease revoked, deconfiguring and restarting DISCOVER",
-				"interface", ifaceName)
-			m.abandonLeaseAfterNAK(key, (*committed))
-			(*committed) = nil
-			(*leaseExpiryPending) = false
-			cancelLease()
-			break
-		}
-		slog.Warn("DHCPv4: T1 renewal failed, waiting for T2",
-			"interface", ifaceName, "err", rerr)
-
-		// Wait for T2 (87.5% of lease) — remaining time after T1.
-		select {
-		case <-m.after(t2Remaining):
-		case <-leaseCtx.Done():
-			if ctx.Err() != nil {
-				cancelLease()
-				if (*committed) != nil && (*committed).Address.IsValid() {
-					m.removeAddress(ifaceName, (*committed))
-				}
-				m.mu.Lock()
-				delete(m.leases, key)
-				m.mu.Unlock()
-				m.deletePersistedLease(key)
-				return false
-			}
+		if leaseCtx.Err() != nil {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*leaseExpiryPending) = false
@@ -388,8 +485,20 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 		if forceDiscover {
 			t2Mode = exchangeAcquire
 		}
-		renewed, rerr = m.v4Exchange(leaseCtx, ifaceName, t2Mode, (*committed))
+		renewed, rerr := m.v4Exchange(leaseCtx, ifaceName, t2Mode, (*committed))
 		if rerr == nil {
+			if ctx.Err() != nil {
+				cancelLease()
+				m.cleanupV4OnCancel(key, ifaceName, (*committed))
+				return false
+			}
+			if leaseCtx.Err() != nil {
+				m.abandonLeaseAfterExpiry(key, (*committed))
+				(*committed) = nil
+				(*leaseExpiryPending) = false
+				cancelLease()
+				break
+			}
 			if cerr := m.commitLease(key, renewed, (*committed), nil, nil, false); cerr != nil {
 				slog.Warn("DHCPv4: failed to apply rebound lease, re-acquiring",
 					"interface", ifaceName, "err", cerr)
@@ -406,7 +515,12 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 				"lease_time", renewed.LeaseTime)
 			continue
 		}
-		if ctx.Err() == nil && leaseCtx.Err() != nil {
+		if ctx.Err() != nil {
+			cancelLease()
+			m.cleanupV4OnCancel(key, ifaceName, (*committed))
+			return false
+		}
+		if leaseCtx.Err() != nil {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*leaseExpiryPending) = false

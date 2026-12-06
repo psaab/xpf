@@ -526,7 +526,7 @@ func TestRunV4RenewalCycleLeaseExpiryDuringT1AndT2Wait19282(t *testing.T) {
 				Interface: "wan0",
 				Family:    AFInet,
 				Address:   netip.MustParsePrefix("192.0.2.10/24"),
-				LeaseTime: 10 * time.Second,
+				LeaseTime: leaseExpiryMargin19282,
 				Obtained:  time.Now(),
 			}
 			if err := m.commitLease(key, lease, nil, nil, nil, false); err != nil {
@@ -534,7 +534,10 @@ func TestRunV4RenewalCycleLeaseExpiryDuringT1AndT2Wait19282(t *testing.T) {
 			}
 			disarmRecompile(m)
 
-			lease.Obtained = time.Now().Add(-10*time.Second + leaseExpiryMargin19282)
+			// Stamp Obtained immediately before launching so the lease starts
+			// before T1 and T2 (0% elapsed) while still expiring in
+			// leaseExpiryMargin19282 (#19282, #19283).
+			lease.Obtained = time.Now()
 
 			committed := lease
 			var leaseExpiryAt time.Time
@@ -682,5 +685,6 @@ func TestRenewalNilSafety19282(t *testing.T) {
 		t.Fatalf("refreshIPv6RouterState(nil) = (%v, %v), want (nil, false)", got, ok)
 	}
 	m.removeAddress("wan0", nil)
+	m.cleanupV4OnCancel(v4Key, "wan0", nil)
 	m.cleanupV6OnCancel(v6Key, "wan0", nil)
 }

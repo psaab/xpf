@@ -141,6 +141,17 @@ the debounced `onAddressChange` callback when content changed.
   address-less leases); only the schedule reads the extra bindings.
   The no-server-timer case is tested through `renewalSchedule(leaseTime, nil, 0, 0)`.
   Pinned by `server_t1t2_16553_test.go` and `commit_test.go`.
+- **DHCPv4 absolute T1/T2 anchoring (#19283)**: `runV4RenewalCycle` anchors
+  T1, T2, and lease expiry to the committed lease's `Obtained` timestamp
+  (`anchoredRenewalDeadlines` / `remainingTimerCapped`), matching RFC 2131
+  §4.4.5 across persisted-lease re-adoption (#16566): pre-T1 waits only the
+  remaining `t1At - now`; T1..T2 enters `RENEWING` immediately (wait `0`,
+  exchange bounded by `t2At` so an unreachable granting server yields to
+  REBIND at T2); past-T2 skips `RENEWING` and enters `REBINDING` immediately
+  (wait `0`, bounded by `Obtained+LeaseTime`); and already-expired leases
+  abandon and fall back to `DISCOVER`. A backward wall-clock jump
+  (`Obtained > now`) clamps elapsed age to zero and caps waits at
+  `t1`/`t2Remaining`. Pinned by `dhcpv4_readopt_schedule_19283_test.go`.
 - **DHCPv6 acquisition validation (#10858)**: acquisition and stateless replies
   must match the client DUID and successful message status; IA_NA / IA_PD
   contents are accepted only for the requested IAID and successful IA status.

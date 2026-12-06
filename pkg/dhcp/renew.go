@@ -372,6 +372,15 @@ func (m *Manager) after(d time.Duration) <-chan time.Time {
 	return time.After(d)
 }
 
+// now returns the current wall-clock time, routed through nowForTest when
+// set (#19283).
+func (m *Manager) now() time.Time {
+	if m != nil && m.nowForTest != nil {
+		return m.nowForTest()
+	}
+	return time.Now()
+}
+
 func (m *Manager) afterRA(d time.Duration) <-chan time.Time {
 	if m.raAfterForTest != nil {
 		return m.raAfterForTest(d)

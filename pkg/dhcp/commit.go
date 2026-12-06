@@ -127,6 +127,45 @@ func remainingTimer(deadline, now time.Time) time.Duration {
 	return 0
 }
 
+// anchoredRenewalDeadlines computes the absolute T1, T2, and lease-expiry
+// deadlines for a committed lease at observation time now (#19283).
+//
+// All three deadlines are derived by adding remaining durations to now rather
+// than to obtained so that re-adopted leases (whose Obtained comes from
+// time.Unix and carries no monotonic reading) still inherit now's monotonic
+// clock and remain immune to mid-cycle NTP wall-clock steps. When obtained is
+// zero or lies in the future (backward wall-clock step), elapsed age is
+// clamped to zero so waits and expiry never grow past the lease's own
+// T1/T2/LeaseTime durations.
+func anchoredRenewalDeadlines(obtained, now time.Time, t1, t2Remaining, leaseTime time.Duration) (t1At, t2At, expiryAt time.Time) {
+	var elapsed time.Duration
+	if !obtained.IsZero() && now.After(obtained) {
+		elapsed = now.Sub(obtained)
+	}
+	if elapsed >= leaseTime {
+		// Already expired: return now (carrying its monotonic reading) so
+		// !now.Before(expiryAt) and !now.Before(t2At) hold without risking
+		// int64 duration underflow on extreme forward clock skew.
+		return now, now, now
+	}
+	t1At = now.Add(t1 - elapsed)
+	t2At = t1At.Add(t2Remaining)
+	expiryAt = now.Add(leaseTime - elapsed)
+	return t1At, t2At, expiryAt
+}
+
+// remainingTimerCapped returns how long remains until deadline as observed at
+// now, clamped to [0, maxWait]. Clamping the upper bound protects renewal
+// waits against a backward wall-clock jump between schedule anchor and wait
+// (and keeps a T2 wait bounded by t2Remaining when T1 fires early) (#19283).
+func remainingTimerCapped(deadline, now time.Time, maxWait time.Duration) time.Duration {
+	d := remainingTimer(deadline, now)
+	if maxWait > 0 && d > maxWait {
+		return maxWait
+	}
+	return d
+}
+
 // reacquireBackstop paces DHCP re-acquisition after a server grants a
 // lease with a non-positive lifetime (see renewalSchedule). Such a lease is
 // unusable, so the run loop abandons the renewal cycle and re-acquires
