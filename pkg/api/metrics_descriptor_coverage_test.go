@@ -466,6 +466,20 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 				{RemoteAddr: "10.0.0.9:514", Protocol: "udp", Writes: 2},
 			}
 		},
+		// #19508: wire a non-nil local audit-log stats source so all four
+		// xpf_audit_log_* families emit and the canary covers their descriptors.
+		auditLogStatsFn: func() []logging.AuditLogStat {
+			return []logging.AuditLogStat{
+				{
+					Sink:            logging.AuditLogSinkSecurityLog,
+					Path:            "/var/log/xpf/security.log",
+					DroppedWrites:   3,
+					QueueDrops:      1,
+					FailedRotations: 1,
+					RecoveredWrites: 1,
+				},
+			}
+		},
 		// #13242: emit both route-listener counters so the pedantic registry
 		// checks their descriptors against Describe().
 		routeListenerMarksFn:       func() uint64 { return 7 },
@@ -751,6 +765,11 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		// so the canary is what keeps the reader from being deleted back to
 		// nothing without a test going red.
 		"xpf_syslog_messages_dropped_total",
+		// #19508: event-mode security-log and flow-trace loss/recovery counters.
+		"xpf_audit_log_writes_dropped_total",
+		"xpf_audit_log_queue_drops_total",
+		"xpf_audit_log_rotations_failed_total",
+		"xpf_audit_log_writes_recovered_total",
 		"xpf_feed_shrink_refusals_total",             // active feed manager counter
 		"xpf_feed_shrink_refused",                    // active feed refusal alarm
 		"xpf_event_stream_subscriber_refusals_total", // shared REST SSE + gRPC admission refusals

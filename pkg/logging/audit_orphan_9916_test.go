@@ -16,7 +16,7 @@ import (
 // seam (mirroring #5062) and asserts it is acknowledged (written or ack-closed),
 // not orphaned.
 func TestAsyncWriterNoOrphan9916(t *testing.T) {
-	a := newAsyncAuditWriter(func(auditItem) {})
+	a := newAsyncAuditWriter(func(auditItem) {}, nil)
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -78,7 +78,7 @@ func TestAsyncWriterNoOrphan9916(t *testing.T) {
 // completes during the pause and the resumed send orphans into the dead channel.
 func TestAsyncWriterEnqueueSerializedAgainstStop9916(t *testing.T) {
 	var handled atomic.Int64
-	a := newAsyncAuditWriter(func(auditItem) { handled.Add(1) })
+	a := newAsyncAuditWriter(func(auditItem) { handled.Add(1) }, nil)
 
 	entered := make(chan struct{})
 	release := make(chan struct{})

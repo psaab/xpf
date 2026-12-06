@@ -573,6 +573,11 @@ type Config struct {
 	// exist — while a `show` still renders the collector as configured.
 	// Optional; if nil, the family is omitted.
 	SyslogDropsFn func() []logging.SyslogDropStat
+	// AuditLogStatsFn surfaces cumulative local audit-log loss, rotation,
+	// queue-drop, and recovery counters (event-mode security log and flow
+	// traceoptions) for the xpf_audit_log_* families (#19508). Optional; if
+	// nil, those families are omitted.
+	AuditLogStatsFn func() []logging.AuditLogStat
 	// SNMPServeBudgetStatsFn returns SNMP request shedding, source-bucket
 	// eviction, and tracked-source counts for the xpf_snmp_* telemetry.
 	// Optional; nil omits these metrics when SNMP is not wired.
@@ -869,6 +874,7 @@ type Server struct {
 	rpmPinFailedFn                       func() float64
 	feedsFn                              func() map[string]feeds.FeedInfo
 	syslogDropsFn                        func() []logging.SyslogDropStat
+	auditLogStatsFn                      func() []logging.AuditLogStat
 	snmpServeBudgetStatsFn               func() (shed, evictions, trackedSources uint64)
 	fabricConnStatsFn                    func() (uint64, int64)
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
@@ -1011,6 +1017,7 @@ func NewServer(cfg Config) *Server {
 		rpmPinFailedFn:                       cfg.RPMPinFailedFn,
 		feedsFn:                              cfg.FeedsFn,
 		syslogDropsFn:                        cfg.SyslogDropsFn,
+		auditLogStatsFn:                      cfg.AuditLogStatsFn,
 		snmpServeBudgetStatsFn:               cfg.SNMPServeBudgetStatsFn,
 		fabricConnStatsFn:                    cfg.FabricConnStatsFn,
 		ddnsStatsFn:                          cfg.DDNSStatsFn,

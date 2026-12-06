@@ -1086,9 +1086,12 @@ type Daemon struct {
 	traceWriterPtr atomic.Pointer[logging.TraceWriter]
 	traceCBOnce    sync.Once
 	traceReconMu   sync.Mutex
-	eventBuf       *logging.EventBuffer
-	eventReader    *logging.EventReader
-	eventEngine    *eventengine.Engine
+	// #19508: cumulative loss/rotation/recovery counter tracker for replaced
+	// and disabled flow-trace writers (mirrors EventReader.localRetired).
+	traceStats  logging.TraceWriterStatsTracker
+	eventBuf    *logging.EventBuffer
+	eventReader *logging.EventReader
+	eventEngine *eventengine.Engine
 	// #4964: the session-aggregation reporter is published through an atomic
 	// pointer read lock-free by a SINGLE stable EventReader callback that
 	// aggCBOnce registers exactly once. Each report-enabled commit SWAPS the

@@ -1003,13 +1003,17 @@ func (d *Daemon) reconcileFlowTrace(cfg *config.Config, er *logging.EventReader)
 		})
 	}
 
-	// Swap the live writer (possibly nil) and close the one it replaced. The
-	// callback reads the pointer lock-free; traceReconMu only serializes
-	// concurrent reconciles so exactly one writer is closed per swap.
+	// Swap the live writer (possibly nil), fold retired counters atomically
+	// with the pointer swap (#19508), and close the one it replaced. The
+	// callback reads the pointer lock-free; traceReconMu serializes concurrent
+	// reconciles so exactly one writer is closed per swap, while traceStats's
+	// internal leaf lock linearizes Swap against /metrics scrapes without
+	// holding that lock across old.Close().
 	d.traceReconMu.Lock()
-	old := d.traceWriterPtr.Swap(tw)
-	if old != nil {
+	old := d.traceStats.Swap(&d.traceWriterPtr, tw)
+	if old != nil && old != tw {
 		old.Close()
+		d.traceStats.FoldPending()
 	}
 	d.traceReconMu.Unlock()
 

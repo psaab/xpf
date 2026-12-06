@@ -66,6 +66,13 @@ func (c *CLI) reloadSyslog(cfg *config.Config) {
 		return
 	}
 	c.eventReader.SetZoneNames(syslogZoneNameMap(cfg))
+	if c.commitFn != nil || c.commitConfirmedFn != nil || c.applyConfigFn != nil {
+		// Daemon-owned (#15231 A47-05, #19508): applySyslogConfig already ran
+		// under the daemon's apply serialization and owns both the event-mode
+		// local writers and the deferred remote syslog clients. Do not rebuild
+		// or wipe either set outside applySem from the CLI wrapper.
+		return
+	}
 
 	if cfg.Security.Log.Mode == "event" {
 		c.eventReader.ReplaceSyslogClients(nil) // close + clear any remote clients
@@ -81,12 +88,8 @@ func (c *CLI) reloadSyslog(cfg *config.Config) {
 		return
 	}
 
-	// Stream mode: clear local writers (daemon parity).
+	// Stream mode (standalone CLI): clear local writers and rebuild clients.
 	c.eventReader.ReplaceLocalWriters(nil)
-	if c.commitFn != nil || c.applyConfigFn != nil {
-		// Daemon-owned: preserve the deferred set installed by applySyslogConfig.
-		return
-	}
 	c.eventReader.ReplaceSyslogClients(buildSyslogClients(cfg))
 }
 

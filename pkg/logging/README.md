@@ -739,6 +739,30 @@ sharing a destination with those retired totals into a single sorted row
 (`#19538`), so two streams targeting the same collector never emit
 duplicate Prometheus series or drop retired history across rebuilds.
 
+**#19508 — the local event-mode and flow-trace sibling surfaces.**
+`LocalLogWriter` (`security log mode event`) and `TraceWriter` (`security
+flow traceoptions`) had the same defect shape: `DroppedWrites()`,
+`FailedRotations()`, `RecoveredWrites()`, and `asyncAuditWriter.Dropped()`
+had zero production readers and were discarded with the writer on every
+commit (`applySyslogConfig`, `reconcileFlowTrace`, `pkg/cli` `reloadSyslog`).
+Both writers now expose `Path()`, `QueueDrops()`, and `CountsFinal()`;
+`asyncAuditWriter.enqueue` updates the owner's `droppedWrites` before
+`a.dropped` under `a.mu` (before `warnRateLimited`) so `QueueDrops <=
+DroppedWrites` holds across concurrent snapshots and `Close()`.
+`EventReader.LocalLogStats()` and `TraceWriterStatsTracker` (owned by
+`Daemon`, wired via `Daemon.auditLogStats` -> `api.Config.AuditLogStatsFn`)
+take a single pre-retire snapshot and use a two-pass finalization grace to
+fold post-`Close` drain deltas and in-flight drops per `(sink, path)`
+(`sink="security_log"` and `sink="flow_trace"`) before evicting finalized
+writer pointers from `foldedByWriter` so retired async queues are reclaimed
+by GC. `pkg/api` exports `xpf_audit_log_writes_dropped_total`,
+`xpf_audit_log_queue_drops_total`, `xpf_audit_log_rotations_failed_total`,
+and `xpf_audit_log_writes_recovered_total` before the dataplane gate with
+defensive per-`(sink, path)` aggregation. On the daemon-wired path
+(`commitFn`, `commitConfirmedFn`, or `applyConfigFn`), `pkg/cli`
+`reloadSyslog` refreshes only the zone map so it cannot churn or wipe
+daemon-owned local writers or syslog clients outside `applySem`.
+
 The log LEVEL was deliberately not changed. `ringbuf.go`'s
 `slog.Debug("syslog send failed", ...)` sits in the per-event fan-out
 loop, where CLAUDE.md mandates `slog.Debug`; raising it would reintroduce

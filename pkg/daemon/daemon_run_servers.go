@@ -996,6 +996,10 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// where an operator looks after an incident; a dead collector means
 		// that record does not exist while `show` still renders it present.
 		SyslogDropsFn: d.syslogDropStats,
+		// #19508: surface cumulative event-mode security-log and flow-trace
+		// loss, rotation-failure, async queue-drop, and recovery counters
+		// (local-file sibling of SyslogDropsFn).
+		AuditLogStatsFn: d.auditLogStats,
 		// #3042: live feed-prefix overlay so the REST match-policies
 		// simulator resolves feed-backed address-names to their live
 		// CIDRs, matching what the AF_XDP helper enforces.

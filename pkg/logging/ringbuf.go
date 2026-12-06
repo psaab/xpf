@@ -262,9 +262,14 @@ type EventReader struct {
 	syslogRetired syslogDropAccumulator
 	// syslogRetiredPending: Close-discard remainders folded once at
 	// stats time (#17855). Guarded by syslogMu.
-	syslogRetiredPending     retiredPending
-	localMu                  sync.RWMutex
-	localWriters             []*LocalLogWriter
+	syslogRetiredPending retiredPending
+	localMu              sync.RWMutex
+	localWriters         []*LocalLogWriter
+	// localRetired and localRetiredPending fold counters of replaced event-mode
+	// local log writers per path so exported counters survive commits (#19508).
+	// Guarded by localMu.
+	localRetired             auditLogAccumulator
+	localRetiredPending      auditLogRetiredPending
 	callbackMu               sync.RWMutex
 	callbacks                []EventCallback
 	zoneNamesMu              sync.RWMutex
@@ -527,21 +532,69 @@ func (er *EventReader) LocalWriterCount() int {
 	return len(er.localWriters)
 }
 
+// swapLocalWritersLocked replaces er.localWriters while deduplicating incoming
+// pointers, forgetting any reinstalled writers, and retiring each distinct
+// removed writer from a single counter snapshot into the cumulative local
+// audit-log accumulator (#19508). Caller must hold er.localMu (write lock).
+// Returns only the distinct writers that left the set.
+func (er *EventReader) swapLocalWritersLocked(writers []*LocalLogWriter) []*LocalLogWriter {
+	old := er.localWriters
+	var dedup []*LocalLogWriter
+	var next map[*LocalLogWriter]bool
+	if len(writers) > 0 {
+		dedup = make([]*LocalLogWriter, 0, len(writers))
+		next = make(map[*LocalLogWriter]bool, len(writers))
+		for _, w := range writers {
+			if w == nil || next[w] {
+				continue
+			}
+			next[w] = true
+			dedup = append(dedup, w)
+			er.localRetired.forgetWriter(w)
+			er.localRetiredPending.recordForget(w)
+		}
+	}
+	er.localWriters = dedup
+	var removed []*LocalLogWriter
+	if len(old) > 0 {
+		seen := make(map[*LocalLogWriter]bool, len(old))
+		for _, w := range old {
+			if w == nil || next[w] || seen[w] {
+				continue
+			}
+			seen[w] = true
+			st := auditLogStatFromWriter(AuditLogSinkSecurityLog, w)
+			er.localRetired.retireSnapshot(w, st)
+			er.localRetiredPending.recordSnapshot(w, st)
+			removed = append(removed, w)
+		}
+	}
+	return removed
+}
+
 // SetLocalWriters replaces the set of local log writers (goroutine-safe).
+// Writers leaving the set are folded into the retired audit-log accumulator so
+// their counters survive the rebuild (#19508).
 func (er *EventReader) SetLocalWriters(writers []*LocalLogWriter) {
 	er.localMu.Lock()
-	er.localWriters = writers
+	er.swapLocalWritersLocked(writers)
 	er.localMu.Unlock()
 }
 
-// ReplaceLocalWriters atomically swaps local writers and closes old ones.
+// ReplaceLocalWriters atomically swaps local writers, folds retired counters,
+// closes only the superseded writers outside localMu, and folds any post-retire
+// drain deltas (#19508).
 func (er *EventReader) ReplaceLocalWriters(writers []*LocalLogWriter) {
 	er.localMu.Lock()
-	old := er.localWriters
-	er.localWriters = writers
+	removed := er.swapLocalWritersLocked(writers)
 	er.localMu.Unlock()
-	for _, w := range old {
-		w.Close()
+	for _, w := range removed {
+		_ = w.Close()
+	}
+	if len(removed) > 0 {
+		er.localMu.Lock()
+		er.localRetiredPending.foldInto(&er.localRetired)
+		er.localMu.Unlock()
 	}
 }
 

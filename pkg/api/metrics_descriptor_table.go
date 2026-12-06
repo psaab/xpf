@@ -93,6 +93,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "controlplane", init: (*xpfCollector).initControlPlaneDescriptors, fields: collectorDescControlPlane},
 	{name: "automation", init: (*xpfCollector).initAutomationDescriptors, fields: collectorDescAutomation},
 	{name: "syslogdrop", init: (*xpfCollector).initSyslogDropDescriptors, fields: collectorDescSyslogDrop},
+	{name: "auditlog", init: (*xpfCollector).initAuditLogDescriptors, fields: collectorDescAuditLog},
 	{name: "flowexportbuild", init: (*xpfCollector).initFlowExportBuildDescriptors, fields: collectorDescFlowExportBuild},
 	{name: "ipmonitoring", init: (*xpfCollector).initIPMonitoringDescriptors, fields: collectorDescIPMonitoring},
 	{name: "cos", init: (*xpfCollector).initCoSDescriptors, fields: collectorDescCoS},
@@ -386,6 +387,14 @@ var collectorDescAutomation = []int{
 // initSyslogDropDescriptors (metrics_syslog_drops_9165.go).
 var collectorDescSyslogDrop = []int{
 	xpfCollectorDescFieldIndex("syslogMessagesDropped"),
+}
+
+// initAuditLogDescriptors (metrics_audit_log_19508.go).
+var collectorDescAuditLog = []int{
+	xpfCollectorDescFieldIndex("auditLogWritesDropped"),
+	xpfCollectorDescFieldIndex("auditLogQueueDrops"),
+	xpfCollectorDescFieldIndex("auditLogRotationsFailed"),
+	xpfCollectorDescFieldIndex("auditLogWritesRecovered"),
 }
 
 // initFlowExportBuildDescriptors (metrics_flowexport_build_9166.go).

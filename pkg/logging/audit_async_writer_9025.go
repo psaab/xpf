@@ -108,8 +108,11 @@ type asyncAuditWriter struct {
 	// dropped counts lines lost to a FULL queue. Distinct from #3478's
 	// write-failure drops because the cause and the remedy differ: a full queue
 	// means the disk is not keeping up; a write failure means it refused. The
-	// owner folds this into its existing DroppedWrites so an operator watching
-	// that one signal still sees the loss.
+	// owner passes its DroppedWrites counter as ownerDropped so both counters
+	// are updated together under a.mu (ownerDropped BEFORE dropped) before
+	// warnRateLimited(), preventing a concurrent Close() or scrape from losing
+	// a drop or observing QueueDrops > DroppedWrites (#19508).
+	ownerDropped *atomic.Uint64
 	dropped      atomic.Uint64
 	lastWarnMu   sync.Mutex
 	lastWarnTime time.Time
@@ -130,12 +133,13 @@ type asyncAuditWriter struct {
 	beforeSendFn func()
 }
 
-func newAsyncAuditWriter(write func(auditItem)) *asyncAuditWriter {
+func newAsyncAuditWriter(write func(auditItem), ownerDropped *atomic.Uint64) *asyncAuditWriter {
 	a := &asyncAuditWriter{
-		items:   make(chan auditItem, auditQueueDepth),
-		write:   write,
-		done:    make(chan struct{}),
-		drained: make(chan struct{}),
+		items:        make(chan auditItem, auditQueueDepth),
+		write:        write,
+		ownerDropped: ownerDropped,
+		done:         make(chan struct{}),
+		drained:      make(chan struct{}),
 	}
 	a.start()
 	return a
@@ -191,7 +195,11 @@ func (a *asyncAuditWriter) enqueue(it auditItem) bool {
 	a.mu.Lock()
 	if a.stopped.Load() {
 		// Retired: the goroutine is gone, so anything accepted here would never
-		// be written. Refuse so the caller counts the loss.
+		// be written. Count into ownerDropped under a.mu so a concurrent scrape
+		// or retired-pending fold sees the drop immediately (#19508).
+		if a.ownerDropped != nil {
+			a.ownerDropped.Add(1)
+		}
 		a.mu.Unlock()
 		return false
 	}
@@ -203,6 +211,13 @@ func (a *asyncAuditWriter) enqueue(it auditItem) bool {
 		a.mu.Unlock()
 		return true
 	default:
+		// Increment ownerDropped BEFORE a.dropped while holding a.mu and
+		// before warnRateLimited(): readers that load QueueDrops then
+		// DroppedWrites never observe QueueDrops > DroppedWrites, and Close()
+		// acquiring a.mu in stop() happens-after both increments (#19508).
+		if a.ownerDropped != nil {
+			a.ownerDropped.Add(1)
+		}
 		a.dropped.Add(1)
 		a.mu.Unlock()
 		// Rate-limited warn OUTSIDE mu: slog.Warn can re-enter the syslog send

@@ -93,6 +93,7 @@ type collectorDeps struct {
 	flowExportBuildStateFn               func() []flowexport.BuildState
 	snmpServeBudgetStatsFn               func() (shed, evictions, trackedSources uint64)
 	syslogDropsFn                        func() []logging.SyslogDropStat
+	auditLogStatsFn                      func() []logging.AuditLogStat
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
 	flowCollectorHealthFn                func() []flowexport.ExporterCollectorHealth
@@ -179,6 +180,7 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		flowExportBuildStateFn:               srv.flowExportBuildStateFn,
 		snmpServeBudgetStatsFn:               srv.snmpServeBudgetStatsFn,
 		syslogDropsFn:                        srv.syslogDropsFn,
+		auditLogStatsFn:                      srv.auditLogStatsFn,
 		ddnsStatsFn:                          srv.ddnsStatsFn,
 		surfaceAStatsFn:                      srv.surfaceAStatsFn,
 		flowCollectorHealthFn:                srv.flowCollectorHealthFn,

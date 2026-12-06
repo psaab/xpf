@@ -147,7 +147,12 @@ func (lw *LocalLogWriter) ensureOpenLocked() bool {
 // Exported for the same reason DroppedWrites is: an operator must be able to
 // distinguish "the audit channel never broke" from "it broke and healed", and
 // those two look identical if only the drop counter is visible.
-func (lw *LocalLogWriter) RecoveredWrites() uint64 { return lw.wedge.recovered.Load() }
+func (lw *LocalLogWriter) RecoveredWrites() uint64 {
+	if lw == nil {
+		return 0
+	}
+	return lw.wedge.recovered.Load()
+}
 
 // ensureOpenLocked is the TraceWriter wrapper over ensureOpenForWriter
 // (#16181). It exists as a separate method only because the trace writer
@@ -160,7 +165,12 @@ func (tw *TraceWriter) ensureOpenLocked() bool {
 }
 
 // RecoveredWrites reports how many times a wedged trace writer was reopened.
-func (tw *TraceWriter) RecoveredWrites() uint64 { return tw.wedge.recovered.Load() }
+func (tw *TraceWriter) RecoveredWrites() uint64 {
+	if tw == nil {
+		return 0
+	}
+	return tw.wedge.recovered.Load()
+}
 
 // wedgeAttemptForTest9118 exposes the last reopen attempt time so a cell can
 // assert the backoff actually suppresses a retry, rather than asserting it by

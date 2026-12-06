@@ -511,6 +511,13 @@ type xpfCollector struct {
 	// #9165: per-collector remote-syslog drop counters. Control-plane —
 	// emitted before the dataplane gate.
 	syslogMessagesDropped *prometheus.Desc
+	// #19508: per-(sink, path) local audit-log loss/rotation/recovery counters
+	// (event-mode security log and flow traceoptions). Control-plane — emitted
+	// before the dataplane gate.
+	auditLogWritesDropped   *prometheus.Desc
+	auditLogQueueDrops      *prometheus.Desc
+	auditLogRotationsFailed *prometheus.Desc
+	auditLogWritesRecovered *prometheus.Desc
 
 	// #709: CoS owner-profile telemetry (userspace dataplane only).
 	// Cardinality estimate per plan §5: num_queues (≤ 64) × num_interfaces
@@ -1631,6 +1638,10 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	// load its dataplane is exactly the box whose logs an operator needs, so
 	// this is emitted BEFORE the dataplane gate.
 	c.collectSyslogDrops(ch)
+	// #19508: local audit-log (event-mode security log and flow traceoptions)
+	// loss, queue-drop, rotation-failure, and recovery counters. Emitted
+	// before the dataplane gate alongside remote syslog drops.
+	c.collectAuditLogStats(ch)
 
 	// #2464: per-collector flow-export write-health is a control-plane
 	// signal — the exporters run independent of the dataplane — so emit it

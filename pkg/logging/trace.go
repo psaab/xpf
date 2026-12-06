@@ -187,9 +187,13 @@ type TraceWriter struct {
 
 	droppedWrites   atomic.Uint64
 	failedRotations atomic.Uint64
-	warnMu          sync.Mutex
-	lastDropWarn    time.Time
-	lastRotWarn     time.Time
+	// countsFinal is set once Close has drained the async writer and closed the
+	// file handle, signaling to retired-writer stats accumulators (#19508) that
+	// async drain accounting is complete.
+	countsFinal  atomic.Bool
+	warnMu       sync.Mutex
+	lastDropWarn time.Time
+	lastRotWarn  time.Time
 }
 
 // warnRateLimited emits a ≤1/s WARN carrying the current failure counters,
@@ -215,7 +219,12 @@ func (tw *TraceWriter) warnRateLimited(clock *time.Time, msg string, err error) 
 
 // DroppedWrites reports the number of trace lines lost because the file write
 // failed (#3478). Observability accessor for status/metrics surfaces.
-func (tw *TraceWriter) DroppedWrites() uint64 { return tw.droppedWrites.Load() }
+func (tw *TraceWriter) DroppedWrites() uint64 {
+	if tw == nil {
+		return 0
+	}
+	return tw.droppedWrites.Load()
+}
 
 // SyncForTest blocks until every trace line queued before the call has reached
 // the file (#9025). Test-only; production never needs it, because the writer
@@ -228,7 +237,40 @@ func (tw *TraceWriter) SyncForTest() {
 
 // FailedRotations reports the number of trace-file rotations that could not
 // complete (#3478).
-func (tw *TraceWriter) FailedRotations() uint64 { return tw.failedRotations.Load() }
+func (tw *TraceWriter) FailedRotations() uint64 {
+	if tw == nil {
+		return 0
+	}
+	return tw.failedRotations.Load()
+}
+
+// Path returns the active flow-trace file path (#19508).
+func (tw *TraceWriter) Path() string {
+	if tw == nil {
+		return ""
+	}
+	return tw.path
+}
+
+// QueueDrops reports the number of trace lines dropped because the bounded
+// async writer queue was full (#9025, #19508). These drops are also counted in
+// DroppedWrites; exposing them separately distinguishes disk backpressure from
+// write/file errors.
+func (tw *TraceWriter) QueueDrops() uint64 {
+	if tw == nil || tw.async == nil {
+		return 0
+	}
+	return tw.async.Dropped()
+}
+
+// CountsFinal reports that Close has drained the async writer and closed the
+// active trace file handle (#19508).
+func (tw *TraceWriter) CountsFinal() bool {
+	if tw == nil {
+		return true
+	}
+	return tw.countsFinal.Load()
+}
 
 type traceFilter struct {
 	name     string
@@ -413,7 +455,7 @@ func NewTraceWriter(opts *config.FlowTraceoptions) (*TraceWriter, error) {
 
 	// #9025: start the writer goroutine last, once the handle and size are set,
 	// so it can never observe a half-built writer.
-	tw.async = newAsyncAuditWriter(func(it auditItem) { tw.writeLine(it.line) })
+	tw.async = newAsyncAuditWriter(func(it auditItem) { tw.writeLine(it.line) }, &tw.droppedWrites)
 
 	return tw, nil
 }
@@ -436,6 +478,7 @@ func (tw *TraceWriter) Close() {
 		tw.file.Close()
 		tw.file = nil
 	}
+	tw.countsFinal.Store(true)
 }
 
 // HandleEvent is an EventCallback that writes matching events to the trace file.
@@ -460,9 +503,9 @@ func (tw *TraceWriter) HandleEvent(rec EventRecord, raw []byte) {
 	// queue drops and counts into the same DroppedWrites signal #3478
 	// established; blocking here would put the stall back one buffer later.
 	if tw.async != nil {
-		if !tw.async.enqueue(auditItem{line: line}) {
-			tw.droppedWrites.Add(1)
-		}
+		// #19508: tw.droppedWrites is incremented atomically under async.mu
+		// inside enqueue() before warnRateLimited() on queue-full or stopped.
+		_ = tw.async.enqueue(auditItem{line: line})
 		return
 	}
 	tw.writeLine(line)

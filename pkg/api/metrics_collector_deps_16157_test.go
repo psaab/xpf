@@ -7,6 +7,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/feeds"
+	"github.com/psaab/xpf/pkg/logging"
 )
 
 // #16157: the collector must not reach the whole Server. These pins fail
@@ -82,6 +83,9 @@ func TestNewCollectorBridgesServerDeps16157(t *testing.T) {
 			return []cluster.GroupMonitorFailures{{GroupID: 1, MonitorFails: []string{cluster.RethMemberShimMonitorIface}}}
 		},
 		clusterGARPBurstSendErrorsFn: func() uint64 { return 7 },
+		auditLogStatsFn: func() []logging.AuditLogStat {
+			return []logging.AuditLogStat{{Sink: logging.AuditLogSinkSecurityLog, Path: "/var/log/xpf/security.log", DroppedWrites: 1}}
+		},
 	}
 	_ = sentinel
 	c := newCollector(srv)
@@ -102,6 +106,9 @@ func TestNewCollectorBridgesServerDeps16157(t *testing.T) {
 	}
 	if c.deps.clusterGARPBurstSendErrorsFn == nil || c.deps.clusterGARPBurstSendErrorsFn() != 7 {
 		t.Fatal("newCollector did not bridge Server.clusterGARPBurstSendErrorsFn into collectorDeps")
+	}
+	if c.deps.auditLogStatsFn == nil || len(c.deps.auditLogStatsFn()) != 1 {
+		t.Fatal("newCollector did not bridge Server.auditLogStatsFn into collectorDeps")
 	}
 	if c.deps.restConnRefusals == nil || c.deps.restConnActive == nil {
 		t.Fatal("newCollector did not bridge the REST conn-gate accessors into collectorDeps")

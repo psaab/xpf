@@ -58,9 +58,13 @@ type LocalLogWriter struct {
 	// lastRotWarn is reached only under mu.
 	droppedWrites   atomic.Uint64
 	failedRotations atomic.Uint64
-	warnMu          sync.Mutex
-	lastDropWarn    time.Time
-	lastRotWarn     time.Time
+	// countsFinal is set once Close has drained the async writer and closed the
+	// file handle, signaling to retired-writer stats accumulators (#19508) that
+	// async drain accounting is complete.
+	countsFinal  atomic.Bool
+	warnMu       sync.Mutex
+	lastDropWarn time.Time
+	lastRotWarn  time.Time
 }
 
 // warnRateLimited emits a ≤1/s WARN carrying the current failure counters,
@@ -89,11 +93,49 @@ func (lw *LocalLogWriter) warnRateLimited(clock *time.Time, msg string, err erro
 
 // DroppedWrites reports the number of security-log lines lost because the file
 // write failed (#3478). Observability accessor for status/metrics surfaces.
-func (lw *LocalLogWriter) DroppedWrites() uint64 { return lw.droppedWrites.Load() }
+func (lw *LocalLogWriter) DroppedWrites() uint64 {
+	if lw == nil {
+		return 0
+	}
+	return lw.droppedWrites.Load()
+}
 
 // FailedRotations reports the number of security-log rotations that could not
 // complete (#3478).
-func (lw *LocalLogWriter) FailedRotations() uint64 { return lw.failedRotations.Load() }
+func (lw *LocalLogWriter) FailedRotations() uint64 {
+	if lw == nil {
+		return 0
+	}
+	return lw.failedRotations.Load()
+}
+
+// Path returns the configured active security-log file path (#19508).
+func (lw *LocalLogWriter) Path() string {
+	if lw == nil {
+		return ""
+	}
+	return lw.path
+}
+
+// QueueDrops reports the number of security-log lines dropped because the
+// bounded async writer queue was full (#9025, #19508). These drops are also
+// counted in DroppedWrites; exposing them separately distinguishes disk
+// backpressure from write/file errors.
+func (lw *LocalLogWriter) QueueDrops() uint64 {
+	if lw == nil || lw.async == nil {
+		return 0
+	}
+	return lw.async.Dropped()
+}
+
+// CountsFinal reports that Close has drained the async writer and closed the
+// active file handle (#19508).
+func (lw *LocalLogWriter) CountsFinal() bool {
+	if lw == nil {
+		return true
+	}
+	return lw.countsFinal.Load()
+}
 
 // LocalLogConfig configures a LocalLogWriter.
 type LocalLogConfig struct {
@@ -107,6 +149,8 @@ func NewLocalLogWriter(cfg LocalLogConfig) (*LocalLogWriter, error) {
 	path := cfg.Path
 	if path == "" {
 		path = "/var/log/xpf/security.log"
+	} else {
+		path = filepath.Clean(path)
 	}
 	maxSize := cfg.MaxSize
 	if maxSize <= 0 {
@@ -154,7 +198,7 @@ func NewLocalLogWriter(cfg LocalLogConfig) (*LocalLogWriter, error) {
 			return
 		}
 		_ = lw.SendAt(it.ts, it.severity, it.line)
-	})
+	}, &lw.droppedWrites)
 	return lw, nil
 }
 
@@ -329,7 +373,9 @@ func (lw *LocalLogWriter) SendFromEventReaderAt(ts time.Time, severity int, msg 
 	// The line is formatted on the WRITER goroutine (SendAt does it), so the
 	// reader goroutine pays only the channel send.
 	if !lw.async.enqueue(auditItem{ts: ts, severity: severity, line: msg}) {
-		lw.droppedWrites.Add(1)
+		// #19508: lw.droppedWrites is already incremented under async.mu inside
+		// enqueue() before warnRateLimited() so QueueDrops never exceeds
+		// DroppedWrites and Close() never misses an overflow drop.
 		// #14191: this warn runs WITHOUT lw.mu (holding it here would park
 		// the event reader behind a stalled writer — the stall #9025
 		// removed). warnRateLimited guards its clock with warnMu, so it is
@@ -358,7 +404,6 @@ func (lw *LocalLogWriter) SendBinaryFromEventReader(data []byte) bool {
 		return lw.SendBinary(data) == nil
 	}
 	if !lw.async.enqueue(auditItem{binary: append([]byte(nil), data...)}) {
-		lw.droppedWrites.Add(1)
 		lw.warnRateLimited(&lw.lastDropWarn,
 			"local security-log binary write dropped: writer queue full or retired", errFileUnavailable)
 		return false
@@ -390,12 +435,13 @@ func (lw *LocalLogWriter) Close() error {
 	// wedged writer from a retired one and would recreate the audit file after
 	// shutdown.
 	lw.wedge.closed = true
+	var err error
 	if lw.file != nil {
-		err := lw.file.Close()
+		err = lw.file.Close()
 		lw.file = nil
-		return err
 	}
-	return nil
+	lw.countsFinal.Store(true)
+	return err
 }
 
 // rotate rolls the active security-log file aside and reopens a fresh one. It
