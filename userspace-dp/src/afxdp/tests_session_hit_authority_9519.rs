@@ -2806,3 +2806,746 @@ fn established_transit_rst_hit_has_no_allocations_17272() {
         "#17272: warmed transit RST session hit with invalidation must not allocate"
     );
 }
+
+fn rst_with_seq(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    arrival: i32,
+    seq: u32,
+) -> (Vec<u8>, UserspaceDpMeta) {
+    let (mut frame, meta) = tcp(src, dst, sport, dport, TCP_RST, arrival);
+    let seq_offset = meta.l4_offset as usize + 4;
+    frame[seq_offset..seq_offset + 4].copy_from_slice(&seq.to_be_bytes());
+    (frame, meta)
+}
+
+fn drain_rst_teardowns_for_test(
+    b: &mut BindingWorker,
+    fw: &ForwardingState,
+    sessions: &mut SessionTable,
+) {
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let worker_commands_by_id = empty_worker_commands_by_id();
+    let mut left: Vec<BindingWorker> = Vec::new();
+    let mut right: Vec<BindingWorker> = Vec::new();
+    let mut pending_forwards: Vec<PendingForwardRequest> = Vec::new();
+    let mut shared_recycles: Vec<(u32, u64)> = Vec::new();
+    let queued = core::mem::take(&mut b.scratch.scratch_rst_teardowns);
+    for (forward_key, nat, _trigger) in queued {
+        session_glue::teardown_tcp_rst_flow(
+            &mut left,
+            b,
+            &mut right,
+            sessions,
+            &shared_sessions,
+            &shared_nat_sessions,
+            &shared_forward_wire_sessions,
+            &shared_owner_rg_indexes,
+            &peer_worker_commands,
+            &forward_key,
+            nat,
+            &mut pending_forwards,
+            &mut shared_recycles,
+            &[],
+            fw,
+            &worker_commands_by_id,
+            0,
+            2,
+        );
+    }
+}
+
+/// #19476: a policy-permitted FOREIGN-zone RST hitting a live transit session
+/// must not queue an `rst-invalidate-session` teardown on the transit
+/// `ForwardCandidate` tail. Mirrors
+/// `foreign_rst_cannot_invalidate_host_bound_session_15947` for transit flows.
+#[test]
+fn foreign_rst_cannot_invalidate_transit_session_19476() {
+    let mut fw = forwarding(Posture {
+        dmz_permit: true,
+        ..WAN_ONLY
+    });
+    fw.tcp_rst_invalidate_session = true;
+    assert!(
+        !fw.drop_foreign_session_hits,
+        "precondition: default drop_foreign_session_hits=false forwards permitted foreign hits"
+    );
+
+    let mut sessions = SessionTable::new();
+    establish_on_port(&fw, &mut sessions, CLIENT_PORT);
+    let (fwd_key, rev_key) = closing_pair_keys_for_port(&sessions, CLIENT_PORT);
+    let _ = sessions.drain_deltas(16);
+
+    // Foreign (dmz) RST on wan's live transit session: permitted by dmz->lan
+    // policy so it reaches the ForwardCandidate tail, but !may_revoke must
+    // prevent rst-invalidate-session teardown.
+    let mut dmz = binding(DMZ_IFINDEX);
+    let foreign = drive_on(
+        &mut dmz,
+        &fw,
+        &mut sessions,
+        rst_with_seq(CLIENT, VIP, CLIENT_PORT, VIP_PORT, DMZ_IFINDEX, 2),
+    );
+    assert_eq!(
+        foreign.session_hit, 1,
+        "the dmz RST must HIT wan's live transit session"
+    );
+    assert_eq!(
+        foreign.tx, 1,
+        "dmz->lan permits the packet, so the foreign RST reaches the transit tail"
+    );
+    assert_eq!(
+        foreign.foreign_authority_drops, 0,
+        "policy-permitted foreign hit with default knob is forwarded, not dropped"
+    );
+    assert!(
+        dmz.scratch.scratch_rst_teardowns.is_empty(),
+        "#19476: a policy-permitted foreign RST must not queue an rst-invalidate \
+         teardown for another zone's transit session"
+    );
+    drain_rst_teardowns_for_test(&mut dmz, &fw, &mut sessions);
+    assert_eq!(
+        session_count(&sessions),
+        2,
+        "both halves of the owner's transit session pair must survive a foreign RST"
+    );
+    assert_eq!(
+        sessions.close_class_wire_for(&fwd_key),
+        0,
+        "forward half must stay open after a foreign RST"
+    );
+    assert_eq!(
+        sessions.close_class_wire_for(&rev_key),
+        0,
+        "reverse half must stay open after a foreign RST"
+    );
+    assert!(
+        !sessions
+            .drain_deltas(16)
+            .iter()
+            .any(|d| matches!(d.kind, SessionDeltaKind::Close | SessionDeltaKind::Update)),
+        "a foreign RST must not emit HA Close or Update deltas"
+    );
+
+    // Owner traffic still flows on the intact pair.
+    let owner_ack = drive(&fw, &mut sessions, client_ack(WAN_IFINDEX));
+    assert_eq!(
+        owner_ack.tx, 1,
+        "owner traffic must continue forwarding after the foreign RST"
+    );
+    let _ = sessions.drain_deltas(16);
+
+    // Positive control: the OWNER's RST (wan, may_revoke=true) on the same
+    // transit session DOES queue teardown and delete both halves.
+    let mut wan = binding(WAN_IFINDEX);
+    let owner = drive_on(&mut wan, &fw, &mut sessions, established_rst(CLIENT_PORT));
+    assert_eq!(owner.session_hit, 1, "control: owner RST hits");
+    assert_eq!(owner.tx, 1, "control: owner RST forwards");
+    assert_eq!(
+        wan.scratch.scratch_rst_teardowns.len(),
+        1,
+        "control: owner RST with rst-invalidate-session queues one teardown"
+    );
+    assert_eq!(wan.scratch.scratch_rst_teardowns[0].0, fwd_key);
+    drain_rst_teardowns_for_test(&mut wan, &fw, &mut sessions);
+    assert_eq!(
+        session_count(&sessions),
+        0,
+        "control: draining the owner's RST teardown deletes both halves"
+    );
+    let closes: Vec<_> = sessions
+        .drain_deltas(16)
+        .into_iter()
+        .filter(|d| d.kind == SessionDeltaKind::Close)
+        .collect();
+    assert_eq!(
+        closes.len(),
+        1,
+        "control: owner RST teardown emits one forward Close delta"
+    );
+    assert_eq!(closes[0].key, fwd_key);
+}
+
+/// #19476 (reverse direction): a policy-permitted FOREIGN-zone RST hitting the
+/// reverse companion of a live transit session must not queue an RST teardown,
+/// while the reverse-zone owner's RST still invalidates the pair.
+#[test]
+fn foreign_reverse_rst_cannot_invalidate_transit_session_19476() {
+    let mut s = inbound_dnat_snapshot(wan_to_lan_permit("10.0.61.102/32", "wan-in"));
+    // Use a plain-routed flow (no DNAT) so the reverse-owner positive control
+    // can also drain through `teardown_tcp_rst_flow` end-to-end without
+    // hitting the pre-existing #15947 `tx_cancel.rs:130` reverse-DNAT assert.
+    s.destination_nat_rules.clear();
+    s.zones.push(ZoneSnapshot {
+        name: "dmz".to_string(),
+        id: TEST_DMZ_ZONE_ID,
+        host_inbound_configured: true,
+        host_inbound_system_services: vec!["any-service".to_string()],
+        ..Default::default()
+    });
+    s.interfaces.push(InterfaceSnapshot {
+        name: "reth2.0".to_string(),
+        zone: "dmz".to_string(),
+        linux_name: "ge-0-0-2".to_string(),
+        ifindex: DMZ_IFINDEX,
+        mtu: 1500,
+        hardware_addr: "02:bf:72:02:00:01".to_string(),
+        ..Default::default()
+    });
+    s.policies.push(PolicyRuleSnapshot {
+        name: "dmz-to-wan".to_string(),
+        from_zone: "dmz".to_string(),
+        to_zone: "wan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        application_terms: Vec::new(),
+        action: "permit".to_string(),
+        ..Default::default()
+    });
+    let mut fw = build_forwarding_state(&s);
+    fw.tcp_rst_invalidate_session = true;
+    assert!(
+        !fw.drop_foreign_session_hits,
+        "precondition: default drop_foreign_session_hits=false forwards permitted foreign hits"
+    );
+
+    let mut sessions = SessionTable::new();
+    let syn = drive(
+        &fw,
+        &mut sessions,
+        tcp(CLIENT, REAL, CLIENT_PORT, REAL_PORT, TCP_SYN, WAN_IFINDEX),
+    );
+    assert_eq!(syn.tx, 1, "plain-routed WAN SYN must be admitted");
+    let syn_ack = drive(
+        &fw,
+        &mut sessions,
+        tcp(
+            REAL,
+            CLIENT,
+            REAL_PORT,
+            CLIENT_PORT,
+            TCP_SYN | TCP_ACK,
+            LAN_IFINDEX,
+        ),
+    );
+    assert_eq!(syn_ack.tx, 1, "plain-routed LAN SYN-ACK must forward");
+    let ack = drive(
+        &fw,
+        &mut sessions,
+        tcp(CLIENT, REAL, CLIENT_PORT, REAL_PORT, TCP_ACK, WAN_IFINDEX),
+    );
+    assert_eq!(ack.tx, 1, "plain-routed WAN ACK must forward");
+    let (fwd_key, rev_key) = closing_pair_keys_for_port(&sessions, CLIENT_PORT);
+    let _ = sessions.drain_deltas(16);
+
+    // Foreign (dmz) RST carrying the reverse tuple: permitted by dmz->wan,
+    // hits the reverse companion (owned by lan), must not queue teardown.
+    let mut dmz = binding(DMZ_IFINDEX);
+    let foreign = drive_on(
+        &mut dmz,
+        &fw,
+        &mut sessions,
+        rst_with_seq(REAL, CLIENT, REAL_PORT, CLIENT_PORT, DMZ_IFINDEX, 2),
+    );
+    assert_eq!(
+        foreign.session_hit, 1,
+        "dmz reverse RST must hit reverse companion"
+    );
+    assert_eq!(foreign.tx, 1, "dmz->wan permits the foreign reverse RST");
+    assert_eq!(
+        foreign.foreign_authority_drops, 0,
+        "policy-permitted foreign reverse hit with default knob forwards, not drops"
+    );
+    assert!(
+        dmz.scratch.scratch_rst_teardowns.is_empty(),
+        "#19476: foreign reverse RST must not queue an rst-invalidate teardown"
+    );
+    drain_rst_teardowns_for_test(&mut dmz, &fw, &mut sessions);
+    assert_eq!(
+        session_count(&sessions),
+        2,
+        "both halves must survive a foreign reverse RST"
+    );
+    assert_eq!(sessions.close_class_wire_for(&fwd_key), 0);
+    assert_eq!(sessions.close_class_wire_for(&rev_key), 0);
+    assert!(
+        !sessions
+            .drain_deltas(16)
+            .iter()
+            .any(|d| matches!(d.kind, SessionDeltaKind::Close | SessionDeltaKind::Update)),
+        "a foreign reverse RST must not emit HA Close or Update deltas"
+    );
+
+    // Positive control: the reverse owner's (lan) RST DOES queue teardown and
+    // draining deletes both halves + emits one forward Close delta.
+    let mut lan = binding(LAN_IFINDEX);
+    let owner = drive_on(
+        &mut lan,
+        &fw,
+        &mut sessions,
+        rst_with_seq(REAL, CLIENT, REAL_PORT, CLIENT_PORT, LAN_IFINDEX, 2),
+    );
+    assert_eq!(owner.session_hit, 1, "control: lan reverse RST hits");
+    assert_eq!(owner.tx, 1, "control: lan reverse RST forwards");
+    assert_eq!(
+        lan.scratch.scratch_rst_teardowns.len(),
+        1,
+        "control: owner reverse RST queues one teardown"
+    );
+    assert_eq!(lan.scratch.scratch_rst_teardowns[0].0, rev_key);
+    let _ = sessions.drain_deltas(16);
+    drain_rst_teardowns_for_test(&mut lan, &fw, &mut sessions);
+    assert_eq!(
+        session_count(&sessions),
+        0,
+        "control: draining the owner's reverse RST teardown deletes both halves"
+    );
+    let closes: Vec<_> = sessions
+        .drain_deltas(16)
+        .into_iter()
+        .filter(|d| d.kind == SessionDeltaKind::Close)
+        .collect();
+    assert_eq!(
+        closes.len(),
+        1,
+        "control: owner reverse RST teardown emits one forward Close delta"
+    );
+    assert_eq!(closes[0].key, fwd_key);
+}
+
+/// #19476 / #9384 / #15947: a re-zoned admitting interface (`Foreign` with
+/// `on_admitting_interface == true`, so `may_revoke == true`) retains
+/// `rst-invalidate-session` teardown authority on transit hits when its new
+/// zone permits the flow.
+#[test]
+fn rezoned_admitting_interface_rst_still_invalidates_transit_session_19476() {
+    let admitted_fw = forwarding(Posture {
+        dmz_permit: true,
+        ..WAN_ONLY
+    });
+    let mut sessions = SessionTable::new();
+    establish_on_port(&admitted_fw, &mut sessions, CLIENT_PORT);
+    let (fwd_key, _rev_key) = closing_pair_keys_for_port(&sessions, CLIENT_PORT);
+
+    // Commit moves reth0.80 (WAN_IFINDEX, the session's admitting interface)
+    // from zone `wan` into zone `dmz`, where `dmz->lan` still permits the flow.
+    let mut s = inbound_dnat_snapshot(wan_to_lan_permit("10.0.61.102/32", "wan-in"));
+    s.zones.push(ZoneSnapshot {
+        name: "dmz".to_string(),
+        id: TEST_DMZ_ZONE_ID,
+        host_inbound_configured: true,
+        host_inbound_system_services: vec!["any-service".to_string()],
+        ..Default::default()
+    });
+    for iface in &mut s.interfaces {
+        if iface.ifindex == WAN_IFINDEX {
+            iface.zone = "dmz".to_string();
+        }
+    }
+    s.policies.push(PolicyRuleSnapshot {
+        name: "dmz-in".to_string(),
+        from_zone: "dmz".to_string(),
+        to_zone: "lan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["10.0.61.102/32".to_string()],
+        applications: vec!["any".to_string()],
+        application_terms: Vec::new(),
+        action: "permit".to_string(),
+        ..Default::default()
+    });
+    let mut rezoned_fw = build_forwarding_state(&s);
+    rezoned_fw.tcp_rst_invalidate_session = true;
+    assert_eq!(
+        rezoned_fw.ifindex_to_zone_id.get(&WAN_IFINDEX),
+        Some(&TEST_DMZ_ZONE_ID),
+        "precondition: reth0.80 must now resolve to dmz"
+    );
+
+    let mut admitting = binding(WAN_IFINDEX);
+    let hit = drive_on(
+        &mut admitting,
+        &rezoned_fw,
+        &mut sessions,
+        established_rst(CLIENT_PORT),
+    );
+    assert_eq!(hit.session_hit, 1, "re-zoned admitting interface RST hits");
+    assert_eq!(hit.tx, 1, "dmz->lan still permits the re-zoned interface");
+    assert_eq!(
+        admitting.scratch.scratch_rst_teardowns.len(),
+        1,
+        "#9384/#15947: the session's own re-zoned admitting interface retains \
+         may_revoke authority for transit rst-invalidate-session teardown"
+    );
+    assert_eq!(admitting.scratch.scratch_rst_teardowns[0].0, fwd_key);
+    assert_eq!(
+        sessions.close_class_wire_for(&fwd_key),
+        0,
+        "foreign-zone admitting-interface hit does not arm Owner close replay before RST drain"
+    );
+    drain_rst_teardowns_for_test(&mut admitting, &rezoned_fw, &mut sessions);
+    assert_eq!(
+        session_count(&sessions),
+        0,
+        "draining the re-zoned admitting interface teardown deletes both halves"
+    );
+}
+
+/// #19476 / #16217: fabric-adopted hit authority gates `session_hit_may_revoke`,
+/// `flow_cache_install_failed`, and `deferred_owner_replay` on both the
+/// `#16217` adopted-fallback helper (`apply_adopted_hit_authority`) and the
+/// end-to-end fabric-link/overlay poll path under `tcp_rst_invalidate_session`.
+#[test]
+fn fabric_adopted_rst_authority_19476() {
+    const FABRIC_PARENT_IFINDEX: i32 = 21;
+    const FABRIC_OVERLAY_IFINDEX: i32 = 101;
+    const FABRIC_LOCAL_MAC: [u8; 6] = [0x02, 0xbf, 0x72, 0xff, 0x00, 0x01];
+
+    let mut s = nat_snapshot_with_fabric();
+    s.destination_nat_rules = vec![crate::DestinationNATRuleSnapshot {
+        counter_id: 0,
+        name: "web-dnat".to_string(),
+        from_zone: "wan".to_string(),
+        from_interface: String::new(),
+        from_routing_instance: String::new(),
+        source_addresses: vec![],
+        destination_address: "172.16.80.8".to_string(),
+        destination_prefix: String::new(),
+        destination_port: 443,
+        protocol: "tcp".to_string(),
+        pool_address: "10.0.61.102".to_string(),
+        pool_port: 8443,
+        match_source_ports: vec![],
+        match_destination_ports: vec![],
+        match_icmp_type: None,
+        match_icmp_code: None,
+        off: false,
+        lenient_match_dropped: false,
+    }];
+    s.neighbors.push(NeighborSnapshot {
+        interface: "reth1.0".to_string(),
+        ifindex: LAN_IFINDEX,
+        family: "inet".to_string(),
+        ip: "10.0.61.102".to_string(),
+        mac: "02:aa:bb:cc:dd:01".to_string(),
+        state: "reachable".to_string(),
+        router: false,
+        link_local: false,
+        ..Default::default()
+    });
+    s.zones.push(ZoneSnapshot {
+        name: "dmz".to_string(),
+        id: TEST_DMZ_ZONE_ID,
+        host_inbound_configured: true,
+        host_inbound_system_services: vec!["any-service".to_string()],
+        ..Default::default()
+    });
+    s.interfaces.push(InterfaceSnapshot {
+        name: "reth2.0".to_string(),
+        zone: "dmz".to_string(),
+        egress_zone: "dmz".to_string(),
+        linux_name: "ge-0-0-2".to_string(),
+        ifindex: DMZ_IFINDEX,
+        redundancy_group: 1,
+        mtu: 1500,
+        hardware_addr: "02:bf:72:02:00:01".to_string(),
+        ..Default::default()
+    });
+    s.policies = vec![
+        wan_to_lan_permit("10.0.61.102/32", "wan-in"),
+        PolicyRuleSnapshot {
+            name: "dmz-in".to_string(),
+            from_zone: "dmz".to_string(),
+            to_zone: "lan".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["10.0.61.102/32".to_string()],
+            applications: vec!["any".to_string()],
+            application_terms: Vec::new(),
+            action: "permit".to_string(),
+            ..Default::default()
+        },
+    ];
+    let mut fw = build_forwarding_state(&s);
+    fw.tcp_rst_invalidate_session = true;
+    assert!(!fw.drop_foreign_session_hits);
+
+    // Part A: directly exercise `poll_descriptor::apply_adopted_hit_authority`
+    // (the sole helper called by the #16217 `if let Some(resolved) = adopted`
+    // branch at `poll_descriptor/mod.rs`).
+    let adopted_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(CLIENT),
+        dst_ip: IpAddr::V4(VIP),
+        src_port: CLIENT_PORT,
+        dst_port: VIP_PORT,
+        discriminator: crate::session::TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let adopted_meta = SessionMetadata {
+        forward_wire_alias_origin: false,
+        ingress_zone: TEST_WAN_ZONE_ID,
+        egress_zone: TEST_LAN_ZONE_ID,
+        ingress_zone_check: 0,
+        egress_zone_check: 0,
+        ingress_ifindex: WAN_IFINDEX as u32,
+        ingress_vlan_id: 80,
+        forward_ingress_vlan_id: None,
+        owner_rg_id: 2,
+        fabric_ingress: false,
+        is_reverse: false,
+        nat64_reverse: None,
+        log_session_init: false,
+        log_session_close: false,
+        policy_id: 0,
+        inactivity_timeout_ns: None,
+        policy_counter_idx: 0,
+        policy_counter: None,
+        nat_scope_ifindex: None,
+    };
+    let fabric_pkt_meta = UserspaceDpMeta {
+        ingress_ifindex: FABRIC_PARENT_IFINDEX as u32,
+        protocol: PROTO_TCP,
+        tcp_flags: TCP_RST,
+        ..Default::default()
+    };
+
+    // Foreign-stamped fabric arrival: !may_revoke, cache suppressed, no replay.
+    let mut may_revoke = false;
+    let mut cache_failed = false;
+    let mut deferred_replay = None;
+    poll_descriptor::apply_adopted_hit_authority(
+        &fw,
+        adopted_key.clone(),
+        &adopted_meta,
+        SessionOrigin::SyncImport,
+        true,
+        true,
+        fabric_pkt_meta,
+        true,
+        Some(TEST_DMZ_ZONE_ID),
+        &mut may_revoke,
+        &mut cache_failed,
+        &mut deferred_replay,
+    );
+    assert!(
+        !may_revoke,
+        "#19476: foreign-stamped adopted hit must leave session_hit_may_revoke=false"
+    );
+    assert!(
+        cache_failed,
+        "#19476: foreign-stamped adopted hit must suppress flow-cache seeding"
+    );
+    assert!(
+        deferred_replay.is_none(),
+        "#19476: foreign-stamped adopted hit must not arm deferred_owner_replay"
+    );
+
+    // Owner-stamped fabric arrival: may_revoke=true, cache allowed, replay armed.
+    let mut may_revoke = false;
+    let mut cache_failed = false;
+    let mut deferred_replay = None;
+    poll_descriptor::apply_adopted_hit_authority(
+        &fw,
+        adopted_key.clone(),
+        &adopted_meta,
+        SessionOrigin::SyncImport,
+        true,
+        true,
+        fabric_pkt_meta,
+        true,
+        Some(TEST_WAN_ZONE_ID),
+        &mut may_revoke,
+        &mut cache_failed,
+        &mut deferred_replay,
+    );
+    assert!(
+        may_revoke,
+        "#19476: owner-stamped adopted hit must set session_hit_may_revoke=true"
+    );
+    assert!(
+        !cache_failed,
+        "#19476: owner-stamped adopted hit keeps flow-cache seeding enabled"
+    );
+    assert!(
+        deferred_replay.is_some(),
+        "#19476: owner-stamped adopted hit arms deferred_owner_replay when created+deferred"
+    );
+
+    // Unstamped overlay fabric arrival: Owner exemption preserved.
+    let mut may_revoke = false;
+    let mut cache_failed = false;
+    let mut deferred_replay = None;
+    poll_descriptor::apply_adopted_hit_authority(
+        &fw,
+        adopted_key,
+        &adopted_meta,
+        SessionOrigin::SyncImport,
+        true,
+        true,
+        fabric_pkt_meta,
+        true,
+        None,
+        &mut may_revoke,
+        &mut cache_failed,
+        &mut deferred_replay,
+    );
+    assert!(
+        may_revoke,
+        "#19476: unstamped overlay adopted hit retains Owner may_revoke=true"
+    );
+    assert!(!cache_failed);
+    assert!(deferred_replay.is_some());
+
+    // Part B: end-to-end fabric-link / overlay poll path with live Established
+    // session, RG1 peer-owned (wan/dmz stamps validate) and RG2 local-active
+    // (lan egress forwards locally).
+    let mut split_ha = txn_ha_state();
+    split_ha.insert(
+        1,
+        HAGroupRuntime {
+            active: false,
+            watchdog_timestamp: 1,
+            ..Default::default()
+        },
+    );
+    let make_fabric_rst = |ingress_ifindex: i32, stamp_zone: Option<u32>| {
+        let mut frame = build_txn_tcp_syn_frame_v4(
+            CLIENT,
+            VIP,
+            CLIENT_PORT,
+            VIP_PORT,
+            TCP_RST,
+            FABRIC_LOCAL_MAC,
+        );
+        if let Some(zone_id) = stamp_zone {
+            let [_, _, hi, lo] = zone_id.to_be_bytes();
+            frame[6..12].copy_from_slice(&[0x02, 0xbf, 0x72, FABRIC_ZONE_MAC_MAGIC, hi, lo]);
+        }
+        let mut meta = txn_meta_v4(ingress_ifindex as u32, TCP_RST, frame.len() as u16);
+        let seq_offset = meta.l4_offset as usize + 4;
+        frame[seq_offset..seq_offset + 4].copy_from_slice(&2u32.to_be_bytes());
+        meta.pkt_len = frame.len() as u16;
+        (frame, meta)
+    };
+    let drive_fabric =
+        |b: &mut BindingWorker, sessions: &mut SessionTable, packet: (Vec<u8>, UserspaceDpMeta)| {
+            let (batch, dbg) =
+                txn_run_descriptor_checked(b, sessions, &fw, &split_ha, &packet.0, packet.1, true);
+            assert_eq!(batch.validated_packets, 1);
+            dbg
+        };
+
+    let mut sessions = SessionTable::new();
+    establish_on_port(&fw, &mut sessions, CLIENT_PORT);
+    let (fwd_key, rev_key) = closing_pair_keys_for_port(&sessions, CLIENT_PORT);
+    let _ = sessions.drain_deltas(16);
+
+    // Foreign-stamped fabric RST (dmz != wan): forwards per dmz->lan policy,
+    // queues NO teardown, leaves pair alive/open with no Close/Update deltas.
+    let mut fab_foreign = BindingWorker::new_for_mirror_test(0, 0, FABRIC_PARENT_IFINDEX, 0);
+    fab_foreign.interface = Arc::<str>::from("ge-0/0/0");
+    let foreign = drive_fabric(
+        &mut fab_foreign,
+        &mut sessions,
+        make_fabric_rst(FABRIC_PARENT_IFINDEX, Some(TEST_DMZ_ZONE_ID)),
+    );
+    assert_eq!(
+        foreign.session_hit, 1,
+        "foreign-stamped fabric RST must hit"
+    );
+    assert_eq!(
+        foreign.tx, 1,
+        "dmz->lan permits the foreign-stamped fabric RST"
+    );
+    assert!(
+        fab_foreign.scratch.scratch_rst_teardowns.is_empty(),
+        "#19476: foreign-stamped fabric RST must not queue rst-invalidate teardown"
+    );
+    drain_rst_teardowns_for_test(&mut fab_foreign, &fw, &mut sessions);
+    assert_eq!(
+        session_count(&sessions),
+        2,
+        "pair survives foreign fabric RST"
+    );
+    assert_eq!(sessions.close_class_wire_for(&fwd_key), 0);
+    assert_eq!(sessions.close_class_wire_for(&rev_key), 0);
+    assert!(
+        !sessions
+            .drain_deltas(16)
+            .iter()
+            .any(|d| matches!(d.kind, SessionDeltaKind::Close | SessionDeltaKind::Update)),
+        "foreign-stamped fabric RST must not emit HA Close or Update deltas"
+    );
+
+    // Owner-stamped fabric RST (wan == wan): queues teardown and deletes pair.
+    let mut fab_owner = BindingWorker::new_for_mirror_test(0, 0, FABRIC_PARENT_IFINDEX, 0);
+    fab_owner.interface = Arc::<str>::from("ge-0/0/0");
+    let owner = drive_fabric(
+        &mut fab_owner,
+        &mut sessions,
+        make_fabric_rst(FABRIC_PARENT_IFINDEX, Some(TEST_WAN_ZONE_ID)),
+    );
+    assert_eq!(owner.session_hit, 1, "owner-stamped fabric RST must hit");
+    assert_eq!(owner.tx, 1, "owner-stamped fabric RST must forward");
+    assert_eq!(
+        fab_owner.scratch.scratch_rst_teardowns.len(),
+        1,
+        "owner-stamped fabric RST queues one teardown"
+    );
+    assert_eq!(fab_owner.scratch.scratch_rst_teardowns[0].0, fwd_key);
+    let _ = sessions.drain_deltas(16);
+    drain_rst_teardowns_for_test(&mut fab_owner, &fw, &mut sessions);
+    assert_eq!(
+        session_count(&sessions),
+        0,
+        "draining owner-stamped fabric RST teardown deletes both halves"
+    );
+    let closes: Vec<_> = sessions
+        .drain_deltas(16)
+        .into_iter()
+        .filter(|d| d.kind == SessionDeltaKind::Close)
+        .collect();
+    assert_eq!(
+        closes.len(),
+        1,
+        "owner-stamped fabric RST emits one forward Close"
+    );
+    assert_eq!(closes[0].key, fwd_key);
+
+    // Unstamped overlay fabric RST (`fab0` overlay ifindex 101): Owner path.
+    let mut overlay_sessions = SessionTable::new();
+    establish_on_port(&fw, &mut overlay_sessions, CLIENT_PORT);
+    let (ov_fwd_key, _) = closing_pair_keys_for_port(&overlay_sessions, CLIENT_PORT);
+    let _ = overlay_sessions.drain_deltas(16);
+    let mut fab_overlay = BindingWorker::new_for_mirror_test(0, 0, FABRIC_OVERLAY_IFINDEX, 0);
+    fab_overlay.interface = Arc::<str>::from("fab0");
+    let overlay = drive_fabric(
+        &mut fab_overlay,
+        &mut overlay_sessions,
+        make_fabric_rst(FABRIC_OVERLAY_IFINDEX, None),
+    );
+    assert_eq!(overlay.session_hit, 1, "unstamped overlay fabric RST hits");
+    assert_eq!(overlay.tx, 1, "unstamped overlay fabric RST forwards");
+    assert_eq!(
+        fab_overlay.scratch.scratch_rst_teardowns.len(),
+        1,
+        "unstamped overlay fabric RST queues one teardown"
+    );
+    let _ = overlay_sessions.drain_deltas(16);
+    drain_rst_teardowns_for_test(&mut fab_overlay, &fw, &mut overlay_sessions);
+    assert_eq!(session_count(&overlay_sessions), 0);
+    let ov_closes: Vec<_> = overlay_sessions
+        .drain_deltas(16)
+        .into_iter()
+        .filter(|d| d.kind == SessionDeltaKind::Close)
+        .collect();
+    assert_eq!(ov_closes.len(), 1);
+    assert_eq!(ov_closes[0].key, ov_fwd_key);
+}

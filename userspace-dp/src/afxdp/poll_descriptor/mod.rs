@@ -4858,23 +4858,25 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // materialized (its resolved key).
                             sessions.mark_fabric_established_for_wire(&flow.forward_key, now_ns);
                             sessions.mark_fabric_established_for_wire(&resolved.key, now_ns);
-                            // #19175 fold 1 (F2): this site keeps only the
-                            // decision, but a reverse synthesis in this
-                            // resolve installed R (`created`) without the
-                            // reply's FIN or RST and owes it to the Owner
-                            // replay. Before fold 1 that install stamped the
-                            // close itself, so apply it here rather than
-                            // drop it. Only that shape: a local hit cannot
-                            // reach this site (the session-hit resolve above
-                            // would have returned it).
-                            if resolved.created && resolved.authority_deferred {
-                                deferred_owner_replay = Some(DeferredOwnerHitReplay {
-                                    key: resolved.key,
-                                    created: false,
-                                    authority_deferred: true,
-                                    promotion: None,
-                                });
-                            }
+                            // #19476: apply session-hit authority to the adopted
+                            // hit once: carry revocation authority to the transit
+                            // RST invalidation gate, suppress flow-cache seeding
+                            // on foreign-stamped arrivals, and gate the #19175
+                            // reverse-synthesis close replay on Owner authority.
+                            apply_adopted_hit_authority(
+                                worker_ctx.forwarding,
+                                resolved.key,
+                                &resolved.metadata,
+                                resolved.origin,
+                                resolved.created,
+                                resolved.authority_deferred,
+                                meta,
+                                fabric_ingress_for_session,
+                                fabric_arrival_zone,
+                                &mut session_hit_may_revoke,
+                                &mut flow_cache_install_failed,
+                                &mut deferred_owner_replay,
+                            );
                             resolved.decision
                         } else {
                         telemetry.counters.session_misses += 1;
@@ -11387,10 +11389,17 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 now_ns,
                             );
                         }
-                        if should_teardown_tcp_rst_with(
-                            meta,
-                            worker_ctx.forwarding.tcp_rst_invalidate_session,
-                        ) && let Some(flow) = flow.as_ref()
+                        // #19476: gate transit rst-invalidate-session teardown on
+                        // session-hit revocation authority (`session_hit_may_revoke`),
+                        // matching the #15947 LocalDelivery/lladdrless tail. A
+                        // policy-permitted foreign-zone RST still forwards per its
+                        // own zone policy without deleting the owner's session pair.
+                        if session_hit_may_revoke
+                            && should_teardown_tcp_rst_with(
+                                meta,
+                                worker_ctx.forwarding.tcp_rst_invalidate_session,
+                            )
+                            && let Some(flow) = flow.as_ref()
                         {
                             binding.scratch.scratch_rst_teardowns.push((
                                 flow.forward_key.clone(),
@@ -14766,11 +14775,62 @@ pub(super) fn meter_miss_local_input_policers(
 /// (input filter, PBR, policy/SNAT revocation, owner-ICMP, host-inbound, lo0,
 /// junos-host, TTL expiry, egress output filter / CoS policer, and slow-path
 /// reinjector admission).
-struct DeferredOwnerHitReplay {
+pub(in crate::afxdp) struct DeferredOwnerHitReplay {
     key: crate::session::SessionKey,
     created: bool,
     authority_deferred: bool,
     promotion: Option<crate::afxdp::shared_ops::DeferredSyncedPromotion>,
+}
+
+/// #19476: apply session-hit authority to a `#16217` fabric-adopted hit.
+/// Captures `session_hit_authority` once: derives `session_hit_may_revoke`,
+/// suppresses flow-cache seeding (`flow_cache_install_failed`) for non-owner
+/// arrivals, and gates `#19175` `deferred_owner_replay` strictly on `Owner`.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19476: mirrors poll_descriptor adopted-hit authority state"
+)]
+pub(in crate::afxdp) fn apply_adopted_hit_authority(
+    forwarding: &ForwardingState,
+    resolved_key: crate::session::SessionKey,
+    resolved_metadata: &crate::session::SessionMetadata,
+    resolved_origin: crate::session::SessionOrigin,
+    resolved_created: bool,
+    resolved_authority_deferred: bool,
+    meta: UserspaceDpMeta,
+    fabric_ingress_for_session: bool,
+    fabric_arrival_zone: Option<u32>,
+    session_hit_may_revoke: &mut bool,
+    flow_cache_install_failed: &mut bool,
+    deferred_owner_replay: &mut Option<DeferredOwnerHitReplay>,
+) {
+    let adopted_authority = session_hit_authority(
+        forwarding,
+        resolved_metadata,
+        resolved_origin,
+        meta,
+        fabric_ingress_for_session,
+        fabric_arrival_zone,
+    );
+    let is_owner = matches!(adopted_authority, HitAuthority::Owner);
+    *session_hit_may_revoke = matches!(
+        adopted_authority,
+        HitAuthority::Owner
+            | HitAuthority::Foreign {
+                on_admitting_interface: true,
+                ..
+            }
+    );
+    *flow_cache_install_failed |= !is_owner;
+    if is_owner && resolved_created && resolved_authority_deferred {
+        *deferred_owner_replay = Some(DeferredOwnerHitReplay {
+            key: resolved_key,
+            created: false,
+            authority_deferred: true,
+            promotion: None,
+        });
+    }
 }
 
 /// #19226: commit the deferred Owner-hit state transitions — synced-session
