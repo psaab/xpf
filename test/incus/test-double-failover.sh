@@ -324,25 +324,25 @@ else
 	fail "tracked iperf3 client died during fw0 rejoin"
 fi
 
-# ── Phase 5: Wait for "Takeover ready: yes" on fw0 ──────────────────
+# ── Phase 5: Wait for "Takeover ready: yes" on every RG of fw0 (#19522) ──
 
-info "Waiting for fw0 to reach 'Takeover ready: yes' (max ${TAKEOVER_WAIT}s)"
+info "Waiting for fw0 to reach 'Takeover ready: yes' on every RG (max ${TAKEOVER_WAIT}s)"
 
 takeover_ready=false
 for i in $(seq 1 "$TAKEOVER_WAIT"); do
 	status=$(incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
-	if echo "$status" | grep -qi "Takeover ready.*yes"; then
+	if printf '%s\n' "$status" | deploy_takeover_ready_every_rg; then
 		takeover_ready=true
-		info "fw0 takeover ready after ${i}s"
+		info "fw0 takeover ready for every RG after ${i}s"
 		break
 	fi
 	sleep 1
 done
 
 if $takeover_ready; then
-	pass "fw0 is takeover-ready (sync hold released)"
+	pass "fw0 is takeover-ready for every RG (sync hold released)"
 else
-	fail "fw0 did not reach 'Takeover ready: yes' within ${TAKEOVER_WAIT}s"
+	fail "fw0 did not reach 'Takeover ready: yes' for every RG within ${TAKEOVER_WAIT}s"
 fi
 
 # ── Phase 6: Verify session sync fw1 → fw0 ──────────────────────────

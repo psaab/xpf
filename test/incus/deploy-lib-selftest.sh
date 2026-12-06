@@ -8861,11 +8861,468 @@ PY
 	fi
 }
 
+# ── #19522 (H59-R2-F4 + H59-R2-F5): scoped per-RG rejoin & takeover-ready ──
+# test-ha-crash.sh previously evaluated no-auto-preempt rejoin with unscoped
+# `grep -q "node0.*secondary"`, which passed on partial preemption (RG0
+# secondary, RG1 primary) and on `secondary-hold` (prefix match). Sibling
+# return-crash smokes (test-double-failover.sh, test-chained-crash.sh) waited
+# on unscoped `grep -qi "Takeover ready.*yes"`, which RG0 alone satisfied
+# before data RGs (RG1/RG2) finished userspace/VIP readiness checks.
+
+test_rejoin_secondary_hold_and_partial_preempt_19522() {
+	local partial_preempt all_hold one_hold dup_row dup_rg stray_row clean_sec clean_crlf
+	local committed_fixture="$SCRIPT_DIR/../fixtures/ha-assurance/rg1-failback-mid-node1-18686.status"
+	local missing=()
+
+	partial_preempt=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 2
+node0  200      primary        no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=active vrrp-master=none
+node1  100      secondary      no       no       None
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+EOF
+	)
+
+	all_hold=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary-hold no       no       None
+  Takeover ready: no (sync hold)
+node1  100      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary-hold no       no       None
+  Takeover ready: no (sync hold)
+node1  100      primary        no       no       None
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary-hold no       no       None
+  Takeover ready: no (sync hold)
+node1  100      primary        no       no       None
+EOF
+	)
+
+	one_hold=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+node1  100      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary-hold no       no       None
+node1  100      primary        no       no       None
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary      no       no       None
+node1  100      primary        no       no       None
+EOF
+	)
+
+	dup_row=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      primary        no       no       None
+node0  200      secondary      no       no       None
+EOF
+	)
+
+	dup_rg=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+EOF
+	)
+
+	stray_row=$(cat <<'EOF'
+node0  200      secondary      no       no       None
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+EOF
+	)
+
+	clean_sec=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+EOF
+	)
+	clean_crlf=$(printf '%s\n' "$clean_sec" | sed 's/$/\r/')
+
+	# Counterfactuals: retired `grep -q "node0.*secondary"` falsely matched every one.
+	printf '%s\n' "$partial_preempt" | grep -q "node0.*secondary" || missing+=("counterfactual(partial_preempt)")
+	printf '%s\n' "$all_hold" | grep -q "node0.*secondary" || missing+=("counterfactual(all_hold)")
+	printf '%s\n' "$one_hold" | grep -q "node0.*secondary" || missing+=("counterfactual(one_hold)")
+
+	# Scoped predicate must reject partial preemption, secondary-hold, and malformed blocks.
+	! (printf '%s\n' "$partial_preempt" | deploy_node_role_every_rg_ok node0 secondary) || missing+=("accepted-partial-preempt-as-secondary")
+	! (printf '%s\n' "$partial_preempt" | deploy_node_role_every_rg_ok node0 primary) || missing+=("accepted-partial-preempt-as-primary")
+	! (printf '%s\n' "$all_hold" | deploy_node_role_every_rg_ok node0 secondary) || missing+=("accepted-all-secondary-hold")
+	! (printf '%s\n' "$all_hold" | deploy_node_role_every_rg_ok node0 primary) || missing+=("accepted-all-secondary-hold-as-primary")
+	! (printf '%s\n' "$one_hold" | deploy_node_role_every_rg_ok node0 secondary) || missing+=("accepted-one-secondary-hold")
+	! (printf '%s\n' "$dup_row" | deploy_node_role_every_rg_ok node0 secondary) || missing+=("accepted-duplicate-node-row")
+	! (printf '%s\n' "$dup_rg" | deploy_node_role_every_rg_ok node0 secondary) || missing+=("accepted-duplicate-rg-header")
+	! (printf '%s\n' "$stray_row" | deploy_node_role_every_rg_ok node0 secondary) || missing+=("accepted-stray-node-row")
+
+	# Real committed mid-failback capture: node0 split (secondary/primary/secondary),
+	# node1 split with secondary-hold on RG1.
+	if [[ ! -r "$committed_fixture" ]]; then
+		missing+=("missing-committed-fixture")
+	else
+		grep -q "node0.*secondary" "$committed_fixture" || missing+=("counterfactual(committed-node0)")
+		grep -q "node1.*secondary" "$committed_fixture" || missing+=("counterfactual(committed-node1)")
+		! deploy_node_role_every_rg_ok node0 secondary <"$committed_fixture" || missing+=("accepted-committed-node0-secondary")
+		! deploy_node_role_every_rg_ok node0 primary <"$committed_fixture" || missing+=("accepted-committed-node0-primary")
+		! deploy_node_role_every_rg_ok node1 secondary <"$committed_fixture" || missing+=("accepted-committed-node1-secondary")
+		! deploy_node_role_every_rg_ok node1 primary <"$committed_fixture" || missing+=("accepted-committed-node1-primary")
+	fi
+
+	# Clean 3-RG secondary rejoin (and CRLF variant) must pass.
+	printf '%s\n' "$clean_sec" | deploy_node_role_every_rg_ok node0 secondary || missing+=("rejected-clean-secondary")
+	printf '%s\n' "$clean_sec" | deploy_node_role_every_rg_ok node1 primary || missing+=("rejected-clean-primary")
+	printf '%s\n' "$clean_crlf" | deploy_node_role_every_rg_ok node0 secondary || missing+=("rejected-clean-crlf")
+
+	if ((${#missing[@]} == 0)); then
+		ok "rejoin per-RG role oracle (#19522): rejects partial preemption, secondary-hold, committed split, and malformed rows; accepts clean 3-RG rejoin"
+	else
+		bad "rejoin per-RG role oracle (#19522): ${missing[*]}"
+	fi
+}
+
+test_takeover_ready_every_rg_19522() {
+	local rg0_yes_data_no rg0_yes_rg1_no_rg2_yes reason_yes yes_suffix
+	local missing_line dup_line stray_line dup_rg all_yes all_yes_crlf
+	local committed_fixture="$SCRIPT_DIR/../fixtures/ha-assurance/rg1-failback-mid-node1-18686.status"
+	local fn_src out_fail out_pass rc_fail rc_pass missing=()
+
+	rg0_yes_data_no=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: no (userspace helper not ready)
+  Transfer ready: no (userspace helper not ready)
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: no (takeover hold: 4s of 10s remaining)
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+EOF
+	)
+
+	rg0_yes_rg1_no_rg2_yes=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+node1  100      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: no (userspace XSK not live)
+node1  100      primary        no       no       None
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+node1  100      primary        no       no       None
+EOF
+	)
+
+	reason_yes=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: no (peer yes)
+EOF
+	)
+
+	yes_suffix=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes (pending)
+EOF
+	)
+
+	missing_line=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Transfer ready: yes
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+EOF
+	)
+
+	dup_line=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: no (sync hold)
+  Takeover ready: yes
+EOF
+	)
+
+	stray_line=$(cat <<'EOF'
+  Takeover ready: yes
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+EOF
+	)
+
+	dup_rg=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+EOF
+	)
+
+	all_yes=$(cat <<'EOF'
+Redundancy group: 0 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+
+Redundancy group: 2 , Failover count: 1
+node0  200      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=inactive vrrp-master=none
+node1  100      primary        no       no       None
+EOF
+	)
+	all_yes_crlf=$(printf '%s\n' "$all_yes" | sed 's/$/\r/')
+
+	# Counterfactuals: retired `grep -qi "Takeover ready.*yes"` falsely matched mixed fixtures.
+	printf '%s\n' "$rg0_yes_data_no" | grep -qi "Takeover ready.*yes" || missing+=("counterfactual(rg0_yes_data_no)")
+	printf '%s\n' "$rg0_yes_rg1_no_rg2_yes" | grep -qi "Takeover ready.*yes" || missing+=("counterfactual(rg0_yes_rg1_no_rg2_yes)")
+
+	# Per-RG helper must reject every partial, malformed, or empty status.
+	! (printf '%s\n' "$rg0_yes_data_no" | deploy_takeover_ready_every_rg) || missing+=("accepted-rg0-yes-data-no")
+	! (printf '%s\n' "$rg0_yes_rg1_no_rg2_yes" | deploy_takeover_ready_every_rg) || missing+=("accepted-rg1-no")
+	! (printf '%s\n' "$reason_yes" | deploy_takeover_ready_every_rg) || missing+=("accepted-reason-with-yes")
+	! (printf '%s\n' "$yes_suffix" | deploy_takeover_ready_every_rg) || missing+=("accepted-yes-with-suffix")
+	! (printf '%s\n' "$missing_line" | deploy_takeover_ready_every_rg) || missing+=("accepted-missing-takeover-line")
+	! (printf '%s\n' "$dup_line" | deploy_takeover_ready_every_rg) || missing+=("accepted-dup-takeover-line")
+	! (printf '%s\n' "$stray_line" | deploy_takeover_ready_every_rg) || missing+=("accepted-stray-takeover-line")
+	! (printf '%s\n' "$dup_rg" | deploy_takeover_ready_every_rg) || missing+=("accepted-dup-rg-header")
+	! (printf '%s' "" | deploy_takeover_ready_every_rg) || missing+=("accepted-empty")
+	! (printf '%s\n' "Cluster not configured" | deploy_takeover_ready_every_rg) || missing+=("accepted-unconfigured")
+
+	# All-yes fixtures (including CRLF and real committed capture) must pass.
+	printf '%s\n' "$all_yes" | deploy_takeover_ready_every_rg || missing+=("rejected-all-yes")
+	printf '%s\n' "$all_yes_crlf" | deploy_takeover_ready_every_rg || missing+=("rejected-all-yes-crlf")
+	if [[ -r "$committed_fixture" ]]; then
+		deploy_takeover_ready_every_rg <"$committed_fixture" || missing+=("rejected-committed-all-yes")
+	else
+		missing+=("missing-committed-fixture")
+	fi
+
+	# Drive the real check_session_sync extracted from test-chained-crash.sh.
+	fn_src=$(awk '/^check_session_sync\(\) \{$/ { capture=1 } capture { print } capture && /^}$/ { exit }' "$SCRIPT_DIR/test-chained-crash.sh")
+	if [[ -z "$fn_src" ]]; then
+		missing+=("missing-check_session_sync")
+	else
+		rc_fail=0
+		out_fail=$(
+			OUT="$rg0_yes_data_no"
+			incus() { printf '%s\n' "$OUT"; }
+			pass() { printf 'PASS:%s\n' "$*"; }
+			fail() { printf 'FAIL:%s\n' "$*"; }
+			eval "$fn_src"
+			check_session_sync "mixed" "fw0"
+		) || rc_fail=$?
+		if ((rc_fail == 0)) || [[ "$out_fail" != FAIL:* ]]; then
+			missing+=("check_session_sync-accepted-mixed(rc=$rc_fail,out=$out_fail)")
+		fi
+		rc_pass=0
+		out_pass=$(
+			OUT="$all_yes"
+			incus() { printf '%s\n' "$OUT"; }
+			pass() { printf 'PASS:%s\n' "$*"; }
+			fail() { printf 'FAIL:%s\n' "$*"; }
+			eval "$fn_src"
+			check_session_sync "ready" "fw0"
+		) || rc_pass=$?
+		if ((rc_pass != 0)) || [[ "$out_pass" != PASS:* ]]; then
+			missing+=("check_session_sync-rejected-all-yes(rc=$rc_pass,out=$out_pass)")
+		fi
+	fi
+
+	if ((${#missing[@]} == 0)); then
+		ok "takeover-ready per-RG oracle (#19522): rejects RG0=yes/RG1=no, suffixes, missing/dup/empty; accepts all-yes and check_session_sync"
+	else
+		bad "takeover-ready per-RG oracle (#19522): ${missing[*]}"
+	fi
+}
+
+ha_unscoped_grep_census_problems_19522() {
+	local dir="$1" f base code n_sec n_pri n_tr n_sec1
+	for f in "$dir"/test-*.sh; do
+		[[ -r "$f" ]] || continue
+		base=$(basename "$f")
+		[[ "$base" == *-selftest.sh ]] && continue
+		code=$(grep -v '^[[:space:]]*#' "$f")
+		# Unscoped node[01].*(primary|secondary) greps (same-line Redundancy group:
+		# scoping such as test-failover.sh:2382 is allowed).
+		if awk '
+			/(^|[|;&([:space:]])e?grep[[:space:]]/ && /node(\[01\]|[01]).*(primary|secondary)/ && !/Redundancy group:/ { hit = 1 }
+			END { exit !hit }
+		' <<<"$code"; then
+			echo "${base}(unscoped-role-grep)"
+		fi
+		# Any grep for Takeover ready across HA smokes is unscoped over multi-RG output.
+		if awk '
+			{ low = tolower($0) }
+			low ~ /(^|[|;&([:space:]])e?grep[[:space:]]/ && low ~ /takeover.*ready/ { hit = 1 }
+			END { exit !hit }
+		' <<<"$code"; then
+			echo "${base}(unscoped-takeover-ready-grep)"
+		fi
+	done
+
+	# Positive site pins so required checks cannot be removed instead of scoped.
+	if [[ ! -r "$dir/test-ha-crash.sh" ]]; then
+		echo "test-ha-crash.sh(missing)"
+	else
+		code=$(grep -v '^[[:space:]]*#' "$dir/test-ha-crash.sh")
+		n_sec=$(grep -c 'deploy_node_role_every_rg_ok node0 secondary' <<<"$code" || true)
+		n_pri=$(grep -c 'deploy_node_role_every_rg_ok node0 primary' <<<"$code" || true)
+		((n_sec >= 3 && n_pri >= 3)) || echo "test-ha-crash.sh(missing-rejoin-role-pin)"
+	fi
+	if [[ ! -r "$dir/test-double-failover.sh" ]]; then
+		echo "test-double-failover.sh(missing)"
+	else
+		code=$(grep -v '^[[:space:]]*#' "$dir/test-double-failover.sh")
+		n_tr=$(grep -c 'deploy_takeover_ready_every_rg' <<<"$code" || true)
+		n_sec=$(grep -c 'deploy_node_role_every_rg_ok node0 secondary' <<<"$code" || true)
+		((n_tr >= 1 && n_sec >= 1)) || echo "test-double-failover.sh(missing-takeover-ready-pin)"
+	fi
+	if [[ ! -r "$dir/test-chained-crash.sh" ]]; then
+		echo "test-chained-crash.sh(missing)"
+	else
+		code=$(grep -v '^[[:space:]]*#' "$dir/test-chained-crash.sh")
+		n_tr=$(grep -c 'deploy_takeover_ready_every_rg' <<<"$code" || true)
+		n_sec=$(grep -c 'deploy_node_role_every_rg_ok node0 secondary' <<<"$code" || true)
+		n_sec1=$(grep -c 'deploy_node_role_every_rg_ok node1 secondary' <<<"$code" || true)
+		((n_tr >= 2 && n_sec >= 1 && n_sec1 >= 1)) || echo "test-chained-crash.sh(missing-takeover-ready-pin)"
+	fi
+}
+
+test_ha_smoke_unscoped_grep_census_19522() {
+	local real fixture problems f missing=()
+	real=$(ha_unscoped_grep_census_problems_19522 "$SCRIPT_DIR")
+	[[ -z "$real" ]] || missing+=("real smokes: $(tr '\n' ' ' <<<"$real")")
+
+	fixture=$(mktemp -d)
+	for f in "$SCRIPT_DIR"/test-*.sh; do
+		[[ -r "$f" ]] || continue
+		[[ "$(basename "$f")" == *-selftest.sh ]] && continue
+		cp "$f" "$fixture/$(basename "$f")"
+	done
+	# Negative controls: reverting any banned pattern or dropping pins must fail.
+	# shellcheck disable=SC2016 # literal harness lines, not expansions
+	printf '%s\n' 'if echo "$fw0_status" | grep -q "node0.*secondary"; then :; fi' >>"$fixture/test-ha-crash.sh"
+	# shellcheck disable=SC2016
+	printf '%s\n' "if echo \"\$fw1_status\" | grep -qE 'node1.*primary'; then :; fi" >>"$fixture/test-chained-crash.sh"
+	# shellcheck disable=SC2016
+	printf '%s\n' 'if echo "$status" | grep -qi "Takeover ready.*yes"; then :; fi' >>"$fixture/test-double-failover.sh"
+	sed -i 's/deploy_takeover_ready_every_rg/true/g' "$fixture/test-chained-crash.sh"
+	sed -i 's/deploy_node_role_every_rg_ok node0 secondary/true/g' "$fixture/test-ha-crash.sh"
+	problems=$(ha_unscoped_grep_census_problems_19522 "$fixture")
+	rm -rf "$fixture"
+
+	for f in \
+		"test-ha-crash.sh(unscoped-role-grep)" \
+		"test-chained-crash.sh(unscoped-role-grep)" \
+		"test-double-failover.sh(unscoped-takeover-ready-grep)" \
+		"test-chained-crash.sh(missing-takeover-ready-pin)" \
+		"test-ha-crash.sh(missing-rejoin-role-pin)"; do
+		[[ "$problems" == *"$f"* ]] || missing+=("control not flagged: $f")
+	done
+
+	if ((${#missing[@]} == 0)); then
+		ok "HA smoke unscoped-grep census (#19522): all test-*.sh clean, site pins present, 5 revert controls caught"
+	else
+		bad "HA smoke unscoped-grep census (#19522): ${missing[*]}"
+	fi
+}
+
 test_key_id_derivation_and_active_json_parser_18991
 test_verify_key_id_parity_end_to_end_18991
 test_key_id_parity_wiring_and_gate_cell_18991
 test_held_cell_lock_preflight_19520
 test_held_cell_lock_preflight_static_audit_19520
+test_rejoin_secondary_hold_and_partial_preempt_19522
+test_takeover_ready_every_rg_19522
+test_ha_smoke_unscoped_grep_census_19522
 echo "----------------------------------------"
 echo "deploy-lib selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

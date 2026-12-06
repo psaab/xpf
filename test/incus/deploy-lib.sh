@@ -1077,11 +1077,67 @@ deploy_node_role_every_rg_ok() {
 	local node="${1:?deploy_node_role_every_rg_ok: node required}"
 	local role="${2:?deploy_node_role_every_rg_ok: role required}"
 	awk -v node="$node" -v role="$role" '
-		/^Redundancy group:[[:space:]]/ { rg = $3; seen[rg] = 1; next }
-		$1 == node { if (rg != "" && $3 == role) { ok[rg] = 1 } }
+		{ sub(/\r$/, "") }
+		/^Redundancy group:[[:space:]]/ {
+			rg = $3
+			if (rg !~ /^[0-9]+$/) { bad = 1; next }
+			seen[rg]++
+			next
+		}
+		$1 == node {
+			if (rg == "") { bad = 1; next }
+			rows[rg]++
+			if ($3 == role) { ok[rg] = 1 }
+		}
 		END {
+			if (bad) { exit 1 }
 			n = 0
-			for (g in seen) { n++; if (!(g in ok)) { exit 1 } }
+			for (g in seen) {
+				n++
+				if (seen[g] != 1 || rows[g] != 1 || !(g in ok)) { exit 1 }
+			}
+			if (n == 0) { exit 1 }
+			exit 0
+		}
+	'
+}
+
+# deploy_takeover_ready_every_rg reads `show chassis cluster status` on stdin
+# and succeeds ONLY IF at least one redundancy group is present AND EVERY
+# redundancy group reports exactly one `Takeover ready: yes` sub-line (no
+# trailing reason/hold suffix).
+#
+# #19522 (H59-R2-F5): `show chassis cluster status` prints an independent
+# `  Takeover ready: <yes|no (...)>` line for every RG. RG0 bypasses userspace
+# dataplane and VIP readiness checks, so RG0 structurally reaches
+# `Takeover ready: yes` before data RGs (RG1/RG2). An unscoped
+# `grep -qi "Takeover ready.*yes"` is therefore satisfied by RG0 alone while
+# RG1/RG2 still report `Takeover ready: no (...)`, causing return-crash smokes
+# to pass the takeover-ready gate and crash the peer prematurely.
+deploy_takeover_ready_every_rg() {
+	awk '
+		{ sub(/\r$/, "") }
+		/^Redundancy group:[[:space:]]/ {
+			rg = $3
+			if (rg !~ /^[0-9]+$/) { bad = 1; next }
+			seen[rg]++
+			next
+		}
+		/^[[:space:]]*Takeover[[:space:]]+ready:[[:space:]]*/ {
+			if (rg == "") { bad = 1; next }
+			count[rg]++
+			val = $0
+			sub(/^[[:space:]]*Takeover[[:space:]]+ready:[[:space:]]*/, "", val)
+			sub(/[[:space:]]+$/, "", val)
+			if (tolower(val) == "yes") { ok[rg] = 1 }
+		}
+		END {
+			if (bad) { exit 1 }
+			n = 0
+			for (g in seen) {
+				n++
+				if (seen[g] != 1 || count[g] != 1 || !(g in ok)) { exit 1 }
+			}
 			if (n == 0) { exit 1 }
 			exit 0
 		}

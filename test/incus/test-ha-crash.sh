@@ -490,12 +490,14 @@ fi
 # Wait for cluster to stabilize
 sleep 10
 
-# Verify fw0 is secondary (no auto-preempt)
+# Verify fw0 is secondary for every RG (no auto-preempt, #19522)
 fw0_status=$(incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
-if echo "$fw0_status" | grep -q "node0.*secondary"; then
-	pass "phase1: fw0 rejoined as secondary"
+if printf '%s\n' "$fw0_status" | deploy_node_role_every_rg_ok node0 secondary; then
+	pass "phase1: fw0 rejoined as secondary for every RG (no auto-preempt)"
+elif printf '%s\n' "$fw0_status" | deploy_node_role_every_rg_ok node0 primary; then
+	fail "phase1: fw0 auto-preempted to primary (should stay secondary)"
 else
-	fail "phase1: fw0 did not rejoin as secondary"
+	fail "phase1: fw0 did not rejoin as secondary for every RG"
 fi
 
 # Check no dual-active
@@ -612,12 +614,14 @@ fi
 # Wait for cluster to stabilize
 sleep 10
 
-# Verify fw0 is secondary
+# Verify fw0 is secondary for every RG (no auto-preempt, #19522)
 fw0_status=$(incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
-if echo "$fw0_status" | grep -q "node0.*secondary"; then
-	pass "phase2: fw0 rejoined as secondary after daemon restart"
+if printf '%s\n' "$fw0_status" | deploy_node_role_every_rg_ok node0 secondary; then
+	pass "phase2: fw0 rejoined as secondary for every RG after daemon restart"
+elif printf '%s\n' "$fw0_status" | deploy_node_role_every_rg_ok node0 primary; then
+	fail "phase2: fw0 auto-preempted to primary after daemon restart (should stay secondary)"
 else
-	fail "phase2: fw0 did not rejoin as secondary"
+	fail "phase2: fw0 did not rejoin as secondary for every RG after daemon restart"
 fi
 
 # Check no dual-active
@@ -718,15 +722,15 @@ for cycle in $(seq 1 "$CRASH_CYCLES"); do
 	# Check no dual-active
 	check_no_dual_active "phase3-cycle${cycle}"
 
-	# Verify fw0 is in cluster (primary or secondary — after rapid
-	# force-stop cycles, election may resolve either way)
+	# Verify fw0 is in cluster (primary or secondary for every RG — after rapid
+	# force-stop cycles, election may resolve either way, #19522)
 	fw0_status=$(incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
-	if echo "$fw0_status" | grep -q "node0.*secondary"; then
-		pass "phase3-cycle${cycle}: fw0 rejoined as secondary"
-	elif echo "$fw0_status" | grep -q "node0.*primary"; then
-		pass "phase3-cycle${cycle}: fw0 rejoined as primary (preempted)"
+	if printf '%s\n' "$fw0_status" | deploy_node_role_every_rg_ok node0 secondary; then
+		pass "phase3-cycle${cycle}: fw0 rejoined as secondary for every RG"
+	elif printf '%s\n' "$fw0_status" | deploy_node_role_every_rg_ok node0 primary; then
+		pass "phase3-cycle${cycle}: fw0 rejoined as primary for every RG (preempted)"
 	else
-		fail "phase3-cycle${cycle}: fw0 cluster status unclear"
+		fail "phase3-cycle${cycle}: fw0 cluster status unclear for one or more RGs"
 		cycle_failures=$((cycle_failures + 1))
 	fi
 
