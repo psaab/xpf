@@ -1025,17 +1025,19 @@ func (d *Daemon) initEventEngine() {
 	if d.eventEngine != nil {
 		return
 	}
-	d.eventEngine = eventengine.New(d.store, func(ctx context.Context, comment string) (*config.Config, error) {
+	d.eventEngine = eventengine.NewWithAuthority(d.store, func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error) {
 		// #19108: refuse autonomous event-engine commits once daemon shutdown
 		// has fenced background applies, so Tier 2's own VIP/FRR/dataplane
 		// teardown cannot trigger a mid-shutdown commitAndApply.
 		if d.applyFencedForBackground() {
 			return nil, context.Canceled
 		}
-		// #6808: the event engine is an autonomous system committer with no
-		// config-lock session, so it states that explicitly. It must never be
-		// the zero authority, which is rejected.
-		return d.commitAndApply(ctx, configstore.InternalCommitterAs("system:event-engine"), comment, peerSyncNever)
+		// #19262: carry the holder-bound, epoch-bound, candidate-generation-
+		// pinned CommitAuthority minted by eventengine under its exclusive
+		// system:event-engine:<id> config lock (journal principal
+		// "system:event-engine") so a lock turnover or foreign edit can never
+		// be promoted under system:event-engine.
+		return d.commitAndApply(ctx, authority, comment, peerSyncNever)
 	})
 	if d.store != nil {
 		d.eventEngine.SetPublishEnabled(!d.store.ClusterReadOnly())

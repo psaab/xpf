@@ -99,6 +99,15 @@ const (
 	// authorityHolder is a transport session that passed the holder gate, bound
 	// to the holder identity AND the epoch observed at that moment.
 	authorityHolder
+	// authoritySystemHolder is an autonomous internal subsystem (such as the
+	// event engine) holding a reserved exclusive config lock (#19262). Like
+	// authorityHolder, it is bound to the exact holder identity, holder epoch,
+	// rollback-discard generation, and staged candidate generation so a lock
+	// turnover (clear system config-lock) or intervening candidate edit refuses
+	// promotion instead of committing foreign edits under the system principal.
+	// Unlike authorityHolder, IsInternal() remains true so autonomous-commit
+	// bookkeeping (such as advisory baseline invalidation) stays intact.
+	authoritySystemHolder
 )
 
 // CommitAuthority states whose authority a commit transaction runs under, and
@@ -144,6 +153,14 @@ type CommitAuthority struct {
 	// InternalCommitter authorities leave it zero and are fenced by
 	// the daemon's PromotionStale check instead.
 	discardGen uint64
+	// candidateGenBound pins this authority to one exact staged candidate
+	// generation (#19262). Unlike gateBound (which re-prices a moved candidate
+	// for an operator login class), a pinned autonomous authority refuses
+	// promotion outright with ErrCommitCandidateChanged if ANY mutation moved
+	// the candidate after the batch finished staging and CommitCheck — even an
+	// internal "" edit that bypassed ensureHolderLocked.
+	candidateGenBound  bool
+	pinnedCandidateGen uint64
 	// gateBound records that the transport interceptor priced the
 	// candidate's group-expanded paths for gateClass (#16611) against
 	// gateCandidateGen / gateActive. verifyCommitAuthorityLocked refuses
@@ -187,10 +204,11 @@ func (a CommitAuthority) isBootstrapImport() bool {
 
 // IsInternal reports whether a is the system/daemon authority. Exported for the
 // daemon's logging and for tests asserting which authority a path used. An
-// epoch-bound internal authority (#15208) is still internal: it carries no
-// config-lock session and journals under its minting principal.
+// epoch-bound internal authority (#15208) and a holder-bound system authority
+// (#19262) are still internal: they represent autonomous system committers
+// rather than operator transport sessions.
 func (a CommitAuthority) IsInternal() bool {
-	return a.kind == authorityInternal || a.kind == authorityInternalEpochBound
+	return a.kind == authorityInternal || a.kind == authorityInternalEpochBound || a.kind == authoritySystemHolder
 }
 
 // SessionID returns the config session this authority is bound to, or "" for an
@@ -231,11 +249,24 @@ func (s *Store) verifyCommitAuthorityLocked(a CommitAuthority) error {
 				ErrConfigHolderTurnover, a.epoch, s.effectiveHolderLocked(), s.holderEpoch)
 		}
 		return s.verifyGateBindingLocked(a)
-	case authorityHolder:
+	case authorityHolder, authoritySystemHolder:
 		holder := s.effectiveHolderLocked()
 		if holder != a.sessionID || s.holderEpoch != a.epoch {
 			return fmt.Errorf("%w (authorized for session %q at holder epoch %d; now %q at epoch %d)",
 				ErrConfigHolderTurnover, a.sessionID, a.epoch, holder, s.holderEpoch)
+		}
+		if a.candidateGenBound {
+			// #19262: check cluster read-only BEFORE the pinned candidateGen
+			// mismatch so an RG0 demotion + SyncApplyGated reset while parked
+			// on applySem surfaces ErrClusterReadOnly (preserving #10874 HA
+			// deferral) instead of ErrCommitCandidateChanged.
+			if err := s.ensureWritableLocked(); err != nil {
+				return err
+			}
+			if s.candidateGen != a.pinnedCandidateGen {
+				return fmt.Errorf("%w (pinned generation %d, current %d)",
+					ErrCommitCandidateChanged, a.pinnedCandidateGen, s.candidateGen)
+			}
 		}
 		return s.verifyGateBindingLocked(a)
 	default:
@@ -264,7 +295,7 @@ func (s *Store) verifyCommitAuthorityLocked(a CommitAuthority) error {
 // records the new value and promotes normally.
 func (s *Store) verifyRollbackDiscardLocked(a CommitAuthority) error {
 	switch a.kind {
-	case authorityHolder, authorityInternalEpochBound:
+	case authorityHolder, authorityInternalEpochBound, authoritySystemHolder:
 		if a.discardGen != s.rollbackDiscardGen {
 			return fmt.Errorf("%w (authority minted at rollback-discard generation %d, current %d)",
 				ErrCommitConfirmedRolledBack, a.discardGen, s.rollbackDiscardGen)
@@ -400,6 +431,46 @@ func (s *Store) AuthorizeCommitAs(sessionID, principal string) (CommitAuthority,
 	}, nil
 }
 
+// AuthorizeSystemCommitAs verifies that holder currently owns an exclusive
+// reserved system config lock (prefix ReservedSystemHolderPrefix) and mints a
+// holder-bound, epoch-bound, candidate-generation-pinned CommitAuthority
+// together with the exact candidateGen observed under the same store lock
+// acquisition (#19262).
+//
+// Because the minted authority pins holder, holderEpoch, rollbackDiscardGen,
+// and candidateGen, promotion refuses with ErrConfigHolderTurnover if the lock
+// was cleared/taken over (for example via clear system config-lock while
+// waiting on applySem) and refuses with ErrCommitCandidateChanged if ANY edit
+// mutated the candidate after staging. Neither sentinel feeds the daemon's
+// commitWithGenBinding retry loop, so foreign edits can never be adopted and
+// promoted under principal.
+func (s *Store) AuthorizeSystemCommitAs(holder, principal string) (CommitAuthority, uint64, error) {
+	if !strings.HasPrefix(holder, ReservedSystemHolderPrefix) ||
+		strings.TrimSpace(strings.TrimPrefix(holder, ReservedSystemHolderPrefix)) == "" {
+		return CommitAuthority{}, 0, fmt.Errorf("%w: system commit authority requires a reserved system holder", ErrConfigLockedByOther)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureWritableLocked(); err != nil {
+		return CommitAuthority{}, 0, err
+	}
+	if err := s.ensureHolderLocked(holder); err != nil {
+		return CommitAuthority{}, 0, err
+	}
+	if !s.configDir || s.exclusiveHolder != holder || s.candidate == nil {
+		return CommitAuthority{}, 0, fmt.Errorf("%w", ErrConfigLockedByOther)
+	}
+	return CommitAuthority{
+		kind:               authoritySystemHolder,
+		sessionID:          holder,
+		journalPrincipal:   principal,
+		epoch:              s.holderEpoch,
+		discardGen:         s.rollbackDiscardGen,
+		candidateGenBound:  true,
+		pinnedCandidateGen: s.candidateGen,
+	}, s.candidateGen, nil
+}
+
 // WithCommitGate binds this authority to the candidate the transport
 // interceptor priced for class at gateCandidateGen (#16611). The cfg
 // and active arguments are the priced snapshots the interceptor
@@ -409,7 +480,7 @@ func (s *Store) AuthorizeCommitAs(sessionID, principal string) (CommitAuthority,
 // unaffected). Calling it on an internal authority is a no-op: system
 // committers carry no login class to price.
 func (a CommitAuthority) WithCommitGate(cfg *config.Config, class string, candidateGen uint64, active *config.ConfigTree) CommitAuthority {
-	if class == "" || a.kind == authorityInternal || a.kind == authorityUnset {
+	if class == "" || a.kind == authorityInternal || a.kind == authoritySystemHolder || a.kind == authorityUnset {
 		return a
 	}
 	a.gateBound = true

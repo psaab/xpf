@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"log/slog"
+	"strings"
 	"sync"
 
+	"github.com/psaab/xpf/pkg/configstore"
 	"google.golang.org/grpc/stats"
 )
 
@@ -129,5 +131,11 @@ func connSessionID(ctx context.Context) string {
 	if sess, ok := ctx.Value(connSessionKey).(*connSession); ok && sess != nil && sess.id != "" {
 		return sess.id
 	}
-	return peerSessionID(ctx)
+	id := peerSessionID(ctx)
+	// #19262: defense-in-depth — a fallback peer address must never collide
+	// with the reserved "system:" config-lock holder namespace.
+	if strings.HasPrefix(id, configstore.ReservedSystemHolderPrefix) {
+		return "peer:" + id
+	}
+	return id
 }

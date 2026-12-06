@@ -43,14 +43,16 @@ func (d *Daemon) bootstrapFromFile() error {
 		return fmt.Errorf("config file %q is empty", d.opts.ConfigFile)
 	}
 
-	// Import into the store: enter config mode, load, commit.
+	// Import into the store: enter exclusive config mode under a reserved
+	// bootstrap holder (#19262), load, commit, and release on every exit path.
 	// Commit() handles compilation (including ${node} variable expansion
 	// when nodeID is set on the store for cluster mode).
-	if err := d.store.EnterConfigure(); err != nil {
+	holder, err := d.store.EnterConfigureSystem(configstore.BootstrapHolder)
+	if err != nil {
 		return fmt.Errorf("enter configure: %w", err)
 	}
-	if err := d.store.LoadOverride(string(data)); err != nil {
-		d.store.ExitConfigure()
+	defer d.store.ExitConfigureSession(holder)
+	if err := d.store.LoadOverrideAs(holder, string(data)); err != nil {
 		return fmt.Errorf("load override: %w", err)
 	}
 	// #4183: run the SAME device-map strand-management preflight an
@@ -73,7 +75,6 @@ func (d *Daemon) bootstrapFromFile() error {
 	cand, gen, cerr := d.store.CompileCandidateGenAs(bootstrap)
 	if cerr == nil {
 		if perr := d.deviceMapCommitPreflight(cand, nil); perr != nil {
-			d.store.ExitConfigure()
 			slog.Error("bootstrap config REJECTED: its device-map would strand management on next "+
 				"boot; NOT committing — staying in lifeline-safe bootstrap mode. Fix the device-map "+
 				"and re-import.", "err", perr, "file", d.opts.ConfigFile)
@@ -81,13 +82,11 @@ func (d *Daemon) bootstrapFromFile() error {
 		}
 	}
 	if _, err := d.store.CommitWithDescriptionGenAs(bootstrap, "", gen); err != nil {
-		d.store.ExitConfigure()
 		return fmt.Errorf("commit: %w", err)
 	}
 	// Bootstrap does not present compiler reminders to an operator. Do not let
 	// this unattended promotion hide them from the first operator commit.
 	d.store.InvalidateScopedAdvisoryBaseline()
-	d.store.ExitConfigure()
 	slog.Info("configuration bootstrapped from file", "file", d.opts.ConfigFile)
 	return nil
 }
@@ -444,7 +443,7 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	// apply error: response handlers may return before presenting warnings,
 	// and the next commit can start as soon as this semaphore is released.
 	if compiled != nil && (applyErr != nil ||
-		(authority.IsInternal() && authority.JournalPrincipal() == "system:event-engine")) {
+		(authority.IsInternal() && authority.JournalPrincipal() == configstore.EventEnginePrincipal)) {
 		d.store.InvalidateScopedAdvisoryBaseline()
 	}
 	// #18758: release the commit's applySem hold BEFORE any one-shot

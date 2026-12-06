@@ -340,20 +340,43 @@ func (s *Store) UnsharedMarkDigest() (string, bool) {
 	return s.unshared.Digest, true
 }
 
-// CandidateEqualsActive reports whether the candidate tree is identical to
-// the active tree under the canonical (post-persist-round-trip) hash. It is
-// the no-change gate the event engine consults before committing a
-// remediation batch (#15022): a batch that restores values already active
-// produces a candidate equal to active, and committing it would push an
-// identical rollback-history entry and run a full apply for nothing.
-// Returns false when there is no candidate (not in configuration mode).
-func (s *Store) CandidateEqualsActive() bool {
+// CandidateEqualsActiveAs reports whether the candidate tree equals the active
+// tree under the canonical (post-persist-round-trip) hash while enforcing
+// writability, config-lock ownership, and staging generation continuity for a
+// non-empty sessionID (#15022, #19262).
+//
+// Checking ensureWritableLocked first preserves #10874 HA deferral when RG0
+// demotes mid-batch. Checking expectedDiscardGen and expectedCandidateGen
+// ensures a mid-batch PromoteRollback or SyncApplyGated reset (which replaces
+// s.candidate with s.active.Clone()) is reported as ErrCommitConfirmedRolledBack
+// or ErrCommitCandidateChanged instead of falsely returning (true, nil) and
+// letting the event engine skip remediation as a no-op with a 30s cooldown.
+func (s *Store) CandidateEqualsActiveAs(sessionID string, expectedDiscardGen, expectedCandidateGen uint64) (bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.candidate == nil || s.active == nil {
-		return false
+	if sessionID != "" {
+		if err := s.ensureWritableLocked(); err != nil {
+			return false, err
+		}
 	}
-	return guardedConfigHash(s.candidate) == guardedConfigHash(s.active)
+	if err := s.ensureHolderLocked(sessionID); err != nil {
+		return false, err
+	}
+	if sessionID != "" && (!s.configDir || s.effectiveHolderLocked() != sessionID) {
+		return false, fmt.Errorf("%w", ErrConfigLockedByOther)
+	}
+	if s.rollbackDiscardGen != expectedDiscardGen {
+		return false, fmt.Errorf("%w (staged at rollback-discard generation %d, current %d)",
+			ErrCommitConfirmedRolledBack, expectedDiscardGen, s.rollbackDiscardGen)
+	}
+	if expectedCandidateGen != 0 && s.candidateGen != expectedCandidateGen {
+		return false, fmt.Errorf("%w (staged generation %d, current %d)",
+			ErrCommitCandidateChanged, expectedCandidateGen, s.candidateGen)
+	}
+	if s.candidate == nil || s.active == nil {
+		return false, nil
+	}
+	return guardedConfigHash(s.candidate) == guardedConfigHash(s.active), nil
 }
 
 // ActiveTree returns a deep copy of the active configuration tree.

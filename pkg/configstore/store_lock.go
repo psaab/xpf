@@ -1,12 +1,74 @@
 package configstore
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 )
+
+// ReservedSystemHolderPrefix identifies config-lock holders owned by
+// autonomous internal subsystems (such as event-options remediation and
+// first-boot bootstrap). Transport session namespaces (gRPC "conn-...",
+// REST "rest-...", local CLI "local-cli") never share this prefix (#19262).
+const ReservedSystemHolderPrefix = "system:"
+
+// EventEnginePrincipal is the journal attribution for autonomous
+// event-options remediation commits (#19262).
+const EventEnginePrincipal = "system:event-engine"
+
+// EventEngineHolderPrefix is the reserved config-lock holder prefix for
+// autonomous event-options remediation batches (#19262).
+const EventEngineHolderPrefix = EventEnginePrincipal + ":"
+
+// BootstrapHolder is the reserved system principal prefix passed to
+// EnterConfigureSystem during first-boot config import
+// (daemon.bootstrapFromFile) (#19262).
+const BootstrapHolder = BootstrapPrincipal
+
+var systemHolderFallbackSeq atomic.Uint64
+
+// NewSystemConfigHolder allocates a unique, non-empty config-lock holder ID
+// under the reserved "system:" namespace for an internal subsystem (for
+// example, EventEnginePrincipal -> "system:event-engine:<32hex>") (#19262).
+// A unique per-batch token prevents a force-cleared or superseded batch from
+// colliding with a later batch or releasing another session's lock.
+func NewSystemConfigHolder(principal string) string {
+	principal = strings.TrimSpace(principal)
+	sub := strings.TrimSpace(strings.TrimPrefix(principal, ReservedSystemHolderPrefix))
+	if sub == "" {
+		sub = "internal"
+	}
+	prefix := ReservedSystemHolderPrefix + sub
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return prefix + ":" + hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("%s:seq-%d", prefix, systemHolderFallbackSeq.Add(1))
+}
+
+// EnterConfigureSystem acquires an exclusive configuration lock under a newly
+// allocated reserved system holder identity (e.g. "system:event-engine:<hex>")
+// and returns that holder token (#19262). Callers MUST pass the returned token
+// to all session-scoped mutations, CommitCheckAs, CandidateEqualsActiveAs,
+// AuthorizeSystemCommitAs, and defer ExitConfigureSession(holder) so:
+//   - no named gRPC, REST, or local-CLI session can mutate, rollback, or
+//     commit the candidate while the batch holds the lock;
+//   - a force-clear (clear system config-lock) invalidates the batch cleanly
+//     and prevents ExitConfigureSession(holder) from releasing a successor's
+//     lock.
+func (s *Store) EnterConfigureSystem(principal string) (string, error) {
+	holder := NewSystemConfigHolder(principal)
+	if err := s.enterConfigureExclusive(holder); err != nil {
+		return "", err
+	}
+	return holder, nil
+}
 
 // ensureWritableLocked returns ErrClusterReadOnly when the store is in
 // cluster read-only mode (a non-RG0-primary / secondary node; config
@@ -162,6 +224,15 @@ func (s *Store) EnterConfigure() error {
 // EnterConfigureSession enters configuration mode with a session identifier.
 // If the same session already holds the lock, it's a no-op.
 func (s *Store) EnterConfigureSession(sessionID string) error {
+	if sessionID != "" {
+		trimmed := strings.TrimSpace(sessionID)
+		if trimmed == "" {
+			return fmt.Errorf("configuration session ID must not be whitespace-only")
+		}
+		if strings.HasPrefix(trimmed, ReservedSystemHolderPrefix) {
+			return fmt.Errorf("configuration session ID %q uses reserved system prefix %q", sessionID, ReservedSystemHolderPrefix)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
@@ -206,10 +277,25 @@ func (s *Store) EnterConfigureSession(sessionID string) error {
 
 // EnterConfigureExclusive enters exclusive configuration mode.
 func (s *Store) EnterConfigureExclusive(holder string) error {
+	if strings.HasPrefix(strings.TrimSpace(holder), ReservedSystemHolderPrefix) {
+		return fmt.Errorf("configuration holder %q uses reserved system prefix %q", holder, ReservedSystemHolderPrefix)
+	}
+	return s.enterConfigureExclusive(holder)
+}
+
+func (s *Store) enterConfigureExclusive(holder string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
 		return err
+	}
+	// #19262: exclusive configuration mode MUST record a real non-empty
+	// holder; allowing "" here would leave effectiveHolderLocked()=="" and
+	// reopen the empty-holder mutation bypass in ensureHolderLocked. Checked
+	// before s.configDir so empty/whitespace holders consistently fail with
+	// this validation error without touching stale-lease reclaim.
+	if strings.TrimSpace(holder) == "" {
+		return fmt.Errorf("exclusive configuration mode requires a non-empty holder")
 	}
 	if s.configDir {
 		// #9119: allow re-entry by the SAME exclusive holder, and treat it as
@@ -239,7 +325,7 @@ func (s *Store) EnterConfigureExclusive(holder string) error {
 		// failure to acquire the stronger lock is worse than a refusal, so a
 		// shared holder asking for exclusive falls through and is refused --
 		// which is what it already did before this change.
-		if holder != "" && s.exclusiveHolder == holder {
+		if s.exclusiveHolder == holder {
 			s.configLockAt = time.Now()
 			return nil
 		}

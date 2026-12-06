@@ -91,6 +91,13 @@ import (
 //     is the only genuine rejection.
 type CommitFn func(ctx context.Context, comment string) (*config.Config, error)
 
+// AuthorizedCommitFn is the authority-bearing counterpart of CommitFn (#19262).
+// Production daemon wiring uses NewWithAuthority so applyOnce hands its
+// holder-bound, epoch-bound, candidate-generation-pinned CommitAuthority
+// directly into commitAndApply — closing both empty-holder candidate
+// interference and lock-turnover substitution.
+type AuthorizedCommitFn func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
+
 // Maximum promoted event-options commits in a rolling window, shared
 // across all policies (#10871). A budget-denied action is deferred until
 // the oldest slot expires instead of being dropped (#15021).
@@ -335,10 +342,11 @@ func newPolicyRuntime() *policyRuntime {
 
 // Engine evaluates event-options policies against RPM events.
 type Engine struct {
-	mu       sync.Mutex
-	policies []*config.EventPolicy
-	store    *configstore.Store
-	commitFn CommitFn
+	mu           sync.Mutex
+	policies     []*config.EventPolicy
+	store        *configstore.Store
+	commitFn     CommitFn
+	commitAuthFn AuthorizedCommitFn
 
 	// authzCfg and enforcePlantClass are refreshed atomically with Apply. The
 	// worker snapshots them under e.mu immediately before candidate mutation so
@@ -449,6 +457,13 @@ type Engine struct {
 	// single nil-check is negligible.
 	afterDrainFn func()
 
+	// beforeCandidateCheckFn is a test-only seam (#19262). When non-nil,
+	// applyOnce invokes it after CommitCheckAs and before
+	// CandidateEqualsActiveAs while holding its exclusive system config lock,
+	// allowing deterministic tests of concurrent API/gRPC/CLI mutation and
+	// rollback attempts mid-batch.
+	beforeCandidateCheckFn func()
+
 	// Injectable retry-backoff timer for tests; nil means newRetryTimer
 	// (backed by time.NewTimer). Returns the fire channel plus a stop func
 	// that releases the underlying timer when the retry is cancelled before
@@ -529,6 +544,16 @@ func New(store *configstore.Store, commitFn CommitFn) *Engine {
 		lifeCancel:    cancel,
 	}
 	e.publishEnabled.Store(true)
+	return e
+}
+
+// NewWithAuthority creates an event engine whose daemon commit callback
+// receives the holder- and candidate-generation-pinned CommitAuthority minted
+// by applyOnce (#19262). Production daemon wiring uses this constructor;
+// New(store, commitFn) stays available for legacy callers and unit tests.
+func NewWithAuthority(store *configstore.Store, commitFn AuthorizedCommitFn) *Engine {
+	e := New(store, nil)
+	e.commitAuthFn = commitFn
 	return e
 }
 
@@ -1542,12 +1567,23 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 	if e.store == nil {
 		return errBatch("no config store: cannot apply event-options remediation")
 	}
-	if err := e.store.EnterConfigure(); err != nil {
+	// #19262: acquire an exclusive config lock under a unique, non-empty
+	// reserved system holder ("system:event-engine:<32hex>") rather than
+	// empty-holder EnterConfigure(). Leaving effectiveHolderLocked()=="" let
+	// any named gRPC/REST session pass ensureHolderLocked mid-batch to inject
+	// edits (later promoted as system:event-engine) or rollback 0 to suppress
+	// remediation.
+	holder, err := e.store.EnterConfigureSystem(configstore.EventEnginePrincipal)
+	if err != nil {
 		// ErrConfigLocked is retried; ErrClusterReadOnly is deferred until the
 		// daemon reopens the publication gate on RG0 promotion.
 		return err
 	}
-	// From here, any early return MUST ExitConfigure to discard the candidate.
+	// Always release ONLY this batch's reserved holder on return, error,
+	// cancellation, or panic: discarding our candidate cleanly while never
+	// touching a successor operator's lock if ForceExitConfigure evicted us.
+	defer e.store.ExitConfigureSession(holder)
+	enterDiscardGen := e.store.RollbackDiscardGen()
 
 	// #3750 revalidate-before-commit: now that we hold the config lock, no
 	// operator commit — and therefore no Apply() that could remove or redefine
@@ -1557,11 +1593,9 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 	// or is now inside its cooldown (a sibling commit armed it after this action
 	// was queued but before it ran). This folds H1/H2/H3 into one gate.
 	if reason := e.staleReason(a); reason != "" {
-		e.store.ExitConfigure()
 		return staleErr(reason)
 	}
 	if err := e.validatePlantClass(a); err != nil {
-		e.store.ExitConfigure()
 		e.counters.plantClassInvalid.Add(1)
 		slog.Warn("event-options: remediation refused by planting-class authorization",
 			"policy", a.policyName, "plant-class", a.plantClass, "err", err)
@@ -1569,7 +1603,7 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 	}
 	for _, op := range a.ops {
 		if op.isDelete {
-			if err := e.store.DeleteAsGroupedPlantClass("", a.plantClass, op.delPath, op.delGrouped); err != nil {
+			if err := e.store.DeleteAsGroupedPlantClass(holder, a.plantClass, op.delPath, op.delGrouped); err != nil {
 				// A delete of a missing path is a TOLERATED exception (Junos
 				// change-configuration semantics; #2139 documented carve-out):
 				// it is not a half-applied batch. Any other delete error
@@ -1583,22 +1617,28 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 						"policy", a.policyName)
 					continue
 				}
-				e.store.ExitConfigure()
 				return errBatch("delete target failed: %w", err)
 			}
 			continue
 		}
-		if err := e.store.SetFromInputAsPlantClass("", a.plantClass, op.setInput); err != nil {
-			e.store.ExitConfigure()
+		if err := e.store.SetFromInputAsPlantClass(holder, a.plantClass, op.setInput); err != nil {
 			return errBatch("set target failed: %w", err)
 		}
 	}
 
+	// Capture the post-staging candidate generation so CandidateEqualsActiveAs
+	// detects any intervening PromoteRollback or SyncApplyGated reset instead
+	// of mistaking a wiped candidate==active for a #15022 no-op (#19262).
+	stagedGen := e.store.CandidateGeneration()
+
 	// Validate the whole candidate before committing so a bad batch discards
 	// cleanly instead of relying on Commit's failure path.
-	if _, err := e.store.CommitCheck(); err != nil {
-		e.store.ExitConfigure()
+	if _, err := e.store.CommitCheckAs(holder); err != nil {
 		return errBatch("commit-check: %w", err)
+	}
+
+	if e.beforeCandidateCheckFn != nil {
+		e.beforeCandidateCheckFn()
 	}
 
 	// #15022 (A14-03): a batch that restores values already active (the
@@ -1611,8 +1651,14 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 	// Skip the commit entirely: no history, no budget, no commitFn. Return
 	// nil so runAction counts the action committed and arms the cooldown
 	// exactly as for a real commit, throttling the repeat.
-	if e.store.CandidateEqualsActive() {
-		e.store.ExitConfigure()
+	unchanged, err := e.store.CandidateEqualsActiveAs(holder, enterDiscardGen, stagedGen)
+	if err != nil {
+		if errors.Is(err, configstore.ErrClusterReadOnly) {
+			return fmt.Errorf("candidate check: %w", configstore.ErrClusterReadOnly)
+		}
+		return errBatch("candidate check: %w", err)
+	}
+	if unchanged {
 		e.counters.skippedNoChange.Add(1)
 		slog.Info("event-options: remediation skipped (candidate unchanged)",
 			"policy", a.policyName)
@@ -1626,20 +1672,41 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 	// (clean or committed-with-debt) consumes the rolling budget.
 	reservedAt, ok := e.reserveGlobalCommit(a.policyOrder)
 	if !ok {
-		e.store.ExitConfigure()
 		return errGlobalActionBudget
+	}
+
+	// #19262: mint a holder-bound, epoch-bound, candidate-generation-pinned
+	// CommitAuthority under s.mu before promoting. Any lock turnover (clear
+	// system config-lock) or post-check candidate mutation refuses promotion
+	// instead of committing foreign edits under system:event-engine.
+	authority, authGen, err := e.store.AuthorizeSystemCommitAs(holder, configstore.EventEnginePrincipal)
+	if err != nil {
+		e.refundGlobalCommit(reservedAt)
+		if errors.Is(err, configstore.ErrClusterReadOnly) {
+			return fmt.Errorf("authorize commit: %w", configstore.ErrClusterReadOnly)
+		}
+		if !isTransientBatchInterrupt(err) {
+			e.armFailureBackoff(a.policyName, a.semRev)
+		}
+		return errBatch("authorize commit: %w", err)
+	}
+	if authGen != stagedGen {
+		e.refundGlobalCommit(reservedAt)
+		if e.store.RollbackDiscardGen() != enterDiscardGen {
+			return errBatch("authorize commit: %w", configstore.ErrCommitConfirmedRolledBack)
+		}
+		return errBatch("authorize commit: %w", configstore.ErrCommitCandidateChanged)
 	}
 
 	// #3754: stamp a deterministic audit description so the autonomous
 	// remediation lands in commit/rollback history attributed to the policy and
 	// its triggering event, not as an anonymous unattributed commit.
 	desc := remediationDescription(a)
-	if e.commitFn == nil {
+	if e.commitAuthFn == nil && e.commitFn == nil {
 		// Standalone (tests): just commit; no apply. Still record the
-		// description so the journal/history attribution is identical to the
-		// daemon path.
-		if _, err := e.store.CommitWithDescriptionAs("system:event-engine", desc); err != nil {
-			e.store.ExitConfigure()
+		// description and enforce the pinned authority so the journal/history
+		// attribution and lock/generation guarantees match the daemon path.
+		if _, err := e.store.CommitWithDescriptionGenAs(authority, desc, authGen); err != nil {
 			e.refundGlobalCommit(reservedAt)
 			if errors.Is(err, configstore.ErrClusterReadOnly) {
 				// Preserve HA deferral on the standalone path too (#14724):
@@ -1647,17 +1714,19 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 				// #16774: the read-only refund keeps deferral without backoff.
 				return fmt.Errorf("commit: %w", configstore.ErrClusterReadOnly)
 			}
-			e.armFailureBackoff(a.policyName, a.semRev)
+			if !isTransientBatchInterrupt(err) {
+				e.armFailureBackoff(a.policyName, a.semRev)
+			}
 			return errBatch("commit: %w", err)
 		}
-		e.store.ExitConfigure()
 		return nil
 	}
-	compiled, err := e.commitFn(ctx, desc)
-	// ExitConfigure unconditionally: commitFn has already promoted (or refused
-	// to promote) the candidate, so the engine's configure session is done
-	// either way — the same teardown the success path always ran.
-	e.store.ExitConfigure()
+	var compiled *config.Config
+	if e.commitAuthFn != nil {
+		compiled, err = e.commitAuthFn(ctx, authority, desc)
+	} else {
+		compiled, err = e.commitFn(ctx, desc)
+	}
 	if err != nil {
 		// #5063: the returned *config.Config, not the error, decides whether the
 		// generation was promoted. A non-nil compiled means the config committed,
@@ -1676,7 +1745,9 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 			// errBatch would hide it and class the standby action rejected.
 			return fmt.Errorf("commit: %w", configstore.ErrClusterReadOnly)
 		}
-		e.armFailureBackoff(a.policyName, a.semRev)
+		if !isTransientBatchInterrupt(err) {
+			e.armFailureBackoff(a.policyName, a.semRev)
+		}
 		return errBatch("commit: %w", err)
 	}
 	return nil
@@ -1695,6 +1766,16 @@ func remediationDescription(a plannedAction) string {
 // errBatch builds a permanent (non-retryable) batch failure error.
 func errBatch(format string, args ...any) error {
 	return fmt.Errorf(format, args...)
+}
+
+// isTransientBatchInterrupt reports whether an authorize/commit failure came
+// from an external lock/rollback interruption rather than a persistent policy
+// or config failure that merits #16774's 30s per-policy failure backoff
+// (#19262).
+func isTransientBatchInterrupt(err error) bool {
+	return errors.Is(err, configstore.ErrConfigLockedByOther) ||
+		errors.Is(err, configstore.ErrConfigHolderTurnover) ||
+		errors.Is(err, configstore.ErrCommitConfirmedRolledBack)
 }
 
 // commitDebtError is returned by applyOnce when commitFn promoted the generation

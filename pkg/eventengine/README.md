@@ -217,7 +217,7 @@ all-or-nothing transaction:
 3. **Validate the whole candidate** with `CommitCheck()` before committing; a
    failure discards cleanly.
 4. **No-change skip** (#15022): if the post-batch candidate is identical to
-   the active config (`Store.CandidateEqualsActive`, canonical-hash equality),
+   the active config (`Store.CandidateEqualsActiveAs`, canonical-hash equality),
    the commit is skipped — no rollback-history entry, no global-budget spend,
    no `CommitFn` invocation. This stops a no-`within` restore-on-success
    policy on `ping_test_completed` from re-committing an unchanged config on
