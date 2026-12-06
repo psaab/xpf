@@ -10,9 +10,9 @@ package configstore
 //
 // FAIL-ON-REVERT: revert ConfirmOnly to `confirmTimer == nil || dirty`
 // (or drop the dirty conjunct) and the dirty/pending cells RED;
-// revert ClassifyCommitError's precedence (compiled check first) and
-// the context-beats-config cells RED; return cfg.Warnings directly
-// from WarningsOf and the defensive-copy cell REDS.
+// revert ClassifyCommitError's precedence (context arms before compiled != nil,
+// #19499) and the committed-tail-beats-context cells RED; return cfg.Warnings
+// directly from WarningsOf and the defensive-copy cell REDS.
 
 import (
 	"context"
@@ -111,18 +111,26 @@ func TestClassifyCommitError16156(t *testing.T) {
 		{"tail_reconcile_nonfatal", nonNil, tailErr, CommitErrCommittedTail},
 		{"schema_reject", nil, rejectErr, CommitErrRejected},
 		{"context_canceled", nil, fmt.Errorf("commit aborted: %w", context.Canceled), CommitErrCanceled},
-		{"context_canceled_beats_config", nonNil, fmt.Errorf("commit aborted: %w", context.Canceled), CommitErrCanceled},
+		// #19499: compiled != nil proves the config was already promoted and
+		// armed live; a non-fatal tail error wrapping context.Canceled or
+		// context.DeadlineExceeded (e.g. a per-command timeout in
+		// disableMaskResolved / runCommandStdinTimeout, #7618) must classify
+		// as CommitErrCommittedTail, never as a pre-promotion "commit busy".
+		{"committed_tail_beats_context_canceled", nonNil, fmt.Errorf("tail canceled: %w", context.Canceled), CommitErrCommittedTail},
 		{"context_deadline", nil, fmt.Errorf("commit slow: %w", context.DeadlineExceeded), CommitErrDeadlineExceeded},
-		{"context_deadline_beats_config", nonNil, fmt.Errorf("commit slow: %w", context.DeadlineExceeded), CommitErrDeadlineExceeded},
+		{"committed_tail_beats_context_deadline", nonNil, fmt.Errorf("disable+mask systemd-resolved: %w", context.DeadlineExceeded), CommitErrCommittedTail},
 		// #16828: the committed-not-applied sentinel keys the class with
 		// or without the promoted config (a discarding caller passes nil).
 		{"committed_not_applied_with_config", nonNil, notApplied, CommitErrCommittedNotApplied},
 		{"committed_not_applied_nil_config", nil, notApplied, CommitErrCommittedNotApplied},
-		// #16828 precedence: a post-promotion daemon-stop abort wraps
-		// context.Canceled under the sentinel and must NOT read as a
-		// pre-promotion Canceled (the config WAS committed).
+		// #16828 / #19499 precedence: ErrCommittedNotApplied stays FIRST,
+		// beating both compiled != nil and wrapped context errors.
 		{"committed_not_applied_beats_context", nonNil,
 			fmt.Errorf("%w: %w", ErrCommittedNotApplied, context.Canceled), CommitErrCommittedNotApplied},
+		{"committed_not_applied_beats_context_deadline", nonNil,
+			fmt.Errorf("%w: %w", ErrCommittedNotApplied, context.DeadlineExceeded), CommitErrCommittedNotApplied},
+		{"committed_not_applied_nil_config_beats_context_deadline", nil,
+			fmt.Errorf("%w: %w", ErrCommittedNotApplied, context.DeadlineExceeded), CommitErrCommittedNotApplied},
 		// Fail-safe: an unclassifiable error with no committed config is a
 		// reject, never retryable/committed.
 		{"unknown_nil_config", nil, errors.New("boom"), CommitErrRejected},

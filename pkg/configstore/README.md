@@ -187,10 +187,13 @@ inline archive-site-password warning in #651).
   a concurrent edit cannot route a dirty candidate into the
   `ClassifyCommitError` + `ErrCommittedNotApplied` (the commit-error
   classification shared by the REST and gRPC commit handlers,
-  #5742/#15281/#16828; #16828 adds the committed-but-not-applied class
-  for post-promotion aborts — the sentinel is checked before the
-  context arms and with or without the returned config; each surface
-  maps the class onto its own wire codes), and `WarningsOf` (nil-safe
+  #5742/#15281/#16828/#19499; precedence is `ErrCommittedNotApplied`
+  first with or without a returned config, then `compiled != nil` as
+  `CommitErrCommittedTail` so post-promotion per-command timeouts
+  wrapping `context.DeadlineExceeded`/`context.Canceled` never masquerade
+  as pre-promotion "commit busy", then pre-promotion context arms only
+  when `compiled == nil`, then fail-safe `CommitErrRejected`; each
+  surface maps the class onto its own wire codes), and `WarningsOf` (nil-safe
   defensive-copy extraction of `cfg.Warnings`). None of them mints a
   commit authority: REST/gRPC mint holder-epoch authority via
   `AuthorizeCommitAs` before the confirm gate, while the local CLI

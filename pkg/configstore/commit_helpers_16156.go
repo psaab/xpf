@@ -65,17 +65,22 @@ func (s *Store) ConfirmOnly() bool {
 type CommitErrorClass uint8
 
 const (
-	// CommitErrCanceled: err wraps context.Canceled. Reserved for an
-	// error that occurred BEFORE promotion (applySem acquisition,
-	// request-context abort); a post-promotion abort is never Canceled —
-	// it is CommitErrCommittedNotApplied. See ClassifyCommitError.
+	// CommitErrCanceled: compiled == nil and err wraps context.Canceled.
+	// Reserved for a PRE-promotion abort (applySem acquisition,
+	// request-context abort) where nothing was committed; a post-promotion
+	// abort carries ErrCommittedNotApplied (CommitErrCommittedNotApplied)
+	// and a non-fatal post-promotion tail error returns compiled != nil
+	// (CommitErrCommittedTail). See ClassifyCommitError.
 	CommitErrCanceled CommitErrorClass = iota
-	// CommitErrDeadlineExceeded: err wraps context.DeadlineExceeded;
-	// same pre-promotion reservation as CommitErrCanceled.
+	// CommitErrDeadlineExceeded: compiled == nil and err wraps
+	// context.DeadlineExceeded; same pre-promotion reservation as
+	// CommitErrCanceled (#19499).
 	CommitErrDeadlineExceeded
-	// CommitErrCommittedTail: compiled != nil — the config was
-	// committed, persisted and is live; only a non-fatal tail-reconcile
-	// / peer-push step failed (transient, retryable).
+	// CommitErrCommittedTail: compiled != nil (without
+	// ErrCommittedNotApplied) — the config was committed, persisted and is
+	// live; only a non-fatal tail-reconcile / peer-push step failed
+	// (transient, retryable), even when a per-command timeout or canceled
+	// tail helper wrapped context.DeadlineExceeded / context.Canceled.
 	CommitErrCommittedTail
 	// CommitErrCommittedNotApplied: the store promoted+persisted the
 	// config (it is the active config and becomes live on a later apply
@@ -117,19 +122,24 @@ var ErrCommittedNotApplied = errors.New("configuration committed but not applied
 //
 // Precedence (first match wins):
 //  1. ErrCommittedNotApplied — the committed-not-applied class. Checked
-//     BEFORE the context arms: a post-promotion daemon-stop abort wraps
-//     context.Canceled under this sentinel, and the config WAS
-//     committed, so it must never be reported as a pre-promotion
-//     "commit busy" rejection. Its compiled config may be nil (a
+//     FIRST: a fatal post-promotion abort (required-protocol gate, policy
+//     READ authority refusal, daemon-stop context.Canceled) returns the
+//     promoted config wrapped with this sentinel, and the config WAS
+//     committed but is NOT armed live, so it must beat both compiled != nil
+//     and the context arms. Its compiled config may also be nil (a
 //     peer-sync caller that discards the promoted config), so this arm
 //     keys on the sentinel, not the pointer.
-//  2. context.Canceled / context.DeadlineExceeded — a PRE-promotion
-//     abort (semaphore acquisition, request cancel); nothing was
-//     committed. Beats the compiled!=nil arm so a wrapped context
-//     error is never mis-mapped even if a caller also returns a
-//     non-nil config.
-//  3. compiled != nil — committed and live, only a tail/peer step
-//     failed (CommitErrCommittedTail).
+//  2. compiled != nil — committed and live, only a non-fatal tail/peer
+//     step failed (CommitErrCommittedTail). Checked BEFORE the context
+//     arms (#19499): every pre-promotion abort returns compiled == nil,
+//     whereas post-promotion non-fatal tail reconcilers (e.g.
+//     disableMaskResolved, nftApplyPayload, runCommandStdinTimeout;
+//     #7618) run per-command timeouts detached from the apply context and
+//     can wrap bare context.DeadlineExceeded (or context.Canceled) in the
+//     joined tail error while the config is already committed and live.
+//  3. context.Canceled / context.DeadlineExceeded (compiled == nil only) —
+//     a PRE-promotion abort (semaphore acquisition, request cancel/timeout);
+//     nothing was committed.
 //  4. default — a true reject (CommitErrRejected), the fail-safe: an
 //     error that cannot be positively identified as committed is never
 //     told to a client as committed.
@@ -137,12 +147,12 @@ func ClassifyCommitError(compiled *config.Config, err error) CommitErrorClass {
 	switch {
 	case errors.Is(err, ErrCommittedNotApplied):
 		return CommitErrCommittedNotApplied
+	case compiled != nil:
+		return CommitErrCommittedTail
 	case errors.Is(err, context.Canceled):
 		return CommitErrCanceled
 	case errors.Is(err, context.DeadlineExceeded):
 		return CommitErrDeadlineExceeded
-	case compiled != nil:
-		return CommitErrCommittedTail
 	default:
 		return CommitErrRejected
 	}

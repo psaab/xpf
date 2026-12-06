@@ -6,9 +6,12 @@
 // the committed config (compiled != nil, applyAndSyncCommitted) — the config is
 // valid and committed+active, only a transient control-socket step failed and
 // self-heals on retry (#5646). commitApplyStatus classifies structurally on
-// (compiled, err): a non-nil-config error → codes.Unavailable (retryable), a
-// nil-config error → codes.InvalidArgument (real config reject), with
-// context.Canceled / DeadlineExceeded preserved and checked FIRST.
+// (compiled, err): ErrCommittedNotApplied → codes.FailedPrecondition,
+// a non-nil-config error → codes.Unavailable (retryable, including when a
+// post-promotion tail helper wraps context.DeadlineExceeded / context.Canceled,
+// #19499), pre-promotion nil-config context.Canceled / DeadlineExceeded →
+// codes.Canceled / codes.DeadlineExceeded ("commit busy"), and any other
+// nil-config error → codes.InvalidArgument (real config reject).
 //
 // FAIL-ON-REVERT: restore the old blanket `default: status.Errorf(codes.
 // InvalidArgument, ...)` in Commit/CommitConfirmed and the
@@ -59,17 +62,18 @@ func TestCommitErrorClassification_5742(t *testing.T) {
 		errors.New("policy session READ authority unavailable"))
 
 	cases := []struct {
-		name     string
-		compiled *config.Config
-		err      error
-		wantCode codes.Code
-		wantMsg  string // substring the operator-facing message must still carry ("" = skip)
+		name       string
+		compiled   *config.Config
+		err        error
+		wantCode   codes.Code
+		wantMsg    string // substring the operator-facing message must still carry ("" = skip)
+		forbidBusy bool   // when true, message must NOT carry pre-promotion "commit busy"
 	}{
 		{
 			// Non-fatal tail-reconcile/apply: config committed+active, transient
 			// subsystem failure → retryable. THIS is the #5742 fix.
 			name: "tail_reconcile_nonfatal", compiled: nonNil, err: tailErr,
-			wantCode: codes.Unavailable, wantMsg: "networkd write failed",
+			wantCode: codes.Unavailable, wantMsg: "networkd write failed", forbidBusy: true,
 		},
 		{
 			// Real config reject (compile/schema): no config was committed →
@@ -84,37 +88,54 @@ func TestCommitErrorClassification_5742(t *testing.T) {
 			// config) and must NOT be the tail class's Unavailable-live
 			// reading. FailedPrecondition: resolve the gate cause/restart.
 			name: "committed_not_applied", compiled: nonNil, err: notAppliedErr,
-			wantCode: codes.FailedPrecondition, wantMsg: "committed but not applied",
+			wantCode: codes.FailedPrecondition, wantMsg: "committed but not applied", forbidBusy: true,
 		},
 		{
 			// #16828: the sentinel keys the class even for a discarding
 			// caller that passes a nil config.
 			name: "committed_not_applied_nil_config", compiled: nil, err: notAppliedErr,
-			wantCode: codes.FailedPrecondition, wantMsg: "committed but not applied",
+			wantCode: codes.FailedPrecondition, wantMsg: "committed but not applied", forbidBusy: true,
 		},
 		{
-			// A busy apply-lock / daemon-stop abort: preserved verbatim.
+			// A pre-promotion busy apply-lock / request-cancel abort (compiled == nil):
+			// preserved verbatim as Canceled ("commit busy").
 			name: "context_canceled", compiled: nil, err: fmt.Errorf("commit aborted: %w", context.Canceled),
-			wantCode: codes.Canceled, wantMsg: "",
+			wantCode: codes.Canceled, wantMsg: "commit busy",
 		},
 		{
-			// Precedence guard: a wrapped context error wins even if a
-			// (malformed) callback also hands back a non-nil config — the
-			// classifier must check context errors BEFORE compiled != nil.
-			name: "context_canceled_beats_config", compiled: nonNil, err: fmt.Errorf("commit aborted: %w", context.Canceled),
-			wantCode: codes.Canceled, wantMsg: "",
+			// #19499: a post-promotion non-fatal tail error returns compiled != nil;
+			// even if a tail helper wraps context.Canceled, the config IS committed
+			// and live, so it maps to Unavailable (tail), never pre-promotion "commit busy".
+			name: "committed_tail_wraps_context_canceled", compiled: nonNil,
+			err:      fmt.Errorf("tail helper canceled: %w", context.Canceled),
+			wantCode: codes.Unavailable, wantMsg: "tail helper canceled", forbidBusy: true,
 		},
 		{
-			// #16828 precedence: a POST-promotion abort wraps
-			// context.Canceled under the sentinel — the sentinel wins, the
-			// config WAS committed, so this is not a pre-promotion Canceled.
+			// #19499: a post-promotion non-fatal tail error wrapping
+			// context.DeadlineExceeded (e.g. disableMaskResolved / per-command
+			// timeout, #7618) MUST report Unavailable (committed+live tail), NOT
+			// pre-promotion codes.DeadlineExceeded "commit busy".
+			name: "committed_tail_wraps_context_deadline", compiled: nonNil,
+			err:      fmt.Errorf("disable+mask systemd-resolved: %w", context.DeadlineExceeded),
+			wantCode: codes.Unavailable, wantMsg: "disable+mask systemd-resolved", forbidBusy: true,
+		},
+		{
+			// #16828 / #19499 precedence: a POST-promotion abort wraps
+			// context.Canceled / context.DeadlineExceeded under the sentinel —
+			// the sentinel wins over both compiled != nil and context arms.
 			name: "committed_not_applied_beats_context", compiled: nonNil,
 			err:      fmt.Errorf("%w: %w", configstore.ErrCommittedNotApplied, context.Canceled),
-			wantCode: codes.FailedPrecondition, wantMsg: "committed but not applied",
+			wantCode: codes.FailedPrecondition, wantMsg: "committed but not applied", forbidBusy: true,
 		},
 		{
+			name: "committed_not_applied_beats_context_deadline", compiled: nonNil,
+			err:      fmt.Errorf("%w: %w", configstore.ErrCommittedNotApplied, context.DeadlineExceeded),
+			wantCode: codes.FailedPrecondition, wantMsg: "committed but not applied", forbidBusy: true,
+		},
+		{
+			// Pre-promotion deadline (compiled == nil): unchanged DeadlineExceeded.
 			name: "context_deadline", compiled: nil, err: fmt.Errorf("commit slow: %w", context.DeadlineExceeded),
-			wantCode: codes.DeadlineExceeded, wantMsg: "",
+			wantCode: codes.DeadlineExceeded, wantMsg: "commit busy",
 		},
 	}
 
@@ -124,18 +145,18 @@ func TestCommitErrorClassification_5742(t *testing.T) {
 			t.Run("Commit", func(t *testing.T) {
 				s := newCommitClassServer(t, tc.compiled, tc.err)
 				_, err := s.Commit(context.Background(), &pb.CommitRequest{})
-				assertCommitStatus(t, err, tc.wantCode, tc.wantMsg)
+				assertCommitStatus(t, err, tc.wantCode, tc.wantMsg, tc.forbidBusy)
 			})
 			t.Run("CommitConfirmed", func(t *testing.T) {
 				s := newCommitClassServer(t, tc.compiled, tc.err)
 				_, err := s.CommitConfirmed(context.Background(), &pb.CommitConfirmedRequest{Minutes: 5})
-				assertCommitStatus(t, err, tc.wantCode, tc.wantMsg)
+				assertCommitStatus(t, err, tc.wantCode, tc.wantMsg, tc.forbidBusy)
 			})
 		})
 	}
 }
 
-func assertCommitStatus(t *testing.T, err error, wantCode codes.Code, wantMsg string) {
+func assertCommitStatus(t *testing.T, err error, wantCode codes.Code, wantMsg string, forbidBusy bool) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("commit succeeded; want error with code %v", wantCode)
@@ -149,6 +170,9 @@ func assertCommitStatus(t *testing.T, err error, wantCode codes.Code, wantMsg st
 	}
 	if wantMsg != "" && !strings.Contains(st.Message(), wantMsg) {
 		t.Fatalf("status message %q missing preserved substring %q", st.Message(), wantMsg)
+	}
+	if forbidBusy && strings.Contains(st.Message(), "commit busy") {
+		t.Fatalf("status message %q must not contain pre-promotion \"commit busy\"", st.Message())
 	}
 }
 

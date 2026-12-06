@@ -85,18 +85,20 @@ func (s *Server) bindCommitGate(ctx context.Context, authority configstore.Commi
 //     codes.FailedPrecondition: the box is in a committed-but-not-
 //     applied state the operator must resolve (fix the gate cause or
 //     restart), not a bad request and not a transient hiccup.
-//   - context.Canceled / context.DeadlineExceeded (PRE-promotion only —
-//     a post-promotion abort carries ErrCommittedNotApplied and is
-//     classified above it): the commit never promoted. Preserved as
-//     Canceled / DeadlineExceeded, unchanged.
-//   - A NON-FATAL tail-reconcile / ordinary dataplane-apply error: the
-//     daemon returns the committed config ALONGSIDE the error
-//     (compiled != nil, no sentinel). The config is VALID, committed+
-//     active and LIVE; only a transient control-socket / subsystem
-//     step failed and self-heals on retry (#5646). Map to
-//     codes.Unavailable (transient, retryable) so an operator /
-//     automation client retries rather than editing a config that was
-//     never rejected — the whole point of #5742.
+//   - CommitErrCommittedTail (compiled != nil, no sentinel): a NON-FATAL
+//     tail-reconcile / ordinary dataplane-apply error — the daemon returns
+//     the committed config ALONGSIDE the error. The config is VALID,
+//     committed+active and LIVE; only a transient control-socket /
+//     subsystem step failed (even if that per-command helper wrapped
+//     context.DeadlineExceeded / context.Canceled, #19499) and self-heals
+//     on retry (#5646). Map to codes.Unavailable (transient, retryable) so
+//     an operator / automation client retries rather than editing a config
+//     that was never rejected — the whole point of #5742.
+//   - CommitErrCanceled / CommitErrDeadlineExceeded (compiled == nil only
+//     — a PRE-promotion abort; post-promotion aborts carry
+//     ErrCommittedNotApplied and non-fatal tail errors return
+//     compiled != nil): the commit never promoted. Preserved as
+//     Canceled / DeadlineExceeded ("commit busy: ..."), unchanged.
 //   - Everything else (compiled == nil, no sentinel): a real
 //     config-validation / compile reject, a device-map commit
 //     preflight reject, a bootstrap-mode refusal, or a pre-promotion

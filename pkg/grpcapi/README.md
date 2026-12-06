@@ -795,19 +795,26 @@ contract.
   device-map preflight, bootstrap refusal, pre-promotion persistence — no
   config committed, `nil` returned, no sentinel) → `codes.InvalidArgument`
   (fix the config). `context.Canceled` / `DeadlineExceeded` are preserved
-  for pre-promotion aborts only; a post-promotion abort wraps
-  `context.Canceled` under the sentinel and classifies as committed-not-
-  applied. The human-readable message carries the preserved error text;
+  for pre-promotion aborts only (`compiled == nil`); a post-promotion abort
+  wraps `context.Canceled` under `ErrCommittedNotApplied` and classifies as
+  committed-not-applied, while a post-promotion non-fatal tail error
+  wrapping `context.DeadlineExceeded` / `context.Canceled` (`compiled != nil`,
+  #19499) classifies as a tail error (`codes.Unavailable`), never as
+  pre-promotion `"commit busy"`. The human-readable message carries the preserved error text;
   only the code distinguishes "retry" / "committed, resolve" / "fix your
   config". Unclassifiable errors fail safe to `InvalidArgument`.
 - **REST twin (#15281 D08-02).** `pkg/api` `writeCommitError` applies the
   same structural classification to `POST /config/commit` and
-  `/config/commit-confirmed`: context errors → 503 `commit busy: ...`;
-  committed classes → 503 with `success:false` and `data.committed:true`
+  `/config/commit-confirmed`: committed classes take precedence over the
+  context arms (including post-promotion tail errors wrapping
+  `context.DeadlineExceeded` / `context.Canceled`, #19499) and return 503
+  with `success:false`, `data.committed:true`
   (`data.status:"committed_with_error"` when live, `"committed_not_applied"`
-  when promoted-but-not-applied, #16828) plus the preserved error text —
-  distinguishable from a reject without reading as a clean success;
-  `compiled == nil` with no sentinel → 400 (unchanged fail-safe).
+  when promoted-but-not-applied, #16828), `data.warnings` preserved, and the
+  error text — distinguishable from a reject without reading as a clean
+  success; pre-promotion (`compiled == nil`) context errors → 503
+  `commit busy: ...`; `compiled == nil` with no sentinel → 400 (unchanged
+  fail-safe).
 - **Zeroize goes through the apply gate AND stops xpfd (#5281).** The
   `SystemAction{zeroize}` handler does NOT call the wipe
   (`pkg/factoryreset`, extracted in #16138) directly. It routes through `ZeroizeFn` (wired by the daemon to

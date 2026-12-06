@@ -100,22 +100,44 @@ func TestRESTCommitErrorClassification_15281(t *testing.T) {
 			wantCode: http.StatusServiceUnavailable, wantCommitted: false, wantMsg: "commit busy",
 		},
 		{
-			// Precedence guard: a wrapped context error wins even if a
-			// callback also hands back a non-nil config — the classifier
-			// must check context errors BEFORE compiled != nil.
-			name: "context_canceled_beats_config", compiled: nonNil, err: fmt.Errorf("commit aborted: %w", context.Canceled),
-			wantCode: http.StatusServiceUnavailable, wantCommitted: false, wantMsg: "commit busy",
+			// #19499: a post-promotion non-fatal tail error returns compiled != nil;
+			// even if a tail helper wraps context.Canceled, the config IS committed
+			// and live, so REST reports committed:true + committed_with_error (not
+			// pre-promotion "commit busy").
+			name: "committed_tail_wraps_context_canceled", compiled: nonNil,
+			err:           fmt.Errorf("tail helper canceled: %w", context.Canceled),
+			wantCode:      http.StatusServiceUnavailable,
+			wantCommitted: true, wantMsg: "tail helper canceled",
+			wantStatus: "committed_with_error",
 		},
 		{
-			// #16828 precedence: a POST-promotion abort wraps
-			// context.Canceled under the sentinel — committed wins over
-			// the pre-promotion "commit busy" reading.
+			// #19499: a post-promotion non-fatal tail error wrapping
+			// context.DeadlineExceeded (e.g. disableMaskResolved / per-command
+			// timeout, #7618) MUST report committed:true + committed_with_error +
+			// warnings, NOT pre-promotion 503 "commit busy" without committed:true.
+			name: "committed_tail_wraps_context_deadline", compiled: nonNil,
+			err:           fmt.Errorf("disable+mask systemd-resolved: %w", context.DeadlineExceeded),
+			wantCode:      http.StatusServiceUnavailable,
+			wantCommitted: true, wantMsg: "disable+mask systemd-resolved",
+			wantStatus: "committed_with_error",
+		},
+		{
+			// #16828 / #19499 precedence: a POST-promotion abort wraps
+			// context.Canceled / context.DeadlineExceeded under the sentinel —
+			// committed_not_applied wins over both compiled != nil and context arms.
 			name: "committed_not_applied_beats_context", compiled: nonNil,
 			err:      fmt.Errorf("%w: %w", configstore.ErrCommittedNotApplied, context.Canceled),
 			wantCode: http.StatusServiceUnavailable, wantCommitted: true, wantMsg: "committed but not applied",
 			wantStatus: "committed_not_applied",
 		},
 		{
+			name: "committed_not_applied_beats_context_deadline", compiled: nonNil,
+			err:      fmt.Errorf("%w: %w", configstore.ErrCommittedNotApplied, context.DeadlineExceeded),
+			wantCode: http.StatusServiceUnavailable, wantCommitted: true, wantMsg: "committed but not applied",
+			wantStatus: "committed_not_applied",
+		},
+		{
+			// Pre-promotion deadline (compiled == nil): unchanged 503 "commit busy".
 			name: "context_deadline", compiled: nil, err: fmt.Errorf("commit slow: %w", context.DeadlineExceeded),
 			wantCode: http.StatusServiceUnavailable, wantCommitted: false, wantMsg: "commit busy",
 		},
@@ -182,6 +204,13 @@ func assertRESTCommitErr15281(t *testing.T, rr *httptest.ResponseRecorder, wantC
 		}
 		if env.Data.Status != want {
 			t.Fatalf("data.status = %q, want %q; body: %s", env.Data.Status, want, rr.Body.String())
+		}
+		if strings.Contains(env.Error, "commit busy") {
+			t.Fatalf("committed response error %q must not carry pre-promotion \"commit busy\"; body: %s",
+				env.Error, rr.Body.String())
+		}
+		if want == "committed_with_error" && len(env.Data.Warnings) == 0 {
+			t.Fatalf("committed_with_error response dropped compiled warnings; body: %s", rr.Body.String())
 		}
 	} else if env.Data != nil && env.Data.Committed {
 		t.Fatalf("data.committed = true for a non-committed error; body: %s", rr.Body.String())

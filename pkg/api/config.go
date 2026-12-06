@@ -1099,13 +1099,15 @@ type commitCommittedResponse struct {
 //     503 with committed:true and status committed_not_applied — the
 //     client must learn the config WAS committed (active; live on a
 //     later apply or boot), not edit/abandon it as a 400 reject.
-//   - context.Canceled / DeadlineExceeded (PRE-promotion only; a
-//     post-promotion abort carries ErrCommittedNotApplied): 503
-//     "commit busy: ..." — unchanged from the pre-#15281 mapping.
-//   - compiled != nil (tail): the daemon committed+persisted the
-//     config and returned it alongside a non-fatal tail/peer error.
-//     503 with committed:true and the error text — retryable, NOT a
-//     reject.
+//   - CommitErrCommittedTail (compiled != nil, no sentinel): the daemon
+//     committed+persisted the config and returned it alongside a non-fatal
+//     tail/peer error (including a per-command timeout wrapping
+//     context.DeadlineExceeded / context.Canceled, #19499). 503 with
+//     committed:true, status committed_with_error, warnings, and the error
+//     text — retryable, NOT "commit busy" and NOT a reject.
+//   - CommitErrCanceled / CommitErrDeadlineExceeded (compiled == nil only
+//     — PRE-promotion abort): 503 "commit busy: ..." — unchanged from the
+//     pre-#15281 mapping.
 //   - compiled == nil (default): a real config reject. 400 — unchanged,
 //     fail-safe: an unclassifiable error is never told "committed".
 func writeCommitError(w http.ResponseWriter, compiled *config.Config, err error) {

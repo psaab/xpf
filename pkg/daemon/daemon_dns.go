@@ -429,6 +429,36 @@ func writeResolvConfBindMountFallback(path, content string) error {
 	return nil
 }
 
+const resolvedSystemctlTimeout = 10 * time.Second
+
+// resolvedSystemctlTimeoutVal, systemdBootedFn, and runResolvedSystemctlCmdFn
+// are package vars so unit tests can exercise disableMaskResolved's per-leg
+// timeout budgets hermetically without sleeping 10s or invoking real systemctl
+// (#19499). Production code never reassigns them. Tests that override any of
+// these package-global vars MUST restore them via t.Cleanup and MUST NOT call
+// t.Parallel().
+var (
+	resolvedSystemctlTimeoutVal = resolvedSystemctlTimeout
+	systemdBootedFn             = func() bool {
+		_, err := os.Stat("/run/systemd/system")
+		return err == nil
+	}
+	runResolvedSystemctlCmdFn = func(ctx context.Context, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "systemctl", args...)
+		cmd.WaitDelay = 5 * time.Second // post-SIGKILL pipe-drain cap (#1794)
+		return cmd.CombinedOutput()
+	}
+)
+
+// runResolvedSystemctlLeg runs one systemctl invocation under its own bounded
+// timeout context (#19499) so a slow or timed-out earlier leg never passes an
+// already-expired context to a subsequent leg.
+func runResolvedSystemctlLeg(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), resolvedSystemctlTimeoutVal)
+	defer cancel()
+	return runResolvedSystemctlCmdFn(ctx, args...)
+}
+
 // disableMaskResolved disables + masks systemd-resolved so neither the
 // service nor its socket-activation units (varlink/monitor sockets) can
 // re-create the /run/systemd/resolve stub that the base-image symlink
@@ -446,13 +476,17 @@ func writeResolvConfBindMountFallback(path, content string) error {
 func disableMaskResolved() error {
 	// No systemd → nothing to disable/mask. /run/systemd/system is the
 	// canonical "booted with systemd" probe (sd_booted(3)).
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
+	if !systemdBootedFn() {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
+	// #19499: each systemctl leg gets its own bounded context (via
+	// runResolvedSystemctlLeg) instead of sharing one 10s timeout across all
+	// three sequential calls. Otherwise a slow or timed-out `is-enabled` leg
+	// exhausts the shared budget and hands an already-expired context to
+	// `disable --now` / `mask`, where os/exec.Cmd.Start fails immediately with
+	// bare context.DeadlineExceeded.
+	//
 	// `systemctl is-enabled` prints a status token (and exits non-zero for
 	// masked/not-found); key off the stdout token, not the exit code.
 	//   - `masked`: already at the desired end-state — do nothing.
@@ -460,22 +494,16 @@ func disableMaskResolved() error {
 	//     as a second resolver owner; nothing to disable/mask. Treating it
 	//     as success avoids a spurious "second owner" warning on every
 	//     reconcile on minimal installs that lack the resolved package.
-	isEnabledCmd := exec.CommandContext(ctx, "systemctl", "is-enabled", "systemd-resolved.service")
-	isEnabledCmd.WaitDelay = 5 * time.Second // post-SIGKILL pipe-drain cap (#1794)
-	out, _ := isEnabledCmd.CombinedOutput()
+	out, _ := runResolvedSystemctlLeg("is-enabled", "systemd-resolved.service")
 	switch strings.TrimSpace(string(out)) {
 	case "masked", "not-found":
 		return nil
 	}
 
-	disableCmd := exec.CommandContext(ctx, "systemctl", "disable", "--now", "systemd-resolved.service")
-	disableCmd.WaitDelay = 5 * time.Second
-	if out, err := disableCmd.CombinedOutput(); err != nil {
+	if out, err := runResolvedSystemctlLeg("disable", "--now", "systemd-resolved.service"); err != nil {
 		return fmt.Errorf("disable --now systemd-resolved: %w (%s)", err, string(out))
 	}
-	maskCmd := exec.CommandContext(ctx, "systemctl", "mask", "systemd-resolved.service")
-	maskCmd.WaitDelay = 5 * time.Second
-	if out, err := maskCmd.CombinedOutput(); err != nil {
+	if out, err := runResolvedSystemctlLeg("mask", "systemd-resolved.service"); err != nil {
 		return fmt.Errorf("mask systemd-resolved: %w (%s)", err, string(out))
 	}
 	return nil
