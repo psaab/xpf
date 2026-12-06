@@ -10,7 +10,7 @@
 
 use super::packet::{
     FragView, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, ScreenPacketInfo, ScreenProfile, TCP_ACK,
-    TCP_FIN, TCP_SYN, TCP_URG,
+    TCP_CTRL_FLAGS_MASK, TCP_FIN, TCP_SYN, TCP_URG,
 };
 
 /// LAND attack: `src_ip == dst_ip`.
@@ -63,7 +63,11 @@ pub(super) fn check_tcp_flag_screens(
         return Some("tcp-syn-fin");
     }
 
-    if profile.no_flag && tf == 0 {
+    // #19471: test only the 6 RFC 9293 control bits (FIN..URG = 0x3F),
+    // ignoring RFC 3168 ECN signaling bits ECE (0x40) and CWR (0x80) so
+    // an ECE/CWR-only null-scan segment (0x40/0x80/0xC0) cannot evade
+    // `tcp-no-flag`. Compiles to a single `test reg, 0x3f` instruction.
+    if profile.no_flag && (tf & TCP_CTRL_FLAGS_MASK) == 0 {
         return Some("tcp-no-flag");
     }
 

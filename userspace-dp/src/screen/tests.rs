@@ -323,6 +323,216 @@ fn no_flag_disabled_passes() {
     assert_eq!(state.check_packet("trust", &pkt, 1), ScreenVerdict::Pass);
 }
 
+#[test]
+fn no_flag_drops_ece_cwr_only_segments_19471() {
+    use crate::tcp_flags::{TCP_CWR, TCP_ECE};
+
+    let v4_src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
+    let v4_dst = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
+    let v6_src = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+    let v6_dst = IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().unwrap());
+    let null_scan_flags = [0x00u8, TCP_ECE, TCP_CWR, TCP_ECE | TCP_CWR];
+
+    // 1. Resolved profile path (IPv4 and IPv6).
+    let mut resolved = make_state("trust", default_profile());
+    for &flags in &null_scan_flags {
+        let pkt4 = tcp_pkt(v4_src, v4_dst, 1234, 80, flags);
+        assert_eq!(
+            resolved.check_packet("trust", &pkt4, 1),
+            ScreenVerdict::Drop("tcp-no-flag"),
+            "resolved v4 must drop flags=0x{flags:02x}"
+        );
+        let pkt6 = tcp_pkt(v6_src, v6_dst, 1234, 80, flags);
+        assert_eq!(
+            resolved.check_packet("trust", &pkt6, 1),
+            ScreenVerdict::Drop("tcp-no-flag"),
+            "resolved v6 must drop flags=0x{flags:02x}"
+        );
+    }
+
+    // 2. Conservative-default unresolved paths (missing ref and inert ref).
+    let mut missing = missing_ref_state("trust", "ghost");
+    let mut inert = ScreenState::new();
+    let mut inert_map = FxHashMap::default();
+    inert_map.insert(
+        "trust".to_string(),
+        UnresolvedProfileRef {
+            profile: "inert-prof".to_string(),
+            alarm_without_drop: false,
+        },
+    );
+    inert.update_inert_profiles(inert_map);
+    for &flags in &null_scan_flags {
+        let pkt = tcp_pkt(v4_src, v4_dst, 1234, 80, flags);
+        assert_eq!(
+            missing.check_packet("trust", &pkt, 1),
+            ScreenVerdict::Drop("tcp-no-flag"),
+            "missing-profile conservative default must drop flags=0x{flags:02x}"
+        );
+        assert_eq!(
+            inert.check_packet("trust", &pkt, 1),
+            ScreenVerdict::Drop("tcp-no-flag"),
+            "inert-profile conservative default must drop flags=0x{flags:02x}"
+        );
+    }
+
+    // 3. Claimed-zone stateless union path (both resolved and unresolved).
+    for &flags in &null_scan_flags {
+        let pkt = tcp_pkt(v4_src, v4_dst, 1234, 80, flags);
+        assert_eq!(
+            resolved.stateless_screen_drop_for_zones(["unscreened", "trust"], &pkt, true),
+            Some("tcp-no-flag"),
+            "claimed-zone union (resolved) must drop flags=0x{flags:02x}"
+        );
+        assert_eq!(
+            missing.stateless_screen_drop_for_zones(["unscreened", "trust"], &pkt, true),
+            Some("tcp-no-flag"),
+            "claimed-zone union (unresolved conservative default) must drop flags=0x{flags:02x}"
+        );
+    }
+
+    // Control: disabling `no_flag` admits 0x40/0x80/0xC0.
+    let mut disabled = default_profile();
+    disabled.no_flag = false;
+    let mut state_off = make_state("trust", disabled);
+    for &flags in &null_scan_flags {
+        let pkt = tcp_pkt(v4_src, v4_dst, 1234, 80, flags);
+        assert_eq!(
+            state_off.check_packet("trust", &pkt, 1),
+            ScreenVerdict::Pass,
+            "no_flag=false must pass flags=0x{flags:02x}"
+        );
+    }
+}
+
+#[test]
+fn no_flag_passes_control_flags_combined_with_ece_cwr_19471() {
+    use crate::tcp_flags::{TCP_CWR, TCP_ECE, TCP_PSH, TCP_RST};
+
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
+    let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
+
+    // Acceptance cases on default_profile(): ACK|ECE, ACK|CWR, SYN|ECE|CWR pass.
+    let mut state = make_state("trust", default_profile());
+    for flags in [
+        TCP_ACK | TCP_ECE,
+        TCP_ACK | TCP_CWR,
+        TCP_SYN | TCP_ECE | TCP_CWR,
+    ] {
+        let pkt = tcp_pkt(src, dst, 1234, 80, flags);
+        assert_eq!(
+            state.check_packet("trust", &pkt, 1),
+            ScreenVerdict::Pass,
+            "default profile must pass flags=0x{flags:02x}"
+        );
+    }
+
+    // Sibling TCP-flag screens continue to fire with ECE|CWR set (never masked
+    // into tcp-no-flag).
+    assert_eq!(
+        state.check_packet(
+            "trust",
+            &tcp_pkt(src, dst, 1234, 80, TCP_FIN | TCP_ECE | TCP_CWR),
+            1,
+        ),
+        ScreenVerdict::Drop("tcp-fin-no-ack")
+    );
+    assert_eq!(
+        state.check_packet(
+            "trust",
+            &tcp_pkt(src, dst, 1234, 80, TCP_SYN | TCP_FIN | TCP_ECE | TCP_CWR),
+            1,
+        ),
+        ScreenVerdict::Drop("tcp-syn-fin")
+    );
+    assert_eq!(
+        state.check_packet(
+            "trust",
+            &tcp_pkt(src, dst, 1234, 139, TCP_URG | TCP_ECE | TCP_CWR),
+            1,
+        ),
+        ScreenVerdict::Drop("winnuke")
+    );
+    let mut syn_frag_ecn = tcp_pkt(src, dst, 1234, 80, TCP_SYN | TCP_ECE | TCP_CWR);
+    syn_frag_ecn.is_fragment = true;
+    syn_frag_ecn.is_first_fragment = true;
+    assert_eq!(
+        state.check_packet("trust", &syn_frag_ecn, 1),
+        ScreenVerdict::Drop("syn-frag")
+    );
+
+    // Every individual RFC 9293 control flag combined with any ECN bit
+    // combination must NOT trip `tcp-no-flag`.
+    let no_flag_only = ScreenProfile {
+        no_flag: true,
+        ..ScreenProfile::default()
+    };
+    let mut state_no_flag = make_state("trust", no_flag_only);
+    let ctrl_bits = [TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK, TCP_URG];
+    let ecn_combos = [0x00u8, TCP_ECE, TCP_CWR, TCP_ECE | TCP_CWR];
+    for &ctrl in &ctrl_bits {
+        for &ecn in &ecn_combos {
+            let flags = ctrl | ecn;
+            let pkt = tcp_pkt(src, dst, 1234, 80, flags);
+            assert_eq!(
+                state_no_flag.check_packet("trust", &pkt, 1),
+                ScreenVerdict::Pass,
+                "single control bit 0x{ctrl:02x} | ecn 0x{ecn:02x} must not trip tcp-no-flag"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_flag_exhaustive_256_flag_byte_truth_table_19471() {
+    use crate::tcp_flags::{TCP_CTRL_FLAGS_MASK, TCP_CWR, TCP_ECE};
+
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
+    let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
+    let no_flag_only = ScreenProfile {
+        no_flag: true,
+        ..ScreenProfile::default()
+    };
+    let mut state = make_state("trust", no_flag_only);
+
+    let mut dropped = Vec::new();
+    let mut passed = 0usize;
+    for flags in 0u8..=255 {
+        let pkt = tcp_pkt(src, dst, 1234, 80, flags);
+        let verdict = state.check_packet("trust", &pkt, 1);
+        if (flags & TCP_CTRL_FLAGS_MASK) == 0 {
+            assert_eq!(
+                verdict,
+                ScreenVerdict::Drop("tcp-no-flag"),
+                "expected Drop(tcp-no-flag) for flags=0x{flags:02x}"
+            );
+            dropped.push(flags);
+        } else {
+            assert_eq!(
+                verdict,
+                ScreenVerdict::Pass,
+                "expected Pass for flags=0x{flags:02x}"
+            );
+            passed += 1;
+        }
+    }
+    assert_eq!(dropped, vec![0x00, TCP_ECE, TCP_CWR, TCP_ECE | TCP_CWR]);
+    assert_eq!(passed, 252);
+
+    // #1137 guard preserved: subsequent fragments with ECE/CWR-only flags
+    // carry no L4 header and still pass.
+    for flags in [0x00u8, TCP_ECE, TCP_CWR, TCP_ECE | TCP_CWR] {
+        let mut pkt = tcp_pkt(src, dst, 1234, 80, flags);
+        pkt.is_fragment = true;
+        pkt.is_first_fragment = false;
+        assert_eq!(
+            state.check_packet("trust", &pkt, 1),
+            ScreenVerdict::Pass,
+            "subsequent fragment must pass for flags=0x{flags:02x}"
+        );
+    }
+}
+
 // ================================================================
 // TCP FIN without ACK
 // ================================================================

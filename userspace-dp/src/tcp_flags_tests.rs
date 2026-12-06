@@ -15,7 +15,17 @@ fn constants_match_wire_bit_values() {
     assert_eq!(TCP_PSH, 0x08);
     assert_eq!(TCP_ACK, 0x10);
     assert_eq!(TCP_URG, 0x20);
-    // The control mask is FIN | SYN | RST | ACK = 0x17.
+    assert_eq!(TCP_ECE, 0x40);
+    assert_eq!(TCP_CWR, 0x80);
+    // #19471: 6-bit RFC 9293 control-flag mask excludes ECE/CWR.
+    assert_eq!(TCP_CTRL_FLAGS_MASK, 0x3F);
+    assert_eq!(
+        TCP_CTRL_FLAGS_MASK,
+        TCP_FIN | TCP_SYN | TCP_RST | TCP_PSH | TCP_ACK | TCP_URG
+    );
+    assert_eq!(TCP_CTRL_FLAGS_MASK & (TCP_ECE | TCP_CWR), 0);
+    assert_eq!(TCP_CTRL_FLAGS_MASK | TCP_ECE | TCP_CWR, 0xFF);
+    // The flow-cache pure-ACK control mask is FIN | SYN | RST | ACK = 0x17.
     assert_eq!(TCP_FLAGS_CTRL_MASK, 0x17);
     assert_eq!(TCP_FLAGS_CTRL_MASK, TCP_FIN | TCP_SYN | TCP_RST | TCP_ACK);
 }

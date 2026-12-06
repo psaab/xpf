@@ -32,6 +32,11 @@ pub(crate) const TCP_PSH: u8 = 0x08;
 pub(crate) const TCP_ACK: u8 = 0x10;
 /// URG — the urgent pointer field is significant.
 pub(crate) const TCP_URG: u8 = 0x20;
+/// ECE — ECN-Echo (RFC 3168 §6.1.2). Signals ECN congestion notification
+/// or ECN-setup negotiation (with SYN/SYN-ACK), not a TCP session control
+/// flag. Excluded from [`TCP_CTRL_FLAGS_MASK`] so an ECE-only segment still
+/// trips the `tcp-no-flag` screen (#19471).
+pub(crate) const TCP_ECE: u8 = 0x40;
 /// CWR — Congestion Window Reduced (RFC 3168 §6.1.2). Set by the data
 /// sender on the FIRST new-data segment it emits after halving cwnd in
 /// response to an ECN-Echo, and on that segment only: the receiver stops
@@ -41,6 +46,27 @@ pub(crate) const TCP_URG: u8 = 0x20;
 /// keeps CWR on segment 0 and clears it on the rest, matching what a TSO
 /// NIC and Linux's `tcp_gso_segment` do.
 pub(crate) const TCP_CWR: u8 = 0x80;
+
+/// Mask of all six RFC 9293 §3.1 TCP control flags:
+/// `FIN | SYN | RST | PSH | ACK | URG` (`0x3F`).
+///
+/// Deliberately excludes the two RFC 3168 ECN signaling bits in the same
+/// flags octet (`TCP_ECE = 0x40`, `TCP_CWR = 0x80`). Per RFC 9293 §3.10.7
+/// and RFC 3168, a segment with none of these six control bits set is
+/// processed identically to a null-scan segment regardless of ECE/CWR
+/// (CLOSED -> RST, LISTEN -> drop), while no conforming stack emits
+/// ECE/CWR-only segments without a control flag. Used by the `tcp-no-flag`
+/// screen (#19471); distinct from the 4-bit flow-cache ACK-only mask
+/// [`TCP_FLAGS_CTRL_MASK`] (`0x17`).
+pub(crate) const TCP_CTRL_FLAGS_MASK: u8 =
+    TCP_FIN | TCP_SYN | TCP_RST | TCP_PSH | TCP_ACK | TCP_URG;
+
+// Compile-time invariants pinning the 6-bit RFC 9293 control-flag mask (#19471).
+const _: () = {
+    assert!(TCP_CTRL_FLAGS_MASK == 0x3F);
+    assert!((TCP_CTRL_FLAGS_MASK & (TCP_ECE | TCP_CWR)) == 0);
+    assert!((TCP_CTRL_FLAGS_MASK | TCP_ECE | TCP_CWR) == 0xFF);
+};
 
 /// Mask of the four flags that distinguish a pure ACK from a connection
 /// control segment: FIN | SYN | RST | ACK (0x17). Used by the flow-cache

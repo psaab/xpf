@@ -11,11 +11,12 @@ use super::syncookie::SynCookieChallenge;
 
 pub(super) use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 
-// TCP flag bits (#2151: re-exported from the shared crate::tcp_flags SSOT;
-// values match the wire layout FIN=0x01 SYN=0x02 RST=0x04 PSH=0x08
-// ACK=0x10 URG=0x20). Re-exported at `pub(super)` so the screen
-// submodules keep importing them via `packet::TCP_*`.
-pub(super) use crate::tcp_flags::{TCP_ACK, TCP_FIN, TCP_SYN, TCP_URG};
+// TCP flag bits (#2151/#19471: re-exported from the shared crate::tcp_flags
+// SSOT; values match the wire layout FIN=0x01 SYN=0x02 RST=0x04 PSH=0x08
+// ACK=0x10 URG=0x20, with TCP_CTRL_FLAGS_MASK=0x3F excluding ECE/CWR).
+// Re-exported at `pub(super)` so the screen submodules keep importing them
+// via `packet::TCP_*`.
+pub(super) use crate::tcp_flags::{TCP_ACK, TCP_CTRL_FLAGS_MASK, TCP_FIN, TCP_SYN, TCP_URG};
 
 /// #17109: family-agnostic decoded view of a fragment, computed ONCE in
 /// `extract.rs` from the family-overloaded raw fragment word. `offset_bytes`
