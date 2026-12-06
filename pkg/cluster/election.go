@@ -1140,6 +1140,7 @@ func (m *Manager) electSingleNode() {
 	if m.kernelUpgradeHold {
 		return
 	}
+	changed := false
 	for _, rg := range m.groups {
 		if rg.State == StateDisabled || rg.ManualFailover {
 			continue
@@ -1216,6 +1217,7 @@ func (m *Manager) electSingleNode() {
 			m.setLocalRGStateLocked(rg, StateSecondary)
 		}
 		if oldState != rg.State {
+			changed = true
 			reason := "Only node present"
 			if degradedReason != "" && rg.State == StatePrimary {
 				rg.DegradedPromoted = true
@@ -1225,6 +1227,11 @@ func (m *Manager) electSingleNode() {
 			}
 			m.sendEvent(rg.GroupID, oldState, rg.State, reason)
 		}
+	}
+	if changed {
+		// #19116: immediately persist/refresh on lone-owner promotion, or
+		// immediately unlink on demotion leaving zero local primary RGs.
+		m.maybeSyncPeerKnownDownLocked(true)
 	}
 }
 

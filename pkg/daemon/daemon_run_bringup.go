@@ -307,6 +307,7 @@ func (d *Daemon) initManagers(failClosed bool) error {
 					if d.cluster != nil {
 						d.cluster.SetStartupSyncHold(false)
 					}
+					d.triggerReconcile()
 				})
 			}
 		} else if cc.FabricInterface != "" && cc.FabricPeerAddress != "" {
@@ -337,6 +338,15 @@ func (d *Daemon) initManagers(failClosed bool) error {
 		// #110; do not read this call as already doing it.
 		if cc.RethOwnershipMode() == config.RethPrivateRG && cc.FabricInterface != "" && cc.FabricPeerAddress != "" {
 			d.armSyncReadyTimer()
+		}
+	}
+	// #19116: wire peer-confirmed-absent AFTER d.vrrpMgr and both startup
+	// sync holds are initialized (no init-order race), and immediately check
+	// for an edge that already fired before wiring.
+	if d.cluster != nil {
+		d.cluster.SetOnPeerConfirmedAbsent(d.onClusterPeerConfirmedAbsent)
+		if d.cluster.PeerConfirmedAbsent() {
+			d.onClusterPeerConfirmedAbsent()
 		}
 	}
 	return nil

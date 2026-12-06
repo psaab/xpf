@@ -325,8 +325,35 @@ type Manager struct {
 	neverSeenSince    time.Time
 	neverSeenTimer    *time.Timer
 	neverSeenTimerGen uint64
-	peerNodeID        int
-	peerGroups        map[int]PeerGroupState
+	// #19116: callback fired asynchronously when peerConfirmedAbsent edges
+	// false -> true, plus the same-boot lone-owner peer-known-down lease state
+	// (peer_known_down_19116.go). The boot/metadata fields are guarded by m.mu;
+	// the async worker fields are guarded by peerKnownDownWorkMu (lock order:
+	// m.mu -> peerKnownDownWorkMu).
+	onPeerConfirmedAbsent           func()
+	peerKnownDownBootChecked        bool
+	peerKnownDownAtBoot             bool
+	peerKnownDownBootKind           peerKnownDownKind
+	peerKnownDownBootRecordedMono   int64
+	peerKnownDownBootIface          string
+	peerKnownDownBootKeyDigest      string
+	peerKnownDownOnDisk             bool
+	peerKnownDownLastWriteMono      int64
+	peerKnownDownLastWriteKind      peerKnownDownKind
+	peerKnownDownLastWriteIface     string
+	peerKnownDownLastWriteKeyDigest string
+	peerKnownDownWorkMu             sync.Mutex
+	peerKnownDownStopped            bool
+	peerKnownDownGen                uint64
+	peerKnownDownWantWrite          bool
+	peerKnownDownWantClear          bool
+	peerKnownDownClearPending       bool
+	peerKnownDownLastClearMono      int64
+	peerKnownDownPendingSnap        peerKnownDownSnapshot
+	peerKnownDownLastWriteOK        bool
+	peerKnownDownWorker             *peerKnownDownWorkerHandle
+	peerNodeID                      int
+	peerGroups                      map[int]PeerGroupState
 	// latestPeerHeartbeatSession/Sequence are the session/sequence of the
 	// most recent peer heartbeat frame accepted by handlePeerHeartbeat
 	// (zero when none, or when that frame carried no echo-capable
@@ -1492,6 +1519,11 @@ func (m *Manager) Stop() {
 			"proceeding without it (its store is probably wedged — the shutdown path "+
 			"must not block on one)", "waited", bootEpochStopJoinBudget)
 	}
+	// #19116: finalize peer-known-down lease teardown AFTER sender/receiver
+	// have stopped so any heartbeat admitted during Stop() still enqueued its
+	// clear, enqueue one last clear if no longer an eligible lone owner, then
+	// refuse new workers and join bounded.
+	m.finalizePeerKnownDownStop()
 }
 
 // SetHeartbeatEndpointForTesting records the running heartbeat's local/peer

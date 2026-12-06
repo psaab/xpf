@@ -94,6 +94,9 @@ func (m *Manager) SetKernelUpgradeHold(reason string) {
 	defer m.mu.Unlock()
 	m.kernelUpgradeHold = true
 	m.kernelUpgradeHoldReason = reason
+	// #19116: a kernel-upgrade candidate must never persist or honour a
+	// peer-known-down lease.
+	m.invalidatePeerKnownDownLocked()
 	// #19140: a node held secondary by the kernel-upgrade gate must cancel any
 	// pending or in-flight peer-driven takeover chains immediately.
 	m.cancelAllMemberShimTakeoversLocked("kernel-upgrade hold armed")

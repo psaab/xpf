@@ -14,6 +14,7 @@ func stateDirPathEntries() []stateDirPathEntry {
 	return []stateDirPathEntry{
 		{name: "bootEpochPath", ptr: &bootEpochPath},
 		{name: "peerEpochStatePath", ptr: &peerEpochStatePath},
+		{name: "peerKnownDownStatePath", ptr: &peerKnownDownStatePath},
 		{name: "fabricAuthGraceStatePath", ptr: &fabricAuthGraceStatePath},
 		{name: "unkeyedAuthorityGraceStatePath", ptr: &unkeyedAuthorityGraceStatePath},
 	}

@@ -813,6 +813,9 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 	m.peerAlive = true
 	m.peerEverSeen = true
 	m.peerConfirmedAbsent = false
+	// #19116: any admitted peer heartbeat immediately invalidates a boot-restored
+	// peer-known-down lease and clears any persisted lone-owner record.
+	m.invalidatePeerKnownDownLocked()
 	m.lastPeerHeartbeatAt = now
 	// #18549: extend the gap-free admitted-heartbeat run that, together with
 	// a completed inbound bulk, ends the cold-boot floor early.
@@ -1139,6 +1142,9 @@ func (m *Manager) handlePeerTimeout() {
 	m.clearAllRemoteTransferOutLeasesLocked()
 	// Peer lost: re-run single-node election.
 	m.electSingleNode()
+	// #19116: persist same-boot lone-owner peer-known-down lease once this
+	// node holds primary without a live peer or active session sync.
+	m.maybeSyncPeerKnownDownLocked(true)
 	// Attempt peer fencing if configured.
 	//
 	// Ordering note (#72): under `disable-rg` the election above runs BEFORE
@@ -1190,6 +1196,10 @@ func (m *Manager) handlePeerTimeout() {
 // It reports fresh-proof suppression so the Manager-clock caller can re-arm
 // a consumed retry without relying on another configuration apply or receiver.
 func (m *Manager) handlePeerNeverSeen() bool {
+	return m.handlePeerNeverSeenWithSource(false)
+}
+
+func (m *Manager) handlePeerNeverSeenWithSource(shortened bool) bool {
 	// #16745 defense in depth: a receiver that never saw the peer on THIS
 	// incarnation (lastSeen==0) but whose Manager has seen a live peer is
 	// not a cold boot — it is a peer that was alive and is now silent (the
@@ -1213,7 +1223,7 @@ func (m *Manager) handlePeerNeverSeen() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return m.handlePeerNeverSeenLocked()
+	return m.handlePeerNeverSeenLocked(shortened)
 }
 
 // handlePeerNeverSeenLocked executes cold-boot peer-absence confirmation under
@@ -1226,7 +1236,7 @@ func (m *Manager) handlePeerNeverSeen() bool {
 //
 // Caller must hold m.mu. Reports true when fresh session-sync proof suppressed
 // confirmation so the Manager-owned clock can schedule a recheck.
-func (m *Manager) handlePeerNeverSeenLocked() bool {
+func (m *Manager) handlePeerNeverSeenLocked(shortened bool) bool {
 	if m.stopped || m.peerEverSeen || m.peerConfirmedAbsent {
 		return false // manager stopped, a heartbeat arrived, or absence was already confirmed
 	}
@@ -1235,15 +1245,28 @@ func (m *Manager) handlePeerNeverSeenLocked() bool {
 		return true
 	}
 	m.peerConfirmedAbsent = true
+	usedShortened := shortened && m.peerKnownDownAtBoot
+	shortenedKind := m.peerKnownDownBootKind
+	onAbsent := m.onPeerConfirmedAbsent
 	// #15211 (A22-02): a never-seen peer cannot be fenced under ANY
 	// policy — there is no peer incarnation to fence. Mark the
 	// single-node takeover degraded, like the unconfirmed takeovers in
 	// handlePeerTimeout (#10701), so status never renders this
 	// cold-boot split-brain shape as a cleanly fenced failover.
 	m.markFenceUnconfirmedLocked("peer never seen; no fence possible")
-	slog.Info("cluster: peer never seen after heartbeat timeout, proceeding with election")
-	m.history.Record(EventHeartbeat, -1, "Peer never seen (timeout)")
+	if usedShortened {
+		slog.Info("cluster: peer never seen after shortened lone-owner restart grace, proceeding with election (#19116)",
+			"prior_peer_down_kind", shortenedKind)
+		m.history.Record(EventHeartbeat, -1, "Peer never seen (shortened lone-owner restart grace)")
+	} else {
+		slog.Info("cluster: peer never seen after heartbeat timeout, proceeding with election")
+		m.history.Record(EventHeartbeat, -1, "Peer never seen (timeout)")
+	}
 	m.electSingleNode()
+	m.maybeSyncPeerKnownDownLocked(true)
+	if onAbsent != nil {
+		go onAbsent()
+	}
 	return false
 }
 
@@ -1319,7 +1342,7 @@ func (m *Manager) confirmNeverSeenIfDue(gen uint64) {
 	// re-arm so scheduleNeverSeenRecheckLocked can schedule the sync-proof
 	// retry if fresh proof suppresses confirmation.
 	m.neverSeenTimer = nil
-	if m.handlePeerNeverSeenLocked() {
+	if m.handlePeerNeverSeenLocked(false) {
 		m.scheduleNeverSeenRecheckLocked(gen)
 		return
 	}

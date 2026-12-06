@@ -386,6 +386,15 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 
 	// Update peer fencing config.
 	m.peerFencing = cfg.PeerFencing
+	// #19116: restore a same-boot lone-owner peer-known-down lease ONLY during
+	// boot config load (UpdateConfigFromBoot), after controlInterface, key set,
+	// and unkeyed-grace posture are settled; day-2/peer updates only validate
+	// that the control-link and key-set posture still match.
+	if source == clusterConfigUpdateBoot {
+		m.reconcilePeerKnownDownAtBootLocked()
+	} else {
+		m.validatePeerKnownDownConfigLocked()
+	}
 
 	// Update takeover hold time. Zero or negative resets to the default
 	// immediate-takeover behavior.
@@ -427,6 +436,11 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 		m.runElection()
 	} else {
 		m.electSingleNode()
+	}
+	// #19116: re-evaluate lone-owner lease persistence after config changes
+	// (e.g. RG removal or weight change leaving zero local primaries).
+	if !m.peerAlive || m.peerKnownDownOnDisk || m.isPeerKnownDownClearPending() {
+		m.maybeSyncPeerKnownDownLocked(true)
 	}
 }
 

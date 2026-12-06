@@ -97,6 +97,11 @@ func (m *Manager) SetPeerSyncSource(ss *SessionSync) {
 		m.peerSync = ss
 	}
 	m.resetSyncSuppressionLocked()
+	// #19116: if the newly published sync source already proves a live peer,
+	// immediately invalidate any boot-restored or persisted peer-known-down lease.
+	if m.peerSyncActiveForKnownDownLocked() {
+		m.invalidatePeerKnownDownLocked()
+	}
 }
 
 // ClearPeerSyncSourceIfCurrent removes ss only when it is still this
@@ -126,6 +131,10 @@ func (m *Manager) resetPeerSyncSuppression() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.resetSyncSuppressionLocked()
+	// #19116: a session-sync TCP+PSK connection proves the peer is alive even
+	// if UDP heartbeats are currently disrupted — invalidate any boot-restored
+	// or persisted peer-known-down lease immediately.
+	m.invalidatePeerKnownDownLocked()
 	// #18561 (seat U): a connection that just completed TCP and the PSK
 	// handshake is itself the liveness answer. Clearing the latch here made
 	// the next timeout tick re-probe a peer that had just proved itself and

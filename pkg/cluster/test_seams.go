@@ -138,6 +138,12 @@ func (m *Manager) HandlePeerTimeoutForTesting() {
 	m.handlePeerTimeout()
 }
 
+// TriggerPeerNeverSeenForTesting runs the real never-seen peer-absence
+// confirmation path without sleeping out heartbeatStartupGrace (#19116).
+func (m *Manager) TriggerPeerNeverSeenForTesting() {
+	m.handlePeerNeverSeen()
+}
+
 // HandlePeerHeartbeatForTesting runs a heartbeat through the real admission
 // handler without a UDP socket. It lets external-package tests exercise
 // heartbeat-driven hooks and state transitions.

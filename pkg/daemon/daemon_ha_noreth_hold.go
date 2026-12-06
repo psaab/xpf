@@ -114,12 +114,35 @@ func (d *Daemon) inNoRethSyncHold() bool {
 }
 
 // noRethSyncHoldEndReason returns why the hold ended — "bulk-sync-complete",
-// "timeout-degraded", or "" if it never armed or is still active. Mirrors
-// vrrp.Manager.SyncHoldReason so the two paths render identically.
+// "timeout-degraded", "peer-confirmed-absent", or "" if it never armed or is
+// still active. Mirrors vrrp.Manager.SyncHoldReason so the two paths render
+// identically.
 func (d *Daemon) noRethSyncHoldEndReason() string {
 	if d == nil {
 		return ""
 	}
 	r, _ := d.noRethSyncHoldReason.Load().(string)
 	return r
+}
+
+// onClusterPeerConfirmedAbsent releases the startup sync hold once the
+// cluster manager confirms the peer absent without a heartbeat or fresh
+// session-sync proof (#19116). On a restarted lone owner whose never-seen
+// grace shortened from 30s to 5s, waiting out the remaining 30s bulk-sync
+// timer against a peer that is down would defeat the shortened grace. If a
+// peer heartbeat or session-sync connection arrived concurrently, the hold
+// stays armed until bulk sync completes or its 30s bound expires.
+func (d *Daemon) onClusterPeerConfirmedAbsent() {
+	if d == nil || d.cluster == nil {
+		return
+	}
+	if d.cluster.PeerAlive() || !d.cluster.PeerConfirmedAbsent() || d.syncPeerConnected.Load() {
+		return
+	}
+	d.releaseNoRethSyncHold("peer-confirmed-absent")
+	if d.vrrpMgr != nil && d.vrrpMgr.ReleaseSyncHoldWithReason("peer-confirmed-absent") {
+		d.cluster.SetStartupSyncHoldStatus("reth-vrrp", false, "peer-confirmed-absent")
+		d.cluster.SetStartupSyncHold(false)
+		d.triggerReconcile()
+	}
 }

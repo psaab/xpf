@@ -175,9 +175,10 @@ type Manager struct {
 	eventCh        chan VRRPEvent
 	closeEventOnce sync.Once // guards closing eventCh
 	cancel         context.CancelFunc
+	stopped        bool
 	syncHold       bool        // suppress preemption until session sync completes
 	syncHoldTimer  *time.Timer // safety timeout to release hold
-	syncHoldReason string      // "bulk-sync-complete" or "timeout-degraded"
+	syncHoldReason string      // "bulk-sync-complete", "timeout-degraded", or "peer-confirmed-absent"
 	// kernelUpgradeHold (#14404): while set, RETH instances must not become
 	// MASTER. Mirrors cluster.Manager's kernel-upgrade election hold; the
 	// daemon sets/clears it in lockstep with the cluster hold. Distinct from
@@ -343,6 +344,7 @@ func (m *Manager) Start(ctx context.Context) error {
 // (linkState/subscribe*/resolve*/run/stop/open), or the onEventDrop callback:
 // those are construction-time or caller-owned, not run-scoped.
 func (m *Manager) resetRunStateLocked() {
+	m.stopped = false
 	m.watcherStop = make(chan struct{})
 	m.watcherStopOnce = sync.Once{}
 	m.eventCh = make(chan VRRPEvent, 256)
@@ -358,8 +360,11 @@ func (m *Manager) resetRunStateLocked() {
 // Stop stops all instances, removes VIPs, and cancels the context.
 func (m *Manager) Stop() {
 	m.mu.Lock()
+	m.stopped = true
+	m.syncHold = false
 	if m.syncHoldTimer != nil {
 		m.syncHoldTimer.Stop()
+		m.syncHoldTimer = nil
 	}
 	instances := make(map[instanceKey]*vrrpInstance, len(m.instances))
 	for k, v := range m.instances {
@@ -422,6 +427,9 @@ func (m *Manager) Stop() {
 func (m *Manager) SetSyncHold(timeout time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -460,13 +468,21 @@ func (m *Manager) ReleaseSyncHold() {
 	m.releaseSyncHoldWithReason("bulk-sync-complete")
 }
 
+// ReleaseSyncHoldWithReason atomically releases an active startup sync hold
+// and records reason, returning true only when this call transitioned syncHold
+// from true to false (#19116). It is a synchronous no-op when no hold is
+// active or the manager has been stopped.
+func (m *Manager) ReleaseSyncHoldWithReason(reason string) bool {
+	return m.releaseSyncHoldWithReason(reason)
+}
+
 // releaseSyncHoldWithReason is the internal release path that records why
 // the sync hold was released.
-func (m *Manager) releaseSyncHoldWithReason(reason string) {
+func (m *Manager) releaseSyncHoldWithReason(reason string) bool {
 	m.mu.Lock()
-	if !m.syncHold {
+	if !m.syncHold || m.stopped {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	m.syncHold = false
 	m.syncHoldReason = reason
@@ -484,6 +500,7 @@ func (m *Manager) releaseSyncHoldWithReason(reason string) {
 	if hook != nil {
 		hook()
 	}
+	return true
 }
 
 // InSyncHold returns true if the manager is in sync-hold state (startup,

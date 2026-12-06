@@ -867,16 +867,17 @@ type heartbeatSender struct {
 
 // heartbeatReceiver listens for peer heartbeat packets.
 type heartbeatReceiver struct {
-	mgr        *Manager
-	conn       *net.UDPConn
-	threshold  int
-	interval   time.Duration
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
-	lastSeen   atomic.Int64 // CLOCK_MONOTONIC nanos of last heartbeat (MonotonicNanos)
-	received   atomic.Uint64
-	recvErrors atomic.Uint64
-	startedAt  time.Time // when receiver started (for initial peer-lost detection)
+	mgr           *Manager
+	conn          *net.UDPConn
+	threshold     int
+	interval      time.Duration
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
+	lastSeen      atomic.Int64 // CLOCK_MONOTONIC nanos of last heartbeat (MonotonicNanos)
+	received      atomic.Uint64
+	recvErrors    atomic.Uint64
+	startedAt     time.Time // when receiver started (for initial peer-lost detection)
+	startedAtMono int64     // CLOCK_MONOTONIC nanos when receiver started (#19116)
 	// seenGrace is the seen-then-lost suppression window measured from
 	// startedAt. Zero means the cold-boot heartbeatStartupGrace. armRestart sets
 	// it to heartbeatRestartGrace for a receiver that replaced one which had seen
@@ -990,6 +991,7 @@ func (s *heartbeatSender) run() {
 				s.mgr.retryOwedBootEpochPersist()
 			}
 			s.mgr.maybeFlushPeerEpochState()
+			s.mgr.maybeRefreshPeerKnownDownState()
 		}
 	}
 }
@@ -1147,9 +1149,21 @@ func (r *heartbeatReceiver) graceEnd() time.Time {
 
 func (r *heartbeatReceiver) start() {
 	r.startedAt = time.Now()
+	r.startedAtMono = peerKnownDownMonoNow()
 	r.wg.Add(2)
 	go r.readLoop()
 	go r.timeoutLoop()
+}
+
+// neverSeenGrace returns the active-receiver never-seen floor: the full
+// heartbeatStartupGrace (30s) on a cold boot, or shortenedNeverSeenGrace when
+// the Manager restored a valid, still-fresh same-boot lone-owner lease and
+// neither a heartbeat nor session sync has appeared (#19116).
+func (r *heartbeatReceiver) neverSeenGrace() time.Duration {
+	if r == nil || r.mgr == nil {
+		return heartbeatStartupGrace
+	}
+	return r.mgr.neverSeenGraceForReceiver(r.threshold, r.interval, r.startedAtMono)
 }
 
 func (r *heartbeatReceiver) readLoop() {
@@ -1528,8 +1542,9 @@ func (r *heartbeatReceiver) checkTimeout() {
 		// the absence hold until sync goes quiet (#11566).
 		// (r.startedAt is a direct time.Time, so time.Since uses its embedded
 		// monotonic reading — already step-safe.)
-		if neverSeenConfirmed(time.Since(r.startedAt), heartbeatStartupGrace) {
-			r.mgr.handlePeerNeverSeen()
+		grace := r.neverSeenGrace()
+		if neverSeenConfirmed(time.Since(r.startedAt), grace) {
+			r.mgr.handlePeerNeverSeenWithSource(grace < heartbeatStartupGrace)
 		}
 		return
 	}
