@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 // #3727 — the policy simulator (backing `show security match-policies` /
@@ -211,7 +212,7 @@ func TestNoAppSetNoRejection(t *testing.T) {
 				config.PolicyMatch{Applications: []string{"junos-http"}})),
 		},
 	}, config.ApplicationsConfig{})
-	if reasons := policyContentRejectionReasons(cfg, nil); len(reasons) != 0 {
-		t.Fatalf("policyContentRejectionReasons = %v, want empty for a config with no application-sets", reasons)
+	if reasons := dpuserspace.PolicyContentRejectionReasons(cfg, nil); len(reasons) != 0 {
+		t.Fatalf("PolicyContentRejectionReasons = %v, want empty for a config with no application-sets", reasons)
 	}
 }

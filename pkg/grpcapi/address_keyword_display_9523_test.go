@@ -27,3 +27,31 @@ func TestGRPCResolveAddressNeverResolvesAKeyword9523(t *testing.T) {
 		t.Errorf("control: an ordinary name must still resolve, got %q", got)
 	}
 }
+
+func TestGRPCResolveAddressDisplaysAddressForms19292(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Security.AddressBook = &config.AddressBook{
+		Addresses: map[string]*config.Address{
+			"rng": {Name: "rng", RangeSpec: "10.0.1.10 to 10.0.1.11", ExpandedPrefixes: []string{"10.0.1.10/31"}},
+			"wc":  {Name: "wc", WildcardSpec: "10.1.2.3/255.255.255.0", ExpandedPrefixes: []string{"10.1.2.0/24"}},
+			"dns": {Name: "dns", DNSName: "svc.example.com", DNSAddresses: []string{"198.51.100.20/32"}},
+			"nil": nil,
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"rng", " (range-address 10.0.1.10 to 10.0.1.11 => 10.0.1.10/31)"},
+		{"wc", " (wildcard-address 10.1.2.3/255.255.255.0 => 10.1.2.0/24)"},
+		{"dns", " (dns-name svc.example.com => 198.51.100.20/32)"},
+		{"nil", ""},
+	} {
+		if got := grpcResolveAddress(cfg, tc.name); got != tc.want {
+			t.Errorf("grpcResolveAddress(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got := grpcResolveAddress(nil, "rng"); got != "" {
+		t.Errorf("grpcResolveAddress(nil, \"rng\") = %q, want \"\"", got)
+	}
+}

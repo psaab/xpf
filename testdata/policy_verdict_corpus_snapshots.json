@@ -1,6 +1,145 @@
 {
   "_note": "GENERATED from testdata/policy_verdict_corpus.txt by TestPolicyVerdictCorpusSnapshotsAreFresh9167 (UPDATE_9167=1). Do not hand-edit: it is the snapshot Go puts on the wire, and the Rust half of the #9167 differential reads it. The EXPECTED VERDICTS are NOT here on purpose — Rust reads those from the corpus text directly.",
   "cases": {
+    "address-book-forms-19292": {
+      "default_policy": "deny",
+      "rules": [
+        {
+          "rule_id": "trust-\u003euntrust/deny-set-forms",
+          "name": "deny-set-forms",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_book_ids": [
+            2793806459
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "deny"
+        },
+        {
+          "rule_id": "trust-\u003euntrust/permit-non-excluded-rng",
+          "policy_id": 1,
+          "name": "permit-non-excluded-rng",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_book_ids": [
+            2087087756
+          ],
+          "destination_literals": [
+            "10.0.2.50/32"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit",
+          "source_address_excluded": true
+        },
+        {
+          "rule_id": "trust-\u003euntrust/permit-v4-dst",
+          "policy_id": 2,
+          "name": "permit-v4-dst",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "10.0.2.10/32"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        },
+        {
+          "rule_id": "trust-\u003euntrust/permit-v6-dst",
+          "policy_id": 3,
+          "name": "permit-v6-dst",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "2001:db8:2::10/128"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        }
+      ],
+      "zones": [
+        {
+          "name": "trust",
+          "id": 2868932339,
+          "host_inbound_configured": true
+        },
+        {
+          "name": "untrust",
+          "id": 1929257543,
+          "host_inbound_configured": true
+        }
+      ],
+      "address_books": [
+        {
+          "id": 2793806459,
+          "name": "addr-set-forms",
+          "prefixes_v4": [
+            "10.0.1.10/31",
+            "10.0.1.12/30",
+            "10.0.1.64/28"
+          ],
+          "prefixes_v6": [
+            "2001:db8:1::10/126",
+            "2001:db8:1::14/127",
+            "2001:db8:1::40/124"
+          ]
+        },
+        {
+          "id": 4253433713,
+          "name": "wc-v6",
+          "prefixes_v6": [
+            "2001:db8:1::40/124"
+          ]
+        },
+        {
+          "id": 2245402995,
+          "name": "wc-v4",
+          "prefixes_v4": [
+            "10.0.1.64/28"
+          ]
+        },
+        {
+          "id": 3447835848,
+          "name": "r-v4",
+          "prefixes_v4": [
+            "10.0.1.10/31",
+            "10.0.1.12/30"
+          ]
+        },
+        {
+          "id": 2087087756,
+          "name": "exc-rng",
+          "prefixes_v4": [
+            "10.0.1.200/30",
+            "10.0.1.204/31"
+          ]
+        },
+        {
+          "id": 633708424,
+          "name": "r-v6",
+          "prefixes_v6": [
+            "2001:db8:1::10/126",
+            "2001:db8:1::14/127"
+          ]
+        }
+      ]
+    },
     "content-rejected-3727": {
       "default_policy": "permit",
       "rules": [
@@ -52,6 +191,209 @@
           "name": "untrust",
           "id": 1929257543,
           "host_inbound_configured": true
+        }
+      ]
+    },
+    "dns-unavailable-quarantine-19293": {
+      "default_policy": "deny",
+      "rules": [
+        {
+          "rule_id": "trust-\u003euntrust/permit-cold-pos",
+          "name": "permit-cold-pos",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_book_ids": [
+            440890831
+          ],
+          "destination_literals": [
+            "10.0.2.10/32"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        },
+        {
+          "rule_id": "trust-\u003euntrust/deny-cold-src",
+          "policy_id": 1,
+          "name": "deny-cold-src",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_book_ids": [
+            440890831
+          ],
+          "destination_literals": [
+            "10.0.2.20/32"
+          ],
+          "applications": [
+            "any"
+          ],
+          "application_terms": [
+            {
+              "name": "__dns_unavailable_source__",
+              "protocol": "__dns_unavailable_source__"
+            }
+          ],
+          "action": "deny"
+        },
+        {
+          "rule_id": "trust-\u003euntrust/reject-cold-dst",
+          "policy_id": 2,
+          "name": "reject-cold-dst",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "destination_book_ids": [
+            440890831
+          ],
+          "source_literals": [
+            "10.0.1.30/32"
+          ],
+          "applications": [
+            "any"
+          ],
+          "application_terms": [
+            {
+              "name": "__dns_unavailable_destination__",
+              "protocol": "__dns_unavailable_destination__"
+            }
+          ],
+          "action": "reject"
+        },
+        {
+          "rule_id": "trust-\u003euntrust/deny-cold-both",
+          "policy_id": 3,
+          "name": "deny-cold-both",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_book_ids": [
+            440890831
+          ],
+          "destination_book_ids": [
+            440890831
+          ],
+          "applications": [
+            "junos-ssh"
+          ],
+          "application_terms": [
+            {
+              "name": "junos-ssh",
+              "protocol": "tcp",
+              "destination_port": "22"
+            },
+            {
+              "name": "__dns_unavailable_source__",
+              "protocol": "__dns_unavailable_source__"
+            },
+            {
+              "name": "__dns_unavailable_destination__",
+              "protocol": "__dns_unavailable_destination__"
+            }
+          ],
+          "action": "deny"
+        },
+        {
+          "rule_id": "trust-\u003euntrust/permit-cold-exc",
+          "policy_id": 4,
+          "name": "permit-cold-exc",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_book_ids": [
+            440890831
+          ],
+          "destination_literals": [
+            "10.0.2.50/32"
+          ],
+          "applications": [
+            "any"
+          ],
+          "application_terms": [
+            {
+              "name": "__dns_unavailable_source__",
+              "protocol": "__dns_unavailable_source__"
+            }
+          ],
+          "action": "permit",
+          "source_address_excluded": true
+        },
+        {
+          "rule_id": "trust-\u003euntrust/permit-sibling",
+          "policy_id": 5,
+          "name": "permit-sibling",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        }
+      ],
+      "zones": [
+        {
+          "name": "trust",
+          "id": 2868932339,
+          "host_inbound_configured": true
+        },
+        {
+          "name": "untrust",
+          "id": 1929257543,
+          "host_inbound_configured": true
+        }
+      ],
+      "address_books": [
+        {
+          "id": 440890831,
+          "name": "cold-dns"
+        }
+      ]
+    },
+    "dns-unavailable-quarantine-default-permit-19293": {
+      "default_policy": "permit",
+      "rules": [
+        {
+          "rule_id": "trust-\u003euntrust/deny-cold-default",
+          "name": "deny-cold-default",
+          "from_zone": "trust",
+          "to_zone": "untrust",
+          "source_book_ids": [
+            440890831
+          ],
+          "destination_literals": [
+            "10.0.2.20/32"
+          ],
+          "applications": [
+            "any"
+          ],
+          "application_terms": [
+            {
+              "name": "__dns_unavailable_source__",
+              "protocol": "__dns_unavailable_source__"
+            }
+          ],
+          "action": "deny"
+        }
+      ],
+      "zones": [
+        {
+          "name": "trust",
+          "id": 2868932339,
+          "host_inbound_configured": true
+        },
+        {
+          "name": "untrust",
+          "id": 1929257543,
+          "host_inbound_configured": true
+        }
+      ],
+      "address_books": [
+        {
+          "id": 440890831,
+          "name": "cold-dns"
         }
       ]
     },

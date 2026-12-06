@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 func cacheTestConfig11010(defaultPolicy config.PolicyAction) *config.Config {
@@ -117,10 +118,10 @@ func TestSharedAddressSetExpansionIsMemoizedWithinQuery11010(t *testing.T) {
 	}
 
 	rules := cfg.Security.Policies[0].Policies
-	if ruleMatchesWithMemo(cfg, q, rules[0], memo) {
+	if ruleMatchesWithMemo(cfg, q, rules[0], dpuserspace.PolicyDNSQuarantine{}, memo) {
 		t.Fatal("the https deny unexpectedly matched an unrelated destination port")
 	}
-	if !ruleMatchesWithMemo(cfg, q, rules[1], memo) {
+	if !ruleMatchesWithMemo(cfg, q, rules[1], dpuserspace.PolicyDNSQuarantine{}, memo) {
 		t.Fatal("the later rule did not match the shared nested address set")
 	}
 	if len(memo.resolved) != 1 {

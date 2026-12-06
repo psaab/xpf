@@ -65,19 +65,18 @@ func TestPolicymatchCacheKeysOnDNSAnswers16687(t *testing.T) {
 	if after.ContentRejected {
 		t.Fatalf("stale cache: ContentRejected=true after in-place DNS recovery on the same pointer; reasons=%v (#16687)", after.ContentRejectionReasons)
 	}
-	// The acceptance criterion is the cache verdict: ContentRejected
-	// must clear after recovery. (policymatch's per-flow address walk
-	// reads Address.Value, not UsableValues — a separate pre-existing
-	// evaluation gap noted in the issue's dedup — so no Matched
-	// assertion is made here.)
-	if after.Matched {
-		t.Fatalf("recovered config unexpectedly matched via the Value-only walk: %+v", after)
+	// #19292: policymatch expands address-book entries through
+	// addr.UsableValues(), so after in-place DNS recovery the simulator must
+	// BOTH clear ContentRejected and match the recovered allow-svc permit.
+	if !after.Matched || after.Action != config.PolicyPermit || after.PolicyName != "allow-svc" {
+		t.Fatalf("recovered config must match allow-svc permit via UsableValues, got %+v", after)
 	}
 
-	// Control: a fresh pointer with identical content agrees.
+	// Control: a fresh pointer with identical content agrees on both
+	// acceptance and matched verdict.
 	fresh := dnsCacheConfig16687()
 	fresh.Security.AddressBook.Addresses["svc"].DNSAddresses = []string{"198.51.100.20/32"}
-	if got := Match(fresh, q); got.ContentRejected {
+	if got := Match(fresh, q); got.ContentRejected || !got.Matched || got.Action != config.PolicyPermit || got.PolicyName != "allow-svc" {
 		t.Fatalf("fresh-pointer control diverged: %+v", got)
 	}
 

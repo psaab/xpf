@@ -223,20 +223,25 @@ func flatMatchAddresses(addrs []string, excluded bool) string {
 	return s
 }
 
-// resolveAddressDetail looks up the CIDR for a named address in the global
-// address book, falling back to the name itself if not found.
+// resolveAddressDetail looks up the display value for a named address in the
+// global address book, falling back to the name itself if not found.
 //
 // #9523: a match-all keyword is never looked up as a name (see
 // config.IsPolicyAddressWildcardKeyword), so the detail shows the keyword the
 // dataplane enforces rather than a tolerant-loaded object of the same name.
+// #19292: delegates to config.AddressDisplayValue (#16552 SSOT) so
+// range-address, wildcard-address, and dns-name entries render their authored
+// form and enforced prefixes instead of falling back to the bare name.
 func resolveAddressDetail(cfg *config.Config, name string) string {
-	if config.IsPolicyAddressWildcardKeyword(name) {
+	if config.IsPolicyAddressWildcardKeyword(name) || cfg == nil {
 		return name
 	}
 	ab := cfg.Security.AddressBook
 	if ab != nil {
-		if addr, ok := ab.Addresses[name]; ok && addr.Value != "" {
-			return addr.Value
+		if addr, ok := ab.Addresses[name]; ok && addr != nil {
+			if display := config.AddressDisplayValue(addr); display != "" {
+				return display
+			}
 		}
 	}
 	return name

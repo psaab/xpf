@@ -116,7 +116,7 @@ func nameRepresentable(ab *config.AddressBook, feedOverlay map[string][]string, 
 	// recognized as unresolved and fails CLOSED even when a static alias of the
 	// same name exists — the nested-set arm of the #5645/#5751 partial-deny
 	// fail-open. See nameRepresentability.
-	r, c := nameRepresentability(ab, feedOverlay, bindings, name, visited)
+	r, c, _ := nameRepresentability(ab, feedOverlay, bindings, name, visited, make(map[string][2]bool))
 	return r && c
 }
 
@@ -200,21 +200,24 @@ func sideDNSMatchNone(cfg *config.Config, addrRepresentable func(string) bool, a
 // go unmatched (a `deny` fail-OPEN). A READY feed is still in feedOverlay and
 // resolves normally in the branch above (no regression); a static alias with NO
 // declared binding of that name is untouched (no over-block).
-func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]string, bindings map[string]*config.AddressBinding, name string, visited map[string]bool) (representable, concrete bool) {
+func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]string, bindings map[string]*config.AddressBinding, name string, visited map[string]bool, memo map[string][2]bool) (representable, concrete, cycle bool) {
 	if ab != nil {
 		if _, collision := ab.CollidingNames[name]; collision {
-			return false, false
+			return false, false, false
 		}
 	}
 	if name == "" {
-		return false, false
+		return false, false, false
 	}
 	if visited[name] {
 		// Cycle revisit: matches expandBookNameRecursive's nil-on-revisit and
 		// strict's `if seen[ref] { return true }` — representable (does NOT taint
 		// the name), but contributes nothing concrete. The top-level
 		// >=1-concrete gate in nameRepresentable is what rejects a pure cycle.
-		return true, false
+		return true, false, true
+	}
+	if cached, ok := memo[name]; ok {
+		return cached[0], cached[1], false
 	}
 	feedName := dynamicAddressLookupName(name)
 	if feeds, feedBound := feedOverlay[feedName]; feedBound {
@@ -233,13 +236,15 @@ func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]strin
 		// below, preserving #5753/#5645 fail-closed behavior. Non-drop
 		// present-empty entries remain representable-but-NOT-concrete.
 		if len(feeds) > 0 || (bindings[feedName] != nil && bindings[feedName].FailMode == "drop") {
-			return true, true
+			memo[name] = [2]bool{true, true}
+			return true, true, false
 		}
 		// An EMPTY feed (overlay key present without the explicit drop
 		// provenance above) stays representable-but-NOT-concrete: match-none
 		// by #2049 design, and a nested set with no concrete member must
 		// refuse rather than silently under-enforce a deny.
-		return true, false
+		memo[name] = [2]bool{true, false}
+		return true, false, false
 	}
 	// #5753: a DECLARED dynamic-address binding that is ABSENT from feedOverlay is
 	// UNRESOLVED (at least one feed constituent has no installed snapshot yet —
@@ -255,29 +260,34 @@ func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]strin
 	// default-deny) — the nested-set analogue of the top-level addrRepresentable
 	// guard (#5751). Indexing a nil bindings map is safe (zero value nil).
 	if bindings[feedName] != nil {
-		return false, false
+		memo[name] = [2]bool{false, false}
+		return false, false, false
 	}
 	if ab == nil {
-		return false, false
+		return false, false, false
 	}
 	if addr, ok := ab.Addresses[name]; ok {
 		// #9524/#15673: an entry is representable iff it has at least one
 		// usable prefix (prefix, range/wildcard expansion, or DNS snapshot).
 		for _, v := range addr.UsableValues() {
 			if addressValueRepresentable(v) {
-				return true, true
+				memo[name] = [2]bool{true, true}
+				return true, true, false
 			}
 		}
-		return false, false
+		memo[name] = [2]bool{false, false}
+		return false, false, false
 	}
 	set, ok := ab.AddressSets[name]
 	if !ok {
 		// Neither a static address/set nor a feed-bound name: an undefined
 		// reference is unrepresentable.
-		return false, false
+		memo[name] = [2]bool{false, false}
+		return false, false, false
 	}
 	if set == nil || len(set.UnknownMembers) > 0 {
-		return false, false
+		memo[name] = [2]bool{false, false}
+		return false, false, false
 	}
 	visited[name] = true
 	defer delete(visited, name)
@@ -285,22 +295,24 @@ func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]strin
 	anyConcrete := false
 	for _, member := range set.Addresses {
 		hasMember = true
-		r, c := nameRepresentability(ab, feedOverlay, bindings, member, visited)
+		r, c, childCycle := nameRepresentability(ab, feedOverlay, bindings, member, visited, memo)
 		if !r {
 			// A structurally-invalid member poisons the parent — matches strict's
 			// abort on resolve()==false (also fires when the member is an EMPTY
 			// nested set, which returns hasMember=false here).
-			return false, false
+			return false, false, false
 		}
 		anyConcrete = anyConcrete || c
+		cycle = cycle || childCycle
 	}
 	for _, nested := range set.AddressSets {
 		hasMember = true
-		r, c := nameRepresentability(ab, feedOverlay, bindings, nested, visited)
+		r, c, childCycle := nameRepresentability(ab, feedOverlay, bindings, nested, visited, memo)
 		if !r {
-			return false, false
+			return false, false, false
 		}
 		anyConcrete = anyConcrete || c
+		cycle = cycle || childCycle
 	}
 	// Structural resolvability and concrete-ness are returned as INDEPENDENT
 	// bits. A set with >=1 member, all representable (cycles OK), is structurally
@@ -308,7 +320,10 @@ func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]strin
 	// propagates separately. An EMPTY set is (false,false) — matches strict's
 	// resolvedAny==false. The >=1-concrete-in-closure rule is enforced ONCE at
 	// the top in nameRepresentable, NOT here.
-	return hasMember, anyConcrete
+	if !cycle {
+		memo[name] = [2]bool{hasMember, anyConcrete}
+	}
+	return hasMember, anyConcrete, cycle
 }
 
 // addressValueRepresentable reports whether a single address-book entry VALUE

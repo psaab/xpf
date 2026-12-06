@@ -326,21 +326,27 @@ func hostInboundStatusToProto(s dpuserspace.HostInboundStatus) pb.HostInboundAdm
 	}
 }
 
-// grpcResolveAddress looks up a named address in the global address book and returns its CIDR suffix.
+// grpcResolveAddress looks up a named address in the global address book and
+// returns its display suffix.
 //
 // #9523: a match-all keyword is never looked up as a name, so the text detail
 // shows what the dataplane enforces even when a tolerant-loaded object carries
 // the keyword's name.
+// #19292: delegates to config.AddressDisplayValue (#16552 SSOT) so
+// range-address, wildcard-address, and dns-name entries render their authored
+// form and enforced prefixes instead of an empty suffix.
 func grpcResolveAddress(cfg *config.Config, name string) string {
-	if config.IsPolicyAddressWildcardKeyword(name) {
+	if config.IsPolicyAddressWildcardKeyword(name) || cfg == nil {
 		return ""
 	}
 	ab := cfg.Security.AddressBook
 	if ab == nil {
 		return ""
 	}
-	if addr, ok := ab.Addresses[name]; ok && addr.Value != "" {
-		return " (" + addr.Value + ")"
+	if addr, ok := ab.Addresses[name]; ok && addr != nil {
+		if display := config.AddressDisplayValue(addr); display != "" {
+			return " (" + display + ")"
+		}
 	}
 	if _, ok := ab.AddressSets[name]; ok {
 		return " (address-set)"

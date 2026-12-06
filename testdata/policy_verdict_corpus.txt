@@ -650,3 +650,118 @@ set security policies from-zone trust to-zone untrust policy p-bad match applica
 set security policies from-zone trust to-zone untrust policy p-bad then permit
 q trust untrust 10.0.1.5 10.0.2.5 tcp 1234 80 content-rejected -
 end
+
+# #19292: native #15673 address-book forms (range-address, wildcard-address)
+# stored in ExpandedPrefixes with Address.Value == "". Positive, excluded, and
+# address-set-nested IPv4/IPv6 rules must agree across the Go simulator and
+# Rust dataplane; a Value-only matcher treats every form as empty (bypassing
+# deny-set-forms to the later permit and failing permit-non-excluded-rng closed).
+case address-book-forms-19292
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24
+set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64
+set interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:2::1/64
+set security zones security-zone trust interfaces ge-0/0/0.0
+set security zones security-zone untrust interfaces ge-0/0/1.0
+set security policies default-policy deny-all
+set security address-book global address r-v4 range-address 10.0.1.10 to 10.0.1.15
+set security address-book global address r-v6 range-address 2001:db8:1::10 to 2001:db8:1::15
+set security address-book global address wc-v4 wildcard-address 10.0.1.64/255.255.255.240
+set security address-book global address wc-v6 wildcard-address 2001:db8:1::40/ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff0
+set security address-book global address exc-rng range-address 10.0.1.200 to 10.0.1.205
+set security address-book global address-set addr-set-forms address r-v4
+set security address-book global address-set addr-set-forms address wc-v4
+set security address-book global address-set addr-set-forms address r-v6
+set security address-book global address-set addr-set-forms address wc-v6
+set security policies from-zone trust to-zone untrust policy deny-set-forms match source-address addr-set-forms
+set security policies from-zone trust to-zone untrust policy deny-set-forms match destination-address any
+set security policies from-zone trust to-zone untrust policy deny-set-forms match application any
+set security policies from-zone trust to-zone untrust policy deny-set-forms then deny
+set security policies from-zone trust to-zone untrust policy permit-non-excluded-rng match source-address exc-rng
+set security policies from-zone trust to-zone untrust policy permit-non-excluded-rng match source-address-excluded
+set security policies from-zone trust to-zone untrust policy permit-non-excluded-rng match destination-address 10.0.2.50/32
+set security policies from-zone trust to-zone untrust policy permit-non-excluded-rng match application any
+set security policies from-zone trust to-zone untrust policy permit-non-excluded-rng then permit
+set security policies from-zone trust to-zone untrust policy permit-v4-dst match source-address any
+set security policies from-zone trust to-zone untrust policy permit-v4-dst match destination-address 10.0.2.10/32
+set security policies from-zone trust to-zone untrust policy permit-v4-dst match application any
+set security policies from-zone trust to-zone untrust policy permit-v4-dst then permit
+set security policies from-zone trust to-zone untrust policy permit-v6-dst match source-address any
+set security policies from-zone trust to-zone untrust policy permit-v6-dst match destination-address 2001:db8:2::10/128
+set security policies from-zone trust to-zone untrust policy permit-v6-dst match application any
+set security policies from-zone trust to-zone untrust policy permit-v6-dst then permit
+q trust untrust 10.0.1.10 10.0.2.10 tcp 1234 443 deny deny-set-forms
+q trust untrust 10.0.1.15 10.0.2.10 tcp 1234 443 deny deny-set-forms
+q trust untrust 10.0.1.9 10.0.2.10 tcp 1234 443 permit permit-v4-dst
+q trust untrust 10.0.1.16 10.0.2.10 tcp 1234 443 permit permit-v4-dst
+q trust untrust 10.0.1.79 10.0.2.10 tcp 1234 443 deny deny-set-forms
+q trust untrust 10.0.1.80 10.0.2.10 tcp 1234 443 permit permit-v4-dst
+q trust untrust 2001:db8:1::10 2001:db8:2::10 tcp 1234 443 deny deny-set-forms
+q trust untrust 2001:db8:1::16 2001:db8:2::10 tcp 1234 443 permit permit-v6-dst
+q trust untrust 2001:db8:1::4f 2001:db8:2::10 tcp 1234 443 deny deny-set-forms
+q trust untrust 2001:db8:1::50 2001:db8:2::10 tcp 1234 443 permit permit-v6-dst
+q trust untrust 10.0.1.202 10.0.2.50 tcp 1234 443 deny -
+q trust untrust 10.0.1.206 10.0.2.50 tcp 1234 443 permit permit-non-excluded-rng
+end
+
+# #19293: per-rule #17722 DNS-unavailable quarantine on cold-cache dns-name
+# entries (DNSUnresolved=true, zero network I/O) ahead of a sibling permit.
+# Positive permit stays match-none; source-, destination-, both-, and
+# excluded-side rules quarantine to deny (neutralizing only unavailable sides
+# and forcing reject/excluded-permit to deny) while preserving sibling permits.
+case dns-unavailable-quarantine-19293
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24
+set security zones security-zone trust interfaces ge-0/0/0.0
+set security zones security-zone untrust interfaces ge-0/0/1.0
+set security policies default-policy deny-all
+set security address-book global address cold-dns dns-name cold-corpus-19293.example.invalid
+set security policies from-zone trust to-zone untrust policy permit-cold-pos match source-address cold-dns
+set security policies from-zone trust to-zone untrust policy permit-cold-pos match destination-address 10.0.2.10/32
+set security policies from-zone trust to-zone untrust policy permit-cold-pos match application any
+set security policies from-zone trust to-zone untrust policy permit-cold-pos then permit
+set security policies from-zone trust to-zone untrust policy deny-cold-src match source-address cold-dns
+set security policies from-zone trust to-zone untrust policy deny-cold-src match destination-address 10.0.2.20/32
+set security policies from-zone trust to-zone untrust policy deny-cold-src match application any
+set security policies from-zone trust to-zone untrust policy deny-cold-src then deny
+set security policies from-zone trust to-zone untrust policy reject-cold-dst match source-address 10.0.1.30/32
+set security policies from-zone trust to-zone untrust policy reject-cold-dst match destination-address cold-dns
+set security policies from-zone trust to-zone untrust policy reject-cold-dst match application any
+set security policies from-zone trust to-zone untrust policy reject-cold-dst then reject
+set security policies from-zone trust to-zone untrust policy deny-cold-both match source-address cold-dns
+set security policies from-zone trust to-zone untrust policy deny-cold-both match destination-address cold-dns
+set security policies from-zone trust to-zone untrust policy deny-cold-both match application junos-ssh
+set security policies from-zone trust to-zone untrust policy deny-cold-both then deny
+set security policies from-zone trust to-zone untrust policy permit-cold-exc match source-address cold-dns
+set security policies from-zone trust to-zone untrust policy permit-cold-exc match source-address-excluded
+set security policies from-zone trust to-zone untrust policy permit-cold-exc match destination-address 10.0.2.50/32
+set security policies from-zone trust to-zone untrust policy permit-cold-exc match application any
+set security policies from-zone trust to-zone untrust policy permit-cold-exc then permit
+set security policies from-zone trust to-zone untrust policy permit-sibling match source-address any
+set security policies from-zone trust to-zone untrust policy permit-sibling match destination-address any
+set security policies from-zone trust to-zone untrust policy permit-sibling match application any
+set security policies from-zone trust to-zone untrust policy permit-sibling then permit
+q trust untrust 10.0.1.5 10.0.2.10 tcp 1234 443 permit permit-sibling
+q trust untrust 10.0.1.5 10.0.2.20 tcp 1234 443 deny deny-cold-src
+q trust untrust 10.0.1.30 10.0.2.99 tcp 1234 443 deny reject-cold-dst
+q trust untrust 10.0.1.31 10.0.2.99 tcp 1234 443 permit permit-sibling
+q trust untrust 10.0.1.99 10.0.2.99 tcp 1234 22 deny deny-cold-both
+q trust untrust 10.0.1.5 10.0.2.50 tcp 1234 443 deny permit-cold-exc
+q trust untrust 10.0.1.99 10.0.2.99 tcp 1234 443 permit permit-sibling
+end
+
+# #19293: DNS-unavailable quarantine ahead of default-policy permit-all.
+case dns-unavailable-quarantine-default-permit-19293
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24
+set security zones security-zone trust interfaces ge-0/0/0.0
+set security zones security-zone untrust interfaces ge-0/0/1.0
+set security policies default-policy permit-all
+set security address-book global address cold-dns dns-name cold-corpus-19293.example.invalid
+set security policies from-zone trust to-zone untrust policy deny-cold-default match source-address cold-dns
+set security policies from-zone trust to-zone untrust policy deny-cold-default match destination-address 10.0.2.20/32
+set security policies from-zone trust to-zone untrust policy deny-cold-default match application any
+set security policies from-zone trust to-zone untrust policy deny-cold-default then deny
+q trust untrust 10.0.1.5 10.0.2.20 tcp 1234 443 deny deny-cold-default
+q trust untrust 10.0.1.5 10.0.2.99 tcp 1234 443 permit -
+end

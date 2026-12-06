@@ -381,3 +381,44 @@ func TestMixedTaintedDNSAndStaticSiblingSetFailClosedWholeSnapshot18842(t *testi
 		})
 	}
 }
+
+// #19293: policyRuleDNSQuarantine must mirror Rust dns_unavailable_quarantine_side
+// exactly (Protocol == Name and no L4/ICMP/timeout fields) so a user custom
+// application literally named after the opposite-side sentinel cannot falsely
+// neutralize that side.
+func TestPolicyRuleDNSQuarantineIgnoresCustomSentinelApp19293(t *testing.T) {
+	cfg := dnsCfg16595(&config.Address{
+		Name:          "bad",
+		DNSName:       "bad-19293.example.invalid",
+		DNSUnresolved: true,
+	})
+	cfg.Applications.Applications = map[string]*config.Application{
+		dnsUnavailableDestinationApplicationSentinel: {
+			Name:            dnsUnavailableDestinationApplicationSentinel,
+			Protocol:        "tcp",
+			DestinationPort: "443",
+		},
+	}
+	cfg.Security.Policies = []*config.ZonePairPolicies{
+		{FromZone: "trust", ToZone: "untrust", Policies: []*config.Policy{
+			{
+				Name:   "deny-src-custom-app",
+				Action: config.PolicyDeny,
+				Match: config.PolicyMatch{
+					SourceAddresses:      []string{"bad"},
+					DestinationAddresses: []string{"10.0.2.10/32"},
+					Applications:         []string{dnsUnavailableDestinationApplicationSentinel},
+				},
+			},
+		}},
+	}
+	reasons, dqMap := PolicyContentValidation(cfg, nil)
+	if len(reasons) != 0 {
+		t.Fatalf("unexpected rejection reasons: %v", reasons)
+	}
+	dq, ok := dqMap[0]
+	if !ok || !dq.NeutralizeSource || dq.NeutralizeDestination {
+		t.Fatalf("custom app named %q falsely altered quarantine flags: ok=%v dq=%+v (want source=true, dst=false)",
+			dnsUnavailableDestinationApplicationSentinel, ok, dq)
+	}
+}

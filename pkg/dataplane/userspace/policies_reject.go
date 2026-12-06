@@ -210,19 +210,63 @@ func collectPolicyContentDiagnostics(policies []PolicyRuleSnapshot) []string {
 // helper on feed-backed address-names.
 
 func PolicyContentRejectionReasons(cfg *config.Config, feedOverlay map[string][]string) []string {
+	reasons, _ := PolicyContentValidation(cfg, feedOverlay)
+	return reasons
+}
+
+// PolicyDNSQuarantine describes per-rule #17722 DNS-unavailable quarantine
+// computed by the snapshot builder: when either side is flagged, the dataplane
+// neutralizes the flagged address side(s) (match-any, clearing exclusion) and
+// forces the rule's action to deny while keeping sibling rules active.
+type PolicyDNSQuarantine struct {
+	NeutralizeSource      bool
+	NeutralizeDestination bool
+}
+
+func policyRuleDNSQuarantine(rule *PolicyRuleSnapshot) (PolicyDNSQuarantine, bool) {
+	if rule == nil || !rule.dnsUnavailableFailClosed {
+		return PolicyDNSQuarantine{}, false
+	}
+	var q PolicyDNSQuarantine
+	for _, term := range rule.ApplicationTerms {
+		// Mirror Rust dns_unavailable_quarantine_side (userspace-dp/src/policy.rs):
+		// require exact sentinel protocol and empty L4/ICMP/timeout fields so a
+		// custom application literally named after a sentinel cannot neutralize
+		// an address side.
+		if term.SourcePort != "" || term.DestinationPort != "" ||
+			term.ICMPType != nil || term.ICMPCode != nil ||
+			term.InactivityTimeout != 0 || term.Protocol != term.Name {
+			continue
+		}
+		switch term.Name {
+		case dnsUnavailableSourceApplicationSentinel:
+			q.NeutralizeSource = true
+		case dnsUnavailableDestinationApplicationSentinel:
+			q.NeutralizeDestination = true
+		}
+	}
+	return q, q.NeutralizeSource || q.NeutralizeDestination
+}
+
+// PolicyContentValidation returns the whole-snapshot rejection reasons
+// (identical to PolicyContentRejectionReasons) plus any per-rule #17722
+// DNS-unavailable quarantine dispositions keyed by runtime PolicyID, computed
+// from one snapshot build so pkg/policymatch mirrors both whole-snapshot
+// refusal and per-rule DNS quarantine without duplicating builder logic.
+func PolicyContentValidation(cfg *config.Config, feedOverlay map[string][]string) ([]string, map[uint32]PolicyDNSQuarantine) {
 	if cfg == nil {
-		return nil
+		return nil, nil
 	}
 	books, nameToID, err := buildAddressBookTableWithFeeds(cfg, feedOverlay)
 	if err != nil {
-		return []string{fmt.Sprintf("policy snapshot cannot be built (fail-closed): %v", err)}
+		return []string{fmt.Sprintf("policy snapshot cannot be built (fail-closed): %v", err)}, nil
 	}
 	policies, err := buildPolicySnapshotsWithAddressBook(cfg, nil, feedOverlay, nameToID)
 	if err != nil {
 		// A policy-snapshot build error (e.g. a total-expansion overflow)
 		// is itself fail-closed: buildSnapshot returns the error, the apply path
 		// rejects the config, and the helper retains its previous state.
-		return []string{fmt.Sprintf("policy snapshot cannot be built (fail-closed): %v", err)}
+		return []string{fmt.Sprintf("policy snapshot cannot be built (fail-closed): %v", err)}, nil
 	}
 	// Mirror the exact post-quarantine policy/zone view published to the helper.
 	// This prevents removed rules leaving phantom reasons and catches global
@@ -271,7 +315,18 @@ func PolicyContentRejectionReasons(cfg *config.Config, feedOverlay map[string][]
 				"application catalog cannot be built (fail-closed): %v", cerr))
 		}
 	}
-	return reasons
+	var dnsQuarantine map[uint32]PolicyDNSQuarantine
+	if len(reasons) == 0 {
+		for i := range policies {
+			if q, ok := policyRuleDNSQuarantine(&policies[i]); ok {
+				if dnsQuarantine == nil {
+					dnsQuarantine = make(map[uint32]PolicyDNSQuarantine)
+				}
+				dnsQuarantine[policies[i].PolicyID] = q
+			}
+		}
+	}
+	return reasons, dnsQuarantine
 }
 
 // policyRejectionScope returns the stable, scope-qualified rule identity used in

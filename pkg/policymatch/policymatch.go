@@ -77,6 +77,8 @@ const policyQuerySnapshotCacheCapacity = 16
 type policyQuerySnapshot struct {
 	rejectionReasons []string
 	policyIDs        map[[2]uint32]uint32
+	dnsQuarantine    map[uint32]dpuserspace.PolicyDNSQuarantine
+	tokenCache       sync.Map // string -> resolvedAddressToken (#19292)
 }
 
 type policyQuerySnapshotEntry struct {
@@ -142,9 +144,11 @@ func querySnapshotFor(cfg *config.Config, overlay map[string][]string) (*policyQ
 	}
 	policyQuerySnapshotCache.Unlock()
 
+	rejectionReasons, dnsQuarantine := dpuserspace.PolicyContentValidation(cfg, overlay)
 	snapshot := &policyQuerySnapshot{
-		rejectionReasons: policyContentRejectionReasons(cfg, overlay),
+		rejectionReasons: rejectionReasons,
 		policyIDs:        dpuserspace.RuntimePolicyIDs(cfg),
+		dnsQuarantine:    dnsQuarantine,
 	}
 	policyQuerySnapshotCache.Lock()
 	// Another concurrent query may have built this exact generation while the
@@ -1653,7 +1657,7 @@ func Match(cfg *config.Config, q Query) (res Result) {
 	// #3331: resolve the stable runtime policy-ID namespace once, up front. It
 	// is part of the cached query snapshot and matches the dataplane's ID walk.
 	ids := snapshot.policyIDs
-	var addressMemo addressExpansionMemo
+	addressMemo := addressExpansionMemo{snapshot: snapshot}
 	if len(q.FeedPublicationDebt) > 0 {
 		addressMemo.publicationDebt = q.FeedPublicationDebt
 		defer func() {
@@ -1693,7 +1697,7 @@ func Match(cfg *config.Config, q Query) (res Result) {
 	// host gate, which does NOT apply transit global/default fallback. Branch
 	// before the transit tiers so that invariant cannot regress.
 	if q.ToZone == JunosHostZone {
-		return matchJunosHostWithMemo(cfg, q, ids, addressMemoPtr)
+		return matchJunosHostWithMemo(cfg, q, snapshot, addressMemoPtr)
 	}
 
 	// #3355: zone id 0 makes a query ineligible for every transit tier, on
@@ -1722,7 +1726,7 @@ func Match(cfg *config.Config, q Query) (res Result) {
 	// #6576: the machinery now lives on the shared fragDenyTracker so the host
 	// walk (matchJunosHost) uses the SAME implementation instead of silently
 	// lacking one.
-	frag := newFragDenyTrackerWithMemo(cfg, q, ids, addressMemoPtr)
+	frag := newFragDenyTrackerWithMemo(cfg, q, snapshot, addressMemoPtr)
 	noteFrag := frag.note
 	matchOr := frag.override
 
@@ -1734,10 +1738,11 @@ func Match(cfg *config.Config, q Query) (res Result) {
 	// so config order within the tier reproduces that merge exactly), then
 	// both-any, first match wins.
 	for ref := range ZonePairStream(ConfigZonePairStanzas(cfg), q.FromZone, q.ToZone, StreamTransit) {
-		if ruleMatchesWithMemo(cfg, q, ref.Policy, addressMemoPtr) {
-			return matchOr(matchedResult(ids, ref.Policy, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx))
+		dq := snapshot.dnsQuarantineFor(ref.SetIdx, ref.SliceIdx)
+		if ruleMatchesWithMemo(cfg, q, ref.Policy, dq, addressMemoPtr) {
+			return matchOr(matchedResult(ids, ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx))
 		}
-		noteFrag(ref.Policy, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
+		noteFrag(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
 	}
 
 	// Tier 4: global policies (junos-global), in config order, gated by the
@@ -1761,10 +1766,11 @@ func Match(cfg *config.Config, q Query) (res Result) {
 		// never a joined label (#3331/#3148/#4626 A10).
 		gFrom := reportedScopeZone(pol.Match.FromZones, q.FromZone)
 		gTo := reportedScopeZone(pol.Match.ToZones, q.ToZone)
-		if ruleMatchesWithMemo(cfg, q, pol, addressMemoPtr) {
-			return matchOr(matchedResult(ids, pol, true, gFrom, gTo, globalSetIdx, sliceIdx))
+		dq := snapshot.dnsQuarantineFor(globalSetIdx, sliceIdx)
+		if ruleMatchesWithMemo(cfg, q, pol, dq, addressMemoPtr) {
+			return matchOr(matchedResult(ids, pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx))
 		}
-		noteFrag(pol, true, gFrom, gTo, globalSetIdx, sliceIdx)
+		noteFrag(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
 	}
 
 	// Tier 5: configured default-policy (NOT a hard-coded deny).
@@ -1797,9 +1803,10 @@ func Match(cfg *config.Config, q Query) (res Result) {
 func matchJunosHostWithMemo(
 	cfg *config.Config,
 	q Query,
-	ids map[[2]uint32]uint32,
+	snapshot *policyQuerySnapshot,
 	addressMemo *addressExpansionMemo,
 ) Result {
+	ids := snapshot.policyIDs
 	// #3627 B1a: classify the ingress zone's host-inbound-traffic admission for
 	// this tuple ONCE and attach it to every Result this host path returns, so a
 	// host-inbound verdict names the admitting service/protocol token (or reports
@@ -1823,7 +1830,7 @@ func matchJunosHostWithMemo(
 	// non-first fragment carries no L4 header, exactly as the transit walk
 	// does — the host gate learned this in #6465 (policy.rs) and the Go mirror
 	// did not follow.
-	frag := newFragDenyTrackerWithMemo(cfg, q, ids, addressMemo)
+	frag := newFragDenyTrackerWithMemo(cfg, q, snapshot, addressMemo)
 
 	// Host zone-pair tiers (#17075): ONE stream walk. The stream yields the
 	// exact ingress -> junos-host tier (tier 0) then any -> junos-host
@@ -1836,10 +1843,11 @@ func matchJunosHostWithMemo(
 		if ref.Tier == 0 && !ingressKnown {
 			continue
 		}
-		if ruleMatchesWithMemo(cfg, q, ref.Policy, addressMemo) {
-			return withHI(frag.override(matchedResult(ids, ref.Policy, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)))
+		dq := snapshot.dnsQuarantineFor(ref.SetIdx, ref.SliceIdx)
+		if ruleMatchesWithMemo(cfg, q, ref.Policy, dq, addressMemo) {
+			return withHI(frag.override(matchedResult(ids, ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)))
 		}
-		frag.note(ref.Policy, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
+		frag.note(ref.Policy, dq, false, ref.From, ref.To, ref.SetIdx, ref.SliceIdx)
 	}
 	// #3639 / #3611 Piece B: a GLOBAL policy `match to-zone junos-host`
 	// (host-INBOUND) governs host-bound traffic in the GLOBAL tier — consulted
@@ -1864,10 +1872,11 @@ func matchJunosHostWithMemo(
 		}
 		gFrom := reportedScopeZone(pol.Match.FromZones, q.FromZone)
 		gTo := reportedScopeZone(pol.Match.ToZones, q.ToZone)
-		if ruleMatchesWithMemo(cfg, q, pol, addressMemo) {
-			return withHI(frag.override(matchedResult(ids, pol, true, gFrom, gTo, globalSetIdx, sliceIdx)))
+		dq := snapshot.dnsQuarantineFor(globalSetIdx, sliceIdx)
+		if ruleMatchesWithMemo(cfg, q, pol, dq, addressMemo) {
+			return withHI(frag.override(matchedResult(ids, pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)))
 		}
-		frag.note(pol, true, gFrom, gTo, globalSetIdx, sliceIdx)
+		frag.note(pol, dq, true, gFrom, gTo, globalSetIdx, sliceIdx)
 	}
 	// No host-bound rule matched: local delivery proceeds. Do NOT fall through
 	// to the transit default — the dataplane host gate returns None here.
@@ -2226,7 +2235,7 @@ func quarantinedZoneNames(cfg *config.Config) map[string]struct{} {
 // uses (a global policy's setIdx is len(cfg.Security.Policies)). A missing key
 // (a config that overflows the total/set bounds and so cannot be applied) yields
 // PolicyID 0; the zone scope + name still disambiguate the verdict.
-func matchedResult(ids map[[2]uint32]uint32, pol *config.Policy, global bool, fromZone, toZone string, setIdx, sliceIdx int) Result {
+func matchedResult(ids map[[2]uint32]uint32, pol *config.Policy, dq dpuserspace.PolicyDNSQuarantine, global bool, fromZone, toZone string, setIdx, sliceIdx int) Result {
 	// #3668: stamp the stable rule identity, mirroring the inventory EXACTLY. The
 	// inventory keys a zone-pair rule under its surrounding stanza zones and a
 	// GLOBAL rule under the reserved "junos-global"/"junos-global" pair
@@ -2238,6 +2247,12 @@ func matchedResult(ids map[[2]uint32]uint32, pol *config.Policy, global bool, fr
 	if global {
 		ridFrom, ridTo = "junos-global", "junos-global"
 	}
+	action := pol.Action
+	// #17722/#19292: a DNS-quarantined rule is forced to Deny in policy.rs
+	// regardless of its authored action (e.g. excluded permit or reject).
+	if dq.NeutralizeSource || dq.NeutralizeDestination {
+		action = config.PolicyDeny
+	}
 	return Result{
 		Matched:     true,
 		Global:      global,
@@ -2247,7 +2262,7 @@ func matchedResult(ids map[[2]uint32]uint32, pol *config.Policy, global bool, fr
 		RuleID:      dpuserspace.StablePolicyRuleID(ridFrom, ridTo, pol.Name),
 		PolicyName:  pol.Name,
 		Description: pol.Description,
-		Action:      pol.Action,
+		Action:      action,
 		// #3685 M06: carry the scheduler binding so a match-policies verdict
 		// names the time-gate controlling the rule, mirroring the inventory.
 		SchedulerName:              pol.SchedulerName,
@@ -2282,7 +2297,7 @@ func (q Query) policyInactive(pol *config.Policy) bool {
 	return false
 }
 
-func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, addressMemo *addressExpansionMemo) bool {
+func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpuserspace.PolicyDNSQuarantine, addressMemo *addressExpansionMemo) bool {
 	// #3104: scheduler gate, FIRST — mirror policy.rs try_match_rule, which
 	// returns None for a scheduler-inactive rule before any app/address
 	// matching. Skipping here lets Match fall through to the next eligible rule
@@ -2312,29 +2327,35 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, addres
 	if !matchApp(cfg, pol.Match.Applications, q.Protocol, q.SrcPort, q.DstPort, q.ICMPType, q.ICMPCode, !q.NonFirstFragment) {
 		return false
 	}
-	srcMemo := addressMemo.ruleScope()
-	if !matchAddrWithMemo(
-		cfg, q.FeedOverlay, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded,
-		q.SrcIP, q.SrcFamily, srcMemo,
-	) {
-		// The source side eliminated the rule: its own debt (if any) is
-		// decisive — the feed content could have made this side match —
-		// so commit it. The destination side was never consulted.
-		srcMemo.commitTo(addressMemo)
-		return false
+	var srcMemo *addressExpansionMemo
+	if !dq.NeutralizeSource {
+		srcMemo = addressMemo.ruleScope()
+		if !matchAddrWithMemo(
+			cfg, q.FeedOverlay, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded,
+			q.SrcIP, q.SrcFamily, srcMemo,
+		) {
+			// The source side eliminated the rule: its own debt (if any) is
+			// decisive — the feed content could have made this side match —
+			// so commit it. The destination side was never consulted.
+			srcMemo.commitTo(addressMemo)
+			return false
+		}
 	}
-	dstMemo := addressMemo.ruleScope()
-	if !matchAddrWithMemo(
-		cfg, q.FeedOverlay, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded,
-		q.DstIP, q.DstFamily, dstMemo,
-	) {
-		// Destination eliminated the rule after the source side matched.
-		// Only the destination side's debt is decisive: the source side
-		// already passed, so its (resolved) content cannot change this
-		// rule's fate — discard its debt, but keep its resolved cache.
-		srcMemo.adoptCache()
-		dstMemo.commitTo(addressMemo)
-		return false
+	var dstMemo *addressExpansionMemo
+	if !dq.NeutralizeDestination {
+		dstMemo = addressMemo.ruleScope()
+		if !matchAddrWithMemo(
+			cfg, q.FeedOverlay, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded,
+			q.DstIP, q.DstFamily, dstMemo,
+		) {
+			// Destination eliminated the rule after the source side matched.
+			// Only the destination side's debt is decisive: the source side
+			// already passed, so its (resolved) content cannot change this
+			// rule's fate — discard its debt, but keep its resolved cache.
+			srcMemo.adoptCache()
+			dstMemo.commitTo(addressMemo)
+			return false
+		}
 	}
 	// The rule matched: every consulted debt-bearing token could have
 	// changed the verdict, so commit both sides.
@@ -2344,13 +2365,15 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, addres
 }
 
 type resolvedAddressToken struct {
-	v4nets []*net.IPNet
-	v6nets []*net.IPNet
-	anyV4  bool
-	anyV6  bool
+	v4nets    []*net.IPNet
+	v6nets    []*net.IPNet
+	anyV4     bool
+	anyV6     bool
+	debtNames []string
 }
 
 type addressExpansionMemo struct {
+	snapshot                 *policyQuerySnapshot
 	resolved                 map[string]resolvedAddressToken
 	publicationDebt          map[string]bool
 	consultedPublicationDebt map[string]struct{}
@@ -2367,7 +2390,7 @@ func (m *addressExpansionMemo) ruleScope() *addressExpansionMemo {
 	if m == nil {
 		return nil
 	}
-	return &addressExpansionMemo{resolved: m.resolved, publicationDebt: m.publicationDebt, parent: m}
+	return &addressExpansionMemo{snapshot: m.snapshot, resolved: m.resolved, publicationDebt: m.publicationDebt, parent: m}
 }
 
 // commitTo merges this scope's consulted debt into the query-global parent.
@@ -2694,21 +2717,37 @@ func resolvePolicyAddressToken(
 	if v4, v6, ok := config.PolicyAddressWildcardFamilies(tok); ok {
 		return resolvedAddressToken{anyV4: v4, anyV6: v6}
 	}
-	if memo == nil || !isBookName(cfg, overlay, tok) {
+	if !isBookName(cfg, overlay, tok) {
 		v4nets, v6nets, anyV4, anyV6 := resolveTokenWithMemo(cfg, overlay, tok, memo)
 		return resolvedAddressToken{v4nets: v4nets, v6nets: v6nets, anyV4: anyV4, anyV6: anyV6}
 	}
-	if memo.resolved != nil {
+	if memo != nil && memo.resolved != nil {
 		if resolved, ok := memo.resolved[tok]; ok {
+			noteResolvedDebt(cfg, resolved.debtNames, memo)
 			return resolved
 		}
 	}
-	v4nets, v6nets, anyV4, anyV6 := resolveTokenWithMemo(cfg, overlay, tok, memo)
-	resolved := resolvedAddressToken{v4nets: v4nets, v6nets: v6nets, anyV4: anyV4, anyV6: anyV6}
-	if memo.resolved == nil {
-		memo.resolved = make(map[string]resolvedAddressToken)
+	if memo != nil && memo.snapshot != nil {
+		if resolved, ok := memo.snapshot.loadToken(tok); ok {
+			noteResolvedDebt(cfg, resolved.debtNames, memo)
+			if memo.resolved == nil {
+				memo.resolved = make(map[string]resolvedAddressToken)
+			}
+			memo.resolved[tok] = resolved
+			return resolved
+		}
 	}
-	memo.resolved[tok] = resolved
+	resolved := resolveBookTokenClosure(cfg, overlay, tok)
+	noteResolvedDebt(cfg, resolved.debtNames, memo)
+	if memo != nil {
+		if memo.snapshot != nil {
+			memo.snapshot.storeToken(tok, resolved)
+		}
+		if memo.resolved == nil {
+			memo.resolved = make(map[string]resolvedAddressToken)
+		}
+		memo.resolved[tok] = resolved
+	}
 	return resolved
 }
 
@@ -2792,6 +2831,9 @@ func isBookName(cfg *config.Config, overlay map[string][]string, tok string) boo
 	if _, ok := overlay[tok]; ok {
 		return true
 	}
+	if cfg == nil {
+		return false
+	}
 	// #14337: a declared dynamic-address binding is a book name even when
 	// the token is absent from the overlay — the snapshot builder treats a
 	// declared-but-unpublished binding as a name (its row is empty or the
@@ -2800,14 +2842,12 @@ func isBookName(cfg *config.Config, overlay map[string][]string, tok string) boo
 	// "non-empty", and matched — failing open where the dataplane fails
 	// closed. Unqualify zone-local tokens the same way the snapshot
 	// builder's dynamicAddressLookupName does.
-	if cfg != nil {
-		lookup := tok
-		if _, authored, ok := config.ZoneLocalUnqualify(tok); ok {
-			lookup = authored
-		}
-		if cfg.Security.DynamicAddress.AddressBindings[lookup] != nil {
-			return true
-		}
+	lookup := tok
+	if _, authored, ok := config.ZoneLocalUnqualify(tok); ok {
+		lookup = authored
+	}
+	if cfg.Security.DynamicAddress.AddressBindings[lookup] != nil {
+		return true
 	}
 	ab := cfg.Security.AddressBook
 	if ab == nil {
@@ -2844,84 +2884,15 @@ func expandBookNameWithMemo(
 	cfg *config.Config,
 	overlay map[string][]string,
 	name string,
-	visited map[string]bool,
+	_ map[string]bool,
 	memo *addressExpansionMemo,
 ) []string {
-	if visited[name] {
+	closure := expandBookClosure(cfg, overlay, name)
+	noteResolvedDebt(cfg, closure.debtNames, memo)
+	if closure.tainted {
 		return nil
 	}
-	visited[name] = true
-	defer delete(visited, name)
-
-	noteFeedPublicationDebt(cfg, name, memo)
-	var out []string
-	// #14337: feed overlay and bindings are keyed by the authored name;
-	// a zone-local policy token must unqualify before consulting them,
-	// mirroring the snapshot builder's dynamicAddressLookupName.
-	lookup := name
-	if _, authored, ok := config.ZoneLocalUnqualify(name); ok {
-		lookup = authored
-	}
-	feeds, feedBound := overlay[lookup]
-	if len(feeds) > 0 {
-		out = append(out, feeds...)
-	}
-	// #12965: dropped-feed precedence. The hold-dropped binding publishes an
-	// explicit empty set (#10014); a same-named static address/set is an alias
-	// the feed shadows, not a fallback — returning here (not falling through
-	// to the book) keeps the simulator's verdicts on the dataplane's row.
-	if feedBound && len(feeds) == 0 &&
-		cfg.Security.DynamicAddress.AddressBindings[lookup] != nil &&
-		cfg.Security.DynamicAddress.AddressBindings[lookup].FailMode == "drop" {
-		return out
-	}
-	ab := cfg.Security.AddressBook
-	if ab == nil {
-		return out
-	}
-	if addr, ok := ab.Addresses[name]; ok {
-		out = append(out, addr.Value)
-		return out
-	}
-	if as, ok := ab.AddressSets[name]; ok {
-		for _, member := range as.Addresses {
-			out = append(out, expandBookNameWithMemo(cfg, overlay, member, visited, memo)...)
-		}
-		for _, nested := range as.AddressSets {
-			out = append(out, expandBookNameWithMemo(cfg, overlay, nested, visited, memo)...)
-		}
-		return out
-	}
-	return out
-}
-
-// policyContentRejectionReasons detects the config-level conditions under which
-// the userspace snapshot builder fails the WHOLE snapshot closed and enforces
-// NONE of the config, so the simulator must report that fail-closed retention
-// rather than a fabricated permit/deny/default verdict. It delegates to the
-// shared dpuserspace.PolicyContentRejectionReasons SSOT (the exact detection
-// buildSnapshot uses), covering every fail-closed policy-content axis:
-//
-//   - an unexpandable application-SET (#3727) — the app catalog build errors
-//     (order-insensitive, so `[ any bad-set ]` is caught too) OR the per-rule
-//     application expansion poisons the rule with the __unsupported__ sentinel;
-//   - a protocol-less application (#3323) — proto == "" is unrepresentable;
-//   - an unrepresentable protocol/port (#2124/#4345) — appid.ProtocolNumber /
-//     userspacePortSpecRepresentable rejects it;
-//   - an undefined application reference — resolveUserspaceApplicationNames fails;
-//   - an unresolvable address (#3261) — an undefined address-book / prefix-list
-//     name, or a defined book/set whose value is a non-literal dns-name /
-//     wildcard / range (or resolves to no concrete prefix), poisons the rule
-//     with the __unsupported_address__ sentinel.
-//
-// A single unrepresentable rule anywhere fails the ENTIRE snapshot closed, so
-// every query for the config reports the fail-closed verdict, not just one that
-// would hit the offending rule. The detection is feed-aware (feedOverlay): a
-// healthy dynamic-address feed policy resolves through the overlay and is not
-// falsely flagged — callers pass q.FeedOverlay, the same overlay the production
-// builder uses, so the simulator agrees with the helper on feed-backed names.
-func policyContentRejectionReasons(cfg *config.Config, feedOverlay map[string][]string) []string {
-	return dpuserspace.PolicyContentRejectionReasons(cfg, feedOverlay)
+	return closure.values
 }
 
 // matchApp replicates policy.rs CompiledApplications.matches fed by the
@@ -3165,6 +3136,7 @@ func appTermL4Constrained(cfg *config.Config, appName string, queryProto uint8) 
 // full identity, so it stores the tier coordinates matchedResult keys on.
 type fragDenyCandidate struct {
 	pol      *config.Policy
+	dq       dpuserspace.PolicyDNSQuarantine
 	global   bool
 	fromZone string
 	toZone   string
@@ -3184,7 +3156,7 @@ type fragDenyCandidate struct {
 // reports DENY when no reject reply was enqueued. Both DENY and REJECT still
 // drop the fragment, preserving the #5572 fail-closed behavior.
 func fragDenyResult(ids map[[2]uint32]uint32, c fragDenyCandidate) Result {
-	r := matchedResult(ids, c.pol, c.global, c.fromZone, c.toZone, c.setIdx, c.sliceIdx)
+	r := matchedResult(ids, c.pol, c.dq, c.global, c.fromZone, c.toZone, c.setIdx, c.sliceIdx)
 	r.FragmentAssociatedDeny = true
 	return r
 }
@@ -3215,22 +3187,22 @@ type fragDenyTracker struct {
 func newFragDenyTrackerWithMemo(
 	cfg *config.Config,
 	q Query,
-	ids map[[2]uint32]uint32,
+	snapshot *policyQuerySnapshot,
 	addressMemo *addressExpansionMemo,
 ) *fragDenyTracker {
-	return &fragDenyTracker{cfg: cfg, q: q, ids: ids, addressMemo: addressMemo}
+	return &fragDenyTracker{cfg: cfg, q: q, ids: snapshot.policyIDs, addressMemo: addressMemo}
 }
 
 // note remembers the FIRST port-bearing DENY/REJECT this walk SKIPPED because
 // the fragment carries no L4 header (overlapping L3, L4-constrained term
 // inapplicable) — the mirror of note_skipped_frag_deny.
-func (f *fragDenyTracker) note(pol *config.Policy, global bool, fromZone, toZone string, setIdx, sliceIdx int) {
+func (f *fragDenyTracker) note(pol *config.Policy, dq dpuserspace.PolicyDNSQuarantine, global bool, fromZone, toZone string, setIdx, sliceIdx int) {
 	if !f.q.NonFirstFragment || f.cand != nil || pol == nil {
 		return
 	}
-	if isSkippedFragDenyWithMemo(f.cfg, f.q, pol, f.addressMemo) {
+	if isSkippedFragDenyWithMemo(f.cfg, f.q, pol, dq, f.addressMemo) {
 		f.cand = &fragDenyCandidate{
-			pol: pol, global: global, fromZone: fromZone, toZone: toZone,
+			pol: pol, dq: dq, global: global, fromZone: fromZone, toZone: toZone,
 			setIdx: setIdx, sliceIdx: sliceIdx,
 		}
 	}
@@ -3280,12 +3252,14 @@ func isSkippedFragDenyWithMemo(
 	cfg *config.Config,
 	q Query,
 	pol *config.Policy,
+	dq dpuserspace.PolicyDNSQuarantine,
 	addressMemo *addressExpansionMemo,
 ) bool {
 	if q.policyInactive(pol) {
 		return false
 	}
-	if pol.Action != config.PolicyDeny && pol.Action != config.PolicyReject {
+	quarantined := dq.NeutralizeSource || dq.NeutralizeDestination
+	if !quarantined && pol.Action != config.PolicyDeny && pol.Action != config.PolicyReject {
 		return false
 	}
 	if !hasL4ConstrainedTerm(cfg, pol.Match.Applications, q.Protocol) {
@@ -3304,11 +3278,11 @@ func isSkippedFragDenyWithMemo(
 	// deny that DOES overlap made both sides decisive (its skipped-deny
 	// override is exactly a verdict the feed content could change).
 	scope := addressMemo.ruleScope()
-	if !matchAddrWithMemo(cfg, q.FeedOverlay, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded, q.SrcIP, q.SrcFamily, scope) {
+	if !dq.NeutralizeSource && !matchAddrWithMemo(cfg, q.FeedOverlay, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded, q.SrcIP, q.SrcFamily, scope) {
 		scope.adoptCache()
 		return false
 	}
-	if !matchAddrWithMemo(cfg, q.FeedOverlay, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded, q.DstIP, q.DstFamily, scope) {
+	if !dq.NeutralizeDestination && !matchAddrWithMemo(cfg, q.FeedOverlay, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded, q.DstIP, q.DstFamily, scope) {
 		scope.adoptCache()
 		return false
 	}

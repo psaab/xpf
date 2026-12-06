@@ -875,6 +875,32 @@ the colon-strict family hint is the SOLE guard against a v4 address being tested
 against `::/0`; every production call site derives that hint from the same raw
 string it parses the IP from.
 
+## Native address-book forms and per-rule DNS quarantine (#19292, #19293)
+
+Pure `range-address`, `wildcard-address`, and `dns-name` address-book entries
+store their enforced CIDRs in `Address.ExpandedPrefixes` or
+`Address.DNSAddresses` while leaving `Address.Value == ""` (`#15673`).
+`expandBookClosure` (`address_expansion.go`, called via `expandBookNameWithMemo`
+and `resolvePolicyAddressToken`) consumes `addr.UsableValues()` — the canonical
+SSOT shared with strict validation, representability, and userspace snapshot
+lowering — with DAG memoization, CIDR deduplication, path-local cycle detection,
+and recursive `CollidingNames` / `UnknownMembers` taint propagation in parity
+with `policies_addrbook.go`. Parsed book tokens (plus their closure `debtNames`
+for exact `FeedPublicationDebt` accounting) are cached lock-free (`sync.Map`) on
+`policyQuerySnapshot`, keyed on `(cfg, feedDigest, dnsDigest)`. As a result,
+`range-address`, `wildcard-address`, and resolved `dns-name` entries (positive,
+excluded, and nested in `address-set`s) evaluate identically across `show
+security match-policies`, daemon policy rename rematch, daemon rollback session
+re-authorization, and the Rust dataplane.
+
+For `#17722` / `#19293` per-rule DNS-unavailable quarantine (cold-cache or
+lookup-failed `dns-name` with no stale prefixes on a deny/reject or
+excluded-side rule), `querySnapshotFor` calls `dpuserspace.PolicyContentValidation`
+once per cached generation to obtain both whole-snapshot rejection reasons and
+per-rule `PolicyDNSQuarantine` flags. Neutralized side(s) evaluate as match-any
+with exclusion cleared and force the matched (or skipped-fragment-deny) action
+to `PolicyDeny`, mirroring `userspace-dp/src/policy.rs`.
+
 ## Independent oracle: the shared policy-verdict corpus (#9167)
 
 `show security match-policies` had no independent oracle, and the demonstrated
