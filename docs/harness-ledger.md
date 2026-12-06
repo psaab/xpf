@@ -502,7 +502,7 @@ the path of a data file.
 A shard is named for the `run_id` it contains, and `lint_shard_names` enforces
 that. It is what makes concurrent writes conflict-free, and it is what lets the
 merge guard read the run-id set straight off a **git tree** — `git ls-tree
---name-only <rev> test/results/ledger.d/` — with no parsing at all, so a shard
+--full-tree --name-only <rev> test/results/ledger.d/` — with no parsing at all, so a shard
 whose *content* was damaged still contributes its id.
 
 ### What each check can and cannot see
@@ -513,7 +513,7 @@ gap stayed invisible for months — it stops the next person looking.
 | Check | Sees | Does NOT see |
 |---|---|---|
 | `ledger-lint` (`--lint`) | a malformed row, a committed conflict marker, a hand-edited row that violates the emitter's contract, a shard whose filename disagrees with its `run_id`, an **empty** ledger | **a row that is simply GONE.** A deleted shard leaves a well-formed, internally consistent, perfectly lint-clean directory |
-| `ledger-merge-completeness` (`--lint-merge`, #8349) | a merge result missing any `run_id` present in **either parent** — a set check, so a drop-one-add-one is caught where a count would not be | anything about a non-merge commit; it is a no-op on a linear HEAD and says so |
+| `ledger-merge-completeness` (`--lint-merge`, #8349 / #9046 / #19545) | any commit in the last `--lint-merge-count` (default 25) first-parent commits — **both single-parent direct cherry-pick landings and multi-parent merges** — missing any `run_id` present in any of its parents (a set check, so drop-one-add-one is caught where a count would not be; uses `git ls-tree --full-tree` so subdirectory CWDs are safe; enforces one-way `#8346` storage so moving or smuggling a `ledger.d/` shard back into `ledger.jsonl` fails; an earlier drop in the window is excused only if restored with identical canonical content at `HEAD` in the active layout, disclosed in the summary, while a delete-and-forge still fails) | drops older than the `--lint-merge-count` window, or in-place edits to an existing shard that preserve its filename/id (schema/filename errors are caught by `ledger-lint`); exits 3 (`SKIP`, "nothing to check") only when `git` is unavailable, outside a git work tree, or when zero parented commits exist in the window (e.g., a root-only repo or `--depth=1` shallow clone) |
 
 Neither substitutes for the other, and `--lint-merge` is the one that can see a
 loss. It reads **both layouts at every revision** — the legacy `ledger.jsonl`
@@ -584,6 +584,13 @@ which removes one guard at a time and asserts the cell suite goes RED:
 The nineteen are the #9922 sweep (F-086/F-087/F-088/F-155/F-160); the review
 counted thirteen — off by six once the fold landed.
 
+Additional `#19545` cells guard `--lint-merge` completeness:
+`lint-merge-skips-non-merge-commits` (replaces `--first-parent` with `--merges`
+so single-parent shard deletions become invisible),
+`lint-merge-cwd-relative-ls-tree` (drops `--full-tree` so subdirectory CWDs
+silently pass), and `lint-merge-forged-restore-accepted` (drops canonical
+content verification on restored shards).
+
 Four properties of the runner itself matter as much as the cells:
 
 * **A positive control runs first.** The unmutated copies must be GREEN. A
@@ -635,7 +642,7 @@ harness-coverage` reds.
 | `harness_result_emit` | n/a — an emitter, not a gate | refuses (exit 2) and writes **no row** | refuses an empty metrics map on a PASS/FAIL |
 | `ledger_compare` | `REGRESSION` with the value, the band, K, and the build sha | `VOID` or `NO-BASELINE` — never `WITHIN-BAND` | zero matching rows → `NO-BASELINE` |
 | `ledger-lint` | names the first bad line or the mis-named shard | n/a | **FAIL** on a zero-row ledger (an empty `ledger.d/`) |
-| `ledger-merge-completeness` | names every `run_id` the merge dropped, and which parent had it | n/a — a pure git read | a non-merge HEAD reports "nothing to check", never "clean" |
+| `ledger-merge-completeness` | names every offending commit or merge in the last `--lint-merge-count` first-parent commits, every dropped (or altered-on-restore / legacy-smuggled) `run_id`, and which parent had it (exit 1) | git/object failure inside a work tree (or unexpected `git rev-parse` error such as dubious ownership) fails closed (exit 2); `git` unavailable or outside a git work tree exits 3 (`SKIP`, "nothing to check") | zero parented commits in the window (root-only / `--depth=1` shallow clone) exits 3 ("nothing to check"), never "clean" |
 | `ledger_compare --all` | names every undeclared-red pair | undetermined pairs surfaced, never failed | no pairs → "no (gate, env) pairs", exit 0 |
 | `ledger_compare --coverage` | names every unreached-undeclared gate | VOID-only reported distinctly from zero-row | no `--gate` recipes → a problem, exit 1 |
 | mutation gate | reports the ESCAPED mutation by name | a cell whose mutation did not apply is a VOID and a failure | zero cells is a FAIL |

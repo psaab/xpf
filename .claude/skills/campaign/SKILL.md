@@ -1152,7 +1152,9 @@ For each PR an agent opens:
    (the `ledger-only` delta class in Step 4 item 0: it needs no
    re-gate and no re-review). A VOID row (for example, no deploy
    manifest in that worktree) is committed too, with the reason it is
-   VOID in `docs/log/<issue>.md`.
+   VOID in `docs/log/<issue>.md`. `make selftest` enforces this
+   append-only rule via `ledger-merge-completeness` (see
+   `docs/harness-ledger.md`).
 5. **Parent firsthand verification on the final head** as a SEPARATE
    step before merge (supplement to, never a substitute for, the
    triple review): spot-check at least one load-bearing claim

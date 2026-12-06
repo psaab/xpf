@@ -481,6 +481,24 @@ MUTATIONS = {
         "        scope = _measurement_scope(rows_by_pair[pair][-1])",
         "cluster red-watch selection: a later fixture hides an earlier live FAIL (#11343)",
     ),
+    "lint-merge-skips-non-merge-commits": (
+        PY_FILE, "py",
+        '["git", "rev-list", "--first-parent", "--parents", "-n", str(count), head]',
+        '["git", "rev-list", "--merges", "--parents", "-n", str(count), head]',
+        "non-merge commit completeness: --lint-merge freezes on historical merges and misses single-parent shard deletions (#19545)",
+    ),
+    "lint-merge-cwd-relative-ls-tree": (
+        PY_FILE, "py",
+        '            "ls-tree",\n            "--full-tree",\n            "--name-only",\n            rev,\n            legacy_path,',
+        '            "ls-tree",\n            "--name-only",\n            rev,\n            legacy_path,',
+        "CWD-independent --full-tree flag: subdirectory invocations silently read 0 shards and false-PASS (#19545)",
+    ),
+    "lint-merge-forged-restore-accepted": (
+        PY_FILE, "py",
+        "    return p_fp is not None and h_fp is not None and p_fp == h_fp",
+        "    return True",
+        "verbatim-restore content verification: delete-and-forge with the same run_id filename passes (#19545)",
+    ),
 }
 
 if mode == "list":

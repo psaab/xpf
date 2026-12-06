@@ -924,17 +924,16 @@ if command -v python3 >/dev/null 2>&1; then
 	# PARENTS instead of against the file alone, and is a run_id SET check --
 	# a count would pass a merge that dropped one row and added another.
 	#
-	# #9046 widened this twice over. It used to inspect HEAD ONLY, so a merge
-	# that dropped a shard was catchable only while HEAD was exactly that
-	# merge -- one commit later it was permanently invisible, because plain
-	# ledger-lint cannot see a missing row. It now walks the last N merges.
+	# #9046 widened this from HEAD-only to a 25-commit window and mapped
+	# "nothing to check" from rc 0 (false PASS) to rc 3 (SKIP).
 	#
-	# And "nothing to check" is no longer a PASS. The previous code returned 0
-	# on a non-merge HEAD and put the words "nothing to check" in the PASS
-	# label, which was the intended disclosure -- but a PASS line still
-	# increments the suite's `passed=` total, and the total is what gets read.
-	# rc 3 is "we could not look" and maps to SKIP, so the count never claims
-	# a check that did not happen.
+	# #19545 widened it from `--merges` to `--first-parent`: under direct
+	# cherry-pick landing (no new merge commits on master), `--merges` froze
+	# forever on historical merges while ignoring shard deletions in ordinary
+	# single-parent commits. `--lint-merge` now checks every parent of the
+	# last N first-parent commits (both single-parent landings and merges),
+	# exiting 3 (SKIP) only when git is unavailable, outside a git work tree,
+	# or when no parented commits exist in the window.
 	out=$(python3 test/incus/ledger_compare.py --lint-merge 2>&1)
 	rc=$?
 	if [ "$rc" -eq 0 ]; then

@@ -54,6 +54,7 @@ from ledger_compare import (
     compare_all,
     coverage,
     exit_status,
+    lint_commit_completeness,
     lint_ledger,
     lint_merge_completeness,
     lint_merge_completeness_ids,
@@ -1491,6 +1492,684 @@ class ExeCheckGrandfather19126(unittest.TestCase):
         for name in self.NAMES:
             with self.subTest(row=name):
                 self.assertIn(_MISSING, mutant(_grandfathered_row(name), 1))
+
+
+@unittest.skipIf(shutil.which("git") is None, "git not installed")
+class LintMergeDirectCherryPick19545(unittest.TestCase):
+    """#19545: --lint-merge must catch shard deletions in non-merge commits.
+
+    Under direct cherry-pick landing (no new merge commits on master), the old
+    `git rev-list --merges -n 25 HEAD` froze forever on historical merges and
+    was completely blind to single-parent shard deletions. These end-to-end
+    tests drive `main(['--lint-merge', ...])` over real temporary git repos.
+    """
+
+    def _new_repo(self):
+        d = tempfile.mkdtemp(prefix="xpf-lint-merge-19545-")
+        self.addCleanup(shutil.rmtree, d, True)
+
+        def git(*args, check=True):
+            r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True)
+            if check and r.returncode != 0:
+                raise AssertionError(f"git {args} failed: {r.stderr}")
+            return r
+
+        def add_shard(run_id, value=100.0, verdict="PASS", ts="2026-11-06T05:00:00Z"):
+            led = pathlib.Path(d, "test", "results", LEDGER_DIR_NAME)
+            led.mkdir(parents=True, exist_ok=True)
+            r = row(ts, value=value, verdict=verdict, run_id=run_id)
+            (led / f"{run_id}.json").write_text(json.dumps(r) + "\n", encoding="utf-8")
+            return r
+
+        def delete_shard(run_id):
+            (pathlib.Path(d, "test", "results", LEDGER_DIR_NAME) / f"{run_id}.json").unlink()
+
+        def commit(msg):
+            git("add", "-A")
+            git("commit", "-qm", msg)
+            return git("rev-parse", "HEAD").stdout.strip()
+
+        git("init", "-q", ".")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        return d, git, add_shard, delete_shard, commit
+
+    def _run_main(self, cwd, argv):
+        orig = os.getcwd()
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        os.chdir(cwd)
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                rc = main(argv)
+        finally:
+            os.chdir(orig)
+        return rc, buf_out.getvalue(), buf_err.getvalue()
+
+    def test_legitimate_linear_commits_pass(self):
+        d, _git, add_shard, _del, commit = self._new_repo()
+        add_shard("aaaa1111", value=10.0)
+        commit("root: seed ledger")
+        add_shard("bbbb2222", value=11.0, ts="2026-11-06T05:01:00Z")
+        commit("linear: add shard bbbb2222")
+        pathlib.Path(d, "README.txt").write_text("unrelated change\n", encoding="utf-8")
+        commit("linear: unrelated change")
+
+        rc, out, err = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc, 0, f"expected rc 0, got {rc}: {out} {err}")
+        self.assertIn("2 commit(s) checked (0 merge(s))", out)
+        self.assertIn("2 run_id(s), none dropped", out)
+
+    def test_non_merge_shard_deletion_at_head_fails(self):
+        # FAIL-ON-REVERT: reverting to `git rev-list --merges` returns rc 3
+        # ("no merge commits") here instead of catching the deletion.
+        d, _git, add_shard, del_shard, commit = self._new_repo()
+        add_shard("aaaa1111", value=10.0)
+        add_shard("bbbb2222", value=11.0, ts="2026-11-06T05:01:00Z")
+        commit("root: seed two shards")
+        del_shard("bbbb2222")
+        bad_sha = commit("linear: drop bbbb2222")
+
+        rc, out, _err = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc, 1, f"expected rc 1 on non-merge drop, got {rc}: {out}")
+        self.assertIn(f"at commit {bad_sha[:12]}:", out)
+        self.assertIn("bbbb2222", out)
+        self.assertIn("parent 0", out)
+
+    def test_non_merge_shard_deletion_buried_after_old_merge_fails(self):
+        # FAIL-ON-REVERT (#19545 exact reproduction; MUTATION:
+        # lint-merge-skips-non-merge-commits).
+        # An older clean merge sits in history, followed by direct cherry-pick
+        # linear commits where one non-merge commit deletes a shard and a later
+        # unrelated linear commit lands on top. With `--merges`, `--lint-merge`
+        # re-checked the stale merge and returned rc 0 (PASS).
+        d, git, add_shard, del_shard, commit = self._new_repo()
+        add_shard("base0000", value=10.0)
+        base = commit("root")
+
+        git("checkout", "-q", "-b", "side")
+        add_shard("side1111", value=12.0, ts="2026-11-06T05:01:00Z")
+        commit("side: add shard")
+
+        git("checkout", "-q", base)
+        git("checkout", "-q", "-b", "mainline")
+        add_shard("main2222", value=13.0, ts="2026-11-06T05:02:00Z")
+        commit("mainline: add shard")
+        git("merge", "--no-edit", "side")
+
+        # Now switch to direct cherry-pick linear commits: drop a shard, then
+        # land an unrelated commit on top so HEAD itself didn't touch ledger.d/.
+        del_shard("side1111")
+        bad_sha = commit("cherry-pick: accidentally drop side1111")
+        pathlib.Path(d, "note.txt").write_text("subsequent landing\n", encoding="utf-8")
+        commit("cherry-pick: unrelated follow-up")
+
+        rc, out, _err = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc, 1, f"expected rc 1, got {rc}: {out}")
+        self.assertIn(f"at commit {bad_sha[:12]}:", out)
+        self.assertIn("side1111", out)
+
+    def test_count_preserving_swap_in_non_merge_commit_fails(self):
+        d, _git, add_shard, del_shard, commit = self._new_repo()
+        add_shard("aaaa1111", value=10.0)
+        commit("root")
+        del_shard("aaaa1111")
+        add_shard("zzzz9999", value=20.0, ts="2026-11-06T05:05:00Z")
+        bad_sha = commit("linear: drop aaaa1111 and add zzzz9999")
+
+        rc, out, _err = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc, 1, f"expected rc 1 on swap, got {rc}: {out}")
+        self.assertIn(f"at commit {bad_sha[:12]}:", out)
+        self.assertIn("aaaa1111", out)
+
+    def test_merge_commit_clean_and_lossy_both_handled(self):
+        d, git, add_shard, del_shard, commit = self._new_repo()
+        add_shard("base0000", value=10.0)
+        base = commit("root")
+
+        git("checkout", "-q", "-b", "branchA")
+        add_shard("br_a1111", value=11.0, ts="2026-11-06T05:01:00Z")
+        commit("branchA: add shard")
+
+        git("checkout", "-q", base)
+        git("checkout", "-q", "-b", "branchB")
+        add_shard("br_b2222", value=12.0, ts="2026-11-06T05:02:00Z")
+        commit("branchB: add shard")
+
+        # Clean merge passes and reports 1 merge(s).
+        git("merge", "--no-edit", "branchA")
+        rc, out, err = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc, 0, f"expected rc 0 on clean merge, got {rc}: {out} {err}")
+        self.assertIn("(1 merge(s))", out)
+        self.assertIn("3 run_id(s), none dropped", out)
+
+        # Lossy merge dropping parent 1's shard fails and names parent 1.
+        git("checkout", "-q", base)
+        git("checkout", "-q", "-b", "lossy")
+        add_shard("loss3333", value=13.0, ts="2026-11-06T05:03:00Z")
+        commit("lossy: add shard")
+        git("merge", "--no-commit", "--no-ff", "branchA")
+        del_shard("br_a1111")
+        bad_merge = commit("lossy merge dropping parent 1 shard")
+
+        rc2, out2, _err2 = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc2, 1, f"expected rc 1 on lossy merge, got {rc2}: {out2}")
+        self.assertIn(f"at merge {bad_merge[:12]}:", out2)
+        self.assertIn("parent 1", out2)
+        self.assertIn("br_a1111", out2)
+
+    def test_verbatim_restore_passes_while_forged_restore_fails(self):
+        # Simulates real incident 65e2a8987d -> 7f279c2989 and guards against
+        # delete-and-forge (MUTATION: lint-merge-forged-restore-accepted).
+        d, _git, add_shard, del_shard, commit = self._new_repo()
+        orig = add_shard("failrow1", value=5.0, verdict="FAIL")
+        commit("root: record FAIL row")
+        del_shard("failrow1")
+        drop_sha = commit("linear: accidentally drop failrow1")
+
+        # At the drop commit itself, --lint-merge must fail.
+        rc_drop, out_drop, _ = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_drop, 1)
+        self.assertIn(drop_sha[:12], out_drop)
+        self.assertIn("failrow1", out_drop)
+
+        # Forged restore: same run_id filename, altered verdict FAIL -> PASS.
+        add_shard("failrow1", value=100.0, verdict="PASS")
+        commit("linear: forge failrow1 as PASS")
+        rc_forge, out_forge, _ = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_forge, 1, f"forged restore must fail, got {rc_forge}: {out_forge}")
+        self.assertIn(drop_sha[:12], out_forge)
+        self.assertIn("content at HEAD no longer matches", out_forge)
+        self.assertIn("failrow1", out_forge)
+
+        # Verbatim restore (even pretty-printed JSON with identical canonical
+        # content) heals HEAD and discloses the historical restore.
+        shard_path = pathlib.Path(d, "test", "results", LEDGER_DIR_NAME, "failrow1.json")
+        shard_path.write_text(
+            json.dumps(dict(reversed(list(orig.items()))), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        commit("linear: restore failrow1 verbatim")
+        rc_ok, out_ok, err_ok = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_ok, 0, f"verbatim restore should pass, got {rc_ok}: {out_ok} {err_ok}")
+        self.assertIn("none missing", out_ok)
+        self.assertIn("restored verbatim at HEAD", out_ok)
+
+    def test_subdirectory_cwd_sees_shards_and_catches_drops(self):
+        # BLOCKER (#19545 R1): without `--full-tree`, `git ls-tree` from a
+        # subdirectory returns empty stdout -> false PASS with 0 run_ids.
+        d, _git, add_shard, del_shard, commit = self._new_repo()
+        subdir = pathlib.Path(d, "test", "incus")
+        subdir.mkdir(parents=True, exist_ok=True)
+        (subdir / "marker.txt").write_text("hi\n", encoding="utf-8")
+        add_shard("sub11111", value=10.0)
+        commit("root")
+        add_shard("sub22222", value=11.0, ts="2026-11-06T05:01:00Z")
+        commit("linear: add sub22222")
+
+        rc, out, err = self._run_main(str(subdir), ["--lint-merge"])
+        self.assertEqual(rc, 0, f"subdir clean pass failed: {rc}: {out} {err}")
+        self.assertIn("2 run_id(s), none dropped", out)
+
+        del_shard("sub11111")
+        bad_sha = commit("linear: drop sub11111")
+        rc_bad, out_bad, _ = self._run_main(str(subdir), ["--lint-merge"])
+        self.assertEqual(rc_bad, 1, f"subdir drop must fail, got {rc_bad}: {out_bad}")
+        self.assertIn(f"at commit {bad_sha[:12]}:", out_bad)
+        self.assertIn("sub11111", out_bad)
+
+    def test_shallow_clones_depth_1_and_depth_2(self):
+        d, _git, add_shard, del_shard, commit = self._new_repo()
+        add_shard("sh111111", value=10.0)
+        commit("c1")
+        add_shard("sh222222", value=11.0, ts="2026-11-06T05:01:00Z")
+        commit("c2")
+        add_shard("sh333333", value=12.0, ts="2026-11-06T05:02:00Z")
+        commit("c3")
+
+        # Real --depth=1 shallow clone: HEAD has 0 parents -> rc=3 (SKIP).
+        cl1 = tempfile.mkdtemp(prefix="xpf-shallow1-19545-")
+        self.addCleanup(shutil.rmtree, cl1, True)
+        r1 = subprocess.run(
+            ["git", "clone", "-q", "--depth=1", f"file://{d}", cl1],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        rc1, out1, _ = self._run_main(cl1, ["--lint-merge"])
+        self.assertEqual(rc1, 3, f"depth=1 must return rc 3, got {rc1}: {out1}")
+        self.assertIn("nothing to check", out1)
+
+        # Real --depth=2 shallow clone: 1 parented commit checked -> rc=0.
+        cl2 = tempfile.mkdtemp(prefix="xpf-shallow2-19545-")
+        self.addCleanup(shutil.rmtree, cl2, True)
+        r2 = subprocess.run(
+            ["git", "clone", "-q", "--depth=2", f"file://{d}", cl2],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        rc2, out2, err2 = self._run_main(cl2, ["--lint-merge"])
+        self.assertEqual(rc2, 0, f"depth=2 clean must pass: {rc2}: {out2} {err2}")
+        self.assertIn("1 commit(s) checked (0 merge(s))", out2)
+        self.assertIn("3 run_id(s), none dropped", out2)
+
+        # Dropping a shard at HEAD in a --depth=2 shallow clone fails with rc=1.
+        del_shard("sh222222")
+        bad_sha = commit("c4: drop sh222222")
+        cl2_bad = tempfile.mkdtemp(prefix="xpf-shallow2bad-19545-")
+        self.addCleanup(shutil.rmtree, cl2_bad, True)
+        r3 = subprocess.run(
+            ["git", "clone", "-q", "--depth=2", f"file://{d}", cl2_bad],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        rc3, out3, _ = self._run_main(cl2_bad, ["--lint-merge"])
+        self.assertEqual(rc3, 1, f"depth=2 drop must fail: {rc3}: {out3}")
+        self.assertIn(f"at commit {bad_sha[:12]}:", out3)
+        self.assertIn("sh222222", out3)
+
+    def test_legacy_file_smuggling_blocked_while_one_way_migration_passes(self):
+        # MAJOR (#19545 R1): once shards live in ledger.d/, moving or restoring
+        # a row into legacy ledger.jsonl (ignored by --lint/--all/--coverage)
+        # must fail closed, while the historical one-way ledger.jsonl ->
+        # ledger.d/ migration remains green.
+        d, _git, add_shard, del_shard, commit = self._new_repo()
+        legacy_path = pathlib.Path(d, "test", "results", LEGACY_LEDGER_NAME)
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        r0 = row("2026-09-01T00:00:00Z", value=10.0, run_id="mig00001")
+        legacy_path.write_text(json.dumps(r0) + "\n", encoding="utf-8")
+        commit("pre-migration: legacy ledger.jsonl")
+
+        # Legitimate one-way migration: ledger.jsonl -> ledger.d/.
+        legacy_path.unlink()
+        add_shard("mig00001", value=10.0, ts="2026-09-01T00:00:00Z")
+        r_keep = add_shard("keep0002", value=11.0, ts="2026-11-06T05:00:00Z")
+        r_move = add_shard("move0003", value=12.0, ts="2026-11-06T05:01:00Z")
+        commit("migration: move to ledger.d/")
+
+        rc_mig, out_mig, err_mig = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_mig, 0, f"one-way migration must pass: {out_mig} {err_mig}")
+        self.assertIn("3 run_id(s), none dropped", out_mig)
+
+        # 1-commit shard-to-legacy move (keeping other shards in ledger.d/): FAIL.
+        del_shard("move0003")
+        legacy_path.write_text(json.dumps(r_move) + "\n", encoding="utf-8")
+        smuggle1 = commit("1-commit smuggle move0003 into ledger.jsonl")
+        rc_s1, out_s1, _ = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_s1, 1, f"1-commit legacy smuggle must fail: {out_s1}")
+        self.assertIn(f"at commit {smuggle1[:12]}:", out_s1)
+        self.assertIn("move0003", out_s1)
+
+        # 2-commit delete-then-smuggle into ledger.jsonl: FAIL.
+        d2, _git2, add_shard2, del_shard2, commit2 = self._new_repo()
+        r_a = add_shard2("keepaaaa", value=10.0)
+        r_b = add_shard2("dropbbbb", value=11.0, verdict="FAIL", ts="2026-11-06T05:01:00Z")
+        commit2("seed two shards")
+        del_shard2("dropbbbb")
+        drop_sha = commit2("commit 1: delete dropbbbb shard")
+        legacy2 = pathlib.Path(d2, "test", "results", LEGACY_LEDGER_NAME)
+        legacy2.write_text(json.dumps(r_b) + "\n", encoding="utf-8")
+        commit2("commit 2: smuggle dropbbbb into ledger.jsonl")
+        rc_s2, out_s2, _ = self._run_main(d2, ["--lint-merge"])
+        self.assertEqual(rc_s2, 1, f"2-commit legacy smuggle must fail: {out_s2}")
+        self.assertIn(f"at commit {drop_sha[:12]}:", out_s2)
+        self.assertIn("dropbbbb", out_s2)
+
+        # Full downgrade deleting ledger.d/ and writing ledger.jsonl: FAIL.
+        del_shard2("keepaaaa")
+        legacy2.write_text(json.dumps(r_a) + "\n" + json.dumps(r_b) + "\n", encoding="utf-8")
+        downgrade = commit2("downgrade all shards to ledger.jsonl")
+        rc_dn, out_dn, _ = self._run_main(d2, ["--lint-merge"])
+        self.assertEqual(rc_dn, 1, f"full downgrade must fail: {out_dn}")
+        self.assertIn(f"at commit {downgrade[:12]}:", out_dn)
+        self.assertIn("keepaaaa", out_dn)
+
+    def test_partial_restore_still_fails_for_missing_or_forged_sibling(self):
+        d, _git, add_shard, del_shard, commit = self._new_repo()
+        orig_a = add_shard("partaaa1", value=10.0)
+        add_shard("partbbb2", value=20.0, verdict="FAIL", ts="2026-11-06T05:01:00Z")
+        commit("seed two shards")
+        del_shard("partaaa1")
+        del_shard("partbbb2")
+        drop_sha = commit("drop both shards")
+
+        # Restore only partaaa1 verbatim; partbbb2 remains missing -> rc=1.
+        (pathlib.Path(d, "test", "results", LEDGER_DIR_NAME) / "partaaa1.json").write_text(
+            json.dumps(orig_a) + "\n", encoding="utf-8"
+        )
+        commit("restore partaaa1 only")
+        rc1, out1, _ = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc1, 1, out1)
+        self.assertIn(drop_sha[:12], out1)
+        self.assertIn("partbbb2", out1)
+        self.assertNotIn("partaaa1", out1)
+
+        # Now forge partbbb2 with altered content -> still rc=1.
+        add_shard("partbbb2", value=999.0, verdict="PASS", ts="2026-11-06T05:01:00Z")
+        commit("forge partbbb2")
+        rc2, out2, _ = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc2, 1, out2)
+        self.assertIn(drop_sha[:12], out2)
+        self.assertIn("content at HEAD no longer matches", out2)
+        self.assertIn("partbbb2", out2)
+
+    def test_window_boundary_and_first_parent_isolation(self):
+        d, git, add_shard, del_shard, commit = self._new_repo()
+        add_shard("win00000", value=10.0)
+        commit("c0: seed")
+        del_shard("win00000")
+        old_drop = commit("c1: old drop")
+        for i in range(3):
+            add_shard(f"lin0000{i}", value=11.0 + i, ts=f"2026-11-06T05:0{i+1}:00Z")
+            commit(f"linear {i}")
+
+        # Window of 3 sees the 3 clean linear commits (misses c1); window of 4 catches c1.
+        rc3, out3, _ = self._run_main(d, ["--lint-merge", "--lint-merge-count", "3"])
+        self.assertEqual(rc3, 0, out3)
+        self.assertIn("3 commit(s) checked (0 merge(s))", out3)
+
+        rc4, out4, _ = self._run_main(d, ["--lint-merge", "--lint-merge-count", "4"])
+        self.assertEqual(rc4, 1, out4)
+        self.assertIn(f"at commit {old_drop[:12]}:", out4)
+        self.assertIn("win00000", out4)
+
+        # First-parent isolation: a 4-commit side branch merged cleanly into
+        # mainline must not consume the mainline --lint-merge-count window.
+        base = git("rev-parse", "HEAD").stdout.strip()
+        git("checkout", "-q", "-b", "side-many")
+        for i in range(4):
+            pathlib.Path(d, f"side-{i}.txt").write_text(f"{i}\n", encoding="utf-8")
+            commit(f"side commit {i}")
+        git("checkout", "-q", base)
+        git("checkout", "-q", "-b", "main-fp")
+        add_shard("mainfp01", value=50.0, ts="2026-11-06T05:10:00Z")
+        commit("mainline commit before merge")
+        git("merge", "--no-edit", "side-many")
+        pathlib.Path(d, "after-merge.txt").write_text("ok\n", encoding="utf-8")
+        commit("mainline commit after merge")
+
+        rc_fp, out_fp, err_fp = self._run_main(
+            d, ["--lint-merge", "--lint-merge-count", "2"]
+        )
+        self.assertEqual(rc_fp, 0, f"{out_fp} {err_fp}")
+        self.assertIn("2 commit(s) checked (1 merge(s))", out_fp)
+
+    def test_non_utf8_shard_restore_handles_raw_bytes_without_crash(self):
+        d, _git, _add, del_shard, commit = self._new_repo()
+        led = pathlib.Path(d, "test", "results", LEDGER_DIR_NAME)
+        led.mkdir(parents=True, exist_ok=True)
+        bad_path = led / "rawbin01.json"
+        bad_path.write_bytes(b"\x80\xffnot-utf8\n")
+        commit("seed raw non-utf8 shard")
+        del_shard("rawbin01")
+        drop_sha = commit("drop rawbin01")
+
+        # Distinct invalid UTF-8 bytes must NOT match as verbatim restore.
+        bad_path.write_bytes(b"\x81\xfedifferent\n")
+        commit("forged non-utf8 restore")
+        rc_diff, out_diff, _ = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_diff, 1, out_diff)
+        self.assertIn(drop_sha[:12], out_diff)
+        self.assertIn("rawbin01", out_diff)
+
+        # Identical invalid UTF-8 bytes restore cleanly without UnicodeDecodeError.
+        bad_path.write_bytes(b"\x80\xffnot-utf8\n")
+        commit("verbatim non-utf8 restore")
+        rc_same, out_same, err_same = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_same, 0, f"{out_same} {err_same}")
+        self.assertIn("restored verbatim at HEAD", out_same)
+
+    def test_root_only_commit_and_non_git_dir_return_skip_rc_3(self):
+        d, _git, add_shard, _del, commit = self._new_repo()
+        add_shard("only0000", value=10.0)
+        commit("root only")
+
+        rc_root, out_root, _ = self._run_main(d, ["--lint-merge"])
+        self.assertEqual(rc_root, 3, f"root-only repo must return rc 3, got {rc_root}: {out_root}")
+        self.assertIn("nothing to check", out_root)
+
+        non_git = tempfile.mkdtemp(prefix="xpf-non-git-19545-")
+        self.addCleanup(shutil.rmtree, non_git, True)
+        old_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+        os.environ["GIT_CEILING_DIRECTORIES"] = str(pathlib.Path(non_git).parent)
+        try:
+            rc_nogit, out_nogit, _ = self._run_main(non_git, ["--lint-merge"])
+        finally:
+            if old_ceiling is None:
+                os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+            else:
+                os.environ["GIT_CEILING_DIRECTORIES"] = old_ceiling
+        self.assertEqual(rc_nogit, 3, f"non-git dir must return rc 3, got {rc_nogit}: {out_nogit}")
+        self.assertIn("not a git work tree", out_nogit)
+
+
+class LintCommitCompletenessUnit19545(unittest.TestCase):
+    """Fast fake-git unit tests for edge cases and CLI flags in --lint-merge."""
+
+    @staticmethod
+    def _res(rc, out="", err=""):
+        class R:
+            def __init__(self, rc_, out_, err_):
+                self.returncode, self.stdout, self.stderr = rc_, out_, err_
+        return R(rc, out, err)
+
+    def _assert_ls_tree_flags(self, cmd):
+        self.assertEqual(cmd[:4], ["git", "ls-tree", "--full-tree", "--name-only"])
+        self.assertEqual(
+            cmd[5:],
+            [f"test/results/{LEGACY_LEDGER_NAME}", f"test/results/{LEDGER_DIR_NAME}/"],
+        )
+        return cmd[4]
+
+    def _assert_rev_list_flags(self, cmd, expected_head="HEAD"):
+        self.assertEqual(cmd[:5], ["git", "rev-list", "--first-parent", "--parents", "-n"])
+        self.assertEqual(cmd[6], expected_head)
+
+    def test_invalid_count_returns_rc_2(self):
+        rc, msg = lint_commit_completeness(0)
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid commit count", msg)
+
+    def test_cli_rejects_incompatible_flags_and_bad_count(self):
+        bad_cases = [
+            ["--lint-merge", "--ledger", "/tmp/some-ledger"],
+            ["--lint-merge", "--lint"],
+            ["--lint-merge", "--all"],
+            ["--lint-merge", "--coverage"],
+            ["--lint-merge", "--gate", "test-failover"],
+            ["--lint-merge", "--env", "loss-userspace-cluster"],
+            ["--lint-merge", "--json"],
+            ["--lint-merge", "--lint-merge-count", "0"],
+            ["--lint-merge", "--lint-merge-count", "-1"],
+        ]
+        for argv in bad_cases:
+            with self.subTest(argv=argv):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        main(argv)
+                self.assertEqual(cm.exception.code, 2, buf.getvalue())
+
+        # Bare invocation (pointing at an existing empty file won't be reached
+        # if --gate check fails, so use a real temp file for --ledger).
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+            tf.write(json.dumps(row("2026-09-01T00:00:00Z")) + "\n")
+            tpath = tf.name
+        self.addCleanup(os.unlink, tpath)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as cm:
+                main(["--ledger", tpath])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("--lint-merge", buf.getvalue())
+
+    def test_missing_git_binary_returns_rc_3(self):
+        def no_git(_cmd):
+            raise FileNotFoundError("git")
+
+        rc, msg = lint_commit_completeness(5, run=no_git)
+        self.assertEqual(rc, 3)
+        self.assertIn("git not installed", msg)
+
+    def test_bare_repo_returns_rc_3_while_dubious_ownership_fails_closed_rc_2(self):
+        def bare_git(cmd):
+            if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                return self._res(0, "false\n")
+            raise AssertionError(f"unexpected {cmd}")
+
+        rc_bare, msg_bare = lint_commit_completeness(5, run=bare_git)
+        self.assertEqual(rc_bare, 3)
+        self.assertIn("not a git work tree", msg_bare)
+
+        def dubious_git(cmd):
+            if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                return self._res(128, "", "fatal: detected dubious ownership in repository at '/repo'")
+            raise AssertionError(f"unexpected {cmd}")
+
+        rc_dub, msg_dub = lint_commit_completeness(5, run=dubious_git)
+        self.assertEqual(rc_dub, 2)
+        self.assertIn("dubious ownership", msg_dub)
+
+    def test_git_rev_list_error_inside_worktree_fails_closed_rc_2(self):
+        def fake(cmd):
+            if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                return self._res(0, "true\n")
+            if cmd[1] == "rev-list":
+                self._assert_rev_list_flags(cmd)
+                return self._res(128, "", "fatal: bad revision 'HEAD'")
+            raise AssertionError(f"unexpected {cmd}")
+
+        rc, msg = lint_commit_completeness(5, run=fake)
+        self.assertEqual(rc, 2)
+        self.assertIn("git rev-list failed", msg)
+
+    def test_ls_tree_error_on_child_or_parent_fails_closed_rc_2(self):
+        for fail_rev in ("c2", "c1"):
+            with self.subTest(fail_rev=fail_rev):
+                def fake(cmd, target=fail_rev):
+                    if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                        return self._res(0, "true\n")
+                    if cmd[1] == "rev-list":
+                        self._assert_rev_list_flags(cmd)
+                        return self._res(0, "c2 c1\nc1\n")
+                    if cmd[1] == "ls-tree":
+                        rev = self._assert_ls_tree_flags(cmd)
+                        if rev == target:
+                            return self._res(128, "", f"fatal: bad object {rev}")
+                        return self._res(0, f"test/results/{LEDGER_DIR_NAME}/a.json\n")
+                    raise AssertionError(f"unexpected {cmd}")
+
+                rc, msg = lint_commit_completeness(5, run=fake)
+                self.assertEqual(rc, 2, msg)
+                self.assertIn("git ls-tree failed", msg)
+
+    def test_git_show_error_on_listed_legacy_fails_closed_rc_2(self):
+        def fake(cmd):
+            if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                return self._res(0, "true\n")
+            if cmd[1] == "rev-list":
+                self._assert_rev_list_flags(cmd)
+                return self._res(0, "c2 c1\nc1\n")
+            if cmd[1] == "ls-tree":
+                self._assert_ls_tree_flags(cmd)
+                return self._res(0, f"test/results/{LEGACY_LEDGER_NAME}\n")
+            if cmd[1] == "show":
+                return self._res(128, "", "fatal: unable to read object")
+            raise AssertionError(f"unexpected {cmd}")
+
+        rc, msg = lint_commit_completeness(5, run=fake)
+        self.assertEqual(rc, 2, msg)
+        self.assertIn("git show failed", msg)
+
+    def test_forged_restore_unit_and_custom_head_label(self):
+        # Kills lint-merge-forged-restore-accepted even without real git, and
+        # checks that non-default `head` names appear in diagnostics/summaries.
+        r_orig = row("2026-09-01T00:01:00Z", value=5.0, verdict="FAIL", run_id="r1")
+        r_forged = row("2026-09-01T00:01:00Z", value=100.0, verdict="PASS", run_id="r1")
+
+        def fake_forged(cmd):
+            if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                return self._res(0, "true\n")
+            if cmd[1] == "rev-list":
+                self._assert_rev_list_flags(cmd, expected_head="main~1")
+                return self._res(0, "c2 c1\nc1 c0\nc0\n")
+            if cmd[1] == "ls-tree":
+                rev = self._assert_ls_tree_flags(cmd)
+                if rev in ("c0", "c2"):
+                    return self._res(0, f"test/results/{LEDGER_DIR_NAME}/r1.json\n")
+                return self._res(0, "")
+            if cmd[1] == "show":
+                if cmd[2] == f"c0:test/results/{LEDGER_DIR_NAME}/r1.json":
+                    return self._res(0, json.dumps(r_orig))
+                if cmd[2] == f"c2:test/results/{LEDGER_DIR_NAME}/r1.json":
+                    return self._res(0, json.dumps(r_forged))
+            raise AssertionError(f"unexpected {cmd}")
+
+        rc, msg = lint_commit_completeness(5, head="main~1", run=fake_forged)
+        self.assertEqual(rc, 1, msg)
+        self.assertIn("content at main~1 no longer matches", msg)
+        self.assertIn("r1", msg)
+
+    def test_multiple_offending_commits_all_reported(self):
+        trees = {
+            "c3": [f"test/results/{LEDGER_DIR_NAME}/keep.json"],
+            "c2": [f"test/results/{LEDGER_DIR_NAME}/keep.json",
+                   f"test/results/{LEDGER_DIR_NAME}/drop2.json"],
+            "c1": [f"test/results/{LEDGER_DIR_NAME}/keep.json",
+                   f"test/results/{LEDGER_DIR_NAME}/drop2.json",
+                   f"test/results/{LEDGER_DIR_NAME}/drop1.json"],
+        }
+
+        def fake(cmd):
+            if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                return self._res(0, "true\n")
+            if cmd[1] == "rev-list":
+                self._assert_rev_list_flags(cmd)
+                return self._res(0, "c3 c2\nc2 c1\nc1\n")
+            if cmd[1] == "ls-tree":
+                rev = self._assert_ls_tree_flags(cmd)
+                return self._res(0, "\n".join(trees[rev]))
+            raise AssertionError(f"unexpected {cmd}")
+
+        rc, msg = lint_commit_completeness(5, run=fake)
+        self.assertEqual(rc, 1)
+        self.assertIn("at commit c3:", msg)
+        self.assertIn("drop2", msg)
+        self.assertIn("at commit c2:", msg)
+        self.assertIn("drop1", msg)
+
+    def test_legacy_to_shard_verbatim_restore_passes(self):
+        r = row("2026-09-01T00:01:00Z", run_id="mig1")
+        legacy_line = json.dumps(r) + "\n"
+
+        def fake(cmd):
+            if cmd == ["git", "rev-parse", "--is-inside-work-tree"]:
+                return self._res(0, "true\n")
+            if cmd[1] == "rev-list":
+                self._assert_rev_list_flags(cmd, expected_head="feature-tip")
+                return self._res(0, "c2 c1\nc1 c0\nc0\n")
+            if cmd[1] == "show":
+                spec = cmd[2]
+                if spec == f"c0:test/results/{LEGACY_LEDGER_NAME}":
+                    return self._res(0, legacy_line)
+                if spec == f"c2:test/results/{LEDGER_DIR_NAME}/mig1.json":
+                    return self._res(0, json.dumps(r, indent=2))
+                raise AssertionError(f"unexpected show {cmd}")
+            if cmd[1] == "ls-tree":
+                rev = self._assert_ls_tree_flags(cmd)
+                if rev == "c0":
+                    return self._res(0, f"test/results/{LEGACY_LEDGER_NAME}\n")
+                if rev == "c2":
+                    return self._res(0, f"test/results/{LEDGER_DIR_NAME}/mig1.json\n")
+                return self._res(0, "")
+            raise AssertionError(f"unexpected {cmd}")
+
+        rc, msg = lint_commit_completeness(5, head="feature-tip", run=fake)
+        self.assertEqual(rc, 0, msg)
+        self.assertIn("none missing", msg)
+        self.assertIn("restored verbatim at feature-tip", msg)
 
 
 if __name__ == "__main__":

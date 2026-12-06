@@ -490,17 +490,18 @@ def lint_merge_completeness(merged: str, parents: Sequence[str]) -> List[str]:
 def lint_merge_completeness_ids(merged: set, parents: Sequence[set]) -> List[str]:
     """The set check itself, over run-id SETS rather than ledger text.
 
-    Same rule, same message, one layer down: a merge result must retain every
-    ``run_id`` present in either parent. A SET check and not a count -- a count
-    is satisfied by a merge that dropped one row and added another, which is
-    exactly the coincidence a count cannot see.
+    Same rule, same message, one layer down: a commit (single-parent or merge)
+    must retain every ``run_id`` present in any parent. A SET check and not a
+    count -- a count is satisfied by a commit that dropped one row and added
+    another, which is exactly the coincidence a count cannot see.
     """
+    kind = "merge" if len(parents) >= 2 else "commit"
     problems: List[str] = []
     for idx, parent in enumerate(parents):
         missing = set(parent) - set(merged)
         if missing:
             problems.append(
-                f"merge dropped {len(missing)} run_id(s) present in parent {idx}: "
+                f"{kind} dropped {len(missing)} run_id(s) present in parent {idx}: "
                 + ", ".join(sorted(missing))
                 + " — the ledger is append-only and nothing prunes it, so a "
                 "shrink is never legitimate"
@@ -527,9 +528,9 @@ def run_ids_at_rev(rev: str, *, run=None) -> set:
 
     * ``git show <rev>:test/results/ledger.jsonl`` -- ids parsed out of the
       legacy file, if it exists at that rev;
-    * ``git ls-tree <rev> test/results/ledger.d/`` -- ids read straight off the
-      FILENAMES, with no parsing at all, because under one-file-per-run the
-      filename is the identity.
+    * ``git ls-tree --full-tree --name-only <rev> test/results/ledger.d/`` --
+      ids read straight off the FILENAMES, with no parsing at all, because
+      under one-file-per-run the filename is the identity.
 
     The second source is strictly more robust than the first: a shard whose
     CONTENT was damaged still contributes its id, so a merge that damaged a row
@@ -538,12 +539,16 @@ def run_ids_at_rev(rev: str, *, run=None) -> set:
     trustworthy by pinning filename == payload id.
 
     Returns the empty set for a rev that has neither -- correct, and the reason
-    the guard is only meaningful when at least one parent is non-empty.
+    the guard is only meaningful when at least one parent is non-empty. Raises
+    :class:`LedgerError` if ``git ls-tree`` exits non-zero (fail-closed on
+    missing/corrupt git objects).
     """
     import subprocess
 
     if run is None:
-        run = lambda cmd: subprocess.run(cmd, capture_output=True, text=True)  # noqa: E731
+        run = lambda cmd: subprocess.run(  # noqa: E731
+            cmd, capture_output=True, text=True, errors="surrogateescape"
+        )
 
     out = set()
 
@@ -552,14 +557,346 @@ def run_ids_at_rev(rev: str, *, run=None) -> set:
         out |= run_ids(legacy.stdout)
 
     tree = run(
-        ["git", "ls-tree", "--name-only", rev, f"test/results/{LEDGER_DIR_NAME}/"]
+        [
+            "git",
+            "ls-tree",
+            "--full-tree",
+            "--name-only",
+            rev,
+            f"test/results/{LEDGER_DIR_NAME}/",
+        ]
     )
-    if tree.returncode == 0:
-        for line in tree.stdout.splitlines():
-            name = line.strip().rsplit("/", 1)[-1]
-            if name.endswith(".json"):
-                out.add(name[: -len(".json")])
+    if tree.returncode != 0:
+        err = _safe_stderr(tree) or f"exit {tree.returncode}"
+        raise LedgerError(f"git ls-tree failed at {rev[:12]} ({err})")
+    for line in tree.stdout.splitlines():
+        name = line.strip().rsplit("/", 1)[-1]
+        if name.endswith(".json"):
+            out.add(name[: -len(".json")])
     return out
+
+
+def _safe_stderr(res) -> str:
+    """UTF-8-safe stripped stderr from a subprocess-like result."""
+    raw = getattr(res, "stderr", "") or ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", "replace").strip()
+    return raw.encode("utf-8", "replace").decode("utf-8").strip()
+
+
+def _ledger_layout_at_rev(rev: str, *, run) -> Tuple[set, set, bool]:
+    """Read ``(shard_ids, legacy_ids, has_legacy)`` at ``rev``, failing closed on git errors.
+
+    Uses ``git ls-tree --full-tree --name-only`` so subdirectory CWDs never
+    collapse to empty sets. Only invokes ``git show`` on ``ledger.jsonl`` when
+    ``ls-tree`` proves that path exists at ``rev``, and raises :class:`LedgerError`
+    on any non-zero exit from ``git ls-tree`` or ``git show``.
+    """
+    legacy_path = f"test/results/{LEGACY_LEDGER_NAME}"
+    shard_prefix = f"test/results/{LEDGER_DIR_NAME}/"
+    tree = run(
+        [
+            "git",
+            "ls-tree",
+            "--full-tree",
+            "--name-only",
+            rev,
+            legacy_path,
+            shard_prefix,
+        ]
+    )
+    if tree.returncode != 0:
+        err = _safe_stderr(tree) or f"exit {tree.returncode}"
+        raise LedgerError(f"git ls-tree failed at {rev[:12]} ({err})")
+
+    shard_ids = set()
+    has_legacy = False
+    for line in tree.stdout.splitlines():
+        path = line.strip()
+        if path == legacy_path:
+            has_legacy = True
+        elif path.startswith(shard_prefix):
+            name = path.rsplit("/", 1)[-1]
+            if name.endswith(".json"):
+                shard_ids.add(name[: -len(".json")])
+
+    legacy_ids = set()
+    if has_legacy:
+        legacy_res = run(["git", "show", f"{rev}:{legacy_path}"])
+        if legacy_res.returncode != 0:
+            err = _safe_stderr(legacy_res) or f"exit {legacy_res.returncode}"
+            raise LedgerError(f"git show failed for {rev[:12]}:{legacy_path} ({err})")
+        legacy_ids = run_ids(legacy_res.stdout)
+
+    return shard_ids, legacy_ids, has_legacy
+
+
+def _row_fingerprint_at_rev(
+    rev: str,
+    run_id: str,
+    *,
+    run,
+    has_shard: bool,
+    has_legacy: bool,
+    allow_legacy: bool,
+) -> Optional[Tuple[str, str]]:
+    """Canonical identity of ``run_id`` at ``rev`` for restore verification.
+
+    Returns ``("json", canonical_json)`` when the row parses as a JSON object,
+    ``("raw", text)`` for an unparseable shard file, or ``None`` if absent or
+    ambiguous. Raises :class:`LedgerError` if ``git show`` fails on a path
+    that ``git ls-tree`` reported present.
+    """
+    if has_shard:
+        shard_path = f"test/results/{LEDGER_DIR_NAME}/{run_id}.json"
+        shard = run(["git", "show", f"{rev}:{shard_path}"])
+        if shard.returncode != 0:
+            err = _safe_stderr(shard) or f"exit {shard.returncode}"
+            raise LedgerError(f"git show failed for {rev[:12]}:{shard_path} ({err})")
+        try:
+            row = json.loads(shard.stdout)
+        except ValueError:
+            return ("raw", shard.stdout)
+        if isinstance(row, dict):
+            return ("json", _canonical(row))
+        return ("raw", shard.stdout)
+
+    if allow_legacy and has_legacy:
+        legacy_path = f"test/results/{LEGACY_LEDGER_NAME}"
+        legacy_blob = run(["git", "show", f"{rev}:{legacy_path}"])
+        if legacy_blob.returncode != 0:
+            err = _safe_stderr(legacy_blob) or f"exit {legacy_blob.returncode}"
+            raise LedgerError(f"git show failed for {rev[:12]}:{legacy_path} ({err})")
+        matches = set()
+        for line in legacy_blob.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("run_id") == run_id:
+                matches.add(_canonical(row))
+        if len(matches) == 1:
+            return ("json", next(iter(matches)))
+    return None
+
+
+def _restored_verbatim(
+    parent_rev: str,
+    head_rev: str,
+    run_id: str,
+    *,
+    run,
+    parent_layout: Tuple[set, set, bool],
+    head_layout: Tuple[set, set, bool],
+) -> bool:
+    """True iff ``run_id`` at ``head_rev`` matches its canonical content at ``parent_rev``
+    in the active storage layout (blocking ``ledger.d/`` -> ``ledger.jsonl`` smuggling).
+    """
+    p_shards, _p_legacy, p_has_legacy = parent_layout
+    h_shards, _h_legacy, h_has_legacy = head_layout
+    require_head_shard = bool(p_shards) or bool(h_shards)
+    p_fp = _row_fingerprint_at_rev(
+        parent_rev,
+        run_id,
+        run=run,
+        has_shard=run_id in p_shards,
+        has_legacy=p_has_legacy,
+        allow_legacy=run_id not in p_shards,
+    )
+    h_fp = _row_fingerprint_at_rev(
+        head_rev,
+        run_id,
+        run=run,
+        has_shard=run_id in h_shards,
+        has_legacy=h_has_legacy,
+        allow_legacy=not require_head_shard,
+    )
+    return p_fp is not None and h_fp is not None and p_fp == h_fp
+
+
+def lint_commit_completeness(
+    count: int = 25,
+    *,
+    head: str = "HEAD",
+    run=None,
+) -> Tuple[int, str]:
+    """Check the last ``count`` first-parent commits for dropped ledger ``run_id``s.
+
+    #8346 / #9046 / #19545: plain ``lint_ledger`` only inspects rows that are
+    PRESENT, so a deleted shard leaves a lint-clean directory. Previously
+    ``--lint-merge`` walked ``git rev-list --merges -n N HEAD``: under direct
+    cherry-pick landing (no new merge commits), that froze forever on
+    historical merges and was completely blind to single-parent shard deletions.
+
+    This walks the last ``count`` first-parent commits from ``head`` (covering
+    both single-parent direct landings and multi-parent merges) and verifies
+    every commit retained every ``run_id`` from every parent in the active
+    layout (enforcing the one-way #8346 ``ledger.jsonl -> ledger.d/`` migration
+    so shards cannot be smuggled back into ``ledger.jsonl``). If an earlier
+    commit in the window dropped a row that a subsequent commit restored
+    verbatim at ``head`` (canonical content match in the active layout), the
+    restore is disclosed rather than permanently bricking an append-only
+    mainline; a still-missing, smuggled, or altered row fails closed (exit 1).
+
+    Exit codes:
+      0 — checked >= 1 parented commit(s), no un-restored drops
+      1 — at least one commit dropped a run_id still missing, smuggled, or
+          altered at ``head``
+      2 — invalid count or unexpected git/object error (fail-closed)
+      3 — nothing to check (git unavailable, not in a git work tree, or zero
+          parented commits in the window)
+    """
+    import subprocess
+
+    if run is None:
+        run = lambda cmd: subprocess.run(  # noqa: E731
+            cmd, capture_output=True, text=True, errors="surrogateescape"
+        )
+
+    if count < 1:
+        return 2, f"lint-merge: invalid commit count {count} (must be >= 1)"
+
+    try:
+        wt = run(["git", "rev-parse", "--is-inside-work-tree"])
+    except FileNotFoundError:
+        return 3, "lint-merge: git not installed — nothing to check"
+    if wt.returncode == 0:
+        if wt.stdout.strip() != "true":
+            return 3, "lint-merge: not a git work tree — nothing to check"
+    else:
+        err = _safe_stderr(wt)
+        if "not a git repository" in err.lower():
+            return 3, "lint-merge: not a git work tree — nothing to check"
+        return 2, f"lint-merge: git rev-parse failed ({err or f'exit {wt.returncode}'})"
+
+    rev_list = run(
+        ["git", "rev-list", "--first-parent", "--parents", "-n", str(count), head]
+    )
+    if rev_list.returncode != 0:
+        err = _safe_stderr(rev_list) or f"exit {rev_list.returncode}"
+        return 2, f"lint-merge: git rev-list failed ({err})"
+
+    entries = [line.split() for line in rev_list.stdout.splitlines() if line.strip()]
+    if not entries:
+        return 3, f"lint-merge: no commits in the last {count} — nothing to check"
+
+    head_rev = entries[0][0]
+    layout_cache: Dict[str, Tuple[set, set, bool]] = {}
+
+    def layout_of(rev: str) -> Tuple[set, set, bool]:
+        if rev not in layout_cache:
+            layout_cache[rev] = _ledger_layout_at_rev(rev, run=run)
+        return layout_cache[rev]
+
+    try:
+        head_layout = layout_of(head_rev)
+        head_shards, head_legacy, _ = head_layout
+        checked = 0
+        merges = 0
+        total_ids = len(head_shards if head_shards else head_legacy)
+        restored_ids = set()
+        failures: List[str] = []
+
+        for parts in entries:
+            rev, parents = parts[0], parts[1:]
+            if not parents:
+                continue
+            is_merge = len(parents) >= 2
+            kind = "merge" if is_merge else "commit"
+            rev_shards, rev_legacy, _ = layout_of(rev)
+            parent_layouts = [layout_of(p_) for p_ in parents]
+
+            # Active-layout enforcement (#8346 one-way migration): once either
+            # a parent or this commit holds shards in ledger.d/, ledger.jsonl
+            # is ignored by --lint/--all/--coverage and cannot satisfy a
+            # parent's run_id.
+            commit_unresolved: List[str] = []
+            for idx, (p_rev, p_layout) in enumerate(zip(parents, parent_layouts)):
+                p_shards, p_legacy, _ = p_layout
+                p_ids = p_shards | p_legacy
+                effective_rev_ids = (
+                    rev_shards if (p_shards or rev_shards) else rev_legacy
+                )
+                probs = lint_merge_completeness_ids(effective_rev_ids, [p_ids])
+                if not probs:
+                    continue
+                missing = sorted(p_ids - effective_rev_ids)
+                if rev == head_rev:
+                    commit_unresolved.append(
+                        f"{kind} dropped {len(missing)} run_id(s) present in parent {idx}: "
+                        + ", ".join(missing)
+                        + " — the ledger is append-only and nothing prunes it, so a "
+                        "shrink is never legitimate"
+                    )
+                    continue
+                still_bad: List[str] = []
+                altered: List[str] = []
+                head_active = (
+                    head_shards if (p_shards or head_shards) else head_legacy
+                )
+                for rid in missing:
+                    if rid in head_active:
+                        if _restored_verbatim(
+                            p_rev,
+                            head_rev,
+                            rid,
+                            run=run,
+                            parent_layout=p_layout,
+                            head_layout=head_layout,
+                        ):
+                            restored_ids.add(rid)
+                            continue
+                        altered.append(rid)
+                    else:
+                        still_bad.append(rid)
+                if still_bad:
+                    commit_unresolved.append(
+                        f"{kind} dropped {len(still_bad)} run_id(s) present in parent {idx}: "
+                        + ", ".join(still_bad)
+                        + " — the ledger is append-only and nothing prunes it, so a "
+                        "shrink is never legitimate"
+                    )
+                if altered:
+                    commit_unresolved.append(
+                        f"{kind} dropped {len(altered)} run_id(s) present in parent {idx} "
+                        f"whose content at {head} no longer matches: "
+                        + ", ".join(altered)
+                    )
+            if commit_unresolved:
+                failures.append(f"lint-merge: at {kind} {rev[:12]}:")
+                failures.extend(f"  {pr}" for pr in commit_unresolved)
+            checked += 1
+            if is_merge:
+                merges += 1
+            active_count = len(rev_shards if rev_shards else rev_legacy)
+            total_ids = max(total_ids, active_count)
+    except LedgerError as exc:
+        return 2, f"lint-merge: {exc}"
+
+    if failures:
+        return 1, "\n".join(failures)
+
+    if checked == 0:
+        return (
+            3,
+            f"lint-merge: no commits with parents in the last {count} — nothing to check",
+        )
+
+    if restored_ids:
+        return (
+            0,
+            f"lint-merge: OK — {checked} commit(s) checked ({merges} merge(s)), "
+            f"{total_ids} run_id(s), none missing "
+            f"({len(restored_ids)} dropped earlier and restored verbatim at {head})",
+        )
+    return (
+        0,
+        f"lint-merge: OK — {checked} commit(s) checked ({merges} merge(s)), "
+        f"{total_ids} run_id(s), none dropped",
+    )
 
 
 def parse_ledger(text: str) -> List[Dict]:
@@ -1422,9 +1759,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--lint-merge",
         action="store_true",
         help=(
-            "verify the ledger retained every run_id from both parents across "
-            "the last --lint-merge-count merges (#8346, window widened #9046); "
-            "exit 3 when there is no merge to check"
+            "verify the ledger retained every run_id from all parents across "
+            "the last --lint-merge-count first-parent commits — both "
+            "single-parent direct landings and merges (#8346, #9046, #19545); "
+            "exit 3 when no parented commits can be checked"
         ),
     )
     p.add_argument(
@@ -1432,82 +1770,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=int,
         default=25,
         help=(
-            "how many recent merges --lint-merge inspects (default 25). #9046: "
-            "this was effectively 1 (HEAD only), so a shard-dropping merge was "
-            "invisible one commit later."
+            "how many recent first-parent commits --lint-merge inspects "
+            "(default 25; covers both single-parent and merge commits)."
         ),
     )
     args = p.parse_args(argv)
 
     import pathlib
 
-    ledger = args.ledger if args.ledger is not None else default_ledger_path()
-
     if args.lint_merge:
-        import subprocess
+        incompatible = [
+            flag
+            for flag, present in (
+                ("--ledger", args.ledger is not None),
+                ("--lint", args.lint),
+                ("--all", args.all),
+                ("--coverage", args.coverage),
+                ("--gate", args.gate is not None),
+                ("--env", args.env is not None),
+                ("--json", args.json),
+                ("--expected-red", args.expected_red is not None),
+            )
+            if present
+        ]
+        if incompatible:
+            p.error(
+                f"--lint-merge cannot be combined with {', '.join(incompatible)}"
+            )
+        if args.lint_merge_count < 1:
+            p.error("--lint-merge-count must be >= 1")
+        rc, msg = lint_commit_completeness(args.lint_merge_count)
+        print(msg, file=sys.stderr if rc == 2 else sys.stdout)
+        return rc
 
-        # #9046: this was HEAD-only. A merge that drops a shard was catchable
-        # ONLY by running the gate while HEAD was exactly that merge; one
-        # commit later it is permanently invisible, because plain lint_ledger
-        # cannot see a missing row -- a deleted shard leaves a lint-clean
-        # directory (see lint_merge_completeness's docstring).
-        #
-        # So the window is the defect, and widening it is the fix: check the
-        # last N merges rather than only the tip.
-        revs = subprocess.run(
-            ["git", "rev-list", "--merges", "-n", str(args.lint_merge_count), "HEAD"],
-            capture_output=True,
-            text=True,
-        ).stdout.split()
-        if not revs:
-            # #9046: this used to `return 0`, and the caller mapped rc 0 to a
-            # PASS line. The label said "nothing to check", which the author
-            # intended as the disclosure -- but a PASS line still increments
-            # the suite's `passed=` total, and the total is what anyone
-            # actually reads. A disclosure that does not survive aggregation
-            # is not a disclosure.
-            #
-            # Exit 3 is "we could not look", distinct from 0 "we looked and it
-            # is clean" and 1 "we looked and it is not". The caller maps it to
-            # SKIP, so the count stops claiming a check that did not happen.
-            print(
-                f"lint-merge: no merge commits in the last "
-                f"{args.lint_merge_count} — nothing to check"
-            )
-            return 3
-        checked = 0
-        total_ids = 0
-        for rev in revs:
-            parents = subprocess.run(
-                ["git", "rev-parse", f"{rev}^@"], capture_output=True, text=True
-            ).stdout.split()
-            if len(parents) < 2:
-                continue
-            # run_ids_at_rev, not a read of one path: it unions the legacy file
-            # and the shard directory at every rev, so a parent from before
-            # #8346 is not silently the empty set. See its docstring.
-            merged = run_ids_at_rev(rev)
-            probs = lint_merge_completeness_ids(
-                merged, [run_ids_at_rev(p_) for p_ in parents]
-            )
-            if probs:
-                print(f"lint-merge: at merge {rev[:12]}:")
-                for pr in probs:
-                    print(f"  {pr}")
-                return 1
-            checked += 1
-            total_ids = max(total_ids, len(merged))
-        if checked == 0:
-            print(
-                f"lint-merge: no merge commits in the last "
-                f"{args.lint_merge_count} — nothing to check"
-            )
-            return 3
-        print(
-            f"lint-merge: OK — {checked} merge(s) checked, "
-            f"{total_ids} run_id(s), none dropped"
-        )
-        return 0
+    ledger = args.ledger if args.ledger is not None else default_ledger_path()
 
     # A MISSING ledger and an EMPTY one are different answers and must not
     # collapse. Missing is a read error (exit 2, "we could not look"); empty is
@@ -1605,7 +1901,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if cov.get("ok") else 1
 
     if not args.gate:
-        p.error("--gate is required unless --lint, --all or --coverage is given")
+        p.error("--gate is required unless --lint, --lint-merge, --all or --coverage is given")
 
     try:
         rows = parse_ledger(text)
