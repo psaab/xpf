@@ -1420,64 +1420,20 @@ func (m *Manager) syncDesiredForwardingStateLocked() error {
 	if m.lastStatus.ForwardingArmed == desired {
 		return nil
 	}
-	// #6165: the ~1s desired-state reconcile must honor the SAME
-	// required-generation protocol gate that #6163/#5648 added to
-	// SetForwardingArmed. A compile- or scheduler-path disarm
-	// (disarmSnapshotProtocolFailureLocked, fired by
-	// ensureRequiredSnapshotProtocolLocked when the running helper's accepted
-	// snapshot protocol version is too old to honor a config that REQUIRES a
-	// newer one — policy schedulers, persistent source NAT) leaves the helper
-	// disarmed while desiredForwardingArmedLocked() still returns true (it only
-	// checks ForwardingSupported, never the snapshot protocol). Without this
-	// gate the next reconcile tick re-arms the protocol-stale image and
-	// forwards a config the helper cannot represent — the fail-OPEN #6163
-	// closed on the explicit operator-arm path, reachable here from the
-	// UpdatePolicyScheduleState scheduler-tick disarm (which, unlike an
-	// operator commit, does not revert the active config, so m.lastSnapshot
-	// keeps requiring the protocol). Scoped exactly like SetForwardingArmed:
-	// only the ARM direction is gated; a disarm (desired==false — shutdown,
-	// demotion, disarmSnapshotProtocolFailureLocked) must NEVER be blocked, and
-	// it re-polls the helper first so a helper that has since upgraded still
-	// arms normally. Fail closed: leave the helper disarmed and surface the
-	// error to the poll caller (logged), rather than re-arm a stale image.
+	// #6165/#6722/#7465/#19493: the ~1s desired-state reconcile shares the
+	// exact arm-direction safety gate with SetForwardingArmed via
+	// ensureForwardingArmAllowedLocked:
+	//   - Clustered HA-inventory gate (#7465/#19493): refuse to ARM a
+	//     chassis-cluster helper before its first acknowledged update_ha_state
+	//     (an empty ha_state is read by Rust forwarding/ha.rs as standalone).
+	//   - Required snapshot protocol gate (#6165/#6722): refuse to re-arm a
+	//     helper whose accepted snapshot protocol version cannot represent
+	//     m.lastSnapshot (including the unconditional v5+ egress-zone check).
 	//
-	// #6722 WIDENED WHAT THIS REFUSES. Three of the four gates in the chain are
-	// no-ops unless the config uses their feature; the fourth
-	// (ensureEgressZoneProtocolLocked) takes no config and fires for ANY
-	// last-applied config, because every snapshot carries EgressZone. This tick
-	// therefore now refuses to arm a version-mismatched helper on every config,
-	// not only a protocol-requiring one — the right answer, since such a helper
-	// cannot decode a v5 snapshot at all, and the reason the refusal must live
-	// HERE and not only at the operator-arm path: this runs unattended about
-	// once a second, so an ungated tick re-arms the stale image with nobody
-	// asking. What still scopes it is the OBSERVED helper version, which is
-	// unknown before the first handshake and returns nil then (#1960 no-brick).
-	// Bound by TestEgressZoneProtocolGatesBothArmPaths_6722/ha-reconcile-tick,
-	// which drives an EMPTY config.Config{} so no sibling gate can be the one
-	// answering.
-	if desired && m.lastSnapshot != nil && m.lastSnapshot.Config != nil {
-		if err := m.ensureRequiredSnapshotProtocolLocked(m.lastSnapshot); err != nil {
-			return err
-		}
-	}
-	// #7465: refuse to ARM a clustered helper that has never been sent an HA
-	// inventory. The helper's per-packet gate reads an empty ha_state as "this
-	// box is not clustered" and lets LocalDelivery through
-	// (forwarding/ha.rs enforce_ha_resolution_snapshot), so arming before the
-	// first update_ha_state opens a fail-OPEN window on host-destined traffic.
+	// Scoped strictly to desired==true: a disarm (desired==false — shutdown,
+	// demotion, unsupported config) must NEVER be blocked, and the delta check
+	// above has already established desired != current.
 	//
-	// This is reachable because an ORDINARY apply failure does not disarm or
-	// stop the helper — daemon_apply_dataplane.go records a deferred commit
-	// error and continues (#5679), and compileErrorMustAbortApply is true only
-	// for the required-protocol gate. So an apply that fails in the window
-	// between the snapshot publish and syncHAStateLocked (a transient control
-	// socket error in applyHelperStatusLocked, refreshHAStateFromMapsLocked or
-	// syncHAStateLocked) leaves a live helper holding a snapshot and no
-	// inventory — and the 1 Hz poll then arms it.
-	//
-	// Scoped exactly like the #6165 gate above: ARM direction only. A disarm
-	// must NEVER be blocked, and the delta check above has already established
-	// that desired != current, so reaching here with desired==true is an arm.
 	// #9629 scope: when a Go-side demotion or config-removal intent is
 	// recorded, haWatchdogGroupsLocked overlays Active=false and Rust's
 	// mismatch branch refuses to mint an expired stored-active lease. The
@@ -1487,17 +1443,10 @@ func (m *Manager) syncDesiredForwardingStateLocked() error {
 	// demotion can never arrive as matching-active. For a recorded
 	// mismatch, a continuously renewed stale owner can last only until
 	// authoritative demotion or bounded recovery.
-	//
-	// Fail closed and LOUD: a clustered helper that is never told its inventory
-	// simply does not forward, and the error surfaces on the poll caller's log
-	// and the apply path. That is a bounded, visible availability loss, versus a
-	// silent fail-open on the packet path.
-	if desired && m.clusterHA && !m.helperHAStatePublished {
-		return fmt.Errorf(
-			"refusing to arm forwarding: chassis-cluster helper has no HA inventory yet " +
-				"(no successful update_ha_state); arming now would let the helper read an " +
-				"empty ha_state as standalone and deliver host-destined traffic it should " +
-				"gate on redundancy-group ownership")
+	if desired {
+		if err := m.ensureForwardingArmAllowedLocked(); err != nil {
+			return err
+		}
 	}
 	if m.clusterHA {
 		slog.Info(

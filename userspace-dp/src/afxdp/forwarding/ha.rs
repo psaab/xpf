@@ -260,11 +260,13 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
     //   daemon records a deferred commit error and continues), so the poll then
     //   arms a helper that has never been told its inventory.
     //
-    // That window is closed on the GO side, in syncDesiredForwardingStateLocked,
-    // which refuses to arm a clustered helper with no successful
-    // update_ha_state. It is closed there rather than here because the defect is
-    // the arm/publish ordering, not the representation: making the empty map
-    // tri-state would refine a signal the arm path never reads.
+    // That window is closed on the GO side across both arm emitters —
+    // syncDesiredForwardingStateLocked and SetForwardingArmed — via the shared
+    // ensureForwardingArmAllowedLocked gate (#7465, #19493), which refuses to
+    // arm a clustered helper with no successful update_ha_state. It is closed
+    // there rather than here because the defect is the arm/publish ordering,
+    // not the representation: making the empty map tri-state would refine a
+    // signal the arm path never reads.
     if resolution.disposition == ForwardingDisposition::LocalDelivery && ha_state.is_empty() {
         return resolution;
     }

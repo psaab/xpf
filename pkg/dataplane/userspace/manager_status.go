@@ -251,6 +251,48 @@ var errLinkCycleInFlight = errors.New(
 	"userspace: a RETH MAC link cycle is in flight (workers are joined and the " +
 		"NIC is cycling); retry once the cycle completes")
 
+// errArmRequiresHAInventory refuses to arm a chassis-cluster helper that has
+// never acknowledged an update_ha_state inventory (#7465, #19493).
+var errArmRequiresHAInventory = errors.New(
+	"refusing to arm forwarding: chassis-cluster helper has no HA inventory yet " +
+		"(no successful update_ha_state); arming now would let the helper read an " +
+		"empty ha_state as standalone and deliver host-destined traffic it should " +
+		"gate on redundancy-group ownership",
+)
+
+// ensureForwardingArmAllowedLocked enforces every arm-direction safety gate
+// shared across all set_forwarding_state{Armed: true} emitters — both the
+// operator verb (SetForwardingArmed) and the unattended 1 Hz / apply reconcile
+// (syncDesiredForwardingStateLocked) (#5648, #6165, #6722, #7465, #19493).
+//
+// Disarms (armed == false) MUST NOT call this helper: blocking a disarm would
+// strand a helper forwarding on a config or HA state it cannot safely honor.
+//
+// Gate order:
+//  1. Clustered HA-inventory publication (#7465/#19493): pure in-memory check
+//     under m.mu before any wire RPC. Refuses arming when m.clusterHA &&
+//     !m.helperHAStatePublished because the Rust per-packet gate reads an empty
+//     ha_state as standalone (forwarding/ha.rs enforce_ha_resolution_snapshot)
+//     and no status poll can ever satisfy this gate — only an acknowledged
+//     update_ha_state via syncHAStateLocked can.
+//  2. Required snapshot protocol (#5648/#6165/#6722): when a last-applied
+//     snapshot is retained, refuses arming a helper whose accepted snapshot
+//     protocol version cannot represent the snapshot (re-polling the helper
+//     first so a helper that upgraded since the last tick still arms).
+//
+// Caller holds m.mu.
+func (m *Manager) ensureForwardingArmAllowedLocked() error {
+	if m.clusterHA && !m.helperHAStatePublished {
+		return errArmRequiresHAInventory
+	}
+	if m.lastSnapshot != nil && m.lastSnapshot.Config != nil {
+		if err := m.ensureRequiredSnapshotProtocolLocked(m.lastSnapshot); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Manager) SetForwardingArmed(armed bool) (ProcessStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -270,43 +312,12 @@ func (m *Manager) SetForwardingArmed(armed bool) (ProcessStatus, error) {
 			strings.Join(m.lastStatus.Capabilities.UnsupportedReasons, "; "),
 		)
 	}
-	// #5648 (M43b): fail closed on a required-generation protocol mismatch.
-	// The compile/publish paths (Compile, syncSnapshotLocked,
-	// UpdatePolicyScheduleState) disarm the helper when its accepted config
-	// snapshot protocol version is too old to honor a config that REQUIRES a
-	// newer one (policy schedulers, persistent source NAT) —
-	// ensureRequiredSnapshotProtocolLocked / disarmSnapshotProtocolFailureLocked.
-	// An explicit arm request (operator `request`/gRPC, cli_request_chassis.go /
-	// server_diag_system_action.go) must honor the SAME gate: arming here
-	// without re-checking it would re-arm the STALE accepted image and forward
-	// on a config the helper cannot represent — the fail-OPEN this closes.
-	//
-	// The gate is scoped, not a blanket refuse — but READ THE SCOPE CAREFULLY,
-	// because #6722 widened it. ensureRequiredSnapshotProtocolLocked is a chain
-	// of four. The first three (schedulers, persistent source NAT, scoped global
-	// zone sets) are no-ops unless the last-applied config USES the feature they
-	// name. The fourth, ensureEgressZoneProtocolLocked, takes no config at all:
-	// every snapshot carries EgressZone, so it fires for ANY last-applied
-	// config, an empty one included. What still scopes it is the OBSERVED helper
-	// version — it returns nil when no handshake has yet reported one, which is
-	// what keeps a down or still-starting helper from bricking commits (#1960).
-	//
-	// So since #6722 this call refuses an arm against a version-mismatched
-	// helper regardless of what the config contains. That is deliberate: a
-	// helper on the other side of the v5 contract cannot decode the snapshot at
-	// all, so arming it forwards on whatever stale image it holds. It does not
-	// endanger a rolling HA upgrade — each node talks only to its own helper,
-	// and both halves move together (`make cluster-deploy` / `make
-	// test-deploy`). Measured at both sites by
-	// TestEgressZoneProtocolGatesBothArmPaths_6722, which drives an EMPTY
-	// config.Config{} precisely so no sibling gate can be what answers.
-	//
-	// The chain re-polls the helper first, so one that has since upgraded
-	// (accepted a current image) still arms normally. Only armed==true is gated
-	// — the disarm paths (shutdown, disarmSnapshotProtocolFailureLocked) must
-	// never be blocked, and this mirrors the ForwardingSupported guard above.
-	if armed && m.lastSnapshot != nil && m.lastSnapshot.Config != nil {
-		if err := m.ensureRequiredSnapshotProtocolLocked(m.lastSnapshot); err != nil {
+	// #5648/#6722/#7465/#19493: fail closed on both the clustered HA-inventory
+	// gate and the required-generation snapshot protocol gate through the same
+	// shared helper syncDesiredForwardingStateLocked uses. Only armed==true is
+	// gated — disarms must never be blocked.
+	if armed {
+		if err := m.ensureForwardingArmAllowedLocked(); err != nil {
 			return m.lastStatus, err
 		}
 	}
