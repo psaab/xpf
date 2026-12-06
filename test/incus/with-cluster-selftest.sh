@@ -428,4 +428,55 @@ rc=$(wc_cell s udp PATH="$T/s/bin:$PATH" -- touch "$T/s/ran")
 	fail "(s) test mode with a compiled incus: rc=$rc: $(tr '\n' '|' <"$T/s.out")"
 ok "#19165: only the three canonical lock tuples map to a cluster; non-canonical and symlink tuples are refused before an incus action, and test mode needs a mock incus"
 
+# ── (t) #19559: SIGTERM and SIGINT to with-cluster.sh are forwarded to the
+#        cell child with the #1875 flock held until child cleanup exits, and
+#        piped stdin is preserved across the async child launch.
+"$WC" "case-t sigterm" -- bash -c '
+	trap "echo trapping >\"'"$T"'/t.trapping\"; sleep 1.2; echo cleaned >\"'"$T"'/t.cleaned\"; exit 143" TERM
+	echo started >"'"$T"'/t.start"
+	while :; do sleep 0.1; done
+' &
+T_PID=$!
+waitfor 5 "cell T started" test -f "$T/t.start"
+kill -TERM "$T_PID"
+waitfor 5 "cell T entered TERM cleanup trap" test -f "$T/t.trapping"
+if flock -n "$XPF_CLUSTER_LOCK" true 2>/dev/null; then
+	fail "(t) lock was released prematurely while cell child was still in its SIGTERM cleanup trap (#19559)"
+fi
+set +e
+wait "$T_PID"
+T_RC=$?
+set -e
+[[ $T_RC -eq 143 ]] || fail "(t) SIGTERM cell expected exit 143, got $T_RC"
+[[ -f "$T/t.cleaned" ]] || fail "(t) child SIGTERM cleanup trap did not finish before wrapper exited"
+[[ ! -f "$XPF_CLUSTER_OWNER" ]] || fail "(t) owner file leaked after SIGTERM"
+"$WC" "case-t reclaim-term" -- true || fail "(t) lock not reclaimable after SIGTERM cleanup"
+
+# Launch with SIGINT unignored (mirroring foreground invocation; `&` in a
+# non-interactive shell otherwise starts with SIG_IGN for INT).
+env --default-signal=INT "$WC" "case-t sigint" -- bash -c '
+	trap "echo trapping >\"'"$T"'/t-int.trapping\"; sleep 1.2; echo cleaned >\"'"$T"'/t-int.cleaned\"; exit 130" INT
+	echo started >"'"$T"'/t-int.start"
+	while :; do sleep 0.1; done
+' &
+T_INT_PID=$!
+waitfor 5 "cell T-INT started" test -f "$T/t-int.start"
+kill -INT "$T_INT_PID"
+waitfor 5 "cell T-INT entered INT cleanup trap" test -f "$T/t-int.trapping"
+if flock -n "$XPF_CLUSTER_LOCK" true 2>/dev/null; then
+	fail "(t) lock was released prematurely while cell child was still in its SIGINT cleanup trap (#19559)"
+fi
+set +e
+wait "$T_INT_PID"
+T_INT_RC=$?
+set -e
+[[ $T_INT_RC -eq 130 ]] || fail "(t) SIGINT cell expected exit 130, got $T_INT_RC"
+[[ -f "$T/t-int.cleaned" ]] || fail "(t) child SIGINT cleanup trap did not finish before wrapper exited"
+[[ ! -f "$XPF_CLUSTER_OWNER" ]] || fail "(t) owner file leaked after SIGINT"
+"$WC" "case-t reclaim-int" -- true || fail "(t) lock not reclaimable after SIGINT cleanup"
+
+T_STDIN="$(printf 'hello\n' | "$WC" "case-t stdin" -- cat)"
+[[ "$T_STDIN" == "hello" ]] || fail "(t) piped stdin was not preserved across with-cluster.sh (got: ${T_STDIN})"
+ok "#19559: SIGTERM (143) & SIGINT (130) forward to child while holding lock until cleanup finishes, and piped stdin is preserved"
+
 echo "ALL ${PASS} CASES PASS"

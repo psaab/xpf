@@ -59,6 +59,19 @@ AMBIENT_ENV_KEYS = (
     "V4_TARGET",
     "V6_TARGET",
     "BPFRX_CLUSTER_ENV",
+    "XPF_CLUSTER_LOCK",
+    "XPF_CLUSTER_OWNER",
+    "XPF_CLUSTER_EPOCH",
+    "XPF_CLUSTER_LOCK_HELD",
+    "XPF_CLUSTER_LOCK_TIMEOUT",
+    "XPF_CLUSTER_CELL_LOCK_CHECKED",
+    "XPF_CLUSTER_BUILD_BASELINE",
+    "XPF_CLUSTER_BUILD_BIN",
+    "XPF_CLUSTER_BUILD_PROBE",
+    "XPF_CLUSTER_WRAPPER_TARGETS",
+    "XPF_CLUSTER_APT_QUIET",
+    "XPF_WITH_CLUSTER_TEST_MODE",
+    "XPF_WITH_CLUSTER_TEST_ROOT",
 )
 
 # Realistic FormatCoSInterfaceSummary output matching
@@ -134,6 +147,7 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
         cos_output: str = GOLDEN_COS_ACTIVE,
         cos_rc: int = 0,
         use_tmp_cwd: bool = False,
+        expect_no_lock: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str], list[str], dict[str, str]]:
         """Run userspace-perf-compare.sh with hermetic mock incus/getent/sleep."""
         v4_obj = (
@@ -196,6 +210,22 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
                     #!/usr/bin/env bash
                     set -euo pipefail
                     printf '%s\\n' "$*" >> "{log_file}"
+                    if [[ "${{1:-}}" == "list" ]]; then
+                        if [[ "${{2:-}}" == *: ]]; then name="${{3:-}}"; else name="${{2#*:}}"; fi
+                        printf '[{{"name":"%s","type":"virtual-machine"}}]\\n' "$name"
+                        exit 0
+                    fi
+                    if [[ "$*" == *"/proc/sys/kernel/random/boot_id"* ]]; then
+                        printf '00000000-0000-0000-0000-000000000001\\n'
+                        exit 0
+                    fi
+                    if [[ "$*" == *"sha256sum /usr/local/sbin/xpfd"* ]]; then
+                        printf '1111111111111111111111111111111111111111111111111111111111111111  /usr/local/sbin/xpfd\\n'
+                        exit 0
+                    fi
+                    if [[ "${{1:-}}" == "file" ]]; then
+                        exit 0
+                    fi
                     # Expect: exec <target> -- <shell> -lc <cmd>
                     target="${{2:-}}"
                     cmd="${{6:-}}"
@@ -235,6 +265,12 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
                 env.pop(key, None)
             env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
             env["OUTPUT_DIR"] = str(out_dir)
+            # #1875/#19559: hermetic private lock tuple so tests exercise the
+            # real cluster-cell/with-cluster lock without touching the shared lock.
+            env["XPF_CLUSTER_LOCK"] = str(tmp_path / "cluster.lock")
+            env["XPF_CLUSTER_OWNER"] = str(tmp_path / "cluster.owner")
+            env["XPF_CLUSTER_EPOCH"] = str(tmp_path / "cluster.epoch")
+            env["XPF_WITH_CLUSTER_TEST_MODE"] = "1"
             if extra_env:
                 env.update(extra_env)
 
@@ -253,6 +289,15 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
                 if log_file.exists()
                 else []
             )
+            if expect_no_lock:
+                self.assertFalse(
+                    (tmp_path / "cluster.epoch").exists(),
+                    "preflight refusal must exit before acquiring cluster lock",
+                )
+                self.assertFalse(
+                    (tmp_path / "cluster.lock").exists(),
+                    "preflight refusal must exit before creating cluster lock",
+                )
             artifacts: dict[str, str] = {}
             if out_dir.exists():
                 for p in out_dir.iterdir():
@@ -418,7 +463,9 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
         )
         for args, env_over, expected_class in cases:
             with self.subTest(args=args, env=env_over):
-                res, calls, _ = self._run_compare(*args, extra_env=env_over)
+                res, calls, _ = self._run_compare(
+                    *args, extra_env=env_over, expect_no_lock=True
+                )
                 self.assertEqual(res.returncode, 2, f"expected exit 2, got {res.returncode}")
                 self.assertEqual(
                     calls,
@@ -432,7 +479,9 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
     def test_env_file_shaped_port_is_guarded_and_cli_port_overrides_env_file(self) -> None:
         # ENV_FILE setting IPERF_PORT=05201 must be normalized and refused when
         # no CLI --port override is given.
-        res, calls, _ = self._run_compare(env_file_extra="IPERF_PORT=05201\n")
+        res, calls, _ = self._run_compare(
+            env_file_extra="IPERF_PORT=05201\n", expect_no_lock=True
+        )
         self.assertEqual(res.returncode, 2, f"expected exit 2, got {res.returncode}")
         self.assertEqual(calls, [])
         self.assertIn("iperf-100m", res.stderr)
@@ -600,6 +649,22 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
                     #!/usr/bin/env bash
                     set -euo pipefail
                     printf '%s\\n' "$*" >> "{log_file}"
+                    if [[ "${{1:-}}" == "list" ]]; then
+                        if [[ "${{2:-}}" == *: ]]; then name="${{3:-}}"; else name="${{2#*:}}"; fi
+                        printf '[{{"name":"%s","type":"virtual-machine"}}]\\n' "$name"
+                        exit 0
+                    fi
+                    if [[ "$*" == *"/proc/sys/kernel/random/boot_id"* ]]; then
+                        printf '00000000-0000-0000-0000-000000000001\\n'
+                        exit 0
+                    fi
+                    if [[ "$*" == *"sha256sum /usr/local/sbin/xpfd"* ]]; then
+                        printf '1111111111111111111111111111111111111111111111111111111111111111  /usr/local/sbin/xpfd\\n'
+                        exit 0
+                    fi
+                    if [[ "${{1:-}}" == "file" ]]; then
+                        exit 0
+                    fi
                     target="${{2:-}}"
                     cmd="${{6:-}}"
                     case "$cmd" in
@@ -631,11 +696,21 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
                 ),
             )
 
+            lock_path = tmp_path / "cluster.lock"
+            owner_path = tmp_path / "cluster.owner"
             env = os.environ.copy()
             for key in AMBIENT_ENV_KEYS:
                 env.pop(key, None)
             env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
             env["OUTPUT_DIR"] = str(out_dir)
+            # Standalone execution (no XPF_CLUSTER_LOCK_HELD): userspace-perf-compare.sh
+            # re-execs through with-cluster.sh, which forwards SIGTERM to the child,
+            # waits for cleanup_perf while holding the lock, cleans owner metadata,
+            # and exits 143 (#19542/#19559).
+            env["XPF_CLUSTER_LOCK"] = str(lock_path)
+            env["XPF_CLUSTER_OWNER"] = str(owner_path)
+            env["XPF_CLUSTER_EPOCH"] = str(tmp_path / "cluster.epoch")
+            env["XPF_WITH_CLUSTER_TEST_MODE"] = "1"
 
             proc = subprocess.Popen(
                 ["bash", str(SCRIPT), "--env", str(env_file), "--duration", "4"],
@@ -676,6 +751,10 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
                 any("iperf3 -J -6 " in c for c in calls),
                 f"SIGTERM during IPv4 must not continue into IPv6: {calls}",
             )
+            self.assertFalse(
+                owner_path.exists(),
+                "with-cluster.sh must clean cluster.owner after standalone SIGTERM",
+            )
             if perf_pid_file.exists():
                 perf_pid = int(perf_pid_file.read_text(encoding="utf-8").strip())
                 # Give kernel a brief moment to reap the killed child.
@@ -705,7 +784,9 @@ class UserspacePerfCompare19542Tests(unittest.TestCase):
         ]
         for args, env_over in invalid_cases:
             with self.subTest(args=args, env=env_over):
-                res, calls, _ = self._run_compare(*args, extra_env=env_over)
+                res, calls, _ = self._run_compare(
+                    *args, extra_env=env_over, expect_no_lock=True
+                )
                 self.assertEqual(res.returncode, 2, f"expected exit 2, got {res.returncode}")
                 self.assertEqual(calls, [])
 

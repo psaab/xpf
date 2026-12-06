@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ORIG_ARGS=("$@")
+# shellcheck source=test/incus/ha-assurance-lib.sh
 source "${PROJECT_ROOT}/test/incus/ha-assurance-lib.sh"
 IPERF_METRICS="${PROJECT_ROOT}/scripts/iperf-json-metrics.py"
 ENV_FILE="${BPFRX_CLUSTER_ENV:-${PROJECT_ROOT}/test/incus/loss-userspace-cluster.env}"
@@ -108,6 +110,10 @@ if (( AGED_FAILOVER == 1 )); then
 	IPERF_PORT=5211
 fi
 
+if [[ -z "${ENV_FILE}" || ! -f "${ENV_FILE}" ]]; then
+	echo "error: missing or empty cluster env file: ${ENV_FILE}" >&2
+	exit 2
+fi
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 IPERF_TARGET="${IPERF_TARGET:-${IPERF_TARGET4:-172.16.80.202}}"
@@ -239,20 +245,6 @@ userspace_teardown_cli() {
 	timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" sg incus-admin -c "$q" </dev/null
 }
 
-ensure_rg_owner() {
-	local rg="$1"
-	local target_node="$2"
-	local current=""
-	current="$(rg_primary_node_name "$rg" || true)"
-	if [[ "$current" == "$(node_name "$target_node")" ]]; then
-		return 0
-	fi
-	info "pinning RG${rg} to $(node_name "$target_node")"
-	MOVED_RGS="${MOVED_RGS:+$MOVED_RGS }${rg}"
-	run_vm "$FW0" "cli -c \"request chassis cluster failover redundancy-group ${rg} node ${target_node}\" >/tmp/userspace-rg${rg}-pin.out"
-	wait_for_rg_owner "$rg" "$target_node" 45 || die "RG${rg} did not move to $(node_name "$target_node")"
-}
-
 enabled_userspace_rg_vm() {
 	local vm="$1"
 	local rg="$2"
@@ -297,34 +289,6 @@ wait_for_userspace_rg_owner() {
 		tries=$((tries - 1))
 	done
 	return 1
-}
-
-arm_userspace_runtime() {
-	local owner_vm
-	local settle_status
-	owner_vm="$(vm_for_node "$SOURCE_NODE")"
-	info "waiting for userspace forwarding on RG${RG}"
-	if ACTIVE_FW="$(wait_for_userspace_rg_owner "$RG")"; then
-		info "active RG${RG} userspace firewall: ${ACTIVE_FW}"
-		return 0
-	else
-		settle_status=$?
-		if (( settle_status == 2 )); then
-			die "userspace forwarding for RG${RG} is split-brain; refusing to arm"
-		fi
-	fi
-	info "forcing userspace arm on ${owner_vm}"
-	run_vm "$owner_vm" 'cli -c "request chassis cluster data-plane userspace forwarding arm" >/tmp/userspace-arm.out'
-	if ACTIVE_FW="$(wait_for_userspace_rg_owner "$RG")"; then
-		info "active RG${RG} userspace firewall: ${ACTIVE_FW}"
-		return 0
-	else
-		settle_status=$?
-		if (( settle_status == 2 )); then
-			die "userspace forwarding for RG${RG} is split-brain after arm request"
-		fi
-	fi
-	die "userspace forwarding did not become active for RG${RG}"
 }
 
 capture_vm_state() {
@@ -1234,22 +1198,6 @@ validate_external_connectivity() {
 	return "$ok"
 }
 
-start_iperf() {
-	local attempt
-	for attempt in 1 2 3; do
-		run_host "systemctl stop ${REMOTE_IPERF_UNIT} >/dev/null 2>&1 || true; systemctl reset-failed ${REMOTE_IPERF_UNIT} >/dev/null 2>&1 || true; pkill -9 iperf3 2>/dev/null || true; rm -f ${REMOTE_IPERF_LOG}"
-		run_host "systemd-run --quiet --unit ${REMOTE_IPERF_UNIT%.service} /bin/sh -c $(printf %q "exec iperf3 --json-stream --forceflush --connect-timeout 5000 -t ${IPERF_DURATION} -c ${IPERF_TARGET} -p ${IPERF_PORT} -P ${IPERF_STREAMS} > ${REMOTE_IPERF_LOG} 2>/dev/null")"
-		sleep 8
-		if ! run_host "pgrep -x iperf3 >/dev/null"; then
-			info "iperf3 exited on attempt ${attempt}, retrying"
-			sleep $((attempt * 5))
-			continue
-		fi
-		return 0
-	done
-	return 1
-}
-
 aged_assert_all_node0_posture() {
 	local status rg owner failures=0
 	if [[ "$SOURCE_NODE" != "0" || "$TARGET_NODE" != "1" ]]; then
@@ -1512,47 +1460,55 @@ legacy_metrics_gate() {
 
 count_zero_intervals() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	METRIC_RESULT="$zero_intervals_total"
 	printf '%s\n' "$METRIC_RESULT"
 }
 
 count_stream_zero_intervals() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	METRIC_RESULT="$stream_zero_intervals_total"
 	printf '%s\n' "$METRIC_RESULT"
 }
 
 count_zero_streams() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	METRIC_RESULT="$zero_streams_total"
 	printf '%s\n' "$METRIC_RESULT"
 }
 
 extract_sender_throughput() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	printf -v METRIC_RESULT '%.3f' "$avg_gbps"
 	printf '%s\n' "$METRIC_RESULT"
 }
 
 extract_retransmits() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	METRIC_RESULT="$retransmits"
 	printf '%s\n' "$METRIC_RESULT"
 }
 
 iperf_collapse_detected() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	[[ "$collapse_detected" == "true" ]]
 }
 
 iperf_collapse_reason() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	METRIC_RESULT="$collapse_reason"
 	printf '%s\n' "$METRIC_RESULT"
 }
 
 iperf_completed_local() {
 	if ! legacy_metrics_gate; then return 2; fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	[[ "$completed" == "true" ]]
 }
 
@@ -1561,6 +1517,7 @@ iperf_effectively_completed_local() {
 	if [[ "$completed" == "true" ]]; then
 		return 0
 	fi
+	# shellcheck disable=SC2154 # populated via eval in legacy_metrics_gate
 	awk "BEGIN{exit !(${observed_end_sec} >= (${IPERF_DURATION} - ${IPERF_COMPLETION_GRACE_SEC}))}"
 }
 
@@ -1677,69 +1634,6 @@ validate_pre_failover_health() {
 	validate_recent_preflight_metrics "$PRE_FAILOVER_OBSERVE"
 }
 
-run_failover_phase() {
-	local cycle="$1"
-	local from_node="$2"
-	local to_node="$3"
-	local phase="$4"
-	local final_phase="$5"
-	local from_vm to_vm to_name
-	from_vm="$(vm_for_node "$from_node")"
-	to_vm="$(vm_for_node "$to_node")"
-	to_name="$(node_name "$to_node")"
-	local from_name
-	from_name="$(node_name "$from_node")"
-
-	info "cycle ${cycle}: ${phase} RG${RG} to ${to_name}"
-	capture_cycle_state "$cycle" "${phase}-pre"
-	run_vm "$from_vm" "cli -c \"request chassis cluster failover redundancy-group ${RG} node ${to_node}\" >/tmp/userspace-rg${RG}-${phase}-cycle${cycle}.out"
-	wait_for_rg_owner "$RG" "$to_node" "$FAILOVER_WAIT" || die "RG${RG} did not move to ${to_name} during cycle ${cycle} ${phase}"
-	if (( AGED_FAILOVER == 1 && cycle == 1 )); then
-		aged_note_transition_landed || true
-	fi
-	pass "cycle ${cycle} ${phase}: RG${RG} moved to ${to_name}"
-	ACTIVE_FW="$(wait_for_userspace_rg_owner "$RG" "$to_vm")" ||
-		die "userspace forwarding did not settle on ${to_name}" \
-			"during cycle ${cycle} ${phase}"
-	pass "cycle ${cycle} ${phase}: userspace forwarding active on ${ACTIVE_FW}"
-	capture_cycle_state "$cycle" "$phase"
-	validate_target_connectivity "cycle ${cycle} ${phase}"
-	validate_external_connectivity "cycle${cycle}-${phase}"
-	local transition_seconds remaining_interval
-	transition_seconds="$TRANSITION_SAMPLE_SECONDS"
-	if (( transition_seconds > CYCLE_INTERVAL )); then
-		transition_seconds="$CYCLE_INTERVAL"
-	fi
-	if (( transition_seconds > 0 )); then
-		capture_transition_window "$cycle" "$phase" "$transition_seconds"
-		validate_transition_window "$cycle" "$phase" "$from_vm" "$from_name" "$to_vm" "$to_name" "$transition_seconds"
-	fi
-	remaining_interval=$(( CYCLE_INTERVAL - transition_seconds ))
-	if (( remaining_interval > 0 )); then
-		if ! cycle_sleep "$remaining_interval" "$final_phase"; then
-			fail "cycle ${cycle} ${phase}: iperf3 exited before ${CYCLE_INTERVAL}s interval elapsed"
-		fi
-	fi
-	capture_cycle_state "$cycle" "${phase}-post"
-	validate_cycle_health "$cycle" "$phase" "$to_vm" "$to_name" "$final_phase"
-	validate_phase_fabric_path "$cycle" "$phase" "$from_vm" "$from_name" "$to_vm" "$to_name"
-	validate_target_connectivity "cycle ${cycle} ${phase} post"
-	validate_external_connectivity "cycle${cycle}-${phase}-post"
-}
-
-restore_cluster() {
-	if [[ "${RESTORE_SOURCE_NODE}" != "1" ]]; then
-		return 0
-	fi
-	info "restoring RG${RG} to $(node_name "$SOURCE_NODE")"
-	for vm in "$FW0" "$FW1"; do
-		run_vm "$vm" "cli -c \"request chassis cluster failover reset redundancy-group ${RG}\" >/tmp/userspace-rg${RG}-reset.out" >/dev/null 2>&1 || true
-	done
-	sleep 1
-	run_vm "$FW0" "cli -c \"request chassis cluster failover redundancy-group ${RG} node ${SOURCE_NODE}\" >/tmp/userspace-rg${RG}-restore.out" >/dev/null 2>&1 || true
-	wait_for_rg_owner "$RG" "$SOURCE_NODE" 45 || true
-}
-
 validate_whole_run_metrics() {
 	local zero_intervals stream_zero_intervals zero_streams throughput retransmits retrans_per_gb
 	local collapse_status collapse_reason completion_status effective_status
@@ -1836,6 +1730,149 @@ validate_whole_run_metrics() {
 	fi
 }
 
+if [[ "${HA_ASSURANCE_SOURCE_ONLY:-0}" == "1" && "${BASH_SOURCE[0]}" != "$0" ]]; then
+	return 0
+fi
+
+min_duration="$(required_iperf_duration "$TOTAL_CYCLES" "$CYCLE_INTERVAL")"
+if (( IPERF_DURATION < min_duration )); then
+	die "iperf duration ${IPERF_DURATION}s too short for ${TOTAL_CYCLES} cycle(s); need at least ${min_duration}s"
+fi
+
+# #1875/#19559: hold ONE shared-cluster lock cell across optional --deploy,
+# RG failover pinning, forwarding arm, iperf3 + failover cycles, restore, and
+# manual-hold teardown. Placed after the HA_ASSURANCE_SOURCE_ONLY return so
+# hermetic unit tests sourcing pure analysis helpers stay lock-free, while
+# every direct execution (even with HA_ASSURANCE_SOURCE_ONLY=1) takes the lock.
+export BPFRX_CLUSTER_ENV="${ENV_FILE}"
+_CELL_DIR="${PROJECT_ROOT}/test/incus"
+# shellcheck source=test/incus/cluster-cell.sh
+source "${_CELL_DIR}/cluster-cell.sh"
+# shellcheck source=test/incus/cluster-build-identity.sh
+source "${_CELL_DIR}/cluster-build-identity.sh"
+xpf_enter_destructive_cluster_cell "userspace-ha-failover-validation ${ORIG_ARGS[*]:-}" "${SCRIPT_DIR}/userspace-ha-failover-validation.sh" "${ORIG_ARGS[@]}"
+
+ensure_rg_owner() {
+	local rg="$1"
+	local target_node="$2"
+	local current=""
+	current="$(rg_primary_node_name "$rg" || true)"
+	if [[ "$current" == "$(node_name "$target_node")" ]]; then
+		return 0
+	fi
+	info "pinning RG${rg} to $(node_name "$target_node")"
+	MOVED_RGS="${MOVED_RGS:+$MOVED_RGS }${rg}"
+	run_vm "$FW0" "cli -c \"request chassis cluster failover redundancy-group ${rg} node ${target_node}\" >/tmp/userspace-rg${rg}-pin.out"
+	wait_for_rg_owner "$rg" "$target_node" 45 || die "RG${rg} did not move to $(node_name "$target_node")"
+}
+
+arm_userspace_runtime() {
+	local owner_vm
+	local settle_status
+	owner_vm="$(vm_for_node "$SOURCE_NODE")"
+	info "waiting for userspace forwarding on RG${RG}"
+	if ACTIVE_FW="$(wait_for_userspace_rg_owner "$RG")"; then
+		info "active RG${RG} userspace firewall: ${ACTIVE_FW}"
+		return 0
+	else
+		settle_status=$?
+		if (( settle_status == 2 )); then
+			die "userspace forwarding for RG${RG} is split-brain; refusing to arm"
+		fi
+	fi
+	info "forcing userspace arm on ${owner_vm}"
+	run_vm "$owner_vm" 'cli -c "request chassis cluster data-plane userspace forwarding arm" >/tmp/userspace-arm.out'
+	if ACTIVE_FW="$(wait_for_userspace_rg_owner "$RG")"; then
+		info "active RG${RG} userspace firewall: ${ACTIVE_FW}"
+		return 0
+	else
+		settle_status=$?
+		if (( settle_status == 2 )); then
+			die "userspace forwarding for RG${RG} is split-brain after arm request"
+		fi
+	fi
+	die "userspace forwarding did not become active for RG${RG}"
+}
+
+start_iperf() {
+	local attempt
+	for attempt in 1 2 3; do
+		run_host "systemctl stop ${REMOTE_IPERF_UNIT} >/dev/null 2>&1 || true; systemctl reset-failed ${REMOTE_IPERF_UNIT} >/dev/null 2>&1 || true; pkill -9 iperf3 2>/dev/null || true; rm -f ${REMOTE_IPERF_LOG}"
+		run_host "systemd-run --quiet --unit ${REMOTE_IPERF_UNIT%.service} /bin/sh -c $(printf %q "exec iperf3 --json-stream --forceflush --connect-timeout 5000 -t ${IPERF_DURATION} -c ${IPERF_TARGET} -p ${IPERF_PORT} -P ${IPERF_STREAMS} > ${REMOTE_IPERF_LOG} 2>/dev/null")"
+		sleep 8
+		if ! run_host "pgrep -x iperf3 >/dev/null"; then
+			info "iperf3 exited on attempt ${attempt}, retrying"
+			sleep $((attempt * 5))
+			continue
+		fi
+		return 0
+	done
+	return 1
+}
+
+run_failover_phase() {
+	local cycle="$1"
+	local from_node="$2"
+	local to_node="$3"
+	local phase="$4"
+	local final_phase="$5"
+	local from_vm to_vm to_name
+	from_vm="$(vm_for_node "$from_node")"
+	to_vm="$(vm_for_node "$to_node")"
+	to_name="$(node_name "$to_node")"
+	local from_name
+	from_name="$(node_name "$from_node")"
+
+	info "cycle ${cycle}: ${phase} RG${RG} to ${to_name}"
+	capture_cycle_state "$cycle" "${phase}-pre"
+	run_vm "$from_vm" "cli -c \"request chassis cluster failover redundancy-group ${RG} node ${to_node}\" >/tmp/userspace-rg${RG}-${phase}-cycle${cycle}.out"
+	wait_for_rg_owner "$RG" "$to_node" "$FAILOVER_WAIT" || die "RG${RG} did not move to ${to_name} during cycle ${cycle} ${phase}"
+	if (( AGED_FAILOVER == 1 && cycle == 1 )); then
+		aged_note_transition_landed || true
+	fi
+	pass "cycle ${cycle} ${phase}: RG${RG} moved to ${to_name}"
+	ACTIVE_FW="$(wait_for_userspace_rg_owner "$RG" "$to_vm")" ||
+		die "userspace forwarding did not settle on ${to_name}" \
+			"during cycle ${cycle} ${phase}"
+	pass "cycle ${cycle} ${phase}: userspace forwarding active on ${ACTIVE_FW}"
+	capture_cycle_state "$cycle" "$phase"
+	validate_target_connectivity "cycle ${cycle} ${phase}"
+	validate_external_connectivity "cycle${cycle}-${phase}"
+	local transition_seconds remaining_interval
+	transition_seconds="$TRANSITION_SAMPLE_SECONDS"
+	if (( transition_seconds > CYCLE_INTERVAL )); then
+		transition_seconds="$CYCLE_INTERVAL"
+	fi
+	if (( transition_seconds > 0 )); then
+		capture_transition_window "$cycle" "$phase" "$transition_seconds"
+		validate_transition_window "$cycle" "$phase" "$from_vm" "$from_name" "$to_vm" "$to_name" "$transition_seconds"
+	fi
+	remaining_interval=$(( CYCLE_INTERVAL - transition_seconds ))
+	if (( remaining_interval > 0 )); then
+		if ! cycle_sleep "$remaining_interval" "$final_phase"; then
+			fail "cycle ${cycle} ${phase}: iperf3 exited before ${CYCLE_INTERVAL}s interval elapsed"
+		fi
+	fi
+	capture_cycle_state "$cycle" "${phase}-post"
+	validate_cycle_health "$cycle" "$phase" "$to_vm" "$to_name" "$final_phase"
+	validate_phase_fabric_path "$cycle" "$phase" "$from_vm" "$from_name" "$to_vm" "$to_name"
+	validate_target_connectivity "cycle ${cycle} ${phase} post"
+	validate_external_connectivity "cycle${cycle}-${phase}-post"
+}
+
+restore_cluster() {
+	if [[ "${RESTORE_SOURCE_NODE}" != "1" ]]; then
+		return 0
+	fi
+	info "restoring RG${RG} to $(node_name "$SOURCE_NODE")"
+	for vm in "$FW0" "$FW1"; do
+		run_vm "$vm" "cli -c \"request chassis cluster failover reset redundancy-group ${RG}\" >/tmp/userspace-rg${RG}-reset.out" >/dev/null 2>&1 || true
+	done
+	sleep 1
+	run_vm "$FW0" "cli -c \"request chassis cluster failover redundancy-group ${RG} node ${SOURCE_NODE}\" >/tmp/userspace-rg${RG}-restore.out" >/dev/null 2>&1 || true
+	wait_for_rg_owner "$RG" "$SOURCE_NODE" 45 || true
+}
+
 cleanup() {
 	local rc=$?
 	trap - EXIT INT TERM
@@ -1851,19 +1888,11 @@ cleanup() {
 	printf 'Artifacts: %s\n' "${ARTIFACT_DIR}"
 	exit "$rc"
 }
-if [[ "${HA_ASSURANCE_SOURCE_ONLY:-0}" == "1" && "${BASH_SOURCE[0]}" != "$0" ]]; then
-	return 0
-fi
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "${ARTIFACT_DIR}"
-
-min_duration="$(required_iperf_duration "$TOTAL_CYCLES" "$CYCLE_INTERVAL")"
-if (( IPERF_DURATION < min_duration )); then
-	die "iperf duration ${IPERF_DURATION}s too short for ${TOTAL_CYCLES} cycle(s); need at least ${min_duration}s"
-fi
 
 if [[ $DEPLOY -eq 1 ]]; then
 	info "deploying isolated userspace cluster from ${ENV_FILE}"
@@ -1876,6 +1905,7 @@ wait_for_vm_cli "$FW1" || die "fw1 CLI did not become reachable in time"
 
 ensure_rg_owner "$RG" "$SOURCE_NODE"
 arm_userspace_runtime
+xpf_assert_cluster_build_unchanged
 
 info "validating basic reachability to ${IPERF_TARGET}"
 validate_target_reachability || die "cluster host cannot reach ${IPERF_TARGET}"

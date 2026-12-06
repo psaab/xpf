@@ -24,6 +24,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 WC="${SCRIPT_DIR}/with-cluster.sh"
 
 PASS=0
@@ -59,20 +60,28 @@ waitfor() { # waitfor <seconds> <desc> <cmd...>
 # regression in the detector (a changed heredoc shape, a renamed verb)
 # reports as a missing script rather than as a silently empty scan.
 KNOWN_DESTRUCTIVE=(
-	test-failover.sh
-	test-ha-crash.sh
-	test-double-failover.sh
-	test-stress-failover.sh
-	test-chained-crash.sh
-	test-active-active.sh
-	test-restart-connectivity.sh
-	test-private-rg.sh
+	test/incus/test-failover.sh
+	test/incus/test-ha-crash.sh
+	test/incus/test-double-failover.sh
+	test/incus/test-stress-failover.sh
+	test/incus/test-chained-crash.sh
+	test/incus/test-active-active.sh
+	test/incus/test-restart-connectivity.sh
+	test/incus/test-private-rg.sh
+	test/incus/test-mouse-latency.sh
+	scripts/userspace-ha-validation.sh
+	scripts/userspace-native-gre-validation.sh
+	scripts/userspace-ha-failover-validation.sh
+	scripts/userspace-phase-cycle.sh
+	scripts/userspace-perf-compare.sh
 )
 
 # xpf_first_mutation_line <script> — prints the first non-comment line number
-# that reboots / force-stops / fails over / restarts a node, or the literal
-# NONE when the script does none of those. `failover reset` is skipped: it
-# clears a manual latch and moves nothing.
+# that reboots / force-stops / fails over / restarts / deploys / force-arms /
+# applies CoS / perf-profiles a node, or the literal NONE when the script does
+# none of those. Pure `failover reset` tokens are stripped before matching so a
+# manual-hold reset does not count as a failover move, while another mutation
+# on the same line still matches.
 #
 # FAIL-CLOSED, deliberately. The obvious form is `awk ... || true`, printing
 # the line number or nothing — but then "this script performs no node
@@ -92,26 +101,50 @@ xpf_first_mutation_line() {
 	local out
 	out="$(awk '
 		/^[[:space:]]*#/ { next }
-		/failover reset/ { next }
-		/incus (stop|start|restart) |sysrq|systemctl (stop|restart)|request chassis cluster failover redundancy-group/ { print NR; found = 1; exit }
+		{
+			line = $0
+			gsub(/failover[[:space:]]+reset/, "", line)
+			if (line ~ /incus (stop|start|restart) |sysrq|systemctl (stop|restart)|request chassis cluster failover redundancy-group|request chassis cluster data-plane userspace forwarding arm|cluster-setup\.sh[[:space:]"'\'']+(deploy|destroy|start|stop|restart)([^[:alnum:]_-]|$)|apply-cos-config\.sh|perf[[:space:]]+record([^[:alnum:]_-]|$)/) {
+				print NR
+				found = 1
+				exit
+			}
+		}
 		END { if (!found) print "NONE" }
 	' "$1")" || return 1
 	[[ -n "$out" ]] || return 1
 	printf '%s\n' "$out"
 }
 
+# #19559: scan test/incus/test-*.sh, scripts/*.sh, and skill helper scripts
+# under .codex/skills/*/scripts/*.sh and .claude/skills/*/scripts/*.sh
+# (skipping hermetic selftests and scripts/migrate-bpfrx-to-xpf.sh, which runs
+# locally inside a single firewall VM to migrate bpfrxd -> xpfd rather than
+# driving a shared Incus cluster). Historically scanning only
+# test/incus/test-*.sh let all scripts/userspace-*.sh validators mutate the
+# shared loss cluster unlocked.
 DESTRUCTIVE=()
-for p in "${SCRIPT_DIR}"/test-*.sh; do
+_SCANNED_COUNT=0
+for p in "${SCRIPT_DIR}"/test-*.sh "${PROJECT_ROOT}"/scripts/*.sh \
+	"${PROJECT_ROOT}"/.codex/skills/*/scripts/*.sh \
+	"${PROJECT_ROOT}"/.claude/skills/*/scripts/*.sh; do
 	[[ -f "$p" ]] || continue
+	_rel="${p#"${PROJECT_ROOT}/"}"
+	case "$_rel" in
+	test/incus/test-*-selftest.sh | scripts/*-selftest.sh | scripts/*_selftest.sh | scripts/migrate-bpfrx-to-xpf.sh)
+		continue
+		;;
+	esac
+	_SCANNED_COUNT=$((_SCANNED_COUNT + 1))
 	_mut="$(xpf_first_mutation_line "$p")" \
-		|| fail "static: the destructive-script detector could not read $(basename "$p") — refusing to treat an unread script as non-destructive"
+		|| fail "static: the destructive-script detector could not read ${_rel} — refusing to treat an unread script as non-destructive"
 	[[ "$_mut" == NONE ]] && continue
-	DESTRUCTIVE+=("$(basename "$p")")
+	DESTRUCTIVE+=("$_rel")
 done
 (( ${#DESTRUCTIVE[@]} > 0 )) \
-	|| fail "static: the destructive-script detector matched 0 of $(ls -1 "${SCRIPT_DIR}"/test-*.sh | wc -l) test-*.sh scripts — a scan that reaches nothing passes clean while guarding nothing"
+	|| fail "static: the destructive-script detector matched 0 of ${_SCANNED_COUNT} scanned scripts — a scan that reaches nothing passes clean while guarding nothing"
 for known in "${KNOWN_DESTRUCTIVE[@]}"; do
-	[[ -f "${SCRIPT_DIR}/${known}" ]] || fail "static: missing destructive smoke script $known"
+	[[ -f "${PROJECT_ROOT}/${known}" ]] || fail "static: missing destructive cluster script $known"
 	# Pure-bash membership. `printf ... | grep -q` would be the idiomatic form,
 	# but `grep -q` exits at the first match and SIGPIPEs the writer, which
 	# under `set -o pipefail` reports the WRITER's failure — the exact shape
@@ -121,9 +154,9 @@ for known in "${KNOWN_DESTRUCTIVE[@]}"; do
 	_found=no
 	for d in "${DESTRUCTIVE[@]}"; do [[ "$d" == "$known" ]] && _found=yes; done
 	[[ "$_found" == yes ]] \
-		|| fail "static: $known is a known destructive smoke but the detector did not match it — the detector regressed, and every UNLISTED destructive script it also stopped matching is now unguarded"
+		|| fail "static: $known is a known destructive cluster script but the detector did not match it — the detector regressed, and every UNLISTED destructive script it also stopped matching is now unguarded"
 done
-ok "static: detector matched ${#DESTRUCTIVE[@]} destructive test-*.sh scripts (covers all ${#KNOWN_DESTRUCTIVE[@]} known ones)"
+ok "static: detector matched ${#DESTRUCTIVE[@]} destructive scripts across test/incus/test-*.sh, scripts/*.sh, and skill helper scripts (covers all ${#KNOWN_DESTRUCTIVE[@]} known ones)"
 
 # xpf_cell_wiring_check <script>: print "<lock-call-line>" and return 0 when
 # the #1875/#4020 wiring is in the preamble, else print the reason and return
@@ -279,6 +312,49 @@ for _definition_case in spaced spaced-parens; do
 	[[ "$_out" == *"defines xpf_enter_destructive_cluster_cell"* ]] ||
 		fail "static: the ${_definition_case} definition replacement was refused for the wrong reason: ${_out}"
 done
+# #19559 positive-control fixtures for every widened detector branch:
+# forwarding arm, cluster-setup.sh deploy/restart, perf record, apply-cos-config.sh,
+# and failover-reset combined with another mutation (while pure failover reset stays NONE).
+_wiring_fixture det-arm.sh 'cli -c "request chassis cluster data-plane userspace forwarding arm"'
+_wiring_fixture det-deploy.sh '"${PROJECT_ROOT}/test/incus/cluster-setup.sh" deploy all'
+_wiring_fixture det-restart.sh './test/incus/cluster-setup.sh restart fw0'
+_wiring_fixture det-perf.sh 'perf record -F 997 -a -g -o /tmp/x.data -- sleep 4'
+_wiring_fixture det-cos.sh '"${PROJECT_ROOT}/test/incus/apply-cos-config.sh" --symmetric "$FW0"'
+_wiring_fixture det-reset-plus-mut.sh 'cli -c "request chassis cluster failover reset redundancy-group 1"; incus stop --force "$FW0"'
+_wiring_fixture det-reset-only.sh 'cli -c "request chassis cluster failover reset redundancy-group 1"'
+for _det in det-arm det-deploy det-restart det-perf det-cos det-reset-plus-mut; do
+	_det_line="$(xpf_first_mutation_line "${_wiring_fx}/${_det}.sh")"
+	[[ "$_det_line" == 2 ]] || fail "static: detector fixture ${_det}.sh returned line ${_det_line}, want 2 (#19559)"
+	if _out=$(xpf_cell_wiring_check "${_wiring_fx}/${_det}.sh"); then
+		fail "static: wiring check accepted unlocked detector fixture ${_det}.sh (lock line ${_out}) (#19559)"
+	fi
+done
+_det_reset_only="$(xpf_first_mutation_line "${_wiring_fx}/det-reset-only.sh")"
+[[ "$_det_reset_only" == NONE ]] || fail "static: pure failover reset fixture returned ${_det_reset_only}, want NONE (#19559)"
+
+# #19559 RED-on-revert mutation check across real scripts/userspace-*.sh validators:
+# dropping the single top-level lock call must be caught by BOTH the mutation
+# detector and xpf_cell_wiring_check.
+for _target_rel in scripts/userspace-ha-validation.sh scripts/userspace-phase-cycle.sh scripts/userspace-perf-compare.sh; do
+	_mutated_userspace="${_wiring_fx}/$(basename "$_target_rel").unlocked.sh"
+	_removed=0
+	while IFS= read -r _line || [[ -n "$_line" ]]; do
+		if [[ "$_line" == 'xpf_enter_destructive_cluster_cell '* ]]; then
+			_removed=$((_removed + 1))
+			continue
+		fi
+		printf '%s\n' "$_line"
+	done <"${PROJECT_ROOT}/${_target_rel}" >"$_mutated_userspace"
+	[[ "$_removed" == 1 ]] || fail "static: ${_target_rel} RED-on-revert mutation removed ${_removed} lock calls, want 1 (#19559)"
+	bash -n "$_mutated_userspace" || fail "static: mutated ${_target_rel} is not valid Bash"
+	_mut_userspace_line="$(xpf_first_mutation_line "$_mutated_userspace")"
+	[[ "$_mut_userspace_line" != NONE ]] || fail "static: mutation detector missed mutated ${_target_rel} (#19559)"
+	if _out=$(xpf_cell_wiring_check "$_mutated_userspace"); then
+		fail "static: the wiring check accepted unlocked ${_target_rel} (lock line ${_out}) (#19559)"
+	fi
+	[[ "$_out" == *"never calls xpf_enter_destructive_cluster_cell"* ]] ||
+		fail "static: unlocked ${_target_rel} was refused for the wrong reason: ${_out}"
+done
 # The detector-failure branch: a script the mutation detector cannot read is
 # never waved through as non-destructive.
 if _out=$(xpf_first_mutation_line() { return 1; }; xpf_cell_wiring_check "${_wiring_fx}/long-header.sh"); then
@@ -286,11 +362,11 @@ if _out=$(xpf_first_mutation_line() { return 1; }; xpf_cell_wiring_check "${_wir
 fi
 [[ "$_out" == *"could not read"* ]] || fail "static: the detector-failure branch gave the wrong reason: ${_out}"
 rm -rf "$_wiring_fx"
-ok "static: the wiring check refuses no source or call, commented or non-top-level shapes, every misordering, and an unreadable script (#18591)"
+ok "static: the wiring check refuses no source or call, commented or non-top-level shapes, every misordering, unlocked scripts/userspace-*.sh, and an unreadable script (#18591/#19559)"
 
 for s in "${DESTRUCTIVE[@]}"; do
-	p="${SCRIPT_DIR}/${s}"
-	[[ -f "$p" ]] || fail "static: missing destructive smoke script $s"
+	p="${PROJECT_ROOT}/${s}"
+	[[ -f "$p" ]] || fail "static: missing destructive cluster script $s"
 	call_line=$(xpf_cell_wiring_check "$p") || fail "static: ${call_line}"
 	ok "static: $s takes the #1875 lock (line $call_line) before any node mutation"
 done

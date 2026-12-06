@@ -53,9 +53,9 @@ mkdir -p "$SCRATCH/fixture"
 		"$SCRATCH/fixture/userspace-dp/build_support/"
 	cp docs/install-images.md "$SCRATCH/fixture/docs/"
 	cp Makefile "$SCRATCH/fixture/"
-	# test_skill_file_push_lint.py checks the shipped skill tree.
-	mkdir -p "$SCRATCH/fixture/.claude"
-	tar -cf - .claude/skills | (cd "$SCRATCH/fixture" && tar -xf -)
+	# test_skill_file_push_lint.py checks both shipped skill trees (.claude and .codex).
+	mkdir -p "$SCRATCH/fixture/.claude" "$SCRATCH/fixture/.codex"
+	tar -cf - .claude/skills .codex/skills | (cd "$SCRATCH/fixture" && tar -xf -)
 )
 
 run_leg() {

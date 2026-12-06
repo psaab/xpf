@@ -90,11 +90,16 @@ Standard phase workflow:
 This is the required sequence after each userspace dataplane phase:
 
 1. commit the phase
-2. push the current branch to GitHub
-3. deploy to:
-   - `loss:xpf-userspace-fw0`
-   - `loss:xpf-userspace-fw1`
-4. run the isolated userspace HA validation script
+2. run `./scripts/userspace-phase-cycle.sh`, which holds ONE `#1875` cluster
+   lock cell (`test/incus/cluster-cell.sh` / `test/incus/with-cluster.sh`)
+   across:
+   - `cluster-setup.sh deploy all` to `loss:xpf-userspace-fw0` and
+     `loss:xpf-userspace-fw1`
+   - build-identity attestation (`xpf_assert_cluster_build_unchanged`)
+   - the isolated userspace HA validation script
+3. push only after validation succeeds (or pass opt-in `--push` on a clean
+   feature branch; `userspace-phase-cycle.sh` never pushes before validation
+   and refuses `--push` on `master`, `main`, or detached `HEAD`)
 
 For failover-specific HA/session work, also run the dedicated RG failover
 validator. The steady-state validator is not enough to prove that an existing

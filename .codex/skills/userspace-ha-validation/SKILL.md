@@ -18,9 +18,11 @@ Cluster inputs:
 Workflow:
 
 1. After each userspace dataplane phase, run the phase-cycle script from the repo root.
-2. The phase-cycle script pushes the current branch, deploys `xpf-userspace-fw0/1`, and then runs the validation script.
-3. Use `--perf` when the phase needs fresh `perf` profiles on whichever userspace firewall is active after deploy.
-4. Treat the validator threshold as the target for the current tree, not as proof that the
+2. All destructive validators (`scripts/userspace-phase-cycle.sh`, `scripts/userspace-ha-validation.sh`, `scripts/userspace-ha-failover-validation.sh`, and `scripts/userspace-perf-compare.sh`) self-serialize through `test/incus/cluster-cell.sh` / `test/incus/with-cluster.sh` under the canonical `#1875` cluster lock and attest build identity with `xpf_assert_cluster_build_unchanged` before sampling.
+3. The phase-cycle script holds ONE continuous `#1875` cluster lock cell across `cluster-setup.sh deploy all` and `userspace-ha-validation.sh` (so no sibling lane can interleave between deploy and validation). It does NOT push before validation and refuses `--push` on `master`, `main`, or detached `HEAD`; opt-in `--push` pushes a feature branch only after validation succeeds with `HEAD` unchanged.
+4. For `tcp`/`udp` clusters, export that cluster's canonical `XPF_CLUSTER_LOCK`, `XPF_CLUSTER_OWNER`, and `XPF_CLUSTER_EPOCH` tuple alongside `--env` / `BPFRX_CLUSTER_ENV` (`#19165`); default `loss` commands need no override. Never hand-roll binary pushes — deploy only through `cluster-setup.sh deploy` / `make cluster-deploy`.
+5. Use `--perf` when the phase needs fresh `perf` profiles on whichever userspace firewall is active after deploy.
+6. Treat the validator threshold as the target for the current tree, not as proof that the
    current tree state already meets it.
 
 Commands:
@@ -29,6 +31,9 @@ Commands:
 ./scripts/userspace-phase-cycle.sh
 ./scripts/userspace-phase-cycle.sh --perf
 ./scripts/userspace-perf-compare.sh
+# Or wrap a multi-command deploy + measure workflow in ONE lock cell:
+./test/incus/with-cluster.sh "userspace HA validation" -- \
+  ./scripts/userspace-ha-validation.sh --deploy --smoke-matrix
 ```
 
 What the script enforces:
@@ -65,7 +70,7 @@ Use `scripts/userspace-ha-validation.sh` directly only when you are debugging th
 interval analysis runs on the repo host with `scripts/iperf-json-metrics.py`,
 so do not assume `python3` exists on the test host.
 
-Use `scripts/userspace-perf-compare.sh` when validation is failing or when you need fresh IPv4/IPv6 hotspot data without the validator's throughput gates. Read [docs/userspace-perf-compare.md](/home/ps/git/codex-xpf/docs/userspace-perf-compare.md) for the exact artifact layout and interpretation.
+Use `scripts/userspace-perf-compare.sh` when validation is failing or when you need fresh IPv4/IPv6 hotspot data without the validator's throughput gates. Read `docs/userspace-perf-compare.md` for the exact artifact layout and interpretation.
 
 The current tree reality is:
 

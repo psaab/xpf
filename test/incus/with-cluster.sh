@@ -379,7 +379,28 @@ printf '%s %s %s %s %s %s\n' \
 	>"$OWNER_TMP"
 chmod 0666 "$OWNER_TMP" 2>/dev/null || true
 mv -f "$OWNER_TMP" "$XPF_CLUSTER_OWNER"
-trap 'rm -f "$XPF_CLUSTER_OWNER" 2>/dev/null || true' EXIT
+CELL_CHILD=""
+CELL_SIGNAL=""
+CELL_SIGNAL_RC=0
+cleanup_cell_meta() {
+	rm -f "$XPF_CLUSTER_OWNER" 2>/dev/null || true
+	if [[ -n "${XPF_CLUSTER_BUILD_BASELINE:-}" ]]; then
+		rm -f "$XPF_CLUSTER_BUILD_BASELINE" 2>/dev/null || true
+	fi
+}
+forward_cell_signal() {
+	local sig="$1" sig_rc="$2"
+	CELL_SIGNAL="$sig"
+	CELL_SIGNAL_RC="$sig_rc"
+	if [[ -n "$CELL_CHILD" ]]; then
+		kill "-${sig}" "$CELL_CHILD" 2>/dev/null || true
+	else
+		exit "$sig_rc"
+	fi
+}
+trap cleanup_cell_meta EXIT
+trap 'forward_cell_signal INT 130' INT
+trap 'forward_cell_signal TERM 143' TERM
 
 export XPF_CLUSTER_LOCK_HELD="${XPF_CLUSTER_LOCK}:$$"
 
@@ -390,12 +411,6 @@ export XPF_CLUSTER_LOCK_HELD="${XPF_CLUSTER_LOCK}:$$"
 XPF_CLUSTER_BUILD_BASELINE="$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-cluster-build.XXXXXX")"
 export XPF_CLUSTER_BUILD_BASELINE
 xpf_cluster_build_record "$XPF_CLUSTER_BUILD_BASELINE"
-# SUPERSEDES the owner-only trap installed above (bash replaces, not
-# stacks). The earlier one is deliberately left in place rather than
-# merged: it covers the window between owner-file publication and this
-# line, where the baseline file does not exist yet and an exit must still
-# clean up the owner file.
-trap 'rm -f "$XPF_CLUSTER_OWNER" "$XPF_CLUSTER_BUILD_BASELINE" 2>/dev/null || true' EXIT
 
 echo "[with-cluster $(date +%H:%M:%S)] lock acquired (pid $$, purpose: ${PURPOSE})" >&2
 # A cluster cell is a V-class harness. Resolve its firewall targets and
@@ -423,15 +438,46 @@ fi
 # so killing the cell's tree releases the lock the instant this
 # process dies. `env --` pins the cell to an external command — a
 # builtin (`exec`, `eval`, ...) would mutate THIS wrapper instead of
-# running as a child (Codex code-r1 F1).
+# running as a child (Codex code-r1 F1). Run asynchronously and reap in
+# a loop so SIGINT/SIGTERM are forwarded to the child and the #1875 flock
+# remains held until the child's own cleanup trap finishes (#19559).
+# Non-interactive bash sets SIGINT/SIGQUIT to SIG_IGN and redirects stdin
+# to /dev/null for `&` jobs; restore SIG_DFL via GNU env and preserve fd 0
+# through fd 8 so foreground Ctrl-C and piped stdin work identically.
 rc=0
-env -- "$@" 9>&- || rc=$?
+if { exec 8<&0; } 2>/dev/null; then
+	env --default-signal=INT --default-signal=QUIT -- "$@" 0<&8 8<&- 9>&- &
+	CELL_CHILD=$!
+	exec 8<&-
+else
+	env --default-signal=INT --default-signal=QUIT -- "$@" 9>&- &
+	CELL_CHILD=$!
+fi
+while :; do
+	if wait "$CELL_CHILD"; then
+		rc=0
+		break
+	else
+		rc=$?
+	fi
+	if [[ -n "$CELL_SIGNAL" ]] && kill -0 "$CELL_CHILD" 2>/dev/null; then
+		continue
+	fi
+	break
+done
+CELL_CHILD=""
+if [[ -n "$CELL_SIGNAL" && "$rc" -eq 0 ]]; then
+	rc="$CELL_SIGNAL_RC"
+fi
 # Report a build that changed under the cell. Advisory by default (a cell
 # that deploys on purpose re-baselines; an unwired path that legitimately
 # replaces the binary must not break a working target for a diagnostic),
-# fatal under XPF_CLUSTER_BUILD_STRICT=1. A cell that already failed keeps
-# its own exit status — the build report never masks the real error.
-if ! xpf_cluster_build_report "cell" && [[ "$rc" -eq 0 ]]; then
-	rc=71  # EX_OSERR — the run completed, but its subject changed
+# fatal under XPF_CLUSTER_BUILD_STRICT=1. A cell that already failed or was
+# signalled keeps its own exit status — the build report never masks the
+# real error or stalls signal teardown.
+if [[ -z "$CELL_SIGNAL" ]]; then
+	if ! xpf_cluster_build_report "cell" && [[ "$rc" -eq 0 ]]; then
+		rc=71  # EX_OSERR — the run completed, but its subject changed
+	fi
 fi
 exit "$rc"

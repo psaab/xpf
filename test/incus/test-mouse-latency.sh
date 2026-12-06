@@ -17,6 +17,15 @@ if [[ $# -ne 4 ]]; then
     exit 1
 fi
 
+# #1875/#19559: this gate applies a CoS fixture via apply-cos-config.sh and
+# drives elephant/mouse traffic on the shared loss cluster — serialize under
+# the canonical cluster lock cell.
+_CELL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export BPFRX_CLUSTER_ENV="${_CELL_DIR}/loss-userspace-cluster.env"
+# shellcheck source=cluster-cell.sh
+source "${_CELL_DIR}/cluster-cell.sh"
+xpf_enter_destructive_cluster_cell "test-mouse-latency $*" "${_CELL_DIR}/test-mouse-latency.sh" "$@"
+
 N="$1"
 M="$2"
 DURATION="$3"

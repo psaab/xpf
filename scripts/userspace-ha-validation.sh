@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ORIG_ARGS=("$@")
+# shellcheck source=test/incus/ha-assurance-lib.sh
 source "${PROJECT_ROOT}/test/incus/ha-assurance-lib.sh"
 ENV_FILE="${BPFRX_CLUSTER_ENV:-${PROJECT_ROOT}/test/incus/loss-userspace-cluster.env}"
 RUNS="${RUNS-3}"
@@ -65,6 +67,10 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 
+if [[ -z "${ENV_FILE}" || ! -f "${ENV_FILE}" ]]; then
+	echo "error: missing or empty cluster env file: ${ENV_FILE}" >&2
+	exit 2
+fi
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 V4_TEST_TARGET="${V4_TEST_TARGET:-${IPERF_TARGET4:-172.16.80.202}}"
@@ -124,6 +130,149 @@ normalize_smoke_mode() {
 	*) die "unknown SMOKE_MODE: ${SMOKE_MODE}" ;;
 	esac
 }
+
+matrix_cell_specs() {
+	local mode="$1"
+	local cos_state family direction target min_gbps family_arg port
+	case "$mode" in
+	matrix)
+		for cos_state in cos-off cos-on; do
+			for family in ipv4 ipv6; do
+				for direction in push reverse; do
+					if [[ "$cos_state" == "cos-on" ]]; then
+						port="$MATRIX_COS_ON_IPERF_PORT"
+					else
+						port="$MATRIX_COS_OFF_IPERF_PORT"
+					fi
+					if [[ "$family" == "ipv4" ]]; then
+						target="$V4_TEST_TARGET"
+						min_gbps="$MIN_GBPS_V4"
+						family_arg="4"
+					else
+						target="$V6_TEST_TARGET"
+						min_gbps="$MIN_GBPS_V6"
+						family_arg="6"
+					fi
+					printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+						"$cos_state" "$family" "$direction" "$family_arg" "$target" "$min_gbps" "$port"
+				done
+			done
+		done
+		;;
+	fast)
+		for family in ipv4 ipv6; do
+			if [[ "$family" == "ipv4" ]]; then
+				target="$V4_TEST_TARGET"
+				min_gbps="$MIN_GBPS_V4"
+				family_arg="4"
+			else
+				target="$V6_TEST_TARGET"
+				min_gbps="$MIN_GBPS_V6"
+				family_arg="6"
+			fi
+			printf 'current-cos\t%s\tpush\t%s\t%s\t%s\t%s\n' \
+				"$family" "$family_arg" "$target" "$min_gbps" "$FAST_IPERF_PORT"
+		done
+		;;
+	*) die "unknown smoke mode: ${mode}" ;;
+	esac
+}
+
+cell_label() {
+	local cos_state="$1" family="$2" direction="$3"
+	if [[ "$cos_state" == "current-cos" ]]; then
+		printf 'fast-current-cos-%s-%s\n' "$family" "$direction"
+	else
+		printf '%s-%s-%s\n' "$cos_state" "$family" "$direction"
+	fi
+}
+
+print_smoke_matrix_plan() {
+	local cos_state family direction family_arg target min_gbps port label cos_label
+	while IFS=$'\t' read -r cos_state family direction family_arg target min_gbps port; do
+		label="$(cell_label "$cos_state" "$family" "$direction")"
+		cos_label="${cos_state#cos-}"
+		printf 'matrix plan: %s cos=%s family=%s direction=%s target=%s port=%s min_gbps=%s\n' \
+			"$label" "$cos_label" "$family" "$direction" "$target" "$port" "$min_gbps"
+	done < <(matrix_cell_specs "$SMOKE_MODE")
+}
+
+run_dry_run_matrix() {
+	local dry_summary cos_prechecked=0 current_cos_state="" expected=0 completed=0
+	local complete_label="smoke matrix complete"
+	local cos_state family direction family_arg target min_gbps port label i
+	dry_summary="$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp)"
+	trap 'rm -f "${dry_summary:-}"' EXIT
+	info "dry-running userspace HA validation smoke matrix"
+	print_smoke_matrix_plan
+	printf 'iperf runtime: runs=%s duration=%s parallel=%s timeout=%s\n' \
+		"$RUNS" "$DURATION" "$PARALLEL" "$IPERF_TIMEOUT" |
+		tee -a "$dry_summary"
+	if (( WITH_PERF == 1 )) && [[ "$SMOKE_MODE" == "matrix" ]]; then
+		printf 'cos-off precheck: dry-run\n' | tee -a "$dry_summary"
+		cos_prechecked=1
+		printf 'perf order: before smoke matrix to keep CoS-off baseline clean\n' |
+			tee -a "$dry_summary"
+	fi
+	printf 'smoke mode: %s\n' "$SMOKE_MODE" | tee -a "$dry_summary"
+	if [[ "$SMOKE_MODE" == "fast" ]]; then
+		printf 'smoke matrix: fast mode runs current-CoS IPv4/IPv6 push only\n' |
+			tee -a "$dry_summary"
+		complete_label="smoke fast complete"
+	elif (( cos_prechecked == 0 )); then
+		printf 'cos-off precheck: dry-run\n' | tee -a "$dry_summary"
+		cos_prechecked=1
+	fi
+	while IFS=$'\t' read -r cos_state family direction family_arg target min_gbps port; do
+		if [[ "$cos_state" == "cos-on" && "$current_cos_state" != "cos-on" ]]; then
+			printf 'cos-on apply: dry-run symmetric fixture on %s\n' "$FW0" | tee -a "$dry_summary"
+			current_cos_state="cos-on"
+		elif [[ "$cos_state" == "cos-off" && "$current_cos_state" != "cos-off" ]]; then
+			current_cos_state="cos-off"
+		fi
+		label="$(cell_label "$cos_state" "$family" "$direction")"
+		expected=$((expected + 1))
+		printf 'smoke cell start: %s\n' "$label" | tee -a "$dry_summary"
+		printf '%s warmup: dry-run direction=%s port=%s\n' "$label" "$direction" "$port" |
+			tee -a "$dry_summary"
+		for i in $(seq 1 "$RUNS"); do
+			if [[ "$DRY_RUN_FAIL_CELL" == "$label" ]]; then
+				die "dry-run injected failure for ${label}"
+			fi
+			printf '%s run %s: dry-run direction=%s port=%s min=%s Gbps\n' \
+				"$label" "$i" "$direction" "$port" "$min_gbps" | tee -a "$dry_summary"
+		done
+		completed=$((completed + 1))
+		printf 'smoke cell pass: %s\n' "$label" | tee -a "$dry_summary"
+	done < <(matrix_cell_specs "$SMOKE_MODE")
+	printf '%s: %s/%s cells passed\n' "$complete_label" "$completed" "$expected" |
+		tee -a "$dry_summary"
+	info "dry-run validation summary"
+	cat "$dry_summary"
+	rm -f "$dry_summary"
+	trap - EXIT
+}
+
+normalize_smoke_mode
+validate_iperf_ports
+default_iperf_timeout
+validate_iperf_runtime_knobs
+
+if (( DRY_RUN_MATRIX == 1 )); then
+	run_dry_run_matrix
+	exit 0
+fi
+
+# #1875/#19559: hold ONE shared-cluster lock cell across optional --deploy,
+# RG failover pinning, forwarding arm, symmetric CoS apply, measurements,
+# and manual-hold teardown.
+export BPFRX_CLUSTER_ENV="${ENV_FILE}"
+_CELL_DIR="${PROJECT_ROOT}/test/incus"
+# shellcheck source=test/incus/cluster-cell.sh
+source "${_CELL_DIR}/cluster-cell.sh"
+# shellcheck source=test/incus/cluster-build-identity.sh
+source "${_CELL_DIR}/cluster-build-identity.sh"
+xpf_enter_destructive_cluster_cell "userspace-ha-validation ${ORIG_ARGS[*]:-}" "${SCRIPT_DIR}/userspace-ha-validation.sh" "${ORIG_ARGS[@]}"
 
 run_host() {
 	sg incus-admin -c "incus exec ${HOST} -- bash -lc $(printf %q "$1")"
@@ -663,62 +812,6 @@ if actual < minimum:
 PY
 }
 
-matrix_cell_specs() {
-	local mode="$1"
-	local cos_state family direction target min_gbps family_arg port
-	case "$mode" in
-	matrix)
-		for cos_state in cos-off cos-on; do
-			for family in ipv4 ipv6; do
-				for direction in push reverse; do
-					if [[ "$cos_state" == "cos-on" ]]; then
-						port="$MATRIX_COS_ON_IPERF_PORT"
-					else
-						port="$MATRIX_COS_OFF_IPERF_PORT"
-					fi
-					if [[ "$family" == "ipv4" ]]; then
-						target="$V4_TEST_TARGET"
-						min_gbps="$MIN_GBPS_V4"
-						family_arg="4"
-					else
-						target="$V6_TEST_TARGET"
-						min_gbps="$MIN_GBPS_V6"
-						family_arg="6"
-					fi
-					printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-						"$cos_state" "$family" "$direction" "$family_arg" "$target" "$min_gbps" "$port"
-				done
-			done
-		done
-		;;
-	fast)
-		for family in ipv4 ipv6; do
-			if [[ "$family" == "ipv4" ]]; then
-				target="$V4_TEST_TARGET"
-				min_gbps="$MIN_GBPS_V4"
-				family_arg="4"
-			else
-				target="$V6_TEST_TARGET"
-				min_gbps="$MIN_GBPS_V6"
-				family_arg="6"
-			fi
-			printf 'current-cos\t%s\tpush\t%s\t%s\t%s\t%s\n' \
-				"$family" "$family_arg" "$target" "$min_gbps" "$FAST_IPERF_PORT"
-		done
-		;;
-	*) die "unknown smoke mode: ${mode}" ;;
-	esac
-}
-
-cell_label() {
-	local cos_state="$1" family="$2" direction="$3"
-	if [[ "$cos_state" == "current-cos" ]]; then
-		printf 'fast-current-cos-%s-%s\n' "$family" "$direction"
-	else
-		printf '%s-%s-%s\n' "$cos_state" "$family" "$direction"
-	fi
-}
-
 cos_config_active() {
 	local output
 	if ! output="$(run_fw0 'cli -c "show class-of-service interface"')"; then
@@ -731,11 +824,6 @@ ensure_cos_off_for_matrix() {
 	if (( COS_OFF_MATRIX_PRECHECKED == 1 )); then
 		return 0
 	fi
-	if (( DRY_RUN_MATRIX == 1 )); then
-		printf 'cos-off precheck: dry-run\n' | tee -a "$summary_file"
-		COS_OFF_MATRIX_PRECHECKED=1
-		return 0
-	fi
 	info "verifying CoS-off baseline before smoke matrix"
 	if cos_config_active; then
 		die "smoke matrix CoS-off cells require no active CoS fixture; redeploy" \
@@ -746,36 +834,15 @@ ensure_cos_off_for_matrix() {
 }
 
 apply_symmetric_cos_config() {
-	local cmd
-	if (( DRY_RUN_MATRIX == 1 )); then
-		printf 'cos-on apply: dry-run symmetric fixture on %s\n' "$FW0" | tee -a "$summary_file"
-		return 0
-	fi
 	info "applying symmetric CoS fixture before CoS-on smoke cells"
-	printf -v cmd '%q ' "${PROJECT_ROOT}/test/incus/apply-cos-config.sh" --symmetric "$FW0"
-	sg incus-admin -c "$cmd"
+	BPFRX_CLUSTER_ENV="$ENV_FILE" "${PROJECT_ROOT}/test/incus/apply-cos-config.sh" --symmetric "$FW0"
 	printf 'cos-on apply: symmetric fixture on %s\n' "$FW0" | tee -a "$summary_file"
-}
-
-print_smoke_matrix_plan() {
-	local cos_state family direction family_arg target min_gbps port label cos_label
-	while IFS=$'\t' read -r cos_state family direction family_arg target min_gbps port; do
-		label="$(cell_label "$cos_state" "$family" "$direction")"
-		cos_label="${cos_state#cos-}"
-		printf 'matrix plan: %s cos=%s family=%s direction=%s target=%s port=%s min_gbps=%s\n' \
-			"$label" "$cos_label" "$family" "$direction" "$target" "$port" "$min_gbps"
-	done < <(matrix_cell_specs "$SMOKE_MODE")
 }
 
 warm_up_cell() {
 	local label="$1" target="$2" family="$3" direction="$4" port="$5"
 	local json="/tmp/${label}-warmup.json"
 	local metrics
-	if (( DRY_RUN_MATRIX == 1 )); then
-		printf '%s warmup: dry-run direction=%s port=%s\n' "$label" "$direction" "$port" |
-			tee -a "$summary_file"
-		return 0
-	fi
 	info "warming up ${label} ${direction} path on iperf port ${port}"
 	run_iperf_json "$family" "$target" "$json" "$direction" "$port"
 	metrics="$(iperf_metrics "$json")"
@@ -788,14 +855,6 @@ validate_cell() {
 	local label="$1" target="$2" family="$3" direction="$4" min_gbps="$5" port="$6"
 	local i json gbps metrics metrics_line
 	for i in $(seq 1 "$RUNS"); do
-		if (( DRY_RUN_MATRIX == 1 )); then
-			if [[ "$DRY_RUN_FAIL_CELL" == "$label" ]]; then
-				die "dry-run injected failure for ${label}"
-			fi
-			printf '%s run %s: dry-run direction=%s port=%s min=%s Gbps\n' \
-				"$label" "$i" "$direction" "$port" "$min_gbps" | tee -a "$summary_file"
-			continue
-		fi
 		local attempt=1
 		while true; do
 			json="/tmp/${label}-${i}.json"
@@ -893,11 +952,6 @@ run_perf_pair() {
 	run_active_fw "perf report --stdio -i ${perf_data} --sort symbol | sed -n '1,80p' > ${perf_report}"
 }
 
-normalize_smoke_mode
-validate_iperf_ports
-default_iperf_timeout
-validate_iperf_runtime_knobs
-
 summary_file="$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp)"
 COS_OFF_MATRIX_PRECHECKED=0
 cleanup() {
@@ -917,23 +971,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-if (( DRY_RUN_MATRIX == 1 )); then
-	info "dry-running userspace HA validation smoke matrix"
-	print_smoke_matrix_plan
-	printf 'iperf runtime: runs=%s duration=%s parallel=%s timeout=%s\n' \
-		"$RUNS" "$DURATION" "$PARALLEL" "$IPERF_TIMEOUT" |
-		tee -a "$summary_file"
-	if (( WITH_PERF == 1 )) && [[ "$SMOKE_MODE" == "matrix" ]]; then
-		ensure_cos_off_for_matrix
-		printf 'perf order: before smoke matrix to keep CoS-off baseline clean\n' |
-			tee -a "$summary_file"
-	fi
-	run_performance_profile "$SMOKE_MODE"
-	info "dry-run validation summary"
-	cat "$summary_file"
-	exit 0
-fi
 
 if [[ $DEPLOY -eq 1 ]]; then
 	info "deploying isolated userspace cluster from ${ENV_FILE}"
@@ -984,16 +1021,20 @@ validate_reachability "ipv6 forwarding" "/tmp/userspace-ping-v6.out" "$PING_V6_S
 
 validate_traceroute_visibility
 
+xpf_assert_cluster_build_unchanged
+
 if [[ $WITH_PERF -eq 1 && "$SMOKE_MODE" == "matrix" ]]; then
 	ensure_cos_off_for_matrix
 	info "capturing perf baseline before smoke matrix applies CoS"
 	run_perf_pair perf-userspace-ipv4 "${V4_TEST_TARGET}" 4
 	run_perf_pair perf-userspace-ipv6 "${V6_TEST_TARGET}" 6
+	xpf_assert_cluster_build_unchanged
 fi
 
 run_performance_profile "$SMOKE_MODE"
 
 if [[ $WITH_PERF -eq 1 && "$SMOKE_MODE" != "matrix" ]]; then
+	xpf_assert_cluster_build_unchanged
 	run_perf_pair perf-userspace-ipv4 "${V4_TEST_TARGET}" 4
 	run_perf_pair perf-userspace-ipv6 "${V6_TEST_TARGET}" 6
 fi

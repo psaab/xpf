@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ORIG_ARGS=("$@")
 ENV_FILE="${BPFRX_CLUSTER_ENV:-${PROJECT_ROOT}/test/incus/loss-userspace-cluster.env}"
 DEPLOY=0
 FAILOVER=0
@@ -49,7 +50,14 @@ while [[ $# -gt 0 ]]; do
 	--iperf) IPERF=1 ;;
 	--udp) UDP=1 ;;
 	--traceroute) TRACEROUTE=1 ;;
-	--env) ENV_FILE="$2"; shift ;;
+	--env)
+		if [[ $# -lt 2 ]]; then
+			echo "error: --env requires a value" >&2
+			exit 2
+		fi
+		ENV_FILE="$2"
+		shift
+		;;
 	--target) GRE_TARGET="$2"; shift ;;
 	--outer-remote) GRE_OUTER_REMOTE="$2"; shift ;;
 	--logical-dev) GRE_LOGICAL_DEV="$2"; shift ;;
@@ -61,6 +69,22 @@ while [[ $# -gt 0 ]]; do
 	esac
 	shift
 done
+
+if [[ -z "${ENV_FILE}" || ! -f "${ENV_FILE}" ]]; then
+	echo "error: missing or empty cluster env file: ${ENV_FILE}" >&2
+	exit 2
+fi
+
+# #1875/#19559: hold ONE shared-cluster lock cell across optional --deploy,
+# active-node pinning, forwarding arm, GRE probes/iperf, --failover, and
+# manual-hold teardown.
+export BPFRX_CLUSTER_ENV="${ENV_FILE}"
+_CELL_DIR="${PROJECT_ROOT}/test/incus"
+# shellcheck source=test/incus/cluster-cell.sh
+source "${_CELL_DIR}/cluster-cell.sh"
+# shellcheck source=test/incus/cluster-build-identity.sh
+source "${_CELL_DIR}/cluster-build-identity.sh"
+xpf_enter_destructive_cluster_cell "userspace-native-gre-validation ${ORIG_ARGS[*]:-}" "${SCRIPT_DIR}/userspace-native-gre-validation.sh" "${ORIG_ARGS[@]}"
 
 # shellcheck disable=SC1090
 source "$ENV_FILE"
@@ -512,6 +536,7 @@ if (( DEPLOY == 1 )); then
 fi
 pin_active_node "$PREFERRED_ACTIVE_NODE"
 arm_supported_runtime
+xpf_assert_cluster_build_unchanged
 
 [[ -n "$OUTER_DEV" ]] || die "failed to derive outer device for ${GRE_OUTER_REMOTE}"
 run_vm "$ACTIVE_FW" "[ -d /sys/class/net/${GRE_LOGICAL_DEV} ]" >/dev/null 2>&1 || die "missing logical GRE device ${GRE_LOGICAL_DEV}"
@@ -639,6 +664,7 @@ if (( TRACEROUTE == 1 )); then
 fi
 
 if (( FAILOVER == 1 )); then
+	xpf_assert_cluster_build_unchanged
 	current_node="$PREFERRED_ACTIVE_NODE"
 	failover_node=0
 	if [[ "$current_node" == "0" ]]; then

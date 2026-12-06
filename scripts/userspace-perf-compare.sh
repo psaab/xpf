@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ORIG_ARGS=("$@")
 ENV_FILE="${BPFRX_CLUSTER_ENV:-${PROJECT_ROOT}/test/incus/loss-userspace-cluster.env}"
 OUTPUT_DIR="${OUTPUT_DIR:-/var/worktrees/.cache/tmpdir/userspace-perf-compare}"
 IPERF_METRICS="${PROJECT_ROOT}/scripts/iperf-json-metrics.py"
@@ -85,7 +86,7 @@ if (( CLI_ENV_FILE_SET == 1 )); then
 	ENV_FILE="${CLI_ENV_FILE}"
 fi
 
-if [[ ! -f "${ENV_FILE}" ]]; then
+if [[ -z "${ENV_FILE}" || ! -f "${ENV_FILE}" ]]; then
 	echo "missing env file: ${ENV_FILE}" >&2
 	exit 1
 fi
@@ -202,6 +203,16 @@ PORT_COS_CLASS="$(cos_port_class "${IPERF_PORT}")"
 PORT_COS_EXACT="no"
 PORT_COS_RATE_BPS=""
 check_iperf_port_cos_guard
+
+# #1875/#19559: serialize shared-cluster perf capture and iperf3 load under
+# the canonical cluster lock and attest build identity before measuring.
+export BPFRX_CLUSTER_ENV="${ENV_FILE}"
+_CELL_DIR="${PROJECT_ROOT}/test/incus"
+# shellcheck source=test/incus/cluster-cell.sh
+source "${_CELL_DIR}/cluster-cell.sh"
+# shellcheck source=test/incus/cluster-build-identity.sh
+source "${_CELL_DIR}/cluster-build-identity.sh"
+xpf_enter_destructive_cluster_cell "userspace-perf-compare ${ORIG_ARGS[*]:-}" "${SCRIPT_DIR}/userspace-perf-compare.sh" "${ORIG_ARGS[@]}"
 
 FW0="${INCUS_REMOTE}:${VM0}"
 FW1="${INCUS_REMOTE}:${VM1}"
@@ -586,6 +597,7 @@ wait_cli "${FW1}"
 ensure_ipv6_route
 ACTIVE_FW="$(detect_active_fw)"
 COS_STATE="$(capture_cos_state "${ACTIVE_FW}")"
+xpf_assert_cluster_build_unchanged
 
 reachability_check ipv4 "${V4_TARGET}"
 reachability_check ipv6 "${V6_TARGET}"
