@@ -454,12 +454,13 @@ the userspace dataplane admission boundary is in
   `syncSuppressesPeerTimeoutLocked` in `pkg/cluster/heartbeat_suppress.go`;
   `notePeerLiveness` in `pkg/cluster/sync_payload_caps_16041.go`;
   `handlePeerTimeout` in `pkg/cluster/heartbeat_manager.go`;
-  `docs/ha-cluster-userspace.conf:71-72`).
+  `heartbeat-interval`/`heartbeat-threshold` in `docs/ha-cluster-userspace.conf`).
 - **Legacy VRRP-backed RETH mode** (`no-private-rg-election`, unless
   `no-reth-vrrp` is also set): the 30ms default advertisement yields a
   >90ms/<120ms steady-state master-down timer for priorities 1–255; timer
   formula, not measured end-to-end restoration (`CollectRethInstances` in `pkg/vrrp/vrrp.go`;
-  `pkg/vrrp/instance_timing.go:112-128`).
+  `skewFor`, `masterDownFor`, and `vrrpInstance.masterDownLocked` in
+  `pkg/vrrp/instance_timing.go`).
 - **Native VRRPv3**: Go state machine, AF_PACKET, per-instance sockets, IPv6
   NODAD; the 30ms RETH advertisement default applies only in legacy
   VRRP-backed mode. Async GARP burst is independent of single-interface
@@ -591,8 +592,11 @@ the userspace dataplane admission boundary is in
   3 successes to recover), and use a default 5s hold-down after a state
   change. Probe-cycle budget is `ceil(targets/16) × 800ms + 500ms` slack;
   >16 targets add waves (for example, 64 unreachable targets have a 3.7s
-  cycle budget, not a sub-second bound) (`pkg/cluster/monitor.go:28-57,
-  242-276,383-398,585-600`).
+  cycle budget, not a sub-second bound) (`DefaultMonitorFailThreshold`,
+  `DefaultMonitorPassThreshold`, `DefaultMonitorHoldDown`,
+  `ipProbeConcurrency`, `ipProbeReadDeadline`, `ipProbeCycleSlack`,
+  `Monitor.evaluateTransition`, `Monitor.loop`, and `Monitor.ipCycleTimeout`
+  in `pkg/cluster/monitor.go`).
 - **Bondless RETH**: RETH uses physical-member mapping (`RethToPhysical`
   resolution) rather than Linux
   bonding. In legacy VRRP-backed mode, VRRP runs on those physical members;
@@ -670,8 +674,10 @@ the userspace dataplane admission boundary is in
 - **Planned shutdown**: legacy VRRP-backed mode sends three priority-0
   advertisements and arms a 1ms backup timer; the run-loop test requires
   MASTER advertisement within 50ms (test constraint, not SLA)
-  (`pkg/vrrp/instance.go:770-807`; `pkg/vrrp/instance_rx.go:155-173`;
-  `pkg/vrrp/instance_prio0_run_test.go:143-149`). An orderly default
+  (`vrrpInstance.resignForShutdown` in `pkg/vrrp/instance.go`;
+  `vrrpInstance.handleBackupRx` in `pkg/vrrp/instance_rx.go`;
+  `TestRun_PriorityZeroResignPromotesPeerImmediately` in
+  `pkg/vrrp/instance_prio0_run_test.go`). An orderly default
   private-RG stop with a live peer resigns every RG at weight 0 after the
   fail-closed actions, and sends a heartbeat at once. The peer normally
   promotes on that frame, even through a manual-failover hold (#18540).
@@ -681,10 +687,14 @@ the userspace dataplane admission boundary is in
   - a lone node, which skips the resign;
   - a peer carrying an aborted-transfer marker.
 
-  No end-to-end restoration bound is asserted (`pkg/daemon/daemon_run_shutdown.go:418-428`;
-  `pkg/cluster/manager.go:1026-1077`;
-  `DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` and `heartbeatReceiver.checkTimeout` in `pkg/cluster/heartbeat.go`;
-  `pkg/daemon/daemon_ha_sync.go:170-206`).
+  No end-to-end restoration bound is asserted (`Daemon.runShutdownSequence` in
+  `pkg/daemon/daemon_run_shutdown.go`; `Manager.ResignForPlannedShutdown` in
+  `pkg/cluster/planned_shutdown_resign.go`; `Manager.Stop` in
+  `pkg/cluster/manager.go`;
+  `DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` and
+  `heartbeatReceiver.checkTimeout` in `pkg/cluster/heartbeat.go`;
+  `Manager.syncSuppressesPeerTimeoutLocked` in
+  `pkg/cluster/heartbeat_suppress.go`).
 - **ISSU**: in-service software upgrade with rolling deploy.
 - **RA lifecycle**: goodbye RAs (lifetime=0) on failover/startup to
   prevent stale IPv6 ECMP routes.

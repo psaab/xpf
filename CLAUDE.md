@@ -494,7 +494,7 @@ still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
   at runtime defaults or 200ms × 5 = 1s in the deployed lab config, configured
   with `set chassis cluster heartbeat-interval <ms>` and `heartbeat-threshold <n>`
   (`DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` in `pkg/cluster/heartbeat.go`;
-  `docs/ha-cluster-userspace.conf:71-72`). <!-- mirror:private-rg-peer-loss-detection n=6 -->The receiver checks
+  `heartbeat-interval`/`heartbeat-threshold` in `docs/ha-cluster-userspace.conf`). <!-- mirror:private-rg-peer-loss-detection n=6 -->The receiver checks
   staleness every quarter heartbeat interval (interval / 4, floored at 10 ms;
   #18639), so a peer is declared within that check period of its last admitted
   heartbeat turning interval × threshold old. While session sync looks
@@ -542,7 +542,10 @@ still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
   Separately, interface/IP monitors poll each second and require 3 consecutive
   failed polls, followed by a 5s hold-down before another transition; IP sweeps
   use at most 16 concurrent 800ms probes, so more than 16 targets add probe
-  waves (`pkg/cluster/monitor.go:28-32,44-57,260-276,386-397,585-600`)
+  waves (`DefaultMonitorFailThreshold`, `DefaultMonitorPassThreshold`,
+  `DefaultMonitorHoldDown`, `ipProbeConcurrency`, `ipProbeReadDeadline`,
+  `Monitor.evaluateTransition`, `Monitor.loop`, and `Monitor.ipCycleTimeout` in
+  `pkg/cluster/monitor.go`)
 - **Unplanned peer loss — legacy VRRP-backed mode** (`no-private-rg-election`,
   unless `no-reth-vrrp` is also set): RETH VRRP advertisements default to 30ms
   only in this mode, configurable via
@@ -551,7 +554,8 @@ still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
   With a 30ms learned/current advertisement, the master-down timer is
   3×advertisement + priority skew (>90ms and <120ms for priorities 1–255);
   this is a timer value, not measured end-to-end failover latency
-  (`pkg/vrrp/instance_timing.go:112-128`).
+  (`skewFor`, `masterDownFor`, and `vrrpInstance.masterDownLocked` in
+  `pkg/vrrp/instance_timing.go`).
 - **Deafness windows and the extended master-down timer (#7579)**: in legacy
   VRRP-backed mode a BACKUP promotes when its master-down timer expires; that
   arm is deliberately UNGATED by `preempt` — RFC 5798's preempt governs
@@ -562,16 +566,21 @@ still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
   sessions and about to do VIP work. Missing the second extension produced an
   observed ~12.9s dual-owner window. `handleBackupRx` resets to the normal
   master-down timer on the first advert, so a heard peer does not pay the 3s
-  floor (`pkg/vrrp/instance.go:71-93`; `pkg/vrrp/instance_timing.go:11-41`;
-  `pkg/vrrp/instance_rx.go:151-173`)
+  floor (`deafMasterDownInterval` in `pkg/vrrp/instance.go`;
+  `vrrpInstance.initialMasterDownInterval`, `vrrpInstance.deafShieldInterval`,
+  and `vrrpInstance.masterDownAfterSyncHoldRelease` in
+  `pkg/vrrp/instance_timing.go`; `vrrpInstance.handleBackupRx` in
+  `pkg/vrrp/instance_rx.go`)
 - **Planned failover**: legacy VRRP shutdown sends three priority-0
   advertisements; the backup arms a 1ms master-down timer, and the run-loop
   test requires its MASTER advertisement within 50ms (test constraint, not an
-  SLA) (`pkg/vrrp/instance.go:770-807`; `pkg/vrrp/instance_rx.go:155-173`;
-  `pkg/vrrp/instance_prio0_run_test.go:143-149`). Private-RG operator failover
+  SLA) (`vrrpInstance.resignForShutdown` in `pkg/vrrp/instance.go`;
+  `vrrpInstance.handleBackupRx` in `pkg/vrrp/instance_rx.go`;
+  `TestRun_PriorityZeroResignPromotesPeerImmediately` in
+  `pkg/vrrp/instance_prio0_run_test.go`). Private-RG operator failover
   uses an explicit peer-transfer/resignation path, not peer-loss heartbeat
-  detection (`pkg/cluster/failover.go:447-450`;
-  `pkg/cluster/election.go:1021-1042`). An orderly default private-RG shutdown
+  detection (`Manager.RequestPeerFailover` in `pkg/cluster/failover.go`;
+  `peerYieldedOwnership` in `pkg/cluster/election.go`). An orderly default private-RG shutdown
   with a live peer calls `d.cluster.ResignForPlannedShutdown()`
   (`pkg/cluster/planned_shutdown_resign.go`) BEFORE `d.cluster.Stop()`
   (`Manager.Stop` in `pkg/cluster/manager.go`), installing the resign debt on
@@ -596,9 +605,10 @@ still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
 - **Sync hold**: VRRP starts with `preempt=false`; both VRRP and the no-RETH/private-RG
   startup paths use a 30s safety timeout (released early when bulk sync
   completes); `preemptNowCh` triggers instant VRRP preemption
-  (`pkg/daemon/daemon_run_bringup.go:260-273`;
-  `pkg/daemon/daemon_ha_noreth_hold.go:42-53`;
-  `pkg/vrrp/manager.go:355-379`). Sync-hold release preempt is now peer-priority
+  (`Daemon.initManagers` in `pkg/daemon/daemon_run_bringup.go`;
+  `noRethSyncHoldTimeout` and `Daemon.armNoRethSyncHold` in
+  `pkg/daemon/daemon_ha_noreth_hold.go`; `Manager.SetSyncHold` and
+  `Manager.ReleaseSyncHold` in `pkg/vrrp/manager.go`). Sync-hold release preempt is now peer-priority
   gated (#2082): the non-force `preemptNowCh` shortcut becomes MASTER only on a
   STRICTLY higher effective priority than the last-observed master (RFC 5798
   §6.4.2); `ForceRGMaster` (force=true) and priority-0 takeover (ungated
@@ -613,11 +623,11 @@ still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
   (`DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` and `heartbeatReceiver.checkTimeout` in `pkg/cluster/heartbeat.go`;
   `startHeartbeatWithRetryForEpoch` and `startHeartbeatForCommsEpoch` in `pkg/daemon/daemon_ha_sync.go`;
   `pkg/cluster/heartbeat_suppress.go`;
-  `docs/ha-cluster-userspace.conf:71-72`)
+  `heartbeat-interval`/`heartbeat-threshold` in `docs/ha-cluster-userspace.conf`)
 - **Session sync connect**: immediate first dial, 1s retry (`SessionSync.fabricConnectLoop` in `pkg/cluster/sync_conn.go`)
 - **Event debounce**: 500ms for cluster state → VRRP priority updates in
   legacy VRRP-backed mode only; skipped when RETH VRRP is suppressed
-  (`pkg/daemon/daemon_ha.go:782-824`)
+  (`Daemon.handleClusterEventMerged` in `pkg/daemon/daemon_ha.go`)
 
 ### Shutdown
 - FRR reloads run `frr-reload.py` DIRECTLY (15s context per leg) — NEVER `systemctl reload frr`: FRR 10.6's ExecReload bounces watchfrr (the unit MainPID), which parks frr.service in a 2-min stop-sigterm and ends in systemd SIGKILLing FRR (#1880)
