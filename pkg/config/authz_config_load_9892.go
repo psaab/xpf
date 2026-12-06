@@ -329,9 +329,7 @@ func LoadMutationLines(content string) ([]string, error) {
 			// keep their verbatim adjudication.
 			if fields[0] == "set" {
 				parts, quoted := lexConfigMutationLine9938(line)
-				for _, p := range executedMutationPaths16598(nil, parts, quoted) {
-					lines = append(lines, "set "+p)
-				}
+				lines = append(lines, executedMutationSetLines(nil, parts, quoted)...)
 			}
 		}
 		return lines, nil

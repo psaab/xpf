@@ -324,20 +324,32 @@ and use it. What is worth stating plainly is that it happens **immediately and
 in the same session**, and that the narrowing row is what makes a mid-session
 revocation of a class's permissions actually effective.
 
-**Superseded in part by #16080.** Since #16080 a class holding `configure`
-without `all`/`super-user` (PermAll) can no longer do the thing the paragraph
-above relies on: mutations at or below `system login`,
-`system root-authentication`, and `system services web-management api-auth`
-(plus the legacy `system services rest api-auth` spelling) are denied by name
-in the shared `AuthorizeConfigMutation` decision on the CLI, gRPC, and REST
-surfaces — including `load`, group-expanded, embedded
-`change-configuration`, and whole-candidate (`override`/`rollback`) forms.
-Only a PermAll class may rewrite login/root/api credentials; a
-`*-configuration` allow cannot waive the fence. The commit advisory for a
-configure-without-super-user class now says so by name. The mid-session
-widening row above therefore no longer holds for credential paths: widening
-one's own class (`set system login class …`) is itself a fenced credential
-mutation.
+**Superseded in part by #16080 and #19258.** Since #16080 (extended by #19258)
+a class holding `configure` without `all`/`super-user` (PermAll) can no longer
+do the thing the paragraph above relies on: mutations at or below `system login`,
+`system root-authentication`, `system services web-management api-auth` (plus
+the legacy `system services rest api-auth` spelling), `system archival`, and
+`security ssh-known-hosts` — as well as ancestor mutations (`system`, `security`,
+`system services`, `system services web-management`, `system services rest`)
+that can rewrite or remove them — are denied by name in the shared
+`AuthorizeConfigMutation` decision on the CLI, gRPC, and REST surfaces,
+including `load`, group-expanded, embedded `change-configuration`, commit
+removal, and whole-candidate (`override`/`rollback`) forms. Only a PermAll
+class may rewrite login/root/api credentials or configure config archival / SSH
+host-key trust; a `*-configuration` allow cannot waive the fence. Archival
+continues to serialize the unredacted active configuration (`Store.ShowActive()`)
+so disaster-recovery backups remain restorable, which is why mutating archival
+destinations (`system archival`) or the root `scp` host-key trust anchor
+(`security ssh-known-hosts`) shares the PermAll tier rather than PermConfig.
+Note the boundary with #4099/#4111: custom classes holding `PermAll`
+(`all`/`super-user`) remain secret-redacted on interactive `show`, but are
+admitted by the #16080/#19258 `PermAll` write tier, so any custom `PermAll`
+class hardened via `deny-configuration` must explicitly deny `system archival`
+and `security ssh-known-hosts` alongside credential paths.
+The commit advisory for a configure-without-super-user class now says so by
+name. The mid-session widening row above therefore no longer holds for
+credential paths: widening one's own class (`set system login class …`) is
+itself a fenced credential mutation.
 
 ### Where the class is enforced — per control surface (#5561)
 
@@ -1781,6 +1793,10 @@ for any class) and the always-redacted REST/gRPC `ShowConfig` path (#4051).
 The redaction predicate is `CLI.showConfigRedacted()`
 (`pkg/cli/permissions.go`): it selects between cleartext and `*Redacted`
 configstore renderers by the exact login-class identity, not by `PermAll`.
+Because the #16080/#19258 mutation surcharge gates at `PermAll` (not exact
+class identity), a custom `PermAll` class hardened with `deny-configuration`
+must explicitly deny `system archival` and `security ssh-known-hosts` alongside
+credential paths if it is not meant to configure unredacted archival backups.
 
 The built-in `super-user` class retains the console cleartext exception; this
 preserves the root operator's ability to copy secrets, and any account assigned

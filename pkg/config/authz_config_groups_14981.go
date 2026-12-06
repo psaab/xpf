@@ -33,6 +33,14 @@ func authorizeExpandedCredentialDiff16080(cfg *Config, class string, lines []str
 				break
 			}
 		}
+		// #19258: a group wildcard (e.g. `<change-*> { commands ... }`) can
+		// materialize an embedded `change-configuration commands` payload only
+		// after group expansion. Route expanded payloads through
+		// AuthorizeConfigMutation so authorizeEmbeddedChangeConfig9939 checks
+		// every inner command against the #16080/#19258 surcharge too.
+		if !touches && len(embeddedChangeConfigCommands9939(parts, quoted)) > 0 {
+			touches = true
+		}
 		if !touches {
 			continue
 		}
@@ -414,28 +422,24 @@ func authorizeRemovedLines16784(cfg *Config, class string, candidate, active *Co
 		if path == "" {
 			continue
 		}
-		if !restricted {
-			// Surcharged-only class (#16080): only credential-touching
-			// removals are priced, through the mutation gate so the
-			// fence (including its ancestor leg) decides.
+		if fenced16080 {
+			// Surcharged class (#16080/#19258): credential/archival/ssh-known-hosts
+			// removals must be refused even when the class also carries
+			// *-configuration regexes that would otherwise allow the path.
 			parts, quoted, _ := lexConfigMutationLineStrict15167(line)
 			paths, gated := configMutationPaths(nil, parts, quoted)
-			if !gated {
-				continue
-			}
-			touches := false
-			for _, p := range paths {
-				if CredentialPathTouches16080(p) {
-					touches = true
-					break
+			if gated {
+				for _, p := range paths {
+					if CredentialPathTouches16080(p) {
+						if err := AuthorizeConfigMutation(cfg, class, nil, line); err != nil {
+							return err
+						}
+						break
+					}
 				}
 			}
-			if !touches {
-				continue
-			}
-			if err := AuthorizeConfigMutation(cfg, class, nil, line); err != nil {
-				return err
-			}
+		}
+		if !restricted {
 			continue
 		}
 		if decision := rules.Evaluate(path); !decision.Allowed {

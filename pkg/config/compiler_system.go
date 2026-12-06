@@ -1927,7 +1927,7 @@ func loginClassAdvisoryWarnings(cfg *Config) []string {
 			}
 		}
 		if holdsConfig && !holdsAll {
-			msg += "; this class holds configure without super-user (all), so it cannot rewrite login/root/api credentials: mutations under system login, system root-authentication, and system services web-management api-auth are denied and require a super-user (all) class (#16080)"
+			msg += "; this class holds configure without super-user (all), so it cannot rewrite login/root/api credentials or config archival / SSH host-key trust: mutations under system login, system root-authentication, system services web-management api-auth, system archival, and security ssh-known-hosts are denied and require a super-user (all) class (#16080, #19258)"
 		}
 		if len(widened) > 0 {
 			sort.Strings(widened)

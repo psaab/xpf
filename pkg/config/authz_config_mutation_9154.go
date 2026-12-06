@@ -53,11 +53,12 @@ var configMutationVerbs = map[string]bool{
 }
 
 // credentialConfigPrefixes16080 are the configuration path PREFIXES whose
-// mutation rewrites a login, root, or API credential (#16080). A class
-// holding PermConfig without PermAll may not mutate at or below any of
-// them — not even when it authored no *-configuration regexes, and not
-// even when its regexes would allow the path. Only PermAll (the built-in
-// super-user, or a custom class whose authored tokens include all /
+// mutation rewrites a login, root, or API credential (#16080), or configures
+// unredacted configuration archival and its SSH host-key trust anchor
+// (#19258). A class holding PermConfig without PermAll may not mutate at or
+// below any of them — not even when it authored no *-configuration regexes,
+// and not even when its regexes would allow the path. Only PermAll (the
+// built-in super-user, or a custom class whose authored tokens include all /
 // super-user, which mapJunosPermissions folds to PermAll) may do so; the
 // empty (no-RBAC) class bypass retains its existing meaning because
 // authorizeConfigMutationDepth9939 returns before this check for
@@ -72,11 +73,23 @@ var configMutationVerbs = map[string]bool{
 // Both api-auth spellings are fenced: the current
 // `system services web-management api-auth` and the legacy
 // `system services rest api-auth` shape the redaction census still carries.
+//
+// #19258: `system archival` (remote `archive-sites` + `transfer-on-commit` /
+// `transfer-interval` and local `archive-dir`) causes the root daemon to
+// stage and upload `Store.ShowActive()` unredacted for DR restoration
+// (password crypt hashes, bcrypt API verifiers, IKE PSKs, cluster auth key,
+// SNMP communities), and `security ssh-known-hosts` populates the root
+// daemon's `ssh_known_hosts` trust file consumed by `scpArchiveTransfer`.
+// Allowing a non-PermAll configure class to commit both lets it exfiltrate
+// the complete unredacted active configuration to a host it controls,
+// defeating both #16080 and the #4099/#4111 read-redaction boundary.
 var credentialConfigPrefixes16080 = [][]string{
 	{"system", "login"},
 	{"system", "root-authentication"},
 	{"system", "services", "web-management", "api-auth"},
 	{"system", "services", "rest", "api-auth"},
+	{"system", "archival"},
+	{"security", "ssh-known-hosts"},
 }
 
 // credentialConfigPathHit16080 reports the fence prefix the (space-joined,
@@ -115,14 +128,14 @@ func credentialConfigPathsHit16080(paths []string) string {
 }
 
 // CredentialPathTouches16080 reports whether mutating `path` can reach a
-// credential stanza: the path is at/below a fence prefix, OR it is a
-// proper ANCESTOR of one (`system`, `system services`,
-// `system services web-management`, `system services rest`). An ancestor
-// mutation — `delete system`, `deactivate system login`,
-// `rename system to …`, `copy … to system` — rewrites or removes the
-// credential subtree beneath it even though the typed path itself never
-// names the fence. The direct-path check alone missed that leg
-// (#16080 fold). Exported for candidate-diff scoping in
+// fenced credential/archival/SSH-trust stanza: the path is at/below a fence
+// prefix, OR it is a proper ANCESTOR of one (`system`, `system services`,
+// `system services web-management`, `system services rest`, `security`). An
+// ancestor mutation — `delete system`, `delete security`,
+// `deactivate system login`, `rename system to …`, `copy … to system` —
+// rewrites or removes the fenced subtree beneath it even though the typed
+// path itself never names the fence. The direct-path check alone missed that
+// leg (#16080 fold, #19258). Exported for candidate-diff scoping in
 // authorizeExpandedTree14981.
 func CredentialPathTouches16080(path string) bool {
 	if credentialConfigPathHit16080(path) != "" {
@@ -537,13 +550,12 @@ func AuthorizeConfigMutationOnCandidate(cfg *Config, class string, editPath []st
 // `^system login` nor the plain substring `system login`, so a restricted
 // class committed a super-user account past its deny-configuration fence.
 //
-// executedMutationPaths16598 returns the paths the store will actually
-// act on for a `set` line: apply the parsed line (edit-path resolved,
-// exactly as the store applies it) to a scratch tree and render it back
-// with FormatSet. nil means the decomposition did not apply (not a set
-// verb, or the tokens cannot be faithfully re-parsed) and the caller
-// keeps the joined path as its floor.
-func executedMutationPaths16598(editPath, parts []string, quoted []bool) []string {
+// executedMutationSetLines renders the individual flat `set ...` statements a
+// `set` line executes after schema-arity splitting (#16598), preserving
+// FormatSet quoting/escaping (#17689) so callers that re-lex the lines
+// (LoadMutationLines -> AuthorizeConfigMutation) keep exact token boundaries.
+// Returns nil when the line does not split into more than one statement.
+func executedMutationSetLines(editPath, parts []string, quoted []bool) []string {
 	if len(parts) == 0 || parts[0] != "set" {
 		return nil
 	}
@@ -601,10 +613,35 @@ func executedMutationPaths16598(editPath, parts []string, quoted []bool) []strin
 		if len(fields) < 2 || fields[0] != "set" {
 			continue
 		}
-		out = append(out, strings.TrimSpace(strings.TrimPrefix(line, "set ")))
+		out = append(out, line)
 	}
 	if len(out) <= 1 {
 		return nil
+	}
+	return out
+}
+
+// executedMutationPaths16598 returns the canonical, unquoted paths the store
+// will actually act on for a split `set` line (#16598, #19258): apply the
+// parsed line (edit-path resolved, exactly as the store applies it) to a
+// scratch tree, render it back with FormatSet, and re-lex each statement via
+// canonicalConfigPathTokens17830 so authored quotes on non-final container
+// keywords (e.g. `set system domain-search x "archival" ...` or
+// `set apply-groups g "security" "ssh-known-hosts" ...`) cannot hide a fenced
+// or denied path from token-boundary matching. nil means the decomposition did
+// not apply and the caller keeps the joined path as its floor.
+func executedMutationPaths16598(editPath, parts []string, quoted []bool) []string {
+	lines := executedMutationSetLines(editPath, parts, quoted)
+	if len(lines) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if tokens, ok := canonicalConfigPathTokens17830(line); ok && len(tokens) > 0 {
+			out = append(out, strings.Join(tokens, " "))
+			continue
+		}
+		out = append(out, strings.TrimSpace(strings.TrimPrefix(line, "set ")))
 	}
 	return out
 }
@@ -965,13 +1002,13 @@ func authorizeConfigMutationDepth9939(cfg *Config, class string, editPath []stri
 		!ClassHasPermission(cfg, class, PermAll) {
 		return fmt.Errorf("permission denied: login class %q denies %s under %q (%s)",
 			class, parts[0], configAuditRoot(adjudicatedPaths16598[0]),
-			"credential path "+hit+" requires the super-user permission (all), not merely configure (#16080)")
+			"credential/archival path "+hit+" requires the super-user permission (all), not merely configure (#16080/#19258)")
 	}
 	if credentialConfigPathsTouch16080(adjudicatedPaths16598) &&
 		!ClassHasPermission(cfg, class, PermAll) {
 		return fmt.Errorf("permission denied: login class %q denies %s under %q (%s)",
 			class, parts[0], configAuditRoot(adjudicatedPaths16598[0]),
-			"mutation of a credential ancestor can rewrite login/root/api credentials and requires the super-user permission (all), not merely configure (#16080)")
+			"mutation of a credential/archival ancestor can rewrite login/root/api credentials or archival/ssh-known-hosts and requires the super-user permission (all), not merely configure (#16080/#19258)")
 	}
 	if !ok {
 		// #16080: still adjudicate an embedded change-configuration

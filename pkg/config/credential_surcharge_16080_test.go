@@ -205,6 +205,8 @@ func TestCredentialSurchargeAncestorMutations16080(t *testing.T) {
 		// `system` itself is refused by the executor's collision guard,
 		// so it carries no sound ancestor-destination cell.)
 		"copy system login user operator to user eve",
+		// #19258: `security` is now an ancestor of `security ssh-known-hosts`.
+		"delete security",
 	}
 	for _, line := range denied {
 		if err := AuthorizeConfigMutation(cfg, "limited", nil, line); err == nil {
@@ -215,7 +217,8 @@ func TestCredentialSurchargeAncestorMutations16080(t *testing.T) {
 	// share only a string prefix, stay allowed.
 	allowed := []string{
 		"delete interfaces",
-		"delete security",
+		"delete security policies",
+		"delete security zones",
 		"rename interfaces to interfaces2",
 		"set system services web-management https system-generated-certificate",
 	}

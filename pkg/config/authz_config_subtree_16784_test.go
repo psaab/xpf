@@ -47,7 +47,10 @@ system {
 func cfg16784(t *testing.T, allow, deny string) *Config {
 	t.Helper()
 	var b strings.Builder
-	b.WriteString("system { login { class limited { permissions [ configure view ]; ")
+	// #19258: `security` is a fenced ancestor of `security ssh-known-hosts`
+	// for non-PermAll classes, so isolate #16784/#17830's regex subtree and
+	// commit-removal tests on a PermAll class carrying *-configuration regexes.
+	b.WriteString("system { login { class limited { permissions [ all ]; ")
 	if allow != "" {
 		b.WriteString("allow-configuration \"" + allow + "\"; ")
 	}
@@ -161,10 +164,12 @@ security {
 	if err := AuthorizeConfigMutationOnCandidate(cfg, "limited", nil, "delete security", nil); err != nil {
 		t.Errorf("nil-candidate ancestor delete changed the per-line verdict: %v", err)
 	}
-	// No-regex and empty classes unaffected even with a candidate.
-	unrestricted := classWithConfigRegex9154(t, "", "")
+	// No-regex PermAll and empty classes unaffected even with a candidate
+	// (#19258: non-PermAll classes are now fenced on `security` because it is
+	// an ancestor of `security ssh-known-hosts`).
+	unrestricted := cfg16080(t, "limited", "all")
 	if err := AuthorizeConfigMutationOnCandidate(unrestricted, "limited", nil, "delete security", candidate16784(t)); err != nil {
-		t.Errorf("no-regex class refused an ancestor delete: %v", err)
+		t.Errorf("no-regex PermAll class refused an ancestor delete: %v", err)
 	}
 	if err := AuthorizeConfigMutationOnCandidate(cfg, "", nil, "delete security", candidate16784(t)); err != nil {
 		t.Errorf("empty class refused an ancestor delete: %v", err)
