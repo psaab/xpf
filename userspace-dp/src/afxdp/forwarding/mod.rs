@@ -679,3 +679,8 @@ mod tests_nat_scope_15118;
 #[cfg(test)]
 #[path = "tests_doc_attachment_17234.rs"]
 mod tests_doc_attachment_17234;
+// #19229: carrier-down static gateway fallback, link-aware gateway inference,
+// and LPM descent parity across IPv4 and IPv6.
+#[cfg(test)]
+#[path = "tests_linkdown_static_fallback_19229.rs"]
+mod tests_linkdown_static_fallback_19229;

@@ -5773,12 +5773,11 @@ fn adopted_cluster_terminal_live_fib_shape_16217() {
                 next_hops: vec![],
                 discard: true,
                 reject: false,
-                cluster_terminal: true,
+                flags: crate::afxdp::ROUTE_FLAG_CLUSTER_TERMINAL,
                 next_table: String::new(),
                 preference: 200,
                 mtu: 0,
                 rule_priority: 0,
-                next_table_route: false,
             }],
         );
         let dyn_map = Arc::new(ShardedNeighborMap::new());
@@ -6047,12 +6046,11 @@ fn gate_falls_back_to_stored_forward_candidate_on_standby_fib_16217() {
                 next_hops: vec![],
                 discard: true,
                 reject: false,
-                cluster_terminal: true,
+                flags: crate::afxdp::ROUTE_FLAG_CLUSTER_TERMINAL,
                 next_table: String::new(),
                 preference: 200,
                 mtu: 0,
                 rule_priority: 0,
-                next_table_route: false,
             }],
         );
         // Premise: plain re-resolution IS the cluster terminal.
@@ -26773,12 +26771,11 @@ fn connected_owner_static_route_does_not_claim_16217() {
             next_hops: vec![],
             discard: false,
             reject: false,
-            cluster_terminal: false,
+            flags: 0,
             next_table: String::new(),
             preference: 10,
             mtu: 1500,
             rule_priority: 0,
-            next_table_route: false,
         }],
     );
     let target = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));

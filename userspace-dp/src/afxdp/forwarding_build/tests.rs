@@ -6140,7 +6140,7 @@ fn ipv4_mapped_ipv6_routes_install_in_inet6_without_family_mismatch_19219() {
         .expect("inet6.0 table must be populated");
     assert_eq!(inet6.len(), 2, "expected both IPv4-mapped IPv6 routes in inet6.0");
     assert!(
-        inet6.iter().all(|r| r.discard && !r.cluster_terminal),
+        inet6.iter().all(|r| r.discard && !r.cluster_terminal()),
         "mapped routes must remain non-cluster-terminal discards"
     );
 }

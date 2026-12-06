@@ -787,6 +787,14 @@ pub(super) fn populate_interfaces(
     let mut unit_config_names: BTreeMap<i32, String> = BTreeMap::new();
     let mut contested_config_name_ifindexes: std::collections::BTreeSet<i32> =
         std::collections::BTreeSet::new();
+    // #19229: peer-owned HA interfaces (`connected_rg_peer_owned == true`)
+    // never transmit locally — HA enforcement demotes them to `HAInactive`
+    // and fabric-redirects to the active peer, which evaluates its own local
+    // carrier state. Track peer-owned ifindexes so a standby node whose local
+    // RETH physical NIC lost carrier (causing the RG failover) does not treat
+    // the peer-owned RETH as carrier-down in its FIB.
+    let mut peer_owned_ifindexes: std::collections::BTreeSet<i32> =
+        std::collections::BTreeSet::new();
 
     // #12646: Go merges physical + unit overrides into an effective per-unit
     // set, keyed by the logical unit name. A unit-0 row shares its ifindex with
@@ -1233,6 +1241,7 @@ pub(super) fn populate_interfaces(
         let (connected_table_v4, connected_table_v6) =
             connected_route_tables(&iface.routing_instance);
         if iface.connected_rg_peer_owned && iface.redundancy_group > 0 {
+            peer_owned_ifindexes.insert(iface.ifindex);
             state.peer_owned_rgs.insert(iface.redundancy_group);
         }
         // #5659/#14662: track whether this interface registered at least one
@@ -1702,6 +1711,10 @@ pub(super) fn populate_interfaces(
         }
         empty_zone_host_inbound_sentinels.insert(*ifindex);
         state.ifindex_host_inbound.entry(*ifindex).or_insert_with(|| crate::afxdp::types::ZoneHostInbound { ndp_excluded: true, ..Default::default() });
+    }
+
+    for ifindex in &peer_owned_ifindexes {
+        state.egress_link_down.remove(ifindex);
     }
 
     // #16061: the config-name refusal must be OBSERVABLE for the same reason

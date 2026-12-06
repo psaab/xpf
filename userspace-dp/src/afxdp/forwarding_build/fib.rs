@@ -59,6 +59,7 @@ trait FibFamily: Copy {
         ifindex: i32,
         logical_interface_id: u64,
         tunnel_endpoint_id: u16,
+        link_down: bool,
         weight: u32,
     ) -> Self::NextHop;
 }
@@ -113,6 +114,7 @@ impl FibFamily for V4Family {
         ifindex: i32,
         logical_interface_id: u64,
         tunnel_endpoint_id: u16,
+        link_down: bool,
         weight: u32,
     ) -> Self::NextHop {
         RouteNextHopV4 {
@@ -120,6 +122,7 @@ impl FibFamily for V4Family {
             ifindex,
             logical_interface_id,
             tunnel_endpoint_id,
+            link_down,
             weight,
         }
     }
@@ -170,6 +173,7 @@ impl FibFamily for V6Family {
         ifindex: i32,
         logical_interface_id: u64,
         tunnel_endpoint_id: u16,
+        link_down: bool,
         weight: u32,
     ) -> Self::NextHop {
         RouteNextHopV6 {
@@ -177,6 +181,7 @@ impl FibFamily for V6Family {
             ifindex,
             logical_interface_id,
             tunnel_endpoint_id,
+            link_down,
             weight,
         }
     }
@@ -478,6 +483,12 @@ fn route_member_weight(route: &RouteSnapshot, index: usize) -> u32 {
 type RecursiveTargetV4 = (Ipv4Addr, i32, u16, u32);
 type RecursiveTargetV6 = (Ipv6Addr, i32, u16, u32);
 
+#[derive(Clone, Copy)]
+struct RecursivePolicy {
+    min_prefix_len: u8,
+    allow_link_down: bool,
+}
+
 // #16130 NOT genericized: `recursive_static_target_v4`/`_v6` are not
 // diff-verified twins. The v6 body carries the unicast-link-local
 // recursion refusal and the `blocks_walk_up` terminal marker (returning
@@ -497,6 +508,7 @@ fn recursive_static_target_v4<'a>(
     visited: &mut [Option<Ipv4Addr>; MAX_RECURSIVE_STATIC_DEPTH],
     depth: usize,
     work: &mut usize,
+    policy: RecursivePolicy,
 ) -> Vec<RecursiveTargetV4> {
     if depth >= MAX_RECURSIVE_STATIC_DEPTH || visited[..depth].contains(&Some(ip)) || *work == 0 {
         return Vec::new();
@@ -507,7 +519,7 @@ fn recursive_static_target_v4<'a>(
         return Vec::new();
     };
     let address = u32::from(ip);
-    for prefix_len in (0..=32).rev() {
+    for prefix_len in (usize::from(policy.min_prefix_len)..=32).rev() {
         let mask = if prefix_len == 0 {
             0
         } else {
@@ -560,19 +572,39 @@ fn recursive_static_target_v4<'a>(
                             .get(&ifindex)
                             .copied()
                             .unwrap_or(0);
-                        expanded.push((gateway.unwrap_or(ip), ifindex, endpoint, weight));
+                        // #19229: skip a carrier-down explicit egress (or
+                        // keepalive-down tunnel) during live recursion; the
+                        // fallback pass (`allow_link_down`) retains it so LPM
+                        // can fall back instead of collapsing to ifindex 0.
+                        if policy.allow_link_down
+                            || !crate::afxdp::forwarding::next_hop_link_down(
+                                state, ifindex, endpoint,
+                            )
+                        {
+                            expanded.push((gateway.unwrap_or(ip), ifindex, endpoint, weight));
+                        }
                     }
                     continue;
                 }
                 let Some(gateway) = gateway else {
                     continue;
                 };
-                if let Some((ifindex, endpoint)) =
-                    infer_connected_route_target_v4(state, gateway, table)
-                {
+                if let Some((ifindex, endpoint)) = infer_connected_route_target_v4_inner(
+                    state,
+                    gateway,
+                    table,
+                    policy.allow_link_down,
+                ) {
                     expanded.push((gateway, ifindex, endpoint, weight));
                     continue;
                 }
+                let child_min_prefix_len = if !policy.allow_link_down
+                    && infer_connected_route_target_v4_inner(state, gateway, table, true).is_some()
+                {
+                    1
+                } else {
+                    0
+                };
                 if depth + 1 < MAX_RECURSIVE_STATIC_DEPTH {
                     excluded_routes[depth + 1] = Some(route);
                 }
@@ -587,6 +619,10 @@ fn recursive_static_target_v4<'a>(
                     visited,
                     depth + 1,
                     work,
+                    RecursivePolicy {
+                        min_prefix_len: child_min_prefix_len,
+                        allow_link_down: policy.allow_link_down,
+                    },
                 );
                 if depth + 1 < MAX_RECURSIVE_STATIC_DEPTH {
                     excluded_routes[depth + 1] = None;
@@ -631,6 +667,7 @@ fn recursive_static_target_v6<'a>(
     visited: &mut [Option<Ipv6Addr>; MAX_RECURSIVE_STATIC_DEPTH],
     depth: usize,
     work: &mut usize,
+    policy: RecursivePolicy,
 ) -> Vec<RecursiveTargetV6> {
     // Link-local next hops have no global table scope and must never recurse.
     if ip.is_unicast_link_local()
@@ -646,7 +683,7 @@ fn recursive_static_target_v6<'a>(
         return Vec::new();
     };
     let address = u128::from(ip);
-    for prefix_len in (0..=128).rev() {
+    for prefix_len in (usize::from(policy.min_prefix_len)..=128).rev() {
         let mask = if prefix_len == 0 {
             0
         } else {
@@ -700,7 +737,15 @@ fn recursive_static_target_v6<'a>(
                             .get(&ifindex)
                             .copied()
                             .unwrap_or(0);
-                        expanded.push((gateway.unwrap_or(ip), ifindex, endpoint, weight));
+                        // #19229: v6 twin — skip carrier-down explicit egresses
+                        // (or keepalive-down tunnels) during live recursion.
+                        if policy.allow_link_down
+                            || !crate::afxdp::forwarding::next_hop_link_down(
+                                state, ifindex, endpoint,
+                            )
+                        {
+                            expanded.push((gateway.unwrap_or(ip), ifindex, endpoint, weight));
+                        }
                     }
                     continue;
                 }
@@ -711,12 +756,22 @@ fn recursive_static_target_v6<'a>(
                     blocks_walk_up = true;
                     continue;
                 }
-                if let Some((ifindex, endpoint)) =
-                    infer_connected_route_target_v6(state, gateway, table)
-                {
+                if let Some((ifindex, endpoint)) = infer_connected_route_target_v6_inner(
+                    state,
+                    gateway,
+                    table,
+                    policy.allow_link_down,
+                ) {
                     expanded.push((gateway, ifindex, endpoint, weight));
                     continue;
                 }
+                let child_min_prefix_len = if !policy.allow_link_down
+                    && infer_connected_route_target_v6_inner(state, gateway, table, true).is_some()
+                {
+                    1
+                } else {
+                    0
+                };
                 if depth + 1 < MAX_RECURSIVE_STATIC_DEPTH {
                     excluded_routes[depth + 1] = Some(route);
                 }
@@ -731,6 +786,10 @@ fn recursive_static_target_v6<'a>(
                     visited,
                     depth + 1,
                     work,
+                    RecursivePolicy {
+                        min_prefix_len: child_min_prefix_len,
+                        allow_link_down: policy.allow_link_down,
+                    },
                 );
                 if depth + 1 < MAX_RECURSIVE_STATIC_DEPTH {
                     excluded_routes[depth + 1] = None;
@@ -798,6 +857,7 @@ fn recursive_gateway_target_v4<'a>(
     names: &BTreeMap<String, i32>,
     linux_names: &BTreeMap<String, i32>,
     excluded_route: &'a RouteSnapshot,
+    policy: RecursivePolicy,
 ) -> Vec<RecursiveTargetV4> {
     recursive_gateway_target_generic(ip, excluded_route, |ip, excluded_routes, visited, work| {
         recursive_static_target_v4(
@@ -811,6 +871,7 @@ fn recursive_gateway_target_v4<'a>(
             visited,
             0,
             work,
+            policy,
         )
     })
 }
@@ -823,6 +884,7 @@ fn recursive_gateway_target_v6<'a>(
     names: &BTreeMap<String, i32>,
     linux_names: &BTreeMap<String, i32>,
     excluded_route: &'a RouteSnapshot,
+    policy: RecursivePolicy,
 ) -> Vec<RecursiveTargetV6> {
     recursive_gateway_target_generic(ip, excluded_route, |ip, excluded_routes, visited, work| {
         recursive_static_target_v6(
@@ -836,6 +898,7 @@ fn recursive_gateway_target_v6<'a>(
             visited,
             0,
             work,
+            policy,
         )
     })
 }
@@ -939,6 +1002,10 @@ pub(super) fn populate_routes(
                 } else {
                     String::new()
                 };
+                let all_next_hops_link_down = !route.discard
+                    && !route.reject
+                    && !next_hops.is_empty()
+                    && next_hops.iter().all(|nh| nh.link_down);
                 state
                     .routes_v4
                     .entry(table)
@@ -948,12 +1015,15 @@ pub(super) fn populate_routes(
                         next_hops,
                         discard: route.discard,
                         reject: route.reject,
-                        cluster_terminal: route.cluster_terminal,
+                        flags: crate::afxdp::types::route_entry_flags(
+                            route.cluster_terminal,
+                            route.next_table_route,
+                            all_next_hops_link_down,
+                        ),
                         next_table: entry_next_table,
                         preference: route.preference,
                         mtu: route.mtu as u32,
                         rule_priority: route.rule_priority,
-                        next_table_route: route.next_table_route,
                     });
             }
             continue;
@@ -1016,6 +1086,10 @@ pub(super) fn populate_routes(
                 } else {
                     String::new()
                 };
+                let all_next_hops_link_down = !route.discard
+                    && !route.reject
+                    && !next_hops.is_empty()
+                    && next_hops.iter().all(|nh| nh.link_down);
                 state
                     .routes_v6
                     .entry(table)
@@ -1025,12 +1099,15 @@ pub(super) fn populate_routes(
                         next_hops,
                         discard: route.discard,
                         reject: route.reject,
-                        cluster_terminal: route.cluster_terminal,
+                        flags: crate::afxdp::types::route_entry_flags(
+                            route.cluster_terminal,
+                            route.next_table_route,
+                            all_next_hops_link_down,
+                        ),
                         next_table: entry_next_table,
                         preference: route.preference,
                         mtu: route.mtu as u32,
                         rule_priority: route.rule_priority,
-                        next_table_route: route.next_table_route,
                     });
             }
             continue;
@@ -1323,11 +1400,17 @@ fn resolve_route_next_hops_with_routes<F: FibFamily>(
                         })
                         .or(interface.as_deref())
                         .unwrap_or("");
+                    let link_down = crate::afxdp::forwarding::next_hop_link_down(
+                        state,
+                        ifindex,
+                        tunnel_endpoint_id,
+                    );
                     F::make_next_hop(
                         next_hop,
                         ifindex,
                         crate::afxdp::types::ecmp_logical_interface_id(logical_interface),
                         tunnel_endpoint_id,
+                        link_down,
                         weight.saturating_mul(recursive_weight),
                     )
                 },
@@ -1451,6 +1534,17 @@ fn resolve_next_hop_target_v4(
     if let Some((ifindex, endpoint)) = infer_connected_route_target_v4(state, ip, table) {
         return vec![(Some(ip), ifindex, endpoint, 1)];
     }
+    let has_any_link_down =
+        !state.egress_link_down.is_empty() || !state.tunnel_endpoints_down.is_empty();
+    let down_connected = has_any_link_down
+        .then(|| infer_connected_route_target_v4_inner(state, ip, table, true))
+        .flatten();
+    // #19229: when a bare gateway sits on a carrier-down connected subnet,
+    // disallow recursive resolution through `/0` (`min_prefix_len = 1`) so it
+    // never bypasses same-prefix backups/terminals or covering discard/reject
+    // routes; if no specific route covers it, retain the carrier-down binding
+    // so lookup-time LPM descends cleanly.
+    let min_prefix_len = u8::from(down_connected.is_some());
     let expanded = recursive_gateway_target_v4(
         state,
         recursive_routes,
@@ -1459,15 +1553,48 @@ fn resolve_next_hop_target_v4(
         names,
         linux_names,
         excluded_route,
+        RecursivePolicy {
+            min_prefix_len,
+            allow_link_down: false,
+        },
     );
-    if expanded.is_empty() {
-        vec![(Some(ip), 0, 0, 1)]
-    } else {
-        expanded
+    if !expanded.is_empty() {
+        return expanded
             .into_iter()
             .map(|(gateway, ifindex, endpoint, weight)| (Some(gateway), ifindex, endpoint, weight))
-            .collect()
+            .collect();
     }
+    if has_any_link_down {
+        // #19229: if live recursion found nothing, retry allowing link-down
+        // hops so a multi-hop recursive static whose intermediate egress is
+        // carrier-down retains its link-down binding for LPM fallback instead
+        // of collapsing to `ifindex == 0` (`NoRoute`).
+        let down_expanded = recursive_gateway_target_v4(
+            state,
+            recursive_routes,
+            ip,
+            table,
+            names,
+            linux_names,
+            excluded_route,
+            RecursivePolicy {
+                min_prefix_len,
+                allow_link_down: true,
+            },
+        );
+        if !down_expanded.is_empty() {
+            return down_expanded
+                .into_iter()
+                .map(|(gateway, ifindex, endpoint, weight)| {
+                    (Some(gateway), ifindex, endpoint, weight)
+                })
+                .collect();
+        }
+        if let Some((ifindex, endpoint)) = down_connected {
+            return vec![(Some(ip), ifindex, endpoint, 1)];
+        }
+    }
+    vec![(Some(ip), 0, 0, 1)]
 }
 
 fn resolve_next_hop_target_v6(
@@ -1505,13 +1632,25 @@ fn resolve_next_hop_target_v6(
     let Some(ip) = next_hop else {
         return vec![(None, 0, 0, 1)];
     };
+    // #11322/#12398 B1/#19229: bare link-local gateways never recurse globally.
+    // Scan scope-0 interfaces once so multi-interface tables remain unresolved
+    // (`ifindex == 0`, fail-closed), while a unique interface binds (with
+    // `link_down` precomputed on the resulting next-hop).
+    if ip.is_unicast_link_local() {
+        return match infer_unique_v6_link_local_target(state, table) {
+            Some((ifindex, endpoint)) => vec![(Some(ip), ifindex, endpoint, 1)],
+            None => vec![(Some(ip), 0, 0, 1)],
+        };
+    }
     if let Some((ifindex, endpoint)) = infer_connected_route_target_v6(state, ip, table) {
         return vec![(Some(ip), ifindex, endpoint, 1)];
     }
-    // #12398 B1: ambiguous link-local gateways never recurse globally.
-    if ip.is_unicast_link_local() {
-        return vec![(Some(ip), 0, 0, 1)];
-    }
+    let has_any_link_down =
+        !state.egress_link_down.is_empty() || !state.tunnel_endpoints_down.is_empty();
+    let down_connected = has_any_link_down
+        .then(|| infer_connected_route_target_v6_inner(state, ip, table, true))
+        .flatten();
+    let min_prefix_len = u8::from(down_connected.is_some());
     let expanded = recursive_gateway_target_v6(
         state,
         recursive_routes,
@@ -1520,15 +1659,44 @@ fn resolve_next_hop_target_v6(
         names,
         linux_names,
         excluded_route,
+        RecursivePolicy {
+            min_prefix_len,
+            allow_link_down: false,
+        },
     );
-    if expanded.is_empty() {
-        vec![(Some(ip), 0, 0, 1)]
-    } else {
-        expanded
+    if !expanded.is_empty() {
+        return expanded
             .into_iter()
             .map(|(gateway, ifindex, endpoint, weight)| (Some(gateway), ifindex, endpoint, weight))
-            .collect()
+            .collect();
     }
+    if has_any_link_down {
+        let down_expanded = recursive_gateway_target_v6(
+            state,
+            recursive_routes,
+            ip,
+            table,
+            names,
+            linux_names,
+            excluded_route,
+            RecursivePolicy {
+                min_prefix_len,
+                allow_link_down: true,
+            },
+        );
+        if !down_expanded.is_empty() {
+            return down_expanded
+                .into_iter()
+                .map(|(gateway, ifindex, endpoint, weight)| {
+                    (Some(gateway), ifindex, endpoint, weight)
+                })
+                .collect();
+        }
+        if let Some((ifindex, endpoint)) = down_connected {
+            return vec![(Some(ip), ifindex, endpoint, 1)];
+        }
+    }
+    vec![(Some(ip), 0, 0, 1)]
 }
 
 /// Route literals are family-checked by `populate_routes` before this parser is
@@ -1561,6 +1729,15 @@ fn infer_connected_route_target_v4(
     ip: Ipv4Addr,
     table: &str,
 ) -> Option<(i32, u16)> {
+    infer_connected_route_target_v4_inner(state, ip, table, false)
+}
+
+fn infer_connected_route_target_v4_inner(
+    state: &ForwardingState,
+    ip: Ipv4Addr,
+    table: &str,
+    allow_link_down: bool,
+) -> Option<(i32, u16)> {
     // #4446: Gateway -> egress-interface inference at FIB-build time:
     // "which interface in the ROUTE'S OWN table can reach this next-hop
     // gateway IP". The connected scan is filtered on `entry.table == table`
@@ -1575,11 +1752,45 @@ fn infer_connected_route_target_v4(
     // next-hop (never reaches this inference), and the recursion re-resolves
     // in the target table's own scope. `connected_v4` is sorted
     // longest-prefix-first, so the first in-table match is the most specific.
+    // #19229: skip carrier-down interfaces and keepalive-down tunnels during
+    // normal inference (`allow_link_down == false`) so a bare gateway on a dead
+    // link can bind a live overlapping connected prefix or reach non-default
+    // recursive resolution instead of pinning on-link to the dead egress.
     state
         .connected_v4
         .iter()
-        .find(|entry| entry.table == table && entry.prefix.contains(ip))
+        .find(|entry| {
+            entry.table == table
+                && (allow_link_down
+                    || !crate::afxdp::forwarding::next_hop_link_down(
+                        state,
+                        entry.ifindex,
+                        entry.tunnel_endpoint_id,
+                    ))
+                && entry.prefix.contains(ip)
+        })
         .map(|entry| (entry.ifindex, entry.tunnel_endpoint_id))
+}
+
+fn infer_unique_v6_link_local_target(state: &ForwardingState, table: &str) -> Option<(i32, u16)> {
+    // #11322: only RT_SCOPE_UNIVERSE (0) connected rows are eligible, and only
+    // when all candidates in `table` collapse to a single egress (checked
+    // across up+down interfaces so carrier-down never collapses ambiguity onto
+    // another L2 link).
+    let mut target: Option<(i32, u16)> = None;
+    for entry in state
+        .connected_v6
+        .iter()
+        .filter(|entry| entry.table == table && entry.scope == 0)
+    {
+        let candidate = (entry.ifindex, entry.tunnel_endpoint_id);
+        match target {
+            Some(existing) if existing != candidate => return None,
+            Some(_) => {}
+            None => target = Some(candidate),
+        }
+    }
+    target
 }
 
 fn infer_connected_route_target_v6(
@@ -1587,40 +1798,38 @@ fn infer_connected_route_target_v6(
     ip: Ipv6Addr,
     table: &str,
 ) -> Option<(i32, u16)> {
+    infer_connected_route_target_v6_inner(state, ip, table, false)
+}
+
+fn infer_connected_route_target_v6_inner(
+    state: &ForwardingState,
+    ip: Ipv6Addr,
+    table: &str,
+    allow_link_down: bool,
+) -> Option<(i32, u16)> {
     if ip.is_unicast_link_local() {
-        // #11322: the daemon adds a synthetic fe80::/64 candidate for every
-        // IPv6-capable interface. Mirror that with connected IPv6 rows in this
-        // table, not only rows whose observed prefix contains the gateway:
-        // link-local addresses may be absent from a snapshot. Address scope is
-        // carried from the interface snapshot: only RT_SCOPE_UNIVERSE (0) is
-        // an eligible candidate. This excludes incidental kernel LINK rows
-        // (such as networkd's automatic fe80 address) while preserving an
-        // explicitly configured link-local address, whose configured scope is
-        // Universe. As before, only infer when candidates collapse to one
-        // egress; returning the first sorted entry would forward ambiguously.
-        let mut target: Option<(i32, u16)> = None;
-        for entry in state
-            .connected_v6
-            .iter()
-            .filter(|entry| entry.table == table && entry.scope == 0)
-        {
-            let candidate = (entry.ifindex, entry.tunnel_endpoint_id);
-            match target {
-                Some(existing) if existing != candidate => return None,
-                Some(_) => {}
-                None => target = Some(candidate),
-            }
-        }
-        return target;
+        return infer_unique_v6_link_local_target(state, table).filter(|&(ifindex, endpoint)| {
+            allow_link_down
+                || !crate::afxdp::forwarding::next_hop_link_down(state, ifindex, endpoint)
+        });
     }
 
-    // #4446: table-scoped gateway inference — see
-    // `infer_connected_route_target_v4` for the full rationale. Global
+    // #4446/#19229: table-scoped, link-state-aware gateway inference — see
+    // `infer_connected_route_target_v4_inner` for the full rationale. Global
     // next-hops keep longest-prefix selection.
     state
         .connected_v6
         .iter()
-        .find(|entry| entry.table == table && entry.prefix.contains(ip))
+        .find(|entry| {
+            entry.table == table
+                && (allow_link_down
+                    || !crate::afxdp::forwarding::next_hop_link_down(
+                        state,
+                        entry.ifindex,
+                        entry.tunnel_endpoint_id,
+                    ))
+                && entry.prefix.contains(ip)
+        })
         .map(|entry| (entry.ifindex, entry.tunnel_endpoint_id))
 }
 #[cfg(test)]
@@ -1673,6 +1882,10 @@ mod recursive_cycle_guard_12398_tests {
             &mut visited,
             1,
             &mut work,
+            RecursivePolicy {
+                min_prefix_len: 0,
+                allow_link_down: false,
+            },
         );
 
         assert!(
@@ -1846,6 +2059,10 @@ mod recursive_prefix_index_12617_tests {
             &mut [None; MAX_RECURSIVE_STATIC_DEPTH],
             0,
             &mut work,
+            RecursivePolicy {
+                min_prefix_len: 0,
+                allow_link_down: false,
+            },
         );
         assert!(
             resolved.is_empty(),

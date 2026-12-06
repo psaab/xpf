@@ -744,22 +744,49 @@ fn local_v4_owned_by_table_suppressing(
                 .is_some_and(|tables| tables.contains(table)))
 }
 
-/// #14319: whether a route entry can serve a lookup. A route whose every
-/// next-hop is a tunnel endpoint cannot serve a tunnel-forbidden lookup
-/// (`allow_tunnels == false`); an entry with no next-hops (connected
-/// marker) is backed by the connected scan below, not by this check.
+/// #19229: true when a resolved next-hop member is explicitly carrier-down
+/// (or a keepalive-down tunnel endpoint). Unresolved members (`ifindex == 0`
+/// and `tunnel_endpoint_id == 0`) return false so fail-closed #12398 routes
+/// stay distinct from link-down routes. Evaluated at `populate_routes` build
+/// time and cached in `RouteNextHopV*::link_down` / `RouteEntryV*::flags` so
+/// lookup hot paths pay zero `FastSet` probes.
+#[inline]
+pub(in crate::afxdp) fn next_hop_link_down(
+    state: &ForwardingState,
+    ifindex: i32,
+    tunnel_endpoint_id: u16,
+) -> bool {
+    if tunnel_endpoint_id != 0 {
+        state.tunnel_endpoints_down.contains(&tunnel_endpoint_id)
+    } else {
+        ifindex > 0 && state.egress_link_down.contains(&ifindex)
+    }
+}
+
+/// #14319/#19229: whether a route entry can serve a lookup. Terminal rows
+/// (`discard`/`reject`) and connected markers (`next_hops.is_empty()`) are
+/// always usable; otherwise at least one single member must be BOTH not
+/// link-down AND permitted by `allow_tunnels`.
 #[inline]
 fn route_entry_usable_v4(entry: &RouteEntryV4, allow_tunnels: bool) -> bool {
-    allow_tunnels
+    entry.discard
+        || entry.reject
         || entry.next_hops.is_empty()
-        || entry.next_hops.iter().any(|nh| nh.tunnel_endpoint_id == 0)
+        || entry
+            .next_hops
+            .iter()
+            .any(|nh| !nh.link_down && (allow_tunnels || nh.tunnel_endpoint_id == 0))
 }
 
 #[inline]
 fn route_entry_usable_v6(entry: &RouteEntryV6, allow_tunnels: bool) -> bool {
-    allow_tunnels
+    entry.discard
+        || entry.reject
         || entry.next_hops.is_empty()
-        || entry.next_hops.iter().any(|nh| nh.tunnel_endpoint_id == 0)
+        || entry
+            .next_hops
+            .iter()
+            .any(|nh| !nh.link_down && (allow_tunnels || nh.tunnel_endpoint_id == 0))
 }
 
 /// #14319: IPv6 subnet-router anycast ownership (#10692): the network
@@ -1335,7 +1362,7 @@ fn lookup_forwarding_resolution_v4_inner(
         Some(ResolvedRouteV4::Static { route, selected }) => {
             if route.discard || route.reject {
                 let mut resolution = ForwardingResolution {
-                    disposition: if route.cluster_terminal {
+                    disposition: if route.cluster_terminal() {
                         ForwardingDisposition::ClusterTerminalHAInactive
                     } else if route.reject {
                         ForwardingDisposition::RejectRoute
@@ -1355,7 +1382,7 @@ fn lookup_forwarding_resolution_v4_inner(
                     transport_route_mtu: 0,
                     outer_egress_ifindex: 0,
                 };
-                if route.cluster_terminal {
+                if route.cluster_terminal() {
                     // #15742: stamp the selected forwarding default's
                     // gateway ifindex before the terminal zeroes the
                     // egress, so HA enforcement can attribute the
@@ -1373,46 +1400,47 @@ fn lookup_forwarding_resolution_v4_inner(
             };
             if tunnel_endpoint_id != 0 {
                 if !allow_tunnels {
-                    return no_route_lookup_result(no_route_resolution(
+                    no_route_lookup_result(no_route_resolution(
                         next_hop.map(IpAddr::V4).or(Some(IpAddr::V4(ip))),
-                    ));
-                }
-                let mut resolution = resolve_tunnel_forwarding_resolution(
-                    state,
-                    dynamic_neighbors,
-                    tunnel_endpoint_id,
-                    depth,
-                );
-                resolution.route_mtu = route.mtu;
-                return selected_route_lookup_result(state, table, resolution);
-            }
-            if ifindex <= 0 {
-                return no_route_lookup_result(no_route_resolution(next_hop.map(IpAddr::V4)));
-            }
-            let target = next_hop.unwrap_or(ip);
-            let neighbor =
-                lookup_neighbor_entry(state, dynamic_neighbors, ifindex, IpAddr::V4(target));
-            let mut resolution = ForwardingResolution {
-                disposition: if neighbor.is_some() {
-                    ForwardingDisposition::ForwardCandidate
+                    ))
                 } else {
-                    ForwardingDisposition::MissingNeighbor
-                },
-                local_ifindex: 0,
-                egress_ifindex: ifindex,
-                tx_ifindex: ifindex,
-                tunnel_endpoint_id: 0,
-                next_hop: Some(IpAddr::V4(target)),
-                neighbor_mac: neighbor.map(|entry| entry.mac),
-                src_mac: None,
-                tx_vlan_id: 0,
-                source_ifindex: 0,
-                route_mtu: route.mtu,
-                transport_route_mtu: 0,
-                outer_egress_ifindex: 0,
-            };
-            populate_egress_resolution(state, ifindex, &mut resolution);
-            selected_route_lookup_result(state, table, resolution)
+                    let mut resolution = resolve_tunnel_forwarding_resolution(
+                        state,
+                        dynamic_neighbors,
+                        tunnel_endpoint_id,
+                        depth,
+                    );
+                    resolution.route_mtu = route.mtu;
+                    return selected_route_lookup_result(state, table, resolution);
+                }
+            } else if ifindex <= 0 {
+                return no_route_lookup_result(no_route_resolution(next_hop.map(IpAddr::V4)));
+            } else {
+                let target = next_hop.unwrap_or(ip);
+                let neighbor =
+                    lookup_neighbor_entry(state, dynamic_neighbors, ifindex, IpAddr::V4(target));
+                let mut resolution = ForwardingResolution {
+                    disposition: if neighbor.is_some() {
+                        ForwardingDisposition::ForwardCandidate
+                    } else {
+                        ForwardingDisposition::MissingNeighbor
+                    },
+                    local_ifindex: 0,
+                    egress_ifindex: ifindex,
+                    tx_ifindex: ifindex,
+                    tunnel_endpoint_id: 0,
+                    next_hop: Some(IpAddr::V4(target)),
+                    neighbor_mac: neighbor.map(|entry| entry.mac),
+                    src_mac: None,
+                    tx_vlan_id: 0,
+                    source_ifindex: 0,
+                    route_mtu: route.mtu,
+                    transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
+                };
+                populate_egress_resolution(state, ifindex, &mut resolution);
+                selected_route_lookup_result(state, table, resolution)
+            }
         }
         None => no_route_lookup_result(no_route_resolution(None)),
     };
@@ -1716,7 +1744,7 @@ fn lookup_forwarding_resolution_v6_inner(
         Some(ResolvedRouteV6::Static { route, selected }) => {
             if route.discard || route.reject {
                 let mut resolution = ForwardingResolution {
-                    disposition: if route.cluster_terminal {
+                    disposition: if route.cluster_terminal() {
                         ForwardingDisposition::ClusterTerminalHAInactive
                     } else if route.reject {
                         ForwardingDisposition::RejectRoute
@@ -1736,7 +1764,7 @@ fn lookup_forwarding_resolution_v6_inner(
                     transport_route_mtu: 0,
                     outer_egress_ifindex: 0,
                 };
-                if route.cluster_terminal {
+                if route.cluster_terminal() {
                     // #15742: see the v4 twin.
                     resolution.source_ifindex = select_source_ifindex_v6(state, ip, table);
                 }
@@ -1750,46 +1778,47 @@ fn lookup_forwarding_resolution_v6_inner(
             };
             if tunnel_endpoint_id != 0 {
                 if !allow_tunnels {
-                    return no_route_lookup_result(no_route_resolution(
+                    no_route_lookup_result(no_route_resolution(
                         next_hop.map(IpAddr::V6).or(Some(IpAddr::V6(ip))),
-                    ));
-                }
-                let mut resolution = resolve_tunnel_forwarding_resolution(
-                    state,
-                    dynamic_neighbors,
-                    tunnel_endpoint_id,
-                    depth,
-                );
-                resolution.route_mtu = route.mtu;
-                return selected_route_lookup_result(state, table, resolution);
-            }
-            if ifindex <= 0 {
-                return no_route_lookup_result(no_route_resolution(next_hop.map(IpAddr::V6)));
-            }
-            let target = next_hop.unwrap_or(ip);
-            let neighbor =
-                lookup_neighbor_entry(state, dynamic_neighbors, ifindex, IpAddr::V6(target));
-            let mut resolution = ForwardingResolution {
-                disposition: if neighbor.is_some() {
-                    ForwardingDisposition::ForwardCandidate
+                    ))
                 } else {
-                    ForwardingDisposition::MissingNeighbor
-                },
-                local_ifindex: 0,
-                egress_ifindex: ifindex,
-                tx_ifindex: ifindex,
-                tunnel_endpoint_id: 0,
-                next_hop: Some(IpAddr::V6(target)),
-                neighbor_mac: neighbor.map(|entry| entry.mac),
-                src_mac: None,
-                tx_vlan_id: 0,
-                source_ifindex: 0,
-                route_mtu: route.mtu,
-                transport_route_mtu: 0,
-                outer_egress_ifindex: 0,
-            };
-            populate_egress_resolution(state, ifindex, &mut resolution);
-            selected_route_lookup_result(state, table, resolution)
+                    let mut resolution = resolve_tunnel_forwarding_resolution(
+                        state,
+                        dynamic_neighbors,
+                        tunnel_endpoint_id,
+                        depth,
+                    );
+                    resolution.route_mtu = route.mtu;
+                    return selected_route_lookup_result(state, table, resolution);
+                }
+            } else if ifindex <= 0 {
+                return no_route_lookup_result(no_route_resolution(next_hop.map(IpAddr::V6)));
+            } else {
+                let target = next_hop.unwrap_or(ip);
+                let neighbor =
+                    lookup_neighbor_entry(state, dynamic_neighbors, ifindex, IpAddr::V6(target));
+                let mut resolution = ForwardingResolution {
+                    disposition: if neighbor.is_some() {
+                        ForwardingDisposition::ForwardCandidate
+                    } else {
+                        ForwardingDisposition::MissingNeighbor
+                    },
+                    local_ifindex: 0,
+                    egress_ifindex: ifindex,
+                    tx_ifindex: ifindex,
+                    tunnel_endpoint_id: 0,
+                    next_hop: Some(IpAddr::V6(target)),
+                    neighbor_mac: neighbor.map(|entry| entry.mac),
+                    src_mac: None,
+                    tx_vlan_id: 0,
+                    source_ifindex: 0,
+                    route_mtu: route.mtu,
+                    transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
+                };
+                populate_egress_resolution(state, ifindex, &mut resolution);
+                selected_route_lookup_result(state, table, resolution)
+            }
         }
         None => no_route_lookup_result(no_route_resolution(None)),
     };
@@ -1991,7 +2020,10 @@ fn junos_next_table_winner_v4(
     let routes = state.routes_v4.get(table)?;
     let mut best_len: Option<u8> = None;
     for route in routes {
-        if !route.prefix.contains(ip) || (!route.next_table_route && !route.next_table.is_empty()) {
+        if !route.prefix.contains(ip)
+            || (!route.next_table_route() && !route.next_table.is_empty())
+            || (!route.next_table_route() && route.all_next_hops_link_down())
+        {
             continue;
         }
         let len = route.prefix.prefix_len();
@@ -2008,7 +2040,7 @@ fn junos_next_table_winner_v4(
             }
             best_len = Some(len);
         }
-        if route.next_table_route {
+        if route.next_table_route() {
             if route.next_table.is_empty() {
                 return Some((route.rule_priority, JunosNextTable::Terminal));
             }
@@ -2018,7 +2050,7 @@ fn junos_next_table_winner_v4(
             ));
         }
         let more_specific_than_config = routes.iter().any(|candidate| {
-            candidate.next_table_route
+            candidate.next_table_route()
                 && candidate.prefix.contains(ip)
                 && candidate.prefix.prefix_len() < len
         });
@@ -2040,7 +2072,10 @@ fn junos_next_table_winner_v6(
     let routes = state.routes_v6.get(table)?;
     let mut best_len: Option<u8> = None;
     for route in routes {
-        if !route.prefix.contains(ip) || (!route.next_table_route && !route.next_table.is_empty()) {
+        if !route.prefix.contains(ip)
+            || (!route.next_table_route() && !route.next_table.is_empty())
+            || (!route.next_table_route() && route.all_next_hops_link_down())
+        {
             continue;
         }
         let len = route.prefix.prefix_len();
@@ -2057,7 +2092,7 @@ fn junos_next_table_winner_v6(
             }
             best_len = Some(len);
         }
-        if route.next_table_route {
+        if route.next_table_route() {
             if route.next_table.is_empty() {
                 return Some((route.rule_priority, JunosNextTable::Terminal));
             }
@@ -2067,7 +2102,7 @@ fn junos_next_table_winner_v6(
             ));
         }
         let more_specific_than_config = routes.iter().any(|candidate| {
-            candidate.next_table_route
+            candidate.next_table_route()
                 && candidate.prefix.contains(ip)
                 && candidate.prefix.prefix_len() < len
         });
@@ -2353,9 +2388,11 @@ pub(in crate::afxdp) fn more_specific_route_than_connected(
                 return true;
             }
             state.routes_v4.get(table).is_some_and(|routes| {
-                routes
-                    .iter()
-                    .any(|route| route.prefix.prefix_len() > connected_len && route.prefix.contains(ip))
+                routes.iter().any(|route| {
+                    route.prefix.prefix_len() > connected_len
+                        && !route.all_next_hops_link_down()
+                        && route.prefix.contains(ip)
+                })
             })
         }
         IpAddr::V6(ip) => {
@@ -2387,9 +2424,11 @@ pub(in crate::afxdp) fn more_specific_route_than_connected(
                 return true;
             }
             state.routes_v6.get(table).is_some_and(|routes| {
-                routes
-                    .iter()
-                    .any(|route| route.prefix.prefix_len() > connected_len && route.prefix.contains(ip))
+                routes.iter().any(|route| {
+                    route.prefix.prefix_len() > connected_len
+                        && !route.all_next_hops_link_down()
+                        && route.prefix.contains(ip)
+                })
             })
         }
     }
@@ -2551,14 +2590,18 @@ fn connected_lpm_ifindex_ledger_v6(state: &ForwardingState, ip: Ipv6Addr, table:
 /// zeroes it, so HA enforcement can attribute the destination's
 /// would-be RG. Returns 0 when no forwarding row or connected prefix
 /// matches.
-fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) -> i32 {
+pub(super) fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) -> i32 {
     let connected = state
         .connected_v4
         .iter()
         .find(|entry| entry.table == table && entry.prefix.contains(ip));
     if let Some(routes) = state.routes_v4.get(table) {
         let mut iter = routes.iter().filter(|r| {
-            r.next_table.is_empty() && !r.discard && !r.reject && r.prefix.contains(ip)
+            r.next_table.is_empty()
+                && !r.discard
+                && !r.reject
+                && !r.all_next_hops_link_down()
+                && r.prefix.contains(ip)
         });
         if let Some(first) = iter.next() {
             if let Some(conn) = connected {
@@ -2577,15 +2620,13 @@ fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) 
                     hash,
                     ecmp_candidate_id_v4,
                     |nh| nh.weight,
-                    |nh| {
-                        nh.ifindex > 0
-                            && state.egress.contains_key(&nh.ifindex)
-                            && !state.egress_link_down.contains(&nh.ifindex)
-                    },
-                    |nh| nh.ifindex > 0,
+                    |nh| nh.ifindex > 0 && !nh.link_down && state.egress.contains_key(&nh.ifindex),
+                    |nh| nh.is_drivable(),
                 ) {
                     Some((nh, true)) => return nh.ifindex,
-                    Some((nh, false)) if fallback_ifindex == 0 => fallback_ifindex = nh.ifindex,
+                    Some((nh, false)) if fallback_ifindex == 0 && nh.is_drivable() => {
+                        fallback_ifindex = nh.ifindex;
+                    }
                     _ => {}
                 }
             }
@@ -2601,14 +2642,17 @@ fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) 
     // longest-prefix selected (was: first global map hit, so a
     // gateway covered in another VRF stole the attribution).
     if let Some(routes) = state.routes_v4.get(table) {
-        for route in routes
-            .iter()
-            .filter(|r| r.next_table.is_empty() && !r.discard && !r.reject && r.prefix.contains(ip))
-        {
+        for route in routes.iter().filter(|r| {
+            r.next_table.is_empty()
+                && !r.discard
+                && !r.reject
+                && !r.all_next_hops_link_down()
+                && r.prefix.contains(ip)
+        }) {
             for nh in &route.next_hops {
                 if let Some(gw) = nh.next_hop {
                     let owner = connected_lpm_ifindex_v4(state, gw, table);
-                    if owner > 0 {
+                    if owner > 0 && !state.egress_link_down.contains(&owner) {
                         return owner;
                     }
                 }
@@ -2630,14 +2674,18 @@ fn select_source_ifindex_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) 
 }
 
 /// #15742: v6 twin of `select_source_ifindex_v4`.
-fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) -> i32 {
+pub(super) fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) -> i32 {
     let connected = state
         .connected_v6
         .iter()
         .find(|entry| entry.table == table && entry.prefix.contains(ip));
     if let Some(routes) = state.routes_v6.get(table) {
         let mut iter = routes.iter().filter(|r| {
-            r.next_table.is_empty() && !r.discard && !r.reject && r.prefix.contains(ip)
+            r.next_table.is_empty()
+                && !r.discard
+                && !r.reject
+                && !r.all_next_hops_link_down()
+                && r.prefix.contains(ip)
         });
         if let Some(first) = iter.next() {
             if let Some(conn) = connected {
@@ -2653,15 +2701,13 @@ fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) 
                     hash,
                     ecmp_candidate_id_v6,
                     |nh| nh.weight,
-                    |nh| {
-                        nh.ifindex > 0
-                            && state.egress.contains_key(&nh.ifindex)
-                            && !state.egress_link_down.contains(&nh.ifindex)
-                    },
-                    |nh| nh.ifindex > 0,
+                    |nh| nh.ifindex > 0 && !nh.link_down && state.egress.contains_key(&nh.ifindex),
+                    |nh| nh.is_drivable(),
                 ) {
                     Some((nh, true)) => return nh.ifindex,
-                    Some((nh, false)) if fallback_ifindex == 0 => fallback_ifindex = nh.ifindex,
+                    Some((nh, false)) if fallback_ifindex == 0 && nh.is_drivable() => {
+                        fallback_ifindex = nh.ifindex;
+                    }
                     _ => {}
                 }
             }
@@ -2675,14 +2721,17 @@ fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) 
     }
     // #15917: see the v4 twin.
     if let Some(routes) = state.routes_v6.get(table) {
-        for route in routes
-            .iter()
-            .filter(|r| r.next_table.is_empty() && !r.discard && !r.reject && r.prefix.contains(ip))
-        {
+        for route in routes.iter().filter(|r| {
+            r.next_table.is_empty()
+                && !r.discard
+                && !r.reject
+                && !r.all_next_hops_link_down()
+                && r.prefix.contains(ip)
+        }) {
             for nh in &route.next_hops {
                 if let Some(gw) = nh.next_hop {
                     let owner = connected_lpm_ifindex_v6(state, gw, table);
-                    if owner > 0 {
+                    if owner > 0 && !state.egress_link_down.contains(&owner) {
                         return owner;
                     }
                 }
@@ -2703,6 +2752,10 @@ fn select_source_ifindex_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) 
 /// Same-preference QNH rows stay ordered by the Go producer; each row is an
 /// ECMP tier. If every row is unresolved, preserve the preferred row's
 /// drivable member so the existing MissingNeighbor path can resolve it.
+/// #19229: non-terminal rows whose every member is carrier-down (or keepalive-
+/// down tunnel) are skipped before pinning `matched_prefix_len` so LPM can
+/// descend to a same-prefix backup or less-specific covering route, matching
+/// Linux/FRR `RTNH_F_DEAD|RTNH_F_LINKDOWN` semantics.
 fn select_v4_route<'a>(
     state: &'a ForwardingState,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
@@ -2725,7 +2778,10 @@ fn select_v4_route<'a>(
             if matched_prefix_len.is_some_and(|best| prefix_len < best) {
                 break;
             }
-            if !route.next_table.is_empty() || !route.prefix.contains(ip) {
+            if !route.next_table.is_empty()
+                || route.all_next_hops_link_down()
+                || !route.prefix.contains(ip)
+            {
                 continue;
             }
             if matched_prefix_len.is_none() {
@@ -2747,11 +2803,10 @@ fn select_v4_route<'a>(
                 // not fall through to next-hop selection (which would
                 // forward traffic the operator asked to reject). Preserve
                 // an earlier gateway only when it has a drivable next-hop.
-                // An empty/invalid fallback must not suppress this
-                // terminal row.
-                let fallback_drivable = fallback.is_some_and(|(_, selected)| {
-                    selected.is_some_and(|nh| nh.ifindex > 0 || nh.tunnel_endpoint_id != 0)
-                });
+                // An empty/invalid or link-down fallback must not suppress
+                // this terminal row.
+                let fallback_drivable = fallback
+                    .is_some_and(|(_, selected)| selected.is_some_and(RouteNextHopV4::is_drivable));
                 if !fallback_drivable {
                     return Some(ResolvedRouteV4::Static {
                         route,
@@ -2768,6 +2823,9 @@ fn select_v4_route<'a>(
                 ecmp_candidate_id_v4,
                 |nh| nh.weight,
                 |nh| {
+                    if nh.link_down {
+                        return false;
+                    }
                     if nh.tunnel_endpoint_id != 0 {
                         return tunnel_next_hop_live(
                             state,
@@ -2778,12 +2836,10 @@ fn select_v4_route<'a>(
                     }
                     // Interface-only members resolve the per-flow destination
                     // lazily; explicit gateways require an installed neighbor.
-                    // #11404: a known-down or missing egress row is not live,
-                    // but its destination neighbor remains lazy (#5161).
+                    // #11404/#19229: `nh.link_down` already rejected carrier-
+                    // down egresses above with zero `FastSet` probes.
                     if nh.next_hop.is_none() {
-                        return nh.ifindex > 0
-                            && state.egress.contains_key(&nh.ifindex)
-                            && !state.egress_link_down.contains(&nh.ifindex);
+                        return nh.ifindex > 0 && state.egress.contains_key(&nh.ifindex);
                     }
                     let target = nh.next_hop.unwrap_or(ip);
                     nh.ifindex > 0
@@ -2795,7 +2851,7 @@ fn select_v4_route<'a>(
                         )
                         .is_some()
                 },
-                |nh| nh.ifindex > 0 || nh.tunnel_endpoint_id != 0,
+                |nh| nh.is_drivable(),
             );
             match selected {
                 Some((nh, true)) => {
@@ -2804,10 +2860,15 @@ fn select_v4_route<'a>(
                         selected: Some(nh),
                     });
                 }
-                selected if fallback.is_none() => {
-                    fallback = Some((route, selected.map(|(nh, _)| nh)));
+                selected => {
+                    let fallback_drivable =
+                        fallback.is_some_and(|(_, nh)| nh.is_some_and(RouteNextHopV4::is_drivable));
+                    let candidate_nh = selected.map(|(nh, _)| nh).filter(|nh| !nh.link_down);
+                    let candidate_drivable = candidate_nh.is_some_and(RouteNextHopV4::is_drivable);
+                    if fallback.is_none() || (!fallback_drivable && candidate_drivable) {
+                        fallback = Some((route, candidate_nh));
+                    }
                 }
-                _ => {}
             }
         }
     }
@@ -2844,7 +2905,10 @@ fn select_v6_route<'a>(
             if matched_prefix_len.is_some_and(|best| prefix_len < best) {
                 break;
             }
-            if !route.next_table.is_empty() || !route.prefix.contains(ip) {
+            if !route.next_table.is_empty()
+                || route.all_next_hops_link_down()
+                || !route.prefix.contains(ip)
+            {
                 continue;
             }
             if matched_prefix_len.is_none() {
@@ -2863,9 +2927,8 @@ fn select_v6_route<'a>(
             // in the current tier are unavailable.
             if route.discard || route.reject {
                 // #15098: keep the v4 reject/discard terminal gate identical.
-                let fallback_drivable = fallback.is_some_and(|(_, selected)| {
-                    selected.is_some_and(|nh| nh.ifindex > 0 || nh.tunnel_endpoint_id != 0)
-                });
+                let fallback_drivable = fallback
+                    .is_some_and(|(_, selected)| selected.is_some_and(RouteNextHopV6::is_drivable));
                 if !fallback_drivable {
                     return Some(ResolvedRouteV6::Static {
                         route,
@@ -2882,6 +2945,9 @@ fn select_v6_route<'a>(
                 ecmp_candidate_id_v6,
                 |nh| nh.weight,
                 |nh| {
+                    if nh.link_down {
+                        return false;
+                    }
                     if nh.tunnel_endpoint_id != 0 {
                         return tunnel_next_hop_live(
                             state,
@@ -2892,12 +2958,10 @@ fn select_v6_route<'a>(
                     }
                     // Interface-only members resolve the per-flow destination
                     // lazily; explicit gateways require an installed neighbor.
-                    // #11404: a known-down or missing egress row is not live,
-                    // but its destination neighbor remains lazy (#5161).
+                    // #11404/#19229: `nh.link_down` already rejected carrier-
+                    // down egresses above with zero `FastSet` probes.
                     if nh.next_hop.is_none() {
-                        return nh.ifindex > 0
-                            && state.egress.contains_key(&nh.ifindex)
-                            && !state.egress_link_down.contains(&nh.ifindex);
+                        return nh.ifindex > 0 && state.egress.contains_key(&nh.ifindex);
                     }
                     let target = nh.next_hop.unwrap_or(ip);
                     nh.ifindex > 0
@@ -2909,7 +2973,7 @@ fn select_v6_route<'a>(
                         )
                         .is_some()
                 },
-                |nh| nh.ifindex > 0 || nh.tunnel_endpoint_id != 0,
+                |nh| nh.is_drivable(),
             );
             match selected {
                 Some((nh, true)) => {
@@ -2918,10 +2982,15 @@ fn select_v6_route<'a>(
                         selected: Some(nh),
                     });
                 }
-                selected if fallback.is_none() => {
-                    fallback = Some((route, selected.map(|(nh, _)| nh)));
+                selected => {
+                    let fallback_drivable =
+                        fallback.is_some_and(|(_, nh)| nh.is_some_and(RouteNextHopV6::is_drivable));
+                    let candidate_nh = selected.map(|(nh, _)| nh).filter(|nh| !nh.link_down);
+                    let candidate_drivable = candidate_nh.is_some_and(RouteNextHopV6::is_drivable);
+                    if fallback.is_none() || (!fallback_drivable && candidate_drivable) {
+                        fallback = Some((route, candidate_nh));
+                    }
                 }
-                _ => {}
             }
         }
     }

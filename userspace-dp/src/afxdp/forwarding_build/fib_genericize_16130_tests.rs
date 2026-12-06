@@ -81,19 +81,25 @@ fn v6_link_local_branches_stay_explicit_16130() {
     // v6 link-local recursion entry refuses immediately.
     let mut work = MAX_RECURSIVE_STATIC_WORK;
     let mut excluded = [None; MAX_RECURSIVE_STATIC_DEPTH];
-    assert!(recursive_static_target_v6(
-        &state,
-        &routes,
-        ll,
-        "inet6.0",
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &mut excluded,
-        &mut [None; MAX_RECURSIVE_STATIC_DEPTH],
-        0,
-        &mut work,
-    )
-    .is_empty());
+    assert!(
+        recursive_static_target_v6(
+            &state,
+            &routes,
+            ll,
+            "inet6.0",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut excluded,
+            &mut [None; MAX_RECURSIVE_STATIC_DEPTH],
+            0,
+            &mut work,
+            RecursivePolicy {
+                min_prefix_len: 0,
+                allow_link_down: false,
+            },
+        )
+        .is_empty()
+    );
 }
 
 #[test]

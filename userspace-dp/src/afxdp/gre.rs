@@ -1096,7 +1096,7 @@ fn gre_transport_egress_ifindexes(
 /// (longest prefix, first live preference/metric tier) and its member
 /// liveness rules against the static neighbor view. Empty when no
 /// static row matches or the selected tier has no live member.
-fn gre_transport_live_members_v4(
+pub(in crate::afxdp) fn gre_transport_live_members_v4(
     forwarding: &ForwardingState,
     ip: Ipv4Addr,
     table: &str,
@@ -1111,6 +1111,9 @@ fn gre_transport_live_members_v4(
             break;
         }
         if !route.next_table.is_empty() || !route.prefix.contains(ip) {
+            continue;
+        }
+        if route.all_next_hops_link_down() {
             continue;
         }
         matched_prefix_len = Some(prefix_len);
@@ -1134,7 +1137,7 @@ fn gre_transport_live_members_v4(
 }
 
 /// #15249: v6 twin of `gre_transport_live_members_v4`.
-fn gre_transport_live_members_v6(
+pub(in crate::afxdp) fn gre_transport_live_members_v6(
     forwarding: &ForwardingState,
     ip: Ipv6Addr,
     table: &str,
@@ -1149,6 +1152,9 @@ fn gre_transport_live_members_v6(
             break;
         }
         if !route.next_table.is_empty() || !route.prefix.contains(ip) {
+            continue;
+        }
+        if route.all_next_hops_link_down() {
             continue;
         }
         matched_prefix_len = Some(prefix_len);
@@ -1176,13 +1182,14 @@ fn gre_transport_member_live_v4(
     nh: &RouteNextHopV4,
     destination: Ipv4Addr,
 ) -> bool {
+    if nh.link_down {
+        return false;
+    }
     if nh.tunnel_endpoint_id != 0 {
         return gre_transport_tunnel_member_live(forwarding, nh.tunnel_endpoint_id);
     }
     if nh.next_hop.is_none() {
-        return nh.ifindex > 0
-            && forwarding.egress.contains_key(&nh.ifindex)
-            && !forwarding.egress_link_down.contains(&nh.ifindex);
+        return nh.ifindex > 0 && forwarding.egress.contains_key(&nh.ifindex);
     }
     let target = nh.next_hop.unwrap_or(destination);
     nh.ifindex > 0
@@ -1195,13 +1202,14 @@ fn gre_transport_member_live_v6(
     nh: &RouteNextHopV6,
     destination: Ipv6Addr,
 ) -> bool {
+    if nh.link_down {
+        return false;
+    }
     if nh.tunnel_endpoint_id != 0 {
         return gre_transport_tunnel_member_live(forwarding, nh.tunnel_endpoint_id);
     }
     if nh.next_hop.is_none() {
-        return nh.ifindex > 0
-            && forwarding.egress.contains_key(&nh.ifindex)
-            && !forwarding.egress_link_down.contains(&nh.ifindex);
+        return nh.ifindex > 0 && forwarding.egress.contains_key(&nh.ifindex);
     }
     let target = nh.next_hop.unwrap_or(destination);
     nh.ifindex > 0

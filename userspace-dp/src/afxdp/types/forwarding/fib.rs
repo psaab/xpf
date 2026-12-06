@@ -28,7 +28,18 @@ pub(in crate::afxdp) struct RouteNextHopV4 {
     /// HA peers and survives node-local kernel renumbering.
     pub(in crate::afxdp) logical_interface_id: u64,
     pub(in crate::afxdp) tunnel_endpoint_id: u16,
+    /// #19229: precomputed at `populate_routes` build time from the immutable
+    /// `egress_link_down` / `tunnel_endpoints_down` sets so FIB lookup pays
+    /// zero `FastSet` probes on the hot path (fits in existing tail padding).
+    pub(in crate::afxdp) link_down: bool,
     pub(in crate::afxdp) weight: u32,
+}
+
+impl RouteNextHopV4 {
+    #[inline]
+    pub(in crate::afxdp) fn is_drivable(&self) -> bool {
+        (self.ifindex > 0 || self.tunnel_endpoint_id != 0) && !self.link_down
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,7 +50,16 @@ pub(in crate::afxdp) struct RouteNextHopV6 {
     /// the node-local ifindex.
     pub(in crate::afxdp) logical_interface_id: u64,
     pub(in crate::afxdp) tunnel_endpoint_id: u16,
+    /// #19229: v6 twin of `RouteNextHopV4::link_down` (fits in tail padding).
+    pub(in crate::afxdp) link_down: bool,
     pub(in crate::afxdp) weight: u32,
+}
+
+impl RouteNextHopV6 {
+    #[inline]
+    pub(in crate::afxdp) fn is_drivable(&self) -> bool {
+        (self.ifindex > 0 || self.tunnel_endpoint_id != 0) && !self.link_down
+    }
 }
 
 /// Stable 64-bit, FNV-1a-derived identity for a configured interface name.
@@ -118,6 +138,32 @@ pub(in crate::afxdp) struct LeakRuleV6 {
     pub(in crate::afxdp) incarnation: u64,
 }
 
+/// #19229: packed route flags so `RouteEntryV4` (80 B) and `RouteEntryV6`
+/// (112 B) keep their exact pre-#19229 sizes with zero cache-line bloat while
+/// caching `all_next_hops_link_down` inline for zero-probe hot-path lookup.
+pub(in crate::afxdp) const ROUTE_FLAG_CLUSTER_TERMINAL: u8 = 1 << 0;
+pub(in crate::afxdp) const ROUTE_FLAG_NEXT_TABLE_ROUTE: u8 = 1 << 1;
+pub(in crate::afxdp) const ROUTE_FLAG_ALL_NEXT_HOPS_LINK_DOWN: u8 = 1 << 2;
+
+#[inline]
+pub(in crate::afxdp) const fn route_entry_flags(
+    cluster_terminal: bool,
+    next_table_route: bool,
+    all_next_hops_link_down: bool,
+) -> u8 {
+    let mut flags = 0u8;
+    if cluster_terminal {
+        flags |= ROUTE_FLAG_CLUSTER_TERMINAL;
+    }
+    if next_table_route {
+        flags |= ROUTE_FLAG_NEXT_TABLE_ROUTE;
+    }
+    if all_next_hops_link_down {
+        flags |= ROUTE_FLAG_ALL_NEXT_HOPS_LINK_DOWN;
+    }
+    flags
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::afxdp) struct RouteEntryV4 {
     pub(in crate::afxdp) prefix: PrefixV4,
@@ -131,8 +177,9 @@ pub(in crate::afxdp) struct RouteEntryV4 {
     pub(in crate::afxdp) next_hops: Vec<RouteNextHopV4>,
     pub(in crate::afxdp) discard: bool,
     pub(in crate::afxdp) reject: bool,
-    /// #15742: cluster Null0 default provenance (see RouteSnapshot).
-    pub(in crate::afxdp) cluster_terminal: bool,
+    /// Packed `ROUTE_FLAG_*` bits (`cluster_terminal`, `next_table_route`,
+    /// `all_next_hops_link_down`).
+    pub(in crate::afxdp) flags: u8,
     pub(in crate::afxdp) next_table: String,
     /// #2390: Junos route preference (admin distance; lower = preferred).
     pub(in crate::afxdp) preference: i32,
@@ -141,10 +188,6 @@ pub(in crate::afxdp) struct RouteEntryV4 {
     /// #9955: kernel ip-rule priority for a next-table leak. Zero for
     /// ordinary routes and legacy snapshots.
     pub(in crate::afxdp) rule_priority: u32,
-    /// #16614: config-authored next-table route. Such rows live in the
-    /// ordinary LPM list (not the stage-1 leak index): selection hands
-    /// the lookup to `next_table`, and a target miss is terminal.
-    pub(in crate::afxdp) next_table_route: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -154,8 +197,8 @@ pub(in crate::afxdp) struct RouteEntryV6 {
     pub(in crate::afxdp) next_hops: Vec<RouteNextHopV6>,
     pub(in crate::afxdp) discard: bool,
     pub(in crate::afxdp) reject: bool,
-    /// #15742: cluster Null0 default provenance (see RouteSnapshot).
-    pub(in crate::afxdp) cluster_terminal: bool,
+    /// Packed `ROUTE_FLAG_*` bits (see `RouteEntryV4::flags`).
+    pub(in crate::afxdp) flags: u8,
     pub(in crate::afxdp) next_table: String,
     /// #2390: Junos route preference (admin distance; lower = preferred).
     pub(in crate::afxdp) preference: i32,
@@ -164,11 +207,21 @@ pub(in crate::afxdp) struct RouteEntryV6 {
     /// #9955: kernel ip-rule priority for a next-table leak. Zero for
     /// ordinary routes and legacy snapshots.
     pub(in crate::afxdp) rule_priority: u32,
-    /// #16614: v4 twin (see `RouteEntryV4`).
-    pub(in crate::afxdp) next_table_route: bool,
 }
 
 impl RouteEntryV4 {
+    #[inline]
+    pub(in crate::afxdp) fn cluster_terminal(&self) -> bool {
+        (self.flags & ROUTE_FLAG_CLUSTER_TERMINAL) != 0
+    }
+    #[inline]
+    pub(in crate::afxdp) fn next_table_route(&self) -> bool {
+        (self.flags & ROUTE_FLAG_NEXT_TABLE_ROUTE) != 0
+    }
+    #[inline]
+    pub(in crate::afxdp) fn all_next_hops_link_down(&self) -> bool {
+        (self.flags & ROUTE_FLAG_ALL_NEXT_HOPS_LINK_DOWN) != 0
+    }
     /// First (primary) next-hop ifindex, or 0 if the route has no resolved
     /// next-hop (discard / next-table / connected marker). Preserves the pre-#2389 single
     /// next-hop accessor for call sites that do not multipath-select.
@@ -187,6 +240,18 @@ impl RouteEntryV4 {
 }
 
 impl RouteEntryV6 {
+    #[inline]
+    pub(in crate::afxdp) fn cluster_terminal(&self) -> bool {
+        (self.flags & ROUTE_FLAG_CLUSTER_TERMINAL) != 0
+    }
+    #[inline]
+    pub(in crate::afxdp) fn next_table_route(&self) -> bool {
+        (self.flags & ROUTE_FLAG_NEXT_TABLE_ROUTE) != 0
+    }
+    #[inline]
+    pub(in crate::afxdp) fn all_next_hops_link_down(&self) -> bool {
+        (self.flags & ROUTE_FLAG_ALL_NEXT_HOPS_LINK_DOWN) != 0
+    }
     pub(in crate::afxdp) fn ifindex(&self) -> i32 {
         self.next_hops.first().map(|nh| nh.ifindex).unwrap_or(0)
     }
@@ -222,16 +287,16 @@ impl RouteEntryV4 {
                 ifindex,
                 logical_interface_id: 0,
                 tunnel_endpoint_id,
+                link_down: false,
                 weight: 1,
             }],
             discard,
             reject: false,
-            cluster_terminal: false,
+            flags: 0,
             next_table,
             preference,
             mtu: 0,
             rule_priority: 0,
-            next_table_route: false,
         }
     }
 }
@@ -254,16 +319,16 @@ impl RouteEntryV6 {
                 ifindex,
                 logical_interface_id: 0,
                 tunnel_endpoint_id,
+                link_down: false,
                 weight: 1,
             }],
             discard,
             reject: false,
-            cluster_terminal: false,
+            flags: 0,
             next_table,
             preference,
             mtu: 0,
             rule_priority: 0,
-            next_table_route: false,
         }
     }
 }
