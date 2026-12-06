@@ -14,12 +14,14 @@ before the routing-instance term. That intentionally bypasses steering to the
 proven main route. It demonstrates capture/verdict liveness, but does not test
 fallthrough from an empty selected-VRF table to main.
 
-#11416 populated-instance legs: after the empty-RI miss burst, the gate
+#11416/#19548 populated-instance legs: after the empty-RI miss burst, the gate
 populates the RI (test-owned GRE member + static route) and interleaves a
-fresh-tuple probe (tag R) with its near-miss control (tag B); after removing
-only the RI route it interleaves another fresh probe (tag D) with control
-(tag E). Each leg uses a fresh source port so no established 5-tuple is
-reused. All tags share the `<tag>10136:<seq>:` payload shape.
+fresh-tuple probe (tag R, offered at 1500 / WIRE_LIVENESS_OFFERED by default)
+with its near-miss control (tag B, offered at 1600 by default so control_count
+>= count + INTERLEAVE_TAIL_FLOOR); after removing only the RI route it
+interleaves another fresh deny probe (tag D, 1000) with control (tag E, 1500).
+Each leg uses a fresh source port so no established 5-tuple is reused. All
+tags share the `<tag>10136:<seq>:` payload shape.
 
 A successful sendto counts as OFFERED, not proof that the dataplane received
 the frame; only peer-side capture counts as observed. Payload tags distinguish

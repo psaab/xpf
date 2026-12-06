@@ -49,7 +49,16 @@ lives in its own test-owned `wire-vrf` zone (with a dedicated lan->wire-vrf
 permit and interface-SNAT pair, mirroring lan->sfmix): placing it in the
 existing `wan` zone — which also carries MAIN-context reth0.50/.80 — makes
 the zone span two routing contexts and the #11061 strict validator rejects
-the commit, as the 2026-10-16 live attempt showed.
+the commit, as the 2026-10-16 live attempt showed. Per #19548, the gate sizes
+its per-leg bursts to match the §2/§3 floors out of the box: the deny legs
+(`P` empty-RI miss and `D` route-removed) default to `PROBE_BURST=1000`
+(`WIRE_DROP_FLOOR`) with `CONTROL_BURST=1500`, while the populated-RI positive
+leg (`R`) defaults to `POPULATED_PROBE_BURST=1500` (`WIRE_LIVENESS_OFFERED`)
+interleaved with `POPULATED_CONTROL_BURST=1600` (`WIRE_LIVENESS_OFFERED +
+NEAR_MISS_TAIL_SIZE`) so the populated leg clears `WIRE_LIVENESS_OFFERED`,
+satisfies `wire_routing_probe.py`'s 100-frame interleave tail floor, and keeps
+the over-deny `FAIL` verdict reachable under default `make
+test-wire-routing-separation` invocations.
 
 
 ## 4. Adversarial Fault Injection & Landing Witnesses

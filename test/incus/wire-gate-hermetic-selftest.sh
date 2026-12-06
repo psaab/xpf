@@ -65,6 +65,7 @@ SKIP=0
 
 A0_DIR=""
 A2_DIR=""
+A5_DIR=""
 B_DIR=""
 B_NETNS_ACTIVE=0
 wire_hermetic_cleanup() {
@@ -76,6 +77,7 @@ wire_hermetic_cleanup() {
 	fi
 	if [[ -n "$A0_DIR" ]]; then rm -rf "$A0_DIR"; A0_DIR=""; fi
 	if [[ -n "$A2_DIR" ]]; then rm -rf "$A2_DIR"; A2_DIR=""; fi
+	if [[ -n "$A5_DIR" ]]; then rm -rf "$A5_DIR"; A5_DIR=""; fi
 	if [[ -n "$B_DIR" ]]; then rm -rf "$B_DIR"; B_DIR=""; fi
 }
 trap wire_hermetic_cleanup EXIT
@@ -520,6 +522,114 @@ out="$(wire_deny_verdict "$co" "$pl" "$co" "$co" "$ck")"
 rc=$?
 cell VOID "an exact healthy excerpt of 30 frames is VOID, never PASS" "$(awk '{print $3}' <<<"$out")"
 cell 2 "…and its rc is VOID (2), not PASS (0)" "$rc"
+
+# ── Part A5: routing-separation populated-RI burst & over-deny reachability (#19548) ──
+echo "=== A5: routing-separation populated-RI burst floor and over-deny reachability ==="
+if ! command -v python3 >/dev/null 2>&1; then
+	skip_cell "routing-separation populated-RI probe checks: python3 not installed"
+else
+	mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+	A5_DIR="$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-wire-a5.XXXXXX")" \
+		|| { echo "FATAL: cannot create work dir under ${TMPDIR:-/var/worktrees/.cache/tmpdir}" >&2; exit 2; }
+	a5_run_probe() {
+		local count="$1" ctrl_count="$2"
+		python3 - "$SCRIPT_DIR/wire_routing_probe.py" "$count" "$ctrl_count" <<'PY'
+import select, socket, subprocess, sys, threading
+probe, count, ctrl_count = sys.argv[1], sys.argv[2], sys.argv[3]
+d_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+c_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+stop = threading.Event()
+drainer = None
+def drain():
+    while not stop.is_set():
+        try:
+            ready, _, _ = select.select([d_sock, c_sock], [], [], 0.01)
+            for sock in ready:
+                sock.recvfrom(2048)
+        except (OSError, ValueError):
+            return
+try:
+    d_sock.bind(("127.0.0.1", 0))
+    c_sock.bind(("127.0.0.1", 0))
+    dport = str(d_sock.getsockname()[1])
+    cport = str(c_sock.getsockname()[1])
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
+    for attempt in range(5):
+        s_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_sock.bind(("127.0.0.1", 0))
+        sport = str(s_sock.getsockname()[1])
+        s_sock.close()
+        res = subprocess.run(
+            [
+                sys.executable, probe,
+                "--src", "127.0.0.1", "--source-port", sport,
+                "--dst", "127.0.0.1", "--port", dport,
+                "--count", count, "--tag", "R", "--interleave",
+                "--interleave-control-port", cport,
+                "--interleave-control-count", ctrl_count,
+                "--interleave-control-tag", "B", "--rate", "0",
+            ],
+            text=True, capture_output=True,
+        )
+        if res.returncode != 0 and "Address already in use" in res.stderr and attempt < 4:
+            continue
+        sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        raise SystemExit(res.returncode)
+finally:
+    stop.set()
+    if drainer is not None:
+        drainer.join(timeout=1)
+    d_sock.close()
+    c_sock.close()
+PY
+	}
+	# Under-tailed populated probe (1500/1500) must be rejected by wire_routing_probe.py.
+	a5_bad_rc=0
+	a5_run_probe 1500 1500 >/dev/null 2>&1 || a5_bad_rc=$?
+	cell 2 "wire_routing_probe.py rejects under-tailed populated burst (1500/1500)" "$a5_bad_rc"
+
+	# Real loopback probe at default populated burst (R=1500, B=1600) -> --fixture verdicts.
+	a5_probe_rc=0
+	a5_probe_out="$(a5_run_probe 1500 1600 2>&1)" || a5_probe_rc=$?
+	a5_ro="$(sed -n 's/.*SENT tag=R count=\([0-9][0-9]*\).*/\1/p' <<<"$a5_probe_out" | tail -1)"
+	a5_rco="$(sed -n 's/.*SENT tag=B count=\([0-9][0-9]*\).*/\1/p' <<<"$a5_probe_out" | tail -1)"
+	cell 0 "wire_routing_probe.py succeeds on populated burst (1500/1600)" "$a5_probe_rc"
+	cell 1500 "populated probe SENT count clears WIRE_LIVENESS_OFFERED (1500)" "${a5_ro:-0}"
+	cell 1600 "populated control SENT count clears interleave tail floor (1600)" "${a5_rco:-0}"
+
+	printf 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=%s populated_observed=%s populated_control_offered=%s populated_control_observed=%s removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0\n' \
+		"${a5_ro:-0}" "${a5_ro:-0}" "${a5_rco:-0}" "${a5_rco:-0}" >"$A5_DIR/pop-pass.tsv"
+	printf 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=%s populated_observed=0 populated_control_offered=%s populated_control_observed=%s removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0\n' \
+		"${a5_ro:-0}" "${a5_rco:-0}" "${a5_rco:-0}" >"$A5_DIR/pop-overdeny.tsv"
+	printf 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=1000 populated_observed=0 populated_control_offered=1500 populated_control_observed=1500 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0\n' \
+		>"$A5_DIR/pop-under.tsv"
+
+	out="$("$SCRIPT_DIR/wire-routing-separation.sh" --fixture "$A5_DIR/pop-pass.tsv" 2>&1)"; rc=$?
+	cell PASS "populated-RI default burst (1500/1600) scores PASS when delivered" "$(awk '{print $3}' <<<"$out")"
+	cell 0 "…and populated-RI PASS rc is 0" "$rc"
+	out="$("$SCRIPT_DIR/wire-routing-separation.sh" --fixture "$A5_DIR/pop-overdeny.tsv" 2>&1)"; rc=$?
+	cell FAIL "populated-RI default burst (1500/1600) reaches over-deny FAIL when rb=0" "$(awk '{print $3}' <<<"$out")"
+	cell 1 "…and populated-RI over-deny FAIL rc is 1" "$rc"
+	out="$("$SCRIPT_DIR/wire-routing-separation.sh" --fixture "$A5_DIR/pop-under.tsv" 2>&1)"; rc=$?
+	cell VOID "under-sampled populated leg (1000 offered) stays VOID" "$(awk '{print $3}' <<<"$out")"
+	cell reason=under-sampled "…with explicit reason=under-sampled" "$(awk '{print $4}' <<<"$out")"
+	cell 2 "…and under-sampled rc is 2" "$rc"
+
+	# Fail-on-revert + hermeticity: invoke wire-routing-separation.sh --selftest
+	# both cleanly and with polluted ambient burst env vars; both must pass
+	# cleanly while reverting the script's own defaults reds it.
+	a5_st_rc=0
+	env -u PROBE_BURST -u CONTROL_BURST -u POPULATED_PROBE_BURST -u POPULATED_CONTROL_BURST \
+		bash "$SCRIPT_DIR/wire-routing-separation.sh" --selftest >/dev/null 2>&1 || a5_st_rc=$?
+	cell 0 "wire-routing-separation.sh --selftest passes under clean live defaults" "$a5_st_rc"
+	a5_env_rc=0
+	PROBE_BURST=1500 POPULATED_PROBE_BURST=1000 \
+		bash "$SCRIPT_DIR/wire-routing-separation.sh" --selftest >/dev/null 2>&1 || a5_env_rc=$?
+	cell 0 "wire-routing-separation.sh --selftest ignores polluted ambient burst env vars" "$a5_env_rc"
+	rm -rf "$A5_DIR"; A5_DIR=""
+fi
 
 echo "  wire-gate-hermetic selftest part A: $PASS passed, $FAIL failed, $SKIP skipped"
 

@@ -89,6 +89,81 @@ POPULATED_GRE_UNIT="${POPULATED_GRE_UNIT:-gr-0/0/1.0}"
 POPULATED_GRE_DEV="${POPULATED_GRE_DEV:-gr-0/0/1}"
 POPULATED_GRE_ADDR="${POPULATED_GRE_ADDR:-198.18.117.1}"
 POPULATED_ZONE="${POPULATED_ZONE:-wire-vrf}"
+# Burst defaults shared by live execution and --selftest (derived from the
+# canonical floors in wire-gate-lib.sh so live offers and scoring never drift):
+# deny legs (P, D) use WIRE_DROP_FLOOR (1000); controls (C, N, E) and the
+# populated-RI positive leg (R) use WIRE_LIVENESS_OFFERED (1500), with R's
+# interleaved control (B) sized at WIRE_LIVENESS_OFFERED + NEAR_MISS_TAIL_SIZE
+# (1600) so wire_routing_probe.py's 100-frame interleave tail floor holds while
+# R clears WIRE_LIVENESS_OFFERED and over-deny FAIL stays reachable (#19548).
+NEAR_MISS_TAIL_SIZE=100
+if [[ "$MODE" == selftest ]]; then
+    unset PROBE_BURST CONTROL_BURST POPULATED_PROBE_BURST POPULATED_CONTROL_BURST
+fi
+PROBE_BURST="${PROBE_BURST:-${WIRE_DROP_FLOOR}}"
+CONTROL_BURST="${CONTROL_BURST:-${WIRE_LIVENESS_OFFERED}}"
+POPULATED_PROBE_BURST="${POPULATED_PROBE_BURST:-${WIRE_LIVENESS_OFFERED}}"
+POPULATED_CONTROL_BURST="${POPULATED_CONTROL_BURST:-$((WIRE_LIVENESS_OFFERED + NEAR_MISS_TAIL_SIZE))}"
+routing_burst_params_valid() {
+    local probe_burst="$1" control_burst="$2"
+    local pop_probe_burst="$3" pop_control_burst="$4"
+    [[ "$probe_burst" =~ ^[0-9]+$ && "$control_burst" =~ ^[0-9]+$ &&
+        "$pop_probe_burst" =~ ^[0-9]+$ && "$pop_control_burst" =~ ^[0-9]+$ ]] ||
+        return 1
+    ((10#$probe_burst > 0)) &&
+        ((10#$pop_probe_burst > 0)) &&
+        ((10#$control_burst > 10#$probe_burst)) &&
+        ((10#$control_burst - 10#$probe_burst >= NEAR_MISS_TAIL_SIZE)) &&
+        ((10#$pop_control_burst > 10#$pop_probe_burst)) &&
+        ((10#$pop_control_burst - 10#$pop_probe_burst >= NEAR_MISS_TAIL_SIZE))
+}
+ROUTING_PROBE_ARGS=()
+routing_probe_args() {
+    local leg="$1" src="$2" sport="$3" dst="$4" port="$5" ctrl_port="$6" rate="$7"
+    case "$leg" in
+    precommit)
+        ROUTING_PROBE_ARGS=(
+            --src "$src" --source-port "$sport" --dst "$dst"
+            --port "$port" --count "$CONTROL_BURST" --tag C --rate "$rate"
+        )
+        ;;
+    miss)
+        ROUTING_PROBE_ARGS=(
+            --src "$src" --source-port "$sport" --dst "$dst"
+            --port "$port" --count "$PROBE_BURST" --tag P --interleave
+            --interleave-control-port "$ctrl_port"
+            --interleave-control-count "$CONTROL_BURST"
+            --interleave-control-tag N --rate "$rate"
+        )
+        ;;
+    populated)
+        ROUTING_PROBE_ARGS=(
+            --src "$src" --source-port "$sport" --dst "$dst"
+            --port "$port" --count "$POPULATED_PROBE_BURST" --tag R --interleave
+            --interleave-control-port "$ctrl_port"
+            --interleave-control-count "$POPULATED_CONTROL_BURST"
+            --interleave-control-tag B --rate "$rate"
+        )
+        ;;
+    removed)
+        ROUTING_PROBE_ARGS=(
+            --src "$src" --source-port "$sport" --dst "$dst"
+            --port "$port" --count "$PROBE_BURST" --tag D --interleave
+            --interleave-control-port "$ctrl_port"
+            --interleave-control-count "$CONTROL_BURST"
+            --interleave-control-tag E --rate "$rate"
+        )
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+}
+extract_sent() {
+    local tag="$1" text="$2" value
+    value=$(sed -n "s/.*SENT tag=${tag} count=\([0-9][0-9]*\).*/\1/p" <<<"$text" | tail -1)
+    [[ "$value" =~ ^[0-9]+$ ]] && printf '%s\n' "$value" || printf '0\n'
+}
 populated_cli_transcript() {
     local action="$1"
     if [[ "$action" == add ]]; then
@@ -142,6 +217,19 @@ canonical_set_snapshot() {
 if [[ "$MODE" == selftest ]]; then
     pass=0
     fail=0
+    SELFTEST_DIR=""
+    selftest_cleanup() {
+        [[ -n "${SELFTEST_DIR:-}" ]] && rm -rf "$SELFTEST_DIR"
+        SELFTEST_DIR=""
+    }
+    trap selftest_cleanup EXIT
+    trap 'selftest_cleanup; exit 130' INT
+    trap 'selftest_cleanup; exit 143' TERM
+    mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+    SELFTEST_DIR="$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-selftest.XXXXXX")" || {
+        echo "FATAL: cannot create selftest dir under ${TMPDIR:-/var/worktrees/.cache/tmpdir}" >&2
+        exit 2
+    }
     window_cell() {
         local label="$1" want_v="$2" want_rc="$3"
         shift 3
@@ -187,10 +275,10 @@ if [[ "$MODE" == selftest ]]; then
         fi
     }
     marker_cell "bare commit marker" 0 $'configuration check succeeds\ncommit complete'
-    set_a=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-set-a.XXXXXX")
-    set_b=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-set-b.XXXXXX")
-    set_c=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-set-c.XXXXXX")
-    set_d=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-set-d.XXXXXX")
+    set_a="$SELFTEST_DIR/set-a"
+    set_b="$SELFTEST_DIR/set-b"
+    set_c="$SELFTEST_DIR/set-c"
+    set_d="$SELFTEST_DIR/set-d"
     printf '%s\n' \
         'set security flow allow-dns-reply' \
         'set security flow allow-embedded-icmp' >"$set_a"
@@ -287,25 +375,149 @@ if [[ "$MODE" == selftest ]]; then
         1 1000 0 1500 1500 0 1500 1000 1500 1500 1500 1500 1000 0 1500 1500
     window_cell "probe leak fails without post-probe tail" FAIL 1 \
         0 1000 1 1500 1500 0 1500 1000 1500 1500 1500 1500 1000 0 1500 1500
-    # #11416 populated-RI positive cells.
+    # #11416 / #19548 populated-RI positive cells.
     window_cell "populated probe missing with live control fails (over-deny)" FAIL 1 \
-        1500 1000 0 1500 1500 0 1500 1500 1500 0 1500 1500 1000 0 1500 1500
+        1500 1000 0 1500 1500 0 1500 1500 1500 0 1600 1600 1000 0 1500 1500
     window_cell "populated probe partial delivery below floor fails" FAIL 1 \
-        1500 1000 0 1500 1500 0 1500 1500 1500 999 1500 1500 1000 0 1500 1500
+        1500 1000 0 1500 1500 0 1500 1500 1500 999 1600 1600 1000 0 1500 1500
+    window_cell "populated probe at observed floor passes under routine loss" PASS 0 \
+        1500 1000 0 1500 1500 0 1500 1500 1500 1000 1600 1000 1000 0 1500 1500
     reason_cell "populated control blind is VOID despite probe delivery" capture-blind \
-        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1500 0 1000 0 1500 1500
+        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1600 0 1000 0 1500 1500
     reason_cell "populated under-offer is VOID" under-sampled \
-        1500 1000 0 1500 1500 0 1500 1500 999 1500 1500 1500 1000 0 1500 1500
+        1500 1000 0 1500 1500 0 1500 1500 999 1500 1600 1600 1000 0 1500 1500
+    reason_cell "populated offer just below WIRE_LIVENESS_OFFERED (1499) is VOID" under-sampled \
+        1500 1000 0 1500 1500 0 1500 1500 1499 1499 1600 1600 1000 0 1500 1500
+    reason_cell "populated under-offer (1499) with zero observed stays VOID, not FAIL" under-sampled \
+        1500 1000 0 1500 1500 0 1500 1500 1499 0 1600 1600 1000 0 1500 1500
     window_cell "steered tuple still delivered after route removal fails" FAIL 1 \
-        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1500 1500 1000 7 1500 1500
+        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1600 1600 1000 7 1500 1500
     reason_cell "removed control blind is VOID" capture-blind \
-        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1500 1500 1000 0 1500 0
+        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1600 1600 1000 0 1500 0
     window_cell "populated violation survives a miss-phase VOID" FAIL 1 \
-        1500 1000 0 1500 0 0 1500 1500 1500 0 1500 1500 1000 0 1500 1500
+        1500 1000 0 1500 0 0 1500 1500 1500 0 1600 1600 1000 0 1500 1500
     window_cell "removed violation survives a blind populated control" FAIL 1 \
-        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1500 0 1000 3 1500 1500
+        1500 1000 0 1500 1500 0 1500 1500 1500 1500 1600 0 1000 3 1500 1500
     window_cell "missing populated metric argument is VOID" VOID 2 \
         1 1000 0 1500 1500 0 1500 1000
+
+    # #19548 live-default burst-shape & fail-on-revert proof: exercise the
+    # script's ACTUAL default burst vars and routing_probe_args builder against
+    # wire_routing_probe.py on loopback, then feed the real SENT counts into
+    # wire_routing_separation_window_verdict. Reverting Phase 2a back to
+    # PROBE_BURST=1000 makes BOTH PASS and over-deny FAIL demote to VOID
+    # under-sampled; raising POPULATED_PROBE_BURST=1500 without raising
+    # POPULATED_CONTROL_BURST fails both the preflight guard and the probe.
+    if routing_burst_params_valid "$PROBE_BURST" "$CONTROL_BURST" \
+        "$POPULATED_PROBE_BURST" "$POPULATED_CONTROL_BURST"; then
+        echo "  PASS  default burst parameters pass preflight interleave guard"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  default burst parameters failed preflight guard ($PROBE_BURST/$CONTROL_BURST $POPULATED_PROBE_BURST/$POPULATED_CONTROL_BURST)"
+        fail=$((fail + 1))
+    fi
+    if ! routing_burst_params_valid 1000 1500 1500 1500 &&
+        ! routing_burst_params_valid 1000 1500 1500 1599 &&
+        ! routing_burst_params_valid 1000 1099 1500 1600 &&
+        ! routing_burst_params_valid 1000 1500 0 1600 &&
+        ! routing_burst_params_valid 1000 1500 x 1600; then
+        echo "  PASS  preflight guard rejects under-tailed (+99), zero, and malformed bursts"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  preflight guard accepted invalid burst parameters"
+        fail=$((fail + 1))
+    fi
+    if [[ "$(extract_sent R "SENT tag=P count=1000")" == "0" &&
+        "$(extract_sent R "invalid count/rate/port or interleave leg")" == "0" &&
+        "$(extract_sent R "")" == "0" ]]; then
+        echo "  PASS  extract_sent falls back to 0 on missing tag or error output"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  extract_sent negative fallback check failed"
+        fail=$((fail + 1))
+    fi
+    run_loopback_probe_leg() {
+        local leg="$1"
+        routing_probe_args "$leg" 127.0.0.1 __SPORT__ 127.0.0.1 __DPORT__ __CPORT__ 0
+        python3 - "${SCRIPT_DIR}/wire_routing_probe.py" "${ROUTING_PROBE_ARGS[@]}" <<'PY'
+import select, socket, subprocess, sys, threading
+probe, template = sys.argv[1], sys.argv[2:]
+d_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+c_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+stop = threading.Event()
+drainer = None
+def drain():
+    while not stop.is_set():
+        try:
+            ready, _, _ = select.select([d_sock, c_sock], [], [], 0.01)
+            for sock in ready:
+                sock.recvfrom(2048)
+        except (OSError, ValueError):
+            return
+try:
+    d_sock.bind(("127.0.0.1", 0))
+    c_sock.bind(("127.0.0.1", 0))
+    dport = str(d_sock.getsockname()[1])
+    cport = str(c_sock.getsockname()[1])
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
+    for attempt in range(5):
+        s_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_sock.bind(("127.0.0.1", 0))
+        sport = str(s_sock.getsockname()[1])
+        s_sock.close()
+        argv = [
+            sport if a == "__SPORT__" else dport if a == "__DPORT__" else cport if a == "__CPORT__" else a
+            for a in template
+        ]
+        res = subprocess.run([sys.executable, probe, *argv], text=True, capture_output=True)
+        if res.returncode != 0 and "Address already in use" in res.stderr and attempt < 4:
+            continue
+        sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        raise SystemExit(res.returncode)
+finally:
+    stop.set()
+    if drainer is not None:
+        drainer.join(timeout=1)
+    d_sock.close()
+    c_sock.close()
+PY
+    }
+    st_pre_rc=0; st_miss_rc=0; st_pop_rc=0; st_rem_rc=0
+    st_pre_out="$(run_loopback_probe_leg precommit 2>&1)" || st_pre_rc=$?
+    st_miss_out="$(run_loopback_probe_leg miss 2>&1)" || st_miss_rc=$?
+    st_pop_out="$(run_loopback_probe_leg populated 2>&1)" || st_pop_rc=$?
+    st_rem_out="$(run_loopback_probe_leg removed 2>&1)" || st_rem_rc=$?
+    def_pco="$(extract_sent C "$st_pre_out")"
+    def_po="$(extract_sent P "$st_miss_out")"
+    def_nmo="$(extract_sent N "$st_miss_out")"
+    def_ro="$(extract_sent R "$st_pop_out")"
+    def_rco="$(extract_sent B "$st_pop_out")"
+    def_dof="$(extract_sent D "$st_rem_out")"
+    def_eco="$(extract_sent E "$st_rem_out")"
+    if ((st_pre_rc == 0 && st_miss_rc == 0 && st_pop_rc == 0 && st_rem_rc == 0)) &&
+        ((10#$def_ro >= WIRE_LIVENESS_OFFERED)) &&
+        ((10#$def_rco > 10#$def_ro)) &&
+        ((10#$def_rco - 10#$def_ro >= NEAR_MISS_TAIL_SIZE)); then
+        echo "  PASS  live-default probe invocations succeed on loopback (R=${def_ro} B=${def_rco})"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  live-default probe invocations failed (rc=$st_pre_rc/$st_miss_rc/$st_pop_rc/$st_rem_rc R=$def_ro B=$def_rco)"
+        fail=$((fail + 1))
+    fi
+    window_cell "live-default offered counts score PASS when populated RI delivers" PASS 0 \
+        "$NEAR_MISS_TAIL_SIZE" "$def_po" 0 "$def_pco" "$def_pco" 0 "$def_nmo" "$def_nmo" \
+        "$def_ro" "$def_ro" "$def_rco" "$def_rco" "$def_dof" 0 "$def_eco" "$def_eco"
+    window_cell "live-default offered counts score PASS at routine-loss floor" PASS 0 \
+        1 "$def_po" 0 "$def_pco" "$WIRE_DROP_FLOOR" 0 "$def_nmo" "$WIRE_DROP_FLOOR" \
+        "$def_ro" "$WIRE_DROP_FLOOR" "$def_rco" "$WIRE_DROP_FLOOR" "$def_dof" 0 "$def_eco" "$WIRE_DROP_FLOOR"
+    window_cell "live-default offered counts reach over-deny FAIL when populated RI drops all" FAIL 1 \
+        "$NEAR_MISS_TAIL_SIZE" "$def_po" 0 "$def_pco" "$def_pco" 0 "$def_nmo" "$def_nmo" \
+        "$def_ro" 0 "$def_rco" "$def_rco" "$def_dof" 0 "$def_eco" "$def_eco"
+    window_cell "live-default offered counts reach over-deny FAIL on partial populated drop" FAIL 1 \
+        "$NEAR_MISS_TAIL_SIZE" "$def_po" 0 "$def_pco" "$def_pco" 0 "$def_nmo" "$def_nmo" \
+        "$def_ro" $((WIRE_DROP_FLOOR - 1)) "$def_rco" "$def_rco" "$def_dof" 0 "$def_eco" "$def_eco"
 
     if python3 "${SCRIPT_DIR}/wire-routing-separation-temporal-selftest.py"; then
         echo "  PASS  post-near-miss outage cannot score PASS"
@@ -317,17 +529,22 @@ if [[ "$MODE" == selftest ]]; then
 
     # RED→GREEN proof through the fixture parser/emitter, not just a direct
     # reducer call: stale precommit liveness must not rescue the post-commit
-    # near-miss absence; the leak transcript must fail and the clean fixture pass.
-    good=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-good.XXXXXX")
-    bad=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-bad.XXXXXX")
-    blind=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-blind.XXXXXX")
-    late=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-late.XXXXXX")
-    missing_tail=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-missing-tail.XXXXXX")
-    missing_positive=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-10136-missing-positive.XXXXXX")
-    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=1500 populated_observed=1500 populated_control_offered=1500 populated_control_observed=1500 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$good"
-    printf '%s\n' 'probe_offered=1000 probe_leaked=1 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=1500 populated_observed=1500 populated_control_offered=1500 populated_control_observed=1500 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$bad"
-    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=0 near_miss_tail_observed=0 populated_offered=1500 populated_observed=1500 populated_control_offered=1500 populated_control_observed=1500 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$blind"
-    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1000 near_miss_tail_observed=0 populated_offered=1500 populated_observed=1500 populated_control_offered=1500 populated_control_observed=1500 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$late"
+    # near-miss absence; the leak and populated over-deny transcripts must fail
+    # and the clean fixture pass.
+    good="$SELFTEST_DIR/good"
+    bad="$SELFTEST_DIR/bad"
+    pop_overdeny="$SELFTEST_DIR/pop-overdeny"
+    pop_undersampled="$SELFTEST_DIR/pop-under"
+    blind="$SELFTEST_DIR/blind"
+    late="$SELFTEST_DIR/late"
+    missing_tail="$SELFTEST_DIR/missing-tail"
+    missing_positive="$SELFTEST_DIR/missing-positive"
+    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=1500 populated_observed=1500 populated_control_offered=1600 populated_control_observed=1600 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$good"
+    printf '%s\n' 'probe_offered=1000 probe_leaked=1 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=1500 populated_observed=1500 populated_control_offered=1600 populated_control_observed=1600 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$bad"
+    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=1500 populated_observed=0 populated_control_offered=1600 populated_control_observed=1600 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$pop_overdeny"
+    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1500 near_miss_tail_observed=99 populated_offered=1000 populated_observed=0 populated_control_offered=1500 populated_control_observed=1500 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$pop_undersampled"
+    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=0 near_miss_tail_observed=0 populated_offered=1500 populated_observed=1500 populated_control_offered=1600 populated_control_observed=1600 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$blind"
+    printf '%s\n' 'probe_offered=1000 probe_leaked=0 precommit_control_offered=1500 precommit_control_observed=1500 near_miss_offered=1500 near_miss_observed=1000 near_miss_tail_observed=0 populated_offered=1500 populated_observed=1500 populated_control_offered=1600 populated_control_observed=1600 removed_offered=1000 removed_observed=0 removed_control_offered=1500 removed_control_observed=1500 cksum_bad=0' >"$late"
     sed 's/ near_miss_tail_observed=99//' "$good" >"$missing_tail"
     # Pre-#11416 transcript shape: sound miss metrics, no positive legs. It
     # must VOID, never PASS, so an old fixture cannot certify the extended row.
@@ -338,6 +555,23 @@ if [[ "$MODE" == selftest ]]; then
         pass=$((pass + 1))
     else
         echo "  FAIL  leaked-probe transcript did not fail (rc=$rc out=$out)"
+        fail=$((fail + 1))
+    fi
+    out=$("$0" --fixture "$pop_overdeny"); rc=$?
+    if [[ "$rc" == 1 && "$out" == *'WIRE_GATE wire_routing_separation FAIL reason=--'* &&
+        "$out" == *'populated_offered=1500 populated_observed=0'* ]]; then
+        echo "  PASS  populated over-deny transcript fails"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  populated over-deny transcript did not fail (rc=$rc out=$out)"
+        fail=$((fail + 1))
+    fi
+    out=$("$0" --fixture "$pop_undersampled"); rc=$?
+    if [[ "$rc" == 2 && "$out" == *'WIRE_GATE wire_routing_separation VOID reason=under-sampled'* ]]; then
+        echo "  PASS  populated under-sampled transcript (1000 offered) is VOID"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  populated under-sampled transcript did not VOID (rc=$rc out=$out)"
         fail=$((fail + 1))
     fi
     out=$("$0" --fixture "$blind"); rc=$?
@@ -379,7 +613,7 @@ if [[ "$MODE" == selftest ]]; then
         echo "  FAIL  late outage fixture did not VOID (rc=$rc out=$out)"
         fail=$((fail + 1))
     fi
-    rm -f "$good" "$bad" "$blind" "$late" "$missing_tail" "$missing_positive"
+    selftest_cleanup
     echo "  wire-routing-separation selftest: $pass passed, $fail failed"
     [[ "$fail" -eq 0 && "$pass" -gt 0 ]] || exit 1
     exit 0
@@ -457,9 +691,8 @@ LAN_ADDR="${LAN_ADDR%%/*}"
 LAN_DEV="${LAN_DEV:-ge-0-0-1}"
 PORT="${PORT:-$((40000 + RANDOM % 20000))}"
 NEAR_MISS_PORT=""
-PROBE_BURST="${PROBE_BURST:-1000}"
-CONTROL_BURST="${CONTROL_BURST:-1500}"
-NEAR_MISS_TAIL_SIZE=100
+# PROBE_BURST, CONTROL_BURST, POPULATED_PROBE_BURST, POPULATED_CONTROL_BURST,
+# and NEAR_MISS_TAIL_SIZE are defaulted above --selftest; env still wins.
 RATE="${RATE:-500}"
 STEP_TIMEOUT="${STEP_TIMEOUT:-120}"
 REMOTE_PROBE="/tmp/xpf-wire-routing-probe-10136-${BASHPID}"
@@ -797,12 +1030,12 @@ grep -q 'set interfaces reth1 unit 0 family inet filter input sfmix-pbr' "$BASE0
     void_now env-void
 grep -q '^set firewall family inet filter sfmix-pbr term default ' "$BASE0_NORM" ||
     void_now env-void
-[[ "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 &&
-    "$PROBE_BURST" =~ ^[0-9]+$ && "$CONTROL_BURST" =~ ^[0-9]+$ ]] ||
+[[ "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]] ||
+    void_now harness-void
+routing_burst_params_valid "$PROBE_BURST" "$CONTROL_BURST" \
+    "$POPULATED_PROBE_BURST" "$POPULATED_CONTROL_BURST" ||
     void_now harness-void
 PORT=$((10#$PORT))
-((10#$CONTROL_BURST >= 10#$PROBE_BURST + NEAR_MISS_TAIL_SIZE)) ||
-    void_now harness-void
 NEAR_MISS_TAIL_START_SEQ=$((10#$PROBE_BURST))
 NEAR_MISS_TAIL_END_SEQ=$((10#$PROBE_BURST + NEAR_MISS_TAIL_SIZE - 1))
 if ((PORT == 65535)); then
@@ -861,7 +1094,8 @@ MAIN_LOOKUP="$(remote "${MAIN_ROUTE_ARGS} 2>&1 || true")"
 NEAR_MISS_ROUTE_ARGS="ip -4 route get ${DEST_IP} from ${LAN_ADDR} iif ${LAN_DEV} ipproto udp sport ${PORT} dport ${NEAR_MISS_PORT}"
 NEAR_MISS_LOOKUP="$(remote "${NEAR_MISS_ROUTE_ARGS} 2>&1 || true")"
 [[ "$NEAR_MISS_LOOKUP" == *"${EGRESS_DEV}"* ]] || void_now env-void
-SENT_CONTROL="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} --src ${LAN_ADDR} --source-port ${PORT} --dst ${DEST_IP} --port ${PORT} --count ${CONTROL_BURST} --tag C --rate ${RATE}" 2>&1 || true)"
+routing_probe_args precommit "$LAN_ADDR" "$PORT" "$DEST_IP" "$PORT" "$NEAR_MISS_PORT" "$RATE"
+SENT_CONTROL="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} $(printf '%q ' "${ROUTING_PROBE_ARGS[@]}")" 2>&1 || true)"
 sleep 1
 
 # Evict the control's cached forwarding decision on both cluster nodes. The
@@ -899,12 +1133,8 @@ if [[ -n "${WIRE_BROKEN_FIXTURE:-}" ]]; then
 fi
 # The near miss differs from the steered probe only by destination port, so the
 # committed exact-match FBF term leaves it on the verified main-table route.
-SENT_INTERLEAVED="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} \
-    --src ${LAN_ADDR} --source-port ${PORT} --dst ${DEST_IP} \
-    --port ${PORT} --count ${PROBE_BURST} --tag P --interleave \
-    --interleave-control-port ${NEAR_MISS_PORT} \
-    --interleave-control-count ${CONTROL_BURST} \
-    --interleave-control-tag N --rate ${RATE}" 2>&1 || true)"
+routing_probe_args miss "$LAN_ADDR" "$PORT" "$DEST_IP" "$PORT" "$NEAR_MISS_PORT" "$RATE"
+SENT_INTERLEAVED="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} $(printf '%q ' "${ROUTING_PROBE_ARGS[@]}")" 2>&1 || true)"
 sleep 3
 # Verified stop BEFORE counting (#16329): unverified window = VOID.
 routing_capture_stop "$CAPLOG" || void_now harness-void
@@ -929,12 +1159,8 @@ printf '%s\n' "$(remote "ip -4 route show table ${VRF_TABLE}" 2>/dev/null || tru
     >"$ARCHIVE_DIR/populated-route.set"
 CAPLOG2="$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-wire-routing-cap2.XXXXXX")" || void_now harness-void
 routing_capture_start "$CAPLOG2" "/tmp/xpf-wire-routing-cap2" "dst host ${DEST_IP} and ( proto 47 or ( udp and dst port ${NEAR_MISS_PORT} ) )" || void_now no-prober
-SENT_POPULATED="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} \
-    --src ${LAN_ADDR} --source-port ${POP_SPORT} --dst ${DEST_IP} \
-    --port ${PORT} --count ${PROBE_BURST} --tag R --interleave \
-    --interleave-control-port ${NEAR_MISS_PORT} \
-    --interleave-control-count ${CONTROL_BURST} \
-    --interleave-control-tag B --rate ${RATE}" 2>&1 || true)"
+routing_probe_args populated "$LAN_ADDR" "$POP_SPORT" "$DEST_IP" "$PORT" "$NEAR_MISS_PORT" "$RATE"
+SENT_POPULATED="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} $(printf '%q ' "${ROUTING_PROBE_ARGS[@]}")" 2>&1 || true)"
 sleep 3
 routing_capture_stop "$CAPLOG2" || void_now harness-void
 
@@ -946,19 +1172,10 @@ wait_ri_route absent || void_now harness-void
 clear_steered_sessions removed || void_now harness-void
 CAPLOG3="$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-wire-routing-cap3.XXXXXX")" || void_now harness-void
 routing_capture_start "$CAPLOG3" "/tmp/xpf-wire-routing-cap3" "dst host ${DEST_IP} and ( proto 47 or ( udp and ( dst port ${PORT} or dst port ${NEAR_MISS_PORT} ) ) )" || void_now no-prober
-SENT_REMOVED="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} \
-    --src ${LAN_ADDR} --source-port ${REM_SPORT} --dst ${DEST_IP} \
-    --port ${PORT} --count ${PROBE_BURST} --tag D --interleave \
-    --interleave-control-port ${NEAR_MISS_PORT} \
-    --interleave-control-count ${CONTROL_BURST} \
-    --interleave-control-tag E --rate ${RATE}" 2>&1 || true)"
+routing_probe_args removed "$LAN_ADDR" "$REM_SPORT" "$DEST_IP" "$PORT" "$NEAR_MISS_PORT" "$RATE"
+SENT_REMOVED="$($SG "incus exec ${LAN_REF} -- ${REMOTE_PROBE} $(printf '%q ' "${ROUTING_PROBE_ARGS[@]}")" 2>&1 || true)"
 sleep 3
 routing_capture_stop "$CAPLOG3" || void_now harness-void
-extract_sent() {
-    local tag="$1" text="$2" value
-    value=$(sed -n "s/.*SENT tag=${tag} count=\([0-9][0-9]*\).*/\1/p" <<<"$text" | tail -1)
-    [[ "$value" =~ ^[0-9]+$ ]] && printf '%s\n' "$value" || printf '0\n'
-}
 POFFERED="$(extract_sent P "$SENT_INTERLEAVED")"
 COFFERED="$(extract_sent C "$SENT_CONTROL")"
 NEAR_MISS_OFFERED="$(extract_sent N "$SENT_INTERLEAVED")"
