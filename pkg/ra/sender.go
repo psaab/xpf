@@ -71,10 +71,6 @@ const (
 	rsErrBackoff = 200 * time.Millisecond
 )
 
-// timeNowForRA is the clock for delegated-prefix expiry decay in buildRA;
-// a var so tests can pin it, production is time.Now (#15057).
-var timeNowForRA = time.Now
-
 // shutdownMode is the arbitrated teardown intent for a sender. It is set
 // (atomically) BEFORE stopCh is closed, so any owner wakeup that observes the
 // closed channel also observes the mode. graceful UPGRADES hard (never the
@@ -916,112 +912,13 @@ func (s *sender) buildRA() *ndp.RouterAdvertisement {
 			continue
 		}
 
-		// #15057: a delegated prefix carrying an absolute expiry advertises
-		// the REMAINING lifetime at send time — never more than remains
-		// under the send clock (RFC 9096 L-15). Past valid expiry the PIO
-		// is omitted entirely (valid 0 on the wire would read as expired
-		// anyway, and an already-expired prefix must not be re-advertised;
-		// the prune at buildRAConfigs/DelegatedPrefixesForRA normally
-		// removes it first). Zero expiry (infinite/unset/operator) keeps
-		// the historical granted/default path below.
-		if pfx.ValidExpiresAt != 0 {
-			now := timeNowForRA()
-			validRem := time.Unix(0, pfx.ValidExpiresAt).Sub(now)
-			validRem = validRem / time.Second * time.Second
-			if validRem <= 0 {
-				continue
-			}
-			validLife := int64(validRem.Seconds())
-			var prefLife int64
-			if pfx.PreferredExpiresAt != 0 {
-				prefRem := time.Unix(0, pfx.PreferredExpiresAt).Sub(now)
-				prefRem = prefRem / time.Second * time.Second
-				if prefRem < 0 {
-					prefRem = 0
-				}
-				prefLife = int64(prefRem.Seconds())
-			} else if pfx.PreferredLifeSet && pfx.PreferredLife == 0 {
-				prefLife = 0 // deprecated (#14606)
-			} else if pfx.PreferredLifeSet {
-				// Granted preferred with no expiry: cannot outlive valid.
-				prefLife = int64(pfx.PreferredLife)
-			} else {
-				prefLife = defaultPreferredLifetime
-			}
-			validLife = clampPIOSeconds12193(validLife)
-			prefLife = clampPIOSeconds12193(prefLife)
-			if prefLife > validLife {
-				prefLife = validLife
-			}
-			if pfx.Delegated && prefix.Bits() == 0 {
-				slog.Warn("ra: refusing to advertise a delegated /0 prefix",
-					"prefix", pfx.Prefix, "interface", s.cfg.Interface)
-				continue
-			}
-			if pfx.Delegated && !s.delegatedPinExempt12533(pfx, prefix.Masked()) {
-				if reason := config.DelegatedIPv6PrefixRefusalReason(prefix.Masked()); reason != "" {
-					slog.Warn("ra: refusing to advertise delegated prefix with blocked address class",
-						"prefix", pfx.Prefix, "interface", s.cfg.Interface,
-						"reason", reason)
-					continue
-				}
-				if hit := s.delegatedOverlapsProtected(prefix.Masked()); hit != "" {
-					slog.Warn("ra: refusing to advertise delegated prefix overlapping configured prefix",
-						"prefix", pfx.Prefix, "interface", s.cfg.Interface,
-						"configured", hit)
-					continue
-				}
-			}
-			ra.Options = append(ra.Options, &ndp.PrefixInformation{
-				PrefixLength:                   uint8(prefix.Bits()),
-				OnLink:                         pfx.OnLink,
-				AutonomousAddressConfiguration: pfx.Autonomous,
-				ValidLifetime:                  time.Duration(validLife) * time.Second,
-				PreferredLifetime:              time.Duration(prefLife) * time.Second,
-				Prefix:                         prefix.Masked().Addr(),
-			})
+		// #15057/#19523: compute on-wire valid and preferred lifetimes (monotonic
+		// decay when expiries are present, including finite preferred under
+		// infinite valid; granted/default substitution otherwise; 32-bit wire
+		// saturation and RFC 4861 pref<=valid clamp in resolvePrefixLifetimes).
+		validLife, prefLife, include := resolvePrefixLifetimes(pfx)
+		if !include {
 			continue
-		}
-
-		validLife := int64(pfx.ValidLifetime)
-		if validLife <= 0 {
-			validLife = defaultValidLifetime
-		}
-		// #14606: an explicitly-set preferred lifetime (PreferredLifeSet)
-		// is honored verbatim, including 0 = deprecated (RFC 8415 §21.22 /
-		// RFC 4862 §5.5.4). Only an unset preferred life falls back to the
-		// 7-day default; negative explicit values still take the default,
-		// matching the <=0 substitution for unset/hand-built values.
-		prefLife := int64(pfx.PreferredLife)
-		if prefLife < 0 || (prefLife == 0 && !pfx.PreferredLifeSet) {
-			prefLife = defaultPreferredLifetime
-		}
-
-		// Tolerant Load and peer-sync ingress can bypass the strict typed-leaf
-		// bound, so saturate each PIO lifetime at its 32-bit wire maximum
-		// before converting seconds to time.Duration. Without this sink clamp,
-		// 2^32 seconds wraps to 0 in ndp's uint32 marshal (expiring the on-link
-		// prefix immediately), while larger values can overflow Duration
-		// itself. Keep the default substitution above unchanged (an explicit
-		// preferred 0 stays 0), and clamp preferred only after valid so the
-		// RFC 4861 pref<=valid ordering is evaluated on the final values.
-		validLife = clampPIOSeconds12193(validLife)
-		prefLife = clampPIOSeconds12193(prefLife)
-
-		// RFC 4861 §4.6.2: Preferred Lifetime MUST NOT exceed Valid Lifetime.
-		// A PIO that violates this is malformed; per RFC 4862 §5.5.3 a
-		// conforming host treats prefLife>validLife as an error and ignores
-		// the prefix. Clamp preferred DOWN, never valid upward: extending the
-		// valid lifetime would advertise a longer-lived prefix than configured.
-		// The default substitutions and sink saturations above leave both
-		// values in [0, 0xffffffff] (an explicit preferred 0 included), so
-		// the comparison is a straight integer ordering check on the final
-		// advertised values. The infinite value is simply the largest
-		// expressible lifetime: finite valid life pulls a larger preferred
-		// life down to it, while infinite valid life preserves any
-		// preferred lifetime that is itself in range.
-		if prefLife > validLife {
-			prefLife = validLife
 		}
 
 		// #6587: refuse to advertise a DELEGATED /0.

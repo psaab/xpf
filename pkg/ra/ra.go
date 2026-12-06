@@ -1624,11 +1624,17 @@ func configEqual(a, b *config.RAInterfaceConfig) bool {
 			// #12533: Pinned gates the pin exemption at the sink, so it
 			// is wire-affecting like Delegated.
 			a.Prefixes[i].Pinned != b.Prefixes[i].Pinned ||
-			// #15057: the absolute expiries decide the lifetimes buildRA
-			// stamps at send time; a renewal that moves them must restart
-			// the sender, while the decay itself must not.
+			// #15057/#19523: the absolute expiries (both wall-clock and
+			// monotonic) decide the lifetimes buildRA stamps at send time;
+			// a renewal that moves either must restart the sender, while
+			// normal decay or a wall-clock step must not. Gate the int64
+			// monotonic compares on *MonoSet to match raDesiredHash strictly.
 			a.Prefixes[i].ValidExpiresAt != b.Prefixes[i].ValidExpiresAt ||
-			a.Prefixes[i].PreferredExpiresAt != b.Prefixes[i].PreferredExpiresAt {
+			a.Prefixes[i].PreferredExpiresAt != b.Prefixes[i].PreferredExpiresAt ||
+			a.Prefixes[i].ValidExpiresAtMonoSet != b.Prefixes[i].ValidExpiresAtMonoSet ||
+			(a.Prefixes[i].ValidExpiresAtMonoSet && a.Prefixes[i].ValidExpiresAtMono != b.Prefixes[i].ValidExpiresAtMono) ||
+			a.Prefixes[i].PreferredExpiresAtMonoSet != b.Prefixes[i].PreferredExpiresAtMonoSet ||
+			(a.Prefixes[i].PreferredExpiresAtMonoSet && a.Prefixes[i].PreferredExpiresAtMono != b.Prefixes[i].PreferredExpiresAtMono) {
 			return false
 		}
 	}

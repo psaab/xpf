@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv6"
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
@@ -459,14 +461,37 @@ func (m *Manager) loadPersistedLease(key clientKey, wantDUIDType string, now tim
 		m.deletePersistedLease(key)
 		return nil, nil, false
 	}
+	lease.Obtained = anchorToMonotonic(lease.Obtained, now)
 	// Drop already-expired PDs.
 	live := pds[:0]
 	for _, pd := range pds {
 		if !pd.Expired(now) {
+			pd.Obtained = anchorToMonotonic(pd.Obtained, now)
 			live = append(live, pd)
 		}
 	}
 	return lease, live, true
+}
+
+// anchorToMonotonic attaches now's monotonic clock reading to a wall-only
+// persisted timestamp while preserving its exact wall-clock instant, so
+// subsequent NTP wall-clock steps do not skew lease or PD decay (#19523).
+// If ts is ahead of now (pre-restart backward wall-clock step), elapsed age
+// is clamped to 0 (returning now) so the monotonic deadline never inflates
+// beyond the granted lifetime (matching anchoredRenewalDeadlines and
+// RemainingLifetimes, #19283).
+func anchorToMonotonic(ts, now time.Time) time.Time {
+	if ts.IsZero() || !config.HasMonotonic(now) || config.HasMonotonic(ts) {
+		return ts
+	}
+	elapsed := now.Sub(ts)
+	if elapsed == math.MaxInt64 || elapsed == math.MinInt64 {
+		return ts
+	}
+	if elapsed < 0 {
+		return now
+	}
+	return now.Add(-elapsed)
 }
 
 // kernelHasAddress reports whether the kernel still holds the lease

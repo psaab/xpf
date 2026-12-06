@@ -516,18 +516,33 @@ External only: `github.com/insomniacslk/dhcp`, `github.com/vishvananda/netlink`.
   operator prefix with no `preferred-lifetime` leaf keeps the 7-day
   default. Pinned by `pkg/daemon/ra_pd_preferred_zero_14606_test.go` and
   `pkg/ra/sender_preferred_zero_14606_test.go`.
-- **Decaying PD lifetimes do not churn the RA desired set** (#15057):
+- **Decaying PD lifetimes do not churn the RA desired set and decay on the
+  monotonic clock** (#15057, #19523):
   `DelegatedPrefixesForRA` returns the GRANTED lifetimes with the
-  original `Obtained` (it only prunes/skips expired entries);
+  original `Obtained` (it only prunes/skips expired entries; re-adopted
+  persisted leases re-anchor `Obtained` to the process monotonic clock in
+  `loadPersistedLease`, clamping any pre-restart future wall timestamp to
+  `now` so backward wall steps never inflate monotonic lifetimes);
   `buildRAConfigs` carries the absolute expiry
-  (`RAPrefix.ValidExpiresAt`/`PreferredExpiresAt` = Obtained+granted)
-  and `pkg/ra` `buildRA` computes the remaining lifetime at send time.
-  The cluster `raDesiredHash` and `configEqual` therefore compare
-  expiries, not a per-second decayed value, so the 2s reconcile applies
-  once instead of hard-restarting the sender every pass. A renewal moves
-  the expiry and does restart. Pinned by
-  `pkg/daemon/ra_pd_expiry_15057_test.go` and
-  `pkg/ra/sender_expiry_15057_test.go`.
+  (`RAPrefix.ValidExpiresAt`/`PreferredExpiresAt` = Obtained+granted, plus
+  `json:"-"` monotonic companions `ValidExpiresAtMono*`/`PreferredExpiresAtMono*`
+  computed via `config.MonotonicDeadlineNanos(Obtained, lifetime)` so large
+  finite RFC 8415 lifetimes up to `0xFFFFFFFE` seconds survive Go's
+  year-2157 `maxWall` ceiling) and `pkg/ra` `resolvePrefixLifetimes`
+  computes the remaining valid and preferred lifetimes independently at send
+  time on the monotonic clock (including finite preferred under infinite
+  `0xFFFFFFFF` valid) so forward/backward wall-clock steps leave LAN RA
+  lifetimes invariant and consistent with DHCPv6 lease decay. The
+  cluster/standalone `raDesiredHash` and `configEqual` compare both wall and
+  monotonic expiries (gated on `*MonoSet`), so the 2s reconcile applies once
+  instead of hard-restarting the sender every pass, and a renewal that
+  advances the monotonic deadline always restarts even if a backward wall
+  step caused the wall `UnixNano` to collide. Pinned by
+  `pkg/daemon/ra_pd_expiry_15057_test.go`,
+  `pkg/ra/sender_expiry_15057_test.go`,
+  `pkg/daemon/ra_pd_monotonic_19523_test.go`,
+  `pkg/ra/sender_monotonic_expiry_19523_test.go`, and
+  `pkg/dhcp/lease_persist_monotonic_19523_test.go`.
 - **A same-lifetime PD renewal still re-applies STANDALONE RA** (#16773):
   the paragraph above's "a renewal moves the expiry and does restart" held
   only in cluster mode, where the 2s `reconcileClusterRAServices` digest

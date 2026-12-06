@@ -794,6 +794,13 @@ type RAPrefix struct {
 	// the same scoped exception at emission, and configEqual treats a
 	// change as wire-affecting.
 	Pinned bool
+	// ValidExpiresAtMonoSet and PreferredExpiresAtMonoSet record whether
+	// ValidExpiresAtMono and PreferredExpiresAtMono carry valid monotonic
+	// deadlines (needed because a valid monotonic offset relative to
+	// raMonoOrigin may be zero or negative, #19523). Packed next to the
+	// other bool flags to avoid tail padding.
+	ValidExpiresAtMonoSet     bool `json:"-"`
+	PreferredExpiresAtMonoSet bool `json:"-"`
 	// ValidExpiresAt is the absolute wall-clock expiry of the valid
 	// lifetime for a delegated prefix (#15057): Obtained+granted-valid.
 	// Carrying the expiry rather than a decayed remaining value keeps the
@@ -811,6 +818,18 @@ type RAPrefix struct {
 	// value means deprecated-0 is decided by PreferredLifeSet, not by
 	// this field.
 	PreferredExpiresAt int64
+	// ValidExpiresAtMono and PreferredExpiresAtMono carry the monotonic-clock
+	// expiry deadlines (nanoseconds relative to raMonoOrigin, gated by
+	// ValidExpiresAtMonoSet / PreferredExpiresAtMonoSet) derived from
+	// DelegatedPrefix.Obtained (#19523). Evaluating decay on the monotonic
+	// clock keeps LAN RA lifetimes invariant across forward or backward
+	// wall-clock steps (e.g. chrony/NTP makestep after WAN PD bring-up) and
+	// consistent with pkg/dhcp's monotonic lease decay. Tagged json:"-" so
+	// compiled-config JSON fixtures remain unchanged; when unset (legacy or
+	// wall-only callers/tests), pkg/ra falls back to ValidExpiresAt /
+	// PreferredExpiresAt.
+	ValidExpiresAtMono     int64 `json:"-"`
+	PreferredExpiresAtMono int64 `json:"-"`
 }
 
 // OSPFConfig holds OSPF routing configuration.

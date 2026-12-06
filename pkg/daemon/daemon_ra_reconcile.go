@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -712,6 +713,18 @@ func sortRAPrefixes(prefixes []*config.RAPrefix) {
 		if a.PreferredExpiresAt != b.PreferredExpiresAt {
 			return a.PreferredExpiresAt < b.PreferredExpiresAt
 		}
+		if a.ValidExpiresAtMonoSet != b.ValidExpiresAtMonoSet {
+			return !a.ValidExpiresAtMonoSet && b.ValidExpiresAtMonoSet
+		}
+		if a.ValidExpiresAtMonoSet && a.ValidExpiresAtMono != b.ValidExpiresAtMono {
+			return a.ValidExpiresAtMono < b.ValidExpiresAtMono
+		}
+		if a.PreferredExpiresAtMonoSet != b.PreferredExpiresAtMonoSet {
+			return !a.PreferredExpiresAtMonoSet && b.PreferredExpiresAtMonoSet
+		}
+		if a.PreferredExpiresAtMonoSet && a.PreferredExpiresAtMono != b.PreferredExpiresAtMono {
+			return a.PreferredExpiresAtMono < b.PreferredExpiresAtMono
+		}
 		if a.OnLink != b.OnLink {
 			return !a.OnLink // false sorts before true
 		}
@@ -733,6 +746,34 @@ func raDesiredHash(desired []*config.RAInterfaceConfig) string {
 		// to a value that forces an apply rather than a false cache hit.
 		return "unhashable"
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	h := sha256.New()
+	_, _ = h.Write(b)
+	// #19523: the monotonic expiry fields carry json:"-" so config JSON
+	// snapshots stay unchanged, but they are wire-affecting — mix them into
+	// the desired-set digest so a renewal after a backward wall-clock step
+	// (same wall UnixNano, later monotonic deadline) still moves the digest
+	// and triggers ra.Apply.
+	var buf [18]byte
+	var sep = [1]byte{0xff}
+	for _, c := range desired {
+		_, _ = h.Write(sep[:])
+		if c == nil {
+			continue
+		}
+		for _, p := range c.Prefixes {
+			buf = [18]byte{}
+			if p != nil {
+				if p.ValidExpiresAtMonoSet {
+					buf[0] = 1
+					binary.LittleEndian.PutUint64(buf[1:9], uint64(p.ValidExpiresAtMono))
+				}
+				if p.PreferredExpiresAtMonoSet {
+					buf[9] = 1
+					binary.LittleEndian.PutUint64(buf[10:18], uint64(p.PreferredExpiresAtMono))
+				}
+			}
+			_, _ = h.Write(buf[:])
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

@@ -572,19 +572,36 @@ never retried and the stale IPv6 default-router identity lingered on hosts
     on the PD path, so it is compared in `configEqual` alongside
     `PreferredLife` — omitting it would keep a stale fully-preferred
     advertisement after a delegation is deprecated.
-  - **`RAPrefix.ValidExpiresAt`/`PreferredExpiresAt` (#15057).** A
-    delegated prefix carries the absolute expiry (Obtained+granted);
-    `buildRA` computes the remaining PIO lifetimes at send time (whole
-    seconds, never more than remains, PIO omitted past valid expiry).
-    The expiries — not a decayed remaining value — are compared in
-    `configEqual`, so the sender is NOT restarted as time advances, but
-    IS restarted when a renewal moves the expiry. Prefixes without an
-    expiry keep the granted/default path verbatim. (#16773: the restart
-    on a moved expiry is driven in cluster mode by the 2s digest
-    reconcile and in standalone mode by the digest-gated RA-only
-    reconcile woken from the unchanged-lease hook; before that fix a
-    standalone same-lifetime renewal restarted nothing and the PIO
-    decayed on the first lease's expiry.)
+  - **`RAPrefix.ValidExpiresAt`/`PreferredExpiresAt` (#15057) and monotonic
+    companions `ValidExpiresAtMono*`/`PreferredExpiresAtMono*` (#19523).** A
+    delegated prefix carries the absolute expiry (Obtained+granted) in both
+    wall-clock `UnixNano` (JSON/snapshot compatibility) and monotonic
+    nanoseconds relative to `config`'s process monotonic origin (`json:"-"`,
+    computed via `config.MonotonicDeadlineNanos(Obtained, lifetime)` so large
+    finite RFC 8415 lifetimes up to `0xFFFFFFFE` seconds survive Go's
+    year-2157 `maxWall` ceiling); `resolvePrefixLifetimes` (`sender_expiry.go`)
+    evaluates valid and preferred expiries independently at send time (whole
+    seconds, never more than remains, PIO omitted past valid expiry, and
+    finite preferred under infinite `0xFFFFFFFF` valid still decaying to `0`)
+    using saturating monotonic subtraction whenever both the prefix and send
+    clock carry monotonic readings, with a defense-in-depth cap at the granted
+    finite lifetime and wall-clock `UnixNano` fallback for wall-only
+    callers/tests (failing closed if a mono-only entry has `wallNano == 0`).
+    Forward or backward wall-clock steps (e.g., chrony/NTP `makestep` after
+    WAN PD bring-up) therefore neither deprecate/omit a live prefix nor
+    inflate advertised lifetimes above actual remaining lease time (RFC 8415
+    §18.2.10.1 / RFC 9096 L-15), keeping `pkg/ra` aligned with `pkg/dhcp`'s
+    monotonic decay. The expiries — not a decayed remaining value — are
+    compared in `configEqual` (gated on `*MonoSet`) and mixed into
+    `raDesiredHash`, so the sender is NOT restarted as time advances or on a
+    wall-clock step, but IS restarted when a renewal moves either the wall or
+    monotonic expiry (including a renewal after a backward wall step whose
+    wall `UnixNano` collides with the prior expiry). Prefixes without an
+    expiry keep the granted/default path verbatim. (#16773: the restart on a
+    moved expiry is driven in cluster mode by the 2s digest reconcile and in
+    standalone mode by the digest-gated RA-only reconcile woken from the
+    unchanged-lease hook; before that fix a standalone same-lifetime renewal
+    restarted nothing and the PIO decayed on the first lease's expiry.)
   - **The converse also holds: CIDR fields compare by parsed value, not raw
     text (#4590 A5-03).** `buildRA` re-parses `NAT64Prefix` and each advertised
     `Prefixes[i].Prefix` via `netip.ParsePrefix`, so two strings that parse to

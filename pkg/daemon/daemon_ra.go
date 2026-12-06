@@ -159,9 +159,17 @@ func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig 
 				pfx.PreferredLifeSet = true
 				if exp := mapping.ExpiresAt(); !exp.IsZero() {
 					pfx.ValidExpiresAt = exp.UnixNano()
+					if mono, ok := config.MonotonicDeadlineNanos(mapping.Obtained, mapping.ValidLifetime); ok {
+						pfx.ValidExpiresAtMono = mono
+						pfx.ValidExpiresAtMonoSet = true
+					}
 				}
 				if exp := mapping.PreferredExpiresAt(); !exp.IsZero() {
 					pfx.PreferredExpiresAt = exp.UnixNano()
+					if mono, ok := config.MonotonicDeadlineNanos(mapping.Obtained, mapping.PreferredLifetime); ok {
+						pfx.PreferredExpiresAtMono = mono
+						pfx.PreferredExpiresAtMonoSet = true
+					}
 				}
 			}
 
@@ -230,13 +238,19 @@ func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig 
 				}
 				if exp := mapping.ExpiresAt(); !exp.IsZero() {
 					pfx.ValidExpiresAt = exp.UnixNano()
+					if mono, ok := config.MonotonicDeadlineNanos(mapping.Obtained, mapping.ValidLifetime); ok {
+						pfx.ValidExpiresAtMono = mono
+						pfx.ValidExpiresAtMonoSet = true
+					}
 				}
 				if deprecatedByRA[key] == nil {
 					deprecatedByRA[key] = make(map[netip.Prefix]*config.RAPrefix)
 				}
 				if prev, dup := deprecatedByRA[key][masked]; dup {
-					if pfx.ValidExpiresAt != 0 && (prev.ValidExpiresAt == 0 || pfx.ValidExpiresAt < prev.ValidExpiresAt) {
+					if prefixValidExpiresEarlier(pfx, prev) {
 						prev.ValidExpiresAt = pfx.ValidExpiresAt
+						prev.ValidExpiresAtMono = pfx.ValidExpiresAtMono
+						prev.ValidExpiresAtMonoSet = pfx.ValidExpiresAtMonoSet
 						prev.ValidLifetime = pfx.ValidLifetime
 					}
 					if pfx.Pinned {
@@ -463,4 +477,24 @@ func cloneRAInterfaceConfig(src *config.RAInterfaceConfig) *config.RAInterfaceCo
 		}
 	}
 	return &clone
+}
+
+// prefixValidExpiresEarlier reports whether cand carries a finite valid expiry
+// strictly earlier than prev's (or any finite expiry when prev has none).
+// Compares monotonic deadlines when both prefixes carry them so a wall-clock
+// step between two WAN departures does not pick the longer deprecation window
+// (#19523).
+func prefixValidExpiresEarlier(cand, prev *config.RAPrefix) bool {
+	candHas := cand.ValidExpiresAtMonoSet || cand.ValidExpiresAt != 0
+	if !candHas {
+		return false
+	}
+	prevHas := prev.ValidExpiresAtMonoSet || prev.ValidExpiresAt != 0
+	if !prevHas {
+		return true
+	}
+	if cand.ValidExpiresAtMonoSet && prev.ValidExpiresAtMonoSet {
+		return cand.ValidExpiresAtMono < prev.ValidExpiresAtMono
+	}
+	return cand.ValidExpiresAt < prev.ValidExpiresAt
 }
