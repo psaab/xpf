@@ -569,16 +569,10 @@ func (c *CLI) dispatchConfig(line string) error {
 	// EnterConfigure() test fixtures.
 	sessionID := localConfigSessionID
 	// Before the switch, so one gate covers every mutating verb rather than
-	// nine copies drifting apart. The gate resolves the current edit path
-	// itself: each case below prefixes `store.GetEditPath()`, so matching the
-	// typed fragment would let `edit system` walk a deny on
-	// `system root-authentication`.
-	if err := c.checkConfigRegex(line); err != nil {
-		return err
-	}
-	// #14981: groups/apply-groups lines are judged literally above; their
-	// effective expanded paths are adjudicated here, and again at commit.
-	if err := c.checkConfigRegexGroups14981(line); err != nil {
+	// nine copies drifting apart. Shares one CandidateTree() sample across
+	// both literal/subtree and expanded-tree adjudication, and skips cloning
+	// for unrestricted classes and non-mutating verbs (#14981, #16784, #19259).
+	if err := c.checkConfigMutationGates19259(line); err != nil {
 		return err
 	}
 	// #14707: `show` in config mode renders the candidate (whole tree or

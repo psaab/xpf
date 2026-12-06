@@ -98,7 +98,11 @@ func (s *Server) authorizeRPCLoadAndRollback(cfg *config.Config, class, fullMeth
 		// so REST and the CLI adjudicate the SAME content the same way. Two
 		// copies of "render hierarchical content as set lines" drift, and the
 		// drift is invisible because each copy looks right on its own.
-		return config.AuthorizeConfigLoad(cfg, class, r.GetMode(), r.GetContent())
+		var candidate *config.ConfigTree
+		if s.store != nil {
+			candidate = s.store.CandidateTree()
+		}
+		return config.AuthorizeConfigLoadOnCandidate(cfg, class, candidate, r.GetMode(), r.GetContent())
 	case "Rollback":
 		r, okReq := req.(*pb.RollbackRequest)
 		if !okReq {

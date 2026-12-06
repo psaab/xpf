@@ -173,42 +173,149 @@ func treeHasGroupStanzas14981(t *ConfigTree) bool {
 	return walk(t.Children)
 }
 
+// treeHasInterfaceRangeStanzas19259 reports whether a tree carries any
+// top-level `interfaces interface-range` stanza (hierarchical, flat-set, or
+// brace-elided `interfaces interface-range ...`) that expandInterfaceRanges
+// will expand. Ranges authored inside `groups` are already caught by
+// treeHasGroupStanzas14981.
+func treeHasInterfaceRangeStanzas19259(t *ConfigTree) bool {
+	if t == nil {
+		return false
+	}
+	for _, n := range t.Children {
+		if n == nil || n.Name() != "interfaces" {
+			continue
+		}
+		for _, k := range n.Keys[1:] {
+			if k == "interface-range" {
+				return true
+			}
+		}
+		for _, c := range n.Children {
+			if c != nil && c.Name() == "interface-range" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isEmptyUnannotatedInterfacesNode19259 reports whether n is a bare,
+// unannotated top-level `interfaces {}` container with no children.
+func isEmptyUnannotatedInterfacesNode19259(n *Node) bool {
+	return n != nil && !n.IsLeaf && len(n.Keys) == 1 && n.Keys[0] == "interfaces" &&
+		len(n.Children) == 0 && n.Annotation == ""
+}
+
+// pruneEmptyUnannotatedInterfaces19259 removes top-level unannotated
+// `interfaces {}` containers whose children were all stripped during
+// inactive-pruning or interface-range expansion. Running symmetrically across
+// plain, node-view, and WithoutInactive renders prevents phantom bare
+// `set interfaces` diffs when an inactive child or member-only range comes or
+// goes, while preserving annotated `interfaces` blocks (#19259).
+func pruneEmptyUnannotatedInterfaces19259(t *ConfigTree) {
+	if t == nil {
+		return
+	}
+	kept := t.Children[:0]
+	for _, n := range t.Children {
+		if isEmptyUnannotatedInterfacesNode19259(n) {
+			continue
+		}
+		kept = append(kept, n)
+	}
+	t.Children = kept
+}
+
+// formatActiveEffectiveSetLines19259 renders the effective (inactive-pruned)
+// set lines of t without mutating t, symmetrically skipping unannotated empty
+// `interfaces {}` containers whose children were all inactive (#19259).
+func formatActiveEffectiveSetLines19259(t *ConfigTree) []string {
+	if t == nil {
+		return nil
+	}
+	activeTree := t.WithoutInactive()
+	var out []string
+	for _, n := range activeTree.Children {
+		if isEmptyUnannotatedInterfacesNode19259(n) {
+			continue
+		}
+		tmp := ConfigTree{Children: []*Node{n}}
+		for _, l := range strings.Split(tmp.FormatSet(), "\n") {
+			if l = strings.TrimSpace(l); l != "" {
+				out = append(out, l)
+			}
+		}
+	}
+	return out
+}
+
+func expandInterfaceRangesForAuthz19259(t *ConfigTree) error {
+	if _, err := expandInterfaceRanges(t); err != nil {
+		return err
+	}
+	pruneEmptyUnannotatedInterfaces19259(t)
+	return nil
+}
+
 // ExpandedMutationLines returns the effective set lines a tree produces
-// once groups are expanded (both ${node} views for cluster configs), or an
-// error when expansion fails. Callers adjudicating for authorization MUST
-// refuse on that error: adjudicating an unexpandable tree as zero mutations
-// is a fail-open. The one non-fatal plain-view failure is the ${node}
-// trigger (#16428): `apply-groups "${node}"` always errors without vars
-// by construction, while the node0/node1 views resolve it — see
-// isNodeVarPlainFailure16428. Any other plain-view failure (undefined
-// group, cycle, budget) stays fatal.
+// once groups and interfaces interface-range stanzas are expanded (both
+// ${node} views for cluster configs, in compiler order: compact
+// normalization, group expansion, then interface-range expansion — #14981,
+// #19259), or an error when expansion fails. Callers adjudicating for
+// authorization MUST refuse on that error: adjudicating an unexpandable
+// tree as zero mutations is a fail-open. The one non-fatal plain-view
+// failure is the ${node} trigger (#16428): `apply-groups "${node}"` always
+// errors without vars by construction, while the node0/node1 views resolve
+// it — see isNodeVarPlainFailure16428. Any other plain-view failure
+// (undefined group, cycle, group budget, or interface-range expansion
+// budget) stays fatal.
 //
 // The tree is cloned (with inactive subtrees stripped, mirroring the
 // compiler) before expansion, so the caller's tree is never mutated.
 func ExpandedMutationLines(t *ConfigTree) ([]string, error) {
-	if t == nil || !treeHasGroupStanzas14981(t) {
+	hasGroups := treeHasGroupStanzas14981(t)
+	hasRanges := treeHasInterfaceRangeStanzas19259(t)
+	if t == nil || (!hasGroups && !hasRanges) {
 		return nil, nil
 	}
 	var lines []string
 	seen := make(map[string]bool)
-	// Collect the node views first so a plain-view failure can be
-	// classified with them in hand (#16428). Each view uses a fresh
-	// clone, so a failed plain expansion never poisons the node views.
-	nodeLines, anyNodeOK := expandedNodeViewLines16428(t)
+	var nodeLines []string
+	var anyNodeOK bool
+	if hasGroups {
+		// Collect the node views first so a plain-view failure can be
+		// classified with them in hand (#16428). Each view uses a fresh
+		// clone, so a failed plain expansion never poisons the node views.
+		var rangeErr error
+		nodeLines, anyNodeOK, rangeErr = expandedNodeViewLines16428(t)
+		if rangeErr != nil {
+			return nil, rangeErr
+		}
+	}
 	plainClone := t.cloneForExpansion()
 	normalizeCompactStanzas(plainClone)
-	if err := plainClone.ExpandGroups(); err != nil {
-		// #16428: the plain view fails only because "${node}" has no
-		// no-vars resolution — the canonical cluster idiom. That is not
-		// a failure of the authored inheritance: the node0/node1 views
-		// resolve it and adjudicate every effective path (the generic
-		// compile reaches the same conclusion via the #15031 node0
-		// fallback). Any other plain-view failure (undefined group,
-		// cycle, budget) stays fatal: the authored inheritance itself
-		// cannot be resolved.
-		if isNodeVarPlainFailure16428(t, err) && anyNodeOK {
-			return nodeLines, nil
+	if hasGroups {
+		if err := plainClone.ExpandGroups(); err != nil {
+			// #16428: the plain view fails only because "${node}" has no
+			// no-vars resolution — the canonical cluster idiom. That is not
+			// a failure of the authored inheritance: the node0/node1 views
+			// resolve it and adjudicate every effective path (the generic
+			// compile reaches the same conclusion via the #15031 node0
+			// fallback). Any other plain-view failure (undefined group,
+			// cycle, budget) stays fatal: the authored inheritance itself
+			// cannot be resolved.
+			if isNodeVarPlainFailure16428(t, err) && anyNodeOK {
+				return nodeLines, nil
+			}
+			return nil, err
 		}
+	}
+	// #19259: run expandInterfaceRanges AFTER ExpandGroups (matching
+	// compiler_prewalk.go:228) so both direct and group-inherited
+	// `interfaces interface-range` stanzas materialize their member
+	// interface statements before authorization.
+	if err := expandInterfaceRangesForAuthz19259(plainClone); err != nil {
 		return nil, err
 	}
 	for _, line := range strings.Split(plainClone.FormatSet(), "\n") {
@@ -245,18 +352,23 @@ func isNodeVarPlainFailure16428(t *ConfigTree, err error) bool {
 	return treeHasNodeVarApplyGroups15031(t.Children)
 }
 
-// expandedNodeViewLines16428 renders the node0/node1 views of t. A
-// node view that references an undefined node group errors exactly as
-// the node-aware compile does; that view contributes nothing on this
-// node, but the other view still adjudicates. anyOK reports whether
-// at least one node view expanded cleanly.
-func expandedNodeViewLines16428(t *ConfigTree) (lines []string, anyOK bool) {
+// expandedNodeViewLines16428 renders the node0/node1 views of t (groups
+// expanded, then interface-ranges expanded — #16428, #19259). A node view
+// that references an undefined node group errors exactly as the node-aware
+// compile does; that view contributes nothing on this node, but the other
+// view still adjudicates. An interface-range expansion error (budget
+// exceeded) is returned immediately so callers fail closed. anyOK reports
+// whether at least one node view expanded cleanly.
+func expandedNodeViewLines16428(t *ConfigTree) (lines []string, anyOK bool, rangeErr error) {
 	seen := make(map[string]bool)
 	for _, vars := range []map[string]string{{"node": "node0"}, {"node": "node1"}} {
 		clone := t.cloneForExpansion()
 		normalizeCompactStanzas(clone)
 		if err := clone.ExpandGroupsWithVars(vars); err != nil {
 			continue
+		}
+		if err := expandInterfaceRangesForAuthz19259(clone); err != nil {
+			return nil, false, err
 		}
 		anyOK = true
 		for _, line := range strings.Split(clone.FormatSet(), "\n") {
@@ -268,7 +380,7 @@ func expandedNodeViewLines16428(t *ConfigTree) (lines []string, anyOK bool) {
 			lines = append(lines, line)
 		}
 	}
-	return lines, anyOK
+	return lines, anyOK, nil
 }
 
 // denyConfigurationMatches14981 reports whether the class's deny pattern
@@ -284,21 +396,19 @@ func denyConfigurationMatches14981(cfg *Config, class, path string) bool {
 	return !rules.Evaluate(path).Allowed
 }
 
-// authorizeConfigLoadExpansion14981 adjudicates the group-expanded paths a
-// load body produces. It re-parses the body exactly as LoadMutationLines
-// rendered it (flat lines replayed into a tree, hierarchical text parsed
-// directly), expands groups, and checks every effective line. Bodies
-// without group stanzas return immediately.
-func authorizeConfigLoadExpansion14981(cfg *Config, class, content string) error {
+// authorizeConfigLoadExpansion14981 adjudicates the expanded paths a load body
+// produces, both in isolation and (when candidate != nil) merged/replayed onto
+// a clone of candidate so multi-step loads or loads deleting a member override
+// against a pre-existing interface-range or group are adjudicated immediately
+// (#14981, #19259).
+func authorizeConfigLoadExpansion14981(cfg *Config, class string, candidate *ConfigTree, content string) error {
 	flat, uncommented, err := ClassifyLoadContent(content)
 	if err != nil {
 		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
 			"the load content cannot be classified for group adjudication: %w", class, err)
 	}
-	var tree *ConfigTree
-	if flat {
-		tree = &ConfigTree{}
-		for _, raw := range strings.Split(uncommented, "\n") {
+	replayFlat := func(target *ConfigTree, lines []string) {
+		for _, raw := range lines {
 			line := strings.TrimSpace(raw)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
@@ -311,77 +421,83 @@ func authorizeConfigLoadExpansion14981(cfg *Config, class, content string) error
 			// expansion will read. Parse errors are the store's to report;
 			// a line that cannot be replayed contributes nothing here and
 			// the store refuses the load.
+			if strings.HasPrefix(line, "annotate ") {
+				if path, comment, ok := ParseAnnotateCommand(line); ok {
+					_ = target.AnnotatePath(path, comment)
+				}
+				continue
+			}
 			verb, path, quoted, grouped, closed, perr := ParseSetVerbGroupedClosed(line)
 			if perr != nil {
 				continue
 			}
 			switch verb {
 			case "delete":
-				_ = tree.DeletePathGrouped(path, grouped)
+				_ = target.DeletePathGrouped(path, grouped)
 			case "deactivate":
-				_ = tree.DeactivatePathGrouped(path, grouped)
+				_ = target.DeactivatePathGrouped(path, grouped)
 			case "activate":
-				_ = tree.ActivatePathGrouped(path, grouped)
+				_ = target.ActivatePathGrouped(path, grouped)
 			default:
-				_ = tree.SetPathQuotedGrouped(path, quoted, grouped, closed)
+				_ = target.SetPathQuotedGrouped(path, quoted, grouped, closed)
 			}
 		}
+	}
+	var bodyTree *ConfigTree
+	var hierParsed *ConfigTree
+	if flat {
+		bodyTree = &ConfigTree{}
+		replayFlat(bodyTree, strings.Split(uncommented, "\n"))
 	} else {
-		parsed, _ := NewParser(uncommented).Parse()
+		// Mirror Store.LoadMerge: parse raw content so /* ... */ annotations
+		// survive into FormatSetForLoadMerge.
+		parsed, _ := NewParser(content).Parse()
 		if parsed == nil {
 			return nil
 		}
-		tree = parsed
+		hierParsed = parsed
+		bodyTree = parsed
 	}
-	return AuthorizeExpandedTree(cfg, class, tree)
-}
-
-// AuthorizeExpandedTree adjudicates every group-expanded line of tree
-// against class's *-configuration regexes. A tree without group stanzas is
-// trivially permitted here; the literal lines that authored it are
-// adjudicated by AuthorizeConfigMutation as before.
-func AuthorizeExpandedTree(cfg *Config, class string, tree *ConfigTree) error {
-	return authorizeExpandedTree14981(cfg, class, tree, nil)
-}
-
-// AuthorizeExpandedCandidate adjudicates a candidate's group-expanded
-// lines for a commit by class, considering only lines that differ from
-// the active tree (#14981). A commit promotes the difference between
-// active and candidate; a line already active — most importantly the
-// class's own deny-configuration definition, whose value names the
-// denied subtree — is not a mutation this commit performs, and writing
-// it was already adjudicated by the per-line gate. Without a usable
-// active tree it behaves exactly like AuthorizeExpandedTree.
-//
-// #16784: the candidate − active direction alone prices only config
-// that EXISTS after the change, so a commit that REMOVES a denied
-// path (directly, through an ancestor, or by deleting an
-// apply-groups linker) sailed through. The active − candidate
-// removal difference is priced for EVERY tree here — not only
-// group-bearing ones — via authorizeRemovedLines16784.
-func AuthorizeExpandedCandidate(cfg *Config, class string, candidate, active *ConfigTree) error {
-	if err := authorizeExpandedTree14981(cfg, class, candidate, active); err != nil {
+	if err := AuthorizeExpandedTree(cfg, class, bodyTree); err != nil {
 		return err
 	}
-	if active == nil || candidate == nil {
+	if candidate == nil {
 		return nil
 	}
-	return authorizeRemovedLines16784(cfg, class, candidate, active)
+	after := candidate.Clone()
+	if flat {
+		replayFlat(after, strings.Split(uncommented, "\n"))
+	} else if hierParsed != nil {
+		// Mirror Store.LoadMergeAsPlantClass: lower hierarchical body via
+		// FormatSetForLoadMerge and replay onto the cloned candidate.
+		replayFlat(after, strings.Split(hierParsed.FormatSetForLoadMerge(), "\n"))
+	}
+	return AuthorizeExpandedCandidate(cfg, class, after, candidate)
 }
 
-// authorizeRemovedLines16784 prices the active − candidate difference
-// (#16784, folded R3-F04-01): a line present in active but gone from
-// candidate was REMOVED by this commit, and removal of a denied path
-// is a governed mutation (the same principle that refuses
-// load override / rollback n to regex classes because "the paths they
-// delete cannot be adjudicated one by one"). Both trees are compared
-// as GROUP-EXPANDED set lines, so a denied leaf that disappears
-// because an apply-groups linker (or its group) was deleted is priced
-// on its effective spelling, not only its literal one. Group
-// DEFINITION lines are skipped: an unapplied definition is not
-// effective config, and deleting one removes nothing effective.
-func authorizeRemovedLines16784(cfg *Config, class string, candidate, active *ConfigTree) error {
-	if candidate == nil || active == nil {
+// AuthorizeExpandedTree adjudicates every group- and interface-range-expanded
+// line of tree against class's *-configuration regexes and #16080 surcharge.
+func AuthorizeExpandedTree(cfg *Config, class string, tree *ConfigTree) error {
+	return AuthorizeExpandedCandidate(cfg, class, tree, nil)
+}
+
+// AuthorizeExpandedCandidate adjudicates a candidate's group- and
+// interface-range-expanded lines for a commit by class, considering only lines
+// that differ from the active tree (#14981, #19259). Both trees are expanded
+// at most once and reused across the addition and removal legs.
+//
+// #16784: the candidate − active direction alone prices only config that EXISTS
+// after the change, so a commit that REMOVES a denied path (directly, through
+// an ancestor, by deleting an apply-groups linker, or by deleting/shrinking an
+// interface-range) sailed through. The active − candidate removal difference
+// is priced for EVERY tree here on both literal authored lines (catching
+// literal deletions, deactivate-marker removals, and annotation changes) and
+// effective-active lines (WithoutInactive ∪ ExpandedMutationLines, so an
+// inactive: leaf in candidate can never mask removal of an active expanded
+// statement, and an inactive: leaf in active can never mask addition of an
+// active expanded statement).
+func AuthorizeExpandedCandidate(cfg *Config, class string, candidate, active *ConfigTree) error {
+	if class == "" || candidate == nil {
 		return nil
 	}
 	rules, restricted, err := ConfigurationLoginRegexesFor(cfg, class)
@@ -395,87 +511,145 @@ func authorizeRemovedLines16784(cfg *Config, class string, candidate, active *Co
 	if !restricted && !fenced16080 {
 		return nil
 	}
-	candLines, err := treeSetLines16784(candidate)
-	if err != nil {
+	candExpanded, candErr := ExpandedMutationLines(candidate)
+	if candErr != nil {
 		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
-			"the candidate cannot be rendered for removal adjudication: %w", class, err)
+			"the group/interface-range expansion cannot be resolved for adjudication: %w", class, candErr)
 	}
-	activeLines, err := treeSetLines16784(active)
-	if err != nil {
+	var activeExpanded []string
+	var activeErr error
+	if active != nil {
+		activeExpanded, activeErr = ExpandedMutationLines(active)
+	}
+	if err := authorizeExpandedLines19259(cfg, class, restricted, fenced16080, candExpanded, active, activeExpanded, activeErr); err != nil {
+		return err
+	}
+	if active == nil {
+		return nil
+	}
+	if activeErr != nil {
 		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
-			"the active tree cannot be rendered for removal adjudication: %w", class, err)
+			"the active tree cannot be rendered for removal adjudication: %w", class, activeErr)
 	}
-	candSet := canonicalCommitSet17830(candLines)
-	for line := range activeLines {
-		if canonicalCommitSetsContain17830(candSet, line) {
-			continue
-		}
-		if expandedLineIsGroupDefinition14981(line) {
-			continue
-		}
-		pathTokens, lexOK := canonicalConfigPathTokens17830(line)
-		if !lexOK {
-			return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
-				"a removed path cannot be lexed for adjudication (#17830)", class)
-		}
-		path := strings.Join(pathTokens, " ")
-		if path == "" {
-			continue
-		}
-		if fenced16080 {
-			// Surcharged class (#16080/#19258): credential/archival/ssh-known-hosts
-			// removals must be refused even when the class also carries
-			// *-configuration regexes that would otherwise allow the path.
-			parts, quoted, _ := lexConfigMutationLineStrict15167(line)
-			paths, gated := configMutationPaths(nil, parts, quoted)
-			if gated {
-				for _, p := range paths {
-					if CredentialPathTouches16080(p) {
-						if err := AuthorizeConfigMutation(cfg, class, nil, line); err != nil {
-							return err
-						}
-						break
+	return authorizeRemovedLinesWithExpanded19259(cfg, class, rules, restricted, fenced16080, candidate, candExpanded, active, activeExpanded)
+}
+
+// adjudicateRemovedLine19259 prices one line present in active and absent from
+// candidate against the #16080/#19258 surcharge and *-configuration regexes.
+func adjudicateRemovedLine19259(cfg *Config, class string, rules CompiledLoginRegexes, restricted, fenced16080 bool, line string) error {
+	if expandedLineIsGroupDefinition14981(line) {
+		return nil
+	}
+	pathTokens, lexOK := canonicalConfigPathTokens17830(line)
+	if !lexOK {
+		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+			"a removed path cannot be lexed for adjudication (#17830)", class)
+	}
+	path := strings.Join(pathTokens, " ")
+	if path == "" {
+		return nil
+	}
+	if fenced16080 {
+		// Surcharged class (#16080/#19258): credential/archival/ssh-known-hosts
+		// removals must be refused even when the class also carries
+		// *-configuration regexes that would otherwise allow the path.
+		parts, quoted, _ := lexConfigMutationLineStrict15167(line)
+		paths, gated := configMutationPaths(nil, parts, quoted)
+		if gated {
+			for _, p := range paths {
+				if CredentialPathTouches16080(p) {
+					if err := AuthorizeConfigMutation(cfg, class, nil, line); err != nil {
+						return err
 					}
+					break
 				}
 			}
 		}
-		if !restricted {
+	}
+	if !restricted {
+		return nil
+	}
+	if decision := rules.Evaluate(path); !decision.Allowed {
+		return fmt.Errorf("permission denied: login class %q denies mutation under %q (%s); "+
+			"the commit removes that configuration (#16784)",
+			class, configAuditRoot(path), decision.Reason)
+	}
+	return nil
+}
+
+// authorizeRemovedLinesWithExpanded19259 prices the active − candidate removal
+// difference (#16784, #17830, #19259) on BOTH:
+//  1. literal authored lines (active.FormatSet − candidate.FormatSet), so
+//     deleting an inactive leaf, removing a `deactivate` marker, or altering
+//     an annotation on a denied path is caught; and
+//  2. effective-active lines (WithoutInactive ∪ ExpandedMutationLines), so an
+//     `inactive:` leaf in candidate can never mask the removal of an active
+//     group- or interface-range-expanded statement.
+func authorizeRemovedLinesWithExpanded19259(
+	cfg *Config,
+	class string,
+	rules CompiledLoginRegexes,
+	restricted, fenced16080 bool,
+	candidate *ConfigTree,
+	candExpanded []string,
+	active *ConfigTree,
+	activeExpanded []string,
+) error {
+	// Leg 1: literal authored line removals.
+	candLiteral := literalSetLines19259(candidate)
+	candLiteralSet := canonicalCommitSet17830(candLiteral)
+	for line := range literalSetLines19259(active) {
+		if canonicalCommitSetsContain17830(candLiteralSet, line) {
 			continue
 		}
-		if decision := rules.Evaluate(path); !decision.Allowed {
-			return fmt.Errorf("permission denied: login class %q denies mutation under %q (%s); "+
-				"the commit removes that configuration (#16784)",
-				class, configAuditRoot(path), decision.Reason)
+		if err := adjudicateRemovedLine19259(cfg, class, rules, restricted, fenced16080, line); err != nil {
+			return err
+		}
+	}
+
+	// Leg 2: effective-active (inactive-pruned + expanded) line removals.
+	candEff := effectiveActiveSetLines19259(candidate, candExpanded)
+	candEffSet := canonicalCommitSet17830(candEff)
+	for line := range effectiveActiveSetLines19259(active, activeExpanded) {
+		if canonicalCommitSetsContain17830(candEffSet, line) {
+			continue
+		}
+		if err := adjudicateRemovedLine19259(cfg, class, rules, restricted, fenced16080, line); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// treeSetLines16784 renders a tree as the set of set lines it stands
-// for: its literal FormatSet lines UNION its group-expanded lines
-// (plain + node views), so a removal is priced on every spelling the
-// tree effectively carries. Expansion failure fails closed.
-func treeSetLines16784(t *ConfigTree) (map[string]bool, error) {
+func literalSetLines19259(t *ConfigTree) map[string]bool {
 	set := make(map[string]bool)
 	if t == nil {
-		return set, nil
+		return set
 	}
 	for _, l := range strings.Split(t.FormatSet(), "\n") {
-		l = strings.TrimSpace(l)
-		if l != "" {
+		if l = strings.TrimSpace(l); l != "" {
 			set[l] = true
 		}
 	}
-	lines, err := ExpandedMutationLines(t)
-	if err != nil {
-		return nil, err
-	}
-	for _, l := range lines {
-		set[l] = true
-	}
-	return set, nil
+	return set
 }
 
+func effectiveActiveSetLines19259(t *ConfigTree, expanded []string) map[string]bool {
+	set := make(map[string]bool)
+	if t == nil {
+		return set
+	}
+	for _, l := range formatActiveEffectiveSetLines19259(t) {
+		set[l] = true
+	}
+	for _, l := range expanded {
+		set[l] = true
+	}
+	return set
+}
+
+// authorizeExpandedTree14981 runs the addition leg alone (preserved for direct
+// unit tests in authz_config_subtree_16784_test.go).
 func authorizeExpandedTree14981(cfg *Config, class string, tree, active *ConfigTree) error {
 	if class == "" || tree == nil {
 		return nil
@@ -484,16 +658,6 @@ func authorizeExpandedTree14981(cfg *Config, class string, tree, active *ConfigT
 	if err != nil {
 		return fmt.Errorf("permission denied: login class %q has an invalid configuration regex: %w", class, err)
 	}
-	// #16080 fold (3): the surcharge extension must be scoped to
-	// credential-touching diffs. Previously every expanded line of a
-	// no-regex configure class ran through AuthorizeConfigMutation,
-	// so staging an UNRELATED group edit (e.g. an interfaces
-	// description inherited from a group) was re-adjudicated — and
-	// any pre-existing candidate content the class could not have
-	// authored alone could refuse its commit. A regex-restricted
-	// class keeps the full expanded adjudication below; a merely
-	// surcharged class is checked only on diff lines that touch a
-	// credential fence.
 	fenced16080, ferr := CredentialSurchargeCheck16080(cfg, class)
 	if ferr != nil {
 		return ferr
@@ -504,44 +668,54 @@ func authorizeExpandedTree14981(cfg *Config, class string, tree, active *ConfigT
 	lines, err := ExpandedMutationLines(tree)
 	if err != nil {
 		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
-			"the group expansion cannot be resolved for adjudication: %w", class, err)
+			"the group/interface-range expansion cannot be resolved for adjudication: %w", class, err)
 	}
-	// The addition leg's diff membership uses the same structured
-	// identity as the removal leg (#17830 fold): a candidate line that
-	// differs from active only in authored quotes (or a bracketed
-	// container re-set) is already active and must not be re-priced as
-	// a new mutation. Keyed on canonicalCommitLineIdentity17830.
+	var activeExpanded []string
+	var activeErr error
+	if active != nil {
+		activeExpanded, activeErr = ExpandedMutationLines(active)
+	}
+	return authorizeExpandedLines19259(cfg, class, restricted, fenced16080, lines, active, activeExpanded, activeErr)
+}
+
+func authorizeExpandedLines19259(
+	cfg *Config,
+	class string,
+	restricted, fenced16080 bool,
+	lines []string,
+	active *ConfigTree,
+	activeExpanded []string,
+	activeErr error,
+) error {
+	// The addition leg's diff membership uses the same structured identity as
+	// the removal leg (#17830 fold) over EFFECTIVE-ACTIVE lines only
+	// (WithoutInactive ∪ ExpandedMutationLines — #19259): an `inactive:` leaf
+	// in active is not live configuration and must never suppress adjudication
+	// of an active expanded statement materialized by groups or interface-range.
 	var activeSet map[canonicalCommitLineKey17830]bool
 	if active != nil {
 		activeSet = make(map[canonicalCommitLineKey17830]bool)
-		if activeLines, aerr := ExpandedMutationLines(active); aerr == nil {
-			for _, l := range activeLines {
+		if activeErr == nil {
+			for _, l := range activeExpanded {
 				activeSet[canonicalCommitLineIdentity17830(l)] = true
 			}
 		}
-		for _, l := range strings.Split(active.FormatSet(), "\n") {
-			if l = strings.TrimSpace(l); l != "" {
-				activeSet[canonicalCommitLineIdentity17830(l)] = true
-			}
+		for _, l := range formatActiveEffectiveSetLines19259(active) {
+			activeSet[canonicalCommitLineIdentity17830(l)] = true
 		}
 	}
 	if !restricted {
-		// Surcharged-only class: only credential-touching diffs.
+		// Surcharged-only class: only credential-touching diffs (#16080).
 		return authorizeExpandedCredentialDiff16080(cfg, class, lines, activeSet)
 	}
 	for _, line := range lines {
 		if activeSet[canonicalCommitLineIdentity17830(line)] {
 			continue
 		}
-		// A `groups <name> …` line is a definition spelling, not an
-		// effective path. Skip it UNLESS the class's rules deny the
-		// definition path itself — e.g. an unanchored deny on
-		// `system root-authentication` denies
-		// `groups G system root-authentication …` exactly as the
-		// per-line gate did when the definition was written. Evaluating
-		// it through AuthorizeConfigMutation in that case preserves the
-		// per-line verdict; skipping it otherwise keeps a merely-defined
-		// (never applied) group from being treated as effective config.
+		// A `groups <name> …` line is a definition spelling, not an effective
+		// path. Skip it UNLESS the class's rules deny the definition path
+		// itself — preserving the per-line verdict without treating an
+		// unapplied group as effective config.
 		if expandedLineIsGroupDefinition14981(line) {
 			if fields := strings.Fields(line); len(fields) >= 3 {
 				if !denyConfigurationMatches14981(cfg, class, strings.Join(fields[3:], " ")) &&
@@ -569,29 +743,290 @@ func expandedLineIsGroupDefinition14981(line string) bool {
 	return len(fields) >= 2 && fields[1] == "groups"
 }
 
-// lineTouchesGroups14981 reports whether a config-mode line's mutation path
-// involves `groups` or `apply-groups` — i.e. whether it can create a group
-// body or trigger inheritance, so its effective expanded paths must also be
-// adjudicated. It inspects the lexed mutation paths (edit-path resolved),
-// so navigation and unrelated leaves that merely carry the word as data are
-// not swept in.
-func lineTouchesGroups14981(editPath []string, line string) bool {
-	parts, quoted := lexConfigMutationLine9938(line)
+// ConfigClassHasMutationRestriction19259 reports whether class carries either
+// a `*-configuration` regex restriction or the #16080/#19258 credential
+// surcharge. Callers use this to avoid cloning the candidate tree for
+// unrestricted classes (`super-user` / `PermAll` without regexes, or empty
+// class). An invalid class regex returns an error (fail closed).
+func ConfigClassHasMutationRestriction19259(cfg *Config, class string) (bool, error) {
+	if class == "" {
+		return false, nil
+	}
+	_, restricted, err := ConfigurationLoginRegexesFor(cfg, class)
+	if err != nil {
+		return false, fmt.Errorf("permission denied: login class %q has an invalid configuration regex: %w", class, err)
+	}
+	if restricted {
+		return true, nil
+	}
+	return CredentialSurchargeCheck16080(cfg, class)
+}
+
+// IsConfigMutationLine19259 reports whether line at editPath dispatches a
+// gated config mutation verb (resolving `top`/`up` prefixes) or fails strict
+// lexing on a mutation verb (#15167 fail-closed). Used by CLI dispatch to skip
+// candidate cloning on clean non-mutating lines (`show`, `edit`, bare `up`/
+// `top`, `exit`, `help`, `commit`, `rollback`, `load`).
+func IsConfigMutationLine19259(editPath []string, line string) bool {
+	parts, quoted, lexOK := lexConfigMutationLineStrict15167(line)
+	if !lexOK && len(parts) > 0 {
+		if configMutationVerbs[parts[0]] || parts[0] == "top" || parts[0] == "up" {
+			return true
+		}
+	}
 	editPath, parts, quoted = normalizeEditPath14716(editPath, parts, quoted)
-	paths, gated := configMutationPaths(editPath, parts, quoted)
-	if !gated {
+	_, gated := configMutationPaths(editPath, parts, quoted)
+	return gated
+}
+
+// groupCouldAffectSections19259 reports whether candidate's group stanzas could
+// affect a mutation touching topSections (e.g. "interfaces", "security"):
+//   - true if any `apply-groups` appears below top level (nested inheritance);
+//   - true if any `groups` body contains a `<...>` wildcard; OR
+//   - true if any `groups <name>` child section intersects topSections.
+//
+// This lets edits to unrelated sections on HA clusters skip full expansion
+// while never missing wildcard fan-out, nested inheritance, or override unmasking.
+func groupCouldAffectSections19259(t *ConfigTree, topSections map[string]bool) bool {
+	if t == nil {
 		return false
 	}
-	for _, p := range paths {
-		for _, tok := range strings.Fields(p) {
-			if tok == "groups" || tok == "apply-groups" {
+	var hasNestedApplyGroups func(nodes []*Node, depth int) bool
+	hasNestedApplyGroups = func(nodes []*Node, depth int) bool {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			if depth > 0 {
+				for _, k := range n.Keys {
+					if k == "apply-groups" {
+						return true
+					}
+				}
+			}
+			if depth == 0 && n.Name() == "groups" {
+				continue
+			}
+			if hasNestedApplyGroups(n.Children, depth+1) {
 				return true
+			}
+		}
+		return false
+	}
+	if hasNestedApplyGroups(t.Children, 0) {
+		return true
+	}
+	var nodeHasWildcard func(nodes []*Node) bool
+	nodeHasWildcard = func(nodes []*Node) bool {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			for _, k := range n.Keys {
+				if strings.Contains(k, "<") && strings.Contains(k, ">") {
+					return true
+				}
+			}
+			if nodeHasWildcard(n.Children) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, root := range t.Children {
+		if root == nil || root.Name() != "groups" {
+			continue
+		}
+		if len(root.Keys) >= 3 && topSections[root.Keys[2]] {
+			return true
+		}
+		if nodeHasWildcard(root.Children) {
+			return true
+		}
+		for _, grp := range root.Children {
+			if grp == nil {
+				continue
+			}
+			if len(grp.Keys) >= 2 && topSections[grp.Keys[1]] {
+				return true
+			}
+			for _, sec := range grp.Children {
+				if sec != nil && topSections[sec.Name()] {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
-// LineTouchesGroups14981 is lineTouchesGroups14981 with no edit cursor, for
-// cross-package gates that adjudicate an already-resolved line.
-func LineTouchesGroups14981(line string) bool { return lineTouchesGroups14981(nil, line) }
+// lineNeedsExpandedAuthz19259 reports whether adjudicating line against
+// candidate requires expanded-tree diffing (#14981, #19259):
+//   - line itself touches `groups`, `apply-groups`, or `interface-range`;
+//   - candidate carries `interfaces interface-range` (O(top-level interfaces))
+//     and line mutates under `interfaces`; OR
+//   - candidate carries `groups`/`apply-groups` that can affect the mutated
+//     top-level section (matching section, wildcard `<...>`, or nested
+//     `apply-groups`).
+func lineNeedsExpandedAuthz19259(editPath []string, line string, candidate *ConfigTree) bool {
+	parts, quoted := lexConfigMutationLine9938(line)
+	editPath, parts, quoted = normalizeEditPath14716(editPath, parts, quoted)
+	paths, gated := configMutationPaths(editPath, parts, quoted)
+	if !gated {
+		return false
+	}
+	var topSections map[string]bool
+	touchesInterfaces := false
+	for _, p := range paths {
+		fields := strings.Fields(p)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "interfaces" {
+			touchesInterfaces = true
+		}
+		for _, tok := range fields {
+			if tok == "groups" || tok == "apply-groups" || tok == "interface-range" {
+				return true
+			}
+		}
+		if topSections == nil {
+			topSections = make(map[string]bool, len(paths))
+		}
+		topSections[fields[0]] = true
+	}
+	if touchesInterfaces && treeHasInterfaceRangeStanzas19259(candidate) {
+		return true
+	}
+	if treeHasGroupStanzas14981(candidate) && groupCouldAffectSections19259(candidate, topSections) {
+		return true
+	}
+	return false
+}
+
+// applyExpandedPreviewMutation19259 replays a single config-mode mutation
+// onto tree (a candidate clone) for expanded-tree preview adjudication.
+// Returns false for unreplayable or malformed lines (the executor refuses
+// them, and the commit-time expanded gate remains the backstop).
+func applyExpandedPreviewMutation19259(tree *ConfigTree, editPath []string, line string) bool {
+	if tree == nil {
+		return false
+	}
+	editPath = NormalizeEditPathTokens(editPath)
+	innerRaw := line
+	if target, inner, innerLine, ok := ParseTopUpPrefix15082(editPath, line); ok {
+		if len(inner) == 0 {
+			return false
+		}
+		editPath = target
+		innerRaw = innerLine
+	}
+	parts, quoted := lexConfigMutationLine9938(innerRaw)
+	if len(parts) == 0 || (len(quoted) > 0 && quoted[0]) {
+		return false
+	}
+	switch parts[0] {
+	case "set", "delete", "deactivate", "activate":
+		// Route flat verbs directly to ParseSetVerbGroupedClosed so a single
+		// trailing `;` before EOF (accepted by the store's flat parser) is
+		// replayed identically rather than skipped by lexConfigMutationLineStrict15167.
+		verb, relPath, relQuoted, relGrouped, closed, err := ParseSetVerbGroupedClosed(innerRaw)
+		if err != nil {
+			return false
+		}
+		path := relPath
+		pq := relQuoted
+		grouped := relGrouped
+		if len(editPath) > 0 {
+			prefixLen := len(editPath)
+			path = make([]string, 0, prefixLen+len(relPath))
+			path = append(path, editPath...)
+			path = append(path, relPath...)
+			pq = make([]bool, prefixLen+len(relQuoted))
+			copy(pq[prefixLen:], relQuoted)
+			grouped = make([]bool, prefixLen+len(relGrouped))
+			copy(grouped[prefixLen:], relGrouped)
+		}
+		switch verb {
+		case "delete":
+			_ = tree.DeletePathGrouped(path, grouped)
+		case "deactivate":
+			_ = tree.DeactivatePathGrouped(path, grouped)
+		case "activate":
+			_ = tree.ActivatePathGrouped(path, grouped)
+		default:
+			_ = tree.SetPathQuotedGrouped(path, pq, grouped, closed)
+		}
+		return true
+	case "copy", "rename":
+		strictParts, strictQuoted, lexOK := lexConfigMutationLineStrict15167(innerRaw)
+		if !lexOK {
+			return false
+		}
+		src, dst, toOK := splitCopyRenameTokens(strictParts, strictQuoted)
+		if !toOK {
+			return false
+		}
+		resolvedSrc := make([]string, 0, len(editPath)+len(src))
+		resolvedSrc = append(resolvedSrc, editPath...)
+		resolvedSrc = append(resolvedSrc, src...)
+		resolvedDst := ResolveCopyRenameDestination(editPath, src, dst)
+		if strictParts[0] == "copy" {
+			return tree.CopyPath(resolvedSrc, resolvedDst) == nil
+		}
+		return tree.RenamePath(resolvedSrc, resolvedDst) == nil
+	case "insert":
+		strictParts, strictQuoted, lexOK := lexConfigMutationLineStrict15167(innerRaw)
+		if !lexOK {
+			return false
+		}
+		elem, refTokens, isBefore, kwOK := splitInsertTokens(strictParts, strictQuoted)
+		if !kwOK {
+			return false
+		}
+		resolvedElem := make([]string, 0, len(editPath)+len(elem))
+		resolvedElem = append(resolvedElem, editPath...)
+		resolvedElem = append(resolvedElem, elem...)
+		if len(refTokens) > len(resolvedElem) {
+			return false
+		}
+		refPath := insertRefPath(resolvedElem, refTokens)
+		if isBefore {
+			return tree.InsertBefore(resolvedElem, refPath) == nil
+		}
+		return tree.InsertAfter(resolvedElem, refPath) == nil
+	default:
+		return false
+	}
+}
+
+// AuthorizeConfigMutationExpanded adjudicates the effective expanded-tree
+// diff (groups/apply-groups and interfaces interface-range, in both the
+// addition and removal directions) produced by applying line at editPath
+// onto candidate (#14981, #16784, #19259).
+//
+// Diffing the post-mutation clone against candidate prices only the
+// effective paths this line introduces or removes (including range shared
+// leaves unmasked when a member's explicit override is deleted or when
+// `insert` reorders overlapping ranges), without falsely denying pre-existing
+// active stanzas such as `system login`.
+func AuthorizeConfigMutationExpanded(cfg *Config, class string, editPath []string, line string, candidate *ConfigTree) error {
+	if class == "" || candidate == nil {
+		return nil
+	}
+	restricted, err := ConfigClassHasMutationRestriction19259(cfg, class)
+	if err != nil {
+		return err
+	}
+	if !restricted {
+		return nil
+	}
+	if !lineNeedsExpandedAuthz19259(editPath, line, candidate) {
+		return nil
+	}
+	after := candidate.Clone()
+	if !applyExpandedPreviewMutation19259(after, editPath, line) {
+		return nil
+	}
+	return AuthorizeExpandedCandidate(cfg, class, after, candidate)
+}

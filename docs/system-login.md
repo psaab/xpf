@@ -1234,26 +1234,35 @@ with each line matched in turn. The single-evaluator shape is deliberate: two
 renderings of hierarchical content as `set` lines drift, and each looks right
 on its own.
 
-#### `groups` / `apply-groups` inheritance is adjudicated expanded (#14981)
+#### `groups` / `apply-groups` and `interfaces interface-range` are adjudicated expanded (#14981, #19259)
 
 `deny-configuration` (and `allow-configuration`) apply to the configuration
-that takes effect, not only to the literal line typed. A group body planted
-with `set groups G …` and pulled in with `set apply-groups G` — including a
-`<*>` wildcard group, a nested group, and `apply-groups "${node}"` — is
-adjudicated on its group-expanded paths on every surface:
+that takes effect, not only to the literal line typed. Both group inheritance
+(`set groups G …` + `set apply-groups G`, including `<*>` wildcards, nested
+groups, and `apply-groups "${node}"`) and `interfaces interface-range`
+(`member` / `member-range` fan-out, including ranges inherited via
+`apply-groups`) are adjudicated on their expanded effective paths on every
+surface, in the same order the compiler expands them (compact normalization,
+`ExpandGroups`, then `expandInterfaceRanges`):
 
-* **Set / Delete** (gRPC, REST, on-box CLI): when the line creates or
-  triggers a group and the candidate already carries the complementary
-  half, the candidate as it will stand after the line is expanded and
-  checked.
-* **Load** (`load merge` / `load set`): the body is parsed, its groups are
-  expanded (wildcard fan-out against the body's own containers included),
-  and every effective line is checked; an unexpandable body fails closed.
+* **Set / Delete / Deactivate / Activate / Copy / Rename / Insert** (gRPC,
+  REST, on-box CLI): when the line touches groups or `interfaces
+  interface-range`, or mutates a candidate already carrying them (including
+  deleting or deactivating a member interface's explicit scalar override so
+  a range's shared scalar takes effect, or reordering overlapping ranges via
+  `insert`), the post-mutation candidate is expanded and diffed against the
+  pre-mutation candidate in both addition and removal directions.
+* **Load** (`load merge` / `load set`): the body is parsed, its groups and
+  `interface-range` stanzas are expanded (wildcard and `member-range`
+  fan-out included) both in isolation and merged onto the current candidate,
+  and every effective diff line is checked; an unexpandable body (undefined
+  group, cycle, or expansion-budget overflow) fails closed.
 * **Commit / CommitConfirmed**: the whole candidate is expanded and checked
-  for the committing class, because inherited paths were never written as
-  adjudicated lines — the older "already adjudicated when written"
-  justification did not cover them. `commit check` / `CommitCheck` only
-  compile and write nothing, so they are not gated this way.
+  against the expanded active tree in both addition and removal directions
+  for the committing class, because inherited and range-expanded paths were
+  never written as literal lines — the older "already adjudicated when
+  written" justification did not cover them. `commit check` / `CommitCheck`
+  only compile and write nothing, so they are not gated this way.
 
 The commit verdict is bound to the candidate it priced (#16611): the
 gRPC/REST handlers stamp the priced candidate generation (and the priced

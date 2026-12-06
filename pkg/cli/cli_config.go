@@ -267,10 +267,14 @@ func (c *CLI) handleLoad(args []string) error {
 	// equivalent copy: two renderings of hierarchical content as set lines
 	// drift, and each looks right on its own.
 	var loadCfg *config.Config
+	var loadCand *config.ConfigTree
 	if c.store != nil {
 		loadCfg = c.store.ActiveConfig()
+		if restricted, rerr := config.ConfigClassHasMutationRestriction19259(loadCfg, c.UserClass()); rerr == nil && restricted {
+			loadCand = c.store.CandidateTree()
+		}
 	}
-	if err := config.AuthorizeConfigLoad(loadCfg, c.UserClass(), mode, content); err != nil {
+	if err := config.AuthorizeConfigLoadOnCandidate(loadCfg, c.UserClass(), loadCand, mode, content); err != nil {
 		return err
 	}
 

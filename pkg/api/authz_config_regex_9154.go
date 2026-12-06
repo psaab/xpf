@@ -201,9 +201,13 @@ func (s *Server) authorizeRESTConfigLoad(r *http.Request, cfg *config.Config, p 
 		if err := decodeRESTConfigBody(r, &req); err != nil {
 			return err
 		}
-		// #14981: adjudicate the load body's group-expanded paths too —
-		// AuthorizeConfigLoad now does this itself, so this call covers it.
-		return config.AuthorizeConfigLoad(cfg, p.Class, req.Mode, req.Content)
+		// #14981/#19259: adjudicate the load body's expanded paths both in
+		// isolation and merged onto the current candidate.
+		var candidate *config.ConfigTree
+		if s.store != nil {
+			candidate = s.store.CandidateTree()
+		}
+		return config.AuthorizeConfigLoadOnCandidate(cfg, p.Class, candidate, req.Mode, req.Content)
 	case "rollback":
 		// ConfigRollbackRequest is the handler's exact type. In particular,
 		// a gate-only `mode` field cannot make Decode fail before `n` is
@@ -296,18 +300,17 @@ func (s *Server) authorizeRESTConfigMutation(r *http.Request, cfg *config.Config
 	line := route.verb + " " + input
 	if s.store != nil {
 		// #16784: price subtree verbs against the pre-mutation candidate.
-		if err := config.AuthorizeConfigMutationOnCandidate(cfg, p.Class, nil, line, s.store.CandidateTree()); err != nil {
+		candidate := s.store.CandidateTree()
+		if err := config.AuthorizeConfigMutationOnCandidate(cfg, p.Class, nil, line, candidate); err != nil {
+			return err
+		}
+		// #14981/#19259: adjudicate group- and interface-range-expanded
+		// additions and removals as the candidate will stand after line.
+		if err := config.AuthorizeConfigMutationExpanded(cfg, p.Class, nil, line, candidate); err != nil {
 			return err
 		}
 	} else if err := config.AuthorizeConfigMutation(cfg, p.Class, nil, line); err != nil {
 		return err
-	}
-	// #14981: a group/apply-groups line is judged above only literally.
-	// Adjudicate the candidate as it will stand after this mutation.
-	if s.store != nil && config.LineTouchesGroups14981(line) {
-		if tree := candidateAfterRESTMutation14981(s.store.CandidateTree(), line); tree != nil {
-			return config.AuthorizeExpandedTree(cfg, p.Class, tree)
-		}
 	}
 	return nil
 }
@@ -378,30 +381,4 @@ func (s *Server) priceRESTCommitGate16611(r *http.Request, cfg *config.Config, p
 func restCommitGatePriceFrom(r *http.Request) (restCommitGatePrice, bool) {
 	p, ok := r.Context().Value(restCommitGatePriceKey{}).(restCommitGatePrice)
 	return p, ok
-}
-
-// candidateAfterRESTMutation14981 replays a verb-led line onto a candidate
-// copy for expanded adjudication; unreplayable verbs yield nil (the
-// commit-time gate remains the backstop).
-func candidateAfterRESTMutation14981(tree *config.ConfigTree, line string) *config.ConfigTree {
-	if tree == nil {
-		return nil
-	}
-	verb, path, quoted, grouped, closed, err := config.ParseSetVerbGroupedClosed(line)
-	if err != nil {
-		return nil
-	}
-	switch verb {
-	case "delete":
-		_ = tree.DeletePathGrouped(path, grouped)
-	case "deactivate":
-		_ = tree.DeactivatePathGrouped(path, grouped)
-	case "activate":
-		_ = tree.ActivatePathGrouped(path, grouped)
-	case "copy", "rename", "insert", "annotate":
-		return nil
-	default:
-		_ = tree.SetPathQuotedGrouped(path, quoted, grouped, closed)
-	}
-	return tree
 }

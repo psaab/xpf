@@ -356,6 +356,16 @@ func LoadMutationLines(content string) ([]string, error) {
 // is the honest answer, and the docs must say refusal rather than implying
 // coverage.
 func AuthorizeConfigLoad(cfg *Config, class, mode, content string) error {
+	return AuthorizeConfigLoadOnCandidate(cfg, class, nil, mode, content)
+}
+
+// AuthorizeConfigLoadOnCandidate is AuthorizeConfigLoad plus candidate-aware
+// expanded-tree adjudication (#19259): when candidate is non-nil, the load
+// body is also replayed/merged onto a clone of candidate and diffed with
+// AuthorizeExpandedCandidate so multi-step loads or loads deleting a member's
+// override against a pre-existing group or interface-range are caught at load
+// time as well as at commit time.
+func AuthorizeConfigLoadOnCandidate(cfg *Config, class string, candidate *ConfigTree, mode, content string) error {
 	if class == "" {
 		return nil
 	}
@@ -395,11 +405,11 @@ func AuthorizeConfigLoad(cfg *Config, class, mode, content string) error {
 			return err
 		}
 	}
-	// #14981: the literal lines above judge `groups …` and `apply-groups …`
-	// spellings, never the paths inheritance materializes. Parse the same
-	// body the store applies and adjudicate its group-expanded lines
-	// (including <*> wildcard fan-out against the body's own containers).
-	if err := authorizeConfigLoadExpansion14981(cfg, class, content); err != nil {
+	// #14981/#19259: the literal lines above judge `groups …`, `apply-groups …`,
+	// and `interfaces interface-range …` spellings, never the paths expansion
+	// materializes. Parse the same body the store applies and adjudicate its
+	// expanded lines both in isolation and merged onto candidate.
+	if err := authorizeConfigLoadExpansion14981(cfg, class, candidate, content); err != nil {
 		return err
 	}
 	return nil

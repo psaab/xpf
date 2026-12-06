@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"strings"
-
 	"github.com/psaab/xpf/pkg/config"
 )
 
@@ -49,20 +47,66 @@ import (
 // wrote against the same grammar. The edit-path resolution above is the
 // normalization this side needs.
 func (c *CLI) checkConfigRegex(line string) error {
+	class := c.UserClass()
+	if class == "" {
+		return nil
+	}
 	var cfg *config.Config
+	var editPath []string
 	if c.store != nil {
 		cfg = c.store.ActiveConfig()
+		editPath = c.store.GetEditPath()
 	}
-	var editPath []string
+	if !config.IsConfigMutationLine19259(editPath, line) {
+		return nil
+	}
+	restricted, err := config.ConfigClassHasMutationRestriction19259(cfg, class)
+	if err != nil {
+		return err
+	}
+	if !restricted {
+		return nil
+	}
 	var candidate *config.ConfigTree
 	if c.store != nil {
-		editPath = c.store.GetEditPath()
-		// #16784: price subtree verbs against the pre-mutation
-		// candidate, so deleting/deactivating/renaming an ancestor
-		// cannot destroy or relocate a denied descendant.
+		// #16784: price subtree verbs against the pre-mutation candidate.
 		candidate = c.store.CandidateTree()
 	}
-	return checkConfigRegexWithCandidate(cfg, c.UserClass(), editPath, line, candidate)
+	return checkConfigRegexWithCandidate(cfg, class, editPath, line, candidate)
+}
+
+// checkConfigMutationGates19259 runs both literal/subtree mutation authz and
+// expanded-tree mutation authz using a SINGLE CandidateTree() clone, and skips
+// cloning altogether on unrestricted classes or non-mutating lines (#19259).
+func (c *CLI) checkConfigMutationGates19259(line string) error {
+	class := c.UserClass()
+	if class == "" {
+		return nil
+	}
+	var cfg *config.Config
+	var editPath []string
+	if c.store != nil {
+		cfg = c.store.ActiveConfig()
+		editPath = c.store.GetEditPath()
+	}
+	if !config.IsConfigMutationLine19259(editPath, line) {
+		return nil
+	}
+	restricted, err := config.ConfigClassHasMutationRestriction19259(cfg, class)
+	if err != nil {
+		return err
+	}
+	if !restricted {
+		return nil
+	}
+	var candidate *config.ConfigTree
+	if c.store != nil {
+		candidate = c.store.CandidateTree()
+	}
+	if err := checkConfigRegexWithCandidate(cfg, class, editPath, line, candidate); err != nil {
+		return err
+	}
+	return config.AuthorizeConfigMutationExpanded(cfg, class, editPath, line, candidate)
 }
 
 // checkConfigRegexWith is the store-free whole decision.
@@ -121,83 +165,32 @@ func (c *CLI) checkExpandedConfigRegex14981() error {
 }
 
 // checkConfigRegexGroups14981 runs the expanded adjudication when a
-// config-mode line touches groups/apply-groups (edit-path resolved).
+// config-mode line touches groups/apply-groups, interfaces interface-range,
+// or a member interface in a candidate carrying groups/ranges (#14981, #19259).
 func (c *CLI) checkConfigRegexGroups14981(line string) error {
-	if c.store == nil {
+	class := c.UserClass()
+	if c.store == nil || class == "" {
 		return nil
 	}
-
-	if !lineTouchesGroupsCLI14981(c, line) {
-		return nil
-	}
-	// Replay a set/delete onto a candidate copy so the complementary half
-	// already staged is expanded together with this line.
-	tree := c.store.CandidateTree()
-	if tree == nil {
-		return nil
-	}
-	full := line
-	if edit := c.store.GetEditPath(); len(edit) > 0 {
-		if fields := strings.Fields(line); len(fields) > 0 {
-			verb := fields[0]
-			if verb == "set" || verb == "delete" || verb == "deactivate" || verb == "activate" {
-				rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), verb))
-				// #16608: quote the cursor (and keep the raw remainder, which
-				// already carries any quoted whitespace) so the replay lexes
-				// the same path the executor will act on.
-				full = verb + " " + config.JoinConfigPathTokens(config.NormalizeEditPathTokens(edit)) + " " + rest
-			}
-		}
-	}
-	if !applyLineToTree14981(tree, full) {
-		// Unreplayable verb (copy/rename/insert/annotate): the commit-time
-		// expanded gate adjudicates the staged result.
+	editPath := c.store.GetEditPath()
+	if !config.IsConfigMutationLine19259(editPath, line) {
 		return nil
 	}
 	cfg := c.store.ActiveConfig()
-	return config.AuthorizeExpandedTree(cfg, c.UserClass(), tree)
-}
-
-func lineTouchesGroupsCLI14981(c *CLI, line string) bool {
-	var edit []string
-	if c.store != nil {
-		edit = c.store.GetEditPath()
-	}
-	// Reuse the shared predicate via a resolved line: prepend the verb-led
-	// line as-is; Authorize-side lexing resolves the cursor only inside
-	// pkg/config, so approximate by checking both raw and edit-joined forms.
-	if config.LineTouchesGroups14981(line) {
-		return true
-	}
-	if len(edit) > 0 {
-		if fields := strings.Fields(line); len(fields) > 0 {
-			// #16608: quote the normalized cursor so a whitespace-bearing
-			// element stays one token for the groups predicate.
-			joined := fields[0] + " " + config.JoinConfigPathTokens(append(append([]string(nil), config.NormalizeEditPathTokens(edit)...), fields[1:]...))
-			return config.LineTouchesGroups14981(joined)
-		}
-	}
-	return false
-}
-
-func applyLineToTree14981(tree *config.ConfigTree, line string) bool {
-	verb, path, quoted, grouped, closed, err := config.ParseSetVerbGroupedClosed(line)
+	restricted, err := config.ConfigClassHasMutationRestriction19259(cfg, class)
 	if err != nil {
-		return false
+		return err
 	}
-	switch verb {
-	case "delete":
-		_ = tree.DeletePathGrouped(path, grouped)
-	case "deactivate":
-		_ = tree.DeactivatePathGrouped(path, grouped)
-	case "activate":
-		_ = tree.ActivatePathGrouped(path, grouped)
-	case "copy", "rename", "insert", "annotate":
-		return false
-	default:
-		_ = tree.SetPathQuotedGrouped(path, quoted, grouped, closed)
+	if !restricted {
+		return nil
 	}
-	return true
+	return config.AuthorizeConfigMutationExpanded(
+		cfg,
+		class,
+		editPath,
+		line,
+		c.store.CandidateTree(),
+	)
 }
 
 // configRegexesFrom resolves the `*-configuration` allow/deny pair in force for
