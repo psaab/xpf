@@ -57,7 +57,16 @@
 #   V6_NA_WINDOW_MS / V6_NA_POLL_MS  observation window / sampling period
 #                   (defaults 20000 / 500). LAN_IF: capture interface
 #                   (default eth0). cluster-env.sh supplies FW0/FW1/
-#                   CLUSTER_LAN_HOST/LAN_VIP6/IPERF_TARGET6.
+#                   CLUSTER_LAN_HOST/LAN_VIP4/LAN_VIP6/IPERF_TARGET6.
+#   V6_NA_FAILOVER_CONFIRM_DEADLINE  non-negative integer seconds to wait
+#                   after the initial failover request for both nodes to
+#                   agree that RG ownership moved off PRIMARY_BEFORE
+#                   (default 15). Unconfirmed failover aborts VOID (exit 2)
+#                   rather than scoring a non-event capture (#19550).
+#   V6_NA_EXPECT_MAC  optional expected new-primary RETH MAC for GARP
+#                   witness qualification; auto-derived from CLUSTER_CONF
+#                   + LAN_VIP4 only when the derived old-primary MAC agrees
+#                   with BASE_VIP_MAC.
 #   V6_NA_LOG_DIR   evidence directory. On a non-zero exit the raw
 #                   cap.pcap, neigh.txt (neighbor timeline) and events.txt
 #                   (when produced) are preserved under
@@ -81,6 +90,8 @@ source "${_CELL_DIR}/cluster-env.sh"
 source "${_CELL_DIR}/v6-na-recovery-lib-12495.sh"
 # shellcheck source=ha-assurance-lib.sh
 source "${_CELL_DIR}/ha-assurance-lib.sh"
+# shellcheck source=failover-client-lib.sh
+source "${_CELL_DIR}/failover-client-lib.sh"
 
 V6_NA_RG="${V6_NA_RG:-2}"
 V6_NA_WINDOW_MS="${V6_NA_WINDOW_MS:-20000}"
@@ -89,6 +100,7 @@ LAN_IF="${LAN_IF:-eth0}"
 V6_NA_TRANSIT_MIN="${V6_NA_TRANSIT_MIN:-3}"
 V6_NA_TRANSIT_COUNT="${V6_NA_TRANSIT_COUNT:-5}"
 FAILOVER_DEADLINE="${FAILOVER_DEADLINE:-300}"
+V6_NA_FAILOVER_CONFIRM_DEADLINE="${V6_NA_FAILOVER_CONFIRM_DEADLINE:-15}"
 REMOTE_PCAP=/tmp/v6na-12495.pcap
 
 info() { echo "==> $*"; }
@@ -97,11 +109,15 @@ cell() { echo "  $*"; }
 die_void() { echo "VOID: $*" >&2; exit 2; }
 
 # ── Preflight, including the SKIP pattern for cluster-less environments ──
+[[ "$V6_NA_FAILOVER_CONFIRM_DEADLINE" =~ ^[0-9]+$ ]] ||
+	die_void "V6_NA_FAILOVER_CONFIRM_DEADLINE must be a non-negative integer, got '${V6_NA_FAILOVER_CONFIRM_DEADLINE}'"
+[[ "$FAILOVER_DEADLINE" =~ ^[0-9]+$ ]] ||
+	die_void "FAILOVER_DEADLINE must be a non-negative integer, got '${FAILOVER_DEADLINE}'"
 command -v python3 >/dev/null 2>&1 || die_void "python3 is required locally to parse the capture"
-if ! incus info "$FW0" >/dev/null 2>&1; then
+if ! incus info "$FW0" </dev/null >/dev/null 2>&1; then
 	die_void "cluster instance ${FW0} is not reachable — this is the #12495 LAB leg and needs the loss cluster; the hermetic halves are the pkg/vrrp unit pins and make test-v6-na-recovery-lib"
 fi
-incus exec "$CLUSTER_LAN_HOST" -- sh -c "command -v tcpdump" >/dev/null 2>&1 ||
+incus exec "$CLUSTER_LAN_HOST" -- sh -c "command -v tcpdump" </dev/null >/dev/null 2>&1 ||
 	die_void "tcpdump is not installed on ${CLUSTER_LAN_HOST}; install it before the run (the capture is the instrument)"
 
 # rg_primary <from-node> — prints "node0" or "node1" for V6_NA_RG's primary,
@@ -119,31 +135,63 @@ incus exec "$CLUSTER_LAN_HOST" -- sh -c "command -v tcpdump" >/dev/null 2>&1 ||
 # contain the word "primary" — docs/log/6962.md).
 rg_primary() {
 	local out
-	out="$(incus exec "$1" -- cli -c 'show chassis cluster status' 2>/dev/null || true)"
+	out="$(incus exec "$1" -- cli -c 'show chassis cluster status' </dev/null 2>/dev/null || true)"
 	printf '%s\n' "$out" | awk -v rg="${V6_NA_RG}" '
 		/^Redundancy group:[[:space:]]/ { inb = ($3 == rg); next }
 		inb && ($1 == "node0" || $1 == "node1") && $3 == "primary" { print $1; exit }
 	'
 }
 
-wait_primary() { # <want-node0-or-node1> <deadline-s>
-	local want="$1" deadline="$2" label="${3:-}" start now
+wait_primary() { # <want-node0-or-node1> <deadline-s> [poll-sleep-s]
+	local want="$1" deadline="$2" sleep_s="${3:-2}" start now p0 p1
 	start="$(date +%s)"
 	while :; do
-		[[ "$(rg_primary "$FW0")" == "$want" ]] && return 0
+		p0="$(rg_primary "$FW0")"
+		p1="$(rg_primary "$FW1")"
+		[[ "$p0" == "$want" && "$p1" == "$want" ]] && return 0
 		now="$(date +%s)"
 		(( now - start < deadline )) || return 1
-		sleep 2
+		sleep "$sleep_s"
 	done
-
 }
 
-PRIMARY_BEFORE="$(rg_primary "$FW0")"
-[[ "$PRIMARY_BEFORE" == node0 || "$PRIMARY_BEFORE" == node1 ]] ||
-	die_void "cannot determine the current primary for RG${V6_NA_RG} from show chassis cluster status — refusing to fail over blind"
+# failback_to_primary <want-node0-or-node1> — restore RG ownership to the
+# pre-test primary using the #15959 operator sequence (reset + targeted node
+# request on the target instance, then wait_primary for peer-agreed ownership).
+failback_to_primary() {
+	local want_after="$1"
+	local want_node_num="${want_after#node}"
+	local reset_out="" reset_rc="" target_out="" target_rc=""
+	local p0 p1 want_instance
+	p0="$(rg_primary "$FW0")"
+	p1="$(rg_primary "$FW1")"
+	cell "failback: RG${V6_NA_RG} fw0=${p0:-<empty>} fw1=${p1:-<empty>} want=${want_after}"
+	if [[ "$p0" != "$want_after" || "$p1" != "$want_after" ]]; then
+		want_instance="$FW0"
+		[[ "$want_after" == node1 ]] && want_instance="$FW1"
+		# #15959/#19550: run reset + targeted request whenever ownership is
+		# not already agreed on want_after — including empty/dual-hold views,
+		# so a stranded dual-hold actively recovers instead of burning the
+		# full FAILOVER_DEADLINE idle. Never discard CLI output/rc; the
+		# wait_primary check below remains the verdict (#6440).
+		reset_out="$(incus exec "$want_instance" -- cli -c "request chassis cluster failover reset redundancy-group ${V6_NA_RG}" </dev/null 2>&1)" && reset_rc=0 || reset_rc=$?
+		cell "failback reset on ${want_instance}: rc=${reset_rc} out=${reset_out:-<empty>}"
+		target_out="$(incus exec "$want_instance" -- cli -c "request chassis cluster failover redundancy-group ${V6_NA_RG} node ${want_node_num}" </dev/null 2>&1)" && target_rc=0 || target_rc=$?
+		cell "failback targeted node ${want_node_num} on ${want_instance}: rc=${target_rc} out=${target_out:-<empty>}"
+	fi
+	wait_primary "$want_after" "$FAILOVER_DEADLINE"
+}
+
+PRIMARY_BEFORE_FW0="$(rg_primary "$FW0")"
+PRIMARY_BEFORE_FW1="$(rg_primary "$FW1")"
+if [[ "$PRIMARY_BEFORE_FW0" != "$PRIMARY_BEFORE_FW1" ]] ||
+	[[ "$PRIMARY_BEFORE_FW0" != node0 && "$PRIMARY_BEFORE_FW0" != node1 ]]; then
+	die_void "cannot determine an agreed current primary for RG${V6_NA_RG} (fw0=${PRIMARY_BEFORE_FW0:-<empty>} fw1=${PRIMARY_BEFORE_FW1:-<empty>}) — refusing to fail over blind"
+fi
+PRIMARY_BEFORE="$PRIMARY_BEFORE_FW0"
 info "RG${V6_NA_RG} primary before: ${PRIMARY_BEFORE} (FW0=node0, FW1=node1)"
 
-GW_LL="$(incus exec "$CLUSTER_LAN_HOST" -- ip -6 route show default 2>/dev/null |
+GW_LL="$(incus exec "$CLUSTER_LAN_HOST" -- ip -6 route show default </dev/null 2>/dev/null |
 	sed -n 's/^default via \([^ ]*\).*/\1/p' | head -1)"
 [[ -n "$GW_LL" ]] || die_void "the LAN host has no IPv6 default route to watch — is v6 up on this cluster?"
 
@@ -157,10 +205,23 @@ T="$(mktemp -d /tmp/xpf-v6na-12495.XXXXXX)"
 # fail-open into deleting the only copy when the copy itself fails.
 V6_NA_LOG_DIR="${V6_NA_LOG_DIR:-${_CELL_DIR}/logs}"
 V6_NA_FAILOVER_ISSUED=0
+V6_NA_CAPTURE_STARTED=0
+V6_NA_NEED_FAILBACK=0
 v6na_on_exit() {
 	local rc=$?
 	trap - EXIT INT TERM
 	set +e
+	if [[ "${V6_NA_CAPTURE_STARTED:-0}" == "1" ]]; then
+		incus exec "$CLUSTER_LAN_HOST" -- pkill -x tcpdump </dev/null >/dev/null 2>&1 || true
+		incus exec "$CLUSTER_LAN_HOST" -- rm -f "$REMOTE_PCAP" /tmp/v6na-12495.tcpdump.log </dev/null >/dev/null 2>&1 || true
+	fi
+	if [[ "${V6_NA_NEED_FAILBACK:-0}" == "1" ]]; then
+		V6_NA_NEED_FAILBACK=0
+		if ! failback_to_primary "$PRIMARY_BEFORE"; then
+			echo "FAILBACK: RG${V6_NA_RG} did not return to ${PRIMARY_BEFORE} within ${FAILOVER_DEADLINE}s during exit cleanup — the shared cluster is left failed over; fix placement before any other lane runs" >&2
+			rc=3
+		fi
+	fi
 	if [[ "${V6_NA_FAILOVER_ISSUED:-0}" == "1" ]]; then
 		# #18757: clear ManualFailover holds left by the failover/failback
 		# on both nodes and verify no Manual=yes remains.
@@ -193,12 +254,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # ── 1. Prime the discriminating entry ────────────────────────────────────
-incus exec "$CLUSTER_LAN_HOST" -- ping6 -c 1 -W 2 "$LAN_VIP6" >/dev/null 2>&1 ||
+incus exec "$CLUSTER_LAN_HOST" -- ping6 -c 1 -W 2 "$LAN_VIP6" </dev/null >/dev/null 2>&1 ||
 	die_void "baseline ping6 to the LAN VIP ${LAN_VIP6} failed — the v6 service is not healthy pre-failover, so a post-failover observation would not be attributable to the transition"
 
 # ── 2. Baseline + capture ───────────────────────────────────────────────
 neigh_sample() { # one line pair, appended to the timeline by the caller
-	incus exec "$CLUSTER_LAN_HOST" -- sh -c "ip -6 neigh show $LAN_VIP6; ip -6 neigh show $GW_LL" 2>/dev/null
+	incus exec "$CLUSTER_LAN_HOST" -- sh -c "ip -6 neigh show $LAN_VIP6; ip -6 neigh show $GW_LL" </dev/null 2>/dev/null
 }
 norm_neigh() { # <addr> <raw-line> — emit "<ms> NEIGH <addr> <lladdr|none> <state>"
 	local addr="$1" raw="$2" ll state
@@ -218,32 +279,99 @@ BASE_GW_MAC="$(printf '%s\n' "$BASE_GW_LINE" | sed -n 's/.* lladdr \([^ ]*\).*/\
 cell "baseline: ${LAN_VIP6} -> ${BASE_VIP_MAC:-<no entry>}; ${GW_LL} -> ${BASE_GW_MAC:-<no entry>}"
 
 incus exec "$CLUSTER_LAN_HOST" -- sh -c \
-	"nohup tcpdump -i ${LAN_IF} -U -n -w ${REMOTE_PCAP} 'arp or (icmp6 and ip6[40] >= 133 and ip6[40] <= 136)' >/tmp/v6na-12495.tcpdump.log 2>&1 &" ||
+	"nohup tcpdump -i ${LAN_IF} -U -n -w ${REMOTE_PCAP} 'arp or (icmp6 and ip6[40] >= 133 and ip6[40] <= 136)' </dev/null >/tmp/v6na-12495.tcpdump.log 2>&1 &" </dev/null ||
 	die_void "could not start tcpdump on ${CLUSTER_LAN_HOST}"
+V6_NA_CAPTURE_STARTED=1
 # Do not infer readiness from a fixed sleep: tcpdump emits its listening
 # banner only after opening the capture interface and filter successfully.
 # The transition begins only after this positive arming witness, which makes
 # an absent NA meaningful rather than a pre-capture race.
 CAPTURE_READY=0
 for _ in {1..20}; do
-	if incus exec "$CLUSTER_LAN_HOST" -- grep -q '^tcpdump: listening on ' /tmp/v6na-12495.tcpdump.log 2>/dev/null; then
+	if incus exec "$CLUSTER_LAN_HOST" -- grep -q '^tcpdump: listening on ' /tmp/v6na-12495.tcpdump.log </dev/null 2>/dev/null; then
 		CAPTURE_READY=1
 		break
 	fi
 	sleep 1
 done
 (( CAPTURE_READY == 1 )) || die_void "tcpdump did not confirm capture readiness within 20s; no failover was requested"
-cell "capture armed: $(incus exec "$CLUSTER_LAN_HOST" -- grep '^tcpdump: listening on ' /tmp/v6na-12495.tcpdump.log | head -1)"
+cell "capture armed: $(incus exec "$CLUSTER_LAN_HOST" -- grep '^tcpdump: listening on ' /tmp/v6na-12495.tcpdump.log </dev/null | head -1)"
 
-# ── 3. Fail over ────────────────────────────────────────────────────────
+# ── 3. Fail over and verify ownership moved ─────────────────────────────
 REQUEST_NODE="$FW0"
-[[ "$PRIMARY_BEFORE" == node1 ]] && REQUEST_NODE="$FW1"
-info "requesting RG${V6_NA_RG} failover on ${REQUEST_NODE} (${PRIMARY_BEFORE} is primary)"
+EXPECTED_AFTER="node1"
+if [[ "$PRIMARY_BEFORE" == node1 ]]; then
+	REQUEST_NODE="$FW1"
+	EXPECTED_AFTER="node0"
+fi
+EXPECT_NEW_MAC="${V6_NA_EXPECT_MAC:-}"
+if [[ -z "$EXPECT_NEW_MAC" && -n "${CLUSTER_CONF:-}" && -r "${CLUSTER_CONF:-}" && -n "${LAN_VIP4:-}" ]]; then
+	if read -r _reth_fw0_mac _reth_fw1_mac < <(failover_lan_reth_macs "$CLUSTER_CONF" "$LAN_VIP4" 2>/dev/null); then
+		if [[ "$EXPECTED_AFTER" == node1 ]]; then
+			_expect_old_mac="$_reth_fw0_mac"
+			_expect_new_mac="$_reth_fw1_mac"
+		else
+			_expect_old_mac="$_reth_fw1_mac"
+			_expect_new_mac="$_reth_fw0_mac"
+		fi
+		# Guard against mismatched CLUSTER_CONF (different cluster-id, RETH
+		# index, or override): adopt EXPECT_NEW_MAC only when the derived
+		# old-primary MAC agrees with the live baseline VIP MAC.
+		if [[ -n "$BASE_VIP_MAC" ]]; then
+			if [[ "$(v6na_mac_norm "$BASE_VIP_MAC")" == "$(v6na_mac_norm "$_expect_old_mac")" ]]; then
+				EXPECT_NEW_MAC="$_expect_new_mac"
+			else
+				cell "expect-mac: CLUSTER_CONF old MAC (${_expect_old_mac}) != baseline VIP MAC (${BASE_VIP_MAC}) — ignoring CLUSTER_CONF MAC pin"
+			fi
+		else
+			EXPECT_NEW_MAC="$_expect_new_mac"
+		fi
+	fi
+fi
+info "requesting RG${V6_NA_RG} failover on ${REQUEST_NODE} (${PRIMARY_BEFORE} -> ${EXPECTED_AFTER})"
 # t0 is taken BEFORE the request (#18559): the request now blocks through the
 # peer's promotion, whose NA/GARP burst must fall inside [t0, t0+window].
 T0="$(date +%s%3N)"
 V6_NA_FAILOVER_ISSUED=1
-incus exec "$REQUEST_NODE" -- cli -c "request chassis cluster failover redundancy-group ${V6_NA_RG}" >/dev/null 2>&1 || true
+V6_NA_NEED_FAILBACK=1
+failover_out=""
+failover_rc=0
+# #19550: never discard exit status or output on the initial failover request
+# (same #6440/#15959 discipline as failback). Request text alone is neither
+# ownership proof nor sole refusal proof: verify actual RG ownership below.
+failover_out="$(incus exec "$REQUEST_NODE" -- cli -c "request chassis cluster failover redundancy-group ${V6_NA_RG}" </dev/null 2>&1)" && failover_rc=0 || failover_rc=$?
+cell "failover request on ${REQUEST_NODE}: rc=${failover_rc} out=${failover_out:-<empty>}"
+
+# Confirm RG ownership actually moved off PRIMARY_BEFORE to EXPECTED_AFTER
+# on BOTH nodes. Never truncate V6_NA_FAILOVER_CONFIRM_DEADLINE on non-zero
+# CLI rc so an in-flight transfer completing after an RPC error is still
+# observed. If the failover request was refused, no-oped, or split, abort
+# VOID (exit 2) rather than scoring a non-event capture into mutant-A FAIL.
+FAILOVER_CONFIRMED=0
+if wait_primary "$EXPECTED_AFTER" "$V6_NA_FAILOVER_CONFIRM_DEADLINE" 1; then
+	FAILOVER_CONFIRMED=1
+	AFTER_FW0="$EXPECTED_AFTER"
+	AFTER_FW1="$EXPECTED_AFTER"
+else
+	AFTER_FW0="$(rg_primary "$FW0")"
+	AFTER_FW1="$(rg_primary "$FW1")"
+fi
+cell "post-failover ownership: RG${V6_NA_RG} before=${PRIMARY_BEFORE} want=${EXPECTED_AFTER} fw0=${AFTER_FW0:-<empty>} fw1=${AFTER_FW1:-<empty>} confirmed=${FAILOVER_CONFIRMED}"
+if [[ "$FAILOVER_CONFIRMED" -ne 1 ]]; then
+	incus exec "$CLUSTER_LAN_HOST" -- pkill -x tcpdump </dev/null >/dev/null 2>&1 || true
+	sleep 1
+	incus exec "$CLUSTER_LAN_HOST" -- cat "$REMOTE_PCAP" </dev/null >"$T/cap.pcap" 2>/dev/null || true
+	incus exec "$CLUSTER_LAN_HOST" -- rm -f "$REMOTE_PCAP" /tmp/v6na-12495.tcpdump.log </dev/null >/dev/null 2>&1 || true
+	V6_NA_CAPTURE_STARTED=0
+	V6_NA_NEED_FAILBACK=0
+	if [[ "$AFTER_FW0" != "$PRIMARY_BEFORE" || "$AFTER_FW1" != "$PRIMARY_BEFORE" ]]; then
+		if ! failback_to_primary "$PRIMARY_BEFORE"; then
+			echo "FAILBACK: RG${V6_NA_RG} did not return to ${PRIMARY_BEFORE} within ${FAILOVER_DEADLINE}s after unconfirmed failover — the shared cluster is left degraded; fix placement before any other lane runs" >&2
+			exit 3
+		fi
+	fi
+	die_void "RG${V6_NA_RG} failover did not move ownership from ${PRIMARY_BEFORE} to ${EXPECTED_AFTER} (cli rc=${failover_rc}, fw0=${AFTER_FW0:-<empty>}, fw1=${AFTER_FW1:-<empty>}, out=${failover_out:-<empty>}) — refusing to score capture without a confirmed failover (#19550)"
+fi
 
 # ── 4. Sample the neighbor timeline through the window ──────────────────
 POLL_N=$(( V6_NA_WINDOW_MS / V6_NA_POLL_MS ))
@@ -255,15 +383,15 @@ for ((i = 0; i < POLL_N; i++)); do
 done
 
 # End-to-end recovery oracle: same shape as test-failover's check_v6_transit.
-TRANSIT_OUT="$(incus exec "$CLUSTER_LAN_HOST" -- ping6 -c "$V6_NA_TRANSIT_COUNT" -W 1 "$IPERF_TARGET6" 2>&1 || true)"
+TRANSIT_OUT="$(incus exec "$CLUSTER_LAN_HOST" -- ping6 -c "$V6_NA_TRANSIT_COUNT" -W 1 "$IPERF_TARGET6" </dev/null 2>&1 || true)"
 TRANSIT_RECV="$(printf '%s\n' "$TRANSIT_OUT" | sed -n 's/.* \([0-9][0-9]*\) received.*/\1/p' | head -1)"
 [[ -n "$TRANSIT_RECV" ]] || TRANSIT_RECV=0
 cell "transit: ${TRANSIT_RECV}/${V6_NA_TRANSIT_COUNT} replies from ${IPERF_TARGET6}"
 
 # ── 5. Stop capture, fetch, parse ───────────────────────────────────────
-incus exec "$CLUSTER_LAN_HOST" -- pkill -x tcpdump >/dev/null 2>&1 || true
+incus exec "$CLUSTER_LAN_HOST" -- pkill -x tcpdump </dev/null >/dev/null 2>&1 || true
 sleep 1
-incus exec "$CLUSTER_LAN_HOST" -- cat "$REMOTE_PCAP" >"$T/cap.pcap" 2>/dev/null ||
+incus exec "$CLUSTER_LAN_HOST" -- cat "$REMOTE_PCAP" </dev/null >"$T/cap.pcap" 2>/dev/null ||
 	die_void "could not fetch the capture from ${CLUSTER_LAN_HOST}"
 [[ -s "$T/cap.pcap" ]] || die_void "the capture file is empty — the instrument never armed"
 python3 "${_CELL_DIR}/v6-na-parse-12495.py" "$T/cap.pcap" >"$T/events.txt" ||
@@ -290,39 +418,17 @@ python3 "${_CELL_DIR}/v6-na-parse-12495.py" "$T/cap.pcap" >"$T/events.txt" ||
 # The wait below remains the verdict: request text is never ownership
 # proof (#6440).
 WANT_AFTER="$PRIMARY_BEFORE"
-WANT_NODE_NUM="${WANT_AFTER#node}"
 FAILBACK_RC=0
-reset_out="" reset_rc="" target_out="" target_rc=""
-CURRENT="$(rg_primary "$FW0")"
-cell "failback: RG${V6_NA_RG} current=${CURRENT:-<empty>} want=${WANT_AFTER}"
-if [[ -z "$CURRENT" ]]; then
-	# #15959 guard hardening: do not silently skip into the 300s wait
-	# on an unreadable view. Cross-check the peer instance; if it
-	# names a primary different from the target, fail back from
-	# that evidence; otherwise fall through to the wait, which
-	# keeps polling and fails closed on expiry.
-	CURRENT="$(rg_primary "$FW1")"
-	cell "failback: FW0 view empty; peer view current=${CURRENT:-<empty>}"
-fi
-if [[ -n "$CURRENT" && "$CURRENT" != "$WANT_AFTER" ]]; then
-	WANT_INSTANCE="$FW0"
-	[[ "$WANT_AFTER" == node1 ]] && WANT_INSTANCE="$FW1"
-	# #15959: never discard the CLI output/rc — a refused targeted
-	# request (already-primary, not-ready, in-progress) was
-	# invisible until the 300s wait expired. Log both; the wait
-	# below remains the verdict (#6440).
-	reset_out="$(incus exec "$WANT_INSTANCE" -- cli -c "request chassis cluster failover reset redundancy-group ${V6_NA_RG}" 2>&1)" && reset_rc=0 || reset_rc=$?
-	cell "failback reset on ${WANT_INSTANCE}: rc=${reset_rc} out=${reset_out:-<empty>}"
-	target_out="$(incus exec "$WANT_INSTANCE" -- cli -c "request chassis cluster failover redundancy-group ${V6_NA_RG} node ${WANT_NODE_NUM}" 2>&1)" && target_rc=0 || target_rc=$?
-	cell "failback targeted node ${WANT_NODE_NUM} on ${WANT_INSTANCE}: rc=${target_rc} out=${target_out:-<empty>}"
-fi
-wait_primary "$WANT_AFTER" "$FAILOVER_DEADLINE" || FAILBACK_RC=1
-incus exec "$CLUSTER_LAN_HOST" -- rm -f "$REMOTE_PCAP" /tmp/v6na-12495.tcpdump.log >/dev/null 2>&1 || true
+V6_NA_NEED_FAILBACK=0
+failback_to_primary "$WANT_AFTER" || FAILBACK_RC=1
+incus exec "$CLUSTER_LAN_HOST" -- rm -f "$REMOTE_PCAP" /tmp/v6na-12495.tcpdump.log </dev/null >/dev/null 2>&1 || true
+V6_NA_CAPTURE_STARTED=0
 
 # ── 7. Verdict ───────────────────────────────────────────────────────────
 VERDICT_OUT="$(v6na_verdict "$T0" "$V6_NA_WINDOW_MS" "$LAN_VIP6" "$GW_LL" \
 	"$BASE_VIP_MAC" "$BASE_GW_MAC" "$T/events.txt" "$T/neigh.txt" \
-	"$TRANSIT_RECV" "$V6_NA_TRANSIT_COUNT" "$V6_NA_TRANSIT_MIN")"
+	"$TRANSIT_RECV" "$V6_NA_TRANSIT_COUNT" "$V6_NA_TRANSIT_MIN" \
+	"${LAN_VIP4:-}" "${EXPECT_NEW_MAC:-}")"
 printf '%s\n' "$VERDICT_OUT"
 VERDICT_LINE="$(printf '%s\n' "$VERDICT_OUT" | sed -n 's/^V6NA-VERDICT: //p' | tail -1)"
 RC=0

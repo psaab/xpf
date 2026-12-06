@@ -79,9 +79,9 @@ WIN=20000
 events_na_flap() { # the healthy wire: GARP witness + override NAs for the
 	# VIP and the gateway LLA, then the periodic RA
 	cat <<EOF
-99500 ARP 10.0.60.1 $OLD 1
-100100 ARP 10.0.60.1 $NEW 1
-100100 ARP 10.0.60.1 $NEW 2
+99500 ARP 10.0.60.1 $OLD 1 10.0.60.1
+100100 ARP 10.0.60.1 $NEW 1 10.0.60.1
+100100 ARP 10.0.60.1 $NEW 2 10.0.60.1
 100120 NA $GW $VIP $NEW RO
 100140 NA $GW $GW $NEW RO
 101500 RA $GW $NEW 180
@@ -112,7 +112,118 @@ check_verdict "healthy failover" PASS 0 LIVE-NA -- \
 grep -v '^100[13][0-9][0-9] NA ' "$EV" >"$T/ev-mutant.txt" ||
 	grep -v ' NA ' "$EV" >"$T/ev-mutant.txt"
 check_verdict "mutant-A (GARP witness, no NA)" FAIL 1 MISSING-NA -- \
-	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-mutant.txt" "$NH" 0 5 3 ||
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-mutant.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2b. #19550: GARP Reply (opcode 2) for RETH VIP from new primary with no NA
+#     still triggers #12201 mutant-A FAIL.
+cat >"$T/ev-mutant-reply.txt" <<EOF
+100100 ARP 10.0.60.1 $NEW 2 10.0.60.1
+101500 RA $GW $NEW 180
+EOF
+check_verdict "mutant-A (GARP reply witness, no NA)" FAIL 1 MISSING-NA -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-mutant-reply.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2c. #19550: incidental non-GARP ARP request (spa != tpa) with no NA MUST
+#     score BLIND -> VOID (rc 2), NEVER MISSING-NA -> FAIL.
+cat >"$T/ev-incidental-req.txt" <<EOF
+100150 ARP 10.0.60.102 aa:bb:cc:dd:ee:ff 1 10.0.60.1
+EOF
+check_verdict "incidental non-GARP ARP request, no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-incidental-req.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2d. #19550: incidental non-GARP ARP reply (spa != tpa, even from new MAC)
+#     with no NA MUST score BLIND -> VOID (rc 2), NEVER MISSING-NA -> FAIL.
+cat >"$T/ev-incidental-rep.txt" <<EOF
+100150 ARP 10.0.60.1 $NEW 2 10.0.60.102
+EOF
+check_verdict "incidental non-GARP ARP reply, no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-incidental-rep.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2e. #19550: GARP for an unrelated IPv4 host (wrong VIP) with no NA -> BLIND/VOID.
+#     Use $NEW (and empty expect-mac) so ONLY the vip4 filter rejects this frame.
+cat >"$T/ev-wrong-vip-garp.txt" <<EOF
+100150 ARP 10.0.60.99 $NEW 1 10.0.60.99
+EOF
+check_verdict "unrelated-host GARP (wrong VIP), no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-wrong-vip-garp.txt" "$NH" 0 5 3 "10.0.60.1" "" ||
+	true
+
+# 2f. #19550: GARP for RETH VIP from the OLD primary MAC (re-announcement,
+#     not takeover) with no NA -> BLIND/VOID. Pass empty expect-mac so ONLY
+#     the base_vip filter rejects this frame.
+cat >"$T/ev-old-mac-garp.txt" <<EOF
+100150 ARP 10.0.60.1 $OLD 1 10.0.60.1
+EOF
+check_verdict "old-primary GARP (baseline MAC), no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-old-mac-garp.txt" "$NH" 0 5 3 "10.0.60.1" "" ||
+	true
+
+# 2g. #19550: GARP for RETH VIP from an unexpected MAC (neither old nor
+#     expected new primary) with no NA -> BLIND/VOID.
+cat >"$T/ev-wrong-mac-garp.txt" <<EOF
+100150 ARP 10.0.60.1 de:ad:be:ef:00:01 1 10.0.60.1
+EOF
+check_verdict "wrong-MAC GARP for VIP, no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-wrong-mac-garp.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2h. #19550: legacy 5-field ARP line (missing target-ipv4) fails closed to
+#     BLIND/VOID rather than assuming gratuitousness.
+cat >"$T/ev-legacy-arp.txt" <<EOF
+100150 ARP 10.0.60.1 $NEW 1
+EOF
+check_verdict "legacy 5-field ARP without target-ipv4, no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-legacy-arp.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2i. #19550: malformed 7-field ARP line (trailing token) rejected (NF != 6).
+cat >"$T/ev-extra-field-arp.txt" <<EOF
+100150 ARP 10.0.60.1 $NEW 1 10.0.60.1 extra
+EOF
+check_verdict "malformed 7-field ARP line, no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-extra-field-arp.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2j. #19550: non-GARP ARP opcode (3 = RARP) rejected even with spa == tpa == VIP.
+cat >"$T/ev-opcode3-arp.txt" <<EOF
+100150 ARP 10.0.60.1 $NEW 3 10.0.60.1
+EOF
+check_verdict "ARP opcode 3 (RARP), no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-opcode3-arp.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
+	true
+
+# 2k. #19550: RFC 5227 ACD probe (0.0.0.0 -> VIP) and 0.0.0.0 self-ARP
+#     rejected even with empty vip4.
+cat >"$T/ev-acd-probe.txt" <<EOF
+100150 ARP 0.0.0.0 $NEW 1 10.0.60.1
+100160 ARP 0.0.0.0 $NEW 1 0.0.0.0
+EOF
+check_verdict "RFC 5227 0.0.0.0 probe/self-ARP, no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-acd-probe.txt" "$NH" 0 5 3 "" "$NEW" ||
+	true
+
+# 2l. #19550: zero, broadcast, multicast (odd first octet), and FAILED sender
+#     MACs rejected with empty expect-mac so only MAC validation rejects them.
+cat >"$T/ev-bad-macs.txt" <<EOF
+100150 ARP 10.0.60.1 00:00:00:00:00:00 1 10.0.60.1
+100160 ARP 10.0.60.1 ff:ff:ff:ff:ff:ff 1 10.0.60.1
+100170 ARP 10.0.60.1 01:00:5e:00:00:01 1 10.0.60.1
+100180 ARP 10.0.60.1 FAILED 1 10.0.60.1
+EOF
+check_verdict "zero/broadcast/multicast/FAILED sender MACs, no NA" VOID 2 BLIND -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-bad-macs.txt" "$NH" 0 5 3 "10.0.60.1" "" ||
+	true
+
+# 2m. #19550: uppercase sender MAC normalizes to lowercase and matches expect-mac.
+cat >"$T/ev-upper-mac-garp.txt" <<EOF
+100150 ARP 10.0.60.1 $(printf '%s' "$NEW" | tr 'a-f' 'A-F') 1 10.0.60.1
+EOF
+check_verdict "mutant-A (uppercase GARP MAC, no NA)" FAIL 1 MISSING-NA -- \
+	"$T0" "$WIN" "$VIP" "$GW" "$OLD" "$OLD" "$T/ev-upper-mac-garp.txt" "$NH" 0 5 3 "10.0.60.1" "$NEW" ||
 	true
 
 # 3. Blind instrument: nothing at all in the window.
@@ -242,18 +353,26 @@ def ra(slla, lifetime=180):
     return body
 
 
-def arp_request(sender_mac, sender_ip):
+def arp_frame(sender_mac, sender_ip, target_ip, opcode=1):
     return (
-        struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1)
+        struct.pack("!HHBBH", 1, 0x0800, 6, 4, opcode)
         + sender_mac
         + sender_ip
-        + b"\xff\xff\xff\xff\xff\xff"
-        + sender_ip
+        + (b"\x00" * 6 if opcode == 1 else b"\xff" * 6)
+        + target_ip
     )
 
 
+host_mac = bytes([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+# Short non-IPv4 ARP (plen=2, total 16 bytes < 28): must be cleanly ignored
+# (not PARSEERR), while a <8-byte ARP header and <28-byte IPv4 ARP emit PARSEERR.
+non_ipv4_arp = struct.pack("!HHBBH", 1, 0x8035, 6, 2, 1) + b"\x00" * 8
 frames = [
-    (100000, eth(arp_request(mac_old, bytes([10, 0, 60, 1])), 0x0806, mac_old, b"\xff\xff\xff\xff\xff\xff")),
+    (100000, eth(arp_frame(mac_new, bytes([10, 0, 60, 1]), bytes([10, 0, 60, 1]), 1), 0x0806, mac_new, b"\xff\xff\xff\xff\xff\xff")),
+    (200000, eth(arp_frame(host_mac, bytes([10, 0, 60, 102]), bytes([10, 0, 60, 1]), 1), 0x0806, host_mac, b"\xff\xff\xff\xff\xff\xff")),
+    (250000, eth(non_ipv4_arp, 0x0806, host_mac, b"\xff\xff\xff\xff\xff\xff")),
+    (275000, eth(b"\x00\x01\x08\x00", 0x0806, host_mac, b"\xff\xff\xff\xff\xff\xff")),
+    (300000, eth(arp_frame(mac_new, bytes([10, 0, 60, 1]), bytes([10, 0, 60, 1]), 1)[:20], 0x0806, mac_new, b"\xff\xff\xff\xff\xff\xff")),
     (500000, eth(ip6(na(vip_b, mac_new), gw_b, mc), 0x86DD, mac_new, b"\x33\x33\x00\x00\x00\x01")),
     (800000, eth(ip6(ra(mac_new), gw_b, mc), 0x86DD, mac_new, b"\x33\x33\x00\x00\x00\x01")),
     (900000, eth(ip6(na(vip_b, mac_new)[:10], gw_b, mc), 0x86DD, mac_new, b"\x33\x33\x00\x00\x00\x01")),
@@ -271,13 +390,16 @@ if [[ $? -ne 0 ]]; then
 	bad "synthetic pcap builder failed"
 fi
 PARSED="$(python3 "$PARSE" "$T/cap.pcap" 2>"$T/parse.err")"
-want_parsed="1700000000100 ARP 10.0.60.1 $OLD 1
+want_parsed="1700000000100 ARP 10.0.60.1 $NEW 1 10.0.60.1
+1700000000200 ARP 10.0.60.102 aa:bb:cc:dd:ee:ff 1 10.0.60.1
+1700000000275 PARSEERR ARP truncated before header
+1700000000300 PARSEERR ARP truncated before target IPv4
 1700000000500 NA $GW $VIP $NEW RO
 1700000000800 RA $GW $NEW 180
 1700000000900 PARSEERR NA truncated before target address
 1700000000950 PARSEERR truncated capture record"
 if [[ "$PARSED" == "$want_parsed" ]]; then
-	ok "pcap parser normalizes NA/RA/ARP and fails closed on truncation"
+	ok "pcap parser normalizes NA/RA/ARP (with target-ipv4) and fails closed on truncation"
 else
 	bad "pcap parser output mismatch"
 	printf '      want:\n%s\n      got:\n%s\n' "$want_parsed" "$PARSED" >&2
@@ -321,38 +443,85 @@ fi
 GATE="${SCRIPT_DIR}/test-v6-na-recovery-12495.sh"
 STUB="$T/gate-stub"
 mkdir -p "$STUB/bin" "$STUB/home"
-# Synthetic pcap the stub "captures" from the LAN host: reuse the
-# byte-built capture above (GARP + override NA + RA + PARSEERRs).
-# Clean wire fixture for the gate cases — healthy attribution without
-# PARSEERR: override NA (new MAC) for the VIP, epoch-2100 timestamps so
-# they fall in the gate's [T0, window] without a fake clock.
-python3 - "$STUB/fake.pcap" "$OLD" "$NEW" "$VIP" "$GW" <<'PYEOF'
-import ipaddress, struct, sys
-path, old, new, vip, gw = sys.argv[1:6]
+# Clean wire fixtures for the gate cases — epoch-2100 timestamps so they
+# fall in the gate's [T0, window] without a real clock:
+#   - fake.pcap: healthy node1 GARP + override NAs for VIP and GW
+#   - fake-to-node0.pcap: healthy node0 GARP + override NAs (PRIMARY_BEFORE=node1)
+#   - incidental-arp-no-na.pcap: non-GARP host ARP + old-primary GARP, no NA
+#   - mutant-a-garp-no-na.pcap: genuine new-primary GARP (mac_new), no NA
+#   - mutant-a-conf-mac-no-na.pcap: GARP matching CLUSTER_CONF fw1 MAC (02:bf:72:16:02:01), no NA
+python3 - "$STUB" "$OLD" "$NEW" "$VIP" "$GW" <<'PYEOF'
+import ipaddress, os, struct, sys
+stub_dir, old, new, vip, gw = sys.argv[1:6]
 vip_b = ipaddress.IPv6Address(vip).packed
 gw_b = ipaddress.IPv6Address(gw).packed
 mc = ipaddress.IPv6Address("ff02::1").packed
 mac_old = bytes(int(x, 16) for x in old.split(":"))
 mac_new = bytes(int(x, 16) for x in new.split(":"))
+mac_conf_fw1 = bytes([0x02, 0xBF, 0x72, 0x16, 0x02, 0x01])
+mac_host = bytes([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
 def eth(payload, ethertype, src, dst):
     return dst + src + struct.pack("!H", ethertype) + payload
 def ip6(payload, src, dst):
     return struct.pack("!IHBB", 6 << 28, len(payload), 58, 255) + src + dst + payload
 def na(target, tlla, flags=0xA0):
     return bytes([136, 0, 0, 0, flags, 0, 0, 0]) + target + bytes([2, 1]) + tlla + b"\x00\x00"
-def arp(sender_mac, sender_ip):
-    return struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + sender_mac + sender_ip + b"\xff" * 6 + sender_ip
-frames = [
-    (400000, eth(arp(mac_old, bytes([10, 0, 60, 1])), 0x0806, mac_old, b"\xff" * 6)),
+def arp(sender_mac, sender_ip, target_ip=None, opcode=1):
+    if target_ip is None:
+        target_ip = sender_ip
+    tha = b"\x00" * 6 if opcode == 1 else b"\xff" * 6
+    return struct.pack("!HHBBH", 1, 0x0800, 6, 4, opcode) + sender_mac + sender_ip + tha + target_ip
+def write_pcap(path, frames):
+    out = [struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)]
+    for usec, frame in frames:
+        out.append(struct.pack("<IIII", 4102444800, usec, len(frame), len(frame)))
+        out.append(frame)
+    with open(path, "wb") as f:
+        f.write(b"".join(out))
+write_pcap(os.path.join(stub_dir, "fake.pcap"), [
+    (400000, eth(arp(mac_new, bytes([10, 0, 60, 1])), 0x0806, mac_new, b"\xff" * 6)),
     (400000, eth(ip6(na(vip_b, mac_new), gw_b, mc), 0x86DD, mac_new, b"\x33\x33\x00\x00\x00\x01")),
     (400000, eth(ip6(na(gw_b, mac_new), gw_b, mc), 0x86DD, mac_new, b"\x33\x33\x00\x00\x00\x01")),
-]
-out = [struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)]
-for usec, frame in frames:
-    out.append(struct.pack("<IIII", 4102444800, usec, len(frame), len(frame)))
-    out.append(frame)
-open(path, "wb").write(b"".join(out))
+])
+write_pcap(os.path.join(stub_dir, "fake-to-node0.pcap"), [
+    (400000, eth(arp(mac_old, bytes([10, 0, 60, 1])), 0x0806, mac_old, b"\xff" * 6)),
+    (400000, eth(ip6(na(vip_b, mac_old), gw_b, mc), 0x86DD, mac_old, b"\x33\x33\x00\x00\x00\x01")),
+    (400000, eth(ip6(na(gw_b, mac_old), gw_b, mc), 0x86DD, mac_old, b"\x33\x33\x00\x00\x00\x01")),
+])
+write_pcap(os.path.join(stub_dir, "incidental-arp-no-na.pcap"), [
+    (400000, eth(arp(mac_host, bytes([10, 0, 60, 102]), bytes([10, 0, 60, 1]), 1), 0x0806, mac_host, b"\xff" * 6)),
+    (400000, eth(arp(mac_old, bytes([10, 0, 60, 1]), bytes([10, 0, 60, 1]), 1), 0x0806, mac_old, b"\xff" * 6)),
+])
+write_pcap(os.path.join(stub_dir, "mutant-a-garp-no-na.pcap"), [
+    (400000, eth(arp(mac_new, bytes([10, 0, 60, 1]), bytes([10, 0, 60, 1]), 1), 0x0806, mac_new, b"\xff" * 6)),
+])
+write_pcap(os.path.join(stub_dir, "mutant-a-conf-mac-no-na.pcap"), [
+    (400000, eth(arp(mac_conf_fw1, bytes([10, 0, 60, 1]), bytes([10, 0, 60, 1]), 1), 0x0806, mac_conf_fw1, b"\xff" * 6)),
+])
 PYEOF
+: >"$STUB/empty.pcap"
+cat >"$STUB/matching-cluster.conf" <<'CONF'
+chassis { cluster { cluster-id 22; } }
+interfaces {
+    reth0 {
+        redundant-ether-options { redundancy-group 2; }
+        unit 0 {
+            family inet { address 10.0.60.1/24; }
+        }
+    }
+}
+CONF
+cat >"$STUB/mismatched-cluster.conf" <<'CONF'
+chassis { cluster { cluster-id 99; } }
+interfaces {
+    reth0 {
+        redundant-ether-options { redundancy-group 2; }
+        unit 0 {
+            family inet { address 10.0.60.1/24; }
+        }
+    }
+}
+CONF
 cat >"$STUB/bin/date" <<'STUB_DATE'
 #!/usr/bin/env bash
 # Two clocks, deliberately separated. +%s%3N (the gate's T0 and
@@ -387,8 +556,29 @@ cat >"$STUB/bin/incus" <<'STUB_INCUS'
 # $V6NA_STUB_CLI_LOG as "<host> <request>" before any state change.
 case "$1" in
 info) exit 0 ;;
+list)
+	# #19189: with-cluster.sh runs vm-target-guard.sh on both firewalls
+	# before entering the harness.
+	if [[ " $* " == *" --format json "* ]]; then
+		if [[ "${2:-}" == *: ]]; then name="${3:-}"; else name="${2#*:}"; fi
+		printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
+	fi
+	exit 0 ;;
+file) exit 0 ;;
 exec)
 	host="$2"; shift 2; [[ "${1:-}" == -- ]] && shift
+	case "${1:-}" in
+	cat)
+		if [[ "${2:-}" == /proc/sys/kernel/random/boot_id ]]; then
+			echo 00000000-0000-4000-8000-000000000001
+			exit 0
+		fi ;;
+	mkdir | /usr/local/sbin/xpf-testguard-mark-vm.sh) exit 0 ;;
+	systemctl)
+		case "${2:-}" in
+		daemon-reload | enable) exit 0 ;;
+		esac ;;
+	esac
 	case "$host" in
 	*host*)
 		case "$*" in
@@ -427,15 +617,18 @@ exec)
 			# (dual-hold transient: no primary row -> fail-closed).
 			echo "Redundancy group: 2 , Failover count: 1"
 			if [[ "$host" == *fw1 ]]; then local_node=node1; peer_node=node0; else local_node=node0; peer_node=node1; fi
-			if [[ "${V6NA_STUB_HOLD:-0}" == 1 ]]; then
+			if [[ "${V6NA_STUB_HOLD:-0}" == 1 || "$prim" == hold ]]; then
 				local_row="secondary-hold"; peer_row="secondary-hold"
+			elif [[ "$prim" == split ]]; then
+				# Split-brain: each firewall believes ITSELF is primary.
+				local_row="primary"; peer_row="secondary"
 			elif [[ "$prim" == "$local_node" ]]; then
 				local_row="primary"; peer_row="secondary"
 			else
 				local_row="secondary-hold"; peer_row="primary"
 			fi
 			if [[ "$local_row" == primary ]]; then local_prio=200; peer_prio=100; else local_prio=100; peer_prio=200; fi
-			[[ "${V6NA_STUB_HOLD:-0}" == 1 ]] && { local_prio=100; peer_prio=100; }
+			[[ "${V6NA_STUB_HOLD:-0}" == 1 || "$prim" == hold ]] && { local_prio=100; peer_prio=100; }
 			local_manual=no; [[ "$local_row" == secondary-hold ]] && local_manual=yes
 			printf '%s %s %s no %s None\n' "$local_node" "$local_prio" "$local_row" "$local_manual"
 			echo "  Takeover ready: yes"
@@ -445,7 +638,36 @@ exec)
 		*"request chassis cluster failover"*)
 			printf '%s %s\n' "$host" "$*" >>"${V6NA_STUB_CLI_LOG:-/dev/null}"
 			cur="$(cat "$V6NA_STUB_STATE")"
-			if [[ "${V6NA_STUB_STRANDED:-0}" == 1 ]]; then
+			if [[ "${V6NA_STUB_FAILOVER_MODE:-}" == "refuse-rc1" ]]; then
+				case "$*" in
+				*"reset redundancy-group"*) : ;;
+				*)
+					echo "error: peer not takeover ready for redundancy group 2" >&2
+					exit 1 ;;
+				esac
+			elif [[ "${V6NA_STUB_FAILOVER_MODE:-}" == "noop-rc0" ]]; then
+				# Simulates a silent no-op or rc-0 refusal: ownership never moves.
+				echo "Redundancy group 2 failover request ignored"
+			elif [[ "${V6NA_STUB_FAILOVER_MODE:-}" == "dual-hold" ]]; then
+				case "$*" in
+				*"reset redundancy-group"*) : ;;
+				*) echo hold >"$V6NA_STUB_STATE" ;;
+				esac
+			elif [[ "${V6NA_STUB_FAILOVER_MODE:-}" == "dual-hold-recovers" ]]; then
+				case "$*" in
+				*"reset redundancy-group"*) : ;;
+				*" node 0"*) [[ "$host" == *fw0 ]] && echo node0 >"$V6NA_STUB_STATE" ;;
+				*" node 1"*) [[ "$host" == *fw1 ]] && echo node1 >"$V6NA_STUB_STATE" ;;
+				*) echo hold >"$V6NA_STUB_STATE" ;;
+				esac
+			elif [[ "${V6NA_STUB_FAILOVER_MODE:-}" == "split-brain" ]]; then
+				case "$*" in
+				*"reset redundancy-group"*) : ;;
+				*" node 0"*) [[ "$host" == *fw0 ]] && echo node0 >"$V6NA_STUB_STATE" ;;
+				*" node 1"*) [[ "$host" == *fw1 ]] && echo node1 >"$V6NA_STUB_STATE" ;;
+				*) echo split >"$V6NA_STUB_STATE" ;;
+				esac
+			elif [[ "${V6NA_STUB_STRANDED:-0}" == 1 ]]; then
 				# #15959 strand model. A TARGETED request naming the
 				# node that hosts this command commits the transfer
 				# to that node. A PLAIN request moves the RG only on
@@ -484,20 +706,40 @@ chmod +x "$STUB/bin/incus"
 # cluster-env.sh (sourced by the gate) would point at real instances;
 # shadow the FW*/host vars by pre-exporting them — cluster-env uses
 # ${VAR:-default}, and the stub only needs incus on PATH.
-run_gate() { # <name> <transit-recv> <want-rc>
-	local name="$1" transit="$2" want_rc="$3"
+run_gate() { # <name> <transit-recv> <want-rc> [pcap-path] [extra-check-regex] [cluster-conf] [start-primary]
+	local name="$1" transit="$2" want_rc="$3" pcap="${4:-$STUB/fake.pcap}" want_re="${5:-}"
+	local conf="${6:-}" start_primary="${7:-node0}"
 	local g="$STUB/$name" out rc dest
 	mkdir -p "$g/logs"
-	echo node0 >"$g/state"
+	echo "$start_primary" >"$g/state"
 	# loss-userspace-cluster.env pins LAN_VIP6=...ef00::1 unconditionally,
-	# so feed the gate a custom BPFRX_CLUSTER_ENV-free run with the self-
-	# test VIP ($VIP=...cf01::1) — write a stub env that only sets it.
-	printf 'LAN_VIP6="%s"\nLAN_HOST="cluster-userspace-host"\nINCUS_REMOTE="loss"\n' "$VIP" >"$g/cluster.env"
-	out="$(cd "$SCRIPT_DIR" && BPFRX_CLUSTER_ENV="$g/cluster.env" V6NA_DATE_COUNTER="$g/date-counter" V6NA_STUB_STATE="$g/state" V6NA_STUB_PCAP="$STUB/fake.pcap" \
-		V6NA_STUB_TRANSIT="$transit" V6_NA_LOG_DIR="$g/logs" V6_NA_WINDOW_MS=1000 V6_NA_POLL_MS=500 \
+	# so feed the gate a custom BPFRX_CLUSTER_ENV with the self-test VIP
+	# ($VIP=...cf01::1) under #19165 private test-mode lock isolation.
+	printf 'LAN_VIP6="%s"\nLAN_VIP4="10.0.60.1"\nLAN_HOST="cluster-userspace-host"\nINCUS_REMOTE="loss"\nCLUSTER_CONF="%s"\n' \
+		"$VIP" "$conf" >"$g/cluster.env"
+	out="$(cd "$SCRIPT_DIR" && \
+		XPF_CLUSTER_LOCK="$g/cluster.lock" XPF_CLUSTER_OWNER="$g/cluster.owner" \
+		XPF_CLUSTER_EPOCH="$g/cluster.epoch" XPF_CLUSTER_EPOCH_STATE_DIR="$g" \
+		XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
+		CLUSTER_CONF="$conf" V6_NA_EXPECT_MAC="" \
+		BPFRX_CLUSTER_ENV="$g/cluster.env" V6NA_DATE_COUNTER="$g/date-counter" \
+		V6NA_STUB_STATE="$g/state" V6NA_STUB_PCAP="$pcap" \
+		V6NA_STUB_TRANSIT="$transit" V6_NA_LOG_DIR="$g/logs" \
+		V6_NA_WINDOW_MS=1000 V6_NA_POLL_MS=500 \
+		V6_NA_FAILOVER_CONFIRM_DEADLINE=2 FAILOVER_DEADLINE=2 \
 		PATH="$STUB/bin:$PATH" bash "$GATE" 2>&1)" && rc=0 || rc=$?
 	if [[ "$rc" -ne "$want_rc" ]]; then
 		bad "gate $name: exit $rc, want $want_rc"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+		return
+	fi
+	if [[ -n "$want_re" ]] && ! grep -Eq "$want_re" <<<"$out"; then
+		bad "gate $name: output missing expected pattern '$want_re'"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+		return
+	fi
+	if [[ "$(cat "$g/state")" != "$start_primary" ]]; then
+		bad "gate $name: cluster state left at '$(cat "$g/state")', want restored '$start_primary'"
 		printf '%s\n' "$out" | sed 's/^/      /' >&2
 		return
 	fi
@@ -524,6 +766,155 @@ run_gate() { # <name> <transit-recv> <want-rc>
 run_gate fail-transit 0 1
 # PASS shape (rc 0): transit healthy — scratch removed, nothing kept.
 run_gate pass 5 0
+# #19550: PRIMARY_BEFORE=node1 symmetrical failover (node1 -> node0 -> node1).
+run_gate pass-from-node1 5 0 "$STUB/fake-to-node0.pcap" 'V6NA-VERDICT: PASS' "" node1
+# #19550: failover moves, capture has only incidental non-GARP ARP + old-MAC
+# GARP and NO NA -> BLIND / VOID (rc 2), NEVER MISSING-NA / FAIL!
+run_gate incidental-arp-no-na 0 2 "$STUB/incidental-arp-no-na.pcap" 'INSTRUMENT: BLIND'
+# #19550: failover moves, capture has genuine new-primary GARP for LAN_VIP4
+# and NO NA -> MISSING-NA / FAIL (rc 1) (#12201 mutant-A still caught!).
+run_gate mutant-a-garp-no-na 0 1 "$STUB/mutant-a-garp-no-na.pcap" 'INSTRUMENT: MISSING-NA'
+# #19550: matching CLUSTER_CONF (old MAC == BASE_VIP_MAC) pins EXPECT_NEW_MAC:
+# wrong-MAC GARP ($NEW != 02:bf:72:16:02:01) is rejected -> BLIND/VOID (rc 2),
+# while matching conf fw1 GARP (02:bf:72:16:02:01) still scores MISSING-NA/FAIL (rc 1).
+run_gate conf-match-wrong-mac 0 2 "$STUB/mutant-a-garp-no-na.pcap" 'INSTRUMENT: BLIND' "$STUB/matching-cluster.conf"
+run_gate conf-match-good-mac 0 1 "$STUB/mutant-a-conf-mac-no-na.pcap" 'INSTRUMENT: MISSING-NA' "$STUB/matching-cluster.conf"
+# #19550: mismatched CLUSTER_CONF (old MAC != BASE_VIP_MAC) ignores the conf
+# MAC pin rather than downgrading a real #12201 mutant-A FAIL to VOID.
+run_gate conf-mismatch-fallback 0 1 "$STUB/mutant-a-garp-no-na.pcap" 'ignoring CLUSTER_CONF MAC pin' "$STUB/mismatched-cluster.conf"
+
+# #19550: early Step-5 VOID (empty pcap) AFTER confirmed failover must still
+# fail back via v6na_on_exit so the shared cluster is never left failed over.
+run_gate_step5_abort_failback() {
+	local g="$STUB/step5-empty-pcap" out rc
+	mkdir -p "$g/logs"
+	echo node0 >"$g/state"
+	: >"$g/cli.log"
+	printf 'LAN_VIP6="%s"\nLAN_VIP4="10.0.60.1"\nLAN_HOST="cluster-userspace-host"\nINCUS_REMOTE="loss"\nCLUSTER_CONF=""\n' "$VIP" >"$g/cluster.env"
+	out="$(cd "$SCRIPT_DIR" && \
+		XPF_CLUSTER_LOCK="$g/cluster.lock" XPF_CLUSTER_OWNER="$g/cluster.owner" \
+		XPF_CLUSTER_EPOCH="$g/cluster.epoch" XPF_CLUSTER_EPOCH_STATE_DIR="$g" \
+		XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
+		CLUSTER_CONF="" V6_NA_EXPECT_MAC="" \
+		BPFRX_CLUSTER_ENV="$g/cluster.env" V6NA_DATE_COUNTER="$g/date-counter" \
+		V6NA_STUB_STATE="$g/state" V6NA_STUB_PCAP="$STUB/empty.pcap" \
+		V6NA_STUB_TRANSIT=5 V6NA_STUB_CLI_LOG="$g/cli.log" \
+		V6_NA_LOG_DIR="$g/logs" V6_NA_WINDOW_MS=1000 V6_NA_POLL_MS=500 \
+		V6_NA_FAILOVER_CONFIRM_DEADLINE=2 FAILOVER_DEADLINE=2 \
+		PATH="$STUB/bin:$PATH" bash "$GATE" 2>&1)" && rc=0 || rc=$?
+	if [[ "$rc" -eq 2 && "$(cat "$g/state")" == "node0" ]] &&
+		grep -q 'failover redundancy-group 2 node 0$' "$g/cli.log"; then
+		ok "gate step5-empty-pcap: early VOID after confirmed failover runs failback to node0 (rc 2)"
+	else
+		bad "gate step5-empty-pcap: rc=$rc state=$(cat "$g/state") (want rc=2, state=node0, targeted failback)"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+		sed 's/^/      cli: /' "$g/cli.log" >&2
+	fi
+}
+run_gate_step5_abort_failback
+
+# #19550: non-numeric V6_NA_FAILOVER_CONFIRM_DEADLINE aborts VOID (rc 2) cleanly.
+run_gate_bad_confirm_deadline() {
+	local g="$STUB/bad-confirm-deadline" out rc
+	mkdir -p "$g/logs"
+	echo node0 >"$g/state"
+	printf 'LAN_VIP6="%s"\nLAN_VIP4="10.0.60.1"\nLAN_HOST="cluster-userspace-host"\nINCUS_REMOTE="loss"\nCLUSTER_CONF=""\n' "$VIP" >"$g/cluster.env"
+	out="$(cd "$SCRIPT_DIR" && \
+		XPF_CLUSTER_LOCK="$g/cluster.lock" XPF_CLUSTER_OWNER="$g/cluster.owner" \
+		XPF_CLUSTER_EPOCH="$g/cluster.epoch" XPF_CLUSTER_EPOCH_STATE_DIR="$g" \
+		XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
+		CLUSTER_CONF="" V6_NA_EXPECT_MAC="" \
+		BPFRX_CLUSTER_ENV="$g/cluster.env" V6NA_DATE_COUNTER="$g/date-counter" \
+		V6NA_STUB_STATE="$g/state" V6NA_STUB_PCAP="$STUB/fake.pcap" \
+		V6_NA_LOG_DIR="$g/logs" V6_NA_FAILOVER_CONFIRM_DEADLINE=abc \
+		PATH="$STUB/bin:$PATH" bash "$GATE" 2>&1)" && rc=0 || rc=$?
+	if [[ "$rc" -eq 2 ]] && grep -q 'V6_NA_FAILOVER_CONFIRM_DEADLINE must be a non-negative integer' <<<"$out"; then
+		ok "gate bad-confirm-deadline: non-numeric deadline aborts VOID (rc 2)"
+	else
+		bad "gate bad-confirm-deadline: rc=$rc (want 2 with numeric validation diagnostic)"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+	fi
+}
+run_gate_bad_confirm_deadline
+
+# #19550: refused / no-op / split-brain / dual-hold failover cases in the real gate script.
+run_gate_unconfirmed_failover() { # <name> <mode> <pcap> <want-rc> <want-re> <forbid-re> <expect-failback:0|1>
+	local name="$1" mode="$2" pcap="$3" want_rc="$4" want_re="$5" forbid_re="$6" expect_fb="${7:-0}"
+	local g="$STUB/$name" out rc dest fb_count
+	mkdir -p "$g/logs"
+	echo node0 >"$g/state"
+	: >"$g/cli.log"
+	printf 'LAN_VIP6="%s"\nLAN_VIP4="10.0.60.1"\nLAN_HOST="cluster-userspace-host"\nINCUS_REMOTE="loss"\nCLUSTER_CONF=""\n' "$VIP" >"$g/cluster.env"
+	out="$(cd "$SCRIPT_DIR" && \
+		XPF_CLUSTER_LOCK="$g/cluster.lock" XPF_CLUSTER_OWNER="$g/cluster.owner" \
+		XPF_CLUSTER_EPOCH="$g/cluster.epoch" XPF_CLUSTER_EPOCH_STATE_DIR="$g" \
+		XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
+		CLUSTER_CONF="" V6_NA_EXPECT_MAC="" \
+		BPFRX_CLUSTER_ENV="$g/cluster.env" V6NA_DATE_COUNTER="$g/date-counter" \
+		V6NA_STUB_STATE="$g/state" V6NA_STUB_PCAP="$pcap" \
+		V6NA_STUB_TRANSIT=0 V6NA_STUB_FAILOVER_MODE="$mode" \
+		V6NA_STUB_CLI_LOG="$g/cli.log" \
+		V6_NA_LOG_DIR="$g/logs" V6_NA_WINDOW_MS=1000 V6_NA_POLL_MS=500 \
+		V6_NA_FAILOVER_CONFIRM_DEADLINE=2 FAILOVER_DEADLINE=2 \
+		PATH="$STUB/bin:$PATH" bash "$GATE" 2>&1)" && rc=0 || rc=$?
+	if [[ "$rc" -ne "$want_rc" ]]; then
+		bad "gate $name: exit $rc, want $want_rc"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+		return
+	fi
+	if ! grep -Eq "$want_re" <<<"$out"; then
+		bad "gate $name: output missing '$want_re'"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+		return
+	fi
+	if [[ -n "$forbid_re" ]] && grep -Eq "$forbid_re" <<<"$out"; then
+		bad "gate $name: output matched forbidden pattern '$forbid_re'"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+		return
+	fi
+	dest="$(find "$g/logs" -maxdepth 1 -type d -name 'v6na-12495-*' | head -1)"
+	if [[ -z "$dest" || ! -s "$dest/cap.pcap" || ! -s "$dest/neigh.txt" ]]; then
+		bad "gate $name: missing preserved cap.pcap or neigh.txt under $g/logs"
+		find "$g" -type f | sed 's/^/      /' >&2
+		return
+	fi
+	fb_count="$(grep -cE 'failover redundancy-group 2 node 0$' "$g/cli.log" || true)"
+	if [[ "$expect_fb" -eq 0 ]]; then
+		if [[ "$fb_count" -ne 0 ]] || grep -q 'failback:' <<<"$out"; then
+			bad "gate $name: expected zero failback commands when ownership stayed on node0 (fb_count=$fb_count)"
+			sed 's/^/      cli: /' "$g/cli.log" >&2
+			return
+		fi
+	else
+		if [[ "$fb_count" -lt 1 ]]; then
+			bad "gate $name: expected active failback targeted command (fb_count=$fb_count)"
+			sed 's/^/      cli: /' "$g/cli.log" >&2
+			return
+		fi
+	fi
+	ok "gate $name: unconfirmed failover ($mode) exits $rc cleanly (evidence preserved, failback=$fb_count)"
+}
+# Refused failover (cli rc 1): even if the pcap has a GARP and no NA, gate
+# MUST abort VOID (rc 2), preserve evidence, skip failback, and NEVER FAIL.
+run_gate_unconfirmed_failover refused-failover-rc1 refuse-rc1 "$STUB/mutant-a-garp-no-na.pcap" 2 \
+	'VOID:.*did not move ownership from node0 to node1.*cli rc=1' 'V6NA-VERDICT: FAIL|MISSING-NA' 0
+# Silent no-op failover (cli rc 0, ownership stays node0) with mutant-A pcap:
+# a confirmation bypass would flip rc 2 -> 1! MUST abort VOID (rc 2), no failback.
+run_gate_unconfirmed_failover noop-failover-rc0 noop-rc0 "$STUB/mutant-a-garp-no-na.pcap" 2 \
+	'VOID:.*did not move ownership from node0 to node1.*cli rc=0' 'V6NA-VERDICT: FAIL|MISSING-NA' 0
+# Split-brain after failover (fw0=node0, fw1=node1): peer disagreement must NOT
+# confirm failover, must trigger active failback to node0, and abort VOID (rc 2).
+run_gate_unconfirmed_failover split-brain-recovers split-brain "$STUB/mutant-a-garp-no-na.pcap" 2 \
+	'VOID:.*did not move ownership from node0 to node1' 'V6NA-VERDICT: FAIL|MISSING-NA' 1
+# Dual-hold after failover where active reset + targeted failback restores node0:
+# failback_to_primary must actively issue reset + node 0 (not burn deadline idle)
+# and abort VOID (rc 2).
+run_gate_unconfirmed_failover dual-hold-recovers dual-hold-recovers "$STUB/mutant-a-garp-no-na.pcap" 2 \
+	'VOID:.*did not move ownership from node0 to node1' 'V6NA-VERDICT: FAIL|MISSING-NA' 1
+# Dual-hold after failover where failback cannot restore node0: FAILBACK (rc 3)
+# still outranks VOID, after actively attempting reset + targeted node 0.
+run_gate_unconfirmed_failover dual-hold-unconfirmed dual-hold "$STUB/incidental-arp-no-na.pcap" 3 \
+	'FAILBACK:.*did not return to node0' 'V6NA-VERDICT: FAIL|MISSING-NA' 1
 # ── #15959: the gate failback must use the operator sequence ──────────
 # With V6NA_STUB_STRANDED=1 the stub models the recorded strand: a
 # plain (untargeted) failover request is a local yield that moves
@@ -552,8 +943,14 @@ run_gate_stranded() {
 	echo node0 >"$g/state"
 	rm -f "$g/state.moved"
 	: >"$g/cli.log"
-	printf 'LAN_VIP6="%s"\nLAN_HOST="cluster-userspace-host"\nINCUS_REMOTE="loss"\n' "$VIP" >"$g/cluster.env"
-	out="$(cd "$SCRIPT_DIR" && BPFRX_CLUSTER_ENV="$g/cluster.env" V6NA_DATE_COUNTER="$g/date-counter" V6NA_STUB_STATE="$g/state" V6NA_STUB_PCAP="$STUB/fake.pcap" \
+	printf 'LAN_VIP6="%s"\nLAN_VIP4="10.0.60.1"\nLAN_HOST="cluster-userspace-host"\nINCUS_REMOTE="loss"\nCLUSTER_CONF=""\n' "$VIP" >"$g/cluster.env"
+	out="$(cd "$SCRIPT_DIR" && \
+		XPF_CLUSTER_LOCK="$g/cluster.lock" XPF_CLUSTER_OWNER="$g/cluster.owner" \
+		XPF_CLUSTER_EPOCH="$g/cluster.epoch" XPF_CLUSTER_EPOCH_STATE_DIR="$g" \
+		XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
+		CLUSTER_CONF="" V6_NA_EXPECT_MAC="" \
+		BPFRX_CLUSTER_ENV="$g/cluster.env" V6NA_DATE_COUNTER="$g/date-counter" \
+		V6NA_STUB_STATE="$g/state" V6NA_STUB_PCAP="$STUB/fake.pcap" \
 		V6NA_STUB_TRANSIT=5 V6NA_STUB_STRANDED=1 V6NA_STUB_CLI_LOG="$g/cli.log" V6_NA_LOG_DIR="$g/logs" \
 		V6_NA_WINDOW_MS=1000 V6_NA_POLL_MS=500 FAILOVER_DEADLINE=4 \
 		PATH="$STUB/bin:$PATH" bash "$GATE" 2>&1)" && rc=0 || rc=$?

@@ -42,7 +42,7 @@
 # INPUT FORMATS (one event per line, whitespace-separated):
 #   <ms> NA <src-ip6> <target-ip6> <tlla-mac|-> <flags>     flags e.g. RO
 #   <ms> RA <src-ip6> <slla-mac|-> <lifetime-sec>
-#   <ms> ARP <sender-ipv4> <sender-mac> <opcode>
+#   <ms> ARP <sender-ipv4> <sender-mac> <opcode> <target-ipv4>
 #   <ms> PARSEERR <reason...>
 #   <ms> NEIGH <addr> <lladdr|none> <state>                 (neigh timeline)
 #
@@ -124,9 +124,51 @@ v6na_first_good_na_ms() {
 	' "$file"
 }
 
+# v6na_count_garp_witness <events-file> <t0-ms> <window-ms> <base-mac> [vip4] [expect-mac]
+#   Count genuine becomeMaster IPv4 gratuitous ARP witness frames in
+#   [t0, t0+window]. Fields: $1 ms, $2 verb ("ARP"), $3 sender-ipv4 (spa),
+#   $4 sender-mac (sha), $5 opcode, $6 target-ipv4 (tpa).
+#   #19550: an unqualified '^ARP ' count let any incidental host ARP or
+#   old-primary ARP look like a becomeMaster witness and turn a silent or
+#   unfailed capture into a false #12201 mutant-A FAIL. A frame qualifies
+#   only when:
+#     - exact 6-field ARP line (rejects legacy 5-field lines and trailing junk),
+#     - opcode is 1 (Request) or 2 (Reply), matching buildGratuitousARP,
+#     - spa and tpa are both present, non-zero, and equal (gratuitous ARP;
+#       excludes regular ARP requests/replies and RFC 5227 0.0.0.0 probes),
+#     - spa matches <vip4> when supplied (excludes GARP from unrelated hosts),
+#     - sha is a valid unicast non-zero MAC (rejects non-MACs/FAILED, zero,
+#       broadcast, and multicast MACs with an odd first octet) different from
+#       <base-mac> and matching <expect-mac> when supplied.
+v6na_count_garp_witness() {
+	local file="${1:-}" t0="${2:-0}" window="${3:-0}" base vip4="${5:-}" expect_mac
+	base="$(v6na_mac_norm "${4:-}")"
+	expect_mac="$(v6na_mac_norm "${6:-}")"
+	if [[ -z "$file" || ! -f "$file" || ! "$t0" =~ ^[0-9]+$ || ! "$window" =~ ^[0-9]+$ ]]; then
+		printf '0\n'
+		return 0
+	fi
+	awk -v t0="$t0" -v win="$window" -v base="$base" -v vip4="$vip4" -v expect="$expect_mac" '
+		$1 ~ /^[0-9]+$/ && $1 >= t0 && $1 <= t0 + win && $2 == "ARP" {
+			if (NF != 6) next
+			if ($5 != "1" && $5 != "2") next
+			if ($3 == "" || $6 == "" || $3 == "0.0.0.0" || $3 != $6) next
+			if (vip4 != "" && $3 != vip4) next
+			ll = tolower($4)
+			if (ll !~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$/) next
+			if (ll == "00:00:00:00:00:00" || ll == "ff:ff:ff:ff:ff:ff") next
+			if (substr(ll, 2, 1) ~ /[13579bdf]/) next
+			if (base != "" && ll == base) next
+			if (expect != "" && ll != expect) next
+			n++
+		}
+		END { print n + 0 }
+	' "$file"
+}
+
 # v6na_verdict <t0-ms> <window-ms> <vip> <gw-lla> <base-vip-mac> <base-gw-mac>
 #              <events-file> <neigh-file> <transit-recv> <transit-count>
-#              <transit-min>
+#              <transit-min> [vip4] [expect-mac]
 #   Print the four cells and the final V6NA-VERDICT line. Arguments are
 #   defaulted, not required: a short argument list renders VOID, never a
 #   shell abort that emits a guess (screen-probe-lib discipline).
@@ -137,6 +179,7 @@ v6na_verdict() {
 	base_gw="$(v6na_mac_norm "${6:-}")"
 	local events="${7:-}" neigh="${8:-}"
 	local recv="${9:-}" count="${10:-}" min="${11:-3}"
+	local vip4="${12:-}" expect_mac="${13:-}"
 
 	# TOTALITY, first gate: a missing or non-numeric timeline origin makes
 	# every window comparison meaningless. Refuse to compare against
@@ -161,7 +204,7 @@ v6na_verdict() {
 	# "instrument never saw anything".
 	local parseerr arp_witness na_vip_any na_vip_good
 	parseerr="$(v6na_count_matching "$events" 0 999999999999 'PARSEERR')"
-	arp_witness="$(v6na_count_matching "$events" "$t0" "$window" '^ARP ')"
+	arp_witness="$(v6na_count_garp_witness "$events" "$t0" "$window" "$base_vip" "$vip4" "$expect_mac")"
 	na_vip_any="$(v6na_count_matching "$events" "$t0" "$window" "^NA [^ ]+ ${vip} ")"
 	na_vip_good="$(awk -v t0="$t0" -v win="$window" -v vip="$vip" -v base="$base_vip" '
 		$1 ~ /^[0-9]+$/ && $1 >= t0 && $1 <= t0 + win && $2 == "NA" && $4 == vip {

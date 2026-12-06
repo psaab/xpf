@@ -5,10 +5,10 @@
 Reads a classic pcap (libpcap file, Ethernet linktype) on stdin or from the
 file named in argv[1], and emits ONE normalized line per ARP / RA / NA frame:
 
-    NA <epoch-ms> <src-ip6> <target-ip6> <tlla-mac|-> <flags>
-    RA <epoch-ms> <src-ip6> <slla-mac|-> <router-lifetime-sec>
-    ARP <epoch-ms> <sender-ipv4> <sender-mac> <opcode>
-    PARSEERR <epoch-ms> <reason>
+    <epoch-ms> NA <src-ip6> <target-ip6> <tlla-mac|-> <flags>
+    <epoch-ms> RA <src-ip6> <slla-mac|-> <router-lifetime-sec>
+    <epoch-ms> ARP <sender-ipv4> <sender-mac> <opcode> <target-ipv4>
+    <epoch-ms> PARSEERR <reason>
 
 <flags> is the NA flag set as a letter run: R (router), S (solicited),
 O (override) — e.g. "RO" for the VIP burst frame buildVIPUnsolicitedNA sends,
@@ -95,10 +95,19 @@ def parse_ra(payload, src):
 
 
 def parse_arp(payload):
+    if len(payload) < 8:
+        return None, "ARP truncated before header"
+    htype, ptype, hlen, plen, opcode = struct.unpack("!HHBBH", payload[0:8])
+    if (htype, ptype, hlen, plen) != (1, 0x0800, 6, 4):
+        return None, None  # non-Ethernet/IPv4 ARP: not an IPv4 GARP witness subject
     if len(payload) < 28:
-        return None, "ARP truncated before sender fields"
-    opcode = struct.unpack("!H", payload[6:8])[0]
-    return "ARP %s %s %d" % (ip4_str(payload[14:18]), mac_str(payload[8:14]), opcode), None
+        return None, "ARP truncated before target IPv4"
+    return "ARP %s %s %d %s" % (
+        ip4_str(payload[14:18]),
+        mac_str(payload[8:14]),
+        opcode,
+        ip4_str(payload[24:28]),
+    ), None
 
 
 def emit_frame(ts_ms, frame, out, err):
@@ -127,6 +136,8 @@ def emit_frame(ts_ms, frame, out, err):
         return  # other ethertypes are outside the capture filter anyway
     if reason is not None:
         err(ts_ms, reason)
+        return
+    if line is None:
         return
     out(ts_ms, line)
 
