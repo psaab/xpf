@@ -93,6 +93,11 @@ xpf-userspace-dp	afxdp::coordinator::reconcile::bringup::session_limit_shard_tes
 xpf-userspace-dp	afxdp::coordinator::reconcile::bringup::test_seams_parity_tests::bringup_has_no_not_test_twin_of_production_statements_17111
 xpf-userspace-dp	afxdp::coordinator::reconcile::bringup::test_seams_parity_tests::bringup_writes_each_production_statement_once_17111
 xpf-userspace-dp	afxdp::coordinator::reconcile::bringup::test_seams_parity_tests::test_seams_fall_through_when_no_force_flag_set_17111
+xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_manager_keys_consecutive_reconciles_and_link_cycle_preserve_19233
+xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_manager_keys_empty_replace_withdraws_all_manager_neighbors_19233
+xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_manager_keys_ipv4_and_ipv6_withdraw_parity_19233
+xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_manager_keys_permanent_vs_dynamic_and_non_manager_19233
+xpf-userspace-dp	afxdp::coordinator::reconcile::snapshot::manager_keys_reconcile_19233_tests::full_reconcile_populates_manager_keys_so_first_replace_withdraws_neighbor_19233
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::fabric_trust_boundary_counters_round_trip_to_status_11061
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::hugepage_backing_round_trips_live_to_status_to_zero_10729
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::kernel_rx_ring_full_round_trip_to_status_15285

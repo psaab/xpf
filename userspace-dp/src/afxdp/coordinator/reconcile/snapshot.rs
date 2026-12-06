@@ -629,6 +629,16 @@ pub(super) fn apply_snapshot(
     // filter must move rather than be dropped as dead.
     coord.forwarding = new_forwarding;
     coord.set_ipsec_tunnel_rows_from_snapshot(snapshot);
+    // #19233: populate `manager_keys` from the installed static neighbor table
+    // (`coord.forwarding.neighbors`, built by `populate_neighbors`), mirroring
+    // `snapshot_refresh.rs` (#19231). `stop_inner(false)` cleared
+    // `manager_keys` during teardown; leaving it empty caused the first
+    // `update_neighbors` replace after any full reconcile to see an empty
+    // `old_manager_keys` and fail to withdraw removed neighbors from
+    // `coord.forwarding.neighbors`.
+    coord
+        .neighbors
+        .replace_manager_keys(coord.forwarding.neighbors.keys().copied().collect());
     coord.neighbors.set_monitored_ifindexes(
         &snapshot.interfaces,
         coord
@@ -1450,6 +1460,657 @@ mod slow_path_mtu_tests {
         assert_eq!(
             coord.last_slow_path_mtu_reconciled, 9000,
             "the dedup field records the reconcile attempt"
+        );
+    }
+}
+
+#[cfg(test)]
+mod manager_keys_reconcile_19233_tests {
+    use super::*;
+    use crate::afxdp::forwarding::lookup_neighbor_entry;
+    use crate::protocol::snapshot::{
+        ConfigSnapshot, InterfaceAddressSnapshot, InterfaceSnapshot, NeighborSnapshot, ZoneSnapshot,
+    };
+    use crate::slowpath::SlowPathReinjector;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    const IFINDEX: i32 = 42;
+    const MAC_A: [u8; 6] = [0x02, 0x00, 0x00, 0x19, 0x23, 0x0a];
+    const MAC_B: [u8; 6] = [0x02, 0x00, 0x00, 0x19, 0x23, 0x0b];
+    const MAC_C: [u8; 6] = [0x02, 0x00, 0x00, 0x19, 0x23, 0x0c];
+    const MAC_D: [u8; 6] = [0x02, 0x00, 0x00, 0x19, 0x23, 0x0d];
+    const MAC_P: [u8; 6] = [0x02, 0x00, 0x00, 0x19, 0x23, 0x0e];
+    const MAC_P2: [u8; 6] = [0x02, 0x00, 0x00, 0x19, 0x23, 0x0f];
+    const MAC_SPOOF: [u8; 6] = [0x02, 0xde, 0xad, 0xbe, 0xef, 0x01];
+
+    fn mac_str(mac: [u8; 6]) -> String {
+        format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        )
+    }
+
+    fn make_neighbor_snapshot(
+        ifindex: i32,
+        ip: IpAddr,
+        mac: [u8; 6],
+        state: &str,
+    ) -> NeighborSnapshot {
+        NeighborSnapshot {
+            interface: "ge-0-0-0".to_string(),
+            ifindex,
+            family: match ip {
+                IpAddr::V4(_) => "inet".to_string(),
+                IpAddr::V6(_) => "inet6".to_string(),
+            },
+            ip: ip.to_string(),
+            mac: mac_str(mac),
+            state: state.to_string(),
+            router: false,
+            link_local: false,
+        }
+    }
+
+    fn make_snapshot(generation: u64, neighbors: Vec<NeighborSnapshot>) -> ConfigSnapshot {
+        ConfigSnapshot {
+            generation,
+            fib_generation: generation as u32,
+            zones: vec![ZoneSnapshot {
+                name: "trust".to_string(),
+                id: 1,
+                ..Default::default()
+            }],
+            interfaces: vec![InterfaceSnapshot {
+                name: "ge-0-0-0".to_string(),
+                zone: "trust".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: IFINDEX,
+                parent_ifindex: IFINDEX,
+                vlan_id: 0,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:42".to_string(),
+                addresses: vec![
+                    InterfaceAddressSnapshot {
+                        family: "inet".to_string(),
+                        address: "192.0.2.1/24".to_string(),
+                        scope: 0,
+                        primary: true,
+                    },
+                    InterfaceAddressSnapshot {
+                        family: "inet6".to_string(),
+                        address: "2001:db8:192::1/64".to_string(),
+                        scope: 0,
+                        primary: true,
+                    },
+                ],
+                ..Default::default()
+            }],
+            neighbors,
+            ..Default::default()
+        }
+    }
+
+    fn run_full_reconcile_apply(coord: &mut Coordinator, snapshot: &ConfigSnapshot) {
+        let mut policy_state = coord
+            .prepare_snapshot_policy_state(snapshot)
+            .expect("prepare policy state");
+        let forwarding = build_reconcile_forwarding(coord, snapshot, &mut policy_state)
+            .expect("build reconcile forwarding");
+        policy_state.commit();
+        let snapshot_was_installed = coord.validation.snapshot_installed;
+        coord.stop_inner(false);
+        let fds = ReconcileSnapshotFds {
+            map_fd: OwnedFd { fd: -1 },
+            heartbeat_map_fd: OwnedFd { fd: -1 },
+            session_map_fd: OwnedFd { fd: -1 },
+            conntrack_v4_fd: None,
+            conntrack_v6_fd: None,
+            forwarding,
+        };
+        let out = apply_snapshot(
+            coord,
+            snapshot,
+            Some(Arc::new(SlowPathReinjector::new_without_worker(1500))),
+            &[],
+            snapshot_was_installed,
+            fds,
+            |_name, _mtu| Ok(()),
+        );
+        assert!(out.is_some(), "apply_snapshot must succeed");
+    }
+
+    fn current_manager_keys(coord: &Coordinator) -> FastSet<(i32, IpAddr)> {
+        crate::sync_util::lock_tolerant(&coord.neighbors.manager_keys).clone()
+    }
+
+    /// #19233 core regression: full reconcile (`stop_inner(false)` +
+    /// `apply_snapshot`) with neighbors `{A, B}` followed by the first
+    /// `apply_manager_neighbors_with_permanent(true, 1, &[A], &[])` must
+    /// withdraw `B` from `forwarding.neighbors`, the published runtime view,
+    /// and `lookup_neighbor_entry`, while keeping `A` (and non-manager dynamic
+    /// neighbor `D`) live — matching the paired same-plan `snapshot_refresh`
+    /// control.
+    #[test]
+    fn full_reconcile_populates_manager_keys_so_first_replace_withdraws_neighbor_19233() {
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+        let ip_d = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30));
+        let ip_failed = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 40));
+        let key_a = (IFINDEX, ip_a);
+        let key_b = (IFINDEX, ip_b);
+        let key_d = (IFINDEX, ip_d);
+        let key_failed = (IFINDEX, ip_failed);
+
+        let snapshot = make_snapshot(
+            1,
+            vec![
+                make_neighbor_snapshot(IFINDEX, ip_a, MAC_A, "reachable"),
+                make_neighbor_snapshot(IFINDEX, ip_b, MAC_B, "stale"),
+                make_neighbor_snapshot(IFINDEX, ip_failed, MAC_C, "failed"),
+            ],
+        );
+
+        let mut full_coord = Coordinator::new();
+        run_full_reconcile_apply(&mut full_coord, &snapshot);
+
+        let mut refresh_coord = Coordinator::new();
+        refresh_coord
+            .refresh_runtime_snapshot(&snapshot)
+            .expect("same-plan refresh control must succeed");
+
+        for (label, coord) in [
+            ("full_reconcile", &mut full_coord),
+            ("same_plan_refresh", &mut refresh_coord),
+        ] {
+            let keys = current_manager_keys(coord);
+            assert!(
+                keys.contains(&key_a) && keys.contains(&key_b),
+                "{label}: manager_keys must contain installed snapshot neighbors A and B"
+            );
+            assert!(
+                !keys.contains(&key_failed),
+                "{label}: unusable failed neighbor must not enter manager_keys"
+            );
+
+            // Non-manager dynamic neighbor learned outside snapshot.neighbors.
+            coord
+                .neighbors
+                .dynamic
+                .insert_if_changed(key_d, NeighborEntry { mac: MAC_D });
+
+            let epoch_b_before = coord.neighbors.dynamic.mac_change_epoch_for(&key_b);
+            let neigh_gen_before = coord.validation.neighbor_generation;
+
+            let applied = coord.apply_manager_neighbors_with_permanent(
+                true,
+                1,
+                &[(IFINDEX, ip_a, NeighborEntry { mac: MAC_A })],
+                &[],
+            );
+            assert!(applied, "{label}: first replace generation 1 must apply");
+
+            assert!(
+                !coord.forwarding.neighbors.contains_key(&key_b),
+                "{label}: withdrawn neighbor B must be absent from forwarding.neighbors"
+            );
+            assert_eq!(
+                lookup_neighbor_entry(
+                    &coord.forwarding,
+                    Some(&coord.neighbors.dynamic),
+                    IFINDEX,
+                    ip_b,
+                ),
+                None,
+                "{label}: lookup_neighbor_entry(B) must return None on coord.forwarding"
+            );
+            let published = coord.ha.runtime.load_full();
+            assert!(
+                !published.forwarding().neighbors.contains_key(&key_b),
+                "{label}: withdrawn neighbor B must be absent from published forwarding"
+            );
+            assert_eq!(
+                lookup_neighbor_entry(
+                    published.forwarding().as_ref(),
+                    Some(&coord.neighbors.dynamic),
+                    IFINDEX,
+                    ip_b,
+                ),
+                None,
+                "{label}: lookup_neighbor_entry(B) must return None on published forwarding"
+            );
+
+            assert_eq!(
+                coord.forwarding.neighbors.get(&key_a).map(|e| e.mac),
+                Some(MAC_A),
+                "{label}: retained neighbor A must stay in forwarding.neighbors"
+            );
+            assert_eq!(
+                lookup_neighbor_entry(
+                    published.forwarding().as_ref(),
+                    Some(&coord.neighbors.dynamic),
+                    IFINDEX,
+                    ip_a,
+                )
+                .map(|e| e.mac),
+                Some(MAC_A),
+                "{label}: retained neighbor A must remain resolvable"
+            );
+            assert_eq!(
+                lookup_neighbor_entry(
+                    published.forwarding().as_ref(),
+                    Some(&coord.neighbors.dynamic),
+                    IFINDEX,
+                    ip_d,
+                )
+                .map(|e| e.mac),
+                Some(MAC_D),
+                "{label}: non-manager dynamic neighbor D must not be clobbered by replace"
+            );
+            assert_eq!(
+                current_manager_keys(coord),
+                FastSet::from_iter([key_a]),
+                "{label}: manager_keys must track only the post-replace set"
+            );
+            assert!(
+                coord.validation.neighbor_generation > neigh_gen_before,
+                "{label}: withdrawing B must advance validation.neighbor_generation"
+            );
+            assert_ne!(
+                coord.neighbors.dynamic.mac_change_epoch_for(&key_b),
+                epoch_b_before,
+                "{label}: withdrawing B must bump B's shard epoch"
+            );
+        }
+    }
+
+    /// #19233 edge case: IPv4 + IPv6 snapshot neighbors both populate
+    /// `manager_keys` (while connected IPv4 directed broadcasts are excluded
+    /// per #11033) and the first replace withdraws omitted IPv4 and IPv6
+    /// neighbors symmetrically.
+    #[test]
+    fn full_reconcile_manager_keys_ipv4_and_ipv6_withdraw_parity_19233() {
+        let v4_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let v4_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 22));
+        let v4_bcast = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 255));
+        let v6_a = IpAddr::V6("2001:db8:192::11".parse::<Ipv6Addr>().unwrap());
+        let v6_b = IpAddr::V6("2001:db8:192::22".parse::<Ipv6Addr>().unwrap());
+
+        let snapshot = make_snapshot(
+            1,
+            vec![
+                make_neighbor_snapshot(IFINDEX, v4_a, MAC_A, "reachable"),
+                make_neighbor_snapshot(IFINDEX, v4_b, MAC_B, "reachable"),
+                make_neighbor_snapshot(IFINDEX, v4_bcast, MAC_C, "reachable"),
+                make_neighbor_snapshot(IFINDEX, v6_a, MAC_C, "reachable"),
+                make_neighbor_snapshot(IFINDEX, v6_b, MAC_D, "stale"),
+            ],
+        );
+
+        let mut coord = Coordinator::new();
+        run_full_reconcile_apply(&mut coord, &snapshot);
+
+        let keys = current_manager_keys(&coord);
+        assert_eq!(
+            keys,
+            FastSet::from_iter([
+                (IFINDEX, v4_a),
+                (IFINDEX, v4_b),
+                (IFINDEX, v6_a),
+                (IFINDEX, v6_b),
+            ]),
+            "manager_keys must match installed IPv4+IPv6 static rows and exclude directed broadcast"
+        );
+        assert!(
+            !coord
+                .forwarding
+                .neighbors
+                .contains_key(&(IFINDEX, v4_bcast))
+        );
+
+        assert!(coord.apply_manager_neighbors_with_permanent(
+            true,
+            1,
+            &[
+                (IFINDEX, v4_a, NeighborEntry { mac: MAC_A }),
+                (IFINDEX, v6_a, NeighborEntry { mac: MAC_C }),
+            ],
+            &[],
+        ));
+
+        let published = coord.ha.runtime.load_full();
+        for withdrawn in [v4_b, v6_b] {
+            assert!(
+                !coord
+                    .forwarding
+                    .neighbors
+                    .contains_key(&(IFINDEX, withdrawn)),
+                "withdrawn {withdrawn} must be absent from forwarding.neighbors"
+            );
+            assert_eq!(
+                lookup_neighbor_entry(
+                    published.forwarding().as_ref(),
+                    Some(&coord.neighbors.dynamic),
+                    IFINDEX,
+                    withdrawn,
+                ),
+                None,
+                "withdrawn {withdrawn} must resolve to None"
+            );
+        }
+        assert_eq!(
+            lookup_neighbor_entry(
+                published.forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                v4_a,
+            )
+            .map(|e| e.mac),
+            Some(MAC_A)
+        );
+        assert_eq!(
+            lookup_neighbor_entry(
+                published.forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                v6_a,
+            )
+            .map(|e| e.mac),
+            Some(MAC_C)
+        );
+    }
+
+    /// #19233 edge case: permanent snapshot neighbors vs normal manager
+    /// neighbors vs non-manager dynamic entries after full reconcile.
+    #[test]
+    fn full_reconcile_manager_keys_permanent_vs_dynamic_and_non_manager_19233() {
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12));
+        let ip_p = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 23));
+        let ip_d = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 34));
+        let key_a = (IFINDEX, ip_a);
+        let key_p = (IFINDEX, ip_p);
+        let key_d = (IFINDEX, ip_d);
+
+        let snapshot = make_snapshot(
+            1,
+            vec![
+                make_neighbor_snapshot(IFINDEX, ip_a, MAC_A, "reachable"),
+                make_neighbor_snapshot(IFINDEX, ip_p, MAC_P, "permanent"),
+            ],
+        );
+
+        let mut coord = Coordinator::new();
+        run_full_reconcile_apply(&mut coord, &snapshot);
+        assert_eq!(
+            current_manager_keys(&coord),
+            FastSet::from_iter([key_a, key_p])
+        );
+
+        // Non-manager dynamic neighbor (not in snapshot.neighbors).
+        coord
+            .neighbors
+            .dynamic
+            .insert_if_changed(key_d, NeighborEntry { mac: MAC_D });
+
+        // Replace 1: permanent key P updates its MAC (bypasses #13951 fence);
+        // unconfirmed spoof MAC change on A is fenced back to MAC_A; non-manager
+        // D is untouched.
+        assert!(coord.apply_manager_neighbors_with_permanent(
+            true,
+            1,
+            &[
+                (IFINDEX, ip_a, NeighborEntry { mac: MAC_SPOOF }),
+                (IFINDEX, ip_p, NeighborEntry { mac: MAC_P2 }),
+            ],
+            &[key_p],
+        ));
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key_p).map(|e| e.mac),
+            Some(MAC_P2),
+            "permanent neighbor MAC update must apply"
+        );
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key_a).map(|e| e.mac),
+            Some(MAC_A),
+            "unconfirmed non-permanent MAC change must remain fenced"
+        );
+        assert_eq!(
+            coord.neighbors.dynamic.get(&key_d).map(|e| e.mac),
+            Some(MAC_D),
+            "non-manager dynamic entry must survive replace"
+        );
+
+        // Replace 2: operator deletes static/permanent entry P from kernel so
+        // replace omits P. Because P is tracked in manager_keys, P is withdrawn
+        // cleanly while A and non-manager D stay live.
+        assert!(coord.apply_manager_neighbors_with_permanent(
+            true,
+            2,
+            &[(IFINDEX, ip_a, NeighborEntry { mac: MAC_A })],
+            &[],
+        ));
+        assert!(!coord.forwarding.neighbors.contains_key(&key_p));
+        assert_eq!(
+            lookup_neighbor_entry(
+                coord.ha.runtime.load_full().forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_p,
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_neighbor_entry(
+                coord.ha.runtime.load_full().forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_a,
+            )
+            .map(|e| e.mac),
+            Some(MAC_A)
+        );
+        assert_eq!(
+            lookup_neighbor_entry(
+                coord.ha.runtime.load_full().forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_d,
+            )
+            .map(|e| e.mac),
+            Some(MAC_D)
+        );
+    }
+
+    /// #19233 edge case: empty `update_neighbors` replace immediately after
+    /// full reconcile withdraws all manager neighbors (IPv4 + IPv6), advances
+    /// `validation.neighbor_generation`, and preserves non-manager dynamic rows.
+    #[test]
+    fn full_reconcile_manager_keys_empty_replace_withdraws_all_manager_neighbors_19233() {
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13));
+        let ip_b = IpAddr::V6("2001:db8:192::13".parse::<Ipv6Addr>().unwrap());
+        let ip_d = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 35));
+
+        let snapshot = make_snapshot(
+            1,
+            vec![
+                make_neighbor_snapshot(IFINDEX, ip_a, MAC_A, "reachable"),
+                make_neighbor_snapshot(IFINDEX, ip_b, MAC_B, "reachable"),
+            ],
+        );
+
+        let mut coord = Coordinator::new();
+        run_full_reconcile_apply(&mut coord, &snapshot);
+        coord
+            .neighbors
+            .dynamic
+            .insert_if_changed((IFINDEX, ip_d), NeighborEntry { mac: MAC_D });
+
+        let gen_before = coord.validation.neighbor_generation;
+        assert!(coord.apply_manager_neighbors_with_permanent(true, 1, &[], &[]));
+
+        assert!(coord.forwarding.neighbors.is_empty());
+        assert!(current_manager_keys(&coord).is_empty());
+        assert_eq!(coord.validation.neighbor_generation, gen_before + 1);
+        let published = coord.ha.runtime.load_full();
+        assert!(published.forwarding().neighbors.is_empty());
+        assert_eq!(
+            lookup_neighbor_entry(
+                published.forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_a,
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_neighbor_entry(
+                published.forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_b,
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_neighbor_entry(
+                published.forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_d,
+            )
+            .map(|e| e.mac),
+            Some(MAC_D),
+            "non-manager dynamic neighbor must survive empty manager replace"
+        );
+    }
+
+    /// #19233 edge case: consecutive full reconciles (with and without
+    /// intervening `stop_inner`) and `stop_for_link_cycle` preserve exact
+    /// `manager_keys` parity with `forwarding.neighbors`.
+    #[test]
+    fn full_reconcile_manager_keys_consecutive_reconciles_and_link_cycle_preserve_19233() {
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 14));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 24));
+        let ip_c = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 34));
+        let key_a = (IFINDEX, ip_a);
+        let key_b = (IFINDEX, ip_b);
+        let key_c = (IFINDEX, ip_c);
+
+        let snap1 = make_snapshot(
+            1,
+            vec![
+                make_neighbor_snapshot(IFINDEX, ip_a, MAC_A, "reachable"),
+                make_neighbor_snapshot(IFINDEX, ip_b, MAC_B, "reachable"),
+            ],
+        );
+        let snap2 = make_snapshot(
+            2,
+            vec![
+                make_neighbor_snapshot(IFINDEX, ip_b, MAC_B, "reachable"),
+                make_neighbor_snapshot(IFINDEX, ip_c, MAC_C, "reachable"),
+            ],
+        );
+        let snap3 = make_snapshot(
+            3,
+            vec![make_neighbor_snapshot(IFINDEX, ip_a, MAC_A, "reachable")],
+        );
+
+        let mut coord = Coordinator::new();
+        run_full_reconcile_apply(&mut coord, &snap1);
+        assert_eq!(
+            current_manager_keys(&coord),
+            FastSet::from_iter([key_a, key_b])
+        );
+
+        // Link-cycle stop preserves forwarding.neighbors AND manager_keys so a
+        // replace arriving before rebind still withdraws B cleanly.
+        coord.stop_for_link_cycle();
+        assert_eq!(
+            current_manager_keys(&coord),
+            FastSet::from_iter([key_a, key_b])
+        );
+        assert!(coord.apply_manager_neighbors_with_permanent(
+            true,
+            1,
+            &[(IFINDEX, ip_a, NeighborEntry { mac: MAC_A })],
+            &[],
+        ));
+        assert!(!coord.forwarding.neighbors.contains_key(&key_b));
+        assert_eq!(
+            lookup_neighbor_entry(
+                coord.ha.runtime.load_full().forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_b,
+            ),
+            None
+        );
+
+        // Consecutive full reconcile #2 installs {B, C} and replaces manager_keys.
+        run_full_reconcile_apply(&mut coord, &snap2);
+        assert_eq!(
+            current_manager_keys(&coord),
+            FastSet::from_iter([key_b, key_c])
+        );
+        assert!(coord.apply_manager_neighbors_with_permanent(
+            true,
+            2,
+            &[(IFINDEX, ip_c, NeighborEntry { mac: MAC_C })],
+            &[],
+        ));
+        assert!(!coord.forwarding.neighbors.contains_key(&key_b));
+        assert_eq!(
+            lookup_neighbor_entry(
+                coord.ha.runtime.load_full().forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_b,
+            ),
+            None
+        );
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key_c).map(|e| e.mac),
+            Some(MAC_C)
+        );
+
+        // Consecutive direct apply_snapshot without stop_inner replaces
+        // manager_keys (no stale C retained) and empty replace withdraws A.
+        let mut policy_state = coord
+            .prepare_snapshot_policy_state(&snap3)
+            .expect("prepare policy state");
+        let forwarding = build_reconcile_forwarding(&mut coord, &snap3, &mut policy_state)
+            .expect("build snap3 forwarding");
+        policy_state.commit();
+        let fds = ReconcileSnapshotFds {
+            map_fd: OwnedFd { fd: -1 },
+            heartbeat_map_fd: OwnedFd { fd: -1 },
+            session_map_fd: OwnedFd { fd: -1 },
+            conntrack_v4_fd: None,
+            conntrack_v6_fd: None,
+            forwarding,
+        };
+        assert!(
+            apply_snapshot(
+                &mut coord,
+                &snap3,
+                Some(Arc::new(SlowPathReinjector::new_without_worker(1500))),
+                &[],
+                true,
+                fds,
+                |_name, _mtu| Ok(()),
+            )
+            .is_some()
+        );
+        assert_eq!(current_manager_keys(&coord), FastSet::from_iter([key_a]));
+        assert!(coord.apply_manager_neighbors_with_permanent(true, 3, &[], &[]));
+        assert!(coord.forwarding.neighbors.is_empty());
+        assert_eq!(
+            lookup_neighbor_entry(
+                coord.ha.runtime.load_full().forwarding().as_ref(),
+                Some(&coord.neighbors.dynamic),
+                IFINDEX,
+                ip_a,
+            ),
+            None
         );
     }
 }

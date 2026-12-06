@@ -887,13 +887,17 @@ impl Coordinator {
         // shared stores; this is the teardown-only path) and keep the
         // ORIGINAL installed while stop_inner joins workers and retires
         // their NAT holders against its allocators. stop_inner defaults
-        // self.forwarding at the end; reinstall the clone (same allocator
-        // Arcs, now with departed holders retired) afterwards.
+        // self.forwarding and clears manager_keys at the end; reinstall the
+        // clone (same allocator Arcs, now with departed holders retired) and
+        // its matching manager_keys afterwards (#19233).
         let preserved_forwarding = self.forwarding.clone();
         let preserved_validation = self.validation;
+        let preserved_manager_keys =
+            crate::sync_util::lock_tolerant(&self.neighbors.manager_keys).clone();
         self.stop_inner(false);
         self.forwarding = preserved_forwarding;
         self.validation = preserved_validation;
+        self.neighbors.replace_manager_keys(preserved_manager_keys);
         self.publish_runtime_view();
     }
 

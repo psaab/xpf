@@ -174,6 +174,16 @@ impl NeighborManager {
             resolver_join: None,
         }
     }
+    /// Replace the tracked manager-owned neighbor keyset atomically under the
+    /// `manager_keys` mutex, dropping the previous set outside the lock.
+    pub(super) fn replace_manager_keys(&self, next_manager_keys: FastSet<(i32, IpAddr)>) {
+        let old = {
+            let mut manager_keys = crate::sync_util::lock_tolerant(&self.manager_keys);
+            std::mem::replace(&mut *manager_keys, next_manager_keys)
+        };
+        drop(old);
+    }
+
     pub(super) fn set_monitored_ifindexes(
         &self,
         interfaces: &[InterfaceSnapshot],
