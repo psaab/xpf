@@ -931,11 +931,16 @@ xpf-userspace-dp	afxdp::frame::wg::tests::wg_mtu_guard_drops_oversize_inner
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_ceiling_clamps_offer_and_preserves_floor_shrink_17747
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_floor_and_aging_16711
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_forged_ptb_ignored_16711
+xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_forged_v4_frag_needed_ignored_and_encap_survives_19234
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_ptb_clamps_to_local_egress_budget_17747
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_ptb_clamps_to_static_route_mtu_17747
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_ptb_learns_and_caps_encap_16711
+xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_v4_floor_rejects_subfloor_and_keeps_576_inner_19234
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_v4_ptb_clamps_to_local_egress_budget_17747
+xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_v6_ptb_rejects_bad_checksum_small_quote_wrong_vrf_wrong_src_19234
+xpf-userspace-dp	afxdp::frame::wg::tests::wg_pmtu_v6_snat_ecmp_secondary_src_and_noroute_19234
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_ptb_learning_through_rx_poll_affects_forwarded_mtu_17775
+xpf-userspace-dp	afxdp::frame::wg::tests::wg_ptb_poll_gate_blocks_decap_and_host_inbound_denied_19234
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_resolver_stores_zero_tx_ifindex_so_no_tx_fallback_is_possible
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_transit_egress_dispatch_follows_peer_route_over_tx_ifindex_6345
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_transit_egress_dispatch_follows_post_nat_peer_6308

@@ -15,11 +15,16 @@
 //!     is the stable identity `WgEngine::peer_for_dest` returns);
 //!   - an outer PMTU (the largest outer L3 datagram the underlay now
 //!     admits), capped at the local egress/route MTU when known and
-//!     floored at the family's protocol minimum — 1280 for an IPv6
-//!     outer (RFC 8201), 68 for an IPv4 outer (RFC 791) — so a large
-//!     advertised MTU cannot record an impossible budget. Only a
-//!     strictly smaller, capped-and-floored offer replaces the stored
-//!     one; the floor still wins if the local MTU is lower;
+//!     bounded by a usable family floor — 1280 for an IPv6 outer
+//!     (RFC 8201 §4, 1200B inner budget), and `WG_OVERHEAD_V4 + 576`
+//!     (636B, RFC 791 576B inner reassembly floor + 60B WG IPv4 encap
+//!     overhead; #19234) for an IPv4 outer — so a large advertised MTU
+//!     cannot record an impossible budget and a sub-floor IPv4 offer
+//!     (e.g. 1..68) is rejected outright rather than clamped to an
+//!     unusable 68B outer MTU (8B inner budget). Zero offers are
+//!     rejected for both families. Only a strictly smaller,
+//!     capped-and-floored offer replaces the stored one; for accepted
+//!     offers, the floor still wins if the local MTU is lower;
 //!   - aged: an entry is honoured for `WG_PMTU_AGE_NS` (10 min,
 //!     RFC 8201 §4's suggested probe cadence) after its last accepted
 //!     PTB, then expires so a path that widens again (failover onto a
@@ -46,18 +51,28 @@
 /// egress/route MTU and the next oversize outer draws a fresh PTB.
 pub(crate) const WG_PMTU_AGE_NS: u64 = 600_000_000_000;
 
+/// Minimum usable outer PMTU for IPv6 WireGuard transport (RFC 8201 §4
+/// IPv6 link minimum; leaves `1280 - 80 = 1200` bytes of inner budget).
+pub(crate) const WG_PMTU_FLOOR_V6: usize = 1280;
+
+/// #19234: minimum usable outer PMTU for IPv4 WireGuard transport.
+/// Guarantees at least the RFC 791 576-byte IPv4 minimum reassembly
+/// datagram remains encapsulable (`WG_OVERHEAD_V4 (60) + 576 = 636`).
+/// The former 68-byte floor left `68 - 60 = 8` bytes of inner budget,
+/// blackholing every IPv4 inner packet (>= 20B) for 10 minutes.
+pub(crate) const WG_PMTU_FLOOR_V4: usize = super::WG_OVERHEAD_V4 + 576;
+
 /// Floor for a learned outer PMTU by outer family: an IPv6 outer is
 /// never sized below the 1280 link minimum (RFC 8201 §4 forbids
-/// reducing below it); an IPv4 outer floors at the 68-byte RFC 791
-/// minimum reassembly buffer. A PTB advertising less is clamped up to
-/// the floor, never honoured literally — a sub-floor advertisement
-/// would otherwise pin the tunnel at an unusable MTU.
+/// reducing below it); an IPv4 outer requires at least
+/// `WG_OVERHEAD_V4 + 576` (636) so >= 576B IPv4 inner datagrams remain
+/// encapsulable (#19234).
 #[inline]
 pub(crate) fn wg_pmtu_floor(outer_v6: bool) -> usize {
     if outer_v6 {
-        1280
+        WG_PMTU_FLOOR_V6
     } else {
-        68
+        WG_PMTU_FLOOR_V4
     }
 }
 
@@ -80,11 +95,15 @@ pub(crate) fn effective_pmtu(stored_mtu: u64, learned_ns: u64, now_ns: u64) -> O
 }
 
 /// Decide the stored value after an offered PTB. Returns the value to
-/// store, or `None` to leave the store untouched. The advertisement is
-/// first capped to the local egress/route MTU (when known), then floored
-/// for the outer family. Only a strictly smaller value replaces a fresh
-/// stored value; an equal or larger offer still refreshes the aging stamp
-/// at the call site.
+/// store, or `None` to leave the store untouched.
+///
+/// Zero offers are always rejected. For IPv4 (`!outer_v6`), any offer
+/// below [`WG_PMTU_FLOOR_V4`] (636) is rejected outright rather than
+/// clamped (#19234). Otherwise the advertisement is capped to the local
+/// egress/route MTU (when known) and floored for the outer family
+/// (RFC 8201 §4 clamps sub-1280 IPv6 PTBs to 1280). Only a strictly
+/// smaller value replaces a fresh stored value; an equal or larger
+/// accepted offer still refreshes the aging stamp at the call site.
 #[inline]
 pub(crate) fn pmtu_after_offer(
     current: Option<usize>,
@@ -92,12 +111,16 @@ pub(crate) fn pmtu_after_offer(
     outer_v6: bool,
     local_mtu: usize,
 ) -> Option<usize> {
+    let floor = wg_pmtu_floor(outer_v6);
+    if offered_mtu == 0 || (!outer_v6 && offered_mtu < floor) {
+        return None;
+    }
     let offered = (if local_mtu == 0 {
         offered_mtu
     } else {
         offered_mtu.min(local_mtu)
     })
-    .max(wg_pmtu_floor(outer_v6));
+    .max(floor);
     match current {
         Some(cur) if offered >= cur => None,
         _ => Some(offered),

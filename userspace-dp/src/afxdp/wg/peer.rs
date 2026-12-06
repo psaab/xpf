@@ -648,10 +648,13 @@ impl Peer {
         }
     }
 
-    /// #17747: cap a validated PTB's advertised outer MTU to the
+    /// #17747 / #19234: cap a validated PTB's advertised outer MTU to the
     /// local egress/route budget before applying the family's mandatory floor.
-    /// Only a strictly smaller fresh value lowers the store; every accepted
-    /// offer refreshes the aging stamp. Returns true when the value changes.
+    /// Zero offers and sub-floor IPv4 offers (< `WG_PMTU_FLOOR_V4`) are
+    /// rejected before acquiring the sequence lock so they neither store an
+    /// unusable MTU nor refresh `pmtu_learned_ns`. Only a strictly smaller
+    /// fresh value lowers the store; every accepted equal-or-larger offer
+    /// refreshes the aging stamp. Returns true when the value changes.
     #[inline]
     pub(crate) fn offer_pmtu(
         &self,
@@ -660,6 +663,9 @@ impl Peer {
         local_mtu: usize,
         now_ns: u64,
     ) -> bool {
+        if offered_mtu == 0 || (!outer_v6 && offered_mtu < super::pmtu::wg_pmtu_floor(false)) {
+            return false;
+        }
         let seq = self.begin_pmtu_update();
         let changed = loop {
             let stored_mtu = self.pmtu_mtu.load(Ordering::Relaxed);

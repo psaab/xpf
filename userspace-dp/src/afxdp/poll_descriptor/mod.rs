@@ -10082,26 +10082,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             EmbeddedIcmpReversal::NotHandled => {}
                         }
                     }
-                    // #16711: an underlay PTB quoting OUR WG outer is
-                    // addressed to a local outer source, so it is not
-                    // the #5690 arm's business (no NAT session quotes a
-                    // WG outer). Learn the per-peer outer PMTU from a
-                    // validated quote, then fall through: the PTB
-                    // itself is host-bound and the normal flowless
-                    // LocalDelivery handling below delivers it to the
-                    // kernel exactly as before (no gate weakened).
-                    if is_embedded_icmp_error
-                        && !worker_ctx.forwarding.wg_engines.is_empty()
-                        && crate::afxdp::frame::frame_l3_offset(packet_frame).is_some_and(|l3| {
-                            crate::afxdp::frame::consume_wg_outer_ptb(
-                                worker_ctx.forwarding,
-                                packet_frame,
-                                l3,
-                            ) == crate::afxdp::frame::WgPtbOutcome::Learned
-                        })
-                    {
-                        telemetry.counters.touched = true;
-                    }
+                    // #19234: WG outer PMTU learning moved into the flowless
+                    // LocalDelivery Deliver arm below so decapped/injected
+                    // frames and host-inbound/lo0/junos-host-denied arrivals
+                    // can never poison peer PMTU before policy admission.
                     // #3291: flowless transit enforcement. A non-first fragment
                     // / no-L4 transit packet (#2344 makes it flowless so payload
                     // bytes are never read as L4 ports) STILL carries L3 identity
@@ -10664,6 +10648,34 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // Flowless Deliver is the shared H2 pass result;
                                 // carry its proof to the reinject chokepoint.
                                 host_inbound_gate_proof = true;
+                                // #16711 / #19234: learn per-peer outer WG PMTU
+                                // ONLY after host-bound LocalDelivery + host-inbound
+                                // + lo0 filter + junos-host policy admit the frame,
+                                // and ONLY for non-injected, non-decapped, non-DNAT'd
+                                // outer underlay frames.
+                                if is_embedded_icmp_error
+                                    && !is_injected
+                                    && owned_packet_frame.is_none()
+                                    && (meta.meta_flags
+                                        & crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG)
+                                        == 0
+                                    && flowless_nat.rewrite_dst.is_none()
+                                    && !worker_ctx.forwarding.wg_engines.is_empty()
+                                    && crate::afxdp::frame::frame_l3_offset(packet_frame)
+                                        .is_some_and(|l3| {
+                                            crate::afxdp::frame::consume_wg_outer_ptb(
+                                                worker_ctx.forwarding,
+                                                Some(worker_ctx.dynamic_neighbors),
+                                                packet_frame,
+                                                l3,
+                                                ingress_nat_scope_ifindex
+                                                    .unwrap_or(ingress_logical),
+                                                now_ns,
+                                            ) == crate::afxdp::frame::WgPtbOutcome::Learned
+                                        })
+                                {
+                                    telemetry.counters.touched = true;
+                                }
                             }
                             FlowlessLocalVerdict::HostInboundDeny => {
                                 dbg_count!(telemetry.dbg.local += 1);

@@ -2167,17 +2167,33 @@ fn pmtu_v6_state_with_route_mtu(
 }
 
 /// Build an ICMPv6 Packet-Too-Big frame (eth + v6 + icmpv6) quoting a
-/// WG outer from `outer_src` to `peer_ep` with UDP ports src/dst.
-fn ptb_v6_frame(outer_src: &str, peer_ep: std::net::SocketAddr, mtu: u32, src_port: u16, dst_port: u16) -> Vec<u8> {
+/// WG outer from `outer_src` to `peer_ep` with UDP ports src/dst, a
+/// quoted IPv6 length strictly larger than `mtu` (RFC 4443 §3.2), and
+/// a valid ICMPv6 checksum.
+fn ptb_v6_frame(
+    outer_src: &str,
+    peer_ep: std::net::SocketAddr,
+    mtu: u32,
+    src_port: u16,
+    dst_port: u16,
+) -> Vec<u8> {
     let src: std::net::Ipv6Addr = outer_src.parse().unwrap();
-    let dst = match peer_ep.ip() { IpAddr::V6(v6) => v6, _ => panic!("v6 peer") };
+    let dst = match peer_ep.ip() {
+        IpAddr::V6(v6) => v6,
+        _ => panic!("v6 peer"),
+    };
+    let quoted_payload_len =
+        ((mtu as usize).saturating_add(1).saturating_sub(40).max(40)).min(u16::MAX as usize) as u16;
     let mut quote = Vec::new();
-    quote.extend_from_slice(&[0x60, 0, 0, 0, 0, 40, 17, 64]);
+    quote.extend_from_slice(&[0x60, 0, 0, 0]);
+    quote.extend_from_slice(&quoted_payload_len.to_be_bytes());
+    quote.extend_from_slice(&[PROTO_UDP, 64]);
     quote.extend_from_slice(&src.octets());
     quote.extend_from_slice(&dst.octets());
     quote.extend_from_slice(&src_port.to_be_bytes());
     quote.extend_from_slice(&dst_port.to_be_bytes());
-    quote.extend_from_slice(&[0u8; 36]);
+    quote.extend_from_slice(&quoted_payload_len.to_be_bytes());
+    quote.extend_from_slice(&[0u8; 34]);
     let router: std::net::Ipv6Addr = "2001:559:8585:80::1".parse().unwrap();
     let mut f = Vec::new();
     f.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x50, 0x08]);
@@ -2185,24 +2201,81 @@ fn ptb_v6_frame(outer_src: &str, peer_ep: std::net::SocketAddr, mtu: u32, src_po
     f.extend_from_slice(&[0x86, 0xdd]);
     f.extend_from_slice(&[0x60, 0, 0, 0]);
     f.extend_from_slice(&((8 + quote.len()) as u16).to_be_bytes());
-    f.push(58); f.push(64);
+    f.push(PROTO_ICMPV6);
+    f.push(64);
     f.extend_from_slice(&router.octets());
     f.extend_from_slice(&src.octets());
-    f.push(2); f.push(0); f.extend_from_slice(&[0, 0]);
+    let icmp_start = f.len();
+    f.push(2);
+    f.push(0);
+    f.extend_from_slice(&[0, 0]);
     f.extend_from_slice(&mtu.to_be_bytes());
     f.extend_from_slice(&quote);
+    let csum =
+        crate::afxdp::frame::checksum::checksum16_ipv6(router, src, PROTO_ICMPV6, &f[icmp_start..]);
+    f[icmp_start + 2..icmp_start + 4].copy_from_slice(&csum.to_be_bytes());
     f
 }
 
 fn pmtu_v4_state() -> (ForwardingState, std::net::SocketAddr) {
     let snap = wg_outer_mtu_snapshot();
     let mut state = build_forwarding_state(&snap);
+    install_v4_peer_next_hop_neighbor(&mut state);
     let peer_ep: std::net::SocketAddr = "203.0.113.7:51820".parse().unwrap();
     state.wg_engines.insert(
         1,
         Arc::new(established_initiator_engine(peer_ep, "10.123.0.0/24")),
     );
     (state, peer_ep)
+}
+
+fn ptb_v4_frame_with_quote(
+    outer_src: &str,
+    peer_ep: std::net::SocketAddr,
+    mtu: u16,
+    src_port: u16,
+    dst_port: u16,
+    quoted_df: bool,
+    quoted_total_len: u16,
+) -> Vec<u8> {
+    let src: std::net::Ipv4Addr = outer_src.parse().unwrap();
+    let dst = match peer_ep.ip() {
+        IpAddr::V4(v4) => v4,
+        _ => panic!("v4 peer"),
+    };
+    let flags_frag: [u8; 2] = if quoted_df { [0x40, 0x00] } else { [0, 0] };
+    let mut quote = vec![0x45, 0];
+    quote.extend_from_slice(&quoted_total_len.to_be_bytes());
+    quote.extend_from_slice(&[0, 0, flags_frag[0], flags_frag[1], 64, PROTO_UDP, 0, 0]);
+    quote.extend_from_slice(&src.octets());
+    quote.extend_from_slice(&dst.octets());
+    let qsum = crate::afxdp::frame::checksum::checksum16(&quote[..20]);
+    quote[10..12].copy_from_slice(&qsum.to_be_bytes());
+    quote.extend_from_slice(&src_port.to_be_bytes());
+    quote.extend_from_slice(&dst_port.to_be_bytes());
+    quote.extend_from_slice(&(quoted_total_len.saturating_sub(20)).to_be_bytes());
+    quote.extend_from_slice(&[0u8; 2]);
+
+    let router: std::net::Ipv4Addr = "172.16.80.1".parse().unwrap();
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x50, 0x08]);
+    frame.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    frame.extend_from_slice(&[0x08, 0x00]);
+    let ip_start = frame.len();
+    frame.extend_from_slice(&[0x45, 0]);
+    frame.extend_from_slice(&((20 + 8 + quote.len()) as u16).to_be_bytes());
+    frame.extend_from_slice(&[0, 0, 0, 0, 64, PROTO_ICMP, 0, 0]);
+    frame.extend_from_slice(&router.octets());
+    frame.extend_from_slice(&src.octets());
+    let ip_sum = crate::afxdp::frame::checksum::checksum16(&frame[ip_start..ip_start + 20]);
+    frame[ip_start + 10..ip_start + 12].copy_from_slice(&ip_sum.to_be_bytes());
+    let icmp_start = frame.len();
+    frame.extend_from_slice(&[3, 4, 0, 0, 0, 0]);
+    frame.extend_from_slice(&mtu.to_be_bytes());
+    frame.extend_from_slice(&quote);
+    let icmp_sum = crate::afxdp::frame::checksum::checksum16(&frame[icmp_start..]);
+    frame[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_sum.to_be_bytes());
+    frame
 }
 
 fn ptb_v4_frame(
@@ -2212,33 +2285,44 @@ fn ptb_v4_frame(
     src_port: u16,
     dst_port: u16,
 ) -> Vec<u8> {
-    let src: std::net::Ipv4Addr = outer_src.parse().unwrap();
-    let dst = match peer_ep.ip() {
-        IpAddr::V4(v4) => v4,
-        _ => panic!("v4 peer"),
-    };
-    let mut quote = vec![0x45, 0];
-    quote.extend_from_slice(&28u16.to_be_bytes());
-    quote.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
-    quote.extend_from_slice(&src.octets());
-    quote.extend_from_slice(&dst.octets());
-    quote.extend_from_slice(&src_port.to_be_bytes());
-    quote.extend_from_slice(&dst_port.to_be_bytes());
-    quote.extend_from_slice(&[0u8; 4]);
+    ptb_v4_frame_with_quote(outer_src, peer_ep, mtu, src_port, dst_port, false, 1500)
+}
 
-    let router: std::net::Ipv4Addr = "172.16.80.1".parse().unwrap();
+/// Inner v4 frame with a UDP payload of `total_inner_len` L3 bytes.
+fn inner_v4_frame_sized(total_inner_len: usize) -> Vec<u8> {
+    let src_ip = std::net::Ipv4Addr::new(10, 0, 61, 50);
+    let dst_ip = std::net::Ipv4Addr::new(10, 123, 0, 9);
+    assert!(total_inner_len >= 28);
+    let total_len = total_inner_len as u16;
+    let udp_len = (total_inner_len - 20) as u16;
+    let data_len = total_inner_len - 28;
     let mut frame = Vec::new();
-    frame.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x50, 0x08]);
     frame.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    frame.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x50, 0x08]);
     frame.extend_from_slice(&[0x08, 0x00]);
-    frame.extend_from_slice(&[0x45, 0]);
-    frame.extend_from_slice(&((20 + 8 + quote.len()) as u16).to_be_bytes());
-    frame.extend_from_slice(&[0, 0, 0, 0, 64, 1, 0, 0]);
-    frame.extend_from_slice(&router.octets());
-    frame.extend_from_slice(&src.octets());
-    frame.extend_from_slice(&[3, 4, 0, 0, 0, 0]);
-    frame.extend_from_slice(&mtu.to_be_bytes());
-    frame.extend_from_slice(&quote);
+    frame.extend_from_slice(&[
+        0x45,
+        0x00,
+        (total_len >> 8) as u8,
+        total_len as u8,
+        0x00,
+        0x01,
+        0x40,
+        0x00,
+        64,
+        PROTO_UDP,
+        0x00,
+        0x00,
+    ]);
+    frame.extend_from_slice(&src_ip.octets());
+    frame.extend_from_slice(&dst_ip.octets());
+    frame.extend_from_slice(&4000u16.to_be_bytes());
+    frame.extend_from_slice(&5000u16.to_be_bytes());
+    frame.extend_from_slice(&udp_len.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(&vec![0xabu8; data_len]);
+    let ip_sum = crate::afxdp::frame::checksum::checksum16(&frame[14..34]);
+    frame[24..26].copy_from_slice(&ip_sum.to_be_bytes());
     frame
 }
 
@@ -2273,22 +2357,48 @@ fn wg_pmtu_ptb_learns_and_caps_encap_16711() {
     let decision = wg_encap_decision();
     // Pre-PTB: a 1320-byte inner fits the 1500 local MTU (outer 1400).
     let inner = inner_v6_frame_sized(1320);
-    assert!(wg_encap_frame(&inner, inner_v6_meta(), &decision, &state, None).map(|(frame, _)| frame).is_some(),
-        "pre-PTB 1320 inner must encap at local 1500");
+    assert!(
+        wg_encap_frame(&inner, inner_v6_meta(), &decision, &state, None)
+            .map(|(frame, _)| frame)
+            .is_some(),
+        "pre-PTB 1320 inner must encap at local 1500"
+    );
     // Valid PTB(1400) quoting the live peer outer (src port = listen 51820).
     let ptb = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &ptb, 14), WgPtbOutcome::Learned);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &ptb, 14, 12, monotonic_nanos()),
+        WgPtbOutcome::Learned
+    );
     // Post-PTB: post_transform inner MTU advertises wg_inner_mtu(v6,1400)=1320.
-    let inner_mtu = crate::afxdp::icmp_ptb::post_transform_inner_mtu(&decision, &state, false, libc::AF_INET6 as u8, 0, Some("fd00:123::9".parse().unwrap()), None);
-    assert_eq!(inner_mtu, crate::afxdp::wg::mss::wg_inner_mtu(libc::AF_INET6, 1400));
+    let inner_mtu = crate::afxdp::icmp_ptb::post_transform_inner_mtu(
+        &decision,
+        &state,
+        false,
+        libc::AF_INET6 as u8,
+        0,
+        Some("fd00:123::9".parse().unwrap()),
+        None,
+    );
+    assert_eq!(
+        inner_mtu,
+        crate::afxdp::wg::mss::wg_inner_mtu(libc::AF_INET6, 1400)
+    );
     assert_eq!(inner_mtu, 1320);
     // Next 1321-byte inner now exceeds the learned budget (encap guard drops).
     // (1320 exactly fits: outer = 1320+80 = 1400.)
-    assert!(wg_encap_frame(&inner, inner_v6_meta(), &decision, &state, None).map(|(frame, _)| frame).is_some(),
-        "1320 inner must still encap after PTB(1400) (outer exactly 1400)");
+    assert!(
+        wg_encap_frame(&inner, inner_v6_meta(), &decision, &state, None)
+            .map(|(frame, _)| frame)
+            .is_some(),
+        "1320 inner must still encap after PTB(1400) (outer exactly 1400)"
+    );
     let big = inner_v6_frame_sized(1321);
-    assert!(wg_encap_frame(&big, inner_v6_meta(), &decision, &state, None).map(|(frame, _)| frame).is_none(),
-        "1321 inner must drop after PTB(1400): outer 1401 > learned 1400");
+    assert!(
+        wg_encap_frame(&big, inner_v6_meta(), &decision, &state, None)
+            .map(|(frame, _)| frame)
+            .is_none(),
+        "1321 inner must drop after PTB(1400): outer 1401 > learned 1400"
+    );
 }
 /// #17775: a host-bound PTB received by RX polling must learn the live
 /// WireGuard peer's PMTU, and the next forwarded inner must use that budget.
@@ -2298,7 +2408,7 @@ fn wg_pmtu_ptb_learns_and_caps_encap_16711() {
 /// the post-transform MTU remains at the physical-link budget.
 #[test]
 fn wg_ptb_learning_through_rx_poll_affects_forwarded_mtu_17775() {
-    use crate::afxdp::tests_support::{txn_ha_state, txn_run_descriptor};
+    use crate::afxdp::tests_support::{txn_ha_state, txn_run_descriptor_at};
 
     let (state, peer_ep, _small) = pmtu_v6_state();
     let decision = wg_encap_decision();
@@ -2320,19 +2430,13 @@ fn wg_ptb_learning_through_rx_poll_affects_forwarded_mtu_17775() {
     );
     assert_eq!(engine.peer_pmtu(&peer_pubkey, monotonic_nanos()), None);
 
-    // Model the actual VLAN-80 RX frame on reth0.80. Metadata offsets and
-    // packet length track the on-wire 802.1Q header.
-    let mut ptb = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
-    ptb.splice(12..12, [0x81, 0x00, 0x00, 0x50]);
+    // Model the actual VLAN-80 RX frame on reth0.80. Metadata offsets, L3
+    // flow addresses (matching the real XDP shim), and packet length track
+    // the on-wire 802.1Q header.
     let router: std::net::Ipv6Addr = "2001:559:8585:80::1".parse().unwrap();
     let local_outer: std::net::Ipv6Addr = "2001:559:8585:80::8".parse().unwrap();
-    let icmpv6_checksum = crate::afxdp::frame::checksum::checksum16_ipv6(
-        router,
-        local_outer,
-        PROTO_ICMPV6,
-        &ptb[58..],
-    );
-    ptb[60..62].copy_from_slice(&icmpv6_checksum.to_be_bytes());
+    let mut ptb = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
+    ptb.splice(12..12, [0x81, 0x00, 0x00, 0x50]);
     let meta = UserspaceDpMeta {
         magic: USERSPACE_META_MAGIC,
         version: USERSPACE_META_VERSION,
@@ -2346,6 +2450,8 @@ fn wg_ptb_learning_through_rx_poll_affects_forwarded_mtu_17775() {
         pkt_len: ptb.len() as u16,
         addr_family: libc::AF_INET6 as u8,
         protocol: PROTO_ICMPV6,
+        flow_src_addr: router.octets(),
+        flow_dst_addr: local_outer.octets(),
         config_generation: 7,
         fib_generation: 9,
         ..UserspaceDpMeta::default()
@@ -2353,13 +2459,14 @@ fn wg_ptb_learning_through_rx_poll_affects_forwarded_mtu_17775() {
     let mut binding = BindingWorker::new_for_mirror_test(0, 0, 12, 0);
     binding.interface = std::sync::Arc::<str>::from("reth0.80");
     let mut sessions = SessionTable::new();
-    let (batch, dbg) = txn_run_descriptor(
+    let (batch, dbg) = txn_run_descriptor_at(
         &mut binding,
         &mut sessions,
         &state,
         &txn_ha_state(),
         &ptb,
         meta,
+        monotonic_nanos(),
     );
     assert_eq!(dbg.rx, 1, "the PTB must traverse the native RX poll path");
     assert_eq!(batch.metadata_packets, 1);
@@ -2400,25 +2507,52 @@ fn wg_ptb_learning_through_rx_poll_affects_forwarded_mtu_17775() {
 #[test]
 fn wg_pmtu_forged_ptb_ignored_16711() {
     let (state, peer_ep, _s) = pmtu_v6_state();
+    let now_ns = monotonic_nanos();
     // Wrong dst port (not the peer endpoint port).
     let bad_port = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1300, 51820, 9999);
-    assert_eq!(consume_wg_outer_ptb(&state, &bad_port, 14), WgPtbOutcome::Ignored);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &bad_port, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
     // Wrong src port (not wg_listen_port).
     let bad_src = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1300, 1234, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &bad_src, 14), WgPtbOutcome::Ignored);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &bad_src, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
     // Quoted dst is not any live peer endpoint.
     let other: std::net::SocketAddr = "[2001:db8:999::7]:51820".parse().unwrap();
     let bad_dst = ptb_v6_frame("2001:559:8585:80::8", other, 1300, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &bad_dst, 14), WgPtbOutcome::Ignored);
-    // A larger PTB must never raise a learned smaller value.
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &bad_dst, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+    // A larger PTB must never raise a learned smaller value or bump pmtu_learned.
     let good = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &good, 14), WgPtbOutcome::Learned);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &good, 14, 12, now_ns),
+        WgPtbOutcome::Learned
+    );
     let bigger = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1500, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &bigger, 14), WgPtbOutcome::Learned);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &bigger, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
     let engine = state.wg_engines.get(&1).unwrap();
     let pk = engine.peer_endpoints()[0].0;
-    assert_eq!(engine.peer_pmtu(&pk, monotonic_nanos()), Some(1400),
-        "larger forged/repeat PTB must not raise the learned 1400");
+    assert_eq!(
+        engine
+            .counters()
+            .pmtu_learned
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "repeat/larger PTB must not inflate pmtu_learned"
+    );
+    assert_eq!(
+        engine.peer_pmtu(&pk, now_ns),
+        Some(1400),
+        "larger forged/repeat PTB must not raise the learned 1400"
+    );
 }
 
 #[test]
@@ -2434,7 +2568,10 @@ fn wg_pmtu_floor_and_aging_16711() {
         None
     );
     let t0 = 1_000_000u64;
-    assert_eq!(crate::afxdp::wg::pmtu::effective_pmtu(1400, t0, t0 + 1000), Some(1400));
+    assert_eq!(
+        crate::afxdp::wg::pmtu::effective_pmtu(1400, t0, t0 + 1000),
+        Some(1400)
+    );
     assert_eq!(
         crate::afxdp::wg::pmtu::effective_pmtu(
             1400,
@@ -2447,7 +2584,7 @@ fn wg_pmtu_floor_and_aging_16711() {
 
 #[test]
 fn wg_pmtu_ceiling_clamps_offer_and_preserves_floor_shrink_17747() {
-    use crate::afxdp::wg::pmtu::pmtu_after_offer as offer;
+    use crate::afxdp::wg::pmtu::{WG_PMTU_FLOOR_V4, pmtu_after_offer as offer};
     assert_eq!(offer(None, 9000, true, 1500), Some(1500));
     assert_eq!(offer(None, 1400, true, 1500), Some(1400));
     // The family floor still wins if the local MTU is smaller than it.
@@ -2457,9 +2594,17 @@ fn wg_pmtu_ceiling_clamps_offer_and_preserves_floor_shrink_17747() {
     assert_eq!(offer(Some(1500), 1400, true, 1500), Some(1400));
     // Unknown local MTU keeps the previous unbounded offer behavior.
     assert_eq!(offer(None, 9000, true, 0), Some(9000));
-    // The IPv4 twin obeys its 68-byte floor and the same local ceiling.
+    // #17747 / #19234: IPv4 honors the local ceiling and usable floor (636 =
+    // WG_OVERHEAD_V4 + 576), while rejecting sub-floor offers instead of
+    // clamping them to an unusable 68B outer MTU.
     assert_eq!(offer(None, 9000, false, 1500), Some(1500));
-    assert_eq!(offer(None, 10, false, 1500), Some(68));
+    assert_eq!(offer(None, 9000, false, 500), Some(WG_PMTU_FLOOR_V4));
+    assert_eq!(
+        offer(None, WG_PMTU_FLOOR_V4, false, 1500),
+        Some(WG_PMTU_FLOOR_V4)
+    );
+    assert_eq!(offer(None, 68, false, 1500), None);
+    assert_eq!(offer(None, 10, false, 1500), None);
 }
 
 #[test]
@@ -2467,26 +2612,39 @@ fn wg_pmtu_ptb_clamps_to_local_egress_budget_17747() {
     let (state, peer_ep, _s) = pmtu_v6_state();
     let engine = state.wg_engines.get(&1).unwrap();
     let pk = engine.peer_endpoints()[0].0;
+    let now_ns = monotonic_nanos();
     // Valid first PTB advertising 9000 on a 1500 local egress: the store
     // must carry the local budget, not the unbound advertised value.
     let ptb = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 9000, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &ptb, 14), WgPtbOutcome::Learned);
-    assert_eq!(engine.peer_pmtu(&pk, monotonic_nanos()), Some(1500),
-        "oversized validated PTB must be clamped to the 1500 local egress budget");
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &ptb, 14, 12, now_ns),
+        WgPtbOutcome::Learned
+    );
+    assert_eq!(
+        engine.peer_pmtu(&pk, now_ns),
+        Some(1500),
+        "oversized validated PTB must be clamped to the 1500 local egress budget"
+    );
     // Control: a normal 1400 PTB on a fresh peer still learns 1400.
     let (state2, peer_ep2, _s2) = pmtu_v6_state();
     let engine2 = state2.wg_engines.get(&1).unwrap();
     let pk2 = engine2.peer_endpoints()[0].0;
     let ptb2 = ptb_v6_frame("2001:559:8585:80::8", peer_ep2, 1400, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state2, &ptb2, 14), WgPtbOutcome::Learned);
-    assert_eq!(engine2.peer_pmtu(&pk2, monotonic_nanos()), Some(1400));
+    assert_eq!(
+        consume_wg_outer_ptb(&state2, None, &ptb2, 14, 12, now_ns),
+        WgPtbOutcome::Learned
+    );
+    assert_eq!(engine2.peer_pmtu(&pk2, now_ns), Some(1400));
     // Control: a forged quote advertising 9000 is still ignored.
     let (state3, peer_ep3, _s3) = pmtu_v6_state();
     let engine3 = state3.wg_engines.get(&1).unwrap();
     let pk3 = engine3.peer_endpoints()[0].0;
     let forged = ptb_v6_frame("2001:559:8585:80::8", peer_ep3, 9000, 51820, 9999);
-    assert_eq!(consume_wg_outer_ptb(&state3, &forged, 14), WgPtbOutcome::Ignored);
-    assert_eq!(engine3.peer_pmtu(&pk3, monotonic_nanos()), None);
+    assert_eq!(
+        consume_wg_outer_ptb(&state3, None, &forged, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+    assert_eq!(engine3.peer_pmtu(&pk3, now_ns), None);
 }
 
 #[test]
@@ -2494,12 +2652,21 @@ fn wg_pmtu_v4_ptb_clamps_to_local_egress_budget_17747() {
     let (state, peer_ep) = pmtu_v4_state();
     let engine = state.wg_engines.get(&1).unwrap();
     let pk = engine.peer_endpoints()[0].0;
+    let now_ns = monotonic_nanos();
+    // #19234: ICMPv4 Frag-Needed is ignored on the wire while dataplane WG
+    // IPv4 outers are DF-clear.
     let ptb = ptb_v4_frame("172.16.80.8", peer_ep, 9000, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &ptb, 14), WgPtbOutcome::Learned);
     assert_eq!(
-        engine.peer_pmtu(&pk, monotonic_nanos()),
+        consume_wg_outer_ptb(&state, None, &ptb, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+    assert_eq!(engine.peer_pmtu(&pk, now_ns), None);
+    // #17747 ceiling still holds at the peer PMTU store boundary.
+    assert!(engine.note_peer_pmtu(&pk, 9000, false, 1500, now_ns));
+    assert_eq!(
+        engine.peer_pmtu(&pk, now_ns),
         Some(1500),
-        "IPv4 oversized PTB must be clamped to the 1500 local egress budget"
+        "IPv4 oversized offer must still be clamped to the 1500 local egress budget"
     );
 }
 
@@ -2510,12 +2677,641 @@ fn wg_pmtu_ptb_clamps_to_static_route_mtu_17747() {
     let (state, peer_ep, _s) = pmtu_v6_state_with_route_mtu(1400);
     let engine = state.wg_engines.get(&1).unwrap();
     let pk = engine.peer_endpoints()[0].0;
+    let now_ns = monotonic_nanos();
     let ptb = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 9000, 51820, 51820);
-    assert_eq!(consume_wg_outer_ptb(&state, &ptb, 14), WgPtbOutcome::Learned);
     assert_eq!(
-        engine.peer_pmtu(&pk, monotonic_nanos()),
+        consume_wg_outer_ptb(&state, None, &ptb, 14, 12, now_ns),
+        WgPtbOutcome::Learned
+    );
+    assert_eq!(
+        engine.peer_pmtu(&pk, now_ns),
         Some(1400),
         "static route MTU must cap an oversized PTB below the 1500 interface MTU"
     );
 }
 
+// === #19234: forged ICMPv4 Frag-Needed & boundary-hardening regressions ===
+
+#[test]
+fn wg_pmtu_forged_v4_frag_needed_ignored_and_encap_survives_19234() {
+    let (state, peer_ep) = pmtu_v4_state();
+    let decision = wg_encap_decision();
+    let engine = state.wg_engines.get(&1).unwrap();
+    let pk = engine.peer_endpoints()[0].0;
+
+    // Feed forged ICMPv4 3/4 packets quoting the peer's public 4-tuple across
+    // low MTUs (1..68, 552, 635) and plausible MTUs (1200), both DF-clear and
+    // DF-set with valid checksums. Because dataplane WG IPv4 outers are
+    // DF-clear, every one must be Ignored and leave peer PMTU untouched.
+    for (mtu, df) in [
+        (1u16, false),
+        (68, false),
+        (552, false),
+        (635, false),
+        (1200, false),
+        (68, true),
+        (1200, true),
+    ] {
+        let forged = ptb_v4_frame_with_quote("172.16.80.8", peer_ep, mtu, 51820, 51820, df, 1500);
+        assert_eq!(
+            consume_wg_outer_ptb(&state, None, &forged, 14, 12, monotonic_nanos()),
+            WgPtbOutcome::Ignored,
+            "#19234: forged ICMPv4 Frag-Needed (mtu={mtu}, df={df}) must be Ignored"
+        );
+    }
+
+    assert_eq!(
+        engine.peer_pmtu(&pk, monotonic_nanos()),
+        None,
+        "#19234: forged ICMPv4 Frag-Needed must never store a peer PMTU"
+    );
+    assert_eq!(
+        engine
+            .counters()
+            .pmtu_learned
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "#19234: ignored ICMPv4 Frag-Needed must not bump pmtu_learned"
+    );
+
+    // Post-attack: inner MTU must remain the full 1500 - 60 = 1440 (not 8!),
+    // and both 576B and 1440B IPv4 inner packets must still encapsulate.
+    let inner_mtu = crate::afxdp::icmp_ptb::post_transform_inner_mtu(
+        &decision,
+        &state,
+        false,
+        libc::AF_INET as u8,
+        0,
+        Some("10.123.0.9".parse().unwrap()),
+        None,
+    );
+    assert_eq!(inner_mtu, 1440);
+    for inner_len in [60usize, 576, 1440] {
+        let inner = inner_v4_frame_sized(inner_len);
+        let (encapped, _) = wg_encap_frame(&inner, inner_v4_meta(), &decision, &state, None)
+            .unwrap_or_else(|| {
+                panic!("#19234: {inner_len}B IPv4 inner must still encap after forged ICMPv4 PTB")
+            });
+        // Confirm the emitted outer IPv4 header really has DF clear (bit 0x40 = 0).
+        let outer_l3 = frame_l3_offset(&encapped).expect("outer IPv4 header");
+        assert_eq!(
+            encapped[outer_l3 + 6] & 0x40,
+            0,
+            "dataplane WG IPv4 outer must remain DF-clear"
+        );
+    }
+}
+
+#[test]
+fn wg_pmtu_v4_floor_rejects_subfloor_and_keeps_576_inner_19234() {
+    use crate::afxdp::wg::WG_OVERHEAD_V4;
+    use crate::afxdp::wg::pmtu::{WG_PMTU_FLOOR_V4, pmtu_after_offer, wg_pmtu_floor};
+
+    assert_eq!(wg_pmtu_floor(false), WG_OVERHEAD_V4 + 576);
+    assert_eq!(WG_PMTU_FLOOR_V4, 636);
+    assert!(
+        wg_inner_budget(WG_PMTU_FLOOR_V4, false) >= 576,
+        "IPv4 PMTU floor must leave >= 576B inner budget"
+    );
+    assert!(
+        crate::afxdp::wg::mss::wg_inner_mtu(libc::AF_INET, WG_PMTU_FLOOR_V4) >= 576,
+        "wg_inner_mtu at IPv4 PMTU floor must be >= 576B"
+    );
+
+    // Sub-floor and zero offers must be rejected, never clamped to 68 or 636.
+    for bad in [0usize, 1, 68, 552, 635] {
+        assert_eq!(
+            pmtu_after_offer(None, bad, false, 1500),
+            None,
+            "#19234: sub-floor IPv4 offer {bad} must be rejected"
+        );
+    }
+    assert_eq!(pmtu_after_offer(None, 0, true, 1500), None);
+
+    let (state, _peer_ep) = pmtu_v4_state();
+    let decision = wg_encap_decision();
+    let engine = state.wg_engines.get(&1).unwrap();
+    let pk = engine.peer_endpoints()[0].0;
+
+    // Seed a valid 1200B PMTU at t0, then verify sub-floor offers neither
+    // lower it nor refresh its aging timestamp (entry still expires at
+    // t0 + WG_PMTU_AGE_NS + 1).
+    let t0 = 10_000u64;
+    let age_ns = crate::afxdp::wg::pmtu::WG_PMTU_AGE_NS;
+    assert!(engine.note_peer_pmtu(&pk, 1200, false, 1500, t0));
+    assert_eq!(engine.peer_pmtu(&pk, t0), Some(1200));
+    for bad in [0usize, 1, 68, 552, 635] {
+        assert!(!engine.note_peer_pmtu(&pk, bad, false, 1500, t0 + age_ns));
+    }
+    assert_eq!(engine.peer_pmtu(&pk, t0 + age_ns), Some(1200));
+    assert_eq!(
+        engine.peer_pmtu(&pk, t0 + age_ns + 1),
+        None,
+        "#19234: rejected sub-floor offer must not refresh pmtu_learned_ns"
+    );
+
+    // At the exact IPv4 floor (636), a 576-byte IPv4 inner packet still
+    // encapsulates cleanly.
+    let now_ns = monotonic_nanos();
+    assert!(engine.note_peer_pmtu(&pk, WG_PMTU_FLOOR_V4, false, 1500, now_ns));
+    assert_eq!(engine.peer_pmtu(&pk, now_ns), Some(WG_PMTU_FLOOR_V4));
+    let inner_576 = inner_v4_frame_sized(576);
+    assert!(
+        wg_encap_frame(&inner_576, inner_v4_meta(), &decision, &state, None).is_some(),
+        "#19234: 576B IPv4 inner must remain encapsulable at WG_PMTU_FLOOR_V4"
+    );
+}
+
+#[test]
+fn wg_pmtu_v6_ptb_rejects_bad_checksum_small_quote_wrong_vrf_wrong_src_19234() {
+    let (mut state, peer_ep, _s) = pmtu_v6_state();
+    let now_ns = monotonic_nanos();
+    // Add an unrelated local IPv6 interface (ifindex 99) in a separate VRF
+    // ("red") to prove wrong-VRF and wrong-outer-source PTBs are rejected.
+    let other_local: std::net::Ipv6Addr = "2001:db8:99::1".parse().unwrap();
+    state.local_v6.insert(other_local);
+    state
+        .ifindex_to_routing_instance
+        .insert(99, "red".to_string());
+    let engine = state.wg_engines.get(&1).unwrap();
+    let pk = engine.peer_endpoints()[0].0;
+
+    // 1. Corrupted ICMPv6 checksum -> Ignored.
+    let mut bad_csum = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
+    bad_csum[56] ^= 0xff;
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &bad_csum, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+
+    // 2. Advertised MTU == 0 -> Ignored.
+    let zero_mtu = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 0, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &zero_mtu, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+
+    // Helper to rewrite quoted IPv6 payload_len + recompute valid ICMPv6 csum.
+    let rewrite_quote_payload_len = |frame: &mut Vec<u8>, q_payload_len: u16| {
+        frame[66..68].copy_from_slice(&q_payload_len.to_be_bytes());
+        frame[56..58].copy_from_slice(&[0, 0]);
+        let router: std::net::Ipv6Addr = "2001:559:8585:80::1".parse().unwrap();
+        let local: std::net::Ipv6Addr = "2001:559:8585:80::8".parse().unwrap();
+        let csum = crate::afxdp::frame::checksum::checksum16_ipv6(
+            router,
+            local,
+            PROTO_ICMPV6,
+            &frame[54..],
+        );
+        frame[56..58].copy_from_slice(&csum.to_be_bytes());
+    };
+
+    // 3a. Quoted packet length < advertised MTU -> Ignored (RFC 4443 §3.2).
+    let mut small_quote = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
+    rewrite_quote_payload_len(&mut small_quote, 40);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &small_quote, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+
+    // 3b. Exact boundary: quoted_len == advertised (40 + 1360 == 1400) -> Ignored.
+    let mut equal_quote = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
+    rewrite_quote_payload_len(&mut equal_quote, 1360);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &equal_quote, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+
+    // 3c. Structurally impossible UDP quote (quoted_payload_len = 7 < 8) -> Ignored.
+    let mut impossible_udp = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 40, 51820, 51820);
+    rewrite_quote_payload_len(&mut impossible_udp, 7);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &impossible_udp, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+
+    // 4. Addressed to an unrelated local IPv6 address (with matching qsrc) ->
+    //    Ignored (must match the peer's WG outer source).
+    let wrong_src = ptb_v6_frame("2001:db8:99::1", peer_ep, 1400, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &wrong_src, 14, 12, now_ns),
+        WgPtbOutcome::Ignored
+    );
+
+    // 5. Valid PTB arriving on a different VRF interface (ifindex 99, "red") ->
+    //    Ignored (endpoint transport_table is "inet6.0" / default instance).
+    let valid = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &valid, 14, 99, now_ns),
+        WgPtbOutcome::Ignored
+    );
+
+    // 6. Valid PTB arriving on a tunnel logical interface (wg0.0, ifindex 400)
+    //    or invalid ifindex 0 -> Ignored.
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &valid, 14, 400, now_ns),
+        WgPtbOutcome::Ignored
+    );
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &valid, 14, 0, now_ns),
+        WgPtbOutcome::Ignored
+    );
+    assert_eq!(engine.peer_pmtu(&pk, now_ns), None);
+
+    // Control: valid IPv6 PTB on reth0.80 (ifindex 12) learns 1400, trailing
+    // non-zero Ethernet padding is trimmed before checksum verification, and a
+    // valid sub-1280 IPv6 PTB clamps to the RFC 8201 §4 1280B floor.
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &valid, 14, 12, now_ns),
+        WgPtbOutcome::Learned
+    );
+    assert_eq!(engine.peer_pmtu(&pk, now_ns), Some(1400));
+
+    let mut padded = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1380, 51820, 51820);
+    padded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x55, 0xaa]);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &padded, 14, 12, now_ns),
+        WgPtbOutcome::Learned,
+        "#19234: trailing non-zero Ethernet padding beyond payload_len must be trimmed"
+    );
+    assert_eq!(engine.peer_pmtu(&pk, now_ns), Some(1380));
+
+    let sub1280 = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1000, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(&state, None, &sub1280, 14, 12, now_ns),
+        WgPtbOutcome::Learned
+    );
+    assert_eq!(engine.peer_pmtu(&pk, now_ns), Some(1280));
+}
+
+#[test]
+fn wg_pmtu_v6_snat_ecmp_secondary_src_and_noroute_19234() {
+    let now_ns = monotonic_nanos();
+
+    // (i) IPv6 interface-mode SNAT WAN: `dst` lives in `configured_iface_v6`
+    //     but has been excluded from `local_v6`. Valid PTB must still learn.
+    let (mut state_snat, peer_ep, _) = pmtu_v6_state();
+    let wan_v6: std::net::Ipv6Addr = "2001:559:8585:80::8".parse().unwrap();
+    state_snat.local_v6.remove(&wan_v6);
+    assert!(
+        state_snat.configured_iface_v6.contains(&wan_v6),
+        "control: WAN IPv6 must remain in configured_iface_v6"
+    );
+    let ptb_snat = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(&state_snat, None, &ptb_snat, 14, 12, now_ns),
+        WgPtbOutcome::Learned,
+        "#19234: IPv6 interface-mode SNAT WAN (configured_iface_v6 only) must still learn"
+    );
+    let engine_snat = state_snat.wg_engines.get(&1).unwrap();
+    let pk_snat = engine_snat.peer_endpoints()[0].0;
+    assert_eq!(engine_snat.peer_pmtu(&pk_snat, now_ns), Some(1400));
+
+    // (ii) Unspecified `endpoint.source` with secondary IPv6 on the resolved
+    //      egress AND ECMP sibling interface resolved via dynamic_neighbors.
+    let mut snap = wg_outer_mtu_snapshot();
+    snap.interfaces[0]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:559:8585:80::8/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.interfaces[0]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:559:8585:80::9/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.interfaces.push(crate::InterfaceSnapshot {
+        name: "reth0.81".to_string(),
+        zone: "wan".to_string(),
+        linux_name: "ge-0-0-2.81".to_string(),
+        ifindex: 13,
+        parent_ifindex: 6,
+        vlan_id: 81,
+        mtu: 1500,
+        redundancy_group: 1,
+        hardware_addr: "02:bf:72:00:50:09".to_string(),
+        addresses: vec![crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:559:8585:81::8/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    snap.interfaces[1]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "fd00:dead::1/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "inet6.0".to_string(),
+        family: "inet6".to_string(),
+        destination: "2001:db8:113::/48".to_string(),
+        next_hop_weights: vec![1, 1],
+        next_hops: vec![
+            "2001:559:8585:80::1@reth0.80".to_string(),
+            "2001:559:8585:81::1@reth0.81".to_string(),
+        ],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    snap.tunnel_endpoints[0].outer_family = "inet6".to_string();
+    snap.tunnel_endpoints[0].transport_table = "inet6.0".to_string();
+    snap.tunnel_endpoints[0].source = "::".to_string();
+    snap.tunnel_endpoints[0].destination = "2001:db8:113::7".to_string();
+    snap.tunnel_endpoints[0].wg_peers[0].wg_allowed_ips = vec!["fd00:123::/64".to_string()];
+    snap.tunnel_endpoints[0].wg_peers[0].wg_endpoint = "[2001:db8:113::7]:51820".to_string();
+    let mut state_ecmp = build_forwarding_state(&snap);
+    let unrelated_v6: std::net::Ipv6Addr = "2001:db8:99::1".parse().unwrap();
+    state_ecmp.local_v6.insert(unrelated_v6);
+    state_ecmp.wg_engines.insert(
+        1,
+        Arc::new(established_initiator_engine(peer_ep, "fd00:123::/64")),
+    );
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    dynamic_neighbors.insert(
+        (13, IpAddr::V6("2001:559:8585:81::1".parse().unwrap())),
+        crate::afxdp::types::NeighborEntry {
+            mac: [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+        },
+    );
+
+    // Secondary IPv6 address on reth0.80 (ifindex 12) must learn.
+    let ptb_secondary = ptb_v6_frame("2001:559:8585:80::9", peer_ep, 1420, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(
+            &state_ecmp,
+            Some(&dynamic_neighbors),
+            &ptb_secondary,
+            14,
+            12,
+            now_ns,
+        ),
+        WgPtbOutcome::Learned,
+        "#19234: secondary IPv6 address on underlay egress must learn"
+    );
+    // ECMP sibling reth0.81 (ifindex 13) address must also learn.
+    let ptb_ecmp_sibling = ptb_v6_frame("2001:559:8585:81::8", peer_ep, 1380, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(
+            &state_ecmp,
+            Some(&dynamic_neighbors),
+            &ptb_ecmp_sibling,
+            14,
+            13,
+            now_ns,
+        ),
+        WgPtbOutcome::Learned,
+        "#19234: ECMP underlay sibling IPv6 address must learn"
+    );
+    let engine_ecmp = state_ecmp.wg_engines.get(&1).unwrap();
+    let pk_ecmp = engine_ecmp.peer_endpoints()[0].0;
+    assert_eq!(engine_ecmp.peer_pmtu(&pk_ecmp, now_ns), Some(1380));
+
+    // Unrelated local IPv6 address must still be Ignored.
+    let ptb_unrelated = ptb_v6_frame("2001:db8:99::1", peer_ep, 1300, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(
+            &state_ecmp,
+            Some(&dynamic_neighbors),
+            &ptb_unrelated,
+            14,
+            12,
+            now_ns,
+        ),
+        WgPtbOutcome::Ignored,
+        "#19234: unrelated local IPv6 must not match ECMP underlay"
+    );
+
+    // (iii) NoRoute fallback with unspecified `endpoint.source` must NOT match.
+    let mut state_noroute = state_ecmp;
+    state_noroute.routes_v6.clear();
+    let ptb_noroute = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1300, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(
+            &state_noroute,
+            Some(&dynamic_neighbors),
+            &ptb_noroute,
+            14,
+            12,
+            now_ns,
+        ),
+        WgPtbOutcome::Ignored,
+        "#19234: NoRoute underlay with unspecified endpoint.source must be Ignored"
+    );
+    let ptb_tunnel_ip = ptb_v6_frame("fd00:dead::1", peer_ep, 1300, 51820, 51820);
+    assert_eq!(
+        consume_wg_outer_ptb(
+            &state_noroute,
+            Some(&dynamic_neighbors),
+            &ptb_tunnel_ip,
+            14,
+            12,
+            now_ns,
+        ),
+        WgPtbOutcome::Ignored,
+        "#19234: NoRoute fallback must never match wg0 logical tunnel IP"
+    );
+}
+
+#[test]
+fn wg_ptb_poll_gate_blocks_decap_and_host_inbound_denied_19234() {
+    use crate::afxdp::tests_support::{txn_ha_state, txn_run_descriptor_at};
+
+    let build_vlan_ptb_and_meta = |peer_ep: std::net::SocketAddr, extra_flags: u8| {
+        let router: std::net::Ipv6Addr = "2001:559:8585:80::1".parse().unwrap();
+        let local_outer: std::net::Ipv6Addr = "2001:559:8585:80::8".parse().unwrap();
+        let mut ptb = ptb_v6_frame("2001:559:8585:80::8", peer_ep, 1400, 51820, 51820);
+        ptb.splice(12..12, [0x81, 0x00, 0x00, 0x50]);
+        let meta = UserspaceDpMeta {
+            magic: USERSPACE_META_MAGIC,
+            version: USERSPACE_META_VERSION,
+            length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+            ingress_ifindex: 12,
+            ingress_vlan_id: 80,
+            ingress_vlan_present: 1,
+            l3_offset: 18,
+            l4_offset: 58,
+            payload_offset: 66,
+            pkt_len: ptb.len() as u16,
+            addr_family: libc::AF_INET6 as u8,
+            protocol: PROTO_ICMPV6,
+            meta_flags: extra_flags,
+            flow_src_addr: router.octets(),
+            flow_dst_addr: local_outer.octets(),
+            config_generation: 7,
+            fib_generation: 9,
+            ..UserspaceDpMeta::default()
+        };
+        (ptb, meta)
+    };
+
+    // (a) Decapped inner ICMPv6 PTB (TUNNEL_DECAP_INGRESS_FLAG set) must NOT
+    //     learn outer WG PMTU on the RX poll path even when host-bound
+    //     admission permits it.
+    let (state_decap, peer_ep, _) = pmtu_v6_state();
+    let engine_decap = state_decap.wg_engines.get(&1).unwrap();
+    let pk_decap = engine_decap.peer_endpoints()[0].0;
+    let (ptb_decap, meta_decap) =
+        build_vlan_ptb_and_meta(peer_ep, crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG);
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 12, 0);
+    binding.interface = std::sync::Arc::<str>::from("reth0.80");
+    let mut sessions = SessionTable::new();
+    let now_ns = monotonic_nanos();
+    let (batch_decap, dbg_decap) = txn_run_descriptor_at(
+        &mut binding,
+        &mut sessions,
+        &state_decap,
+        &txn_ha_state(),
+        &ptb_decap,
+        meta_decap,
+        now_ns,
+    );
+    assert_eq!(dbg_decap.rx, 1, "decapped PTB must enter RX poll");
+    assert_eq!(batch_decap.metadata_packets, 1);
+    assert_eq!(
+        dbg_decap.policy_deny, 0,
+        "control: decapped PTB reached Deliver without policy deny"
+    );
+    assert_eq!(
+        dbg_decap.host_inbound_deny, 0,
+        "control: decapped PTB reached Deliver without host-inbound deny"
+    );
+    assert_eq!(
+        engine_decap.peer_pmtu(&pk_decap, now_ns),
+        None,
+        "#19234: tunnel-decapped inner PTB must never poison outer WG PMTU"
+    );
+
+    // (b) Host-bound ICMPv6 PTB denied by `from-zone wan to-zone junos-host`
+    //     policy must be dropped before WG PMTU learning.
+    let (mut state_denied, peer_ep_denied, _) = pmtu_v6_state();
+    let zone_name_to_id: rustc_hash::FxHashMap<String, u32> =
+        [("wan".to_string(), crate::test_zone_ids::TEST_WAN_ZONE_ID)]
+            .into_iter()
+            .collect();
+    state_denied.policy = crate::policy::parse_policy_state(
+        "permit",
+        &[crate::PolicyRuleSnapshot {
+            name: "host-deny-wan".into(),
+            from_zone: "wan".into(),
+            to_zone: crate::policy::JUNOS_HOST_ZONE_NAME.into(),
+            source_addresses: vec!["any".into()],
+            destination_addresses: vec!["any".into()],
+            applications: vec!["any".into()],
+            application_terms: Vec::new(),
+            action: "deny".into(),
+            ..Default::default()
+        }],
+        &zone_name_to_id,
+    );
+    let engine_denied = state_denied.wg_engines.get(&1).unwrap();
+    let pk_denied = engine_denied.peer_endpoints()[0].0;
+    let (ptb_denied, meta_denied) = build_vlan_ptb_and_meta(peer_ep_denied, 0);
+    let mut binding_denied = BindingWorker::new_for_mirror_test(0, 0, 12, 0);
+    binding_denied.interface = std::sync::Arc::<str>::from("reth0.80");
+    let mut sessions_denied = SessionTable::new();
+    let (_batch_denied, dbg_denied) = txn_run_descriptor_at(
+        &mut binding_denied,
+        &mut sessions_denied,
+        &state_denied,
+        &txn_ha_state(),
+        &ptb_denied,
+        meta_denied,
+        now_ns,
+    );
+    assert_eq!(
+        dbg_denied.policy_deny, 1,
+        "control: junos-host deny policy must drop the host-bound ICMPv6 PTB"
+    );
+    assert_eq!(
+        engine_denied.peer_pmtu(&pk_denied, now_ns),
+        None,
+        "#19234: policy-denied PTB must never learn outer WG PMTU"
+    );
+
+    // (c) Control: without decap flag or junos-host deny, a whole host-bound
+    //     ICMPv6 PTB on a configured ssh-only zone is admitted via #3171 and
+    //     learns 1400.
+    let mut snap_ctrl = wg_outer_mtu_snapshot();
+    snap_ctrl.zones[0].host_inbound_configured = true;
+    snap_ctrl.zones[0].host_inbound_system_services = vec!["ssh".to_string()];
+    snap_ctrl.interfaces[0]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:559:8585:80::8/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap_ctrl.interfaces[1]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "fd00:dead::1/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap_ctrl.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "inet6.0".to_string(),
+        family: "inet6".to_string(),
+        destination: "2001:db8:113::/48".to_string(),
+        next_hop_weights: vec![],
+        next_hops: vec!["2001:559:8585:80::1@reth0.80".to_string()],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    snap_ctrl.tunnel_endpoints[0].outer_family = "inet6".to_string();
+    snap_ctrl.tunnel_endpoints[0].transport_table = "inet6.0".to_string();
+    snap_ctrl.tunnel_endpoints[0].source = "2001:559:8585:80::8".to_string();
+    snap_ctrl.tunnel_endpoints[0].destination = "2001:db8:113::7".to_string();
+    snap_ctrl.tunnel_endpoints[0].wg_peers[0].wg_allowed_ips = vec!["fd00:123::/64".to_string()];
+    snap_ctrl.tunnel_endpoints[0].wg_peers[0].wg_endpoint = "[2001:db8:113::7]:51820".to_string();
+    let mut state_ctrl = build_forwarding_state(&snap_ctrl);
+    install_v6_peer_next_hop_neighbor(&mut state_ctrl);
+    state_ctrl.wg_engines.insert(
+        1,
+        Arc::new(established_initiator_engine(peer_ep, "fd00:123::/64")),
+    );
+    let engine_ctrl = state_ctrl.wg_engines.get(&1).unwrap();
+    let pk_ctrl = engine_ctrl.peer_endpoints()[0].0;
+    let (ptb_ctrl, meta_ctrl) = build_vlan_ptb_and_meta(peer_ep, 0);
+    let mut binding_ctrl = BindingWorker::new_for_mirror_test(0, 0, 12, 0);
+    binding_ctrl.interface = std::sync::Arc::<str>::from("reth0.80");
+    let mut sessions_ctrl = SessionTable::new();
+    let _ = txn_run_descriptor_at(
+        &mut binding_ctrl,
+        &mut sessions_ctrl,
+        &state_ctrl,
+        &txn_ha_state(),
+        &ptb_ctrl,
+        meta_ctrl,
+        now_ns,
+    );
+    assert_eq!(
+        engine_ctrl.peer_pmtu(&pk_ctrl, now_ns),
+        Some(1400),
+        "control: admitted unfragmented ICMPv6 PTB must learn 1400 on ssh-only wan zone"
+    );
+}

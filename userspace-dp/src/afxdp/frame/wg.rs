@@ -1029,30 +1029,53 @@ pub(in crate::afxdp) enum WgPtbOutcome {
     Ignored,
 }
 
-/// #16711: consume an ICMP error addressed to a local WG outer source.
+/// #16711 / #19234: consume an admitted, non-decapped host-bound underlay
+/// ICMPv6 Packet-Too-Big error addressed to a local WG outer source.
 ///
-/// `frame` is the full L2 frame as received; `l3_offset` is where its
-/// outer IP header starts. Accepts exactly:
-///   - ICMPv6 type 2 (Packet Too Big), outer family IPv6, or
-///   - ICMPv4 type 3 code 4 (Fragmentation Needed), outer family IPv4,
-/// whose quote is a live WG outer: quoted protocol UDP, quoted src
-/// port = some WG endpoint's `wg_listen_port` in `forwarding`, and
-/// quoted dst = that endpoint engine's peer live/configured endpoint
-/// (address AND port, canonicalized). The outer destination must be a
-/// local address (`forwarding.local_v4`/`local_v6`) — a PTB for
-/// someone else's outer is transit, not ours to learn from.
+/// `frame` is the full L2 frame as received on `ingress_ifindex` (resolved
+/// logical ingress interface); `l3_offset` is where its outer IP header
+/// starts; `dynamic_neighbors` is the worker's live neighbor map for ECMP
+/// underlay resolution; `now_ns` is the caller's batch monotonic timestamp.
+/// Accepts ONLY:
+///   - ICMPv6 type 2 code 0 (Packet Too Big), outer family IPv6, addressed
+///     to an owned IPv6 interface/local address (`configured_iface_v6` or
+///     `local_v6`, covering interface-mode SNAT WANs), with a valid ICMPv6
+///     checksum over the declared IPv6 payload (trimming any L2 padding),
+///     non-zero advertised MTU, and a quoted IPv6/UDP outer datagram whose
+///     quoted payload length is >= 8 (UDP header) and whose declared L3
+///     length strictly exceeds the advertised MTU (RFC 4443 §3.2), whose
+///     quoted source equals the PTB's destination AND matches the WG
+///     endpoint's outer underlay source (configured IPv6 source, or primary/
+///     secondary IPv6 address on the resolved underlay egress / ECMP route
+///     members when unspecified), whose quoted UDP src port equals the WG
+///     endpoint's `wg_listen_port`, whose quoted UDP dst matches a live/
+///     configured peer endpoint in `forwarding.wg_engines`, and whose
+///     ingress routing instance matches the endpoint's `transport_table`.
 ///
-/// On a match the advertised MTU (v6: 32-bit field; v4: low 16 bits
-/// of the unused word, RFC 1191 — a zero v4 field is a pre-RFC-1191
-/// router and is ignored, never guessed) is offered to that peer's
-/// soft state (floored, shrink-only, aged in `wg::pmtu`) and
-/// `pmtu_learned` bumps. Everything else returns `Ignored` with no
-/// state change, so a forged PTB cannot steer the tunnel MTU.
+/// #19234: ICMPv4 Type 3 Code 4 (Fragmentation Needed) is deliberately
+/// ignored here: the AF_XDP WG IPv4 outer encap (`write_ipv4_tunnel_header`
+/// with `df = false`) is always DF-clear, so conforming routers fragment
+/// transit IPv4 outers rather than generating Frag-Needed. Accepting
+/// ICMPv4 3/4 into the dataplane peer PMTU store served no legitimate
+/// transit traffic while allowing a single off-path forged packet quoting
+/// a peer's public 4-tuple to pin the peer's PMTU for 10 minutes. The
+/// packet itself still falls through to normal `LocalDelivery` so the
+/// kernel maintains its own PMTU cache for control-plane sockets.
+///
+/// Tunnel logical ingress interfaces and invalid (`<= 0`) ifindexes are
+/// rejected; callers must additionally gate this behind host-inbound/lo0/
+/// `junos-host` admission and exclude decapped/injected frames.
 pub(in crate::afxdp) fn consume_wg_outer_ptb(
     forwarding: &ForwardingState,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
     frame: &[u8],
     l3_offset: usize,
+    ingress_ifindex: i32,
+    now_ns: u64,
 ) -> WgPtbOutcome {
+    if ingress_ifindex <= 0 || forwarding.tunnel_interfaces.contains(&ingress_ifindex) {
+        return WgPtbOutcome::Ignored;
+    }
     let Some(ip) = frame.get(l3_offset..) else {
         return WgPtbOutcome::Ignored;
     };
@@ -1060,29 +1083,80 @@ pub(in crate::afxdp) fn consume_wg_outer_ptb(
         return WgPtbOutcome::Ignored;
     }
     match ip[0] >> 4 {
-        6 => consume_wg_outer_ptb_v6(forwarding, ip),
-        4 => consume_wg_outer_ptb_v4(forwarding, ip),
+        6 => consume_wg_outer_ptb_v6(
+            forwarding,
+            dynamic_neighbors,
+            ip,
+            ingress_ifindex,
+            now_ns,
+        ),
+        // #19234: AF_XDP WG IPv4 outer is DF-clear; do not learn dataplane
+        // peer PMTU from ICMPv4 Frag-Needed.
+        4 => WgPtbOutcome::Ignored,
         _ => WgPtbOutcome::Ignored,
     }
 }
 
-fn consume_wg_outer_ptb_v6(forwarding: &ForwardingState, ip: &[u8]) -> WgPtbOutcome {
-    if ip.len() < 48 || ip[6] != 58 {
+struct WgV6PtbQuote {
+    outer_dst_local: std::net::Ipv6Addr,
+    src_port: u16,
+    quoted_dst: std::net::Ipv6Addr,
+    dst_port: u16,
+    advertised: usize,
+}
+
+fn consume_wg_outer_ptb_v6(
+    forwarding: &ForwardingState,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    ip: &[u8],
+    ingress_ifindex: i32,
+    now_ns: u64,
+) -> WgPtbOutcome {
+    if ip.len() < 48 || ip[6] != PROTO_ICMPV6 {
         return WgPtbOutcome::Ignored;
     }
+    // Trim Ethernet padding to the IPv6-declared payload length before
+    // checksum verification and quote parsing. Minimum valid payload is
+    // 8B ICMPv6 PTB header + 40B quoted IPv6 header + 8B quoted UDP = 56B.
+    let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    if payload_len < 56 || ip.len() < 40 + payload_len {
+        return WgPtbOutcome::Ignored;
+    }
+    let src = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&ip[8..24]).unwrap_or([0; 16]));
     let dst = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&ip[24..40]).unwrap_or([0; 16]));
-    if !forwarding.local_v6.contains(&dst) {
+    // #19234: check `configured_iface_v6` as well as `local_v6` (matching
+    // `wg/decap.rs` / `owns_configured_ip`) so WAN interfaces using IPv6
+    // interface-mode SNAT still accept valid ICMPv6 WG outer PTBs.
+    if !forwarding.configured_iface_v6.contains(&dst) && !forwarding.local_v6.contains(&dst) {
         return WgPtbOutcome::Ignored;
     }
-    let icmp = &ip[40..];
-    if icmp.len() < 8 || icmp[0] != 2 || icmp[1] != 0 {
+    let icmp = &ip[40..40 + payload_len];
+    if icmp[0] != 2 || icmp[1] != 0 {
+        return WgPtbOutcome::Ignored;
+    }
+    // #19234: verify ICMPv6 checksum before trusting advertised MTU or quote.
+    if checksum16_ipv6(src, dst, PROTO_ICMPV6, icmp) != 0 {
         return WgPtbOutcome::Ignored;
     }
     let advertised = u32::from_be_bytes([icmp[4], icmp[5], icmp[6], icmp[7]]) as usize;
+    if advertised == 0 {
+        return WgPtbOutcome::Ignored;
+    }
     let quote = &icmp[8..];
     // Quoted outer: IPv6 + UDP + 8-byte L4 floor (ports are in the
     // first 4; the floor mirrors the #9901 adequacy rule).
-    if quote.len() < 48 || quote[0] >> 4 != 6 || quote[6] != 17 {
+    if quote.len() < 48 || quote[0] >> 4 != 6 || quote[6] != PROTO_UDP {
+        return WgPtbOutcome::Ignored;
+    }
+    // Reject structurally impossible UDP quotes (< 8B payload) and enforce
+    // RFC 4443 §3.2: a PTB is only emitted when the quoted datagram's
+    // declared length strictly exceeds the next-hop MTU advertised in it.
+    let quoted_payload_len = u16::from_be_bytes([quote[4], quote[5]]) as usize;
+    if quoted_payload_len < 8 {
+        return WgPtbOutcome::Ignored;
+    }
+    let quoted_len = 40usize + quoted_payload_len;
+    if quoted_len <= advertised {
         return WgPtbOutcome::Ignored;
     }
     let qsrc = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&quote[8..24]).unwrap_or([0; 16]));
@@ -1092,88 +1166,172 @@ fn consume_wg_outer_ptb_v6(forwarding: &ForwardingState, ip: &[u8]) -> WgPtbOutc
         // not come from our datagram.
         return WgPtbOutcome::Ignored;
     }
-    let qdst = IpAddr::V6(std::net::Ipv6Addr::from(
-        <[u8; 16]>::try_from(&quote[24..40]).unwrap_or([0; 16]),
-    ));
+    let quoted_dst =
+        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&quote[24..40]).unwrap_or([0; 16]));
     let src_port = u16::from_be_bytes([quote[40], quote[41]]);
     let dst_port = u16::from_be_bytes([quote[42], quote[43]]);
-    learn_wg_pmtu(forwarding, IpAddr::V6(dst), src_port, qdst, dst_port, advertised, true)
+    learn_wg_pmtu(
+        forwarding,
+        dynamic_neighbors,
+        ingress_ifindex,
+        now_ns,
+        WgV6PtbQuote {
+            outer_dst_local: dst,
+            src_port,
+            quoted_dst,
+            dst_port,
+            advertised,
+        },
+    )
 }
 
-fn consume_wg_outer_ptb_v4(forwarding: &ForwardingState, ip: &[u8]) -> WgPtbOutcome {
-    if ip.len() < 20 || ip[9] != 1 {
-        return WgPtbOutcome::Ignored;
+#[inline]
+fn iface_owns_v6_outer_source(
+    forwarding: &ForwardingState,
+    ifindex: i32,
+    outer_dst_local: std::net::Ipv6Addr,
+) -> bool {
+    if ifindex <= 0 || forwarding.tunnel_interfaces.contains(&ifindex) {
+        return false;
     }
-    let ihl = ((ip[0] & 0x0f) as usize) * 4;
-    if ihl < 20 || ip.len() < ihl + 8 {
-        return WgPtbOutcome::Ignored;
+    if forwarding
+        .egress
+        .get(&ifindex)
+        .and_then(|egress| egress.primary_v6)
+        == Some(outer_dst_local)
+    {
+        return true;
     }
-    let dst = std::net::Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
-    if !forwarding.local_v4.contains(&dst) {
-        return WgPtbOutcome::Ignored;
+    forwarding
+        .connected_v6
+        .iter()
+        .any(|row| row.ifindex == ifindex && row.host == outer_dst_local)
+}
+
+fn wg_underlay_v6_source_matches(
+    forwarding: &ForwardingState,
+    endpoint: &TunnelEndpoint,
+    outer: &ForwardingLookupResult,
+    quoted_dst: std::net::Ipv6Addr,
+    outer_dst_local: std::net::Ipv6Addr,
+) -> bool {
+    if let IpAddr::V6(src_v6) = endpoint.source
+        && !src_v6.is_unspecified()
+    {
+        return src_v6 == outer_dst_local;
     }
-    let icmp = &ip[ihl..];
-    if icmp[0] != 3 || icmp[1] != 4 {
-        return WgPtbOutcome::Ignored;
+    if outer.resolution.disposition == ForwardingDisposition::NoRoute {
+        return false;
     }
-    let advertised = u16::from_be_bytes([icmp[6], icmp[7]]) as usize;
-    if advertised == 0 {
-        return WgPtbOutcome::Ignored;
+    if iface_owns_v6_outer_source(forwarding, outer.resolution.egress_ifindex, outer_dst_local) {
+        return true;
     }
-    let quote = &icmp[8..];
-    if quote.len() < 28 || quote[0] >> 4 != 4 || quote[9] != 17 {
-        return WgPtbOutcome::Ignored;
+    // Check all ECMP next-hop members of the best matching IPv6 route for
+    // `quoted_dst` in the endpoint's transport routing table so multi-path
+    // underlay egress and secondary IPv6 addresses on any member still learn
+    // while cross-VRF and unrelated interfaces stay rejected.
+    let v6_table = if endpoint.transport_table.is_empty() {
+        std::borrow::Cow::Borrowed("inet6.0")
+    } else {
+        crate::afxdp::forwarding::canonical_route_table(&endpoint.transport_table, true)
+    };
+    if let Some(routes) = forwarding.routes_v6.get(v6_table.as_ref())
+        && let Some(best) = routes.iter().find(|r| {
+            r.next_table.is_empty()
+                && !r.discard
+                && !r.reject
+                && !r.all_next_hops_link_down()
+                && r.prefix.contains(quoted_dst)
+        })
+    {
+        let best_prefix_len = best.prefix.prefix_len();
+        let best_pref = best.preference;
+        for route in routes.iter().filter(|r| {
+            r.next_table.is_empty()
+                && !r.discard
+                && !r.reject
+                && !r.all_next_hops_link_down()
+                && r.prefix.prefix_len() == best_prefix_len
+                && r.preference == best_pref
+                && r.prefix.contains(quoted_dst)
+        }) {
+            if route.next_hops.iter().any(|nh| {
+                !nh.link_down
+                    && iface_owns_v6_outer_source(forwarding, nh.ifindex, outer_dst_local)
+            }) {
+                return true;
+            }
+        }
     }
-    let qihl = ((quote[0] & 0x0f) as usize) * 4;
-    if qihl < 20 || quote.len() < qihl + 8 {
-        return WgPtbOutcome::Ignored;
-    }
-    let qsrc = std::net::Ipv4Addr::new(quote[12], quote[13], quote[14], quote[15]);
-    if qsrc != dst {
-        return WgPtbOutcome::Ignored;
-    }
-    let qdst = IpAddr::V4(std::net::Ipv4Addr::new(quote[16], quote[17], quote[18], quote[19]));
-    let l4 = &quote[qihl..];
-    let src_port = u16::from_be_bytes([l4[0], l4[1]]);
-    let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
-    learn_wg_pmtu(forwarding, IpAddr::V4(dst), src_port, qdst, dst_port, advertised, false)
+    false
 }
 
 fn learn_wg_pmtu(
     forwarding: &ForwardingState,
-    _outer_dst_local: IpAddr,
-    src_port: u16,
-    quoted_dst: IpAddr,
-    dst_port: u16,
-    advertised: usize,
-    outer_v6: bool,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    ingress_ifindex: i32,
+    now_ns: u64,
+    quote: WgV6PtbQuote,
 ) -> WgPtbOutcome {
-    let now_ns = monotonic_nanos();
-    for (id, endpoint) in &forwarding.tunnel_endpoints {
-        if endpoint.wg_listen_port == 0 || endpoint.wg_listen_port != src_port {
-            continue;
-        }
-        let Some(engine) = forwarding.wg_engines.get(id) else {
+    let ingress_instance = forwarding
+        .ifindex_to_routing_instance
+        .get(&ingress_ifindex)
+        .map(String::as_str)
+        .unwrap_or("");
+    let quoted_dst_ip = IpAddr::V6(quote.quoted_dst);
+    // Iterate `wg_engines` directly (matching `wg/decap.rs`) so non-WG
+    // GRE/IPIP tunnel endpoints are never scanned.
+    for (id, engine) in &forwarding.wg_engines {
+        let Some(endpoint) = forwarding.tunnel_endpoints.get(id) else {
             continue;
         };
-        let Some(pubkey) = engine.peer_for_endpoint_ip_port(quoted_dst, dst_port) else {
+        if endpoint.kind != TunnelKind::WireGuard
+            || endpoint.wg_listen_port == 0
+            || endpoint.wg_listen_port != quote.src_port
+        {
+            continue;
+        }
+        // #19234: isolate PMTU learning to the endpoint's transport routing
+        // instance so an arrival in another VRF cannot poison this tunnel.
+        if transport_instance_of_table(&endpoint.transport_table) != ingress_instance {
+            continue;
+        }
+        let Some(pubkey) = engine.peer_for_endpoint_ip_port(quoted_dst_ip, quote.dst_port) else {
             continue;
         };
         // Resolve the quoted peer's physical route exactly as
-        // the encap and PTB consumers do. This local interface /
-        // static-route MTU is the maximum credible outer PMTU;
-        // the peer's learned value must never exceed it.
-        // Only route/interface MTU is consumed here, not the neighbor MAC.
-        let outer = outer_physical_egress_resolution(forwarding, endpoint, quoted_dst, None);
-        let physical_ifindex = outer_egress_ifindex_for_fallback(
-            endpoint.logical_ifindex,
+        // the encap and PTB consumers do, threading `dynamic_neighbors` so
+        // ECMP next-hop selection sees live underlay reachability. This
+        // local interface / static-route MTU is the maximum credible outer
+        // PMTU; the peer's learned value must never exceed it.
+        let outer = outer_physical_egress_resolution(
             forwarding,
-            &outer,
+            endpoint,
+            quoted_dst_ip,
+            dynamic_neighbors,
         );
+        // #19234: the PTB destination (equal to quoted outer source) must
+        // match the outer source address this WG endpoint actually uses for
+        // that peer (configured IPv6 source, or primary/secondary IPv6 on
+        // the resolved underlay egress / ECMP route members when unspecified),
+        // never an unrelated local IP or NoRoute fallback.
+        if !wg_underlay_v6_source_matches(
+            forwarding,
+            endpoint,
+            &outer,
+            quote.quoted_dst,
+            quote.outer_dst_local,
+        ) {
+            continue;
+        }
+        let physical_ifindex =
+            outer_egress_ifindex_for_fallback(endpoint.logical_ifindex, forwarding, &outer);
         let local_mtu = outer_physical_egress_base_mtu(forwarding, physical_ifindex, &outer);
-        engine.note_peer_pmtu(&pubkey, advertised, outer_v6, local_mtu, now_ns);
-        crate::afxdp::wg::counters::WgCounters::bump(&engine.counters().pmtu_learned);
-        return WgPtbOutcome::Learned;
+        if engine.note_peer_pmtu(&pubkey, quote.advertised, true, local_mtu, now_ns) {
+            crate::afxdp::wg::counters::WgCounters::bump(&engine.counters().pmtu_learned);
+            return WgPtbOutcome::Learned;
+        }
+        return WgPtbOutcome::Ignored;
     }
     WgPtbOutcome::Ignored
 }

@@ -111,13 +111,22 @@ pub(super) fn flowless_local_delivery_verdict(
         None
     };
     // Host-inbound admission FIRST, then the lo0 host-bound filter (#3485
-    // order). dst_port = 0 (no L4) and the frame-derived `extra`
-    // (l4_present = false) so a port-bearing admit / lo0 term cannot match a
-    // fragment; the ICMP first-L4-byte is 0 (absent), so the #3171 ICMP/ND
-    // global accept does not falsely exempt a fragment whose type we cannot read.
+    // order). dst_port = 0 (no L4). When `!extra.l4_present` (non-first
+    // fragment or truncated ICMP/TCP L4) or `extra.is_fragment` (any IPv4/
+    // IPv6 fragment per `is_term_fragment`), pass 0 as the ICMP first-L4
+    // byte so the #3171 ICMP/ND global accept never exempts fragmented or
+    // unreadable-L4 traffic; for whole unfragmented ICMP/ICMPv6 packets
+    // (such as ICMP errors taking the flowless arm per #3290/#5690), pass
+    // the verified `extra.icmp_type` for #3171 parity with the flow-backed
+    // arm (`poll_descriptor/mod.rs`) and kernel nft chain (#19234).
     // #15951 fold: the service gate judges the POST-translation destination
     // (`policy_flow.dst_ip`, #9529 parity with the flow-backed arms), while the
     // lo0 filter stays on the WIRE flow (Junos filters are pre-NAT).
+    let icmp_first_l4_byte = if extra.l4_present && !extra.is_fragment {
+        extra.icmp_type
+    } else {
+        0
+    };
     match host_inbound_gated_lo0_action(
         forwarding,
         logical_ingress_ifindex,
@@ -125,7 +134,7 @@ pub(super) fn flowless_local_delivery_verdict(
         policy_flow.dst_ip,
         0,
         matches!(policy_flow.dst_ip, IpAddr::V6(_)),
-        0,
+        icmp_first_l4_byte,
         extra,
         flow,
         meta,
