@@ -34,6 +34,7 @@ package flowexport
 // copy per flow unnoticed.
 
 import (
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,15 @@ type enrichmentStats struct {
 	estimatedDurations  uint64 // close records with no creation stamp
 	clockSkewClamped    uint64 // creation stamps clamped to close time
 	routeMaskUnresolved uint64 // route-mask halves exported as unresolved 0
+}
+
+// rejectedFlowNode is an intrusive doubly-linked list node for
+// exporterCore.rejectedFlows (#19279): O(1) insert, O(1) close removal,
+// and O(1) oldest-first FIFO eviction at 56 bytes/node (one 64B cache line).
+type rejectedFlowNode struct {
+	key  FlowKey
+	prev *rejectedFlowNode
+	next *rejectedFlowNode
 }
 
 // exporterCore holds the protocol-independent exporter state and the
@@ -78,9 +88,14 @@ type exporterCore struct {
 	// the complementary decision, including interface/zone rejection.
 	// Together they distinguish both decided outcomes from a genuinely
 	// orphan close, which alone may consume a close-time fallback slot.
-	sampledMu     sync.Mutex
-	sampledFlows  map[FlowKey]struct{}
-	rejectedFlows map[FlowKey]struct{}
+	sampledMu         sync.Mutex
+	sampledFlows      map[FlowKey]struct{}
+	rejectedFlows     map[FlowKey]*rejectedFlowNode
+	rejectedHead      *rejectedFlowNode // oldest rejected open decision
+	rejectedTail      *rejectedFlowNode // newest rejected open decision
+	rejectedMax       int               // <= 0 uses rejectedFlowsMax (test seam)
+	rejectedEvictions atomic.Uint64     // cap-driven oldest-first evictions (#19279)
+	lastRejWarn       time.Time         // monotonic-safe timestamp of last cap warning
 
 	batch flowBatch
 	conns *collectorConns
@@ -279,6 +294,30 @@ func (c *exporterCore) RouteMaskUnresolved() uint64 {
 // future creation timestamp was clamped to the close time (#13305).
 func (c *exporterCore) ClockSkewClamped() uint64 { return c.clockSkewClamped.Load() }
 
+// IdleMarkerEvictions returns the cumulative count of sampled-idle
+// markers evicted oldest-first at capacity (#19279).
+func (c *exporterCore) IdleMarkerEvictions() uint64 {
+	if c.tracker == nil {
+		return 0
+	}
+	return c.tracker.IdleEvictions()
+}
+
+// IdleMarkerExpired returns the cumulative count of stale sampled-idle
+// markers swept after exceeding the unconfirmed idle-marker max age (#19279).
+func (c *exporterCore) IdleMarkerExpired() uint64 {
+	if c.tracker == nil {
+		return 0
+	}
+	return c.tracker.IdleExpired()
+}
+
+// RejectedFlowEvictions returns the cumulative count of rejected-open
+// decisions evicted oldest-first at capacity (#19279).
+func (c *exporterCore) RejectedFlowEvictions() uint64 {
+	return c.rejectedEvictions.Load()
+}
+
 // BatchDepth returns the current number of flow records pending in the
 // export batch (both families combined). Normally near 0 -- the Run
 // goroutine drains every 100ms (#3747).
@@ -347,7 +386,7 @@ func (c *exporterCore) CloseFlow(key FlowKey) (sampled bool, basePkts, baseBytes
 	c.sampledMu.Lock()
 	_, inSampledSet := c.sampledFlows[key]
 	delete(c.sampledFlows, key)
-	delete(c.rejectedFlows, key)
+	c.removeRejectedLocked(key)
 	c.sampledMu.Unlock()
 	return tracked || inSampledSet, basePkts, baseBytes, baseRevPkts, baseRevBytes
 }
@@ -436,7 +475,8 @@ func (c *exporterCore) SampledKeys() []FlowKey {
 	return keys
 }
 
-// RejectedKeys snapshots the open-time rejection set (nil when empty).
+// RejectedKeys snapshots the open-time rejection set in oldest-to-newest
+// order (nil when empty), preserving eviction order across rebuilds (#19279).
 func (c *exporterCore) RejectedKeys() []FlowKey {
 	c.sampledMu.Lock()
 	defer c.sampledMu.Unlock()
@@ -444,27 +484,104 @@ func (c *exporterCore) RejectedKeys() []FlowKey {
 		return nil
 	}
 	keys := make([]FlowKey, 0, len(c.rejectedFlows))
-	for k := range c.rejectedFlows {
-		keys = append(keys, k)
+	for n := c.rejectedHead; n != nil; n = n.next {
+		keys = append(keys, n.key)
 	}
 	return keys
 }
 
-// AbsorbSampledInto transfers every open-state key this exporter holds
-// (tracker keys plus close-only sampled and rejected marks) into dst via
-// TransferFlowStateTo. Used when dst replaces this exporter (#16742).
+// AbsorbSampledInto bulk-transfers every open-state key this exporter holds
+// (tracker live flows + idle markers plus close-only sampled and rejected
+// marks) into dst in bounded lock holds with pre-sized empty destination
+// maps, preserving #17834 destination-wins precedence and FIFO/LRU order.
+// Used when dst replaces this exporter (#16742, #19279).
 func (c *exporterCore) AbsorbSampledInto(dst *exporterCore) {
 	if dst == nil || dst == c {
 		return
 	}
-	for _, key := range c.TrackedKeys() {
-		c.TransferFlowStateTo(dst, key)
+	if c.tracker != nil && dst.tracker != nil {
+		dst.tracker.absorbFrom(c.tracker)
+	} else if c.tracker != nil && dst.tracker == nil {
+		if keys := c.tracker.Keys(); len(keys) > 0 {
+			dst.absorbSampledKeys(keys)
+		}
 	}
-	for _, key := range c.SampledKeys() {
-		c.TransferFlowStateTo(dst, key)
+	if sampled := c.SampledKeys(); len(sampled) > 0 {
+		if dst.tracker != nil && c.tracker == nil {
+			dst.tracker.absorbSampledKeys(sampled)
+		} else {
+			dst.absorbSampledKeys(sampled)
+		}
 	}
-	for _, key := range c.RejectedKeys() {
-		c.TransferFlowStateTo(dst, key)
+	if rejected := c.RejectedKeys(); len(rejected) > 0 {
+		dst.absorbRejectedKeys(rejected)
+	}
+}
+
+func (c *exporterCore) absorbSampledKeys(keys []FlowKey) {
+	c.sampledMu.Lock()
+	defer c.sampledMu.Unlock()
+	if c.tracker == nil && len(c.sampledFlows) == 0 {
+		c.sampledFlows = make(map[FlowKey]struct{}, len(keys))
+	}
+	for _, key := range keys {
+		c.removeRejectedLocked(key)
+		if c.tracker == nil {
+			c.sampledFlows[key] = struct{}{}
+		}
+	}
+}
+
+func (c *exporterCore) absorbRejectedKeys(keys []FlowKey) {
+	if c.tracker != nil {
+		keys = c.tracker.filterUntracked(keys)
+		if len(keys) == 0 {
+			return
+		}
+	}
+	var warnEvict bool
+	var warnEvictions uint64
+	var warnCap int
+	func() {
+		c.sampledMu.Lock()
+		defer c.sampledMu.Unlock()
+		limit := c.rejectedCap()
+		if len(c.rejectedFlows) == 0 {
+			capHint := len(keys)
+			if capHint > limit {
+				capHint = limit
+			}
+			c.rejectedFlows = make(map[FlowKey]*rejectedFlowNode, capHint)
+		}
+		var evicted uint64
+		for _, key := range keys {
+			if _, sampled := c.sampledFlows[key]; sampled {
+				continue
+			}
+			if _, exists := c.rejectedFlows[key]; exists {
+				continue
+			}
+			for len(c.rejectedFlows) >= limit && c.rejectedHead != nil {
+				oldest := c.rejectedHead
+				delete(c.rejectedFlows, oldest.key)
+				c.unlinkRejectedLocked(oldest)
+				evicted++
+			}
+			node := &rejectedFlowNode{key: key}
+			c.rejectedFlows[key] = node
+			c.pushRejectedTailLocked(node)
+		}
+		if evicted > 0 {
+			warnEvictions = c.rejectedEvictions.Add(evicted)
+			if c.shouldWarnRejEvictLocked() {
+				warnEvict = true
+				warnCap = limit
+			}
+		}
+	}()
+	if warnEvict {
+		slog.Warn("flowexport: rejected-flow cache at capacity; evicted oldest entry",
+			"cap", warnCap, "evictions", warnEvictions)
 	}
 }
 
@@ -473,7 +590,7 @@ func (c *exporterCore) AbsorbSampledInto(dst *exporterCore) {
 // carry that fact in the tracker; close-only exporters use this set.
 func (c *exporterCore) MarkFlowSampledAtOpen(key FlowKey) {
 	c.sampledMu.Lock()
-	delete(c.rejectedFlows, key)
+	c.removeRejectedLocked(key)
 	if c.tracker == nil {
 		if c.sampledFlows == nil {
 			c.sampledFlows = make(map[FlowKey]struct{})
@@ -484,33 +601,109 @@ func (c *exporterCore) MarkFlowSampledAtOpen(key FlowKey) {
 }
 
 // rejectedFlowsMax bounds rejected open decisions retained by one
-// exporter (#17815 fold of the #16747 idle-marker ceiling). Keys are
-// normally removed at close, but close events can be lost after the
-// open was observed; without a ceiling the set would grow toward one
-// key per live session for the daemon's lifetime. At the cap the set
-// is cleared and later closes for evicted keys degrade to the pre-fix
-// close-fallback decision rather than leaking memory.
-const rejectedFlowsMax = 8192
+// exporter (#17815, #19279). Sized to match DEFAULT_MAX_SESSIONS (131072
+// in userspace-dp/src/session/mod.rs) so concurrent unselected sessions
+// under 1-in-N sampling never exhaust the table under normal operation.
+// If the ceiling is exceeded (e.g., lost SESSION_CLOSE events), only the
+// oldest entry is evicted in FIFO order (never a wholesale clear), each
+// eviction increments rejectedEvictions, and a rate-limited warning is
+// logged.
+const rejectedFlowsMax = 131072
+
+func (c *exporterCore) rejectedCap() int {
+	if c.rejectedMax > 0 {
+		return c.rejectedMax
+	}
+	return rejectedFlowsMax
+}
+
+func (c *exporterCore) pushRejectedTailLocked(n *rejectedFlowNode) {
+	n.prev = c.rejectedTail
+	n.next = nil
+	if c.rejectedTail != nil {
+		c.rejectedTail.next = n
+	} else {
+		c.rejectedHead = n
+	}
+	c.rejectedTail = n
+}
+
+func (c *exporterCore) unlinkRejectedLocked(n *rejectedFlowNode) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		c.rejectedHead = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.rejectedTail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+func (c *exporterCore) removeRejectedLocked(key FlowKey) {
+	n, ok := c.rejectedFlows[key]
+	if !ok {
+		return
+	}
+	delete(c.rejectedFlows, key)
+	c.unlinkRejectedLocked(n)
+}
+
+func (c *exporterCore) shouldWarnRejEvictLocked() bool {
+	now := time.Now()
+	if !c.lastRejWarn.IsZero() && now.Sub(c.lastRejWarn) < capEvictWarnInterval {
+		return false
+	}
+	c.lastRejWarn = now
+	return true
+}
 
 // MarkFlowRejectedAtOpen remembers that an observed open was not selected
 // by this instance. Its close is decided already and must not consume a
-// close-fallback slot (#17815). At rejectedFlowsMax the retained set is
-// cleared before inserting (the idle-marker hard-ceiling idiom).
+// close-fallback slot (#17815). At rejectedCap() only the oldest entry
+// is evicted in FIFO order, counted in rejectedEvictions, and logged
+// with rate limiting (#19279).
 func (c *exporterCore) MarkFlowRejectedAtOpen(key FlowKey) {
 	if c.tracker != nil && c.tracker.Has(key) {
 		return
 	}
+	var warnEvict bool
+	var warnEvictions uint64
+	var warnCap int
 	c.sampledMu.Lock()
 	if _, sampled := c.sampledFlows[key]; !sampled {
 		if c.rejectedFlows == nil {
-			c.rejectedFlows = make(map[FlowKey]struct{})
+			c.rejectedFlows = make(map[FlowKey]*rejectedFlowNode)
 		}
-		if _, exists := c.rejectedFlows[key]; !exists && len(c.rejectedFlows) >= rejectedFlowsMax {
-			clear(c.rejectedFlows)
+		if _, exists := c.rejectedFlows[key]; !exists {
+			limit := c.rejectedCap()
+			var evicted uint64
+			for len(c.rejectedFlows) >= limit && c.rejectedHead != nil {
+				oldest := c.rejectedHead
+				delete(c.rejectedFlows, oldest.key)
+				c.unlinkRejectedLocked(oldest)
+				evicted++
+			}
+			if evicted > 0 {
+				warnEvictions = c.rejectedEvictions.Add(evicted)
+				if c.shouldWarnRejEvictLocked() {
+					warnEvict = true
+					warnCap = limit
+				}
+			}
+			node := &rejectedFlowNode{key: key}
+			c.rejectedFlows[key] = node
+			c.pushRejectedTailLocked(node)
 		}
-		c.rejectedFlows[key] = struct{}{}
 	}
 	c.sampledMu.Unlock()
+	if warnEvict {
+		slog.Warn("flowexport: rejected-flow cache at capacity; evicted oldest entry",
+			"cap", warnCap, "evictions", warnEvictions)
+	}
 }
 
 // TrackFlowOpen registers a flow for active/inactive tracking (#15655);

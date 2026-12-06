@@ -199,18 +199,27 @@ func TestIdleMarkerBounded16747(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewExporter: %v", err)
 	}
+	defer e.Close()
+	// Use a small per-tracker cap so this bound regression exercises overflow
+	// quickly without uint16 port wrap; default 131072 ceiling is tested in
+	// idle_marker_cap_19279_test.go.
+	const testCap = 1024
+	e.tracker.idleMax = testCap
 	start := time.Unix(1_700_000_000, 0)
-	total := idleMarkerMax + 512
+	total := testCap + 512
 	for i := range total {
 		key := FlowKey{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: uint16(1000 + i), DstPort: 80, Protocol: 6}
 		e.TrackFlowOpen(key, start)
 		e.TouchFlowBidirectional(key, start.Add(time.Second), 1, 100, 0, 0)
 		e.CollectDueExports(start.Add(20 * time.Second))
-		if got := e.tracker.IdleLen(); got > idleMarkerMax {
-			t.Fatalf("idle markers = %d after %d expiries, want <= %d (unbounded leak)", got, i+1, idleMarkerMax)
+		if got := e.tracker.IdleLen(); got > testCap {
+			t.Fatalf("idle markers = %d after %d expiries, want <= %d (unbounded leak)", got, i+1, testCap)
 		}
 	}
-	if got := len(e.TrackedKeys()); got > idleMarkerMax {
-		t.Fatalf("TrackedKeys = %d, want <= %d", got, idleMarkerMax)
+	if got := len(e.TrackedKeys()); got != testCap {
+		t.Fatalf("TrackedKeys = %d, want %d (oldest-first eviction retains cap)", got, testCap)
+	}
+	if got := e.IdleMarkerEvictions(); got != 512 {
+		t.Fatalf("IdleMarkerEvictions = %d, want 512", got)
 	}
 }

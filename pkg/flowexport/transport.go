@@ -919,6 +919,10 @@ type ExporterBatchStats struct {
 	RouteMaskUnresolved uint64 `json:"route_mask_unresolved"`
 	EstimatedDurations  uint64 `json:"estimated_durations"`
 	ClockSkewClamped    uint64 `json:"clock_skew_clamped"`
+	// Bounded flow-state cache eviction/expiry counters (#19279).
+	IdleMarkerEvictions   uint64 `json:"idle_marker_evictions"`
+	IdleMarkerExpired     uint64 `json:"idle_marker_expired"`
+	RejectedFlowEvictions uint64 `json:"rejected_flow_evictions"`
 }
 
 // SamplingStatsSnapshot is one sampling instance's exported decision totals.

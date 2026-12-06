@@ -558,10 +558,13 @@ An observed but unselected open is also remembered in `rejectedFlows`,
 so its close is not mistaken for an orphan and cannot consume another
 sampling slot. Repeated local/HA sync opens and updates are idempotent
 per protocol instance; same-key replacement exporters inherit these
-decisions. The rejected set is bounded at 8192 keys per exporter:
-inserting a novel key at the cap clears the set before retaining that
-key. A later close for a cleared rejection follows the existing orphan
-close-fallback behavior (#16742). The SESSION_CLOSE callbacks
+decisions. The rejected set is bounded at `rejectedFlowsMax` (131,072
+keys per exporter, matching the dataplane's `DEFAULT_MAX_SESSIONS` ceiling,
+#19279): inserting a novel key at the cap evicts only the oldest entry in
+FIFO order (never a wholesale clear), increments `RejectedFlowEvictions()`,
+and emits a rate-limited warning log. A later close for an evicted
+rejection follows the existing orphan close-fallback behavior (#16742).
+The SESSION_CLOSE callbacks
 (`flowExportCallback` / `ipfixExportCallback`) skip SESSION_OPEN records,
 and make no second 1-in-N decision at close for selected or retained-rejected
 opens; selected groups queue `ExportSessionCloseRemainder`.
@@ -572,8 +575,9 @@ another sampling slot; selected groups queue `ExportSessionCloseRemainder`,
 while rejected opens export nothing. Same-key replacements inherit live
 decision state, with daemon admission/close processing serialized against
 the carry-and-publish transition. When no state remains — for example, the
-open was never delivered or its rejected marker was evicted at the 8192-key
-cap — the existing #16742 close-time fallback makes one sampling decision
+open was never delivered or its rejected marker was evicted oldest-first at
+the 131,072-key cap (#19279) — the existing #16742 close-time fallback makes
+one sampling decision
 and exports only if selected. Exporter retirement without a same-key
 replacement likewise leaves the new exporter to treat a close as an orphan.
 
@@ -595,10 +599,14 @@ close-only export. With a tracker:
   `Keys()`/`Has()` retain the marker for live polling; counter progress
   re-arms the flow with the marker's baselines. While the marker remains,
   the eventual close still consumes the selected open decision and does
-  not sample again. If marker eviction clears it at the 8192-key cap, the
-  eventual close instead follows the #16742 orphan-close fallback with no
-  inactive-final baselines; if selected, it may export counters already
-  covered by the inactive final again.
+  not sample again. The marker set is bounded at `idleMarkerMax` (131,072
+  per tracker, matching `DEFAULT_MAX_SESSIONS`, #19279) with LRU/FIFO
+  ordering: live-feed polls refresh marker recency, stale unconfirmed
+  markers past `defaultIdleMarkerMaxAge` (2 h) are swept from the oldest
+  end (`IdleMarkerExpired()`), and if the ceiling is still reached only
+  the single oldest marker is evicted (`IdleMarkerEvictions()` +
+  rate-limited warning, never a wholesale clear). Only an individually
+  evicted marker falls back to #16742 without inactive-final baselines.
 - *Real close*: `CloseFlow` atomically forgets a tracked flow or retained
   idle marker and returns its last-export baselines; `ExportSessionCloseRemainder`
   queues only the unexported remainder (lifetime counters minus baselines,
@@ -1420,9 +1428,17 @@ Inactive expiry emits a flow's final record and removes it from the live
 tracker, but the session itself may still be alive in the dataplane
 (SSH, DB pools, keepalives routinely idle past the 15 s default). The
 tracker therefore retains a **bounded sampled-idle marker**
-(`idleMarkerMax` = 8192 per tracker, cleared wholesale at the cap) holding
-the final record's cumulative baselines and the record template.
-`Keys()`/`Has()` include marker keys, so the daemon live feed keeps
+(`idleMarkerMax` = 131,072 per tracker, matching `DEFAULT_MAX_SESSIONS`,
+#19279) holding the final record's cumulative baselines and template in an
+intrusive LRU/FIFO doubly-linked list. Live-feed polls (`Touch` /
+`TouchBidirectional`) refresh recency for open idle sessions so they stay
+at the MRU tail; unconfirmed markers whose `SESSION_CLOSE` was lost age
+out past `defaultIdleMarkerMaxAge` (2 h, counted in `IdleMarkerExpired()`),
+and crossing the cap evicts only the oldest entry at the head (counted in
+`IdleMarkerEvictions()` with a rate-limited `slog.Warn` — never a
+wholesale `clear()`). `Keys()`/`Has()` include marker keys (walked
+oldest-to-newest so `AbsorbSampledInto` preserves eviction order across
+rebuilds), so the daemon live feed keeps
 polling them: a `Touch`/`TouchBidirectional` showing per-field cumulative
 progress (any one counter advancing, #17804 — not the forward+reverse
 sums, which a backwards-racing mirror field can hold flat) re-arms a live

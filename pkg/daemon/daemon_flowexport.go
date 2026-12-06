@@ -223,6 +223,9 @@ type flowExporter interface {
 	RouteMaskUnresolved() uint64
 	EstimatedDurations() uint64
 	ClockSkewClamped() uint64
+	IdleMarkerEvictions() uint64
+	IdleMarkerExpired() uint64
+	RejectedFlowEvictions() uint64
 	AbsorbSampledInto(dst flowExporter)
 
 	// Test surface (see comment above); not called by production code.
@@ -273,8 +276,11 @@ func (w v9Exporter) HandoffDropped() uint64  { return w.e.HandoffDropped() }
 func (w v9Exporter) RouteMaskUnresolved() uint64 {
 	return w.e.RouteMaskUnresolved()
 }
-func (w v9Exporter) EstimatedDurations() uint64 { return w.e.EstimatedDurations() }
-func (w v9Exporter) ClockSkewClamped() uint64   { return w.e.ClockSkewClamped() }
+func (w v9Exporter) EstimatedDurations() uint64    { return w.e.EstimatedDurations() }
+func (w v9Exporter) ClockSkewClamped() uint64      { return w.e.ClockSkewClamped() }
+func (w v9Exporter) IdleMarkerEvictions() uint64   { return w.e.IdleMarkerEvictions() }
+func (w v9Exporter) IdleMarkerExpired() uint64     { return w.e.IdleMarkerExpired() }
+func (w v9Exporter) RejectedFlowEvictions() uint64 { return w.e.RejectedFlowEvictions() }
 func (w v9Exporter) CollectDueExports(now time.Time) []flowexport.FlowRecord {
 	return w.e.CollectDueExports(now)
 }
@@ -333,8 +339,11 @@ func (w ipfixExporter) HandoffDropped() uint64  { return w.e.HandoffDropped() }
 func (w ipfixExporter) RouteMaskUnresolved() uint64 {
 	return w.e.RouteMaskUnresolved()
 }
-func (w ipfixExporter) EstimatedDurations() uint64 { return w.e.EstimatedDurations() }
-func (w ipfixExporter) ClockSkewClamped() uint64   { return w.e.ClockSkewClamped() }
+func (w ipfixExporter) EstimatedDurations() uint64    { return w.e.EstimatedDurations() }
+func (w ipfixExporter) ClockSkewClamped() uint64      { return w.e.ClockSkewClamped() }
+func (w ipfixExporter) IdleMarkerEvictions() uint64   { return w.e.IdleMarkerEvictions() }
+func (w ipfixExporter) IdleMarkerExpired() uint64     { return w.e.IdleMarkerExpired() }
+func (w ipfixExporter) RejectedFlowEvictions() uint64 { return w.e.RejectedFlowEvictions() }
 func (w ipfixExporter) CollectDueExports(now time.Time) []flowexport.FlowRecord {
 	return w.e.CollectDueExports(now)
 }
@@ -1255,19 +1264,22 @@ func (d *Daemon) FlowExportBatchStats() []flowexport.ExporterBatchStats {
 			for _, g := range b.groups {
 				flows, packets := g.exp.Stats()
 				out = append(out, flowexport.ExporterBatchStats{
-					Protocol:            ff.name,
-					Instance:            g.ec.InstanceName,
-					Template:            g.ec.TemplateName,
-					Family:              flowExportAddressFamily(g.ec.GroupIsV6),
-					Depth:               g.exp.BatchDepth(),
-					MaxDepth:            g.exp.BatchMaxDepth(),
-					Dropped:             g.exp.BatchDropped(),
-					ExportedFlows:       flows,
-					ExportedPackets:     packets,
-					HandoffDropped:      g.exp.HandoffDropped(),
-					RouteMaskUnresolved: g.exp.RouteMaskUnresolved(),
-					EstimatedDurations:  g.exp.EstimatedDurations(),
-					ClockSkewClamped:    g.exp.ClockSkewClamped(),
+					Protocol:              ff.name,
+					Instance:              g.ec.InstanceName,
+					Template:              g.ec.TemplateName,
+					Family:                flowExportAddressFamily(g.ec.GroupIsV6),
+					Depth:                 g.exp.BatchDepth(),
+					MaxDepth:              g.exp.BatchMaxDepth(),
+					Dropped:               g.exp.BatchDropped(),
+					ExportedFlows:         flows,
+					ExportedPackets:       packets,
+					HandoffDropped:        g.exp.HandoffDropped(),
+					RouteMaskUnresolved:   g.exp.RouteMaskUnresolved(),
+					EstimatedDurations:    g.exp.EstimatedDurations(),
+					ClockSkewClamped:      g.exp.ClockSkewClamped(),
+					IdleMarkerEvictions:   g.exp.IdleMarkerEvictions(),
+					IdleMarkerExpired:     g.exp.IdleMarkerExpired(),
+					RejectedFlowEvictions: g.exp.RejectedFlowEvictions(),
 				})
 			}
 		}
