@@ -374,6 +374,121 @@ else
 	bad "pool_session_count failed single-exec or POOL_QUERY_ERR preservation across command substitution"
 fi
 
+# #19540: pool_session_count fallback scratch uses ${TMPDIR:-/var/worktrees/.cache/tmpdir},
+# creates a fresh non-existent TMPDIR, cleans up its temp file, and fails closed if
+# scratch creation fails (never defaulting to /tmp or redirecting stderr to "").
+psc_fallback_ok=0
+(
+	# shellcheck disable=SC1090
+	source <(awk '/^pool_session_count\(\) \{$/,/^}$/' "$TF")
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_SRC=10.0.62.240
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_NAT_ADDR=172.16.80.12
+	POOL_QUERY_ERR=""
+	POOL_QUERY_ERR_FILE=""
+	fresh_tmpdir="$TMP_DIR/fresh-pool-tmpdir-19540"
+	rm -rf "$fresh_tmpdir"
+	export TMPDIR="$fresh_tmpdir"
+	during_count_file="$TMP_DIR/psc-during.count"
+	rm -f "$during_count_file"
+	incus() {
+		find "$fresh_tmpdir" -maxdepth 1 -name 'xpf-pool-query-err.*' 2>/dev/null | wc -l >"$during_count_file"
+		echo "error: admission slot budget full" >&2
+		return 1
+	}
+	res=$(pool_session_count fw0)
+	during_subshell=$(cat "$during_count_file" 2>/dev/null || echo 0)
+	leftovers_subshell=$(find "$fresh_tmpdir" -maxdepth 1 -name 'xpf-pool-query-err.*' 2>/dev/null | wc -l)
+	pool_session_count fw0 >/dev/null
+	during_direct=$(cat "$during_count_file" 2>/dev/null || echo 0)
+	leftovers_direct=$(find "$fresh_tmpdir" -maxdepth 1 -name 'xpf-pool-query-err.*' 2>/dev/null | wc -l)
+	[[ "$res" == VOID && -d "$fresh_tmpdir" &&
+		"$during_subshell" -eq 1 && "$leftovers_subshell" -eq 0 &&
+		"$during_direct" -eq 1 && "$leftovers_direct" -eq 0 &&
+		"$POOL_QUERY_ERR" == *"admission slot budget full"* ]]
+) && psc_fallback_ok=1
+if [[ "$psc_fallback_ok" == 1 ]]; then
+	ok "#19540: pool_session_count fallback creates fresh TMPDIR, writes stderr inside it, and cleans up"
+else
+	bad "#19540: pool_session_count fallback failed fresh TMPDIR creation, stderr capture, or cleanup"
+fi
+
+psc_failclosed_ok=0
+(
+	# shellcheck disable=SC1090
+	source <(awk '/^pool_session_count\(\) \{$/,/^}$/' "$TF")
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_SRC=10.0.62.240
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_NAT_ADDR=172.16.80.12
+	# shellcheck disable=SC2034 # reset before sourcing fallback failure test
+	POOL_QUERY_ERR=""
+	POOL_QUERY_ERR_FILE=""
+	not_a_dir="$TMP_DIR/not-a-dir-19540"
+	: >"$not_a_dir"
+	export TMPDIR="$not_a_dir"
+	incus_called="$TMP_DIR/psc-failclosed.called"
+	rm -f "$incus_called"
+	incus() {
+		: >"$incus_called"
+		echo "Total sessions: 0"
+	}
+	out=""
+	if out=$(pool_session_count fw0 2>/dev/null); then
+		exit 1
+	fi
+	[[ -z "$out" && ! -e "$incus_called" ]]
+) && psc_failclosed_ok=1
+if [[ "$psc_failclosed_ok" == 1 ]]; then
+	ok "#19540: pool_session_count fallback fails closed when TMPDIR cannot be created"
+else
+	bad "#19540: pool_session_count fallback did not fail closed on unwritable/file TMPDIR"
+fi
+
+psc_mktemp_failclosed_ok=0
+(
+	# shellcheck disable=SC1090
+	source <(awk '/^pool_session_count\(\) \{$/,/^}$/' "$TF")
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_SRC=10.0.62.240
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_NAT_ADDR=172.16.80.12
+	# shellcheck disable=SC2034 # reset before sourcing fallback failure test
+	POOL_QUERY_ERR=""
+	POOL_QUERY_ERR_FILE=""
+	valid_tmpdir="$TMP_DIR/valid-mktemp-fail-19540"
+	mkdir -p "$valid_tmpdir"
+	export TMPDIR="$valid_tmpdir"
+	incus_called="$TMP_DIR/psc-mktemp-failclosed.called"
+	rm -f "$incus_called"
+	# shellcheck disable=SC2329 # invoked by sourced pool_session_count
+	mktemp() { return 1; }
+	incus() {
+		: >"$incus_called"
+		echo "Total sessions: 0"
+	}
+	out=""
+	if out=$(pool_session_count fw0 2>/dev/null); then
+		exit 1
+	fi
+	[[ -z "$out" && ! -e "$incus_called" ]]
+) && psc_mktemp_failclosed_ok=1
+if [[ "$psc_mktemp_failclosed_ok" == 1 ]]; then
+	ok "#19540: pool_session_count fallback fails closed when mktemp fails under a valid TMPDIR"
+else
+	bad "#19540: pool_session_count fallback did not fail closed when mktemp failed"
+fi
+
+# shellcheck disable=SC2016 # literal shell expressions in test-failover.sh
+if grep -Pzq '(?m)^mkdir -p "\$\{TMPDIR:-/var/worktrees/\.cache/tmpdir\}"\nPOOL_QUERY_ERR_FILE=\$\(mktemp "\$\{TMPDIR:-/var/worktrees/\.cache/tmpdir\}/xpf-pool-query-err\.XXXXXX"\)$' "$TF" &&
+   grep -Pzq '(?m)^[ \t]+mkdir -p "\$\{TMPDIR:-/var/worktrees/\.cache/tmpdir\}" \|\| return 1\n[ \t]+err_tmp=\$\(mktemp "\$\{TMPDIR:-/var/worktrees/\.cache/tmpdir\}/xpf-pool-query-err\.XXXXXX"\) \|\| return 1$' <<<"$psc_fn" &&
+   ! awk '!/^[[:space:]]*#/ && index($0, "TMPDIR:" "-/tmp") { found=1; exit } END { exit !found }' "$TF"; then
+	ok "#19540: test-failover.sh creates and pins pool-query scratch under TMPDIR:-/var/worktrees/.cache/tmpdir"
+else
+	bad "#19540: test-failover.sh still uses forbidden /tmp TMPDIR fallback or lacks guarded pinned pool-query scratch"
+fi
+
 # Behavioral checks for failover_poll_pool_sessions.
 poll_run_sequence() {
 	local seq_file="$TMP_DIR/poll.seq" count_file="$TMP_DIR/poll.calls"

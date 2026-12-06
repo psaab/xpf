@@ -1833,7 +1833,8 @@ POOL_LAN_IF="${POOL_LAN_IF:-$(incus exec "$CLUSTER_LAN_HOST" -- \
 # what separates "ran and found none" from "did not run".
 # POOL_QUERY_ERR carries the last query's stderr, so a VOID can say WHY.
 POOL_QUERY_ERR=""
-POOL_QUERY_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/xpf-pool-query-err.XXXXXX")
+mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+POOL_QUERY_ERR_FILE=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-pool-query-err.XXXXXX")
 pool_query_err_sync() {
 	if [[ -n "${POOL_QUERY_ERR_FILE:-}" && -r "$POOL_QUERY_ERR_FILE" ]]; then
 		POOL_QUERY_ERR=$(cat "$POOL_QUERY_ERR_FILE" 2>/dev/null || true)
@@ -1852,7 +1853,8 @@ pool_session_count() {
 	# POOL_QUERY_ERR_FILE (#19205).
 	err_tmp="${POOL_QUERY_ERR_FILE:-}"
 	if [[ -z "$err_tmp" ]]; then
-		err_tmp=$(mktemp "${TMPDIR:-/tmp}/xpf-pool-query-err.XXXXXX")
+		mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" || return 1
+		err_tmp=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-pool-query-err.XXXXXX") || return 1
 	fi
 	out=$(incus exec "$node" -- cli -c \
 		"show security flow session source-prefix ${POOL_SRC}" </dev/null 2>"$err_tmp" || true)
