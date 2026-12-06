@@ -103,7 +103,7 @@ pub(super) fn service_exact_prepared_queue_direct(
         }
     }
     if binding.scratch.scratch_exact_prepared_tx.is_empty() {
-        return ExactServiceOutcome::NoProgress;
+        return ExactServiceOutcome::EmptyBuild;
     }
 
     if cfg!(feature = "debug-log") {
@@ -335,7 +335,7 @@ fn service_exact_prepared_queue_direct_flow_fair(
         }
     }
     if binding.scratch.scratch_prepared_tx.is_empty() {
-        return ExactServiceOutcome::NoProgress;
+        return ExactServiceOutcome::EmptyBuild;
     }
 
     if cfg!(feature = "debug-log") {

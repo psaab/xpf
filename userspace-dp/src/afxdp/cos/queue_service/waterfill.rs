@@ -47,8 +47,8 @@ pub(super) fn defer_v_min_skipped_waterfill_queue(
 
 /// hb166 T-2: undo the Phase-1 waterfill honor for a queue that was
 /// SELECTED via the Phase-1 honored walk but transmitted zero bytes (TX
-/// ring full / no free UMEM frame / frame-build Drop →
-/// `ExactServiceOutcome::NoProgress`).
+/// ring full / no free UMEM frame / frame-build Drop / empty build →
+/// `ExactServiceOutcome::NoProgress` or `ExactServiceOutcome::EmptyBuild`).
 ///
 /// The waterfill selector commits the honor at SELECTION: it debits
 /// `waterfill_pass1_remaining_bytes` by the queue's stable `phase1_cost`
@@ -65,7 +65,8 @@ pub(super) fn defer_v_min_skipped_waterfill_queue(
 /// between selection and this refund on the single-threaded owner (so the
 /// `saturating_add` cannot exceed the pre-selection budget → no honor
 /// leak). A queue that DID transmit keeps its honor consumed (this runs
-/// only on `ExactServiceOutcome::NoProgress` → no double-consume). Telemetry:
+/// only on `ExactServiceOutcome::NoProgress` /
+/// `ExactServiceOutcome::EmptyBuild` → no double-consume). Telemetry:
 /// `phase1_admissions` was bumped at selection, so decrement it (it must
 /// count only progressing services) and record the no-progress in
 /// `phase1_selected_no_progress`.
@@ -277,7 +278,7 @@ fn waterfill_phase1_select(
             now_ns,
         );
         lease_telemetry.add_assign(top_up);
-        let Some(head) = cos_queue_front(queue) else {
+        let Some(head) = exact_builder_head(queue) else {
             continue;
         };
         let head_len = cos_item_len(head);
@@ -522,7 +523,7 @@ fn waterfill_phase2_select(
             now_ns,
         );
         lease_telemetry.add_assign(top_up);
-        let Some(head) = cos_queue_front(queue) else {
+        let Some(head) = exact_builder_head(queue) else {
             phase2_idx = (phase2_idx + 1) % ascending_len;
             if phase2_idx == start_phase2 {
                 break;

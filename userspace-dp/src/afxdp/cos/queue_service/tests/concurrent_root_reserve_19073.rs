@@ -214,7 +214,7 @@ fn finish_worker_batch(
                         root.nonexact_turn = true;
                     }
                 }
-                ExactServiceOutcome::NoProgress => {
+                ExactServiceOutcome::NoProgress | ExactServiceOutcome::EmptyBuild => {
                     if let Some(refund) = selection.phase1_honor {
                         refund_phase1_waterfill_honor(binding, IFX, selection.queue_idx, refund);
                     }

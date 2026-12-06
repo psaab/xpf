@@ -135,20 +135,23 @@ pub(super) fn service_exact_local_queue_direct(
         }
     }
     if binding.scratch.scratch_exact_local_tx.is_empty() {
-        maybe_wake_tx_fields(
-            &binding.live,
-            &binding.xsk,
-            &mut binding.timers,
-            &mut binding.telemetry,
-            &mut binding.tx_pipeline,
-            true,
-            now_ns,
-        );
-        // #4971: expected TX backpressure — lock-free status, no mutex.
-        binding
-            .live
-            .set_tx_retry_status(TxRetryReason::NoFreeTxFrame);
-        return ExactServiceOutcome::NoProgress;
+        if binding.tx_pipeline.free_tx_frames.is_empty() {
+            maybe_wake_tx_fields(
+                &binding.live,
+                &binding.xsk,
+                &mut binding.timers,
+                &mut binding.telemetry,
+                &mut binding.tx_pipeline,
+                true,
+                now_ns,
+            );
+            // #4971: expected TX backpressure — lock-free status, no mutex.
+            binding
+                .live
+                .set_tx_retry_status(TxRetryReason::NoFreeTxFrame);
+            return ExactServiceOutcome::NoProgress;
+        }
+        return ExactServiceOutcome::EmptyBuild;
     }
 
     let mut writer = binding
@@ -412,20 +415,23 @@ fn service_exact_local_queue_direct_flow_fair(
         }
     }
     if binding.scratch.scratch_local_tx.is_empty() {
-        maybe_wake_tx_fields(
-            &binding.live,
-            &binding.xsk,
-            &mut binding.timers,
-            &mut binding.telemetry,
-            &mut binding.tx_pipeline,
-            true,
-            now_ns,
-        );
-        // #4971: expected TX backpressure — lock-free status, no mutex.
-        binding
-            .live
-            .set_tx_retry_status(TxRetryReason::NoFreeTxFrame);
-        return ExactServiceOutcome::NoProgress;
+        if binding.tx_pipeline.free_tx_frames.is_empty() {
+            maybe_wake_tx_fields(
+                &binding.live,
+                &binding.xsk,
+                &mut binding.timers,
+                &mut binding.telemetry,
+                &mut binding.tx_pipeline,
+                true,
+                now_ns,
+            );
+            // #4971: expected TX backpressure — lock-free status, no mutex.
+            binding
+                .live
+                .set_tx_retry_status(TxRetryReason::NoFreeTxFrame);
+            return ExactServiceOutcome::NoProgress;
+        }
+        return ExactServiceOutcome::EmptyBuild;
     }
 
     let mut writer = binding

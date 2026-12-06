@@ -181,6 +181,11 @@ fn cos_queue_min_finish_bucket_no_cap(ff: &FlowFairState) -> Option<u16> {
     best
 }
 
+/// #19227: uncapped MQFQ head peek, retained for tests (differential oracle
+/// and premise assertions). All production selectors, drains, and runnable
+/// exact demand checks use cap-aware `cos_queue_front_with_cap` /
+/// `cos_queue_peek_min_bucket` at `compute_drain_target_bps` (mirrors #17195).
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn cos_queue_front(queue: &CoSQueueRuntime) -> Option<&CoSPendingTxItem> {
     if !queue.flow_fair() {
@@ -201,9 +206,10 @@ pub(in crate::afxdp) fn cos_queue_front(queue: &CoSQueueRuntime) -> Option<&CoSP
     ff.flow_bucket_items[bucket].front()
 }
 
-/// #18748 review (R6 P3), test builds only: counts the flow-bucket head
-/// searches `cos_queue_front` runs, so a cell can pin that a parked exact
-/// queue's demand check does not walk its buckets.
+/// #18748 review (R6 P3) / #19227, test builds only: counts the flow-bucket
+/// head searches `cos_queue_front` and `cos_queue_front_with_cap` run, so a
+/// cell can pin that a parked exact queue's demand check does not walk its
+/// buckets.
 #[cfg(test)]
 pub(in crate::afxdp) mod front_scan_probe {
     use std::cell::Cell;
@@ -225,12 +231,37 @@ pub(in crate::afxdp) mod front_scan_probe {
     }
 }
 
-/// #1229 v7: cap-aware variant of `cos_queue_front` for the drain
-/// path. Skips over-cap buckets when `target_bps` is finite; falls
-/// back to the lowest-finish bucket if all are over-cap. Used by
-/// `drain_exact_local_items_to_scratch_flow_fair` to throttle hot
-/// flows so cooler flows on the same queue (or other workers via
-/// the shared CoS lease) get bandwidth.
+/// #1229 v7: per-bucket fair-share target for the cap-aware MQFQ
+/// selector. `bucket_target = queue_bw / max(1, active_flow_buckets)`.
+///
+/// For non-flow-fair queues or queues without a configured
+/// transmit_rate, returns `u64::MAX` (no cap, work-conserving fallback).
+///
+/// Sampled ONCE at drain-batch start; same value used for every
+/// pop in the batch so the eligible-set is stable.
+#[inline]
+pub(in crate::afxdp) fn compute_drain_target_bps(queue: &CoSQueueRuntime) -> u64 {
+    let Some(ff) = queue.flow_fair_state.as_ref() else {
+        return u64::MAX;
+    };
+    // transmit_rate_bytes = 0 means "no shape configured"; preserve
+    // the existing work-conserving behavior by disabling the cap.
+    let rate_bytes = queue.config.transmit_rate_bytes;
+    if rate_bytes == 0 {
+        return u64::MAX;
+    }
+    // Convert bytes/sec → bits/sec. u128 intermediate avoids overflow
+    // at 100+ Gbps configured rates; clamp to u64::MAX before narrowing
+    // so extreme configured rates saturate rather than silently wrap.
+    let queue_bw_bps = (rate_bytes as u128).saturating_mul(8).min(u64::MAX as u128) as u64;
+    let denom = ff.active_flow_buckets.max(1) as u64;
+    queue_bw_bps / denom
+}
+
+/// #1229 v7 / #19227: cap-aware variant of `cos_queue_front` for exact
+/// selectors and runnable exact demand checks. Skips over-cap buckets
+/// when `target_bps` is finite; falls back to the lowest-finish bucket
+/// if all are over-cap.
 #[inline]
 pub(in crate::afxdp) fn cos_queue_front_with_cap(
     queue: &CoSQueueRuntime,
@@ -243,6 +274,8 @@ pub(in crate::afxdp) fn cos_queue_front_with_cap(
         .flow_fair_state
         .as_ref()
         .expect("cos_queue_front_with_cap: flow_fair queue without flow_fair_state");
+    #[cfg(test)]
+    front_scan_probe::bump();
     let bucket = usize::from(cos_queue_min_finish_bucket(ff, target_bps)?);
     ff.flow_bucket_items[bucket].front()
 }
@@ -458,7 +491,8 @@ pub(in crate::afxdp) fn cos_exact_queue_demands_reservation(
     if queue.hot.parked {
         return parked_demand.counts(queue_idx);
     }
-    cos_queue_front(queue).is_some_and(|head| queue.hot.tokens >= cos_item_len(head))
+    cos_queue_front_with_cap(queue, compute_drain_target_bps(queue))
+        .is_some_and(|head| queue.hot.tokens >= cos_item_len(head))
 }
 
 /// #19031: whether a parked exact queue that parked on `QueueTokenStarvation`

@@ -38,15 +38,26 @@ mod.rs for further file-level breakdown.
 
 ## Notable invariants
 
-- **A non-exact selector budgets the head its builder takes (#19098).**
-  `build_cos_batch_from_queue` pops through the cap-aware
-  `cos_queue_peek_min_bucket` at `compute_drain_target_bps`, which skips
-  buckets above their per-flow target. The non-exact guarantee and surplus
-  selectors budget that same capped head (`nonexact_builder_head`), not the
-  uncapped `cos_queue_front`. Budgeting the uncapped head covered a head the
-  builder never took: when the capped head was larger, the build returned
-  nothing, the over-target bucket's rate never decayed, and the queue stopped
-  for good.
+- **Every selector and runnable demand check budgets the cap-aware head its
+  drain takes (#19098, #19227).** Both `build_cos_batch_from_queue` and the
+  exact flow-fair drains (`drain_exact_{local,prepared}_items_to_scratch_flow_fair`)
+  pop through the cap-aware `cos_queue_peek_min_bucket` at
+  `compute_drain_target_bps`, which skips buckets above their per-flow target.
+  All non-exact selectors (`nonexact_builder_head`, #19098), all three exact
+  selectors (legacy RR and GuaranteeRate waterfill Phase 1/2 via
+  `exact_builder_head`, #19227), and runnable exact demand
+  (`cos_exact_queue_demands_reservation`) budget that same capped head rather
+  than uncapped `cos_queue_front`. Budgeting the uncapped head covered a head
+  or Local/Prepared variant the drain never took: on non-exact queues the build
+  returned nothing and wedged; on exact queues the empty build tripped spurious
+  `TxRetryReason::NoFreeTxFrame` + `ExactServiceOutcome::NoProgress`, skipping
+  `QueueTokenStarvation` parks and suppressing the non-exact fallback until own
+  tokens reached the capped head. Defensively, an empty exact scratch build
+  without TX frame exhaustion (`!free_tx_frames.is_empty()` on Local, or any
+  empty Prepared build) now returns `ExactServiceOutcome::EmptyBuild` (never
+  stamping `NoFreeTxFrame`), refunds any Phase-1 honor, and returns `None` from
+  `service_exact_guarantee_queue_direct_with_info` so `drain_primed_cos_root`
+  returns unspent exact-visit root credit and falls through to non-exact service.
 - **Colocated turns are worker-local and bounded (#19025, #19100).**
   `queue_service::residual::build_colocated_nonexact_turn_batch` gives a
   non-exact queue on an exact class's worker a turn after exact service.

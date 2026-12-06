@@ -31,13 +31,16 @@ use crate::afxdp::{tx_frame_capacity, FastMap, FastSet, TX_BATCH_SIZE};
 use crate::xsk_ffi::xdp::XdpDesc;
 
 use super::{
-    cos_effective_burst_bytes, cos_item_len, cos_queue_clear_orphan_snapshot_after_drop,
-    cos_queue_front, cos_queue_front_with_cap, cos_queue_is_empty, cos_queue_peek_min_bucket,
-    cos_queue_pop_known_bucket, cos_queue_push_front, cos_queue_remove_orphan_snapshot_at,
-    cos_queue_v_min_consume_suspension, cos_queue_v_min_continue, cos_refill_ns_until,
-    maybe_top_up_cos_queue_lease, publish_committed_queue_vtime, refill_cos_tokens,
-    CoSQueueLeaseAcquireTelemetry, COS_MIN_BURST_BYTES,
+    compute_drain_target_bps, cos_effective_burst_bytes, cos_item_len,
+    cos_queue_clear_orphan_snapshot_after_drop, cos_queue_front_with_cap, cos_queue_is_empty,
+    cos_queue_peek_min_bucket, cos_queue_pop_known_bucket, cos_queue_push_front,
+    cos_queue_remove_orphan_snapshot_at, cos_queue_v_min_consume_suspension,
+    cos_queue_v_min_continue, cos_refill_ns_until, maybe_top_up_cos_queue_lease,
+    publish_committed_queue_vtime, refill_cos_tokens, CoSQueueLeaseAcquireTelemetry,
+    COS_MIN_BURST_BYTES,
 };
+#[cfg(test)]
+use super::cos_queue_front;
 // #1229 v7 per-bucket TX accounting + threshold-gated EWMA.
 use super::exact_demand::exact_demand_rate_bytes_for_mask;
 #[cfg(test)]
@@ -52,10 +55,6 @@ pub(in crate::afxdp) use drain::{
     drain_exact_local_fifo_items_to_scratch, drain_exact_local_items_to_scratch_flow_fair,
     drain_exact_prepared_fifo_items_to_scratch, drain_exact_prepared_items_to_scratch_flow_fair,
 };
-// #13062 (D1-04): shared with build_cos_batch_from_queue so the
-// non-exact / surplus batch-build path honors the same #1229 v7
-// per-bucket fair-share cap as the exact drains.
-use drain::compute_drain_target_bps;
 
 // #1035 P3 / #18803: service stage of the queue service pipeline (the four
 // service_exact_*_queue_direct fns) split into local (`service.rs`) and
@@ -96,8 +95,8 @@ use residual::{
 use residual::residual_rate_and_burst;
 
 use selectors::{
-    SurplusPass, select_cos_surplus_batch_filtered, select_exact_cos_guarantee_queue_with_lease_telemetry,
-    select_nonexact_cos_guarantee_batch_into,
+    SurplusPass, exact_builder_head, select_cos_surplus_batch_filtered,
+    select_exact_cos_guarantee_queue_with_lease_telemetry, select_nonexact_cos_guarantee_batch_into,
 };
 #[cfg(test)]
 pub(in crate::afxdp) use settle::estimate_cos_queue_wakeup_tick as estimate_cos_queue_wakeup_tick_for_test;
@@ -256,11 +255,15 @@ pub(in crate::afxdp) enum ExactCoSScratchBuild {
     },
 }
 
-/// A queue-local V_min brake is not an interface-wide TX failure.
+/// A queue-local V_min brake or empty build is not an interface-wide TX failure.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExactServiceOutcome {
     Sent,
     VMinSkipped,
+    /// #19227: exact scratch build produced zero frames without TX backpressure
+    /// (free TX frames remained available on Local, or Prepared build was empty).
+    /// Refund any Phase-1 honor and fall through to non-exact service.
+    EmptyBuild,
     NoProgress,
 }
 
@@ -678,10 +681,14 @@ fn per_batch_root_lease(
 /// #751: variant that additionally reports which queue was actually
 /// serviced so the caller can attribute per-queue drain latency.
 ///   * `Some(Some(ref))` — exact-guarantee selection made TX progress.
-///   * `Some(None)` — an exact service attempt made no TX progress for a
-///     reason other than V_min (preserving the Phase-1 honor refund).
-///   * `None` — no exact selection, or all selected queues were V_min
-///     throttled; caller falls through to non-exact service.
+///   * `Some(None)` — an exact service attempt hit interface-wide TX
+///     backpressure or a build drop (`ExactServiceOutcome::NoProgress`;
+///     Phase-1 honor is refunded).
+///   * `None` — no exact selection, all selected queues were V_min
+///     throttled, or an exact build was empty without TX backpressure
+///     (`ExactServiceOutcome::EmptyBuild`, Phase-1 honor refunded);
+///     caller returns unspent root credit and falls through to non-exact
+///     service.
 #[inline]
 fn service_exact_guarantee_queue_direct_with_info(
     binding: &mut BindingWorker,
@@ -740,6 +747,17 @@ fn service_exact_guarantee_queue_direct_with_info(
                     queue_idx: selection.queue_idx,
                     queue_id,
                 }));
+            }
+            ExactServiceOutcome::EmptyBuild => {
+                if let Some(refund) = selection.phase1_honor {
+                    refund_phase1_waterfill_honor(
+                        binding,
+                        root_ifindex,
+                        selection.queue_idx,
+                        refund,
+                    );
+                }
+                return None;
             }
             ExactServiceOutcome::NoProgress => {
                 if let Some(refund) = selection.phase1_honor {

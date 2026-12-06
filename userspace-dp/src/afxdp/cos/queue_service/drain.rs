@@ -7,32 +7,11 @@ use super::*;
 // _flow_fair variants implement MQFQ ordering across the per-flow
 // buckets within a queue.
 
-/// #1229 v7: per-bucket fair-share target for the cap-aware MQFQ
-/// selector. `bucket_target = queue_bw / max(1, active_flow_buckets)`.
-///
-/// For non-flow-fair queues or queues without a configured
-/// transmit_rate, returns u64::MAX (no cap, work-conserving fallback).
-///
-/// Sampled ONCE at drain-batch start; same value used for every
-/// pop in the batch so the eligible-set is stable.
-#[inline]
-pub(in crate::afxdp) fn compute_drain_target_bps(queue: &CoSQueueRuntime) -> u64 {
-    let Some(ff) = queue.flow_fair_state.as_ref() else {
-        return u64::MAX;
-    };
-    // transmit_rate_bytes = 0 means "no shape configured"; preserve
-    // the existing work-conserving behavior by disabling the cap.
-    let rate_bytes = queue.config.transmit_rate_bytes;
-    if rate_bytes == 0 {
-        return u64::MAX;
-    }
-    // Convert bytes/sec → bits/sec. u128 intermediate avoids overflow
-    // at 100+ Gbps configured rates; clamp to u64::MAX before narrowing
-    // so extreme configured rates saturate rather than silently wrap.
-    let queue_bw_bps = (rate_bytes as u128).saturating_mul(8).min(u64::MAX as u128) as u64;
-    let denom = ff.active_flow_buckets.max(1) as u64;
-    queue_bw_bps / denom
-}
+// #19227: canonical `compute_drain_target_bps` now lives in `queue_ops`
+// so exact selectors, runnable exact demand checks, non-exact selectors,
+// and both drain families share one implementation. Re-exported here so
+// existing `queue_service::drain::compute_drain_target_bps` paths stay valid.
+pub(in crate::afxdp) use crate::afxdp::cos::compute_drain_target_bps;
 
 pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch(
     queue: &mut CoSQueueRuntime,
@@ -484,8 +463,8 @@ pub(in crate::afxdp) fn drain_exact_prepared_items_to_scratch_flow_fair(
     // return early WITHOUT consuming a suspension slot. This prevents
     // a no-progress Prepared drain (e.g. queue head is Local) from
     // eroding the hard-cap suspension window.
-    match cos_queue_front_with_cap(queue, target_bps) {
-        Some(CoSPendingTxItem::Prepared(_)) => {}
+    match cos_queue_peek_min_bucket(queue, target_bps) {
+        Some((_, CoSPendingTxItem::Prepared(_))) => {}
         _ => return ExactCoSScratchBuild::Ready,
     }
     // #942: consume one suspension slot for this drain call. The

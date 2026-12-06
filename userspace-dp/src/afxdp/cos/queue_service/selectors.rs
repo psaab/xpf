@@ -8,8 +8,8 @@
 
 use super::*;
 
-/// #19098: the head a non-exact batch build will actually take. The builder
-/// (`build_cos_batch_from_queue`) pops through the cap-aware
+/// #19098 / #19227: the head a non-exact batch build will actually take. The
+/// builder (`build_cos_batch_from_queue`) pops through the cap-aware
 /// `cos_queue_peek_min_bucket` at `compute_drain_target_bps`, which skips
 /// buckets above their per-flow target. A selector that budgeted the
 /// uncapped `cos_queue_front` head instead could cover a head the builder
@@ -21,6 +21,18 @@ use super::*;
 #[inline]
 fn nonexact_builder_head(queue: &CoSQueueRuntime) -> Option<&CoSPendingTxItem> {
     cos_queue_peek_min_bucket(queue, compute_drain_target_bps(queue)).map(|(_, head)| head)
+}
+
+/// #19227: the cap-aware head an exact flow-fair drain will actually take
+/// (`drain_exact_{local,prepared}_items_to_scratch_flow_fair` pop via
+/// `cos_queue_peek_min_bucket(queue, compute_drain_target_bps(queue))`).
+/// Uses `cos_queue_front_with_cap` (byte-identical bucket selection, zero
+/// extra allocations/locks) so exact selectors agree with both exact drains
+/// on head length and Local/Prepared variant, and test-only `front_scan_probe`
+/// continues to count exact-queue bucket scans.
+#[inline]
+pub(super) fn exact_builder_head(queue: &CoSQueueRuntime) -> Option<&CoSPendingTxItem> {
+    cos_queue_front_with_cap(queue, compute_drain_target_bps(queue))
 }
 
 #[cfg(test)]
@@ -84,7 +96,7 @@ pub(in crate::afxdp) fn select_cos_guarantee_batch_with_fast_path(
             );
             CoSQueueLeaseAcquireTelemetry::default()
         };
-        let Some(head) = cos_queue_front(queue) else {
+        let Some(head) = exact_builder_head(queue) else {
             continue;
         };
         let head_len = cos_item_len(head);
@@ -227,7 +239,7 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
             now_ns,
         );
         lease_telemetry.add_assign(top_up);
-        let Some(head) = cos_queue_front(queue) else {
+        let Some(head) = exact_builder_head(queue) else {
             continue;
         };
         let head_len = cos_item_len(head);
