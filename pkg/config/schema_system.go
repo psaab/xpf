@@ -982,8 +982,8 @@ var schemaServices = &schemaNode{desc: "Services configuration", children: map[s
 					valueType: ValueInteger, valueDesc: "Active flow export timeout in seconds (0..4294967295)",
 					valueExamples: []string{"60"}, validator: ValidateInteger(0, maxWireU32), children: nil},
 				"flow-inactive-timeout": {desc: "Inactive flow export timeout in seconds (default 15)", args: 1, placeholder: "<seconds>",
-					valueType: ValueInteger, valueDesc: "Inactive flow export timeout in seconds (0..4294967295)",
-					valueExamples: []string{"15"}, validator: ValidateInteger(0, maxWireU32), children: nil},
+					valueType: ValueInteger, valueDesc: "Inactive flow export timeout in seconds (0 = default 15, or 15..4294967295)",
+					valueExamples: []string{"15"}, validator: ValidateFlowInactiveTimeout, children: nil},
 				// #6769: typed at MaxDurationSeconds. This leaf was the one
 				// untyped member of the trio — its two siblings above already
 				// carry ValidateInteger — so a `seconds` value large enough to
@@ -1011,8 +1011,8 @@ var schemaServices = &schemaNode{desc: "Services configuration", children: map[s
 					valueType: ValueInteger, valueDesc: "Active flow export timeout in seconds (0..4294967295)",
 					valueExamples: []string{"60"}, validator: ValidateInteger(0, maxWireU32), children: nil},
 				"flow-inactive-timeout": {desc: "Inactive flow export timeout in seconds (default 15)", args: 1, placeholder: "<seconds>",
-					valueType: ValueInteger, valueDesc: "Inactive flow export timeout in seconds (0..4294967295)",
-					valueExamples: []string{"15"}, validator: ValidateInteger(0, maxWireU32), children: nil},
+					valueType: ValueInteger, valueDesc: "Inactive flow export timeout in seconds (0 = default 15, or 15..4294967295)",
+					valueExamples: []string{"15"}, validator: ValidateFlowInactiveTimeout, children: nil},
 				// #6769: typed at MaxDurationSeconds. This leaf was the one
 				// untyped member of the trio — its two siblings above already
 				// carry ValidateInteger — so a `seconds` value large enough to

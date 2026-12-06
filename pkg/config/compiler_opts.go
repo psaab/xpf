@@ -1690,19 +1690,19 @@ type compileOpts struct {
 	// (#1960); the daemon renderer still skips it and, when every entry
 	// is invalid, removes the managed file so stale trust is revoked.
 	lenientSSHKnownHosts16770 bool
-	// lenientFlowExportSeconds (#6769) downgrades the flow-export template
-	// `seconds` range gate (validateFlowExportSecondsStrict) from a hard compile
-	// error to a cfg.Warnings entry. The strict commit / commit-check path
-	// rejects a `template-refresh-rate` / `flow-active-timeout` /
-	// `flow-inactive-timeout` above MaxFlowExportSeconds, because the consumer
-	// converts with `time.Duration(n) * time.Second` and a large enough value
-	// overflows int64 and can WRAP to a sub-second interval — 20211507185753197
-	// yields a 512ns template ticker, flooding every collector. The tolerant
-	// load / peer-sync paths downgrade to a warning so an already-persisted or
-	// peer-synced config still BOOTS (#1960 no-brick); behaviour there is safe
-	// regardless, because `flowexport.secondsToDuration` falls back to the
-	// default for an out-of-range value. Same doctrine as
-	// lenientSamplingInputRate.
+	// lenientFlowExportSeconds (#6769, #19509) downgrades the flow-export
+	// template `seconds` range gate (validateFlowExportSecondsStrict) from a
+	// hard compile error to a cfg.Warnings entry. The strict commit /
+	// commit-check path rejects a `template-refresh-rate` /
+	// `flow-active-timeout` / `flow-inactive-timeout` above MaxDurationSeconds
+	// (int64 nanosecond wrap -> sub-second ticker flood, #6769) and rejects a
+	// positive `flow-inactive-timeout` below MinFlowInactiveTimeoutSeconds (15s,
+	// #19509: races the 10s/13s userspace BPF session-mirror refresh + 1s poll).
+	// The tolerant load / peer-sync paths downgrade to a warning so an
+	// already-persisted or peer-synced config still BOOTS (#1960 no-brick);
+	// behaviour there is safe regardless, because `flowexport.secondsToDuration`
+	// and `flowexport.inactiveSecondsToDuration` fall back to the defaults for
+	// out-of-range values. Same doctrine as lenientSamplingInputRate.
 	lenientFlowExportSeconds bool
 	// lenientApplicationSetMembers (#2217 Finding B) downgrades the
 	// application-set member cross-reference gate

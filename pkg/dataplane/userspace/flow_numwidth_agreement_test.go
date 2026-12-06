@@ -71,9 +71,31 @@ func numwidthFields() []layerBField {
 			},
 		},
 		{
-			name:     "active_inactive_timeout_u32",
+			name:     "active_timeout_u32",
 			validate: intValidator(0, math.MaxUint32),
 			coerce:   func(v int) int { return coerceWireU32Timeout("t", v) },
+		},
+		{
+			// #19509: flow-inactive-timeout Layer B rejects 1..14 (below
+			// MinFlowInactiveTimeoutSeconds = 15, derived from the 10s/13s
+			// BPF mirror refresh + 1s live-feed poll) while keeping 0 (use
+			// default 15s) and [15..u32max]. Layer A only guards the
+			// reserved/ignored Rust u32 wire decode, so model 1..14 as the
+			// -2 sentinel exactly like tcp_mss_u16 (#15171) and
+			// tcp_maximum_window_u32 (#16482).
+			name: "inactive_timeout_u32",
+			validate: func(n int64) error {
+				return config.ValidateFlowInactiveTimeout(strconv.FormatInt(n, 10))
+			},
+			coerce: func(v int) int {
+				if v == 0 || (int64(v) >= config.MinFlowInactiveTimeoutSeconds && int64(v) <= math.MaxUint32) {
+					return v
+				}
+				if v < 0 || int64(v) > math.MaxUint32 {
+					return coerceWireU32Timeout("t", v)
+				}
+				return -2
+			},
 		},
 		{
 			name:     "session_timeout_u64",
@@ -146,9 +168,10 @@ func coerceSamplingRate(v int) int {
 }
 
 func TestNumWidth_LayerAB_Agreement(t *testing.T) {
-	// Boundary values spanning every wire width.
+	// Boundary values spanning every wire width and runtime floor.
 	values := []int64{
 		-1, 0, 1,
+		config.MinFlowInactiveTimeoutSeconds - 1, config.MinFlowInactiveTimeoutSeconds, // #19509 floor boundary
 		65535, 65536, // u16 boundary
 		math.MaxUint32, math.MaxUint32 + 1, // u32 boundary
 		config.MaxDurationSeconds, config.MaxDurationSeconds + 1, // u64 session cap

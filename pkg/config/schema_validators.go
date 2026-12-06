@@ -717,6 +717,39 @@ const (
 // this on the strict commit path and warns on lenient load.
 const MinTCPMSS = int64(64)
 
+// MinFlowInactiveTimeoutSeconds is the runtime-derived minimum positive
+// `flow-inactive-timeout` (in seconds) for NetFlow v9 and IPFIX templates
+// (#19509). The daemon's live counter feed (`flowLiveFeedInterval = 1s` in
+// pkg/daemon/daemon_flowexport.go) polls the BPF conntrack session mirror
+// whose counters are refreshed by userspace-dp's paced ct-slice sweep
+// (`CT_REFRESH_WINDOW_NS = 10s` nominal; `NODE_SERVED_EVIDENCE_DEFAULT_CADENCE_NS
+// = 13s` at 2x HA import population in userspace-dp/src/afxdp/worker/loop_body/
+// slice_pacing.rs and userspace-dp/src/session/mod.rs). For steady-state tables
+// up to 2x HA import population (262,144 slots), worst-case counter observation
+// latency is 13s + 1s poll + slice/collect jitter (< 15s). Any positive timeout
+// below 15s (especially <= 10s) races the mirror refresh cadence and falsely
+// declares continuously active flows idle every cycle, resetting `lastExport`
+// (defeating `FlowActiveTimeout`) and churning idle markers. `0` remains
+// accepted as the unset sentinel (built-in default 15s).
+const MinFlowInactiveTimeoutSeconds = int64(15)
+
+// ValidateFlowInactiveTimeout validates a template `flow-inactive-timeout`
+// leaf (#19509): 0 (use default 15s) or [MinFlowInactiveTimeoutSeconds, maxWireU32].
+func ValidateFlowInactiveTimeout(raw string) error {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("value %q is not an integer", raw)
+	}
+	if n == 0 {
+		return nil
+	}
+	if n < MinFlowInactiveTimeoutSeconds || n > maxWireU32 {
+		return fmt.Errorf("value %d out of range [0 or %d..%d] (positive values below %ds race the dataplane session-counter mirror refresh cadence)",
+			n, MinFlowInactiveTimeoutSeconds, maxWireU32, MinFlowInactiveTimeoutSeconds)
+	}
+	return nil
+}
+
 // maxLoginUsernameLen caps a `system login user <name>` identity token. The
 // classic Linux useradd/UT_NAMESIZE practical limit is 32; keeping the cap
 // there also bounds the derived /etc/sudoers.d/xpf-<name> filename and the

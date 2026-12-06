@@ -15745,11 +15745,16 @@ Layer B uses BOTH commit-check validation families, chosen per leaf by whether
 the value sits in a single typed slot:
 
 - **Typed `setSchema` leaves (Tiers 1+2 — the declarative `#1319` path):**
-  - `services flow-monitoring version9 template <t> flow-active-timeout` /
-    `flow-inactive-timeout` — `ValidateInteger(0, maxWireU32)` (Rust u32
-    ActiveTimeout/InactiveTimeout). The parallel `version-ipfix` pair is typed
-    identically for UX parity even though it does NOT reach the wire
-    (`buildFlowExportSnapshot` reads `fm.Version9` only).
+  - `services flow-monitoring version9 template <t> flow-active-timeout` —
+    `ValidateInteger(0, maxWireU32)` (Rust u32 `ActiveTimeout`).
+  - `services flow-monitoring version9 template <t> flow-inactive-timeout` —
+    `ValidateFlowInactiveTimeout` (`0` = default 15s, or
+    `15..maxWireU32`, **#19509**: runtime-derived floor above the userspace
+    BPF session-mirror refresh cadence + 1s daemon live-counter poll for
+    steady-state tables up to 2x HA import population). The parallel
+    `version-ipfix` pair is typed identically for UX parity even though it
+    does NOT reach the wire (`buildFlowExportSnapshot` reads `fm.Version9`
+    only).
   - `services flow-monitoring version9 template <t> template-refresh-rate
     seconds` (and the `version-ipfix` twin) — `ValidateInteger(0,
     MaxDurationSeconds)` (**#6769**). This leaf was the one UNTYPED member of

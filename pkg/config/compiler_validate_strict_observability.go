@@ -876,9 +876,10 @@ func validateFlowExportSecondsStrict(cfg *Config) error {
 		return nil
 	}
 	type namedSeconds struct {
-		template string
-		leaf     string
-		value    int
+		template   string
+		leaf       string
+		value      int
+		belowFloor bool
 	}
 	var found []namedSeconds
 	collect := func(version string, name string, refresh, active, inactive int) {
@@ -895,6 +896,18 @@ func validateFlowExportSecondsStrict(cfg *Config) error {
 					template: version + " template " + name,
 					leaf:     item.leaf,
 					value:    item.value,
+				})
+				continue
+			}
+			// #19509: positive flow-inactive-timeout below the runtime-derived
+			// floor (15s = 13s 2x-HA mirror refresh + 1s poll + margin) races
+			// the BPF session-counter mirror and expires active flows every cycle.
+			if item.leaf == "flow-inactive-timeout" && item.value > 0 && int64(item.value) < MinFlowInactiveTimeoutSeconds {
+				found = append(found, namedSeconds{
+					template:   version + " template " + name,
+					leaf:       item.leaf,
+					value:      item.value,
+					belowFloor: true,
 				})
 			}
 		}
@@ -927,14 +940,28 @@ func validateFlowExportSecondsStrict(cfg *Config) error {
 		return nil
 	}
 	f := found[0]
+	if f.belowFloor {
+		return fmt.Errorf("services flow-monitoring %s: %s is %d seconds, below the "+
+			"minimum %d seconds (0 = use the default %ds). The daemon live-counter "+
+			"feed polls the userspace BPF session mirror (10s nominal / 13s HA "+
+			"refresh cadence + 1s poll for steady-state tables up to 2x HA import "+
+			"population), so any positive timeout below %ds declares continuously "+
+			"active flows idle each cycle and defeats flow-active-timeout",
+			f.template, f.leaf, f.value, MinFlowInactiveTimeoutSeconds,
+			MinFlowInactiveTimeoutSeconds, MinFlowInactiveTimeoutSeconds)
+	}
+	rangeDesc := fmt.Sprintf("0-%d", MaxDurationSeconds)
+	if f.leaf == "flow-inactive-timeout" {
+		rangeDesc = fmt.Sprintf("0 or %d-%d", MinFlowInactiveTimeoutSeconds, MaxDurationSeconds)
+	}
 	return fmt.Errorf("services flow-monitoring %s: %s is %d seconds, outside the "+
-		"accepted range 0-%d (0 = use the default). Past that ceiling `time.Duration(n) "+
+		"accepted range %s (0 = use the default). Past that ceiling `time.Duration(n) "+
 		"* time.Second` overflows int64 and WRAPS, and the wrapped value can be small "+
 		"and positive — 20211507185753197 yields a 512ns template ticker, which floods "+
 		"every collector with template re-exports. The exporter falls back to the "+
 		"default for such a value, so the number you configured would be silently "+
 		"ignored either way",
-		f.template, f.leaf, f.value, MaxDurationSeconds)
+		f.template, f.leaf, f.value, rangeDesc)
 }
 
 // validateSamplingInputRateStrict hard-rejects a `forwarding-options sampling

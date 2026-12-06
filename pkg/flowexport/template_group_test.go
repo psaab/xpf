@@ -27,7 +27,7 @@ func twoTemplateV9Svc() *config.ServicesConfig {
 					"fast": {
 						Name:                "fast",
 						FlowActiveTimeout:   30,
-						FlowInactiveTimeout: 10,
+						FlowInactiveTimeout: 20,
 						TemplateRefreshRate: 20,
 						ExportExtensions:    []string{"flow-dir"},
 					},
@@ -98,15 +98,15 @@ func TestV9PerServerTemplateBinding(t *testing.T) {
 		t.Fatalf("both collectors must be present: fast=%v slow=%v", fast, slow)
 	}
 
-	// The 10.0.0.1 collector requested "fast": 30/10/20s, flow-dir ON.
+	// The 10.0.0.1 collector requested "fast": 30/20/20s, flow-dir ON.
 	if fast.TemplateName != "fast" {
 		t.Errorf("collector 10.0.0.1 group TemplateName = %q, want fast", fast.TemplateName)
 	}
 	if fast.FlowActiveTimeout != 30*time.Second {
 		t.Errorf("fast FlowActiveTimeout = %v, want 30s", fast.FlowActiveTimeout)
 	}
-	if fast.FlowInactiveTimeout != 10*time.Second {
-		t.Errorf("fast FlowInactiveTimeout = %v, want 10s", fast.FlowInactiveTimeout)
+	if fast.FlowInactiveTimeout != 20*time.Second {
+		t.Errorf("fast FlowInactiveTimeout = %v, want 20s", fast.FlowInactiveTimeout)
 	}
 	if fast.TemplateRefreshRate != 20*time.Second {
 		t.Errorf("fast TemplateRefreshRate = %v, want 20s", fast.TemplateRefreshRate)

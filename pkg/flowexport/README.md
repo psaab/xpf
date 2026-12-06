@@ -624,10 +624,24 @@ back to the built-in defaults `FlowActiveTimeout` = 60s and
 range-checked), so a tracker is present by default and close-only export
 requires explicitly configuring both timeouts <= 0 in a hand-built
 `ExportConfig` (exporters built by the resolvers always carry the
-defaults). The tracker map is keyed by the pre-NAT 5-tuple `FlowKey`
-and bounded only by live sampled flows — there is no size cap or LRU
-eviction; entries leave via close, inactive expiry, or exporter
-teardown.
+defaults). **#19509 — minimum `flow-inactive-timeout` is 15s (or 0 for
+default 15s).** On the userspace dataplane, `liveFlowCounters` reads the
+BPF session mirror whose counters are refreshed incrementally by
+`refresh_bpf_conntrack_last_seen` (`CT_REFRESH_WINDOW_NS` = 10s nominal;
+`NODE_SERVED_EVIDENCE_DEFAULT_CADENCE_NS` = 13s at 2x HA import
+population) rather than polling the diagnostic-only `session_counters`
+control-socket RPC (#7919). With the 1s `flowLiveFeedInterval` poll,
+for steady-state tables up to 2x HA import population (262,144 slots),
+worst-case counter observation latency is ~14s (< 15s), so positive inactive
+timeouts below `config.MinFlowInactiveTimeoutSeconds` (15s) race the
+mirror cadence and falsely expire continuously active flows every cycle
+(defeating `FlowActiveTimeout`). Strict commit (`ValidateFlowInactiveTimeout`
+and `validateFlowExportSecondsStrict`) rejects `1..14s` on both v9 and
+IPFIX; lenient load / peer-sync warns (#1960) and
+`inactiveSecondsToDuration` falls back to 15s. The tracker map is keyed
+by the pre-NAT 5-tuple `FlowKey` and bounded only by live sampled flows
+— there is no size cap or LRU eviction; entries leave via close,
+inactive expiry, or exporter teardown.
 
 **Live feed source and cadence (#16303 F5).** Open/close events alone
 cannot drive the timers: the daemon runs a daemon-lifetime live-counter poll

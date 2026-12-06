@@ -66,9 +66,20 @@ func (d *Daemon) ensureFlowExportOpenCallback() {
 }
 
 // flowLiveFeedInterval is the live session-counter poll cadence. One
-// second matches the exporters' own 100ms collect tick granularity
-// without adding a control-plane round-trip per tick: each poll only
-// reads counters for flows some tracker actually holds.
+// second keeps per-flow BPF-mirror observation lag <= 1s without adding a
+// control-plane round-trip per tick: each poll only reads counters from the
+// BPF session mirror for flows some tracker actually holds.
+//
+// #19509: userspace-dp refreshes the BPF session mirror incrementally via
+// `refresh_bpf_conntrack_last_seen` (`CT_REFRESH_WINDOW_NS = 10s` nominal;
+// `NODE_SERVED_EVIDENCE_DEFAULT_CADENCE_NS = 13s` at 2x HA import population).
+// The helper's `session_counters` control-socket RPC (#7919) is diagnostic-only
+// (broadcast to all workers over the shared control socket; >1 Hz starves HA
+// sync and session installs) and must never be polled here. Consequently, for
+// steady-state tables up to 2x HA import population (262,144 slots), worst-case
+// counter-advance observation latency is 13s + 1s + jitter < 15s, which is why
+// `config.MinFlowInactiveTimeoutSeconds` (15s) is enforced across schema,
+// strict compiler, and flowexport resolver.
 const flowLiveFeedInterval = time.Second
 
 // ensureFlowLiveFeed starts the daemon-lifetime poll that feeds live

@@ -504,10 +504,25 @@ func secondsToDuration(seconds int, fallback time.Duration) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// inactiveSecondsToDuration converts a config `flow-inactive-timeout` value
+// (#19509). In addition to the #6769 upper-bound / non-positive guards, any
+// positive value below config.MinFlowInactiveTimeoutSeconds (15s) falls back
+// to fallback (15s): the daemon live-counter poll reads the userspace BPF
+// session mirror whose counters refresh on a 10s nominal / 13s 2x-HA cycle
+// (+ 1s poll), so shorter inactive timeouts falsely expire continuously active
+// flows every cycle. Strict commit rejects 1..14s; this consumer backstop
+// keeps leniently-loaded or peer-synced configs safe (#1960).
+func inactiveSecondsToDuration(seconds int, fallback time.Duration) time.Duration {
+	if seconds <= 0 || int64(seconds) < config.MinFlowInactiveTimeoutSeconds || int64(seconds) > config.MaxDurationSeconds {
+		return fallback
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func defaultTemplateContext() templateContext {
 	return templateContext{
 		activeTimeout:   60 * time.Second,
-		inactiveTimeout: 15 * time.Second,
+		inactiveTimeout: time.Duration(config.MinFlowInactiveTimeoutSeconds) * time.Second,
 		refreshRate:     60 * time.Second,
 	}
 }
@@ -521,8 +536,9 @@ func v9TemplateContext(tmpl *config.NetFlowV9Template) templateContext {
 	}
 	// #6769: range-checked. An untyped seconds value large enough to overflow
 	// `time.Duration(n) * time.Second` used to wrap into a sub-second ticker.
+	// #19509: flow-inactive-timeout also enforces MinFlowInactiveTimeoutSeconds.
 	tc.activeTimeout = secondsToDuration(tmpl.FlowActiveTimeout, tc.activeTimeout)
-	tc.inactiveTimeout = secondsToDuration(tmpl.FlowInactiveTimeout, tc.inactiveTimeout)
+	tc.inactiveTimeout = inactiveSecondsToDuration(tmpl.FlowInactiveTimeout, tc.inactiveTimeout)
 	tc.refreshRate = secondsToDuration(tmpl.TemplateRefreshRate, tc.refreshRate)
 	for _, ext := range tmpl.ExportExtensions {
 		if ext == "flow-dir" {
@@ -546,8 +562,9 @@ func ipfixTemplateContext(tmpl *config.NetFlowIPFIXTemplate) templateContext {
 	}
 	// #6769: range-checked. An untyped seconds value large enough to overflow
 	// `time.Duration(n) * time.Second` used to wrap into a sub-second ticker.
+	// #19509: flow-inactive-timeout also enforces MinFlowInactiveTimeoutSeconds.
 	tc.activeTimeout = secondsToDuration(tmpl.FlowActiveTimeout, tc.activeTimeout)
-	tc.inactiveTimeout = secondsToDuration(tmpl.FlowInactiveTimeout, tc.inactiveTimeout)
+	tc.inactiveTimeout = inactiveSecondsToDuration(tmpl.FlowInactiveTimeout, tc.inactiveTimeout)
 	tc.refreshRate = secondsToDuration(tmpl.TemplateRefreshRate, tc.refreshRate)
 	for _, ext := range tmpl.ExportExtensions {
 		if ext == "flow-dir" {
