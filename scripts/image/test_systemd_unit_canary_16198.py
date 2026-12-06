@@ -74,6 +74,20 @@ DEB_STAGED = {
 # Staged but deliberately NOT enabled: triggered only via OnFailure=.
 DEB_NOT_ENABLED = {"xpf-kernel-promote-failed.service"}
 
+# Staged units that MUST carry --no-start in dh_installsystemd:
+#   - xpfd.service (#19531): upgrades must never emit postinst-systemd-start
+#     (which would resurrect an administratively stopped-but-enabled daemon);
+#     first-install start runs before the debhelper section in postinst.
+#   - xpf-transit-closed / xpf-input-closed (#9852/#10751): boot fences must
+#     not be started live on package upgrade.
+#   - xpf-kernel-promote-failed (#4202): OnFailure=-only recovery unit.
+DEB_NO_START = {
+    "xpfd.service",
+    "xpf-transit-closed.service",
+    "xpf-input-closed.service",
+    "xpf-kernel-promote-failed.service",
+}
+
 # Every unit bake --copy-ins into /usr/lib/systemd/system.
 BAKE_COPY_IN = {
     "incus-agent.service",
@@ -118,6 +132,8 @@ def parse_rules(text: str) -> dict:
     staged: dict[str, str] = {}  # installed name -> repo source
     enabled: set[str] = set()
     not_enabled: set[str] = set()
+    no_start: set[str] = set()
+    no_stop_on_upgrade: set[str] = set()
     clean: set[str] = set()
     gate_line = None
     in_clean = False
@@ -142,12 +158,18 @@ def parse_rules(text: str) -> dict:
         if "dh_installsystemd" in line:
             m = re.search(r"--name=([A-Za-z0-9._-]+)", line)
             if m:
-                (not_enabled if "--no-enable" in line else enabled).add(
-                    m.group(1) + ".service")
+                unit = m.group(1) + ".service"
+                (not_enabled if "--no-enable" in line else enabled).add(unit)
+                if "--no-start" in line:
+                    no_start.add(unit)
+                if "--no-stop-on-upgrade" in line:
+                    no_stop_on_upgrade.add(unit)
     return {
         "staged": staged,
         "enabled": enabled,
         "not_enabled": not_enabled,
+        "no_start": no_start,
+        "no_stop_on_upgrade": no_stop_on_upgrade,
         "clean": clean,
         "gate_line": gate_line,
     }
@@ -232,6 +254,12 @@ def canary_problems(rules: dict, bake: dict, unit_texts: dict[str, str],
     if rules["not_enabled"] != DEB_NOT_ENABLED:
         p.append(f"debian/rules --no-enable set {sorted(rules['not_enabled'])} "
                  f"!= manifest {sorted(DEB_NOT_ENABLED)}")
+    if rules["no_start"] != DEB_NO_START:
+        p.append(f"debian/rules --no-start set {sorted(rules['no_start'])} "
+                 f"!= manifest {sorted(DEB_NO_START)}")
+    if rules["no_stop_on_upgrade"] != set(DEB_STAGED):
+        p.append(f"debian/rules --no-stop-on-upgrade set {sorted(rules['no_stop_on_upgrade'])} "
+                 f"!= staged {sorted(DEB_STAGED)}")
     if rules["clean"] != set(staged):
         p.append(f"override_dh_clean removes xpf.* files for "
                  f"{sorted(rules['clean'])}, staged units are {sorted(staged)}")
@@ -355,6 +383,18 @@ class SystemdUnitCanaryTests(unittest.TestCase):
         rules = dict(rules, clean=rules["clean"] - {"xpfd.service"})
         problems = canary_problems(rules, bake, unit_texts, source_units)
         self.assertTrue(any("override_dh_clean" in s for s in problems), problems)
+
+    def test_seeded_xpfd_missing_no_start_reds(self):
+        """#19531: dropping --no-start from xpfd in debian/rules MUST red."""
+        _, bake, unit_texts, source_units = _load()
+        text = RULES.read_text()
+        reverted = text.replace(
+            "dh_installsystemd --no-start --no-stop-on-upgrade --name=xpfd",
+            "dh_installsystemd --no-stop-on-upgrade --name=xpfd",
+        )
+        self.assertNotEqual(reverted, text)
+        problems = canary_problems(parse_rules(reverted), bake, unit_texts, source_units)
+        self.assertTrue(any("--no-start" in s for s in problems), problems)
 
 
 if __name__ == "__main__":

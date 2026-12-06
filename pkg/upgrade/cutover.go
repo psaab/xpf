@@ -107,7 +107,33 @@ type Options struct {
 	// nil). Consulted at phase boundaries: pre-STOP it aborts the run,
 	// at/after STOP it only logs deferral and the run completes.
 	SignalGuard *SignalGuard
+
+	// RequireUnitActive (#19531), when true (wired to `xpfd upgrade
+	// --if-active` for debian/xpf.postinst), refuses pre-STOP with
+	// ErrUnitInactiveBeforeStop if the systemd unit is definitively inactive,
+	// or ErrUnitActiveProbeFailed if Sys.UnitActive fails with a probe error.
+	// Checked both before writing any journal/DB snapshot and again
+	// immediately before STOP (closing the TOCTOU window during COPY/VERIFY).
+	// Manual operator `xpfd upgrade` leaves this false so an operator can
+	// still cut over and recover a stopped/failed daemon.
+	RequireUnitActive bool
 }
+
+// ErrUnitInactiveBeforeStop is returned by Runner.Run when
+// Options.RequireUnitActive is true and Sys.UnitActive definitively reports
+// that the systemd unit is not active before STOP (#19531). Automated callers
+// such as debian/xpf.postinst treat this (exit 4) as an intentional stage-only
+// deferral and MUST NOT run a fallback `systemctl start` or record a cut
+// failure.
+var ErrUnitInactiveBeforeStop = errors.New("refuse-before-STOP: systemd unit is not active")
+
+// ErrUnitActiveProbeFailed is returned by Runner.Run when
+// Options.RequireUnitActive is true and Sys.UnitActive returns a probe error
+// (e.g. timeout, DBus failure, missing systemctl) before STOP (#19531). The
+// runner fails closed without stopping or starting the unit, while signaling
+// callers (exit 5) to record durable cut-failed status without invoking the
+// post-STOP `systemctl start` safety net.
+var ErrUnitActiveProbeFailed = errors.New("refuse-before-STOP: systemd unit active probe failed")
 
 // errNoSourceGeneration is the INIT sentinel for "no published staged
 // generation to cut from" (#1981 Option B). The caller refuses pre-PREFLIGHT
@@ -295,6 +321,14 @@ func (r *Runner) Run(opts Options) (err error) {
 	}
 	if sig, pending := opts.SignalGuard.Pending(); pending && stopAttempted {
 		r.logf("upgrade: %s deferred: the unit was already stopped by an earlier attempt; finishing START/rollback before honouring it (#16796)", sig)
+	}
+	// #19531 pre-journal active-unit guard: when called via postinst
+	// (--if-active), refuse before mutating any journal/DB state if the unit
+	// is not active (and no prior attempt already stopped it).
+	if opts.RequireUnitActive && !stopAttempted {
+		if err := r.requireUnitActiveBeforeStop("pre-INIT"); err != nil {
+			return err
+		}
 	}
 
 	// A loaded journal's version fields key versions/<ver>, the .dbsnap
@@ -1047,6 +1081,30 @@ func (r *Runner) Run(opts Options) (err error) {
 			r.restoreCommittedPredecessorBackup(predecessorBackup)
 			return refusal
 		}
+		// #19531 pre-STOP active-unit re-check: closes the TOCTOU window where
+		// an operator stops/disables xpfd during PREFLIGHT/COPY/VERIFY. Runs
+		// before stampInFlightVersion and StopUnit so live state and any
+		// reused predecessor stamp remain untouched on refusal. Clear the
+		// persisted StateVerified journal (and any orphan non-live target
+		// .dbsnap once the journal is cleared) so neither operator rollback nor
+		// a subsequent fresh cut is wedged on stale state (#12177 pattern).
+		if opts.RequireUnitActive && !opts.UnitAlreadyStopped {
+			if err := r.requireUnitActiveBeforeStop("pre-STOP"); err != nil {
+				if cerr := r.clearJournal(); cerr != nil {
+					r.logf("upgrade: WARN clear journal on pre-STOP unit-active refuse: %v", cerr)
+					r.restoreCommittedPredecessorBackup(predecessorBackup)
+					return fmt.Errorf("%w; failed to clear refusal journal: %v", err, cerr)
+				}
+				r.restoreCommittedPredecessorBackup(predecessorBackup)
+				if predecessorBackup == nil && j.TargetVersion != "" {
+					if cur, curErr := r.readCurrentVersion(); curErr == nil &&
+						j.TargetVersion != cur && j.TargetVersion != j.PreviousVersion {
+						_ = os.RemoveAll(filepath.Join(r.cfg.VersionsDir, "."+j.TargetVersion+".dbsnap"))
+					}
+				}
+				return err
+			}
+		}
 		// A committed predecessor reused as the staged target remains a
 		// rollback candidate until the final live-DB gate passes.
 		predecessorStamp, stampErr := r.committedPredecessorStamp(j, j.TargetVersion)
@@ -1320,6 +1378,26 @@ func (r *Runner) Run(opts Options) (err error) {
 	if sig, pending := opts.SignalGuard.Pending(); pending {
 		r.logf("upgrade: cut committed; deferred %s now honoured — exiting so the operator interrupt takes effect with the daemon running (#16796)", sig)
 		return &cutCommittedDeferredError{err: fmt.Errorf("upgrade: cut to %s committed, then honoured deferred %s (#16796)", j.TargetVersion, sig)}
+	}
+	return nil
+}
+
+// requireUnitActiveBeforeStop checks Sys.UnitActive for the #19531
+// RequireUnitActive pre-STOP guard. Definitive inactivity returns
+// ErrUnitInactiveBeforeStop (exit 4, intentional stage-only); probe errors
+// fail closed with ErrUnitActiveProbeFailed (exit 5, durable cut-failed
+// without restarting an unverified unit).
+func (r *Runner) requireUnitActiveBeforeStop(phase string) error {
+	active, err := r.cfg.Sys.UnitActive(r.cfg.Unit)
+	if err != nil {
+		return fmt.Errorf("%w (%s): cannot verify %s.service active state (%w); "+
+			"failing closed without stopping or starting the unit",
+			ErrUnitActiveProbeFailed, phase, r.cfg.Unit, err)
+	}
+	if !active {
+		return fmt.Errorf("%w (%s): %s.service is inactive; "+
+			"refusing automated cut-over to avoid starting an administratively stopped/disabled daemon",
+			ErrUnitInactiveBeforeStop, phase, r.cfg.Unit)
 	}
 	return nil
 }

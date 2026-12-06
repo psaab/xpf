@@ -525,10 +525,14 @@ access, or use console.
 ### Upgrades
 
 `apt upgrade xpf-appliance` triggers the #1917 postinst cut-over:
-- **Standalone node:** a verified STOP→FLIP→START with a bounded, measured
-  DATAPLANE blip (mgmt/SSH is not forward-switched). Use
-  `XPF_NO_POSTINST_CUT=1 apt-get upgrade` to stage only and run `xpfd upgrade`
-  at a chosen time.
+- **Standalone node:** when `xpfd.service` is active and `policy-rc.d` permits
+  restarts, a verified STOP→FLIP→START (`xpfd upgrade --if-active`) with a
+  bounded, measured DATAPLANE blip (mgmt/SSH is not forward-switched). If
+  `xpfd.service` is administratively stopped, disabled, or masked, if
+  `policy-rc.d` returns `101`, or if `DPKG_ROOT` is set, `postinst` stages only
+  and never starts the daemon (#19531). Use `XPF_NO_POSTINST_CUT=1 apt-get
+  upgrade` to stage only on a running node and run `xpfd upgrade` at a chosen
+  time.
 - **HA node** (`/etc/xpf/node-id` present): stage only — `apt upgrade` does NOT
   cut. Cut each node, secondary first, with the STAGED binary,
   `/usr/local/share/xpf/staged/xpfd upgrade --rolling`, so the cluster keeps

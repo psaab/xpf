@@ -80,6 +80,11 @@ type System interface {
 	StopUnit(unit string) error
 	// StartUnit starts the given systemd unit.
 	StartUnit(unit string) error
+	// UnitActive reports whether the given systemd unit is currently active.
+	// Used by pre-STOP guards (Options.RequireUnitActive, #19531) so an
+	// automated postinst cut never starts an administratively stopped/disabled
+	// daemon.
+	UnitActive(unit string) (bool, error)
 	// DaemonReload runs `systemctl daemon-reload`.
 	DaemonReload() error
 	// WriteUnitDropin writes (atomically) a drop-in for unit that pins

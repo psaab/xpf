@@ -58,6 +58,12 @@ func (s *realSystem) StartUnit(unit string) error {
 	return runCmd("systemctl", "start", unit+".service")
 }
 
+func (s *realSystem) UnitActive(unit string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return unitActiveProbeCtx(ctx, unit)
+}
+
 func (s *realSystem) DaemonReload() error {
 	return runCmd("systemctl", "daemon-reload")
 }

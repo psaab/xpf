@@ -76,6 +76,8 @@ type fakeSystem struct {
 	// DaemonReload is flip()'s last substep, this injects a flip failure
 	// AFTER STOP — exercising mechanism C's recoverFromFlipFailure (#1964).
 	daemonReloadFailOnce bool
+	// unitActiveErr, when non-nil, forces UnitActive to return an error (#19531).
+	unitActiveErr error
 
 	// calls records the ordered call log for assertions.
 	calls []string
@@ -142,6 +144,13 @@ func (f *fakeSystem) StartUnit(string) error {
 	}
 	f.unitRunning = true
 	return nil
+}
+func (f *fakeSystem) UnitActive(string) (bool, error) {
+	f.log("unit-active")
+	if f.unitActiveErr != nil {
+		return false, f.unitActiveErr
+	}
+	return f.unitRunning, nil
 }
 func (f *fakeSystem) DaemonReload() error {
 	f.log("daemon-reload")

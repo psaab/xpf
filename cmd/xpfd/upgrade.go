@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,13 +19,40 @@ import (
 
 var binaryUpgradeStatusPath = upgrade.DefaultBinaryUpgradeStatusPath
 
+// Distinct exit codes returned by `xpfd upgrade --if-active` (#19531):
+//   - 4: unit definitively inactive before STOP -> postinst stages only
+//     (no failure record, no fallback `systemctl start`).
+//   - 5: Sys.UnitActive probe failed before STOP -> postinst records durable
+//     cut-failed status while still skipping fallback `systemctl start`
+//     (STOP was never attempted).
+const (
+	exitCodeUnitInactiveBeforeStop = 4
+	exitCodeUnitActiveProbeFailed  = 5
+)
+
+// upgradeRunExitCode classifies Runner.Run's return value into the CLI exit
+// status (extracted so the mapping is unit-testable without os.Exit).
+func upgradeRunExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, upgrade.ErrUnitInactiveBeforeStop) {
+		return exitCodeUnitInactiveBeforeStop
+	}
+	if errors.Is(err, upgrade.ErrUnitActiveProbeFailed) {
+		return exitCodeUnitActiveProbeFailed
+	}
+	return 1
+}
+
 // runUpgradeSubcommand implements `xpfd upgrade [status|--rollback|--rolling]`
 // — the in-place cut-over to the dpkg-staged version (#1917 increment B) or its
 // binary+DB-atomic operator rollback. `status` reads the durable postinst
 // publish/cut failure record. Upgrades run standalone from postinst or through
 // the coordinated rolling driver on clustered nodes.
 //
-// Exit codes: 0 success, 1 error.
+// Exit codes: 0 success, 1 error, 4 unit inactive before STOP (--if-active),
+// 5 unit-active probe failed before STOP (--if-active).
 func runUpgradeSubcommand(args []string) {
 	if len(args) > 0 && args[0] == "status" {
 		if err := runBinaryUpgradeStatusSubcommand(os.Stdout, args[1:], binaryUpgradeStatusPath); err != nil {
@@ -128,9 +156,12 @@ func runUpgradeSubcommand(args []string) {
 		os.Exit(1)
 	}
 
-	if err := r.Run(upgrade.Options{SignalGuard: guard}); err != nil {
+	if err := r.Run(upgrade.Options{
+		SignalGuard:       guard,
+		RequireUnitActive: flags.ifActive,
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "upgrade: %v\n", err)
-		os.Exit(1)
+		os.Exit(upgradeRunExitCode(err))
 	}
 	fmt.Println("upgrade complete")
 	clearBinaryUpgradeStatus(r, r.LastCommittedCut())
@@ -294,6 +325,7 @@ func defaultUpgradeControlSocket(configDBDir string) string {
 type upgradeFlags struct {
 	rolling                                                                       bool
 	rollback                                                                      bool
+	ifActive                                                                      bool
 	target                                                                        string
 	stagedDir, versionsDir, stagedGenDir, sbinDir, configDBDir, journalPath, unit string
 	healthDeadline                                                                time.Duration
@@ -315,6 +347,9 @@ func parseUpgradeArgs(args []string) (upgradeFlags, error) {
 			"cluster keeps forwarding (one node down at a time)")
 	rollback := fs.Bool("rollback", false,
 		"rollback the current runtime to a retained compatible version; combine with --rolling on HA")
+	ifActive := fs.Bool("if-active", false,
+		"standalone only: refuse pre-STOP (exit 4 inactive, exit 5 probe error) if the systemd unit "+
+			"is not active (used by debian/xpf.postinst to avoid starting an administratively stopped/disabled daemon)")
 	target := fs.String("target", "",
 		"rollback target version (default: committed predecessor of current; bare rollback refuses when it is not restorable)")
 	stagedDir := fs.String("staged-dir", upgrade.DefaultStagedDir, "dpkg-staged binary set dir")
@@ -344,6 +379,9 @@ func parseUpgradeArgs(args []string) (upgradeFlags, error) {
 	if *target != "" && !*rollback {
 		return upgradeFlags{}, fmt.Errorf("--target is only valid with --rollback")
 	}
+	if *ifActive && (*rolling || *rollback) {
+		return upgradeFlags{}, fmt.Errorf("--if-active is only valid for standalone forward cut-over (not --rolling or --rollback)")
+	}
 	rejoinSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "rejoin-deadline" {
@@ -357,6 +395,7 @@ func parseUpgradeArgs(args []string) (upgradeFlags, error) {
 	return upgradeFlags{
 		rolling:        *rolling,
 		rollback:       *rollback,
+		ifActive:       *ifActive,
 		target:         *target,
 		stagedDir:      *stagedDir,
 		versionsDir:    *versionsDir,

@@ -231,9 +231,17 @@ override_dh_auto_install:
 # cycle xpfd (a full dataplane gap); the verified cut-over is driven
 # explicitly by the increment-B mechanism. --no-stop-on-upgrade is the
 # documented directive (--no-restart-on-upgrade is a deprecated alias).
-# The units are still enabled on install via dh_installsystemd.
+# #19531: xpfd also passes --no-start so dh_installsystemd does not emit
+# postinst-systemd-start (`deb-systemd-invoke start xpfd.service` on
+# upgrades, which would start an administratively stopped-but-enabled
+# daemon). First-install enable+start runs via deb-systemd-helper and
+# deb-systemd-invoke in debian/xpf.postinst before the debhelper section
+# only when $2 is empty (preserving the #16458 ordering before
+# xpf-input-closed is enabled), and abort-remove restores it after. The
+# units are still enabled on install via dh_installsystemd and stopped
+# on remove via prerm.
 override_dh_installsystemd:
-	dh_installsystemd --no-stop-on-upgrade --name=xpfd
+	dh_installsystemd --no-start --no-stop-on-upgrade --name=xpfd
 	dh_installsystemd --no-stop-on-upgrade --name=xpf-day0-config
 	dh_installsystemd --no-stop-on-upgrade --name=xpf-ssh-hostkeys
 	@# #9852: enable the required boot fence, including its reverse

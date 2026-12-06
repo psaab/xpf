@@ -15,7 +15,9 @@ set -e
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 POSTINST="${1:-$HERE/../../debian/xpf.postinst}"
+RULES="${2:-$HERE/../../debian/rules}"
 [ -f "$POSTINST" ] || { echo "postinst not found: $POSTINST" >&2; exit 1; }
+[ -f "$RULES" ] || { echo "rules not found: $RULES" >&2; exit 1; }
 
 BINS="xpfd cli xpf-userspace-dp xpf-day0-config"
 
@@ -33,11 +35,49 @@ patched_postinst() {
       -e "s#^XPF_PROC_DIR=.*#XPF_PROC_DIR=$ROOT/proc#" \
       -e "s#^XPF_SYSTEMD_SYSCTL=.*#XPF_SYSTEMD_SYSCTL=$ROOT/usr/lib/systemd/systemd-sysctl#" \
       -e "s#^XPF_SYSTEMD_SYSCTL_FALLBACK=.*#XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl#" \
+      -e "s#^XPF_POLICY_RC_D=.*#XPF_POLICY_RC_D=$ROOT/usr/sbin/policy-rc.d#" \
       -e "s#^\([[:space:]]*\)CURRENT_DIR=.*#\1CURRENT_DIR=$ROOT/var/lib/xpf/versions/current#" \
       -e "s#/run/xpf/upgrade.lock#$ROOT/run/xpf/upgrade.lock#g" \
       -e "s#/etc/xpf/node-id#$ROOT/etc/xpf/node-id#g" \
+      -e "s#/etc/xpf/appliance#$ROOT/etc/xpf/appliance#g" \
+      -e "s#/etc/xpf/\.configdb#$ROOT/etc/xpf/.configdb#g" \
       -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
-      "$POSTINST" > "$ROOT/postinst"
+      "$POSTINST" > "$ROOT/postinst.raw"
+    # #19531/#16458: simulate debhelper's substitution of the standalone
+    # #DEBHELPER# token based on debian/rules:
+    #   - If debian/rules lacks `--no-start` on `dh_installsystemd ... --name=xpfd`,
+    #     splice debhelper's `postinst-systemd-start` (`deb-systemd-invoke start
+    #     xpfd.service`) so `scenario_standalone_enabled_stopped_skips_cut_and_start`
+    #     REDs immediately on reverting `--no-start`.
+    #   - When XPF_TEST_SIMULATE_INPUT_CLOSED_ENABLE=1, record where debhelper
+    #     enables `xpf-input-closed.service` so the #16458 fresh-install ordering
+    #     scenario proves `xpfd.service` starts strictly before `xpf-input-closed`
+    #     is enabled.
+    xpfd_dh_line=$(grep -E 'dh_installsystemd.*--name=xpfd([[:space:]]|$)' "$RULES" || true)
+    xpfd_has_no_start=0
+    case "$xpfd_dh_line" in
+        *--no-start*) xpfd_has_no_start=1 ;;
+    esac
+    awk -v no_start="$xpfd_has_no_start" -v root="$ROOT" '
+      /^[[:space:]]*#DEBHELPER#[[:space:]]*$/ {
+        if (no_start == 0) {
+          print "if [ \"$1\" = \"configure\" ] || [ \"$1\" = \"abort-upgrade\" ] || [ \"$1\" = \"abort-deconfigure\" ] || [ \"$1\" = \"abort-remove\" ]; then"
+          print "    if [ -z \"${DPKG_ROOT:-}\" ] && [ -d \"" root "/run/systemd/system\" ]; then"
+          print "        systemctl --system daemon-reload >/dev/null 2>&1 || true"
+          print "        if command -v deb-systemd-invoke >/dev/null 2>&1; then"
+          print "            deb-systemd-invoke start '\''xpfd.service'\'' >/dev/null || true"
+          print "        fi"
+          print "    fi"
+          print "fi"
+        }
+        print "if [ \"${XPF_TEST_SIMULATE_INPUT_CLOSED_ENABLE:-}\" = \"1\" ] && [ \"$1\" = \"configure\" ]; then"
+        print "    deb-systemd-helper enable '\''xpf-input-closed.service'\'' >/dev/null || true"
+        print "fi"
+        next
+      }
+      { print }
+    ' "$ROOT/postinst.raw" > "$ROOT/postinst"
+    rm -f "$ROOT/postinst.raw"
     chmod +x "$ROOT/postinst"
     [ "$(grep -E '^STAGED=' "$ROOT/postinst" || true)" = "STAGED=$ROOT/usr/local/share/xpf/staged" ] || {
         echo "FAIL: patched postinst missing rewritten STAGED assignment"; exit 1; }
@@ -59,6 +99,8 @@ patched_postinst() {
         echo "FAIL: patched postinst missing rewritten systemd-sysctl path"; exit 1; }
     [ "$(grep -E '^XPF_SYSTEMD_SYSCTL_FALLBACK=' "$ROOT/postinst" || true)" = "XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl" ] || {
         echo "FAIL: patched postinst missing rewritten systemd-sysctl fallback path"; exit 1; }
+    [ "$(grep -E '^XPF_POLICY_RC_D=' "$ROOT/postinst" || true)" = "XPF_POLICY_RC_D=$ROOT/usr/sbin/policy-rc.d" ] || {
+        echo "FAIL: patched postinst missing rewritten policy-rc.d path"; exit 1; }
     current_line=$(grep -E '^[[:space:]]*CURRENT_DIR=' "$ROOT/postinst" || true)
     case "$current_line" in
         *"CURRENT_DIR=$ROOT/var/lib/xpf/versions/current") ;;
@@ -66,8 +108,8 @@ patched_postinst() {
     esac
     grep -Fqx "            elif [ -f $ROOT/etc/xpf/node-id ]; then" "$ROOT/postinst" || {
         echo "FAIL: patched postinst missing rewritten node-id gate"; exit 1; }
-    grep -Fq "[ -d $ROOT/run/systemd/system ] && ! systemctl is-active --quiet xpfd" "$ROOT/postinst" || {
-        echo "FAIL: patched postinst altered the production systemd-directory check"; exit 1; }
+    grep -Fq "[ \"\$XPFD_PRIOR_ACTIVE\" = \"1\" ] && [ -d $ROOT/run/systemd/system ] && ! systemctl is-active --quiet xpfd" "$ROOT/postinst" || {
+        echo "FAIL: patched postinst missing prior-active-gated systemd-directory safety net"; exit 1; }
 }
 
 run_scenario() {
@@ -558,6 +600,11 @@ patched_postinst_barrier_live() {
     sed -i 's|^            if \[ -d .*/run/systemd/system \] && \[ -x "\$SBIN/xpfd" \]; then # 10751-BARRIER-GATE|            if true; then # 10751-BARRIER-GATE|' "$ROOT/postinst"
     grep -Fq 'if true; then # 10751-BARRIER-GATE' "$ROOT/postinst" || {
         echo "FAIL: barrier gate re-arm did not match (postinst drift?)"; exit 1; }
+    # Mark the sandbox host as xpf-owned (#16458) so the fresh-install barrier
+    # scenarios exercise the barrier injection path deterministically on any
+    # test host (regardless of host /etc/xpf state).
+    mkdir -p "$ROOT/etc/xpf"
+    : > "$ROOT/etc/xpf/appliance"
     NFT_TABLE_PRESENT=no
     export NFT_TABLE_PRESENT
     stub_nft
@@ -1085,6 +1132,7 @@ scenario_old_pid_temps_are_swept_after_ttl() {
 # configure.
 scenario_upgrade_applies_slowpath_tun_sysctl_when_present() {
     build_hardened "1.0.0"
+    stub_systemctl 0
     mkdir -p "$ROOT/run/systemd/system" "$ROOT/proc/sys/net/ipv4/conf/xpf-usp0" "$ROOT/usr/lib/systemd"
     printf '2\n' > "$ROOT/proc/sys/net/ipv4/conf/xpf-usp0/rp_filter"
     cat > "$ROOT/usr/lib/systemd/systemd-sysctl" <<EOF
@@ -1093,12 +1141,13 @@ printf '%s\n' "\$@" > "$ROOT/systemd-sysctl.args"
 exit 0
 EOF
     chmod 0755 "$ROOT/usr/lib/systemd/systemd-sysctl"
-    "$ROOT/postinst" configure "0.9.0"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "0.9.0"
     [ -f "$ROOT/systemd-sysctl.args" ] || {
         echo "FAIL: postinst did not invoke systemd-sysctl when xpf-usp0 exists"; exit 1; }
     printf '%s\n' \
         "--prefix=/net/ipv4/conf/xpf-usp0" \
-        "--prefix=/net/ipv4/conf/xpf-usp1" > "$ROOT/systemd-sysctl.want"
+        "--prefix=/net/ipv4/conf/xpf-usp1" \
+        "--prefix=/net/ipv4/conf/xpf-usp2" > "$ROOT/systemd-sysctl.want"
     cmp -s "$ROOT/systemd-sysctl.args" "$ROOT/systemd-sysctl.want" || {
         echo "FAIL: systemd-sysctl args mismatch:"
         cat "$ROOT/systemd-sysctl.args"
@@ -1107,6 +1156,7 @@ EOF
 
 scenario_upgrade_skips_slowpath_tun_sysctl_when_absent() {
     build_hardened "1.0.0"
+    stub_systemctl 0
     mkdir -p "$ROOT/run/systemd/system" "$ROOT/usr/lib/systemd"
     cat > "$ROOT/usr/lib/systemd/systemd-sysctl" <<EOF
 #!/bin/sh
@@ -1114,7 +1164,7 @@ printf '%s\n' "\$@" > "$ROOT/systemd-sysctl.args"
 exit 0
 EOF
     chmod 0755 "$ROOT/usr/lib/systemd/systemd-sysctl"
-    "$ROOT/postinst" configure "0.9.0"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "0.9.0"
     [ ! -e "$ROOT/systemd-sysctl.args" ] || {
         echo "FAIL: postinst invoked systemd-sysctl despite absent slow-path TUNs"; exit 1; }
 }
@@ -1136,6 +1186,7 @@ EOF
 
 scenario_upgrade_tolerates_slowpath_tun_sysctl_failure() {
     build_hardened "1.0.0"
+    stub_systemctl 0
     mkdir -p "$ROOT/run/systemd/system" "$ROOT/proc/sys/net/ipv4/conf/xpf-usp1" "$ROOT/usr/lib/systemd"
     printf '2\n' > "$ROOT/proc/sys/net/ipv4/conf/xpf-usp1/rp_filter"
     cat > "$ROOT/usr/lib/systemd/systemd-sysctl" <<EOF
@@ -1144,16 +1195,401 @@ printf '%s\n' "\$@" > "$ROOT/systemd-sysctl.args"
 exit 1
 EOF
     chmod 0755 "$ROOT/usr/lib/systemd/systemd-sysctl"
-    "$ROOT/postinst" configure "0.9.0"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "0.9.0"
     [ -f "$ROOT/systemd-sysctl.args" ] || {
         echo "FAIL: postinst did not invoke systemd-sysctl when xpf-usp1 exists"; exit 1; }
     printf '%s\n' \
         "--prefix=/net/ipv4/conf/xpf-usp0" \
-        "--prefix=/net/ipv4/conf/xpf-usp1" > "$ROOT/systemd-sysctl.want"
+        "--prefix=/net/ipv4/conf/xpf-usp1" \
+        "--prefix=/net/ipv4/conf/xpf-usp2" > "$ROOT/systemd-sysctl.want"
     cmp -s "$ROOT/systemd-sysctl.args" "$ROOT/systemd-sysctl.want" || {
         echo "FAIL: systemd-sysctl failure-path args mismatch:"
         cat "$ROOT/systemd-sysctl.args"
         exit 1; }
+}
+
+# === #19531: standalone upgrade must respect stopped/disabled units & policy-rc.d ===
+build_standalone_systemd_fixture() {
+    active_rc="$1"
+    active_state="$2"
+    enabled_rc="$3"
+    enabled_state="$4"
+    cut_rc="${5:-0}"
+    post_cut_inactive="${6:-0}"
+
+    mkdir -p "$STAGED" "$SBIN" "$VERSIONS/v1" "$ROOT/etc/xpf" \
+        "$ROOT/run/xpf" "$ROOT/run/systemd/system" "$ROOT/bin" \
+        "$ROOT/var/lib/xpf" "$ROOT/var/lib/dpkg/info" "$ROOT/usr/sbin"
+    : > "$ROOT/run/xpf/upgrade.lock"
+    cat > "$VERSIONS/v1/xpfd" <<'EOF'
+#!/bin/sh
+[ "$1" = version ] && { echo "xpfd v1 (running)"; exit 0; }
+exit 0
+EOF
+    chmod +x "$VERSIONS/v1/xpfd"
+    for b in cli xpf-userspace-dp xpf-day0-config; do
+        : > "$VERSIONS/v1/$b"
+        ln -sf "$CURRENT/$b" "$SBIN/$b"
+    done
+    ln -sf v1 "$CURRENT"
+    ln -sf "$CURRENT/xpfd" "$SBIN/xpfd"
+
+    XPFD_CALL_LOG="$ROOT/xpfd.log"
+    SYSTEMCTL_LOG="$ROOT/systemctl.log"
+    DSI_LOG="$ROOT/deb-systemd-invoke.log"
+    CUT_MARKER="$ROOT/cut-ran"
+    export XPFD_CALL_LOG SYSTEMCTL_LOG DSI_LOG CUT_MARKER
+
+    cat > "$STAGED/xpfd" <<EOF
+#!/bin/sh
+echo "xpfd \$*" >> "$XPFD_CALL_LOG"
+case "\$1" in
+    version) echo "xpfd v2 (staged)" ;;
+    publish-generation) exit 0 ;;
+    upgrade)
+        : > "$CUT_MARKER"
+        if [ "$cut_rc" = "0" ]; then
+            ln -sfn v2 "$CURRENT"
+        fi
+        exit "$cut_rc"
+        ;;
+    *) exit 9 ;;
+esac
+EOF
+    chmod +x "$STAGED/xpfd"
+
+    cat > "$ROOT/bin/flock" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$ROOT/bin/flock"
+
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$SYSTEMCTL_LOG"
+case "\$1" in
+    is-active)
+        if [ "$post_cut_inactive" = "1" ] && [ -e "$CUT_MARKER" ]; then
+            case "\$*" in
+                *--quiet*) ;;
+                *) echo "inactive" ;;
+            esac
+            exit 3
+        fi
+        case "\$*" in
+            *--quiet*) ;;
+            *) echo "$active_state" ;;
+        esac
+        exit "$active_rc"
+        ;;
+    is-enabled)
+        echo "$enabled_state"
+        exit "$enabled_rc"
+        ;;
+    show)
+        echo 0
+        exit 0
+        ;;
+    start)
+        exit 0
+        ;;
+    --system)
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+
+    cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+echo "deb-systemd-invoke \$*" >> "$DSI_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-invoke"
+}
+
+scenario_standalone_disabled_inactive_skips_cut_and_start() {
+    # cut_rc=1 exercises BOTH the auto-cut path and the failed-cut safety net on base.
+    build_standalone_systemd_fixture 3 inactive 1 disabled 1 0
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'xpfd publish-generation' "$XPFD_CALL_LOG" || {
+        echo "FAIL: postinst did not publish staged generation"; exit 1; }
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade on an administratively disabled+inactive unit"; exit 1
+    fi
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start on an administratively disabled+inactive unit"; exit 1
+    fi
+    if [ -e "$DSI_LOG" ] && grep -Fq 'deb-systemd-invoke start' "$DSI_LOG"; then
+        echo "FAIL: postinst invoked deb-systemd-invoke start on upgrade of disabled+inactive unit"; exit 1
+    fi
+    [ ! -e "$ROOT/var/lib/xpf/upgrade-deferred" ] || {
+        echo "FAIL: intentional disabled+inactive stage-only recorded a failure"; exit 1; }
+}
+
+scenario_standalone_masked_inactive_skips_cut_and_start() {
+    build_standalone_systemd_fixture 3 inactive 1 masked 1 0
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade on a masked+inactive unit"; exit 1
+    fi
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start on a masked+inactive unit"; exit 1
+    fi
+    [ ! -e "$ROOT/var/lib/xpf/upgrade-deferred" ] || {
+        echo "FAIL: intentional masked+inactive stage-only recorded a failure"; exit 1; }
+}
+
+scenario_standalone_enabled_stopped_skips_cut_and_start() {
+    build_standalone_systemd_fixture 3 inactive 0 enabled 1 0
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade on an administratively stopped (enabled) unit"; exit 1
+    fi
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start on an administratively stopped (enabled) unit"; exit 1
+    fi
+    if [ -e "$DSI_LOG" ] && grep -Fq 'deb-systemd-invoke start' "$DSI_LOG"; then
+        echo "FAIL: postinst invoked deb-systemd-invoke start on upgrade of stopped unit"; exit 1
+    fi
+    [ ! -e "$ROOT/var/lib/xpf/upgrade-deferred" ] || {
+        echo "FAIL: intentional stopped stage-only recorded a failure"; exit 1; }
+}
+
+scenario_standalone_policy_rc_d_denies_cut_and_start() {
+    build_standalone_systemd_fixture 0 active 0 enabled 1 1
+    POLICY_LOG="$ROOT/policy-rc.d.log"
+    cat > "$ROOT/usr/sbin/policy-rc.d" <<EOF
+#!/bin/sh
+echo "policy-rc.d \$*" >> "$POLICY_LOG"
+exit 101
+EOF
+    chmod +x "$ROOT/usr/sbin/policy-rc.d"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'policy-rc.d xpfd.service restart' "$POLICY_LOG" || {
+        echo "FAIL: postinst did not consult policy-rc.d for xpfd.service restart"; exit 1; }
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade despite policy-rc.d exit 101"; exit 1
+    fi
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start despite policy-rc.d exit 101"; exit 1
+    fi
+    [ ! -e "$ROOT/var/lib/xpf/upgrade-deferred" ] || {
+        echo "FAIL: policy-rc.d denial recorded a cut failure"; exit 1; }
+}
+
+scenario_standalone_active_disabled_still_cuts_over() {
+    build_standalone_systemd_fixture 0 active 1 disabled 0 0
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'xpfd upgrade --if-active' "$XPFD_CALL_LOG" || {
+        echo "FAIL: active (manually started) disabled unit did not cut over with --if-active"; exit 1; }
+    [ "$(readlink "$CURRENT")" = "v2" ] || {
+        echo "FAIL: active disabled unit did not flip versions/current to v2"; exit 1; }
+}
+
+scenario_standalone_active_cut_failure_safety_net_restarts() {
+    build_standalone_systemd_fixture 0 active 0 enabled 1 1
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'xpfd upgrade --if-active' "$XPFD_CALL_LOG" || {
+        echo "FAIL: active unit did not invoke xpfd upgrade --if-active"; exit 1; }
+    grep -Eq '^systemctl start xpfd' "$SYSTEMCTL_LOG" || {
+        echo "FAIL: safety net did not restart previously-active unit after failed cut"; exit 1; }
+    grep -Fqx 'reason=cut-failed' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: failed cut of active unit did not record cut-failed"; exit 1; }
+}
+
+scenario_standalone_toctou_inactive_before_stop_no_safety_net_start() {
+    build_standalone_systemd_fixture 0 active 0 enabled 4 1
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'xpfd upgrade --if-active' "$XPFD_CALL_LOG" || {
+        echo "FAIL: active unit did not invoke xpfd upgrade --if-active"; exit 1; }
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: safety net restarted unit after rc=4 (became inactive before STOP)"; exit 1
+    fi
+    [ ! -e "$ROOT/var/lib/xpf/upgrade-deferred" ] || {
+        echo "FAIL: rc=4 inactive-before-STOP deferral recorded a cut failure"; exit 1; }
+}
+
+scenario_standalone_probe_failed_records_failure_without_start() {
+    build_standalone_systemd_fixture 0 active 0 enabled 5 1
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'xpfd upgrade --if-active' "$XPFD_CALL_LOG" || {
+        echo "FAIL: active unit did not invoke xpfd upgrade --if-active"; exit 1; }
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: safety net restarted unit after rc=5 (pre-STOP active probe failed)"; exit 1
+    fi
+    grep -Fqx 'reason=cut-failed' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: rc=5 pre-STOP active probe failure did not record durable cut-failed"; exit 1; }
+}
+
+scenario_standalone_policy_rc_d_allows_0() {
+    build_standalone_systemd_fixture 0 active 0 enabled 0 0
+    POLICY_LOG="$ROOT/policy-rc.d.log"
+    cat > "$ROOT/usr/sbin/policy-rc.d" <<EOF
+#!/bin/sh
+echo "policy-rc.d \$*" >> "$POLICY_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/usr/sbin/policy-rc.d"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'policy-rc.d xpfd.service restart' "$POLICY_LOG" || {
+        echo "FAIL: postinst did not consult policy-rc.d (rc=0)"; exit 1; }
+    grep -Fq 'xpfd upgrade --if-active' "$XPFD_CALL_LOG" || {
+        echo "FAIL: postinst skipped cut despite policy-rc.d exit 0"; exit 1; }
+    [ "$(readlink "$CURRENT")" = "v2" ] || {
+        echo "FAIL: policy-rc.d exit 0 did not flip versions/current to v2"; exit 1; }
+}
+
+scenario_standalone_policy_rc_d_allows_104() {
+    build_standalone_systemd_fixture 0 active 0 enabled 0 0
+    POLICY_LOG="$ROOT/policy-rc.d.log"
+    cat > "$ROOT/usr/sbin/policy-rc.d" <<EOF
+#!/bin/sh
+echo "policy-rc.d \$*" >> "$POLICY_LOG"
+exit 104
+EOF
+    chmod +x "$ROOT/usr/sbin/policy-rc.d"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    grep -Fq 'policy-rc.d xpfd.service restart' "$POLICY_LOG" || {
+        echo "FAIL: postinst did not consult policy-rc.d (rc=104)"; exit 1; }
+    grep -Fq 'xpfd upgrade --if-active' "$XPFD_CALL_LOG" || {
+        echo "FAIL: postinst skipped cut despite policy-rc.d exit 104"; exit 1; }
+    [ "$(readlink "$CURRENT")" = "v2" ] || {
+        echo "FAIL: policy-rc.d exit 104 did not flip versions/current to v2"; exit 1; }
+}
+
+scenario_standalone_dpkg_root_skips_cut_and_start() {
+    build_standalone_systemd_fixture 0 active 0 enabled 1 1
+    DPKG_ROOT="$ROOT/target" PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade with DPKG_ROOT set"; exit 1
+    fi
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start with DPKG_ROOT set"; exit 1
+    fi
+    [ ! -e "$ROOT/var/lib/xpf/upgrade-deferred" ] || {
+        echo "FAIL: DPKG_ROOT stage-only recorded a cut failure"; exit 1; }
+    [ ! -e "$DSI_LOG" ] || {
+        echo "FAIL: DPKG_ROOT upgrade invoked deb-systemd-invoke"; exit 1; }
+}
+
+scenario_first_install_starts_xpfd_via_deb_systemd_invoke() {
+    build_first_install_success
+    mkdir -p "$ROOT/run/systemd/system" "$ROOT/bin"
+    DSI_LOG="$ROOT/deb-systemd-invoke.log"
+    DSH_LOG="$ROOT/deb-systemd-helper.log"
+    SYSTEMCTL_LOG="$ROOT/systemctl.log"
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$SYSTEMCTL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+    cat > "$ROOT/bin/deb-systemd-helper" <<EOF
+#!/bin/sh
+echo "deb-systemd-helper \$*" >> "$DSH_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-helper"
+    cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+echo "deb-systemd-invoke \$*" >> "$DSI_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-invoke"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "" 2>"$ROOT/postinst.log"
+    grep -Fq 'deb-systemd-helper enable xpfd.service' "$DSH_LOG" || {
+        echo "FAIL: first install did not enable xpfd.service via deb-systemd-helper"; exit 1; }
+    grep -Fq 'deb-systemd-invoke start xpfd.service' "$DSI_LOG" || {
+        echo "FAIL: first install did not start xpfd.service via deb-systemd-invoke"; exit 1; }
+}
+
+scenario_first_install_unowned_starts_xpfd_before_input_closed_enable() {
+    # #16458/#19531: on an unowned foreign host (no /etc/xpf/appliance or
+    # /etc/xpf/.configdb), first-install `deb-systemd-invoke start xpfd.service`
+    # MUST run strictly BEFORE the debhelper section enables
+    # `xpf-input-closed.service` (RequiredBy=xpfd.service), so starting xpfd
+    # never pulls in the global input DROP barrier.
+    build_first_install_success
+    mkdir -p "$ROOT/run/systemd/system" "$ROOT/bin"
+    ORDER_LOG="$ROOT/order.log"
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$ORDER_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+    cat > "$ROOT/bin/deb-systemd-helper" <<EOF
+#!/bin/sh
+echo "deb-systemd-helper \$*" >> "$ORDER_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-helper"
+    cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+echo "deb-systemd-invoke \$*" >> "$ORDER_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-invoke"
+    XPF_TEST_SIMULATE_INPUT_CLOSED_ENABLE=1 PATH="$ROOT/bin:$PATH" \
+        "$ROOT/postinst" configure "" 2>"$ROOT/postinst.log"
+    start_line=$(grep -n -F 'deb-systemd-invoke start xpfd.service' "$ORDER_LOG" | head -n1 | cut -d: -f1)
+    enable_line=$(grep -n -F 'deb-systemd-helper enable xpf-input-closed.service' "$ORDER_LOG" | head -n1 | cut -d: -f1)
+    [ -n "$start_line" ] || { echo "FAIL: xpfd.service start not logged"; exit 1; }
+    [ -n "$enable_line" ] || { echo "FAIL: xpf-input-closed enable not logged"; exit 1; }
+    [ "$start_line" -lt "$enable_line" ] || {
+        echo "FAIL: xpfd.service started (line $start_line) AFTER xpf-input-closed.service was enabled (line $enable_line)"
+        cat "$ORDER_LOG"
+        exit 1; }
+}
+
+scenario_first_install_dpkg_root_skips_start() {
+    build_first_install_success
+    mkdir -p "$ROOT/run/systemd/system" "$ROOT/bin"
+    DSI_LOG="$ROOT/deb-systemd-invoke.log"
+    cat > "$ROOT/bin/systemctl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+    cat > "$ROOT/bin/deb-systemd-helper" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-helper"
+    cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+echo "deb-systemd-invoke \$*" >> "$DSI_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-invoke"
+    DPKG_ROOT="$ROOT/target" PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "" 2>"$ROOT/postinst.log"
+    [ ! -e "$DSI_LOG" ] || {
+        echo "FAIL: first install with DPKG_ROOT invoked deb-systemd-invoke"; exit 1; }
+}
+
+scenario_abort_remove_starts_xpfd_via_deb_systemd_invoke() {
+    mkdir -p "$ROOT/run/systemd/system" "$ROOT/bin"
+    DSI_LOG="$ROOT/deb-systemd-invoke.log"
+    SYSTEMCTL_LOG="$ROOT/systemctl.log"
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$SYSTEMCTL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+    cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+echo "deb-systemd-invoke \$*" >> "$DSI_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-invoke"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" abort-remove 2>"$ROOT/postinst.log"
+    grep -Fq 'deb-systemd-invoke start xpfd.service' "$DSI_LOG" || {
+        echo "FAIL: abort-remove did not start xpfd.service via deb-systemd-invoke"; exit 1; }
 }
 
 run_scenario first_install_configure_empty_seeds_layout
@@ -1199,4 +1635,19 @@ run_scenario upgrade_applies_slowpath_tun_sysctl_when_present
 run_scenario upgrade_skips_slowpath_tun_sysctl_when_absent
 run_scenario upgrade_skips_slowpath_tun_sysctl_in_chroot_without_systemd
 run_scenario upgrade_tolerates_slowpath_tun_sysctl_failure
+run_scenario standalone_disabled_inactive_skips_cut_and_start
+run_scenario standalone_masked_inactive_skips_cut_and_start
+run_scenario standalone_enabled_stopped_skips_cut_and_start
+run_scenario standalone_policy_rc_d_denies_cut_and_start
+run_scenario standalone_active_disabled_still_cuts_over
+run_scenario standalone_active_cut_failure_safety_net_restarts
+run_scenario standalone_toctou_inactive_before_stop_no_safety_net_start
+run_scenario standalone_probe_failed_records_failure_without_start
+run_scenario standalone_policy_rc_d_allows_0
+run_scenario standalone_policy_rc_d_allows_104
+run_scenario standalone_dpkg_root_skips_cut_and_start
+run_scenario first_install_starts_xpfd_via_deb_systemd_invoke
+run_scenario first_install_unowned_starts_xpfd_before_input_closed_enable
+run_scenario first_install_dpkg_root_skips_start
+run_scenario abort_remove_starts_xpfd_via_deb_systemd_invoke
 echo "ALL POSTINST SCENARIOS PASSED"

@@ -1025,12 +1025,29 @@ case (NOT implemented here — see #1922).
   seed-runtime` (#1964 mechanism A) — seed the versioned runtime + sbin
   links, NO cut. The daemon comes up resolving `versions/current` with a
   real rollback target in place.
-- STANDALONE node (no `/etc/xpf/node-id`), UPGRADE: the postinst invokes
-  `xpfd upgrade` (verified single-node cut). `XPF_NO_POSTINST_CUT=1`
-  suppresses it. The cut's refuse-before-STOP guard (#1964 mechanism C)
-  keeps the daemon up if no rollback target exists (e.g. a host where
-  seeding/migration was skipped) — the postinst logs the non-zero cut and
-  leaves the old daemon running.
+- STANDALONE node (no `/etc/xpf/node-id`), UPGRADE: the postinst captures
+  prior `xpfd.service` active/enabled state and consults `policy-rc.d`
+  (`xpfd.service restart`, exit `101` denies) before cutting (#19531). If
+  `xpfd.service` is not active (administratively stopped, disabled, masked, or
+  failed), if `policy-rc.d` denies restarts, if `DPKG_ROOT` is set, or if
+  `XPF_NO_POSTINST_CUT=1`, the postinst stages only — it never invokes
+  `xpfd upgrade` or the failed-cut `systemctl start xpfd` safety net, and
+  `debian/rules` (`dh_installsystemd --no-start --no-stop-on-upgrade
+  --name=xpfd`) prevents `#DEBHELPER#` from starting an enabled-but-stopped
+  unit on upgrade (first-install enable+start runs before the debhelper
+  section so unowned foreign hosts do not pull in `xpf-input-closed.service`
+  before `xpfd` starts per `#16458`, while `abort-remove` restores it after).
+  When `xpfd.service` IS active (including a manually started disabled unit,
+  matching `deb-systemd-invoke restart`), the postinst invokes `"$STAGED/xpfd"
+  upgrade --if-active` (verified single-node cut with an under-lock pre-STOP
+  active re-check that clears its pre-STOP journal and exits `4` if
+  definitively stopped mid-verify — stage-only, no failure record, no safety
+  net — or exits `5` if the active probe itself failed — records durable
+  `cut-failed` without calling `systemctl start`). The cut's refuse-before-STOP
+  guard (#1964 mechanism C) keeps the daemon up if no rollback target exists
+  (e.g. a host where seeding/migration was skipped) — the postinst logs the
+  non-zero cut and leaves the old daemon running, gating the restart safety net
+  on prior active state.
 - CLUSTERED node (node-id present), UPGRADE: STAGE-ONLY. Cut ONLY via
   `xpfd upgrade --rolling`. Keyed on node-id ALONE so a degraded-HA node
   never falls through to an uncoordinated standalone cut.
@@ -1249,8 +1266,10 @@ window for ALL FOUR managed binaries:
   version. It does not infer supersession from `running_version` motion: unknown
   versions, rollback movement, and failed-health FLIPPED/ROLLING_BACK cuts stay
   pending; unknown or unorderable versions are never compared as versions.
-  Clustered stage-only upgrades and `XPF_NO_POSTINST_CUT=1` remain intentional
-  and do not create a failure record. A later stage-only install does not rewrite
+  Clustered stage-only upgrades, `XPF_NO_POSTINST_CUT=1`, `DPKG_ROOT`,
+  `policy-rc.d` denials, inactive/disabled/masked standalone units, and
+  `xpfd upgrade --if-active` exit `4` (#19531) remain intentional and do not
+  create a failure record. A later stage-only install does not rewrite
   an existing record: its staged version describes the failure that created it,
   not necessarily the newest dpkg-unpacked build.
   For deferred publish, recover with `xpfd publish-generation && xpfd upgrade`
