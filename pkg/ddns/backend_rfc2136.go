@@ -612,6 +612,9 @@ func (u *rfc2136Updater) discoverZone(ctx context.Context, name string, reverse 
 func (u *rfc2136Updater) soaWalk(ctx context.Context, name string) string {
 	cur := dns.Fqdn(name)
 	for cur != "." && cur != "" {
+		if ctx.Err() != nil {
+			return ""
+		}
 		m := new(dns.Msg)
 		m.SetQuestion(cur, dns.TypeSOA)
 		m.RecursionDesired = false

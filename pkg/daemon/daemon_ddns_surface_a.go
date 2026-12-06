@@ -42,10 +42,14 @@ const (
 	// DHCP gateway/address-change hook + commit + MASTER takeover).
 	surfaceAReconcileInterval = 30 * time.Second
 	// surfaceAReconcileTimeout bounds one whole Surface A reconcile pass.
+	// SurfaceAManager.Reconcile divides this pass budget into bounded per-scope
+	// sub-deadlines (#19517) so earlier-sorted hung providers or checkip
+	// endpoints cannot exhaust the pass and starve later-sorted healthy scopes.
 	surfaceAReconcileTimeout = 60 * time.Second
 	// surfaceACheckIPTimeout bounds a single external check-IP fetch (#2691 P3,
-	// opt-in behind-NAT source). Well under the per-pass timeout so a slow
-	// checkip endpoint fails one scope, not the whole pass.
+	// opt-in behind-NAT source) when surfaceAObserver is invoked directly; inside
+	// Reconcile, the engine also enforces a tighter per-scope checkip observe
+	// sub-deadline (#19517) and backs off timed-out checkip scopes.
 	surfaceACheckIPTimeout = 10 * time.Second
 )
 

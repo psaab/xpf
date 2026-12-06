@@ -200,6 +200,13 @@ type surfaceAState struct {
 	// after a failure (error backoff). Zero ⇒ eligible now.
 	nextEligible time.Time
 	backoff      time.Duration
+	// observeNextEligible / observeBackoff track checkip-observe timeout backoff
+	// independently of DNS-provider publish/withdraw backoff (#19517). A hung
+	// checkip endpoint backs off instead of burning its probe budget on every
+	// pass, without altering the publish/withdraw error status or withdrawing
+	// any owned record (checkip timeout remains a transient observation miss).
+	observeNextEligible time.Time
+	observeBackoff      time.Duration
 	// backoffFromWithdraw records whether the armed backoff came from a failed
 	// WITHDRAW (true) or a failed PUBLISH (false) (#4423 M03). The backoff window
 	// gates only the wire op it was armed for: a publish-failure backoff must NOT
@@ -443,7 +450,8 @@ type SurfaceAManager struct {
 	// (#19287). Guarded by mu.
 	clusterIdentity ClusterInstallIdentity
 
-	now func() time.Time
+	now             func() time.Time
+	scopeMinTimeout time.Duration // <=0 => defaultSurfaceAScopeMinTimeout (#19517)
 
 	// counters (observability, plan §5.5).
 	upsertOK   uint64
@@ -927,7 +935,6 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		}
 	}
 
-	now := m.now()
 	var firstErr error
 	noteErr := func(e error) {
 		if e != nil && firstErr == nil {
@@ -972,9 +979,22 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		m.httpClients.reap(live)
 	}
 
+	// #19517: count only scopes likely to issue wire I/O across Pass 1 and Pass
+	// 2 (excluding locally-skippable backed-off checkip scopes, adopt-in-place
+	// records, withdraw-backed-off records, withdrawUnsupported records, and
+	// #3735 orphans) so a bounded pass context is divided fairly without
+	// starving healthy scopes behind zero-I/O entries.
+	startNow := m.currentTime()
+	minBudget := m.effectiveScopeMinTimeout()
+	remainingWork := m.countPass1WorkLocked(scopes, admit, startNow) +
+		m.countPass2WorkLocked(m.state.all(), desired, admit, catalog, nil, nil, startNow)
+
 	// Pass 1 — publish / refresh / withdraw-on-address-loss each configured
-	// scope.
+	// scope, each bounded by its own sub-deadline derived from ctx (#19517).
 	for _, sc := range scopes {
+		if ctx.Err() != nil {
+			break
+		}
 		if !admit(sc.Key) {
 			// Per-RG gate closed: stop writing, never withdraw (plan §5.6). The
 			// peer that masters this RG owns the refresh.
@@ -982,7 +1002,23 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 				"fqdn", sc.FQDN, "rg", sc.Key.RGOwner, "iface", sc.Key.Interface)
 			continue
 		}
-		noteErr(m.reconcileScopeLocked(ctx, sc, observe, now, force))
+		if backedOff, kind, until := m.checkIPScopeBackedOffLocked(sc, m.runtime[sc.scopeID()], m.currentTime()); backedOff {
+			m.backedOff++
+			slog.Debug("ddns surface-a: checkip scope in backoff; skipping observe and publish this pass",
+				"fqdn", sc.FQDN, "kind", kind, "next-eligible", until)
+			continue
+		}
+		budget, ok := surfaceAScopeBudget(ctx, remainingWork, minBudget, defaultSurfaceAScopeTimeout)
+		if !ok {
+			break
+		}
+		if remainingWork > 1 {
+			remainingWork--
+		}
+		scopeCtx, scopeCancel := context.WithTimeout(ctx, budget)
+		err := m.reconcileScopeLocked(ctx, scopeCtx, sc, observe, force)
+		scopeCancel()
+		noteErr(err)
 	}
 
 	// liveByPolicy / liveByFP describe the {FQDN, AddrText} records a STILL-
@@ -1028,7 +1064,12 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// publish used — so the withdraw actually reaches the wire even though the
 	// SurfaceAScope is gone (#2691 P2 MAJOR-2 fix: a removed-binding withdraw
 	// MUST send a real DNS DELETE, not silently drop ownership and orphan the RR).
-	for _, owned := range m.state.all() {
+	pass2Owned := m.state.all()
+	pass2Remaining := m.countPass2WorkLocked(pass2Owned, desired, admit, catalog, liveByPolicy, liveByFP, m.currentTime())
+	for _, owned := range pass2Owned {
+		if ctx.Err() != nil {
+			break
+		}
 		osc := owned.scopeOf()
 		sid := osc.scopePrefix()
 		if _, stillConfigured := desired[sid]; stillConfigured {
@@ -1074,6 +1115,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 			// RR stays operator-visible) and do not re-attempt the wire delete.
 			continue
 		}
+		now := m.currentTime()
 		// #3735: classify whether the record's ORIGINAL endpoint is reachable
 		// through the current catalog BEFORE any backoff/withdraw. A provider that
 		// is gone (H01: renamed to a different endpoint / removed) or whose endpoint
@@ -1104,8 +1146,11 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 			continue
 		}
 		if err != nil {
-			m.recordScopeError(rt, owned.FQDN, 0, err, now, true)
+			m.recordScopeErrorForScope(rt, sid, owned.FQDN, 0, err, now, true)
 			noteErr(err)
+			if pass2Remaining > 1 {
+				pass2Remaining--
+			}
 			continue
 		}
 		if !rt.nextEligible.IsZero() && now.Before(rt.nextEligible) && rt.backoffFromWithdraw {
@@ -1119,7 +1164,20 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 				"fqdn", owned.FQDN, "next-eligible", rt.nextEligible)
 			continue
 		}
-		noteErr(m.withdrawScopeLocked(ctx, owned, backend, rt, owned.FQDN, 0, now))
+		budget, ok := surfaceAScopeBudget(ctx, pass2Remaining, minBudget, defaultSurfaceAScopeTimeout)
+		if !ok {
+			break
+		}
+		if pass2Remaining > 1 {
+			pass2Remaining--
+		}
+		scopeCtx, scopeCancel := context.WithTimeout(ctx, budget)
+		werr := m.withdrawScopeLocked(ctx, scopeCtx, owned, backend, rt, sid, owned.FQDN, 0)
+		scopeCancel()
+		noteErr(werr)
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && firstErr == nil {
+		noteErr(ctx.Err())
 	}
 
 	// #15992 cleanup term: owned records still pending withdrawal/orphan
@@ -1149,8 +1207,10 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 
 // reconcileScopeLocked is the per-scope engine (plan §5.5): observe → change
 // detection → forced-refresh → error backoff → publish/withdraw. Caller holds
-// m.mu.
-func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAScope, observe AddressObserver, now time.Time, force bool) error {
+// m.mu. parentCtx is the pass context (used to distinguish daemon shutdown /
+// pass exhaustion from this scope's own sub-deadline); scopeCtx carries this
+// scope's bounded sub-deadline (#19517).
+func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Context, sc SurfaceAScope, observe AddressObserver, force bool) error {
 	sid := sc.scopeID()
 	rt := m.runtime[sid]
 	if rt == nil {
@@ -1158,31 +1218,66 @@ func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAS
 		m.runtime[sid] = rt
 	}
 
-	// Observe FIRST, before the error-backoff window is consulted (#4423 M03).
-	// Observation is a cheap netlink/DHCP-lease read (or, for a checkip source, an
-	// HTTP GET against the checkip endpoint — a DIFFERENT server than the DNS
-	// provider the backoff protects), so running it every pass does not hammer the
-	// backed-off provider. Observing first is what lets a newly-detected address
-	// LOSS trigger a withdraw even while a prior PUBLISH failure is in its backoff
-	// window: leaving the record live at a now-dead address for the whole backoff
-	// (up to the cap) is a blackhole. The window is still honored PER WIRE OP below
-	// (a publish-armed backoff gates publishing; a withdraw-armed backoff gates
+	now := m.currentTime()
+
+	if backedOff, kind, until := m.checkIPScopeBackedOffLocked(sc, rt, now); backedOff {
+		m.backedOff++
+		slog.Debug("ddns surface-a: checkip scope in backoff; skipping observe and publish this pass",
+			"fqdn", sc.FQDN, "kind", kind, "next-eligible", until)
+		return nil
+	}
+
+	// Observe FIRST for local interface/DHCP sources, before the error-backoff
+	// window is consulted (#4423 M03). Observation is a cheap netlink/DHCP-lease
+	// read, so running it every pass does not hammer the backed-off provider.
+	// Observing first is what lets a newly-detected address LOSS trigger a
+	// withdraw even while a prior PUBLISH failure is in its backoff window:
+	// leaving the record live at a now-dead address for the whole backoff (up to
+	// the cap) is a blackhole. The window is still honored PER WIRE OP below (a
+	// publish-armed backoff gates publishing; a withdraw-armed backoff gates
 	// withdrawing), and each op re-arms its own backoff on failure, so a
 	// persistently-failing op still backs off — no hammering.
 	//
-	// The observe runs with m.mu RELEASED and the reconcile ctx threaded (#3736):
-	// holding the mutex across a blocking checkip GET would block StatusViews/Stats
-	// and serialize other scopes; ignoring ctx would hang shutdown behind an
-	// in-flight probe.
+	// The observe runs with m.mu RELEASED and the scope sub-deadline ctx
+	// threaded (#3736, #19517): holding the mutex across a blocking checkip GET
+	// would block StatusViews/Stats and serialize other scopes; ignoring ctx
+	// would hang shutdown behind an in-flight probe.
 	var (
-		obs AddressObservation
-		ok  bool
+		obs         AddressObservation
+		ok          bool
+		obsTimedOut bool
 	)
-	m.observeIO(func() { obs, ok = observe(ctx, sc) })
+	if sc.Source == AddressSourceCheckIP {
+		obsCtx, obsCancel := surfaceACheckIPObserveContext(scopeCtx)
+		m.observeIO(func() { obs, ok = observe(obsCtx, sc) })
+		obsTimedOut = obsCtx.Err() != nil && parentCtx.Err() == nil
+		obsCancel()
+	} else {
+		m.observeIO(func() { obs, ok = observe(scopeCtx, sc) })
+	}
+	now = m.currentTime()
 	if !ok {
+		if sc.Source == AddressSourceCheckIP && obsTimedOut {
+			// Hung checkip probe tripped its observe sub-deadline: back off the
+			// checkip probe so subsequent passes skip it instead of re-burning
+			// the endpoint every tick (#19517), while preserving the transient
+			// never-withdraw posture.
+			m.recordObserveTimeout(rt, sid, sc.FQDN, sc.ErrorBackoffMax, now)
+		}
 		// Transient observation failure: leave the scope untouched (never
 		// withdraw on a transient — the never-blackhole rule, plan §8.2).
 		slog.Debug("ddns surface-a: address observation failed (transient); leaving scope untouched", "fqdn", sc.FQDN)
+		return nil
+	}
+	if sc.Source == AddressSourceCheckIP {
+		rt.observeNextEligible = time.Time{}
+		rt.observeBackoff = 0
+	}
+	// #19517: if the parent pass context (shutdown / pass deadline) or this
+	// scope's sub-deadline expired while observe ran, stop before touching the
+	// durable store or provider wire — never write bogus PublishPending=true or
+	// falsely arm error backoff.
+	if parentCtx.Err() != nil || scopeCtx.Err() != nil {
 		return nil
 	}
 
@@ -1249,13 +1344,13 @@ func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAS
 				// withdraw-origin backoff so the withdraw-intent window check above
 				// skips the next sweeps (#4423 M03).
 				m.deleteFail++
-				m.recordScopeError(rt, sc.FQDN, sc.ErrorBackoffMax, err, now, true)
+				m.recordScopeErrorForScope(rt, sid, sc.FQDN, sc.ErrorBackoffMax, err, now, true)
 				return err
 			}
 			// withdrawScopeLocked drives the delete under the shared backoff machinery:
 			// success clears the scope state (the runtime entry is dropped), a transient
 			// failure arms exponential backoff, an unsupported-verb failure is terminal.
-			return m.withdrawScopeLocked(ctx, owned, backend, rt, sc.FQDN, sc.ErrorBackoffMax, now)
+			return m.withdrawScopeLocked(parentCtx, scopeCtx, owned, backend, rt, sid, sc.FQDN, sc.ErrorBackoffMax)
 		}
 		return nil
 	}
@@ -1346,7 +1441,13 @@ func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAS
 		return nil
 	}
 
-	if err := m.publishLocked(ctx, sc, addr, now); err != nil {
+	if err := m.publishLocked(parentCtx, scopeCtx, sc, addr, now); err != nil {
+		if errors.Is(err, errSurfaceAPassExpired) || errors.Is(err, errSurfaceAPassCanceled) {
+			// Pass deadline already expired before write-ahead or parent
+			// shutdown cancelled the pass (#19517): do not arm backoff or
+			// pollute LastError.
+			return nil
+		}
 		if errors.Is(err, errSurfaceANoBackend) {
 			// No live backend (half-configured provider): nothing was attempted on
 			// the wire. Do NOT arm error backoff and do NOT advance the
@@ -1357,7 +1458,7 @@ func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAS
 			// entirely (#2843).
 			rt.noBackend = true
 			rt.lastErr = scrubLastErrorText(err.Error())
-			rt.lastErrAt = now
+			rt.lastErrAt = m.currentTime()
 			return nil
 		}
 		if errors.Is(err, errSurfaceAPublishRaced) {
@@ -1370,15 +1471,19 @@ func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAS
 			// would resurrect a stale map entry, so we swallow without touching rt.
 			return nil
 		}
-		m.recordScopeError(rt, sc.FQDN, sc.ErrorBackoffMax, err, now, false)
+		m.recordScopeErrorForScope(rt, sid, sc.FQDN, sc.ErrorBackoffMax, err, m.currentTime(), false)
 		return err
 	}
-	// Success: clear backoff, update the last-published cache.
+	// Success: clear backoff, update the last-published cache with a fresh
+	// completion timestamp (#19517).
+	doneNow := m.currentTime()
 	rt.lastAddr = addr
 	rt.lastTTL = normalizeDDNSTTL(sc.TTL) // #9067: store what was PUBLISHED
-	rt.lastPublished = now
+	rt.lastPublished = doneNow
 	rt.nextEligible = time.Time{}
 	rt.backoff = 0
+	rt.observeNextEligible = time.Time{}
+	rt.observeBackoff = 0
 	rt.backoffFromWithdraw = false
 	rt.lastErr = ""
 	rt.lastErrAt = time.Time{}
@@ -1463,7 +1568,13 @@ func isDefinitivePublishRejection(err error) bool {
 // the re-acquired lock with a racing-op re-validation: if a concurrent op
 // changed the scope's owned record while we were unlocked, the stale wire
 // result is NOT allowed to clobber the newer ownership (see below).
-func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, addr netip.Addr, now time.Time) error {
+func (m *SurfaceAManager) publishLocked(parentCtx, scopeCtx context.Context, sc SurfaceAScope, addr netip.Addr, now time.Time) error {
+	if parentCtx.Err() != nil || scopeCtx.Err() != nil {
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return errSurfaceAPassCanceled
+		}
+		return errSurfaceAPassExpired
+	}
 	key := sc.effectiveKey()
 	prevOwned, hadPrev := m.state.get(key, surfaceAIdentity, "")
 	var ownedPtr *ownedRecord
@@ -1626,6 +1737,14 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 		InstallID:          activeInstallID, // #19287/#19288: Cloudflare ownership tag id
 		PriorInstallID:     priorInstallID,  // #19287/#5285: last-confirmed tag retained while pending
 	}.withScope(key)
+	// #19517: re-check context before committing PublishPending=true write-ahead
+	// so an expired/cancelled pass never persists a phantom pending row.
+	if parentCtx.Err() != nil || scopeCtx.Err() != nil {
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return errSurfaceAPassCanceled
+		}
+		return errSurfaceAPassExpired
+	}
 	m.state.put(ow)
 	if err := m.state.save(); err != nil {
 		// Could not durably record ownership: do NOT publish. Roll back to the
@@ -1639,11 +1758,11 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 		return fmt.Errorf("ddns surface-a: cannot durably record ownership before publish: %w", err)
 	}
 
-	// Perform the wire UpsertLease with m.mu RELEASED (#2778): the 15s-timeout
+	// Perform the wire UpsertLease with m.mu RELEASED (#2778): the bounded
 	// provider call must not block StatusViews/Stats/other scopes. The ownership
 	// write-ahead above is already durable, so a crash during the unlocked window
 	// still finds the record owned and the next reconcile converges it.
-	wireErr := m.providerIO(func() error { return backend.UpsertLease(ctx, rec) })
+	wireErr := m.providerIO(func() error { return backend.UpsertLease(scopeCtx, rec) })
 
 	// Re-acquired the lock. Re-validate that THIS publish's write-ahead is still
 	// the live owned record before acting on the (possibly stale) wire result. A
@@ -1696,6 +1815,9 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 			// candidate and is threaded on the next publish via the
 			// pending branch (#16578 Arm 1). Leaving it is the fix.
 			_ = m.state.save()
+		}
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return errSurfaceAPassCanceled
 		}
 		m.upsertFail++
 		if errors.Is(wireErr, errDDNSConflictRefused) {
@@ -1797,6 +1919,16 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 // the scope with a different address while we were unlocked, we must NOT drop the
 // newer ownership — that would orphan the freshly-published RR.
 func (m *SurfaceAManager) withdrawOwnedLocked(ctx context.Context, owned ownedRecord, backend DNSUpdater) error {
+	return m.withdrawOwnedLockedCtx(ctx, ctx, owned, backend)
+}
+
+func (m *SurfaceAManager) withdrawOwnedLockedCtx(parentCtx, scopeCtx context.Context, owned ownedRecord, backend DNSUpdater) error {
+	if parentCtx.Err() != nil || scopeCtx.Err() != nil {
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return errSurfaceAPassCanceled
+		}
+		return errSurfaceAPassExpired
+	}
 	// #5334: the set of rdata to exact-RR delete. A SETTLED record yields just its
 	// live AddrText; a crash-left PENDING record yields BOTH crash-window candidates
 	// (AddrText and PriorAddrText) so the actually-live value is removed regardless
@@ -1840,6 +1972,22 @@ func (m *SurfaceAManager) withdrawOwnedLocked(ctx context.Context, owned ownedRe
 	var deferredCoowned int // #6015: targets a DHCP lease still co-owns (defer + re-assert)
 	var deleted int         // real wire deletes issued this pass
 	for _, a := range targets {
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return errSurfaceAPassCanceled
+		}
+		if parentCtx.Err() != nil || scopeCtx.Err() != nil {
+			if firstErr != nil {
+				break
+			}
+			if deleted == 0 && deferredCoowned == 0 {
+				return errSurfaceAPassExpired
+			}
+			if parentCtx.Err() != nil {
+				return errSurfaceAPassExpired
+			}
+			noteFirst(scopeCtx.Err())
+			break
+		}
 		// #5748 + #6015 (cross-surface arm of #5709): if a Surface B DHCP lease
 		// scope still co-owns THIS exact wire RR (canonical FQDN + forward type +
 		// this rdata), Surface A must not issue the wire delete — that would clobber
@@ -1872,7 +2020,7 @@ func (m *SurfaceAManager) withdrawOwnedLocked(ctx context.Context, owned ownedRe
 			// co-owned record (e.g. the residual window-(a) sub-ms clobber) is
 			// restored. Re-adding an identical RR is idempotent at the provider.
 			if rec, err := buildHostRecord(owned.FQDN, a, owned.TTL); err == nil {
-				noteFirst(m.providerIO(func() error { return backend.UpsertLease(ctx, rec) }))
+				noteFirst(m.providerIO(func() error { return backend.UpsertLease(scopeCtx, rec) }))
 			} else {
 				noteFirst(err)
 			}
@@ -1888,17 +2036,20 @@ func (m *SurfaceAManager) withdrawOwnedLocked(ctx context.Context, owned ownedRe
 			continue
 		}
 		rec.SiblingFamilyOwned = sibling
-		// Wire DeleteLease with m.mu RELEASED (#2778): the 15s-timeout provider call
+		// Wire DeleteLease with m.mu RELEASED (#2778): the bounded provider call
 		// must not block StatusViews/Stats/other scopes. A delete of a non-live
 		// candidate is a benign no-op (the backend maps not-found to success), so an
 		// error here is a REAL provider failure.
-		if err := m.providerIO(func() error { return backend.DeleteLease(ctx, rec) }); err != nil {
+		if err := m.providerIO(func() error { return backend.DeleteLease(scopeCtx, rec) }); err != nil {
 			noteFirst(err)
 		} else {
 			deleted++
 		}
 	}
 	if firstErr != nil {
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return errSurfaceAPassCanceled
+		}
 		// A candidate delete (or a deferred re-assert) failed with a real provider
 		// error. Keep ownership so the next reconcile retries EVERY candidate (an
 		// already-deleted one is a benign no-op) — a genuinely-live value is never
@@ -2368,87 +2519,6 @@ func scrubUserinfoInText(s string) string {
 		return s
 	}
 	return strings.Join(fields, " ")
-}
-
-// recordScopeError records a failure on a scope and advances its flat error
-// backoff (inadyn idea #8): nextEligible = now + backoff, doubling from
-// surfaceABaseBackoff up to the cap. Surfaced via lastErr for observability.
-//
-// Shared by the publish AND both withdraw paths (#2813): a scope is only ever a
-// publish OR a withdraw candidate at one time, so one per-scope backoff slot is
-// correct. fqdn is for the log line; maxBackoff is the per-binding cap (0 ⇒ the
-// package default, which is what the gone-from-config withdraw uses since its
-// binding — and its configured cap — is gone). fromWithdraw tags which wire op
-// armed the backoff (#4423 M03) so the window gates only that op and does not
-// delay the OTHER op when the observed intent flips.
-func (m *SurfaceAManager) recordScopeError(rt *surfaceAState, fqdn string, maxBackoff time.Duration, err error, now time.Time, fromWithdraw bool) {
-	if maxBackoff <= 0 {
-		maxBackoff = defaultErrorBackoffMax
-	}
-	if rt.backoff <= 0 {
-		rt.backoff = surfaceABaseBackoff
-	} else {
-		rt.backoff *= 2
-	}
-	if rt.backoff > maxBackoff {
-		rt.backoff = maxBackoff
-	}
-	rt.nextEligible = now.Add(rt.backoff)
-	rt.backoffFromWithdraw = fromWithdraw
-	// #16440: LastError and this journald line are PermView surfaces —
-	// never carry an update-server credential into either.
-	scrubbed := scrubLastErrorText(err.Error())
-	rt.lastErr = scrubbed
-	rt.lastErrAt = now
-	rt.noBackend = false
-	slog.Warn("ddns surface-a: scope DNS update failed; backing off",
-		"fqdn", fqdn, "backoff", rt.backoff, "err", scrubbed)
-}
-
-// withdrawScopeLocked drives ONE withdraw of an owned record through `backend`
-// under the SAME per-scope backoff machinery the publish path uses (#2813). The
-// caller MUST have already passed the backoff-window / terminal checks (so this
-// is invoked only when the scope is eligible to attempt the wire delete) and
-// holds m.mu. Outcomes:
-//
-//   - success: withdrawOwnedLocked already dropped the durable ownership AND the
-//     runtime entry, so the scope's error/backoff state is implicitly cleared;
-//     return nil.
-//   - errGenericDeleteUnsupported: the backend can NEVER withdraw (no portable
-//     delete verb, #2772/#2811). Mark the scope terminal (a single warn, no
-//     exponential-backoff churn) and SWALLOW the error so the reconcile pass does
-//     not warn every sweep; ownership is kept (the RR stays operator-visible).
-//   - any other (transient) failure: arm the shared exponential backoff and
-//     RETURN the error so the pass reports it ONCE per eligible attempt — the
-//     backoff window then skips the next sweeps, collapsing the per-sweep spam.
-func (m *SurfaceAManager) withdrawScopeLocked(ctx context.Context, owned ownedRecord, backend DNSUpdater, rt *surfaceAState, fqdn string, maxBackoff time.Duration, now time.Time) error {
-	err := m.withdrawOwnedLocked(ctx, owned, backend)
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, errGenericDeleteUnsupported) {
-		m.markWithdrawUnsupported(rt, fqdn, now)
-		return nil
-	}
-	m.recordScopeError(rt, fqdn, maxBackoff, err, now, true)
-	return err
-}
-
-// markWithdrawUnsupported flags a scope whose backend has no withdraw verb so
-// the withdraw is attempted at most once (#2813). It is idempotent — the single
-// warn fires only on the first transition — and records the reason for the
-// status surface. The scope KEEPS ownership; the abandoned RR stays
-// operator-visible. The flag is cleared by a successful publish (the full rt
-// reset) or a restart (the runtime cache is rebuilt from the durable store).
-func (m *SurfaceAManager) markWithdrawUnsupported(rt *surfaceAState, fqdn string, now time.Time) {
-	rt.lastErr = errGenericDeleteUnsupported.Error()
-	rt.lastErrAt = now
-	if rt.withdrawUnsupported {
-		return
-	}
-	rt.withdrawUnsupported = true
-	slog.Warn("ddns surface-a: backend has no withdraw verb; abandoning withdraw retries (record kept, operator-visible)",
-		"fqdn", fqdn)
 }
 
 // StatusViews returns a stable-ordered snapshot of EVERY configured Surface A
