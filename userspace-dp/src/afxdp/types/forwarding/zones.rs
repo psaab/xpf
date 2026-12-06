@@ -158,12 +158,14 @@ impl ZoneHostInbound {
                         self.udp_ports_v4.contains(&dst_port)
                     }
             }
-            // ICMPv4 — admit only the configured subtypes (#3201/#3240), e.g.
-            // `ping` → echo-request (8), `router-discovery` → 9/10. Error /
-            // PMTUD subtypes are admitted earlier by the global exemption.
-            1 => self.icmp_types_v4.contains(&icmp_type),
-            // ICMPv6 — admit only the configured subtypes (#3201/#3240).
-            58 => self.icmp_types_v6.contains(&icmp_type),
+            // ICMPv4 — admit only the configured subtypes on IPv4 (#3201/#3240,
+            // family-paired #7520/#19249), e.g. `ping` → echo-request (8),
+            // `router-discovery` → 9/10. Error / PMTUD subtypes are admitted
+            // earlier by the global exemption.
+            1 => !is_v6 && self.icmp_types_v4.contains(&icmp_type),
+            // ICMPv6 — admit only the configured subtypes on IPv6 (#3201/#3240,
+            // family-paired #7520/#19249).
+            58 => is_v6 && self.icmp_types_v6.contains(&icmp_type),
             other => {
                 // Bare IP protocol — dual-family OR the family-scoped set
                 // (#3225: ospf=OSPFv2 v4-only, ospf3=OSPFv3 v6-only, igmp v4).

@@ -1451,19 +1451,34 @@ pub(in crate::afxdp) fn term_match_extra_from_frame(
     // The is-fragment bit above stays as-is (L3-only).
     let non_first_fragment =
         non_first_fragment || ipv6_ah_sighted(frame, meta.addr_family, l3);
-    // #2449 + #5568: ICMP/ICMPv6 type+code occupy the first 2 L4 bytes; they are
-    // present ONLY if the DECLARED datagram reaches `l4 + 2`. The pre-#5568 gate
-    // used the physical `frame.len()`, so Ethernet padding beyond a short declared
-    // length (e.g. an IPv4 total-length of 20 with no declared ICMP body) could
-    // read `type/code` — turning a non-match into a spurious `icmp-type 8`
-    // (echo-request) PERMIT or false DENY. `declared_end == None` (frame too short
-    // to hold the IP length field) fails closed.
-    let icmp_type_code_present = matches!(meta.protocol, PROTO_ICMP | PROTO_ICMPV6)
+    // #2449 + #5568 + #19249: ICMP/ICMPv6 type+code occupy the first 2 L4 bytes;
+    // they are present ONLY when `(meta.addr_family, meta.protocol)` is a
+    // matched pair (`(AF_INET, PROTO_ICMP)` or `(AF_INET6, PROTO_ICMPV6)`),
+    // `l4` lands at the exact IPv4 header end (`l3 + ihl`, `ihl >= 20` — IPv4
+    // has no extension headers) or at/past the IPv6 fixed header (`l3 + 40`),
+    // AND the DECLARED datagram reaches `l4 + 2`. Gated on `(addr_family,
+    // protocol)` so non-ICMP TCP/UDP paths pay zero extra work, while a
+    // cross-family protocol spoof (`AF_INET` + 58 / `AF_INET6` + 1) or a
+    // zero/shifted `meta.l4_offset` fails closed (`l4_present = false`,
+    // `icmp_type = 0`). The pre-#5568 gate used the physical `frame.len()`, so
+    // Ethernet padding beyond a short declared length (e.g. an IPv4 total-length
+    // of 20 with no declared ICMP body) could read `type/code` — turning a
+    // non-match into a spurious `icmp-type 8` (echo-request) PERMIT or false
+    // DENY. `declared_end == None` (frame too short to hold the IP length field)
+    // fails closed.
+    let is_icmp_proto = matches!(meta.protocol, PROTO_ICMP | PROTO_ICMPV6);
+    let icmp_l4_offset_valid = match (meta.addr_family as i32, meta.protocol) {
+        (libc::AF_INET, PROTO_ICMP) => l3_declared
+            .and_then(|packet| packet.first().map(|byte| usize::from(byte & 0x0f) * 4))
+            .filter(|&ihl| ihl >= 20)
+            .is_some_and(|ihl| l4 == l3.saturating_add(ihl)),
+        (libc::AF_INET6, PROTO_ICMPV6) => l4 >= l3.saturating_add(40),
+        _ => false,
+    };
+    let icmp_type_code_present = icmp_l4_offset_valid
         && !non_first_fragment
         && declared_end.is_some_and(|end| l4.saturating_add(2) <= end);
-    let l4_truncated_icmp = matches!(meta.protocol, PROTO_ICMP | PROTO_ICMPV6)
-        && !non_first_fragment
-        && !icmp_type_code_present;
+    let l4_truncated_icmp = is_icmp_proto && !non_first_fragment && !icmp_type_code_present;
     // #5568: the shim-stamped `tcp_flags` is trustworthy only if the DECLARED
     // datagram reaches the TCP flags byte (`l4 + TCP_FLAGS_DECLARED_MIN`). A short
     // / padded TCP frame whose declared length stops before the flags byte had

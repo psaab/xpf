@@ -99,41 +99,68 @@ pub(super) fn flowless_local_delivery_verdict(
     // is NOT a policy deny and does not credit it.
     counters: &mut BatchCounters,
 ) -> FlowlessLocalVerdict {
-    // A flowless packet's post-IP bytes are payload, never an authoritative L4
-    // header, so the ICMP type/code is NOT known (`policy_packet_icmp` returns
-    // None on the flow-backed sibling for the same reason). Derive it from the
-    // frame-extra so a first-fragment that somehow reaches here with a readable
-    // L4 header still supplies its type/code, but a non-first fragment
-    // (l4_present = false) fails the ICMP-constrained terms closed.
-    let packet_icmp = if extra.l4_present {
+    // #19249: flowless LocalDelivery handles both no-L4 packets (non-first
+    // fragments, truncated headers, AH-obscured chains, non-L4 IP protocols)
+    // AND every non-query ICMP/ICMPv6 packet (#3290 keeps ICMPv4 errors
+    // 3/11/12, ICMPv6 errors 1-4, IPv6 ND 133-136, and ICMPv4 router-discovery
+    // 9/10 flowless so they never seed fake sessions).
+    //
+    // `flow` / `policy_flow` carry synthetic (0, 0) ports by construction, so
+    // mark `ports_unknown = true` for BOTH the lo0 filter and the interface
+    // input policer below (TCP/UDP/SCTP port predicates fail closed; ICMP
+    // type/code predicates are unaffected because `has_l4_ports` is false for
+    // ICMP/ICMPv6).
+    let mut extra = extra;
+    extra.ports_unknown = true;
+    // Verified ICMP/ICMPv6 L4 header: `term_match_extra_from_frame` has already
+    // proven a family-matched `(addr_family, protocol)` pair,
+    // `!non_first_fragment`, `!ipv6_ah_sighted`, exact IPv4 `l4 == l3 + ihl`
+    // (or IPv6 `l4 >= l3 + 40`), and `l4 + 2 <= declared_end`. Also require
+    // `!extra.is_fragment` (trailing non-first fragments per #14631
+    // `is_term_fragment`) and family-paired ICMP/ICMPv6 across
+    // `policy_flow.dst_ip`, `meta.addr_family`, `meta.protocol`, and
+    // `policy_flow.forward_key.protocol` so cross-family protocol spoofs
+    // (`AF_INET` + 58 / `AF_INET6` + 1), non-first fragments, truncated ICMP,
+    // AH-obscured chains, and non-ICMP packets ALWAYS pass `None` / `0` and
+    // fail closed (`HostInboundDeny`) rather than leaking payload or slack.
+    let is_v6 = matches!(policy_flow.dst_ip, IpAddr::V6(_));
+    let expected_icmp_proto = if is_v6 { PROTO_ICMPV6 } else { PROTO_ICMP };
+    let expected_af = if is_v6 {
+        libc::AF_INET6 as u8
+    } else {
+        libc::AF_INET as u8
+    };
+    let icmp_l4_verified = meta.addr_family == expected_af
+        && meta.protocol == expected_icmp_proto
+        && policy_flow.forward_key.protocol == expected_icmp_proto
+        && extra.l4_present
+        && !extra.is_fragment;
+    let packet_icmp = if icmp_l4_verified {
         Some((extra.icmp_type, extra.icmp_code))
     } else {
         None
     };
     // Host-inbound admission FIRST, then the lo0 host-bound filter (#3485
-    // order). dst_port = 0 (no L4). When `!extra.l4_present` (non-first
-    // fragment or truncated ICMP/TCP L4) or `extra.is_fragment` (any IPv4/
-    // IPv6 fragment per `is_term_fragment`), pass 0 as the ICMP first-L4
-    // byte so the #3171 ICMP/ND global accept never exempts fragmented or
-    // unreadable-L4 traffic; for whole unfragmented ICMP/ICMPv6 packets
-    // (such as ICMP errors taking the flowless arm per #3290/#5690), pass
-    // the verified `extra.icmp_type` for #3171 parity with the flow-backed
-    // arm (`poll_descriptor/mod.rs`) and kernel nft chain (#19234).
+    // order). dst_port = 0 (no L4 port). For verified ICMP/ICMPv6 packets
+    // (whole or first-fragment with readable >=2B L4), pass `extra.icmp_type`
+    // so the #3171 global ICMPv4/ICMPv6 error accept, #15671/#15931 IPv6 ND
+    // default / `ndp except`, and ICMPv4 `router-discovery` (9/10) match the
+    // flow-backed arm (`poll_descriptor/mod.rs`) and kernel nft chain
+    // (#19234/#19249). When `!icmp_l4_verified`, pass 0 — never globally
+    // accepted and never admitted by any concrete ICMP token (`ping`, `ndp`,
+    // `router-discovery`), so fragmented/truncated/AH-obscured traffic fails
+    // closed.
     // #15951 fold: the service gate judges the POST-translation destination
     // (`policy_flow.dst_ip`, #9529 parity with the flow-backed arms), while the
     // lo0 filter stays on the WIRE flow (Junos filters are pre-NAT).
-    let icmp_first_l4_byte = if extra.l4_present && !extra.is_fragment {
-        extra.icmp_type
-    } else {
-        0
-    };
+    let icmp_first_l4_byte = if icmp_l4_verified { extra.icmp_type } else { 0 };
     match host_inbound_gated_lo0_action(
         forwarding,
         logical_ingress_ifindex,
         from_zone_id,
         policy_flow.dst_ip,
         0,
-        matches!(policy_flow.dst_ip, IpAddr::V6(_)),
+        is_v6,
         icmp_first_l4_byte,
         extra,
         flow,
@@ -226,18 +253,12 @@ pub(super) fn flowless_local_delivery_verdict(
     // so meter the captured handles HERE, once, on the LocalDelivery
     // verdict path. The early input-filter evaluation on the miss arm
     // deferred (`DeferToTxSelection`); only this path knows the packet is
-    // host-bound. Ports are unknown on the synthetic L3 flow, so a
+    // host-bound. `extra.ports_unknown` is already set above, so a
     // port-scoped policer term fails closed exactly as the early walk's
     // port terms do; an L3/protocol-scoped term meters here and only here.
     {
-        let mut policer_extra = extra;
-        policer_extra.ports_unknown = true;
-        let policers = evaluate_non_pbr_input_filter_policers_cached(
-            forwarding,
-            policer_extra,
-            Some(flow),
-            meta,
-        );
+        let policers =
+            evaluate_non_pbr_input_filter_policers_cached(forwarding, extra, Some(flow), meta);
         if !policers.is_empty() {
             let action =
                 crate::filter::apply_cached_three_color_policers(&policers, now_ns, packet_len);
@@ -441,3 +462,7 @@ fn flowless_local_resolution(
 #[cfg(test)]
 #[path = "flowless_verdict_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "flowless_icmp_host_inbound_19249_tests.rs"]
+mod flowless_icmp_frame_host_inbound_19249_tests;
