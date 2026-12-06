@@ -192,6 +192,11 @@ const (
 	// the peer or on this node (relayed back by the peer); wait for it, then
 	// decide.
 	RefusalInProgress
+	// RefusalElectionHold: the peer has a node-wide election hold active
+	// (kernel-upgrade candidate/fail-closed hold or #16016 unkeyed-authority /
+	// recovery hold) and cannot take over any redundancy group until the hold
+	// clears (#19490).
+	RefusalElectionHold
 )
 
 // UntargetedTransferRefusal is the operator text for a transfer the peer
@@ -217,7 +222,18 @@ func UntargetedTransferRefusal(rg, targetNode int, class RefusalClass, peerMessa
 	case RefusalInProgress:
 		return head + fmt.Sprintf("another failover of redundancy group %d is already running on %s. "+
 			"Wait for it to finish, check `show chassis cluster status`, and retry only if the group is not "+
-			"where you want it", rg, inProgressHolderLabel(targetNode, peerMessage))
+			"where you want it", rg, relayedHolderLabel(targetNode, peerMessage))
+	case RefusalElectionHold:
+		if relayedFromLocal(peerMessage) {
+			localLabel := relayedHolderLabel(targetNode, peerMessage)
+			return head + fmt.Sprintf("%s has an election hold active and refused to hand off redundancy group %d. "+
+				"Check `show chassis cluster status` on %s, resolve the hold (for example, configure the cluster "+
+				"control-link key if #16016 unkeyed-authority grace expired), then retry", localLabel, rg, localLabel)
+		}
+		return head + fmt.Sprintf("node %d has a node-wide election hold active and cannot take over "+
+			"redundancy group %d. Check `show chassis cluster status` (and `show system kernel-upgrade` if a "+
+			"kernel-upgrade hold is active) on node %d, resolve or wait for the hold to clear, then retry; do "+
+			"not drain this node while node %d is held", targetNode, rg, targetNode, targetNode)
 	default:
 		return head + fmt.Sprintf("check the fabric path to node %d (`show chassis cluster status` monitor "+
 			"failures, fab0 reachability) and retry", targetNode)
@@ -235,6 +251,13 @@ func ClassifyRefusal(codeName, msg string) RefusalClass {
 	case strings.Contains(msg, "failover already in progress for redundancy group"):
 		// RequestPeerFailover's reservation refusal (cluster/failover.go).
 		return RefusalInProgress
+	case strings.Contains(msg, "kernel-upgrade election hold") ||
+		strings.Contains(msg, "kernel-upgrade promotion hold") ||
+		strings.Contains(msg, "election hold active") ||
+		strings.Contains(msg, "unkeyed authority grace expired") ||
+		strings.Contains(msg, "unkeyed-authority recovery hold"):
+		// RequestPeerFailover / commit node-wide election hold refusal (#19490).
+		return RefusalElectionHold
 	case strings.Contains(msg, "not ready for explicit failover") || strings.Contains(msg, "not transfer-ready") ||
 		strings.Contains(msg, "lost takeover readiness before transfer commit") ||
 		strings.Contains(msg, "peer config stale") || strings.Contains(msg, "standby config stale"):
@@ -244,23 +267,23 @@ func ClassifyRefusal(codeName, msg string) RefusalClass {
 	}
 }
 
-// inProgressRelayedFromLocal reports whether peerMessage is a SessionSync
+// relayedFromLocal reports whether peerMessage is a SessionSync
 // failoverAckError / failoverCommitAckError relay (pkg/cluster/sync_failover.go)
-// carrying THIS node's own reservation refusal back from the peer (#19033).
+// carrying THIS node's own refusal back from the peer (#19033, #19490).
 // From the peer's perspective "peer" is this node (1 - targetNode).
-func inProgressRelayedFromLocal(peerMessage string) bool {
+func relayedFromLocal(peerMessage string) bool {
 	return strings.Contains(peerMessage, "peer rejected failover ") ||
 		strings.Contains(peerMessage, "peer failed failover ") ||
 		(strings.Contains(peerMessage, "failover request for ") && strings.Contains(peerMessage, " aborted: ")) ||
 		(strings.Contains(peerMessage, "failover commit for ") && strings.Contains(peerMessage, " aborted: "))
 }
 
-// inProgressHolderLabel names the node holding the in-progress failover
-// reservation (#19033): this node (1 - targetNode) when the peer relayed back
-// a remote-failover refusal from this node, or targetNode when the peer itself
-// holds the reservation.
-func inProgressHolderLabel(targetNode int, peerMessage string) string {
-	if inProgressRelayedFromLocal(peerMessage) {
+// relayedHolderLabel names the node holding the refusal condition (#19033,
+// #19490): this node (1 - targetNode) when the peer relayed back a
+// remote-failover refusal from this node, or targetNode when the peer itself
+// holds the condition.
+func relayedHolderLabel(targetNode int, peerMessage string) string {
+	if relayedFromLocal(peerMessage) {
 		if SupportedNode(targetNode) {
 			return fmt.Sprintf("node %d (this node)", 1-targetNode)
 		}

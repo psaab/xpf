@@ -48,6 +48,28 @@ const transferPreActivateLockWait = 500 * time.Millisecond
 
 var errTransferPreActivationLockBusy = errors.New("apply semaphore busy")
 
+var errTransferPreActivationElectionHold = errors.New("transfer pre-activation refused: node-wide election hold active")
+
+// transferPreActivationHeld reports whether a node-wide election hold
+// (cluster kernel-upgrade hold, #16016 election hold, or a mirrored per-RG
+// rgStateMachine kernel-upgrade hold) forbids opening local forwarding for
+// rgIDs (#19490, #1930 INC-2 defense in depth). Safe to call without applySem
+// or cluster.mu.
+func (d *Daemon) transferPreActivationHeld(rgIDs []int) bool {
+	if d.cluster != nil && (d.cluster.KernelUpgradeHeld() || d.cluster.ElectionHoldActive()) {
+		return true
+	}
+	for _, rgID := range rgIDs {
+		if rgID <= 0 {
+			continue
+		}
+		if s := d.lookupRGState(rgID); s != nil && s.KernelUpgradeHeld() {
+			return true
+		}
+	}
+	return false
+}
+
 // transferPreActivationEligible filters rgIDs to the RGs that may open early.
 // Strict VIP ownership (#104) exists to forbid a dual-active window, so it
 // keeps the old sequence.
@@ -72,6 +94,9 @@ func (d *Daemon) beginTransferPreActivation(rgIDs []int) error {
 	if !ok || pre == nil {
 		return errTransferPreActivationUnsupported
 	}
+	if d.transferPreActivationHeld(rgIDs) {
+		return errTransferPreActivationElectionHold
+	}
 	ids := d.transferPreActivationEligible(rgIDs)
 	if len(ids) == 0 {
 		return nil
@@ -84,6 +109,9 @@ func (d *Daemon) beginTransferPreActivation(rgIDs []int) error {
 	var epoch uint64
 	if err := func() error {
 		if d.applySem == nil {
+			if d.transferPreActivationHeld(ids) {
+				return errTransferPreActivationElectionHold
+			}
 			epoch = pre.BeginTransferPreActivation(ids, time.Now().Add(transferPreActivateTTL))
 			return d.preActivationRoutesPublished()
 		}
@@ -99,6 +127,9 @@ func (d *Daemon) beginTransferPreActivation(rgIDs []int) error {
 			return errTransferPreActivationLockBusy
 		}
 		defer d.applySem.Release(1)
+		if d.transferPreActivationHeld(ids) {
+			return errTransferPreActivationElectionHold
+		}
 		epoch = pre.BeginTransferPreActivation(ids, time.Now().Add(transferPreActivateTTL))
 		// Routes first: the connected prefixes of the RG must be in the
 		// helper FIB before its forwarding opens, or the first redirected
@@ -107,6 +138,10 @@ func (d *Daemon) beginTransferPreActivation(rgIDs []int) error {
 		return d.preActivationRoutesPublished()
 	}(); err != nil {
 		return err
+	}
+	if d.transferPreActivationHeld(ids) {
+		d.endTransferPreActivation(ids)
+		return errTransferPreActivationElectionHold
 	}
 	// #19167: this call is what lets the helper see the RGs active, so it
 	// must stay after the successful republish above. It is refused if the

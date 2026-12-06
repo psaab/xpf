@@ -1129,6 +1129,18 @@ func (m *Manager) electionHoldActiveLocked() bool {
 	return m.RecoveryHoldActive()
 }
 
+// ElectionHoldActive reports whether the #16016 election hold (expired
+// unkeyed-authority grace or post-keying recovery hold) is active.
+// Safe to call without m.mu (atomics on the steady path; takes
+// unkeyedGrace.mu and invokes the alarm hook on the expiry transition,
+// never m.mu).
+func (m *Manager) ElectionHoldActive() bool {
+	if m == nil {
+		return false
+	}
+	return m.electionHoldActiveLocked()
+}
+
 // StampUnkeyedAuthorityAnchor is the boot-pinning belt called by
 // Daemon.startClusterComms before listeners open. It receives the same
 // compiled cluster config as UpdateConfig, including fabric-only transports.

@@ -284,3 +284,194 @@ func TestDualActiveCoordTargetAndReply19029(t *testing.T) {
 		}
 	}
 }
+
+// #19490: node-wide election hold refusals (kernel-upgrade hold and #16016
+// unkeyed-authority / recovery holds) must classify as RefusalElectionHold —
+// never falling through to RefusalTransport ("check the fabric path") or
+// RefusalReadiness ("in-service-upgrade is safe once Takeover ready: yes").
+// Relayed-from-local #16016 refusals (#19033) must attribute the hold to this
+// node rather than blaming the healthy peer, and ordinary manual/secondary/
+// dual-active holds or transport/auth/in-progress errors must not collide.
+func TestClassifyAndRenderElectionHoldRefusal19490(t *testing.T) {
+	peerCases := []struct {
+		name string
+		code string
+		msg  string
+	}{
+		{
+			name: "kernel-upgrade candidate hold",
+			code: "FailedPrecondition",
+			msg:  "node 1 has kernel-upgrade election hold active (kernel-candidate promotion gate (held until the promotion marker confirms the running kernel)) — cannot take over redundancy group",
+		},
+		{
+			name: "kernel-upgrade unreadable journal hold",
+			code: "FailedPrecondition",
+			msg:  "node 1 has kernel-upgrade election hold active (kernel-upgrade journal unreadable — held fail-closed (#5682) until the state can be re-read; whether a candidate is armed is UNKNOWN, so this hold may not clear on its own) — cannot take over redundancy group",
+		},
+		{
+			name: "kernel-upgrade hold without detail",
+			code: "FailedPrecondition",
+			msg:  "node 1 has kernel-upgrade election hold active — cannot take over redundancy group",
+		},
+		{
+			name: "16016 unkeyed authority expired hold",
+			code: "FailedPrecondition",
+			msg:  "node 1 has election hold active: unkeyed authority grace expired (#16016); key the cluster — cannot take over redundancy group",
+		},
+		{
+			name: "16016 recovery hold",
+			code: "FailedPrecondition",
+			msg:  "node 1 has election hold active: unkeyed-authority recovery hold (#16016; takeover suppressed until a fresh authenticated peer heartbeat) — cannot take over redundancy group",
+		},
+		// Standalone per-arm cases (without "election hold active" shadowing them).
+		{
+			name: "standalone kernel-upgrade promotion hold arm",
+			code: "FailedPrecondition",
+			msg:  "local node is held by kernel-upgrade promotion hold",
+		},
+		{
+			name: "standalone unkeyed authority grace expired arm",
+			code: "FailedPrecondition",
+			msg:  "unkeyed authority grace expired (#16016); key the cluster",
+		},
+		{
+			name: "standalone unkeyed-authority recovery hold arm",
+			code: "FailedPrecondition",
+			msg:  "unkeyed-authority recovery hold (#16016; takeover suppressed until a fresh authenticated peer heartbeat)",
+		},
+	}
+
+	for _, tc := range peerCases {
+		t.Run("peer/"+tc.name, func(t *testing.T) {
+			gotClass := clusterfailover.ClassifyRefusal(tc.code, tc.msg)
+			if gotClass != clusterfailover.RefusalElectionHold {
+				t.Fatalf("ClassifyRefusal(%q, %q) = %v, want RefusalElectionHold (%v)",
+					tc.code, tc.msg, gotClass, clusterfailover.RefusalElectionHold)
+			}
+			rendered := clusterfailover.UntargetedTransferRefusal(1, 1, gotClass, tc.msg)
+			for _, want := range []string{
+				tc.msg,
+				"no local resign",
+				"node 1 has a node-wide election hold active",
+				"show chassis cluster status",
+				"show system kernel-upgrade",
+				"do not drain this node while node 1 is held",
+			} {
+				if !strings.Contains(rendered, want) {
+					t.Errorf("rendered refusal %q lacks %q", rendered, want)
+				}
+			}
+			for _, forbid := range []string{"fabric path", "fab0 reachability", "in-service-upgrade", "Takeover ready"} {
+				if strings.Contains(rendered, forbid) {
+					t.Errorf("rendered election-hold refusal %q must not contain %q", rendered, forbid)
+				}
+			}
+		})
+	}
+
+	// #19033/#19490: when the peer relayed back THIS node's own #16016
+	// unkeyed-authority refusal from ManualFailoverForRemoteTransfer, attribute
+	// the hold to this node rather than blaming healthy peer targetNode.
+	relayedCases := []struct {
+		name       string
+		targetNode int
+		wantHolder string
+		forbidNext string
+		msg        string
+	}{
+		{
+			name:       "local node 0 relayed by node 1 (rejected)",
+			targetNode: 1,
+			wantHolder: "node 0 (this node)",
+			forbidNext: "node 1 has a node-wide election hold",
+			msg:        "peer rejected failover request for redundancy group 1: unkeyed authority grace expired (#16016); key the cluster",
+		},
+		{
+			name:       "local node 1 relayed by node 0 (failed)",
+			targetNode: 0,
+			wantHolder: "node 1 (this node)",
+			forbidNext: "node 0 has a node-wide election hold",
+			msg:        "peer failed failover request for redundancy group 1: unkeyed authority grace expired (#16016); key the cluster",
+		},
+		{
+			name:       "unsupported target node falls back to this node",
+			targetNode: 99,
+			wantHolder: "this node",
+			forbidNext: "node 99 has a node-wide election hold",
+			msg:        "failover request for redundancy group 1 aborted: unkeyed authority grace expired (#16016); key the cluster",
+		},
+	}
+	for _, tc := range relayedCases {
+		t.Run("relayed-local/"+tc.name, func(t *testing.T) {
+			gotClass := clusterfailover.ClassifyRefusal("FailedPrecondition", tc.msg)
+			if gotClass != clusterfailover.RefusalElectionHold {
+				t.Fatalf("ClassifyRefusal = %v, want RefusalElectionHold", gotClass)
+			}
+			rendered := clusterfailover.UntargetedTransferRefusal(1, tc.targetNode, gotClass, tc.msg)
+			nextIdx := strings.Index(rendered, "Next: ")
+			if nextIdx < 0 {
+				t.Fatalf("rendered refusal %q missing Next: clause", rendered)
+			}
+			next := rendered[nextIdx:]
+			for _, want := range []string{tc.wantHolder, "refused to hand off redundancy group 1", "show chassis cluster status", "control-link key"} {
+				if !strings.Contains(next, want) {
+					t.Errorf("Next clause %q lacks %q", next, want)
+				}
+			}
+			if strings.Contains(next, tc.forbidNext) || strings.Contains(next, "fabric path") || strings.Contains(next, "in-service-upgrade") {
+				t.Errorf("relayed-local Next clause %q misattributed hold or gave wrong advice", next)
+			}
+		})
+	}
+
+	// Negative collision and precedence cases.
+	for _, tc := range []struct {
+		name string
+		code string
+		msg  string
+		want clusterfailover.RefusalClass
+	}{
+		{
+			name: "ordinary manual failover hold stays transport",
+			code: "FailedPrecondition",
+			msg:  "redundancy group 1 is held by manual failover",
+			want: clusterfailover.RefusalTransport,
+		},
+		{
+			name: "secondary-hold state mention stays transport",
+			code: "FailedPrecondition",
+			msg:  "peer is in secondary-hold for redundancy group 1",
+			want: clusterfailover.RefusalTransport,
+		},
+		{
+			name: "dual-active primaryship hold stays transport",
+			code: "FailedPrecondition",
+			msg:  "redundancy group is holding primaryship for a peer-coordinated dual-active handoff (redundancy group 1)",
+			want: clusterfailover.RefusalTransport,
+		},
+		{
+			name: "plain transport failure stays transport",
+			code: "Unavailable",
+			msg:  "transport is closing",
+			want: clusterfailover.RefusalTransport,
+		},
+		{
+			name: "auth code takes precedence over hold text",
+			code: "Unauthenticated",
+			msg:  "node 1 has kernel-upgrade election hold active",
+			want: clusterfailover.RefusalAuth,
+		},
+		{
+			name: "in-progress takes precedence over hold text",
+			code: "FailedPrecondition",
+			msg:  "failover already in progress for redundancy group 1, please wait (kernel-upgrade election hold active)",
+			want: clusterfailover.RefusalInProgress,
+		},
+	} {
+		t.Run("negative-or-precedence/"+tc.name, func(t *testing.T) {
+			if got := clusterfailover.ClassifyRefusal(tc.code, tc.msg); got != tc.want {
+				t.Fatalf("ClassifyRefusal(%q, %q) = %v, want %v", tc.code, tc.msg, got, tc.want)
+			}
+		})
+	}
+}

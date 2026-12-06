@@ -1496,6 +1496,38 @@ func (m *Manager) preActivateTransfer(activate func([]int) error, release func([
 	return func() { release(data) }
 }
 
+// peerFailoverElectionHoldLocked returns a hold-specific refusal error when a
+// node-wide election hold prevents this node from taking primary ownership of
+// any redundancy group (#19490). Both reservation and commit paths in
+// requestPeerFailover and RequestPeerFailoverBatch check this helper so a held
+// node never pre-activates forwarding or demotes/fences the healthy owner for
+// a transfer that runElection/electRG will deterministically refuse.
+// Caller holds m.mu (read or write).
+func (m *Manager) peerFailoverElectionHoldLocked() error {
+	if m.kernelUpgradeHold {
+		if m.kernelUpgradeHoldReason != "" {
+			return fmt.Errorf("node %d has kernel-upgrade election hold active (%s) — cannot take over redundancy group", m.nodeID, m.kernelUpgradeHoldReason)
+		}
+		return fmt.Errorf("node %d has kernel-upgrade election hold active — cannot take over redundancy group", m.nodeID)
+	}
+	if m.electionHoldActiveLocked() {
+		if m.UnkeyedAuthorityExpired() && !m.unkeyedGrace.keyConfigured.Load() {
+			return fmt.Errorf("node %d has election hold active: %s — cannot take over redundancy group", m.nodeID, unkeyedAuthorityExpiredReason)
+		}
+		return fmt.Errorf("node %d has election hold active: unkeyed-authority recovery hold (#16016; takeover suppressed until a fresh authenticated peer heartbeat) — cannot take over redundancy group", m.nodeID)
+	}
+	return nil
+}
+
+// peerFailoverElectionHold checks peerFailoverElectionHoldLocked under m.mu.RLock
+// at unlocked boundaries inside RequestPeerFailover / RequestPeerFailoverBatch
+// (after transferReadinessFn and after preActivateTransfer, #19490).
+func (m *Manager) peerFailoverElectionHold() error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.peerFailoverElectionHoldLocked()
+}
+
 // RequestPeerFailover asks the peer to transfer the given RG out of primary,
 // making the local node eligible to become primary. Used when
 // "request chassis cluster failover redundancy-group N node <local>" is run.
@@ -1533,6 +1565,10 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 	if rg.State == StatePrimary {
 		m.mu.Unlock()
 		return fmt.Errorf("node is already primary for redundancy group %d", rgID)
+	}
+	if err := m.peerFailoverElectionHoldLocked(); err != nil {
+		m.mu.Unlock()
+		return err
 	}
 	if !rg.IsReadyForTakeover(m.takeoverHoldTime) {
 		readySince := "<zero>"
@@ -1589,6 +1625,9 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 				append([]string(nil), reasons...),
 			)
 		}
+		if err := m.peerFailoverElectionHold(); err != nil {
+			return err
+		}
 	}
 	// #18559: open local forwarding before the owner demotes, so the
 	// traffic it fabric-redirects after its #5640 fence has somewhere to go.
@@ -1597,6 +1636,9 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 	// rg_active through the ordinary promotion and the release is a no-op.
 	if release := m.preActivateTransfer(preActivateFn, preReleaseFn, []int{rgID}); release != nil {
 		defer release()
+	}
+	if err := m.peerFailoverElectionHold(); err != nil {
+		return err
 	}
 	reqID, err := fn(rgID)
 	if err != nil {
@@ -1614,6 +1656,11 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 	if !ok {
 		m.mu.Unlock()
 		return fmt.Errorf("redundancy group %d not found", rgID)
+	}
+	if err := m.peerFailoverElectionHoldLocked(); err != nil {
+		m.mu.Unlock()
+		m.abortRequestedPeerFailover(rgID, reqID, hold, abortFn, false, false)
+		return err
 	}
 	// #19341: for explicit operator failover requests, synchronously clear any
 	// unmeasurable secondary IP-monitoring debt held by the anti-ping-pong
@@ -1681,6 +1728,9 @@ func (m *Manager) commitRequestedPeerFailoverWith(rgID int, reqID uint64, admit 
 		if err := admit(); err != nil {
 			return err
 		}
+	}
+	if err := m.peerFailoverElectionHoldLocked(); err != nil {
+		return err
 	}
 	if !rg.IsReadyForTakeover(m.takeoverHoldTime) {
 		readySince := "<zero>"
@@ -2541,6 +2591,13 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 			m.mu.Unlock()
 			return fmt.Errorf("node is already primary for redundancy groups %v", ids)
 		}
+	}
+	if err := m.peerFailoverElectionHoldLocked(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	for _, rgID := range ids {
+		rg := m.groups[rgID]
 		if !rg.IsReadyForTakeover(m.takeoverHoldTime) {
 			readySince := "<zero>"
 			if !rg.ReadySince.IsZero() {
@@ -2603,11 +2660,17 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 				)
 			}
 		}
+		if err := m.peerFailoverElectionHold(); err != nil {
+			return err
+		}
 	}
 
 	// #18559: batch form of the make-before-break pre-activation above.
 	if release := m.preActivateTransfer(preActivateFn, preReleaseFn, ids); release != nil {
 		defer release()
+	}
+	if err := m.peerFailoverElectionHold(); err != nil {
+		return err
 	}
 	reqID, err := fn(ids)
 	if err != nil {
@@ -2620,6 +2683,11 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 
 	holdSnapshots := make(map[int]operatorHoldSnapshot, len(ids))
 	m.mu.Lock()
+	if err := m.peerFailoverElectionHoldLocked(); err != nil {
+		m.mu.Unlock()
+		m.abortRequestedPeerFailoverBatch(ids, reqID, holdSnapshots, abortFn, false, false)
+		return err
+	}
 	for _, rgID := range ids {
 		rg := m.groups[rgID]
 		clearedUnmeasurable := m.releaseHeldUnmeasurableIPDebtsLocked(rg)
@@ -2666,10 +2734,15 @@ func (m *Manager) commitRequestedPeerFailoverBatch(rgIDs []int, reqID uint64) er
 	defer m.mu.Unlock()
 
 	for _, rgID := range rgIDs {
-		rg, ok := m.groups[rgID]
-		if !ok {
+		if _, ok := m.groups[rgID]; !ok {
 			return fmt.Errorf("redundancy group %d not found", rgID)
 		}
+	}
+	if err := m.peerFailoverElectionHoldLocked(); err != nil {
+		return err
+	}
+	for _, rgID := range rgIDs {
+		rg := m.groups[rgID]
 		if !rg.IsReadyForTakeover(m.takeoverHoldTime) {
 			readySince := "<zero>"
 			if !rg.ReadySince.IsZero() {

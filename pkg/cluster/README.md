@@ -4939,6 +4939,18 @@ group"); the text says "the peer's" instead. It ends with a `Next:` chosen by
   refusal from this node (#19033). Wait for it, check
   `show chassis cluster status`, and retry only if the group is not where you
   want it.
+- **Election hold** (`kernel-upgrade election hold`, `#16016` unkeyed-authority
+  grace expiry or recovery hold): when the peer itself holds the condition,
+  node M has a node-wide election hold active and cannot take over any
+  redundancy group (#19490) — check `show chassis cluster status` (and
+  `show system kernel-upgrade` if a kernel-upgrade hold is active) on node M,
+  resolve or wait for the hold to clear, then retry, and do not drain this node
+  while node M is held. When the peer relayed back a `SessionSync` refusal from
+  this node (for example, `#16016` unkeyed-authority grace expiry on this node,
+  #19033/#19490), the advice names `node <local> (this node)` instead of
+  blaming the peer. `RequestPeerFailover`, `RequestPeerFailoverBatch`, and
+  `beginTransferPreActivation` (#1930 INC-2 defense in depth) all refuse before
+  opening local forwarding or demoting the healthy owner.
 - **Credentials** (`Unauthenticated` / `PermissionDenied`): almost always
   clock skew (#18585) or a control-link key mismatch. Check `chronyc tracking`
   and the NTP `server ... routing-instance mgmt` stanza on both nodes.
@@ -4959,6 +4971,8 @@ group"); the text says "the peer's" instead. It ends with a `Next:` chosen by
 
 Cells:
 - `pkg/clusterfailover/untargeted_test.go`;
+- `pkg/cluster/peer_failover_election_hold_19490_test.go` and
+  `pkg/daemon/transfer_preactivate_election_hold_19490_test.go`;
 - `pkg/grpcapi/untargeted_failover_18559_test.go` and
   `pkg/cli/untargeted_failover_18559_test.go`. The `*RealPath*` cells drive
   the real fabric dial and `SystemAction` against an in-process peer on
