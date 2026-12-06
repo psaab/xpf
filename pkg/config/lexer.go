@@ -5,7 +5,15 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
+
+// maxPendingCommentBytes caps the normalized block-comment annotation bytes
+// retained for a single inter-token gap (#19250). Remaining comments in the
+// gap are still lexed (so closing delimiters, unterminated-comment errors,
+// and line/column tracking stay exact), keeping per-gap memory O(1) and scan
+// time O(N).
+const maxPendingCommentBytes = 64 << 10
 
 // TokenType represents the type of a lexer token.
 type TokenType int
@@ -59,6 +67,26 @@ func (t Token) String() string {
 	return t.Type.String()
 }
 
+// peekCache memoizes a single lookahead token and its post-token lexer state
+// (#19250). Without this, repeated Peek() calls on the same gap (for example
+// parseStatements -> parseStatement -> parseKeys -> Next, or repeated Peek()
+// calls on a terminator) rescan the entire leading whitespace/comment gap
+// multiple times.
+type peekCache struct {
+	valid        bool
+	tok          Token
+	pos          int
+	line         int
+	column       int
+	pending      *Token
+	bracketDepth int
+	tokInBracket bool
+	gapLoss      bool
+	gapClosed    bool
+	comment      string
+	hasComment   bool
+}
+
 // Lexer tokenizes Junos configuration text.
 type Lexer struct {
 	input  string
@@ -104,9 +132,13 @@ type Lexer struct {
 	// were scanned by Peek, before Peek restores the lexer's position.
 	peekBracketDepth int
 	// pendingComment is the normalized text of the block comments most
-	// recently skipped in a gap, in source order (#15718).
+	// recently skipped in a gap, in source order (#15718), capped at
+	// maxPendingCommentBytes (#19250).
 	pendingComment string
 	hasComment     bool
+	// peeked holds the memoized single-token lookahead populated by Peek and
+	// consumed/invalidated by Next (#19250).
+	peeked peekCache
 }
 
 // InBracket reports whether the token most recently returned by Next was
@@ -160,6 +192,25 @@ func NewLexer(input string) *Lexer {
 
 // Next returns the next token, advancing the position.
 func (l *Lexer) Next() Token {
+	if l.peeked.valid {
+		p := l.peeked
+		l.peeked = peekCache{}
+		l.pos = p.pos
+		l.line = p.line
+		l.column = p.column
+		l.pending = p.pending
+		l.bracketDepth = p.bracketDepth
+		l.tokInBracket = p.tokInBracket
+		l.gapLoss = p.gapLoss
+		l.gapClosed = p.gapClosed
+		l.pendingComment = p.comment
+		l.hasComment = p.hasComment
+		return p.tok
+	}
+	return l.nextUncached()
+}
+
+func (l *Lexer) nextUncached() Token {
 	// Gap-loss state is recomputed from scratch on every call (see gapLoss):
 	// whatever a previous gap (or a Peek's internal scan) recorded is dead
 	// the moment a new scan starts.
@@ -167,11 +218,22 @@ func (l *Lexer) Next() Token {
 	l.gapClosed = false
 	l.pendingComment = ""
 	l.hasComment = false
+	var commentBuf strings.Builder
+	tok := l.scanNextToken(&commentBuf)
+	if commentBuf.Len() > 0 {
+		l.pendingComment = commentBuf.String()
+		l.hasComment = true
+	}
+	return tok
+}
+
+func (l *Lexer) scanNextToken(commentBuf *strings.Builder) Token {
 	// sawOpenAtZero remembers a `[` consumed at depth zero during THIS
 	// call's gap. If the gap later closes back to zero, the pair was
 	// tokenless — no Next returned between the delimiters, so no token
 	// carries the inside bit for them.
 	sawOpenAtZero := false
+	commentCapped := false
 	// Skip leading whitespace, comments, and bracket-list delimiters. The
 	// bracket characters of a Junos list (`[ a b c ]`) are structural sugar:
 	// the lexer strips them and yields the enclosed words as ordinary tokens
@@ -182,7 +244,7 @@ func (l *Lexer) Next() Token {
 	// 1 GiB maxstacksize with an unrecoverable `fatal error: stack overflow`
 	// (fable-review-164 H-2).
 	for {
-		l.skipWhitespaceAndComments()
+		commentCapped = l.skipWhitespaceAndComments(commentBuf, commentCapped)
 
 		// An unterminated block comment detected during skipping surfaces as a
 		// TokenError here so parseStatements records a ParseError and the load
@@ -321,7 +383,14 @@ func (l *Lexer) tryBracketedEndpointLiteral() (Token, bool) {
 }
 
 // Peek returns the next token without advancing.
+//
+// The lookahead token and its post-token lexer state are memoized in l.peeked
+// until the next Next() consumes them (#19250), so repeated Peek() calls on the
+// same gap and the subsequent Next() scan the gap once instead of rescanning.
 func (l *Lexer) Peek() Token {
+	if l.peeked.valid {
+		return l.peeked.tok
+	}
 	savedPos := l.pos
 	savedLine := l.line
 	savedCol := l.column
@@ -333,7 +402,21 @@ func (l *Lexer) Peek() Token {
 	// bracketed.
 	savedDepth := l.bracketDepth
 	savedInBracket := l.tokInBracket
-	tok := l.Next()
+	tok := l.nextUncached()
+	l.peeked = peekCache{
+		valid:        true,
+		tok:          tok,
+		pos:          l.pos,
+		line:         l.line,
+		column:       l.column,
+		pending:      l.pending,
+		bracketDepth: l.bracketDepth,
+		tokInBracket: l.tokInBracket,
+		gapLoss:      l.gapLoss,
+		gapClosed:    l.gapClosed,
+		comment:      l.pendingComment,
+		hasComment:   l.hasComment,
+	}
 	l.peekBracketDepth = l.bracketDepth
 	l.pos = savedPos
 	l.line = savedLine
@@ -341,11 +424,13 @@ func (l *Lexer) Peek() Token {
 	l.pending = savedPending
 	l.bracketDepth = savedDepth
 	l.tokInBracket = savedInBracket
-	// gapLoss is deliberately NOT restored: the peeked gap may BE the
-	// span's trailing gap (parseKeys breaks on the peeked `;`/`}`/EOF),
-	// and its loss must survive to the span-end LastGapLoss check. Every
-	// Next recomputes it from scratch, so the leak cannot contaminate a
-	// later span — the next real Next overwrites it.
+	// gapLoss, gapClosed, pendingComment, and hasComment are deliberately NOT
+	// restored: the peeked gap may BE the span's trailing gap (parseKeys breaks
+	// on the peeked `;`/`}`/EOF) or a statement's leading annotation gap
+	// (parseStatement reads LastGapComment right after Peek), and those values
+	// must survive to the caller's check. Every Next either consumes this exact
+	// cached state or recomputes from scratch, so the leak cannot contaminate a
+	// later span.
 	return tok
 }
 
@@ -361,7 +446,7 @@ func (l *Lexer) advance() {
 	}
 }
 
-func (l *Lexer) skipWhitespaceAndComments() {
+func (l *Lexer) skipWhitespaceAndComments(commentBuf *strings.Builder, commentCapped bool) bool {
 	for l.pos < len(l.input) {
 		ch := l.input[l.pos]
 
@@ -410,15 +495,10 @@ func (l *Lexer) skipWhitespaceAndComments() {
 					Line:   startLine,
 					Column: startCol,
 				}
-				return
+				return commentCapped
 			}
-			if text := strings.Join(strings.Fields(l.input[contentStart:contentEnd]), " "); text != "" {
-				if l.hasComment {
-					l.pendingComment += " " + text
-				} else {
-					l.pendingComment = text
-					l.hasComment = true
-				}
+			if !commentCapped {
+				commentCapped = appendNormalizedComment(commentBuf, l.input[contentStart:contentEnd])
 			}
 			continue
 		}
@@ -433,6 +513,102 @@ func (l *Lexer) skipWhitespaceAndComments() {
 
 		break
 	}
+	return commentCapped
+}
+
+// appendNormalizedComment normalizes whitespace in raw identically to
+// strings.Join(strings.Fields(raw), " ") and appends the result (space-
+// separated from any prior comment in the same gap) into b, bounded by
+// maxPendingCommentBytes (#19250). It returns true once the byte cap is
+// reached so callers skip normalizing subsequent block comments in the same
+// gap in O(1) while still scanning them for closing delimiters and line/column
+// tracking.
+func appendNormalizedComment(b *strings.Builder, raw string) bool {
+	if b.Len() >= maxPendingCommentBytes {
+		return true
+	}
+	i := 0
+	n := len(raw)
+	for i < n {
+		// Skip whitespace (ASCII fast path, Unicode fallback matching strings.Fields).
+		for i < n {
+			c := raw[i]
+			if c < utf8.RuneSelf {
+				if c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' {
+					i++
+					continue
+				}
+				break
+			}
+			r, size := utf8.DecodeRuneInString(raw[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		if i >= n {
+			break
+		}
+		// Scan one non-whitespace field.
+		start := i
+		for i < n {
+			c := raw[i]
+			if c < utf8.RuneSelf {
+				if c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(raw[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		field := raw[start:i]
+		rem := maxPendingCommentBytes - b.Len()
+		needSpace := b.Len() > 0
+		if needSpace {
+			if rem <= 1 {
+				return true
+			}
+			rem--
+		}
+		if len(field) <= rem {
+			if needSpace {
+				b.WriteByte(' ')
+			}
+			b.WriteString(field)
+			if b.Len() >= maxPendingCommentBytes {
+				return true
+			}
+			continue
+		}
+		// Truncate field on a UTF-8 rune boundary so valid UTF-8 stays valid
+		// and we never emit a dangling separator space.
+		cut := 0
+		for cut < len(field) {
+			var size int
+			if field[cut] < utf8.RuneSelf {
+				size = 1
+			} else {
+				_, size = utf8.DecodeRuneInString(field[cut:])
+			}
+			if cut+size > rem {
+				break
+			}
+			cut += size
+		}
+		if cut > 0 {
+			if needSpace {
+				b.WriteByte(' ')
+			}
+			b.WriteString(field[:cut])
+		}
+		return true
+	}
+	return false
 }
 
 func (l *Lexer) readString(line, col int) Token {
