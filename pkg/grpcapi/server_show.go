@@ -70,7 +70,12 @@ func (s *Server) ShowText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 }
 
 func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.ShowTextResponse, error) {
-	cfg := s.store.ActiveConfig()
+	var cfg *config.Config
+	if snaps, ok := configReadSnapshotsFrom(ctx); ok && snaps.Present {
+		cfg = snaps.ActiveCfg
+	} else if s.store != nil {
+		cfg = s.store.ActiveConfig()
+	}
 	var buf strings.Builder
 
 	// Handle parameterized topics (prefix:value format)

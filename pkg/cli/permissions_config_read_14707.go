@@ -362,12 +362,10 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 		}
 		return config.AuthorizeConfigShowSystemPathRendered(priceCfg, c.UserClass(),
 			[]string{"system", "login"}, "show system login", trees)
+	case "users":
+		return c.checkSystemCompiledConfigPathRead(cfg, []string{"system", "login"}, "show system users")
 	case "internet-options":
-		if err := c.requireConfigReadStore17158(); err != nil {
-			return err
-		}
-		return config.AuthorizeConfigShowSystemPath(cfg, c.UserClass(),
-			[]string{"system", "internet-options"}, "show system internet-options")
+		return c.checkSystemCompiledConfigPathRead(cfg, []string{"system", "internet-options"}, "show system internet-options")
 	case "root-authentication":
 		if err := c.requireConfigReadStore17158(); err != nil {
 			return err
@@ -588,6 +586,67 @@ func (c *CLI) renderSnapshot15995(key string) *config.ConfigTree {
 		return nil
 	}
 	return c.renderSnapshots15995[key]
+}
+
+// checkSystemCompiledConfigPathRead adjudicates a compiled-config operational
+// `show system` view (`show system users`, `show system internet-options`)
+// with parity to gRPC authorizeSystemConfigPathRead (#19274): fast-paths
+// classes without *-configuration regexes without cloning the AST, takes an
+// atomic ShowConfigSnapshot("active") for *-configuration-restricted classes,
+// fails closed per #17158 when compiled active config has no AST tree, and
+// pins the priced ActiveConfig for the handler.
+func (c *CLI) checkSystemCompiledConfigPathRead(cfg *config.Config, path []string, command string) error {
+	if err := c.requireConfigReadStore17158(); err != nil {
+		return err
+	}
+	scfg := c.store.ActiveConfig()
+	priceCfg := cfg
+	if scfg != nil {
+		priceCfg = scfg
+	}
+	_, cfgRestricted, err := config.ConfigurationLoginRegexesFor(priceCfg, c.UserClass())
+	if err != nil {
+		return fmt.Errorf("permission denied: login class %q has an invalid configuration regex: %w", c.UserClass(), err)
+	}
+	if !cfgRestricted {
+		if err := config.AuthorizeConfigShowSystemPath(priceCfg, c.UserClass(), path, command); err != nil {
+			return err
+		}
+		c.setRenderActiveCfg(scfg)
+		return nil
+	}
+	scfg2, tree, nid, _ := c.store.ShowConfigSnapshot("active")
+	priceCfg2 := cfg
+	if scfg2 != nil {
+		priceCfg2 = scfg2
+	}
+	var trees []*config.ConfigTree
+	snapCfg := scfg2
+	if tree == nil && scfg2 != nil {
+		snapCfg = nil
+	} else {
+		trees = []*config.ConfigTree{tree}
+	}
+	if err := config.AuthorizeExpandedConfigShowSystemPathRendered(priceCfg2, c.UserClass(), path, command, nid, trees); err != nil {
+		return err
+	}
+	c.setRenderActiveCfg(snapCfg)
+	return nil
+}
+
+func (c *CLI) setRenderActiveCfg(cfg *config.Config) {
+	c.renderActiveCfg = cfg
+	c.renderActiveCfgSet = true
+}
+
+func (c *CLI) activeConfigForSystemShow() *config.Config {
+	if c.renderActiveCfgSet {
+		return c.renderActiveCfg
+	}
+	if c.store == nil {
+		return nil
+	}
+	return c.store.ActiveConfig()
 }
 
 // priceRollbackWholeCompareCaptured15994 prices an unscoped

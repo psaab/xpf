@@ -96,10 +96,12 @@ func (c *CLI) dispatch(line string) error {
 	c.renderSnapshots15995 = nil
 	c.renderPath15995, c.renderComparePath15995 = nil, nil
 	c.renderSlotErr16613 = nil
+	c.renderActiveCfg, c.renderActiveCfgSet = nil, false
 	defer func() {
 		c.renderSnapshots15995 = nil
 		c.renderPath15995, c.renderComparePath15995 = nil, nil
 		c.renderSlotErr16613 = nil
+		c.renderActiveCfg, c.renderActiveCfgSet = nil, false
 	}()
 	if cmd, pipeType, pipeArg, ok := cliterm.SplitPipe(line); ok {
 		return c.dispatchWithPipe(cmd, pipeType, pipeArg)
@@ -391,6 +393,10 @@ var operationalCommands = []string{
 }
 
 func (c *CLI) dispatchOperational(line string) error {
+	c.renderActiveCfg, c.renderActiveCfgSet = nil, false
+	defer func() {
+		c.renderActiveCfg, c.renderActiveCfgSet = nil, false
+	}()
 	parts := strings.Fields(line)
 	if len(parts) == 0 {
 		return nil

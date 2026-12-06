@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/sysinfo"
@@ -313,7 +314,12 @@ func (s *Server) GetSystemInfo(ctx context.Context, req *pb.GetSystemInfoRequest
 		buf.WriteString(termsafe.SanitizeBlockForDisplay(string(out)))
 
 	case "users":
-		cfg := s.store.ActiveConfig()
+		var cfg *config.Config
+		if snaps, ok := configReadSnapshotsFrom(ctx); ok && snaps.Present {
+			cfg = snaps.ActiveCfg
+		} else if s.store != nil {
+			cfg = s.store.ActiveConfig()
+		}
 		if cfg == nil || cfg.System.Login == nil || len(cfg.System.Login.Users) == 0 {
 			fmt.Fprintln(&buf, "No login users configured")
 		} else {

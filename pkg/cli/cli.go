@@ -205,6 +205,12 @@ type CLI struct {
 	// renders as an empty or "[no changes]" compare for classed
 	// console users.
 	renderSlotErr16613 error
+	// renderActiveCfg carries the compiled active config captured alongside
+	// the priced tree snapshot for compiled-config system views
+	// (`show system users`, `show system internet-options`), so handlers
+	// render the exact generation authorized (#19274).
+	renderActiveCfg    *config.Config
+	renderActiveCfgSet bool
 	version            string
 	startTime          time.Time
 

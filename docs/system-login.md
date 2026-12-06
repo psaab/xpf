@@ -771,6 +771,22 @@ Three consequences an operator should know:
   surface (`AuthorizeConfigMutation` doc) — #14987 adds no
   `*-commands` charge there.
 
+  Residual closed by #19274: on gRPC, `GetSystemInfo`
+  (`rescue-configuration`, `users`) and `ShowText` (`login`,
+  `internet-options`, `root-authentication`) previously skipped
+  `authorizeRPCConfigRead`, bypassing `allow-/deny-configuration` and
+  anchored `^show configuration$` denies (while #14987 had only wired
+  the on-box CLI for `rollback`, `login`, `internet-options`,
+  `root-authentication`, and `configuration rescue`). Both gRPC and the
+  on-box CLI now enforce the same shared `AuthorizeConfigShowRescue` /
+  `AuthorizeExpandedConfigShowSystemPathRendered` read gate (including
+  `show system users` and `apply-groups`-expanded descendants on
+  compiled-config views, atomic snapshot pinning, and cross-generation
+  principal re-resolution on gRPC), while keeping pure
+  `allow-commands "^show system …"` allowlists working and ensuring
+  `deny-commands "^show configuration$"` cannot be bypassed by a
+  wildcard `allow-commands "^show system.*"`.
+
 > **This sentence was a LIVE OVERCLAIM until #9154, and the shape of the error
 > is worth keeping.** It said "every dispatch surface" and then enumerated two,
 > and the `*-configuration` pair was in force on exactly ONE of them — the

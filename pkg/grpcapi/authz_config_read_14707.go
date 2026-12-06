@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/psaab/xpf/pkg/authz"
 	"github.com/psaab/xpf/pkg/config"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
@@ -26,8 +27,14 @@ type configReadSnapshotsKey struct{}
 type configReadSnapshots struct {
 	Primary *config.ConfigTree
 	Other   *config.ConfigTree
-	NodeID  int
-	Present bool
+	// ActiveCfg is the compiled active config captured atomically with
+	// Primary by ShowConfigSnapshot("active") for compiled-config system
+	// views (ShowText login / root-authentication / internet-options and
+	// GetSystemInfo users), so handlers render the priced generation
+	// rather than re-reading live ActiveConfig (#19274).
+	ActiveCfg *config.Config
+	NodeID    int
+	Present   bool
 	// SlotErr is the rollback slot error carried inside the gate's
 	// RollbackCapture (#17215); ShowRollback surfaces it before
 	// rendering a nil Primary, with no second live-store read.
@@ -71,10 +78,18 @@ func configReadSnapshotsFrom(ctx context.Context) (configReadSnapshots, bool) {
 // posture as the sibling gates. Fail closed throughout: an undecodable
 // request for a restricted class denies rather than rendering blind.
 
-// authorizeRPCConfigRead adjudicates the three config-read RPCs against
-// the class's configuration and operational regexes, returning the
-// priced tree snapshots for the handler to render.
+// authorizeRPCConfigRead adjudicates the five config-read RPC surfaces
+// (ShowConfig, ShowCompare, ShowRollback, plus config-reading arms of
+// GetSystemInfo and ShowText) against the class's configuration and
+// operational regexes, returning the priced tree/config snapshots for
+// the handler to render. Direct unit tests call this wrapper; production
+// unary dispatch enters authorizeRPCConfigReadWithContext so cross-
+// generation policy changes re-resolve the caller's principal (#19274).
 func (s *Server) authorizeRPCConfigRead(cfg *config.Config, class, fullMethod string, req any) (configReadSnapshots, error) {
+	return s.authorizeRPCConfigReadWithContext(context.Background(), cfg, class, config.PermView, fullMethod, req)
+}
+
+func (s *Server) authorizeRPCConfigReadWithContext(ctx context.Context, cfg *config.Config, class string, required config.LoginClassPermission, fullMethod string, req any) (configReadSnapshots, error) {
 	if class == "" {
 		return configReadSnapshots{}, nil
 	}
@@ -264,8 +279,171 @@ func (s *Server) authorizeRPCConfigRead(cfg *config.Config, class, fullMethod st
 		}
 		return snaps, config.AuthorizeConfigShowRollbackAtPathRendered(priceCfg, class, r.GetPath(),
 			config.ConfigShowDisplaySuffix(showFormatName(r.GetFormat())), trees)
+	case "GetSystemInfo":
+		// #19274: parity with on-box CLI checkShowSystemConfigRead (#14987).
+		// rescue-configuration renders the full saved active config text, and
+		// users renders the system login user table from ActiveConfig.
+		r, okReq := req.(*pb.GetSystemInfoRequest)
+		if !okReq || r == nil {
+			if restricted, err := configReadRestricted(cfg, class); err != nil {
+				return configReadSnapshots{}, err
+			} else if restricted {
+				return configReadSnapshots{}, fmt.Errorf("permission denied: login class %q restricts configuration or command paths and this GetSystemInfo request cannot be adjudicated (#14707)", class)
+			}
+			return configReadSnapshots{}, nil
+		}
+		switch r.GetType() {
+		case "rescue-configuration":
+			// Rescue text is read in the handler (LoadRescueConfigRedacted)
+			// rather than inside the authz interceptor so malformed/unreadable
+			// rescue files keep codes.Internal and authz avoids disk I/O;
+			// AuthorizeConfigShowRescue is content-independent (refuses any
+			// *-configuration-restricted class outright).
+			priceCfg := cfg
+			var scfg *config.Config
+			if s.store != nil {
+				scfg = s.store.ActiveConfig()
+				if scfg != nil {
+					priceCfg = scfg
+				}
+			}
+			effClass, superuser, err := resolveConfigReadClass(ctx, cfg, scfg, class, required)
+			if err != nil {
+				return configReadSnapshots{}, err
+			}
+			if superuser {
+				return configReadSnapshots{}, nil
+			}
+			return configReadSnapshots{}, config.AuthorizeConfigShowRescue(priceCfg, effClass)
+		case "users":
+			return s.authorizeSystemConfigPathRead(ctx, cfg, class, required, []string{"system", "login"}, "show system users")
+		}
+	case "ShowText":
+		// #19274: parity with on-box CLI checkShowSystemConfigRead (#14987).
+		// login, internet-options, and root-authentication render explicit
+		// system configuration subtrees from ActiveConfig.
+		r, okReq := req.(*pb.ShowTextRequest)
+		if !okReq || r == nil {
+			if restricted, err := configReadRestricted(cfg, class); err != nil {
+				return configReadSnapshots{}, err
+			} else if restricted {
+				return configReadSnapshots{}, fmt.Errorf("permission denied: login class %q restricts configuration or command paths and this ShowText request cannot be adjudicated (#14707)", class)
+			}
+			return configReadSnapshots{}, nil
+		}
+		switch r.GetTopic() {
+		case "login":
+			return s.authorizeSystemConfigPathRead(ctx, cfg, class, required, []string{"system", "login"}, "show system login")
+		case "internet-options":
+			return s.authorizeSystemConfigPathRead(ctx, cfg, class, required, []string{"system", "internet-options"}, "show system internet-options")
+		case "root-authentication":
+			return s.authorizeSystemConfigPathRead(ctx, cfg, class, required, []string{"system", "root-authentication"}, "show system root-authentication")
+		}
 	}
 	return configReadSnapshots{}, nil
+}
+
+// resolveConfigReadClass prevents a cross-generation class/policy split when
+// a snapshot read observes a newer active config (snapCfg != prevCfg):
+// pairing prevClass from prevCfg with snapCfg would fail open if prevClass
+// was deleted/renamed or the caller was re-classed in snapCfg (#19274).
+func resolveConfigReadClass(ctx context.Context, prevCfg, snapCfg *config.Config, prevClass string, required config.LoginClassPermission) (string, bool, error) {
+	if snapCfg == nil || snapCfg == prevCfg {
+		return prevClass, false, nil
+	}
+	if ctx != nil {
+		if cp, ok := ctx.Value(connPeerKey{}).(*connPeer); ok && cp != nil {
+			p := principalForPeer(snapCfg, cp.id)
+			if err := authz.Authorize(snapCfg, p, required); err != nil {
+				return "", false, err
+			}
+			if p.Superuser {
+				return "", true, nil
+			}
+			return p.Class, false, nil
+		}
+	}
+	// Direct call without connection peer identity (unit tests): fail closed
+	// if prevClass no longer resolves or no longer holds required in snapCfg.
+	if _, ok := config.ResolveClassPermissions(snapCfg, prevClass); !ok || !config.ClassHasPermission(snapCfg, prevClass, required) {
+		return "", false, fmt.Errorf("permission denied: login class %q is not authorized in the active configuration generation (#19274)", prevClass)
+	}
+	return prevClass, false, nil
+}
+
+// authorizeSystemConfigPathRead prices a compiled-config system view
+// (ShowText login / internet-options / root-authentication, GetSystemInfo
+// users) against the class's *-configuration and *-commands rules, including
+// apply-groups-expanded descendants, and pins ActiveCfg so the handler
+// renders the exact generation priced (#19274).
+//
+// Performance & invariants:
+//   - Fast path: when the resolved class carries NO *-configuration regexes,
+//     avoid taking a full-AST deep clone under s.mu.RLock(); price
+//     *-commands against the live ActiveConfig snapshot and pin it directly.
+//   - Slow path (*-configuration restricted): atomically capture
+//     (scfg, tree, nodeID) via ShowConfigSnapshot("active") and re-resolve
+//     the caller's class against scfg. If scfg != nil && tree == nil (active
+//     compiled config without a priceable AST tree), leave trees empty so
+//     #17158 fails closed and clear ActiveCfg so an unpriced compiled config
+//     can never reach the handler.
+func (s *Server) authorizeSystemConfigPathRead(ctx context.Context, cfg *config.Config, class string, required config.LoginClassPermission, path []string, command string) (configReadSnapshots, error) {
+	if s.store != nil {
+		scfg := s.store.ActiveConfig()
+		priceCfg := cfg
+		if scfg != nil {
+			priceCfg = scfg
+		}
+		effClass, superuser, err := resolveConfigReadClass(ctx, cfg, scfg, class, required)
+		if err != nil {
+			return configReadSnapshots{}, err
+		}
+		if superuser {
+			return configReadSnapshots{}, nil
+		}
+		_, cfgRestricted, err := config.ConfigurationLoginRegexesFor(priceCfg, effClass)
+		if err != nil {
+			return configReadSnapshots{}, fmt.Errorf("permission denied: login class %q has an invalid configuration regex: %w", effClass, err)
+		}
+		if !cfgRestricted {
+			if err := config.AuthorizeConfigShowSystemPath(priceCfg, effClass, path, command); err != nil {
+				return configReadSnapshots{}, err
+			}
+			return configReadSnapshots{ActiveCfg: scfg, NodeID: -1, Present: true}, nil
+		}
+		// Slow path: class carries *-configuration regexes; take an atomic
+		// policy+tree snapshot and re-resolve class against the captured cfg.
+		scfg2, tree, nid, _ := s.store.ShowConfigSnapshot("active")
+		priceCfg2 := cfg
+		if scfg2 != nil {
+			priceCfg2 = scfg2
+		}
+		effClass2, superuser2, err := resolveConfigReadClass(ctx, cfg, scfg2, class, required)
+		if err != nil {
+			return configReadSnapshots{}, err
+		}
+		if superuser2 {
+			return configReadSnapshots{}, nil
+		}
+		var trees []*config.ConfigTree
+		snapCfg := scfg2
+		if tree == nil && scfg2 != nil {
+			// Active compiled config exists without an AST tree to price
+			// descendants: leave trees empty so #17158 fails closed and
+			// never hand an unpriced compiled config to the handler.
+			snapCfg = nil
+		} else {
+			// #19053: preserve genuine absence (tree == nil && scfg2 == nil)
+			// as [nil] so allowed paths render absent and denied paths refuse.
+			trees = []*config.ConfigTree{tree}
+		}
+		snaps := configReadSnapshots{Primary: tree, ActiveCfg: snapCfg, NodeID: nid, Present: true}
+		return snaps, config.AuthorizeExpandedConfigShowSystemPathRendered(priceCfg2, effClass2, path, command, nid, trees)
+	}
+	// s.store == nil: uncaptured read fails closed for config-restricted
+	// classes via requireRenderedTreeSlice17158 (#17158).
+	return configReadSnapshots{NodeID: -1, Present: true},
+		config.AuthorizeExpandedConfigShowSystemPathRendered(cfg, class, path, command, -1, nil)
 }
 
 func configReadRestricted(cfg *config.Config, class string) (bool, error) {

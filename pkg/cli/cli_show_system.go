@@ -748,7 +748,7 @@ func (c *CLI) showSystemStorage() error {
 // showSystemUsers shows configured login users from the active config.
 
 func (c *CLI) showSystemUsers() error {
-	cfg := c.store.ActiveConfig()
+	cfg := c.activeConfigForSystemShow()
 	if cfg == nil || cfg.System.Login == nil || len(cfg.System.Login.Users) == 0 {
 		fmt.Println("No login users configured")
 		return nil
@@ -1277,7 +1277,7 @@ func (c *CLI) handleShowSystem(args []string) error {
 		return nil
 
 	case "internet-options":
-		cfg := c.store.ActiveConfig()
+		cfg := c.activeConfigForSystemShow()
 		if cfg == nil {
 			return fmt.Errorf("no active configuration")
 		}

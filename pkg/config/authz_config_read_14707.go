@@ -723,16 +723,18 @@ func AuthorizeConfigShowRollback(cfg *Config, class string, displaySuffix string
 
 // AuthorizeConfigShowSystemPath adjudicates an operational
 // `show system <subtree>` render of an explicit configuration path
-// (login, root-authentication): *-configuration on the path,
-// *-commands on the real command spelling `show system <name>` with
-// the bare `show configuration` as alternate form (mirroring
-// AuthorizeConfigShowRollback's alternate-form shape), so an anchored
-// `^show configuration$` deny covers these renders and a path-scoped
-// `show system login` deny fires. Added for #14987.
+// (login, users, internet-options, root-authentication): *-configuration
+// on the path, plus *-commands on the invoked `show system <name>`
+// command and its equivalent `show configuration <path>` / `show
+// configuration` forms so an anchored `^show configuration$` or
+// path-scoped `^show configuration system login` deny vetoes without
+// breaking legitimate `allow-commands "^show system ..."` allowlists
+// (#14987, #19274).
 func AuthorizeConfigShowSystemPath(cfg *Config, class string, path []string, command string) error {
 	if class == "" {
 		return nil
 	}
+	var configCommands []string
 	for _, spelling := range readSpellings15994(path) {
 		if len(spelling) == 0 {
 			continue
@@ -741,11 +743,12 @@ func AuthorizeConfigShowSystemPath(cfg *Config, class string, path []string, com
 		if err := authorizeConfigReadPath(cfg, class, joined); err != nil {
 			return err
 		}
-		if err := authorizeShowCommand(cfg, class, "show configuration "+joined, ""); err != nil {
-			return err
-		}
+		configCommands = append(configCommands, "show configuration "+joined)
 	}
-	return authorizeShowCommand(cfg, class, command, "")
+	if len(configCommands) == 0 {
+		configCommands = []string{"show configuration"}
+	}
+	return authorizeSystemShowCommand(cfg, class, command, configCommands)
 }
 
 // AuthorizeConfigPathOnlyWithOp15994 is AuthorizeConfigPathOnly plus the
@@ -1042,11 +1045,42 @@ func AuthorizeConfigShowSystemPathRendered(cfg *Config, class string, path []str
 	return authorizeRenderedDescendantsGroups(cfg, class, path, trees)
 }
 
+// AuthorizeExpandedConfigShowSystemPathRendered is
+// AuthorizeConfigShowSystemPathRendered for compiled-config system views
+// (gRPC ShowText login / root-authentication / internet-options and
+// GetSystemInfo users) that render from ActiveConfig, which is compiled
+// from the apply-groups-expanded active tree. In addition to pricing the
+// requested path and its raw descendants, it expands each tree for nodeID
+// and prices the expanded descendants so a denied leaf materialized via
+// groups/apply-groups cannot leak through the compiled view (#19274).
+func AuthorizeExpandedConfigShowSystemPathRendered(cfg *Config, class string, path []string, command string, nodeID int, trees []*ConfigTree) error {
+	if err := AuthorizeConfigShowSystemPathRendered(cfg, class, path, command, trees); err != nil {
+		return err
+	}
+	if class == "" {
+		return nil
+	}
+	rules, ok, err := ConfigurationLoginRegexesFor(cfg, class)
+	if err != nil {
+		return fmt.Errorf("permission denied: login class %q has an invalid configuration regex: %w", class, err)
+	}
+	if !ok {
+		return nil
+	}
+	expanded, err := expandRenderedTrees15995(class, path, nodeID, trees)
+	if err != nil {
+		return err
+	}
+	return authorizeConfigRenderedDescendantsWithRules(class, rules, path, expanded)
+}
+
 // AuthorizeConfigShowRescue adjudicates `show system configuration
 // rescue`: a whole-tree text render, refused for a *-configuration-
 // restricted class like AuthorizeConfigShowWhole, and evaluated
-// operationally on its real spelling with the bare form as alternate.
-// Added for #14987.
+// operationally on its real spelling together with `show configuration`
+// so `deny-commands "^show configuration$"` cannot be bypassed by a
+// wildcard `allow-commands "^show system.*"` while a pure allowlist
+// naming the command still admits (#14987, #19274).
 func AuthorizeConfigShowRescue(cfg *Config, class string) error {
 	if class == "" {
 		return nil
@@ -1054,7 +1088,7 @@ func AuthorizeConfigShowRescue(cfg *Config, class string) error {
 	if err := authorizeConfigWhole(cfg, class, "show system configuration rescue"); err != nil {
 		return err
 	}
-	return authorizeShowCommand(cfg, class, "show system configuration rescue", "")
+	return authorizeSystemShowCommand(cfg, class, "show system configuration rescue", []string{"show configuration"})
 }
 
 func authorizeConfigReadPath(cfg *Config, class, joined string) error {
@@ -1155,6 +1189,49 @@ func AuthorizeExpandedConfigPathOnlyRendered(cfg *Config, class string, path []s
 		return err
 	}
 	return authorizeConfigRenderedDescendantsWithRules(class, rules, path, expanded)
+}
+
+// authorizeSystemShowCommand evaluates *-commands for a `show system …`
+// view that renders configuration (#19274):
+//   - An explicit deny-commands match (DecidedBy == LoginRegexDeny) on
+//     either the invoked system command OR any equivalent
+//     `show configuration …` / `show configuration` spelling vetoes
+//     unconditionally — an unrelated `allow-commands "^show system.*"`
+//     cannot rescue a `deny-commands "^show configuration$"` veto via
+//     EvaluateForms' isCoreException.
+//   - A pure allowlist miss (DecidedBy == LoginRegexAllow) on the
+//     `show configuration …` spelling does NOT veto when the invoked
+//     `show system …` command itself is affirmatively allowed (e.g.,
+//     `allow-commands "^show system users$"` or `"^show system"`).
+//   - A config-side deny-with-exception (`deny-commands "^show configuration$"`
+//     with `allow-commands "^show configuration system login$"`) still works
+//     through EvaluateForms(cfgCmd, "show configuration").
+func authorizeSystemShowCommand(cfg *Config, class, command string, configCommands []string) error {
+	rules, ok, err := OperationalLoginRegexesFor(cfg, class)
+	if err != nil {
+		return fmt.Errorf("permission denied: login class %q has an invalid command regex: %w", class, err)
+	}
+	if !ok {
+		return nil
+	}
+	cmdDecision := rules.Evaluate(command)
+	if !cmdDecision.Allowed && cmdDecision.DecidedBy == LoginRegexDeny {
+		return fmt.Errorf("permission denied: login class %q denies %q (%s)", class, command, cmdDecision.Reason)
+	}
+	anyAllowed := cmdDecision.Allowed
+	for _, cfgCmd := range configCommands {
+		d := rules.EvaluateForms(cfgCmd, "show configuration")
+		if !d.Allowed && d.DecidedBy == LoginRegexDeny {
+			return fmt.Errorf("permission denied: login class %q denies %q (%s)", class, command, d.Reason)
+		}
+		if d.Allowed {
+			anyAllowed = true
+		}
+	}
+	if !anyAllowed {
+		return fmt.Errorf("permission denied: login class %q denies %q (%s)", class, command, cmdDecision.Reason)
+	}
+	return nil
 }
 
 // authorizeShowCommand evaluates the operational pair against the

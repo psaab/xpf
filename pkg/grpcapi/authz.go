@@ -323,7 +323,7 @@ func (s *Server) authorizeRPCContext(ctx context.Context, fullMethod string, req
 		// bare "show configuration" and the mutation gate ignores reads.
 		// #15995 fold: stash the priced snapshots so the handler renders
 		// the authorized generation, not a re-resolved store tree.
-		snaps, err := s.authorizeRPCConfigRead(cfg, p.Class, fullMethod, req)
+		snaps, err := s.authorizeRPCConfigReadWithContext(ctx, cfg, p.Class, required, fullMethod, req)
 		if err != nil {
 			if slotErr, ok := err.(grpcConfigReadSlotError); ok {
 				return nil, status.Error(codes.InvalidArgument, slotErr.Error())
