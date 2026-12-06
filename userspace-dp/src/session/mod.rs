@@ -2990,7 +2990,7 @@ pub(crate) struct SessionTable {
     /// with `RemovalKind::Terminal`). Drained every tick by the worker
     /// loop (`take_tombstones_into`) — pushed when a window is open,
     /// discarded when idle — so it holds at most one page of deletions.
-    tombstone_log: Vec<ExpiredSession>,
+    tombstone_log: VecDeque<ExpiredSession>,
     /// Tombstones refused by the bounded log. The active export transfers
     /// this count to its dedicated buffer's fail-closed drop metric.
     tombstone_drops: u64,
@@ -3227,7 +3227,7 @@ impl SessionTable {
             // until `set_session_id_namespace` is called at worker setup.
             next_session_id: 1,
             session_id_worker_hi: 0,
-            tombstone_log: Vec::new(),
+            tombstone_log: VecDeque::new(),
             tombstone_drops: 0,
             close_head_blocked: false,
             parked_close_cancellations: Vec::new(),
@@ -8893,35 +8893,37 @@ impl SessionTable {
         );
         dropped == 0
     }
-    /// #9856 / #19223: drain tombstones harvested by terminal removals for an
-    /// active owner-RG export. Entries outside this window are discarded
-    /// because a future export cannot include an already-removed incarnation.
+    /// #9856 / #19223 / #19224: drain tombstones harvested by terminal removals
+    /// for an active owner-RG export in O(1) per entry via `VecDeque::pop_front`.
+    /// Entries outside this window are popped and discarded in O(1) as the
+    /// front reaches them.
     ///
-    /// The callback returns false when the dedicated export buffer is full.
-    /// Once full, remaining matching tombstones stay retained in place in
-    /// original FIFO order without re-probing the callback (avoiding redundant
-    /// delta construction and export-buffer lock contention), while the worker
-    /// retries them on a later pass without advancing its export cursor.
+    /// The callback returns false when the dedicated export buffer is full or
+    /// the per-tick slice budget is spent. Returning false stops immediately in
+    /// O(1) without scanning or shifting the remaining queue, preserving exact
+    /// FIFO order for the next tick's slice.
     pub(crate) fn take_tombstones_for_export(
         &mut self,
         kick_epoch: u64,
         owner_rgs: &[i32],
         mut f: impl FnMut(&ExpiredSession) -> bool,
     ) -> bool {
-        let mut complete = true;
-        self.tombstone_log.retain(|tombstone| {
+        while let Some(tombstone) = self.tombstone_log.front() {
             if tombstone.install_epoch <= kick_epoch
                 && owner_rgs.contains(&tombstone.metadata.owner_rg_id)
             {
-                if complete && f(tombstone) {
+                if !f(tombstone) {
                     return false;
                 }
-                complete = false;
-                return true;
             }
-            false
-        });
-        complete
+            self.tombstone_log.pop_front();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tombstone_log_len(&self) -> usize {
+        self.tombstone_log.len()
     }
     /// Discard tombstones collected before a fresh export kick. A tombstone
     /// predating the kick has no matching open in that export window; retaining
@@ -9476,7 +9478,7 @@ impl SessionTable {
                 if self.tombstone_log.len() >= MAX_TOMBSTONES_FOR_EXPORT {
                     self.tombstone_drops = self.tombstone_drops.saturating_add(1);
                 } else {
-                    self.tombstone_log.push(ExpiredSession {
+                    self.tombstone_log.push_back(ExpiredSession {
                         key: key.clone(),
                         decision: entry.decision,
                         metadata: entry.metadata.clone(),

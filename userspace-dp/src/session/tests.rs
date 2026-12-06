@@ -12667,8 +12667,8 @@ fn take_tombstones_for_export_short_circuits_on_full_and_preserves_order_19223()
             .iter()
             .map(|t| t.key.src_port)
             .collect::<Vec<_>>(),
-        vec![2002, 2003, 2004],
-        "refused and unprobed matching tombstones stay in FIFO order; non-matching RG 2099 is discarded"
+        vec![2002, 2099, 2003, 2004],
+        "#19223/#19224: VecDeque stops immediately at refused front in O(1) without scanning/shifting tail"
     );
 
     let mut retried = Vec::new();

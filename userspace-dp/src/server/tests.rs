@@ -8445,6 +8445,89 @@ fn owner_rg_collect_write_failure_arms_delta_loss_16584() {
     let _ = std::fs::remove_file(&state_file);
 }
 
+/// #19224: when writing a non-terminal (`more == true`) owner-RG export page
+/// fails on a broken client socket, the dispatcher must BOTH arm `#16584`
+/// delta loss AND immediately cancel the dead open window (on coordinator and
+/// worker export buffers) so a subsequent fresh kick is not refused BUSY and
+/// workers do not suppress the newly armed `LossResync`.
+#[test]
+fn owner_rg_collect_write_failure_cancels_paged_window_and_unblocks_retry_19224() {
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+    let state = new_state(ProcessStatus::default());
+    let ack0 = {
+        let mut guard = state.lock().expect("lock state");
+        let ack0 = guard.afxdp.test_install_export_worker(0);
+        // Seed 5 deltas and cap the page at 3 so `more == true` leaves a
+        // remainder buffered and the window open when the write fails.
+        guard.afxdp.test_seed_export_buffer_deltas(0, 5);
+        guard
+            .afxdp
+            .seed_pending_deltas_with_worker_for_test(7, 0, 0);
+        ack0
+    };
+    ack0.store(u64::MAX, Ordering::Release);
+    let state_file = unique_state_file("export-19224");
+    let mut request = req("export_owner_rg_sessions");
+    request.session_export = Some(SessionExportRequest {
+        owner_rgs: vec![1],
+        max: 3,
+        protocol_version: crate::protocol::SESSION_EXPORT_PAGING_PROTOCOL_VERSION,
+        continuation: false,
+        continuation_incarnation: 0,
+        continuation_sequence: 0,
+        client_window: 0x19224_77,
+    });
+    let (mut client, server) = std::os::unix::net::UnixStream::pair().expect("control socket pair");
+    let running = Arc::new(AtomicBool::new(true));
+    let handle = {
+        let state = state.clone();
+        let state_file = state_file.clone();
+        let sd = state.lock().expect("state").afxdp.session_domain().clone();
+        std::thread::spawn(move || {
+            handle_stream(server, &state_file, state, running, sd, SocketMode::Main)
+        })
+    };
+    serde_json::to_writer(&mut client, &request).expect("write request");
+    client.write_all(b"\n").expect("newline");
+    client
+        .shutdown(std::net::Shutdown::Both)
+        .expect("shutdown client");
+    drop(client);
+    let handler_result = handle.join().expect("handler thread");
+    assert!(
+        handler_result.is_err(),
+        "closed-client paged export must surface the write failure, got {handler_result:?}"
+    );
+    {
+        let guard = state.lock().expect("state");
+        assert!(
+            guard.afxdp.take_delta_loss_for_test(7),
+            "#16584: failed paged response write must arm delta loss on contributing worker"
+        );
+    }
+
+    // A fresh page-1 kick must succeed immediately (not refused BUSY) because
+    // the broken-socket failure closed and cancelled the orphaned window.
+    let mut retry = req("export_owner_rg_sessions");
+    retry.session_export = Some(SessionExportRequest {
+        owner_rgs: vec![1],
+        max: 3,
+        protocol_version: crate::protocol::SESSION_EXPORT_PAGING_PROTOCOL_VERSION,
+        continuation: false,
+        continuation_incarnation: 0,
+        continuation_sequence: 0,
+        client_window: 0x19224_78,
+    });
+    let retry_resp = run_request(state, retry);
+    assert!(
+        retry_resp.ok,
+        "#19224: fresh kick after broken paged-response write must not be refused BUSY: {}",
+        retry_resp.error
+    );
+    let _ = std::fs::remove_file(&state_file);
+}
+
 // ---------------------------------------------------------------------------
 // #3651 / #6938: the flood-counter PRODUCTION call sites, not the helpers.
 //

@@ -139,15 +139,17 @@ impl crate::afxdp::Coordinator {
         self.kick_owner_rg_export_inner(owner_rgs, max, kick, client_window)
     }
 
-    /// #18752: close the open window its client abandoned. The window is named
-    /// by the client's own id (`client_window`, known even when page 1's
-    /// response was lost) and/or by the helper's v2 token. The paging marker
-    /// and at least one nonzero name are required. A name that matches no open
-    /// window (another helper incarnation, an already-closed window) names
-    /// nothing here: `Ok(false)`.
-    /// Workers need nothing: the next fresh kick supersedes the abandoned
-    /// sequence at the worker and its buffered entries are skipped as foreign,
-    /// exactly as after an idle expiry. Called under the `ServerState` lock.
+    /// #18752 / #19224: close the open window its client abandoned and cancel
+    /// it on every worker buffer captured at kick time. The window is named by
+    /// the client's own id (`client_window`, known even when page 1's response
+    /// was lost) and/or by the helper's v2 token. The paging marker and at
+    /// least one nonzero name are required. A name that matches no open window
+    /// (another helper incarnation, an already-closed window) names nothing
+    /// here: `Ok(false)`.
+    /// Cancelling the window on each worker's `ExportBufferState` frees its
+    /// buffered entries immediately and lets workers drop `worker_export`,
+    /// discard `tombstone_log`, and resume `#2442` `LossResync` without
+    /// waiting for a future kick. Called under the `ServerState` lock.
     pub fn abandon_owner_rg_export(
         &self,
         protocol_version: i32,
@@ -177,6 +179,15 @@ impl crate::afxdp::Coordinator {
         Ok(self.sessions.open_export_abandon_if(sequence))
     }
 
+    /// #19224: internal helper for the control-socket dispatcher when writing
+    /// a non-terminal (`more == true`) export page fails on the wire. Closes
+    /// `sequence` if it is still the open window and cancels it on every
+    /// captured worker buffer so `#16584`'s newly-armed `LossResync` is not
+    /// suppressed behind an orphaned `worker_export`.
+    pub(crate) fn abandon_owner_rg_export_by_sequence(&self, sequence: u64) -> bool {
+        sequence != 0 && self.sessions.open_export_abandon_if(sequence)
+    }
+
     fn kick_owner_rg_export_inner(
         &self,
         owner_rgs: &[i32],
@@ -193,40 +204,50 @@ impl crate::afxdp::Coordinator {
             sequence: expected_sequence,
         } = kick
         {
-            // Bind to THE open window: adopt its sequence + token + buffers +
-            // acks atomically. No open window (expired/abandoned) fails:
-            // resuming blind would mix instants.
-            let Some((
-                sequence,
-                incarnation,
-                export_buffers,
-                export_worker_ids,
-                ack_atomics,
-                dropped_at_begin,
-                shed,
-            )) = self.sessions.open_export_adopt(now_ns)
-            else {
-                return Err("owner-RG export continuation with no open window \
-                    (expired or never kicked); re-kick fresh"
-                    .to_string());
-            };
-            if incarnation != expected_incarnation || sequence != expected_sequence {
-                return Err(format!(
-                    "owner-RG export continuation token mismatch: got ({expected_incarnation},{expected_sequence}), current ({incarnation},{sequence})"
-                ));
+            // Bind to THE open window: validate the token BEFORE refreshing
+            // activity, then adopt its sequence + token + buffers + acks
+            // atomically. No open window (expired/abandoned/worker-cancelled)
+            // fails: resuming blind would mix instants.
+            match self
+                .sessions
+                .open_export_adopt(now_ns, expected_incarnation, expected_sequence)
+            {
+                crate::afxdp::coordinator::OpenExportAdoptResult::NoOpenWindow => {
+                    return Err("owner-RG export continuation with no open window \
+                        (expired or never kicked); re-kick fresh"
+                        .to_string());
+                }
+                crate::afxdp::coordinator::OpenExportAdoptResult::TokenMismatch {
+                    current_incarnation,
+                    current_sequence,
+                } => {
+                    return Err(format!(
+                        "owner-RG export continuation token mismatch: got ({expected_incarnation},{expected_sequence}), current ({current_incarnation},{current_sequence})"
+                    ));
+                }
+                crate::afxdp::coordinator::OpenExportAdoptResult::Adopted {
+                    sequence,
+                    incarnation,
+                    buffers: export_buffers,
+                    worker_ids: export_worker_ids,
+                    acks: ack_atomics,
+                    dropped_at_begin,
+                    shed,
+                } => {
+                    return Ok(OwnerRgExportWait {
+                        sequence,
+                        incarnation,
+                        max,
+                        skip: false,
+                        shed,
+                        dropped_at_begin,
+                        ack_atomics,
+                        export_buffers,
+                        export_worker_ids,
+                        sessions: self.sessions.clone(),
+                    });
+                }
             }
-            return Ok(OwnerRgExportWait {
-                sequence,
-                incarnation,
-                max,
-                skip: false,
-                shed,
-                dropped_at_begin,
-                ack_atomics,
-                export_buffers,
-                export_worker_ids,
-                sessions: self.sessions.clone(),
-            });
         }
         if owner_rgs.is_empty() {
             // Preserve the pre-split early return: no export is kicked and
@@ -289,9 +310,12 @@ impl crate::afxdp::Coordinator {
             export_worker_ids.push(*worker_id);
         }
         if !refused.is_empty() {
-            // Do not open a window: its ack can never arrive. Already-queued
-            // commands carry this sequence; a later retry uses a new one,
-            // and buffers skip foreign tokens.
+            // #19224: cancel `sequence` on every worker whose queue already
+            // accepted the command so none adopt or spin on an uncollected
+            // window that will never open.
+            for buf in &export_buffers {
+                buf.cancel_window(sequence);
+            }
             return Err(format!(
                 "owner-RG export refused: worker queue full for worker(s) {refused:?}; command never queued"
             ));
@@ -648,7 +672,7 @@ impl OwnerRgExportWait {
         // (missing sessions read as deletions there). Same outcome class as
         // the pre-shed ack timeout (no publish), minus the stall.
         if self.shed > 0 {
-            self.clear_window_if_ours();
+            self.cancel_window_if_ours();
             return Err(format!(
                 "owner-RG export incomplete: {} dead worker(s) shed at kick; refusing rather than publishing a partial window",
                 self.shed
@@ -670,9 +694,16 @@ impl OwnerRgExportWait {
         loop {
             if out.len() >= target {
                 if self.export_dropped_in_window() {
-                    self.clear_window_if_ours();
+                    self.cancel_window_if_ours();
                     return Err(format!(
                         "owner-RG export incomplete: tombstone dropped for seq={}",
+                        self.sequence
+                    ));
+                }
+                if self.export_cancelled_in_window() {
+                    self.cancel_window_if_ours();
+                    return Err(format!(
+                        "owner-RG export cancelled for seq={}",
                         self.sequence
                     ));
                 }
@@ -693,34 +724,59 @@ impl OwnerRgExportWait {
                 .iter()
                 .all(|ack| ack.load(Ordering::Acquire) >= self.sequence);
             if self.export_dropped_in_window() {
-                self.clear_window_if_ours();
+                self.cancel_window_if_ours();
                 return Err(format!(
                     "owner-RG export incomplete: tombstone dropped for seq={}",
                     self.sequence
                 ));
             }
+            if self.export_cancelled_in_window() {
+                self.cancel_window_if_ours();
+                return Err(format!(
+                    "owner-RG export cancelled for seq={}",
+                    self.sequence
+                ));
+            }
             // Terminal (checked BEFORE the cap verdict so exact-fit pages
-            // report `more=false`): every worker acked AND no entry tagged
-            // for this window remains buffered. The probe runs after the
-            // ack load: worker push-then-ack (Release) ordering plus mutex
-            // ordering guarantees an entry pushed before its ack is visible
-            // here, so done + no-pending is airtight (no drain race, no
-            // over-drain past `max`).
-            if done
-                && !self
-                    .export_buffers
-                    .iter()
-                    .any(|b| b.has_pending_export_for(self.sequence))
-            {
-                self.clear_window_if_ours();
-                return Ok((out, false));
+            // report `more=false`): every worker acked AND every buffer's
+            // atomic probe (checking cancellation under `pending` before
+            // scanning entries) reports `Empty`. Checking cancellation inside
+            // `probe_pending_export_for` plus a post-loop re-check closes the
+            // fail-open TOCTOU where a concurrent `cancel_window` purges
+            // undrained entries right before the terminal probe (#19224).
+            if done {
+                let mut any_pending = false;
+                let mut any_cancelled = false;
+                for b in &self.export_buffers {
+                    match b.probe_pending_export_for(self.sequence) {
+                        crate::afxdp::binding_state::PendingExportProbe::Cancelled => {
+                            any_cancelled = true;
+                            break;
+                        }
+                        crate::afxdp::binding_state::PendingExportProbe::HasEntries => {
+                            any_pending = true;
+                        }
+                        crate::afxdp::binding_state::PendingExportProbe::Empty => {}
+                    }
+                }
+                if any_cancelled || self.export_cancelled_in_window() {
+                    self.cancel_window_if_ours();
+                    return Err(format!(
+                        "owner-RG export cancelled for seq={}",
+                        self.sequence
+                    ));
+                }
+                if !any_pending {
+                    self.clear_window_if_ours();
+                    return Ok((out, false));
+                }
             }
             if out.len() >= target {
                 self.refresh_window();
                 return Ok((out, true));
             }
             if std::time::Instant::now() >= deadline {
-                self.clear_window_if_ours();
+                self.cancel_window_if_ours();
                 return Err(format!(
                     "timed out waiting for session export ack seq={}",
                     self.sequence
@@ -741,6 +797,14 @@ impl OwnerRgExportWait {
             .zip(self.dropped_at_begin.iter())
             .any(|(buffer, baseline)| buffer.export_dropped() > *baseline)
     }
+
+    /// #19224: true when any worker buffer in this window has been cancelled
+    /// (concurrent explicit abandon or worker-side idle expiry).
+    fn export_cancelled_in_window(&self) -> bool {
+        self.export_buffers
+            .iter()
+            .any(|buffer| buffer.is_cancelled(self.sequence))
+    }
     pub(crate) fn token(&self) -> (u64, u64) {
         (self.incarnation, self.sequence)
     }
@@ -757,15 +821,30 @@ impl OwnerRgExportWait {
     /// window is being collected, so the idle-expiry can never fire under a
     /// healthy paged export no matter how many pages it spans.
     fn refresh_window(&self) {
-        self.sessions
-            .open_export_refresh_if(self.sequence, crate::afxdp::neighbor::monotonic_nanos());
+        let now_ns = crate::afxdp::neighbor::monotonic_nanos();
+        self.sessions.open_export_refresh_if(self.sequence, now_ns);
+        for buffer in &self.export_buffers {
+            buffer.note_window_activity(now_ns);
+        }
     }
 
-    /// Clear the open window iff it is still ours (terminal pages and error
-    /// paths). Single-waiter-per-window + kick-under-lock: the sequence
-    /// match means this can never clear a newer window.
+    /// Clear the open window iff it is still ours (terminal pages).
+    /// Single-waiter-per-window + kick-under-lock: the sequence match means
+    /// this can never clear a newer window.
     fn clear_window_if_ours(&self) {
         self.sessions.open_export_clear_if(self.sequence);
+    }
+
+    /// #19224: non-success termination (shed, tombstone drop, ack timeout, or
+    /// concurrent cancel). Clears `open_export` iff it is still ours AND
+    /// cancels `self.sequence` on every captured worker buffer so workers stop
+    /// exporting, free buffered entries, discard tombstones, and resume
+    /// `LossResync`.
+    fn cancel_window_if_ours(&self) {
+        self.sessions.open_export_clear_if(self.sequence);
+        for buffer in &self.export_buffers {
+            buffer.cancel_window(self.sequence);
+        }
     }
 }
 

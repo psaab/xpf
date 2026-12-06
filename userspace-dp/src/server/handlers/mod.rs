@@ -940,15 +940,27 @@ pub(crate) fn handle_stream(
     }
     let write_result = write_control_response(&stream, &response);
     if let Err(err) = write_result {
-        if !response.session_deltas.is_empty()
-            && (!drained_delta_slots.is_empty() || !drained_delta_workers.is_empty())
-        {
+        let arm_loss = !response.session_deltas.is_empty()
+            && (!drained_delta_slots.is_empty() || !drained_delta_workers.is_empty());
+        let cancel_paged_export = response.session_export_more && response.session_export_seq != 0;
+        if arm_loss || cancel_paged_export {
             let guard = lock_server_state_recover(&state);
             if !guard.quarantined_after_panic {
-                guard.afxdp.arm_delta_loss_for_slots(&drained_delta_slots);
-                guard
-                    .afxdp
-                    .arm_delta_loss_for_workers(&drained_delta_workers);
+                if arm_loss {
+                    guard.afxdp.arm_delta_loss_for_slots(&drained_delta_slots);
+                    guard
+                        .afxdp
+                        .arm_delta_loss_for_workers(&drained_delta_workers);
+                }
+                if cancel_paged_export {
+                    // #19224: the client never received this non-terminal page,
+                    // so the open export window is dead. Cancel it now so
+                    // workers free buffered deltas/tombstones and do not
+                    // suppress the #16584 LossResync armed just above.
+                    guard
+                        .afxdp
+                        .abandon_owner_rg_export_by_sequence(response.session_export_seq);
+                }
             }
         }
         return Err(err);

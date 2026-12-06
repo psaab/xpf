@@ -28,7 +28,7 @@ use super::*;
 /// exports refresh every call) and the next kick clears + proceeds instead
 /// of BUSY-looping. Generous vs the 15 s per-call bound; M3 replaces with
 /// explicit expiry errors + measured sizing.
-const EXPORT_WINDOW_IDLE_EXPIRY_NS: u64 = 60_000_000_000;
+pub(in crate::afxdp) const EXPORT_WINDOW_IDLE_EXPIRY_NS: u64 = 60_000_000_000;
 
 /// #9856: the currently-open owner-RG export window. Private to this module:
 /// all access goes through the `open_export_*` methods so the BUSY / adopt /
@@ -49,6 +49,45 @@ pub(in crate::afxdp) struct OpenExportWindow {
     acks: Vec<Arc<AtomicU64>>,
     dropped_at_begin: Vec<u64>,
     shed: u32,
+}
+
+impl OpenExportWindow {
+    /// #19224: true when any worker buffer in this window has been cancelled
+    /// (explicit abandon or worker-side idle self-expiry). Treated identically
+    /// to coordinator idle expiry in `open_export_busy` / `open_export_adopt`
+    /// so a worker-expired window cannot keep returning BUSY for up to 60 s.
+    fn any_buffer_cancelled(&self) -> bool {
+        self.buffers.iter().any(|b| b.is_cancelled(self.sequence))
+    }
+
+    /// #19224: cancel this window's token on every worker buffer captured when
+    /// it opened. Called AFTER dropping `SessionManager::open_export` so no
+    /// lock nesting occurs between `open_export` and per-worker `pending`.
+    fn cancel_buffers(&self) {
+        for buffer in &self.buffers {
+            buffer.cancel_window(self.sequence);
+        }
+    }
+}
+
+/// #19224: result of [`SessionManager::open_export_adopt`]. Validating the
+/// expected `(incarnation, sequence)` token BEFORE refreshing `since_ns` keeps
+/// a mismatched continuation probe from extending an open window's idle timer.
+pub(in crate::afxdp) enum OpenExportAdoptResult {
+    Adopted {
+        sequence: u64,
+        incarnation: u64,
+        buffers: Vec<Arc<crate::afxdp::binding_state::ExportBufferState>>,
+        worker_ids: Vec<u32>,
+        acks: Vec<Arc<AtomicU64>>,
+        dropped_at_begin: Vec<u64>,
+        shed: u32,
+    },
+    NoOpenWindow,
+    TokenMismatch {
+        current_incarnation: u64,
+        current_sequence: u64,
+    },
 }
 
 pub(in crate::afxdp) struct SessionManager {
@@ -304,13 +343,23 @@ impl SessionManager {
     /// `begin` overwrites). MUST be called under the `ServerState` lock,
     /// in the same critical section as the `begin` that follows it.
     pub(in crate::afxdp) fn open_export_busy(&self, now_ns: u64) -> Option<u64> {
-        let open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
-        match open.as_ref() {
-            Some(w) if now_ns.saturating_sub(w.since_ns) < EXPORT_WINDOW_IDLE_EXPIRY_NS => {
-                Some(w.sequence)
+        let expired = {
+            let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
+            match open.as_ref() {
+                Some(w)
+                    if now_ns.saturating_sub(w.since_ns) < EXPORT_WINDOW_IDLE_EXPIRY_NS
+                        && !w.any_buffer_cancelled() =>
+                {
+                    return Some(w.sequence);
+                }
+                Some(_) => open.take(),
+                None => None,
             }
-            _ => None,
+        };
+        if let Some(w) = expired {
+            w.cancel_buffers();
         }
+        None
     }
 
     /// #9856: record a fresh window after a `None` from `open_export_busy`.
@@ -324,6 +373,9 @@ impl SessionManager {
         shed: u32,
         client_window: u64,
     ) {
+        for buffer in buffers {
+            buffer.note_window_activity(now_ns);
+        }
         let dropped_at_begin = buffers.iter().map(|b| b.export_dropped()).collect();
         *self.open_export.lock().unwrap_or_else(|e| e.into_inner()) = Some(OpenExportWindow {
             sequence,
@@ -343,34 +395,62 @@ impl SessionManager {
         self.export_incarnation
     }
 
-    /// #9856: adopt the open window for a continuation: clones out the
-    /// sequence, incarnation, buffers, worker ids, acks, drop baselines
-    /// and shed count.
+    /// #9856 / #19224: adopt the open window for a continuation: validates
+    /// `(expected_incarnation, expected_sequence)` BEFORE updating `since_ns`
+    /// so a mismatched continuation cannot extend the idle timer. If the
+    /// window has crossed `EXPORT_WINDOW_IDLE_EXPIRY_NS` or any captured
+    /// worker buffer is already cancelled (e.g. worker self-expiry), clears
+    /// the window, cancels all remaining worker buffers, and returns
+    /// `NoOpenWindow`.
     pub(in crate::afxdp) fn open_export_adopt(
         &self,
         now_ns: u64,
-    ) -> Option<(
-        u64,
-        u64,
-        Vec<Arc<crate::afxdp::binding_state::ExportBufferState>>,
-        Vec<u32>,
-        Vec<Arc<AtomicU64>>,
-        Vec<u64>,
-        u32,
-    )> {
-        let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
-        open.as_mut().map(|w| {
-            w.since_ns = now_ns;
-            (
-                w.sequence,
-                w.incarnation,
-                w.buffers.clone(),
-                w.worker_ids.clone(),
-                w.acks.clone(),
-                w.dropped_at_begin.clone(),
-                w.shed,
-            )
-        })
+        expected_incarnation: u64,
+        expected_sequence: u64,
+    ) -> OpenExportAdoptResult {
+        let mut expired = None;
+        let result = {
+            let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
+            match open.as_mut() {
+                None => OpenExportAdoptResult::NoOpenWindow,
+                Some(w)
+                    if now_ns.saturating_sub(w.since_ns) >= EXPORT_WINDOW_IDLE_EXPIRY_NS
+                        || w.any_buffer_cancelled() =>
+                {
+                    expired = open.take();
+                    OpenExportAdoptResult::NoOpenWindow
+                }
+                Some(w)
+                    if w.incarnation != expected_incarnation || w.sequence != expected_sequence =>
+                {
+                    OpenExportAdoptResult::TokenMismatch {
+                        current_incarnation: w.incarnation,
+                        current_sequence: w.sequence,
+                    }
+                }
+                Some(w) => {
+                    w.since_ns = now_ns;
+                    OpenExportAdoptResult::Adopted {
+                        sequence: w.sequence,
+                        incarnation: w.incarnation,
+                        buffers: w.buffers.clone(),
+                        worker_ids: w.worker_ids.clone(),
+                        acks: w.acks.clone(),
+                        dropped_at_begin: w.dropped_at_begin.clone(),
+                        shed: w.shed,
+                    }
+                }
+            }
+        };
+        if let Some(w) = expired {
+            w.cancel_buffers();
+        }
+        if let OpenExportAdoptResult::Adopted { ref buffers, .. } = result {
+            for buffer in buffers {
+                buffer.note_window_activity(now_ns);
+            }
+        }
+        result
     }
 
     /// #9856: refresh activity iff `sequence` is still the open window
@@ -395,31 +475,46 @@ impl SessionManager {
         }
     }
 
-    /// #18752: the explicit form of the idle expiry. A client that abandoned
-    /// a window mid-way (the Go pager aborting between pages) closes it now
-    /// instead of leaving every fresh kick BUSY for EXPORT_WINDOW_IDLE_EXPIRY_NS.
+    /// #18752 / #19224: the explicit form of the idle expiry. A client that
+    /// abandoned a window mid-way (the Go pager aborting between pages) closes
+    /// it now AND cancels the window on every captured worker buffer instead of
+    /// leaving workers spinning on a full buffer and suppressing `LossResync`.
     /// Clears iff `sequence` is still the open window, so a late or duplicate
     /// abandon can never close a newer one; returns whether it cleared.
     pub(in crate::afxdp) fn open_export_abandon_if(&self, sequence: u64) -> bool {
-        let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(open.as_ref(), Some(w) if w.sequence == sequence) {
-            *open = None;
+        let abandoned = {
+            let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(open.as_ref(), Some(w) if w.sequence == sequence) {
+                open.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = abandoned {
+            w.cancel_buffers();
             return true;
         }
         false
     }
 
-    /// #18752: as `open_export_abandon_if`, keyed on the client's own window
-    /// id. A client that never saw page 1's response has no helper token,
-    /// but it chose this id before it sent the kick. Clears iff the open
-    /// window was opened with that nonzero id.
+    /// #18752 / #19224: as `open_export_abandon_if`, keyed on the client's own
+    /// window id. A client that never saw page 1's response has no helper
+    /// token, but it chose this id before it sent the kick. Clears iff the open
+    /// window was opened with that nonzero id and cancels its worker buffers.
     pub(in crate::afxdp) fn open_export_abandon_client_if(&self, client_window: u64) -> bool {
         if client_window == 0 {
             return false;
         }
-        let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(open.as_ref(), Some(w) if w.client_window == client_window) {
-            *open = None;
+        let abandoned = {
+            let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(open.as_ref(), Some(w) if w.client_window == client_window) {
+                open.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = abandoned {
+            w.cancel_buffers();
             return true;
         }
         false
@@ -433,6 +528,9 @@ impl SessionManager {
         let mut open = self.open_export.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = open.as_mut() {
             w.since_ns = since_ns;
+            for buffer in &w.buffers {
+                buffer.set_window_activity_for_test(since_ns);
+            }
         }
     }
 }

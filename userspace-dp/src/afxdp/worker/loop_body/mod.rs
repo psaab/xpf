@@ -77,6 +77,10 @@ mod export_slice_delta_drain_13653_tests;
 #[cfg(test)]
 #[path = "export_slice_retained_tombstone_19223_tests.rs"]
 mod export_slice_retained_tombstone_19223_tests;
+
+#[cfg(test)]
+#[path = "export_slice_cancel_19224_tests.rs"]
+mod export_slice_cancel_19224_tests;
 #[cfg(test)]
 #[path = "p2_deadline_9506_tests.rs"]
 mod p2_deadline_9506_tests;

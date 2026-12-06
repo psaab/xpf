@@ -1188,4 +1188,9 @@ pub(in crate::afxdp) struct WorkerExportState {
     /// M3: the opaque continuation token). Pinned at adopt; purge + push +
     /// collect all key on it.
     pub(in crate::afxdp) token: u64,
+    /// #19224: monotonic timestamp (ns) when this worker adopted the window.
+    /// Paired with `ExportBufferState::last_activity_ns()` so an un-abandoned
+    /// window whose client vanished self-expires after
+    /// `EXPORT_WINDOW_IDLE_EXPIRY_NS` even when no later kick arrives.
+    pub(in crate::afxdp) adopted_at_ns: u64,
 }

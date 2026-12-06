@@ -79,7 +79,9 @@ pub(in crate::afxdp) use neighbor_manager::{
     WARM_GC_INTERVAL_NS, WARM_GC_MAX_AGE_NS, WARM_PER_KEY_RATE_LIMIT_NS, WARM_QUEUE_DEPTH,
     WARM_SWEEP_RATE_LIMIT_NS,
 };
-pub(in crate::afxdp) use session_manager::SessionManager;
+pub(in crate::afxdp) use session_manager::{
+    EXPORT_WINDOW_IDLE_EXPIRY_NS, OpenExportAdoptResult, SessionManager,
+};
 pub(in crate::afxdp) use supervisor::spawn_supervised_aux;
 #[cfg(test)]
 pub(in crate::afxdp) use wg_control::tun_origin::{

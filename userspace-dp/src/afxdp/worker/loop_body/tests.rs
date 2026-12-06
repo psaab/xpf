@@ -5620,6 +5620,7 @@ mod expiry_resync_lossless_wait_18780_tests {
             owner_rgs: vec![1],
             sequences: vec![1],
             token: 1,
+            adopted_at_ns: monotonic_nanos(),
         });
         let mut next_id = 10_000u32;
         let mut now = t0 + 10 * SEC;
