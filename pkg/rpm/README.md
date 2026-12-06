@@ -194,6 +194,16 @@ out-of-range value to a warning.
   `TestRunSingleTestGenuineFailureStillCounts5852` /
   `TestRunSingleTestProbeDeadlineWithLiveCtxCounts5852` (no
   over-neutralization). Sibling of the setup-error hold above.
+- **ICMP reply wait honors probe context cancellation immediately** (#19515):
+  `probeICMP` checks `ctx.Err()` before opening a socket, hoists the socket's
+  `SetWriteDeadline`/`SetReadDeadline` once ahead of the reply loop, and
+  registers a `context.AfterFunc` hook that moves both deadlines into the past
+  (`time.Unix(1, 0)`) on `ctx.Done()` — synchronized via `stopCancel()` /
+  `cancelDone` before `defer conn.Close()`. An unresponsive ICMP target no
+  longer stalls `Manager.StopAll()` (and callers holding `rpmMu`/`applySem`
+  during commits, HA RG gating reconciles, or bounded shutdown) for up to 3 s,
+  while preserving `#5852` neutral cancellation and zero goroutine/closure
+  leaks. Regression-locked in `icmp_cancel_19515_test.go`.
 - The raw-socket seam is injectable (`icmpListenFunc` in `icmp.go`) so
   prober logic is unit-testable without privileges.
 - **The http-get probe's transport is one-shot** (#4912): `probeHTTP`

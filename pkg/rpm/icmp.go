@@ -118,9 +118,27 @@ func realICMPListen(network, laddr string, opts probeSockOpts) (net.PacketConn, 
 // (conservative for detection).
 var ErrProbeSetup = errors.New("probe setup failed")
 
+// icmpCtxErr translates a done probe context into the error probeICMP returns.
+// Cancellation returns context.Canceled verbatim so runSingleTest's #5852
+// neutral-cancellation check recognizes it; a context deadline preserves the
+// "timed out" shape expected for a probe timeout while wrapping the ctx error.
+func icmpCtxErr(ctx context.Context, target string) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fmt.Errorf("icmp echo to %s timed out: %w", target, err)
+}
+
 // probeICMP sends one ICMP (or ICMPv6) echo request to the test target
 // and waits for the matching reply. Returns the measured RTT.
 func (m *Manager) probeICMP(ctx context.Context, test *config.RPMTest, opts probeSockOpts) (time.Duration, error) {
+	if err := icmpCtxErr(ctx, test.Target); err != nil {
+		return 0, err
+	}
 	resolve := m.resolveTarget
 	if resolve == nil {
 		resolve = resolveProbeTarget
@@ -179,6 +197,9 @@ func (m *Manager) probeICMP(ctx context.Context, test *config.RPMTest, opts prob
 	if _, err := validateProbeSourceAddress(test.SourceAddress); err != nil {
 		return 0, err
 	}
+	if err := icmpCtxErr(ctx, dst.String()); err != nil {
+		return 0, err
+	}
 	listen := m.icmpListen
 	if listen == nil {
 		listen = realICMPListen
@@ -210,27 +231,57 @@ func (m *Manager) probeICMP(ctx context.Context, test *config.RPMTest, opts prob
 	}
 
 	start := time.Now()
-	// Carry the zone so a link-local destination is scoped to the right
-	// egress link (#2494). For global addresses zone is "" and this is
-	// the same &net.IPAddr{IP: dst} as before.
-	if _, err := conn.WriteTo(wire, &net.IPAddr{IP: dst, Zone: zone}); err != nil {
-		return 0, fmt.Errorf("icmp send: %w", err)
-	}
-
 	deadline := start.Add(icmpProbeTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
+
+	// #19515: set socket deadlines ONCE before registering the context
+	// cancellation hook. Calling SetReadDeadline inside the reply loop
+	// would race with AfterFunc and could overwrite an expired cancel
+	// deadline back to +3s. Waiting on cancelDone when stopCancel returns
+	// false guarantees the hook finishes touching conn before defer
+	// conn.Close() runs (LIFO), avoiding leaks on normal return and races
+	// with Close.
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return 0, fmt.Errorf("icmp deadline: %w", err)
+	}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return 0, fmt.Errorf("icmp deadline: %w", err)
+	}
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		expired := time.Unix(1, 0)
+		_ = conn.SetWriteDeadline(expired)
+		_ = conn.SetReadDeadline(expired)
+	})
+	defer func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+	}()
+
+	// Carry the zone so a link-local destination is scoped to the right
+	// egress link (#2494). For global addresses zone is "" and this is
+	// the same &net.IPAddr{IP: dst} as before.
+	if _, err := conn.WriteTo(wire, &net.IPAddr{IP: dst, Zone: zone}); err != nil {
+		if cerr := icmpCtxErr(ctx, dst.String()); cerr != nil {
+			return 0, cerr
+		}
+		return 0, fmt.Errorf("icmp send: %w", err)
+	}
+
 	buf := make([]byte, 1500)
 	for {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		if err := conn.SetReadDeadline(deadline); err != nil {
-			return 0, fmt.Errorf("icmp deadline: %w", err)
+		if err := icmpCtxErr(ctx, dst.String()); err != nil {
+			return 0, err
 		}
 		n, peer, err := conn.ReadFrom(buf)
 		if err != nil {
+			if cerr := icmpCtxErr(ctx, dst.String()); cerr != nil {
+				return 0, cerr
+			}
 			return 0, fmt.Errorf("icmp echo to %s timed out: %w", dst, err)
 		}
 		// Raw ICMP sockets receive every ICMP message on the host:
