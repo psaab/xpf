@@ -1551,9 +1551,72 @@ Prometheus collector. The rolling throughput metrics
 derived from worker-owned flow-cache byte counters surfaced through the
 bounded flow-worker status snapshot. The daemon keeps the 30-second
 window in collector state and advances the wall-clock window on every
-healthy scrape, even when no flow byte counter moved. Truncated
-flow-worker snapshots reset the runtime window and suppress metric
-emission rather than reporting a false-healthy queue from stale samples.
+healthy scrape, even when no flow byte counter moved.
+
+**Sparse/stalled-flow baseline retention (#19558).** Each dataplane
+binding publishes into `flow_worker_map` only entries touched within
+`ACTIVE_WINDOW_EPOCHS` (~650 ms, shorter under load), while retaining
+the underlying flow-cache entry and its monotonic cumulative
+`observed_bytes` counter across quiet intervals. A sparse or CoS-stalled
+flow (for example, a TCP stream in RTO backoff >= 0.8 s) therefore drops
+out of `flow_worker_map` between packets. To keep these flows visible to
+`xpf_fairness_observed_cov`, `xpf_fairness_starved_flows`, and the
+equal-flow estimator, `FairnessThroughputWindow` retains each flow's
+last-observed byte baseline (`w.prev`, keyed by flow-cache counter
+identity `(egress_ifindex, tuple, worker, slot)` per #13091, storing
+`queue_id`, `bytes`, and `lastSeen`) across transient snapshot absences
+rather than deleting it on the first missing scrape:
+
+- **Reappearance within the rolling window** (`lastSeen > now - window`):
+  when the flow stays on the same `queue_id`, the cumulative byte delta
+  since `lastSeen` (or the full reset counter value if
+  `observed_bytes < previous`, e.g. after flow-cache eviction and
+  re-insertion) is attributed to the reappearance scrape sample.
+- **BA reclassification baseline supersession (#13077)**: because a
+  single flow-cache entry holds one cumulative `observed_bytes` counter
+  across BA DSCP/PCP queue migrations, `w.prev` is keyed without
+  `queue_id`. Moving a flow from `q0` to `q4` immediately overwrites the
+  `q0` baseline and re-baselines cleanly on `q4`, preventing stale
+  cross-queue byte attribution or false starvation if the flow later
+  returns to `q0`.
+- **Elapsed-window retention**: queues with retained `w.prev` baselines
+  stay alive and continue advancing their rolling wall-clock
+  `windowSeconds` across absent scrapes so a sparse sole flow's
+  cumulative delta is divided by the true elapsed interval rather than a
+  single scrape duration (avoiding false saturation and BPS inflation).
+- **Expiration at the window boundary** (`lastSeen <= now - window`):
+  unseen baselines expire on the same cutoff as rolling samples, so a
+  flow returning after a full-window absence starts from a clean
+  baseline with no stale delta, and vanished queues retire once both
+  their baselines and rolling samples expire. A flow present on the
+  immediately preceding scrape remains valid across scrape intervals
+  longer than `window`.
+- **Bounded memory under churn**: in addition to window-TTL expiry,
+  `FairnessThroughputWindow` caps retained baselines at 16,384 entries
+  (`defaultFairnessThroughputMaxBaselines`), bucketing unseen entries by
+  `lastSeen` timestamp to drop whole oldest timestamp buckets first (and
+  sorting only the single boundary bucket deterministically) while never
+  evicting flows present in the current snapshot.
+- **Caveats**:
+  - A flow that emits only a single packet and never reappears produces
+    only a baseline (zero delta).
+  - A flow whose inter-packet spacing exceeds the full 30-second window
+    expires before its next reappearance and is re-baselined rather than
+    diffed.
+  - **Bursty reappearance (`~2×window` horizon)**: a cumulative delta
+    accumulated across an absence up to `< 30 s` is stamped at the
+    reappearance scrape time and then remains in the rolling window for
+    another 30 s, so bytes from a burst just before an absence can
+    influence rolling summaries for up to ~60 s.
+  - **5-tuple reuse within 30 s**: if a closed connection's exact
+    5-tuple is reused on the same `(egress_ifindex, worker, slot)` and
+    `queue_id` within 30 s, a lower new counter triggers the reset
+    branch (attributing the new flow's initial bytes), while a higher
+    new counter diffs against the prior connection's baseline.
+
+Truncated flow-worker snapshots reset the runtime window (including all
+retained baselines) and suppress metric emission rather than reporting a
+false-healthy queue from stale samples.
 Truncated CoS active-flow snapshots suppress only the equal-flow
 estimator because the estimator needs both per-worker byte rates and
 per-worker active-flow counts. The estimator remains advisory

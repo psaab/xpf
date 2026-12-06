@@ -6,7 +6,16 @@ import (
 	"time"
 )
 
-const defaultFairnessThroughputWindow = 30 * time.Second
+const (
+	defaultFairnessThroughputWindow = 30 * time.Second
+	// defaultFairnessThroughputMaxBaselines bounds w.prev under rapid
+	// short-lived flow churn inside a single rolling window (#19558). Normal
+	// untruncated snapshots hold at most 256 flows/binding, so 16384 retains
+	// multiple bindings' worth of sparse/stalled baselines across scrapes
+	// without allowing unbounded collector memory growth under port-scan or
+	// high-frequency scrape churn.
+	defaultFairnessThroughputMaxBaselines = 16384
+)
 
 type FairnessThroughputSummary struct {
 	Ifindex           int
@@ -49,11 +58,35 @@ type FairnessEqualFlowWorkerEstimate struct {
 	SuppressedBPS   float64
 }
 
+// FairnessThroughputWindow tracks rolling per-queue per-flow throughput deltas
+// from periodic FlowWorkerMap snapshots. FairnessThroughputWindow is not
+// concurrency-safe; callers must serialize calls to Update (satisfied in
+// production by xpfCollector.mu).
 type FairnessThroughputWindow struct {
-	window     time.Duration
-	lastUpdate time.Time
-	prev       map[fairnessFlowThroughputKey]uint64
-	queues     map[fairnessQueueKey]*fairnessQueueThroughputWindow
+	window       time.Duration
+	maxBaselines int
+	lastUpdate   time.Time
+	prev         map[fairnessFlowCounterKey]fairnessFlowThroughputBaseline
+	queues       map[fairnessQueueKey]*fairnessQueueThroughputWindow
+}
+
+// fairnessFlowCounterKey identifies one FlowCacheEntry's monotonic
+// ObservedBytes counter independent of its current CoS queueID (#13077,
+// #13091, #19558). Because BA DSCP/PCP reclassification mutates queueID on
+// the same FlowCacheEntry without resetting ObservedBytes, w.prev is keyed
+// without queueID and records the last seen queueID in the baseline value so
+// queue migration immediately supersedes the prior queue's baseline.
+type fairnessFlowCounterKey struct {
+	ifindex int
+	tuple   FlowTupleStatus
+	worker  uint32
+	slot    uint32
+}
+
+type fairnessFlowThroughputBaseline struct {
+	queueID  uint8
+	bytes    uint64
+	lastSeen time.Time
 }
 
 type fairnessQueueKey struct {
@@ -100,9 +133,10 @@ func NewFairnessThroughputWindow(window time.Duration) *FairnessThroughputWindow
 		window = defaultFairnessThroughputWindow
 	}
 	return &FairnessThroughputWindow{
-		window: window,
-		prev:   make(map[fairnessFlowThroughputKey]uint64),
-		queues: make(map[fairnessQueueKey]*fairnessQueueThroughputWindow),
+		window:       window,
+		maxBaselines: defaultFairnessThroughputMaxBaselines,
+		prev:         make(map[fairnessFlowCounterKey]fairnessFlowThroughputBaseline),
+		queues:       make(map[fairnessQueueKey]*fairnessQueueThroughputWindow),
 	}
 }
 
@@ -116,16 +150,20 @@ func (w *FairnessThroughputWindow) Update(now time.Time, status ProcessStatus) [
 	if w.window <= 0 {
 		w.window = defaultFairnessThroughputWindow
 	}
+	if w.maxBaselines <= 0 {
+		w.maxBaselines = defaultFairnessThroughputMaxBaselines
+	}
 	if w.prev == nil {
-		w.prev = make(map[fairnessFlowThroughputKey]uint64)
+		w.prev = make(map[fairnessFlowCounterKey]fairnessFlowThroughputBaseline)
 	}
 	if w.queues == nil {
 		w.queues = make(map[fairnessQueueKey]*fairnessQueueThroughputWindow)
 	}
 
+	prevLastUpdate := w.lastUpdate
 	duration := time.Duration(0)
-	if !w.lastUpdate.IsZero() && now.After(w.lastUpdate) {
-		duration = now.Sub(w.lastUpdate)
+	if !prevLastUpdate.IsZero() && now.After(prevLastUpdate) {
+		duration = now.Sub(prevLastUpdate)
 	}
 	w.lastUpdate = now
 
@@ -134,16 +172,18 @@ func (w *FairnessThroughputWindow) Update(now time.Time, status ProcessStatus) [
 		return nil
 	}
 
+	cutoff := now.Add(-w.window)
 	queueRates := fairnessQueueTransmitRates(status)
 	workerSlots := uint32(boundedFairnessRSSWorkerSlots(status.Workers, maxFairnessRSSWorkerSlots))
 	var activeWorkerFlows map[fairnessQueueKey]map[uint32]uint32
 	if !status.CoSActiveFlowCountsTruncated {
 		activeWorkerFlows = fairnessQueueActiveWorkerFlows(status, workerSlots)
 	}
-	seen := make(map[fairnessFlowThroughputKey]uint64)
+	seen := make(map[fairnessFlowCounterKey]struct{}, len(status.FlowWorkerMap))
 	// currentQueues holds the (ifindex, queueID) identities observed in
 	// THIS status. A queue state is only ever created from a FlowWorkerMap
-	// row, so this set is the authoritative "still present" signal used to
+	// row (or retained while its flows hold w.prev baselines), so this set
+	// plus baselineQueues is the authoritative "still live" signal used to
 	// decide retirement of vanished identities below.
 	currentQueues := make(map[fairnessQueueKey]struct{})
 	sampleQueues := make(map[fairnessQueueKey]struct{}, len(w.queues))
@@ -156,51 +196,75 @@ func (w *FairnessThroughputWindow) Update(now time.Time, status ProcessStatus) [
 		if row.CoSQueueID == nil || row.EgressIfindex == 0 {
 			continue
 		}
+		tuple := row.ForwardWireKey
+		if tuple == (FlowTupleStatus{}) {
+			tuple = row.SessionKey
+		}
+		queueKey := fairnessQueueKey{ifindex: row.EgressIfindex, queueID: *row.CoSQueueID}
+		counterKey := fairnessFlowCounterKey{
+			ifindex: row.EgressIfindex,
+			tuple:   tuple,
+			worker:  row.WorkerID,
+			slot:    row.Slot,
+		}
 		key := fairnessFlowThroughputKey{
-			queue:  fairnessQueueKey{ifindex: row.EgressIfindex, queueID: *row.CoSQueueID},
-			tuple:  row.ForwardWireKey,
+			queue:  queueKey,
+			tuple:  tuple,
 			worker: row.WorkerID,
 			slot:   row.Slot,
 		}
-		if key.tuple == (FlowTupleStatus{}) {
-			key.tuple = row.SessionKey
+		sampleQueues[queueKey] = struct{}{}
+		currentQueues[queueKey] = struct{}{}
+		seen[counterKey] = struct{}{}
+		previous, ok := w.prev[counterKey]
+		w.prev[counterKey] = fairnessFlowThroughputBaseline{
+			queueID:  queueKey.queueID,
+			bytes:    row.ObservedBytes,
+			lastSeen: now,
 		}
-		sampleQueues[key.queue] = struct{}{}
-		currentQueues[key.queue] = struct{}{}
-		seen[key] = row.ObservedBytes
-		previous, ok := w.prev[key]
-		w.prev[key] = row.ObservedBytes
-		if duration <= 0 || !ok {
+		// #19558: retain baselines across transient snapshot absences within
+		// w.window so sparse or CoS-stalled flows (inter-packet gaps longer
+		// than the dataplane's ~650 ms active-flow debug window) yield their
+		// cumulative ObservedBytes delta on reappearance instead of being
+		// endlessly re-baselined. A baseline from the immediately preceding
+		// scrape also stays valid across scrape intervals longer than w.window;
+		// an absent baseline aged >= w.window expires and re-baselines cleanly.
+		// Requiring previous.queueID == queueKey.queueID ensures a BA-reclassified
+		// flow (#13077) re-baselines on its new queue instead of attributing
+		// prior-queue bytes across queues.
+		validBaseline := ok &&
+			previous.queueID == queueKey.queueID &&
+			(previous.lastSeen.Equal(prevLastUpdate) || previous.lastSeen.After(cutoff))
+		if duration <= 0 || !validBaseline {
 			continue
 		}
 		delta := uint64(0)
-		if row.ObservedBytes >= previous {
-			delta = row.ObservedBytes - previous
+		if row.ObservedBytes >= previous.bytes {
+			delta = row.ObservedBytes - previous.bytes
 		} else {
 			delta = row.ObservedBytes
 		}
 		if delta == 0 {
 			continue
 		}
-		deltas := sampleDeltas[key.queue]
+		deltas := sampleDeltas[queueKey]
 		if deltas == nil {
 			deltas = make(map[fairnessFlowThroughputKey]uint64)
-			sampleDeltas[key.queue] = deltas
+			sampleDeltas[queueKey] = deltas
 		}
 		deltas[key] += delta
 		if row.WorkerID < workerSlots {
-			workerDeltas := sampleWorkerDeltas[key.queue]
+			workerDeltas := sampleWorkerDeltas[queueKey]
 			if workerDeltas == nil {
 				workerDeltas = make(map[uint32]uint64)
-				sampleWorkerDeltas[key.queue] = workerDeltas
+				sampleWorkerDeltas[queueKey] = workerDeltas
 			}
 			workerDeltas[row.WorkerID] += delta
 		}
 	}
-	for key := range w.prev {
-		if _, ok := seen[key]; !ok {
-			delete(w.prev, key)
-		}
+	baselineQueues := w.pruneBaselines(seen, cutoff)
+	for queue := range baselineQueues {
+		sampleQueues[queue] = struct{}{}
 	}
 
 	if duration > 0 {
@@ -215,23 +279,20 @@ func (w *FairnessThroughputWindow) Update(now time.Time, status ProcessStatus) [
 		}
 	}
 	// Prune expired samples, then retire queue identities that have
-	// vanished from the current status AND hold no live telemetry. Without
-	// this, a (ifindex, queueID) that disappears (interface removal /
-	// ifindex churn) lingers for the process lifetime: the seed-all-keys
-	// loop above keeps appending empty idle-advancement samples to it every
-	// update, so its state never drains on its own, and every scrape below
-	// re-seeds and re-sorts the full historical key slice under the
-	// collector mutex. Retiring drained-and-absent keys bounds both the
-	// memory and the per-scrape cost to currently-observed identities plus
-	// one window of recently-active ones. Retirement cannot change scrape
-	// output: a drained queue (empty bytesByFlow) is skipped by the summary
-	// loop below regardless. A retired key that reappears re-registers
-	// cleanly via queueState with a fresh baseline (its w.prev flow entries
-	// were cleared the same update it vanished, so the first post-reappearance
-	// delta is measured exactly like any first observation).
+	// vanished from the current status, hold no retained w.prev baselines,
+	// AND hold no live telemetry. Keeping w.queues[q] alive while any flow
+	// on q holds a retained w.prev baseline (#19558) preserves the elapsed
+	// wall-clock windowSeconds across transient absences so a reappearing
+	// sparse flow's cumulative delta is divided by the true elapsed window
+	// rather than a single scrape interval (avoiding false saturation and
+	// BPS inflation). Once absent for >= w.window, both w.prev baselines
+	// and rolling samples expire on the same cutoff, retiring the queue
+	// identity and bounding memory identically to #5100.
 	for key, state := range w.queues {
-		state.prune(now.Add(-w.window))
-		if _, current := currentQueues[key]; !current && state.isDrained() {
+		state.prune(cutoff)
+		_, current := currentQueues[key]
+		_, hasBaseline := baselineQueues[key]
+		if !current && !hasBaseline && state.isDrained() {
 			delete(w.queues, key)
 		}
 	}
@@ -257,6 +318,116 @@ func (w *FairnessThroughputWindow) Update(now time.Time, status ProcessStatus) [
 		out = append(out, summary)
 	}
 	return out
+}
+
+func (w *FairnessThroughputWindow) pruneBaselines(
+	seen map[fairnessFlowCounterKey]struct{},
+	cutoff time.Time,
+) map[fairnessQueueKey]struct{} {
+	for key, baseline := range w.prev {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		if !baseline.lastSeen.After(cutoff) {
+			delete(w.prev, key)
+		}
+	}
+	if len(w.prev) > w.maxBaselines {
+		w.evictOldestUnseenBaselines(seen, len(w.prev)-w.maxBaselines)
+	}
+	baselineQueues := make(map[fairnessQueueKey]struct{}, len(w.queues))
+	for key, baseline := range w.prev {
+		baselineQueues[fairnessQueueKey{ifindex: key.ifindex, queueID: baseline.queueID}] = struct{}{}
+	}
+	return baselineQueues
+}
+
+// evictOldestUnseenBaselines trims excess unseen baselines by bucketing on
+// lastSeen timestamp, dropping whole oldest timestamp buckets first and
+// sorting only the single boundary timestamp bucket for deterministic
+// oldest-then-key eviction without sorting all retained baselines on each
+// scrape.
+func (w *FairnessThroughputWindow) evictOldestUnseenBaselines(
+	seen map[fairnessFlowCounterKey]struct{},
+	excess int,
+) {
+	if excess <= 0 {
+		return
+	}
+	buckets := make(map[time.Time][]fairnessFlowCounterKey)
+	unseenCount := 0
+	for key, baseline := range w.prev {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		ts := baseline.lastSeen.UTC().Round(0)
+		buckets[ts] = append(buckets[ts], key)
+		unseenCount++
+	}
+	if unseenCount <= excess {
+		for _, keys := range buckets {
+			for _, key := range keys {
+				delete(w.prev, key)
+			}
+		}
+		return
+	}
+	timestamps := make([]time.Time, 0, len(buckets))
+	for ts := range buckets {
+		timestamps = append(timestamps, ts)
+	}
+	sort.Slice(timestamps, func(i, j int) bool {
+		return timestamps[i].Before(timestamps[j])
+	})
+	remaining := excess
+	for _, ts := range timestamps {
+		keys := buckets[ts]
+		if len(keys) <= remaining {
+			for _, key := range keys {
+				delete(w.prev, key)
+			}
+			remaining -= len(keys)
+			if remaining == 0 {
+				return
+			}
+			continue
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			return fairnessFlowCounterKeyLess(keys[i], keys[j])
+		})
+		for _, key := range keys[:remaining] {
+			delete(w.prev, key)
+		}
+		return
+	}
+}
+
+func fairnessFlowCounterKeyLess(a, b fairnessFlowCounterKey) bool {
+	if a.ifindex != b.ifindex {
+		return a.ifindex < b.ifindex
+	}
+	if a.worker != b.worker {
+		return a.worker < b.worker
+	}
+	if a.slot != b.slot {
+		return a.slot < b.slot
+	}
+	if a.tuple.AddrFamily != b.tuple.AddrFamily {
+		return a.tuple.AddrFamily < b.tuple.AddrFamily
+	}
+	if a.tuple.Protocol != b.tuple.Protocol {
+		return a.tuple.Protocol < b.tuple.Protocol
+	}
+	if a.tuple.SrcIP != b.tuple.SrcIP {
+		return a.tuple.SrcIP < b.tuple.SrcIP
+	}
+	if a.tuple.DstIP != b.tuple.DstIP {
+		return a.tuple.DstIP < b.tuple.DstIP
+	}
+	if a.tuple.SrcPort != b.tuple.SrcPort {
+		return a.tuple.SrcPort < b.tuple.SrcPort
+	}
+	return a.tuple.DstPort < b.tuple.DstPort
 }
 
 func (w *FairnessThroughputWindow) resetWindowState() {
