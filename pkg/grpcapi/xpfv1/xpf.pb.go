@@ -532,6 +532,78 @@ func (ZoneQuarantineState) EnumDescriptor() ([]byte, []int) {
 	return file_xpf_proto_rawDescGZIP(), []int{7}
 }
 
+// InterfaceZoneQuarantineState reports whether an interface's security-zone
+// binding was quarantined from dataplane enforcement (#19565), leaving it
+// unbound (`InterfaceInfo.zone == ""`) and failing closed.
+//
+// UNKNOWN IS 0 ON PURPOSE (same skew argument as ZoneQuarantineState,
+// #10531): an old server omits the field and it decodes to UNKNOWN; clients
+// MUST NOT interpret UNKNOWN as clean/not-quarantined.
+type InterfaceZoneQuarantineState int32
+
+const (
+	// The server did not say. An old server omits the field entirely and it
+	// decodes here. Clients MUST fall back to their pre-#19565 rendering.
+	InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_UNKNOWN InterfaceZoneQuarantineState = 0
+	// The interface's zone binding is not quarantined (either cleanly bound
+	// to `zone` or legitimately unzoned with `zone == ""`).
+	InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_NOT_QUARANTINED InterfaceZoneQuarantineState = 1
+	// The interface is claimed by multiple security zones (duplicate
+	// membership, #3072/#16556). `zone` is empty (unbound in the dataplane,
+	// fails closed); `zone_quarantine_claimants` lists the sorted claiming
+	// zones and `zone_quarantine_reason` carries the operator-facing verdict.
+	InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_DUPLICATE_MEMBERSHIP InterfaceZoneQuarantineState = 2
+	// The interface's authored security zone is quarantined (StableZoneID
+	// collision loser, reserved context name, or DroppedEnforcementChild
+	// poison). `zone` is empty (unbound in the dataplane, fails closed);
+	// `zone_quarantine_claimants` lists the sorted quarantined zone name(s)
+	// and `zone_quarantine_reason` carries the operator-facing verdict.
+	InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_QUARANTINED_ZONE InterfaceZoneQuarantineState = 3
+)
+
+// Enum value maps for InterfaceZoneQuarantineState.
+var (
+	InterfaceZoneQuarantineState_name = map[int32]string{
+		0: "INTERFACE_ZONE_QUARANTINE_STATE_UNKNOWN",
+		1: "INTERFACE_ZONE_QUARANTINE_STATE_NOT_QUARANTINED",
+		2: "INTERFACE_ZONE_QUARANTINE_STATE_DUPLICATE_MEMBERSHIP",
+		3: "INTERFACE_ZONE_QUARANTINE_STATE_QUARANTINED_ZONE",
+	}
+	InterfaceZoneQuarantineState_value = map[string]int32{
+		"INTERFACE_ZONE_QUARANTINE_STATE_UNKNOWN":              0,
+		"INTERFACE_ZONE_QUARANTINE_STATE_NOT_QUARANTINED":      1,
+		"INTERFACE_ZONE_QUARANTINE_STATE_DUPLICATE_MEMBERSHIP": 2,
+		"INTERFACE_ZONE_QUARANTINE_STATE_QUARANTINED_ZONE":     3,
+	}
+)
+
+func (x InterfaceZoneQuarantineState) Enum() *InterfaceZoneQuarantineState {
+	p := new(InterfaceZoneQuarantineState)
+	*p = x
+	return p
+}
+
+func (x InterfaceZoneQuarantineState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (InterfaceZoneQuarantineState) Descriptor() protoreflect.EnumDescriptor {
+	return file_xpf_proto_enumTypes[8].Descriptor()
+}
+
+func (InterfaceZoneQuarantineState) Type() protoreflect.EnumType {
+	return &file_xpf_proto_enumTypes[8]
+}
+
+func (x InterfaceZoneQuarantineState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use InterfaceZoneQuarantineState.Descriptor instead.
+func (InterfaceZoneQuarantineState) EnumDescriptor() ([]byte, []int) {
+	return file_xpf_proto_rawDescGZIP(), []int{8}
+}
+
 // ZoneScreenDisposition (#16568) reports whether a zone's screen
 // reference actually enforces its named profile. UNKNOWN IS 0 ON
 // PURPOSE (same skew argument as ZoneQuarantineState): an old server
@@ -578,11 +650,11 @@ func (x ZoneScreenDisposition) String() string {
 }
 
 func (ZoneScreenDisposition) Descriptor() protoreflect.EnumDescriptor {
-	return file_xpf_proto_enumTypes[8].Descriptor()
+	return file_xpf_proto_enumTypes[9].Descriptor()
 }
 
 func (ZoneScreenDisposition) Type() protoreflect.EnumType {
-	return &file_xpf_proto_enumTypes[8]
+	return &file_xpf_proto_enumTypes[9]
 }
 
 func (x ZoneScreenDisposition) Number() protoreflect.EnumNumber {
@@ -591,7 +663,7 @@ func (x ZoneScreenDisposition) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ZoneScreenDisposition.Descriptor instead.
 func (ZoneScreenDisposition) EnumDescriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{8}
+	return file_xpf_proto_rawDescGZIP(), []int{9}
 }
 
 // RGNodeState mirrors cluster.NodeState. UNKNOWN = 0 is the skew-safe
@@ -639,11 +711,11 @@ func (x RGNodeState) String() string {
 }
 
 func (RGNodeState) Descriptor() protoreflect.EnumDescriptor {
-	return file_xpf_proto_enumTypes[9].Descriptor()
+	return file_xpf_proto_enumTypes[10].Descriptor()
 }
 
 func (RGNodeState) Type() protoreflect.EnumType {
-	return &file_xpf_proto_enumTypes[9]
+	return &file_xpf_proto_enumTypes[10]
 }
 
 func (x RGNodeState) Number() protoreflect.EnumNumber {
@@ -652,7 +724,7 @@ func (x RGNodeState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RGNodeState.Descriptor instead.
 func (RGNodeState) EnumDescriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{9}
+	return file_xpf_proto_rawDescGZIP(), []int{10}
 }
 
 type EnterConfigureRequest struct {
@@ -5876,9 +5948,26 @@ type InterfaceInfo struct {
 	// (false) when counters were read successfully. Uniform contract across
 	// REST /stats/interfaces, REST /interfaces, and the Prometheus
 	// xpf_interface_counter_read_errors_total counter (#3464).
-	Unavailable   bool `protobuf:"varint,8,opt,name=unavailable,proto3" json:"unavailable,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Unavailable bool `protobuf:"varint,8,opt,name=unavailable,proto3" json:"unavailable,omitempty"`
+	// zone_quarantine_state (#19565) reports whether this interface's
+	// security-zone binding was quarantined from dataplane enforcement
+	// (leaving it unbound and failing closed). NOT_QUARANTINED means the
+	// interface is either cleanly bound to `zone` or legitimately unzoned
+	// (`zone == ""`). UNKNOWN=0 means an old server omitted the field;
+	// clients MUST fall back to their pre-#19565 rendering and MUST never
+	// treat UNKNOWN as not-quarantined.
+	ZoneQuarantineState InterfaceZoneQuarantineState `protobuf:"varint,9,opt,name=zone_quarantine_state,json=zoneQuarantineState,proto3,enum=xpf.v1.InterfaceZoneQuarantineState" json:"zone_quarantine_state,omitempty"`
+	// zone_quarantine_claimants (#19565) lists the sorted security-zone names
+	// responsible for quarantine: the contesting zones for
+	// DUPLICATE_MEMBERSHIP, or the quarantined zone name(s) for
+	// QUARANTINED_ZONE. Empty for UNKNOWN and NOT_QUARANTINED.
+	ZoneQuarantineClaimants []string `protobuf:"bytes,10,rep,name=zone_quarantine_claimants,json=zoneQuarantineClaimants,proto3" json:"zone_quarantine_claimants,omitempty"`
+	// zone_quarantine_reason (#19565) carries the operator-facing verdict
+	// from pkg/config when zone_quarantine_state is DUPLICATE_MEMBERSHIP or
+	// QUARANTINED_ZONE. Empty for UNKNOWN and NOT_QUARANTINED.
+	ZoneQuarantineReason string `protobuf:"bytes,11,opt,name=zone_quarantine_reason,json=zoneQuarantineReason,proto3" json:"zone_quarantine_reason,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *InterfaceInfo) Reset() {
@@ -5965,6 +6054,27 @@ func (x *InterfaceInfo) GetUnavailable() bool {
 		return x.Unavailable
 	}
 	return false
+}
+
+func (x *InterfaceInfo) GetZoneQuarantineState() InterfaceZoneQuarantineState {
+	if x != nil {
+		return x.ZoneQuarantineState
+	}
+	return InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_UNKNOWN
+}
+
+func (x *InterfaceInfo) GetZoneQuarantineClaimants() []string {
+	if x != nil {
+		return x.ZoneQuarantineClaimants
+	}
+	return nil
+}
+
+func (x *InterfaceInfo) GetZoneQuarantineReason() string {
+	if x != nil {
+		return x.ZoneQuarantineReason
+	}
+	return ""
 }
 
 type ShowInterfacesDetailRequest struct {
@@ -11114,7 +11224,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\x15GetInterfacesResponse\x125\n" +
 	"\n" +
 	"interfaces\x18\x01 \x03(\v2\x15.xpf.v1.InterfaceInfoR\n" +
-	"interfaces\"\xe7\x01\n" +
+	"interfaces\"\xb3\x03\n" +
 	"\rInterfaceInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\aifindex\x18\x02 \x01(\x05R\aifindex\x12\x12\n" +
@@ -11125,7 +11235,11 @@ const file_xpf_proto_rawDesc = "" +
 	"\n" +
 	"tx_packets\x18\x06 \x01(\x04R\ttxPackets\x12\x19\n" +
 	"\btx_bytes\x18\a \x01(\x04R\atxBytes\x12 \n" +
-	"\vunavailable\x18\b \x01(\bR\vunavailable\"K\n" +
+	"\vunavailable\x18\b \x01(\bR\vunavailable\x12X\n" +
+	"\x15zone_quarantine_state\x18\t \x01(\x0e2$.xpf.v1.InterfaceZoneQuarantineStateR\x13zoneQuarantineState\x12:\n" +
+	"\x19zone_quarantine_claimants\x18\n" +
+	" \x03(\tR\x17zoneQuarantineClaimants\x124\n" +
+	"\x16zone_quarantine_reason\x18\v \x01(\tR\x14zoneQuarantineReason\"K\n" +
 	"\x1bShowInterfacesDetailRequest\x12\x16\n" +
 	"\x06filter\x18\x01 \x01(\tR\x06filter\x12\x14\n" +
 	"\x05terse\x18\x02 \x01(\bR\x05terse\"6\n" +
@@ -11530,7 +11644,12 @@ const file_xpf_proto_rawDesc = "" +
 	"\x13ZoneQuarantineState\x12!\n" +
 	"\x1dZONE_QUARANTINE_STATE_UNKNOWN\x10\x00\x12)\n" +
 	"%ZONE_QUARANTINE_STATE_NOT_QUARANTINED\x10\x01\x12%\n" +
-	"!ZONE_QUARANTINE_STATE_QUARANTINED\x10\x02*\xad\x01\n" +
+	"!ZONE_QUARANTINE_STATE_QUARANTINED\x10\x02*\xf0\x01\n" +
+	"\x1cInterfaceZoneQuarantineState\x12+\n" +
+	"'INTERFACE_ZONE_QUARANTINE_STATE_UNKNOWN\x10\x00\x123\n" +
+	"/INTERFACE_ZONE_QUARANTINE_STATE_NOT_QUARANTINED\x10\x01\x128\n" +
+	"4INTERFACE_ZONE_QUARANTINE_STATE_DUPLICATE_MEMBERSHIP\x10\x02\x124\n" +
+	"0INTERFACE_ZONE_QUARANTINE_STATE_QUARANTINED_ZONE\x10\x03*\xad\x01\n" +
 	"\x15ZoneScreenDisposition\x12#\n" +
 	"\x1fZONE_SCREEN_DISPOSITION_UNKNOWN\x10\x00\x12%\n" +
 	"!ZONE_SCREEN_DISPOSITION_ENFORCING\x10\x01\x12%\n" +
@@ -11614,7 +11733,7 @@ func file_xpf_proto_rawDescGZIP() []byte {
 	return file_xpf_proto_rawDescData
 }
 
-var file_xpf_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
+var file_xpf_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
 var file_xpf_proto_msgTypes = make([]protoimpl.MessageInfo, 136)
 var file_xpf_proto_goTypes = []any{
 	(ConfigFormat)(0),                         // 0: xpf.v1.ConfigFormat
@@ -11625,305 +11744,307 @@ var file_xpf_proto_goTypes = []any{
 	(NATDeterministicDirection)(0),            // 5: xpf.v1.NATDeterministicDirection
 	(PeerFetchStatus)(0),                      // 6: xpf.v1.PeerFetchStatus
 	(ZoneQuarantineState)(0),                  // 7: xpf.v1.ZoneQuarantineState
-	(ZoneScreenDisposition)(0),                // 8: xpf.v1.ZoneScreenDisposition
-	(RGNodeState)(0),                          // 9: xpf.v1.RGNodeState
-	(*EnterConfigureRequest)(nil),             // 10: xpf.v1.EnterConfigureRequest
-	(*EnterConfigureResponse)(nil),            // 11: xpf.v1.EnterConfigureResponse
-	(*ExitConfigureRequest)(nil),              // 12: xpf.v1.ExitConfigureRequest
-	(*ExitConfigureResponse)(nil),             // 13: xpf.v1.ExitConfigureResponse
-	(*GetConfigModeStatusRequest)(nil),        // 14: xpf.v1.GetConfigModeStatusRequest
-	(*GetConfigModeStatusResponse)(nil),       // 15: xpf.v1.GetConfigModeStatusResponse
-	(*SetRequest)(nil),                        // 16: xpf.v1.SetRequest
-	(*SetResponse)(nil),                       // 17: xpf.v1.SetResponse
-	(*DeleteRequest)(nil),                     // 18: xpf.v1.DeleteRequest
-	(*DeleteResponse)(nil),                    // 19: xpf.v1.DeleteResponse
-	(*LoadRequest)(nil),                       // 20: xpf.v1.LoadRequest
-	(*LoadResponse)(nil),                      // 21: xpf.v1.LoadResponse
-	(*CommitRequest)(nil),                     // 22: xpf.v1.CommitRequest
-	(*CommitResponse)(nil),                    // 23: xpf.v1.CommitResponse
-	(*CommitCheckRequest)(nil),                // 24: xpf.v1.CommitCheckRequest
-	(*CommitCheckResponse)(nil),               // 25: xpf.v1.CommitCheckResponse
-	(*CommitConfirmedRequest)(nil),            // 26: xpf.v1.CommitConfirmedRequest
-	(*CommitConfirmedResponse)(nil),           // 27: xpf.v1.CommitConfirmedResponse
-	(*ConfirmCommitRequest)(nil),              // 28: xpf.v1.ConfirmCommitRequest
-	(*ConfirmCommitResponse)(nil),             // 29: xpf.v1.ConfirmCommitResponse
-	(*RollbackRequest)(nil),                   // 30: xpf.v1.RollbackRequest
-	(*RollbackResponse)(nil),                  // 31: xpf.v1.RollbackResponse
-	(*ShowConfigRequest)(nil),                 // 32: xpf.v1.ShowConfigRequest
-	(*ShowConfigResponse)(nil),                // 33: xpf.v1.ShowConfigResponse
-	(*ShowCompareRequest)(nil),                // 34: xpf.v1.ShowCompareRequest
-	(*ShowCompareResponse)(nil),               // 35: xpf.v1.ShowCompareResponse
-	(*ShowRollbackRequest)(nil),               // 36: xpf.v1.ShowRollbackRequest
-	(*ShowRollbackResponse)(nil),              // 37: xpf.v1.ShowRollbackResponse
-	(*ListHistoryRequest)(nil),                // 38: xpf.v1.ListHistoryRequest
-	(*ListHistoryResponse)(nil),               // 39: xpf.v1.ListHistoryResponse
-	(*HistoryEntry)(nil),                      // 40: xpf.v1.HistoryEntry
-	(*GetStatusRequest)(nil),                  // 41: xpf.v1.GetStatusRequest
-	(*GetStatusResponse)(nil),                 // 42: xpf.v1.GetStatusResponse
-	(*GetD11AttestationLedgerRequest)(nil),    // 43: xpf.v1.GetD11AttestationLedgerRequest
-	(*GetD11AttestationLedgerResponse)(nil),   // 44: xpf.v1.GetD11AttestationLedgerResponse
-	(*D11LedgerRecord)(nil),                   // 45: xpf.v1.D11LedgerRecord
-	(*D11LedgerFailure)(nil),                  // 46: xpf.v1.D11LedgerFailure
-	(*GetGlobalStatsRequest)(nil),             // 47: xpf.v1.GetGlobalStatsRequest
-	(*GetGlobalStatsResponse)(nil),            // 48: xpf.v1.GetGlobalStatsResponse
-	(*GetZonesRequest)(nil),                   // 49: xpf.v1.GetZonesRequest
-	(*GetZonesResponse)(nil),                  // 50: xpf.v1.GetZonesResponse
-	(*ZoneInfo)(nil),                          // 51: xpf.v1.ZoneInfo
-	(*HostInboundApplied)(nil),                // 52: xpf.v1.HostInboundApplied
-	(*InterfaceHostInbound)(nil),              // 53: xpf.v1.InterfaceHostInbound
-	(*GetPoliciesRequest)(nil),                // 54: xpf.v1.GetPoliciesRequest
-	(*GetPoliciesResponse)(nil),               // 55: xpf.v1.GetPoliciesResponse
-	(*PolicyInfo)(nil),                        // 56: xpf.v1.PolicyInfo
-	(*PolicyRule)(nil),                        // 57: xpf.v1.PolicyRule
-	(*GetSessionsRequest)(nil),                // 58: xpf.v1.GetSessionsRequest
-	(*GetSessionsResponse)(nil),               // 59: xpf.v1.GetSessionsResponse
-	(*SessionEntry)(nil),                      // 60: xpf.v1.SessionEntry
-	(*GetSessionSummaryRequest)(nil),          // 61: xpf.v1.GetSessionSummaryRequest
-	(*GetSessionSummaryResponse)(nil),         // 62: xpf.v1.GetSessionSummaryResponse
-	(*GetNATSourceRequest)(nil),               // 63: xpf.v1.GetNATSourceRequest
-	(*GetNATSourceResponse)(nil),              // 64: xpf.v1.GetNATSourceResponse
-	(*NATSourceInfo)(nil),                     // 65: xpf.v1.NATSourceInfo
-	(*GetNATDestinationRequest)(nil),          // 66: xpf.v1.GetNATDestinationRequest
-	(*GetNATDestinationResponse)(nil),         // 67: xpf.v1.GetNATDestinationResponse
-	(*NATDestPoolInfo)(nil),                   // 68: xpf.v1.NATDestPoolInfo
-	(*NATDestInfo)(nil),                       // 69: xpf.v1.NATDestInfo
-	(*GetScreenRequest)(nil),                  // 70: xpf.v1.GetScreenRequest
-	(*GetScreenResponse)(nil),                 // 71: xpf.v1.GetScreenResponse
-	(*ScreenInfo)(nil),                        // 72: xpf.v1.ScreenInfo
-	(*GetEventsRequest)(nil),                  // 73: xpf.v1.GetEventsRequest
-	(*GetEventsResponse)(nil),                 // 74: xpf.v1.GetEventsResponse
-	(*EventEntry)(nil),                        // 75: xpf.v1.EventEntry
-	(*GetInterfacesRequest)(nil),              // 76: xpf.v1.GetInterfacesRequest
-	(*GetInterfacesResponse)(nil),             // 77: xpf.v1.GetInterfacesResponse
-	(*InterfaceInfo)(nil),                     // 78: xpf.v1.InterfaceInfo
-	(*ShowInterfacesDetailRequest)(nil),       // 79: xpf.v1.ShowInterfacesDetailRequest
-	(*ShowInterfacesDetailResponse)(nil),      // 80: xpf.v1.ShowInterfacesDetailResponse
-	(*GetDHCPLeasesRequest)(nil),              // 81: xpf.v1.GetDHCPLeasesRequest
-	(*GetDHCPLeasesResponse)(nil),             // 82: xpf.v1.GetDHCPLeasesResponse
-	(*DHCPLeaseInfo)(nil),                     // 83: xpf.v1.DHCPLeaseInfo
-	(*DHCPDelegatedPrefix)(nil),               // 84: xpf.v1.DHCPDelegatedPrefix
-	(*GetDHCPClientIdentifiersRequest)(nil),   // 85: xpf.v1.GetDHCPClientIdentifiersRequest
-	(*GetDHCPClientIdentifiersResponse)(nil),  // 86: xpf.v1.GetDHCPClientIdentifiersResponse
-	(*DHCPClientIdentifierInfo)(nil),          // 87: xpf.v1.DHCPClientIdentifierInfo
-	(*ClearDHCPClientIdentifierRequest)(nil),  // 88: xpf.v1.ClearDHCPClientIdentifierRequest
-	(*ClearDHCPClientIdentifierResponse)(nil), // 89: xpf.v1.ClearDHCPClientIdentifierResponse
-	(*GetRoutesRequest)(nil),                  // 90: xpf.v1.GetRoutesRequest
-	(*GetRoutesResponse)(nil),                 // 91: xpf.v1.GetRoutesResponse
-	(*RouteInfo)(nil),                         // 92: xpf.v1.RouteInfo
-	(*GetOSPFStatusRequest)(nil),              // 93: xpf.v1.GetOSPFStatusRequest
-	(*GetOSPFStatusResponse)(nil),             // 94: xpf.v1.GetOSPFStatusResponse
-	(*GetBGPStatusRequest)(nil),               // 95: xpf.v1.GetBGPStatusRequest
-	(*GetBGPStatusResponse)(nil),              // 96: xpf.v1.GetBGPStatusResponse
-	(*GetRIPStatusRequest)(nil),               // 97: xpf.v1.GetRIPStatusRequest
-	(*GetRIPStatusResponse)(nil),              // 98: xpf.v1.GetRIPStatusResponse
-	(*GetISISStatusRequest)(nil),              // 99: xpf.v1.GetISISStatusRequest
-	(*GetISISStatusResponse)(nil),             // 100: xpf.v1.GetISISStatusResponse
-	(*GetIPsecSARequest)(nil),                 // 101: xpf.v1.GetIPsecSARequest
-	(*GetIPsecSAResponse)(nil),                // 102: xpf.v1.GetIPsecSAResponse
-	(*PingRequest)(nil),                       // 103: xpf.v1.PingRequest
-	(*PingResponse)(nil),                      // 104: xpf.v1.PingResponse
-	(*TracerouteRequest)(nil),                 // 105: xpf.v1.TracerouteRequest
-	(*TracerouteResponse)(nil),                // 106: xpf.v1.TracerouteResponse
-	(*ClearSessionsRequest)(nil),              // 107: xpf.v1.ClearSessionsRequest
-	(*ClearSessionsResponse)(nil),             // 108: xpf.v1.ClearSessionsResponse
-	(*ClearCountersRequest)(nil),              // 109: xpf.v1.ClearCountersRequest
-	(*ClearCountersResponse)(nil),             // 110: xpf.v1.ClearCountersResponse
-	(*GetNATPoolStatsRequest)(nil),            // 111: xpf.v1.GetNATPoolStatsRequest
-	(*GetNATPoolStatsResponse)(nil),           // 112: xpf.v1.GetNATPoolStatsResponse
-	(*NATPoolStats)(nil),                      // 113: xpf.v1.NATPoolStats
-	(*NATRuleSetSessions)(nil),                // 114: xpf.v1.NATRuleSetSessions
-	(*GetVRRPStatusRequest)(nil),              // 115: xpf.v1.GetVRRPStatusRequest
-	(*GetVRRPStatusResponse)(nil),             // 116: xpf.v1.GetVRRPStatusResponse
-	(*VRRPInstanceInfo)(nil),                  // 117: xpf.v1.VRRPInstanceInfo
-	(*MatchPoliciesRequest)(nil),              // 118: xpf.v1.MatchPoliciesRequest
-	(*MatchPoliciesResponse)(nil),             // 119: xpf.v1.MatchPoliciesResponse
-	(*HostInboundAdmission)(nil),              // 120: xpf.v1.HostInboundAdmission
-	(*GetNATRuleStatsRequest)(nil),            // 121: xpf.v1.GetNATRuleStatsRequest
-	(*GetNATRuleStatsResponse)(nil),           // 122: xpf.v1.GetNATRuleStatsResponse
-	(*NATRuleStats)(nil),                      // 123: xpf.v1.NATRuleStats
-	(*GetNATDeterministicRequest)(nil),        // 124: xpf.v1.GetNATDeterministicRequest
-	(*GetNATDeterministicResponse)(nil),       // 125: xpf.v1.GetNATDeterministicResponse
-	(*CompleteRequest)(nil),                   // 126: xpf.v1.CompleteRequest
-	(*CompleteResponse)(nil),                  // 127: xpf.v1.CompleteResponse
-	(*ShowTextRequest)(nil),                   // 128: xpf.v1.ShowTextRequest
-	(*ShowTextResponse)(nil),                  // 129: xpf.v1.ShowTextResponse
-	(*GetSystemInfoRequest)(nil),              // 130: xpf.v1.GetSystemInfoRequest
-	(*GetSystemInfoResponse)(nil),             // 131: xpf.v1.GetSystemInfoResponse
-	(*SystemActionRequest)(nil),               // 132: xpf.v1.SystemActionRequest
-	(*SystemActionResponse)(nil),              // 133: xpf.v1.SystemActionResponse
-	(*MonitorPacketDropRequest)(nil),          // 134: xpf.v1.MonitorPacketDropRequest
-	(*MonitorPacketDropResponse)(nil),         // 135: xpf.v1.MonitorPacketDropResponse
-	(*MonitorInterfaceRequest)(nil),           // 136: xpf.v1.MonitorInterfaceRequest
-	(*MonitorInterfaceResponse)(nil),          // 137: xpf.v1.MonitorInterfaceResponse
-	(*GetZonePairSummaryRequest)(nil),         // 138: xpf.v1.GetZonePairSummaryRequest
-	(*ZonePairSessionSummary)(nil),            // 139: xpf.v1.ZonePairSessionSummary
-	(*GetZonePairSummaryResponse)(nil),        // 140: xpf.v1.GetZonePairSummaryResponse
-	(*GetClusterHAStateRequest)(nil),          // 141: xpf.v1.GetClusterHAStateRequest
-	(*ClusterRGState)(nil),                    // 142: xpf.v1.ClusterRGState
-	(*GetClusterHAStateResponse)(nil),         // 143: xpf.v1.GetClusterHAStateResponse
-	nil,                                       // 144: xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
-	nil,                                       // 145: xpf.v1.ScreenInfo.ThresholdsEntry
+	(InterfaceZoneQuarantineState)(0),         // 8: xpf.v1.InterfaceZoneQuarantineState
+	(ZoneScreenDisposition)(0),                // 9: xpf.v1.ZoneScreenDisposition
+	(RGNodeState)(0),                          // 10: xpf.v1.RGNodeState
+	(*EnterConfigureRequest)(nil),             // 11: xpf.v1.EnterConfigureRequest
+	(*EnterConfigureResponse)(nil),            // 12: xpf.v1.EnterConfigureResponse
+	(*ExitConfigureRequest)(nil),              // 13: xpf.v1.ExitConfigureRequest
+	(*ExitConfigureResponse)(nil),             // 14: xpf.v1.ExitConfigureResponse
+	(*GetConfigModeStatusRequest)(nil),        // 15: xpf.v1.GetConfigModeStatusRequest
+	(*GetConfigModeStatusResponse)(nil),       // 16: xpf.v1.GetConfigModeStatusResponse
+	(*SetRequest)(nil),                        // 17: xpf.v1.SetRequest
+	(*SetResponse)(nil),                       // 18: xpf.v1.SetResponse
+	(*DeleteRequest)(nil),                     // 19: xpf.v1.DeleteRequest
+	(*DeleteResponse)(nil),                    // 20: xpf.v1.DeleteResponse
+	(*LoadRequest)(nil),                       // 21: xpf.v1.LoadRequest
+	(*LoadResponse)(nil),                      // 22: xpf.v1.LoadResponse
+	(*CommitRequest)(nil),                     // 23: xpf.v1.CommitRequest
+	(*CommitResponse)(nil),                    // 24: xpf.v1.CommitResponse
+	(*CommitCheckRequest)(nil),                // 25: xpf.v1.CommitCheckRequest
+	(*CommitCheckResponse)(nil),               // 26: xpf.v1.CommitCheckResponse
+	(*CommitConfirmedRequest)(nil),            // 27: xpf.v1.CommitConfirmedRequest
+	(*CommitConfirmedResponse)(nil),           // 28: xpf.v1.CommitConfirmedResponse
+	(*ConfirmCommitRequest)(nil),              // 29: xpf.v1.ConfirmCommitRequest
+	(*ConfirmCommitResponse)(nil),             // 30: xpf.v1.ConfirmCommitResponse
+	(*RollbackRequest)(nil),                   // 31: xpf.v1.RollbackRequest
+	(*RollbackResponse)(nil),                  // 32: xpf.v1.RollbackResponse
+	(*ShowConfigRequest)(nil),                 // 33: xpf.v1.ShowConfigRequest
+	(*ShowConfigResponse)(nil),                // 34: xpf.v1.ShowConfigResponse
+	(*ShowCompareRequest)(nil),                // 35: xpf.v1.ShowCompareRequest
+	(*ShowCompareResponse)(nil),               // 36: xpf.v1.ShowCompareResponse
+	(*ShowRollbackRequest)(nil),               // 37: xpf.v1.ShowRollbackRequest
+	(*ShowRollbackResponse)(nil),              // 38: xpf.v1.ShowRollbackResponse
+	(*ListHistoryRequest)(nil),                // 39: xpf.v1.ListHistoryRequest
+	(*ListHistoryResponse)(nil),               // 40: xpf.v1.ListHistoryResponse
+	(*HistoryEntry)(nil),                      // 41: xpf.v1.HistoryEntry
+	(*GetStatusRequest)(nil),                  // 42: xpf.v1.GetStatusRequest
+	(*GetStatusResponse)(nil),                 // 43: xpf.v1.GetStatusResponse
+	(*GetD11AttestationLedgerRequest)(nil),    // 44: xpf.v1.GetD11AttestationLedgerRequest
+	(*GetD11AttestationLedgerResponse)(nil),   // 45: xpf.v1.GetD11AttestationLedgerResponse
+	(*D11LedgerRecord)(nil),                   // 46: xpf.v1.D11LedgerRecord
+	(*D11LedgerFailure)(nil),                  // 47: xpf.v1.D11LedgerFailure
+	(*GetGlobalStatsRequest)(nil),             // 48: xpf.v1.GetGlobalStatsRequest
+	(*GetGlobalStatsResponse)(nil),            // 49: xpf.v1.GetGlobalStatsResponse
+	(*GetZonesRequest)(nil),                   // 50: xpf.v1.GetZonesRequest
+	(*GetZonesResponse)(nil),                  // 51: xpf.v1.GetZonesResponse
+	(*ZoneInfo)(nil),                          // 52: xpf.v1.ZoneInfo
+	(*HostInboundApplied)(nil),                // 53: xpf.v1.HostInboundApplied
+	(*InterfaceHostInbound)(nil),              // 54: xpf.v1.InterfaceHostInbound
+	(*GetPoliciesRequest)(nil),                // 55: xpf.v1.GetPoliciesRequest
+	(*GetPoliciesResponse)(nil),               // 56: xpf.v1.GetPoliciesResponse
+	(*PolicyInfo)(nil),                        // 57: xpf.v1.PolicyInfo
+	(*PolicyRule)(nil),                        // 58: xpf.v1.PolicyRule
+	(*GetSessionsRequest)(nil),                // 59: xpf.v1.GetSessionsRequest
+	(*GetSessionsResponse)(nil),               // 60: xpf.v1.GetSessionsResponse
+	(*SessionEntry)(nil),                      // 61: xpf.v1.SessionEntry
+	(*GetSessionSummaryRequest)(nil),          // 62: xpf.v1.GetSessionSummaryRequest
+	(*GetSessionSummaryResponse)(nil),         // 63: xpf.v1.GetSessionSummaryResponse
+	(*GetNATSourceRequest)(nil),               // 64: xpf.v1.GetNATSourceRequest
+	(*GetNATSourceResponse)(nil),              // 65: xpf.v1.GetNATSourceResponse
+	(*NATSourceInfo)(nil),                     // 66: xpf.v1.NATSourceInfo
+	(*GetNATDestinationRequest)(nil),          // 67: xpf.v1.GetNATDestinationRequest
+	(*GetNATDestinationResponse)(nil),         // 68: xpf.v1.GetNATDestinationResponse
+	(*NATDestPoolInfo)(nil),                   // 69: xpf.v1.NATDestPoolInfo
+	(*NATDestInfo)(nil),                       // 70: xpf.v1.NATDestInfo
+	(*GetScreenRequest)(nil),                  // 71: xpf.v1.GetScreenRequest
+	(*GetScreenResponse)(nil),                 // 72: xpf.v1.GetScreenResponse
+	(*ScreenInfo)(nil),                        // 73: xpf.v1.ScreenInfo
+	(*GetEventsRequest)(nil),                  // 74: xpf.v1.GetEventsRequest
+	(*GetEventsResponse)(nil),                 // 75: xpf.v1.GetEventsResponse
+	(*EventEntry)(nil),                        // 76: xpf.v1.EventEntry
+	(*GetInterfacesRequest)(nil),              // 77: xpf.v1.GetInterfacesRequest
+	(*GetInterfacesResponse)(nil),             // 78: xpf.v1.GetInterfacesResponse
+	(*InterfaceInfo)(nil),                     // 79: xpf.v1.InterfaceInfo
+	(*ShowInterfacesDetailRequest)(nil),       // 80: xpf.v1.ShowInterfacesDetailRequest
+	(*ShowInterfacesDetailResponse)(nil),      // 81: xpf.v1.ShowInterfacesDetailResponse
+	(*GetDHCPLeasesRequest)(nil),              // 82: xpf.v1.GetDHCPLeasesRequest
+	(*GetDHCPLeasesResponse)(nil),             // 83: xpf.v1.GetDHCPLeasesResponse
+	(*DHCPLeaseInfo)(nil),                     // 84: xpf.v1.DHCPLeaseInfo
+	(*DHCPDelegatedPrefix)(nil),               // 85: xpf.v1.DHCPDelegatedPrefix
+	(*GetDHCPClientIdentifiersRequest)(nil),   // 86: xpf.v1.GetDHCPClientIdentifiersRequest
+	(*GetDHCPClientIdentifiersResponse)(nil),  // 87: xpf.v1.GetDHCPClientIdentifiersResponse
+	(*DHCPClientIdentifierInfo)(nil),          // 88: xpf.v1.DHCPClientIdentifierInfo
+	(*ClearDHCPClientIdentifierRequest)(nil),  // 89: xpf.v1.ClearDHCPClientIdentifierRequest
+	(*ClearDHCPClientIdentifierResponse)(nil), // 90: xpf.v1.ClearDHCPClientIdentifierResponse
+	(*GetRoutesRequest)(nil),                  // 91: xpf.v1.GetRoutesRequest
+	(*GetRoutesResponse)(nil),                 // 92: xpf.v1.GetRoutesResponse
+	(*RouteInfo)(nil),                         // 93: xpf.v1.RouteInfo
+	(*GetOSPFStatusRequest)(nil),              // 94: xpf.v1.GetOSPFStatusRequest
+	(*GetOSPFStatusResponse)(nil),             // 95: xpf.v1.GetOSPFStatusResponse
+	(*GetBGPStatusRequest)(nil),               // 96: xpf.v1.GetBGPStatusRequest
+	(*GetBGPStatusResponse)(nil),              // 97: xpf.v1.GetBGPStatusResponse
+	(*GetRIPStatusRequest)(nil),               // 98: xpf.v1.GetRIPStatusRequest
+	(*GetRIPStatusResponse)(nil),              // 99: xpf.v1.GetRIPStatusResponse
+	(*GetISISStatusRequest)(nil),              // 100: xpf.v1.GetISISStatusRequest
+	(*GetISISStatusResponse)(nil),             // 101: xpf.v1.GetISISStatusResponse
+	(*GetIPsecSARequest)(nil),                 // 102: xpf.v1.GetIPsecSARequest
+	(*GetIPsecSAResponse)(nil),                // 103: xpf.v1.GetIPsecSAResponse
+	(*PingRequest)(nil),                       // 104: xpf.v1.PingRequest
+	(*PingResponse)(nil),                      // 105: xpf.v1.PingResponse
+	(*TracerouteRequest)(nil),                 // 106: xpf.v1.TracerouteRequest
+	(*TracerouteResponse)(nil),                // 107: xpf.v1.TracerouteResponse
+	(*ClearSessionsRequest)(nil),              // 108: xpf.v1.ClearSessionsRequest
+	(*ClearSessionsResponse)(nil),             // 109: xpf.v1.ClearSessionsResponse
+	(*ClearCountersRequest)(nil),              // 110: xpf.v1.ClearCountersRequest
+	(*ClearCountersResponse)(nil),             // 111: xpf.v1.ClearCountersResponse
+	(*GetNATPoolStatsRequest)(nil),            // 112: xpf.v1.GetNATPoolStatsRequest
+	(*GetNATPoolStatsResponse)(nil),           // 113: xpf.v1.GetNATPoolStatsResponse
+	(*NATPoolStats)(nil),                      // 114: xpf.v1.NATPoolStats
+	(*NATRuleSetSessions)(nil),                // 115: xpf.v1.NATRuleSetSessions
+	(*GetVRRPStatusRequest)(nil),              // 116: xpf.v1.GetVRRPStatusRequest
+	(*GetVRRPStatusResponse)(nil),             // 117: xpf.v1.GetVRRPStatusResponse
+	(*VRRPInstanceInfo)(nil),                  // 118: xpf.v1.VRRPInstanceInfo
+	(*MatchPoliciesRequest)(nil),              // 119: xpf.v1.MatchPoliciesRequest
+	(*MatchPoliciesResponse)(nil),             // 120: xpf.v1.MatchPoliciesResponse
+	(*HostInboundAdmission)(nil),              // 121: xpf.v1.HostInboundAdmission
+	(*GetNATRuleStatsRequest)(nil),            // 122: xpf.v1.GetNATRuleStatsRequest
+	(*GetNATRuleStatsResponse)(nil),           // 123: xpf.v1.GetNATRuleStatsResponse
+	(*NATRuleStats)(nil),                      // 124: xpf.v1.NATRuleStats
+	(*GetNATDeterministicRequest)(nil),        // 125: xpf.v1.GetNATDeterministicRequest
+	(*GetNATDeterministicResponse)(nil),       // 126: xpf.v1.GetNATDeterministicResponse
+	(*CompleteRequest)(nil),                   // 127: xpf.v1.CompleteRequest
+	(*CompleteResponse)(nil),                  // 128: xpf.v1.CompleteResponse
+	(*ShowTextRequest)(nil),                   // 129: xpf.v1.ShowTextRequest
+	(*ShowTextResponse)(nil),                  // 130: xpf.v1.ShowTextResponse
+	(*GetSystemInfoRequest)(nil),              // 131: xpf.v1.GetSystemInfoRequest
+	(*GetSystemInfoResponse)(nil),             // 132: xpf.v1.GetSystemInfoResponse
+	(*SystemActionRequest)(nil),               // 133: xpf.v1.SystemActionRequest
+	(*SystemActionResponse)(nil),              // 134: xpf.v1.SystemActionResponse
+	(*MonitorPacketDropRequest)(nil),          // 135: xpf.v1.MonitorPacketDropRequest
+	(*MonitorPacketDropResponse)(nil),         // 136: xpf.v1.MonitorPacketDropResponse
+	(*MonitorInterfaceRequest)(nil),           // 137: xpf.v1.MonitorInterfaceRequest
+	(*MonitorInterfaceResponse)(nil),          // 138: xpf.v1.MonitorInterfaceResponse
+	(*GetZonePairSummaryRequest)(nil),         // 139: xpf.v1.GetZonePairSummaryRequest
+	(*ZonePairSessionSummary)(nil),            // 140: xpf.v1.ZonePairSessionSummary
+	(*GetZonePairSummaryResponse)(nil),        // 141: xpf.v1.GetZonePairSummaryResponse
+	(*GetClusterHAStateRequest)(nil),          // 142: xpf.v1.GetClusterHAStateRequest
+	(*ClusterRGState)(nil),                    // 143: xpf.v1.ClusterRGState
+	(*GetClusterHAStateResponse)(nil),         // 144: xpf.v1.GetClusterHAStateResponse
+	nil,                                       // 145: xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
+	nil,                                       // 146: xpf.v1.ScreenInfo.ThresholdsEntry
 }
 var file_xpf_proto_depIdxs = []int32{
 	0,   // 0: xpf.v1.ShowConfigRequest.format:type_name -> xpf.v1.ConfigFormat
 	1,   // 1: xpf.v1.ShowConfigRequest.target:type_name -> xpf.v1.ConfigTarget
 	0,   // 2: xpf.v1.ShowRollbackRequest.format:type_name -> xpf.v1.ConfigFormat
-	40,  // 3: xpf.v1.ListHistoryResponse.entries:type_name -> xpf.v1.HistoryEntry
-	45,  // 4: xpf.v1.GetD11AttestationLedgerResponse.records:type_name -> xpf.v1.D11LedgerRecord
-	46,  // 5: xpf.v1.GetD11AttestationLedgerResponse.failures:type_name -> xpf.v1.D11LedgerFailure
-	144, // 6: xpf.v1.GetGlobalStatsResponse.screen_drop_details:type_name -> xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
-	51,  // 7: xpf.v1.GetZonesResponse.zones:type_name -> xpf.v1.ZoneInfo
-	53,  // 8: xpf.v1.ZoneInfo.interface_host_inbound:type_name -> xpf.v1.InterfaceHostInbound
+	41,  // 3: xpf.v1.ListHistoryResponse.entries:type_name -> xpf.v1.HistoryEntry
+	46,  // 4: xpf.v1.GetD11AttestationLedgerResponse.records:type_name -> xpf.v1.D11LedgerRecord
+	47,  // 5: xpf.v1.GetD11AttestationLedgerResponse.failures:type_name -> xpf.v1.D11LedgerFailure
+	145, // 6: xpf.v1.GetGlobalStatsResponse.screen_drop_details:type_name -> xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
+	52,  // 7: xpf.v1.GetZonesResponse.zones:type_name -> xpf.v1.ZoneInfo
+	54,  // 8: xpf.v1.ZoneInfo.interface_host_inbound:type_name -> xpf.v1.InterfaceHostInbound
 	3,   // 9: xpf.v1.ZoneInfo.per_zone_counter_availability:type_name -> xpf.v1.ZoneCounterAvailability
 	7,   // 10: xpf.v1.ZoneInfo.quarantine_state:type_name -> xpf.v1.ZoneQuarantineState
-	8,   // 11: xpf.v1.ZoneInfo.screen_disposition:type_name -> xpf.v1.ZoneScreenDisposition
-	52,  // 12: xpf.v1.ZoneInfo.host_inbound_applied:type_name -> xpf.v1.HostInboundApplied
-	56,  // 13: xpf.v1.GetPoliciesResponse.policies:type_name -> xpf.v1.PolicyInfo
-	57,  // 14: xpf.v1.PolicyInfo.rules:type_name -> xpf.v1.PolicyRule
-	60,  // 15: xpf.v1.GetSessionsResponse.sessions:type_name -> xpf.v1.SessionEntry
-	59,  // 16: xpf.v1.GetSessionsResponse.peer:type_name -> xpf.v1.GetSessionsResponse
+	9,   // 11: xpf.v1.ZoneInfo.screen_disposition:type_name -> xpf.v1.ZoneScreenDisposition
+	53,  // 12: xpf.v1.ZoneInfo.host_inbound_applied:type_name -> xpf.v1.HostInboundApplied
+	57,  // 13: xpf.v1.GetPoliciesResponse.policies:type_name -> xpf.v1.PolicyInfo
+	58,  // 14: xpf.v1.PolicyInfo.rules:type_name -> xpf.v1.PolicyRule
+	61,  // 15: xpf.v1.GetSessionsResponse.sessions:type_name -> xpf.v1.SessionEntry
+	60,  // 16: xpf.v1.GetSessionsResponse.peer:type_name -> xpf.v1.GetSessionsResponse
 	6,   // 17: xpf.v1.GetSessionsResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
-	62,  // 18: xpf.v1.GetSessionSummaryResponse.peer:type_name -> xpf.v1.GetSessionSummaryResponse
+	63,  // 18: xpf.v1.GetSessionSummaryResponse.peer:type_name -> xpf.v1.GetSessionSummaryResponse
 	6,   // 19: xpf.v1.GetSessionSummaryResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
-	65,  // 20: xpf.v1.GetNATSourceResponse.rules:type_name -> xpf.v1.NATSourceInfo
-	69,  // 21: xpf.v1.GetNATDestinationResponse.rules:type_name -> xpf.v1.NATDestInfo
-	114, // 22: xpf.v1.GetNATDestinationResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
-	68,  // 23: xpf.v1.GetNATDestinationResponse.pools:type_name -> xpf.v1.NATDestPoolInfo
-	72,  // 24: xpf.v1.GetScreenResponse.screens:type_name -> xpf.v1.ScreenInfo
-	145, // 25: xpf.v1.ScreenInfo.thresholds:type_name -> xpf.v1.ScreenInfo.ThresholdsEntry
-	75,  // 26: xpf.v1.GetEventsResponse.events:type_name -> xpf.v1.EventEntry
-	78,  // 27: xpf.v1.GetInterfacesResponse.interfaces:type_name -> xpf.v1.InterfaceInfo
-	83,  // 28: xpf.v1.GetDHCPLeasesResponse.leases:type_name -> xpf.v1.DHCPLeaseInfo
-	84,  // 29: xpf.v1.DHCPLeaseInfo.delegated_prefixes:type_name -> xpf.v1.DHCPDelegatedPrefix
-	87,  // 30: xpf.v1.GetDHCPClientIdentifiersResponse.identifiers:type_name -> xpf.v1.DHCPClientIdentifierInfo
-	92,  // 31: xpf.v1.GetRoutesResponse.routes:type_name -> xpf.v1.RouteInfo
-	113, // 32: xpf.v1.GetNATPoolStatsResponse.pools:type_name -> xpf.v1.NATPoolStats
-	114, // 33: xpf.v1.GetNATPoolStatsResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
-	117, // 34: xpf.v1.GetVRRPStatusResponse.instances:type_name -> xpf.v1.VRRPInstanceInfo
-	120, // 35: xpf.v1.MatchPoliciesResponse.host_inbound:type_name -> xpf.v1.HostInboundAdmission
-	4,   // 36: xpf.v1.HostInboundAdmission.status:type_name -> xpf.v1.HostInboundAdmissionStatus
-	123, // 37: xpf.v1.GetNATRuleStatsResponse.rules:type_name -> xpf.v1.NATRuleStats
-	5,   // 38: xpf.v1.GetNATDeterministicRequest.direction:type_name -> xpf.v1.NATDeterministicDirection
-	2,   // 39: xpf.v1.MonitorInterfaceRequest.summary_mode:type_name -> xpf.v1.MonitorInterfaceSummaryMode
-	139, // 40: xpf.v1.GetZonePairSummaryResponse.zone_pairs:type_name -> xpf.v1.ZonePairSessionSummary
-	140, // 41: xpf.v1.GetZonePairSummaryResponse.peer:type_name -> xpf.v1.GetZonePairSummaryResponse
-	6,   // 42: xpf.v1.GetZonePairSummaryResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
-	9,   // 43: xpf.v1.ClusterRGState.local_state:type_name -> xpf.v1.RGNodeState
-	9,   // 44: xpf.v1.ClusterRGState.peer_state:type_name -> xpf.v1.RGNodeState
-	142, // 45: xpf.v1.GetClusterHAStateResponse.redundancy_groups:type_name -> xpf.v1.ClusterRGState
-	10,  // 46: xpf.v1.BpfrxService.EnterConfigure:input_type -> xpf.v1.EnterConfigureRequest
-	12,  // 47: xpf.v1.BpfrxService.ExitConfigure:input_type -> xpf.v1.ExitConfigureRequest
-	14,  // 48: xpf.v1.BpfrxService.GetConfigModeStatus:input_type -> xpf.v1.GetConfigModeStatusRequest
-	16,  // 49: xpf.v1.BpfrxService.Set:input_type -> xpf.v1.SetRequest
-	18,  // 50: xpf.v1.BpfrxService.Delete:input_type -> xpf.v1.DeleteRequest
-	20,  // 51: xpf.v1.BpfrxService.Load:input_type -> xpf.v1.LoadRequest
-	22,  // 52: xpf.v1.BpfrxService.Commit:input_type -> xpf.v1.CommitRequest
-	24,  // 53: xpf.v1.BpfrxService.CommitCheck:input_type -> xpf.v1.CommitCheckRequest
-	26,  // 54: xpf.v1.BpfrxService.CommitConfirmed:input_type -> xpf.v1.CommitConfirmedRequest
-	28,  // 55: xpf.v1.BpfrxService.ConfirmCommit:input_type -> xpf.v1.ConfirmCommitRequest
-	30,  // 56: xpf.v1.BpfrxService.Rollback:input_type -> xpf.v1.RollbackRequest
-	32,  // 57: xpf.v1.BpfrxService.ShowConfig:input_type -> xpf.v1.ShowConfigRequest
-	34,  // 58: xpf.v1.BpfrxService.ShowCompare:input_type -> xpf.v1.ShowCompareRequest
-	36,  // 59: xpf.v1.BpfrxService.ShowRollback:input_type -> xpf.v1.ShowRollbackRequest
-	38,  // 60: xpf.v1.BpfrxService.ListHistory:input_type -> xpf.v1.ListHistoryRequest
-	41,  // 61: xpf.v1.BpfrxService.GetStatus:input_type -> xpf.v1.GetStatusRequest
-	47,  // 62: xpf.v1.BpfrxService.GetGlobalStats:input_type -> xpf.v1.GetGlobalStatsRequest
-	49,  // 63: xpf.v1.BpfrxService.GetZones:input_type -> xpf.v1.GetZonesRequest
-	54,  // 64: xpf.v1.BpfrxService.GetPolicies:input_type -> xpf.v1.GetPoliciesRequest
-	58,  // 65: xpf.v1.BpfrxService.GetSessions:input_type -> xpf.v1.GetSessionsRequest
-	61,  // 66: xpf.v1.BpfrxService.GetSessionSummary:input_type -> xpf.v1.GetSessionSummaryRequest
-	138, // 67: xpf.v1.BpfrxService.GetZonePairSummary:input_type -> xpf.v1.GetZonePairSummaryRequest
-	63,  // 68: xpf.v1.BpfrxService.GetNATSource:input_type -> xpf.v1.GetNATSourceRequest
-	66,  // 69: xpf.v1.BpfrxService.GetNATDestination:input_type -> xpf.v1.GetNATDestinationRequest
-	70,  // 70: xpf.v1.BpfrxService.GetScreen:input_type -> xpf.v1.GetScreenRequest
-	73,  // 71: xpf.v1.BpfrxService.GetEvents:input_type -> xpf.v1.GetEventsRequest
-	43,  // 72: xpf.v1.BpfrxService.GetD11AttestationLedger:input_type -> xpf.v1.GetD11AttestationLedgerRequest
-	76,  // 73: xpf.v1.BpfrxService.GetInterfaces:input_type -> xpf.v1.GetInterfacesRequest
-	79,  // 74: xpf.v1.BpfrxService.ShowInterfacesDetail:input_type -> xpf.v1.ShowInterfacesDetailRequest
-	81,  // 75: xpf.v1.BpfrxService.GetDHCPLeases:input_type -> xpf.v1.GetDHCPLeasesRequest
-	85,  // 76: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:input_type -> xpf.v1.GetDHCPClientIdentifiersRequest
-	90,  // 77: xpf.v1.BpfrxService.GetRoutes:input_type -> xpf.v1.GetRoutesRequest
-	93,  // 78: xpf.v1.BpfrxService.GetOSPFStatus:input_type -> xpf.v1.GetOSPFStatusRequest
-	95,  // 79: xpf.v1.BpfrxService.GetBGPStatus:input_type -> xpf.v1.GetBGPStatusRequest
-	97,  // 80: xpf.v1.BpfrxService.GetRIPStatus:input_type -> xpf.v1.GetRIPStatusRequest
-	99,  // 81: xpf.v1.BpfrxService.GetISISStatus:input_type -> xpf.v1.GetISISStatusRequest
-	101, // 82: xpf.v1.BpfrxService.GetIPsecSA:input_type -> xpf.v1.GetIPsecSARequest
-	111, // 83: xpf.v1.BpfrxService.GetNATPoolStats:input_type -> xpf.v1.GetNATPoolStatsRequest
-	121, // 84: xpf.v1.BpfrxService.GetNATRuleStats:input_type -> xpf.v1.GetNATRuleStatsRequest
-	124, // 85: xpf.v1.BpfrxService.GetNATDeterministic:input_type -> xpf.v1.GetNATDeterministicRequest
-	115, // 86: xpf.v1.BpfrxService.GetVRRPStatus:input_type -> xpf.v1.GetVRRPStatusRequest
-	118, // 87: xpf.v1.BpfrxService.MatchPolicies:input_type -> xpf.v1.MatchPoliciesRequest
-	103, // 88: xpf.v1.BpfrxService.Ping:input_type -> xpf.v1.PingRequest
-	105, // 89: xpf.v1.BpfrxService.Traceroute:input_type -> xpf.v1.TracerouteRequest
-	134, // 90: xpf.v1.BpfrxService.MonitorPacketDrop:input_type -> xpf.v1.MonitorPacketDropRequest
-	136, // 91: xpf.v1.BpfrxService.MonitorInterface:input_type -> xpf.v1.MonitorInterfaceRequest
-	107, // 92: xpf.v1.BpfrxService.ClearSessions:input_type -> xpf.v1.ClearSessionsRequest
-	109, // 93: xpf.v1.BpfrxService.ClearCounters:input_type -> xpf.v1.ClearCountersRequest
-	88,  // 94: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:input_type -> xpf.v1.ClearDHCPClientIdentifierRequest
-	128, // 95: xpf.v1.BpfrxService.ShowText:input_type -> xpf.v1.ShowTextRequest
-	130, // 96: xpf.v1.BpfrxService.GetSystemInfo:input_type -> xpf.v1.GetSystemInfoRequest
-	132, // 97: xpf.v1.BpfrxService.SystemAction:input_type -> xpf.v1.SystemActionRequest
-	126, // 98: xpf.v1.BpfrxService.Complete:input_type -> xpf.v1.CompleteRequest
-	141, // 99: xpf.v1.BpfrxService.GetClusterHAState:input_type -> xpf.v1.GetClusterHAStateRequest
-	11,  // 100: xpf.v1.BpfrxService.EnterConfigure:output_type -> xpf.v1.EnterConfigureResponse
-	13,  // 101: xpf.v1.BpfrxService.ExitConfigure:output_type -> xpf.v1.ExitConfigureResponse
-	15,  // 102: xpf.v1.BpfrxService.GetConfigModeStatus:output_type -> xpf.v1.GetConfigModeStatusResponse
-	17,  // 103: xpf.v1.BpfrxService.Set:output_type -> xpf.v1.SetResponse
-	19,  // 104: xpf.v1.BpfrxService.Delete:output_type -> xpf.v1.DeleteResponse
-	21,  // 105: xpf.v1.BpfrxService.Load:output_type -> xpf.v1.LoadResponse
-	23,  // 106: xpf.v1.BpfrxService.Commit:output_type -> xpf.v1.CommitResponse
-	25,  // 107: xpf.v1.BpfrxService.CommitCheck:output_type -> xpf.v1.CommitCheckResponse
-	27,  // 108: xpf.v1.BpfrxService.CommitConfirmed:output_type -> xpf.v1.CommitConfirmedResponse
-	29,  // 109: xpf.v1.BpfrxService.ConfirmCommit:output_type -> xpf.v1.ConfirmCommitResponse
-	31,  // 110: xpf.v1.BpfrxService.Rollback:output_type -> xpf.v1.RollbackResponse
-	33,  // 111: xpf.v1.BpfrxService.ShowConfig:output_type -> xpf.v1.ShowConfigResponse
-	35,  // 112: xpf.v1.BpfrxService.ShowCompare:output_type -> xpf.v1.ShowCompareResponse
-	37,  // 113: xpf.v1.BpfrxService.ShowRollback:output_type -> xpf.v1.ShowRollbackResponse
-	39,  // 114: xpf.v1.BpfrxService.ListHistory:output_type -> xpf.v1.ListHistoryResponse
-	42,  // 115: xpf.v1.BpfrxService.GetStatus:output_type -> xpf.v1.GetStatusResponse
-	48,  // 116: xpf.v1.BpfrxService.GetGlobalStats:output_type -> xpf.v1.GetGlobalStatsResponse
-	50,  // 117: xpf.v1.BpfrxService.GetZones:output_type -> xpf.v1.GetZonesResponse
-	55,  // 118: xpf.v1.BpfrxService.GetPolicies:output_type -> xpf.v1.GetPoliciesResponse
-	59,  // 119: xpf.v1.BpfrxService.GetSessions:output_type -> xpf.v1.GetSessionsResponse
-	62,  // 120: xpf.v1.BpfrxService.GetSessionSummary:output_type -> xpf.v1.GetSessionSummaryResponse
-	140, // 121: xpf.v1.BpfrxService.GetZonePairSummary:output_type -> xpf.v1.GetZonePairSummaryResponse
-	64,  // 122: xpf.v1.BpfrxService.GetNATSource:output_type -> xpf.v1.GetNATSourceResponse
-	67,  // 123: xpf.v1.BpfrxService.GetNATDestination:output_type -> xpf.v1.GetNATDestinationResponse
-	71,  // 124: xpf.v1.BpfrxService.GetScreen:output_type -> xpf.v1.GetScreenResponse
-	74,  // 125: xpf.v1.BpfrxService.GetEvents:output_type -> xpf.v1.GetEventsResponse
-	44,  // 126: xpf.v1.BpfrxService.GetD11AttestationLedger:output_type -> xpf.v1.GetD11AttestationLedgerResponse
-	77,  // 127: xpf.v1.BpfrxService.GetInterfaces:output_type -> xpf.v1.GetInterfacesResponse
-	80,  // 128: xpf.v1.BpfrxService.ShowInterfacesDetail:output_type -> xpf.v1.ShowInterfacesDetailResponse
-	82,  // 129: xpf.v1.BpfrxService.GetDHCPLeases:output_type -> xpf.v1.GetDHCPLeasesResponse
-	86,  // 130: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:output_type -> xpf.v1.GetDHCPClientIdentifiersResponse
-	91,  // 131: xpf.v1.BpfrxService.GetRoutes:output_type -> xpf.v1.GetRoutesResponse
-	94,  // 132: xpf.v1.BpfrxService.GetOSPFStatus:output_type -> xpf.v1.GetOSPFStatusResponse
-	96,  // 133: xpf.v1.BpfrxService.GetBGPStatus:output_type -> xpf.v1.GetBGPStatusResponse
-	98,  // 134: xpf.v1.BpfrxService.GetRIPStatus:output_type -> xpf.v1.GetRIPStatusResponse
-	100, // 135: xpf.v1.BpfrxService.GetISISStatus:output_type -> xpf.v1.GetISISStatusResponse
-	102, // 136: xpf.v1.BpfrxService.GetIPsecSA:output_type -> xpf.v1.GetIPsecSAResponse
-	112, // 137: xpf.v1.BpfrxService.GetNATPoolStats:output_type -> xpf.v1.GetNATPoolStatsResponse
-	122, // 138: xpf.v1.BpfrxService.GetNATRuleStats:output_type -> xpf.v1.GetNATRuleStatsResponse
-	125, // 139: xpf.v1.BpfrxService.GetNATDeterministic:output_type -> xpf.v1.GetNATDeterministicResponse
-	116, // 140: xpf.v1.BpfrxService.GetVRRPStatus:output_type -> xpf.v1.GetVRRPStatusResponse
-	119, // 141: xpf.v1.BpfrxService.MatchPolicies:output_type -> xpf.v1.MatchPoliciesResponse
-	104, // 142: xpf.v1.BpfrxService.Ping:output_type -> xpf.v1.PingResponse
-	106, // 143: xpf.v1.BpfrxService.Traceroute:output_type -> xpf.v1.TracerouteResponse
-	135, // 144: xpf.v1.BpfrxService.MonitorPacketDrop:output_type -> xpf.v1.MonitorPacketDropResponse
-	137, // 145: xpf.v1.BpfrxService.MonitorInterface:output_type -> xpf.v1.MonitorInterfaceResponse
-	108, // 146: xpf.v1.BpfrxService.ClearSessions:output_type -> xpf.v1.ClearSessionsResponse
-	110, // 147: xpf.v1.BpfrxService.ClearCounters:output_type -> xpf.v1.ClearCountersResponse
-	89,  // 148: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:output_type -> xpf.v1.ClearDHCPClientIdentifierResponse
-	129, // 149: xpf.v1.BpfrxService.ShowText:output_type -> xpf.v1.ShowTextResponse
-	131, // 150: xpf.v1.BpfrxService.GetSystemInfo:output_type -> xpf.v1.GetSystemInfoResponse
-	133, // 151: xpf.v1.BpfrxService.SystemAction:output_type -> xpf.v1.SystemActionResponse
-	127, // 152: xpf.v1.BpfrxService.Complete:output_type -> xpf.v1.CompleteResponse
-	143, // 153: xpf.v1.BpfrxService.GetClusterHAState:output_type -> xpf.v1.GetClusterHAStateResponse
-	100, // [100:154] is the sub-list for method output_type
-	46,  // [46:100] is the sub-list for method input_type
-	46,  // [46:46] is the sub-list for extension type_name
-	46,  // [46:46] is the sub-list for extension extendee
-	0,   // [0:46] is the sub-list for field type_name
+	66,  // 20: xpf.v1.GetNATSourceResponse.rules:type_name -> xpf.v1.NATSourceInfo
+	70,  // 21: xpf.v1.GetNATDestinationResponse.rules:type_name -> xpf.v1.NATDestInfo
+	115, // 22: xpf.v1.GetNATDestinationResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
+	69,  // 23: xpf.v1.GetNATDestinationResponse.pools:type_name -> xpf.v1.NATDestPoolInfo
+	73,  // 24: xpf.v1.GetScreenResponse.screens:type_name -> xpf.v1.ScreenInfo
+	146, // 25: xpf.v1.ScreenInfo.thresholds:type_name -> xpf.v1.ScreenInfo.ThresholdsEntry
+	76,  // 26: xpf.v1.GetEventsResponse.events:type_name -> xpf.v1.EventEntry
+	79,  // 27: xpf.v1.GetInterfacesResponse.interfaces:type_name -> xpf.v1.InterfaceInfo
+	8,   // 28: xpf.v1.InterfaceInfo.zone_quarantine_state:type_name -> xpf.v1.InterfaceZoneQuarantineState
+	84,  // 29: xpf.v1.GetDHCPLeasesResponse.leases:type_name -> xpf.v1.DHCPLeaseInfo
+	85,  // 30: xpf.v1.DHCPLeaseInfo.delegated_prefixes:type_name -> xpf.v1.DHCPDelegatedPrefix
+	88,  // 31: xpf.v1.GetDHCPClientIdentifiersResponse.identifiers:type_name -> xpf.v1.DHCPClientIdentifierInfo
+	93,  // 32: xpf.v1.GetRoutesResponse.routes:type_name -> xpf.v1.RouteInfo
+	114, // 33: xpf.v1.GetNATPoolStatsResponse.pools:type_name -> xpf.v1.NATPoolStats
+	115, // 34: xpf.v1.GetNATPoolStatsResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
+	118, // 35: xpf.v1.GetVRRPStatusResponse.instances:type_name -> xpf.v1.VRRPInstanceInfo
+	121, // 36: xpf.v1.MatchPoliciesResponse.host_inbound:type_name -> xpf.v1.HostInboundAdmission
+	4,   // 37: xpf.v1.HostInboundAdmission.status:type_name -> xpf.v1.HostInboundAdmissionStatus
+	124, // 38: xpf.v1.GetNATRuleStatsResponse.rules:type_name -> xpf.v1.NATRuleStats
+	5,   // 39: xpf.v1.GetNATDeterministicRequest.direction:type_name -> xpf.v1.NATDeterministicDirection
+	2,   // 40: xpf.v1.MonitorInterfaceRequest.summary_mode:type_name -> xpf.v1.MonitorInterfaceSummaryMode
+	140, // 41: xpf.v1.GetZonePairSummaryResponse.zone_pairs:type_name -> xpf.v1.ZonePairSessionSummary
+	141, // 42: xpf.v1.GetZonePairSummaryResponse.peer:type_name -> xpf.v1.GetZonePairSummaryResponse
+	6,   // 43: xpf.v1.GetZonePairSummaryResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
+	10,  // 44: xpf.v1.ClusterRGState.local_state:type_name -> xpf.v1.RGNodeState
+	10,  // 45: xpf.v1.ClusterRGState.peer_state:type_name -> xpf.v1.RGNodeState
+	143, // 46: xpf.v1.GetClusterHAStateResponse.redundancy_groups:type_name -> xpf.v1.ClusterRGState
+	11,  // 47: xpf.v1.BpfrxService.EnterConfigure:input_type -> xpf.v1.EnterConfigureRequest
+	13,  // 48: xpf.v1.BpfrxService.ExitConfigure:input_type -> xpf.v1.ExitConfigureRequest
+	15,  // 49: xpf.v1.BpfrxService.GetConfigModeStatus:input_type -> xpf.v1.GetConfigModeStatusRequest
+	17,  // 50: xpf.v1.BpfrxService.Set:input_type -> xpf.v1.SetRequest
+	19,  // 51: xpf.v1.BpfrxService.Delete:input_type -> xpf.v1.DeleteRequest
+	21,  // 52: xpf.v1.BpfrxService.Load:input_type -> xpf.v1.LoadRequest
+	23,  // 53: xpf.v1.BpfrxService.Commit:input_type -> xpf.v1.CommitRequest
+	25,  // 54: xpf.v1.BpfrxService.CommitCheck:input_type -> xpf.v1.CommitCheckRequest
+	27,  // 55: xpf.v1.BpfrxService.CommitConfirmed:input_type -> xpf.v1.CommitConfirmedRequest
+	29,  // 56: xpf.v1.BpfrxService.ConfirmCommit:input_type -> xpf.v1.ConfirmCommitRequest
+	31,  // 57: xpf.v1.BpfrxService.Rollback:input_type -> xpf.v1.RollbackRequest
+	33,  // 58: xpf.v1.BpfrxService.ShowConfig:input_type -> xpf.v1.ShowConfigRequest
+	35,  // 59: xpf.v1.BpfrxService.ShowCompare:input_type -> xpf.v1.ShowCompareRequest
+	37,  // 60: xpf.v1.BpfrxService.ShowRollback:input_type -> xpf.v1.ShowRollbackRequest
+	39,  // 61: xpf.v1.BpfrxService.ListHistory:input_type -> xpf.v1.ListHistoryRequest
+	42,  // 62: xpf.v1.BpfrxService.GetStatus:input_type -> xpf.v1.GetStatusRequest
+	48,  // 63: xpf.v1.BpfrxService.GetGlobalStats:input_type -> xpf.v1.GetGlobalStatsRequest
+	50,  // 64: xpf.v1.BpfrxService.GetZones:input_type -> xpf.v1.GetZonesRequest
+	55,  // 65: xpf.v1.BpfrxService.GetPolicies:input_type -> xpf.v1.GetPoliciesRequest
+	59,  // 66: xpf.v1.BpfrxService.GetSessions:input_type -> xpf.v1.GetSessionsRequest
+	62,  // 67: xpf.v1.BpfrxService.GetSessionSummary:input_type -> xpf.v1.GetSessionSummaryRequest
+	139, // 68: xpf.v1.BpfrxService.GetZonePairSummary:input_type -> xpf.v1.GetZonePairSummaryRequest
+	64,  // 69: xpf.v1.BpfrxService.GetNATSource:input_type -> xpf.v1.GetNATSourceRequest
+	67,  // 70: xpf.v1.BpfrxService.GetNATDestination:input_type -> xpf.v1.GetNATDestinationRequest
+	71,  // 71: xpf.v1.BpfrxService.GetScreen:input_type -> xpf.v1.GetScreenRequest
+	74,  // 72: xpf.v1.BpfrxService.GetEvents:input_type -> xpf.v1.GetEventsRequest
+	44,  // 73: xpf.v1.BpfrxService.GetD11AttestationLedger:input_type -> xpf.v1.GetD11AttestationLedgerRequest
+	77,  // 74: xpf.v1.BpfrxService.GetInterfaces:input_type -> xpf.v1.GetInterfacesRequest
+	80,  // 75: xpf.v1.BpfrxService.ShowInterfacesDetail:input_type -> xpf.v1.ShowInterfacesDetailRequest
+	82,  // 76: xpf.v1.BpfrxService.GetDHCPLeases:input_type -> xpf.v1.GetDHCPLeasesRequest
+	86,  // 77: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:input_type -> xpf.v1.GetDHCPClientIdentifiersRequest
+	91,  // 78: xpf.v1.BpfrxService.GetRoutes:input_type -> xpf.v1.GetRoutesRequest
+	94,  // 79: xpf.v1.BpfrxService.GetOSPFStatus:input_type -> xpf.v1.GetOSPFStatusRequest
+	96,  // 80: xpf.v1.BpfrxService.GetBGPStatus:input_type -> xpf.v1.GetBGPStatusRequest
+	98,  // 81: xpf.v1.BpfrxService.GetRIPStatus:input_type -> xpf.v1.GetRIPStatusRequest
+	100, // 82: xpf.v1.BpfrxService.GetISISStatus:input_type -> xpf.v1.GetISISStatusRequest
+	102, // 83: xpf.v1.BpfrxService.GetIPsecSA:input_type -> xpf.v1.GetIPsecSARequest
+	112, // 84: xpf.v1.BpfrxService.GetNATPoolStats:input_type -> xpf.v1.GetNATPoolStatsRequest
+	122, // 85: xpf.v1.BpfrxService.GetNATRuleStats:input_type -> xpf.v1.GetNATRuleStatsRequest
+	125, // 86: xpf.v1.BpfrxService.GetNATDeterministic:input_type -> xpf.v1.GetNATDeterministicRequest
+	116, // 87: xpf.v1.BpfrxService.GetVRRPStatus:input_type -> xpf.v1.GetVRRPStatusRequest
+	119, // 88: xpf.v1.BpfrxService.MatchPolicies:input_type -> xpf.v1.MatchPoliciesRequest
+	104, // 89: xpf.v1.BpfrxService.Ping:input_type -> xpf.v1.PingRequest
+	106, // 90: xpf.v1.BpfrxService.Traceroute:input_type -> xpf.v1.TracerouteRequest
+	135, // 91: xpf.v1.BpfrxService.MonitorPacketDrop:input_type -> xpf.v1.MonitorPacketDropRequest
+	137, // 92: xpf.v1.BpfrxService.MonitorInterface:input_type -> xpf.v1.MonitorInterfaceRequest
+	108, // 93: xpf.v1.BpfrxService.ClearSessions:input_type -> xpf.v1.ClearSessionsRequest
+	110, // 94: xpf.v1.BpfrxService.ClearCounters:input_type -> xpf.v1.ClearCountersRequest
+	89,  // 95: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:input_type -> xpf.v1.ClearDHCPClientIdentifierRequest
+	129, // 96: xpf.v1.BpfrxService.ShowText:input_type -> xpf.v1.ShowTextRequest
+	131, // 97: xpf.v1.BpfrxService.GetSystemInfo:input_type -> xpf.v1.GetSystemInfoRequest
+	133, // 98: xpf.v1.BpfrxService.SystemAction:input_type -> xpf.v1.SystemActionRequest
+	127, // 99: xpf.v1.BpfrxService.Complete:input_type -> xpf.v1.CompleteRequest
+	142, // 100: xpf.v1.BpfrxService.GetClusterHAState:input_type -> xpf.v1.GetClusterHAStateRequest
+	12,  // 101: xpf.v1.BpfrxService.EnterConfigure:output_type -> xpf.v1.EnterConfigureResponse
+	14,  // 102: xpf.v1.BpfrxService.ExitConfigure:output_type -> xpf.v1.ExitConfigureResponse
+	16,  // 103: xpf.v1.BpfrxService.GetConfigModeStatus:output_type -> xpf.v1.GetConfigModeStatusResponse
+	18,  // 104: xpf.v1.BpfrxService.Set:output_type -> xpf.v1.SetResponse
+	20,  // 105: xpf.v1.BpfrxService.Delete:output_type -> xpf.v1.DeleteResponse
+	22,  // 106: xpf.v1.BpfrxService.Load:output_type -> xpf.v1.LoadResponse
+	24,  // 107: xpf.v1.BpfrxService.Commit:output_type -> xpf.v1.CommitResponse
+	26,  // 108: xpf.v1.BpfrxService.CommitCheck:output_type -> xpf.v1.CommitCheckResponse
+	28,  // 109: xpf.v1.BpfrxService.CommitConfirmed:output_type -> xpf.v1.CommitConfirmedResponse
+	30,  // 110: xpf.v1.BpfrxService.ConfirmCommit:output_type -> xpf.v1.ConfirmCommitResponse
+	32,  // 111: xpf.v1.BpfrxService.Rollback:output_type -> xpf.v1.RollbackResponse
+	34,  // 112: xpf.v1.BpfrxService.ShowConfig:output_type -> xpf.v1.ShowConfigResponse
+	36,  // 113: xpf.v1.BpfrxService.ShowCompare:output_type -> xpf.v1.ShowCompareResponse
+	38,  // 114: xpf.v1.BpfrxService.ShowRollback:output_type -> xpf.v1.ShowRollbackResponse
+	40,  // 115: xpf.v1.BpfrxService.ListHistory:output_type -> xpf.v1.ListHistoryResponse
+	43,  // 116: xpf.v1.BpfrxService.GetStatus:output_type -> xpf.v1.GetStatusResponse
+	49,  // 117: xpf.v1.BpfrxService.GetGlobalStats:output_type -> xpf.v1.GetGlobalStatsResponse
+	51,  // 118: xpf.v1.BpfrxService.GetZones:output_type -> xpf.v1.GetZonesResponse
+	56,  // 119: xpf.v1.BpfrxService.GetPolicies:output_type -> xpf.v1.GetPoliciesResponse
+	60,  // 120: xpf.v1.BpfrxService.GetSessions:output_type -> xpf.v1.GetSessionsResponse
+	63,  // 121: xpf.v1.BpfrxService.GetSessionSummary:output_type -> xpf.v1.GetSessionSummaryResponse
+	141, // 122: xpf.v1.BpfrxService.GetZonePairSummary:output_type -> xpf.v1.GetZonePairSummaryResponse
+	65,  // 123: xpf.v1.BpfrxService.GetNATSource:output_type -> xpf.v1.GetNATSourceResponse
+	68,  // 124: xpf.v1.BpfrxService.GetNATDestination:output_type -> xpf.v1.GetNATDestinationResponse
+	72,  // 125: xpf.v1.BpfrxService.GetScreen:output_type -> xpf.v1.GetScreenResponse
+	75,  // 126: xpf.v1.BpfrxService.GetEvents:output_type -> xpf.v1.GetEventsResponse
+	45,  // 127: xpf.v1.BpfrxService.GetD11AttestationLedger:output_type -> xpf.v1.GetD11AttestationLedgerResponse
+	78,  // 128: xpf.v1.BpfrxService.GetInterfaces:output_type -> xpf.v1.GetInterfacesResponse
+	81,  // 129: xpf.v1.BpfrxService.ShowInterfacesDetail:output_type -> xpf.v1.ShowInterfacesDetailResponse
+	83,  // 130: xpf.v1.BpfrxService.GetDHCPLeases:output_type -> xpf.v1.GetDHCPLeasesResponse
+	87,  // 131: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:output_type -> xpf.v1.GetDHCPClientIdentifiersResponse
+	92,  // 132: xpf.v1.BpfrxService.GetRoutes:output_type -> xpf.v1.GetRoutesResponse
+	95,  // 133: xpf.v1.BpfrxService.GetOSPFStatus:output_type -> xpf.v1.GetOSPFStatusResponse
+	97,  // 134: xpf.v1.BpfrxService.GetBGPStatus:output_type -> xpf.v1.GetBGPStatusResponse
+	99,  // 135: xpf.v1.BpfrxService.GetRIPStatus:output_type -> xpf.v1.GetRIPStatusResponse
+	101, // 136: xpf.v1.BpfrxService.GetISISStatus:output_type -> xpf.v1.GetISISStatusResponse
+	103, // 137: xpf.v1.BpfrxService.GetIPsecSA:output_type -> xpf.v1.GetIPsecSAResponse
+	113, // 138: xpf.v1.BpfrxService.GetNATPoolStats:output_type -> xpf.v1.GetNATPoolStatsResponse
+	123, // 139: xpf.v1.BpfrxService.GetNATRuleStats:output_type -> xpf.v1.GetNATRuleStatsResponse
+	126, // 140: xpf.v1.BpfrxService.GetNATDeterministic:output_type -> xpf.v1.GetNATDeterministicResponse
+	117, // 141: xpf.v1.BpfrxService.GetVRRPStatus:output_type -> xpf.v1.GetVRRPStatusResponse
+	120, // 142: xpf.v1.BpfrxService.MatchPolicies:output_type -> xpf.v1.MatchPoliciesResponse
+	105, // 143: xpf.v1.BpfrxService.Ping:output_type -> xpf.v1.PingResponse
+	107, // 144: xpf.v1.BpfrxService.Traceroute:output_type -> xpf.v1.TracerouteResponse
+	136, // 145: xpf.v1.BpfrxService.MonitorPacketDrop:output_type -> xpf.v1.MonitorPacketDropResponse
+	138, // 146: xpf.v1.BpfrxService.MonitorInterface:output_type -> xpf.v1.MonitorInterfaceResponse
+	109, // 147: xpf.v1.BpfrxService.ClearSessions:output_type -> xpf.v1.ClearSessionsResponse
+	111, // 148: xpf.v1.BpfrxService.ClearCounters:output_type -> xpf.v1.ClearCountersResponse
+	90,  // 149: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:output_type -> xpf.v1.ClearDHCPClientIdentifierResponse
+	130, // 150: xpf.v1.BpfrxService.ShowText:output_type -> xpf.v1.ShowTextResponse
+	132, // 151: xpf.v1.BpfrxService.GetSystemInfo:output_type -> xpf.v1.GetSystemInfoResponse
+	134, // 152: xpf.v1.BpfrxService.SystemAction:output_type -> xpf.v1.SystemActionResponse
+	128, // 153: xpf.v1.BpfrxService.Complete:output_type -> xpf.v1.CompleteResponse
+	144, // 154: xpf.v1.BpfrxService.GetClusterHAState:output_type -> xpf.v1.GetClusterHAStateResponse
+	101, // [101:155] is the sub-list for method output_type
+	47,  // [47:101] is the sub-list for method input_type
+	47,  // [47:47] is the sub-list for extension type_name
+	47,  // [47:47] is the sub-list for extension extendee
+	0,   // [0:47] is the sub-list for field type_name
 }
 
 func init() { file_xpf_proto_init() }
@@ -11941,7 +12062,7 @@ func file_xpf_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_xpf_proto_rawDesc), len(file_xpf_proto_rawDesc)),
-			NumEnums:      10,
+			NumEnums:      11,
 			NumMessages:   136,
 			NumExtensions: 0,
 			NumServices:   1,

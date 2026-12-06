@@ -1406,6 +1406,19 @@ contract.
   control/fabric links, not bare em0/fab* names.
   Before #3328 this RPC exposed only the flattened list and no `configured`
   flag at all.
+- `GetInterfaces` returns structured per-interface rows (`InterfaceInfo`)
+  resolved through the shared `config.InterfaceZoneBindings` verdict (#19565).
+  An interface quarantined by duplicate zone membership
+  (`INTERFACE_ZONE_QUARANTINE_STATE_DUPLICATE_MEMBERSHIP`) or by a quarantined
+  security zone — StableZoneID collision loser, reserved context name, or
+  `DroppedEnforcementChild` poison
+  (`INTERFACE_ZONE_QUARANTINE_STATE_QUARANTINED_ZONE`) — is emitted with
+  `zone == ""` (unbound, matching the dataplane's fail-closed state) plus
+  sorted `zone_quarantine_claimants` and `zone_quarantine_reason`. Cleanly
+  bound and legitimately unzoned interfaces emit
+  `INTERFACE_ZONE_QUARANTINE_STATE_NOT_QUARANTINED`; `UNKNOWN = 0` is reserved
+  for older servers that omit field 9 (same skew contract as
+  `ZoneQuarantineState`, #10531).
 - `GetScreen` enumerates the configured screen profiles. `ScreenInfo`
   carries `name`, the `checks` string list, a `map<string,int64>
   thresholds`, and `alarm_without_drop` (#15175: the profile-wide audit

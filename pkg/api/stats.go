@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	xnft "github.com/psaab/xpf/pkg/nftables"
 )
@@ -156,8 +157,9 @@ func (s *Server) ifaceStatsHandler(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	// Build interface->zone map (canonical keys, #15726).
-	ifZone := interfaceZoneMap(cfg)
+	// Resolve deterministic canonical interface->zone bindings and quarantine
+	// dispositions (#15726, #19565).
+	ifBindings := config.InterfaceZoneBindings(cfg)
 
 	var result []InterfaceStats
 	for ifName := range allInterfaceNames(cfg) {
@@ -166,10 +168,12 @@ func (s *Server) ifaceStatsHandler(w http.ResponseWriter, _ *http.Request) {
 		if err != nil {
 			continue
 		}
+		binding := ifBindings[ifName]
 		is := InterfaceStats{
-			Name:    ifName,
-			Ifindex: iface.Index,
-			Zone:    ifZone[ifName],
+			Name:           ifName,
+			Ifindex:        iface.Index,
+			Zone:           binding.Zone,
+			ZoneQuarantine: restInterfaceZoneQuarantine(binding),
 		}
 		// #3464: a per-interface counter read failure used to `continue`,
 		// dropping the whole interface row — so a degraded counter bridge made

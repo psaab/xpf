@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -231,40 +232,92 @@ func parseRefBaseUnit(ref string) (base string, unitNum int, ok bool) {
 // names, and declared dotted interface names are returned unchanged.
 // A declared dotted name outranks the parse via SplitInterfaceUnitRef.
 func canonicalInterfaceName(cfg *config.Config, ref string) string {
-	if cfg == nil {
-		return ref
-	}
-	s := cfg.SplitInterfaceUnitRef(ref)
-	if s.HasUnit {
-		if n, _, err := config.CanonicalLogicalUnit(s.UnitTok); err == nil && n == 0 {
-			return s.Base
-		}
-	}
-	return ref
+	return config.CanonicalInterfaceRowName(cfg, ref)
 }
 
-// interfaceZoneMap builds the interface->zone map keyed by canonical
+// interfaceZoneMap builds the authored interface->zone map keyed by canonical
 // name (#15726) so a zone binding written as "reth0.0" attaches to the
-// canonical "reth0" row.
+// canonical "reth0" row. Used by writeInterfacesDetail, which annotates both
+// duplicate-membership and quarantined-zone rows directly; structured JSON
+// handlers use config.InterfaceZoneBindings instead (#19565).
+//
+// Non-excluded zones take precedence over quarantined zones so a
+// lexicographically later collision loser cannot shadow a live binding, and
+// poisoned zones' retained DroppedEnforcementInterfaces stay visible so
+// writeInterfacesDetail renders their quarantine qualifier instead of omitting
+// the Zone line.
 func interfaceZoneMap(cfg *config.Config) map[string]string {
 	ifZone := make(map[string]string)
-	for zoneName, zone := range cfg.Security.Zones {
+	bound := make(map[string]bool)
+	excludedZones := config.ZoneQuarantineExclusionsForConfig(cfg)
+	zoneNames := make([]string, 0, len(cfg.Security.Zones))
+	for zoneName := range cfg.Security.Zones {
+		zoneNames = append(zoneNames, zoneName)
+	}
+	sort.Strings(zoneNames)
+	for _, zoneName := range zoneNames {
+		zone := cfg.Security.Zones[zoneName]
 		if zone == nil { // #3493: tolerant/HA-sync path may carry a nil zone value
 			continue
 		}
-		for _, ifName := range zone.Interfaces {
-			ifZone[canonicalInterfaceName(cfg, ifName)] = zoneName
+		_, excluded := excludedZones[zoneName]
+		interfaces := zone.Interfaces
+		if zone.DroppedEnforcementChild && len(zone.DroppedEnforcementInterfaces) > 0 {
+			interfaces = zone.DroppedEnforcementInterfaces
+		}
+		for _, ifName := range interfaces {
+			if ifName == "" {
+				continue
+			}
+			canon := canonicalInterfaceName(cfg, ifName)
+			if excluded {
+				if !bound[canon] && ifZone[canon] == "" {
+					ifZone[canon] = zoneName
+				}
+				continue
+			}
+			if !bound[canon] {
+				bound[canon] = true
+				ifZone[canon] = zoneName
+			}
 		}
 	}
 	return ifZone
 }
 
+// restInterfaceZoneQuarantine projects a config.InterfaceZoneBinding onto the
+// presence-safe REST InterfaceZoneQuarantineInfo payload (#19565).
+func restInterfaceZoneQuarantine(b config.InterfaceZoneBinding) *InterfaceZoneQuarantineInfo {
+	switch b.QuarantineKind {
+	case config.InterfaceZoneQuarantinedDuplicateMembership:
+		return &InterfaceZoneQuarantineInfo{
+			State:     InterfaceZoneQuarantineStateDuplicateMembership,
+			Claimants: append([]string(nil), b.Claimants...),
+			Reason:    b.Reason,
+		}
+	case config.InterfaceZoneQuarantinedZone:
+		return &InterfaceZoneQuarantineInfo{
+			State:     InterfaceZoneQuarantineStateQuarantinedZone,
+			Claimants: append([]string(nil), b.Claimants...),
+			Reason:    b.Reason,
+		}
+	default:
+		return &InterfaceZoneQuarantineInfo{
+			State: InterfaceZoneQuarantineStateNotQuarantined,
+		}
+	}
+}
+
 // allInterfaceNames returns a deduplicated set of canonical interface
 // names from both the interfaces config and zone declarations
-// (#15726: unit-0 refs collapse to their base).
+// (#15726: unit-0 refs collapse to their base; #19565: poisoned zones'
+// retained DroppedEnforcementInterfaces stay visible as unbound/quarantined).
 func allInterfaceNames(cfg *config.Config) map[string]bool {
 	names := make(map[string]bool)
 	for ifName := range cfg.Interfaces.Interfaces {
+		if ifName == "" {
+			continue
+		}
 		names[canonicalInterfaceName(cfg, ifName)] = true
 	}
 	for _, zone := range cfg.Security.Zones {
@@ -272,7 +325,18 @@ func allInterfaceNames(cfg *config.Config) map[string]bool {
 			continue
 		}
 		for _, ifName := range zone.Interfaces {
+			if ifName == "" {
+				continue
+			}
 			names[canonicalInterfaceName(cfg, ifName)] = true
+		}
+		if zone.DroppedEnforcementChild {
+			for _, ifName := range zone.DroppedEnforcementInterfaces {
+				if ifName == "" {
+					continue
+				}
+				names[canonicalInterfaceName(cfg, ifName)] = true
+			}
 		}
 	}
 	return names

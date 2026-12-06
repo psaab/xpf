@@ -26,13 +26,24 @@ func interfaceUnitKernelName(physName string, vlanID int) string {
 	return kernelName
 }
 
+func grpcInterfaceZoneQuarantineState(kind config.InterfaceZoneQuarantineKind) pb.InterfaceZoneQuarantineState {
+	switch kind {
+	case config.InterfaceZoneQuarantinedDuplicateMembership:
+		return pb.InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_DUPLICATE_MEMBERSHIP
+	case config.InterfaceZoneQuarantinedZone:
+		return pb.InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_QUARANTINED_ZONE
+	default:
+		return pb.InterfaceZoneQuarantineState_INTERFACE_ZONE_QUARANTINE_STATE_NOT_QUARANTINED
+	}
+}
+
 func (s *Server) GetInterfaces(_ context.Context, _ *pb.GetInterfacesRequest) (*pb.GetInterfacesResponse, error) {
 	cfg := s.store.ActiveConfig()
 	if cfg == nil {
 		return &pb.GetInterfacesResponse{}, nil
 	}
 
-	ifZone := interfaceZoneMap(cfg)
+	ifBindings := config.InterfaceZoneBindings(cfg)
 
 	resp := &pb.GetInterfacesResponse{}
 	for ifName := range allInterfaceNames(cfg) {
@@ -43,9 +54,15 @@ func (s *Server) GetInterfaces(_ context.Context, _ *pb.GetInterfacesRequest) (*
 		// kernel ifindex. Matches REST /interfaces (pkg/api/interfaces.go)
 		// and the Prometheus collector. See #1565, #3460.
 		iface, err := net.InterfaceByName(cfg.ResolveKernelIfName(ifName))
+		binding := ifBindings[ifName]
 		ii := &pb.InterfaceInfo{
-			Name: ifName,
-			Zone: ifZone[ifName],
+			Name:                ifName,
+			Zone:                binding.Zone,
+			ZoneQuarantineState: grpcInterfaceZoneQuarantineState(binding.QuarantineKind),
+		}
+		if binding.QuarantineKind != config.InterfaceZoneNotQuarantined {
+			ii.ZoneQuarantineClaimants = append([]string(nil), binding.Claimants...)
+			ii.ZoneQuarantineReason = binding.Reason
 		}
 		if err == nil {
 			ii.Ifindex = int32(iface.Index)

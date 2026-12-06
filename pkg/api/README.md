@@ -136,6 +136,18 @@ destination rule`, unknown selectors deny), matching the gRPC charges for
     UID. `/health` is unaffected either way.
 - `GET /api/v1/...` — REST mirrors of the gRPC API: sessions, routes,
   NAT, DHCP, IPsec, VRRP, OSPF, BGP, etc.
+  - `GET /api/v1/interfaces` and `GET /api/v1/statistics/interfaces`
+    (`InterfaceStats`, types.go) resolve each interface's security-zone binding
+    through the shared `config.InterfaceZoneBindings` verdict (#19565). A
+    quarantined interface — either duplicate zone membership
+    (`duplicate_membership`) or membership in a quarantined zone (StableZoneID
+    collision loser, reserved context name, or `DroppedEnforcementChild`
+    poison: `quarantined_zone`) — is emitted with `zone` empty (omitted in
+    JSON, matching the dataplane's unbound/fail-closed posture) and an
+    explicit `zone_quarantine` object naming `state`, sorted `claimants`, and
+    `reason`. Cleanly bound and legitimately unzoned rows emit
+    `zone_quarantine: {"state": "not_quarantined"}`; an omitted
+    `zone_quarantine` key represents UNKNOWN from a pre-#19565 server.
   - `GET /api/v1/interfaces/detail` reports interface security-zone
     membership. A duplicate membership leaves the interface unbound in both
     zones and renders `Zone: (none) [UNBOUND — claimed by zones ...]`, never

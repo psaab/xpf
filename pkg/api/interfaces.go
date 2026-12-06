@@ -19,8 +19,9 @@ func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	// Build interface->zone map (canonical keys, #15726).
-	ifZone := interfaceZoneMap(cfg)
+	// Resolve deterministic canonical interface->zone bindings and quarantine
+	// dispositions (#15726, #19565).
+	ifBindings := config.InterfaceZoneBindings(cfg)
 
 	var result []InterfaceStats
 	for ifName := range allInterfaceNames(cfg) {
@@ -30,9 +31,11 @@ func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 		// (reth0, fab0, irb.0, gr-0/0/0.0) that don't directly map
 		// to a kernel ifindex. See #1565.
 		iface, err := net.InterfaceByName(cfg.ResolveKernelIfName(ifName))
+		binding := ifBindings[ifName]
 		is := InterfaceStats{
-			Name: ifName,
-			Zone: ifZone[ifName],
+			Name:           ifName,
+			Zone:           binding.Zone,
+			ZoneQuarantine: restInterfaceZoneQuarantine(binding),
 		}
 		if err == nil {
 			is.Ifindex = iface.Index

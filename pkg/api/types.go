@@ -109,7 +109,34 @@ type InterfaceStats struct {
 	// it mirrors gRPC InterfaceInfo.unavailable + the Prometheus
 	// xpf_interface_counter_read_errors_total counter.
 	Unavailable bool `json:"unavailable,omitempty"`
+	// ZoneQuarantine is a presence-safe structured zone-binding quarantine
+	// verdict (#19565), mirroring ZoneInfo.Quarantine (#10531) and gRPC
+	// InterfaceInfo.zone_quarantine_*. A nil pointer / omitted key means
+	// UNKNOWN (an older server that predates this field). New servers always
+	// populate it on every emitted row: State is "not_quarantined",
+	// "duplicate_membership", or "quarantined_zone". When quarantined, Zone is
+	// empty (the dataplane binds the interface to no zone and fails it closed),
+	// Claimants lists the sorted claiming or quarantined zone name(s), and
+	// Reason carries the operator-facing verdict from pkg/config.
+	ZoneQuarantine *InterfaceZoneQuarantineInfo `json:"zone_quarantine,omitempty"`
 }
+
+// InterfaceZoneQuarantineInfo is the REST projection of the structured
+// interface zone-binding quarantine verdict (#19565). The parent
+// InterfaceStats.ZoneQuarantine pointer is the presence gate: an omitted
+// `zone_quarantine` key means UNKNOWN from an older server. New servers emit
+// one of the three explicit states below.
+type InterfaceZoneQuarantineInfo struct {
+	State     string   `json:"state"`
+	Claimants []string `json:"claimants,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+}
+
+const (
+	InterfaceZoneQuarantineStateNotQuarantined      = "not_quarantined"
+	InterfaceZoneQuarantineStateDuplicateMembership = "duplicate_membership"
+	InterfaceZoneQuarantineStateQuarantinedZone     = "quarantined_zone"
+)
 
 // ZoneInfo holds zone configuration and counter data.
 type ZoneInfo struct {

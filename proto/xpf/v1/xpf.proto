@@ -900,6 +900,23 @@ message InterfaceInfo {
   // REST /stats/interfaces, REST /interfaces, and the Prometheus
   // xpf_interface_counter_read_errors_total counter (#3464).
   bool unavailable = 8;
+  // zone_quarantine_state (#19565) reports whether this interface's
+  // security-zone binding was quarantined from dataplane enforcement
+  // (leaving it unbound and failing closed). NOT_QUARANTINED means the
+  // interface is either cleanly bound to `zone` or legitimately unzoned
+  // (`zone == ""`). UNKNOWN=0 means an old server omitted the field;
+  // clients MUST fall back to their pre-#19565 rendering and MUST never
+  // treat UNKNOWN as not-quarantined.
+  InterfaceZoneQuarantineState zone_quarantine_state = 9;
+  // zone_quarantine_claimants (#19565) lists the sorted security-zone names
+  // responsible for quarantine: the contesting zones for
+  // DUPLICATE_MEMBERSHIP, or the quarantined zone name(s) for
+  // QUARANTINED_ZONE. Empty for UNKNOWN and NOT_QUARANTINED.
+  repeated string zone_quarantine_claimants = 10;
+  // zone_quarantine_reason (#19565) carries the operator-facing verdict
+  // from pkg/config when zone_quarantine_state is DUPLICATE_MEMBERSHIP or
+  // QUARANTINED_ZONE. Empty for UNKNOWN and NOT_QUARANTINED.
+  string zone_quarantine_reason = 11;
 }
 
 message ShowInterfacesDetailRequest {
@@ -1675,6 +1692,33 @@ enum ZoneQuarantineState {
   // and per_zone_counter_availability is UNAVAILABLE: the server never
   // publishes the survivor's volume under the loser.
   ZONE_QUARANTINE_STATE_QUARANTINED = 2;
+}
+
+// InterfaceZoneQuarantineState reports whether an interface's security-zone
+// binding was quarantined from dataplane enforcement (#19565), leaving it
+// unbound (`InterfaceInfo.zone == ""`) and failing closed.
+//
+// UNKNOWN IS 0 ON PURPOSE (same skew argument as ZoneQuarantineState,
+// #10531): an old server omits the field and it decodes to UNKNOWN; clients
+// MUST NOT interpret UNKNOWN as clean/not-quarantined.
+enum InterfaceZoneQuarantineState {
+  // The server did not say. An old server omits the field entirely and it
+  // decodes here. Clients MUST fall back to their pre-#19565 rendering.
+  INTERFACE_ZONE_QUARANTINE_STATE_UNKNOWN = 0;
+  // The interface's zone binding is not quarantined (either cleanly bound
+  // to `zone` or legitimately unzoned with `zone == ""`).
+  INTERFACE_ZONE_QUARANTINE_STATE_NOT_QUARANTINED = 1;
+  // The interface is claimed by multiple security zones (duplicate
+  // membership, #3072/#16556). `zone` is empty (unbound in the dataplane,
+  // fails closed); `zone_quarantine_claimants` lists the sorted claiming
+  // zones and `zone_quarantine_reason` carries the operator-facing verdict.
+  INTERFACE_ZONE_QUARANTINE_STATE_DUPLICATE_MEMBERSHIP = 2;
+  // The interface's authored security zone is quarantined (StableZoneID
+  // collision loser, reserved context name, or DroppedEnforcementChild
+  // poison). `zone` is empty (unbound in the dataplane, fails closed);
+  // `zone_quarantine_claimants` lists the sorted quarantined zone name(s)
+  // and `zone_quarantine_reason` carries the operator-facing verdict.
+  INTERFACE_ZONE_QUARANTINE_STATE_QUARANTINED_ZONE = 3;
 }
 
 // ZoneScreenDisposition (#16568) reports whether a zone's screen

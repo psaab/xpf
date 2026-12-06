@@ -29,40 +29,19 @@ import (
 // dotted interface names are returned unchanged (a declared dotted
 // name outranks the parse via SplitInterfaceUnitRef).
 func canonicalInterfaceName(cfg *config.Config, ref string) string {
-	if cfg == nil {
-		return ref
-	}
-	s := cfg.SplitInterfaceUnitRef(ref)
-	if s.HasUnit {
-		if n, _, err := config.CanonicalLogicalUnit(s.UnitTok); err == nil && n == 0 {
-			return s.Base
-		}
-	}
-	return ref
-}
-
-// interfaceZoneMap builds the interface->zone map keyed by canonical
-// name (#15726) so a zone binding written as "reth0.0" attaches to the
-// canonical "reth0" row.
-func interfaceZoneMap(cfg *config.Config) map[string]string {
-	ifZone := make(map[string]string)
-	for zoneName, zone := range cfg.Security.Zones {
-		if zone == nil { // #3493: tolerant/HA-sync path may carry a nil zone value
-			continue
-		}
-		for _, ifName := range zone.Interfaces {
-			ifZone[canonicalInterfaceName(cfg, ifName)] = zoneName
-		}
-	}
-	return ifZone
+	return config.CanonicalInterfaceRowName(cfg, ref)
 }
 
 // allInterfaceNames returns a deduplicated set of canonical interface
 // names from both the interfaces config and zone declarations
-// (#15726: unit-0 refs collapse to their base).
+// (#15726: unit-0 refs collapse to their base; #19565: poisoned zones'
+// retained DroppedEnforcementInterfaces stay visible as unbound/quarantined).
 func allInterfaceNames(cfg *config.Config) map[string]bool {
 	names := make(map[string]bool)
 	for ifName := range cfg.Interfaces.Interfaces {
+		if ifName == "" {
+			continue
+		}
 		names[canonicalInterfaceName(cfg, ifName)] = true
 	}
 	for _, zone := range cfg.Security.Zones {
@@ -70,7 +49,18 @@ func allInterfaceNames(cfg *config.Config) map[string]bool {
 			continue
 		}
 		for _, ifName := range zone.Interfaces {
+			if ifName == "" {
+				continue
+			}
 			names[canonicalInterfaceName(cfg, ifName)] = true
+		}
+		if zone.DroppedEnforcementChild {
+			for _, ifName := range zone.DroppedEnforcementInterfaces {
+				if ifName == "" {
+					continue
+				}
+				names[canonicalInterfaceName(cfg, ifName)] = true
+			}
 		}
 	}
 	return names
