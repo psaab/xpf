@@ -1114,6 +1114,15 @@ type compileOpts struct {
 	// the over-long key fail-closed instead of rendering a line
 	// ospfd truncates forever.
 	lenientOSPFKeyLength16628 bool
+	// lenientBGPAuthKeyLength19296 downgrades the #19296 BGP authentication-key
+	// >80-byte rejection to a warning on tolerant load / peer-sync (#1960);
+	// pkg/frr excludes the offending neighbor fail-closed in validNeighbors.
+	lenientBGPAuthKeyLength19296 bool
+	// lenientISISAuthKeyLength19296 downgrades the #19296 IS-IS
+	// authentication-key >254-byte rejection to a warning on tolerant load /
+	// peer-sync (#1960); pkg/frr withholds the offending stanza/interface
+	// fail-closed.
+	lenientISISAuthKeyLength19296 bool
 	// lenientOSPFMD5DuplicateKey15935 downgrades a same-ID OSPF MD5
 	// restatement with a different key to a warning on tolerant load /
 	// peer-sync (#15935); the first key wins deterministically.
@@ -4111,6 +4120,8 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientOSPFMD5DuplicateKey15935 = true
 	o.lenientOSPFAuthKeyPresence14397 = true
 	o.lenientOSPFKeyLength16628 = true
+	o.lenientBGPAuthKeyLength19296 = true
+	o.lenientISISAuthKeyLength19296 = true
 	o.lenientISISMetric11823 = true
 	o.lenientBGPPrefixLimit11793 = true
 	o.lenientBGPSAFI11815 = true

@@ -27,6 +27,35 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		return
 	}
 	if bgp != nil && bgp.LocalAS > 0 {
+		// #14977/#19296: enforce fail-closed BGP password exclusion here as
+		// well as in generateProtocolsSection19329 so any direct caller of
+		// renderBGP16125 can never emit remote-as, AF activation, RR outbound
+		// policy, or BFD for a neighbor whose configured password is
+		// unrenderable or exceeds MaxBGPAuthKeyLen (80 bytes).
+		if len(validNeighbors) > 0 {
+			filtered := make([]*config.BGPNeighbor, 0, len(validNeighbors))
+			for _, n := range validNeighbors {
+				if n == nil {
+					continue
+				}
+				if n.AuthPassword.Reveal() != "" {
+					tok, ok := authTokenOrOmit("bgp", &n.AuthPassword)
+					if !ok {
+						slog.Warn("frr: omitting BGP neighbor with an unrenderable authentication password; refusing to establish it unauthenticated (#14977)",
+							"neighbor", sanitizeFRRValue(n.Address))
+						continue
+					}
+					if len(tok) > config.MaxBGPAuthKeyLen {
+						slog.Warn("frr: omitting BGP neighbor with an authentication password exceeding the 80-byte maximum accepted by bgpd; refusing to establish it unauthenticated or break frr-reload (#19296)",
+							"neighbor", sanitizeFRRValue(n.Address),
+							"key_len", len(tok), "max", config.MaxBGPAuthKeyLen)
+						continue
+					}
+				}
+				filtered = append(filtered, n)
+			}
+			validNeighbors = filtered
+		}
 		// #19329: when direct callers omit section-wide carved sets,
 		// derive instance-local carved sets so dual-use carved export +
 		// import still resolves to the non-carved BGP import alias.

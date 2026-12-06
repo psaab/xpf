@@ -1578,8 +1578,7 @@ The fix is split, mirroring #9105/#14398/#14977:
 
 The bound counts **characters (runes)**, matching the operator-visible
 length. Only the RIP key is capped by #15013: OSPF keys are capped by
-#16628 below; IS-IS/BGP keys render through different FRR commands and
-are deliberately untouched by either gate. Neighbouring legitimate
+#16628 below, and BGP/IS-IS keys are capped by #19296 below. Neighbouring legitimate
 behaviour is unchanged — a 16-character key (md5 or simple/text), a
 short key, and the no-auth shape render byte-identically.
 
@@ -1631,7 +1630,49 @@ still fail strict validation under #15051. The byte bound applies to the
 plaintext ospfd would hold. Neighbouring legitimate behaviour is
 unchanged — a 16-byte MD5 key, an 8-byte simple-password, a short key,
 and the no-auth shape render byte-identically. Only OSPF keys are capped
-here: RIP is #15013's gate, and IS-IS/BGP keys are deliberately untouched.
+here: RIP is #15013's gate, and BGP/IS-IS keys are capped by #19296 below.
+
+### `protocols bgp` (80 bytes) and `protocols isis` (254 bytes) `authentication-key` bounds (#19296)
+
+Linux `TCP_MD5SIG_MAXKEYLEN` and FRR `bgpd`'s `PEER_PASSWORD_MAXLEN` cap a
+BGP TCP-MD5 password (`neighbor <addr> password <key>`) at **80 bytes**.
+Because `neighbor <addr> remote-as <as>` is emitted before the password
+line, an 81+ byte key committed strict-clean, failed `bgpd`'s password
+command on every `frr-reload`, and left the peer configured **without
+TCP-MD5** while reload convergence stayed permanently broken. Similarly,
+ISO 10589 / RFC 5304 caps the IS-IS Authentication TLV payload at 255 octets
+minus the 1-byte authentication type = **254 bytes**, and FRR `isisd`
+constrains `area-password`, `domain-password`, and `isis password` to
+**1..254 bytes**.
+
+The fix mirrors #15013 (RIP), #16628/#17680 (OSPF), and #14977:
+
+- **Commit (strict)**: the schema leaves at `protocols bgp`, `protocols bgp
+  group`, and `protocols bgp group <g> neighbor` carry
+  `ValidateBGPAuthKeyLength` (`ValueIdentifier`, 1..80 bytes; `scalar`
+  removed per #16163 R7 because typed leaves already own arity), and both
+  `protocols isis` and `protocols isis interface` `authentication-key`
+  leaves carry `ValidateISISAuthKeyLength` (`ValueIdentifier`, 1..254 bytes)
+  — shared by global, routing-instance, and `groups` subtrees via
+  `schemaProtocols`. The compiled gates `validateBGPAuthKeyLengthStrict`
+  (checking compiled neighbors plus unused/overridden bgp/group AST leaves)
+  and `validateISISAuthKeyLengthStrict` enforce the same byte bounds after
+  `decodeJunos9AtCompile` (#15051), globally and per routing instance.
+  Neither errors nor warnings ever disclose the key value.
+- **Tolerant load / HA sync (#1960)**: the compiled gates downgrade to
+  warnings (`lenientBGPAuthKeyLength19296`, `lenientISISAuthKeyLength19296`)
+  so an already-persisted config still boots.
+- **Render belts (`pkg/frr`)**: an over-long (>80-byte post-`$9$`-decode)
+  BGP password excludes the neighbor fail-closed in `validNeighbors` (no
+  `remote-as`, no address-family activation, no RR outbound policy, no BFD
+  peer, across default and VRF instances), and `renderBGP16125` repeats
+  the same full-neighbor exclusion at entry so even direct callers cannot
+  fail open. An over-long (>254-byte post-`$9$`-decode) IS-IS global key
+  withholds the entire `router isis` stanza and its interfaces, while an
+  over-long per-interface key withholds only that interface.
+
+Both bounds count **bytes** (not runes) of the **post-`$9$`-decode**
+plaintext, matching the fixed-width byte buffers in Linux and FRR.
 
 ### `protocols isis interface <if> level` — the PER-INTERFACE circuit type (#8450)
 

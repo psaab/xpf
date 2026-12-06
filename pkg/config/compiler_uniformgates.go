@@ -22,7 +22,7 @@ import "fmt"
 // artefacts of execution order, not priority contracts, except where explicitly
 // pinned by NAT registry #16145 and RI-collision precedence tests #9821.
 // Current execution order of the newer gates is:
-// #11794 -> #14397 -> #16628/#17680 -> #15935 -> #11823 -> #12089 -> #15001 -> #15278 -> #15717 -> #12217 -> #16770.
+// #11794 -> #14397 -> #16628/#17680 -> #19296 -> #15935 -> #11823 -> #12089 -> #15001 -> #15278 -> #15717 -> #12217 -> #16770.
 func runUniformGates(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 	if err := runUniformGatesCoSPlatform(tree, cfg, opts); err != nil {
 		return err
@@ -185,6 +185,21 @@ func runUniformGates(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 	// so the bound applies to decoded plaintext. Tolerant loads preserve the
 	// config with a warning; the renderer withholds the over-long key.
 	if w, err := validateOSPFKeyLengthStrict(cfg, opts.lenientOSPFKeyLength16628); err != nil {
+		return err
+	} else {
+		cfg.Warnings = append(cfg.Warnings, w...)
+	}
+	// #19296 rejects BGP authentication-keys over 80 bytes (Linux
+	// TCP_MD5SIG_MAXKEYLEN / FRR bgpd PEER_PASSWORD_MAXLEN) and IS-IS
+	// authentication-keys over 254 bytes (ISO 10589 / FRR isisd YANG
+	// 1..254). Runs after decodeJunos9AtCompile (#15051) so bounds apply
+	// to decoded plaintext. Tolerant loads warn; pkg/frr fails closed.
+	if w, err := validateBGPAuthKeyLengthStrict(tree, cfg, opts.lenientBGPAuthKeyLength19296); err != nil {
+		return err
+	} else {
+		cfg.Warnings = append(cfg.Warnings, w...)
+	}
+	if w, err := validateISISAuthKeyLengthStrict(cfg, opts.lenientISISAuthKeyLength19296); err != nil {
 		return err
 	} else {
 		cfg.Warnings = append(cfg.Warnings, w...)

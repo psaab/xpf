@@ -268,9 +268,23 @@ func (m *Manager) generateProtocolsSection19329(ospf *config.OSPFConfig, ospfv3 
 			// the unauthenticated-session window, and every loop below
 			// inherits the exclusion so none can activate it.
 			if n.AuthPassword.Reveal() != "" {
-				if _, ok := authTokenOrOmit("bgp", &n.AuthPassword); !ok {
+				tok, ok := authTokenOrOmit("bgp", &n.AuthPassword)
+				if !ok {
 					slog.Warn("frr: omitting BGP neighbor with an unrenderable authentication password; refusing to establish it unauthenticated (#14977)",
 						"neighbor", sanitizeFRRValue(n.Address))
+					continue
+				}
+				// #19296: Linux TCP_MD5SIG_MAXKEYLEN and FRR bgpd
+				// PEER_PASSWORD_MAXLEN cap the TCP-MD5 password at 80 bytes.
+				// Emitting remote-as + an 81+ byte password makes bgpd apply
+				// remote-as and reject password, leaving the peer configured
+				// passwordless and breaking every frr-reload. Fail closed at
+				// this single exclusion point (covering declaration, AF
+				// activation, RR outbound-policy, and BFD peers).
+				if len(tok) > config.MaxBGPAuthKeyLen {
+					slog.Warn("frr: omitting BGP neighbor with an authentication password exceeding the 80-byte maximum accepted by bgpd; refusing to establish it unauthenticated or break frr-reload (#19296)",
+						"neighbor", sanitizeFRRValue(n.Address),
+						"key_len", len(tok), "max", config.MaxBGPAuthKeyLen)
 					continue
 				}
 			}

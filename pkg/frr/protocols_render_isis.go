@@ -45,6 +45,7 @@ func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, v
 		// Absent type + key keeps the #9105 plaintext render, and the
 		// no-auth-at-all shape is untouched.
 		isisGlobalAuthBad14977 := false
+		isisGlobalAuthTooLong19296 := false
 		var isisGlobalTok14977 string
 		if isis.AuthKey.Reveal() == "" && !config.AuthTypeAbsent(isis.AuthType) {
 			isisGlobalAuthBad14977 = true
@@ -53,35 +54,61 @@ func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, v
 			if config.AuthTypeUnrecognized(isis.AuthType) {
 				isisGlobalAuthBad14977 = true
 			} else if tok, ok := authTokenOrOmit("isis-global", &isis.AuthKey); ok {
-				isisGlobalTok14977 = tok
+				// #19296: FRR isisd constrains area-password / domain-password
+				// to 1..254 bytes (ISO 10589 Auth TLV). Fail closed on the
+				// enclosing IS-IS stanza rather than activating unauthenticated
+				// or breaking every frr-reload.
+				if len(tok) > config.MaxISISAuthKeyLen {
+					slog.Warn("frr: omitting IS-IS stanza; area/domain authentication-key exceeds the 254-byte maximum accepted by isisd; refusing to activate IS-IS unauthenticated or break frr-reload (#19296)",
+						"key_len", len(tok), "max", config.MaxISISAuthKeyLen)
+					isisGlobalAuthBad14977 = true
+					isisGlobalAuthTooLong19296 = true
+				} else {
+					isisGlobalTok14977 = tok
+				}
 			} else {
 				isisGlobalAuthBad14977 = true
 			}
 		}
 		isisIfaceAuthBad14977 := make(map[string]bool, len(isis.Interfaces))
+		isisIfaceAuthTooLong19296 := make(map[string]bool, len(isis.Interfaces))
 		isisIfaceTok14977 := make(map[string]string, len(isis.Interfaces))
-		for _, iface := range isis.Interfaces {
-			if iface == nil {
-				continue
-			}
-			bad := false
-			if iface.AuthKey.Reveal() == "" && !config.AuthTypeAbsent(iface.AuthType) {
-				bad = true
-			}
-			if iface.AuthKey.Reveal() != "" {
-				if config.AuthTypeUnrecognized(iface.AuthType) {
-					bad = true
-				} else if tok, ok := authTokenOrOmit("isis-interface", &iface.AuthKey); ok {
-					isisIfaceTok14977[iface.Name] = tok
-				} else {
+		if !isisGlobalAuthBad14977 {
+			for _, iface := range isis.Interfaces {
+				if iface == nil || iface.Disable {
+					continue
+				}
+				bad := false
+				if iface.AuthKey.Reveal() == "" && !config.AuthTypeAbsent(iface.AuthType) {
 					bad = true
 				}
-			}
-			if bad {
-				isisIfaceAuthBad14977[iface.Name] = true
+				if iface.AuthKey.Reveal() != "" {
+					if config.AuthTypeUnrecognized(iface.AuthType) {
+						bad = true
+					} else if tok, ok := authTokenOrOmit("isis-interface", &iface.AuthKey); ok {
+						// #19296: FRR isisd constrains `isis password` to 1..254
+						// bytes (ISO 10589 Auth TLV). Fail closed on this
+						// interface; healthy global and sibling interfaces still
+						// render.
+						if len(tok) > config.MaxISISAuthKeyLen {
+							slog.Warn("frr: omitting IS-IS interface; authentication-key exceeds the 254-byte maximum accepted by isisd; refusing to activate it unauthenticated or break frr-reload (#19296)",
+								"interface", sanitizeFRRValue(iface.Name),
+								"key_len", len(tok), "max", config.MaxISISAuthKeyLen)
+							bad = true
+							isisIfaceAuthTooLong19296[iface.Name] = true
+						} else {
+							isisIfaceTok14977[iface.Name] = tok
+						}
+					} else {
+						bad = true
+					}
+				}
+				if bad {
+					isisIfaceAuthBad14977[iface.Name] = true
+				}
 			}
 		}
-		if isisGlobalAuthBad14977 {
+		if isisGlobalAuthBad14977 && !isisGlobalAuthTooLong19296 {
 			slog.Warn("frr: omitting the IS-IS stanza; its authentication cannot be rendered — "+
 				"refusing to activate IS-IS unauthenticated (#14977)",
 				"authentication_type", sanitizeFRRValue(isis.AuthType))
@@ -198,9 +225,11 @@ func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, v
 					continue
 				}
 				if isisIfaceAuthBad14977[iface.Name] {
-					slog.Warn("frr: omitting IS-IS interface; its authentication cannot be rendered — "+
-						"refusing to activate it unauthenticated (#14977)",
-						"interface", sanitizeFRRValue(iface.Name), "authentication_type", sanitizeFRRValue(iface.AuthType))
+					if !isisIfaceAuthTooLong19296[iface.Name] {
+						slog.Warn("frr: omitting IS-IS interface; its authentication cannot be rendered — "+
+							"refusing to activate it unauthenticated (#14977)",
+							"interface", sanitizeFRRValue(iface.Name), "authentication_type", sanitizeFRRValue(iface.AuthType))
+					}
 					continue
 				}
 				fmt.Fprintf(b, "interface %s\n", iface.Name)
