@@ -8,17 +8,18 @@ import (
 	"time"
 )
 
-// Managed service-file reload debt (#6800).
+// Managed service-file reload and convergence debt (#6800, #19524).
 //
-// Two of the daemon's managed-file appliers converge an on-disk service
-// configuration and then gate a RUNTIME reload on "did the file set actually
-// change":
+// Several of the daemon's managed-file appliers converge on-disk service or
+// trust files and (for services) gate a RUNTIME reload on "did the file set
+// actually change":
 //
 //   - applySyslogFiles     -> reconcileSyslogDropins  -> systemctl restart rsyslog
+//                             (#19524 also tracks rsyslog-files drop-in debt)
 //   - applySystemNTP       -> reconcileManagedFile    -> chronyc reload sources /
 //                                                        systemctl reload chrony
-//   - applySSHConfig       -> remove the sshd drop-in -> systemctl reload sshd
-//                             (the REMOVAL branch only — see below)
+//   - applySSHConfig       -> remove/update sshd drop-in -> systemctl reload sshd
+//   - applySSHKnownHosts   -> write/remove+SyncDir ssh_known_hosts (#19524)
 //
 // The gate is correct for the steady state — it is what stops every commit from
 // bouncing rsyslog — but before this change it also ERASED the debt created by a
@@ -71,6 +72,10 @@ type serviceReloadDebt struct {
 	// rsyslogRestart: the managed /etc/rsyslog.d/10-xpf-* drop-ins are on disk
 	// but `systemctl restart rsyslog` has not succeeded since they were written.
 	rsyslogRestart bool
+	// rsyslogFiles: reconciling /etc/rsyslog.d/10-xpf-* failed (ReadDir,
+	// Remove of a stale drop-in, or WriteFileAtomic), so on-disk drop-ins have
+	// not converged and full file reconciliation + restart is still owed (#19524).
+	rsyslogFiles bool
 	// chronySources: /etc/chrony/sources.d/xpf.sources is on disk but
 	// `chronyc reload sources` has not succeeded since it was written.
 	chronySources bool
@@ -82,14 +87,32 @@ type serviceReloadDebt struct {
 	// `systemctl reload sshd` has not succeeded since, so the running sshd is
 	// still enforcing the previous drop-in.
 	sshdReload bool
+	// sshKnownHosts: /etc/ssh/ssh_known_hosts write, removal, or removal-dir
+	// SyncDir failed (#19524). While true, remote config archival fails closed
+	// rather than trusting potentially stale or revoked host keys.
+	sshKnownHosts bool
+	// sshKnownHostsSyncDir: a managed ssh_known_hosts unlink succeeded but the
+	// trailing parent-dir fsync failed; retries still owe SyncDir even though
+	// the file itself is already absent.
+	sshKnownHostsSyncDir bool
+
+	// Fallback desired-state snapshots captured on failure for store-less
+	// direct unit fixtures (when liveConfig12169() == nil). Production always
+	// prefers liveConfig12169(). Cleared when the corresponding debt discharges.
+	rsyslogDesiredSet       bool
+	rsyslogDesired          map[string]string
+	sshKnownHostsDesiredSet bool
+	sshKnownHostsDesired    string
 
 	// Monotonic per-leg failure counts. A gauge stuck at 1 says "not converged";
 	// these say whether the retry owner is RUNNING and failing (count climbing)
 	// or wedged (count flat) — the distinction #6802 made for its own debt.
 	rsyslogFailures         uint64
+	rsyslogFilesFailures    uint64
 	chronySourcesFailures   uint64
 	chronyThresholdFailures uint64
 	sshdFailures            uint64
+	sshKnownHostsFailures   uint64
 	// #9073: sshd `-t` VALIDATION failures, counted separately from reload
 	// failures on purpose.
 	//
@@ -119,11 +142,14 @@ type serviceReloadDebt struct {
 // string literal.
 const (
 	svcReloadRsyslog         = "rsyslog"
+	svcReloadRsyslogFiles    = "rsyslog-files"
 	svcReloadChronySources   = "chrony-sources"
 	svcReloadChronyThreshold = "chrony-threshold"
 	svcReloadSSHD            = "sshd"
 	// #9073: the sshd `-t` validation leg, distinct from the reload leg.
 	svcReloadSSHDValidate = "sshd-validate"
+	// #19524: SSH known-hosts trust file convergence leg.
+	svcReloadSSHKnownHosts = "ssh-known-hosts"
 )
 
 // noteRsyslogRestartResult records the outcome of one `systemctl restart
@@ -145,6 +171,97 @@ func (d *Daemon) rsyslogRestartOwed() bool {
 	d.svcReloadDebt.mu.Lock()
 	defer d.svcReloadDebt.mu.Unlock()
 	return d.svcReloadDebt.rsyslogRestart
+}
+
+// noteRsyslogFilesResult records the outcome of reconciling the managed
+// rsyslog drop-in files (#19524). Failure latches file-convergence debt and
+// retains a clone of desired as a store-less retry fallback; success discharges
+// the debt and releases the fallback map.
+func (d *Daemon) noteRsyslogFilesResult(err error, desired map[string]string) {
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	d.svcReloadDebt.rsyslogFiles = err != nil
+	if err != nil {
+		d.svcReloadDebt.rsyslogFilesFailures++
+		cloned := make(map[string]string, len(desired))
+		for k, v := range desired {
+			cloned[k] = v
+		}
+		d.svcReloadDebt.rsyslogDesired = cloned
+		d.svcReloadDebt.rsyslogDesiredSet = true
+	} else {
+		d.svcReloadDebt.rsyslogDesired = nil
+		d.svcReloadDebt.rsyslogDesiredSet = false
+	}
+}
+
+// rsyslogFilesOwed reports whether rsyslog drop-in file reconciliation is
+// still owed (#19524).
+func (d *Daemon) rsyslogFilesOwed() bool {
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	return d.svcReloadDebt.rsyslogFiles
+}
+
+// rsyslogDesiredSnapshot returns a cloned desired drop-in map for the
+// store-less retry fallback.
+func (d *Daemon) rsyslogDesiredSnapshot() (map[string]string, bool) {
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	if !d.svcReloadDebt.rsyslogDesiredSet {
+		return nil, false
+	}
+	cloned := make(map[string]string, len(d.svcReloadDebt.rsyslogDesired))
+	for k, v := range d.svcReloadDebt.rsyslogDesired {
+		cloned[k] = v
+	}
+	return cloned, true
+}
+
+// noteSSHKnownHostsResult records the outcome of reconciling sshKnownHostsPath
+// (#19524). Failure latches trust convergence debt (blocking remote config
+// archival until cleared); success discharges it.
+func (d *Daemon) noteSSHKnownHostsResult(err error, syncDirOwed bool, desiredContent string) {
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	d.svcReloadDebt.sshKnownHosts = err != nil
+	if err != nil {
+		// #19524: preserve an outstanding post-unlink SyncDir debt across any
+		// intervening ReadFile/Remove/WriteFileAtomic error; only a clean
+		// convergence (err == nil) discharges it.
+		d.svcReloadDebt.sshKnownHostsSyncDir = d.svcReloadDebt.sshKnownHostsSyncDir || syncDirOwed
+		d.svcReloadDebt.sshKnownHostsFailures++
+		d.svcReloadDebt.sshKnownHostsDesiredSet = true
+		d.svcReloadDebt.sshKnownHostsDesired = desiredContent
+	} else {
+		d.svcReloadDebt.sshKnownHostsSyncDir = false
+		d.svcReloadDebt.sshKnownHostsDesiredSet = false
+		d.svcReloadDebt.sshKnownHostsDesired = ""
+	}
+}
+
+// sshKnownHostsOwed reports whether SSH known-hosts convergence is still owed
+// (#19524). Consulted by archiveSingleSiteAttempt / scpArchiveTransfer to fail
+// closed while on-disk trust may still hold a revoked host key.
+func (d *Daemon) sshKnownHostsOwed() bool {
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	return d.svcReloadDebt.sshKnownHosts
+}
+
+func (d *Daemon) sshKnownHostsSyncDirOwed() bool {
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	return d.svcReloadDebt.sshKnownHostsSyncDir
+}
+
+func (d *Daemon) sshKnownHostsDesiredSnapshot() (string, bool) {
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	if !d.svcReloadDebt.sshKnownHostsDesiredSet {
+		return "", false
+	}
+	return d.svcReloadDebt.sshKnownHostsDesired, true
 }
 
 // chronyReloadOwed reports which chrony reload legs are still owed. The two
@@ -192,9 +309,11 @@ func (d *Daemon) ManagedServiceReloadOwed() map[string]bool {
 	defer d.svcReloadDebt.mu.Unlock()
 	return map[string]bool{
 		svcReloadRsyslog:         d.svcReloadDebt.rsyslogRestart,
+		svcReloadRsyslogFiles:    d.svcReloadDebt.rsyslogFiles,
 		svcReloadChronySources:   d.svcReloadDebt.chronySources,
 		svcReloadChronyThreshold: d.svcReloadDebt.chronyThreshold,
 		svcReloadSSHD:            d.svcReloadDebt.sshdReload,
+		svcReloadSSHKnownHosts:   d.svcReloadDebt.sshKnownHosts,
 	}
 }
 
@@ -209,13 +328,15 @@ func (d *Daemon) ManagedServiceReloadFailures() map[string]uint64 {
 	defer d.svcReloadDebt.mu.Unlock()
 	return map[string]uint64{
 		svcReloadRsyslog:         d.svcReloadDebt.rsyslogFailures,
+		svcReloadRsyslogFiles:    d.svcReloadDebt.rsyslogFilesFailures,
 		svcReloadChronySources:   d.svcReloadDebt.chronySourcesFailures,
 		svcReloadChronyThreshold: d.svcReloadDebt.chronyThresholdFailures,
 		svcReloadSSHD:            d.svcReloadDebt.sshdFailures,
 		// #9073: a separate series rather than a separate accessor, so it
 		// reaches the same Prometheus surface with no new plumbing — the metric
 		// is per-service-labelled, and this is one more label value.
-		svcReloadSSHDValidate: d.svcReloadDebt.sshdValidationFailures,
+		svcReloadSSHDValidate:  d.svcReloadDebt.sshdValidationFailures,
+		svcReloadSSHKnownHosts: d.svcReloadDebt.sshKnownHostsFailures,
 	}
 }
 
@@ -252,16 +373,18 @@ func (d *Daemon) sshdReloadOwed() bool {
 	return d.svcReloadDebt.sshdReload
 }
 
-// serviceReloadDebtOutstanding reports whether ANY managed-service reload is
-// still owed. It is the re-assert loop's cheap gate: three bools under one
-// mutex, so a healthy node pays nothing per tick.
+// serviceReloadDebtOutstanding reports whether ANY managed-service reload or
+// file-convergence debt is still owed. It is the re-assert loop's cheap gate:
+// a small set of bools under one mutex, so a healthy node pays nothing per tick.
 func (d *Daemon) serviceReloadDebtOutstanding() bool {
 	d.svcReloadDebt.mu.Lock()
 	defer d.svcReloadDebt.mu.Unlock()
 	return d.svcReloadDebt.rsyslogRestart ||
+		d.svcReloadDebt.rsyslogFiles ||
 		d.svcReloadDebt.chronySources ||
 		d.svcReloadDebt.chronyThreshold ||
-		d.svcReloadDebt.sshdReload
+		d.svcReloadDebt.sshdReload ||
+		d.svcReloadDebt.sshKnownHosts
 }
 
 // rsyslogRestartFn is the rsyslog runtime-restart entry point. Both owners —
@@ -327,6 +450,9 @@ func (d *Daemon) serviceReloadDebtReassertLoop(ctx context.Context) {
 // re-reads its OWN debt under the semaphore, which also keeps one service's
 // outstanding reload from dragging the other's healthy one along.
 func (d *Daemon) reassertServiceReloadDebtOnce(ctx context.Context) {
+	if d.isResetting() || d.applyFencedForBackground() {
+		return // factory reset or shutdown fence active — never re-render files/reloads.
+	}
 	if !d.serviceReloadDebtOutstanding() {
 		return // cheap path: nothing owed
 	}
@@ -337,8 +463,70 @@ func (d *Daemon) reassertServiceReloadDebtOnce(ctx context.Context) {
 		return // ctx cancelled (daemon shutdown) — do not reload.
 	}
 	defer d.applySem.Release(1)
+	// Re-check under applySem: factoryReset and shutdown fence release applySem
+	// after marking resetting/fenced while ActiveConfig() may still be in RAM.
+	if d.isResetting() || d.applyFencedForBackground() {
+		return
+	}
 
-	if d.rsyslogRestartOwed() {
+	// #19524: re-drive SSH known-hosts convergence (revocation/rotation/fsync)
+	// before any other debt so remote config archival unblocks as soon as trust
+	// converges on disk. Prefers liveConfig12169() when a store is wired; when
+	// d.store != nil && live == nil (e.g. commit-confirmed rollback to
+	// bootstrap), NEVER replay the captured snapshot (which could resurrect an
+	// abandoned commit's keys) — retire to empty state in bootstrap or abstain.
+	// The captured snapshot fallback is strictly for store-less unit fixtures.
+	if d.sshKnownHostsOwed() {
+		if live := d.liveConfig12169(); live != nil {
+			slog.Warn("ssh known-hosts convergence still owed from an earlier apply — re-driving desired trust")
+			if err := d.applySSHKnownHosts(live); err != nil {
+				slog.Error("ssh known-hosts re-assert failed; will retry", "err", err)
+			} else {
+				slog.Info("ssh known-hosts re-asserted")
+			}
+		} else if d.store != nil {
+			if d.inBootstrap() {
+				slog.Warn("ssh known-hosts convergence owed in bootstrap with no active config — retiring managed trust file")
+				if err := d.applySSHKnownHosts(nil); err != nil {
+					slog.Error("ssh known-hosts bootstrap re-assert failed; will retry", "err", err)
+				} else {
+					slog.Info("ssh known-hosts re-asserted (bootstrap empty)")
+				}
+			}
+		} else if desired, ok := d.sshKnownHostsDesiredSnapshot(); ok {
+			slog.Warn("ssh known-hosts convergence still owed from an earlier apply — retrying trust convergence")
+			if _, err := d.applySSHKnownHostsDesired(desired); err != nil {
+				slog.Error("ssh known-hosts re-assert failed; will retry", "err", err)
+			} else {
+				slog.Info("ssh known-hosts re-asserted")
+			}
+		}
+	}
+
+	// #19524: when rsyslog drop-in reconciliation itself failed (ReadDir,
+	// Remove, WriteFileAtomic), re-drive full file reconciliation + restart
+	// rather than restarting rsyslog against stale/unconverged drop-ins. Same
+	// store-vs-bootstrap discipline as ssh_known_hosts above.
+	if d.rsyslogFilesOwed() {
+		if live := d.liveConfig12169(); live != nil {
+			slog.Warn("rsyslog drop-in reconciliation still owed from an earlier apply — re-driving desired syslog files")
+			if err := d.applySyslogFiles(live); err != nil {
+				slog.Error("rsyslog drop-in re-assert failed; will retry", "err", err)
+			}
+		} else if d.store != nil {
+			if d.inBootstrap() {
+				slog.Warn("rsyslog drop-in reconciliation owed in bootstrap with no active config — retiring managed drop-ins")
+				if err := d.applySyslogFiles(nil); err != nil {
+					slog.Error("rsyslog drop-in bootstrap re-assert failed; will retry", "err", err)
+				}
+			}
+		} else if desired, ok := d.rsyslogDesiredSnapshot(); ok {
+			slog.Warn("rsyslog drop-in reconciliation still owed from an earlier apply — retrying drop-in reconcile")
+			if err := d.applySyslogDesiredDropins(desired); err != nil {
+				slog.Error("rsyslog drop-in re-assert failed; will retry", "err", err)
+			}
+		}
+	} else if d.rsyslogRestartOwed() {
 		slog.Warn("rsyslog restart still owed from an earlier apply — retrying " +
 			"(the managed drop-ins are on disk but rsyslog has not re-read them)")
 		out, err := rsyslogRestartFn()

@@ -1816,121 +1816,8 @@ func reconcileICMPv6Ratelimit() {
 	}
 }
 
-// sshKnownHostsPath is the OpenSSH global known-hosts file xpfd owns and fully
-// rewrites from security { ssh-known-hosts }. Overridable in tests so the
-// write/remove side effects can be exercised against a temp dir.
-var sshKnownHostsPath = "/etc/ssh/ssh_known_hosts"
-
-// sshKnownHostsHeader marks the file as xpf-owned. Both the write path and the
-// empty-desired-state removal path key off this exact string: the daemon
-// rewrites the file only when it renders content, and removes it only when the
-// on-disk file begins with this header — never a hand-maintained/foreign
-// ssh_known_hosts.
-const sshKnownHostsHeader = "# Managed by xpfd — do not edit\n"
-
-// applySSHKnownHosts writes /etc/ssh/ssh_known_hosts from
-// security { ssh-known-hosts { host ... } } config. When the desired trust is
-// cleared (no configured hosts) the xpf-owned file is REMOVED, so a revoked or
-// compromised host key can never outlive the config that trusted it (#5112):
-// applied durable trust must not outlive desired trust. The removal is
-// ownership-guarded — a file lacking the managed header is left untouched.
-//
-// #14692/#16770: every host/type/key is validated before rendering via the
-// shared pkg/config validators (also enforced at strict commit, #16770).
-// Wildcard or @cert-authority/@revoked hosts, negations, malformed
-// [host]:port forms, unknown key types, type/key mismatches, and
-// non-canonical key blobs are skipped fail-closed with a warning naming
-// host and type (never the key). If entries were configured but none
-// validate, the managed file is REMOVED (#16770, restoring #5112):
-// keeping it would let a revoked key outlive the replacement config —
-// the #14692 "leave untouched" direction was the unsafe one for
-// revocation, however the invalid input arrived (tolerant load,
-// peer-sync, or a pre-#16770 persisted config).
-func (d *Daemon) applySSHKnownHosts(cfg *config.Config) {
-	path := sshKnownHostsPath
-	if len(cfg.Security.SSHKnownHosts) == 0 {
-		removeManagedSSHKnownHosts(path)
-		return
-	}
-	var hosts []string
-	for h := range cfg.Security.SSHKnownHosts {
-		hosts = append(hosts, h)
-	}
-	sort.Strings(hosts)
-	var buf strings.Builder
-	buf.WriteString(sshKnownHostsHeader)
-	valid, skipped := 0, 0
-	for _, host := range hosts {
-		hostOK := config.ValidSSHKnownHostField(host)
-		for _, key := range cfg.Security.SSHKnownHosts[host] {
-			if !hostOK {
-				skipped++
-				slog.Warn("skipping ssh known-host entry with invalid host", "host", host, "type", key.Type)
-				continue
-			}
-			sshType, blob, ok := config.ValidSSHKnownHostKey(key)
-			if !ok {
-				skipped++
-				slog.Warn("skipping ssh known-host entry with invalid key", "host", host, "type", key.Type)
-				continue
-			}
-			fmt.Fprintf(&buf, "%s %s %s\n", host, sshType, blob)
-			valid++
-		}
-	}
-	if valid == 0 {
-		slog.Warn("ssh known hosts: no valid entries; removing managed file to revoke stale trust", "skipped", skipped)
-		removeManagedSSHKnownHosts(path)
-		return
-	}
-	content := buf.String()
-	current, _ := os.ReadFile(path)
-	if string(current) == content {
-		return
-	}
-	// AtomicGeneratedConfig (D2b): regenerated from declarative config and
-	// governs only outbound host-key verification — a torn/lost file
-	// re-renders next apply; no power-loss durability needed.
-	if err := fsatomic.WriteFileAtomic(path, []byte(content), 0644); err != nil {
-		slog.Warn("failed to write ssh known hosts", "err", err)
-		return
-	}
-	slog.Info("SSH known hosts written", "hosts", len(cfg.Security.SSHKnownHosts), "entries", valid, "skipped", skipped)
-}
-
-// removeManagedSSHKnownHosts removes the xpf-owned ssh_known_hosts file when
-// the desired trust is empty. It deletes the file ONLY when the on-disk
-// content begins with the managed header, so a hand-maintained or otherwise
-// foreign ssh_known_hosts is never touched. An absent file is a no-op.
-//
-// Unlike the write path (fsatomic.WriteFileAtomic — no fsync, because a
-// lost-on-power-cut rewrite simply re-renders the SAME trust next apply), the
-// removal is the DANGEROUS direction: a lost unlink would resurrect a revoked,
-// now-untrusted host key on reboot. So the parent directory is fsynced after
-// the unlink to make the removal durable across power loss.
-func removeManagedSSHKnownHosts(path string) {
-	current, err := os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			slog.Warn("failed to read ssh known hosts for removal", "path", path, "err", err)
-		}
-		return
-	}
-	if !strings.HasPrefix(string(current), sshKnownHostsHeader) {
-		// Foreign / hand-maintained file — not ours to delete.
-		return
-	}
-	if err := os.Remove(path); err != nil {
-		if !os.IsNotExist(err) {
-			slog.Warn("failed to remove ssh known hosts", "path", path, "err", err)
-		}
-		return
-	}
-	if err := fsatomic.SyncDir(filepath.Dir(path)); err != nil {
-		slog.Warn("failed to fsync dir after ssh known hosts removal", "path", path, "err", err)
-	}
-	slog.Info("SSH known hosts cleared; managed file removed", "path", path)
-}
+// sshKnownHostsPath, applySSHKnownHosts, and removeManagedSSHKnownHosts live
+// in daemon_trust_syslog_reconcile.go (#19524).
 
 // zoneinfoRoot is the directory tree a `system time-zone` value may reference.
 // The /etc/localtime symlink target MUST resolve to a path within this root.
@@ -2307,44 +2194,8 @@ func (d *Daemon) systemSyslogRetryOwed() bool { return d.systemSyslogRetryDebt.L
 
 func (d *Daemon) setSystemSyslogRetryOwed(owed bool) { d.systemSyslogRetryDebt.Store(owed) }
 
-// rsyslogConfDir is the directory holding the xpf-managed rsyslog drop-ins. A
-// var rather than a literal so a test can reconcile against a temp dir instead
-// of the host's real /etc/rsyslog.d.
-var rsyslogConfDir = "/etc/rsyslog.d"
-
-// applySyslogFiles writes rsyslog drop-in configs for system { syslog { file ... } }
-// destinations. Each file entry generates a rule that directs matching
-// facility/severity messages to /var/log/<name>.
-func (d *Daemon) applySyslogFiles(cfg *config.Config) {
-	confDir := rsyslogConfDir
-	prefix := "10-xpf-"
-
-	desired := syslogDropinContents(cfg, prefix)
-
-	// Reconcile the on-disk managed drop-ins against `desired`. A removal OR a
-	// (re)write flips `changed`, which gates the single restart below.
-	changed := reconcileSyslogDropins(confDir, prefix, desired)
-
-	// #6800: the `changed` gate alone erased the debt of a FAILED restart. The
-	// reconcile above had already converged the drop-ins, so once a restart
-	// failed, every later apply compared desired against the converged files,
-	// saw no change, skipped the restart, and rsyslog kept serving the previous
-	// ruleset — records still flowing to a destination the operator removed —
-	// until an unrelated syslog edit or a reboot. The retained debt is the only
-	// record of that owed restart, so it joins the gate here (the prompt path)
-	// and is re-driven by serviceReloadDebtReassertLoop (the always-on path).
-	if changed || d.rsyslogRestartOwed() {
-		out, err := rsyslogRestartFn()
-		d.noteRsyslogRestartResult(err)
-		if err != nil {
-			slog.Error("failed to restart rsyslog; the managed drop-ins are on disk "+
-				"but rsyslog has not re-read them — will retry",
-				"err", err, "output", strings.TrimSpace(string(out)))
-		} else {
-			slog.Info("rsyslog file configs applied", "files", len(desired))
-		}
-	}
-}
+// rsyslogConfDir, applySyslogFiles, and reconcileSyslogDropins live in
+// daemon_trust_syslog_reconcile.go (#19524).
 
 // syslogDropinContents renders the xpf-managed rsyslog drop-ins for the
 // `system syslog file` and `system syslog user` destinations, keyed by drop-in
@@ -2362,6 +2213,9 @@ func (d *Daemon) applySyslogFiles(cfg *config.Config) {
 // syslog_selector_render_5797_test.go drives this function.
 func syslogDropinContents(cfg *config.Config, prefix string) map[string]string {
 	desired := make(map[string]string) // filename -> content
+	if cfg == nil {
+		return desired
+	}
 	if cfg.System.Syslog != nil {
 		for _, f := range cfg.System.Syslog.Files {
 			if f.Name == "" {
@@ -2453,66 +2307,6 @@ func syslogDropinContents(cfg *config.Config, prefix string) map[string]string {
 		}
 	}
 	return desired
-}
-
-// reconcileSyslogDropins removes stale xpf-managed rsyslog drop-ins (any file
-// under confDir whose name starts with prefix that is not present in desired)
-// and writes the desired drop-ins. It returns true when the on-disk managed
-// set actually changed — a file was removed OR a file was (re)written — which
-// the caller uses to gate the single `systemctl restart rsyslog`.
-//
-// #5111: a successful removal MUST count as a change, even when `desired` is
-// empty. Removing the final managed destination leaves nothing to write, so
-// the write loop cannot set `changed`; before this fix `changed` stayed false
-// and the restart was skipped, leaving rsyslog with the deleted rule still
-// loaded (logs kept flowing to a removed destination — an audit/confidentiality
-// leak). A no-op remove of an already-absent file (os.IsNotExist) does NOT count
-// so a steady-state reconcile does not spuriously restart rsyslog every apply.
-// os.Remove errors are surfaced (slog.Warn) rather than discarded, and still
-// mark a change so the restart re-reads config instead of silently stranding a
-// stale rule with no restart.
-func reconcileSyslogDropins(confDir, prefix string, desired map[string]string) bool {
-	changed := false
-
-	// Remove stale xpf-managed files.
-	entries, _ := os.ReadDir(confDir)
-	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), prefix) {
-			continue
-		}
-		if _, keep := desired[e.Name()]; keep {
-			continue
-		}
-		path := filepath.Join(confDir, e.Name())
-		if err := os.Remove(path); err != nil {
-			if os.IsNotExist(err) {
-				// Already gone — nothing was actually removed, so no restart
-				// is owed for this entry.
-				continue
-			}
-			// A partial/failed removal is still a config change we want
-			// rsyslog to re-read; surface the error instead of discarding it.
-			slog.Warn("failed to remove stale rsyslog config",
-				"file", e.Name(), "err", err)
-		}
-		changed = true
-	}
-
-	// Write desired configs.
-	for name, content := range desired {
-		path := filepath.Join(confDir, name)
-		current, _ := os.ReadFile(path)
-		if string(current) != content {
-			// AtomicGeneratedConfig: regenerated each apply.
-			if err := fsatomic.WriteFileAtomic(path, []byte(content), 0644); err != nil {
-				slog.Warn("failed to write rsyslog config", "file", name, "err", err)
-				continue
-			}
-			changed = true
-		}
-	}
-
-	return changed
 }
 
 // syslogSelectorAtomSafe reports whether a single selector ATOM — one facility

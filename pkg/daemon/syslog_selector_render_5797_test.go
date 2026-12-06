@@ -334,7 +334,10 @@ func TestSyslogRenderRemovesStaleDropinOnUnsafeToken_5797(t *testing.T) {
 		{Name: "ops", Selectors: []config.SyslogFacility{{Facility: "daemon", Severity: "info"}}},
 	}, nil)
 
-	changed := reconcileSyslogDropins(dir, renderPrefix, syslogDropinContents(cfg, renderPrefix))
+	changed, err := reconcileSyslogDropins(dir, renderPrefix, syslogDropinContents(cfg, renderPrefix))
+	if err != nil {
+		t.Fatalf("reconcileSyslogDropins: %v", err)
+	}
 
 	if body, err := os.ReadFile(stale); err == nil {
 		t.Errorf("the drop-in for the now-unsafe destination survived on disk; rsyslog keeps "+

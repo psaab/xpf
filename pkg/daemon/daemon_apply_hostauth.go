@@ -302,7 +302,10 @@ func (d *Daemon) applyBootstrapHostAuthorizationCloseout(cfg *config.Config) err
 		owners = credentialOwners
 	}
 	outcomes := runHostAuthCloseoutOwners(cfg, hostAuthCloseoutBudget, owners)
-	return errors.Join(guardErr, summarizeHostAuthCloseout(outcomes, hostAuthCloseoutBudget))
+	// #19524: retire any managed ssh_known_hosts file written by an abandoned
+	// commit (or latch ssh-known-hosts debt fail-closed if removal fails).
+	sshKnownHostsErr := d.applySSHKnownHosts(cfg)
+	return errors.Join(guardErr, summarizeHostAuthCloseout(outcomes, hostAuthCloseoutBudget), sshKnownHostsErr)
 }
 
 // closeoutHostAuthOnPostPromotionError wraps a post-promotion apply error so
@@ -352,11 +355,20 @@ func (d *Daemon) closeoutHostAuthOnPostPromotionError(err error, cfg *config.Con
 	}
 	d.hostInboundDataplaneFresh.Store(false)
 	closeoutErr := d.applyHostAuthorizationCloseout(cfg)
+	// #19524: post-promotion aborts before applyTailReconciles step 9.6 leave
+	// the promoted config active without running applySSHKnownHosts. Reconcile
+	// it here so a host-key revocation/rotation either lands immediately or
+	// latches ssh-known-hosts debt, blocking periodic/retry scpArchiveTransfer
+	// from trusting a revoked key.
+	var sshKnownHostsErr error
+	if cfg != nil {
+		sshKnownHostsErr = d.applySSHKnownHosts(cfg)
+	}
 	if d.hostInboundPreActivationFence != nil {
 		d.noteHostInboundApplyFailed(time.Now())
 	}
-	if closeoutErr != nil {
-		return errors.Join(err, closeoutErr)
+	if closeoutErr != nil || sshKnownHostsErr != nil {
+		return errors.Join(err, closeoutErr, sshKnownHostsErr)
 	}
 	return err
 }

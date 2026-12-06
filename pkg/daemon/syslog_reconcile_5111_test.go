@@ -30,7 +30,10 @@ func TestReconcileSyslogDropins_RemoveFinalDest_5111(t *testing.T) {
 		t.Fatalf("seed managed drop-in: %v", err)
 	}
 
-	changed := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{})
+	changed, err := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{})
+	if err != nil {
+		t.Fatalf("reconcileSyslogDropins: %v", err)
+	}
 
 	if !changed {
 		t.Errorf("removing the final managed destination must set changed=true (so rsyslog restarts); got false")
@@ -51,7 +54,10 @@ func TestReconcileSyslogDropins_NoOp_5111(t *testing.T) {
 		t.Fatalf("seed managed drop-in: %v", err)
 	}
 
-	changed := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{name: content})
+	changed, err := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{name: content})
+	if err != nil {
+		t.Fatalf("reconcileSyslogDropins: %v", err)
+	}
 
 	if changed {
 		t.Errorf("steady-state reconcile (no remove, no write) must not set changed; got true")
@@ -68,7 +74,10 @@ func TestReconcileSyslogDropins_Write_5111(t *testing.T) {
 	content := "# Managed by xpf — do not edit\n*.*\t/var/log/new\n"
 	name := syslogPrefix + "new.conf"
 
-	changed := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{name: content})
+	changed, err := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{name: content})
+	if err != nil {
+		t.Fatalf("reconcileSyslogDropins: %v", err)
+	}
 
 	if !changed {
 		t.Errorf("writing a new managed drop-in must set changed=true; got false")
@@ -102,7 +111,10 @@ func TestReconcileSyslogDropins_RemoveOneKeepAnother_5111(t *testing.T) {
 		t.Fatalf("seed non-managed file: %v", err)
 	}
 
-	changed := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{keepName: keepContent})
+	changed, err := reconcileSyslogDropins(dir, syslogPrefix, map[string]string{keepName: keepContent})
+	if err != nil {
+		t.Fatalf("reconcileSyslogDropins: %v", err)
+	}
 
 	if !changed {
 		t.Errorf("removing a stale managed destination must set changed=true; got false")

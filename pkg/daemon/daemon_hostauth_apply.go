@@ -41,9 +41,9 @@ import (
 // drawn, rather than inventing one to reach a line target.
 //
 // What stays in daemon_system.go: every handler whose failure is intentionally
-// swallowed, plus `applySSHKnownHosts` — SSH-named, but not a
-// `hostAuthCloseoutOwners` member and returning nothing, so it belongs with the
-// best-effort set by the cluster's own definition.
+// swallowed. `applySSHKnownHosts` and `applySyslogFiles` now live in
+// daemon_trust_syslog_reconcile.go (#19524), where they return filesystem
+// convergence errors fail-closed and latch serviceReloadDebt retry state.
 //
 // The moved implementations remain unchanged except for the #10725
 // apply-boundary validation immediately below.

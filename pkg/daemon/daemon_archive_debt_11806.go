@@ -301,6 +301,15 @@ func (d *Daemon) reassertRemoteArchiveDebtOnce(ctx context.Context, interval tim
 			}
 		}
 		d.retainArchiveSites(configured)
+		// #19524: while SSH host-key trust convergence is owed, hold retained
+		// pending sites without dispatching so retries do not accrue archive
+		// failure counts or exponential backoff and dispatch immediately on
+		// the next tick after trust converges. archiveSingleSiteAttempt and
+		// (*Daemon).scpArchiveTransfer retain the fail-closed gate as defense
+		// in depth.
+		if d.sshKnownHostsOwed() {
+			return
+		}
 		pending := d.archiveDebt.sites()
 		if len(pending) == 0 {
 			return

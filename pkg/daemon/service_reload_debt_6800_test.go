@@ -222,7 +222,11 @@ func TestSteadyStateApplyRetriesTheOwedSyslogRestart6800(t *testing.T) {
 		t.Fatal("fixture rendered ZERO drop-ins, so no apply could ever restart " +
 			"rsyslog and every assertion here would be vacuous")
 	}
-	if reconcileSyslogDropins(rsyslogConfDir, "10-xpf-", desired) {
+	changed, err := reconcileSyslogDropins(rsyslogConfDir, "10-xpf-", desired)
+	if err != nil {
+		t.Fatalf("reconcileSyslogDropins: %v", err)
+	}
+	if changed {
 		t.Fatal("fixture premise broken: the drop-ins are not converged after the " +
 			"first apply, so apply #2 would restart for a content change rather " +
 			"than for the retained debt")

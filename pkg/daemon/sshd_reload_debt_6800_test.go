@@ -334,33 +334,44 @@ func TestSSHDReloadRetryStillFailsTheCommit6800(t *testing.T) {
 // TestServiceReloadFailuresDoNotFailTheCommit6800 pins the OTHER half of that
 // interaction, and it is the one nothing else can see.
 //
-// The rsyslog and chrony debt design depends on those reloads NOT failing the
-// commit: the retry owner pays them, and a transient `systemctl restart`
-// failure must not reject an otherwise-correct configuration. That holds today
-// only because applySyslogFiles and applySystemNTP are VOID and the apply tail
-// calls them as bare statements — the asymmetry daemon_apply_tail.go's own
-// comment draws against the credential reconcilers #6790 now joins.
+// The rsyslog and chrony debt design depends on transient runtime RELOAD
+// failures NOT failing the commit: the retry owner pays them, and a transient
+// `systemctl restart rsyslog` or `chronyc reload sources` failure must not
+// reject an otherwise-correct configuration.
 //
-// Nothing else binds it. Give either function an error return and join it, and
-// every behavioural cell in this package stays green while a masked rsyslog
-// unit starts rejecting commits. The apply tail cannot be driven from a unit
-// test, so this is asserted at the source with comments stripped — the same
-// instrument the loop-start and metric-wiring cells use.
+//   - applySystemNTP remains void and called as a bare statement in the tail.
+//   - applySyslogFiles (#19524) now returns an error ONLY for on-disk drop-in
+//     file reconciliation failures (ReadDir/Remove/WriteFileAtomic) and STILL
+//     returns nil when drop-ins converge cleanly and only `systemctl restart
+//     rsyslog` fails transiently.
 func TestServiceReloadFailuresDoNotFailTheCommit6800(t *testing.T) {
 	src := stripLineComments6791(readDaemonSource(t, "daemon_apply_tail.go"))
 
-	for _, want := range []string{
-		"\n\td.applySyslogFiles(cfg)\n",
-		"\n\td.applySystemNTP(cfg)\n",
-	} {
-		if !strings.Contains(src, want) {
-			t.Errorf("the apply tail no longer calls %q as a bare statement. If its "+
-				"result is now captured and joined into the commit (the #6790 shape), "+
-				"a transient `systemctl restart rsyslog` or `chronyc reload sources` "+
-				"failure REJECTS an otherwise-correct commit — and the #6800 debt "+
-				"plus retry owner exist precisely so it does not have to (#6800)",
-				strings.TrimSpace(want))
-		}
+	want := "\n\td.applySystemNTP(cfg)\n"
+	if !strings.Contains(src, want) {
+		t.Errorf("the apply tail no longer calls %q as a bare statement. If its "+
+			"result is now captured and joined into the commit (the #6790 shape), "+
+			"a transient `chronyc reload sources` failure REJECTS an "+
+			"otherwise-correct commit — and the #6800 debt plus retry owner "+
+			"exist precisely so it does not have to (#6800)",
+			strings.TrimSpace(want))
+	}
+
+	// Behavioural pin for rsyslog: a transient `systemctl restart rsyslog`
+	// failure after clean drop-in convergence must return nil (does NOT fail
+	// the commit) while latching rsyslogRestart debt (#6800/#19524).
+	d, _, setFail := syslogDaemon6800(t)
+	setFail(errors.New("simulated: rsyslog.service is masked"))
+	if err := d.applySyslogFiles(syslogFileCfg6800("audit")); err != nil {
+		t.Errorf("applySyslogFiles returned %v on a reload-only failure; a "+
+			"transient `systemctl restart rsyslog` failure after clean drop-in "+
+			"convergence must NOT fail the commit (#6800)", err)
+	}
+	if !d.rsyslogRestartOwed() {
+		t.Error("reload-only failure must still latch rsyslogRestart debt")
+	}
+	if d.rsyslogFilesOwed() {
+		t.Error("reload-only failure after clean drop-in convergence must not latch rsyslogFiles debt")
 	}
 }
 

@@ -4807,7 +4807,8 @@ never lock an operator out of a remote box it manages.
   `ManagedServiceReloadFailures` are wired into the REST/metrics server
   (`daemon_run_servers.go`) as `xpf_managed_service_reload_pending` and
   `xpf_managed_service_reload_failures_total`, both labelled by `service`
-  (`rsyslog`, `chrony-sources`, `chrony-threshold`, `sshd`) because the legs fail
+  (`rsyslog`, `rsyslog-files`, `chrony-sources`, `chrony-threshold`, `sshd`,
+  `ssh-known-hosts`) because the legs fail
   independently and a collapsed gauge would not say WHICH reload never landed.
   The counter earns its place beside the gauge: a count that CLIMBS while the
   gauge stays 1 means the retry owner is running but not converging (a masked or
@@ -4819,6 +4820,39 @@ never lock an operator out of a remote box it manages.
   `pkg/api/metrics_managed_service_reload_6800_test.go` through a PEDANTIC
   registry, which is what makes a missing `Describe` entry a hard error rather
   than a silent production degradation.
+
+  **SSH known-hosts trust revocation and rsyslog drop-in file convergence debt
+  (#19524):** `applySSHKnownHosts` and `applySyslogFiles` (moved to
+  `daemon_trust_syslog_reconcile.go`) previously returned nothing and swallowed
+  filesystem failures (`os.ReadFile`, `os.Remove`, `fsatomic.SyncDir`,
+  `fsatomic.WriteFileAtomic`, `os.ReadDir`) at WARN. Both now return errors
+  joined fail-closed into `applyTailReconciles` (`applyTailLocals.sshKnownHosts`
+  and `applyTailLocals.syslogFiles`) and latch convergence debt in
+  `serviceReloadDebt` (`ssh-known-hosts` and `rsyslog-files`), which
+  `reassertServiceReloadDebtOnce` (fenced on `isResetting()` and
+  `applyFencedForBackground()` both before and under `applySem`) re-drives from
+  `liveConfig12169()`. When `d.store != nil && live == nil` (e.g. rollback to
+  bootstrap), re-assert never replays a pre-rollback captured snapshot — it
+  retires managed files to empty state in bootstrap mode or abstains otherwise;
+  the captured snapshot fallback is used strictly for store-less unit fixtures.
+  For `ssh_known_hosts`, post-unlink `SyncDir` debt is preserved monotonically
+  across any intervening read/remove/write error and cleared only on clean
+  convergence so retries still fsync the parent directory even after the file
+  is already absent (`ENOENT`); `closeoutHostAuthOnPostPromotionError` and
+  `applyBootstrapHostAuthorizationCloseout` also reconcile `applySSHKnownHosts`
+  so post-promotion early aborts cannot leave a revoked key live.
+  `archiveSingleSiteAttempt` and `(*Daemon).scpArchiveTransfer` fail closed
+  whenever `sshKnownHostsOwed()` is true (and `reassertRemoteArchiveDebtOnce`
+  holds retained pending sites without accruing failures or backoff until trust
+  converges). For `applySyslogFiles`, a failed drop-in unlink never sets
+  `changed=true` and never logs `"rsyslog file configs applied"`; when nothing
+  changed on disk (`changed == false`) rsyslog is not restarted and any
+  pre-existing `rsyslogRestart` debt is preserved, while on partial convergence
+  (`changed == true && reconcileErr != nil`) rsyslog is bounced best-effort so
+  landed changes take effect while `rsyslog-files` debt stays latched.
+  Transient `systemctl restart rsyslog` failures AFTER clean drop-in
+  convergence continue to return `nil` via the #6800 retry owner. Tests:
+  `ssh_known_hosts_syslog_debt_19524_test.go`.
 
   **VRF setup / management-bind fail-closed (#5700, mirroring #5310/#5696/#5844):**
   `applyVRFReconcile` LOGGED-and-DROPPED its `ReconcileVRFs` failure (WARN) and

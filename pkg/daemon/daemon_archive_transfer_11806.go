@@ -230,6 +230,18 @@ func (d *Daemon) archiveSingleSiteAttempt(parentCtx context.Context, site string
 		return
 	}
 
+	// #19524: fail closed before staging or transferring unredacted active
+	// config while ssh_known_hosts convergence debt is outstanding. A failed
+	// unlink/rewrite/fsync may leave a revoked host key on disk; keep the site
+	// in archiveDebt so remoteArchiveDebtReassertLoop retries once trust
+	// converges.
+	if err := d.sshKnownHostsTrustError(); err != nil {
+		redactedDest := config.RedactURL(site)
+		slog.Warn("config archival failed", "destination", redactedDest, "err", err)
+		d.archiveDebt.record(attempt, site, err)
+		return
+	}
+
 	// Serialize the CURRENT active config (the just-committed tree) — the
 	// same hierarchical text `show configuration` renders. This is the
 	// config the operator expects the DR/compliance archive to reflect, not
@@ -275,7 +287,7 @@ func (d *Daemon) archiveSingleSiteAttempt(parentCtx context.Context, site string
 
 	transfer := d.archiveTransfer
 	if transfer == nil {
-		transfer = scpArchiveTransfer
+		transfer = d.scpArchiveTransfer
 	}
 
 	timeout := scpArchiveTransferTimeout
@@ -309,6 +321,11 @@ func (d *Daemon) archiveSingleSiteAttempt(parentCtx context.Context, site string
 	}()
 
 	redactedDest := config.RedactURL(site)
+	if err := d.sshKnownHostsTrustError(); err != nil {
+		slog.Warn("config archival failed", "destination", redactedDest, "err", err)
+		d.archiveDebt.record(attempt, site, err)
+		return
+	}
 	slog.Info("archiving config", "destination", redactedDest)
 	err = transfer(ctx, srcPath, site)
 	d.archiveDebt.record(attempt, site, err)
@@ -319,6 +336,28 @@ func (d *Daemon) archiveSingleSiteAttempt(parentCtx context.Context, site string
 	} else {
 		slog.Info("config archived successfully", "destination", redactedDest)
 	}
+}
+
+// sshKnownHostsTrustError fails closed while SSH host-key trust convergence
+// debt is outstanding (#19524). When applySSHKnownHosts failed to unlink,
+// rewrite, or fsync sshKnownHostsPath, the on-disk file may still trust a
+// revoked host key; config archival must refuse to upload the unredacted
+// active config until trust convergence succeeds.
+func (d *Daemon) sshKnownHostsTrustError() error {
+	if d != nil && d.sshKnownHostsOwed() {
+		return fmt.Errorf("config archival refused: SSH host-key trust file %s has pending convergence debt — refusing to trust potentially stale/revoked host keys", sshKnownHostsPath)
+	}
+	return nil
+}
+
+// scpArchiveTransfer is the Daemon-bound default remote-archive transport
+// (#19524): refuses uploads fail-closed while SSH host-key trust convergence
+// is owed, then delegates to scpArchiveTransfer.
+func (d *Daemon) scpArchiveTransfer(ctx context.Context, srcPath, dest string) error {
+	if err := d.sshKnownHostsTrustError(); err != nil {
+		return err
+	}
+	return scpArchiveTransfer(ctx, srcPath, dest)
 }
 
 // scpArchiveTransfer is the default transfer-on-commit transport: scp the

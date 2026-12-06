@@ -42,13 +42,15 @@ type applyPhaseErrors struct {
 }
 
 // join returns one flat errors.Join in exactly the production tail order
-// (#1778/#2987/#4433/#5083/#5310/#5679/#5696/#5700/#6790/#6792/#9947):
-// Networkd, Dataplane, DHCPServer, [hostInbound, lo0, dns], [login,
-// sudoers, absentUsers, sshConfig, rootAuth], IPsec, Iface, RouteLeak,
-// RoutingRule, MgmtRoute, VRF, Fabric, [vrrp], FRR, DHCPRelay. The tail-local errors
-// (hostInboundErr/lo0Err/dnsErr from steps 9/9.5, the five host-credential
-// errors from steps 11-13, vrrpErr from step 8) are supplied by the caller
-// via applyTailLocals so this method is the SINGLE registration point:
+// (#1778/#2987/#4433/#5083/#5310/#5679/#5696/#5700/#6790/#6792/#9947/#19524):
+// Networkd, Dataplane, DHCPServer, [hostInbound, lo0, dns, sshKnownHosts],
+// [login, sudoers, absentUsers, sshConfig, rootAuth, syslogFiles], IPsec,
+// Iface, RouteLeak, RoutingRule, MgmtRoute, VRF, Fabric, [vrrp], FRR,
+// DHCPRelay. The tail-local errors (hostInboundErr/lo0Err/dnsErr/
+// sshKnownHostsErr from steps 9–9.6, the five host-credential errors from
+// steps 11–13, syslogFilesErr from step 14, vrrpErr from step 8) are supplied
+// by the caller via applyTailLocals so this method is the SINGLE registration
+// point:
 // adding a phase is a one-field edit to applyPhaseErrors, one operand in
 // join(), and its assignment site — the production tail in
 // applyTailReconciles calls this method, and
@@ -63,22 +65,25 @@ type applyPhaseErrors struct {
 // TestApplyPhaseErrorsSentinelPerPhase16170 and
 // TestApplyTailProductionInterleaveOrder16170.
 type applyTailLocals struct {
-	hostInbound error
-	lo0         error
-	dns         error
-	login       error
-	sudoers     error
-	absentUsers error
-	sshConfig   error
-	rootAuth    error
-	vrrp        error
+	hostInbound   error
+	lo0           error
+	dns           error
+	sshKnownHosts error
+	login         error
+	sudoers       error
+	absentUsers   error
+	sshConfig     error
+	rootAuth      error
+	syslogFiles   error
+	vrrp          error
 }
 
 func (e applyPhaseErrors) join(locals applyTailLocals) error {
 	return errors.Join(
 		e.Networkd, e.Dataplane, e.DHCPServer,
-		locals.hostInbound, locals.lo0, locals.dns,
+		locals.hostInbound, locals.lo0, locals.dns, locals.sshKnownHosts,
 		locals.login, locals.sudoers, locals.absentUsers, locals.sshConfig, locals.rootAuth,
+		locals.syslogFiles,
 		e.IPsec, e.Iface, e.RouteLeak, e.RoutingRule, e.MgmtRoute, e.VRF, e.Fabric,
 		locals.vrrp, e.FRR, e.DHCPRelay,
 	)
@@ -122,11 +127,12 @@ type applyCoreResult struct {
 // non-convergence (hard or transient degraded) — never latched as routing
 // debt (#9693)); vrrpErr originates in step 8 below when runtime identity
 // validation rejects the desired set (#5083); lo0Err/hostInboundErr originate
-// in step 9.5, dnsErr in step 9 (#6792), and the five host-credential errors
-// (loginErr/sudoersErr/absentUsersErr/sshConfigErr/rootAuthErr) in steps
-// 11–13 (#6790). The returned errors.Join preserves the explicit operand
-// order (#1778/#2987/#4433/#5083/#5310/#5679/#5696/#5700/#6790/#6792/#9947) —
-// see applyPhaseErrors.join.
+// in step 9.5, dnsErr in step 9 (#6792), sshKnownHostsErr in step 9.6
+// (#19524), the five host-credential errors (loginErr/sudoersErr/
+// absentUsersErr/sshConfigErr/rootAuthErr) in steps 11–13 (#6790), and
+// syslogFilesErr in step 14 (#19524). The returned errors.Join preserves the
+// explicit operand order (#1778/#2987/#4433/#5083/#5310/#5679/#5696/#5700/
+// #6790/#6792/#9947/#19524) — see applyPhaseErrors.join.
 type peerSyncClusterConfigApplyContextKey struct{}
 type dataplaneRearmBlockedContextKey struct{}
 
@@ -279,8 +285,11 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 		}
 	}
 
-	// 9.6. Write SSH known hosts file
-	d.applySSHKnownHosts(cfg)
+	// 9.6. Write or remove SSH known hosts file (#5112/#19524). Fail-closed:
+	// a failed unlink/rewrite/fsync leaves stale or revoked host keys on disk,
+	// so the error is joined into the commit result, latches retry debt, and
+	// blocks step 15's config archival from trusting the unconverged file.
+	sshKnownHostsErr := d.applySSHKnownHosts(cfg)
 
 	// 10. Apply system syslog forwarding
 	d.applySystemSyslog(cfg)
@@ -317,9 +326,13 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// root-auth reconciliation; only the commit RESULT changes.
 	//
 	// Note the asymmetry with the void-returning steps around them
-	// (applySystemNTP, applyHostname, applySyslogFiles, ...): those really do
-	// re-render from the active config on the next apply or boot and hold no
-	// revocation semantics.
+	// (applySystemNTP, applyHostname, applyTimezone, ...): those re-render
+	// from the active config on the next apply or boot and hold no revocation
+	// semantics. By contrast, applySSHKnownHosts (step 9.6) and
+	// applySyslogFiles drop-in reconciliation (step 14) DO carry trust/audit
+	// revocation semantics and join filesystem convergence errors (#19524),
+	// while transient `systemctl restart rsyslog` failures after clean file
+	// convergence remain non-commit-failing via the #6800 retry owner.
 
 	// 11. Apply system login users (create OS accounts, SSH keys)
 	loginErr := d.applySystemLogin(cfg)
@@ -350,8 +363,11 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	d.completeBootstrapCredentialApply(errors.Join(
 		loginErr, sudoersErr, absentUsersErr, sshConfigErr, rootAuthErr))
 
-	// 14. Apply syslog file destinations (rsyslog configs)
-	d.applySyslogFiles(cfg)
+	// 14. Apply syslog file destinations (rsyslog configs). Drop-in file
+	// reconcile failures (ReadDir/Remove/WriteFileAtomic) fail closed and
+	// latch file-convergence debt (#19524); transient rsyslog restart failures
+	// after clean file convergence stay non-commit-failing via #6800 debt.
+	syslogFilesErr := d.applySyslogFiles(cfg)
 
 	// 14b. Update security log syslog clients + zone name mapping
 	if d.eventReader != nil {
@@ -599,9 +615,10 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// their named positions. phase.join constructs the single flat
 	// errors.Join itself, so no subgroup joins add intermediate nodes.
 	return phase.join(applyTailLocals{
-		hostInbound: hostInboundErr, lo0: lo0Err, dns: dnsErr,
+		hostInbound: hostInboundErr, lo0: lo0Err, dns: dnsErr, sshKnownHosts: sshKnownHostsErr,
 		login: loginErr, sudoers: sudoersErr, absentUsers: absentUsersErr, sshConfig: sshConfigErr, rootAuth: rootAuthErr,
-		vrrp: vrrpErr,
+		syslogFiles: syslogFilesErr,
+		vrrp:        vrrpErr,
 	})
 }
 

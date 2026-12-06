@@ -68,16 +68,26 @@ func newCredentialTailFixture6790(t *testing.T) *credentialTailFixture6790 {
 
 	origUsersDir, origSudoersDir := provisionedUsersDir, sudoersDir
 	origSSHDPath, origHomeBase := sshdConfPath, homeBaseDir
+	origSSHKnownHosts, origRsyslogDir := sshKnownHostsPath, rsyslogConfDir
 	provisionedUsersDir = filepath.Join(root, "provisioned-users")
 	sudoersDir = filepath.Join(root, "sudoers.d")
 	sshdConfPath = filepath.Join(root, "sshd_config.d", "xpf.conf")
 	homeBaseDir = filepath.Join(root, "home")
+	sshKnownHostsPath = filepath.Join(root, "ssh", "ssh_known_hosts")
+	rsyslogConfDir = filepath.Join(root, "rsyslog.d")
 	t.Cleanup(func() {
 		provisionedUsersDir, sudoersDir = origUsersDir, origSudoersDir
 		sshdConfPath, homeBaseDir = origSSHDPath, origHomeBase
+		sshKnownHostsPath, rsyslogConfDir = origSSHKnownHosts, origRsyslogDir
 	})
 	if err := os.MkdirAll(sudoersDir, 0o755); err != nil {
 		t.Fatalf("seed sudoers dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(sshKnownHostsPath), 0o755); err != nil {
+		t.Fatalf("seed ssh known hosts dir: %v", err)
+	}
+	if err := os.MkdirAll(rsyslogConfDir, 0o755); err != nil {
+		t.Fatalf("seed rsyslog dir: %v", err)
 	}
 	// #7609 REMOVED the MkdirAll that used to sit here. applySSHConfig derives
 	// its drop-in directory from sshdConfPath now, so relocating that one var
@@ -115,6 +125,10 @@ func newCredentialTailFixture6790(t *testing.T) *credentialTailFixture6790 {
 	sshdValidateCmd = func() ([]byte, error) { return nil, nil }
 	sshdReloadCmd = func() ([]byte, error) { return nil, nil }
 	t.Cleanup(func() { sshdValidateCmd, sshdReloadCmd = origSSHDValidate, origSSHDReload })
+
+	origRsyslogRestart := rsyslogRestartFn
+	rsyslogRestartFn = func() ([]byte, error) { return nil, nil }
+	t.Cleanup(func() { rsyslogRestartFn = origRsyslogRestart })
 
 	d := &Daemon{
 		networkd: networkd.NewInDir(t.TempDir()),
