@@ -172,6 +172,20 @@ identity.
 - **Trust is per relay group.** `trust-option-82` is a group-level override, so
   it applies to every interface in the group. Put downstream-relay uplinks in a
   trusted group and client segments in the default (untrusted) group.
+- **Unicast chained requests to `giaddr:67` (#19285).** Because Linux
+  `__udp4_lib_lookup` checks the exact `(giaddr, 67)` bucket before the
+  `0.0.0.0:67` wildcard client listener, a downstream relay unicasting a chained
+  `BOOTREQUEST` to this interface's `giaddr:67` (or another relay interface's
+  `giaddr:67`) lands on `serverConn` rather than `conn`. `defaultPacketConnFactory`
+  enables `IP_PKTINFO` on `serverConn`, and `handleServerResponsesWithRequestDispatch`
+  reads ancillary metadata via `ReadMsgUDP`. When a `BOOTREQUEST` (`op == 1`)
+  arrives with a kernel-verified `ipi_ifindex` matching an active relay session,
+  it is dispatched to that interface's `clientRequestProcessor` (sharing the
+  same rate limiter, per-sender fairness, HA master gate, hop limit, and
+  `trust-option-82` / `#5414` anti-spoofing rules as `conn`). Packets arriving
+  on non-relay interfaces (such as WAN), packets with `MSG_CTRUNC` / missing
+  `IP_PKTINFO`, and all `BOOTREPLY` packets stay on the fail-closed server-reply
+  path (`#4163`/`#6562`). See `TestRealSocketChainedUnicastGiaddr19285Netns`.
 
 ## Reply delivery model (#2076)
 
@@ -335,11 +349,12 @@ from the relay's explicit, configured server list.
 
 - The resolved server set (`[]*net.UDPAddr`, IP + port 67, from the group's
   active `server-group`) is threaded from `runRelaySession` into
-  `handleServerResponses`, which builds an IP allow-set once. Each reply's
-  source IP (from `ReadFrom`) is compared with `net.IP.Equal` (form-agnostic;
-  the source **port** is not part of the trust decision). A reply from an
-  unlisted source is **dropped before `dhcpv4.FromBytes`** and counted in
-  `RepliesDroppedUnknownServer`.
+  `handleServerResponses` / `handleServerResponsesWithRequestDispatch`, which
+  builds an IP allow-set once. Each reply's source IP (from `ReadMsgUDP` on
+  real UDP sockets or `ReadFrom` on plain `net.PacketConn`s) is compared with
+  `net.IP.Equal` (form-agnostic; the source **port** is not part of the trust
+  decision). A reply from an unlisted source is **dropped before
+  `dhcpv4.FromBytes`** and counted in `RepliesDroppedUnknownServer`.
 - **Enforced by default** — there is no legitimate case for a relay forwarding
   a reply from a source outside its configured set. The drop is made **loud**:
   the first drop per session logs at `Warn` (subsequent ones at `Debug` so a
@@ -918,14 +933,17 @@ OFFER/ACK to forward in the first place; clients still dedupe on
   a strict server. The server conn now binds `giaddr:67` and sets
   `SO_REUSEADDR` + `SO_REUSEPORT` — **required**, because the client listener
   already holds `0.0.0.0:67`; a second `:67` bind (even to the distinct,
-  specific `giaddr`) would otherwise fail `EADDRINUSE`. The two sockets do not
-  steal each other's traffic: the client listener is `SO_BINDTODEVICE`-pinned to
-  the LAN interface and the server conn binds the **specific** unicast `giaddr`,
-  so the kernel delivers a unicast datagram destined to `giaddr:67` to the
-  address-specific socket in preference to the wildcard listener.
+  specific `giaddr`) would otherwise fail `EADDRINUSE`. The client listener is
+  `SO_BINDTODEVICE`-pinned to the LAN interface and receives broadcasts, while
+  the server conn binds the **specific** unicast `giaddr` with `IP_PKTINFO`
+  enabled and no `SO_BINDTODEVICE`; Linux delivers unicasts addressed to
+  `giaddr:67` to the address-specific socket in preference to the wildcard
+  listener, where `BOOTREQUEST`s with a relay-interface `ipi_ifindex` are
+  dispatched to the owning interface's `clientRequestProcessor` (#19285) and
+  all other datagrams stay on the server-reply validation path (#4163/#6562).
 - **Read buffer sized to the UDP/IP maximum (#3012).** Both the
   client-facing (`runRelay`) and server-facing (`handleServerResponses`)
-  loops read into a `readBufSize` (= 65535) buffer. `net.PacketConn.ReadFrom`
+  loops read into a `readBufSize` (= 65535) buffer. `ReadFrom` / `ReadMsgUDP`
   on a UDP socket copies only the first `len(buf)` bytes of a datagram and
   silently discards the tail (`MSG_TRUNC`); a truncated DHCP datagram corrupts
   the trailing option block, so `dhcpv4.FromBytes` fails and the packet is
@@ -937,12 +955,13 @@ OFFER/ACK to forward in the first place; clients still dedupe on
   to the UDP maximum ensures the buffer is never the truncation point. (A
   fixed 64 KiB buffer is fine here — the relay read path is not hot.)
 - **Prompt cancellation and joined `Stop()`.** Reads use the blocking
-  `net.PacketConn.ReadFrom`; a close-on-cancel watcher (started after both
-  conns exist) closes BOTH conns when the relay context is cancelled, so a
-  blocked read normally returns `net.ErrClosed` immediately. The
-  server-response goroutine is tracked with a `WaitGroup` and joined before
-  the relay's `done` channel closes. Both loops cancel the shared context on
-  exit so a one-sided error cannot wedge the usual shutdown join.
+  `ReadFrom` (client conn) and `ReadMsgUDP` / `ReadFrom` (server conn); a
+  close-on-cancel watcher (started after both conns exist) closes BOTH conns
+  when the relay context is cancelled, so a blocked read normally returns
+  `net.ErrClosed` immediately. The server-response goroutine is tracked with a
+  `WaitGroup` and joined before `runRelaySession` unregisters and drains its
+  `clientRequestProcessor` and closes `done`. Both loops cancel the shared
+  context on exit so a one-sided error cannot wedge the usual shutdown join.
 - **Day-2 reconcile (#2348).** `Apply` is invoked at boot (`daemon_run.go`)
   AND on every commit through `daemon.reconcileDHCPRelay` in the
   `applyConfigLocked` pipeline (`daemon_apply.go`, step 16c) — the relay

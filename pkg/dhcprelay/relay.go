@@ -68,10 +68,11 @@ func resolveMaxPacketRate(n int) int {
 }
 
 // tokenBucket is a simple token-bucket rate limiter for the per-interface relay
-// ingress path (#5670). It is accessed only from the single per-interface main
-// read-loop goroutine, so it carries no internal lock. `now` is an injectable
-// clock (time.Now in production; a fake in tests) so the refill behavior is
-// deterministically testable without sleeping.
+// ingress path (#5670). Callers serialize access (clientRequestProcessor.mu for
+// DHCPv4, or the single client-loop goroutine for DHCPv6), so it carries no
+// internal lock. `now` is an injectable clock (time.Now in production; a fake
+// in tests) so the refill behavior is deterministically testable without
+// sleeping.
 type tokenBucket struct {
 	rate   float64          // tokens added per second (sustained pps)
 	burst  float64          // bucket capacity (max tokens)
@@ -183,9 +184,9 @@ func relayBurstFor(rate int) int {
 // MEMORY BOUND: the table holds at most maxFairSenders buckets, created
 // lazily and evicted longest-idle-first when full. The per-sender drain
 // uses the same clock seam as the aggregate bucket, so tests are
-// deterministic. Owned solely by the single per-interface read-loop
-// goroutine (v4 main loop / v6 client loop), so it needs no lock, exactly
-// like tokenBucket.
+// deterministic. Callers serialize access (clientRequestProcessor.mu for
+// DHCPv4, or the single v6 client-loop goroutine), so it needs no internal
+// lock, exactly like tokenBucket.
 const maxFairSenders = 256
 
 // fairIdleEvict is how long a sender bucket may sit untouched before it is
@@ -1102,6 +1103,13 @@ type Manager struct {
 	// relay (standalone fail-open). SetMasterGate installs the daemon's live
 	// RG-master query.
 	relayGate masterGate
+	// sessionsByIfindex maps each live DHCPv4 relay session's kernel ifindex to
+	// its clientRequestProcessor (#19285), protected by mu. A unicast
+	// BOOTREQUEST captured on any relay's giaddr:67 serverConn (because Linux
+	// __udp4_lib_lookup prefers specific (daddr,67) over INADDR_ANY:67) uses
+	// its kernel-verified IP_PKTINFO ingress ifindex to dispatch to the relay
+	// session owning that ingress interface.
+	sessionsByIfindex map[int]*clientRequestProcessor
 	// v6 owns separate client/server IPv6 sockets and multicast membership,
 	// while sharing this Manager's interface-name and HA-gate wiring (#9553).
 	v6 *dhcpV6Manager
@@ -1181,15 +1189,16 @@ type masterGate func(ifaceName string) bool
 // NewManager creates a new DHCP relay Manager.
 func NewManager() *Manager {
 	return &Manager{
-		relays:         make(map[string]*interfaceRelay),
-		newConn:        defaultPacketConnFactory,
-		resolveGIAddr:  defaultIfaceResolver,
-		retryInterval:  startupRetryInterval,
-		resolveIfindex: defaultIfindexResolver,
-		ifindexCheck:   ifindexCheckInterval,
-		newL2:          defaultL2SenderFactory,
-		now:            time.Now,
-		v6:             newDHCPV6Manager(),
+		relays:            make(map[string]*interfaceRelay),
+		sessionsByIfindex: make(map[int]*clientRequestProcessor),
+		newConn:           defaultPacketConnFactory,
+		resolveGIAddr:     defaultIfaceResolver,
+		retryInterval:     startupRetryInterval,
+		resolveIfindex:    defaultIfindexResolver,
+		ifindexCheck:      ifindexCheckInterval,
+		newL2:             defaultL2SenderFactory,
+		now:               time.Now,
+		v6:                newDHCPV6Manager(),
 	}
 }
 
@@ -1223,6 +1232,13 @@ func defaultPacketConnFactory(ctx context.Context, ifaceName string,
 				}
 				if ifaceName != "" {
 					if ctrlErr = setBindToDevice(fd, ifaceName); ctrlErr != nil {
+						return
+					}
+				} else {
+					// Enable IP_PKTINFO on the unbound-device giaddr:67 server
+					// socket so ReadMsgUDP yields the kernel-verified ingress
+					// ifindex for unicast BOOTREQUEST demux (#19285).
+					if ctrlErr = setIPPacketInfo(fd); ctrlErr != nil {
 						return
 					}
 				}
@@ -1939,14 +1955,14 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	// != nil`): a Manager constructed without a resolver disables drift
 	// detection entirely, so the baseline capture must not call a nil resolver
 	// (it would panic at session startup). nil resolver → degraded baseline 0.
-	var boundIfindex int
+	var boundIfindex atomic.Int64
 	if m.resolveIfindex != nil {
 		idx, ierr := m.resolveIfindex(bindName)
 		if ierr != nil {
 			slog.Warn("dhcp-relay: could not capture bound ifindex (drift detection degraded)",
 				"interface", ifaceName, "err", ierr)
-		} else {
-			boundIfindex = idx
+		} else if idx > 0 {
+			boundIfindex.Store(int64(idx))
 		}
 	}
 
@@ -1983,14 +1999,14 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	// SO_REUSEADDR/SO_REUSEPORT (reusePort=true) is REQUIRED: the client-facing
 	// listener already holds 0.0.0.0:67 (REUSEPORT). A second bind on port 67 —
 	// even to the distinct, specific giaddr — would otherwise fail EADDRINUSE.
-	// The two sockets do not steal each other's traffic: the client listener is
-	// SO_BINDTODEVICE-pinned to the LAN interface (and receives client
-	// broadcasts/limited-broadcast there), while the server conn binds the
-	// SPECIFIC unicast giaddr — the kernel delivers a unicast datagram destined
-	// to giaddr:67 to the address-specific socket in preference to the wildcard
-	// listener. No BINDTODEVICE (the reply arrives via the routed WAN path, not
-	// necessarily the client interface) and no broadcast (server replies to the
-	// relay are unicast).
+	// The client listener is SO_BINDTODEVICE-pinned to the LAN interface and
+	// receives broadcasts, while the server conn binds the SPECIFIC unicast
+	// giaddr with IP_PKTINFO and no BINDTODEVICE (the server reply arrives via
+	// the routed WAN path). Because Linux __udp4_lib_lookup prefers the exact
+	// (giaddr, 67) bucket over 0.0.0.0:67, unicast BOOTREQUESTs addressed to
+	// giaddr:67 (e.g. a downstream relay's chained request) also arrive here
+	// and are dispatched by IP_PKTINFO ingress ifindex to the owning relay's
+	// clientRequestProcessor (#19285).
 	serverConn, err := m.newConn(sctx, "", true, false,
 		&net.UDPAddr{IP: giaddr, Port: relayPort})
 	if err != nil {
@@ -2034,9 +2050,28 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	}()
 
 	slog.Info("dhcp-relay: listening",
-		"interface", ifaceName, "giaddr", giaddr, "ifindex", boundIfindex,
+		"interface", ifaceName, "giaddr", giaddr, "ifindex", boundIfindex.Load(),
 		"always_broadcast", ir.alwaysBroadcast, "raw_l2", l2 != nil,
 		"trust_option_82", ir.trustOption82, "max_packet_rate_pps", ir.maxPacketRate)
+
+	// Per-session client->server request processor shared between the wildcard
+	// client listener (conn) and unicast BOOTREQUESTs captured on any relay's
+	// giaddr:67 serverConn (#19285). Registered by boundIfindex so only packets
+	// that actually ingressed this relay's Linux interface can reach it.
+	proc := newClientRequestProcessor(sctx, m, ir, giaddr, servers, serverConn)
+	if idx := int(boundIfindex.Load()); idx > 0 {
+		m.registerSessionIfindex(idx, proc)
+	}
+	defer func() {
+		cancel()
+		if idx := int(boundIfindex.Load()); idx > 0 {
+			m.unregisterSessionIfindex(idx, proc)
+		}
+		// Drain any in-flight cross-session caller that fetched proc before
+		// unregisterSessionIfindex so counters and pending state are quiescent
+		// before runRelaySession returns (Apply Phase 2.5 / Stop).
+		proc.drain()
+	}()
 
 	// Both the cancel watcher and the server-response goroutine are tracked by
 	// the WaitGroup so the runner's wg.Wait() is a true join of every spawned
@@ -2085,14 +2120,17 @@ func (m *Manager) runRelaySession(ctx context.Context,
 						// Tolerant: keep the listener; this is not drift.
 						slog.Debug("dhcp-relay: ifindex re-resolve failed, keeping listener",
 							"interface", ifaceName, "err", lerr)
-					} else if boundIfindex == 0 {
+					} else if curBound := int(boundIfindex.Load()); curBound == 0 {
 						// Degraded capture: adopt the first real reading as the
 						// baseline rather than treating it as drift.
-						boundIfindex = live
-					} else if live != boundIfindex {
+						if live > 0 {
+							boundIfindex.Store(int64(live))
+							m.registerSessionIfindex(live, proc)
+						}
+					} else if live != curBound {
 						slog.Info("dhcp-relay: detected ifindex drift",
 							"interface", ifaceName,
-							"old_ifindex", boundIfindex, "new_ifindex", live)
+							"old_ifindex", curBound, "new_ifindex", live)
 						driftDetected.Store(true)
 						cancel()
 						return
@@ -2135,7 +2173,7 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	go func() {
 		defer wg.Done()
 		defer cancel()
-		handleServerResponses(sctx, serverConn, conn, ir, l2, giaddr, servers)
+		handleServerResponsesWithRequestDispatch(sctx, serverConn, conn, ir, l2, giaddr, servers, m.dispatchUnicastRequest)
 	}()
 
 	// Main read loop in its OWN func scope so its `defer cancel()` fires on
@@ -2144,18 +2182,6 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	func() {
 		defer cancel()
 		buf := make([]byte, readBufSize)
-		// #5670: per-interface ingress rate limiter. The token bucket admits at
-		// most ir.maxPacketRate client-facing datagrams per second (with a short
-		// burst allowance) so an untrusted client segment cannot flood the relay.
-		// It is owned solely by this single-goroutine read loop, so it needs no
-		// lock; the drop COUNTER on ir is atomic (Stats reads it). warnedRateLimit
-		// throttles the log to warn-once-per-session then Debug (never per packet,
-		// per the project logging rules).
-		rateBucket := newTokenBucket(ir.maxPacketRate,
-			relayBurstFor(ir.maxPacketRate), m.now)
-		// #16087 fold: per-sender fairness (wire-peeked chaddr) ahead of the aggregate.
-		fair := newFairLimiter[fairSenderKeyV4](ir.maxPacketRate, m.now)
-		warnedRateLimit := false
 		for {
 			n, srcAddr, err := conn.ReadFrom(buf)
 			if err != nil {
@@ -2170,168 +2196,7 @@ func (m *Manager) runRelaySession(ctx context.Context,
 					"interface", ifaceName, "err", err)
 				continue
 			}
-
-			// #16087 fold 2: fairness+aggregate composed gate BEFORE the
-			// parse. The v4 sender key (chaddr) sits at a fixed RFC 951
-			// offset in the BOOTP header, so it is peeked from the wire
-			// bytes — still pre-parse — and admitWithAggregate runs
-			// fairness first, then the aggregate (at tiny rates, the
-			// waiter-rotation handoff). No refund exists: the aggregate
-			// stays a hard pre-parse bound on parsed work.
-			// Truncated/headerless datagrams share fairUnknownSenderV4.
-			fairKey, fok := fairSenderKeyFromWire(buf[:n])
-			if !fok {
-				fairKey = fairUnknownSenderV4
-			}
-			if !fair.admitWithAggregate(fairKey, rateBucket) {
-				ir.requestsDroppedRateLimit.Add(1)
-				if !warnedRateLimit {
-					slog.Warn("dhcp-relay: client request rate limit exceeded, dropping excess",
-						"interface", ifaceName, "rate_pps", ir.maxPacketRate, "src", srcAddr)
-					warnedRateLimit = true
-				} else {
-					slog.Debug("dhcp-relay: client request rate limit exceeded, dropping",
-						"interface", ifaceName, "src", srcAddr)
-				}
-				continue
-			}
-
-			pkt, err := dhcpv4.FromBytes(buf[:n])
-			if err != nil {
-				slog.Debug("dhcp-relay: invalid DHCP packet",
-					"interface", ifaceName, "src", srcAddr, "err", err)
-				continue
-			}
-
-			// Only relay client -> server messages (BOOTREQUEST).
-			if pkt.OpCode != dhcpv4.OpcodeBootRequest {
-				continue
-			}
-
-			msgType := pkt.MessageType()
-			if !clientRequestRelayable(msgType) {
-				continue
-			}
-
-			// #2456: HA master-state gate. On a shared client segment both the
-			// cluster MASTER and the BACKUP node receive the client broadcast;
-			// only the MASTER for this interface's redundancy group may forward
-			// it upstream, otherwise the server sees duplicate relayed requests
-			// (and duplicate relay state with different per-node giaddrs). The
-			// gate is read per packet, so a backup→master failover starts
-			// relaying immediately (the daemon's gate reads live RG state).
-			// Standalone (nil gate) always relays.
-			if !m.shouldRelay(ifaceName) {
-				ir.requestsDroppedBackup.Add(1)
-				slog.Debug("dhcp-relay: not master for interface, dropping client request",
-					"interface", ifaceName,
-					"type", msgType,
-					"client_mac", pkt.ClientHWAddr)
-				continue
-			}
-
-			// RFC 1542 §4.1.1 / RFC 3046 relay chaining: a nonzero inbound
-			// giaddr means a DOWNSTREAM relay is the FIRST relay on the
-			// client's segment and already stamped both the giaddr and the
-			// relay-agent Option 82. That first relay OWNS them: the server
-			// selects the client's address pool from the giaddr it sees and
-			// unicasts its OFFER/ACK back to giaddr:67, and the original
-			// circuit-id must survive so the operator's per-port policy still
-			// applies. An intermediate relay MUST preserve both and only
-			// touch the BOOTP hops field (#5071). Overwriting the giaddr makes
-			// the server lease from the wrong pool and reply to the wrong
-			// relay; overwriting Option 82 destroys the downstream circuit-id.
-			//
-			// #5414 (RFC 3046 §2.1 anti-spoofing): a nonzero giaddr is only a
-			// TRUSTWORTHY downstream-relay stamp when it arrives on a TRUSTED
-			// relay uplink (`overrides trust-option-82`). On the DEFAULT
-			// untrusted client-facing interface a host on the client segment
-			// can forge a nonzero giaddr + a crafted Option 82 to impersonate a
-			// downstream relay and steer server-side pool/policy selection.
-			// There the relay MUST NOT trust it: giaddrIsSet is gated on
-			// trustOption82 so an untrusted forged giaddr falls through to the
-			// first-hop branch below, which overwrites giaddr with our own
-			// address (RFC 951/1542) and re-stamps Option 82 (addOption82 Dels
-			// the forged option first). Capture BOTH conditions BEFORE any
-			// mutation; forgedGiaddrValue snapshots the forged address for the
-			// reset log because the first-hop branch overwrites giaddr. The
-			// counter/log fire in that branch (below), AFTER the hop-limit drop,
-			// so a request dropped for looping is not miscounted as a reset.
-			chained := ir.trustOption82 && giaddrIsSet(pkt.GatewayIPAddr)
-			forgedGiaddr := !ir.trustOption82 && giaddrIsSet(pkt.GatewayIPAddr)
-			forgedGiaddrValue := pkt.GatewayIPAddr
-
-			// Enforce the RFC 1542 §4.1.1 hop limit BEFORE incrementing.
-			// HopCount is uint8: checking after a ++ lets an incoming value
-			// of 255 wrap to 0 and slip past a post-increment ">= limit"
-			// test, defeating loop protection. A request that already carries
-			// the limit has reached it and must be dropped. The limit is the
-			// group's `overrides maximum-hop-count` (default 16) — #4309. This
-			// loop guard applies to first-hop AND chained requests; it is most
-			// load-bearing on a chained ring, where a misconfigured downstream
-			// relay loop would otherwise circulate the request forever.
-			if pkt.HopCount >= ir.maxHopCount {
-				ir.requestsDroppedMaxHops.Add(1)
-				slog.Warn("dhcp-relay: hop count exceeded, dropping",
-					"interface", ifaceName, "hops", pkt.HopCount, "limit", ir.maxHopCount)
-				continue
-			}
-			pkt.HopCount++
-
-			if chained {
-				// Chained downstream relay: preserve giaddr AND the existing
-				// relay-agent Option 82 untouched (do NOT stamp our giaddr and
-				// do NOT Del/overwrite Option 82). Only the hops field above
-				// was modified.
-				slog.Debug("dhcp-relay: preserving downstream giaddr and Option 82 (relay chain)",
-					"interface", ifaceName,
-					"giaddr", pkt.GatewayIPAddr, "hops", pkt.HopCount)
-			} else {
-				// First hop, OR an untrusted interface with a client-forged
-				// giaddr (#5414): stamp our interface IP so the server knows
-				// where to reply, and insert Option 82 (Relay Agent
-				// Information) with the circuit-id sub-option. addOption82 Dels
-				// any existing (forged) Option 82 first, so a spoofed
-				// circuit-id/remote-id is replaced, not preserved.
-				if forgedGiaddr {
-					ir.requestsUntrustedGiaddrReset.Add(1)
-					slog.Debug("dhcp-relay: untrusted client-forged giaddr reset "+
-						"(RFC 3046 anti-spoofing)",
-						"interface", ifaceName,
-						"client_mac", pkt.ClientHWAddr,
-						"forged_giaddr", forgedGiaddrValue, "src", srcAddr)
-				}
-				pkt.GatewayIPAddr = giaddr
-				addOption82(pkt, ifaceName)
-			}
-
-			// #6562: record this transaction as outstanding BEFORE writing it
-			// upstream. handleServerResponses runs in a DIFFERENT goroutine on
-			// the same session, so a server on a fast local segment can deliver
-			// its OFFER before a post-send insert had run — which would drop
-			// the legitimate first reply of every exchange. Recording first
-			// costs nothing and closes that race.
-			//
-			// The key is taken from the fully-stamped packet, but the relay's
-			// mutations (hops, giaddr, Option 82) do not touch xid or chaddr,
-			// so it is identical either side of the stamping.
-			//
-			// Only requests that are actually forwarded are recorded: this sits
-			// AFTER the rate limiter, the #2456 HA master gate and the #4309
-			// hop-limit drop, so a request the relay refused upstream never
-			// arms a binding for a reply it should not receive.
-			insertPending(ir.pending, pkt)
-
-			// Unicast the modified packet to each server in the active group.
-			relayData := pkt.ToBytes()
-			for _, srv := range servers {
-				if _, err := serverConn.WriteTo(relayData, srv); err != nil {
-					slog.Warn("dhcp-relay: send to server failed",
-						"interface", ifaceName,
-						"server", srv, "err", err)
-				}
-			}
-			ir.requestsRelayed.Add(1)
+			proc.process(buf[:n], srcAddr)
 		}
 	}()
 
@@ -2415,6 +2280,12 @@ func (m *Manager) resolveGIAddrWithRetry(ctx context.Context, ifaceName string) 
 // §5.2/§5.3 puts between the client and the server, so it cannot verify one.
 func handleServerResponses(ctx context.Context, serverConn, clientConn net.PacketConn,
 	ir *interfaceRelay, l2 l2Replier, srcIP net.IP, servers []*net.UDPAddr) {
+	handleServerResponsesWithRequestDispatch(ctx, serverConn, clientConn, ir, l2, srcIP, servers, nil)
+}
+
+func handleServerResponsesWithRequestDispatch(ctx context.Context, serverConn, clientConn net.PacketConn,
+	ir *interfaceRelay, l2 l2Replier, srcIP net.IP, servers []*net.UDPAddr,
+	onRequest unicastRequestDispatcher) {
 	ifaceName := ir.ifaceName
 	// Build the server-IP allow-set ONCE, outside the read loop. Keep the raw
 	// net.IP (compared with net.IP.Equal) rather than a string key so a 4-in-6
@@ -2436,9 +2307,35 @@ func handleServerResponses(ctx context.Context, serverConn, clientConn net.Packe
 	// FORCERENEW-emitting server), so neither may log per packet.
 	warnedNoRequest := false
 	warnedForceRenew := false
+	var (
+		msgReader    udpMsgReader
+		hasMsgReader bool
+		oob          []byte
+	)
+	if onRequest != nil {
+		msgReader, hasMsgReader = serverConn.(udpMsgReader)
+		if hasMsgReader {
+			oob = make([]byte, ipv4PktInfoOOBSize)
+		}
+	}
 	buf := make([]byte, readBufSize)
 	for {
-		n, srcAddr, err := serverConn.ReadFrom(buf)
+		var (
+			n       int
+			oobn    int
+			flags   int
+			srcAddr net.Addr
+			err     error
+		)
+		if hasMsgReader {
+			var udpSrc *net.UDPAddr
+			n, oobn, flags, udpSrc, err = msgReader.ReadMsgUDP(buf, oob)
+			if err == nil && udpSrc != nil {
+				srcAddr = udpSrc
+			}
+		} else {
+			n, srcAddr, err = serverConn.ReadFrom(buf)
+		}
 		if err != nil {
 			// Exit ONLY on cancel or socket-close (see runRelay main loop).
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
@@ -2447,6 +2344,26 @@ func handleServerResponses(ctx context.Context, serverConn, clientConn net.Packe
 			slog.Warn("dhcp-relay: server read error",
 				"interface", ifaceName, "err", err)
 			continue
+		}
+
+		// #19285: Linux __udp4_lib_lookup prefers the specific (giaddr, 67)
+		// bucket (this serverConn) over the INADDR_ANY:67 wildcard client
+		// listener. A downstream relay's unicast BOOTREQUEST addressed to
+		// giaddr:67 (or another relay interface's giaddr:67) therefore arrives
+		// here instead of conn. Parse IP_PKTINFO only for BOOTREQUESTs (zero
+		// cmsg allocations on the BOOTREPLY path) and dispatch to the
+		// clientRequestProcessor owning the kernel-verified ingress ifindex so
+		// chaining (trust-option-82), anti-spoofing (#5414), rate limiting
+		// (#5670/#16087), and HA gating (#2456) all run identically to conn.
+		// Packets from non-relay interfaces (e.g. WAN), MSG_CTRUNC / missing
+		// IP_PKTINFO, and all BOOTREPLY packets stay on the fail-closed
+		// server-reply path below (#4163/#6562).
+		if hasMsgReader && n > 0 && buf[0] == byte(dhcpv4.OpcodeBootRequest) && !isMsgControlTruncated(flags) {
+			if ingressIfindex := parseIPv4PktInfoIfindex(oob[:oobn]); ingressIfindex > 0 {
+				if onRequest(ingressIfindex, buf[:n], srcAddr) {
+					continue
+				}
+			}
 		}
 
 		// #4163: drop any reply whose source IP is not a configured server,
