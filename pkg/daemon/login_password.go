@@ -164,53 +164,62 @@ func currentShadowHash(name string) (string, bool) {
 	return "", false
 }
 
-// lookupUIDGIDErr parses /etc/passwd for name, distinguishing the THREE
+// passwdAccount holds the /etc/passwd fields consumed by login credential
+// apply and revocation (#19533).
+type passwdAccount struct {
+	uid     int
+	gid     int
+	homeDir string
+}
+
+// lookupPasswdAccountErr parses /etc/passwd for name, distinguishing the THREE
 // outcomes a fail-closed caller must tell apart. /etc/passwd field 2 is the
-// UID, field 3 is the primary GID. It is cgo-free (consistent with
-// currentShadowHash — the codebase deliberately avoids os/user to stay free
-// of cgo/nsswitch):
+// UID, field 3 is the primary GID, and field 5 is the home directory (pw_dir).
+// It is cgo-free (consistent with currentShadowHash — the codebase
+// deliberately avoids os/user to stay free of cgo/nsswitch):
 //
-//   - (uid, gid, true,  nil): name found.
-//   - (0,   0,   false, nil): passwd READ OK, name genuinely ABSENT — a real
+//   - (acct, true,  nil): name found.
+//   - (zero, false, nil): passwd READ OK, name genuinely ABSENT — a real
 //     out-of-band userdel. This is the only outcome that proves the account
 //     is gone.
-//   - (0,   0,   false, err): passwd could NOT be read/parsed — a transient
+//   - (zero, false, err): passwd could NOT be read/parsed — a transient
 //     mount/permission/I/O error, or a malformed entry FOR name. The identity
 //     database is UNKNOWN, NOT proven absent.
-//
-// The err return is what lets a fail-CLOSED caller (deprovisionLoginUser,
-// #5493) tell a genuine account deletion from a transient /etc/passwd read
-// failure. lookupUID/lookupUIDGID collapse both negatives into ok=false,
-// which is safe for callers that merely skip-and-retry on the next apply, but
-// is a fail-OPEN hazard for deprovisionLoginUser: there a read error would be
-// indistinguishable from deletion, so the caller would drop the provenance
-// marker and abandon revocation of a removed user's still-live credentials
-// once passwd became readable again. A malformed entry for the EXACT name is
-// reported as an error (unknown), never as genuine absence — never abandon
-// revocation on a corrupt identity DB.
-func lookupUIDGIDErr(name string) (uid, gid int, found bool, err error) {
+func lookupPasswdAccountErr(name string) (acct passwdAccount, found bool, err error) {
 	data, rerr := os.ReadFile(passwdPath)
 	if rerr != nil {
-		return 0, 0, false, rerr
+		return passwdAccount{}, false, rerr
 	}
 	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			continue
 		}
 		fields := strings.Split(line, ":")
-		if len(fields) < 4 {
+		if fields[0] != name {
 			continue
 		}
-		if fields[0] == name {
-			u, uerr := strconv.Atoi(fields[2])
-			g, gerr := strconv.Atoi(fields[3])
-			if uerr != nil || gerr != nil {
-				return 0, 0, false, fmt.Errorf("passwd: unparseable uid/gid for %q", name)
-			}
-			return u, g, true, nil
+		if len(fields) < 6 {
+			return passwdAccount{}, false, fmt.Errorf("passwd: malformed entry for %q (fewer than 6 fields)", name)
 		}
+		u, uerr := strconv.Atoi(fields[2])
+		g, gerr := strconv.Atoi(fields[3])
+		if uerr != nil || gerr != nil || u < 0 || g < 0 {
+			return passwdAccount{}, false, fmt.Errorf("passwd: unparseable uid/gid for %q", name)
+		}
+		return passwdAccount{uid: u, gid: g, homeDir: fields[5]}, true, nil
 	}
-	return 0, 0, false, nil
+	return passwdAccount{}, false, nil
+}
+
+// lookupUIDGIDErr parses /etc/passwd for name's numeric UID and primary GID.
+// See lookupPasswdAccountErr for the three-state fail-closed contract (#5493).
+func lookupUIDGIDErr(name string) (uid, gid int, found bool, err error) {
+	acct, found, err := lookupPasswdAccountErr(name)
+	if !found || err != nil {
+		return 0, 0, false, err
+	}
+	return acct.uid, acct.gid, true, nil
 }
 
 // lookupUIDGID returns the numeric UID and GID for name by parsing
@@ -218,8 +227,8 @@ func lookupUIDGIDErr(name string) (uid, gid int, found bool, err error) {
 // if absent OR unreadable OR unparseable — the two-state convenience contract
 // kept for callers that skip-and-retry on any negative (a transient read
 // error simply defers their work to the next apply, retaining state). Callers
-// that must NOT treat "unreadable" as "absent" use lookupUIDGIDErr /
-// lookupUIDErr instead.
+// that must NOT treat "unreadable" as "absent" use lookupPasswdAccountErr /
+// lookupUIDGIDErr instead.
 //
 // fsatomic.WithOwner uses this so a DurableState authorized_keys write
 // installs the file already owned by the target user/group at rename
@@ -234,15 +243,6 @@ func lookupUIDGID(name string) (uid, gid int, ok bool) {
 func lookupUID(name string) (int, bool) {
 	uid, _, ok := lookupUIDGID(name)
 	return uid, ok
-}
-
-// lookupUIDErr is the 3-state, error-returning counterpart of lookupUID for
-// fail-CLOSED callers that must distinguish a transient /etc/passwd read
-// failure (unknown → retain state, retry) from a genuine account absence
-// (proven gone → safe to forget). See lookupUIDGIDErr. #5493.
-func lookupUIDErr(name string) (uid int, found bool, err error) {
-	u, _, found, err := lookupUIDGIDErr(name)
-	return u, found, err
 }
 
 // markerPathIn returns the provenance marker file path for name inside dir.
@@ -581,78 +581,6 @@ func rootAuthorizedKeysPath() string {
 	return filepath.Join(rootSSHDir, "authorized_keys")
 }
 
-// managedAuthorizedKeysPath returns the xpf-managed authorized_keys file for
-// name. applySystemLogin writes /home/<name>/.ssh/authorized_keys wholesale
-// from the configured SSHKeys, so the whole file is xpf-owned. Two reconciles
-// remove it to revoke key-based login: the absent-user reconcile when the user
-// is deleted from config (#5128), and applySystemLogin's own empty-key-list
-// branch when a RETAINED user's last key is removed from config (#5106).
-// filepath.Base(Clean(...)) keeps the join inside homeBaseDir defensively
-// (names reaching here are validated OS usernames, but never trust a name for
-// a root-privileged removal). #5128.
-func managedAuthorizedKeysPath(name string) string {
-	return filepath.Join(homeBaseDir, filepath.Base(filepath.Clean(name)), ".ssh", "authorized_keys")
-}
-
-// checkSSHPathNotSymlink refuses a symlinked path component in the
-// user-writable .ssh tree (#14970, D31-02). /home/<user>/.ssh is writable by
-// the (possibly unprivileged, possibly compromised) login user, while the
-// daemon acts on it as root: os.Chown follows a planted .ssh symlink and
-// re-owns the TARGET directory, fsatomic.WriteFileDurable creates its temp
-// file inside the target and renames over the target's authorized_keys, and
-// os.Remove on a path whose intermediate component is a link unlinks the
-// RESOLVED file. Lstat does not follow the final component, so a planted
-// link is seen and refused before any of those operations. An absent path
-// is not a refusal (creation/removal proceeds to its normal NotExist
-// handling); any other Lstat error fails closed.
-func checkSSHPathNotSymlink(path string) error {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("lstat %s: %w", path, err)
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		target, _ := os.Readlink(path)
-		return fmt.Errorf("%s is a symlink to %s; refusing to operate on a login user's .ssh path through a symlink (#14970)", path, target)
-	}
-	return nil
-}
-
-// ensureSSHDirSafeForWrite gates the authorized_keys WRITE path: neither the
-// .ssh directory nor an existing authorized_keys inside it may be a symlink.
-// Checked before MkdirAll/Chown/WriteFile and again immediately before the
-// durable write, so a pre-planted link is never chowned or written through.
-// A link swapped in between the final check and the write remains a TOCTOU
-// residual, the same accepted class as the repo's other Lstat-then-act
-// guards; closing it fully would require openat2/O_NOFOLLOW directory
-// plumbing through fsatomic.
-func ensureSSHDirSafeForWrite(sshDir string) error {
-	if err := checkSSHPathNotSymlink(sshDir); err != nil {
-		return err
-	}
-	return checkSSHPathNotSymlink(filepath.Join(sshDir, "authorized_keys"))
-}
-
-// removeManagedAuthorizedKeys removes the xpf-managed authorized_keys for
-// name WITHOUT following a planted symlink (#14970): if .ssh or the key file
-// itself is a symlink, the removal is refused (an error, so callers keep
-// their provenance markers and retry/report) rather than unlinking the
-// resolved victim file outside the user's .ssh tree. The returned error is
-// the raw os.Remove error otherwise, so existing os.IsNotExist handling at
-// the call sites is unchanged.
-func removeManagedAuthorizedKeys(name string) error {
-	keysFile := managedAuthorizedKeysPath(name)
-	if err := checkSSHPathNotSymlink(filepath.Dir(keysFile)); err != nil {
-		return err
-	}
-	if err := checkSSHPathNotSymlink(keysFile); err != nil {
-		return err
-	}
-	return guardedRemove14969(keysFile)
-}
-
 // reconcileAbsentLoginUsers revokes the host credentials of every
 // xpf-provisioned login account that is NO LONGER present in
 // cfg.System.Login.Users (#5128). Declarative removal of a `system login user`
@@ -770,7 +698,8 @@ func (d *Daemon) deprovisionLoginUser(name string) (retErr error) {
 		}
 		return nil
 	}
-	curUID, found, err := lookupUIDErr(name)
+	acct, found, err := lookupPasswdAccountErr(name)
+	curUID := acct.uid
 	if err != nil {
 		// /etc/passwd could not be READ (transient mount/permission/I/O
 		// error) — the identity database is UNKNOWN, NOT proof the account is
@@ -957,22 +886,31 @@ func (d *Daemon) deprovisionLoginUser(name string) (retErr error) {
 	// commit may have re-presented the user and its keys while this owner was
 	// blocked in chpasswd; skip those keys, or restore them before completion
 	// if the promotion raced the unlink.
-	// #14970: the removal goes through removeManagedAuthorizedKeys, which
-	// refuses a symlinked .ssh/authorized_keys instead of deleting the
-	// resolved victim file (markers kept, retry next apply).
+	// #14970 + #19533: the removal goes through removeManagedAuthorizedKeysAt,
+	// which refuses any symlinked ancestor/homeDir/.ssh/authorized_keys
+	// instead of deleting the resolved victim file (markers kept, retry next
+	// apply).
 	if ownsKey {
-		keysFile := managedAuthorizedKeysPath(name)
 		// Refresh immediately before unlinking; a password operation above
 		// may have blocked while a commit re-presented this account.
 		liveUser, liveDesired = d.liveDesiredLoginUser12169(name)
 		if liveDesired && len(liveUser.SSHKeys) > 0 {
 			staleRevocationSuperseded12169("remove-user-keys", name)
-		} else if err := removeManagedAuthorizedKeys(name); err != nil && !os.IsNotExist(err) {
-			slog.Warn("failed to remove authorized_keys for removed login user",
-				"user", name, "file", keysFile, "err", err)
-			fail(fmt.Errorf("remove authorized_keys for removed user %s: %w", name, err))
-			return // keep markers; retry
 		} else {
+			homeDir, homeErr := validateLoginHomeDir(name, acct.homeDir)
+			if homeErr != nil {
+				slog.Warn("refusing authorized_keys removal for removed login user: invalid passwd home directory",
+					"user", name, "home", acct.homeDir, "err", homeErr)
+				fail(fmt.Errorf("resolve home directory for removed user %s: %w", name, homeErr))
+				return // keep markers; retry
+			}
+			keysFile := filepath.Join(homeDir, ".ssh", "authorized_keys")
+			if err := removeManagedAuthorizedKeysAt(keysFile); err != nil && !os.IsNotExist(err) {
+				slog.Warn("failed to remove authorized_keys for removed login user",
+					"user", name, "file", keysFile, "err", err)
+				fail(fmt.Errorf("remove authorized_keys for removed user %s: %w", name, err))
+				return // keep markers; retry
+			}
 			// The promotion can land between the intent check and unlink.
 			// Re-run the live login reconciler on that rare stale path before
 			// allowing this owner to complete.

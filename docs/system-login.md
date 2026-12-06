@@ -1569,7 +1569,7 @@ also live **outside** `/etc/xpf` and **survive** the wipe — and they are the
 just a config-secret read:
 
 - **`/etc/shadow` password hashes** (`reconcileUserPassword`),
-- **SSH `authorized_keys`** under `/home/<user>/.ssh` (`applySystemLogin`),
+- **SSH `authorized_keys`** under the account's `/etc/passwd` home directory (`<pw_dir>/.ssh`, typically `/home/<user>/.ssh`; #19533) (`applySystemLogin`),
 - **`/etc/sudoers.d/xpf-<user>`** NOPASSWD grants (`reconcileSudoers`).
 
 They persist for the same reason the rendered configs do: `applySystemLogin`
@@ -1587,10 +1587,13 @@ too (`zeroizeLoginAccounts`, same error-surfacing discipline):
   a **provenance marker** in `/var/lib/xpf/provisioned-users/<user>` **and** whose
   current `/etc/passwd` UID still equals the marker's recorded UID — the same
   UID-keyed ownership marker used for the declarative D2 lock (#1944 §5.4).
-  `authorized_keys` is removed *before* `userdel` so the SSH-key vector dies even
-  if `userdel` fails; on a `userdel` failure the marker is **retained** so a
-  retried `zeroize` re-attempts, and the failure is surfaced (the device is not
-  reported safe to re-tenant while a live account remains).
+  `authorized_keys` is resolved from the account's validated `/etc/passwd`
+  `pw_dir` (falling back to `/home/<user>` only if the account is already absent
+  from `/etc/passwd`) and removed *before* `userdel` so the SSH-key vector dies
+  even if `userdel` fails; on a `userdel` or unsafe-`pw_dir` failure the marker
+  is **retained** so a retried `zeroize` re-attempts, and the failure is
+  surfaced (the device is not reported safe to re-tenant while a live account
+  remains; #19533).
 - **Busy accounts refuse the wipe before anything is erased (#16443).**
   `userdel` refuses an account with live processes (exit 8), and the
   operator's own SSH/CLI session runs under a provisioned account — so
@@ -1628,7 +1631,7 @@ too (`zeroizeLoginAccounts`, same error-surfacing discipline):
   **no** registry marker (`applySystemLogin` writes `markProvisioned` only in the
   useradd branch; `reconcileUserPassword` only on a password apply). The registry
   loop never iterates it, so before #6190 the marker was swept (#5841/#6183) but
-  the xpf-written `/home/<name>/.ssh/authorized_keys` **file** was not — the prior
+  the xpf-written `<pw_dir>/.ssh/authorized_keys` **file** was not — the prior
   tenant kept SSH login on that account after a "factory reset", the #4598
   credential-leak class, **asymmetric** with the day-2 path
   (`reconcileAbsentLoginUsers` enumerates the **union** `provisionedNames()` and
@@ -2112,7 +2115,7 @@ the "all users removed" case):
    still equals the account's current `/etc/passwd` UID: **lock** the
    password (`<user>:!` via `chpasswd -e`, idempotent — skipped if already
    locked) **iff** xpf set it (`passwordProvisioned`) and **remove** the
-   xpf-managed `/home/<user>/.ssh/authorized_keys` **iff** xpf wrote it
+   xpf-managed `<pw_dir>/.ssh/authorized_keys` **iff** xpf wrote it
    (`keyProvisioned`), then drop all provenance markers so xpf forgets the
    account. An operator-managed credential xpf did not provision is left
    intact (#5841).
@@ -2168,7 +2171,7 @@ from config. A user that is **retained** but has had its **last**
 revoked key still permitted login. `applySystemLogin` now reconciles the
 empty-key-list case in the matching `else` branch: when a configured user
 has no keys, it removes the xpf-managed
-`/home/<user>/.ssh/authorized_keys` so key-based login is revoked. The
+`<pw_dir>/.ssh/authorized_keys` so key-based login is revoked. The
 removal is gated on the **SSH-key** provenance marker (`keyProvisioned`,
 #5841) — xpf only deletes a key file **it wrote** wholesale, never a
 pre-existing / out-of-band user's operator-installed keys, and **not** merely
@@ -2178,23 +2181,57 @@ directive and the SSH keys remain independent: this branch touches only
 `authorized_keys`, and removing the `encrypted-password` directive still only
 locks the password.
 
-### A symlinked `.ssh` is refused, never followed (#14970)
+### Home directory resolution and missing-home ownership (#19533)
 
-`/home/<user>/.ssh` is writable by the login user, but the daemon creates,
-chowns, writes, and removes paths under it as root. A user (or a process
-running as that user) who replaces `.ssh` — or `authorized_keys` inside it —
-with a symlink could otherwise steer those root operations at an arbitrary
-target: `os.Chown` would re-own the target directory, the durable
-`authorized_keys` write would land in the target, and the revocation
-`os.Remove` would delete the resolved victim file (D31-02). Every daemon
-operation on a login user's `.ssh` therefore `Lstat`s the `.ssh` directory
-(and, for writes/removals, `authorized_keys` itself) first and **refuses a
-symlink**: the apply or revocation fails, the provenance markers are kept so
-the next apply retries, and nothing outside the user's own `.ssh` tree is
-touched. This covers the key install in `applySystemLogin`, the emptied-key
-revocation for a retained user, and `deprovisionLoginUser`'s key removal for
-a deleted user. A link swapped in between the check and the operation is the
-same TOCTOU residual accepted by the repo's other `Lstat`-then-act guards.
+OpenSSH resolves `.ssh/authorized_keys` relative to the account's `/etc/passwd`
+home directory (`pw_dir`, field 5) — xpf does not emit `AuthorizedKeysFile`.
+Both key apply (`applySystemLogin`) and key revocation (`applySystemLogin`'s
+emptied-key branch, `deprovisionLoginUser`, and `factoryreset` zeroize)
+therefore resolve `pw_dir` from `/etc/passwd` instead of hard-coding
+`/home/<user>`:
+
+- **Fail-closed `pw_dir` validation.** Before creating, chowning, writing, or
+  removing anything, `pw_dir` is checked to be non-empty, free of ASCII control
+  characters, absolute, free of `..` traversal segments, and outside
+  reserved/virtual/system roots and subpaths (`/`, `/home`, `/root` and
+  `/root/*` for non-root users, `/nonexistent*`, `/dev/*`, `/proc/*`, `/sys/*`,
+  `/etc*`, `/bin*`, `/sbin*`, `/usr*`, `/lib*`, `/boot*`, `/run*`,
+  `/var/run*`, `/var/empty*`, `/var/tmp*`, `/tmp*`, etc.). Truncated
+  `/etc/passwd` entries (<6 fields) and negative UIDs/GIDs also fail closed.
+- **Missing home creation and existing-home validation.** When a pre-existing
+  local account lacks its home directory on disk (e.g. created with `useradd`
+  without `-m`), a bare `MkdirAll(<pw_dir>/.ssh, 0700)` created both missing
+  parents and `<pw_dir>` as `root:root 0700` (and `xpfd.service`'s
+  `UMask=0027` would turn `0755` parents into `0750`), leaving `<pw_dir>`
+  untraversable by `sshd` under `temporarily_use_uid(pw)` (`EACCES`). When
+  `<pw_dir>` is absent, `applySystemLogin` creates missing parent levels with
+  explicit `chmod 0755` + `SyncDir`, creates `<pw_dir>` with atomic
+  `os.Mkdir(0700)` behind the `#14969` fence, re-verifies no symlink component,
+  and chowns `<pw_dir>` to `(uid, gid)` before creating and chowning
+  `<pw_dir>/.ssh` (`0700`, `uid:gid`). When `<pw_dir>` already exists, xpf
+  never re-owns it and fails closed if it is a symlink, non-directory,
+  group/world-writable, owned by another non-root user, or root-owned and
+  untraversable by `(uid, gid)` (such as a pre-`#19533` `root:root 0700` dir).
+
+### A symlinked ancestor, home, or `.ssh` is refused, never followed (#14970, #19533)
+
+`<pw_dir>` and `<pw_dir>/.ssh` are writable by the login user, but the daemon creates,
+chowns, writes, and removes paths under them as root. A user (or a process
+running as that user) who replaces an ancestor, `<pw_dir>`, `.ssh`, or
+`authorized_keys` inside it with a symlink could otherwise steer those root
+operations at an arbitrary target: `os.Chown` would re-own the target
+directory, the durable `authorized_keys` write would land in the target, and
+the revocation `os.Remove` would delete the resolved victim file (D31-02).
+Every daemon and factory-reset operation on a login user's `.ssh` therefore
+walks every existing path component from `/` down through `<pw_dir>`, `.ssh`,
+and `authorized_keys` with `Lstat` first and **refuses any symlink** (or
+non-directory ancestor): the apply or revocation fails, the provenance markers
+are kept so the next apply retries, and nothing outside the user's own `.ssh`
+tree is touched. This covers the key install in `applySystemLogin`, the
+emptied-key revocation for a retained user, `deprovisionLoginUser`'s key
+removal for a deleted user, and `factoryreset` zeroize. A link swapped in
+between the check and the operation is the same TOCTOU residual accepted by
+the repo's other `Lstat`-then-act guards.
 
 ### Scope — only xpf-managed accounts
 

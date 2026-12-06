@@ -345,27 +345,34 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 			continue
 		}
 		if len(user.SSHKeys) > 0 {
-			// Derive the .ssh dir from the SAME homeBaseDir seam the emptied-key
-			// removal branch below uses (managedAuthorizedKeysPath), so the key
-			// WRITE and the key REMOVE resolve the same path by construction
-			// instead of via two independent expressions. In production
-			// homeBaseDir is "/home", so this is byte-identical to the previous
-			// fmt.Sprintf("/home/%s", user.Name); the seam only lets a test point
-			// the home base at a throwaway tree to exercise this branch — and its
-			// chown `--` guard below — hermetically (#5026).
-			sshDir := filepath.Dir(managedAuthorizedKeysPath(user.Name))
-
-			// Resolve the owner FIRST (cgo-free /etc/passwd parse). The user
-			// was created above, so it resolves. If it does not, abort the
-			// whole keys block (retried next apply) rather than installing
-			// anything root-owned that sshd would refuse (#1916 D7).
-			uid, gid, ok := lookupUIDGID(user.Name)
-			if !ok {
+			// Resolve the owner AND home directory (pw_dir) FIRST (cgo-free
+			// /etc/passwd parse). OpenSSH resolves .ssh/authorized_keys
+			// relative to pw_dir (xpf does not emit AuthorizedKeysFile), so
+			// writing to a hard-coded /home/<name> silently misses accounts
+			// whose home is outside /home (#19533). If the account or its
+			// pw_dir cannot be resolved safely, abort the whole keys block
+			// rather than installing keys in the wrong place or root-owned
+			// (#1916 D7, #19533).
+			acct, found, acctErr := lookupPasswdAccountErr(user.Name)
+			if acctErr != nil || !found {
 				slog.Warn("could not resolve uid/gid for authorized_keys owner; skipping to avoid a root-owned-keys lockout window",
-					"user", user.Name)
-				fail(fmt.Errorf("resolve uid/gid for authorized_keys owner %s", user.Name))
+					"user", user.Name, "err", acctErr)
+				if acctErr != nil {
+					fail(fmt.Errorf("resolve uid/gid for authorized_keys owner %s: %w", user.Name, acctErr))
+				} else {
+					fail(fmt.Errorf("resolve uid/gid for authorized_keys owner %s", user.Name))
+				}
 				continue
 			}
+			uid, gid := acct.uid, acct.gid
+			homeDir, homeErr := validateLoginHomeDir(user.Name, acct.homeDir)
+			if homeErr != nil {
+				slog.Warn("refusing authorized_keys apply: invalid passwd home directory",
+					"user", user.Name, "home", acct.homeDir, "err", homeErr)
+				fail(fmt.Errorf("resolve home directory for %s: %w", user.Name, homeErr))
+				continue
+			}
+			sshDir := filepath.Join(homeDir, ".ssh")
 
 			// #5841 marker-first: record SSH-KEY ownership BEFORE writing
 			// authorized_keys. This is a DISTINCT marker from the
@@ -391,14 +398,10 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 				continue
 			}
 
-			// MkdirAllDurable (not plain MkdirAll): authorized_keys is a
-			// DurableState file written into this dir; WriteFileDurable
-			// persists the file's entry in .ssh, not .ssh's own entry in
-			// its parent, so a power cut could otherwise drop the
-			// just-created .ssh directory (Codex r1, fsatomic README).
-			// #14970: .ssh is user-writable; a planted symlink here would
-			// make the Chown below re-own the link TARGET and the durable
-			// write below land in the target. Refuse before any mutation.
+			// #14970 + #19533: homeDir and .ssh are user-writable; a planted
+			// symlink at homeDir, .ssh, or authorized_keys would make the
+			// Chown below re-own the link TARGET and the durable write below
+			// land in the target. Refuse before any mutation.
 			if err := ensureSSHDirSafeForWrite(sshDir); err != nil {
 				slog.Warn("refusing authorized_keys apply: .ssh path is a symlink",
 					"user", user.Name, "dir", sshDir, "err", err)
@@ -406,6 +409,21 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 				fail(fmt.Errorf("refuse symlinked .ssh for %s: %w", user.Name, err))
 				continue
 			}
+			// #19533: ensure homeDir exists and is owned by (uid, gid) when
+			// xpf creates it (pre-existing accounts created without -m lack a
+			// home dir; MkdirAll(sshDir, 0700) alone leaves homeDir root:root
+			// 0700, causing sshd EACCES on a green commit).
+			if err := ensureLoginHomeDir(user.Name, homeDir, uid, gid); err != nil {
+				slog.Warn("failed to prepare login home dir", "user", user.Name, "dir", homeDir, "err", err)
+				keyClaim.rollback() // #6797: no key file was written
+				fail(err)
+				continue
+			}
+			// MkdirAllDurable (not plain MkdirAll): authorized_keys is a
+			// DurableState file written into this dir; WriteFileDurable
+			// persists the file's entry in .ssh, not .ssh's own entry in
+			// its parent, so a power cut could otherwise drop the
+			// just-created .ssh directory (Codex r1, fsatomic README).
 			if err := guardedMkdirAllDurable14969(sshDir, 0700); err != nil {
 				slog.Warn("failed to create .ssh dir", "user", user.Name, "dir", sshDir, "err", err)
 				keyClaim.rollback() // #6797: no key file was written
@@ -434,6 +452,13 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 			// marker-first ownership and writing keys into a directory
 			// whose ownership is unproven would report convergence over a
 			// .ssh the user may not be able to traverse.
+			if err := checkPathComponentsNotSymlink(sshDir); err != nil {
+				slog.Warn("refusing authorized_keys apply: .ssh path is a symlink",
+					"user", user.Name, "dir", sshDir, "err", err)
+				keyClaim.rollback()
+				fail(fmt.Errorf("refuse symlinked .ssh for %s: %w", user.Name, err))
+				continue
+			}
 			if err := chownSSHDir(sshDir, uid, gid); err != nil {
 				slog.Warn("failed to chown ssh dir",
 					"user", user.Name, "dir", sshDir, "err", err)
@@ -443,7 +468,7 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 			}
 
 			keysContent := strings.Join(user.SSHKeys, "\n") + "\n"
-			keysFile := sshDir + "/authorized_keys"
+			keysFile := filepath.Join(sshDir, "authorized_keys")
 			current, _ := os.ReadFile(keysFile)
 			if string(current) != keysContent {
 				// #14970: re-check immediately before the write; a link
@@ -486,7 +511,14 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 			// (#5841): a user whose PASSWORD xpf set but whose keys it never
 			// wrote has no key marker, so an operator-installed authorized_keys
 			// is left untouched (the overclaim this closes).
-			uid, uidOK := lookupUID(user.Name)
+			acct, acctFound, acctErr := lookupPasswdAccountErr(user.Name)
+			if acctErr != nil {
+				slog.Error("cannot resolve passwd account for SSH-key revocation; NOT revoking keys "+
+					"and NOT reporting convergence", "user", user.Name, "err", acctErr)
+				fail(fmt.Errorf("resolve passwd account for %s: %w", user.Name, acctErr))
+				continue
+			}
+			uid, uidOK := acct.uid, acctFound
 			ownsKeys, ownErr := false, error(nil)
 			if uidOK {
 				ownsKeys, ownErr = keyProvisioned(user.Name, uid)
@@ -510,12 +542,19 @@ func (d *Daemon) applySystemLogin(cfg *config.Config) (err error) {
 					staleRevocationSuperseded12169("remove-retained-user-keys", user.Name)
 					fail(restoreLiveLoginKeys(user.Name))
 				} else {
-					keysFile := managedAuthorizedKeysPath(user.Name)
-					// #14970: removeManagedAuthorizedKeys refuses a symlinked
-					// .ssh/authorized_keys instead of deleting the resolved
-					// victim file; the refusal lands in the default arm below
-					// (fail + marker retained, retry next apply).
-					switch err := removeManagedAuthorizedKeys(user.Name); {
+					homeDir, homeErr := validateLoginHomeDir(user.Name, acct.homeDir)
+					if homeErr != nil {
+						slog.Warn("refusing authorized_keys revocation: invalid passwd home directory",
+							"user", user.Name, "home", acct.homeDir, "err", homeErr)
+						fail(fmt.Errorf("resolve home directory for %s: %w", user.Name, homeErr))
+						continue
+					}
+					keysFile := filepath.Join(homeDir, ".ssh", "authorized_keys")
+					// #14970 + #19533: removeManagedAuthorizedKeysAt refuses a
+					// symlinked homeDir/.ssh/authorized_keys instead of deleting
+					// the resolved victim file; the refusal lands in the default
+					// arm below (fail + marker retained, retry next apply).
+					switch err := removeManagedAuthorizedKeysAt(keysFile); {
 					case err == nil:
 						slog.Info("revoked SSH keys (last key removed from config)",
 							"user", user.Name)

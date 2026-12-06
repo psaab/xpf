@@ -133,7 +133,14 @@ func authorizedKeysPath15539() string { return managedAuthorizedKeysPath("alice"
 func seedAliceKeys15539(t *testing.T, content string) string {
 	t.Helper()
 	keysFile := authorizedKeysPath15539()
-	if err := os.MkdirAll(filepath.Dir(keysFile), 0o700); err != nil {
+	sshDir := filepath.Dir(keysFile)
+	// Stage homeDir traversable (0755) and .ssh 0700 so the #19533 existing-
+	// home ownership/traversability check accepts the fixture under userns
+	// test runs where fake passwd UID 1001 != euid 0.
+	if err := os.MkdirAll(filepath.Dir(sshDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keysFile, []byte(content), 0o600); err != nil {

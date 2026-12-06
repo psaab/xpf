@@ -538,59 +538,13 @@ func wipeRootLoginAccount(fail func(error), attest func(string)) (removeMarker b
 	return removeMarker
 }
 
-// wipeLookupUIDErr resolves the CURRENT numeric UID for name by parsing
-// wipePasswdPath directly (cgo-free, mirroring pkg/daemon.lookupUIDGIDErr,
-// #5493). It distinguishes the THREE outcomes a fail-CLOSED factory reset must
-// tell apart — the whole point of #5496:
-//
-//   - (uid, true,  nil): name found and its UID parsed — the live account.
-//   - (0,   false, nil): passwd READ OK, name genuinely ABSENT — a real
-//     out-of-band userdel. This is the ONLY outcome that proves the account is
-//     gone and therefore safe to forget (drop the marker).
-//   - (0,   false, err): passwd could NOT be read (transient mount / permission
-//     / I/O error) OR its UID field FOR name is malformed. The identity
-//     database is UNKNOWN, NOT proven absent.
-//
-// The err return is what lets wipeLoginAccounts fail CLOSED. The prior
-// two-state helper collapsed "unreadable / malformed" into the same
-// (0, false) as "genuinely absent", so an unreadable /etc/passwd or a garbled
-// UID looked like proof the account was gone: the wipe then erased the only
-// provenance marker and reported a clean reset while a live xpf-provisioned
-// PASSWORD account (and its marker-less, no-longer-rediscoverable credential)
-// survived — the #5496 fail-open. A malformed UID for the EXACT name is
-// reported as an error (unknown), never as genuine absence. This mirrors the
-// #5493/#5500 lookupUIDGIDErr split at the factory-reset locus.
-func wipeLookupUIDErr(name string) (uid int, found bool, err error) {
-	data, rerr := os.ReadFile(wipePasswdPath)
-	if rerr != nil {
-		return 0, false, rerr
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if line == "" {
-			continue
-		}
-		fields := strings.Split(line, ":")
-		if len(fields) < 3 {
-			continue
-		}
-		if fields[0] == name {
-			u, aerr := strconv.Atoi(fields[2])
-			if aerr != nil {
-				return 0, false, fmt.Errorf("zeroize: unparseable uid for %q in %s", name, wipePasswdPath)
-			}
-			return u, true, nil
-		}
-	}
-	return 0, false, nil
-}
-
 // wipeLoginAccounts tears down the OS LOGIN accounts xpf provisioned as part
 // of a factory reset (#4598, follow-up to #4576/#4585). These are the biggest
 // re-tenant leak of the three because they grant INTERACTIVE LOGIN + SUDO, not
 // just a config-secret read:
 //
 //   - /etc/shadow password hashes (pkg/daemon.reconcileUserPassword)
-//   - SSH authorized_keys under /home/<user>/.ssh (pkg/daemon.applySystemLogin)
+//   - SSH authorized_keys under <pw_dir>/.ssh (pkg/daemon.applySystemLogin, #19533)
 //   - /etc/sudoers.d/xpf-<user> NOPASSWD grants (pkg/daemon.reconcileSudoers)
 //
 // All three live OUTSIDE /etc/xpf and SURVIVE the config wipe: applySystemLogin
@@ -662,7 +616,7 @@ func wipeLookupUIDErr(name string) (uid int, found bool, err error) {
 // reset, leaving the prior tenant SSH login (the #4598 leak class, asymmetric
 // with the day-2 deprovisionLoginUser that enumerates the UNION and DOES remove
 // that file). wipeSweepProvisionedKeys therefore removes the xpf-written
-// /home/<name>/.ssh/authorized_keys FILE (UID-gated, fail-closed) alongside the
+// <pw_dir>/.ssh/authorized_keys FILE (UID-gated, fail-closed; #19533) alongside the
 // keys marker — never an operator's own key file, and never a key file whose
 // account's teardown was retained.
 //
@@ -718,6 +672,7 @@ func wipeLoginAccounts() error {
 	// password/key markers in place too, so an account's three markers
 	// stay together for the retry. Every other resource marker is
 	// erased. #5841.
+	var tornDown map[string]struct{}
 	entries, err := os.ReadDir(wipeProvisionedUsersDir)
 	if err != nil {
 		// Absent dir = xpf never provisioned an ACCOUNT-registry entry; a real
@@ -727,7 +682,7 @@ func wipeLoginAccounts() error {
 		// still be erased even when the registry root is absent/unreadable.
 		fail(err)
 	} else {
-		wipeTearDownProvisionedUsers(entries, retained, fail, attest)
+		tornDown = wipeTearDownProvisionedUsers(entries, retained, fail, attest)
 	}
 	// Drop the now-empty registry directory (best-effort; ENOTEMPTY after a
 	// retained marker is fine and must not gate the factory reset).
@@ -749,7 +704,7 @@ func wipeLoginAccounts() error {
 	// is either userdel'd above (registry accounts) or is a pre-existing
 	// account whose shell the next tenant's apply will re-converge.
 	wipeSweepResourceMarkerRoot(wipeProvisionedPasswordsDir(), retained, fail, attest)
-	wipeSweepProvisionedKeys(wipeProvisionedKeysDir(), retained, fail, attest)
+	wipeSweepProvisionedKeys(wipeProvisionedKeysDir(), retained, tornDown, fail, attest)
 	wipeSweepResourceMarkerRoot(wipeProvisionedShellsDir(), retained, fail, attest)
 	if len(hardlinks) > 0 {
 		hardErr := &configstore.FactoryResetHardlinkError{Paths: hardlinks}
@@ -916,7 +871,8 @@ func terminateBusyProvisionedAccounts(entries []os.DirEntry, fail func(error), r
 // fail-closed retry (userdel failure, ownership uncertainty, out-of-band
 // recreate) is recorded in retained so the resource-root sweep keeps its
 // password/key markers alongside the retained registry marker.
-func wipeTearDownProvisionedUsers(entries []os.DirEntry, retained map[string]struct{}, fail func(error), attest func(string)) {
+func wipeTearDownProvisionedUsers(entries []os.DirEntry, retained map[string]struct{}, fail func(error), attest func(string)) map[string]struct{} {
+	tornDown := make(map[string]struct{})
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -954,8 +910,8 @@ func wipeTearDownProvisionedUsers(entries []os.DirEntry, retained map[string]str
 		}
 
 		recordedUID, markerErr := readProvisionedMarkerUID(markerFile)
-		curUID, curFound, lookupErr := wipeLookupUIDErr(name)
-		keysFile := filepath.Join(wipeHomeBase, name, ".ssh", "authorized_keys")
+		acct, curFound, lookupErr := wipeLookupPasswdAccountErr(name)
+		curUID := acct.uid
 
 		removeMarker := true
 		switch {
@@ -987,9 +943,15 @@ func wipeTearDownProvisionedUsers(entries []os.DirEntry, retained map[string]str
 		case !curFound:
 			// passwd READ OK and the account is genuinely ABSENT — a real
 			// out-of-band userdel; it cannot authenticate. Best-effort clean up
-			// any orphaned key residue; nothing to userdel; drop the stale marker.
+			// any orphaned key residue under wipeHomeBase; nothing to userdel.
+			// Retain the marker if key removal itself fails (e.g. symlink
+			// refusal or I/O error) so a retry re-attempts (#19533).
+			keysFile := wipeFallbackAuthorizedKeysPath(name)
 			attest(keysFile)
-			fail(os.Remove(keysFile))
+			if kerr := wipeRemoveAuthorizedKeysFile(keysFile); kerr != nil && !errors.Is(kerr, os.ErrNotExist) {
+				fail(kerr)
+				removeMarker = false
+			}
 		case curUID != recordedUID:
 			// Proven UID-mismatch: the live account under this name has a
 			// DIFFERENT UID than the one xpf provisioned — an out-of-band
@@ -1004,11 +966,28 @@ func wipeTearDownProvisionedUsers(entries []os.DirEntry, retained map[string]str
 			fail(fmt.Errorf("zeroize: login account %q live UID %d != provenance marker UID %d (out-of-band recreate); left untouched", name, curUID, recordedUID))
 			removeMarker = false
 		default:
-			// curUID == recordedUID → the exact account xpf provisioned. Kill
+			// curUID == recordedUID → the exact account xpf provisioned.
+			// Resolve authorized_keys from the account's validated /etc/passwd
+			// pw_dir (#19533) so custom non-/home homes are wiped too. Kill
 			// the SSH-key vector first (survives a userdel failure), then remove
 			// the account (userdel -r drops /etc/shadow + /etc/passwd + home).
+			homeDir, homeErr := wipeValidateLoginHomeDir(name, acct.homeDir)
+			if homeErr != nil {
+				slog.Error("zeroize: refusing login account teardown: unsafe passwd home directory; retaining marker, reset incomplete",
+					"user", name, "home", acct.homeDir, "err", homeErr)
+				fail(fmt.Errorf("zeroize: login account %q: %w", name, homeErr))
+				removeMarker = false
+				break
+			}
+			keysFile := filepath.Join(homeDir, ".ssh", "authorized_keys")
 			attest(keysFile)
-			fail(os.Remove(keysFile))
+			if kerr := wipeRemoveAuthorizedKeysFile(keysFile); kerr != nil && !errors.Is(kerr, os.ErrNotExist) {
+				fail(kerr)
+				if errors.Is(kerr, errWipeSSHPathSymlink) || errors.Is(kerr, errWipeSSHPathCheck) {
+					removeMarker = false
+					break
+				}
+			}
 			if out, derr := wipeUserdel(name); derr != nil {
 				slog.Error("zeroize: failed to remove xpf-provisioned login account",
 					"user", name, "err", derr, "output", strings.TrimSpace(string(out)))
@@ -1021,12 +1000,14 @@ func wipeTearDownProvisionedUsers(entries []os.DirEntry, retained map[string]str
 		if removeMarker {
 			attest(markerFile)
 			fail(os.Remove(markerFile))
+			tornDown[name] = struct{}{}
 		} else {
 			// Fail-closed retry: keep the registry marker AND (via retained) this
 			// account's password/key markers together for the next attempt (#5841).
 			retained[name] = struct{}{}
 		}
 	}
+	return tornDown
 }
 
 // wipeSweepResourceMarkerRoot erases the resource-specific ownership markers
@@ -1074,8 +1055,8 @@ func wipeSweepResourceMarkerRoot(dir string, retained map[string]struct{}, fail 
 // wipeSweepProvisionedKeys is the KEYS-root counterpart of
 // wipeSweepResourceMarkerRoot (#6190). In ADDITION to erasing each
 // provisioned-keys marker, it removes the xpf-written
-// /home/<name>/.ssh/authorized_keys the marker proves xpf installed — the FILE
-// itself, not just the ownership marker.
+// <pw_dir>/.ssh/authorized_keys the marker proves xpf installed — the FILE
+// itself, not just the ownership marker (#19533).
 //
 // Why a distinct sweep. The account-registry teardown
 // (wipeTearDownProvisionedUsers) already removes authorized_keys for every
@@ -1092,7 +1073,7 @@ func wipeSweepResourceMarkerRoot(dir string, retained map[string]struct{}, fail 
 // file, gated on keyProvisioned). This sweep closes the asymmetry: it enumerates
 // the keys root (the union delta the registry loop misses) and removes the file,
 // mirroring deprovisionLoginUser's keyProvisioned-gated
-// os.Remove(managedAuthorizedKeysPath(name)).
+// removeManagedAuthorizedKeysAt(<pw_dir>/.ssh/authorized_keys) (#19533).
 //
 // Ownership discipline — remove ONLY what xpf wrote, mirroring the registry
 // teardown's UID-gated fail-closed rules (#5496):
@@ -1132,7 +1113,7 @@ func wipeSweepResourceMarkerRoot(dir string, retained map[string]struct{}, fail 
 // but the FIRST real error is surfaced via fail so a silently-incomplete sweep
 // is not reported as a clean reset. Discipline mirrors wipeConfigDir /
 // wipeTearDownProvisionedUsers.
-func wipeSweepProvisionedKeys(dir string, retained map[string]struct{}, fail func(error), attest func(string)) {
+func wipeSweepProvisionedKeys(dir string, retained, tornDown map[string]struct{}, fail func(error), attest func(string)) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		fail(err) // absent root → ErrNotExist, excluded by fail()
@@ -1150,6 +1131,15 @@ func wipeSweepProvisionedKeys(dir string, retained map[string]struct{}, fail fun
 			continue
 		}
 		markerFile := filepath.Join(dir, name)
+		if _, done := tornDown[name]; done {
+			// Already torn down in Step (B): its authorized_keys was wiped from
+			// its live pw_dir and userdel removed its /etc/passwd row. Drop the
+			// redundant keys marker without re-probing /etc/passwd or falling
+			// back to wipeHomeBase/<name> (#19533).
+			attest(markerFile)
+			fail(os.Remove(markerFile))
+			continue
+		}
 
 		if name == "root" {
 			// Root's key file lives at /root/.ssh and is revoked by
@@ -1161,9 +1151,9 @@ func wipeSweepProvisionedKeys(dir string, retained map[string]struct{}, fail fun
 			continue
 		}
 
-		keysFile := filepath.Join(wipeHomeBase, name, ".ssh", "authorized_keys")
 		recordedUID, markerErr := readProvisionedMarkerUID(markerFile)
-		curUID, curFound, lookupErr := wipeLookupUIDErr(name)
+		acct, curFound, lookupErr := wipeLookupPasswdAccountErr(name)
+		curUID := acct.uid
 
 		switch {
 		case lookupErr != nil:
@@ -1189,6 +1179,7 @@ func wipeSweepProvisionedKeys(dir string, retained map[string]struct{}, fail fun
 			// key-removal error the residue SURVIVES, so RETAIN the marker so a
 			// retried reset re-enumerates this account instead of forgetting the
 			// still-present key (wipeRemoveKeyFileThenMarker, #6201).
+			keysFile := wipeFallbackAuthorizedKeysPath(name)
 			wipeRemoveKeyFileThenMarker(name, keysFile, markerFile, fail, attest)
 		case curUID != recordedUID:
 			// Proven UID-mismatch: the live account under this name has a DIFFERENT
@@ -1201,12 +1192,19 @@ func wipeSweepProvisionedKeys(dir string, retained map[string]struct{}, fail fun
 			fail(fmt.Errorf("zeroize: key-only account %q live UID %d != provisioned-keys marker UID %d (out-of-band recreate); left untouched", name, curUID, recordedUID))
 		default:
 			// curUID == recordedUID → the exact account xpf wrote the key for.
-			// Remove the xpf-written authorized_keys, then drop the marker — but
-			// ONLY when the key removal SUCCEEDED (or the file was already absent).
-			// On a real key-removal error (an immutable file, an ENOTDIR/ENOTEMPTY
-			// path shape, an I/O error) the key SURVIVES, so RETAIN the marker so a
-			// retried reset re-enumerates and re-attempts the removal
-			// (wipeRemoveKeyFileThenMarker, #6201).
+			// Resolve authorized_keys from the account's validated /etc/passwd
+			// pw_dir (#19533), then drop the marker ONLY when the key removal
+			// SUCCEEDED (or the file was already absent). On a real key-removal
+			// error or unsafe pw_dir, RETAIN the marker so a retried reset
+			// re-enumerates and re-attempts (wipeRemoveKeyFileThenMarker, #6201).
+			homeDir, homeErr := wipeValidateLoginHomeDir(name, acct.homeDir)
+			if homeErr != nil {
+				slog.Error("zeroize: refusing key-only account key removal: unsafe passwd home directory; retaining key marker, reset incomplete",
+					"user", name, "home", acct.homeDir, "err", homeErr)
+				fail(fmt.Errorf("zeroize: key-only account %q: %w", name, homeErr))
+				break
+			}
+			keysFile := filepath.Join(homeDir, ".ssh", "authorized_keys")
 			wipeRemoveKeyFileThenMarker(name, keysFile, markerFile, fail, attest)
 		}
 	}
@@ -1240,7 +1238,7 @@ func wipeSweepProvisionedKeys(dir string, retained map[string]struct{}, fail fun
 // removal.
 func wipeRemoveKeyFileThenMarker(name, keysFile, markerFile string, fail func(error), attest func(string)) {
 	attest(keysFile)
-	keyErr := os.Remove(keysFile)
+	keyErr := wipeRemoveAuthorizedKeysFile(keysFile)
 	fail(keyErr)
 	if keyErr == nil || errors.Is(keyErr, os.ErrNotExist) {
 		attest(markerFile)

@@ -67,7 +67,13 @@ func TestStaleEmptiedKeysOwnerPreservesLiveKeys14112(t *testing.T) {
 		t.Fatal(err)
 	}
 	keysFile := managedAuthorizedKeysPath("alice")
-	if err := os.MkdirAll(filepath.Dir(keysFile), 0o700); err != nil {
+	sshDir := filepath.Dir(keysFile)
+	// Stage homeDir traversable (0755) and .ssh 0700 for #19533 validation
+	// under userns runs where fake passwd UID 1001 != euid 0.
+	if err := os.MkdirAll(filepath.Dir(sshDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keysFile, []byte(key+"\n"), 0o600); err != nil {
