@@ -1202,8 +1202,9 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 	// populated its own sub-struct. In internal order: the #4329 NodeID stamp
 	// (MUST precede the fabric fixup AND validateDeviceMapStrict, which both
 	// read cc.NodeID) → resolveBGPAutonomousSystem → lo0-filter extract →
-	// applyCoSInterfaceLevelBindings → resolveCoSTrafficControlProfiles (MUST
-	// follow the interface-level fold) → fabric member/interface fixup. It runs
+	// resolveCoSTrafficControlProfiles → applyCoSInterfaceLevelBindings (#19256:
+	// profile resolution MUST precede the interface-level fold so unit profile
+	// beats interface-level direct knobs) → fabric member/interface fixup. It runs
 	// NO validation and returns NO error — a pure mutation phase. Behavior-
 	// preserving lift; runs AFTER the P4 section dispatch above and BEFORE the
 	// P6a early-strict folds below, so every derived field the later validators

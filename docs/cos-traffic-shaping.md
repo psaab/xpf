@@ -1132,11 +1132,16 @@ A `traffic-control-profiles <name>` profile carries `shaping-rate`,
 logical unit's egress with `output-traffic-control-profile <name>` folds the
 profile's **shaping-rate** and **scheduler-map** into that unit's existing
 per-unit shaper (`resolveCoSTrafficControlProfiles` in
-`pkg/config/compiler.go`, run after the interface-level fold), so the shaper
+`pkg/config/compiler_class_of_service.go`, run before the interface-level fold
+so per-knob precedence is **direct unit knob > unit profile > direct
+interface-level knob > interface-level profile**, #19256), so the shaper
 materializes exactly as if the operator had set `shaping-rate` /
 `scheduler-map` directly on the unit. A **direct unit-level knob wins** over
-the profile (Junos precedence), and an interface-level
-`output-traffic-control-profile` applies to every configured logical unit.
+the profile (Junos precedence), a **unit-level profile wins** over
+interface-level direct knobs and interface-level profiles without inheriting
+the interface-level `burst-size` (#hb166 G-10), and an interface-level
+`output-traffic-control-profile` applies to every configured logical unit
+whose knobs are not overridden at the unit level.
 A profile `shaping-rate percent <n>` resolves against the bound interface's
 configured line rate before the fold (see the percent-resolution note under
 "`transmit-rate` / `shaping-rate` value forms" above, #4228 Gap 2).

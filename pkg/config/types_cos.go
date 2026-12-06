@@ -383,11 +383,12 @@ type CoSInterfaceUnit struct {
 	// OutputTrafficControlProfile is the raw
 	// `output-traffic-control-profile <name>` reference bound to this unit's
 	// egress (fable-167 F-2, #4315). resolveCoSTrafficControlProfiles (run
-	// after applyCoSInterfaceLevelBindings) looks up the named profile and
-	// folds its shaping-rate + scheduler-map into ShapingRateBytes /
-	// SchedulerMap when those are not already set directly on the unit
-	// (a direct unit-level knob wins). Retained on the unit for
-	// `show configuration` fidelity and the undefined-reference advisory.
+	// before applyCoSInterfaceLevelBindings, #19256) looks up the named
+	// profile and folds its shaping-rate + scheduler-map into
+	// ShapingRateBytes / SchedulerMap when those are not already set directly
+	// on the same level (per-knob precedence: unit direct > unit profile >
+	// interface-level direct > interface-level profile). Retained on the unit
+	// for `show configuration` fidelity and the undefined-reference advisory.
 	OutputTrafficControlProfile string
 	// OversubscriptionPolicy (#1614 A1) is the operator-selectable
 	// behaviour when sum of exact-class transmit-rates exceeds the

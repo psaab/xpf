@@ -31,12 +31,15 @@ import "strings"
 //     routing-instances, and routing-options have all been populated.
 //  3. lo0 filter extract — hoist the lo0 unit-0 input filter names into
 //     SystemConfig for the host-inbound-filter machinery.
-//  4. applyCoSInterfaceLevelBindings — fold interface-level CoS bindings into
-//     each interface's configured logical units.
-//  5. resolveCoSTrafficControlProfiles — resolve output-traffic-control-profile
-//     bindings into each unit's per-unit shaper. MUST run AFTER the
-//     interface-level fold (step 4) so an interface-level profile binding is
-//     already present on each unit.
+//  4. resolveCoSTrafficControlProfiles — resolve output-traffic-control-profile
+//     bindings into each unit's and each interface-level's per-unit shaper.
+//     MUST run BEFORE the interface-level fold (step 5) so per-knob Junos
+//     precedence holds: direct unit knob > unit profile > interface-level
+//     direct knob > interface-level profile (#19256).
+//  5. applyCoSInterfaceLevelBindings — fold interface-level CoS bindings
+//     (including any shaping-rate / scheduler-map resolved from an
+//     interface-level profile in step 4) into each interface's configured
+//     logical units for any knob still unset on the unit.
 //  6. fabric member/interface fixup — resolve vSRX-style fab0/fab1
 //     member-interfaces to the local node's member and auto-populate
 //     FabricInterface/Fabric1Interface/Fabric1PeerAddress. Reads the NodeID
@@ -120,21 +123,25 @@ func resolveDerivedConfig(cfg *Config, opts compileOpts) {
 	// and before the P6 gates / FRR renderer read ISISConfig.NET.
 	resolveISISNETFromISO16865(cfg)
 
-	// #4021: fold interface-level CoS bindings (`class-of-service interfaces
-	// geX { scheduler-map M; ... }` with no `unit`) into the interface's
-	// configured logical units. Runs after the child loop so both the
-	// interface stanza (cfg.Interfaces) and class-of-service are populated
-	// regardless of their order under root; a unit-level binding overrides
-	// the interface-level one per knob (Junos precedence).
-	applyCoSInterfaceLevelBindings(cfg)
-
-	// #4315 (fable-167 F-2): resolve output-traffic-control-profile bindings
-	// into each unit's per-unit shaper (shaping-rate + scheduler-map). Runs
-	// AFTER the interface-level fold so an interface-level profile binding is
-	// already present on each unit. Before modeling, the hierarchical
-	// traffic-control-profile binding was silently dropped — a clean commit
-	// with ZERO shaping; now the shaper actually materializes.
+	// #4315 (fable-167 F-2) / #19256: resolve output-traffic-control-profile
+	// bindings into each unit's and each interface-level's shaper (shaping-rate
+	// + scheduler-map) BEFORE the interface-level fold below. Resolving each
+	// level's own profile first ensures direct knobs beat that level's profile,
+	// and a unit's own profile then beats interface-level direct knobs and
+	// interface-level profiles per knob (unit direct > unit profile > level
+	// direct > level profile) without leaking interface-level burst-size onto
+	// a unit whose shaping-rate came from its own profile (#hb166 G-10).
 	resolveCoSTrafficControlProfiles(cfg)
+
+	// #4021 / #19256: fold interface-level CoS bindings (`class-of-service
+	// interfaces geX { scheduler-map M; ... }` with no `unit`) — including any
+	// shaping-rate / scheduler-map resolved from an interface-level
+	// output-traffic-control-profile above — into the interface's configured
+	// logical units. Runs after the child loop so both cfg.Interfaces and
+	// class-of-service are populated regardless of their order under root; a
+	// unit-level binding (direct or via its own output-traffic-control-profile)
+	// overrides the interface-level one per knob (Junos precedence).
+	applyCoSInterfaceLevelBindings(cfg)
 
 	// Post-compilation fixup: resolve vSRX-style fabric member-interfaces.
 	// For fab0/fab1 with fabric-options member-interfaces, resolve which member

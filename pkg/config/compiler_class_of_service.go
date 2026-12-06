@@ -1304,13 +1304,20 @@ func coSInterfaceUnitHasBinding(unit *CoSInterfaceUnit) bool {
 
 // applyCoSInterfaceLevelBindings folds each interface-level CoS binding
 // (CoSInterface.Level, parsed from `class-of-service interfaces geX` with
-// no `unit`) into the configured logical units of that interface (#4021).
+// no `unit`, with any interface-level output-traffic-control-profile already
+// resolved by resolveCoSTrafficControlProfiles) into the configured logical
+// units of that interface (#4021, #19256).
 //
 // Junos precedence: an interface-level binding applies to every logical
-// unit on the port, and a unit-level binding overrides it PER KNOB. This
-// runs as a post-compile pass because the CoS compiler walks only the
-// class-of-service subtree and does not know which logical units the
-// interface stanza declares; here cfg.Interfaces is fully populated.
+// unit on the port, and a unit-level binding (direct or from the unit's own
+// output-traffic-control-profile) overrides it PER KNOB:
+//
+//	unit direct > unit profile > interface-level direct > interface-level profile
+//
+// This runs as a post-compile pass after resolveCoSTrafficControlProfiles
+// because the CoS compiler walks only the class-of-service subtree and does
+// not know which logical units the interface stanza declares; here
+// cfg.Interfaces is fully populated.
 //
 // After the fold, cos.Interfaces[name].Units carries the EFFECTIVE
 // per-unit binding, so the dataplane snapshot and `show class-of-service`
@@ -1323,7 +1330,8 @@ func applyCoSInterfaceLevelBindings(cfg *Config) {
 	if cfg == nil || cfg.ClassOfService == nil {
 		return
 	}
-	for name, cosIface := range cfg.ClassOfService.Interfaces {
+	cos := cfg.ClassOfService
+	for name, cosIface := range cos.Interfaces {
 		if cosIface == nil || cosIface.Level == nil {
 			continue
 		}
@@ -1337,7 +1345,7 @@ func applyCoSInterfaceLevelBindings(cfg *Config) {
 				unit = &CoSInterfaceUnit{Unit: unitNum}
 				cosIface.Units[unitNum] = unit
 			}
-			mergeCoSInterfaceLevelInto(unit, cosIface.Level)
+			mergeCoSInterfaceLevelInto(unit, cosIface.Level, cos.TrafficControlProfiles)
 		}
 	}
 }
@@ -1371,25 +1379,42 @@ func coSInterfaceCoveredByZoneSecureTunnelUnits(
 }
 
 // mergeCoSInterfaceLevelInto fills any knob unset on unit from the
-// interface-level binding level. The unit-level value wins whenever it is
-// set (unit-level overrides interface-level).
-func mergeCoSInterfaceLevelInto(unit, level *CoSInterfaceUnit) {
+// interface-level binding level. The unit-level value (direct or already
+// folded from the unit's own output-traffic-control-profile by
+// resolveCoSTrafficControlProfiles) wins whenever it is set (#19256).
+func mergeCoSInterfaceLevelInto(unit, level *CoSInterfaceUnit, tcps map[string]*CoSTrafficControlProfile) {
 	if unit == nil || level == nil {
 		return
 	}
-	if unit.ShapingRateBytes == 0 {
+	// #19256: if the unit binds its own traffic-control-profile that declares a
+	// shaping-rate (absolute or percent), that profile claims the shaping-rate
+	// knob at higher precedence than interface-level bindings. A resolvable
+	// profile rate is already in unit.ShapingRateBytes from
+	// resolveCoSTrafficControlProfiles; checking tcp.ShapingRatePercent > 0
+	// preserves precedence even when the interface has no configured
+	// speed/bandwidth (so the percent stayed 0), preventing interface-level
+	// (rate, burst) from silently overriding the unit profile and silencing
+	// warnShapingPercentInert.
+	unitProfileSetsRate := false
+	if unit.OutputTrafficControlProfile != "" && tcps != nil {
+		if tcp := tcps[unit.OutputTrafficControlProfile]; tcp != nil &&
+			(tcp.ShapingRateBytes > 0 || tcp.ShapingRatePercent > 0) {
+			unitProfileSetsRate = true
+		}
+	}
+	if unit.ShapingRateBytes == 0 && !unitProfileSetsRate {
 		unit.ShapingRateBytes = level.ShapingRateBytes
 		// #hb166 G-10: burst-size is grammatically a child of
 		// shaping-rate (see parseCoSInterfaceUnitBody), so a shaper is a
 		// coupled (rate, burst) pair. Inherit the level burst-size ONLY
 		// when the unit is also inheriting the level's rate. A unit that
-		// overrides shaping-rate defines its own shaper; pairing the
-		// level burst with the unit rate would mismatch them (a level
-		// burst sized for a level rate applied to a different unit rate).
-		// When the override unit leaves burst unset it stays 0 and the
-		// dataplane applies its rate-independent COS_MIN_BURST_BYTES
-		// floor, consistent with a fresh unit that sets shaping-rate
-		// alone.
+		// overrides shaping-rate (directly or via its own profile, #19256)
+		// defines its own shaper; pairing the level burst with the unit rate
+		// would mismatch them (a level burst sized for a level rate applied
+		// to a different unit rate). When the override unit leaves burst
+		// unset it stays 0 and the dataplane applies its rate-independent
+		// COS_MIN_BURST_BYTES floor, consistent with a fresh unit that sets
+		// shaping-rate alone.
 		if unit.BurstSizeBytes == 0 {
 			unit.BurstSizeBytes = level.BurstSizeBytes
 		}
@@ -1444,8 +1469,12 @@ func mergeCoSInterfaceLevelInto(unit, level *CoSInterfaceUnit) {
 // guaranteed-rate / delay-buffer-rate are NOT folded — the userspace shaper
 // has no per-unit consumer for them (accepted-but-inert; warned separately).
 //
-// Runs AFTER applyCoSInterfaceLevelBindings so an interface-level
-// output-traffic-control-profile has already been copied into each unit.
+// Runs BEFORE applyCoSInterfaceLevelBindings (#19256) so each unit's own
+// profile and each interface-level's own profile resolve independently first:
+// direct unit knobs beat unit profiles, direct interface-level knobs beat
+// interface-level profiles, and applyCoSInterfaceLevelBindings then folds the
+// resolved interface-level binding into each configured logical unit only for
+// knobs still unset on the unit.
 func resolveCoSTrafficControlProfiles(cfg *Config) {
 	if cfg == nil || cfg.ClassOfService == nil {
 		return
