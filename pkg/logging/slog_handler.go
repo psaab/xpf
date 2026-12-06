@@ -203,8 +203,8 @@ func (h *SyslogSlogHandler) Clients() []*SyslogClient {
 }
 
 // SyslogDropStats snapshots the `system syslog host` clients' drop counters
-// (#16769), folded with retired generations' totals so the counters are
-// cumulative per destination across rebuilds. Nil-safe.
+// (#16769, #19538), aggregated per destination and folded with retired
+// generations' totals so the counters are cumulative across rebuilds. Nil-safe.
 func (h *SyslogSlogHandler) SyslogDropStats() []SyslogDropStat {
 	if h == nil {
 		return nil
@@ -215,21 +215,7 @@ func (h *SyslogSlogHandler) SyslogDropStats() []SyslogDropStat {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// #17855: fold retired clients' Close discards before composing the
-	// snapshot; each pending client folds exactly once (see fold docs).
-	s.retiredPending.foldInto(&s.retired)
-	out := make([]SyslogDropStat, 0, len(s.clients))
-	for _, c := range s.clients {
-		if c == nil {
-			continue
-		}
-		out = append(out, syslogDropsFromClient("system", c))
-	}
-	out = s.retired.merge(out)
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return snapshotSyslogDropStats("system", s.clients, &s.retired, &s.retiredPending)
 }
 
 // Close closes all syslog clients. Queued writer records are discarded

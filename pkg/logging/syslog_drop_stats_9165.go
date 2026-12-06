@@ -45,6 +45,28 @@ type syslogDropKey struct {
 	protocol string
 }
 
+// addCounts accumulates src's drop counters into dst. Keeping all counter
+// fields summed in one place ensures new drop reasons cannot be missed across
+// live aggregation and retired-client folds (#19538).
+func (dst *SyslogDropStat) addCounts(src SyslogDropStat) {
+	dst.Writes += src.Writes
+	dst.Dials += src.Dials
+	dst.Cooldown += src.Cooldown
+}
+
+// sortSyslogDropStats orders rows deterministically by (Sink, RemoteAddr, Protocol).
+func sortSyslogDropStats(stats []SyslogDropStat) {
+	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].Sink != stats[j].Sink {
+			return stats[i].Sink < stats[j].Sink
+		}
+		if stats[i].RemoteAddr != stats[j].RemoteAddr {
+			return stats[i].RemoteAddr < stats[j].RemoteAddr
+		}
+		return stats[i].Protocol < stats[j].Protocol
+	})
+}
+
 // syslogDropsFromClient snapshots one client's counters as a SyslogDropStat.
 func syslogDropsFromClient(sink string, c *SyslogClient) SyslogDropStat {
 	return SyslogDropStat{
@@ -91,9 +113,7 @@ func (a *syslogDropAccumulator) foldFor(c *SyslogClient, st SyslogDropStat) {
 	}
 	cur := a.foldedByClient[c]
 	cur.Sink, cur.RemoteAddr, cur.Protocol = st.Sink, st.RemoteAddr, st.Protocol
-	cur.Writes += st.Writes
-	cur.Dials += st.Dials
-	cur.Cooldown += st.Cooldown
+	cur.addCounts(st)
 	a.foldedByClient[c] = cur
 }
 
@@ -129,9 +149,7 @@ func (a *syslogDropAccumulator) fold(st SyslogDropStat) {
 		a.byKey[k] = &cp
 		return
 	}
-	cur.Writes += st.Writes
-	cur.Dials += st.Dials
-	cur.Cooldown += st.Cooldown
+	cur.addCounts(st)
 }
 
 // retiredPending tracks, per retired client, the snapshot retire()
@@ -208,44 +226,67 @@ func (p *retiredPending) foldInto(acc *syslogDropAccumulator) {
 	}
 }
 
-// merge adds this accumulator's retired totals into out, keyed by
-// destination, and returns the extended slice. Live rows already in out for
-// the same destination absorb their retired totals instead of producing a
-// duplicate series; destinations with only retired clients get a row so
-// their drops stay visible after the client set is torn down.
-func (a *syslogDropAccumulator) merge(out []SyslogDropStat) []SyslogDropStat {
-	if len(a.byKey) == 0 {
-		return out
+// merge aggregates live rows by destination (sink, addr, protocol) and adds
+// this accumulator's retired totals into each destination's single row (#19538).
+// Two live clients targeting the same collector (e.g. two security log streams
+// sharing one addr:port and protocol) collapse into one summed row instead of
+// emitting duplicate Prometheus series; retired history folds into that same
+// row so counts stay monotonic across rebuilds, and destinations with only
+// retired clients keep their row after teardown. Output is sorted
+// deterministically by (Sink, RemoteAddr, Protocol).
+func (a *syslogDropAccumulator) merge(live []SyslogDropStat) []SyslogDropStat {
+	if len(live) == 0 && len(a.byKey) == 0 {
+		return nil
 	}
-	index := make(map[syslogDropKey]int, len(out))
-	for i, st := range out {
-		index[syslogDropKey{sink: st.Sink, addr: st.RemoteAddr, protocol: st.Protocol}] = i
-	}
-	var extra []SyslogDropStat
-	for k, retired := range a.byKey {
-		if i, ok := index[k]; ok {
-			out[i].Writes += retired.Writes
-			out[i].Dials += retired.Dials
-			out[i].Cooldown += retired.Cooldown
+	byKey := make(map[syslogDropKey]SyslogDropStat, len(live)+len(a.byKey))
+	for _, st := range live {
+		k := syslogDropKey{sink: st.Sink, addr: st.RemoteAddr, protocol: st.Protocol}
+		cur, ok := byKey[k]
+		if !ok {
+			byKey[k] = st
 			continue
 		}
-		extra = append(extra, *retired)
+		cur.addCounts(st)
+		byKey[k] = cur
 	}
-	sort.Slice(extra, func(i, j int) bool {
-		if extra[i].Sink != extra[j].Sink {
-			return extra[i].Sink < extra[j].Sink
+	for k, retired := range a.byKey {
+		cur, ok := byKey[k]
+		if !ok {
+			byKey[k] = *retired
+			continue
 		}
-		if extra[i].RemoteAddr != extra[j].RemoteAddr {
-			return extra[i].RemoteAddr < extra[j].RemoteAddr
+		cur.addCounts(*retired)
+		byKey[k] = cur
+	}
+	out := make([]SyslogDropStat, 0, len(byKey))
+	for _, st := range byKey {
+		out = append(out, st)
+	}
+	sortSyslogDropStats(out)
+	return out
+}
+
+// snapshotSyslogDropStats folds any pending retired clients' Close discards
+// into acc, snapshots all non-nil live clients under sink, and merges both
+// sets into one deterministic row per (sink, addr, protocol) (#17855, #19538).
+// Caller must hold the mutex guarding clients, acc, and pending.
+func snapshotSyslogDropStats(sink string, clients []*SyslogClient, acc *syslogDropAccumulator, pending *retiredPending) []SyslogDropStat {
+	// #17855: fold retired clients' Close discards exactly once.
+	pending.foldInto(acc)
+	live := make([]SyslogDropStat, 0, len(clients))
+	for _, c := range clients {
+		if c == nil {
+			continue
 		}
-		return extra[i].Protocol < extra[j].Protocol
-	})
-	return append(out, extra...)
+		live = append(live, syslogDropsFromClient(sink, c))
+	}
+	return acc.merge(live)
 }
 
 // SyslogDropStats snapshots the drop counters of every installed syslog client
-// (goroutine-safe), folded with the retired generations' totals so the
-// counters are cumulative per destination across rebuilds (#16769).
+// (goroutine-safe), aggregated per destination and folded with the retired
+// generations' totals so the counters are cumulative per destination across
+// rebuilds (#16769, #19538).
 //
 // The returned slice is a copy taken under the write lock that guards
 // the client set (the lock serializes the retired-pending fold), so a
@@ -254,20 +295,10 @@ func (a *syslogDropAccumulator) merge(out []SyslogDropStat) []SyslogDropStat {
 // monotonic counters scraped by Prometheus and is why they are exported as
 // counters rather than as a rate computed here.
 func (er *EventReader) SyslogDropStats() []SyslogDropStat {
-	er.syslogMu.Lock()
-	defer er.syslogMu.Unlock()
-	// #17855: fold retired clients' Close discards exactly once.
-	er.syslogRetiredPending.foldInto(&er.syslogRetired)
-	out := make([]SyslogDropStat, 0, len(er.syslogClients))
-	for _, c := range er.syslogClients {
-		if c == nil {
-			continue
-		}
-		out = append(out, syslogDropsFromClient("security", c))
-	}
-	out = er.syslogRetired.merge(out)
-	if len(out) == 0 {
+	if er == nil {
 		return nil
 	}
-	return out
+	er.syslogMu.Lock()
+	defer er.syslogMu.Unlock()
+	return snapshotSyslogDropStats("security", er.syslogClients, &er.syslogRetired, &er.syslogRetiredPending)
 }

@@ -734,9 +734,10 @@ that carry authorization and commit records — counted the same drops
 labelled `sink="system"` (security rows carry `sink="security"`), so the
 same addr:port on both sinks stays two series. Both sets also fold each
 retired client's final counters into a per-(sink, addr, protocol)
-accumulator before the client is closed, so the exported counter is
-cumulative per destination across commits that rebuild the client set
-instead of resetting to the fresh client's zero.
+accumulator before the client is closed, and aggregate live clients
+sharing a destination with those retired totals into a single sorted row
+(`#19538`), so two streams targeting the same collector never emit
+duplicate Prometheus series or drop retired history across rebuilds.
 
 The log LEVEL was deliberately not changed. `ringbuf.go`'s
 `slog.Debug("syslog send failed", ...)` sits in the per-event fan-out

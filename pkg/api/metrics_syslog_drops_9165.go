@@ -2,7 +2,47 @@ package api
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/psaab/xpf/pkg/logging"
 )
+
+type syslogDropSeriesKey struct {
+	sink     string
+	addr     string
+	protocol string
+}
+
+// aggregateSyslogDropRows collapses duplicate (sink, addr, protocol) rows
+// after normalizing empty sinks to "security" (#19538). Logging snapshots
+// already aggregate per destination; doing the same at the Prometheus emitter
+// guarantees unique series even when multiple sources or custom hooks supply
+// colliding rows.
+func aggregateSyslogDropRows(stats []logging.SyslogDropStat) []logging.SyslogDropStat {
+	if len(stats) == 0 {
+		return nil
+	}
+	byKey := make(map[syslogDropSeriesKey]int, len(stats))
+	out := make([]logging.SyslogDropStat, 0, len(stats))
+	for _, st := range stats {
+		if st.Sink == "" {
+			st.Sink = "security"
+		}
+		k := syslogDropSeriesKey{
+			sink:     st.Sink,
+			addr:     st.RemoteAddr,
+			protocol: st.Protocol,
+		}
+		if idx, ok := byKey[k]; ok {
+			out[idx].Writes += st.Writes
+			out[idx].Dials += st.Dials
+			out[idx].Cooldown += st.Cooldown
+			continue
+		}
+		byKey[k] = len(out)
+		out = append(out, st)
+	}
+	return out
+}
 
 // initSyslogDropDescriptors declares the remote-syslog drop family (#9165).
 func (c *xpfCollector) initSyslogDropDescriptors() {
@@ -37,7 +77,7 @@ func (c *xpfCollector) collectSyslogDrops(ch chan<- prometheus.Metric) {
 	if c.deps.syslogDropsFn == nil {
 		return
 	}
-	for _, st := range c.deps.syslogDropsFn() {
+	for _, st := range aggregateSyslogDropRows(c.deps.syslogDropsFn()) {
 		// All three reasons are emitted for every collector, including at
 		// zero. A counter that appears only once it becomes non-zero cannot
 		// be alerted on with `increase()` — the series has no prior sample to
@@ -51,13 +91,9 @@ func (c *xpfCollector) collectSyslogDrops(ch chan<- prometheus.Metric) {
 			{"dial", st.Dials},
 			{"cooldown", st.Cooldown},
 		} {
-			sink := st.Sink
-			if sink == "" {
-				sink = "security"
-			}
 			c.emitConstMetric(ch, c.syslogMessagesDropped,
 				prometheus.CounterValue, float64(r.v),
-				sink, st.RemoteAddr, st.Protocol, r.name)
+				st.Sink, st.RemoteAddr, st.Protocol, r.name)
 		}
 	}
 }
