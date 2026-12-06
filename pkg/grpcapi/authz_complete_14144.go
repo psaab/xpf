@@ -243,10 +243,14 @@ func (a completionAuth) configPathAllowed(path []string) bool {
 
 // showConfigPathAllowed adjudicates `show configuration <path>` completion:
 // the configuration gate on the sub-path AND the operational gate on the
-// canonical `show configuration …` command.
+// canonical `show configuration …` command (including `$`-anchored ancestor
+// denies on every intermediate canonical prefix, #19502).
 func (a completionAuth) showConfigPathAllowed(path []string) bool {
 	if a.unrestricted {
 		return true
+	}
+	if a.ctx != nil && a.ctx.Err() != nil {
+		return false
 	}
 	if a.opErr || !a.configPathAllowed(path) {
 		return false
@@ -258,6 +262,19 @@ func (a completionAuth) showConfigPathAllowed(path []string) bool {
 		}
 		if !a.opRules.EvaluateForms(full, "show configuration").Allowed {
 			return false
+		}
+		if d := a.opRules.Evaluate("show"); isTierDeny(d) {
+			return false
+		}
+		end := len("show configuration")
+		for i := 0; i < len(path)-1; i++ {
+			if a.ctx != nil && a.ctx.Err() != nil {
+				return false
+			}
+			end += 1 + len(path[i])
+			if d := a.opRules.Evaluate(full[:end]); isTierDeny(d) {
+				return false
+			}
 		}
 	}
 	return true
@@ -283,54 +300,12 @@ func operationalConfigPaths(words []string) []string {
 
 // canonicalOperationalWords expands uniquely-abbreviated operational
 // words to their canonical spelling before any regex is judged
-// (#15942 H1-02, twin of the CLI gate): the cmdtree completion walkers
-// resolve abbreviations via the same unique-prefix rule, so judging
-// the raw words priced a different command from the one whose
-// DynamicFn values were about to be read. See the CLI twin for the
-// prefix-expansion contract.
+// (#15942 H1-02, #19502): delegates to cmdtree.CanonicalizeCompletionWords
+// so the gRPC admission gate, gRPC data-source gate, CLI completion gate,
+// and cmdtree.CompleteFromTreeWithDesc share one exact traversal through
+// dynamic, typed, placeholder, and Options value slots.
 func canonicalOperationalWords(words []string) []string {
-	if len(words) == 0 {
-		return nil
-	}
-	if canon, res := cmdtree.Canonicalize(cmdtree.OperationalTree, words); res == cmdtree.CanonicalOK {
-		return canon
-	}
-	out := make([]string, 0, len(words))
-	current := cmdtree.OperationalTree
-	var options map[string]*cmdtree.Node
-	for _, w := range words {
-		resolved, ok := cmdtree.ResolveUniquePrefix(cmdtree.KeysOf(current), w)
-		var node *cmdtree.Node
-		if ok {
-			node = current[resolved]
-		}
-		if !ok && options != nil {
-			if r2, ok2 := cmdtree.ResolveUniquePrefix(cmdtree.KeysOf(options), w); ok2 {
-				resolved, node, ok = r2, options[r2], true
-			}
-		}
-		if !ok {
-			out = append(out, words[len(out):]...)
-			break
-		}
-		out = append(out, resolved)
-		if node == nil {
-			break
-		}
-		if node.Options {
-			options = node.Children
-		}
-		if node.Children == nil {
-			if options == nil {
-				out = append(out, words[len(out):]...)
-				break
-			}
-			current = options
-			continue
-		}
-		current = node.Children
-	}
-	return out
+	return cmdtree.CanonicalizeCompletionWords(cmdtree.OperationalTree, words)
 }
 
 // operationalAllowed reports whether live cmdtree DynamicFn values may be

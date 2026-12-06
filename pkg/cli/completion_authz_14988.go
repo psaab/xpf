@@ -103,48 +103,16 @@ func (c *CLI) operationalCandidateAllowed(a *completionAuthz, words []string, na
 	if c.checkPermission(parts) == nil {
 		return true
 	}
-	// A partial candidate/word may not resolve yet; if the typed prefix
-	// expands uniquely to a canonical command, judge that instead.
-	if canon := canonicalCompletionPrefix(words, name); len(canon) > 0 {
+	// A partial candidate/word may not resolve yet; expand via the shared
+	// completion canonicalizer (#19502) so abbreviated leading verbs and
+	// post-value keywords (`sh sec pol from dmz to untrust pol`, `pi h rou`)
+	// are judged by their canonical command rather than failing on value words.
+	if canon := cmdtree.CanonicalizeCompletionWords(operationalTree, parts); len(canon) > 0 {
 		return c.checkPermission(canon) == nil
 	}
 	// `?` (dispatchOperational's help verb) is not a command; never offer
 	// help verbs as candidates (they are not in the trees, but stay safe).
 	return false
-}
-
-// canonicalCompletionPrefix expands words+name through the operational
-// tree's unique-prefix rule. Returns nil when any token does not
-// uniquely resolve (ambiguous/unknown ⇒ fail closed at the caller).
-func canonicalCompletionPrefix(words []string, name string) []string {
-	toks := append(append([]string(nil), words...), name)
-	current := operationalTree
-	out := make([]string, 0, len(toks))
-	for i, tok := range toks {
-		resolved, ok := resolveUniqueTreePrefix(current, tok)
-		if !ok {
-			// Last token may be a value (dynamic/placeholder slot):
-			// judge by the resolved keyword prefix alone.
-			if i == len(toks)-1 && len(out) > 0 {
-				return out
-			}
-			return nil
-		}
-		node := current[resolved]
-		if node == nil {
-			return nil
-		}
-		out = append(out, resolved)
-		if node.Children == nil {
-			if i == len(toks)-1 {
-				return out
-			}
-			// Value tokens after a leaf: judge by the leaf command.
-			return out
-		}
-		current = node.Children
-	}
-	return out
 }
 
 // filterOperationalCandidates drops candidates the coarse gate denies.
@@ -263,7 +231,9 @@ func (a completionAuthz) configPathAllowed(path []string) bool {
 }
 
 // showConfigPathAllowed additionally evaluates the canonical
-// `show configuration …` command against the operational regexes.
+// `show configuration …` command against the operational regexes
+// (including `$`-anchored ancestor denies on every intermediate canonical
+// prefix, #19502).
 func (a completionAuthz) showConfigPathAllowed(path []string) bool {
 	if a.unrestricted {
 		return true
@@ -278,6 +248,16 @@ func (a completionAuthz) showConfigPathAllowed(path []string) bool {
 		}
 		if !a.opRules.EvaluateForms(full, "show configuration").Allowed {
 			return false
+		}
+		if d := a.opRules.Evaluate("show"); !d.Allowed && d.DecidedBy == config.LoginRegexDeny {
+			return false
+		}
+		end := len("show configuration")
+		for i := 0; i < len(path)-1; i++ {
+			end += 1 + len(path[i])
+			if d := a.opRules.Evaluate(full[:end]); !d.Allowed && d.DecidedBy == config.LoginRegexDeny {
+				return false
+			}
 		}
 	}
 	return true
@@ -298,67 +278,12 @@ func operationalConfigPaths14988(words []string) []string {
 
 // canonicalOperationalWords expands uniquely-abbreviated operational
 // words to their canonical spelling before any regex is judged
-// (#15942 H1-02). The cmdtree completion walkers resolve abbreviations
-// via the same unique-prefix rule, so judging the raw words (`sh`,
-// `sec`) priced a different command from the one whose DynamicFn values
-// were about to be read. Returns nil when any word does not uniquely
-// resolve to a keyword; trailing value words are kept verbatim (they
-// follow a node that consumes a value, exactly as Canonicalize leaves
-// them), and an Options node's option keywords keep resolving against
-// the option map.
+// (#15942 H1-02, #19502): delegates to cmdtree.CanonicalizeCompletionWords
+// so the CLI gate, gRPC gates, and cmdtree.CompleteFromTreeWithDesc share
+// one exact traversal through dynamic, typed, placeholder, and Options
+// value slots.
 func canonicalOperationalWords(words []string) []string {
-	if len(words) == 0 {
-		return nil
-	}
-	canon, res := cmdtree.Canonicalize(cmdtree.OperationalTree, words)
-	if res == cmdtree.CanonicalOK {
-		return canon
-	}
-	// A consumed-word prefix need not be a complete command (the line
-	// may end at a keyword whose value is still being typed, which
-	// Canonicalize refuses as incomplete). Expand keyword-by-keyword;
-	// once a word fails to resolve it and everything after it are
-	// values under the last resolved node.
-	out := make([]string, 0, len(words))
-	current := operationalTree
-	var options map[string]*cmdtree.Node
-	for _, w := range words {
-		resolved, node, _, ok := resolveTreeWordForCompletion(current, w)
-		if !ok && options != nil {
-			resolved, node, _, ok = resolveTreeWordForCompletion(options, w)
-		}
-		if !ok {
-			out = append(out, words[len(out):]...)
-			break
-		}
-		out = append(out, resolved)
-		if node == nil {
-			break
-		}
-		if node.Options {
-			options = node.Children
-		}
-		if node.Children == nil {
-			if options == nil {
-				out = append(out, words[len(out):]...)
-				break
-			}
-			current = options
-			continue
-		}
-		current = node.Children
-	}
-	return out
-}
-
-// resolveTreeWordForCompletion resolves one word against a cmdtree level
-// via the shared unique-prefix rule.
-func resolveTreeWordForCompletion(level map[string]*cmdtree.Node, w string) (string, *cmdtree.Node, []string, bool) {
-	resolved, ok := cmdtree.ResolveUniquePrefix(cmdtree.KeysOf(level), w)
-	if !ok {
-		return "", nil, nil, false
-	}
-	return resolved, level[resolved], nil, true
+	return cmdtree.CanonicalizeCompletionWords(operationalTree, words)
 }
 
 const (
@@ -480,9 +405,7 @@ func (c *CLI) completeForHelp(words []string, partial string) []completionCandid
 func (c *CLI) completeOperationalGated(a *completionAuthz, words []string, partial string) []completionCandidate {
 	// "show configuration <path>" — delegate sub-path to config schema.
 	if subPath, ok := showConfigurationSubPath(words); ok {
-		if resolvedPath, resolved := config.ResolveConsumedSetPathTokens(subPath); resolved {
-			subPath = resolvedPath
-		}
+		subPath = config.ResolveConsumedSetPathPrefixForAuthz(subPath)
 		if !a.showConfigPathAllowed(subPath) {
 			return nil
 		}
@@ -540,27 +463,22 @@ func (c *CLI) completeConfigWithDescAuth(a *completionAuthz, words []string, par
 	}
 	switch resolvedTop {
 	case "set", "delete", "activate", "deactivate", "show", "edit":
-		pathWords := words[1:]
-		if resolvedPath, resolved := config.ResolveConsumedSetPathTokens(pathWords); resolved {
-			pathWords = resolvedPath
-		}
-		// Effective cursor: edit path + typed path (#14716 spelling —
-		// the gate matches the resolved path, never the fragment).
-		// #15237 A53-06: the schema walk is cursor-relative too —
-		// under `[edit system]`, `set host` must offer host-name,
-		// not the top-level keywords.
-		effective := pathWords
-		schemaWords := pathWords
+		// Effective cursor: prepend edit path BEFORE resolving consumed
+		// set-path tokens (#14716, #15237 A53-06, #19502) so relative
+		// abbreviations under `[edit security]` (`set polici from-zone ...`)
+		// resolve in their true schema subtree and ambiguous trailing tokens
+		// still expand leading prefixes (`sec po`).
+		rawPath := words[1:]
 		if c.store != nil {
 			if ep := c.store.GetEditPath(); len(ep) > 0 {
-				effective = append(append([]string(nil), config.NormalizeEditPathTokens(ep)...), pathWords...)
-				schemaWords = effective
+				rawPath = append(append([]string(nil), config.NormalizeEditPathTokens(ep)...), rawPath...)
 			}
 		}
+		effective := config.ResolveConsumedSetPathPrefixForAuthz(rawPath)
 		if !a.configPathAllowed(effective) {
 			return nil
 		}
-		schemaCompletions := config.CompleteSetPathWithValues(schemaWords, c.wrapValueProvider(a))
+		schemaCompletions := config.CompleteSetPathWithValues(effective, c.wrapValueProvider(a))
 		if schemaCompletions == nil {
 			return nil
 		}

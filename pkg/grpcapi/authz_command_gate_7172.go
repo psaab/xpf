@@ -475,7 +475,7 @@ func completeLineWords(req *pb.CompleteRequest) (words []string, isShowConfig bo
 	if req.GetPos() >= 0 && int(req.GetPos()) < len(text) {
 		text = text[:req.GetPos()]
 	}
-	if idx := strings.LastIndex(text, "|"); idx >= 0 {
+	if idx := strings.Index(text, "|"); idx >= 0 {
 		text = text[:idx]
 	}
 	words = strings.Fields(text)
@@ -499,8 +499,10 @@ func completeLineWords(req *pb.CompleteRequest) (words []string, isShowConfig bo
 	_, isShowConfig = resolveShowConfigurationWords(words)
 	if !configLine {
 		words = canonicalCompleteWords(words)
-		if _, ok := resolveShowConfigurationWords(words); ok {
+		if subPath, ok := resolveShowConfigurationWords(words); ok {
 			isShowConfig = true
+			resolvedPath := config.ResolveConsumedSetPathPrefixForAuthz(subPath)
+			words = append([]string{"show", "configuration"}, resolvedPath...)
 		}
 	}
 	return words, isShowConfig
@@ -514,20 +516,11 @@ func firstWord(words []string) string {
 }
 
 // canonicalCompleteWords canonicalises a typed operational line for
-// admission judging (#16073). A successful strict Canonicalize is
-// authoritative and is never discarded: its result already expands
-// every keyword — including a trailing keyword that fills a value
-// slot opened by the head (`… family inet`, where the head alone
-// ends at the required `family` value and strict-canonicalising it
-// fails). Only when strict canonicalisation fails (the trailing
-// word is still being completed, is a free-form value, or is
-// ambiguous/unresolvable) does the lenient twin
-// canonicalOperationalWords expansion apply, exactly as the
-// data-source gate judges it.
+// admission judging (#16073, #19502) via the single shared
+// canonicalOperationalWords / cmdtree.CanonicalizeCompletionWords path so
+// strict Canonicalize results stay authoritative and incomplete post-value
+// prefixes expand identically to CompleteFromTreeWithDesc.
 func canonicalCompleteWords(words []string) []string {
-	if canon, res := cmdtree.Canonicalize(cmdtree.OperationalTree, words); res == cmdtree.CanonicalOK {
-		return canon
-	}
 	return canonicalOperationalWords(words)
 }
 

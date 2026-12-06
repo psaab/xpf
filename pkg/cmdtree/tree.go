@@ -1607,22 +1607,51 @@ func CompleteFromTree(tree map[string]*Node, words []string, partial string, cfg
 // order); the pre-merge name-only walker appended examples before the
 // placeholder and dropped the description.
 func CompleteFromTreeWithDesc(tree map[string]*Node, words []string, partial string, cfg *config.Config) []Candidate {
-	return completeFromTreeWithDesc(tree, words, partial, cfg, false, false)
+	cands, _ := completeFromTreeWithDesc(tree, words, partial, cfg, false, false, false)
+	return cands
+}
+
+// CanonicalizeCompletionWords expands uniquely-abbreviated keywords in a
+// consumed completion word slice to the exact canonical spellings resolved by
+// CompleteFromTreeWithDesc (#19502).
+//
+// When strict Canonicalize accepts words, its authoritative canonical
+// expansion is returned unchanged. When Canonicalize refuses an incomplete
+// completion prefix (such as a trailing RequiresValue dynamic slot, a pending
+// typed leaf, or an in-progress Options walk), it runs the same
+// completeFromTreeWithDesc traversal in canonicalization-only mode (no
+// candidate construction, no DynamicFn/ContextDynamicFn provider calls) so
+// post-value keyword abbreviations (`from-zone trust to untrust pol` ->
+// `from-zone trust to-zone untrust policy`, `ping h rou` -> `ping h
+// routing-instance`, `show security flow session zone X source-n` ->
+// `... source-nat-pool`) expand identically for authorization gates and the
+// completion walker.
+func CanonicalizeCompletionWords(tree map[string]*Node, words []string) []string {
+	if len(words) == 0 {
+		return nil
+	}
+	if canon, res := Canonicalize(tree, words); res == CanonicalOK {
+		return canon
+	}
+	_, canonWords := completeFromTreeWithDesc(tree, words, "", nil, false, false, true)
+	return canonWords
 }
 
 // completeFromTreeWithDesc is CompleteFromTreeWithDesc with
-// LookupDesc-only modes (#16151). When rejectRepeatedOptions is
-// set a repeated option keyword (#15719) ends the walk instead of
-// resuming among the options: LookupDesc describes a typed line
-// rather than offering the in-progress next word, while completion
+// LookupDesc-only and canonicalization-only modes (#16151, #19502). When
+// rejectRepeatedOptions is set a repeated option keyword (#15719) ends the
+// walk instead of resuming among the options: LookupDesc describes a typed
+// line rather than offering the in-progress next word, while completion
 // must offer a repeated option's values mid-typing
 // (TestCompleteTypedAndDynamicValuesAfterOptionLeaves15720). When
 // describeDynamicSlot is set, the walk answers {partial,
 // "(configured)"} when it ends at a dynamic node's value slot,
 // without enumerating provider values: LookupDesc has no config
 // to enumerate with and historically answered "(configured)" for
-// any name there.
-func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial string, cfg *config.Config, rejectRepeatedOptions, describeDynamicSlot bool) []Candidate {
+// any name there. When canonOnly is set, the walk resolves canonWords
+// identically and returns immediately without constructing candidates or
+// invoking any dynamic provider.
+func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial string, cfg *config.Config, rejectRepeatedOptions, describeDynamicSlot, canonOnly bool) ([]Candidate, []string) {
 	current := tree
 	var currentNode *Node
 	parentTyped := false
@@ -1659,20 +1688,24 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 			// See CompleteFromTree: a following option keyword means
 			// the previous option's value slot was never filled.
 			if _, _, _, isOpt := resolveTreeWord(options, w); isOpt && wi < len(words)-1 {
-				return nil
+				return nil, canonWords
 			}
 			continue
 		}
 		dynamicConsumed = false
+		matchTree := current
 		canonName, node, matches, ok := resolveTreeWord(current, w)
-		if !ok && options != nil && !parentTyped && !optionsValueFilled && !(currentNode != nil && currentNode.HasDynamic() && !dynamicFilled) {
+		if !ok && options != nil && !inOptionsSubtree && !parentTyped && !optionsValueFilled && !(currentNode != nil && currentNode.HasDynamic() && !dynamicFilled) {
 			// The previous option is complete: this word may be the
-			// next option (#15720, mirroring Canonicalize #9505).
+			// next option (#15720, mirroring Canonicalize #9505;
+			// !inOptionsSubtree mirrors Canonicalize currentNode != optionSubtree, #19502).
 			if name2, node2, matches2, ok2 := resolveTreeWord(options, w); ok2 {
 				canonName, node, matches, ok = name2, node2, matches2, true
 				current = options
+				matchTree = options
 			} else if len(matches2) > len(matches) {
 				matches = matches2
+				matchTree = options
 			}
 		}
 		if !ok {
@@ -1681,7 +1714,7 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 				// consumed and this word is neither an option nor a
 				// value for anything: Canonicalize refuses it, so
 				// completion offers nothing.
-				return nil
+				return nil, canonWords
 			}
 			if parentTyped {
 				parentTyped = false
@@ -1711,13 +1744,18 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 				continue
 			}
 			if wi == len(words)-1 && len(matches) > 0 {
+				if canonOnly {
+					return nil, canonWords
+				}
 				var candidates []Candidate
 				for _, name := range matches {
-					candidates = append(candidates, Candidate{Name: name, Desc: current[name].Desc})
+					if n := matchTree[name]; n != nil {
+						candidates = append(candidates, Candidate{Name: name, Desc: n.Desc})
+					}
 				}
-				return candidates
+				return candidates, canonWords
 			}
-			return nil
+			return nil, canonWords
 		}
 		// Record the canonical keyword for the resolved word (#5196).
 		canonWords[wi] = canonName
@@ -1733,7 +1771,7 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 			atRoot := node == optionsNode || (options != nil && maps.Equal(current, options))
 			if atRoot {
 				if seenOptions[node] {
-					return nil
+					return nil, canonWords
 				}
 				seenOptions[node] = true
 				optionSubtreeSeen = len(node.Children) > 0 && node != optionsNode
@@ -1754,9 +1792,12 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 		if node.Children == nil {
 			if options != nil && maps.Equal(current, options) {
 				if wi == len(words)-1 {
+					if canonOnly {
+						return nil, canonWords
+					}
 					if node.HasDynamic() {
 						if describeDynamicSlot && partial != "" {
-							return []Candidate{{Name: partial, Desc: "(configured)"}}
+							return []Candidate{{Name: partial, Desc: "(configured)"}}, canonWords
 						}
 						// #5196 (A3-b1-F3): run the provider on nil cfg too.
 						// #5196 (A3-b1-F4): pass canonical keywords.
@@ -1766,11 +1807,11 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 								candidates = append(candidates, Candidate{Name: name, Desc: "(configured)"})
 							}
 						}
-						return candidates
+						return candidates, canonWords
 					}
 					// Pure typed leaf with no children: surface placeholder + examples.
 					if parentTyped {
-						return typedLeafCandidates(node, partial)
+						return typedLeafCandidates(node, partial), canonWords
 					}
 					// Flag leaf: offer the remaining options with their
 					// descriptions (mirrors the fall-through below).
@@ -1780,7 +1821,7 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 							candidates = append(candidates, Candidate{Name: name, Desc: n.Desc})
 						}
 					}
-					return candidates
+					return candidates, canonWords
 				}
 				if node.HasDynamic() || parentTyped {
 					// Value pending: resume among the options after the
@@ -1800,13 +1841,16 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 				// themselves are the candidates (dynamic/typed last-word
 				// handling below is for value slots, not this leaf).
 				if wi == len(words)-1 {
+					if canonOnly {
+						return nil, canonWords
+					}
 					var cands []Candidate
 					for name, n := range options {
 						if strings.HasPrefix(name, partial) {
 							cands = append(cands, Candidate{Name: name, Desc: n.Desc})
 						}
 					}
-					return cands
+					return cands, canonWords
 				}
 				current = options
 				inOptionsSubtree = false
@@ -1814,12 +1858,19 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 				continue
 			}
 			if node.HasDynamic() && wi < len(words)-1 {
+				// #19502 (mirroring Canonicalize #8289): descend to the
+				// leaf's nil child map so the next word fills this leaf's
+				// value slot instead of jumping sideways to a sibling keyword.
+				current = nil
 				dynamicConsumed = true
 				continue
 			}
 			if node.HasDynamic() {
+				if canonOnly {
+					return nil, canonWords
+				}
 				if describeDynamicSlot && partial != "" {
-					return []Candidate{{Name: partial, Desc: "(configured)"}}
+					return []Candidate{{Name: partial, Desc: "(configured)"}}, canonWords
 				}
 				// #5196 (A3-b1-F3): run the provider on nil cfg too.
 				// #5196 (A3-b1-F4): pass canonical keywords.
@@ -1829,26 +1880,32 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 						candidates = append(candidates, Candidate{Name: name, Desc: "(configured)"})
 					}
 				}
-				return candidates
+				return candidates, canonWords
 			}
 			// Pure typed leaf with no children: surface placeholder + examples.
 			if parentTyped {
-				return typedLeafCandidates(node, partial)
+				if canonOnly {
+					return nil, canonWords
+				}
+				return typedLeafCandidates(node, partial), canonWords
 			}
-			return nil
+			return nil, canonWords
 		}
 		if options != nil && inOptionsSubtree && !node.Options {
 			// #15720: a non-Options subtree under an Options node
 			// (sort-by under session): a leaf here (bytes) completes
 			// the subtree, and the walk resumes among the options.
 			if wi == len(words)-1 {
+				if canonOnly {
+					return nil, canonWords
+				}
 				var cands []Candidate
 				for name, n := range options {
 					if strings.HasPrefix(name, partial) {
 						cands = append(cands, Candidate{Name: name, Desc: n.Desc})
 					}
 				}
-				return cands
+				return cands, canonWords
 			}
 			current = options
 			subtreeConsumed = true
@@ -1858,6 +1915,9 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 		current = node.Children
 	}
 
+	if canonOnly {
+		return nil, canonWords
+	}
 	if subtreeConsumed {
 		var cands []Candidate
 		for name, n := range current {
@@ -1865,13 +1925,13 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 				cands = append(cands, Candidate{Name: name, Desc: n.Desc})
 			}
 		}
-		return cands
+		return cands, canonWords
 	}
 	if atOptionsLeaf && currentNode != nil {
 		// Words ended while an option leaf's value slot was pending.
 		if currentNode.HasDynamic() {
 			if describeDynamicSlot && partial != "" {
-				return []Candidate{{Name: partial, Desc: "(configured)"}}
+				return []Candidate{{Name: partial, Desc: "(configured)"}}, canonWords
 			}
 			var candidates []Candidate
 			for _, name := range currentNode.DynamicValues(cfg, canonWords) {
@@ -1879,10 +1939,10 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 					candidates = append(candidates, Candidate{Name: name, Desc: "(configured)"})
 				}
 			}
-			return candidates
+			return candidates, canonWords
 		}
 		if parentTyped {
-			return typedLeafCandidates(currentNode, partial)
+			return typedLeafCandidates(currentNode, partial), canonWords
 		}
 	}
 	// #16151: in describe mode, ending at a dynamic node's own
@@ -1896,7 +1956,7 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 		// normal candidates below, not here; LookupDesc checks
 		// those first via its normal-mode call.
 		if _, isChild := current[partial]; !isChild {
-			return []Candidate{{Name: partial, Desc: "(configured)"}}
+			return []Candidate{{Name: partial, Desc: "(configured)"}}, canonWords
 		}
 	}
 	var candidates []Candidate
@@ -1917,7 +1977,7 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 			}
 		}
 	}
-	return candidates
+	return candidates, canonWords
 }
 
 // typedLeafCandidates returns the `?` completion entries for the value
@@ -2007,7 +2067,8 @@ func LookupDesc(words []string, name string, configMode bool) string {
 	// when the walk offers it with that description. Dynamic value
 	// candidates carry "(configured)", which reproduces LookupDesc's
 	// historical answer for a consumed dynamic option.
-	for _, c := range completeFromTreeWithDesc(tree, words, name, nil, true, false) {
+	cands, _ := completeFromTreeWithDesc(tree, words, name, nil, true, false, false)
+	for _, c := range cands {
 		if c.Name == name {
 			return c.Desc
 		}
@@ -2017,7 +2078,8 @@ func LookupDesc(words []string, name string, configMode bool) string {
 	// "(configured)" for ANY name at a consumed dynamic slot.
 	// The describe-mode walk answers exactly that, without
 	// enumerating provider values.
-	for _, c := range completeFromTreeWithDesc(tree, words, name, nil, true, true) {
+	descCands, _ := completeFromTreeWithDesc(tree, words, name, nil, true, true, false)
+	for _, c := range descCands {
 		if c.Name == name {
 			return c.Desc
 		}

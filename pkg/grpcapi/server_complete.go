@@ -254,9 +254,7 @@ func (s *Server) completeOperationalPairs(words []string, partial string) []comp
 func (s *Server) completeOperationalPairsAuth(words []string, partial string, auth *completionAuth) []completionPair {
 	// "show configuration <path>" — delegate sub-path to config schema
 	if subPath, ok := resolveShowConfigurationWords(words); ok {
-		if resolvedPath, resolved := config.ResolveConsumedSetPathTokens(subPath); resolved {
-			subPath = resolvedPath
-		}
+		subPath = config.ResolveConsumedSetPathPrefixForAuthz(subPath)
 		if !auth.showConfigPathAllowed(subPath) {
 			return nil
 		}
@@ -304,24 +302,19 @@ func (s *Server) completeConfigPairsAuth(words []string, partial string, auth *c
 	case "set", "delete", "activate", "deactivate", "show", "edit":
 		// #2051: activate/deactivate complete with schema parity to delete
 		// (paths to existing nodes), reusing the shared schema completer.
-		pathWords := words[1:]
-		if resolvedPath, resolved := config.ResolveConsumedSetPathTokens(pathWords); resolved {
-			pathWords = resolvedPath
-		}
-		// #15237 A53-06: complete relative to the edit cursor. The
-		// gate prices the EFFECTIVE (cursor+typed) path; the schema
-		// walk starts at the cursor so `set host` under `[edit
-		// system]` offers host-name, not the top-level interfaces.
-		effective := pathWords
-		schemaWords := pathWords
+		// #15237 A53-06, #19502: prepend editPath BEFORE resolving consumed
+		// set-path tokens so relative abbreviations under `[edit security]`
+		// (`set polici from-zone ...`) resolve in their true schema subtree
+		// and ambiguous trailing tokens still expand leading prefixes (`sec po`).
+		rawPath := words[1:]
 		if len(editPath) > 0 {
-			effective = append(append([]string(nil), editPath...), pathWords...)
-			schemaWords = effective
+			rawPath = append(append([]string(nil), editPath...), rawPath...)
 		}
+		effective := config.ResolveConsumedSetPathPrefixForAuthz(rawPath)
 		if !auth.configPathAllowed(effective) {
 			return nil
 		}
-		schemaCompletions := config.CompleteSetPathWithValues(schemaWords, auth.wrapProvider(s))
+		schemaCompletions := config.CompleteSetPathWithValues(effective, auth.wrapProvider(s))
 		if schemaCompletions == nil {
 			return nil
 		}

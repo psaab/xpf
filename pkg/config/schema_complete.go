@@ -415,14 +415,9 @@ func CompleteSetPathWithValues(tokens []string, provider ValueProvider) []Schema
 	return completions
 }
 
-// ResolveConsumedSetPathTokens expands uniquely matching keyword prefixes in a
-// token list that is already known to contain only consumed words, not the
-// current partial token being completed.
-func ResolveConsumedSetPathTokens(tokens []string) ([]string, bool) {
-	steps, _, ok := walkStrictConsumedTokens(tokens, strictWalkRules{requireUniquePrefix: true})
-	if !ok {
-		return nil, false
-	}
+// expandStrictConsumedSteps reconstructs the expanded token slice for a
+// slice of consumed steps returned by walkStrictConsumedTokens.
+func expandStrictConsumedSteps(tokens []string, steps []strictConsumedStep) []string {
 	var resolved []string
 	for _, step := range steps {
 		resolved = append(resolved, step.keyword)
@@ -441,7 +436,42 @@ func ResolveConsumedSetPathTokens(tokens []string) ([]string, bool) {
 			resolved = append(resolved, tokens[step.start+1:step.end]...)
 		}
 	}
-	return resolved, true
+	return resolved
+}
+
+// ResolveConsumedSetPathTokens expands uniquely matching keyword prefixes in a
+// token list that is already known to contain only consumed words, not the
+// current partial token being completed.
+func ResolveConsumedSetPathTokens(tokens []string) ([]string, bool) {
+	steps, _, ok := walkStrictConsumedTokens(tokens, strictWalkRules{requireUniquePrefix: true})
+	if !ok {
+		return nil, false
+	}
+	return expandStrictConsumedSteps(tokens, steps), true
+}
+
+// ResolveConsumedSetPathPrefixForAuthz expands every uniquely-resolvable
+// schema keyword prefix in tokens while preserving any trailing ambiguous or
+// unknown suffix verbatim (#19502). Unlike ResolveConsumedSetPathTokens (which
+// fails all-or-nothing and would leave leading abbreviations such as `sec` raw
+// in `sec po` when `po` is ambiguous between `policies` and `policy-stats`),
+// this always expands the maximal canonical prefix so *-configuration and
+// `show configuration` completion authorization evaluate the same canonical
+// subtree across gRPC admission, gRPC completion, and CLI completion.
+func ResolveConsumedSetPathPrefixForAuthz(tokens []string) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	steps, _, _ := walkStrictConsumedTokens(tokens, strictWalkRules{})
+	if len(steps) == 0 {
+		return append([]string(nil), tokens...)
+	}
+	resolved := expandStrictConsumedSteps(tokens, steps)
+	consumed := steps[len(steps)-1].end
+	if consumed < len(tokens) {
+		resolved = append(resolved, tokens[consumed:]...)
+	}
+	return resolved
 }
 
 // keyword + its args, plus a compoundKey sub-token) from editPath,
