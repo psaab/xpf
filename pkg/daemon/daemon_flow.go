@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
@@ -1059,16 +1060,26 @@ func (d *Daemon) monitorLinkState(ctx context.Context) {
 		Buf:       64,
 		Backoff:   d.linkStateResubBackoff,
 		OnGap: func() {
-			d.resyncLinkState(prevOper, seeded)
-			seeded = true
+			if d.resyncLinkState(prevOper, seeded) {
+				seeded = true
+			}
 		},
 		OnEvent: func(update netlink.LinkUpdate) {
 			attrs := update.Attrs()
 			if attrs == nil || attrs.Name == "lo" {
 				return
 			}
+			if !seeded {
+				// Retry initial seed before treating streamed events as live
+				// transitions; if listing still fails, seed this link silently
+				// (emit=false) so pre-start links do not get stamped non-zero
+				// or emit bogus traps (#19513).
+				if d.resyncLinkState(prevOper, false) {
+					seeded = true
+				}
+			}
 			d.applyLinkState(prevOper, attrs.Index, attrs.Name,
-				linkOperUp(attrs), linkAdminUp(attrs), true)
+				linkOperUp(attrs), linkAdminUp(attrs), seeded)
 		},
 	}.Run(ctx)
 }
@@ -1078,8 +1089,9 @@ func (d *Daemon) monitorLinkState(ctx context.Context) {
 // catch-up) it emits an SNMP trap for every interface whose up/down state
 // differs from prevOper — messages were dropped, so the current kernel
 // state is authoritative for the transitions we missed. When emit is false
-// (the boot seed) it only records current state without emitting.
-func (d *Daemon) resyncLinkState(prevOper map[int]bool, emit bool) {
+// (the boot seed) it only records current state without emitting. Returns true
+// when enumeration succeeded so callers only advance seeded on a real seed.
+func (d *Daemon) resyncLinkState(prevOper map[int]bool, emit bool) bool {
 	lister := d.linkStateList
 	if lister == nil {
 		lister = netlink.LinkList
@@ -1087,7 +1099,7 @@ func (d *Daemon) resyncLinkState(prevOper map[int]bool, emit bool) {
 	links, err := lister()
 	if err != nil {
 		slog.Warn("SNMP link monitor: link re-sync failed", "err", err)
-		return
+		return false
 	}
 	for _, l := range links {
 		attrs := l.Attrs()
@@ -1097,6 +1109,7 @@ func (d *Daemon) resyncLinkState(prevOper map[int]bool, emit bool) {
 		d.applyLinkState(prevOper, attrs.Index, attrs.Name,
 			linkOperUp(attrs), linkAdminUp(attrs), emit)
 	}
+	return true
 }
 
 // linkOperUp is the single "operationally up" predicate for the SNMP
@@ -1122,19 +1135,46 @@ func linkAdminUp(attrs *netlink.LinkAttrs) bool {
 	return attrs.Flags&net.FlagUp != 0
 }
 
-// applyLinkState records the up/down state for ifindex against prevOper
-// and, when the state changed from the last-known value AND emit is true,
-// emits an SNMP linkUp/linkDown trap. adminUp carries the interface's
-// IFF_UP state at event time so the trap's ifAdminStatus can distinguish
-// an operator disable from a fault-down (#16778). Shared by the streamed-
-// event path and the re-sync catch-up so both dedup identically against
-// prevOper.
+// applyLinkState records the up/down state for ifindex against prevOper,
+// updates the running SNMP agent's ifLastChange tracker on the agent's
+// sysUpTime clock (#19513), and — when the state changed from the last-known
+// value AND emit is true — emits an SNMP linkUp/linkDown trap. adminUp carries
+// the interface's IFF_UP state at event time so the trap's ifAdminStatus can
+// distinguish an operator disable from a fault-down (#16778). Shared by the
+// streamed-event path and the re-sync catch-up so both dedup identically
+// against prevOper.
 func (d *Daemon) applyLinkState(prevOper map[int]bool, index int, name string, up, adminUp, emit bool) {
 	was, known := prevOper[index]
 	if known && was == up {
 		return // no change
 	}
 	prevOper[index] = up
+	if tracker := d.snmpLastChange.Load(); tracker != nil {
+		now := time.Now()
+		oper := 2
+		if up {
+			oper = 1
+		}
+		if emit {
+			tracker.recordTransition(index, oper, now)
+		} else {
+			tracker.observe(index, oper, now)
+		}
+		for _, r := range d.daemonSNMPRethInfos() {
+			if r.MemberName != name {
+				continue
+			}
+			rethOper := 2
+			if r.Primary && up {
+				rethOper = 1
+			}
+			if emit {
+				tracker.recordTransition(snmpRethIndexBase+r.Index, rethOper, now)
+			} else {
+				tracker.observe(snmpRethIndexBase+r.Index, rethOper, now)
+			}
+		}
+	}
 	if emit {
 		d.emitLinkStateTrap(index, name, up, adminUp)
 	}

@@ -253,12 +253,12 @@ func TestSNMPWithoutManagementVRFServesIfTableOnMain11427(t *testing.T) {
 			Index: 7, Name: "test0", Flags: net.FlagUp,
 		}}}, nil
 	}
-	defer func() { snmpLinkLister = previousLister }()
+	t.Cleanup(func() { snmpLinkLister = previousLister })
 
 	rec := &recordingSlogHandler{level: slog.LevelWarn}
 	previousLogger := slog.Default()
 	slog.SetDefault(slog.New(rec))
-	defer slog.SetDefault(previousLogger)
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
 	d := &Daemon{
 		daemonCtx:        context.Background(),
@@ -469,10 +469,11 @@ func TestReconcileSNMPLastMgmtRemovedRebindsVRF11740(t *testing.T) {
 	assertSNMPManagementVRFTransition11740(t, true, false)
 }
 
-// TestReconcileSNMPStartsMonitorOnTrapGroupAddedDay2 proves the trap-group half
-// of the defect: an agent already running WITHOUT trap groups must bring up the
-// link-state trap monitor when a commit adds a trap group — without bouncing
-// the UDP listener.
+// TestReconcileSNMPStartsMonitorOnTrapGroupAddedDay2 proves that an agent
+// already running WITHOUT trap groups runs the link-state monitor from start
+// (for ifLastChange tracking, #19513) without emitting traps, and begins
+// delivering link traps immediately when a day-2 commit adds a trap group —
+// without bouncing the UDP listener.
 func TestReconcileSNMPStartsMonitorOnTrapGroupAddedDay2(t *testing.T) {
 	rec := &snmpServeRecorder{}
 	d := newSNMPReconcileDaemon(t, rec.serve)
@@ -480,19 +481,28 @@ func TestReconcileSNMPStartsMonitorOnTrapGroupAddedDay2(t *testing.T) {
 	if err := d.applyConfigLocked(context.Background(), snmpEnabledConfig()); err != nil {
 		t.Fatalf("applyConfigLocked(enable, no trap groups): %v", err)
 	}
-	if d.snmpMonitorRunning {
-		t.Fatal("precondition: link-state monitor should not run without trap groups")
+	if !d.snmpMonitorRunning {
+		t.Fatal("link-state monitor must run whenever the SNMP agent is up (tracks ifLastChange even without trap groups)")
+	}
+	// Before any trap group exists, a link transition must enqueue zero traps.
+	d.emitLinkStateTrap(42, "ge-0-0-1", false, true)
+	if enq, _, _ := d.snmpAgent.TrapStats(); enq != 0 {
+		t.Fatalf("traps enqueued without trap groups = %d, want 0", enq)
 	}
 
 	if err := d.applyConfigLocked(context.Background(), snmpEnabledWithTrapConfig()); err != nil {
 		t.Fatalf("applyConfigLocked(add trap group): %v", err)
 	}
 	if !d.snmpMonitorRunning {
-		t.Fatal("adding a trap group day-2 did NOT start the SNMP link-state monitor " +
-			"(link traps would never flow to the new target until a restart)")
+		t.Fatal("SNMP link-state monitor not running after adding trap group day-2")
 	}
 	if got := rec.count(); got != 1 {
 		t.Fatalf("adding a trap group bounced the UDP listener: serve invocations = %d, want 1", got)
+	}
+	// After adding the trap group, a link transition immediately enqueues a trap.
+	d.emitLinkStateTrap(42, "ge-0-0-1", true, true)
+	if enq, _, _ := d.snmpAgent.TrapStats(); enq == 0 {
+		t.Fatal("adding a trap group day-2 did not enable trap delivery on subsequent link transitions")
 	}
 }
 

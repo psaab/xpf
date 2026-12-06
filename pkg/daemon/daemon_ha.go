@@ -737,6 +737,9 @@ func (d *Daemon) handleClusterEventMerged(ctx context.Context, ev cluster.Cluste
 	tr := mergeSyncHoldTransition(s.SetCluster(isPrimary), mirror)
 	clusterOwnershipEdge := ev.OldState != ev.NewState &&
 		(ev.OldState == cluster.StatePrimary || ev.NewState == cluster.StatePrimary)
+	if clusterOwnershipEdge {
+		d.recordSNMPRethRGTransition(ev.GroupID, isPrimary)
+	}
 	if isPrimary {
 		// #16270 (option a): synchronously republish connected-RG
 		// prefixes before every true rg_active write from this

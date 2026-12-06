@@ -418,17 +418,18 @@ type snmpRethInfo struct {
 	Primary         bool   // this node is RG primary
 }
 
-// snmpRethSource supplies reth rows + the daemon whose store/cluster
-// resolve them. Nil in tests that inject their own source; production
-// installs a closure over the running daemon in startSNMPLocked.
+// snmpRethSource supplies reth rows for standalone buildSNMPIfData callers and
+// unit tests that have no Daemon. Production agents started in startSNMPLocked
+// pass d.daemonSNMPRethInfos directly through the per-agent SetIfDataFn
+// closure so concurrent daemons/tests do not share package-global state.
 var snmpRethSource func() ([]snmpRethInfo, []snmp.IfData)
 
-// snmpLastChangeTracker records, per ifIndex, the oper status last seen
-// and the TimeTicks (hundredths since the tracker epoch) of its last
-// change (#15232 A48-02 ifLastChange). The epoch is daemon start
-// (process start approximates agent start for the boot agent; a day-2
-// agent inherits an earlier epoch, so values are a lower bound on the
-// agent-relative TimeTicks — still monotonic and flap-detectable).
+// snmpLastChangeTracker is the fallback ifLastChange tracker for standalone
+// buildSNMPIfData callers/tests that have no Daemon/Agent (#15232). Every live
+// agent started by Daemon.startSNMPLocked owns its own per-agent
+// lastChangeTracker anchored to agent.StartTime() (#19513), so ifLastChange
+// shares the agent's exact monotonic sysUpTime clock across boot, day-2
+// enable, and VRF-rebind restarts (0 <= ifLastChange <= sysUpTime).
 var snmpLastChangeTracker = newLastChangeTracker(time.Now())
 
 type lastChangeTracker struct {
@@ -436,23 +437,68 @@ type lastChangeTracker struct {
 	epoch    time.Time
 	prevOper map[int]int
 	changed  map[int]uint32
+	lastAt   map[int]time.Time
 }
 
-// snmpRethSourceMu guards snmpRethSource (installed per agent start).
+// snmpRethSourceMu guards snmpRethSource (fallback for standalone tests).
 var snmpRethSourceMu sync.Mutex
 
 func newLastChangeTracker(epoch time.Time) *lastChangeTracker {
-	return &lastChangeTracker{epoch: epoch, prevOper: map[int]int{}, changed: map[int]uint32{}}
+	return &lastChangeTracker{
+		epoch:    epoch,
+		prevOper: map[int]int{},
+		changed:  map[int]uint32{},
+		lastAt:   map[int]time.Time{},
+	}
 }
 
-// observe records oper for ifIndex and returns its ifLastChange value.
+// timeTicksSince returns elapsed hundredths of a second from epoch to now,
+// clamped at 0 for non-positive deltas and wrapping modulo 2^32 per RFC 2578.
+func timeTicksSince(epoch, now time.Time) uint32 {
+	d := now.Sub(epoch)
+	if d <= 0 {
+		return 0
+	}
+	return uint32(d / (10 * time.Millisecond))
+}
+
+// observe records oper for ifIndex during initial seeding or SNMP polling and
+// returns its ifLastChange value. A first observation seeds prevOper with
+// ifLastChange=0 (RFC 2863: state entered prior to agent initialization); a
+// later differing observation stamps now relative to the tracker's epoch.
+// Stale snapshots captured before a newer live event (now < lastAt[ifIndex])
+// return the current changed timestamp without clobbering newer state (#19513).
 func (t *lastChangeTracker) observe(ifIndex, oper int, now time.Time) uint32 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if last, ok := t.lastAt[ifIndex]; ok && now.Before(last) {
+		return t.changed[ifIndex]
+	}
 	if prev, ok := t.prevOper[ifIndex]; ok && prev != oper {
-		t.changed[ifIndex] = uint32(now.Sub(t.epoch).Milliseconds() / 10)
+		t.changed[ifIndex] = timeTicksSince(t.epoch, now)
 	}
 	t.prevOper[ifIndex] = oper
+	t.lastAt[ifIndex] = now
+	return t.changed[ifIndex]
+}
+
+// recordTransition records a live post-seed link oper-status transition
+// delivered by monitorLinkState or HA RG ownership change (#19513). Unlike
+// observe, a previously-unseen ifIndex (a link created after agent start) is
+// stamped at now rather than left at 0. If a newer observation was already
+// recorded (now < lastAt[ifIndex]) or a concurrent poll already observed the
+// new oper state, the existing timestamp is preserved.
+func (t *lastChangeTracker) recordTransition(ifIndex, oper int, now time.Time) uint32 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if last, ok := t.lastAt[ifIndex]; ok && now.Before(last) {
+		return t.changed[ifIndex]
+	}
+	if prev, ok := t.prevOper[ifIndex]; !ok || prev != oper {
+		t.changed[ifIndex] = timeTicksSince(t.epoch, now)
+	}
+	t.prevOper[ifIndex] = oper
+	t.lastAt[ifIndex] = now
 	return t.changed[ifIndex]
 }
 
@@ -461,6 +507,7 @@ func (t *lastChangeTracker) reset() {
 	defer t.mu.Unlock()
 	t.prevOper = map[int]int{}
 	t.changed = map[int]uint32{}
+	t.lastAt = map[int]time.Time{}
 	// Move the epoch into the past so a transition observed immediately
 	// after a reset yields a non-zero TimeTicks (a same-hundredth
 	// transition would otherwise be indistinguishable from "never").
@@ -526,13 +573,40 @@ func (d *Daemon) daemonSNMPRethInfos() []snmpRethInfo {
 	return out
 }
 
+// recordSNMPRethRGTransition updates synthetic bondless RETH ifLastChange
+// timestamps when an RG's primary ownership changes in handleClusterEventMerged
+// (#19513), so between-poll Primary <-> Secondary failovers stamp exact
+// failover time without taking snmpReconMu.
+func (d *Daemon) recordSNMPRethRGTransition(rg int, primary bool) {
+	tracker := d.snmpLastChange.Load()
+	if tracker == nil {
+		return
+	}
+	now := time.Now()
+	for _, r := range d.daemonSNMPRethInfos() {
+		if r.RedundancyGroup != rg {
+			continue
+		}
+		rethOper := 2
+		if primary {
+			if link, err := d.fabricLinkByName(r.MemberName); err == nil && link != nil && link.Attrs() != nil && linkOperUp(link.Attrs()) {
+				rethOper = 1
+			}
+		}
+		tracker.recordTransition(snmpRethIndexBase+r.Index, rethOper, now)
+	}
+}
+
 // synthesizeRethRows appends one synthetic row per reth whose owning
 // member is present in kernelRows. Counters/speed/MTU are copied from
 // the owning member; oper = RG-primary && member-up; admin follows the
 // member. Rows are appended (the agent sorts by IfIndex per PDU).
-func synthesizeRethRows(kernelRows []snmp.IfData, reths []snmpRethInfo, now time.Time) []snmp.IfData {
+func synthesizeRethRows(kernelRows []snmp.IfData, reths []snmpRethInfo, now time.Time, tracker *lastChangeTracker) []snmp.IfData {
 	if len(reths) == 0 {
 		return kernelRows
+	}
+	if tracker == nil {
+		tracker = snmpLastChangeTracker
 	}
 	byName := make(map[string]*snmp.IfData, len(kernelRows))
 	for i := range kernelRows {
@@ -557,7 +631,7 @@ func synthesizeRethRows(kernelRows []snmp.IfData, reths []snmpRethInfo, now time
 		row.AdminStatus = member.AdminStatus
 		row.OperStatus = oper
 		row.IfAlias = ""
-		row.LastChange = snmpLastChangeTracker.observe(synthIndex, oper, now)
+		row.LastChange = tracker.observe(synthIndex, oper, now)
 		out = append(out, row)
 	}
 	return out
@@ -565,17 +639,31 @@ func synthesizeRethRows(kernelRows []snmp.IfData, reths []snmpRethInfo, now time
 
 // buildSNMPKernelIfData returns only kernel (netlink) rows, without
 // reth synthesis. It is the member-row source for synthesizeRethRows.
-func buildSNMPKernelIfData() []snmp.IfData { return buildSNMPIfDataInternal(false) }
+func buildSNMPKernelIfData() []snmp.IfData {
+	return buildSNMPIfDataWith(false, snmpLastChangeTracker, nil)
+}
 
 // buildSNMPIfData returns the live interface table for the SNMP ifTable /
-// ifXTable, read from netlink at call time. It is the SetIfDataFn callback
-// wired onto every agent the daemon starts (both the boot start and a day-2
-// reconcile start), so the agent always reports the current kernel interface
-// state regardless of when it was started (#3967 extracted this from the boot
-// block so the two start paths share one implementation).
-func buildSNMPIfData() []snmp.IfData { return buildSNMPIfDataInternal(true) }
+// ifXTable, read from netlink at call time, using the standalone fallback
+// lastChangeTracker and snmpRethSource. Production agents wire
+// d.buildSNMPIfData(tracker) via startSNMPLocked so each agent instance uses
+// its own startTime-anchored tracker and daemon-scoped reth resolver (#19513).
+func buildSNMPIfData() []snmp.IfData {
+	return buildSNMPIfDataWith(true, snmpLastChangeTracker, nil)
+}
 
-func buildSNMPIfDataInternal(withReth bool) []snmp.IfData {
+// buildSNMPIfData returns the live interface table for this daemon's SNMP
+// agent, anchored to tracker's agent-startTime epoch and this daemon's active
+// config / cluster state (#19513).
+func (d *Daemon) buildSNMPIfData(tracker *lastChangeTracker) []snmp.IfData {
+	return buildSNMPIfDataWith(true, tracker, d.daemonSNMPRethInfos)
+}
+
+func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, rethFn func() []snmpRethInfo) []snmp.IfData {
+	if tracker == nil {
+		tracker = snmpLastChangeTracker
+	}
+	now := time.Now()
 	links, err := snmpLinkLister()
 	if err != nil {
 		// #5523 C179-123: a transient netlink failure must NOT masquerade as a
@@ -650,17 +738,22 @@ func buildSNMPIfDataInternal(withReth bool) []snmp.IfData {
 		if stats != nil {
 			deriveIfCounters(&entry, stats)
 		}
-		entry.LastChange = snmpLastChangeTracker.observe(attrs.Index, oper, time.Now())
+		entry.LastChange = tracker.observe(attrs.Index, oper, now)
 		result = append(result, entry)
 	}
 	if withReth {
-		snmpRethSourceMu.Lock()
-		src := snmpRethSource
-		snmpRethSourceMu.Unlock()
-		if src != nil {
-			reths, _ := src()
-			result = synthesizeRethRows(result, reths, time.Now())
+		var reths []snmpRethInfo
+		if rethFn != nil {
+			reths = rethFn()
+		} else {
+			snmpRethSourceMu.Lock()
+			src := snmpRethSource
+			snmpRethSourceMu.Unlock()
+			if src != nil {
+				reths, _ = src()
+			}
 		}
+		result = synthesizeRethRows(result, reths, now, tracker)
 	}
 	return result
 }
@@ -726,13 +819,13 @@ func deriveIfCounters(entry *snmp.IfData, stats *netlink.LinkStatistics) {
 // daemon restart. reconcileSNMP closes that gap by matching the live subsystem
 // to the config on each commit:
 //
-//   - disabled -> enabled: create and start the agent listener (and the
-//     link-state trap monitor if trap groups are configured).
+//   - disabled -> enabled: create and start the agent listener and the
+//     link-state monitor (which tracks ifLastChange and emits link traps
+//     whenever trap groups are configured).
 //   - enabled  -> disabled: stop the listener and the monitor.
 //   - enabled  -> enabled (SNMP stanza changed only): swap the live
 //     authorization / community / trap-target set in place via UpdateConfig
-//     (no listener bounce), and start the link-state monitor if trap groups
-//     appeared and it is not yet running.
+//     (no listener bounce).
 //   - enabled  -> enabled (management-VRF bind changed): restart the listener
 //     so the UDP socket and traps use the new routing context.
 //   - enabled  -> enabled (stanza and bind unchanged): no-op (idempotence gate
@@ -833,11 +926,10 @@ func (d *Daemon) reconcileSNMP(cfg *config.Config) bool {
 	// without dropping the UDP listener.
 	d.snmpAgent.UpdateConfig(cfg.System.SNMP)
 
-	// Bring up the link-state trap monitor if trap groups appeared after the
-	// agent started (the boot start only launches the monitor when trap groups
-	// exist at boot). Requires daemonCtx (present whenever the agent is
-	// running via the normal paths).
-	if len(cfg.System.SNMP.TrapGroups) > 0 && !d.snmpMonitorRunning && d.snmpCtx != nil {
+	// Ensure the link-state monitor is running whenever the agent is live
+	// (startSNMPLocked launches it unconditionally for ifLastChange and traps;
+	// this guard self-heals if a future path ever leaves it stopped).
+	if !d.snmpMonitorRunning && d.snmpCtx != nil {
 		d.startSNMPMonitorLocked()
 	}
 
@@ -888,7 +980,8 @@ func (d *Daemon) snmpVRFNeedsIndexReconcile() bool {
 }
 
 // startSNMPLocked creates the SNMP agent for cfg and starts its UDP/161
-// listener (and the link-state trap monitor when trap groups are configured)
+// listener and netlink link-state monitor (tracking ifLastChange on the
+// agent's sysUpTime clock and emitting traps when trap groups are configured)
 // on a fresh lifetime context derived from d.daemonCtx. The caller MUST hold
 // snmpReconMu and MUST have verified snmpEnabled(cfg). Shared by the boot start
 // block and reconcileSNMP so both go through one implementation (#3967).
@@ -928,18 +1021,18 @@ func (d *Daemon) startSNMPLocked(cfg *config.Config) error {
 		engineIDPath = defaultSNMPEngineIDPath
 	}
 	agent := snmp.NewAgentWithPaths(cfg.System.SNMP, bootsPath, engineIDPath)
+	// #19513: anchor ifLastChange to THIS agent's exact monotonic StartTime
+	// (sysUpTime.0 epoch) so 0 <= ifLastChange <= sysUpTime holds across boot,
+	// day-2 enable, and VRF-rebind restarts, with pre-start states reading 0
+	// per RFC 2863 and no cross-restart/cross-daemon tracker leakage.
+	tracker := newLastChangeTracker(agent.StartTime())
 	if vrfDevice == "" {
 		slog.Warn("SNMP management VRF is not configured; serving from main routing table")
 	}
 	agent.SetVRFDevice(vrfDevice)
-	// #15232 A48-04: install the reth source so buildSNMPIfData can
-	// synthesize bondless reth rows from this daemon's active config.
-	snmpRethSourceMu.Lock()
-	snmpRethSource = func() ([]snmpRethInfo, []snmp.IfData) {
-		return d.daemonSNMPRethInfos(), nil
-	}
-	snmpRethSourceMu.Unlock()
-	agent.SetIfDataFn(buildSNMPIfData)
+	agent.SetIfDataFn(func() []snmp.IfData {
+		return d.buildSNMPIfData(tracker)
+	})
 
 	// The serve seam binds UDP/161 and then serves for the lifetime of ctx. It
 	// reports the bind outcome on `ready` EXACTLY ONCE — nil once the listener
@@ -962,6 +1055,7 @@ func (d *Daemon) startSNMPLocked(cfg *config.Config) error {
 
 	wg := &sync.WaitGroup{}
 	d.snmpAgent = agent
+	d.snmpLastChange.Store(tracker)
 	d.snmpCtx = ctx
 	d.snmpCancel = cancel
 	d.snmpWg = wg
@@ -1010,9 +1104,12 @@ func (d *Daemon) startSNMPLocked(cfg *config.Config) error {
 		}
 	}
 
-	if len(cfg.System.SNMP.TrapGroups) > 0 {
-		d.startSNMPMonitorLocked()
-	}
+	// Always run the netlink link-state monitor while the SNMP agent is live
+	// (#19513): it seeds initial oper states at agent start and stamps
+	// ifLastChange on live carrier/oper transitions (including between-poll
+	// flaps), even when no trap groups are configured. Trap delivery itself
+	// remains gated on cfg.TrapGroups inside Agent.sendLinkTraps.
+	d.startSNMPMonitorLocked()
 	d.snmpVRFDevice = vrfDevice
 	// #16626: record only a VRF identity confirmed after bind. A missing link
 	// or unknown index leaves 0 so the first later successful VRF check forces
@@ -1031,18 +1128,20 @@ func (d *Daemon) startSNMPLocked(cfg *config.Config) error {
 // d.snmpMonitorRunning first so the monitor is never started twice.
 func (d *Daemon) startSNMPMonitorLocked() {
 	d.snmpMonitorRunning = true
-	d.snmpWg.Add(1)
+	wg, ctx := d.snmpWg, d.snmpCtx
+	wg.Add(1)
 	go func() {
-		defer d.snmpWg.Done()
-		d.monitorLinkState(d.snmpCtx)
+		defer wg.Done()
+		d.monitorLinkState(ctx)
 	}()
 }
 
 // teardownSNMPLocked cancels the agent's lifetime context, joins the listener
 // and monitor goroutines, closes the UDP socket, and clears the per-agent
 // handles. The caller MUST hold snmpReconMu. Joining before nilling d.snmpAgent
-// establishes a happens-before edge so the monitor goroutine's reads of
-// d.snmpAgent (emitLinkStateTrap) never race the clear. Nil-safe / idempotent.
+// and clearing d.snmpLastChange establishes a happens-before edge so the
+// monitor goroutine's reads of d.snmpAgent (emitLinkStateTrap) and
+// d.snmpLastChange never race the clear. Nil-safe / idempotent.
 func (d *Daemon) teardownSNMPLocked() {
 	if d.snmpCancel != nil {
 		d.snmpCancel()
@@ -1058,6 +1157,7 @@ func (d *Daemon) teardownSNMPLocked() {
 		d.snmpTrapsDropped += dropped
 	}
 	d.snmpAgent = nil
+	d.snmpLastChange.Store(nil)
 	d.snmpCtx = nil
 	d.snmpCancel = nil
 	d.snmpWg = nil

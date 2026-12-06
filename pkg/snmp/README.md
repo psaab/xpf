@@ -381,13 +381,14 @@ per-device uniqueness / reboot-stability / USM-key-divergence coverage lives in
 
 The full SNMP subsystem is reconciled on **every** commit, not just at boot
 (#3967). The daemon's `reconcileSNMP` (`pkg/daemon/daemon_snmp_reconcile.go`),
-called from `applyConfigLocked`, matches the running agent + link-state trap
+called from `applyConfigLocked`, matches the running agent + link-state
 monitor to the committed config:
 
 - **disabled → enabled** — a commit that enables SNMP (an `snmp` stanza with a
-  community or v3 user, `snmpd` not `disable`d) creates and starts the agent
-  listener via `startSNMPLocked`, and the link-state trap monitor if trap
-  groups are configured. No restart needed.
+  community, v3 user, or trap group, `snmpd` not `disable`d) creates and starts
+  the agent listener and the netlink link-state monitor via `startSNMPLocked`
+  (anchoring a fresh `ifLastChange` tracker to the agent's `StartTime()`). No
+  restart needed.
 - **enabled → disabled** — a commit that removes SNMP (or `set system processes
   snmpd disable`) stops the listener and the monitor (`teardownSNMPLocked`
   cancels the lifetime context, joins the goroutines, and closes UDP/161).
@@ -397,8 +398,10 @@ monitor to the committed config:
   -> `read-only`, or a deleted community), the v3 user set, or a trap-group
   target reaches the running agent without dropping the UDP listener or
   interrupting in-flight polls. Trap targets are read live from `snapshotCfg`,
-  so an added/changed target takes effect immediately; a newly-added trap group
-  also starts the link-state monitor if it was not already running.
+  so an added/changed target takes effect immediately; because the link-state
+  monitor runs whenever the agent is live (for `ifLastChange` tracking), a
+  newly-added trap group begins receiving link traps immediately without a
+  restart.
 - **enabled → enabled (unchanged)** — a no-op, gated on an FNV fingerprint of
   the SNMP stanza (`snmpConfigHash`): an unchanged stanza never bounces the
   listener.
@@ -635,8 +638,19 @@ double-count when summing the class columns.
   (`RxErrors/RxDropped/TxErrors/TxDropped`); IN non-unicast is the RX
   `Multicast` sub-count, OUT non-unicast and `ifInUnknownProtos` are
   honest zeros (no kernel counter). `ifLastChange` is tracked per
-  ifIndex in the daemon (hundredths since daemon start, 0 until the
-  first observed oper change).
+  agent instance in the daemon, anchored to `Agent.StartTime()` (the exact
+  monotonic `sysUpTime.0` clock, #19513): pre-start interface states report 0
+  per RFC 2863, `monitorLinkState` runs whenever the agent is live to seed
+  initial states and stamp live carrier/oper transitions (including
+  between-poll flaps and bondless RETH member flaps) at transition time,
+  `handleClusterEventMerged` stamps bondless RETH `Primary <-> Secondary` RG
+  failovers, `lastChangeTracker` rejects stale poll timestamps older than the
+  latest observed event, `GET` pre-warms the interface snapshot before
+  sampling `sysUpTime.0` so single-PDU `GET(sysUpTime.0, ifLastChange.<idx>)`
+  never inverts, and `buildSNMPIfData` remains a poll-time backstop. Every
+  day-2 enable or management-VRF restart allocates a fresh tracker on the new
+  agent's `StartTime()`, preserving `0 <= ifLastChange <= sysUpTime` and
+  preventing stale pre-restart timestamps from surviving restarts.
 - A trap-group-only SNMP stanza (no community/v3 user) now enables
   the agent (`snmpEnabled` counts `TrapGroups`), so the link monitor
   starts and linkUp/linkDown traps are actually sent.

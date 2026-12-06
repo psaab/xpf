@@ -414,6 +414,9 @@ func (a *Agent) handleV3Packet(msgBody []byte) []byte {
 		if err != nil {
 			return nil
 		}
+		if defaultContext {
+			snap.prewarmForGET(oids)
+		}
 		for _, oid := range oids {
 			if !defaultContext {
 				respVarbinds = append(respVarbinds, varbind{oid: oid, tag: oidAbsenceTag(oid)})

@@ -113,9 +113,13 @@ func trapRequestID() int32 {
 // adminUp is the interface's administrative state (IFF_UP) at event time;
 // it becomes ifAdminStatus (1=up, 2=down).
 func (a *Agent) buildLinkTrap(community string, linkUp bool, ifindex int, ifname string, adminUp bool) []byte {
-	// sysUpTime in hundredths of a second.
-	uptime := int(time.Since(a.startTime).Milliseconds() / 10)
+	return a.buildLinkTrapWithUptime(community, linkUp, ifindex, ifname, int(a.SysUpTime()), adminUp)
+}
 
+// buildLinkTrapWithUptime builds an SNMPv2c trap PDU using a caller-captured
+// sysUpTime (hundredths of a second) so v1 and v2c traps emitted for the same
+// event under version=all share one timestamp (#19513).
+func (a *Agent) buildLinkTrapWithUptime(community string, linkUp bool, ifindex int, ifname string, uptime int, adminUp bool) []byte {
 	// Choose the trap OID.
 	trapOID := oidLinkDown
 	operStatus := 2 // down
@@ -354,7 +358,7 @@ func (a *Agent) sendLinkTraps(linkUp bool, ifindex int, ifname string, adminUp b
 	//
 	// uptime is captured once per event for the deferred v1 jobs, so their
 	// time-stamps agree with each other and with event time.
-	uptime := int(time.Since(a.startTime).Milliseconds() / 10)
+	uptime := int(a.SysUpTime())
 	for _, tg := range sortedTrapGroups(cfg) {
 		// #15052 (A20-04): the v1/v2c trap community IS the trap-group
 		// name in Junos — `snmp trap-group <name>` sends with community
@@ -384,7 +388,7 @@ func (a *Agent) sendLinkTraps(linkUp bool, ifindex int, ifname string, adminUp b
 			}
 			if v2c {
 				a.enqueueTrap(trapJob{
-					target: target, pkt: a.buildLinkTrap(community, linkUp, ifindex, ifname, adminUp), group: tg.Name,
+					target: target, pkt: a.buildLinkTrapWithUptime(community, linkUp, ifindex, ifname, uptime, adminUp), group: tg.Name,
 					event: "link" + direction, iface: ifname, ifindex: ifindex,
 				})
 			}

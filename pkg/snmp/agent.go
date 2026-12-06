@@ -431,6 +431,19 @@ func NewAgentWithPaths(cfg *config.SNMPConfig, bootsPath, engineIDPath string) *
 	return a
 }
 
+// StartTime returns this agent instance's monotonic sysUpTime epoch (RFC 2863).
+func (a *Agent) StartTime() time.Time { return a.startTime }
+
+// SysUpTime returns sysUpTime.0 in TimeTicks (hundredths since startTime,
+// modulo 2^32 per RFC 2578), clamped at 0 for non-positive deltas.
+func (a *Agent) SysUpTime() uint32 {
+	d := time.Since(a.startTime)
+	if d <= 0 {
+		return 0
+	}
+	return uint32(d / (10 * time.Millisecond))
+}
+
 // UpdateConfig atomically swaps the agent's live authorization/identity
 // configuration and rederives the USM v3 user table to match. It is the
 // commit-time reconcile entry point (called from the daemon's
@@ -828,6 +841,17 @@ func (s *ifSnapshot) get() []IfData {
 		s.loaded = true
 	}
 	return s.data
+}
+
+// prewarmForGET loads snap ahead of GET varbinds when any OID touches
+// ifNumber/ifTable/ifXTable so sysUpTime is sampled after snap.get() (#19513).
+func (s *ifSnapshot) prewarmForGET(oids [][]int) {
+	for _, oid := range oids {
+		if oidEqual(oid, oidIfNumber) || oidHasPrefix(oid, oidIfTablePrefix) || oidHasPrefix(oid, oidIfXTablePrefix) {
+			s.get()
+			return
+		}
+	}
 }
 
 // mibOIDs returns this PDU's whole MIB view in lexicographic order, built once
@@ -1358,6 +1382,7 @@ func (a *Agent) handleV1Get(community []byte, pduBody []byte) []byte {
 
 	// One interface snapshot for the whole PDU (#4013).
 	snap := a.newIfSnapshot()
+	snap.prewarmForGET(oids)
 	varbinds := make([]varbind, 0, len(oids))
 	for i, oid := range oids {
 		val, valTag := a.getOIDValueSnap(oid, snap)
@@ -1388,6 +1413,7 @@ func (a *Agent) handleV1GetNext(community []byte, pduBody []byte) []byte {
 
 	// One interface snapshot for the whole PDU (#4013).
 	snap := a.newIfSnapshot()
+	snap.prewarmForGET(oids)
 	varbinds := make([]varbind, 0, len(oids))
 	for i, oid := range oids {
 		nextOID, val, valTag := a.findNextV1OIDSnap(oid, snap)
@@ -1596,6 +1622,7 @@ func (a *Agent) handleGet(community []byte, pduBody []byte) []byte {
 	// One interface snapshot for the whole PDU (#4013): the ifTable read
 	// happens at most once regardless of how many OIDs the GET requests.
 	snap := a.newIfSnapshot()
+	snap.prewarmForGET(oids)
 	var varbinds []varbind
 	for _, oid := range oids {
 		val, valTag := a.getOIDValueSnap(oid, snap)
@@ -1925,9 +1952,7 @@ func (a *Agent) getOIDValueSnap(oid []int, snap *ifSnapshot) ([]byte, byte) {
 		return berEncodeOID([]int{1, 3, 6, 1, 4, 1, 99999, 1}), tagObjectIdentifier
 	}
 	if oidEqual(oid, oidSysUpTime) {
-		uptime := time.Since(a.startTime)
-		hundredths := int(uptime.Milliseconds() / 10)
-		return berEncodeTimeTicks(hundredths), tagTimeTicks
+		return berEncodeTimeTicks(int(a.SysUpTime())), tagTimeTicks
 	}
 	if oidEqual(oid, oidSysContact) {
 		contact := ""
