@@ -18,15 +18,17 @@
 // had the segment landed on it:
 //
 // * `Promoted` — B admitted a SYN-ACK on a replica pair. Carries the SYN-ACK's
-//   ack (the receiver validates it against ITS client SYN end, #16042) and the
-//   server SYN end, seeded as the receiver's validated expected ACK. Until this
-//   table observes later server sequence progress, it admits only that exact
-//   SYN-end ACK; #18528 widens the #16223 companion-arm window only as the
-//   observed peer send end advances. The classic completing-ACK gate remains
-//   exact. Applied only to a pure Opening SYN-first pair; the receiver moves to
-//   `established && handshake_pending` — the #6752 opening-class gap — so a
-//   client segment, not the relay, completes it. An out-of-window DATA ACK
-//   stays pending on relayed and single-worker pairs alike.
+//   ack (the receiver validates it against ITS client SYN ACK interval
+//   `[ISN + 1, ISN + 1 + payload]`, #16042/#19228) and the server SYN end,
+//   seeded as the receiver's validated expected ACK. Until this table observes
+//   later server sequence progress, it admits only that exact SYN-end ACK;
+//   #18528 widens the #16223 companion-arm window only as the observed peer
+//   send end advances. The classic completing-ACK gate validates against the
+//   stored SYN ACK interval. Applied only to a pure Opening SYN-first pair;
+//   the receiver moves to `established && handshake_pending` — the #6752
+//   opening-class gap — so a client segment, not the relay, completes it. An
+//   out-of-window DATA ACK stays pending on relayed and single-worker pairs
+//   alike.
 // * `Completed` — a worker completed a split pair. Applied only to a pair the
 //   receiver already holds as handshake-pending (a SYN-ACK was seen on it:
 //   validated for a SYN-first pair, or the installing segment of a
@@ -408,10 +410,11 @@ impl SessionTable {
                 if forward.established || forward.handshake_pending {
                     return false;
                 }
-                // #16042: the relayed SYN-ACK must ack THIS table's client
-                // SYN end, exactly as `handshake_expected_ack` would have
-                // required had the segment landed here.
-                if !Self::handshake_ack_valid(forward.tcp_peer_ack_end(), relay.synack_ack) {
+                // #16042 / #19228: the relayed SYN-ACK must fall within THIS
+                // table's client SYN ACK interval `[ISN + 1, ISN + 1 + payload]`,
+                // exactly as `handshake_expected_ack_range` would have required
+                // had the segment landed here.
+                if !Self::handshake_ack_valid(forward.tcp_peer_ack_range(), relay.synack_ack) {
                     return false;
                 }
                 if let Some(entry) = self.entry_by_key_mut(forward_key) {
@@ -431,7 +434,7 @@ impl SessionTable {
                     // evidence. Until this table observes later server
                     // segments, it permits only the exact SYN-end ACK.
                     if relay.server_ack_end.is_some() {
-                        entry.tcp_syn_seen = true;
+                        entry.set_tcp_syn_seen(true);
                     }
                 }
             }

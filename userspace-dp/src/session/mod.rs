@@ -959,6 +959,73 @@ pub(crate) fn tcp_seq_in_window(seq: u32, rcv_nxt: u32, rcv_wnd: u32) -> bool {
     seq.wrapping_sub(rcv_nxt) < rcv_wnd
 }
 
+/// #19228: sentinel value for `SessionEntry::tcp_peer_ack_span` indicating no
+/// SYN ACK interval has been observed/seeded for this direction.
+pub(crate) const TCP_PEER_ACK_SPAN_NONE: u16 = u16::MAX;
+/// #19228: maximum representable SYN payload span (`65_534`, strictly above
+/// the maximum IPv4/IPv6 TCP segment payload of 65,495 / 65,515 bytes).
+pub(crate) const TCP_PEER_ACK_MAX_SPAN: u16 = u16::MAX - 1;
+/// #19228: packed bitflags in `SessionEntry::tcp_aux_flags` so adding
+/// `tcp_peer_ack_span: u16` keeps `SessionEntry` pinned at 648 B (#18722).
+const TCP_AUX_PEER_RCV_NXT_SEEN: u8 = 1 << 0;
+const TCP_AUX_SYN_SEEN: u8 = 1 << 1;
+
+/// #19228: inclusive TCP serial-number interval `[start, start + span]`
+/// accepted for a handshake ACK against a direction's SYN.
+///
+/// For a bare SYN (`payload_len == 0`), `span == 0` so only exact
+/// `ack == ISN + 1` is valid (preserving `#16042`). For an RFC 7413 SYN
+/// carrying `P` payload bytes, `start = ISN + 1` and `span = P` (capped at
+/// `TCP_PEER_ACK_MAX_SPAN = 65_534`, above the maximum IPv4/IPv6 TCP segment
+/// payload), accepting both TFO fallback (`ISN + 1`, RFC 7413 §4.2) and
+/// accepted SYN data (`ISN + 1 + P` or partial acceptance) while still
+/// rejecting `ISN`, `ISN + 2 + P`, and off-path ACKs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HandshakeAckRange {
+    /// Lower edge: `ISN.wrapping_add(1)` (wrapping).
+    pub(crate) start: u32,
+    /// Payload span above `start` (`0` for a bare SYN). Upper edge is
+    /// `start.wrapping_add(span as u32)`.
+    pub(crate) span: u16,
+}
+
+impl HandshakeAckRange {
+    #[inline]
+    pub(crate) const fn exact(ack: u32) -> Self {
+        Self {
+            start: ack,
+            span: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_syn(seq: u32, payload_len: u32) -> Self {
+        let span = if payload_len > TCP_PEER_ACK_MAX_SPAN as u32 {
+            TCP_PEER_ACK_MAX_SPAN
+        } else {
+            payload_len as u16
+        };
+        Self {
+            start: seq.wrapping_add(1),
+            span,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn end(self) -> u32 {
+        self.start.wrapping_add(self.span as u32)
+    }
+
+    /// Inclusive modular-interval membership in `[start, start + span]`.
+    /// Because `span <= TCP_PEER_ACK_MAX_SPAN`, this is exact across
+    /// `u32::MAX` wraparound and immune to 2 GiB serial-space inversion.
+    #[inline]
+    pub(crate) const fn contains(self, ack: u32) -> bool {
+        ack.wrapping_sub(self.start) <= self.span as u32
+    }
+}
+
 impl SessionEntry {
     /// Record this direction's seq/window from an observed segment.
     #[inline]
@@ -980,14 +1047,39 @@ impl SessionEntry {
                 // malformed option cannot overflow the scaled window.
                 self.tcp_window_scale = Some(scale.min(14));
             }
-            self.tcp_syn_seen = true;
-            // #16042 fold: remember this direction's SYN ack END (seq + 1
-            // + payload; a SYN consumes itself and any SYN payload) so a
-            // later segment on the companion can be ack-validated. Written
-            // unconditionally: the caller (poll note site) notes only
-            // Owner-admitted segments, and a rejected (bad-ack) SYN-ACK
-            // never reaches this note, so it cannot launder ISN evidence.
-            self.set_tcp_peer_ack_end(Some(seq.wrapping_add(1).wrapping_add(payload_len)));
+            let incoming = HandshakeAckRange::from_syn(seq, payload_len);
+            // #16042 / #19228: remember this direction's SYN ACK interval
+            // `[ISN + 1, ISN + 1 + payload]`. Under RFC 7413 §4.1.3 a client
+            // that sent SYN+data may retransmit a bare SYN with the same ISN;
+            // keep the wider span so a server SYN-ACK acknowledging the
+            // original SYN data (`ISN + 1 + P`) still validates.
+            //
+            // Do not merge on a reverse entry's first real SYN-ACK:
+            // `seed_tcp_isn` seeds the client's SYN range onto both halves at
+            // install (`!tcp_syn_seen`), so the server's first SYN-ACK must
+            // replace that seed cleanly even if `SERVER_ISN == CLIENT_ISN`.
+            //
+            // Note: the poll path calls `note_tcp_seq_scaled` for any
+            // Owner-admitted segment surviving the input filter (including a
+            // bad-ack SYN-ACK that the lookup gate refused to promote). On a
+            // pure Opening pair before promotion, that rejected SYN-ACK cannot
+            // launder completion because it never sets `handshake_pending`
+            // (and `queue_synack_promotion_relay` refuses unpromoted rows);
+            // the real SYN-ACK overwrites this range when it promotes the
+            // pair.
+            let preserve_same_syn = (self.tcp_syn_seen() || !self.metadata.is_reverse)
+                && self.tcp_peer_ack_span != TCP_PEER_ACK_SPAN_NONE
+                && self.tcp_peer_ack_start == incoming.start;
+            let merged = if preserve_same_syn {
+                HandshakeAckRange {
+                    start: incoming.start,
+                    span: self.tcp_peer_ack_span.max(incoming.span),
+                }
+            } else {
+                incoming
+            };
+            self.set_tcp_syn_seen(true);
+            self.set_tcp_peer_ack_range(Some(merged));
         }
         // RFC 7323: scaling applies only after WSOPT is seen on SYNs in
         // BOTH directions. tcp_ws_negotiated is set by the table when it
@@ -1093,24 +1185,55 @@ impl SessionEntry {
     /// the sender will send next — an RST seq must fall in the receiver's
     /// window which is mirrored from the companion. For simplicity the table
     /// method checks against the companion entry; see lookup.rs.
-    /// #19211: unpack the inline `(tcp_peer_ack_end, tcp_peer_ack_end_seen)`
-    /// representation (saves 3 bytes of Option<u32> padding so `SessionEntry`
-    /// stays pinned at 648 B with `tcp_ack_high` added).
+    /// #19211 / #19228: unpack the inline `(tcp_peer_ack_start,
+    /// tcp_peer_ack_span)` representation (`TCP_PEER_ACK_SPAN_NONE` = absent)
+    /// so `SessionEntry` stays pinned at 648 B (#18722).
     #[inline]
-    pub(crate) fn tcp_peer_ack_end(&self) -> Option<u32> {
-        self.tcp_peer_ack_end_seen.then_some(self.tcp_peer_ack_end)
+    pub(crate) fn tcp_peer_ack_range(&self) -> Option<HandshakeAckRange> {
+        (self.tcp_peer_ack_span != TCP_PEER_ACK_SPAN_NONE).then_some(HandshakeAckRange {
+            start: self.tcp_peer_ack_start,
+            span: self.tcp_peer_ack_span,
+        })
+    }
+    #[inline]
+    pub(crate) fn set_tcp_peer_ack_range(&mut self, value: Option<HandshakeAckRange>) {
+        match value {
+            Some(range) => {
+                self.tcp_peer_ack_start = range.start;
+                self.tcp_peer_ack_span = range.span.min(TCP_PEER_ACK_MAX_SPAN);
+            }
+            None => {
+                self.tcp_peer_ack_start = 0;
+                self.tcp_peer_ack_span = TCP_PEER_ACK_SPAN_NONE;
+            }
+        }
     }
     #[inline]
     pub(crate) fn set_tcp_peer_ack_end(&mut self, value: Option<u32>) {
-        match value {
-            Some(v) => {
-                self.tcp_peer_ack_end = v;
-                self.tcp_peer_ack_end_seen = true;
-            }
-            None => {
-                self.tcp_peer_ack_end = 0;
-                self.tcp_peer_ack_end_seen = false;
-            }
+        self.set_tcp_peer_ack_range(value.map(HandshakeAckRange::exact));
+    }
+    #[inline]
+    pub(crate) fn tcp_peer_rcv_nxt_seen(&self) -> bool {
+        (self.tcp_aux_flags & TCP_AUX_PEER_RCV_NXT_SEEN) != 0
+    }
+    #[inline]
+    pub(crate) fn set_tcp_peer_rcv_nxt_seen(&mut self, seen: bool) {
+        if seen {
+            self.tcp_aux_flags |= TCP_AUX_PEER_RCV_NXT_SEEN;
+        } else {
+            self.tcp_aux_flags &= !TCP_AUX_PEER_RCV_NXT_SEEN;
+        }
+    }
+    #[inline]
+    pub(crate) fn tcp_syn_seen(&self) -> bool {
+        (self.tcp_aux_flags & TCP_AUX_SYN_SEEN) != 0
+    }
+    #[inline]
+    pub(crate) fn set_tcp_syn_seen(&mut self, seen: bool) {
+        if seen {
+            self.tcp_aux_flags |= TCP_AUX_SYN_SEEN;
+        } else {
+            self.tcp_aux_flags &= !TCP_AUX_SYN_SEEN;
         }
     }
     #[inline]
@@ -1840,7 +1963,6 @@ struct SessionEntry {
     /// 0 / `peer_rcv_nxt_seen == false` until an ACK-bearing companion
     /// segment is observed. Node-local, no wire.
     tcp_peer_rcv_nxt: u32,
-    tcp_peer_rcv_nxt_seen: bool,
     tcp_rcv_wnd: u32,
     tcp_seq_seen: bool,
     /// #19211: highest ACK observed on segments sent IN THIS DIRECTION (which
@@ -1851,24 +1973,28 @@ struct SessionEntry {
     /// in `tcp_closing_seq_verdict` on RST teardown. Node-local, no wire.
     tcp_ack_high: u32,
     tcp_ack_high_seen: bool,
-    /// #16042 fold: ack END of THIS direction's SYN (seq + 1 + payload —
-    /// a SYN consumes itself and any payload it carries), or `None` when
-    /// no SYN was observed/seeded for this direction (mid-stream pickup,
-    /// HA import). Handshake promotion/completion validates a
-    /// SYN-ACK/completing segment's ack against the COMPANION entry's
-    /// `tcp_peer_ack_end` exactly (wrapping). When the companion end is
-    /// known and the segment ack was parsed, a mismatch MUST NOT
-    /// promote/complete. When either is unknown the gate fails open —
-    /// the pair stays on the opening window, so the abuse window is
-    /// bounded. Node-local, no wire: a peer re-derives its own from the
-    /// SYNs it observes; an HA import therefore starts with unknown
-    /// evidence and its first completing segment is flags-only
-    /// (fail-open), never fail-closed.
-    /// `tcp_peer_ack_end` / `tcp_peer_ack_end_seen`: stored as a `(u32, bool)`
-    /// pair instead of `Option<u32>` so the 3 bytes of discriminant padding
-    /// pack with adjacent flags and `SessionEntry` stays 648 B (#18722/#19211).
-    tcp_peer_ack_end: u32,
-    tcp_peer_ack_end_seen: bool,
+    /// #16042 / #19228: inclusive SYN ACK interval `[start, start + span]` of
+    /// THIS direction's SYN (`start = ISN + 1`, `span = SYN payload_len`,
+    /// capped at `TCP_PEER_ACK_MAX_SPAN`), or absent
+    /// (`tcp_peer_ack_span == TCP_PEER_ACK_SPAN_NONE`) when no SYN was
+    /// observed/seeded for this direction (mid-stream pickup, HA import).
+    /// Handshake promotion/completion validates a SYN-ACK/completing segment's
+    /// ack against the COMPANION entry's interval (collapsing to exact
+    /// `ISN + 1` for a bare SYN, and allowing RFC 7413 §4.2
+    /// `[ISN + 1, ISN + 1 + payload]` for SYN+data without shrinking on
+    /// bare-SYN retransmits). When the companion range is known and the
+    /// segment ack was parsed, an out-of-range ack MUST NOT promote/complete.
+    /// When either is unknown the gate fails open — the pair stays on the
+    /// opening window, so the abuse window is bounded. Node-local, no wire: a
+    /// peer re-derives its own from the SYNs it observes; an HA import
+    /// therefore starts with unknown evidence and its first completing segment
+    /// is flags-only (fail-open), never fail-closed.
+    /// Stored as `(u32, u16)` using `TCP_PEER_ACK_SPAN_NONE` as the absent
+    /// sentinel, and `tcp_peer_rcv_nxt_seen`/`tcp_syn_seen` packed in
+    /// `tcp_aux_flags`, so `SessionEntry` stays pinned at 648 B
+    /// (#18722/#19211/#19228).
+    tcp_peer_ack_start: u32,
+    tcp_peer_ack_span: u16,
     /// #15947 (H29-02): RFC 7323 window-scale shift learned from this
     /// direction's SYN (WSOPT kind 3), or None until a SYN carrying the
     /// option is noted. Node-local, no wire — a peer re-derives its own
@@ -1876,9 +2002,9 @@ struct SessionEntry {
     /// raw u16 header value, so every `maximum-window` above 64K was a
     /// no-op and scaled windows were understated by the shift.
     tcp_window_scale: Option<u8>,
-    /// True once this entry has observed a SYN in its own direction, so
-    /// negotiation state can be distinguished from a mid-stream pickup.
-    tcp_syn_seen: bool,
+    /// Packed TCP sequence/handshake bitflags (`TCP_AUX_PEER_RCV_NXT_SEEN`,
+    /// `TCP_AUX_SYN_SEEN`).
+    tcp_aux_flags: u8,
     /// True only when BOTH directions offered WSOPT (RFC 7323 requires
     /// bilateral negotiation before either window field is scaled).
     tcp_ws_negotiated: bool,
@@ -2202,7 +2328,7 @@ impl ProbeHalfUndo {
             expires_after_ns: entry.expires_after_ns,
             tcp_rcv_nxt: entry.tcp_rcv_nxt,
             tcp_peer_rcv_nxt: entry.tcp_peer_rcv_nxt,
-            tcp_peer_rcv_nxt_seen: entry.tcp_peer_rcv_nxt_seen,
+            tcp_peer_rcv_nxt_seen: entry.tcp_peer_rcv_nxt_seen(),
             tcp_rcv_wnd: entry.tcp_rcv_wnd,
             tcp_seq_seen: entry.tcp_seq_seen,
             tcp_ack_high: entry.tcp_ack_high,
@@ -2284,7 +2410,7 @@ impl ProbeUndo {
 #[cfg(test)]
 #[derive(Default)]
 struct ProbeCostProbes {
-    /// `handshake_expected_ack` calls (#16042 companion SYN-end lookup).
+    /// `handshake_expected_ack_range` calls (#16042/#19228 companion SYN-range lookup).
     expected_ack: AtomicU64,
     /// Lookups made only to build the rollback undo (companion record
     /// and pressure-shed membership on a completing hit).
@@ -5741,7 +5867,7 @@ impl SessionTable {
                 entry.expires_after_ns = snap.expires_after_ns;
                 entry.tcp_rcv_nxt = snap.tcp_rcv_nxt;
                 entry.tcp_peer_rcv_nxt = snap.tcp_peer_rcv_nxt;
-                entry.tcp_peer_rcv_nxt_seen = snap.tcp_peer_rcv_nxt_seen;
+                entry.set_tcp_peer_rcv_nxt_seen(snap.tcp_peer_rcv_nxt_seen);
                 entry.tcp_rcv_wnd = snap.tcp_rcv_wnd;
                 entry.tcp_seq_seen = snap.tcp_seq_seen;
                 entry.tcp_ack_high = snap.tcp_ack_high;
@@ -6102,7 +6228,7 @@ impl SessionTable {
                 .fetch_add(1, AtomicOrdering::Relaxed);
         }
         if let Some((candidate_key, candidate_nat, state_before, class_before)) = classic_candidate {
-            let expected_ack = self.handshake_expected_ack(key);
+            let expected_ack = self.handshake_expected_ack_range(key);
             let ack = Self::resolve_probe_ack(ack_provider, ack_cache);
             if Self::handshake_ack_valid(expected_ack, ack) {
                 handshake_state_before = state_before;
@@ -6363,11 +6489,11 @@ impl SessionTable {
                     && let Some(hit_seq) = tcp_seq
                     && crate::tcp_flags::has_ack(tcp_flags)
                     && (!entry.tcp_seq_seen || !tcp_seq_after(hit_seq.ack, entry.tcp_rcv_nxt))
-                    && (!entry.tcp_peer_rcv_nxt_seen
+                    && (!entry.tcp_peer_rcv_nxt_seen()
                         || tcp_seq_after(hit_seq.ack, entry.tcp_peer_rcv_nxt))
                 {
                     entry.tcp_peer_rcv_nxt = hit_seq.ack;
-                    entry.tcp_peer_rcv_nxt_seen = true;
+                    entry.set_tcp_peer_rcv_nxt_seen(true);
                 }
                 // #19046: gate forward-fold live-served stamping on the probed
                 // reverse row being non-terminal AND matching the forward
@@ -6546,8 +6672,8 @@ impl SessionTable {
         // #15947 (H29-04): pre-completion wire state for the HA Update.
         let mut handshake_state_before = 0u8;
         let mut close_class_before = 0u8;
-        // #16042 fold: pending-only companion resolution (see helper).
-        let expected_ack = self.handshake_expected_ack(key);
+        // #16042 / #19228: pending-only companion resolution (see helper).
+        let expected_ack = self.handshake_expected_ack_range(key);
         let canonical_refresh_key = match self.record_by_key(key) {
             Some(record) => {
                 let entry = &record.entry;
@@ -6559,7 +6685,7 @@ impl SessionTable {
                 // refresh — it must apply even inside the throttle
                 // window, or the completing segment is consumed without
                 // promoting and the pair stays on the opening window.
-                // #16042: a known-but-wrong ack must not complete here.
+                // #16042 / #19228: a known-but-wrong ack must not complete here.
                 if entry.handshake_pending
                     && Self::handshake_ack_valid(expected_ack, ack)
                     && !entry.closing
@@ -7362,26 +7488,29 @@ impl SessionTable {
         let companion = self
             .record_by_key_quiet(&companion_key)
             .map(|record| &record.entry);
-        // #18528: before either local or node-level evidence can complete,
-        // constrain a parsed ACK to the peer's known send interval. The
-        // relay records the validated SYN end; until local peer sequence
-        // evidence advances the send end, only that exact ACK is admissible.
-        // The bound applies whenever the SYN end is known - including
-        // seed-only state (an initial SYN without WSOPT seeds
-        // tcp_peer_ack_end without tcp_syn_seen); requiring syn_seen
-        // would skip the check for exactly the common no-WSOPT pair.
+        // #18528 / #19228: before either local or node-level evidence can
+        // complete, constrain a parsed ACK to the peer's known send interval.
+        // For an RFC 7413 SYN carrying payload, the lower edge is `ISN + 1`
+        // (`range.start`, permitting TFO fallback) and the upper edge is at
+        // least `ISN + 1 + payload` (`range.end()`, preserved across bare-SYN
+        // retransmits), widened to `companion.tcp_rcv_nxt` once later peer
+        // sequence progress is observed locally. The bound applies whenever
+        // the SYN range is known — including seed-only state (an initial SYN
+        // without WSOPT seeds the range without `tcp_syn_seen`); requiring
+        // `syn_seen` would skip the check for exactly the common no-WSOPT pair.
         if has_ack(tcp_flags) && companion_key != *hit_key {
             if let (Some(ack), Some(companion)) = (ack, companion) {
-                if let Some(expected) = companion.tcp_peer_ack_end() {
+                if let Some(range) = companion.tcp_peer_ack_range() {
                     if companion.tcp_seq_seen {
-                        let send_end = companion.tcp_rcv_nxt;
-                        if tcp_seq_after(expected, send_end)
-                            || tcp_seq_after(expected, ack)
-                            || tcp_seq_after(ack, send_end)
-                        {
+                        let send_dist = companion.tcp_rcv_nxt.wrapping_sub(range.start);
+                        if send_dist >= 0x8000_0000 {
                             return None;
                         }
-                    } else if ack != expected {
+                        let upper_span = send_dist.max(u32::from(range.span));
+                        if ack.wrapping_sub(range.start) > upper_span {
+                            return None;
+                        }
+                    } else if !range.contains(ack) {
                         return None;
                     }
                 }
@@ -7865,9 +7994,11 @@ impl SessionTable {
                     .get(handle as usize)
                     .map(|record| record.entry.tcp_handshake_state_wire(protocol))
                     .unwrap_or(0);
-                // #16042 fold: expected ack only for pending pairs (see
-                // `handshake_expected_ack`); established refreshes skip the probe.
-                let ack_valid = Self::handshake_ack_valid(self.handshake_expected_ack(key), ack);
+                // #16042 / #19228: expected ack range only for pending/opening
+                // pairs (see `handshake_expected_ack_range`); established
+                // refreshes skip the probe.
+                let ack_valid =
+                    Self::handshake_ack_valid(self.handshake_expected_ack_range(key), ack);
                 {
                     let record = self
                         .entries

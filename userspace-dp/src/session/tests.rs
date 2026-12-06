@@ -5508,7 +5508,7 @@ fn reference_update_session(
     // reference removed the entry first, so resolve from the table's
     // remaining companion exactly as update_session does pre-mutation).
     let ack_valid = {
-        let expected = table.handshake_expected_ack(key);
+        let expected = table.handshake_expected_ack_range(key);
         SessionTable::handshake_ack_valid(expected, _ack)
     };
     let reverse_syn_ack = !entry.closing

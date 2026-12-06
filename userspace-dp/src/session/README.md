@@ -340,44 +340,62 @@ established steady-state hit does not parse the TCP seq/ack fields: the
 frame's L3/L4 walk is deferred to the classic completion and companion-progress
 arms that need ACK validation.
 
-**Classic handshake segments must ack the peer SYN end (#16042).** The
-lookup SYN-ACK/completion gates, cached-hit classic arm, and update/promote
-twin require, when both are known, exact equality between the segment ACK
-and the COMPANION direction's SYN ack END (wrapping):
-ISN + 1 + SYN payload, because a SYN consumes itself and any payload it
-carries (TFO-style SYN data must be acked too). Each direction's ack end
-(`tcp_peer_ack_end`) is learned from its SYN/SYN-ACK (`note_tcp_seq`,
-Owner-admitted segments only — a gate-rejected SYN-ACK is never noted,
-so it cannot launder the evidence) or seeded at install (`seed_tcp_isn`,
-both halves, companion resolved through `reverse_session_key` so NAT
-alias pairs validate the same way). The classic gates reject a known wrong
-ACK. Companion resolution runs only for handshake-incomplete pairs
+**Classic handshake segments must ack within the peer SYN interval (#16042, #19228).**
+The lookup SYN-ACK/completion gates, cached-hit classic arm, update/promote
+twin, and cross-worker `Promoted` relay require, when both are known, that the
+segment ACK fall within the COMPANION direction's inclusive wrapping SYN ACK
+interval `[ISN + 1, ISN + 1 + SYN payload]`. For a bare SYN (`payload == 0`),
+the interval collapses to exact equality `ack == ISN + 1` (#16042). For an RFC
+7413 SYN carrying data (`payload == P > 0`), RFC 7413 §4.2 permits the server
+to acknowledge either `ISN + 1` (TFO fallback when the cookie is absent/stale
+or the server does not support TFO and drops SYN data) or up through
+`ISN + 1 + P` (TFO data accepted), while still rejecting `ISN`, `ISN + 2 + P`,
+and arbitrary off-path ACKs (#19228). Under RFC 7413 §4.1.3, a bare-SYN
+retransmit with the same ISN preserves the wider recorded span so a server
+SYN-ACK acknowledging the original SYN data still validates. Each direction's
+interval (`tcp_peer_ack_start` + `tcp_peer_ack_span`) is seeded at install
+(`seed_tcp_isn`, both halves, companion resolved through `reverse_session_key`
+so NAT alias pairs validate the same way) and updated by `note_tcp_seq_scaled`
+for Owner-admitted segments surviving the input filter. Note that the poll path
+calls `note_tcp_seq_scaled` for Owner segments regardless of promotion; on a
+pure Opening pair before promotion, a gate-rejected (bad-ack) SYN-ACK still
+cannot launder completion because the lookup gate refuses to set
+`handshake_pending` (and `queue_synack_promotion_relay` refuses unpromoted
+rows), and the legitimate SYN-ACK overwrites the reverse range when it promotes
+the pair. Companion
+resolution runs only for handshake-incomplete pairs
 (`!established || handshake_pending`) — established hot-path hits skip it.
 #18533 the cached-hit probe skips the record lookup for established packets.
-For a classic completion candidate, `handshake_expected_ack` is called only
-after every classic-completion conjunct holds. #18528 separately resolves
-the ACK bounds for an actual companion-progress payload before #16223 can
-complete.
-Unknown evidence fails OPEN, never closed: when the companion end was never
+For a classic completion candidate, `handshake_expected_ack_range` is called
+only after every classic-completion conjunct holds. #18528 / #19228 separately
+resolve the ACK bounds for an actual companion-progress payload before #16223
+can complete: the lower edge is `ISN + 1` (permitting TFO fallback) and the
+upper edge is the further-ahead of `ISN + 1 + payload` and the locally observed
+peer send end (`tcp_rcv_nxt`).
+Unknown evidence fails OPEN, never closed: when the companion range was never
 observed (mid-stream pickup, HA import — imports carry no ISN) or the caller
 parsed no ACK, classic gating remains flags-only and the companion window
 cannot be bounded. Companion completion still requires served evidence;
 without that evidence the pair remains on the opening timeout.
 
-**Companion-arm completion uses the bounded ACK window (#18528).** Unlike
+**Companion-arm completion uses the bounded ACK window (#18528, #19228).** Unlike
 the classic completion predicates above, the #16223 companion arm may see a
 client segment after server data has already advanced the ACK beyond the SYN
-end. When both edges are known, it accepts only the inclusive serial-number
-interval from the peer SYN ack end through that peer's observed send end
-(`tcp_rcv_nxt`); an ACK below the SYN end or beyond bytes the peer has sent
-cannot complete the pair. The relay seeds the validated SYN-ACK end. Until
-later peer sequence progress is observed locally, only an exact SYN-end ACK
-is admissible; Owner-admitted peer segments advance `tcp_rcv_nxt` and widen
-the upper edge. If the validated SYN end or parsed ACK is unavailable, the
-gate retains the existing fail-open behavior; without served evidence, the
-pair remains on the opening timeout. The bound is applied before both
-local-companion and node-level evidence can complete, and is not used by
-expiry retention, which has no segment ACK to validate.
+end. When both edges are known, it accepts only the inclusive modular
+serial-number interval from the peer SYN start (`range.start` = `ISN + 1`,
+permitting RFC 7413 §4.2 TFO fallback) through the further-ahead of
+`range.end()` (`ISN + 1 + payload`, preserved across bare-SYN retransmits) and
+that peer's locally observed send end (`tcp_rcv_nxt`, bounded strictly below
+the `0x8000_0000` half-space antipode); an ACK below `ISN + 1` or beyond that
+upper edge cannot complete the pair. The relay seeds the validated SYN-ACK end
+(`span = 0`). Until later peer sequence progress is observed locally, only ACKs
+within `[range.start, range.end()]` are admissible; Owner-admitted peer
+segments advance `tcp_rcv_nxt` and widen the upper edge. If the validated SYN
+range or parsed ACK is unavailable, the gate retains the existing fail-open
+behavior; without served evidence, the pair remains on the opening timeout. The
+bound is applied before both local-companion and node-level evidence can
+complete, and is not used by expiry retention, which has no segment ACK to
+validate.
 
 **A closing entry never completes the handshake (#14630).** `stamp_tcp_close`
 stamps `closing`/`reset` but deliberately leaves `handshake_pending` set, so
@@ -1225,7 +1243,7 @@ The relay carries the two transitions a single worker would have made itself:
 
 | Stage | Produced where | Applied by the receiver when |
 |---|---|---|
-| `Promoted` | `note_tcp_seq_scaled` on an admitted SYN-ACK that just promoted a pair split across workers (replica origin or relayed marker); targets the author worker named by the forward session id when it is on this node | the receiver's pair is pure Opening, the relayed SYN-ACK ack equals ITS client SYN end (`tcp_peer_ack_end`, #16042), same forward session id, and the pair serves traffic here. Sets `established && handshake_pending` (the #6752 opening-class gap) and seeds the reverse half's `tcp_peer_ack_end` with the server SYN end, so a bare completing ACK is validated exactly as on a single worker. A DATA segment completes a pending pair through the #16223 companion arm, which constrains a parsed ACK to the validated server SYN end through the locally observed server send end; on a relay with no later local server progress it permits only the exact SYN-end ACK. Unknown ACK evidence retains fail-open behavior (#18528). |
+| `Promoted` | `note_tcp_seq_scaled` on an admitted SYN-ACK that just promoted a pair split across workers (replica origin or relayed marker); targets the author worker named by the forward session id when it is on this node | the receiver's pair is pure Opening, the relayed SYN-ACK ack falls within ITS client SYN ACK interval (`[ISN + 1, ISN + 1 + payload]`, #16042/#19228), same forward session id, and the pair serves traffic here. Sets `established && handshake_pending` (the #6752 opening-class gap) and seeds the reverse half's SYN ACK range with the server SYN end, so a bare completing ACK is validated exactly as on a single worker. A DATA segment completes a pending pair through the #16223 companion arm, which constrains a parsed ACK to the validated server SYN start (`ISN + 1`) through the further-ahead of `ISN + 1 + payload` and the locally observed server send end; on a relay with no later local server progress it permits only the exact SYN-end ACK. Unknown ACK evidence retains fail-open behavior (#18528/#19228). |
 | `Completed` | `emit_session_state_update_inner` on a transition INTO Established of a split pair — the single choke point every packet-driven completion publishes through, so a deferred cache-hit completion relays only after TX admission, exactly like its HA Update; fans out to every sibling | the receiver's pair is already handshake-pending — a SYN-ACK was seen on it (validated, for a SYN-first pair; the installing segment itself, for a SYN-ACK-first pickup) — same session id, serving. Never applied to a pure Opening pair (#6752/#13679). |
 | `Closed` | the same choke point on a close-CLASS transition (first FIN, second FIN, RST) of a split pair, carrying the pair's close bits (RST, FIN forward, FIN reverse). The reverse FIN is also read from the forward half's `fin_peer`, so a sender whose reverse half is gone still relays it (the forward half is always present and carries every forward FIN as `fin_own`). Fans out to every sibling | same session id, serving. ORs the FIN bits into both halves exactly as a local FIN stamps them. A RST bit makes the pair CLOSING and never sets the sticky `reset` fuse (see "Blind RST" under Limits). The pair then goes on the shared close window (`tcp_close_window_for_entry`: 30 s closing, TIME_WAIT once one FIN per direction has been seen on ANY worker) and is re-stamped from now (close progress, #10885). A relay that adds nothing changes nothing. Whatever a relay can establish, a relay can close: before this stage, a server RST that RSS delivered only to B left A's relay-established authoritative row Established for 1800 s, pinning its SNAT port, slot and limit-session count (a replica's close announces only to the HA peer, #9582, and replica expiry sends no Close). |
 
@@ -1482,10 +1500,10 @@ forward packet, each needed by some transition but paid on every packet:
   The deferred HA Update and stage marker are unchanged; their admission key
   is then resolved on the completing packet itself (the resolution the
   admission emit applies) instead of read from the undo.
-- **The #16042 expected ack is resolved only for completion candidates.**
+- **The #16042/#19228 expected ack range is resolved only for completion candidates.**
   The probe judges every classic-completion conjunct under its borrow and
-  calls `handshake_expected_ack` only when all of them hold. #18528 also
-  resolves the expected end for a payload-progress candidate that reaches
+  calls `handshake_expected_ack_range` only when all of them hold. #18528/#19228 also
+  resolves the expected range for a payload-progress candidate that reaches
   the #16223 arm, so that arm can constrain the ACK through the observed
   peer send end. Established hits and non-progress packets do not take this
   extra lookup.

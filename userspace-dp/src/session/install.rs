@@ -823,15 +823,14 @@ impl SessionTable {
                 session_id,
                 tcp_rcv_nxt: 0,
                 tcp_peer_rcv_nxt: 0,
-                tcp_peer_rcv_nxt_seen: false,
                 tcp_rcv_wnd: 0,
                 tcp_seq_seen: false,
                 tcp_ack_high: 0,
                 tcp_ack_high_seen: false,
-                tcp_peer_ack_end: 0,
-                tcp_peer_ack_end_seen: false,
+                tcp_peer_ack_start: 0,
+                tcp_peer_ack_span: TCP_PEER_ACK_SPAN_NONE,
                 tcp_window_scale: None,
-                tcp_syn_seen: false,
+                tcp_aux_flags: 0,
                 tcp_ws_negotiated: false,
                 fabric_established: false,
                 last_icmp_error_tat: 0,
@@ -1614,15 +1613,14 @@ impl SessionTable {
                 session_id,
                 tcp_rcv_nxt: 0,
                 tcp_peer_rcv_nxt: 0,
-                tcp_peer_rcv_nxt_seen: false,
                 tcp_rcv_wnd: 0,
                 tcp_seq_seen: false,
                 tcp_ack_high: 0,
                 tcp_ack_high_seen: false,
-                tcp_peer_ack_end: 0,
-                tcp_peer_ack_end_seen: false,
+                tcp_peer_ack_start: 0,
+                tcp_peer_ack_span: TCP_PEER_ACK_SPAN_NONE,
                 tcp_window_scale: None,
-                tcp_syn_seen: false,
+                tcp_aux_flags: 0,
                 tcp_ws_negotiated: false,
                 fabric_established: false,
                 // #9901 (F-077): a re-imported copy starts with a FULL error
@@ -1713,7 +1711,7 @@ impl SessionTable {
                 && (!companion.tcp_seq_seen || !tcp_seq_after(ack_high, companion.tcp_rcv_nxt))
             {
                 companion.tcp_peer_rcv_nxt = ack_high;
-                companion.tcp_peer_rcv_nxt_seen = true;
+                companion.set_tcp_peer_rcv_nxt_seen(true);
             }
         }
         // #18739: when a fresh or unseeded-local-replacing forward replica
@@ -2353,10 +2351,10 @@ fn ha_resolution_carry_applies(
 ///   by every replacement (except `tcp_ack_high`/`tcp_ack_high_seen`, which
 ///   #19211 preserves across same-incarnation re-imports and folds into the
 ///   live companion's `tcp_peer_rcv_nxt`):
-///   `tcp_rcv_nxt`, `tcp_peer_rcv_nxt`, `tcp_peer_rcv_nxt_seen`,
-///   `tcp_rcv_wnd`, `tcp_seq_seen`, `tcp_ack_high`, `tcp_ack_high_seen`,
-///   `tcp_peer_ack_end`, `tcp_peer_ack_end_seen`, `tcp_window_scale`,
-///   `tcp_syn_seen`, `tcp_ws_negotiated`;
+///   `tcp_rcv_nxt`, `tcp_peer_rcv_nxt`, `tcp_rcv_wnd`, `tcp_seq_seen`,
+///   `tcp_ack_high`, `tcp_ack_high_seen`, `tcp_peer_ack_start`,
+///   `tcp_peer_ack_span`, `tcp_window_scale`, `tcp_aux_flags`,
+///   `tcp_ws_negotiated`;
 /// - `persistent_lease_hold`: NAT lease reference bookkeeping the import's
 ///   hold accounting owns (#16615/#17683); no forwarding input.
 ///
@@ -2426,15 +2424,14 @@ fn replacement_keeps_incarnation(
         last_icmp_error_tat: _,
         tcp_rcv_nxt: _,
         tcp_peer_rcv_nxt: _,
-        tcp_peer_rcv_nxt_seen: _,
         tcp_rcv_wnd: _,
         tcp_seq_seen: _,
         tcp_ack_high: _,
         tcp_ack_high_seen: _,
-        tcp_peer_ack_end: _,
-        tcp_peer_ack_end_seen: _,
+        tcp_peer_ack_start: _,
+        tcp_peer_ack_span: _,
         tcp_window_scale: _,
-        tcp_syn_seen: _,
+        tcp_aux_flags: _,
         tcp_ws_negotiated: _,
         fabric_established,
         persistent_lease_hold: _,

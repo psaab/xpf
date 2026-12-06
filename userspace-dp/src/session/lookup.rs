@@ -164,15 +164,22 @@ impl SessionTable {
     }
     /// #15947 (H29-02): note with the WSOPT scale parsed from a SYN.
     pub fn note_tcp_seq_scaled(&mut self, key: &SessionKey, seq: u32, ack: u32, window: u16, window_scale: Option<u8>, payload_len: u32, tcp_flags: u8, max_window: u32) {
+        // #19228: note the entry BEFORE `seed_tcp_window_scale` so the entry's
+        // pre-note `tcp_syn_seen()` distinguishes a reverse entry's first real
+        // SYN-ACK from a retransmit (avoiding inheriting the client's
+        // install-time SYN span when `SERVER_ISN == CLIENT_ISN` on a WSOPT
+        // SYN-ACK). RFC 7323 §2.3 forces `shift = 0` on SYN segments, so
+        // establishing bilateral `tcp_ws_negotiated` immediately after does
+        // not affect SYN window accounting.
+        if let Some(entry) = self.entry_by_key_mut(key) {
+            entry.note_tcp_seq_scaled(seq, ack, window, window_scale, payload_len, tcp_flags, max_window);
+        }
         // Bilateral negotiation: when a SYN carrying WSOPT is noted and
         // the companion entry already offered WSOPT on its SYN, both
         // directions become negotiated before either later window scales.
         let is_syn = crate::tcp_flags::has_syn(tcp_flags);
         if is_syn && window_scale.is_some() {
             self.seed_tcp_window_scale(key, window_scale);
-        }
-        if let Some(entry) = self.entry_by_key_mut(key) {
-            entry.note_tcp_seq_scaled(seq, ack, window, window_scale, payload_len, tcp_flags, max_window);
         }
         // #16040 fold: this packet's ACK field acknowledges bytes the
         // COMPANION direction sent and the endpoint behind `key`
@@ -208,12 +215,12 @@ impl SessionTable {
                     if within_sent {
                         if ack_high_seen {
                             companion.tcp_peer_rcv_nxt = target_ack;
-                            companion.tcp_peer_rcv_nxt_seen = true;
-                        } else if !companion.tcp_peer_rcv_nxt_seen
+                            companion.set_tcp_peer_rcv_nxt_seen(true);
+                        } else if !companion.tcp_peer_rcv_nxt_seen()
                             || tcp_seq_after(target_ack, companion.tcp_peer_rcv_nxt)
                         {
                             companion.tcp_peer_rcv_nxt = target_ack;
-                            companion.tcp_peer_rcv_nxt_seen = true;
+                            companion.set_tcp_peer_rcv_nxt_seen(true);
                         }
                     }
                 }
@@ -241,13 +248,13 @@ impl SessionTable {
         let nat = self.entry_by_key(key).map(|entry| entry.decision.nat);
         if let Some(entry) = self.entry_by_key_mut(key) {
             entry.tcp_window_scale = Some(scale.min(14));
-            entry.tcp_syn_seen = true;
+            entry.set_tcp_syn_seen(true);
         }
         if let Some(nat) = nat {
             let companion_key = reverse_session_key(key, nat);
             let companion_offered = self
                 .entry_by_key(&companion_key)
-                .is_some_and(|entry| entry.tcp_syn_seen && entry.tcp_window_scale.is_some());
+                .is_some_and(|entry| entry.tcp_syn_seen() && entry.tcp_window_scale.is_some());
             if companion_offered {
                 if let Some(entry) = self.entry_by_key_mut(key) {
                     entry.tcp_ws_negotiated = true;
@@ -258,17 +265,19 @@ impl SessionTable {
             }
         }
     }
-    /// #16042 fold: seed the trigger packet's ack END (SYN seq + payload)
-    /// onto BOTH halves at install. The poll install path installs before
-    /// any hit can `note_tcp_seq`, so without this seed the first
-    /// handshake segment (the SYN-ACK reply, or the completing ACK of a
-    /// SYN-ACK-first pickup) would have no expected ack to validate
-    /// against. A SYN consumes itself + its payload (RFC 9293 TFO-style
-    /// SYN data), so the peer must ack `seq + 1 + payload_len`. For a
-    /// SYN-ACK install that end IS the peer ack end both halves must
-    /// ack. For a bare SYN both copies start at the client end: the
-    /// reverse half's copy is what a reverse SYN-ACK's ack is validated
-    /// against, and it is overwritten by the real SYN-ACK end when that
+    /// #16042 / #19228: seed the trigger packet's SYN ACK interval
+    /// `[seq + 1, seq + 1 + payload_len]` onto BOTH halves at install. The
+    /// poll install path installs before any hit can `note_tcp_seq`, so
+    /// without this seed the first handshake segment (the SYN-ACK reply, or
+    /// the completing ACK of a SYN-ACK-first pickup) would have no expected
+    /// ack interval to validate against. Under RFC 7413 §4.2, a SYN carrying
+    /// payload may be acknowledged at either `seq + 1` (TFO fallback: server
+    /// dropped SYN data) or up through `seq + 1 + payload_len` (TFO accepted);
+    /// a bare SYN (`payload_len == 0`) collapses the interval to exact
+    /// `seq + 1`. For a SYN-ACK install that interval is what the peer must
+    /// ack. For a client SYN both copies start at the client's interval: the
+    /// forward copy is what a reverse SYN-ACK's ack is validated against, and
+    /// the reverse copy is overwritten by the real SYN-ACK range when that
     /// segment is noted. No-op for non-SYN packets.
     /// NAT: the companion is resolved through `reverse_session_key`, so
     /// translated (SNAT/DNAT/NAT64) pairs seed the alias companion too.
@@ -276,32 +285,33 @@ impl SessionTable {
         if !crate::tcp_flags::has_syn(tcp_flags) {
             return;
         }
-        let end = seq.wrapping_add(1).wrapping_add(payload_len);
+        let range = HandshakeAckRange::from_syn(seq, payload_len);
         let Some(record) = self.revalidation_record(key) else { return };
         let nat = record.entry.decision.nat;
         let canonical = record.key.clone();
         if let Some(entry) = self.entry_by_key_mut(&canonical) {
-            entry.set_tcp_peer_ack_end(Some(end));
+            entry.set_tcp_peer_ack_range(Some(range));
         }
         let companion_key = reverse_session_key(&canonical, nat);
         if companion_key != canonical
             && let Some(entry) = self.entry_by_key_mut(&companion_key)
         {
-            entry.set_tcp_peer_ack_end(Some(end));
+            entry.set_tcp_peer_ack_range(Some(range));
         }
     }
-    /// #16042 fold: the ack a handshake segment arriving on `key` must
-    /// carry: the companion direction's SYN ack end (ISN + 1 + payload).
+    /// #16042 / #19228: the inclusive ACK interval a handshake segment
+    /// arriving on `key` must fall within: the companion direction's SYN ACK
+    /// range `[ISN + 1, ISN + 1 + payload]`.
     /// Callers resolve this ONLY for handshake-INCOMPLETE pairs
     /// (`!established || handshake_pending`: OPENING needs it for the
     /// SYN-ACK promotion, pending needs it for completion) — established
     /// flows return `None` here WITHOUT the companion probe, so the
     /// steady-state hot path pays no companion resolution. `None` also
     /// when the matched entry or its companion is unknown, or the
-    /// companion end was never observed/seeded — mid-stream pickups
+    /// companion range was never observed/seeded — mid-stream pickups
     /// and HA imports — in which case the gate fails open (flags-only)
     /// and the pair stays bounded by the opening window.
-    pub(crate) fn handshake_expected_ack(&self, key: &SessionKey) -> Option<u32> {
+    pub(crate) fn handshake_expected_ack_range(&self, key: &SessionKey) -> Option<HandshakeAckRange> {
         #[cfg(test)]
         self.probe_cost_probes
             .expected_ack
@@ -317,15 +327,27 @@ impl SessionTable {
         // Non-counting resolver: a companion probe must never perturb
         // the #7919 lookup-miss counters on an ordinary hit.
         self.revalidation_record(&companion_key)
-            .and_then(|companion| companion.entry.tcp_peer_ack_end())
+            .and_then(|companion| companion.entry.tcp_peer_ack_range())
     }
-    /// #16042: a SYN-ACK or completing-ACK segment promotes/completes
-    /// only when its parsed ack equals the known expectation. Unknown
-    /// expectation or unparsed ack fails open (see above).
+    /// #16042: upper edge (`ISN + 1 + payload`) of `handshake_expected_ack_range`.
+    /// For a bare SYN (`payload == 0`), this is the exact expected ACK (`ISN + 1`).
+    #[cfg(test)]
+    pub(crate) fn handshake_expected_ack(&self, key: &SessionKey) -> Option<u32> {
+        self.handshake_expected_ack_range(key)
+            .map(HandshakeAckRange::end)
+    }
+    /// #16042 / #19228: a SYN-ACK or completing-ACK segment promotes/completes
+    /// only when its parsed ack falls inside the known SYN ACK interval
+    /// `[ISN + 1, ISN + 1 + payload]`. For a bare SYN (`span == 0`) this
+    /// reduces to exact equality `ack == ISN + 1`. Unknown expectation or
+    /// unparsed ack fails open (see above).
     #[inline]
-    pub(crate) fn handshake_ack_valid(expected: Option<u32>, ack: Option<u32>) -> bool {
+    pub(crate) fn handshake_ack_valid(
+        expected: Option<HandshakeAckRange>,
+        ack: Option<u32>,
+    ) -> bool {
         match (expected, ack) {
-            (Some(expected), Some(ack)) => ack == expected,
+            (Some(expected), Some(ack)) => expected.contains(ack),
             _ => true,
         }
     }
@@ -381,14 +403,14 @@ impl SessionTable {
                 if !entry.tcp_seq_seen || !tcp_seq_after(companion.tcp_ack_high, entry.tcp_rcv_nxt)
                 {
                     (true, companion.tcp_ack_high)
-                } else if entry.tcp_peer_rcv_nxt_seen
+                } else if entry.tcp_peer_rcv_nxt_seen()
                     && !tcp_seq_after(entry.tcp_peer_rcv_nxt, entry.tcp_rcv_nxt)
                 {
                     (true, entry.tcp_peer_rcv_nxt)
                 } else {
                     (false, 0)
                 }
-            } else if entry.tcp_peer_rcv_nxt_seen
+            } else if entry.tcp_peer_rcv_nxt_seen()
                 && (!entry.tcp_seq_seen
                     || !tcp_seq_after(entry.tcp_peer_rcv_nxt, entry.tcp_rcv_nxt))
             {
@@ -949,11 +971,12 @@ impl SessionTable {
             .get(handle as usize)
             .map(|r| r.entry.metadata.ingress_zone)
             .and_then(|zone| self.opening_override_for(zone));
-        // #16042 fold: expected ack resolved ONLY for pending pairs —
-        // `handshake_expected_ack` returns None without the companion
-        // probe when the matched entry is not `handshake_pending`, so
-        // established hot-path hits pay no companion resolution.
-        let expected_ack = self.handshake_expected_ack(key);
+        // #16042 / #19228: expected ack range resolved ONLY for
+        // handshake-incomplete pairs — `handshake_expected_ack_range` returns
+        // None without the companion probe when the matched entry is
+        // established and not pending, so established hot-path hits pay no
+        // companion resolution.
+        let expected_ack = self.handshake_expected_ack_range(key);
         // Scope the &mut self.entries borrow so it ends BEFORE we
         // touch self.wheel via push_to_wheel. Without this scoping
         // the &mut record would conflict with the second &mut self
@@ -1006,11 +1029,12 @@ impl SessionTable {
             // A bare reverse ACK cannot bypass the normal opening reap.
             // #10889: a non-TCP entry with an application override promotes
             // only on the first packet observed on its reverse half.
-            // #16042: a TCP SYN-ACK / completing-ACK segment whose parsed
-            // ack does not equal the companion SYN ack end must not promote or
-            // complete. Unknown expectation/ack fails open (bounded by the
-            // opening window). Computed before the borrow from the
-            // canonical record so NAT alias hits validate the same pair.
+            // #16042 / #19228: a TCP SYN-ACK / completing-ACK segment whose
+            // parsed ack falls outside the companion SYN ack interval
+            // `[ISN + 1, ISN + 1 + payload]` must not promote or complete.
+            // Unknown expectation/ack fails open (bounded by the opening
+            // window). Computed before the borrow from the canonical record so
+            // NAT alias hits validate the same pair.
             let ack_valid = Self::handshake_ack_valid(expected_ack, query.ack);
             let promote_from_reverse = !defer_all
                 && !entry.closing
