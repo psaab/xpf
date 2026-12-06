@@ -4261,6 +4261,22 @@ impl SessionTable {
         self.entry_by_key(key)
             .and_then(|entry| entry.source_nat_static)
     }
+    /// #19226: when deferred synced promotion runs after this packet's
+    /// `revalidate_existing_session` already proved the row's SNAT translation
+    /// valid at the current `forwarding_revalidation_gen`, snapshot `(nat,
+    /// source_nat_static)` with zero allocations so `commit_deferred_owner_hit`
+    /// can restore the live stamp if `refresh_in_place` kept the same NAT.
+    pub(crate) fn source_nat_revalidated_live_snapshot(
+        &self,
+        key: &SessionKey,
+    ) -> Option<(crate::nat::NatDecision, Option<bool>)> {
+        if !self.forwarding_revalidation_gen.valid {
+            return None;
+        }
+        let entry = self.entry_by_key(key)?;
+        (entry.source_nat_revalidated == Some(self.forwarding_revalidation_gen))
+            .then_some((entry.decision.nat, entry.source_nat_static))
+    }
     /// #17058: the one construction of a `SyncedSessionEntry` from a live
     /// table row. Every wire field is read from the SAME entry in one
     /// lookup, so a field added to `SyncedSessionEntry` cannot be
@@ -4331,6 +4347,25 @@ impl SessionTable {
             PolicyRevalidationKind::Unvalidated
         ) && record.entry.policy_revalidated_gen == self.policy_revalidation_gen
             && record.entry.policy_scheduler_expired == self.policy_scheduler_expired)
+    }
+
+    /// #19226: true iff `key` currently holds a fresh
+    /// `PolicyRevalidationKind::LiveEgress` stamp at the live
+    /// `(policy_revalidation_gen, policy_scheduler_expired)` pair.
+    /// Zero-allocation snapshot used by `commit_deferred_owner_hit` so
+    /// deferred `apply_deferred_synced_promotion` (`refresh_in_place`) does
+    /// not clobber a `LiveEgress` verdict earned on this packet back into
+    /// `#10507 A1`'s fresh `Unvalidated` fail-closed fence (while leaving any
+    /// `RecordedEgress -> Unvalidated` reset untouched).
+    pub(crate) fn is_policy_revalidated_live_fresh(&self, key: &SessionKey) -> bool {
+        let Some(entry) = self.entry_by_key(key) else {
+            return false;
+        };
+        matches!(
+            entry.policy_revalidation_kind,
+            PolicyRevalidationKind::LiveEgress
+        ) && entry.policy_revalidated_gen == self.policy_revalidation_gen
+            && entry.policy_scheduler_expired == self.policy_scheduler_expired
     }
 
     /// #12074: make a LiveEgress zone-policy verdict stale after a FIB-only

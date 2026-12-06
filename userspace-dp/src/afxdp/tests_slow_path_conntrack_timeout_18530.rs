@@ -16,6 +16,25 @@ use crate::test_zone_ids::{TEST_LAN_ZONE_ID, TEST_WAN_ZONE_ID};
 
 const TEST_WAN_MAC_18530: [u8; 6] = [0x02, 0xbf, 0x72, 0x00, 0x80, 0x08];
 
+fn nat_snapshot_18530() -> ConfigSnapshot {
+    // Include the LAN client neighbor so reverse SYN-ACK and payload packets
+    // resolve ForwardCandidate instead of colliding in `pending_neigh`
+    // (`DuplicateDrop` must not mutate session state under #19226).
+    let mut snap = nat_snapshot();
+    snap.neighbors.push(crate::NeighborSnapshot {
+        interface: "ge-0-0-1".to_string(),
+        ifindex: 24,
+        family: "inet".to_string(),
+        ip: "10.0.61.102".to_string(),
+        mac: "ba:86:e9:f6:4b:d5".to_string(),
+        state: "reachable".to_string(),
+        router: false,
+        link_local: false,
+        ..Default::default()
+    });
+    snap
+}
+
 fn build_tcp_payload_frame_v4_18530(
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -249,7 +268,7 @@ fn slow_path_tcp_three_way_handshake_refreshes_conntrack_timeout_18530() {
     let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
     crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
 
-    let mut forwarding = build_forwarding_state(&nat_snapshot());
+    let mut forwarding = build_forwarding_state(&nat_snapshot_18530());
     forwarding.publish_epoch = 1;
     let ha_state = txn_ha_state();
 
@@ -819,7 +838,7 @@ fn reverse_only_snat_companion_progress_completes_once_without_clobber_18530() {
     let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
     crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
 
-    let mut forwarding = build_forwarding_state(&nat_snapshot());
+    let mut forwarding = build_forwarding_state(&nat_snapshot_18530());
     forwarding.publish_epoch = 1;
     let ha_state = txn_ha_state();
 
@@ -1140,7 +1159,7 @@ fn split_rss_synack_materializes_before_upsert_drain_completes_handshake_18530()
     let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
     crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
 
-    let mut forwarding = build_forwarding_state(&nat_snapshot());
+    let mut forwarding = build_forwarding_state(&nat_snapshot_18530());
     forwarding.publish_epoch = 1;
     let base_ns = monotonic_nanos();
     let base_secs = base_ns / 1_000_000_000;
@@ -1521,7 +1540,7 @@ fn materialized_handshake_pending_forward_completes_on_ack_and_restamps_conntrac
     let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
     crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
 
-    let mut forwarding = build_forwarding_state(&nat_snapshot());
+    let mut forwarding = build_forwarding_state(&nat_snapshot_18530());
     forwarding.publish_epoch = 1;
     let ha_state = txn_ha_state();
 

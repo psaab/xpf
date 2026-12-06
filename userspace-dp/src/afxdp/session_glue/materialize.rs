@@ -621,16 +621,17 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         note_stale_replay_fence_drop();
         return (MaterializeOutcome::StaleReplayFenced, divergence);
     }
-    // What the install may take from this packet: everything when the row
-    // equals the capture, nothing when it differs (Codex P2-1: an RST or FIN
-    // that is dropped must not have closed or reset the row first). #19175:
-    // never the packet's FIN or RST. The row keeps its carried flags and close
-    // class, and the caller replays the close through the Owner replay, where
-    // the companion, the HA Update, the close relay and the closing-counter
-    // baseline see it.
+    // What the install may take from this packet: for non-TCP when the row
+    // equals the capture, keep the packet's flags; for TCP (#19175/#19226),
+    // NEVER stamp this packet's TCP flags (SYN, SYN-ACK, ACK, FIN, RST) into
+    // the pre-gate local cache copy. The row keeps its carried shared close
+    // and handshake state, and the post-gate Owner replay (`authority_deferred`)
+    // applies this packet's TCP flags only once every terminal drop gate
+    // (input filter, policy/SNAT, host-inbound, lo0, junos-host, TTL=1,
+    // output filter / CoS policer) admits the packet.
     let (packet_tcp_flags, allow_replace_local) = match divergence {
         MaterializeDivergence::None => (
-            (!close_owed_to_owner_replay(key.protocol, tcp_flags)).then_some(tcp_flags),
+            (key.protocol != PROTO_TCP).then_some(tcp_flags),
             fabric_adopted,
         ),
         MaterializeDivergence::Drop => (None, false),

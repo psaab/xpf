@@ -1318,17 +1318,21 @@ pub(in crate::afxdp) fn maybe_promote_synced_session(
     )
     .0
 }
-/// Evaluate the session-hit verdict before applying any deferred synced
-/// materialization, purge, or promotion. Foreign and unresolved packets leave
-/// the decision, metadata, shared maps, and local session state untouched.
-pub(in crate::afxdp) fn maybe_promote_synced_session_with_conntrack(
+/// #19226: apply only the pre-gate Owner effects (translated peer-synced purge
+/// and clean shared-hit materialization). Deferred synced promotion
+/// (`resolved.deferred_synced_promotion`) is deliberately left untouched so the
+/// poll path executes it strictly AFTER every terminal drop gate (input filter,
+/// PBR, policy/SNAT revocation, host-inbound, lo0, junos-host, TTL=1, and
+/// egress output filter / CoS policer).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19226: splits pre-gate purge/materialize from post-gate promotion"
+)]
+pub(in crate::afxdp) fn apply_deferred_synced_pre_gate_effects(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
     shared: SharedSessionRefs<'_>,
     forwarding: &ForwardingState,
-    // #18552 (B1): the HA view this packet's resolve and verdict used; it
-    // decides whether a reverse hit's forward partner is locally owned.
-    ha_state: &BTreeMap<i32, HAGroupRuntime>,
     tcp_flags: u8,
     worker_id: u32,
     verdict: SessionHitVerdict,
@@ -1358,16 +1362,28 @@ pub(in crate::afxdp) fn maybe_promote_synced_session_with_conntrack(
         verdict,
         resolved,
     );
+}
 
-    let Some(promotion) = resolved.deferred_synced_promotion.take() else {
-        return;
-    };
+/// #19226: execute a previously deferred synced-session promotion strictly
+/// after the packet cleared every terminal drop gate. Returns the promoted
+/// metadata and whether the promotion outcome suppresses flow-cache seeding
+/// (`#18552`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19226: post-gate synced promotion commit"
+)]
+pub(in crate::afxdp) fn apply_deferred_synced_promotion(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    shared: SharedSessionRefs<'_>,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    worker_id: u32,
+    promotion: crate::afxdp::shared_ops::DeferredSyncedPromotion,
+) -> (SessionMetadata, bool) {
     // The deferred promotion carries its own install tick; graft it
     // so the promote leg stamps the install time, not the purge's.
-    let shared = shared.with_conntrack_tick(
-        shared.conntrack,
-        Tick::from_ns(promotion.now_ns),
-    );
+    let shared = shared.with_conntrack_tick(shared.conntrack, Tick::from_ns(promotion.now_ns));
     let (metadata, outcome) = promote_synced_session_with_conntrack(
         sessions,
         session_map,
@@ -1384,10 +1400,64 @@ pub(in crate::afxdp) fn maybe_promote_synced_session_with_conntrack(
         promotion.ack,
         worker_id,
     );
+    (metadata, outcome.suppresses_flow_cache_seed())
+}
+
+/// Evaluate the session-hit verdict before applying any deferred synced
+/// materialization, purge, or promotion. Foreign and unresolved packets leave
+/// the decision, metadata, shared maps, and local session state untouched.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "#19226: production poll path splits pre-gate effects and post-gate promotion; direct glue tests still exercise this combined entry point"
+    )
+)]
+pub(in crate::afxdp) fn maybe_promote_synced_session_with_conntrack(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    shared: SharedSessionRefs<'_>,
+    forwarding: &ForwardingState,
+    // #18552 (B1): the HA view this packet's resolve and verdict used; it
+    // decides whether a reverse hit's forward partner is locally owned.
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    tcp_flags: u8,
+    worker_id: u32,
+    verdict: SessionHitVerdict,
+    resolved: &mut ResolvedFlowSessionDecision,
+    evicted_keys: &mut Vec<SessionKey>,
+) {
+    if verdict != SessionHitVerdict::Owner {
+        return;
+    }
+    apply_deferred_synced_pre_gate_effects(
+        sessions,
+        session_map,
+        shared,
+        forwarding,
+        tcp_flags,
+        worker_id,
+        verdict,
+        resolved,
+        evicted_keys,
+    );
+
+    let Some(promotion) = resolved.deferred_synced_promotion.take() else {
+        return;
+    };
+    let (metadata, suppresses_seed) = apply_deferred_synced_promotion(
+        sessions,
+        session_map,
+        shared,
+        forwarding,
+        ha_state,
+        worker_id,
+        promotion,
+    );
     resolved.metadata = metadata;
     // #18552 (review F1): the poll site keeps this packet out of the flow
     // cache, so a deferred promotion is retried by the next resolved hit.
-    resolved.promotion_deferred = outcome.suppresses_flow_cache_seed();
+    resolved.promotion_deferred = suppresses_seed;
 }
 
 

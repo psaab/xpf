@@ -2749,6 +2749,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     .map(|flow| ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow));
                 let mut session_ingress_zone: Option<u32> = None;
                 let mut session_hit_may_revoke = false;
+                // #19226: Owner session-hit mutations (`replay_owner_hit`,
+                // BPF conntrack timeout restamp, and #15947 `note_tcp_seq_scaled`)
+                // are deferred until the packet clears every terminal drop gate
+                // (input filter, PBR, policy/SNAT revocation, owner-ICMP,
+                // host-inbound, lo0, junos-host, TTL expiry, and egress output
+                // filter / CoS policer). Stack-only, zero heap allocation.
+                let mut deferred_owner_replay: Option<DeferredOwnerHitReplay> = None;
+                let mut deferred_owner_tcp_seq_note: Option<(u32, u32, u16, Option<u8>)> = None;
                 // #5606: the matched session's NAT64 reverse info (original v6
                 // src/dst), carried out of the session-hit resolve scope so the
                 // live forward request built below can thread it onto
@@ -3206,7 +3214,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             } => (Some(arrival_zone), on_admitting_interface),
                         };
                         if foreign_arrival_zone.is_none() {
-                            crate::afxdp::session_glue::maybe_promote_synced_session_with_conntrack(
+                            // #19226: apply only pre-gate Owner effects (stale
+                            // translated peer-synced purge and clean shared-hit
+                            // materialization). Synced-session promotion stays
+                            // deferred on `resolved.deferred_synced_promotion`
+                            // and commits strictly after every terminal drop
+                            // gate in `commit_deferred_owner_hit`.
+                            crate::afxdp::session_glue::apply_deferred_synced_pre_gate_effects(
                                 sessions,
                                 binding.bpf_maps.session_map.handle(),
                                 crate::afxdp::session_glue::SharedSessionRefs {
@@ -3223,9 +3237,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     tick: crate::afxdp::session_glue::Tick::from_ns(now_ns),
                                 },
                                 worker_ctx.forwarding,
-                                // #18552 (B1): the same HA view the resolve
-                                // above judged this hit with.
-                                worker_ctx.ha_state,
                                 meta.tcp_flags,
                                 worker_id,
                                 crate::afxdp::session_glue::SessionHitVerdict::Owner,
@@ -3275,68 +3286,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 &mut resolved,
                             );
                         }
-                        // #13938: replay every local-hit mutation only after
-                        // THIS packet's authority verdict names it an Owner.
-                        // Foreign packets retain the read-only snapshot for
-                        // their own policy/filters/host-inbound verdict but
-                        // cannot promote the handshake, refresh idle time,
-                        // mutate close state, propagate to the companion,
-                        // queue HA updates, or refresh the expiry wheel.
-                        // Owner-only: a permitted foreign Forward must not
-                        // keep any session-state mutation primitive.
-                        // #19175: also a FIN/RST whose shared hit this
-                        // packet materialized above, or whose reply this
-                        // packet's reverse synthesis installed: the install
-                        // left the close out and set `authority_deferred`,
-                        // so the close is applied here, after the promotion,
-                        // with the same progress test, companion
-                        // propagation, HA Update and close relay as a local
-                        // hit's. Fold 1: a close the replay applied is then
-                        // published to the shared maps (`replay_owner_hit`).
-                        if foreign_arrival_zone.is_none() && resolved.authority_deferred {
-                            // #16042: the Owner replay validates the parsed ack.
-                            let ack = pending_tcp_seq_note.map(|(_, ack, _, _)| ack);
-                            let replay = crate::afxdp::session_glue::replay_owner_hit(
-                                sessions,
-                                worker_ctx.shared_sessions,
-                                worker_ctx.shared_nat_sessions,
-                                worker_ctx.shared_forward_wire_sessions,
-                                &resolved.key,
-                                now_ns,
-                                meta.tcp_flags,
-                                tcp_payload_len(packet_frame, meta),
-                                ack,
-                            );
-                            if let Some(stage_forward_key) = replay.completed_forward_key {
-                                // #18530: Packet 3 (the completing ACK of a fresh TCP
-                                // 3-way handshake) takes this slow path because SYN and
-                                // SYN-ACK are flow-cache-ineligible. Refresh only the
-                                // forward conntrack row timeout at this one-shot
-                                // Established transition so CLI conntrack reflects the
-                                // established timeout immediately without waiting for
-                                // ct-slice or taking shared-map locks.
-                                let timeout_secs = match sessions.timeout_secs_for(&stage_forward_key)
-                                {
-                                    // #18530 (B2): only fall back to the hitting key's
-                                    // timeout when it actually transitioned to
-                                    // Established; a still-pending key must never
-                                    // clobber the forward conntrack row back to 20s.
-                                    0 if sessions.handshake_state_wire_for(&resolved.key)
-                                        == crate::session::TcpHandshakeState::Established
-                                            .to_wire() =>
-                                    {
-                                        sessions.timeout_secs_for(&resolved.key)
-                                    }
-                                    secs => secs,
-                                };
-                                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
-                                    conntrack_v4_fd,
-                                    conntrack_v6_fd,
-                                    &stage_forward_key,
-                                    timeout_secs,
-                                );
-                            }
-                        }
+                        // #13938 / #19175 / #19226: Owner hit replay (TCP close
+                        // stamp, handshake completion, companion propagation, HA
+                        // session-state Update, shared close publication, BPF
+                        // conntrack timeout restamp) is NOT executed here while
+                        // per-packet drop gates (input filter, PBR, revocation,
+                        // owner-ICMP, host-inbound, lo0, junos-host, TTL expiry,
+                        // and egress output filter / CoS policer) can still
+                        // discard this frame. It is armed at the end of this arm
+                        // and committed in `commit_deferred_owner_hit` only on
+                        // an admitted delivery path.
                         // The zone the filter and host-inbound consumers below
                         // judge by: the entry's for an owner, exactly as before
                         // #9519; the arrival zone for a foreign packet.
@@ -3545,14 +3504,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             let session_id = resolved.session_id;
                             // #8125: resolved from the same entry, so the row's
                             // `Timeout:` column reports the window in force.
-                            // #19175 fold 1: a synthesized reply whose FIN or
-                            // RST the Owner replay applied after the install
-                            // is on its close window now; read it again.
-                            let timeout_secs = if resolved.authority_deferred {
-                                sessions.timeout_secs_for(&resolved.key)
-                            } else {
-                                resolved.timeout_secs
-                            };
+                            // #19175 fold 1 / #19226: publish with the open
+                            // pre-replay timeout here; if the Owner packet
+                            // survives every drop gate and `replay_owner_hit`
+                            // closes the synthesized row, `commit_deferred_owner_hit`
+                            // restamps the conntrack row's timeout to the close
+                            // window. A filter-dropped closing packet therefore
+                            // leaves both the session and its conntrack row open.
+                            let timeout_secs = resolved.timeout_secs;
                             publish_bpf_conntrack_entry_with_source_nat(
                                 conntrack_v4_fd,
                                 conntrack_v6_fd,
@@ -3853,27 +3812,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 continue;
                             }
                         }
-                        // #15947 (H29-02 arm 3, triple-review fold): the
-                        // input-filter block above is terminal — every
-                        // non-Accept outcome continues/recycles inside it.
-                        // Reaching this point therefore means the Owner packet
-                        // survived the ordinary input filter. Only now may
-                        // its TCP sequence/window state be noted; filter-
-                        // dropped Owner segments must not advance rcv_nxt.
-                        if foreign_arrival_zone.is_none()
-                            && let Some((seq, ack, win, scale)) = pending_tcp_seq_note
-                        {
-                            sessions.note_tcp_seq_scaled(
-                                &flow.forward_key,
-                                seq,
-                                ack,
-                                win,
-                                scale,
-                                tcp_payload_len(packet_frame, meta),
-                                meta.tcp_flags,
-                                worker_ctx.forwarding.tcp_maximum_window,
-                            );
-                        }
+                        // #15947 (H29-02 arm 3) / #19226: TCP sequence/window
+                        // state is deferred alongside `replay_owner_hit` until
+                        // after every terminal drop gate (input filter, policy/
+                        // SNAT revocation, owner-ICMP, host-inbound, lo0,
+                        // junos-host, TTL expiry, and egress output filter /
+                        // CoS policer), and runs immediately after the Owner
+                        // replay in `commit_deferred_owner_hit` so #18520
+                        // SYN-ACK promotion relays still see the promoted pair.
                         // #11324: persist reverse route state only after the
                         // ordinary input-filter gate accepts. A config change
                         // from reverse PBR to discard must still see its stale
@@ -4320,38 +4266,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 resolved.key.dst_port,
                                 resolved.decision,
                             );
-                            // #15947 (H29-01, LocalDelivery arm): an admitted
-                            // host-bound RST tears its session down under
-                            // rst-invalidate-session, exactly as a transit
-                            // RST does — but ONLY for a packet that may act
-                            // for the session. This collection sits BEFORE
-                            // the host-inbound/lo0/junos-host gates below,
-                            // so without the `may_revoke` guard a FOREIGN
-                            // arrival's RST (arriving on a zone that did
-                            // not admit the flow, #9519) would delete
-                            // another actor's session before any admission
-                            // check runs — the same authority the deny
-                            // branches below require before they revoke.
-                            // The teardown drains after the batch; the
-                            // host-bound RST itself is delivered by the
-                            // reinject chokepoint below (it never enters
-                            // pending_forwards, so there is no trigger to
-                            // exempt). A host-bound RST with no session has
-                            // nothing to invalidate.
-                            if may_revoke
-                                && should_teardown_tcp_rst_with(
-                                    meta,
-                                    worker_ctx.forwarding.tcp_rst_invalidate_session,
-                                )
-                                && resolved.decision.resolution.disposition
-                                    == ForwardingDisposition::LocalDelivery
-                            {
-                                binding.scratch.scratch_rst_teardowns.push((
-                                    flow.forward_key.clone(),
-                                    resolved.decision.nat,
-                                    None,
-                                ));
-                            }
                             let gated = if solicited_exempt {
                                 // The owner-only TUN-origin reverse exemption
                                 // is an explicit host-inbound proof: the forward
@@ -4646,19 +4560,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // after decrement. #14642 suppresses errors for
                         // tunnel-decapped inners; distinguish that result
                         // from a non-expiring packet so it is dropped rather
-                        // than falling through to the forward path.
-                        let is_lladdrless_hit_19213 = resolved.decision.resolution.disposition
-                            == ForwardingDisposition::MissingNeighbor
-                            && resolved.decision.resolution.tunnel_endpoint_id == 0
-                            && worker_ctx
-                                .forwarding
-                                .lladdrless_egress
-                                .contains(&resolved.decision.resolution.egress_ifindex);
+                        // than falling through to the forward path. #19226:
+                        // cover all MissingNeighbor hits (both lladdrless and
+                        // ordinary) so TTL=1 expiring packets never fall into
+                        // MissingNeighbor admission or mutate session state.
                         if matches!(
                             resolved.decision.resolution.disposition,
                             ForwardingDisposition::ForwardCandidate
-                        ) || is_lladdrless_hit_19213
-                        {
+                                | ForwardingDisposition::MissingNeighbor
+                        ) {
                             // #14642/#14643: the builder returns None both
                             // when the packet does not expire and when its
                             // Time Exceeded is suppressed. Keep the expiry
@@ -4760,6 +4670,25 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             ) {
                                 telemetry.counters.record_nat64_frag_assoc_evicted();
                             }
+                        }
+                        if foreign_arrival_zone.is_none() {
+                            let mut deferred_promotion = resolved.deferred_synced_promotion.take();
+                            if let Some(promotion) = deferred_promotion.as_mut() {
+                                // Keep deferred promotion aligned with any
+                                // Owner-only forwarding revalidation or reverse
+                                // PBR steer applied in this arm.
+                                promotion.decision = resolved.decision;
+                                promotion.metadata = resolved.metadata;
+                            }
+                            if resolved.authority_deferred || deferred_promotion.is_some() {
+                                deferred_owner_replay = Some(DeferredOwnerHitReplay {
+                                    key: resolved.key,
+                                    created: resolved.created,
+                                    authority_deferred: resolved.authority_deferred,
+                                    promotion: deferred_promotion,
+                                });
+                            }
+                            deferred_owner_tcp_seq_note = pending_tcp_seq_note;
                         }
                         resolved.decision
                     } else {
@@ -4939,17 +4868,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // reach this site (the session-hit resolve above
                             // would have returned it).
                             if resolved.created && resolved.authority_deferred {
-                                let _ = crate::afxdp::session_glue::replay_owner_hit(
-                                    sessions,
-                                    worker_ctx.shared_sessions,
-                                    worker_ctx.shared_nat_sessions,
-                                    worker_ctx.shared_forward_wire_sessions,
-                                    &resolved.key,
-                                    now_ns,
-                                    meta.tcp_flags,
-                                    tcp_payload_len(packet_frame, meta),
-                                    None,
-                                );
+                                deferred_owner_replay = Some(DeferredOwnerHitReplay {
+                                    key: resolved.key,
+                                    created: false,
+                                    authority_deferred: true,
+                                    promotion: None,
+                                });
                             }
                             resolved.decision
                         } else {
@@ -11112,28 +11036,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     ForwardingDisposition::ForwardCandidate | ForwardingDisposition::FabricRedirect
                 ) {
                     dbg_count!(telemetry.dbg.forward += 1);
-                    // #2501: account this slow-path forwarded packet against
-                    // its session. The flow-cache fast path accounts every
-                    // packet of an established flow; this chokepoint covers
-                    // the packets that reach the full forward-build — the
-                    // first packet(s) of a flow before the cache warms, and
-                    // any non-cacheable flow (NAT64/NPTv6). `account_packet`
-                    // derives the direction from the resolved entry and folds
-                    // it onto the canonical forward entry; a packet whose
-                    // session does not yet exist (the very first SYN, accounted
-                    // on its install pass via the cache or this site once the
-                    // session lands) is a no-op miss.
-                    if let Some(flow) = flow.as_ref() {
-                        // #2749: observe TCP control bits + DSCP alongside the
-                        // volume (see flow_cache_hit.rs).
-                        sessions.account_packet_at(
-                            &flow.forward_key,
-                            meta.pkt_len as u64,
-                            meta.tcp_flags,
-                            meta.dscp,
-                            now_ns,
-                        );
-                    }
                     // NAT decision tracking
                     dbg_count! {
                         if decision.nat.rewrite_src.is_some() && decision.nat.rewrite_dst.is_some()
@@ -11337,21 +11239,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             }
                         }
                     }
-                    if should_teardown_tcp_rst_with(
-                        meta,
-                        worker_ctx.forwarding.tcp_rst_invalidate_session,
-                    ) && let Some(flow) = flow.as_ref()
-                    {
-                        binding.scratch.scratch_rst_teardowns.push((
-                            flow.forward_key.clone(),
-                            decision.nat,
-                            // #15947 (H29-01): the triggering RST's own
-                            // forward is queued below from this same desc;
-                            // record it so the teardown drain exempts it
-                            // from the pending-forward cancel.
-                            Some((flow.forward_key.clone(), desc.addr)),
-                        ));
-                    }
                     telemetry.counters.forward_candidate_packets += 1;
                     // #9956 F-051: the session-uncharged share of the tally
                     // above. flow==None here ⟺ the packet forwarded with no
@@ -11466,6 +11353,61 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         session_nat64_reverse,
                         Some(worker_ctx.dynamic_neighbors),
                     ) {
+                        // #19226: the packet passed every ingress, policy, TTL,
+                        // and egress output-filter / CoS policer gate and is
+                        // now committed to TX. Replay the deferred Owner hit
+                        // (close stamp, handshake completion, HA Update, shared
+                        // close publication, BPF conntrack timeout restamp) and
+                        // TCP sequence note BEFORE session packet accounting so
+                        // #16489 closing baselines and #16223 handshake proofs
+                        // observe the post-replay state.
+                        commit_deferred_owner_hit(
+                            &mut deferred_owner_replay,
+                            &mut deferred_owner_tcp_seq_note,
+                            sessions,
+                            binding.bpf_maps.session_map.handle(),
+                            worker_ctx,
+                            decision,
+                            worker_id,
+                            conntrack_v4_fd,
+                            conntrack_v6_fd,
+                            flow.as_ref(),
+                            packet_frame,
+                            meta,
+                            now_ns,
+                            &mut flow_cache_owner_rg_id,
+                            &mut flow_cache_install_failed,
+                        );
+                        // #2501 / #15947 / #19226: account this slow-path
+                        // forwarded packet only after the output-filter / CoS
+                        // policer verdict admitted it (mirroring flow_cache_hit
+                        // rollback semantics).
+                        if let Some(flow) = flow.as_ref() {
+                            // #2749: observe TCP control bits + DSCP alongside
+                            // the volume (see flow_cache_hit.rs).
+                            sessions.account_packet_at(
+                                &flow.forward_key,
+                                meta.pkt_len as u64,
+                                meta.tcp_flags,
+                                meta.dscp,
+                                now_ns,
+                            );
+                        }
+                        if should_teardown_tcp_rst_with(
+                            meta,
+                            worker_ctx.forwarding.tcp_rst_invalidate_session,
+                        ) && let Some(flow) = flow.as_ref()
+                        {
+                            binding.scratch.scratch_rst_teardowns.push((
+                                flow.forward_key.clone(),
+                                decision.nat,
+                                // #15947 (H29-01): the triggering RST's own
+                                // forward is queued below from this same desc;
+                                // record it so the teardown drain exempts it
+                                // from the pending-forward cancel.
+                                Some((flow.forward_key.clone(), desc.addr)),
+                            ));
+                        }
                         if flow.is_none()
                             && decision.resolution.disposition
                                 == ForwardingDisposition::ForwardCandidate
@@ -11692,6 +11634,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     // Debug: count non-forward dispositions
                     let mut suppress_slow_path_reinject = false;
                     let mut lladdrless_te_forwarded = false;
+                    let mut lladdrless_session_hit_admitted = false;
                     let mut missing_neighbor_slow_path_decision: Option<SessionDecision> = None;
                     match decision.resolution.disposition {
                         ForwardingDisposition::LocalDelivery => {
@@ -12276,32 +12219,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                         }
                                     }
-                                    record_lladdrless_admitted_accounting(
-                                        sessions,
-                                        flow.as_ref(),
-                                        decision,
-                                        meta,
-                                        ingress_zone_override,
-                                        ambiguous_zone,
-                                        admission_to_zone,
-                                        now_ns,
-                                        now_secs,
-                                        worker_ctx,
-                                        telemetry,
-                                    );
-                                    if session_hit_may_revoke
-                                        && should_teardown_tcp_rst_with(
-                                            meta,
-                                            worker_ctx.forwarding.tcp_rst_invalidate_session,
-                                        )
-                                        && let Some(flow) = flow.as_ref()
-                                    {
-                                        binding.scratch.scratch_rst_teardowns.push((
-                                            flow.forward_key.clone(),
-                                            decision.nat,
-                                            None,
-                                        ));
-                                    }
+                                    lladdrless_session_hit_admitted = true;
                                     missing_neighbor_slow_path_decision = Some(decision);
                                     break 'missing_neighbor StageOutcome::Continue(());
                                 }
@@ -12424,7 +12342,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // kernel FIB (a zone-policy bypass). The cold-path
                                 // histogram samples this eval (session-install
                                 // slow path).
-                                if let Some(flow) = flow.as_ref() {
+                                // #19226: established session hits already passed
+                                // `revalidate_existing_session` (policy + SNAT
+                                // revalidation) and TTL=1 checks on the
+                                // session-hit arm; skip cold-path miss policy
+                                // evaluation (which otherwise wrongly drops
+                                // reverse session hits under default-deny).
+                                if session_ingress_zone.is_some() {
+                                } else if let Some(flow) = flow.as_ref() {
                                     let (cp_sample_tag, cp_t_in) = {
                                         let cp = &mut binding.cold_path;
                                         cp.sample_phase = cp.sample_phase.wrapping_add(1);
@@ -13048,7 +12973,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // only the throttle record is kept here, so a
                                 // discarded packet emits no wire probe and a
                                 // permitted seed probes exactly once.
-                                let suppress_neighbor_probe_14661 = true;
+                                let suppress_neighbor_probe_14661 =
+                                    session_ingress_zone.is_none() || nat64_dst_v4.is_some();
                                 // Send ARP/NDP solicitation via RAW socket (not XSK)
                                 // so the reply goes through the kernel's normal RX
                                 // path (cpumap_or_pass), bypassing XSK fill ring issues.
@@ -13318,7 +13244,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // (if any) fires only after every later gate
                                 // admits, using this pre-composition snapshot.
                                 let probe_admitted_14661;
-                                if let Some(flow) = flow.as_ref() {
+                                // #19226: only session MISSES compose fresh
+                                // SNAT and install `MissingNeighborSeed`; an
+                                // established session hit already carries its
+                                // committed `decision` and must NOT overwrite
+                                // its session row with `MissingNeighborSeed`
+                                // and packet `tcp_flags` before
+                                // `PendingNeighAdmission::Buffer`.
+                                if session_ingress_zone.is_none()
+                                    && let Some(flow) = flow.as_ref()
+                                {
                                     // #1913 (Codex r2): policy was already
                                     // evaluated (and any DENY dropped+recycled)
                                     // above, BEFORE the kernel ARP probe. Only a
@@ -14159,6 +14094,30 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             suppress_slow_path_reinject = true;
                                         }
                                         PendingNeighAdmission::Buffer => {
+                                            // #19226: commit deferred Owner hit
+                                            // only after all MissingNeighbor
+                                            // drop gates (TTL=1, policy, DNS QR,
+                                            // neg_neigh_gate, NAT64, SNAT,
+                                            // selector fence, seed admission,
+                                            // tunnel/decap, dup/cap) admitted
+                                            // this frame into pending_neigh.
+                                            commit_deferred_owner_hit(
+                                                &mut deferred_owner_replay,
+                                                &mut deferred_owner_tcp_seq_note,
+                                                sessions,
+                                                binding.bpf_maps.session_map.handle(),
+                                                worker_ctx,
+                                                pending_decision,
+                                                worker_id,
+                                                conntrack_v4_fd,
+                                                conntrack_v6_fd,
+                                                flow.as_ref(),
+                                                packet_frame,
+                                                meta,
+                                                now_ns,
+                                                &mut flow_cache_owner_rg_id,
+                                                &mut flow_cache_install_failed,
+                                            );
                                             // #2357: when this buffered packet is
                                             // later flushed by retry_pending_neigh,
                                             // its stored flow_key drives
@@ -14376,6 +14335,69 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 "slow_path",
                                 worker_ctx.forwarding,
                             );
+                            // #19226: commit LocalDelivery, lladdrless
+                            // MissingNeighbor, and NoRoute deferred Owner hits
+                            // (plus lladdrless accounting and LocalDelivery /
+                            // lladdrless RST teardowns) only when the
+                            // reinjector accepts the frame (or when no live
+                            // reinjector is attached in hermetic unit tests
+                            // for already-admitted LocalDelivery / lladdrless
+                            // hits).
+                            let slow_path_committed = accepted
+                                || (worker_ctx.slow_path.is_none()
+                                    && (decision.resolution.disposition
+                                        == ForwardingDisposition::LocalDelivery
+                                        || lladdrless_session_hit_admitted));
+                            if slow_path_committed {
+                                commit_deferred_owner_hit(
+                                    &mut deferred_owner_replay,
+                                    &mut deferred_owner_tcp_seq_note,
+                                    sessions,
+                                    binding.bpf_maps.session_map.handle(),
+                                    worker_ctx,
+                                    slow_path_decision,
+                                    worker_id,
+                                    conntrack_v4_fd,
+                                    conntrack_v6_fd,
+                                    flow.as_ref(),
+                                    packet_frame,
+                                    meta,
+                                    now_ns,
+                                    &mut flow_cache_owner_rg_id,
+                                    &mut flow_cache_install_failed,
+                                );
+                                if lladdrless_session_hit_admitted {
+                                    record_lladdrless_admitted_accounting(
+                                        sessions,
+                                        flow.as_ref(),
+                                        decision,
+                                        meta,
+                                        ingress_zone_override,
+                                        ambiguous_zone,
+                                        admission_to_zone,
+                                        now_ns,
+                                        now_secs,
+                                        worker_ctx,
+                                        telemetry,
+                                    );
+                                }
+                                if (decision.resolution.disposition
+                                    == ForwardingDisposition::LocalDelivery
+                                    || lladdrless_session_hit_admitted)
+                                    && session_hit_may_revoke
+                                    && should_teardown_tcp_rst_with(
+                                        meta,
+                                        worker_ctx.forwarding.tcp_rst_invalidate_session,
+                                    )
+                                    && let Some(flow) = flow.as_ref()
+                                {
+                                    binding.scratch.scratch_rst_teardowns.push((
+                                        flow.forward_key.clone(),
+                                        decision.nat,
+                                        None,
+                                    ));
+                                }
+                            }
                             if accepted {
                                 if let Some(mut admissions) = overlap_admission_9950.take() {
                                     admissions.commit();
@@ -14741,6 +14763,197 @@ pub(super) fn meter_miss_local_input_policers(
         (MissLocalPolicerVerdict::Drop, policers)
     } else {
         (MissLocalPolicerVerdict::Pass, policers)
+    }
+}
+
+/// #19226: stack-only deferred Owner-hit payload carried out of the
+/// session-hit slow path until the packet clears every terminal drop gate
+/// (input filter, PBR, policy/SNAT revocation, owner-ICMP, host-inbound, lo0,
+/// junos-host, TTL expiry, egress output filter / CoS policer, and slow-path
+/// reinjector admission).
+struct DeferredOwnerHitReplay {
+    key: crate::session::SessionKey,
+    created: bool,
+    authority_deferred: bool,
+    promotion: Option<crate::afxdp::shared_ops::DeferredSyncedPromotion>,
+}
+
+/// #19226: commit the deferred Owner-hit state transitions — synced-session
+/// promotion (`apply_deferred_synced_promotion`), Owner hit replay
+/// (`replay_owner_hit`), BPF conntrack timeout restamp (`#18530` handshake
+/// completion and `#19175` reverse-synthesis close), and `#15947`
+/// `note_tcp_seq_scaled` — once the packet has cleared every terminal drop
+/// gate and is admitted for delivery.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19226: post-gate Owner hit promotion, replay, and TCP sequence note"
+)]
+fn commit_deferred_owner_hit(
+    deferred_replay: &mut Option<DeferredOwnerHitReplay>,
+    deferred_tcp_seq_note: &mut Option<(u32, u32, u16, Option<u8>)>,
+    sessions: &mut SessionTable,
+    session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
+    worker_ctx: &WorkerContext<'_>,
+    final_decision: SessionDecision,
+    worker_id: u32,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    flow: Option<&SessionFlow>,
+    packet_frame: &[u8],
+    meta: UserspaceDpMeta,
+    now_ns: u64,
+    flow_cache_owner_rg_id: &mut i32,
+    flow_cache_install_failed: &mut bool,
+) {
+    let tcp_seq_note = deferred_tcp_seq_note.take();
+    if let Some(pending) = deferred_replay.take() {
+        // #19226 / #18552 / #19175: run synced promotion BEFORE the Owner
+        // replay so a promoted pair's forward half flips `SyncImport ->
+        // SharedPromote` before any closing replay emits HA Updates or
+        // publishes shared close classes.
+        if let Some(mut promotion) = pending.promotion {
+            promotion.decision = final_decision;
+            // #19226 / #18531 / #10507: zone-policy and SNAT revalidation
+            // already ran on this packet before the deferred promotion and may
+            // have stamped fresh `LiveEgress` policy provenance and
+            // `source_nat_revalidated` at the live generation.
+            // `promote_synced_with_origin` (`refresh_in_place`) resets both
+            // expecting revalidation to run after it; restore them when this
+            // packet already earned fresh `LiveEgress` / matching-NAT SNAT
+            // provenance (leaving `#10507 A1`'s `RecordedEgress -> Unvalidated`
+            // reset untouched).
+            let promotion_is_reverse = promotion.metadata.is_reverse;
+            let promotion_key = promotion.key.clone();
+            let snat_canonical_key = if promotion_is_reverse {
+                crate::session::reverse_session_key(&promotion_key, promotion.decision.nat)
+            } else {
+                promotion_key.clone()
+            };
+            let hit_policy_live_fresh =
+                sessions.is_policy_revalidated_live_fresh(&promotion_key);
+            let partner_policy_live_fresh = promotion_is_reverse
+                && sessions.is_policy_revalidated_live_fresh(&snat_canonical_key);
+            let live_snat_stamp =
+                sessions.source_nat_revalidated_live_snapshot(&snat_canonical_key);
+            let (promoted_metadata, suppresses_seed) =
+                crate::afxdp::session_glue::apply_deferred_synced_promotion(
+                    sessions,
+                    session_map,
+                    crate::afxdp::session_glue::SharedSessionRefs {
+                        sessions: worker_ctx.shared_sessions,
+                        nat_sessions: worker_ctx.shared_nat_sessions,
+                        forward_wire_sessions: worker_ctx.shared_forward_wire_sessions,
+                        owner_rg_indexes: &worker_ctx.shared_owner_rg_indexes,
+                        peer_worker_commands: worker_ctx.peer_worker_commands,
+                        worker_commands_by_id: worker_ctx.worker_commands_by_id,
+                        conntrack: crate::afxdp::session_glue::ConntrackFds {
+                            v4: conntrack_v4_fd,
+                            v6: conntrack_v6_fd,
+                        },
+                        tick: crate::afxdp::session_glue::Tick::from_ns(now_ns),
+                    },
+                    worker_ctx.forwarding,
+                    worker_ctx.ha_state,
+                    worker_id,
+                    promotion,
+                );
+            if hit_policy_live_fresh {
+                sessions.mark_policy_revalidated(
+                    &promotion_key,
+                    crate::session::PolicyRevalidationKind::LiveEgress,
+                );
+            }
+            if partner_policy_live_fresh {
+                sessions.mark_policy_revalidated(
+                    &snat_canonical_key,
+                    crate::session::PolicyRevalidationKind::LiveEgress,
+                );
+            }
+            if let Some((old_nat, static_nat)) = live_snat_stamp
+                && sessions
+                    .entry_with_origin(&snat_canonical_key)
+                    .is_some_and(|(decision, _, _)| decision.nat == old_nat)
+            {
+                sessions.mark_source_nat_revalidated(&snat_canonical_key, static_nat);
+            }
+            if promoted_metadata.owner_rg_id > 0 {
+                *flow_cache_owner_rg_id = promoted_metadata.owner_rg_id;
+            }
+            if suppresses_seed {
+                *flow_cache_install_failed = true;
+            }
+        }
+        if pending.authority_deferred {
+            // #16042: the Owner replay validates the parsed ack.
+            let ack = tcp_seq_note.map(|(_, ack, _, _)| ack);
+            let replay = crate::afxdp::session_glue::replay_owner_hit(
+                sessions,
+                worker_ctx.shared_sessions,
+                worker_ctx.shared_nat_sessions,
+                worker_ctx.shared_forward_wire_sessions,
+                &pending.key,
+                now_ns,
+                meta.tcp_flags,
+                tcp_payload_len(packet_frame, meta),
+                ack,
+            );
+            if let Some(stage_forward_key) = replay.completed_forward_key {
+                // #18530: Packet 3 (the completing ACK of a fresh TCP 3-way
+                // handshake) takes this slow path because SYN and SYN-ACK are
+                // flow-cache-ineligible. Refresh only the forward conntrack row
+                // timeout at this one-shot Established transition so CLI conntrack
+                // reflects the established timeout immediately without waiting for
+                // ct-slice or taking shared-map locks.
+                let timeout_secs = match sessions.timeout_secs_for(&stage_forward_key) {
+                    // #18530 (B2): only fall back to the hitting key's timeout when
+                    // it actually transitioned to Established; a still-pending key
+                    // must never clobber the forward conntrack row back to 20s.
+                    0 if sessions.handshake_state_wire_for(&pending.key)
+                        == crate::session::TcpHandshakeState::Established.to_wire() =>
+                    {
+                        sessions.timeout_secs_for(&pending.key)
+                    }
+                    secs => secs,
+                };
+                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
+                    conntrack_v4_fd,
+                    conntrack_v6_fd,
+                    &stage_forward_key,
+                    timeout_secs,
+                );
+            }
+            // #19175 fold 1 / #19226: a reverse-synthesized row was published to
+            // BPF conntrack with its pre-replay open timeout before the terminal
+            // drop gates. Now that the Owner replay applied its close, restamp
+            // that conntrack row's timeout to the active close window.
+            if pending.created && replay.closed_key.is_some() {
+                let timeout_secs = sessions.timeout_secs_for(&pending.key);
+                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
+                    conntrack_v4_fd,
+                    conntrack_v6_fd,
+                    &pending.key,
+                    timeout_secs,
+                );
+            }
+        }
+    }
+    // #15947 (H29-02 arm 3) / #19226: note TCP sequence/window state only
+    // after the Owner packet passed every terminal drop gate AND after the
+    // Owner replay above promoted any SYN-ACK pair (#18520 relay ordering).
+    if let Some((seq, ack, win, scale)) = tcp_seq_note
+        && let Some(flow) = flow
+    {
+        sessions.note_tcp_seq_scaled(
+            &flow.forward_key,
+            seq,
+            ack,
+            win,
+            scale,
+            tcp_payload_len(packet_frame, meta),
+            meta.tcp_flags,
+            worker_ctx.forwarding.tcp_maximum_window,
+        );
     }
 }
 

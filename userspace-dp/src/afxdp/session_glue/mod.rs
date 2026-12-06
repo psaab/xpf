@@ -20,8 +20,11 @@ pub(in crate::afxdp) use commands::{
 };
 pub(in crate::afxdp) use promote::{
     ConntrackFds, SessionHitVerdict, SharedSessionRefs, Tick,
-    maybe_promote_synced_session_with_conntrack, synced_promotion_deferred_permit,
+    apply_deferred_synced_pre_gate_effects, apply_deferred_synced_promotion,
+    synced_promotion_deferred_permit,
 };
+#[cfg(test)]
+pub(in crate::afxdp) use promote::maybe_promote_synced_session_with_conntrack;
 #[cfg(test)]
 pub(in crate::afxdp) use promote::{
     SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD, maybe_promote_synced_session,
