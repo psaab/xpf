@@ -182,7 +182,7 @@ pub(super) fn filter_log_egress_zone_id(forwarding: &ForwardingState, egress_ifi
 /// Result of checking a tunnel's physical underlay filter. Accepted state
 /// carries the gate's PBR outcome and whether it actually metered, so a
 /// construction-failure fallback skips only side effects it already owns.
-pub(super) enum TunnelOuterInputFilterOutcome {
+pub(in crate::afxdp) enum TunnelOuterInputFilterOutcome {
     NotEvaluated,
     Rejected,
     Accepted {
@@ -369,10 +369,44 @@ fn routing_instance_local_delivery_expected(forwarding: &ForwardingState, dst: I
         == crate::afxdp::ForwardingDisposition::LocalDelivery
 }
 
+/// Recover outer wire L3 `(src, dst)` addresses using the verified L3 offset
+/// and IP version nibble check (#19528). Used when a flowless outer packet's
+/// metadata carries unspecified placeholder addresses so underlay prefix terms
+/// and local-delivery checks still see the real wire header.
+#[inline]
+fn wire_outer_addresses(frame: &[u8], meta: UserspaceDpMeta) -> Option<(IpAddr, IpAddr)> {
+    let l3_off =
+        crate::afxdp::frame::verified_l3_or_stamp(frame, meta.l3_offset, meta.addr_family);
+    let l3 = frame.get(l3_off..)?;
+    match meta.addr_family as i32 {
+        libc::AF_INET => {
+            if l3.len() < 20 || (l3[0] >> 4) != 4 {
+                return None;
+            }
+            Some((
+                IpAddr::V4(std::net::Ipv4Addr::new(l3[12], l3[13], l3[14], l3[15])),
+                IpAddr::V4(std::net::Ipv4Addr::new(l3[16], l3[17], l3[18], l3[19])),
+            ))
+        }
+        libc::AF_INET6 => {
+            if l3.len() < 40 || (l3[0] >> 4) != 6 {
+                return None;
+            }
+            let src = <[u8; 16]>::try_from(l3.get(8..24)?).ok()?;
+            let dst = <[u8; 16]>::try_from(l3.get(24..40)?).ok()?;
+            Some((
+                IpAddr::V6(std::net::Ipv6Addr::from(src)),
+                IpAddr::V6(std::net::Ipv6Addr::from(dst)),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Evaluate the physical ingress filter for a tunnel packet that is about to
 /// be claimed by decapsulation. The packet is still in its outer representation
 /// here, so this preserves the underlay interface's input-filter contract.
-pub(super) fn enforce_tunnel_outer_input_filter(
+pub(in crate::afxdp) fn enforce_tunnel_outer_input_filter(
     tx_pipeline: &mut WorkerTxPipeline,
     forwarding: &ForwardingState,
     event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
@@ -396,13 +430,27 @@ pub(super) fn enforce_tunnel_outer_input_filter(
     ) else {
         return TunnelOuterInputFilterOutcome::NotEvaluated;
     };
-    let Some(flow) = crate::afxdp::frame::parse_session_flow_from_bytes(packet_frame, meta)
-        .or_else(|| crate::afxdp::frame::l3_enforcement_flow_from_frame(packet_frame, meta))
+    let mut flowless = false;
+    let Some(mut flow) = crate::afxdp::frame::parse_session_flow_from_bytes(packet_frame, meta)
+        .or_else(|| {
+            flowless = true;
+            crate::afxdp::frame::l3_enforcement_flow_from_frame(packet_frame, meta)
+        })
     else {
-        return TunnelOuterInputFilterOutcome::NotEvaluated;
+        // #19528: an underlay input filter is attached, so an unparseable
+        // outer flow context fails closed rather than bypassing the filter.
+        return TunnelOuterInputFilterOutcome::Rejected;
     };
+    if flowless && (flow.src_ip.is_unspecified() || flow.dst_ip.is_unspecified()) {
+        if let Some((outer_src, outer_dst)) = wire_outer_addresses(packet_frame, meta) {
+            flow.src_ip = outer_src;
+            flow.dst_ip = outer_dst;
+            flow.forward_key.src_ip = outer_src;
+            flow.forward_key.dst_ip = outer_dst;
+        }
+    }
     let mut extra = term_match_extra_from_frame(packet_frame, meta);
-    if flow.forward_key.protocol == crate::afxdp::PROTO_GRE {
+    if flowless || flow.forward_key.protocol == crate::afxdp::PROTO_GRE {
         extra.ports_unknown = true;
     }
     let input_eval = evaluate_non_pbr_input_filter(
@@ -453,24 +501,7 @@ pub(super) fn enforce_tunnel_outer_input_filter(
     // that leg, so its PBR-term policer meters here — before #14120 the
     // unconditional non-routing deferral plus this walk's PBR stop left
     // it uncharged, which the #12289 underlay test pins.
-    // The outer tunnel packet has no L4 flow, so `flow.dst_ip` is the
-    // zero placeholder from the L3-only enforcement context — read the
-    // real outer destination from the frame's L3 header.
-    let outer_dst = packet_frame
-        .get(meta.l3_offset as usize..)
-        .and_then(|l3| {
-            if meta.addr_family as i32 == libc::AF_INET6 {
-                l3.get(24..40).map(|b| {
-                    let mut a = [0u8; 16];
-                    a.copy_from_slice(b);
-                    IpAddr::V6(std::net::Ipv6Addr::from(a))
-                })
-            } else {
-                l3.get(16..20)
-                    .map(|b| IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3])))
-            }
-        })
-        .unwrap_or(flow.dst_ip);
+    let outer_dst = flow.dst_ip;
     let local_delivery = crate::afxdp::forwarding::ingress_interface_local_resolution(
         forwarding,
         meta.ingress_ifindex as i32,

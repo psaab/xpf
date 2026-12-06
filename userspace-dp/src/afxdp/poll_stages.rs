@@ -449,6 +449,15 @@ pub(super) fn stage_native_gre_decap(
             == crate::ip_proto::PROTO_GRE
         && crate::afxdp::gre::outer_frame_targets_gre_endpoint(raw_frame, meta, forwarding)
     {
+        // #19528: evaluate the underlay input filter on every arriving
+        // tunnel-terminated outer fragment BEFORE head admission / reassembly.
+        // The wire fragment still carries IPv4 MF/offset or the IPv6 Fragment
+        // header (stripped on synthetic reassembly), so `is-fragment`,
+        // source-prefix, protocol, count, log, and policer terms fire per wire
+        // fragment without consuming reassembly pool slots on denied floods.
+        if !outer_input_filter_allows(raw_frame, meta) {
+            return GreDecapStage::FilterDropped;
+        }
         let is_head = crate::afxdp::gre_reassembly::frame_is_first_fragment(raw_frame, meta);
         if is_head
             && !crate::afxdp::gre::outer_head_admits_gre_endpoint(raw_frame, meta, forwarding)
@@ -475,17 +484,20 @@ pub(super) fn stage_native_gre_decap(
             admission,
         ) {
             Some((frame, rmeta)) => {
+                // #19528: every constituent wire fragment was already
+                // evaluated (counted, policed, logged, and accepted) on
+                // arrival above; decap the synthetic reassembled datagram
+                // without re-charging the underlay input filter.
                 let mut filtered = false;
+                let mut already_filtered = |_: &[u8], _: UserspaceDpMeta| true;
                 let pkt = crate::afxdp::gre::try_native_gre_decap_from_frame_with_input_filter(
                     &frame,
                     rmeta,
                     forwarding,
-                    outer_input_filter_allows,
+                    &mut already_filtered,
                     &mut filtered,
                 );
-                if filtered {
-                    return GreDecapStage::FilterDropped;
-                }
+                debug_assert!(!filtered);
                 match pkt {
                     Some(p) => GreDecapStage::Decapped(p.meta, p.frame),
                     None => {
@@ -566,6 +578,8 @@ pub(super) fn stage_wg_decap(
     // unauthenticated WG data heads are consumed-and-counted with zero state;
     // tails consult only via the buffered-head check.
     if forwarding.has_wg_tunnels
+        && crate::afxdp::frame::flowless_effective_protocol(raw_frame, meta)
+            == crate::ip_proto::PROTO_UDP
         && crate::afxdp::gre_reassembly::frame_is_fragment_for_protocol(
             raw_frame,
             meta,
@@ -575,6 +589,13 @@ pub(super) fn stage_wg_decap(
         let has_head = reassembler.has_admitted_head(raw_frame, meta, crate::ip_proto::PROTO_UDP);
         match crate::afxdp::wg::decap::classify_wg_fragment(raw_frame, meta, forwarding, has_head) {
             crate::afxdp::wg::decap::WgFragmentDecision::Admit => {
+                // #19528: evaluate the underlay input filter on every admitted
+                // WG outer fragment (head and tail) BEFORE reassembly. Heads
+                // carry their full UDP header (L4-port terms fire here); tails
+                // carry real wire fragment headers (`is-fragment` fires here).
+                if !outer_input_filter_allows(raw_frame, meta) {
+                    return WgDecapStage::FilterDropped;
+                }
                 let admission = if crate::afxdp::gre_reassembly::frame_is_first_fragment(
                     raw_frame, meta,
                 ) {
@@ -590,19 +611,22 @@ pub(super) fn stage_wg_decap(
                     admission,
                 ) {
                     Some((frame, rmeta)) => {
+                        // #19528: every constituent wire fragment was already
+                        // evaluated and accepted on arrival above; decap the
+                        // synthetic reassembled datagram without re-charging
+                        // underlay counters, policers, or logs.
                         let mut filtered = false;
+                        let mut already_filtered = |_: &[u8], _: UserspaceDpMeta| true;
                         let pkt =
                             crate::afxdp::wg::decap::try_wg_decap_from_frame_with_input_filter(
                                 &frame,
                                 rmeta,
                                 forwarding,
                                 wg_scratch,
-                                outer_input_filter_allows,
+                                &mut already_filtered,
                                 &mut filtered,
                             );
-                        if filtered {
-                            return WgDecapStage::FilterDropped;
-                        }
+                        debug_assert!(!filtered);
                         match pkt {
                             Some(p) => WgDecapStage::Decapped(p.meta, p.frame),
                             // Reassembled but not decryptable (e.g. forged
@@ -616,6 +640,13 @@ pub(super) fn stage_wg_decap(
                 };
             }
             crate::afxdp::wg::decap::WgFragmentDecision::RejectHead => {
+                // #19528: rejected WG data heads are consumed here and never
+                // reach the downstream input filter, so enforce the underlay
+                // input filter first for source-prefix/port/policer/count/log
+                // visibility on incomplete head floods.
+                if !outer_input_filter_allows(raw_frame, meta) {
+                    return WgDecapStage::FilterDropped;
+                }
                 // #19529: unauthenticated/unknown-session WG data head to our
                 // listener — consume and count with zero pool state so it
                 // neither exhausts reassembly slots nor leaks to the kernel.
@@ -625,7 +656,9 @@ pub(super) fn stage_wg_decap(
             crate::afxdp::wg::decap::WgFragmentDecision::NotCandidate => {
                 // A UDP fragment that is not a worker-owned WG data candidate
                 // (stray tail, transit, non-listener port, or handshake/cookie)
-                // keeps its ordinary disposition below.
+                // cannot decap on its own; return directly so downstream
+                // flowless adjudication evaluates it once.
+                return WgDecapStage::NotWg(meta);
             }
         }
     }

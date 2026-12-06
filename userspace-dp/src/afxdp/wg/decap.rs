@@ -431,6 +431,16 @@ pub(in crate::afxdp) fn classify_wg_fragment(
     if !forwarding.has_wg_tunnels {
         return WgFragmentDecision::NotCandidate;
     }
+    // #14652/#19528: refuse IPv6 chains sighting an Authentication Header
+    // before Fragment/UDP so AH-wrapped WireGuard fragments never enter WG
+    // reassembly or bypass underlay AH/filter adjudication.
+    if crate::afxdp::frame::ipv6_ah_sighted(
+        frame,
+        meta.addr_family,
+        crate::afxdp::frame::verified_l3_or_stamp(frame, meta.l3_offset, meta.addr_family),
+    ) {
+        return WgFragmentDecision::NotCandidate;
+    }
     if crate::afxdp::gre_reassembly::frame_is_first_fragment(frame, meta) {
         // Head: full listener admission on its UDP header.
         if meta.protocol != crate::ip_proto::PROTO_UDP {
@@ -537,6 +547,17 @@ pub(in crate::afxdp) fn try_wg_decap_from_frame_with_input_filter(
     // #1432 §4.5's cheap gate first: a box with no WireGuard tunnel never
     // probes the engine map, and a non-UDP packet never reads a byte.
     if !forwarding.has_wg_tunnels || meta.protocol != PROTO_UDP {
+        return None;
+    }
+    // #14652/#19528: refuse decap of an IPv6 outer chain sighting an
+    // Authentication Header before UDP, matching native GRE decap so neither
+    // fragmented nor unfragmented IPv6->AH->UDP->WG strips an unverified AH
+    // or bypasses underlay AH/filter handling.
+    if crate::afxdp::frame::ipv6_ah_sighted(
+        frame,
+        meta.addr_family,
+        crate::afxdp::frame::verified_l3_or_stamp(frame, meta.l3_offset, meta.addr_family),
+    ) {
         return None;
     }
     // #6748's bound, for the same reason GRE takes it: the outer IP header's

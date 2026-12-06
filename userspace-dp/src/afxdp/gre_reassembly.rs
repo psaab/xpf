@@ -232,9 +232,11 @@ fn parse_fragment_with_protocol(
         libc::AF_INET6 => {
             // Walk the extension chain to the Fragment header (44). The
             // payload of a non-first fragment starts after that header; the
-            // upper-layer identity is the Fragment header's Next Header.
+            // upper-layer identity is the Fragment header's Next Header unless
+            // an Authentication Header (51) preceded it (#19528).
             let mut next = *frame.get(l3.checked_add(6)?)?;
             let mut off = l3.checked_add(40)?;
+            let mut ah_seen = false;
             for _ in 0..8 {
                 match next {
                     44 => {
@@ -252,14 +254,18 @@ fn parse_fragment_with_protocol(
                         if datagram_end > frame.len() {
                             return None;
                         }
-                        if expected_upper.is_some_and(|want| want != frag[0]) {
+                        // #19528: AH before Fragment keeps AH identity,
+                        // mirroring `fragment_protocol_from_frame` so
+                        // `IPv6 -> AH -> Fragment(next=UDP|GRE)` is never
+                        // admitted into tunnel reassembly.
+                        let upper_protocol = if ah_seen {
+                            crate::ip_proto::PROTO_AH
+                        } else {
+                            frag[0]
+                        };
+                        if expected_upper.is_some_and(|want| want != upper_protocol) {
                             return None;
                         }
-                        // AH before Fragment keeps AH identity, mirroring
-                        // fragment_protocol_from_frame; such datagrams are
-                        // never GRE/WG and the expected check above already
-                        // rejects them for tunnel callers.
-                        let upper_protocol = frag[0];
                         return Some(FragInfo {
                             key: FragKey {
                                 family: meta.addr_family,
@@ -287,6 +293,7 @@ fn parse_fragment_with_protocol(
                             off.checked_add(((hdr[1] as usize).checked_add(1)?).checked_mul(8)?)?;
                     }
                     51 => {
+                        ah_seen = true;
                         let hdr = frame.get(off..off.checked_add(2)?)?;
                         next = hdr[0];
                         off =

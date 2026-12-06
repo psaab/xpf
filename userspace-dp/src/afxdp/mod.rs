@@ -2257,3 +2257,6 @@ mod tests_owner_replay_filter_19226;
 #[cfg(test)]
 #[path = "tests_zone_counter_12865.rs"]
 mod tests_zone_counter_12865;
+#[cfg(test)]
+#[path = "tests_tunnel_outer_frag_filter_19528.rs"]
+mod tests_tunnel_outer_frag_filter_19528;
