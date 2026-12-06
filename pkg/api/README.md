@@ -2857,12 +2857,34 @@ the drop fails loudly instead of going quietly vacuous.
     is always emitted (0 when healthy) and emitted AFTER
     `collectInterfaceCounters` (`emitInterfaceCounterReadErrors`) so a failure
     this scrape is reflected this scrape.
+  - **Not-applicable userspace interfaces (#19503).** In the userspace AF_XDP
+    dataplane, design-unbound non-AF_XDP interfaces (`fxp*`, `em*`, `lo*`,
+    `fab*`, tunnels, unzoned/refused netdevs) and logical children such as
+    VLAN subinterfaces (`childBindingRow`, #16646) have no per-interface
+    userspace counter source. When helper status and the retained config
+    snapshot are available, `Manager.ReadInterfaceCounters` wraps
+    `dataplane.ErrInterfaceCountersNotApplicable` (`%w`) for those interfaces
+    (while keeping unavailable helper status, unready snapshot, and missing
+    expected AF_XDP bindings as non-sentinel errors). Prometheus OMITS their
+    `xpf_interface_*` samples WITHOUT bumping
+    `xpf_interface_counter_read_errors_total` (mirroring
+    `dataplane.ErrCounterNotPopulated` in `collectZoneCounters`), keeping the
+    error counter at `0` on healthy firewalls; CLI `show interfaces extensive`
+    omits the BPF statistics block without printing a bridge-failure warning;
+    structured REST/gRPC APIs still mark `unavailable: true` so their zero
+    fields are not mistaken for authoritative idle bound counters.
   - The kernel-link `net.InterfaceByName` "not present" case (a different
-    axis — interface absent from the kernel, not a counter-bridge failure)
-    keeps each surface's existing handling and is NOT flagged `unavailable`.
+    axis — interface absent from the kernel, including HA peer-only interfaces
+    such as `fab1` on `node0` or logical-only RETH VLAN units, not a
+    counter-bridge failure) keeps each surface's existing handling,
+    is NOT flagged `unavailable`, and does NOT bump
+    `xpf_interface_counter_read_errors_total` (#19503 supersedes #13273's
+    missing-netdev bump).
 
-  Pinned by `interface_counter_error_test.go` (REST + Prometheus) and
-  `pkg/grpcapi/interface_counter_error_test.go` (gRPC). This resolves #3464.
+  Pinned by `interface_counter_error_test.go` (REST + Prometheus),
+  `pkg/grpcapi/interface_counter_error_test.go` (gRPC), and
+  `pkg/dataplane/userspace/interface_counters_not_applicable_19503_test.go`.
+  This resolves #3464 and #19503.
 - Named source-NAT pool stats are sourced from the userspace helper's
   LIVE runtime status, not config text (#2938). `natPoolStatsHandler`
   (`/security/nat/source/pools`) reads `s.runtimeSourceNATPools()` — the

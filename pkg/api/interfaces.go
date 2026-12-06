@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/dhcp"
 )
 
@@ -40,12 +42,21 @@ func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 		if err == nil {
 			is.Ifindex = iface.Index
 			if s.dp != nil && s.dp.IsLoaded() {
-				if ctrs, err := s.dp.ReadInterfaceCounters(iface.Index); err == nil {
+				ctrs, err := s.dp.ReadInterfaceCounters(iface.Index)
+				switch {
+				case err == nil:
 					is.RxPackets = ctrs.RxPackets
 					is.RxBytes = ctrs.RxBytes
 					is.TxPackets = ctrs.TxPackets
 					is.TxBytes = ctrs.TxBytes
-				} else {
+				case errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable):
+					// #19503: design-unbound non-AF_XDP interfaces and logical
+					// VLAN children have no per-interface userspace counter
+					// source (not a bridge failure). Keep the row marked
+					// Unavailable so the zero fields are not mistaken for an
+					// authoritative idle bound interface (#15656/#16646).
+					is.Unavailable = true
+				default:
 					// #3464: counter read failed — keep the row but flag it
 					// Unavailable so the clean-0 counters are not mistaken for a
 					// real idle interface (uniform with /stats/interfaces, gRPC

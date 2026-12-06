@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -52,6 +53,33 @@ func TestShowInterfacesExtensiveReportsCounterReadError10843(t *testing.T) {
 	})
 	if !strings.Contains(out, "warning: BPF interface counter read failed for "+iface+": injected counter read failure") {
 		t.Fatalf("counter read failure missing from output:\n%s", out)
+	}
+}
+
+func TestShowInterfacesExtensiveOmitsWarningOnNotApplicable19503(t *testing.T) {
+	notApplicableDP := &extensiveCounterTestDP{
+		Manager: dataplane.New(),
+		readErr: fmt.Errorf("%w: no AF_XDP binding covers fxp0", dataplane.ErrInterfaceCountersNotApplicable),
+	}
+	out := captureStdout(t, func() {
+		printExtensiveBPFCounters(notApplicableDP, 2, "fxp0")
+	})
+	if strings.Contains(out, "warning: BPF interface counter read failed") {
+		t.Fatalf("not-applicable interface must not emit counter-read-failed warning:\n%s", out)
+	}
+	if strings.Contains(out, "BPF statistics:") {
+		t.Fatalf("not-applicable interface must not fabricate BPF statistics:\n%s", out)
+	}
+
+	errDP := &extensiveCounterTestDP{
+		Manager: dataplane.New(),
+		readErr: errors.New("helper status unavailable"),
+	}
+	errOut := captureStdout(t, func() {
+		printExtensiveBPFCounters(errDP, 7, "ge-0/0/0")
+	})
+	if !strings.Contains(errOut, "warning: BPF interface counter read failed for ge-0/0/0: helper status unavailable") {
+		t.Fatalf("real counter read error must still emit warning:\n%s", errOut)
 	}
 }
 

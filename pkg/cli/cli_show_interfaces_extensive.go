@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/vishvananda/netlink"
 )
 
@@ -183,16 +185,7 @@ func (c *CLI) showInterfacesExtensiveFiltered(filterName string) error {
 		}
 
 		// BPF traffic counters (XDP/TC level)
-		if c.dp != nil && c.dp.IsLoaded() {
-			ctrs, err := c.dp.ReadInterfaceCounters(attrs.Index)
-			if err != nil {
-				fmt.Printf("  warning: BPF interface counter read failed for %s: %v\n", dispName, err)
-			} else {
-				fmt.Println("  BPF statistics:")
-				fmt.Printf("    Input:  %d packets, %d bytes\n", ctrs.RxPackets, ctrs.RxBytes)
-				fmt.Printf("    Output: %d packets, %d bytes\n", ctrs.TxPackets, ctrs.TxBytes)
-			}
-		}
+		printExtensiveBPFCounters(c.dp, attrs.Index, dispName)
 
 		// Addresses
 		addrs, err := netlink.AddrList(link, netlink.FAMILY_ALL)
@@ -211,6 +204,22 @@ func (c *CLI) showInterfacesExtensiveFiltered(filterName string) error {
 		fmt.Printf("Interface %s not found\n", filterName)
 	}
 	return nil
+}
+
+func printExtensiveBPFCounters(dp cliRuntime, ifindex int, dispName string) {
+	if dp == nil || !dp.IsLoaded() {
+		return
+	}
+	ctrs, err := dp.ReadInterfaceCounters(ifindex)
+	if err != nil {
+		if !errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable) {
+			fmt.Printf("  warning: BPF interface counter read failed for %s: %v\n", dispName, err)
+		}
+		return
+	}
+	fmt.Println("  BPF statistics:")
+	fmt.Printf("    Input:  %d packets, %d bytes\n", ctrs.RxPackets, ctrs.RxBytes)
+	fmt.Printf("    Output: %d packets, %d bytes\n", ctrs.TxPackets, ctrs.TxBytes)
 }
 
 func printExtensiveAddresses(addrs []netlink.Addr, err error, mtu int) {

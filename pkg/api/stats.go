@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"sort"
@@ -175,20 +176,23 @@ func (s *Server) ifaceStatsHandler(w http.ResponseWriter, _ *http.Request) {
 			Zone:           binding.Zone,
 			ZoneQuarantine: restInterfaceZoneQuarantine(binding),
 		}
-		// #3464: a per-interface counter read failure used to `continue`,
-		// dropping the whole interface row — so a degraded counter bridge made
-		// the interface VANISH (indistinguishable from "not configured"). Keep
-		// the row with an explicit Unavailable marker (counters left 0 but not
-		// authoritative) so a read failure is distinguishable from a real idle
-		// 0. Uniform with REST /interfaces, gRPC GetInterfaces, and the
-		// Prometheus xpf_interface_counter_read_errors_total contract.
-		if ctrs, err := s.dp.ReadInterfaceCounters(iface.Index); err != nil {
-			is.Unavailable = true
-		} else {
+		// #3464 / #19503: keep the row with an explicit Unavailable marker when
+		// per-interface dataplane counters are either not applicable (unbound
+		// non-AF_XDP interface or logical VLAN child) or failed to read, so the
+		// zero fields are never mistaken for an authoritative idle interface.
+		ctrs, err := s.dp.ReadInterfaceCounters(iface.Index)
+		switch {
+		case err == nil:
 			is.RxPackets = ctrs.RxPackets
 			is.RxBytes = ctrs.RxBytes
 			is.TxPackets = ctrs.TxPackets
 			is.TxBytes = ctrs.TxBytes
+		case errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable):
+			// Not a counter-bridge failure; counters are simply not tracked
+			// per-interface in userspace (e.g., fxp*/lo*/tunnels, VLAN units).
+			is.Unavailable = true
+		default:
+			is.Unavailable = true
 		}
 		result = append(result, is)
 	}

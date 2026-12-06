@@ -41,6 +41,23 @@ import (
 //     SetFloodCounterOffset is exported and tests do populate it.
 var ErrCounterNotPopulated = errors.New("counter not populated in userspace dataplane")
 
+// ErrInterfaceCountersNotApplicable reports that a per-interface dataplane
+// counter read does not apply to this interface in the userspace dataplane
+// (#19503): design-unbound non-AF_XDP interfaces (fxp*, em*, lo*, fab*,
+// tunnels, unzoned or refused netdevs) and logical children such as VLAN
+// subinterfaces whose traffic is accounted only on the parent physical
+// binding (#16646).
+//
+// It is DISTINCT from a genuine counter-read failure (helper status
+// unavailable, snapshot not ready, or an expected AF_XDP binding missing from
+// helper status) and DISTINCT from an authoritative zero on a genuinely idle
+// bound interface. Prometheus omits the affected interface's samples without
+// bumping xpf_interface_counter_read_errors_total (mirroring
+// ErrCounterNotPopulated in collectZoneCounters); structured REST/gRPC APIs
+// still mark the row unavailable so its zero counter fields are not mistaken
+// for an idle bound interface.
+var ErrInterfaceCountersNotApplicable = errors.New("interface counters not applicable in userspace dataplane")
+
 // ReadGlobalCounter reads a per-CPU global counter and returns the sum across all CPUs.
 func (m *Manager) ReadGlobalCounter(index uint32) (uint64, error) {
 	zm, present, st := m.lookupMapLocked("global_counters")

@@ -374,3 +374,19 @@ func (f *BringUpRetryFixtureForTest) FireLastRetryForTest() bool {
 	fn()
 	return true
 }
+
+// SeedInterfaceCountersStateForTest seeds a Manager's cached helper status and
+// retained config snapshot so cross-package tests (e.g., pkg/api Prometheus
+// collector regressions) can exercise the real LegacyDataPlaneAdapter ->
+// Manager.ReadInterfaceCounters path without spawning a helper process.
+func (m *Manager) SeedInterfaceCountersStateForTest(status *ProcessStatus, snapshot *ConfigSnapshot) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastSnapshot = snapshot
+	if status == nil {
+		m.helperStatusView.Store(nil)
+		return
+	}
+	cp := *status
+	m.helperStatusView.Store(&cp)
+}

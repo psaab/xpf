@@ -39,6 +39,12 @@ var readLo0Counters = xnft.ReadLo0Counters
 // prefix).
 var readHostInboundAcceptCounters = xnft.ReadHostInboundAcceptCounters
 
+// interfaceByName resolves a Linux kernel interface name to its net.Interface.
+// Package var so collectInterfaceCounters can be unit-tested across realistic
+// multi-interface / VLAN / peer-only configs without needing kernel netdevs
+// (#19503), mirroring readHostInboundDenyCounters and readLo0Counters.
+var interfaceByName = net.InterfaceByName
+
 // collectHostInboundKernelDenies scrapes the per-zone/family named DROP counters
 // from the kernel nftables host-inbound chain (#3361) and emits them as
 // xpf_host_inbound_kernel_denies_total. This is the PRIMARY host-inbound
@@ -541,10 +547,15 @@ func (c *xpfCollector) collectInterfaceCounters(ch chan<- prometheus.Metric, dp 
 	seenIfindex := make(map[int]string)
 	for _, ifName := range names {
 		// Translate Junos config name to Linux kernel ifname (#1565).
-		iface, err := net.InterfaceByName(cfg.ResolveKernelIfName(ifName))
+		iface, err := interfaceByName(cfg.ResolveKernelIfName(ifName))
 		if err != nil {
-			// #13273: missing netdev is a failed interface-counter read too.
-			c.interfaceCounterReadErrors.Add(1)
+			// #3464 / #19503: an absent kernel netdev (e.g., an HA peer-only
+			// interface such as fab1 on node0, a logical-only RETH VLAN unit,
+			// or an unattached interface) is not a counter-bridge failure.
+			// Omit its per-interface samples without bumping
+			// xpf_interface_counter_read_errors_total (consistent with REST
+			// /interfaces, REST /stats/interfaces, gRPC GetInterfaces, and
+			// pkg/api/README.md; supersedes #13273's missing-netdev bump).
 			continue
 		}
 		if _, dup := seenIfindex[iface.Index]; dup {
@@ -553,6 +564,15 @@ func (c *xpfCollector) collectInterfaceCounters(ch chan<- prometheus.Metric, dp 
 		seenIfindex[iface.Index] = ifName
 		ctrs, err := dp.ReadInterfaceCounters(iface.Index)
 		if err != nil {
+			if errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable) {
+				// #19503: design-unbound non-AF_XDP interfaces (fxp*, em*,
+				// lo*, fab*, tunnels, unzoned/refused netdevs) and logical
+				// VLAN children have no per-interface userspace counter
+				// source. Omit their samples without bumping
+				// xpf_interface_counter_read_errors_total (mirroring
+				// ErrCounterNotPopulated in collectZoneCounters).
+				continue
+			}
 			// #3464: a per-interface counter-read failure SKIPS this
 			// interface's samples (no misleading 0) and bumps
 			// xpf_interface_counter_read_errors_total.

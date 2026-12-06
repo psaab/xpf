@@ -2,6 +2,7 @@ package grpcapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -67,12 +68,21 @@ func (s *Server) GetInterfaces(_ context.Context, _ *pb.GetInterfacesRequest) (*
 		if err == nil {
 			ii.Ifindex = int32(iface.Index)
 			if s.dp != nil && s.dp.IsLoaded() {
-				if ctrs, err := s.dp.ReadInterfaceCounters(iface.Index); err == nil {
+				ctrs, err := s.dp.ReadInterfaceCounters(iface.Index)
+				switch {
+				case err == nil:
 					ii.RxPackets = ctrs.RxPackets
 					ii.RxBytes = ctrs.RxBytes
 					ii.TxPackets = ctrs.TxPackets
 					ii.TxBytes = ctrs.TxBytes
-				} else {
+				case errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable):
+					// #19503: design-unbound non-AF_XDP interfaces and logical
+					// VLAN children have no per-interface userspace counter
+					// source (not a bridge failure). Keep the row marked
+					// Unavailable so the zero fields are not mistaken for an
+					// authoritative idle bound interface (#15656/#16646).
+					ii.Unavailable = true
+				default:
 					// #3464: counter read failed — keep the row but set
 					// Unavailable so the clean-0 counters are not mistaken for a
 					// real idle interface. Uniform with REST /stats/interfaces,

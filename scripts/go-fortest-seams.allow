@@ -109,6 +109,7 @@ pkg/dataplane/userspace.(EventStream).SetLastAppliedSequenceForTesting	cross-pac
 pkg/dataplane/userspace.(Manager).HoldMuForTest	cross-package seam: called by tests in pkg/daemon (#18711)
 pkg/dataplane/userspace.(Manager).ReleaseHeldRGsForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.(Manager).ResolveIngressFoldForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/dataplane/userspace.(Manager).SeedInterfaceCountersStateForTest	cross-package seam: called by tests in pkg/api (#19503)
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).ManagerForTest	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).RegenerateNeighborForTest	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).ScriptLostNextApplyAckForTest	cross-package seam: called by tests in pkg/daemon

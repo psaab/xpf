@@ -13,6 +13,7 @@ package grpcapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"testing"
@@ -67,10 +68,15 @@ security {
 	return store
 }
 
-func TestGetInterfacesFlagsUnavailableOnReadError(t *testing.T) {
+func requireLoopbackGRPC(t *testing.T) {
+	t.Helper()
 	if _, err := net.InterfaceByName("lo"); err != nil {
 		t.Skipf("net.InterfaceByName(\"lo\") unavailable in this environment (%v)", err)
 	}
+}
+
+func TestGetInterfacesFlagsUnavailableOnReadError(t *testing.T) {
+	requireLoopbackGRPC(t)
 	s := &Server{
 		store: newLoopbackZoneStore(t),
 		dp:    &ifaceCounterErrGRPCDP{Manager: dataplane.New()},
@@ -97,5 +103,43 @@ func TestGetInterfacesFlagsUnavailableOnReadError(t *testing.T) {
 	}
 	if !sawResolved {
 		t.Fatalf("no resolved interface row present; fixture/loopback not wired. resp=%+v", resp.Interfaces)
+	}
+}
+
+type ifaceCounterNotApplicableGRPCDP struct {
+	*dataplane.Manager
+}
+
+func (d *ifaceCounterNotApplicableGRPCDP) IsLoaded() bool { return true }
+
+func (d *ifaceCounterNotApplicableGRPCDP) ReadInterfaceCounters(ifindex int) (dataplane.InterfaceCounterValue, error) {
+	return dataplane.InterfaceCounterValue{}, fmt.Errorf("%w: no AF_XDP binding covers ifindex %d",
+		dataplane.ErrInterfaceCountersNotApplicable, ifindex)
+}
+
+func TestGetInterfacesFlagsUnavailableOnNotApplicable19503(t *testing.T) {
+	requireLoopbackGRPC(t)
+	s := &Server{
+		store: newLoopbackZoneStore(t),
+		dp:    &ifaceCounterNotApplicableGRPCDP{Manager: dataplane.New()},
+	}
+	resp, err := s.GetInterfaces(context.Background(), &pb.GetInterfacesRequest{})
+	if err != nil {
+		t.Fatalf("GetInterfaces error = %v", err)
+	}
+	var sawResolved bool
+	for _, ii := range resp.Interfaces {
+		if ii.Ifindex > 0 {
+			sawResolved = true
+			if !ii.Unavailable {
+				t.Errorf("not-applicable interface %q must keep unavailable=true so 0 is not mistaken for idle: %+v", ii.Name, ii)
+			}
+			if ii.RxPackets != 0 || ii.TxPackets != 0 || ii.RxBytes != 0 || ii.TxBytes != 0 {
+				t.Errorf("not-applicable interface %q carried nonzero counters %+v; want all 0", ii.Name, ii)
+			}
+		}
+	}
+	if !sawResolved {
+		t.Fatalf("no resolved interface row present: %+v", resp.Interfaces)
 	}
 }

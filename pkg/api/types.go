@@ -101,13 +101,14 @@ type InterfaceStats struct {
 	RxBytes   uint64 `json:"rx_bytes"`
 	TxPackets uint64 `json:"tx_packets"`
 	TxBytes   uint64 `json:"tx_bytes"`
-	// Unavailable is true when the per-interface dataplane counter read
-	// FAILED (#3464). The counter fields above are then left at 0 but are NOT
-	// authoritative, so a real idle 0 stays distinguishable from a degraded
-	// counter bridge. Omitted (false) when counters read successfully. Both
-	// REST surfaces (/stats/interfaces and /interfaces) set it uniformly, and
-	// it mirrors gRPC InterfaceInfo.unavailable + the Prometheus
-	// xpf_interface_counter_read_errors_total counter.
+	// Unavailable is true when per-interface dataplane counters are not
+	// available for this row — either because the read FAILED (#3464) or
+	// because userspace per-interface counters do not apply to this interface
+	// (design-unbound non-AF_XDP netdev or logical VLAN child; #19503). The
+	// counter fields above are then left at 0 and are NOT authoritative, so a
+	// real idle bound interface stays distinguishable. Omitted (false) when
+	// counters read successfully. Both REST surfaces (/stats/interfaces and
+	// /interfaces) set it uniformly, mirroring gRPC InterfaceInfo.unavailable.
 	Unavailable bool `json:"unavailable,omitempty"`
 	// ZoneQuarantine is a presence-safe structured zone-binding quarantine
 	// verdict (#19565), mirroring ZoneInfo.Quarantine (#10531) and gRPC

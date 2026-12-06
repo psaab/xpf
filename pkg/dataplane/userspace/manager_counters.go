@@ -141,35 +141,114 @@ func (m *Manager) childBindingRow(ifindex int) *InterfaceSnapshot {
 	return nil
 }
 
+// snapshotExpectsBindingForIfindex reports whether snap plans an AF_XDP
+// binding whose BindingStatus.Ifindex equals ifindex, mirroring the Rust
+// planner (replan_queues) and Go's buildUserspaceIngressIfindexes /
+// UserspaceBoundLinuxInterfaces allowlist.
+//
+// Logical children (ParentIfindex > 0 && ParentIfindex != Ifindex) are
+// classified earlier by childBindingRow: their AF_XDP bind target is their
+// physical parent, never their own ifindex.
+func snapshotExpectsBindingForIfindex(snap *ConfigSnapshot, ifindex int) bool {
+	if snap == nil || ifindex <= 0 {
+		return false
+	}
+	refused := buildUserspaceRefusedNetdevs(snap)
+	for i := range snap.Interfaces {
+		iface := snap.Interfaces[i]
+		if iface.Zone == "" || userspaceSkipsIngressInterface(iface) {
+			continue
+		}
+		// Distinct VLAN child: AF_XDP binds the parent physical netdev (#2917).
+		if iface.VLANID != 0 && ((iface.ParentLinuxName != "" && iface.ParentLinuxName != iface.LinuxName) ||
+			(iface.ParentIfindex > 0 && iface.ParentIfindex != iface.Ifindex)) {
+			if refused.refusesNetdev(iface.ParentLinuxName, iface.ParentIfindex) {
+				continue
+			}
+			target := iface.ParentIfindex
+			if target <= 0 && !iface.LogicalOnly {
+				target = iface.Ifindex
+			}
+			if target == ifindex {
+				return true
+			}
+			continue
+		}
+		if refused.refusesNetdev(iface.LinuxName, iface.Ifindex) {
+			continue
+		}
+		if iface.Ifindex == ifindex && !iface.LogicalOnly {
+			return true
+		}
+	}
+	for i := range snap.Fabrics {
+		fab := snap.Fabrics[i]
+		if fab.ParentIfindex <= 0 || fab.ParentLinuxName == "" {
+			continue
+		}
+		if refused.refusesNetdev(fab.ParentLinuxName, fab.ParentIfindex) {
+			continue
+		}
+		if fab.ParentIfindex == ifindex {
+			return true
+		}
+	}
+	return false
+}
+
+// unboundIfindexBindingExpectation reports whether m has a retained config
+// snapshot and, if so, whether that snapshot expects an AF_XDP binding for
+// ifindex.
+func (m *Manager) unboundIfindexBindingExpectation(ifindex int) (hasSnapshot bool, expectedBinding bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastSnapshot == nil {
+		return false, false
+	}
+	return true, snapshotExpectsBindingForIfindex(m.lastSnapshot, ifindex)
+}
+
 // ReadInterfaceCounters returns the helper's per-interface traffic counters,
 // aggregating all queue bindings. Unavailable helper status must not be
 // represented as an authoritative zero.
 //
-// #15656/#16646: a VLAN subinterface's kernel ifindex never appears as a
-// BindingStatus.Ifindex — the helper binds the parent physical netdev and
+// #15656/#16646/#19503: a VLAN subinterface's kernel ifindex never appears as
+// a BindingStatus.Ifindex — the helper binds the parent physical netdev and
 // exports only per-physical-queue counters, with no per-(ifindex,vlan)
-// breakdown. Exact matching therefore returned success+zero for every
-// tagged unit (#15656), and resolving the child to the parent returned the
-// parent's whole trunk aggregate under every sibling unit's label
-// (#16646), so Prometheus (which dedupes by kernel ifindex) emitted the
-// parent traffic N+1 times. Until the helper exports per-VLAN counters,
-// any logical child row (ParentIfindex set and distinct from its own
-// ifindex) — VLAN-tagged or not, disabled or unzoned included (H5-03
-// cohort) — fails closed with an explicit unavailable error rather than
-// the parent total or an authoritative zero. A genuinely idle bound
-// interface (including a unit-0 row collapsed onto its parent netdev,
-// ParentIfindex == Ifindex) still matches directly and returns its real
-// zero.
+// breakdown. Exact matching therefore returned success+zero for every tagged
+// unit (#15656), and resolving the child to the parent returned the parent's
+// whole trunk aggregate under every sibling unit's label (#16646), so
+// Prometheus (which dedupes by kernel ifindex) emitted the parent traffic N+1
+// times. Until the helper exports per-VLAN counters, any logical child row
+// (ParentIfindex set and distinct from its own ifindex) — VLAN-tagged or not,
+// disabled or unzoned included (H5-03 cohort) — returns an error wrapping
+// dataplane.ErrInterfaceCountersNotApplicable rather than the parent total or
+// an authoritative zero.
+//
+// Likewise, when helper status and the retained config snapshot are available,
+// any positive ifindex that the snapshot does not plan an AF_XDP binding for
+// (e.g., fxp*, em*, lo*, fab*, tunnels, unzoned/refused netdevs) returns an
+// error wrapping dataplane.ErrInterfaceCountersNotApplicable so Prometheus
+// omits its samples without bumping xpf_interface_counter_read_errors_total.
+// Genuine failures — unavailable or stale helper status, snapshot not ready,
+// or an expected AF_XDP binding missing from helper status — return
+// non-sentinel errors so alerting fires. A genuinely idle bound interface
+// (including a unit-0 row collapsed onto its parent netdev,
+// ParentIfindex == Ifindex) still matches directly and returns its real zero.
 func (m *Manager) ReadInterfaceCounters(ifindex int) (dataplane.InterfaceCounterValue, error) {
 	status, ok := m.CachedStatus()
 	if !ok {
 		return dataplane.InterfaceCounterValue{}, errors.New("userspace interface counters unavailable: helper status not available")
 	}
+	if status.HelperStatusStale {
+		return dataplane.InterfaceCounterValue{}, errors.New("userspace interface counters unavailable: helper status stale")
+	}
 	// A logical child has no per-child counter source: fail closed before
 	// any direct-match shortcut, so a stray binding row for the child
-	// ifindex cannot resurrect the parent-total lie.
+	// ifindex cannot resurrect the parent-total lie (#16646).
 	if row := m.childBindingRow(ifindex); row != nil {
-		return dataplane.InterfaceCounterValue{}, fmt.Errorf("userspace interface counters unavailable: no per-interface counters for logical child %s (ifindex %d, parent ifindex %d)", row.Name, ifindex, row.ParentIfindex)
+		return dataplane.InterfaceCounterValue{}, fmt.Errorf("%w: no per-interface counters for logical child %s (ifindex %d, parent ifindex %d)",
+			dataplane.ErrInterfaceCountersNotApplicable, row.Name, ifindex, row.ParentIfindex)
 	}
 	var total dataplane.InterfaceCounterValue
 	matched := false
@@ -190,7 +269,15 @@ func (m *Manager) ReadInterfaceCounters(ifindex int) (dataplane.InterfaceCounter
 	if ifindex <= 0 {
 		return total, nil
 	}
-	return dataplane.InterfaceCounterValue{}, fmt.Errorf("userspace interface counters unavailable: no binding covers ifindex %d", ifindex)
+	hasSnap, expected := m.unboundIfindexBindingExpectation(ifindex)
+	if !hasSnap {
+		return dataplane.InterfaceCounterValue{}, fmt.Errorf("userspace interface counters unavailable: no binding covers ifindex %d (snapshot not ready)", ifindex)
+	}
+	if expected {
+		return dataplane.InterfaceCounterValue{}, fmt.Errorf("userspace interface counters unavailable: expected AF_XDP binding missing for ifindex %d", ifindex)
+	}
+	return dataplane.InterfaceCounterValue{}, fmt.Errorf("%w: no AF_XDP binding covers ifindex %d",
+		dataplane.ErrInterfaceCountersNotApplicable, ifindex)
 }
 
 // syncBPFCountersPreIncrementObserver is a test-only seam: it fires inside
