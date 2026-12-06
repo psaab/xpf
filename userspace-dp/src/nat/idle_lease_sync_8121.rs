@@ -783,13 +783,15 @@ impl PortAllocator {
     }
     /// Check a peer allocator's live ownership domains using the same scope
     /// semantics as local idle-lease import admission.
+    /// #19244: read-only peer query uses shared `read_live()` rather than
+    /// exclusive `lock_live()`.
     pub(super) fn peer_import_idle_address_only_contended(
         &self,
         protocol: u8,
         translated: TranslatedTuple,
         remote: Option<(IpAddr, u16)>,
     ) -> bool {
-        self.lock_live()
+        self.read_live()
             .import_idle_address_only_contended(protocol, translated, remote)
     }
 
@@ -799,7 +801,7 @@ impl PortAllocator {
         translated: TranslatedTuple,
         remote: Option<(IpAddr, u16)>,
     ) -> bool {
-        self.lock_live()
+        self.read_live()
             .import_idle_pat_address_only_contended(protocol, translated, remote)
     }
 
@@ -811,7 +813,7 @@ impl PortAllocator {
         protocol: u8,
         translated: TranslatedTuple,
     ) -> bool {
-        self.lock_live()
+        self.read_live()
             .import_idle_pat_address_only_contended(protocol, translated, None)
     }
 }

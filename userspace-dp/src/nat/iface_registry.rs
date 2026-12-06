@@ -48,7 +48,7 @@
 use super::allocator::PortAllocator;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// PAT candidate range for a colliding interface-mode flow. Deliberately the
@@ -133,9 +133,19 @@ pub(crate) static INTERFACE_SNAT_REGISTRY_CAP_EXHAUSTION: AtomicU64 = AtomicU64:
 #[derive(Debug, Default)]
 pub(crate) struct InterfaceNatAllocators {
     map: RwLock<FxHashMap<IpAddr, Arc<PortAllocator>>>,
+    /// #19244: lock-free emptiness indicator (`Acquire`/`Release`) so pool PAT
+    /// admission with no active interface-SNAT allocators skips both `map.read()`
+    /// and the two-phase unlocked peer-probe path.
+    has_allocators: AtomicBool,
 }
 
 impl InterfaceNatAllocators {
+    /// Lock-free check for whether any interface-mode allocator is currently
+    /// retained in this registry.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_allocators.load(Ordering::Acquire)
+    }
     /// #6979: clear `worker_id`'s holder bit across every interface-mode
     /// allocator, freeing any record the clear empties. Returns records freed.
     ///
@@ -192,6 +202,8 @@ impl InterfaceNatAllocators {
             // occupancy anyone depends on, so dropping it is free. Only if that
             // frees nothing do we fail closed.
             map.retain(|_, alloc| alloc.live_flow_count() > 0);
+            self.has_allocators
+                .store(!map.is_empty(), Ordering::Release);
             if map.len() >= MAX_RETAINED_INTERFACE_ALLOCATORS {
                 INTERFACE_SNAT_REGISTRY_CAP_EXHAUSTION.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -203,6 +215,7 @@ impl InterfaceNatAllocators {
             IFACE_PAT_PORT_HIGH,
         ));
         map.insert(egress, Arc::clone(&alloc));
+        self.has_allocators.store(true, Ordering::Release);
         Some(alloc)
     }
 
@@ -211,6 +224,9 @@ impl InterfaceNatAllocators {
     /// one there would let a teardown storm push the registry to its cap with
     /// empty allocators.
     pub(crate) fn allocator_if_present(&self, egress: IpAddr) -> Option<Arc<PortAllocator>> {
+        if self.is_empty() {
+            return None;
+        }
         let map = self.map.read().unwrap_or_else(|e| e.into_inner());
         map.get(&egress).map(Arc::clone)
     }
@@ -226,6 +242,8 @@ impl InterfaceNatAllocators {
     pub(crate) fn reclaim_absent(&self, live_egress: &FxHashSet<IpAddr>) {
         let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
         map.retain(|addr, alloc| live_egress.contains(addr) || alloc.live_flow_count() > 0);
+        self.has_allocators
+            .store(!map.is_empty(), Ordering::Release);
     }
 
     /// Retained allocator count. Test/diagnostic seam.

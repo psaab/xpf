@@ -866,6 +866,7 @@ pub(crate) fn nat64_peer_or_interface_owns_idle_import(
     }
     if let Some(ia) = prefix.iface_allocs.as_deref() {
         if let Some(a) = ia.allocator_if_present(translated_ip) {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             if a.peer_import_idle_any_contended(protocol, translated) {
                 return true;
             }

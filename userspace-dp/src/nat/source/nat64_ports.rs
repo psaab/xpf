@@ -35,7 +35,7 @@ pub(crate) fn allocate_nat64_pool_port(
     // #6522: the allocating worker — see `match_source_nat_result_for_tuple`.
     holder: NatHolder,
 ) -> Result<(Ipv4Addr, u16), SourceNatFailureReason> {
-    allocate_nat64_pool_port_excluding(allocator, flow, pool_v4, now_ns, holder, &|_, _| false)
+    allocate_nat64_pool_port_inner(allocator, flow, pool_v4, now_ns, holder, None)
 }
 
 /// FOLD (#16350 fold-2): NAT64 mint with probe exclusions, for callers
@@ -49,6 +49,17 @@ pub(crate) fn allocate_nat64_pool_port_excluding(
     now_ns: u64,
     holder: NatHolder,
     excluded: &dyn Fn(usize, u16) -> bool,
+) -> Result<(Ipv4Addr, u16), SourceNatFailureReason> {
+    allocate_nat64_pool_port_inner(allocator, flow, pool_v4, now_ns, holder, Some(excluded))
+}
+
+fn allocate_nat64_pool_port_inner(
+    allocator: &PortAllocator,
+    flow: SourceNatFlowKey,
+    pool_v4: &[Ipv4Addr],
+    now_ns: u64,
+    holder: NatHolder,
+    excluded: Option<&dyn Fn(usize, u16) -> bool>,
 ) -> Result<(Ipv4Addr, u16), SourceNatFailureReason> {
     let translated = allocator.allocate(&AllocRequest {
         flow,
@@ -281,7 +292,8 @@ pub(crate) fn nat64_refuse_if_interface_owns(
     };
     let owned = if let Some(o) = owners {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        o.interface_holds(flow, tuple, allocator) || direct_iface_owns(iface_allocs, flow, tuple)
+        o.interface_holds(flow, tuple, allocator)
+            || direct_iface_owns_unfenced(iface_allocs, flow, tuple)
     } else {
         direct_iface_owns(iface_allocs, flow, tuple)
     };
@@ -301,12 +313,17 @@ pub(crate) fn iface_peer_idle_any_contended(
     translated: TranslatedTuple,
 ) -> bool {
     match iface_allocs.allocator_if_present(translated.ip) {
-        Some(a) => a.peer_import_idle_any_contended(protocol, translated),
+        Some(a) => {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            a.peer_import_idle_any_contended(protocol, translated)
+        }
         None => false,
     }
 }
 
-pub(crate) fn direct_iface_owns(
+/// #19244: caller-fenced sibling of [`direct_iface_owns`] used when the caller
+/// has already executed a `SeqCst` store-buffer fence on this probe path.
+pub(super) fn direct_iface_owns_unfenced(
     iface_allocs: &InterfaceNatAllocators,
     flow: SourceNatFlowKey,
     translated: TranslatedTuple,
@@ -319,6 +336,26 @@ pub(crate) fn direct_iface_owns(
                 translated.port,
             ),
         ),
+        None => false,
+    }
+}
+
+pub(crate) fn direct_iface_owns(
+    iface_allocs: &InterfaceNatAllocators,
+    flow: SourceNatFlowKey,
+    translated: TranslatedTuple,
+) -> bool {
+    match iface_allocs.allocator_if_present(translated.ip) {
+        Some(a) => {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            a.holds_address_only_identity(
+                &super::super::allocator::AddressOnlyReverseKey::for_flow(
+                    &flow,
+                    translated.ip,
+                    translated.port,
+                ),
+            )
+        }
         None => false,
     }
 }

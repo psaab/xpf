@@ -86,6 +86,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// lack the zone) is kept for the allocator probe; the post-mint and
 /// address-only checks use this so split-horizon NPTv6 in a disjoint
 /// zone does not refuse a legitimate mint.
+/// #19244: O(1) gate indicating whether this pool rule may have any cross-domain
+/// exclusion (peer pool, interface SNAT, static external, or NPTv6 external).
+/// When false, `PortAllocator::allocate` passes `excluded: None` and keeps
+/// persistent-NAT / pressure-fallback minting on its single-lock fast path.
+#[inline]
+fn rule_has_pat_exclusions(rule: &SourceNatRule, iface_allocs: &InterfaceNatAllocators) -> bool {
+    rule.overlap_owners.is_some()
+        || rule.iface_overlap_owners.is_some()
+        || rule.static_externals.is_some()
+        || rule.nptv6_externals.is_some()
+        || !iface_allocs.is_empty()
+}
+
 fn pat_identity_excluded_zoned(
     rule: &SourceNatRule,
     flow: SourceNatFlowKey,
@@ -102,7 +115,7 @@ fn pat_identity_excluded_zoned(
         (Some(ia), Some(o)) => {
             std::sync::atomic::fence(Ordering::SeqCst);
             o.interface_holds(flow, translated, &rule.pool_allocator)
-                || super::nat64_ports::direct_iface_owns(ia, flow, translated)
+                || super::nat64_ports::direct_iface_owns_unfenced(ia, flow, translated)
         }
         (Some(ia), None) => super::nat64_ports::direct_iface_owns(ia, flow, translated),
         _ => false,
@@ -131,7 +144,7 @@ fn pat_identity_excluded(
         (Some(ia), Some(o)) => {
             std::sync::atomic::fence(Ordering::SeqCst);
             o.interface_holds(flow, translated, &rule.pool_allocator)
-                || super::nat64_ports::direct_iface_owns(ia, flow, translated)
+                || super::nat64_ports::direct_iface_owns_unfenced(ia, flow, translated)
         }
         (Some(ia), None) => super::nat64_ports::direct_iface_owns(ia, flow, translated),
         _ => false,
@@ -225,7 +238,7 @@ fn reject_peer_owned_address_only_identity_zoned(
         (Some(ia), Some(o)) => {
             std::sync::atomic::fence(Ordering::SeqCst);
             o.interface_holds(flow, translated, &rule.pool_allocator)
-                || super::nat64_ports::direct_iface_owns(ia, flow, translated)
+                || super::nat64_ports::direct_iface_owns_unfenced(ia, flow, translated)
         }
         (Some(ia), None) => super::nat64_ports::direct_iface_owns(ia, flow, translated),
         _ => false,
@@ -1269,7 +1282,8 @@ fn match_source_nat_result_for_tuple_inner(
                     holder,
                     egress_scope: flow_egress_scope,
                     mint_from_zone: Some(from_zone),
-                    excluded: &v4_excluded,
+                    excluded: rule_has_pat_exclusions(rule, iface_allocs)
+                        .then_some(&v4_excluded as &dyn Fn(usize, u16) -> bool),
                 }) {
                     Ok(translated) => translated,
                     Err(reason) => {
@@ -1461,7 +1475,8 @@ fn match_source_nat_result_for_tuple_inner(
                     holder,
                     egress_scope: flow_egress_scope,
                     mint_from_zone: Some(from_zone),
-                    excluded: &v6_excluded,
+                    excluded: rule_has_pat_exclusions(rule, iface_allocs)
+                        .then_some(&v6_excluded as &dyn Fn(usize, u16) -> bool),
                 }) {
                     Ok(translated) => translated,
                     Err(reason) => {

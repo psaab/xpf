@@ -328,6 +328,27 @@ impl RecycleRing {
         Self::quarantined(self.range, state.freed_at_of(offset), now_ns)
     }
 
+    /// #19244: populate `out` with all offsets currently quarantined at
+    /// `now_ns` (`range <= SMALL_POOL_QUARANTINE_MAX_RANGE`, <= 256 bits)
+    /// so `claim_seeded_filtered_at` can skip quarantined offsets without
+    /// holding `self.recycle` across caller `excluded` callbacks or
+    /// re-acquiring the mutex on every quarantined slot.
+    #[inline]
+    pub(in crate::nat::allocator) fn fill_quarantined_mask(
+        &self,
+        now_ns: u64,
+        out: &mut [u64; SMALL_POOL_QUARANTINE_WORDS],
+    ) {
+        let Some(state) = self.state.as_deref() else {
+            return;
+        };
+        for (offset, &freed_at_ns) in state.freed_at.iter().enumerate() {
+            if Self::quarantined(self.range, freed_at_ns, now_ns) {
+                out[offset / 64] |= 1u64 << (offset % 64);
+            }
+        }
+    }
+
     /// Clear a claimed offset's quarantine timestamp in O(1) without touching
     /// `queue` or `queued` (preserves `#7174`/`#16011` probe-claim invariants
     /// while ensuring a later `#19166` unpublished rollback sees no stale stamp).
@@ -606,63 +627,94 @@ impl AddressOccupancy {
             return None;
         }
         let start = pat_keyed_offset(secret, key, self.range);
-        // #16035: on a small range the keyed probe must not hand a
-        // just-freed port straight back out — its bit is clear, so the
-        // probe would claim it without ever consulting the ring. Read
-        // the ring's free times and treat still-quarantined offsets as
-        // excluded for this claim. Large ranges never quarantine, so
-        // they skip the lock entirely.
+        // #19245: large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`)
+        // never quarantine and never push tokens onto `recycle` — probe the
+        // atomic bitmap completely lock-free, invoking `excluded(offset)`
+        // without holding any lock.
+        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+            for i in 0..self.range {
+                let offset = start.wrapping_add(i) % self.range;
+                if excluded(offset) {
+                    continue;
+                }
+                if self.claim_offset(offset) {
+                    return self.port_of(offset);
+                }
+                if self.occupied.load(Ordering::Relaxed) >= self.range {
+                    return None;
+                }
+            }
+            return None;
+        }
+
+        // #16035 + #19244: small ranges (`<= 256` ports) enforce quarantine
+        // atomically under `self.recycle` (preventing a concurrent free from
+        // racing between the quarantine check and `claim_offset`), while NEVER
+        // invoking caller `excluded(offset)` while holding `self.recycle`.
+        // Holding `self.recycle` across `excluded` (which probes peer
+        // allocators' `live` locks) violates the invariant that `recycle` is
+        // innermost (`live -> recycle`), creating a cross-allocator lock cycle.
         //
-        // #16035 fold: the probe runs UNDER the recycle mutex (held in
-        // `small_recycle` for the whole claim), so a concurrent free
-        // cannot race the snapshot: a free either lands before the
-        // guard was taken (its token and stamp are read here) or after
-        // the probe finished (its bit was still set throughout, so
-        // the probe could not claim that offset anyway). The previous
-        // snapshot-then-drop shape let a free that landed mid-probe
-        // be claimed at age ~0. Ranges <=256 bound the probe at 256
-        // CAS attempts, so the innermost mutex is held only briefly;
-        // lock order is unchanged (recycle stays innermost).
-        let mut small_recycle = if self.range <= SMALL_POOL_QUARANTINE_MAX_RANGE {
+        // Record excluded offsets and lazily snapshot quarantined offsets in
+        // 32-byte inline `[u64; 4]` bitsets (zero heap allocation):
+        // - Common case (first free non-excluded slot): 1 recycle lock, 0 scan.
+        // - All-quarantined case: 1 recycle lock fills `skip_quarantined`, then
+        //   the remaining slots skip in registers without re-locking.
+        // - Recycled FIFO drain below checks `excluded_mask` under `recycle`
+        //   without calling `excluded(offset)` under the mutex.
+        let mut excluded_mask = [0u64; SMALL_POOL_QUARANTINE_WORDS];
+        let mut skip_quarantined = [0u64; SMALL_POOL_QUARANTINE_WORDS];
+        let mut quarantine_loaded = false;
+        for i in 0..self.range {
+            let offset = start.wrapping_add(i) % self.range;
+            let word = (offset / 64) as usize;
+            let bit = 1u64 << (offset % 64);
+            if excluded(offset) {
+                excluded_mask[word] |= bit;
+                continue;
+            }
+            if (skip_quarantined[word] & bit) != 0 {
+                continue;
+            }
+            if self.is_occupied(offset) {
+                if self.occupied.load(Ordering::Relaxed) >= self.range {
+                    return None;
+                }
+                continue;
+            }
             #[cfg(test)]
             self.recycle_lock_acquisitions
                 .fetch_add(1, Ordering::Relaxed);
-            Some(self.recycle.lock().unwrap_or_else(|e| e.into_inner()))
-        } else {
-            None
-        };
-        for i in 0..self.range {
-            let offset = start.wrapping_add(i) % self.range;
-            if excluded(offset) {
+            let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
+            if recycle.is_offset_quarantined(offset, now_ns) {
+                if !quarantine_loaded {
+                    quarantine_loaded = true;
+                    recycle.fill_quarantined_mask(now_ns, &mut skip_quarantined);
+                }
                 continue;
             }
-            if let Some(recycle) = small_recycle.as_deref() {
-                if recycle.is_offset_quarantined(offset, now_ns) {
-                    continue;
-                }
-            }
             if self.claim_offset(offset) {
-                if let Some(recycle) = small_recycle.as_deref_mut() {
-                    recycle.clear_stamp(offset);
-                }
+                recycle.clear_stamp(offset);
                 return self.port_of(offset);
             }
+            drop(recycle);
             if self.occupied.load(Ordering::Relaxed) >= self.range {
                 return None;
             }
         }
-        // #19245: large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`)
-        // never push tokens onto `recycle` — `#16011`'s keyed bitmap probe
-        // above already scanned every offset in `0..self.range` directly, and
-        // `#16035` quarantine applies only to small ranges. Skip the recycle
-        // mutex entirely on large ranges.
-        let mut recycle = small_recycle?;
 
         // Recycled phase (small ranges only): FIFO drain (oldest-freed first).
         // A popped port whose bit is already set collided with an out-of-band
         // occupant and is RETAINED (re-queued at the back), never discarded
         // (062-10). The retain buffer allocates lazily only on an actual
         // collision.
+        if self.occupied.load(Ordering::Relaxed) >= self.range {
+            return None;
+        }
+        #[cfg(test)]
+        self.recycle_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
+        let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
 
         // #7174 (M13): an address with EVERY port occupied cannot yield a claim,
         // so do not walk the FIFO to discover that.
@@ -740,9 +792,11 @@ impl AddressOccupancy {
                 // owns no bit, so it was never marked and there is nothing to
                 // unmark.
                 if let Some(offset) = self.offset_of(port) {
-                    // FOLD (#16350 fold-3): an excluded recycled port is
-                    // retained (re-queued), never claimed for this flow.
-                    if excluded(offset) {
+                    // FOLD (#16350 fold-3) + #19244: consult the precomputed
+                    // `excluded_mask` instead of calling `excluded(offset)`
+                    // while holding `self.recycle`. Every in-range offset was
+                    // evaluated during the keyed probe loop above.
+                    if (excluded_mask[(offset / 64) as usize] & (1u64 << (offset % 64))) != 0 {
                         retained.push((port, offset));
                         continue;
                     }

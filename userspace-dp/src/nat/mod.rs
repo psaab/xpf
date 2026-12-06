@@ -279,6 +279,10 @@ mod tests_det_reseed_16481;
 #[cfg(test)]
 #[path = "tests_reenter_17033.rs"]
 mod tests_reenter_17033;
+// #19244: cross-allocator peer-ownership probes must not nest live locks.
+#[cfg(test)]
+#[path = "tests_cross_alloc_deadlock_19244.rs"]
+mod tests_cross_alloc_deadlock_19244;
 
 const NAT_SCOPE_TIER_INTERFACE: u8 = 0;
 const NAT_SCOPE_TIER_ZONE: u8 = 1;
