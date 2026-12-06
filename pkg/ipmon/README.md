@@ -38,6 +38,15 @@ route caches). A sustained per-cycle flapper with hold-down 0
 produces at most one frr-reload + one snapshot push per throttle window
 — bounded and observable via `xpf_ipmon_policy_transitions_total`.
 
+Recovery `hold-down` deadlines (`pendingRecoveryAt`) are driven by the
+same single `run()` goroutine (the shared `coalesce.Loop` is started
+context-only via `StartContextOnly`, with no background ticker). Whenever
+`HandleTransition`, `Apply`, or `ApplyVersioned` newly arms or recomputes
+a pending recovery deadline, it calls `kickLoop()` WITHOUT marking the
+overlay dirty (#3763, #19280), so `run()` wakes from its 1-hour idle wait
+and re-arms its sleep timer for the earliest `pendingRecoveryAt` without
+actuating prematurely before hold-down expires.
+
 ### Three separate properties, and what can observe each (#8027)
 
 "Coalesced" above bundles three mechanisms that fail independently, and a

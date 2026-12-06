@@ -546,7 +546,7 @@ func (e *Engine) apply(cfg *config.IPMonitoringConfig, results []*rpm.ProbeResul
 		e.lastTransitionGeneration = generation
 	}
 	e.seedResultsLocked(results)
-	changed := e.evaluateLocked(e.now())
+	changed, armedHoldDown := e.evaluateLocked(e.now())
 	if !changed && !slices.Equal(overlayBefore, e.activeOverlayLocked()) {
 		// Policy spec edited/removed while contributing to the
 		// overlay (the HIGH-1 re-injection path), or a survivor's
@@ -555,10 +555,12 @@ func (e *Engine) apply(cfg *config.IPMonitoringConfig, results []*rpm.ProbeResul
 	}
 	e.markDirtyLocked(changed)
 	e.mu.Unlock()
-	if changed || recomputedHold {
-		// recomputedHold with changed==false means a still-pending
-		// recovery's deadline moved (typically shortened): wake the loop
-		// so nextWakeLocked re-arms against the new deadline (#3763).
+	if changed || recomputedHold || armedHoldDown {
+		// recomputedHold / armedHoldDown with changed==false means a
+		// pending recovery deadline was armed or moved without changing
+		// the overlay: wake the loop so nextWakeLocked re-arms its
+		// timer against the deadline instead of staying parked on the
+		// 1-hour idle timer (#3763, #19280).
 		e.kickLoop()
 	}
 }
@@ -599,14 +601,18 @@ func (e *Engine) HandleTransition(t rpm.Transition) {
 		e.knownTests[t.ProbeName][t.TestName] = true
 		e.failedTests[t.ProbeName][t.TestName] = t.Status == "fail"
 	}
-	changed := e.evaluateLocked(e.now())
+	changed, armedHoldDown := e.evaluateLocked(e.now())
 	if changed && t.TakeoverBurst && t.Status == "fail" {
 		e.loop.MarkImmediately()
 	} else {
 		e.markDirtyLocked(changed)
 	}
 	e.mu.Unlock()
-	if changed {
+	if changed || armedHoldDown {
+		// armedHoldDown with changed==false means a recovery hold-down
+		// was newly armed without changing the overlay: wake the loop
+		// so nextWakeLocked re-arms its timer for pendingRecoveryAt
+		// instead of staying parked on the 1-hour idle timer (#19280).
 		e.kickLoop()
 	}
 }
@@ -931,9 +937,11 @@ func (e *Engine) seedResultsLocked(results []*rpm.ProbeResult) {
 }
 
 // evaluateLocked runs the FAIL/recover state machine at time now.
-// Returns true when any policy changed state.
-func (e *Engine) evaluateLocked(now time.Time) bool {
-	changed := false
+// Returns changed (true when any policy transitioned FAIL<->PASS) and
+// armedHoldDown (true when any policy newly armed a pending recovery
+// hold-down deadline and needs run() woken to re-arm its sleep timer
+// without marking the overlay dirty, #19280).
+func (e *Engine) evaluateLocked(now time.Time) (changed, armedHoldDown bool) {
 	for name, st := range e.policies {
 		anyFailed := false
 		for _, failed := range e.failedTests[st.cfg.MatchRPMProbe] {
@@ -959,6 +967,7 @@ func (e *Engine) evaluateLocked(now time.Time) bool {
 			if hold > 0 {
 				if st.pendingRecoveryAt.IsZero() {
 					st.pendingRecoveryAt = now.Add(hold)
+					armedHoldDown = true
 					slog.Info("ip-monitoring policy recovery hold-down started",
 						"policy", name, "hold_down", hold)
 					continue
@@ -976,7 +985,7 @@ func (e *Engine) evaluateLocked(now time.Time) bool {
 				"policy", name, "probe", st.cfg.MatchRPMProbe)
 		}
 	}
-	return changed
+	return changed, armedHoldDown
 }
 
 func (e *Engine) markDirtyLocked(changed bool) {
@@ -1008,7 +1017,9 @@ func (e *Engine) run() {
 	for {
 		e.mu.Lock()
 		// Re-evaluate for hold-down expiry before computing the wake.
-		changed := e.evaluateLocked(e.now())
+		// run() unconditionally calls nextWakeLocked below, so armedHoldDown
+		// does not need an extra kick here.
+		changed, _ := e.evaluateLocked(e.now())
 		e.markDirtyLocked(changed)
 
 		e.mu.Unlock()
