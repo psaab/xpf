@@ -4937,11 +4937,11 @@ func TestInterfaceBandwidthFRR(t *testing.T) {
 	}
 
 	got := m.generateInterfaceSettings(fc)
-	// Should contain bandwidth in kbps
-	if !strings.Contains(got, "interface trust0\n bandwidth 100000\n") {
+	// Should contain bandwidth in Mbps (FRR zebra range 1..1000000, #19297)
+	if !strings.Contains(got, "interface trust0\n bandwidth 100\n") {
 		t.Errorf("missing trust0 bandwidth, got:\n%s", got)
 	}
-	if !strings.Contains(got, "interface wan0\n bandwidth 1000000\n") {
+	if !strings.Contains(got, "interface wan0\n bandwidth 1000\n") {
 		t.Errorf("missing wan0 bandwidth, got:\n%s", got)
 	}
 }
@@ -5007,8 +5007,8 @@ func TestBandwidthAndPointToPointCombined(t *testing.T) {
 	if !strings.Contains(got, "interface gr-0/0/0\n") {
 		t.Errorf("missing interface block, got:\n%s", got)
 	}
-	if !strings.Contains(got, " bandwidth 10000\n") {
-		t.Errorf("missing bandwidth 10000, got:\n%s", got)
+	if !strings.Contains(got, " bandwidth 10\n") {
+		t.Errorf("missing bandwidth 10, got:\n%s", got)
 	}
 	if !strings.Contains(got, " ip ospf network point-to-point\n") {
 		t.Errorf("missing point-to-point, got:\n%s", got)

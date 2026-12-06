@@ -539,7 +539,7 @@ type FullConfig struct {
 	ForwardingTableExport string
 
 	// InterfaceBandwidths maps interface names to bandwidth in bits per second.
-	// FRR emits "bandwidth <kbps>" in interface blocks (used by OSPF auto-cost).
+	// FRR emits "bandwidth <mbps>" (range 1..1000000) in interface blocks (used by OSPF auto-cost).
 	InterfaceBandwidths map[string]uint64
 
 	// InterfacePointToPoint maps per-unit KERNEL device names (e.g.

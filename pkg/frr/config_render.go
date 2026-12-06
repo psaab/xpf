@@ -148,8 +148,10 @@ func (m *Manager) generateInterfaceSettings(fc *FullConfig) string {
 
 	// Collect all interface names that need settings.
 	ifaces := make(map[string]bool)
-	for name := range fc.InterfaceBandwidths {
-		ifaces[name] = true
+	for name, bw := range fc.InterfaceBandwidths {
+		if bw > 0 {
+			ifaces[name] = true
+		}
 	}
 	for name := range fc.InterfacePointToPoint {
 		if fc.InterfacePointToPoint[name] && !ospfNetworkType[name] {
@@ -164,10 +166,12 @@ func (m *Manager) generateInterfaceSettings(fc *FullConfig) string {
 	}
 	sort.Strings(names)
 
-	// FRR zebra's `bandwidth` grammar ceiling, in kbps (#14977):
-	// `bandwidth (1-100000000)`. A 200G/400G interface value above it
-	// made vtysh reject the line and fail the whole managed reload.
-	const frrMaxInterfaceBandwidthKbps14977 = 100_000_000
+	// FRR zebra's `bandwidth` YANG leaf (`frr-zebra.yang`) takes
+	// megabits/sec in range 1..1000000 (`bandwidth (1-1000000)`).
+	// Values below 1 Mbps floor to 1 (FRR rejects 0); values above
+	// 1 Tbps clamp to 1_000_000 so vtysh does not reject the line
+	// and fail the managed reload (#14977, #19297).
+	const frrMaxInterfaceBandwidthMbps = 1_000_000
 
 	var b strings.Builder
 	for _, name := range names {
@@ -181,16 +185,18 @@ func (m *Manager) generateInterfaceSettings(fc *FullConfig) string {
 		}
 		fmt.Fprintf(&b, "interface %s\n", name)
 		if bw, ok := fc.InterfaceBandwidths[name]; ok && bw > 0 {
-			// FRR bandwidth command takes kbps (1-100000000).
-			kbps := bw / 1000
-			if kbps == 0 {
-				kbps = 1
-			} else if kbps > frrMaxInterfaceBandwidthKbps14977 {
-				slog.Warn("frr: clamping interface bandwidth to the FRR maximum (#14977)",
-					"interface", sanitizeFRRValue(name), "kbps", kbps)
-				kbps = frrMaxInterfaceBandwidthKbps14977
+			// FRR zebra `bandwidth` takes whole megabits/sec (1..1000000).
+			// Truncate fractional Mbps toward zero (conservative for OSPF
+			// auto-cost and overflow-free for MaxUint64) with a floor of 1.
+			mbps := bw / 1_000_000
+			if mbps == 0 {
+				mbps = 1
+			} else if mbps > frrMaxInterfaceBandwidthMbps {
+				slog.Warn("frr: clamping interface bandwidth to the FRR maximum (#19297)",
+					"interface", sanitizeFRRValue(name), "mbps", mbps, "max_mbps", frrMaxInterfaceBandwidthMbps)
+				mbps = frrMaxInterfaceBandwidthMbps
 			}
-			fmt.Fprintf(&b, " bandwidth %d\n", kbps)
+			fmt.Fprintf(&b, " bandwidth %d\n", mbps)
 		}
 		if fc.InterfacePointToPoint[name] && !ospfNetworkType[name] {
 			b.WriteString(" ip ospf network point-to-point\n")

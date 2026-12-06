@@ -100,6 +100,31 @@ func TestRenderedRoutingConfigAcceptedByFRR11417(t *testing.T) {
 			}},
 			keyword: "router bgp ",
 		},
+		{
+			name: "interface bandwidths 100m 10g 400g 2000g and OSPF auto-cost",
+			config: FullConfig{
+				InterfaceBandwidths: map[string]uint64{
+					"ge-0-0-0": 500_000,           // 500k -> floor 1 Mbps
+					"ge-0-0-1": 100_000_000,       // 100m -> 100 Mbps
+					"ge-0-0-2": 10_000_000_000,    // 10g -> 10000 Mbps
+					"ge-0-0-3": 400_000_000_000,   // 400g -> 400000 Mbps
+					"ge-0-0-4": 2_000_000_000_000, // 2000g -> clamped 1000000 Mbps
+				},
+				OSPF: &config.OSPFConfig{
+					RouterID:               "10.0.0.1",
+					ReferenceBandwidthMbps: 100000,
+					Areas: []*config.OSPFArea{{
+						ID: "0.0.0.0",
+						Interfaces: []*config.OSPFInterface{
+							{Name: "ge-0-0-1"},
+							{Name: "ge-0-0-2"},
+							{Name: "ge-0-0-3"},
+						},
+					}},
+				},
+			},
+			keyword: " bandwidth ",
+		},
 	}
 	// #16125 / W1.12 (#16206): the per-protocol golden corpus is also
 	// the real-FRR oracle corpus. Each golden fixture that renders a

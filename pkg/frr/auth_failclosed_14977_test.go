@@ -201,23 +201,27 @@ func TestBGPUnrenderablePasswordExcludesNeighbor14977(t *testing.T) {
 }
 
 // generateInterfaceSettings: out-of-range bandwidth must clamp to the
-// FRR ceiling (1-100000000 kbps) and an unrenderable interface name
-// must be skipped, not interpolated raw.
+// FRR ceiling (1-1000000 Mbps, #19297) and an unrenderable interface
+// name must be skipped, not interpolated raw.
 func TestInterfaceSettingsBandwidthClampAndNameBelt14977(t *testing.T) {
 	m := New()
 	fc := &FullConfig{InterfaceBandwidths: map[string]uint64{
-		"ge-0/0/1.0":     400_000_000_000, // 400 Gbps
+		"ge-0/0/0.0":     2_000_000_000_000, // 2000 Gbps (> 1 Tbps FRR ceiling)
+		"ge-0/0/1.0":     400_000_000_000,   // 400 Gbps (within 1..1000000 Mbps)
 		"bad iface\nfoo": 1_000_000_000,
 		"trust0":         100_000_000, // 100 Mbps control
 	}}
 	got := m.generateInterfaceSettings(fc)
-	if !strings.Contains(got, "interface ge-0/0/1.0\n bandwidth 100000000\n") {
-		t.Errorf("400Gbps bandwidth not clamped to the FRR ceiling:\n%s", got)
+	if !strings.Contains(got, "interface ge-0/0/0.0\n bandwidth 1000000\n") {
+		t.Errorf("2000Gbps bandwidth not clamped to the FRR ceiling:\n%s", got)
+	}
+	if !strings.Contains(got, "interface ge-0/0/1.0\n bandwidth 400000\n") {
+		t.Errorf("400Gbps bandwidth not rendered in Mbps:\n%s", got)
 	}
 	if strings.Contains(got, "bad iface") {
 		t.Errorf("unrenderable interface name was emitted raw:\n%s", got)
 	}
-	if !strings.Contains(got, "interface trust0\n bandwidth 100000\n") {
+	if !strings.Contains(got, "interface trust0\n bandwidth 100\n") {
 		t.Errorf("100Mbps control bandwidth changed:\n%s", got)
 	}
 }

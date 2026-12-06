@@ -84,7 +84,8 @@ func TestAssembleFRRInterfaceSettingsPerUnit14138(t *testing.T) {
 	for _, want := range []string{
 		"interface ge-0-0-1.50\n ip ospf network point-to-point\n",
 		"interface ge-0-0-3.60\n ip ospf network point-to-point\n",
-		"interface ge-0-0-1\n bandwidth 1000000\n",
+		"interface ge-0-0-1\n bandwidth 1000\n",
+		"interface ge-0-0-3\n bandwidth 100\n",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered config missing %q:\n%s", want, rendered)
