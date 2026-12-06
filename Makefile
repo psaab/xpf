@@ -1428,7 +1428,7 @@ test-rule-dscp-lib:
 # Single-sourced with the `make selftest` legs: each script here is the SAME
 # script the aggregate runs, so the target and the aggregate cannot drift into
 # testing different things. The probes pin the leg's missing-tool and
-# output-flag contracts hermetically (seven fixture cells).
+# output-flag contracts hermetically (nine fixture cells).
 test-routing-kernel-lib:
 	sh ./test/routing/selftest-routing-kernel_9812.sh
 	sh ./test/routing/selftest-routing-probes_9812.sh
@@ -1474,7 +1474,7 @@ test-routing-kernel:
 # Single-sourced with the `make selftest` legs: each script here is the
 # SAME script the aggregate runs, so the target and the aggregate cannot
 # drift into testing different things. The probes pin the leg's
-# missing-tool and output-flag contracts hermetically (fifteen fixtures).
+# missing-tool and output-flag contracts hermetically (sixteen fixtures).
 test-daemon-kernel-lib:
 	sh ./test/daemon/selftest-daemon-kernel_15241.sh
 	sh ./test/daemon/selftest-daemon-probes_15241.sh

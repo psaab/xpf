@@ -25,12 +25,19 @@ set -u
 
 # shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-LEG="$HERE/selftest-daemon-kernel_15241.sh"
+LEG=${1:-$HERE/selftest-daemon-kernel_15241.sh}
+case "$LEG" in
+/*) ;;
+*) LEG="$PWD/$LEG" ;;
+esac
+# shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
+REAL_RUNNER="$(CDPATH= cd -- "$HERE/../.." && pwd)/scripts/testguard-run.sh"
 PASS=0; FAIL=0
 ok() { PASS=$((PASS + 1)); echo "PASS: $*"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }
 
 [ -f "$LEG" ] || { echo "FAIL: leg not found: $LEG — every cell below would fail on the harness"; exit 1; }
+[ -f "$REAL_RUNNER" ] && [ -x "$REAL_RUNNER" ] || { echo "FAIL: real testguard runner not found or not executable: $REAL_RUNNER"; exit 1; }
 
 # abspath <tool>: the absolute executable path, or failure. `command -v` may
 # report a shell function (a bare name); the directory fallbacks cover that,
@@ -51,7 +58,12 @@ abspath() {
 	esac
 }
 
-FIX=$(mktemp -d); trap 'rm -rf "$FIX"' EXIT
+FIX=$(mktemp -d) || { echo "FAIL: mktemp -d failed" >&2; exit 1; }
+cleanup() { [ -n "${FIX:-}" ] && rm -rf "$FIX"; }
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 # The full tool set; each missing-tool cell deletes one entry. Every link must
 # resolve or the cell would fail on the fixture, not the probe.
 for t in sh go unshare ip bash nsenter timeout sleep grep sed true cat; do
@@ -64,8 +76,40 @@ if p=$(abspath nft); then
 	ln -s "$p" "$FIX/nft" 2>/dev/null || true
 fi
 
-# Fixture PATHs must select the fake go, not an inherited absolute GO.
-unset GO
+# Fixture PATHs must select the fake go, not an inherited absolute GO, and
+# probes must not inherit forcing/marker env vars from the outer environment.
+unset GO XPF_REQUIRE_NETNS RUNNER_RAN_MARKER GO_RAN_MARKER
+
+# Mirror the repo layout (test/daemon/<leg> + scripts/testguard-run.sh) inside
+# $FIX so the real leg exercises its production POSIX runner resolution without
+# `dirname` on PATH and invokes a hermetic stub testguard-run.sh instead of the
+# host-residue/namespace wrapper (#19570).
+REPO="$FIX/repo"
+mkdir -p "$REPO/test/daemon" "$REPO/scripts"
+ln -s "$LEG" "$REPO/test/daemon/selftest-daemon-kernel_15241.sh"
+FIX_LEG="$REPO/test/daemon/selftest-daemon-kernel_15241.sh"
+cat > "$REPO/scripts/testguard-run.sh" <<'EOF'
+#!/bin/sh
+if [ "${XPF_REQUIRE_NETNS:-}" != "1" ]; then
+	echo "stub testguard-run: XPF_REQUIRE_NETNS=1 missing from environment" >&2
+	exit 96
+fi
+if [ "$#" -eq 0 ]; then
+	echo "stub testguard-run: usage: testguard-run.sh command [args...]" >&2
+	exit 2
+fi
+case "$1" in
+-* | *=*)
+	echo "stub testguard-run: unexpected flag or env assignment before command: $1" >&2
+	exit 2
+	;;
+esac
+if [ -n "${RUNNER_RAN_MARKER:-}" ]; then
+	: > "$RUNNER_RAN_MARKER"
+fi
+exec "$@"
+EOF
+chmod +x "$REPO/scripts/testguard-run.sh"
 
 # mkfix <name> [missing...]: a fresh fixture dir holding the full set minus
 # the named tools. Prints the dir.
@@ -73,6 +117,7 @@ mkfix() {
 	name=$1; shift
 	d="$FIX/$name"; mkdir -p "$d"
 	for f in "$FIX"/*; do
+		[ -f "$f" ] || continue
 		skip=0
 		for m in "$@"; do [ "$(basename "$f")" = "$m" ] && skip=1; done
 		[ "$skip" -eq 0 ] && ln -s "$f" "$d/$(basename "$f")"
@@ -81,8 +126,7 @@ mkfix() {
 }
 
 # write_fake_unshare <path>: an unshare that drops every leading flag and
-# execs the rest, so `unshare -rn true` and `unshare -rn go ...` run without
-# any namespace.
+# execs the rest, so `unshare -rn true` succeeds without any namespace.
 write_fake_unshare() {
 	cat > "$1" <<'EOF'
 #!/bin/sh
@@ -97,25 +141,27 @@ EOF
 	chmod +x "$1"
 }
 
-# write_fake_go <path> <canned>: a go that prints the canned `go test -v`
-# output and exits 0, ignoring its arguments.
+# write_fake_go <path> <canned> [exit_code]: a go that stamps <path>.ran,
+# prints the canned `go test -v` output, and exits exit_code (default 0).
 write_fake_go() {
-	printf '#!/bin/sh\ncat "%s"\n' "$2" > "$1"
+	go_rc=${3:-0}
+	printf '#!/bin/sh\n: > "%s.ran"\ncat "%s"\nexit %s\n' "$1" "$2" "$go_rc" > "$1"
 	chmod +x "$1"
 }
 
-# ── 1. missing go → 77 (via the GO override; no fixture needed) ──
-out=$(GO=tool-that-does-not-exist-15241 sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -q "SKIP:"; then
+# ── 1. missing go → 77 (via the GO override in an isolated fixture) ──
+d=$(mkfix nogo)
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" GO=tool-that-does-not-exist-15241 PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -q "SKIP:" && printf '%s\n' "$out" | grep -q "tool-that-does-not-exist-15241"; then
 	ok "missing go skips (77)"
 else
-	bad "missing go: rc=$rc (want 77/SKIP): $out"
+	bad "missing go: rc=$rc (want 77/SKIP naming tool-that-does-not-exist-15241): $out"
 fi
 
 # ── 2. missing bash → 77, not a forced-test FAIL ──
 d=$(mkfix nobash bash)
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -qi "bash"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -qi "bash"; then
 	ok "missing bash skips (77)"
 else
 	bad "missing bash: rc=$rc (want 77/SKIP): $out"
@@ -123,8 +169,8 @@ fi
 
 # ── 3. missing ip → 77 ──
 d=$(mkfix noip ip)
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -qi "iproute2"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -qi "iproute2"; then
 	ok "missing ip skips (77)"
 else
 	bad "missing ip: rc=$rc (want 77/SKIP): $out"
@@ -132,8 +178,8 @@ fi
 
 # ── 4. missing nsenter → 77 ──
 d=$(mkfix nonsenter nsenter)
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -qi "nsenter"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -qi "nsenter"; then
 	ok "missing nsenter skips (77)"
 else
 	bad "missing nsenter: rc=$rc (want 77/SKIP): $out"
@@ -141,8 +187,8 @@ fi
 
 # ── 5. missing timeout → 77 ──
 d=$(mkfix notimeout timeout)
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -qi "timeout"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -qi "timeout"; then
 	ok "missing timeout skips (77)"
 else
 	bad "missing timeout: rc=$rc (want 77/SKIP): $out"
@@ -150,8 +196,8 @@ fi
 
 # ── 6. missing sleep → 77 ──
 d=$(mkfix nosleep sleep)
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -qi "sleep"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -qi "sleep"; then
 	ok "missing sleep skips (77)"
 else
 	bad "missing sleep: rc=$rc (want 77/SKIP): $out"
@@ -160,8 +206,8 @@ fi
 # ── 7. netns denied → 77 ──
 d=$(mkfix nonetns); rm -f "$d/unshare"
 printf '#!/bin/sh\nexit 1\n' > "$d/unshare"; chmod +x "$d/unshare"
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -qi "netns"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -qi "netns"; then
 	ok "netns denied skips (77)"
 else
 	bad "netns denied: rc=$rc (want 77/SKIP): $out"
@@ -173,8 +219,8 @@ fi
 # Either way the run is not green: before A58-06 the same host ran the
 # cells, skipped inside an ok package, and reported success.
 d=$(mkfix nounshare unshare)
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 77 ] && printf '%s\n' "$out" | grep -qi "unshare"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 77 ] && [ ! -f "$d/runner.ran" ] && printf '%s\n' "$out" | grep -qi "unshare"; then
 	ok "unshare absent: leg cannot report PASS (77)"
 else
 	bad "unshare absent: rc=$rc (want 77, never 0): $out"
@@ -265,6 +311,7 @@ cat > "$d/canned.txt" <<'EOF'
 EOF
 cat > "$d/go" <<'EOF'
 #!/bin/sh
+: > "$GO_RAN_MARKER"
 {
 printf 'go json=false argv:'
 for a in "$@"; do printf ' <%s>' "$a"; done
@@ -274,8 +321,8 @@ cat "$CANNED_GO_OUTPUT"
 EOF
 chmod +x "$d/go"
 : > "$d/argv.log"
-out=$(CANNED_GO_OUTPUT="$d/canned.txt" GO_ARGV_LOG="$d/argv.log" GOFLAGS=-json PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q "all 39 daemon kernel cells ran and passed" && grep -q "go json=false argv: <test> <-json=false>" "$d/argv.log"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" GO_RAN_MARKER="$d/go.ran" CANNED_GO_OUTPUT="$d/canned.txt" GO_ARGV_LOG="$d/argv.log" GOFLAGS=-json PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all 39 daemon kernel cells ran and passed" && grep -q "go json=false argv: <test> <-json=false>" "$d/argv.log"; then
 	ok "-json=false pinned: fake go argv carries <-json=false> and the run passes the by-name guard"
 else
 	bad "-json=false pin: rc=$rc (want argv line with <test> <-json=false> and leg PASS): out=$out argv=$(cat "$d/argv.log" 2>/dev/null)"
@@ -365,8 +412,8 @@ cat > "$d/canned.txt" <<'EOF'
 --- PASS: TestAmbiguousVRFIngressDropPreservesLifelineCoMemberOnRealKernel18767 (0.01s)
 EOF
 write_fake_go "$d/go" "$d/canned.txt"
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q "all 39 daemon kernel cells ran and passed"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all 39 daemon kernel cells ran and passed"; then
 	ok "positive control: good run passes"
 else
 	bad "positive control: rc=$rc: $out"
@@ -464,8 +511,8 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 --- PASS: TestAmbiguousVRFIngressDropPreservesLifelineCoMemberOnRealKernel18767 (0.01s)
 CANNED_EOF
 write_fake_go "$d/go" "$d/canned.txt"
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ] && printf '%s\n' "$out" | grep -q "subtest SKIPPED"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "subtest SKIPPED" && ! printf '%s\n' "$out" | grep -q "did not run" && ! printf '%s\n' "$out" | grep -q "FAIL: go test exited"; then
 	ok "subtest guard: parent PASS over a skipped subtest fails"
 else
 	bad "subtest guard: rc=$rc: $out"
@@ -555,8 +602,8 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 --- PASS: TestAmbiguousVRFIngressDropPreservesLifelineCoMemberOnRealKernel18767 (0.01s)
 CANNED_EOF
 write_fake_go "$d/go" "$d/canned.txt"
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ] && printf '%s\n' "$out" | grep -q "TestReassertBindsTheFabricOverlayInTheKernel_9813 SKIPPED"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "TestReassertBindsTheFabricOverlayInTheKernel_9813 SKIPPED" && ! printf '%s\n' "$out" | grep -q "did not run" && ! printf '%s\n' "$out" | grep -q "FAIL: go test exited"; then
 	ok "top-level guard: a skipped #16470 cell fails by name"
 else
 	bad "top-level guard: rc=$rc: $out"
@@ -570,8 +617,8 @@ cat > "$d/canned.txt" <<'EOF'
 --- PASS: TestSomethingElse (0.01s)
 EOF
 write_fake_go "$d/go" "$d/canned.txt"
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ] && printf '%s\n' "$out" | grep -q "did not run"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "did not run" && printf '%s\n' "$out" | grep -q "TestSomethingElse" && ! printf '%s\n' "$out" | grep -q "FAIL: go test exited"; then
 	ok "guard control: empty run fails, naming the missing cells"
 else
 	bad "guard control: rc=$rc: $out"
@@ -667,8 +714,8 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 --- PASS: TestAmbiguousVRFIngressDropPreservesLifelineCoMemberOnRealKernel18767 (0.01s)
 CANNED_EOF
 write_fake_go "$d/go" "$d/canned.txt"
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q "TestHostInboundIngressZoneVerdictsOnRealKernel9637 SKIPPED"; then
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "TestHostInboundIngressZoneVerdictsOnRealKernel9637 SKIPPED" && ! printf '%s\n' "$out" | grep -q "did not run" && ! printf '%s\n' "$out" | grep -q "FAIL: go test exited"; then
 	ok "top-level guard: a skipped legacy cell fails by name"
 else
 	bad "legacy top-level guard: rc=$rc (want 1 naming the skipped cell): $out"
@@ -761,13 +808,36 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 === RUN   TestAmbiguousVRFIngressDropPreservesLifelineCoMemberOnRealKernel18767
 --- PASS: TestAmbiguousVRFIngressDropPreservesLifelineCoMemberOnRealKernel18767 (0.01s)
 CANNED_EOF
-printf '#!/bin/sh\ncat "%s"\nexit 1\n' "$d/canned.txt" > "$d/go"
-chmod +x "$d/go"
-out=$(PATH="$d" sh "$LEG" 2>&1); rc=$?
-if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q "go test exited 1"; then
+write_fake_go "$d/go" "$d/canned.txt" 1
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q '^FAIL: go test exited 1$' && ! printf '%s\n' "$out" | grep -q "did not run" && ! printf '%s\n' "$out" | grep -q "SKIPPED"; then
 	ok "exit-code guard: nonzero go exit fails despite a full PASS list"
 else
-	bad "exit-code guard: rc=$rc (want 1 / 'go test exited 1'): $out"
+	bad "exit-code guard: rc=$rc (want 1 / '^FAIL: go test exited 1$' with fake go run): $out"
+fi
+
+# ── 16. (#19570) missing or non-executable testguard-run.sh fails closed ──
+d=$(mkfix norunner); rm -f "$d/unshare" "$d/go"
+write_fake_unshare "$d/unshare"
+write_fake_go "$d/go" /dev/null
+mkdir -p "$FIX/repo-norunner/test/daemon"
+# shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
+REPO_NORUNNER=$(CDPATH= cd -- "$FIX/repo-norunner" && pwd)
+ln -s "$LEG" "$REPO_NORUNNER/test/daemon/selftest-daemon-kernel_15241.sh"
+want_diag="FAIL: testguard runner not found or not executable: $REPO_NORUNNER/scripts/testguard-run.sh"
+out_missing=$(PATH="$d" sh "$REPO_NORUNNER/test/daemon/selftest-daemon-kernel_15241.sh" 2>&1); rc_missing=$?
+mkdir -p "$REPO_NORUNNER/scripts"
+printf '#!/bin/sh\nexec "$@"\n' > "$REPO_NORUNNER/scripts/testguard-run.sh"
+chmod 0644 "$REPO_NORUNNER/scripts/testguard-run.sh"
+out_noexec=$(PATH="$d" sh "$REPO_NORUNNER/test/daemon/selftest-daemon-kernel_15241.sh" 2>&1); rc_noexec=$?
+if [ "$rc_missing" -eq 1 ] && [ "$rc_noexec" -eq 1 ] && [ ! -f "$d/go.ran" ] &&
+	printf '%s\n' "$out_missing" | grep -qF "$want_diag" &&
+	printf '%s\n' "$out_noexec" | grep -qF "$want_diag" &&
+	! printf '%s\n' "$out_missing" | grep -q "FAIL: go test exited" &&
+	! printf '%s\n' "$out_noexec" | grep -q "FAIL: go test exited"; then
+	ok "missing or non-executable testguard runner fails closed with explicit diagnostic before running go"
+else
+	bad "missing/non-executable testguard runner: rc_missing=$rc_missing rc_noexec=$rc_noexec (want 1/1 naming '$want_diag' without running go): missing=$out_missing noexec=$out_noexec"
 fi
 
 

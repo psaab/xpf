@@ -69,7 +69,23 @@ fi
 # ping_group_range in its namespace (#19049), so under this runner it runs.
 # The VRF acceptance cell widens ping_group_range itself (in its own child
 # netns) and remains forced below.
-runner="$(cd "$(dirname "$0")/../.." && pwd)/scripts/testguard-run.sh"
+# Resolve scripts/testguard-run.sh relative to $0 using POSIX parameter
+# expansion (no external dirname, which may be absent from a minimal PATH)
+# and fail closed if the runner is missing or non-executable (#19570).
+case "$0" in
+*/*) script_dir=${0%/*}; script_dir=${script_dir:-/} ;;
+*) script_dir=. ;;
+esac
+# shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd) || {
+	echo "FAIL: cannot resolve repo root from $0" >&2
+	exit 1
+}
+runner="$repo_root/scripts/testguard-run.sh"
+if [ ! -f "$runner" ] || [ ! -x "$runner" ]; then
+	echo "FAIL: testguard runner not found or not executable: $runner" >&2
+	exit 1
+fi
 out=$(XPF_REQUIRE_NETNS=1 "$runner" "$GO" test -json=false -count=1 -v -run '9420|9819|11319|12083' ./pkg/routing/ 2>&1)
 rc=$?
 

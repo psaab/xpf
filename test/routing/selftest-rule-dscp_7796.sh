@@ -57,7 +57,23 @@ fi
 # over an empty set. The two hermetic 7796 cells still run; they cannot skip.
 # -json=false: the named scan below parses plain-text RUN records, so an
 # inherited GOFLAGS=-json must not flip the stream to JSON.
-runner="$(cd "$(dirname "$0")/../.." && pwd)/scripts/testguard-run.sh"
+# Resolve scripts/testguard-run.sh relative to $0 using POSIX parameter
+# expansion (no external dirname, which may be absent from a minimal PATH)
+# and fail closed if the runner is missing or non-executable (#19570).
+case "$0" in
+*/*) script_dir=${0%/*}; script_dir=${script_dir:-/} ;;
+*) script_dir=. ;;
+esac
+# shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd) || {
+	echo "FAIL: cannot resolve repo root from $0" >&2
+	exit 1
+}
+runner="$repo_root/scripts/testguard-run.sh"
+if [ ! -f "$runner" ] || [ ! -x "$runner" ]; then
+	echo "FAIL: testguard runner not found or not executable: $runner" >&2
+	exit 1
+fi
 out=$(XPF_REQUIRE_NETNS=1 "$runner" "$GO" test -json=false -count=1 -v -run 7796 ./pkg/routing/ 2>&1)
 rc=$?
 

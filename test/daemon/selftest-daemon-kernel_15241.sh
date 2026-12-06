@@ -100,7 +100,23 @@ fi
 # cells into a failure (#15241 A58-06, #16470); without it an environment that
 # silently degrades would read green. unshare propagates the environment
 # into the namespace.
-runner="$(cd "$(dirname "$0")/../.." && pwd)/scripts/testguard-run.sh"
+# Resolve scripts/testguard-run.sh relative to $0 using POSIX parameter
+# expansion (no external dirname, which may be absent from a minimal PATH)
+# and fail closed if the runner is missing or non-executable (#19570).
+case "$0" in
+*/*) script_dir=${0%/*}; script_dir=${script_dir:-/} ;;
+*) script_dir=. ;;
+esac
+# shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd) || {
+	echo "FAIL: cannot resolve repo root from $0" >&2
+	exit 1
+}
+runner="$repo_root/scripts/testguard-run.sh"
+if [ ! -f "$runner" ] || [ ! -x "$runner" ]; then
+	echo "FAIL: testguard runner not found or not executable: $runner" >&2
+	exit 1
+fi
 out=$(XPF_REQUIRE_NETNS=1 "$runner" "$GO" test -json=false -count=1 -v -run 'TestHostInboundIngressZoneVerdictsOnRealKernel9637|TestHostInboundUnzonedIngressVerdictsOnRealKernel11409|TestHostInboundReinjectTunVerdicts9637|TestHostInboundSharedVRFMasterIngressAndFineDeny12034|TestLifelineSharedDenyAllVerdictsOnRealKernel12229|TestRIMemberSecureTunnelUnitBindsToVRF12087|TestMgmtDNSRulesSteerOnlyDefaultContextHostLookups11385|TestHostInboundDHCPManagementVRFDelivery12127|TestHostInboundDHCPManagementVRFColdBootProductionFence12127|TestHostInboundDHCPManagementVRFGapDelivery12127|TestReassertBindsTheFabricOverlayInTheKernel_9813|TestHostInputFenceLiveReadbackAndRestore9506|TestMgmtVRFReassertRepairsOutOfBandUnbindInKernel11448|TestBackupRouterSteadyStateOnKernel12583|TestBackupRouterFollowsGatewayMoveOnKernel12583|TestBackupRouterUnreachableGatewayFailsClosedOnKernel12583|TestBackupRouterLeavesNonManagementLinkOnKernel12583|TestBackupRouterRemovedOnKernel14972|TestMgmtStaticECMPLifecycleInKernel12539|TestMgmtStaticRouteAliasDeduplicationInstallsInKernel12084|TestMgmtStaticRouteResolvedGatewayAliasesInstallInKernel_12084|TestMgmtStaticRouteTolerantNoInstallActionInstallsGateway_12084|TestBareRIMemberEnslavesItsVLANChildren9754|TestBareCrossSpelledMemberEnslavesVLANChildrenInKernel10174|TestDashMemberEnslavesVLANChildInKernel9815|TestRIMemberIsReBoundInTheKernel_9813|TestRethRIMemberBindsLocalPhysicalInKernel12059|TestDirectVIPRenumberOnKernel18573|TestDirectVIPStampRoundTripsThroughTheKernel18573|TestDirectVIPPrefixOnlyRenumberOnKernel18573|TestKernelTruthDeclaresDriftOnAZeroHopOnlyTable18746|TestHandoffReverifyRefusesAZeroHopOnlyTable18746|TestLo0EmptyShellGuardFiresOnTheRealInstaller18746|TestLo0ImplicitDiscardExemptsVRFSlavesOnRealKernel18728|TestApplyFabricIPVLANNoPreBindDeleteInKernel_19150|TestTransitBarrierVRFSlavePinholeOnRealKernel18767|TestUnzonedVRFMemberNDISCDropOnRealKernel18767|TestMainChainVRFMemberNDPExceptDropOnRealKernel18767|TestAmbiguousVRFIngressDropPreservesLifelineCoMemberOnRealKernel18767' ./pkg/daemon/ 2>&1)
 rc=$?
 

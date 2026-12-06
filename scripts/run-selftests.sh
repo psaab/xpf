@@ -473,8 +473,8 @@ run_shell test/xsk-repro/selftest-probe-filter_6898.sh --selftest
 # one. This leg runs them under `unshare -rn`. SKIPs without go/unshare/ip or
 # where unprivileged user namespaces are unavailable.
 run_shell test/routing/selftest-rule-dscp_7796.sh
-# Eight hermetic fixtures pin the leg's post-run ip, by-name RUN/SKIP, and
-# `-json=false` guards; no Go build or netns.
+# Nine hermetic fixtures pin the leg's post-run ip, by-name RUN/SKIP,
+# `-json=false`, and testguard-runner guards; no Go build or netns.
 run_shell test/routing/selftest-rule-dscp-probes_7796.sh
 # #9812 (VAL-03/VAL-04): the routing real-kernel cells. The #9420 next-table
 # ingress-scope cell and the #9819 VRF-miss terminator cell are the kernel
@@ -485,7 +485,7 @@ run_shell test/routing/selftest-rule-dscp-probes_7796.sh
 # unprivileged user namespaces are unavailable.
 run_shell test/routing/selftest-routing-kernel_9812.sh
 # The probes pin missing-tool behavior and the -json=false argv contract.
-# Seven hermetic fixture cells: no Go build or netns.
+# Nine hermetic fixture cells: no Go build or netns.
 run_shell test/routing/selftest-routing-probes_9812.sh
 # #15241 (A58-06) + #16470: the daemon real-kernel cells. The #9637 ingress,
 # #11409 unzoned-ingress, #9637 reinject-TUN, #12034 shared-VRF, #12229
@@ -512,7 +512,7 @@ run_shell test/nftables/nftables-kernel-probes_18745-selftest.sh
 # fail fast on the shim's nesting limit. SKIPs without go.
 run_bash scripts/nftables-probes-shim-path-selftest.sh
 # The daemon probes pin missing-tool behavior and the -json=false argv contract.
-# Fifteen hermetic fixture cells: no Go build or netns.
+# Sixteen hermetic fixture cells: no Go build or netns.
 run_shell test/daemon/selftest-daemon-probes_15241.sh
 # #10771: prove the BPF leg's privilege contract with fake tools: without
 # passwordless sudo it SKIPs; when available, the compiled probe is invoked as
