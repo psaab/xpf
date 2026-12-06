@@ -209,7 +209,7 @@ func (m *Manager) ClearKernelUpgradeHold() {
 // ResetAllFailover clears manual failover on every redundancy group (rejoin as
 // eligible; the election + VRRP preempt rules then decide primary). Used by the
 // orchestrator rejoin (`xpfd upgrade kernel rejoin` / RejoinAndConfirm, which
-// resets every configured RG via the gRPC grpcCluster.ResetFailover) and by
+// resets every configured RG via the gRPC grpcCluster.KernelRejoin) and by
 // kernel self-recovery when an orchestrator crash left this node
 // orphaned-drained. It also clears any kernel-upgrade election hold,
 // SYNCHRONOUSLY, before the per-RG resets: the node must be election-eligible

@@ -1007,6 +1007,14 @@ func (m *Manager) ForceSecondary() error {
 		m.mu.Unlock()
 		return fmt.Errorf("peer not alive — cannot force secondary without active peer")
 	}
+	if m.kernelUpgradeHold {
+		reason := m.kernelUpgradeHoldReason
+		m.mu.Unlock()
+		if reason != "" {
+			return fmt.Errorf("kernel-upgrade election hold active (%s) — refusing ISSU force-secondary", reason)
+		}
+		return fmt.Errorf("kernel-upgrade election hold active — refusing ISSU force-secondary")
+	}
 	// Snapshot EVERY configured RG (including disabled) so membership/active
 	// revalidation covers the whole config, but RESERVE only active RGs —
 	// matching parent: disabled RGs are never demoted, so they must not block
@@ -1056,6 +1064,12 @@ func (m *Manager) ForceSecondary() error {
 
 	if !m.peerAlive {
 		return fmt.Errorf("peer not alive — cannot force secondary without active peer")
+	}
+	if m.kernelUpgradeHold {
+		if m.kernelUpgradeHoldReason != "" {
+			return fmt.Errorf("kernel-upgrade election hold active (%s) — refusing ISSU force-secondary", m.kernelUpgradeHoldReason)
+		}
+		return fmt.Errorf("kernel-upgrade election hold active — refusing ISSU force-secondary")
 	}
 	missing, superseded, _, changedSet := m.revalidateLocked(resv)
 	if len(missing) > 0 || changedSet {

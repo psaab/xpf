@@ -10662,8 +10662,14 @@ type GetClusterHAStateResponse struct {
 	SessionSyncWirePresent bool              `protobuf:"varint,10,opt,name=session_sync_wire_present,json=sessionSyncWirePresent,proto3" json:"session_sync_wire_present,omitempty"`
 	LocalSessionSyncWire   uint32            `protobuf:"varint,11,opt,name=local_session_sync_wire,json=localSessionSyncWire,proto3" json:"local_session_sync_wire,omitempty"`
 	RedundancyGroups       []*ClusterRGState `protobuf:"bytes,12,rep,name=redundancy_groups,json=redundancyGroups,proto3" json:"redundancy_groups,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Node-global kernel-upgrade election hold (#1930 INC-2 / #5682 / #19519).
+	// optional so a new CLI talking to a pre-#19519 daemon distinguishes
+	// "field absent" (fall back to `show chassis cluster status` text) from
+	// "explicitly not held".
+	KernelUpgradeHeld       *bool  `protobuf:"varint,13,opt,name=kernel_upgrade_held,json=kernelUpgradeHeld,proto3,oneof" json:"kernel_upgrade_held,omitempty"`
+	KernelUpgradeHoldReason string `protobuf:"bytes,14,opt,name=kernel_upgrade_hold_reason,json=kernelUpgradeHoldReason,proto3" json:"kernel_upgrade_hold_reason,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *GetClusterHAStateResponse) Reset() {
@@ -10778,6 +10784,20 @@ func (x *GetClusterHAStateResponse) GetRedundancyGroups() []*ClusterRGState {
 		return x.RedundancyGroups
 	}
 	return nil
+}
+
+func (x *GetClusterHAStateResponse) GetKernelUpgradeHeld() bool {
+	if x != nil && x.KernelUpgradeHeld != nil {
+		return *x.KernelUpgradeHeld
+	}
+	return false
+}
+
+func (x *GetClusterHAStateResponse) GetKernelUpgradeHoldReason() string {
+	if x != nil {
+		return x.KernelUpgradeHoldReason
+	}
+	return ""
 }
 
 var File_xpf_proto protoreflect.FileDescriptor
@@ -11582,7 +11602,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\x0elocal_priority\x18\n" +
 	" \x01(\x05R\rlocalPriority\x12#\n" +
 	"\rpeer_priority\x18\v \x01(\x05R\fpeerPriority\x12)\n" +
-	"\x10monitor_failures\x18\f \x03(\tR\x0fmonitorFailures\"\x82\x05\n" +
+	"\x10monitor_failures\x18\f \x03(\tR\x0fmonitorFailures\"\x8c\x06\n" +
 	"\x19GetClusterHAStateResponse\x12\"\n" +
 	"\rlocal_node_id\x18\x01 \x01(\x05R\vlocalNodeId\x12\x1d\n" +
 	"\n" +
@@ -11600,10 +11620,13 @@ const file_xpf_proto_rawDesc = "" +
 	"\x19session_sync_wire_present\x18\n" +
 	" \x01(\bR\x16sessionSyncWirePresent\x125\n" +
 	"\x17local_session_sync_wire\x18\v \x01(\rR\x14localSessionSyncWire\x12C\n" +
-	"\x11redundancy_groups\x18\f \x03(\v2\x16.xpf.v1.ClusterRGStateR\x10redundancyGroupsB\x14\n" +
+	"\x11redundancy_groups\x18\f \x03(\v2\x16.xpf.v1.ClusterRGStateR\x10redundancyGroups\x123\n" +
+	"\x13kernel_upgrade_held\x18\r \x01(\bH\x03R\x11kernelUpgradeHeld\x88\x01\x01\x12;\n" +
+	"\x1akernel_upgrade_hold_reason\x18\x0e \x01(\tR\x17kernelUpgradeHoldReasonB\x14\n" +
 	"\x12_local_ha_protocolB\x13\n" +
 	"\x11_peer_ha_protocolB\x19\n" +
-	"\x17_peer_session_sync_wire*M\n" +
+	"\x17_peer_session_sync_wireB\x16\n" +
+	"\x14_kernel_upgrade_held*M\n" +
 	"\fConfigFormat\x12\x10\n" +
 	"\fHIERARCHICAL\x10\x00\x12\a\n" +
 	"\x03SET\x10\x01\x12\b\n" +

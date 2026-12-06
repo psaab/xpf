@@ -5212,10 +5212,17 @@ Cells:
   state, weight recalc — still runs; the election stays held). The hold
   is released only by the promotion-marker reconcile
   (`ClearKernelUpgradeHold`), by `ResetAllFailover` (the orchestrator
-  rejoin via `xpfd upgrade kernel rejoin` / kernel self-recovery, which
-  clears it synchronously before the per-RG resets, preserving the
-  never-both-down property at the all-RG scope), or by the reboot to
-  known-good where it is never re-set.
+  rejoin via `xpfd upgrade kernel rejoin` / `RejoinAndConfirm` ->
+  `KernelRejoin` / `cluster-rejoin` and kernel self-recovery, which clears it
+  synchronously before the per-RG resets, preserving the never-both-down
+  property at the all-RG scope), or by the reboot to known-good where it is
+  never re-set. Binary `xpfd upgrade --rolling` / `--rollback --rolling`
+  failbacks and rejoin issue per-RG `cluster-failover-reset:<rg>`
+  (`ResetFailover`) instead of `cluster-rejoin`, `HAState` /
+  `GetClusterHAState` expose `KernelUpgradeHeld` and
+  `KernelUpgradeHoldReason` so rolling drivers refuse held nodes up front and
+  never confirm `LocalRejoinComplete` while held, and `ForceSecondary` refuses
+  server-side while `kernelUpgradeHold` is active (#19519).
 - **Removing an RG must stop its armed hold timer (#5245).** `SetRGReady`
   arms a per-RG `time.AfterFunc` takeover-hold timer whose closure captures
   the `*RedundancyGroupState` and re-runs election on expiry. `UpdateConfig`'s

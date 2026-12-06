@@ -109,7 +109,11 @@ func (b *managerBridge12175) SessionSyncWireCompatible() (bool, string, error) {
 	return true, "test pair wire-compatible", nil
 }
 func (b *managerBridge12175) PeerTakeoverReady() (bool, error) { return b.peerReady, nil }
-func (b *managerBridge12175) ForceSecondary() error            { return b.m.ForceSecondary() }
+func (b *managerBridge12175) KernelUpgradeHeld() (bool, string, error) {
+	st := b.m.HAState()
+	return st.KernelUpgradeHeld, st.KernelUpgradeHoldReason, nil
+}
+func (b *managerBridge12175) ForceSecondary() error { return b.m.ForceSecondary() }
 func (b *managerBridge12175) DrainComplete() (bool, error) {
 	b.drainPolls++
 	return b.drainPolls >= b.drainAfter, nil
@@ -122,6 +126,10 @@ func (b *managerBridge12175) ResetFailover() error {
 		}
 	}
 	return nil
+}
+func (b *managerBridge12175) KernelRejoin() error {
+	b.resetCalls++
+	return b.m.ResetAllFailover()
 }
 func (b *managerBridge12175) LocalPrimary() (bool, error) { return b.m.IsLocalPrimaryAny(), nil }
 func (b *managerBridge12175) LocalAllSecondary() (bool, error) {
@@ -143,6 +151,9 @@ func (b *managerBridge12175) LocalAllSecondary() (bool, error) {
 }
 func (b *managerBridge12175) LocalRejoinComplete() (bool, error) {
 	b.rejoinChecks++
+	if b.m.KernelUpgradeHeld() {
+		return false, nil
+	}
 	for _, st := range b.m.GroupStates() {
 		if st.ManualFailover || st.Weight == 0 {
 			return false, nil

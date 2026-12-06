@@ -1819,4 +1819,10 @@ message GetClusterHAStateResponse {
   bool session_sync_wire_present = 10;
   uint32 local_session_sync_wire = 11;
   repeated ClusterRGState redundancy_groups = 12;
+  // Node-global kernel-upgrade election hold (#1930 INC-2 / #5682 / #19519).
+  // optional so a new CLI talking to a pre-#19519 daemon distinguishes
+  // "field absent" (fall back to `show chassis cluster status` text) from
+  // "explicitly not held".
+  optional bool kernel_upgrade_held = 13;
+  string kernel_upgrade_hold_reason = 14;
 }

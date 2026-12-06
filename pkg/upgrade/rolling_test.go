@@ -68,6 +68,12 @@ type fakeCluster struct {
 	// run the full pre-demotion drain.
 	allSecondary    bool
 	allSecondaryErr error
+	// #19519 seams: node-global kernel-upgrade election hold state and
+	// separation of binary ResetFailover from kernel KernelRejoin.
+	kernelUpgradeHeld       bool
+	kernelUpgradeHoldReason string
+	kernelUpgradeHoldErr    error
+	kernelRejoinCalled      bool
 }
 
 func (f *fakeCluster) PeerAlive() (bool, error) { return f.peerAlive, f.peerAliveErr }
@@ -114,12 +120,25 @@ func (f *fakeCluster) SessionSyncWireCompatible() (bool, string, error) {
 	return true, "peer session-sync wire version matches", nil
 }
 func (f *fakeCluster) PeerTakeoverReady() (bool, error) { return f.peerReady, nil }
-func (f *fakeCluster) ForceSecondary() error            { f.forced = true; return nil }
+func (f *fakeCluster) KernelUpgradeHeld() (bool, string, error) {
+	return f.kernelUpgradeHeld, f.kernelUpgradeHoldReason, f.kernelUpgradeHoldErr
+}
+func (f *fakeCluster) ForceSecondary() error { f.forced = true; return nil }
 func (f *fakeCluster) DrainComplete() (bool, error) {
 	f.drainPolls++
 	return f.drainPolls >= f.drainAfter, nil
 }
-func (f *fakeCluster) ResetFailover() error        { f.resetCalled = true; return f.resetErr }
+func (f *fakeCluster) ResetFailover() error { f.resetCalled = true; return f.resetErr }
+func (f *fakeCluster) KernelRejoin() error {
+	f.kernelRejoinCalled = true
+	f.resetCalled = true
+	if f.resetErr != nil {
+		return f.resetErr
+	}
+	f.kernelUpgradeHeld = false
+	f.kernelUpgradeHoldReason = ""
+	return nil
+}
 func (f *fakeCluster) LocalPrimary() (bool, error) { return f.localPri, nil }
 func (f *fakeCluster) LocalAllSecondary() (bool, error) {
 	if f.allSecondaryErr != nil {
@@ -131,6 +150,9 @@ func (f *fakeCluster) LocalRejoinComplete() (bool, error) {
 	f.rejoinChecks++
 	if f.rejoinErr != nil {
 		return false, f.rejoinErr
+	}
+	if f.kernelUpgradeHeld {
+		return false, nil
 	}
 	return !f.rejoinIncomplete, nil
 }

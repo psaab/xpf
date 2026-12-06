@@ -3,11 +3,13 @@ package upgrade
 import (
 	"context"
 	"fmt"
+	"sort"
+	"time"
+
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"time"
 
 	"github.com/psaab/xpf/pkg/authz"
 	"github.com/psaab/xpf/pkg/cluster"
@@ -37,6 +39,10 @@ import (
 type grpcCluster struct {
 	addr        string
 	dialTimeout time.Duration
+	// dialFn is a test seam allowing direct injection of a clusterActionClient
+	// (e.g. backed by a real cluster.Manager + grpcapi handler) without needing
+	// a UID-0 loopback socket (#19519). Nil in production -> g.dial().
+	dialFn func() (clusterActionClient, func(), error)
 }
 
 // NewCLICluster returns a RollingCluster driving the SELECTED systemd unit's
@@ -111,8 +117,15 @@ func (g *grpcCluster) actionCtx(action string, activeRGCount int) (context.Conte
 	return context.WithTimeout(context.Background(), timeout)
 }
 
+func (g *grpcCluster) client() (clusterActionClient, func(), error) {
+	if g.dialFn != nil {
+		return g.dialFn()
+	}
+	return g.dial()
+}
+
 func (g *grpcCluster) systemAction(action string) error {
-	cli, closeFn, err := g.dial()
+	cli, closeFn, err := g.client()
 	if err != nil {
 		return err
 	}
@@ -135,17 +148,63 @@ type haStateClient interface {
 	ShowText(ctx context.Context, in *pb.ShowTextRequest, opts ...grpc.CallOption) (*pb.ShowTextResponse, error)
 }
 
+// clusterActionClient extends haStateClient with SystemAction so reset /
+// kernel-rejoin flows can be unit-tested over an in-process client seam
+// (#19519).
+type clusterActionClient interface {
+	haStateClient
+	SystemAction(ctx context.Context, in *pb.SystemActionRequest, opts ...grpc.CallOption) (*pb.SystemActionResponse, error)
+}
+
 // haState fetches the typed HA state. Only codes.Unimplemented (a
 // pre-#17095 daemon) falls back to the text parsers; every other error
 // is returned so an unreadable instrument refuses rather than being
 // re-judged through a second, text-shaped opinion.
 func (g *grpcCluster) haState() (*pb.GetClusterHAStateResponse, error) {
-	cli, closeFn, err := g.dial()
+	cli, closeFn, err := g.client()
 	if err != nil {
 		return nil, err
 	}
 	defer closeFn()
 	return haStateFromClient(cli, g.ctx)
+}
+
+// haStateWithHold fetches the typed HA state and ensures the node-global
+// kernel-upgrade hold fields are populated even during a rolling skew window
+// against an older daemon that implements GetClusterHAState (#17095) without
+// the #19519 kernel_upgrade_held field.
+func (g *grpcCluster) haStateWithHold() (*pb.GetClusterHAStateResponse, error) {
+	cli, closeFn, err := g.client()
+	if err != nil {
+		return nil, err
+	}
+	defer closeFn()
+	return haStateWithHoldFromClient(cli, g.ctx)
+}
+
+func haStateWithHoldFromClient(cli haStateClient, ctxFn func() (context.Context, context.CancelFunc)) (*pb.GetClusterHAStateResponse, error) {
+	st, err := haStateFromClient(cli, ctxFn)
+	if err != nil {
+		return nil, err
+	}
+	if st.KernelUpgradeHeld != nil {
+		return st, nil
+	}
+	// Skew window (#19519): a daemon that implements GetClusterHAState
+	// (#17095) but predates #19519 leaves kernel_upgrade_held unset (nil).
+	// Read `show chassis cluster status`, which has rendered the node-global
+	// "Held secondary: <reason>" line since #6495, so a new CLI still sees
+	// an active kernel-upgrade hold on an older running daemon before cutover.
+	ctx, cancel := ctxFn()
+	resp, serr := cli.ShowText(ctx, &pb.ShowTextRequest{Topic: "chassis-cluster-status"})
+	cancel()
+	if serr != nil {
+		return nil, fmt.Errorf("read chassis-cluster-status for kernel-upgrade hold: %w", serr)
+	}
+	held, reason := parseKernelUpgradeHold(resp.GetOutput())
+	st.KernelUpgradeHeld = &held
+	st.KernelUpgradeHoldReason = reason
+	return st, nil
 }
 
 func haStateFromClient(cli haStateClient, ctxFn func() (context.Context, context.CancelFunc)) (*pb.GetClusterHAStateResponse, error) {
@@ -337,36 +396,100 @@ func peerTakeoverReadyFromState(st *pb.GetClusterHAStateResponse) bool {
 	return true
 }
 
+func (g *grpcCluster) KernelUpgradeHeld() (bool, string, error) {
+	st, err := g.haStateWithHold()
+	if err != nil {
+		return false, "", err
+	}
+	return st.GetKernelUpgradeHeld(), st.GetKernelUpgradeHoldReason(), nil
+}
+
 func (g *grpcCluster) ForceSecondary() error {
 	// Non-interactive demote via the documented automation path.
 	return g.systemAction("in-service-upgrade")
 }
 
 func (g *grpcCluster) ResetFailover() error {
-	// The orchestrator rejoin is a NODE rejoin, not a set of per-RG
-	// resets: it must clear every configured RG's manual failover AND the
-	// node-global kernel-upgrade election hold, synchronously (#15239,
-	// A56-01). The single `cluster-rejoin` action does exactly that
-	// (Manager.ResetAllFailover). Fail closed on the action error:
-	// RejoinAndConfirm's per-RG readback (LocalRejoinComplete,
-	// #5044/#5138) then refuses to confirm, so the roll stops instead of
-	// advancing to drain the peer.
+	// #19519 (residual of #15239): binary rolling failbacks and post-cut
+	// rejoin must ONLY clear manual failover on each configured RG — they
+	// must NEVER send `cluster-rejoin` (`Manager.ResetAllFailover`), which
+	// unconditionally clears the node-global kernel-upgrade election hold.
+	// Enumerate configured RGs from HA state in deterministic ascending order
+	// (RG0 before data RGs) and issue per-RG `cluster-failover-reset:<rg>`,
+	// which preserves `kernelUpgradeHold` on both current and pre-#19519
+	// daemons (#15239).
+	cli, closeFn, err := g.client()
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	return resetManualFailoverWithClient(cli, g.ctx, g.actionCtx)
+}
+
+func resetManualFailoverWithClient(
+	cli clusterActionClient,
+	ctxFn func() (context.Context, context.CancelFunc),
+	actionCtxFn func(action string, activeRGCount int) (context.Context, context.CancelFunc),
+) error {
+	st, err := haStateFromClient(cli, ctxFn)
+	if err != nil {
+		return fmt.Errorf("reset failover: %w", err)
+	}
+	groups := st.GetRedundancyGroups()
+	if len(groups) == 0 {
+		return fmt.Errorf("reset failover: no redundancy groups in cluster HA state")
+	}
+	rgIDs := make([]int, 0, len(groups))
+	seen := make(map[int]struct{}, len(groups))
+	for _, rg := range groups {
+		id := int(rg.GetId())
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		rgIDs = append(rgIDs, id)
+	}
+	sort.Ints(rgIDs)
+	for _, id := range rgIDs {
+		action := fmt.Sprintf("cluster-failover-reset:%d", id)
+		ctx, cancel := actionCtxFn(action, len(rgIDs))
+		_, err := cli.SystemAction(ctx, &pb.SystemActionRequest{Action: action})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("reset failover for redundancy group %d: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func (g *grpcCluster) KernelRejoin() error {
+	// The kernel-channel orchestrator rejoin (`xpfd upgrade kernel rejoin` /
+	// RejoinAndConfirm) is a verified NODE rejoin: it clears every configured
+	// RG's manual failover AND the node-global kernel-upgrade election hold,
+	// synchronously (#15239, A56-01; separated from binary rolling in #19519).
+	// Fail closed on the action error: RejoinAndConfirm's per-RG readback
+	// (LocalRejoinComplete, #5044/#5138) then refuses to confirm, so the roll
+	// stops instead of advancing to drain the peer.
 	return g.systemAction("cluster-rejoin")
 }
 
 // LocalRejoinComplete reports whether the local node has left the
-// ForceSecondary drain for EVERY configured redundancy group (#5138):
-// every RG in the typed state has weight > 0. ForceSecondary pins
-// weight 0; ResetFailover restores it via re-election, so a configured
-// RG still at weight 0 — or an empty RG set — is NOT yet rejoined.
+// ForceSecondary drain for EVERY configured redundancy group (#5138) AND is
+// not held secondary by a node-global kernel-upgrade election hold (#19519):
+// every RG in the typed state has weight > 0 and kernel_upgrade_held is false.
+// ForceSecondary pins weight 0; kernelUpgradeHold keeps local rg.Weight
+// untouched while holding the node secondary, so a held node is NOT rejoined.
 func (g *grpcCluster) LocalRejoinComplete() (bool, error) {
-	st, err := g.haState()
+	st, err := g.haStateWithHold()
 	return localRejoinCompleteFromState(st, err)
 }
 
 func localRejoinCompleteFromState(st *pb.GetClusterHAStateResponse, stateErr error) (bool, error) {
 	if stateErr != nil {
 		return false, fmt.Errorf("read cluster HA state for per-RG rejoin: %w", stateErr)
+	}
+	if st.GetKernelUpgradeHeld() {
+		return false, nil
 	}
 	groups := st.GetRedundancyGroups()
 	if len(groups) == 0 {

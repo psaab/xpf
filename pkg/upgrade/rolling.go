@@ -157,15 +157,27 @@ type RollingCluster interface {
 	// (peer healthy, interface monitors green, not blocked by a hold) —
 	// checked BEFORE demoting the local node so VIPs are never stranded.
 	PeerTakeoverReady() (bool, error)
+	// KernelUpgradeHeld reports whether the local node is currently held
+	// SECONDARY by the node-global kernel-upgrade election hold (#1930 INC-2 /
+	// #5682 / #19519), along with its operator-facing reason when held.
+	KernelUpgradeHeld() (bool, string, error)
 	// ForceSecondary demotes the local node (ISSU drain start).
 	ForceSecondary() error
 	// DrainComplete reports whether the STRONG drain predicate holds:
 	// (a) peer owns the RGs (peer PRIMARY), (b) local VRRP is BACKUP with
 	// no VIPs, (c) local rg_active is false, (d) sync clean.
 	DrainComplete() (bool, error)
-	// ResetFailover clears the manual failover and resumes normal election
-	// (failback / let the upgraded node rejoin election).
+	// ResetFailover clears manual failover on every configured redundancy
+	// group WITHOUT clearing any node-global kernel-upgrade election hold
+	// (#19519). Used by binary rolling failbacks/rejoin and drain-timeout
+	// abort so they never silently un-hold an unverified candidate kernel or
+	// fail-closed unreadable-journal hold.
 	ResetFailover() error
+	// KernelRejoin resets manual failover on every configured redundancy group
+	// AND synchronously clears the node-global kernel-upgrade election hold
+	// (`cluster-rejoin` -> Manager.ResetAllFailover, #15239 / #19519). Used
+	// ONLY by `xpfd upgrade kernel rejoin` (RejoinAndConfirm).
+	KernelRejoin() error
 	// LocalPrimary reports whether the local node currently owns the RGs
 	// (used by the controlled-promotion forward-verify).
 	LocalPrimary() (bool, error)
@@ -484,6 +496,9 @@ func rollingRollbackNeedsDrain(r *Runner, cl RollingCluster, j *Journal) (bool, 
 			exe, j.State, j.TargetVersion, j.PreviousVersion, perr, r.cfg.Unit)
 	}
 	if passive {
+		if err := checkNotKernelUpgradeHeld("", cl); err != nil {
+			return false, err
+		}
 		r.logf("rolling rollback: %s journal (%s -> %s); local node is explicitly confirmed secondary with peer primary on every RG, skipping pre-demotion cluster drain",
 			j.State, j.TargetVersion, j.PreviousVersion)
 		return false, nil
@@ -535,6 +550,9 @@ func runRollingRollbackWith(r *Runner, cl RollingCluster, rc RollingConfig, targ
 		if !synced {
 			return fmt.Errorf("rolling rollback: session sync not established — draining now would drop connections; aborting")
 		}
+		if err := checkNotKernelUpgradeHeld("rolling rollback", cl); err != nil {
+			return err
+		}
 		// #14991: the rollback TARGET binary (versions/<to>/xpfd) is the build
 		// that must interoperate with the still-running peer after the cut —
 		// not the currently running local daemon the legacy checks below
@@ -576,7 +594,11 @@ func runRollingRollbackWith(r *Runner, cl RollingCluster, rc RollingConfig, targ
 			}
 			rejoined, rerr := cl.LocalRejoinComplete()
 			if rerr != nil || !rejoined {
-				return fmt.Errorf("rolling rollback: strong drain predicate not satisfied; failback acknowledged but local rejoin is not confirmed: %w", err)
+				note := ""
+				if rerr == nil {
+					note = kernelHoldNote(cl)
+				}
+				return fmt.Errorf("rolling rollback: strong drain predicate not satisfied; failback acknowledged but local rejoin is not confirmed%s: %w", note, err)
 			}
 			return fmt.Errorf("rolling rollback: strong drain predicate not satisfied; aborted WITHOUT cutting: %w", err)
 		}
@@ -642,6 +664,40 @@ func failbackAfterRollbackRefusal(cl RollingCluster, cause error) error {
 	return failbackAfterRefusal(cl, cause, "single-node rollback")
 }
 
+// checkNotKernelUpgradeHeld refuses a drain/cut before ForceSecondary when the
+// local node is under the node-global kernel-upgrade election hold (#19519).
+// Fails closed on transport/read errors.
+func checkNotKernelUpgradeHeld(op string, cl RollingCluster) error {
+	prefix := ""
+	if op != "" {
+		prefix = op + ": "
+	}
+	held, reason, err := cl.KernelUpgradeHeld()
+	if err != nil {
+		return fmt.Errorf("%scheck kernel-upgrade election hold: %w", prefix, err)
+	}
+	if held {
+		if reason == "" {
+			reason = "kernel-upgrade election hold active"
+		}
+		return fmt.Errorf("%slocal node is held secondary by kernel-upgrade election hold (%s) — refusing to proceed while kernel promotion/recovery is unresolved", prefix, reason)
+	}
+	return nil
+}
+
+// kernelHoldNote returns a diagnostic suffix when a failed LocalRejoinComplete
+// readback is explained by an active (preserved) kernel-upgrade election hold.
+func kernelHoldNote(cl RollingCluster) string {
+	held, reason, err := cl.KernelUpgradeHeld()
+	if err != nil || !held {
+		return ""
+	}
+	if reason == "" {
+		reason = "kernel-upgrade election hold active"
+	}
+	return fmt.Sprintf(" (kernel-upgrade election hold active and preserved: %s)", reason)
+}
+
 func failbackAfterRefusal(cl RollingCluster, cause error, what string) error {
 	if resetErr := cl.ResetFailover(); resetErr != nil {
 		return fmt.Errorf("rolling: %s refused before STOP AND "+
@@ -654,9 +710,13 @@ func failbackAfterRefusal(cl RollingCluster, cause error, what string) error {
 		if readbackErr != nil {
 			joined = errors.Join(cause, readbackErr)
 		}
+		note := ""
+		if readbackErr == nil {
+			note = kernelHoldNote(cl)
+		}
 		return fmt.Errorf("rolling: %s refused before STOP; failback "+
 			"acknowledged but local rejoin is not confirmed (local-rejoined=%v "+
-			"readback-error=%v): %w", what, rejoined, readbackErr, joined)
+			"readback-error=%v)%s: %w", what, rejoined, readbackErr, note, joined)
 	}
 	return fmt.Errorf("rolling: %s refused before STOP; failback "+
 		"confirmed by per-RG readback: %w", what, cause)
@@ -697,6 +757,12 @@ func runRollingWith(r *Runner, cl RollingCluster, rc RollingConfig) (err error) 
 	if !synced {
 		return fmt.Errorf("rolling: session sync not established — draining now would " +
 			"drop connections; aborting (resolve sync or use image-replace)")
+	}
+	// #19519 (residual of #15239): refuse a binary rolling upgrade while the
+	// local node is under the node-global kernel-upgrade election hold
+	// (unpromoted candidate trial or #5682 fail-closed unreadable journal).
+	if err := checkNotKernelUpgradeHeld("rolling", cl); err != nil {
+		return err
 	}
 	// #14991: judge the STAGED target binary against the still-running
 	// peer, not the running local daemon/CLI pair. Resolve the same pinned
@@ -806,12 +872,16 @@ func runRollingWith(r *Runner, cl RollingCluster, rc RollingConfig) (err error) 
 		// make a failing path slower and able to hang.
 		rejoined, rerr := cl.LocalRejoinComplete()
 		if rerr != nil || !rejoined {
+			note := ""
+			if rerr == nil {
+				note = kernelHoldNote(cl)
+			}
 			return fmt.Errorf("rolling: strong drain predicate not satisfied within %s "+
 				"(peer-primary / local-VRRP-backup / rg_active-false / sync-clean); "+
 				"failback was ACKNOWLEDGED but this node has NOT resumed ownership of "+
-				"every redundancy group (local-rejoined=%v readback-error=%v) — it is "+
+				"every redundancy group (local-rejoined=%v readback-error=%v)%s — it is "+
 				"NOT forwarding for at least one RG and operator attention is needed: %w",
-				rc.DrainDeadline, rejoined, rerr, err)
+				rc.DrainDeadline, rejoined, rerr, note, err)
 		}
 		return fmt.Errorf("rolling: strong drain predicate not satisfied within %s "+
 			"(peer-primary / local-VRRP-backup / rg_active-false / sync-clean); "+
@@ -887,6 +957,14 @@ func runRollingWith(r *Runner, cl RollingCluster, rc RollingConfig) (err error) 
 	//    The forward-verify is the natural post-promotion check the external
 	//    driver runs (controlled promotion, never while passive).
 	if err := rejoinAndConfirm(cl, rc.RejoinDeadline, rc.PollInterval, logf, rc.ProgressInterval); err != nil {
+		if errors.Is(err, errKernelUpgradeHoldPreserved) {
+			return fmt.Errorf("rolling: local node did not rejoin election after the cut "+
+				"within %s — leaving it secondary with the kernel-upgrade election hold "+
+				"preserved; the driver MUST NOT advance to the peer; inspect "+
+				"`show chassis cluster status` and complete or abort the active "+
+				"kernel-upgrade hold before rejoining: %w",
+				rc.RejoinDeadline, err)
+		}
 		return fmt.Errorf("rolling: local node did not rejoin election after the cut "+
 			"within %s — leaving it secondary; the driver MUST NOT advance to the peer "+
 			"(draining it would leave a redundancy group with no primary on either "+

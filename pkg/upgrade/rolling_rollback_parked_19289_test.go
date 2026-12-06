@@ -84,6 +84,13 @@ func (c *daemonAwareCluster) PeerTakeoverReady() (bool, error) {
 	return c.fakeCluster.PeerTakeoverReady()
 }
 
+func (c *daemonAwareCluster) KernelUpgradeHeld() (bool, string, error) {
+	if err := c.recordAndCheck("KernelUpgradeHeld"); err != nil {
+		return false, "", err
+	}
+	return c.fakeCluster.KernelUpgradeHeld()
+}
+
 func (c *daemonAwareCluster) ForceSecondary() error {
 	if err := c.recordAndCheck("ForceSecondary"); err != nil {
 		return err
@@ -103,6 +110,13 @@ func (c *daemonAwareCluster) ResetFailover() error {
 		return err
 	}
 	return c.fakeCluster.ResetFailover()
+}
+
+func (c *daemonAwareCluster) KernelRejoin() error {
+	if err := c.recordAndCheck("KernelRejoin"); err != nil {
+		return err
+	}
+	return c.fakeCluster.KernelRejoin()
 }
 
 func (c *daemonAwareCluster) LocalPrimary() (bool, error) {

@@ -106,6 +106,9 @@ func haStateFromText(info, st string) (*pb.GetClusterHAStateResponse, error) {
 		pr := uint32(peer)
 		resp.PeerHaProtocol = &pr
 	}
+	kernelHeld, kernelHoldReason := parseKernelUpgradeHold(st)
+	resp.KernelUpgradeHeld = &kernelHeld
+	resp.KernelUpgradeHoldReason = kernelHoldReason
 	weights := parseLocalRGWeights(info)
 	takeoverBlock, takeoverKnown := peerTakeoverBlockers(info)
 	for _, id := range parseRGIDs(st) {
@@ -129,6 +132,17 @@ func haStateFromText(info, st string) (*pb.GetClusterHAStateResponse, error) {
 		resp.RedundancyGroups = append(resp.RedundancyGroups, rg)
 	}
 	return resp, nil
+}
+
+func parseKernelUpgradeHold(st string) (bool, string) {
+	const prefix = "held secondary:"
+	for _, line := range strings.Split(st, "\n") {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(l), prefix) {
+			return true, strings.TrimSpace(l[len(prefix):])
+		}
+	}
+	return false, ""
 }
 
 func isUnknownWireLine(st string) bool {

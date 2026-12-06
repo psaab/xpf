@@ -905,6 +905,22 @@ state machines are untouched.
    of "rejoined". On failure the node is left secondary and the error tells
    the driver explicitly not to advance to the peer.
 
+   **#19519 (residual of #15239)**: binary `xpfd upgrade --rolling` and
+   `--rollback --rolling` (plus `DrainAndConfirm`) now check the node-global
+   kernel-upgrade election hold (`HAState.KernelUpgradeHeld` /
+   `GetClusterHAState.kernel_upgrade_held`, falling back to `show chassis
+   cluster status`'s `Held secondary:` line on pre-#19519 daemons) BEFORE
+   demotion and refuse while a candidate trial or `#5682` fail-closed hold is
+   active; `Manager.ForceSecondary` also refuses server-side. Binary rolling
+   failbacks and step 7 rejoin call `ResetFailover()` — per-RG
+   `cluster-failover-reset:<rg>` in ascending RG order, which preserves
+   `kernelUpgradeHold` — and NEVER send `cluster-rejoin`. Only the kernel
+   channel's `xpfd upgrade kernel rejoin` (`RejoinAndConfirm` ->
+   `KernelRejoin()`) invokes `cluster-rejoin` (`Manager.ResetAllFailover`).
+   `LocalRejoinComplete()` likewise returns false whenever
+   `kernel_upgrade_held` is true, so a held node (e.g. re-armed on restart) is
+   never misreported as rejoined.
+
 ### Rejoin deadline (`--rejoin-deadline`, #18415)
 
 `RejoinDeadline` bounds EACH of the two post-cut waits separately: step 6

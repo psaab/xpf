@@ -57,6 +57,11 @@ func DrainAndConfirm(cl RollingCluster, deadline time.Duration, allowMixedHA boo
 			"(draining now would hand the RGs to a peer that has not received " +
 			"this node's sessions and blackhole established flows)")
 	}
+	// #19519: refuse to drain a node that is already under the node-global
+	// kernel-upgrade election hold (candidate trial or #5682 fail-closed hold).
+	if err := checkNotKernelUpgradeHeld("kernel drain", cl); err != nil {
+		return err
+	}
 	// HAProtocolCompatible is EXACT-equality (local==peer). For the LANE-1
 	// kernel roll the cluster is single-version, so equality is correct. For the
 	// LANE-2 image-roll the mixed-base gate has ALREADY validated window-compat
@@ -139,10 +144,14 @@ func DrainAndConfirm(cl RollingCluster, deadline time.Duration, allowMixedHA boo
 			// returns nil.
 			rejoined, rerr := cl.LocalRejoinComplete()
 			if rerr != nil || !rejoined {
+				note := ""
+				if rerr == nil {
+					note = kernelHoldNote(cl)
+				}
 				return fmt.Errorf("drain did not complete within %s AND the failback was "+
 					"ACKNOWLEDGED but this node has NOT resumed ownership of every "+
-					"redundancy group (local-rejoined=%v readback-error=%v) — operator "+
-					"attention needed (drain error: %v)", deadline, rejoined, rerr, derr)
+					"redundancy group (local-rejoined=%v readback-error=%v)%s — operator "+
+					"attention needed (drain error: %v)", deadline, rejoined, rerr, note, derr)
 			}
 			if derr != nil {
 				return fmt.Errorf("drain did not complete within %s (failed back, CONFIRMED; last error: %w)", deadline, derr)
@@ -174,19 +183,38 @@ func sleepBounded(dl time.Time, interval time.Duration) {
 	time.Sleep(interval)
 }
 
-// RejoinAndConfirm confirms inbound bulk state before clearing the local
-// ForceSecondary hold, then confirms election eligibility after the reset.
-// The node must remain held secondary while the restarted daemon's session
-// table is incomplete: resetting first would let election promote it before
-// #10261's late bulk flow arrives.
-func RejoinAndConfirm(cl RollingCluster, deadline time.Duration) error {
-	return rejoinAndConfirm(cl, deadline, drainPollInterval, nil, 0)
+// errKernelUpgradeHoldPreserved marks a binary rolling rejoin timeout whose
+// local-rejoined=false readback is caused by a preserved node-global
+// kernel-upgrade election hold (#19519). Callers inspect it so they do NOT
+// advise the operator to blindly run `xpfd upgrade kernel rejoin` (which would
+// clear the hold).
+var errKernelUpgradeHoldPreserved = errors.New("kernel-upgrade election hold preserved")
+
+type kernelHoldPreservedError struct {
+	cause error
 }
 
-// rejoinAndConfirm shares the bounded rejoin state machine with rolling
-// upgrades, whose RollingConfig supplies a testable and operator-selected poll
-// cadence. The deadline begins once and bounds both the bulk-prime wait and
-// the post-reset per-RG confirmation.
+func (e *kernelHoldPreservedError) Error() string { return e.cause.Error() }
+func (e *kernelHoldPreservedError) Unwrap() []error {
+	return []error{e.cause, errKernelUpgradeHoldPreserved}
+}
+
+// RejoinAndConfirm confirms inbound bulk state before clearing the local
+// ForceSecondary hold AND the node-global kernel-upgrade election hold
+// (`xpfd upgrade kernel rejoin` -> KernelRejoin / `cluster-rejoin`), then
+// confirms election eligibility after the reset. The node must remain held
+// secondary while the restarted daemon's session table is incomplete:
+// resetting first would let election promote it before #10261's late bulk flow
+// arrives.
+func RejoinAndConfirm(cl RollingCluster, deadline time.Duration) error {
+	return rejoinAndConfirmWith(cl, deadline, drainPollInterval, nil, 0, true)
+}
+
+// rejoinAndConfirm shares the bounded rejoin state machine with binary rolling
+// upgrades/rollbacks, whose RollingConfig supplies a testable and
+// operator-selected poll cadence. Unlike RejoinAndConfirm (the kernel-channel
+// rejoin), binary rolling calls ResetFailover (per-RG reset) and NEVER clears
+// any node-global kernel-upgrade election hold (#19519).
 //
 // #18415: when logf is non-nil, a progress line (phase, elapsed against the
 // deadline, the four predicates and the last errors) is logged every
@@ -194,6 +222,11 @@ func RejoinAndConfirm(cl RollingCluster, deadline time.Duration) error {
 // roll's RejoinAndConfirm passes nil and stays as before.
 func rejoinAndConfirm(cl RollingCluster, deadline, pollInterval time.Duration,
 	logf func(format string, args ...any), progressEvery time.Duration) error {
+	return rejoinAndConfirmWith(cl, deadline, pollInterval, logf, progressEvery, false)
+}
+
+func rejoinAndConfirmWith(cl RollingCluster, deadline, pollInterval time.Duration,
+	logf func(format string, args ...any), progressEvery time.Duration, clearKernelHold bool) error {
 	dl := time.Now().Add(deadline)
 	if pollInterval <= 0 {
 		pollInterval = drainPollInterval
@@ -201,6 +234,8 @@ func rejoinAndConfirm(cl RollingCluster, deadline, pollInterval time.Duration,
 	progress := newWaitProgress(logf, "rejoin, held secondary until the inbound bulk prime completes",
 		"", deadline, progressEvery)
 	var lastAErr, lastSErr, lastBErr, lastRErr error
+	var lastHeld bool
+	var lastHoldReason string
 	timeout := func(alive, synced, bulkPrimed, rejoined bool) error {
 		base := fmt.Errorf("rejoin not confirmed within %s "+
 			"(peer-alive=%v sync-established=%v bulk-primed=%v local-rejoined=%v)",
@@ -218,8 +253,23 @@ func rejoinAndConfirm(cl RollingCluster, deadline, pollInterval time.Duration,
 		if lastRErr != nil {
 			details = append(details, fmt.Sprintf("last local-rejoin error: %v", lastRErr))
 		}
+		if lastHeld {
+			reason := lastHoldReason
+			if reason == "" {
+				reason = "kernel-upgrade election hold active"
+			}
+			if clearKernelHold {
+				details = append(details, fmt.Sprintf("kernel-upgrade election hold still active (%s)", reason))
+			} else {
+				details = append(details, fmt.Sprintf("kernel-upgrade election hold still active and preserved (%s)", reason))
+			}
+		}
 		if len(details) > 0 {
-			return fmt.Errorf("%w; %s", base, strings.Join(details, "; "))
+			err := fmt.Errorf("%w; %s", base, strings.Join(details, "; "))
+			if lastHeld && !clearKernelHold {
+				return &kernelHoldPreservedError{cause: err}
+			}
+			return err
 		}
 		return base
 	}
@@ -264,8 +314,14 @@ func rejoinAndConfirm(cl RollingCluster, deadline, pollInterval time.Duration,
 	if !time.Now().Before(dl) {
 		return timeout(alive, synced, bulkPrimed, false)
 	}
-	if err := cl.ResetFailover(); err != nil {
-		return fmt.Errorf("reset failover: %w", err)
+	if clearKernelHold {
+		if err := cl.KernelRejoin(); err != nil {
+			return fmt.Errorf("kernel rejoin: %w", err)
+		}
+	} else {
+		if err := cl.ResetFailover(); err != nil {
+			return fmt.Errorf("reset failover: %w", err)
+		}
 	}
 	if progress != nil {
 		progress.phase = "rejoin, failover reset sent, confirming every RG rejoined"
@@ -297,9 +353,27 @@ func rejoinAndConfirm(cl RollingCluster, deadline, pollInterval time.Duration,
 		}
 		if rerr != nil {
 			lastRErr = rerr
+			lastHeld = false
+			lastHoldReason = ""
+		} else if !rejoined {
+			if held, reason, herr := cl.KernelUpgradeHeld(); herr == nil {
+				lastHeld = held
+				lastHoldReason = reason
+			} else {
+				lastRErr = herr
+				lastHeld = false
+				lastHoldReason = ""
+			}
+		} else {
+			lastHeld = false
+			lastHoldReason = ""
 		}
-		progress.observe(fmt.Sprintf("peer-alive=%v sync-established=%v bulk-primed=%v local-rejoined=%v",
-			alive, synced, bulkPrimed, rejoined), errors.Join(lastAErr, lastSErr, lastBErr, lastRErr))
+		state := fmt.Sprintf("peer-alive=%v sync-established=%v bulk-primed=%v local-rejoined=%v",
+			alive, synced, bulkPrimed, rejoined)
+		if lastHeld {
+			state += " kernel-upgrade-held=true"
+		}
+		progress.observe(state, errors.Join(lastAErr, lastSErr, lastBErr, lastRErr))
 		sleepBounded(dl, pollInterval)
 	}
 }

@@ -44,6 +44,13 @@ type HAState struct {
 	// (predates #7990); non-nil otherwise. Malformed is impossible.
 	PeerSessionSyncWire *uint16
 
+	// KernelUpgradeHeld reports whether the node-global kernel-upgrade
+	// election hold is active (#1930 INC-2 / #5682 / #19519).
+	KernelUpgradeHeld bool
+	// KernelUpgradeHoldReason is the operator-facing explanation for the
+	// active hold (one of KernelUpgradeHold*), or "" when not held (#6495).
+	KernelUpgradeHoldReason string
+
 	Groups []HARGState
 }
 
@@ -89,6 +96,11 @@ func (m *Manager) HAState() HAState {
 		peerGroups[k] = v
 	}
 	hold := m.takeoverHoldTime
+	kernelUpgradeHeld := m.kernelUpgradeHold
+	var kernelUpgradeHoldReason string
+	if kernelUpgradeHeld {
+		kernelUpgradeHoldReason = m.kernelUpgradeHoldReason
+	}
 	m.mu.RUnlock()
 
 	st := HAState{
@@ -101,6 +113,8 @@ func (m *Manager) HAState() HAState {
 		PeerHAProtocol:             peerProtocol,
 		LocalSessionSyncWire:       SessionSyncWireVersion,
 		PeerSessionSyncWirePresent: peerAlive,
+		KernelUpgradeHeld:          kernelUpgradeHeld,
+		KernelUpgradeHoldReason:    kernelUpgradeHoldReason,
 	}
 	if peerAlive {
 		if pw := m.PeerSessionSyncWireVersion(); pw != 0 {

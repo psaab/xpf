@@ -31,16 +31,19 @@ func (s *Server) GetClusterHAState(_ context.Context, _ *pb.GetClusterHAStateReq
 // consumer rather than aliasing to a real state.
 func HAStateToProto(st cluster.HAState) *pb.GetClusterHAStateResponse {
 	resp := &pb.GetClusterHAStateResponse{
-		LocalNodeId:            int32(st.LocalNodeID),
-		ClusterId:              int32(st.ClusterID),
-		PeerAlive:              st.PeerAlive,
-		PeerNodeId:             int32(st.PeerNodeID),
-		SyncEstablished:        st.SyncEstablished,
-		BulkPrimed:             st.BulkPrimed,
-		SessionSyncWirePresent: st.PeerSessionSyncWirePresent,
-		LocalSessionSyncWire:   uint32(st.LocalSessionSyncWire),
-		RedundancyGroups:       make([]*pb.ClusterRGState, 0, len(st.Groups)),
+		LocalNodeId:             int32(st.LocalNodeID),
+		ClusterId:               int32(st.ClusterID),
+		PeerAlive:               st.PeerAlive,
+		PeerNodeId:              int32(st.PeerNodeID),
+		SyncEstablished:         st.SyncEstablished,
+		BulkPrimed:              st.BulkPrimed,
+		SessionSyncWirePresent:  st.PeerSessionSyncWirePresent,
+		LocalSessionSyncWire:    uint32(st.LocalSessionSyncWire),
+		RedundancyGroups:        make([]*pb.ClusterRGState, 0, len(st.Groups)),
+		KernelUpgradeHoldReason: st.KernelUpgradeHoldReason,
 	}
+	kernelHeld := st.KernelUpgradeHeld
+	resp.KernelUpgradeHeld = &kernelHeld
 	local := uint32(st.LocalHAProtocol)
 	resp.LocalHaProtocol = &local
 	if st.PeerHAProtocol != nil {
