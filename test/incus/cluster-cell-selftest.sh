@@ -734,6 +734,162 @@ set -e
 [[ $C_RC -eq 0 ]] || fail "(c) reentrant fixture inside a cell failed/deadlocked (rc=$C_RC)"
 [[ -f "$T/c.start" ]] || fail "(c) reentrant fixture body did not run"
 ok "destructive run inside a with-cluster.sh cell runs lock-free (reentrant, no deadlock)"
+
+# (c2)-(c4) #19520/#19165/#19114: reentrant xpf_enter_destructive_cluster_cell
+# must still run with-cluster.sh's lock-free preflight (`-- true`) on external
+# held cells so cross-cluster lock-vs-env mismatch and XPF_CLUSTER_APT_QUIET=1
+# cannot be bypassed, while matching cells pass without bumping the epoch.
+C_LOCKS="$T/c-locks"
+C_BIN="$T/c-bin"
+mkdir -p "$C_LOCKS/xpf-cluster-state" "$C_BIN"
+cat >"$C_BIN/incus" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "list" ]]; then
+	if [[ "${2:-}" == *: ]]; then name="${3:-}"; else name="${2#*:}"; fi
+	printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
+	exit 0
+fi
+if [[ "$*" == *"apt-daily.service"* ]]; then
+	node="${2:-}"
+	if [[ "${STUB_APT_MODE:-quiet}" == "busy" && "$node" == *"fw0"* ]]; then
+		printf 'UNIT|apt-daily.service|3|activating\n'
+	else
+		printf 'UNIT|apt-daily.service|3|inactive\n'
+	fi
+	printf 'UNIT|apt-daily-upgrade.service|3|inactive\n'
+	printf 'PS_OK\n'
+	exit 0
+fi
+exit 0
+STUB
+chmod +x "$C_BIN/incus"
+C_UDP_LOCK="$C_LOCKS/xpf-cluster-udp.lock"
+C_UDP_OWNER="$C_LOCKS/xpf-cluster-udp.owner"
+C_UDP_EPOCH="$C_LOCKS/xpf-cluster-state/epoch-udp"
+printf 'epoch-sentinel-cell-19520\n' >"$C_UDP_EPOCH"
+
+# (c2) held udp lock + loss BPFRX_CLUSTER_ENV -> refused rc=2, body does not run
+set +e
+env -u XPF_CLUSTER_CELL_LOCK_CHECKED \
+	PATH="$C_BIN:$PATH" \
+	XPF_WITH_CLUSTER_TEST_MODE=1 \
+	XPF_WITH_CLUSTER_TEST_ROOT="$C_LOCKS" \
+	XPF_CLUSTER_LOCK="$C_UDP_LOCK" \
+	XPF_CLUSTER_OWNER="$C_UDP_OWNER" \
+	XPF_CLUSTER_EPOCH="$C_UDP_EPOCH" \
+	XPF_CLUSTER_LOCK_HELD="${C_UDP_LOCK}:$$" \
+	XPF_CLUSTER_APT_QUIET=0 \
+	BPFRX_CLUSTER_ENV="test/incus/loss-userspace-cluster.env" \
+	FIX_START="$T/c2.start" FIX_SLEEP=0 "$FIX" >"$T/c2.out" 2>&1
+C2_RC=$?
+set -e
+[[ $C2_RC -eq 2 ]] \
+	|| fail "(c2) #19520 cross-cluster held cell expected rc=2, got $C2_RC (out=$(tr '\n' '|' <"$T/c2.out"))"
+[[ ! -f "$T/c2.start" ]] || fail "(c2) #19520 fixture ran despite lock-vs-env mismatch"
+grep -q 'REFUSED: BPFRX_CLUSTER_ENV=.*loss-userspace-cluster.env is not the udp cluster' "$T/c2.out" \
+	|| fail "(c2) #19520 expected with-cluster REFUSED message (out=$(tr '\n' '|' <"$T/c2.out"))"
+ok "(c2) #19520 reentrant cluster-cell refuses cross-cluster lock-vs-env mismatch (rc=2)"
+
+# (c3) held udp lock + matching udp env + XPF_CLUSTER_APT_QUIET=1 + busy apt -> refused rc=2
+set +e
+env -u XPF_CLUSTER_CELL_LOCK_CHECKED \
+	PATH="$C_BIN:$PATH" \
+	XPF_WITH_CLUSTER_TEST_MODE=1 \
+	XPF_WITH_CLUSTER_TEST_ROOT="$C_LOCKS" \
+	XPF_CLUSTER_LOCK="$C_UDP_LOCK" \
+	XPF_CLUSTER_OWNER="$C_UDP_OWNER" \
+	XPF_CLUSTER_EPOCH="$C_UDP_EPOCH" \
+	XPF_CLUSTER_LOCK_HELD="${C_UDP_LOCK}:$$" \
+	XPF_CLUSTER_APT_QUIET=1 \
+	STUB_APT_MODE=busy \
+	BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+	FIX_START="$T/c3.start" FIX_SLEEP=0 "$FIX" >"$T/c3.out" 2>&1
+C3_RC=$?
+set -e
+[[ $C3_RC -eq 2 ]] \
+	|| fail "(c3) #19520 busy-apt held cell expected rc=2, got $C3_RC (out=$(tr '\n' '|' <"$T/c3.out"))"
+[[ ! -f "$T/c3.start" ]] || fail "(c3) #19520 fixture ran despite busy apt under XPF_CLUSTER_APT_QUIET=1"
+grep -q 'apt-daily.service=activating' "$T/c3.out" \
+	|| fail "(c3) #19520 expected apt-daily.service=activating refusal (out=$(tr '\n' '|' <"$T/c3.out"))"
+ok "(c3) #19520 reentrant cluster-cell enforces XPF_CLUSTER_APT_QUIET=1 on held cells (rc=2)"
+
+# (c4) matching held udp lock + udp env + XPF_CLUSTER_APT_QUIET=1 + quiet apt -> passes cleanly, epoch unchanged
+set +e
+env -u XPF_CLUSTER_CELL_LOCK_CHECKED \
+	PATH="$C_BIN:$PATH" \
+	XPF_WITH_CLUSTER_TEST_MODE=1 \
+	XPF_WITH_CLUSTER_TEST_ROOT="$C_LOCKS" \
+	XPF_CLUSTER_LOCK="$C_UDP_LOCK" \
+	XPF_CLUSTER_OWNER="$C_UDP_OWNER" \
+	XPF_CLUSTER_EPOCH="$C_UDP_EPOCH" \
+	XPF_CLUSTER_LOCK_HELD="${C_UDP_LOCK}:$$" \
+	XPF_CLUSTER_APT_QUIET=1 \
+	STUB_APT_MODE=quiet \
+	BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+	FIX_START="$T/c4.start" FIX_SLEEP=0 "$FIX" >"$T/c4.out" 2>&1
+C4_RC=$?
+set -e
+[[ $C4_RC -eq 0 ]] \
+	|| fail "(c4) #19520 matching held cell with quiet apt failed (rc=$C4_RC, out=$(tr '\n' '|' <"$T/c4.out"))"
+[[ -f "$T/c4.start" ]] || fail "(c4) #19520 matching held cell fixture body did not run"
+[[ "$(cat "$C_UDP_EPOCH")" == "epoch-sentinel-cell-19520" ]] \
+	|| fail "(c4) #19520 matching held cell bumped epoch unexpectedly"
+ok "(c4) #19520 matching held cell with quiet apt passes lock-free without bumping epoch"
+
+# (c5) held udp lock + unset BPFRX_CLUSTER_ENV -> refused rc=2 (defaults to loss != udp)
+set +e
+env -u XPF_CLUSTER_CELL_LOCK_CHECKED -u BPFRX_CLUSTER_ENV \
+	PATH="$C_BIN:$PATH" \
+	XPF_WITH_CLUSTER_TEST_MODE=1 \
+	XPF_WITH_CLUSTER_TEST_ROOT="$C_LOCKS" \
+	XPF_CLUSTER_LOCK="$C_UDP_LOCK" \
+	XPF_CLUSTER_OWNER="$C_UDP_OWNER" \
+	XPF_CLUSTER_EPOCH="$C_UDP_EPOCH" \
+	XPF_CLUSTER_LOCK_HELD="${C_UDP_LOCK}:$$" \
+	XPF_CLUSTER_APT_QUIET=0 \
+	FIX_START="$T/c5.start" FIX_SLEEP=0 "$FIX" >"$T/c5.out" 2>&1
+C5_RC=$?
+set -e
+[[ $C5_RC -eq 2 ]] \
+	|| fail "(c5) #19520 unset BPFRX_CLUSTER_ENV under held udp lock expected rc=2, got $C5_RC (out=$(tr '\n' '|' <"$T/c5.out"))"
+[[ ! -f "$T/c5.start" ]] || fail "(c5) #19520 fixture ran despite unset BPFRX_CLUSTER_ENV under udp lock"
+grep -q 'REFUSED: BPFRX_CLUSTER_ENV=.*loss-userspace-cluster.env is not the udp cluster' "$T/c5.out" \
+	|| fail "(c5) #19520 expected with-cluster REFUSED message on unset BPFRX_CLUSTER_ENV (out=$(tr '\n' '|' <"$T/c5.out"))"
+ok "(c5) #19520 reentrant cluster-cell refuses unset BPFRX_CLUSTER_ENV under held udp lock (rc=2)"
+
+# (c6) non-executable with-cluster.sh inside a held cell fails closed (rc=2)
+C6_DIR="$T/c6-cell"
+mkdir -p "$C6_DIR"
+cp "${SCRIPT_DIR}/cluster-cell.sh" "${SCRIPT_DIR}/cluster-lock.sh" "${SCRIPT_DIR}/with-cluster.sh" "$C6_DIR/"
+chmod -x "$C6_DIR/with-cluster.sh"
+C6_FIX="$T/c6-fixture.sh"
+cat >"$C6_FIX" <<STUB
+#!/usr/bin/env bash
+set -euo pipefail
+_CELL_DIR="${C6_DIR}"
+# shellcheck source=/dev/null
+source "\${_CELL_DIR}/cluster-cell.sh"
+xpf_enter_destructive_cluster_cell "c6-fixture" "\$0" "\$@"
+echo started >"\${FIX_START}"
+STUB
+chmod +x "$C6_FIX"
+set +e
+env -u XPF_CLUSTER_CELL_LOCK_CHECKED \
+	PATH="$C_BIN:$PATH" \
+	XPF_CLUSTER_LOCK="$C_UDP_LOCK" \
+	XPF_CLUSTER_OWNER="$C_UDP_OWNER" \
+	XPF_CLUSTER_EPOCH="$C_UDP_EPOCH" \
+	XPF_CLUSTER_LOCK_HELD="${C_UDP_LOCK}:$$" \
+	BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+	FIX_START="$T/c6.start" "$C6_FIX" >"$T/c6.out" 2>&1
+C6_RC=$?
+set -e
+[[ $C6_RC -eq 2 ]] \
+	|| fail "(c6) #19520 non-executable with-cluster.sh expected rc=2, got $C6_RC (out=$(tr '\n' '|' <"$T/c6.out"))"
+[[ ! -f "$T/c6.start" ]] || fail "(c6) #19520 fixture ran despite non-executable with-cluster.sh"
+grep -q 'missing or not executable' "$T/c6.out" \
+	|| fail "(c6) #19520 expected non-executable refusal message (out=$(tr '\n' '|' <"$T/c6.out"))"
+ok "(c6) #19520 cluster-cell fails closed when with-cluster.sh is not executable (rc=2)"
 # ── BEHAVIORAL F-158/#10126: the idleness probe itself, not just its
 # wiring ──────────────────────────────────────────────────────────────
 # The static greps above pin that test_cluster CALLS

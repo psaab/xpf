@@ -40,12 +40,13 @@
 #      across the sg boundary would deadlock a run started inside a
 #      with-cluster.sh cell (same reasoning as cluster-setup.sh's sg
 #      re-exec — #1875 plan A3 / SMR r2 S1).
-#   2. Serializes as a #1875 lock cell: inside a live with-cluster.sh
-#      cell (valid marker from a live ancestor holder) it returns
-#      immediately and the caller runs lock-free (cells nest); when
-#      standalone it re-execs the WHOLE script through with-cluster.sh,
-#      which blocks with a named-holder report until the cluster is
-#      ours and re-runs the script with the marker set.
+#   2. Serializes as a #1875/#19520 lock cell: when standalone it re-execs
+#      the WHOLE script through with-cluster.sh, which blocks with a
+#      named-holder report until the cluster is ours and re-runs the script
+#      with the marker set; inside an external held cell it runs
+#      with-cluster.sh's lock-free re-entrant preflight (`-- true`) so #19165
+#      lock-vs-env mismatch refusal and #19114 XPF_CLUSTER_APT_QUIET=1
+#      cannot be bypassed (cells still nest lock-free without deadlock).
 #
 # The lock matches the deploy path: cluster-setup.sh's init/create/
 # destroy/start/stop/restart use the canonical `XPF_CLUSTER_*` tuple for
@@ -81,12 +82,23 @@ xpf_enter_destructive_cluster_cell() { # <purpose> <script-path> [args...]
 		fi
 	fi
 
-	# (2) #1875 lock cell. Inside a valid, live-ancestor cell -> run
-	# lock-free; otherwise re-exec the whole script through
-	# with-cluster.sh, which blocks on a held lock (queues behind a
-	# concurrent deploy/smoke) instead of colliding with it.
-	if xpf_cluster_lock_held; then
-		return 0
+	# (2) #1875/#19520 lock cell. Standalone -> re-exec the whole script
+	# through with-cluster.sh; re-entry from our own re-exec -> consume the
+	# marker; external held cell -> run with-cluster.sh's lock-free
+	# re-entrant preflight (`-- true`) so #19165 cross-cluster lock-vs-env
+	# refusal and #19114 XPF_CLUSTER_APT_QUIET=1 cannot be bypassed.
+	local with_cluster="${_XPF_CELL_DIR}/with-cluster.sh"
+	if [[ ! -x "$with_cluster" ]]; then
+		echo "error: $with_cluster is missing or not executable — refusing unlocked cluster mutation" >&2
+		exit 2
 	fi
-	exec "${_XPF_CELL_DIR}/with-cluster.sh" "$purpose" -- "$script" "$@"
+	if ! xpf_cluster_lock_held; then
+		XPF_CLUSTER_CELL_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
+			exec "$with_cluster" "$purpose" -- "$script" "$@"
+	elif [[ -n "${XPF_CLUSTER_LOCK_HELD:-}" && "${XPF_CLUSTER_CELL_LOCK_CHECKED:-}" == "${XPF_CLUSTER_LOCK_HELD}" ]]; then
+		unset XPF_CLUSTER_CELL_LOCK_CHECKED
+	else
+		BPFRX_CLUSTER_ENV="${BPFRX_CLUSTER_ENV-${_XPF_CELL_DIR}/loss-userspace-cluster.env}" \
+			"$with_cluster" "$purpose" -- true || exit $?
+	fi
 }

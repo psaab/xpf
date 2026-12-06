@@ -370,11 +370,27 @@ rss_main() {
 	dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 	if [[ "$cmd" == pin ]]; then
 		# Setting the key mutates shared cluster state: run as a lock cell
-		# (directly inside a live cell, else re-exec through with-cluster.sh).
+		# (standalone re-execs through with-cluster.sh; external held cells
+		# run with-cluster.sh's lock-free re-entrant preflight `-- true`).
+		local with_cluster="$dir/with-cluster.sh"
+		if [[ ! -x "$with_cluster" ]]; then
+			echo "rss-pin: $with_cluster is missing or not executable — refusing unlocked cluster mutation" >&2
+			return 2
+		fi
 		# shellcheck source=cluster-lock.sh
 		source "$dir/cluster-lock.sh"
 		if ! xpf_cluster_lock_held; then
-			exec "$dir/with-cluster.sh" "rss-pin pin $*" -- "$dir/rss-pin.sh" pin "$@"
+			XPF_RSS_PIN_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
+				exec "$with_cluster" "rss-pin pin $*" -- "$dir/rss-pin.sh" pin "$@"
+		elif [[ -n "${XPF_CLUSTER_LOCK_HELD:-}" && "${XPF_RSS_PIN_LOCK_CHECKED:-}" == "${XPF_CLUSTER_LOCK_HELD}" ]]; then
+			unset XPF_RSS_PIN_LOCK_CHECKED
+		else
+			# #17302/#19165/#19520: external held cells still run with-cluster.sh's
+			# lock-free re-entrant preflight so cross-cluster lock-vs-env mismatch
+			# and XPF_CLUSTER_APT_QUIET=1 cannot be bypassed. Match cluster-env.sh's
+			# loss default when BPFRX_CLUSTER_ENV is unset.
+			BPFRX_CLUSTER_ENV="${BPFRX_CLUSTER_ENV-${dir}/loss-userspace-cluster.env}" \
+				"$with_cluster" "rss-pin pin $*" -- true || return $?
 		fi
 	fi
 	if (($# == 0)); then

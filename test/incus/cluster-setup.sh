@@ -125,10 +125,13 @@ require_cluster_cell() { # require_cluster_cell <purpose words...>
 	elif [[ -n "${XPF_CLUSTER_LOCK_HELD:-}" && "${XPF_CLUSTER_SETUP_LOCK_CHECKED:-}" == "${XPF_CLUSTER_LOCK_HELD}" ]]; then
 		unset XPF_CLUSTER_SETUP_LOCK_CHECKED
 	else
-		# #17302/#19165: external held cells still run with-cluster.sh's
+		# #17302/#19165/#19520: external held cells still run with-cluster.sh's
 		# lock-free re-entrant preflight so cross-cluster lock-vs-env mismatch
-		# and XPF_CLUSTER_APT_QUIET=1 cannot be bypassed.
-		"$with_cluster" "cluster-setup $*" -- true || exit $?
+		# and XPF_CLUSTER_APT_QUIET=1 cannot be bypassed. Pass effective empty
+		# BPFRX_CLUSTER_ENV when unset so legacy local defaults cannot slip past
+		# a held tcp/udp lock.
+		BPFRX_CLUSTER_ENV="${BPFRX_CLUSTER_ENV:-}" \
+			"$with_cluster" "cluster-setup $*" -- true || exit $?
 	fi
 }
 
@@ -789,12 +792,27 @@ cmd_deploy() {
 	# under the cluster lock. Concurrent agents queue here with a
 	# visible named-holder report instead of clobbering each other's
 	# validation runs mid-phase (the #1875 incident).
+	local with_cluster="${SCRIPT_DIR}/with-cluster.sh"
+	if [[ ! -x "$with_cluster" ]]; then
+		die "$with_cluster is missing or not executable — refusing unlocked cluster mutation"
+	fi
 	if ! xpf_cluster_lock_held; then
 		_branch=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
-		exec "${SCRIPT_DIR}/with-cluster.sh" \
+		XPF_CLUSTER_SETUP_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
+			exec "$with_cluster" \
 			"cluster-setup deploy ${target} (${_branch})" \
 			-- env XPF_CLUSTER_SKIP_BUILD=1 \
 			"${SCRIPT_DIR}/cluster-setup.sh" deploy "$target"
+	elif [[ -n "${XPF_CLUSTER_LOCK_HELD:-}" && "${XPF_CLUSTER_SETUP_LOCK_CHECKED:-}" == "${XPF_CLUSTER_LOCK_HELD}" ]]; then
+		unset XPF_CLUSTER_SETUP_LOCK_CHECKED
+	else
+		# #17302/#19165/#19520: external held cells still run with-cluster.sh's
+		# lock-free re-entrant preflight so cross-cluster lock-vs-env mismatch
+		# and XPF_CLUSTER_APT_QUIET=1 cannot be bypassed. Pass effective empty
+		# BPFRX_CLUSTER_ENV when unset so legacy local defaults cannot slip past
+		# a held tcp/udp lock.
+		BPFRX_CLUSTER_ENV="${BPFRX_CLUSTER_ENV:-}" \
+			"$with_cluster" "cluster-setup deploy ${target}" -- true || exit $?
 	fi
 	# #18772: on the deb path, decide every target node's action (upgrade,
 	# byte-identical same version, refused or opted-in downgrade) BEFORE the

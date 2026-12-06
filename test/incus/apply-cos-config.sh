@@ -45,11 +45,11 @@
 #
 set -euo pipefail
 
-# #1875: this script commits config on the SHARED loss userspace
-# cluster — serialize against other agents. Inside a with-cluster.sh
-# cell (valid marker from a live ancestor holder) it runs directly;
-# standalone it re-execs through with-cluster.sh, which blocks with a
-# named-holder report until the cluster is ours.
+# #1875/#19520: this script commits config on the SHARED cluster — serialize
+# against other agents. Standalone it re-execs through with-cluster.sh,
+# which blocks with a named-holder report until the cluster is ours; inside
+# an external held cell it runs with-cluster.sh's lock-free re-entrant
+# preflight (`-- true`) to enforce #19165 lock-vs-env and #19114 apt-quiet.
 _LOCK_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=cluster-lock.sh
 source "${_LOCK_SCRIPT_DIR}/cluster-lock.sh"
@@ -59,9 +59,26 @@ source "${_LOCK_SCRIPT_DIR}/cluster-lock.sh"
 # than the session's exit status.
 # shellcheck source=cos-apply-lib.sh
 source "${_LOCK_SCRIPT_DIR}/cos-apply-lib.sh"
+_WITH_CLUSTER="${_LOCK_SCRIPT_DIR}/with-cluster.sh"
+if [[ ! -x "$_WITH_CLUSTER" ]]; then
+	echo "error: $_WITH_CLUSTER is missing or not executable — refusing unlocked cluster mutation" >&2
+	exit 2
+fi
 if ! xpf_cluster_lock_held; then
-    exec "${_LOCK_SCRIPT_DIR}/with-cluster.sh" "apply-cos-config $*" \
-        -- "${_LOCK_SCRIPT_DIR}/apply-cos-config.sh" "$@"
+	XPF_APPLY_COS_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
+		exec "$_WITH_CLUSTER" "apply-cos-config $*" \
+		-- "${_LOCK_SCRIPT_DIR}/apply-cos-config.sh" "$@"
+elif [[ -n "${XPF_CLUSTER_LOCK_HELD:-}" && "${XPF_APPLY_COS_LOCK_CHECKED:-}" == "${XPF_CLUSTER_LOCK_HELD}" ]]; then
+	unset XPF_APPLY_COS_LOCK_CHECKED
+else
+	# #17302/#19165/#19520: external held cells still run with-cluster.sh's
+	# lock-free re-entrant preflight so cross-cluster lock-vs-env mismatch
+	# and XPF_CLUSTER_APT_QUIET=1 cannot be bypassed. Default unset
+	# BPFRX_CLUSTER_ENV to loss-userspace-cluster.env (matching default
+	# TARGET=loss:xpf-userspace-fw0) so an unset env cannot slip past a
+	# held tcp/udp lock.
+	BPFRX_CLUSTER_ENV="${BPFRX_CLUSTER_ENV-${_LOCK_SCRIPT_DIR}/loss-userspace-cluster.env}" \
+		"$_WITH_CLUSTER" "apply-cos-config $*" -- true || exit $?
 fi
 
 # #929 compatibility: --same-class still selects
@@ -147,7 +164,11 @@ fi
 # our own curated delete list (below) so the candidate config is
 # idempotent against both fresh-post-deploy and already-applied states.
 SETS_TMP="$(mktemp)"
-trap "rm -f '$SETS_TMP'" EXIT
+CHECK_OUT=""
+APPLY_OUT=""
+VERIFY_OUT=""
+OVERSUB_OUT=""
+trap 'rm -f "$SETS_TMP" "$CHECK_OUT" "$APPLY_OUT" "$VERIFY_OUT" "$OVERSUB_OUT"' EXIT
 grep -E '^set ' "$CONFIG_FILE" > "$SETS_TMP"
 if [[ "$SURPLUS_SHARING" -eq 1 ]]; then
 	awk '
@@ -228,7 +249,6 @@ fi
 
 # ---- Phase 1: commit check (dry-run validate) ----
 CHECK_OUT=$(mktemp)
-trap "rm -f '$SETS_TMP' '$CHECK_OUT'" EXIT
 if ! incus_run exec "$TARGET" -- /usr/local/sbin/cli > "$CHECK_OUT" 2>&1 <<EOF
 configure
 delete class-of-service
@@ -279,7 +299,6 @@ fi
 # specifically the destructive deletes are NOT committed without the
 # compensating sets.
 APPLY_OUT=$(mktemp)
-trap "rm -f '$SETS_TMP' '$CHECK_OUT' '$APPLY_OUT'" EXIT
 if ! incus_run exec "$TARGET" -- /usr/local/sbin/cli > "$APPLY_OUT" 2>&1 <<EOF
 configure
 delete class-of-service
@@ -332,7 +351,6 @@ fi
 # setting. If the output is empty, the commit "succeeded" but CoS is
 # not runtime-live — roll back to the previous good state.
 VERIFY_OUT=$(mktemp)
-trap "rm -f '$SETS_TMP' '$CHECK_OUT' '$APPLY_OUT' '$VERIFY_OUT'" EXIT
 # NOTE (#6440): do NOT `|| true` this one. Unlike the piped-stdin heredocs
 # above, `cli -c` DOES exit non-zero on a dispatch error or an unreachable
 # xpfd, so its status is meaningful. Swallowing it made an unreachable daemon
@@ -383,7 +401,6 @@ fi
 # Windows-style line endings on edit.
 if grep -qE '^set .*oversubscription-policy' "$CONFIG_FILE"; then
 	OVERSUB_OUT=$(mktemp)
-	trap "rm -f '$SETS_TMP' '$CHECK_OUT' '$APPLY_OUT' '$VERIFY_OUT' '$OVERSUB_OUT'" EXIT
 	if ! incus_run exec "$TARGET" -- /usr/local/sbin/cli -c \
 		"show configuration class-of-service | display set" \
 		> "$OVERSUB_OUT" 2>&1; then

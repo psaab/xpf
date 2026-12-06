@@ -99,10 +99,27 @@ fix9506_incus() {
 }
 
 fix9506_require_lock() {
-    if [[ -z "${XPF_CLUSTER_LOCK_HELD:-}" ]]; then
-        echo "fix9506: refusing cluster mutation without the with-cluster lock" >&2
+    local cluster_lock="${FIX9506_SCRIPT_DIR}/cluster-lock.sh"
+    local with_cluster="${FIX9506_SCRIPT_DIR}/with-cluster.sh"
+    if [[ ! -r "$cluster_lock" ]]; then
+        echo "fix9506: $cluster_lock is missing or unreadable — refusing cluster mutation" >&2
         return 2
     fi
+    if [[ ! -x "$with_cluster" ]]; then
+        echo "fix9506: $with_cluster is missing or not executable — refusing cluster mutation" >&2
+        return 2
+    fi
+    # shellcheck source=test/incus/cluster-lock.sh
+    source "$cluster_lock" || return 2
+    if ! xpf_cluster_lock_held; then
+        echo "fix9506: refusing cluster mutation without a live with-cluster lock" >&2
+        return 2
+    fi
+    # #19165/#19114/#19520: this fixture unconditionally mutates the loss
+    # cluster (fix9506_cluster_env sources loss-userspace-cluster.env), so
+    # verify the held lock covers loss and honor XPF_CLUSTER_APT_QUIET=1.
+    BPFRX_CLUSTER_ENV="${FIX9506_SCRIPT_DIR}/loss-userspace-cluster.env" \
+        "$with_cluster" "ipsec-9506-fixture" -- true || return $?
 }
 
 fix9506_valid_shape() {

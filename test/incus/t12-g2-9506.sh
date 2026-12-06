@@ -2320,13 +2320,23 @@ PY
     exit 1
 fi
 
-# A live cell must be invoked through with-cluster.sh.  This guard prevents a
-# caller from accidentally running a destructive/readback probe outside the
-# shared-cluster lock protocol.
-if [[ -z "${XPF_CLUSTER_LOCK_HELD:-}" ]]; then
+# A live cell must be invoked through with-cluster.sh on the loss cluster.
+# Verify a live ancestor holds the lock and run with-cluster.sh's lock-free
+# re-entrant preflight against loss-userspace-cluster.env (#19165/#19114/#19520).
+_t12_cluster_lock="${SCRIPT_DIR}/cluster-lock.sh"
+_t12_with_cluster="${SCRIPT_DIR}/with-cluster.sh"
+if [[ ! -r "$_t12_cluster_lock" || ! -x "$_t12_with_cluster" ]]; then
+    echo "VOID reason=env-void missing cluster-lock.sh or with-cluster.sh (run through test/incus/with-cluster.sh)" >&2
+    exit 2
+fi
+# shellcheck source=test/incus/cluster-lock.sh
+source "$_t12_cluster_lock"
+if ! xpf_cluster_lock_held; then
     echo "VOID reason=env-void missing with-cluster lock (run through test/incus/with-cluster.sh)" >&2
     exit 2
 fi
+BPFRX_CLUSTER_ENV="${SCRIPT_DIR}/loss-userspace-cluster.env" \
+    "$_t12_with_cluster" "t12-g2-9506" -- true || exit $?
 
 # shellcheck source=test/incus/loss-userspace-cluster.env
 source "${SCRIPT_DIR}/loss-userspace-cluster.env"

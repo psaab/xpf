@@ -798,10 +798,14 @@ _plan_action() {
 test_deb_query_failure_refuses_but_absence_is_fresh() {
 	local d deploy_cmd failed failed_rc absent absent_rc
 	d=$(mktemp -d)
+	mkdir -p "$d/scripts"
+	printf '#!/usr/bin/env bash\nexit 0\n' >"$d/scripts/with-cluster.sh"
+	chmod +x "$d/scripts/with-cluster.sh"
 	printf 'previous attestation\n' >"$d/manifest.json"
 	deploy_cmd=$(awk '/^cmd_deploy\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$SCRIPT_DIR/cluster-setup.sh")
 	failed=$(
 		exec 2>&1
+		SCRIPT_DIR="$d/scripts"
 		PROJECT_ROOT="$d/root"
 		XPF_CLUSTER_SKIP_BUILD=1
 		xpf_cluster_lock_held() { return 0; }
@@ -900,7 +904,9 @@ test_deb_package_identity_refused_before_invalidation() {
 		fixture=$(mktemp -d)
 		pkg="$fixture/pkg"
 		deb="$fixture/xpf_1.2_amd64.deb"
-		mkdir -p "$pkg/DEBIAN" "$fixture/root"
+		mkdir -p "$pkg/DEBIAN" "$fixture/root" "$fixture/scripts"
+		printf '#!/usr/bin/env bash\nexit 0\n' >"$fixture/scripts/with-cluster.sh"
+		chmod +x "$fixture/scripts/with-cluster.sh"
 		chmod 0755 "$pkg/DEBIAN"
 		case "$case_" in
 			package) package=xpf-fixture; architecture=amd64; expected="Package='xpf-fixture'" ;;
@@ -916,6 +922,7 @@ test_deb_package_identity_refused_before_invalidation() {
 		printf 'previous attestation\n' >"$fixture/manifest.json"
 		out=$(
 			exec 2>&1
+			SCRIPT_DIR="$fixture/scripts"
 			PROJECT_ROOT="$fixture/root"
 			# shellcheck disable=SC2034
 			XPF_CLUSTER_SKIP_BUILD=1
@@ -8009,9 +8016,856 @@ test_hugepages_wiring_cluster_setup_and_gates_18789
 test_sriov_wan_vf_parser_cases_18582
 test_check_wan_vf_vlan_zero_end_to_end_18582
 test_sriov_wan_vf_wiring_and_gate_cell_18582
+test_held_cell_lock_preflight_19520() {
+	local d root locks udp_lock udp_owner udp_epoch loss_lock loss_owner loss_epoch
+	local manifest out rc fails="" f epoch_after loss_epoch_after dead_pid
+	d=$(mktemp -d)
+	_xpf_19520_tmp="$d"
+	trap 'rm -rf "${_xpf_19520_tmp:-}"; unset _xpf_19520_tmp' RETURN
+	root="$d/repo"
+	locks="$d/locks"
+	mkdir -p "$root/test/incus" "$locks/xpf-cluster-state" "$d/bin"
+	for f in cluster-setup.sh apply-cos-config.sh cos-apply-lib.sh rss-pin.sh \
+		ipsec-9506-fixture.sh t12-g2-9506.sh \
+		with-cluster.sh cluster-lock.sh cluster-build-identity.sh cluster-env.sh \
+		deploy-lib.sh vm-target-guard.sh ha-assurance-lib.sh \
+		loss-userspace-cluster.env tcp-userspace-cluster.env udp-userspace-cluster.env; do
+		cp "$SCRIPT_DIR/$f" "$root/test/incus/$f"
+	done
+	chmod +x "$root/test/incus/cluster-setup.sh" "$root/test/incus/apply-cos-config.sh" \
+		"$root/test/incus/rss-pin.sh" "$root/test/incus/ipsec-9506-fixture.sh" \
+		"$root/test/incus/t12-g2-9506.sh" "$root/test/incus/with-cluster.sh"
+	cat >"$d/bin/incus" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "list" ]]; then
+	if [[ "${2:-}" == *: ]]; then name="${3:-}"; else name="${2#*:}"; fi
+	printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
+	exit 0
+fi
+printf '%s\n' "$*" >>"${STUB_INCUS_LOG:?}"
+if [[ "$*" == *"apt-daily.service"* ]]; then
+	node="${2:-}"
+	if [[ "${STUB_APT_MODE:-quiet}" == "busy" && "$node" == *"fw0"* ]]; then
+		printf 'UNIT|apt-daily.service|3|activating\n'
+	else
+		printf 'UNIT|apt-daily.service|3|inactive\n'
+	fi
+	printf 'UNIT|apt-daily-upgrade.service|3|inactive\n'
+	printf 'PS_OK\n'
+	exit 0
+fi
+if [[ "$*" == *"ip -o link show"* ]]; then
+	exit 0
+fi
+exit 0
+STUB
+	chmod +x "$d/bin/incus"
+
+	udp_lock="$locks/xpf-cluster-udp.lock"
+	udp_owner="$locks/xpf-cluster-udp.owner"
+	udp_epoch="$locks/xpf-cluster-state/epoch-udp"
+	printf 'epoch-sentinel-19520\n' >"$udp_epoch"
+	loss_lock="$locks/xpf-cluster.lock"
+	loss_owner="$locks/xpf-cluster.owner"
+	loss_epoch="$locks/xpf-cluster-state/epoch"
+	printf 'epoch-sentinel-loss-19520\n' >"$loss_epoch"
+	manifest="$d/manifest.json"
+	printf 'previous-attestation-19520\n' >"$manifest"
+	bash -c 'exit 0' &
+	dead_pid=$!
+	wait "$dead_pid" || true
+
+	# (1a) cluster-setup.sh deploy: held udp lock + loss env -> refused rc=2 (#19520/#19165)
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_CLUSTER_SETUP_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_SKIP_BUILD=1 \
+			XPF_CLUSTER_APT_QUIET=0 \
+			XPF_DEPLOY_MANIFEST="$manifest" \
+			BPFRX_CLUSTER_ENV="test/incus/loss-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" deploy all 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$(<"$manifest")" != "previous-attestation-19520" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" deploy-mismatch(rc=$rc,incus=$([[ -s "$d/incus.log" ]] && echo touched || echo clean),out=${out//$'\n'/|})"
+	fi
+
+	# (1b) cluster-setup.sh deploy: held udp lock + matching udp env + APT_QUIET=1 + busy apt -> refused rc=2 (#19114)
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_CLUSTER_SETUP_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_SKIP_BUILD=1 \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=busy \
+			XPF_DEPLOY_MANIFEST="$manifest" \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" deploy all 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ "$(<"$manifest")" != "previous-attestation-19520" ]] ||
+		[[ "$out" != *"apt-daily.service=activating"* ]]; then
+		fails+=" deploy-apt-busy(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (1c) cluster-setup.sh deploy: matching held udp lock + udp env + quiet apt passes lock preflight cleanly (no epoch bump)
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_CLUSTER_SETUP_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_SKIP_BUILD=1 \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=quiet \
+			XPF_DEPLOY_MANIFEST="$manifest" \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" deploy all 2>&1
+	)
+	rc=$?
+	epoch_after=$(cat "$udp_epoch")
+	if ((rc != 1)) || [[ "$epoch_after" != "epoch-sentinel-19520" ]] ||
+		[[ "$out" != *"no xpf_*.deb found in dist-deb/"* ]]; then
+		fails+=" deploy-match-quiet(rc=$rc,epoch=$epoch_after,out=${out//$'\n'/|})"
+	fi
+
+	# (1d) cluster-setup.sh deploy: matching held udp lock + APT_QUIET=0 (normal wave) passes lock preflight with zero extra incus calls
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_CLUSTER_SETUP_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_SKIP_BUILD=1 \
+			XPF_CLUSTER_APT_QUIET=0 \
+			XPF_DEPLOY_MANIFEST="$manifest" \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" deploy all 2>&1
+	)
+	rc=$?
+	epoch_after=$(cat "$udp_epoch")
+	if ((rc != 1)) || [[ -s "$d/incus.log" ]] || [[ "$epoch_after" != "epoch-sentinel-19520" ]] ||
+		[[ "$out" != *"no xpf_*.deb found in dist-deb/"* ]]; then
+		fails+=" deploy-match-wave(rc=$rc,incus=$([[ -s "$d/incus.log" ]] && echo touched || echo clean),epoch=$epoch_after,out=${out//$'\n'/|})"
+	fi
+
+	# (1e) cluster-setup.sh deploy: non-executable with-cluster.sh fails closed before deb preflight
+	chmod -x "$root/test/incus/with-cluster.sh"
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_CLUSTER_SETUP_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_SKIP_BUILD=1 \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" deploy all 2>&1
+	)
+	rc=$?
+	chmod +x "$root/test/incus/with-cluster.sh"
+	if ((rc == 0)) || [[ "$out" != *"missing or not executable"* ]]; then
+		fails+=" deploy-nonexec-wc(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (1f) cluster-setup.sh deploy: unset BPFRX_CLUSTER_ENV under held udp lock -> refused rc=2 (legacy local != udp)
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_CLUSTER_SETUP_LOCK_CHECKED -u BPFRX_CLUSTER_ENV \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_SKIP_BUILD=1 \
+			XPF_CLUSTER_APT_QUIET=0 \
+			XPF_DEPLOY_MANIFEST="$manifest" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" deploy all 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$(<"$manifest")" != "previous-attestation-19520" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV is empty"* ]]; then
+		fails+=" deploy-unset-env(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (1g) cluster-setup.sh restart (require_cluster_cell): unset BPFRX_CLUSTER_ENV under held udp lock -> refused rc=2
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_CLUSTER_SETUP_LOCK_CHECKED -u BPFRX_CLUSTER_ENV \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=0 \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" restart 0 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV is empty"* ]]; then
+		fails+=" restart-unset-env(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (1h) cluster-setup.sh deploy: leaked/forged XPF_CLUSTER_SETUP_LOCK_CHECKED=1 does NOT bypass preflight
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_SETUP_LOCK_CHECKED=1 \
+			XPF_CLUSTER_SKIP_BUILD=1 \
+			XPF_CLUSTER_APT_QUIET=0 \
+			XPF_DEPLOY_MANIFEST="$manifest" \
+			BPFRX_CLUSTER_ENV="test/incus/loss-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/cluster-setup.sh" deploy all 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" deploy-leaked-marker(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (2a) apply-cos-config.sh: held udp lock + loss env -> refused rc=2, zero incus calls
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_APPLY_COS_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=0 \
+			BPFRX_CLUSTER_ENV="test/incus/loss-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/apply-cos-config.sh" --unknown-flag-19520 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" cos-mismatch(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (2b) apply-cos-config.sh: held udp lock + matching udp env + APT_QUIET=1 + busy apt -> refused rc=2
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_APPLY_COS_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=busy \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/apply-cos-config.sh" --unknown-flag-19520 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ "$out" != *"apt-daily.service=activating"* ]]; then
+		fails+=" cos-apt-busy(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (2c) apply-cos-config.sh: matching held udp lock + udp env + quiet apt passes lock preflight cleanly
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_APPLY_COS_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=quiet \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/apply-cos-config.sh" --unknown-flag-19520 2>&1
+	)
+	rc=$?
+	epoch_after=$(cat "$udp_epoch")
+	if ((rc != 2)) || [[ "$epoch_after" != "epoch-sentinel-19520" ]] ||
+		[[ "$out" != *"unknown flag: --unknown-flag-19520"* ]]; then
+		fails+=" cos-match-quiet(rc=$rc,epoch=$epoch_after,out=${out//$'\n'/|})"
+	fi
+
+	# (2d) apply-cos-config.sh: unset BPFRX_CLUSTER_ENV under held udp lock -> refused rc=2
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_APPLY_COS_LOCK_CHECKED -u BPFRX_CLUSTER_ENV \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=0 \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/apply-cos-config.sh" --unknown-flag-19520 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" cos-unset-env(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (2e) apply-cos-config.sh: non-executable with-cluster.sh fails closed (rc=2)
+	chmod -x "$root/test/incus/with-cluster.sh"
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_APPLY_COS_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/apply-cos-config.sh" --unknown-flag-19520 2>&1
+	)
+	rc=$?
+	chmod +x "$root/test/incus/with-cluster.sh"
+	if ((rc != 2)) || [[ "$out" != *"missing or not executable"* ]]; then
+		fails+=" cos-nonexec-wc(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (3a) rss-pin.sh pin: held udp lock + loss env -> refused rc=2, zero incus calls
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_RSS_PIN_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=0 \
+			BPFRX_CLUSTER_ENV="test/incus/loss-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/rss-pin.sh" pin udp:xpf-udp-fw0 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" rss-mismatch(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (3b) rss-pin.sh pin: held udp lock + matching udp env + APT_QUIET=1 + busy apt -> refused rc=2
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_RSS_PIN_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=busy \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/rss-pin.sh" pin udp:xpf-udp-fw0 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ "$out" != *"apt-daily.service=activating"* ]]; then
+		fails+=" rss-apt-busy(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (3c) rss-pin.sh pin: matching held udp lock + udp env + quiet apt passes lock preflight into rss_pin cleanly
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_RSS_PIN_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=quiet \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/rss-pin.sh" pin udp:xpf-udp-fw0 2>&1
+	)
+	rc=$?
+	epoch_after=$(cat "$udp_epoch")
+	if ((rc != 2)) || [[ "$epoch_after" != "epoch-sentinel-19520" ]] ||
+		[[ "$out" != *"rss pin udp:xpf-udp-fw0:"* || "$out" == *"[with-cluster]"* ||
+			"$out" == *"REFUSED:"* || "$out" == *"apt-daily.service"* ]]; then
+		fails+=" rss-match-quiet(rc=$rc,epoch=$epoch_after,out=${out//$'\n'/|})"
+	fi
+
+	# (3d) rss-pin.sh pin: unset BPFRX_CLUSTER_ENV under held udp lock -> refused rc=2
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_RSS_PIN_LOCK_CHECKED -u BPFRX_CLUSTER_ENV \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=0 \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/rss-pin.sh" pin udp:xpf-udp-fw0 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" rss-unset-env(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (3e) rss-pin.sh pin: non-executable with-cluster.sh fails closed (rc=2)
+	chmod -x "$root/test/incus/with-cluster.sh"
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env -u XPF_RSS_PIN_LOCK_CHECKED \
+			PATH="$d/bin:$PATH" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			BPFRX_CLUSTER_ENV="test/incus/udp-userspace-cluster.env" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/rss-pin.sh" pin udp:xpf-udp-fw0 2>&1
+	)
+	rc=$?
+	chmod +x "$root/test/incus/with-cluster.sh"
+	if ((rc != 2)) || [[ "$out" != *"missing or not executable"* ]]; then
+		fails+=" rss-nonexec-wc(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (4a)-(4e) ipsec-9506-fixture.sh (fix9506_require_lock): unconditionally targets loss
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=0 \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash -c 'source "$1" && fix9506_require_lock' _ "$root/test/incus/ipsec-9506-fixture.sh" 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" fix9506-udp-mismatch(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$loss_lock" \
+			XPF_CLUSTER_OWNER="$loss_owner" \
+			XPF_CLUSTER_EPOCH="$loss_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${loss_lock}:${dead_pid}" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash -c 'source "$1" && fix9506_require_lock' _ "$root/test/incus/ipsec-9506-fixture.sh" 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ "$out" != *"without a live with-cluster lock"* ]]; then
+		fails+=" fix9506-stale-pid(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$loss_lock" \
+			XPF_CLUSTER_OWNER="$loss_owner" \
+			XPF_CLUSTER_EPOCH="$loss_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${loss_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=busy \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash -c 'source "$1" && fix9506_require_lock' _ "$root/test/incus/ipsec-9506-fixture.sh" 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ "$out" != *"apt-daily.service=activating"* ]]; then
+		fails+=" fix9506-apt-busy(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$loss_lock" \
+			XPF_CLUSTER_OWNER="$loss_owner" \
+			XPF_CLUSTER_EPOCH="$loss_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${loss_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=quiet \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash -c 'source "$1" && fix9506_require_lock' _ "$root/test/incus/ipsec-9506-fixture.sh" 2>&1
+	)
+	rc=$?
+	loss_epoch_after=$(cat "$loss_epoch")
+	if ((rc != 0)) || [[ "$loss_epoch_after" != "epoch-sentinel-loss-19520" ]]; then
+		fails+=" fix9506-loss-ok(rc=$rc,epoch=$loss_epoch_after,out=${out//$'\n'/|})"
+	fi
+
+	chmod -x "$root/test/incus/with-cluster.sh"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_CLUSTER_LOCK="$loss_lock" \
+			XPF_CLUSTER_OWNER="$loss_owner" \
+			XPF_CLUSTER_EPOCH="$loss_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${loss_lock}:$$" \
+			bash -c 'source "$1" && fix9506_require_lock' _ "$root/test/incus/ipsec-9506-fixture.sh" 2>&1
+	)
+	rc=$?
+	chmod +x "$root/test/incus/with-cluster.sh"
+	if ((rc != 2)) || [[ "$out" != *"missing or not executable"* ]]; then
+		fails+=" fix9506-nonexec-wc(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	# (5a)-(5d) t12-g2-9506.sh live-mode guard: unconditionally targets loss
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$udp_lock" \
+			XPF_CLUSTER_OWNER="$udp_owner" \
+			XPF_CLUSTER_EPOCH="$udp_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${udp_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=0 \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/t12-g2-9506.sh" 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ -s "$d/incus.log" ]] ||
+		[[ "$out" != *"REFUSED: BPFRX_CLUSTER_ENV="* || "$out" != *"is not the udp cluster"* ]]; then
+		fails+=" t12-udp-mismatch(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$loss_lock" \
+			XPF_CLUSTER_OWNER="$loss_owner" \
+			XPF_CLUSTER_EPOCH="$loss_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${loss_lock}:${dead_pid}" \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/t12-g2-9506.sh" 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ "$out" != *"missing with-cluster lock"* ]]; then
+		fails+=" t12-stale-pid(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	rm -f "$d/incus.log"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$locks" \
+			XPF_CLUSTER_LOCK="$loss_lock" \
+			XPF_CLUSTER_OWNER="$loss_owner" \
+			XPF_CLUSTER_EPOCH="$loss_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${loss_lock}:$$" \
+			XPF_CLUSTER_APT_QUIET=1 \
+			STUB_APT_MODE=busy \
+			STUB_INCUS_LOG="$d/incus.log" \
+			bash "$root/test/incus/t12-g2-9506.sh" 2>&1
+	)
+	rc=$?
+	if ((rc != 2)) || [[ "$out" != *"apt-daily.service=activating"* ]]; then
+		fails+=" t12-apt-busy(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	chmod -x "$root/test/incus/with-cluster.sh"
+	out=$(
+		cd "$root" && env \
+			PATH="$d/bin:$PATH" \
+			XPF_CLUSTER_LOCK="$loss_lock" \
+			XPF_CLUSTER_OWNER="$loss_owner" \
+			XPF_CLUSTER_EPOCH="$loss_epoch" \
+			XPF_CLUSTER_LOCK_HELD="${loss_lock}:$$" \
+			bash "$root/test/incus/t12-g2-9506.sh" 2>&1
+	)
+	rc=$?
+	chmod +x "$root/test/incus/with-cluster.sh"
+	if ((rc != 2)) || [[ "$out" != *"missing cluster-lock.sh or with-cluster.sh"* ]]; then
+		fails+=" t12-nonexec-wc(rc=$rc,out=${out//$'\n'/|})"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "held-cell lock preflight (#19520): cluster-setup.sh (deploy/require_cluster_cell), apply-cos-config.sh, rss-pin.sh, ipsec-9506-fixture.sh, and t12-g2-9506.sh enforce cross-cluster/unset-env/stale-PID/leaked-marker/apt-quiet/non-exec refusal and lock-free same-cluster passthrough"
+	else
+		bad "held-cell lock preflight (#19520):$fails"
+	fi
+}
+
+test_held_cell_lock_preflight_static_audit_19520() {
+	local out rc
+	out=$(python3 - "$SCRIPT_DIR" <<'PY' 2>&1
+import pathlib
+import re
+import sys
+
+incus_dir = pathlib.Path(sys.argv[1])
+# Exempt files for xpf_cluster_lock_held scan: lock definition/wrapper,
+# read-only F-158 probe, and hardcoded-loss raw-flock interop helper.
+exempt_lock_held = {
+    "with-cluster.sh",
+    "cluster-lock.sh",
+    "test-connectivity.sh",
+    "wg-interop.sh",
+}
+
+def strip_comment_lines(text):
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+
+def check_self_lock_block(label, text, require_env_fwd=True):
+    code = strip_comment_lines(text)
+    errs = []
+    if not re.search(r'\[\[\s*!\s*-x\s+"?\$[A-Za-z_][A-Za-z0-9_]*"?\s*\]\]', code):
+        errs.append(f"{label}: missing fail-closed -x check on with-cluster.sh")
+    if not re.search(r'LOCK_CHECKED="?[^"\n]+', code):
+        errs.append(f"{label}: missing LOCK_CHECKED self-re-exec marker")
+    elif_m = re.search(
+        r'\belif\b[^\n]*XPF_CLUSTER_LOCK_HELD[^\n]*LOCK_CHECKED[^\n]*XPF_CLUSTER_LOCK_HELD'
+        r'|\belif\b[^\n]*LOCK_CHECKED[^\n]*XPF_CLUSTER_LOCK_HELD',
+        code,
+    )
+    if not elif_m:
+        errs.append(f"{label}: missing elif matching LOCK_CHECKED against XPF_CLUSTER_LOCK_HELD")
+        tail = code
+    else:
+        tail = code[elif_m.end():]
+    else_m = re.search(r'\belse\b([\s\S]*?)\bfi\b', tail)
+    elif_body = tail[:else_m.start()] if (elif_m and else_m) else tail
+    if not re.search(r'\bunset\s+[A-Za-z0-9_]*LOCK_CHECKED\b', elif_body):
+        errs.append(f"{label}: missing unset of LOCK_CHECKED on self-re-exec consumption")
+    if not else_m or not re.search(r'-- true\b', else_m.group(1)):
+        errs.append(f"{label}: missing else-branch re-entrant with-cluster.sh -- true preflight")
+    elif require_env_fwd and not re.search(r'BPFRX_CLUSTER_ENV=', else_m.group(1)):
+        errs.append(f"{label}: else-branch -- true preflight missing explicit BPFRX_CLUSTER_ENV forwarding")
+    return errs
+
+def check_require_lock_block(label, text):
+    code = strip_comment_lines(text)
+    errs = []
+    if not re.search(r'!\s*-r\s+"?\$[A-Za-z_][A-Za-z0-9_]*"?', code):
+        errs.append(f"{label}: missing fail-closed -r check on cluster-lock.sh")
+    if not re.search(r'!\s*-x\s+"?\$[A-Za-z_][A-Za-z0-9_]*"?', code):
+        errs.append(f"{label}: missing fail-closed -x check on with-cluster.sh")
+    if not re.search(r'!\s*xpf_cluster_lock_held\b', code):
+        errs.append(f"{label}: missing xpf_cluster_lock_held live-ancestry check")
+    if not re.search(r'BPFRX_CLUSTER_ENV=[^\n]*loss-userspace-cluster\.env[\s\S]*?-- true\b', code):
+        errs.append(f"{label}: missing loss-userspace-cluster.env with-cluster.sh -- true preflight")
+    return errs
+
+errors = []
+audited_counts = {}
+direct_held_env_files = set()
+
+for p in sorted(incus_dir.glob("*.sh")):
+    if p.name.endswith("-selftest.sh"):
+        continue
+    src = p.read_text(encoding="utf-8")
+    code = strip_comment_lines(src)
+
+    # Track every script whose code references XPF_CLUSTER_LOCK_HELD directly
+    # (excluding selftest-only `env -u XPF_CLUSTER_LOCK_HELD` lines).
+    non_unset_held = [
+        l for l in code.splitlines()
+        if "XPF_CLUSTER_LOCK_HELD" in l and "env -u XPF_CLUSTER_LOCK_HELD" not in l
+    ]
+    if non_unset_held:
+        direct_held_env_files.add(p.name)
+
+    if p.name in exempt_lock_held:
+        continue
+    call_lines = [
+        l for l in code.splitlines()
+        if re.search(r'\bxpf_cluster_lock_held\b', l)
+        and not re.search(r'\bdeclare\s+-F\s+xpf_cluster_lock_held\b', l)
+    ]
+    if not call_lines:
+        continue
+    audited_counts[p.name] = len(call_lines)
+    if p.name == "cluster-setup.sh":
+        for fn in ("require_cluster_cell", "cmd_deploy"):
+            m = re.search(rf"^{fn}\(\) \{{[^\n]*\n(.*?)^\}}", code, re.M | re.S)
+            if not m:
+                errors.append(f"cluster-setup.sh: could not extract {fn} from comment-stripped code")
+            else:
+                errors.extend(check_self_lock_block(f"cluster-setup.sh:{fn}", m.group(1), require_env_fwd=True))
+    elif p.name in ("apply-cos-config.sh", "rss-pin.sh", "cluster-cell.sh"):
+        errors.extend(check_self_lock_block(p.name, code, require_env_fwd=True))
+    elif p.name == "harness-result.sh":
+        errors.extend(check_self_lock_block(p.name, code, require_env_fwd=False))
+    elif p.name == "ipsec-9506-fixture.sh":
+        m = re.search(r"^fix9506_require_lock\(\) \{[^\n]*\n(.*?)^\}", code, re.M | re.S)
+        if not m:
+            errors.append("ipsec-9506-fixture.sh: could not extract fix9506_require_lock")
+        else:
+            errors.extend(check_require_lock_block("ipsec-9506-fixture.sh:fix9506_require_lock", m.group(1)))
+    elif p.name == "t12-g2-9506.sh":
+        errors.extend(check_require_lock_block("t12-g2-9506.sh", code))
+
+expected_counts = {
+    "apply-cos-config.sh": 1,
+    "cluster-cell.sh": 1,
+    "cluster-setup.sh": 2,
+    "harness-result.sh": 1,
+    "ipsec-9506-fixture.sh": 1,
+    "rss-pin.sh": 1,
+    "t12-g2-9506.sh": 1,
+}
+if audited_counts != expected_counts:
+    errors.append(f"audited call-site count drift: got {audited_counts}, expected {expected_counts}")
+
+expected_direct_held = {
+    "apply-cos-config.sh",
+    "cluster-cell.sh",
+    "cluster-lock.sh",
+    "cluster-setup.sh",
+    "harness-result.sh",
+    "mouse-target-setup.sh",
+    "rss-pin.sh",
+    "with-cluster.sh",
+}
+if direct_held_env_files != expected_direct_held:
+    errors.append(
+        f"direct XPF_CLUSTER_LOCK_HELD allowlist drift: got {sorted(direct_held_env_files)}, "
+        f"expected {sorted(expected_direct_held)}"
+    )
+
+# Negative controls: verify the audit catches every regression class.
+neg_missing_else = check_self_lock_block(
+    "neg-missing-else",
+    'if [[ ! -x "$wc" ]]; then exit 2; fi\n'
+    'if ! xpf_cluster_lock_held; then XPF_X_LOCK_CHECKED="a:1" exec "$wc" "p" -- x\n'
+    'elif [[ "$XPF_X_LOCK_CHECKED" == "$XPF_CLUSTER_LOCK_HELD" ]]; then unset XPF_X_LOCK_CHECKED\n'
+    'fi\n',
+)
+if not any("missing else-branch" in e for e in neg_missing_else):
+    errors.append("negative control failed to catch missing else-branch")
+
+neg_commented_true = check_self_lock_block(
+    "neg-commented-true",
+    'if [[ ! -x "$wc" ]]; then exit 2; fi\n'
+    'if ! xpf_cluster_lock_held; then XPF_X_LOCK_CHECKED="a:1" exec "$wc" "p" -- x\n'
+    'elif [[ "$XPF_X_LOCK_CHECKED" == "$XPF_CLUSTER_LOCK_HELD" ]]; then unset XPF_X_LOCK_CHECKED\n'
+    'else\n'
+    '  # BPFRX_CLUSTER_ENV="" "$wc" "p" -- true\n'
+    '  :\n'
+    'fi\n',
+)
+if not any("missing else-branch" in e for e in neg_commented_true):
+    errors.append("negative control failed to catch commented-out -- true in else-branch")
+
+neg_missing_unset = check_self_lock_block(
+    "neg-missing-unset",
+    'if [[ ! -x "$wc" ]]; then exit 2; fi\n'
+    'if ! xpf_cluster_lock_held; then XPF_X_LOCK_CHECKED="a:1" exec "$wc" "p" -- x\n'
+    'else\n'
+    '  BPFRX_CLUSTER_ENV="" "$wc" "p" -- true\n'
+    'fi\n',
+)
+if not any("missing elif" in e for e in neg_missing_unset) or not any("missing unset" in e for e in neg_missing_unset):
+    errors.append("negative control failed to catch missing elif/unset LOCK_CHECKED")
+
+neg_missing_env = check_self_lock_block(
+    "neg-missing-env",
+    'if [[ ! -x "$wc" ]]; then exit 2; fi\n'
+    'if ! xpf_cluster_lock_held; then XPF_X_LOCK_CHECKED="a:1" exec "$wc" "p" -- x\n'
+    'elif [[ "$XPF_X_LOCK_CHECKED" == "$XPF_CLUSTER_LOCK_HELD" ]]; then unset XPF_X_LOCK_CHECKED\n'
+    'else\n'
+    '  "$wc" "p" -- true\n'
+    'fi\n',
+)
+if not any("missing explicit BPFRX_CLUSTER_ENV" in e for e in neg_missing_env):
+    errors.append("negative control failed to catch missing BPFRX_CLUSTER_ENV forwarding")
+
+if errors:
+    print("\n".join(errors))
+    sys.exit(1)
+PY
+	)
+	rc=$?
+	if ((rc == 0)); then
+		ok "held-cell lock preflight static audit (#19520): all 8 lock-guard call sites across 7 scripts (and XPF_CLUSTER_LOCK_HELD allowlist) verified from comment-stripped code with 4 negative controls"
+	else
+		bad "held-cell lock preflight static audit (#19520): ${out//$'\n'/ | }"
+	fi
+}
+
 test_key_id_derivation_and_active_json_parser_18991
 test_verify_key_id_parity_end_to_end_18991
 test_key_id_parity_wiring_and_gate_cell_18991
+test_held_cell_lock_preflight_19520
+test_held_cell_lock_preflight_static_audit_19520
 echo "----------------------------------------"
 echo "deploy-lib selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]
