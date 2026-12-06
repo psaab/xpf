@@ -605,22 +605,29 @@ def require(tool, hint):
         die(f"{tool} not found — {hint}")
 
 
-# ── Image seal (#5283, #6547) ────────────────────────────────────────
+# ── Image seal (#5283, #6547, #19526) ────────────────────────────────
 #
 # The seal is what stops the golden image shipping an identical PER-DEVICE
-# IDENTITY to every clone. These two tuples are the SINGLE SOURCE for it: the
-# virt-sysprep argv below is built from them, and the pre-sign validation gate
-# (scripts/image/validate.py) asserts the OUTCOME of each one on the exported
-# qcow2 before a signature is ever produced.
+# IDENTITY or leftover factory/cache state to every clone. These two tuples
+# are the SINGLE SOURCE for it: `build_seal_cmds` builds the offline seal
+# commands from them, `pkg/factoryreset/seal_parity_test.go` binds runtime
+# zeroize parity to both tuples, and the pre-sign validation gate
+# (scripts/image/validate.py) asserts the OUTCOME of every identity and
+# purge path on the exported qcow2 before a signature is ever produced.
 #
 # #6547: before that gate existed the seal was performed but never verified.
-# The `--enable` list was a hand-maintained string literal and the purge was a
-# `rm -rf ... 2>/dev/null || true` whose failure is swallowed by construction,
-# so a member silently dropping out of either — or the step being refactored
-# away — would have shipped a SIGNED image with a fleet-wide shared SSH host
-# key, machine-id and SNMPv3 EngineID, and passed the publish gate green.
-# `scripts/image/test_validate_image_seal_6547.py` binds these tuples to the
-# gate's identity table, so dropping a member from either one reds.
+# #19526: passing `--run-command` to `virt-sysprep --enable <SYSPREP_ENABLE_OPS>`
+# silently skipped the purge because `--enable` runs ONLY listed operations and
+# `--run-command` belongs to `customize`. Appending `customize` to
+# `virt-sysprep --enable` is ALSO wrong: in guestfs-tools, `customize` runs at
+# order 99 (after `machine-id` at order 0), and `Customize_run.run` writes a
+# fresh 32-hex `/etc/machine-id` whenever it sees an empty regular
+# `/etc/machine-id` — undoing `machine-id`! `build_seal_cmds` therefore runs
+# the purge FIRST via `virt-customize --no-network --run-command` (without
+# `2>/dev/null || true`, so real errors fail closed, and after `virt-customize`'s
+# own random-seed hook so `/var/lib/systemd/random-seed` is deleted), and THEN
+# runs `virt-sysprep --enable <SYSPREP_ENABLE_OPS>` without `customize` so
+# `machine-id` stays truncated and no seed is re-created.
 SYSPREP_ENABLE_OPS = (
     "machine-id",
     "ssh-hostkeys",
@@ -634,7 +641,7 @@ SYSPREP_ENABLE_OPS = (
     "utmp",
 )
 
-# Paths removed by the seal's --run-command. The xpf state entries make the
+# Paths removed by the seal's purge step. The xpf state entries make the
 # image a factory artifact (no committed config, day-0 stamp, or transient
 # loader-rejection signal); the SNMPv3 EngineID component and its engineBoots
 # counter (#5283) and the systemd random-seed are per-device identity — every
@@ -652,6 +659,40 @@ SYSPREP_PURGE_PATHS = (
     "/var/lib/systemd/random-seed",
     "/var/lib/apt/lists/*",
 )
+
+
+def build_seal_cmds(
+    work_qcow,
+    enable_ops=SYSPREP_ENABLE_OPS,
+    purge_paths=SYSPREP_PURGE_PATHS,
+):
+    """Build the ordered seal commands for `work_qcow` (#5283, #6547, #19526).
+
+    1. Purge `purge_paths` via `virt-customize --quiet --no-network --run-command`
+       (when non-empty). `rm -rf --` exits 0 for absent paths and unmatched
+       POSIX globs while failing closed on real I/O or permission errors.
+       Because `Customize_run.run` executes `Random_seed.set_random_seed` BEFORE
+       user `--run-command` ops, `/var/lib/systemd/random-seed` is deleted at the
+       end of this step.
+    2. Run `virt-sysprep --quiet --enable <enable_ops>` with ONLY `enable_ops`
+       (no `--run-command`, no `customize`): `machine-id` truncates
+       `/etc/machine-id` to 0 bytes with nothing running afterward to
+       re-populate `/etc/machine-id` or `/var/lib/systemd/random-seed`, and
+       `logfiles` / `tmp-files` / `ssh-hostkeys` / etc. clean remaining host
+       identity and transient residue. `SYSPREP_ENABLE_OPS` remains the pure
+       wipe-parity SSOT for `pkg/factoryreset/seal_parity_test.go`.
+    """
+    cmds = []
+    if purge_paths:
+        cmds.append([
+            "virt-customize", "-a", work_qcow, "--quiet", "--no-network",
+            "--run-command", "rm -rf -- " + " ".join(purge_paths),
+        ])
+    cmds.append([
+        "virt-sysprep", "-a", work_qcow, "--quiet",
+        "--enable", ",".join(enable_ops),
+    ])
+    return cmds
 
 
 def run(argv, **kw):
@@ -1828,12 +1869,10 @@ def main():
             info("XPF_SIGN_SECKEY unset — skipping archive-keyring refusal "
                  "for unsigned dev image; publish rejects unsigned artifacts")
 
-        # 5. seal
-        info("sealing image (virt-sysprep)...")
-        run(["virt-sysprep", "-a", work_qcow, "--quiet",
-             "--enable", ",".join(SYSPREP_ENABLE_OPS),
-             "--run-command",
-             "rm -rf " + " ".join(SYSPREP_PURGE_PATHS) + " 2>/dev/null || true"])
+        # 5. seal (#5283, #6547, #19526)
+        info("sealing image (virt-customize purge + virt-sysprep)...")
+        for cmd in build_seal_cmds(work_qcow):
+            run(cmd)
 
         # 6. export
         ver = a.version

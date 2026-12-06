@@ -124,36 +124,58 @@ scenario, so a single-scenario run is gated by it too.
 **Pass:** `Validation complete.` with all selected scenarios PASS. Any
 `FAIL:` line blocks the bake.
 
-### The image seal / clone identity (#6547)
+### The image seal / clone identity & factory-empty state (#6547, #19526)
 
-The bake seals the image with `virt-sysprep` so **no per-device identity ships
-inside the golden artifact**: every appliance must regenerate its own
-machine-id, SSH host keys, SNMPv3 EngineID and random-seed on first boot. Until
-#6547 this gate — the last thing between a bake and a release signature —
-asserted **nothing** about that. `grep -ciE 'ssh_host|machine-id|engine-id|
-random-seed|sysprep'` over `validate.py` returned 0 for the identities. A
-clone-identity regression therefore shipped **signed** and passed the publish
-gate.
+The bake seals the image in two ordered offline steps (`build_seal_cmds` in
+`scripts/image/bake.py`) so **no per-device identity or leftover factory/cache
+state ships inside the golden artifact**:
 
-The acute risk was bounded: bake's `run()` is `subprocess.run(argv,
-check=True)`, so an outright `virt-sysprep` failure raises. The exposure is
-**drift**. The `--enable` list was a hand-maintained string literal, and the
-identity purge is a `rm -rf … 2>/dev/null || true` whose failure is swallowed by
-construction — so a member falling out of either, or the step being refactored
-away, produced no signal anywhere. What ships then is fleet-wide shared SSH host
-keys (every appliance answers with the same host identity, so an operator's
-`known_hosts` cannot distinguish one from an impostor and a stolen key
-impersonates the fleet), a shared machine-id, and a shared SNMPv3 EngineID —
-from which every clone derives **byte-identical localized USM keys** and will
-accept another appliance's authenticated SNMPv3 requests (#5283).
+1. `virt-customize --quiet --no-network --run-command "rm -rf -- <SYSPREP_PURGE_PATHS>"`
+   purges all 10 paths in `SYSPREP_PURGE_PATHS` (without `2>/dev/null || true`,
+   so real I/O or permission failures abort the bake). Running this via
+   `virt-customize` FIRST ensures the purge actually executes and removes
+   `/var/lib/systemd/random-seed` after `virt-customize`'s own random-seed hook.
+2. `virt-sysprep --quiet --enable <SYSPREP_ENABLE_OPS>` runs ONLY the 10
+   operations in `SYSPREP_ENABLE_OPS` (truncating `/etc/machine-id` to 0 bytes,
+   removing SSH host keys, logs, tmp files, bash history, apt archives, etc.).
 
-| Identity | Must be | Sealed by |
+**Why two steps (#19526):** `virt-sysprep --enable <ops>` runs ONLY the listed
+operations, and `--run-command` belongs to the `customize` operation — passing
+`--run-command` alongside `--enable <SYSPREP_ENABLE_OPS>` silently skipped the
+entire purge while exiting 0, shipping `/var/lib/apt/lists/*` unpurged and
+leaving all 10 `SYSPREP_PURGE_PATHS` inert. Appending `customize` to
+`virt-sysprep --enable` is ALSO unsafe in guestfs-tools: `customize` runs at
+order 99 (after `machine-id` at order 0), and `Customize_run.run` writes a
+fresh 32-hex `/etc/machine-id` whenever it sees an empty regular
+`/etc/machine-id` — undoing `machine-id`! Running the purge via
+`virt-customize` before `virt-sysprep` avoids both traps while keeping
+`SYSPREP_ENABLE_OPS` pure for `pkg/factoryreset/seal_parity_test.go`.
+
+Every appliance must regenerate its own machine-id, SSH host keys, SNMPv3
+EngineID and random-seed on first boot, start factory-empty under `/etc/xpf`
+and `/var/lib/xpf/uefi-bootorder-front`, and ship with an empty
+`/var/lib/apt/lists` cache. What ships when identity sealing breaks is
+fleet-wide shared SSH host keys (every appliance answers with the same host
+identity, so an operator's `known_hosts` cannot distinguish one from an
+impostor and a stolen key impersonates the fleet), a shared machine-id, and a
+shared SNMPv3 EngineID — from which every clone derives **byte-identical
+localized USM keys** and will accept another appliance's authenticated SNMPv3
+requests (#5283).
+
+| Path | Must be | Sealed by |
 |---|---|---|
 | `/etc/machine-id` | absent or **empty** | `--enable machine-id` |
 | `/etc/ssh/ssh_host_*` | absent | `--enable ssh-hostkeys` |
 | `/var/lib/xpf/snmp-engine-id` | absent | purge path (#5283) |
 | `/var/lib/xpf/snmp-engineboots` | absent | purge path (#5283) |
 | `/var/lib/systemd/random-seed` | absent | purge path |
+| `/etc/xpf/.configdb` | absent | purge path (#19526) |
+| `/etc/xpf/xpf.conf` | absent | purge path (#19526) |
+| `/etc/xpf/.day0-config-applied` | absent | purge path (#19526) |
+| `/etc/xpf/.day0-config-rejected` | absent | purge path (#19526) |
+| `/etc/xpf/.root-grown` | absent | purge path (#19526) |
+| `/var/lib/xpf/uefi-bootorder-front` | absent | purge path (#16449, #19526) |
+| `/var/lib/apt/lists/*` | absent | purge path (#19526) |
 
 **The assertion is made OFFLINE, against the exported qcow2, and that is not an
 implementation convenience — it is the only place the property is observable.**
@@ -172,14 +194,16 @@ is exactly the vacuous shape this check exists to remove. A glob the inventory
 carries no result for likewise FAILS: an unobserved property is not a satisfied
 one, and an unreadable image is when a silent pass costs the most.
 
-**The seal and the gate that verifies it cannot drift apart.** `bake.py` now
-carries `SYSPREP_ENABLE_OPS` and `SYSPREP_PURGE_PATHS` as the single source for
-the seal (the `virt-sysprep` argv is built from them), and each entry in
-`validate.py`'s `_SEAL_IDENTITY_CHECKS` names the seal step that produces its
-outcome. `scripts/image/test_validate_image_seal_6547.py` binds the two: remove
-one `--enable` member from the bake and it goes RED, with no VM and no real
-image. That file also calibrates the verdict on known-bad input for each
-identity separately, and pins the unobserved-check-fails rule.
+**The seal and the gate that verifies it cannot drift apart.** `bake.py` carries
+`SYSPREP_ENABLE_OPS` and `SYSPREP_PURGE_PATHS` as the single source for the
+seal (`build_seal_cmds` builds both offline seal argvs from them), and each
+entry in `validate.py`'s `_SEAL_IDENTITY_CHECKS` names the seal step that
+produces its outcome. `scripts/image/test_validate_image_seal_6547.py` binds
+the two bidirectionally (every gate check is backed by the bake, AND every
+`SYSPREP_PURGE_PATHS` entry is verified by the gate), inspects the constructed
+`virt-customize` and `virt-sysprep` argvs directly, calibrates the verdict on
+known-bad input for every identity and purge path separately, and pins the
+unobserved-check-fails rule.
 
 Calibrated end to end on real qcow2 artifacts before being trusted: a
 purpose-built **unsealed** image (planted machine-id, host keys, EngineID,

@@ -152,14 +152,18 @@ Pipeline (offline — the image is never booted to provision it):
    The incus-agent loader is still copied in and enabled directly. The
    verified in-place cut-over is owned by the package itself; see
    `docs/in-place-upgrade.md` for the full state machine.
-5. `virt-sysprep` seal: machine-id, ssh host keys, logs, tmp files,
-   bash history, package caches, random seed, the SNMPv3 EngineID +
-   engineBoots (#5283); `/etc/xpf` factory-empty. The operations and the
-   purged paths come from `SYSPREP_ENABLE_OPS` / `SYSPREP_PURGE_PATHS` in
-   `bake.py` — one source, so the validation gate can bind to it. The gate
-   VERIFIES the outcome on the exported artifact before signing (#6547); it
-   previously asserted nothing about sealing, so a clone-identity regression
-   would have shipped signed.
+5. Two-step offline seal (`build_seal_cmds`, #5283/#6547/#19526): first
+   `virt-customize --no-network --run-command "rm -rf -- ..."` purges all 10
+   `SYSPREP_PURGE_PATHS` (`/etc/xpf` factory-empty state, SNMPv3 EngineID +
+   engineBoots, `/var/lib/xpf/uefi-bootorder-front`, `/var/lib/systemd/random-seed`,
+   and `/var/lib/apt/lists/*`) without `2>/dev/null || true`; then
+   `virt-sysprep --enable <SYSPREP_ENABLE_OPS>` seals machine-id, ssh host
+   keys, logs, tmp files, bash history, package archives, backup files, and
+   utmp without enabling `customize` (so `customize`'s order-99 hook cannot
+   re-populate `/etc/machine-id`). Both tuples in `bake.py` are the single
+   source of truth bound to `pkg/factoryreset/seal_parity_test.go` and to
+   `validate.py`'s offline seal gate, which verifies all per-device identities
+   and all 10 purge paths on the exported artifact before signing.
 6. Export compressed qcow2 + incus metadata tarball + the per-version
    `xpf-<ver>.SHA256SUMS` checksum manifest. The manifest is NOT signed
    yet — signing is deferred to AFTER the validation gate (step 8, #4017).

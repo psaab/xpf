@@ -826,25 +826,22 @@ def _conf_mode_verdict(stat_out, want_mode=0o600, want_owner="root:root"):
     return True, f"{_DAY0_CONF} is a root:root regular file, mode {mode_s}"
 
 
-# ── Image seal / clone identity (#6547) ──────────────────────────────
+# ── Image seal / clone identity & factory-empty state (#6547, #19526) ─
 #
-# The bake seals the image with virt-sysprep so no PER-DEVICE IDENTITY ships
-# inside the golden artifact: every appliance must regenerate its own
-# machine-id, SSH host keys, SNMPv3 EngineID and random-seed on first boot.
-# This gate — the last thing between a bake and a release signature — asserted
-# NOTHING about that. A clone-identity regression therefore shipped SIGNED and
-# passed the publish gate.
+# The bake seals the image (virt-customize purge + virt-sysprep) so no
+# PER-DEVICE IDENTITY or unpurged factory/cache state ships inside the golden
+# artifact: every appliance must regenerate its own machine-id, SSH host keys,
+# SNMPv3 EngineID and random-seed on first boot, boot factory-empty under
+# /etc/xpf and /var/lib/xpf/uefi-bootorder-front, and ship with an empty
+# /var/lib/apt/lists cache.
 #
-# The acute risk was bounded (bake's `run()` is check=True, so an outright
-# virt-sysprep failure raises), but the real exposure is DRIFT: the `--enable`
-# list was a hand-maintained string literal and the identity purge is a
-# `rm -rf ... 2>/dev/null || true` whose failure is swallowed by construction.
-# Nothing would have caught a member falling out of either, or the step being
-# refactored away. The consequence is fleet-wide shared SSH host keys (every
-# appliance answers with the same host identity, so an operator's known_hosts
-# cannot distinguish one from an impostor), a shared machine-id, and a shared
-# SNMPv3 EngineID — from which every clone derives BYTE-IDENTICAL localized USM
-# keys and will accept another appliance's authenticated SNMPv3 requests.
+# #6547 added this pre-sign offline gate for per-device identity.
+# #19526 extended it to cover ALL SYSPREP_PURGE_PATHS (including the 6 xpf
+# factory-state paths and /var/lib/apt/lists/*): previously bake.py passed
+# `--run-command` to `virt-sysprep --enable <SYSPREP_ENABLE_OPS>` without
+# enabling `customize`, so the entire purge silently never executed and
+# `/var/lib/apt/lists/*` shipped unpurged while the gate only checked 3 of the
+# 10 purge paths.
 #
 # The assertion is made OFFLINE, against the exported qcow2, and that is not an
 # implementation convenience — it is the only place the property is observable.
@@ -855,9 +852,9 @@ def _conf_mode_verdict(stat_out, want_mode=0o600, want_owner="root:root"):
 # shipped bytes are what is checked.
 #
 # Each entry names the seal step that produces its outcome. The hermetic test
-# (test_validate_image_seal_6547.py) binds those names to bake.py's
-# SYSPREP_ENABLE_OPS / SYSPREP_PURGE_PATHS, so dropping a member from the bake
-# reds — the seal and the gate that verifies it cannot drift apart silently.
+# (test_validate_image_seal_6547.py) binds those names bidirectionally to
+# bake.py's SYSPREP_ENABLE_OPS / SYSPREP_PURGE_PATHS and its constructed seal
+# commands, so dropping a member or adding an unverified purge path reds.
 #
 # kind:
 #   "empty"  — the path may exist but MUST be empty (systemd's uninitialized
@@ -902,12 +899,62 @@ _SEAL_IDENTITY_CHECKS = (
         "why": "a shared random-seed credits identical entropy into every "
                "appliance's pool at the same point in early boot",
     },
+    {
+        "glob": "/etc/xpf/.configdb",
+        "kind": "absent",
+        "sealed_by": "/etc/xpf/.configdb",
+        "why": "a shipped config database makes the golden image boot with "
+               "pre-committed config state instead of factory-empty (#19526)",
+    },
+    {
+        "glob": "/etc/xpf/xpf.conf",
+        "kind": "absent",
+        "sealed_by": "/etc/xpf/xpf.conf",
+        "why": "a shipped xpf.conf bypasses factory-empty first-boot posture "
+               "and day-0 onboarding (#19526)",
+    },
+    {
+        "glob": "/etc/xpf/.day0-config-applied",
+        "kind": "absent",
+        "sealed_by": "/etc/xpf/.day0-config-applied",
+        "why": "a shipped day-0 applied stamp makes first boot skip day-0 "
+               "provisioning on every clone (#19526)",
+    },
+    {
+        "glob": "/etc/xpf/.day0-config-rejected",
+        "kind": "absent",
+        "sealed_by": "/etc/xpf/.day0-config-rejected",
+        "why": "a shipped day-0 rejection marker poisons first-boot status "
+               "before any day-0 drive is inspected (#19526)",
+    },
+    {
+        "glob": "/etc/xpf/.root-grown",
+        "kind": "absent",
+        "sealed_by": "/etc/xpf/.root-grown",
+        "why": "a shipped .root-grown stamp stops first boot from expanding "
+               "the root partition to the deployed disk (#19526)",
+    },
+    {
+        "glob": "/var/lib/xpf/uefi-bootorder-front",
+        "kind": "absent",
+        "sealed_by": "/var/lib/xpf/uefi-bootorder-front",
+        "why": "a shipped recorded UEFI bootorder front makes every clone "
+               "trust a front it never wrote (#16449, #19526)",
+    },
+    {
+        "glob": "/var/lib/apt/lists/*",
+        "kind": "absent",
+        "sealed_by": "/var/lib/apt/lists/*",
+        "why": "unpurged apt package lists ship stale mirror metadata and "
+               "prove the image seal purge did not run (#19526)",
+    },
 )
 
 
 def _image_seal_verdict(found, checks=_SEAL_IDENTITY_CHECKS):
     """Pure verdict over the offline image inventory: does the exported qcow2
-    carry any per-device identity? Returns (ok, reason).
+    carry any per-device identity or unpurged factory/cache state? Returns
+    (ok, reason).
 
     `found` maps each check's glob to the list of paths present in the image
     for it, plus — for an "empty" check — the file's byte length under the key
@@ -916,7 +963,7 @@ def _image_seal_verdict(found, checks=_SEAL_IDENTITY_CHECKS):
     it, and an unreadable image is exactly when a silent pass is most costly.
 
     Every failing check is reported, not just the first. These are independent
-    identities and an operator re-baking should see all of them at once rather
+    checks and an operator re-baking should see all of them at once rather
     than rediscovering them one signature attempt at a time.
     """
     problems = []
@@ -943,11 +990,12 @@ def _image_seal_verdict(found, checks=_SEAL_IDENTITY_CHECKS):
                 f"{glob}: image ships {size} bytes of content — the "
                 f"{c['sealed_by']!r} seal step did not take effect; {c['why']}")
     if problems:
-        return False, ("image is NOT sealed — a per-device identity would ship "
-                       "inside the signed artifact and be shared by every "
-                       "clone: " + "; ".join(problems))
+        return False, ("image is NOT sealed — per-device identity or unpurged "
+                       "factory/cache state would ship inside the signed "
+                       "artifact: " + "; ".join(problems))
     return True, ("image seal verified: no machine-id, SSH host key, SNMPv3 "
-                  "EngineID/engineBoots or random-seed ships in the artifact")
+                  "EngineID/engineBoots, random-seed, xpf state, or apt list "
+                  "cache ships in the artifact")
 
 
 def _find_first(candidates):
@@ -1286,22 +1334,30 @@ class Harness:
                      "and an unverified seal must not be signed (#6547)")
 
         found = {}
+        dir_entries = {}
         for c in _SEAL_IDENTITY_CHECKS:
             glob = c["glob"]
             directory, _, pattern = glob.rpartition("/")
             directory = directory or "/"
-            # virt-ls a DIRECTORY (not the glob) and filter here: virt-ls does
-            # not expand shell globs, and an absent directory must read as "no
-            # matches" rather than as an unobserved check.
-            r = self._run(["virt-ls", "-a", self.qcow2, directory],
-                          capture_output=True, text=True)
-            if r.returncode != 0:
-                if "No such file or directory" in (r.stderr or ""):
-                    found[glob] = []
-                    continue
-                fail(f"could not read {directory} from {self.qcow2}: "
-                     f"{(r.stderr or '').strip()} (#6547 seal unverifiable)")
-            names = [n for n in (r.stdout or "").split() if n]
+            if directory not in dir_entries:
+                # virt-ls a DIRECTORY (not the glob) and filter here: virt-ls
+                # does not expand shell globs, and an absent directory must
+                # read as "no matches" rather than as an unobserved check.
+                # Cache per unique directory so multi-check dirs (/etc/xpf,
+                # /var/lib/xpf) only launch one libguestfs appliance each.
+                r = self._run(["virt-ls", "-a", self.qcow2, directory],
+                              capture_output=True, text=True)
+                if r.returncode != 0:
+                    if "No such file or directory" in (r.stderr or ""):
+                        dir_entries[directory] = []
+                    else:
+                        fail(f"could not read {directory} from {self.qcow2}: "
+                             f"{(r.stderr or '').strip()} (#6547 seal unverifiable)")
+                else:
+                    dir_entries[directory] = [
+                        line for line in (r.stdout or "").splitlines() if line
+                    ]
+            names = dir_entries[directory]
             hits = [f"{directory.rstrip('/')}/{n}"
                     for n in names if fnmatch.fnmatch(n, pattern)]
             found[glob] = hits
