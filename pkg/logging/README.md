@@ -957,6 +957,16 @@ with no valueType and no validator, so any string reached the dialer's resolver.
   `server_show_events_historical_zone_3335_test.go` (covers `GetEvents` AND the
   showText `showSecurityLog` topic),
   `cli_show_security_log_historical_zone_3335_test.go`.
+- **RT_FLOW low-16 wire zone IDs resolve through an unambiguous low-16 projection (#19248).**
+  Since #16557 widened `config.StableZoneID` to u32 while the frozen RT_FLOW
+  wire still carries `uint16(id)`, `EventReader.SetZoneNames` snapshots the
+  full u32 map (for `ZoneName`) and builds a deterministic `zoneNames16`
+  index for `resolveZoneName`. Two distinct zones sharing the same low 16
+  bits are omitted (fail-closed numeric fallback, independent of map
+  iteration order), and a `>0xffff` ID whose low 16 bits are 0 never claims
+  wire zone 0 ("no zone"). Pins: `zone_name_u16_19248_test.go`,
+  `pkg/cli/monitor_from_zone_19248_test.go`,
+  `pkg/grpcapi/server_diag_monitor_from_zone_19248_test.go`.
 - **Flow-trace files are basename-only under the dedicated
   `/var/log/xpf-flow-trace` (#3420, #16576).**
   `NewTraceWriter` (`trace.go`) treats the persistent

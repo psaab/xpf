@@ -268,7 +268,8 @@ type EventReader struct {
 	callbackMu               sync.RWMutex
 	callbacks                []EventCallback
 	zoneNamesMu              sync.RWMutex
-	zoneNames                map[uint32]string // zone ID -> zone name
+	zoneNames                map[uint32]string // full u32 zone ID -> zone name
+	zoneNames16              map[uint16]string // unambiguous low-16 wire zone ID -> zone name (#19248)
 	policyNamesMu            sync.RWMutex
 	policyNames              map[uint32]string // rule_id -> policy name
 	policyNamesGeneration    uint64            // generation of the positional policy ID map
@@ -290,14 +291,29 @@ func NewEventReader(source EventSource, buffer *EventBuffer) *EventReader {
 }
 
 // SetZoneNames updates the zone ID to name mapping (goroutine-safe).
+//
+// Frozen RT_FLOW wire frames carry only the low 16 bits of the u32
+// config.StableZoneID (#16557). SetZoneNames snapshots the full u32 map
+// (for ZoneName) and projects unambiguous entries onto zoneNames16 for
+// resolveZoneName (#19248). Colliding low-16 IDs and >0xffff IDs whose
+// low 16 bits are 0 are omitted so resolveZoneName fails closed to the
+// numeric ID instead of misattributing durable RT_FLOW/syslog records.
 func (er *EventReader) SetZoneNames(names map[uint32]string) {
+	full, low16 := buildZoneNameMaps(names)
 	er.zoneNamesMu.Lock()
-	er.zoneNames = names
+	er.zoneNames = full
+	er.zoneNames16 = low16
 	er.zoneNamesMu.Unlock()
 }
 
 func (er *EventReader) resolveZoneName(id uint16) string {
-	return er.resolveZoneName32(uint32(id))
+	er.zoneNamesMu.RLock()
+	name := er.zoneNames16[id]
+	er.zoneNamesMu.RUnlock()
+	if name != "" {
+		return name
+	}
+	return fmt.Sprintf("%d", id)
 }
 
 func (er *EventReader) resolveZoneName32(id uint32) string {
