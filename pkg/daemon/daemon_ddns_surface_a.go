@@ -198,11 +198,24 @@ func (d *Daemon) reconcileSurfaceAOnce(ctx context.Context) {
 	if cfg.System.Services != nil && cfg.System.Services.DynamicDNS != nil {
 		catalog = cfg.System.Services.DynamicDNS.Providers
 	}
+	d.surfaceA.mgr.SetClusterInstallIdentity(clusterInstallIdentityForConfig(cfg))
 	// #5070: thread the SSOT Junos→kernel interface-name resolver so a
 	// per-binding destination-interface resolves to the local node's real kernel
 	// device (reth→member, unit-0 collapse, unit≠vlan-id) before SO_BINDTODEVICE.
 	if err := d.surfaceA.mgr.Reconcile(rctx, scopes, observe, gate, catalog, cfg.ResolveKernelIfName); err != nil {
 		slog.Warn("ddns surface-a: reconcile pass had errors (retrying next cycle)", "err", err)
+	}
+}
+
+func clusterInstallIdentityForConfig(cfg *config.Config) ddns.ClusterInstallIdentity {
+	if cfg == nil || cfg.Chassis.Cluster == nil {
+		return ddns.ClusterInstallIdentity{}
+	}
+	cc := cfg.Chassis.Cluster
+	return ddns.ClusterInstallIdentity{
+		ClusterID: cc.ClusterID,
+		Secret:    cc.ControlLinkAuthKey.Reveal(),
+		AltSecret: cc.ControlLinkAuthKeyAlt.Reveal(),
 	}
 }
 
@@ -295,9 +308,10 @@ func (d *Daemon) buildSurfaceAScopes(cfg *config.Config) ([]ddns.SurfaceAScope, 
 		}
 		// A per-binding source-address overrides the provider's default.
 		// The provider copy keeps the committed install-id verbatim;
-		// the SurfaceAManager stamps its per-process mint onto it at
-		// backend resolution (#16585), so scopes and the withdraw
-		// catalog rebuild derive one Cloudflare tag.
+		// the SurfaceAManager resolves the active Cloudflare install-id
+		// (explicit pin, HA cluster derivation, or persisted mint) at
+		// backend resolution (#16585, #19287), so scopes and withdraw
+		// catalog rebuilds derive one Cloudflare tag.
 		p := *prov
 		if b.SourceAddress != "" {
 			p.SourceAddress = b.SourceAddress

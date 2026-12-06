@@ -109,6 +109,7 @@ func (d *Daemon) withdrawDDNSForReset() error {
 		}
 	}
 	if d.surfaceA.mgr != nil {
+		d.surfaceA.mgr.SetClusterInstallIdentity(clusterInstallIdentityForConfig(cfg))
 		if err := d.surfaceA.mgr.WithdrawForReset(ctx, catalog); err != nil {
 			errs = append(errs, err)
 		}

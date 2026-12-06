@@ -433,16 +433,15 @@ type SurfaceAManager struct {
 	// (standalone tests); a routing-instance still resolves to vrf-<name>.
 	ifResolver func(string) string
 
-	// mintedInstallIDs caches the per-process install-id minted for a
-	// provider whose committed config carries no (valid) install-id
-	// (#16585), keyed by provider name. Without it each reconcile would
-	// mint a fresh id and orphan the records the previous pass stamped.
-	// It is deliberately process-scoped: durability across restarts
-	// comes from the operator pinning the minted value via the
-	// `install-id` leaf (committed config syncs it to the HA peer);
-	// until then a restart re-mints and pre-restart rows stay reachable
-	// only via the logged value-scoped fallback. Guarded by mu.
+	// mintedInstallIDs caches the durably persisted install-id minted for a
+	// Cloudflare provider whose committed config carries no (valid) install-id
+	// (#16585, #19287), keyed by provider name and mirrored in m.state so it
+	// survives restarts and is erased on factory reset. Guarded by mu.
 	mintedInstallIDs map[string]string
+	// clusterIdentity carries the HA cluster shared secret used to derive a
+	// deterministic, peer-shared install-id for unpinned Cloudflare providers
+	// (#19287). Guarded by mu.
+	clusterIdentity ClusterInstallIdentity
 
 	now func() time.Time
 
@@ -574,39 +573,6 @@ func newSurfaceAManagerForTesting(statePath string, backend DNSUpdater, now func
 	m.seedFromStore()
 	m.rebuildWireRRClaimsLocked() // #5748: seed the cross-surface claim snapshot
 	return m
-}
-
-// providerWithInstallID returns a copy of p carrying this node's
-// durable install identity for provider name (#16585): a valid
-// committed InstallID is used verbatim (HA peers sharing the
-// committed config derive one Cloudflare tag); otherwise the
-// per-process mint cached in mintedInstallIDs is stamped, minting
-// on first use. Caller holds m.mu. The provider itself is never
-// mutated — the catalog entry stays as committed.
-func (m *SurfaceAManager) providerWithInstallID(p *config.DDNSProvider) *config.DDNSProvider {
-	if p == nil {
-		return nil
-	}
-	if validInstallID(p.InstallID) {
-		return p
-	}
-	if m.mintedInstallIDs == nil {
-		m.mintedInstallIDs = map[string]string{}
-	}
-	cp := *p
-	if id, ok := m.mintedInstallIDs[p.Name]; ok {
-		cp.InstallID = id
-		return &cp
-	}
-	if _, err := EnsureInstallID(&cp); err != nil {
-		// crypto/rand failure: return p unmodified. Backends then
-		// derive the deterministic empty-install tag, and the
-		// legacy fallback still bounds cross-install harm to the
-		// pre-#16585 posture for this (unreachable) fault alone.
-		return p
-	}
-	m.mintedInstallIDs[p.Name] = cp.InstallID
-	return &cp
 }
 
 // productionSurfaceABackend resolves a provider-catalog entry into a live
@@ -811,7 +777,27 @@ func (m *SurfaceAManager) seedFromStore() {
 	if m.now != nil {
 		restart = m.now()
 	}
+	if m.state != nil && len(m.state.installIDs) > 0 {
+		if m.mintedInstallIDs == nil {
+			m.mintedInstallIDs = map[string]string{}
+		}
+		for prov, id := range m.state.installIDs {
+			if validInstallID(id) {
+				m.mintedInstallIDs[prov] = id
+			}
+		}
+	}
 	for _, r := range m.state.all() {
+		if validInstallID(r.InstallID) {
+			if pid := r.scopeOf().PolicyID; pid != "" {
+				if m.mintedInstallIDs == nil {
+					m.mintedInstallIDs = map[string]string{}
+				}
+				if _, exists := m.mintedInstallIDs[pid]; !exists {
+					m.mintedInstallIDs[pid] = r.InstallID
+				}
+			}
+		}
 		text := r.AddrText
 		if text == "" {
 			text = r.Address
@@ -1255,7 +1241,7 @@ func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAS
 					return nil
 				}
 			}
-			backend, err := m.backendFor(sc)
+			backend, _, err := m.backendForScope(sc, &owned, false)
 			if err != nil {
 				// Could not even build the backend: arm the SAME per-scope backoff the
 				// publish path uses (#2813) so a persistent resolve failure backs off
@@ -1347,7 +1333,13 @@ func (m *SurfaceAManager) reconcileScopeLocked(ctx context.Context, sc SurfaceAS
 	if owned && m.backend == nil {
 		endpointChanged = needsRepublish(ownedRec, true, ownedRec.BackendFingerprint, backendFingerprint(sc.Provider))
 	}
-	if owned && !changed && !refreshDue && !endpointChanged {
+	installIDChanged := false
+	if owned && m.backend == nil && sc.Provider != nil && sc.Provider.Backend == "cloudflare" && ownedRec.InstallID != "" {
+		if resolved, _, err := m.resolveProviderInstallID(sc.Provider, &ownedRec, false); err == nil && resolved != nil && resolved.InstallID != "" && resolved.InstallID != ownedRec.InstallID {
+			installIDChanged = true
+		}
+	}
+	if owned && !changed && !refreshDue && !endpointChanged && !installIDChanged {
 		m.skipped++
 		slog.Debug("ddns surface-a: address unchanged and forced-refresh not due; skipping",
 			"fqdn", sc.FQDN, "addr", addr.String())
@@ -1472,7 +1464,13 @@ func isDefinitivePublishRejection(err error) bool {
 // changed the scope's owned record while we were unlocked, the stale wire
 // result is NOT allowed to clobber the newer ownership (see below).
 func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, addr netip.Addr, now time.Time) error {
-	backend, err := m.backendFor(sc)
+	key := sc.effectiveKey()
+	prevOwned, hadPrev := m.state.get(key, surfaceAIdentity, "")
+	var ownedPtr *ownedRecord
+	if hadPrev {
+		ownedPtr = &prevOwned
+	}
+	backend, activeInstallID, err := m.backendForScope(sc, ownedPtr, true)
 	if err != nil {
 		m.upsertFail++
 		return err
@@ -1506,8 +1504,6 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 	// hostname change is a NEW scope (no prevOwned here — the old name lives under
 	// its own scope key and is withdrawn by Reconcile Pass 2), never an in-place
 	// overwrite that would orphan the old RR.
-	key := sc.effectiveKey()
-	prevOwned, hadPrev := m.state.get(key, surfaceAIdentity, "")
 	prevAddr := ""
 	var prevCandidates []string
 	if hadPrev {
@@ -1604,6 +1600,17 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 	// value's cleanup key. The confirm-save AFTER a successful wire add clears the
 	// pending bit and releases the prior value (mirrors the DHCP-lease PTRPending
 	// idiom). The in-process rollback below still handles a NON-crash wire failure.
+	// Retain the last confirmed Cloudflare install-id while PublishPending
+	// is true (#19287, #5285 Window 1) so a crash between write-ahead save
+	// and wire confirm never loses the prior tag before migration completes.
+	priorInstallID := ""
+	if hadPrev {
+		if prevOwned.PublishPending && prevOwned.PriorInstallID != "" && prevOwned.PriorInstallID != activeInstallID {
+			priorInstallID = prevOwned.PriorInstallID
+		} else if prevOwned.InstallID != "" && prevOwned.InstallID != activeInstallID {
+			priorInstallID = prevOwned.InstallID
+		}
+	}
 	ow := ownedRecord{
 		Family:             familyInt(addr),
 		Identity:           surfaceAIdentity,
@@ -1614,8 +1621,10 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 		TTL:                ttl,
 		AddrText:           addr.String(),
 		BackendFingerprint: fp,
-		PublishPending:     true,     // #5285: desired, not yet confirmed on the wire
-		PriorAddrText:      prevAddr, // #5285: last-confirmed value retained for replace + cleanup
+		PublishPending:     true,            // #5285: desired, not yet confirmed on the wire
+		PriorAddrText:      prevAddr,        // #5285: last-confirmed value retained for replace + cleanup
+		InstallID:          activeInstallID, // #19287/#19288: Cloudflare ownership tag id
+		PriorInstallID:     priorInstallID,  // #19287/#5285: last-confirmed tag retained while pending
 	}.withScope(key)
 	m.state.put(ow)
 	if err := m.state.save(); err != nil {
@@ -1734,6 +1743,7 @@ func (m *SurfaceAManager) publishLocked(ctx context.Context, sc SurfaceAScope, a
 	confirmed := ow
 	confirmed.PublishPending = false
 	confirmed.PriorAddrText = ""
+	confirmed.PriorInstallID = ""
 	confirmed = confirmed.withAmbiguousCandidates(nil)
 	m.state.put(confirmed)
 	if err := m.state.save(); err != nil {
@@ -2081,18 +2091,31 @@ func canonicalDDNSName(fqdn string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(fqdn), "."))
 }
 
-// backendFor resolves the live Backend for a scope's provider (resolve-per-
-// Reconcile). The static `backend` field (test injection) wins when set.
-// The provider is first stamped with this node's install identity
-// (#16585) so every backend built through the manager shares it.
-func (m *SurfaceAManager) backendFor(sc SurfaceAScope) (DNSUpdater, error) {
+// backendForScope resolves the live Backend for a scope's provider
+// (resolve-per-Reconcile). The static `backend` field (test injection) wins
+// when set. Cloudflare providers are stamped with this install's active
+// install-id and any prior install-ids this install itself stamped (#16585,
+// #19287).
+func (m *SurfaceAManager) backendForScope(sc SurfaceAScope, owned *ownedRecord, allowMint bool) (DNSUpdater, string, error) {
 	if m.newBackend == nil {
 		if m.backend != nil {
-			return m.backend, nil
+			return m.backend, "", nil
 		}
-		return nopUpdater{}, nil
+		return nopUpdater{}, "", nil
 	}
-	return m.newBackend(m.providerWithInstallID(sc.Provider), sc.FQDN, sc.TTL)
+	resolved, priors, err := m.resolveProviderInstallID(sc.Provider, owned, allowMint)
+	if err != nil {
+		return nil, "", err
+	}
+	b, err := m.newBackend(resolved, sc.FQDN, sc.TTL)
+	if err == nil {
+		attachCloudflarePriorInstallIDs(b, resolved, priors...)
+	}
+	activeID := ""
+	if resolved != nil && resolved.Backend == "cloudflare" {
+		activeID = resolved.InstallID
+	}
+	return b, activeID, err
 }
 
 // backendFingerprint returns a STABLE, NON-SECRET fingerprint of a provider's
@@ -2247,7 +2270,14 @@ func (m *SurfaceAManager) classifyOwnedBackend(owned ownedRecord, catalog map[st
 			return nopUpdater{}, ownedBackendEndpointChanged, nil
 		}
 	}
-	b, err := m.newBackend(m.providerWithInstallID(prov), owned.FQDN, owned.TTL)
+	resolved, priors, err := m.resolveProviderInstallID(prov, &owned, false)
+	if err != nil {
+		return nopUpdater{}, ownedBackendOK, err
+	}
+	b, err := m.newBackend(resolved, owned.FQDN, owned.TTL)
+	if err == nil {
+		attachCloudflarePriorInstallIDs(b, resolved, priors...)
+	}
 	return b, ownedBackendOK, err
 }
 
@@ -2769,9 +2799,16 @@ func familyInt(a netip.Addr) int {
 
 // NewSurfaceAManagerForTesting builds a SurfaceAManager with an injectable
 // state path, backend, and clock for cross-package tests (e.g. pkg/api
-// gauge wiring). Test-only seam; not for production callers.
+// gauge wiring or pkg/daemon reset tests). Passing backend==nil selects the
+// production per-reconcile backend resolver against statePath. Test-only
+// seam; not for production callers.
 func NewSurfaceAManagerForTesting(statePath string, backend DNSUpdater, now func() time.Time) *SurfaceAManager {
-	return newSurfaceAManagerForTesting(statePath, backend, now)
+	m := newSurfaceAManagerForTesting(statePath, backend, now)
+	if backend == nil {
+		m.httpClients = newHTTPClientCache()
+		m.newBackend = m.resolveBackend
+	}
+	return m
 }
 
 // SeedUnsignedPosture (#15992) seeds the Surface A unsigned-posture gauge

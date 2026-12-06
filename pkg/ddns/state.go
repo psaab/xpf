@@ -379,6 +379,19 @@ type ownedRecord struct {
 	// in-memory key uses scopeOf(r) which treats nil as the zero ScopeKey,
 	// reproducing the pre-P1b "identity|address" key byte-for-byte.
 	Scope *ScopeKey `json:"scope,omitempty"`
+	// InstallID records the Cloudflare install-id that stamped this owned
+	// record on the wire (#19287, #19288). Non-secret (hashed into the
+	// public Cloudflare record comment and rendered in cleartext on
+	// DDNSProvider). Retained so a restart, pin change, or factory-reset
+	// withdrawal still identifies the exact row this install published.
+	InstallID string `json:"install_id,omitempty"`
+	// PriorInstallID retains the last confirmed Cloudflare install-id while
+	// PublishPending is true (#19287, #5285 Window 1). If a pin or cluster
+	// key transition crashes between write-ahead save and wire confirm, the
+	// live Cloudflare row may still carry the prior install-id tag; keeping
+	// it alongside PriorAddrText ensures crash recovery and reset withdrawal
+	// still recognize and migrate/clean that row. Cleared on confirm-save.
+	PriorInstallID string `json:"prior_install_id,omitempty"`
 }
 
 // scopeOf returns the record's scope as a value, treating a nil pointer (the
@@ -729,8 +742,9 @@ func wireRRClaim(fqdn, forwardType, rdata, authority string) WireRRClaim {
 // by ownedRecordKey. It is NOT goroutine-safe on its own; the DDNS
 // manager serializes all access under its own mutex.
 type ddnsState struct {
-	path    string
-	records map[string]ownedRecord
+	path       string
+	records    map[string]ownedRecord
+	installIDs map[string]string
 	// writeFile is the durable-write seam. Production uses
 	// fsatomic.WriteFileDurable (fsync-on-write); tests inject a recorder
 	// that can fail/panic AFTER a DNS add to prove the crash-after-add
@@ -741,8 +755,9 @@ type ddnsState struct {
 // ddnsStateFile is the serialized on-disk shape (a stable, sorted slice
 // so the JSON diffs cleanly across reconciles).
 type ddnsStateFile struct {
-	Version int           `json:"version"`
-	Records []ownedRecord `json:"records"`
+	Version    int               `json:"version"`
+	Records    []ownedRecord     `json:"records"`
+	InstallIDs map[string]string `json:"install_ids,omitempty"`
 }
 
 const ddnsStateVersion = 1
@@ -850,7 +865,7 @@ func readBoundedStateFile(path string) ([]byte, error) {
 // which wraps errDDNSStateCorrupt — so it engages the SAME fail-closed quarantine
 // posture as an unparseable file.
 func loadDDNSState(path string) (*ddnsState, error) {
-	s := &ddnsState{path: path, records: map[string]ownedRecord{}}
+	s := &ddnsState{path: path, records: map[string]ownedRecord{}, installIDs: map[string]string{}}
 	data, err := readBoundedStateFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -898,6 +913,22 @@ func loadDDNSState(path string) (*ddnsState, error) {
 			s.records = map[string]ownedRecord{}
 			return s, fmt.Errorf("ddns state %s: %w: %v", path, errDDNSStateCorrupt, err)
 		}
+		if r.InstallID != "" && !validInstallID(r.InstallID) {
+			s.records = map[string]ownedRecord{}
+			return s, fmt.Errorf("ddns state %s: %w: record %q invalid install_id %q", path, errDDNSStateCorrupt, r.FQDN, r.InstallID)
+		}
+		if r.PriorInstallID != "" && !validInstallID(r.PriorInstallID) {
+			s.records = map[string]ownedRecord{}
+			return s, fmt.Errorf("ddns state %s: %w: record %q invalid prior_install_id %q", path, errDDNSStateCorrupt, r.FQDN, r.PriorInstallID)
+		}
+	}
+	for prov, id := range f.InstallIDs {
+		if prov == "" || !validInstallID(id) {
+			s.records = map[string]ownedRecord{}
+			s.installIDs = map[string]string{}
+			return s, fmt.Errorf("ddns state %s: %w: invalid install_ids entry %q=%q", path, errDDNSStateCorrupt, prov, id)
+		}
+		s.installIDs[prov] = id
 	}
 	for _, r := range f.Records {
 		s.records[ownedRecordKey(r.scopeOf(), r.Identity, r.Address)] = r.normalizeAmbiguous()
@@ -1030,10 +1061,14 @@ func (s *ddnsState) save() error {
 	for _, k := range keys {
 		recs = append(recs, s.records[k])
 	}
-	data, err := json.MarshalIndent(ddnsStateFile{
+	file := ddnsStateFile{
 		Version: ddnsStateVersion,
 		Records: recs,
-	}, "", "  ")
+	}
+	if len(s.installIDs) > 0 {
+		file.InstallIDs = s.installIDs
+	}
+	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -1062,6 +1097,29 @@ func (s *ddnsState) get(scope ScopeKey, identity, address string) (ownedRecord, 
 // its scope + identity + address.
 func (s *ddnsState) delete(scope ScopeKey, identity, address string) {
 	delete(s.records, ownedRecordKey(scope, identity, address))
+}
+
+// installID returns the durably persisted auto-minted Cloudflare install-id
+// for providerName, if any (#19287).
+func (s *ddnsState) installID(providerName string) (string, bool) {
+	if s == nil || s.installIDs == nil {
+		return "", false
+	}
+	id, ok := s.installIDs[providerName]
+	return id, ok
+}
+
+// setInstallID records an auto-minted Cloudflare install-id in the ownership
+// store so it survives process restarts and is erased together with the store
+// on factory reset (#19287).
+func (s *ddnsState) setInstallID(providerName, id string) {
+	if s == nil || providerName == "" || !validInstallID(id) {
+		return
+	}
+	if s.installIDs == nil {
+		s.installIDs = map[string]string{}
+	}
+	s.installIDs[providerName] = id
 }
 
 // all returns a stable-ordered copy of every owned record.

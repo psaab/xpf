@@ -97,6 +97,7 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 		return fmt.Errorf("ddns surface-a: cannot withdraw for factory reset while ownership state is degraded: %s", m.degradedReason)
 	}
 
+	ctx = withResetWithdraw(ctx)
 	var errs []error
 	for _, owned := range m.state.all() {
 		if targets := m.withdrawTargets(owned); len(targets) == 0 {
@@ -120,7 +121,12 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 			errs = append(errs, fmt.Errorf("ddns surface-a: cannot safely withdraw %s for factory reset: no provider backend factory", owned.FQDN))
 			continue
 		}
-		backend, err := m.newBackend(provider, owned.FQDN, owned.TTL)
+		resolvedProv, priorIDs, rerr := m.resolveProviderInstallID(provider, &owned, false)
+		if rerr != nil {
+			errs = append(errs, fmt.Errorf("ddns surface-a: resolve factory-reset install-id for %s: %w", owned.FQDN, rerr))
+			continue
+		}
+		backend, err := m.newBackend(resolvedProv, owned.FQDN, owned.TTL)
 		if err != nil || backend == nil || isNopUpdater(backend) {
 			if err == nil {
 				err = errors.New("provider resolved to no live backend")
@@ -128,6 +134,7 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 			errs = append(errs, fmt.Errorf("ddns surface-a: resolve factory-reset backend for %s: %w", owned.FQDN, err))
 			continue
 		}
+		attachCloudflarePriorInstallIDs(backend, resolvedProv, priorIDs...)
 		if err := m.withdrawOwnedLocked(ctx, owned, backend); err != nil {
 			errs = append(errs, fmt.Errorf("ddns surface-a: factory-reset withdrawal for %s: %w", owned.FQDN, err))
 		}

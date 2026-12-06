@@ -54,6 +54,12 @@ type cloudflareBackend struct {
 	ownerID     string
 	instanceTag string
 	legacyTag   string
+	// priorTags holds additional instance tags that THIS install itself
+	// previously stamped (e.g. a record's persisted ownedRecord.InstallID
+	// after the operator later pinned a new install-id, or the alternate
+	// HA cluster key during rolling control-link-auth-key rotation — #19287).
+	// Another independent install's tag is never added here.
+	priorTags map[string]struct{}
 	// created tracks the (zoneID, recordID) of rows THIS backend instance
 	// POSTed, keyed "zoneID/id" (#16086 A10-16). It is the "self-created"
 	// half of the withdraw ownership test for rows that predate the
@@ -260,20 +266,45 @@ func cfLegacyZoneTag(p *config.DDNSProvider) string {
 // cfInstanceTag is the exact comment an install stamps on CREATE.
 func cfInstanceTag(ownerID string) string { return cfInstanceTagPrefix + ownerID }
 
+func (b *cloudflareBackend) addPriorInstallID(p *config.DDNSProvider, id string) {
+	if b == nil || p == nil || !validInstallID(id) {
+		return
+	}
+	tag := cfInstanceTag(cfInstanceTagInstall + installFingerprint(id, backendFingerprint(p)))
+	if tag == b.instanceTag {
+		return
+	}
+	if b.priorTags == nil {
+		b.priorTags = map[string]struct{}{}
+	}
+	b.priorTags[tag] = struct{}{}
+}
+
+func (b *cloudflareBackend) isPriorOwnTag(comment string) bool {
+	if len(b.priorTags) == 0 {
+		return false
+	}
+	_, ok := b.priorTags[comment]
+	return ok
+}
+
 // cfTagKind classifies a row's comment for ownership decisions.
 type cfTagKind int
 
 const (
-	cfTagForeign  cfTagKind = iota // untagged, other-instance, or unrelated comment
-	cfTagMine                      // exactly this install's tag
-	cfTagLegacy                    // bare pre-fold tag, or this endpoint's pre-#16585 zone-hash tag
-	cfTagOtherXPF                  // another install's or another endpoint's "xpf-managed:..." tag
+	cfTagForeign   cfTagKind = iota // untagged, other-instance, or unrelated comment
+	cfTagMine                       // exactly this install's active tag
+	cfTagPriorMine                  // a prior install-id tag that this install itself stamped (#19287)
+	cfTagLegacy                     // bare pre-fold tag, or this endpoint's pre-#16585 zone-hash tag
+	cfTagOtherXPF                   // another install's or another endpoint's "xpf-managed:..." tag
 )
 
 func (b *cloudflareBackend) tagKind(r cfRecord) cfTagKind {
 	switch {
 	case r.Comment == b.instanceTag:
 		return cfTagMine
+	case b.isPriorOwnTag(r.Comment):
+		return cfTagPriorMine
 	case r.Comment == cfLegacyComment:
 		return cfTagLegacy
 	case b.legacyTag != "" && r.Comment == b.legacyTag:
@@ -286,10 +317,11 @@ func (b *cloudflareBackend) tagKind(r cfRecord) cfTagKind {
 }
 
 // ownsRow reports whether this instance may treat the row as its own:
-// its exact instance tag, or a row this backend instance created
-// in-process. Legacy/other-instance/foreign rows are NOT owned.
+// its exact active or prior instance tag, or a row this backend instance
+// created in-process. Legacy/other-instance/foreign rows are NOT owned.
 func (b *cloudflareBackend) ownsRow(zoneID string, r cfRecord) bool {
-	return b.tagKind(r) == cfTagMine || b.selfCreated(zoneID, r.ID)
+	kind := b.tagKind(r)
+	return kind == cfTagMine || kind == cfTagPriorMine || b.selfCreated(zoneID, r.ID)
 }
 
 // cfInstallIDLen is the hex length of a durable install-id: 16 random
@@ -316,17 +348,14 @@ func validInstallID(s string) bool {
 // otherwise mints a fresh durable install-id (16 crypto/rand bytes,
 // hex), stamps it onto p, and returns it (#16585). It NEVER replaces a
 // valid existing id, so an HA pair that shares the committed config
-// keeps one id and rebuilt backends keep owning their records. The
-// SurfaceAManager caches each mint per provider for the process
-// lifetime (providerWithInstallID), so every backend one daemon builds
-// shares it; durability across restarts comes from the operator
-// pinning the value via the `install-id` leaf (committed config syncs
-// it to the HA peer). Until pinned, a restart re-mints — pre-restart
-// rows stay reachable via the legacy value-scoped fallback, never
-// adopted from another install. A crypto/rand failure returns an
-// error rather than a predictable id: a guessable ownership tag would
-// let a stranger pre-stamp rows this install would then treat as its
-// own.
+// keeps one id and rebuilt backends keep owning their records. When the
+// `install-id` leaf is unset, SurfaceAManager derives a deterministic
+// cluster-shared id in keyed HA clusters (SetClusterInstallIdentity) or
+// persists the minted id in the durable Surface A ownership store so it
+// survives restarts and is erased on factory reset (#19287). A
+// crypto/rand failure returns an error rather than a predictable id: a
+// guessable ownership tag would let a stranger pre-stamp rows this
+// install would then treat as its own.
 func EnsureInstallID(p *config.DDNSProvider) (string, error) {
 	if p == nil {
 		return "", fmt.Errorf("ddns cloudflare: nil provider")
@@ -567,17 +596,24 @@ func (b *cloudflareBackend) UpsertLease(ctx context.Context, rec LeaseDNSRecord)
 		}
 	}
 	var (
-		ownedSameCorrect bool // owned row, new content, desired TTL
+		ownedSameCorrect bool // active-tag/selfCreated row, new content, desired TTL
 		patchTarget      string
+		priorSameIDs     []string // proven cfTagPriorMine rows already at content (#19287)
 		staleOwned       []string
 		staleUnowned     []cfRecord
 	)
 	var prevOwnedID string
 	for _, r := range recs {
-		owned := b.ownsRow(zoneID, r)
+		kind := b.tagKind(r)
+		activeOwned := kind == cfTagMine || b.selfCreated(zoneID, r.ID)
+		owned := activeOwned || kind == cfTagPriorMine
 		if r.Content == content {
 			if !owned {
 				continue // never adopt/PATCH an unowned same-content row
+			}
+			if kind == cfTagPriorMine && !activeOwned {
+				priorSameIDs = append(priorSameIDs, r.ID)
+				continue
 			}
 			if r.TTL == ttl {
 				ownedSameCorrect = true
@@ -589,7 +625,11 @@ func (b *cloudflareBackend) UpsertLease(ctx context.Context, rec LeaseDNSRecord)
 		if prevSet[r.Content] {
 			if owned {
 				staleOwned = append(staleOwned, r.ID)
-				if prevOwnedID == "" {
+				// On renumber of a prior-install tag (cfTagPriorMine),
+				// leave prevOwnedID empty so UpsertLease POSTs the new
+				// value with the active b.instanceTag and DELETEs the
+				// old prior-tagged row (migrating the tag cleanly).
+				if prevOwnedID == "" && kind != cfTagPriorMine {
 					prevOwnedID = r.ID
 				}
 			} else {
@@ -603,9 +643,11 @@ func (b *cloudflareBackend) UpsertLease(ctx context.Context, rec LeaseDNSRecord)
 		"content": content,
 		"ttl":     ttl,
 	}
-	// postPayload stamps this instance's tag on CREATE only (see the tag
-	// comment). PATCHes reuse payload (no comment key), so a PATCH never
-	// claims a row and never strips a genuine tag's ownership info.
+	// postPayload stamps this instance's tag on CREATE and on in-place
+	// migration of a proven cfTagPriorMine row (strictly a prior tag this
+	// install itself stamped — #19287). Ordinary PATCHes of active/other
+	// rows reuse payload (no comment key), preserving #16086's invariant
+	// that PATCH never claims an unowned or foreign row.
 	postPayload := map[string]any{
 		"type":    rec.ForwardType,
 		"name":    name,
@@ -625,20 +667,47 @@ func (b *cloudflareBackend) UpsertLease(ctx context.Context, rec LeaseDNSRecord)
 		return nil
 	}
 	if ownedSameCorrect {
+		if err := deleteOwned(priorSameIDs, ""); err != nil {
+			return err
+		}
 		if err := deleteOwned(staleOwned, ""); err != nil {
 			return err
 		}
 		return b.deleteStalePrev(ctx, zoneID, name, rec, staleOwned, staleUnowned)
 	}
-	targetID := patchTarget
-	if targetID == "" {
-		targetID = prevOwnedID
-	}
-	if targetID != "" {
-		if _, err := b.do(ctx, http.MethodPatch, "/zones/"+zoneID+"/dns_records/"+targetID, payload); err != nil {
+	if patchTarget != "" {
+		if _, err := b.do(ctx, http.MethodPatch, "/zones/"+zoneID+"/dns_records/"+patchTarget, payload); err != nil {
 			return err
 		}
-		if err := deleteOwned(staleOwned, targetID); err != nil {
+		if err := deleteOwned(priorSameIDs, ""); err != nil {
+			return err
+		}
+		if err := deleteOwned(staleOwned, patchTarget); err != nil {
+			return err
+		}
+		return b.deleteStalePrev(ctx, zoneID, name, rec, staleOwned, staleUnowned)
+	}
+	if len(priorSameIDs) > 0 {
+		// In-place tag migration for a proven cfTagPriorMine row at the
+		// desired content (#19287): PATCH with postPayload so its comment
+		// upgrades to b.instanceTag before AltSecret or prior state drops.
+		migrateID := priorSameIDs[0]
+		if _, err := b.do(ctx, http.MethodPatch, "/zones/"+zoneID+"/dns_records/"+migrateID, postPayload); err != nil {
+			return err
+		}
+		if err := deleteOwned(priorSameIDs, migrateID); err != nil {
+			return err
+		}
+		if err := deleteOwned(staleOwned, ""); err != nil {
+			return err
+		}
+		return b.deleteStalePrev(ctx, zoneID, name, rec, staleOwned, staleUnowned)
+	}
+	if prevOwnedID != "" {
+		if _, err := b.do(ctx, http.MethodPatch, "/zones/"+zoneID+"/dns_records/"+prevOwnedID, payload); err != nil {
+			return err
+		}
+		if err := deleteOwned(staleOwned, prevOwnedID); err != nil {
 			return err
 		}
 		return b.deleteStalePrev(ctx, zoneID, name, rec, staleOwned, staleUnowned)
@@ -726,14 +795,16 @@ func (b *cloudflareBackend) DeleteLease(ctx context.Context, rec LeaseDNSRecord)
 	if err != nil {
 		return err
 	}
-	var proven, legacy []cfRecord
+	var proven, legacy, otherXPF []cfRecord
 	for _, r := range recs {
 		if r.Content != owned {
 			continue
 		}
 		if b.ownsRow(zoneID, r) {
 			proven = append(proven, r)
-		} else if b.tagKind(r) != cfTagOtherXPF {
+		} else if b.tagKind(r) == cfTagOtherXPF {
+			otherXPF = append(otherXPF, r)
+		} else {
 			legacy = append(legacy, r)
 		}
 	}
@@ -746,6 +817,12 @@ func (b *cloudflareBackend) DeleteLease(ctx context.Context, rec LeaseDNSRecord)
 			"provider", b.name, "fqdn", name, "type", rec.ForwardType,
 			"addr", owned, "owner", b.ownerID, "rows", len(legacy))
 		targets = legacy
+	}
+	if len(targets) == 0 && len(otherXPF) > 0 && isResetWithdraw(ctx) {
+		return fmt.Errorf("ddns cloudflare: %s: factory-reset withdrawal found %d "+
+			"unmatched xpf-managed %s record(s) for %s=%s (owner %s); refusing "+
+			"to drop ownership while prior record may remain published",
+			b.name, len(otherXPF), rec.ForwardType, name, owned, b.ownerID)
 	}
 	for _, r := range targets {
 		if _, err := b.do(ctx, http.MethodDelete, "/zones/"+zoneID+"/dns_records/"+r.ID, nil); err != nil {
