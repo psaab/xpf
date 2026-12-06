@@ -938,7 +938,7 @@ impl Coordinator {
         self.forwarding.neighbors.get(&(ifindex, ip)).map(|e| e.mac)
     }
 
-    /// #16555: the fenced static neighbor table as `NeighborSnapshot`
+    /// #16555 / #19231: the fenced static neighbor table as `NeighborSnapshot`
     /// rows, for storing the ACCEPTED set (not the raw kernel mirror)
     /// into `guard.snapshot.neighbors`. Only the MAC is taken from the
     /// live `self.forwarding.neighbors` after a mirror apply, so a MAC
@@ -947,46 +947,93 @@ impl Coordinator {
     /// string, e.g. `REACHABLE` vs `reachable`) is preserved verbatim
     /// so an unchanged accepted set still compares equal and does not
     /// churn the persisted state file (#12195).
+    ///
+    /// #19231: if a `replace=true` mirror omitted a previously-stored row
+    /// whose kernel entry failed/GC'd for a refused differing MAC while the
+    /// live `self.forwarding.neighbors` retained `G`, carry that retained row
+    /// forward from `prior_stored` so a subsequent rebind/arm cannot drop `G`.
     pub(crate) fn fenced_neighbor_snapshots(
         &self,
         raw: &[crate::NeighborSnapshot],
+        prior_stored: &[crate::NeighborSnapshot],
     ) -> Vec<crate::NeighborSnapshot> {
-        raw.iter()
+        let mut present: FastSet<(i32, IpAddr)> = FastSet::default();
+        let mut out: Vec<crate::NeighborSnapshot> = raw
+            .iter()
             .filter_map(|neigh| {
                 if neigh.ifindex <= 0 {
                     return None;
                 }
                 let ip = neigh.ip.parse::<IpAddr>().ok()?;
-                let entry = self.forwarding.neighbors.get(&(neigh.ifindex, ip))?;
-                let mut out = neigh.clone();
-                out.mac = super::format_mac(entry.mac);
-                Some(out)
+                let key = (neigh.ifindex, ip);
+                let entry = self.forwarding.neighbors.get(&key)?;
+                present.insert(key);
+                let mut cloned = neigh.clone();
+                cloned.mac = super::format_mac(entry.mac);
+                Some(cloned)
             })
-            .collect()
+            .collect();
+        for prior in prior_stored {
+            if prior.ifindex <= 0 {
+                continue;
+            }
+            let Ok(ip) = prior.ip.parse::<IpAddr>() else {
+                continue;
+            };
+            let key = (prior.ifindex, ip);
+            if present.contains(&key) {
+                continue;
+            }
+            if let Some(entry) = self.forwarding.neighbors.get(&key)
+                && self
+                    .neighbors
+                    .dynamic
+                    .is_kernel_diverged_for_held(&key, entry.mac)
+            {
+                present.insert(key);
+                let mut cloned = prior.clone();
+                cloned.mac = super::format_mac(entry.mac);
+                out.push(cloned);
+            }
+        }
+        out
     }
 
-    /// #16555: rewrite a snapshot's neighbor rows to the fenced MACs of
-    /// the CURRENT live forwarding state, dropping rows the fence
-    /// refused entirely is NOT done (a refused row keeps the prior
-    /// MAC); rows with no live entry keep their snapshot MAC (new key
-    /// / dynamic-only binding with no static prior). Called on the
-    /// stored snapshot after a successful apply so rebind/arm rebuild
-    /// from the fenced set, and so the persisted snapshot never carries
-    /// a laundered MAC. Permanent rows keep their MAC (explicit
-    /// exception). Returns true when any row changed.
-    pub(crate) fn fence_snapshot_neighbors(&self, snapshot: &mut crate::ConfigSnapshot) -> bool {
+    /// #16555 / #19231: rewrite a snapshot's neighbor rows to the fenced MACs
+    /// of the CURRENT live forwarding state, and carry forward any omitted
+    /// or unusable diverged rows from `prior_stored` that remain retained in
+    /// live `self.forwarding.neighbors`. Returns true when any row changed.
+    pub(crate) fn fence_snapshot_neighbors(
+        &self,
+        snapshot: &mut crate::ConfigSnapshot,
+        prior_stored: Option<&[crate::NeighborSnapshot]>,
+    ) -> bool {
         let dynamic: &crate::afxdp::ShardedNeighborMap = &self.neighbors.dynamic;
         let mut changed = false;
-        for neigh in &mut snapshot.neighbors {
+        let mut usable_keys: FastSet<(i32, IpAddr)> = FastSet::default();
+        let mut replace_unusable: Vec<(usize, (i32, IpAddr), [u8; 6])> = Vec::new();
+        for (idx, neigh) in snapshot.neighbors.iter_mut().enumerate() {
             if neigh.ifindex <= 0 {
                 continue;
             }
             let Ok(ip) = neigh.ip.parse::<IpAddr>() else {
                 continue;
             };
+            let key = (neigh.ifindex, ip);
+            let usable = crate::afxdp::forwarding::classify_neighbor_state(&neigh.state)
+                == crate::afxdp::forwarding::NeighborStateClass::Usable;
+            if !usable {
+                if let Some(entry) = self.forwarding.neighbors.get(&key)
+                    && dynamic.is_kernel_diverged_for_held(&key, entry.mac)
+                {
+                    replace_unusable.push((idx, key, entry.mac));
+                }
+                continue;
+            }
             let Some(candidate) = crate::afxdp::parse_mac_str(&neigh.mac) else {
                 continue;
             };
+            usable_keys.insert(key);
             let permanent = neigh
                 .state
                 .split('|')
@@ -994,13 +1041,63 @@ impl Coordinator {
             let fenced = crate::afxdp::forwarding_build::fenced_neighbor_mac(
                 Some(&self.forwarding),
                 Some(dynamic),
-                (neigh.ifindex, ip),
+                key,
                 candidate,
                 permanent,
             );
             if fenced != candidate {
                 neigh.mac = super::format_mac(fenced);
                 changed = true;
+            }
+        }
+        if !replace_unusable.is_empty() {
+            for (idx, key, live_mac) in replace_unusable {
+                if usable_keys.contains(&key) {
+                    continue;
+                }
+                if let Some(prior) = prior_stored.and_then(|rows| {
+                    rows.iter().find(|r| {
+                        r.ifindex == key.0
+                            && r.ip.parse::<IpAddr>().ok() == Some(key.1)
+                            && crate::afxdp::forwarding::classify_neighbor_state(&r.state)
+                                == crate::afxdp::forwarding::NeighborStateClass::Usable
+                    })
+                }) {
+                    let mut cloned = prior.clone();
+                    cloned.mac = super::format_mac(live_mac);
+                    snapshot.neighbors[idx] = cloned;
+                } else {
+                    snapshot.neighbors[idx].state = "reachable".to_string();
+                    snapshot.neighbors[idx].mac = super::format_mac(live_mac);
+                }
+                usable_keys.insert(key);
+                changed = true;
+            }
+        }
+        if let Some(prior_rows) = prior_stored {
+            for prior in prior_rows {
+                if prior.ifindex <= 0
+                    || crate::afxdp::forwarding::classify_neighbor_state(&prior.state)
+                        != crate::afxdp::forwarding::NeighborStateClass::Usable
+                {
+                    continue;
+                }
+                let Ok(ip) = prior.ip.parse::<IpAddr>() else {
+                    continue;
+                };
+                let key = (prior.ifindex, ip);
+                if usable_keys.contains(&key) {
+                    continue;
+                }
+                if let Some(entry) = self.forwarding.neighbors.get(&key)
+                    && dynamic.is_kernel_diverged_for_held(&key, entry.mac)
+                {
+                    usable_keys.insert(key);
+                    let mut cloned = prior.clone();
+                    cloned.mac = super::format_mac(entry.mac);
+                    snapshot.neighbors.push(cloned);
+                    changed = true;
+                }
             }
         }
         changed
@@ -1124,7 +1221,7 @@ impl Coordinator {
         // #11033: do not import connected subnet-directed broadcasts from the
         // kernel neighbor snapshot on their matching connected egress. The
         // route can still reach policy, but no neighbor entry may forward it.
-        let accepted: Vec<_> = neighbors
+        let mut accepted: Vec<_> = neighbors
             .iter()
             .filter_map(|(ifindex, ip, entry)| {
                 if crate::afxdp::forwarding::is_connected_v4_directed_broadcast(
@@ -1159,12 +1256,42 @@ impl Coordinator {
                 Some((*ifindex, *ip, *entry))
             })
             .collect();
-        let neighbors = accepted.as_slice();
         let prior_manager_keys: Vec<(i32, IpAddr)> =
             crate::sync_util::lock_tolerant(&self.neighbors.manager_keys)
                 .iter()
                 .copied()
                 .collect();
+        // #19231 (variant 4b): when the kernel table diverged to a refused
+        // differing MAC `A` and then went `NUD_FAILED`/`DELNEIGH`, Go's
+        // `replace = true` push omits the key. Retain the defended held MAC
+        // `G` while `NeighborRecord::kernel_diverged` is active (never
+        // expires at 60 s and immune to verification-map saturation) so a
+        // replace push cannot silently flush `G` and let `A` first-learn.
+        if replace && !prior_manager_keys.is_empty() {
+            let accepted_keys: FastSet<(i32, IpAddr)> = accepted
+                .iter()
+                .map(|(ifindex, ip, _)| (*ifindex, *ip))
+                .collect();
+            for key in &prior_manager_keys {
+                if accepted_keys.contains(key) {
+                    continue;
+                }
+                if let Some(prior) = self
+                    .forwarding
+                    .neighbors
+                    .get(key)
+                    .copied()
+                    .or_else(|| self.neighbors.dynamic.get(key))
+                    && self
+                        .neighbors
+                        .dynamic
+                        .is_kernel_diverged_for_held(key, prior.mac)
+                {
+                    accepted.push((key.0, key.1, prior));
+                }
+            }
+        }
+        let neighbors = accepted.as_slice();
         // for the change test at publish time. Captured BEFORE the
         // mutations below (manager_keys still names the old set here):
         // an additive push leaves `old ∪ accepted`, a replace leaves
@@ -1555,6 +1682,9 @@ impl Coordinator {
                 shard.clear();
             }
         });
+        self.neighbors
+            .dynamic
+            .clear_all_refused_probe_verifications();
         crate::sync_util::lock_tolerant(&self.neighbors.manager_keys).clear();
         self.neighbors
             .monitored_ifindexes

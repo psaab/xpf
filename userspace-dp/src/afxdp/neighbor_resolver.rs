@@ -588,6 +588,94 @@ pub(in crate::afxdp) fn rate_limit_decide(
     }
 }
 
+/// #19231: apply one classified resolver outcome against `dynamic_neighbors`.
+/// Split from `neighbor_resolver_loop` so all three probe/revoke arms
+/// (`ProbeOnStale`, `RevokeAndProbe`, `ProbeOnly`) are unit-testable without
+/// a live netlink socket.
+///
+/// While `dynamic_neighbors` holds a key marked `kernel_diverged`, the
+/// resolver MUST NOT revoke the held entry and MUST NOT call
+/// `trigger_kernel_arp_probe` or mint a wildcard (`mac: None`) probe token —
+/// otherwise a diverged key's MAC-bound `Some(G)` token would be upgraded to
+/// a wildcard token that authorizes the refused attacker MAC `A`.
+pub(in crate::afxdp) fn apply_resolver_action(
+    dynamic_neighbors: &ShardedNeighborMap,
+    neighbor_generation: &AtomicU64,
+    counters: &ResolverCounters,
+    item: &ResolveItem,
+    action: ResolveAction,
+    epoch_before: u64,
+    probe: &dyn Fn(&str, i32, IpAddr) -> bool,
+) {
+    let key = (item.ifindex, item.hop);
+    let is_diverged = || {
+        dynamic_neighbors
+            .get(&key)
+            .is_some_and(|held| dynamic_neighbors.is_kernel_diverged_for_held(&key, held.mac))
+    };
+    match action {
+        ResolveAction::Cache(mac) => {
+            // Race-safe insert: the shard lock serializes against the
+            // monitor's bump-first mutation of this same key, and the
+            // generation is re-read INSIDE the lock against the
+            // pre-GET snapshot. A late stale MAC can no longer
+            // resurrect a key the monitor removed.
+            if dynamic_neighbors.insert_confirmed_if_unchanged(
+                key,
+                NeighborEntry { mac },
+                neighbor_generation,
+                epoch_before,
+            ) {
+                counters.get_resolved.fetch_add(1, Ordering::Relaxed);
+            } else {
+                counters.epoch_rejects.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        ResolveAction::EpochReject => {
+            // Fast-path reject: the epoch already advanced before we
+            // even attempted the locked insert. Back off rather than
+            // clobber the monitor's authoritative removal.
+            counters.epoch_rejects.fetch_add(1, Ordering::Relaxed);
+        }
+        ResolveAction::ProbeOnStale => {
+            // The LIVE #1769 wedge state: kernel has a DELAY/STALE
+            // lladdr we must not forward to blindly. Force kernel
+            // revalidation unless the held entry is currently diverged
+            // from the kernel (#19231: never mint a wildcard probe token
+            // that would authorize a refused attacker MAC).
+            if !is_diverged() && probe(&item.iface_name, item.ifindex, item.hop) {
+                dynamic_neighbors.record_neighbor_probe(key, monotonic_nanos());
+            }
+            counters.probe_on_stale.fetch_add(1, Ordering::Relaxed);
+        }
+        ResolveAction::RevokeAndProbe => {
+            // Kernel AUTHORITATIVELY reports FAILED/INCOMPLETE: cache
+            // nothing and revoke any stale dynamic entry — immediate-
+            // revocation firewall posture (AGY F3); recovery comes from
+            // a probe + the next confirmed event. #19231: never revoke a
+            // diverged held entry and never mint a wildcard probe token
+            // while kernel divergence is active.
+            if !is_diverged() {
+                dynamic_neighbors.remove(&key);
+                if probe(&item.iface_name, item.ifindex, item.hop) {
+                    dynamic_neighbors.record_neighbor_probe(key, monotonic_nanos());
+                }
+            }
+            counters.get_failures.fetch_add(1, Ordering::Relaxed);
+        }
+        ResolveAction::ProbeOnly => {
+            // No authoritative answer (GET timeout / error / no match).
+            // Do NOT revoke — a transient GET loss must not evict a
+            // still-good entry the monitor may have just (re)populated
+            // (Copilot). Probe only when not kernel-diverged (#19231).
+            if !is_diverged() && probe(&item.iface_name, item.ifindex, item.hop) {
+                dynamic_neighbors.record_neighbor_probe(key, monotonic_nanos());
+            }
+            counters.get_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The long-lived resolver worker loop. Spawned once at coordinator
 /// bring-up. Holds one persistent netlink socket. For each dequeued
 /// item it rate-limits per key, issues a single-key GET, and either
@@ -696,63 +784,15 @@ pub(super) fn neighbor_resolver_loop(
         // even when a removal lands between this load and the insert (the
         // Codex/AGY F1 counterexample).
         let epoch_after = neighbor_generation.load(Ordering::Acquire);
-        match decide_action(outcome, epoch_before, epoch_after) {
-            ResolveAction::Cache(mac) => {
-                // Race-safe insert: the shard lock serializes against the
-                // monitor's bump-first mutation of this same key, and the
-                // generation is re-read INSIDE the lock against the
-                // pre-GET snapshot. A late stale MAC can no longer
-                // resurrect a key the monitor removed.
-                if dynamic_neighbors.insert_confirmed_if_unchanged(
-                    (item.ifindex, item.hop),
-                    NeighborEntry { mac },
-                    &neighbor_generation,
-                    epoch_before,
-                ) {
-                    counters.get_resolved.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    counters.epoch_rejects.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            ResolveAction::EpochReject => {
-                // Fast-path reject: the epoch already advanced before we
-                // even attempted the locked insert. Back off rather than
-                // clobber the monitor's authoritative removal.
-                counters.epoch_rejects.fetch_add(1, Ordering::Relaxed);
-            }
-            ResolveAction::ProbeOnStale => {
-                // The LIVE #1769 wedge state: kernel has a DELAY/STALE
-                // lladdr we must not forward to blindly. Force kernel
-                // revalidation; the confirmed multicast RTM_NEWNEIGH then
-                // populates the map via the monitor.
-                if trigger_kernel_arp_probe(&item.iface_name, item.ifindex, item.hop) {
-                    dynamic_neighbors.record_neighbor_probe(key, monotonic_nanos());
-                }
-                counters.probe_on_stale.fetch_add(1, Ordering::Relaxed);
-            }
-            ResolveAction::RevokeAndProbe => {
-                // Kernel AUTHORITATIVELY reports FAILED/INCOMPLETE: cache
-                // nothing and revoke any stale dynamic entry — immediate-
-                // revocation firewall posture (AGY F3); recovery comes from
-                // a probe + the next confirmed event. Also fire a probe so
-                // a genuinely-down-then-up host gets nudged.
-                dynamic_neighbors.remove(&(item.ifindex, item.hop));
-                if trigger_kernel_arp_probe(&item.iface_name, item.ifindex, item.hop) {
-                    dynamic_neighbors.record_neighbor_probe(key, monotonic_nanos());
-                }
-                counters.get_failures.fetch_add(1, Ordering::Relaxed);
-            }
-            ResolveAction::ProbeOnly => {
-                // No authoritative answer (GET timeout / error / no match).
-                // Do NOT revoke — a transient GET loss must not evict a
-                // still-good entry the monitor may have just (re)populated
-                // (Copilot). Just probe to nudge resolution.
-                if trigger_kernel_arp_probe(&item.iface_name, item.ifindex, item.hop) {
-                    dynamic_neighbors.record_neighbor_probe(key, monotonic_nanos());
-                }
-                counters.get_failures.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        apply_resolver_action(
+            dynamic_neighbors.as_ref(),
+            neighbor_generation.as_ref(),
+            counters.as_ref(),
+            &item,
+            decide_action(outcome, epoch_before, epoch_after),
+            epoch_before,
+            &trigger_kernel_arp_probe,
+        );
     }
     unsafe { libc::close(fd) };
     // Reset the depth gauge on exit: any items still in the channel are

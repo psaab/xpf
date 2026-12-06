@@ -377,13 +377,35 @@ sync.
     by itself is NOT acceptance evidence for a differing MAC: a probe
     of the held MAC mints only a MAC-bound token for that MAC, and a
     probe of a differing (refused) MAC mints nothing, preserves any
-    key-only local-probe token, and starts held-MAC verification —
-    the dataplane solicits the held MAC and, if it stays silent
-    through the 5 s verification window, drops the held binding so
-    fresh resolution adopts the new MAC. The kernel entry is NEVER
-    REPLACE-re-asserted with the held MAC on the first refused probe
-    (#16505: that overwrote the kernel's already-correct new MAC on
-    a genuine move). The check and map write share one shard lock.
+    key-only local-probe token, and starts held-MAC verification
+    (#16505/#19231) — the dataplane transmits a wire-level unicast ARP
+    Request (IPv4) or L2-unicast ICMPv6 Neighbor Solicitation (IPv6,
+    solicited-node multicast dst so RFC 4861 §7.2.4 mandates TLLAO)
+    addressed directly to the held MAC via a monitor-reused TX-only
+    `AF_PACKET` socket (retrying at 1.5 s > Linux `locktime`, up to 3
+    probes, with strict interface-owned non-tentative source selection).
+    While active verifications are in flight (`active_verifications >
+    0`), the monitor thread also polls a cBPF-filtered `AF_PACKET` RX
+    observer accepting only ARP Reply and ICMPv6 NA (closed immediately
+    when `active_verifications == 0`, zero RX sockets in steady state)
+    so a live gateway's reply is observed even under a 2+ pps spoofed
+    ARP-reply `locktime` pinning attack. Any same-MAC kernel
+    confirmation (`REACHABLE`/`STALE`/`DELAY`/`PROBE`/`PERMANENT`),
+    wire reply, or RX/XSK liveness (`last_seen_ns`) keeps the held
+    binding intact and clears/disarms verification; per-record
+    `NeighborRecord::kernel_diverged` (immune to 60 s expiry and the
+    4,096-key active verification cap) ensures `NUD_FAILED` /
+    `RTM_DELNEIGH`, resolver probes, and Go `replace`/snapshot
+    omissions do not evict the held binding or mint wildcard probe
+    tokens. Only if at least one wire solicitation was sent AND the
+    held MAC stays completely silent through the 5 s verification
+    window (fail-closed if solicitation cannot transmit, the 4,096-key
+    map is full, or verification ages out at 60 s) is the held binding
+    dropped (bump-first `neighbor_generation`) and post-drop resolution
+    triggered so fresh resolution adopts the new MAC. The kernel entry is
+    NEVER REPLACE-re-asserted with the held MAC on the first refused
+    probe (#16505: that overwrote the kernel's already-correct new MAC
+    on a genuine move). The check and map write share one shard lock.
     Refused unsolicited IPv4 updates, including gratuitous overwrites,
     increment the exact refusal count and emit a warning at most once
     per minute. The kernel may update its own table before the monitor

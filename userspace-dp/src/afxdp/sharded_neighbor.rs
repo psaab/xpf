@@ -27,7 +27,7 @@
 use super::types::{FastMap, FastSet, NeighborEntry};
 use crate::sharded::{ShardedMap, shard_index_with_seed};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 thread_local! {
     static LEN_AFTER_SHARD_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
@@ -151,6 +151,54 @@ pub(crate) struct ProbedNeighbor {
     pub(crate) probed_at_ns: u64,
 }
 
+/// #16505 / #19231: outcome of handling a refused kernel `NUD_PROBE`
+/// (or diverged `NUD_FAILED`/`RTM_DELNEIGH`) while the dataplane holds
+/// a genuine MAC `G`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusedProbeAction {
+    /// First refused probe: verification of the held MAC started;
+    /// the kernel entry is left untouched and the dataplane solicits
+    /// `G` directly via unicast `AF_PACKET` ARP/NS.
+    VerifyStarted,
+    /// A verification for this (key, held MAC) is already in flight.
+    VerifyPending,
+    /// Verification window elapsed after at least one wire solicitation
+    /// to `G` with no kernel answer and no RX liveness: the caller must
+    /// drop the held binding so fresh resolution adopts the new MAC.
+    DropHeld,
+    /// Verification restarted (different held MAC, `G` proved liveness
+    /// after start, ancient episode expired, or prior wire solicitation
+    /// failed to transmit — fail closed).
+    VerifyRestarted,
+}
+
+/// #19231: per-key active held-MAC verification state stored on
+/// [`ShardedNeighborMap`]. Only keys actively undergoing wire-level
+/// held-MAC solicitation live here (bounded at `REFUSED_PROBE_VERIFY_MAX_KEYS`,
+/// fail-closed when full). Long-lived kernel-divergence tracking lives on
+/// [`NeighborRecord::kernel_diverged`] so it never expires at 60 s and cannot
+/// be evicted by a 4,096-key attacker flood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeldMacVerification {
+    pub(crate) held_mac: [u8; 6],
+    /// Monotonic ns when active solicitation verification started (always >= 1).
+    pub(crate) verify_started_ns: u64,
+    /// Monotonic ns of the latest wire-solicitation ATTEMPT (whether TX
+    /// succeeded or failed), enforcing the 1.5 s cooldown even on TX failure.
+    pub(crate) last_attempt_ns: u64,
+    /// Number of unicast held-MAC solicitations actually transmitted on the
+    /// wire for this verification episode. `DropHeld` requires `> 0`.
+    pub(crate) solicits_sent: u8,
+}
+
+/// #16505 / #19231: bounded per-map active-verification table size.
+/// Fail closed when full.
+pub(crate) const REFUSED_PROBE_VERIFY_MAX_KEYS: usize = 4096;
+
+/// #19231: upper bound on an active verification episode's age (60 s).
+/// Prevents an ancient stalled episode (e.g. across a VM pause) from
+/// immediately dropping a held MAC without a fresh verification window.
+pub(crate) const REFUSED_PROBE_VERIFY_MAX_AGE_NS: u64 = 60_000_000_000;
 
 /// Dynamic-neighbor metadata kept private to the sharded map. RX source
 /// learns and XSK ARP/NDP learns carry an age lease; kernel and
@@ -159,6 +207,19 @@ pub(crate) struct ProbedNeighbor {
 pub(crate) struct NeighborRecord {
     entry: NeighborEntry,
     last_rx_learned_ns: Option<u64>,
+    /// #19231: latest monotonic timestamp at which `entry.mac` was observed
+    /// alive (RX data refresh, XSK ARP/NA refresh, `AF_PACKET` reply
+    /// observation, or kernel confirmation). Maintained independently of
+    /// `last_rx_learned_ns` so kernel-backed entries still track liveness
+    /// without re-arming RX aging.
+    last_seen_ns: u64,
+    /// #19231: true iff the Linux kernel neighbor table diverged to a
+    /// refused differing MAC while this record holds `entry.mac`. Stored
+    /// directly on the record so it never expires at 60 s and cannot be
+    /// evicted by a 4,096-key verification-table flood. Cleared only when the
+    /// kernel confirms `entry.mac` or `entry.mac` is legitimately replaced
+    /// or removed.
+    kernel_diverged: bool,
 }
 
 impl NeighborRecord {
@@ -166,6 +227,8 @@ impl NeighborRecord {
         Self {
             entry,
             last_rx_learned_ns: None,
+            last_seen_ns: 0,
+            kernel_diverged: false,
         }
     }
 
@@ -173,6 +236,8 @@ impl NeighborRecord {
         Self {
             entry,
             last_rx_learned_ns: Some(now_ns),
+            last_seen_ns: now_ns,
+            kernel_diverged: false,
         }
     }
 }
@@ -254,6 +319,12 @@ pub(crate) struct ShardedNeighborMap {
     /// move. Relaxed — observability only, off the fast path except on a
     /// refusal.
     rx_learn_overwrite_refusals: AtomicU64,
+    /// #19231: per-map refused-probe verification and kernel-divergence state.
+    /// Cold control-plane/monitor state — never accessed on the forwarding
+    /// fast path. `active_verifications` allows the 500 ms monitor sweep to
+    /// skip locking when empty.
+    active_verifications: AtomicUsize,
+    refused_probe_verifications: Mutex<FastMap<(i32, IpAddr), HeldMacVerification>>,
 }
 
 /// Seeded keyed-hash shard selection prevents offline targeting of the
@@ -281,6 +352,8 @@ impl ShardedNeighborMap {
             arp_overwrite_refusals: AtomicU64::new(0),
             na_unsolicited_override_refusals: AtomicU64::new(0),
             rx_learn_overwrite_refusals: AtomicU64::new(0),
+            active_verifications: AtomicUsize::new(0),
+            refused_probe_verifications: Mutex::new(FastMap::default()),
         }
     }
     /// #10854: refused pre-policy transit learns that would overwrite a
@@ -502,8 +575,12 @@ impl ShardedNeighborMap {
     ) -> (Option<NeighborEntry>, bool) {
         let mut shard = self.lock_shard(shard_idx(key));
         let entry = shard.get_mut(key).map(|record| {
-            if record.entry.mac == mac && record.last_rx_learned_ns.is_some() {
-                record.last_rx_learned_ns = record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+            if record.entry.mac == mac {
+                record.last_seen_ns = record.last_seen_ns.max(now_ns);
+                if record.last_rx_learned_ns.is_some() {
+                    record.last_rx_learned_ns =
+                        record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+                }
             }
             record.entry
         });
@@ -653,23 +730,35 @@ impl ShardedNeighborMap {
         // first insert, no bump), but a re-resolution that observes a new
         // MAC must invalidate just like the monitor path. A re-confirm of
         // the SAME MAC does not bump.
-        let prior = shard.get(&key).map(|record| record.entry);
-        let changed_mac = prior.is_some_and(|prior| prior.mac != val.mac);
-        if changed_mac
-            && !self.peek_arp_reply_solicited(&key, super::neighbor::monotonic_nanos())
-        {
+        let now_ns = super::neighbor::monotonic_nanos();
+        let prior = shard.get(&key).copied();
+        let changed_mac = prior.is_some_and(|prior| prior.entry.mac != val.mac);
+        if changed_mac && !self.peek_arp_reply_solicited_for_mac(&key, Some(val.mac), now_ns) {
             // A kernel GETNEIGH result is not evidence that an unsolicited
-            // ARP/NA update was solicited. Only the monitor's probe token may
-            // authorize the resolver's second write conduit.
+            // ARP/NA update was solicited. Only a matching MAC-bound or
+            // key-only probe token may authorize the resolver's second write
+            // conduit (#15097/#19231).
             return false;
         }
         if changed_mac {
             // #5147: bump only THIS neighbor's shard epoch.
             self.bump_shard_epoch(idx);
         }
-        shard.insert(key, NeighborRecord::authoritative(val));
+        let last_seen_ns = match prior {
+            Some(p) if p.entry.mac == val.mac => p.last_seen_ns.max(now_ns),
+            _ => now_ns,
+        };
+        shard.insert(
+            key,
+            NeighborRecord {
+                entry: val,
+                last_rx_learned_ns: None,
+                last_seen_ns,
+                kernel_diverged: false,
+            },
+        );
         if changed_mac {
-            self.take_arp_reply_solicited(&key, super::neighbor::monotonic_nanos());
+            self.take_arp_reply_solicited(&key, now_ns);
         }
         // #7156: AFTER the map write, Release-ordered — a worker that observes
         // this generation is guaranteed to see the entry it announces.
@@ -800,12 +889,17 @@ impl ShardedNeighborMap {
             // — stamping `Some(now)` onto a lease-free kernel-backed
             // record demoted it to a 60s RX lease that then aged out
             // with no kernel reprogram (this arm returns Some(false)).
+            // #19231: always advance `last_seen_ns` on matching MAC so
+            // held-MAC verification observes XSK ARP/NA liveness even
+            // on kernel-backed entries.
             if let Some(now_ns) = learn_now_ns
                 && let Some(record) = shard.get_mut(&key)
-                && record.last_rx_learned_ns.is_some()
             {
-                record.last_rx_learned_ns =
-                    record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+                record.last_seen_ns = record.last_seen_ns.max(now_ns);
+                if record.last_rx_learned_ns.is_some() {
+                    record.last_rx_learned_ns =
+                        record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+                }
             }
             return Some(false);
         }
@@ -878,6 +972,361 @@ impl ShardedNeighborMap {
         }
     }
 
+    /// #19231: atomically remove `key` only if it still maps to `expected_mac`
+    /// AND has not been observed alive (`last_seen_ns`) after `unseen_since_ns`.
+    /// Closes any TOCTOU between an XSK worker's RX liveness refresh and a
+    /// verification-window expiry drop.
+    pub(crate) fn remove_if_mac_matches_unseen_since(
+        &self,
+        key: &(i32, IpAddr),
+        expected_mac: [u8; 6],
+        unseen_since_ns: u64,
+    ) -> bool {
+        let idx = shard_idx(key);
+        let mut shard = self.lock_shard(idx);
+        if shard
+            .get(key)
+            .is_some_and(|r| r.entry.mac == expected_mac && r.last_seen_ns <= unseen_since_ns)
+        {
+            shard.remove(key);
+            self.bump_shard_epoch(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// #19231: read the latest monotonic liveness timestamp recorded for
+    /// `(key, expected_mac)`. Cold monitor-side check only.
+    pub(crate) fn last_seen_ns_for_mac(
+        &self,
+        key: &(i32, IpAddr),
+        expected_mac: [u8; 6],
+    ) -> Option<u64> {
+        self.lock_shard(shard_idx(key))
+            .get(key)
+            .filter(|r| r.entry.mac == expected_mac)
+            .map(|r| r.last_seen_ns)
+    }
+
+    /// #19231: read `(entry, last_seen_ns)` under one shard lock for the
+    /// periodic held-MAC verification sweep.
+    pub(crate) fn get_with_last_seen(&self, key: &(i32, IpAddr)) -> Option<(NeighborEntry, u64)> {
+        self.lock_shard(shard_idx(key))
+            .get(key)
+            .map(|r| (r.entry, r.last_seen_ns))
+    }
+
+    /// #19231: record on `NeighborRecord` that the Linux kernel neighbor table
+    /// diverged to a refused differing MAC while the dataplane holds `held_mac`.
+    /// Stored per-record inside the shard so it never expires at 60 s and
+    /// cannot be evicted by a 4,096-key verification-map flood.
+    pub(crate) fn note_kernel_neighbor_divergence(&self, key: (i32, IpAddr), held_mac: [u8; 6]) {
+        let mut shard = self.lock_shard(shard_idx(&key));
+        if let Some(record) = shard.get_mut(&key)
+            && record.entry.mac == held_mac
+        {
+            record.kernel_diverged = true;
+        }
+    }
+
+    /// #19231: true iff the held record for `key` currently has `entry.mac ==
+    /// held_mac` and `kernel_diverged == true` (never expires at 60 s and
+    /// immune to 4,096-key verification-table saturation).
+    pub(crate) fn is_kernel_diverged_for_held(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+    ) -> bool {
+        self.lock_shard(shard_idx(key))
+            .get(key)
+            .is_some_and(|r| r.entry.mac == held_mac && r.kernel_diverged)
+    }
+
+    /// #19231: observe a wire-level ARP Reply or solicited NDP NA matching
+    /// `(key, mac)` on the active-verification `AF_PACKET` RX observer.
+    /// Advances `last_seen_ns` under the shard lock (preserving
+    /// `kernel_diverged` until the kernel itself confirms `mac`) and disarms
+    /// any active verification for `(key, mac)`. Returns `true` iff `key`
+    /// currently held `mac`.
+    pub(crate) fn observe_held_mac_reply(
+        &self,
+        key: &(i32, IpAddr),
+        mac: [u8; 6],
+        now_ns: u64,
+    ) -> bool {
+        let matched = {
+            let mut shard = self.lock_shard(shard_idx(key));
+            if let Some(record) = shard.get_mut(key)
+                && record.entry.mac == mac
+            {
+                record.last_seen_ns = record.last_seen_ns.max(now_ns);
+                true
+            } else {
+                false
+            }
+        };
+        if matched && self.active_verifications.load(Ordering::Acquire) != 0 {
+            let mut map = self
+                .refused_probe_verifications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.get(key).is_some_and(|v| v.held_mac == mac) {
+                map.remove(key);
+                self.active_verifications
+                    .store(map.len(), Ordering::Release);
+            }
+        }
+        matched
+    }
+
+    /// #16505 / #19231: pure state transition for active held-MAC verification
+    /// on a refused kernel `NUD_PROBE` (or diverged `NUD_FAILED`/`RTM_DELNEIGH`).
+    /// Returns `(action, verify_started_ns, last_attempt_ns)`.
+    ///
+    /// On `DropHeld`, leaves the verification entry in the table until the
+    /// caller confirms `remove_if_mac_matches_unseen_since` succeeded; if a
+    /// concurrent liveness update wins the race, the caller disarms instead.
+    ///
+    /// Fails closed whenever:
+    /// - `last_seen_ns > v.verify_started_ns` (`held_mac` proved liveness),
+    /// - `v.solicits_sent == 0` (no wire solicitation ever left the host),
+    /// - `now_ns - v.verify_started_ns >= REFUSED_PROBE_VERIFY_MAX_AGE_NS`
+    ///   (ancient stale episode restarts instead of immediately dropping), or
+    /// - the bounded active-verification table is full of live entries.
+    pub(crate) fn refused_probe_action_inner(
+        &self,
+        key: (i32, IpAddr),
+        held_mac: [u8; 6],
+        now_ns: u64,
+        last_seen_ns: u64,
+    ) -> (RefusedProbeAction, u64, u64) {
+        let mut map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let outcome = match map.get_mut(&key) {
+            Some(v) if v.held_mac == held_mac => {
+                if last_seen_ns > v.verify_started_ns
+                    || now_ns.saturating_sub(v.verify_started_ns) >= REFUSED_PROBE_VERIFY_MAX_AGE_NS
+                {
+                    let prev_attempt = v.last_attempt_ns;
+                    v.verify_started_ns = now_ns.max(1);
+                    v.solicits_sent = 0;
+                    (
+                        RefusedProbeAction::VerifyRestarted,
+                        v.verify_started_ns,
+                        prev_attempt,
+                    )
+                } else if now_ns.saturating_sub(v.verify_started_ns) >= ARP_SOLICITED_WINDOW_NS {
+                    if v.solicits_sent > 0 {
+                        (
+                            RefusedProbeAction::DropHeld,
+                            v.verify_started_ns,
+                            v.last_attempt_ns,
+                        )
+                    } else {
+                        // Fail closed: no unicast solicitation transmitted on
+                        // the wire. Preserve `last_attempt_ns` so failed-TX
+                        // retries still honor the 1.5 s cooldown.
+                        let prev_attempt = v.last_attempt_ns;
+                        v.verify_started_ns = now_ns.max(1);
+                        (
+                            RefusedProbeAction::VerifyRestarted,
+                            v.verify_started_ns,
+                            prev_attempt,
+                        )
+                    }
+                } else {
+                    (
+                        RefusedProbeAction::VerifyPending,
+                        v.verify_started_ns,
+                        v.last_attempt_ns,
+                    )
+                }
+            }
+            Some(v) => {
+                let started = now_ns.max(1);
+                *v = HeldMacVerification {
+                    held_mac,
+                    verify_started_ns: started,
+                    last_attempt_ns: 0,
+                    solicits_sent: 0,
+                };
+                (RefusedProbeAction::VerifyRestarted, started, 0)
+            }
+            None => {
+                if map.len() >= REFUSED_PROBE_VERIFY_MAX_KEYS {
+                    map.retain(|_, v| {
+                        now_ns.saturating_sub(v.verify_started_ns) < REFUSED_PROBE_VERIFY_MAX_AGE_NS
+                    });
+                    if map.len() >= REFUSED_PROBE_VERIFY_MAX_KEYS {
+                        return (RefusedProbeAction::VerifyPending, 0, 0);
+                    }
+                }
+                let started = now_ns.max(1);
+                map.insert(
+                    key,
+                    HeldMacVerification {
+                        held_mac,
+                        verify_started_ns: started,
+                        last_attempt_ns: 0,
+                        solicits_sent: 0,
+                    },
+                );
+                (RefusedProbeAction::VerifyStarted, started, 0)
+            }
+        };
+        self.active_verifications
+            .store(map.len(), Ordering::Release);
+        outcome
+    }
+
+    /// #19231: record a wire-solicitation attempt for `held_mac`. Always
+    /// advances `last_attempt_ns` (enforcing the 1.5 s backoff even when TX
+    /// fails) and increments `solicits_sent` ONLY when `succeeded == true`.
+    pub(crate) fn mark_refused_probe_attempt(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+        now_ns: u64,
+        succeeded: bool,
+    ) {
+        let mut map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = map.get_mut(key)
+            && v.held_mac == held_mac
+        {
+            v.last_attempt_ns = v.last_attempt_ns.max(now_ns);
+            if succeeded {
+                v.solicits_sent = v.solicits_sent.saturating_add(1);
+            }
+        }
+    }
+
+    /// #19231: convenience wrapper recording a successful wire solicitation.
+    #[cfg(test)]
+    pub(crate) fn mark_refused_probe_solicited(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+        now_ns: u64,
+    ) {
+        self.mark_refused_probe_attempt(key, held_mac, now_ns, true);
+    }
+
+    /// #16505 / #19231: clear active verification state for `key`.
+    pub(crate) fn clear_refused_probe_verification(&self, key: &(i32, IpAddr)) {
+        if self.active_verifications.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.remove(key).is_some() {
+            self.active_verifications
+                .store(map.len(), Ordering::Release);
+        }
+    }
+
+    /// #19231: clear `kernel_diverged` on `key`'s `NeighborRecord` in tests
+    /// (production clears it atomically in `mark_kernel_backed_if_confirmed_at`
+    /// and `insert_confirmed_if_unchanged`).
+    #[cfg(test)]
+    pub(crate) fn clear_kernel_neighbor_divergence(&self, key: &(i32, IpAddr)) {
+        let mut shard = self.lock_shard(shard_idx(key));
+        if let Some(record) = shard.get_mut(key) {
+            record.kernel_diverged = false;
+        }
+    }
+
+    /// #19231: clear all active verification records (used on reconcile
+    /// teardown alongside clearing all neighbor shards).
+    pub(crate) fn clear_all_refused_probe_verifications(&self) {
+        let mut map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.clear();
+        self.active_verifications.store(0, Ordering::Release);
+    }
+
+    /// #19231: cheap acquire check for the monitor loop and RX observer.
+    #[inline]
+    pub(crate) fn has_refused_probe_verifications(&self) -> bool {
+        self.active_verifications.load(Ordering::Acquire) != 0
+    }
+
+    /// #19231: snapshot active verification records so the periodic monitor
+    /// sweep can perform shard lookups and `AF_PACKET` transmissions outside
+    /// the verification mutex.
+    pub(crate) fn snapshot_refused_probe_verifications(
+        &self,
+    ) -> Vec<((i32, IpAddr), HeldMacVerification)> {
+        if self.active_verifications.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.iter().map(|(&k, &v)| (k, v)).collect()
+    }
+
+    /// #19231: remove an active verification record only if it still matches
+    /// the snapshotted `(held_mac, verify_started_ns)`. Note that
+    /// `NeighborRecord::kernel_diverged` is preserved independently until the
+    /// kernel itself confirms `held_mac`.
+    pub(crate) fn remove_refused_probe_verification_if_same(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+        verify_started_ns: u64,
+    ) {
+        let mut map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(key)
+            .is_some_and(|v| v.held_mac == held_mac && v.verify_started_ns == verify_started_ns)
+        {
+            map.remove(key);
+            self.active_verifications
+                .store(map.len(), Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refused_probe_verification_pending(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+    ) -> bool {
+        let map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(key).is_some_and(|v| v.held_mac == held_mac)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refused_probe_solicits_sent(
+        &self,
+        key: &(i32, IpAddr),
+        held_mac: [u8; 6],
+    ) -> Option<u8> {
+        let map = self
+            .refused_probe_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(key)
+            .filter(|v| v.held_mac == held_mac)
+            .map(|v| v.solicits_sent)
+    }
 
     /// Expire idle RX source-learned entries after the configured age plus
     /// coalescing grace. Manager-owned keys are excluded even if a packet
@@ -940,12 +1389,28 @@ impl ShardedNeighborMap {
         mac: [u8; 6],
         confirmed: bool,
     ) {
+        self.mark_kernel_backed_if_confirmed_at(key, mac, confirmed, 0);
+    }
+
+    /// #15769 / #19231: promote a leased record to kernel-backed on
+    /// independent kernel confirmation and advance `last_seen_ns` on any
+    /// matching kernel neighbor notification.
+    pub(crate) fn mark_kernel_backed_if_confirmed_at(
+        &self,
+        key: &(i32, IpAddr),
+        mac: [u8; 6],
+        confirmed: bool,
+        now_ns: u64,
+    ) {
         let mut shard = self.lock_shard(shard_idx(key));
         if let Some(record) = shard.get_mut(key)
             && record.entry.mac == mac
-            && (confirmed || record.last_rx_learned_ns.is_none())
         {
-            record.last_rx_learned_ns = None;
+            record.last_seen_ns = record.last_seen_ns.max(now_ns);
+            record.kernel_diverged = false;
+            if confirmed || record.last_rx_learned_ns.is_none() {
+                record.last_rx_learned_ns = None;
+            }
         }
     }
 
@@ -967,6 +1432,7 @@ impl ShardedNeighborMap {
             if record.entry.mac != mac {
                 return false;
             }
+            record.last_seen_ns = record.last_seen_ns.max(now_ns);
             if record.last_rx_learned_ns.is_some() {
                 record.last_rx_learned_ns = record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
             }
@@ -1058,11 +1524,19 @@ impl ShardedNeighborMap {
             // #5147: mark the SHARD of each key that genuinely changed MAC,
             // so the bump below is per-shard, not a single global epoch.
             let mut changed_shards = [false; NUM_SHARDS];
+            let mut preserved_meta: Vec<(u64, bool)> = Vec::with_capacity(insert_entries.len());
             for (ifindex, ip, entry) in insert_entries {
-                if let Some(prior) = bulk.get(&(*ifindex, *ip))
-                    && prior.mac != entry.mac
+                if let Some((prior, last_seen_ns, diverged)) =
+                    bulk.get_with_liveness_and_divergence(&(*ifindex, *ip))
                 {
-                    changed_shards[shard_idx(&(*ifindex, *ip))] = true;
+                    if prior.mac != entry.mac {
+                        changed_shards[shard_idx(&(*ifindex, *ip))] = true;
+                        preserved_meta.push((0, false));
+                    } else {
+                        preserved_meta.push((last_seen_ns, diverged));
+                    }
+                } else {
+                    preserved_meta.push((0, false));
                 }
             }
             for key in remove_keys {
@@ -1074,8 +1548,10 @@ impl ShardedNeighborMap {
                     changed_shards[shard_idx(key)] = true;
                 }
             }
-            for (ifindex, ip, entry) in insert_entries {
-                bulk.insert((*ifindex, *ip), *entry);
+            for ((ifindex, ip, entry), (last_seen_ns, kernel_diverged)) in
+                insert_entries.iter().zip(preserved_meta.into_iter())
+            {
+                bulk.insert_with_meta((*ifindex, *ip), *entry, last_seen_ns, kernel_diverged);
             }
             // Bump under the same bulk lock as the mutation so a
             // concurrent fast-path hit cannot keep a stale decision.
@@ -1410,8 +1886,28 @@ pub(crate) struct BulkShardGuard<'a> {
 impl<'a> BulkShardGuard<'a> {
     /// Insert `key → val` into the appropriate shard as a non-RX entry.
     pub(crate) fn insert(&mut self, key: (i32, IpAddr), val: NeighborEntry) {
+        self.insert_with_meta(key, val, 0, false);
+    }
+
+    /// Insert `key → val` into the appropriate shard as a non-RX entry while
+    /// preserving same-MAC `last_seen_ns` and `kernel_diverged` metadata (#19231).
+    pub(crate) fn insert_with_meta(
+        &mut self,
+        key: (i32, IpAddr),
+        val: NeighborEntry,
+        last_seen_ns: u64,
+        kernel_diverged: bool,
+    ) {
         let i = shard_idx(&key);
-        self.guards[i].insert(key, NeighborRecord::authoritative(val));
+        self.guards[i].insert(
+            key,
+            NeighborRecord {
+                entry: val,
+                last_rx_learned_ns: None,
+                last_seen_ns,
+                kernel_diverged,
+            },
+        );
     }
 
     /// Insert or refresh an RX source-learned entry monotonically. A same-MAC
@@ -1419,22 +1915,31 @@ impl<'a> BulkShardGuard<'a> {
     /// a new or changed MAC starts a userspace-only lease.
     fn insert_rx_learned(&mut self, key: (i32, IpAddr), val: NeighborEntry, now_ns: u64) {
         let i = shard_idx(&key);
-        let last_rx_learned_ns = match self.guards[i].get(&key).copied() {
-            Some(prior) if prior.entry.mac == val.mac => {
-                prior.last_rx_learned_ns.map(|seen| seen.max(now_ns))
-            }
-            Some(prior) => Some(
-                prior
-                    .last_rx_learned_ns
-                    .map_or(now_ns, |seen| seen.max(now_ns)),
-            ),
-            None => Some(now_ns),
-        };
+        let (last_rx_learned_ns, last_seen_ns, kernel_diverged) =
+            match self.guards[i].get(&key).copied() {
+                Some(prior) if prior.entry.mac == val.mac => (
+                    prior.last_rx_learned_ns.map(|seen| seen.max(now_ns)),
+                    prior.last_seen_ns.max(now_ns),
+                    prior.kernel_diverged,
+                ),
+                Some(prior) => (
+                    Some(
+                        prior
+                            .last_rx_learned_ns
+                            .map_or(now_ns, |seen| seen.max(now_ns)),
+                    ),
+                    now_ns,
+                    false,
+                ),
+                None => (Some(now_ns), now_ns, false),
+            };
         self.guards[i].insert(
             key,
             NeighborRecord {
                 entry: val,
                 last_rx_learned_ns,
+                last_seen_ns,
+                kernel_diverged,
             },
         );
     }
@@ -1456,6 +1961,18 @@ impl<'a> BulkShardGuard<'a> {
     pub(crate) fn get(&self, key: &(i32, IpAddr)) -> Option<NeighborEntry> {
         let i = shard_idx(key);
         self.guards[i].get(key).map(|record| record.entry)
+    }
+
+    /// #19231: read `(entry, last_seen_ns, kernel_diverged)` under the bulk
+    /// lock so same-MAC replaces preserve liveness and kernel-divergence flags.
+    pub(crate) fn get_with_liveness_and_divergence(
+        &self,
+        key: &(i32, IpAddr),
+    ) -> Option<(NeighborEntry, u64, bool)> {
+        let i = shard_idx(key);
+        self.guards[i]
+            .get(key)
+            .map(|record| (record.entry, record.last_seen_ns, record.kernel_diverged))
     }
 
     /// Iterate every shard's underlying map mutably. Used for

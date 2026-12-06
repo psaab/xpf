@@ -407,7 +407,10 @@ pub(super) fn apply(
             // forwarding/dynamic state before it becomes the stored
             // baseline the reconcile (and later rebind/arm) builds from.
             let mut snapshot = snapshot;
-            guard.afxdp.fence_snapshot_neighbors(&mut snapshot);
+            let prior_stored = guard.snapshot.as_ref().map(|s| s.neighbors.as_slice());
+            guard
+                .afxdp
+                .fence_snapshot_neighbors(&mut snapshot, prior_stored);
             let prev_snapshot = std::mem::replace(&mut guard.snapshot, Some(snapshot));
             if let Err(err) =
                 reconcile_status_bindings_with_policy_state(guard, policy_state.take())
@@ -514,7 +517,11 @@ pub(super) fn apply(
             // FENCED rows so a refused MAC is never persisted for
             // rebind/arm to rebuild as the static binding.
             let mut snapshot = snapshot;
-            if guard.afxdp.fence_snapshot_neighbors(&mut snapshot) {
+            let prior_stored = guard.snapshot.as_ref().map(|s| s.neighbors.as_slice());
+            if guard
+                .afxdp
+                .fence_snapshot_neighbors(&mut snapshot, prior_stored)
+            {
                 snapshot.content_digest.clear();
             }
             guard.snapshot = Some(snapshot);
@@ -632,7 +639,11 @@ pub(super) fn apply(
         // correct at arm time because the arm build fences again
         // against the then-live state.
         let mut snapshot = snapshot;
-        if guard.afxdp.fence_snapshot_neighbors(&mut snapshot) {
+        let prior_stored = guard.snapshot.as_ref().map(|s| s.neighbors.as_slice());
+        if guard
+            .afxdp
+            .fence_snapshot_neighbors(&mut snapshot, prior_stored)
+        {
             snapshot.content_digest.clear();
         }
         let prev_snapshot = std::mem::replace(&mut guard.snapshot, Some(snapshot));

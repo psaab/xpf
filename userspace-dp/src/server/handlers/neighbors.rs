@@ -84,12 +84,20 @@ pub(super) fn update(
                 .cloned()
                 .collect();
             let flagged = raw_filtered.len() != neighbors.len();
-            let fenced = guard.afxdp.fenced_neighbor_snapshots(&raw_filtered);
+            let prior_stored = guard
+                .snapshot
+                .as_ref()
+                .map(|s| s.neighbors.as_slice())
+                .unwrap_or(&[]);
+            let fenced = guard
+                .afxdp
+                .fenced_neighbor_snapshots(&raw_filtered, prior_stored);
             // A raw row the coordinator dropped entirely (e.g. a
-            // directed broadcast) has no fenced counterpart; the flag
-            // still forces the digest clear below.
-            let dropped = fenced.len() != raw_filtered.len();
-            Some((fenced, flagged || dropped))
+            // directed broadcast) or a diverged row carried forward from
+            // `prior_stored` changes the fenced set vs raw; force the
+            // digest clear below.
+            let changed_vs_raw = fenced.len() != raw_filtered.len();
+            Some((fenced, flagged || changed_vs_raw))
         } else {
             None
         };

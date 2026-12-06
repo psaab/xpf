@@ -1194,6 +1194,24 @@ pub(super) fn populate_neighbors(
             .neighbors
             .insert((neigh.ifindex, ip), NeighborEntry { mac });
     }
+    // #19231 (variant 4b): retain a previously-installed static neighbor row
+    // if the snapshot omitted it or marked it unusable because the kernel
+    // diverged to a refused differing MAC `A` and failed/GC'd `A` while the
+    // dataplane is still defending `G`. Divergence lives on `NeighborRecord`
+    // so this check works even with zero active verifications and after >60 s.
+    if let (Some(prev), Some(dyn_map)) = (previous, dynamic) {
+        for (key, prior) in &prev.neighbors {
+            if state.neighbors.contains_key(key)
+                || !state.egress.contains_key(&key.0)
+                || crate::afxdp::forwarding::is_connected_v4_directed_broadcast(state, key.0, key.1)
+            {
+                continue;
+            }
+            if dyn_map.is_kernel_diverged_for_held(key, prior.mac) {
+                state.neighbors.insert(*key, *prior);
+            }
+        }
+    }
     Ok(())
 }
 

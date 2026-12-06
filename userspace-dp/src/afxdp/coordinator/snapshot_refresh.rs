@@ -363,27 +363,16 @@ impl super::Coordinator {
         // and the validation bump (H2) run ONLY now, so a rejected
         // snapshot can never have deleted a live neighbor key or
         // published a newer config generation against the old table.
-        let next_manager_keys = snapshot
+        // #19231: derive `next_manager_keys` directly from `new_forwarding.neighbors`
+        // (built by `populate_neighbors`, which already validated ifindex, usable
+        // state, MAC, and non-broadcast AND retained kernel-diverged held rows).
+        // Building from raw `snapshot.neighbors` missed retained diverged rows
+        // and caused `bulk_remove_manager_keys` below to delete them from
+        // `dynamic_neighbors`.
+        let next_manager_keys = new_forwarding
             .neighbors
-            .iter()
-            .filter_map(|neigh| {
-                if neigh.ifindex <= 0
-                    || !neighbor_state_usable_str(&neigh.state)
-                    || neigh.mac.is_empty()
-                    || parse_mac_str(&neigh.mac).is_none()
-                {
-                    return None;
-                }
-                let ip = neigh.ip.parse::<IpAddr>().ok()?;
-                if crate::afxdp::forwarding::is_connected_v4_directed_broadcast(
-                    &new_forwarding,
-                    neigh.ifindex,
-                    ip,
-                ) {
-                    return None;
-                }
-                Some((neigh.ifindex, ip))
-            })
+            .keys()
+            .copied()
             .collect::<FastSet<_>>();
         let (old_manager_keys, still_manager_keys) = {
             let mut manager_keys = crate::sync_util::lock_tolerant(&self.neighbors.manager_keys);

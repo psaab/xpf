@@ -92,154 +92,1310 @@ pub(super) fn report_na_unsolicited_override_refusal(
     }
 }
 
-/// #16505: verification window for a refused `NUD_PROBE`. On the first
-/// refused probe the dataplane does NOT re-assert the held MAC into
-/// the kernel (that REPLACE overwrote the kernel's already-correct
-/// new MAC on a genuine move, #16505). Instead it starts a
-/// verification: a unicast ARP/NS addressed to the held MAC. The
-/// kernel's own retransmit tail (default 3 probes at ~1 s) gives the
-/// held host this window to answer. If no answer arrives within the
-/// solicited window, the next refused probe drops the held binding.
-/// Matches `ARP_SOLICITED_WINDOW_NS` so verification evidence and
-/// solicitation evidence share one horizon.
+/// #16505 / #19231: verification window for a refused `NUD_PROBE`. On the
+/// first refused probe the dataplane does NOT re-assert the held MAC into
+/// the kernel (that REPLACE overwrote the kernel's already-correct new MAC
+/// on a genuine move, #16505). Instead it starts a verification: a genuine
+/// wire-level unicast ARP Request (IPv4) or ICMPv6 Neighbor Solicitation
+/// (IPv6) addressed directly to `held_mac` via an unbound TX-only `AF_PACKET`
+/// socket (#19231). Retries fire at 1.5 s (> Linux's default 1.0 s `locktime`)
+/// up to 3 probes over the 5 s window. If `held_mac` answers (kernel
+/// confirmation) or shows RX/XSK liveness, the binding is kept; only if at
+/// least one wire solicitation was transmitted AND `held_mac` stays silent
+/// through the full window is the held binding dropped so fresh resolution
+/// adopts the new MAC. Matches `ARP_SOLICITED_WINDOW_NS`.
 pub(super) const REFUSED_PROBE_VERIFY_WINDOW_NS: u64 =
     super::sharded_neighbor::ARP_SOLICITED_WINDOW_NS;
 
-/// #16505: outcome of handling a refused kernel `NUD_PROBE` (kernel
-/// probing a MAC the dataplane does not hold).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RefusedProbeAction {
-    /// First refused probe: verification of the held MAC started;
-    /// the kernel entry is left untouched.
-    VerifyStarted,
-    /// A verification for this (key, held MAC) is already in flight.
-    VerifyPending,
-    /// Verification window elapsed with no answer for the held MAC:
-    /// the caller must drop the held binding so fresh resolution
-    /// adopts the MAC the kernel is now probing.
-    DropHeld,
-    /// Verification state was for a different held MAC; restarted.
-    VerifyRestarted,
-}
+/// #19231: re-solicitation cadence during an active verification window.
+/// Exceeds Linux's default 1.0 s `net.ipv4.neigh.*.locktime` so a live held
+/// host's reply to retry #2/#3 heals the kernel neighbor table even if an
+/// attacker refreshed the kernel entry right at t=0. Also bounds failed-TX
+/// retry attempts so unreachable/unprivileged interfaces cannot spin.
+pub(super) const REFUSED_PROBE_RESOLICIT_INTERVAL_NS: u64 = 1_500_000_000;
 
-#[derive(Clone, Copy)]
-struct RefusedProbeVerification {
-    held_mac: [u8; 6],
-    started_ns: u64,
-}
+/// #19231: periodic sweep cadence in `neigh_monitor_steady_state` (500 ms),
+/// preventing per-`recv()` sweep storms under netlink bursts.
+pub(super) const REFUSED_PROBE_SWEEP_INTERVAL_NS: u64 = 500_000_000;
 
-static REFUSED_PROBE_VERIFICATIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(i32, std::net::IpAddr), RefusedProbeVerification>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-const REFUSED_PROBE_VERIFY_MAX_KEYS: usize = 4096;
+/// #19231: cap wire solicitations emitted in a single sweep tick so a full
+/// 4,096-entry verification table cannot stall the netlink monitor loop.
+const REFUSED_PROBE_SWEEP_MAX_SOLICITS_PER_TICK: usize = 32;
 
-/// #16505: pure decision for a refused probe, split from side effects
-/// so it is unit-testable without a socket (mirrors the #4475 split).
-pub(super) fn refused_probe_action(
-    key: (i32, IpAddr),
-    held_mac: [u8; 6],
-    now_ns: u64,
-) -> RefusedProbeAction {
-    let mut map = REFUSED_PROBE_VERIFICATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    match map.get(&key) {
-        Some(v) if v.held_mac == held_mac => {
-            if now_ns.saturating_sub(v.started_ns) >= REFUSED_PROBE_VERIFY_WINDOW_NS {
-                map.remove(&key);
-                RefusedProbeAction::DropHeld
-            } else {
-                RefusedProbeAction::VerifyPending
-            }
+/// #19231: cap packets drained per tick from the active-verification
+/// `AF_PACKET` RX observer so a spoofed ARP/NA flood cannot starve netlink.
+const HELD_MAC_REPLY_MAX_DRAIN_PER_TICK: usize = 256;
+
+/// #19231: requested receive buffer for the active-verification `AF_PACKET` RX
+/// observer (1 MiB, best-effort) to absorb short ARP/NA bursts before failing
+/// closed on `PACKET_STATISTICS.tp_drops > 0`.
+const HELD_MAC_REPLY_RCVBUF_BYTES: c_int = 1024 * 1024;
+
+/// #19231: rate-limit interval for held-MAC solicitation `sendto` error logs
+/// (at most one stderr line per 60 s).
+const HELD_MAC_SOLICIT_ERR_LOG_INTERVAL_NS: u64 = 60_000_000_000;
+static LAST_HELD_MAC_SOLICIT_ERR_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// #19231: maximum unicast held-MAC solicitations per verification episode
+/// (t=0, t=1.5s, t=3.0s — matching Linux's default `ucast_solicit = 3`).
+pub(super) const REFUSED_PROBE_MAX_SOLICITS: u8 = 3;
+
+pub(super) use super::sharded_neighbor::RefusedProbeAction;
+
+/// #16505 / #19231: seam for transmitting a wire-level unicast solicitation
+/// addressed directly to `held_mac`. Production wires this to
+/// [`send_held_mac_solicitation_on_fd`] (reused TX-only `AF_PACKET` fd);
+/// tests can inject a deterministic recorder or fault injector.
+pub(super) type HeldMacSolicit<'a> = dyn Fn(i32, IpAddr, [u8; 6]) -> bool + Sync + 'a;
+
+/// #19231: seam invoked after `sweep_refused_probe_verifications` drops a
+/// genuinely silent/dead held MAC so production can trigger fresh resolution
+/// (single-key `RTM_GETNEIGH` + probe) and converge Go-managed neighbors.
+pub(super) type HeldMacOnDrop<'a> = dyn Fn((i32, IpAddr), u64) + 'a;
+
+/// #19231: RAII wrapper for an optional raw file descriptor owned by the
+/// neighbor monitor loop (TX-only `AF_PACKET` socket and active-verification
+/// cBPF-filtered `AF_PACKET` RX observer). Uses `AtomicI32` (`-1` = closed) so
+/// monitor-local closures remain `Sync` without taking any lock.
+struct MonitorPacketFd(std::sync::atomic::AtomicI32);
+
+impl MonitorPacketFd {
+    fn none() -> Self {
+        Self(std::sync::atomic::AtomicI32::new(-1))
+    }
+
+    fn get(&self) -> Option<c_int> {
+        let fd = self.0.load(Ordering::Relaxed);
+        (fd >= 0).then_some(fd)
+    }
+
+    fn ensure_tx_open(&self) -> Option<c_int> {
+        if let Some(fd) = self.get() {
+            return Some(fd);
         }
-        Some(_) => {
-            map.insert(
-                key,
-                RefusedProbeVerification {
-                    held_mac,
-                    started_ns: now_ns,
-                },
-            );
-            RefusedProbeAction::VerifyRestarted
+        // protocol = 0: TX-only AF_PACKET socket; registers no RX prot_hook.
+        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+        if fd >= 0 {
+            self.0.store(fd, Ordering::Relaxed);
+            Some(fd)
+        } else {
+            None
         }
-        None => {
-            if map.len() >= REFUSED_PROBE_VERIFY_MAX_KEYS {
-                map.retain(|_, v| {
-                    now_ns.saturating_sub(v.started_ns) < REFUSED_PROBE_VERIFY_WINDOW_NS
-                });
-                if map.len() >= REFUSED_PROBE_VERIFY_MAX_KEYS {
-                    // Bounded state full of live verifications: fail
-                    // closed — keep the held binding, drop nothing.
-                    return RefusedProbeAction::VerifyPending;
-                }
+    }
+
+    fn ensure_reply_rx_open(&self) -> Option<c_int> {
+        if let Some(fd) = self.get() {
+            return Some(fd);
+        }
+        let fd = open_held_mac_reply_rx_socket()?;
+        self.0.store(fd, Ordering::Relaxed);
+        Some(fd)
+    }
+
+    fn close(&self) {
+        let fd = self.0.swap(-1, Ordering::Relaxed);
+        if fd >= 0 {
+            unsafe {
+                libc::close(fd);
             }
-            map.insert(
-                key,
-                RefusedProbeVerification {
-                    held_mac,
-                    started_ns: now_ns,
-                },
-            );
-            RefusedProbeAction::VerifyStarted
         }
     }
 }
 
-/// #16505: clear verification state for `key` (held MAC answered, key
-/// resolved to a new binding, or entry removed). Stale state for a
-/// dropped binding must not cause a later unrelated held MAC to be
-/// dropped without its own verification window.
-pub(super) fn clear_refused_probe_verification(key: &(i32, IpAddr)) {
-    REFUSED_PROBE_VERIFICATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+impl Drop for MonitorPacketFd {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// #19231: pure decision wrapper over `ShardedNeighborMap`'s verification
+/// table.
+#[cfg(test)]
+pub(super) fn refused_probe_action(
+    dynamic_neighbors: &ShardedNeighborMap,
+    key: (i32, IpAddr),
+    held_mac: [u8; 6],
+    now_ns: u64,
+) -> RefusedProbeAction {
+    let last_seen_ns = dynamic_neighbors
+        .last_seen_ns_for_mac(&key, held_mac)
+        .unwrap_or(0);
+    dynamic_neighbors
+        .refused_probe_action_inner(key, held_mac, now_ns, last_seen_ns)
+        .0
+}
+
+/// #16505 / #19231: clear active verification state for `key`.
+pub(super) fn clear_refused_probe_verification(
+    dynamic_neighbors: &ShardedNeighborMap,
+    key: &(i32, IpAddr),
+) {
+    dynamic_neighbors.clear_refused_probe_verification(key);
 }
 
 #[cfg(test)]
-pub(super) fn refused_probe_verification_pending(key: &(i32, IpAddr), held_mac: [u8; 6]) -> bool {
-    REFUSED_PROBE_VERIFICATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .is_some_and(|v| v.held_mac == held_mac)
+pub(super) fn refused_probe_verification_pending(
+    dynamic_neighbors: &ShardedNeighborMap,
+    key: &(i32, IpAddr),
+    held_mac: [u8; 6],
+) -> bool {
+    dynamic_neighbors.refused_probe_verification_pending(key, held_mac)
 }
 
-/// #16505: production side effects for a refused probe. Starts (or
-/// restarts) held-MAC verification — a MAC-bound probe token plus a
-/// unicast solicitation addressed to the held MAC via the kernel
-/// (`trigger_kernel_arp_probe`, which targets the neighbour IP; the
-/// kernel directs its ARP/NS at the MAC in ITS table, and the
-/// dataplane's MAC-bound token records which MAC an answer must
-/// carry). On `DropHeld` the held binding is removed so fresh
-/// resolution adopts the new MAC. NEVER re-asserts the held MAC
-/// into the kernel on the first refused probe (#16505).
+/// #19231: classic BPF filter attached to the active-verification-only
+/// `AF_PACKET` RX observer BEFORE `bind()` so zero unrelated packets enter
+/// the socket queue. Accepts ONLY:
+///   - IPv4 ARP Reply: `ethertype == 0x0806 && opcode == 2`
+///   - IPv6 Neighbor Advertisement: `ethertype == 0x86dd && next_hdr == 58
+///     && icmpv6_type == 136`
+const HELD_MAC_REPLY_BPF: [libc::sock_filter; 11] = [
+    // 0: ldh [12] (EtherType)
+    libc::sock_filter {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 12,
+    },
+    // 1: jeq #0x0806 -> 2, else -> 4
+    libc::sock_filter {
+        code: 0x15,
+        jt: 0,
+        jf: 2,
+        k: 0x0806,
+    },
+    // 2: ldh [20] (ARP opcode)
+    libc::sock_filter {
+        code: 0x28,
+        jt: 0,
+        jf: 0,
+        k: 20,
+    },
+    // 3: jeq #0x0002 (ARPOP_REPLY) -> 9 (accept), else -> 10 (drop)
+    libc::sock_filter {
+        code: 0x15,
+        jt: 5,
+        jf: 6,
+        k: 0x0002,
+    },
+    // 4: jeq #0x86dd -> 5, else -> 10 (drop)
+    libc::sock_filter {
+        code: 0x15,
+        jt: 0,
+        jf: 5,
+        k: 0x86dd,
+    },
+    // 5: ldb [20] (IPv6 Next Header)
+    libc::sock_filter {
+        code: 0x30,
+        jt: 0,
+        jf: 0,
+        k: 20,
+    },
+    // 6: jeq #58 (IPPROTO_ICMPV6) -> 7, else -> 10 (drop)
+    libc::sock_filter {
+        code: 0x15,
+        jt: 0,
+        jf: 3,
+        k: 58,
+    },
+    // 7: ldb [54] (ICMPv6 Type)
+    libc::sock_filter {
+        code: 0x30,
+        jt: 0,
+        jf: 0,
+        k: 54,
+    },
+    // 8: jeq #136 (ND_NEIGHBOR_ADVERT) -> 9 (accept), else -> 10 (drop)
+    libc::sock_filter {
+        code: 0x15,
+        jt: 0,
+        jf: 1,
+        k: 136,
+    },
+    // 9: ret #128 (accept ARP=42B / NDP NA=86B + options)
+    libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: 128,
+    },
+    // 10: ret #0 (drop)
+    libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    },
+];
+
+/// #19231: open a non-blocking, cBPF-filtered `AF_PACKET` RX observer for
+/// held-MAC ARP Reply and ICMPv6 NA observations. Opened ONLY while active
+/// verifications exist and closed immediately once `active_verifications == 0`.
+/// Attaches `HELD_MAC_REPLY_BPF` before `bind()` so Linux queues zero
+/// non-ARP-Reply / non-NA frames, and observes replies BEFORE Linux
+/// `arp_process()` drops them under a `locktime` pinning attack.
+pub(super) fn open_held_mac_reply_rx_socket() -> Option<c_int> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // Best-effort 1 MiB receive buffer before binding so short spoofed bursts
+    // don't drop genuine replies unnecessarily; kernel overflow is still
+    // detected via `PACKET_STATISTICS.tp_drops` to fail closed.
+    let rcvbuf = HELD_MAC_REPLY_RCVBUF_BYTES;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &rcvbuf as *const c_int as *const libc::c_void,
+            core::mem::size_of::<c_int>() as libc::socklen_t,
+        );
+    }
+    let mut filter = HELD_MAC_REPLY_BPF;
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    let attached = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            &prog as *const libc::sock_fprog as *const libc::c_void,
+            core::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    if attached < 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        return None;
+    }
+    let mut sll: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
+    sll.sll_family = libc::AF_PACKET as u16;
+    sll.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+    sll.sll_ifindex = 0;
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            &sll as *const libc::sockaddr_ll as *const libc::sockaddr,
+            core::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    if bound < 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+/// #19231: parse a wire Ethernet packet captured on the active-verification
+/// `AF_PACKET` RX observer into `(claimed_ip, sender_mac)` for a valid
+/// IPv4 ARP Reply or IPv6 solicited Neighbor Advertisement (with TLLAO,
+/// Hop Limit = 255, valid ICMPv6 check, and `eth_src == claimed_mac`).
+pub(super) fn parse_held_mac_reply_packet(pkt: &[u8]) -> Option<(IpAddr, [u8; 6])> {
+    if pkt.len() < 14 {
+        return None;
+    }
+    let eth_src: [u8; 6] = pkt[6..12].try_into().ok()?;
+    let ethertype = u16::from_be_bytes([pkt[12], pkt[13]]);
+    if ethertype == libc::ETH_P_ARP as u16 {
+        if pkt.len() < 42 {
+            return None;
+        }
+        let htype = u16::from_be_bytes([pkt[14], pkt[15]]);
+        let ptype = u16::from_be_bytes([pkt[16], pkt[17]]);
+        let hlen = pkt[18];
+        let plen = pkt[19];
+        let opcode = u16::from_be_bytes([pkt[20], pkt[21]]);
+        if htype != 1 || ptype != libc::ETH_P_IP as u16 || hlen != 6 || plen != 4 || opcode != 2 {
+            return None;
+        }
+        let sha: [u8; 6] = pkt[22..28].try_into().ok()?;
+        let spa = Ipv4Addr::new(pkt[28], pkt[29], pkt[30], pkt[31]);
+        if sha != eth_src
+            || !crate::afxdp::frame::neighbor_mac_is_learnable(sha)
+            || !crate::afxdp::frame::neighbor_ip_is_learnable(IpAddr::V4(spa))
+        {
+            return None;
+        }
+        return Some((IpAddr::V4(spa), sha));
+    }
+    if ethertype == libc::ETH_P_IPV6 as u16 {
+        if pkt.len() < 86 || (pkt[14] >> 4) != 6 {
+            return None;
+        }
+        let payload_len = u16::from_be_bytes([pkt[18], pkt[19]]) as usize;
+        let next_hdr = pkt[20];
+        let hop_limit = pkt[21];
+        if next_hdr != libc::IPPROTO_ICMPV6 as u8 || hop_limit != 255 || payload_len < 32 {
+            return None;
+        }
+        let icmp_end = 54usize.checked_add(payload_len)?;
+        if icmp_end > pkt.len() {
+            return None;
+        }
+        // Type 136 (NA), code 0, Solicited bit (0x40) set.
+        if pkt[54] != 136 || pkt[55] != 0 || (pkt[58] & 0x40) == 0 {
+            return None;
+        }
+        let src_v6 = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[22..38]).ok()?);
+        let dst_v6 = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[38..54]).ok()?);
+        let target_v6 = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[62..78]).ok()?);
+        if icmpv6_solicited_cksum(src_v6, dst_v6, &pkt[54..icmp_end]) != 0 {
+            return None;
+        }
+        // Walk NDP options for Target Link-Layer Address Option (type=2, len=1).
+        let mut opt_off = 78usize;
+        let mut tllao: Option<[u8; 6]> = None;
+        while opt_off + 2 <= icmp_end {
+            let opt_type = pkt[opt_off];
+            let opt_units = pkt[opt_off + 1] as usize;
+            if opt_units == 0 {
+                return None;
+            }
+            let opt_len = opt_units.checked_mul(8)?;
+            let next_off = opt_off.checked_add(opt_len)?;
+            if next_off > icmp_end {
+                return None;
+            }
+            if opt_type == 2 && opt_len >= 8 {
+                tllao = Some(pkt[opt_off + 2..opt_off + 8].try_into().ok()?);
+                break;
+            }
+            opt_off = next_off;
+        }
+        let mac = tllao?;
+        if mac != eth_src
+            || !crate::afxdp::frame::neighbor_mac_is_learnable(mac)
+            || !crate::afxdp::frame::neighbor_ip_is_learnable(IpAddr::V6(target_v6))
+        {
+            return None;
+        }
+        return Some((IpAddr::V6(target_v6), mac));
+    }
+    None
+}
+
+/// #19231: drain up to `HELD_MAC_REPLY_MAX_DRAIN_PER_TICK` queued replies from
+/// the active-verification `AF_PACKET` RX observer. Any matching `(ifindex, ip,
+/// held_mac)` reply advances `last_seen_ns` and disarms active verification
+/// BEFORE `sweep_refused_probe_verifications` or `handle_refused_probe`
+/// evaluates `DropHeld`.
+///
+/// Returns `overflowed == true` if the drain hit `HELD_MAC_REPLY_MAX_DRAIN_PER_TICK`
+/// OR `PACKET_STATISTICS` reported `tp_drops > 0` (which atomically resets the
+/// kernel drop counter). Callers fail closed (defer `DropHeld`) on overflow so
+/// a spoofed ARP/NA flood saturating the observer can never evict live `G`.
+pub(super) fn drain_held_mac_reply_socket(
+    rx_fd: c_int,
+    dynamic_neighbors: &ShardedNeighborMap,
+    monitored_ifindexes: &FastSet<i32>,
+    now_ns: u64,
+) -> bool {
+    #[repr(C)]
+    struct TpacketStats {
+        tp_packets: u32,
+        tp_drops: u32,
+    }
+    const PACKET_STATISTICS: c_int = 6; // linux/if_packet.h
+
+    let mut buf = [0u8; 128];
+    let mut drained = 0usize;
+    for _ in 0..HELD_MAC_REPLY_MAX_DRAIN_PER_TICK {
+        let mut sll: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
+        let mut slen = core::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        let n = unsafe {
+            libc::recvfrom(
+                rx_fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::MSG_DONTWAIT,
+                &mut sll as *mut libc::sockaddr_ll as *mut libc::sockaddr,
+                &mut slen,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        drained += 1;
+        if sll.sll_pkttype == libc::PACKET_OUTGOING as u8 {
+            continue;
+        }
+        if !monitored_ifindexes.contains(&sll.sll_ifindex) {
+            continue;
+        }
+        if let Some((ip, mac)) = parse_held_mac_reply_packet(&buf[..n as usize]) {
+            let _ = dynamic_neighbors.observe_held_mac_reply(&(sll.sll_ifindex, ip), mac, now_ns);
+        }
+    }
+    let mut stats = TpacketStats {
+        tp_packets: 0,
+        tp_drops: 0,
+    };
+    let mut stats_len = core::mem::size_of::<TpacketStats>() as libc::socklen_t;
+    let kernel_dropped = unsafe {
+        libc::getsockopt(
+            rx_fd,
+            libc::SOL_PACKET,
+            PACKET_STATISTICS,
+            &mut stats as *mut TpacketStats as *mut libc::c_void,
+            &mut stats_len,
+        )
+    } == 0
+        && stats_len as usize >= core::mem::size_of::<TpacketStats>()
+        && stats.tp_drops > 0;
+    drained >= HELD_MAC_REPLY_MAX_DRAIN_PER_TICK || kernel_dropped
+}
+
+/// #19231: build a 42-byte Ethernet + IPv4 unicast ARP Request addressed
+/// directly to `target_mac` (`held_mac`). Matches Linux `arp_solicit()` wire
+/// layout (unicast Ethernet destination = `held_mac`, ARP THA = zeroed,
+/// TPA = `target_ip`, SHA = `src_mac`, SPA = `src_ip`).
+pub(super) fn build_unicast_arp_request_packet(
+    src_mac: [u8; 6],
+    src_ip: Ipv4Addr,
+    target_mac: [u8; 6],
+    target_ip: Ipv4Addr,
+) -> [u8; 42] {
+    let mut pkt = [0u8; 42];
+    // Ethernet header: dst = held_mac (unicast!), src = our iface MAC, type = ARP
+    pkt[0..6].copy_from_slice(&target_mac);
+    pkt[6..12].copy_from_slice(&src_mac);
+    pkt[12..14].copy_from_slice(&(libc::ETH_P_ARP as u16).to_be_bytes());
+    // ARP payload: Ethernet (1), IPv4 (0x0800), hlen=6, plen=4, op=REQUEST(1)
+    pkt[14..16].copy_from_slice(&1u16.to_be_bytes());
+    pkt[16..18].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
+    pkt[18] = 6;
+    pkt[19] = 4;
+    pkt[20..22].copy_from_slice(&1u16.to_be_bytes());
+    pkt[22..28].copy_from_slice(&src_mac);
+    pkt[28..32].copy_from_slice(&src_ip.octets());
+    // THA left zeroed (RFC 826 / Linux arp_solicit unicast probe)
+    pkt[38..42].copy_from_slice(&target_ip.octets());
+    pkt
+}
+
+/// #19231: RFC 8200 §8.1 / RFC 4443 §2.3 ICMPv6 one's-complement sum over the
+/// IPv6 pseudo-header and ICMPv6 payload.
+pub(super) fn icmpv6_solicited_cksum(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut add_bytes = |bytes: &[u8]| {
+        let mut chunks = bytes.chunks_exact(2);
+        for chunk in &mut chunks {
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        }
+        if let Some(&rem) = chunks.remainder().first() {
+            sum += ((rem as u16) << 8) as u32;
+        }
+    };
+    add_bytes(&src.octets());
+    add_bytes(&dst.octets());
+    add_bytes(&(payload.len() as u32).to_be_bytes());
+    add_bytes(&[0, 0, 0, libc::IPPROTO_ICMPV6 as u8]);
+    add_bytes(payload);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// #19231: RFC 4291 §2.7.1 solicited-node multicast address (`ff02::1:ffXX:XXXX`)
+/// for `target_ip`. Used as the IPv6 destination of our L2-unicast held-MAC
+/// Neighbor Solicitation so RFC 4861 §7.2.4 (and Linux `ndisc_recv_ns`) is
+/// REQUIRED to include the Target Link-Layer Address Option (TLLAO = `held_mac`)
+/// in its solicited NA reply — a unicast IPv6 dst causes Linux to omit TLLAO,
+/// which would confirm the poisoned kernel entry instead of healing it to `G`.
+pub(super) fn solicited_node_multicast(target: Ipv6Addr) -> Ipv6Addr {
+    let o = target.octets();
+    Ipv6Addr::from([
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, o[13], o[14], o[15],
+    ])
+}
+
+/// #19231: build an 86-byte Ethernet + IPv6 + ICMPv6 Neighbor Solicitation
+/// addressed at L2 directly to unicast `target_mac` (`held_mac`) with Hop
+/// Limit = 255, SLLAO = `src_mac`, ICMPv6 Target = `target_ip`, and IPv6
+/// destination = `solicited_node_multicast(target_ip)` so RFC 4861 §7.2.4
+/// mandates TLLAO in the peer's solicited NA reply.
+pub(super) fn build_unicast_ndp_ns_packet(
+    src_mac: [u8; 6],
+    src_ip: Ipv6Addr,
+    target_mac: [u8; 6],
+    target_ip: Ipv6Addr,
+) -> [u8; 86] {
+    let dst_ip = solicited_node_multicast(target_ip);
+    let mut pkt = [0u8; 86];
+    // Ethernet header: dst = held_mac (unicast L2!), src = our iface MAC, type = IPv6
+    pkt[0..6].copy_from_slice(&target_mac);
+    pkt[6..12].copy_from_slice(&src_mac);
+    pkt[12..14].copy_from_slice(&(libc::ETH_P_IPV6 as u16).to_be_bytes());
+    // IPv6 header (40 bytes at [14..54])
+    pkt[14] = 0x60; // version=6, traffic class=0
+    pkt[18..20].copy_from_slice(&32u16.to_be_bytes()); // payload len: 24 NS + 8 SLLAO
+    pkt[20] = libc::IPPROTO_ICMPV6 as u8;
+    pkt[21] = 255; // RFC 4861 §7.1.1: Hop Limit MUST be 255
+    pkt[22..38].copy_from_slice(&src_ip.octets());
+    pkt[38..54].copy_from_slice(&dst_ip.octets());
+    // ICMPv6 Neighbor Solicitation (24 bytes at [54..78])
+    pkt[54] = 135; // ND_NEIGHBOR_SOLICIT
+    pkt[55] = 0; // code
+    // [56..58]: checksum filled below; [58..62]: reserved = 0
+    pkt[62..78].copy_from_slice(&target_ip.octets());
+    // Source Link-Layer Address Option (8 bytes at [78..86])
+    pkt[78] = 1; // option type = Source Link-Layer Address
+    pkt[79] = 1; // length = 1 (8 bytes)
+    pkt[80..86].copy_from_slice(&src_mac);
+    let cksum = icmpv6_solicited_cksum(src_ip, dst_ip, &pkt[54..86]);
+    pkt[56..58].copy_from_slice(&cksum.to_be_bytes());
+    pkt
+}
+
+fn interface_hwaddr(iface_name: &str) -> Option<[u8; 6]> {
+    if iface_name.is_empty() || iface_name.len() >= libc::IFNAMSIZ {
+        return None;
+    }
+    let fd = unsafe {
+        let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if s >= 0 {
+            s
+        } else {
+            libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
+        }
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut ifr: libc::ifreq = unsafe { core::mem::zeroed() };
+    for (dst, &src) in ifr.ifr_name.iter_mut().zip(iface_name.as_bytes().iter()) {
+        *dst = src as libc::c_char;
+    }
+    let rc = unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR as _, &mut ifr) };
+    unsafe {
+        libc::close(fd);
+    }
+    if rc < 0 {
+        return None;
+    }
+    let sa = unsafe { ifr.ifr_ifru.ifru_hwaddr };
+    if sa.sa_family != libc::ARPHRD_ETHER {
+        return None;
+    }
+    let mac = [
+        sa.sa_data[0] as u8,
+        sa.sa_data[1] as u8,
+        sa.sa_data[2] as u8,
+        sa.sa_data[3] as u8,
+        sa.sa_data[4] as u8,
+        sa.sa_data[5] as u8,
+    ];
+    crate::afxdp::frame::neighbor_mac_is_learnable(mac).then_some(mac)
+}
+
+fn interface_v4_addrs(iface_name: &str) -> Vec<(Ipv4Addr, u32)> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = core::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return out;
+    }
+    let mut cur = head;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            let matches_name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+                .to_str()
+                .is_ok_and(|n| n == iface_name);
+            let sa = unsafe { &*ifa.ifa_addr };
+            if matches_name && sa.sa_family as i32 == libc::AF_INET {
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                if crate::afxdp::frame::neighbor_ip_is_learnable(IpAddr::V4(ip)) {
+                    let mask = if !ifa.ifa_netmask.is_null() {
+                        let mask_sin = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+                        u32::from(Ipv4Addr::from(mask_sin.sin_addr.s_addr.to_ne_bytes()))
+                    } else {
+                        0
+                    };
+                    out.push((ip, mask));
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe {
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+/// #19231: select a local IPv4 address strictly assigned to `iface_name`.
+/// Validates any kernel `connect()`/`getsockname()` selection against
+/// `iface_name`'s own addresses so Linux Weak-Host selection can never leak
+/// an IP from another interface/zone.
+fn select_interface_source_v4(iface_name: &str, target: Ipv4Addr) -> Option<Ipv4Addr> {
+    let own_addrs = interface_v4_addrs(iface_name);
+    if own_addrs.is_empty() {
+        return None;
+    }
+    if let Ok(name_c) = std::ffi::CString::new(iface_name) {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd >= 0 {
+            let bound = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    name_c.as_ptr() as *const libc::c_void,
+                    name_c.to_bytes_with_nul().len() as libc::socklen_t,
+                )
+            };
+            if bound == 0 {
+                let mut dst: libc::sockaddr_in = unsafe { core::mem::zeroed() };
+                dst.sin_family = libc::AF_INET as u16;
+                dst.sin_port = 9u16.to_be();
+                dst.sin_addr.s_addr = u32::from_ne_bytes(target.octets());
+                let connected = unsafe {
+                    libc::connect(
+                        fd,
+                        &dst as *const libc::sockaddr_in as *const libc::sockaddr,
+                        core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                };
+                if connected == 0 {
+                    let mut local: libc::sockaddr_in = unsafe { core::mem::zeroed() };
+                    let mut len = core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                    let got = unsafe {
+                        libc::getsockname(
+                            fd,
+                            &mut local as *mut libc::sockaddr_in as *mut libc::sockaddr,
+                            &mut len,
+                        )
+                    };
+                    if got == 0 {
+                        let ip = Ipv4Addr::from(local.sin_addr.s_addr.to_ne_bytes());
+                        if own_addrs.iter().any(|(own, _)| *own == ip) {
+                            unsafe {
+                                libc::close(fd);
+                            }
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+    let target_u32 = u32::from(target);
+    let mut best_match: Option<(u32, Ipv4Addr)> = None;
+    for &(ip, mask) in &own_addrs {
+        if mask != 0 && (u32::from(ip) & mask) == (target_u32 & mask) {
+            let prefix_bits = mask.count_ones();
+            if best_match.is_none_or(|(best, _)| prefix_bits > best) {
+                best_match = Some((prefix_bits, ip));
+            }
+        }
+    }
+    best_match
+        .map(|(_, ip)| ip)
+        .or_else(|| Some(own_addrs[0].0))
+}
+
+/// #19231: parse one netlink `RTM_NEWADDR` body (`struct ifaddrmsg` + `rtattr`
+/// list) for `AF_INET6` on `want_ifindex`, rejecting `IFA_F_TENTATIVE` and
+/// `IFA_F_DADFAILED` (honoring both `ifa_flags` and the 32-bit `IFA_FLAGS`
+/// attribute). Pure helper so DAD/interface filtering is unit-testable.
+pub(super) fn parse_rtm_newaddr_v6_body(body: &[u8], want_ifindex: i32) -> Option<Ipv6Addr> {
+    if body.len() < 8 || want_ifindex <= 0 {
+        return None;
+    }
+    let family = body[0];
+    if family != libc::AF_INET6 as u8 {
+        return None;
+    }
+    let ifa_flags_u8 = body[2] as u32;
+    let ifa_index = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+    if ifa_index != want_ifindex as u32 {
+        return None;
+    }
+    let mut flags = ifa_flags_u8;
+    let mut addr: Option<Ipv6Addr> = None;
+    let mut local: Option<Ipv6Addr> = None;
+    let mut off = 8usize;
+    while off + 4 <= body.len() {
+        let rta_len = u16::from_ne_bytes([body[off], body[off + 1]]) as usize;
+        let rta_type = u16::from_ne_bytes([body[off + 2], body[off + 3]]);
+        if rta_len < 4 || off + rta_len > body.len() {
+            break;
+        }
+        let payload = &body[off + 4..off + rta_len];
+        match rta_type {
+            libc::IFA_LOCAL if payload.len() >= 16 => {
+                local = Some(Ipv6Addr::from(<[u8; 16]>::try_from(&payload[..16]).ok()?));
+            }
+            libc::IFA_ADDRESS if payload.len() >= 16 => {
+                addr = Some(Ipv6Addr::from(<[u8; 16]>::try_from(&payload[..16]).ok()?));
+            }
+            libc::IFA_FLAGS if payload.len() >= 4 => {
+                flags = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            }
+            _ => {}
+        }
+        off += (rta_len + 3) & !3;
+    }
+    if (flags & (libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED)) != 0 {
+        return None;
+    }
+    let ip = local.or(addr)?;
+    crate::afxdp::frame::neighbor_ip_is_learnable(IpAddr::V6(ip)).then_some(ip)
+}
+
+/// #19231: query the Linux kernel via `NETLINK_ROUTE` `RTM_GETADDR` for all
+/// non-tentative, non-DAD-failed IPv6 addresses assigned strictly to `ifindex`.
+fn interface_eligible_v6_addrs(ifindex: i32) -> Vec<Ipv6Addr> {
+    let mut out = Vec::new();
+    if ifindex <= 0 {
+        return out;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        return out;
+    }
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 100_000,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const libc::timeval as *const libc::c_void,
+            core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    const NLM_F_ROOT: u16 = libc::NLM_F_ROOT as u16;
+    const NLM_F_MATCH: u16 = libc::NLM_F_MATCH as u16;
+    let mut req = [0u8; 24];
+    req[0..4].copy_from_slice(&(24u32).to_ne_bytes());
+    req[4..6].copy_from_slice(&libc::RTM_GETADDR.to_ne_bytes());
+    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ROOT | NLM_F_MATCH).to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    req[16] = libc::AF_INET6 as u8;
+    let mut sa: libc::sockaddr_nl = unsafe { core::mem::zeroed() };
+    sa.nl_family = libc::AF_NETLINK as u16;
+    let sent = unsafe {
+        libc::sendto(
+            fd,
+            req.as_ptr() as *const libc::c_void,
+            req.len(),
+            0,
+            &sa as *const libc::sockaddr_nl as *const libc::sockaddr,
+            core::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        return out;
+    }
+    let mut buf = [0u8; 8192];
+    'dump: for _ in 0..32 {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off + 16 <= n as usize {
+            let nlmsg_len =
+                u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+            let nlmsg_type = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+            if nlmsg_len < 16 || off + nlmsg_len > n as usize {
+                break;
+            }
+            match nlmsg_type {
+                NLMSG_DONE | NLMSG_ERROR => break 'dump,
+                libc::RTM_NEWADDR => {
+                    if let Some(ip) =
+                        parse_rtm_newaddr_v6_body(&buf[off + 16..off + nlmsg_len], ifindex)
+                    {
+                        out.push(ip);
+                    }
+                }
+                _ => {}
+            }
+            off += (nlmsg_len + 3) & !3;
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
+    out
+}
+
+/// #19231: select a non-tentative, non-DAD-failed local IPv6 address strictly
+/// assigned to `ifindex`. Validates any `connect()`/`getsockname()` result
+/// against the netlink `RTM_GETADDR` eligible list so neither cross-interface
+/// Weak-Host addresses nor tentative/DAD-failed addresses can ever be emitted.
+fn select_interface_source_v6(
+    iface_name: &str,
+    ifindex: i32,
+    target: Ipv6Addr,
+) -> Option<Ipv6Addr> {
+    let eligible = interface_eligible_v6_addrs(ifindex);
+    if eligible.is_empty() {
+        return None;
+    }
+    if let Ok(name_c) = std::ffi::CString::new(iface_name) {
+        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd >= 0 {
+            let bound = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    name_c.as_ptr() as *const libc::c_void,
+                    name_c.to_bytes_with_nul().len() as libc::socklen_t,
+                )
+            };
+            if bound == 0 {
+                let mut dst = build_solicit_sockaddr_in6(target, ifindex);
+                dst.sin6_port = 9u16.to_be();
+                let connected = unsafe {
+                    libc::connect(
+                        fd,
+                        &dst as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                        core::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                };
+                if connected == 0 {
+                    let mut local: libc::sockaddr_in6 = unsafe { core::mem::zeroed() };
+                    let mut len = core::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                    let got = unsafe {
+                        libc::getsockname(
+                            fd,
+                            &mut local as *mut libc::sockaddr_in6 as *mut libc::sockaddr,
+                            &mut len,
+                        )
+                    };
+                    if got == 0 {
+                        let ip = Ipv6Addr::from(local.sin6_addr.s6_addr);
+                        if eligible.contains(&ip) {
+                            unsafe {
+                                libc::close(fd);
+                            }
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+    let want_ll = target.is_unicast_link_local();
+    let target_u128 = u128::from(target);
+    let mut best: Option<(u32, Ipv6Addr)> = None;
+    for &ip in &eligible {
+        let is_ll = ip.is_unicast_link_local();
+        let scope_score = if is_ll == want_ll { 1024u32 } else { 0u32 };
+        let common_prefix = (u128::from(ip) ^ target_u128).leading_zeros();
+        let score = scope_score + common_prefix;
+        if best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, ip));
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
+fn log_held_mac_solicit_error_rate_limited(
+    iface_name: &str,
+    target: IpAddr,
+    held_mac: [u8; 6],
+    err: io::Error,
+) {
+    let now_ns = monotonic_nanos();
+    let mut previous = LAST_HELD_MAC_SOLICIT_ERR_NS.load(Ordering::Relaxed);
+    loop {
+        if previous != 0 && now_ns.saturating_sub(previous) < HELD_MAC_SOLICIT_ERR_LOG_INTERVAL_NS {
+            return;
+        }
+        match LAST_HELD_MAC_SOLICIT_ERR_NS.compare_exchange_weak(
+            previous,
+            now_ns.max(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                eprintln!(
+                    "xpf-userspace-dp: held-MAC solicitation sendto({iface_name}, {target}, \
+                     {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}) failed: {err}",
+                    held_mac[0], held_mac[1], held_mac[2], held_mac[3], held_mac[4], held_mac[5],
+                );
+                return;
+            }
+            Err(observed) => previous = observed,
+        }
+    }
+}
+
+/// #19231: transmit a wire-level unicast ARP Request (IPv4) or L2-unicast
+/// ICMPv6 Neighbor Solicitation (IPv6) addressed directly to `held_mac` on
+/// `ifindex`, reusing an already-open TX-only `AF_PACKET` fd when provided.
+pub(super) fn send_held_mac_solicitation_on_fd(
+    shared_tx_fd: Option<c_int>,
+    ifindex: i32,
+    target: IpAddr,
+    held_mac: [u8; 6],
+) -> bool {
+    if ifindex <= 0
+        || !crate::afxdp::frame::neighbor_mac_is_learnable(held_mac)
+        || !crate::afxdp::frame::neighbor_ip_is_learnable(target)
+    {
+        return false;
+    }
+    let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
+    let name_ptr = unsafe { libc::if_indextoname(ifindex as u32, name_buf.as_mut_ptr()) };
+    if name_ptr.is_null() {
+        return false;
+    }
+    let Ok(iface_name) = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }.to_str() else {
+        return false;
+    };
+    let Some(src_mac) = interface_hwaddr(iface_name) else {
+        return false;
+    };
+    let v4_buf: [u8; 42];
+    let v6_buf: [u8; 86];
+    let (frame, ethertype): (&[u8], u16) = match target {
+        IpAddr::V4(target_v4) => {
+            let Some(src_v4) = select_interface_source_v4(iface_name, target_v4) else {
+                return false;
+            };
+            v4_buf = build_unicast_arp_request_packet(src_mac, src_v4, held_mac, target_v4);
+            (&v4_buf, libc::ETH_P_ARP as u16)
+        }
+        IpAddr::V6(target_v6) => {
+            let Some(src_v6) = select_interface_source_v6(iface_name, ifindex, target_v6) else {
+                return false;
+            };
+            v6_buf = build_unicast_ndp_ns_packet(src_mac, src_v6, held_mac, target_v6);
+            (&v6_buf, libc::ETH_P_IPV6 as u16)
+        }
+    };
+    let (fd, owns_fd) = match shared_tx_fd {
+        Some(fd) if fd >= 0 => (fd, false),
+        _ => {
+            // protocol = 0: TX-only AF_PACKET socket; registers no RX prot_hook.
+            let fd =
+                unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+            if fd < 0 {
+                return false;
+            }
+            (fd, true)
+        }
+    };
+    let mut sll: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
+    sll.sll_family = libc::AF_PACKET as u16;
+    sll.sll_protocol = ethertype.to_be();
+    sll.sll_ifindex = ifindex;
+    sll.sll_halen = 6;
+    sll.sll_addr[..6].copy_from_slice(&held_mac);
+    let sent = unsafe {
+        libc::sendto(
+            fd,
+            frame.as_ptr() as *const libc::c_void,
+            frame.len(),
+            libc::MSG_DONTWAIT,
+            &sll as *const libc::sockaddr_ll as *const libc::sockaddr,
+            core::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        log_held_mac_solicit_error_rate_limited(
+            iface_name,
+            target,
+            held_mac,
+            io::Error::last_os_error(),
+        );
+    }
+    if owns_fd {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+    sent >= 0 && (sent as usize) == frame.len()
+}
+
+/// #19231: standalone TX-only `AF_PACKET` held-MAC solicitation wrapper.
+pub(super) fn send_held_mac_solicitation(ifindex: i32, target: IpAddr, held_mac: [u8; 6]) -> bool {
+    send_held_mac_solicitation_on_fd(None, ifindex, target, held_mac)
+}
+
+/// #19231: issue a single-key non-dump `RTM_GETNEIGH` on `fd` so after a dead
+/// held MAC `G` is dropped, the kernel's already-`REACHABLE` successor `G2`
+/// immediately lands in `dynamic_neighbors` and converges Go-managed rows
+/// (`#16505` / `fenced_neighbor_mac`).
+pub(super) fn send_single_get_neigh(fd: c_int, ifindex: i32, target: IpAddr, seq: u32) -> bool {
+    let (family, ip_len) = match target {
+        IpAddr::V4(_) => (libc::AF_INET as u8, 4usize),
+        IpAddr::V6(_) => (libc::AF_INET6 as u8, 16usize),
+    };
+    let ip_attr_len = 4 + ip_len;
+    let ip_attr_padded = (ip_attr_len + 3) & !3;
+    let total_len = 16 + 12 + ip_attr_padded;
+    let mut buf = [0u8; 48];
+    buf[0..4].copy_from_slice(&(total_len as u32).to_ne_bytes());
+    buf[4..6].copy_from_slice(&libc::RTM_GETNEIGH.to_ne_bytes());
+    buf[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+    buf[16] = family;
+    buf[20..24].copy_from_slice(&ifindex.to_ne_bytes());
+    let off = 28;
+    buf[off..off + 2].copy_from_slice(&(ip_attr_len as u16).to_ne_bytes());
+    buf[off + 2..off + 4].copy_from_slice(&libc::NDA_DST.to_ne_bytes());
+    match target {
+        IpAddr::V4(v4) => buf[off + 4..off + 8].copy_from_slice(&v4.octets()),
+        IpAddr::V6(v6) => buf[off + 4..off + 20].copy_from_slice(&v6.octets()),
+    }
+    let mut sa: libc::sockaddr_nl = unsafe { core::mem::zeroed() };
+    sa.nl_family = libc::AF_NETLINK as u16;
+    let rc = unsafe {
+        libc::sendto(
+            fd,
+            buf.as_ptr() as *const libc::c_void,
+            total_len,
+            libc::MSG_DONTWAIT,
+            &sa as *const libc::sockaddr_nl as *const libc::sockaddr,
+            core::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    rc >= 0
+}
+
+fn trigger_post_drop_resolution(
+    netlink_fd: Option<c_int>,
+    dynamic_neighbors: &ShardedNeighborMap,
+    key: (i32, IpAddr),
+    now_ns: u64,
+    seq: u32,
+) {
+    // Prefer a single-key RTM_GETNEIGH on the monitor socket so an already-
+    // resolved kernel successor lands without minting a 5 s wildcard probe
+    // token; only fall back to kernel probe + token if GETNEIGH could not send.
+    if let Some(fd) = netlink_fd
+        && send_single_get_neigh(fd, key.0, key.1, seq.max(1))
+    {
+        return;
+    }
+    let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
+    let name_ptr = unsafe { libc::if_indextoname(key.0 as u32, name_buf.as_mut_ptr()) };
+    if !name_ptr.is_null()
+        && let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }.to_str()
+        && trigger_kernel_arp_probe(name, key.0, key.1)
+    {
+        dynamic_neighbors.record_neighbor_probe(key, now_ns);
+    }
+}
+
+/// #16505 / #19231: production side effects for a refused probe (or diverged
+/// `NUD_FAILED`/`RTM_DELNEIGH`). Delegates to [`handle_refused_probe_with_solicit`]
+/// with the real `AF_PACKET` unicast held-MAC solicitor.
 pub(super) fn handle_refused_probe(
     dynamic_neighbors: &ShardedNeighborMap,
     key: (i32, IpAddr),
     held_mac: [u8; 6],
     now_ns: u64,
 ) {
-    match refused_probe_action(key, held_mac, now_ns) {
+    let _ = handle_refused_probe_with_solicit(
+        dynamic_neighbors,
+        key,
+        held_mac,
+        now_ns,
+        false,
+        &send_held_mac_solicitation,
+    );
+}
+
+/// #19231: injectable-solicitor implementation of held-MAC verification.
+/// - On `VerifyStarted` / `VerifyRestarted`: records a MAC-bound probe token
+///   for `held_mac` and transmits a unicast solicitation addressed directly to
+///   `held_mac` (honoring the 1.5 s cooldown from `last_attempt_ns` so failed
+///   TX cannot spin). Records `last_attempt_ns` on every attempt and increments
+///   `solicits_sent` ONLY when TX succeeded (fail-closed).
+/// - On `DropHeld`: if `observer_overflowed` is true, fails closed (defers
+///   eviction because a flood may have blinded the RX observer). Otherwise
+///   atomically removes `key` only if it still maps to `held_mac` AND was not
+///   seen alive (`last_seen_ns`) after `verify_started_ns`, and clears the
+///   verification entry ONLY after that shard-locked decision completes
+///   (preserving `NeighborRecord::kernel_diverged` if concurrent RX liveness
+///   prevented the drop). Returns `true` iff `key` was dropped.
+/// - NEVER re-asserts `held_mac` into the kernel (#16505).
+pub(super) fn handle_refused_probe_with_solicit(
+    dynamic_neighbors: &ShardedNeighborMap,
+    key: (i32, IpAddr),
+    held_mac: [u8; 6],
+    now_ns: u64,
+    observer_overflowed: bool,
+    solicit: &HeldMacSolicit<'_>,
+) -> bool {
+    let last_seen_ns = dynamic_neighbors
+        .last_seen_ns_for_mac(&key, held_mac)
+        .unwrap_or(0);
+    let (action, verify_started_ns, last_attempt_ns) =
+        dynamic_neighbors.refused_probe_action_inner(key, held_mac, now_ns, last_seen_ns);
+    match action {
         RefusedProbeAction::DropHeld => {
-            dynamic_neighbors.remove_if_mac_matches(&key, held_mac);
+            if observer_overflowed {
+                return false;
+            }
+            let dropped = dynamic_neighbors.remove_if_mac_matches_unseen_since(
+                &key,
+                held_mac,
+                verify_started_ns,
+            );
+            // Remove the active verification AFTER the atomic drop check:
+            // if dropped, the key is gone; if concurrent RX liveness won,
+            // the active verification disarms while `NeighborRecord::kernel_diverged`
+            // remains true to guard subsequent `NUD_FAILED`/`DELNEIGH`.
+            dynamic_neighbors.remove_refused_probe_verification_if_same(
+                &key,
+                held_mac,
+                verify_started_ns,
+            );
+            dropped
         }
         RefusedProbeAction::VerifyStarted | RefusedProbeAction::VerifyRestarted => {
             dynamic_neighbors.record_neighbor_probe_for_mac(key, Some(held_mac), now_ns);
-            // Best-effort unicast verification solicitation. The
-            // monitor thread has no interface name; resolve it from
-            // the ifindex. Failure leaves the MAC-bound token as the
-            // verification record — the kernel's own retransmit tail
-            // still probes within the window.
-            let mut name_buf = [0i8; libc::IFNAMSIZ];
-            let name_ptr = unsafe { libc::if_indextoname(key.0 as u32, name_buf.as_mut_ptr()) };
-            if !name_ptr.is_null() {
-                if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }.to_str() {
-                    trigger_kernel_arp_probe(name, key.0, key.1);
+            if last_attempt_ns == 0
+                || now_ns.saturating_sub(last_attempt_ns) >= REFUSED_PROBE_RESOLICIT_INTERVAL_NS
+            {
+                let ok = solicit(key.0, key.1, held_mac);
+                dynamic_neighbors.mark_refused_probe_attempt(&key, held_mac, now_ns, ok);
+            }
+            false
+        }
+        RefusedProbeAction::VerifyPending => false,
+    }
+}
+
+/// #19231: periodic held-MAC verification sweep invoked on a 500 ms monotonic
+/// interval in `neigh_monitor_steady_state`.
+/// - Fast-path early exit (one acquire atomic load) when no active
+///   verifications exist.
+/// - Disarms verification if RX/XSK/`AF_PACKET`/monitor liveness (`last_seen_ns`)
+///   arrived after `verify_started_ns` (preserving `NeighborRecord::kernel_diverged`).
+/// - Prunes stale verifications (`age >= 60 s`) BEFORE checking `>= 5 s`
+///   `DropHeld` so a VM pause / stall fails closed instead of evicting `held_mac`.
+/// - Retransmits unicast `AF_PACKET` solicitations to `held_mac` on a 1.5 s
+///   cadence (honored even on failed TX via `last_attempt_ns`, up to 3
+///   transmitted probes and bounded to `REFUSED_PROBE_SWEEP_MAX_SOLICITS_PER_TICK`
+///   per tick).
+/// - Drops a genuinely silent/dead `held_mac` at the 5 s window boundary ONLY
+///   when `solicits_sent > 0`, `!observer_overflowed`, and
+///   `last_seen_ns <= verify_started_ns`, bumping `neighbor_generation`
+///   (`Release`, bump-first invariant) before the atomic removal and invoking
+///   `on_drop` to converge fresh resolution.
+pub(super) fn sweep_refused_probe_verifications(
+    dynamic_neighbors: &ShardedNeighborMap,
+    neighbor_generation: &AtomicU64,
+    now_ns: u64,
+    observer_overflowed: bool,
+    solicit: &HeldMacSolicit<'_>,
+    on_drop: &HeldMacOnDrop<'_>,
+) {
+    if !dynamic_neighbors.has_refused_probe_verifications() {
+        return;
+    }
+    let snapshot = dynamic_neighbors.snapshot_refused_probe_verifications();
+    let mut solicits_this_tick = 0usize;
+    for (key, v) in snapshot {
+        let Some((entry, last_seen_ns)) = dynamic_neighbors.get_with_last_seen(&key) else {
+            dynamic_neighbors.remove_refused_probe_verification_if_same(
+                &key,
+                v.held_mac,
+                v.verify_started_ns,
+            );
+            continue;
+        };
+        if entry.mac != v.held_mac {
+            dynamic_neighbors.remove_refused_probe_verification_if_same(
+                &key,
+                v.held_mac,
+                v.verify_started_ns,
+            );
+            continue;
+        }
+        if last_seen_ns > v.verify_started_ns {
+            dynamic_neighbors.remove_refused_probe_verification_if_same(
+                &key,
+                v.held_mac,
+                v.verify_started_ns,
+            );
+            continue;
+        }
+        let age_ns = now_ns.saturating_sub(v.verify_started_ns);
+        // Fail closed on stale verifications (>= 60 s, e.g. VM pause / clock
+        // jump): MUST precede the >= 5 s DropHeld arm.
+        if age_ns >= super::sharded_neighbor::REFUSED_PROBE_VERIFY_MAX_AGE_NS {
+            dynamic_neighbors.remove_refused_probe_verification_if_same(
+                &key,
+                v.held_mac,
+                v.verify_started_ns,
+            );
+            continue;
+        }
+        if age_ns >= REFUSED_PROBE_VERIFY_WINDOW_NS {
+            if v.solicits_sent > 0 && !observer_overflowed {
+                // #1769 bump-first invariant: advance neighbor_generation
+                // BEFORE mutating dynamic_neighbors so a concurrent resolver
+                // GET cannot resurrect the dropped MAC.
+                neighbor_generation.fetch_add(1, Ordering::Release);
+                let dropped = dynamic_neighbors.remove_if_mac_matches_unseen_since(
+                    &key,
+                    v.held_mac,
+                    v.verify_started_ns,
+                );
+                dynamic_neighbors.remove_refused_probe_verification_if_same(
+                    &key,
+                    v.held_mac,
+                    v.verify_started_ns,
+                );
+                if dropped {
+                    on_drop(key, now_ns);
                 }
             }
+            continue;
         }
-        RefusedProbeAction::VerifyPending => {}
+        if solicits_this_tick < REFUSED_PROBE_SWEEP_MAX_SOLICITS_PER_TICK
+            && v.solicits_sent < REFUSED_PROBE_MAX_SOLICITS
+            && (v.last_attempt_ns == 0
+                || now_ns.saturating_sub(v.last_attempt_ns) >= REFUSED_PROBE_RESOLICIT_INTERVAL_NS)
+        {
+            solicits_this_tick += 1;
+            dynamic_neighbors.record_neighbor_probe_for_mac(key, Some(v.held_mac), now_ns);
+            let ok = solicit(key.0, key.1, v.held_mac);
+            dynamic_neighbors.mark_refused_probe_attempt(&key, v.held_mac, now_ns, ok);
+        }
     }
 }
 
@@ -924,6 +2080,24 @@ pub(super) fn parse_neighbor_msg_with_verify(
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     verify: &RefusedProbeVerify<'_>,
 ) -> NeighborMsgEffect {
+    parse_neighbor_msg_with_verify_at(
+        nlmsg_type,
+        body,
+        monitored_ifindexes,
+        dynamic_neighbors,
+        verify,
+        monotonic_nanos(),
+    )
+}
+
+pub(super) fn parse_neighbor_msg_with_verify_at(
+    nlmsg_type: u16,
+    body: &[u8],
+    monitored_ifindexes: &FastSet<i32>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    verify: &RefusedProbeVerify<'_>,
+    now_ns: u64,
+) -> NeighborMsgEffect {
     fn removal(removed: bool) -> NeighborMsgEffect {
         if removed {
             NeighborMsgEffect::Removed
@@ -942,14 +2116,41 @@ pub(super) fn parse_neighbor_msg_with_verify(
     let state = msg.state;
     let ip = msg.ip;
     let mac = msg.lladdr;
+    let key = (ifindex, ip);
     match nlmsg_type {
         libc::RTM_NEWNEIGH => {
             // INCOMPLETE, FAILED, and NOARP are unusable resolved neighbors.
-            // Remove a prior row too: keeping its old MAC would preserve a
-            // stale forwarding path after the kernel changes the NUD state.
+            // #19231: before removing the held dynamic binding `G`, check
+            // whether the kernel failure belongs to a refused differing MAC
+            // (`msg.lladdr == Some(A) != G`, or Linux's lladdr-less
+            // `NUD_FAILED`/`NUD_INCOMPLETE` emitted after the kernel diverged
+            // to refused `A`). If so, verify `G` directly instead of silently
+            // deleting `G` and letting `A` first-learn on its next reply.
             match classify_nud_bits(state) {
                 NudClass::Unusable => {
-                    clear_refused_probe_verification(&(ifindex, ip));
+                    // #10690: NUD_NOARP is an authoritative kernel address/link
+                    // property (broadcast/multicast/ptp), never an ARP/NDP
+                    // probe failure of a refused MAC — always remove.
+                    if (state & libc::NUD_NOARP) == 0 {
+                        let held = dynamic_neighbors.get(&key).map(|e| e.mac);
+                        let differs_from_held = match (held, mac) {
+                            (Some(held_mac), Some(msg_mac)) => msg_mac != held_mac,
+                            (Some(held_mac), None) => {
+                                dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac)
+                            }
+                            (None, _) => false,
+                        };
+                        if differs_from_held && let Some(held_mac) = held {
+                            dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
+                            dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
+                            verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
+                            if dynamic_neighbors.get(&key).is_none() {
+                                return NeighborMsgEffect::Removed;
+                            }
+                            return NeighborMsgEffect::None;
+                        }
+                    }
+                    clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
                     return removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip));
                 }
                 NudClass::Unknown => {
@@ -968,14 +2169,12 @@ pub(super) fn parse_neighbor_msg_with_verify(
             // clear its RX lease. REACHABLE / DELAY / PROBE / PERMANENT
             // prove the kernel validated or owns the binding.
             let kernel_confirmed = (state & !libc::NUD_STALE) != 0;
-            let key = (ifindex, ip);
             let changed = if family == libc::AF_INET as u8 {
                 // ARP itself reaches the kernel via the XDP shim's
                 // pass_non_ip_l2_direct arm; this RTM_NEWNEIGH monitor is the
                 // production path into dynamic_neighbors. Apply the same
                 // solicited-preference CAS as the XSK ARP arm, rather than
                 // blindly trusting a kernel-accepted gratuitous reply.
-                let now_ns = monotonic_nanos();
                 // #13661: leave probe evidence available through no-op
                 // refreshes and first learns. Peek before the insert, then
                 // consume only when this update actually replaces a different
@@ -993,28 +2192,23 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 if matches!(result, Some(true)) {
                     dynamic_neighbors.take_arp_reply_solicited(&key, now_ns);
                 }
-                // #15097/#16505: a kernel NUD_PROBE notification is
+                // #15097/#16505/#19231: a kernel NUD_PROBE notification is
                 // evidence of a probe ONLY for the MAC it carries, and
                 // only when that MAC is the one the dataplane holds.
                 // If the kernel is probing a MAC the dataplane refused
                 // (kernel entry at attacker MAC `A`, dataplane at
-                // genuine `G`), mint NO token for `A`. Do NOT erase a
-                // key-only local-probe token (#16505) and do NOT
-                // REPLACE the kernel entry with `G` on this first
-                // refused probe — on a genuine move the kernel entry
-                // already holds the correct new MAC `G2`, and the
-                // REPLACE overwrote it with dead `G`. Instead verify
-                // `G`: if it answers, it is kept; if it stays silent
-                // through the verification window, the held binding is
-                // dropped and fresh resolution adopts `G2`.
+                // genuine `G`), mint NO token for `A`, preserve any
+                // key-only local-probe token, and verify `G` directly via
+                // unicast `AF_PACKET` ARP/NS solicitation.
                 if (state & libc::NUD_PROBE) != 0 {
                     let held = dynamic_neighbors.get(&key).map(|e| e.mac);
                     match held {
                         Some(held_mac) if held_mac == mac => {
-                            clear_refused_probe_verification(&key);
+                            clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
                             dynamic_neighbors.record_neighbor_probe_for_mac(key, Some(mac), now_ns);
                         }
                         Some(held_mac) => {
+                            dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
                             dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
                             verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
                             // Re-read: verification may have dropped
@@ -1030,14 +2224,24 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 }
                 match result {
                     Some(changed) => {
-                        dynamic_neighbors.mark_kernel_backed_if_confirmed(
+                        dynamic_neighbors.mark_kernel_backed_if_confirmed_at(
                             &key,
                             mac,
                             kernel_confirmed,
+                            now_ns,
                         );
+                        // #19231: any usable kernel event matching the held MAC
+                        // (including same-MAC REACHABLE/STALE/DELAY/PROBE/PERMANENT,
+                        // where `changed == false`) confirms the kernel table is
+                        // aligned with the held MAC and clears any pending
+                        // verification / kernel-divergence state.
+                        clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
                         changed
                     }
                     None => {
+                        if let Some(held_mac) = dynamic_neighbors.get(&key).map(|e| e.mac) {
+                            dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
+                        }
                         report_arp_overwrite_refusal(
                             dynamic_neighbors.as_ref(),
                             key,
@@ -1049,23 +2253,8 @@ pub(super) fn parse_neighbor_msg_with_verify(
                     }
                 }
             } else {
-                // #13660 (D9-01): the IPv6 RTM_NEWNEIGH arm previously called
-                // update_dynamic_neighbor (unconditional insert_if_changed),
-                // bypassing the #10704 (ARP) / #11069 (direct XSK NA)
-                // solicitation gates — any usable-state kernel event, e.g. a
-                // spoofed NA the kernel NDP stack accepted, rewrote the
-                // dataplane's live IPv6 binding. Apply the identical
-                // solicited-preference CAS: a probe-solicited or
-                // NUD_PERMANENT update may replace a live differing MAC; an
-                // unsolicited one may only create a first binding or refresh
-                // the same MAC. NUD_PROBE records evidence for the NEXT
-                // update, exactly as on the v4 arm; refusals are counted via
-                // the NA report (single counting point, mirroring #11069).
-                let now_ns = monotonic_nanos();
-                // #15097: MAC-aware peek + MAC-bound NUD_PROBE token, as
-                // on the v4 arm — a kernel probe of a refused NA's MAC
-                // mints no authorization for that MAC and re-asserts the
-                // held MAC into the kernel instead.
+                // #13660 (D9-01): apply the identical solicited-preference CAS
+                // to the IPv6 RTM_NEWNEIGH arm.
                 let solicited =
                     dynamic_neighbors.peek_arp_reply_solicited_for_mac(&key, Some(mac), now_ns)
                         || (state & libc::NUD_PERMANENT) != 0;
@@ -1081,10 +2270,11 @@ pub(super) fn parse_neighbor_msg_with_verify(
                     let held = dynamic_neighbors.get(&key).map(|e| e.mac);
                     match held {
                         Some(held_mac) if held_mac == mac => {
-                            clear_refused_probe_verification(&key);
+                            clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
                             dynamic_neighbors.record_neighbor_probe_for_mac(key, Some(mac), now_ns);
                         }
                         Some(held_mac) => {
+                            dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
                             dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
                             verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
                             if dynamic_neighbors.get(&key).is_none() {
@@ -1098,14 +2288,22 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 }
                 match result {
                     Some(changed) => {
-                        dynamic_neighbors.mark_kernel_backed_if_confirmed(
+                        dynamic_neighbors.mark_kernel_backed_if_confirmed_at(
                             &key,
                             mac,
                             kernel_confirmed,
+                            now_ns,
                         );
+                        // #19231: same-MAC kernel confirmation (changed == false)
+                        // and accepted MAC change (changed == true) both clear
+                        // pending verification / kernel-divergence state.
+                        clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
                         changed
                     }
                     None => {
+                        if let Some(held_mac) = dynamic_neighbors.get(&key).map(|e| e.mac) {
+                            dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
+                        }
                         report_na_unsolicited_override_refusal(
                             dynamic_neighbors.as_ref(),
                             key,
@@ -1117,16 +2315,33 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 }
             };
             if changed {
-                // A genuine differing-MAC update landed: any pending
-                // held-MAC verification for the old binding is moot.
-                clear_refused_probe_verification(&key);
                 NeighborMsgEffect::Upserted
             } else {
                 NeighborMsgEffect::None
             }
         }
         libc::RTM_DELNEIGH => {
-            clear_refused_probe_verification(&(ifindex, ip));
+            // #19231: if the kernel deleted a refused differing MAC (or GC'd
+            // a diverged failed entry with no lladdr), verify the held MAC
+            // instead of silently evicting it.
+            let held = dynamic_neighbors.get(&key).map(|e| e.mac);
+            let differs_from_held = match (held, mac) {
+                (Some(held_mac), Some(msg_mac)) => msg_mac != held_mac,
+                (Some(held_mac), None) => {
+                    dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac)
+                }
+                (None, _) => false,
+            };
+            if differs_from_held && let Some(held_mac) = held {
+                dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
+                dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
+                verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
+                if dynamic_neighbors.get(&key).is_none() {
+                    return NeighborMsgEffect::Removed;
+                }
+                return NeighborMsgEffect::None;
+            }
+            clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
             removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip))
         }
         _ => NeighborMsgEffect::None,
@@ -1605,6 +2820,18 @@ fn neigh_monitor_steady_state(
     // the parse loop below count `netlink_redump_upserts` precisely.
     let mut redump_pending: [u32; 2] = [0, 0];
     let mut last_rx_age_sweep_ns = monotonic_nanos();
+    let mut last_verify_sweep_ns = last_rx_age_sweep_ns;
+    // #19231: monitor-owned TX-only AF_PACKET fd (reused across solicitations)
+    // and active-verification-only cBPF-filtered AF_PACKET RX observer (opened
+    // ONLY while `has_refused_probe_verifications()` is true and closed
+    // immediately once active verifications drain to 0).
+    let tx_pkt_fd = MonitorPacketFd::none();
+    let reply_rx_fd = MonitorPacketFd::none();
+    // #19231: latch RX observer overflow across one full verification window so
+    // a pulsed spoofed ARP/NA burst that blinds probes #1-#3 cannot reset
+    // `PACKET_STATISTICS.tp_drops` to 0 right before the 5 s DropHeld tick.
+    let mut reply_rx_overflow_until_ns: u64 = 0;
+    let getneigh_seq = std::sync::atomic::AtomicU32::new(500_000);
     while !stop.load(Ordering::Relaxed) {
         let now = monotonic_nanos();
         if now.saturating_sub(last_rx_age_sweep_ns)
@@ -1619,6 +2846,50 @@ fn neigh_monitor_steady_state(
                 &manager_keys,
             );
             last_rx_age_sweep_ns = now;
+        }
+        if dynamic_neighbors.has_refused_probe_verifications() {
+            reply_rx_fd.ensure_reply_rx_open();
+            let mut overflowed_now = false;
+            if let Some(rfd) = reply_rx_fd.get() {
+                let monitored = monitored_ifindexes.load();
+                overflowed_now =
+                    drain_held_mac_reply_socket(rfd, dynamic_neighbors.as_ref(), &monitored, now);
+                if overflowed_now {
+                    reply_rx_overflow_until_ns = now.saturating_add(REFUSED_PROBE_VERIFY_WINDOW_NS);
+                }
+            }
+            let sweep_overflowed = overflowed_now || now < reply_rx_overflow_until_ns;
+            if dynamic_neighbors.has_refused_probe_verifications()
+                && now.saturating_sub(last_verify_sweep_ns) >= REFUSED_PROBE_SWEEP_INTERVAL_NS
+            {
+                last_verify_sweep_ns = now;
+                let tx_fd = tx_pkt_fd.ensure_tx_open();
+                let solicit = |ifindex: i32, target: IpAddr, held_mac: [u8; 6]| {
+                    send_held_mac_solicitation_on_fd(tx_fd, ifindex, target, held_mac)
+                };
+                let on_drop = |key: (i32, IpAddr), drop_now_ns: u64| {
+                    let seq = getneigh_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                    trigger_post_drop_resolution(
+                        Some(fd),
+                        dynamic_neighbors.as_ref(),
+                        key,
+                        drop_now_ns,
+                        seq,
+                    );
+                };
+                sweep_refused_probe_verifications(
+                    dynamic_neighbors.as_ref(),
+                    neighbor_generation,
+                    now,
+                    sweep_overflowed,
+                    &solicit,
+                    &on_drop,
+                );
+            }
+        }
+        if !dynamic_neighbors.has_refused_probe_verifications() {
+            reply_rx_fd.close();
+            reply_rx_overflow_until_ns = 0;
         }
         let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
@@ -1715,6 +2986,40 @@ fn neigh_monitor_steady_state(
         // sentinel; here we always advance.
         neighbor_generation.fetch_add(1, Ordering::Release);
         let monitored = monitored_ifindexes.load();
+        // #19231: drain the active-verification RX observer ONCE per netlink
+        // batch (bounding drain work to 256 frames per batch instead of 256*N)
+        // before evaluating any DropHeld inside the batch.
+        let batch_now = monotonic_nanos();
+        let batch_overflowed_now = if let Some(rfd) = reply_rx_fd.get() {
+            drain_held_mac_reply_socket(rfd, dynamic_neighbors.as_ref(), &monitored, batch_now)
+        } else {
+            false
+        };
+        if batch_overflowed_now {
+            reply_rx_overflow_until_ns = batch_now.saturating_add(REFUSED_PROBE_VERIFY_WINDOW_NS);
+        }
+        let batch_overflowed = batch_overflowed_now || batch_now < reply_rx_overflow_until_ns;
+        let verify =
+            |map: &ShardedNeighborMap, key: (i32, IpAddr), held_mac: [u8; 6], now_ns: u64| {
+                // Ensure the active-verification RX observer is bound BEFORE
+                // probe #1 hits the wire (preventing a sub-millisecond reply race).
+                reply_rx_fd.ensure_reply_rx_open();
+                let tx_fd = tx_pkt_fd.ensure_tx_open();
+                let solicit = |ifindex: i32, target: IpAddr, mac: [u8; 6]| {
+                    send_held_mac_solicitation_on_fd(tx_fd, ifindex, target, mac)
+                };
+                if handle_refused_probe_with_solicit(
+                    map,
+                    key,
+                    held_mac,
+                    now_ns,
+                    batch_overflowed,
+                    &solicit,
+                ) {
+                    let seq = getneigh_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                    trigger_post_drop_resolution(Some(fd), map, key, now_ns, seq);
+                }
+            };
         let mut offset = 0usize;
         while offset + 16 <= n as usize {
             let nlmsg_len = u32::from_ne_bytes([
@@ -1738,11 +3043,12 @@ fn neigh_monitor_steady_state(
             let from_redump = nlmsg_seq != 0
                 && (nlmsg_seq == redump_pending[0] || nlmsg_seq == redump_pending[1]);
             if nlmsg_type == 28 || nlmsg_type == 29 {
-                let effect = parse_neighbor_msg(
+                let effect = parse_neighbor_msg_with_verify(
                     nlmsg_type,
                     &buf[offset + 16..offset + nlmsg_len],
                     &monitored,
                     &dynamic_neighbors,
+                    &verify,
                 );
                 // Count only genuine re-adds from a re-dump reply: an
                 // RTM_NEWNEIGH whose insert CHANGED the map. Removals
@@ -1764,6 +3070,10 @@ fn neigh_monitor_steady_state(
                 }
             }
             offset += (nlmsg_len + 3) & !3; // align to 4
+        }
+        if !dynamic_neighbors.has_refused_probe_verifications() {
+            reply_rx_fd.close();
+            reply_rx_overflow_until_ns = 0;
         }
     }
 }
@@ -3075,7 +4385,7 @@ mod noarp_listener_10690_tests {
         let neighbors = Arc::new(ShardedNeighborMap::new());
         assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: genuine_mac }));
         let epoch = neighbors.mac_change_epoch_for(&key);
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
 
         let verifies: std::sync::Mutex<Vec<((i32, IpAddr), [u8; 6])>> =
             std::sync::Mutex::new(Vec::new());
@@ -3147,17 +4457,17 @@ mod noarp_listener_10690_tests {
             !neighbors.peek_arp_reply_solicited_for_mac(&key, Some(attack_mac), monotonic_nanos()),
             "the refused MAC must stay unauthorized"
         );
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
     }
 
-    /// #16505 acceptance cell (v4): genuine MAC move. Dataplane holds
-    /// old `G`; kernel already holds correct new `G2` (GARP) and
-    /// probes it: STALE(G2) refused, PROBE(G2) starts verification of
-    /// `G` WITHOUT touching the kernel, `G` stays silent, and after
-    /// the verification window the held binding is dropped so the
-    /// following REACHABLE(G2) first-learns. With a key-only local
-    /// probe token present, PROBE(G2) must NOT erase it, and the
-    /// REACHABLE(G2) converges directly through it.
+    /// #16505 / #19231 acceptance cell (v4): genuine MAC move. Dataplane
+    /// holds old `G`; kernel already holds correct new `G2` (GARP) and
+    /// probes it: STALE(G2) refused, PROBE(G2) starts verification of `G`
+    /// WITHOUT touching the kernel and solicits `G` directly, `G` stays
+    /// silent, and after the verification window the held binding is
+    /// dropped so the following REACHABLE(G2) first-learns. With a
+    /// key-only local probe token present, PROBE(G2) must NOT erase it,
+    /// and the REACHABLE(G2) converges directly through it.
     #[test]
     fn genuine_move_converges_without_kernel_reassert_16505() {
         const NUD_REACHABLE: u16 = 0x02;
@@ -3169,12 +4479,17 @@ mod noarp_listener_10690_tests {
         let old_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
         let new_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
 
-        // Production-shaped verify: drive the real handler against
-        // the real map (ifindex 7 has no name in the test host, so
-        // the solicitation send is a no-op; the MAC-bound token and
-        // verification state are exercised).
-        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], _now: u64| {
-            handle_refused_probe(map, k, m, monotonic_nanos());
+        // Production-shaped verify with deterministic wire solicitation
+        // recorder (avoids real AF_PACKET on non-existent ifindex 7 while
+        // proving `old_mac` is actually solicited on the wire).
+        let solicited: std::sync::Mutex<Vec<(i32, IpAddr, [u8; 6])>> =
+            std::sync::Mutex::new(Vec::new());
+        let solicit = |ifx: i32, target: IpAddr, mac: [u8; 6]| -> bool {
+            solicited.lock().unwrap().push((ifx, target, mac));
+            true
+        };
+        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+            handle_refused_probe_with_solicit(map, k, m, now, false, &solicit);
         };
 
         // Phase 1: no key-only token. STALE(G2) refused, PROBE(G2)
@@ -3182,25 +4497,27 @@ mod noarp_listener_10690_tests {
         // REACHABLE(G2) still refused while G is held.
         let neighbors = Arc::new(ShardedNeighborMap::new());
         assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: old_mac }));
-        clear_refused_probe_verification(&key);
+        let t0 = 10_000_000_000u64;
         assert_eq!(
-            parse_neighbor_msg_with_verify(
+            parse_neighbor_msg_with_verify_at(
                 28,
                 &newneigh_body(7, ip, new_mac, NUD_STALE),
                 &monitored,
                 &neighbors,
                 &verify,
+                t0,
             ),
             NeighborMsgEffect::None,
             "STALE(G2) differing-MAC update must be refused while G is held"
         );
         assert_eq!(
-            parse_neighbor_msg_with_verify(
+            parse_neighbor_msg_with_verify_at(
                 28,
                 &newneigh_body(7, ip, new_mac, NUD_PROBE),
                 &monitored,
                 &neighbors,
                 &verify,
+                t0 + 1_000_000,
             ),
             NeighborMsgEffect::None,
         );
@@ -3209,112 +4526,128 @@ mod noarp_listener_10690_tests {
             Some(old_mac),
             "G held during verification"
         );
-        assert!(refused_probe_verification_pending(&key, old_mac));
+        assert!(refused_probe_verification_pending(
+            &neighbors, &key, old_mac
+        ));
         assert_eq!(
-            parse_neighbor_msg_with_verify(
+            *solicited.lock().unwrap(),
+            vec![(7, IpAddr::V4(ip), old_mac)],
+            "held-MAC verification must solicit G directly"
+        );
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
                 28,
                 &newneigh_body(7, ip, new_mac, NUD_REACHABLE),
                 &monitored,
                 &neighbors,
                 &verify,
+                t0 + 2_000_000,
             ),
             NeighborMsgEffect::None,
             "REACHABLE(G2) must stay refused until G is verified dead or a local probe solicits it"
         );
-        // G never answers: after the window, the next refused probe
-        // drops G, and fresh REACHABLE(G2) first-learns.
+        // G was solicited and never answers: after the window, the next
+        // refused probe drops G, and fresh REACHABLE(G2) first-learns.
         assert_eq!(
-            refused_probe_action(
-                key,
-                old_mac,
-                monotonic_nanos() + REFUSED_PROBE_VERIFY_WINDOW_NS + 1
-            ),
-            RefusedProbeAction::DropHeld,
-        );
-        // The handler's DropHeld arm removes exactly the held MAC:
-        assert!(neighbors.remove_if_mac_matches(&key, old_mac));
-        assert_eq!(
-            parse_neighbor_msg_with_verify(
-                28,
-                &newneigh_body(7, ip, new_mac, NUD_REACHABLE),
-                &monitored,
-                &neighbors,
-                &verify,
-            ),
-            NeighborMsgEffect::Upserted,
-            "after G is dropped, REACHABLE(G2) must first-learn (genuine move converges)"
-        );
-        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(new_mac));
-        clear_refused_probe_verification(&key);
-
-        // Phase 2: key-only local-probe token survives PROBE(G2) and
-        // REACHABLE(G2) converges directly (positive control twin).
-        let neighbors = Arc::new(ShardedNeighborMap::new());
-        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: old_mac }));
-        clear_refused_probe_verification(&key);
-        neighbors.record_neighbor_probe(key, monotonic_nanos());
-        assert_eq!(
-            parse_neighbor_msg_with_verify(
+            parse_neighbor_msg_with_verify_at(
                 28,
                 &newneigh_body(7, ip, new_mac, NUD_PROBE),
                 &monitored,
                 &neighbors,
                 &verify,
+                t0 + 1_000_000 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1,
+            ),
+            NeighborMsgEffect::Removed,
+            "after G stays silent past the window following solicitation, G must drop"
+        );
+        assert!(neighbors.get(&key).is_none());
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_body(7, ip, new_mac, NUD_REACHABLE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0 + 1_000_000 + REFUSED_PROBE_VERIFY_WINDOW_NS + 2,
+            ),
+            NeighborMsgEffect::Upserted,
+            "after G is dropped, REACHABLE(G2) must first-learn (genuine move converges)"
+        );
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(new_mac));
+        clear_refused_probe_verification(&neighbors, &key);
+
+        // Phase 2: key-only local-probe token survives PROBE(G2) and
+        // REACHABLE(G2) converges directly (positive control twin).
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: old_mac }));
+        neighbors.record_neighbor_probe(key, t0);
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_body(7, ip, new_mac, NUD_PROBE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0 + 1,
             ),
             NeighborMsgEffect::Upserted,
             "key-only token must authorize G2 on the PROBE(G2) event itself"
         );
         assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(new_mac));
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
     }
 
-    /// #16505: verification decision — window, per-MAC restart, and
-    /// the fail-closed full-map arm.
+    /// #16505 / #19231: verification decision — window, solicitation gate,
+    /// per-MAC restart, and per-key isolation.
     #[test]
     fn refused_probe_verification_window_16505() {
+        let neighbors = ShardedNeighborMap::new();
         let key = (16505, IpAddr::V4(Ipv4Addr::new(10, 165, 5, 1)));
         let other = (16505, IpAddr::V4(Ipv4Addr::new(10, 165, 5, 2)));
         let g = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
         let g2 = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
         let t0 = 1_000_000_000_000u64;
-        clear_refused_probe_verification(&key);
-        clear_refused_probe_verification(&other);
         assert_eq!(
-            refused_probe_action(key, g, t0),
+            refused_probe_action(&neighbors, key, g, t0),
             RefusedProbeAction::VerifyStarted
         );
+        // Mark the wire solicitation transmitted so DropHeld is permitted
+        // once the silence window elapses (#19231).
+        neighbors.mark_refused_probe_solicited(&key, g, t0);
         assert_eq!(
-            refused_probe_action(key, g, t0 + 1),
+            refused_probe_action(&neighbors, key, g, t0 + 1),
             RefusedProbeAction::VerifyPending
         );
         assert_eq!(
-            refused_probe_action(key, g, t0 + REFUSED_PROBE_VERIFY_WINDOW_NS - 1),
+            refused_probe_action(&neighbors, key, g, t0 + REFUSED_PROBE_VERIFY_WINDOW_NS - 1),
             RefusedProbeAction::VerifyPending,
         );
         assert_eq!(
-            refused_probe_action(key, g, t0 + REFUSED_PROBE_VERIFY_WINDOW_NS),
+            refused_probe_action(&neighbors, key, g, t0 + REFUSED_PROBE_VERIFY_WINDOW_NS),
             RefusedProbeAction::DropHeld,
-            "unanswered held MAC must be droppable at the window boundary"
+            "unanswered solicited held MAC must be droppable at the window boundary"
         );
+        // Caller clears the verification entry only after atomic drop succeeds (#19231).
+        clear_refused_probe_verification(&neighbors, &key);
         // After a drop, a fresh refused probe starts a new verification.
         assert_eq!(
-            refused_probe_action(key, g, t0),
+            refused_probe_action(&neighbors, key, g, t0),
             RefusedProbeAction::VerifyStarted
         );
         // A different held MAC restarts verification for that MAC.
         assert_eq!(
-            refused_probe_action(key, g2, t0 + 1),
+            refused_probe_action(&neighbors, key, g2, t0 + 1),
             RefusedProbeAction::VerifyRestarted
         );
-        assert!(refused_probe_verification_pending(&key, g2));
+        assert!(refused_probe_verification_pending(&neighbors, &key, g2));
         // Per-key isolation.
         assert_eq!(
-            refused_probe_action(other, g, t0),
+            refused_probe_action(&neighbors, other, g, t0),
             RefusedProbeAction::VerifyStarted
         );
-        clear_refused_probe_verification(&key);
-        clear_refused_probe_verification(&other);
-        assert!(!refused_probe_verification_pending(&key, g2));
+        clear_refused_probe_verification(&neighbors, &key);
+        clear_refused_probe_verification(&neighbors, &other);
+        assert!(!refused_probe_verification_pending(&neighbors, &key, g2));
     }
 
     /// #15097 positive controls (updated #16505): kernel probe of the
@@ -3330,7 +4663,6 @@ mod noarp_listener_10690_tests {
         let genuine_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
         let failover_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
         let noop_verify = |_: &ShardedNeighborMap, _: (i32, IpAddr), _: [u8; 6], _: u64| {};
-        clear_refused_probe_verification(&key);
 
         let neighbors = Arc::new(ShardedNeighborMap::new());
         assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: genuine_mac }));
@@ -3379,7 +4711,7 @@ mod noarp_listener_10690_tests {
                 &noop_verify,
             ),
             NeighborMsgEffect::Removed,
-            "NUD_FAILED must still remove the held binding"
+            "NUD_FAILED for the held MAC must still remove the held binding"
         );
         assert!(neighbors.get(&key).is_none());
         assert_eq!(
@@ -3394,7 +4726,7 @@ mod noarp_listener_10690_tests {
             "fresh resolution after FAILED must first-learn the new MAC"
         );
         assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(failover_mac));
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
     }
 }
 #[cfg(test)]
@@ -3967,17 +5299,32 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
             Some(FAILOVER_MAC)
         );
 
-        // Unusable-state removal and DELNEIGH stay ungated.
+        // Unusable-state removal and DELNEIGH stay ungated for the held MAC
+        // (matching lladdr or non-diverged lladdr-less FAILED/DELNEIGH).
+        // #19231: a NUD_FAILED carrying a differing refused MAC must NOT
+        // silently delete the held binding (pinned in the #19231 cells).
         let (neighbors, key, ip6) = seeded();
         assert_eq!(
             parse_neighbor_msg(
                 28,
-                &newneigh_v6_body(IFINDEX, ip6, Some(ATTACK_MAC), 0x20, 0),
+                &newneigh_v6_body(IFINDEX, ip6, Some(LIVE_MAC), 0x20, 0),
                 &monitored,
                 &neighbors,
             ),
             NeighborMsgEffect::Removed,
-            "NUD_FAILED must still remove the binding"
+            "NUD_FAILED for the held MAC must still remove the binding"
+        );
+        assert!(neighbors.get(&key).is_none());
+        let (neighbors, key, ip6) = seeded();
+        assert_eq!(
+            parse_neighbor_msg(
+                28,
+                &newneigh_v6_body(IFINDEX, ip6, None, 0x20, 0),
+                &monitored,
+                &neighbors,
+            ),
+            NeighborMsgEffect::Removed,
+            "non-diverged lladdr-less NUD_FAILED must still remove the binding"
         );
         assert!(neighbors.get(&key).is_none());
         let (neighbors, key, ip6) = seeded();
@@ -3989,7 +5336,7 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
                 &neighbors,
             ),
             NeighborMsgEffect::Removed,
-            "RTM_DELNEIGH must still remove the binding"
+            "non-diverged RTM_DELNEIGH must still remove the binding"
         );
         assert!(neighbors.get(&key).is_none());
 
@@ -4076,7 +5423,7 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
         let monitored = monitored_ifindexes();
         let (neighbors, key, ip6) = seeded();
         let epoch = neighbors.mac_change_epoch_for(&key);
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
         let verifies: std::sync::Mutex<Vec<((i32, IpAddr), [u8; 6])>> =
             std::sync::Mutex::new(Vec::new());
         let verify = |_: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], _: u64| {
@@ -4137,7 +5484,7 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
         );
         assert_eq!(neighbors.mac_change_epoch_for(&key), epoch);
         assert_eq!(neighbors.na_unsolicited_override_refusals(), 3);
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
     }
 
     /// #16505 acceptance cell (v6 twin): genuine move STALE(G2) →
@@ -4149,12 +5496,12 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
         const NUD_STALE: u16 = 0x04;
         const NUD_PROBE: u16 = 0x10;
         let monitored = monitored_ifindexes();
-        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], _now: u64| {
-            handle_refused_probe(map, k, m, monotonic_nanos());
+        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+            handle_refused_probe_with_solicit(map, k, m, now, false, &|_, _, _| true);
         };
         // With key-only token: converges on PROBE(G2).
         let (neighbors, key, ip6) = seeded();
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
         neighbors.record_neighbor_probe(key, monotonic_nanos());
         assert_eq!(
             parse_neighbor_msg_with_verify(
@@ -4167,10 +5514,10 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
             NeighborMsgEffect::Upserted,
         );
         assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(FAILOVER_MAC));
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
         // Without: STALE+PROBE hold G, verification pending.
         let (neighbors, key, ip6) = seeded();
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
         assert_eq!(
             parse_neighbor_msg_with_verify(
                 28,
@@ -4192,7 +5539,9 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
             NeighborMsgEffect::None,
         );
         assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(LIVE_MAC));
-        assert!(refused_probe_verification_pending(&key, LIVE_MAC));
+        assert!(refused_probe_verification_pending(
+            &neighbors, &key, LIVE_MAC
+        ));
         assert_eq!(
             parse_neighbor_msg_with_verify(
                 28,
@@ -4204,6 +5553,1718 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
             NeighborMsgEffect::None,
             "REACHABLE(G2) stays refused until G verified dead or locally solicited"
         );
-        clear_refused_probe_verification(&key);
+        clear_refused_probe_verification(&neighbors, &key);
+    }
+}
+
+#[cfg(test)]
+mod held_mac_verification_19231_tests {
+    use super::*;
+    use libc::{NUD_FAILED, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    const IFINDEX: i32 = 19;
+    const GENUINE_MAC: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+    const ATTACK_MAC: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+    const FAILOVER_MAC: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
+    const LOCAL_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+
+    fn newneigh_v4_body(ifindex: i32, ip: Ipv4Addr, mac: Option<[u8; 6]>, state: u16) -> Vec<u8> {
+        let mut body = vec![0u8; 12];
+        body[0] = libc::AF_INET as u8;
+        body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        body[8..10].copy_from_slice(&state.to_ne_bytes());
+        body.extend_from_slice(&8u16.to_ne_bytes());
+        body.extend_from_slice(&1u16.to_ne_bytes());
+        body.extend_from_slice(&ip.octets());
+        if let Some(m) = mac {
+            body.extend_from_slice(&10u16.to_ne_bytes());
+            body.extend_from_slice(&2u16.to_ne_bytes());
+            body.extend_from_slice(&m);
+            body.extend_from_slice(&[0u8; 2]);
+        }
+        body
+    }
+
+    fn newneigh_v6_body(ifindex: i32, ip: Ipv6Addr, mac: Option<[u8; 6]>, state: u16) -> Vec<u8> {
+        let mut body = vec![0u8; 12];
+        body[0] = libc::AF_INET6 as u8;
+        body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        body[8..10].copy_from_slice(&state.to_ne_bytes());
+        body.extend_from_slice(&20u16.to_ne_bytes());
+        body.extend_from_slice(&1u16.to_ne_bytes());
+        body.extend_from_slice(&ip.octets());
+        if let Some(m) = mac {
+            body.extend_from_slice(&10u16.to_ne_bytes());
+            body.extend_from_slice(&2u16.to_ne_bytes());
+            body.extend_from_slice(&m);
+            body.extend_from_slice(&[0u8; 2]);
+        }
+        body
+    }
+
+    #[test]
+    fn unicast_arp_request_targets_held_mac_19231() {
+        let src_ip = Ipv4Addr::new(10, 99, 0, 1);
+        let dst_ip = Ipv4Addr::new(10, 99, 0, 10);
+        let pkt = build_unicast_arp_request_packet(LOCAL_MAC, src_ip, GENUINE_MAC, dst_ip);
+        assert_eq!(
+            &pkt[0..6],
+            &GENUINE_MAC,
+            "Ethernet dst must be unicast held MAC"
+        );
+        assert_eq!(
+            &pkt[6..12],
+            &LOCAL_MAC,
+            "Ethernet src must be local iface MAC"
+        );
+        assert_eq!(
+            u16::from_be_bytes([pkt[12], pkt[13]]),
+            libc::ETH_P_ARP as u16
+        );
+        assert_eq!(u16::from_be_bytes([pkt[14], pkt[15]]), 1);
+        assert_eq!(
+            u16::from_be_bytes([pkt[16], pkt[17]]),
+            libc::ETH_P_IP as u16
+        );
+        assert_eq!(pkt[18], 6);
+        assert_eq!(pkt[19], 4);
+        assert_eq!(
+            u16::from_be_bytes([pkt[20], pkt[21]]),
+            1,
+            "ARP opcode must be REQUEST"
+        );
+        assert_eq!(&pkt[22..28], &LOCAL_MAC);
+        assert_eq!(&pkt[28..32], &src_ip.octets());
+        assert_eq!(&pkt[32..38], &[0u8; 6]);
+        assert_eq!(&pkt[38..42], &dst_ip.octets());
+    }
+
+    #[test]
+    fn unicast_ndp_ns_targets_held_mac_19231() {
+        let src_ip = Ipv6Addr::new(0x2001, 0xdb8, 0x99, 0, 0, 0, 0, 1);
+        let target_ip = Ipv6Addr::new(0x2001, 0xdb8, 0x99, 0, 0, 0, 0, 0x10);
+        let sn_mcast = solicited_node_multicast(target_ip);
+        assert_eq!(sn_mcast, Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00, 0x10));
+        let pkt = build_unicast_ndp_ns_packet(LOCAL_MAC, src_ip, GENUINE_MAC, target_ip);
+        assert_eq!(
+            &pkt[0..6],
+            &GENUINE_MAC,
+            "Ethernet dst must be unicast held MAC"
+        );
+        assert_eq!(
+            &pkt[6..12],
+            &LOCAL_MAC,
+            "Ethernet src must be local iface MAC"
+        );
+        assert_eq!(
+            u16::from_be_bytes([pkt[12], pkt[13]]),
+            libc::ETH_P_IPV6 as u16
+        );
+        assert_eq!(pkt[14] >> 4, 6);
+        assert_eq!(u16::from_be_bytes([pkt[18], pkt[19]]), 32);
+        assert_eq!(pkt[20], libc::IPPROTO_ICMPV6 as u8);
+        assert_eq!(pkt[21], 255, "RFC 4861 requires Hop Limit == 255");
+        assert_eq!(&pkt[22..38], &src_ip.octets());
+        assert_eq!(
+            &pkt[38..54],
+            &sn_mcast.octets(),
+            "IPv6 dst must be solicited-node multicast so RFC 4861 §7.2.4 mandates TLLAO"
+        );
+        assert_eq!(
+            pkt[54], 135,
+            "ICMPv6 type must be Neighbor Solicitation (135)"
+        );
+        assert_eq!(pkt[55], 0);
+        assert_eq!(&pkt[62..78], &target_ip.octets());
+        assert_eq!(pkt[78], 1, "SLLAO type must be 1");
+        assert_eq!(pkt[79], 1, "SLLAO length must be 1 (8 bytes)");
+        assert_eq!(&pkt[80..86], &LOCAL_MAC);
+        // Independently computed RFC 8200 §8.1 / RFC 4443 §2.3 ICMPv6 checksum
+        // over pseudo-header (2001:db8:99::1 -> ff02::1:ff00:10, len=32, nh=58)
+        // + NS payload + SLLAO(02:11:22:33:44:55).
+        assert_eq!(
+            u16::from_be_bytes([pkt[56], pkt[57]]),
+            0xb440,
+            "ICMPv6 NS header must carry exact RFC 8200/4443 golden value"
+        );
+        // Re-running one's-complement sum over payload containing the embedded
+        // sum must yield 0x0000.
+        assert_eq!(icmpv6_solicited_cksum(src_ip, sn_mcast, &pkt[54..86]), 0);
+    }
+
+    /// #19231 RED-on-revert (v4 + v6): extending the #15097 spoof cell across
+    /// two refused `NUD_PROBE(A)` events >= 5 s apart while genuine `G` stays
+    /// alive and answers our held-MAC solicitation (`REACHABLE(G)` / `STALE(G)`).
+    /// Pre-fix: same-MAC `REACHABLE(G)`/`STALE(G)` returned `changed == false`
+    /// and never cleared `REFUSED_PROBE_VERIFICATIONS`, so the 2nd `PROBE(A)`
+    /// >= 5 s later immediately hit `DropHeld`, deleted `G`, and let
+    /// `REACHABLE(A)` first-learn `A`.
+    #[test]
+    fn two_refused_probes_past_window_keep_live_held_mac_on_kernel_reply_19231() {
+        let monitored = FastSet::from_iter([IFINDEX]);
+        let ip4 = Ipv4Addr::new(10, 0, 192, 31);
+        let ip6 = Ipv6Addr::new(0x2001, 0xdb8, 0x192, 0, 0, 0, 0, 0x31);
+        let t0 = 50_000_000_000u64;
+
+        for reply_state in [NUD_REACHABLE, NUD_STALE] {
+            // IPv4 cell
+            let neighbors = Arc::new(ShardedNeighborMap::new());
+            let key4 = (IFINDEX, IpAddr::V4(ip4));
+            assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+            let epoch4 = neighbors.mac_change_epoch_for(&key4);
+            let solicited: std::sync::Mutex<Vec<(i32, IpAddr, [u8; 6])>> =
+                std::sync::Mutex::new(Vec::new());
+            let solicit = |ifx: i32, target: IpAddr, mac: [u8; 6]| -> bool {
+                solicited.lock().unwrap().push((ifx, target, mac));
+                true
+            };
+            let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+                handle_refused_probe_with_solicit(map, k, m, now, false, &solicit);
+            };
+
+            // Probe #1 for attacker MAC A starts verification and solicits G.
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_PROBE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0,
+                ),
+                NeighborMsgEffect::None
+            );
+            assert_eq!(solicited.lock().unwrap().len(), 1);
+            assert_eq!(
+                solicited.lock().unwrap()[0],
+                (IFINDEX, IpAddr::V4(ip4), GENUINE_MAC)
+            );
+
+            // Live G answers -> kernel reports REACHABLE(G) / STALE(G).
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v4_body(IFINDEX, ip4, Some(GENUINE_MAC), reply_state),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0 + 1_000_000_000,
+                ),
+                NeighborMsgEffect::None
+            );
+            assert!(
+                !refused_probe_verification_pending(&neighbors, &key4, GENUINE_MAC),
+                "same-MAC kernel reply (state {reply_state:#x}) must clear pending verification"
+            );
+
+            // Second refused PROBE(A) >= 5 s later MUST NOT drop G; it starts
+            // a fresh verification and solicits G again.
+            let t2 = t0 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1_000_000_000;
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_PROBE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t2,
+                ),
+                NeighborMsgEffect::None,
+                "second PROBE(A) after live G replied must NOT drop G"
+            );
+            assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+            assert_eq!(solicited.lock().unwrap().len(), 2);
+
+            // Attacker REACHABLE(A) must still be refused (no first-learn hijack!).
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_REACHABLE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t2 + 1_000_000,
+                ),
+                NeighborMsgEffect::None
+            );
+            assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+            assert_eq!(neighbors.mac_change_epoch_for(&key4), epoch4);
+
+            // IPv6 twin
+            let neighbors = Arc::new(ShardedNeighborMap::new());
+            let key6 = (IFINDEX, IpAddr::V6(ip6));
+            assert!(neighbors.insert_if_changed(key6, NeighborEntry { mac: GENUINE_MAC }));
+            let epoch6 = neighbors.mac_change_epoch_for(&key6);
+            solicited.lock().unwrap().clear();
+
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v6_body(IFINDEX, ip6, Some(ATTACK_MAC), NUD_PROBE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0,
+                ),
+                NeighborMsgEffect::None
+            );
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v6_body(IFINDEX, ip6, Some(GENUINE_MAC), reply_state),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0 + 1_000_000_000,
+                ),
+                NeighborMsgEffect::None
+            );
+            assert!(!refused_probe_verification_pending(
+                &neighbors,
+                &key6,
+                GENUINE_MAC
+            ));
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v6_body(IFINDEX, ip6, Some(ATTACK_MAC), NUD_PROBE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t2,
+                ),
+                NeighborMsgEffect::None,
+                "v6: second PROBE(A) after live G replied must NOT drop G"
+            );
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v6_body(IFINDEX, ip6, Some(ATTACK_MAC), NUD_REACHABLE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t2 + 1_000_000,
+                ),
+                NeighborMsgEffect::None
+            );
+            assert_eq!(neighbors.get(&key6).map(|e| e.mac), Some(GENUINE_MAC));
+            assert_eq!(neighbors.mac_change_epoch_for(&key6), epoch6);
+        }
+    }
+
+    /// #19231 RED-on-revert: two refused `NUD_PROBE(A)` events >= 5 s apart
+    /// while `G` remains actively sending RX traffic (`refresh_rx_learned_pair`
+    /// / `get_with_capacity_for_rx_learn`), even with NO kernel `REACHABLE(G)`
+    /// notification. `last_seen_ns > verify_started_ns` proves `G` is live,
+    /// so `G` must NEVER be dropped and `REACHABLE(A)` must stay refused.
+    #[test]
+    fn two_refused_probes_past_window_keep_live_held_mac_on_rx_liveness_19231() {
+        let monitored = FastSet::from_iter([IFINDEX]);
+        let ip4 = Ipv4Addr::new(10, 0, 192, 32);
+        let key4 = (IFINDEX, IpAddr::V4(ip4));
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+        let t0 = 80_000_000_000u64;
+        let solicit_count = std::sync::atomic::AtomicUsize::new(0);
+        let solicit = |_: i32, _: IpAddr, _: [u8; 6]| -> bool {
+            solicit_count.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+            handle_refused_probe_with_solicit(map, k, m, now, false, &solicit);
+        };
+
+        // First refused PROBE(A) at t0.
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_PROBE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0,
+            ),
+            NeighborMsgEffect::None
+        );
+        assert_eq!(solicit_count.load(Ordering::Relaxed), 1);
+
+        // Live G sends transit RX traffic at t0 + 2 s -> refreshes last_seen_ns
+        // on the kernel-backed entry without arming an RX lease.
+        assert!(neighbors.refresh_rx_learned_pair(&[key4], GENUINE_MAC, t0 + 2_000_000_000));
+
+        // Second refused PROBE(A) at t0 + 6 s (>= 5 s window): MUST restart
+        // verification instead of dropping live G.
+        let t2 = t0 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1_000_000_000;
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_PROBE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t2,
+            ),
+            NeighborMsgEffect::None,
+            "RX-live G must not be dropped by a second refused PROBE(A)"
+        );
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+        assert_eq!(solicit_count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_REACHABLE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t2 + 1_000_000,
+            ),
+            NeighborMsgEffect::None
+        );
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+    }
+
+    /// #19231 fail-closed: if the wire solicitation cannot be transmitted
+    /// (`solicit` returns `false`), held-MAC verification must NEVER evict `G`
+    /// even after >= 5 s.
+    #[test]
+    fn failed_wire_solicitation_fails_closed_and_keeps_held_mac_19231() {
+        let monitored = FastSet::from_iter([IFINDEX]);
+        let ip4 = Ipv4Addr::new(10, 0, 192, 33);
+        let key4 = (IFINDEX, IpAddr::V4(ip4));
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+        let t0 = 90_000_000_000u64;
+        let fail_solicit = |_: i32, _: IpAddr, _: [u8; 6]| -> bool { false };
+        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+            handle_refused_probe_with_solicit(map, k, m, now, false, &fail_solicit);
+        };
+
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_PROBE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0,
+            ),
+            NeighborMsgEffect::None
+        );
+        assert_eq!(
+            neighbors.refused_probe_solicits_sent(&key4, GENUINE_MAC),
+            Some(0)
+        );
+
+        // 6 s later: zero solicitations left the wire -> fail closed, keep G.
+        let t2 = t0 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1_000_000_000;
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_PROBE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t2,
+            ),
+            NeighborMsgEffect::None
+        );
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+        // Sweep at t2 + 6 s also fails closed.
+        let epoch_gen = AtomicU64::new(1);
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t2 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1,
+            false,
+            &fail_solicit,
+            &|_, _| {},
+        );
+        assert_eq!(epoch_gen.load(Ordering::Relaxed), 1);
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+    }
+
+    /// #19231: an ancient verification record (>= 60 s old) from an unrelated
+    /// earlier episode must restart verification rather than immediately
+    /// dropping `G` on the first probe of a new episode.
+    #[test]
+    fn stale_verification_ages_out_and_restarts_instead_of_dropping_19231() {
+        let neighbors = ShardedNeighborMap::new();
+        let key = (IFINDEX, IpAddr::V4(Ipv4Addr::new(10, 0, 192, 34)));
+        let t0 = 100_000_000_000u64;
+        assert_eq!(
+            refused_probe_action(&neighbors, key, GENUINE_MAC, t0),
+            RefusedProbeAction::VerifyStarted
+        );
+        neighbors.mark_refused_probe_solicited(&key, GENUINE_MAC, t0);
+        // 60 s later: ancient episode must restart instead of dropping G.
+        assert_eq!(
+            refused_probe_action(
+                &neighbors,
+                key,
+                GENUINE_MAC,
+                t0 + super::super::sharded_neighbor::REFUSED_PROBE_VERIFY_MAX_AGE_NS,
+            ),
+            RefusedProbeAction::VerifyRestarted
+        );
+    }
+
+    /// #19231 RED-on-revert (FAILED/DELNEIGH bypass, v4 + v6):
+    /// 1. `NUD_FAILED(Some(A))` while holding `G` must NOT delete `G` and must
+    ///    verify `G` instead.
+    /// 2. Real Linux wire format: `STALE(A)` (kernel diverged) followed by
+    ///    lladdr-less `NUD_FAILED(None)` or `NUD_INCOMPLETE(None)` or
+    ///    `RTM_DELNEIGH(None)` must NOT delete `G`.
+    /// 3. Positive controls: non-diverged `NUD_FAILED(Some(G))` and
+    ///    non-diverged `NUD_FAILED(None)` still immediately remove `G`.
+    #[test]
+    fn failed_and_delneigh_for_refused_mac_keep_held_mac_19231() {
+        let monitored = FastSet::from_iter([IFINDEX]);
+        let ip4 = Ipv4Addr::new(10, 0, 192, 35);
+        let ip6 = Ipv6Addr::new(0x2001, 0xdb8, 0x192, 0, 0, 0, 0, 0x35);
+        let t0 = 200_000_000_000u64;
+        let solicited: std::sync::Mutex<Vec<(i32, IpAddr, [u8; 6])>> =
+            std::sync::Mutex::new(Vec::new());
+        let solicit = |ifx: i32, target: IpAddr, mac: [u8; 6]| -> bool {
+            solicited.lock().unwrap().push((ifx, target, mac));
+            true
+        };
+        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+            handle_refused_probe_with_solicit(map, k, m, now, false, &solicit);
+        };
+
+        // 1. Explicit differing lladdr on NUD_FAILED (v4 + v6).
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        let key4 = (IFINDEX, IpAddr::V4(ip4));
+        assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_FAILED),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0,
+            ),
+            NeighborMsgEffect::None,
+            "v4 NUD_FAILED(A) must not delete held G"
+        );
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+        assert_eq!(solicited.lock().unwrap().len(), 1);
+        assert_eq!(
+            solicited.lock().unwrap()[0],
+            (IFINDEX, IpAddr::V4(ip4), GENUINE_MAC)
+        );
+
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        let key6 = (IFINDEX, IpAddr::V6(ip6));
+        assert!(neighbors.insert_if_changed(key6, NeighborEntry { mac: GENUINE_MAC }));
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v6_body(IFINDEX, ip6, Some(ATTACK_MAC), NUD_FAILED),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0,
+            ),
+            NeighborMsgEffect::None,
+            "v6 NUD_FAILED(A) must not delete held G"
+        );
+        assert_eq!(neighbors.get(&key6).map(|e| e.mac), Some(GENUINE_MAC));
+
+        // 2. Real Linux lladdr-less NUD_FAILED / NUD_INCOMPLETE / RTM_DELNEIGH
+        //    after kernel diverged to refused A.
+        for (nltype, state) in [(28u16, NUD_FAILED), (28u16, NUD_INCOMPLETE), (29u16, 0u16)] {
+            let neighbors = Arc::new(ShardedNeighborMap::new());
+            assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+            // Attacker poisons kernel -> STALE(A) refused, divergence noted.
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_STALE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0,
+                ),
+                NeighborMsgEffect::None
+            );
+            // Attacker stays silent -> kernel emits lladdr-less FAILED/INCOMPLETE/DELNEIGH.
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    nltype,
+                    &newneigh_v4_body(IFINDEX, ip4, None, state),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0 + 1_000_000_000,
+                ),
+                NeighborMsgEffect::None,
+                "diverged lladdr-less event (nltype={nltype}, state={state:#x}) must not delete G"
+            );
+            assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+            // Subsequent REACHABLE(A) must NOT first-learn!
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_REACHABLE),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0 + 2_000_000_000,
+                ),
+                NeighborMsgEffect::None
+            );
+            assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+        }
+
+        // 3. Positive controls: non-diverged FAILED(G) and FAILED(None) still remove G.
+        for lladdr in [Some(GENUINE_MAC), None] {
+            let neighbors = Arc::new(ShardedNeighborMap::new());
+            assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+            assert_eq!(
+                parse_neighbor_msg_with_verify_at(
+                    28,
+                    &newneigh_v4_body(IFINDEX, ip4, lladdr, NUD_FAILED),
+                    &monitored,
+                    &neighbors,
+                    &verify,
+                    t0,
+                ),
+                NeighborMsgEffect::Removed,
+                "non-diverged NUD_FAILED({lladdr:?}) must still remove G"
+            );
+            assert!(neighbors.get(&key4).is_none());
+        }
+    }
+
+    /// #19231: periodic monitor sweep retransmits unicast held-MAC
+    /// solicitations on a 1.5 s cadence (past Linux's 1.0 s `locktime`, up to
+    /// 3 probes) and drops a genuinely silent/dead `G` at 5 s so a real MAC
+    /// failover (`G -> G2`) converges cleanly without needing a second kernel
+    /// `NUD_PROBE`; whereas if `G` shows RX liveness inside the window, the
+    /// sweep disarms and preserves `G`.
+    #[test]
+    fn sweep_resolicits_past_locktime_and_drops_silent_dead_held_mac_19231() {
+        let monitored = FastSet::from_iter([IFINDEX]);
+        let ip4 = Ipv4Addr::new(10, 0, 192, 36);
+        let key4 = (IFINDEX, IpAddr::V4(ip4));
+        let t0 = 300_000_000_000u64;
+
+        // Part A: Genuine move G -> G2 (G is dead, zero replies, zero RX).
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+        let probes = std::sync::Mutex::new(Vec::<[u8; 6]>::new());
+        let solicit = |_: i32, _: IpAddr, mac: [u8; 6]| -> bool {
+            probes.lock().unwrap().push(mac);
+            true
+        };
+        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+            handle_refused_probe_with_solicit(map, k, m, now, false, &solicit);
+        };
+
+        // t=0: kernel probes G2 -> verification starts, probe #1 sent to G.
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(FAILOVER_MAC), NUD_PROBE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0,
+            ),
+            NeighborMsgEffect::None
+        );
+        assert_eq!(probes.lock().unwrap().len(), 1);
+
+        let epoch_gen = AtomicU64::new(10);
+        let dropped_keys = std::sync::Mutex::new(Vec::<(i32, IpAddr)>::new());
+        let on_drop = |k: (i32, IpAddr), _: u64| {
+            dropped_keys.lock().unwrap().push(k);
+        };
+
+        // t=1.0s: < 1.5s interval -> no re-solicit yet.
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + 1_000_000_000,
+            false,
+            &solicit,
+            &on_drop,
+        );
+        assert_eq!(probes.lock().unwrap().len(), 1);
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+
+        // t=1.5s: retry #2 sent to G (past Linux 1.0s locktime).
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + 1_500_000_000,
+            false,
+            &solicit,
+            &on_drop,
+        );
+        assert_eq!(probes.lock().unwrap().len(), 2);
+
+        // t=3.0s: retry #3 sent to G (cap = 3).
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + 3_000_000_000,
+            false,
+            &solicit,
+            &on_drop,
+        );
+        assert_eq!(probes.lock().unwrap().len(), 3);
+
+        // t=4.5s: already at max 3 probes, still inside 5s window -> G still held.
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + 4_500_000_000,
+            false,
+            &solicit,
+            &on_drop,
+        );
+        assert_eq!(probes.lock().unwrap().len(), 3);
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+        assert!(probes.lock().unwrap().iter().all(|m| *m == GENUINE_MAC));
+        assert_eq!(epoch_gen.load(Ordering::Relaxed), 10);
+
+        // t=5.0s: G stayed completely silent -> sweep bumps generation, drops G,
+        // and invokes on_drop to trigger fresh resolution!
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + REFUSED_PROBE_VERIFY_WINDOW_NS,
+            false,
+            &solicit,
+            &on_drop,
+        );
+        assert_eq!(
+            epoch_gen.load(Ordering::Relaxed),
+            11,
+            "dropping dead held MAC must bump neighbor_generation"
+        );
+        assert_eq!(*dropped_keys.lock().unwrap(), vec![key4]);
+        assert!(
+            neighbors.get(&key4).is_none(),
+            "dead held MAC G must drop after 5s silence following 3 wire solicitations"
+        );
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(FAILOVER_MAC), NUD_REACHABLE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1_000_000,
+            ),
+            NeighborMsgEffect::Upserted,
+            "after dead G drops, REACHABLE(G2) must converge cleanly"
+        );
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(FAILOVER_MAC));
+
+        // Part B: RX-live G disarms the sweep and survives past 5s.
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+        probes.lock().unwrap().clear();
+        dropped_keys.lock().unwrap().clear();
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(ATTACK_MAC), NUD_PROBE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0,
+            ),
+            NeighborMsgEffect::None
+        );
+        assert!(neighbors.refresh_rx_learned_pair(&[key4], GENUINE_MAC, t0 + 2_000_000_000));
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1_000_000_000,
+            false,
+            &solicit,
+            &on_drop,
+        );
+        assert_eq!(
+            neighbors.get(&key4).map(|e| e.mac),
+            Some(GENUINE_MAC),
+            "RX-live G must survive the 5s verification sweep"
+        );
+        assert!(dropped_keys.lock().unwrap().is_empty());
+    }
+
+    /// #19231 (variant 4b): when the kernel neighbor table diverged to a
+    /// refused differing MAC `A` and then went `NUD_FAILED`, Go's
+    /// `apply_manager_neighbors` (`replace = true`) omits the key. The
+    /// coordinator must retain the defended held MAC `G` while kernel
+    /// divergence / verification is active, rather than withdrawing `G` and
+    /// letting `A` first-learn; once `G` genuinely fails verification and
+    /// drops, `replace = true` withdraws cleanly.
+    #[test]
+    fn go_replace_omitting_diverged_failed_neighbor_keeps_held_mac_19231() {
+        let mut coord = super::super::Coordinator::new();
+        let ifindex = 80;
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 99, 192, 31));
+        let key = (ifindex, ip);
+
+        // Step 1: Go manager installs genuine V -> G.
+        assert!(coord.apply_manager_neighbors(
+            true,
+            1,
+            &[(ifindex, ip, NeighborEntry { mac: GENUINE_MAC })],
+        ));
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC)
+        );
+        assert_eq!(
+            coord.neighbors.dynamic.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC)
+        );
+
+        // Step 2: Kernel diverges to refused attacker MAC A (e.g. STALE(A) refused).
+        coord
+            .neighbors
+            .dynamic
+            .note_kernel_neighbor_divergence(key, GENUINE_MAC);
+
+        // Step 3: Attacker stays silent -> kernel goes NUD_FAILED -> Go sends a
+        // `replace = true` snapshot omitting `key`. Genuine `G` MUST survive in
+        // BOTH `forwarding.neighbors` and `neighbors.dynamic`.
+        assert!(coord.apply_manager_neighbors(true, 2, &[]));
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC),
+            "replace=true omitting a kernel-diverged failed key must keep static G"
+        );
+        assert_eq!(
+            coord.neighbors.dynamic.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC),
+            "replace=true omitting a kernel-diverged failed key must keep dynamic G"
+        );
+
+        // Step 4: Positive control — once divergence clears (or G drops),
+        // Go `replace = true` omitting `key` withdraws cleanly, and a subsequent
+        // push adopts the new MAC.
+        coord
+            .neighbors
+            .dynamic
+            .clear_kernel_neighbor_divergence(&key);
+        assert!(coord.apply_manager_neighbors(true, 3, &[]));
+        assert!(coord.forwarding.neighbors.get(&key).is_none());
+        assert!(coord.neighbors.dynamic.get(&key).is_none());
+        assert!(coord.apply_manager_neighbors(
+            true,
+            4,
+            &[(ifindex, ip, NeighborEntry { mac: ATTACK_MAC })],
+        ));
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key).map(|e| e.mac),
+            Some(ATTACK_MAC)
+        );
+    }
+
+    /// #19231: verify wire-level ARP Reply / IPv6 solicited NA parser and
+    /// `observe_held_mac_reply` used by the active-verification-only `AF_PACKET`
+    /// RX observer that defeats IPv4 `locktime` pinning on gateways.
+    #[test]
+    fn parse_held_mac_reply_v4_v6_and_observe_liveness_19231() {
+        let ip4 = Ipv4Addr::new(10, 99, 192, 41);
+        let mut arp_reply = [0u8; 42];
+        arp_reply[0..6].copy_from_slice(&LOCAL_MAC);
+        arp_reply[6..12].copy_from_slice(&GENUINE_MAC);
+        arp_reply[12..14].copy_from_slice(&(libc::ETH_P_ARP as u16).to_be_bytes());
+        arp_reply[14..16].copy_from_slice(&1u16.to_be_bytes());
+        arp_reply[16..18].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
+        arp_reply[18] = 6;
+        arp_reply[19] = 4;
+        arp_reply[20..22].copy_from_slice(&2u16.to_be_bytes()); // ARPOP_REPLY
+        arp_reply[22..28].copy_from_slice(&GENUINE_MAC);
+        arp_reply[28..32].copy_from_slice(&ip4.octets());
+        arp_reply[32..38].copy_from_slice(&LOCAL_MAC);
+        arp_reply[38..42].copy_from_slice(&[10, 99, 192, 1]);
+        assert_eq!(
+            parse_held_mac_reply_packet(&arp_reply),
+            Some((IpAddr::V4(ip4), GENUINE_MAC))
+        );
+
+        // Spoofed eth_src != SHA must be rejected.
+        let mut spoofed_arp = arp_reply;
+        spoofed_arp[6..12].copy_from_slice(&ATTACK_MAC);
+        assert_eq!(parse_held_mac_reply_packet(&spoofed_arp), None);
+
+        // ARP Request (opcode 1) must be rejected.
+        let mut arp_req = arp_reply;
+        arp_req[20..22].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(parse_held_mac_reply_packet(&arp_req), None);
+
+        // Valid IPv6 solicited NA (S=1, HopLimit=255, TLLAO=GENUINE_MAC).
+        let src_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0x192, 0, 0, 0, 0, 0x41);
+        let dst_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0x192, 0, 0, 0, 0, 0x01);
+        let build_na = |eth_src: [u8; 6], hop: u8, flags: u8, corrupt_sum: bool| -> [u8; 86] {
+            let mut pkt = [0u8; 86];
+            pkt[0..6].copy_from_slice(&LOCAL_MAC);
+            pkt[6..12].copy_from_slice(&eth_src);
+            pkt[12..14].copy_from_slice(&(libc::ETH_P_IPV6 as u16).to_be_bytes());
+            pkt[14] = 0x60;
+            pkt[18..20].copy_from_slice(&32u16.to_be_bytes());
+            pkt[20] = libc::IPPROTO_ICMPV6 as u8;
+            pkt[21] = hop;
+            pkt[22..38].copy_from_slice(&src_v6.octets());
+            pkt[38..54].copy_from_slice(&dst_v6.octets());
+            pkt[54] = 136; // ND_NEIGHBOR_ADVERT
+            pkt[55] = 0;
+            pkt[58] = flags;
+            pkt[62..78].copy_from_slice(&src_v6.octets());
+            pkt[78] = 2; // TLLAO
+            pkt[79] = 1;
+            pkt[80..86].copy_from_slice(&GENUINE_MAC);
+            let mut sum = icmpv6_solicited_cksum(src_v6, dst_v6, &pkt[54..86]);
+            if corrupt_sum {
+                sum ^= 0x0001;
+            }
+            pkt[56..58].copy_from_slice(&sum.to_be_bytes());
+            pkt
+        };
+        assert_eq!(
+            parse_held_mac_reply_packet(&build_na(GENUINE_MAC, 255, 0x60, false)),
+            Some((IpAddr::V6(src_v6), GENUINE_MAC))
+        );
+        // Reject unsolicited (S=0), bad Hop Limit, bad sum, and eth_src != TLLAO.
+        assert_eq!(
+            parse_held_mac_reply_packet(&build_na(GENUINE_MAC, 255, 0x20, false)),
+            None
+        );
+        assert_eq!(
+            parse_held_mac_reply_packet(&build_na(GENUINE_MAC, 64, 0x60, false)),
+            None
+        );
+        assert_eq!(
+            parse_held_mac_reply_packet(&build_na(GENUINE_MAC, 255, 0x60, true)),
+            None
+        );
+        assert_eq!(
+            parse_held_mac_reply_packet(&build_na(ATTACK_MAC, 255, 0x60, false)),
+            None
+        );
+
+        // `observe_held_mac_reply` advances last_seen_ns, disarms active
+        // verification, and preserves `kernel_diverged`.
+        let neighbors = ShardedNeighborMap::new();
+        let key = (IFINDEX, IpAddr::V4(ip4));
+        let t0 = 400_000_000_000u64;
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+        neighbors.note_kernel_neighbor_divergence(key, GENUINE_MAC);
+        assert_eq!(
+            refused_probe_action(&neighbors, key, GENUINE_MAC, t0),
+            RefusedProbeAction::VerifyStarted
+        );
+        neighbors.mark_refused_probe_attempt(&key, GENUINE_MAC, t0, true);
+        assert!(neighbors.has_refused_probe_verifications());
+        // Attacker MAC reply must not disarm or advance liveness.
+        assert!(!neighbors.observe_held_mac_reply(&key, ATTACK_MAC, t0 + 100));
+        assert!(neighbors.has_refused_probe_verifications());
+        // Genuine MAC reply disarms active verification while preserving kernel_diverged.
+        assert!(neighbors.observe_held_mac_reply(&key, GENUINE_MAC, t0 + 200));
+        assert!(!neighbors.has_refused_probe_verifications());
+        assert_eq!(
+            neighbors.last_seen_ns_for_mac(&key, GENUINE_MAC),
+            Some(t0 + 200)
+        );
+        assert!(
+            neighbors.is_kernel_diverged_for_held(&key, GENUINE_MAC),
+            "wire reply must preserve kernel_diverged until the kernel itself confirms G"
+        );
+    }
+
+    /// #19231: netlink `RTM_NEWADDR` parser for IPv6 source selection must
+    /// enforce exact `ifindex` ownership and reject tentative / DAD-failed
+    /// addresses in both `ifa_flags` and `IFA_FLAGS` u32 attributes.
+    #[test]
+    fn parse_rtm_newaddr_v6_filters_ifindex_and_tentative_dadfailed_19231() {
+        let ip = Ipv6Addr::new(0x2001, 0xdb8, 0x192, 0, 0, 0, 0, 0x50);
+        let build_body = |ifindex: i32, flags_u8: u8, flags_u32: Option<u32>, addr: Ipv6Addr| {
+            let mut body = vec![0u8; 8];
+            body[0] = libc::AF_INET6 as u8;
+            body[2] = flags_u8;
+            body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+            // IFA_ADDRESS (1)
+            body.extend_from_slice(&20u16.to_ne_bytes());
+            body.extend_from_slice(&(libc::IFA_ADDRESS as u16).to_ne_bytes());
+            body.extend_from_slice(&addr.octets());
+            if let Some(f32) = flags_u32 {
+                body.extend_from_slice(&8u16.to_ne_bytes());
+                body.extend_from_slice(&(libc::IFA_FLAGS as u16).to_ne_bytes());
+                body.extend_from_slice(&f32.to_ne_bytes());
+            }
+            body
+        };
+
+        assert_eq!(
+            parse_rtm_newaddr_v6_body(&build_body(IFINDEX, 0, Some(0), ip), IFINDEX),
+            Some(ip)
+        );
+        assert_eq!(
+            parse_rtm_newaddr_v6_body(&build_body(IFINDEX + 1, 0, Some(0), ip), IFINDEX),
+            None,
+            "wrong ifindex must be filtered out"
+        );
+        assert_eq!(
+            parse_rtm_newaddr_v6_body(
+                &build_body(IFINDEX, libc::IFA_F_TENTATIVE as u8, None, ip),
+                IFINDEX
+            ),
+            None,
+            "IFA_F_TENTATIVE in header byte must be excluded"
+        );
+        assert_eq!(
+            parse_rtm_newaddr_v6_body(
+                &build_body(IFINDEX, 0, Some(libc::IFA_F_TENTATIVE), ip),
+                IFINDEX
+            ),
+            None,
+            "IFA_F_TENTATIVE in IFA_FLAGS u32 must be excluded"
+        );
+        assert_eq!(
+            parse_rtm_newaddr_v6_body(
+                &build_body(IFINDEX, 0, Some(libc::IFA_F_DADFAILED), ip),
+                IFINDEX
+            ),
+            None,
+            "IFA_F_DADFAILED must be excluded"
+        );
+        assert_eq!(
+            parse_rtm_newaddr_v6_body(
+                &build_body(IFINDEX, 0, Some(0), Ipv6Addr::UNSPECIFIED),
+                IFINDEX
+            ),
+            None
+        );
+    }
+
+    /// #19231: `NeighborRecord::kernel_diverged` must NEVER expire at 60 s
+    /// (Linux base_reachable_time + gc_stale_time keeps poisoned `A` silent
+    /// for 75-105 s) and must NEVER fail open when an attacker floods the
+    /// 4,096-key active verification cap.
+    #[test]
+    fn divergence_survives_past_60s_and_4096_verification_cap_19231() {
+        let monitored = FastSet::from_iter([IFINDEX]);
+        let gw_ip = Ipv4Addr::new(10, 99, 192, 1);
+        let gw_key = (IFINDEX, IpAddr::V4(gw_ip));
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        assert!(neighbors.insert_if_changed(gw_key, NeighborEntry { mac: GENUINE_MAC }));
+        let t0 = 500_000_000_000u64;
+        let solicit = |_: i32, _: IpAddr, _: [u8; 6]| -> bool { true };
+        let verify = |map: &ShardedNeighborMap, k: (i32, IpAddr), m: [u8; 6], now: u64| {
+            let _ = handle_refused_probe_with_solicit(map, k, m, now, false, &solicit);
+        };
+
+        // Step 1: Attacker poisons gateway entry in kernel -> STALE(A) refused.
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, gw_ip, Some(ATTACK_MAC), NUD_STALE),
+                &monitored,
+                &neighbors,
+                &verify,
+                t0,
+            ),
+            NeighborMsgEffect::None
+        );
+        assert!(neighbors.is_kernel_diverged_for_held(&gw_key, GENUINE_MAC));
+
+        // Step 2: 119 s later (well past 60 s!), attacker saturates the 4,096-key
+        // active verification map with fresh unrelated keys so none can be
+        // pruned when the gateway's delayed NUD_FAILED arrives at t0 + 120 s.
+        let t_late = t0 + 120_000_000_000;
+        for i in 0..4096u32 {
+            let flood_ip = Ipv4Addr::new(10, 200, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            let flood_key = (IFINDEX, IpAddr::V4(flood_ip));
+            let _ =
+                refused_probe_action(&neighbors, flood_key, GENUINE_MAC, t_late - 1_000_000_000);
+        }
+        assert!(
+            neighbors.is_kernel_diverged_for_held(&gw_key, GENUINE_MAC),
+            "4,096-key verification flood must NOT evict gateway kernel_diverged"
+        );
+
+        // Step 3: 120 s after divergence (> 60 s!), kernel transitions poisoned
+        // A to lladdr-less NUD_FAILED(None) and RTM_DELNEIGH(None). Gateway G
+        // MUST survive (fail closed even while verification table is saturated).
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, gw_ip, None, NUD_FAILED),
+                &monitored,
+                &neighbors,
+                &verify,
+                t_late,
+            ),
+            NeighborMsgEffect::None,
+            "120s-old diverged gateway must survive lladdr-less NUD_FAILED under cap flood"
+        );
+        assert_eq!(neighbors.get(&gw_key).map(|e| e.mac), Some(GENUINE_MAC));
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                29,
+                &newneigh_v4_body(IFINDEX, gw_ip, None, 0),
+                &monitored,
+                &neighbors,
+                &verify,
+                t_late + 10_000_000_000,
+            ),
+            NeighborMsgEffect::None,
+            "diverged gateway must survive lladdr-less RTM_DELNEIGH under cap flood"
+        );
+        assert_eq!(neighbors.get(&gw_key).map(|e| e.mac), Some(GENUINE_MAC));
+    }
+
+    /// #19231: `populate_neighbors` + `refresh_runtime_snapshot_disarmed` +
+    /// `fence_snapshot_neighbors` + `fenced_neighbor_snapshots` must retain a
+    /// kernel-diverged held binding `G` across `forwarding.neighbors`,
+    /// `neighbors.dynamic` (`next_manager_keys`), AND stored `snapshot.neighbors`
+    /// when a Go snapshot marks `G` failed or omits it.
+    #[test]
+    fn populate_neighbors_and_snapshot_refresh_retain_diverged_row_19231() {
+        let mut coord = super::super::Coordinator::new();
+        let ifindex = 81;
+        let ip_str = "10.99.192.81";
+        let ip: IpAddr = ip_str.parse().unwrap();
+        let key = (ifindex, ip);
+        let genuine_mac_str = "02:aa:bb:cc:dd:01";
+
+        let base_snapshot = |neighbors: Vec<crate::NeighborSnapshot>| crate::ConfigSnapshot {
+            generation: 1,
+            zones: vec![crate::ZoneSnapshot {
+                name: "trust".to_string(),
+                id: 1,
+                ..Default::default()
+            }],
+            interfaces: vec![crate::InterfaceSnapshot {
+                name: "ge-0-0-1".to_string(),
+                zone: "trust".to_string(),
+                linux_name: "ge-0-0-1".to_string(),
+                ifindex,
+                parent_ifindex: ifindex,
+                vlan_id: 0,
+                mtu: 1500,
+                hardware_addr: "02:11:22:33:44:55".to_string(),
+                addresses: vec![crate::InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "10.99.192.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                }],
+                ..Default::default()
+            }],
+            neighbors,
+            ..Default::default()
+        };
+
+        let row_ok = crate::NeighborSnapshot {
+            interface: "ge-0-0-1".to_string(),
+            ifindex,
+            family: "inet".to_string(),
+            ip: ip_str.to_string(),
+            mac: genuine_mac_str.to_string(),
+            state: "reachable".to_string(),
+            router: false,
+            link_local: false,
+        };
+        let snap1 = base_snapshot(vec![row_ok.clone()]);
+        coord.refresh_runtime_snapshot_disarmed(&snap1).unwrap();
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC)
+        );
+        // Monitor / manager sync also holds G in `dynamic_neighbors` while
+        // `manager_keys` tracks `key` from `snap1`.
+        assert!(
+            coord
+                .neighbors
+                .dynamic
+                .insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC })
+        );
+        assert_eq!(
+            coord.neighbors.dynamic.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC)
+        );
+
+        // Kernel diverges to refused A while userspace holds G.
+        coord
+            .neighbors
+            .dynamic
+            .note_kernel_neighbor_divergence(key, GENUINE_MAC);
+
+        // Case A: Go snapshot carries `key` in unusable `failed` state with no MAC.
+        let mut snap_failed = base_snapshot(vec![crate::NeighborSnapshot {
+            interface: "ge-0-0-1".to_string(),
+            ifindex,
+            family: "inet".to_string(),
+            ip: ip_str.to_string(),
+            mac: String::new(),
+            state: "failed".to_string(),
+            router: false,
+            link_local: false,
+        }]);
+        assert!(coord.fence_snapshot_neighbors(&mut snap_failed, Some(&snap1.neighbors)));
+        assert_eq!(snap_failed.neighbors.len(), 1);
+        assert_eq!(snap_failed.neighbors[0].mac, genuine_mac_str);
+        assert_eq!(snap_failed.neighbors[0].state, "reachable");
+        coord
+            .refresh_runtime_snapshot_disarmed(&snap_failed)
+            .unwrap();
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC)
+        );
+        assert_eq!(
+            coord.neighbors.dynamic.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC),
+            "snapshot refresh must NOT delete diverged key from dynamic_neighbors"
+        );
+
+        // Case B: Go snapshot omits `key` completely (`raw = []`).
+        let mut snap_omitted = base_snapshot(vec![]);
+        assert!(coord.fence_snapshot_neighbors(&mut snap_omitted, Some(&snap1.neighbors)));
+        assert_eq!(
+            snap_omitted.neighbors.len(),
+            1,
+            "fence_snapshot_neighbors must carry forward omitted diverged row"
+        );
+        assert_eq!(snap_omitted.neighbors[0].mac, genuine_mac_str);
+
+        // Even if refresh_runtime_snapshot_disarmed is called with an omitted
+        // raw snapshot directly, BOTH forwarding.neighbors AND dynamic_neighbors
+        // must retain G (catches snapshot_refresh.rs next_manager_keys bug).
+        let raw_omitted = base_snapshot(vec![]);
+        coord
+            .refresh_runtime_snapshot_disarmed(&raw_omitted)
+            .unwrap();
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC)
+        );
+        assert_eq!(
+            coord.neighbors.dynamic.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC),
+            "next_manager_keys must include diverged keys retained by populate_neighbors"
+        );
+
+        // `fenced_neighbor_snapshots` also carries forward omitted diverged rows.
+        let carried = coord.fenced_neighbor_snapshots(&[], &snap1.neighbors);
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].mac, genuine_mac_str);
+    }
+
+    /// #19231: `neighbor_resolver::apply_resolver_action` must NEVER revoke
+    /// held `G` AND must NEVER mint a wildcard (`mac: None`) probe token across
+    /// `RevokeAndProbe`, `ProbeOnStale`, and `ProbeOnly` while `key` is
+    /// kernel-diverged.
+    #[test]
+    fn neighbor_resolver_diverged_arms_never_revoke_or_mint_wildcard_token_19231() {
+        use super::super::neighbor_resolver::{
+            ResolveAction, ResolveItem, ResolverCounters, apply_resolver_action,
+        };
+
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 99, 192, 60));
+        let key = (IFINDEX, ip);
+        let item = ResolveItem {
+            ifindex: IFINDEX,
+            hop: ip,
+            iface_name: "ge-0-0-0".to_string(),
+            epoch: 1,
+        };
+
+        for action in [
+            ResolveAction::RevokeAndProbe,
+            ResolveAction::ProbeOnStale,
+            ResolveAction::ProbeOnly,
+        ] {
+            let neighbors = ShardedNeighborMap::new();
+            let epoch_gen = AtomicU64::new(1);
+            let counters = ResolverCounters::default();
+            assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+            neighbors.note_kernel_neighbor_divergence(key, GENUINE_MAC);
+            let now_ns = monotonic_nanos();
+            // Existing MAC-bound token for G must NOT be upgraded to wildcard.
+            neighbors.record_neighbor_probe_for_mac(key, Some(GENUINE_MAC), now_ns);
+
+            let probe_calls = std::sync::atomic::AtomicUsize::new(0);
+            let probe = |_: &str, _: i32, _: IpAddr| -> bool {
+                probe_calls.fetch_add(1, Ordering::Relaxed);
+                true
+            };
+            apply_resolver_action(&neighbors, &epoch_gen, &counters, &item, action, 1, &probe);
+            assert_eq!(
+                neighbors.get(&key).map(|e| e.mac),
+                Some(GENUINE_MAC),
+                "diverged {action:?} must keep held G"
+            );
+            assert_eq!(
+                probe_calls.load(Ordering::Relaxed),
+                0,
+                "diverged {action:?} must not trigger kernel ARP probe"
+            );
+            assert!(
+                !neighbors.peek_arp_reply_solicited_for_mac(&key, Some(ATTACK_MAC), now_ns),
+                "diverged {action:?} must NEVER mint wildcard token authorizing attacker A"
+            );
+        }
+
+        // Positive control: non-diverged RevokeAndProbe still revokes + probes.
+        let neighbors = ShardedNeighborMap::new();
+        let epoch_gen = AtomicU64::new(1);
+        let counters = ResolverCounters::default();
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+        let probe_calls = std::sync::atomic::AtomicUsize::new(0);
+        let probe = |_: &str, _: i32, _: IpAddr| -> bool {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+        apply_resolver_action(
+            &neighbors,
+            &epoch_gen,
+            &counters,
+            &item,
+            ResolveAction::RevokeAndProbe,
+            1,
+            &probe,
+        );
+        assert!(neighbors.get(&key).is_none());
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// #19231: verify `last_seen_ns` advancement/preservation across RX fast
+    /// learn, XSK NDP NA, `bulk_replace_neighbors`, `insert_confirmed_if_unchanged`,
+    /// atomic `remove_if_mac_matches_unseen_since` TOCTOU defense, and
+    /// `handle_refused_probe_with_solicit` post-drop verification clearing.
+    #[test]
+    fn liveness_preserved_across_rx_xsk_bulk_replace_and_confirmed_insert_19231() {
+        let neighbors = ShardedNeighborMap::new();
+        let ip4 = IpAddr::V4(Ipv4Addr::new(10, 99, 192, 70));
+        let key4 = (IFINDEX, ip4);
+        let t0 = 600_000_000_000u64;
+
+        assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+        neighbors.note_kernel_neighbor_divergence(key4, GENUINE_MAC);
+
+        // 1. `get_with_capacity_for_rx_learn`: matching MAC advances last_seen_ns;
+        //    differing MAC does NOT advance last_seen_ns.
+        let _ = neighbors.get_with_capacity_for_rx_learn(&key4, ATTACK_MAC, t0 + 50);
+        assert_eq!(neighbors.last_seen_ns_for_mac(&key4, GENUINE_MAC), Some(0));
+        let _ = neighbors.get_with_capacity_for_rx_learn(&key4, GENUINE_MAC, t0 + 100);
+        assert_eq!(
+            neighbors.last_seen_ns_for_mac(&key4, GENUINE_MAC),
+            Some(t0 + 100)
+        );
+
+        // 2. `insert_ndp_na_if_override_allows_at`: same-MAC refresh advances last_seen_ns.
+        assert_eq!(
+            neighbors.insert_ndp_na_if_override_allows_at(
+                key4,
+                NeighborEntry { mac: GENUINE_MAC },
+                false,
+                false,
+                t0 + 200,
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            neighbors.last_seen_ns_for_mac(&key4, GENUINE_MAC),
+            Some(t0 + 200)
+        );
+
+        // 3. `bulk_replace_neighbors`: same-MAC replace preserves last_seen_ns
+        //    AND kernel_diverged.
+        neighbors.bulk_replace_neighbors(
+            &[key4],
+            &[(IFINDEX, ip4, NeighborEntry { mac: GENUINE_MAC })],
+        );
+        assert_eq!(
+            neighbors.last_seen_ns_for_mac(&key4, GENUINE_MAC),
+            Some(t0 + 200)
+        );
+        assert!(neighbors.is_kernel_diverged_for_held(&key4, GENUINE_MAC));
+
+        // 4. `insert_confirmed_if_unchanged`: same-MAC refresh preserves/advances
+        //    last_seen_ns (never zeroes it!) and clears kernel_diverged.
+        let epoch_gen = AtomicU64::new(7);
+        assert!(neighbors.insert_confirmed_if_unchanged(
+            key4,
+            NeighborEntry { mac: GENUINE_MAC },
+            &epoch_gen,
+            7,
+        ));
+        let seen_after = neighbors
+            .last_seen_ns_for_mac(&key4, GENUINE_MAC)
+            .expect("entry present");
+        assert!(
+            seen_after >= t0 + 200,
+            "insert_confirmed_if_unchanged must preserve/advance last_seen_ns rather than zeroing it"
+        );
+        assert!(!neighbors.is_kernel_diverged_for_held(&key4, GENUINE_MAC));
+
+        // 5. Atomic TOCTOU guard: `remove_if_mac_matches_unseen_since` refuses
+        //    removal when last_seen_ns > unseen_since_ns, and removes when <=.
+        assert!(
+            !neighbors.remove_if_mac_matches_unseen_since(
+                &key4,
+                GENUINE_MAC,
+                seen_after.saturating_sub(1),
+            ),
+            "liveness strictly newer than unseen_since_ns must block drop"
+        );
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+        assert!(neighbors.remove_if_mac_matches_unseen_since(&key4, GENUINE_MAC, seen_after));
+        assert!(neighbors.get(&key4).is_none());
+
+        // 6. Concurrent RX liveness during `handle_refused_probe_with_solicit`
+        //    disarms active verification while preserving `kernel_diverged`.
+        assert!(neighbors.insert_if_changed(key4, NeighborEntry { mac: GENUINE_MAC }));
+        neighbors.note_kernel_neighbor_divergence(key4, GENUINE_MAC);
+        let solicit = |_: i32, _: IpAddr, _: [u8; 6]| -> bool { true };
+        assert!(!handle_refused_probe_with_solicit(
+            &neighbors,
+            key4,
+            GENUINE_MAC,
+            t0,
+            false,
+            &solicit,
+        ));
+        assert!(neighbors.refresh_rx_learned_pair(&[key4], GENUINE_MAC, t0 + 1_000_000));
+        assert!(!handle_refused_probe_with_solicit(
+            &neighbors,
+            key4,
+            GENUINE_MAC,
+            t0 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1_000_000,
+            false,
+            &solicit,
+        ));
+        assert_eq!(neighbors.get(&key4).map(|e| e.mac), Some(GENUINE_MAC));
+        assert!(neighbors.is_kernel_diverged_for_held(&key4, GENUINE_MAC));
+    }
+
+    /// #19231: `sweep_refused_probe_verifications` must:
+    ///   (a) prune stale verifications >= 60 s fail-closed BEFORE the >= 5 s
+    ///       `DropHeld` branch (VM pause / clock jump keeps `G`),
+    ///   (b) honor the 1.5 s backoff on failed TX (`last_attempt_ns`) so a
+    ///       failing socket cannot spin, and
+    ///   (c) let a Go-managed neighbor converge cleanly `G -> G2` once dead `G`
+    ///       drops and post-drop resolution learns `G2` (`fenced_neighbor_mac`
+    ///       does NOT resurrect dead `G`).
+    #[test]
+    fn sweep_60s_prune_failed_backoff_gen_bump_and_go_failover_19231() {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 99, 192, 90));
+        let key = (IFINDEX, ip);
+        let t0 = 700_000_000_000u64;
+
+        // (a) >= 60 s VM pause: fail closed, prune verification, keep G, no gen bump.
+        let neighbors = ShardedNeighborMap::new();
+        let epoch_gen = AtomicU64::new(5);
+        let drops = std::sync::atomic::AtomicUsize::new(0);
+        let on_drop = |_: (i32, IpAddr), _: u64| {
+            drops.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+        assert!(!handle_refused_probe_with_solicit(
+            &neighbors,
+            key,
+            GENUINE_MAC,
+            t0,
+            false,
+            &|_, _, _| true,
+        ));
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + super::super::sharded_neighbor::REFUSED_PROBE_VERIFY_MAX_AGE_NS,
+            false,
+            &|_, _, _| true,
+            &on_drop,
+        );
+        assert_eq!(
+            neighbors.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC),
+            "60s VM pause must prune verification fail-closed instead of dropping G"
+        );
+        assert!(!neighbors.has_refused_probe_verifications());
+        assert_eq!(epoch_gen.load(Ordering::Relaxed), 5);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // (b) Failed TX honors 1.5 s backoff via `last_attempt_ns` (no spin).
+        let neighbors = ShardedNeighborMap::new();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let fail_solicit = |_: i32, _: IpAddr, _: [u8; 6]| -> bool {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+        assert!(!handle_refused_probe_with_solicit(
+            &neighbors,
+            key,
+            GENUINE_MAC,
+            t0,
+            false,
+            &fail_solicit,
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + 500_000_000,
+            false,
+            &fail_solicit,
+            &on_drop,
+        );
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + 1_499_999_999,
+            false,
+            &fail_solicit,
+            &on_drop,
+        );
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            1,
+            "failed TX must honor 1.5s backoff instead of spinning every tick"
+        );
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t0 + 1_500_000_000,
+            false,
+            &fail_solicit,
+            &on_drop,
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            neighbors.refused_probe_solicits_sent(&key, GENUINE_MAC),
+            Some(0)
+        );
+
+        // (c) Go-managed genuine failover G -> G2 converges at 5 s without
+        //     `fenced_neighbor_mac` resurrecting dead G.
+        let mut coord = super::super::Coordinator::new();
+        assert!(coord.apply_manager_neighbors(
+            true,
+            1,
+            &[(IFINDEX, ip, NeighborEntry { mac: GENUINE_MAC })],
+        ));
+        coord
+            .neighbors
+            .dynamic
+            .note_kernel_neighbor_divergence(key, GENUINE_MAC);
+        assert!(!handle_refused_probe_with_solicit(
+            coord.neighbors.dynamic.as_ref(),
+            key,
+            GENUINE_MAC,
+            t0,
+            false,
+            &|_, _, _| true,
+        ));
+        let gen_before = coord.neighbors.generation.load(Ordering::Relaxed);
+        let dropped = std::sync::atomic::AtomicBool::new(false);
+        sweep_refused_probe_verifications(
+            coord.neighbors.dynamic.as_ref(),
+            coord.neighbors.generation.as_ref(),
+            t0 + REFUSED_PROBE_VERIFY_WINDOW_NS,
+            false,
+            &|_, _, _| true,
+            &|k, _| {
+                if k == key {
+                    dropped.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(dropped.load(Ordering::Relaxed));
+        assert_eq!(
+            coord.neighbors.generation.load(Ordering::Relaxed),
+            gen_before + 1
+        );
+        assert!(coord.neighbors.dynamic.get(&key).is_none());
+
+        // Simulate post-drop resolution learning G2 into dynamic_neighbors.
+        let monitored = FastSet::from_iter([IFINDEX]);
+        let ip4 = match ip {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(_) => unreachable!(),
+        };
+        assert_eq!(
+            parse_neighbor_msg_with_verify_at(
+                28,
+                &newneigh_v4_body(IFINDEX, ip4, Some(FAILOVER_MAC), NUD_REACHABLE),
+                &monitored,
+                &coord.neighbors.dynamic,
+                &|_, _, _, _| {},
+                t0 + REFUSED_PROBE_VERIFY_WINDOW_NS + 1_000_000,
+            ),
+            NeighborMsgEffect::Upserted
+        );
+        // `fenced_neighbor_mac` adopts post-drop G2 rather than resurrecting
+        // dead G, and Go's next replace=true push converges both tables to G2.
+        assert_eq!(
+            super::super::forwarding_build::fenced_neighbor_mac(
+                Some(&coord.forwarding),
+                Some(coord.neighbors.dynamic.as_ref()),
+                key,
+                FAILOVER_MAC,
+                false,
+            ),
+            FAILOVER_MAC,
+            "fenced_neighbor_mac must adopt post-drop G2 instead of resurrecting dead G"
+        );
+        assert!(coord.apply_manager_neighbors(
+            true,
+            2,
+            &[(IFINDEX, ip, NeighborEntry { mac: FAILOVER_MAC })],
+        ));
+        assert_eq!(
+            coord.forwarding.neighbors.get(&key).map(|e| e.mac),
+            Some(FAILOVER_MAC)
+        );
+        assert_eq!(
+            coord.neighbors.dynamic.get(&key).map(|e| e.mac),
+            Some(FAILOVER_MAC)
+        );
+    }
+
+    /// #19231: `insert_confirmed_if_unchanged` must enforce MAC-aware probe
+    /// token matching so a MAC-bound `Some(G)` verification token can NEVER
+    /// authorize overwriting `G` with attacker MAC `A` via the resolver path,
+    /// while a key-only (`None`) token still authorizes a genuine move.
+    #[test]
+    fn confirmed_insert_rejects_mac_bound_token_for_differing_mac_19231() {
+        let neighbors = ShardedNeighborMap::new();
+        let key = (IFINDEX, IpAddr::V4(Ipv4Addr::new(10, 99, 192, 95)));
+        let epoch_gen = AtomicU64::new(3);
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+
+        // Mint a MAC-bound verification token for G (as held-MAC verification does).
+        let now_ns = monotonic_nanos();
+        neighbors.record_neighbor_probe_for_mac(key, Some(GENUINE_MAC), now_ns);
+        assert!(
+            !neighbors.insert_confirmed_if_unchanged(
+                key,
+                NeighborEntry { mac: ATTACK_MAC },
+                &epoch_gen,
+                3,
+            ),
+            "MAC-bound Some(G) token must NOT authorize overwriting G with differing MAC A"
+        );
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(GENUINE_MAC));
+
+        // Positive control: a key-only (None) token still authorizes a genuine move.
+        neighbors.record_neighbor_probe(key, monotonic_nanos());
+        assert!(
+            neighbors.insert_confirmed_if_unchanged(
+                key,
+                NeighborEntry { mac: FAILOVER_MAC },
+                &epoch_gen,
+                3,
+            ),
+            "key-only probe token must still authorize genuine MAC failover"
+        );
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(FAILOVER_MAC));
+    }
+
+    /// #19231: when the active-verification `AF_PACKET` RX observer overflows
+    /// (`tp_drops > 0` or `drained == HELD_MAC_REPLY_MAX_DRAIN_PER_TICK`),
+    /// both `handle_refused_probe_with_solicit` and
+    /// `sweep_refused_probe_verifications` must fail closed (defer `DropHeld`)
+    /// so a spoofed ARP/NA flood blinding the observer cannot evict live `G`;
+    /// once overflow clears (`false`), dead `G` drops normally.
+    #[test]
+    fn observer_overflow_defers_drop_held_fail_closed_19231() {
+        let key = (IFINDEX, IpAddr::V4(Ipv4Addr::new(10, 99, 192, 96)));
+        let t0 = 800_000_000_000u64;
+        let solicit = |_: i32, _: IpAddr, _: [u8; 6]| -> bool { true };
+
+        // Part A: sweep defers DropHeld on overflow, then drops cleanly when clear.
+        let neighbors = ShardedNeighborMap::new();
+        let epoch_gen = AtomicU64::new(20);
+        let drops = std::sync::atomic::AtomicUsize::new(0);
+        let on_drop = |_: (i32, IpAddr), _: u64| {
+            drops.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+        assert!(!handle_refused_probe_with_solicit(
+            &neighbors,
+            key,
+            GENUINE_MAC,
+            t0,
+            false,
+            &solicit,
+        ));
+        let t_drop = t0 + REFUSED_PROBE_VERIFY_WINDOW_NS;
+        // Overflowed handle_refused_probe_with_solicit defers DropHeld.
+        assert!(
+            !handle_refused_probe_with_solicit(
+                &neighbors,
+                key,
+                GENUINE_MAC,
+                t_drop,
+                true,
+                &solicit
+            ),
+            "observer_overflowed=true must defer DropHeld in handle_refused_probe_with_solicit"
+        );
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(GENUINE_MAC));
+        assert!(refused_probe_verification_pending(
+            &neighbors,
+            &key,
+            GENUINE_MAC
+        ));
+
+        // Overflowed sweep defers DropHeld, does not bump gen, does not invoke on_drop.
+        sweep_refused_probe_verifications(&neighbors, &epoch_gen, t_drop, true, &solicit, &on_drop);
+        assert_eq!(
+            neighbors.get(&key).map(|e| e.mac),
+            Some(GENUINE_MAC),
+            "observer_overflowed=true must defer DropHeld in sweep"
+        );
+        assert_eq!(epoch_gen.load(Ordering::Relaxed), 20);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // Once overflow clears (observer_overflowed=false), sweep drops dead G normally.
+        sweep_refused_probe_verifications(
+            &neighbors,
+            &epoch_gen,
+            t_drop + 500_000_000,
+            false,
+            &solicit,
+            &on_drop,
+        );
+        assert!(neighbors.get(&key).is_none());
+        assert_eq!(epoch_gen.load(Ordering::Relaxed), 21);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // Part B: handle_refused_probe_with_solicit proceeds normally when false.
+        let neighbors = ShardedNeighborMap::new();
+        assert!(neighbors.insert_if_changed(key, NeighborEntry { mac: GENUINE_MAC }));
+        assert!(!handle_refused_probe_with_solicit(
+            &neighbors,
+            key,
+            GENUINE_MAC,
+            t0,
+            false,
+            &solicit,
+        ));
+        assert!(handle_refused_probe_with_solicit(
+            &neighbors,
+            key,
+            GENUINE_MAC,
+            t_drop,
+            false,
+            &solicit,
+        ));
+        assert!(neighbors.get(&key).is_none());
     }
 }
