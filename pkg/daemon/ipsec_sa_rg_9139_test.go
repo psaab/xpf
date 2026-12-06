@@ -7,7 +7,8 @@
 // IsLocalPrimary(0) so it never advertised; node 0 advertised its own empty set,
 // which ipsecSASyncAdvertise suppresses; and on node 1's death node 0 took RG1
 // with no RG0 transition, so nothing re-initiated. charon does not cover for it:
-// `start_action = start` is emitted only for `establish-tunnels immediately`.
+// `start_action = trap|start` is emitted only for `establish-tunnels immediately`
+// on the owning RG (#19272).
 //
 // These cells are the Go half. The on-cluster half is `make test-failover` on
 // the loss userspace cluster, recorded in the PR.

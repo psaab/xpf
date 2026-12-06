@@ -923,10 +923,13 @@ func terminateIKENames(sas []SAStatus) []string {
 }
 
 // ActiveConnectionNames returns the deduplicated SA names `swanctl --list-sas`
-// reports: the CHILD SA name for every connection with a child, and the IKE SA
-// name only for an IKE SA that has no child yet (parseSAOutput emits the IKE row
-// only then). It is what HA IPsec SA sync advertises and what the peer later
-// hands to InitiateConnection, which takes a CHILD name.
+// reports for established/installed SAs: the CHILD SA name for every
+// connection with an active child, and the IKE SA name only for an established
+// IKE SA that has no child yet (parseSAOutput emits the IKE row only then).
+// Transient non-established states such as CONNECTING, DELETING, and
+// DESTROYING are excluded (#19272) so standby or failed-dial SAs are never
+// advertised over HA IPsec SA sync. It is what HA IPsec SA sync advertises and
+// what the peer later hands to InitiateConnection, which takes a CHILD name.
 //
 // It is NOT a list of VPN names (#9511). A VPN with traffic-selector entries
 // renders each selector as its own child `<vpn>-<selector>`, so once its children
@@ -944,9 +947,52 @@ func (m *Manager) ActiveConnectionNames() ([]string, error) {
 	return activeSANames(sas), nil
 }
 
+// LiveConnectionNames returns the deduplicated SA names `swanctl --list-sas`
+// currently reports across ALL states, including childless CONNECTING IKE SAs
+// (#19272). Used by HA demotion sweeps and the #15194 takeover duplicate-SA
+// belt so an in-flight or backed-off CONNECTING IKE SA is still discovered and
+// terminated. Routes through the Manager's swanctl exec seam so tests using
+// SetSwanctlForTesting observe the listing.
+func (m *Manager) LiveConnectionNames() ([]string, error) {
+	sas, err := m.listSAsForTerminate()
+	if err != nil {
+		return nil, err
+	}
+	return liveSANames(sas), nil
+}
+
+// isActiveSAState reports whether a parsed strongSwan SA state represents an
+// established/active tunnel eligible for HA SA sync advertisement (#19272).
+// CONNECTING, CREATED, ROUTED, INSTALLING, DELETING, and DESTROYING are
+// excluded.
+func isActiveSAState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "ESTABLISHED", "INSTALLED", "REKEYING":
+		return true
+	default:
+		return false
+	}
+}
+
 // activeSANames is ActiveConnectionNames' selection, split from the swanctl exec
 // so the published names can be driven from parsed `--list-sas` output (#9511).
+// Non-active states (such as childless CONNECTING IKE SAs) are filtered out
+// (#19272).
 func activeSANames(sas []SAStatus) []string {
+	names := make([]string, 0, len(sas))
+	seen := make(map[string]bool)
+	for _, sa := range sas {
+		if sa.Name != "" && isActiveSAState(sa.State) && !seen[sa.Name] {
+			seen[sa.Name] = true
+			names = append(names, sa.Name)
+		}
+	}
+	return names
+}
+
+// liveSANames returns every non-empty SA name across all states (including
+// CONNECTING), deduplicated in listing order (#19272).
+func liveSANames(sas []SAStatus) []string {
 	names := make([]string, 0, len(sas))
 	seen := make(map[string]bool)
 	for _, sa := range sas {

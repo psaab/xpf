@@ -19,11 +19,11 @@ package daemon
 //     already RG0 primary), so reinitiateIPsecSAs never fires — and the peer set
 //     it would read is empty regardless.
 //
-// charon does not paper over an HA takeover: `start_action = start` is
-// emitted only for `establish-tunnels immediately`; the unset Junos
-// default renders `trap` (#14592), which waits for outbound traffic —
-// after an RG takeover the new owner may hold no traffic-triggering SA
-// state, so without this re-initiation every site-to-site VPN stays
+// charon does not paper over an HA takeover: `start_action = trap|start` is
+// emitted only for `establish-tunnels immediately` on the owning RG (#19272);
+// the unset Junos default renders `trap` (#14592), which waits for outbound
+// traffic — after an RG takeover the new owner may hold no traffic-triggering
+// SA state, so without this re-initiation on-traffic site-to-site VPNs stay
 // down, with IPsecSASync configured and reporting healthy.
 //
 // #3764 in daemon_ipmon.go is the same defect on the ip-monitoring overlay and
@@ -47,6 +47,7 @@ package daemon
 
 import (
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 
@@ -92,7 +93,41 @@ func ipsecSANameIndex(cfg *config.Config) ipsec.SANameIndex {
 // (ipsecApplyActive, ipsecApplySeq) so a pass can tell that an apply overlapped it, and
 // Written remembers the generation it put on disk (rememberWrittenIPsecGeneration) for
 // a charon still running a tree the store has since dropped.
+// passiveIPsecVPNs returns the configured VPNs whose HA redundancy group is
+// currently NOT owned by this cluster node (#19272). Standalone nodes (and
+// tests with no cluster manager) return nil so every VPN renders active.
+// Non-owned VPNs still render their connection, children, selectors, proposals,
+// and secrets (preserving ExpectedLoadedConns and BuildSANameIndex parity),
+// while omitting start_action, close_action, and connection keyingtries=0 and
+// forcing dpd_action = clear so standby nodes never enter infinite CONNECTING
+// loops or trigger active/standby SA ping-pong storms.
+func (d *Daemon) passiveIPsecVPNs(cfg *config.Config) map[string]bool {
+	if cfg == nil || cfg.Chassis.Cluster == nil || d.cluster == nil || len(cfg.Security.IPsec.VPNs) == 0 {
+		return nil
+	}
+	var passive map[string]bool
+	for name, vpn := range cfg.Security.IPsec.VPNs {
+		if vpn == nil {
+			continue
+		}
+		rg := ipsecVPNRedundancyGroup(cfg, vpn)
+		if !d.ownsIPsecRedundancyGroup(rg, false) {
+			if passive == nil {
+				passive = make(map[string]bool)
+			}
+			passive[name] = true
+		}
+	}
+	return passive
+}
+
 func (d *Daemon) applyIPsecTracked(cfg *config.Config) error {
+	d.ipsecApplyMu.Lock()
+	defer d.ipsecApplyMu.Unlock()
+	return d.applyIPsecTrackedLocked(cfg)
+}
+
+func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
 	d.ipsecApplyActive.Add(1)
 	d.ipsecApplySeq.Add(1)
 	defer func() {
@@ -100,7 +135,8 @@ func (d *Daemon) applyIPsecTracked(cfg *config.Config) error {
 		d.ipsecApplyActive.Add(-1)
 	}()
 	gen := d.ipsecApplyGeneration(cfg)
-	return d.ipsec.ApplyGeneration(ipsec.PrepareConfig(cfg), gen, ipsec.ApplyHooks{
+	passive := d.passiveIPsecVPNs(cfg)
+	err := d.ipsec.ApplyGeneration(ipsec.PrepareConfig(cfg), gen, ipsec.ApplyHooks{
 		Written: func() {
 			d.ipsecLoadedCfg.Store(nil)
 			d.rememberWrittenIPsecGeneration(gen, cfg)
@@ -109,7 +145,79 @@ func (d *Daemon) applyIPsecTracked(cfg *config.Config) error {
 			d.ipsecLoadedCfg.Store(cfg)
 			d.rememberLoadedIPsecGeneration(gen, cfg)
 		},
+		PassiveVPNs: passive,
 	})
+	if err == nil {
+		d.ipsecLastAppliedCfg = cfg
+		d.ipsecLastAppliedPassive = maps.Clone(passive)
+		d.ipsecLastAppliedValid = true
+	} else {
+		// #19272: preserve d.ipsecLastAppliedCfg so a failed RG reconcile stays
+		// retryable without losing the already-applied config pointer; clear
+		// only the passive-state cache so the next reconcile retries.
+		d.ipsecLastAppliedPassive = nil
+		d.ipsecLastAppliedValid = false
+	}
+	return err
+}
+
+// reconcileClusterIPsecNow re-renders and reloads swanctl when cluster RG
+// ownership changed since the last applied IPsec generation (#19272). Runs
+// asynchronously off VRRP/HA event loops and serializes on ipsecApplyMu
+// (never taking applySem, avoiding any commit-path deadlock). It reconciles
+// ONLY the config already applied to IPsec (d.ipsecLastAppliedCfg, falling
+// back to d.ipsecLoadedCfg.Load()) — never d.store.ActiveConfig() — so an RG
+// transition overlapping Steps 1-5 of applyConfigLocked cannot prematurely
+// load an unapplied commit ahead of dataplane/capture/st0 setup or swallow
+// Step 6 commit errors (#4433/#10878). Returns the set of `immediately` VPN
+// names that just transitioned passive -> active on a non-responder-only
+// gateway so an immediately-following HA SA-sync pass does not force-terminate
+// and double-initiate the brand-new SA `swanctl --load-all` just started.
+func (d *Daemon) reconcileClusterIPsecNow() map[string]bool {
+	if d.isResetting() || d.ipsec == nil || d.cluster == nil {
+		return nil
+	}
+	d.ipsecApplyMu.Lock()
+	defer d.ipsecApplyMu.Unlock()
+	if d.isResetting() || d.ipsec == nil || d.cluster == nil {
+		return nil
+	}
+	cfg := d.ipsecLastAppliedCfg
+	if cfg == nil {
+		cfg = d.ipsecLoadedCfg.Load()
+	}
+	if cfg == nil || cfg.Chassis.Cluster == nil || len(cfg.Security.IPsec.VPNs) == 0 {
+		return nil
+	}
+	prevValid := d.ipsecLastAppliedValid
+	prevPassive := d.ipsecLastAppliedPassive
+	passive := d.passiveIPsecVPNs(cfg)
+	if prevValid && cfg == d.ipsecLastAppliedCfg && maps.Equal(passive, prevPassive) {
+		return nil
+	}
+	if err := d.applyIPsecTrackedLocked(cfg); err != nil {
+		slog.Warn("cluster: failed to reconcile IPsec config after RG ownership transition", "err", err)
+		return nil
+	}
+	if !prevValid || len(prevPassive) == 0 {
+		return nil
+	}
+	var activatedImmediate map[string]bool
+	for name, vpn := range cfg.Security.IPsec.VPNs {
+		if vpn == nil || vpn.EstablishTunnels != "immediately" {
+			continue
+		}
+		if _, gw, _ := cfg.Security.IPsec.ResolveVPNGateway(vpn); gw != nil && (gw.ResponderOnly || gw.DynamicHostname != "") {
+			continue
+		}
+		if prevPassive[name] && !passive[name] {
+			if activatedImmediate == nil {
+				activatedImmediate = make(map[string]bool)
+			}
+			activatedImmediate[name] = true
+		}
+	}
+	return activatedImmediate
 }
 
 // ipsecAttributionConfig resolves the config one HA IPsec attribution pass reads, and

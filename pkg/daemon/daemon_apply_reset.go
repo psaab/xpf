@@ -160,6 +160,16 @@ func (d *Daemon) restoreDHCPAfterFailedReset() error {
 }
 
 func (d *Daemon) clearIPsecForReset() error {
+	// #19272/#5281/#10769: serialize with reconcileClusterIPsecNow and
+	// applyIPsecTracked on ipsecApplyMu. enterResetGeneration() has already
+	// latched isResetting(), so acquiring ipsecApplyMu drains any in-flight
+	// HA reconcile before Clear() and ensures all subsequent reconciles
+	// observe isResetting()==true under the lock and exit immediately.
+	d.ipsecApplyMu.Lock()
+	defer d.ipsecApplyMu.Unlock()
+	d.ipsecLastAppliedCfg = nil
+	d.ipsecLastAppliedPassive = nil
+	d.ipsecLastAppliedValid = false
 	if d.ipsec != nil {
 		if err := d.ipsec.Clear(); err != nil {
 			return fmt.Errorf("clear IPsec connections for factory reset: %w", err)

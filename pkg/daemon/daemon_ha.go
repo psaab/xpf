@@ -19,6 +19,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/dhcpserver"
+	"github.com/psaab/xpf/pkg/ipsec"
 	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/vrrp"
 )
@@ -1317,11 +1318,21 @@ func (d *Daemon) applyRG0OwnershipTransition(newState cluster.NodeState, demotio
 		// instead of waiting for an unrelated commit/reconnect.
 		d.reconcileConfigSyncToPeer("rg0-promotion")
 
-		// On failover to primary: re-initiate synced IPsec SAs.
-		// #16710: scoped to RG0 — a later data-RG edge must not re-run
-		// (and belt-terminate) the names this edge just raised.
+		// On failover to primary: first reconcile swanctl so RG0-attributed
+		// VPNs flip from standby passive to active (#19272), then re-initiate
+		// synced IPsec SAs (#16710: scoped to RG0 so a later data-RG edge does
+		// not re-run and belt-terminate the names this edge just raised).
+		wantReinit := false
 		if cc := d.clusterConfig(); cc != nil && cc.IPsecSASync && d.ipsec != nil && d.getSessionSync() != nil {
-			go d.reinitiateIPsecSAsForRG(0)
+			wantReinit = true
+		}
+		if d.ipsec != nil || wantReinit {
+			go func() {
+				activatedImmediate := d.reconcileClusterIPsecNow()
+				if wantReinit {
+					d.reinitiateIPsecSAsForRGExcluding(0, activatedImmediate)
+				}
+			}()
 		}
 
 		// #2239: on failover to primary, nudge the lease-sync push loop so
@@ -1365,13 +1376,18 @@ func (d *Daemon) applyRG0OwnershipTransition(newState cluster.NodeState, demotio
 					slog.Info("cluster: confirmed pending commit-confirmed on RG0 demotion")
 				}
 			}
-			// #15194: terminate the IKE SAs anchored on RG0 before going
-			// read-only, for the same reason clearRethServicesForRG
-			// terminates a demoted data RG's SAs: the VIP is leaving, and a
-			// stale SA left in charon collides with the returning owner's
-			// initiate on failback. Genuine demotions only — initial
-			// secondary seating never held these SAs in this incarnation.
-			go d.terminateDemotedRGIPsecSAs(0, rg0Epoch)
+		}
+		// #19272 / #15194: reconcile swanctl to mark RG0-attributed VPNs
+		// passive (unloading trap/close_action/keyingtries so standby cannot
+		// ping-pong or enter a CONNECTING loop), and on genuine demotions also
+		// run the epoch-guarded SA teardown sweep.
+		if d.ipsec != nil || genuineDemotion {
+			go func() {
+				d.reconcileClusterIPsecNow()
+				if genuineDemotion {
+					d.terminateDemotedRGIPsecSAs(0, rg0Epoch)
+				}
+			}()
 		}
 		d.store.SetClusterReadOnly(true)
 	}
@@ -2611,7 +2627,7 @@ func (d *Daemon) applyRethServicesForRGWithEpoch(rgID int, expectedEpoch uint64)
 	// taking RG1 from a dead peer) there is no RG0 transition at all, so
 	// nothing re-initiated the tunnels anchored on the reth whose VIP just
 	// moved here. With anything but `establish-tunnels immediately`
-	// charon emits no eager `start_action = start` (the unset default
+	// charon emits no eager `start_action = trap|start` (the unset default
 	// renders `trap`, #14592), so the tunnel then waits for traffic.
 	//
 	// #16710: scoped to rgID. Ordinary data-RG names must match this
@@ -2625,8 +2641,21 @@ func (d *Daemon) applyRethServicesForRGWithEpoch(rgID int, expectedEpoch uint64)
 	// ASYNC for the reason the DHCP lease seed above is async: this runs on the
 	// VRRP event loop, and InitiateConnection shells out to swanctl per
 	// connection. Blocking here delays every subsequent VRRP event on the node.
+	// #19272: first reconcile swanctl so promoted RG's VPNs switch from standby
+	// passive to active (`keyingtries=0`, `start_action=trap|start`,
+	// `close_action=start` for immediately; `trap` for on-traffic), then run
+	// SA-sync re-initiation if enabled.
+	wantReinit := false
 	if cc := d.clusterConfig(); cc != nil && cc.IPsecSASync && d.getSessionSync() != nil {
-		go d.reinitiateIPsecSAsForRG(rgID)
+		wantReinit = true
+	}
+	if d.ipsec != nil || wantReinit {
+		go func() {
+			activatedImmediate := d.reconcileClusterIPsecNow()
+			if wantReinit {
+				d.reinitiateIPsecSAsForRGExcluding(rgID, activatedImmediate)
+			}
+		}()
 	}
 	d.finishRethServicesEdge(rgID, generation, staleCompletions, resetFenced)
 }
@@ -2803,7 +2832,14 @@ func (d *Daemon) clearRethServicesForRG(rgID int) {
 	// this runs on the VRRP event path. Ungated by IPsecSASync — that flag
 	// governs peer advertisement/re-initiation, not local SA hygiene on a
 	// node-local demotion edge.
-	go d.terminateDemotedRGIPsecSAs(rgID, rgEpoch)
+	// #19272 / #15194: first reconcile swanctl so the demoted RG's VPNs switch
+	// to passive (unloading kernel XFRM trap policies, close_action=start, and
+	// keyingtries=0 so a peer DELETE or packet cannot re-initiate on standby),
+	// then run the epoch-guarded SA teardown sweep as belt.
+	go func() {
+		d.reconcileClusterIPsecNow()
+		d.terminateDemotedRGIPsecSAs(rgID, rgEpoch)
+	}()
 	d.finishRethServicesEdge(rgID, generation, staleCompletions, resetFenced)
 }
 
@@ -3811,11 +3847,38 @@ func (d *Daemon) syncIPsecSAPeriodic(ctx context.Context) {
 // or manual re-initiation. The old code belt-terminated it on every edge.
 
 func (d *Daemon) reinitiateIPsecSAsForRG(rg int) {
+	d.reinitiateIPsecSAsForRGExcluding(rg, nil)
+}
+
+func (d *Daemon) reinitiateIPsecSAsForRGExcluding(rg int, skipVPNs map[string]bool) {
 	ss := d.getSessionSync()
 	if ss == nil {
 		return
 	}
-	d.reinitiateIPsecSAsForNamesForRG(ss.PeerIPsecSAs(), rg)
+	names := ss.PeerIPsecSAs()
+	if len(skipVPNs) > 0 && len(names) > 0 {
+		cfg := d.ipsecAttributionConfig()
+		idx := d.cachedIPsecSANameIndex(cfg)
+		filtered := make([]string, 0, len(names))
+		for _, name := range names {
+			vpns := idx.VPNs(name)
+			if len(vpns) > 0 {
+				allSkipped := true
+				for _, v := range vpns {
+					if !skipVPNs[v] {
+						allSkipped = false
+						break
+					}
+				}
+				if allSkipped {
+					continue
+				}
+			}
+			filtered = append(filtered, name)
+		}
+		names = filtered
+	}
+	d.reinitiateIPsecSAsForNamesForRG(names, rg)
 }
 
 func (d *Daemon) reinitiateIPsecSAsForNamesForRG(names []string, rg int) {
@@ -3841,7 +3904,7 @@ func (d *Daemon) reinitiateIPsecSAsForSelection(owned, fallbackOwned, fallbackBl
 	// (initiate proceeds as before) rather than guessing.
 	local := map[string]bool{}
 	localKnown := false
-	if names2, err := d.ipsecActiveNames(); err == nil {
+	if names2, err := d.ipsecLiveNames(); err == nil {
 		localKnown = true
 		for _, n := range names2 {
 			local[n] = true
@@ -3865,12 +3928,20 @@ func (d *Daemon) reinitiateIPsecSAsForSelection(owned, fallbackOwned, fallbackBl
 	if len(owned) == 0 {
 		return
 	}
+	cfg := d.ipsecAttributionConfig()
+	idx := d.cachedIPsecSANameIndex(cfg)
+	var connByVPN map[string]string
+	if cfg != nil {
+		connByVPN = ipsec.GatewayConnectionNames(&cfg.Security.IPsec)
+	}
 	slog.Info("cluster: re-initiating IPsec SAs after failover", "count", len(owned), "rg", rg)
 	initiate := d.ipsecInitiate
 	for _, name := range owned {
-		if local[name] {
-			if err := d.ipsecTerminate(name); err != nil {
-				slog.Warn("cluster: failed to terminate stale local IPsec SA before re-initiation", "name", name, "err", err)
+		if target := d.staleLocalIPsecTerminateTarget(cfg, idx, connByVPN, local, name, rg, containsIPsecSAName(fallbackOwned, name)); target != "" {
+			if err := d.ipsecTerminate(target); err != nil {
+				slog.Warn("cluster: failed to terminate stale local IPsec SA before re-initiation", "name", name, "target", target, "err", err)
+			} else {
+				delete(local, target)
 			}
 		}
 		err := initiate(name)
@@ -3883,6 +3954,39 @@ func (d *Daemon) reinitiateIPsecSAsForSelection(owned, fallbackOwned, fallbackBl
 			slog.Info("cluster: IPsec SA initiated", "name", name)
 		}
 	}
+}
+
+// staleLocalIPsecTerminateTarget finds a stale local SA name matching the
+// peer-advertised child name for the #15194 duplicate belt: either the child
+// name itself or (when a childless CONNECTING/ESTABLISHED IKE SA sits under
+// its #15024 gateway connection name, #19272) that gateway connection name,
+// verified to belong strictly to this takeover edge's RG scope.
+func (d *Daemon) staleLocalIPsecTerminateTarget(
+	cfg *config.Config, idx ipsec.SANameIndex, connByVPN map[string]string,
+	local map[string]bool, name string, rg int, isFallback bool,
+) string {
+	if local[name] {
+		return name
+	}
+	if cfg == nil || len(connByVPN) == 0 || len(local) == 0 {
+		return ""
+	}
+	for _, vpnName := range idx.VPNs(name) {
+		connName := connByVPN[vpnName]
+		if connName == "" || !local[connName] {
+			continue
+		}
+		rgs := ipsecConnRedundancyGroups(cfg, idx, connName)
+		if len(rgs) != 1 {
+			continue
+		}
+		if rgs[0] == rg || (isFallback && rgs[0] == 0) {
+			if d.ownsIPsecConn(cfg, idx, connName) {
+				return connName
+			}
+		}
+	}
+	return ""
 }
 
 // ipsecSAsToReinitiate filters the peer's advertised set to the connections
@@ -4114,7 +4218,7 @@ func (d *Daemon) terminateDemotedRGIPsecSAs(rg int, epoch uint64) {
 	if d.ipsec == nil && d.ipsecTerminateFn == nil {
 		return
 	}
-	names, err := d.ipsecActiveNames()
+	names, err := d.ipsecLiveNames()
 	if err != nil {
 		slog.Warn("cluster: failed to list IPsec SAs on RG demotion; stale SAs may survive until failback belt",
 			"rg", rg, "err", err)
@@ -4184,6 +4288,26 @@ func (d *Daemon) ipsecActiveNames() ([]string, error) {
 		names, err = fn()
 	} else if d.ipsec != nil {
 		names, err = d.ipsec.ActiveConnectionNames()
+	}
+	if err == nil {
+		d.observeIPsecFallbackLiveness(names)
+	}
+	return names, err
+}
+
+// ipsecLiveNames lists all live SA names (including childless CONNECTING IKE
+// SAs, #19272) for demotion sweeps and the #15194 takeover duplicate belt.
+// Falls back to ipsecActiveNamesFn in tests so existing test doubles drive both
+// advertisement and teardown/belt paths identically.
+func (d *Daemon) ipsecLiveNames() ([]string, error) {
+	var (
+		names []string
+		err   error
+	)
+	if fn := d.ipsecActiveNamesFn; fn != nil {
+		names, err = fn()
+	} else if d.ipsec != nil {
+		names, err = d.ipsec.LiveConnectionNames()
 	}
 	if err == nil {
 		d.observeIPsecFallbackLiveness(names)

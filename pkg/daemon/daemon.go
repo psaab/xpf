@@ -367,6 +367,13 @@ type Daemon struct {
 	// started and none started or finished before the pass ended.
 	ipsecApplyActive atomic.Int32
 	ipsecApplySeq    atomic.Uint64
+	// ipsecApplyMu serializes applyIPsecTracked across commits, DHCP lease
+	// rebinds, factory-reset clear, and HA RG ownership transitions (#19272)
+	// so concurrent callers never race on xpf.conf writes or swanctl --load-all.
+	ipsecApplyMu            sync.Mutex
+	ipsecLastAppliedCfg     *config.Config
+	ipsecLastAppliedPassive map[string]bool
+	ipsecLastAppliedValid   bool
 	// ipsecActiveNamesFn overrides the swanctl active-SA read. Test seam only
 	// (#9139); nil in production. See Daemon.ipsecActiveNames — it exists so
 	// the ADVERTISE GATE'S CALL SITE is observable, not just the gate function.

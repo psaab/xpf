@@ -103,8 +103,15 @@ the apply path pays no fsync (the file is regenerated on every apply).
   never terminated; and a failed terminate is carried as debt and
   returned (#6542).
 - `SAStatus`, `TerminateAllSAs`, `InitiateConnection`, `TerminateConnection`,
-  `TerminateConnectionGuarded`, `GetSAStatus`, `ActiveConnectionNames` —
-  `ike.go`. `TerminateConnection` (#15194) resolves the IKE connection owning
+  `TerminateConnectionGuarded`, `GetSAStatus`, `ActiveConnectionNames`,
+  `LiveConnectionNames` — `ike.go`. `ActiveConnectionNames` publishes
+  established/installed SA names (`ESTABLISHED`, `INSTALLED`, `REKEYING`)
+  and excludes transient states such as childless `CONNECTING` IKE SAs so
+  standby or failed-dial attempts are never advertised over HA SA sync
+  (#19272); `LiveConnectionNames` returns all live SA names across all
+  states (including `CONNECTING`) for HA demotion sweeps and the #15194
+  takeover duplicate-SA belt. `TerminateConnection` (#15194) resolves the
+  IKE connection owning
   a named SA from the live list and issues `swanctl --terminate --ike <conn>
   --force`; no matching live SA is a no-op and a failed list is returned
   rather than guessed. `TerminateConnectionGuarded` (#17858) is the demotion
@@ -407,7 +414,9 @@ all files stay in `package ipsec`, so the public API is unchanged.
 - **One swanctl connection per IKE gateway (#15024, #19271).** VPNs
   referencing the same defined gateway render as children of a single
   gateway-named connection (the first sorted member supplies the shared IKE
-  parameters; per-child ESP/DF/start/DPD/if_id stay per VPN), with one
+  parameters; per-child ESP/DF/start/close/DPD/if_id stay per VPN, while
+  connection-level `keyingtries = 0` is emitted whenever any surviving
+  active member VPN uses `establish-tunnels immediately`, #19272), with one
   `ike-<gateway>` secret holding the gateway's single effective PSK.
   strongSwan's `load_secret` parses `secrets.<id>.secret` as ONE single value
   (never comma-split), matching Junos one-IKE-SA-one-PSK semantics: VPNs
@@ -871,17 +880,55 @@ all files stay in `package ipsec`, so the public API is unchanged.
 - **Responder-only gateways never initiate (#11688).** With
   `remote_addrs = %any`, neither `establish-tunnels immediately` nor
   `establish-tunnels on-traffic` (nor the #14592 unset default) may
-  create a child `start_action`: `start` has no fixed peer to dial, and
+  create a child `start_action`, child `close_action`, or connection
+  `keyingtries`: `start` has no fixed peer to dial, and
   `trap` would initiate when traffic arrives.
   DPD always renders `dpd_action = clear` for a responder-only gateway, so a
   dead SA is cleared without restarting an outbound exchange.
+- **`establish-tunnels immediately` recovery (#19272).** strongSwan
+  defaults to `keyingtries = 1` (one retransmission sequence, ~165 s)
+  and `close_action = none`, so bare `start_action = start` left an
+  always-on tunnel permanently down after an initial peer/WAN outage
+  exceeding one sequence, a staggered boot, a peer-side DELETE, or an
+  HA takeover without SA sync. On non-responder-only gateways,
+  `establish-tunnels immediately` now emits connection-level
+  `keyingtries = 0` (retry indefinitely across initial connect and
+  restarts), child-level `start_action = trap|start` (immediate
+  initiation plus a kernel trap policy backstop), and child-level
+  `close_action = start` (immediate re-initiation on peer-side DELETE
+  without waiting for outbound traffic; local `swanctl --terminate`
+  does not trigger `close_action`). In `#15024` gateway-grouped
+  connections, `keyingtries = 0` is emitted whenever ANY surviving
+  member VPN is `immediately` (independent of sort order), while
+  sibling `on-traffic` / `responder-only` children keep their own
+  `start_action` (`trap` / absent) and omit `close_action`. Pure
+  `on-traffic`, unset default, and `responder-only` connections render
+  unchanged.
+  **HA cluster RG-ownership passive mode (#19272).** In HA cluster mode,
+  `ApplyHooks.PassiveVPNs` marks configured VPNs whose redundancy group is
+  currently NOT owned by this node (`passiveIPsecVPNs` in `pkg/daemon`).
+  Passive VPNs still render their connection, children, selectors,
+  proposals, and secrets (preserving `ExpectedLoadedConns` and
+  `BuildSANameIndex` parity), while omitting `start_action`, `close_action`,
+  and connection `keyingtries = 0`, forcing `dpd_action = clear`, and
+  skipping eager re-initiation in `reinitiateChangedConnections`. RG
+  promotion and demotion edges asynchronously reconcile swanctl via
+  `reconcileClusterIPsecNow()` (serialized on `ipsecApplyMu`, never taking
+  `applySem`): demotion unloads kernel XFRM trap policies and recovery
+  directives before `terminateDemotedRGIPsecSAs`; promotion restores active
+  recovery directives under the same configstore generation without tearing
+  down the freshly-initiated SA.
+  Upgrade note: `renderedConnectionHashes` changes once on
+  upgrade for `immediately` connections so `Apply` re-establishes them
+  under the new recovery policy.
 - **Post-change reinitiation honours initiation intent (#14140).**
   `reinitiateChangedConnections` reinitiates a changed+terminated
   connection only when its NEW rendered policy would itself eagerly
   initiate —
   `establish-tunnels immediately` on a non-responder-only gateway (the
-  `start_action = start` arm, resolved through `resolveRemoteAddr` so a
-  legacy inline endpoint counts and a responder-only gateway does not).
+  `start_action = trap|start` arm, #19272, resolved through
+  `resolveRemoteAddr` so a legacy inline endpoint counts and a
+  responder-only gateway does not).
   `on-traffic` (trap), the #14592 unset default (also trap),
   `responder-only`, and responder-only-gateway modes are terminated
   but not eagerly reinitiated: the peer or the first matching packet

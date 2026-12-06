@@ -64,7 +64,8 @@ func renderImmediateVPN(t *testing.T) string {
 			"ipsec-pol": {Name: "ipsec-pol", Proposals: []string{"esp-prop"}, PFSGroup: 14},
 		},
 		VPNs: map[string]*config.IPsecVPN{
-			// `immediately` requests start_action = start.
+			// `immediately` requests start_action = trap|start, close_action = start,
+			// and connection-level keyingtries = 0 (#19272).
 			"vpn-a": {PSK: config.NewSecret("fixture-secret"),
 				Name: "vpn-a", Gateway: "gw-a", IPsecPolicy: "ipsec-pol",
 				BindInterface: "st0.0", EstablishTunnels: "immediately",
@@ -91,18 +92,26 @@ func renderImmediateVPN(t *testing.T) string {
 func TestStartActionIsChildOnly7165(t *testing.T) {
 	doc := parseSwanctlDoc(t, renderImmediateVPN(t))
 
-	// The connection section must NOT carry it. This is the defect: strongSwan
-	// answers "unknown option: start_action, config discarded" and drops the
-	// ENTIRE connection, so IPsec does not come up for a VPN with
-	// establish-tunnels immediately (#7165).
-	doc.at(t, "connections", "gw-a").hasNoSetting(t, "start_action")
+	// The connection section must NOT carry child-only actions (start_action,
+	// close_action). This is the defect: strongSwan answers "unknown option:
+	// start_action, config discarded" and drops the ENTIRE connection, so
+	// IPsec does not come up for a VPN with establish-tunnels immediately
+	// (#7165). Connection-level keyingtries = 0 (#19272) belongs here and
+	// never inside children.
+	conn := doc.at(t, "connections", "gw-a")
+	conn.hasNoSetting(t, "start_action")
+	conn.hasNoSetting(t, "close_action")
+	conn.requireSetting(t, "keyingtries", "0")
 
-	// And the child section MUST. Not decoration: a fix that deleted both
-	// emits would satisfy the assertion above while silently dropping the
-	// behaviour the operator asked for, leaving a connection that loads and
-	// never initiates.
-	doc.at(t, "connections", "gw-a", "children", "vpn-a").
-		requireSetting(t, "start_action", "start")
+	// And the child section MUST carry start_action and close_action (#19272)
+	// and MUST NOT carry connection-only keyingtries. Not decoration: a fix
+	// that deleted both emits would satisfy the absence checks above while
+	// silently dropping the behaviour the operator asked for, leaving a
+	// connection that loads and never initiates or recovers.
+	child := conn.at(t, "children", "vpn-a")
+	child.requireSetting(t, "start_action", "trap|start")
+	child.requireSetting(t, "close_action", "start")
+	child.hasNoSetting(t, "keyingtries")
 }
 
 // #14592 supersedes the #7165 unset control: Junos defaults an absent

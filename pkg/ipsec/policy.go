@@ -27,7 +27,8 @@ type childSelector struct {
 	ESPProposals string
 	ESPLifetime  int
 	DFBit        string
-	StartAction  string // "start", "trap", or "" (responder-only)
+	StartAction  string // "trap|start", "trap", or "" (responder-only)
+	CloseAction  string // "start" for immediately, or "" (strongSwan default none)
 	DPDAction    string
 	IfID         uint32
 }
@@ -49,6 +50,8 @@ type gatewayConn struct {
 	aggressive     bool
 	dpdDelay       int
 	dpdTimeout     int
+	hasImmediate   bool // true if any surviving active member VPN eagerly initiates (#19272)
+	hasActive      bool // true if any surviving member VPN is active (not HA standby passive)
 	children       []childSelector
 	psk            pskValue
 	pskBytes       string
@@ -132,6 +135,13 @@ func gatewayKeysFor(ipsecCfg *config.IPsecConfig) map[string]string {
 	return keys
 }
 
+// GatewayConnectionNames maps each configured VPN name in ipsecCfg to its
+// swanctl connection name using config-only gateway grouping (no DNS or
+// kernel interface reads, #15024/#19272).
+func GatewayConnectionNames(ipsecCfg *config.IPsecConfig) map[string]string {
+	return gatewayKeysFor(ipsecCfg)
+}
+
 func (m *Manager) generateConfig(ipsecCfg *config.IPsecConfig) string {
 	cfg, _, _ := m.renderConfig(ipsecCfg)
 	return cfg
@@ -200,15 +210,21 @@ func (m *Manager) renderConfigMembersForConfigOnly(ipsecCfg *config.IPsecConfig)
 	return m.renderConfigMembersWithExternalInterfaceFailClosed(ipsecCfg, false)
 }
 
+func (m *Manager) renderConfigWithPassive(ipsecCfg *config.IPsecConfig, passiveVPNs map[string]bool) (string, map[string]bool, map[string]bool, error) {
+	text, rendered, _, passiveConns, err := m.renderConfigMembersWithConnectionKeys(ipsecCfg, true, nil, passiveVPNs)
+	return text, rendered, passiveConns, err
+}
+
 func (m *Manager) renderConfigMembersWithExternalInterfaceFailClosed(
 	ipsecCfg *config.IPsecConfig, failClosedExternalInterface bool,
 ) (string, map[string]bool, map[string]bool, error) {
-	return m.renderConfigMembersWithConnectionKeys(ipsecCfg, failClosedExternalInterface, nil)
+	text, rendered, members, _, err := m.renderConfigMembersWithConnectionKeys(ipsecCfg, failClosedExternalInterface, nil, nil)
+	return text, rendered, members, err
 }
 
 func (m *Manager) renderConfigMembersWithConnectionKeys(
-	ipsecCfg *config.IPsecConfig, failClosedExternalInterface bool, connectionKeys map[string]string,
-) (string, map[string]bool, map[string]bool, error) {
+	ipsecCfg *config.IPsecConfig, failClosedExternalInterface bool, connectionKeys map[string]string, passiveVPNs map[string]bool,
+) (string, map[string]bool, map[string]bool, map[string]bool, error) {
 	if connectionKeys == nil {
 		connectionKeys = gatewayKeysFor(ipsecCfg)
 	}
@@ -353,7 +369,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 					"vpn", name, "detail", err.Error())
 				continue
 			}
-			return "", nil, nil, fmt.Errorf("vpn %s: %w", name, err)
+			return "", nil, nil, nil, fmt.Errorf("vpn %s: %w", name, err)
 		}
 
 		// #4298 (V-2): a proposal with `protocol ah` (Authentication Header)
@@ -473,7 +489,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 					"vpn", name, "detail", err.Error())
 				continue
 			}
-			return "", nil, nil, fmt.Errorf("vpn %s: %w", name, err)
+			return "", nil, nil, nil, fmt.Errorf("vpn %s: %w", name, err)
 		}
 		// Normalize the effective PSK before emitting the connection. A bad
 		// Junos $9$ value must leave this VPN out of the rendered set, so Apply
@@ -648,12 +664,34 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		// shared IKE parameters; later members contribute children and must
 		// agree on the single gateway PSK. Per-child settings ride on each
 		// childSelector.
+		passive := passiveVPNs[name]
 		dpd := deriveDPD(gw, vpn)
+		if passive && dpd.Action != "" {
+			// HA standby/non-owner RG (#19272): never restart or install a
+			// DPD trap while another cluster node owns this VPN's RG.
+			dpd.Action = "clear"
+		}
 		startAction := ""
-		if gw == nil || !responderOnlyGateway(gw) {
+		closeAction := ""
+		eagerImmediate := false
+		if !passive && (gw == nil || !responderOnlyGateway(gw)) {
 			switch vpn.EstablishTunnels {
 			case "immediately":
-				startAction = "start"
+				// #19272: strongSwan defaults to keyingtries = 1 (one
+				// retransmission sequence, ~165s) and close_action = none.
+				// With bare start_action = start, a peer/WAN outage longer
+				// than one sequence, a staggered boot, a peer-side DELETE,
+				// or HA takeover without SA sync leaves an always-on tunnel
+				// permanently down with no trap to revive it. Emit
+				// keyingtries = 0 on the connection so initial connect and
+				// restarts retry indefinitely, close_action = start on the
+				// child so peer-side DELETE re-initiates immediately without
+				// waiting for traffic, and start_action = trap|start so the
+				// kernel trap remains installed as a traffic-triggered
+				// backstop.
+				startAction = "trap|start"
+				closeAction = "start"
+				eagerImmediate = true
 			case "on-traffic", "":
 				startAction = "trap"
 			}
@@ -665,6 +703,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 			c.ESPLifetime = espLifetime
 			c.DFBit = vpn.DFBit
 			c.StartAction = startAction
+			c.CloseAction = closeAction
 			c.DPDAction = dpd.Action
 			c.IfID = ifID
 			enriched[i] = c
@@ -682,6 +721,12 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 			groups[connKey] = gc
 			groupOrder = append(groupOrder, connKey)
 			rendered[connKey] = true
+		}
+		if !passive {
+			gc.hasActive = true
+		}
+		if eagerImmediate {
+			gc.hasImmediate = true
 		}
 		gc.members = append(gc.members, name)
 		gc.children = append(gc.children, enriched...)
@@ -771,6 +816,9 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		}
 		if gc.dpdTimeout > 0 {
 			fmt.Fprintf(&b, "    dpd_timeout = %ds\n", gc.dpdTimeout)
+		}
+		if gc.hasImmediate {
+			b.WriteString("    keyingtries = 0\n")
 		}
 		b.WriteString("    local {\n")
 		fmt.Fprintf(&b, "      auth = %s\n", gc.authMethod)
@@ -863,6 +911,9 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 			if child.StartAction != "" {
 				fmt.Fprintf(&b, "        start_action = %s\n", child.StartAction)
 			}
+			if child.CloseAction != "" {
+				fmt.Fprintf(&b, "        close_action = %s\n", child.CloseAction)
+			}
 			if child.DPDAction != "" {
 				fmt.Fprintf(&b, "        dpd_action = %s\n", child.DPDAction)
 			}
@@ -922,7 +973,14 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 	}
 	b.WriteString("}\n")
 
-	return b.String(), rendered, renderedMembers, nil
+	passiveConns := make(map[string]bool)
+	for _, key := range groupOrder {
+		if !groups[key].hasActive {
+			passiveConns[key] = true
+		}
+	}
+
+	return b.String(), rendered, renderedMembers, passiveConns, nil
 }
 
 // pskValueBytes returns the raw key bytes strongSwan loads for pv (#19271):

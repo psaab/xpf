@@ -743,12 +743,14 @@ func TestGenerateConfig_IKEChain(t *testing.T) {
 		{"no NAT-T", []string{"connections", "gw1"}, "encap", "no"},
 		{"DPD", []string{"connections", "gw1"}, "dpd_delay", "10s"},
 		{"DPD timeout", []string{"connections", "gw1"}, "dpd_timeout", "50s"},
+		{"keying tries", []string{"connections", "gw1"}, "keyingtries", "0"},
 		{"local identity", []string{"connections", "gw1", "local"}, "id", `"@vpn.example.com"`},
 		{"remote identity", []string{"connections", "gw1", "remote"}, "id", `"203.0.113.1"`},
 		{"IKE proposal", []string{"connections", "gw1"}, "proposals", "aes256-sha256-modp2048"},
 		{"ESP proposal", []string{"connections", "gw1", "children", childName}, "esp_proposals", "aes256-sha256-modp2048"},
 		{"copy DF", []string{"connections", "gw1", "children", childName}, "copy_df", "yes"},
-		{"start action", []string{"connections", "gw1", "children", childName}, "start_action", "start"},
+		{"start action", []string{"connections", "gw1", "children", childName}, "start_action", "trap|start"},
+		{"close action", []string{"connections", "gw1", "children", childName}, "close_action", "start"},
 		{"DPD action", []string{"connections", "gw1", "children", childName}, "dpd_action", "restart"},
 		{"XFRM if_id", []string{"connections", "gw1", "children", childName}, "if_id_in", "1"},
 		{"PSK from IKE policy", []string{"secrets", "ike-gw1"}, "secret", `"secret123"`},
@@ -1050,13 +1052,13 @@ func TestGenerateConfig_EstablishTunnels(t *testing.T) {
 		},
 	}
 	tests := []struct {
-		mode, wantAction string
+		mode, wantAction, wantClose, wantTries string
 	}{
-		{"immediately", "start"},
-		{"on-traffic", "trap"},
+		{"immediately", "trap|start", "start", "0"},
+		{"on-traffic", "trap", "", ""},
 		// #14592: Junos defaults an absent establish-tunnels to on-traffic.
-		{"", "trap"},
-		{"responder-only", ""},
+		{"", "trap", "", ""},
+		{"responder-only", "", "", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.mode, func(t *testing.T) {
@@ -1064,11 +1066,23 @@ func TestGenerateConfig_EstablishTunnels(t *testing.T) {
 			doc := parseSwanctlDoc(t, m.generateConfig(cfg))
 			conn := doc.at(t, "connections", "tun")
 			conn.hasNoSetting(t, "start_action")
+			conn.hasNoSetting(t, "close_action")
+			if tt.wantTries == "" {
+				conn.hasNoSetting(t, "keyingtries")
+			} else {
+				conn.requireSetting(t, "keyingtries", tt.wantTries)
+			}
 			child := conn.at(t, "children", "tun")
+			child.hasNoSetting(t, "keyingtries")
 			if tt.wantAction == "" {
 				child.hasNoSetting(t, "start_action")
 			} else {
 				child.requireSetting(t, "start_action", tt.wantAction)
+			}
+			if tt.wantClose == "" {
+				child.hasNoSetting(t, "close_action")
+			} else {
+				child.requireSetting(t, "close_action", tt.wantClose)
 			}
 			if tt.mode == "on-traffic" {
 				// The on-traffic trap and XFRM interface must coexist so the
@@ -1878,8 +1892,13 @@ func TestGenerateConfig_ResponderOnlyGateway(t *testing.T) {
 			conn.requireSetting(t, "remote_addrs", "%any")
 			conn.at(t, "remote").requireSetting(t, "id", `"@dialin.example.com"`)
 			conn.requireSetting(t, "local_addrs", "203.0.113.5")
+			conn.hasNoSetting(t, "keyingtries")
+			conn.hasNoSetting(t, "start_action")
+			conn.hasNoSetting(t, "close_action")
 			child := conn.at(t, "children", "dyn")
 			child.hasNoSetting(t, "start_action")
+			child.hasNoSetting(t, "close_action")
+			child.hasNoSetting(t, "keyingtries")
 			child.requireSetting(t, "dpd_action", "clear")
 		})
 	}

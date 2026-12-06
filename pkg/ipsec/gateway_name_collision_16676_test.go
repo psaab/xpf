@@ -212,7 +212,7 @@ func TestGatewayNameCollisionInlinePrefixedGateway17731(t *testing.T) {
 
 	// A partial load keeping gateway connection siteA must not retain the
 	// refused inline VPN siteA merely because its VPN name matches that key.
-	subsetText, _, err := m.renderSubsetFile14589(cfg, "subset-generation", map[string]bool{"siteA": true})
+	subsetText, _, err := m.renderSubsetFile14589(cfg, "subset-generation", map[string]bool{"siteA": true}, nil)
 	if err != nil {
 		t.Fatalf("renderSubsetFile14589: %v", err)
 	}

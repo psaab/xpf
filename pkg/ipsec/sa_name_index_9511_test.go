@@ -305,12 +305,14 @@ func TestSANameIndexKeysEligibilityByVPNNotSanitizedName9511(t *testing.T) {
 	}
 }
 
-// An IKE SA with no child yet is published under its CONNECTION name. The index
-// attributes it to the VPN, but for a multi-selector VPN that name is not a child
-// section, so `swanctl --initiate --child site-a` cannot bring it up. This cell
-// pins both halves so the documented limitation cannot silently change shape.
+// An ESTABLISHED IKE SA with no child yet is published under its CONNECTION
+// name (#9511; transient CONNECTING IKE SAs are filtered out per #19272). The
+// index attributes it to the VPN, but for a multi-selector VPN that name is
+// not a child section, so `swanctl --initiate --child site-a` cannot bring it
+// up. This cell pins both halves so the documented limitation cannot silently
+// change shape.
 func TestActiveSANamesIKEOnlyRowPublishesTheConnectionName9511(t *testing.T) {
-	output := `site-a: #1, CONNECTING, IKEv2, 8f7c1c8e3a2b1234_i* 0000000000000000_r
+	output := `site-a: #1, ESTABLISHED, IKEv2, 8f7c1c8e3a2b1234_i* 0000000000000000_r
   local  '10.0.1.1' @ 10.0.1.1[500]
   remote '10.0.2.1' @ 10.0.2.1[500]
 `
