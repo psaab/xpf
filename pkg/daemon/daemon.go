@@ -543,6 +543,14 @@ type Daemon struct {
 	// to re-derive a fail that was active before the restart.
 	// Guarded by rpmMu.
 	rpmFirstReconcileDone bool
+	// rpmObservedRGPrimary records the last per-RG IsLocalPrimary snapshot
+	// observed by reconcileRPMMode (#19514). Tracking it alongside
+	// rpmEffective lets any reconcile path — ordinary reconcileRPM as well
+	// as reconcileRPMForHATransition — detect an RG false->true promotion
+	// from one point-in-time primaryship snapshot and trigger the takeover
+	// probe burst for newly un-gated ip-monitoring probes without spuriously
+	// bursting on non-promotion commits. Guarded by rpmMu.
+	rpmObservedRGPrimary map[int]bool
 	// probePinRetryEvery overrides the periodic pin-health cadence
 	// (tests); 0 = probePinRetryInterval.
 	probePinRetryEvery time.Duration

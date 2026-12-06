@@ -5435,7 +5435,12 @@ never lock an operator out of a remote box it manages.
   The first hash-gated apply of a process also bursts every
   ip-monitoring-referenced runnable probe (#16636, `rpmFirstReconcileDone`):
   a restarted daemon has no verdict and would otherwise render an empty
-  overlay for (successive-loss-1) x test-interval.
+  overlay for (successive-loss-1) x test-interval. `reconcileRPMMode` also
+  snapshots per-RG primaryship once per reconcile (`rpmObservedRGPrimary`,
+  #19514) so an ordinary `reconcileRPM` observing an RG `false -> true`
+  promotion ahead of the debounced `scheduleIPMonGating` callback still fires
+  `ApplyWithProbeBurst` for newly un-gated ip-monitoring probes on promoted
+  RGs instead of starting them at normal cadence and consuming the hash diff.
 - `daemon_ipmon.go` — `assembleFRRConfig` (the SOLE `frr.FullConfig`
   constructor, shared by the full apply path and the routes-only
   actuator) + `actuateRouteOverlay` (FRR re-render → snapshot publish

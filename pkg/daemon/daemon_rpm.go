@@ -132,6 +132,37 @@ func (d *Daemon) filterRPMForHAGating(cfg *config.Config) *config.RPMConfig {
 	if len(gating) == 0 {
 		return rpmCfg
 	}
+	return filterRPMForHAGatingWithPrimary(cfg, gating, d.snapshotRPMRGPrimary(cfg, gating))
+}
+
+// snapshotRPMRGPrimary captures one point-in-time IsLocalPrimary view for
+// every RG in cfg.Chassis.Cluster.RedundancyGroups and gating (#19514).
+// Taking one snapshot per reconcileRPMMode call guarantees that effective
+// probe filtering and RG promotion detection observe the exact same
+// primaryship state without a TOCTOU race between two IsLocalPrimary reads.
+func (d *Daemon) snapshotRPMRGPrimary(cfg *config.Config, gating map[probeTestKey]int) map[int]bool {
+	if d.cluster == nil || cfg == nil || cfg.Chassis.Cluster == nil {
+		return nil
+	}
+	primary := make(map[int]bool, len(cfg.Chassis.Cluster.RedundancyGroups))
+	for _, rg := range cfg.Chassis.Cluster.RedundancyGroups {
+		if rg != nil {
+			primary[rg.ID] = d.cluster.IsLocalPrimary(rg.ID)
+		}
+	}
+	for _, rgID := range gating {
+		if _, seen := primary[rgID]; !seen {
+			primary[rgID] = d.cluster.IsLocalPrimary(rgID)
+		}
+	}
+	return primary
+}
+
+func filterRPMForHAGatingWithPrimary(cfg *config.Config, gating map[probeTestKey]int, rgPrimary map[int]bool) *config.RPMConfig {
+	rpmCfg := cfg.Services.RPM
+	if rpmCfg == nil || rgPrimary == nil || len(gating) == 0 {
+		return rpmCfg
+	}
 
 	filtered := &config.RPMConfig{Probes: make(map[string]*config.RPMProbe, len(rpmCfg.Probes))}
 	droppedTests, droppedProbes := 0, 0
@@ -142,7 +173,7 @@ func (d *Daemon) filterRPMForHAGating(cfg *config.Config) *config.RPMConfig {
 		}
 		kept := make(map[string]*config.RPMTest, len(probe.Tests))
 		for testName, test := range probe.Tests {
-			if rgID, gated := gating[probeTestKey{name, testName}]; gated && !d.cluster.IsLocalPrimary(rgID) {
+			if rgID, gated := gating[probeTestKey{name, testName}]; gated && !rgPrimary[rgID] {
 				droppedTests++
 				continue
 			}
@@ -904,10 +935,33 @@ func (d *Daemon) reconcileRPMMode(cfg *config.Config, haTransition bool) bool {
 	d.rpmMu.Lock()
 	defer d.rpmMu.Unlock()
 
-	effective := d.effectiveRPMConfig(cfg)
+	var gating map[probeTestKey]int
+	var rgPrimary map[int]bool
+	effective := cfg.Services.RPM
+	if d.cluster != nil && cfg.Chassis.Cluster != nil {
+		gating = rpmProbeTestGating(cfg)
+		rgPrimary = d.snapshotRPMRGPrimary(cfg, gating)
+		effective = filterRPMForHAGatingWithPrimary(cfg, gating, rgPrimary)
+	}
+	promotedRGs := newlyPromotedRGs(d.rpmObservedRGPrimary, rgPrimary)
+
 	var burstProbeNames map[string]struct{}
 	if haTransition {
 		burstProbeNames = newlyEnabledIPMonProbeNames(cfg, d.rpmEffective, effective)
+	}
+	// #19514: an ordinary reconcileRPM arriving on applySem ahead of the
+	// debounced scheduleIPMonGating callback observes live IsLocalPrimary==true
+	// and brings newly un-gated probes into effective. Detecting the RG
+	// false->true edge from the same primaryship snapshot ensures whichever
+	// reconcile observes the promotion first fires ApplyWithProbeBurst,
+	// without spuriously bursting probes on non-promotion commits.
+	if len(promotedRGs) > 0 {
+		for name := range newlyEnabledPromotedIPMonProbeNames(cfg, d.rpmEffective, effective, gating, promotedRGs) {
+			if burstProbeNames == nil {
+				burstProbeNames = make(map[string]struct{})
+			}
+			burstProbeNames[name] = struct{}{}
+		}
 	}
 	// #16636: a freshly started process is in the same position as a
 	// newly promoted primary — it has no probe verdict at all, and
@@ -934,6 +988,7 @@ func (d *Daemon) reconcileRPMMode(cfg *config.Config, haTransition bool) bool {
 	applyPins := d.probePinApplyFn()
 	pins := routing.BuildProbePins(effective, rethMap)
 	d.rpmEffective, d.rpmRethMap = effective, rethMap
+	d.rpmObservedRGPrimary = rgPrimary
 	if h == d.activeRPMHash {
 		d.verifyProbePinsLocked(pins)
 		// Retain immediate hash-gated retries only for installer failures that
@@ -1029,6 +1084,74 @@ func newlyEnabledIPMonProbeNames(cfg *config.Config, previous, effective *config
 			continue
 		}
 		if probe, nowActive := effective.Probes[name]; !nowActive || probe == nil {
+			continue
+		}
+		if burst == nil {
+			burst = make(map[string]struct{})
+		}
+		burst[name] = struct{}{}
+	}
+	return burst
+}
+
+// newlyPromotedRGs reports redundancy groups that transitioned from an
+// explicitly observed non-primary state (false) to primary (true) between
+// consecutive reconcileRPMMode snapshots (#19514). RGs unseen in prev or
+// already primary in prev are excluded so new-RG or steady-primary commits
+// do not trigger spurious takeover bursts.
+func newlyPromotedRGs(prev, cur map[int]bool) map[int]struct{} {
+	if len(prev) == 0 || len(cur) == 0 {
+		return nil
+	}
+	var promoted map[int]struct{}
+	for rgID, nowPrimary := range cur {
+		if !nowPrimary {
+			continue
+		}
+		if wasPrimary, known := prev[rgID]; known && !wasPrimary {
+			if promoted == nil {
+				promoted = make(map[int]struct{})
+			}
+			promoted[rgID] = struct{}{}
+		}
+	}
+	return promoted
+}
+
+// newlyEnabledPromotedIPMonProbeNames reports ip-monitoring-referenced probes
+// that transitioned from absent in previous to active in effective AND have at
+// least one runnable test in effective gated on an RG in promotedRGs (#19514).
+// Keeping the check scoped to promotedRGs prevents a concurrent config commit
+// adding a probe on an already-primary RG from spuriously bursting.
+func newlyEnabledPromotedIPMonProbeNames(cfg *config.Config, previous, effective *config.RPMConfig, gating map[probeTestKey]int, promotedRGs map[int]struct{}) map[string]struct{} {
+	if cfg == nil || effective == nil || cfg.Services.IPMonitoring == nil || len(gating) == 0 || len(promotedRGs) == 0 {
+		return nil
+	}
+	var burst map[string]struct{}
+	for _, policy := range cfg.Services.IPMonitoring.Policies {
+		if policy == nil || policy.MatchRPMProbe == "" {
+			continue
+		}
+		name := policy.MatchRPMProbe
+		if previous != nil {
+			if _, wasActive := previous.Probes[name]; wasActive {
+				continue
+			}
+		}
+		probe, nowActive := effective.Probes[name]
+		if !nowActive || probe == nil {
+			continue
+		}
+		promoted := false
+		for testName := range probe.Tests {
+			if rgID, gated := gating[probeTestKey{name, testName}]; gated {
+				if _, ok := promotedRGs[rgID]; ok {
+					promoted = true
+					break
+				}
+			}
+		}
+		if !promoted {
 			continue
 		}
 		if burst == nil {
