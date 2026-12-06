@@ -476,3 +476,191 @@ fn idle_debug_updater_ages_active_flow_snapshots() {
         "operator binding snapshot must observe the aged-out active-flow count"
     );
 }
+
+fn seeded_worker_tx_counters_19537() -> crate::afxdp::worker::WorkerTxCounters {
+    // Explicit struct literal (no `..`) so adding a new field to
+    // `WorkerTxCounters` forces this test to cover it.
+    crate::afxdp::worker::WorkerTxCounters {
+        pending_direct_tx_packets: 2,
+        pending_copy_tx_packets: 3,
+        neighbor_retry_cross_umem_copies: 5,
+        pending_in_place_tx_packets: 7,
+        pending_in_place_vlan_push_desc_packets: 11,
+        pending_in_place_vlan_pop_desc_packets: 13,
+        pending_in_place_vlan_push_no_headroom_packets: 17,
+        pending_in_place_l2_memmove_fallback_packets: 19,
+        pending_direct_tx_no_frame_fallback_packets: 23,
+        pending_direct_tx_build_fallback_packets: 29,
+        pending_direct_tx_disallowed_fallback_packets: 31,
+    }
+}
+
+fn assert_all_worker_tx_counters_zero_19537(
+    counters: &crate::afxdp::worker::WorkerTxCounters,
+    label: &str,
+) {
+    let crate::afxdp::worker::WorkerTxCounters {
+        pending_direct_tx_packets,
+        pending_copy_tx_packets,
+        neighbor_retry_cross_umem_copies,
+        pending_in_place_tx_packets,
+        pending_in_place_vlan_push_desc_packets,
+        pending_in_place_vlan_pop_desc_packets,
+        pending_in_place_vlan_push_no_headroom_packets,
+        pending_in_place_l2_memmove_fallback_packets,
+        pending_direct_tx_no_frame_fallback_packets,
+        pending_direct_tx_build_fallback_packets,
+        pending_direct_tx_disallowed_fallback_packets,
+    } = *counters;
+    assert_eq!(pending_direct_tx_packets, 0, "{label}: pending_direct_tx_packets");
+    assert_eq!(pending_copy_tx_packets, 0, "{label}: pending_copy_tx_packets");
+    assert_eq!(
+        neighbor_retry_cross_umem_copies, 0,
+        "{label}: neighbor_retry_cross_umem_copies"
+    );
+    assert_eq!(
+        pending_in_place_tx_packets, 0,
+        "{label}: pending_in_place_tx_packets"
+    );
+    assert_eq!(
+        pending_in_place_vlan_push_desc_packets, 0,
+        "{label}: pending_in_place_vlan_push_desc_packets"
+    );
+    assert_eq!(
+        pending_in_place_vlan_pop_desc_packets, 0,
+        "{label}: pending_in_place_vlan_pop_desc_packets"
+    );
+    assert_eq!(
+        pending_in_place_vlan_push_no_headroom_packets, 0,
+        "{label}: pending_in_place_vlan_push_no_headroom_packets"
+    );
+    assert_eq!(
+        pending_in_place_l2_memmove_fallback_packets, 0,
+        "{label}: pending_in_place_l2_memmove_fallback_packets"
+    );
+    assert_eq!(
+        pending_direct_tx_no_frame_fallback_packets, 0,
+        "{label}: pending_direct_tx_no_frame_fallback_packets"
+    );
+    assert_eq!(
+        pending_direct_tx_build_fallback_packets, 0,
+        "{label}: pending_direct_tx_build_fallback_packets"
+    );
+    assert_eq!(
+        pending_direct_tx_disallowed_fallback_packets, 0,
+        "{label}: pending_direct_tx_disallowed_fallback_packets"
+    );
+}
+
+fn assert_snapshot_matches_seeded_tx_counters_19537(
+    snap: &BindingLiveSnapshot,
+    label: &str,
+) {
+    assert_eq!(snap.direct_tx_packets, 2, "{label}: direct_tx_packets");
+    assert_eq!(snap.copy_tx_packets, 3, "{label}: copy_tx_packets");
+    assert_eq!(
+        snap.neighbor_retry_cross_umem_copies, 5,
+        "{label}: neighbor_retry_cross_umem_copies"
+    );
+    assert_eq!(snap.in_place_tx_packets, 7, "{label}: in_place_tx_packets");
+    assert_eq!(
+        snap.in_place_vlan_push_desc_packets, 11,
+        "{label}: in_place_vlan_push_desc_packets"
+    );
+    assert_eq!(
+        snap.in_place_vlan_pop_desc_packets, 13,
+        "{label}: in_place_vlan_pop_desc_packets"
+    );
+    assert_eq!(
+        snap.in_place_vlan_push_no_headroom_packets, 17,
+        "{label}: in_place_vlan_push_no_headroom_packets"
+    );
+    assert_eq!(
+        snap.in_place_l2_memmove_fallback_packets, 19,
+        "{label}: in_place_l2_memmove_fallback_packets"
+    );
+    assert_eq!(
+        snap.direct_tx_no_frame_fallback_packets, 23,
+        "{label}: direct_tx_no_frame_fallback_packets"
+    );
+    assert_eq!(
+        snap.direct_tx_build_fallback_packets, 29,
+        "{label}: direct_tx_build_fallback_packets"
+    );
+    assert_eq!(
+        snap.direct_tx_disallowed_fallback_packets, 31,
+        "{label}: direct_tx_disallowed_fallback_packets"
+    );
+}
+
+/// #19537: pin that EVERY `WorkerTxCounters` field is drained (and reset to
+/// zero) by BOTH `publish_binding_debug_state_fields` and
+/// `publish_binding_debug_state`, and flows through `BindingLiveState::snapshot`
+/// and `BindingStatus` JSON serialization.
+#[test]
+fn every_worker_tx_counter_field_drains_into_live_state_and_snapshot_19537() {
+    // Path 1: field-split reap publish (`publish_binding_debug_state_fields`).
+    let mut timers = debug_state_test_timers();
+    timers.debug_state_counter = DEBUG_STATE_PUBLISH_MASK;
+    let live = BindingLiveState::new();
+    let mut tx_counters = seeded_worker_tx_counters_19537();
+    let mut flow_cache = crate::afxdp::FlowCache::new();
+    let mut cos_interfaces = crate::afxdp::FastMap::default();
+
+    publish_binding_debug_state_fields(
+        &mut timers,
+        &live,
+        &mut tx_counters,
+        &mut flow_cache,
+        &mut cos_interfaces,
+    );
+
+    assert_all_worker_tx_counters_zero_19537(&tx_counters, "fields-drain");
+    assert_snapshot_matches_seeded_tx_counters_19537(&live.snapshot(), "fields-drain");
+
+    // Second publish with zeroed local counters must not double-count.
+    timers.debug_state_counter = DEBUG_STATE_PUBLISH_MASK;
+    publish_binding_debug_state_fields(
+        &mut timers,
+        &live,
+        &mut tx_counters,
+        &mut flow_cache,
+        &mut cos_interfaces,
+    );
+    assert_snapshot_matches_seeded_tx_counters_19537(&live.snapshot(), "fields-drain-idempotent");
+
+    // Path 2: whole-binding publish (`publish_binding_debug_state`).
+    let mut binding = active_flow_debug_test_binding();
+    binding.tx_counters = seeded_worker_tx_counters_19537();
+    publish_binding_debug_state(&mut binding);
+
+    assert_all_worker_tx_counters_zero_19537(&binding.tx_counters, "full-drain");
+    let snap = binding.live.snapshot();
+    assert_snapshot_matches_seeded_tx_counters_19537(&snap, "full-drain");
+
+    // Wire JSON round-trip + skew-safe default when key is absent.
+    let status = crate::protocol::BindingStatus {
+        neighbor_retry_cross_umem_copies: snap.neighbor_retry_cross_umem_copies,
+        copy_tx_packets: snap.copy_tx_packets,
+        ..Default::default()
+    };
+    let wire = serde_json::to_string(&status).expect("serialize BindingStatus");
+    let decoded: crate::protocol::BindingStatus =
+        serde_json::from_str(&wire).expect("deserialize BindingStatus");
+    assert_eq!(decoded.neighbor_retry_cross_umem_copies, 5);
+    assert_eq!(decoded.copy_tx_packets, 3);
+
+    // Skew-safe default: deserialize a full BindingStatus JSON with the new
+    // key stripped (modeling an older helper/daemon on the wire).
+    let mut legacy_val =
+        serde_json::to_value(&status).expect("serialize BindingStatus to Value");
+    let removed = legacy_val
+        .as_object_mut()
+        .expect("BindingStatus serializes as JSON object")
+        .remove("neighbor_retry_cross_umem_copies");
+    assert_eq!(removed, Some(serde_json::json!(5)));
+    let legacy: crate::protocol::BindingStatus =
+        serde_json::from_value(legacy_val).expect("deserialize legacy BindingStatus without key");
+    assert_eq!(legacy.neighbor_retry_cross_umem_copies, 0);
+    assert_eq!(legacy.copy_tx_packets, 3);
+}

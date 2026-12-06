@@ -1771,6 +1771,7 @@ pub(crate) struct BindingLiveSnapshot {
     // `Coordinator::cos_no_owner_binding_drops_total()`.
     pub(crate) direct_tx_packets: u64,
     pub(crate) copy_tx_packets: u64,
+    pub(crate) neighbor_retry_cross_umem_copies: u64,
     pub(crate) in_place_tx_packets: u64,
     pub(crate) in_place_vlan_push_desc_packets: u64,
     pub(crate) in_place_vlan_pop_desc_packets: u64,

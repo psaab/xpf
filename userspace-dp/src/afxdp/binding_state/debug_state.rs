@@ -50,6 +50,73 @@ pub(in crate::afxdp) fn update_binding_debug_state(binding: &mut BindingWorker) 
     publish_binding_debug_state(binding);
 }
 
+#[inline]
+fn drain_tx_counter(target: &AtomicU64, pending: &mut u64) {
+    if *pending != 0 {
+        target.fetch_add(*pending, Ordering::Relaxed);
+        *pending = 0;
+    }
+}
+
+/// #19537: single exhaustive drain for every `WorkerTxCounters` field into its
+/// `BindingLiveState` atomic mirror. Destructuring `WorkerTxCounters` without
+/// `..` turns any future undrained counter into a compile error rather than a
+/// silent observability drop, and keeps `publish_binding_debug_state_fields`
+/// and `publish_binding_debug_state` in lockstep.
+fn drain_worker_tx_counters(
+    live: &BindingLiveState,
+    tx_counters: &mut crate::afxdp::worker::WorkerTxCounters,
+) {
+    let crate::afxdp::worker::WorkerTxCounters {
+        pending_direct_tx_packets,
+        pending_copy_tx_packets,
+        neighbor_retry_cross_umem_copies,
+        pending_in_place_tx_packets,
+        pending_in_place_vlan_push_desc_packets,
+        pending_in_place_vlan_pop_desc_packets,
+        pending_in_place_vlan_push_no_headroom_packets,
+        pending_in_place_l2_memmove_fallback_packets,
+        pending_direct_tx_no_frame_fallback_packets,
+        pending_direct_tx_build_fallback_packets,
+        pending_direct_tx_disallowed_fallback_packets,
+    } = tx_counters;
+    drain_tx_counter(&live.direct_tx_packets, pending_direct_tx_packets);
+    drain_tx_counter(&live.copy_tx_packets, pending_copy_tx_packets);
+    drain_tx_counter(
+        &live.neighbor_retry_cross_umem_copies,
+        neighbor_retry_cross_umem_copies,
+    );
+    drain_tx_counter(&live.in_place_tx_packets, pending_in_place_tx_packets);
+    drain_tx_counter(
+        &live.in_place_vlan_push_desc_packets,
+        pending_in_place_vlan_push_desc_packets,
+    );
+    drain_tx_counter(
+        &live.in_place_vlan_pop_desc_packets,
+        pending_in_place_vlan_pop_desc_packets,
+    );
+    drain_tx_counter(
+        &live.in_place_vlan_push_no_headroom_packets,
+        pending_in_place_vlan_push_no_headroom_packets,
+    );
+    drain_tx_counter(
+        &live.in_place_l2_memmove_fallback_packets,
+        pending_in_place_l2_memmove_fallback_packets,
+    );
+    drain_tx_counter(
+        &live.direct_tx_no_frame_fallback_packets,
+        pending_direct_tx_no_frame_fallback_packets,
+    );
+    drain_tx_counter(
+        &live.direct_tx_build_fallback_packets,
+        pending_direct_tx_build_fallback_packets,
+    );
+    drain_tx_counter(
+        &live.direct_tx_disallowed_fallback_packets,
+        pending_direct_tx_disallowed_fallback_packets,
+    );
+}
+
 /// #17186: field-split form for the fields reap path. Advances the cadence
 /// counter and, when it fires (~65 ms), runs the same publish the whole-
 /// binding `update_binding_debug_state` wrapper ran at the reap tail —
@@ -67,70 +134,7 @@ pub(in crate::afxdp) fn publish_binding_debug_state_fields(
     if !advance_debug_state_publish_counter(timers) {
         return;
     }
-    if tx_counters.pending_direct_tx_packets != 0 {
-        live.direct_tx_packets
-            .fetch_add(tx_counters.pending_direct_tx_packets, Ordering::Relaxed);
-        tx_counters.pending_direct_tx_packets = 0;
-    }
-    if tx_counters.pending_copy_tx_packets != 0 {
-        live.copy_tx_packets
-            .fetch_add(tx_counters.pending_copy_tx_packets, Ordering::Relaxed);
-        tx_counters.pending_copy_tx_packets = 0;
-    }
-    if tx_counters.pending_in_place_tx_packets != 0 {
-        live.in_place_tx_packets
-            .fetch_add(tx_counters.pending_in_place_tx_packets, Ordering::Relaxed);
-        tx_counters.pending_in_place_tx_packets = 0;
-    }
-    if tx_counters.pending_in_place_vlan_push_desc_packets != 0 {
-        live.in_place_vlan_push_desc_packets.fetch_add(
-            tx_counters.pending_in_place_vlan_push_desc_packets,
-            Ordering::Relaxed,
-        );
-        tx_counters.pending_in_place_vlan_push_desc_packets = 0;
-    }
-    if tx_counters.pending_in_place_vlan_pop_desc_packets != 0 {
-        live.in_place_vlan_pop_desc_packets.fetch_add(
-            tx_counters.pending_in_place_vlan_pop_desc_packets,
-            Ordering::Relaxed,
-        );
-        tx_counters.pending_in_place_vlan_pop_desc_packets = 0;
-    }
-    if tx_counters.pending_in_place_vlan_push_no_headroom_packets != 0 {
-        live.in_place_vlan_push_no_headroom_packets.fetch_add(
-            tx_counters.pending_in_place_vlan_push_no_headroom_packets,
-            Ordering::Relaxed,
-        );
-        tx_counters.pending_in_place_vlan_push_no_headroom_packets = 0;
-    }
-    if tx_counters.pending_in_place_l2_memmove_fallback_packets != 0 {
-        live.in_place_l2_memmove_fallback_packets.fetch_add(
-            tx_counters.pending_in_place_l2_memmove_fallback_packets,
-            Ordering::Relaxed,
-        );
-        tx_counters.pending_in_place_l2_memmove_fallback_packets = 0;
-    }
-    if tx_counters.pending_direct_tx_no_frame_fallback_packets != 0 {
-        live.direct_tx_no_frame_fallback_packets.fetch_add(
-            tx_counters.pending_direct_tx_no_frame_fallback_packets,
-            Ordering::Relaxed,
-        );
-        tx_counters.pending_direct_tx_no_frame_fallback_packets = 0;
-    }
-    if tx_counters.pending_direct_tx_build_fallback_packets != 0 {
-        live.direct_tx_build_fallback_packets.fetch_add(
-            tx_counters.pending_direct_tx_build_fallback_packets,
-            Ordering::Relaxed,
-        );
-        tx_counters.pending_direct_tx_build_fallback_packets = 0;
-    }
-    if tx_counters.pending_direct_tx_disallowed_fallback_packets != 0 {
-        live.direct_tx_disallowed_fallback_packets.fetch_add(
-            tx_counters.pending_direct_tx_disallowed_fallback_packets,
-            Ordering::Relaxed,
-        );
-        tx_counters.pending_direct_tx_disallowed_fallback_packets = 0;
-    }
+    drain_worker_tx_counters(live, tx_counters);
     // Flow-cache counters (same flush publish_binding_debug_state does).
     if flow_cache.hits != 0 {
         live.flow_cache_hits
@@ -188,7 +192,7 @@ pub(in crate::afxdp) fn update_binding_idle_debug_state(binding: &mut BindingWor
     publish_binding_debug_state(binding);
 }
 
-fn publish_binding_debug_state(binding: &mut BindingWorker) {
+pub(in crate::afxdp) fn publish_binding_debug_state(binding: &mut BindingWorker) {
     // #1771 §2.6: gauge snapshots of the per-binding neighbor maps.
     // `pending_neigh` is keyed per (egress_ifindex, next_hop) since
     // #1779 §2.2, so len() == distinct unresolved next-hops. The
@@ -203,114 +207,7 @@ fn publish_binding_debug_state(binding: &mut BindingWorker) {
         .live
         .neg_neigh_keys
         .store(binding.neg_neigh_cache.len() as u64, Ordering::Relaxed);
-    if binding.tx_counters.pending_direct_tx_packets != 0 {
-        binding.live.direct_tx_packets.fetch_add(
-            binding.tx_counters.pending_direct_tx_packets,
-            Ordering::Relaxed,
-        );
-        binding.tx_counters.pending_direct_tx_packets = 0;
-    }
-    if binding.tx_counters.pending_copy_tx_packets != 0 {
-        binding.live.copy_tx_packets.fetch_add(
-            binding.tx_counters.pending_copy_tx_packets,
-            Ordering::Relaxed,
-        );
-        binding.tx_counters.pending_copy_tx_packets = 0;
-    }
-    if binding.tx_counters.pending_in_place_tx_packets != 0 {
-        binding.live.in_place_tx_packets.fetch_add(
-            binding.tx_counters.pending_in_place_tx_packets,
-            Ordering::Relaxed,
-        );
-        binding.tx_counters.pending_in_place_tx_packets = 0;
-    }
-    if binding.tx_counters.pending_in_place_vlan_push_desc_packets != 0 {
-        binding.live.in_place_vlan_push_desc_packets.fetch_add(
-            binding.tx_counters.pending_in_place_vlan_push_desc_packets,
-            Ordering::Relaxed,
-        );
-        binding.tx_counters.pending_in_place_vlan_push_desc_packets = 0;
-    }
-    if binding.tx_counters.pending_in_place_vlan_pop_desc_packets != 0 {
-        binding.live.in_place_vlan_pop_desc_packets.fetch_add(
-            binding.tx_counters.pending_in_place_vlan_pop_desc_packets,
-            Ordering::Relaxed,
-        );
-        binding.tx_counters.pending_in_place_vlan_pop_desc_packets = 0;
-    }
-    if binding
-        .tx_counters
-        .pending_in_place_vlan_push_no_headroom_packets
-        != 0
-    {
-        binding
-            .live
-            .in_place_vlan_push_no_headroom_packets
-            .fetch_add(
-                binding
-                    .tx_counters
-                    .pending_in_place_vlan_push_no_headroom_packets,
-                Ordering::Relaxed,
-            );
-        binding
-            .tx_counters
-            .pending_in_place_vlan_push_no_headroom_packets = 0;
-    }
-    if binding
-        .tx_counters
-        .pending_in_place_l2_memmove_fallback_packets
-        != 0
-    {
-        binding.live.in_place_l2_memmove_fallback_packets.fetch_add(
-            binding
-                .tx_counters
-                .pending_in_place_l2_memmove_fallback_packets,
-            Ordering::Relaxed,
-        );
-        binding
-            .tx_counters
-            .pending_in_place_l2_memmove_fallback_packets = 0;
-    }
-    if binding
-        .tx_counters
-        .pending_direct_tx_no_frame_fallback_packets
-        != 0
-    {
-        binding.live.direct_tx_no_frame_fallback_packets.fetch_add(
-            binding
-                .tx_counters
-                .pending_direct_tx_no_frame_fallback_packets,
-            Ordering::Relaxed,
-        );
-        binding
-            .tx_counters
-            .pending_direct_tx_no_frame_fallback_packets = 0;
-    }
-    if binding.tx_counters.pending_direct_tx_build_fallback_packets != 0 {
-        binding.live.direct_tx_build_fallback_packets.fetch_add(
-            binding.tx_counters.pending_direct_tx_build_fallback_packets,
-            Ordering::Relaxed,
-        );
-        binding.tx_counters.pending_direct_tx_build_fallback_packets = 0;
-    }
-    if binding
-        .tx_counters
-        .pending_direct_tx_disallowed_fallback_packets
-        != 0
-    {
-        binding
-            .live
-            .direct_tx_disallowed_fallback_packets
-            .fetch_add(
-                binding
-                    .tx_counters
-                    .pending_direct_tx_disallowed_fallback_packets,
-                Ordering::Relaxed,
-            );
-        binding
-            .tx_counters
-            .pending_direct_tx_disallowed_fallback_packets = 0;
-    }
+    drain_worker_tx_counters(&binding.live, &mut binding.tx_counters);
     if binding.flow.flow_cache.hits != 0 {
         binding
             .live

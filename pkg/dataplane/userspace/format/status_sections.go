@@ -150,6 +150,7 @@ type statusSummaryAggregates struct {
 	kernelRXRingFull                  uint64
 	directTXPackets                   uint64
 	copyTXPackets                     uint64
+	neighborRetryCrossUMEMCopies      uint64
 	inPlaceTXPackets                  uint64
 	inPlaceVLANPushDescPackets        uint64
 	inPlaceVLANPopDescPackets         uint64
@@ -326,6 +327,7 @@ func aggregateStatusSummary(status userspace.ProcessStatus) statusSummaryAggrega
 		agg.kernelRXRingFull += binding.KernelRXRingFull
 		agg.directTXPackets += binding.DirectTXPackets
 		agg.copyTXPackets += binding.CopyTXPackets
+		agg.neighborRetryCrossUMEMCopies += binding.NeighborRetryCrossUMEMCopies
 		agg.inPlaceTXPackets += binding.InPlaceTXPackets
 		agg.inPlaceVLANPushDescPackets += binding.InPlaceVLANPushDescPackets
 		agg.inPlaceVLANPopDescPackets += binding.InPlaceVLANPopDescPackets
@@ -776,6 +778,9 @@ func writeTXPathCountersSection(b *strings.Builder, agg statusSummaryAggregates)
 	fmt.Fprintf(b, "  Kernel RX ring full:       %d\n", agg.kernelRXRingFull)
 	fmt.Fprintf(b, "  Direct TX packets:         %d\n", agg.directTXPackets)
 	fmt.Fprintf(b, "  Copy-path TX packets:      %d\n", agg.copyTXPackets)
+	if agg.neighborRetryCrossUMEMCopies != 0 {
+		fmt.Fprintf(b, "  Cross-UMEM neigh retries:  %d\n", agg.neighborRetryCrossUMEMCopies)
+	}
 	fmt.Fprintf(b, "  In-place TX packets:       %d\n", agg.inPlaceTXPackets)
 	fmt.Fprintf(b, "  In-place VLAN push desc:   %d\n", agg.inPlaceVLANPushDescPackets)
 	fmt.Fprintf(b, "  In-place VLAN pop desc:    %d\n", agg.inPlaceVLANPopDescPackets)

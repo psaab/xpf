@@ -215,6 +215,7 @@ type UserspaceSnapshot struct {
 	TxBytes                           uint64
 	DirectTXPackets                   uint64
 	CopyTXPackets                     uint64
+	NeighborRetryCrossUMEMCopies      uint64
 	InPlaceTXPackets                  uint64
 	DirectTXNoFrameFallbackPackets    uint64
 	DirectTXBuildFallbackPackets      uint64
@@ -643,6 +644,7 @@ func AggregateUserspaceSnapshot(kernelName string, status dpuserspace.ProcessSta
 		snap.TxBytes += binding.TXBytes
 		snap.DirectTXPackets += binding.DirectTXPackets
 		snap.CopyTXPackets += binding.CopyTXPackets
+		snap.NeighborRetryCrossUMEMCopies += binding.NeighborRetryCrossUMEMCopies
 		snap.InPlaceTXPackets += binding.InPlaceTXPackets
 		snap.DirectTXNoFrameFallbackPackets += binding.DirectTXNoFrameFallbackPackets
 		snap.DirectTXBuildFallbackPackets += binding.DirectTXBuildFallbackPackets
@@ -892,7 +894,7 @@ func RenderSingleInterface(w io.Writer, hostname, displayName, kernelName string
 		var (
 			usRxBps, usTxBps, usRxPps, usTxPps                                                            uint64
 			usRxBytesDelta, usTxBytesDelta, usRxPktsDelta, usTxPktsDelta                                  uint64
-			usDirectDelta, usCopyDelta, usInPlaceDelta                                                    uint64
+			usDirectDelta, usCopyDelta, usNeighborRetryCrossUMEMDelta, usInPlaceDelta                     uint64
 			usDirectNoFrameDelta, usDirectBuildDelta, usDirectDisallowedDelta                             uint64
 			usTxCompletionsDelta, usKernelRXDroppedDelta, usKernelRXInvalidDelta, usKernelRXRingFullDelta uint64
 			usPendingFillDelta, usSpareFillDelta, usFreeTXDelta                                           uint64
@@ -903,7 +905,7 @@ func RenderSingleInterface(w io.Writer, hostname, displayName, kernelName string
 			usSlowPathLocalDelta, usSlowPathMissingNeighborDelta                                          uint64
 			usSlowPathNoRouteDelta, usSlowPathNextTableDelta, usSlowPathBuildDelta                        uint64
 			usRxBytesReset, usTxBytesReset, usRxPktsReset, usTxPktsReset                                  bool
-			usDirectReset, usCopyReset, usInPlaceReset                                                    bool
+			usDirectReset, usCopyReset, usNeighborRetryCrossUMEMReset, usInPlaceReset                     bool
 			usDirectNoFrameReset, usDirectBuildReset, usDirectDisallowedReset                             bool
 			usTxCompletionsReset, usKernelRXDroppedReset, usKernelRXInvalidReset, usKernelRXRingFullReset bool
 			usPendingFillReset, usSpareFillReset, usFreeTXReset                                           bool
@@ -945,6 +947,7 @@ func RenderSingleInterface(w io.Writer, hostname, displayName, kernelName string
 			usTxPktsDelta, usTxPktsReset = deltaU64Rebase(snap.Userspace.TxPackets, &baseline.Userspace.TxPackets)
 			usDirectDelta, usDirectReset = deltaU64Rebase(snap.Userspace.DirectTXPackets, &baseline.Userspace.DirectTXPackets)
 			usCopyDelta, usCopyReset = deltaU64Rebase(snap.Userspace.CopyTXPackets, &baseline.Userspace.CopyTXPackets)
+			usNeighborRetryCrossUMEMDelta, usNeighborRetryCrossUMEMReset = deltaU64Rebase(snap.Userspace.NeighborRetryCrossUMEMCopies, &baseline.Userspace.NeighborRetryCrossUMEMCopies)
 			usInPlaceDelta, usInPlaceReset = deltaU64Rebase(snap.Userspace.InPlaceTXPackets, &baseline.Userspace.InPlaceTXPackets)
 			usDirectNoFrameDelta, usDirectNoFrameReset = deltaU64Rebase(snap.Userspace.DirectTXNoFrameFallbackPackets, &baseline.Userspace.DirectTXNoFrameFallbackPackets)
 			usDirectBuildDelta, usDirectBuildReset = deltaU64Rebase(snap.Userspace.DirectTXBuildFallbackPackets, &baseline.Userspace.DirectTXBuildFallbackPackets)
@@ -991,6 +994,7 @@ func RenderSingleInterface(w io.Writer, hostname, displayName, kernelName string
 			usTxPktsDelta, "pps", usTxPktsRateReset, usTxPktsReset)
 		writeDeltaLine(w, "  Direct TX packets:    %20d          [", snap.Userspace.DirectTXPackets, usDirectDelta, usDirectReset)
 		writeDeltaLine(w, "  Copy TX packets:      %20d          [", snap.Userspace.CopyTXPackets, usCopyDelta, usCopyReset)
+		writeDeltaLine(w, "  Cross-UMEM retries:   %20d          [", snap.Userspace.NeighborRetryCrossUMEMCopies, usNeighborRetryCrossUMEMDelta, usNeighborRetryCrossUMEMReset)
 		writeDeltaLine(w, "  In-place TX packets:  %20d          [", snap.Userspace.InPlaceTXPackets, usInPlaceDelta, usInPlaceReset)
 		writeDeltaLine(w, "  TX completions:       %20d          [", snap.Userspace.TxCompletions, usTxCompletionsDelta, usTxCompletionsReset)
 		writeDeltaLine(w, "  Kernel RX dropped:    %20d          [", snap.Userspace.KernelRXDropped, usKernelRXDroppedDelta, usKernelRXDroppedReset)

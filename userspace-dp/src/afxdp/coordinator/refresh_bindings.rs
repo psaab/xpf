@@ -268,6 +268,7 @@ fn copy_live_snapshot(binding: &mut BindingStatus, snap: BindingLiveSnapshot) {
     // operator-facing scope for this counter.
     binding.direct_tx_packets = snap.direct_tx_packets;
     binding.copy_tx_packets = snap.copy_tx_packets;
+    binding.neighbor_retry_cross_umem_copies = snap.neighbor_retry_cross_umem_copies;
     binding.in_place_tx_packets = snap.in_place_tx_packets;
     binding.in_place_vlan_push_desc_packets = snap.in_place_vlan_push_desc_packets;
     binding.in_place_vlan_pop_desc_packets = snap.in_place_vlan_pop_desc_packets;
@@ -554,6 +555,7 @@ fn zero_unbound_slot(binding: &mut BindingStatus) {
     binding.post_drain_backup_cos_drop_bytes = 0;
     binding.direct_tx_packets = 0;
     binding.copy_tx_packets = 0;
+    binding.neighbor_retry_cross_umem_copies = 0;
     binding.in_place_tx_packets = 0;
     binding.in_place_vlan_push_desc_packets = 0;
     binding.in_place_vlan_pop_desc_packets = 0;

@@ -1196,6 +1196,7 @@ pub(super) fn retry_pending_neigh(
         let mut forwarded = false;
         if target_idx == binding_index {
             binding.tx_pipeline.pending_tx_prepared.push_back(req);
+            bound_pending_tx_prepared(binding, shared_recycles);
             binding.tx_counters.pending_in_place_tx_packets += 1;
             binding
                 .tx_counters
@@ -1241,6 +1242,8 @@ pub(super) fn retry_pending_neigh(
             } else if let Some(bytes) =
                 area.slice(rewrite_result.offset as usize, rewrite_result.len as usize)
             {
+                #[cfg(any(test, feature = "debug-log"))]
+                let len = bytes.len();
                 target.tx_pipeline.pending_tx_local.push_back(TxRequest {
                     bytes: bytes.to_vec().into(),
                     expected_ports: req.expected_ports,
@@ -1254,8 +1257,16 @@ pub(super) fn retry_pending_neigh(
                     overlap_admissions: req.overlap_admissions.take(),
                     enqueue_ns: req.enqueue_ns,
                 });
+                bound_pending_tx_local(target);
                 forwarded = true;
+                target.tx_counters.pending_copy_tx_packets += 1;
                 target.tx_counters.neighbor_retry_cross_umem_copies += 1;
+                dbg_count! {
+                    dbg.enqueue_ok += 1;
+                    dbg.enqueue_copy += 1;
+                    dbg.tx_bytes_total += len as u64;
+                    dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                }
                 // The ingress descriptor is ours to recycle: the copy owns the
                 // bytes now, so the frame goes back to this binding's fill
                 // ring rather than riding a foreign recycle.

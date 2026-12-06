@@ -431,6 +431,7 @@ type BindingStatus struct {
 	MirrorDropsQueueFullCrossWorker   uint64 `json:"mirror_drops_queue_full_cross_worker,omitempty"`
 	DirectTXPackets                   uint64 `json:"direct_tx_packets,omitempty"`
 	CopyTXPackets                     uint64 `json:"copy_tx_packets,omitempty"`
+	NeighborRetryCrossUMEMCopies      uint64 `json:"neighbor_retry_cross_umem_copies,omitempty"`
 	InPlaceTXPackets                  uint64 `json:"in_place_tx_packets,omitempty"`
 	InPlaceVLANPushDescPackets        uint64 `json:"in_place_vlan_push_desc_packets,omitempty"`
 	InPlaceVLANPopDescPackets         uint64 `json:"in_place_vlan_pop_desc_packets,omitempty"`

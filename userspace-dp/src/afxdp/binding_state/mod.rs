@@ -54,6 +54,7 @@ mod tx_inbox;
 pub(in crate::afxdp) use debug_state::{
     DEBUG_STATE_PUBLISH_MASK, IDLE_DEBUG_STATE_PUBLISH_INTERVAL_NS,
     advance_debug_state_publish_counter, flush_v_min_scratches_into, idle_debug_state_publish_due,
+    publish_binding_debug_state,
 };
 pub(in crate::afxdp) use debug_state::{
     publish_binding_debug_state_fields, update_binding_debug_state,
@@ -756,6 +757,12 @@ pub(in crate::afxdp) struct BindingLiveState {
     pub(super) owner_profile_peer: OwnerProfilePeerWrites,
     pub(super) direct_tx_packets: AtomicU64,
     pub(super) copy_tx_packets: AtomicU64,
+    /// #8916 / #19537: deferred neighbor-retry frames that resolved to a target
+    /// binding on a distinct UMEM and fell back to a heap copy onto
+    /// `pending_tx_local`. Drained from
+    /// `WorkerTxCounters::neighbor_retry_cross_umem_copies` on the ~65ms debug
+    /// tick (Relaxed ordering; zero hot-path overhead).
+    pub(super) neighbor_retry_cross_umem_copies: AtomicU64,
     pub(super) in_place_tx_packets: AtomicU64,
     pub(super) in_place_vlan_push_desc_packets: AtomicU64,
     pub(super) in_place_vlan_pop_desc_packets: AtomicU64,
@@ -1099,9 +1106,13 @@ const _: [(); 64] = [(); std::mem::align_of::<BindingLiveState>()];
 // 48 bytes over the pre-#18656 values). The size grows by one 64-byte
 // alignment unit, 3072 -> 3136: the 48 bytes no longer fit the tail slack
 // (compiler-reported).
+// #19537 adds one unconditional u64 counter (`neighbor_retry_cross_umem_copies`)
+// ahead of both sentinels; offsets advance by 8 bytes (2944 -> 2952 and
+// 3073 -> 3081) while size stays 3136 (verified in both production and test
+// builds).
 const _: [(); 3136] = [(); std::mem::size_of::<BindingLiveState>()];
-const _: [(); 2944] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
-const _: [(); 3073] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
+const _: [(); 2952] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
+const _: [(); 3081] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
 
 impl BindingLiveState {
     pub(super) fn new() -> Self {
@@ -1299,6 +1310,7 @@ impl BindingLiveState {
             owner_profile_peer: OwnerProfilePeerWrites::new(),
             direct_tx_packets: AtomicU64::new(0),
             copy_tx_packets: AtomicU64::new(0),
+            neighbor_retry_cross_umem_copies: AtomicU64::new(0),
             in_place_tx_packets: AtomicU64::new(0),
             in_place_vlan_push_desc_packets: AtomicU64::new(0),
             in_place_vlan_pop_desc_packets: AtomicU64::new(0),

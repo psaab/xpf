@@ -1010,6 +1010,11 @@ pub(crate) struct BindingStatus {
     pub direct_tx_packets: u64,
     #[serde(rename = "copy_tx_packets", default)]
     pub copy_tx_packets: u64,
+    /// #8916 / #19537: deferred neighbor-retry frames that fell back to a
+    /// heap copy because the resolved target binding did not share the
+    /// ingress UMEM.
+    #[serde(rename = "neighbor_retry_cross_umem_copies", default)]
+    pub neighbor_retry_cross_umem_copies: u64,
     #[serde(rename = "in_place_tx_packets", default)]
     pub in_place_tx_packets: u64,
     #[serde(rename = "in_place_vlan_push_desc_packets", default)]

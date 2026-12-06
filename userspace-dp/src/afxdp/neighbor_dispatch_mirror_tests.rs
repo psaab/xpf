@@ -1518,3 +1518,254 @@
             "a live-table retry must not arm the purge walk"
         );
     }
+
+    // =======================================================================
+    // #19537: cross-UMEM neighbor-retry copy fallback observability & bounding
+    // =======================================================================
+
+    fn dummy_local_tx_request_19537() -> TxRequest {
+        TxRequest {
+            bytes: vec![0u8; 64].into(),
+            expected_ports: None,
+            expected_addr_family: libc::AF_INET as u8,
+            expected_protocol: PROTO_UDP,
+            flow_key: None,
+            egress_ifindex: 80,
+            cos_queue_id: None,
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: 0,
+        }
+    }
+
+    #[test]
+    fn neighbor_retry_cross_umem_copy_publishes_via_debug_state_fields_and_bounds_queue_19537() {
+        let mut bindings = cross_binding_fixture_8916(false);
+        assert!(
+            !bindings[1].umem.shares_allocation_with(&bindings[0].umem),
+            "NON-VACUITY: ingress and egress bindings must have distinct UMEMs"
+        );
+        // Cap target pending_tx_local and pre-fill to capacity so the #8916
+        // cross-UMEM copy push exercises bound_pending_tx_local(target).
+        bindings[1].tx_pipeline.max_pending_tx = 2;
+        bindings[1]
+            .tx_pipeline
+            .pending_tx_local
+            .push_back(dummy_local_tx_request_19537());
+        bindings[1]
+            .tx_pipeline
+            .pending_tx_local
+            .push_back(dummy_local_tx_request_19537());
+
+        sweep_two_8916(&mut bindings, 1_300_000_000);
+
+        assert!(
+            bindings[1].tx_pipeline.pending_tx_local.len()
+                <= bindings[1].tx_pipeline.max_pending_tx,
+            "#19537: cross-UMEM copy retry must bound pending_tx_local to max_pending_tx"
+        );
+        assert_eq!(bindings[1].tx_pipeline.pending_tx_local.len(), 2);
+        assert_eq!(bindings[1].telemetry.dbg_bound_pending_overflow, 1);
+        assert_eq!(
+            bindings[1]
+                .live
+                .pending_tx_local_overflow_drops
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(bindings[1].live.tx_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            bindings[1].tx_counters.neighbor_retry_cross_umem_copies, 1,
+            "#19537: local cross-UMEM retry counter must increment before drain"
+        );
+        assert_eq!(
+            bindings[1].tx_counters.pending_copy_tx_packets, 1,
+            "#19537: cross-UMEM retry copy must also count in pending_copy_tx_packets"
+        );
+
+        // Trigger the ~65ms field-split debug-state drain.
+        let target = &mut bindings[1];
+        target.timers.debug_state_counter =
+            crate::afxdp::binding_state::DEBUG_STATE_PUBLISH_MASK;
+        crate::afxdp::binding_state::publish_binding_debug_state_fields(
+            &mut target.timers,
+            &target.live,
+            &mut target.tx_counters,
+            &mut target.flow.flow_cache,
+            &mut target.cos.cos_interfaces,
+        );
+
+        assert_eq!(
+            bindings[1].tx_counters.neighbor_retry_cross_umem_copies, 0,
+            "#19537: local neighbor_retry_cross_umem_copies must reset to 0 after drain"
+        );
+        assert_eq!(
+            bindings[1].tx_counters.pending_copy_tx_packets, 0,
+            "#19537: local pending_copy_tx_packets must reset to 0 after drain"
+        );
+        let snap = bindings[1].live.snapshot();
+        assert_eq!(
+            snap.neighbor_retry_cross_umem_copies, 1,
+            "#19537: publish_binding_debug_state_fields must publish neighbor_retry_cross_umem_copies"
+        );
+        assert_eq!(
+            snap.copy_tx_packets, 1,
+            "#19537: publish_binding_debug_state_fields must publish copy_tx_packets"
+        );
+    }
+
+    #[test]
+    fn neighbor_retry_cross_umem_copy_publishes_via_publish_binding_debug_state_19537() {
+        let mut bindings = cross_binding_fixture_8916(false);
+        assert!(
+            !bindings[1].umem.shares_allocation_with(&bindings[0].umem),
+            "NON-VACUITY: ingress and egress bindings must have distinct UMEMs"
+        );
+        bindings[1].tx_pipeline.max_pending_tx = 1;
+        bindings[1]
+            .tx_pipeline
+            .pending_tx_local
+            .push_back(dummy_local_tx_request_19537());
+
+        sweep_two_8916(&mut bindings, 1_300_000_000);
+
+        assert!(
+            bindings[1].tx_pipeline.pending_tx_local.len()
+                <= bindings[1].tx_pipeline.max_pending_tx,
+            "#19537: cross-UMEM copy retry must bound pending_tx_local to max_pending_tx"
+        );
+        assert_eq!(bindings[1].tx_pipeline.pending_tx_local.len(), 1);
+        assert_eq!(bindings[1].tx_counters.neighbor_retry_cross_umem_copies, 1);
+        assert_eq!(bindings[1].tx_counters.pending_copy_tx_packets, 1);
+
+        crate::afxdp::binding_state::publish_binding_debug_state(&mut bindings[1]);
+
+        assert_eq!(
+            bindings[1].tx_counters.neighbor_retry_cross_umem_copies, 0,
+            "#19537: publish_binding_debug_state must reset local neighbor_retry_cross_umem_copies"
+        );
+        assert_eq!(
+            bindings[1].tx_counters.pending_copy_tx_packets, 0,
+            "#19537: publish_binding_debug_state must reset local pending_copy_tx_packets"
+        );
+        let snap = bindings[1].live.snapshot();
+        assert_eq!(
+            snap.neighbor_retry_cross_umem_copies, 1,
+            "#19537: publish_binding_debug_state must surface neighbor_retry_cross_umem_copies"
+        );
+        assert_eq!(
+            snap.copy_tx_packets, 1,
+            "#19537: publish_binding_debug_state must surface copy_tx_packets"
+        );
+    }
+
+    #[test]
+    fn neighbor_retry_same_binding_bounds_pending_tx_prepared_19537() {
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, 0, 11, 0)];
+        let frame = build_ipv4_test_packet(0);
+        let meta = pending_neighbor_meta(frame.len());
+        {
+            let area = bindings[0].umem.area();
+            unsafe { area.slice_mut_unchecked(0, frame.len()) }
+                .expect("umem slice for test frame")
+                .copy_from_slice(&frame);
+        }
+        let nh = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
+        let mut decision = resolved_neighbor_decision(nh);
+        // Route back out the same binding (target_idx == binding_index).
+        decision.resolution.tx_ifindex = 11;
+        push_pending(
+            &mut bindings[0],
+            PendingNeighPacket {
+                addr: 0,
+                desc: XdpDesc {
+                    addr: 0,
+                    len: frame.len() as u32,
+                    options: 0,
+                },
+                meta,
+                fabric_ingress_zone: None,
+                decision,
+                flow_key: None,
+                queued_ns: 1_000_000_000,
+                probe_attempts: 0,
+            },
+        );
+        // Cap pending_tx_prepared to 1 and pre-fill it with an existing entry.
+        bindings[0].tx_pipeline.max_pending_tx = 1;
+        bindings[0]
+            .tx_pipeline
+            .pending_tx_prepared
+            .push_back(PreparedTxRequest {
+                offset: 4096,
+                len: 64,
+                recycle: PreparedTxRecycle::fill_on_slot(0, 4096, 4096),
+                expected_ports: None,
+                expected_addr_family: libc::AF_INET as u8,
+                expected_protocol: PROTO_UDP,
+                flow_key: None,
+                egress_ifindex: 80,
+                cos_queue_id: None,
+                dscp_rewrite: None,
+                mirror_clone: false,
+                overlap_admissions: None,
+                enqueue_ns: 0,
+            });
+
+        let forwarding = ForwardingState::default();
+        let lookup = WorkerBindingLookup::from_bindings(&bindings);
+        let mirror_targets = MirrorTargetMap::default();
+        let mut shared_recycles = Vec::new();
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
+        dynamic_neighbors.insert((80, nh), NeighborEntry { mac: [0x02, 0, 0, 0, 0, 0x11] });
+        let area = bindings[0].umem.area() as *const MmapArea;
+        let (left, rest) = bindings.split_at_mut(0);
+        let (binding, right) = rest.split_first_mut().expect("binding");
+        let recent_exceptions = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::afxdp::ExceptionEventRing::new(),
+        ));
+        let mut retry_dbg = crate::afxdp::DebugPollCounters::default();
+        retry_pending_neigh(
+            binding,
+            left,
+            0,
+            right,
+            &lookup,
+            &mirror_targets,
+            &forwarding,
+            &dynamic_neighbors,
+            None,
+            1_300_000_000,
+            unsafe { &*area },
+            &mut shared_recycles,
+            None,
+            &mut BatchCounters::default(),
+            &recent_exceptions,
+            &mut retry_dbg,
+        );
+
+        assert!(
+            bindings[0].tx_pipeline.pending_tx_prepared.len()
+                <= bindings[0].tx_pipeline.max_pending_tx,
+            "#19537: same-binding retry must bound pending_tx_prepared to max_pending_tx"
+        );
+        assert_eq!(bindings[0].tx_pipeline.pending_tx_prepared.len(), 1);
+        assert_eq!(bindings[0].telemetry.dbg_bound_pending_overflow, 1);
+        assert_eq!(
+            bindings[0]
+                .live
+                .pending_tx_local_overflow_drops
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(bindings[0].live.tx_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(bindings[0].tx_counters.pending_in_place_tx_packets, 1);
+        assert!(
+            bindings[0]
+                .tx_pipeline
+                .pending_fill_frames
+                .contains(&4096),
+            "#19537: evicted prepared frame must be recycled to pending_fill_frames"
+        );
+    }

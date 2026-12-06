@@ -305,6 +305,9 @@ impl BindingLiveState {
             // snapshotted here because it is not exposed per-binding.
             direct_tx_packets: self.direct_tx_packets.load(Ordering::Relaxed),
             copy_tx_packets: self.copy_tx_packets.load(Ordering::Relaxed),
+            neighbor_retry_cross_umem_copies: self
+                .neighbor_retry_cross_umem_copies
+                .load(Ordering::Relaxed),
             in_place_tx_packets: self.in_place_tx_packets.load(Ordering::Relaxed),
             in_place_vlan_push_desc_packets: self
                 .in_place_vlan_push_desc_packets

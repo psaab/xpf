@@ -2,12 +2,12 @@
 //! `pending_direct_tx_*_fallback_*` packet counters out of
 //! `BindingWorker` into a dedicated `WorkerTxCounters` sub-struct.
 //!
-//! These six counters track the disposition of TX-bound packets
-//! (direct, copy, in-place) and the three fallback paths the direct
-//! TX engine takes when the fast-path is unavailable. They're
+//! These counters track the disposition of TX-bound packets
+//! (direct, copy, neighbor-retry cross-UMEM copy, in-place, in-place L2
+//! rewrites, and the three direct-TX fallback paths). They are
 //! incremented from the descriptor loop and the TX dispatch
-//! pipeline, then drained to the `BindingLiveState` atomics on the
-//! per-second debug tick.
+//! pipeline, then exhaustively drained to the `BindingLiveState`
+//! atomics on the ~65ms debug tick (`drain_worker_tx_counters`).
 //!
 //! Pure structural extraction: capacities and access semantics
 //! unchanged from master pre-Phase-4. Field names preserved so the
