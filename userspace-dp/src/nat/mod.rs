@@ -242,6 +242,10 @@ mod tests_16011;
 #[cfg(test)]
 #[path = "tests_16035.rs"]
 mod tests_16035;
+// #19245: large pools retain zero recycle-ring tokens and free in O(1).
+#[cfg(test)]
+#[path = "tests_19245.rs"]
+mod tests_19245;
 // #17028: persistent-lease join/retire parity across all six modes.
 #[cfg(test)]
 #[path = "tests_join_parity_17028.rs"]

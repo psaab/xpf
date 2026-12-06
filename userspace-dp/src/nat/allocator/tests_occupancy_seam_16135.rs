@@ -13,7 +13,7 @@
 //! these at compile time; changing FIFO/atomic behaviour breaks them at
 //! run time.
 
-use super::occupancy::AddressOccupancy;
+use super::occupancy::{AddressOccupancy, RecycleRing, SMALL_POOL_QUARANTINE_MAX_RANGE};
 
 #[test]
 fn occupancy_seam_claims_fresh_then_recycles_fifo_16135() {
@@ -133,4 +133,106 @@ fn collision_requeue_keeps_dedup_bit_16035() {
         None,
         "no duplicate token may remain for the same port"
     );
+}
+
+/// #19245 occupancy seam: a full default-range (1024..=65535, 64,512 ports)
+/// `AddressOccupancy` retains ZERO recycle-ring tokens, allocates ZERO
+/// recycle-ring heap bytes, and performs ZERO `recycle` mutex acquisitions
+/// after warming every port via claim+free. Also pins the 16-byte inline
+/// `RecycleRing` footprint and small-pool O(1) quarantine lookup/stamp refresh
+/// at the 256-port ceiling.
+#[test]
+fn occupancy_recycle_ring_size_and_direct_push_o1_19245() {
+    assert!(
+        std::mem::size_of::<RecycleRing>() <= 16,
+        "#19245: RecycleRing inline footprint must stay <= 16 bytes, got {} bytes",
+        std::mem::size_of::<RecycleRing>()
+    );
+
+    const DEFAULT_RANGE: u32 = 64_512;
+    let occ = AddressOccupancy::new(1024, DEFAULT_RANGE);
+    let mut claimed = Vec::with_capacity(DEFAULT_RANGE as usize);
+    for k in 0..u64::from(DEFAULT_RANGE) {
+        claimed.push(
+            occ.claim_seeded(k, 0x19245)
+                .expect("fresh default-range port"),
+        );
+    }
+    assert_eq!(occ.occupied_count(), DEFAULT_RANGE as usize);
+    assert_eq!(occ.claim_seeded(999_999, 0x19245), None);
+
+    // Free every single port once (normal warm-up).
+    for (idx, &port) in claimed.iter().enumerate() {
+        assert!(occ.free_recycle_at(port, T0 + idx as u64));
+    }
+    assert_eq!(occ.occupied_count(), 0);
+    assert_eq!(
+        occ.recycle_lock_acquisitions
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "#19245: large-range claim/free must never acquire the recycle mutex"
+    );
+    {
+        let mut ring = occ.recycle.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            ring.len(),
+            0,
+            "#19245: large-range warm-up must retain zero recycle tokens"
+        );
+        assert_eq!(
+            ring.heap_bytes(),
+            0,
+            "#19245: large-range recycle ring must allocate zero heap bytes (#6812 budget)"
+        );
+        // Direct push_at on a large range is also a zero-alloc O(1) no-op.
+        assert!(!ring.push_at(1024, Some(0), T0 + 1));
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.heap_bytes(), 0);
+    }
+
+    // Small-pool ceiling (`range == SMALL_POOL_QUARANTINE_MAX_RANGE == 256`):
+    // repeat frees refresh stamps in O(1) and quarantine checks stay exact.
+    let small = AddressOccupancy::new(1024, SMALL_POOL_QUARANTINE_MAX_RANGE);
+    let mut small_ports = Vec::with_capacity(SMALL_POOL_QUARANTINE_MAX_RANGE as usize);
+    for k in 0..u64::from(SMALL_POOL_QUARANTINE_MAX_RANGE) {
+        small_ports.push(small.claim_seeded(k, 0x19245).expect("small port"));
+    }
+    for &p in &small_ports {
+        assert!(small.free_recycle_at(p, T0));
+    }
+    // Re-claim out-of-band and re-free every port at T0 + 30s (repeat-free
+    // stamp refresh on every single slot in a full 256-slot small ring).
+    for &p in &small_ports {
+        assert!(small.reserve(p));
+        assert!(small.free_recycle_at(p, T0 + 30_000_000_000));
+    }
+    assert!(
+        small
+            .recycle_lock_acquisitions
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= u64::from(SMALL_POOL_QUARANTINE_MAX_RANGE) * 3,
+        "non-vacuous control: small-pool claims and frees must exercise the recycle mutex"
+    );
+    {
+        let ring = small.recycle.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(ring.len(), SMALL_POOL_QUARANTINE_MAX_RANGE as usize);
+    }
+    assert!(small.port_quarantined(small_ports[0], T0 + QUARANTINE_NS));
+    assert!(small.port_quarantined(small_ports[0], T0 + 30_000_000_000 + QUARANTINE_NS - 1));
+    assert!(!small.port_quarantined(small_ports[0], T0 + 30_000_000_000 + QUARANTINE_NS));
+    assert_eq!(
+        small.claim_seeded_filtered_at(
+            0,
+            0x19245,
+            &|_| false,
+            T0 + 30_000_000_000 + QUARANTINE_NS - 1
+        ),
+        None
+    );
+    let reclaimed = small
+        .claim_seeded_filtered_at(0, 0x19245, &|_| false, T0 + 30_000_000_000 + QUARANTINE_NS)
+        .expect("small port must be reclaimable once refreshed quarantine expires");
+    // Claiming clears the port's quarantine stamp so an immediately following
+    // unpublished free (stamp 0) cannot inherit a stale quarantine window.
+    assert!(!small.port_quarantined(reclaimed, T0 + 30_000_000_000));
 }

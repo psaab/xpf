@@ -3449,11 +3449,46 @@ impl PortAllocator {
                 .recycle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .queue
-                .iter()
-                .map(|&(port, _)| port)
-                .collect(),
+                .ports(),
             None => Vec::new(),
+        }
+    }
+
+    /// Test-only (#19245): current token count in the recycle ring for `addr_index`.
+    #[cfg(test)]
+    pub(super) fn debug_recycle_ring_len(&self, addr_index: usize) -> usize {
+        match self.shared.occupancy.get(addr_index) {
+            Some(occ) => occ
+                .recycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            None => 0,
+        }
+    }
+
+    /// Test-only (#19245): heap bytes allocated by the recycle ring for `addr_index`.
+    #[cfg(test)]
+    pub(super) fn debug_recycle_ring_heap_bytes(&self, addr_index: usize) -> usize {
+        match self.shared.occupancy.get(addr_index) {
+            Some(occ) => occ
+                .recycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .heap_bytes(),
+            None => 0,
+        }
+    }
+
+    /// Test-only (#19245): count of `AddressOccupancy::recycle` mutex
+    /// acquisitions on production occupancy paths for `addr_index`.
+    /// Strictly 0 on large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`);
+    /// non-zero on small ranges (`<= SMALL_POOL_QUARANTINE_MAX_RANGE`).
+    #[cfg(test)]
+    pub(super) fn debug_recycle_lock_acquisitions(&self, addr_index: usize) -> u64 {
+        match self.shared.occupancy.get(addr_index) {
+            Some(occ) => occ.recycle_lock_acquisitions.load(Ordering::Relaxed),
+            None => 0,
         }
     }
 

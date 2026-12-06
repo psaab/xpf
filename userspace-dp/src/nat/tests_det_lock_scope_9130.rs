@@ -464,11 +464,11 @@ fn an_idempotency_race_gives_the_claimed_port_back_recycled_9130() {
         0,
         "the loser must give its claimed port back"
     );
-    assert_eq!(
-        alloc.debug_recycled_ports(0).len(),
-        1,
-        "#14625: the give-back recycles (bounded ring; a later PAT phase on \
-         this reused allocator needs the token). Queue holds {:?}",
+    assert!(
+        alloc.debug_recycled_ports(0).is_empty(),
+        "#19245: large pools (range 1024 > SMALL_POOL_QUARANTINE_MAX_RANGE) \
+         retain zero recycle-ring tokens; #16011's keyed bitmap probe reaches \
+         every cleared bit directly. Queue holds {:?}",
         alloc.debug_recycled_ports(0)
     );
 }

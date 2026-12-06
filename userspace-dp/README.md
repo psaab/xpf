@@ -300,13 +300,20 @@ logging rules, not these specific hot-path constants.
     and `free_recycle` clears the bit AND queues the token under the same
     per-address mutex `claim` holds, so the test is exact with respect to
     the ring the claimer is about to walk rather than a hint.
-  - **Length.** `RecycleRing` pairs the `VecDeque` with a per-offset
-    "already queued" bitset, so a port holds at most ONE token and the
-    ring is bounded by the address's port `range`. Without it the retain
-    policy mints duplicates: a retained token means the bit was set at pop
-    time, and when that occupant later releases through `free_recycle` the
-    `1 -> 0` transition queues a SECOND token for the same port. That grew
-    per churn cycle, past `range`, forever.
+  - **Length & large-pool bypass (#7174 M13, #19245).** `RecycleRing`
+    retains tokens ONLY for small ranges (`range <=
+    SMALL_POOL_QUARANTINE_MAX_RANGE`, 256 ports), where `#16035`
+    quarantine applies. On large ranges (`range > 256`), `#16011`'s
+    exhaustive keyed bitmap probe claims every clear bit directly from
+    `AddressOccupancy::words`, so `free_recycle_at` clears the bit
+    lock-free without acquiring `self.recycle` or retaining ring tokens
+    — keeping per-slot memory strictly within `#6812`'s 1 bit/slot
+    budget and eliminating the `#16035` repeat-free linear queue scan
+    under the pool-wide `live` write lock. On small ranges, `RecycleRing`
+    lazily boxes its small-pool state (`VecDeque<u16>`, 4-word inline
+    dedup bitset, and direct-indexed `freed_at: Vec<u64>`) so a port
+    holds at most ONE token and both repeat-free stamp updates and
+    quarantine checks stay O(1) with zero linear scans.
   Fail-on-revert:
   `pool_snat_exhausted_address_does_not_walk_recycle_fifo_7174_m13`,
   `pool_snat_partially_occupied_address_still_scans_recycle_fifo_7174_m13`

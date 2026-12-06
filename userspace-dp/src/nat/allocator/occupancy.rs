@@ -110,49 +110,33 @@ pub(in crate::nat::allocator) const PAT_PORT_QUARANTINE_NS: u64 = 60_000_000_000
 /// at any churn rate the pool can sustain without exhausting.
 pub(in crate::nat::allocator) const SMALL_POOL_QUARANTINE_MAX_RANGE: u32 = 256;
 
-/// #7174 (M13): the FIFO recycle ring plus a per-offset "already queued" bitset,
-/// held together under ONE mutex so a port can hold AT MOST ONE token.
-///
-/// Without the bitset the queue grows without bound across HA role churn, and
-/// the growth is NOT the mechanism M13's title names. The retain policy
-/// (`claim` re-queues a token whose bit was set at pop time, 062-10) is what
-/// creates the duplicate: the port is occupied, so its token goes back; when the
-/// occupant later releases through `free_recycle` the `1 -> 0` transition pushes
-/// a SECOND token for the same port. Repeat per churn cycle and the queue
-/// exceeds the address's whole port `range` — unbounded memory, and every
-/// duplicate is one more pop the recycled phase has to walk.
-///
-/// With the bitset the queue length is bounded by `range` structurally: a push
-/// for an already-queued offset is dropped, and the token that IS queued is
-/// equally good (the FIFO holds ports, not identities).
+const SMALL_POOL_QUARANTINE_WORDS: usize = (SMALL_POOL_QUARANTINE_MAX_RANGE as usize).div_ceil(64);
+
+/// Heap-allocated small-pool recycle + quarantine state, allocated lazily
+/// ONLY when `range <= SMALL_POOL_QUARANTINE_MAX_RANGE` (`<= 256` ports) and
+/// at least one port is queued (#19245).
 #[derive(Debug)]
-pub(in crate::nat::allocator) struct RecycleRing {
-    /// FIFO tokens: `(port, freed_at_ns)`. `freed_at_ns` is the
-    /// caller-supplied monotonic time of the free that queued the
-    /// token (0 for tokens injected without a clock — test seams; the
-    /// collision-retain re-queue preserves the ORIGINAL free time so a
-    /// retained token does not restart its #16035 quarantine).
-    pub(in crate::nat::allocator) queue: VecDeque<(u16, u64)>,
-    /// One bit per in-range offset: set iff a token for that offset is in
-    /// `queue`. Sized like `AddressOccupancy::words`, but allocated LAZILY on
-    /// the first push: a pool may declare up to `MAX_POOL_PREFIX_HOSTS`
-    /// addresses and every one of them already carries a `words` bitmap, so
-    /// sizing this one eagerly would double a per-ADDRESS allocation for every
-    /// address in the pool — including the ones that never recycle a port.
-    /// Empty means "nothing has ever been queued here", which is exactly when
-    /// no dedup state is needed.
-    queued: Vec<u64>,
-    /// `queued`'s length once allocated, kept because `push` is the only place
-    /// that can allocate it and it has no other route to `range`.
-    nwords: usize,
+struct SmallRecycleState {
+    /// FIFO tokens (`port`) for small ranges (`<= 256` ports). Bounded by
+    /// `range` via `queued` dedup bitset; max 256 * 2 B = 512 B.
+    queue: VecDeque<u16>,
+    /// One bit per in-range offset (`range <= 256` -> 4 `u64` words = 32 B
+    /// inline, zero extra heap allocation).
+    queued: [u64; SMALL_POOL_QUARANTINE_WORDS],
+    /// Direct-indexed per-offset monotonic free timestamp (`freed_at_ns`) for
+    /// `#16035` small-pool quarantine. Lazily allocated on the first
+    /// timestamped free (at most 256 * 8 B = 2 KiB); O(1) stamp updates in
+    /// `push_at`, O(1) quarantine checks in `claim_seeded_filtered_at` and
+    /// `port_quarantined` (eliminating all linear queue scans).
+    freed_at: Vec<u64>,
 }
 
-impl RecycleRing {
-    pub(in crate::nat::allocator) fn new(range: u32) -> Self {
+impl SmallRecycleState {
+    fn new() -> Self {
         Self {
             queue: VecDeque::new(),
-            queued: Vec::new(),
-            nwords: (range as usize).div_ceil(64),
+            queued: [0u64; SMALL_POOL_QUARANTINE_WORDS],
+            freed_at: Vec::new(),
         }
     }
 
@@ -161,20 +145,16 @@ impl RecycleRing {
         let w = (offset / 64) as usize;
         match self.queued.get(w) {
             Some(word) => word & (1u64 << (offset % 64)) != 0,
-            // Not yet allocated: nothing has ever been queued, so nothing is.
             None => false,
         }
     }
 
     #[inline]
     fn mark(&mut self, offset: u32) {
-        if self.queued.is_empty() {
-            self.queued = vec![0u64; self.nwords];
-        }
         let w = (offset / 64) as usize;
         debug_assert!(
             w < self.queued.len(),
-            "recycle offset {offset} outside the ring's range"
+            "recycle offset {offset} outside the small ring's range"
         );
         if let Some(word) = self.queued.get_mut(w) {
             *word |= 1u64 << (offset % 64);
@@ -189,41 +169,128 @@ impl RecycleRing {
         }
     }
 
+    #[inline]
+    fn stamp(&mut self, offset: u32, range: u32, freed_at_ns: u64) {
+        if self.freed_at.is_empty() {
+            self.freed_at = vec![0u64; range as usize];
+        }
+        let idx = offset as usize;
+        debug_assert!(
+            idx < self.freed_at.len(),
+            "recycle offset {offset} outside the ring's range"
+        );
+        if let Some(slot) = self.freed_at.get_mut(idx) {
+            *slot = (*slot).max(freed_at_ns);
+        }
+    }
+
+    #[inline]
+    fn clear_stamp(&mut self, offset: u32) {
+        if let Some(slot) = self.freed_at.get_mut(offset as usize) {
+            *slot = 0;
+        }
+    }
+
+    #[inline]
+    fn freed_at_of(&self, offset: u32) -> u64 {
+        self.freed_at.get(offset as usize).copied().unwrap_or(0)
+    }
+
+    /// Re-queue a token popped by the claim walk (collision retain, exclusion,
+    /// or #16035 quarantine). The pop unmarked the offset only on the
+    /// collision path (where `claim_offset` then failed); the retain paths
+    /// `continue`d before `unmark`, so the dedup bit may or may not still be
+    /// set. `mark` is idempotent, so re-mark unconditionally: a requeue that
+    /// left the bit unset would let a later `free_recycle_at` push a duplicate
+    /// token for the same port (#16035 fold). The original free timestamp in
+    /// `freed_at[offset]` is untouched so a retained token does not restart
+    /// its quarantine.
+    #[inline]
+    fn requeue(&mut self, port: u16, offset: u32) {
+        self.mark(offset);
+        self.queue.push_back(port);
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.queue.capacity() * std::mem::size_of::<u16>()
+            + self.freed_at.capacity() * std::mem::size_of::<u64>()
+    }
+}
+
+/// #7174 (M13) + #16035 + #19245: per-address small-pool FIFO recycle ring and
+/// quarantine timestamp table, held under ONE per-address mutex so a small-pool
+/// port holds at most ONE token and O(1) quarantine stamp.
+///
+/// #19245: after `#16011` replaced the monotonic fresh-port cursor with the
+/// exhaustive keyed bitmap probe (`for i in 0..self.range`), large ranges
+/// (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`) claim every clear bit directly
+/// from `AddressOccupancy::words` and never quarantine freed ports (#16035).
+/// Retaining ring tokens for large ranges leaked up to `range` 16-byte tokens
+/// (~1–2 MiB per address, 128x `#6812`'s 1-bit/slot budget) and turned every
+/// post-warmup port free into an O(range) linear scan under both the per-address
+/// `recycle` mutex and the pool-wide `live` write lock. Large ranges therefore
+/// retain ZERO tokens (`state` stays `None`, 0 heap bytes) and bypass the ring
+/// entirely; small ranges (`<= 256` ports) lazily box `SmallRecycleState` and
+/// update/query quarantine stamps in O(1) via direct offset indexing.
+#[derive(Debug)]
+pub(in crate::nat::allocator) struct RecycleRing {
+    state: Option<Box<SmallRecycleState>>,
+    /// Port range of the owning `AddressOccupancy`. Gates ring retention and
+    /// `#16035` quarantine strictly to `range <= SMALL_POOL_QUARANTINE_MAX_RANGE`.
+    range: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RecycleRing>() <= 16);
+
+impl RecycleRing {
+    pub(in crate::nat::allocator) fn new(range: u32) -> Self {
+        Self { state: None, range }
+    }
+
     /// Queue a token for `port`. `offset` is `offset_of(port)`: `None` means the
     /// port is out of this address's range (a stale token — `claim` drops it on
     /// pop), which is not deduped because it owns no bit. Returns true iff a
     /// token was actually queued. Stamps `freed_at_ns = 0` (no clock);
     /// production frees use [`Self::push_at`].
+    #[cfg(test)]
     pub(in crate::nat::allocator) fn push(&mut self, port: u16, offset: Option<u32>) -> bool {
         self.push_at(port, offset, 0)
     }
 
     /// Queue a token for `port` freed at monotonic `freed_at_ns` (#16035).
-    /// Same dedup contract as [`Self::push`].
+    /// No-op returning `false` on large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`,
+    /// #19245): large ranges claim directly from the atomic bitmap and retain
+    /// zero ring tokens. On small ranges, stamp refresh and dedup are strictly
+    /// O(1) via direct offset indexing (zero linear queue scan).
     pub(in crate::nat::allocator) fn push_at(
         &mut self,
         port: u16,
         offset: Option<u32>,
         freed_at_ns: u64,
     ) -> bool {
+        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+            return false;
+        }
+        let state = self
+            .state
+            .get_or_insert_with(|| Box::new(SmallRecycleState::new()));
         if let Some(offset) = offset {
-            if self.is_queued(offset) {
-                // #16035 fold: a repeat free of an already-queued port
-                // (its bit was re-claimed out-of-band via
-                // `claim_in_block`/`reserve` while the old token sat
-                // queued, then freed again) must move the token's
-                // quarantine stamp to the LATEST free — keeping the
-                // obsolete first-free stamp would let the port be
-                // reused a full delay before the second free's window
-                // ends. No second token is queued (dedup contract).
-                if let Some(token) = self.queue.iter_mut().find(|t| t.0 == port) {
-                    token.1 = token.1.max(freed_at_ns);
-                }
+            if freed_at_ns != 0 {
+                // #16035 fold + #19245: a repeat free of an already-queued port
+                // (re-claimed out-of-band via `claim_in_block`/`reserve` while
+                // the old token sat queued, then freed again) advances the
+                // port's quarantine stamp to the LATEST free in O(1) without
+                // scanning `queue` or pushing a duplicate token.
+                state.stamp(offset, self.range, freed_at_ns);
+            }
+            if state.is_queued(offset) {
                 return false;
             }
-            self.mark(offset);
+            state.mark(offset);
         }
-        self.queue.push_back((port, freed_at_ns));
+        state.queue.push_back(port);
         true
     }
 
@@ -232,6 +299,7 @@ impl RecycleRing {
     /// quarantine (see [`PAT_PORT_QUARANTINE_NS`]), and only tokens
     /// stamped with a real free time (see the `freed_at_ns != 0`
     /// guard in the body).
+    #[inline]
     pub(in crate::nat::allocator) fn quarantined(
         range: u32,
         freed_at_ns: u64,
@@ -247,22 +315,47 @@ impl RecycleRing {
             && now_ns.saturating_sub(freed_at_ns) < PAT_PORT_QUARANTINE_NS
     }
 
-    /// Re-queue a token that was just popped by the claim walk
-    /// (collision retain, exclusion, or #16035 quarantine). The pop
-    /// unmarked the offset only on the collision path (where
-    /// `claim_offset` then failed); the retain paths `continue`d
-    /// before `unmark`, so the dedup bit may or may not still be set.
-    /// `mark` is idempotent, so re-mark unconditionally: a requeue
-    /// that left the bit unset would let a later `free_recycle_at`
-    /// push a duplicate token for the same port (#16035 fold).
-    pub(in crate::nat::allocator) fn requeue(
-        &mut self,
-        port: u16,
+    /// O(1) small-pool quarantine check for `offset` at monotonic `now_ns`.
+    #[inline]
+    pub(in crate::nat::allocator) fn is_offset_quarantined(
+        &self,
         offset: u32,
-        freed_at_ns: u64,
-    ) {
-        self.mark(offset);
-        self.queue.push_back((port, freed_at_ns));
+        now_ns: u64,
+    ) -> bool {
+        let Some(state) = self.state.as_deref() else {
+            return false;
+        };
+        Self::quarantined(self.range, state.freed_at_of(offset), now_ns)
+    }
+
+    /// Clear a claimed offset's quarantine timestamp in O(1) without touching
+    /// `queue` or `queued` (preserves `#7174`/`#16011` probe-claim invariants
+    /// while ensuring a later `#19166` unpublished rollback sees no stale stamp).
+    #[inline]
+    pub(in crate::nat::allocator) fn clear_stamp(&mut self, offset: u32) {
+        if let Some(state) = self.state.as_deref_mut() {
+            state.clear_stamp(offset);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::nat::allocator) fn ports(&self) -> Vec<u16> {
+        match self.state.as_deref() {
+            Some(state) => state.queue.iter().copied().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::nat::allocator) fn len(&self) -> usize {
+        self.state.as_deref().map_or(0, |s| s.queue.len())
+    }
+
+    #[cfg(test)]
+    pub(in crate::nat::allocator) fn heap_bytes(&self) -> usize {
+        self.state
+            .as_deref()
+            .map_or(0, SmallRecycleState::heap_bytes)
     }
 }
 
@@ -291,6 +384,14 @@ pub(in crate::nat::allocator) struct AddressOccupancy {
     pub(in crate::nat::allocator) probe_word_loads: AtomicU64,
     #[cfg(test)]
     pub(in crate::nat::allocator) probe_claim_rmws: AtomicU64,
+    /// #19245: test-only count of `self.recycle.lock()` acquisitions on
+    /// production occupancy paths (`claim_seeded_filtered_at`, `free_recycle_at`,
+    /// `port_quarantined`, `claim_recycled_only_at`). Non-zero on small-pool
+    /// controls (`range <= SMALL_POOL_QUARANTINE_MAX_RANGE`); strictly 0 on
+    /// large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`), proving large
+    /// pools stay completely lock-free w.r.t. the recycle mutex.
+    #[cfg(test)]
+    pub(in crate::nat::allocator) recycle_lock_acquisitions: AtomicU64,
     /// #7174 (M13): live count of set bits in `words`, maintained by the two
     /// (and only two) sites that transition a bit — `claim_offset` (0 -> 1) and
     /// `free_offset` (1 -> 0). `Relaxed` is sufficient: the ONE consumer that
@@ -351,6 +452,8 @@ impl AddressOccupancy {
             probe_word_loads: AtomicU64::new(0),
             #[cfg(test)]
             probe_claim_rmws: AtomicU64::new(0),
+            #[cfg(test)]
+            recycle_lock_acquisitions: AtomicU64::new(0),
             occupied: AtomicU32::new(0),
             recycle_scan_pops: AtomicU64::new(0),
             recycle_scan_walks: AtomicU64::new(0),
@@ -520,16 +623,13 @@ impl AddressOccupancy {
         // be claimed at age ~0. Ranges <=256 bound the probe at 256
         // CAS attempts, so the innermost mutex is held only briefly;
         // lock order is unchanged (recycle stays innermost).
-        let small_recycle = if self.range <= SMALL_POOL_QUARANTINE_MAX_RANGE {
+        let mut small_recycle = if self.range <= SMALL_POOL_QUARANTINE_MAX_RANGE {
+            #[cfg(test)]
+            self.recycle_lock_acquisitions
+                .fetch_add(1, Ordering::Relaxed);
             Some(self.recycle.lock().unwrap_or_else(|e| e.into_inner()))
         } else {
             None
-        };
-        let is_quarantined = |recycle: &RecycleRing, offset: u32| -> bool {
-            recycle.queue.iter().any(|&(port, freed_at_ns)| {
-                self.offset_of(port) == Some(offset)
-                    && RecycleRing::quarantined(self.range, freed_at_ns, now_ns)
-            })
         };
         for i in 0..self.range {
             let offset = start.wrapping_add(i) % self.range;
@@ -537,31 +637,32 @@ impl AddressOccupancy {
                 continue;
             }
             if let Some(recycle) = small_recycle.as_deref() {
-                if is_quarantined(recycle, offset) {
+                if recycle.is_offset_quarantined(offset, now_ns) {
                     continue;
                 }
             }
             if self.claim_offset(offset) {
+                if let Some(recycle) = small_recycle.as_deref_mut() {
+                    recycle.clear_stamp(offset);
+                }
                 return self.port_of(offset);
             }
             if self.occupied.load(Ordering::Relaxed) >= self.range {
                 return None;
             }
         }
-        // All offsets occupied/excluded at probe time. A concurrent free
-        // may have queued a ring token meanwhile (or, on a small range,
-        // is already queued in the guard held above); only a
-        // non-excluded token can satisfy this claim in the recycled
-        // phase below.
+        // #19245: large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`)
+        // never push tokens onto `recycle` — `#16011`'s keyed bitmap probe
+        // above already scanned every offset in `0..self.range` directly, and
+        // `#16035` quarantine applies only to small ranges. Skip the recycle
+        // mutex entirely on large ranges.
+        let mut recycle = small_recycle?;
 
-        // Recycled phase: FIFO drain (oldest-freed first). A popped port whose
-        // bit is already set collided with an out-of-band occupant and is
-        // RETAINED (re-queued at the back), never discarded (062-10). The
-        // retain buffer allocates lazily only on an actual collision.
-        let mut recycle = match small_recycle {
-            Some(guard) => guard,
-            None => self.recycle.lock().unwrap_or_else(|e| e.into_inner()),
-        };
+        // Recycled phase (small ranges only): FIFO drain (oldest-freed first).
+        // A popped port whose bit is already set collided with an out-of-band
+        // occupant and is RETAINED (re-queued at the back), never discarded
+        // (062-10). The retain buffer allocates lazily only on an actual
+        // collision.
 
         // #7174 (M13): an address with EVERY port occupied cannot yield a claim,
         // so do not walk the FIFO to discover that.
@@ -623,7 +724,7 @@ impl AddressOccupancy {
             return None;
         }
 
-        let mut retained: Vec<(u16, u32, u64)> = Vec::new();
+        let mut retained: Vec<(u16, u32)> = Vec::new();
         let mut claimed = None;
         // #9392: one walk, counted once. This is the denominator, and it is
         // incremented AFTER the `occupied >= range` short-circuit above on
@@ -632,34 +733,40 @@ impl AddressOccupancy {
         // ratio exists to expose.
         self.recycle_scan_walks.fetch_add(1, Ordering::Relaxed);
         let mut pops = 0u64;
-        while let Some((port, freed_at_ns)) = recycle.queue.pop_front() {
-            pops += 1;
-            // FOLD (#16350 fold-3): an excluded recycled port is retained
-            // (re-queued), never claimed for this flow.
-            if let Some(off) = self.offset_of(port) {
-                if excluded(off) {
-                    retained.push((port, off, freed_at_ns));
-                    continue;
+        if let Some(state) = recycle.state.as_deref_mut() {
+            while let Some(port) = state.queue.pop_front() {
+                pops += 1;
+                // An out-of-range (stale) port yields None and is DROPPED: it
+                // owns no bit, so it was never marked and there is nothing to
+                // unmark.
+                if let Some(offset) = self.offset_of(port) {
+                    // FOLD (#16350 fold-3): an excluded recycled port is
+                    // retained (re-queued), never claimed for this flow.
+                    if excluded(offset) {
+                        retained.push((port, offset));
+                        continue;
+                    }
+                    // #16035: a small-pool token still inside its minimum
+                    // reuse delay is retained with its ORIGINAL free time
+                    // (untouched in `state.freed_at[offset]`), never claimed
+                    // and never dropped.
+                    if RecycleRing::quarantined(self.range, state.freed_at_of(offset), now_ns) {
+                        retained.push((port, offset));
+                        continue;
+                    }
+                    state.unmark(offset);
+                    if self.claim_offset(offset) {
+                        state.clear_stamp(offset);
+                        claimed = Some(port);
+                        break;
+                    }
+                    // Occupied: retained so a transient collision cannot
+                    // shrink the pool (062-10).
+                    retained.push((port, offset));
                 }
             }
-            // An out-of-range (stale) port yields None and is DROPPED: it owns
-            // no bit, so it was never marked and there is nothing to unmark.
-            if let Some(offset) = self.offset_of(port) {
-                // #16035: a small-pool token still inside its minimum
-                // reuse delay is retained with its ORIGINAL free time
-                // (re-queued below), never claimed and never dropped.
-                if RecycleRing::quarantined(self.range, freed_at_ns, now_ns) {
-                    retained.push((port, offset, freed_at_ns));
-                    continue;
-                }
-                recycle.unmark(offset);
-                if self.claim_offset(offset) {
-                    claimed = Some(port);
-                    break;
-                }
-                // Occupied: retained so a transient collision cannot shrink the
-                // pool (062-10).
-                retained.push((port, offset, freed_at_ns));
+            for (port, offset) in retained {
+                state.requeue(port, offset);
             }
         }
         // #9392: ONE relaxed RMW for the whole walk rather than one per pop.
@@ -669,9 +776,6 @@ impl AddressOccupancy {
         // found nothing to recycle", which is a different reading from a walk
         // that never happened.
         self.recycle_scan_pops.fetch_add(pops, Ordering::Relaxed);
-        for (port, offset, freed_at_ns) in retained {
-            recycle.requeue(port, offset, freed_at_ns);
-        }
         claimed
     }
 
@@ -686,57 +790,75 @@ impl AddressOccupancy {
     /// Test-only recycled phase at monotonic `now_ns` (#16035).
     #[cfg(test)]
     pub(in crate::nat::allocator) fn claim_recycled_only_at(&self, now_ns: u64) -> Option<u16> {
+        self.recycle_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
         let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
         if self.occupied.load(Ordering::Relaxed) >= self.range {
             return None;
         }
-        let mut retained: Vec<(u16, u32, u64)> = Vec::new();
+        let mut retained: Vec<(u16, u32)> = Vec::new();
         let mut claimed = None;
         self.recycle_scan_walks.fetch_add(1, Ordering::Relaxed);
         let mut pops = 0u64;
-        while let Some((port, freed_at_ns)) = recycle.queue.pop_front() {
-            pops += 1;
-            if let Some(offset) = self.offset_of(port) {
-                if RecycleRing::quarantined(self.range, freed_at_ns, now_ns) {
-                    retained.push((port, offset, freed_at_ns));
-                    continue;
+        if let Some(state) = recycle.state.as_deref_mut() {
+            while let Some(port) = state.queue.pop_front() {
+                pops += 1;
+                if let Some(offset) = self.offset_of(port) {
+                    if RecycleRing::quarantined(self.range, state.freed_at_of(offset), now_ns) {
+                        retained.push((port, offset));
+                        continue;
+                    }
+                    state.unmark(offset);
+                    if self.claim_offset(offset) {
+                        state.clear_stamp(offset);
+                        claimed = Some(port);
+                        break;
+                    }
+                    retained.push((port, offset));
                 }
-                recycle.unmark(offset);
-                if self.claim_offset(offset) {
-                    claimed = Some(port);
-                    break;
-                }
-                retained.push((port, offset, freed_at_ns));
+            }
+            for (port, offset) in retained {
+                state.requeue(port, offset);
             }
         }
         self.recycle_scan_pops.fetch_add(pops, Ordering::Relaxed);
-        for (port, offset, freed_at_ns) in retained {
-            recycle.requeue(port, offset, freed_at_ns);
-        }
         claimed
     }
 
-    /// Free `port`, pushing it onto the FIFO recycle ring (push_back) so it is
-    /// reused oldest-first (#3011). Returns true iff the bit was set.
+    /// Free `port`, pushing it onto the small-pool FIFO recycle ring
+    /// (push_back) when `range <= SMALL_POOL_QUARANTINE_MAX_RANGE`, or
+    /// clearing the occupancy bit lock-free on large ranges (#19245).
+    /// Returns true iff the bit was set.
     /// Stamps the token at time 0; production frees use
-    /// [`Self::free_recycle_at`] so #16035 can age the token.
+    /// [`Self::free_recycle_at`] so #16035 can age small-pool tokens.
     pub(in crate::nat::allocator) fn free_recycle(&self, port: u16) -> bool {
         self.free_recycle_at(port, 0)
     }
 
-    /// Free `port` at monotonic `now_ns`, stamping its recycle token
-    /// with the free time (#16035). Returns true iff the bit was set.
+    /// Free `port` at monotonic `now_ns`, stamping its recycle token with the
+    /// free time on small ranges (#16035). On large ranges
+    /// (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`), clears the occupancy bit
+    /// lock-free without touching `self.recycle` (#19245): `#16011` claims
+    /// directly from the atomic bitmap and `#16035` does not quarantine large
+    /// ranges, keeping free O(1) and per-slot memory strictly at `#6812`'s
+    /// 1 bit/slot occupancy bitmap. Returns true iff the bit was set.
     pub(in crate::nat::allocator) fn free_recycle_at(&self, port: u16, now_ns: u64) -> bool {
         let Some(offset) = self.offset_of(port) else {
             return false;
         };
-        // #7174 (M13): the bit clear and the token push happen under ONE
-        // acquisition of the recycle mutex. That is what lets `claim`'s
-        // exhausted-address test be exact rather than a hint: a claimer holding
-        // this mutex cannot observe a decremented `occupied` whose token has not
-        // been queued yet, nor a queued token whose decrement it has not seen.
-        // The bit itself stays a lock-free atomic; the critical section grows by
-        // one `fetch_and` on a path that already took this mutex to push.
+        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+            return self.free_offset(offset);
+        }
+        // #7174 (M13) + #16035: on small ranges the bit clear and token/stamp
+        // update happen under ONE acquisition of the recycle mutex. That is
+        // what lets `claim`'s small-range quarantine check and exhausted-
+        // address test be exact rather than a hint: a claimer holding this
+        // mutex cannot observe a decremented `occupied` whose token/stamp has
+        // not been recorded yet, nor a recorded token whose decrement it has
+        // not seen.
+        #[cfg(test)]
+        self.recycle_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
         let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
         if !self.free_offset(offset) {
             return false;
@@ -863,21 +985,23 @@ impl AddressOccupancy {
             .sum()
     }
 
-    /// #16035 fold: is `port`'s queued token still quarantined at
+    /// #16035 fold + #19245: is `port`'s queued token still quarantined at
     /// `now_ns`? Used by the specific-port reserve path, which CASes a
     /// named port directly and would otherwise bypass the delay the
     /// claim paths enforce. No token (never freed / already claimed)
-    /// is not quarantined.
+    /// is not quarantined. O(1) direct-indexed lookup on small ranges;
+    /// lock-free immediate `false` on large ranges.
     pub(in crate::nat::allocator) fn port_quarantined(&self, port: u16, now_ns: u64) -> bool {
         if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
             return false;
         }
+        let Some(offset) = self.offset_of(port) else {
+            return false;
+        };
+        #[cfg(test)]
+        self.recycle_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
         let recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
-        recycle
-            .queue
-            .iter()
-            .any(|&(p, freed_at_ns)| {
-                p == port && RecycleRing::quarantined(self.range, freed_at_ns, now_ns)
-            })
+        recycle.is_offset_quarantined(offset, now_ns)
     }
 }

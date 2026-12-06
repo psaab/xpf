@@ -5727,15 +5727,14 @@ fn synced_deterministic_reservation_recycled_5178_14625() {
         !det_rules[0].pool_allocator.debug_is_port_occupied(0, 3584),
         "release must free the deterministic reservation's bit"
     );
-    // #14625: a deterministic reservation recycles on release like any
-    // other port.
-    assert_eq!(
-        det_rules[0].pool_allocator.debug_recycled_ports(0),
-        vec![3584],
-        "#14625: a released deterministic synced reservation recycles like \
-         any other port -- the ring is bounded to one token per offset, \
-         `claim_in_block` ignores it, and a pool flipped to PAT on this \
-         reused allocator can only reach the port through the ring"
+    // #19245: this 64,512-port deterministic pool exceeds
+    // SMALL_POOL_QUARANTINE_MAX_RANGE, so releasing its bit does not retain
+    // recycle-ring tokens — #16011's keyed bitmap probe reaches every cleared
+    // bit directly on a deterministic -> PAT flip without ring memory overhead.
+    assert!(
+        det_rules[0].pool_allocator.debug_recycled_ports(0).is_empty(),
+        "#19245: a large-range deterministic release must not retain a recycle \
+         ring token outside the #6812 budget"
     );
 
     // --- Non-deterministic (round-robin) pool: release STILL recycles. ---
