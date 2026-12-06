@@ -729,7 +729,7 @@ func TestMgmtHTTPAuthActivationDisablesClearLegBeforePublishing10826(t *testing.
 
 	// The old handler is still reachable while its leg drains. Its slot must
 	// remain pinned to deny-all rather than follow the new global snapshot.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v1/config", nil)
 	req.Header.Set("X-API-Key", "new-api-key")
 	rec := httptest.NewRecorder()
 	oldHandler.ServeHTTP(rec, req)

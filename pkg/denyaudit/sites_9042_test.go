@@ -31,6 +31,7 @@ func TestEveryDenialSiteIsBounded9042(t *testing.T) {
 		{"../grpcapi/server.go", "fabricAllowlistStreamInterceptor"},
 		{"../grpcapi/server_diag_monitor.go", "MonitorInterface"},
 		{"../api/crosssite.go", "mutationCrossSiteGuard"},
+		{"../api/hostguard.go", "hostValidationGuard"},
 		{"../api/authz.go", "logRESTLoginDenial"},
 		{"../api/auth.go", "logRESTAPIAuthFailure"},
 	}
@@ -80,7 +81,7 @@ func TestDenialSiteCountIsPinned9042(t *testing.T) {
 		}
 	}
 	sort.Strings(found)
-	const want = 9
+	const want = 10
 	if len(found) != want {
 		t.Errorf("#9042: %d denyaudit.Note call sites, want %d:\n  %s\n\n"+
 			"GREW: a new denial site was added — confirm it is on a per-request path and "+

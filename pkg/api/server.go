@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,6 +213,12 @@ type Config struct {
 	// swap as a credential change. No effect without Auth (nil snapshot
 	// passes through) and no effect on a non-loopback bind (#4162).
 	MetricsRequireAuth bool
+	// AllowedHosts lists optional additional hostnames or IP literals (without
+	// port) accepted in the HTTP Host header by the #19276 DNS-rebinding guard
+	// beyond the per-listener defaults (loopback hosts, concrete IP literals on
+	// non-loopback listeners, bind host, configured system host-name/FQDN, and
+	// served TLS leaf SANs). Empty in the default posture.
+	AllowedHosts []string
 	// ListenFunc is the listener factory the server binds through (#5866).
 	// nil defaults to net.Listen; a test injects a fake so the
 	// make-before-break listener reconcile is exercised without real ports.
@@ -711,6 +718,8 @@ type Server struct {
 	// kernel lookup; tests inject a fixed table so the session-identity paths
 	// are exercisable without real netdevs (mirrors grpcapi).
 	ifindexByName         func(string) (int, error)
+	allowedHosts          []string
+	allowedHostIPs        []netip.Addr
 	sharedBase            http.Handler
 	certGen               func(bindHosts []string) (tls.Certificate, *x509.Certificate, error)
 	tlsCertificateSlot    managementTLSCertificateSlot
@@ -1044,6 +1053,7 @@ func NewServer(cfg Config) *Server {
 	// (authz.PeerCouldBeLocalNow) the credential row re-derives locality with.
 	s.peerLookupFn = cfg.PeerLookupFn
 	s.peerLocalityFn = cfg.PeerLocalityFn
+	s.allowedHosts, s.allowedHostIPs = normalizeAllowedHosts(cfg.AllowedHosts)
 
 	mux := http.NewServeMux()
 
@@ -1513,13 +1523,20 @@ func (a *authSlot) tighten(next *AuthConfig) {
 	a.pinned.Store(AuthForRetainedListener(a.pinned.Load(), next))
 }
 
-// listenerHandler wraps the shared pre-auth base with the per-listener auth gate
-// for a bind address (#4162/#5866): only a literal loopback bind leaves /metrics
-// open when auth is configured, unless the live snapshot carries the opt-in
+// listenerHandler wraps the shared pre-auth base with the per-listener Host
+// validation guard (#19276) and auth gate for a bind address (#4162/#5866):
+// Host validation runs FIRST on every HTTP method (reads and mutations) to
+// defeat DNS rebinding before auth, cross-site checks, or loopback peer-UID
+// authority are evaluated. Only a literal loopback bind leaves /metrics open
+// when auth is configured, unless the live snapshot carries the opt-in
 // MetricsRequireAuth gate (#16072). The dynamic middleware reads the leg's own
 // slot per request — which follows the live snapshot until the leg is retired —
 // so ReplaceAuth needs no rebind.
 func (s *Server) listenerHandler(addr string, slot *authSlot) http.Handler {
+	return s.listenerHandlerWithTLS(addr, slot, nil)
+}
+
+func (s *Server) listenerHandlerWithTLS(addr string, slot *authSlot, legTLS *managementTLSCertificateSlot) http.Handler {
 	if slot == nil {
 		// Never let a missing slot become a pass-through: substitute a FOLLOWING
 		// slot, which is what a live leg has anyway.
@@ -1534,7 +1551,8 @@ func (s *Server) listenerHandler(addr string, slot *authSlot) http.Handler {
 		slot = s.newAuthSlot()
 	}
 	slot.bindRequiresAuth = !isLoopbackBindAddr(addr)
-	return s.dynamicAuthMiddleware(slot.bindRequiresAuth, slot, s.sharedBase)
+	return s.hostValidationGuard(addr, slot, legTLS,
+		s.dynamicAuthMiddleware(slot.bindRequiresAuth, slot, s.sharedBase))
 }
 
 // buildHTTPServer constructs a fresh HTTP *http.Server bound-for addr with the
@@ -1665,13 +1683,12 @@ func (s *Server) buildHTTPSServer(addr string, slot *authSlot) (*http.Server, er
 	// server-shared atomic; both dual-stack legs registered
 	// managementTLSGetCertificate on that same atomic, so the second build
 	// (IPv6 in daemon order) overwrote the IPv4 family's bind-host SANs.
-	legSlot := &managementTLSCertificateSlot{}
+	legSlot := &managementTLSCertificateSlot{owner: s}
 	legSlot.state.Store(cert)
 	s.installManagementTLSCertificate(cert)
-	s.tlsCertificateMu.Unlock()
 	srv := trackHijackedConns(&http.Server{
 		Addr:              addr,
-		Handler:           s.listenerHandler(addr, slot),
+		Handler:           s.listenerHandlerWithTLS(addr, slot, legSlot),
 		ReadHeaderTimeout: apiReadHeaderTimeout,
 		ReadTimeout:       apiReadTimeout,
 		IdleTimeout:       apiIdleTimeout,
@@ -1685,6 +1702,7 @@ func (s *Server) buildHTTPSServer(addr string, slot *authSlot) (*http.Server, er
 		},
 	})
 	RegisterHTTPServerTLSState(srv, legSlot)
+	s.tlsCertificateMu.Unlock()
 	return srv, nil
 }
 
@@ -2223,11 +2241,11 @@ func bindHostWarnable(bindHost string) bool {
 // `TestWarnStaleMgmtCertForHostName_6827/wildcard_bind_host_still_diagnoses_the_name`
 // binds that shape; it uses exactly a `":8443"` listener.
 func bindIsLoopbackOnly(bindHost string) bool {
-	if bindHost == "localhost" {
+	if strings.EqualFold(bindHost, "localhost") {
 		return true
 	}
-	if ip := net.ParseIP(bindHost); ip != nil {
-		return ip.IsLoopback()
+	if addr, err := netip.ParseAddr(bindHost); err == nil {
+		return addr.Unmap().IsLoopback()
 	}
 	return false
 }

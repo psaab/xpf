@@ -35,7 +35,7 @@ import (
 // it was admitted.
 func legProbe(t *testing.T, leg *listenerLeg, user, pass string) bool {
 	t.Helper()
-	r := httptest.NewRequest("GET", "/api/v1/thing", nil)
+	r := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/thing", nil)
 	r.SetBasicAuth(user, pass)
 	w := httptest.NewRecorder()
 	leg.srv.Handler.ServeHTTP(w, r)
@@ -132,7 +132,7 @@ func startHeldRequest7667(t *testing.T, ln net.Listener, entered <-chan struct{}
 			return
 		}
 		t.Cleanup(func() { _ = c.Close() })
-		req := "GET /hold HTTP/1.1\r\nHost: x\r\nAuthorization: Basic " +
+		req := "GET /hold HTTP/1.1\r\nHost: " + ln.Addr().String() + "\r\nAuthorization: Basic " +
 			base64.StdEncoding.EncodeToString([]byte("admin:secret-a")) + "\r\n\r\n"
 		_, _ = c.Write([]byte(req))
 	}()
@@ -300,7 +300,7 @@ func TestRetiredLegIsNeverDroppedToNoAuth_5561(t *testing.T) {
 	// The nil publishes once every LIVE leg is loopback — which is true here.
 	s.ReplaceAuth(nil)
 
-	r := httptest.NewRequest("GET", "/api/v1/config", nil)
+	r := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/config", nil)
 	w := httptest.NewRecorder()
 	retired.srv.Handler.ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized {
@@ -312,7 +312,7 @@ func TestRetiredLegIsNeverDroppedToNoAuth_5561(t *testing.T) {
 	}
 	// The live loopback leg does get the nil: the suppression is scoped to the
 	// retired address, not a blanket refusal to ever remove api-auth.
-	r = httptest.NewRequest("GET", "/api/v1/config", nil)
+	r = httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/config", nil)
 	w = httptest.NewRecorder()
 	live.srv.Handler.ServeHTTP(w, r)
 	if w.Code == http.StatusUnauthorized {

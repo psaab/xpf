@@ -191,7 +191,7 @@ func TestServeLegCannotBeHandedAMismatchedSlot6734(t *testing.T) {
 	// slot" from "reads nothing at all".
 	fresh := s.planHTTPLeg("10.0.0.10:8080")
 	s.auth.Store(&AuthConfig{Users: map[string]string{"admin": "live-secret"}})
-	r := httptest.NewRequest("GET", "/api/v1/thing", nil)
+	r := httptest.NewRequest("GET", "http://10.0.0.10:8080/api/v1/thing", nil)
 	r.SetBasicAuth("admin", "live-secret")
 	w := httptest.NewRecorder()
 	fresh.srv.Handler.ServeHTTP(w, r)

@@ -112,7 +112,7 @@ func TestNewServerMetricsAuthIsOwnedByEachListener(t *testing.T) {
 	}
 	request := func(t *testing.T, handler http.Handler, path string, header map[string]string, want int) {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
 		for key, value := range header {
 			req.Header.Set(key, value)
 		}

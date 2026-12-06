@@ -558,6 +558,47 @@ per-identity login class (default `read-only`, #10826), rather than acting as a
 shared full-power secret. The #5055 cross-site guard remains a browser-CSRF
 defense that a non-browser client passes by design.
 
+### Host-header DNS-rebinding guard (#19276)
+
+Every listener leg (`listenerHandler` / `listenerHandlerWithTLS`) wraps its
+middleware stack with `hostValidationGuard` (`hostguard.go`) as the **outermost**
+layer — ahead of `dynamicAuthMiddleware`, `mutationCrossSiteGuard`, and
+`mutationAuthzGuard`/`readAuthz` — and evaluates it on **all** HTTP methods
+(reads and mutations alike). Without this check, a DNS-rebinding page
+(`http://evil.example:8080` rebinding to `127.0.0.1` over a local browser or
+`ssh -L` port forward) bypassed `mutationCrossSiteGuard` (safe GETs skipped;
+POSTs matched `Sec-Fetch-Site: same-origin` and `Origin == r.Host`) and
+inherited the loopback peer-UID authority on the credential-less HTTP leg.
+
+- **Syntax & hygiene (403 Forbidden):** empty, whitespace/control/userinfo-bearing,
+  duplicate/conflicting `Host` headers, non-canonical numeric IPv4 encodings
+  (octal/shorthand/decimal), malformed IPv6 brackets, IPv4-mapped IPv6
+  (`[::ffff:...]`), invalid ports, and unspecified/multicast IPs (`0.0.0.0`,
+  `[::]`) are rejected unconditionally.
+- **Loopback listeners (`127.0.0.0/8`, `::1`, zoned `::1%lo`, case-insensitive
+  `localhost`):** allow only exact `localhost` (case-insensitive), `127.0.0.1`,
+  `[::1]`, the leg's own exact bound loopback IP (e.g. `127.0.0.2`), explicit
+  `Config.AllowedHosts` entries, and — **only** on credentialed HTTPS legs
+  (`api-auth` configured) — exact non-wildcard DNS SANs from the leg's active,
+  valid TLS leaf certificate. Credential-less loopback HTTPS legs never expand
+  Host trust via TLS SANs, stopping self-signed or custom SANs from inheriting
+  loopback peer-UID authority via DNS rebinding.
+- **Non-loopback listeners (interface IP, wildcard `0.0.0.0`/`[::]`/`:port`, or
+  hostname bind):** allow concrete non-unspecified/non-multicast IP literals
+  (immune to DNS rebinding; covers bind IPs, dual-stack siblings, VRRP/RETH
+  VIPs, DNAT management IPs, and `ssh -L` loopback), exact `localhost`,
+  explicit `Config.AllowedHosts`, the listener's configured hostname bind, the
+  active config's `system host-name` and qualified `host-name.<domain-name>`
+  (read lock-free via `Store.ActiveSnapshot()`; outbound `system domain-search`
+  suffixes are deliberately excluded), and (on HTTPS legs only) exact or
+  `>=3`-label single-label wildcard DNS SANs from the leg's active, valid
+  (non-expired, non-invalidated) TLS leaf certificate (`*.local` / `*.com` /
+  bare `*` are rejected).
+- **Audit:** rejections route through `denyaudit.SurfaceRESTCrossSite` with
+  four fixed reason keys (`host-empty`, `host-duplicate`, `host-malformed`,
+  `host-disallowed`), never keying the limiter on attacker-supplied `Host`
+  values.
+
 **How the caller is identified.** The peer's UID is read out of the kernel's
 socket table (`/proc/net/tcp` and `/proc/net/tcp6`), resolved to an account name
 via `/etc/passwd`, and then to a class via `system login user <name> class`. The

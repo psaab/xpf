@@ -56,6 +56,7 @@ type managementTLSCertificateState struct {
 // fixtures would have nothing to read. Production handshakes never take
 // it: buildHTTPSServer installs a per-leg closure.
 type managementTLSCertificateSlot struct {
+	owner *Server
 	state atomic.Pointer[managementTLSCertificateState]
 }
 
@@ -473,6 +474,7 @@ func (s *Server) failManagementTLSCertificate(source, bindHost string, leaf *x50
 		state.fingerprint = sha256.Sum256(leaf.Raw)
 	}
 	s.tlsCertificateSlot.state.Store(state)
+	s.publishManagementTLSCertificateToLiveLegs(state)
 	if s.tlsCertificateInvalid.CompareAndSwap(false, true) {
 		managementTLSCertificateInvalidEvents.Add(1)
 		slog.Error("management TLS certificate is outside its validity window or unusable",
@@ -647,7 +649,7 @@ func (s *Server) refreshManagementTLSCertificateLocked() bool {
 // Callers hold tlsCertificateMu.
 func (s *Server) publishManagementTLSCertificateToLiveLegs(state *managementTLSCertificateState) {
 	httpServerTLSState.Range(func(_, v any) bool {
-		if cs, ok := v.(*managementTLSCertificateSlot); ok {
+		if cs, ok := v.(*managementTLSCertificateSlot); ok && (cs.owner == nil || cs.owner == s) {
 			cs.state.Store(state)
 		}
 		return true
@@ -717,28 +719,43 @@ func (s *Server) recoverHTTPSLegsIfNeeded() {
 		}
 		if srv == nil {
 			slot := s.newAuthSlot()
-			legSlot := &managementTLSCertificateSlot{}
+			legSlot := &managementTLSCertificateSlot{owner: s}
 			legSlot.state.Store(state)
 			srv = trackHijackedConns(&http.Server{
-				Addr: addr, Handler: s.listenerHandler(addr, slot),
+				Addr: addr, Handler: s.listenerHandlerWithTLS(addr, slot, legSlot),
 				ReadHeaderTimeout: apiReadHeaderTimeout, ReadTimeout: apiReadTimeout,
 				IdleTimeout: apiIdleTimeout, MaxHeaderBytes: apiMaxHeaderBytes,
 				ConnContext: s.connContextForAuthSlot(slot),
 				TLSConfig:   &tls.Config{GetCertificate: s.managementTLSGetCertificateFor(legSlot), MinVersion: tls.VersionTLS12},
 			})
 			RegisterHTTPServerTLSState(srv, legSlot)
+			if latest := s.tlsCertificateSlot.state.Load(); latest != nil {
+				legSlot.state.Store(latest)
+			}
 			legs = append(legs, s.serveLegLocked(legPlan{srv: srv, slot: slot}, ln, true))
 			s.recordLegDevice(addr, dev)
 			servers = append(servers, srv)
 			slots = append(slots, slot)
 		} else {
-			legSlot := &managementTLSCertificateSlot{}
+			plan := s.httpsLegPlanAt(i)
+			var legSlot *managementTLSCertificateSlot
+			if existing, ok := httpServerTLSState.Load(srv); ok && existing != nil {
+				if cs, ok2 := existing.(*managementTLSCertificateSlot); ok2 {
+					legSlot = cs
+				}
+			}
+			if legSlot == nil {
+				legSlot = &managementTLSCertificateSlot{owner: s}
+				srv.Handler = s.listenerHandlerWithTLS(addr, plan.slot, legSlot)
+			}
 			legSlot.state.Store(state)
 			if srv.TLSConfig != nil {
 				srv.TLSConfig.GetCertificate = s.managementTLSGetCertificateFor(legSlot)
 			}
 			RegisterHTTPServerTLSState(srv, legSlot)
-			plan := s.httpsLegPlanAt(i)
+			if latest := s.tlsCertificateSlot.state.Load(); latest != nil {
+				legSlot.state.Store(latest)
+			}
 			legs = append(legs, s.serveLegLocked(plan, ln, true))
 			s.recordLegDevice(addr, dev)
 			servers = append(servers, srv)

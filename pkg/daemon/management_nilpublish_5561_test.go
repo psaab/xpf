@@ -51,7 +51,7 @@ import (
 // dataplane, and 404-vs-401 is exactly the distinction being asserted.
 func mgmtLegAdmits(t *testing.T, h http.Handler, user, pass string) bool {
 	t.Helper()
-	r := httptest.NewRequest("GET", "/api/v1/xpf-nilpublish-probe", nil)
+	r := httptest.NewRequest("GET", "http://127.0.0.1:8443/api/v1/xpf-nilpublish-probe", nil)
 	if user != "" || pass != "" {
 		r.SetBasicAuth(user, pass)
 	}

@@ -121,7 +121,7 @@ func TestApplyConfigLockedRecordsCompileFailureAndHealth503(t *testing.T) {
 		t.Fatal("health API has no live HTTP handler")
 	}
 	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, httptest.NewRequest("GET", "/health", nil))
+	handler.ServeHTTP(rr, httptest.NewRequest("GET", "http://127.0.0.1/health", nil))
 	if rr.Code != 503 {
 		t.Fatalf("/health status = %d, want 503; body: %s", rr.Code, rr.Body.String())
 	}

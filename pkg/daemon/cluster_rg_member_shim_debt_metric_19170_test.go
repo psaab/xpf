@@ -65,7 +65,7 @@ func TestDaemonAPIServerConfigExportsMemberShimDebtWithoutReadinessProbe19170(t 
 		t.Fatal("API server has no live HTTP handler")
 	}
 	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, httptest.NewRequest("GET", "/metrics", nil))
+	handler.ServeHTTP(rr, httptest.NewRequest("GET", "http://127.0.0.1/metrics", nil))
 	if rr.Code != 200 {
 		t.Fatalf("/metrics status = %d, want 200; body:\n%s", rr.Code, rr.Body.String())
 	}

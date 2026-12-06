@@ -21,7 +21,7 @@ import (
 
 func metricsGateRequest(t *testing.T, handler http.Handler, path string, header map[string]string, want int) {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+path, nil)
 	for k, v := range header {
 		req.Header.Set(k, v)
 	}
