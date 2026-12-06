@@ -32,10 +32,30 @@ func refusePackedMemberToggle(nodes []*Node, path []string, i int, schema *schem
 	tail := path[i:]
 	keys := elidedPackedRunCarrying(nodes, tail, schema)
 	if keys == nil {
-		// #9799: a LATER member of a bracketed group never matches the walk
-		// at all; refuse it the same way rather than report no node.
-		if keys = groupCarryingLaterMember9799(nodes, tail); keys == nil {
-			return nil
+		// #19251: a value-list multi-leaf (e.g. `source-address [ A B ]`,
+		// `protocol [ tcp udp ]`, `from-zone [ a b ]`, `next-hop [ g1 g2 ]`)
+		// splits per member in markMultiLeafMembersInactive rather than
+		// toggling the whole statement, EXCEPT when the leaf itself carries a
+		// packed sibling statement on the same line (e.g. `targets 10.0.0.1
+		// version v2;`), which keeps the #9793 refusal unless the full line is
+		// addressed. Paths into a valueList modifier child (`next-hop g2
+		// interface`) or non-value-list multi schemas (`snmp client-list [ a b ]`)
+		// are not value-list member toggles and keep the #9793/#9799 refusal.
+		if isValueListMultiLeafToggleTail(tail, schema) {
+			if keys = packedMultiLeafSiblingCarry(nodes, tail, schema); keys == nil {
+				return nil
+			}
+		} else {
+			// #9799: a LATER member of a bracketed group never matches the walk
+			// at all; refuse it the same way rather than report no node. Also
+			// catch a FIRST member of a bracketed multi-schema group exempted
+			// from elidedPackedRunCarrying by elidedPathIsMultiLeafValues (such
+			// as `snmp client-list [ listA listB ]`).
+			if keys = groupCarryingLaterMember9799(nodes, tail); keys == nil {
+				if keys = bracketedFirstMemberGroupCarry(nodes, tail); keys == nil {
+					return nil
+				}
+			}
 		}
 	} else if len(keys) == len(tail) {
 		return nil

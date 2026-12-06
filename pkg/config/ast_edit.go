@@ -1190,7 +1190,7 @@ func deletePath(current *[]*Node, path []string, grouped []bool, schema *schemaN
 		// intercepted below; ordinary nodes retain first-match behavior.
 		siblingSchema := schemaChildFor(schema, path[i])
 		allSiblings := editorRepeatedSiblingSchema12714(siblingSchema)
-		if !allSiblings {
+		if !allSiblings && !(len(path[i:]) == 1 && isValueListMultiLeafToggleTail(path[i:], schema)) {
 			if idx := findElidedNodeForPath(*current, path[i:], schema); idx >= 0 {
 				// #15714: the elided node starts with an enclosing named
 				// container and path targets a descendant packed inside it
@@ -1292,7 +1292,7 @@ func deletePath(current *[]*Node, path []string, grouped []bool, schema *schemaN
 	// silently blackholed the healthy other path (Null0), and a non-first
 	// member was undeletable — the exact #3846 delete-side fail-wide.
 	if childSchema.multi && (childSchema.children == nil || childSchema.valueList) && childSchema.args == 1 {
-		return removeMultiLeafMembers(current, keyword, path[i+1:], childSchema.valueList)
+		return removeMultiLeafMembers(current, keyword, path[i+1:], childSchema.valueList, schema, childSchema)
 	}
 
 	// Consume keyword + extra args as this node's keys.
@@ -1427,7 +1427,7 @@ func setInactiveAtPath(current *[]*Node, path []string, grouped []bool, schema *
 	// semantics handled by the specialized editor below.
 	if schema != nil {
 		childSchema := schemaChildFor(schema, path[i])
-		if !editorRepeatedSiblingSchema12714(childSchema) {
+		if !editorRepeatedSiblingSchema12714(childSchema) && !isValueListMultiLeafToggleTail(path[i:], schema) {
 			if idx := findElidedNodeForPath(*current, path[i:], schema); idx >= 0 {
 				// #15714: a descendant address inside a container-headed
 				// elided node (deactivate ... interface ge-0/0/0.0 passive
@@ -1491,13 +1491,17 @@ func setInactiveAtPath(current *[]*Node, path []string, grouped []bool, schema *
 	// `deactivate ... from protocol tcp udp icmp`, so an inactive multi-value leaf
 	// did NOT round-trip — it reloaded ACTIVE (#3975, the deactivate-side
 	// counterpart of the #3846 delete-side fail). Route it through the member
-	// matcher instead: a bare `deactivate ... protocol` toggles the whole leaf;
-	// naming members toggles the whole leaf (flat/bracket — Inactive is a
-	// node-level flag, a bracket list is one statement) or the named child nodes
-	// (block shape). Gate on args == 1 so keyed multi entries (address <name>
-	// <prefix>, args == 2) keep whole-node toggle semantics.
-	if childSchema.multi && (childSchema.children == nil || childSchema.valueList) && childSchema.args == 1 {
-		return markMultiLeafMembersInactive(current, keyword, path[i+1:], childSchema.valueList, inactive)
+	// matcher instead: a bare `deactivate ... protocol` toggles every matching
+	// leaf; naming every member toggles the whole leaf in place (preserving #3975
+	// whole-list display-set round-trip); naming a proper subset splits the flat/
+	// bracket leaf into contiguous runs by Inactive state (#19251) so remaining
+	// active members stay active and filter/policy/NAT matches never widen to
+	// any. Gate on args == 1 so keyed multi entries (address <name> <prefix>,
+	// args == 2) keep whole-node toggle semantics, and let paths into a valueList
+	// node's modifier child (`next-hop <gw> interface`) fall through to container
+	// descent.
+	if isValueListMultiLeafToggleTail(path[i:], schema) {
+		return markMultiLeafMembersInactive(current, keyword, path[i+1:], schema, childSchema, inactive)
 	}
 
 	nodeKeyCount := 1 + effectiveArgs15752(childSchema, path[i:], schema)
@@ -2280,9 +2284,26 @@ func deepRepeatedSiblingSchema12761(candidate *schemaNode) bool {
 // Returns an error when no named member was found anywhere (mirroring
 // removeMatchingNode's not-found contract), so deleting a member that is not
 // present is reported rather than silently succeeding.
-func removeMultiLeafMembers(nodes *[]*Node, keyword string, members []string, modifierChildren bool) error {
+func removeMultiLeafMembers(nodes *[]*Node, keyword string, members []string, modifierChildren bool, schemas ...*schemaNode) error {
 	if len(members) == 0 {
-		return removeMatchingNode(nodes, []string{keyword})
+		matched := false
+		out := (*nodes)[:0]
+		for _, n := range *nodes {
+			if n != nil && len(n.Keys) > 0 && n.Keys[0] == keyword {
+				matched = true
+				continue
+			}
+			out = append(out, n)
+		}
+		if !matched {
+			return fmt.Errorf("%w: no node matching %q", ErrPathNotFound, keyword)
+		}
+		*nodes = out
+		return nil
+	}
+	var parentSchema, childSchema *schemaNode
+	if len(schemas) >= 2 {
+		parentSchema, childSchema = schemas[0], schemas[1]
 	}
 	drop := make(map[string]bool, len(members))
 	for _, m := range members {
@@ -2292,6 +2313,40 @@ func removeMultiLeafMembers(nodes *[]*Node, keyword string, members []string, mo
 	out := (*nodes)[:0]
 	for _, n := range *nodes {
 		if len(n.Keys) == 0 || n.Keys[0] != keyword {
+			out = append(out, n)
+			continue
+		}
+		// Compound inline-modifier or braced-modifier multi-leaf: drop the
+		// entire statement when any non-modifier value matches so inline or
+		// braced modifiers (`interface`, `prefer`, `exclude`, `except`,
+		// `restrict`, `to`, `password`, `port`) are never orphaned (#19251).
+		if compound, vals := compoundMultiLeafValueTokens(n, parentSchema, childSchema); compound {
+			hit := false
+			for _, v := range vals {
+				if drop[v] {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				removedAny = true
+				continue
+			}
+			out = append(out, n)
+			continue
+		}
+		if !modifierChildren && hasBracedModifierChildren(n, parentSchema, childSchema) {
+			hit := false
+			for _, v := range n.Keys[1:] {
+				if drop[v] {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				removedAny = true
+				continue
+			}
 			out = append(out, n)
 			continue
 		}
@@ -2352,73 +2407,593 @@ func removeMultiLeafMembers(nodes *[]*Node, keyword string, members []string, mo
 	return nil
 }
 
-// markMultiLeafMembersInactive is the deactivate/activate counterpart of
-// removeMultiLeafMembers for a value-list multi-leaf (#3975). keyword is the
-// leaf's first key ("protocol", "system-services", "next-hop"); members are the
-// trailing tokens. Unlike delete, the Inactive marker is a NODE-level flag, so a
-// bracket list — collapsed onto ONE node's Keys[1:] — can only be toggled whole,
-// never per-value; block-shape members (one child node each) can be toggled
-// individually.
-//
-//   - members empty  → toggle the whole leaf (mirrors markMatchingNodeInactive's
-//     prefix match), so `deactivate ... protocol` toggles the list.
-//   - members named  → for every node whose first key is keyword, toggle the
-//     WHOLE node when any named member rides on Keys[1:] (the flat/bracket shape —
-//     this is what display-set emits: `deactivate ... protocol tcp udp icmp`), and
-//     for a plain value-list leaf ALSO toggle any child node the members name
-//     (the hierarchical block shape). This restores round-trip of an inactive
-//     bracket leaf, which errored before #3975.
-//
-// modifierChildren mirrors removeMultiLeafMembers: when true (a valueList leaf
-// whose children are MODIFIERS of the value, e.g. static next-hop's interface),
-// the children are never members, so only the Keys[1:] flat match applies.
-//
-// Returns an error when no named member was found anywhere, mirroring
-// removeMultiLeafMembers' not-found contract.
-func markMultiLeafMembersInactive(nodes *[]*Node, keyword string, members []string, modifierChildren, inactive bool) error {
-	if len(members) == 0 {
-		return markMatchingNodeInactive(nodes, []string{keyword}, inactive)
+// isValueListMultiLeafToggleTail reports whether tail addresses a value-list
+// multi-leaf (either bare or naming value members) rather than a container
+// group, named client-list, or modifier child of a valueList node (#3975, #19251).
+func isValueListMultiLeafToggleTail(tail []string, schema *schemaNode) bool {
+	if schema == nil || len(tail) == 0 {
+		return false
 	}
-	drop := make(map[string]bool, len(members))
-	for _, m := range members {
-		drop[m] = true
+	child := schemaChildFor(schema, tail[0])
+	if child == nil || !child.multi || (child.children != nil && !child.valueList) || child.args != 1 {
+		return false
 	}
-	matched := false
-	for _, n := range *nodes {
-		if len(n.Keys) == 0 || n.Keys[0] != keyword {
+	// `snmp client-list <name> <prefix>...` uses Keys[1] as the named list
+	// identity and Keys[2:] (or Children) as member prefixes, not as a flat
+	// list of interchangeable values (#19251).
+	if tail[0] == "client-list" && child.snmpClientRestrictionList {
+		return false
+	}
+	// A path continuing into a declared modifier child of a valueList node
+	// (e.g. `next-hop 10.0.0.1 interface` or `server [ 192.0.2.1 192.0.2.2 ]
+	// prefer`) addresses the modifier, not a list member.
+	if child.valueList && len(tail) >= 3 {
+		for _, tok := range tail[2:] {
+			if resolveSchemaChild(child, tok) != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// firstPackedSiblingIndex returns the first index j >= 2 in n.Keys that is an
+// unbracketed, unquoted declared sibling keyword in parentSchema.children
+// (excluding parentSchema.packedValueSibling, which is an inline option of the
+// current statement rather than a separate sibling), or -1 if none exists.
+func firstPackedSiblingIndex(n *Node, parentSchema *schemaNode) int {
+	if n == nil || parentSchema == nil || parentSchema.children == nil || len(n.Keys) < 3 {
+		return -1
+	}
+	for j := 2; j < len(n.Keys); j++ {
+		if n.KeyBracketed(j) || n.KeyQuoted(j) {
 			continue
 		}
-		// Flat / bracket shape: members ride on Keys[1:]. Inactive is node-level,
-		// so any named member present toggles the whole statement.
-		flatMatch := false
-		for _, v := range n.Keys[1:] {
-			if drop[v] {
-				flatMatch = true
+		tok := n.Keys[j]
+		if parentSchema.packedValueSibling != "" && tok == parentSchema.packedValueSibling {
+			continue
+		}
+		if parentSchema.children[tok] != nil {
+			return j
+		}
+	}
+	return -1
+}
+
+// packedMultiLeafSiblingCarry returns the full Keys of a multi-value leaf node
+// that carries a packed sibling statement on the same line (e.g. `targets
+// 10.0.0.1 version v2;`, `dns-server 8.8.8.8 router 10.0.1.1;`) when tail
+// targets that leaf without naming the entire line (#9793, #19251).
+func packedMultiLeafSiblingCarry(nodes []*Node, tail []string, schema *schemaNode) []string {
+	if len(tail) == 0 || schema == nil || schema.children == nil {
+		return nil
+	}
+	for _, n := range nodes {
+		if n == nil || len(n.Keys) < 3 || n.Keys[0] != tail[0] {
+			continue
+		}
+		sibIdx := firstPackedSiblingIndex(n, schema)
+		if sibIdx < 0 {
+			continue
+		}
+		if len(tail) == len(n.Keys) && keysEqual(n.Keys, tail) {
+			continue
+		}
+		if len(tail) == 1 {
+			return n.Keys
+		}
+		for _, m := range tail[1:] {
+			for _, v := range n.Keys[1:sibIdx] {
+				if v == m {
+					return n.Keys
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// bracketedFirstMemberGroupCarry reports the full Keys of a node carrying a
+// bracketed group at Keys[1:] when tail addresses only the first member (or a
+// descendant beneath only the first member) rather than the full group. This
+// complements groupCarryingLaterMember9799 for multi:true non-value-list nodes
+// (such as `snmp client-list [ listA listB ]` or `next-hop [ g1 g2 ] { ... }`
+// modifier paths) exempted from elidedPackedRunCarrying.
+func bracketedFirstMemberGroupCarry(nodes []*Node, tail []string) []string {
+	if len(tail) < 2 {
+		return nil
+	}
+	for _, n := range nodes {
+		if n == nil || len(n.Keys) < 3 || n.Keys[0] != tail[0] || n.Keys[1] != tail[1] {
+			continue
+		}
+		if !n.KeyBracketed(1) || !n.KeyBracketed(2) {
+			continue
+		}
+		if keysMatch(tail, n.Keys) {
+			continue
+		}
+		return n.Keys
+	}
+	return nil
+}
+
+// compoundMultiLeafValueTokens reports whether a multi-value leaf node's
+// Keys[1:] encode a compound statement with inline syntax modifiers or a
+// packed sibling statement rather than independent list members (#19251).
+// When compound is true, values returns only the non-modifier value tokens in
+// Keys[1:] that may match a member-targeted toggle — bare modifier keywords
+// (`except`, `restrict`, `to`, `port`, `password`, `add`/`delete`/`set`,
+// inline valueList modifiers, or packed sibling tokens) are excluded so
+// targeting a modifier word alone never matches the leaf.
+func compoundMultiLeafValueTokens(n *Node, parentSchema, childSchema *schemaNode) (bool, []string) {
+	if n == nil || childSchema == nil || len(n.Keys) < 3 {
+		return false, nil
+	}
+	// Packed sibling statement on the same line (`targets 10.0.0.1 version v2;`).
+	if sibIdx := firstPackedSiblingIndex(n, parentSchema); sibIdx >= 0 {
+		return true, n.Keys[1:sibIdx]
+	}
+	// Compact/elided valueList leaf with inline modifier child(ren)
+	// (`next-hop fe80::1 interface reth0.50;`, `server 1.1.1.1 prefer;`,
+	// `interface ge-0/0/0.0 exclude;`).
+	if childSchema.valueList {
+		for j := 2; j < len(n.Keys); j++ {
+			if !n.KeyBracketed(j) && !n.KeyQuoted(j) && resolveSchemaChild(childSchema, n.Keys[j]) != nil {
+				return true, n.Keys[1:j]
+			}
+		}
+	}
+	// Destination NAT pool `address <ip> port <n>` (packedValueSibling).
+	if parentSchema != nil && parentSchema.packedValueSibling != "" && childSchema.groupReplace {
+		for j := 2; j < len(n.Keys); j++ {
+			if !n.KeyBracketed(j) && !n.KeyQuoted(j) && n.Keys[j] == parentSchema.packedValueSibling {
+				return true, n.Keys[1:j]
+			}
+		}
+	}
+	// `archive-sites <url> password <secret>`.
+	if n.Keys[0] == "archive-sites" {
+		for j := 2; j < len(n.Keys); j++ {
+			if !n.KeyBracketed(j) && !n.KeyQuoted(j) && n.Keys[j] == "password" {
+				return true, n.Keys[1:j]
+			}
+		}
+	}
+	// Routing policy `then community add|delete|set <val>`.
+	if childSchema.groupReplace && n.Keys[0] == "community" && !n.KeyBracketed(1) && !n.KeyQuoted(1) {
+		switch n.Keys[1] {
+		case "add", "delete", "set":
+			return true, n.Keys[2:]
+		}
+	}
+	// Inline trailing modifier (`source-prefix-list PL1 except`,
+	// `host-inbound-traffic system-services ssh except`, `protocols bgp except`,
+	// `system-services [ all telnet except ]`).
+	trailingMod := childSchema.blockChildTrailingModifier
+	if trailingMod == "" && (n.Keys[0] == "system-services" || n.Keys[0] == "protocols") {
+		trailingMod = "except"
+	}
+	if trailingMod != "" {
+		hasMod := false
+		for j := 2; j < len(n.Keys); j++ {
+			if !n.KeyQuoted(j) && n.Keys[j] == trailingMod {
+				hasMod = true
 				break
 			}
 		}
-		if flatMatch {
-			n.Inactive = inactive
-			matched = true
-			continue
+		if hasMod {
+			vals := make([]string, 0, len(n.Keys)-1)
+			for j := 1; j < len(n.Keys); j++ {
+				if !n.KeyQuoted(j) && n.Keys[j] == trailingMod {
+					continue
+				}
+				vals = append(vals, n.Keys[j])
+			}
+			return true, vals
 		}
-		if modifierChildren {
-			// valueList node: children are MODIFIERS, never members.
-			continue
+	}
+	// SNMP `clients` `restrict` modifier (`clients 10.0.0.0/8 restrict;`,
+	// `clients 10.0.0.0/8 restrict 192.168.0.0/16;`, `clients [ 10.0.0.0/8 restrict ];`).
+	if childSchema.snmpClientRestrictionList {
+		hasRestrict := false
+		for j := 2; j < len(n.Keys); j++ {
+			if !n.KeyQuoted(j) && n.Keys[j] == "restrict" {
+				hasRestrict = true
+				break
+			}
 		}
-		// Block shape: one child node per member — toggle only the named ones.
-		for _, c := range n.Children {
-			if len(c.Keys) >= 1 && drop[c.Keys[0]] {
-				c.Inactive = inactive
+		if hasRestrict {
+			vals := make([]string, 0, len(n.Keys)-1)
+			for j := 1; j < len(n.Keys); j++ {
+				if !n.KeyQuoted(j) && n.Keys[j] == "restrict" {
+					continue
+				}
+				vals = append(vals, n.Keys[j])
+			}
+			return true, vals
+		}
+	}
+	// Inline `to` range (`destination-port 20000 to 20003`, `[ 20000 to 20003 ]`,
+	// `80 20000 to 20003`, `inet6 source-port-except`, `proxy-arp`/`proxy-ndp`
+	// `address A to B`, NAT pool `address A to B`).
+	if childSchema.groupReplace || n.Keys[0] == "address" || strings.Contains(n.Keys[0], "port") {
+		hasTo := false
+		for j := 2; j < len(n.Keys)-1; j++ {
+			if !n.KeyQuoted(j) && n.Keys[j] == "to" {
+				hasTo = true
+				break
+			}
+		}
+		if hasTo {
+			vals := make([]string, 0, len(n.Keys)-1)
+			for j := 1; j < len(n.Keys); j++ {
+				if !n.KeyQuoted(j) && n.Keys[j] == "to" {
+					continue
+				}
+				vals = append(vals, n.Keys[j])
+			}
+			return true, vals
+		}
+	}
+	return false, nil
+}
+
+// markMultiLeafMembersInactive is the deactivate/activate counterpart of
+// removeMultiLeafMembers for a value-list multi-leaf (#3975, #19251). keyword
+// is the leaf's first key ("source-address", "protocol", "system-services",
+// "next-hop"); members are the trailing tokens.
+//
+//   - members empty  → toggle every matching leaf node for keyword so
+//     `deactivate ... protocol` / `activate ... protocol` applies cleanly even
+//     after an earlier per-member split produced sibling leaves.
+//   - members named  → for every node whose first key is keyword:
+//   - When ALL flat/bracket values on Keys[1:] match (including single-value
+//     leaves and whole-list display-set replay `deactivate ... protocol tcp
+//     udp icmp`, #3975) or the node already carries the requested Inactive
+//     state, toggle/keep the node in place.
+//   - When a PROPER SUBSET of Keys[1:] matches with a state change (#19251),
+//     split Keys[1:] into maximal contiguous runs by resulting Inactive
+//     state so ONLY the named members toggle while untouched members stay
+//     active/inactive and keep their original ordering and quote/bracket
+//     provenance. This prevents a single-member deactivate on
+//     `source-address [ A B ]` from deactivating the whole leaf and widening
+//     filter/policy/NAT matches to `any`.
+//   - For a plain value-list leaf (modifierChildren == false), ALSO toggle
+//     any named block-shape child nodes (pushing a parent Inactive marker
+//     down onto untouched siblings when re-activating a subset, and splitting
+//     hybrid flat+block nodes into independent flat and block halves so one
+//     half never over-toggles the other).
+//
+// Returns an error when no named member was found anywhere, mirroring
+// removeMultiLeafMembers' not-found contract.
+func markMultiLeafMembersInactive(nodes *[]*Node, keyword string, members []string, parentSchema, childSchema *schemaNode, inactive bool) error {
+	if len(members) == 0 {
+		matched := false
+		for _, n := range *nodes {
+			if n != nil && len(n.Keys) > 0 && n.Keys[0] == keyword {
+				n.Inactive = inactive
 				matched = true
 			}
 		}
+		if !matched {
+			return fmt.Errorf("path not found: no node matching %q", keyword)
+		}
+		return nil
+	}
+	target := make(map[string]bool, len(members))
+	for _, m := range members {
+		target[m] = true
+	}
+	modifierChildren := childSchema != nil && childSchema.valueList
+	matched := false
+	out := make([]*Node, 0, len(*nodes))
+	for _, n := range *nodes {
+		if n == nil || len(n.Keys) == 0 || n.Keys[0] != keyword {
+			out = append(out, n)
+			continue
+		}
+		// Braced modifier children attached to a plain multi-value leaf's key
+		// (e.g. `system-services ssh { except; }`, `source-prefix-list PL1 {
+		// except; }`, `destination-port 20000 { to 20003; }`, `archive-sites
+		// "sftp://..." { password "..."; }`, `clients 10.0.0.0/8 { restrict; }`,
+		// DNAT `address 10.0.0.1 { port 8080; }`): treat as an atomic compound
+		// entry — toggle whole in place and never split Children away from Keys.
+		bracedMod := !modifierChildren && hasBracedModifierChildren(n, parentSchema, childSchema)
+		if bracedMod {
+			matchVals := n.Keys[1:]
+			if compound, vals := compoundMultiLeafValueTokens(n, parentSchema, childSchema); compound {
+				matchVals = vals
+			}
+			for _, v := range matchVals {
+				if target[v] {
+					n.Inactive = inactive
+					matched = true
+					break
+				}
+			}
+			out = append(out, n)
+			continue
+		}
+		// Hybrid plain multi-value node carrying BOTH flat Keys[1:] and
+		// block-shape Children: handle both halves independently so toggling a
+		// flat member never toggles untouched block children and toggling a
+		// block child on an inactive node never activates untouched flat keys.
+		if len(n.Keys) > 1 && !modifierChildren && len(n.Children) > 0 {
+			compound, compoundVals := compoundMultiLeafValueTokens(n, parentSchema, childSchema)
+			flatMatchCount := 0
+			if compound {
+				for _, v := range compoundVals {
+					if target[v] {
+						flatMatchCount++
+					}
+				}
+			} else {
+				for _, v := range n.Keys[1:] {
+					if target[v] {
+						flatMatchCount++
+					}
+				}
+			}
+			childMatch := multiLeafHasMatchingBlockChild(n, target)
+			if flatMatchCount == 0 && !childMatch {
+				out = append(out, n)
+				continue
+			}
+			matched = true
+			// Emit the flat half as leaf node(s), splitting if partial & changed.
+			if compound || flatMatchCount == 0 || flatMatchCount == len(n.Keys)-1 || n.Inactive == inactive {
+				flatInactive := n.Inactive
+				if flatMatchCount > 0 {
+					flatInactive = inactive
+				}
+				flatNode := &Node{
+					IsLeaf:              true,
+					Inactive:            flatInactive,
+					Annotation:          n.Annotation,
+					InheritedFrom:       n.InheritedFrom,
+					fromGroups:          append([]string(nil), n.fromGroups...),
+					packedTailSite18771: n.packedTailSite18771,
+					Line:                n.Line,
+					Column:              n.Column,
+				}
+				flatNode.replaceKeys(n.Keys, keyMask(n.KeysQuoted, len(n.Keys)), keyMask(n.KeysBracketed, len(n.Keys)), n.BracketedClosed)
+				out = append(out, flatNode)
+			} else {
+				out = append(out, splitMultiLeafByInactive(n, target, inactive, false)...)
+			}
+			// Emit the block half carrying Children and apply child toggle.
+			block := &Node{
+				Keys:          []string{n.Keys[0]},
+				Children:      n.Children,
+				IsLeaf:        false,
+				Inactive:      n.Inactive,
+				InheritedFrom: n.InheritedFrom,
+				fromGroups:    append([]string(nil), n.fromGroups...),
+				Line:          n.Line,
+				Column:        n.Column,
+			}
+			if n.KeysHaveQuoteProvenance() {
+				block.setKeysQuoted([]bool{n.KeyQuoted(0)})
+			}
+			if len(n.KeysBracketed) == len(n.Keys) {
+				block.setKeysBracketed([]bool{n.KeyBracketed(0)}, n.BracketedClosed)
+			}
+			toggleMultiLeafBlockChildren(block, target, inactive)
+			out = append(out, block)
+			continue
+		}
+
+		// Flat / bracket shape: members ride on Keys[1:].
+		if len(n.Keys) > 1 {
+			if compound, vals := compoundMultiLeafValueTokens(n, parentSchema, childSchema); compound {
+				flatMatch := false
+				for _, v := range vals {
+					if target[v] {
+						flatMatch = true
+						break
+					}
+				}
+				if flatMatch {
+					n.Inactive = inactive
+					matched = true
+				}
+				out = append(out, n)
+				continue
+			}
+
+			matchCount := 0
+			for _, v := range n.Keys[1:] {
+				if target[v] {
+					matchCount++
+				}
+			}
+			if matchCount > 0 {
+				matched = true
+				if matchCount == len(n.Keys)-1 || n.Inactive == inactive {
+					n.Inactive = inactive
+					out = append(out, n)
+					continue
+				}
+				out = append(out, splitMultiLeafByInactive(n, target, inactive, modifierChildren)...)
+				continue
+			}
+		}
+		if !modifierChildren && len(n.Children) > 0 {
+			if toggleMultiLeafBlockChildren(n, target, inactive) {
+				matched = true
+			}
+		}
+		out = append(out, n)
 	}
 	if !matched {
 		return fmt.Errorf("path not found: no member %q of %q",
 			strings.Join(members, " "), keyword)
 	}
+	*nodes = out
 	return nil
+}
+
+// hasBracedModifierChildren reports whether a plain multi-value node carrying
+// Keys[1:] and Children holds braced modifier children attached to its key(s)
+// (such as `system-services ssh { except; }`, `source-prefix-list PL1 {
+// except; }`, `clients 10.0.0.0/8 { restrict; }`, `destination-port 20000 {
+// to 20003; }`, `archive-sites "sftp://..." { password "..."; }`, or DNAT
+// `address 10.0.0.1 { port 8080; }`) rather than independent block-shape
+// list members (#19251). Such nodes are atomic and must never split their
+// modifier block away from their key.
+func hasBracedModifierChildren(n *Node, parentSchema, childSchema *schemaNode) bool {
+	if n == nil || childSchema == nil || len(n.Keys) < 2 || len(n.Children) == 0 {
+		return false
+	}
+	trailingMod := childSchema.blockChildTrailingModifier
+	if trailingMod == "" && (n.Keys[0] == "system-services" || n.Keys[0] == "protocols") {
+		trailingMod = "except"
+	}
+	allowsTo := childSchema.groupReplace || n.Keys[0] == "address" || strings.Contains(n.Keys[0], "port")
+	packedSib := ""
+	if parentSchema != nil && childSchema.groupReplace {
+		packedSib = parentSchema.packedValueSibling
+	}
+	for _, c := range n.Children {
+		if c == nil || len(c.Keys) == 0 {
+			continue
+		}
+		k := c.Keys[0]
+		if trailingMod != "" && k == trailingMod {
+			return true
+		}
+		if childSchema.snmpClientRestrictionList && k == "restrict" {
+			return true
+		}
+		if allowsTo && k == "to" {
+			return true
+		}
+		if n.Keys[0] == "archive-sites" && k == "password" {
+			return true
+		}
+		if packedSib != "" && k == packedSib {
+			return true
+		}
+	}
+	return false
+}
+
+func multiLeafHasMatchingBlockChild(n *Node, target map[string]bool) bool {
+	for _, c := range n.Children {
+		if c != nil && len(c.Keys) >= 1 && target[c.Keys[0]] {
+			return true
+		}
+	}
+	return false
+}
+
+// splitMultiLeafByInactive splits a flat/bracket multi-value leaf node whose
+// Keys[1:] partially match target into maximal contiguous runs by resulting
+// Inactive state, preserving original member order and per-key quote/bracket
+// provenance in lockstep (#19251).
+func splitMultiLeafByInactive(n *Node, target map[string]bool, inactive, modifierChildren bool) []*Node {
+	hasQuoted := n.KeysHaveQuoteProvenance()
+	hasBracketed := len(n.KeysBracketed) == len(n.Keys)
+	var runs []*Node
+	for start := 1; start < len(n.Keys); {
+		wantInactive := n.Inactive
+		if target[n.Keys[start]] {
+			wantInactive = inactive
+		}
+		end := start + 1
+		for end < len(n.Keys) {
+			nextInactive := n.Inactive
+			if target[n.Keys[end]] {
+				nextInactive = inactive
+			}
+			if nextInactive != wantInactive {
+				break
+			}
+			end++
+		}
+		runLen := 1 + (end - start)
+		runKeys := make([]string, 0, runLen)
+		runKeys = append(runKeys, n.Keys[0])
+		runKeys = append(runKeys, n.Keys[start:end]...)
+
+		var runQuoted []bool
+		if hasQuoted {
+			runQuoted = make([]bool, 0, runLen)
+			runQuoted = append(runQuoted, n.KeyQuoted(0))
+			for j := start; j < end; j++ {
+				runQuoted = append(runQuoted, n.KeyQuoted(j))
+			}
+		}
+		var runBracketed []bool
+		if hasBracketed {
+			runBracketed = make([]bool, 0, runLen)
+			runBracketed = append(runBracketed, n.KeyBracketed(0))
+			for j := start; j < end; j++ {
+				runBracketed = append(runBracketed, n.KeyBracketed(j))
+			}
+		}
+
+		node := &Node{
+			IsLeaf:              n.IsLeaf,
+			Inactive:            wantInactive,
+			InheritedFrom:       n.InheritedFrom,
+			fromGroups:          append([]string(nil), n.fromGroups...),
+			packedTailSite18771: n.packedTailSite18771,
+			Line:                n.Line,
+			Column:              n.Column,
+		}
+		if len(runs) == 0 {
+			node.Annotation = n.Annotation
+		}
+		if modifierChildren && len(n.Children) > 0 {
+			node.Children = cloneNodes(n.Children)
+			node.IsLeaf = false
+		} else if !modifierChildren && len(n.Children) > 0 {
+			node.IsLeaf = true
+		}
+		node.replaceKeys(runKeys, runQuoted, runBracketed, n.BracketedClosed)
+		runs = append(runs, node)
+		start = end
+	}
+	return runs
+}
+
+// toggleMultiLeafBlockChildren toggles named block-shape child members of a
+// plain multi-value leaf. When the block container itself is inactive and a
+// subset of its children is activated, the parent Inactive marker is pushed
+// down onto every non-targeted child so only the named children become active.
+func toggleMultiLeafBlockChildren(n *Node, target map[string]bool, inactive bool) bool {
+	matched := false
+	for _, c := range n.Children {
+		if c != nil && len(c.Keys) >= 1 && target[c.Keys[0]] {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false
+	}
+	if n.Inactive && !inactive {
+		n.Inactive = false
+		for _, c := range n.Children {
+			if c == nil {
+				continue
+			}
+			if len(c.Keys) >= 1 && target[c.Keys[0]] {
+				c.Inactive = false
+			} else {
+				c.Inactive = true
+			}
+		}
+		return true
+	}
+	for _, c := range n.Children {
+		if c != nil && len(c.Keys) >= 1 && target[c.Keys[0]] {
+			c.Inactive = inactive
+		}
+	}
+	return true
 }
 
 // keysMatch returns true if nodeKeys starts with all elements of targetKeys.

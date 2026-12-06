@@ -9,8 +9,9 @@ import (
 // TestDeactivateMultiLeaf_3975 pins the deactivate/activate counterpart of the
 // #2419 multi-value-leaf class. On a `multi: true` value-list leaf that holds a
 // bracket list (`from protocol [ tcp udp icmp ]`, policy match values,
-// host-inbound-services), `deactivate`/`activate` must toggle the leaf's
-// Inactive marker across the WHOLE bracket-list node — before #3975 the
+// host-inbound-services), whole-list and bare-keyword `deactivate`/`activate`
+// must toggle the leaf's Inactive marker across the WHOLE bracket-list node
+// (while single-member toggles split per member per #19251) — before #3975 the
 // schema-driven traversal ate the first member as an extra key and then treated
 // the remaining members as container tokens, so:
 //
@@ -100,13 +101,14 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 		}
 	})
 
-	// (3) Naming a single member toggles the whole bracket-list statement
-	// (Inactive is node-level — a bracket list cannot be half-deactivated).
-	t.Run("deactivate-single-member-toggles-whole-leaf", func(t *testing.T) {
+	// (3) Naming a single member splits the bracket-list leaf (#19251) so ONLY
+	// the named member becomes inactive and the remaining active members still
+	// constrain the firewall term (never widening the match to any).
+	t.Run("deactivate-single-member-splits-leaf", func(t *testing.T) {
 		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDeactivate(t, tree, "deactivate firewall family inet filter F term T from protocol udp")
-		if got := deactivateProtocols(t, tree, "F", "T"); len(got) != 0 {
-			t.Fatalf("after deactivate one member: protocols = %v, want empty", got)
+		if got, want := deactivateProtocols(t, tree, "F", "T"), []string{"icmp", "tcp"}; !equalStrs3846(got, want) {
+			t.Fatalf("after deactivate udp: protocols = %v, want %v (remaining active members must survive)", got, want)
 		}
 	})
 
@@ -184,12 +186,12 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 	})
 }
 
-// TestDeactivateMultiLeaf_PolicyMatchSourceAddress exercises the fix on a
-// security-policy match value list (source-address). Naming one member toggles
-// the whole source-address statement; because a security policy REQUIRES a
-// source-address (the #3044 gate), the deactivated leaf is a legitimately
-// uncompilable "parked" edit — assert on the AST node + display-set round-trip,
-// and prove the policy compiles again once re-activated.
+// TestDeactivateMultiLeaf_PolicyMatchSourceAddress exercises #3975 whole-list
+// deactivate/activate round-trip AND #19251 single-member splitting on a
+// security-policy match value list (source-address). Naming one member splits
+// the list so the other member stays active; naming the whole list deactivates
+// the entire statement (which intentionally fails the #3044 required-criterion
+// gate until re-activated) and round-trips through display-set.
 func TestDeactivateMultiLeaf_PolicyMatchSourceAddress(t *testing.T) {
 	build := func() *ConfigTree {
 		return parseSetCommandsNilMask(t,
@@ -207,18 +209,43 @@ func TestDeactivateMultiLeaf_PolicyMatchSourceAddress(t *testing.T) {
 		return tree.FindChild("security").FindChild("policies").FindChild("from-zone").
 			FindChild("policy").FindChild("match").FindChild("source-address")
 	}
+	policySources := func(t *testing.T, tree *ConfigTree) []string {
+		t.Helper()
+		cfg, err := CompileConfig(tree)
+		if err != nil {
+			t.Fatalf("CompileConfig: %v", err)
+		}
+		var got []string
+		for _, pr := range cfg.Security.Policies {
+			if pr.FromZone == "trust" && pr.ToZone == "untrust" {
+				for _, p := range pr.Policies {
+					if p.Name == "p1" {
+						got = append([]string(nil), p.Match.SourceAddresses...)
+					}
+				}
+			}
+		}
+		sort.Strings(got)
+		return got
+	}
 
+	// (1) Naming one member splits the list (#19251): only a1 becomes inactive,
+	// a2 stays active, and the policy still compiles constrained to [a2].
+	single := build()
+	mustDeactivate(t, single, "deactivate security policies from-zone trust to-zone untrust policy p1 match source-address a1")
+	if got := policySources(t, single); !equalStrs3846(got, []string{"a2"}) {
+		t.Fatalf("after single-member deactivate a1: source-address = %v, want [a2]", got)
+	}
+
+	// (2) Naming the whole list (#3975) deactivates the entire statement.
 	tree := build()
-	// Baseline compiles.
 	if _, err := CompileConfig(tree); err != nil {
 		t.Fatalf("baseline compile: %v", err)
 	}
-
-	// Naming one member toggles the whole source-address statement.
-	mustDeactivate(t, tree, "deactivate security policies from-zone trust to-zone untrust policy p1 match source-address a1")
+	mustDeactivate(t, tree, "deactivate security policies from-zone trust to-zone untrust policy p1 match source-address a1 a2")
 	sn := srcNode(tree)
 	if sn == nil || !sn.Inactive {
-		t.Fatalf("source-address leaf should be inactive after member deactivate: %+v", sn)
+		t.Fatalf("source-address leaf should be inactive after whole-list deactivate: %+v", sn)
 	}
 	// A parked source-address is intentionally uncompilable (#3044 required-criterion).
 	if _, err := CompileConfig(tree); err == nil {
@@ -263,22 +290,7 @@ func TestDeactivateMultiLeaf_PolicyMatchSourceAddress(t *testing.T) {
 	if sn := srcNode(tree); sn == nil || sn.Inactive {
 		t.Fatalf("activate should clear the inactive flag: %+v", sn)
 	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile after activate: %v", err)
-	}
-	var got []string
-	for _, pr := range cfg.Security.Policies {
-		if pr.FromZone == "trust" && pr.ToZone == "untrust" {
-			for _, p := range pr.Policies {
-				if p.Name == "p1" {
-					got = append([]string(nil), p.Match.SourceAddresses...)
-				}
-			}
-		}
-	}
-	sort.Strings(got)
-	if !equalStrs3846(got, []string{"a1", "a2"}) {
+	if got := policySources(t, tree); !equalStrs3846(got, []string{"a1", "a2"}) {
 		t.Fatalf("after activate source-address: %v, want [a1 a2]", got)
 	}
 }
