@@ -591,6 +591,59 @@ func (m *Manager) abandonLeaseAfterNAK(key clientKey, committed *Lease) {
 	m.scheduleRecompile()
 }
 
+// optionMSClasslessStaticRoute is the legacy Microsoft DHCPv4 option 249,
+// which carries the identical RFC 3442 classless-static-route wire encoding
+// as option 121 and is accepted as a fallback when option 121 is absent.
+const optionMSClasslessStaticRoute = dhcpv4.GenericOptionCode(249)
+
+// v4ParameterRequestList is the canonical DHCPv4 Parameter Request List
+// (Option 55, RFC 2132 §9.8) sent on every outbound client message
+// (DISCOVER, SELECTING REQUEST, RENEWING REQUEST, REBINDING REQUEST, #19286).
+//
+// RFC 3442 requires clients supporting Classless Static Routes (121) to
+// request both option 121 and option 3 (Router) in Option 55. Listing
+// option 121 and legacy option 249 ahead of option 3 expresses preference
+// order per RFC 2132 §9.8. Options 58 and 59 request server-supplied T1/T2
+// renewal timers (#16553).
+var v4ParameterRequestList = []dhcpv4.OptionCode{
+	dhcpv4.OptionSubnetMask,           // 1
+	dhcpv4.OptionClasslessStaticRoute, // 121 (RFC 3442; precedes Router)
+	optionMSClasslessStaticRoute,      // 249 (legacy MS classless routes fallback)
+	dhcpv4.OptionRouter,               // 3 (RFC 3442 MUST alongside 121)
+	dhcpv4.OptionDomainNameServer,     // 6
+	dhcpv4.OptionDomainName,           // 15
+	dhcpv4.OptionRenewTimeValue,       // 58 (server T1, #16553)
+	dhcpv4.OptionRebindingTimeValue,   // 59 (server T2, #16553)
+}
+
+// withV4ParameterRequestList returns a modifier that sets Option 55
+// (Parameter Request List) to the canonical v4ParameterRequestList.
+//
+// It replaces Option 55 via OptParameterRequestList rather than calling
+// dhcpv4.WithRequestedOptions because:
+//  1. dhcpv4.NewDiscovery and dhcpv4.NewRequestFromOffer pre-populate
+//     Option 55 with {1, 3, 15, 6}, and WithRequestedOptions appends to the
+//     existing list (leaving 121 after 3).
+//  2. dhcpv4.OptionCodeList.Has compares OptionCode interfaces directly while
+//     ParameterRequestList() decodes wire bytes using the unexported
+//     optionCode type, so repeated WithRequestedOptions(GenericOptionCode(249))
+//     calls fail to deduplicate option 249.
+func withV4ParameterRequestList() dhcpv4.Modifier {
+	return dhcpv4.WithOption(dhcpv4.OptParameterRequestList(v4ParameterRequestList...))
+}
+
+// buildDHCPv4Modifiers builds the DHCPv4 packet modifiers applied to every
+// outbound acquisition and renewal request for an interface.
+func buildDHCPv4Modifiers(opts *DHCPv4Options) []dhcpv4.Modifier {
+	mods := []dhcpv4.Modifier{
+		withV4ParameterRequestList(),
+	}
+	if opts != nil && opts.LeaseTime > 0 {
+		mods = append(mods, dhcpv4.WithLeaseTime(uint32(opts.LeaseTime)))
+	}
+	return mods
+}
+
 // doDHCPv4 performs a single DHCPv4 exchange for the given mode:
 // exchangeAcquire runs a full DORA; exchangeRenew sends a unicast
 // RENEWING DHCPREQUEST to the server that granted prev; exchangeRebind
@@ -612,24 +665,32 @@ func (m *Manager) doDHCPv4(ctx context.Context, ifaceName string, mode dhcpExcha
 	}
 	defer client.Close()
 
+	return m.doDHCPv4WithClient(ctx, client, ifaceName, mode, prev)
+}
+
+// doDHCPv4WithClient executes a single DHCPv4 acquire, renew, or rebind
+// exchange over client. Split from doDHCPv4 so tests can drive the real
+// wire exchange and modifier pipeline through nclient4.NewWithConn.
+func (m *Manager) doDHCPv4WithClient(ctx context.Context, client *nclient4.Client, ifaceName string, mode dhcpExchangeMode, prev *Lease) (*Lease, error) {
 	// Use a timeout context for the exchange
 	exCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	// Build modifiers from per-interface DHCPv4 options
-	var mods []dhcpv4.Modifier
 	m.mu.Lock()
 	opts := m.v4opts[ifaceName]
 	m.mu.Unlock()
-	if opts != nil && opts.LeaseTime > 0 {
-		mods = append(mods, dhcpv4.WithLeaseTime(uint32(opts.LeaseTime)))
-	}
+	mods := buildDHCPv4Modifiers(opts)
 
 	var ack *dhcpv4.DHCPv4
 	switch mode {
 	case exchangeRenew, exchangeRebind:
 		if prev == nil || !prev.Address.IsValid() {
 			return nil, fmt.Errorf("DHCPv4 renew without a prior lease")
+		}
+		if !leaseInterfaceMatches(ifaceName, prev) {
+			return nil, fmt.Errorf("DHCPv4 %s lease belongs to interface %q, not %q",
+				mode, prev.Interface, ifaceName)
 		}
 		rebind := mode == exchangeRebind
 		req, err := buildV4RenewRequest(client.InterfaceAddr(), prev, mods)
@@ -855,13 +916,13 @@ func classlessStaticRoutes(ack *dhcpv4.DHCPv4) (routes []LeaseRoute, defaultGW n
 	// express "present but unusable": ClasslessStaticRoute() maps any per-entry
 	// error to nil, and the option-249 branch below discards its parse error.
 	_, has121 := ack.Options[uint8(dhcpv4.OptionClasslessStaticRoute)]
-	_, has249 := ack.Options[249]
+	_, has249 := ack.Options[uint8(optionMSClasslessStaticRoute)]
 	present = has121 || has249
 
 	libRoutes := ack.ClasslessStaticRoute() // option 121
 	if len(libRoutes) == 0 {
 		// Legacy option 249 (Microsoft), identical RFC 3442 encoding.
-		if raw := ack.Options.Get(dhcpv4.GenericOptionCode(249)); len(raw) > 0 {
+		if raw := ack.Options.Get(optionMSClasslessStaticRoute); len(raw) > 0 {
 			var r dhcpv4.Routes
 			if err := r.FromBytes(raw); err != nil {
 				// #6756: previously discarded silently. The option is still

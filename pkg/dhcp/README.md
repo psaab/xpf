@@ -623,9 +623,18 @@ External only: `github.com/insomniacslk/dhcp`, `github.com/vishvananda/netlink`.
   EGRESSES malformed to the upstream server. Either way the guard was
   incidental: it depended on a downstream check noticing rather than on
   the value being rejected where the operator typed it.
-- **Classless routes from DHCPv4 and IPv6 RIO (#4118, #11425).** `leaseFromACKv4WithProtected`
+- **Classless routes from DHCPv4 and IPv6 RIO (#4118, #11425, #19286).**
+  Every outbound DHCPv4 message (DISCOVER, SELECTING REQUEST, RENEWING
+  REQUEST, and REBINDING REQUEST) sets Option 55 (Parameter Request List) to
+  the single canonical `v4ParameterRequestList` `{1, 121, 249, 3, 6, 15, 58,
+  59}` via `withV4ParameterRequestList` (replacing `insomniacslk/dhcp`'s
+  default `{1, 3, 15, 6}` without duplicates so options 121 and 249 precede
+  option 3 in RFC 2132 §9.8 preference order, satisfying RFC 3442's MUST to
+  request both 121 and 3 and ensuring PRL-honoring servers return classless
+  routes and server T1/T2 timers across both acquire and renew/rebind).
+  `leaseFromACKv4WithProtected`
   parses option 121 (the standard `ClasslessStaticRoute` accessor) and falls
-  back to the legacy Microsoft option 249 (raw `GenericOptionCode(249)`) using
+  back to the legacy Microsoft option 249 (`optionMSClasslessStaticRoute`) using
   the `{mask-length, significant-prefix-octets, gateway}` encoding. Per RFC
   3442, option 121/249 **supersedes option 3**: when present, the client MUST
   ignore the option-3 Router default. The option's `0.0.0.0/0` supplies

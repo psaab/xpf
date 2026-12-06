@@ -414,10 +414,11 @@ func (m *Manager) waitLinkLocal(ctx context.Context, ifaceName string, timeout t
 // DHCPREQUEST from the currently held lease: a DHCPREQUEST with ciaddr
 // set to the held address, NO Requested-IP-Address option and NO
 // Server-Identifier option (both MUST be absent in BOUND/RENEW/REBIND
-// per RFC 2131 Table 5). The renew-vs-rebind distinction is the
-// destination (see v4RenewDest), not the message contents, so a single
-// builder serves both. mods carries per-interface options (e.g. the
-// requested lease time).
+// per RFC 2131 Table 5), and the canonical v4ParameterRequestList
+// (#19286). The renew-vs-rebind distinction is the destination (see
+// v4RenewDest), not the message contents, so a single builder serves
+// both. mods carries per-interface options (e.g. the requested lease
+// time).
 func buildV4RenewRequest(hwaddr net.HardwareAddr, prev *Lease, mods []dhcpv4.Modifier) (*dhcpv4.DHCPv4, error) {
 	ciaddr := net.IP(prev.Address.Addr().AsSlice())
 	base := []dhcpv4.Modifier{
@@ -426,12 +427,7 @@ func buildV4RenewRequest(hwaddr net.HardwareAddr, prev *Lease, mods []dhcpv4.Mod
 		dhcpv4.WithClientIP(ciaddr),
 		// Client owns the address and can receive a unicast reply.
 		dhcpv4.WithBroadcast(false),
-		dhcpv4.WithRequestedOptions(
-			dhcpv4.OptionSubnetMask,
-			dhcpv4.OptionRouter,
-			dhcpv4.OptionDomainName,
-			dhcpv4.OptionDomainNameServer,
-		),
+		withV4ParameterRequestList(),
 	}
 	base = append(base, mods...)
 	return dhcpv4.New(base...)
