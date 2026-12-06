@@ -39,6 +39,8 @@ const (
 	feedShrinkWarnInterval                 = time.Hour
 	feedDropRetryInitialDelay              = 5 * time.Second
 	feedDropRetryMaxDelay                  = time.Hour
+	firstFetchRetryInitialDelay            = 2 * time.Second
+	firstFetchRetryMaxDelay                = 60 * time.Second
 	maxShrinkAckReasonBytes                = 512
 )
 
@@ -125,6 +127,18 @@ type Manager struct {
 
 	// now is the clock source, overridable in tests for HoldInterval timing.
 	now func() time.Time
+
+	// First-fetch retry backoff bounds (#19281). While a feed has never
+	// succeeded its initial fetch (!hasSnapshot && !holdDropped), failed
+	// fetches retry with bounded exponential backoff starting at
+	// firstFetchRetryInitial and doubling up to min(firstFetchRetryMax,
+	// interval) instead of sleeping for the full update-interval (default
+	// 3600s). Unexported struct fields so package tests can shorten and
+	// observe delays deterministically without mutating package globals or
+	// exporting test-only API.
+	firstFetchRetryInitial     time.Duration
+	firstFetchRetryMax         time.Duration
+	onFirstFetchRetryScheduled func(name string, delay time.Duration)
 }
 
 // ShrinkHighWater is the durable per-feed cumulative-shrink epoch baseline.
@@ -305,8 +319,10 @@ func New(onUpdate func() error) *Manager {
 			Transport:     &http.Transport{Proxy: nil},
 			CheckRedirect: checkFeedRedirect,
 		},
-		onUpdate: onUpdate,
-		now:      time.Now,
+		onUpdate:               onUpdate,
+		now:                    time.Now,
+		firstFetchRetryInitial: firstFetchRetryInitialDelay,
+		firstFetchRetryMax:     firstFetchRetryMaxDelay,
 	}
 }
 
@@ -1125,6 +1141,59 @@ type FeedInfo struct {
 	ShrinkGuardMinDrop          int
 }
 
+// needsFirstFetchRetry reports whether fs is still the live producer for its
+// feed name and has never installed a snapshot (excluding feeds whose snapshot
+// was dropped by an explicit hold-interval expiry). While true, refreshLoop
+// retries with bounded exponential backoff instead of waiting a full
+// update-interval (#19281).
+func (m *Manager) needsFirstFetchRetry(fs *feedState) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cur, ok := m.feeds[fs.name]
+	return ok && cur == fs && !fs.hasSnapshot && !fs.holdDropped
+}
+
+// firstFetchRetryBounds returns the effective (initial, max) backoff delays
+// for a feed with the given steady-state update interval, capping both at
+// interval when interval is shorter than the configured backoff bounds.
+func (m *Manager) firstFetchRetryBounds(interval time.Duration) (time.Duration, time.Duration) {
+	m.mu.RLock()
+	initial := m.firstFetchRetryInitial
+	maxDelay := m.firstFetchRetryMax
+	m.mu.RUnlock()
+	if initial <= 0 {
+		initial = firstFetchRetryInitialDelay
+	}
+	if maxDelay <= 0 {
+		maxDelay = firstFetchRetryMaxDelay
+	}
+	if interval > 0 && maxDelay > interval {
+		maxDelay = interval
+	}
+	if initial > maxDelay {
+		initial = maxDelay
+	}
+	return initial, maxDelay
+}
+
+// nextFirstFetchRetryDelay advances the first-fetch retry backoff from prev,
+// starting at initial and doubling up to maxDelay without int64 overflow.
+func nextFirstFetchRetryDelay(prev, initial, maxDelay time.Duration) time.Duration {
+	if maxDelay <= 0 {
+		return 0
+	}
+	if initial <= 0 || initial > maxDelay {
+		initial = maxDelay
+	}
+	if prev <= 0 {
+		return initial
+	}
+	if prev >= maxDelay || prev > maxDelay/2 {
+		return maxDelay
+	}
+	return prev * 2
+}
+
 func (m *Manager) refreshLoop(ctx context.Context, fs *feedState, interval time.Duration) {
 	// #7174 C12a: signal StopAll that this goroutine has genuinely finished.
 	// Deferred so it closes on EVERY exit path, including a panic — a join that
@@ -1135,11 +1204,39 @@ func (m *Manager) refreshLoop(ctx context.Context, fs *feedState, interval time.
 	}
 	// Initial fetch
 	m.fetchFeed(ctx, fs)
+	if ctx.Err() != nil {
+		return
+	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	var holdTimer *time.Timer
-	var holdExpiry <-chan time.Time
+	var (
+		ticker     *time.Ticker
+		tickerCh   <-chan time.Time
+		retryTimer *time.Timer
+		retryCh    <-chan time.Time
+		retryDelay time.Duration
+		holdTimer  *time.Timer
+		holdExpiry <-chan time.Time
+	)
+	stopRetryTimer := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+		}
+		retryCh = nil
+		retryDelay = 0
+	}
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+		}
+		tickerCh = nil
+	}
 	resetHoldTimer := func() {
 		if holdTimer != nil && !holdTimer.Stop() {
 			select {
@@ -1159,19 +1256,88 @@ func (m *Manager) refreshLoop(ctx context.Context, fs *feedState, interval time.
 		}
 		holdExpiry = holdTimer.C
 	}
+	// #19281: While a feed has never succeeded its initial fetch, schedule
+	// bounded exponential backoff retries instead of waiting for a full
+	// update-interval (default 3600s). Keeping the steady-state ticker stopped
+	// during first-fetch retry prevents double-fetches when interval is small
+	// and starts a clean full interval after the first snapshot installs.
+	scheduleNextFetch := func() {
+		if ctx.Err() != nil {
+			stopTicker()
+			stopRetryTimer()
+			return
+		}
+		if m.needsFirstFetchRetry(fs) {
+			stopTicker()
+			initial, maxDelay := m.firstFetchRetryBounds(interval)
+			firstAttempt := retryDelay == 0
+			retryDelay = nextFirstFetchRetryDelay(retryDelay, initial, maxDelay)
+			if retryTimer != nil && !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			if retryTimer == nil {
+				retryTimer = time.NewTimer(retryDelay)
+			} else {
+				retryTimer.Reset(retryDelay)
+			}
+			retryCh = retryTimer.C
+			if firstAttempt {
+				slog.Warn("dynamic-address: initial feed fetch failed — scheduling exponential backoff retry",
+					"name", fs.name, "retry_in", retryDelay, "max_backoff", maxDelay)
+			} else {
+				slog.Debug("dynamic-address: initial feed fetch still pending — scheduling retry",
+					"name", fs.name, "retry_in", retryDelay)
+			}
+			m.mu.RLock()
+			hook := m.onFirstFetchRetryScheduled
+			m.mu.RUnlock()
+			if hook != nil {
+				hook(fs.name, retryDelay)
+			}
+			return
+		}
+		stopRetryTimer()
+		if ticker == nil && interval > 0 {
+			ticker = time.NewTicker(interval)
+			tickerCh = ticker.C
+		}
+	}
 	defer func() {
+		stopTicker()
+		stopRetryTimer()
 		if holdTimer != nil {
 			holdTimer.Stop()
 		}
 	}()
+	scheduleNextFetch()
 	resetHoldTimer()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-retryCh:
+			if ctx.Err() != nil {
+				return
+			}
 			m.fetchFeed(ctx, fs)
+			if ctx.Err() != nil {
+				return
+			}
+			scheduleNextFetch()
+			resetHoldTimer()
+		case <-tickerCh:
+			if ctx.Err() != nil {
+				return
+			}
+			m.fetchFeed(ctx, fs)
+			if ctx.Err() != nil {
+				return
+			}
+			scheduleNextFetch()
 			resetHoldTimer()
 		case <-holdExpiry:
 			m.expireStaleHold(fs)

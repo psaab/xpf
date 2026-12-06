@@ -530,9 +530,23 @@ applies a *retain-last-good* policy rather than installing a partial/empty set:
   `retainForever` KEEPS a stale denylist enforced, where the wrap turned
   "retain forever" into "drop to empty after 512 nanoseconds of failure"
   — an inversion of the #2050 posture above.
-- **startup is fail-closed.** Before the first successful fetch there is no
-  snapshot; `GetPrefixes` returns empty. A policy referencing a feed-backed
-  address resolves to nothing until the first good fetch (bounded to seconds).
+- **startup is fail-closed, with bounded first-fetch retry backoff (#19281).**
+  Before the first successful fetch there is no snapshot; `GetPrefixes` returns
+  empty and `SnapshotForBindings` omits bindings with any unready constituent
+  (#5645). While a feed has never installed a snapshot (`!hasSnapshot &&
+  !holdDropped`), a failed initial fetch (e.g., boot-time DNS/DHCP/routing
+  convergence, transient TLS/HTTP 5xx, or timeout) does **not** sleep for a
+  full `update-interval` (default 3600 s). Instead, `refreshLoop` retries on a
+  bounded exponential backoff starting at 2 s and doubling up to
+  `min(60 s, update-interval)` (`2s -> 4s -> 8s -> 16s -> 32s -> 60s`), placing
+  five retries within 62 s — well inside the `#9615` 2-minute commit-confirmed
+  rollback preflight deferral window — while keeping the steady-state ticker
+  stopped so short intervals never double-fetch. Once the first snapshot
+  installs (`hasSnapshot == true`), retry backoff stops and resets, and the
+  normal `update-interval` ticker governs all subsequent refreshes, hold-expiry
+  drops, and `#5646` publication-debt retries. A feed whose snapshot was dropped
+  by an explicit `hold-interval` (`holdDropped == true`) does not re-enter
+  first-fetch backoff.
 - **mixed valid/invalid bodies are observably degraded (#2993).** A body that
   mixes valid prefixes with malformed lines still installs the valid prefixes
   (a clean body is bit-identical to before), but the skipped invalid lines are
@@ -626,7 +640,10 @@ provider offers a query-string or userinfo form, prefer it — those are redacte
   at runtime (#14723) — it never falls back to fetching the base URL.
   Percent-escapes such as `%2F` are preserved in the requested URI.
 - Default refresh interval is 1 hour; the Junos config can override via
-  `update-interval`.
+  `update-interval`. Failed initial fetches before the first snapshot installs
+  retry with exponential backoff (`2s -> 4s -> 8s -> 16s -> 32s -> 60s`, capped
+  at `min(60s, update-interval)`, #19281) and switch to `update-interval` once
+  the first snapshot installs.
 - Feed bodies are parsed line-by-line, one CIDR per line. Comment lines
   (`#`, `//`) and blanks are skipped silently. A malformed non-comment line
   is skipped but **counted** (`InvalidLines`/`InvalidSample`, marks the feed
