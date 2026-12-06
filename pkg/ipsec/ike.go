@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -1094,16 +1095,9 @@ func (m *Manager) TerminateConnectionGuarded(name string, guard func() bool) (ab
 	if err != nil {
 		return false, fmt.Errorf("swanctl --list-sas before terminate %s: %w", name, err)
 	}
-	ikeName := ""
-	for _, sa := range sas {
-		if sa.Name != name && sa.ConnectionName != name {
-			continue
-		}
-		ikeName = sa.ConnectionName
-		if ikeName == "" {
-			ikeName = sa.Name
-		}
-		break
+	ikeName, err := resolveTerminateIKEName(sas, name)
+	if err != nil {
+		return false, err
 	}
 	if ikeName == "" {
 		return false, nil
@@ -1117,6 +1111,48 @@ func (m *Manager) TerminateConnectionGuarded(name string, guard func() bool) (ab
 		return false, fmt.Errorf("swanctl --terminate --ike %s --force: %w: %s", ikeName, err, termsafe.SanitizeForDisplay(string(out)))
 	}
 	return false, nil
+}
+
+// resolveTerminateIKEName resolves the live IKE connection name to terminate
+// for name (#15194, #19562). It prefers exact sa.Name matches (the child SA
+// name or childless IKE name published by ActiveConnectionNames/
+// LiveConnectionNames) before falling back to sa.ConnectionName so a colliding
+// gateway connection name cannot shadow another gateway's child SA. If
+// multiple distinct live IKE connections match sa.Name == name, it fails
+// closed rather than guessing the first row and terminating the wrong IKE SA.
+func resolveTerminateIKEName(sas []SAStatus, name string) (string, error) {
+	ikeNameOf := func(sa SAStatus) string {
+		if sa.ConnectionName != "" {
+			return sa.ConnectionName
+		}
+		return sa.Name
+	}
+	var exact []string
+	seenExact := make(map[string]bool)
+	for _, sa := range sas {
+		if sa.Name != name {
+			continue
+		}
+		ikeName := ikeNameOf(sa)
+		if ikeName == "" || seenExact[ikeName] {
+			continue
+		}
+		seenExact[ikeName] = true
+		exact = append(exact, ikeName)
+	}
+	if len(exact) == 1 {
+		return exact[0], nil
+	}
+	if len(exact) > 1 {
+		sort.Strings(exact)
+		return "", fmt.Errorf("swanctl terminate %q is ambiguous across multiple live IKE SAs %v", name, exact)
+	}
+	for _, sa := range sas {
+		if sa.ConnectionName == name {
+			return sa.ConnectionName, nil
+		}
+	}
+	return "", nil
 }
 
 // listSAsForTerminate lists live SAs through the manager's exec seams

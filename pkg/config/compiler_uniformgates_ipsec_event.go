@@ -107,32 +107,36 @@ func runUniformGatesIPsecEvent(tree *ConfigTree, cfg *Config, opts compileOpts) 
 		}
 	}
 
-	// #9624: reject two IPsec VPNs that render the same swanctl SA name
-	// (child/child or connection/child). The renderer keeps child names unique
-	// only within one VPN (#5122), and `swanctl --initiate --child` identifies a
-	// child by name alone, so HA failover could not say which tunnel it brings
-	// up. The names come from pkg/ipsecname, the same derivation the renderer
-	// uses. Strict on commit / commit-check; lenient on load / peer-sync (warn
-	// so the config still boots).
-	if err := validateIPsecSANameCollisionsStrict(cfg); err != nil {
-		if opts.lenientIPsecSANameCollision {
-			cfg.Warnings = append(cfg.Warnings,
-				fmt.Sprintf("ipsec SA name collision (downgraded to warning on tolerant path): %v", err))
-		} else {
-			return err
-		}
-	}
-
 	// #16676: reject an inline/empty-endpoint VPN whose name equals a
 	// gateway object referenced by another VPN. Since #15024 both key
 	// one swanctl connection namespace; folding them drops one peer
 	// silently and negotiates its children with the wrong peer. Strict
 	// commit rejects it; lenient paths warn while the renderer assigns
-	// distinct connection keys (#17731).
+	// distinct connection keys (#17731). Runs ahead of #9624/#19562 so an
+	// inline-vs-gateway naming clash gets this specific diagnostic first.
 	if err := validateIPsecGatewayNameCollisionStrict(cfg); err != nil {
 		if opts.lenientIPsecGatewayNameCollision {
 			cfg.Warnings = append(cfg.Warnings,
 				fmt.Sprintf("ipsec gateway name collision (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
+	// #9624/#19562: reject two IPsec VPNs that render the same swanctl SA name
+	// (child/child, gateway-connection/child, inline-connection/child, or
+	// distinct-gateway collision). The renderer keeps child names unique only
+	// within one VPN (#5122), and `swanctl --initiate --child` / `--list-sas`
+	// identify SAs by name alone, so HA failover or terminate could target the
+	// wrong tunnel or none. Two VPNs intentionally sharing one defined gateway
+	// object (#15024) are allowed when no VPN renders that name as a child.
+	// The names come from pkg/ipsecname (ConnectionKeys + ChildSANames), the
+	// same derivation the renderer uses. Strict on commit / commit-check;
+	// lenient on load / peer-sync (warn so the config still boots).
+	if err := validateIPsecSANameCollisionsStrict(cfg); err != nil {
+		if opts.lenientIPsecSANameCollision {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("ipsec SA name collision (downgraded to warning on tolerant path): %v", err))
 		} else {
 			return err
 		}

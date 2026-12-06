@@ -1,9 +1,11 @@
-// Package ipsecname derives the swanctl SA names xpf renders for an IPsec VPN (#9624): its
-// connection name and its child SA section names.
+// Package ipsecname derives the swanctl SA names xpf renders for an IPsec VPN (#9624, #19562):
+// its connection name (gateway-keyed for defined gateway objects since #15024, VPN-keyed with
+// config-wide inline escapes otherwise) and its child SA section names.
 //
-// It is the ONE derivation shared by the renderer (pkg/ipsec effectiveTrafficSelectors) and the
-// commit-time SA-name collision gate (pkg/config), which cannot import pkg/ipsec. With both
-// calling the same functions, what commit checks is what the renderer emits by construction.
+// It is the ONE derivation shared by the renderer (pkg/ipsec gatewayKeysFor /
+// effectiveTrafficSelectors) and the commit-time SA-name collision gate (pkg/config), which
+// cannot import pkg/ipsec. With both calling the same functions, what commit checks is what the
+// renderer emits by construction.
 package ipsecname
 
 import (
@@ -97,11 +99,15 @@ func ChildNames(vpn string, selectors []string) map[string]string {
 	return out
 }
 
-// SANames returns every SA name VPN vpn renders, spelled as swanctl sees them: its connection name
-// and each child name, deduplicated and sorted. A VPN with no selector renders its connection and
-// its single child under the same name, so it contributes that one name.
-func SANames(vpn string, selectors []string) []string {
-	set := map[string]bool{SwanctlValue(vpn): true}
+// ChildSANames returns every child SA section name VPN vpn renders, spelled as swanctl sees
+// them (SwanctlValue), deduplicated and sorted (#9624, #19562). A VPN with no traffic selectors
+// renders a single child named after the VPN itself; a VPN with selectors renders one child per
+// selector via ChildNames.
+func ChildSANames(vpn string, selectors []string) []string {
+	if len(selectors) == 0 {
+		return []string{SwanctlValue(vpn)}
+	}
+	set := make(map[string]bool, len(selectors))
 	for _, child := range ChildNames(vpn, selectors) {
 		set[SwanctlValue(child)] = true
 	}
@@ -111,6 +117,83 @@ func SANames(vpn string, selectors []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// SANamesForConnection returns every SA name VPN vpn renders under connection name connName,
+// spelled as swanctl sees them: its connection name (or vpn when connName is empty) plus every
+// child SA name from ChildSANames, deduplicated and sorted (#9624, #19562).
+func SANamesForConnection(connName, vpn string, selectors []string) []string {
+	if connName == "" {
+		connName = vpn
+	}
+	set := map[string]bool{SwanctlValue(connName): true}
+	for _, child := range ChildSANames(vpn, selectors) {
+		set[child] = true
+	}
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SANames returns every SA name an inline/VPN-named connection renders, spelled as swanctl sees
+// them: its VPN-named connection and each child name, deduplicated and sorted. For a VPN
+// referencing a defined gateway object (#15024), use SANamesForConnection with the gateway
+// connection key from ConnectionKeys (#19562).
+func SANames(vpn string, selectors []string) []string {
+	return SANamesForConnection(vpn, vpn, selectors)
+}
+
+// ConnectionKeys assigns every VPN's swanctl connection key as one set (#15024, #16676, #17731,
+// #19562). resolvedGateways maps each configured VPN name to its resolved defined gateway object
+// name, or "" when the VPN uses an inline, empty, or unresolved gateway.
+//
+// VPNs referencing the same defined gateway share its SwanctlValue gateway name. Other VPNs
+// start with their SwanctlValue VPN name; all named-gateway keys and all inline preferred names
+// are reserved before assigning escapes, and repeated "inline-" prefixes move colliding inline
+// keys out of every reserved or assigned key. With no key collision every connection retains its
+// legacy name.
+func ConnectionKeys(resolvedGateways map[string]string) map[string]string {
+	type inlineKeyOwner struct {
+		name      string
+		duplicate bool
+	}
+	keys := make(map[string]string, len(resolvedGateways))
+	used := make(map[string]bool, len(resolvedGateways))
+	inlineBases := make(map[string]inlineKeyOwner, len(resolvedGateways))
+	var inlineNames []string
+	for name, gwName := range resolvedGateways {
+		if gwName != "" {
+			key := SwanctlValue(gwName)
+			keys[name] = key
+			used[key] = true // members of one gateway intentionally share it
+			continue
+		}
+		inlineNames = append(inlineNames, name)
+		base := SwanctlValue(name)
+		if owner, ok := inlineBases[base]; ok {
+			owner.duplicate = true
+			inlineBases[base] = owner
+		} else {
+			inlineBases[base] = inlineKeyOwner{name: name}
+		}
+	}
+	sort.Strings(inlineNames)
+	for _, name := range inlineNames {
+		key := SwanctlValue(name)
+		for {
+			owner, isInlineBase := inlineBases[key]
+			if !used[key] && (!isInlineBase || (!owner.duplicate && owner.name == name)) {
+				break
+			}
+			key = "inline-" + key
+		}
+		keys[name] = key
+		used[key] = true
+	}
+	return keys
 }
 
 // SectionSafe reports whether name may be committed as an IPsec VPN name (#9495). It is an

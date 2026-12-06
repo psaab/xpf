@@ -76,63 +76,16 @@ type pskValue struct {
 	hex   bool
 }
 
-// gatewayKeysFor assigns every VPN's connection key as one set. VPNs
-// referencing the same defined gateway share its sanitized gateway name;
-// other VPNs start with their sanitized VPN name. It reserves both all
-// named-gateway keys and all inline VPNs' preferred names before assigning
-// escapes. If an inline name is already claimed, repeated "inline-"
-// prefixes move it out of every reserved or assigned key. With no key
-// collision every connection retains its legacy name.
+// gatewayKeysFor assigns every VPN's connection key as one config-wide set,
+// delegating to config.IPsecConfig.GatewayConnectionKeys (backed by
+// ipsecname.ConnectionKeys, #15024/#16676/#17731/#19562) so the renderer and
+// the #9624 commit gate share one canonical derivation.
 //
-// The mapping is config-wide: consumers that render a filtered subset
-// must pass the original mapping through rather than recomputing it on
-// the subset, or a removed collision partner could rename a surviving
-// connection.
+// Consumers that render a filtered subset must pass the original mapping
+// through rather than recomputing it on the subset, or a removed collision
+// partner could rename a surviving connection.
 func gatewayKeysFor(ipsecCfg *config.IPsecConfig) map[string]string {
-	if ipsecCfg == nil {
-		return nil
-	}
-	type inlineKeyOwner struct {
-		name      string
-		duplicate bool
-	}
-	keys := make(map[string]string, len(ipsecCfg.VPNs))
-	used := make(map[string]bool, len(ipsecCfg.VPNs))
-	inlineBases := make(map[string]inlineKeyOwner, len(ipsecCfg.VPNs))
-	var inlineNames []string
-	for name, vpn := range ipsecCfg.VPNs {
-		if vpn == nil {
-			continue
-		}
-		if gwName, gw, _ := ipsecCfg.ResolveVPNGateway(vpn); gw != nil {
-			key := sanitizeSwanctlValue(gwName)
-			keys[name] = key
-			used[key] = true // members of one gateway intentionally share it
-			continue
-		}
-		inlineNames = append(inlineNames, name)
-		base := sanitizeSwanctlValue(name)
-		if owner, ok := inlineBases[base]; ok {
-			owner.duplicate = true
-			inlineBases[base] = owner
-		} else {
-			inlineBases[base] = inlineKeyOwner{name: name}
-		}
-	}
-	sort.Strings(inlineNames)
-	for _, name := range inlineNames {
-		key := sanitizeSwanctlValue(name)
-		for {
-			owner, isInlineBase := inlineBases[key]
-			if !used[key] && (!isInlineBase || (!owner.duplicate && owner.name == name)) {
-				break
-			}
-			key = "inline-" + key
-		}
-		keys[name] = key
-		used[key] = true
-	}
-	return keys
+	return ipsecCfg.GatewayConnectionKeys()
 }
 
 // GatewayConnectionNames maps each configured VPN name in ipsecCfg to its
@@ -1440,6 +1393,52 @@ func (x SANameIndex) Collisions() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// CollisionsFor returns every colliding multi-VPN SA name in x relative to
+// ipsecCfg, formatted `name=[vpn ...]` in name order (#19562). Unlike raw
+// Collisions(), it excludes names contributed ONLY as the shared IKE
+// connection of one defined gateway object (#15024) — those VPNs share one IKE
+// SA and one redundancy group legitimately. Child/child, gateway-vs-child,
+// inline-vs-child, and distinct-gateway collisions are all reported.
+func (x SANameIndex) CollisionsFor(ipsecCfg *config.IPsecConfig) []string {
+	var out []string
+	for name, vpns := range x {
+		if len(vpns) <= 1 || isSharedGatewayOnlySAName(ipsecCfg, name, vpns) {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s=%v", name, vpns))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isSharedGatewayOnlySAName(ipsecCfg *config.IPsecConfig, saName string, vpns []string) bool {
+	if ipsecCfg == nil || len(vpns) < 2 {
+		return false
+	}
+	sharedGW := ""
+	for _, vpnName := range vpns {
+		vpn := ipsecCfg.VPNs[vpnName]
+		if vpn == nil {
+			return false
+		}
+		gwName, gw, _ := ipsecCfg.ResolveVPNGateway(vpn)
+		if gw == nil || sanitizeSwanctlValue(gwName) != saName {
+			return false
+		}
+		if sharedGW == "" {
+			sharedGW = gwName
+		} else if sharedGW != gwName {
+			return false
+		}
+		for _, child := range effectiveTrafficSelectors(vpnName, vpn) {
+			if sanitizeSwanctlValue(child.Name) == saName {
+				return false
+			}
+		}
+	}
+	return sharedGW != ""
 }
 
 // sanitizeSwanctlValue replaces every ASCII control byte (C0, 0x00-0x1F, which

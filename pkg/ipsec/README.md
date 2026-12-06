@@ -110,11 +110,12 @@ the apply path pays no fsync (the file is regenerated on every apply).
   standby or failed-dial attempts are never advertised over HA SA sync
   (#19272); `LiveConnectionNames` returns all live SA names across all
   states (including `CONNECTING`) for HA demotion sweeps and the #15194
-  takeover duplicate-SA belt. `TerminateConnection` (#15194) resolves the
-  IKE connection owning
-  a named SA from the live list and issues `swanctl --terminate --ike <conn>
-  --force`; no matching live SA is a no-op and a failed list is returned
-  rather than guessed. `TerminateConnectionGuarded` (#17858) is the demotion
+  takeover duplicate-SA belt. `TerminateConnection` (#15194, #19562) resolves
+  the IKE connection owning a named SA from the live list — preferring exact
+  `sa.Name` matches before falling back to `sa.ConnectionName`, and failing
+  closed if multiple distinct live IKE SAs match `sa.Name` — and issues
+  `swanctl --terminate --ike <conn> --force`; no matching live SA is a no-op
+  and a failed list is returned rather than guessed. `TerminateConnectionGuarded` (#17858) is the demotion
   sweep's form: a caller-supplied ownership guard runs after that live-list
   read, immediately before the terminate exec, under the same mutex
   (`opMu`) that `InitiateConnection` holds across its exec — so a sweep that
@@ -200,12 +201,16 @@ the apply path pays no fsync (the file is regenerated on every apply).
   count every grouped member. Nil means the render failed (UNKNOWN — fail
   closed).
 - `SANameIndex`, `BuildSANameIndex(ipsecCfg) SANameIndex`,
-  `(SANameIndex).VPNs(saName) []string`, `(SANameIndex).Collisions() []string` —
+  `(SANameIndex).VPNs(saName) []string`, `(SANameIndex).Collisions() []string`,
+  `(SANameIndex).CollisionsFor(ipsecCfg) []string` —
   `policy.go`. The inverse of the render (#9511): every SA name
   `swanctl --list-sas` can report for a config (each rendered connection name and
   each rendered child SA name) mapped to the configured VPNs that render it.
   Since #15024 the connection (IKE SA) name of a grouped VPN is its gateway
   name, indexed to every member VPN; child names are unchanged.
+  `CollisionsFor` (#19562) filters out intentional same-gateway-object
+  connection sharing (#15024) while still reporting child/child,
+  gateway-vs-child, inline-vs-child, and distinct-gateway collisions.
   `ActiveConnectionNames` publishes child names once a connection has children (a
   multi-selector VPN's are `<vpn>-<selector>`), and the connection name only for an
   IKE SA with no child yet, so the HA per-RG attribution maps names back here.
@@ -433,8 +438,12 @@ all files stay in `package ipsec`, so the public API is unchanged.
   prefixing inline names until each key is unique (#17731). Thus a gateway
   named `inline-<name>` cannot collide with the escaped inline VPN `<name>`;
   non-colliding configurations keep their existing names. Child SA names
-  are unchanged, so `--initiate --child` and the #9624 gate are unaffected;
-  the IKE SA name in `--list-sas` is now the gateway name.
+  are unchanged so `--initiate --child` keeps targeting `<vpn>` /
+  `<vpn>-<selector>`, while the IKE SA name in `--list-sas` is now the
+  gateway name; the #9624 commit gate shares `ipsecname.ConnectionKeys`
+  and `ipsecname.ChildSANames` (#19562) so gateway-vs-child collisions are
+  rejected, intentional same-gateway sharing is allowed, and named-gateway
+  selector VPNs are not falsely rejected on unrendered VPN names.
 - IKE version negotiation supports v1-only, v2-only, or dual (default).
   Aggressive mode is opt-in.
 - NAT traversal modes: `disable`, `force`, `enable` (auto-detect).
@@ -946,22 +955,32 @@ all files stay in `package ipsec`, so the public API is unchanged.
   on a `swanctl --initiate` against `%any`. The HA failover path
   (`reinitiateIPsecSAs`) is a separate, explicitly operator-driven
   re-initiation and is unchanged.
-- **Two VPNs may not render the same SA name (#9624).** The renderer keeps
-  child names unique only within one VPN (#5122). Across VPNs, two
+- **Two VPNs may not render the same SA name (#9624, #19562).** The renderer
+  keeps child names unique only within one VPN (#5122). Across VPNs, several
   ordinary-looking configs collide:
   - VPN `a` with selector `b-c` and VPN `a-b` with selector `c` both render
     child `a-b-c`;
   - VPN `blue` with selector `red` renders child `blue-red`, which VPN
-    `blue-red` also uses for its connection and child.
+    `blue-red` also uses as its child;
+  - gateway `hq-dc` (VPN `dc1`) renders connection `hq-dc`, while VPN `hq`
+    with selector `dc` (gateway `gw-hq`) renders child `hq-dc` (#19562).
 
-  `swanctl --initiate --child` identifies a child by name alone, so HA failover
-  could not say which tunnel it brings up. `validateIPsecSANameCollisionsStrict`
-  (`pkg/config`) now rejects such a config at commit, naming the VPNs and the SA
-  name, with a lenient warning on load. The name derivation lives in
-  `pkg/ipsecname`, and both this renderer (`effectiveTrafficSelectors`) and the
-  gate call it, so the gate checks exactly what renders.
+  `swanctl --initiate --child` and `swanctl --list-sas` identify SAs by name
+  alone, so HA failover could neither re-initiate nor sweep an ambiguous
+  cross-RG SA name, and name-based terminate could kill the wrong IKE SA.
+  `validateIPsecSANameCollisionsStrict` (`pkg/config`) rejects such a config
+  at commit (naming the VPNs and the SA name), with a lenient warning on load.
+  Two VPNs intentionally sharing the same defined gateway object (#15024)
+  share one IKE connection and one RG and are NOT rejected unless a VPN also
+  renders that name as a child SA; named-gateway VPNs with traffic selectors
+  do not render their bare VPN name and are not falsely rejected on it
+  (#19562). The canonical connection-key and child-name derivations live in
+  `pkg/ipsecname` (`ConnectionKeys`, `ChildSANames`) and
+  `config.IPsecConfig.SANameOwnership`, shared by both the gate and this
+  renderer (`gatewayKeysFor`, `effectiveTrafficSelectors`).
   `TestSANameDerivationMatchesTheRenderIndex9624` pins the gate to
-  `BuildSANameIndex`.
+  `BuildSANameIndex` and `CollisionsFor` across both inline and named-gateway
+  configurations.
 - **AES-GCM IKE PRF + ICV-suffix canonicalization (#2125).** The
   load-bearing fix: a strongSwan IKEv2 AEAD (AES-GCM) proposal MUST
   name a PRF explicitly — an AEAD cipher carries no integrity algorithm

@@ -297,7 +297,7 @@ func (d *Daemon) cachedIPsecSANameIndex(cfg *config.Config) ipsec.SANameIndex {
 	if !d.isCurrentIPsecAttribution(cfg) {
 		return idx
 	}
-	if coll := idx.Collisions(); len(coll) > 0 {
+	if coll := idx.CollisionsFor(&cfg.Security.IPsec); len(coll) > 0 {
 		slog.Warn("cluster: IPsec SA names rendered by more than one VPN; a name whose "+
 			"candidates span several redundancy groups is excluded from per-RG "+
 			"re-initiation and relies on strongSwan trap/traffic or manual re-initiation",
