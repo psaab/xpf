@@ -768,6 +768,11 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 	// strict validation does not turn it into an unmeasured row. Other direct
 	// local-AS probes remain AS-less in their dedicated normalizer/gate tests.
 	//
+	// #19270 adds the third leaf (`preference`) to `generate route`, so the
+	// census generates one new 3-leaf chain probe `[discard | policy |
+	// preference]` whose synthetic arguments stay unmeasured (114 -> 115);
+	// losers, walked, vacuous, pre-rejected, and collector reach are unchanged.
+	//
 	// THE COUNTS ARE PART OF THE FIXTURE, and that is a mutation result, not a
 	// flourish. With only the loser set recorded, deleting the observability
 	// vacuity control above passes: removing it moves rows between `vacuous`

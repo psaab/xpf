@@ -175,11 +175,11 @@ var schemaRoutingOptions = &schemaNode{desc: "Routing options", children: map[st
 		}},
 	}},
 	"generate": {desc: "Generated routes", children: map[string]*schemaNode{
-		// #19195: leaf-complete body (policy, discard); arm closedWorld
-		// so unknown keywords fail at commit on both global and
+		// #19195/#19270: leaf-complete body (policy, discard, preference); arm
+		// closedWorld so unknown keywords fail at commit on both global and
 		// routing-instance paths (shared pointer). packedFlatRun matches
 		// compileRoutingOptions's expandFlatRun (#8939), and packedTail
-		// matches its inline Keys[2:] scan.
+		// matches its inline tail scan.
 		"route": {desc: "Generated route", args: 1, placeholder: "<destination>",
 			keyValueType: ValueCIDR, keyValueDesc: "Generated route destination prefix (CIDR, e.g. 10.0.0.0/8 or 2001:db8::/32)",
 			keyValueExamples: []string{"10.0.0.0/8", "192.168.0.0/16", "2001:db8::/32"},
@@ -188,6 +188,12 @@ var schemaRoutingOptions = &schemaNode{desc: "Routing options", children: map[st
 			children: map[string]*schemaNode{
 				"policy":  {desc: "Policy", args: 1, placeholder: "<policy>", children: nil},
 				"discard": {desc: "Discard route", children: nil},
+				// #19270: Junos default generate/aggregate preference is 130;
+				// limit explicit overrides to FRR's installable range 1..254
+				// (mirroring staticRouteNode's #3771/#11454/#12060 contract).
+				"preference": {desc: "Route preference (administrative distance)", args: 1, placeholder: "<value>",
+					valueType: ValueInteger, valueDesc: "Route preference / administrative distance (1..254; lower = more preferred, default 130)",
+					valueExamples: []string{"130", "210"}, validator: ValidateInteger(1, 254), children: nil},
 			}},
 	}},
 }}

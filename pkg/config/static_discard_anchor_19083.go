@@ -53,9 +53,13 @@ func validateStaticDiscardAnchorWarnings19083(cfg *Config) []string {
 	}
 	addStatic(cfg.RoutingOptions.StaticRoutes)
 	addStatic(cfg.RoutingOptions.Inet6StaticRoutes)
+	isisActive := ISISDistanceActive(cfg.Protocols.ISIS)
 	for _, gr := range cfg.RoutingOptions.GenerateRoutes {
 		if gr == nil || gr.Policy != "" { // #11456: a policy-bearing aggregate renders nothing
 			continue
+		}
+		if isisActive && ISISStaticDistanceConflict(EffectiveGenerateRoutePreference(gr.Preference)) {
+			continue // #17735/#19270: FRR withholds IS-IS-conflicting generate blackholes
 		}
 		if p, err := netip.ParsePrefix(gr.Prefix); err == nil {
 			routes = append(routes, covering{prefix: p.Masked(), what: "generate route " + gr.Prefix, blackhole: true})

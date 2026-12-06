@@ -13,8 +13,8 @@ func assertInstanceRoutingOptions15065(t *testing.T, cfg *Config) {
 	ri := cfg.RoutingInstances[0]
 	if len(ri.GenerateRoutes) != 1 || ri.GenerateRoutes[0] == nil {
 		t.Errorf("per-instance GenerateRoutes = %+v, want one generated route", ri.GenerateRoutes)
-	} else if got := *ri.GenerateRoutes[0]; !reflect.DeepEqual(got, GenerateRoute{Prefix: "198.51.100.0/24", Discard: true}) {
-		t.Errorf("per-instance generate route = %+v, want prefix and discard preserved", got)
+	} else if got := *ri.GenerateRoutes[0]; !reflect.DeepEqual(got, GenerateRoute{Prefix: "198.51.100.0/24", Discard: true, Preference: DefaultGenerateRoutePreference}) {
+		t.Errorf("per-instance generate route = %+v, want prefix, discard, and default preference preserved", got)
 	}
 	if got, want := ri.ForwardingTableExport, "export-policy"; got != want {
 		t.Errorf("per-instance ForwardingTableExport = %q, want %q", got, want)

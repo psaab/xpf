@@ -264,6 +264,15 @@ func clampFRRStaticRouteDistance(preference int) int {
 	return preference
 }
 
+func clampFRRGenerateRouteDistance(preference int) int {
+	if preference > frrStaticRouteDistanceMax {
+		slog.Warn("generate route preference exceeds FRR's installable distance; clamping (#19270)",
+			"preference", preference, "maximum", frrStaticRouteDistanceMax)
+		return frrStaticRouteDistanceMax
+	}
+	return config.EffectiveGenerateRoutePreference(preference)
+}
+
 func renderStaticRouteWithISISDistanceGuard17735(m *Manager, sr *config.StaticRoute, vrfName string, tableID int, rethMap map[string]string, ipv6NextHopInterfaces map[string]map[string]string, declaredNetdevs map[string]string, isis *config.ISISConfig) string {
 	if sr == nil {
 		return ""
@@ -598,11 +607,22 @@ func (m *Manager) generateStaticRouteInTable(sr *config.StaticRoute, vrfName str
 // contributor when `discard` is absent. xpf does not implement that
 // inheritance, so the established blackhole behavior is preserved and
 // validateGenerateRouteDiscardWarnings reports the mismatch to operators.
+//
+// #19270: every rendered blackhole carries an explicit administrative distance
+// defaulting to Junos's generate/aggregate preference (130), or the operator's
+// configured `preference` (1..254). Without an explicit distance FRR staticd
+// installs the blackhole at distance 1, outranking same-prefix static (5),
+// OSPF (10/150), IS-IS (115), RIP (100), BGP (170), and DHCP (200) routes.
 func renderGenerateRoutes(b *strings.Builder, fc *FullConfig) {
 	if len(fc.GenerateRoutes) == 0 {
 		return
 	}
+	wrote := false
+	isisActive := config.ISISDistanceActive(fc.ISIS)
 	for _, gr := range fc.GenerateRoutes {
+		if gr == nil {
+			continue
+		}
 		// #11456: fail closed on a contributing-route policy. See above.
 		if gr.Policy != "" {
 			continue
@@ -614,13 +634,22 @@ func renderGenerateRoutes(b *strings.Builder, fc *FullConfig) {
 		if !validFRRRoutePrefix(gr.Prefix) {
 			continue
 		}
-		if strings.Contains(gr.Prefix, ":") {
-			fmt.Fprintf(b, "ipv6 route %s blackhole\n", gr.Prefix)
-		} else {
-			fmt.Fprintf(b, "ip route %s blackhole\n", gr.Prefix)
+		dist := clampFRRGenerateRouteDistance(gr.Preference)
+		if isisActive && config.ISISStaticDistanceConflict(dist) {
+			slog.Warn("frr: withholding generate route whose Junos preference cannot be represented against FRR's fixed IS-IS distance (#17735/#19270)",
+				"prefix", gr.Prefix, "preference", dist)
+			continue
 		}
+		if strings.Contains(gr.Prefix, ":") {
+			fmt.Fprintf(b, "ipv6 route %s blackhole %d\n", gr.Prefix, dist)
+		} else {
+			fmt.Fprintf(b, "ip route %s blackhole %d\n", gr.Prefix, dist)
+		}
+		wrote = true
 	}
-	b.WriteString("!\n")
+	if wrote {
+		b.WriteString("!\n")
+	}
 }
 
 // instanceRouteTarget resolves a BARE routing-instance name (as carried by

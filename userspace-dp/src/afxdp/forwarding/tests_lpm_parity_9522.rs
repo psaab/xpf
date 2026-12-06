@@ -1210,3 +1210,114 @@ fn reject_controls_discard_and_preference_15098() {
         "v6: less-preferred reject must not shadow the preferred live gateway"
     );
 }
+
+/// #19270 parity cell: `routing-options generate route 0.0.0.0/0 discard`
+/// (and IPv6 `::/0`) publishes at Junos default preference 130 (never 0),
+/// so a same-prefix static route at preference 5 resolves ForwardCandidate
+/// instead of discarding. Conversely, when the generate route is preferred
+/// over a floating static (130 < 200), the discard wins; raising the generate
+/// route's explicit preference above the floating static (210 > 200) lets the
+/// floating static forward again. More-specific generate routes still beat a
+/// less-specific default via LPM.
+#[test]
+fn generate_route_default_130_loses_to_same_prefix_static_5_19270() {
+    let neighbors = vec![
+        reachable_neighbor_11316("ge-0-0-0", 11, "inet", "10.99.0.2", "00:11:22:33:44:61"),
+        reachable_neighbor_11316(
+            "ge-0-0-0",
+            11,
+            "inet6",
+            "2001:db8:99::2",
+            "00:11:22:33:44:62",
+        ),
+    ];
+
+    // 1) Same-prefix generate discard (130) alongside static default (5),
+    //    listed discard-first to prove preference — not insertion order — decides.
+    let state = build_forwarding_state(&discard_snapshot_13950(
+        vec![
+            discard_route_13950("0.0.0.0/0", "inet", 130),
+            v4_route("0.0.0.0/0", vec!["10.99.0.2"], 5),
+            discard_route_13950("::/0", "inet6", 130),
+            v6_route("::/0", vec!["2001:db8:99::2"], 5),
+            // More-specific aggregate at 130 still wins via LPM over /0 static at 5.
+            discard_route_13950("198.51.100.0/24", "inet", 130),
+            discard_route_13950("2001:db8:dead::/48", "inet6", 130),
+        ],
+        neighbors.clone(),
+    ));
+
+    let v4 = resolve_v4(&state, Ipv4Addr::new(203, 0, 113, 55));
+    assert_eq!(
+        v4.disposition,
+        ForwardingDisposition::ForwardCandidate,
+        "v4: static default (pref 5) must beat same-prefix generate discard (pref 130)"
+    );
+    assert_eq!(v4.egress_ifindex, 11);
+    assert_eq!(v4.next_hop, Some(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 2))));
+
+    let v6 = resolve_v6(&state, "2001:db8:1234::1".parse().unwrap());
+    assert_eq!(
+        v6.disposition,
+        ForwardingDisposition::ForwardCandidate,
+        "v6: static default (pref 5) must beat same-prefix generate discard (pref 130)"
+    );
+    assert_eq!(v6.egress_ifindex, 11);
+    assert_eq!(
+        v6.next_hop,
+        Some(IpAddr::V6("2001:db8:99::2".parse().unwrap()))
+    );
+
+    assert_eq!(
+        resolve_v4(&state, Ipv4Addr::new(198, 51, 100, 7)).disposition,
+        ForwardingDisposition::DiscardRoute,
+        "v4: more-specific generate discard must still win LPM over static /0"
+    );
+    assert_eq!(
+        resolve_v6(&state, "2001:db8:dead::7".parse().unwrap()).disposition,
+        ForwardingDisposition::DiscardRoute,
+        "v6: more-specific generate discard must still win LPM over static ::/0"
+    );
+
+    // 2) Control: floating route at 200 loses to default generate discard (130),
+    //    and wins once the generate route carries explicit preference 210.
+    let gen_wins = build_forwarding_state(&discard_snapshot_13950(
+        vec![
+            v4_route("0.0.0.0/0", vec!["10.99.0.2"], 200),
+            discard_route_13950("0.0.0.0/0", "inet", 130),
+            v6_route("::/0", vec!["2001:db8:99::2"], 200),
+            discard_route_13950("::/0", "inet6", 130),
+        ],
+        neighbors.clone(),
+    ));
+    assert_eq!(
+        resolve_v4(&gen_wins, Ipv4Addr::new(203, 0, 113, 55)).disposition,
+        ForwardingDisposition::DiscardRoute,
+        "v4: generate discard (130) must outrank floating route (200)"
+    );
+    assert_eq!(
+        resolve_v6(&gen_wins, "2001:db8:1234::1".parse().unwrap()).disposition,
+        ForwardingDisposition::DiscardRoute,
+        "v6: generate discard (130) must outrank floating route (200)"
+    );
+
+    let float_wins = build_forwarding_state(&discard_snapshot_13950(
+        vec![
+            discard_route_13950("0.0.0.0/0", "inet", 210),
+            v4_route("0.0.0.0/0", vec!["10.99.0.2"], 200),
+            discard_route_13950("::/0", "inet6", 210),
+            v6_route("::/0", vec!["2001:db8:99::2"], 200),
+        ],
+        neighbors,
+    ));
+    assert_eq!(
+        resolve_v4(&float_wins, Ipv4Addr::new(203, 0, 113, 55)).disposition,
+        ForwardingDisposition::ForwardCandidate,
+        "v4: explicit generate preference 210 must yield to route at preference 200"
+    );
+    assert_eq!(
+        resolve_v6(&float_wins, "2001:db8:1234::1".parse().unwrap()).disposition,
+        ForwardingDisposition::ForwardCandidate,
+        "v6: explicit generate preference 210 must yield to route at preference 200"
+    );
+}

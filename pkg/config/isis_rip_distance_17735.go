@@ -112,6 +112,19 @@ func validateISISDistanceOrderingStrict17735(cfg *Config, lenient bool) ([]strin
 		append(append([]*StaticRoute(nil), cfg.RoutingOptions.StaticRoutes...), cfg.RoutingOptions.Inet6StaticRoutes...)...); err != nil {
 		return warnings, err
 	}
+	if ISISDistanceActive(cfg.Protocols.ISIS) {
+		for _, gr := range cfg.RoutingOptions.GenerateRoutes {
+			if gr == nil || gr.Policy != "" {
+				continue
+			}
+			pref := EffectiveGenerateRoutePreference(gr.Preference)
+			if ISISStaticDistanceConflict(pref) {
+				if err := report(fmt.Sprintf("protocols: generate route %s preference %d conflicts with FRR's fixed IS-IS distance 115; Junos IS-IS preference is 15/18 and the generate route cannot be ordered consistently (#17735/#19270)", gr.Prefix, pref)); err != nil {
+					return warnings, err
+				}
+			}
+		}
+	}
 	for _, ri := range cfg.RoutingInstances {
 		if ri == nil {
 			continue

@@ -757,6 +757,7 @@ COMPARED	routing-instances <*> routing-options autonomous-system
 COMPARED	routing-instances <*> routing-options forwarding-table export
 flag (read, but value-less)	routing-instances <*> routing-options generate route <*> discard
 COMPARED	routing-instances <*> routing-options generate route <*> policy
+COMPARED	routing-instances <*> routing-options generate route <*> preference
 COMPARED	routing-instances <*> routing-options interface-routes rib-group inet
 COMPARED	routing-instances <*> routing-options interface-routes rib-group inet6
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> discard
@@ -787,6 +788,7 @@ COMPARED	routing-options autonomous-system
 COMPARED	routing-options forwarding-table export
 flag (read, but value-less)	routing-options generate route <*> discard
 COMPARED	routing-options generate route <*> policy
+COMPARED	routing-options generate route <*> preference
 COMPARED	routing-options interface-routes rib-group inet
 COMPARED	routing-options interface-routes rib-group inet6
 unreachable (leaf changed nothing)	routing-options rib <*> static route <*> discard

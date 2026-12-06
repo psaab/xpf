@@ -363,12 +363,41 @@ type RoutingOptionsConfig struct {
 	InterfaceRoutesRibGroupV6 string // global interface-routes { rib-group inet6 <name>; }
 }
 
+// DefaultGenerateRoutePreference is the Junos default administrative distance
+// for `routing-options generate route` (and aggregate) routes (#19270).
+// Keeping generate routes at 130 (instead of FRR staticd's omitted-distance
+// default 1 / helper zero-value 0) preserves Junos protocol ranking:
+// static (5) < OSPF internal (10) < IS-IS (15/18) < RIP (100) < generate (130)
+// < OSPF external (150) < BGP (170) < DHCP default (200) < cluster Null0 (250).
+const DefaultGenerateRoutePreference = 130
+
+// EffectiveGenerateRoutePreference returns the installable FRR/helper
+// administrative distance for a generate route (#19270). Non-positive values
+// normalize to DefaultGenerateRoutePreference (130), and values above 254
+// clamp to 254 (255 is FRR zebra's DISTANCE_INFINITY sentinel).
+func EffectiveGenerateRoutePreference(preference int) int {
+	if preference <= 0 {
+		return DefaultGenerateRoutePreference
+	}
+	if preference > 254 {
+		return 254
+	}
+	return preference
+}
+
 // GenerateRoute defines a Junos generate (aggregate) route.
 // In FRR, these become blackhole/reject static routes or BGP aggregate-address.
 type GenerateRoute struct {
 	Prefix  string // route prefix (e.g. "192.168.0.0/16")
 	Policy  string // contributing route policy (optional; #11456: unevaluable — a policy-bearing aggregate is not installed anywhere)
 	Discard bool   // discard traffic to this route (blackhole)
+	// Preference is the route's administrative distance (1..254; default 130,
+	// matching Junos generate/aggregate preference, #19270).
+	Preference int
+	// HasPreference distinguishes an explicitly configured preference --
+	// including one equal to the default 130 -- from an absent one when
+	// merging duplicate blocks for the same prefix (mirroring StaticRoute).
+	HasPreference bool `json:"HasPreference"`
 	// prefixAliases retains every authored spelling folded into Prefix by
 	// the same-prefix merge (#15658), for helper-refused mask diagnostics.
 	// Compiler-only, like StaticRoute.destinationAliases.

@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 867 // #18847: reconciled after #16580..#19204 schema/compiler additions and fixing the #16621 flat-set BGP parent prereq (+62 compared leaves, 805 -> 867).
+const gateCoverageFloor = 869 // #19270: +2 compared leaves (global + routing-instance `generate route <*> preference`, 867 -> 869).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent

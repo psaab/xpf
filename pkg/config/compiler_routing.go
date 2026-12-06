@@ -178,17 +178,45 @@ func compileRoutingOptions(node *Node, ro *RoutingOptionsConfig, instanceName st
 	// #12120 duplicate-block fold, but multiple routing-options roots and
 	// flat-set siblings still arrive here) and merge same-masked-prefix
 	// definitions deterministically — first spelling wins for Prefix,
-	// Discard latches, first non-empty Policy wins — so FRR and userspace
+	// Discard latches, first non-empty Policy wins, and last explicit
+	// Preference (HasPreference, #19270) wins — so FRR and userspace
 	// consume one route per prefix instead of divergent duplicates. The
 	// #8939 packed-run control in routing_packed_runs_8939_test.go pins
 	// that `discard` + `policy P` on one prefix land on ONE route.
 	for _, genNode := range node.FindChildren("generate") {
-		for _, routeNode := range genNode.FindChildren("route") {
-			prefix := nodeVal(routeNode)
+		for _, routeInst := range namedInstances(genNode.FindChildren("route")) {
+			prefix := routeInst.name
 			if prefix == "" {
 				continue
 			}
-			gr := &GenerateRoute{Prefix: prefix}
+			gr := &GenerateRoute{
+				Prefix:     prefix,
+				Preference: DefaultGenerateRoutePreference,
+			}
+			// Scan inline keys before child statements (matching
+			// compileStaticRoutes and packedBodyChildren) so an inner/later
+			// braced child overrides an outer/earlier inline tail on hybrid
+			// forms (`route X/Y preference 150 { preference 200; }`).
+			tail := instanceValueTail(routeInst.node, prefix)
+			for i := 0; i < len(tail); i++ {
+				switch tail[i] {
+				case "discard":
+					gr.Discard = true
+				case "policy":
+					if i+1 < len(tail) {
+						gr.Policy = tail[i+1]
+						i++
+					}
+				case "preference":
+					if i+1 < len(tail) {
+						if n, err := strconv.Atoi(tail[i+1]); err == nil && n > 0 {
+							gr.Preference = n
+							gr.HasPreference = true
+						}
+						i++
+					}
+				}
+			}
 			// #8939: split a packed run before reading. `generate route <p>
 			// discard policy P` nests as `[route <p>] > [discard policy P]`, so
 			// FindChild("discard") matched and `policy P` -- sitting on that
@@ -196,7 +224,7 @@ func compileRoutingOptions(node *Node, ro *RoutingOptionsConfig, instanceName st
 			// installed with no policy, which is the opposite of what the
 			// operator wrote: a policy is what SELECTS the contributing routes,
 			// so without it the aggregate's contributor set is unconstrained.
-			routeChildren := expandFlatRun(routeNode.Children, generateRouteSchema8939())
+			routeChildren := expandFlatRun(routeInst.node.Children, generateRouteSchema8939())
 			for _, rc := range routeChildren {
 				switch rc.Name() {
 				case "policy":
@@ -205,17 +233,12 @@ func compileRoutingOptions(node *Node, ro *RoutingOptionsConfig, instanceName st
 					}
 				case "discard":
 					gr.Discard = true
-				}
-			}
-			// Also handle inline keys: "route X/Y discard" or "route X/Y policy Z"
-			for i := 2; i < len(routeNode.Keys); i++ {
-				switch routeNode.Keys[i] {
-				case "discard":
-					gr.Discard = true
-				case "policy":
-					if i+1 < len(routeNode.Keys) {
-						gr.Policy = routeNode.Keys[i+1]
-						i++
+				case "preference":
+					if v := nodeVal(rc); v != "" {
+						if n, err := strconv.Atoi(v); err == nil && n > 0 {
+							gr.Preference = n
+							gr.HasPreference = true
+						}
 					}
 				}
 			}
@@ -848,8 +871,10 @@ func canonicalizeStaticRouteDestinationMask(route *StaticRoute) {
 // First spelling wins for Prefix, Discard latches, first non-empty
 // Policy wins (a later differing policy is dropped deterministically;
 // strict commit rejects any surviving policy via #11456, so the choice
-// never changes what installs). Malformed prefixes get no key and stay
-// appended verbatim for the strict gates to name.
+// never changes what installs), and last explicit Preference
+// (HasPreference, #19270) wins (mirroring mergeSameSpellingStaticRoute).
+// Malformed prefixes get no key and stay appended verbatim for the strict
+// gates to name.
 func mergeGenerateRoute(routes []*GenerateRoute, gr *GenerateRoute) []*GenerateRoute {
 	if gr == nil {
 		return routes
@@ -867,6 +892,10 @@ func mergeGenerateRoute(routes []*GenerateRoute, gr *GenerateRoute) []*GenerateR
 			existing.Discard = existing.Discard || gr.Discard
 			if existing.Policy == "" {
 				existing.Policy = gr.Policy
+			}
+			if gr.HasPreference {
+				existing.Preference = gr.Preference
+				existing.HasPreference = true
 			}
 			return routes
 		}

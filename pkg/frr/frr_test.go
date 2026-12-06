@@ -4911,11 +4911,11 @@ func TestGenerateRoutesBlackhole(t *testing.T) {
 	_ = m.ApplyFull(fc) // reload may fail without vtysh
 	data, _ := os.ReadFile(m.frrConf)
 	got := string(data)
-	if !strings.Contains(got, "ip route 192.168.0.0/16 blackhole") {
-		t.Errorf("missing IPv4 blackhole route in:\n%s", got)
+	if !strings.Contains(got, "ip route 192.168.0.0/16 blackhole 130\n") {
+		t.Errorf("missing IPv4 blackhole route at default distance 130 in:\n%s", got)
 	}
-	if !strings.Contains(got, "ipv6 route 2001:db8::/32 blackhole") {
-		t.Errorf("missing IPv6 blackhole route in:\n%s", got)
+	if !strings.Contains(got, "ipv6 route 2001:db8::/32 blackhole 130\n") {
+		t.Errorf("missing IPv6 blackhole route at default distance 130 in:\n%s", got)
 	}
 	if strings.Contains(got, "198.51.100.0/24") {
 		t.Errorf("policy-bearing generate route was rendered despite having no verified contributors:\n%s", got)

@@ -489,10 +489,12 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 	addRoutes("inet.0", "inet", cfg.RoutingOptions.StaticRoutes, "", "", false)
 	addRoutes("inet6.0", "inet6", cfg.RoutingOptions.Inet6StaticRoutes, "", "", false)
 
-	// FRR installs a blackhole route for every policy-less generate-route.
-	// Mirror that negative route even when it is acting as an aggregate over
-	// more-specific contributors, so userspace LPM cannot fall through to a
-	// less-specific default on destinations the kernel discards.
+	// FRR installs a blackhole route for every policy-less generate-route at
+	// Junos default preference 130 (or explicit preference, #19270).
+	// Mirror that negative route with the matching effective preference so
+	// same-prefix static (5), OSPF internal (10), IS-IS (15), and RIP (100)
+	// routes outrank the aggregate discard, while more-specific aggregates
+	// still win LPM over less-specific defaults (#11398).
 	for _, route := range cfg.RoutingOptions.GenerateRoutes {
 		if route == nil {
 			continue
@@ -504,12 +506,22 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 		if route.Policy != "" {
 			continue
 		}
+		pref := config.EffectiveGenerateRoutePreference(route.Preference)
+		// #17735/#19270: mirror FRR's renderGenerateRoutes IS-IS distance
+		// guard. On lenient load / HA sync with active global IS-IS and an
+		// explicit preference in 15..114, FRR withholds the generate blackhole;
+		// omit it here too so userspace-dp neither blackholes traffic FRR
+		// forwards nor suppresses live IS-IS routes at preference 15.
+		if config.ISISDistanceActive(cfg.Protocols.ISIS) && config.ISISStaticDistanceConflict(pref) {
+			continue
+		}
 		table, family := normalizeRouteSnapshotFamily("inet.0", "inet", route.Prefix)
 		addSnapshot(RouteSnapshot{
 			Table:       table,
 			Family:      family,
 			Destination: route.Prefix,
 			Discard:     true,
+			Preference:  pref,
 		})
 	}
 
