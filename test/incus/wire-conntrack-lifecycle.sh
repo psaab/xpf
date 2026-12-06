@@ -478,7 +478,7 @@ if [[ -n "$SUBJECT_SID" && -n "$CONTROL_SID" ]]; then
 else
     QUERY_BAD=1
 fi
-CK="$(grep -ciE 'bad (tcp|ip) (cksum|checksum)' "$CAPLOG" 2>/dev/null || true)"; [[ "$CK" =~ ^[0-9]+$ ]] || CK=0
+CK="$(wire_count_bad_cksum "$CAPLOG" 'tcp|ip')"
 if ((QUERY_BAD)); then WITNESSED=0; SUBJ_ABSENT=0; CTRL_SESS=0; fi
 WIRE_GATE_FINAL_OUT="$(wire_conntrack_verdict "$CREATED" "$WITNESSED" "$STALE" "$SUBJ_ABSENT" "$EXP_OFFER" "$EXP_LEAK" "$FRESH_OFFER" "$FRESH_LEAK" "$SYN_OFFER" "$SYN_OBS" "$CTRL_SESS" "$CK")"
 WIRE_GATE_FINAL_RC=$?

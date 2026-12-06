@@ -63,6 +63,25 @@ PASS=0
 FAIL=0
 SKIP=0
 
+A0_DIR=""
+A2_DIR=""
+B_DIR=""
+B_NETNS_ACTIVE=0
+wire_hermetic_cleanup() {
+	if ((B_NETNS_ACTIVE)); then
+		B_NETNS_ACTIVE=0
+		if declare -F wire_hermetic_teardown >/dev/null 2>&1; then
+			wire_hermetic_teardown
+		fi
+	fi
+	if [[ -n "$A0_DIR" ]]; then rm -rf "$A0_DIR"; A0_DIR=""; fi
+	if [[ -n "$A2_DIR" ]]; then rm -rf "$A2_DIR"; A2_DIR=""; fi
+	if [[ -n "$B_DIR" ]]; then rm -rf "$B_DIR"; B_DIR=""; fi
+}
+trap wire_hermetic_cleanup EXIT
+trap 'wire_hermetic_cleanup; exit 130' INT
+trap 'wire_hermetic_cleanup; exit 143' TERM
+
 cell() { # cell <want> <label> — rc 0 iff want matches
 	local want="$1" label="$2"
 	if [[ "$3" == "$want" ]]; then
@@ -155,7 +174,7 @@ PYEOF
 		cell "SENT tcplegs=$TP=5,$((TP + 1))=5" "established AND refused connects both count as offered" "$tsent"
 		cell 5 "the acceptor completed every offered handshake" "${accn:-none}"
 	fi
-	rm -rf "$A0_DIR"
+	rm -rf "$A0_DIR"; A0_DIR=""
 fi
 
 # ── Part A1: reductions over the committed real captures ─────────────
@@ -212,6 +231,260 @@ cell 0 "UDP corruption does not count under the TCP gate's alternation" \
 	"$(wire_count_bad_cksum "$FIXDIR/capture-udp-badcksum.txt" 'tcp|ip')"
 cell 0 "a missing capture file reduces to zero, not garbage" \
 	"$(wire_count_dst_frames "$FIXDIR/no-such-file.txt" 80)"
+
+# ── Part A2b: real tcpdump bad-checksum oracle (#19551) ───────────────
+echo "=== A2b: checksum oracle across real tcpdump IPv4/UDP/TCP/ICMP/ICMPv6 formats ==="
+if [[ -z "${TMPDIR:-}" ]]; then mkdir -p /var/worktrees/.cache/tmpdir; fi
+A2_DIR="$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-wire-cksum.XXXXXX")" \
+	|| { echo "FATAL: cannot create work dir under ${TMPDIR:-/var/worktrees/.cache/tmpdir}" >&2; exit 2; }
+
+cat >"$A2_DIR/clean.txt" <<'EOF'
+# comment line mentioning , bad cksum 1348 (->1349)! and cksum 0xff9b (incorrect -> 0xff64)
+1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto UDP (17), length 92)
+    10.9.0.1.40000 > 10.9.1.2.54901: [udp sum ok] UDP, length 64
+1792011157.000001 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto UDP (17), length 36)
+    10.9.0.1.40000 > 10.9.1.2.54901: [no cksum] UDP, length 8
+1792011157.000002 IP6 (hlim 64, next-header UDP (17), payload length 72) 2001:db8::1.40000 > 2001:db8::2.54901: [udp sum ok] UDP, length 64
+1792011157.000003 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto TCP (6), length 40)
+    10.9.0.1.40000 > 10.9.1.2.80: Flags [S], cksum 0xff64 (correct), seq 1000, win 64240, length 0
+1792011157.000004 IP6 (hlim 64, next-header TCP (6), payload length 20) 2001:db8::1.40000 > 2001:db8::2.80: Flags [S], cksum 0xb904 (correct), seq 1000, win 64240, length 0
+1792011157.000005 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto ICMP (1), length 44)
+    10.9.0.1 > 10.9.1.2: ICMP echo request, id 1, seq 1, length 24
+1792011157.000006 IP6 (hlim 64, next-header ICMPv6 (58), payload length 24) 2001:db8::1 > 2001:db8::2: [icmp6 sum ok] ICMP6, echo request, id 1, seq 1
+1792011157.000007 IP (tos 0x0, ttl 1, id 4661, offset 0, flags [none], proto PIM (103), length 54)
+    10.9.0.1 > 224.0.0.13: PIMv2, length 34, Hello, cksum 0x1234 (incorrect)
+EOF
+
+cat >"$A2_DIR/bad-ip.txt" <<'EOF'
+1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto UDP (17), length 92, bad cksum 1348 (->1349)!)
+    10.9.0.1.40000 > 10.9.1.2.54901: [udp sum ok] UDP, length 64
+1792011157.000001 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto TCP (6), length 40, bad cksum 1389 (->1388)!)
+    10.9.0.1.40000 > 10.9.1.2.80: Flags [S], cksum 0xff64 (correct), seq 1000, win 64240, length 0
+EOF
+
+cat >"$A2_DIR/bad-tcp.txt" <<'EOF'
+1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto TCP (6), length 40)
+    10.9.0.1.40000 > 10.9.1.2.80: Flags [S], cksum 0xff9b (incorrect -> 0xff64), seq 1000, win 64240, length 0
+1792011157.000001 IP6 (hlim 64, next-header TCP (6), payload length 20) 2001:db8::1.40000 > 2001:db8::2.80: Flags [S], cksum 0xb9fb (incorrect -> 0xb904), seq 1000, win 64240, length 0
+EOF
+
+cat >"$A2_DIR/bad-udp.txt" <<'EOF'
+1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto UDP (17), length 92)
+    10.9.0.1.40000 > 10.9.1.2.54901: [bad udp cksum 0x4f94 -> 0x4f6b!] UDP, length 64
+1792011157.000001 IP6 (hlim 64, next-header UDP (17), payload length 72) 2001:db8::1.40000 > 2001:db8::2.54901: [bad udp cksum 0x09f4 -> 0x090b!] UDP, length 64
+1792011157.000002 IP6 (hlim 64, next-header UDP (17), payload length 16) 2001:db8::1.40000 > 2001:db8::2.54901: [bad udp cksum 0x0000 -> 0x2c9e!] UDP, length 8
+EOF
+
+cat >"$A2_DIR/bad-icmp.txt" <<'EOF'
+1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto ICMP (1), length 44)
+    10.9.0.1 > 10.9.1.2: ICMP echo request, id 1, seq 1, length 24 (wrong icmp cksum d0c5 (->d03a)!)
+1792011157.000001 IP6 (hlim 64, next-header ICMPv6 (58), payload length 24) 2001:db8::1 > 2001:db8::2: [bad icmp6 cksum 0xfa8d -> 0xfa72!] ICMP6, echo request, id 1, seq 1
+EOF
+
+cat >"$A2_DIR/bad-both.txt" <<'EOF'
+1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto TCP (6), length 40, bad cksum 1389 (->1388)!)
+    10.9.0.1.40000 > 10.9.1.2.80: Flags [S], cksum 0xff9b (incorrect -> 0xff64), seq 1000, win 64240, length 0
+1792011157.000001 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto UDP (17), length 92, bad cksum 1348 (->1349)!)
+    10.9.0.1.40000 > 10.9.1.2.54901: [bad udp cksum 0x4f94 -> 0x4f6b!] UDP, length 64
+EOF
+
+cell 0 "clean IPv4/IPv6 capture (+ comment + non-TCP PIMv2 cksum) scores 0 under udp|ip|tcp|icmp|icmp6" \
+	"$(wire_count_bad_cksum "$A2_DIR/clean.txt" 'udp|ip|tcp|icmp|icmp6')"
+cell 2 "bad IPv4 header (, bad cksum ...!) caught by ip" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-ip.txt" 'ip')"
+cell 2 "bad IPv4 header caught by udp|ip" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-ip.txt" 'udp|ip')"
+cell 2 "bad IPv4 header caught by tcp|ip" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-ip.txt" 'tcp|ip')"
+cell 0 "bad IPv4 header NOT falsely matched as tcp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-ip.txt" 'tcp')"
+cell 0 "bad IPv4 header NOT falsely matched as udp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-ip.txt" 'udp')"
+cell 2 "bad IPv4/IPv6 TCP (cksum 0x... (incorrect -> 0x...)) caught by tcp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-tcp.txt" 'tcp')"
+cell 2 "bad TCP caught by tcp|ip" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-tcp.txt" 'tcp|ip')"
+cell 2 "bad TCP caught by udp|ip|tcp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-tcp.txt" 'udp|ip|tcp')"
+cell 0 "bad TCP NOT falsely matched as ip or udp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-tcp.txt" 'udp|ip')"
+cell 3 "bad IPv4/IPv6 UDP ([bad udp cksum ...]) caught by udp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-udp.txt" 'udp')"
+cell 3 "bad UDP caught by udp|ip" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-udp.txt" 'udp|ip')"
+cell 3 "bad UDP caught by udp|ip|tcp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-udp.txt" 'udp|ip|tcp')"
+cell 0 "bad UDP NOT falsely matched as ip or tcp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-udp.txt" 'tcp|ip')"
+cell 1 "bad ICMPv4 ((wrong icmp cksum ...!)) caught by icmp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-icmp.txt" 'icmp')"
+cell 1 "bad ICMPv6 ([bad icmp6 cksum ...!]) caught by icmp6" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-icmp.txt" 'icmp6')"
+cell 0 "bad ICMP/ICMPv6 NOT falsely matched by udp|ip|tcp" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-icmp.txt" 'udp|ip|tcp')"
+cell 2 "dual-corrupted IPv4+TCP and IPv4+UDP: ip counts both IPv4 headers" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-both.txt" 'ip')"
+cell 1 "dual-corrupted IPv4+TCP and IPv4+UDP: tcp counts only the TCP line" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-both.txt" 'tcp')"
+cell 1 "dual-corrupted IPv4+TCP and IPv4+UDP: udp counts only the UDP line" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-both.txt" 'udp')"
+cell 3 "dual-corrupted IPv4+TCP and IPv4+UDP: tcp|ip counts 2 IPv4 + 1 TCP" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-both.txt" 'tcp|ip')"
+cell 3 "dual-corrupted IPv4+TCP and IPv4+UDP: udp|ip counts 2 IPv4 + 1 UDP" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-both.txt" 'udp|ip')"
+cell 4 "dual-corrupted IPv4+TCP and IPv4+UDP: udp|ip|tcp counts all 4 corruptions" \
+	"$(wire_count_bad_cksum "$A2_DIR/bad-both.txt" 'udp|ip|tcp')"
+
+# Unprivileged real-tcpdump pcap verification: proves the installed tcpdump
+# binary emits strings that wire_count_bad_cksum matches (no root/netns needed).
+if command -v python3 >/dev/null 2>&1 && command -v tcpdump >/dev/null 2>&1; then
+	if ! python3 - "$A2_DIR" 2>"$A2_DIR/gen.err" <<'PYEOF'
+import os, socket, struct, sys
+
+out_dir = sys.argv[1]
+
+def cksum16(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\x00"
+    s = sum((data[i] << 8) | data[i + 1] for i in range(0, len(data), 2))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+def eth(etype: int) -> bytes:
+    return b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01" + struct.pack("!H", etype)
+
+def ipv4(src: str, dst: str, proto: int, payload: bytes, bad_ip: bool = False) -> bytes:
+    sb, db = socket.inet_aton(src), socket.inet_aton(dst)
+    h0 = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0x1234, 0x4000, 64, proto, 0, sb, db)
+    c = cksum16(h0) ^ (1 if bad_ip else 0)
+    return eth(0x0800) + struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0x1234, 0x4000, 64, proto, c, sb, db) + payload
+
+def ipv6(src: str, dst: str, nxt: int, payload: bytes) -> bytes:
+    sb, db = socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)
+    return eth(0x86DD) + struct.pack("!IHBB16s16s", 0x60000000, len(payload), nxt, 64, sb, db) + payload
+
+def udp(src: str, dst: str, sp: int, dp: int, data: bytes, v6: bool = False, bad: bool = False) -> bytes:
+    ulen = 8 + len(data)
+    h0 = struct.pack("!HHHH", sp, dp, ulen, 0)
+    pseudo = (socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst) + struct.pack("!I3xB", ulen, 17)) if v6 else (socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack("!BBH", 0, 17, ulen))
+    c = cksum16(pseudo + h0 + data) or 0xFFFF
+    if bad:
+        c ^= 0x00FF
+    return struct.pack("!HHHH", sp, dp, ulen, c) + data
+
+def tcp(src: str, dst: str, sp: int, dp: int, v6: bool = False, bad: bool = False) -> bytes:
+    h0 = struct.pack("!HHIIBBHHH", sp, dp, 1000, 0, 5 << 4, 0x02, 64240, 0, 0)
+    pseudo = (socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst) + struct.pack("!I3xB", len(h0), 6)) if v6 else (socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack("!BBH", 0, 6, len(h0)))
+    c = cksum16(pseudo + h0) ^ (0x00FF if bad else 0)
+    return struct.pack("!HHIIBBHHH", sp, dp, 1000, 0, 5 << 4, 0x02, 64240, c, 0)
+
+def icmp4(bad: bool = False) -> bytes:
+    body = b"icmp4-selftest!!"
+    h0 = struct.pack("!BBHHH", 8, 0, 0, 1, 1) + body
+    c = cksum16(h0) ^ (0x00FF if bad else 0)
+    return struct.pack("!BBHHH", 8, 0, c, 1, 1) + body
+
+def icmp6(src: str, dst: str, bad: bool = False) -> bytes:
+    body = b"icmp6-selftest!!"
+    h0 = struct.pack("!BBHHH", 128, 0, 0, 1, 1) + body
+    pseudo = socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst) + struct.pack("!I3xB", len(h0), 58)
+    c = cksum16(pseudo + h0) ^ (0x00FF if bad else 0)
+    return struct.pack("!BBHHH", 128, 0, c, 1, 1) + body
+
+def write_pcap(name: str, frames):
+    with open(os.path.join(out_dir, name), "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+        for i, fr in enumerate(frames):
+            f.write(struct.pack("<IIII", 1792011157, i * 1000, len(fr), len(fr)))
+            f.write(fr)
+
+write_pcap("real-clean.pcap", [
+    ipv4("10.9.0.1", "10.9.1.2", 17, udp("10.9.0.1", "10.9.1.2", 40000, 54901, b"A" * 64)),
+    ipv6("2001:db8::1", "2001:db8::2", 17, udp("2001:db8::1", "2001:db8::2", 40000, 54901, b"A" * 64, v6=True)),
+    ipv4("10.9.0.1", "10.9.1.2", 6, tcp("10.9.0.1", "10.9.1.2", 40000, 80)),
+    ipv6("2001:db8::1", "2001:db8::2", 6, tcp("2001:db8::1", "2001:db8::2", 40000, 80, v6=True)),
+    ipv4("10.9.0.1", "10.9.1.2", 1, icmp4()),
+    ipv6("2001:db8::1", "2001:db8::2", 58, icmp6("2001:db8::1", "2001:db8::2")),
+])
+write_pcap("real-bad-ip.pcap", [
+    ipv4("10.9.0.1", "10.9.1.2", 17, udp("10.9.0.1", "10.9.1.2", 40000, 54901, b"A" * 64), bad_ip=True),
+])
+write_pcap("real-bad-tcp.pcap", [
+    ipv4("10.9.0.1", "10.9.1.2", 6, tcp("10.9.0.1", "10.9.1.2", 40000, 80, bad=True)),
+    ipv6("2001:db8::1", "2001:db8::2", 6, tcp("2001:db8::1", "2001:db8::2", 40000, 80, v6=True, bad=True)),
+])
+write_pcap("real-bad-udp.pcap", [
+    ipv4("10.9.0.1", "10.9.1.2", 17, udp("10.9.0.1", "10.9.1.2", 40000, 54901, b"A" * 64, bad=True)),
+    ipv6("2001:db8::1", "2001:db8::2", 17, udp("2001:db8::1", "2001:db8::2", 40000, 54901, b"A" * 64, v6=True, bad=True)),
+])
+write_pcap("real-bad-icmp.pcap", [
+    ipv4("10.9.0.1", "10.9.1.2", 1, icmp4(bad=True)),
+    ipv6("2001:db8::1", "2001:db8::2", 58, icmp6("2001:db8::1", "2001:db8::2", bad=True)),
+])
+write_pcap("real-bad-both.pcap", [
+    ipv4("10.9.0.1", "10.9.1.2", 6, tcp("10.9.0.1", "10.9.1.2", 40000, 80, bad=True), bad_ip=True),
+])
+PYEOF
+	then
+		echo "  FAIL  real tcpdump pcap generator exited non-zero: $(cat "$A2_DIR/gen.err")"
+		FAIL=$((FAIL + 1))
+	else
+		tcpdump_ok=1
+		for stem in real-clean real-bad-ip real-bad-tcp real-bad-udp real-bad-icmp real-bad-both; do
+			if ! tcpdump -nn -tt -vv -s 0 -r "$A2_DIR/${stem}.pcap" >"$A2_DIR/${stem}.txt" 2>"$A2_DIR/${stem}.err" || [[ ! -s "$A2_DIR/${stem}.txt" ]]; then
+				echo "  FAIL  tcpdump -r failed or produced empty output for ${stem}.pcap: $(cat "$A2_DIR/${stem}.err")"
+				FAIL=$((FAIL + 1))
+				tcpdump_ok=0
+			fi
+		done
+		if ((tcpdump_ok)); then
+			# Guard against vacuous PASS: assert tcpdump actually decoded every
+			# packet and emitted the real checksum verification/error tokens.
+			cell 2 "real-clean.txt decoded both IPv4/IPv6 UDP [udp sum ok] markers" \
+				"$(grep -cF '[udp sum ok]' "$A2_DIR/real-clean.txt" || true)"
+			cell 2 "real-clean.txt decoded both IPv4/IPv6 TCP (correct) markers" \
+				"$(grep -cE 'Flags \[[^]]*\], cksum 0x[0-9a-f]+ \(correct\)' "$A2_DIR/real-clean.txt" || true)"
+			cell 1 "real-clean.txt decoded IPv4 ICMP echo request" \
+				"$(grep -cF 'ICMP echo request' "$A2_DIR/real-clean.txt" || true)"
+			cell 1 "real-clean.txt decoded IPv6 [icmp6 sum ok] marker" \
+				"$(grep -cF '[icmp6 sum ok]' "$A2_DIR/real-clean.txt" || true)"
+			cell 1 "real-bad-ip.txt emitted real IPv4 ', bad cksum' token" \
+				"$(grep -cE ', bad cksum [0-9a-f]+ \(->[0-9a-f]+\)!' "$A2_DIR/real-bad-ip.txt" || true)"
+			cell 2 "real-bad-tcp.txt emitted real TCP '(incorrect -> 0x...)' tokens" \
+				"$(grep -cE 'Flags \[[^]]*\], cksum 0x[0-9a-f]+ \(incorrect -> 0x[0-9a-f]+\)' "$A2_DIR/real-bad-tcp.txt" || true)"
+			cell 2 "real-bad-udp.txt emitted real '[bad udp cksum ...!]' tokens" \
+				"$(grep -cE '\[bad udp cksum 0x[0-9a-f]+ -> 0x[0-9a-f]+!\]' "$A2_DIR/real-bad-udp.txt" || true)"
+			cell 1 "real-bad-icmp.txt emitted real '(wrong icmp cksum ...!)' token" \
+				"$(grep -cE '\(wrong icmp cksum [0-9a-f]+ \(->[0-9a-f]+\)!\)' "$A2_DIR/real-bad-icmp.txt" || true)"
+			cell 1 "real-bad-icmp.txt emitted real '[bad icmp6 cksum ...!]' token" \
+				"$(grep -cE '\[bad icmp6 cksum 0x[0-9a-f]+ -> 0x[0-9a-f]+!\]' "$A2_DIR/real-bad-icmp.txt" || true)"
+			cell 0 "real tcpdump -vv on valid IPv4/IPv6 UDP/TCP/ICMP/ICMPv6 pcap scores 0" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-clean.txt" 'udp|ip|tcp|icmp|icmp6')"
+			cell 1 "real tcpdump -vv bad IPv4 header pcap caught by ip" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-ip.txt" 'ip')"
+			cell 0 "real tcpdump -vv bad IPv4 header pcap NOT matched by udp|tcp" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-ip.txt" 'udp|tcp')"
+			cell 2 "real tcpdump -vv bad IPv4+IPv6 TCP pcap caught by tcp|ip" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-tcp.txt" 'tcp|ip')"
+			cell 0 "real tcpdump -vv bad TCP pcap NOT matched by udp|ip" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-tcp.txt" 'udp|ip')"
+			cell 2 "real tcpdump -vv bad IPv4+IPv6 UDP pcap caught by udp|ip" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-udp.txt" 'udp|ip')"
+			cell 0 "real tcpdump -vv bad UDP pcap NOT matched by tcp|ip" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-udp.txt" 'tcp|ip')"
+			cell 1 "real tcpdump -vv bad ICMPv4 pcap caught by icmp" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-icmp.txt" 'icmp')"
+			cell 1 "real tcpdump -vv bad ICMPv6 pcap caught by icmp6" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-icmp.txt" 'icmp6')"
+			cell 2 "real tcpdump -vv dual-corrupted IPv4+TCP pcap scores 2 under tcp|ip" \
+				"$(wire_count_bad_cksum "$A2_DIR/real-bad-both.txt" 'tcp|ip')"
+		fi
+	fi
+else
+	skip_cell "real tcpdump -vv pcap verification (needs python3 + tcpdump)"
+fi
+rm -rf "$A2_DIR"; A2_DIR=""
 
 # ── Part A3: the gates' --fixture modes over the real transcripts ─────
 echo "=== A3: gate --fixture modes over measured transcripts ==="
@@ -275,7 +548,7 @@ if [[ "$run_live" != 1 ]]; then
 else
 	echo "=== B: live netns pipeline (real probes, real drop, real capture) ==="
 	B_DIR="$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-wire-hermetic.XXXXXX")" || { echo "FATAL: cannot create work dir under ${TMPDIR:-/var/worktrees/.cache/tmpdir}" >&2; exit 2; }
-	trap 'wire_hermetic_teardown; rm -rf "$B_DIR"' EXIT
+	B_NETNS_ACTIVE=1
 
 	wire_hermetic_netns() {
 		ip netns del wghA 2>/dev/null || true

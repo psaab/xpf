@@ -427,12 +427,13 @@ UNTRANSLATED_EMBED="$(count "^[[:space:]]*${E_RE} > ${DST_RE}: ICMP echo request
 UNTRANSLATED_LEAKS=$((RAW_AT_CLIENT + UNTRANSLATED_EMBED))
 MTU_CONFIRMED="$(count "^[[:space:]]*${TARGET_RE} > ${CLIENT_RE}: .*need to frag \(mtu ${DUMMY_MTU}\)" "$CLIENT_CAP")"
 CONTROL_OBSERVED="$(count "^[[:space:]]*${TARGET_RE} > ${CLIENT_RE}: ICMP echo reply" "$CLIENT_CAP")"
-# Loose corruption sweep, matching the other wire gates: any bad-checksum
-# line in either capture counts. The helper computes checksums in software
-# on this path, so a kernel-generated error quoting the helper's frame
-# should not carry a bad checksum; if one fires, the capture (echoed into
-# the run log and kept at the paths above) is the review artifact.
-CKSUM_BAD="$(grep -hE 'bad cksum|bad checksum' "$CLIENT_CAP" "$TARGET_CAP" 2>/dev/null | grep -cE 'bad cksum|bad checksum' || true)"
+# Shared corruption sweep (#19551): catches both IPv4 header `, bad cksum`
+# (outer or quoted inner IPv4) and ICMPv4 `(wrong icmp cksum ...!)` in either
+# capture via wire-gate-lib's canonical oracle. The helper computes checksums
+# in software on this path, so a kernel-generated error quoting the helper's
+# frame should not carry a bad checksum; if one fires, the capture (echoed
+# into the run log and kept at the paths above) is the review artifact.
+CKSUM_BAD=$(( $(wire_count_bad_cksum "$CLIENT_CAP" 'icmp|ip') + $(wire_count_bad_cksum "$TARGET_CAP" 'icmp|ip') ))
 
 # Evidence for the run log: the exact lines the verdict rests on.
 echo "── #12809 evidence (client ${CLIENT_IP}, egress ${EGRESS_ADDR}, dst ${LAB_DST}) ──"

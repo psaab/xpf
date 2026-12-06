@@ -722,14 +722,57 @@ wire_count_flag_replies() {
 	printf '%s' "$n"
 }
 
-# wire_count_bad_cksum <capture> <protocol-alternation> — tcpdump `-vv`
-# corruption annotations, e.g. `[bad udp cksum 0x… -> 0x…]`. The caller names
-# the protocol family it filtered for (`udp|ip` for the UDP gates, `tcp|ip`
-# for #10029) so a gate never counts corruption on a transport it did not
-# capture. Case-insensitive: tcpdump prints `checksum` on some link types.
+# wire_count_bad_cksum <capture> <protocol-alternation> — count real
+# tcpdump `-v`/`-vv` bad-checksum annotations scoped to the caller's
+# protocol tokens (`ip`, `udp`, `tcp`, `icmp`, `icmp6`, separated by `|`).
+# Real tcpdump 4.99.x prints different per-layer formats (#19551):
+#   - ip    (IPv4 header): `, bad cksum 1348 (->1349)!` (no `ip` word)
+#   - udp   (IPv4 & IPv6): `[bad udp cksum 0x4f94 -> 0x4f6b!]`
+#   - tcp   (IPv4 & IPv6): `cksum 0xff9b (incorrect -> 0xff64)`
+#   - icmp  (ICMPv4):      `(wrong icmp cksum d0c5 (->d03a)!)`
+#   - icmp6 (ICMPv6):      `[bad icmp6 cksum 0xfa8d -> 0xfa72!]`
+# IPv4 headers and L4 headers appear on separate lines under `-vv`, so a
+# frame corrupting both counts once per requested layer and never leaks
+# across transports. Comment lines (`#...`) in committed fixtures are skipped.
 wire_count_bad_cksum() {
-	local n
-	n=$(grep -ciE "bad (${2}) (cksum|checksum)" "${1:-}" 2>/dev/null || true)
+	local file="${1:-}" protos="${2:-}" tok part expr="" n
+	local -a toks=()
+	[[ -n "$file" && -f "$file" && -n "$protos" ]] || {
+		printf '0'
+		return 0
+	}
+	IFS='|' read -r -a toks <<<"$protos"
+	for tok in "${toks[@]}"; do
+		tok="${tok,,}"
+		case "$tok" in
+		"") continue ;;
+		ip)
+			part='(,[[:space:]]*bad (cksum|checksum)([^[:alnum:]_]|$)|(^|[^[:alnum:]_])bad ip (cksum|checksum)([^[:alnum:]_]|$))'
+			;;
+		udp)
+			part='(^|[^[:alnum:]_])bad udp (cksum|checksum)([^[:alnum:]_]|$)'
+			;;
+		tcp)
+			part='((^|[^[:alnum:]_])Flags \[[^]]*\].*cksum 0x[0-9a-f]+ \(incorrect([^[:alnum:]_]|$)|(^|[^[:alnum:]_])cksum 0x[0-9a-f]+ \(incorrect -> 0x[0-9a-f]+\)|(^|[^[:alnum:]_])bad tcp (cksum|checksum)([^[:alnum:]_]|$))'
+			;;
+		icmp)
+			part='(^|[^[:alnum:]_])(wrong|bad) icmp (cksum|checksum)([^[:alnum:]_]|$)'
+			;;
+		icmp6)
+			part='(^|[^[:alnum:]_])(wrong|bad) icmp6 (cksum|checksum)([^[:alnum:]_]|$)'
+			;;
+		*)
+			[[ "$tok" =~ ^[a-z0-9]+$ ]] || continue
+			part="(^|[^[:alnum:]_])(bad|wrong) ${tok} (cksum|checksum)([^[:alnum:]_]|$)"
+			;;
+		esac
+		expr="${expr:+${expr}|}${part}"
+	done
+	[[ -n "$expr" ]] || {
+		printf '0'
+		return 0
+	}
+	n=$(grep -vE '^[[:space:]]*#' -- "$file" 2>/dev/null | grep -ciE -- "$expr" || true)
 	n=$(printf '%s' "$n" | tr -d ' \n' || true)
 	[[ "$n" =~ ^[0-9]+$ ]] || n=0
 	printf '%s' "$n"

@@ -167,8 +167,7 @@ measure_cell() {
             CELL_CONTROL_IDENTITY_MASK=$((1 << pair_index))
         fi
     fi
-    checksum="$(grep -ciE 'bad (udp|ip) (cksum|checksum)' "$CAPLOG" 2>/dev/null || true)"
-    [[ "$checksum" =~ ^[0-9]+$ ]] || checksum=0
+    checksum="$(wire_count_bad_cksum "$CAPLOG" 'udp|ip')"
     CELL_CK="$checksum"
     echo "cell ${mode} src=${src} dst=${dst} sent=${totalp}/${totalc} observed=${CELL_P64B}/${CELL_P1400B}/${CELL_C64B}/${CELL_C1400B} control_identity_mask=${CELL_CONTROL_IDENTITY_MASK}"
     rm -f "$CAPLOG"; CAPLOG=""
@@ -412,14 +411,33 @@ if [[ "$MODE" == selftest ]]; then
     matrix_measure_case blind
     matrix_measure_case leak
     CAPLOG="$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/wire-zone-parser.XXXXXX")"
-    printf '00:00:00 IP 10.0.0.1.40000 > 10.0.0.2.%s: UDP, length 100\n00:00:01 IP 10.0.0.1 > 10.0.0.2: bad ip cksum\n' \
+    # Real tcpdump -nn -tt -vv output (#19551): IPv4 header corruption prints
+    # `, bad cksum X (->Y)!` on the IP line, while the UDP line carries `[udp sum ok]`.
+    printf '1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto UDP (17), length 128, bad cksum 1348 (->1349)!)\n    10.0.0.1.40000 > 10.0.0.2.%s: [udp sum ok] UDP, length 100\n' \
         "$PROBE_PORT" >"$CAPLOG"
     any_len="$(count_any_len "$PROBE_PORT")"
-    bad_ip="$(grep -ciE 'bad (udp|ip) (cksum|checksum)' "$CAPLOG" || true)"
-    if [[ "$any_len" == 1 && "$bad_ip" == 1 ]]; then
-        echo "  PASS  deny parser counts nonstandard lengths and IPv4 checksum errors"; pass=$((pass + 1))
+    bad_ip="$(wire_count_bad_cksum "$CAPLOG" 'udp|ip')"
+    bad_ip_only="$(wire_count_bad_cksum "$CAPLOG" 'ip')"
+    bad_udp_only="$(wire_count_bad_cksum "$CAPLOG" 'udp')"
+    bad_tcp_only="$(wire_count_bad_cksum "$CAPLOG" 'tcp')"
+    if [[ "$any_len" == 1 && "$bad_ip" == 1 && "$bad_ip_only" == 1 && "$bad_udp_only" == 0 && "$bad_tcp_only" == 0 ]]; then
+        echo "  PASS  deny parser counts nonstandard lengths and real tcpdump IPv4 checksum errors (#19551)"; pass=$((pass + 1))
     else
-        echo "  FAIL  deny parser misses nonstandard length/checksum (length=$any_len checksum=$bad_ip)"; fail=$((fail + 1))
+        echo "  FAIL  deny parser misses nonstandard length/checksum (length=$any_len udp|ip=$bad_ip ip=$bad_ip_only udp=$bad_udp_only tcp=$bad_tcp_only)"; fail=$((fail + 1))
+    fi
+    # Clean frame + TCP bad checksum must NOT trigger udp|ip, while real bad UDP must.
+    printf '1792011157.000001 IP (tos 0x0, ttl 64, id 4661, offset 0, flags [DF], proto UDP (17), length 92)\n    10.0.0.1.40000 > 10.0.0.2.%s: [udp sum ok] UDP, length 64\n1792011157.000002 IP (tos 0x0, ttl 64, id 4662, offset 0, flags [DF], proto TCP (6), length 40)\n    10.0.0.1.40000 > 10.0.0.2.80: Flags [S], cksum 0xff9b (incorrect -> 0xff64), seq 1000, win 64240, length 0\n' \
+        "$PROBE_PORT" >"$CAPLOG"
+    bad_udp_clean="$(wire_count_bad_cksum "$CAPLOG" 'udp|ip')"
+    bad_tcp_hit="$(wire_count_bad_cksum "$CAPLOG" 'tcp|ip')"
+    printf '1792011157.000003 IP (tos 0x0, ttl 64, id 4663, offset 0, flags [DF], proto UDP (17), length 92)\n    10.0.0.1.40000 > 10.0.0.2.%s: [bad udp cksum 0x4f94 -> 0x4f6b!] UDP, length 64\n' \
+        "$PROBE_PORT" >"$CAPLOG"
+    bad_udp_hit="$(wire_count_bad_cksum "$CAPLOG" 'udp|ip')"
+    bad_udp_ip_miss="$(wire_count_bad_cksum "$CAPLOG" 'tcp|ip')"
+    if [[ "$bad_udp_clean" == 0 && "$bad_tcp_hit" == 1 && "$bad_udp_hit" == 1 && "$bad_udp_ip_miss" == 0 ]]; then
+        echo "  PASS  checksum oracle catches real bad UDP, isolates TCP errors, and ignores clean frames (#19551)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  checksum oracle scoping (clean=$bad_udp_clean tcp_hit=$bad_tcp_hit udp_hit=$bad_udp_hit udp_tcp_miss=$bad_udp_ip_miss)"; fail=$((fail + 1))
     fi
     rm -f "$CAPLOG"; CAPLOG=""
     if wire_gate_finalizer_selftest; then

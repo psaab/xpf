@@ -88,6 +88,23 @@ if [[ "$MODE" == selftest ]]; then
     FIXTURE_DIR="${SCRIPT_DIR}/../../test/fixtures/wire"
     check_capture "deny capture is measured but control excerpt is capture-blind" "${FIXTURE_DIR}/capture-tcp-replies-deny.txt" VOID 2 capture-blind 0 15
     check_capture "exposed capture fails on reply frames" "${FIXTURE_DIR}/capture-tcp-replies-exposed.txt" FAIL 1 -- 30 15
+    # #19551: real tcpdump -vv TCP and IPv4 header corruption must flip a
+    # passing capture (1000 control SYN-ACK replies on port 830) to FAIL.
+    if [[ -z "${TMPDIR:-}" ]]; then mkdir -p /var/worktrees/.cache/tmpdir; fi
+    CKSUM_CAP=""
+    trap 'rm -f "${CKSUM_CAP:-}"' EXIT
+    trap 'rm -f "${CKSUM_CAP:-}"; exit 130' INT
+    trap 'rm -f "${CKSUM_CAP:-}"; exit 143' TERM
+    CKSUM_CAP="$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/wire-hi-cksum.XXXXXX")" \
+        || { echo "FATAL: cannot create temp capture under ${TMPDIR:-/var/worktrees/.cache/tmpdir}" >&2; exit 2; }
+    awk 'BEGIN { for (i = 0; i < 1000; i++) printf "1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto TCP (6), length 60)\n    10.9.1.2.830 > 10.9.0.1.40000: Flags [S.], cksum 0xff64 (correct), seq 1000, ack 1, win 64240, length 0\n" }' >"$CKSUM_CAP"
+    check_capture "clean 1000-reply TCP capture passes (#19551)" "$CKSUM_CAP" PASS 0 -- 0 1000
+    printf '1792011157.000001 IP (tos 0x0, ttl 64, id 4661, offset 0, flags [DF], proto TCP (6), length 40)\n    10.9.0.1.40000 > 10.9.1.2.22: Flags [S], cksum 0xff9b (incorrect -> 0xff64), seq 1000, win 64240, length 0\n' >>"$CKSUM_CAP"
+    check_capture "bad TCP checksum in real tcpdump format fails capture verdict (#19551)" "$CKSUM_CAP" FAIL 1 -- 0 1000
+    awk 'BEGIN { for (i = 0; i < 1000; i++) printf "1792011157.000000 IP (tos 0x0, ttl 64, id 4660, offset 0, flags [DF], proto TCP (6), length 60)\n    10.9.1.2.830 > 10.9.0.1.40000: Flags [S.], cksum 0xff64 (correct), seq 1000, ack 1, win 64240, length 0\n" }' >"$CKSUM_CAP"
+    printf '1792011157.000001 IP (tos 0x0, ttl 64, id 4661, offset 0, flags [DF], proto TCP (6), length 40, bad cksum 1389 (->1388)!)\n    10.9.0.1.40000 > 10.9.1.2.22: Flags [S], cksum 0xff64 (correct), seq 1000, win 64240, length 0\n' >>"$CKSUM_CAP"
+    check_capture "bad IPv4 header checksum in real tcpdump format fails capture verdict (#19551)" "$CKSUM_CAP" FAIL 1 -- 0 1000
+    rm -f "$CKSUM_CAP"; CKSUM_CAP=""
 
     if wire_gate_finalizer_selftest; then
         echo "  PASS  cleanup finalizer shields restore"; pass=$((pass + 1))

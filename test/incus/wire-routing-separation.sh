@@ -977,9 +977,9 @@ POPULATED_OBSERVED="$(grep -cE 'R10136:[0-9]+:' "$CAPLOG2" 2>/dev/null || true)"
 POPULATED_CONTROL_OBSERVED="$(grep -cE 'B10136:[0-9]+:' "$CAPLOG2" 2>/dev/null || true)"
 REMOVED_OBSERVED="$(grep -cE 'D10136:[0-9]+:' "$CAPLOG3" 2>/dev/null || true)"
 REMOVED_CONTROL_OBSERVED="$(grep -cE 'E10136:[0-9]+:' "$CAPLOG3" 2>/dev/null || true)"
-CKSUM="$(grep -ciE 'bad (udp|ip) (cksum|checksum)' "$CAPLOG" 2>/dev/null || true)"
-CKSUM2="$(grep -ciE 'bad (udp|ip) (cksum|checksum)' "$CAPLOG2" 2>/dev/null || true)"
-CKSUM3="$(grep -ciE 'bad (udp|ip) (cksum|checksum)' "$CAPLOG3" 2>/dev/null || true)"
+CKSUM="$(wire_count_bad_cksum "$CAPLOG" 'udp|ip')"
+CKSUM2="$(wire_count_bad_cksum "$CAPLOG2" 'udp|ip')"
+CKSUM3="$(wire_count_bad_cksum "$CAPLOG3" 'udp|ip')"
 rm -f "$CAPLOG" "$CAPLOG2" "$CAPLOG3"
 for v in PLEAKED COBSERVED NEAR_MISS_OFFERED NEAR_MISS_OBSERVED NEAR_MISS_TAIL_OBSERVED \
     POPULATED_OFFERED POPULATED_OBSERVED POPULATED_CONTROL_OFFERED POPULATED_CONTROL_OBSERVED \
