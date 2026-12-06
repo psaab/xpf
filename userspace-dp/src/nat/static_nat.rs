@@ -706,19 +706,51 @@ impl StaticNatTable {
         egress_ifname: &str,
         egress_routing_instance: &str,
     ) -> bool {
+        self.flowless_l4_dnat_translation_possible(
+            protocol,
+            src_ip,
+            dst_ip,
+            ingress_zone,
+            ingress_ifname,
+            ingress_routing_instance,
+        ) || self.flowless_l4_snat_translation_possible(
+            protocol,
+            src_ip,
+            dst_ip,
+            egress_zone,
+            egress_ifname,
+            egress_routing_instance,
+        )
+    }
+
+    /// #19246: O(1) pre-check — does `snat_by_src` contain any port-bearing
+    /// entry for `src_ip`? `StaticNatBlock` never carries ports (#3202), so
+    /// [`Self::flowless_l4_snat_translation_possible`] can match only when
+    /// this returns `true`.
+    #[inline]
+    pub(crate) fn has_snat_for_src(&self, src_ip: IpAddr) -> bool {
+        self.snat_by_src
+            .get(&src_ip)
+            .is_some_and(|indexed| indexed.iter().any(|(port, _)| port.is_some()))
+    }
+
+    /// #19246: egress-dependent SNAT half of [`flowless_l4_translation_possible`],
+    /// split out so `NoRoute` flowless probing can hoist egress-independent
+    /// destination checks out of its egress-ifindex loop without losing
+    /// port-scoped static SNAT detection.
+    pub(crate) fn flowless_l4_snat_translation_possible(
+        &self,
+        protocol: u8,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        egress_zone: &str,
+        egress_ifname: &str,
+        egress_routing_instance: &str,
+    ) -> bool {
         if protocol != u8::MAX && !crate::ip_proto::has_l4_ports(protocol) {
             return false;
         }
-        self.dnat_port_entries_for(dst_ip, |entry| {
-            static_scope_ok(
-                &entry.from_zone,
-                &entry.from_interface,
-                &entry.from_routing_instance,
-                ingress_zone,
-                ingress_ifname,
-                ingress_routing_instance,
-            ) && source_ok(&entry.source, Some(src_ip))
-        }) || self.snat_by_src.get(&src_ip).is_some_and(|indexed| {
+        self.snat_by_src.get(&src_ip).is_some_and(|indexed| {
             // #15790: only this source's port-bearing `snat` entries,
             // via the secondary index (was a whole-`snat`-map scan).
             indexed.iter().any(|(port, idx)| {

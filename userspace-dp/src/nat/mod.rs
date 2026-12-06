@@ -259,6 +259,9 @@ mod tests_empty_match_poison_9874;
 #[path = "tests_flowless_index_15116.rs"]
 mod tests_flowless_index_15116;
 #[cfg(test)]
+#[path = "tests_flowless_dnat_scan_19246.rs"]
+mod tests_flowless_dnat_scan_19246;
+#[cfg(test)]
 #[path = "tests_reseed_persistent_siblings_15110.rs"]
 mod tests_reseed_persistent_siblings_15110;
 // #15790 (G33-01): multi-port same-external-IP static NAT must keep

@@ -1222,6 +1222,8 @@ xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_ndp_nat_tests_1511
 xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_ndp_nat_tests_15117::sentinel_sideband_ndp_admitted_at_both_sites_17254
 xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_ndp_nat_tests_15117::shim_nat_external_ndp_predicate_15117
 xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_ndp_nat_tests_15117::shim_proxy_ndp_predicate_16660
+xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_no_route_dnat_scan_tests_19246::flowless_no_route_dnat_parity_and_egress_static_snat_19246
+xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_no_route_dnat_scan_tests_19246::flowless_no_route_hoists_dnat_out_of_egress_loop_19246
 xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_poison_dnat_tests_15534::flowless_healthy_dnat_controls_15534
 xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_poison_dnat_tests_15534::flowless_poisoned_address_only_dnat_drops_15534
 xpf-userspace-dp	afxdp::poll_descriptor::frag_assoc::flowless_poison_dnat_tests_15534::flowless_poisoned_fragment_unknown_proto_drops_15534
@@ -3216,6 +3218,8 @@ xpf-userspace-dp	nat::tests_empty_match_poison_9874::poisoned_rule_builds_no_all
 xpf-userspace-dp	nat::tests_empty_match_poison_9874::poisoned_sibling_does_not_displace_shared_pool_allocator_9874
 xpf-userspace-dp	nat::tests_empty_match_poison_9874::poisoned_to_healthy_recovery_builds_fresh_allocator_9874
 xpf-userspace-dp	nat::tests_empty_match_poison_9874::unmarked_empty_match_rule_still_translates_scope_only_9874
+xpf-userspace-dp	nat::tests_flowless_dnat_scan_19246::flowless_dnat_probes_do_not_scale_with_table_size_19246
+xpf-userspace-dp	nat::tests_flowless_dnat_scan_19246::flowless_poisoned_and_proto255_indexed_parity_19246
 xpf-userspace-dp	nat::tests_flowless_index_15116::flowless_probes_do_not_scale_with_table_size_15116
 xpf-userspace-dp	nat::tests_idle_lease_sync_8121::a_full_imported_table_refuses_local_mints_11475
 xpf-userspace-dp	nat::tests_idle_lease_sync_8121::a_lease_with_live_flows_is_not_exported_8121

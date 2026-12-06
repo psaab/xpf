@@ -375,6 +375,24 @@ impl DnatPrefixSlot {
     }
 }
 
+#[inline(always)]
+const fn prefix_mask_v4(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    }
+}
+
+#[inline(always)]
+const fn prefix_mask_v6(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix_len)
+    }
+}
+
 /// Destination NAT lookup table.
 ///
 /// Host destinations (a bare IP, /32, or /128) are keyed by
@@ -399,11 +417,22 @@ pub(crate) struct DnatTable {
     /// entries-vec)` per destination, rebuilt wholesale at the end of
     /// `from_snapshots` (the only constructor) so it cannot drift.
     entries_by_dst: FxHashMap<IpAddr, Vec<(u16, u16, usize)>>,
-    /// #15116: prefix slots grouped by address family for the same probes;
-    /// prefix count is operator-bounded and unrelated to host-rule count,
-    /// so scanning one family's slots no longer walks unrelated host rules.
-    /// `(key, index-within-prefix_entries-vec)` per family (false=v4).
-    prefix_slots_by_family: [Vec<(DnatProtoPortKey, usize)>; 2],
+    /// #19246: active IPv4 non-host prefix-length bitmask (bits 0..32; /32 is
+    /// normalized to `entries`) and `(prefix_len, masked_network)` bucket
+    /// index into `prefix_entries`. Probes iterate only set bits via
+    /// `trailing_zeros` (`O(active_prefix_lengths)`), never scanning unrelated
+    /// prefix rules.
+    prefix_v4_lens: u32,
+    prefix_v4_by_net: FxHashMap<(u8, u32), Vec<(DnatProtoPortKey, usize)>>,
+    /// #19246: IPv6 twin of `prefix_v4_lens` / `prefix_v4_by_net` (bits 0..128;
+    /// /128 is normalized to `entries`).
+    prefix_v6_lens: u128,
+    prefix_v6_by_net: FxHashMap<(u8, u128), Vec<(DnatProtoPortKey, usize)>>,
+    /// #19246: per-family (false=v4, true=v6) poison presence split across
+    /// exact-host and prefix tables, computed once in `from_snapshots` over
+    /// finished maps so non-poisoned families/tables short-circuit in O(1).
+    has_poisoned_exact: [bool; 2],
+    has_poisoned_prefix: [bool; 2],
 }
 
 /// #3164: a classified DNAT destination — a host (exact-map key) or a non-host
@@ -602,8 +631,8 @@ impl DnatTable {
                     }))
         };
 
-        // #15116: probe only this destination's indexed entries and this
-        // family's prefix slots, not the whole tables.
+        // #15116/#19246: probe only this destination's indexed exact entries
+        // and its matching `(prefix_len, masked_net)` prefix buckets.
         self.entries_by_dst.get(&dst_ip).is_some_and(|indexed| {
             indexed.iter().any(|(proto, port, idx)| {
                 self.entries
@@ -615,17 +644,15 @@ impl DnatTable {
                     .and_then(|entries| entries.get(*idx))
                     .is_some_and(|entry| entry_possible(entry, *proto, *port))
             })
-        }) || self.prefix_slots_by_family[usize::from(dst_ip.is_ipv6())]
-            .iter()
-            .any(|(key, idx)| {
-                self.prefix_entries
-                    .get(key)
-                    .and_then(|slots| slots.get(*idx))
-                    .is_some_and(|slot| {
-                        slot.contains(dst_ip)
-                            && entry_possible(&slot.entry, key.protocol, key.dst_port)
-                    })
+        }) || self
+            .visit_matching_prefix_slots(dst_ip, |key, slot| {
+                if entry_possible(&slot.entry, key.protocol, key.dst_port) {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
             })
+            .is_some()
     }
     /// #15118: could any non-`off`, non-poisoned DNAT rule translate this exact
     /// packet? This is the local-delivery claim predicate: it reuses the real
@@ -752,8 +779,8 @@ impl DnatTable {
             true
         };
 
-        // #15116: as in flowless_l4_rule_possible — indexed exact entries
-        // plus this family's prefix slots only.
+        // #15116/#19246: as in flowless_l4_rule_possible — indexed exact
+        // entries plus matching `(prefix_len, masked_net)` buckets only.
         self.entries_by_dst.get(&dst_ip).is_some_and(|indexed| {
             indexed.iter().any(|(proto, port, idx)| {
                 self.entries
@@ -765,16 +792,15 @@ impl DnatTable {
                     .and_then(|entries| entries.get(*idx))
                     .is_some_and(|entry| entry_possible(entry, *proto))
             })
-        }) || self.prefix_slots_by_family[usize::from(dst_ip.is_ipv6())]
-            .iter()
-            .any(|(key, idx)| {
-                self.prefix_entries
-                    .get(key)
-                    .and_then(|slots| slots.get(*idx))
-                    .is_some_and(|slot| {
-                        slot.contains(dst_ip) && entry_possible(&slot.entry, key.protocol)
-                    })
+        }) || self
+            .visit_matching_prefix_slots(dst_ip, |key, slot| {
+                if entry_possible(&slot.entry, key.protocol) {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
             })
+            .is_some()
     }
 
     pub(crate) fn from_snapshots(
@@ -1097,15 +1123,15 @@ impl DnatTable {
                 }
             }
         }
-        // #15116: build the secondary indexes once, from the finished maps
-        // (after insert_entry/insert_prefix_slot dedup-replacement), so they
-        // cannot drift from the entries they index.
+        // #15116/#19246: build the secondary indexes and per-family poison
+        // summaries once, from the finished maps (after insert_entry /
+        // insert_prefix_slot dedup-replacement), so they cannot drift from the
+        // entries they index.
         for (key, entries) in &table.entries {
-            let indexed: Vec<(u16, u16, usize)> = entries
-                .iter()
-                .enumerate()
-                .map(|(i, _)| (key.protocol, key.dst_port, i))
-                .collect();
+            let fam = usize::from(key.dst_ip.is_ipv6());
+            if !table.has_poisoned_exact[fam] && entries.iter().any(|e| e.lenient_match_dropped) {
+                table.has_poisoned_exact[fam] = true;
+            }
             // #15534: multiple (proto,port) keys share one destination;
             // insert() would keep only the last key's entries and hide
             // the rest from every indexed probe.
@@ -1113,12 +1139,39 @@ impl DnatTable {
                 .entries_by_dst
                 .entry(key.dst_ip)
                 .or_default()
-                .extend(indexed);
+                .extend((0..entries.len()).map(|i| (key.protocol, key.dst_port, i)));
         }
         for (key, slots) in &table.prefix_entries {
             for (i, slot) in slots.iter().enumerate() {
-                let fam = usize::from(slot.v6.is_some());
-                table.prefix_slots_by_family[fam].push((*key, i));
+                if let Some(p) = slot.v4 {
+                    let len = p.prefix_len();
+                    debug_assert!(len < 32);
+                    if len < 32 {
+                        if slot.entry.lenient_match_dropped {
+                            table.has_poisoned_prefix[0] = true;
+                        }
+                        table.prefix_v4_lens |= 1u32 << len;
+                        table
+                            .prefix_v4_by_net
+                            .entry((len, u32::from(p.addr())))
+                            .or_default()
+                            .push((*key, i));
+                    }
+                } else if let Some(p) = slot.v6 {
+                    let len = p.prefix_len();
+                    debug_assert!(len < 128);
+                    if len < 128 {
+                        if slot.entry.lenient_match_dropped {
+                            table.has_poisoned_prefix[1] = true;
+                        }
+                        table.prefix_v6_lens |= 1u128 << len;
+                        table
+                            .prefix_v6_by_net
+                            .entry((len, u128::from(p.addr())))
+                            .or_default()
+                            .push((*key, i));
+                    }
+                }
             }
         }
         table
@@ -1650,6 +1703,120 @@ impl DnatTable {
         }
     }
 
+    /// #19246: O(active_prefix_lengths) check — does any installed prefix in
+    /// `dst_ip`'s address family cover `dst_ip`?
+    #[inline]
+    fn has_matching_prefix(&self, dst_ip: IpAddr) -> bool {
+        match dst_ip {
+            IpAddr::V4(v4) => {
+                let mut lens = self.prefix_v4_lens;
+                if lens == 0 {
+                    return false;
+                }
+                let addr = u32::from(v4);
+                while lens != 0 {
+                    let len = lens.trailing_zeros() as u8;
+                    lens &= lens - 1;
+                    if self
+                        .prefix_v4_by_net
+                        .contains_key(&(len, addr & prefix_mask_v4(len)))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            IpAddr::V6(v6) => {
+                let mut lens = self.prefix_v6_lens;
+                if lens == 0 {
+                    return false;
+                }
+                let addr = u128::from(v6);
+                while lens != 0 {
+                    let len = lens.trailing_zeros() as u8;
+                    lens &= lens - 1;
+                    if self
+                        .prefix_v6_by_net
+                        .contains_key(&(len, addr & prefix_mask_v6(len)))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// #19246: visit every prefix slot covering `dst_ip` by probing only active
+    /// prefix lengths in `dst_ip`'s address family (`O(active_prefix_lengths)`
+    /// hash lookups + `O(matching_slots)`), with zero heap allocation.
+    #[inline]
+    fn visit_matching_prefix_slots<B>(
+        &self,
+        dst_ip: IpAddr,
+        mut f: impl FnMut(&DnatProtoPortKey, &DnatPrefixSlot) -> std::ops::ControlFlow<B>,
+    ) -> Option<B> {
+        match dst_ip {
+            IpAddr::V4(v4) => {
+                let mut lens = self.prefix_v4_lens;
+                if lens == 0 {
+                    return None;
+                }
+                let addr = u32::from(v4);
+                while lens != 0 {
+                    let len = lens.trailing_zeros() as u8;
+                    lens &= lens - 1;
+                    let net = addr & prefix_mask_v4(len);
+                    if let Some(indexed) = self.prefix_v4_by_net.get(&(len, net)) {
+                        for (key, idx) in indexed {
+                            let Some(slot) = self.prefix_entries.get(key).and_then(|s| s.get(*idx))
+                            else {
+                                continue;
+                            };
+                            if let std::ops::ControlFlow::Break(val) = f(key, slot) {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            IpAddr::V6(v6) => {
+                let mut lens = self.prefix_v6_lens;
+                if lens == 0 {
+                    return None;
+                }
+                let addr = u128::from(v6);
+                while lens != 0 {
+                    let len = lens.trailing_zeros() as u8;
+                    lens &= lens - 1;
+                    let net = addr & prefix_mask_v6(len);
+                    if let Some(indexed) = self.prefix_v6_by_net.get(&(len, net)) {
+                        for (key, idx) in indexed {
+                            let Some(slot) = self.prefix_entries.get(key).and_then(|s| s.get(*idx))
+                            else {
+                                continue;
+                            };
+                            if let std::ops::ControlFlow::Break(val) = f(key, slot) {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// #19246: O(1) exact + O(active_prefix_lengths) pre-check — can any
+    /// exact-host entry or same-family prefix bucket in this table match
+    /// `dst_ip`?
+    #[inline]
+    pub(crate) fn may_match_destination(&self, dst_ip: IpAddr) -> bool {
+        (!self.entries_by_dst.is_empty() && self.entries_by_dst.contains_key(&dst_ip))
+            || self.has_matching_prefix(dst_ip)
+    }
+
     /// #15534: does a poisoned DNAT entry claim this flowless packet?
     ///
     /// A flowless packet (GRE/fragment/ICMP, or the fragment-unknown
@@ -1687,6 +1854,23 @@ impl DnatTable {
         ingress_routing_instance: &str,
         packet_icmp: Option<(u8, u8)>,
     ) -> (bool, Option<Arc<NatRuleCounter>>) {
+        let fam = usize::from(dst_ip.is_ipv6());
+        let has_exact_poison = self.has_poisoned_exact[fam];
+        let has_prefix_poison = self.has_poisoned_prefix[fam];
+        if !has_exact_poison && !has_prefix_poison {
+            return (false, None);
+        }
+        if !has_prefix_poison
+            && (self.entries_by_dst.is_empty() || !self.entries_by_dst.contains_key(&dst_ip))
+        {
+            return (false, None);
+        }
+        if !has_exact_poison && !self.has_matching_prefix(dst_ip) {
+            return (false, None);
+        }
+        if has_exact_poison && has_prefix_poison && !self.may_match_destination(dst_ip) {
+            return (false, None);
+        }
         match self.outcome_with_counter_scoped(
             protocol,
             src_ip,
@@ -1700,12 +1884,12 @@ impl DnatTable {
         ) {
             Some(DnatOutcome::Poisoned(counter)) => return (true, counter),
             Some(DnatOutcome::Translate { .. }) | Some(DnatOutcome::Exempt) => {
-                return (false, None)
+                return (false, None);
             }
             None => {}
         }
         if protocol == crate::session::SHIM_PROTO_FRAGMENT_NO_L4
-            && self.has_unknown_protocol_poisoned_match_scoped(
+            && let Some(counter) = self.unknown_protocol_poisoned_match_scoped(
                 src_ip,
                 dst_ip,
                 ingress_zone,
@@ -1714,18 +1898,7 @@ impl DnatTable {
                 packet_icmp,
             )
         {
-            return match self.flowless_poisoned_counter(
-                protocol,
-                src_ip,
-                dst_ip,
-                ingress_zone,
-                ingress_ifname,
-                ingress_routing_instance,
-                packet_icmp,
-            ) {
-                Some(counter) => (true, counter),
-                None => (true, None),
-            };
+            return (true, counter);
         }
         match self.flowless_poisoned_counter(
             protocol,
@@ -1794,80 +1967,128 @@ impl DnatTable {
                         && entry.match_src_ports.is_empty()
                         && entry.match_dst_ports.is_empty())
         };
+        let fam = usize::from(dst_ip.is_ipv6());
         // Exact-host tiers in precedence order (wildcard-port, then
         // PROTO_ANY). The exact-port tier was already decided by the
         // address-only outcome above (ports 0/0 only reach key_port 0,
         // so a poisoned exact-port entry can only hide under its real
         // port — scanned via the destination index below).
-        let mut poisoned: Option<Option<Arc<NatRuleCounter>>> = None;
-        let mut shadowed = false;
-        if let Some(indexed) = self.entries_by_dst.get(&dst_ip) {
-            for (proto, port, idx) in indexed {
-                let Some(entry) = self
-                    .entries
-                    .get(&DnatKey {
-                        protocol: *proto,
-                        dst_ip,
-                        dst_port: *port,
-                    })
-                    .and_then(|entries| entries.get(*idx))
-                else {
-                    continue;
-                };
-                if healthy_shadows(entry, *proto, *port) {
-                    shadowed = true;
-                }
-                if poisoned.is_none() && entry_claims(entry, *proto) {
-                    poisoned = Some(entry.hit_counter.clone());
-                }
-            }
-        }
-        if poisoned.is_none() {
-            for (key, entries) in &self.entries {
-                if key.dst_ip != dst_ip {
-                    continue;
-                }
-                for entry in entries {
-                    if healthy_shadows(entry, key.protocol, key.dst_port) {
+        // #19246: `entries_by_dst` indexes 100% of `self.entries` (rebuilt
+        // wholesale in `from_snapshots`, the sole constructor). Skip exact
+        // probes completely when this address family has no poisoned exact
+        // entries, and never fall back to a whole-table `self.entries` walk.
+        if self.has_poisoned_exact[fam] {
+            let mut poisoned: Option<Option<Arc<NatRuleCounter>>> = None;
+            let mut shadowed = false;
+            if let Some(indexed) = self.entries_by_dst.get(&dst_ip) {
+                for (proto, port, idx) in indexed {
+                    let Some(entry) = self
+                        .entries
+                        .get(&DnatKey {
+                            protocol: *proto,
+                            dst_ip,
+                            dst_port: *port,
+                        })
+                        .and_then(|entries| entries.get(*idx))
+                    else {
+                        continue;
+                    };
+                    if healthy_shadows(entry, *proto, *port) {
                         shadowed = true;
                     }
-                    if poisoned.is_none() && entry_claims(entry, key.protocol) {
+                    if poisoned.is_none() && entry_claims(entry, *proto) {
                         poisoned = Some(entry.hit_counter.clone());
                     }
                 }
             }
+            if poisoned.is_some() {
+                return if shadowed { None } else { poisoned };
+            }
         }
-        if poisoned.is_some() {
-            return if shadowed { None } else { poisoned };
+        if !self.has_poisoned_prefix[fam] {
+            return None;
         }
-        // Prefix tiers: scan this family's slots (operator-bounded).
+        // Prefix tiers: visit only matching `(prefix_len, masked_net)` buckets.
         let mut prefix_poisoned: Option<Option<Arc<NatRuleCounter>>> = None;
         let mut prefix_shadowed = false;
-        for (key, idx) in &self.prefix_slots_by_family[usize::from(dst_ip.is_ipv6())] {
-            let Some(slot) = self
-                .prefix_entries
-                .get(key)
-                .and_then(|slots| slots.get(*idx))
-            else {
-                continue;
-            };
-            if !slot.contains(dst_ip) {
-                continue;
-            }
+        self.visit_matching_prefix_slots(dst_ip, |key, slot| {
             if healthy_shadows(&slot.entry, key.protocol, key.dst_port) {
                 prefix_shadowed = true;
             }
             if prefix_poisoned.is_none() && entry_claims(&slot.entry, key.protocol) {
                 prefix_poisoned = Some(slot.entry.hit_counter.clone());
             }
-        }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
         if prefix_poisoned.is_some() && !prefix_shadowed {
             return prefix_poisoned;
         }
         None
     }
 
-    fn has_unknown_protocol_poisoned_match_scoped(
+    /// #19246: collect concrete protocols (`< SHIM_PROTO_FRAGMENT_NO_L4`) and
+    /// whether a `PROTO_ANY` entry exists for `dst_ip` at `dst_port` (or
+    /// wildcard port 0), using only `entries_by_dst` and matching
+    /// `(prefix_len, masked_net)` prefix buckets.
+    fn indexed_protocols_for_dst_filtered(
+        &self,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        include_exact: bool,
+        include_prefix: bool,
+    ) -> ([u64; 4], bool) {
+        let fragment_sentinel = u16::from(crate::session::SHIM_PROTO_FRAGMENT_NO_L4);
+        let mut configured_protocols = [0u64; 4];
+        let mut has_proto_any = false;
+        if include_exact && let Some(indexed) = self.entries_by_dst.get(&dst_ip) {
+            for &(proto, port, _) in indexed {
+                if port != dst_port && port != 0 {
+                    continue;
+                }
+                if proto == PROTO_ANY {
+                    if port == 0 {
+                        has_proto_any = true;
+                    }
+                } else if proto < fragment_sentinel {
+                    let protocol = proto as usize;
+                    configured_protocols[protocol / 64] |= 1u64 << (protocol % 64);
+                }
+            }
+        }
+        if include_prefix {
+            self.visit_matching_prefix_slots(dst_ip, |key, _slot| {
+                if key.dst_port == dst_port || key.dst_port == 0 {
+                    if key.protocol == PROTO_ANY {
+                        if key.dst_port == 0 {
+                            has_proto_any = true;
+                        }
+                    } else if key.protocol < fragment_sentinel {
+                        let protocol = key.protocol as usize;
+                        configured_protocols[protocol / 64] |= 1u64 << (protocol % 64);
+                    }
+                }
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+        }
+        (configured_protocols, has_proto_any)
+    }
+
+    #[inline]
+    fn first_unrepresented_protocol(configured_protocols: &[u64; 4]) -> Option<u8> {
+        let fragment_sentinel = usize::from(crate::session::SHIM_PROTO_FRAGMENT_NO_L4);
+        for (word_idx, &word) in configured_protocols.iter().enumerate() {
+            let inverted = !word;
+            if inverted != 0 {
+                let protocol = word_idx * 64 + inverted.trailing_zeros() as usize;
+                if protocol < fragment_sentinel {
+                    return Some(protocol as u8);
+                }
+            }
+        }
+        None
+    }
+
+    fn unknown_protocol_poisoned_match_scoped(
         &self,
         src_ip: IpAddr,
         dst_ip: IpAddr,
@@ -1875,55 +2096,53 @@ impl DnatTable {
         ingress_ifname: &str,
         ingress_routing_instance: &str,
         packet_icmp: Option<(u8, u8)>,
-    ) -> bool {
-        let fragment_sentinel = u16::from(crate::session::SHIM_PROTO_FRAGMENT_NO_L4);
-        let mut configured_protocols = [0u64; 4];
-        for key in self.entries.keys() {
-            if key.protocol < fragment_sentinel && key.dst_ip == dst_ip {
-                let protocol = key.protocol as usize;
-                configured_protocols[protocol / 64] |= 1u64 << (protocol % 64);
-            }
-        }
-        for (key, slots) in &self.prefix_entries {
-            if key.protocol < fragment_sentinel && slots.iter().any(|slot| slot.contains(dst_ip)) {
-                let protocol = key.protocol as usize;
-                configured_protocols[protocol / 64] |= 1u64 << (protocol % 64);
-            }
-        }
-        let matches_protocol = |protocol| {
-            matches!(
-                self.outcome_with_counter_scoped(
-                    protocol,
-                    src_ip,
-                    dst_ip,
-                    0,
-                    0,
-                    ingress_zone,
-                    ingress_ifname,
-                    ingress_routing_instance,
-                    packet_icmp,
-                ),
-                Some(DnatOutcome::Poisoned(_))
-            )
+    ) -> Option<Option<Arc<NatRuleCounter>>> {
+        let fam = usize::from(dst_ip.is_ipv6());
+        let (configured_protocols, has_proto_any) = self.indexed_protocols_for_dst_filtered(
+            dst_ip,
+            0,
+            self.has_poisoned_exact[fam],
+            self.has_poisoned_prefix[fam],
+        );
+        let poisoned_for_protocol = |protocol| match self.outcome_with_counter_scoped(
+            protocol,
+            src_ip,
+            dst_ip,
+            0,
+            0,
+            ingress_zone,
+            ingress_ifname,
+            ingress_routing_instance,
+            packet_icmp,
+        ) {
+            Some(DnatOutcome::Poisoned(counter)) => Some(counter),
+            _ => None,
         };
-        let mut wildcard_probe_done = false;
-        for protocol in 0..usize::from(fragment_sentinel) {
-            let configured = configured_protocols[protocol / 64] & (1u64 << (protocol % 64)) != 0;
-            if configured || !wildcard_probe_done {
-                if matches_protocol(protocol as u8) {
-                    return true;
+        for (word_idx, &word) in configured_protocols.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let protocol = (word_idx * 64 + bits.trailing_zeros() as usize) as u8;
+                bits &= bits - 1;
+                if let Some(counter) = poisoned_for_protocol(protocol) {
+                    return Some(counter);
                 }
-                wildcard_probe_done |= !configured;
             }
         }
-        false
+        if has_proto_any
+            && let Some(protocol) = Self::first_unrepresented_protocol(&configured_protocols)
+            && let Some(counter) = poisoned_for_protocol(protocol)
+        {
+            return Some(counter);
+        }
+        None
     }
     /// Whether a fragment whose shim metadata carries the protocol-unknown
     /// sentinel would match any same-family DNAT translation. Probe concrete
-    /// protocols represented by host/prefix buckets and at most one
-    /// unrepresented protocol for protocol-agnostic rules. This preserves exact
-    /// rule matching without recovering the fragment's real protocol or
-    /// performing 255 table lookups.
+    /// protocols represented by this destination's indexed host entries and
+    /// matching prefix buckets, plus at most one unrepresented protocol when a
+    /// protocol-agnostic (`PROTO_ANY`) rule exists. This preserves exact rule
+    /// matching without recovering the fragment's real protocol, scanning
+    /// unrelated host/prefix entries, or performing 255 table lookups.
     #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(crate) fn has_unknown_protocol_translation_match_scoped(
         &self,
@@ -1936,24 +2155,11 @@ impl DnatTable {
         ingress_routing_instance: &str,
         packet_icmp: Option<(u8, u8)>,
     ) -> bool {
-        let fragment_sentinel = u16::from(crate::session::SHIM_PROTO_FRAGMENT_NO_L4);
-        let mut configured_protocols = [0u64; 4];
-        for key in self.entries.keys() {
-            if key.protocol < fragment_sentinel && key.dst_ip == dst_ip && key.dst_port == dst_port
-            {
-                let protocol = key.protocol as usize;
-                configured_protocols[protocol / 64] |= 1u64 << (protocol % 64);
-            }
+        if !self.may_match_destination(dst_ip) {
+            return false;
         }
-        for (key, slots) in &self.prefix_entries {
-            if key.protocol < fragment_sentinel
-                && key.dst_port == dst_port
-                && slots.iter().any(|slot| slot.contains(dst_ip))
-            {
-                let protocol = key.protocol as usize;
-                configured_protocols[protocol / 64] |= 1u64 << (protocol % 64);
-            }
-        }
+        let (configured_protocols, has_proto_any) =
+            self.indexed_protocols_for_dst_filtered(dst_ip, dst_port, true, true);
         let matches_protocol = |protocol| {
             self.lookup_with_counter_scoped(
                 protocol,
@@ -1968,15 +2174,21 @@ impl DnatTable {
             )
             .is_some()
         };
-        let mut wildcard_probe_done = false;
-        for protocol in 0..usize::from(fragment_sentinel) {
-            let configured = configured_protocols[protocol / 64] & (1u64 << (protocol % 64)) != 0;
-            if configured || !wildcard_probe_done {
-                if matches_protocol(protocol as u8) {
+        for (word_idx, &word) in configured_protocols.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let protocol = (word_idx * 64 + bits.trailing_zeros() as usize) as u8;
+                bits &= bits - 1;
+                if matches_protocol(protocol) {
                     return true;
                 }
-                wildcard_probe_done |= !configured;
             }
+        }
+        if has_proto_any
+            && let Some(protocol) = Self::first_unrepresented_protocol(&configured_protocols)
+            && matches_protocol(protocol)
+        {
+            return true;
         }
         false
     }
@@ -2081,6 +2293,9 @@ impl DnatTable {
         packet_icmp: Option<(u8, u8)>,
         ignore_icmp_selector: bool,
     ) -> Option<DnatOutcome> {
+        if !self.has_matching_prefix(dst_ip) {
+            return None;
+        }
         for slots in [
             self.prefix_entries.get(&DnatProtoPortKey { protocol, dst_port }),
             self.prefix_entries.get(&DnatProtoPortKey { protocol, dst_port: 0 }),

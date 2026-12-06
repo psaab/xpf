@@ -684,7 +684,7 @@ pub(super) fn flowless_pre_routing_destination_nat(
         return flowless_pre_routing_translation(decision, counter, wire);
     }
 
-    if !forwarding.dnat_table.is_empty() {
+    if forwarding.dnat_table.may_match_destination(l3_flow.dst_ip) {
         // #15534: a poisoned DNAT claim drops before the L4-possible
         // fences below — those fences return Untranslatable (which the
         // caller may still LocalDeliver), and an address-only poisoned
@@ -943,18 +943,17 @@ pub(super) fn flowless_source_nat_requires_translation(
     )
 }
 
-/// Probe destination-side address translations, including rules whose missing
-/// L4 fields are only a possible match. Shared by the flowless forwarding gate
-/// and the neighbor-retry NAT reconstruction so those paths cannot disagree.
-fn flowless_destination_nat_requires_translation(
+/// #19246: egress-independent destination-side NAT probes (inbound NPTv6,
+/// DNAT exact/prefix/proto-255/poisoned/L4-possible, and static DNAT
+/// address-only/L4-possible). Hoisted out of the `NoRoute` egress-ifindex loop
+/// so destination tables are probed at most once per packet.
+fn flowless_ingress_destination_nat_requires_translation(
     forwarding: &ForwardingState,
     l3_flow: &SessionFlow,
     meta: UserspaceDpMeta,
     packet_icmp: Option<(u8, u8)>,
     ingress_zone_override: Option<u32>,
     fabric_ingress_scope_ifindex: Option<i32>,
-    to_zone_id: u32,
-    egress_ifindex: i32,
 ) -> bool {
     let scope = prerouting_ingress_scope(
         forwarding,
@@ -974,7 +973,7 @@ fn flowless_destination_nat_requires_translation(
             | crate::nptv6::Nptv6Translation::Untranslatable => return true,
         }
     }
-    if !forwarding.dnat_table.is_empty() {
+    if forwarding.dnat_table.may_match_destination(l3_flow.dst_ip) {
         // The native-fragment 255 protocol is unknown, not a concrete DNAT
         // protocol. Probe the configured concrete-protocol buckets and the
         // protocol-agnostic fallback without attempting protocol recovery.
@@ -1027,6 +1026,17 @@ fn flowless_destination_nat_requires_translation(
         {
             return true;
         }
+        if forwarding.dnat_table.flowless_l4_translation_possible(
+            meta.protocol,
+            l3_flow.src_ip,
+            l3_flow.dst_ip,
+            scope.zone_name,
+            scope.ifname,
+            scope.routing_instance,
+            packet_icmp,
+        ) {
+            return true;
+        }
     }
     if forwarding
         .static_nat
@@ -1042,12 +1052,72 @@ fn flowless_destination_nat_requires_translation(
     {
         return true;
     }
-    flowless_destination_nat_rule_possible(
+    forwarding.static_nat.flowless_l4_dnat_translation_possible(
+        meta.protocol,
+        l3_flow.src_ip,
+        l3_flow.dst_ip,
+        scope.zone_name,
+        scope.ifname,
+        scope.routing_instance,
+    )
+}
+
+fn flowless_egress_static_l4_snat_possible(
+    forwarding: &ForwardingState,
+    l3_flow: &SessionFlow,
+    meta: UserspaceDpMeta,
+    fabric_ingress_scope_ifindex: Option<i32>,
+    to_zone_id: u32,
+    egress_ifindex: i32,
+) -> bool {
+    if forwarding.static_nat.is_empty() {
+        return false;
+    }
+    let nat_scope = crate::afxdp::forwarding::nat_scope_ctx_for_flow(
+        forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+        fabric_ingress_scope_ifindex,
+        egress_ifindex,
+        l3_flow.forward_key.routing_domain,
+    );
+    forwarding.static_nat.flowless_l4_snat_translation_possible(
+        meta.protocol,
+        l3_flow.src_ip,
+        l3_flow.dst_ip,
+        forwarding
+            .zone_id_to_name
+            .get(&to_zone_id)
+            .map_or("", String::as_str),
+        nat_scope.egress_ifname,
+        nat_scope.egress_routing_instance,
+    )
+}
+
+/// Probe destination-side address translations, including rules whose missing
+/// L4 fields are only a possible match. Shared by the flowless forwarding gate
+/// and the neighbor-retry NAT reconstruction so those paths cannot disagree.
+fn flowless_destination_nat_requires_translation(
+    forwarding: &ForwardingState,
+    l3_flow: &SessionFlow,
+    meta: UserspaceDpMeta,
+    packet_icmp: Option<(u8, u8)>,
+    ingress_zone_override: Option<u32>,
+    fabric_ingress_scope_ifindex: Option<i32>,
+    to_zone_id: u32,
+    egress_ifindex: i32,
+) -> bool {
+    flowless_ingress_destination_nat_requires_translation(
         forwarding,
         l3_flow,
         meta,
         packet_icmp,
         ingress_zone_override,
+        fabric_ingress_scope_ifindex,
+    ) || flowless_egress_static_l4_snat_possible(
+        forwarding,
+        l3_flow,
+        meta,
         fabric_ingress_scope_ifindex,
         to_zone_id,
         egress_ifindex,
@@ -1077,88 +1147,129 @@ pub(super) fn flowless_no_route_requires_nat_translation(
     now_ns: u64,
     nat: crate::nat::NatDecision,
 ) -> bool {
+    if !same_family_nat_configured(forwarding) {
+        return false;
+    }
     // A flowless pre-routing decision is default or a destination rewrite
     // only (port maps and unsupported protocols are fenced earlier), so
     // `rewrite_dst` alone distinguishes the translated population.
     let destination_applied = nat.rewrite_dst.is_some();
-    let mut has_egress_identity = false;
-    for &egress_ifindex in forwarding
-        .ifindex_to_config_name
-        .keys()
-        .chain(forwarding.ifindex_to_routing_instance.keys())
-        .chain(forwarding.ifindex_to_zone_id.keys())
-        .chain(forwarding.ifindex_unambiguous_zone_id.keys())
-        .chain(forwarding.egress.keys())
+    // #19246: destination-side NAT probes (inbound NPTv6, DNAT exact/prefix/
+    // proto-255/poisoned/L4-possible, and static DNAT) depend only on ingress
+    // identity. Run them once before the egress-ifindex loop instead of
+    // repeating them across every key in all five maps.
+    if !destination_applied
+        && flowless_ingress_destination_nat_requires_translation(
+            forwarding,
+            l3_flow,
+            meta,
+            packet_icmp,
+            ingress_zone_override,
+            fabric_ingress_scope_ifindex,
+        )
     {
-        has_egress_identity = true;
+        return true;
+    }
+    // Remaining checks (source NAT, static SNAT, outbound NPTv6, and the
+    // absent-egress fail-closed fallback) depend only on source-side NAT
+    // tables. When only DNAT is configured, no egress loop is needed.
+    if forwarding.source_nat_rules.is_empty()
+        && forwarding.static_nat.is_empty()
+        && forwarding.nptv6.is_empty()
+    {
+        return false;
+    }
+    // Without an egress row, the kernel may resolve a reinjected packet to an
+    // interface NAT cannot match here. Preserve the fail-closed fallback since
+    // a source-side NAT table (SNAT / static NAT / NPTv6) is configured.
+    if forwarding.egress.is_empty() {
+        return true;
+    }
+    // #19246: hoist static L4 SNAT eligibility out of the egress-ifindex loop
+    // so non-L4 protocols and non-static-SNAT sources never invoke
+    // `nat_scope_ctx_for_flow` per egress ifindex.
+    let static_l4_snat_candidate = !destination_applied
+        && !forwarding.static_nat.is_empty()
+        && (meta.protocol == u8::MAX || crate::ip_proto::has_l4_ports(meta.protocol))
+        && forwarding.static_nat.has_snat_for_src(l3_flow.src_ip);
+    let check_egress = |egress_ifindex: i32| {
         let to_zone_id = forwarding.egress_zone_id(egress_ifindex);
-        let requires = if destination_applied {
-            flowless_source_nat_requires_translation(
+        flowless_source_nat_requires_translation(
+            forwarding,
+            l3_flow,
+            meta,
+            packet_icmp,
+            fabric_ingress_scope_ifindex,
+            from_zone_id,
+            to_zone_id,
+            egress_ifindex,
+            now_ns,
+        ) || (static_l4_snat_candidate
+            && flowless_egress_static_l4_snat_possible(
                 forwarding,
                 l3_flow,
                 meta,
-                packet_icmp,
                 fabric_ingress_scope_ifindex,
-                from_zone_id,
                 to_zone_id,
                 egress_ifindex,
-                now_ns,
-            )
-        } else {
-            flowless_requires_nat_translation(
-                forwarding,
-                l3_flow,
-                meta,
-                packet_icmp,
-                ingress_zone_override,
-                fabric_ingress_scope_ifindex,
-                from_zone_id,
-                to_zone_id,
-                egress_ifindex,
-                now_ns,
-            )
-        };
-        if requires {
+            ))
+    };
+    // #19246: deduplicate across the five ifindex maps with zero heap
+    // allocation by skipping keys already covered by an earlier map.
+    for &egress_ifindex in forwarding.ifindex_to_config_name.keys() {
+        if check_egress(egress_ifindex) {
             return true;
         }
     }
-    if !has_egress_identity || forwarding.egress.is_empty() {
-        // Without an egress row, the kernel may resolve a reinjected packet to
-        // an interface NAT cannot match here. Preserve the fail-closed fallback
-        // even after probing the configured interface-index maps. The
-        // static-NAT / NPTv6 halves of the tail are SOURCE-side tables too
-        // (static SNAT, outbound NPTv6), so the translated population keeps
-        // the same fail-closed residual.
-        let fallback = if destination_applied {
-            flowless_source_nat_requires_translation(
-                forwarding,
-                l3_flow,
-                meta,
-                packet_icmp,
-                fabric_ingress_scope_ifindex,
-                from_zone_id,
-                0,
-                0,
-                now_ns,
-            )
-        } else {
-            flowless_requires_nat_translation(
-                forwarding,
-                l3_flow,
-                meta,
-                packet_icmp,
-                ingress_zone_override,
-                fabric_ingress_scope_ifindex,
-                from_zone_id,
-                0,
-                0,
-                now_ns,
-            )
-        };
-        return fallback
-            || !forwarding.source_nat_rules.is_empty()
-            || !forwarding.static_nat.is_empty()
-            || !forwarding.nptv6.is_empty();
+    for &egress_ifindex in forwarding.ifindex_to_routing_instance.keys() {
+        if !forwarding
+            .ifindex_to_config_name
+            .contains_key(&egress_ifindex)
+            && check_egress(egress_ifindex)
+        {
+            return true;
+        }
+    }
+    for &egress_ifindex in forwarding.ifindex_to_zone_id.keys() {
+        if !forwarding
+            .ifindex_to_config_name
+            .contains_key(&egress_ifindex)
+            && !forwarding
+                .ifindex_to_routing_instance
+                .contains_key(&egress_ifindex)
+            && check_egress(egress_ifindex)
+        {
+            return true;
+        }
+    }
+    for &egress_ifindex in forwarding.ifindex_unambiguous_zone_id.keys() {
+        if !forwarding
+            .ifindex_to_config_name
+            .contains_key(&egress_ifindex)
+            && !forwarding
+                .ifindex_to_routing_instance
+                .contains_key(&egress_ifindex)
+            && !forwarding.ifindex_to_zone_id.contains_key(&egress_ifindex)
+            && check_egress(egress_ifindex)
+        {
+            return true;
+        }
+    }
+    for &egress_ifindex in forwarding.egress.keys() {
+        if !forwarding
+            .ifindex_to_config_name
+            .contains_key(&egress_ifindex)
+            && !forwarding
+                .ifindex_to_routing_instance
+                .contains_key(&egress_ifindex)
+            && !forwarding.ifindex_to_zone_id.contains_key(&egress_ifindex)
+            && !forwarding
+                .ifindex_unambiguous_zone_id
+                .contains_key(&egress_ifindex)
+            && check_egress(egress_ifindex)
+        {
+            return true;
+        }
     }
     false
 }
@@ -1707,3 +1818,7 @@ mod flowless_ndp_nat_tests_15117;
 #[cfg(test)]
 #[path = "flowless_poison_dnat_tests_15534.rs"]
 mod flowless_poison_dnat_tests_15534;
+
+#[cfg(test)]
+#[path = "flowless_no_route_dnat_scan_tests_19246.rs"]
+mod flowless_no_route_dnat_scan_tests_19246;
