@@ -310,6 +310,7 @@ type fragmentDenyKey struct {
 type CapturePipeline struct {
 	mu                   sync.Mutex
 	drainMu              sync.Mutex
+	retryFlushMu         sync.Mutex
 	submitGate           sync.RWMutex
 	phase                PipelinePhase
 	registry             *OriginRegistry
@@ -330,6 +331,8 @@ type CapturePipeline struct {
 	flows                map[string]*flowState
 	pending              map[uint64]*pendingReinject
 	deadlineCancelQueue  []uint64
+	verdictRetries       map[uint16][]pendingVerdictRetry
+	retryInFlight        map[uint16]int
 	closed               bool
 	revoked              bool
 	// d11RevokedPermitEpoch fences only the attestation selector after its
@@ -417,7 +420,7 @@ func (p *CapturePipeline) Enqueue(frame CaptureFrame) error {
 		p.mu.Lock()
 		p.stats.ProvenanceMismatches++
 		p.mu.Unlock()
-		p.terminalFrame(frame, VerdictDrop)
+		p.dropRejectedFrame(frame)
 		return err
 	}
 	origin, ok := p.registry.Lookup(frame.Packet.QueueID())
@@ -426,7 +429,7 @@ func (p *CapturePipeline) Enqueue(frame CaptureFrame) error {
 		p.mu.Lock()
 		p.stats.ProvenanceMismatches++
 		p.mu.Unlock()
-		p.terminalFrame(frame, VerdictDrop)
+		p.dropRejectedFrame(frame)
 		return err
 	}
 	if frame.originSet && frame.origin != origin {
@@ -434,7 +437,7 @@ func (p *CapturePipeline) Enqueue(frame CaptureFrame) error {
 		p.mu.Lock()
 		p.stats.ProvenanceMismatches++
 		p.mu.Unlock()
-		p.terminalFrame(frame, VerdictDrop)
+		p.dropRejectedFrame(frame)
 		return err
 	}
 	frame.origin = origin
@@ -460,7 +463,7 @@ func (p *CapturePipeline) Enqueue(frame CaptureFrame) error {
 	frame.phase = p.phase
 	if p.closed || p.revoked {
 		p.mu.Unlock()
-		p.terminalFrame(frame, VerdictDrop)
+		p.dropRejectedFrame(frame)
 		return ErrPipelineClosed
 	}
 	select {
@@ -470,7 +473,7 @@ func (p *CapturePipeline) Enqueue(frame CaptureFrame) error {
 	default:
 		p.stats.HandoffRefusals++
 		p.mu.Unlock()
-		p.terminalFrame(frame, VerdictDrop)
+		p.dropRejectedFrame(frame)
 		return ErrHandoffFull
 	}
 }
@@ -529,6 +532,7 @@ func (p *CapturePipeline) Drain(max int) int {
 	}
 	p.drainMu.Lock()
 	defer p.drainMu.Unlock()
+	released := p.flushVerdictRetries(false)
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -541,7 +545,11 @@ func (p *CapturePipeline) Drain(max int) int {
 			frames = append(frames, frame)
 		default:
 			p.mu.Unlock()
-			return p.consumeFrames(frames)
+			n := p.consumeFrames(frames)
+			if n == 0 && released {
+				p.dispatchEligible()
+			}
+			return n
 		}
 	}
 	p.mu.Unlock()
@@ -1076,8 +1084,8 @@ func (p *CapturePipeline) drainDeadlineCancelQueue() {
 }
 
 // finishFrame reserves terminality in the pipeline state before invoking the
-// sink. A sink error is therefore terminal/uncertain and cannot leave a
-// replayable flow head.
+// sink. The flow head stays fenced (dispatching=true) until the terminal
+// verdict commits or fails so followers cannot overtake a deferred retry.
 func (p *CapturePipeline) finishFrame(frame CaptureFrame, verdict Verdict) {
 	if frame.Packet == nil {
 		return
@@ -1087,29 +1095,12 @@ func (p *CapturePipeline) finishFrame(frame CaptureFrame, verdict Verdict) {
 	var flowInstance *flowState
 	if flow := p.flows[flowKey]; flow != nil && len(flow.frames) > 0 && flow.frames[0].Packet == frame.Packet {
 		flowInstance = flow
-		flow.dispatching = false
+		flow.dispatching = true
 		flow.frames = flow.frames[1:]
-		if len(flow.frames) == 0 && flow.pending == nil {
-			delete(p.flows, flowKey)
-		}
 	}
 	p.mu.Unlock()
 	err := p.terminalFrame(frame, verdict)
-	if err != nil {
-		p.mu.Lock()
-		p.stats.Uncertain++
-		p.mu.Unlock()
-		p.uncertain("terminal sink error")
-		p.retireFlowIfSame(flowKey, flowInstance)
-		return
-	}
-	p.mu.Lock()
-	if verdict == VerdictAccept {
-		p.stats.Accepted++
-	} else {
-		p.stats.Dropped++
-	}
-	p.mu.Unlock()
+	p.completeFinishFrame(frame, verdict, flowKey, flowInstance, err)
 }
 
 func (p *CapturePipeline) terminalFrame(frame CaptureFrame, verdict Verdict) error {
@@ -1132,6 +1123,7 @@ func (p *CapturePipeline) Poll(now time.Time) int {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	p.flushVerdictRetries(false)
 	resolved := 0
 	if p.submitter != nil {
 		completions, err := p.submitter.DrainReinjectCompletions(64)
@@ -1491,12 +1483,14 @@ func (p *CapturePipeline) Cancel(permitEpoch uint64, queueNumber uint16, queueEp
 	scoped := permitEpoch != 0 || queueNumber != 0 || queueEpoch != 0
 	p.drainMu.Lock()
 	defer p.drainMu.Unlock()
+	p.retryFlushMu.Lock()
 	p.submitGate.Lock()
 	p.mu.Lock()
 	if !scoped {
 		p.revoked = true
 		p.phase = PipelineQuarantine
 	}
+	p.downgradeQueuedVerdictRetriesLocked(permitEpoch, queueNumber, queueEpoch)
 	ids := make([]uint64, 0, len(p.pending))
 	drops := make([]CaptureFrame, 0, len(p.pending))
 	ledgerItems := make([]*pendingReinject, 0, len(p.pending))
@@ -1567,6 +1561,7 @@ func (p *CapturePipeline) Cancel(permitEpoch uint64, queueNumber uint16, queueEp
 	drained:
 	}
 	p.mu.Unlock()
+	p.retryFlushMu.Unlock()
 	if scoped && queueNumber != 0 && queueEpoch != 0 {
 		scopeSet[ReinjectQueueScope{QueueNumber: queueNumber, QueueEpoch: queueEpoch}] = struct{}{}
 	}
@@ -1658,6 +1653,7 @@ func (p *CapturePipeline) Close() error {
 	p.closed = true
 	p.fragmentTombstones = nil
 	p.mu.Unlock()
+	p.flushVerdictRetries(true)
 	return nil
 }
 

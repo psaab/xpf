@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/psaab/xpf/pkg/nfqueue"
 )
 
 // ipsecPermitState is intentionally not a bool. CLOSING is observable and
@@ -631,8 +633,10 @@ type ipsecVerdictSink interface {
 
 // commitValidatedVerdict is the Go-side terminal DROP/ACCEPT path. It checks
 // the complete permit record before the syscall and holds a shared lease token
-// through sink invocation. An invalid/stale permit is terminal DROP; an error
-// from the sink is uncertain and never retried.
+// through sink invocation. An invalid/stale permit is terminal DROP. Only a
+// retryable nfqueue.ErrVerdictTimeout (local MSG_DONTWAIT EAGAIN before kernel
+// acceptance) releases the terminal reservation for retry; all other sink
+// errors remain uncertain and never retried.
 func (s *ipsecSupervisor) commitValidatedVerdict(token ipsecLeaseToken, gateID uint16, requested ipsecVerdict, expected *permitRecord, packet ipsecPacketRef, sink ipsecVerdictSink) (ipsecVerdict, bool, error) {
 	if s == nil || sink == nil {
 		return ipsecVerdictDrop, true, errIpsecPermitClosed
@@ -676,7 +680,14 @@ func (s *ipsecSupervisor) commitValidatedVerdict(token ipsecLeaseToken, gateID u
 	}
 	if err := sink.Verdict(verdict, packet.PacketID); err != nil {
 		s.terminalMu.Lock()
-		s.recordUncertainLocked(key)
+		if errors.Is(err, nfqueue.ErrVerdictTimeout) {
+			// Local MSG_DONTWAIT backpressure (EAGAIN/EWOULDBLOCK) rejected
+			// the datagram before the kernel saw it and released Packet.done.
+			// Drop the terminal reservation so the caller can retry safely.
+			delete(s.terminal, key)
+		} else {
+			s.recordUncertainLocked(key)
+		}
 		s.terminalMu.Unlock()
 		return verdict, refused, err
 	}

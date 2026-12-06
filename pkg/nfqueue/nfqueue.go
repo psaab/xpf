@@ -72,8 +72,10 @@ func (v Verdict) String() string {
 // packet cannot be disposed. Never panics, never silently accepts.
 var ErrClosed = errors.New("nfqueue: queue closed")
 
-// ErrVerdictTimeout reports a bounded verdict gate or nonblocking socket send
-// that could not complete. The held packet is terminal-but-uncertain.
+// ErrVerdictTimeout reports a nonblocking verdict socket send that hit
+// sustained local backpressure (EAGAIN/EWOULDBLOCK) after bounded retry.
+// No datagram was accepted by the kernel, so Packet.Verdict releases the
+// terminal reservation and callers may retry.
 var ErrVerdictTimeout = errors.New("nfqueue: bounded verdict send timeout")
 
 // ErrTimeout reports a Recv deadline expiry with no packet. The hold is
@@ -153,11 +155,10 @@ type Queue struct {
 	id int
 	fd int
 
-	mu     sync.Mutex // protects close state and terminal reservation
-	closed bool
-
-	sendGateOnce sync.Once
-	sendGate     chan struct{}
+	mu         sync.Mutex  // serializes verdict sends and Close against fd teardown
+	closing    atomic.Bool // fast-path close flag so Verdict aborts EAGAIN waits promptly
+	closed     bool
+	verdictBuf [32]byte // reusable NFQNL_MSG_VERDICT buffer; protected by mu
 
 	seq     atomic.Uint32
 	pending []*Packet
@@ -173,34 +174,15 @@ type Queue struct {
 	verdictUncertain  atomic.Uint64
 }
 
-const verdictGateTimeout = 5 * time.Millisecond
+// verdictEAGAINTimeout bounds local EAGAIN/EWOULDBLOCK backpressure retries
+// inside Packet.Verdict. The fast path never enters this wait. Variable so
+// tests can widen the window deterministically without changing production
+// behavior.
+var verdictEAGAINTimeout = 5 * time.Millisecond
 
-func (q *Queue) initSendGate() chan struct{} {
-	q.sendGateOnce.Do(func() {
-		q.sendGate = make(chan struct{}, 1)
-		q.sendGate <- struct{}{}
-	})
-	return q.sendGate
-}
-
-func (q *Queue) acquireSend() error {
-	select {
-	case <-q.initSendGate():
-		return nil
-	case <-time.After(verdictGateTimeout):
-		q.verdictUncertain.Add(1)
-		q.verdictErrors.Add(1)
-		return ErrVerdictTimeout
-	}
-}
-
-func (q *Queue) releaseSend() {
-	q.initSendGate() <- struct{}{}
-}
-
-func (q *Queue) acquireSendBlocking() {
-	<-q.initSendGate()
-}
+// onVerdictEAGAINRetry is nil in production; tests may set it to synchronize
+// deterministically when sendVerdictLocked enters its EAGAIN retry loop.
+var onVerdictEAGAINRetry func()
 
 // Open binds NFQUEUE number queueID with full-payload copy mode. It binds
 // AF_INET and AF_INET6 protocol families (EBUSY on an already-bound family
@@ -305,8 +287,7 @@ func (q *Queue) Stats() QueueStats {
 // ErrClosed. Packets still held when the socket is destroyed die by the
 // kernel's default queue teardown behavior.
 func (q *Queue) Close() error {
-	q.acquireSendBlocking()
-	defer q.releaseSend()
+	q.closing.Store(true)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -451,8 +432,10 @@ func (p *Packet) PacketID() uint32 {
 
 // Verdict disposes the held packet. After Close it returns ErrClosed (never
 // panics, never silently accepts). A packet has one terminal verdict attempt:
-// an error is ambiguous and MUST NOT be retried, because the kernel may have
-// already applied it.
+// an ambiguous send error is terminal and MUST NOT be retried, because the
+// kernel may have already applied it. Only local MSG_DONTWAIT backpressure
+// (EAGAIN/EWOULDBLOCK after bounded retry) releases the terminal reservation
+// and returns ErrVerdictTimeout so the caller can retry safely.
 func (p *Packet) Verdict(v Verdict) error {
 	q := p.q
 	if q == nil {
@@ -462,37 +445,36 @@ func (p *Packet) Verdict(v Verdict) error {
 		q.verdictErrors.Add(1)
 		return fmt.Errorf("nfqueue: unsupported verdict %d", v)
 	}
-	if err := q.acquireSend(); err != nil {
-		if p.done.CompareAndSwap(false, true) {
-			return err
-		}
-		return ErrAlreadyVerdicted
+	if q.closing.Load() {
+		q.verdictErrors.Add(1)
+		return ErrClosed
 	}
-	defer q.releaseSend()
 	q.mu.Lock()
-	if q.closed {
-		q.mu.Unlock()
+	defer q.mu.Unlock()
+	if q.closed || q.closing.Load() {
 		q.verdictErrors.Add(1)
 		return ErrClosed
 	}
 	if !p.done.CompareAndSwap(false, true) {
-		q.mu.Unlock()
 		q.verdictErrors.Add(1)
 		return ErrAlreadyVerdicted
 	}
-	msg := buildVerdict(q.ID(), p.id, uint32(v))
+	encodeVerdict(&q.verdictBuf, q.ID(), p.id, uint32(v))
 	q.verdictAttempted.Add(1)
-	q.mu.Unlock()
-	if err := unix.Send(q.fd, msg, unix.MSG_DONTWAIT); err != nil {
-		q.verdictUncertain.Add(1)
+	if err := q.sendVerdictLocked(q.verdictBuf[:]); err != nil {
 		q.verdictErrors.Add(1)
+		if errors.Is(err, ErrClosed) {
+			p.done.CompareAndSwap(true, false)
+			return ErrClosed
+		}
 		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 			// MSG_DONTWAIT reports local backpressure before the verdict
 			// datagram is accepted. Release the terminal reservation so the
-			// caller can retry; other send errors remain terminal-but-uncertain.
+			// caller can retry without counting a terminal-uncertain verdict.
 			p.done.CompareAndSwap(true, false)
 			return fmt.Errorf("%w: verdict %s id=%d: %w", ErrVerdictTimeout, v, p.id, err)
 		}
+		q.verdictUncertain.Add(1)
 		return fmt.Errorf("nfqueue: verdict %s id=%d: %w", v, p.id, err)
 	}
 	q.verdictSuccessful.Add(1)
@@ -504,6 +486,85 @@ func (p *Packet) Verdict(v Verdict) error {
 		q.dropped.Add(1)
 	}
 	return nil
+}
+
+// sendVerdictLocked transmits one verdict datagram on the nonblocking socket.
+// The fast path issues a single MSG_DONTWAIT send with zero timer or heap
+// allocations. Only on EAGAIN/EWOULDBLOCK does it poll POLLOUT in <=1ms slices
+// up to verdictEAGAINTimeout, aborting promptly with ErrClosed if Queue.Close
+// begins and applying capped backoff if POLLOUT fires while the socket still
+// reports backpressure. Caller must hold q.mu.
+func (q *Queue) sendVerdictLocked(msg []byte) error {
+	var lastErr error
+	for {
+		err := unix.Send(q.fd, msg, unix.MSG_DONTWAIT)
+		if err == nil {
+			return nil
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if err != unix.EAGAIN && err != unix.EWOULDBLOCK {
+			return err
+		}
+		lastErr = err
+		break
+	}
+	if q.closing.Load() {
+		return ErrClosed
+	}
+	if onVerdictEAGAINRetry != nil {
+		onVerdictEAGAINRetry()
+	}
+	deadline := time.Now().Add(verdictEAGAINTimeout)
+	backoff := 50 * time.Microsecond
+	var pfds [1]unix.PollFd
+	pfds[0] = unix.PollFd{Fd: int32(q.fd), Events: unix.POLLOUT}
+	for {
+		if q.closing.Load() {
+			return ErrClosed
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return lastErr
+		}
+		slice := min(rem, time.Millisecond)
+		timeoutMs := int((slice + time.Millisecond - 1) / time.Millisecond)
+		n, pollErr := unix.Poll(pfds[:], timeoutMs)
+		if q.closing.Load() {
+			return ErrClosed
+		}
+		if pollErr == unix.EINTR {
+			continue
+		}
+		if pollErr != nil {
+			return lastErr
+		}
+		err := unix.Send(q.fd, msg, unix.MSG_DONTWAIT)
+		if err == nil {
+			return nil
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if err != unix.EAGAIN && err != unix.EWOULDBLOCK {
+			return err
+		}
+		lastErr = err
+		if n == 0 && !time.Now().Before(deadline) {
+			return lastErr
+		}
+		if n > 0 {
+			if q.closing.Load() {
+				return ErrClosed
+			}
+			sleepFor := min(backoff, time.Until(deadline))
+			if sleepFor > 0 {
+				time.Sleep(sleepFor)
+			}
+			backoff = min(backoff*2, 500*time.Microsecond)
+		}
+	}
 }
 
 // nlAttr is one NLA attribute (host-order header, payload, NLA-aligned).
@@ -549,14 +610,28 @@ func buildNlmsg(msgType uint16, flags uint16, seq uint32, payload []byte) []byte
 	return append(b, payload...)
 }
 
+// encodeVerdict writes one 32-byte NFQNL_MSG_VERDICT (no ACK: fire-and-forget)
+// into buf with zero heap allocations.
+func encodeVerdict(buf *[32]byte, queueID uint16, id uint32, verdict uint32) {
+	binary.LittleEndian.PutUint32(buf[0:4], 32)
+	binary.LittleEndian.PutUint16(buf[4:6], nfqnlMsgVerdictType)
+	binary.LittleEndian.PutUint16(buf[6:8], nlmFRequest)
+	binary.LittleEndian.PutUint32(buf[8:12], 0)
+	binary.LittleEndian.PutUint32(buf[12:16], 0)
+	buf[16] = unix.AF_UNSPEC
+	buf[17] = nfnetlinkV0
+	binary.BigEndian.PutUint16(buf[18:20], queueID)
+	binary.LittleEndian.PutUint16(buf[20:22], 12)
+	binary.LittleEndian.PutUint16(buf[22:24], nfqaVerdictHdr)
+	binary.BigEndian.PutUint32(buf[24:28], verdict)
+	binary.BigEndian.PutUint32(buf[28:32], id)
+}
+
 // buildVerdict builds one NFQNL_MSG_VERDICT (no ACK: fire-and-forget).
 func buildVerdict(queueID uint16, id uint32, verdict uint32) []byte {
-	payload := buildNfgenmsg(unix.AF_UNSPEC, queueID)
-	vh := make([]byte, 8)
-	binary.BigEndian.PutUint32(vh[0:4], verdict)
-	binary.BigEndian.PutUint32(vh[4:8], id)
-	payload = appendNlAttr(payload, nlAttr{Type: nfqaVerdictHdr, Data: vh})
-	return buildNlmsg(nfqnlMsgVerdictType, nlmFRequest, 0, payload)
+	var buf [32]byte
+	encodeVerdict(&buf, queueID, id, verdict)
+	return buf[:]
 }
 
 // configure sends one NFQNL_MSG_CONFIG and waits for its ACK.

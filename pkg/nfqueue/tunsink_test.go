@@ -110,31 +110,19 @@ func (q *Queue) verdictBatchForMeasure(v Verdict, pkts []*Packet) error {
 		q.verdictErrors.Add(uint64(len(pkts)))
 		return fmt.Errorf("nfqueue: unsupported verdict %d", v)
 	}
-	if err := q.acquireSend(); err != nil {
-		for _, pkt := range pkts {
-			if pkt != nil && pkt.q == q {
-				pkt.done.CompareAndSwap(false, true)
-			}
-		}
-		q.verdictUncertain.Add(uint64(len(pkts)))
-		return err
-	}
-	defer q.releaseSend()
 	q.mu.Lock()
-	if q.closed {
-		q.mu.Unlock()
+	defer q.mu.Unlock()
+	if q.closed || q.closing.Load() {
 		q.verdictErrors.Add(uint64(len(pkts)))
 		return ErrClosed
 	}
 	seen := make(map[*Packet]struct{}, len(pkts))
 	for _, pkt := range pkts {
 		if pkt == nil || pkt.q != q || pkt.done.Load() {
-			q.mu.Unlock()
 			q.verdictErrors.Add(1)
 			return ErrAlreadyVerdicted
 		}
 		if _, ok := seen[pkt]; ok {
-			q.mu.Unlock()
 			q.verdictErrors.Add(1)
 			return ErrAlreadyVerdicted
 		}
@@ -142,12 +130,10 @@ func (q *Queue) verdictBatchForMeasure(v Verdict, pkts []*Packet) error {
 	}
 	for _, pkt := range pkts {
 		if !pkt.done.CompareAndSwap(false, true) {
-			q.mu.Unlock()
 			q.verdictErrors.Add(1)
 			return ErrAlreadyVerdicted
 		}
 	}
-	q.mu.Unlock()
 	msgs := make([]testLinuxMmsghdr, len(pkts))
 	iovs := make([]unix.Iovec, len(pkts))
 	bufs := make([][]byte, len(pkts))
