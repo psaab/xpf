@@ -837,6 +837,10 @@ mod tests_host_bound_post_dnat_9529;
 #[cfg(test)]
 #[path = "tests_host_inbound_15951.rs"]
 mod tests_host_inbound_15951;
+// #19240: functional-zone management host-bound traffic exempt from junos-host policies.
+#[cfg(test)]
+#[path = "tests_functional_zone_host_exempt_19240.rs"]
+mod tests_functional_zone_host_exempt_19240;
 // #10981: secondary policy-deny sites preserve evaluated application attribution.
 #[cfg(test)]
 #[path = "tests_policy_deny_app_10981.rs"]

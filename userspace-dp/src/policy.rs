@@ -1854,17 +1854,21 @@ pub(crate) struct PolicyState {
     /// slot map from the identical config (the histogram is local per-node
     /// telemetry — not wire-synced — but its slot layout stays symmetric).
     concrete_zone_ids: Vec<u32>,
-    /// #16831: ids of Junos functional zones (`security zones
+    /// #16831/#19240: ids of Junos functional zones (`security zones
     /// functional-zone management`) in this snapshot. A functional zone is
-    /// host-only: traffic entering it does not match policies and cannot
-    /// transit to another interface. `evaluate_policy_result_counted`
-    /// denies any transit pair naming one of these ids on either side
-    /// (before every rule tier and before the implicit default), and the
-    /// ids are excluded from `concrete_zone_ids` so wildcard/global
-    /// scopes never resolve to them. Host-inbound evaluation
-    /// (`evaluate_junos_host_policy_*`, to-zone junos-host) does NOT
-    /// consult this set — host-inbound is the functional zone's
-    /// legitimate traffic. Empty for every pre-#16831 snapshot.
+    /// host-only and policy-exempt: traffic entering it does not match
+    /// policies and cannot transit to another interface.
+    /// `evaluate_policy_result_counted` denies any transit pair naming one of
+    /// these ids on either side (before every rule tier and before the
+    /// implicit default), and the ids are excluded from `concrete_zone_ids` so
+    /// wildcard/global scopes never resolve to them. On the host-inbound path,
+    /// `evaluate_junos_host_policy_l3_aware_at_with_hit_count` short-circuits
+    /// to `None` (policy-exempt, zero hit counters incremented) so host-bound
+    /// management traffic is governed solely by `host-inbound-traffic` + `lo0`
+    /// filter and cannot be locked out by a device-wide `to-zone junos-host`
+    /// DENY (matching the Go strict gate in
+    /// `compiler_validate_strict_policy.go`). Empty for every pre-#16831
+    /// snapshot.
     functional_zone_ids: FxHashSet<u32>,
     /// #1606: deduplicated address-book table. Rules reference
     /// books by dense `u32` index (`PolicyRule::source_book_idxs`).
@@ -4198,9 +4202,10 @@ fn evaluate_policy_result_counted(
     // management->trust permit stays indexed but can never fire) and
     // before the implicit default (a default-permit cannot rescue it).
     // Host-inbound (LocalDelivery / to-zone junos-host) never reaches
-    // this gate — it is adjudicated by evaluate_junos_host_policy_*,
-    // which does not consult this set — so ssh to the management
-    // interface address is still admitted by host-inbound-traffic.
+    // this gate — `evaluate_junos_host_policy_*` short-circuits
+    // functional zones to `None` (policy-exempt, #19240) so management
+    // traffic is governed solely by `host-inbound-traffic` + `lo0`
+    // filter without matching `to-zone junos-host` policies.
     // Placed before the tier gate so it also covers an unresolved-egress
     // (NoRoute) flow out of the functional zone.
     if state.functional_zone_ids.contains(&from_id) || state.functional_zone_ids.contains(&to_id) {
@@ -4451,10 +4456,12 @@ fn resolve_policy_zone_id(zone_name_to_id: &FxHashMap<String, u32>, name: &str) 
 /// CONSERVATIVE / FAIL-SAFE semantics, by design (#3019 brief): enforcement is
 /// strictly MATCH-DRIVEN. Returns:
 ///   - `None` when no `junos-host` policy is configured at all
-///     (`has_junos_host_rules == false`), or when no `junos-host` rule
-///     MATCHES the flow. An unknown ingress zone (id 0) skips only the
-///     exact-pair tier — no exact pair can name it — and still consults the
-///     `from-zone any` and global tiers (#10644).
+///     (`has_junos_host_rules == false`), when `from_id` is a Junos functional
+///     zone (`state.functional_zone_ids.contains(&from_id)`, policy-exempt per
+///     #19240 so `host-inbound-traffic` + `lo0` filter govern), or when no
+///     `junos-host` rule MATCHES the flow. An unknown ingress zone (id 0)
+///     skips only the exact-pair tier — no exact pair can name it — and still
+///     consults the `from-zone any` and global tiers (#10644).
 ///   - `Some(result)` only when a `to-zone junos-host` rule MATCHES.
 ///
 /// Crucially there is NO implicit default-deny here: an unmatched host-bound
@@ -4706,7 +4713,6 @@ fn evaluate_junos_host_policy_l3_aware_at_with_hit_count(
     now_ns: u64,
     hit_count: PolicyHitCount,
 ) -> Option<PolicyEvaluationResult> {
-    let scheduler_expired = state.scheduler_rules_expired_at(now_ns);
     // #10644: NO `from_id == 0` early return here. The old entry guard
     // skipped the from-any/global tiers for unzoned ingress, so a `from-zone
     // any to-zone junos-host` deny-all — the operator's recourse against
@@ -4719,6 +4725,20 @@ fn evaluate_junos_host_policy_l3_aware_at_with_hit_count(
     if !state.has_junos_host_rules {
         return None;
     }
+    // #19240: a Junos functional zone (`security zones functional-zone
+    // management`) is host-only and policy-exempt — matching the Go strict
+    // commit gate (`compiler_validate_strict_policy.go`, #16831) which rejects
+    // every zone-pair or scoped-global rule naming a functional zone ("a
+    // functional-zone (management) interface is host-only and its traffic does
+    // not match policies"). Short-circuit to `None` before every rule tier
+    // (exact, `from-zone any`, global, and fragment-association fail-closed)
+    // and before any hit-counter increment so host-bound management traffic is
+    // governed solely by `host-inbound-traffic` + `lo0` filter and cannot be
+    // locked out by a device-wide `to-zone junos-host` DENY.
+    if state.functional_zone_ids.contains(&from_id) {
+        return None;
+    }
+    let scheduler_expired = state.scheduler_rules_expired_at(now_ns);
     // #6465: fragment-association fail-closed, mirroring
     // `evaluate_policy_result_counted` (#4569) — inert on the L4 path.
     let mut walk = TierWalk {
