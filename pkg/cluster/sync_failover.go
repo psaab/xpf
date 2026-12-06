@@ -330,30 +330,58 @@ func (s *SessionSync) SendFailoverBatch(rgIDs []int) (uint64, error) {
 		return 0, res.Err
 	}
 }
+
+type peerFailoverAckError struct {
+	status uint8
+	msg    string
+}
+
+func (e *peerFailoverAckError) Error() string {
+	return e.msg
+}
+
+// isExplicitPeerFailoverAckFailure reports whether err came from an explicit
+// peer rejection/failure ACK (failoverAckRejected or failoverAckFailed),
+// proving the peer finished handling the request before replying (#19345).
+// Disconnects, timeouts, and arbitrary unknown errors return false (fail
+// closed).
+func isExplicitPeerFailoverAckFailure(err error) bool {
+	var ackErr *peerFailoverAckError
+	if !errors.As(err, &ackErr) {
+		return false
+	}
+	return ackErr.status == failoverAckRejected || ackErr.status == failoverAckFailed
+}
+
 func failoverAckError(rgIDs []int, ack failoverAck) error {
 	label := fmt.Sprintf("redundancy groups %v", rgIDs)
 	if len(rgIDs) == 1 {
 		label = fmt.Sprintf("redundancy group %d", rgIDs[0])
 	}
+	var msg string
 	switch ack.status {
 	case failoverAckApplied:
 		return nil
 	case failoverAckRejected:
 		if ack.detail != "" {
-			return fmt.Errorf("peer rejected failover request for %s: %s", label, ack.detail)
+			msg = fmt.Sprintf("peer rejected failover request for %s: %s", label, ack.detail)
+		} else {
+			msg = fmt.Sprintf("peer rejected failover request for %s", label)
 		}
-		return fmt.Errorf("peer rejected failover request for %s", label)
 	case failoverAckFailed:
 		if ack.detail != "" {
-			return fmt.Errorf("peer failed failover request for %s: %s", label, ack.detail)
+			msg = fmt.Sprintf("peer failed failover request for %s: %s", label, ack.detail)
+		} else {
+			msg = fmt.Sprintf("peer failed failover request for %s", label)
 		}
-		return fmt.Errorf("peer failed failover request for %s", label)
 	default:
 		if ack.detail != "" {
-			return fmt.Errorf("failover request for %s aborted: %s", label, ack.detail)
+			msg = fmt.Sprintf("failover request for %s aborted: %s", label, ack.detail)
+		} else {
+			msg = fmt.Sprintf("failover request for %s aborted", label)
 		}
-		return fmt.Errorf("failover request for %s aborted", label)
 	}
+	return &peerFailoverAckError{status: ack.status, msg: msg}
 }
 
 // SendFailoverCommit sends the final ownership-commit step for a previously

@@ -223,10 +223,28 @@ type monitorKey struct {
 
 // abortedPeerTransferFence holds the latest owner heartbeat watermark seen
 // while a failed transfer epoch remains fenced.
+//
+// #19345: ackedFailure distinguishes an explicit owner refusal/failure ACK
+// (failoverAckRejected or failoverAckFailed, meaning the owner finished
+// handling the request before replying) from an ambiguous timeout or
+// disconnect (owner state unknown, may still demote). While sawHold is false:
+//   - ackedFailure==false stays fail-closed until sawHold->StatePrimary (or
+//     commit/reset/peer-loss/RG-removal).
+//   - ackedFailure==true resolves once the owner proves it is stably
+//     StatePrimary after the refusal (either an echo of a local heartbeat
+//     in (armedLocalSeq, hbCounter], or >=2 strictly newer StatePrimary frames
+//     received after the UDP-vs-TCP settle window when heartbeat transport was
+//     or is active).
 type abortedPeerTransferFence struct {
-	heartbeatSession  uint64
-	heartbeatSequence uint64
-	sawHold           bool
+	heartbeatSession     uint64
+	heartbeatSequence    uint64
+	sawHold              bool
+	ackedFailure         bool
+	armedWithSender      bool
+	armedAt              time.Time
+	armedLocalSession    uint64
+	armedLocalSeq        uint64
+	primaryConfirmations int
 }
 
 // Manager manages cluster redundancy group states.

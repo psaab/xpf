@@ -1590,7 +1590,7 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 		// fence. Retain the abort marker before releasing our reservation
 		// and send the bound abort. The local manual hold is unchanged.
 		if reqID != 0 {
-			m.abortRequestedPeerFailover(rgID, reqID, operatorHoldSnapshot{}, abortFn, true)
+			m.abortRequestedPeerFailover(rgID, reqID, operatorHoldSnapshot{}, abortFn, true, isExplicitPeerFailoverAckFailure(err))
 		}
 		return err
 	}
@@ -1634,17 +1634,17 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 		// The commit applies the transfer override before running the
 		// election. Roll back the reqID-matched override and restore the
 		// preexisting local manual-failover hold on every commit failure.
-		m.abortRequestedPeerFailover(rgID, reqID, hold, abortFn, false)
+		m.abortRequestedPeerFailover(rgID, reqID, hold, abortFn, false, false)
 		return err
 	}
 	if localCommitReadyFn != nil {
 		if err := localCommitReadyFn([]int{rgID}); err != nil {
-			m.abortRequestedPeerFailover(rgID, reqID, hold, abortFn, false)
+			m.abortRequestedPeerFailover(rgID, reqID, hold, abortFn, false, false)
 			return err
 		}
 	}
 	if err := commitFn(rgID, reqID); err != nil {
-		m.abortRequestedPeerFailover(rgID, reqID, hold, abortFn, false)
+		m.abortRequestedPeerFailover(rgID, reqID, hold, abortFn, false, false)
 		return err
 	}
 	m.notePeerTransferCommitted(rgID)
@@ -1702,7 +1702,70 @@ func (m *Manager) commitRequestedPeerFailoverWith(rgID int, reqID uint64, admit 
 	return nil
 }
 
-func (m *Manager) abortRequestedPeerFailover(rgID int, reqID uint64, hold operatorHoldSnapshot, abortFn func(rgID int, reqID uint64) error, fenceUntilOwnerPrimary bool) {
+// armAbortedPeerTransferFenceLocked arms or updates the per-RG failed-transfer
+// promotion fence under m.mu (#17713/#19345). If an earlier ambiguous/unacked
+// fence whose hold has not yet been seen (ackedFailure==false && !sawHold, e.g.
+// from a timeout whose owner pre-hook may still be running) is already active
+// on rgID, keep ackedFailure=false so a subsequent pre-hold refusal ("failover
+// already in progress") cannot clear the unresolved earlier request on
+// pre-demotion PRIMARY heartbeats.
+func (m *Manager) armAbortedPeerTransferFenceLocked(rgID int, ackedFailure bool, now time.Time) {
+	if prev, hadPrev := m.abortedPeerTransferFence[rgID]; hadPrev && !prev.ackedFailure && !prev.sawHold {
+		ackedFailure = false
+	}
+	peerFence := abortedPeerTransferFence{
+		ackedFailure:      ackedFailure,
+		armedWithSender:   m.hbSender != nil || m.hbReceiver != nil,
+		armedAt:           now,
+		armedLocalSession: m.LocalProcessToken(),
+		armedLocalSeq:     m.hbCounter.Load(),
+	}
+	if peerGroup, ok := m.peerGroups[rgID]; ok {
+		peerFence.heartbeatSession = peerGroup.heartbeatSession
+		peerFence.heartbeatSequence = peerGroup.heartbeatSequence
+		peerFence.sawHold = peerGroup.State == StateSecondaryHold && !peerGroup.StateOverriddenLocally
+	}
+	m.abortedPeerTransferFence[rgID] = peerFence
+}
+
+// abortedFencePrimarySettleLocked returns the minimum settle duration before a
+// non-echoed sawHold=false ackedFailure fence may clear while a local
+// heartbeat sender is active, covering any UDP-vs-TCP reorder of pre-demotion
+// PRIMARY heartbeats (#19345). Caller holds m.mu.
+func (m *Manager) abortedFencePrimarySettleLocked() time.Duration {
+	interval, threshold := m.liveHeartbeatTimingLocked()
+	settle := interval * time.Duration(threshold)
+	if settle <= 0 {
+		settle = DefaultHeartbeatInterval * DefaultHeartbeatThreshold
+	}
+	return settle
+}
+
+// abortedTransferFenceStatusLocked renders every active aborted-transfer
+// promotion fence for `show chassis cluster status` and `information` (#19345).
+// Caller holds m.mu (read).
+func (m *Manager) abortedTransferFenceStatusLocked() map[int]string {
+	if len(m.abortedPeerTransferReqID) == 0 {
+		return nil
+	}
+	out := make(map[int]string, len(m.abortedPeerTransferReqID))
+	for rgID, reqID := range m.abortedPeerTransferReqID {
+		fence, fenced := m.abortedPeerTransferFence[rgID]
+		switch {
+		case !fenced:
+			out[rgID] = fmt.Sprintf("active (transfer %d aborted post-ack; awaiting peer hold release or failover reset)", reqID)
+		case fence.sawHold:
+			out[rgID] = fmt.Sprintf("active (transfer %d aborted; awaiting peer primary heartbeat or failover reset)", reqID)
+		case fence.ackedFailure:
+			out[rgID] = fmt.Sprintf("active (transfer %d refused/failed; awaiting fresh peer primary heartbeat or failover reset)", reqID)
+		default:
+			out[rgID] = fmt.Sprintf("active (transfer %d outcome unknown; awaiting peer hold/recovery or failover reset)", reqID)
+		}
+	}
+	return out
+}
+
+func (m *Manager) abortRequestedPeerFailover(rgID int, reqID uint64, hold operatorHoldSnapshot, abortFn func(rgID int, reqID uint64) error, fenceUntilOwnerPrimary bool, ackedFailure bool) {
 	// #15164: record the aborted reqID BEFORE any election can re-run, so a
 	// heartbeat that still advertises the owner's secondary-hold under this
 	// request cannot re-promote us via "Peer transfer out". Then notify the
@@ -1712,10 +1775,11 @@ func (m *Manager) abortRequestedPeerFailover(rgID int, reqID uint64, hold operat
 	// ordinary-secondary owner-restoration heartbeats. Those heartbeats do not
 	// prove ownership restoration when ordinary election leaves a higher-
 	// priority requester as the only eligible primary. The marker resolves
-	// only after a newer PRIMARY heartbeat follows an observed hold, a later
-	// transfer is acknowledged, or reset/peer loss/RG removal ends the epoch.
-	// Post-commit aborts use the legacy hold-only expiry because they belong to
-	// a different transfer epoch.
+	// after a newer PRIMARY heartbeat follows an observed hold, after an
+	// explicit owner refusal/failure ACK is confirmed by fresh PRIMARY
+	// heartbeats (#19345), or when a later transfer commits or reset/peer
+	// loss/RG removal ends the epoch. Post-commit aborts use the legacy
+	// hold-only expiry because they belong to a different transfer epoch.
 	//
 	// #16818: the election below must run UNCONDITIONALLY. The commit may
 	// already have promoted this node, and the #16592 aborted-marker arm in
@@ -1731,15 +1795,7 @@ func (m *Manager) abortRequestedPeerFailover(rgID int, reqID uint64, hold operat
 	m.mu.Lock()
 	m.abortedPeerTransferReqID[rgID] = reqID
 	if fenceUntilOwnerPrimary {
-		peerFence := abortedPeerTransferFence{}
-		if peerGroup, ok := m.peerGroups[rgID]; ok {
-			peerFence = abortedPeerTransferFence{
-				heartbeatSession:  peerGroup.heartbeatSession,
-				heartbeatSequence: peerGroup.heartbeatSequence,
-				sawHold:           peerGroup.State == StateSecondaryHold,
-			}
-		}
-		m.abortedPeerTransferFence[rgID] = peerFence
+		m.armAbortedPeerTransferFenceLocked(rgID, ackedFailure, time.Now())
 	} else {
 		delete(m.abortedPeerTransferFence, rgID)
 	}
@@ -2543,7 +2599,7 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 	if err != nil {
 		// #16592: batch form of the single-RG request-ack failure above.
 		if reqID != 0 {
-			m.abortRequestedPeerFailoverBatch(ids, reqID, nil, abortFn, true)
+			m.abortRequestedPeerFailoverBatch(ids, reqID, nil, abortFn, true, isExplicitPeerFailoverAckFailure(err))
 		}
 		return err
 	}
@@ -2574,17 +2630,17 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 	m.mu.Unlock()
 
 	if err := m.commitRequestedPeerFailoverBatch(ids, reqID); err != nil {
-		m.abortRequestedPeerFailoverBatch(ids, reqID, holdSnapshots, abortFn, false)
+		m.abortRequestedPeerFailoverBatch(ids, reqID, holdSnapshots, abortFn, false, false)
 		return err
 	}
 	if localCommitReadyFn != nil {
 		if err := localCommitReadyFn(ids); err != nil {
-			m.abortRequestedPeerFailoverBatch(ids, reqID, holdSnapshots, abortFn, false)
+			m.abortRequestedPeerFailoverBatch(ids, reqID, holdSnapshots, abortFn, false, false)
 			return err
 		}
 	}
 	if err := commitFn(ids, reqID); err != nil {
-		m.abortRequestedPeerFailoverBatch(ids, reqID, holdSnapshots, abortFn, false)
+		m.abortRequestedPeerFailoverBatch(ids, reqID, holdSnapshots, abortFn, false, false)
 		return err
 	}
 	m.notePeerTransferCommittedBatch(ids)
@@ -2642,7 +2698,7 @@ func (m *Manager) commitRequestedPeerFailoverBatch(rgIDs []int, reqID uint64) er
 	return nil
 }
 
-func (m *Manager) abortRequestedPeerFailoverBatch(rgIDs []int, reqID uint64, holds map[int]operatorHoldSnapshot, abortFn func(rgIDs []int, reqID uint64) error, fenceUntilOwnerPrimary bool) {
+func (m *Manager) abortRequestedPeerFailoverBatch(rgIDs []int, reqID uint64, holds map[int]operatorHoldSnapshot, abortFn func(rgIDs []int, reqID uint64) error, fenceUntilOwnerPrimary bool, ackedFailure bool) {
 	// #16818: batch form of abortRequestedPeerFailover — the election must
 	// run unconditionally so the aborted-marker arm demotes every RG the
 	// batch commit promoted, whatever snapshot the override restore left.
@@ -2650,18 +2706,11 @@ func (m *Manager) abortRequestedPeerFailoverBatch(rgIDs []int, reqID uint64, hol
 	// restored secondary heartbeats; post-commit aborts use the legacy
 	// hold-only expiry.
 	m.mu.Lock()
+	now := time.Now()
 	for _, rgID := range rgIDs {
 		m.abortedPeerTransferReqID[rgID] = reqID
 		if fenceUntilOwnerPrimary {
-			peerFence := abortedPeerTransferFence{}
-			if peerGroup, ok := m.peerGroups[rgID]; ok {
-				peerFence = abortedPeerTransferFence{
-					heartbeatSession:  peerGroup.heartbeatSession,
-					heartbeatSequence: peerGroup.heartbeatSequence,
-					sawHold:           peerGroup.State == StateSecondaryHold,
-				}
-			}
-			m.abortedPeerTransferFence[rgID] = peerFence
+			m.armAbortedPeerTransferFenceLocked(rgID, ackedFailure, now)
 		} else {
 			delete(m.abortedPeerTransferFence, rgID)
 		}
@@ -2898,8 +2947,10 @@ func (m *Manager) applyTransferCommitOverridesOnPeerStateLocked(newPeerGroups ma
 	// advertises the hold they were recorded against. #17713 distinguishes a
 	// failed pre-commit fence: an ordinary-secondary owner-restoration
 	// heartbeat does not prove the owner reclaimed PRIMARY, so that marker
-	// remains until a newer PRIMARY follows an observed hold, a committed new
-	// transfer, reset, peer loss, or RG removal resolves the epoch.
+	// remains until a newer PRIMARY follows an observed hold, an explicit
+	// owner refusal/failure ACK is confirmed by fresh PRIMARY heartbeats
+	// (#19345), or a committed new transfer, reset, peer loss, or RG removal
+	// resolves the epoch.
 	for rgID := range m.abortedPeerTransferReqID {
 		peerGroup, ok := newPeerGroups[rgID]
 		fence, fenced := m.abortedPeerTransferFence[rgID]
@@ -2907,16 +2958,39 @@ func (m *Manager) applyTransferCommitOverridesOnPeerStateLocked(newPeerGroups ma
 			if ok && peerGroup.heartbeatSession != 0 &&
 				(peerGroup.heartbeatSession != fence.heartbeatSession ||
 					peerGroup.heartbeatSequence > fence.heartbeatSequence) {
+				fence.heartbeatSession = peerGroup.heartbeatSession
+				fence.heartbeatSequence = peerGroup.heartbeatSequence
 				switch peerGroup.State {
 				case StateSecondaryHold:
-					fence.heartbeatSession = peerGroup.heartbeatSession
-					fence.heartbeatSequence = peerGroup.heartbeatSequence
 					fence.sawHold = true
+					fence.primaryConfirmations = 0
 					m.abortedPeerTransferFence[rgID] = fence
 				case StatePrimary:
 					if fence.sawHold {
 						m.clearAbortedPeerTransferLocked(rgID)
+						break
 					}
+					if fence.ackedFailure {
+						activeSender := fence.armedWithSender || m.hbSender != nil || m.hbReceiver != nil
+						settled := !fence.armedAt.IsZero() && now.Sub(fence.armedAt) >= m.abortedFencePrimarySettleLocked()
+						if !activeSender || settled {
+							fence.primaryConfirmations++
+						}
+						echoProven := peerGroup.heartbeatEchoSession != 0 &&
+							peerGroup.heartbeatEchoSession == fence.armedLocalSession &&
+							peerGroup.heartbeatEchoSequence > fence.armedLocalSeq &&
+							peerGroup.heartbeatEchoSequence <= m.hbCounter.Load()
+						unidirectionalConfirmed := !activeSender && fence.primaryConfirmations >= 2
+						settleConfirmed := activeSender && settled && fence.primaryConfirmations >= 2
+						if echoProven || unidirectionalConfirmed || settleConfirmed {
+							m.clearAbortedPeerTransferLocked(rgID)
+							break
+						}
+					}
+					m.abortedPeerTransferFence[rgID] = fence
+				default:
+					fence.primaryConfirmations = 0
+					m.abortedPeerTransferFence[rgID] = fence
 				}
 			}
 			continue

@@ -40,6 +40,7 @@ func (m *Manager) FormatStatus() string {
 		peerGroups[k] = v
 	}
 	transferRetries := m.abortedTransferRetryStatusLocked(time.Now()) // #18715
+	transferFences := m.abortedTransferFenceStatusLocked()            // #19345
 	m.mu.RUnlock()
 
 	var b strings.Builder
@@ -184,6 +185,13 @@ func (m *Manager) FormatStatus() string {
 		// move later on its own. Indented sub-line below the node row (#8206).
 		if retry, ok := transferRetries[rg.GroupID]; ok {
 			fmt.Fprintf(&b, "  Transfer retry: %s\n", retry)
+		}
+		// #19345: surface any active aborted-transfer promotion fence even
+		// when no #18715 retry chain is running (e.g. peer still primary
+		// after a timed-out or refused request). Indented sub-line below the
+		// node row (#8206).
+		if fence, ok := transferFences[rg.GroupID]; ok {
+			fmt.Fprintf(&b, "  Transfer fence: %s\n", fence)
 		}
 		// #7367: the forwarding sub-line. Placed AFTER the local node row and
 		// the two existing sub-lines, and indented, because the render is parsed
@@ -350,6 +358,7 @@ func (m *Manager) FormatInformation() string {
 	if m.kernelUpgradeHold {
 		kernelHold = m.kernelUpgradeHoldReason
 	}
+	transferFences := m.abortedTransferFenceStatusLocked() // #19345
 	m.mu.RUnlock()
 
 	states := m.GroupStates()
@@ -487,6 +496,9 @@ func (m *Manager) FormatInformation() string {
 				reasons = strings.Join(rg.TransferReadinessReasons, ", ")
 			}
 			fmt.Fprintf(&b, "  Transfer ready: no (%s)\n", reasons)
+		}
+		if fence, ok := transferFences[rg.GroupID]; ok {
+			fmt.Fprintf(&b, "  Transfer fence: %s\n", fence)
 		}
 		if len(rg.MonitorFails) > 0 {
 			fmt.Fprintf(&b, "  Monitor failures: %s\n", strings.Join(rg.MonitorFails, ", "))
