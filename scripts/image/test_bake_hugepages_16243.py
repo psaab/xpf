@@ -331,10 +331,14 @@ class HugepagesOverrideTests(unittest.TestCase):
             bake.effective_hugepages(_hugepages_write(calls[0])), 2400)
 
     def test_parse_hugepages_arg(self):
+        # #19555: --hugepages is the explicit large-ring rig override (>=1440)
+        # and fails fast before building .deb; values in 90..1439 used to pass
+        # here only to die later in hugepages_conf() after building .deb.
         self.assertEqual(bake.parse_hugepages_arg("1440"), 1440)
-        self.assertEqual(bake.parse_hugepages_arg("90"), 90)
-        for bad in ("", "abc", "0x5A0", "+1440", "-1440", "1440 ",
-                    " 1440", "1_440", "89", "0"):
+        self.assertEqual(bake.parse_hugepages_arg("2400"), 2400)
+        for bad in ("", "abc", "0x5A0", "01440", "+1440", "-1440", "1440 ",
+                    " 1440", "1_440", "0", "89", "90", "91", "600", "1439",
+                    str(2**64), "1" + "0" * 20):
             with self.subTest(bad=bad):
                 with self.assertRaises(SystemExit):
                     bake.parse_hugepages_arg(bad)

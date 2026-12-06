@@ -232,8 +232,12 @@ topology (3 candidates × 6 queues = 18 bindings) needs `1440`; a
 30-binding box needs 2400. Provision it one of two ways:
 
 - **Rig image**: bake with `scripts/image/bake.py --hugepages 1440`
-  (or your sized value). The bake refuses an override below the
-  reference large-ring pool, so a short pool cannot bake silently.
+  (or your sized value). The bake fails fast before building the `.deb` if
+  the override is below the reference large-ring pool (`1440`), records
+  `hugepages: <N>` in `xpf-<ver>.manifest`, and passes that provenance to
+  `validate.py` so the Tier-1 gate sizes its VM memory and Scenario A
+  memory-floor bound for the rig pool (`validated: true`, signable without
+  `--skip-validate`, #19555).
 - **Running appliance**: edit `/etc/sysctl.d/99-xpf-hugepages.conf`,
   then apply and restart:
 

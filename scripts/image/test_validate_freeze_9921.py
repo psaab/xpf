@@ -123,24 +123,38 @@ class FreezeTests(unittest.TestCase):
         sums = os.path.join(self.dir, "x.SHA256SUMS")
         Path(sums).write_text("00  x\n")
         Path(sums + ".minisig").write_text("sig\n")
-        seen = []
+        verified_maps = []
+        hashed = []
+        real_sha = validate.sign.sha256_file
+        expected_map = {
+            os.path.basename(q): real_sha(q),
+            os.path.basename(m): real_sha(m),
+        }
 
-        def fake_verify(path, manifest, sig, pubkey_path=None):
-            seen.append((path, manifest, sig))
-            return "0" * 64
+        def fake_verify_map(manifest, sig, pubkey_path=None):
+            verified_maps.append((manifest, sig))
+            return dict(expected_map)
+
+        def spy_sha(path):
+            hashed.append(path)
+            return real_sha(path)
 
         h = self._harness(q, m, verify_sig=True)
-        with mock.patch.object(validate.sign, "verify_image_artifact",
-                               side_effect=fake_verify):
+        with mock.patch.object(validate.sign, "verify_manifest_map",
+                               side_effect=fake_verify_map), \
+                mock.patch.object(validate.sign, "sha256_file",
+                                  side_effect=spy_sha):
             h.verify_signatures()
-        # Manifests found next-to-LIVE (staging holds none), frozen bytes
-        # verified against them.
-        self.assertEqual(len(seen), 2)
-        self.assertEqual(seen[0][1], sums)
-        self.assertTrue(seen[0][0].startswith(h.work + os.sep), seen)
-        self.assertTrue(seen[1][0].startswith(h.work + os.sep), seen)
-        self.assertEqual(os.path.basename(seen[0][0]), os.path.basename(q))
-        self.assertEqual(os.path.basename(seen[1][0]), os.path.basename(m))
+        # Manifests found next-to-LIVE (staging holds none), verified ONCE
+        # per candidate, and frozen bytes hashed against that map.
+        self.assertEqual(verified_maps, [(sums, sums + ".minisig")])
+        # freeze_artifacts() logs sha256 of frozen files, then verify_signatures
+        # hashes the same frozen files — never the live paths.
+        self.assertTrue(all(p.startswith(h.work + os.sep) for p in hashed),
+                        hashed)
+        self.assertEqual(
+            [os.path.basename(p) for p in hashed[-2:]],
+            [os.path.basename(q), os.path.basename(m)])
 
     def test_import_uses_frozen_without_prefreeze(self):
         q, m = _live_pair(self.dir)

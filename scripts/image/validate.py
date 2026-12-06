@@ -35,7 +35,7 @@ never the shared loss cluster) and proves the first-boot contract:
      rather than presented as Secure Boot proof (#6497).
 
 Usage:
-  validate.py --qcow2 <img> --metadata <tar.gz> [a|b|c|d|e|q|all]
+  validate.py --qcow2 <img> --metadata <tar.gz> [--manifest <file>] [a|b|c|d|e|q|all]
 """
 
 import argparse
@@ -658,23 +658,135 @@ def _kernel_hold_verdict(installed, held):
                   f"({', '.join(inst)})")
 
 
-# ── default-pool memory floor (#16455) ───────────────────────────────
-# The Tier-1 gate boots the baked image in a 2 GiB VM (launch()). Before
-# #16455 the image carried vm.nr_hugepages = 1440 (2.8 GiB) in
-# /etc/sysctl.d, applied by systemd-sysctl at boot: the guest booted
-# into OOM kills, so the gate either failed or ran unrepresentatively,
-# and a 4 GiB appliance kept only ~620 MiB for everything else. The
-# shipped pool is now the default-ring pool (bake.DEFAULT_HUGEPAGES,
-# 90 pages = 180 MiB). This verdict is the other half of that fix: the
-# guest must show HugePages_Total at most what ring-entries 1024 needs
-# (the acceptance bound) AND at least 1 GiB of MemAvailable in the
-# 2 GiB gate VM before the scenario claims a usable appliance. Both
-# readings come from ONE /proc/meminfo read; a missing or unparseable
-# field is a FAIL, never a pass -- a gate that cannot observe the
-# property it exists to assert has not asserted it.
+# ── memory floor & hugepage pool provenance (#16455, #19555) ──────────
+# Default images ship ONLY the default-ring hugepage pool (90 pages =
+# 180 MiB, 5 pages x 18 reference bindings at ring-entries 1024) and
+# boot inside a 2 GiB Tier-1 VM so a regression shipping a large pool
+# OOMs/starves the gate VM (#16455). Rig images baked with
+# `bake.py --hugepages N` (N >= 1440, e.g. 1440 = 2880 MiB for
+# ring-entries 16384) record `hugepages: N` in xpf-<ver>.manifest
+# (#19555). validate.py reads that explicit provenance (verified against
+# the signed SHA256SUMS whenever signatures are present) to size the
+# Tier-1 VM with >= 2 GiB of non-hugepage headroom above N * 2 MiB and
+# to set `_memory_floor_verdict`'s upper bound to N, while keeping
+# default images (no manifest, omitted field, or `hugepages: 90`)
+# strictly pinned to 90 / 2 GiB.
+#
+# Deliberately NOT imported from bake.py: validate.py never imports the
+# bake, and keeping the literal here means raising the shipped default in
+# bake.py/conf without raising this gate fails the Tier-1 boot and the
+# cross-pin unit test (test_validate_memory_floor_16455.py).
+_DEFAULT_HUGEPAGES = 90
+_RIG_HUGEPAGES_MIN = 1440
+# Shared upper sanity cap (65536 x 2 MiB = 128 GiB), cross-pinned with
+# bake.HUGEPAGES_MAX so absurd/tampered manifests fail closed before sizing
+# multi-TiB VMs or overflowing QEMU `-m` (#19555).
+_RIG_HUGEPAGES_MAX = 65536
+_DEFAULT_VM_MEMORY_GIB = 2
+_RIG_VM_HEADROOM_MIB = 2048
+
+# Disallowed ASCII control chars (outside tab/LF/CR) and Unicode line
+# separators that splitlines() treats as line breaks (#19555).
+_MANIFEST_BAD_LINE_CHARS = frozenset("\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
 MEMINFO_PROBE = "cat /proc/meminfo"
-#: MemAvailable floor for the 2 GiB Tier-1 VM, in KiB (1 GiB).
+#: MemAvailable floor for the Tier-1 VM, in KiB (1 GiB).
 MEM_AVAILABLE_FLOOR_KIB = 1024 * 1024
+
+
+def _resolve_sibling_manifest(qcow2_path):
+    """Return the sibling `<stem>.manifest` next to a `.qcow2` if it exists."""
+    if not qcow2_path or not qcow2_path.endswith(".qcow2"):
+        return None
+    candidate = qcow2_path[:-len(".qcow2")] + ".manifest"
+    return candidate if os.path.lexists(candidate) else None
+
+
+def _parse_manifest_hugepages(manifest_text):
+    """Parse the baked hugepage pool from an xpf-<ver>.manifest sidecar.
+
+    Returns an integer page count (2 MiB pages):
+      - `None` or a manifest omitting `hugepages` (pre-#19555 sidecar):
+        returns `_DEFAULT_HUGEPAGES` (90) for backward compatibility.
+      - `hugepages: 90`: valid default-ring image -> 90.
+      - `hugepages: N` with `1440 <= N <= 65536`: valid rig image -> N.
+
+    Aligns line splitting with `sign.parse_sidecar_fields()` (`splitlines()`),
+    and fails closed (raises ValueError) on disallowed control/Unicode
+    line-break characters, Unicode whitespace around `hugepages` keys or
+    values, duplicate `hugepages` keys, non-canonical spellings (leading
+    zeros, signs, hex, underscores, non-ASCII digits, trailing comments),
+    case-spoofed keys, or out-of-range values (0..89, 91..1439, or >65536).
+    """
+    if manifest_text is None:
+        return _DEFAULT_HUGEPAGES
+    for ch in manifest_text:
+        if (ch in _MANIFEST_BAD_LINE_CHARS
+                or (ord(ch) < 0x20 and ch not in "\t\r\n")):
+            raise ValueError(
+                f"manifest contains disallowed control or line-break char "
+                f"U+{ord(ch):04X} (#19555)")
+    matches = []
+    for raw_line in manifest_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, value = raw_line.split(":", 1)
+        k_stripped = key.strip()
+        if k_stripped.lower() != "hugepages":
+            continue
+        if not raw_line.isascii():
+            raise ValueError(
+                f"non-ASCII character in hugepages manifest line "
+                f"{raw_line!r} (#19555)")
+        if k_stripped != "hugepages":
+            raise ValueError(
+                f"malformed hugepages manifest key {k_stripped!r}; expected "
+                "'hugepages' (#19555)")
+        matches.append(value.strip(" \t"))
+    if not matches:
+        return _DEFAULT_HUGEPAGES
+    if len(matches) > 1:
+        raise ValueError(
+            f"duplicate hugepages field in manifest ({matches!r}) — "
+            "ambiguous or tampered provenance (#19555)")
+    raw = matches[0]
+    if (not raw or not raw.isascii()
+            or not re.fullmatch(r"[1-9][0-9]*", raw)
+            or len(raw) > 20):
+        raise ValueError(
+            f"malformed hugepages value {raw!r} in manifest — expected a "
+            "plain decimal page count (#19555)")
+    pages = int(raw)
+    if pages > _RIG_HUGEPAGES_MAX:
+        raise ValueError(
+            f"hugepages value {pages} in manifest exceeds the "
+            f"{_RIG_HUGEPAGES_MAX}-page ({_RIG_HUGEPAGES_MAX * 2 // 1024} "
+            "GiB) rig pool cap (#19555)")
+    if pages != _DEFAULT_HUGEPAGES and pages < _RIG_HUGEPAGES_MIN:
+        raise ValueError(
+            f"invalid hugepages value {pages} in manifest: expected "
+            f"{_DEFAULT_HUGEPAGES} (default) or "
+            f"{_RIG_HUGEPAGES_MIN}..{_RIG_HUGEPAGES_MAX} (rig image) "
+            "(#19555)")
+    return pages
+
+
+def _vm_memory_gib(expected_hugepages):
+    """Size the Tier-1 validation VM in whole GiB (#16455, #19555).
+
+    Default images (<= 90 pages = 180 MiB) stay pinned to 2 GiB so a
+    regression shipping a large pool still starves/OOMs the gate VM.
+    Rig images with explicit hugepage pool N (>= 1440) get
+    ceil((N * 2 MiB + 2048 MiB) / 1024 MiB) GiB — always at least 2 GiB
+    of non-hugepage OS/daemon headroom above the reserved 2 MiB pool so
+    the guest boots cleanly and the MemAvailable >= 1 GiB floor remains
+    a real check.
+    """
+    if expected_hugepages <= _DEFAULT_HUGEPAGES:
+        return _DEFAULT_VM_MEMORY_GIB
+    pool_mib = expected_hugepages * 2
+    return (pool_mib + _RIG_VM_HEADROOM_MIB + 1023) // 1024
 
 
 def _meminfo_kib(meminfo_text, field):
@@ -692,19 +804,23 @@ def _meminfo_pages(meminfo_text, field):
 
 
 def _memory_floor_verdict(meminfo_text, max_hugepages,
-                          floor_kib=MEM_AVAILABLE_FLOOR_KIB):
-    """Pure verdict over the guest's /proc/meminfo: is the default-ring
-    pool the only hugepage reservation, and is memory still usable?
-    Returns (ok, reason).
+                          floor_kib=MEM_AVAILABLE_FLOOR_KIB,
+                          vm_memory_gib=None):
+    """Pure verdict over the guest's /proc/meminfo: is the reserved hugepage
+    pool within the expected bound (`max_hugepages`), and is memory still
+    usable? Returns (ok, reason).
 
-    `max_hugepages` is bake.DEFAULT_HUGEPAGES -- what ring-entries 1024
-    needs on the reference topology. HugePages_Total above it means a
-    large-ring (or larger) pool shipped as the default again (#16455);
-    MemAvailable below `floor_kib` in the 2 GiB gate VM means the boot
-    is already memory-starved before any scenario workload runs.
-    Unreadable fields FAIL: the pre-#16455 image is exactly the case
-    where this probe matters, and it must not pass unobserved.
+    For default images, `max_hugepages` is `_DEFAULT_HUGEPAGES` (90) in a
+    2 GiB VM: HugePages_Total above it means a large-ring (or larger) pool
+    shipped as the default again (#16455). For rig images with explicit
+    manifest provenance, `max_hugepages` is the baked rig pool N (>= 1440)
+    in a `_vm_memory_gib(N)` GiB VM (#19555). MemAvailable below `floor_kib`
+    means the boot is memory-starved before any scenario workload runs.
+    Unreadable fields FAIL: an unobserved reading must never pass.
     """
+    vm_gib = (_vm_memory_gib(max_hugepages)
+              if vm_memory_gib is None else vm_memory_gib)
+    is_default_pool = max_hugepages <= _DEFAULT_HUGEPAGES
     total = _meminfo_pages(meminfo_text, "HugePages_Total")
     if total is None:
         return False, ("could not observe HugePages_Total in the guest "
@@ -712,14 +828,26 @@ def _memory_floor_verdict(meminfo_text, max_hugepages,
                        "reserved is unobserved, which is not the same "
                        "as small (#16455)")
     if total > max_hugepages:
-        return False, (f"HugePages_Total={total} exceeds the "
-                       f"default-ring pool of {max_hugepages} pages "
-                       f"({max_hugepages * 2} MiB) -- a large-ring pool "
-                       "shipped as the default again; at 2 MiB/page this "
-                       "pool alone withholds "
-                       f"{total * 2} MiB from ordinary allocation "
-                       "(#16455: the 1440-page default OOM-killed the "
-                       "2 GiB gate VM)")
+        if is_default_pool:
+            return False, (f"HugePages_Total={total} exceeds the "
+                           f"default-ring pool of {max_hugepages} pages "
+                           f"({max_hugepages * 2} MiB) -- a large-ring pool "
+                           "shipped as the default again; at 2 MiB/page this "
+                           "pool alone withholds "
+                           f"{total * 2} MiB from ordinary allocation "
+                           "(#16455: the 1440-page default OOM-killed the "
+                           "2 GiB gate VM)")
+        return False, (f"HugePages_Total={total} exceeds the manifest "
+                       f"rig hugepage pool of {max_hugepages} pages "
+                       f"({max_hugepages * 2} MiB) -- at 2 MiB/page this "
+                       f"pool alone withholds {total * 2} MiB from ordinary "
+                       "allocation (#19555)")
+    if not is_default_pool and total < max_hugepages:
+        return False, (f"HugePages_Total={total} is below the manifest "
+                       f"rig hugepage pool of {max_hugepages} pages "
+                       f"({max_hugepages * 2} MiB) -- the rig image failed "
+                       "to reserve its configured large-ring pool at boot "
+                       "(#19555)")
     avail = _meminfo_kib(meminfo_text, "MemAvailable")
     if avail is None:
         return False, ("could not observe MemAvailable in the guest "
@@ -729,11 +857,15 @@ def _memory_floor_verdict(meminfo_text, max_hugepages,
     if avail < floor_kib:
         return False, (f"MemAvailable={avail} KiB "
                        f"({avail // 1024} MiB) is below the "
-                       f"{floor_kib // 1024} MiB floor in the 2 GiB "
+                       f"{floor_kib // 1024} MiB floor in the {vm_gib} GiB "
                        "Tier-1 VM -- the baked image boots memory-"
                        "starved before any xpf service starts (#16455)")
-    return True, (f"HugePages_Total={total} (<= {max_hugepages} "
-                  f"default-ring pages), MemAvailable={avail} KiB "
+    if is_default_pool:
+        return True, (f"HugePages_Total={total} (<= {max_hugepages} "
+                      f"default-ring pages), MemAvailable={avail} KiB "
+                      f"(>= {floor_kib} KiB floor)")
+    return True, (f"HugePages_Total={total} (== {max_hugepages} "
+                  f"rig-pool pages), MemAvailable={avail} KiB "
                   f"(>= {floor_kib} KiB floor)")
 
 
@@ -1100,7 +1232,7 @@ def guest_absent(inst, path, runner=None):
 
 class Harness:
     def __init__(self, qcow2, metadata, net, keep, verify_sig=True,
-                 runner=None, popen=None):
+                 runner=None, popen=None, manifest=None):
         self.qcow2, self.metadata, self.net, self.keep = qcow2, metadata, net, keep
         # #16196 command-runner seam. `runner` is one callable with
         # `subprocess.run` semantics (runner(argv, **kwargs)); None means the
@@ -1116,9 +1248,17 @@ class Harness:
         self.verify_sig = verify_sig
         # Live source paths, kept for signed-manifest lookup (the *.SHA256SUMS
         # sit next to the live files, not the staging dir). freeze_artifacts()
-        # repoints self.qcow2/self.metadata at the staged copies; _frozen
-        # guards its idempotence.
+        # repoints self.qcow2/self.metadata/self.manifest at the staged copies;
+        # _frozen guards its idempotence.
         self.qcow2_src, self.metadata_src = qcow2, metadata
+        # #19555: optional provenance sidecar (xpf-<ver>.manifest). Explicit
+        # --manifest wins (used by bake.py because the frozen qcow2 sits in a
+        # private work dir away from dist/); standalone runs auto-discover a
+        # sibling <stem>.manifest next to --qcow2 when present.
+        self.manifest_src = (manifest if manifest is not None
+                             else _resolve_sibling_manifest(qcow2))
+        self.manifest = self.manifest_src
+        self._expected_hugepages = None
         self._frozen = False
         self.created_net = False
         self.instances = []
@@ -1223,9 +1363,35 @@ class Harness:
             self._incus("network", "set", self.net, "dns.mode=none", check=False,
                   capture=True)
 
+    def _load_expected_hugepages(self, path):
+        if path is None:
+            return _DEFAULT_HUGEPAGES
+        try:
+            with open(path, "r", encoding="utf-8", errors="strict",
+                      newline="") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError) as e:
+            fail(f"cannot read provenance manifest {path}: {e} (#19555)")
+        try:
+            return _parse_manifest_hugepages(text)
+        except ValueError as e:
+            fail(f"invalid provenance manifest {path}: {e}")
+
+    @property
+    def expected_hugepages(self):
+        if self._expected_hugepages is None:
+            self._expected_hugepages = self._load_expected_hugepages(
+                self.manifest)
+        return self._expected_hugepages
+
+    @property
+    def vm_memory_gib(self):
+        return _vm_memory_gib(self.expected_hugepages)
+
     def freeze_artifacts(self):
-        """Copy the qcow2 + metadata into private 0700 staging and repoint
-        every consumer at the staged copies (#9921 F-068 verify-then-freeze).
+        """Copy the qcow2 + metadata (and optional manifest sidecar) into
+        private 0700 staging and repoint every consumer at the staged copies
+        (#9921 F-068 verify-then-freeze).
 
         Before this, verify_signatures hashed the LIVE paths while import,
         the seal probes, and the QEMU leg re-opened those same re-openable
@@ -1246,8 +1412,26 @@ class Harness:
         if self._frozen:
             return
         os.chmod(self.work, 0o700)
-        for attr, src in (("qcow2", self.qcow2_src),
-                          ("metadata", self.metadata_src)):
+        # Stage and validate the small manifest sidecar BEFORE copying
+        # multi-GB qcow2 bytes so corrupt/tampered manifests fail fast (#19555).
+        if self.manifest_src is not None:
+            if not os.path.isfile(self.manifest_src):
+                fail(f"cannot freeze {self.manifest_src}: not a regular file "
+                     "— refusing to validate an artifact the gate cannot pin "
+                     "down (#9921)")
+            dst = os.path.join(self.work, os.path.basename(self.manifest_src))
+            if os.path.exists(dst) or os.path.islink(dst):
+                fail(f"staging collision for {self.manifest_src}: {dst} "
+                     "already exists — refusing to validate an ambiguous "
+                     "artifact set (#9921)")
+            shutil.copyfile(self.manifest_src, dst)
+            self.manifest = dst
+            self._expected_hugepages = self._load_expected_hugepages(
+                self.manifest)
+        else:
+            self._expected_hugepages = _DEFAULT_HUGEPAGES
+        for attr, src in (("metadata", self.metadata_src),
+                          ("qcow2", self.qcow2_src)):
             if not os.path.isfile(src):
                 fail(f"cannot freeze {src}: not a regular file — refusing to "
                      "validate an artifact the gate cannot pin down (#9921)")
@@ -1257,19 +1441,27 @@ class Harness:
                      "refusing to validate an ambiguous artifact set (#9921)")
             shutil.copyfile(src, dst)
             setattr(self, attr, dst)
+        manifest_note = (
+            f" {os.path.basename(self.manifest)} "
+            f"sha256:{sign.sha256_file(self.manifest)} "
+            f"(hugepages={self._expected_hugepages}, "
+            f"vm_memory={self.vm_memory_gib}GiB)"
+            if self.manifest is not None else ""
+        )
         info(f"froze gate inputs in {self.work}: "
              f"{os.path.basename(self.qcow2)} "
              f"sha256:{sign.sha256_file(self.qcow2)} "
              f"{os.path.basename(self.metadata)} "
-             f"sha256:{sign.sha256_file(self.metadata)}")
+             f"sha256:{sign.sha256_file(self.metadata)}{manifest_note}")
         self._frozen = True
 
     def verify_signatures(self):
-        """Verify the EXACT qcow2 + metadata files against the signed
-        per-version manifest sitting next to them (#1924 §5.2). Per-file:
-        each artifact's hash is checked against the signed manifest entry for
-        its basename. Default ON when a .minisig is present; --no-verify-sig
-        opts out for a local dev bake that skipped signing."""
+        """Verify the EXACT qcow2 + metadata (and manifest sidecar, when
+        present) against the signed per-version manifest sitting next to them
+        (#1924 §5.2, #19555). Per-file: each artifact's hash is checked
+        against the signed manifest entry for its basename. Default ON when a
+        .minisig is present; --no-verify-sig opts out for a local dev bake
+        that skipped signing."""
         # Freeze FIRST, before the no-verify early return: import and the
         # scenarios consume these paths in every mode (#9921 F-068).
         self.freeze_artifacts()
@@ -1286,27 +1478,49 @@ class Harness:
             info("no signed manifest next to the artifacts — skipping "
                  "signature verification (dev bake; use --verify-sig to force)")
             return
-        # Bind BOTH consumed files to the SAME signed manifest (AGY-A3): a
-        # mismatched pair (qcow2 from v2's manifest, metadata from v1's) must
-        # NOT pass. Find the single manifest that authenticates both; if none
-        # does, fail.
+        # Bind ALL consumed files (qcow2, metadata, and provenance manifest
+        # when present) to ONE verified SHA256SUMS map per candidate (AGY-A3,
+        # #19555): verifies the signature ONCE per candidate rather than
+        # re-reading live SHA256SUMS/.minisig across a multi-GB qcow2 hash,
+        # and refuses any mismatched pair or unsigned/tampered sidecar.
+        artifacts = [self.qcow2, self.metadata]
+        if self.manifest is not None:
+            artifacts.append(self.manifest)
         chosen = None
         last_err = None
-        for manifest in sigs:
-            sig = manifest + ".minisig"
+        for sums_path in sigs:
+            sig = sums_path + ".minisig"
             try:
-                sign.verify_image_artifact(self.qcow2, manifest, sig)
-                sign.verify_image_artifact(self.metadata, manifest, sig)
-                chosen = manifest
+                verified_map = sign.verify_manifest_map(sums_path, sig)
+                for path in artifacts:
+                    base = os.path.basename(path)
+                    expected = verified_map.get(base)
+                    if expected is None:
+                        raise sign.SignError(
+                            f"{base} is not listed in the signed manifest "
+                            f"{os.path.basename(sums_path)} — refusing to "
+                            "trust it.")
+                    actual = sign.sha256_file(path)
+                    if actual != expected:
+                        raise sign.SignError(
+                            f"{base}: SHA256 MISMATCH — manifest {expected}, "
+                            f"actual {actual}. The file does not match the "
+                            "signed checksum.")
+                chosen = sums_path
                 break
             except sign.SignError as e:
                 last_err = e
         if not chosen:
+            extra = (f" + {os.path.basename(self.manifest)}"
+                     if self.manifest is not None else "")
             fail("image signature verification FAILED — no single signed "
-                 f"manifest authenticates both {os.path.basename(self.qcow2)} and "
-                 f"{os.path.basename(self.metadata)}: {last_err}")
+                 f"manifest authenticates {os.path.basename(self.qcow2)} + "
+                 f"{os.path.basename(self.metadata)}{extra}: {last_err}")
+        extra = (f" + {os.path.basename(self.manifest)}"
+                 if self.manifest is not None else "")
         info(f"signature OK: {os.path.basename(self.qcow2)} + "
-             f"{os.path.basename(self.metadata)} (manifest {os.path.basename(chosen)})")
+             f"{os.path.basename(self.metadata)}{extra} "
+             f"(manifest {os.path.basename(chosen)})")
 
     def assert_image_sealed(self):
         """Assert the exported qcow2 carries NO per-device identity (#6547).
@@ -1398,7 +1612,7 @@ class Harness:
         # production posture is SB ON (test/incus/setup.sh:265-273, #1943), so
         # the gate states it.
         self._incus("init", self.alias, name, "--vm", "--network", self.net,
-              "-c", "limits.cpu=2", "-c", "limits.memory=2GiB",
+              "-c", "limits.cpu=2", "-c", f"limits.memory={self.vm_memory_gib}GiB",
               "-c", "security.secureboot=true",
               "-c", f"user.xpf-owner={self.run_id}", capture=True)
         # Register for teardown IMMEDIATELY after init, not after the device
@@ -1593,26 +1807,27 @@ class Harness:
         info(f"kernel hold: {reason}")
 
     def assert_memory_floor(self, inst):
-        """Assert the booted image's memory posture (#16455).
+        """Assert the booted image's memory posture (#16455, #19555).
 
-        Scenario A's VM is 2 GiB (launch()). The pre-#16455 image
-        reserved 1440 hugepages (2.8 GiB) at boot via
-        /etc/sysctl.d/99-xpf-hugepages.conf and OOM-killed in this
-        gate; the fixed image reserves only the default-ring pool.
-        The bound is the literal 90-page default-ring pool (5 pages x
-        18 reference bindings at ring-entries 1024) -- deliberately
-        NOT imported from bake.py: validate.py never imports the bake,
-        and a literal here means raising the shipped default in
-        bake.py/conf without raising this gate fails the Tier-1 boot
-        instead of silently following the regression. Keep in sync
-        with bake.DEFAULT_HUGEPAGES and the repo conf; the hermetic
-        test (test_validate_memory_floor_16455.py) pins both sides.
+        Default images boot in a 2 GiB VM and stay strictly pinned to
+        _DEFAULT_HUGEPAGES (90 = 5 pages x 18 reference bindings at
+        ring-entries 1024), catching any regression that ships a large
+        pool by default. Rig images baked with `bake.py --hugepages N`
+        carry explicit `hugepages: N` provenance in xpf-<ver>.manifest:
+        launch() sizes the VM to _vm_memory_gib(N) GiB and this assertion
+        checks HugePages_Total == N (neither over- nor under-reserved)
+        alongside the MemAvailable >= 1 GiB floor.
         """
+        bound = self.expected_hugepages
+        vm_gib = self.vm_memory_gib
         meminfo = self.guest(inst, "sh", "-c", MEMINFO_PROBE,
                              check=False, capture=True).stdout
-        ok, reason = _memory_floor_verdict(meminfo, 90)
+        ok, reason = _memory_floor_verdict(meminfo, bound,
+                                           vm_memory_gib=vm_gib)
         if not ok:
-            fail("default-pool memory floor assertion FAILED: " + reason)
+            label = ("default-pool" if bound <= _DEFAULT_HUGEPAGES
+                     else "rig-pool")
+            fail(f"{label} memory floor assertion FAILED: " + reason)
         info(f"memory floor: {reason}")
 
     def assert_day0_conf_perms(self, inst):
@@ -2216,7 +2431,7 @@ class Harness:
         shutil.copyfile(ovmf_vars, vars_copy)
         serial = os.path.join(self.work, "qemu-serial.log")
         argv = [qsys, "-machine", "q35,accel=kvm", "-cpu", "host",
-                "-m", "2048", "-smp", "2", "-nographic",
+                "-m", str(self.vm_memory_gib * 1024), "-smp", "2", "-nographic",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
                 "-drive", f"if=pflash,format=raw,file={vars_copy}",
                 # snapshot=on: never mutate the artifact under test.
@@ -2335,6 +2550,11 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--qcow2", required=True)
     p.add_argument("--metadata", required=True)
+    p.add_argument("--manifest", default=None,
+                   help="xpf-<ver>.manifest provenance sidecar (reads baked "
+                        "hugepages for rig-image VM sizing and Scenario A "
+                        "memory-floor bound; defaults to sibling "
+                        "<qcow2-stem>.manifest when present, else 90 / 2GiB)")
     p.add_argument("--keep", action="store_true")
     p.add_argument("--seal-only", action="store_true",
                    help="verify the offline image seal without booting scenarios")
@@ -2359,8 +2579,12 @@ def main():
         fail(f"--qcow2 not found: {a.qcow2}")
     if not os.path.isfile(a.metadata):
         fail(f"--metadata not found: {a.metadata}")
+    if a.manifest is not None and not os.path.isfile(a.manifest):
+        fail(f"--manifest not found: {a.manifest}")
     net = os.environ.get("XPF_VALIDATE_NETWORK", "xpf-image-net")
-    h = Harness(a.qcow2, a.metadata, net, a.keep, a.verify_sig)
+    harness_kwargs = {"manifest": a.manifest} if a.manifest is not None else {}
+    h = Harness(a.qcow2, a.metadata, net, a.keep, a.verify_sig,
+                **harness_kwargs)
     try:
         # #9921 F-068: freeze the gate inputs before ANY artifact read (seal
         # is first). Idempotent; seal/verify also freeze defensively.

@@ -135,13 +135,24 @@ class MemoryFloorWiringTests(unittest.TestCase):
         self.assertIn("self.assert_memory_floor(", body)
 
     def test_gate_bound_matches_the_shipped_default(self):
-        # The literal 90 in validate.py, bake's DEFAULT_HUGEPAGES, and
-        # the repo conf's effective pool must agree; raising any one
-        # without the others is the #16455 regression shape.
+        # The literal _DEFAULT_HUGEPAGES=90 in validate.py, bake's
+        # DEFAULT_HUGEPAGES, and the repo conf's effective pool must agree;
+        # raising any one without the others is the #16455 regression shape.
+        # Default images without rig provenance stay pinned to 90 / 2 GiB
+        # even after #19555 added explicit rig-manifest sizing.
+        self.assertEqual(validate._DEFAULT_HUGEPAGES, 90)
         self.assertEqual(bake.DEFAULT_HUGEPAGES, 90)
         self.assertEqual(bake.effective_hugepages(), 90)
-        body = self.SRC.split("def assert_memory_floor(self, inst):", 1)[1]
-        self.assertIn("_memory_floor_verdict(meminfo, 90)", body)
+        h = validate.Harness("img.qcow2", "meta.tar.gz", "unused-net", False,
+                             verify_sig=False)
+        self.addCleanup(lambda: __import__("shutil").rmtree(
+            h.work, ignore_errors=True))
+        self.assertEqual(h.expected_hugepages, 90)
+        self.assertEqual(h.vm_memory_gib, 2)
+        body = self.SRC.split("def assert_memory_floor(self, inst):", 1)[1].split(
+            "\n    def ", 1)[0]
+        self.assertIn("bound = self.expected_hugepages", body)
+        self.assertIn("_memory_floor_verdict(meminfo, bound", body)
 
 
 if __name__ == "__main__":

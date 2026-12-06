@@ -121,6 +121,26 @@ Before any scenario runs, the harness verifies the **image seal** on the
 exported artifact (#6547 — see below). It is a pre-scenario step, not a
 scenario, so a single-scenario run is gated by it too.
 
+**Hugepage pool & Tier-1 VM memory sizing (#16455, #19555).** `bake.py` records
+the baked 2 MiB hugepage pool as `hugepages: <N>` inside the signed
+`xpf-<ver>.manifest` sidecar (`90` for default images; `1440 <= N <= 65536`
+for rig images baked with `--hugepages N`, capped at `65536` pages = `128 GiB`),
+stages the sidecar in private `0700` staging alongside the qcow2 and metadata,
+and forwards the staged `--manifest` to `validate.py` (standalone runs
+auto-discover a sibling `<qcow2-stem>.manifest` when present, and verify all
+frozen artifacts against a single verified `SHA256SUMS` map whenever signatures
+exist). Default images (no manifest, omitted `hugepages`, or `hugepages: 90`)
+remain strictly pinned to a `2 GiB` Tier-1 VM and `HugePages_Total <= 90` +
+`MemAvailable >= 1 GiB` so a default-pool regression still fails loudly. Rig
+images with explicit `hugepages: N` (`1440 <= N <= 65536`) boot in a
+`ceil((N * 2 MiB + 2048 MiB) / 1024 MiB)` GiB Tier-1 VM (`5 GiB` for `1440`,
+`7 GiB` for `2400`) across both Incus and direct-QEMU legs and assert
+`HugePages_Total == N` (catching both over-reservation and boot-time sysctl
+shortfalls) alongside `MemAvailable >= 1 GiB`, so rig images pass the full
+Tier-1 gate and sign normally without `--skip-validate`. Malformed, duplicate,
+non-ASCII, or out-of-range (`< 90`, `91..1439`, or `> 65536`) `hugepages`
+manifest entries fail closed before copying the qcow2.
+
 **Pass:** `Validation complete.` with all selected scenarios PASS. Any
 `FAIL:` line blocks the bake.
 

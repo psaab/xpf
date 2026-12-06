@@ -157,6 +157,10 @@ NETWORKD_CONF_PATH = os.path.join(ROOT, "etc", "systemd", "networkd.conf.d",
 # documented floor for rig bakes, never a shipped default.
 DEFAULT_HUGEPAGES = 90
 HUGEPAGES_REFERENCE_LARGE_RING = 1440
+# Upper sanity cap for rig hugepage pools (65536 x 2 MiB = 128 GiB).
+# Shared and cross-pinned with validate._RIG_HUGEPAGES_MAX (#19555) so an
+# absurd value fails fast before requesting multi-TiB Tier-1 VMs.
+HUGEPAGES_MAX = 65536
 
 def hugepages_conf(conf_text=None, pages=None) -> str:
     """Return the UMEM hugepage reservation the bake will write.
@@ -382,6 +386,10 @@ def hugepages_conf(conf_text=None, pages=None) -> str:
             "Hugepage-backed bindings below N/N (#16243/#16455). Pass "
             "at least that value, sized as 80 x SUM min(rx_queues,16) "
             "over every binding candidate for a larger topology")
+    if pages > HUGEPAGES_MAX:
+        die(f"--hugepages {pages} exceeds the {HUGEPAGES_MAX}-page "
+            f"({HUGEPAGES_MAX * 2 // 1024} GiB) rig pool cap; refusing to "
+            "bake an unsupportable hugepage reservation (#19555)")
     # Render the override by rewriting ONLY the value bytes of the
     # effective (last surviving) vm.nr_hugepages assignment. Earlier
     # assignments for the key are dead at boot (later line wins), so a
@@ -505,23 +513,36 @@ def _render_hugepages_override(conf_text, pages: int) -> str:
 
 
 def parse_hugepages_arg(text: str) -> int:
-    """Parse the --hugepages CLI value: a plain decimal page count.
+    """Parse the --hugepages CLI value: a plain decimal rig page count.
 
-    Refuses anything that is not ASCII decimal digits (no sign, no
-    base prefix, no whitespace tricks the kernel grammar would read
-    differently) and any value below the shipped default pool: an
-    override exists to SIZE UP for large rings, never to shrink the
-    default-ring pool out from under a default-config image.
+    Refuses anything that is not canonical ASCII decimal digits (no sign,
+    no leading zero / octal ambiguity, no base prefix, no whitespace tricks
+    the kernel grammar would read differently, no >20-char / >=2**64 kernel
+    overflow) and any value below HUGEPAGES_REFERENCE_LARGE_RING (1440): an
+    explicit --hugepages override sizes a large-ring rig UP and must fail
+    fast before building the .deb rather than dying inside virt_customize
+    (#16455, #19555). Omit --hugepages to bake the default 90-page image.
     """
-    if not text or any(c not in "0123456789" for c in text):
+    if (not text or any(c not in "0123456789" for c in text)
+            or (len(text) > 1 and text[0] == "0") or len(text) > 20):
         die(f"--hugepages {text!r} is not a plain decimal page count; "
             "refusing to bake (#16455)")
     pages = int(text)
-    if pages < DEFAULT_HUGEPAGES:
-        die(f"--hugepages {pages} is below the shipped default pool "
-            f"({DEFAULT_HUGEPAGES} pages at ring-entries 1024); the "
-            "override sizes a large-ring rig UP, it never shrinks the "
-            "default pool (#16455)")
+    if pages >= 2**64:
+        die(f"--hugepages {text!r} overflows the kernel's unsigned long; "
+            "refusing to bake (#16455)")
+    if pages < HUGEPAGES_REFERENCE_LARGE_RING:
+        die(f"--hugepages {pages} is below "
+            f"{HUGEPAGES_REFERENCE_LARGE_RING} pages (80 x 18 bindings), "
+            "the reference ring-entries 16384 topology's pool; omit "
+            f"--hugepages to bake the default {DEFAULT_HUGEPAGES}-page "
+            "image, or pass at least "
+            f"{HUGEPAGES_REFERENCE_LARGE_RING} for a large-ring rig "
+            "(#16455, #19555)")
+    if pages > HUGEPAGES_MAX:
+        die(f"--hugepages {pages} exceeds the {HUGEPAGES_MAX}-page "
+            f"({HUGEPAGES_MAX * 2 // 1024} GiB) rig pool cap; refusing to "
+            "bake (#19555)")
     return pages
 
 
@@ -1488,12 +1509,17 @@ def virt_customize(work_qcow, xpf_deb, hugepages=None):
     run(argv)
 
 
-def validation_gate_step(skip_validate, qcow_out, meta_out):
+def validation_gate_step(skip_validate, qcow_out, meta_out, manifest=None):
     """Run the in-guest validation gate, or the mandatory offline seal gate.
 
     --skip-validate omits the in-guest boot matrix, not the #6547 check on the
     exported artifact. It returns false so provenance stays validated:false;
     only a complete validation pass makes the bake set eligible for signing.
+
+    When `manifest` is provided on the full gate path, it is forwarded to
+    validate.py via `--manifest` so rig images baked with `--hugepages N`
+    carry explicit hugepage provenance into Scenario A's VM memory sizing and
+    memory-floor check while default images stay pinned to 90 / 2 GiB (#19555).
     """
     if skip_validate:
         info("running mandatory offline image seal gate (#6547)...")
@@ -1506,9 +1532,12 @@ def validation_gate_step(skip_validate, qcow_out, meta_out):
         return False
     info("running validation gate (factory boot + in-guest verify-dataplane + "
          "valid/invalid day-0 drives)...")
-    if subprocess.run([sys.executable, os.path.join(HERE, "validate.py"),
-                       "--qcow2", qcow_out, "--metadata", meta_out,
-                       "all"]).returncode != 0:
+    cmd = [sys.executable, os.path.join(HERE, "validate.py"),
+           "--qcow2", qcow_out, "--metadata", meta_out]
+    if manifest is not None:
+        cmd.extend(["--manifest", manifest])
+    cmd.append("all")
+    if subprocess.run(cmd).returncode != 0:
         die("validation gate FAILED — artifacts are NOT publishable")
     return True
 
@@ -1657,16 +1686,18 @@ def finalize_artifacts(*, validate_step, sign_step):
     sign_step()
 
 
-def stage_artifacts_for_gate(work, qcow_out, meta_out):
-    """Copy the exported qcow2 + metadata into private 0700 staging inside
-    `work` (#9921 F-068 verify-then-freeze). Returns {live_path: staged_path}.
+def stage_artifacts_for_gate(work, qcow_out, meta_out, manifest=None):
+    """Copy the exported qcow2 + metadata (and optional manifest sidecar)
+    into private 0700 staging inside `work` (#9921 F-068 verify-then-freeze,
+    #19555). Returns {live_path: staged_path}.
 
     The gate (validate.py) runs for minutes on these paths while the bake's
     checksum manifest is hashed pre-gate and signed post-gate: without a
     freeze, a concurrent host writer during the gate window could make the
-    signed `validated: true` attest to never-validated bytes. The manifest is
-    hashed over the STAGED bytes (basenames preserved, so manifest lines are
-    unchanged), the gate runs on the staged paths, and
+    signed `validated: true` attest to never-validated bytes (or swap a live
+    manifest's `hugepages` field between hashing and validate.py reading it).
+    The manifest is hashed over the STAGED bytes (basenames preserved, so
+    manifest lines are unchanged), the gate runs on the staged paths, and
     assert_live_matches_manifest re-asserts live-vs-snapshot immediately
     before signing. Staging lives under `work`, so it is cleaned with the
     work dir (or retained under --keep-work for forensics).
@@ -1675,7 +1706,10 @@ def stage_artifacts_for_gate(work, qcow_out, meta_out):
     os.makedirs(stage, mode=0o700, exist_ok=True)
     os.chmod(stage, 0o700)
     mapping = {}
-    for live in (qcow_out, meta_out):
+    files_to_stage = [qcow_out, meta_out]
+    if manifest is not None:
+        files_to_stage.append(manifest)
+    for live in files_to_stage:
         staged = os.path.join(stage, os.path.basename(live))
         if os.path.exists(staged) or os.path.islink(staged):
             die(f"staging collision for {live}: {staged} already exists — "
@@ -1739,7 +1773,7 @@ def assert_live_matches_manifest(live_files, sums_path, snapshot):
 
 def build_manifest_text(*, ver, commit, base_url, base_img, rel, base_sha,
                         base_pinned, validated, source_dirty, bake_date, kernel,
-                        guest_kernel, proto_lines=""):
+                        guest_kernel, hugepages=None, proto_lines=""):
     """Assemble the xpf-<ver>.manifest sidecar text (key: value lines).
 
     Pure + unit-testable so the supply-chain PROVENANCE fields are asserted
@@ -1765,10 +1799,26 @@ def build_manifest_text(*, ver, commit, base_url, base_img, rel, base_sha,
         one, so a caller cannot silently omit the field the publish gate
         requires. The full package inventory is too large for this sidecar and
         rides in xpf-<ver>.pkgs, covered by the same signed SHA256SUMS.
+      - `hugepages` (#19555): the baked 2 MiB hugepage pool written to
+        `/etc/sysctl.d/99-xpf-hugepages.conf` (`DEFAULT_HUGEPAGES`=90 for
+        default images, or the explicit `--hugepages N` >= 1440 for large-ring
+        rig images). validate.py reads this signed provenance field to size the
+        Tier-1 VM memory and Scenario A's `_memory_floor_verdict` bound while
+        keeping default images strictly pinned to 90 / 2 GiB.
 
     The sidecar is covered by the signed xpf-<ver>.SHA256SUMS (#5042), so these
     fields are authenticated once the manifest signature verifies.
     """
+    baked_hugepages = DEFAULT_HUGEPAGES if hugepages is None else hugepages
+    if (isinstance(baked_hugepages, bool)
+            or not isinstance(baked_hugepages, int)
+            or baked_hugepages > HUGEPAGES_MAX
+            or (baked_hugepages != DEFAULT_HUGEPAGES
+                and baked_hugepages < HUGEPAGES_REFERENCE_LARGE_RING)):
+        die(f"invalid hugepages manifest value {baked_hugepages!r}: expected "
+            f"{DEFAULT_HUGEPAGES} (default) or "
+            f"{HUGEPAGES_REFERENCE_LARGE_RING}..{HUGEPAGES_MAX} (rig) "
+            "(#19555)")
     return (
         f"version: {ver}\n"
         f"source_dirty: {'true' if source_dirty else 'false'}\n"
@@ -1781,6 +1831,7 @@ def build_manifest_text(*, ver, commit, base_url, base_img, rel, base_sha,
         f"bake_date: {bake_date}\n"
         f"bake_host_kernel: {kernel}\n"
         f"guest_kernel: {guest_kernel}\n"
+        f"hugepages: {baked_hugepages}\n"
         + proto_lines
     )
 
@@ -2037,7 +2088,7 @@ def main():
             source_dirty=source_dirty,
             bake_date=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             kernel=os.uname().release, guest_kernel=guest_kernel,
-            proto_lines=proto_lines)
+            hugepages=hugepages, proto_lines=proto_lines)
         with open(manifest, "w") as f:
             # Start fail-closed: the sidecar can claim validation only after
             # validation_gate_step succeeds below.
@@ -2074,7 +2125,8 @@ def main():
         # same manifest lines), snapshot the digests in memory, run the gate
         # on the staged paths, and re-assert live-vs-snapshot inside sign_step
         # before the signature (a TRUST artifact) is produced.
-        staged_map = stage_artifacts_for_gate(work, qcow_out, meta_out)
+        staged_map = stage_artifacts_for_gate(work, qcow_out, meta_out,
+                                              manifest=manifest)
         live_inputs = [os.path.join(a.out, n)
                        for n in sign.bake_set_basenames(ver)]
         manifest_inputs = [staged_map.get(p, p) for p in live_inputs]
@@ -2092,7 +2144,8 @@ def main():
         # (die(), exit non-zero) BEFORE any .minisig is written.
         def validate_step():
             passed = validation_gate_step(
-                a.skip_validate, staged_map[qcow_out], staged_map[meta_out])
+                a.skip_validate, staged_map[qcow_out], staged_map[meta_out],
+                manifest=staged_map[manifest])
             if passed:
                 record_validation_success(
                     manifest, sums, manifest_inputs, snapshot, sizes)

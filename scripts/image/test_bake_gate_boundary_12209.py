@@ -95,7 +95,8 @@ class RecordingHarness:
         method: key for key, method in validate.SCENARIO_METHODS.items()
     }
 
-    def __init__(self, qcow2, metadata, net, keep, verify_sig):
+    def __init__(self, qcow2, metadata, net, keep, verify_sig, manifest=None):
+        self.manifest = manifest
         self.executed = []
         self.skipped = []
         type(self).instances.append(self)
