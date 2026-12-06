@@ -3030,21 +3030,44 @@ system {
 | workers | 1 | Number of AF_XDP worker threads |
 | ring-entries | 1024 | RX/TX/fill/completion ring size per binding |
 | binary | — | Path to Rust binary |
-| control-socket | `/run/xpf/userspace-dp.sock` | Unix socket for control protocol (typed leaf: absolute, no `.`/`..` component, ≤107 octets — see below) |
-| state-file | `/run/xpf/userspace-dp.json` | JSON state persistence path |
-| (event socket) | derived beside `control-socket` | Helper→daemon session-event push socket; not separately configurable |
+| control-socket | `/run/xpf/userspace-dp.sock` | Unix socket for control protocol (typed leaf: absolute, no `.`/`..` component, ≤107 octets including all derived companion sockets -> parent dir ≤80 octets — see below) |
+| state-file | `/run/xpf/userspace-dp.json` | JSON state persistence path (must be distinct from `control-socket` and all derived sibling sockets) |
+| (companion sockets) | derived beside `control-socket` | `userspace-dp-sessions.sock` (26 B), `userspace-dp-events.sock` (24 B), `reinject-complete.sock` (22 B), `reinject-submit.sock` (20 B); not separately configurable |
 
-### Socket path handling (#5273, #5839, #7139)
+### Socket path handling (#5273, #5839, #7139, #19556)
 
-`control-socket` is operator-supplied and xpfd runs as root, so both helper
-sockets are treated as untrusted paths at every bring-up.
+`control-socket` is operator-supplied and xpfd runs as root, so the control
+socket and all four companion sockets derived in its parent directory
+(`userspace-dp-sessions.sock`, `userspace-dp-events.sock`,
+`reinject-complete.sock`, `reinject-submit.sock`) are treated as untrusted paths
+at every bring-up.
 
-**Commit check.** `control-socket` is a typed leaf
-(`ValueUnixSocketPath` / `ValidateUnixSocketPath`, `pkg/config`): it must be an
-absolute path with no `.`, `..`, or empty component, and must fit the 107-octet
-AF_UNIX `sun_path` limit. This is a STRICT-commit gate only — the tolerant
-load / peer-sync path warns and boots on a stale value (#1960), so the runtime
-never relies on it.
+**Commit check & strict compile.** `control-socket` is a typed leaf
+(`ValueUnixSocketPath` / `ValidateUnixSocketPath`, `pkg/config` +
+`userspace_sockets.go`): it must be an absolute path with no `.`, `..`, or empty
+component, must fit the 107-octet AF_UNIX `sun_path` limit (`sizeof(sun_path)-1`)
+for BOTH itself and every derived companion socket (bounding a non-root parent
+directory to <= 80 octets for `userspace-dp-sessions.sock`), and must not alias
+any derived companion socket. `validateHelperControlSocketStrict` and
+`validateHelperStateFileStrict` enforce the same single-sourced sibling set
+during strict `CompileConfig` (including `state-file` vs derived siblings).
+Tolerant load / peer-sync (`CompileConfigLenient`) downgrades these gates to
+warnings so a stale stored config still boots (#1960), while the runtime
+preflight below protects live forwarding regardless.
+
+**Pre-stop preflight (#5839, #19556).** `preflightHelperPaths`
+(`pkg/dataplane/userspace/process.go`) runs BEFORE `stopForNewGenerationLocked`
+tears down a running helper generation N (and before first bring-up creates
+runtime directories or spawns a helper). Sharing the same single-sourced
+`config.UserspaceDerivedSocketPaths` / `config.ValidateUserspaceDerivedSockets`
+helpers, it verifies reserved-state-file exclusion, pairwise distinctness across
+all five helper sockets (including `userspace-dp-sessions.sock`) and
+`state-file`, exact `sun_path` <= 107 octets (covering both Go's cleaned path
+and Rust's raw `rsplit_once('/')` path plus any explicit `EventSocket`), and
+that no existing path at any of the five socket locations is a non-socket file.
+The Rust helper's `validate_socket_paths` (`userspace-dp/src/server/lifecycle.rs`)
+enforces the same `sun_path` and distinctness invariants before directory
+creation or socket bind as an independent backstop.
 
 **Runtime.** `removeStaleUnixSocket` (`pkg/dataplane/userspace/stale_socket.go`)
 is the single implementation of stale-socket removal for BOTH the control socket

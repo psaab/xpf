@@ -2265,11 +2265,16 @@ type compileOpts struct {
 	// lenientHelperStateFile (#10769 d05-F6) downgrades the helper
 	// state-file gate (validateHelperStateFileStrict) from a hard compile
 	// error to a cfg.Warnings entry. The strict commit / commit-check path
-	// rejects reserved reset-gate/identity aliases and control-socket
+	// rejects reserved reset-gate/identity aliases and control/derived-socket
 	// equality. The tolerant load / peer-sync paths keep the value with a
 	// warning (#1960 no-brick); the runtime reset sweeps refuse reserved
 	// targets regardless. Same doctrine as lenientAddressBookNames.
 	lenientHelperStateFile bool
+	// lenientHelperControlSocket (#19556) downgrades the helper control-socket
+	// gate (validateHelperControlSocketStrict) from a hard compile error to a
+	// cfg.Warnings entry on tolerant load / peer-sync (#1960 no-brick); runtime
+	// preflightHelperPaths protects the running generation regardless.
+	lenientHelperControlSocket bool
 	// lenientAddressBookNameCollision (#5676) downgrades the same-name
 	// `address` + `address-set` collision gate
 	// (validateAddressBookNameCollisionStrict) from a hard compile error to a
@@ -4224,6 +4229,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientReservedZoneLocalRefs = true
 	o.lenientReservedAddressNames = true
 	o.lenientHelperStateFile = true
+	o.lenientHelperControlSocket = true
 	o.lenientAddressBookNameCollision = true
 	o.lenientAddressBookDuplicatePrefix = true
 	o.lenientNamedAddressBookAttach15672 = true

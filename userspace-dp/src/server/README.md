@@ -23,6 +23,14 @@ this surface over a Unix socket using a newline-delimited text protocol.
     than a fight. Earlier the helper unconditionally wrote 16 MiB and
     clobbered Go's 64 MiB (and any operator-tuned larger value) back
     down, reintroducing receive drops.
+  - **Socket path length & distinctness backstop (#19556).** Immediately after
+    `parse_args()`, `run()` calls `validate_socket_paths(&args.control_socket,
+    &args.state_file)` before creating runtime directories, unlinking stale
+    sockets, or binding listeners. It checks `args.control_socket` and all four
+    derived companion sockets (`userspace-dp-sessions.sock`,
+    `userspace-dp-events.sock`, `reinject-complete.sock`, `reinject-submit.sock`)
+    against `MAX_UNIX_SOCKET_PATH_LEN` (107 octets, `sizeof(sun_path) - 1`) and
+    verifies distinctness from both `control_socket` and `state_file`.
   - **Stale-socket-only unlink guard (#2974).** Before binding the control
     and derived session sockets, `run()` clears any leftover inode via
     `remove_stale_socket`, which `symlink_metadata`-inspects the path and

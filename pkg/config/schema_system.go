@@ -459,11 +459,13 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 		"memory":     {args: 1, desc: "Legacy DPDK memory allocation (retired, ignored)", children: nil},
 		"socket-mem": {args: 1, desc: "Legacy DPDK socket memory (retired, ignored)", children: nil},
 		"binary":     {args: 1, desc: "Userspace dataplane helper binary path", children: nil},
-		// #5839: typed so a path the dataplane bring-up would have to refuse
-		// — relative, `..`-escaping, or over the AF_UNIX sun_path limit —
-		// fails at commit check instead of at helper start. Strict commits
-		// only; the tolerant load path warns and boots (#1960), and
-		// removeStaleUnixSocket re-judges the path defensively at runtime.
+		// #5839 / #19556: typed so a path the dataplane bring-up would have to
+		// refuse — relative, `..`-escaping, over the AF_UNIX sun_path limit for
+		// either itself or any derived companion socket (sessions, events,
+		// reinject), or colliding with a derived companion socket — fails at
+		// commit check instead of at helper start. Strict commits only; the
+		// tolerant load path warns and boots (#1960), and preflightHelperPaths
+		// / removeStaleUnixSocket re-judge the path defensively at runtime.
 		"control-socket": {
 			args:          1,
 			desc:          "Unix control socket path",

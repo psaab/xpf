@@ -321,6 +321,7 @@ pub(crate) fn run() -> Result<(), String> {
         raise_sysctl(sysctl, SOCKBUF_TARGET);
     }
     let args = parse_args()?;
+    validate_socket_paths(&args.control_socket, &args.state_file)?;
     // Enable NAPI busy polling sysctls only in busy-poll mode.
     // In interrupt mode, skip these so the kernel uses normal interrupt delivery.
     if args.poll_mode == PollMode::BusyPoll {
@@ -1106,6 +1107,59 @@ pub(crate) fn accept_step<T>(
 /// arrive before re-checking `running`. An arriving connection ends the wait
 /// immediately (#18541), so this bounds shutdown latency, not request latency.
 pub(crate) const SESSION_SOCKET_IDLE_WAIT: Duration = Duration::from_millis(10);
+
+/// Longest AF_UNIX pathname accepted by Linux `sockaddr_un.sun_path` (108 bytes
+/// including NUL terminator) and `std::os::unix::net::UnixListener::bind`.
+/// Mirrors `pkg/config.MaxUnixSocketPathLen` (#19556).
+pub(crate) const MAX_UNIX_SOCKET_PATH_LEN: usize = 107;
+
+/// Validate `control_socket`, `state_file`, and all four derived companion
+/// AF_UNIX sockets before creating runtime directories, unlinking sockets, or
+/// binding listeners (#19556).
+pub(crate) fn validate_socket_paths(control_socket: &str, state_file: &str) -> Result<(), String> {
+    if control_socket.len() > MAX_UNIX_SOCKET_PATH_LEN {
+        return Err(format!(
+            "control socket {control_socket} is {} octets, over the {MAX_UNIX_SOCKET_PATH_LEN}-octet AF_UNIX sun_path limit",
+            control_socket.len()
+        ));
+    }
+    let siblings = [
+        ("session socket", derive_session_socket_path(control_socket)),
+        ("event socket", derive_event_socket_path(control_socket)),
+        (
+            "reinject complete socket",
+            derive_reinject_complete_path(control_socket),
+        ),
+        (
+            "reinject submit socket",
+            derive_reinject_submit_path(control_socket),
+        ),
+    ];
+    for (kind, path) in &siblings {
+        if path.len() > MAX_UNIX_SOCKET_PATH_LEN {
+            return Err(format!(
+                "control socket {control_socket} places derived {kind} {path} at {} octets, over the {MAX_UNIX_SOCKET_PATH_LEN}-octet AF_UNIX sun_path limit",
+                path.len()
+            ));
+        }
+        if Path::new(control_socket) == Path::new(path) {
+            return Err(format!(
+                "control socket {control_socket} and derived {kind} {path} must name distinct paths"
+            ));
+        }
+        if !state_file.is_empty() && Path::new(state_file) == Path::new(path) {
+            return Err(format!(
+                "state file {state_file} and derived {kind} {path} must name distinct paths"
+            ));
+        }
+    }
+    if !state_file.is_empty() && Path::new(state_file) == Path::new(control_socket) {
+        return Err(format!(
+            "state file {state_file} and control socket {control_socket} must name distinct paths"
+        ));
+    }
+    Ok(())
+}
 
 /// Derive the session socket path from the control socket path.
 /// `/run/xpf/userspace-dp.sock` -> `/run/xpf/userspace-dp-sessions.sock`

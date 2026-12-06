@@ -528,18 +528,19 @@ func validateVRRPVirtualAddressSubnet(cfg *Config, lenient bool) ([]string, erro
 }
 
 // validateHelperStateFileStrict rejects helper state-file values the
-// factory-reset sweep must never unlink (#10769 d05-F6): reserved
-// reset-gate/identity paths (belt-and-braces behind the leaf validator,
-// which tolerant load paths downgrade past), and equality with the
-// configured control socket (the sweep would unlink the live socket).
-// Strict on commit / commit-check; the call site downgrades to a warning
-// on the tolerant load / peer-sync path so an already-persisted config
-// still boots (#1960 no-brick) — the runtime sweep guard refuses
-// reserved targets regardless. SCOPE (accepted residuals): the event
-// socket is not covered (a post-stop unlink of the event socket is
-// harmless: no listener survives the helper stop), and the equality is
-// Clean-lexical, so a symlinked-parent alias (Clean-different, same
-// file) needs filesystem write, not config-only, to plant.
+// factory-reset sweep must never unlink (#10769 d05-F6) or that collide with
+// the helper's sockets (#19556): reserved reset-gate/identity paths
+// (belt-and-braces behind the leaf validator, which tolerant load paths
+// downgrade past), equality with the effective control socket, equality with an
+// explicit event socket, and equality with any derived companion socket in the
+// control socket's directory (userspace-dp-sessions.sock,
+// userspace-dp-events.sock, reinject-complete.sock, reinject-submit.sock).
+// Strict on commit / commit-check; the call site downgrades to a warning on the
+// tolerant load / peer-sync path so an already-persisted config still boots
+// (#1960 no-brick) — the runtime sweep guard and preflightHelperPaths refuse
+// bad targets regardless. SCOPE (accepted residual): equality is Clean-lexical,
+// so a symlinked-parent alias (Clean-different, same file) needs filesystem
+// write, not config-only, to plant.
 func validateHelperStateFileStrict(cfg *Config) error {
 	if cfg == nil || cfg.System.UserspaceDataplane == nil {
 		return nil
@@ -552,10 +553,48 @@ func validateHelperStateFileStrict(cfg *Config) error {
 		return fmt.Errorf("system dataplane state-file %q aliases reserved reset-gate or system-identity state; "+
 			"the factory-reset helper sweep unlinks this path and must never delete gates or identity files", stateFile)
 	}
-	if socket := cfg.System.UserspaceDataplane.ControlSocket; socket != "" &&
-		filepath.Clean(stateFile) == filepath.Clean(socket) {
+	cleanState := filepath.Clean(stateFile)
+	controlSocket := cfg.System.UserspaceDataplane.ControlSocket
+	if controlSocket == "" {
+		controlSocket = DefaultUserspaceControlSocket
+	}
+	if cleanState == filepath.Clean(controlSocket) {
 		return fmt.Errorf("system dataplane state-file %q must not equal the control-socket path: "+
 			"the factory-reset helper sweep would unlink the live control socket", stateFile)
+	}
+	if evt := cfg.System.UserspaceDataplane.EventSocket; evt != "" && cleanState == filepath.Clean(evt) {
+		return fmt.Errorf("system dataplane state-file %q must not equal the event socket path %q: "+
+			"the helper state file and socket paths must be distinct", stateFile, evt)
+	}
+	for _, sib := range UserspaceDerivedSocketPaths(controlSocket) {
+		if cleanState == filepath.Clean(sib.Path) {
+			return fmt.Errorf("system dataplane state-file %q must not equal derived %s path %q: "+
+				"the helper state file and derived socket paths must be distinct", stateFile, sib.Kind, sib.Path)
+		}
+	}
+	return nil
+}
+
+// validateHelperControlSocketStrict (#19556) enforces ValidateUnixSocketPath
+// (including derived companion AF_UNIX sun_path lengths and self-aliasing) on
+// the compiled userspace control-socket, plus sun_path length on any explicit
+// event-socket override. Belt-and-braces behind SchemaValidate so direct
+// CompileConfig callers also reject unbindable socket paths; tolerant load and
+// peer-sync downgrade to a warning (#1960 no-brick) while preflightHelperPaths
+// protects the running generation at runtime.
+func validateHelperControlSocketStrict(cfg *Config) error {
+	if cfg == nil || cfg.System.UserspaceDataplane == nil {
+		return nil
+	}
+	if sock := cfg.System.UserspaceDataplane.ControlSocket; sock != "" {
+		if err := ValidateUnixSocketPath(sock); err != nil {
+			return fmt.Errorf("system dataplane control-socket: %w", err)
+		}
+	}
+	if evt := cfg.System.UserspaceDataplane.EventSocket; evt != "" {
+		if err := ValidateUserspaceSocketPathLength("event socket", evt); err != nil {
+			return fmt.Errorf("system dataplane event-socket: %w", err)
+		}
 	}
 	return nil
 }

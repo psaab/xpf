@@ -14,7 +14,7 @@ import (
 // cmd.Start and must not retain a dead stream or cancellation handle.
 func TestEnsureProcessLockedFailsBeforeHelperOnEventStreamBindError_5273(t *testing.T) {
 	trustUserNSOverflowAncestors(t)
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	testBinary := filepath.Join(dir, "helper")
 	if err := os.WriteFile(testBinary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write dummy helper: %v", err)

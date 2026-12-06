@@ -770,7 +770,7 @@ func TestTransitGateReadsGraceDebtWhileManagerMutexHeldFold18794(t *testing.T) {
 // that debt must survive cleanup and remain until a healthy armed generation
 // completes the normal recovery hysteresis.
 func TestCrashRetryReadyWaitTimeoutKeepsElectionDebt18869(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	bin := filepath.Join(dir, "helper-not-ready")
 	script := "#!/usr/bin/python3\nimport time\ntime.sleep(300)\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {

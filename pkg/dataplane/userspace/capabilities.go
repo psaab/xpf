@@ -55,7 +55,7 @@ func deriveUserspaceConfig(cfg *config.Config) config.UserspaceConfig {
 		out.StateFile = filepath.Join(filepath.Dir(out.ControlSocket), "state.json")
 	}
 	if out.EventSocket == "" {
-		out.EventSocket = filepath.Join(filepath.Dir(out.ControlSocket), "userspace-dp-events.sock")
+		out.EventSocket = config.UserspaceEventSocketPath(out.ControlSocket, "")
 	}
 	return out
 }

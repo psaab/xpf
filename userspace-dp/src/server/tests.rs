@@ -12557,3 +12557,85 @@ fn update_ha_state_not_starved_during_clear_mirror_19320() {
         replay_resp.error
     );
 }
+
+#[test]
+fn validate_socket_paths_19556_sun_len_and_collisions() {
+    use super::lifecycle::{validate_socket_paths, MAX_UNIX_SOCKET_PATH_LEN};
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+
+    // Pin constant to kernel sockaddr_un.sun_path capacity minus NUL terminator.
+    let raw_un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    assert_eq!(MAX_UNIX_SOCKET_PATH_LEN, raw_un.sun_path.len() - 1);
+
+    let dir_of_len = |target: usize| -> String {
+        let prefix = "/run/xpf/";
+        format!("{prefix}{}", "a".repeat(target - prefix.len()))
+    };
+
+    // 80-byte parent dir -> derived userspace-dp-sessions.sock is 80+1+26 = 107B -> ok.
+    let ctrl80 = format!("{}/userspace-dp.sock", dir_of_len(80));
+    assert!(
+        validate_socket_paths(&ctrl80, "/var/lib/xpf/state.json").is_ok(),
+        "80-byte dir should fit sun_path"
+    );
+
+    // Control socket itself over 107B (108B) -> rejected.
+    let ctrl108 = format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_LEN));
+    assert_eq!(ctrl108.len(), MAX_UNIX_SOCKET_PATH_LEN + 1);
+    let err108 = validate_socket_paths(&ctrl108, "/var/lib/xpf/state.json")
+        .expect_err("108-byte control_socket must fail sun_path check");
+    assert!(err108.contains("sun_path"), "unexpected err: {err108}");
+
+    // 81-byte parent dir -> derived userspace-dp-sessions.sock is 108B -> rejected.
+    let ctrl81 = format!("{}/userspace-dp.sock", dir_of_len(81));
+    let err = validate_socket_paths(&ctrl81, "/var/lib/xpf/state.json")
+        .expect_err("81-byte dir must fail sun_path check");
+    assert!(
+        err.contains("userspace-dp-sessions.sock") && err.contains("sun_path"),
+        "unexpected err: {err}"
+    );
+
+    // Self-collision and state-file collision across all four derived siblings.
+    for sib in [
+        "userspace-dp-sessions.sock",
+        "userspace-dp-events.sock",
+        "reinject-complete.sock",
+        "reinject-submit.sock",
+    ] {
+        let sib_path = format!("/run/xpf/{sib}");
+        assert!(
+            validate_socket_paths(&sib_path, "/run/xpf/state.json").is_err(),
+            "control_socket self-collision with {sib} must fail"
+        );
+        assert!(
+            validate_socket_paths("/run/xpf/userspace-dp.sock", &sib_path).is_err(),
+            "state_file collision with derived {sib} must fail"
+        );
+    }
+    assert!(
+        validate_socket_paths("/run/xpf/userspace-dp.sock", "/run/xpf/userspace-dp.sock").is_err()
+    );
+
+    // Kernel bind boundary check pinned under /tmp so long TMPDIR never skips it.
+    let base = Path::new("/tmp").join(format!("x19556-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create /tmp fixture dir");
+    let base_str = base.to_string_lossy().to_string();
+    assert!(
+        base_str.len() + 2 < MAX_UNIX_SOCKET_PATH_LEN,
+        "fixture dir {base_str} too long for kernel sun_path boundary check"
+    );
+    let name107 = "s".repeat(MAX_UNIX_SOCKET_PATH_LEN - base_str.len() - 1);
+    let p107 = format!("{base_str}/{name107}");
+    assert_eq!(p107.len(), MAX_UNIX_SOCKET_PATH_LEN);
+    let ln = UnixListener::bind(&p107).expect("107B AF_UNIX bind must succeed");
+    drop(ln);
+    let p108 = format!("{p107}x");
+    assert_eq!(p108.len(), MAX_UNIX_SOCKET_PATH_LEN + 1);
+    assert!(
+        UnixListener::bind(&p108).is_err(),
+        "108B AF_UNIX bind must fail"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

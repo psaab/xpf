@@ -15,6 +15,7 @@ import (
 // "refusing to unlink <kind> <path>".
 const (
 	socketKindControl          = "control socket"
+	socketKindSession          = "session socket"
 	socketKindEventStream      = "event stream socket"
 	socketKindReinjectSubmit   = "reinject submit socket"
 	socketKindReinjectComplete = "reinject complete socket"

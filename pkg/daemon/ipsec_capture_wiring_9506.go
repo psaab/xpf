@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -1267,8 +1266,7 @@ func openIpsecCaptureQueue(number uint16, family ipsecQueueFamily) (*nfqueue.Que
 }
 
 func ipsecCaptureReinjectSocketPaths(controlSocket string) (string, string) {
-	dir := filepath.Dir(controlSocket)
-	return filepath.Join(dir, "reinject-submit.sock"), filepath.Join(dir, "reinject-complete.sock")
+	return config.UserspaceReinjectSocketPaths(controlSocket)
 }
 
 func stagedIpsecQuarantineRuntime(d *Daemon, generation uint64, spec xnft.IpsecDivertSpec) *ipsecCaptureRuntime {

@@ -107,10 +107,13 @@ const (
 	// ValueUnixSocketPath is an absolute filesystem path a Unix-domain
 	// socket is bound at (`system dataplane control-socket`). Validated by
 	// ValidateUnixSocketPath: absolute, no `.`/`..`/empty component, within
-	// the 107-octet AF_UNIX sun_path limit. The path is handed to the
-	// dataplane's stale-socket unlink at every bring-up, so a traversal or a
-	// relative path is rejected at commit rather than resolved at runtime
-	// against a working directory the operator never named (#5839).
+	// the 107-octet AF_UNIX sun_path limit for both the control socket and
+	// every companion socket derived beside it (userspace-dp-sessions.sock,
+	// userspace-dp-events.sock, reinject-complete.sock, reinject-submit.sock),
+	// and distinct from those derived siblings (#5839, #19556). The path is
+	// handed to the dataplane's stale-socket unlink at every bring-up, so a
+	// traversal or a relative path is rejected at commit rather than resolved
+	// at runtime against a working directory the operator never named (#5839).
 	ValueUnixSocketPath
 	// ValueInterfaceName is a Junos or kernel interface name, optionally with
 	// a unit suffix: `ge-0/0/0`, `ge-0-0-0.0`, `reth0.50`, `st0.1`, `fab0`,

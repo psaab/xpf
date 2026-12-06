@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
 	"golang.org/x/sys/unix"
 )
 
@@ -59,7 +60,7 @@ const DefaultRuntimeDir = "/run/xpf"
 // spellings in the shipped reference configs so a deployment that omits the
 // leaves lands on the same paths as one that sets them.
 const (
-	DefaultControlSocket = DefaultRuntimeDir + "/userspace-dp.sock"
+	DefaultControlSocket = config.DefaultUserspaceControlSocket
 	DefaultStateFile     = DefaultRuntimeDir + "/userspace-dp.json"
 )
 

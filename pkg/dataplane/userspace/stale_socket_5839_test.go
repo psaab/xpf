@@ -265,7 +265,7 @@ func TestEnsureProcessLockedRefusesLiveControlSocket_5839(t *testing.T) {
 // must be preserved and bring-up must fail closed.
 func TestEnsureProcessLockedRefusesNonSocketControlPath_5839(t *testing.T) {
 	trustUserNSOverflowAncestors(t)
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	testBinary := filepath.Join(dir, "helper")
 	if err := os.WriteFile(testBinary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write dummy helper: %v", err)
@@ -311,7 +311,7 @@ func TestEnsureProcessLockedRefusesNonSocketControlPath_5839(t *testing.T) {
 // node with no dataplane at all. A deterministic path fault must be caught
 // while the previous generation is still running.
 func TestEnsureProcessLockedKeepsRunningHelperOnBadPathSet_5839(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	sock := filepath.Join(dir, "control.sock")
 	if err := os.WriteFile(sock, []byte("not a socket"), 0600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -425,7 +425,7 @@ func TestPreflightHelperPathsRejectsAliasedPaths_5839(t *testing.T) {
 }
 
 func TestPreflightHelperPathsRejectsReinjectRegularFile9506(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	cfg := config.UserspaceConfig{
 		ControlSocket: filepath.Join(dir, "control.sock"),
 		StateFile:     filepath.Join(dir, "state.json"),

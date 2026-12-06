@@ -18160,25 +18160,35 @@ reached the dataplane verbatim. Three shapes are pathological:
   it surfaces as an opaque dataplane bring-up failure rather than a commit error.
 
 The leaf is now `valueType: ValueUnixSocketPath` with the
-`ValidateUnixSocketPath` validator (`schema_validators_system.go`): absolute, no
-`.`/`..`/empty component, no trailing `/`, no control characters, within the
-`sun_path` limit. `?`-completion gains the `<socket-path>` placeholder plus an
-example.
+`ValidateUnixSocketPath` validator (`schema_validators_system.go` +
+`userspace_sockets.go`): absolute, no `.`/`..`/empty component, no trailing `/`,
+no control characters, within the 107-octet `sun_path` limit for BOTH the
+control socket itself and every companion AF_UNIX socket derived in its parent
+directory (`userspace-dp-sessions.sock` 26 B -> parent dir <= 80 B,
+`userspace-dp-events.sock` 24 B, `reinject-complete.sock` 22 B,
+`reinject-submit.sock` 20 B), and distinct from those derived siblings
+(#19556). `validateHelperStateFileStrict` and `validateHelperControlSocketStrict`
+enforce the same single-sourced sibling set during strict `CompileConfig`
+(downgraded to warnings on `CompileConfigLenient` per #1960). `?`-completion
+gains the `<socket-path>` placeholder plus an example.
 
 Per the #1960 layered-defense doctrine this is **strict-on-commit,
 lenient-on-load**: `compileTreeLenient` warns and keeps booting a stored or
 peer-synced config carrying a stale value, so typing the leaf cannot brick a
 node. The gate is therefore NOT what protects the runtime — the dataplane's
-`removeStaleUnixSocket` re-judges the path defensively at every bring-up
-(refuses a non-socket, refuses a live listener's socket, never discards an
-unlink failure; see `docs/userspace-dataplane-architecture.md` "Socket path
-handling"). That runtime layer is what a value which never passed through a
-strict commit runs into.
+`preflightHelperPaths` (covering all five helper sockets including
+`userspace-dp-sessions.sock` for distinctness, `sun_path` length, and non-socket
+collision before tearing down generation N) and `removeStaleUnixSocket` re-judge
+the path defensively at every bring-up (see
+`docs/userspace-dataplane-architecture.md` "Socket path handling"). That runtime
+layer is what a value which never passed through a strict commit runs into.
 
-- **tests** — `pkg/config/control_socket_typed_5839_test.go` (validator
-  accept/reject table including the exact 107/108-octet boundary, plus the
-  leaf driven through `SchemaValidate` + `CompileConfig` so it is pinned as
-  WIRED, not merely defined).
+- **tests** — `pkg/config/control_socket_typed_5839_test.go`,
+  `pkg/config/control_socket_derived_sun_len_19556_test.go`, and
+  `pkg/dataplane/userspace/preflight_derived_sun_len_19556_test.go` (validator
+  accept/reject table including the exact 80/81-octet parent-directory and
+  107/108-octet `sun_path` boundaries, derived-sibling self/state-file
+  collisions, lenient warnings, and running-generation preservation).
 
 ## #11346 — reject mixed zone-pair brace spelling
 

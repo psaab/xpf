@@ -74,15 +74,29 @@ func runEarlyStrictAndFolds(cfg *Config, opts compileOpts) error {
 		return err
 	}
 
-	// #10769 d05-F6 — reject helper state-file values aliasing reserved
-	// reset-gate/identity paths or the control socket. Strict on commit /
-	// commit-check; tolerant load / peer-sync keep the value with a
-	// warning (#1960 no-brick) — the runtime sweep guard refuses
-	// reserved targets regardless.
+	// #10769 d05-F6 / #19556 — reject helper state-file values aliasing
+	// reserved reset-gate/identity paths or the control/derived sockets. Strict
+	// on commit / commit-check; tolerant load / peer-sync keep the value with a
+	// warning (#1960 no-brick) — the runtime sweep guard and
+	// preflightHelperPaths refuse bad targets regardless.
 	if err := validateHelperStateFileStrict(cfg); err != nil {
 		if opts.lenientHelperStateFile {
 			cfg.Warnings = append(cfg.Warnings,
-				fmt.Sprintf("helper state-file (downgraded to warning on tolerant path; reset sweeps refuse reserved targets): %v", err))
+				fmt.Sprintf("helper state-file (downgraded to warning on tolerant path; reset sweeps and runtime preflight refuse unsafe targets): %v", err))
+		} else {
+			return err
+		}
+	}
+
+	// #19556 — reject helper control-socket values that violate
+	// ValidateUnixSocketPath (including derived companion socket sun_path
+	// limits and self-aliasing). Strict on commit / commit-check; tolerant load
+	// / peer-sync downgrade to a warning (#1960 no-brick) while runtime
+	// preflightHelperPaths protects the running generation.
+	if err := validateHelperControlSocketStrict(cfg); err != nil {
+		if opts.lenientHelperControlSocket {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("helper control-socket (downgraded to warning on tolerant path; runtime preflight refuses unbindable paths): %v", err))
 		} else {
 			return err
 		}

@@ -53,7 +53,7 @@ func TestFailedSupervisorRetryCountsPreReadyExit18394(t *testing.T) {
 	}
 
 	// Point the pending retry at a helper that dies before readiness.
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	m.mu.Lock()
 	m.cfg = config.UserspaceConfig{
 		Binary:        failingHelper18394(t, dir),
@@ -85,7 +85,7 @@ func TestFailedSupervisorRetryCountsPreReadyExit18394(t *testing.T) {
 
 func TestEnsureSpawnedReadyHelperReapedBeforeStopCounts18394(t *testing.T) {
 	trustUserNSOverflowAncestors(t)
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	bin := filepath.Join(dir, "helper-ready")
 	script := "#!/usr/bin/python3\n" +
 		"import socket, sys, time\n" +

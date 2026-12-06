@@ -46,7 +46,7 @@ func TestCompileFailureRearmsCrashRetry12159(t *testing.T) {
 				t.Fatalf("crash verdict before Compile = %v, want %v", looping, tc.want)
 			}
 
-			dir := t.TempDir()
+			dir := shortSocketDir(t)
 			binary := filepath.Join(dir, "helper")
 			if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
 				t.Fatal(err)
@@ -107,7 +107,7 @@ func TestCompileFailureBeforeSpawnPreservesCrashRetry12159(t *testing.T) {
 	}
 	awaitSupervisor(t, m, exited)
 
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	cfg := config.UserspaceConfig{
 		Binary: filepath.Join(dir, "missing-helper"), ControlSocket: filepath.Join(dir, "c.sock"),
 		StateFile: filepath.Join(dir, "s.json"),
@@ -157,7 +157,7 @@ func TestCompileRecoveryStartsFreshCrashEpisode12159(t *testing.T) {
 		t.Fatal("precondition: crash did not reach the backoff cap")
 	}
 
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	binary := filepath.Join(dir, "helper")
 	if err := os.WriteFile(binary, []byte(major3bReadyHelper12159), 0o755); err != nil {
 		t.Fatal(err)

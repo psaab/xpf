@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 )
 
@@ -396,15 +396,12 @@ func (e *helperPostTeardownError) Error() string { return e.msg }
 func (e *helperPostTeardownError) Is(target error) bool { return target == errHelperPostTeardown }
 
 // sessionSocketPathFor derives the helper's dedicated session socket without
-// reading Manager state. The watchdog publishes this path under m.mu and uses
-// that immutable copy after unlocking, so an apply changing m.cfg cannot race
-// a lock-free heartbeat send.
+// reading Manager state. Single-sourced in config.UserspaceSessionSocketPath
+// (#19556). The watchdog publishes this path under m.mu and uses that immutable
+// copy after unlocking, so an apply changing m.cfg cannot race a lock-free
+// heartbeat send.
 func sessionSocketPathFor(controlSocket string) string {
-	if controlSocket == "" {
-		return ""
-	}
-	dir := filepath.Dir(controlSocket)
-	return filepath.Join(dir, "userspace-dp-sessions.sock")
+	return config.UserspaceSessionSocketPath(controlSocket)
 }
 
 // sessionSocketPath returns the path to the dedicated session sync socket.

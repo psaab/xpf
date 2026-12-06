@@ -690,11 +690,8 @@ var zoneNameSegmentRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_+-]*$`)
 // that still rejects an absurdly long traversal string.
 const maxTimeZoneLen = 64
 
-// maxUnixSocketPathLen bounds a helper socket path. AF_UNIX sun_path is a
-// 108-byte array that must hold a NUL terminator, so 107 octets is the longest
-// path the kernel can bind — a longer one fails at bind() with EINVAL, which
-// surfaces as an opaque dataplane bring-up failure rather than a commit error.
-const maxUnixSocketPathLen = 107
+// maxUnixSocketPathLen aliases MaxUnixSocketPathLen for in-package callers.
+const maxUnixSocketPathLen = MaxUnixSocketPathLen
 
 // ValidateUnixSocketPath accepts a `system dataplane control-socket` value: the
 // filesystem path the Rust helper binds its control listener on and the daemon
@@ -708,16 +705,20 @@ const maxUnixSocketPathLen = 107
 //     `..` component lets a stored config aim that unlink outside the runtime
 //     directory it appears to name (#5839);
 //   - a trailing slash or a bare `/` names no socket at all;
-//   - a path over sun_path's 107 usable octets can never bind.
+//   - neither the control socket nor any companion AF_UNIX socket derived in
+//     its parent directory (userspace-dp-sessions.sock, userspace-dp-events.sock,
+//     reinject-complete.sock, reinject-submit.sock) may exceed sun_path's 107
+//     usable octets or alias the control socket itself (#19556).
 //
-// Strict at commit-check (SchemaValidate) only. The tolerant load / peer-sync
-// path keeps booting on a stale value (#1960 no-brick: pkg/configstore
-// compileTreeLenient warns and continues), and the runtime is not relying on
-// this gate — removeStaleUnixSocket re-judges the path defensively at every
-// bring-up, which is what protects a value that never passed through a strict
-// commit at all. Rejecting `.`/`..` here removes the traversal spelling most
-// likely to be written by hand; it does NOT make the runtime path
-// alias-proof — a symlinked parent still aliases (#7139).
+// Strict at commit-check (SchemaValidate) and strict CompileConfig; the tolerant
+// load / peer-sync path keeps booting on a stale value (#1960 no-brick:
+// pkg/configstore compileTreeLenient warns and continues), and the runtime is
+// not relying on this gate — preflightHelperPaths and removeStaleUnixSocket
+// re-judge the path defensively at every bring-up, which is what protects a
+// value that never passed through a strict commit at all. Rejecting `.`/`..`
+// here removes the traversal spelling most likely to be written by hand; it
+// does NOT make the runtime path alias-proof — a symlinked parent still
+// aliases (#7139).
 func ValidateUnixSocketPath(raw string) error {
 	if raw == "" {
 		return fmt.Errorf("missing value (expected an absolute socket path, e.g. /run/xpf/userspace-dp.sock)")
@@ -745,6 +746,9 @@ func ValidateUnixSocketPath(raw string) error {
 		if strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 }) >= 0 {
 			return fmt.Errorf("socket path %q must not contain control characters (including NUL)", raw)
 		}
+	}
+	if err := ValidateUserspaceDerivedSockets(raw); err != nil {
+		return err
 	}
 	return nil
 }

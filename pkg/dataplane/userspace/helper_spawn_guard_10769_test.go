@@ -27,7 +27,7 @@ func TestPreflightHelperPathsRefusesReservedStateFile10769(t *testing.T) {
 		t.Fatalf("preflight error must document the fix, got %v", err)
 	}
 
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	legit := config.UserspaceConfig{
 		ControlSocket: filepath.Join(dir, "control.sock"),
 		StateFile:     filepath.Join(dir, "state.json"),

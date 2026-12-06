@@ -19,37 +19,32 @@ import (
 
 // helperEventSocketPath resolves the event-socket path for a helper config: the
 // explicit `event-socket` when the operator set one, else the conventional name
-// beside the control socket. The pre-stop preflight and the listener setup both
-// resolve it through here, so they can never disagree about which path was
-// validated (#5839).
+// beside the control socket. Single-sourced in config.UserspaceEventSocketPath
+// (#5839, #19556).
 func helperEventSocketPath(cfg config.UserspaceConfig) string {
-	if cfg.EventSocket != "" {
-		return cfg.EventSocket
-	}
-	return filepath.Join(filepath.Dir(cfg.ControlSocket), "userspace-dp-events.sock")
+	return config.UserspaceEventSocketPath(cfg.ControlSocket, cfg.EventSocket)
 }
 
 func helperReinjectSocketPaths(cfg config.UserspaceConfig) (string, string) {
-	if cfg.ControlSocket == "" {
-		return "", ""
-	}
-	dir := filepath.Dir(cfg.ControlSocket)
-	return filepath.Join(dir, "reinject-submit.sock"),
-		filepath.Join(dir, "reinject-complete.sock")
+	return config.UserspaceReinjectSocketPaths(cfg.ControlSocket)
 }
 
 // preflightHelperPaths rejects a helper path set that bring-up would have to
-// refuse anyway, while the RUNNING generation can still be spared (#5839).
+// refuse anyway, while the RUNNING generation can still be spared (#5839,
+// #19556).
 //
 // ensureProcessLocked stops generation N before it prepares generation N+1, so
 // without a preflight every path fault is paid for with forwarding: the healthy
 // helper is killed, socket preparation then fails, and the node is left with no
-// dataplane at all. The two checks here are exactly the DETERMINISTIC faults —
-// an aliased path, and a path that exists as something other than a Unix socket
-// — neither of which stopping the helper can change. Everything conditional on
-// the running helper is deliberately left to removeStaleUnixSocket after the
-// stop; above all the liveness check, since the control socket is live PRECISELY
-// UNTIL we stop the helper that owns it.
+// dataplane at all. The checks here are exactly the DETERMINISTIC faults —
+// reserved state-file, aliased paths across all helper sockets (control,
+// session, event, reinject-submit, reinject-complete) and state-file, AF_UNIX
+// sun_path length overflow on any bound/connected socket, and a path that
+// exists as something other than a Unix socket — none of which stopping the
+// helper can change. Everything conditional on the running helper is
+// deliberately left to removeStaleUnixSocket after the stop; above all the
+// liveness check, since the control socket is live PRECISELY UNTIL we stop the
+// helper that owns it.
 //
 // It fails only on a certain fault. An Lstat error other than "does not exist"
 // is inconclusive here and is left to the post-stop path rather than turned into
@@ -61,38 +56,63 @@ func preflightHelperPaths(cfg config.UserspaceConfig) error {
 	if err := refuseReservedHelperStateFile(cfg.StateFile); err != nil {
 		return err
 	}
+	sessionPath := sessionSocketPathFor(cfg.ControlSocket)
 	evtPath := helperEventSocketPath(cfg)
+	derivedEvtPath := config.UserspaceEventSocketPath(cfg.ControlSocket, "")
 	reinjectSubmit, reinjectComplete := helperReinjectSocketPaths(cfg)
-	for _, pair := range []struct{ aName, a, bName, b string }{
-		{"control-socket", cfg.ControlSocket, "event socket", evtPath},
-		{"control-socket", cfg.ControlSocket, "state-file", cfg.StateFile},
-		{"event socket", evtPath, "state-file", cfg.StateFile},
-		{"reinject submit socket", reinjectSubmit, "reinject complete socket", reinjectComplete},
-		{"reinject submit socket", reinjectSubmit, "control-socket", cfg.ControlSocket},
-		{"reinject submit socket", reinjectSubmit, "event socket", evtPath},
-		{"reinject submit socket", reinjectSubmit, "state-file", cfg.StateFile},
-		{"reinject complete socket", reinjectComplete, "control-socket", cfg.ControlSocket},
-		{"reinject complete socket", reinjectComplete, "event socket", evtPath},
-		{"reinject complete socket", reinjectComplete, "state-file", cfg.StateFile},
-	} {
-		a, b := pair.a, pair.b
-		if a != "" {
-			a = filepath.Clean(a)
+	named := []struct{ name, path string }{
+		{"control-socket", cfg.ControlSocket},
+		{"session socket", sessionPath},
+		{"event socket", evtPath},
+		{"reinject submit socket", reinjectSubmit},
+		{"reinject complete socket", reinjectComplete},
+		{"state-file", cfg.StateFile},
+	}
+	// When an explicit EventSocket differs from the conventional derived
+	// userspace-dp-events.sock beside control-socket, check the derived path too
+	// so Go preflight stays aligned with Rust validate_socket_paths (which
+	// always derives userspace-dp-events.sock from control-socket).
+	extraDerivedEvt := derivedEvtPath != "" && (evtPath == "" || filepath.Clean(evtPath) != filepath.Clean(derivedEvtPath))
+	if extraDerivedEvt {
+		named = append(named, struct{ name, path string }{"derived event socket", derivedEvtPath})
+	}
+	for i := 0; i < len(named); i++ {
+		if named[i].path == "" {
+			continue
 		}
-		if b != "" {
-			b = filepath.Clean(b)
-		}
-		if a != "" && a == b {
-			return fmt.Errorf("userspace dataplane %s and %s must name distinct paths (both are %s)",
-				pair.aName, pair.bName, a)
+		a := filepath.Clean(named[i].path)
+		for j := i + 1; j < len(named); j++ {
+			if named[j].path == "" {
+				continue
+			}
+			if a == filepath.Clean(named[j].path) {
+				return fmt.Errorf("userspace dataplane %s and %s must name distinct paths (both are %s)",
+					named[i].name, named[j].name, a)
+			}
 		}
 	}
-	for _, sock := range []struct{ kind, path string }{
+	// #19556: validate AF_UNIX sun_path lengths for control-socket and every
+	// derived companion socket (including Rust's raw rsplit_once spelling) plus
+	// any explicit EventSocket override BEFORE tearing down generation N.
+	if err := config.ValidateUserspaceDerivedSockets(cfg.ControlSocket); err != nil {
+		return fmt.Errorf("userspace dataplane %w", err)
+	}
+	if cfg.EventSocket != "" {
+		if err := config.ValidateUserspaceSocketPathLength("event socket", cfg.EventSocket); err != nil {
+			return fmt.Errorf("userspace dataplane %w", err)
+		}
+	}
+	socks := []struct{ kind, path string }{
 		{socketKindControl, cfg.ControlSocket},
+		{socketKindSession, sessionPath},
 		{socketKindEventStream, evtPath},
 		{socketKindReinjectSubmit, reinjectSubmit},
 		{socketKindReinjectComplete, reinjectComplete},
-	} {
+	}
+	if extraDerivedEvt {
+		socks = append(socks, struct{ kind, path string }{socketKindEventStream, derivedEvtPath})
+	}
+	for _, sock := range socks {
 		if sock.path == "" {
 			continue
 		}
@@ -439,10 +459,10 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 			m.completeHelperCrashRecoveryLocked(time.Now())
 		}
 	}()
-	// First bring-up skips the restart preflight below, so refuse a
-	// reserved state-file here too, before the runtime-dir MkdirAll and
-	// the spawn: the helper must never start with a path whose save
-	// would overwrite a gate or identity file.
+	// Fail fast on a reserved state-file before tuneSocketBuffers or live
+	// helper probes (#10769); full deterministic path preflight runs below via
+	// stopForNewGenerationLocked (sparing generation N) or the first-bring-up
+	// branch (#19556).
 	if err := refuseReservedHelperStateFile(cfg.StateFile); err != nil {
 		return err
 	}
@@ -466,6 +486,13 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 			return err
 		}
 		stoppedRunningForRestart = true
+	} else if !stoppedRunningForRestart {
+		// #19556: first bring-up skips stopForNewGenerationLocked above, so run
+		// the same deterministic preflight before creating runtime dirs,
+		// clearing BPF maps, or spawning a helper doomed to fail bind.
+		if err := preflightHelperPaths(cfg); err != nil {
+			return err
+		}
 	}
 	m.clearLastStatusLocked()
 	binary, err := openValidatedBinary(cfg.Binary)
