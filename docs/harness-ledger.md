@@ -54,7 +54,7 @@ explicit row in an adapter table that is itself exercised by cells.
 
 | Source | → PASS | → FAIL | → VOID |
 |---|---|---|---|
-| the 14 smoke gates (`pass()`/`fail()`, `ha-smoke` or `smoke-cells`) | `failed == 0` (+ anchored figure for `ha-smoke` PASS) | `failed > 0` | no summary line; `passed + failed == 0`; summary says 0 failed but the process exited non-zero; `ha-smoke` PASS with no figure |
+| the 14 smoke gates (`pass()`/`fail()`, `ha-smoke` or `smoke-cells`) | `failed == 0` (+ anchored figure for `ha-smoke` PASS) | `failed > 0`, or no summary line with one or more measured `  FAIL  ` cell lines (`rc != 77`, #19521) | no summary line and no measured `  FAIL  ` cell (or `rc == 77` invocation VOID); `passed + failed == 0`; summary says 0 failed but the process exited non-zero; `ha-smoke` PASS with no figure |
 | `newflow_ceiling_analyze.py` | `verdict=VALID` | *(never — it reports a rate, not a gate)* | `INVALID`, `INCONCLUSIVE`, no JSON document, VALID without the headline metric |
 | `mouse_latency_aggregate.py` | `verdict=PASS` | `verdict=FAIL` | `INSUFFICIENT-DATA`, no verdict line, a verdict without a ratio |
 | `run-selftests.sh` | `failed=0` | `failed>0` | no summary; `passed + failed == 0` (it swept an empty set) |
@@ -265,12 +265,14 @@ because `./xpfd` was never built in this worktree would be a loop layer
 breaking the gate it exists to measure.
 
 Two deliberate changes, both in the safe direction. A gate that **exits 0
-without reaching its summary** now exits 2. That state was previously
-indistinguishable from a clean run to anything reading only the tail. And a
-PASS whose row the emitter refused now exits 2 as well (#9922 F-087) —
-"passed but unrecorded", with a `NO ROW WRITTEN` warning — instead of
-exiting 0 and leaving every aggregate green over a missing row. A measured
-FAIL keeps its rc; only the PASS branch moves, and only from 0 to 2. The
+without reaching its summary** (and without measured `  FAIL  ` cells) now exits
+2. That state was previously indistinguishable from a clean run to anything
+reading only the tail. And a PASS whose row the emitter refused now exits 2 as
+well (#9922 F-087) — "passed but unrecorded", with a `NO ROW WRITTEN` warning —
+instead of exiting 0 and leaving every aggregate green over a missing row. A
+measured FAIL exits 1 when the child exited 0 or 2 (including a summary-less
+mid-run `die()` after measured `  FAIL  ` cells, #19521) while preserving
+distinct non-VOID codes (such as 3); only the PASS branch moves from 0 to 2. The
 adapter-refusal path has the same shape (`rc == 0 ? 2 : rc`).
 
 ### What the emitter refuses

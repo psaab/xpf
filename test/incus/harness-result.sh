@@ -185,6 +185,22 @@ _ha_smoke_summary() {
 	# read as the result.
 	line=$(grep -oE '[0-9]+ passed, [0-9]+ failed' "$log" | tail -1)
 	if [[ -z "$line" ]]; then
+		# #19521: a smoke that already emitted one or more measured `  FAIL  `
+		# cell lines and then aborted before its summary (e.g. mid-run die() or
+		# set -e) must stay FAIL with its observed cell counts, never be demoted
+		# to VOID ("nothing measured"). Exit 77 is reserved for F-158 whole-run
+		# invocation VOID (shared-cluster lock contention invalidates every
+		# sample in the window, so it stays VOID even after a `  FAIL  ` line).
+		# Logs with no summary AND no measured FAIL cell still emit VOID.
+		local fail_cells pass_cells
+		if [[ "$rc" != "77" ]]; then
+			fail_cells=$(grep -cE '^  FAIL  .*[^[:space:]]' "$log" || true)
+			if ((10#${fail_cells:-0} > 0)); then
+				pass_cells=$(grep -cE '^  PASS  .*[^[:space:]]' "$log" || true)
+				printf '%s %s - -' "$((10#${pass_cells:-0}))" "$((10#$fail_cells))"
+				return 0
+			fi
+		fi
 		# #10122: the abort's own cause travels with the VOID. Every smoke
 		# dies through die() ("FATAL: ..."), and the run wrapper captures
 		# 2>&1, so the last FATAL line is why the summary never printed.
@@ -1731,9 +1747,11 @@ harness_result_run() {
 	rm -f "$log"
 
 	# Exit on the GATE's verdict, never the row's.
+	# #19521: a measured FAIL recovered from a mid-run die() (rc=2) must exit 1
+	# (FAIL), never 2 (VOID), while preserving distinct non-VOID codes (e.g. 3).
 	case "$gate_verdict" in
 	VOID) return 2 ;;
-	FAIL) return $((rc == 0 ? 1 : rc)) ;;
+	FAIL) return $((rc == 0 || rc == 2 ? 1 : rc)) ;;
 	*) ((emit_failed)) && return $((rc == 0 ? 2 : rc)); return "$rc" ;;
 	esac
 }

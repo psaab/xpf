@@ -2979,6 +2979,335 @@ else
 	bad "#18772: deb version attestation wrong:$dbm_fails"
 fi
 
+# ── #19521: mid-run abort after measured FAIL must stay FAIL, not VOID ──
+# Acceptance fixture: a counted `  FAIL  ` cell followed by `FATAL: phase2:
+# fw0 is not primary` and no summary line (exiting rc=2 from die()). Both
+# smoke adapters must classify FAIL with observed counts, and harness_result_run
+# must record a FAIL row and return rc=1 (never rc=2 / VOID).
+printf '%s\n' \
+	'  PASS  fw0 is primary for all RGs' \
+	'  PASS  phase1: fw1 took over as primary (1s)' \
+	'  FAIL  phase1: could not restore fw0 as primary within 60s (last refusal: RG0: barrier fenced)' \
+	'FATAL: phase2: fw0 is not primary — cannot proceed' >"$LOG"
+expect_field "#19521: smoke-cells preserves FAIL on summary-less mid-run abort after FAIL cell" smoke-cells 2 1 FAIL
+expect_field "#19521: smoke-cells recovered FAIL carries empty void_reason" smoke-cells 2 2 ""
+expect_field "#19521: smoke-cells recovered FAIL counts observed cells" smoke-cells 2 5 "cells_passed=2 cells_failed=1"
+expect_field "#19521: ha-smoke preserves FAIL on summary-less mid-run abort after FAIL cell" ha-smoke 2 1 FAIL
+expect_field "#19521: ha-smoke recovered FAIL counts observed cells" ha-smoke 2 5 "cells_passed=2 cells_failed=1"
+# F-158 precedence control: exit 77 is whole-run invocation VOID (e.g.
+# shared-cluster lock contention invalidating the sampling window) and must
+# stay VOID even when a preceding `  FAIL  ` line is in the log.
+expect_field "#19521: smoke-cells keeps F-158 rc=77 invocation VOID even with a FAIL line" smoke-cells 77 1 VOID
+expect_field "#19521: ha-smoke keeps F-158 rc=77 invocation VOID even with a FAIL line" ha-smoke 77 1 VOID
+
+rm -rf "$LEDGER"
+mkfake <<'FAKE'
+#!/usr/bin/env bash
+echo "  PASS  fw0 is primary for all RGs"
+echo "  PASS  phase1: fw1 took over as primary (1s)"
+echo "  FAIL  phase1: could not restore fw0 as primary within 60s (last refusal: RG0: barrier fenced)"
+echo "FATAL: phase2: fw0 is not primary — cannot proceed" >&2
+exit 2
+FAKE
+run_wrapper --gate fake-ha-crash-midabort --adapter smoke-cells -- "$WORK/fake-gate.sh"
+rc=$?
+if [[ "$rc" == "1" && "$(last_row_field verdict)" == "FAIL" ]]; then
+	ok "#19521: run wrapper turns summary-less FAIL+FATAL (child rc=2) into FAIL row with rc=1"
+else
+	bad "#19521: run wrapper misclassified summary-less FAIL+FATAL: rc=$rc verdict=$(last_row_field verdict)"
+fi
+
+# Distinct non-VOID failure codes (e.g. rc=3 divergence) stay intact on FAIL.
+rm -rf "$LEDGER"
+mkfake <<'FAKE'
+#!/usr/bin/env bash
+echo "  PASS  fw0 is primary for all RGs"
+echo "  FAIL  phase1: ownership divergence"
+echo "FATAL[DIVERGENCE]: phase1: primary/peer mismatch" >&2
+exit 3
+FAKE
+run_wrapper --gate fake-ha-crash-rc3 --adapter smoke-cells -- "$WORK/fake-gate.sh"
+rc=$?
+if [[ "$rc" == "3" && "$(last_row_field verdict)" == "FAIL" ]]; then
+	ok "#19521: run wrapper preserves distinct non-VOID rc=3 on recovered FAIL"
+else
+	bad "#19521: run wrapper altered rc=3 on recovered FAIL: rc=$rc verdict=$(last_row_field verdict)"
+fi
+
+# Negative control: summary-less abort with PASS cells only (no FAIL cell)
+# must remain VOID (rc=2) with its FATAL cause intact.
+printf '%s\n' \
+	'  PASS  fw0 is primary for all RGs' \
+	'  PASS  iperf3 target reachable (172.16.80.202)' \
+	'FATAL: phase1: iperf3 failed to start' >"$LOG"
+expect_field "#19521: smoke-cells keeps VOID when summary is absent and no FAIL cell exists" smoke-cells 2 1 VOID
+if [[ "$(adapt_field smoke-cells 2 2)" == *"FATAL: phase1: iperf3 failed to start"* ]]; then
+	ok "#19521: smoke-cells VOID without FAIL cell keeps its FATAL abort cause"
+else
+	bad "#19521: smoke-cells VOID lost its FATAL abort cause: $(adapt_field smoke-cells 2 2)"
+fi
+expect_field "#19521: ha-smoke keeps VOID when summary is absent and no FAIL cell exists" ha-smoke 2 1 VOID
+
+# Negative control: non-cell FAIL prose and blank `  FAIL  ` lines must NOT
+# trigger FAIL recovery when no summary line exists.
+printf '%s\n' \
+	'  PASS  fw0 is primary for all RGs' \
+	'  FAIL  ' \
+	'FATAL: FAIL during preflight setup' >"$LOG"
+expect_field "#19521: smoke-cells ignores non-cell FAIL prose and blank FAIL marker -> VOID" smoke-cells 2 1 VOID
+expect_field "#19521: ha-smoke ignores non-cell FAIL prose and blank FAIL marker -> VOID" ha-smoke 2 1 VOID
+
+rm -rf "$LEDGER"
+mkfake <<'FAKE'
+#!/usr/bin/env bash
+echo "  PASS  fw0 is primary for all RGs"
+echo "FATAL: phase1: iperf3 failed to start" >&2
+exit 2
+FAKE
+run_wrapper --gate fake-ha-crash-preflight-void --adapter smoke-cells -- "$WORK/fake-gate.sh"
+rc=$?
+if [[ "$rc" == "2" && "$(last_row_field verdict)" == "VOID" ]]; then
+	ok "#19521: run wrapper preserves VOID (rc=2) on preflight abort with no FAIL cells"
+else
+	bad "#19521: run wrapper misclassified preflight VOID: rc=$rc verdict=$(last_row_field verdict)"
+fi
+
+# Real test-ha-crash.sh hermetic regression: exercise
+#   1. preflight die() (VOID, rc=2, no summary),
+#   2. mid-run phase2 not-primary after failed restore (FAIL, rc=1, 1 summary),
+#   3. mid-run phase2 iperf3 start failure with clean phase1 (VOID, rc=2, no summary),
+#   4. mid-run phase2 iperf3 start failure after phase1 FAIL (die() FAIL>0 -> FAIL, rc=1, 1 summary),
+#   5. unexpected set -e abort after FAIL>0 (cleanup() fallback -> FAIL, rc=1, 1 summary).
+ha_crash_work="$WORK/ha-crash-19521"
+mkdir -p "$ha_crash_work/bin"
+cat >"$ha_crash_work/bin/sleep" <<'STUB_SLEEP'
+#!/usr/bin/env bash
+exit 0
+STUB_SLEEP
+chmod +x "$ha_crash_work/bin/sleep"
+
+cat >"$ha_crash_work/bin/incus" <<'STUB_INCUS'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${HA_CRASH_STATE:?}"
+scenario="${HA_CRASH_SCENARIO:?}"
+sub="${1:-}"
+shift || true
+case "$sub" in
+list)
+	exit 0
+	;;
+info)
+	inst="${1:-}"
+	if [[ "$scenario" == "preflight-down" && "$inst" == "fw0" ]]; then
+		echo "Status: STOPPED"
+	elif [[ -f "$state/fw0.stopped" && "$inst" == "fw0" ]]; then
+		echo "Status: STOPPED"
+	else
+		echo "Status: RUNNING"
+	fi
+	exit 0
+	;;
+stop)
+	: >"$state/fw0.stopped"
+	echo "fw1" >"$state/owner"
+	exit 0
+	;;
+start)
+	rm -f "$state/fw0.stopped"
+	: >"$state/fw0.restarted"
+	exit 0
+	;;
+exec)
+	inst="${1:-}"
+	shift || true
+	[[ "${1:-}" == "--" ]] && shift
+	cmd="${1:-}"
+	case "$cmd" in
+	sh)
+		printf 'UNIT|apt-daily.service|3|inactive\nUNIT|apt-daily-upgrade.service|3|inactive\nPS_OK\n'
+		exit 0
+		;;
+	systemctl)
+		exit 0
+		;;
+	date)
+		printf '1700000000.000000000\n'
+		exit 0
+		;;
+	timeout)
+		if [[ "${3:-}" == "chronyc" ]]; then
+			printf 'Reference ID    : 01020304 (1.2.3.4)\nLeap status     : Normal\n'
+		fi
+		exit 0
+		;;
+	chronyc)
+		printf 'Reference ID    : 01020304 (1.2.3.4)\nLeap status     : Normal\n'
+		exit 0
+		;;
+	cat)
+		if [[ "${2:-}" == "/proc/uptime" ]]; then
+			printf '100.0 100.0\n'
+		fi
+		exit 0
+		;;
+	awk)
+		printf '100.0\n'
+		exit 0
+		;;
+	cli)
+		cli_cmd="${3:-}"
+		owner=$(cat "$state/owner" 2>/dev/null || echo fw0)
+		case "$cli_cmd" in
+		"show configuration system ntp")
+			printf 'server 1.2.3.4;\n'
+			;;
+		"show chassis cluster status")
+			if [[ "$owner" == "fw0" ]]; then
+				r0=primary; r1=secondary
+			else
+				r0=secondary; r1=primary
+			fi
+			for rg in 0 1 2; do
+				printf 'Redundancy group: %d , Failover count: 1\n' "$rg"
+				printf 'node0  200      %-14s no       no       None\n' "$r0"
+				printf 'node1  100      %-14s no       no       None\n' "$r1"
+			done
+			;;
+		"request chassis cluster failover redundancy-group "*)
+			echo "fw0" >"$state/owner"
+			: >"$state/phase1.restored"
+			printf 'Initiated manual failover\n'
+			;;
+		"show security flow session "*)
+			if [[ "$scenario" == "phase2-iperf-fail-after-phase1-fail" ]]; then
+				printf 'Session ID: 1\n'
+			else
+				printf 'Session ID: 1\nSession ID: 2\nSession ID: 3\nSession ID: 4\n'
+			fi
+			;;
+		esac
+		exit 0
+		;;
+	bash)
+		if [[ "$scenario" == "phase1-tcp-set-e-fail" && -f "$state/fw0.stopped" && "${3:-}" == *"/dev/tcp/"* ]]; then
+			exit 1
+		fi
+		exit 0
+		;;
+	pgrep)
+		if [[ ( "$scenario" == "phase2-iperf-fail-clean" || "$scenario" == "phase2-iperf-fail-after-phase1-fail" ) && -f "$state/phase1.restored" ]]; then
+			exit 1
+		fi
+		exit 0
+		;;
+	grep)
+		printf '[SUM]   0.00-1.00   sec  1.25 GBytes  10.7 Gbits/sec\n'
+		exit 0
+		;;
+	*)
+		exit 0
+		;;
+	esac
+	;;
+esac
+exit 0
+STUB_INCUS
+chmod +x "$ha_crash_work/bin/incus"
+
+cat >"$ha_crash_work/cluster.env" <<'ENVEOF'
+INCUS_REMOTE=""
+FW0=fw0
+FW1=fw1
+CLUSTER_LAN_HOST=lan-host
+IPERF_TARGET4=172.16.80.202
+ENVEOF
+
+run_real_ha_crash_scenario() {
+	local scenario="$1" restore_wait="${2:-0}" st="$ha_crash_work/state-$1" out_file="$ha_crash_work/out-$1.log"
+	rm -rf "$st"
+	mkdir -p "$st"
+	echo "fw0" >"$st/owner"
+	local lock="$ha_crash_work/lock-$1"
+	: >"$lock"
+	(
+		export PATH="$ha_crash_work/bin:$PATH"
+		export HA_CRASH_STATE="$st"
+		export HA_CRASH_SCENARIO="$scenario"
+		export BPFRX_CLUSTER_ENV="$ha_crash_work/cluster.env"
+		export XPF_CLUSTER_LOCK="$lock"
+		export XPF_CLUSTER_OWNER="$ha_crash_work/owner-$1"
+		export XPF_CLUSTER_EPOCH="$ha_crash_work/epoch-$1"
+		export XPF_CLUSTER_LOCK_HELD="${lock}:$$"
+		export XPF_CLUSTER_APT_QUIET=0
+		export XPF_REQUIRE_HUGEPAGES=0
+		export XPF_FAILOVER_CLOCK_SAMPLES=1
+		export XPF_FAILOVER_CLOCK_BUDGET_S=1
+		export RESTORE_FW0_WAIT="$restore_wait"
+		export CRASH_CYCLES=1
+		bash "$SCRIPT_DIR/test-ha-crash.sh"
+	) >"$out_file" 2>&1
+}
+
+hc_rc=0
+run_real_ha_crash_scenario "preflight-down" 0 || hc_rc=$?
+cp "$ha_crash_work/out-preflight-down.log" "$LOG"
+if [[ "$hc_rc" == "2" && "$(adapt_field smoke-cells "$hc_rc" 1)" == "VOID" ]] &&
+	! grep -qE '[0-9]+ passed, [0-9]+ failed' "$LOG"; then
+	ok "#19521: real test-ha-crash.sh preflight die() exits 2 without summary -> VOID"
+else
+	bad "#19521: real test-ha-crash.sh preflight die() wrong: rc=$hc_rc verdict=$(adapt_field smoke-cells "$hc_rc" 1) tail=$(tail -n 5 "$LOG" | tr '\n' '|')"
+fi
+
+hc_rc=0
+run_real_ha_crash_scenario "phase2-not-primary" 0 || hc_rc=$?
+cp "$ha_crash_work/out-phase2-not-primary.log" "$LOG"
+if [[ "$hc_rc" == "1" && "$(adapt_field smoke-cells "$hc_rc" 1)" == "FAIL" ]] &&
+	[[ $(grep -cE '[0-9]+ passed, [0-9]+ failed' "$LOG") -eq 1 ]] &&
+	grep -q 'HA crash test: .* passed, 2 failed' "$LOG" &&
+	grep -q '  FAIL  phase1: could not restore fw0 as primary' "$LOG" &&
+	grep -q '  FAIL  phase2: fw0 is not primary' "$LOG"; then
+	ok "#19521: real test-ha-crash.sh failed restore + phase2 abort emits one summary (2 failed) and exits 1 -> FAIL"
+else
+	bad "#19521: real test-ha-crash.sh phase2-not-primary wrong: rc=$hc_rc verdict=$(adapt_field smoke-cells "$hc_rc" 1) summaries=$(grep -cE '[0-9]+ passed, [0-9]+ failed' "$LOG" || true) tail=$(tail -n 10 "$LOG" | tr '\n' '|')"
+fi
+
+hc_rc=0
+run_real_ha_crash_scenario "phase2-iperf-fail-clean" 5 || hc_rc=$?
+cp "$ha_crash_work/out-phase2-iperf-fail-clean.log" "$LOG"
+if [[ "$hc_rc" == "2" && "$(adapt_field smoke-cells "$hc_rc" 1)" == "VOID" ]] &&
+	! grep -qE '[0-9]+ passed, [0-9]+ failed' "$LOG" &&
+	grep -q 'FATAL: phase2: iperf3 failed to start' "$LOG"; then
+	ok "#19521: real test-ha-crash.sh phase2 iperf3 start failure with clean phase1 stays VOID (rc=2, no summary)"
+else
+	bad "#19521: real test-ha-crash.sh phase2-iperf-fail-clean wrong: rc=$hc_rc verdict=$(adapt_field smoke-cells "$hc_rc" 1) tail=$(tail -n 10 "$LOG" | tr '\n' '|')"
+fi
+
+hc_rc=0
+run_real_ha_crash_scenario "phase2-iperf-fail-after-phase1-fail" 5 || hc_rc=$?
+cp "$ha_crash_work/out-phase2-iperf-fail-after-phase1-fail.log" "$LOG"
+if [[ "$hc_rc" == "1" && "$(adapt_field smoke-cells "$hc_rc" 1)" == "FAIL" ]] &&
+	[[ $(grep -cE '[0-9]+ passed, [0-9]+ failed' "$LOG") -eq 1 ]] &&
+	grep -q 'HA crash test: .* passed, 1 failed' "$LOG" &&
+	grep -q 'FATAL: phase2: iperf3 failed to start' "$LOG" &&
+	grep -q '  FAIL  phase1: fw0 has only 1 sessions' "$LOG"; then
+	ok "#19521: real test-ha-crash.sh phase2 iperf3 die() after phase1 FAIL emits one summary (1 failed) and exits 1 -> FAIL"
+else
+	bad "#19521: real test-ha-crash.sh phase2-iperf-fail-after-phase1-fail wrong: rc=$hc_rc verdict=$(adapt_field smoke-cells "$hc_rc" 1) summaries=$(grep -cE '[0-9]+ passed, [0-9]+ failed' "$LOG" || true) tail=$(tail -n 10 "$LOG" | tr '\n' '|')"
+fi
+
+hc_rc=0
+run_real_ha_crash_scenario "phase1-tcp-set-e-fail" 0 || hc_rc=$?
+cp "$ha_crash_work/out-phase1-tcp-set-e-fail.log" "$LOG"
+if [[ "$hc_rc" == "1" && "$(adapt_field smoke-cells "$hc_rc" 1)" == "FAIL" ]] &&
+	[[ $(grep -cE '[0-9]+ passed, [0-9]+ failed' "$LOG") -eq 1 ]] &&
+	grep -q 'HA crash test: .* passed, 1 failed' "$LOG" &&
+	grep -q '  FAIL  phase1: new TCP connection failed' "$LOG"; then
+	ok "#19521: real test-ha-crash.sh set -e abort after FAIL triggers cleanup() summary fallback and exits 1 -> FAIL"
+else
+	bad "#19521: real test-ha-crash.sh phase1-tcp-set-e-fail wrong: rc=$hc_rc verdict=$(adapt_field smoke-cells "$hc_rc" 1) summaries=$(grep -cE '[0-9]+ passed, [0-9]+ failed' "$LOG" || true) tail=$(tail -n 10 "$LOG" | tr '\n' '|')"
+fi
+
 # ── summary ──────────────────────────────────────────────────────────
 echo
 echo "  harness-result selftest: $PASS passed, $FAIL failed"

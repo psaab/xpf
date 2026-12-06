@@ -333,6 +333,24 @@ MUTATIONS = {
         '\t\tprintf \'PASS\\tno "<n> passed, <n> failed" summary line',
         "the VOID for a smoke that died before its summary",
     ),
+    "smoke-aborted-fail-demoted-to-void": (
+        SH_FILE, "sh",
+        '\t\t\tif ((10#${fail_cells:-0} > 0)); then',
+        '\t\t\tif false; then',
+        "the #19521 FAIL preservation: a smoke with measured FAIL cells that aborts before its summary is demoted to VOID",
+    ),
+    "f158-rc77-void-overridden-by-fail": (
+        SH_FILE, "sh",
+        '\t\tif [[ "$rc" != "77" ]]; then',
+        '\t\tif true; then',
+        "the F-158 rc=77 invocation VOID guard: contaminated lock-contention runs with a FAIL line stop reporting VOID",
+    ),
+    "fail-verdict-preserves-void-rc2": (
+        SH_FILE, "sh",
+        '\tFAIL) return $((rc == 0 || rc == 2 ? 1 : rc)) ;;',
+        '\tFAIL) return $((rc == 0 ? 1 : rc)) ;;',
+        "the #19521 rc normalization: a recovered FAIL from a child that called die() (rc=2) exits 2 (VOID) instead of 1 (FAIL)",
+    ),
     "abort-cause-dropped": (
         SH_FILE, "sh",
         '\tfatal_line=$(grep -E \'^FATAL: \' "$1" | tail -1)',

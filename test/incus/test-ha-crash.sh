@@ -78,6 +78,7 @@ FAIL=0
 # as honest as the harness-result.sh row.
 VOID=0
 ERRORS=()
+SUMMARY_PRINTED=0
 LOG="/tmp/iperf3-ha-crash.log"
 # #9692: how long to let the established streams settle after a takeover, and
 # the rate their most recent [SUM] interval must reach to count as recovered.
@@ -88,7 +89,55 @@ info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 void()  { echo "  VOID  $*"; VOID=$((VOID + 1)); }
-die()   { echo "FATAL: $*" >&2; exit 2; }
+
+print_results() {
+	SUMMARY_PRINTED=1
+	echo
+	echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+	echo "  HA crash test: $PASS passed, $FAIL failed"
+	echo "  (hard-stop + daemon-stop + ${CRASH_CYCLES} crash cycles)"
+	echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+	if [[ $FAIL -gt 0 ]]; then
+		echo
+		echo "Failures:"
+		for err in "${ERRORS[@]}"; do
+			echo "  - $err"
+		done
+	elif [[ $VOID -gt 0 ]]; then
+		echo
+		echo "  ${VOID} cell(s) VOID: the run is not a pass (see the VOID lines above)"
+	fi
+}
+
+finish_results() {
+	print_results
+	if [[ $FAIL -gt 0 ]]; then
+		exit 1
+	fi
+	if [[ $VOID -gt 0 ]]; then
+		exit 2
+	fi
+	exit 0
+}
+
+# #19521: a mid-run phase abort after earlier measured phases must record its
+# failure, emit the summary, and exit 1 rather than calling die() (exit 2
+# without a summary, which demotes measured FAILs to a VOID ledger row).
+abort_phase() {
+	fail "$*"
+	finish_results
+}
+
+die() {
+	echo "FATAL: $*" >&2
+	# #19521: never discard already-counted FAIL cells into a summary-less
+	# exit-2 VOID. True preflight aborts before any FAIL still exit 2 (VOID).
+	if [[ $FAIL -gt 0 ]]; then
+		finish_results
+	fi
+	exit 2
+}
 
 # established_streams_recovered <phase> — #9692. The iperf3 client started
 # before the failure must still be running and forwarding after the takeover.
@@ -279,6 +328,13 @@ cleanup() {
 	incus exec "$FW1" -- cli -c "clear security flow session all" 2>/dev/null || true
 	# #18757: reset ManualFailover holds on both nodes and verify no Manual=yes remains.
 	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
+	# #19521: if an unexpected mid-run error aborted before finish_results
+	# after measured FAILs were already counted, emit the summary and exit 1
+	# so harness-result.sh cannot mistake the run for a preflight VOID.
+	if [[ $SUMMARY_PRINTED -eq 0 && $FAIL -gt 0 && $rc -ne 130 && $rc -ne 143 ]]; then
+		print_results
+		rc=1
+	fi
 	exit "$rc"
 }
 
@@ -497,7 +553,7 @@ info "Phase 2: Daemon stop — testing fail-closed shutdown behavior"
 
 # Ensure fw0 is primary
 if ! fw0_is_primary; then
-	die "phase2: fw0 is not primary — cannot proceed"
+	abort_phase "phase2: fw0 is not primary — cannot proceed"
 fi
 
 # Start iperf3
@@ -603,7 +659,7 @@ info "Phase 3: Multi-cycle crash test (${CRASH_CYCLES} cycles)"
 
 # Ensure fw0 is primary
 if ! fw0_is_primary; then
-	die "phase3: fw0 is not primary — cannot proceed"
+	abort_phase "phase3: fw0 is not primary — cannot proceed"
 fi
 
 cycle_failures=0
@@ -754,22 +810,4 @@ fi
 
 # ── Results ──────────────────────────────────────────────────────────
 
-echo
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  HA crash test: $PASS passed, $FAIL failed"
-echo "  (hard-stop + daemon-stop + ${CRASH_CYCLES} crash cycles)"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-
-if [[ $FAIL -gt 0 ]]; then
-	echo
-	echo "Failures:"
-	for err in "${ERRORS[@]}"; do
-		echo "  - $err"
-	done
-	exit 1
-fi
-if [[ $VOID -gt 0 ]]; then
-	echo
-	echo "  ${VOID} cell(s) VOID: the run is not a pass (see the VOID lines above)"
-	exit 2
-fi
+finish_results
