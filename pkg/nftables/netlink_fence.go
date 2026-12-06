@@ -8,26 +8,32 @@ package nftables
 // plus the VRF-slave IPv6 link-local fallback; the additive gap fence applies
 // the same predicates while preserving retained main-table and multicast policy.
 
-// hostInboundFenceMandatoryAdmitsNetlink mirrors the text oracle's shared
-// mandatory admits: global ESP/AH, established/related, IPv6 ND, and v4/v6
-// PMTUD/error. Catalog-group drops follow ESP/AH; non-unicast drops follow the
-// mandatory L3 admits and MLD fall-through, before established-flow acceptance.
-// WireGuard admissions have serving-zone scope; no named counters are added to
-// the transient fence.
-func hostInboundFenceMandatoryAdmitsNetlink(p *nlPlan) {
-	hostInboundFenceMandatoryAdmitsNetlinkViews(p, nil)
-}
-
-// hostInboundFenceMandatoryAdmitsNetlinkViews is the views-aware form
-// (#15931): ND admits are scoped per retaining view. Nil views (early
-// barrier, no config) keep the mandatory unscoped ND admit.
+// hostInboundFenceMandatoryAdmitsNetlinkViews mirrors the text oracle's shared
+// mandatory admits: global ESP/AH, v4/v6 PMTUD/error, views-scoped IPv6 ND
+// (#15931; nil views keep the mandatory unscoped ND admit), the #19494 ICMPv4
+// Redirect drop, and established/related. Catalog-group drops follow ESP/AH;
+// non-unicast drops follow the mandatory L3 admits and MLD fall-through, before
+// established-flow acceptance. WireGuard admissions have serving-zone scope; no
+// named counters are added to the transient fence.
 func hostInboundFenceMandatoryAdmitsNetlinkViews(p *nlPlan, views []HostInboundZoneView) {
 	p.rule().l4protoSet([]uint8{50, 51}).emit(verdictAccept()...)
 	emitHostInboundFenceEstablishedAndL3AdmitsNetlink(p, views)
 }
 
+// hostInboundFenceMandatoryAdmitsWithoutRedirectDropNetlink emits the shared
+// mandatory admits (ESP/AH, v6/v4 errors, unscoped ND, ct established/related)
+// WITHOUT emitting `icmp type redirect drop`, for callers like
+// emitEarlyInputBarrierAdmitsWithLifeline that already emitted the redirect
+// drop earlier (ahead of lifeline accepts) so it is never duplicated (#19494).
+func hostInboundFenceMandatoryAdmitsWithoutRedirectDropNetlink(p *nlPlan) {
+	p.rule().l4protoSet([]uint8{50, 51}).emit(verdictAccept()...)
+	emitHostInboundFenceL3AdmitsNetlink(p, nil)
+	p.rule().ctEstablishedRelated().emit(verdictAccept()...)
+}
+
 func emitHostInboundFenceEstablishedAndL3AdmitsNetlink(p *nlPlan, views []HostInboundZoneView) {
 	emitHostInboundFenceL3AdmitsNetlink(p, views)
+	emitICMPv4RedirectDrop(p)
 	p.rule().ctEstablishedRelated().emit(verdictAccept()...)
 }
 
@@ -214,6 +220,7 @@ func buildHostInboundFenceNetlink(p *nlPlan, spec FenceSpec) {
 	p.rule().daddr(famV6, []string{"ff02::/16"}, false).
 		icmpType(famV6, []uint8{130, 131, 132, 143}).emit(verdictReturn()...)
 	emitHostInboundNonUnicastFenceDropsNetlink(p, spec.Views, spec.UnzonedIngressNetdevs, spec.UnzonedIngressVRFSlaves)
+	emitICMPv4RedirectDrop(p)
 	p.rule().ctEstablishedRelated().emit(verdictAccept()...)
 	buildFenceDropsAfterMandatoryAdmitsNetlink(p, spec)
 	emitHostInboundLinkLocalFenceDropsNetlink(p, spec.Views, spec.UnzonedIngressNetdevs, spec.UnzonedIngressVRFSlaves)

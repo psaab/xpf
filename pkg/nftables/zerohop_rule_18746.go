@@ -32,6 +32,50 @@ var zeroHopLimitLocalDropKernelNames = []string{
 	"meta", "cmp", "payload", "cmp", "fib", "byteorder", "lookup", "immediate",
 }
 
+// icmpv4RedirectDropKernelNames is the kernel's expression list for the #19494
+// built-in `icmp type redirect drop` rule emitted ahead of every
+// `ct state established,related` accept. Like the #16841 zero-hop DROP, it is
+// unconditional L3 hygiene rather than host-inbound policy enforcement, so
+// TableDropsInput / TableEnforcing must not treat an admits-only shell carrying
+// it as having host-inbound DROP rules.
+var icmpv4RedirectDropKernelNames = []string{
+	"meta", "cmp", "meta", "cmp", "payload", "cmp", "immediate",
+}
+
+// isICMPv4RedirectDropRule reports whether rule is EXACTLY the #19494 built-in
+// `icmp type redirect drop` rule (with no UserData). Any near-miss (different
+// type, extra counter, non-DROP verdict, hidden expression, or attached
+// UserData) returns false so real rules stay counted.
+func isICMPv4RedirectDropRule(rule *nftables.Rule, kernelNames []string) bool {
+	if rule == nil || len(rule.UserData) != 0 || !slices.Equal(kernelNames, icmpv4RedirectDropKernelNames) {
+		return false
+	}
+	want := append(
+		append(nfprotoGuard(famV4), l4protoGuard(unix.IPPROTO_ICMP)...),
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{icmpv4TypeRedirect}},
+	)
+	if len(rule.Exprs) != len(want)+1 {
+		return false
+	}
+	fam := byte(nftables.TableFamilyINet)
+	for i, w := range want {
+		wantBytes, err := expr.Marshal(fam, w)
+		if err != nil {
+			return false
+		}
+		gotBytes, err := expr.Marshal(fam, rule.Exprs[i])
+		if err != nil {
+			return false
+		}
+		if !bytes.Equal(wantBytes, gotBytes) {
+			return false
+		}
+	}
+	verdict, ok := rule.Exprs[len(want)].(*expr.Verdict)
+	return ok && verdict.Kind == expr.VerdictDrop && verdict.Chain == ""
+}
+
 // isZeroHopLimitLocalDropRule reports whether rule is EXACTLY the #16841
 // zero-hop rule. rule.Exprs is GetRules' typed decode, which lacks the
 // byteorder: v0.3.0 drops it. kernelNames is the kernel's expression list for
@@ -216,9 +260,12 @@ func isLo0BuiltInInternalAcceptRule(rule *nftables.Rule, kernelNames []string) b
 }
 
 // inputRulesBeyondZeroHop reads tbl's input chain and returns its rules other
-// than the exact #16841 zero-hop rule (and, for Lo0TableName, the #18729/#18786
-// built-in internal/VRF-local accept rules so TableEnforcing stays symmetric
-// with nlPlan.operatorRules()). An absent chain reads as no rules.
+// than the exact #16841 zero-hop rule, the #19494 built-in `icmp type redirect
+// drop` rule (outside Lo0TableName, so an operator-authored lo0 filter dropping
+// ICMPv4 redirects keeps InstallLo0/TableEnforcing symmetry), and — for
+// Lo0TableName — the #18729/#18786 built-in internal/VRF-local accept rules so
+// TableEnforcing stays symmetric with nlPlan.operatorRules(). An absent chain
+// reads as no rules.
 //
 // The typed GetRules decode and the kernel expression-name dump are two
 // separate reads, so the pair is bracketed by the nf_tables generation
@@ -263,7 +310,7 @@ func inputRulesBeyondZeroHop(c *nftables.Conn, tbl *nftables.Table, chain *nftab
 				if err != nil {
 					return err
 				}
-				if !zeroHop {
+				if !zeroHop && !(tbl.Name != Lo0TableName && isICMPv4RedirectDropRule(rule, names)) {
 					if tbl.Name == Lo0TableName && isLo0BuiltInInternalAcceptRule(rule, names) {
 						continue
 					}

@@ -466,6 +466,23 @@ func hopLimitZeroExprs() []expr.Any {
 	}
 }
 
+// icmpv4TypeRedirect is ICMPv4 type 5 (Redirect, RFC 792).
+const icmpv4TypeRedirect uint8 = 5
+
+// emitICMPv4RedirectDrop queues `icmp type redirect drop` (IPv4 ICMP type 5)
+// ahead of conntrack `established,related` accepts (#19494). Linux
+// `nf_conntrack_icmpv4_error` classifies ICMPv4 Redirect as an ICMP error and
+// attaches it to the quoted firewall-originated flow as IP_CT_RELATED_REPLY,
+// so a type-blind `ct state established,related` accept admits spoofed on-link
+// redirects into `icmp_rcv` -> `__ip_do_redirect` whenever `ip_forward=0`
+// flips `accept_redirects=1` without opt-in `system no-redirects`. Dropping
+// ICMPv4 type 5 explicitly before every `ctEstablishedRelated()` accept closes
+// the route-exception bypass unconditionally across every forwarding/sysctl
+// window and mirrors the IPv6 Redirect (137) exclusion (#13982).
+func emitICMPv4RedirectDrop(p *nlPlan) {
+	p.rule().icmpType(famV4, []uint8{icmpv4TypeRedirect}).emit(verdictDrop()...)
+}
+
 // EmitZeroHopLimitLocalDrop queues the #16841 default rejection
 // (`ip6 hoplimit 0 fib daddr type { local, anycast } drop`) unless the
 // knob admits local hop-limit-0 packets. Shared by every kernel input

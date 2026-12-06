@@ -70,6 +70,7 @@ func buildHostInboundNetlink(p *nlPlan, spec HostInboundSpec) {
 		emitHostInboundScreenFloodNetlink(p, screenFloodRules, HostInboundScreenFloodReplyDirection)
 		emitJunosHostMulticastProgramJumpsNetlink(p, spec.Programs)
 		emitHostInboundMulticastGuardsNetlink(p, spec.Views, spec.UnzonedIngressNetdevs, spec.UnzonedIngressVRFSlaves)
+		emitICMPv4RedirectDrop(p)
 		p.rule().ctEstablishedRelated().ctDirectionReply().emit(verdictAccept()...)
 		emitHostInboundScreenFloodNetlink(p, screenFloodRules, HostInboundScreenFloodOriginalICMP)
 		emitHostInboundICMPAcceptsNetlink(p, spec.Views, spec.Programs)
@@ -87,6 +88,7 @@ func buildHostInboundNetlink(p *nlPlan, spec HostInboundSpec) {
 		emitHostInboundScreenFloodNetlink(p, screenFloodRules, HostInboundScreenFloodReplyDirection)
 		emitJunosHostMulticastProgramJumpsNetlink(p, spec.Programs)
 		emitHostInboundMulticastGuardsNetlink(p, spec.Views, spec.UnzonedIngressNetdevs, spec.UnzonedIngressVRFSlaves)
+		emitICMPv4RedirectDrop(p)
 		p.rule().ctEstablishedRelated().ctDirectionReply().emit(verdictAccept()...)
 		emitHostInboundScreenFloodNetlink(p, screenFloodRules, HostInboundScreenFloodOriginal)
 		emitHostInboundICMPAcceptsNetlink(p, spec.Views, nil)
@@ -169,6 +171,7 @@ func emitHostReplyGuardChainNetlink(p *nlPlan) {
 	}
 	p.inChain(guard, func() {
 		p.rule().iifnameExcept([]string{HostInboundReplyIfname}).emit(verdictAccept()...)
+		emitICMPv4RedirectDrop(p)
 		p.rule().ctEstablishedRelated().ctDirectionReply().emit(verdictAccept()...)
 		p.rule().emit(verdictDrop()...)
 	})

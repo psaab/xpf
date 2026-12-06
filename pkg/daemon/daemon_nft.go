@@ -2135,9 +2135,11 @@ func buildFenceTablePayload(tableName string, priority int, views []dpuserspace.
 		rules = append(rules, mandatory[1:]...)
 		rules = append(rules, "    ip6 daddr ff02::/16 icmpv6 type { 130, 131, 132, 143 } return")
 		emitHostInboundNonUnicastFenceDrops(&rules, views, unzonedIngressNetdevs, unzonedIngressVRFSlaves)
+		rules = append(rules, "    icmp type redirect drop")
 		rules = append(rules, "    ct state established,related accept")
 	} else {
 		rules = append(rules, mandatory...)
+		rules = append(rules, "    icmp type redirect drop")
 		rules = append(rules, "    ct state established,related accept")
 	}
 	emitHostInboundFenceWGAdmits(&rules, views, wgZonePorts)
@@ -2323,6 +2325,7 @@ func hostInboundFenceMandatoryAdmits() []string {
 		"    meta l4proto { 50, 51 } accept",
 		"    icmpv6 type { 1, 2, 3, 4 } accept",
 		"    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept",
+		"    icmp type redirect drop",
 		"    ct state established,related accept",
 	}
 }
@@ -2680,6 +2683,7 @@ func buildHostInboundGapFencePayloadForTable(tableName string, priority int, vie
 		xnft.HostInboundStaleReplyGuardRules(nil, uncoveredV4, uncoveredV6, wgListenPorts, false),
 	)...)
 	rules = append(rules, hostInboundFenceMandatoryAdmitsViews(views)...)
+	rules = append(rules, "    icmp type redirect drop")
 	rules = append(rules, "    ct state established,related accept")
 	emitHostInboundGapFenceWGAdmits(&rules, views, uncoveredV4, uncoveredV6, wgZonePorts)
 	emitDHCPBackstopAdmits(&rules, vrfBackstop)
@@ -2918,7 +2922,9 @@ func hostInboundHasIngressScope(views []dpuserspace.ZoneHostInboundView, unzoned
 //     stage_ipsec_passthrough_check); the kernel XFRM stack decrypts before
 //     any host-inbound deny can apply.
 //
-//  2. ct state established,related ct direction reply accept — only
+//  2. icmp type redirect drop (#19494) followed by
+//     ct state established,related ct direction reply accept — ICMPv4 Redirect
+//     (type 5) is dropped before conntrack accepts RELATED replies, and only
 //     firewall-originated reply traffic is admitted before ingress judgement;
 //     original-direction established traffic is intentionally re-evaluated.
 //
@@ -3176,10 +3182,13 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 		emitHostInboundScreenFloodText(&rules, screenFloodRules, xnft.HostInboundScreenFloodReplyDirection)
 		emitJunosHostMulticastProgramJumps(&rules, programs)
 		emitHostInboundMulticastIngressGuards(&rules, views, unzonedIngressNetdevs, unzonedIngressVRFSlaves)
-		// (2) Firewall-ORIGINATED reply traffic (host-OUTBOUND flow return).
-		// junos-host governs host-INBOUND original-direction only, so only the
-		// reply direction is admitted ahead of the fine DROP; the denied source's
-		// original-direction established inbound falls through to the DROP below.
+		// (2) Drop ICMPv4 Redirect (type 5) before accepting RELATED replies
+		// (#19494), then admit firewall-ORIGINATED reply traffic (host-OUTBOUND
+		// flow return). junos-host governs host-INBOUND original-direction only,
+		// so only the reply direction is admitted ahead of the fine DROP; the
+		// denied source's original-direction established inbound falls through
+		// to the DROP below.
+		rules = append(rules, "    icmp type redirect drop")
 		rules = append(rules, "    ct state established,related ct direction reply accept")
 		// (3) #16862: mandatory L3 admits before the fine jumps (see above).
 		emitHostInboundScreenFloodText(&rules, screenFloodRules, xnft.HostInboundScreenFloodOriginalICMP)
@@ -3215,9 +3224,11 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 		emitHostInboundScreenFloodText(&rules, screenFloodRules, xnft.HostInboundScreenFloodReplyDirection)
 		emitJunosHostMulticastProgramJumps(&rules, programs)
 		emitHostInboundMulticastIngressGuards(&rules, views, unzonedIngressNetdevs, unzonedIngressVRFSlaves)
-		// Firewall-ORIGINATED reply traffic is accepted before ingress
-		// adjudication; original-direction established traffic reaches the
-		// residual accept only after the ingress-zone rules below.
+		// Drop ICMPv4 Redirect (type 5) before accepting RELATED replies
+		// (#19494), then accept firewall-ORIGINATED reply traffic before
+		// ingress adjudication; original-direction established traffic reaches
+		// the residual accept only after the ingress-zone rules below.
+		rules = append(rules, "    icmp type redirect drop")
 		rules = append(rules, "    ct state established,related ct direction reply accept")
 		emitHostInboundScreenFloodText(&rules, screenFloodRules, xnft.HostInboundScreenFloodOriginal)
 		emitHostInboundICMPAccepts(&rules, views, nil)
@@ -3305,6 +3316,7 @@ func emitHostReplyGuardChain(rules *[]string) {
 		"  chain host_reply_guard {",
 		fmt.Sprintf("    type filter hook input priority %d; policy accept;", nftHostReplyGuardPriority),
 		"    iifname != \""+xnft.HostInboundReplyIfname+"\" accept",
+		"    icmp type redirect drop",
 		"    ct state established,related ct direction reply accept",
 		"    drop",
 		"  }",

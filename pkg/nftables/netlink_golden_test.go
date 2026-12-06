@@ -86,6 +86,12 @@ func TestGoldenExprEncoding(t *testing.T) {
 			want:  "r00: meta(key=15,reg=1) cmp(op=0,reg=1,02) meta(key=16,reg=1) cmp(op=0,reg=1,01) payload(base=2,off=0,len=1,reg=1) lookup(inv=false,set=[03,0b,0c]) verdict(1)\n",
 		},
 		{
+			// nft: icmp type redirect drop  (#19494: v4 Redirect=5 dropped ahead of ct established,related)
+			name:  "icmp4_redirect_drop",
+			build: func(p *nlPlan) { emitICMPv4RedirectDrop(p) },
+			want:  "r00: meta(key=15,reg=1) cmp(op=0,reg=1,02) meta(key=16,reg=1) cmp(op=0,reg=1,01) payload(base=2,off=0,len=1,reg=1) cmp(op=0,reg=1,05) verdict(0)\n",
+		},
+		{
 			// nft: udp dport { 51820, 51821 } accept  (WireGuard listen ports)
 			name: "wireguard_udp_dport_set_accept",
 			build: func(p *nlPlan) {

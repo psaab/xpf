@@ -27,8 +27,8 @@ func TestEarlyInputBarrierPlanClosesHostServicesAndPreservesControl10751(t *test
 	if p.err != nil {
 		t.Fatalf("build early input barrier: %v", p.err)
 	}
-	if len(p.rules) != 8 {
-		t.Fatalf("early input barrier rule count = %d, want loopback + five mandatory L3 + two family-split DHCP-client admits", len(p.rules))
+	if len(p.rules) != 9 {
+		t.Fatalf("early input barrier rule count = %d, want loopback + five mandatory L3 admits + ICMPv4 redirect drop + two family-split DHCP-client admits", len(p.rules))
 	}
 
 	loopback := p.rules[0]
@@ -45,16 +45,28 @@ func TestEarlyInputBarrierPlanClosesHostServicesAndPreservesControl10751(t *test
 	}
 	assertInputBarrierAccepts10751(t, loopback)
 
+	redirectDropIdx := -1
+	ctAcceptIdx := -1
 	for i, rule := range p.rules {
+		if canonRule(p, rule) == canonICMPv4RedirectDrop19494 {
+			redirectDropIdx = i
+			continue
+		}
+		if ruleHasCtEstablishedRelated19494(rule) {
+			ctAcceptIdx = i
+		}
 		assertInputBarrierAccepts10751(t, rule)
 		if i == 0 {
 			continue
 		}
 		for _, e := range rule {
 			if verdict, ok := e.(*expr.Verdict); ok && verdict.Kind == expr.VerdictDrop {
-				t.Fatalf("barrier rule %d contains explicit DROP; only policy DROP closes the tail", i)
+				t.Fatalf("barrier rule %d contains unexpected explicit DROP; only ICMPv4 redirect drop and policy DROP may drop", i)
 			}
 		}
+	}
+	if redirectDropIdx < 0 || ctAcceptIdx < 0 || redirectDropIdx >= ctAcceptIdx {
+		t.Fatalf("barrier must drop ICMPv4 redirect before ct established,related accept: redirectIdx=%d ctAcceptIdx=%d", redirectDropIdx, ctAcceptIdx)
 	}
 
 	// B11: pin the complete admit surface. Transport dports exist only as
@@ -277,8 +289,8 @@ func assertEarlyInputBarrierInstalled10751(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read early input barrier rules: %v", err)
 	}
-	if len(rules) != 8 {
-		t.Fatalf("installed early input barrier has %d rules, want 8 (loopback + five mandatory L3 + two DHCP-client)", len(rules))
+	if len(rules) != 9 {
+		t.Fatalf("installed early input barrier has %d rules, want 9 (loopback + five mandatory L3 admits + ICMPv4 redirect drop + two DHCP-client)", len(rules))
 	}
 }
 
@@ -308,14 +320,31 @@ func TestEarlyInputBarrierLifelineAdmit10751(t *testing.T) {
 	if p.err != nil {
 		t.Fatalf("build lifeline guard: %v", p.err)
 	}
-	// Base 8 rules plus the leading iifname + sdifname lifeline admits.
-	if len(p.rules) != 10 {
-		t.Fatalf("lifeline guard rule count = %d, want 10", len(p.rules))
+	// Base 9 rules plus the iifname + sdifname lifeline admits (emitted after
+	// loopback + the #19494 ICMPv4 Redirect drop).
+	if len(p.rules) != 11 {
+		t.Fatalf("lifeline guard rule count = %d, want 11", len(p.rules))
 	}
-	first := p.rules[0]
+	loopback := p.rules[0]
+	if len(loopback) != 3 {
+		t.Fatalf("first rule has %d expressions, want the base loopback rule", len(loopback))
+	}
+	if m, ok := loopback[0].(*expr.Meta); !ok || m.Key != expr.MetaKeyIIFNAME {
+		t.Fatalf("first rule head = %#v, want base loopback iifname", loopback[0])
+	}
+	if cmp, ok := loopback[1].(*expr.Cmp); !ok || cmp.Op != expr.CmpOpEq || !bytes.Equal(cmp.Data, ifname16("lo")) {
+		t.Fatalf("first rule match = %#v, want lo", loopback[1])
+	}
+	assertInputBarrierAccepts10751(t, loopback)
+	// #19494: ICMPv4 Redirect drop precedes the lifeline accepts so a spoofed
+	// on-link redirect on a recovery NIC cannot bypass redirect protection.
+	if got := canonRule(p, p.rules[1]); got != canonICMPv4RedirectDrop19494 {
+		t.Fatalf("second rule = %q, want ICMPv4 redirect drop %q", got, canonICMPv4RedirectDrop19494)
+	}
+	first := p.rules[2]
 	meta, ok := first[0].(*expr.Meta)
 	if !ok || meta.Key != expr.MetaKeyIIFNAME {
-		t.Fatalf("first rule head = %#v, want iifname match", first[0])
+		t.Fatalf("third rule head = %#v, want lifeline iifname match", first[0])
 	}
 	if got := ifnameSetKeys15286(t, p, first); len(got) != 2 || got[0] != "fxp0" || got[1] != "hb0" {
 		t.Fatalf("lifeline iifname set keys = %v, want fxp0 + hb0", got)
@@ -323,22 +352,14 @@ func TestEarlyInputBarrierLifelineAdmit10751(t *testing.T) {
 	assertInputBarrierAccepts10751(t, first)
 	// #15286: the companion sdifname admit recovers VRF-enslaved lifeline
 	// members behind the master without admitting the master itself.
-	second := p.rules[1]
+	second := p.rules[3]
 	if m, ok := second[0].(*expr.Meta); !ok || m.Key != expr.MetaKey(metaKeySDIFNAME) {
-		t.Fatalf("second rule head = %#v, want sdifname match", second[0])
+		t.Fatalf("fourth rule head = %#v, want sdifname match", second[0])
 	}
 	if got := ifnameSetKeys15286(t, p, second); len(got) != 2 || got[0] != "fxp0" || got[1] != "hb0" {
 		t.Fatalf("lifeline sdifname set keys = %v, want fxp0 + hb0", got)
 	}
 	assertInputBarrierAccepts10751(t, second)
-	// The base shape follows unchanged; a lifeline swap must not widen it.
-	third := p.rules[2]
-	if len(third) != 3 {
-		t.Fatalf("third rule has %d expressions, want the base loopback rule", len(third))
-	}
-	if m, ok := third[0].(*expr.Meta); !ok || m.Key != expr.MetaKeyIIFNAME {
-		t.Fatalf("third rule head = %#v, want base loopback iifname", third[0])
-	}
 }
 
 // TestEarlyInputBarrierNarrowedLifelineSet10751 pins the recovery-scope
@@ -354,19 +375,25 @@ func TestEarlyInputBarrierNarrowedLifelineSet10751(t *testing.T) {
 	if p.err != nil {
 		t.Fatalf("build narrowed guard: %v", p.err)
 	}
-	if len(p.rules) != 10 {
-		t.Fatalf("narrowed guard rule count = %d, want 10", len(p.rules))
+	if len(p.rules) != 11 {
+		t.Fatalf("narrowed guard rule count = %d, want 11", len(p.rules))
 	}
 	if p.chain.Policy == nil || *p.chain.Policy != gnft.ChainPolicyDrop {
 		t.Fatal("narrowed guard chain must stay policy DROP (non-member fallthrough)")
 	}
+	if m, ok := p.rules[0][0].(*expr.Meta); !ok || m.Key != expr.MetaKeyIIFNAME {
+		t.Fatalf("first rule head = %#v, want base loopback iifname", p.rules[0][0])
+	}
+	if got := canonRule(p, p.rules[1]); got != canonICMPv4RedirectDrop19494 {
+		t.Fatalf("second rule = %q, want ICMPv4 redirect drop %q", got, canonICMPv4RedirectDrop19494)
+	}
 	for i, wantKey := range []expr.MetaKey{expr.MetaKeyIIFNAME, expr.MetaKey(metaKeySDIFNAME)} {
-		rule := p.rules[i]
+		rule := p.rules[i+2]
 		if m, ok := rule[0].(*expr.Meta); !ok || m.Key != wantKey {
-			t.Fatalf("lifeline rule %d head = %#v, want meta key %v", i, rule[0], wantKey)
+			t.Fatalf("lifeline rule %d head = %#v, want meta key %v", i+2, rule[0], wantKey)
 		}
 		if got := ifnameSetKeys15286(t, p, rule); len(got) != 2 || got[0] != "em0" || got[1] != "hb0" {
-			t.Fatalf("lifeline rule %d set keys = %v, want exactly em0 + hb0 (no fxp0, no vrf-mgmt, no detected data)", i, got)
+			t.Fatalf("lifeline rule %d set keys = %v, want exactly em0 + hb0 (no fxp0, no vrf-mgmt, no detected data)", i+2, got)
 		}
 		assertInputBarrierAccepts10751(t, rule)
 	}
@@ -376,10 +403,6 @@ func TestEarlyInputBarrierNarrowedLifelineSet10751(t *testing.T) {
 				t.Fatalf("rule %d admits the vrf-mgmt master (#15286 blanket): %#v", i, rule)
 			}
 		}
-	}
-	third := p.rules[2]
-	if m, ok := third[0].(*expr.Meta); !ok || m.Key != expr.MetaKeyIIFNAME {
-		t.Fatalf("third rule head = %#v, want base loopback iifname", third[0])
 	}
 }
 

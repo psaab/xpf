@@ -20,18 +20,25 @@
 // hook input, priority 12, policy DROP) with only config-free admits:
 //
 //  1. iifname "lo" accept — local IPC (FRR daemons rendezvous over 127.0.0.1).
-//  2. ct state established,related accept.
-//  3. meta l4proto { 50, 51 } accept (host-terminated ESP/AH).
-//  4. ICMPv6 errors/PMTUD and ND; ICMPv4 errors/PMTUD.
-//  5. UDP dport 68 in inet, UDP dport 546 in inet6 (DHCP/DHCPv6 client
+//  2. icmp type redirect drop (#19494 — blocks IP_CT_RELATED_REPLY and
+//     lifeline-bypass route-exception injection ahead of every non-loopback
+//     admit, including bootstrap lifeline accepts and ct established,related).
+//  3. [bootstrap variant only] iifname {lifelines} accept and
+//     meta sdifname {lifelines} accept.
+//  4. meta l4proto { 50, 51 } accept (host-terminated ESP/AH).
+//  5. ICMPv6 errors/PMTUD and ND; ICMPv4 errors/PMTUD.
+//  6. ct state established,related accept.
+//  7. UDP dport 68 in inet, UDP dport 546 in inet6 (DHCP/DHCPv6 client
 //     replies, family-split — without these a DHCP-pending boot could never
 //     acquire the lease that ends barrier retention).
 //
-// Rules 2-4 are hostInboundFenceMandatoryAdmitsNetlink(p): the shared,
-// scope-independent admits used by the #5644 cold-boot fence and #5789 gap
-// fence. WireGuard zones are unknown before config loads, so this barrier does
-// not emit a WG exception. Rule 5 admits only DHCP CLIENT ports, family-split
-// to match steady state (dhcp→ip, dhcpv6→ip6):
+// Rules 4-6 are hostInboundFenceMandatoryAdmitsWithoutRedirectDropNetlink(p):
+// the shared, scope-independent admits used by the #5644 cold-boot fence and
+// #5789 gap fence (with the #19494 ICMPv4 Redirect drop hoisted to rule 2 so
+// bootstrap lifeline accepts cannot shadow it). WireGuard zones are unknown
+// before config loads, so this barrier does not emit a WG exception. Rule 7
+// admits only DHCP CLIENT ports, family-split to match steady state
+// (dhcp→ip, dhcpv6→ip6):
 // from-any dport-only, reaching dhclient parsing which validates transaction
 // IDs (the DHCP server ports 67/547 stay blocked).
 //
@@ -210,24 +217,28 @@ func emitEarlyInputBarrierAdmits(p *nlPlan) {
 	emitEarlyInputBarrierAdmitsWithLifeline(p, nil)
 }
 
-// emitEarlyInputBarrierAdmitsWithLifeline adds a leading per-member lifeline
-// admit (bootstrap recovery) ahead of the base admits: `iifname {lifelines}
+// emitEarlyInputBarrierAdmitsWithLifeline emits loopback and the #19494
+// unconditional `icmp type redirect drop`, then (when lifelines is non-empty)
+// adds per-member lifeline admits for bootstrap recovery: `iifname {lifelines}
 // accept` for unenslaved lifelines plus `meta sdifname {lifelines} accept`
-// for VRF-enslaved members (#15286). LOCAL_IN reports an enslaved packet's
-// iifname as its VRF master, so a lifeline-only iifname rule would miss an
-// enslaved fxp0 unless the master itself were listed — and listing the
-// master (vrf-mgmt) blanket-admits every co-enslaved member, including a
-// declared zoned non-lifeline fxp1 that steady state denies. sdifname
-// recovers the member without admitting the master, mirroring the gap
+// for VRF-enslaved members (#15286). Placing `icmp type redirect drop` ahead of
+// the lifeline accepts ensures an on-link sender on a recovery NIC cannot
+// inject route exceptions while bootstrap is active. LOCAL_IN reports an
+// enslaved packet's iifname as its VRF master, so a lifeline-only iifname rule
+// would miss an enslaved fxp0 unless the master itself were listed — and
+// listing the master (vrf-mgmt) blanket-admits every co-enslaved member,
+// including a declared zoned non-lifeline fxp1 that steady state denies.
+// sdifname recovers the member without admitting the master, mirroring the gap
 // fence (buildHostInboundGapFenceNetlink) and the IPsec quarantine input
 // exception. Empty lifelines emit the base shape unchanged.
 func emitEarlyInputBarrierAdmitsWithLifeline(p *nlPlan, lifelines []string) {
+	p.rule().iifname([]string{earlyInputBarrierLoopback}).emit(verdictAccept()...)
+	emitICMPv4RedirectDrop(p)
 	if len(lifelines) > 0 {
 		p.rule().iifname(lifelines).emit(verdictAccept()...)
 		p.rule().sdifname(lifelines).emit(verdictAccept()...)
 	}
-	p.rule().iifname([]string{earlyInputBarrierLoopback}).emit(verdictAccept()...)
-	hostInboundFenceMandatoryAdmitsNetlink(p)
+	hostInboundFenceMandatoryAdmitsWithoutRedirectDropNetlink(p)
 	emitEarlyInputBarrierDHCPClient(p)
 }
 

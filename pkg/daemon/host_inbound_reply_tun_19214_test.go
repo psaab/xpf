@@ -43,6 +43,7 @@ func TestHostInboundReplyTunGuardChain19214(t *testing.T) {
 		"  chain host_reply_guard {",
 		fmt.Sprintf("    type filter hook input priority %d; policy accept;", nftHostReplyGuardPriority),
 		"    iifname != \"" + xnft.HostInboundReplyIfname + "\" accept",
+		"    icmp type redirect drop",
 		"    ct state established,related ct direction reply accept",
 		"    drop",
 		"  }",
