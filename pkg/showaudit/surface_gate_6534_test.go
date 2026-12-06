@@ -70,66 +70,81 @@ var surfacePkgs = []string{
 // builderPkg is the snapshot builder whose exclusions this gate is about.
 const builderPkg = "pkg/dataplane/userspace"
 
-// exemptRenderers are functions the collection scan reaches that do not render
-// an object's enforcement state to an operator, keyed "<pkg>/<file>:<func>".
+// family name constants used by both `families` and per-family `exemptRenderers`
+// keys so typos fail at compile time (#19566).
+const (
+	familyPortMirroring         = "port-mirroring instance"
+	familyCoS                   = "class-of-service classifier / rewrite-rule entry"
+	familyStaticRoute           = "static route"
+	familyFlowExport            = "flow-export collector (flow-server)"
+	familyStaticNAT             = "static NAT / NPTv6 rule"
+	familySourceNAT             = "source NAT rule"
+	familyDestinationNAT        = "destination NAT rule"
+	familySecurityZone          = "security zone"
+	familySecurityZoneInterface = "security zone interface (duplicate membership)"
+)
+
+// rendererExemptionKey scopes an exemption to ONE (renderer, family) pair.
+// Keying by renderer alone let a zone-reason exemption silently drop a
+// renderer from unrelated NAT censuses (#19566).
+type rendererExemptionKey struct {
+	renderer string // "<pkg>/<file>:<func>"
+	family   string // family.Name
+}
+
+// exemptRenderers are (renderer, family) pairs the collection scan reaches
+// that do not render that family's enforcement state to an operator.
 //
-// Both entries are tab-completion value providers: they iterate the NAT
-// rule-sets to offer rule NAMES for the next token. A completion list is not a
-// claim that a rule is armed, and annotating one would put "NOT INSTALLED" in
-// the middle of a completion menu.
-var exemptRenderers = map[string]string{
-	"pkg/cli/completion.go:valueProvider":                                "tab-completion name list, not an enforcement render",
-	"pkg/grpcapi/server_complete.go:valueProvider":                       "tab-completion name list, not an enforcement render",
-	"pkg/api/api.go:allInterfaceNames":                                   "#10530 adjacency — internal interface-name lookup emits no zone value",
-	"pkg/api/interfaces.go:writeInterfacesTerse":                         "#10530 adjacency — terse text view emits no zone value",
-	"pkg/api/nat.go:natPoolStatsHandler":                                 "#10531 — REST structured NAT pool wire needs explicit quarantine presence/counters",
-	"pkg/api/security.go:zonesHandler":                                   "deferred to #10531 — structured-wire quarantine enum/presence and counter truthfulness",
-	"pkg/api/sessions.go:buildSessionView":                               "#10531 — REST structured session view needs explicit quarantine disposition",
-	"pkg/api/sessions.go:sessionZonePairHandler":                         "#10531 — REST structured zone-pair wire needs explicit quarantine disposition",
-	"pkg/cli/apply.go:syslogZoneNameMap":                                 "#10530 adjacency — internal syslog ID map emits no zone text",
-	"pkg/cli/cli_show_cluster.go:showChassisClusterStatus":               "#10530 adjacency — cluster status emits counters, not zone identity",
-	"pkg/cli/cli_show_flow.go:showFlowSession":                           "#10530 — applied session IDs collapse collisions; text cannot truthfully qualify runtime traffic",
-	"pkg/cli/cli_show_flow.go:showTopTalkers":                            "#10530 — applied session IDs collapse collisions; text cannot truthfully qualify runtime traffic",
-	"pkg/cli/cli_show_security_log.go:showSecurityLog":                   "#10530 — event-time zone names are historical; current config must not rewrite them",
-	"pkg/cli/session_filter.go:populateIfaceMaps":                        "#10530 adjacency — internal session filter map emits no zone text",
-	"pkg/grpcapi/server_helpers.go:allInterfaceNames":                    "#10530 adjacency — internal interface-name lookup emits no zone value",
-	"pkg/grpcapi/server_nat.go:GetNATDestination":                        "#10531 — gRPC structured NAT wire needs explicit quarantine presence/counters",
-	"pkg/grpcapi/server_nat.go:GetNATPoolStats":                          "#10531 — gRPC structured NAT wire needs explicit quarantine presence/counters",
-	"pkg/grpcapi/server_sessions.go:buildSessionFilter":                  "#10530 adjacency — internal session filter emits no zone text",
-	"pkg/grpcapi/server_sessions.go:computeZonePairSummary":              "#10531 — gRPC structured zone-pair wire needs explicit quarantine disposition",
-	"pkg/grpcapi/server_show_events.go:GetEvents":                        "#10531 — gRPC structured event wire needs event-time disposition fields",
-	"pkg/grpcapi/server_show_flow.go:showSessionsTop":                    "#10530 — applied session IDs collapse collisions; text cannot truthfully qualify runtime traffic",
-	"pkg/grpcapi/server_show_interfaces.go:showInterfacesTerse":          "#10530 adjacency — terse text view emits no zone value",
-	"pkg/grpcapi/server_show_zones.go:GetZones":                          "deferred to #10531 — structured-wire quarantine enum/presence and counter truthfulness",
-	"pkg/grpcapi/server_show_security_text.go:showSecurityLog":           "#10530 — event-time zone names are historical; current config must not rewrite them",
-	"pkg/api/api.go:interfaceZoneMap":                                    "#16556 adjacency — internal interface->zone lookup emits no zone value; consumers annotate",
-	"pkg/api/metrics_counters.go:collectZoneCounters":                    "#16556 adjacency — per-zone counter gauge emits no interface membership",
-	"pkg/api/metrics_counters.go:collectInterfaceCounters":               "#16556 adjacency — per-interface telemetry emits counters, not zone membership or enforcement state",
-	"pkg/cli/cli_show_nat.go:showNATDestinationSummary":                  "#16556 adjacency — NAT summary resolves zone IDs to names, emits no interface membership",
-	"pkg/cli/cli_show_nat.go:showNATSourceSummary":                       "#16556 adjacency — NAT summary resolves zone IDs to names, emits no interface membership",
-	"pkg/cli/cli_show_security_screen.go:showScreen":                     "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
-	"pkg/cli/cli_show_security_screen.go:showScreenIdsOption":            "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
-	"pkg/cli/cli_show_security_screen.go:showScreenIdsOptionDetail":      "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
-	"pkg/cli/cli_show_security_screen.go:showScreenStatisticsAll":        "#16556 adjacency — screen statistics qualify zone names, emit no interface membership",
-	"pkg/cli/cli_show_security_zones.go:zoneCounterSlotted":              "#16556 adjacency — counter-slot probe emits no zone or interface value",
-	"pkg/grpcapi/server_show_security_text.go:showScreen":                "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
-	"pkg/grpcapi/server_show_security_text.go:showScreenIDSOption":       "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
-	"pkg/grpcapi/server_show_security_text.go:showScreenIDSOptionDetail": "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
-	"pkg/grpcapi/server_show_security_text.go:showScreenStatisticsAll":   "#16556 adjacency — screen statistics qualify zone names, emit no interface membership",
-	"pkg/grpcapi/server_show_zones_text.go:zoneCounterSlotted":           "#16556 adjacency — counter-slot probe emits no zone or interface value",
-	"pkg/natshow/dest.go:RenderDestRuleDetail":                           "#16556 adjacency — NAT detail resolves zone IDs to names, emits no interface membership",
+// Every entry MUST be live: TestExemptionsNameRealRenderers6534 fails if an
+// entry names an unknown family or missing function, no longer iterates that
+// family's collections, or already reaches one of that family's surface
+// predicates. An exemption therefore cannot outlive the reason it existed or
+// mask another family (#19566).
+var exemptRenderers = map[rendererExemptionKey]string{
+	// security zone (#10490 / #10530): functions whose AST hits Security.Zones
+	// or .ZoneIDs (directly or via collectionReaderHelpers) without emitting a
+	// zone identity or enforcement claim.
+	{renderer: "pkg/api/api.go:allInterfaceNames", family: familySecurityZone}:                          "#10530 adjacency — internal interface-name lookup emits no zone value",
+	{renderer: "pkg/api/api.go:interfaceZoneMap", family: familySecurityZone}:                           "#10530 adjacency — internal interface->zone lookup emits no zone value; consumers annotate",
+	{renderer: "pkg/api/interfaces.go:writeInterfacesTerse", family: familySecurityZone}:                "#10530 adjacency — terse text view emits no zone value",
+	{renderer: "pkg/api/metrics_counters.go:collectInterfaceCounters", family: familySecurityZone}:      "#10530 adjacency — per-interface telemetry emits counters, not zone identity",
+	{renderer: "pkg/cli/apply.go:syslogZoneNameMap", family: familySecurityZone}:                        "#10530 adjacency — internal syslog ID map emits no zone text",
+	{renderer: "pkg/grpcapi/server_helpers.go:allInterfaceNames", family: familySecurityZone}:           "#10530 adjacency — internal interface-name lookup emits no zone value",
+	{renderer: "pkg/grpcapi/server_show_interfaces.go:showInterfacesTerse", family: familySecurityZone}: "#10530 adjacency — terse text view emits no zone value",
+
+	// security zone interface (duplicate membership, #16556): functions whose
+	// AST hits Security.Zones or .ZoneIDs without rendering zone interface
+	// membership. Scoped ONLY to this family so functions like
+	// collectZoneCounters and the screen renderers remain guarded by the
+	// `security zone` census above (#19566).
+	{renderer: "pkg/api/api.go:allInterfaceNames", family: familySecurityZoneInterface}:                                   "#16556 adjacency — internal interface-name lookup emits no zone membership",
+	{renderer: "pkg/api/api.go:interfaceZoneMap", family: familySecurityZoneInterface}:                                    "#16556 adjacency — internal interface->zone lookup emits no zone membership; consumers annotate",
+	{renderer: "pkg/api/interfaces.go:writeInterfacesTerse", family: familySecurityZoneInterface}:                         "#16556 adjacency — terse text view emits no zone membership",
+	{renderer: "pkg/api/metrics_counters.go:collectInterfaceCounters", family: familySecurityZoneInterface}:               "#16556 adjacency — per-interface telemetry emits counters, not zone membership or enforcement state",
+	{renderer: "pkg/api/metrics_counters.go:collectZoneCounters", family: familySecurityZoneInterface}:                    "#16556 adjacency — per-zone counter gauge emits no interface membership",
+	{renderer: "pkg/cli/apply.go:syslogZoneNameMap", family: familySecurityZoneInterface}:                                 "#16556 adjacency — internal syslog ID map emits no interface membership",
+	{renderer: "pkg/cli/cli_show_security_screen.go:showScreen", family: familySecurityZoneInterface}:                     "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
+	{renderer: "pkg/cli/cli_show_security_screen.go:showScreenIdsOption", family: familySecurityZoneInterface}:            "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
+	{renderer: "pkg/cli/cli_show_security_screen.go:showScreenIdsOptionDetail", family: familySecurityZoneInterface}:      "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
+	{renderer: "pkg/cli/cli_show_security_screen.go:showScreenStatisticsAll", family: familySecurityZoneInterface}:        "#16556 adjacency — screen statistics qualify zone names, emit no interface membership",
+	{renderer: "pkg/grpcapi/server_helpers.go:allInterfaceNames", family: familySecurityZoneInterface}:                    "#16556 adjacency — internal interface-name lookup emits no zone membership",
+	{renderer: "pkg/grpcapi/server_show_interfaces.go:showInterfacesTerse", family: familySecurityZoneInterface}:          "#16556 adjacency — terse text view emits no zone membership",
+	{renderer: "pkg/grpcapi/server_show_security_text.go:showScreen", family: familySecurityZoneInterface}:                "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
+	{renderer: "pkg/grpcapi/server_show_security_text.go:showScreenIDSOption", family: familySecurityZoneInterface}:       "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
+	{renderer: "pkg/grpcapi/server_show_security_text.go:showScreenIDSOptionDetail", family: familySecurityZoneInterface}: "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
+	{renderer: "pkg/grpcapi/server_show_security_text.go:showScreenStatisticsAll", family: familySecurityZoneInterface}:   "#16556 adjacency — screen statistics qualify zone names, emit no interface membership",
 }
 
 var families = []family{
 	{
-		Name:              "port-mirroring instance",
+		Name:              familyPortMirroring,
 		Collections:       []string{"PortMirroring.Instances"},
 		BuilderPredicates: []string{"PortMirroringInstanceExcludedReason"},
 		SurfacePredicates: []string{"PortMirroringInstanceExcludedReason"},
 		Unannotated:       nil, // closed by this change
 	},
 	{
-		Name: "class-of-service classifier / rewrite-rule entry",
+		Name: familyCoS,
 		Collections: []string{
 			"ClassOfService.DSCPClassifiers",
 			"ClassOfService.IEEE8021Classifiers",
@@ -156,7 +171,7 @@ var families = []family{
 		// window depends on how many eligible ones precede it.
 		// StaticRouteExcludedReason answers the seven per-route causes;
 		// StaticRouteExclusions walks the whole config for the eighth.
-		Name:        "static route",
+		Name:        familyStaticRoute,
 		Collections: []string{"RoutingOptions.StaticRoutes", "RoutingOptions.Inet6StaticRoutes"},
 		// The builder calls the whole-config map, not the per-route helper:
 		// the map owns the order-dependent window, so routing the builder
@@ -172,21 +187,21 @@ var families = []family{
 		// cleanly, is skipped by buildFlowExportSnapshots, and used to render
 		// as `Collector: 10.0.0.1` — the `:0` suffix suppressed, so it read as
 		// a healthy collector on the default port.
-		Name:              "flow-export collector (flow-server)",
+		Name:              familyFlowExport,
 		Collections:       []string{"FlowServers"},
 		BuilderPredicates: []string{"FlowServerExcludedReason"},
 		SurfacePredicates: []string{"FlowServerExcludedReason"},
 		Unannotated:       nil, // closed by #7422
 	},
 	{
-		Name:              "static NAT / NPTv6 rule",
+		Name:              familyStaticNAT,
 		Collections:       []string{"NAT.Static"},
 		BuilderPredicates: []string{"StaticNATRuleExcludedReason", "NPTv6ScopeUnsupported"},
 		SurfacePredicates: []string{"StaticNATRuleExcludedReason", "NPTv6ScopeUnsupported"},
 		Unannotated:       nil, // closed by #7330 — every surface delegates to pkg/natshow
 	},
 	{
-		Name:              "source NAT rule",
+		Name:              familySourceNAT,
 		Collections:       []string{"NAT.Source"},
 		BuilderPredicates: []string{"SourceNATPoolUnusableReason", "SourceNATRuleExcludedReason"},
 		// #7473: `SourceNATRuleNotInstalledReason` is the exported COMPOSITION
@@ -217,10 +232,12 @@ var families = []family{
 		Unannotated: []string{
 			"pkg/api/metrics_nat.go:collectNATPoolMetrics",
 		},
-		Successor: "#7473",
+		// #7473 is closed; retained deliberately per #8185 so
+		// SourceNATPoolReportablePorts is not added to SurfacePredicates.
+		Successor: "#7473 (closed; retained per #8185 — transitive SourceNATPoolReportablePorts)",
 	},
 	{
-		Name:              "destination NAT rule",
+		Name:              familyDestinationNAT,
 		Collections:       []string{"NAT.Destination"},
 		BuilderPredicates: []string{"DestinationNATRuleExcludedReason"},
 		// #7473: plus the exported composition the three surfaces share — see
@@ -233,10 +250,12 @@ var families = []family{
 	{
 		// #10490: StableZoneID collisions quarantine the later-sorting zone
 		// from the userspace snapshot while cfg.Security.Zones still carries
-		// the authored object. Scan both config-backed and compiled ZoneIDs
-		// surfaces so either representation cannot silently lie.
-		Name:              "security zone",
-		Collections:       []string{"Security.Zones", "ZoneIDs"},
+		// the authored object. Scan both config-backed and compiled .ZoneIDs
+		// surfaces (leading dot avoids false substring matches on unrelated
+		// *SlottedZoneIDs counter-slot slices, #19566) so either
+		// representation cannot silently lie.
+		Name:              familySecurityZone,
+		Collections:       []string{"Security.Zones", ".ZoneIDs"},
 		BuilderPredicates: []string{"ZoneQuarantineExclusions"},
 		// #19565: InterfaceZoneBindings composes ZoneQuarantineExclusionsForConfig
 		// and ZoneQuarantineExcludedReason for the structured interface handlers
@@ -255,12 +274,21 @@ var families = []family{
 		// member list or an interface's zone must consult the same verdict
 		// (per-member ZoneInterfaceQuarantineReason / Claimants) instead of
 		// printing the authored claim as bound.
-		Name:              "security zone interface (duplicate membership)",
-		Collections:       []string{"Security.Zones", "ZoneIDs"},
+		Name:              familySecurityZoneInterface,
+		Collections:       []string{"Security.Zones", ".ZoneIDs"},
 		BuilderPredicates: []string{"ZoneInterfaceQuarantineExclusions"},
 		SurfacePredicates: []string{"ZoneInterfaceQuarantineExclusions", "ZoneInterfaceQuarantineReason", "ZoneInterfaceQuarantineClaimants", "ZoneInterfaceQuarantineClaimantsForRows", "InterfaceZoneBindings"},
-		Unannotated:       nil,
-		Successor:         "",
+		// #19566: these three session-view/filter builders feed raw
+		// zone.Interfaces into zoneIfaces (used by zoneDisplayIface /
+		// soleZoneIface / zoneBindsIface) without consulting
+		// ZoneInterfaceQuarantine*. Track them as unannotated rather than
+		// hiding them in exemptRenderers.
+		Unannotated: []string{
+			"pkg/api/sessions.go:buildSessionView",
+			"pkg/cli/session_filter.go:populateIfaceMaps",
+			"pkg/grpcapi/server_sessions.go:buildSessionFilter",
+		},
+		Successor: "#19566 follow-up (session zoneIfaces duplicate-membership quarantine)",
 	},
 }
 
@@ -428,7 +456,7 @@ func TestSurfaceAnnotationCensusIsExact6534(t *testing.T) {
 			// to omit it entirely. Keep it an explicit census member: deleting
 			// its ZoneQuarantineExcludedReason call must be visible as an
 			// unannotated renderer, not disappear behind helper exemptions.
-			if f.Name == "security zone" &&
+			if f.Name == familySecurityZone &&
 				!contains(population, "pkg/api/interfaces.go:writeInterfacesDetail") {
 				t.Errorf("security-zone census omitted pkg/api/interfaces.go:writeInterfacesDetail; " +
 					"its config collection is reached through interfaceZoneMap/allInterfaceNames")
@@ -473,24 +501,167 @@ func TestSurfaceAnnotationCensusIsExact6534(t *testing.T) {
 // are followed only through the explicitly registered same-package collection
 // readers, limiting false collection matches.
 func surfaceEntry(p *parsedPkg, key, dir string, f family) (id string, member, annotated bool) {
+	return surfaceEntryWithExemptions(p, key, dir, f, exemptRenderers)
+}
+
+func surfaceEntryWithExemptions(p *parsedPkg, key, dir string, f family, exemptions map[rendererExemptionKey]string) (id string, member, annotated bool) {
 	rec := p.funcs[key]
 	if rec == nil || !rangesOverAnyIncludingCollectionHelpers(p, key, f.Collections) {
 		return "", false, false
 	}
 	id = dir + "/" + filepath.Base(rec.file) + ":" + rec.fd.Name.Name
-	if _, ok := exemptRenderers[id]; ok {
+	if _, ok := exemptions[rendererExemptionKey{renderer: id, family: f.Name}]; ok {
 		return id, false, false
 	}
 	return id, true, reachesPredicate(p, key, f.SurfacePredicates, 3, map[string]bool{})
 }
 
+type surfaceFnRef struct {
+	pkg *parsedPkg
+	key string
+}
+
+func sortedExemptionKeys(m map[rendererExemptionKey]string) []rendererExemptionKey {
+	out := make([]rendererExemptionKey, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].family != out[j].family {
+			return out[i].family < out[j].family
+		}
+		return out[i].renderer < out[j].renderer
+	})
+	return out
+}
+
+// auditExemptions validates every (renderer, family) exemption and every
+// collectionReaderHelpers entry against the live AST of surfacePkgs.
+// Every failure string describes a stale, unknown, non-member, or already-
+// annotated exemption so expired entries fail loudly instead of lingering
+// silently (#19566).
+func auditExemptions(
+	pkgs map[string]*parsedPkg,
+	fams []family,
+	exemptions map[rendererExemptionKey]string,
+	helpers map[string]bool,
+) []string {
+	famByName := make(map[string]family, len(fams))
+	for _, f := range fams {
+		famByName[f.Name] = f
+	}
+	fnLookup := map[string][]surfaceFnRef{}
+	for _, dir := range sortedKeys(pkgs) {
+		pkg := pkgs[dir]
+		for _, key := range pkg.order {
+			rec := pkg.funcs[key]
+			id := dir + "/" + filepath.Base(rec.file) + ":" + rec.fd.Name.Name
+			fnLookup[id] = append(fnLookup[id], surfaceFnRef{pkg: pkg, key: key})
+		}
+	}
+
+	var errs []string
+	for _, k := range sortedExemptionKeys(exemptions) {
+		reason := exemptions[k]
+		if strings.TrimSpace(reason) == "" {
+			errs = append(errs, fmt.Sprintf(
+				"exemptRenderers entry (%s, %q) has an empty reason",
+				k.renderer, k.family))
+		}
+		fam, famOK := famByName[k.family]
+		if !famOK {
+			errs = append(errs, fmt.Sprintf(
+				"exemptRenderers names unknown family %q for %s (%q)",
+				k.family, k.renderer, reason))
+			continue
+		}
+		refs := fnLookup[k.renderer]
+		if len(refs) == 0 {
+			errs = append(errs, fmt.Sprintf(
+				"exemptRenderers names (%s, %q) (%q) but no such function exists",
+				k.renderer, k.family, reason))
+			continue
+		}
+		if len(refs) > 1 {
+			errs = append(errs, fmt.Sprintf(
+				"exemptRenderers names (%s, %q) (%q) which matches %d same-file declarations; disambiguate instead of exempting an ambiguous symbol",
+				k.renderer, k.family, reason, len(refs)))
+			continue
+		}
+		ref := refs[0]
+		if !rangesOverAnyWithCollectionHelpers(ref.pkg, ref.key, fam.Collections, helpers) {
+			errs = append(errs, fmt.Sprintf(
+				"exemptRenderers entry (%s, %q) (%q) is stale: function does not iterate any %s collection (%v); remove it",
+				k.renderer, k.family, reason, fam.Name, fam.Collections))
+			continue
+		}
+		if reachesPredicateWithHelpers(ref.pkg, ref.key, fam.SurfacePredicates, 3, map[string]bool{}, helpers) {
+			errs = append(errs, fmt.Sprintf(
+				"exemptRenderers entry (%s, %q) (%q) is expired: function already reaches a %s surface predicate; remove it so regressions cannot hide behind the exemption",
+				k.renderer, k.family, reason, fam.Name))
+		}
+	}
+
+	for _, id := range sortedKeys(helpers) {
+		if !helpers[id] {
+			errs = append(errs, fmt.Sprintf(
+				"collectionReaderHelpers sets %s to false; remove dead entry instead of disabling it in place", id))
+			continue
+		}
+		refs := fnLookup[id]
+		if len(refs) == 0 {
+			errs = append(errs, fmt.Sprintf(
+				"collectionReaderHelpers names %s but no such function exists", id))
+			continue
+		}
+		if len(refs) > 1 {
+			errs = append(errs, fmt.Sprintf(
+				"collectionReaderHelpers names %s which matches %d same-file declarations; collection readers must be unambiguous package-level functions",
+				id, len(refs)))
+			continue
+		}
+		ref := refs[0]
+		if ref.pkg.funcs[ref.key].fd.Recv != nil {
+			errs = append(errs, fmt.Sprintf(
+				"collectionReaderHelpers names %s which is a method (has receiver); collectionReaderHelpers only follows package-level calls via samePackageCalleeNames", id))
+			continue
+		}
+		matchedAny := false
+		for _, f := range fams {
+			if !rangesOverAny(ref.pkg.fset, ref.pkg.funcs[ref.key].fd, f.Collections) {
+				continue
+			}
+			matchedAny = true
+			if reachesPredicateWithHelpers(ref.pkg, ref.key, f.SurfacePredicates, 3, map[string]bool{}, helpers) {
+				errs = append(errs, fmt.Sprintf(
+					"collectionReaderHelpers names %s, which already reaches a %s surface predicate; an annotated helper would mask unannotated callers (#17710/#19566)",
+					id, f.Name))
+				continue
+			}
+			if _, ok := exemptions[rendererExemptionKey{renderer: id, family: f.Name}]; !ok {
+				errs = append(errs, fmt.Sprintf(
+					"collectionReaderHelpers names %s, which ranges %s, but has no (%s, %q) entry in exemptRenderers",
+					id, f.Name, id, f.Name))
+			}
+		}
+		if !matchedAny {
+			errs = append(errs, fmt.Sprintf(
+				"collectionReaderHelpers names %s, but it ranges no registered family's collections", id))
+		}
+	}
+	return errs
+}
+
 // TestExemptionsNameRealRenderers6534 keeps the exemption table from outliving
-// what it exempts. An exemption for a function that no longer exists is dead
-// text that reads, to the next author, as coverage.
+// what it exempts. Every (renderer, family) entry must name an existing family
+// and function that still iterates that family's collections and is not yet
+// annotated; stale or already-fixed entries fail loudly (#19566).
 func TestExemptionsNameRealRenderers6534(t *testing.T) {
+	pkgs := make(map[string]*parsedPkg, len(surfacePkgs))
 	seen := map[string]bool{}
 	for _, dir := range surfacePkgs {
 		pkg := parsePackage(t, dir)
+		pkgs[dir] = pkg
 		for _, key := range pkg.order {
 			rec := pkg.funcs[key]
 			seen[dir+"/"+filepath.Base(rec.file)+":"+rec.fd.Name.Name] = true
@@ -500,20 +671,8 @@ func TestExemptionsNameRealRenderers6534(t *testing.T) {
 		t.Fatalf("surface scan found only %d functions across %v; the gate is "+
 			"not reading the packages it claims to audit", len(seen), surfacePkgs)
 	}
-	for _, id := range sortedKeys(exemptRenderers) {
-		if !seen[id] {
-			t.Errorf("exemptRenderers names %s (%q) but no such function exists",
-				id, exemptRenderers[id])
-		}
-	}
-	for _, id := range sortedKeys(collectionReaderHelpers) {
-		if !seen[id] {
-			t.Errorf("collectionReaderHelpers names %s but no such function exists", id)
-		}
-		if _, ok := exemptRenderers[id]; !ok {
-			t.Errorf("collectionReaderHelpers names %s, but it is not exempt from "+
-				"the enforcement census", id)
-		}
+	for _, errMsg := range auditExemptions(pkgs, families, exemptRenderers, collectionReaderHelpers) {
+		t.Error(errMsg)
 	}
 }
 
@@ -643,7 +802,13 @@ func callsUnqualified(fd *ast.FuncDecl, name string) bool {
 // both shared formatters delegate the verdict to a private helper
 // (natshow.staticRuleNotInstalledReason, format.noteUninstalledCoSEntries); a
 // direct-call-only check would report those correct renderers as lying.
+// Calls into registered collectionReaderHelpers are NOT traversed so an
+// internal reader helper can never credit a caller as annotated (#17710/#19566).
 func reachesPredicate(p *parsedPkg, key string, preds []string, depth int, seen map[string]bool) bool {
+	return reachesPredicateWithHelpers(p, key, preds, depth, seen, collectionReaderHelpers)
+}
+
+func reachesPredicateWithHelpers(p *parsedPkg, key string, preds []string, depth int, seen map[string]bool, skipHelpers map[string]bool) bool {
 	if depth < 0 || seen[key] {
 		return false
 	}
@@ -665,7 +830,13 @@ func reachesPredicate(p *parsedPkg, key string, preds []string, depth int, seen 
 		}
 	}
 	for _, callee := range calleeNames(rec.fd) {
-		if reachesPredicate(p, callee, preds, depth-1, seen) {
+		if cRec := p.funcs[callee]; cRec != nil {
+			cID := p.dir + "/" + filepath.Base(cRec.file) + ":" + cRec.fd.Name.Name
+			if skipHelpers[cID] {
+				continue
+			}
+		}
+		if reachesPredicateWithHelpers(p, callee, preds, depth-1, seen, skipHelpers) {
 			return true
 		}
 	}
@@ -768,6 +939,10 @@ var collectionReaderHelpers = map[string]bool{
 // readers above. This closes the #17710 gap without treating every transitive
 // collection read as a renderer.
 func rangesOverAnyIncludingCollectionHelpers(p *parsedPkg, key string, subs []string) bool {
+	return rangesOverAnyWithCollectionHelpers(p, key, subs, collectionReaderHelpers)
+}
+
+func rangesOverAnyWithCollectionHelpers(p *parsedPkg, key string, subs []string, helpers map[string]bool) bool {
 	rec := p.funcs[key]
 	if rec == nil {
 		return false
@@ -781,7 +956,7 @@ func rangesOverAnyIncludingCollectionHelpers(p *parsedPkg, key string, subs []st
 			continue
 		}
 		helperID := p.dir + "/" + filepath.Base(helper.file) + ":" + helper.fd.Name.Name
-		if collectionReaderHelpers[helperID] && rangesOverAny(p.fset, helper.fd, subs) {
+		if helpers[helperID] && rangesOverAny(p.fset, helper.fd, subs) {
 			return true
 		}
 	}

@@ -53,6 +53,14 @@
 // list can therefore never decay into a permanent allowlist — the only
 // way to keep the suite green is to keep it true.
 //
+// Exemptions (exemptRenderers) obey the same non-rot contract (#19566):
+// every entry is keyed by (renderer, family) rather than bare renderer
+// name so a zone-only exemption cannot suppress unrelated families such
+// as NAT, and TestExemptionsNameRealRenderers6534 asserts liveness —
+// unknown families, missing functions, functions that no longer iterate
+// the exempted family's collections, and functions that already reach
+// one of that family's surface predicates all fail loudly.
+//
 // # Scope, stated honestly
 //
 // The gate covers exclusions the builder decides by calling a shared
