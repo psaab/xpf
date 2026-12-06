@@ -735,7 +735,7 @@ func wireguardSchemaNode() *schemaNode {
 				validator:     ValidateInteger(1, 65535),
 				children:      nil,
 			},
-			"private-key": {desc: "Local static private key (hex)", args: 1, placeholder: "<hex-key>", children: nil},
+			"private-key": {desc: "Local static private key (base64 or hex)", args: 1, placeholder: "<key>", children: nil},
 			// peer is a NAMED-INSTANCE container keyed by the peer's
 			// public key (#1434 multi-peer): `peer <public-key> { ... }`.
 			// Modeled on vrrp-group (args:1 with a child block). A WG
@@ -743,7 +743,7 @@ func wireguardSchemaNode() *schemaNode {
 			// it moves to the instance arg (no separate public-key
 			// child). The compiler hard-rejects duplicate pubkeys at
 			// commit (schema_walk.go validateWireguardPeers).
-			"peer": {desc: "WireGuard peer (keyed by public key)", args: 1, placeholder: "<public-key>", children: map[string]*schemaNode{
+			"peer": {desc: "WireGuard peer (keyed by public key, base64 or hex)", args: 1, placeholder: "<public-key>", children: map[string]*schemaNode{
 				"allowed-ips": {desc: "Peer allowed IPs (CIDR)", args: 1, multi: true, placeholder: "<prefix>", valueType: ValueCIDR, valueDesc: "Peer allowed prefix (CIDR, e.g. 10.0.0.0/8 or 2001:db8::/48)", valueExamples: []string{"10.0.0.0/8", "2001:db8::/48"}, validator: ValidateWGAllowedIPPrefix, children: nil, allChildKeysAreValues: true, refuseNonLeafBlockChildren: true},
 				"endpoint":    {desc: "Peer endpoint (ip:port)", args: 1, placeholder: "<ip:port>", children: nil},
 				"persistent-keepalive": {
@@ -756,7 +756,7 @@ func wireguardSchemaNode() *schemaNode {
 					validator:     ValidateInteger(0, 65535),
 					children:      nil,
 				},
-				"preshared-key": {desc: "Per-peer preshared key (hex)", args: 1, placeholder: "<hex-key>", children: nil},
+				"preshared-key": {desc: "Per-peer preshared key (base64 or hex)", args: 1, placeholder: "<key>", children: nil},
 			}},
 		},
 	}

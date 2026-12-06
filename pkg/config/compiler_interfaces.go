@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/rendersafe"
+	"github.com/psaab/xpf/pkg/wgkey"
 )
 
 // normalizePinnedPrefixes12533 canonicalizes operator-pinned IA_PD
@@ -1379,12 +1380,12 @@ func suppressInvalidRethAddresses(ifaces *InterfacesConfig, invalid map[string]b
 //	    mode wireguard;
 //	    wireguard {
 //	        listen-port 51820;
-//	        private-key <64-hex>;
-//	        peer {
-//	            public-key <64-hex>;
+//	        private-key <44-base64-or-64-hex>;
+//	        peer <44-base64-or-64-hex> {
 //	            allowed-ips <cidr>;   # repeatable
-//	            endpoint <ip:port>;
+//	            endpoint <host:port>;
 //	            persistent-keepalive <secs>;
+//	            preshared-key <44-base64-or-64-hex>;
 //	        }
 //	    }
 //	}
@@ -1409,7 +1410,7 @@ func parseTunnelWireguard(tc *TunnelConfig, wgNode *Node) {
 			}
 		case "private-key":
 			if v := nodeVal(prop); v != "" {
-				tc.WgLocalPrivkeyHex = NewSecret(v)
+				tc.WgLocalPrivkeyHex = NewSecret(normalizeWireguardKey(v))
 			}
 		}
 	}
@@ -1433,16 +1434,17 @@ func parseTunnelWireguard(tc *TunnelConfig, wgNode *Node) {
 // instance's children. Both AST shapes are already collapsed by the
 // namedInstances caller, so `peerNode.Children` are the leaves.
 //
-// The pubkey is lowercased here so the canonical form drives EVERYTHING
-// downstream at once: the dup-pubkey dedup in validateWireguardPeers
-// (so `AA..` and `aa..` collide instead of both surviving and orphaning
-// a peer in the engine's release-build reconcile, where the dup
-// debug_assert is compiled out), the wire bytes the Rust hex decoder
-// consumes, and the "64-char lowercase hex" contract the status row
-// documents. A non-hex key (operator typo) survives unchanged and the
-// commit-time hex validator rejects it.
+// The pubkey is normalized to canonical 64-char lowercase hex here (accepting
+// either 44-char WireGuard-canonical base64 or 64-char hex, #19563) so the
+// canonical form drives EVERYTHING downstream at once: the dup-pubkey dedup
+// in validateWireguardPeers (so `AA..`, `aa..`, and equivalent base64 collide
+// instead of both surviving and orphaning a peer in the engine's release-build
+// reconcile, where the dup debug_assert is compiled out), the wire bytes the
+// Rust hex decoder consumes, and the "64-char lowercase hex" contract the
+// status row documents. A malformed key (operator typo or non-canonical
+// encoding) survives unchanged and the commit-time validator rejects it.
 func parseTunnelWireguardPeer(pubkey string, peerNode *Node) WgPeerConfig {
-	peer := WgPeerConfig{PublicKeyHex: strings.ToLower(pubkey)}
+	peer := WgPeerConfig{PublicKeyHex: normalizeWireguardKey(pubkey)}
 	peerBody := packedBody(peerNode, tunnelWireguardPeerSchema9792())
 	for _, prop := range expandResolvingRuns9792(peerBody.Children, tunnelWireguardPeerSchema9792()) {
 		switch prop.Name() {
@@ -1469,11 +1471,22 @@ func parseTunnelWireguardPeer(pubkey string, peerNode *Node) WgPeerConfig {
 			}
 		case "preshared-key":
 			if v := nodeVal(prop); v != "" {
-				peer.PresharedKeyHex = NewSecret(v)
+				peer.PresharedKeyHex = NewSecret(normalizeWireguardKey(v))
 			}
 		}
 	}
 	return peer
+}
+
+// normalizeWireguardKey decodes a valid 44-char WireGuard-canonical base64 key
+// or 64-char hex key into canonical 64-char lowercase hex for TunnelConfig and
+// the dataplane wire. Invalid or non-canonical values are returned verbatim so
+// validateOneWireguardTunnel rejects them fail-closed at commit.
+func normalizeWireguardKey(raw string) string {
+	if hexKey, err := wgkey.NormalizeToHex(raw); err == nil {
+		return hexKey
+	}
+	return raw
 }
 
 // selectMSSToken returns the raw MSS token the compiler would actually

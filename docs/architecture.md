@@ -541,7 +541,7 @@ command by editing cmdtree.
 | `pkg/vipstamp/` | Direct-mode RETH VIP `IFA_PROTO` kernel ownership stamping (#18573) |
 | `pkg/vrrp/` | Native VRRPv3 state machine (AF_PACKET, IPv6 NODAD); 30ms default RETH advertisements only in legacy VRRP-backed mode (`no-private-rg-election`, unless `no-reth-vrrp`); compiler-default private-RG mode suppresses RETH VRRP (`compileChassis` in `pkg/config/compiler_chassis.go`, `CollectRethInstances` in `pkg/vrrp/vrrp.go`) |
 | `pkg/webmgmt/` | Single source of truth for the web-management service port/admission contract |
-| `pkg/wgkey/` | Stateless WireGuard X25519 key generator for `request security wireguard generate-private-key` |
+| `pkg/wgkey/` | Stateless WireGuard X25519 key generator and canonical base64↔hex normalizer (`request security wireguard generate-private-key`, `show security wireguard public-key`, and config key parsing) |
 | `pkg/wireschema/` | Go JSON wire-name extractor from struct tags (#17137) |
 | `pkg/zonecounters/` | Canonical operator-facing wording for unavailable per-zone traffic counters |
 | `docs/` | Protocol docs, design notes, test plans, feature gaps |

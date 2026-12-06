@@ -150,20 +150,26 @@ leaf:
 
 ```
 set groups node0 interfaces wg0 tunnel source 10.0.61.1
-set groups node0 interfaces wg0 tunnel wireguard private-key <64-hex>
-set groups node0 interfaces wg0 tunnel wireguard peer <64-hex-pubkey> allowed-ips 10.78.0.0/24
-set groups node0 interfaces wg0 tunnel wireguard peer <64-hex-pubkey> allowed-ips fd78::/64
-set groups node0 interfaces wg0 tunnel wireguard peer <64-hex-pubkey> endpoint <ip>:51820
+set groups node0 interfaces wg0 tunnel wireguard private-key <base64-or-64-hex>
+set groups node0 interfaces wg0 tunnel wireguard peer <base64-or-64-hex-pubkey> allowed-ips 10.78.0.0/24
+set groups node0 interfaces wg0 tunnel wireguard peer <base64-or-64-hex-pubkey> allowed-ips fd78::/64
+set groups node0 interfaces wg0 tunnel wireguard peer <base64-or-64-hex-pubkey> endpoint <ip>:51820
 ```
 
-Keys are **hex** in the xpf config but `wg genkey`/`wg pubkey` emit
-**base64**, so the harness converts base64→hex (`base64 -d | od -An
--tx1`) before the commit and asserts a 64-hex length. An earlier
-`peer public-key <hex>` form (a pre-#1434 grammar) drifted from this
-schema: it committed a bogus peer literally named `public-key`, which
-the commit check rejected with `peer 0 has an invalid public key (got
-"public-key")` — the #6279 harness bit-rot. `test/incus/wg-interop.sh`
-fails fast if the captured key is not 64 hex chars before it commits.
+Since #19563, xpf config leaves (`private-key`, `peer <public-key>`, and
+`preshared-key`) accept **both** 44-char WireGuard-canonical base64 (as
+emitted by `request security wireguard generate-private-key`, `show
+security wireguard public-key`, and `wg genkey`/`wg pubkey`) and 64-char
+hex, normalizing to canonical 64-char lowercase hex for validation and the
+dataplane wire (quote a base64 peer/PSK key if it starts with `//`, which
+introduces a Junos line comment). The harness still converts base64→hex
+(`base64 -d | od -An -tx1`) and asserts 64-hex length before commit for
+backward compatibility. An earlier `peer public-key <hex>` form (a
+pre-#1434 grammar) drifted from this schema: it committed a bogus peer
+literally named `public-key`, which the commit check rejected with
+`peer 0 has an invalid public key (got "public-key")` — the #6279 harness
+bit-rot. `test/incus/wg-interop.sh` fails fast if the captured key is not
+64 hex chars before it commits.
 
 ### wg0 host-inbound zone — REQUIRED for peer-initiated inner traffic (#6279 P2)
 
@@ -206,7 +212,7 @@ strict commit reject (#5248), so `xpf_wg_commit` adds both and
 | xpf never sends keepalives; one-way traffic makes the kernel peer re-handshake every ~25 s | persistent-keepalive timer unimplemented (config field is plumbed, ignored) | S5 |
 | xpf never initiates time-based rekey; on an xpf-initiated session the tunnel recovers via the peer's expiry-driven re-handshake at REJECT_AFTER_TIME (~180 s) with a small bounded gap | REKEY/REJECT timers unimplemented | S5 |
 | brief egress drop right after a peer-initiated rekey | stricter-than-spec unconfirmed-responder TX gate (`engine.rs` try_encap; no `peer.previous` TX fallback) — ms-scale vs kernel wg | file if >1 s measured |
-| keys are hex in xpf config, base64 in `wg` | minimal S2a grammar | S6 (#1434) |
+| ~~keys are hex in xpf config, base64 in `wg`~~ | RESOLVED by #19563: config `private-key`, `peer`, and `preshared-key` accept both 44-char WireGuard base64 and 64-char hex | done (#19563) |
 | ~~no `wg show`-equivalent / WG counters on the xpf side~~ | RESOLVED by #1865: `show security wireguard [detail]` + `xpf_userspace_wg_*` Prometheus family + `wg_tunnels` status rows | done (#1865) |
 | responder under an init-flood answers valid-MAC1 initiations with a type-3 CookieReply + validates MAC2 before the Noise handshake | #4094 PR-A responder DoS mitigation (whitepaper §5.4.7) — intended | done (#4094 PR-A) |
 | INBOUND cookie (type 3) messages still dropped (`hs_rx_cookie_unsupported`); xpf-as-initiator cannot complete against a peer that is itself under load | initiator-side CookieReply consume unimplemented | PR-B (#4094) |

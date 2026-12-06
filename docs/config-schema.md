@@ -11335,7 +11335,14 @@ reserved for whole-dataplane selection where a rewrite shim
   container keyed by the peer public key (#1434 multi-peer):
   `set interfaces <wg> tunnel wireguard peer <public-key>
   { allowed-ips <cidr>; endpoint <ip:port>; persistent-keepalive <s>;
-  preshared-key <hex>; }`. A WG interface may terminate N peers on one
+  preshared-key <key>; }`. All three WireGuard key leaves (`private-key`,
+  `peer <public-key>`, and `preshared-key`) accept either 44-char
+  WireGuard-canonical RFC 4648 base64 (matching `request security wireguard
+  generate-private-key`, `show security wireguard public-key`, and `wg
+  genkey`/`wg pubkey`) or 64-char hex, normalizing to canonical 64-char
+  lowercase hex at compile and apply-groups merge (`pkg/wgkey.NormalizeToHex`,
+  #19563); malformed, unpadded, URL-safe, or non-canonical-padding encodings
+  fail closed. A WG interface may terminate N peers on one
   listen port; the pubkey is the instance identity (modeled on
   `vrrp-group <id>`, dual-AST via `namedInstances`). A commit-time gate
   (`validateWireguardPeersStrict`, `compiler_validate_wireguard.go`)
@@ -11343,8 +11350,8 @@ reserved for whole-dataplane selection where a rewrite shim
   — a `listen-port` not in `[1,65535]` (the Rust `hydrate_wg_identity`
   drops a row whose `wg_listen_port` is 0, and `parseTunnelWireguard`
   collapses a missing/0/out-of-range listen-port to 0), or a
-  `private-key` that is not exactly 64 hex chars / 32-byte X25519 (the
-  Rust `decode_wg_key_hex` drops a row whose private key does not
+  `private-key` that does not normalize to 64 hex chars / 32-byte X25519
+  (the Rust `decode_wg_key_hex` drops a row whose private key does not
   decode). Without this gate a bad local identity COMMITTED CLEAN and the
   dataplane then silently dropped the WHOLE tunnel row — a permanent VPN
   outage with no diagnostic. The listen-port VALUE bound is also enforced
@@ -11352,8 +11359,8 @@ reserved for whole-dataplane selection where a rewrite shim
   the author path and cannot see a MISSING leaf; the private-key has NO
   schema value validator, so the compiler gate is the universal chokepoint
   every compile/load/HA-sync path funnels through. The gate also
-  hard-rejects a WG tunnel with zero peers, a duplicate or malformed
-  (non-64-hex) peer pubkey, a malformed preshared-key,
+  hard-rejects a WG tunnel with zero peers, a duplicate (including across
+  hex/base64 spellings) or malformed peer pubkey, a malformed preshared-key,
   a peer `endpoint` that is not a `host:port` (IPv6 authored as
   `[addr]:port`) with a numeric UDP port in `1..65535`. The host may be an
   IP literal **or a DNS hostname** (#7158): a peer behind a dynamic WAN is

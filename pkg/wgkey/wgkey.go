@@ -29,7 +29,14 @@ import (
 
 // KeyLen is the byte length of an X25519 key (private scalar or public
 // point).
-const KeyLen = 32
+const (
+	KeyLen = 32
+	// HexKeyLen is the string length of a 32-byte key rendered in hex.
+	HexKeyLen = KeyLen * 2
+	// Base64KeyLen is the string length of a 32-byte key rendered in
+	// WireGuard-canonical RFC 4648 standard base64 with '=' padding.
+	Base64KeyLen = 44
+)
 
 // KeyPair holds a freshly generated, WireGuard-canonical base64 key
 // pair. PrivateKey is the clamped private scalar (as `wg genkey`
@@ -74,21 +81,81 @@ func HexToBase64(hexKey string) (string, error) {
 	if hexKey == "" {
 		return "", nil
 	}
+	raw, err := decodeHexKey(hexKey)
+	if err != nil {
+		return "", err
+	}
+	defer clear(raw)
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// Base64ToHex converts a 44-char WireGuard-canonical RFC 4648 standard
+// base64 key (with '=' padding and zero unused trailing bits, as emitted
+// by `wg genkey`, `wg pubkey`, `Generate()`, and `HexToBase64()`) to
+// 64-char lowercase hex for xpf's internal compiled config and dataplane
+// wire format. Non-canonical, unpadded, URL-safe, wrong-length, or
+// whitespace-tainted inputs are rejected without echoing key material.
+func Base64ToHex(b64Key string) (string, error) {
+	if len(b64Key) != Base64KeyLen {
+		return "", fmt.Errorf("wgkey: base64 key must be %d chars, got %d", Base64KeyLen, len(b64Key))
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(b64Key)
+	defer func() {
+		clear(raw[:cap(raw)])
+	}()
+	if err != nil {
+		return "", fmt.Errorf("wgkey: invalid canonical base64 key")
+	}
+	if len(raw) != KeyLen || base64.StdEncoding.EncodeToString(raw) != b64Key {
+		return "", fmt.Errorf("wgkey: key is not canonical %d-char base64 of %d bytes", Base64KeyLen, KeyLen)
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+// NormalizeToHex accepts either a 44-char WireGuard-canonical base64 key
+// or a 64-char hex key (any ASCII hex case) and returns the canonical
+// 64-char lowercase hex representation. Any other encoding, length, or
+// non-canonical padding is rejected without echoing the input.
+func NormalizeToHex(key string) (string, error) {
+	switch len(key) {
+	case Base64KeyLen:
+		return Base64ToHex(key)
+	case HexKeyLen:
+		raw, err := decodeHexKey(key)
+		if err != nil {
+			return "", err
+		}
+		defer clear(raw)
+		return hex.EncodeToString(raw), nil
+	default:
+		return "", fmt.Errorf("wgkey: key must be %d-char base64 or %d-char hex, got %d chars",
+			Base64KeyLen, HexKeyLen, len(key))
+	}
+}
+
+func decodeHexKey(hexKey string) ([]byte, error) {
 	// Validate the hex STRING length before decoding so a malformed or
-	// oversized payload (e.g. a buggy/compromised helper status) is rejected
-	// up front instead of decoding an arbitrarily large buffer first. A
-	// WireGuard key is KeyLen bytes = KeyLen*2 lowercase hex chars.
-	if len(hexKey) != KeyLen*2 {
-		return "", fmt.Errorf("wgkey: hex key must be %d hex chars, got %d", KeyLen*2, len(hexKey))
+	// oversized payload is rejected up front instead of decoding an
+	// arbitrarily large buffer first.
+	if len(hexKey) != HexKeyLen {
+		return nil, fmt.Errorf("wgkey: hex key must be %d hex chars, got %d", HexKeyLen, len(hexKey))
+	}
+	for i := 0; i < len(hexKey); i++ {
+		c := hexKey[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return nil, fmt.Errorf("wgkey: hex key contains non-hex character")
+		}
 	}
 	raw, err := hex.DecodeString(hexKey)
 	if err != nil {
-		return "", fmt.Errorf("wgkey: decode hex key: %w", err)
+		clear(raw[:cap(raw)])
+		return nil, fmt.Errorf("wgkey: decode hex key failed")
 	}
 	if len(raw) != KeyLen {
-		return "", fmt.Errorf("wgkey: hex key must decode to %d bytes, got %d", KeyLen, len(raw))
+		clear(raw[:cap(raw)])
+		return nil, fmt.Errorf("wgkey: hex key must decode to %d bytes, got %d", KeyLen, len(raw))
 	}
-	return base64.StdEncoding.EncodeToString(raw), nil
+	return raw, nil
 }
 
 // Generate produces a fresh, clamped WireGuard key pair. The private

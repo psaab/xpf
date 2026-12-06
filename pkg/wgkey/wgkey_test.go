@@ -182,3 +182,95 @@ func TestHexToBase64(t *testing.T) {
 		t.Fatalf("expected error for full-length non-hex input")
 	}
 }
+
+func TestBase64ToHexAndNormalizeToHex(t *testing.T) {
+	alicePubB64 := base64.StdEncoding.EncodeToString(mustHex(t, rfc7748AlicePubHex))
+
+	got, err := Base64ToHex(alicePubB64)
+	if err != nil {
+		t.Fatalf("Base64ToHex(RFC7748 pub): %v", err)
+	}
+	if got != rfc7748AlicePubHex {
+		t.Fatalf("Base64ToHex = %q, want %q", got, rfc7748AlicePubHex)
+	}
+
+	// Generated key pair must round-trip cleanly through NormalizeToHex -> HexToBase64.
+	kp, err := Generate()
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	for _, b64 := range []string{kp.PrivateKey, kp.PublicKey} {
+		h, err := NormalizeToHex(b64)
+		if err != nil {
+			t.Fatalf("NormalizeToHex(generated %q): %v", b64, err)
+		}
+		if len(h) != HexKeyLen {
+			t.Fatalf("NormalizeToHex length = %d, want %d", len(h), HexKeyLen)
+		}
+		back, err := HexToBase64(h)
+		if err != nil || back != b64 {
+			t.Fatalf("round-trip HexToBase64(NormalizeToHex(%q)) = (%q, %v)", b64, back, err)
+		}
+	}
+
+	// Lowercase, uppercase, and mixed-case 64-hex normalize to lowercase hex.
+	for _, hexIn := range []string{
+		rfc7748AlicePubHex,
+		strings.ToUpper(rfc7748AlicePubHex),
+		"8520F0098930a754748B7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6A",
+	} {
+		h, err := NormalizeToHex(hexIn)
+		if err != nil {
+			t.Fatalf("NormalizeToHex(%q): %v", hexIn, err)
+		}
+		if h != rfc7748AlicePubHex {
+			t.Fatalf("NormalizeToHex(%q) = %q, want %q", hexIn, h, rfc7748AlicePubHex)
+		}
+	}
+
+	// Non-canonical trailing padding bits: flip bit 0 of the 43rd char before '='.
+	const stdAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	idx := strings.IndexByte(stdAlphabet, alicePubB64[42])
+	if idx < 0 || idx&0x03 != 0 {
+		t.Fatalf("expected canonical 43rd base64 char, got %q", alicePubB64[42])
+	}
+	nonCanonB64 := alicePubB64[:42] + string(stdAlphabet[idx|1]) + "="
+
+	// URL-safe base64 encoding containing '-' and '_'.
+	rawSpecial := mustHex(t, "fbef3f7c123456789abcdef0123456789abcdef0123456789abcdef012345678")
+	urlSafeB64 := base64.URLEncoding.EncodeToString(rawSpecial)
+
+	badInputs := []struct {
+		name string
+		in   string
+	}{
+		{"empty", ""},
+		{"unpadded 43-char base64", strings.TrimSuffix(alicePubB64, "=")},
+		{"non-canonical trailing bits", nonCanonB64},
+		{"url-safe base64", urlSafeB64},
+		{"31-byte base64", base64.StdEncoding.EncodeToString(rawSpecial[:31])},
+		{"33-byte base64", base64.StdEncoding.EncodeToString(append(append([]byte(nil), rawSpecial...), 1))},
+		{"embedded newline", alicePubB64[:20] + "\n" + alicePubB64[21:]},
+		{"embedded CR", alicePubB64[:20] + "\r" + alicePubB64[21:]},
+		{"leading space", " " + alicePubB64},
+		{"trailing space", alicePubB64 + " "},
+		{"0x-prefixed hex", "0x" + rfc7748AlicePubHex},
+		{"64-char non-hex", strings.Repeat("zz", KeyLen)},
+		{"oversized input", strings.Repeat("A", 4096)},
+	}
+
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NormalizeToHex(tc.in); err == nil {
+				t.Fatalf("NormalizeToHex(%q) succeeded, want error", tc.in)
+			} else if tc.in != "" && strings.Contains(err.Error(), tc.in) {
+				t.Fatalf("NormalizeToHex error echoed input secret: %v", err)
+			}
+			if _, err := Base64ToHex(tc.in); err == nil {
+				t.Fatalf("Base64ToHex(%q) succeeded, want error", tc.in)
+			} else if tc.in != "" && strings.Contains(err.Error(), tc.in) {
+				t.Fatalf("Base64ToHex error echoed input secret: %v", err)
+			}
+		})
+	}
+}

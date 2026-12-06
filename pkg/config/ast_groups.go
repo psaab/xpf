@@ -499,7 +499,7 @@ func appendApplyGroupNames(into []string, n *Node, vars map[string]string) []str
 // Wildcard matching in group keys is supported at every path element.
 func walkGroupToContext(groupChildren []*Node, ancestorPath [][]string) []*Node {
 	current := groupChildren
-	for _, pathKeys := range ancestorPath {
+	for i, pathKeys := range ancestorPath {
 		var next []*Node
 		matched := false
 		ownsNext := false
@@ -523,8 +523,10 @@ func walkGroupToContext(groupChildren []*Node, ancestorPath [][]string) []*Node 
 				}
 				continue
 			}
-			// Exact match or wildcard match (group keys may contain <*>).
-			if keysEqual(child.Keys, pathKeys) || keysMatchWildcard(pathKeys, child.Keys) {
+			// Exact match, wildcard match (group keys may contain <*>), or
+			// canonical WireGuard peer key equivalence across hex/base64 (#19563).
+			if keysEqual(child.Keys, pathKeys) || keysMatchWildcard(pathKeys, child.Keys) ||
+				wireguardPeerKeysMatch(ancestorPath[:i], pathKeys, child.Keys) {
 				if !matched {
 					next = child.Children
 					matched = true
@@ -1427,6 +1429,9 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 		scope := level
 		if haveExcept {
 			scope = collectSiblingExceptNames9862(*dst, s.Keys, vars, cloneExceptSet9862(level))
+			for _, alias := range canonicalWireguardPeerContainers(ancestorPath, *dst, s.Keys) {
+				scope = collectExceptNames9862(alias.Children, vars, scope)
+			}
 		}
 		if scope[group] {
 			continue
@@ -1510,7 +1515,11 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 			promotePackedAPIAuthLeavesInDst(ancestorPath, *dst, s.Keys[0], budget)
 		}
 		found := false
-		if targets := sameKeyedContainers9802(*dst, s.Keys); len(targets) > 0 {
+		targets := sameKeyedContainers9802(*dst, s.Keys)
+		if len(targets) == 0 {
+			targets = canonicalWireguardPeerContainers(ancestorPath, *dst, s.Keys)
+		}
+		if len(targets) > 0 {
 			wild, rest := splitWildcardChildren9802(s.Children)
 			// #9802 follow-up: route EACH concrete child to the stanza that can
 			// receive it. Bundling them sent a body carrying `screen` and

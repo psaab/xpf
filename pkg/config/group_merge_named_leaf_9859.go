@@ -4,6 +4,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+
+	"github.com/psaab/xpf/pkg/wgkey"
 )
 
 // canonicalAlias9859 is the explicit set of schema child nodes whose identity
@@ -23,10 +25,12 @@ var canonicalAlias9859 = map[*schemaNode]bool{
 	// int-keyed Units maps with last-wins, plus the #5631/#5878 alias gate.
 	schemaInterfaces.wildcard.children["unit"]:                   true,
 	schemaClassOfService.children["interfaces"].children["unit"]: true,
-	// #10234 P1: WireGuard peer pubkeys lowercase in parseTunnelWireguardPeer
-	// and dup-canonical is a strict error (validateWireguardPeersStrict).
-	// Tunnel appears at interface and unit level with distinct subtrees; equal
-	// lowercase identities merge and different keys remain separate.
+	// #10234 P1 / #19563: WireGuard peer pubkeys normalize to canonical
+	// 64-char lowercase hex in parseTunnelWireguardPeer (accepting both
+	// 44-char base64 and 64-char hex) and dup-canonical is a strict error
+	// (validateWireguardPeersStrict). Tunnel appears at interface and unit
+	// level with distinct subtrees; equal canonical identities merge while
+	// distinct case-sensitive base64 keys remain separate.
 	schemaInterfaces.wildcard.children["tunnel"].children["wireguard"].children["peer"]:                  true,
 	schemaInterfaces.wildcard.children["unit"].children["tunnel"].children["wireguard"].children["peer"]: true,
 }
@@ -39,13 +43,15 @@ func canonicalIdentity9859(leafSchema *schemaNode, keys []string) (string, bool)
 		return "", false
 	}
 	raw := keys[1]
-	switch leafSchema {
-	case schemaProtocols.children["ospf"].children["area"],
-		schemaProtocols.children["ospf3"].children["area"]:
+	switch {
+	case leafSchema == schemaProtocols.children["ospf"].children["area"],
+		leafSchema == schemaProtocols.children["ospf3"].children["area"]:
 		return canonicalAreaID9859(raw), true
-	case schemaInterfaces.wildcard.children["tunnel"].children["wireguard"].children["peer"],
-		schemaInterfaces.wildcard.children["unit"].children["tunnel"].children["wireguard"].children["peer"]:
-		return strings.ToLower(raw), true
+	case isWireguardPeerSchema(leafSchema):
+		if hexKey, err := wgkey.NormalizeToHex(raw); err == nil {
+			return hexKey, true
+		}
+		return raw, true
 	default:
 		// Chassis RGs, regular/CoS units, and VRRP group IDs are all
 		// consumed by strconv.Atoi/int-keyed compiler maps.
@@ -392,4 +398,58 @@ func namedLeafPeer9859(ancestorPath [][]string, dst []*Node, s *Node) (peer *Nod
 func namedLeafCanAdopt9859(ancestorPath [][]string, dst []*Node, s *Node) bool {
 	peer, identity := namedLeafPeer9859(ancestorPath, dst, s)
 	return identity && peer == nil
+}
+
+func isWireguardPeerSchema(leafSchema *schemaNode) bool {
+	return leafSchema == schemaInterfaces.wildcard.children["tunnel"].children["wireguard"].children["peer"] ||
+		leafSchema == schemaInterfaces.wildcard.children["unit"].children["tunnel"].children["wireguard"].children["peer"]
+}
+
+func isWireguardPeerParent(ancestorPath [][]string) bool {
+	parent := schemaAtAncestorPath(ancestorPath)
+	return parent != nil && isWireguardPeerSchema(resolveSchemaChild(parent, "peer"))
+}
+
+// wireguardPeerKeysMatch reports whether pathKeys and childKeys name the same
+// WireGuard peer identity across 44-char base64 and 64-char hex encodings (or
+// hex case) at a WireGuard `peer` schema site (#19563). Distinct case-sensitive
+// base64 keys decode to different 64-char hex and return false.
+func wireguardPeerKeysMatch(ancestorPath [][]string, pathKeys, childKeys []string) bool {
+	if len(pathKeys) != 2 || len(childKeys) != 2 || pathKeys[0] != "peer" || childKeys[0] != "peer" {
+		return false
+	}
+	if !isWireguardPeerParent(ancestorPath) {
+		return false
+	}
+	want, err := wgkey.NormalizeToHex(pathKeys[1])
+	if err != nil {
+		return false
+	}
+	got, err := wgkey.NormalizeToHex(childKeys[1])
+	return err == nil && got == want
+}
+
+// canonicalWireguardPeerContainers returns non-leaf WireGuard peer containers
+// in dst whose public key normalizes to the same 64-char hex identity as keys
+// (#19563). This lets braced group/inline peers authored in different encodings
+// (64-char hex vs 44-char base64, or mixed hex case) merge as one peer while
+// keeping distinct case-sensitive base64 peers separate.
+func canonicalWireguardPeerContainers(ancestorPath [][]string, dst []*Node, keys []string) []*Node {
+	if len(keys) != 2 || keys[0] != "peer" || !isWireguardPeerParent(ancestorPath) {
+		return nil
+	}
+	want, err := wgkey.NormalizeToHex(keys[1])
+	if err != nil {
+		return nil
+	}
+	var out []*Node
+	for _, d := range dst {
+		if d == nil || d.IsLeaf || len(d.Keys) != 2 || d.Keys[0] != "peer" {
+			continue
+		}
+		if got, err := wgkey.NormalizeToHex(d.Keys[1]); err == nil && got == want {
+			out = append(out, d)
+		}
+	}
+	return out
 }

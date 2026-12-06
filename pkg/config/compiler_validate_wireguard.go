@@ -310,7 +310,7 @@ func validateOneWireguardTunnel(tc *TunnelConfig) error {
 	// would false-reject. The error deliberately does NOT echo the key
 	// (unlike the peer PUBLIC key below): the private key is secret.
 	if !isWireguardKeyHex(tc.WgLocalPrivkeyHex.Reveal()) {
-		return fmt.Errorf("private-key is invalid or missing (expected 64 hex chars / 32-byte X25519 private key; the dataplane drops a tunnel whose private-key does not decode)")
+		return fmt.Errorf("private-key is invalid or missing (expected 44-char base64 or 64-char hex / 32-byte X25519 private key; the dataplane drops a tunnel whose private-key does not decode)")
 	}
 	if isDegenerateWireguardKeyHex(tc.WgLocalPrivkeyHex.Reveal()) {
 		return fmt.Errorf("private-key is degenerate (an all-zero, repeated-byte, or small-order X25519 key clamps to a publicly known scalar, so anyone can handshake as any peer; generate a fresh random private key)")
@@ -330,7 +330,7 @@ func validateOneWireguardTunnel(tc *TunnelConfig) error {
 	var endpointFamilyV6 *bool
 	for i, p := range tc.WgPeers {
 		if !isWireguardKeyHex(p.PublicKeyHex) {
-			return fmt.Errorf("peer %d has an invalid public key (expected 64 hex chars / 32-byte X25519, got %q)", i, p.PublicKeyHex)
+			return fmt.Errorf("peer %d has an invalid public key (expected 44-char base64 or 64-char hex / 32-byte X25519, got %q)", i, p.PublicKeyHex)
 		}
 		if isDegenerateWireguardKeyHex(p.PublicKeyHex) {
 			return fmt.Errorf("peer %d has a degenerate public key %q (an all-zero, repeated-byte, or small-order X25519 point yields a zero or enumerable DH secret, so anyone can handshake as this peer)", i, p.PublicKeyHex)
@@ -341,7 +341,7 @@ func validateOneWireguardTunnel(tc *TunnelConfig) error {
 		seen[canonicalWireguardPubkeyHex(p.PublicKeyHex)] = struct{}{}
 
 		if p.PresharedKeyHex.Reveal() != "" && !isWireguardKeyHex(p.PresharedKeyHex.Reveal()) {
-			return fmt.Errorf("peer %q has an invalid preshared key (expected 64 hex chars / 32 bytes)", p.PublicKeyHex)
+			return fmt.Errorf("peer %q has an invalid preshared key (expected 44-char base64 or 64-char hex / 32 bytes)", p.PublicKeyHex)
 		}
 		if p.PresharedKeyHex.Reveal() != "" && isDegenerateWireguardKeyHex(p.PresharedKeyHex.Reveal()) {
 			return fmt.Errorf("peer %q has a degenerate preshared key (an all-zero, repeated-byte, or small-order value is a publicly known constant, not a secret; generate a fresh random preshared key or omit it)", p.PublicKeyHex)
