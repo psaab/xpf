@@ -183,6 +183,12 @@ type Config struct {
 	// every address of that VRF reachable on the leg, mirroring the
 	// grpcapi fabric listener. Production only; nil is the default.
 	BindDevices map[string]string
+	// BindDeviceIfIndexFn resolves a SO_BINDTODEVICE VRF device name to its
+	// current live kernel ifindex (#19561). Return (idx, true, nil) when the
+	// VRF exists, (0, false, nil) when it is confirmed absent, and
+	// (0, false, err) on a transient lookup error or foreign non-VRF occupant.
+	// nil defaults to net.InterfaceByName.
+	BindDeviceIfIndexFn func(device string) (ifindex int, found bool, err error)
 	// HTTPBindDegraded / HTTPSBindDegraded mark that Addr/Addrs (resp.
 	// HTTPSAddr/HTTPSAddrs) is the loopback fallback because the configured
 	// interface had no usable kernel address at resolution time (#14582), not
@@ -776,8 +782,12 @@ type Server struct {
 	// legDevices records, per live leg address, the SO_BINDTODEVICE
 	// device that leg was bound with ("" = unscoped), so reconcile can
 	// tell a same-address leg with the wrong scope from a converged one
-	// (#16709). Guarded by lifeMu; written only via listenAddr.
-	legDevices map[string]string
+	// (#16709). legIfIndexes records the exact kernel ifindex pinned onto
+	// each device-scoped socket at bind time (#19561). Both guarded by
+	// lifeMu; written only via recordLegDevice.
+	legDevices          map[string]string
+	legIfIndexes        map[string]int
+	bindDeviceIfIndexFn func(device string) (int, bool, error)
 	// connGate bounds concurrent accepted connections across every REST
 	// leg (#16081, conn_bound_16081.go). An atomic pointer because bare
 	// &Server{} test fixtures never install one (nil = unwrapped/no-op)
@@ -1043,6 +1053,7 @@ func NewServer(cfg Config) *Server {
 	if len(cfg.BindDevices) > 0 {
 		s.bindDevices.Store(&bindDeviceMap{m: cloneBindDevices(cfg.BindDevices)})
 	}
+	s.bindDeviceIfIndexFn = cfg.BindDeviceIfIndexFn
 	// #16081: bound concurrent connections across every REST leg. Installed
 	// here (not lazily) so every NewServer-built server — Start legs,
 	// reconcile legs and the Run/serveBound path alike — shares one gate.
@@ -1746,13 +1757,14 @@ func (s *Server) bindListeners() (httpLn, httpsLn net.Listener, err error) {
 		return nil, nil, fmt.Errorf("api: no HTTP listener configured")
 	}
 	var httpDev, httpsDev string
-	httpLn, httpDev, err = s.listenAddr(hs.Addr)
+	var httpIfIndex, httpsIfIndex int
+	httpLn, httpDev, httpIfIndex, err = s.listenAddr(hs.Addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("api: bind HTTP listener %q: %w", hs.Addr, err)
 	}
 	httpLn = s.boundListener(httpLn)
 	if ss := s.httpsServer(); ss != nil {
-		httpsLn, httpsDev, err = s.listenAddr(ss.Addr)
+		httpsLn, httpsDev, httpsIfIndex, err = s.listenAddr(ss.Addr)
 		if err != nil {
 			// The HTTP listener already bound — close it so a failed startup
 			// leaves no orphaned socket behind (#5058).
@@ -1763,10 +1775,12 @@ func (s *Server) bindListeners() (httpLn, httpsLn net.Listener, err error) {
 	}
 	// bindListeners commits the scopes only after its all-or-nothing plan
 	// succeeds; on an HTTPS bind failure, neither unused socket is a live leg.
-	s.recordLegDevice(hs.Addr, httpDev)
+	s.lifeMu.Lock()
+	s.recordLegDevice(hs.Addr, httpDev, httpIfIndex)
 	if ss := s.httpsServer(); ss != nil {
-		s.recordLegDevice(ss.Addr, httpsDev)
+		s.recordLegDevice(ss.Addr, httpsDev, httpsIfIndex)
 	}
+	s.lifeMu.Unlock()
 	return httpLn, httpsLn, nil
 }
 

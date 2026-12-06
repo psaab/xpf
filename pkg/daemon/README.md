@@ -1006,7 +1006,11 @@ explicit-config test seam.
     previous endpoint as retry debt. The separate bind-device scope
     fingerprint is copied from the desired snapshot only after every
     scope-driven plane reconcile succeeds (#17812), so a failed rebind
-    keeps the old scope as retry debt. The nil-direction gate
+    keeps the old scope as retry debt. Even when the fingerprint and
+    `BindDevices` map are unchanged, `reconcileTo` also consults
+    `m.srv.StaleVRFLegs()` (#19561) so a `SO_BINDTODEVICE` leg pinned to
+    a deleted or re-created VRF ifindex is rebound on the next commit or
+    reassert pass without waiting for a config change. The nil-direction gate
     (`publishNilDirectionLocked`) judges loopback-ness against the same
     live set, so a retained off-loopback leg can never be published nil
     by a fingerprint that dropped it.
@@ -1307,6 +1311,25 @@ the timing: a second `reconcileWebManagement` in `applyConfigLocked` AFTER
 `onDHCPAddressChange` (lifeline lease change, gated on the bound interface
 being DHCP-managed, serialized under `applySem` — the #2884 shape). Pinned by
 `webmgmt_rebind_14582_test.go`.
+
+**VRF-scoped ifindex staleness (#19561).** Deleting and re-creating `vrf-mgmt`
+or a tenant `vrf-<inst>` under the same name assigns a new kernel ifindex while
+leaving any `SO_BINDTODEVICE`-bound web-management socket open in `LISTEN` on
+the dead ifindex (dropping SYNs with RST). The daemon wires
+`api.Config.BindDeviceIfIndexFn` to `d.webMgmtVRFIfIndex` (which validates real
+`*netlink.Vrf` links and treats transient errors or foreign non-VRF occupants as
+indeterminate, matching `#17686`). `effectiveHTTPListener`,
+`effectiveHTTPSListener`, `effectiveHTTPListeners`, `effectiveHTTPSListeners`,
+and `mgmtBindStaleLegs` all promote legs reported by `api.Server.StaleVRFLegs()`
+to `StateStale` (never `Listening`), so `show system services` stays truthful
+and `mgmtListenerDown` drives the 30s `mgmtListenerReassertLoop` self-heal
+owner. In addition, `reassertMgmtVRFOnce` (`mgmt_vrf_reassert_11448.go`) and
+`reassertRIMemberVRFOnce`/`rebindRIMembersOutsideTheirVRF`
+(`ri_member_vrf_reassert_9813.go`) actively call `rebindWebMgmtForVRFRecreate`
+in the same tick after VRF re-creation and member re-enslavement (including
+no-drift and external-recreate arms, skipping VRFs whose re-create failed).
+Pinned by `webmgmt_vrf_recreate_19561_test.go` and the real-kernel netns
+delete/re-create phase in `TestWebMgmtVRFBind16709Netns`.
 
 BOTH render surfaces read this ONE snapshot: the remote gRPC renderer via
 `grpcapi.Config.ListenersFn` and the local console CLI via `cli.SetListenersFn`,
@@ -4457,8 +4480,16 @@ never lock an operator out of a remote box it manages.
     per instance). Re-creation uses the single-VRF `CreateVRF`, never a
     full `ReconcileVRFs`, so no other VRF is reaped; a same-name foreign
     (non-VRF) link is refused, never adopted or deleted (#12062), and a
-    failed re-create is logged and retried on the next tick. Tests:
-    `vrf_device_reassert_15223_test.go`.
+    failed re-create is logged and retried on the next tick. After
+    re-creation and member re-enslavement (or when another owner already
+    re-created the VRF at a new ifindex), `mgmtVRFReassertLoop` also
+    restarts `vrf-mgmt`-pinned SNMP (#16626/#17686) and both
+    `mgmtVRFReassertLoop` and `riMemberVRFReassertLoop` actively rebind
+    stale `SO_BINDTODEVICE`-scoped web-management legs in the same tick
+    via `rebindWebMgmtForVRFRecreate` (#19561), skipping any VRF whose
+    re-create failed. Tests: `vrf_device_reassert_15223_test.go`,
+    `snmp_vrf_recreate_16626_test.go`,
+    `webmgmt_vrf_recreate_19561_test.go`.
 
     `mgmt_vrf_reassert_11448_test.go` covers drift, healthy-path silence, route
     debt, cancellation, periodic convergence, and an out-of-band kernel unbind

@@ -17,6 +17,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/api"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/sysservices"
 	"golang.org/x/sys/unix"
 )
 
@@ -406,13 +407,17 @@ func TestMgmtHTTPSCertFailureAfterScopeChangeKeepsFingerprintAndRetries17812(t *
 
 const netnsChild16709 = "XPF_16709_NETNS_CHILD"
 
-// TestWebMgmtVRFBind16709Netns is the #16709 acceptance cell: inside a
+// TestWebMgmtVRFBind16709Netns is the #16709/#19561 acceptance cell: inside a
 // fresh network namespace, fxp0 is enslaved to vrf-mgmt (table 999,
 // exactly as the daemon does), and the PRODUCTION path —
 // resolveAPIBinds -> managementReconciler.startTo -> api.Server
 // listenAddr — must bind 192.0.2.5:80/443 and 2001:db8::5:443 and
-// serve a client connecting through the VRF. The ge-0/0/0 control
-// (default VRF) must keep serving unscoped.
+// serve a client connecting through the VRF. It then deletes and re-creates
+// vrf-mgmt (new kernel ifindex, #19561), proving the old SO_BINDTODEVICE
+// socket reports StateStale and drops in-VRF connections until an unchanged
+// reconcileTo make-before-break rebinds onto the new ifindex and restores
+// IPv4/IPv6 HTTPS 200 OK. The ge-0/0/0 control (default VRF) must keep
+// serving unscoped.
 //
 // Pre-fix this cell fails at Start with EADDRNOTAVAIL (the HTTP IPv4
 // leg is first, so nothing serves).
@@ -578,6 +583,74 @@ func webMgmtVRFBindNetnsChild16709(t *testing.T) {
 	defer tls6Tr.CloseIdleConnections()
 	if code := get("https://[2001:db8::5]:443/health", tls6Tr); code != http.StatusOK {
 		t.Fatalf("HTTPS IPv6 /health through VRF = %d, want 200", code)
+	}
+
+	// #19561 real-kernel VRF delete & re-create proof: deleting vrf-mgmt and
+	// re-creating it with the same name assigns a new kernel ifindex. Before
+	// rebind, the old SO_BINDTODEVICE socket is pinned to the dead ifindex —
+	// the kernel rejects in-VRF SYNs (RST / connection refused) while our
+	// health view must truthfully report Stale (never Listening). Reconciling
+	// the unchanged desired config must make-before-break rebind onto the new
+	// ifindex (zero EADDRINUSE) and restore 200 OK through the re-created VRF.
+	run("ip", "link", "del", "vrf-mgmt")
+	if !srv.HasStaleVRFBinding(config.ManagementVRFDeviceName) {
+		t.Fatal("#19561: deleted vrf-mgmt did not mark SO_BINDTODEVICE web-management leg stale")
+	}
+	if got := m.effectiveHTTPSListener().State; got != sysservices.StateStale {
+		t.Fatalf("#19561: HTTPS state with deleted vrf-mgmt = %v, want Stale", got)
+	}
+	run("ip", "link", "add", "vrf-mgmt", "type", "vrf", "table", "999")
+	run("ip", "link", "set", "vrf-mgmt", "up")
+	run("ip", "link", "set", "fxp0", "master", "vrf-mgmt")
+	run("ip", "link", "set", "veth-fxp", "master", "vrf-mgmt")
+	run("ip", "link", "set", "veth-cli", "master", "vrf-mgmt")
+	// Re-add IPv6 address if kernel dropped or orphaned it across VRF re-enslavement.
+	run("ip", "-6", "addr", "replace", "2001:db8::5/64", "dev", "fxp0", "nodad")
+
+	if !srv.HasStaleVRFBinding(config.ManagementVRFDeviceName) {
+		t.Fatal("#19561: re-created vrf-mgmt (new ifindex) did not mark old leg stale")
+	}
+	if got := m.effectiveHTTPSListener().State; got != sysservices.StateStale {
+		t.Fatalf("#19561: HTTPS state before rebind on re-created vrf-mgmt = %v, want Stale", got)
+	}
+	// Prove the real kernel rejects traffic to the dead-ifindex socket before rebind.
+	deadTr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed mgmt cert in throwaway netns
+		DialContext:     dialFrom(net.IPv4(192, 0, 2, 2)),
+	}
+	defer deadTr.CloseIdleConnections()
+	if resp, err := (&http.Client{Transport: deadTr, Timeout: 2 * time.Second}).Get("https://192.0.2.5:443/health"); err == nil {
+		resp.Body.Close()
+		t.Fatal("#19561: dead-ifindex socket unexpectedly accepted traffic before rebind")
+	}
+	// Reconcile the UNCHANGED desired config: must rebind onto the new VRF ifindex.
+	if err := m.reconcileTo(desired); err != nil {
+		t.Fatalf("#19561: reconcileTo unchanged config after vrf-mgmt recreate: %v", err)
+	}
+	if srv.HasStaleVRFBinding(config.ManagementVRFDeviceName) {
+		t.Fatal("#19561: web-management leg still reported stale after rebind")
+	}
+	if got := m.effectiveHTTPSListener().State; got != sysservices.StateListening {
+		t.Fatalf("#19561: HTTPS state after rebind = %v, want Listening", got)
+	}
+	reboundTr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed mgmt cert in throwaway netns
+		DialContext:     dialFrom(net.IPv4(192, 0, 2, 2)),
+	}
+	defer reboundTr.CloseIdleConnections()
+	if code := get("https://192.0.2.5:443/health", reboundTr); code != http.StatusOK {
+		t.Fatalf("#19561: HTTPS IPv4 /health after vrf-mgmt recreate + rebind = %d, want 200", code)
+	}
+	rebound6Tr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // as above
+		DialContext: (&net.Dialer{
+			Timeout: 5 * time.Second,
+			Control: dialBindToDeviceControl16709,
+		}).DialContext,
+	}
+	defer rebound6Tr.CloseIdleConnections()
+	if code := get("https://[2001:db8::5]:443/health", rebound6Tr); code != http.StatusOK {
+		t.Fatalf("#19561: HTTPS IPv6 /health after vrf-mgmt recreate + rebind = %d, want 200", code)
 	}
 
 	// Control: the default-VRF interface still serves unscoped via a

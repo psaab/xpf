@@ -627,15 +627,16 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		apiDP = live
 	}
 	return api.Config{
-		Addr:     d.opts.APIAddr,
-		Store:    d.store,
-		DP:       apiDP,
-		EventBuf: eventBuf,
-		Routing:  d.routing,
-		FRR:      d.frr,
-		IPsec:    d.ipsec,
-		DHCP:     d.dhcp,
-		VRRPMgr:  d.vrrpMgr,
+		Addr:                d.opts.APIAddr,
+		BindDeviceIfIndexFn: d.webMgmtVRFIfIndex,
+		Store:               d.store,
+		DP:                  apiDP,
+		EventBuf:            eventBuf,
+		Routing:             d.routing,
+		FRR:                 d.frr,
+		IPsec:               d.ipsec,
+		DHCP:                d.dhcp,
+		VRRPMgr:             d.vrrpMgr,
 		SNMPServeBudgetStatsFn: func() (uint64, uint64, uint64) {
 			d.snmpReconMu.Lock()
 			agent := d.snmpAgent

@@ -709,7 +709,7 @@ func (s *Server) recoverHTTPSLegsIfNeeded() {
 		if i < len(s.httpsServers) && s.httpsServers[i] != nil {
 			srv = s.httpsServers[i]
 		}
-		ln, dev, err := s.listenAddr(addr)
+		ln, dev, ifIndex, err := s.listenAddr(addr)
 		if err != nil {
 			slog.Error("api: HTTPS listener bind failed during certificate recovery; HTTPS disabled until the next reconcile", "addr", addr, "err", err)
 			legs = append(legs, nil)
@@ -733,7 +733,7 @@ func (s *Server) recoverHTTPSLegsIfNeeded() {
 				legSlot.state.Store(latest)
 			}
 			legs = append(legs, s.serveLegLocked(legPlan{srv: srv, slot: slot}, ln, true))
-			s.recordLegDevice(addr, dev)
+			s.recordLegDevice(addr, dev, ifIndex)
 			servers = append(servers, srv)
 			slots = append(slots, slot)
 		} else {
@@ -757,7 +757,7 @@ func (s *Server) recoverHTTPSLegsIfNeeded() {
 				legSlot.state.Store(latest)
 			}
 			legs = append(legs, s.serveLegLocked(plan, ln, true))
-			s.recordLegDevice(addr, dev)
+			s.recordLegDevice(addr, dev, ifIndex)
 			servers = append(servers, srv)
 			slots = append(slots, plan.slot)
 		}
@@ -766,6 +766,7 @@ func (s *Server) recoverHTTPSLegsIfNeeded() {
 	s.httpsLegs = legs
 	s.httpsServers = servers
 	s.httpsSlots = slots
+	s.pruneAllLegDevicesLocked()
 }
 
 // ReconcileTLSCertificate installs new operator-provided paths from a committed

@@ -329,7 +329,13 @@ func (s *Server) serveLegLocked(plan legPlan, ln net.Listener, isTLS bool) *list
 			// accepted before it died are not (#6827 round 7). They are still
 			// being served, by this srv, under this leg's credential slot.
 			if err != nil && err != http.ErrServerClosed {
-				slog.Error("API listener terminated unexpectedly", "addr", srv.Addr, "tls", isTLS, "err", err)
+				select {
+				case <-leg.stopCh:
+					// Leg was already retired (e.g. synchronous listener close
+					// during #19561 unknown-index recovery) before Serve exited.
+				default:
+					slog.Error("API listener terminated unexpectedly", "addr", srv.Addr, "tls", isTLS, "err", err)
+				}
 			}
 			// #6401: an UNEXPECTED serve exit means this leg is no longer
 			// serving. Mark it dead ATOMICALLY — NOT under lifeMu: the goroutine
@@ -459,7 +465,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if len(s.httpServers) > 0 {
 		legs := make([]*listenerLeg, 0, len(s.httpServers))
 		for i, srv := range s.httpServers {
-			ln, dev, err := s.listenAddr(srv.Addr)
+			ln, dev, ifIndex, err := s.listenAddr(srv.Addr)
 			if err != nil {
 				if i == 0 {
 					return fmt.Errorf("api: bind HTTP listener %q: %w", srv.Addr, err)
@@ -470,7 +476,7 @@ func (s *Server) Start(ctx context.Context) error {
 				continue
 			}
 			legs = append(legs, s.serveLegLocked(s.httpLegPlanAt(i), ln, false))
-			s.recordLegDevice(srv.Addr, dev)
+			s.recordLegDevice(srv.Addr, dev, ifIndex)
 			slog.Info("HTTP API server listening", "addr", srv.Addr)
 		}
 		s.httpLegs = legs
@@ -480,7 +486,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if len(s.httpsServers) > 0 {
 		legs := make([]*listenerLeg, 0, len(s.httpsServers))
 		for i, srv := range s.httpsServers {
-			ln, dev, err := s.listenAddr(srv.Addr)
+			ln, dev, ifIndex, err := s.listenAddr(srv.Addr)
 			if err != nil {
 				slog.Error("api: HTTPS listener bind failed at start; HTTPS disabled until the next reconcile",
 					"addr", srv.Addr, "err", err)
@@ -488,7 +494,7 @@ func (s *Server) Start(ctx context.Context) error {
 				continue
 			}
 			legs = append(legs, s.serveLegLocked(s.httpsLegPlanAt(i), ln, true))
-			s.recordLegDevice(srv.Addr, dev)
+			s.recordLegDevice(srv.Addr, dev, ifIndex)
 			slog.Info("HTTPS API server listening", "addr", srv.Addr)
 		}
 		s.httpsLegs = legs
@@ -651,9 +657,10 @@ func (s *Server) ReconcileHTTP(addr string) error {
 // others, and returns the joined error (retry debt). Duplicate desired
 // addresses are rejected before any leg is touched.
 func (s *Server) ReconcileHTTPAddrs(addrs []string) error {
+	vrfProbeCache := s.probeDesiredVRFDevices(addrs)
 	s.lifeMu.Lock()
 	defer s.lifeMu.Unlock()
-	return s.reconcileLegsLocked(addrs, false)
+	return s.reconcileLegsLocked(addrs, false, vrfProbeCache)
 }
 
 // ReconcileHTTPS is the single-address HTTPS reconcile; see ReconcileHTTPSAddrs.
@@ -671,6 +678,10 @@ func (s *Server) ReconcileHTTPS(useTLS bool, addr string) error {
 // socket instead of manufacturing an EADDRINUSE retry loop. A failure on one
 // address retains that slot's previous leg and still converges the others.
 func (s *Server) ReconcileHTTPSAddrs(useTLS bool, addrs []string) error {
+	var vrfProbeCache map[string]vrfIfIndexProbe
+	if useTLS && len(addrs) > 0 {
+		vrfProbeCache = s.probeDesiredVRFDevices(addrs)
+	}
 	s.lifeMu.Lock()
 	defer s.lifeMu.Unlock()
 	desired := useTLS && len(addrs) > 0
@@ -702,7 +713,7 @@ func (s *Server) ReconcileHTTPSAddrs(useTLS bool, addrs []string) error {
 			s.httpsBindHosts = func() []string { return captured }
 		}
 	}
-	return s.reconcileLegsLocked(addrs, true)
+	return s.reconcileLegsLocked(addrs, true, vrfProbeCache)
 }
 
 // reconcileLegsLocked drives one leg set (HTTP or HTTPS) to addrs. Caller
@@ -717,7 +728,7 @@ func (s *Server) ReconcileHTTPSAddrs(useTLS bool, addrs []string) error {
 // their replacement before the old leg retires (make-before-break);
 // surplus legs retire; a duplicate desired address is rejected up front
 // rather than binding the same address twice.
-func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool) error {
+func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool, vrfProbeCache map[string]vrfIfIndexProbe) error {
 	legs := s.httpLegs
 	if isTLS {
 		legs = s.httpsLegs
@@ -741,6 +752,7 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool) error {
 			s.httpServers = nil
 			s.httpSlots = nil
 		}
+		s.pruneAllLegDevicesLocked()
 		return nil
 	}
 	// A duplicate desired address cannot be served by two legs (the
@@ -755,25 +767,27 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool) error {
 	}
 	next := make([]*listenerLeg, len(addrs))
 	adopted := make(map[*listenerLeg]bool, len(legs))
+	closedHolders := make(map[*listenerLeg]bool)
+	if vrfProbeCache == nil {
+		vrfProbeCache = make(map[string]vrfIfIndexProbe)
+	}
 	var errs []error
 	for i, addr := range addrs {
 		// Prefer the leg at this very slot (the common unchanged case),
 		// else ANY serving leg already on addr — the swap/adoption case.
 		// The same-address short circuit requires the leg to still be
 		// SERVING (#6803/#6827): a dead-but-installed leg must be replaced.
-		// #16709: adoption also requires the leg's bind SCOPE to match
-		// the desired device for addr. A same-address leg bound unscoped
-		// (pre-enslavement, or before this fix) must be replaced by a
-		// SO_BINDTODEVICE leg, and a leg scoped to a device the config
-		// no longer names must be replaced by an unscoped one; adopting
-		// either would leave the wrong socket serving indefinitely.
+		// #16709/#19561: adoption also requires the leg's bind SCOPE and
+		// bound VRF kernel ifindex to match the live device for addr. A
+		// leg pinned to a dead VRF ifindex after delete+re-create must not
+		// be adopted — it is torn down and replaced on the new ifindex.
 		wantDev := s.bindDeviceFor(addr)
 		var cur *listenerLeg
-		if i < len(legs) && legs[i].serving() && legs[i].srv.Addr == addr && s.legDeviceLocked(addr) == wantDev {
+		if i < len(legs) && !closedHolders[legs[i]] && legs[i].serving() && legs[i].srv.Addr == addr && s.legScopeMatchesLocked(legs[i], addr, wantDev, vrfProbeCache) {
 			cur = legs[i]
 		} else {
 			for _, leg := range legs {
-				if leg.serving() && leg.srv.Addr == addr && !adopted[leg] && s.legDeviceLocked(addr) == wantDev {
+				if !closedHolders[leg] && leg.serving() && leg.srv.Addr == addr && !adopted[leg] && s.legScopeMatchesLocked(leg, addr, wantDev, vrfProbeCache) {
 					cur = leg
 					break
 				}
@@ -788,15 +802,48 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool) error {
 		// on failure (its own last known position) and must survive
 		// until all slots resolve: a later slot may still adopt it.
 		var displaced *listenerLeg
-		if i < len(legs) && !adopted[legs[i]] {
+		if i < len(legs) && !adopted[legs[i]] && !closedHolders[legs[i]] {
 			displaced = legs[i]
 		}
-		ln, dev, err := s.listenAddr(addr)
+		ln, dev, ifIndex, err := s.listenAddrWithCache(addr, vrfProbeCache)
+		// #19561: unknown-index recovery (recordedIdx == 0 while the old
+		// socket is actually bound to the same live VRF ifindex) collides
+		// EADDRINUSE under make-before-break. Break the livelock by retiring
+		// and closing the un-adopted listener holding that exact address and
+		// retrying the bind once.
+		displacedClosed := false
+		if err != nil && isAddrInUseErr(err) && wantDev != "" &&
+			s.legDeviceLocked(addr) == wantDev && s.legIfIndexLocked(addr) == 0 {
+			var holder *listenerLeg
+			if displaced != nil && displaced.srv != nil && displaced.srv.Addr == addr {
+				holder = displaced
+			} else {
+				for _, leg := range legs {
+					if leg != nil && !adopted[leg] && !closedHolders[leg] && leg.srv != nil && leg.srv.Addr == addr {
+						holder = leg
+						break
+					}
+				}
+			}
+			if holder != nil {
+				s.stopLegLocked(holder)
+				if holder.ln != nil {
+					_ = holder.ln.Close()
+				}
+				closedHolders[holder] = true
+				if holder == displaced {
+					displacedClosed = true
+				}
+				ln, dev, ifIndex, err = s.listenAddrWithCache(addr, vrfProbeCache)
+			}
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("api: bind %s listener %q: %w", legKind(isTLS), addr, err))
-			next[i] = displaced // retain the previous leg (fail-closed)
-			if displaced != nil {
-				adopted[displaced] = true
+			if !displacedClosed {
+				next[i] = displaced // retain the previous leg (fail-closed)
+				if displaced != nil {
+					adopted[displaced] = true
+				}
 			}
 			continue
 		}
@@ -810,14 +857,16 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool) error {
 			// #7041: close the just-bound socket or every retry EADDRINUSEs.
 			ln.Close()
 			errs = append(errs, fmt.Errorf("api: generate HTTPS certificate for %q: %w", addr, err))
-			next[i] = displaced
-			if displaced != nil {
-				adopted[displaced] = true
+			if !displacedClosed {
+				next[i] = displaced
+				if displaced != nil {
+					adopted[displaced] = true
+				}
 			}
 			continue
 		}
 		next[i] = s.serveLegLocked(plan, ln, isTLS)
-		s.recordLegDevice(addr, dev)
+		s.recordLegDevice(addr, dev, ifIndex)
 		// displaced is NOT retired here: a later slot may still adopt it
 		// (the [C,A] reorder), and retiring it now would close the very
 		// socket that slot needs. The sweep below retires every leg that
@@ -855,23 +904,9 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool) error {
 	} else {
 		s.httpServers, s.httpSlots = servers, slots
 	}
-	// #16709: scope records are shared by both planes. Pruning only the
-	// reconciled plane would erase the sibling plane's live scope and
-	// make its next reconcile attempt a colliding same-address bind.
-	{
-		serving := make([]string, 0, len(s.httpLegs)+len(s.httpsLegs))
-		for _, leg := range s.httpLegs {
-			if leg != nil {
-				serving = append(serving, leg.srv.Addr)
-			}
-		}
-		for _, leg := range s.httpsLegs {
-			if leg != nil {
-				serving = append(serving, leg.srv.Addr)
-			}
-		}
-		s.pruneLegDevicesLocked(serving)
-	}
+	// #16709/#19561: scope & ifindex records are shared by both planes.
+	// Pruning across both installed leg sets keeps sibling records intact.
+	s.pruneAllLegDevicesLocked()
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}

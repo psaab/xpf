@@ -1784,29 +1784,46 @@ the drop fails loudly instead of going quietly vacuous.
     re-enable, HTTPS-bind-only change, HTTP-change-keeps-HTTPS, auth swap,
     bind-failure retain-old). `Run`/`serveBound` remain the single-lifecycle test
     entry point.
-  - **VRF-scoped binds (#16709).** A leg whose address lives on a
-    VRF-enslaved interface (fxp0 in `vrf-mgmt`, or a tenant
-    virtual-router member in `vrf-<name>`) cannot bind unscoped: the
-    address exists only in the VRF's local table, so `net.Listen`
-    fails `EADDRNOTAVAIL` and `web-management ... interface fxp0.0`
-    never served. `Config.BindDevices` maps such a listen address to
-    its VRF master device; `Server.listenAddr` (the single bind entry
-    for Start, reconcile, `Run`, and cert recovery) then binds via a
-    `net.ListenConfig` whose Control sets `SO_BINDTODEVICE` to that
-    master — the grpcapi fabric-listener pattern. An injected
-    `Config.ListenFunc` always wins (tests never see a real socket
-    option). Scope is part of leg identity: `SetBindDevices` publishes
-    the desired map before a reconcile, adoption requires the live
-    leg's recorded scope to match, and pruning after either plane's
-    reconcile preserves records for both installed HTTP and HTTPS legs.
-    Scope records advance only after the full leg plan succeeds: if HTTPS
-    certificate planning fails after bind, the candidate socket closes and
-    the retained leg keeps its old scope record, so a later reconcile retries
-    the VRF change rather than adopting the wrong socket.
-    The daemon's endpoint fingerprint carries the map so a scope-only
+  - **VRF-scoped binds (#16709) and VRF re-create rebind (#19561).** A
+    leg whose address lives on a VRF-enslaved interface (fxp0 in
+    `vrf-mgmt`, or a tenant virtual-router member in `vrf-<name>`)
+    cannot bind unscoped: the address exists only in the VRF's local
+    table, so `net.Listen` fails `EADDRNOTAVAIL` and `web-management ...
+    interface fxp0.0` never served. `Config.BindDevices` maps such a
+    listen address to its VRF master device; `Server.listenAddr` (the
+    single bind entry for Start, reconcile, `Run`, and cert recovery)
+    then binds via a `net.ListenConfig` whose Control sets
+    `SO_BINDTODEVICE` to that master and immediately reads back the
+    exact kernel `sk->sk_bound_dev_if` via `getsockopt(SO_BINDTOIFINDEX)`
+    (with `Config.BindDeviceIfIndexFn` / `net.InterfaceByName` fallback)
+    so there is no TOCTOU window against concurrent VRF delete/re-create.
+    An injected `Config.ListenFunc` always wins (tests never see a real
+    socket option). Scope and bound kernel ifindex are both part of leg
+    identity: `SetBindDevices` publishes the desired map before a
+    reconcile, `legDevices` and `legIfIndexes` record what each live leg
+    was bound with, and adoption (`legScopeMatchesLocked`, fed by
+    `probeDesiredVRFDevices` before `lifeMu` is taken) requires both the
+    device name AND the live VRF ifindex to match — a leg pinned to a
+    dead VRF ifindex after delete+re-create (#15223) is never adopted
+    and is replaced make-before-break (for `recordedIdx == 0` recovery,
+    `listenerBoundIfIndex` first backfills `SO_BINDTOIFINDEX` from the
+    live socket and an `EADDRINUSE` collision retires+closes the old
+    socket before retrying so recovery cannot livelock). Pruning
+    (`pruneAllLegDevicesLocked`) runs after reconcile (including plane
+    disable) and cert recovery across both installed HTTP and HTTPS
+    legs. Scope/ifindex records advance only after the full leg plan
+    succeeds: if HTTPS certificate planning fails after bind, the
+    candidate socket closes and the retained leg keeps its old scope and
+    ifindex as retry debt. `StaleVRFLegs()`, `StaleVRFDevices()`, and
+    `HasStaleVRFBinding(device)` snapshot scoped legs under `lifeMu` and
+    probe outside the lock; unscoped legs perform zero lookups and are
+    never stale; transient lookup errors never bounce healthy legs. The
+    daemon's endpoint fingerprint carries `BindDevices` so a scope-only
     change still rebinds. Default-VRF legs stay unscoped. Pinned by
-    `pkg/api/listener_vrf_16709_test.go` and the real-kernel netns
-    acceptance `TestWebMgmtVRFBind16709Netns` in `pkg/daemon`.
+    `pkg/api/listener_vrf_16709_test.go`,
+    `pkg/api/listener_vrf_19561_test.go`, and the real-kernel netns
+    acceptance `TestWebMgmtVRFBind16709Netns` in `pkg/daemon` (including
+    the `#19561` delete/re-create/RST/rebind/200-OK phase).
   - `EffectiveHTTPAddr()` (#6385/#6401) returns the live HTTP leg's ACTUAL bound
     address (`httpLeg.ln.Addr()`) — an ephemeral `:0` request resolves to its
     concrete port, a wildcard/hostname bind is normalized — or `""` when no HTTP

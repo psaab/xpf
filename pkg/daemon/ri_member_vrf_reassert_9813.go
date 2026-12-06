@@ -70,8 +70,8 @@ func (d *Daemon) reassertRIMemberVRFOnce(ctx context.Context) {
 	if d.store == nil || d.routing == nil {
 		return
 	}
-	if cfg := d.store.ActiveConfig(); cfg == nil || len(d.riMembersOutsideTheirVRF(cfg)) == 0 {
-		return // cheap path: nothing configured, or every member is where it belongs
+	if cfg := d.store.ActiveConfig(); cfg == nil || (len(d.riMembersOutsideTheirVRF(cfg)) == 0 && len(d.webMgmtStaleTenantVRFDevices()) == 0) {
+		return // cheap path: nothing configured, or every member and listener is where it belongs
 	}
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
 		return // ctx cancelled (daemon shutdown) — do not reconcile.
@@ -92,6 +92,8 @@ func (d *Daemon) reassertRIMemberVRFOnce(ctx context.Context) {
 // once per instance, so its members bind in the same tick.
 func (d *Daemon) rebindRIMembersOutsideTheirVRF(cfg *config.Config) {
 	ensured := make(map[string]bool)
+	rebindVRFs := make(map[string]bool)
+	failedVRFs := make(map[string]bool)
 	for _, m := range d.riMembersOutsideTheirVRF(cfg) {
 		if m.conflict != nil {
 			d.detachRIMemberDeviceConflict(*m.conflict)
@@ -102,15 +104,20 @@ func (d *Daemon) rebindRIMembersOutsideTheirVRF(cfg *config.Config) {
 			continue
 		}
 		if m.needsDevice {
+			dev := "vrf-" + m.instance
 			if !ensured[m.instance] {
 				ensured[m.instance] = true
 				if !d.ensureVRFDeviceForReassert(routing.VRFSpec{Name: m.instance, TableID: m.tableID}) {
+					failedVRFs[dev] = true
 					continue
 				}
+				rebindVRFs[dev] = true
+			} else if failedVRFs[dev] {
+				continue
 			}
 			// Re-derive this member's drift against the re-created device:
 			// skip only if it is already enslaved to it.
-			if vrf, err := d.fabricLinkByName("vrf-" + m.instance); err == nil && vrf != nil && vrf.Attrs() != nil {
+			if vrf, err := d.fabricLinkByName(dev); err == nil && vrf != nil && vrf.Attrs() != nil {
 				if link, err := d.fabricLinkByName(m.linuxName); err == nil && link != nil && link.Attrs() != nil &&
 					link.Attrs().MasterIndex == vrf.Attrs().Index && vrf.Attrs().Index != 0 {
 					continue
@@ -122,6 +129,21 @@ func (d *Daemon) rebindRIMembersOutsideTheirVRF(cfg *config.Config) {
 		if err := d.routing.BindInterfaceToVRF(m.linuxName, m.instance); err != nil {
 			slog.Error("routing-instance member VRF bind failed; will retry",
 				"interface", m.linuxName, "instance", m.instance, "err", err)
+		}
+	}
+	for _, dev := range d.webMgmtStaleTenantVRFDevices() {
+		if !failedVRFs[dev] {
+			rebindVRFs[dev] = true
+		}
+	}
+	if len(rebindVRFs) > 0 {
+		devs := make([]string, 0, len(rebindVRFs))
+		for dev := range rebindVRFs {
+			devs = append(devs, dev)
+		}
+		sort.Strings(devs)
+		for _, dev := range devs {
+			d.rebindWebMgmtForVRFRecreate(dev, cfg)
 		}
 	}
 }

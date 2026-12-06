@@ -54,12 +54,13 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 		drifted = d.mgmtVRFInterfacesOutsideVRF()
 	}
 	snmpNeedsIndexReconcile := d.snmpVRFNeedsIndexReconcile()
+	webMgmtNeedsVRFRebind := d.webMgmtNeedsVRFRebind(config.ManagementVRFDeviceName)
 	// #18597: an owed heartbeat restart (#9751) — one that exhausted its bind
 	// retries and left the heartbeat STOPPED — also passes the gate, so the
 	// tick retries it instead of leaving the node silent until the next
 	// apply.
 	hbOwed := d.heartbeatRestartOwed()
-	if !missing && len(drifted) == 0 && !bindingChanged && !fab1Ready && !snmpNeedsIndexReconcile && !hbOwed {
+	if !missing && len(drifted) == 0 && !bindingChanged && !fab1Ready && !snmpNeedsIndexReconcile && !webMgmtNeedsVRFRebind && !hbOwed {
 		return
 	}
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
@@ -86,10 +87,14 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 		drifted = d.mgmtVRFInterfacesOutsideVRF()
 	}
 	snmpNeedsIndexReconcile = d.snmpVRFNeedsIndexReconcile()
+	webMgmtNeedsVRFRebind = d.webMgmtNeedsVRFRebind(config.ManagementVRFDeviceName)
 	hbOwed = d.heartbeatRestartOwed()
 	if len(drifted) == 0 && !bindingChanged && !fab1Ready && !hbOwed {
 		if recreated || snmpNeedsIndexReconcile {
 			d.restartSNMPForVRFRecreate()
+		}
+		if recreated || webMgmtNeedsVRFRebind {
+			d.rebindWebMgmtForVRFRecreate(config.ManagementVRFDeviceName, nil)
 		}
 		return
 	}
@@ -133,6 +138,9 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 	}
 	if recreated || snmpNeedsIndexReconcile {
 		d.restartSNMPForVRFRecreate()
+	}
+	if recreated || webMgmtNeedsVRFRebind {
+		d.rebindWebMgmtForVRFRecreate(config.ManagementVRFDeviceName, nil)
 	}
 }
 

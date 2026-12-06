@@ -279,6 +279,9 @@ func (e mgmtEndpoint) isZero() bool {
 // newManagementReconciler builds the owner around the runtime-dependency base
 // apiCfg. It does not start anything; call start.
 func newManagementReconciler(d *Daemon, baseCfg api.Config) *managementReconciler {
+	if baseCfg.BindDeviceIfIndexFn == nil && d != nil {
+		baseCfg.BindDeviceIfIndexFn = d.webMgmtVRFIfIndex
+	}
 	return &managementReconciler{d: d, baseCfg: baseCfg}
 }
 
@@ -350,6 +353,9 @@ func (m *managementReconciler) startTo(ctx context.Context, next api.Config) err
 // store under the same lock the reconcile path contends for, so a promotion
 // racing startup is never dropped.
 func (m *managementReconciler) startLocked(ctx context.Context, next api.Config) error {
+	if next.BindDeviceIfIndexFn == nil && m.baseCfg.BindDeviceIfIndexFn != nil {
+		next.BindDeviceIfIndexFn = m.baseCfg.BindDeviceIfIndexFn
+	}
 	// Record the attempted HTTP bind BEFORE Start so a bind failure (curSet stays
 	// false) can report it as `(bind failed)` in `show system services` (#6401).
 	m.lastHTTPAttempt = next.Addr
@@ -398,20 +404,24 @@ func (m *managementReconciler) effectiveHTTPSListener() sysservices.Listener {
 		return sysservices.Listener{State: sysservices.StateDisabled}
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.curSet || !m.cur.tls {
+		m.mu.Unlock()
 		return sysservices.Listener{State: sysservices.StateDisabled}
 	}
+	srv := m.srv
+	httpsAddr := m.cur.httpsAddr
+	httpsDegraded := m.cur.httpsDegraded
 	var bound string
-	if m.srv != nil {
-		bound = m.srv.EffectiveHTTPSAddr()
+	if srv != nil {
+		bound = srv.EffectiveHTTPSAddr()
 	}
+	m.mu.Unlock()
 	if bound == "" {
 		// Configured but not serving: report Failed against the address the
 		// reconciler last tried, not a stale Listening on a dead socket.
-		return sysservices.Listener{Addr: m.cur.httpsAddr, State: sysservices.StateFailed}
+		return sysservices.Listener{Addr: httpsAddr, State: sysservices.StateFailed}
 	}
-	if m.cur.httpsDegraded {
+	if httpsDegraded {
 		// #14582: serving only on the loopback fallback because the configured
 		// interface had no usable address at resolution time. That is not
 		// Listening on the configured interface; report Stale (a non-Listening
@@ -421,6 +431,13 @@ func (m *managementReconciler) effectiveHTTPSListener() sysservices.Listener {
 		// reconciler-level mgmtBindStale check, which needs d.store and so
 		// lives outside this m.mu-only snapshot.
 		return sysservices.Listener{Addr: bound, State: sysservices.StateStale}
+	}
+	if srv != nil {
+		if _, staleHTTPS := srv.StaleVRFLegs(); len(staleHTTPS) > 0 {
+			// #19561: socket is still open in LISTEN, but its SO_BINDTODEVICE
+			// VRF ifindex is dead or replaced — report Stale, never Listening.
+			return sysservices.Listener{Addr: bound, State: sysservices.StateStale}
+		}
 	}
 	return sysservices.Listener{Addr: bound, State: sysservices.StateListening}
 }
@@ -447,30 +464,44 @@ func (m *managementReconciler) effectiveHTTPListener() sysservices.Listener {
 		return sysservices.Listener{State: sysservices.StateDisabled}
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.curSet && m.cur.addr == "" {
+		m.mu.Unlock()
 		return sysservices.Listener{State: sysservices.StateDisabled}
 	}
 	if !m.curSet {
-		return sysservices.Listener{Addr: m.lastHTTPAttempt, State: sysservices.StateFailed}
+		attempt := m.lastHTTPAttempt
+		m.mu.Unlock()
+		return sysservices.Listener{Addr: attempt, State: sysservices.StateFailed}
 	}
+	srv := m.srv
+	curAddr := m.cur.addr
+	lastAttempt := m.lastHTTPAttempt
+	httpDegraded := m.cur.httpDegraded
 	var bound string
-	if m.srv != nil {
-		bound = m.srv.EffectiveHTTPAddr()
+	if srv != nil {
+		bound = srv.EffectiveHTTPAddr()
 	}
+	m.mu.Unlock()
 	if bound == "" {
 		// The converged HTTP leg died (an unexpected serve exit): report Failed,
 		// not a stale Listening on a dead socket.
-		addr := m.cur.addr
+		addr := curAddr
 		if addr == "" {
-			addr = m.lastHTTPAttempt
+			addr = lastAttempt
 		}
 		return sysservices.Listener{Addr: addr, State: sysservices.StateFailed}
 	}
-	if m.cur.httpDegraded {
+	if httpDegraded {
 		// #14582: loopback fallback, not the configured interface — see
 		// effectiveHTTPSListener.
 		return sysservices.Listener{Addr: bound, State: sysservices.StateStale}
+	}
+	if srv != nil {
+		if staleHTTP, _ := srv.StaleVRFLegs(); len(staleHTTP) > 0 {
+			// #19561: dead or replaced SO_BINDTODEVICE VRF ifindex — never
+			// report Listening while the kernel drops every SYN with RST.
+			return sysservices.Listener{Addr: bound, State: sysservices.StateStale}
+		}
 	}
 	return sysservices.Listener{Addr: bound, State: sysservices.StateListening}
 }
@@ -478,25 +509,36 @@ func (m *managementReconciler) effectiveHTTPListener() sysservices.Listener {
 // effectiveHTTPListeners / effectiveHTTPSListeners return one row per
 // configured bind address (#14583), for the sysservices plural snapshot. A
 // configured address with no serving leg is Failed with that address; a
-// serving leg is Listening with its actual bound address.
+// serving leg is Listening with its actual bound address (or Stale when its
+// SO_BINDTODEVICE VRF ifindex is dead/replaced, #19561).
 func (m *managementReconciler) effectiveHTTPListeners() []sysservices.Listener {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.curSet && len(m.cur.httpAddrs()) == 0 {
+		m.mu.Unlock()
 		return nil
 	}
 	if !m.curSet {
-		return []sysservices.Listener{{Addr: m.lastHTTPAttempt, State: sysservices.StateFailed}}
+		attempt := m.lastHTTPAttempt
+		m.mu.Unlock()
+		return []sysservices.Listener{{Addr: attempt, State: sysservices.StateFailed}}
 	}
-	want := m.cur.httpAddrs()
+	want := append([]string(nil), m.cur.httpAddrs()...)
+	srv := m.srv
 	var bound []string
-	if m.srv != nil {
-		bound = m.srv.EffectiveHTTPAddrs()
+	if srv != nil {
+		bound = srv.EffectiveHTTPAddrs()
 	}
-	return mgmtListenerRows(want, bound)
+	m.mu.Unlock()
+	rows := mgmtListenerRows(want, bound)
+	if srv != nil {
+		if staleHTTP, _ := srv.StaleVRFLegs(); len(staleHTTP) > 0 {
+			markStaleVRFLegRows(rows, want, staleHTTP)
+		}
+	}
+	return rows
 }
 
 func (m *managementReconciler) effectiveHTTPSListeners() []sysservices.Listener {
@@ -504,16 +546,32 @@ func (m *managementReconciler) effectiveHTTPSListeners() []sysservices.Listener 
 		return nil
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.curSet || !m.cur.tls {
+		m.mu.Unlock()
 		return nil
 	}
-	want := m.cur.httpsBindAddrs()
+	want := append([]string(nil), m.cur.httpsBindAddrs()...)
+	srv := m.srv
 	var bound []string
-	if m.srv != nil {
-		bound = m.srv.EffectiveHTTPSAddrs()
+	if srv != nil {
+		bound = srv.EffectiveHTTPSAddrs()
 	}
-	return mgmtListenerRows(want, bound)
+	m.mu.Unlock()
+	rows := mgmtListenerRows(want, bound)
+	if srv != nil {
+		if _, staleHTTPS := srv.StaleVRFLegs(); len(staleHTTPS) > 0 {
+			markStaleVRFLegRows(rows, want, staleHTTPS)
+		}
+	}
+	return rows
+}
+
+func markStaleVRFLegRows(rows []sysservices.Listener, want, stale []string) {
+	for i, w := range want {
+		if i < len(rows) && rows[i].State == sysservices.StateListening && (addrInSet(w, stale) || addrInSet(rows[i].Addr, stale)) {
+			rows[i].State = sysservices.StateStale
+		}
+	}
 }
 
 // mgmtListenerRows pairs each configured address (in order) with the bound
@@ -720,16 +778,21 @@ func (m *managementReconciler) reconcileTo(next api.Config) error {
 
 	// #16709: publish the desired bind scopes BEFORE any leg rebind, so
 	// listenAddr scopes the new sockets; the api-side adoption check
-	// then replaces any same-address leg whose live scope differs.
+	// then replaces any same-address leg whose live scope or bound VRF
+	// ifindex differs (#19561).
 	m.srv.SetBindDevices(next.BindDevices)
 	scopeChanged := !bindDevicesEqual(nextE.bindDevices, m.cur.bindDevices)
+	staleHTTPVRF, staleHTTPSVRF := m.srv.StaleVRFLegs()
+	httpVRFStale := len(staleHTTPVRF) > 0
+	httpsVRFStale := len(staleHTTPSVRF) > 0
 	scopeReconcileFailed := false
 
 	// HTTP leg: rebind only when the address set changes (or its degraded
-	// state changes, #14582, or its bind scope changes, #16709); an empty
+	// state changes, #14582, or its bind scope changes, #16709, or a VRF
+	// device it bound to was deleted/re-created, #19561); an empty
 	// desired address disables the cleartext listener. Retry an
 	// unexpected exit only when a non-empty bind is still requested.
-	if !mgmtAddrsEqual(nextE.httpAddrs(), m.cur.httpAddrs()) || next.HTTPBindDegraded != m.cur.httpDegraded || scopeChanged || (len(nextE.httpAddrs()) > 0 && !m.srv.HTTPServing()) {
+	if !mgmtAddrsEqual(nextE.httpAddrs(), m.cur.httpAddrs()) || next.HTTPBindDegraded != m.cur.httpDegraded || scopeChanged || httpVRFStale || (len(nextE.httpAddrs()) > 0 && !m.srv.HTTPServing()) {
 		// Record the attempted bind so `show system services` reports the address
 		// a boot-failed listener is retrying, not the one it failed at boot (#6401).
 		m.lastHTTPAttempt = next.Addr
@@ -765,7 +828,7 @@ func (m *managementReconciler) reconcileTo(next api.Config) error {
 	// server what is actually serving is the same question startTo asks after the
 	// boot bind (#5561 round 14, MAJOR 5); this is that check applied to the
 	// steady state rather than only to boot.
-	if next.TLS != m.cur.tls || !mgmtAddrsEqual(nextE.httpsBindAddrs(), m.cur.httpsBindAddrs()) || next.HTTPSBindDegraded != m.cur.httpsDegraded || scopeChanged || (next.TLS && !m.srv.HTTPSServing()) {
+	if next.TLS != m.cur.tls || !mgmtAddrsEqual(nextE.httpsBindAddrs(), m.cur.httpsBindAddrs()) || next.HTTPSBindDegraded != m.cur.httpsDegraded || scopeChanged || httpsVRFStale || (next.TLS && !m.srv.HTTPSServing()) {
 		hErr := m.srv.ReconcileHTTPSAddrs(next.TLS, nextE.httpsBindAddrs())
 		m.syncCurFromLiveLocked(next)
 		if hErr != nil {

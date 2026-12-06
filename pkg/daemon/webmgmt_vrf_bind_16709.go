@@ -1,6 +1,9 @@
 package daemon
 
 import (
+	"fmt"
+	"log/slog"
+
 	"github.com/psaab/xpf/pkg/config"
 )
 
@@ -120,4 +123,102 @@ func rebuildBindDevicesAfterClamp(devices map[string]string, liveAddrs ...[]stri
 		return nil
 	}
 	return out
+}
+
+// webMgmtVRFIfIndex resolves a VRF device name for web-management
+// SO_BINDTODEVICE staleness checks (#19561). Only real *netlink.Vrf links are
+// authoritative VRF identities (matching #17686): a confirmed LinkNotFoundError
+// returns (0, false, nil), a transient netlink error or same-name non-VRF
+// foreign occupant returns a non-nil error so a healthy leg is never bounced
+// onto a foreign link.
+func (d *Daemon) webMgmtVRFIfIndex(device string) (int, bool, error) {
+	if d == nil || device == "" {
+		return 0, false, nil
+	}
+	link, err := d.fabricLinkByName(device)
+	if err != nil {
+		if isSNMPVRFLinkNotFound(err) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	idx, isVRF := snmpVRFIdentityIndex(link)
+	if !isVRF {
+		return 0, false, fmt.Errorf("web-management device %q is not a VRF link", device)
+	}
+	if idx <= 0 {
+		return 0, false, fmt.Errorf("web-management VRF device %q reported invalid ifindex %d", device, idx)
+	}
+	return idx, true, nil
+}
+
+// webMgmtNeedsVRFRebind reports whether any running web-management leg scoped
+// to device (or any VRF device when device == "") has a stale kernel ifindex
+// (#19561).
+func (d *Daemon) webMgmtNeedsVRFRebind(device string) bool {
+	if d == nil {
+		return false
+	}
+	mgmt := d.mgmt.Load()
+	if mgmt == nil {
+		return false
+	}
+	mgmt.mu.Lock()
+	srv := mgmt.srv
+	mgmt.mu.Unlock()
+	if srv == nil {
+		return false
+	}
+	return srv.HasStaleVRFBinding(device)
+}
+
+// webMgmtStaleTenantVRFDevices returns the sorted tenant VRF device names
+// (excluding vrf-mgmt, which mgmtVRFReassert owns) that currently have at
+// least one stale web-management listener leg (#19561).
+func (d *Daemon) webMgmtStaleTenantVRFDevices() []string {
+	if d == nil {
+		return nil
+	}
+	mgmt := d.mgmt.Load()
+	if mgmt == nil {
+		return nil
+	}
+	mgmt.mu.Lock()
+	srv := mgmt.srv
+	mgmt.mu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	var out []string
+	for _, dev := range srv.StaleVRFDevices() {
+		if dev != config.ManagementVRFDeviceName {
+			out = append(out, dev)
+		}
+	}
+	return out
+}
+
+// rebindWebMgmtForVRFRecreate reconciles web-management listeners when a VRF
+// device they are scoped to was re-created or its kernel ifindex no longer
+// matches the socket's bound ifindex (#19561, web-management sibling of
+// #16626). Unscoped legs and legs scoped to other devices are left untouched.
+// Uses reconcileWebManagement so a bind failure retains the previous leg and
+// keeps retry debt for the next tick or commit.
+func (d *Daemon) rebindWebMgmtForVRFRecreate(device string, cfg *config.Config) {
+	if !d.webMgmtNeedsVRFRebind(device) {
+		return
+	}
+	if cfg == nil && d.store != nil {
+		cfg = d.store.ActiveConfig()
+	}
+	if cfg == nil {
+		return
+	}
+	if err := d.reconcileWebManagement(cfg); err != nil {
+		slog.Warn("web-management listener rebind after VRF re-create failed; will retry",
+			"device", device, "err", err, "issue", "#19561")
+		return
+	}
+	slog.Info("web-management listener rebound after VRF re-create",
+		"device", device, "issue", "#19561")
 }

@@ -112,7 +112,7 @@ func (d *Daemon) mgmtBindStaleLegs() (httpStale, httpsStale, ok bool) {
 	}
 	want := endpointOf(mgmt.committedDesired(cfg))
 	mgmt.mu.Lock()
-	cur, curSet := mgmt.cur, mgmt.curSet
+	cur, curSet, srv := mgmt.cur, mgmt.curSet, mgmt.srv
 	mgmt.mu.Unlock()
 	if !curSet {
 		return false, false, false
@@ -122,6 +122,15 @@ func (d *Daemon) mgmtBindStaleLegs() (httpStale, httpsStale, ok bool) {
 	}
 	if len(cur.httpAddrs()) > 0 && len(want.httpAddrs()) > 0 {
 		httpStale = want.httpDegraded || cur.httpDegraded || !mgmtAddrsEqual(cur.httpAddrs(), want.httpAddrs())
+	}
+	if srv != nil && (!httpStale || !httpsStale) {
+		staleHTTP, staleHTTPS := srv.StaleVRFLegs()
+		if len(cur.httpAddrs()) > 0 && len(want.httpAddrs()) > 0 && len(staleHTTP) > 0 {
+			httpStale = true
+		}
+		if cur.tls && want.tls && len(staleHTTPS) > 0 {
+			httpsStale = true
+		}
 	}
 	return httpStale, httpsStale, true
 }
