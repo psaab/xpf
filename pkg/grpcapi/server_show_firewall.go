@@ -466,6 +466,9 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 			// would falsely name an unknown-zone unconditional deny.
 			fmt.Fprintf(buf, "Host-originated (from-zone junos-host -> %s): not evaluated by security policy\n", toZone)
 			fmt.Fprintf(buf, "  %s\n", policymatch.HostOriginatedShowLine)
+		case res.FunctionalZoneTransit:
+			fmt.Fprintf(buf, "Functional zone transit denied (%s -> %s): functional zone is host-only\n", fromZone, toZone)
+			fmt.Fprintf(buf, "  %s\n", policymatch.FunctionalZoneTransitShowLine)
 		case res.UnzonedIngress:
 			// #8318: the runtime denies an unzoned ingress unconditionally
 			// (#6682). Reporting it through the default: arm below would print

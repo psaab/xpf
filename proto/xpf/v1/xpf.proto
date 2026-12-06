@@ -400,6 +400,14 @@ message ZoneInfo {
   // is unwired — clients MUST render nothing rather than claiming
   // "not-established".
   HostInboundApplied host_inbound_applied = 22;
+  // functional (#16831, #19294) is true when this zone is a Junos
+  // functional zone (`security zones functional-zone management`,
+  // ZoneConfig.Functional == true). Functional zones are host-only and
+  // policy-exempt: transit is denied unconditionally before every rule
+  // tier and default-policy, and host-inbound traffic is governed solely
+  // by host-inbound-traffic without matching `to-zone junos-host` rules.
+  // An old server omits the field (false).
+  bool functional = 23;
 }
 
 // HostInboundApplied (#7181, #17323) carries the APPLIED state of the
@@ -1323,6 +1331,13 @@ message MatchPoliciesResponse {
   // V4MappedCompatIngressDropActionString and matched/default_used are
   // false — no simulated permit/deny/default verdict applies.
   bool v4_mapped_compat_ingress_drop = 36;
+  // #16831/#19294: functional_zone_transit is true when a transit query
+  // names a live Junos functional zone (`functional-zone management`) on
+  // either side. The dataplane denies functional transit unconditionally
+  // before exact, wildcard, global, default-policy, and unzoned gates;
+  // matched and default_used are false, and action carries
+  // FunctionalZoneTransitActionString.
+  bool functional_zone_transit = 37;
 }
 
 // HostInboundAdmissionStatus classifies how the ingress zone's

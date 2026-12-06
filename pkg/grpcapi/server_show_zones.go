@@ -44,6 +44,7 @@ func (s *Server) GetZones(_ context.Context, _ *pb.GetZonesRequest) (*pb.GetZone
 			Description: zone.Description,
 			Interfaces:  zone.Interfaces,
 			TcpRst:      zone.TCPRst,
+			Functional:  zone.Functional,
 		}
 		// #16556: members claimed by two zones are bound to NEITHER at
 		// runtime — name them so a structured client does not read the

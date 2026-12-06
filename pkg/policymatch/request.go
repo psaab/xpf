@@ -172,6 +172,7 @@ type Verdict struct {
 	ContentRejectionReasons    []string
 	UnzonedIngress             bool
 	HostOriginated             bool
+	FunctionalZoneTransit      bool
 	UnzonedEgress              bool
 	UnsupportedTupleFamily     bool
 	V4MappedCompatIngressDrop  bool
@@ -228,6 +229,7 @@ func VerdictFrom(res Result, queriedFrom, queriedTo string) Verdict {
 		v.FeedPublicationDebtNote = res.FeedPublicationDebtNote()
 		v.UnzonedIngress = res.UnzonedIngress
 		v.HostOriginated = res.HostOriginated
+		v.FunctionalZoneTransit = res.FunctionalZoneTransit
 		v.UnzonedEgress = res.UnzonedEgress
 		v.UnsupportedTupleFamily = res.UnsupportedTupleFamily
 		v.RouteDropBeforePolicy = res.RouteDropBeforePolicy

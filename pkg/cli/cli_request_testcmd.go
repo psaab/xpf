@@ -138,6 +138,11 @@ func (c *CLI) testPolicy(args []string) error {
 		fmt.Printf("  %s\n", policymatch.HostOriginatedShowLine)
 		return nil
 	}
+	if res.FunctionalZoneTransit {
+		fmt.Printf("Functional zone transit denied (%s -> %s): functional zone is host-only\n", fromZone, toZone)
+		fmt.Printf("  %s\n", policymatch.FunctionalZoneTransitShowLine)
+		return nil
+	}
 	if res.UnzonedIngress {
 		fmt.Printf("Ingress zone unknown (%s -> %s): transit denied\n", fromZone, toZone)
 		fmt.Printf("  %s\n", policymatch.UnzonedIngressShowLine)

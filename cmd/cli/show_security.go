@@ -277,6 +277,40 @@ func (c *ctl) showZones(filter string) error {
 	// is visible rather than reported as success.
 	polResp, polErr := c.client.GetPolicies(c.ctx(), &pb.GetPoliciesRequest{})
 
+	// #19294: index live (non-quarantined) functional zones across the full
+	// GetZones inventory so regular-zone summaries drop dead functional
+	// stanzas/globals in parity with policymatch.ZoneDetailPolicySummary.
+	functionalZones := make(map[string]struct{})
+	knownZones := make(map[string]struct{}, len(resp.Zones))
+	for _, zi := range resp.Zones {
+		q := zi.GetQuarantineState() == pb.ZoneQuarantineState_ZONE_QUARANTINE_STATE_QUARANTINED
+		if !q {
+			knownZones[zi.GetName()] = struct{}{}
+			if zi.GetFunctional() {
+				functionalZones[zi.GetName()] = struct{}{}
+			}
+		}
+	}
+	scopeOnlyFunctional := func(scope []string) bool {
+		if len(scope) == 0 || config.IsWildcardZoneSet(scope) {
+			return false
+		}
+		hasFunctional := false
+		for _, name := range scope {
+			if _, ok := functionalZones[name]; ok {
+				hasFunctional = true
+				continue
+			}
+			if name == policymatch.JunosHostZone {
+				return false
+			}
+			if _, ok := knownZones[name]; ok {
+				return false
+			}
+		}
+		return hasFunctional
+	}
+
 	matched := false
 	for _, z := range resp.Zones {
 		if filter != "" && z.Name != filter {
@@ -399,6 +433,15 @@ func (c *ctl) showZones(filter string) error {
 		//     rendered, so a scrubbed rule can no longer read as a live
 		//     participant.
 		if polResp != nil {
+			// #16831/#19294: a live (non-quarantined) functional zone is
+			// host-only and policy-exempt — mirror ZoneDetailPolicySummary.
+			if z.GetFunctional() && !quarantined {
+				for _, line := range policymatch.FunctionalZonePolicySummaryLines() {
+					fmt.Println(line)
+				}
+				fmt.Println()
+				continue
+			}
 			// #10530/#12899 block-level qualifier when the VIEWED zone is
 			// quarantined: it speaks about the zone, while the per-row scrub
 			// marks below speak about individual rules — the same split the
@@ -439,15 +482,20 @@ func (c *ctl) showZones(filter string) error {
 					// builder omits; only a scope that literally names it stays,
 					// matching the detail summary row for row.
 					for _, rule := range pi.Rules {
+						mFrom := effectiveMatchFromZones(rule)
+						mTo := effectiveMatchToZones(rule)
 						if !policymatch.GlobalPolicyAppliesToZoneAfterQuarantine(config.PolicyMatch{
-							FromZones: effectiveMatchFromZones(rule),
-							ToZones:   effectiveMatchToZones(rule),
+							FromZones: mFrom,
+							ToZones:   mTo,
 						}, z.Name, quarantined) {
 							continue
 						}
+						if !quarantined && (scopeOnlyFunctional(mFrom) || scopeOnlyFunctional(mTo)) {
+							continue
+						}
 						line := fmt.Sprintf("    [global] %s -> %s: %s (%s)",
-							config.ZoneScopeSetLabel(effectiveMatchFromZones(rule)),
-							config.ZoneScopeSetLabel(effectiveMatchToZones(rule)),
+							config.ZoneScopeSetLabel(mFrom),
+							config.ZoneScopeSetLabel(mTo),
 							rule.Name, rule.Action)
 						if rule.GetQuarantined() {
 							line += " " + config.ZoneQuarantinePoliciesQualifier
@@ -473,6 +521,14 @@ func (c *ctl) showZones(filter string) error {
 				}
 			}
 			for ref := range policymatch.ZonePairZoneSummaryStream(policymatch.InventoryStanzas(zpStanzas), z.Name, quarantined) {
+				if !quarantined {
+					if _, dead := functionalZones[ref.From]; dead {
+						continue
+					}
+					if _, dead := functionalZones[ref.To]; dead {
+						continue
+					}
+				}
 				rule := ref.Rule.Rule.(*pb.PolicyRule)
 				line := fmt.Sprintf("    [zone-pair] %s -> %s: %s (%s)",
 					ref.From, ref.To, rule.Name, rule.Action)
@@ -548,7 +604,7 @@ func (c *ctl) showPoliciesFiltered(fromZone, toZone string, globalOnly bool) err
 			// Include quarantined names too: the shared filter constructor
 			// derives the same quarantine projection from the complete inventory,
 			// preserving exact authored rows without expanding wildcard tiers.
-			zones[zone.GetName()] = &config.ZoneConfig{Name: zone.GetName()}
+			zones[zone.GetName()] = &config.ZoneConfig{Name: zone.GetName(), Functional: zone.GetFunctional()}
 		}
 		zoneFilterConfig = &config.Config{Security: config.SecurityConfig{Zones: zones}}
 	}
@@ -654,7 +710,7 @@ func (c *ctl) showPoliciesFiltered(fromZone, toZone string, globalOnly bool) err
 	}
 	renderGlobalGroup := func(pi *pb.PolicyInfo) {
 		for _, rule := range pi.Rules {
-			if !policymatch.GlobalPolicyAppliesToZonePairInZones(effectiveMatchFromZones(rule), effectiveMatchToZones(rule), fromZone, toZone, policymatch.DefinedZoneNames(zoneFilterConfig)) {
+			if !policymatch.GlobalPolicyAppliesToZonePairForConfig(zoneFilterConfig, effectiveMatchFromZones(rule), effectiveMatchToZones(rule), fromZone, toZone) {
 				continue
 			}
 			// #3683 (M02) / #4626: render the effective zone SET through
@@ -818,6 +874,14 @@ func (c *ctl) showMatchPolicies(args []string) error {
 		// consulted; it must not read as an unknown-ingress-zone deny.
 		fmt.Printf("Host-originated (from-zone junos-host -> %s): not evaluated by security policy\n", req.ToZone)
 		fmt.Printf("  %s\n", policymatch.HostOriginatedShowLine)
+		return nil
+	}
+	if resp.GetFunctionalZoneTransit() || (!resp.Matched && !resp.DefaultUsed && resp.Action == policymatch.FunctionalZoneTransitActionString) {
+		fmt.Printf("Functional zone transit denied (%s -> %s): functional zone is host-only\n", req.FromZone, req.ToZone)
+		fmt.Printf("  %s\n", policymatch.FunctionalZoneTransitShowLine)
+		if note := resp.GetRouteDropNote(); note != "" {
+			fmt.Printf("  %s\n", note)
+		}
 		return nil
 	}
 	if resp.GetUnzonedIngress() {
@@ -1105,7 +1169,7 @@ func (c *ctl) showPoliciesBriefFiltered(fromZone, toZone string) error {
 		}
 		zones := make(map[string]*config.ZoneConfig, len(zonesResp.GetZones()))
 		for _, zone := range zonesResp.GetZones() {
-			zones[zone.GetName()] = &config.ZoneConfig{Name: zone.GetName()}
+			zones[zone.GetName()] = &config.ZoneConfig{Name: zone.GetName(), Functional: zone.GetFunctional()}
 		}
 		zoneFilterConfig = &config.Config{Security: config.SecurityConfig{Zones: zones}}
 		pairFilter = policymatch.NewZonePairPolicyFilter(zoneFilterConfig, fromZone, toZone)
@@ -1157,8 +1221,8 @@ func (c *ctl) showPoliciesBriefFiltered(fromZone, toZone string) error {
 	}
 	renderGlobals := func(pi *pb.PolicyInfo) {
 		for _, rule := range pi.Rules {
-			if filtered && !policymatch.GlobalPolicyAppliesToZonePairInZones(
-				effectiveMatchFromZones(rule), effectiveMatchToZones(rule), fromZone, toZone, policymatch.DefinedZoneNames(zoneFilterConfig)) {
+			if filtered && !policymatch.GlobalPolicyAppliesToZonePairForConfig(
+				zoneFilterConfig, effectiveMatchFromZones(rule), effectiveMatchToZones(rule), fromZone, toZone) {
 				continue
 			}
 			renderRule(pi, rule)

@@ -225,6 +225,7 @@ func verdictToProto(v policymatch.Verdict, res policymatch.Result) *pb.MatchPoli
 		out.DefaultUsed = v.DefaultUsed
 		out.UnzonedIngress = v.UnzonedIngress
 		out.HostOriginated = v.HostOriginated
+		out.FunctionalZoneTransit = v.FunctionalZoneTransit
 		out.UnzonedEgress = v.UnzonedEgress
 		out.UnsupportedTupleFamily = v.UnsupportedTupleFamily
 		out.FeedPublicationDebt = v.FeedPublicationDebt

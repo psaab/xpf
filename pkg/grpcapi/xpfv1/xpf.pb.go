@@ -2959,8 +2959,16 @@ type ZoneInfo struct {
 	// is unwired — clients MUST render nothing rather than claiming
 	// "not-established".
 	HostInboundApplied *HostInboundApplied `protobuf:"bytes,22,opt,name=host_inbound_applied,json=hostInboundApplied,proto3" json:"host_inbound_applied,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// functional (#16831, #19294) is true when this zone is a Junos
+	// functional zone (`security zones functional-zone management`,
+	// ZoneConfig.Functional == true). Functional zones are host-only and
+	// policy-exempt: transit is denied unconditionally before every rule
+	// tier and default-policy, and host-inbound traffic is governed solely
+	// by host-inbound-traffic without matching `to-zone junos-host` rules.
+	// An old server omits the field (false).
+	Functional    bool `protobuf:"varint,23,opt,name=functional,proto3" json:"functional,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ZoneInfo) Reset() {
@@ -3145,6 +3153,13 @@ func (x *ZoneInfo) GetHostInboundApplied() *HostInboundApplied {
 		return x.HostInboundApplied
 	}
 	return nil
+}
+
+func (x *ZoneInfo) GetFunctional() bool {
+	if x != nil {
+		return x.Functional
+	}
+	return false
 }
 
 // HostInboundApplied (#7181, #17323) carries the APPLIED state of the
@@ -8440,8 +8455,15 @@ type MatchPoliciesResponse struct {
 	// V4MappedCompatIngressDropActionString and matched/default_used are
 	// false — no simulated permit/deny/default verdict applies.
 	V4MappedCompatIngressDrop bool `protobuf:"varint,36,opt,name=v4_mapped_compat_ingress_drop,json=v4MappedCompatIngressDrop,proto3" json:"v4_mapped_compat_ingress_drop,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// #16831/#19294: functional_zone_transit is true when a transit query
+	// names a live Junos functional zone (`functional-zone management`) on
+	// either side. The dataplane denies functional transit unconditionally
+	// before exact, wildcard, global, default-policy, and unzoned gates;
+	// matched and default_used are false, and action carries
+	// FunctionalZoneTransitActionString.
+	FunctionalZoneTransit bool `protobuf:"varint,37,opt,name=functional_zone_transit,json=functionalZoneTransit,proto3" json:"functional_zone_transit,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *MatchPoliciesResponse) Reset() {
@@ -8722,6 +8744,13 @@ func (x *MatchPoliciesResponse) GetHostOriginated() bool {
 func (x *MatchPoliciesResponse) GetV4MappedCompatIngressDrop() bool {
 	if x != nil {
 		return x.V4MappedCompatIngressDrop
+	}
+	return false
+}
+
+func (x *MatchPoliciesResponse) GetFunctionalZoneTransit() bool {
+	if x != nil {
+		return x.FunctionalZoneTransit
 	}
 	return false
 }
@@ -10790,7 +10819,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x11\n" +
 	"\x0fGetZonesRequest\":\n" +
 	"\x10GetZonesResponse\x12&\n" +
-	"\x05zones\x18\x01 \x03(\v2\x10.xpf.v1.ZoneInfoR\x05zones\"\xe1\b\n" +
+	"\x05zones\x18\x01 \x03(\v2\x10.xpf.v1.ZoneInfoR\x05zones\"\x81\t\n" +
 	"\bZoneInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\rR\x02id\x12%\n" +
@@ -10816,7 +10845,10 @@ const file_xpf_proto_rawDesc = "" +
 	"\x18quarantine_survivor_zone\x18\x13 \x01(\tR\x16quarantineSurvivorZone\x12-\n" +
 	"\x12unbound_interfaces\x18\x14 \x03(\tR\x11unboundInterfaces\x12L\n" +
 	"\x12screen_disposition\x18\x15 \x01(\x0e2\x1d.xpf.v1.ZoneScreenDispositionR\x11screenDisposition\x12L\n" +
-	"\x14host_inbound_applied\x18\x16 \x01(\v2\x1a.xpf.v1.HostInboundAppliedR\x12hostInboundApplied\"\x88\x02\n" +
+	"\x14host_inbound_applied\x18\x16 \x01(\v2\x1a.xpf.v1.HostInboundAppliedR\x12hostInboundApplied\x12\x1e\n" +
+	"\n" +
+	"functional\x18\x17 \x01(\bR\n" +
+	"functional\"\x88\x02\n" +
 	"\x12HostInboundApplied\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x12\x1e\n" +
 	"\n" +
@@ -11247,7 +11279,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\n" +
 	"_icmp_typeB\f\n" +
 	"\n" +
-	"_icmp_code\"\xbd\f\n" +
+	"_icmp_code\"\xf5\f\n" +
 	"\x15MatchPoliciesResponse\x12\x1f\n" +
 	"\vpolicy_name\x18\x01 \x01(\tR\n" +
 	"policyName\x12\x16\n" +
@@ -11286,7 +11318,8 @@ const file_xpf_proto_rawDesc = "" +
 	"\x10content_rejected\x18! \x01(\bR\x0fcontentRejected\x128\n" +
 	"\x18unsupported_tuple_family\x18\" \x01(\bR\x16unsupportedTupleFamily\x12'\n" +
 	"\x0fhost_originated\x18# \x01(\bR\x0ehostOriginated\x12@\n" +
-	"\x1dv4_mapped_compat_ingress_drop\x18$ \x01(\bR\x19v4MappedCompatIngressDropB\f\n" +
+	"\x1dv4_mapped_compat_ingress_drop\x18$ \x01(\bR\x19v4MappedCompatIngressDrop\x126\n" +
+	"\x17functional_zone_transit\x18% \x01(\bR\x15functionalZoneTransitB\f\n" +
 	"\n" +
 	"_policy_id\"\x9e\x01\n" +
 	"\x14HostInboundAdmission\x12:\n" +

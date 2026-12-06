@@ -901,6 +901,33 @@ per-rule `PolicyDNSQuarantine` flags. Neutralized side(s) evaluate as match-any
 with exclusion cleared and force the matched (or skipped-fragment-deny) action
 to `PolicyDeny`, mirroring `userspace-dp/src/policy.rs`.
 
+## Functional-zone transit gate & host-inbound exemption (#16831, #19240, #19294)
+
+A Junos functional zone (`security zones functional-zone management`,
+`ZoneConfig.Functional == true`) is host-only and policy-exempt:
+
+- **Transit (`Match`)**: any transit query naming a live (non-quarantined)
+  functional zone on either side returns
+  `Result{FunctionalZoneTransit: true, Action: config.PolicyDeny}` (`Matched`
+  and `DefaultUsed` false, `DisplayAction()` =
+  `FunctionalZoneTransitActionString`) **before** exact zone-pair, wildcard,
+  global, default-policy (`permit-all`), and unzoned gates — mirroring Rust
+  `evaluate_policy_result_counted` and `count_policy_evaluation_result`
+  (`userspace-dp/src/policy.rs`). `from-zone junos-host` still takes
+  precedence as `HostOriginated`.
+- **Host-inbound (`matchJunosHostWithMemo`)**: `from-zone <functional> to-zone
+  junos-host` short-circuits to `HostInboundUnmatched` (with `HostInbound`
+  coarse admission still populated) before exact, `from-zone any`, host-global,
+  and fragment-association tiers — mirroring Rust
+  `evaluate_junos_host_policy_l3_aware_at_with_hit_count` returning `None`
+  (`#19240`).
+- **Sibling consumers**: `ZoneDetailPolicySummary`, `AnalyzePolicyShadowing`
+  (`analyzeCrossTierGlobalShadowing`), `NewZonePairPolicyFilter` /
+  `ZonePairPolicyAppliesToFilterPair`, `DefinedZoneNames`,
+  `GlobalPolicyAppliesToZonePairForConfig`, and `globalScopeSetMatches` exclude
+  live functional zones from transit/wildcard/global/shadowing expansion,
+  mirroring Rust's `concrete_zone_ids`.
+
 ## Independent oracle: the shared policy-verdict corpus (#9167)
 
 `show security match-policies` had no independent oracle, and the demonstrated
@@ -930,8 +957,10 @@ is the measurement.
 
 - **The oracle is the expectation column.** It is authored from the Junos
   semantics and produced by neither implementation. Go compiles the config with
-  strict `config.CompileConfig` and runs `Match`; Rust parses the snapshot with
-  the enforcer's own `parse_policy_state_with_counters` and evaluates with the
+  strict `config.CompileConfig` (or `CompileConfigLenient` for `lenient` cases)
+  and runs `Match`; Rust parses the snapshot with the enforcer's own
+  `parse_policy_state_with_counters_and_functional` (threading
+  `functional_zone_ids_from_snapshot(&snap.zones)`) and evaluates with the
   enforcer's own entry points — `evaluate_policy_result_l3_aware` for a transit
   pair, `evaluate_junos_host_policy_l3_aware` for `to-zone junos-host`. Each
   compares to the column; neither calls the other.
@@ -1014,7 +1043,10 @@ Rust snapshot refusal). Cases: `transit-fragment-reject-13705`,
 `unknown-zone-junos-host-global-11369` (from-any precedence),
 `unknown-zone-junos-host-global-only-11369` (global tier alone),
 `icmp-type-code`, `omitted-selectors`, `feed-overlay-12965`,
-`lenient-quarantine-5649`, `content-rejected-3727`; both halves pin them by
+`lenient-quarantine-5649`, `content-rejected-3727`, plus `#19294` functional-zone
+cases `functional-zone-transit-and-host-19294`,
+`functional-zone-global-and-default-permit-19294`, and
+`functional-zone-lenient-explicit-19294`; both halves pin them by
 name (`TestPolicyVerdictCorpusPins17077Cases` /
 `policy_verdict_corpus_pins_17077_cases`), so deleting one reds both sides.
 Measured: reverting the Rust `egress_resolved && to_id == 0` deny arm reds the

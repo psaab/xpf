@@ -754,6 +754,256 @@
         }
       ]
     },
+    "functional-zone-global-and-default-permit-19294": {
+      "default_policy": "permit",
+      "rules": [
+        {
+          "rule_id": "junos-global-\u003ejunos-global/g-permit-http",
+          "name": "g-permit-http",
+          "from_zone": "junos-global",
+          "to_zone": "junos-global",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "junos-http"
+          ],
+          "application_terms": [
+            {
+              "name": "junos-http",
+              "protocol": "tcp",
+              "destination_port": "80"
+            }
+          ],
+          "action": "permit"
+        }
+      ],
+      "zones": [
+        {
+          "name": "management",
+          "id": 753188873,
+          "host_inbound_configured": true,
+          "functional": true
+        },
+        {
+          "name": "trust",
+          "id": 2868932339,
+          "host_inbound_configured": true
+        },
+        {
+          "name": "untrust",
+          "id": 1929257543,
+          "host_inbound_configured": true
+        }
+      ]
+    },
+    "functional-zone-lenient-explicit-19294": {
+      "default_policy": "permit",
+      "rules": [
+        {
+          "rule_id": "management-\u003etrust/mgmt-to-trust-permit",
+          "name": "mgmt-to-trust-permit",
+          "from_zone": "management",
+          "to_zone": "trust",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        },
+        {
+          "rule_id": "trust-\u003emanagement/trust-to-mgmt-permit",
+          "policy_id": 1,
+          "name": "trust-to-mgmt-permit",
+          "from_zone": "trust",
+          "to_zone": "management",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        },
+        {
+          "rule_id": "management-\u003ejunos-host/mgmt-host-deny",
+          "policy_id": 2,
+          "name": "mgmt-host-deny",
+          "from_zone": "management",
+          "to_zone": "junos-host",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "deny"
+        },
+        {
+          "rule_id": "junos-global-\u003ejunos-global/g-mgmt-permit",
+          "policy_id": 3,
+          "name": "g-mgmt-permit",
+          "from_zone": "junos-global",
+          "to_zone": "junos-global",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit",
+          "match_from_zone": "management",
+          "match_from_zones": [
+            "management"
+          ]
+        }
+      ],
+      "zones": [
+        {
+          "name": "management",
+          "id": 753188873,
+          "host_inbound_configured": true,
+          "functional": true
+        },
+        {
+          "name": "trust",
+          "id": 2868932339,
+          "host_inbound_configured": true
+        },
+        {
+          "name": "untrust",
+          "id": 1929257543,
+          "host_inbound_configured": true
+        }
+      ]
+    },
+    "functional-zone-transit-and-host-19294": {
+      "default_policy": "deny",
+      "rules": [
+        {
+          "rule_id": "any-\u003euntrust/wild-from-any",
+          "name": "wild-from-any",
+          "from_zone": "any",
+          "to_zone": "untrust",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        },
+        {
+          "rule_id": "trust-\u003eany/wild-to-any",
+          "policy_id": 1,
+          "name": "wild-to-any",
+          "from_zone": "trust",
+          "to_zone": "any",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        },
+        {
+          "rule_id": "any-\u003eany/wild-both-any",
+          "policy_id": 2,
+          "name": "wild-both-any",
+          "from_zone": "any",
+          "to_zone": "any",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        },
+        {
+          "rule_id": "any-\u003ejunos-host/host-any-deny",
+          "policy_id": 3,
+          "name": "host-any-deny",
+          "from_zone": "any",
+          "to_zone": "junos-host",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "deny"
+        },
+        {
+          "rule_id": "junos-global-\u003ejunos-global/g-permit-all",
+          "policy_id": 4,
+          "name": "g-permit-all",
+          "from_zone": "junos-global",
+          "to_zone": "junos-global",
+          "source_literals": [
+            "any"
+          ],
+          "destination_literals": [
+            "any"
+          ],
+          "applications": [
+            "any"
+          ],
+          "action": "permit"
+        }
+      ],
+      "zones": [
+        {
+          "name": "management",
+          "id": 753188873,
+          "host_inbound_configured": true,
+          "host_inbound_system_services": [
+            "ssh"
+          ],
+          "functional": true
+        },
+        {
+          "name": "trust",
+          "id": 2868932339,
+          "host_inbound_configured": true
+        },
+        {
+          "name": "untrust",
+          "id": 1929257543,
+          "host_inbound_configured": true
+        }
+      ]
+    },
     "icmp-type-code": {
       "default_policy": "deny",
       "rules": [

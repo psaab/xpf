@@ -800,6 +800,15 @@ type Result struct {
 	// dataplane simulation.
 	PostNATInputNote string
 
+	// FunctionalZoneTransit is true when a transit query names a Junos
+	// functional zone (`security zones functional-zone management`,
+	// ZoneConfig.Functional == true) on either side (#16831/#19294). The
+	// dataplane denies functional transit unconditionally BEFORE exact,
+	// wildcard, global, default-policy, and unzoned gates; Matched and
+	// DefaultUsed are false, Action is PolicyDeny, and DisplayAction renders
+	// FunctionalZoneTransitActionString.
+	FunctionalZoneTransit bool
+
 	// UnzonedIngress is true when the query's FROM zone is not a known zone, so
 	// the runtime denies it unconditionally (#6682) rather than falling through
 	// to default-policy (#8318).
@@ -1352,6 +1361,7 @@ const ContentRejectedShowLine = "policy content rejected: the dataplane fails th
 //   - UnsupportedTupleFamily -> UnsupportedTupleFamilyActionString
 //   - HostInboundUnmatched -> HostInboundActionString
 //   - HostOriginated -> HostOriginatedActionString (#16805)
+//   - FunctionalZoneTransit -> FunctionalZoneTransitActionString (#19294)
 //   - UnzonedIngress / UnzonedEgress -> their direction-specific deny strings
 //   - no match (default-policy verdict) -> "<action> (default)"
 //   - concrete policy match -> "<action>"
@@ -1369,6 +1379,8 @@ func (r Result) DisplayAction() string {
 		return HostInboundActionString
 	case r.HostOriginated:
 		return HostOriginatedActionString
+	case r.FunctionalZoneTransit:
+		return FunctionalZoneTransitActionString
 	case r.UnzonedIngress:
 		return UnzonedIngressActionString
 	case r.UnzonedEgress:
@@ -1700,6 +1712,15 @@ func Match(cfg *config.Config, q Query) (res Result) {
 		return matchJunosHostWithMemo(cfg, q, snapshot, addressMemoPtr)
 	}
 
+	// #16831/#19294: a functional zone (`security zones functional-zone
+	// management`) is host-only — traffic entering or leaving it does not match
+	// policies and cannot transit. Mirrors evaluate_policy_result_counted and
+	// count_policy_evaluation_result (policy.rs): deny BEFORE exact zone-pair,
+	// wildcard, global, default-policy, and unzoned gates.
+	if isFunctionalZone(cfg, q.FromZone) || isFunctionalZone(cfg, q.ToZone) {
+		return Result{FunctionalZoneTransit: true, Action: config.PolicyDeny}
+	}
+
 	// #3355: zone id 0 makes a query ineligible for every transit tier, on
 	// either side. An undefined query zone is the simulator analogue of id 0.
 	// #8318/#11067: after that shared eligibility gate, BOTH unzoned directions
@@ -1818,6 +1839,16 @@ func matchJunosHostWithMemo(
 	withHI := func(r Result) Result {
 		r.HostInbound = hi
 		return r
+	}
+
+	// #16831/#19240/#19294: a Junos functional zone is host-only and
+	// policy-exempt on the host-bound path too, mirroring
+	// evaluate_junos_host_policy_l3_aware_at_with_hit_count (policy.rs).
+	// Short-circuit before exact, from-any, host-global, and fragment tiers so
+	// host-bound management traffic is governed solely by host-inbound-traffic
+	// + lo0 filter and cannot match a device-wide `to-zone junos-host` DENY.
+	if isFunctionalZone(cfg, q.FromZone) {
+		return withHI(Result{HostInboundUnmatched: true})
 	}
 
 	// An unknown/undefined ingress resolves to runtime zone id 0. It cannot
@@ -1955,6 +1986,8 @@ type ZonePairPolicyFilter struct {
 	filterFrom, filterTo           string
 	unknownFrom, unknownTo         bool
 	quarantinedFrom, quarantinedTo bool
+	functionalFrom, functionalTo   bool
+	functionalZones                map[string]struct{}
 	literalAny                     bool
 }
 
@@ -1972,6 +2005,18 @@ func NewZonePairPolicyFilter(cfg *config.Config, filterFrom, filterTo string) Zo
 	var quarantined map[string]struct{}
 	if cfg != nil {
 		quarantined = quarantinedZoneNames(cfg)
+		for name, z := range cfg.Security.Zones {
+			if z == nil || !z.Functional {
+				continue
+			}
+			if _, isQuarantined := quarantined[name]; isQuarantined {
+				continue
+			}
+			if f.functionalZones == nil {
+				f.functionalZones = make(map[string]struct{})
+			}
+			f.functionalZones[name] = struct{}{}
+		}
 	}
 	filterZoneState := func(zone string) (known, defined bool) {
 		if cfg == nil {
@@ -1988,11 +2033,13 @@ func NewZonePairPolicyFilter(cfg *config.Config, filterFrom, filterTo string) Zo
 		known, defined := filterZoneState(filterFrom)
 		f.unknownFrom = !known
 		f.quarantinedFrom = f.unknownFrom && defined
+		_, f.functionalFrom = f.functionalZones[filterFrom]
 	}
 	if filterTo != "" && filterTo != "any" && filterTo != JunosHostZone {
 		known, defined := filterZoneState(filterTo)
 		f.unknownTo = !known
 		f.quarantinedTo = f.unknownTo && defined
+		_, f.functionalTo = f.functionalZones[filterTo]
 	}
 	return f
 }
@@ -2016,6 +2063,17 @@ func NewZonePairPolicyFilter(cfg *config.Config, filterFrom, filterTo string) Zo
 // apply `from-zone any to-zone junos-host` to unknown ingress, but never pulls
 // in a transit `to-zone any` stanza.
 func ZonePairPolicyAppliesToFilterPair(filter ZonePairPolicyFilter, fromZone, toZone string) bool {
+	if filter.functionalFrom || filter.functionalTo {
+		return false
+	}
+	if (filter.filterFrom != "" || filter.filterTo != "") && !filter.quarantinedFrom && !filter.quarantinedTo {
+		if _, dead := filter.functionalZones[fromZone]; dead {
+			return false
+		}
+		if _, dead := filter.functionalZones[toZone]; dead {
+			return false
+		}
+	}
 	if filter.filterTo == JunosHostZone && toZone == "any" {
 		return false
 	}
@@ -2124,13 +2182,17 @@ func GlobalPolicyAppliesToZonePairInZones(matchFrom, matchTo []string, filterFro
 }
 
 // DefinedZoneNames returns the config's defined transit zone names for
-// GlobalPolicyAppliesToZonePairInZones.
+// GlobalPolicyAppliesToZonePairInZones. Functional zones (#16831/#19294) are
+// host-only and excluded from transit scope.
 func DefinedZoneNames(cfg *config.Config) map[string]bool {
 	if cfg == nil {
 		return nil
 	}
 	out := make(map[string]bool, len(cfg.Security.Zones))
-	for name := range cfg.Security.Zones {
+	for name, z := range cfg.Security.Zones {
+		if z != nil && z.Functional {
+			continue
+		}
 		out[name] = true
 	}
 	return out
@@ -2158,8 +2220,12 @@ func globalScopeSetMatches(cfg *config.Config, scope []string, flowZone string) 
 	}
 	quarantined := quarantinedZoneNames(cfg)
 	for _, z := range scope {
-		if _, ok := cfg.Security.Zones[z]; !ok {
+		zc, ok := cfg.Security.Zones[z]
+		if !ok {
 			continue // Unresolved element → contributes nothing
+		}
+		if zc != nil && zc.Functional {
+			continue // #16831/#19294: functional zone never matches policies
 		}
 		if _, drop := quarantined[z]; drop {
 			continue // Quarantined element → rule dropped by the builder

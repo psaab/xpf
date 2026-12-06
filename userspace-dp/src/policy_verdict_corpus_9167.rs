@@ -256,6 +256,7 @@ fn policy_verdict_corpus_differential_9167() {
         });
 
         let zone_map = zone_name_to_id_from_snapshot(&snap.zones);
+        let functional = functional_zone_ids_from_snapshot(&snap.zones);
         let store = PolicyCounterStore::default();
         // #17077: a `content-rejected` case asserts the helper REFUSES the
         // snapshot (the Go half asserts Result.ContentRejected). Every query
@@ -264,12 +265,13 @@ fn policy_verdict_corpus_differential_9167() {
             .queries
             .iter()
             .any(|q| q.want_action == "content-rejected");
-        let parsed = parse_policy_state_with_counters(
+        let parsed = parse_policy_state_with_counters_and_functional(
             &snap.default_policy,
             &snap.rules,
             &zone_map,
             &snap.address_books,
             &store,
+            &functional,
         );
         if wants_rejected {
             assert!(
@@ -414,19 +416,34 @@ fn policy_verdict_corpus_differential_9167() {
             if q.want_policy == "-" {
                 // #17077: an unknown-zone row (zone absent from the snapshot,
                 // id 0) expects the enforcer's UNATTRIBUTED deny — neither a
-                // named rule nor the default counter. That shape is decided
+                // named rule nor the default counter. #19294: functional-zone
+                // transit denies (#16831) are also unattributed (policy_id ==
+                // UNATTRIBUTED_POLICY_ID, no counter). That shape is decided
                 // by the action check above; the matched-vs-default identity
-                // check below cannot express it, so it is scoped out for
-                // exactly those rows (a configured-zone default row keeps it).
+                // check below scopes it out while pinning UNATTRIBUTED_POLICY_ID.
                 let unknown_zone = !zone_map.contains_key(&q.from)
                     || (q.to != JUNOS_HOST_ZONE_NAME && !zone_map.contains_key(&q.to));
-                assert!(
-                    is_default || unknown_zone,
-                    "corpus line {}: case {:?} expected the default / local-delivery verdict, but \
-                     the enforcer matched a rule (policy_id {got_policy_id})",
-                    q.line,
-                    case.name
-                );
+                let functional_transit = q.to != JUNOS_HOST_ZONE_NAME
+                    && (functional.contains(&from_id)
+                        || functional.contains(&zone_map.get(&q.to).copied().unwrap_or(0)));
+                if functional_transit {
+                    assert!(
+                        !is_default && got_policy_id == UNATTRIBUTED_POLICY_ID,
+                        "corpus line {}: case {:?} functional-zone transit must be an unattributed deny \
+                         (not default-policy and not a matched rule), got is_default={is_default} \
+                         policy_id={got_policy_id}",
+                        q.line,
+                        case.name
+                    );
+                } else {
+                    assert!(
+                        is_default || unknown_zone,
+                        "corpus line {}: case {:?} expected the default / local-delivery verdict, but \
+                         the enforcer matched a rule (policy_id {got_policy_id})",
+                        q.line,
+                        case.name
+                    );
+                }
             } else {
                 assert!(
                     !is_default,
@@ -514,6 +531,9 @@ fn policy_verdict_corpus_pins_17077_cases() {
         ("feed-overlay-12965", 2),
         ("lenient-quarantine-5649", 2),
         ("content-rejected-3727", 1),
+        ("functional-zone-transit-and-host-19294", 6),
+        ("functional-zone-global-and-default-permit-19294", 6),
+        ("functional-zone-lenient-explicit-19294", 4),
     ] {
         let case = cases.iter().find(|c| c.name == name).unwrap_or_else(|| {
             panic!(

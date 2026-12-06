@@ -765,3 +765,103 @@ set security policies from-zone trust to-zone untrust policy deny-cold-default t
 q trust untrust 10.0.1.5 10.0.2.20 tcp 1234 443 deny deny-cold-default
 q trust untrust 10.0.1.5 10.0.2.99 tcp 1234 443 permit -
 end
+
+# #19294: Junos functional zone (`security zones functional-zone management`)
+# is host-only (#16831/#19240). Any transit pair naming it on either side is
+# denied BEFORE wildcard, global, and default tiers; host-bound (`to-zone
+# junos-host`) traffic is policy-exempt (local delivery via
+# host-inbound-traffic) even under `from-zone any to-zone junos-host deny`.
+case functional-zone-transit-and-host-19294
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24
+set interfaces ge-0/0/2 unit 0 family inet address 192.168.100.1/24
+set security zones security-zone trust interfaces ge-0/0/0.0
+set security zones security-zone untrust interfaces ge-0/0/1.0
+set security zones functional-zone management interfaces ge-0/0/2.0
+set security zones functional-zone management host-inbound-traffic system-services ssh
+set security policies default-policy deny-all
+set security policies from-zone any to-zone untrust policy wild-from-any match source-address any
+set security policies from-zone any to-zone untrust policy wild-from-any match destination-address any
+set security policies from-zone any to-zone untrust policy wild-from-any match application any
+set security policies from-zone any to-zone untrust policy wild-from-any then permit
+set security policies from-zone trust to-zone any policy wild-to-any match source-address any
+set security policies from-zone trust to-zone any policy wild-to-any match destination-address any
+set security policies from-zone trust to-zone any policy wild-to-any match application any
+set security policies from-zone trust to-zone any policy wild-to-any then permit
+set security policies from-zone any to-zone any policy wild-both-any match source-address any
+set security policies from-zone any to-zone any policy wild-both-any match destination-address any
+set security policies from-zone any to-zone any policy wild-both-any match application any
+set security policies from-zone any to-zone any policy wild-both-any then permit
+set security policies global policy g-permit-all match source-address any
+set security policies global policy g-permit-all match destination-address any
+set security policies global policy g-permit-all match application any
+set security policies global policy g-permit-all then permit
+set security policies from-zone any to-zone junos-host policy host-any-deny match source-address any
+set security policies from-zone any to-zone junos-host policy host-any-deny match destination-address any
+set security policies from-zone any to-zone junos-host policy host-any-deny match application any
+set security policies from-zone any to-zone junos-host policy host-any-deny then deny
+q management untrust 192.168.100.10 10.0.2.5 tcp 1234 80 deny -
+q trust management 10.0.1.5 192.168.100.10 tcp 1234 80 deny -
+q management management 192.168.100.10 192.168.100.20 tcp 1234 80 deny -
+q trust untrust 10.0.1.5 10.0.2.5 tcp 1234 80 permit wild-from-any
+q management junos-host 192.168.100.10 192.168.100.1 tcp 1234 22 permit -
+q trust junos-host 10.0.1.5 10.0.1.1 tcp 1234 22 deny host-any-deny
+end
+
+# #19294: functional-zone transit is denied even under unscoped global permit
+# and `default-policy permit-all`, while ordinary security zones still match
+# the global permit and fall through to default-permit.
+case functional-zone-global-and-default-permit-19294
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24
+set interfaces ge-0/0/2 unit 0 family inet address 192.168.100.1/24
+set security zones security-zone trust interfaces ge-0/0/0.0
+set security zones security-zone untrust interfaces ge-0/0/1.0
+set security zones functional-zone management interfaces ge-0/0/2.0
+set security policies default-policy permit-all
+set security policies global policy g-permit-http match source-address any
+set security policies global policy g-permit-http match destination-address any
+set security policies global policy g-permit-http match application junos-http
+set security policies global policy g-permit-http then permit
+q management trust 192.168.100.10 10.0.1.5 tcp 1234 80 deny -
+q trust management 10.0.1.5 192.168.100.10 tcp 1234 80 deny -
+q management trust 192.168.100.10 10.0.1.5 tcp 1234 443 deny -
+q trust management 10.0.1.5 192.168.100.10 tcp 1234 443 deny -
+q trust untrust 10.0.1.5 10.0.2.5 tcp 1234 80 permit g-permit-http
+q trust untrust 10.0.1.5 10.0.2.5 tcp 1234 443 permit -
+end
+
+# #19294: leniently-loaded explicit policies naming functional-zone management
+# (strict commit rejects them; tolerant load warns and retains them) must still
+# be bypassed by the functional-zone gate on both transit (DENY) and
+# junos-host (policy-exempt local delivery).
+case functional-zone-lenient-explicit-19294 lenient
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.2.1/24
+set interfaces ge-0/0/2 unit 0 family inet address 192.168.100.1/24
+set security zones security-zone trust interfaces ge-0/0/0.0
+set security zones security-zone untrust interfaces ge-0/0/1.0
+set security zones functional-zone management interfaces ge-0/0/2.0
+set security policies default-policy permit-all
+set security policies from-zone management to-zone trust policy mgmt-to-trust-permit match source-address any
+set security policies from-zone management to-zone trust policy mgmt-to-trust-permit match destination-address any
+set security policies from-zone management to-zone trust policy mgmt-to-trust-permit match application any
+set security policies from-zone management to-zone trust policy mgmt-to-trust-permit then permit
+set security policies from-zone trust to-zone management policy trust-to-mgmt-permit match source-address any
+set security policies from-zone trust to-zone management policy trust-to-mgmt-permit match destination-address any
+set security policies from-zone trust to-zone management policy trust-to-mgmt-permit match application any
+set security policies from-zone trust to-zone management policy trust-to-mgmt-permit then permit
+set security policies from-zone management to-zone junos-host policy mgmt-host-deny match source-address any
+set security policies from-zone management to-zone junos-host policy mgmt-host-deny match destination-address any
+set security policies from-zone management to-zone junos-host policy mgmt-host-deny match application any
+set security policies from-zone management to-zone junos-host policy mgmt-host-deny then deny
+set security policies global policy g-mgmt-permit match from-zone management
+set security policies global policy g-mgmt-permit match source-address any
+set security policies global policy g-mgmt-permit match destination-address any
+set security policies global policy g-mgmt-permit match application any
+set security policies global policy g-mgmt-permit then permit
+q management trust 192.168.100.10 10.0.1.5 tcp 1234 80 deny -
+q trust management 10.0.1.5 192.168.100.10 tcp 1234 80 deny -
+q management junos-host 192.168.100.10 192.168.100.1 tcp 1234 22 permit -
+q trust untrust 10.0.1.5 10.0.2.5 tcp 1234 80 permit -
+end

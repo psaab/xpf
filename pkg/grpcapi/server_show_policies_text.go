@@ -286,8 +286,9 @@ func (s *Server) showPoliciesHitCount(filter string, buf *strings.Builder) {
 			if pol == nil {
 				continue
 			}
-			// #3357: drop a scoped global that targets a different zone pair.
-			if !policymatch.GlobalPolicyAppliesToZonePairInZones(pol.Match.FromZones, pol.Match.ToZones, filterFrom, filterTo, policymatch.DefinedZoneNames(cfg)) {
+			// #3357/#19294: drop a scoped global that targets a different zone
+			// pair or a live functional zone.
+			if !policymatch.GlobalPolicyAppliesToZonePairForConfig(cfg, pol.Match.FromZones, pol.Match.ToZones, filterFrom, filterTo) {
 				continue
 			}
 			action := "permit"
@@ -580,8 +581,9 @@ func (s *Server) showPoliciesDetail(filter string, buf *strings.Builder) {
 			if pol == nil {
 				continue
 			}
-			// #3357: drop a scoped global that targets a different zone pair.
-			if !policymatch.GlobalPolicyAppliesToZonePairInZones(pol.Match.FromZones, pol.Match.ToZones, filterFrom, filterTo, policymatch.DefinedZoneNames(cfg)) {
+			// #3357/#19294: drop a scoped global that targets a different zone
+			// pair or a live functional zone.
+			if !policymatch.GlobalPolicyAppliesToZonePairForConfig(cfg, pol.Match.FromZones, pol.Match.ToZones, filterFrom, filterTo) {
 				continue
 			}
 			if !globalHeaderPrinted {

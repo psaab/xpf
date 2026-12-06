@@ -136,14 +136,20 @@ func AnalyzePolicyShadowing(cfg *config.Config) []string {
 // not emit (the same exclusion globalScopeCovers applies within the global
 // list, #5720).
 func analyzeCrossTierGlobalShadowing(cfg *config.Config, pairs []*config.ZonePairPolicies, findings []string) []string {
-	// Effective (surviving) zone set: authored inventory minus the
-	// quarantine exclusions the snapshot builder prunes with.
+	// Effective (surviving) transit zone set: authored inventory minus the
+	// quarantine exclusions the snapshot builder prunes with and minus
+	// functional (host-only) zones (#16831/#19294, mirroring Rust's
+	// concrete_zone_ids in userspace-dp/src/policy.rs).
 	quarantined := config.ZoneQuarantineExclusionsForConfig(cfg)
 	defined := make(map[string]bool, len(cfg.Security.Zones))
-	for name := range cfg.Security.Zones {
-		if _, excluded := quarantined[name]; !excluded {
-			defined[name] = true
+	for name, z := range cfg.Security.Zones {
+		if _, excluded := quarantined[name]; excluded {
+			continue
 		}
+		if z != nil && z.Functional {
+			continue
+		}
+		defined[name] = true
 	}
 	var zones []string
 	for name := range defined {

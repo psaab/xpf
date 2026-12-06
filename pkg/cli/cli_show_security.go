@@ -174,8 +174,9 @@ func (c *CLI) showPoliciesHitCount(cfg *config.Config, fromZone, toZone string) 
 			if pol == nil {
 				continue
 			}
-			// #3357: drop a scoped global that targets a different zone pair.
-			if !policymatch.GlobalPolicyAppliesToZonePairInZones(pol.Match.FromZones, pol.Match.ToZones, fromZone, toZone, policymatch.DefinedZoneNames(cfg)) {
+			// #3357/#19294: drop a scoped global that targets a different zone
+			// pair or a live functional zone.
+			if !policymatch.GlobalPolicyAppliesToZonePairForConfig(cfg, pol.Match.FromZones, pol.Match.ToZones, fromZone, toZone) {
 				continue
 			}
 			action := "Permit"
@@ -506,8 +507,9 @@ func (c *CLI) showPoliciesDetail(cfg *config.Config, fromZone, toZone string) er
 			if pol == nil {
 				continue
 			}
-			// #3357: drop a scoped global that targets a different zone pair.
-			if !policymatch.GlobalPolicyAppliesToZonePairInZones(pol.Match.FromZones, pol.Match.ToZones, fromZone, toZone, policymatch.DefinedZoneNames(cfg)) {
+			// #3357/#19294: drop a scoped global that targets a different zone
+			// pair or a live functional zone.
+			if !policymatch.GlobalPolicyAppliesToZonePairForConfig(cfg, pol.Match.FromZones, pol.Match.ToZones, fromZone, toZone) {
 				continue
 			}
 			action := "permit"
@@ -671,6 +673,11 @@ func (c *CLI) showMatchPolicies(cfg *config.Config, args []string) error {
 		// consulted; it must not read as an unknown-ingress-zone deny.
 		fmt.Printf("Host-originated (from-zone junos-host -> %s): not evaluated by security policy\n", toZone)
 		fmt.Printf("  %s\n", policymatch.HostOriginatedShowLine)
+		return nil
+	}
+	if res.FunctionalZoneTransit {
+		fmt.Printf("Functional zone transit denied (%s -> %s): functional zone is host-only\n", fromZone, toZone)
+		fmt.Printf("  %s\n", policymatch.FunctionalZoneTransitShowLine)
 		return nil
 	}
 	if res.UnzonedIngress {

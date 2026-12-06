@@ -877,6 +877,11 @@ type MatchPoliciesResult struct {
 	// transit/global/default verdict applies. Distinct from UnzonedIngress:
 	// junos-host is a reserved KNOWN context, not an unknown zone.
 	HostOriginated bool `json:"host_originated,omitempty"`
+	// FunctionalZoneTransit is true when a transit query names a Junos
+	// functional zone (`functional-zone management`) on either side
+	// (#16831/#19294); the dataplane denies functional transit before every
+	// rule tier and default-policy.
+	FunctionalZoneTransit bool `json:"functional_zone_transit,omitempty"`
 	// UnzonedEgress is true when the query's TO zone is not known. A resolved
 	// zone-0 egress is denied before default-policy (#11067); the simulator
 	// cannot distinguish the zero-identity NoRoute exception without FIB input.

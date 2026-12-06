@@ -107,8 +107,6 @@ func ZoneDetailPolicySummary(cfg *config.Config, zone string, schedActive map[st
 	if cfg == nil {
 		return nil
 	}
-	runtimeIDs := dpuserspace.RuntimePolicyIDs(cfg)
-	lines := []string{"  Policy summary (evaluation order: zone-pair, global, default-policy):"}
 	// #12896: two quarantine verdict sets, each aligned with the runtime
 	// consumer it mirrors. `excluded` is what the snapshot builder omits
 	// (collision losers + reserved names) — it decides whether the VIEWED
@@ -118,6 +116,16 @@ func ZoneDetailPolicySummary(cfg *config.Config, zone string, schedActive map[st
 	// whether a row is live, so the display verdict can never disagree with
 	// what apply would publish.
 	excluded := config.ZoneQuarantineExclusionsForConfig(cfg)
+	// #16831/#19294: a live (non-quarantined) functional zone (`security zones
+	// functional-zone management`) is host-only and policy-exempt. Neither
+	// wildcard zone-pair rules, global policies, nor default-policy govern it —
+	// transit is denied unconditionally and host-inbound is governed by
+	// host-inbound-traffic.
+	if isFunctionalZoneWithExcluded(cfg, zone, excluded) {
+		return FunctionalZonePolicySummaryLines()
+	}
+	runtimeIDs := dpuserspace.RuntimePolicyIDs(cfg)
+	lines := []string{"  Policy summary (evaluation order: zone-pair, global, default-policy):"}
 	_, viewedExcluded := excluded[zone]
 	scrubbed := config.QuarantinedZoneNames(config.ZoneQuarantineNamesForConfig(cfg))
 
@@ -151,6 +159,9 @@ func ZoneDetailPolicySummary(cfg *config.Config, zone string, schedActive map[st
 	// policySetID for the global tier below is still the stanza count.
 	zonePairPolicies := 0
 	for ref := range ZonePairZoneSummaryStream(ConfigZonePairStanzas(cfg), zone, viewedExcluded) {
+		if !viewedExcluded && (isFunctionalZoneWithExcluded(cfg, ref.From, excluded) || isFunctionalZoneWithExcluded(cfg, ref.To, excluded)) {
+			continue
+		}
 		pol := ref.Policy
 		id := dpuserspace.RuntimePolicyIndex(runtimeIDs, uint32(ref.SetIdx), uint32(ref.SliceIdx))
 		inactive := haveSched && dpuserspace.PolicyInactive(pol.SchedulerName, schedActive)
@@ -176,6 +187,9 @@ func ZoneDetailPolicySummary(cfg *config.Config, zone string, schedActive map[st
 			continue
 		}
 		if !GlobalPolicyAppliesToZoneAfterQuarantine(gp.Match, zone, viewedExcluded) {
+			continue
+		}
+		if !viewedExcluded && (globalScopeOnlyFunctionalWithExcluded(cfg, gp.Match.FromZones, excluded) || globalScopeOnlyFunctionalWithExcluded(cfg, gp.Match.ToZones, excluded)) {
 			continue
 		}
 		// #12896: render the scope the apply-time scrub would leave. A
