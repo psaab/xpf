@@ -347,7 +347,7 @@ func normalizeRouteLine19050(l string) string {
 // frr.conf as last written. Caller holds reloadMu, the lock every managed-
 // section write is made under.
 func (m *Manager) writtenStaticLines19050() ([]string, error) {
-	data, err := os.ReadFile(m.frrConf)
+	data, err := readFRRConfNoFollow19532(m.frrConf)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil

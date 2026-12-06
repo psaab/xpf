@@ -147,6 +147,11 @@ func WithOwner(uid, gid int) Option {
 // writing, so the rename replaces the real file rather than the link.
 // A dangling symlink resolves to its (not-yet-existing) destination,
 // matching what os.WriteFile through the link would have created.
+//
+// Security warning (#19532): NEVER pass WithResolveSymlinks for a path whose
+// parent directory is writable by a less-privileged user (for example /etc/frr,
+// owned by frr:frr). A directory owner can plant or swap symlinks to redirect
+// a privileged write, chmod, and chown onto an arbitrary file on the host.
 func WithResolveSymlinks() Option {
 	return func(o *options) { o.resolveSymlinks = true }
 }

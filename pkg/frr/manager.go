@@ -3,6 +3,8 @@
 // The package is split across sibling files:
 //   - manager.go:        Manager lifecycle + top-level types + ApplyFull
 //     orchestration + writeManagedSection + reload.
+//   - conf_write_19532.go: Descriptor-bound O_NOFOLLOW read/plan/durable-write
+//     for frr.conf (#19532, #16046, #10100).
 //   - config_render.go:  Non-protocol config rendering (interface settings,
 //     static routes, generate-routes, DHCP defaults,
 //     backup-router, cluster-mode defaults, ECMP).
@@ -40,16 +42,13 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"os/user"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
-	"github.com/psaab/xpf/pkg/fsatomic"
+	"golang.org/x/sys/unix"
 	"sort"
 )
 
@@ -1230,7 +1229,7 @@ func (m *Manager) previousQNHMetricSequences11447() (
 		qnhMetricSequencesFromOverlay11447(m.qnhMetricOverlays),
 	)
 	broadcast := mergeQNHMetricSequenceSets11447(m.qnhMetricOverlayBroadcastCleanup)
-	content, err := os.ReadFile(m.frrConf)
+	content, err := readFRRConfNoFollow19532(m.frrConf)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return sequences, broadcast, nil
@@ -1419,7 +1418,7 @@ func (m *Manager) reconcileQNHMetricOverlaysLocked(ctx context.Context) error {
 	configured := newQNHMetricSequenceSet11447()
 	nonQNH := newQNHMetricSequenceSet11447()
 	if len(m.qnhMetricOverlayCleanup) > 0 {
-		contentBytes, err := os.ReadFile(m.frrConf)
+		contentBytes, err := readFRRConfNoFollow19532(m.frrConf)
 		if err != nil {
 			return fmt.Errorf("read frr.conf for QNH metric reconciliation: %w", err)
 		}
@@ -1516,16 +1515,35 @@ func (m *Manager) writeManagedSection(section string) error {
 // pre-write file text and its stripped unmanaged outside-marker content so
 // commitManagedSectionIf can update auth-secret scrubbing without an extra
 // disk read (#19295).
+//
+// Security (#19532): /etc/frr is owned by uid frr, so the parent directory is
+// opened once with O_DIRECTORY|O_NOFOLLOW, existing frr.conf is opened
+// relative to that dirfd with O_NOFOLLOW|O_NONBLOCK and fstat-verified S_IFREG
+// (refusing symlinks, FIFOs, directories, and devices fail-closed), mode/owner
+// planning uses that single fstat snapshot, and publication uses O_EXCL temp
+// staging + renameat + dirfd fsync (never following symlinks on read, stat,
+// or write).
 func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unmanagedContent string, err error) {
-	existing, err := os.ReadFile(m.frrConf)
+	dir, base, err := splitFRRConfPath19532(m.frrConf)
 	if err != nil {
-		if os.IsNotExist(err) {
-			existing = []byte("log syslog informational\n")
-		} else {
-			return "", "", fmt.Errorf("read frr.conf: %w", err)
-		}
-	} else {
+		return "", "", fmt.Errorf("write frr.conf: %w", err)
+	}
+	dirfd, err := openFRRConfDir19532(dir)
+	if err != nil {
+		return "", "", fmt.Errorf("write frr.conf: %w", err)
+	}
+	defer unix.Close(dirfd)
+
+	existing, st, existed, err := readFRRConfAt19532(dirfd, m.frrConf, base)
+	if err != nil {
+		return "", "", fmt.Errorf("read frr.conf: %w", err)
+	}
+	var prior *unix.Stat_t
+	if existed {
 		prevContent = string(existing)
+		prior = &st
+	} else {
+		existing = []byte("log syslog informational\n")
 	}
 
 	// Strip any existing managed section (see stripManagedSection for the
@@ -1541,11 +1559,11 @@ func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unm
 		content += markerEnd + "\n"
 	}
 
-	// Write atomically: a temp file in the same directory followed by rename,
-	// so a crash or disk-full can never leave frr.conf half-written (which is
-	// what creates the orphaned-begin-marker state handled above in the first
-	// place). rename(2) within a filesystem is atomic.
-	if err := atomicWriteFile(m.frrConf, []byte(content), 0640, true); err != nil {
+	plan, err := planFRRWriteFromStat19532(m.frrConf, prior, 0o640)
+	if err != nil {
+		return "", "", fmt.Errorf("write frr.conf: %w", err)
+	}
+	if err := writeFRRConfAt19532(dirfd, dir, base, m.frrConf, []byte(content), plan); err != nil {
 		return "", "", fmt.Errorf("write frr.conf: %w", err)
 	}
 	return prevContent, unmanagedContent, nil
@@ -1617,310 +1635,51 @@ func stripManagedSection(content string) (string, bool) {
 // writeManagedSection uses). A file with NO managed section is left
 // byte-for-byte untouched (changed=false ⇒ no rewrite), so a purely
 // operator-managed frr.conf is never modified. An absent file is not an error
-// (nothing to strip). The rewrite goes through atomicWriteFile's single
-// #16046 decision (mode capped at 0640, service-readable or rejected
-// before publication; no-resolve on this path), so a crash mid-strip
-// cannot leave a half-written frr.conf.
+// (nothing to strip). The rewrite goes through the single #16046/#19532
+// descriptor-bound writer (mode capped at 0640, service-readable or rejected
+// before publication; never following symlinks), so a crash mid-strip cannot
+// leave a half-written frr.conf.
 //
-// #10100 R-2: a symlinked path is REFUSED (non-nil, no read-through, no write)
-// — ReadFile+WithResolveSymlinks would otherwise replace content AT THE TARGET,
-// a privileged modification of a victim file carrying managed markers. The
-// factoryreset wipe pre-check reports the typed Skipped entry; this Lstat guard
-// is defense-in-depth for direct callers (plain error naming path+target).
-// Re-Lstat after ReadFile so a swap between the checks still refuses without
-// writing victim-derived content over the link.
-//
-// Residual window, stated in full: the re-Lstat is NOT atomic with the write.
-// A namespace swap after the second Lstat and before the rename publishes —
-// spanning strip, tempfile create, write, chmod/chown, fsync, close, rename,
-// and the parent-dir fsync — still races. No-resolve stops VICTIM
-// WRITE-THROUGH (the rename replaces the link, never the target), but a swap
-// in this window can still leave the erasure INCOMPLETE (the swapped-aside
-// original keeps its secrets, unreported). Closing it needs O_NOFOLLOW /
-// descriptor-relative publication. What it takes is write permission on the
-// frr.conf PARENT dir (/etc/frr, root-only in production) during the strip —
-// accepted, like #9013 Lstat-then-act. Deterministic plants (link in place
-// when the strip runs) ARE closed above.
+// #10100 R-2 / #19532: /etc/frr is owned by frr:frr in production (NOT
+// root-only), so uid frr can plant or swap symlinks/FIFOs at frr.conf at any
+// time. The parent directory is opened O_DIRECTORY|O_NOFOLLOW, frr.conf is
+// opened O_NOFOLLOW|O_NONBLOCK and fstat-verified S_IFREG (refusing symlinks
+// and non-regular files fail-closed with no read-through and no write), and
+// publication uses O_EXCL temp staging + pre-rename lstatat verification +
+// renameat (which never follows a symlink even under a sub-microsecond race).
 func StripManagedSectionFile(path string) error {
-	if fi, lerr := os.Lstat(path); lerr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			target, rerr := os.Readlink(path)
-			if rerr != nil {
-				target = "<unreadable link target>"
-			}
-			return fmt.Errorf("frr.conf is a symlink; refusing to strip through it (would modify the target): %s -> %s", path, target)
-		}
-	} else if !os.IsNotExist(lerr) {
-		return fmt.Errorf("lstat frr.conf: %w", lerr)
+	dir, base, err := splitFRRConfPath19532(path)
+	if err != nil {
+		return fmt.Errorf("strip frr.conf managed section: %w", err)
 	}
-	existing, err := os.ReadFile(path)
+	dirfd, err := openFRRConfDir19532(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
+		return fmt.Errorf("open frr.conf dir: %w", err)
+	}
+	defer unix.Close(dirfd)
+
+	existing, st, existed, err := readFRRConfAt19532(dirfd, path, base)
+	if err != nil {
 		return fmt.Errorf("read frr.conf: %w", err)
 	}
-	// Re-check: a regular-to-symlink swap after the first Lstat made ReadFile
-	// follow the link. Refuse without writing — never publish victim-derived
-	// text over the link path while the victim keeps its secrets.
-	if fi, lerr := os.Lstat(path); lerr != nil {
-		if os.IsNotExist(lerr) {
-			return nil
-		}
-		return fmt.Errorf("lstat frr.conf: %w", lerr)
-	} else if fi.Mode()&os.ModeSymlink != 0 {
-		target, rerr := os.Readlink(path)
-		if rerr != nil {
-			target = "<unreadable link target>"
-		}
-		return fmt.Errorf("frr.conf became a symlink during strip; refusing to write: %s -> %s", path, target)
+	if !existed {
+		return nil
 	}
 	stripped, changed := stripManagedSection(string(existing))
 	if !changed {
 		return nil
 	}
-	if err := atomicWriteFile(path, []byte(stripped), 0640, false); err != nil {
+	plan, err := planFRRWriteFromStat19532(path, &st, 0o640)
+	if err != nil {
+		return fmt.Errorf("strip frr.conf managed section: %w", err)
+	}
+	if err := writeFRRConfAt19532(dirfd, dir, base, path, []byte(stripped), plan); err != nil {
 		return fmt.Errorf("strip frr.conf managed section: %w", err)
 	}
 	return nil
-}
-
-// atomicWriteFile durably replaces path via pkg/fsatomic (#1894,
-// DurableState class: frr.conf carries operator content outside the
-// managed section, so losing it to a power cut is data loss — and a
-// half-written file is what creates the orphaned-begin-marker state
-// handled in writeManagedSection).
-//
-// The fsatomic options are built by planFRRWrite (one stat + one frr-group
-// resolution per write; see frrWritePlan for the full decision table):
-//   - WithPreserveExisting (preserve plans only): an existing target's
-//     ownership (and mode, capped at the caller's perm, #16046) is
-//     reapplied on the temp fd (fchmod/fchown before rename, no
-//     path race; chown only when the owner differs, failure surfaced),
-//     falling back to perm for a new file.
-//   - WithResolveSymlinks (resolveSymlinks=true only): a symlinked frr.conf
-//     is resolved and replaced at its target, preserving the operator's
-//     symlink. The normal apply path (writeManagedSection) keeps this; the
-//     zeroize strip path (#10100 R-2) passes false so a TOCTOU-swapped link
-//     is replaced, never followed to modify a victim file.
-//
-// On top of the previous behavior the durable writer adds the
-// parent-directory fsync that was missing here, making the rename
-// itself crash-safe.
-//
-// #4484 L-6 / #16046: the managed section carries routing-authentication
-// secrets (BGP TCP-MD5, OSPF/IS-IS/RIP keys), so frr.conf must not be
-// world-readable. Callers pass perm 0640 instead of the old 0644 — a
-// FRESH write always lands exactly 0640 (root:frr when the group
-// resolves, root:root otherwise; the residual in fold review was never
-// the fresh path, it was the existing-file floor below).
-//
-// Invariant for every SUCCESSFUL write through here (both callers:
-// writeManagedSection, which adds secrets, and StripManagedSectionFile,
-// which removes them): the published file (a) grants no other-read/
-// write (mode subset of caller's perm, bit-wise) and (b) does not drop
-// a reader the service principal (frr uid/gid, groups frr+frrvty —
-// Debian frrcommon FRR_USER/FRR_GROUP=frr) had on the prior inode via
-// the owner, group, or other arm. When both cannot be established the
-// write FAILS before publication and the old inode is left untouched:
-// an apply that cannot be made safe is an error, never an insecure or
-// unreadable success.
-func atomicWriteFile(path string, data []byte, perm os.FileMode, resolveSymlinks bool) error {
-	plan, err := planFRRWrite(path, perm)
-	if err != nil {
-		return err
-	}
-	opts := plan.options()
-	if resolveSymlinks {
-		opts = append(opts, fsatomic.WithResolveSymlinks())
-	}
-	return fsatomic.WriteFileDurable(path, data, plan.writePerm, opts...)
-}
-
-// frrWritePlan is the SINGLE mode/owner decision for one frr.conf write
-// (#16046 folds 1+2). planFRRWrite makes it from ONE os.Stat snapshot
-// and ONE resolveFRRGroup result, both carried in the plan — the mode
-// and owner arms can never disagree mid-write (fold-2 claim 4: the old
-// preserveFloorPerm+atomicWriteOwnerOpt pair re-statted and re-resolved
-// independently, so a resolver flip between them could publish 0640
-// without migration or 0644 with it).
-type frrWritePlan struct {
-	// writePerm is the perm handed to fsatomic: the capped result for
-	// preserve plans, the grant-adjusted result for explicit plans.
-	writePerm os.FileMode
-	// preserve selects fsatomic.WithPreserveExisting; false means the
-	// plan pins mode+owner explicitly (fresh create, group migration,
-	// or a group-read grant).
-	preserve bool
-	// owner, when non-nil, is installed via fsatomic.WithOwner.
-	owner *frrWriteOwner
-}
-
-type frrWriteOwner struct{ uid, gid int }
-
-func (p frrWritePlan) options() []fsatomic.Option {
-	var opts []fsatomic.Option
-	if p.preserve {
-		opts = append(opts, fsatomic.WithPreserveExisting())
-	}
-	if p.owner != nil {
-		opts = append(opts, fsatomic.WithOwner(p.owner.uid, p.owner.gid))
-	}
-	return opts
-}
-
-// planFRRWrite decides mode+owner for one write from one stat + one
-// group resolution. perm is the caller's request (0640 at both call
-// sites). Decision table (existing = prior inode's mode/uid/gid):
-//
-//   - Fresh (no existing file): writePerm=perm, explicit owner
-//     (0, frr-gid) when the group resolves (root:frr, group-readable
-//     from first install); else plain perm (root:root — harmless, no
-//     FRR is installed to read it). Always subset of perm.
-//   - Existing, mode subset of perm (nothing to tighten): pure
-//     preserve — operator mode+ownership untouched, even if already
-//     unreadable to the service (0600 root:root was already so; not
-//     this write's regression to fix or worsen).
-//   - Existing, wider than perm, group unresolved: ERROR. Publishing
-//     new content at the floored (world-readable) mode was the
-//     original #16046 failure (fold-2 claim 2); tightening without a
-//     known service group could strand the reader. Fail closed,
-//     old inode untouched, retry when resolution recovers.
-//   - Existing, wider, group resolved, final gid == service gid and
-//     capped mode keeps group-read: pure preserve (cap via fsatomic).
-//   - Existing, wider, group resolved, otherwise (gid must migrate,
-//     and/or capped mode lacks group-read — e.g. 0604, whose only
-//     service access was other-read): explicit plan — gid is PINNED to
-//     the service gid (uid preserved; pinning even when the file
-//     already carries that gid, because without preserve fsatomic
-//     would install the temp inode's root/process group instead —
-//     fold-3) and group-read is GRANTED if the capped mode lacks it.
-//     Granting 0040 is the one deliberate
-//     exception to strict bitwise preservation: without it the capped
-//     file drops the service reader (fold-2 claim 3); the result is
-//     still subset of perm (0640 has the group-read bit), never wider
-//     than the caller asked.
-//
-// A non-Stat_t platform cannot prove ownership; wider files fail
-// closed there rather than guess (Linux appliance always has Stat_t).
-func planFRRWrite(path string, perm os.FileMode) (frrWritePlan, error) {
-	// ONE resolution for the whole write.
-	frrGID, groupOK := resolveFRRGroup()
-	// Installability annotates that one resolution (it does not
-	// re-resolve): a non-root process can only chown to its egid or a
-	// supplementary group. Production resolveFRRGroup already gates
-	// root, so in production groupOK implies installable; injected
-	// test resolvers may resolve to a foreign gid, in which case no
-	// ownership can be installed here — mode decisions then treat the
-	// group as unknown except where no chown is needed at all.
-	installable := false
-	if groupOK {
-		installable = os.Geteuid() == 0 || gidInstallable(frrGID)
-	}
-	fi, err := os.Stat(path) // ONE snapshot (follows symlinks, as before)
-	if err != nil {
-		// Fresh create. Pin the service group only when it differs
-		// from what the temp inode already carries (process egid):
-		// pinning (0, egid) on a non-root process would attempt a
-		// uid-changing fchown fsatomic cannot skip (uid differs) and
-		// fail EPERM. Root (production) always pins (0, frr-gid).
-		plan := frrWritePlan{writePerm: perm}
-		if groupOK && installable && (os.Geteuid() == 0 || frrGID != os.Getegid()) {
-			// uid 0: root owns/writes; the frr group needs only the
-			// group-read bit of 0640 (daemons load at startup).
-			plan.owner = &frrWriteOwner{uid: 0, gid: frrGID}
-		}
-		return plan, nil
-	}
-	existing := fi.Mode().Perm()
-	if existing&^perm == 0 {
-		return frrWritePlan{writePerm: perm, preserve: true}, nil
-	}
-	// Tightening required from here. Ownership must be provable.
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return frrWritePlan{}, fmt.Errorf("frr.conf %s: cannot determine existing ownership (no Stat_t); refusing to tighten mode %04o past %04o without a proven service group (#16046)", path, existing, perm)
-	}
-	if groupOK && int(st.Gid) == frrGID {
-		// Already the service group. If the capped mode keeps
-		// group-read, pure preserve suffices (no chown). If not
-		// (0604-class: service read via other only), group-read is
-		// granted via an explicit plan — which MUST also pin the
-		// owner to (existing uid, service gid): a non-preserve write
-		// without WithOwner installs the temp inode's group
-		// (root/process), silently dropping the service group the
-		// grant was meant for (fold-3).
-		capped := existing & perm
-		if capped&0o040 != 0 {
-			return frrWritePlan{writePerm: perm, preserve: true}, nil
-		}
-		return frrWritePlan{writePerm: capped | 0o040, owner: &frrWriteOwner{uid: int(st.Uid), gid: frrGID}}, nil
-	}
-	if !groupOK || !installable {
-		// Cannot name (or cannot install) the service group: tightening
-		// would either publish new content world-readable at the
-		// floored mode (original #16046 failure) or strand the reader
-		// at 0640 <other-group>. Fail closed, old inode untouched.
-		return frrWritePlan{}, fmt.Errorf("frr.conf %s: mode %04o is wider than %04o but the %s group cannot be resolved and installed; refusing to publish new content world-readable or tighten into a service-unreadable file - resolve the group (run as root with FRR installed) and retry (#16046)", path, existing, perm, frrGroupName)
-	}
-	// Migrate: service gid, operator uid, group-read granted if lost.
-	capped := existing & perm
-	if capped&0o040 == 0 {
-		capped |= 0o040
-	}
-	return frrWritePlan{writePerm: capped, owner: &frrWriteOwner{uid: int(st.Uid), gid: frrGID}}, nil
-}
-
-// gidInstallable reports whether this process may chgrp a file to gid:
-// root, own egid, or a supplementary group.
-func gidInstallable(gid int) bool {
-	if gid == os.Getegid() {
-		return true
-	}
-	groups, err := os.Getgroups()
-	if err != nil {
-		return false
-	}
-	for _, g := range groups {
-		if g == gid {
-			return true
-		}
-	}
-	return false
-}
-
-// frrGroupName is the unprivileged group the FRR daemons run under (Debian/
-// Ubuntu appliance base: the `frr` package creates user+group `frr`, and
-// /etc/frr/frr.conf ships mode 0640 owned frr:frr). frr.conf must be readable
-// by this group.
-const frrGroupName = "frr"
-
-// resolveFRRGroup resolves the frr group's numeric gid, and ok=false when no
-// fresh-file chown should be attempted. It is a package var so a test can
-// inject a deterministic gid (or an absent group) without depending on the
-// host's /etc/group. Production uses the real OS group database. The frr.conf
-// write path is the config-apply path (not hot), so resolving per write rather
-// than caching keeps the seam trivially test-injectable at negligible cost.
-//
-// It returns ok=false when the process is not root: only root can chown a
-// fresh frr.conf to root:frr, so a non-root xpf (unit tests, dev hosts) must
-// not attempt the chown (fsatomic would surface the EPERM and fail the write).
-// Production xpfd runs as root, so this gate is a no-op there — and it keeps
-// the frr suite deterministic and portable regardless of whether the test host
-// happens to have an `frr` group.
-var resolveFRRGroup = func() (gid int, ok bool) {
-	if os.Geteuid() != 0 {
-		return 0, false
-	}
-	g, err := user.LookupGroup(frrGroupName)
-	if err != nil {
-		return 0, false
-	}
-	gi, err := strconv.Atoi(g.Gid)
-	if err != nil {
-		return 0, false
-	}
-	return gi, true
 }
 
 // reloadLocked reloads FRR. Caller must hold reloadMu.

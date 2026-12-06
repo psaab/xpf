@@ -1,7 +1,6 @@
 package frr
 
 import (
-	"os"
 	"sort"
 	"strings"
 
@@ -121,7 +120,7 @@ func scrubFRROutputForConf(out, conf string) string {
 	}
 	var secrets []string
 	if conf != "" {
-		if data, err := os.ReadFile(conf); err == nil {
+		if data, err := readFRRConfNoFollow19532(conf); err == nil {
 			secrets = capUniqueSecrets(maxRetainedFRRAuthSecrets, extractFRRAuthSecrets(string(data)))
 		}
 	}
@@ -134,7 +133,7 @@ func (m *Manager) readDiskAuthSecretsLocked() []string {
 	if m.frrConf == "" {
 		return nil
 	}
-	data, err := os.ReadFile(m.frrConf)
+	data, err := readFRRConfNoFollow19532(m.frrConf)
 	if err != nil {
 		return nil
 	}

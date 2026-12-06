@@ -326,7 +326,7 @@ func (m *Manager) rebindStaticNHTLocked19083(ctx context.Context, ex vtyshConfig
 // writtenSectionBindsStaticNHT19083 reports whether frr.conf as last written
 // binds the primary map (cluster mode). Caller holds reloadMu.
 func (m *Manager) writtenSectionBindsStaticNHT19083() (bool, error) {
-	data, err := os.ReadFile(m.frrConf)
+	data, err := readFRRConfNoFollow19532(m.frrConf)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil

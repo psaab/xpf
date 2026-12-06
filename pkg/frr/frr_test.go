@@ -1378,18 +1378,23 @@ func TestWriteManagedSection_PreservesExistingMode(t *testing.T) {
 	}
 }
 
-// TestWriteManagedSection_PreservesSymlink guards the AGY adversarial-review
-// finding on #1646: the old os.WriteFile path followed a symlink and wrote
-// through to its target, whereas a naive rename onto the link path would
-// destroy the link and leave a regular file. xpfd is sometimes pointed at
-// /etc/frr/frr.conf via a symlink; the atomic write must resolve and preserve
-// it.
-func TestWriteManagedSection_PreservesSymlink(t *testing.T) {
+// TestWriteManagedSection_RefusesSymlink (#19532, superseding the #1646
+// symlink-follow contract): /etc/frr is owned by uid frr (frr:frr) on
+// Debian/Ubuntu, so uid frr can plant or swap symlinks at /etc/frr/frr.conf at
+// any time. Following a symlink lets uid frr make root append to, re-mode, and
+// re-group any file on the filesystem (or, via read/resolve swap, achieve an
+// arbitrary-content root write). writeManagedSection must therefore refuse a
+// symlink fail-closed without touching the target.
+func TestWriteManagedSection_RefusesSymlink(t *testing.T) {
 	dir := t.TempDir()
 	realPath := filepath.Join(dir, "real-frr.conf")
 	linkPath := filepath.Join(dir, "frr.conf")
 
-	if err := os.WriteFile(realPath, []byte("log syslog informational\n"), 0640); err != nil {
+	const initial = "log syslog informational\n"
+	if err := os.WriteFile(realPath, []byte(initial), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(realPath, 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(realPath, linkPath); err != nil {
@@ -1397,47 +1402,41 @@ func TestWriteManagedSection_PreservesSymlink(t *testing.T) {
 	}
 
 	m := &Manager{frrConf: linkPath}
-	if err := m.writeManagedSection("ip route 10.0.0.0/8 192.168.1.1\n"); err != nil {
-		t.Fatal(err)
+	if err := m.writeManagedSection("ip route 10.0.0.0/8 192.168.1.1\n"); err == nil {
+		t.Fatal("writeManagedSection followed a symlink; must refuse fail-closed (#19532)")
 	}
 
-	// frr.conf must still be a symlink pointing at the real file.
+	// Symlink entry must remain intact (refused on O_NOFOLLOW open).
 	fi, err := os.Lstat(linkPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if fi.Mode()&os.ModeSymlink == 0 {
-		t.Errorf("symlink was replaced by a regular file")
+		t.Errorf("symlink entry was replaced during refusal")
 	}
-	// The managed section must have landed in the real target, through the link.
+	// Target content and mode must be completely untouched.
 	data, err := os.ReadFile(realPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "192.168.1.1") {
-		t.Errorf("write did not reach the symlink target:\n%s", string(data))
+	if string(data) != initial {
+		t.Errorf("symlink target was modified:\ngot:  %q\nwant: %q", string(data), initial)
 	}
-	if !strings.Contains(string(data), "log syslog informational") {
-		t.Errorf("existing content in symlink target lost:\n%s", string(data))
-	}
-	// Mode of the real target preserved.
 	rfi, err := os.Stat(realPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rfi.Mode().Perm(); got != 0640 {
-		t.Errorf("symlink target mode not preserved: got %o, want 0640", got)
+	if got := rfi.Mode().Perm(); got != 0755 {
+		t.Errorf("symlink target mode changed: got %04o, want untouched 0755", got)
 	}
 }
 
-// TestWriteManagedSection_DanglingSymlink covers the Copilot round-2 finding:
-// when frr.conf is a symlink whose target does not exist yet, EvalSymlinks
-// fails; os.WriteFile would still follow the link and create the target, so
-// the atomic write must Readlink and write through the link rather than
-// replacing it with a regular file.
-func TestWriteManagedSection_DanglingSymlink(t *testing.T) {
+// TestWriteManagedSection_RefusesDanglingSymlink (#19532, superseding the
+// #1646 dangling-symlink write-through contract): a dangling symlink at
+// frr.conf must be refused fail-closed without creating its target.
+func TestWriteManagedSection_RefusesDanglingSymlink(t *testing.T) {
 	dir := t.TempDir()
-	targetPath := filepath.Join(dir, "real-frr.conf") // does NOT exist yet
+	targetPath := filepath.Join(dir, "real-frr.conf") // does NOT exist
 	linkPath := filepath.Join(dir, "frr.conf")
 
 	if err := os.Symlink(targetPath, linkPath); err != nil {
@@ -1445,24 +1444,20 @@ func TestWriteManagedSection_DanglingSymlink(t *testing.T) {
 	}
 
 	m := &Manager{frrConf: linkPath}
-	if err := m.writeManagedSection("ip route 10.0.0.0/8 192.168.1.1\n"); err != nil {
-		t.Fatal(err)
+	if err := m.writeManagedSection("ip route 10.0.0.0/8 192.168.1.1\n"); err == nil {
+		t.Fatal("writeManagedSection followed a dangling symlink; must refuse fail-closed (#19532)")
 	}
 
-	// The link must survive and now resolve to a created target.
+	// The link must remain and the target must NOT be created.
 	fi, err := os.Lstat(linkPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if fi.Mode()&os.ModeSymlink == 0 {
-		t.Errorf("dangling symlink was replaced by a regular file")
+		t.Errorf("dangling symlink entry was replaced during refusal")
 	}
-	data, err := os.ReadFile(targetPath)
-	if err != nil {
-		t.Fatalf("symlink target was not created: %v", err)
-	}
-	if !strings.Contains(string(data), "192.168.1.1") {
-		t.Errorf("write did not reach the dangling-symlink target:\n%s", string(data))
+	if _, err := os.Lstat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink target was created: %v", err)
 	}
 }
 

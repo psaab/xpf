@@ -58,7 +58,7 @@ decides the writer:
 
 | Class | Writer | Examples |
 |---|---|---|
-| DurableState | `WriteFileDurable` | active config, rollback slot 1, rescue config, `master.key`, DHCPv6 DUID, `frr.conf`, `/etc/hostname`, sudoers + `authorized_keys`, TLS cert + key, lifeline record, provisioned-users marker |
+| DurableState | `WriteFileDurable` (except `frr.conf`: `pkg/frr`'s descriptor-bound `O_NOFOLLOW` `writeFRRConfAt19532` using `fsatomic.TempPrefix` and `*fsatomic.PostRenameSyncError`, #19532) | active config, rollback slot 1, rescue config, `master.key`, DHCPv6 DUID, `frr.conf`, `/etc/hostname`, sudoers + `authorized_keys`, TLS cert + key, lifeline record, provisioned-users marker |
 | AtomicGeneratedConfig | `WriteFileAtomic` | swanctl conf, Kea configs, networkd `.link`/`.network`, rollback slots 2..N, sshd/rsyslog/chrony drop-ins, `ssh_known_hosts`, `/etc/timezone`, `/etc/resolv.conf` |
 | BestEffortKernelKnob | `WriteKernelKnob` / `KernelKnobs` (direct write inside `pkg/fsatomic` only) | procfs/sysfs knobs (rename impossible there); the `/etc/resolv.conf` bind-mount in-place fallback (EXDEV/EBUSY) |
 | DurableNamespace | `RemoveDurable` (single-file unlink) or batched renames/unlinks followed by ONE `SyncDir` | single-file durable sidecar removals (`confirm.json`, `rescue.conf`, reset handoff, teardown/closeout/unshared/staging markers); audit-journal segment rotation, local-log and flow-trace rotation, CLI monitor trace rotation |
@@ -79,7 +79,11 @@ pay an fsync; fsync costs land only on operator-paced commit paths.
 - `WithResolveSymlinks()` — write through a symlink to its resolved
   target (dangling links resolve to their destination); the durable
   dir-fsync targets the resolved parent. Without it, a symlinked target
-  is replaced by a regular file.
+  is replaced by a regular file. **Security warning (#19532):** never use
+  `WithResolveSymlinks()` when the parent directory is writable by a
+  less-privileged user (such as `/etc/frr`, owned by `frr:frr`); `pkg/frr`
+  no longer uses this option and uses descriptor-bound `O_NOFOLLOW`
+  primitives instead.
 - `WithOwner(uid, gid)` (#1916) — fchown the temp fd to a specific
   user/group BEFORE the rename, so the new inode is installed
   already-correctly-owned with no post-rename chown race. Required for
@@ -90,10 +94,6 @@ pay an fsync; fsync costs land only on operator-paced commit paths.
   `lookupUIDGID`, never `os/user`).
   - **Precedence vs `WithPreserveExisting`**: if both are set, owner =
     `WithOwner`'s, mode = preserved-existing's capped at `perm` (#16046).
-
-`WithPreserveExisting()` + `WithResolveSymlinks()` together reproduce
-`pkg/frr`'s `atomicWriteFile` (#1883) semantics, which this package lifted;
-FRR now delegates here.
 
 ## Deliberate non-features
 
