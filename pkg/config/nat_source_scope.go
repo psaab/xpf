@@ -98,36 +98,64 @@ func canonicalPoolAddressHint(addr string) string {
 	return candidate
 }
 
-// NAT context-specificity tiers (#4161). LOWER = more specific = higher
-// precedence, matching Junos rule-set selection (interface most specific).
+// NAT context-specificity tiers (#4161, #19254). LOWER = more specific =
+// higher precedence, matching Junos rule-set selection (interface most
+// specific).
 //
 // The SourceNATTier* names are retained for the source-NAT API; the same
-// values also rank destination- and static-NAT `from` contexts.
+// single-axis values also rank destination- and static-NAT `from` contexts.
 const (
 	SourceNATTierInterface       = 0
 	SourceNATTierZone            = 1
 	SourceNATTierRoutingInstance = 2
 	SourceNATTierUnscoped        = 3
+
+	// sourceNATScopeTierStride is the radix used to pack the Junos SRX
+	// lexicographic (to-tier, from-tier) source-NAT rule-set precedence rank
+	// into one integer: rank = to*sourceNATScopeTierStride + from (#19254).
+	sourceNATScopeTierStride = SourceNATTierUnscoped + 1
 )
 
-// SourceNATScopeTier returns the Junos context-specificity tier of a source-NAT
-// rule-set's from/to scope (#4161). A rule-set may carry both a `from` and a
-// `to` context, and they may be of different kinds; either context narrows the
-// match, so the MORE-SPECIFIC of the two governs the rule-set's precedence:
-// tier = MIN(from-tier, to-tier). This MIN default is the vSRX-pinned semantic
-// (confirmed by the L-9 overlap tests).
+// sourceNATScopeRank combines single-axis from- and to-context specificity
+// tiers into the Junos SRX lexicographic (to-tier, from-tier) source-NAT
+// rule-set precedence rank (#19254). LOWER = more specific = higher
+// precedence.
 //
-// TWO callers share it so they cannot drift (#6812 F3):
+// Per Junos SRX source-NAT rule-set precedence, destination (`to`) context
+// dominates source (`from`) context, with interface (0) > zone (1) >
+// routing-instance (2) > unscoped (3) on each axis:
+//
+//	to=interface        (0): from=interface (0), zone (1), ri (2), unscoped (3)
+//	to=zone             (1): from=interface (4), zone (5), ri (6), unscoped (7)
+//	to=routing-instance (2): from=interface (8), zone (9), ri (10), unscoped (11)
+//	to=unscoped         (3): from=interface (12), zone (13), ri (14), unscoped (15)
+//
+// On the 3x3 scoped matrix (interface/zone/routing-instance on each axis),
+// this reproduces the documented 9-row Junos priority table monotonically.
+func sourceNATScopeRank(fromTier, toTier int) int {
+	return toTier*sourceNATScopeTierStride + fromTier
+}
+
+// SourceNATScopeTier returns the Junos SRX context-specificity precedence rank
+// of a source-NAT rule-set's from/to scope (#4161, #19254): lexicographic
+// (to-tier, from-tier) = to*4 + from, where destination (`to`) context
+// dominates source (`from`) context and each axis ranks interface (0) < zone
+// (1) < routing-instance (2) < unscoped (3). Equal ranks preserve config
+// declaration order via sort.SliceStable.
+//
+// TWO callers share this single definition so they cannot drift (#6812 F3,
+// #19254):
 //
 //  1. the userspace snapshot builder STABLE-SORTS its emitted rules by this
-//     tier (pkg/dataplane/userspace/nat_source.go), which is the order the Rust
-//     allocator resolver walks — exactly so on a first apply; on a re-apply it
-//     reserves the REUSED allocator keys before walking the remainder in slice
-//     order, a difference that provably cannot change which pools live (see the
-//     ORDER note on SourceNATAggregateOverBudgetPools); and
+//     rank via SourceNATScopeTierWire (pkg/dataplane/userspace/nat_source.go),
+//     which is the order the Rust allocator resolver walks — exactly so on a
+//     first apply; on a re-apply it reserves the REUSED allocator keys before
+//     walking the remainder in slice order, a difference that provably cannot
+//     change which pools live (see the ORDER note on
+//     SourceNATAggregateOverBudgetPools); and
 //  2. sourceNATAggregateReferencedCharges walks referenced pools in this same
-//     order, so the pool Go admits first is the pool the dataplane charges
-//     first.
+//     order via natRuleSetScopeTier, so the pool Go admits first is the pool
+//     the dataplane charges first.
 //
 // (2) is the #6812 F3 fix. The walk previously ordered rule-sets by NAME, which
 // is neither the emitted order nor any Junos semantic: with two pools that each
@@ -139,10 +167,7 @@ const (
 func SourceNATScopeTier(fromIface, fromZone, fromRI, toIface, toZone, toRI string) int {
 	from := NATContextScopeTier(fromIface, fromZone, fromRI)
 	to := NATContextScopeTier(toIface, toZone, toRI)
-	if to < from {
-		return to
-	}
-	return from
+	return sourceNATScopeRank(from, to)
 }
 
 // SourceNATScopeTierScoped is SourceNATScopeTier for callers holding
@@ -159,19 +184,28 @@ func SourceNATScopeTierScoped(fromIface, fromZone, fromRI string, fromDefault bo
 	if toDefault && to > SourceNATTierRoutingInstance {
 		to = SourceNATTierRoutingInstance
 	}
-	if to < from {
-		return to
-	}
-	return from
+	return sourceNATScopeRank(from, to)
+}
+
+// SourceNATScopeTierWire is SourceNATScopeTier for callers holding lowered
+// wire context strings (post-#16604, where NATDefaultRoutingInstanceWire marks
+// an explicit `routing-instance default` scope). The userspace snapshot
+// builder delegates here so builder emission order and the #6812 aggregate
+// pool budget walk share ONE canonical ranking helper (#19254).
+func SourceNATScopeTierWire(fromIface, fromZone, fromRI, toIface, toZone, toRI string) int {
+	from := NATContextScopeTierWire(fromIface, fromZone, fromRI)
+	to := NATContextScopeTierWire(toIface, toZone, toRI)
+	return sourceNATScopeRank(from, to)
 }
 
 // natRuleSetScopeTier is SourceNATScopeTier over a rule-set, nil-safe. A nil
-// rule-set sorts LAST (the budget walk skips it); it can never outrank a real
-// rule-set for a budget slot. #16604: explicit-master flags rank at the
-// routing-instance tier via SourceNATScopeTierScoped.
+// rule-set sorts LAST (strictly after the unscoped/unscoped rank 15; the
+// budget walk skips it); it can never outrank a real rule-set for a budget
+// slot. #16604: explicit-master flags rank at the routing-instance tier via
+// SourceNATScopeTierScoped.
 func natRuleSetScopeTier(rs *NATRuleSet) int {
 	if rs == nil {
-		return SourceNATTierUnscoped + 1
+		return sourceNATScopeTierStride * sourceNATScopeTierStride
 	}
 	return SourceNATScopeTierScoped(
 		rs.FromInterface, rs.FromZone, rs.FromRoutingInstance, rs.FromRoutingInstanceDefault,

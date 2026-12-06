@@ -1,12 +1,13 @@
-// #4161 (fable-review-164 M-3, paired L-9 test-gap): source-NAT rule-set
-// precedence is Junos MOST-SPECIFIC-SCOPE-WINS, not config-order first-match.
-// These tests pin the tier ordering (interface > zone > routing-instance >
-// unscoped), the same-tier config-order tie-break, the from-vs-to MIN(tier)
-// combination edge, and the single-scope identity case. The Rust matcher
-// (userspace-dp/src/nat/source.rs) is first-match on slice order, so the Go
-// snapshot builder STABLE-sorts the emitted snapshot by context tier and the
-// FIRST matching rule becomes the most-specific one — meaning these
-// emission-order assertions ARE the precedence assertions.
+// #4161 (fable-review-164 M-3, paired L-9 test-gap) & #19254: source-NAT
+// rule-set precedence is Junos MOST-SPECIFIC-SCOPE-WINS in lexicographic
+// (to-tier, from-tier) order, not config-order first-match. These tests pin
+// the tier ordering (interface > zone > routing-instance > unscoped on each
+// axis, destination dominating source), the same-tier config-order tie-break,
+// the to-vs-from combination edge, and the single-scope identity case. The
+// Rust matcher (userspace-dp/src/nat/source/match_rules.rs) is first-match on
+// slice order, so the Go snapshot builder STABLE-sorts the emitted snapshot by
+// context rank and the FIRST matching rule becomes the most-specific one —
+// meaning these emission-order assertions ARE the precedence assertions.
 //
 // RED-on-revert: reverting the sort.SliceStable in
 // buildSourceNATSnapshotsWithFeeds turns
@@ -58,38 +59,40 @@ func snatOrder(t *testing.T, sets ...*config.NATRuleSet) []string {
 	return names
 }
 
-// TestSourceNATScopeTierValue pins the pure tier function: interface=0, zone=1,
-// routing-instance=2, unscoped=3, and MIN(from,to) when both contexts are set.
+// TestSourceNATScopeTierValue pins the pure rank function (#4161, #19254):
+// lexicographic (to-tier, from-tier) = to*4 + from with interface=0, zone=1,
+// routing-instance=2, unscoped=3 on each axis.
 func TestSourceNATScopeTierValue(t *testing.T) {
+	rank := func(to, from int) int { return to*(snatTierUnscoped+1) + from }
 	cases := []struct {
 		name string
 		snap SourceNATRuleSnapshot
 		want int
 	}{
-		{"interface-from", SourceNATRuleSnapshot{FromInterface: "ge-0/0/1.0"}, snatTierInterface},
-		{"interface-to", SourceNATRuleSnapshot{ToInterface: "ge-0/0/2.0"}, snatTierInterface},
-		{"zone-from", SourceNATRuleSnapshot{FromZone: "trust"}, snatTierZone},
-		{"zone-to", SourceNATRuleSnapshot{ToZone: "untrust"}, snatTierZone},
-		{"ri-from", SourceNATRuleSnapshot{FromRoutingInstance: "VR1"}, snatTierRoutingInstance},
-		{"ri-to", SourceNATRuleSnapshot{ToRoutingInstance: "VR1"}, snatTierRoutingInstance},
-		{"unscoped", SourceNATRuleSnapshot{}, snatTierUnscoped},
+		{"interface-from", SourceNATRuleSnapshot{FromInterface: "ge-0/0/1.0"}, rank(snatTierUnscoped, snatTierInterface)},
+		{"interface-to", SourceNATRuleSnapshot{ToInterface: "ge-0/0/2.0"}, rank(snatTierInterface, snatTierUnscoped)},
+		{"zone-from", SourceNATRuleSnapshot{FromZone: "trust"}, rank(snatTierUnscoped, snatTierZone)},
+		{"zone-to", SourceNATRuleSnapshot{ToZone: "untrust"}, rank(snatTierZone, snatTierUnscoped)},
+		{"ri-from", SourceNATRuleSnapshot{FromRoutingInstance: "VR1"}, rank(snatTierUnscoped, snatTierRoutingInstance)},
+		{"ri-to", SourceNATRuleSnapshot{ToRoutingInstance: "VR1"}, rank(snatTierRoutingInstance, snatTierUnscoped)},
+		{"unscoped", SourceNATRuleSnapshot{}, rank(snatTierUnscoped, snatTierUnscoped)},
 		// Wildcard / match-any is the EMPTY zone string (what the compiler
 		// emits for an absent from/to clause, compiler_nat.go collectNATScopes
 		// {kind:"zone", value:""}) — tiers UNSCOPED, so a match-any rule-set
 		// loses to any specifically-scoped one. This is the same shape as the
 		// bare `unscoped` case above but named to pin the wildcard==empty
 		// contract explicitly.
-		{"empty-zone-wildcard-is-unscoped", SourceNATRuleSnapshot{FromZone: "", ToZone: ""}, snatTierUnscoped},
+		{"empty-zone-wildcard-is-unscoped", SourceNATRuleSnapshot{FromZone: "", ToZone: ""}, rank(snatTierUnscoped, snatTierUnscoped)},
 		// A literal zone NAMED "any" is a SPECIFIC zone, NOT a wildcard: it
 		// tiers as ZONE (1), consistent with the Rust scope_matches treating a
 		// non-empty from_zone literally. Guards against a future change that
 		// wrongly special-cases "any" as a wildcard (which would make it
 		// tier-unscoped and diverge from the matcher).
-		{"literal-zone-any-is-zone", SourceNATRuleSnapshot{FromZone: "any"}, snatTierZone},
-		// from-vs-to = MIN: from zone (1) + to interface (0) => 0.
-		{"from-zone-to-interface-min0", SourceNATRuleSnapshot{FromZone: "trust", ToInterface: "ge-0/0/2.0"}, snatTierInterface},
-		// from routing-instance (2) + to zone (1) => 1.
-		{"from-ri-to-zone-min1", SourceNATRuleSnapshot{FromRoutingInstance: "VR1", ToZone: "untrust"}, snatTierZone},
+		{"literal-zone-any-is-zone", SourceNATRuleSnapshot{FromZone: "any"}, rank(snatTierUnscoped, snatTierZone)},
+		// Lexicographic (to, from): from zone (1) + to interface (0) => 0*4 + 1 = 1.
+		{"from-zone-to-interface", SourceNATRuleSnapshot{FromZone: "trust", ToInterface: "ge-0/0/2.0"}, rank(snatTierInterface, snatTierZone)},
+		// Lexicographic (to, from): from routing-instance (2) + to zone (1) => 1*4 + 2 = 6.
+		{"from-ri-to-zone", SourceNATRuleSnapshot{FromRoutingInstance: "VR1", ToZone: "untrust"}, rank(snatTierZone, snatTierRoutingInstance)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -180,17 +183,17 @@ func TestSourceNATScopeSameTierMultiRuleStaysContiguous(t *testing.T) {
 	}
 }
 
-// TestSourceNATScopeFromVsToMinTierWins pins the from-vs-to combination edge:
-// a rule-set scoped `from zone trust` AND `to interface ge-0/0/2` is ranked by
-// the MORE-specific of the two contexts (interface, tier 0), so it wins over a
-// pure zone-scoped rule (tier 1) even when declared later.
+// TestSourceNATScopeFromVsToMinTierWins pins the to-vs-from combination edge:
+// a rule-set scoped `from zone trust` AND `to interface ge-0/0/2` outranks a
+// `from zone trust` (to unscoped) rule-set under lexicographic (to, from)
+// precedence even when declared later (#4161, #19254).
 func TestSourceNATScopeFromVsToMinTierWins(t *testing.T) {
 	order := snatOrder(t,
 		snatRuleSet("rs-zone-only", "trust", "", "", "", "", ""),
 		snatRuleSet("rs-zone-and-egress-if", "trust", "", "", "ge-0/0/2.0", "", ""),
 	)
 	if order[0] != "rs-zone-and-egress-if" {
-		t.Fatalf("from-vs-to MIN(tier): a to-interface context must rank a rule above a pure-zone rule; got %v, want rs-zone-and-egress-if first", order)
+		t.Fatalf("(to, from) precedence: a to-interface context must rank a rule above a from-zone-only rule; got %v, want rs-zone-and-egress-if first", order)
 	}
 }
 

@@ -28,8 +28,9 @@ func TestNATDefaultRoutingInstanceLowers16604(t *testing.T) {
 	if rs.FromRoutingInstance != "cust-a" || rs.FromRoutingInstanceDefault {
 		t.Fatalf("from scope = %q default=%v, want cust-a/false", rs.FromRoutingInstance, rs.FromRoutingInstanceDefault)
 	}
-	if got := natRuleSetScopeTier(rs); got != SourceNATTierRoutingInstance {
-		t.Fatalf("tier = %d, want routing-instance tier %d", got, SourceNATTierRoutingInstance)
+	wantRank := sourceNATScopeRank(SourceNATTierRoutingInstance, SourceNATTierRoutingInstance)
+	if got := natRuleSetScopeTier(rs); got != wantRank {
+		t.Fatalf("tier = %d, want (to=ri, from=ri) rank %d", got, wantRank)
 	}
 	if wire := NATRoutingInstanceScopeWire(cfg, rs.ToRoutingInstance, rs.ToRoutingInstanceDefault); wire != NATDefaultRoutingInstanceWire {
 		t.Fatalf("wire = %q, want token", wire)

@@ -332,32 +332,39 @@ func buildSourceNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map[stri
 			})
 		}
 	}
-	// #4161: Junos source-NAT rule-set precedence is MOST-SPECIFIC-SCOPE-WINS,
-	// not config-order first-match. Among overlapping rule-sets whose scopes
-	// all match a flow, Junos selects by the specificity of the match context
-	// — interface > zone > routing-instance (interface most specific) — and
-	// only then applies within-set rule order. The Rust matcher
-	// (userspace-dp/src/nat/source.rs match_source_nat_result_for_tuple) is
-	// first-match on slice order, so we make "first match" == "most-specific
-	// match" by STABLE-sorting the emitted snapshot by context tier here. A
-	// stable sort keeps config order WITHIN a tier (Junos within-rule-set order
-	// plus equal-specificity rule-set-definition order) and keeps each
-	// rule-set's rules contiguous, so rule-sets never interleave. The tier is a
-	// pure function of the six scope fields already stamped above — no new wire
+	// #4161/#19254: Junos SRX source-NAT rule-set precedence is
+	// MOST-SPECIFIC-SCOPE-WINS in lexicographic (to-tier, from-tier) order, not
+	// config-order first-match. Among overlapping rule-sets whose scopes all
+	// match a flow, destination (`to`) context dominates source (`from`)
+	// context, with interface > zone > routing-instance > unscoped on each
+	// axis, and only then does within-set rule order apply. The Rust matcher
+	// (userspace-dp/src/nat/source/match_rules.rs
+	// match_source_nat_result_for_tuple) is first-match on slice order, so we
+	// make "first match" == "most-specific match" by STABLE-sorting the emitted
+	// snapshot by (to-tier, from-tier) rank here. A stable sort keeps config
+	// order WITHIN an equal (to, from) rank (Junos within-rule-set order plus
+	// equal-specificity rule-set-definition order) and keeps each rule-set's
+	// rules contiguous, so rule-sets never interleave. The rank is a pure
+	// function of the six scope fields already stamped above — no new wire
 	// plumbing (they were carried since #3096). This is why the Rust first-match
-	// loop is deliberately left unchanged: it reads a pre-tiered Vec.
+	// loop is deliberately left unchanged: it reads a pre-ranked Vec.
 	//
-	// Scope note: destination NAT and static NAT use this same hierarchy. Their
-	// builders stable-sort by the single `from` context; the dataplane matchers
-	// independently apply it so direct snapshots and older helpers agree.
+	// Scope note: destination NAT and static NAT carry only a `from` context
+	// and use the single-axis interface > zone > routing-instance > unscoped
+	// hierarchy. Their builders stable-sort by that `from` context; the
+	// dataplane matchers independently apply it so direct snapshots and older
+	// helpers agree.
 	sort.SliceStable(out, func(i, j int) bool {
 		return sourceNATScopeTier(out[i]) < sourceNATScopeTier(out[j])
 	})
 	return out
 }
 
-// Source-NAT context-specificity tiers (#4161). LOWER = more specific = higher
-// precedence, matching Junos rule-set selection (interface most specific).
+// Single-axis source-NAT context-specificity tiers (#4161, #19254). LOWER =
+// more specific = higher precedence, matching Junos rule-set selection
+// (interface most specific). sourceNATScopeTier combines these into the
+// lexicographic (to-tier, from-tier) composite rank via
+// config.SourceNATScopeTierWire.
 //
 // #6812 F3: the tier definition moved to pkg/config (SourceNATScopeTier) so the
 // emission order here and the aggregate budget walk's first-fit order
@@ -370,19 +377,16 @@ const (
 	snatTierUnscoped        = config.SourceNATTierUnscoped
 )
 
-// sourceNATScopeTier returns the Junos context-specificity tier of a
-// source-NAT rule-set snapshot (#4161) — the MIN of its from- and to-context
-// tiers. The rule (including why an EMPTY context, not a zone literally named
-// "any", is the wildcard) lives on config.SourceNATScopeTier.
+// sourceNATScopeTier returns the Junos SRX context-specificity precedence rank
+// of a source-NAT rule-set snapshot (#4161, #19254) — lexicographic
+// (to-tier, from-tier), delegating to the single canonical wire helper
+// config.SourceNATScopeTierWire so builder emission order and the #6812
+// aggregate budget walk cannot diverge.
 func sourceNATScopeTier(s SourceNATRuleSnapshot) int {
-	// #16604: wire values — the explicit-master token ranks at the
-	// routing-instance tier via NATContextScopeTierWire.
-	from := config.NATContextScopeTierWire(s.FromInterface, s.FromZone, s.FromRoutingInstance)
-	to := config.NATContextScopeTierWire(s.ToInterface, s.ToZone, s.ToRoutingInstance)
-	if to < from {
-		return to
-	}
-	return from
+	return config.SourceNATScopeTierWire(
+		s.FromInterface, s.FromZone, s.FromRoutingInstance,
+		s.ToInterface, s.ToZone, s.ToRoutingInstance,
+	)
 }
 
 // natProtoAny is the source-NAT match-term protocol wildcard, mirroring the

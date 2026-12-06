@@ -820,7 +820,7 @@ var builderTierAxisExemptions6812 = mergeAxisExemptions6812(
 		"constant only in the tier where that scope axis is unset — interface-tier "+
 			"rule-sets carry no `from zone`, zone-tier ones no `from interface` — and "+
 			"GUARDED in the other tier, which is why the entry is not stale. Production "+
-			"can set both on one rule-set (the tier is the MIN of the two contexts), so "+
+			"can set both on one rule-set (the rank is lexicographic (to-tier, from-tier)), so "+
 			"within a tier this remains a hole.",
 		"Snapshot.FromZone", "Snapshot.FromInterface",
 	),

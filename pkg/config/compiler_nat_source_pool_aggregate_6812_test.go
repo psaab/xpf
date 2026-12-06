@@ -656,6 +656,7 @@ func TestAggregateFirstFitFollowsEmittedScopeOrder_6812(t *testing.T) {
 		"set security nat source pool big address 10.100.0.0/16",
 		"set security nat source pool big address 10.101.0.0/16",
 		"set security nat source rule-set zzz from interface ge-0/0/1.0",
+		"set security nat source rule-set zzz to zone untrust",
 		"set security nat source rule-set zzz rule r0 match source-address 10.0.0.0/24",
 		"set security nat source rule-set zzz rule r0 then source-nat pool small",
 		"set security nat source pool small address 10.200.0.0/16",

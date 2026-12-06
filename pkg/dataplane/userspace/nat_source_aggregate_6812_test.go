@@ -550,6 +550,7 @@ func TestSnapshotPoisonFollowsEmittedScopeOrder_6812(t *testing.T) {
 		"set security nat source pool big address 10.100.0.0/16",
 		"set security nat source pool big address 10.101.0.0/16",
 		"set security nat source rule-set zzz from interface ge-0/0/1.0",
+		"set security nat source rule-set zzz to zone untrust",
 		"set security nat source rule-set zzz rule r0 match source-address 10.0.0.0/24",
 		"set security nat source rule-set zzz rule r0 then source-nat pool small",
 		"set security nat source pool small address 10.200.0.0/16",
@@ -923,7 +924,9 @@ func TestBuilderEmittedOrderIsStableWithinATier_6812(t *testing.T) {
 	// permutation had to reach. Not tautological: `out` is what the production
 	// sort produced, and only its INPUT order is shared with this.
 	var wantRefs []string
-	for _, tier := range []int{snatTierInterface, snatTierZone} {
+	ifaceRank := config.SourceNATScopeTier("ge-0/0/0.0", "", "", "", "", "")
+	zoneRank := config.SourceNATScopeTier("", "trust0", "", "", "", "")
+	for _, tier := range []int{ifaceRank, zoneRank} {
 		for k, pool := range declaredPools {
 			if declared[k] == tier {
 				wantRefs = append(wantRefs, pool)
