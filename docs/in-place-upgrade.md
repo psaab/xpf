@@ -428,6 +428,52 @@ same-tag cut replaces the committed predecessor, its committed stamp is
 preserved only if all managed binaries match the pinned source; changed bytes
 are marked non-committed before the replacement.
 
+#### Recovering a parked HA forward rolling cut (#19289)
+
+When `xpfd upgrade --rolling` fails after `STOP` — either during `FLIP`
+(journal parked at `STOPPED`, unit stopped) or during `START` /
+`HelperHealthy` (journal parked at `FLIPPED`, unit stopped or running an
+unverified/unhealthy target) — HA disables auto-rollback and preserves the
+journal for operator-driven recovery. Run:
+
+```
+xpfd upgrade --rollback --rolling [--target <previous-version>]
+```
+
+On a parked `STOPPED` or `FLIPPED` forward journal, `xpfd upgrade --rollback
+--rolling`:
+
+- validates the recorded `PreviousVersion`, cut-boundary `DBSnapshotPath`,
+  and envelope compatibility, and adopts the journal into `ROLLINGBACK`
+  (`OperatorRollback: true`);
+- requires `--target` (when specified) to match the journal's
+  `PreviousVersion` — any mismatched target, missing/incompatible snapshot,
+  non-restorable target, or non-parked in-flight state (`STAGED`,
+  `PREFLIGHT`, `COPIED`, `VERIFIED`, `STARTED`, `COMMITTED`) is refused
+  fail-closed, as is bare standalone `xpfd upgrade --rollback`;
+- skips pre-demotion cluster gRPC preflight and `ForceSecondary` drain when
+  the local unit is stopped (`STOPPED`, failed `StartUnit`, or a resumed
+  `ROLLINGBACK` crash with the unit down) or when a running parked `FLIPPED` /
+  resumed `ROLLINGBACK` daemon explicitly confirms via local HA state
+  (`LocalAllSecondary`) that the peer is alive and owns every non-disabled
+  redundancy group while local is `SECONDARY` / `SECONDARY_HOLD` (or
+  `DISABLED`), without requiring `SyncEstablished`. Any local gRPC failure
+  while the unit is still running **fails closed** and refuses to stop an
+  uninspected daemon that could be forwarding primary traffic (inspect cluster
+  ownership, stop a wedged non-forwarding unit with `systemctl stop
+  <unit>.service`, then re-run `xpfd upgrade --rollback --rolling`). If the
+  running daemon is not proven passive on every RG (e.g., `PRIMARY`,
+  `UNKNOWN`, `LOST`, empty RG list, or dead peer), or if `STOPPED` finds the
+  previous version running again, the full pre-demotion preflight and drain
+  run before `StopUnit`;
+- runs the binary+DB-atomic rollback (retaining the failed runtime's live DB
+  at `<ConfigDBDir>.old`), starts `PreviousVersion`, confirms `HelperHealthy`,
+  clears the journal, waits for session sync, and completes `rejoinAndConfirm`.
+- If the rollback itself is interrupted mid-flight, re-running
+  `xpfd upgrade --rollback --rolling` resumes the `ROLLINGBACK` journal
+  idempotently without re-restoring an already-restored DB or clobbering
+  `<ConfigDBDir>.old`.
+
 Booting from a text config such as `/etc/xpf/xpf.conf` after removing the
 config DB is **not** a rollback success: it does not restore the committed DB
 or prove forwarding. Restore the compatible snapshot and complete the guarded

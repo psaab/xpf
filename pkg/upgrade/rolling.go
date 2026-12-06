@@ -3,6 +3,7 @@ package upgrade
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -168,6 +169,12 @@ type RollingCluster interface {
 	// LocalPrimary reports whether the local node currently owns the RGs
 	// (used by the controlled-promotion forward-verify).
 	LocalPrimary() (bool, error)
+	// LocalAllSecondary reports whether the peer is alive, at least one RG is
+	// configured, and every configured RG is explicitly non-forwarding
+	// (DISABLED, or local SECONDARY/SECONDARY_HOLD with peer PRIMARY). Fails
+	// closed on empty RG lists, dead peer, or any PRIMARY/UNKNOWN/LOST RG,
+	// without requiring SyncEstablished (#19289).
+	LocalAllSecondary() (bool, error)
 	// LocalRejoinComplete reports whether the local node has actually
 	// resumed election eligibility for EVERY configured redundancy group
 	// after ResetFailover — i.e. no configured RG is still held in the
@@ -402,10 +409,97 @@ func RunRollingRollback(r *Runner, cfg Config, target string) error {
 	})
 }
 
+// exeMatchesVersion reports whether exe resolves to versions/<ver>/xpfd.
+func (r *Runner) exeMatchesVersion(exe, ver string) bool {
+	if exe == "" || ver == "" {
+		return false
+	}
+	want := filepath.Clean(filepath.Join(r.versionDir(ver), "xpfd"))
+	if filepath.Clean(exe) == want {
+		return true
+	}
+	if evalExe, err := filepath.EvalSymlinks(exe); err == nil {
+		if evalWant, werr := filepath.EvalSymlinks(want); werr == nil {
+			return evalExe == evalWant
+		}
+	}
+	return false
+}
+
+// rollingRollbackNeedsDrain reports whether runRollingRollbackWith must run the
+// pre-demotion cluster preflight and ForceSecondary drain before invoking
+// RollbackTo (#19289).
+//
+//   - Fresh rollback (StateInit): ALWAYS drain — the local node is live and
+//     may own primary RGs.
+//   - Parked HA forward cut (StateStopped / StateFlipped) or resumed rollback
+//     (StateRollingBack):
+//     1. When the unit is stopped (RunningUnitExe empty / ENOENT), local gRPC
+//     is unreachable and the node is not forwarding, so skip pre-demotion
+//     cluster RPCs and drain.
+//     2. When the unit IS running:
+//   - If StateStopped and the running binary is PreviousVersion (operator
+//     or reboot restarted the known-good daemon), run the full pre-demotion
+//     preflight and drain.
+//   - Otherwise, query the fail-closed LocalAllSecondary() predicate. Any
+//     local gRPC error FAILS CLOSED (never stop an uninspected running
+//     daemon that could be forwarding primary traffic; direct the operator
+//     to inspect and explicitly `systemctl stop <unit>.service` first).
+//   - Only when LocalAllSecondary() explicitly confirms the peer is alive
+//     and owns every non-disabled RG while local is SECONDARY/SECONDARY_HOLD
+//     (or DISABLED) may we skip pre-demotion SyncEstablished/ForceSecondary
+//     drain; any PRIMARY, UNKNOWN, LOST, empty-RG, or dead-peer state runs
+//     the full pre-demotion preflight and drain.
+func rollingRollbackNeedsDrain(r *Runner, cl RollingCluster, j *Journal) (bool, error) {
+	if j == nil || j.State == StateInit {
+		return true, nil
+	}
+	if !isParkedForwardRollbackState(j.State) && j.State != StateRollingBack {
+		return true, nil
+	}
+	exe, err := r.cfg.Sys.RunningUnitExe(r.cfg.Unit)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// MainPID exited between systemctl show and /proc/<pid>/exe
+			// readlink: the unit is not running.
+			r.logf("rolling rollback: %s journal (%s -> %s); unit process exited while inspecting state, skipping pre-demotion cluster drain",
+				j.State, j.TargetVersion, j.PreviousVersion)
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect unit state before %s rollback recovery: %w", j.State, err)
+	}
+	if exe == "" {
+		r.logf("rolling rollback: %s journal (%s -> %s); unit is stopped, skipping pre-demotion cluster drain",
+			j.State, j.TargetVersion, j.PreviousVersion)
+		return false, nil
+	}
+	if j.State == StateStopped && r.exeMatchesVersion(exe, j.PreviousVersion) {
+		r.logf("rolling rollback: parked %s forward journal (%s -> %s); unit is running previous version %s, running pre-demotion cluster drain first",
+			j.State, j.TargetVersion, j.PreviousVersion, j.PreviousVersion)
+		return true, nil
+	}
+	passive, perr := cl.LocalAllSecondary()
+	if perr != nil {
+		return false, fmt.Errorf("cannot verify HA state of running daemon (%s) while recovering %s journal (%s -> %s): %w; refusing to stop an uninspected running daemon that may be forwarding primary traffic — verify the peer owns all redundancy groups, stop the wedged unit (`systemctl stop %s.service`), and re-run `xpfd upgrade --rollback --rolling`",
+			exe, j.State, j.TargetVersion, j.PreviousVersion, perr, r.cfg.Unit)
+	}
+	if passive {
+		r.logf("rolling rollback: %s journal (%s -> %s); local node is explicitly confirmed secondary with peer primary on every RG, skipping pre-demotion cluster drain",
+			j.State, j.TargetVersion, j.PreviousVersion)
+		return false, nil
+	}
+	r.logf("rolling rollback: %s journal (%s -> %s); running daemon is not confirmed secondary on every RG, running pre-demotion cluster drain first",
+		j.State, j.TargetVersion, j.PreviousVersion)
+	return true, nil
+}
+
 // runRollingRollbackWith is the testable HA rollback core. It performs the
 // rollback-specific restorable/snapshot/envelope gate before demoting the
 // local node, then mirrors the forward rolling sequence around the destructive
-// rollback cut.
+// rollback cut. When adopting a parked post-STOP HA forward journal
+// (StateStopped / StateFlipped) or resuming a stopped StateRollingBack
+// journal (#19289), pre-demotion cluster RPCs and drain are skipped unless a
+// running daemon still owns primary RGs.
 func runRollingRollbackWith(r *Runner, cl RollingCluster, rc RollingConfig, target string) error {
 	r.resetCommittedCut()
 	rc.withDefaults()
@@ -417,86 +511,92 @@ func runRollingRollbackWith(r *Runner, cl RollingCluster, rc RollingConfig, targ
 	// rollback plan gate plus the peer/sync/compat/readiness gates below.
 	// (RollbackTo re-runs the plan/envelope gate after the drain; fresh-plan
 	// refusals there fail back via the sentinel — see the post-drain call.)
-	plan, _, err := r.rollbackInvocationPlan(target)
+	plan, j, err := r.rollbackInvocationPlan(target, true)
 	if err != nil {
 		return fmt.Errorf("rolling rollback: %w", err)
 	}
 
-	alive, err := cl.PeerAlive()
+	needsDrain, err := rollingRollbackNeedsDrain(r, cl, j)
 	if err != nil {
-		return fmt.Errorf("rolling rollback: check peer alive: %w", err)
+		return fmt.Errorf("rolling rollback: %w", err)
 	}
-	if !alive {
-		return fmt.Errorf("rolling rollback: peer is not alive — refusing to drain the only forwarding node; bring the peer up first")
-	}
-	synced, err := cl.SyncEstablished()
-	if err != nil {
-		return fmt.Errorf("rolling rollback: check session sync: %w", err)
-	}
-	if !synced {
-		return fmt.Errorf("rolling rollback: session sync not established — draining now would drop connections; aborting")
-	}
-	// #14991: the rollback TARGET binary (versions/<to>/xpfd) is the build
-	// that must interoperate with the still-running peer after the cut —
-	// not the currently running local daemon the legacy checks below
-	// describe. Refuse before demotion when the target cannot prove
-	// compatibility, or when the peer's versions cannot be read cleanly.
-	if err := checkTargetCompatible(r, cl, filepath.Join(r.versionDir(plan.toVersion), "xpfd"), "rolling rollback"); err != nil {
-		return err
-	}
-	compat, err := cl.HAProtocolCompatible()
-	if err != nil {
-		return fmt.Errorf("rolling rollback: check HA protocol compatibility: %w", err)
-	}
-	if !compat {
-		return fmt.Errorf("rolling rollback: HA protocol is NOT compatible across the running pair; use image-replace")
-	}
-	syncOK, syncWhy, err := cl.SessionSyncWireCompatible()
-	if err != nil {
-		return fmt.Errorf("rolling rollback: check session-sync wire compatibility: %w", err)
-	}
-	if !syncOK {
-		return fmt.Errorf("rolling rollback: session-sync WIRE version is NOT compatible with the peer (%s); use image-replace", syncWhy)
-	}
-	ready, err := cl.PeerTakeoverReady()
-	if err != nil {
-		return fmt.Errorf("rolling rollback: check peer takeover readiness: %w", err)
-	}
-	if !ready {
-		return fmt.Errorf("rolling rollback: peer is NOT takeover-ready; aborting without draining")
-	}
+	if needsDrain {
+		alive, err := cl.PeerAlive()
+		if err != nil {
+			return fmt.Errorf("rolling rollback: check peer alive: %w", err)
+		}
+		if !alive {
+			return fmt.Errorf("rolling rollback: peer is not alive — refusing to drain the only forwarding node; bring the peer up first")
+		}
+		synced, err := cl.SyncEstablished()
+		if err != nil {
+			return fmt.Errorf("rolling rollback: check session sync: %w", err)
+		}
+		if !synced {
+			return fmt.Errorf("rolling rollback: session sync not established — draining now would drop connections; aborting")
+		}
+		// #14991: the rollback TARGET binary (versions/<to>/xpfd) is the build
+		// that must interoperate with the still-running peer after the cut —
+		// not the currently running local daemon the legacy checks below
+		// describe. Refuse before demotion when the target cannot prove
+		// compatibility, or when the peer's versions cannot be read cleanly.
+		if err := checkTargetCompatible(r, cl, filepath.Join(r.versionDir(plan.toVersion), "xpfd"), "rolling rollback"); err != nil {
+			return err
+		}
+		compat, err := cl.HAProtocolCompatible()
+		if err != nil {
+			return fmt.Errorf("rolling rollback: check HA protocol compatibility: %w", err)
+		}
+		if !compat {
+			return fmt.Errorf("rolling rollback: HA protocol is NOT compatible across the running pair; use image-replace")
+		}
+		syncOK, syncWhy, err := cl.SessionSyncWireCompatible()
+		if err != nil {
+			return fmt.Errorf("rolling rollback: check session-sync wire compatibility: %w", err)
+		}
+		if !syncOK {
+			return fmt.Errorf("rolling rollback: session-sync WIRE version is NOT compatible with the peer (%s); use image-replace", syncWhy)
+		}
+		ready, err := cl.PeerTakeoverReady()
+		if err != nil {
+			return fmt.Errorf("rolling rollback: check peer takeover readiness: %w", err)
+		}
+		if !ready {
+			return fmt.Errorf("rolling rollback: peer is NOT takeover-ready; aborting without draining")
+		}
 
-	r.logf("rolling: peer ready; forcing local secondary (rollback drain start)")
-	if err := cl.ForceSecondary(); err != nil {
-		return fmt.Errorf("rolling rollback: force secondary: %w", err)
-	}
-	if err := waitPredicate(rc, false, cl.DrainComplete); err != nil {
-		r.logf("rolling: rollback drain predicate not met within %s; resetting failover and aborting", rc.DrainDeadline)
-		if resetErr := cl.ResetFailover(); resetErr != nil {
-			return fmt.Errorf("rolling rollback: strong drain predicate not satisfied AND failback failed: %w", errors.Join(err, resetErr))
+		r.logf("rolling: peer ready; forcing local secondary (rollback drain start)")
+		if err := cl.ForceSecondary(); err != nil {
+			return fmt.Errorf("rolling rollback: force secondary: %w", err)
 		}
-		rejoined, rerr := cl.LocalRejoinComplete()
-		if rerr != nil || !rejoined {
-			return fmt.Errorf("rolling rollback: strong drain predicate not satisfied; failback acknowledged but local rejoin is not confirmed: %w", err)
+		if err := waitPredicate(rc, false, cl.DrainComplete); err != nil {
+			r.logf("rolling: rollback drain predicate not met within %s; resetting failover and aborting", rc.DrainDeadline)
+			if resetErr := cl.ResetFailover(); resetErr != nil {
+				return fmt.Errorf("rolling rollback: strong drain predicate not satisfied AND failback failed: %w", errors.Join(err, resetErr))
+			}
+			rejoined, rerr := cl.LocalRejoinComplete()
+			if rerr != nil || !rejoined {
+				return fmt.Errorf("rolling rollback: strong drain predicate not satisfied; failback acknowledged but local rejoin is not confirmed: %w", err)
+			}
+			return fmt.Errorf("rolling rollback: strong drain predicate not satisfied; aborted WITHOUT cutting: %w", err)
 		}
-		return fmt.Errorf("rolling rollback: strong drain predicate not satisfied; aborted WITHOUT cutting: %w", err)
+		r.logf("rolling: rollback drain complete (peer owns RGs, local backup, rg_active=false, sync clean)")
 	}
-	r.logf("rolling: rollback drain complete (peer owns RGs, local backup, rg_active=false, sync clean)")
 
 	// RollbackTo re-runs the envelope gate AFTER the drain above (the target
 	// binary's --capability-check executes inside validateRollbackPlan), so
 	// a transient exec failure refuses here on a healthy drained daemon.
 	// Fail FRESH-PLAN refusals back (sentinel); genuine failures after STOP
-	// or during a ROLLINGBACK resume stay passive for inspection (MINOR-3).
-	// A committed-then-deferred signal is the exception: RollbackTo proved
-	// the target is running, so complete sync/rejoin before surfacing it.
+	// or during a ROLLINGBACK/parked-forward resume stay passive for inspection
+	// (MINOR-3). A committed-then-deferred signal is the exception: RollbackTo
+	// proved the target is running, so complete sync/rejoin before surfacing it.
 	var committedDeferred *rollbackCommittedDeferredError
 	if err := r.RollbackTo(plan.toVersion, RollbackOptions{
 		ClusterCoordinated: true,
 		LockAlreadyHeld:    true,
 		SignalGuard:        rc.SignalGuard,
 	}); err != nil {
-		if errors.Is(err, errRollbackRefusedBeforeStop) {
+		if needsDrain && errors.Is(err, errRollbackRefusedBeforeStop) {
 			r.logf("rolling rollback: refused before STOP; resetting failover and aborting")
 			return failbackAfterRollbackRefusal(cl, err)
 		}
@@ -739,7 +839,7 @@ func runRollingWith(r *Runner, cl RollingCluster, rc RollingConfig) (err error) 
 				return failbackAfterPreStopRefusal(cl, cutErr)
 			}
 			return fmt.Errorf("rolling: single-node cut failed (HA rollback is "+
-				"operator-driven — inspect the node): %w", cutErr)
+				"operator-driven — inspect the node, or run `xpfd upgrade --rollback --rolling` to roll back): %w", cutErr)
 		}
 	}
 

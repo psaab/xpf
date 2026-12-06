@@ -392,3 +392,43 @@ func (g *grpcCluster) LocalPrimary() (bool, error) {
 	}
 	return false, nil
 }
+
+func (g *grpcCluster) LocalAllSecondary() (bool, error) {
+	st, err := g.haState()
+	if err != nil {
+		return false, err
+	}
+	return localAllSecondaryFromState(st), nil
+}
+
+// localAllSecondaryFromState reports whether the peer is alive, at least one
+// redundancy group is configured, and every redundancy group is explicitly in
+// a non-forwarding passive state: DISABLED, or local SECONDARY/SECONDARY_HOLD
+// with peer PRIMARY (#19289). Unlike drainCompleteFromState it does not
+// require SyncEstablished, so a parked unhealthy target or resumed rollback
+// whose helper failed to establish session sync can still be rolled back once
+// confirmed non-primary while the peer owns every RG. Fails closed on nil
+// state, dead peer, empty RG list, or any RG with local state PRIMARY,
+// UNKNOWN, or LOST.
+func localAllSecondaryFromState(st *pb.GetClusterHAStateResponse) bool {
+	if st == nil || !st.GetPeerAlive() {
+		return false
+	}
+	groups := st.GetRedundancyGroups()
+	if len(groups) == 0 {
+		return false
+	}
+	for _, rg := range groups {
+		switch rg.GetLocalState() {
+		case pb.RGNodeState_RG_NODE_STATE_DISABLED:
+			continue
+		case pb.RGNodeState_RG_NODE_STATE_SECONDARY, pb.RGNodeState_RG_NODE_STATE_SECONDARY_HOLD:
+			if rg.GetPeerState() != pb.RGNodeState_RG_NODE_STATE_PRIMARY {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}

@@ -53,6 +53,21 @@ type rollbackPlan struct {
 	snapshotDir string
 }
 
+// isParkedForwardRollbackState reports whether s is a post-STOP forward-cut
+// state that HA rolling upgrades deliberately park for operator-driven
+// rollback (SkipStartHealthRollback: flip failure -> StateStopped;
+// StartUnit/HelperHealthy failure -> StateFlipped; #19289).
+func isParkedForwardRollbackState(s State) bool {
+	return s == StateStopped || s == StateFlipped
+}
+
+// rollbackJournalPastStop reports whether a persisted journal already passed
+// StopUnit on a prior attempt, so a pending #16796 signal must defer to
+// completion instead of aborting with "the daemon was not stopped".
+func rollbackJournalPastStop(s State, allowParkedForward bool) bool {
+	return s == StateRollingBack || (allowParkedForward && isParkedForwardRollbackState(s))
+}
+
 // RollbackTo performs the operator-facing binary+DB atomic rollback. It is
 // deliberately separate from rollback(), which is the forward-cut failure
 // recovery path and receives a journal describing the failed cut. This method
@@ -66,12 +81,12 @@ type rollbackPlan struct {
 // undoing the operator rollback.
 func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 	r.resetCommittedCut()
-	// #16796: abort only before STOP. A ROLLINGBACK journal means a
-	// prior attempt may already have stopped the unit, so the signal
-	// check that can abort runs after the plan resolves (below); here
-	// only a fresh, never-stopped invocation aborts at entry.
+	// #16796: abort only before STOP. A ROLLINGBACK journal — or a parked
+	// post-STOP HA forward journal being adopted under ClusterCoordinated
+	// (#19289) — means a prior attempt already stopped the unit, so the signal
+	// check that can abort runs only for a fresh, never-stopped invocation.
 	if sig, abort := opts.SignalGuard.MayAbort(true); abort {
-		if lj, lerr := r.loadJournal(); lerr != nil || lj.State != StateRollingBack {
+		if lj, lerr := r.loadJournal(); lerr != nil || !rollbackJournalPastStop(lj.State, opts.ClusterCoordinated) {
 			return fmt.Errorf("upgrade --rollback: aborted by %s before STOP; the daemon was not stopped (#16796)", sig)
 		}
 	}
@@ -94,30 +109,35 @@ func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 	}
 	r.beginStatusGeneration()
 
-	plan, j, err := r.rollbackInvocationPlan(target)
+	plan, j, err := r.rollbackInvocationPlan(target, opts.ClusterCoordinated)
 	if err != nil {
 		// Fresh-plan (StateInit) refusals fire before any STOP: mark them
 		// so the rolling driver can fail back instead of stranding the
-		// drain. Refusals on a ROLLINGBACK journal resume keep the hold —
-		// the forward driver treats ROLLINGBACK as stop-attempted
-		// (cutover.go classifier), and the twin must match it, not
-		// invert it: a prior attempt may have STOPped already.
+		// drain. Refusals on a ROLLINGBACK journal resume — or while
+		// adopting a parked post-STOP HA forward journal (#19289) — keep
+		// the hold: the forward driver treats ROLLINGBACK/STOPPED/FLIPPED
+		// as stop-attempted (cutover.go classifier), and the twin must
+		// match it, not invert it: a prior attempt may have STOPped already.
 		if lj, lerr := r.loadJournal(); lerr == nil && lj.State == StateInit {
 			return fmt.Errorf("upgrade --rollback: %w: %w", errRollbackRefusedBeforeStop, err)
 		}
 		return fmt.Errorf("upgrade --rollback: %w", err)
 	}
 	// #16796 boundary (fresh rollback, immediately before the journal
-	// write that precedes STOP): a pending signal aborts here. The
-	// ROLLINGBACK-resume branch above skips this — it may already have
-	// stopped the unit, so its signal defers inside executeRollback.
-	if j.State != StateRollingBack {
+	// write that precedes STOP): a pending signal aborts here. Resuming
+	// ROLLINGBACK or adopting a parked post-STOP HA forward journal skips
+	// this — STOP already ran, so its signal defers inside executeRollback.
+	if !rollbackJournalPastStop(j.State, opts.ClusterCoordinated) {
 		if sig, abort := opts.SignalGuard.MayAbort(true); abort {
 			return fmt.Errorf("upgrade --rollback: aborted by %s before STOP; the daemon was not stopped (#16796)", sig)
 		}
 	}
 	if j.State == StateRollingBack {
 		return r.executeRollback(plan, j, opts)
+	}
+	if isParkedForwardRollbackState(j.State) {
+		r.logf("upgrade: adopting parked %s forward journal (%s -> %s) into %s for HA operator rollback",
+			j.State, plan.fromVersion, plan.toVersion, StateRollingBack)
 	}
 	j = &Journal{
 		// Preserve StateRollingBack's established source/destination meaning.
@@ -134,11 +154,14 @@ func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 	return r.executeRollback(plan, j, opts)
 }
 
-// rollbackInvocationPlan resolves a fresh rollback or validates an existing
-// StateRollingBack journal. Keeping this resolver journal-aware is essential
-// after a crash post-FLIP: current already points at the destination then, so
-// selecting from the live symlink would otherwise lose the persisted plan.
-func (r *Runner) rollbackInvocationPlan(target string) (rollbackPlan, *Journal, error) {
+// rollbackInvocationPlan resolves a fresh rollback, validates an existing
+// StateRollingBack journal, or — when allowParkedForward is true (HA rolling
+// rollback, #19289) — validates adopting a parked post-STOP forward journal
+// (StateStopped / StateFlipped) into a rollback toward PreviousVersion.
+// Keeping this resolver journal-aware is essential after a crash post-FLIP:
+// current already points at the destination then, so selecting from the live
+// symlink would otherwise lose the persisted plan.
+func (r *Runner) rollbackInvocationPlan(target string, allowParkedForward bool) (rollbackPlan, *Journal, error) {
 	j, err := r.loadJournal()
 	if err != nil {
 		return rollbackPlan{}, nil, err
@@ -156,6 +179,25 @@ func (r *Runner) rollbackInvocationPlan(target string) (rollbackPlan, *Journal, 
 		plan := rollbackPlan{fromVersion: j.TargetVersion, toVersion: j.PreviousVersion, snapshotDir: j.DBSnapshotPath}
 		if err := r.validateRollbackPlan(plan); err != nil {
 			return rollbackPlan{}, nil, fmt.Errorf("refusing journal resume: %w", err)
+		}
+		return plan, j, nil
+	}
+	if allowParkedForward && isParkedForwardRollbackState(j.State) {
+		if j.TargetVersion == "" || j.PreviousVersion == "" {
+			return rollbackPlan{}, nil, fmt.Errorf("in-flight %s upgrade journal is missing source or previous version (target=%q previous=%q); operator intervention required", j.State, j.TargetVersion, j.PreviousVersion)
+		}
+		if err := ValidateVersionSegment(j.TargetVersion); err != nil {
+			return rollbackPlan{}, nil, fmt.Errorf("in-flight %s upgrade journal target version unsafe: %w", j.State, err)
+		}
+		if err := ValidateVersionSegment(j.PreviousVersion); err != nil {
+			return rollbackPlan{}, nil, fmt.Errorf("in-flight %s upgrade journal previous version unsafe: %w", j.State, err)
+		}
+		if target != "" && target != j.PreviousVersion {
+			return rollbackPlan{}, nil, fmt.Errorf("in-flight %s upgrade journal from %s to %s can only roll back to recorded previous version %s (requested %s)", j.State, j.PreviousVersion, j.TargetVersion, j.PreviousVersion, target)
+		}
+		plan := rollbackPlan{fromVersion: j.TargetVersion, toVersion: j.PreviousVersion, snapshotDir: j.DBSnapshotPath}
+		if err := r.validateRollbackPlan(plan); err != nil {
+			return rollbackPlan{}, nil, fmt.Errorf("refusing parked %s forward journal adoption: %w", j.State, err)
 		}
 		return plan, j, nil
 	}
@@ -287,6 +329,14 @@ func (r *Runner) validateEnvelopeCompatibility(plan rollbackPlan) error {
 	return nil
 }
 
+func (r *Runner) finishCommittedRollback(toVersion string, guard *SignalGuard) error {
+	if sig, pending := guard.Pending(); pending {
+		r.logf("upgrade: rollback to %s complete; deferred %s now honoured with the daemon running (#16796)", toVersion, sig)
+		return &rollbackCommittedDeferredError{err: fmt.Errorf("upgrade --rollback: rolled back to %s, then honoured deferred %s (#16796)", toVersion, sig)}
+	}
+	return nil
+}
+
 func (r *Runner) executeRollback(plan rollbackPlan, j *Journal, opts RollbackOptions) error {
 	// #16529 fast path (mirrors rollback()): a RESUMED operator rollback
 	// whose DB restore already completed may find the destination daemon
@@ -299,21 +349,27 @@ func (r *Runner) executeRollback(plan rollbackPlan, j *Journal, opts RollbackOpt
 	// so this is resume-only by construction.
 	if j.RollbackDBRestored {
 		if cur, cerr := r.readCurrentVersion(); cerr == nil && cur == plan.toVersion {
-			if opts.SkipHealthCheck {
-				r.logf("upgrade: rollback: destination daemon %s is already running; completing the resumed rollback without stopping it", plan.toVersion)
-				if err := r.clearJournal(); err != nil {
-					return fmt.Errorf("upgrade --rollback: clear rollback journal: %w", err)
+			// Only take the no-stop fast path when the running process is
+			// actually executing plan.toVersion: a stopped unit (crash or
+			// StartUnit failure after DB restore + flip) or a stale process
+			// still running plan.fromVersion must proceed through stop/start.
+			if exe, rerr := r.cfg.Sys.RunningUnitExe(r.cfg.Unit); rerr == nil && r.exeMatchesVersion(exe, plan.toVersion) {
+				if opts.SkipHealthCheck {
+					r.logf("upgrade: rollback: destination daemon %s is already running; completing the resumed rollback without stopping it", plan.toVersion)
+					if err := r.clearJournal(); err != nil {
+						return fmt.Errorf("upgrade --rollback: clear rollback journal: %w", err)
+					}
+					return r.finishCommittedRollback(plan.toVersion, opts.SignalGuard)
 				}
-				return nil
-			}
-			if herr := r.cfg.Sys.HelperHealthy(plan.toVersion, r.cfg.StartHealthDeadline); herr == nil {
-				r.logf("upgrade: rollback: destination daemon %s is already running and healthy; completing the resumed rollback without stopping it", plan.toVersion)
-				if err := r.clearJournal(); err != nil {
-					return fmt.Errorf("upgrade --rollback: clear rollback journal: %w", err)
+				if herr := r.cfg.Sys.HelperHealthy(plan.toVersion, r.cfg.StartHealthDeadline); herr == nil {
+					r.logf("upgrade: rollback: destination daemon %s is already running and healthy; completing the resumed rollback without stopping it", plan.toVersion)
+					if err := r.clearJournal(); err != nil {
+						return fmt.Errorf("upgrade --rollback: clear rollback journal: %w", err)
+					}
+					return r.finishCommittedRollback(plan.toVersion, opts.SignalGuard)
+				} else {
+					r.logf("upgrade: rollback: destination daemon %s did not re-prove healthy (%v); resuming the full rollback", plan.toVersion, herr)
 				}
-				return nil
-			} else {
-				r.logf("upgrade: rollback: destination daemon %s did not re-prove healthy (%v); resuming the full rollback", plan.toVersion, herr)
 			}
 		}
 	}
@@ -365,11 +421,7 @@ func (r *Runner) executeRollback(plan rollbackPlan, j *Journal, opts RollbackOpt
 		return fmt.Errorf("upgrade --rollback: clear rollback journal: %w", err)
 	}
 	_ = j // j documents the persisted invariant; execute uses the immutable plan.
-	if sig, pending := opts.SignalGuard.Pending(); pending {
-		r.logf("upgrade: rollback to %s complete; deferred %s now honoured with the daemon running (#16796)", plan.toVersion, sig)
-		return &rollbackCommittedDeferredError{err: fmt.Errorf("upgrade --rollback: rolled back to %s, then honoured deferred %s (#16796)", plan.toVersion, sig)}
-	}
-	return nil
+	return r.finishCommittedRollback(plan.toVersion, opts.SignalGuard)
 }
 
 func (r *Runner) defaultRollbackTarget(current string) (string, error) {

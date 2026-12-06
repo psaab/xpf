@@ -124,6 +124,23 @@ func (b *managerBridge12175) ResetFailover() error {
 	return nil
 }
 func (b *managerBridge12175) LocalPrimary() (bool, error) { return b.m.IsLocalPrimaryAny(), nil }
+func (b *managerBridge12175) LocalAllSecondary() (bool, error) {
+	if !b.m.PeerAlive() {
+		return false, nil
+	}
+	groups := b.m.GroupStates()
+	if len(groups) == 0 {
+		return false, nil
+	}
+	for _, st := range groups {
+		switch st.State {
+		case cluster.StateSecondary, cluster.StateSecondaryHold, cluster.StateDisabled:
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
 func (b *managerBridge12175) LocalRejoinComplete() (bool, error) {
 	b.rejoinChecks++
 	for _, st := range b.m.GroupStates() {

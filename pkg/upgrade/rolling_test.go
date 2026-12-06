@@ -62,6 +62,12 @@ type fakeCluster struct {
 	peerHA          uint16
 	localHA         uint16
 	peerProtoErr    error
+	// #19289 seams: explicit fail-closed passive confirmation (peer alive +
+	// every configured RG explicitly SECONDARY/SECONDARY_HOLD with peer PRIMARY
+	// or DISABLED). Defaults to false so existing fixtures stay fail-closed and
+	// run the full pre-demotion drain.
+	allSecondary    bool
+	allSecondaryErr error
 }
 
 func (f *fakeCluster) PeerAlive() (bool, error) { return f.peerAlive, f.peerAliveErr }
@@ -115,6 +121,12 @@ func (f *fakeCluster) DrainComplete() (bool, error) {
 }
 func (f *fakeCluster) ResetFailover() error        { f.resetCalled = true; return f.resetErr }
 func (f *fakeCluster) LocalPrimary() (bool, error) { return f.localPri, nil }
+func (f *fakeCluster) LocalAllSecondary() (bool, error) {
+	if f.allSecondaryErr != nil {
+		return false, f.allSecondaryErr
+	}
+	return f.allSecondary && f.peerAlive && !f.localPri, nil
+}
 func (f *fakeCluster) LocalRejoinComplete() (bool, error) {
 	f.rejoinChecks++
 	if f.rejoinErr != nil {
