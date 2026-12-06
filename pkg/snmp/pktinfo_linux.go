@@ -4,6 +4,7 @@ package snmp
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"syscall"
 	"unsafe"
@@ -143,20 +144,68 @@ const (
 	reinjectTUNUSP2 = "xpf-usp2"
 )
 
+func isReinjectTUNName(name string) bool {
+	return name == reinjectTUNUSP0 || name == reinjectTUNUSP1 || name == reinjectTUNUSP2
+}
+
+// isUserspaceReinjectTUNOnFD reports whether ifindex currently belongs to one
+// of the userspace reinjection TUNs using a targeted SIOCGIFNAME ioctl on fd
+// (an open IPv4/IPv6 socket in the target network namespace). Unlike
+// net.InterfaceByIndex, SIOCGIFNAME does an O(1) kernel RCU index lookup
+// (dev_get_by_index_rcu) with no netlink socket and no RTM_GETLINK NLM_F_DUMP
+// (#19511), while staying live across interface rename, delete, recreate, and
+// VRF rebind. A vanished or invalid ifindex reports false, which keeps the
+// reply pinned to the (now stale) received ifindex: fail-closed toward the
+// #16781 VRF behaviour rather than silently unpinned.
+func isUserspaceReinjectTUNOnFD(fd int, ifindex int) bool {
+	if ifindex <= 0 || ifindex > math.MaxInt32 {
+		return false
+	}
+	var ifr unix.Ifreq
+	ifr.SetUint32(uint32(ifindex))
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFNAME, &ifr); err != nil {
+		return false
+	}
+	return isReinjectTUNName(ifr.Name())
+}
+
+// isUserspaceReinjectTUNOnConn resolves ifindex via SIOCGIFNAME on an open
+// listener rawConn (avoiding per-reply socket()/close() syscalls and querying
+// the exact network namespace of the listener socket). Falls back to
+// isUserspaceReinjectTUN when rawConn is nil.
+func isUserspaceReinjectTUNOnConn(rawConn syscall.RawConn, ifindex int) bool {
+	if ifindex <= 0 || ifindex > math.MaxInt32 {
+		return false
+	}
+	if rawConn == nil {
+		return isUserspaceReinjectTUN(ifindex)
+	}
+	var matched bool
+	if err := rawConn.Control(func(fd uintptr) {
+		matched = isUserspaceReinjectTUNOnFD(int(fd), ifindex)
+	}); err != nil {
+		return false
+	}
+	return matched
+}
+
 // isUserspaceReinjectTUN reports whether ifindex currently belongs to one of
-// the userspace reinjection TUNs above. A vanished device reports false,
-// which keeps the reply pinned to the (now stale) received ifindex:
-// fail-closed toward the #16781 VRF behaviour rather than silently
-// unpinned, and unreachable for a TUN that disappeared mid-request.
+// the userspace reinjection TUNs above via a targeted SIOCGIFNAME ioctl (O(1)
+// kernel RCU lookup, zero RTM_GETLINK dump, #19511). A vanished device reports
+// false, preserving fail-closed #16781 VRF pinning.
 func isUserspaceReinjectTUN(ifindex int) bool {
-	if ifindex == 0 {
+	if ifindex <= 0 || ifindex > math.MaxInt32 {
 		return false
 	}
-	iface, err := net.InterfaceByIndex(ifindex)
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return false
+		fd, err = unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return false
+		}
 	}
-	return iface.Name == reinjectTUNUSP0 || iface.Name == reinjectTUNUSP1 || iface.Name == reinjectTUNUSP2
+	defer unix.Close(fd)
+	return isUserspaceReinjectTUNOnFD(fd, ifindex)
 }
 
 // oob returns the reply control message for one request:

@@ -577,9 +577,12 @@ this module states the divergence, not only the compiler.
   address and a management reply from the fxp0 address. Reply egress
   follows the request's ingress interface (the explicit oif is what makes a
   VRF-domain lookup reach the VRF's table) — except that a request ingressed
-  through one of the userspace reinjection TUNs (`xpf-usp0`/`xpf-usp1`,
-  write-only AF_XDP local-delivery taps) never echoes that ifindex: the
-  reply is routed normally instead of being stranded in the TUN (#17832).
+  through one of the userspace reinjection TUNs (`xpf-usp0`/`xpf-usp1`/
+  `xpf-usp2`, write-only AF_XDP local-delivery taps) never echoes that
+  ifindex: the reply is routed normally instead of being stranded in the TUN
+  (#17832). The ifindex-to-name check uses a targeted `SIOCGIFNAME` ioctl on
+  the listener socket (O(1) kernel RCU lookup, zero `RTM_GETLINK` dump, live
+  across rename/delete/recreate, #19511).
   Without a device there is a single unbound listener. Packet handling
   stays serialized across both sockets (`handleMu`) because the v3
   `lastPacket` auth state is per-Agent.
@@ -853,7 +856,9 @@ packet handlers, and MIB view that call into them.
   no LinkList snapshot); the excess sheds silently, as with unknown-community
   drops. Shed is silent rather than `tooBig` because a `tooBig` reply costs a
   decode plus near-full USM framing for v3, defeating the shed. Admitted
-  requests are additionally debited their measured loop time at 10x; once N
+  requests are additionally debited their full measured loop time (handling
+  plus reply pktinfo parsing, egress-pin lookup, and socket write — including
+  pre-auth SNMPv3 discovery Reports, #19511) at 10x; once N
   expensive sources are active, each source's service charge scales to
   `max(10, 2N)`: for N <= 5 the 10x floor preserves the single-source 1/10
   loop share, while N >= 5 converges to equal ~1/(2N) shares of the loop

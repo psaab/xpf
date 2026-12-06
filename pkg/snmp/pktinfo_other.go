@@ -24,6 +24,8 @@ func (p pktinfo) oob(pinEgress bool) []byte { return nil }
 
 func isUserspaceReinjectTUN(ifindex int) bool { return false }
 
+func isUserspaceReinjectTUNOnConn(syscall.RawConn, int) bool { return false }
+
 func snmpListenSocketControl() func(string, string, syscall.RawConn) error {
 	return nil
 }

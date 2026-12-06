@@ -132,6 +132,72 @@ func TestSNMPUserspaceTUNPollAnswered17832(t *testing.T) {
 			t.Fatalf("poll %d reply peer/source = %v with %d bytes, want 198.51.100.1 with a non-empty reply", i, peer, n)
 		}
 	}
+
+	// #19511: verify targeted SIOCGIFNAME stays live across TUN match,
+	// non-TUN match, rename, and delete in the isolated appliance netns.
+	verifyLiveReinjectTUNLookup19511(t, agent)
+}
+
+func verifyLiveReinjectTUNLookup19511(t *testing.T, agent *Agent) {
+	t.Helper()
+	agent.mu.Lock()
+	conn := agent.conn
+	agent.mu.Unlock()
+	if conn == nil {
+		t.Fatal("agent listener socket is nil")
+	}
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatalf("agent listener SyscallConn: %v", err)
+	}
+	usp0, err := netlink.LinkByName(reinjectTUNUSP0)
+	if err != nil {
+		t.Fatalf("find %s: %v", reinjectTUNUSP0, err)
+	}
+	trust0, err := netlink.LinkByName("trust0")
+	if err != nil {
+		t.Fatalf("find trust0: %v", err)
+	}
+	if !isUserspaceReinjectTUN(usp0.Attrs().Index) || !isUserspaceReinjectTUNOnConn(rawConn, usp0.Attrs().Index) {
+		t.Fatalf("%s (ifindex %d) must match as userspace reinjection TUN", reinjectTUNUSP0, usp0.Attrs().Index)
+	}
+	if isUserspaceReinjectTUN(trust0.Attrs().Index) || isUserspaceReinjectTUNOnConn(rawConn, trust0.Attrs().Index) {
+		t.Fatalf("trust0 (ifindex %d) must not match as userspace reinjection TUN", trust0.Attrs().Index)
+	}
+
+	// Live rename and delete accuracy (zero stale cache).
+	dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "reinjtest0"}}
+	if err := netlink.LinkAdd(dummy); err != nil {
+		t.Fatalf("add dummy reinjtest0: %v", err)
+	}
+	link, err := netlink.LinkByName("reinjtest0")
+	if err != nil {
+		t.Fatalf("lookup reinjtest0: %v", err)
+	}
+	idx := link.Attrs().Index
+	if isUserspaceReinjectTUNOnConn(rawConn, idx) {
+		t.Fatalf("reinjtest0 (ifindex %d) falsely matched reinjection TUN", idx)
+	}
+	for _, wantName := range []string{reinjectTUNUSP1, reinjectTUNUSP2} {
+		if err := netlink.LinkSetName(link, wantName); err != nil {
+			t.Fatalf("rename ifindex %d -> %s: %v", idx, wantName, err)
+		}
+		if !isUserspaceReinjectTUNOnConn(rawConn, idx) || !isUserspaceReinjectTUN(idx) {
+			t.Fatalf("renamed %s (ifindex %d) did not match immediately", wantName, idx)
+		}
+	}
+	if err := netlink.LinkSetName(link, "reinjtest0"); err != nil {
+		t.Fatalf("rename ifindex %d -> reinjtest0: %v", idx, err)
+	}
+	if isUserspaceReinjectTUNOnConn(rawConn, idx) || isUserspaceReinjectTUN(idx) {
+		t.Fatalf("renamed-away reinjtest0 (ifindex %d) still matched (stale cache?)", idx)
+	}
+	if err := netlink.LinkDel(link); err != nil {
+		t.Fatalf("delete reinjtest0: %v", err)
+	}
+	if isUserspaceReinjectTUNOnConn(rawConn, idx) || isUserspaceReinjectTUN(idx) {
+		t.Fatalf("deleted ifindex %d still matched (must fail closed to false)", idx)
+	}
 }
 
 // snmpUSPTUNFixture17832 builds the appliance netns: trust0 (198.51.100.1/24)

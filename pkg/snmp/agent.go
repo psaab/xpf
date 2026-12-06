@@ -320,6 +320,9 @@ type Agent struct {
 	// set by the constructors. A nil budget (bare-struct test agents) allows
 	// everything -- only constructor-built agents enforce.
 	serveBudget *snmpServeBudget
+	// reinjectTUNLookup overrides the per-reply userspace-reinjection-TUN
+	// ifindex check when non-nil (tests only, set before Serve, #19511).
+	reinjectTUNLookup func(ifindex int) bool
 }
 
 // ServeBudgetStats returns cumulative requests shed by the SNMP admission
@@ -1023,10 +1026,21 @@ func (a *Agent) Serve() {
 	<-done
 }
 
+func (a *Agent) checkReinjectTUN(rawConn syscall.RawConn, ifindex int) bool {
+	if a.reinjectTUNLookup != nil {
+		return a.reinjectTUNLookup(ifindex)
+	}
+	return isUserspaceReinjectTUNOnConn(rawConn, ifindex)
+}
+
 // serveOne is the serial request loop for one listener socket.
 func (a *Agent) serveOne(conn *net.UDPConn) {
 	buf := make([]byte, maxPacketSize)
 	oob := make([]byte, 256)
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		slog.Debug("SNMP: listener raw conn unavailable; falling back to socket-free ifindex lookup", "err", err)
+	}
 	for {
 		n, oobn, _, remoteAddr, err := conn.ReadMsgUDP(buf, oob)
 		if err != nil {
@@ -1039,7 +1053,6 @@ func (a *Agent) serveOne(conn *net.UDPConn) {
 			slog.Error("SNMP read error", "err", err)
 			continue
 		}
-		ingress := parsePktinfo(oob[:oobn])
 
 		srcIP := sourceIPForUDP(remoteAddr)
 		// #9917 F-139: per-source request budget plus a global aggregate
@@ -1060,24 +1073,25 @@ func (a *Agent) serveOne(conn *net.UDPConn) {
 		start := a.serveBudget.clock()
 		resp := a.handlePacketFrom(buf[:n], srcIP)
 		a.handleMu.Unlock()
-		// Debit the loop time consumed: without the service charge the refill
-		// during handling would replenish the admission token of any request
-		// slower than 1/rate, letting back-to-back expensive PDUs hold the
-		// serial loop forever without depleting.
-		a.serveBudget.account(srcIP, a.serveBudget.clock().Sub(start))
 		if resp != nil {
+			ingress := parsePktinfo(oob[:oobn])
 			// Reply egress follows the request's ingress interface — the
 			// explicit oif is required for VRF-domain route lookups (#17832
 			// regression run) — except on the userspace reinjection TUNs,
 			// whose write-only ifindex would strand the reply (#17832).
-			// Resolved only for an admitted request that produced a reply:
-			// the lookup costs a full link dump, so shed datagrams must not
-			// pay it ahead of the #9917 budget that exists to shed them.
-			pinEgress := !isUserspaceReinjectTUN(ingress.ifindex)
+			// Resolved via targeted SIOCGIFNAME (O(1) RCU lookup, zero
+			// RTM_GETLINK dump) inside the #9917 debit window (#19511).
+			pinEgress := !a.checkReinjectTUN(rawConn, ingress.ifindex)
 			if _, _, err := conn.WriteMsgUDP(resp, ingress.oob(pinEgress), remoteAddr); err != nil {
 				slog.Error("SNMP write error", "err", err, "remote", remoteAddr)
 			}
 		}
+		// Debit the full loop time consumed (decode/auth/MIB handling plus
+		// reply pktinfo parsing, egress-pin lookup, and write): without the
+		// service charge covering all reply-path work — including pre-auth
+		// SNMPv3 discovery Reports — refill during handling would replenish
+		// the admission token and let slow reply work bypass #9917 accounting.
+		a.serveBudget.account(srcIP, a.serveBudget.clock().Sub(start))
 	}
 }
 
