@@ -723,7 +723,8 @@ class FakeCluster:
                  busy_iperf=False, faults=None, dual_after_s=None, stale_iperf_ports=None,
                  iperf_reset_fail=False, iperf_reset_timeout=False, untargeted_reply="transfer",
                  routed_dead=(), host_route_lag_s=0.0, host_anchor_everywhere=False,
-                 host_standby_routed=False, host_anchor_dead=()):
+                 host_standby_routed=False, host_anchor_dead=(),
+                 host_old_owner_leak_s=0.0, host_anchor_lag_s=0.0):
         self.clock_ = clock
         # #19050: routed probes that never answer (their baseline control
         # fails), the new WAN owner's host-originated routed-path lag after
@@ -732,10 +733,13 @@ class FakeCluster:
         self.routed_dead = set(routed_dead)
         self.host_route_lag_s = host_route_lag_s
         self.host_anchor_everywhere = host_anchor_everywhere
-        # R4 F2: a standby whose routed ping answers (a covering route
-        # resolved its default), and nodes whose WAN gateway never answers.
+        # R4 F2 / #19547: a standby whose routed ping answers (a covering route
+        # resolved its default), nodes whose WAN gateway never answers, and
+        # mid-run old-owner/new-owner leak timings.
         self.host_standby_routed = host_standby_routed
         self.host_anchor_dead = set(host_anchor_dead)
+        self.host_old_owner_leak_s = host_old_owner_leak_s
+        self.host_anchor_lag_s = host_anchor_lag_s
         self.route_files = {}  # name -> (path, interval_s)
         self.route_seq = {}
         self.host_files = {}  # (node, "anchor"|"routed") -> path
@@ -1177,19 +1181,22 @@ class FakeCluster:
 
     def _host_reaches(self, node, kind, t):
         """Does `node`'s own ping reach its target at fake time t? The WAN
-        RG (RG1) owner reaches the connected anchor at once and the routed
-        target host_route_lag_s after its landing; a standby reaches
-        neither (unless the anchor is reachable everywhere)."""
+        RG (RG1) owner reaches the connected anchor at once (or after
+        host_anchor_lag_s) and the routed target host_route_lag_s after its
+        landing; a standby reaches neither (unless host_standby_routed,
+        host_old_owner_leak_s, or host_anchor_everywhere is set)."""
         wan = 1
         if kind == "anchor" and node in self.host_anchor_dead:
             return False
+        landed = self.landed_at.get(wan)
         if self.forwarder(wan) != node:
             if kind == "routed":
-                return self.host_standby_routed
+                if self.host_standby_routed:
+                    return True
+                return landed is not None and 0.0 <= t - landed < self.host_old_owner_leak_s
             return kind == "anchor" and self.host_anchor_everywhere
         if kind == "anchor":
-            return True
-        landed = self.landed_at.get(wan)
+            return landed is None or t - landed >= self.host_anchor_lag_s
         return landed is None or t - landed >= self.host_route_lag_s
 
     def _emit_routed(self, t):
@@ -5094,6 +5101,288 @@ class Residuals19085(unittest.TestCase):
                 if live.poll() is None:
                     live.kill()
                 live.wait()
+
+
+class Host4MultiRG19547Test(unittest.TestCase):
+    """#19547: host4 must score the actual WAN-handing node under multi-RG
+    runs (SOAK_RG=all, SOAK_RG=2,1, split initial RG owners), not blindly
+    MoveRecord.target (the first listed RG's target)."""
+
+    @staticmethod
+    def _ticks(a, b, step=0.01):
+        n = int(round((b - a) / step))
+        return [a + i * step for i in range(n)]
+
+    def test_soak_rg_all_split_initial_owners_no_routed_reply_fails(self):
+        # Exact acceptance criterion from #19547: RG0 starts on node1 while
+        # RG1 (WAN) and RG2 start on node0. Under SOAK_RG=all, m.target is
+        # RG0's target (0, then 1), opposite RG1's target (1, then 0).
+        clock = FakeClock()
+        c = FakeCluster(clock, {0: 1, 1: 0, 2: 0}, host_route_lag_s=100.0)
+        rc, res, logs = run_fake(c, clock, moves=2, rgs="all", sleep_s=3.0, routed=[R4], host4=True)
+        self.assertEqual(rc, 1, "\n".join(logs[-10:]))
+        self.assertEqual(verdicts(res), ["FAIL", "FAIL"], res["moves"])
+        self.assertEqual([m["target"] for m in res["moves"]], [0, 1])
+        self.assertEqual([m["host4"]["target"] for m in res["moves"]], [1, 0])
+        for m in res["moves"]:
+            self.assertEqual(m["host4"]["status"], "MEASURED", m["host4"])
+            self.assertIsNone(m["host4"]["lag_ms"], m["host4"])
+            want_who = f"(node{m['host4']['target']})"
+            self.assertTrue(any("got no routed reply in the window" in r and want_who in r
+                                for r in m["reasons"]), m["reasons"])
+        self.assertEqual(res["summary"]["host4"]["measured"], 2)
+        self.assertEqual(res["summary"]["host4"]["no_routed_reply"], 2)
+        self.assertEqual(res["summary"]["host4"]["not_applicable"], 0)
+        joined = "\n".join(logs)
+        self.assertIn("none (n1)", joined)
+        self.assertIn("none (n0)", joined)
+
+    def test_soak_rg_2_1_split_owners_fail_cost_and_pass(self):
+        # SOAK_RG=2,1 with RG2 on node1 and RG1 (WAN) on node0: m.target is
+        # RG2's target (0, then 1), opposite RG1's target (1, then 0).
+        for lag, strict, want_rc, want_verdicts in (
+            (100.0, False, 1, ["FAIL", "FAIL"]),
+            (2.0, False, 0, ["COST", "COST"]),
+            (2.0, True, 1, ["COST", "COST"]),
+            (0.0, False, 0, ["PASS", "PASS"]),
+        ):
+            with self.subTest(lag=lag, strict=strict):
+                clock = FakeClock()
+                c = FakeCluster(clock, {1: 0, 2: 1}, host_route_lag_s=lag)
+                rc, res, logs = run_fake(c, clock, moves=2, rgs="2,1", sleep_s=5.0,
+                                         routed=[R4], host4=True, strict_cost=strict)
+                self.assertEqual(rc, want_rc, "\n".join(logs[-10:]))
+                self.assertEqual(verdicts(res), want_verdicts, [m["host4"] for m in res["moves"]])
+                self.assertEqual([m["target"] for m in res["moves"]], [0, 1])
+                self.assertEqual([m["host4"]["target"] for m in res["moves"]], [1, 0])
+                self.assertEqual(res["summary"]["host4"]["measured"], 2)
+                self.assertEqual(res["summary"]["host4"]["not_applicable"], 0)
+                if lag == 2.0:
+                    for m in res["moves"]:
+                        want_who = f"(node{m['host4']['target']})"
+                        self.assertAlmostEqual(m["host4"]["lag_ms"], 2000.0, delta=60.0)
+                        self.assertTrue(any("host4 routed lag" in r and want_who in r
+                                            for r in m["reasons"]), m["reasons"])
+
+    def test_soak_rg_all_wan_on_node1_and_three_way_split_with_skew(self):
+        # skew_s=5.0 (> pre_s=1.0) ensures each node uses its own monotonic
+        # clock offset rather than reusing shifts[m.target].
+        for initial, want_h4_targets in (
+            ({0: 0, 1: 1, 2: 0}, [0, 1]),
+            ({0: 1, 1: 0, 2: 1}, [1, 0]),
+        ):
+            with self.subTest(initial=initial):
+                clock = FakeClock()
+                c = FakeCluster(clock, initial, host_route_lag_s=0.75, skew_s=5.0)
+                rc, res, _ = run_fake(c, clock, moves=2, rgs="all", sleep_s=5.0, routed=[R4], host4=True)
+                self.assertEqual(rc, 0)
+                self.assertEqual(verdicts(res), ["COST", "COST"])
+                self.assertEqual([m["host4"]["target"] for m in res["moves"]], want_h4_targets)
+                for m in res["moves"]:
+                    want_who = f"(node{m['host4']['target']})"
+                    self.assertEqual(m["host4"]["status"], "MEASURED", m["host4"])
+                    self.assertAlmostEqual(m["host4"]["lag_ms"], 750.0, delta=60.0)
+                    self.assertTrue(any("host4 routed lag" in r and want_who in r
+                                        for r in m["reasons"]), m["reasons"])
+
+    def test_split_multi_rg_old_owner_leak_fails(self):
+        for rgs, initial in (("all", {0: 1, 1: 0, 2: 0}), ("2,1", {1: 0, 2: 1})):
+            with self.subTest(rgs=rgs):
+                clock = FakeClock()
+                c = FakeCluster(clock, initial, host_old_owner_leak_s=1.0)
+                rc, res, _ = run_fake(c, clock, moves=2, rgs=rgs, sleep_s=3.0, routed=[R4], host4=True)
+                self.assertEqual(rc, 1)
+                self.assertEqual(verdicts(res), ["FAIL", "FAIL"])
+                self.assertEqual([m["host4"]["target"] for m in res["moves"]], [1, 0])
+                for m in res["moves"]:
+                    want_who = f"(node{m['host4']['target']})"
+                    self.assertEqual(m["host4"]["status"], "LEAK", m["host4"])
+                    self.assertIn("old owner", m["host4"]["detail"])
+                    self.assertTrue(any("routed reply from a node without the WAN address" in r
+                                        and want_who in r for r in m["reasons"]), m["reasons"])
+                self.assertEqual(res["summary"]["host4"]["leak"], 2)
+
+    def test_split_multi_rg_new_owner_early_leak_fails(self):
+        for rgs, initial in (("all", {0: 1, 1: 0, 2: 0}), ("2,1", {1: 0, 2: 1})):
+            with self.subTest(rgs=rgs):
+                clock = FakeClock()
+                c = FakeCluster(clock, initial, host_anchor_lag_s=1.0, host_route_lag_s=0.0)
+                rc, res, _ = run_fake(c, clock, moves=2, rgs=rgs, sleep_s=4.0, routed=[R4], host4=True)
+                self.assertEqual(rc, 1)
+                self.assertEqual(verdicts(res), ["FAIL", "FAIL"])
+                self.assertEqual([m["host4"]["target"] for m in res["moves"]], [1, 0])
+                for m in res["moves"]:
+                    want_who = f"(node{m['host4']['target']})"
+                    self.assertEqual(m["host4"]["status"], "LEAK", m["host4"])
+                    self.assertIn("new owner", m["host4"]["detail"])
+                    self.assertTrue(any("routed reply from a node without the WAN address" in r
+                                        and want_who in r for r in m["reasons"]), m["reasons"])
+                self.assertEqual(res["summary"]["host4"]["leak"], 2)
+
+    def test_split_multi_rg_dead_wan_anchor_is_void_then_scored_on_return(self):
+        # Move 1 hands WAN 0->1 (dead anchor on node1 -> VOID), while m.target=0.
+        # Move 2 hands WAN 1->0 (node0 regains anchor -> MEASURED), while m.target=1.
+        for lag, want_rc, want_v2 in ((0.0, 2, "PASS"), (100.0, 1, "FAIL")):
+            with self.subTest(lag=lag):
+                clock = FakeClock()
+                c = FakeCluster(clock, {0: 1, 1: 0, 2: 0}, host_anchor_dead=(1,), host_route_lag_s=lag)
+                rc, res, _ = run_fake(c, clock, moves=2, rgs="all", sleep_s=3.0, routed=[R4], host4=True)
+                self.assertEqual(rc, want_rc)
+                m1, m2 = res["moves"]
+                self.assertEqual((m1["target"], m1["host4"]["target"]), (0, 1))
+                self.assertEqual(m1["host4"]["status"], "VOID", m1["host4"])
+                self.assertEqual(m1["verdict"], "VOID")
+                self.assertTrue(any("host4 VOID (node1):" in r for r in m1["reasons"]), m1["reasons"])
+                self.assertEqual((m2["target"], m2["host4"]["target"]), (1, 0))
+                self.assertEqual(m2["host4"]["status"], "MEASURED", m2["host4"])
+                self.assertEqual(m2["verdict"], want_v2)
+                if lag == 100.0:
+                    self.assertTrue(any("got no routed reply in the window" in r and "(node0)" in r
+                                        for r in m2["reasons"]), m2["reasons"])
+
+    def test_non_wan_multi_rg_stays_not_applicable(self):
+        # Moving RG0 and RG2 only leaves WAN RG1 untouched on node0.
+        clock = FakeClock()
+        c = FakeCluster(clock, {0: 1, 1: 0, 2: 0}, host_route_lag_s=100.0)
+        rc, res, _ = run_fake(c, clock, moves=2, rgs="0,2", sleep_s=3.0, routed=[R4], host4=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(verdicts(res), ["PASS", "PASS"])
+        self.assertEqual([m["host4"]["status"] for m in res["moves"]], ["N/A", "N/A"])
+        self.assertEqual(res["summary"]["host4"]["not_applicable"], 2)
+
+    def test_host4_score_move_pure_selection_and_severity(self):
+        # Distinct per-node windows (100s apart) so swapping windows[t]/windows[o] fails.
+        w0, w1 = (100.0, 110.0), (200.0, 210.0)
+        wins = {0: w0, 1: w1}
+        # WAN moved 0 -> 1, default_target=0: picks target=1 (MEASURED, lag 500ms).
+        anchor = {0: self._ticks(w0[0] - 1.0, w0[0] + 1.0), 1: self._ticks(w1[0] + 1.2, w1[1])}
+        routed = {0: self._ticks(w0[0] - 1.0, w0[0] + 1.0), 1: self._ticks(w1[0] + 1.7, w1[1])}
+        got = soak.host4_score_move(anchor, routed, wins, default_target=0)
+        self.assertEqual(got["status"], "MEASURED")
+        self.assertEqual(got["target"], 1)
+        self.assertAlmostEqual(got["lag_ms"], 500.0, delta=15.0)
+        # Neither node moved WAN (node0 kept anchor): both N/A, tie-breaks to default_target.
+        steady_anchor = {0: self._ticks(w0[0] - 1.0, w0[1]), 1: []}
+        steady_routed = {0: self._ticks(w0[0] - 1.0, w0[1]), 1: []}
+        for dt, fragment in ((0, "already owned"), (1, "did not hand it")):
+            res = soak.host4_score_move(steady_anchor, steady_routed, wins, default_target=dt)
+            self.assertEqual(res["status"], "N/A")
+            self.assertEqual(res["target"], dt)
+            self.assertIn(fragment, res["detail"])
+        # Severity ordering: LEAK > MEASURED(None) > VOID > higher lag > lower lag > N/A.
+        self.assertGreater(soak._host4_severity({"status": "LEAK"}),
+                           soak._host4_severity({"status": "MEASURED", "lag_ms": None}))
+        self.assertGreater(soak._host4_severity({"status": "MEASURED", "lag_ms": None}),
+                           soak._host4_severity({"status": "VOID"}))
+        self.assertGreater(soak._host4_severity({"status": "VOID"}),
+                           soak._host4_severity({"status": "MEASURED", "lag_ms": 5000.0}))
+        self.assertGreater(soak._host4_severity({"status": "MEASURED", "lag_ms": 500.0}),
+                           soak._host4_severity({"status": "MEASURED", "lag_ms": 10.0}))
+        self.assertGreater(soak._host4_severity({"status": "MEASURED", "lag_ms": 0.0}),
+                           soak._host4_severity({"status": "N/A"}))
+        with self.assertRaises(ValueError):
+            soak.host4_score_move(steady_anchor, steady_routed, wins, default_target=2)
+
+    def test_host4_score_move_both_non_na_severity_and_tiebreak(self):
+        # Distinct per-node clock windows (100s apart) where BOTH directions
+        # produce non-N/A results (pre[0]=pre[1]=False, both nodes answer anchor).
+        w0, w1 = (100.0, 110.0), (200.0, 210.0)
+        wins = {0: w0, 1: w1}
+        a_both = {0: self._ticks(w0[0] + 2.0, w0[1]), 1: self._ticks(w1[0] + 2.0, w1[1])}
+        # LEAK (node1 early routed before anchor) beats MEASURED (node0 lag 500ms).
+        r_leak_vs_meas = {0: self._ticks(w0[0] + 2.5, w0[1]), 1: self._ticks(w1[0] + 0.1, w1[1])}
+        got = soak.host4_score_move(a_both, r_leak_vs_meas, wins, default_target=0)
+        self.assertEqual((got["status"], got["target"]), ("LEAK", 1))
+        # MEASURED(lag_ms=None) (node1 no routed reply) beats MEASURED(lag 500ms) on node0.
+        r_none_vs_meas = {0: self._ticks(w0[0] + 2.5, w0[1]), 1: []}
+        got = soak.host4_score_move(a_both, r_none_vs_meas, wins, default_target=0)
+        self.assertEqual((got["status"], got["lag_ms"], got["target"]), ("MEASURED", None, 1))
+        # Higher lag (node1 2000ms) beats lower lag (node0 100ms).
+        r_hi_vs_lo = {0: self._ticks(w0[0] + 2.1, w0[1]), 1: self._ticks(w1[0] + 4.0, w1[1])}
+        got = soak.host4_score_move(a_both, r_hi_vs_lo, wins, default_target=0)
+        self.assertEqual((got["status"], got["target"]), ("MEASURED", 1))
+        self.assertAlmostEqual(got["lag_ms"], 2000.0, delta=15.0)
+        # Equal-severity non-N/A ties break to default_target (both 0 and 1).
+        r_tie = {0: self._ticks(w0[0] + 2.5, w0[1]), 1: self._ticks(w1[0] + 2.5, w1[1])}
+        for dt in (0, 1):
+            got = soak.host4_score_move(a_both, r_tie, wins, default_target=dt)
+            self.assertEqual((got["status"], got["target"]), ("MEASURED", dt))
+        # MEASURED(None) vs VOID, and VOID vs MEASURED(5000ms) directly through host4_score_move.
+        for pair, want_status, want_target in (
+            (({0: {"status": "VOID", "detail": "v"}, 1: {"status": "MEASURED", "lag_ms": None}}), "MEASURED", 1),
+            (({0: {"status": "MEASURED", "lag_ms": 5000.0}, 1: {"status": "VOID", "detail": "v"}}), "VOID", 1),
+        ):
+            with self.subTest(want_status=want_status):
+                def fake_move(at, rt, t0_t, t1_t, ao, ro, t0_o, t1_o, **_kw):
+                    t = 0 if t0_t == w0[0] else 1
+                    return dict(pair[t])
+                with mock.patch.object(soak, "host4_move", side_effect=fake_move):
+                    got = soak.host4_score_move({0: [], 1: []}, {0: [], 1: []}, wins, default_target=0)
+                self.assertEqual((got["status"], got["target"]), (want_status, want_target))
+
+    def test_move_verdict_host4_target_formatting_and_compat(self):
+        # Verify (node<target>) across all 4 non-N/A statuses, plus pre-#19547
+        # compatibility when "target" is omitted or None (never "(nodeNone)").
+        cases = (
+            ({"status": "LEAK", "detail": "old owner leaked"}, soak.FAIL, "routed reply from a node without the WAN address"),
+            ({"status": "MEASURED", "lag_ms": None, "detail": "none"}, soak.FAIL, "got no routed reply in the window"),
+            ({"status": "MEASURED", "lag_ms": 600.0}, soak.COST, "host4 routed lag 600 ms > 250 ms"),
+            ({"status": "VOID", "detail": "no gateway reply"}, soak.VOID, "host4 VOID"),
+        )
+        budget = soak.Budget()
+        for base_h4, want_v, needle in cases:
+            for tag, extra, expect_who in (
+                ("with-target", {"target": 1}, "(node1)"),
+                ("omitted", {}, None),
+                ("none-target", {"target": None}, None),
+            ):
+                with self.subTest(status=base_h4["status"], lag=base_h4.get("lag_ms"), tag=tag):
+                    m = rec([rgres(rg=0, target=0, pre=1)], GOOD_TRAFFIC)
+                    m.host4 = dict(base_h4, **extra)
+                    v, reasons = soak.move_verdict(m, budget, traffic_enabled=True)
+                    self.assertEqual(v, want_v, reasons)
+                    joined = " | ".join(reasons)
+                    self.assertIn(needle, joined)
+                    self.assertNotIn("nodeNone", joined)
+                    if expect_who is not None:
+                        self.assertIn(expect_who, joined)
+                    else:
+                        self.assertNotIn("(node", joined)
+
+    def test_format_routed_table_host4_target_annotations(self):
+        def mk(idx, m_target, h4):
+            m = rec([rgres(rg=0, target=m_target)], GOOD_TRAFFIC)
+            m.index, m.target, m.host4 = idx, m_target, h4
+            return m
+
+        moves = [
+            mk(1, 0, {"status": "MEASURED", "lag_ms": 2000.0, "target": 1}),
+            mk(2, 0, {"status": "MEASURED", "lag_ms": None, "target": 1}),
+            mk(3, 0, {"status": "LEAK", "target": 1}),
+            mk(4, 0, {"status": "VOID", "target": 1}),
+            mk(5, 1, {"status": "MEASURED", "lag_ms": 120.0, "target": 1}),
+            mk(6, 1, {"status": "LEAK", "target": 1}),
+            mk(7, 0, {"status": "N/A", "target": 1}),
+            mk(8, 0, {"status": "VOID"}),
+            mk(9, 0, {"status": "LEAK", "target": None}),
+        ]
+        table = soak.format_routed_table(moves)
+        self.assertIsNotNone(table)
+        rows = {int(line.split()[0]): line for line in table.splitlines()[2:]}
+        self.assertIn("2000 (n1)", rows[1])
+        self.assertIn("none (n1)", rows[2])
+        self.assertIn("LEAK (n1)", rows[3])
+        self.assertIn("VOID (n1)", rows[4])
+        self.assertNotIn("(n1)", rows[5])
+        self.assertIn("120", rows[5])
+        self.assertNotIn("(n1)", rows[6])
+        self.assertIn("LEAK", rows[6])
+        self.assertNotIn("(n1)", rows[7])
+        self.assertIn("N/A", rows[7])
+        self.assertNotIn("(n", rows[8])
+        self.assertIn("VOID", rows[8])
+        self.assertNotIn("None", rows[9])
+        self.assertIn("LEAK", rows[9])
 
 
 if __name__ == "__main__":

@@ -726,8 +726,17 @@ connected subnet covers:
 - `host4` (each node): the delay between the new WAN owner's first reply
   from its connected WAN gateway and its first reply from `r4`, both on
   that node's own clock. It is the routed window host-originated traffic
-  (probes, syslog, IKE) sees. A move that does not hand the target the WAN
-  RG is `N/A`. It is SCORED (#19050 review R14-1 / R4 F2):
+  (probes, syslog, IKE) sees. A move that does not hand either node the WAN
+  RG is `N/A`. Under multi-RG runs (`SOAK_RG=all`, `SOAK_RG=2,1`, or any RG
+  list/order, including RGs starting on different nodes), `host4` evaluates
+  both candidate handoff directions (`node0 -> node1` and `node1 -> node0`)
+  against the WAN gateway anchor rather than scoring only `MoveRecord.target`
+  (the first listed RG's target), so the actual WAN-handing node is scored
+  (#19547). Each per-move scored `host4` entry records `target` (the scored
+  WAN recipient node) in `result.json` (baseline preflight `VOID`/`LEAK`
+  entries omit `target`), and the routed table annotates `(n<target>)` when
+  it differs from the first listed RG's target. It is SCORED (#19050 review
+  R14-1 / R4 F2):
   - a WAN-handing move with no routed reply from the new owner FAILs;
   - a lag over `SOAK_MAX_HOST4_LAG_MS` (default 250 ms) is a COST. Master
     measured 544-1184 ms, so it scores COST on every WAN move. The B spike

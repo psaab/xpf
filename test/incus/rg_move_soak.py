@@ -865,8 +865,9 @@ class MoveRecord:
     rgs: List[RGMoveResult]
     traffic: Optional[Dict[str, Dict]] = None  # family -> facts
     udp_probe: Optional[Dict] = None  # per-CLI sequence + firewall Session ID verdicts
-    # #19050: routed-destination probes (name -> facts, LAN clock) and the
-    # host-originated route lag on the move's target (its own clock).
+    # #19050 / #19547: routed-destination probes (name -> facts, LAN clock)
+    # and the host-originated route lag on the WAN-handing move's recipient
+    # node (its own clock; `"target"` records which node was scored).
     routed: Optional[Dict[str, Dict]] = None
     host4: Optional[Dict] = None
     verdict: str = ""
@@ -1117,6 +1118,53 @@ def host4_move(anchor_t: List[float], routed_t: List[float], t0_t: float, t1_t: 
             return {"status": "VOID", "detail": "the WAN left the other node but the target never reached its WAN "
                                                 "gateway in the window: no host-originated evidence for this move"}
     return out
+
+
+def _host4_severity(result: Dict) -> Tuple[int, float]:
+    """Rank a host4_move() outcome by verdict severity: FAIL (LEAK, then
+    no routed reply) > VOID > MEASURED (higher lag first) > N/A (#19547)."""
+    status = result.get("status")
+    if status == "LEAK":
+        return (4, 0.0)
+    if status == "MEASURED" and result.get("lag_ms") is None:
+        return (3, 0.0)
+    if status == "VOID":
+        return (2, 0.0)
+    if status == "MEASURED":
+        return (1, float(result["lag_ms"]))
+    return (0, 0.0)
+
+
+def host4_score_move(anchor: Dict[int, List[float]], routed: Dict[int, List[float]],
+                     windows: Dict[int, Tuple[float, float]], default_target: int,
+                     pre_s: float = 1.0, tail_s: float = 1.0) -> Dict:
+    """Score host4 for one move across both candidate WAN-handing directions.
+
+    #19547: under `SOAK_RG=all`, `SOAK_RG=2,1`, or any multi-RG run where RGs
+    start on different nodes, `MoveRecord.target` (the first listed RG's
+    target) can differ from the WAN RG's target. Evaluating both directions
+    `(t=0, o=1)` and `(t=1, o=0)` lets the WAN gateway anchor itself select
+    the actual WAN-handing direction: whenever one node owned the WAN gateway
+    before `t0`, the reverse direction is `N/A`, so the actual WAN recipient
+    is scored. When neither direction saw a WAN transition (e.g. `SOAK_RG=2`),
+    both are `N/A` and `default_target` breaks the tie. The chosen result
+    carries `"target": t` naming the node scored as the WAN recipient."""
+    if default_target not in (0, 1):
+        raise ValueError(f"default_target must be 0 or 1, got {default_target!r}")
+    candidates: Dict[int, Dict] = {}
+    for t in (0, 1):
+        o = 1 - t
+        t0_t, t1_t = windows[t]
+        t0_o, t1_o = windows[o]
+        res = host4_move(anchor[t], routed[t], t0_t, t1_t,
+                         anchor[o], routed[o], t0_o, t1_o,
+                         pre_s=pre_s, tail_s=tail_s)
+        res["target"] = t
+        candidates[t] = res
+    other = 1 - default_target
+    if _host4_severity(candidates[other]) > _host4_severity(candidates[default_target]):
+        return candidates[other]
+    return candidates[default_target]
 
 
 def family_traffic(windows: List[Tuple[int, float, float]], ping_text: str, iperf_text: str,
@@ -1463,15 +1511,16 @@ def move_verdict(rec: MoveRecord, budget: Budget, traffic_enabled: bool) -> Tupl
     # #19050 (R14-1, R4 F2): host4 is scored, not reported.
     h4 = (rec.host4 or {}) if traffic_enabled else {}
     h4_status = h4.get("status")
+    h4_who = f" (node{h4['target']})" if h4.get("target") is not None else ""
     if h4_status == "LEAK":
-        reasons.append(f"host4 routed reply from a node without the WAN address: {h4.get('detail')}")
+        reasons.append(f"host4{h4_who} routed reply from a node without the WAN address: {h4.get('detail')}")
     elif h4_status == "MEASURED" and h4.get("lag_ms") is None:
-        reasons.append("host4: the new WAN owner got no routed reply in the window (its kernel default never "
+        reasons.append(f"host4: the new WAN owner{h4_who} got no routed reply in the window (its kernel default never "
                        "became usable)")
     elif h4_status == "MEASURED" and h4["lag_ms"] > budget.max_host4_lag_ms:
-        costs.append(f"host4 routed lag {h4['lag_ms']:g} ms > {budget.max_host4_lag_ms:g} ms on the new WAN owner")
+        costs.append(f"host4 routed lag {h4['lag_ms']:g} ms > {budget.max_host4_lag_ms:g} ms on the new WAN owner{h4_who}")
     if h4_status == "VOID":
-        routed_void.append(f"host4 VOID: {h4.get('detail')}")
+        routed_void.append(f"host4 VOID{h4_who}: {h4.get('detail')}")
     # #19062 review: VOID is "cannot judge", and it never overrides evidence
     # that proves a FAIL. FAIL > VOID > COST > PASS, each stream and probe
     # judged on its own. Absence-of-traffic checks (no ping replies in the
@@ -1516,6 +1565,8 @@ def format_routed_table(moves: List[MoveRecord]) -> Optional[str]:
             cell = "none" if h.get("lag_ms") is None else f"{h['lag_ms']:.0f}"
         else:
             cell = h.get("status", "-")
+        if h.get("status") != "N/A" and h.get("target") is not None and h["target"] != m.target:
+            cell += f" (n{h['target']})"
         row += f" {cell:>13}"
         lines.append(row)
     return "\n".join(lines)
@@ -3150,10 +3201,12 @@ class Soak:
     def score_routed(self, moves: List[MoveRecord], disabled: List[str],
                      stops: Optional[List[Tuple[str, float, Optional[frozenset]]]] = None,
                      causes: Optional[Dict[str, str]] = None):
-        """#19050 + #19054 + #19056: attach each move's routed-probe facts (LAN
-        clock, with #19054 generator-end classification so harness-ended windows
-        VOID rather than FAIL) and its target's host-originated route lag (the
-        target's clock, mapped via monotonic offsets)."""
+        """#19050 + #19054 + #19056 + #19547: attach each move's routed-probe
+        facts (LAN clock, with #19054 generator-end classification so
+        harness-ended windows VOID rather than FAIL) and the WAN-handing node's
+        host-originated route lag (on each node's own clock, mapped via
+        monotonic offsets, scored across both candidate directions so multi-RG
+        runs with split starting owners do not mis-score against m.target)."""
         cfg = self.cfg
         stop_list = stops or []
         cause_map = causes or {}
@@ -3203,13 +3256,13 @@ class Soak:
             return
         anchor = {n: parse_host_ping(self._read(self._path("host", f"{n}-anchor"))) for n in (0, 1)}
         routed = {n: parse_host_ping(self._read(self._path("host", f"{n}-routed"))) for n in (0, 1)}
+        # #19056 + #19547: LAN clock -> controller monotonic clock -> each
+        # node's clock; evaluate both handoff directions so split multi-RG
+        # starts score the actual WAN recipient rather than m.target.
+        shifts = {n: self.node_mono_offset[n] - self.lan_mono_offset for n in (0, 1)}
         for m in moves:
-            t, o = m.target, 1 - m.target
-            # #19056: LAN clock -> controller monotonic clock -> each node's clock.
-            st = self.node_mono_offset[t] - self.lan_mono_offset
-            so = self.node_mono_offset[o] - self.lan_mono_offset
-            m.host4 = host4_move(anchor[t], routed[t], m.t_issue_lan + st, m.t_next_lan + st,
-                                 anchor[o], routed[o], m.t_issue_lan + so, m.t_next_lan + so)
+            windows = {n: (m.t_issue_lan + shifts[n], m.t_next_lan + shifts[n]) for n in (0, 1)}
+            m.host4 = host4_score_move(anchor, routed, windows, default_target=m.target)
 
     def _write(self, obj):
         if self.cfg.outdir:
