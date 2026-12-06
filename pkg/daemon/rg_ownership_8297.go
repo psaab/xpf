@@ -154,6 +154,31 @@ func (d *Daemon) proxyARPSuppressedForRG(rgID int) bool {
 	return d.rgOwnershipFor(rgID) == rgOwnershipNotOwner
 }
 
+// proxyARPAffirmativelyOwnedForRG reports whether this node is AFFIRMATIVELY
+// primary for rgID — the fail-closed counterpart to proxyARPSuppressedForRG
+// used for live config-commit GARPs on RG-owned interfaces (#19475).
+//
+// Unlike responder installation (where Unknown must answer so silence is not
+// an outage), emitting an unsolicited GARP on an unsettled boot
+// (rgOwnershipUnknown) or as standby (rgOwnershipNotOwner) would poison
+// upstream neighbor caches with this node's per-node RETH MAC. Therefore ONLY
+// an affirmative rgOwnershipOwner verdict permits a live-commit RG GARP.
+func (d *Daemon) proxyARPAffirmativelyOwnedForRG(rgID int) bool {
+	if rgID <= 0 {
+		return false
+	}
+	switch d.clusterRGOwnership(rgID) {
+	case rgOwnershipOwner:
+		return true
+	case rgOwnershipNotOwner:
+		return false
+	}
+	d.rgStatesMu.RLock()
+	s := d.rgStates[rgID]
+	d.rgStatesMu.RUnlock()
+	return s != nil && s.Ownership() == rgOwnershipOwner
+}
+
 // proxyARPRedundancyGroupFor resolves the redundancy group of the interface a
 // `proxy-arp` entry names, or 0 when it belongs to none.
 //

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net"
@@ -40,6 +41,13 @@ var proxyARPDisableFn = dataplane.DisableProxyResponders
 // prior-interface set through to the NTF_PROXY sweep without touching netlink;
 // production wiring is dataplane.ReconcileProxyARP.
 var proxyARPApplyFn = dataplane.ReconcileProxyARP
+
+// proxyARPSendGARPFn is the gated gratuitous-ARP sender used by
+// reconcileProxyARPWithCommitGARP for newly added standalone IPv4 entries and
+// affirmatively-owned live-commit RG IPv4 entries (#19475). Production wiring
+// is l2announce.SendGratuitousARPBurstGated.
+// Tests mutating this var must restore via t.Cleanup and must not call t.Parallel().
+var proxyARPSendGARPFn = l2announce.SendGratuitousARPBurstGated
 
 // ifaceIndexByName resolves a Linux interface name to its kernel ifindex. It
 // is a package var so the RETH-resolution unit test can drive
@@ -182,6 +190,13 @@ func priorProxyARPIfaceMap(priorNames []string) map[string]int {
 // via cfg.ResolveKernelIfName; losing it would re-break proxy-arp on RETH or
 // VLAN-tagged interfaces.
 func (d *Daemon) reconcileProxyARP(cfg *config.Config) {
+	d.reconcileProxyARPWithCommitGARP(cfg, false)
+}
+
+// reconcileProxyARPWithCommitGARP is the shared body of reconcileProxyARP
+// (periodic / takeover-nudge passes, allowRGCommitGARP=false) and live config
+// commits (applyConfigLocked, allowRGCommitGARP=true) (#19475).
+func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGCommitGARP bool) {
 	// #2475/#4955: a commit that REMOVES proxy-arp (cfg now has zero entries)
 	// must still run so the reconcile can (a) drive the leaked proxy_arp /
 	// proxy_ndp sysctl back to 0 and (b) NeighDel the orphaned NTF_PROXY
@@ -315,19 +330,110 @@ func (d *Daemon) reconcileProxyARP(cfg *config.Config) {
 		proxyARPDisableFn(stale)
 	}
 
+	rgOwnedByName, rgOwnedByIdx := rgOwnedProxyARPIfaces(cfg, ifaceMap, ifaceNames)
+	type eligibleGARP struct {
+		entry dataplane.ProxyARPAdded
+		rgID  int
+	}
+	var eligible []eligibleGARP
 	for _, a := range added {
-		// SendGratuitousARP is IPv4-only; a v6 (AF_INET6) proxy-NDP entry
-		// needs no unsolicited NA to start answering, so skip the GARP for
-		// v6 added entries (#2197 item 1). Failover invalidation is separate:
-		// announceProxyARPPoolAddresses sends a pool-target NA on RG ownership
-		// change (#12172), refreshing upstream neighbor bindings.
-		if a.Iface != "" && a.Family != unix.AF_INET6 {
-			if err := l2announce.SendGratuitousARP(a.Iface, a.IP, 1); err != nil {
-				slog.Warn("proxy-arp: GARP failed", "ip", a.IP, "iface", a.Iface, "err", err)
+		// SendGratuitousARPBurstGated is IPv4-only; a v6 (AF_INET6) proxy-NDP
+		// entry needs no unsolicited NA to start answering, so skip v6 added
+		// entries (#2197 item 1). Failover invalidation is separate:
+		// SendAnnounceTargets sends fair-share bounded, ownership-fenced
+		// pool GARPs and proxy-NAs on RG ownership change (#12172/#19475).
+		if a.Iface == "" || a.Family == unix.AF_INET6 {
+			continue
+		}
+		rgID := rgOwnedByName[a.Iface]
+		if rgID <= 0 && a.Ifindex > 0 {
+			rgID = rgOwnedByIdx[a.Ifindex]
+		}
+		// #19475: on periodic / takeover-nudge reconciles (!allowRGCommitGARP),
+		// RG-owned interfaces skip add-path GARPs completely so takeover relies
+		// on SendAnnounceTargets without redundant unfenced IPv4 double-GARPs.
+		// On live config commits (allowRGCommitGARP), emit ONLY when this node
+		// is affirmatively rgOwnershipOwner (never on unsettled-boot Unknown or
+		// standby NotOwner).
+		if rgID > 0 {
+			if !allowRGCommitGARP || !d.proxyARPAffirmativelyOwnedForRG(rgID) {
+				continue
 			}
 		}
+		eligible = append(eligible, eligibleGARP{entry: a, rgID: rgID})
 	}
+	// dataplane.ReconcileProxyARP builds `added` from Go map iteration order;
+	// sort deterministically before applying the per-pass cap (#19475).
+	sort.Slice(eligible, func(i, j int) bool {
+		if eligible[i].entry.Iface != eligible[j].entry.Iface {
+			return eligible[i].entry.Iface < eligible[j].entry.Iface
+		}
+		ipI := eligible[i].entry.IP.To4()
+		ipJ := eligible[j].entry.IP.To4()
+		if ipI != nil && ipJ != nil {
+			return bytes.Compare(ipI, ipJ) < 0
+		}
+		return eligible[i].entry.IP.String() < eligible[j].entry.IP.String()
+	})
+	garpAttempted := 0
+	for _, item := range eligible {
+		var stillValid l2announce.BurstStillValid
+		if item.rgID > 0 {
+			rgID := item.rgID
+			stillValid = func() bool {
+				return !d.directVIPShuttingDown.Load() && d.proxyARPAffirmativelyOwnedForRG(rgID)
+			}
+			if !stillValid() {
+				continue
+			}
+		} else {
+			stillValid = func() bool { return true }
+		}
+		if garpAttempted >= l2announce.PoolAnnounceMaxAddresses {
+			slog.Warn("proxy-arp: reconcile GARP truncated at per-pass limit",
+				"attempted", garpAttempted, "max", l2announce.PoolAnnounceMaxAddresses)
+			break
+		}
+		garpAttempted++
+		if err := proxyARPSendGARPFn(item.entry.Iface, item.entry.IP, 1, stillValid); err != nil {
+			slog.Warn("proxy-arp: GARP failed", "ip", item.entry.IP, "iface", item.entry.Iface, "err", err)
+		}
+	}
+}
 
+// rgOwnedProxyARPIfaces maps interface names (both configured Junos refs and
+// resolved Linux netdev names) and kernel ifindexes to their owning HA
+// redundancy group (> 0) for configured proxy-ARP/NDP entries (#19475).
+//
+// Returns nil maps when cfg has no chassis cluster stanza so standalone
+// configs carrying inert RETH definitions are never treated as HA-owned.
+// Precomputes cfg.RefRGIndexFor() once and reuses ifaceNames[idx] from
+// proxyARPIfaceMapFiltered to avoid per-entry O(interfaces) rebuilds.
+func rgOwnedProxyARPIfaces(cfg *config.Config, ifaceMap map[string]int, ifaceNames map[int]string) (byName map[string]int, byIdx map[int]int) {
+	if cfg == nil || cfg.Chassis.Cluster == nil {
+		return nil, nil
+	}
+	rgIdx := cfg.RefRGIndexFor()
+	for _, entry := range cfg.Security.NAT.ProxyARP {
+		rg, owned := rgIdx.Lookup(entry.Interface)
+		if !owned || rg <= 0 {
+			continue
+		}
+		if byName == nil {
+			byName = make(map[string]int)
+			byIdx = make(map[int]int)
+		}
+		byName[entry.Interface] = rg
+		if idx, ok := ifaceMap[entry.Interface]; ok && idx > 0 {
+			byIdx[idx] = rg
+			if linux := ifaceNames[idx]; linux != "" {
+				byName[linux] = rg
+			}
+		} else if linux := cfg.ResolveKernelIfName(entry.Interface); linux != "" {
+			byName[linux] = rg
+		}
+	}
+	return byName, byIdx
 }
 
 // proxyARPResponderTargets maps kernel netdev name -> every Junos

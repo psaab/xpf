@@ -70,7 +70,8 @@ func EffectiveAnnounceBurstCount(configured int) (count int, clamped bool) {
 // deterministic: interfaces sorted, addresses in walk order, router-LL
 // in placement order, pool in configured order. Pool breadth is NOT
 // truncated here; SendAnnounceTargets enforces PoolAnnounceMaxAddresses
-// so a parity test sees the identical full set both modes would attempt.
+// with fair-share per-family budgeting (#19475) so a parity test sees the
+// identical full set both modes would attempt.
 func AnnounceTargets(cfg *config.Config, rgID int, probeDerive func(*net.IPNet) (net.IP, bool)) []AnnounceTarget {
 	if cfg == nil || rgID <= 0 {
 		return nil

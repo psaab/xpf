@@ -92,8 +92,12 @@ func AnnounceTargetsFromVIPMap(vipMap map[string][]string, burst int, derive fun
 }
 
 // PoolAnnounceMaxAddresses bounds how many pool addresses one RG
-// ownership change announces (#8405; see daemon_ha_vip.go history).
-// Attempted sends count, not only successes.
+// ownership change announces across both address families (#8405/#19475;
+// see daemon_ha_vip.go history). Attempted sends count, not only successes.
+// When both IPv4 and IPv6 pool targets are present and their combined count
+// exceeds this cap, poolFamilyBudgets guarantees each family up to half the
+// budget and rolls any unused share over to the other family so neither
+// family can starve the other.
 const PoolAnnounceMaxAddresses = 64
 
 // Sender seams so tests can capture the frame sequence without AF_PACKET I/O.
@@ -147,11 +151,38 @@ func (s AnnounceSender) probe() func(string, net.IP, net.IP) error {
 
 // AnnounceResult reports the emitted target results and first error to callers.
 type AnnounceResult struct {
-	Sent           int // targets whose first frame succeeded
-	PoolAttempted  int
-	PoolTruncated  bool
-	FirstErr       error
-	ProbeSucceeded bool // a gateway ARP probe succeeded (#17052: lets the VRRP leg log probe success independent of the GARP result)
+	Sent            int // targets whose first frame succeeded
+	PoolAttempted   int
+	PoolV4Attempted int
+	PoolV6Attempted int
+	PoolTruncated   bool
+	PoolV4Truncated bool
+	PoolV6Truncated bool
+	FirstErr        error
+	ProbeSucceeded  bool // a gateway ARP probe succeeded (#17052: lets the VRRP leg log probe success independent of the GARP result)
+}
+
+// poolFamilyBudgets splits maxTotal across IPv4 and IPv6 pool targets so
+// neither family can starve the other when total targets exceed maxTotal
+// (#19475). Each family is guaranteed up to maxTotal/2 slots; any unused
+// share from a smaller family rolls over to the other family so single-family
+// or lopsided dual-stack pools still use the full maxTotal budget while
+// keeping total synchronous failover pool sends bounded at maxTotal.
+func poolFamilyBudgets(v4Total, v6Total, maxTotal int) (v4Budget, v6Budget int) {
+	if maxTotal <= 0 {
+		return 0, 0
+	}
+	if v4Total+v6Total <= maxTotal {
+		return v4Total, v6Total
+	}
+	half := maxTotal / 2
+	if v4Total <= half {
+		return v4Total, maxTotal - v4Total
+	}
+	if v6Total <= half {
+		return maxTotal - v6Total, v6Total
+	}
+	return half, maxTotal - half
 }
 
 // SendAnnounceTargets emits the frame sequence for targets in order:
@@ -160,12 +191,25 @@ type AnnounceResult struct {
 // follow-up frames (inside the gated senders) and, for pool targets, is
 // consulted before each send so a mid-announce abdication stops rather
 // than lies (#8405). Pool breadth is truncated at
-// PoolAnnounceMaxAddresses attempted sends. Per-target failures are
-// logged once per target (never per frame) and do not stop the sweep,
-// matching both engines' historic behaviour.
+// PoolAnnounceMaxAddresses attempted sends across both families using
+// work-conserving fair-share per-family budgets (#19475), so a large IPv4
+// proxy-ARP block compiled ahead of proxy-NDP cannot starve IPv6 (or vice
+// versa) and exhausting one family's share never aborts remaining targets.
+// Per-target failures are logged once per target (never per frame) and do
+// not stop the sweep, matching both engines' historic behaviour.
 func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, sender AnnounceSender) AnnounceResult {
 	var res AnnounceResult
-	poolAttempted := 0
+	var v4Total, v6Total int
+	for _, t := range targets {
+		switch t.Kind {
+		case AnnouncePoolV4:
+			v4Total++
+		case AnnouncePoolV6:
+			v6Total++
+		}
+	}
+	v4Budget, v6Budget := poolFamilyBudgets(v4Total, v6Total, PoolAnnounceMaxAddresses)
+
 	for _, t := range targets {
 		switch t.Kind {
 		case AnnounceVIP:
@@ -202,23 +246,45 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 				continue
 			}
 			res.Sent++
-		case AnnouncePoolV4, AnnouncePoolV6:
+		case AnnouncePoolV4:
+			if res.PoolV4Attempted >= v4Budget {
+				if !res.PoolV4Truncated {
+					if stillValid != nil && !stillValid() {
+						return res
+					}
+					res.PoolV4Truncated = true
+					res.PoolTruncated = true
+				}
+				continue
+			}
 			if stillValid != nil && !stillValid() {
 				return res
 			}
-			if poolAttempted >= PoolAnnounceMaxAddresses {
-				res.PoolAttempted = poolAttempted
-				res.PoolTruncated = true
+			res.PoolV4Attempted++
+			res.PoolAttempted++
+			if err := sender.garp()(t.Iface, t.IP, 1, stillValid); err != nil {
+				slog.Warn("announce: pool announce failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
+				res.noteErr(err)
+				continue
+			}
+			res.Sent++
+		case AnnouncePoolV6:
+			if res.PoolV6Attempted >= v6Budget {
+				if !res.PoolV6Truncated {
+					if stillValid != nil && !stillValid() {
+						return res
+					}
+					res.PoolV6Truncated = true
+					res.PoolTruncated = true
+				}
+				continue
+			}
+			if stillValid != nil && !stillValid() {
 				return res
 			}
-			poolAttempted++
-			var err error
-			if t.Kind == AnnouncePoolV4 {
-				err = sender.garp()(t.Iface, t.IP, 1, stillValid)
-			} else {
-				err = sender.proxyNA()(t.Iface, t.IP, 1, stillValid)
-			}
-			if err != nil {
+			res.PoolV6Attempted++
+			res.PoolAttempted++
+			if err := sender.proxyNA()(t.Iface, t.IP, 1, stillValid); err != nil {
 				slog.Warn("announce: pool announce failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
 				res.noteErr(err)
 				continue
@@ -226,7 +292,6 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 			res.Sent++
 		}
 	}
-	res.PoolAttempted = poolAttempted
 	return res
 }
 

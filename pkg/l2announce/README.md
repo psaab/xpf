@@ -6,7 +6,7 @@ Leaf raw-socket L2 neighbor-announcement and proxy-ARP responder primitives (#17
 
 - `garp_na.go`: AF_PACKET raw-socket senders for IPv4 gratuitous ARP (`SendGratuitousARP`, `SendGratuitousARPBurstGated`), IPv4 ARP probes (`SendARPProbe`, `PrimaryIPv4`), IPv6 unsolicited Neighbor Advertisements (`SendGratuitousIPv6`, `SendGratuitousIPv6BurstGated`, `SendProxyGratuitousIPv6BurstGated`), IPv6 Neighbor Solicitations (`SendNDSolicitation`, `SendNDSolicitationFromInterface`), the required abdication predicate `BurstStillValid` (#2867/#17158), and the atomic follow-up error counter `BurstSendErrors()` (#2623/#17327).
 - `arp_responder.go`: IPv4 proxy-ARP frame parser, policy verdict (`DecideARPReply`, `HandleARPFrame`), unicast reply builder (`BuildARPReply`), and cancellable AF_PACKET receiver (`OpenARPReceiver` via `linuxsock.PpollRecv`, #8621/#17231).
-- `announce_engine.go`: failover announcement target types (`AnnounceKind`, `AnnounceTarget`, `AnnounceSender`, `AnnounceResult`), `EffectiveAnnounceBurstCount`, `AnnounceTargetsFromVIPMap`, `PoolAnnounceMaxAddresses`, and `SendAnnounceTargets` (#17052).
+- `announce_engine.go`: failover announcement target types (`AnnounceKind`, `AnnounceTarget`, `AnnounceSender`, `AnnounceResult`), `EffectiveAnnounceBurstCount`, `AnnounceTargetsFromVIPMap`, `PoolAnnounceMaxAddresses`, and `SendAnnounceTargets` (#17052; #19475 adds work-conserving per-family fair-share pool budgeting and per-family attempted/truncated accounting so IPv4 proxy-ARP cannot starve IPv6 proxy-NDP or vice versa).
 - `test_seams.go`: `ExerciseBurstFollowupsForTesting` for cross-package observability tests (e.g. `pkg/cluster` #17327 FormatStatistics / Prometheus metric tests).
 
 ## Dependencies

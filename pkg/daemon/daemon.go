@@ -2021,10 +2021,11 @@ type Daemon struct {
 	// RG, not per send. Guarded by garpClampWarnMu.
 	garpClampWarnMu sync.Mutex
 	garpClampWarned map[int]bool
-	// poolTruncWarned dedups the #8405 pool-truncation warning per RG
-	// (#17052: split from garpClampWarned so a clamp warning no longer
-	// suppresses the distinct truncation warning). Guarded by garpClampWarnMu.
-	poolTruncWarned map[int]bool
+	// poolTruncWarned dedups the #8405/#19475 pool-truncation warning per RG
+	// and address family bitmask (bit 0 = v4, bit 1 = v6) so repeated
+	// failovers stay quiet while a newly truncated second family still logs
+	// once (#17052: split from garpClampWarned). Guarded by garpClampWarnMu.
+	poolTruncWarned map[int]uint8
 	// localFailoverCommitReady tracks whether this node has already
 	// applied the local side of a freshly committed transfer request for
 	// each RG. The cluster manager waits on this before telling the peer

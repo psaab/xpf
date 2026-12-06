@@ -641,12 +641,7 @@ func (d *Daemon) directSendGARPs(rgID int) {
 		return
 	}
 	res := l2announce.SendAnnounceTargets(targets, stillValid, d.directSender())
-	if res.PoolTruncated && d.warnPoolTruncOnce(rgID) {
-		slog.Warn("directSendGARPs: pool proxy-ARP/NDP announce truncated",
-			"rg", rgID, "attempted", res.PoolAttempted,
-			"max", l2announce.PoolAnnounceMaxAddresses,
-			"consequence", "the remaining pool addresses rely on upstream neighbor-discovery ageing")
-	}
+	d.logPoolAnnounceTruncated("directSendGARPs", rgID, res)
 }
 
 func clusterClampedCount(cfg *config.Config, rgID int) int {
@@ -844,12 +839,7 @@ func (d *Daemon) sendVRRPModeNonVIPAnnounce(rgID int, generation uint64) l2annou
 		return l2announce.AnnounceResult{}
 	}
 	res := l2announce.SendAnnounceTargets(targets, stillValid, d.directSender())
-	if res.PoolTruncated && d.warnPoolTruncOnce(rgID) {
-		slog.Warn("vrrp-mode announce: pool proxy-ARP/NDP announce truncated",
-			"rg", rgID, "attempted", res.PoolAttempted,
-			"max", l2announce.PoolAnnounceMaxAddresses,
-			"consequence", "the remaining pool addresses rely on upstream neighbor-discovery ageing")
-	}
+	d.logPoolAnnounceTruncated("vrrp-mode announce", rgID, res)
 	return res
 }
 
@@ -894,19 +884,53 @@ func (d *Daemon) clearVIPWarning(ifName string) {
 // the shared bound (#17052/#17325: the constant lives in pkg/l2announce).
 const proxyARPAnnounceMaxAddresses = l2announce.PoolAnnounceMaxAddresses
 
+const (
+	poolTruncMaskV4 uint8 = 1 << iota
+	poolTruncMaskV6
+	poolTruncMaskAny
+)
+
 // warnPoolTruncOnce mirrors warnGARPClampOnce for the pool-truncation
-// warning: at most once per RG (never per failover).
-func (d *Daemon) warnPoolTruncOnce(rgID int) bool {
+// warning: at most once per (RG, truncated-family) so repeated failovers
+// stay quiet while a newly truncated second family still surfaces once
+// (#8405/#19475).
+func (d *Daemon) warnPoolTruncOnce(rgID int, v4Trunc, v6Trunc bool) bool {
+	var mask uint8
+	if v4Trunc {
+		mask |= poolTruncMaskV4
+	}
+	if v6Trunc {
+		mask |= poolTruncMaskV6
+	}
+	if mask == 0 {
+		mask = poolTruncMaskAny
+	}
 	d.garpClampWarnMu.Lock()
 	defer d.garpClampWarnMu.Unlock()
 	if d.poolTruncWarned == nil {
-		d.poolTruncWarned = make(map[int]bool)
+		d.poolTruncWarned = make(map[int]uint8)
 	}
-	if d.poolTruncWarned[rgID] {
+	seen := d.poolTruncWarned[rgID]
+	if seen&mask == mask {
 		return false
 	}
-	d.poolTruncWarned[rgID] = true
+	d.poolTruncWarned[rgID] = seen | mask
 	return true
+}
+
+func (d *Daemon) logPoolAnnounceTruncated(caller string, rgID int, res l2announce.AnnounceResult) {
+	if !res.PoolTruncated || !d.warnPoolTruncOnce(rgID, res.PoolV4Truncated, res.PoolV6Truncated) {
+		return
+	}
+	slog.Warn(caller+": pool proxy-ARP/NDP announce truncated",
+		"rg", rgID,
+		"attempted", res.PoolAttempted,
+		"v4_attempted", res.PoolV4Attempted,
+		"v6_attempted", res.PoolV6Attempted,
+		"v4_truncated", res.PoolV4Truncated,
+		"v6_truncated", res.PoolV6Truncated,
+		"max", l2announce.PoolAnnounceMaxAddresses,
+		"consequence", "the remaining pool addresses rely on upstream neighbor-discovery ageing")
 }
 
 // announceProxyARPPoolAddresses sends ONE gratuitous ARP per IPv4 pool
@@ -930,12 +954,7 @@ func (d *Daemon) announceProxyARPPoolAddresses(cfg *config.Config, rgID int, sti
 		return
 	}
 	res := l2announce.SendAnnounceTargets(cluster.PoolAnnounceTargets(cfg, rgID), stillValid, d.directSender())
-	if res.PoolTruncated && d.warnPoolTruncOnce(rgID) {
-		slog.Warn("directSendGARPs: pool proxy-ARP/NDP announce truncated",
-			"rg", rgID, "attempted", res.PoolAttempted,
-			"max", l2announce.PoolAnnounceMaxAddresses,
-			"consequence", "the remaining pool addresses rely on upstream neighbor-discovery ageing")
-	}
+	d.logPoolAnnounceTruncated("directSendGARPs", rgID, res)
 	if res.Sent > 0 {
 		slog.Info("directSendGARPs: announced pool proxy-ARP/NDP addresses",
 			"rg", rgID, "count", res.Sent)
