@@ -178,10 +178,14 @@ func (p *clientRequestProcessor) process(data []byte, srcAddr net.Addr) {
 		return
 	}
 
-	// RFC 1542 §4.1.1 / RFC 3046 relay chaining (#5071) and RFC 3046 §2.1
-	// anti-spoofing (#5414): capture both conditions BEFORE any mutation.
-	chained := ir.trustOption82 && giaddrIsSet(pkt.GatewayIPAddr)
-	forgedGiaddr := !ir.trustOption82 && giaddrIsSet(pkt.GatewayIPAddr)
+	// RFC 1542 §4.1.1 / RFC 3046 relay chaining (#5071), RFC 3046 §2.1
+	// anti-spoofing (#5414), and trusted downstream L2 Option 82 preservation
+	// (#19516): capture conditions BEFORE any mutation.
+	giSet := giaddrIsSet(pkt.GatewayIPAddr)
+	hasOpt82 := hasOption82(pkt)
+	chained := ir.trustOption82 && giSet
+	trustedL2Opt82 := ir.trustOption82 && !giSet && hasOpt82
+	forgedGiaddr := !ir.trustOption82 && giSet
 	forgedGiaddrValue := pkt.GatewayIPAddr
 
 	// Enforce the RFC 1542 §4.1.1 hop limit BEFORE incrementing (#4309).
@@ -193,11 +197,25 @@ func (p *clientRequestProcessor) process(data []byte, srcAddr net.Addr) {
 	}
 	pkt.HopCount++
 
-	if chained {
+	preserveOption82 := false
+	switch {
+	case chained:
+		// Trusted downstream L3 relay: preserve both giaddr and Option 82.
+		preserveOption82 = true
 		slog.Debug("dhcp-relay: preserving downstream giaddr and Option 82 (relay chain)",
 			"interface", ifaceName,
 			"giaddr", pkt.GatewayIPAddr, "hops", pkt.HopCount)
-	} else {
+	case trustedL2Opt82:
+		// Trusted downstream L2 DHCP-snooping agent (RFC 3046 §2.1 / Junos
+		// `overrides trust-option-82`): stamp this relay's giaddr so the
+		// server replies here, preserve the downstream Option 82 untouched,
+		// and retain it on the server reply (RFC 3046 §2.2).
+		preserveOption82 = true
+		pkt.GatewayIPAddr = p.giaddr
+		slog.Debug("dhcp-relay: stamping giaddr and preserving trusted downstream Option 82",
+			"interface", ifaceName,
+			"giaddr", pkt.GatewayIPAddr, "hops", pkt.HopCount)
+	default:
 		if forgedGiaddr {
 			ir.requestsUntrustedGiaddrReset.Add(1)
 			slog.Debug("dhcp-relay: untrusted client-forged giaddr reset "+
@@ -205,6 +223,11 @@ func (p *clientRequestProcessor) process(data []byte, srcAddr net.Addr) {
 				"interface", ifaceName,
 				"client_mac", pkt.ClientHWAddr,
 				"forged_giaddr", forgedGiaddrValue, "src", srcAddr)
+		} else if !ir.trustOption82 && hasOpt82 {
+			slog.Debug("dhcp-relay: replacing untrusted client-supplied Option 82 "+
+				"(RFC 3046 anti-spoofing)",
+				"interface", ifaceName,
+				"client_mac", pkt.ClientHWAddr, "src", srcAddr)
 		}
 		pkt.GatewayIPAddr = p.giaddr
 		addOption82(pkt, ifaceName)
@@ -217,8 +240,9 @@ func (p *clientRequestProcessor) process(data []byte, srcAddr net.Addr) {
 		return
 	}
 
-	// #6562: record this transaction as outstanding BEFORE writing it upstream.
-	insertPending(ir.pending, pkt)
+	// #6562 / #19516: record this transaction as outstanding (with ciaddr and
+	// Option 82 authorship) BEFORE writing it upstream.
+	insertPendingWithOption82(ir.pending, pkt, preserveOption82)
 
 	// Unicast the modified packet to each server in the active group.
 	relayData := pkt.ToBytes()
@@ -230,4 +254,12 @@ func (p *clientRequestProcessor) process(data []byte, srcAddr net.Addr) {
 		}
 	}
 	ir.requestsRelayed.Add(1)
+}
+
+// hasOption82 reports whether pkt carries a non-empty Option 82 (Relay Agent
+// Information, RFC 3046). Under RFC 3046 §2.0 an Option 82 must contain at
+// least one sub-option, so an absent or zero-length option is treated as not
+// present.
+func hasOption82(pkt *dhcpv4.DHCPv4) bool {
+	return pkt != nil && len(pkt.Options.Get(option82)) > 0
 }

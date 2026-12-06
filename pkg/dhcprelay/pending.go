@@ -53,20 +53,20 @@ import (
 // ciaddr is likewise NOT part of the key (#14188): a DISCOVER/SELECTING
 // request carries ciaddr 0.0.0.0 while its ACK may carry the leased address
 // there, so keying on it would break ordinary exchanges. Instead the v4
-// insert path records the request ciaddr beside the entry (see
-// insertPending / requestCiaddr / matchesPending) and the ciaddr-unicast
-// delivery row requires the reply ciaddr to equal it.
+// insert path records pending4Entry (request ciaddr plus whether downstream
+// Option 82 was preserved rather than locally authored, #19516) as the
+// generic payload V of pendingTableOf[pendingKey, pending4Entry], and the
+// reply path reads it via lookupPending / matchesPending.
 //
 // FAIL DIRECTION. This table gates live DHCP for real clients, so every path
 // that can drop a legitimate reply is counted and logged on interfaceRelay
 // (repliesDroppedNoRequest, pendingEvicted) — an over-strict binding must be
 // visible in `show services dhcp relay`, never silent.
 //
-// SHARED CORE (#10699). The table is generic over its key: v4 instantiates
-// pendingTable (pendingKey: xid+chaddr, below) and DHCPv6 instantiates
-// pendingTableOf[pending6Key, pending6Entry] (xid+DUID+IAID key, soliciting
-// client address payload, see pending6.go). One ring, one
-// re-learn every lesson in these comments the hard way.
+// SHARED CORE (#10699). The table is generic over its key and payload: v4
+// instantiates pendingTable (pendingKey: xid+chaddr, pending4Entry payload)
+// and DHCPv6 instantiates pendingTableOf[pending6Key, pending6Entry]
+// (xid+DUID+IAID key, soliciting client address payload, see pending6.go).
 
 const (
 	// pendingTTL is the NOMINAL reply-binding window: how long a forwarded
@@ -220,6 +220,36 @@ func pendingKeyFor(pkt *dhcpv4.DHCPv4) pendingKey {
 	return k
 }
 
+// pending4Entry is the per-transaction payload stored alongside a DHCPv4
+// pending key: the request ciaddr (#14188) and Option 82 authorship (#19516).
+// Kept value-only (no heap slice/pointer) so a pendingSlot stays 64 bytes
+// (one cache line) with zero per-insert allocations and zero GC scan cost.
+// Its zero value fails safe: ciaddr-unicast rejects any nonzero reply ciaddr
+// and handleServerResponses strips Option 82 before delivering to the client.
+type pending4Entry struct {
+	ciaddr           [4]byte
+	hasCiaddr        bool
+	preserveOption82 bool
+}
+
+func (e pending4Entry) ciaddrIP() net.IP {
+	if !e.hasCiaddr {
+		return nil
+	}
+	return net.IP{e.ciaddr[0], e.ciaddr[1], e.ciaddr[2], e.ciaddr[3]}
+}
+
+func pending4EntryFor(pkt *dhcpv4.DHCPv4, preserveOption82 bool) pending4Entry {
+	e := pending4Entry{preserveOption82: preserveOption82}
+	if pkt != nil {
+		if v4 := pkt.ClientIPAddr.To4(); v4 != nil && !v4.Equal(net.IPv4zero) {
+			copy(e.ciaddr[:], v4)
+			e.hasCiaddr = true
+		}
+	}
+	return e
+}
+
 // pendingSlotOf is one insertion in the expiry-ordered ring. pendingSlot is
 // the v4 instantiation; the v6 relay uses a pendingSlotOf alias (see below).
 type pendingSlotOf[K comparable, V any] struct {
@@ -230,15 +260,11 @@ type pendingSlotOf[K comparable, V any] struct {
 	// key is re-inserted, the map moves to the new generation and every older
 	// slot becomes stale. See pendingEntry.gen.
 	gen uint64
-	// ciaddr is the v4 request ciaddr recorded beside the binding (#14188).
-	// Zero for the v6 instantiation, which never reads it. Only live slots
-	// carry it into snapshot/adopt.
-	ciaddr net.IP
 }
 
 // pendingSlot is the v4 pending key's ring slot. Alias, not a copy: every
 // method below is defined once on pendingTableOf[K, V].
-type pendingSlot = pendingSlotOf[pendingKey, struct{}]
+type pendingSlot = pendingSlotOf[pendingKey, pending4Entry]
 
 // pendingEntry is the live state for one key: its payload, expiry, and the
 // generation of the ring slot that owns it.
@@ -246,16 +272,13 @@ type pendingEntry[V any] struct {
 	value V
 	exp   time.Time
 	gen   uint64
-	// ciaddr is the request ciaddr for the v4 ciaddr-unicast check (#14188);
-	// zero/unused for v6.
-	ciaddr net.IP
 }
 
 // pendingTableOf is a bounded, expiring set of outstanding relayed requests,
 // generic over key and payload so the v4 and DHCPv6 relays share one ring, one
 // expiry/eviction discipline, and one set of O(1) pins. pendingTable is the
-// v4 instantiation (key pendingKey, empty payload); the v6 relay instantiates
-// pendingTableOf[pending6Key, pending6Entry] (see pending6.go).
+// v4 instantiation (key pendingKey, pending4Entry payload); the v6 relay
+// instantiates pendingTableOf[pending6Key, pending6Entry] (see pending6.go).
 //
 // It is written by the client-facing read loop and read by the server-facing
 // reply loop — two different goroutines within one relay session — so it is
@@ -313,7 +336,7 @@ type pendingTableOf[K comparable, V any] struct {
 }
 
 // pendingTable is the v4 instantiation of pendingTableOf. Alias, not a copy.
-type pendingTable = pendingTableOf[pendingKey, struct{}]
+type pendingTable = pendingTableOf[pendingKey, pending4Entry]
 
 // newPendingTableOf builds a table for any comparable key. A nil clock
 // defaults to time.Now; a non-positive capacity or ttl falls back to the
@@ -338,10 +361,10 @@ func newPendingTableOf[K comparable, V any](capacity int, ttl time.Duration, now
 }
 
 // newPendingTable builds the v4 table. It is
-// newPendingTableOf[pendingKey, struct{}], kept so every v4 caller and test
-// reads unchanged.
+// newPendingTableOf[pendingKey, pending4Entry], kept so every v4 caller and
+// test reads unchanged.
 func newPendingTable(capacity int, ttl time.Duration, now func() time.Time) *pendingTable {
-	return newPendingTableOf[pendingKey, struct{}](capacity, ttl, now)
+	return newPendingTableOf[pendingKey, pending4Entry](capacity, ttl, now)
 }
 
 // insert records a forwarded request as bindable for ttl.
@@ -448,84 +471,45 @@ func (t *pendingTableOf[K, V]) insertValue(k K, value V) {
 	t.pushLocked(k, value, now.Add(t.ttl))
 }
 
-// insertCiaddr is insert plus the request ciaddr recorded beside the entry.
-// It inserts normally (identical expiry/eviction discipline) then stamps
-// the ciaddr onto the live entry and its owning ring slot.
-func (t *pendingTableOf[K, V]) insertCiaddr(k K, ciaddr net.IP) {
-	if t == nil {
-		return
-	}
-	t.insert(k)
-	if ciaddr == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	e, ok := t.entries[k]
-	if !ok {
-		return
-	}
-	ci4 := append(net.IP(nil), ciaddr.To4()...)
-	e.ciaddr = ci4
-	t.entries[k] = e
-	// Update the owning ring slot (newest slot for this key/gen).
-	for i := t.count - 1; i >= 0; i-- {
-		idx := (t.head + i) % len(t.ring)
-		if t.ring[idx].gen == e.gen {
-			// Key equality check via map generation is sufficient: gen is unique.
-			t.ring[idx].ciaddr = ci4
-			break
-		}
-	}
+// insertPending records a v4 forwarded request and its ciaddr (#14188) with
+// locally-authored Option 82 semantics (preserveOption82=false, fail-safe).
+func insertPending(t *pendingTable, pkt *dhcpv4.DHCPv4) {
+	insertPendingWithOption82(t, pkt, false)
 }
 
-// insertPending records a v4 forwarded request and its ciaddr (#14188).
-func insertPending(t *pendingTable, pkt *dhcpv4.DHCPv4) {
+// insertPendingWithOption82 records a v4 forwarded request, its ciaddr
+// (#14188), and whether a trusted downstream Option 82 was preserved rather
+// than locally authored (#19516) in a single atomic pendingTable insertion.
+func insertPendingWithOption82(t *pendingTable, pkt *dhcpv4.DHCPv4, preserveOption82 bool) {
 	if t == nil || pkt == nil {
 		return
 	}
-	t.insertCiaddr(pendingKeyFor(pkt), pkt.ClientIPAddr.To4())
+	t.insertValue(pendingKeyFor(pkt), pending4EntryFor(pkt, preserveOption82))
 }
 
-// requestCiaddr returns the ciaddr recorded for an unexpired binding.
-func requestCiaddr(t *pendingTable, k pendingKey) (net.IP, bool) {
-	if t == nil {
-		return nil, false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	e, ok := t.entries[k]
-	if !ok || !t.now().Before(e.exp) {
-		return nil, false
-	}
-	if e.ciaddr == nil {
-		return nil, true
-	}
-	return append(net.IP(nil), e.ciaddr...), true
+// lookupPending returns the live v4 transaction metadata for k.
+func lookupPending(t *pendingTable, k pendingKey) (pending4Entry, bool) {
+	return t.lookup(k)
 }
 
 // matchesPending returns the recorded request ciaddr and whether the
 // binding exists and is unexpired.
 func matchesPending(t *pendingTable, k pendingKey) (net.IP, bool) {
-	return requestCiaddr(t, k)
+	e, ok := lookupPending(t, k)
+	if !ok {
+		return nil, false
+	}
+	return e.ciaddrIP(), true
 }
 
 // pushLocked records one key with an explicit expiry, assigning it a fresh
 // generation. Callers MUST push in non-decreasing expiry order so the ring
 // stays expiry-ordered, and MUST have already made room. Caller holds mu.
 func (t *pendingTableOf[K, V]) pushLocked(k K, value V, exp time.Time) {
-	t.pushLockedCiaddr(k, value, exp, nil)
-}
-
-func (t *pendingTableOf[K, V]) pushLockedCiaddr(k K, value V, exp time.Time, ciaddr net.IP) {
 	gen := t.nextGen
 	t.nextGen++
-	var ci4 net.IP
-	if ciaddr != nil {
-		ci4 = append(net.IP(nil), ciaddr.To4()...)
-	}
-	t.entries[k] = pendingEntry[V]{value: value, exp: exp, gen: gen, ciaddr: ci4}
-	t.ring[(t.head+t.count)%len(t.ring)] = pendingSlotOf[K, V]{key: k, value: value, exp: exp, gen: gen, ciaddr: ci4}
+	t.entries[k] = pendingEntry[V]{value: value, exp: exp, gen: gen}
+	t.ring[(t.head+t.count)%len(t.ring)] = pendingSlotOf[K, V]{key: k, value: value, exp: exp, gen: gen}
 	t.count++
 }
 
@@ -668,7 +652,7 @@ func (t *pendingTableOf[K, V]) adopt(slots []pendingSlotOf[K, V]) {
 		slots = slots[len(slots)-capacity:] // keep the NEWEST (longest-lived)
 	}
 	for _, s := range slots {
-		t.pushLockedCiaddr(s.key, s.value, s.exp, s.ciaddr)
+		t.pushLocked(s.key, s.value, s.exp)
 	}
 }
 

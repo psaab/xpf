@@ -111,67 +111,83 @@ The `INFORM` reply (a server-issued `ACK` with no `yiaddr` but a real
 real `ciaddr`" UDP-unicast row — the client already owns and ARP-answers for
 its address.
 
-## Relay chaining — giaddr / Option 82 ownership (#5071, #5414)
+## Relay chaining — giaddr / Option 82 ownership (#5071, #5414, #19516)
 
-The forward loop distinguishes a **first-hop** relay from an **intermediate**
-relay in a chain by inspecting the inbound BOOTREQUEST's `giaddr`
-(`GatewayIPAddr`), per RFC 1542 §4.1.1 / RFC 3046. Critically, a non-zero
-`giaddr` is trusted as a genuine downstream-relay stamp **only on a trusted
-relay uplink** (`overrides trust-option-82`, #5414); on the default untrusted
-client-facing interface it is treated as client-forged and overwritten:
+The forward loop distinguishes a **first-hop** relay, a **trusted downstream L2
+DHCP-snooping agent** (`giaddr == 0.0.0.0` with pre-existing Option 82, RFC
+3046 §2.1 / #19516), and a **downstream L3 relay** (non-zero `giaddr`) by
+inspecting both `GatewayIPAddr` (`giaddr`) and inbound Option 82, per RFC 1542
+§4.1.1 and RFC 3046 §2.1–§2.2. Critically, inbound `giaddr` and Option 82 are
+trusted **only on a trusted uplink** (`overrides trust-option-82`, #5414,
+#19516); on the default untrusted client-facing interface both are treated as
+client-forged and overwritten:
 
-| Interface trust | Inbound `giaddr` | `giaddr` action | Option 82 action | `hops` |
-|-----------------|------------------|-----------------|------------------|--------|
-| any | `0.0.0.0` (first hop) | **stamp** this relay's interface IP | **insert** `circuit-id` = interface name | increment (after limit check) |
-| **untrusted** (default) | non-zero (client-forged) | **overwrite** with this relay's IP | **strip + re-insert** this relay's `circuit-id` | increment (after limit check) |
-| **trusted** (`trust-option-82`) | non-zero (downstream relay) | **preserve** untouched | **preserve** the downstream option untouched (no `Del`/overwrite) | increment (after limit check) |
+| Interface trust | Inbound `giaddr` | Inbound Option 82 | `giaddr` action | Request Option 82 action | Reply Option 82 action | `hops` |
+|-----------------|------------------|-------------------|-----------------|--------------------------|------------------------|--------|
+| **untrusted** (default) | `0.0.0.0` | absent or present (spoofed) | **stamp** this relay's interface IP | **strip + insert** `circuit-id` = interface name | **strip** (locally authored) | increment (after limit check) |
+| **untrusted** (default) | non-zero (client-forged) | absent or present (spoofed) | **overwrite** with this relay's IP (+ `RequestsUntrustedGiaddrReset`) | **strip + insert** this relay's `circuit-id` | **strip** (locally authored) | increment (after limit check) |
+| **trusted** (`trust-option-82`) | `0.0.0.0` | absent (or 0-length) | **stamp** this relay's interface IP | **insert** `circuit-id` = interface name | **strip** (locally authored) | increment (after limit check) |
+| **trusted** (`trust-option-82`) | `0.0.0.0` | present (downstream L2 agent, #19516) | **stamp** this relay's interface IP | **preserve** downstream Option 82 byte-for-byte | **preserve** server-echoed Option 82 (RFC 3046 §2.2) | increment (after limit check) |
+| **trusted** (`trust-option-82`) | non-zero (downstream L3 relay) | absent or present | **preserve** untouched | **preserve** untouched (no `Del`/overwrite or add) | n/a (server replies to downstream `giaddr:67`; not locally authored) | increment (after limit check) |
 
-The **first relay on the client segment owns both fields**: the server selects
-the client's address pool from the `giaddr` it sees and unicasts its
-`OFFER`/`ACK` back to `giaddr:67`, and the original `circuit-id` must survive so
-the operator's per-port Option 82 policy still applies at the server. On a
-**trusted** uplink an intermediate relay that overwrote `giaddr` would make the
-server lease from the wrong pool and reply to the wrong relay; overwriting
-Option 82 would destroy the downstream `circuit-id`. So on a trusted-chained
-request this relay changes **only** the BOOTP `hops` field.
+The **first L3 relay on the client segment owns `giaddr`**: the server selects
+the client's address pool from `giaddr` and unicasts its `OFFER`/`ACK`/`NAK`
+back to `giaddr:67`. When a **trusted downstream L2 DHCP-snooping bridge**
+inserts Option 82 (`circuit-id` / `remote-id` / vendor sub-options) without
+setting `giaddr` (`0.0.0.0`), this relay stamps its own `giaddr` so the server
+routes replies back here, preserves the downstream Option 82 untouched on the
+request, records `preserveOption82 = true` in the per-transaction pending
+entry, and retains the server-echoed Option 82 on the reply (clearing `giaddr`
+to `0.0.0.0`) so the L2 switch can inspect and strip its own option before
+delivering to the client (RFC 3046 §2.2). On a trusted L3-chained request
+(non-zero `giaddr`), this relay changes **only** the BOOTP `hops` field.
 
-### RFC 3046 §2.1 anti-spoofing (#5414)
+### RFC 3046 §2.1 anti-spoofing (#5414, #19516)
 
 A DHCP relay listens on a **client-facing** interface, so any host on the client
-segment can broadcast a BOOTREQUEST with a **forged** non-zero `giaddr` and a
-crafted Option 82 to impersonate a downstream relay — steering the server's
-pool/policy selection that keys on `circuit-id`/`remote-id`, or redirecting the
-server's reply. RFC 3046 §2.1 requires the relay **not** to trust relay-agent
-information from an untrusted source. xpf therefore treats an interface as
-**untrusted by default** (matching vSRX): a non-zero inbound `giaddr` is assumed
-client-forged and the relay resets it to its own address + re-stamps Option 82
-(the first-hop path — `addOption82` `Del`s the forged option before inserting).
-Only when the group is explicitly marked `overrides trust-option-82` (the
-interface faces a real downstream relay) is a non-zero `giaddr` + Option 82
-preserved. Each reset is counted in `RequestsUntrustedGiaddrReset` — a non-zero
-value means a client-segment host attempted to spoof a downstream relay's
-identity.
+segment can broadcast a BOOTREQUEST with a **forged** non-zero `giaddr` and/or a
+crafted Option 82 to impersonate a downstream relay or L2 snooping switch —
+steering the server's pool/policy selection that keys on `circuit-id`/`remote-id`,
+or redirecting the server's reply. RFC 3046 §2.1 requires the relay **not** to
+trust relay-agent information from an untrusted source. xpf therefore treats an
+interface as **untrusted by default** (matching vSRX): any inbound Option 82
+(whether `giaddr` is zero or non-zero) is stripped and replaced with this
+relay's own `circuit-id` (`addOption82` calls `Del` first), and any non-zero
+inbound `giaddr` is overwritten with this relay's address and counted in
+`RequestsUntrustedGiaddrReset`. Only when the group is explicitly marked
+`overrides trust-option-82` (the interface faces a real downstream L3 relay or
+L2 DHCP-snooping agent) is a downstream Option 82 (and non-zero `giaddr`, when
+present) preserved.
 
-- The `chained` (trusted-preserve) and `forgedGiaddr` (untrusted-reset)
-  conditions are captured **before** any mutation, gated on
+- The `chained` (trusted non-zero `giaddr`), `trustedL2Opt82` (trusted zero
+  `giaddr` with non-empty Option 82), and `forgedGiaddr` (untrusted non-zero
+  `giaddr`) conditions are captured **before** any mutation, gated on
   `ir.trustOption82`; a zero `giaddr` in either the 4-byte or 4-in-16 form reads
-  as first-hop under both. See `TestRunRelay_UntrustedForgedGiaddrOverwritten`
-  (reset) and `TestRunRelay_ChainedPreservesGiaddrAndOption82` (trusted
-  preserve).
+  as unset under both. See `TestRunRelay_UntrustedForgedGiaddrOverwritten`
+  (reset), `TestRunRelay_ChainedPreservesGiaddrAndOption82` (trusted L3 chain),
+  `TestRunRelay_TrustedL2Option82GiaddrZeroPreserved_19516` (trusted L2 agent),
+  and `TestRunRelay_Option82TrustMatrix_19516` (full 8-cell matrix + reply
+  round-trip).
 - The RFC 1542 §4.1.1 hop-limit check (`overrides maximum-hop-count`, default
   16, #4309) runs for **all** paths and **before** the reset counter increments,
   so a looping request dropped for `hops` is not miscounted as a reset — it is
   most load-bearing on a chained ring, where a misconfigured downstream relay
   loop would otherwise circulate a request forever (`RequestsDroppedMaxHops`).
-- **Reply path.** A trusted-chained request's reply is unicast by the server
-  directly to the preserved (downstream) `giaddr:67`, so it does not return
-  through this relay's `giaddr:67`-bound server conn — the intermediate relay
-  handles only the request direction, which is RFC-correct. The reply-path
-  Option 82 strip + `giaddr` clear (below) therefore only fires for first-hop
-  (and reset) leases this relay actually owns.
+- **Reply path & Option 82 authorship (#19516).** Each pending v4 transaction
+  (`pending4Entry`) records `preserveOption82` alongside `ciaddr` (and migrates
+  both across `Apply` config reloads via `snapshot`/`adopt`). `handleServerResponses`
+  strips Option 82 only when `!preserveOption82` (locally authored), and retains
+  the server-echoed Option 82 when `preserveOption82` is true (trusted
+  downstream L2 agent, RFC 3046 §2.2). A trusted L3-chained request's reply is
+  unicast by the server directly to the preserved downstream `giaddr:67`, so it
+  does not return through this relay's `giaddr:67`-bound server conn.
 - **Trust is per relay group.** `trust-option-82` is a group-level override, so
-  it applies to every interface in the group. Put downstream-relay uplinks in a
-  trusted group and client segments in the default (untrusted) group.
+  it applies to every interface in the group. Put downstream-relay / L2-snooping
+  uplinks in a trusted group and untrusted client segments in the default
+  (untrusted) group. On a trusted interface that carries a mix of snooped and
+  unsnooped clients, Option 82 authorship is tracked per transaction so direct
+  clients without inbound Option 82 still receive locally-authored Option 82 on
+  requests and stripped replies.
 - **Unicast chained requests to `giaddr:67` (#19285).** Because Linux
   `__udp4_lib_lookup` checks the exact `(giaddr, 67)` bucket before the
   `0.0.0.0:67` wildcard client listener, a downstream relay unicasting a chained
@@ -535,9 +551,9 @@ slots examined (deterministic, no timing), with a **lower** bound as well as an
 upper one so an implementation that bypasses the ring cannot pass by reporting
 zero.
 
-**Memory.** A `pendingSlot` is 48 bytes on amd64, so the ring is a fixed
-`48 × capacity` (6 MiB at the 131072 ceiling) plus the Go map, ~18 MiB per
-interface at full occupancy on a ceiling-sized table. That is bounded per
+**Memory.** A `pendingSlot` is 64 bytes on amd64 (one cache line, zero heap
+pointers in the `pendingKey`/`pending4Entry` payload), so the ring is a fixed
+`64 × capacity` (8 MiB at the 131072 ceiling) plus the Go map, bounded per
 interface but **multiplicative across relay interfaces**: a chassis with many
 high-rate relay segments should size `maximum-packet-rate` per segment rather
 than setting it high everywhere.
@@ -769,26 +785,34 @@ set forwarding-options dhcp-relay group <g> overrides maximum-packet-rate <pps>
     `TestFairSenderKeyV6FromWire`, `TestFairLimiter_*` (share, refill,
     table bound, rotation, idle recycling).
 
-### Trust override (#5414)
+### Trust override (#5414, #19516)
 
 ```
 set forwarding-options dhcp-relay group <g> overrides trust-option-82
 ```
 
-- **`trust-option-82` — ENFORCED (RFC 3046 §2.1).** Marks the group's
-  interfaces as **trusted relay uplinks** that face a downstream relay, so
-  an inbound non-zero `giaddr` + Option 82 is preserved (the RFC 1542 §4.1
-  intermediate-relay behavior). When **unset (the default)** the interface
-  is an untrusted client-facing segment: a non-zero `giaddr` is assumed
-  client-forged and the relay overwrites it with its own address +
-  re-stamps Option 82, counting the event in
-  `RelayStats.RequestsUntrustedGiaddrReset`. Compiles to
-  `DHCPRelayGroup.TrustOption82` and flows into `relaySpec.trustOption82`
-  (a change restarts the per-interface relay). All three parse shapes
-  (flat-set, merged-Keys, block form) are covered; the flat-set consumer
-  treats `overrides` as a property boundary so the keyword is not swallowed
-  into the interface list. See the "RFC 3046 §2.1 anti-spoofing" section
-  above.
+- **`trust-option-82` — ENFORCED (RFC 3046 §2.1 / §2.2).** Marks the group's
+  interfaces as **trusted uplinks** facing either a downstream L3 relay or a
+  downstream L2 DHCP-snooping bridge:
+  - When inbound `giaddr` is **non-zero** (downstream L3 relay), both `giaddr`
+    and Option 82 are preserved untouched (RFC 1542 §4.1 intermediate-relay
+    behavior, #5071).
+  - When inbound `giaddr` is **`0.0.0.0`** and non-empty **Option 82 is
+    present** (downstream L2 DHCP-snooping agent, #19516), this relay stamps
+    its own `giaddr`, preserves the downstream Option 82 byte-for-byte on the
+    request, and retains the server-echoed Option 82 on the reply (stripping
+    Option 82 only for transactions where this relay authored Option 82).
+  - When **unset (the default)** the interface is an untrusted client-facing
+    segment: any inbound Option 82 (including with `giaddr == 0.0.0.0`) is
+    stripped and replaced with this relay's `circuit-id`, and any non-zero
+    `giaddr` is overwritten and counted in
+    `RelayStats.RequestsUntrustedGiaddrReset`.
+  Compiles to `DHCPRelayGroup.TrustOption82` and flows into
+  `relaySpec.trustOption82` (a change restarts the per-interface relay). All
+  three parse shapes (flat-set, merged-Keys, block form) are covered; the
+  flat-set consumer treats `overrides` as a property boundary so the keyword is
+  not swallowed into the interface list. See the "RFC 3046 §2.1 anti-spoofing"
+  section above.
 
 ### IPv6 / DHCPv6 parity (#9553)
 

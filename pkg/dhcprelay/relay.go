@@ -832,11 +832,8 @@ type relaySpec struct {
 	// 0 = unset = the default (defaultMaxHopCount, 16). A change requires a
 	// fresh session, so it participates in equal().
 	maxHopCount int
-	// trustOption82 marks this interface as a TRUSTED relay uplink (#5414,
-	// Junos `overrides trust-option-82`). When false (the default) the
-	// interface is an UNTRUSTED client-facing segment and a nonzero inbound
-	// giaddr is treated as client-forged (overwritten, not preserved). A
-	// change flips the anti-spoofing behavior, so it participates in equal().
+	// trustOption82 marks this interface as a trusted relay/L2-agent uplink
+	// (#5414, #19516, `overrides trust-option-82`). Participates in equal().
 	trustOption82 bool
 	// maxPacketRate is the per-interface DHCP relay ingress rate limit in
 	// packets per second (#5670). 0 = unset = the default (defaultMaxPacketRate,
@@ -968,11 +965,8 @@ type interfaceRelay struct {
 	// or a misconfigured downstream relay chain.
 	requestsDroppedMaxHops atomic.Uint64
 
-	// trustOption82 marks this interface as a TRUSTED relay uplink (#5414).
-	// When false (the default) the interface is UNTRUSTED client-facing and a
-	// nonzero inbound giaddr is treated as client-forged. Resolved from the
-	// group's `overrides trust-option-82`. Set once at start; read-only
-	// thereafter.
+	// trustOption82 marks this interface as a trusted relay/L2-agent uplink
+	// (#5414, #19516, `overrides trust-option-82`). Read-only after start.
 	trustOption82 bool
 
 	// requestsUntrustedGiaddrReset counts client requests that arrived on this
@@ -2490,7 +2484,7 @@ func handleServerResponsesWithRequestDispatch(ctx context.Context, serverConn, c
 		// surfaced in `show services dhcp relay`) and logged warn-once-then-
 		// Debug, so an operator sees a mis-binding immediately instead of
 		// debugging an invisible black hole.
-		pendingCiaddr, bound := matchesPending(ir.pending, pendingKeyFor(pkt))
+		pendingEntry, bound := lookupPending(ir.pending, pendingKeyFor(pkt))
 		if !bound {
 			ir.repliesDroppedNoRequest.Add(1)
 			if !warnedNoRequest {
@@ -2505,7 +2499,7 @@ func handleServerResponsesWithRequestDispatch(ctx context.Context, serverConn, c
 			}
 			continue
 		}
-		ir.pendingRequestCiaddr = pendingCiaddr
+		ir.pendingRequestCiaddr = pendingEntry.ciaddrIP()
 
 		slog.Debug("dhcp-relay: received server reply",
 			"interface", ifaceName,
@@ -2514,10 +2508,13 @@ func handleServerResponsesWithRequestDispatch(ctx context.Context, serverConn, c
 			"client_mac", pkt.ClientHWAddr,
 			"yiaddr", pkt.YourIPAddr)
 
-		// Strip Option 82 before forwarding to the client.
-		stripOption82(pkt)
+		// RFC 3046 §2.2: strip Option 82 only when locally authored; retain
+		// trusted downstream Option 82 (#19516) for the L2 agent to strip.
+		if !pendingEntry.preserveOption82 {
+			stripOption82(pkt)
+		}
 
-		// Clear giaddr since we are the last relay hop. The L2 source IP
+		// Clear giaddr since we are the last L3 relay hop. The L2 source IP
 		// comes from the saved giaddr (srcIP), NOT this field.
 		pkt.GatewayIPAddr = net.IPv4zero
 
