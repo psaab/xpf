@@ -138,59 +138,110 @@ func (c *CLI) buildInterfacesInput() cluster.InterfacesInput {
 	}
 	sort.Slice(input.Reths, func(i, j int) bool { return input.Reths[i].Name < input.Reths[j].Name })
 
-	localMonMap := make(map[string]bool)
-	monStatuses := make(map[int][]routing.InterfaceMonitorStatus)
+	// Build local interface monitor info reconciled per (rg.ID, interface).
+	// #19495: prefer the continuously polled cluster.Monitor local snapshot
+	// over the one-shot apply-time routing.InterfaceMonitorStatuses() sample,
+	// so a monitored uplink that drops after the last config apply immediately
+	// renders Down on its own node instead of staying stale-Up until the next
+	// unrelated commit. Driving the loop from active config ensures removed
+	// monitors disappear immediately, weight/clamp metadata (#6549/#6589) is
+	// always authoritative, partial live coverage falls back per monitor
+	// rather than dropping new monitors into PeerMonitors, and peer-slot
+	// interfaces never emit a duplicate local Down row.
+	type monitorKey struct {
+		rgID  int
+		iface string
+	}
+	isPeerSlot := func(iface string) bool {
+		if c.cluster == nil {
+			return false
+		}
+		slot := config.InterfaceSlot(iface)
+		return slot >= 0 && config.SlotToNodeID(slot) != c.cluster.NodeID()
+	}
+
+	localMonMap := make(map[monitorKey]bool)
+	liveLocal := make(map[monitorKey]cluster.InterfaceMonitorInfo)
+	if c.cluster != nil {
+		for _, st := range c.cluster.LocalMonitorStatuses() {
+			liveLocal[monitorKey{rgID: st.RedundancyGroup, iface: st.Interface}] = st
+		}
+	}
+	routingByKey := make(map[monitorKey]routing.InterfaceMonitorStatus)
+	routingHasRG := make(map[int]bool)
 	if c.routing != nil {
-		if ms := c.routing.InterfaceMonitorStatuses(); ms != nil {
-			monStatuses = ms
+		for rgID, sts := range c.routing.InterfaceMonitorStatuses() {
+			if len(sts) > 0 {
+				routingHasRG[rgID] = true
+			}
+			for _, st := range sts {
+				routingByKey[monitorKey{rgID: rgID, iface: st.Interface}] = st
+			}
 		}
 	}
 	for _, rg := range cc.RedundancyGroups {
-		if statuses, ok := monStatuses[rg.ID]; ok {
-			for _, st := range statuses {
-				input.Monitors = append(input.Monitors, cluster.InterfaceMonitorInfo{
-					Interface:        st.Interface,
-					Weight:           st.Weight,
-					Up:               st.Up,
-					RedundancyGroup:  rg.ID,
-					ConfiguredWeight: st.ConfiguredWeight, // #6589
-					Clamped:          st.Clamped,
-				})
-				localMonMap[st.Interface] = true
-			}
-		} else {
-			for _, mon := range rg.InterfaceMonitors {
-				// #6549: render the weight the election would APPLY, not the
-				// raw configured one. An out-of-range weight survives the
-				// tolerant load / peer-sync compile (#1960 no-brick) and the
-				// runtime bounds it to [0,255].
-				w, clamped := config.ClampInterfaceMonitorWeight(mon.Weight)
+		for _, mon := range rg.InterfaceMonitors {
+			key := monitorKey{rgID: rg.ID, iface: mon.Interface}
+			// #6549: render the weight the election would APPLY, not the
+			// raw configured one. An out-of-range weight survives the
+			// tolerant load / peer-sync compile (#1960 no-brick) and the
+			// runtime bounds it to [0,255].
+			w, clamped := config.ClampInterfaceMonitorWeight(mon.Weight)
+
+			if st, ok := liveLocal[key]; ok {
 				input.Monitors = append(input.Monitors, cluster.InterfaceMonitorInfo{
 					Interface:        mon.Interface,
 					Weight:           w,
-					Up:               true,
+					Up:               st.Up,
 					RedundancyGroup:  rg.ID,
 					ConfiguredWeight: mon.Weight,
 					Clamped:          clamped, // #6589
 				})
-				localMonMap[mon.Interface] = true
+				localMonMap[key] = true
+			} else if st, ok := routingByKey[key]; ok {
+				input.Monitors = append(input.Monitors, cluster.InterfaceMonitorInfo{
+					Interface:        mon.Interface,
+					Weight:           w,
+					Up:               st.Up,
+					RedundancyGroup:  rg.ID,
+					ConfiguredWeight: mon.Weight,
+					Clamped:          clamped, // #6589
+				})
+				localMonMap[key] = true
+			} else if !isPeerSlot(mon.Interface) && !(routingHasRG[rg.ID] && config.InterfaceSlot(mon.Interface) < 0) {
+				// #4480: surface honest "unknown as Down" (Up:false) when
+				// neither cluster.Monitor nor routing has a link-state result
+				// yet, matching server_cluster.go and the peer config-only
+				// fill below. Peer-slot interfaces (and absent non-slotted
+				// names when routing resolved at least one local monitor for
+				// the RG) fall through to PeerMonitors below.
+				input.Monitors = append(input.Monitors, cluster.InterfaceMonitorInfo{
+					Interface:        mon.Interface,
+					Weight:           w,
+					Up:               false,
+					RedundancyGroup:  rg.ID,
+					ConfiguredWeight: mon.Weight,
+					Clamped:          clamped, // #6589
+				})
+				localMonMap[key] = true
 			}
 		}
 	}
 
 	if c.cluster != nil {
 		peerLive := c.cluster.PeerMonitorStatuses()
-		peerMap := make(map[string]bool)
+		peerMap := make(map[monitorKey]bool)
 		for _, pm := range peerLive {
-			peerMap[pm.Interface] = true
+			peerMap[monitorKey{rgID: pm.RedundancyGroup, iface: pm.Interface}] = true
 			input.PeerMonitors = append(input.PeerMonitors, pm)
 		}
 		for _, rg := range cc.RedundancyGroups {
 			for _, mon := range rg.InterfaceMonitors {
-				if localMonMap[mon.Interface] {
+				key := monitorKey{rgID: rg.ID, iface: mon.Interface}
+				if localMonMap[key] {
 					continue
 				}
-				if peerMap[mon.Interface] {
+				if peerMap[key] {
 					continue
 				}
 				// #6549: the peer bounds this weight the same way we do, so

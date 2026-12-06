@@ -40,6 +40,7 @@ pkg/cluster.(Manager).SetFakePeerSyncSourceForTesting	called by in-package tests
 pkg/cluster.(Manager).SetGroupStateForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi and 1 more
 pkg/cluster.(Manager).SetHBSuppressStartForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/cluster.(Manager).SetHeartbeatEndpointForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/cluster.(Manager).SetMonitorForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi (#19495)
 pkg/cluster.(Manager).SetPeerGroupStateForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi and 1 more
 pkg/cluster.(Manager).SetPeerHeartbeatAgeForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/cluster.(Manager).SetUnconfirmedTakeoverForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi

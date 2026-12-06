@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/vishvananda/netlink"
 )
 
 // SetUnconfirmedTakeoverForTesting arms the alarm state without driving the
@@ -487,6 +488,30 @@ func SetHeartbeatRestartRetryDelayForTesting(d time.Duration) func() {
 func (m *Manager) NotePeerWallClockForTesting(peerMinusLocal time.Duration) {
 	now := time.Now()
 	m.notePeerWallClock(now.Add(peerMinusLocal).UnixNano(), now)
+}
+
+type funcNlLinkGetter func(name string) (netlink.Link, error)
+
+func (f funcNlLinkGetter) LinkByName(name string) (netlink.Link, error) {
+	return f(name)
+}
+
+// SetMonitorForTesting installs mon as the manager's active Monitor and, when
+// linkByName is non-nil, overrides its netlink lookup seam before publishing
+// mon on the manager. Precondition: when linkByName is non-nil, mon must not
+// have been started or polled yet (getNlHandle reads mon.nlHandle lock-free).
+// For cross-package tests (grpcapi, cli) that drive live cluster.Monitor
+// polling against a fake link surface (#19495).
+func (m *Manager) SetMonitorForTesting(mon *Monitor, linkByName func(name string) (netlink.Link, error)) {
+	if m == nil {
+		return
+	}
+	if mon != nil && linkByName != nil {
+		mon.nlHandle = funcNlLinkGetter(linkByName)
+	}
+	m.mu.Lock()
+	m.monitor = mon
+	m.mu.Unlock()
 }
 
 const unkeyedGraceLeakSlack = time.Hour

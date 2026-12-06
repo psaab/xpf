@@ -1346,6 +1346,26 @@ func (m *Manager) Monitor() *Monitor {
 	return m.monitor
 }
 
+// LocalMonitorStatuses returns the latest live snapshot of local interface
+// monitor states from the cluster Monitor, or nil if no monitor is attached
+// or no poll cycle has recorded local statuses yet (#19495).
+//
+// Follows buildHeartbeat's lock order: snapshot m.monitor under m.mu.RLock(),
+// release m.mu, then read mon.LocalInterfaceStatuses() under mon.mu so mon.mu
+// is never nested under m.mu.
+func (m *Manager) LocalMonitorStatuses() []InterfaceMonitorInfo {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	mon := m.monitor
+	m.mu.RUnlock()
+	if mon == nil {
+		return nil
+	}
+	return mon.LocalInterfaceStatuses()
+}
+
 // SetMonitorConfig records the full compiled config on the monitor so
 // ip-monitor probe source resolution (#15038) can map target interfaces
 // to unit addresses and RG VIPs. No-op before Start creates a monitor.

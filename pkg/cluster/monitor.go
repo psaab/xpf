@@ -136,8 +136,14 @@ type Monitor struct {
 	ipThresholdState map[int]bool
 
 	// localStatuses holds the latest local interface monitor states,
-	// rebuilt on every poll cycle. Used to populate heartbeat packets.
+	// rebuilt on every poll cycle. Used to populate heartbeat packets
+	// and local `show chassis cluster interfaces` output (#19495).
 	localStatuses []InterfaceMonitorInfo
+
+	// groupsGen increments on every UpdateGroups call (under mu) so an
+	// in-flight pollCycleMode started against an older group snapshot cannot
+	// overwrite UpdateGroups's pruned/updated localStatuses (#19495).
+	groupsGen uint64
 
 	// nlHandle is the netlink handle for link state queries.
 	// Can be overridden for testing.
@@ -487,13 +493,14 @@ func (mon *Monitor) UpdateGroups(groups []*config.RedundancyGroup) {
 	mon.mu.Lock()
 	defer mon.mu.Unlock()
 
-	desired := make(map[monitorKey]bool)
+	desired := make(map[monitorKey]*config.InterfaceMonitor)
 	desiredRGs := make(map[int]bool)
 	desiredIP := make(map[ipMonitorKey]bool)
 	for _, rg := range groups {
 		desiredRGs[rg.ID] = true
 		for _, im := range rg.InterfaceMonitors {
-			desired[monitorKey{rgID: rg.ID, iface: im.Interface}] = true
+			// Last-wins matching #15036 if a duplicate ever arrives.
+			desired[monitorKey{rgID: rg.ID, iface: im.Interface}] = im
 		}
 		if rg.IPMonitoring != nil {
 			for _, t := range rg.IPMonitoring.Targets {
@@ -504,14 +511,27 @@ func (mon *Monitor) UpdateGroups(groups []*config.RedundancyGroup) {
 		}
 	}
 	for key := range mon.ifaceState {
-		if !desired[key] {
+		if _, ok := desired[key]; !ok {
 			delete(mon.ifaceState, key)
 		}
 	}
 	for key := range mon.missingWarned {
-		if !desired[key] {
+		if _, ok := desired[key]; !ok {
 			delete(mon.missingWarned, key)
 		}
+	}
+	if len(mon.localStatuses) > 0 {
+		var kept []InterfaceMonitorInfo
+		for _, st := range mon.localStatuses {
+			if im, ok := desired[monitorKey{rgID: st.RedundancyGroup, iface: st.Interface}]; ok {
+				w, clamped := config.ClampInterfaceMonitorWeight(im.Weight)
+				st.Weight = w
+				st.ConfiguredWeight = im.Weight
+				st.Clamped = clamped
+				kept = append(kept, st)
+			}
+		}
+		mon.localStatuses = kept
 	}
 
 	// Purge per-target IP-monitor dampening state for removed RGs or removed
@@ -536,6 +556,7 @@ func (mon *Monitor) UpdateGroups(groups []*config.RedundancyGroup) {
 	}
 
 	mon.groups = groups
+	mon.groupsGen++
 }
 
 func (mon *Monitor) loop(ctx context.Context) {
@@ -589,6 +610,7 @@ func (mon *Monitor) pollCycle(ctx context.Context) {
 func (mon *Monitor) pollCycleMode(ctx context.Context, includeIP bool) {
 	mon.mu.Lock()
 	groups := mon.groups
+	gen := mon.groupsGen
 	mon.mu.Unlock()
 	// Phase 1+2 are skipped entirely on the interface-only commit path
 	// (includeIP=false): no IP snapshot, no ICMP sweep on the commit.
@@ -678,7 +700,9 @@ func (mon *Monitor) pollCycleMode(ctx context.Context, includeIP bool) {
 	}
 
 	mon.mu.Lock()
-	mon.localStatuses = statuses
+	if mon.groupsGen == gen && ctx.Err() == nil {
+		mon.localStatuses = statuses
+	}
 	mon.mu.Unlock()
 }
 
