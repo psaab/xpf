@@ -170,13 +170,16 @@ func TestRunDHCPv6AbsentIANAKeepsAddress_5927(t *testing.T) {
 	defer cancel()
 
 	var modes []dhcpExchangeMode
-	m := newV6InvalidationManager(&modes, func(n int, _ dhcpExchangeMode) (*dhcpv6Result, error) {
+	var heldAtRebind *Lease
+	var m *Manager
+	m = newV6InvalidationManager(&modes, func(n int, _ dhcpExchangeMode) (*dhcpv6Result, error) {
 		switch n {
 		case 1: // acquire → install X
 			return &dhcpv6Result{lease: leaseX}, nil
 		case 2: // T1 renew → generic transient failure (NO usable IA_NA), NOT the sentinel
 			return nil, fmt.Errorf("no usable IA_NA address or live IA_PD prefix in DHCPv6 reply on wan0")
-		default: // T2 REBIND reached (address was KEPT) → cancel so the loop exits
+		default: // T2 REBIND reached (address was KEPT) → snapshot before cancelling client
+			heldAtRebind = m.LeaseFor("wan0", AFInet6)
 			cancel()
 			return nil, context.Canceled
 		}
@@ -190,11 +193,7 @@ func TestRunDHCPv6AbsentIANAKeepsAddress_5927(t *testing.T) {
 		t.Fatal("runDHCPv6 did not terminate")
 	}
 
-	key := clientKey{iface: "wan0", family: AFInet6}
-	m.mu.Lock()
-	held := m.leases[key]
-	m.mu.Unlock()
-	if held == nil {
+	if heldAtRebind == nil {
 		t.Fatal("held address was deconfigured on a transient absent-IA_NA renew — over-correction; the transient path must keep + retry")
 	}
 	if len(modes) < 3 || modes[2] != exchangeRebind {

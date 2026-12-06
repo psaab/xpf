@@ -61,6 +61,13 @@ type Lease struct {
 	// the original server matches the binding. Unexported; a change is
 	// included in leaseContentChanged for the same reason as serverID.
 	v6ServerDUID dhcpv6.DUID
+
+	// ianaCarriedForward records that parseV6ReplyChecked / carryForwardV6IANA
+	// retained the prior IA_NA binding because a Renew/Rebind Reply carried a
+	// live IA_PD without a usable IA_NA (#15071, #19284). Unexported internal
+	// scheduling state so runV6RenewalCycle advances the carried IA_NA toward
+	// T2 REBIND rather than spinning T1 RENEW against its stale Obtained.
+	ianaCarriedForward bool
 }
 
 // RemainingLifetimes returns the lease's remaining preferred/valid

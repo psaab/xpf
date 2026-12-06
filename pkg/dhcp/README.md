@@ -196,6 +196,25 @@ the debounced `onAddressChange` callback when content changed.
   (`kernelAddrLifetimes` → `ValidLft`/`PreferedLft`, infinite →
   `0xffffffff`) so the kernel expires the address even if userspace
   removal is missed.
+- **DHCPv6 per-binding anchoring and carry-forward progression (#19284)**:
+  `runV6RenewalCycle` schedules via `planV6RenewalCycle` /
+  `recordV6RenewalOutcome` (`v6_schedule.go`), anchoring each live binding
+  (IA_NA and each IA_PD) to its own `Obtained` timestamp via
+  `anchoredRenewalDeadlines` (preserving Go's monotonic clock on persisted
+  `time.Unix` leases and clamping backward clock jumps) and tracking per-binding
+  T1/T2 attempt stages (`v6RenewalTracker`). When a RENEW Reply renews IA_PD
+  while carrying IA_NA forward via `carryForwardV6IANA` (which preserves the
+  old `Lease.Obtained` so the unrenewed IA_NA's true `Obtained+LeaseTime`
+  expiry is never silently extended), the carried IA_NA advances past T1
+  instead of spinning back-to-back RENEWs: the loop sleeps until the earlier of
+  the carried IA_NA's genuine T2 REBIND or a shorter fresh IA_PD's T1, fires
+  multicast REBIND at T2 so a backup server can renew the IA_NA, avoids REBIND
+  storms if IA_NA is carried forward again at T2 (including infinite-lifetime
+  IA_NA), and transitions cleanly at true IA_NA expiry (`abandonLeaseAfterExpiry`
+  + `#19266` PD deprecation → SOLICIT). Symmetrically, an omitted IA_PD
+  retained across an IA_NA renewal still drives T2 REBIND at the PD's own T2,
+  and persisted DHCPv6 leases re-adopted past T2 skip RENEW for immediate
+  REBIND. Pinned by `dhcpv6_iana_carry_forward_19284_test.go`.
 - **DHCPv6 default-router discovery (#10763, #11425)**: because DHCPv6
   carries no default-router option and managed interfaces disable kernel RA
   acceptance, the client sends Router Solicitations and reads answering RAs

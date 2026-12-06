@@ -342,6 +342,121 @@ acquireLoop:
 	}
 }
 
+type v6CycleStep uint8
+
+const (
+	v6StepContinue v6CycleStep = iota
+	v6StepCancelled
+	v6StepReacquire
+)
+
+// waitV6RenewalDeadline waits on waitFn (or indefinitely when nil, for
+// v6ActionWaitExpiry) alongside leaseCtx and RA/PD expiry wakes, performing
+// inline cancellation or lease-expiry teardown before returning (#19282, #19284).
+func (m *Manager) waitV6RenewalDeadline(
+	ctx, leaseCtx context.Context,
+	finiteExp bool,
+	key clientKey, ifaceName string,
+	committed **Lease, committedPDs *[]DelegatedPrefix,
+	leaseExpiryPending *bool,
+	waitFn func() <-chan time.Time,
+) v6CycleStep {
+	for {
+		var timer <-chan time.Time
+		if waitFn != nil {
+			timer = waitFn()
+		}
+		var outcome pdWaitOutcome
+		(*committed), (*committedPDs), outcome = m.waitForIPv6TimerOrRAWithPD(
+			leaseCtx, timer, key, ifaceName, (*committed), (*committedPDs),
+		)
+		switch outcome {
+		case waitOutcomePDExpired:
+			continue
+		case waitOutcomeTimer:
+			if ctx.Err() != nil {
+				m.cleanupV6OnCancel(key, ifaceName, (*committed))
+				return v6StepCancelled
+			}
+			if finiteExp && leaseCtx.Err() != nil {
+				m.abandonLeaseAfterExpiry(key, (*committed))
+				(*committed) = nil
+				(*committedPDs) = nil
+				(*leaseExpiryPending) = false
+				return v6StepReacquire
+			}
+			return v6StepContinue
+		default: // waitOutcomeDone
+			if ctx.Err() != nil {
+				m.cleanupV6OnCancel(key, ifaceName, (*committed))
+				return v6StepCancelled
+			}
+			m.abandonLeaseAfterExpiry(key, (*committed))
+			(*committed) = nil
+			(*committedPDs) = nil
+			(*leaseExpiryPending) = false
+			return v6StepReacquire
+		}
+	}
+}
+
+// commitV6RenewalResult commits a successful RENEW or REBIND Reply after
+// verifying neither parent ctx nor leaseCtx ended, updates tracker attempt
+// stages, and logs the outcome (#19284).
+func (m *Manager) commitV6RenewalResult(
+	ctx, leaseCtx context.Context,
+	ifaceName string, key clientKey,
+	mode dhcpExchangeMode,
+	plan v6RenewalPlan, tracker *v6RenewalTracker,
+	renewed *dhcpv6Result,
+	committed **Lease, committedPDs *[]DelegatedPrefix,
+	leaseExpiryAt *time.Time, leaseExpiryPending *bool,
+) v6CycleStep {
+	if ctx.Err() != nil {
+		m.cleanupV6OnCancel(key, ifaceName, (*committed))
+		return v6StepCancelled
+	}
+	if plan.finiteExp && leaseCtx.Err() != nil {
+		m.abandonLeaseAfterExpiry(key, (*committed))
+		(*committed) = nil
+		(*committedPDs) = nil
+		(*leaseExpiryPending) = false
+		return v6StepReacquire
+	}
+	afterNow := m.now()
+	reconciledPDs, applyPDs := reconcileDelegatedPDs((*committedPDs), renewed.prefixes, renewed.withdrawnPDs, afterNow)
+	if renewed.pdRefused {
+		reconciledPDs, applyPDs = nil, true
+	}
+	prevLease := (*committed)
+	if cerr := m.commitLease(key, renewed.lease, prevLease, reconciledPDs, (*committedPDs), applyPDs); cerr != nil {
+		msg := "DHCPv6: failed to apply renewed lease, re-acquiring"
+		if mode == exchangeRebind {
+			msg = "DHCPv6: failed to apply rebound lease, re-acquiring"
+		}
+		slog.Warn(msg, "interface", ifaceName, "err", cerr)
+		if plan.finiteExp {
+			(*leaseExpiryAt) = plan.expiryAt
+			(*leaseExpiryPending) = true
+		}
+		return v6StepReacquire
+	}
+	recordV6RenewalOutcome(tracker, plan, mode, prevLease, renewed.lease, renewed.prefixes, reconciledPDs, afterNow)
+	(*committed) = renewed.lease
+	(*committedPDs) = reconciledPDs
+	(*leaseExpiryPending) = false
+	okMsg := "DHCPv6: lease renewed"
+	if mode == exchangeRebind {
+		okMsg = "DHCPv6: lease rebound"
+	}
+	slog.Info(okMsg,
+		"interface", ifaceName,
+		"address", (*committed).Address,
+		"delegated_prefixes", len(renewed.prefixes),
+		"lease_time", (*committed).LeaseTime)
+	return v6StepContinue
+}
+
 // runV6RenewalCycle runs the T1/T2 renewal cycle for a committed v6
 // lease until it breaks to re-acquire or the client is cancelled.
 // Returns false when the client goroutine must return (cancellation
@@ -351,12 +466,19 @@ acquireLoop:
 // wire message is a RENEW, not a SOLICIT. State is threaded by
 // pointer because the cycle replaces and clears it.
 func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key clientKey, committed **Lease, committedPDs *[]DelegatedPrefix, leaseExpiryAt *time.Time, leaseExpiryPending *bool, stateless bool) bool {
+	var tracker v6RenewalTracker
 	for {
 		if (*committed) == nil {
 			return true
 		}
-		t1, t2Remaining, ok := renewalSchedule((*committed).LeaseTime, (*committedPDs), (*committed).RenewAt, (*committed).RebindAt)
-		if !ok {
+		if ctx.Err() != nil {
+			m.cleanupV6OnCancel(key, ifaceName, (*committed))
+			return false
+		}
+
+		now := m.now()
+		plan := planV6RenewalCycle((*committed), (*committedPDs), now, stateless, &tracker)
+		if !plan.ok {
 			// See runDHCPv4: a non-positive lease time is invalid and
 			// must not schedule a renewal past an already-lapsed lease.
 			// Abandon the cycle and re-acquire, paced by
@@ -372,202 +494,25 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			break
 		}
 
-		deadline := (*committed).Obtained.Add((*committed).LeaseTime)
-		if !stateless && !time.Now().Before(deadline) {
+		if plan.expired {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*committedPDs) = nil
 			(*leaseExpiryPending) = false
 			break
 		}
+
+		deadline := plan.expiryAt
 		leaseCtx := ctx
 		cancelLease := func() {}
-		if !stateless {
-			leaseCtx, cancelLease = context.WithDeadline(ctx, deadline)
-		}
-
-		// #14998 Path A: anchor T1/T2 to absolute instants derived from
-		// Obtained so a PD-expiry prune resumes with the remaining time,
-		// never a fresh full-tier wait. Past-expiry safety stays bounded
-		// by the lease deadline (leaseCtx) — unchanged.
-		t1At := (*committed).Obtained.Add(t1)
-		t2At := t1At.Add(t2Remaining)
-
-		// #14598: wake at the earliest PD expiry as well as T1. A PD
-		// prune loops (re-derive timers, recompute T1 wait) without
-		// renewing the still-live IA_NA lease or abandoning it. Loop
-		// with a fresh T1 wait until T1 actually expires.
-	t1WaitLoop:
-		for {
-			t1Wait := m.after(remainingTimer(t1At, time.Now()))
-			var outcome pdWaitOutcome
-			(*committed), (*committedPDs), outcome = m.waitForIPv6TimerOrRAWithPD(
-				leaseCtx, t1Wait, key, ifaceName, (*committed), (*committedPDs),
-			)
-			switch outcome {
-			case waitOutcomePDExpired:
-				continue t1WaitLoop
-			case waitOutcomeTimer:
-				break t1WaitLoop
-			default: // waitOutcomeDone
-				if ctx.Err() != nil {
-					cancelLease()
-					m.cleanupV6OnCancel(key, ifaceName, (*committed))
-					return false
-				}
-				m.abandonLeaseAfterExpiry(key, (*committed))
-				(*committed) = nil
-				(*committedPDs) = nil
-				(*leaseExpiryPending) = false
-				cancelLease()
-				return true
-			}
-		}
-		slog.Info("DHCPv6: T1 expired, renewing", "interface", ifaceName)
-		// T1 renewal attempt — RENEW to the granting server, NOT a
-		// fresh Solicit (#2994).
-		renewed, rerr := m.v6Exchange(leaseCtx, ifaceName, exchangeRenew, (*committed), (*committedPDs))
-		if rerr == nil {
+		if plan.finiteExp {
+			leaseCtx, cancelLease = context.WithTimeout(ctx, deadline.Sub(now))
 			if ctx.Err() != nil {
 				cancelLease()
 				m.cleanupV6OnCancel(key, ifaceName, (*committed))
 				return false
 			}
-			if !stateless && leaseCtx.Err() != nil {
-				m.abandonLeaseAfterExpiry(key, (*committed))
-				(*committed) = nil
-				(*committedPDs) = nil
-				(*leaseExpiryPending) = false
-				cancelLease()
-				break
-			}
-			reconciledPDs, applyPDs := reconcileDelegatedPDs((*committedPDs), renewed.prefixes, renewed.withdrawnPDs)
-			if renewed.pdRefused {
-				reconciledPDs, applyPDs = nil, true
-			}
-			if cerr := m.commitLease(key, renewed.lease, (*committed), reconciledPDs, (*committedPDs), applyPDs); cerr != nil {
-				slog.Warn("DHCPv6: failed to apply renewed lease, re-acquiring",
-					"interface", ifaceName, "err", cerr)
-				if !stateless {
-					(*leaseExpiryAt) = deadline
-					(*leaseExpiryPending) = true
-				}
-				cancelLease()
-				break
-			}
-			(*committed) = renewed.lease
-			(*committedPDs) = reconciledPDs
-			(*leaseExpiryPending) = false
-			cancelLease()
-			slog.Info("DHCPv6: lease renewed",
-				"interface", ifaceName,
-				"address", (*committed).Address,
-				"delegated_prefixes", len(renewed.prefixes),
-				"lease_time", (*committed).LeaseTime)
-			continue
-		}
-		if ctx.Err() == nil && leaseCtx.Err() != nil {
-			m.abandonLeaseAfterExpiry(key, (*committed))
-			(*committed) = nil
-			(*committedPDs) = nil
-			(*leaseExpiryPending) = false
-			cancelLease()
-			break
-		}
-		if errors.Is(rerr, errV6AddrInvalidated) {
-			// #5927: the server EXPLICITLY invalidated the held IA_NA
-			// address (valid-lifetime 0). RFC 8415 §18.2.10.1: stop using
-			// it NOW — deconfigure + re-acquire, do NOT keep it and wait for
-			// T2 (which would keep a server-withdrawn address in service).
-			// This is the IA_NA analog of the IA_PD withdrawal reconcile
-			// above. A merely absent/transient renew reply keeps the
-			// generic error and the keep-and-wait-T2 path below (#4874).
-			slog.Info("DHCPv6: server invalidated held address (valid-lifetime 0), deconfiguring and re-acquiring",
-				"interface", ifaceName, "address", (*committed).Address)
-			m.abandonLeaseAfterExpiry(key, (*committed))
-			(*committed) = nil
-			(*committedPDs) = nil
-			(*leaseExpiryPending) = false
-			cancelLease()
-			break
-		}
-		if errors.Is(rerr, errV6NoBinding) {
-			// #15071: the granting server has no binding for the held
-			// IA_NA (RFC 8415 §18.2.4) — send Request via a fresh
-			// Solicit/Request cycle. The held address stays installed
-			// until re-acquisition replaces it or its kernel/lease
-			// lifetime expires; do not wait for T2 against a server
-			// that has already said it holds no binding.
-			slog.Info("DHCPv6: server reports NoBinding for held IA_NA, re-acquiring via Request",
-				"interface", ifaceName, "address", (*committed).Address)
-			if !stateless {
-				(*leaseExpiryAt) = deadline
-				(*leaseExpiryPending) = true
-			}
-			cancelLease()
-			break
-		}
-		if errors.Is(rerr, errV6PDRefused) {
-			// #15224 (A39-02): the granting server explicitly refused
-			// the IA_PD delegation on RENEW and granted nothing else.
-			// Clear the delegated set NOW so DelegatedPrefixesForRA
-			// stops advertising the refused prefix, then re-acquire
-			// (which re-requests the PD via Solicit). Only PD state
-			// is cleared; a held IA_NA address is untouched (the
-			// PD-only shape that reaches here holds none, and the
-			// lease record stays until re-acquisition or expiry).
-			slog.Info("DHCPv6: server refused IA_PD delegation on renew, clearing delegated prefixes and re-acquiring",
-				"interface", ifaceName)
-			m.clearDelegatedPDs(key, (*committed))
-			(*committedPDs) = nil
-			if !stateless {
-				(*leaseExpiryAt) = deadline
-				(*leaseExpiryPending) = true
-			}
-			cancelLease()
-			break
-		}
-		var pdWithdrawnErr *v6PDWithdrawnError
-		if errors.As(rerr, &pdWithdrawnErr) {
-			// #19266: PD-only RENEW Reply explicitly withdrew prefix(es) via
-			// ValidLifetime==0. Withdraw and deprecate only the named prefixes
-			// (preserving any co-held live prefixes); re-acquire if none remain.
-			slog.Info("DHCPv6: server withdrew IA_PD prefix(es) on renew (valid-lifetime 0), reconciling delegated prefixes",
-				"interface", ifaceName, "withdrawn", len(pdWithdrawnErr.withdrawn))
-			remaining, _ := m.withdrawDelegatedPDs(key, (*committed), (*committedPDs), pdWithdrawnErr.withdrawn)
-			(*committedPDs) = remaining
-			if len(remaining) == 0 {
-				if !stateless {
-					(*leaseExpiryAt) = deadline
-					(*leaseExpiryPending) = true
-				}
-				cancelLease()
-				break
-			}
-		}
-		slog.Warn("DHCPv6: T1 renewal failed, waiting for T2",
-			"interface", ifaceName, "err", rerr)
-
-		// Keep RA state current until T2; also wake at PD expiry (#14598).
-		// #14998: resume with remainingTimer(t2At), not a fresh t2Remaining.
-	t2WaitLoop:
-		for {
-			t2Wait := m.after(remainingTimer(t2At, time.Now()))
-			var outcome pdWaitOutcome
-			(*committed), (*committedPDs), outcome = m.waitForIPv6TimerOrRAWithPD(
-				leaseCtx, t2Wait, key, ifaceName, (*committed), (*committedPDs),
-			)
-			switch outcome {
-			case waitOutcomePDExpired:
-				continue t2WaitLoop
-			case waitOutcomeTimer:
-				break t2WaitLoop
-			default: // waitOutcomeDone
-				if ctx.Err() != nil {
-					cancelLease()
-					m.cleanupV6OnCancel(key, ifaceName, (*committed))
-					return false
-				}
+			if leaseCtx.Err() != nil {
 				m.abandonLeaseAfterExpiry(key, (*committed))
 				(*committed) = nil
 				(*committedPDs) = nil
@@ -575,51 +520,164 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				cancelLease()
 				return true
 			}
+		}
+
+		if plan.action == v6ActionWaitExpiry {
+			// Every live binding has already tried both T1 RENEW and T2 REBIND
+			// without being renewed (#19284); wait on leaseCtx until expiry
+			// while keeping RA state and PD pruning active.
+			step := m.waitV6RenewalDeadline(ctx, leaseCtx, plan.finiteExp, key, ifaceName, committed, committedPDs, leaseExpiryPending, nil)
+			cancelLease()
+			return step != v6StepCancelled
+		}
+
+		t2WaitTarget := plan.t2At
+		t2WaitCap := plan.t2Cap
+		if plan.action == v6ActionRebind {
+			t2WaitTarget = plan.waitUntil
+			t2WaitCap = plan.waitCap
+		}
+
+		if plan.action == v6ActionRenew {
+			// #14598 / #14998 / #19284: wake at the earliest PD expiry as well
+			// as the per-binding monotonic T1 instant. A PD prune resumes with
+			// the remaining time rather than restarting a full tier wait.
+			step := m.waitV6RenewalDeadline(ctx, leaseCtx, plan.finiteExp, key, ifaceName, committed, committedPDs, leaseExpiryPending, func() <-chan time.Time {
+				return m.after(remainingTimerCapped(plan.waitUntil, m.now(), plan.waitCap))
+			})
+			if step != v6StepContinue {
+				cancelLease()
+				return step != v6StepCancelled
+			}
+
+			renewNow := m.now()
+			if !plan.hasT2 || renewNow.Before(plan.t2At) {
+				slog.Info("DHCPv6: T1 expired, renewing", "interface", ifaceName)
+				// T1 renewal attempt — RENEW to the granting server, NOT a
+				// fresh Solicit (#2994). Bound ONLY the wire exchange by T2
+				// (renewCtx) while post-Reply RA observation uses leaseCtx so
+				// a valid Reply received near T2 is never discarded (#19284).
+				renewCtx := leaseCtx
+				cancelRenew := func() {}
+				if !stateless && plan.hasT2 {
+					renewBudget := remainingTimerCapped(plan.t2At, renewNow, plan.t2Cap)
+					renewCtx, cancelRenew = context.WithTimeout(leaseCtx, renewBudget)
+				}
+				renewed, rerr := m.v6ExchangeWithRA(renewCtx, leaseCtx, ifaceName, exchangeRenew, (*committed), (*committedPDs))
+				cancelRenew()
+				if rerr == nil {
+					step := m.commitV6RenewalResult(ctx, leaseCtx, ifaceName, key, exchangeRenew, plan, &tracker, renewed, committed, committedPDs, leaseExpiryAt, leaseExpiryPending)
+					cancelLease()
+					if step == v6StepContinue {
+						continue
+					}
+					return step != v6StepCancelled
+				}
+				if ctx.Err() != nil {
+					cancelLease()
+					m.cleanupV6OnCancel(key, ifaceName, (*committed))
+					return false
+				}
+				if plan.finiteExp && leaseCtx.Err() != nil {
+					m.abandonLeaseAfterExpiry(key, (*committed))
+					(*committed) = nil
+					(*committedPDs) = nil
+					(*leaseExpiryPending) = false
+					cancelLease()
+					break
+				}
+				if errors.Is(rerr, errV6AddrInvalidated) {
+					// #5927: explicit valid-lifetime-0 invalidation (RFC 8415
+					// §18.2.10.1): deconfigure immediately and re-acquire.
+					slog.Info("DHCPv6: server invalidated held address (valid-lifetime 0), deconfiguring and re-acquiring",
+						"interface", ifaceName, "address", (*committed).Address)
+					m.abandonLeaseAfterExpiry(key, (*committed))
+					(*committed) = nil
+					(*committedPDs) = nil
+					(*leaseExpiryPending) = false
+					cancelLease()
+					break
+				}
+				if errors.Is(rerr, errV6NoBinding) {
+					// #15071: Status NoBinding (RFC 8415 §18.2.4) — re-acquire
+					// without waiting for T2; keep held address until replaced.
+					slog.Info("DHCPv6: server reports NoBinding for held IA_NA, re-acquiring via Request",
+						"interface", ifaceName, "address", (*committed).Address)
+					if plan.finiteExp {
+						(*leaseExpiryAt) = deadline
+						(*leaseExpiryPending) = true
+					}
+					cancelLease()
+					break
+				}
+				if errors.Is(rerr, errV6PDRefused) {
+					// #15224 (A39-02): explicit IA_PD refusal on RENEW — clear
+					// delegated prefixes immediately and re-acquire.
+					slog.Info("DHCPv6: server refused IA_PD delegation on renew, clearing delegated prefixes and re-acquiring",
+						"interface", ifaceName)
+					m.clearDelegatedPDs(key, (*committed))
+					(*committedPDs) = nil
+					if plan.finiteExp {
+						(*leaseExpiryAt) = deadline
+						(*leaseExpiryPending) = true
+					}
+					cancelLease()
+					break
+				}
+				var pdWithdrawnErr *v6PDWithdrawnError
+				if errors.As(rerr, &pdWithdrawnErr) {
+					// #19266: PD-only RENEW Reply explicitly withdrew prefix(es)
+					// via ValidLifetime==0; deprecate withdrawn and re-acquire if empty.
+					slog.Info("DHCPv6: server withdrew IA_PD prefix(es) on renew (valid-lifetime 0), reconciling delegated prefixes",
+						"interface", ifaceName, "withdrawn", len(pdWithdrawnErr.withdrawn))
+					remaining, _ := m.withdrawDelegatedPDs(key, (*committed), (*committedPDs), pdWithdrawnErr.withdrawn)
+					(*committedPDs) = remaining
+					if len(remaining) == 0 {
+						if plan.finiteExp {
+							(*leaseExpiryAt) = deadline
+							(*leaseExpiryPending) = true
+						}
+						cancelLease()
+						break
+					}
+				}
+				slog.Warn("DHCPv6: T1 renewal failed, waiting for T2",
+					"interface", ifaceName, "err", rerr)
+			} else {
+				slog.Info("DHCPv6: T2 reached during T1 wait, proceeding to rebind",
+					"interface", ifaceName)
+			}
+		} else {
+			slog.Info("DHCPv6: waiting for T2 rebind", "interface", ifaceName)
+		}
+
+		// Keep RA state current until T2; also wake at PD expiry (#14598).
+		// #14998 / #19284: resume with anchored remaining time until T2.
+		step := m.waitV6RenewalDeadline(ctx, leaseCtx, plan.finiteExp, key, ifaceName, committed, committedPDs, leaseExpiryPending, func() <-chan time.Time {
+			return m.after(remainingTimerCapped(t2WaitTarget, m.now(), t2WaitCap))
+		})
+		if step != v6StepContinue {
+			cancelLease()
+			return step != v6StepCancelled
 		}
 
 		// T2 rebind attempt — REBIND (multicast, no server DUID) (#2994),
 		// bounded by the absolute lease deadline.
-		renewed, rerr = m.v6Exchange(leaseCtx, ifaceName, exchangeRebind, (*committed), (*committedPDs))
+		renewed, rerr := m.v6Exchange(leaseCtx, ifaceName, exchangeRebind, (*committed), (*committedPDs))
 		if rerr == nil {
-			if ctx.Err() != nil {
-				cancelLease()
-				m.cleanupV6OnCancel(key, ifaceName, (*committed))
-				return false
-			}
-			if !stateless && leaseCtx.Err() != nil {
-				m.abandonLeaseAfterExpiry(key, (*committed))
-				(*committed) = nil
-				(*committedPDs) = nil
-				(*leaseExpiryPending) = false
-				cancelLease()
-				break
-			}
-			reconciledPDs, applyPDs := reconcileDelegatedPDs((*committedPDs), renewed.prefixes, renewed.withdrawnPDs)
-			if renewed.pdRefused {
-				reconciledPDs, applyPDs = nil, true
-			}
-			if cerr := m.commitLease(key, renewed.lease, (*committed), reconciledPDs, (*committedPDs), applyPDs); cerr != nil {
-				slog.Warn("DHCPv6: failed to apply rebound lease, re-acquiring",
-					"interface", ifaceName, "err", cerr)
-				if !stateless {
-					(*leaseExpiryAt) = deadline
-					(*leaseExpiryPending) = true
-				}
-				cancelLease()
-				break
-			}
-			(*committed) = renewed.lease
-			(*committedPDs) = reconciledPDs
-			(*leaseExpiryPending) = false
+			step := m.commitV6RenewalResult(ctx, leaseCtx, ifaceName, key, exchangeRebind, plan, &tracker, renewed, committed, committedPDs, leaseExpiryAt, leaseExpiryPending)
 			cancelLease()
-			slog.Info("DHCPv6: lease rebound",
-				"interface", ifaceName,
-				"address", (*committed).Address,
-				"delegated_prefixes", len(renewed.prefixes),
-				"lease_time", (*committed).LeaseTime)
-			continue
+			if step == v6StepContinue {
+				continue
+			}
+			return step != v6StepCancelled
 		}
-		if ctx.Err() == nil && leaseCtx.Err() != nil {
+		if ctx.Err() != nil {
+			cancelLease()
+			m.cleanupV6OnCancel(key, ifaceName, (*committed))
+			return false
+		}
+		if plan.finiteExp && leaseCtx.Err() != nil {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*committedPDs) = nil
@@ -628,10 +686,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			break
 		}
 		if errors.Is(rerr, errV6AddrInvalidated) {
-			// #5927: explicit invalidation on REBIND too — deconfigure the
-			// held address before falling back to a fresh solicit (the
-			// generic rebind-failure break below keeps it in service until
-			// re-acquire, which is correct only for a transient failure).
+			// #5927: explicit invalidation on REBIND — deconfigure before re-acquire.
 			slog.Info("DHCPv6: server invalidated held address on rebind (valid-lifetime 0), deconfiguring and re-acquiring",
 				"interface", ifaceName, "address", (*committed).Address)
 			m.abandonLeaseAfterExpiry(key, (*committed))
@@ -642,17 +697,12 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			break
 		}
 		if errors.Is(rerr, errV6NoBinding) {
-			// #15071: NoBinding on REBIND — same Request re-acquisition
-			// as at T1; the generic break below already re-acquires,
-			// this arm only makes the reason explicit in the log.
+			// #15071: NoBinding on REBIND — re-acquire via Solicit/Request.
 			slog.Info("DHCPv6: server reports NoBinding for held IA_NA on rebind, re-acquiring via Request",
 				"interface", ifaceName, "address", (*committed).Address)
 		}
 		if errors.Is(rerr, errV6PDRefused) {
-			// #15224 (A39-02): explicit IA_PD refusal on REBIND —
-			// clear the delegated set before the generic re-acquire
-			// below so the refused prefix stops being advertised
-			// immediately, not at its own lifetime end.
+			// #15224 (A39-02): explicit IA_PD refusal on REBIND — clear now.
 			slog.Info("DHCPv6: server refused IA_PD delegation on rebind, clearing delegated prefixes and re-acquiring",
 				"interface", ifaceName)
 			m.clearDelegatedPDs(key, (*committed))
@@ -660,8 +710,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 		}
 		var pdWithdrawnRebindErr *v6PDWithdrawnError
 		if errors.As(rerr, &pdWithdrawnRebindErr) {
-			// #19266: PD-only REBIND Reply explicitly withdrew prefix(es) via
-			// ValidLifetime==0; reconcile and deprecate them before re-acquiring.
+			// #19266: PD-only REBIND Reply explicitly withdrew prefix(es).
 			slog.Info("DHCPv6: server withdrew IA_PD prefix(es) on rebind (valid-lifetime 0), reconciling delegated prefixes",
 				"interface", ifaceName, "withdrawn", len(pdWithdrawnRebindErr.withdrawn))
 			remaining, _ := m.withdrawDelegatedPDs(key, (*committed), (*committedPDs), pdWithdrawnRebindErr.withdrawn)
@@ -673,8 +722,10 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 		} else {
 			slog.Warn("DHCPv6: T2 rebind failed, lease will expire, re-acquiring",
 				"interface", ifaceName, "err", rerr)
-			(*leaseExpiryAt) = deadline
-			(*leaseExpiryPending) = true
+			if plan.finiteExp {
+				(*leaseExpiryAt) = deadline
+				(*leaseExpiryPending) = true
+			}
 		}
 		cancelLease()
 		break
@@ -704,6 +755,17 @@ type dhcpv6Result struct {
 // and otherwise collects Advertises before Requesting the highest-preference
 // server. Renew/rebind retain their RFC 8415 binding behavior.
 func (m *Manager) doDHCPv6(ctx context.Context, ifaceName string, mode dhcpExchangeMode, prev *Lease, prevPDs []DelegatedPrefix) (*dhcpv6Result, error) {
+	return m.doDHCPv6WithRA(ctx, ctx, ifaceName, mode, prev, prevPDs)
+}
+
+// doDHCPv6WithRA bounds the DHCPv6 wire exchange by exchangeCtx while running
+// post-Reply parsing and best-effort Router Advertisement observation under
+// raCtx so a T2 renewCtx budget never aborts RA sampling or discards an
+// already-received valid RENEW Reply (#19284).
+func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName string, mode dhcpExchangeMode, prev *Lease, prevPDs []DelegatedPrefix) (*dhcpv6Result, error) {
+	if raCtx == nil {
+		raCtx = exchangeCtx
+	}
 	if mode != exchangeAcquire && !leaseInterfaceMatches(ifaceName, prev) {
 		if prev == nil {
 			return nil, fmt.Errorf("DHCPv6 %s without a prior lease", mode)
@@ -717,7 +779,7 @@ func (m *Manager) doDHCPv6(ctx context.Context, ifaceName string, mode dhcpExcha
 	}
 	defer client.Close()
 
-	exCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	exCtx, cancel := context.WithTimeout(exchangeCtx, 30*time.Second)
 	defer cancel()
 
 	m.mu.Lock()
@@ -774,7 +836,7 @@ func (m *Manager) doDHCPv6(ctx context.Context, ifaceName string, mode dhcpExcha
 		}
 		lease.DomainSearch = domainSearchFromOptions(resp.Options)
 
-		routers := m.observedRouterAdvertisements(ctx, ifaceName)
+		routers := m.observedRouterAdvertisements(raCtx, ifaceName)
 		return &dhcpv6Result{lease: lease, routers: routers, raSampled: true}, nil
 	}
 
@@ -821,11 +883,11 @@ func (m *Manager) doDHCPv6(ctx context.Context, ifaceName string, mode dhcpExcha
 	}
 
 	wantNA := v6IANAIAID(client.InterfaceAddr())
-	result, err := m.parseV6ReplyChecked(ctx, ifaceName, adv, v6opts, &wantNA, &v6IAPDIAID, prev)
+	result, err := m.parseV6ReplyChecked(raCtx, ifaceName, adv, v6opts, &wantNA, &v6IAPDIAID, prev)
 	if err != nil {
 		return nil, err
 	}
-	result.routers = m.observedRouterAdvertisements(ctx, ifaceName)
+	result.routers = m.observedRouterAdvertisements(raCtx, ifaceName)
 	result.raSampled = true
 	return result, nil
 }
@@ -892,6 +954,7 @@ func carryForwardV6IANA(prev *Lease, now time.Time) (carried *Lease, ok bool) {
 		RebindAt:           prev.RebindAt,
 		leaseExpiryApplies: prev.leaseExpiryApplies,
 		v6ServerDUID:       prev.v6ServerDUID,
+		ianaCarriedForward: true,
 	}
 	return carried, true
 }
@@ -1236,7 +1299,7 @@ func (m *Manager) parseV6ReplyChecked(ctx context.Context, ifaceName string, adv
 	}
 
 	result := &dhcpv6Result{}
-	now := time.Now()
+	now := m.now()
 
 	// Determine which IA types to look for
 	wantNA := true
@@ -1392,6 +1455,7 @@ func (m *Manager) parseV6ReplyChecked(ctx context.Context, ifaceName string, adv
 			lease.LeaseTime = carried.LeaseTime
 			lease.Obtained = carried.Obtained
 			lease.RenewAt, lease.RebindAt = carried.RenewAt, carried.RebindAt
+			lease.ianaCarriedForward = true
 		} else if len(result.prefixes) > 0 {
 			lease.LeaseTime = result.prefixes[0].ValidLifetime
 			for _, dp := range result.prefixes[1:] {

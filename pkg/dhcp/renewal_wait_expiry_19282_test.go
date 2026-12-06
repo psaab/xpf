@@ -57,7 +57,7 @@ func TestRunV6RenewalCycleLeaseExpiryDuringT1Wait19282(t *testing.T) {
 		Interface: "wan0",
 		Family:    AFInet6,
 		Address:   netip.MustParsePrefix("2001:db8::10/128"),
-		LeaseTime: 10 * time.Second,
+		LeaseTime: leaseExpiryMargin19282,
 		Obtained:  now,
 	}
 	// Longer-lived co-held PD must enter bounded PreferredLifetime=0 deprecation
@@ -75,9 +75,10 @@ func TestRunV6RenewalCycleLeaseExpiryDuringT1Wait19282(t *testing.T) {
 	disarmRecompile(m)
 	gwChanges.Store(0)
 
-	// Stamp Obtained immediately before launching so VM/-race scheduling jitter
-	// cannot expire leaseCtx before entering t1WaitLoop.
-	lease.Obtained = time.Now().Add(-10*time.Second + leaseExpiryMargin19282)
+	// Stamp Obtained immediately before launching so the lease starts before
+	// T1 and T2 (0% elapsed) while still expiring in leaseExpiryMargin19282
+	// (#19282, #19284).
+	lease.Obtained = time.Now()
 
 	committed := lease
 	committedPDs := []DelegatedPrefix{pd}
@@ -197,7 +198,7 @@ func TestRunV6RenewalCycleLeaseExpiryDuringT2Wait19282(t *testing.T) {
 		Interface: "wan0",
 		Family:    AFInet6,
 		Address:   netip.MustParsePrefix("2001:db8::20/128"),
-		LeaseTime: 10 * time.Second,
+		LeaseTime: leaseExpiryMargin19282,
 		Obtained:  time.Now(),
 	}
 	if err := m.commitLease(key, lease, nil, nil, nil, false); err != nil {
@@ -205,7 +206,10 @@ func TestRunV6RenewalCycleLeaseExpiryDuringT2Wait19282(t *testing.T) {
 	}
 	disarmRecompile(m)
 
-	lease.Obtained = time.Now().Add(-10*time.Second + leaseExpiryMargin19282)
+	// Stamp Obtained immediately before launching so the lease starts before
+	// T1 and T2 (0% elapsed) while still expiring in leaseExpiryMargin19282
+	// (#19282, #19284).
+	lease.Obtained = time.Now()
 
 	committed := lease
 	var committedPDs []DelegatedPrefix
@@ -317,8 +321,8 @@ func TestRunDHCPv6LeaseExpiryDuringRARefreshReentersSolicit19282(t *testing.T) {
 					Interface:          "wan0",
 					Family:             AFInet6,
 					Address:            netip.MustParsePrefix("2001:db8::30/128"),
-					LeaseTime:          10 * time.Second,
-					Obtained:           time.Now().Add(-10*time.Second + leaseExpiryMargin19282),
+					LeaseTime:          leaseExpiryMargin19282,
+					Obtained:           time.Now(),
 					leaseExpiryApplies: true,
 				},
 				raSampled: true,
@@ -448,8 +452,8 @@ func TestRunV6RenewalCycleParentCancelDuringT1AndT2Wait19282(t *testing.T) {
 			disarmRecompile(m)
 
 			if tc.simultaneousExpiry {
-				lease.LeaseTime = 10 * time.Second
-				lease.Obtained = time.Now().Add(-10*time.Second + leaseExpiryMargin19282)
+				lease.LeaseTime = leaseExpiryMargin19282
+				lease.Obtained = time.Now()
 			}
 
 			committed := lease

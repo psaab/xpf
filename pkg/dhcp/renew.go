@@ -339,26 +339,39 @@ func (m *Manager) v4Exchange(ctx context.Context, ifaceName string, mode dhcpExc
 // v6Exchange dispatches one DHCPv6 exchange through the test seam when
 // set, else the real wire path.
 func (m *Manager) v6Exchange(ctx context.Context, ifaceName string, mode dhcpExchangeMode, prev *Lease, prevPDs []DelegatedPrefix) (*dhcpv6Result, error) {
+	return m.v6ExchangeWithRA(ctx, ctx, ifaceName, mode, prev, prevPDs)
+}
+
+// v6ExchangeWithRA runs a DHCPv6 exchange bounded by exchangeCtx while
+// performing best-effort post-Reply RA observation and cancellation checks
+// against raCtx (#19284). Separating the two contexts ensures a tight T2
+// renewCtx budget yields to REBIND when the granting server does not reply,
+// without aborting the 2s RA window or discarding an already-received valid
+// RENEW Reply when RA sampling crosses T2.
+func (m *Manager) v6ExchangeWithRA(exchangeCtx, raCtx context.Context, ifaceName string, mode dhcpExchangeMode, prev *Lease, prevPDs []DelegatedPrefix) (*dhcpv6Result, error) {
+	if raCtx == nil {
+		raCtx = exchangeCtx
+	}
 	var (
 		result *dhcpv6Result
 		err    error
 	)
 	if m.doV6ExchangeForTest != nil {
-		result, err = m.doV6ExchangeForTest(ctx, ifaceName, mode, prev, prevPDs)
+		result, err = m.doV6ExchangeForTest(exchangeCtx, ifaceName, mode, prev, prevPDs)
 	} else {
-		result, err = m.doDHCPv6(ctx, ifaceName, mode, prev, prevPDs)
+		result, err = m.doDHCPv6WithRA(exchangeCtx, raCtx, ifaceName, mode, prev, prevPDs)
 	}
 	if err != nil || result == nil || result.lease == nil {
 		return result, err
 	}
 	if !result.raSampled {
-		result.routers = m.observedRouterAdvertisements(ctx, ifaceName)
+		result.routers = m.observedRouterAdvertisements(raCtx, ifaceName)
 		result.raSampled = true
 	}
-	if err := ctx.Err(); err != nil {
+	if err := raCtx.Err(); err != nil {
 		return nil, err
 	}
-	result.lease = applyIPv6RouterAdvertisements(prev, result.lease, result.routers, time.Now())
+	result.lease = applyIPv6RouterAdvertisements(prev, result.lease, result.routers, m.now())
 	return result, nil
 }
 
