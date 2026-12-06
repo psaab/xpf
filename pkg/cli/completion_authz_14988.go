@@ -444,13 +444,34 @@ func (c *CLI) treeConfigFor(a *completionAuthz, words []string) *config.Config {
 
 // --- shared candidate computation (TAB + `?`) --------------------------
 
+// inConfigModeForCompletion reports whether TAB/`?` completion and its
+// config snapshot should use configuration mode rather than operational
+// mode (#19278). When another session holds the config lock (gRPC, REST,
+// or a reserved system holder), the console stays at its operational
+// prompt and must offer operational completions backed by ActiveConfig.
+// Ownerless store.EnterConfigure() (holder == "") remains in config mode
+// for legacy in-process test fixtures.
+func (c *CLI) inConfigModeForCompletion() bool {
+	if c == nil || c.store == nil {
+		return false
+	}
+	holder, locked := c.store.ConfigHolder()
+	if !locked {
+		return false
+	}
+	if holder == localConfigSessionID {
+		return true
+	}
+	return holder == "" && (c.UserClass() == "" || c.checkPermission([]string{"configure"}) == nil)
+}
+
 // completeForHelp computes completion candidates for consumed `words`
 // plus `partial`, gated. It is the ONE computation both
 // cliCompleter.Do (TAB) and the `?` listener in Run use, so the two
 // cannot drift into disagreeing about what a class may see.
 func (c *CLI) completeForHelp(words []string, partial string) []completionCandidate {
 	auth := c.completionAuthz()
-	if c.store != nil && c.store.InConfigMode() {
+	if c.inConfigModeForCompletion() {
 		return c.completeConfigGated(&auth, words, partial)
 	}
 	return c.completeOperationalGated(&auth, words, partial)

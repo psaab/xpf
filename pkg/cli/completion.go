@@ -336,7 +336,7 @@ func (c *CLI) completionConfig() (*config.Config, bool) {
 	if c == nil || c.store == nil {
 		return nil, false
 	}
-	if c.store.InConfigMode() {
+	if c.inConfigModeForCompletion() && (c.UserClass() == "" || c.checkPermission([]string{"configure"}) == nil) {
 		if cfg, ok := c.store.CandidateConfigForCompletion(); ok {
 			// #5763: the predefined catalogue is gated on a committed
 			// config, not on candidate presence.

@@ -24,16 +24,6 @@ var errExit = fmt.Errorf("exit")
 // apart from the internal/system bypass and from another holder's lock.
 const localConfigSessionID = "local-cli"
 
-// configModeEntryAllowed reports whether THIS CLI session owns a
-// config-mode entry it acquired itself (via the gated `configure` verb)
-// or no RBAC is in force (unset class, legacy no-RBAC mode).
-// #14986: the store's config mode is GLOBAL — any gRPC/REST/daemon holder
-// flips it. Routing on that flag alone let a read-only console user ride
-// another holder's session into full PermConfig mutation.
-func (c *CLI) configModeEntryAllowed() bool {
-	return c.configOwnedNow() || c.UserClass() == ""
-}
-
 // operationalShowConfigurationCompare identifies a compare handler pipe on
 // an operational prompt. It resolves the command prefix the same way as
 // dispatchOperational and includes glued spellings so malformed forms cannot
@@ -60,12 +50,41 @@ func operationalShowConfigurationCompare(line string) bool {
 	return err == nil && subcommand == "configuration"
 }
 
-// checkConfigModePerm enforces the coarse PermConfig price of entering
-// and mutating inside config mode. dispatchConfig previously carried
-// only the *-configuration regex gate, which a built-in class with no
-// regexes (read-only/unauthorized/operator) passes trivially.
-// Read-only affordances (show, ?, help, exit, quit) stay available so a
-// view class caught in a globally-held config mode is not trapped.
+// isConfigOnlyVerb reports whether verb exists only in configuration mode
+// (never as a top-level operational command). Used to distinguish stale
+// config-mode mutations from operational commands after another session takes
+// over the config lock (#19278).
+func isConfigOnlyVerb(verb string) bool {
+	switch verb {
+	case "set", "delete", "deactivate", "activate",
+		"edit", "top", "up",
+		"copy", "rename", "insert",
+		"commit", "rollback", "load", "annotate", "run":
+		return true
+	}
+	return false
+}
+
+// exitStaleConfigMode drops stale local config ownership and returns to the
+// operational prompt when an evicted config-mode session types exit/quit
+// (#19278). Routing that line to dispatchOperational would return errExit and
+// terminate the daemon's interactive console.
+func (c *CLI) exitStaleConfigMode() error {
+	c.setConfigOwned(false)
+	if c.rl != nil {
+		c.rl.SetPrompt(c.operationalPrompt())
+	}
+	fmt.Println("Configuration mode already exited")
+	return nil
+}
+
+// checkConfigModePerm enforces the coarse PermConfig price of entering,
+// reading the candidate in, and mutating inside config mode (#14986, #9324,
+// #19278). dispatchConfig previously carried only the *-configuration regex
+// gate, which a built-in class with no regexes (read-only/unauthorized/
+// operator) passes trivially. Only non-candidate escape verbs (?, help, exit,
+// quit) stay exempt so a session whose class is downgraded mid-session
+// (#16071) can still leave configuration mode without being trapped.
 func (c *CLI) checkConfigModePerm(line string) error {
 	if c.UserClass() == "" {
 		return nil
@@ -75,7 +94,7 @@ func (c *CLI) checkConfigModePerm(line string) error {
 		verb = f[0]
 	}
 	switch verb {
-	case "show", "?", "help", "exit", "quit":
+	case "?", "help", "exit", "quit":
 		return nil
 	}
 	return c.checkPermission([]string{"configure"})
@@ -106,54 +125,71 @@ func (c *CLI) dispatch(line string) error {
 	if cmd, pipeType, pipeArg, ok := cliterm.SplitPipe(line); ok {
 		return c.dispatchWithPipe(cmd, pipeType, pipeArg)
 	}
-	if c.store.InConfigMode() {
-		// #14986: never route into config mode on the global flag
-		// alone. A session that did not itself pass the gated
-		// `configure` verb gets operational dispatch (whose
-		// checkPermission prices `configure` at PermConfig); if some
-		// other holder owns the lock it must not be mutated or
-		// committed through this CLI either.
-		foreign := false
-		if holder, locked := c.store.ConfigHolder(); locked && holder != "" && holder != localConfigSessionID {
-			foreign = true
-		}
-		// Store session ownership, not the cached CLI flag, determines whether
-		// this console still owns config mode after a forced release/reclaim.
-		// Preserve owned candidate compares; an ownerless or stale-owned CLI
-		// has an operational prompt and uses the active-baseline handler.
-		if !c.store.InConfigModeForSession(localConfigSessionID) &&
-			operationalShowConfigurationCompare(line) {
-			// Route before checkConfigModePerm so accepted prefixes like `sh`
-			// are resolved and priced by dispatchOperational.
-			return c.dispatchOperational(line)
-		}
-		if !c.configModeEntryAllowed() || foreign {
-			if err := c.checkConfigModePerm(line); err != nil {
-				return err
-			}
-			if foreign {
-				if f := strings.Fields(line); len(f) > 0 {
-					switch f[0] {
-					case "show", "?", "help":
-						return c.dispatchConfig(line)
+	if c.store != nil {
+		holder, locked := c.store.ConfigHolder()
+		if locked {
+			switch {
+			case holder == localConfigSessionID:
+				// This console owns the configuration lock.
+				return c.dispatchConfig(line)
+
+			case holder != "":
+				// #19278: another session (gRPC, REST, or a reserved system
+				// holder) owns the configuration lock. This console stays in
+				// operational mode: never render the foreign candidate and
+				// never block operational commands (show, clear system
+				// config-lock, request, ping, configure, etc.) behind
+				// config-mode dispatch. If this console previously held
+				// configure and was evicted (stale configOwned), reject
+				// config-only mutation verbs with authz-first
+				// checkConfigModePerm then ErrConfigLockedByOther and drop
+				// stale local ownership.
+				if c.configOwnedNow() {
+					c.setConfigOwned(false)
+					if f := strings.Fields(line); len(f) > 0 {
+						switch strings.ToLower(f[0]) {
+						case "exit", "quit":
+							return c.exitStaleConfigMode()
+						}
+						if isConfigOnlyVerb(f[0]) {
+							if err := c.checkConfigModePerm(line); err != nil {
+								return err
+							}
+							return configstore.ErrConfigLockedByOther
+						}
 					}
 				}
-				return configstore.ErrConfigLockedByOther
+
+			default:
+				// Ownerless store.EnterConfigure() (holder == ""): legacy
+				// in-process fixture path (every production surface stamps a
+				// non-empty session ID). Keep operational `show configuration
+				// | compare` on the active baseline (#18669/#18993), and
+				// enforce PermConfig for identified classes without configure
+				// access (#14986/#9324/#19278).
+				if operationalShowConfigurationCompare(line) {
+					return c.dispatchOperational(line)
+				}
+				if c.UserClass() == "" || c.checkPermission([]string{"configure"}) == nil {
+					return c.dispatchConfig(line)
+				}
+				if f := strings.Fields(line); len(f) > 0 && isConfigOnlyVerb(f[0]) {
+					return c.checkConfigModePerm(line)
+				}
 			}
-			// Non-foreign, not owned: a PermConfig class may use config
-			// verbs; a view class may still use config-mode `show`.
-			if f := strings.Fields(line); len(f) > 0 && (f[0] == "show" || f[0] == "?" || f[0] == "help") {
-				return c.dispatchConfig(line)
+		} else if c.configOwnedNow() {
+			// Lock was released externally (e.g. clear system config-lock or
+			// idle lease expiry); clear stale local ownership before
+			// operational dispatch. An evicted config session typing exit/quit
+			// expects to return to `>`, not terminate the daemon console.
+			c.setConfigOwned(false)
+			if f := strings.Fields(line); len(f) > 0 {
+				switch strings.ToLower(f[0]) {
+				case "exit", "quit":
+					return c.exitStaleConfigMode()
+				}
 			}
-			// Own-class PermConfig holder whose entry predates the
-			// session flag (tests / direct dispatchConfig callers):
-			// fall through to dispatchConfig below.
-			if err := c.checkPermission([]string{"configure"}); err == nil {
-				return c.dispatchConfig(line)
-			}
-			return c.dispatchOperational(line)
 		}
-		return c.dispatchConfig(line)
 	}
 
 	if strings.HasPrefix(strings.TrimSpace(line), "show ") {
@@ -518,19 +554,20 @@ func (c *CLI) dispatchConfig(line string) error {
 	if err := c.checkConfigModePerm(line); err != nil {
 		return err
 	}
-	// #14986: a candidate exclusively held by another session must not be
-	// mutated/committed from this CLI through the empty-session bypass.
+	// #14986/#19278: a candidate held by another session must not be read,
+	// mutated, or committed from this CLI through direct dispatchConfig calls.
 	if holder, locked := c.store.ConfigHolder(); locked && holder != "" && holder != localConfigSessionID {
 		switch parts[0] {
-		case "show", "?", "help":
+		case "?", "help":
 		default:
 			return configstore.ErrConfigLockedByOther
 		}
 	}
-	sessionID := ""
-	if c.configOwnedNow() {
-		sessionID = localConfigSessionID
-	}
+	// #19278: always pass localConfigSessionID (never "") to store mutators so
+	// Store.ensureHolderLocked atomically refuses any concurrent foreign-lock
+	// takeover under s.mu while still admitting legacy un-evicted ownerless
+	// EnterConfigure() test fixtures.
+	sessionID := localConfigSessionID
 	// Before the switch, so one gate covers every mutating verb rather than
 	// nine copies drifting apart. The gate resolves the current edit path
 	// itself: each case below prefixes `store.GetEditPath()`, so matching the
@@ -578,7 +615,9 @@ func (c *CLI) dispatchConfig(line string) error {
 		// space-joined cursor. The banner quotes tokens that would not
 		// re-lex as themselves so `filter "lan in"` reads as one element.
 		newPath := append(config.NormalizeEditPathTokens(c.store.GetEditPath()), frag...)
-		c.store.SetEditPath(config.NormalizeEditPathTokens(newPath))
+		if !c.store.SetEditPathOwnedOrOwnerless(localConfigSessionID, config.NormalizeEditPathTokens(newPath)) {
+			return configstore.ErrConfigLockedByOther
+		}
 		if c.rl != nil {
 			c.rl.SetPrompt(c.configPrompt())
 		}
@@ -704,7 +743,9 @@ func (c *CLI) dispatchConfig(line string) error {
 		// before the release.
 		if ep := c.store.GetEditPath(); len(ep) > 0 {
 			target := config.PopEditPathIdentity(config.NormalizeEditPathTokens(ep))
-			c.store.SetEditPath(target)
+			if !c.store.SetEditPathOwnedOrOwnerless(localConfigSessionID, target) {
+				return c.exitStaleConfigMode()
+			}
 			if c.rl != nil {
 				c.rl.SetPrompt(c.configPrompt())
 			}
@@ -728,13 +769,17 @@ func (c *CLI) dispatchConfig(line string) error {
 // (#15237 A53-03 helper; also called directly by tests whose CLI
 // fixture carries no readline/configOwned wiring).
 func (c *CLI) exitConfigureTop() error {
-	if c.store.IsDirty() {
-		fmt.Println("warning: uncommitted changes will be discarded")
-	}
-	c.store.ExitConfigure()
+	released, wasDirty := c.store.ExitConfigureOwnedOrOwnerless(localConfigSessionID)
 	c.setConfigOwned(false)
 	if c.rl != nil {
 		c.rl.SetPrompt(c.operationalPrompt())
+	}
+	if !released {
+		fmt.Println("Configuration mode already exited")
+		return nil
+	}
+	if wasDirty {
+		fmt.Println("warning: uncommitted changes will be discarded")
 	}
 	fmt.Println("Exiting configuration mode")
 	return nil
@@ -753,7 +798,9 @@ func (c *CLI) dispatchTopUp15082(line string) error {
 		return fmt.Errorf("%s: invalid up count or malformed prefix", strings.Fields(line)[0])
 	}
 	if len(inner) == 0 {
-		c.store.SetEditPath(target)
+		if !c.store.SetEditPathOwnedOrOwnerless(localConfigSessionID, target) {
+			return configstore.ErrConfigLockedByOther
+		}
 		if c.rl != nil {
 			c.rl.SetPrompt(c.configPrompt())
 		}
@@ -769,7 +816,9 @@ func (c *CLI) dispatchTopUp15082(line string) error {
 	}
 	// #15759: dispatch the raw inner tail, not a re-join of lexed
 	// tokens — the join stripped quotes, bracket lists, and pipes.
-	c.store.SetEditPath(target)
+	if !c.store.SetEditPathOwnedOrOwnerless(localConfigSessionID, target) {
+		return configstore.ErrConfigLockedByOther
+	}
 	err := c.dispatchConfig(innerLine)
 	// #16608: restore the normalized cursor (see above).
 	c.restoreTopUpCursor(config.NormalizeEditPathTokens(saved))

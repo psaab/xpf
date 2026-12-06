@@ -87,18 +87,37 @@ func TestDispatchInConfigModeRequiresPermConfig14986(t *testing.T) {
 }
 
 func TestDispatchInConfigModePreservesViewAndPrivileged14986(t *testing.T) {
-	// Control: view commands keep working for read-only while the store
-	// is globally in config mode (config-mode `show` stays available).
+	// Control: operational view commands keep working for read-only while the
+	// store is globally in config mode, rendering ACTIVE config and never
+	// leaking uncommitted candidate edits (#9324/#14986/#19278).
 	store := storeInConfigMode14986(t, "shared")
 	defer store.ExitConfigure()
+	if _, err := store.LoadSet("set system host-name staged-candidate-14986"); err != nil {
+		t.Fatalf("LoadSet(staged): %v", err)
+	}
 	ro := &CLI{store: store, userClass: "read-only"}
 	var err error
-	out := captureStdout(t, func() { err = ro.dispatch("show") })
+	out := captureStdout(t, func() { err = ro.dispatch("show configuration") })
 	if err != nil {
-		t.Fatalf("read-only dispatch(show) in config mode = %v, want served", err)
+		t.Fatalf("read-only dispatch(show configuration) while store in config mode = %v, want served", err)
 	}
 	if !strings.Contains(out, "base-14986") {
-		t.Fatalf("read-only show did not render candidate:\n%s", out)
+		t.Fatalf("read-only show configuration did not render active config:\n%s", out)
+	}
+	if strings.Contains(out, "staged-candidate-14986") {
+		t.Fatalf("read-only show configuration leaked uncommitted candidate:\n%s", out)
+	}
+	showOut := captureStdout(t, func() { err = ro.dispatch("show") })
+	if err != nil {
+		t.Fatalf("read-only dispatch(show) while store in config mode = %v, want operational show help", err)
+	}
+	if strings.Contains(showOut, "staged-candidate-14986") {
+		t.Fatalf("read-only dispatch(show) leaked uncommitted candidate:\n%s", showOut)
+	}
+	// Direct config-mode candidate read still requires PermConfig (#9324/#19278).
+	captureStdout(t, func() { err = ro.dispatchConfig("show") })
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+		t.Fatalf("read-only dispatchConfig(show) = %v, want PermConfig permission denied", err)
 	}
 	if err := store.EnterConfigure(); err != nil {
 		// already in config mode is the shared case; tolerate

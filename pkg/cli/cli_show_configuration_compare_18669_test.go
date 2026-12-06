@@ -526,18 +526,41 @@ func TestCLIShowConfigurationGluedCompareRollbackRefusedUnderForeignHolder18669(
 func TestCLIShowConfigurationForeignCompareRoutingKeepsLockGuards18669(t *testing.T) {
 	store := foreignShowCompareStore18669(t)
 	c := &CLI{store: store, userClass: "super-user"}
+
+	// #19278: a non-owning console stays in operational mode while another
+	// session holds config mode: `configure` reaches EnterConfigureSession and
+	// returns ErrConfigLocked (not permission denied), config-only verbs return
+	// operational unknown-command errors, and `show system` runs operational
+	// show without leaking the foreign candidate.
+	if err := c.dispatch("configure"); err == nil || !errors.Is(err, configstore.ErrConfigLocked) || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+		t.Errorf("dispatch(configure) = %v; want ErrConfigLocked without permission denied", err)
+	}
 	for _, line := range []string{
 		"set system host-name blocked-foreign-18669",
 		"delete system host-name",
 		"commit",
-		"configure",
 		"run show route",
 	} {
-		if err := c.dispatch(line); err == nil || !errors.Is(err, configstore.ErrConfigLockedByOther) || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
-			t.Errorf("dispatch(%q) = %v; want ErrConfigLockedByOther without permission denied", line, err)
+		if err := c.dispatch(line); err == nil || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+			t.Errorf("dispatch(%q) = %v; want non-nil operational refusal without permission denied", line, err)
 		}
 		if got := store.ShowCandidateSet(); !strings.Contains(got, candidateCanary18669) {
 			t.Fatalf("dispatch(%q) changed the foreign candidate:\n%s", line, got)
+		}
+	}
+	// Stale local configOwned after foreign takeover still returns
+	// ErrConfigLockedByOther cleanly on config-mode mutation verbs (#19071/#19278).
+	for _, line := range []string{
+		"set system host-name blocked-foreign-18669",
+		"delete system host-name",
+		"commit",
+	} {
+		c.setConfigOwned(true)
+		if err := c.dispatch(line); err == nil || !errors.Is(err, configstore.ErrConfigLockedByOther) || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+			t.Errorf("stale-owned dispatch(%q) = %v; want ErrConfigLockedByOther without permission denied", line, err)
+		}
+		if got := store.ShowCandidateSet(); !strings.Contains(got, candidateCanary18669) {
+			t.Fatalf("stale-owned dispatch(%q) changed the foreign candidate:\n%s", line, got)
 		}
 	}
 	if holder, locked := store.ConfigHolder(); !locked || holder != "foreign-compare-18669" {
@@ -546,8 +569,11 @@ func TestCLIShowConfigurationForeignCompareRoutingKeepsLockGuards18669(t *testin
 
 	var err error
 	out := captureStdout(t, func() { err = c.dispatch("show system") })
-	if err != nil || !strings.Contains(out, candidateCanary18669) {
-		t.Fatalf("plain config-mode show system = (%q, %v); want candidate rendering through existing branch", out, err)
+	if err != nil {
+		t.Fatalf("operational show system under foreign holder returned err=%v, out=%q", err, out)
+	}
+	if strings.Contains(out, candidateCanary18669) {
+		t.Fatalf("operational show system leaked foreign candidate %q:\n%s", candidateCanary18669, out)
 	}
 }
 

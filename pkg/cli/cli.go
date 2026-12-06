@@ -910,7 +910,7 @@ func (c *CLI) refreshPrompt() {
 }
 
 func (c *CLI) promptForCurrentMode() string {
-	if c.configOwnedNow() && c.store.InConfigModeForSession(localConfigSessionID) {
+	if c.store != nil && c.store.InConfigModeForSession(localConfigSessionID) {
 		return c.configPrompt()
 	}
 	return c.operationalPrompt()

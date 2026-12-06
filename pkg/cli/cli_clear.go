@@ -78,10 +78,12 @@ func (c *CLI) handleClearSystem(args []string) error {
 	}
 	holder, locked := c.store.ConfigHolder()
 	if !locked {
+		c.setConfigOwned(false)
 		fmt.Println("No configuration lock held")
 		return nil
 	}
 	c.store.ForceExitConfigure()
+	c.setConfigOwned(false)
 	fmt.Printf("Configuration lock cleared (was held by %s)\n", holder)
 	return nil
 }

@@ -68,20 +68,25 @@ commit-accepts-any-string hole. The system-defined classes are:
 | `config-viewer` | view only (can display config; cannot enter `configure` to modify) |
 | `unauthorized` | nothing |
 
-**Config-mode entry is per-session, not global (#14986).** The config
+**Config-mode entry is per-session, not global (#14986, #19278).** The config
 store's `InConfigMode()` is a single global flag flipped by ANY holder
-(a gRPC/REST session, the daemon, or the console). Routing console lines
-into config mode on that flag alone let a `read-only` / `unauthorized` /
-`operator` console user ride another holder's session and `set`/`commit`
-with full configure effect. The console now routes to config mode only
-when THIS session itself passed the gated `configure` verb (priced at
-`PermConfig`), stamps its acquisitions with the `local-cli` holder so
-another session's `configure exclusive` is honoured instead of bypassed
-via the empty-session store path, and prices every config-mode mutation
-verb (including `commit`) at `PermConfig` before the *-configuration
-regexes. View affordances (`show`, `?`, `help`, `exit`) remain available
-in a globally-held config mode; the unset-class legacy no-RBAC mode is
-unchanged.
+(a gRPC/REST session, a reserved `system:` holder, or the console). Routing
+console lines into config mode on that flag alone let a `read-only` /
+`unauthorized` / `operator` console user ride another holder's session and
+`set`/`commit` with full configure effect, and later blocked operational
+commands (`show`, `clear system config-lock`, `request`, `ping`, `configure`)
+while leaking the foreign candidate on `show` (#19278). The console routes to
+config mode only when THIS session itself owns the `local-cli` lock (stamping
+its acquisitions with `local-cli` so another session's lock is honoured
+instead of bypassed via the empty-session store path), keeps operational
+dispatch, operational prompt (`>`), and operational TAB/`?` completion backed
+by `ActiveConfig` whenever another session holds the lock, and prices both
+config-mode mutations (including `commit`) and config-mode candidate reads
+(`show`, matching #9324/#9889) at `PermConfig` before the *-configuration
+regexes. Only non-candidate escape verbs (`?`, `help`, `exit`, `quit`) stay
+exempt in `checkConfigModePerm` so a session whose class is downgraded
+mid-session (#16071) can still leave configuration mode; the unset-class
+legacy no-RBAC mode is unchanged.
 
 `super-user` is the only class that holds the destructive **maintenance**
 permission (`PermMaint`), which it reaches through `PermAll`. `operator` has

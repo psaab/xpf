@@ -230,11 +230,25 @@ func TestCompletionAllowConfigurationAllowlist14988(t *testing.T) {
 // Coarse permission gate: a view-only class gets no config-mode verb
 // candidates and no operational candidates for commands it cannot run.
 func TestCompletionCoarsePermissionGate14988(t *testing.T) {
-	// Config-mode top level for a view-only class: no candidates
-	// (it cannot enter configure at all).
+	// Config-mode top level for a view-only class holding local-cli (e.g.
+	// mid-session #16071 downgrade): no config candidates (cannot configure).
+	stOwn := completion14988Store(t)
+	if err := stOwn.EnterConfigureSession(localConfigSessionID); err != nil {
+		t.Fatalf("EnterConfigureSession(local-cli): %v", err)
+	}
+	cOwn := &CLI{store: stOwn, userClass: "view-only"}
+	if cands := cOwn.completeForHelp(nil, ""); len(cands) != 0 {
+		t.Errorf("view-only class in local config mode got config-mode candidates %v, want none", candNames(cands))
+	}
+	// Under an ownerless store without PermConfig, completion stays operational
+	// (matching dispatch and completionConfig, #19278) and offers only view verbs.
 	_, cc := completion14988CLI(t, "view-only", true)
-	if cands := cc.cli.completeForHelp(nil, ""); len(cands) != 0 {
-		t.Errorf("view-only class got config-mode candidates %v, want none", candNames(cands))
+	ownerlessTop := cc.cli.completeForHelp(nil, "")
+	if hasCandNamed(ownerlessTop, "set") || hasCandNamed(ownerlessTop, "clear") || hasCandNamed(ownerlessTop, "configure") {
+		t.Errorf("view-only class under ownerless config mode got non-view/config candidates %v", candNames(ownerlessTop))
+	}
+	if !hasCandNamed(ownerlessTop, "show") {
+		t.Errorf("view-only class under ownerless config mode lost operational `show`: %v", candNames(ownerlessTop))
 	}
 	// Operational: `clear` requires PermClear, read-only/view classes
 	// must not be offered its subtree; `show` stays.

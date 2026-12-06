@@ -399,6 +399,36 @@ func (s *Store) ExitConfigureSession(sessionID string) bool {
 	return true
 }
 
+// ExitConfigureOwnedOrOwnerless atomically releases configuration mode ONLY if
+// sessionID currently owns the lock or the lock is ownerless (the legacy
+// EnterConfigure() fixture path where effectiveHolderLocked() == ""). It NEVER
+// releases a lock owned by a different named session (#19278).
+// Returns (released, wasDirty) captured under s.mu so callers can warn about
+// discarded edits without reading a foreign session's dirty bit.
+func (s *Store) ExitConfigureOwnedOrOwnerless(sessionID string) (released bool, wasDirty bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.configDir {
+		return false, false
+	}
+	holder := s.effectiveHolderLocked()
+	if holder != "" && holder != sessionID {
+		return false, false
+	}
+	wasDirty = s.dirty
+	s.candidate = nil
+	s.bumpCandidateGenLocked() // #5848: candidate discarded — advance the generation
+	s.configDir = false
+	s.dirty = false
+	s.exclusiveHolder = ""
+	s.configHolder = ""
+	// #6808: the config lock changed hands — advance the holder epoch so a
+	// commit authorized under the previous holder cannot promote here.
+	s.holderEpoch++
+	s.editPath = nil
+	return true, wasDirty
+}
+
 // ForceExitConfigure exits configuration mode regardless of who holds the lock.
 // Used for stale lock cleanup.
 //
@@ -495,6 +525,27 @@ func (s *Store) SetEditPathForSession(sessionID string, path []string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.configDir || s.effectiveHolderLocked() != sessionID {
+		return false
+	}
+	s.editPath = path
+	return true
+}
+
+// SetEditPathOwnedOrOwnerless updates the edit path atomically under s.mu
+// ONLY while config mode is held by sessionID or is ownerless (the legacy
+// EnterConfigure() fixture path where effectiveHolderLocked() == ""). It
+// NEVER mutates a foreign named session's edit cursor (#19278).
+func (s *Store) SetEditPathOwnedOrOwnerless(sessionID string, path []string) bool {
+	if sessionID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.configDir {
+		return false
+	}
+	holder := s.effectiveHolderLocked()
+	if holder != "" && holder != sessionID {
 		return false
 	}
 	s.editPath = path

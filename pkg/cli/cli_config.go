@@ -33,15 +33,12 @@ import (
 // this goroutine holds no lock against, on BOTH paths below.
 
 // cliConfigSessionID returns the holder identity this CLI must present to
-// session-scoped store mutators (#14986): its own local lock when it
-// acquired configure itself, "" (internal) only for the legacy unset-class
-// path. A named holder lets ensureHolderLocked refuse mutation of a
-// candidate owned by another session instead of the empty-session bypass.
+// session-scoped store mutators (#14986, #19278): always localConfigSessionID
+// (never "") so Store.ensureHolderLocked atomically refuses any concurrent
+// foreign-lock takeover under s.mu while still admitting legacy un-evicted
+// ownerless EnterConfigure() test fixtures.
 func (c *CLI) cliConfigSessionID() string {
-	if c.configOwnedNow() {
-		return localConfigSessionID
-	}
-	return ""
+	return localConfigSessionID
 }
 
 func (c *CLI) commitApply(compiled *config.Config) *config.Config {
@@ -307,7 +304,7 @@ func (c *CLI) handleCommit(args []string) error {
 	if err := c.checkPermission([]string{"configure"}); err != nil {
 		return err
 	}
-	if holder, locked := c.store.ConfigHolder(); locked && holder != "" && holder != localConfigSessionID && (c.configOwnedNow() || c.UserClass() != "") {
+	if holder, locked := c.store.ConfigHolder(); locked && holder != "" && holder != localConfigSessionID {
 		return configstore.ErrConfigLockedByOther
 	}
 	// #14981: commit promotes group-expanded paths never adjudicated as
@@ -407,7 +404,11 @@ func (c *CLI) handleCommit(args []string) error {
 	// AND clears the confirm timer, so the edits are committed rather than
 	// silently dropped (the pre-#4000 intercept confirmed-and-discarded).
 	if c.store.ConfirmOnly() {
-		if err := c.store.ConfirmCommitPrincipalAs(c.cliConfigSessionID(), c.journalPrincipal()); err != nil {
+		confirmSession := localConfigSessionID
+		if holder, locked := c.store.ConfigHolder(); locked && holder == "" && !c.configOwnedNow() {
+			confirmSession = ""
+		}
+		if err := c.store.ConfirmCommitPrincipalAs(confirmSession, c.journalPrincipal()); err != nil {
 			return fmt.Errorf("confirm commit: %w", err)
 		}
 		fmt.Println("commit confirmed")
