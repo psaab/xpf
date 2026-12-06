@@ -801,11 +801,20 @@ fn xsk_arp_na_learn_ages_unless_kernel_backed_15247() {
     let arp_key = key_v4(7, 43);
     let backed_key = key_v4(7, 44);
     let mac = entry(0xAB);
-    assert_eq!(map.insert_ndp_na_if_override_allows_at(na_key, mac, true, true, 100), Some(true));
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(na_key, mac, true, true, None, 100),
+        Some(true)
+    );
     assert_eq!(map.insert_arp_reply_if_solicited_allows_at(arp_key, mac, true, 100), Some(true));
-    assert_eq!(map.insert_ndp_na_if_override_allows_at(backed_key, mac, true, true, 100), Some(true));
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(backed_key, mac, true, true, None, 100),
+        Some(true)
+    );
     map.mark_kernel_backed_if_same(&backed_key, mac.mac);
-    assert_eq!(map.insert_ndp_na_if_override_allows_at(na_key, mac, true, true, 300), Some(false));
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(na_key, mac, true, true, None, 300),
+        Some(false)
+    );
     let manager_keys = FastSet::default();
     let expiry = 300 + RX_LEARNED_NEIGHBOR_MAX_AGE_NS + RX_LEARNED_NEIGHBOR_COALESCE_GRACE_NS;
     assert_eq!(map.age_rx_learned_neighbors(expiry - 1, RX_LEARNED_NEIGHBOR_MAX_AGE_NS, &manager_keys), 1);
@@ -843,7 +852,7 @@ fn same_mac_xsk_refresh_preserves_kernel_backed_lease_free_15769() {
         "same-MAC ARP re-advert is a no-change refresh"
     );
     assert_eq!(
-        map.insert_ndp_na_if_override_allows_at(na_key, mac, true, true, 300),
+        map.insert_ndp_na_if_override_allows_at(na_key, mac, true, true, None, 300),
         Some(false),
         "same-MAC NA re-advert is a no-change refresh"
     );
@@ -1689,4 +1698,303 @@ fn ndp_unsolicited_override1_refused_solicited_converges_11069() {
         "solicited Override=1 must converge"
     );
     assert_eq!(map.get(&k), Some(entry(0xCD)));
+}
+
+/// #19230: `insert_ndp_na_if_override_allows_at` atomically gates differing-MAC
+/// updates (both dynamic and static-only) on BOTH wire O=1|S=1 AND an
+/// unexpired, MAC-compatible firewall probe token. Covers empty-shard
+/// lock-free fast-reject (`shard_probe_count`), missing token, expired token
+/// in-place cleanup, `now_ns == 0` / `probed_at_ns == 0` fail-closed guards,
+/// wrong MAC-bound token (preserved), wire O=0 / S=0 with live token (token
+/// preserved), exact MAC-bound token, key-only token, static-only prior
+/// protection, and one-shot consumption.
+#[test]
+fn ndp_na_at_requires_unexpired_matching_probe_token_19230() {
+    let map = ShardedNeighborMap::new();
+    let k = (7, IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x92)));
+    let held = entry(0xAB);
+    let cand = entry(0xCD);
+    let third = entry(0xEF);
+    let t0 = 10_000_000_000u64;
+
+    map.insert(k, held);
+    let epoch0 = map.mac_change_epoch_for(&k);
+    assert_eq!(map.shard_probe_count(&k), 0);
+
+    // 1) No token (empty-shard fast-reject): wire S=1|O=1 refused, no epoch bump.
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, cand, true, true, None, t0),
+        None
+    );
+    assert_eq!(map.get(&k), Some(held));
+    assert_eq!(map.mac_change_epoch_for(&k), epoch0);
+    assert_eq!(map.shard_probe_count(&k), 0);
+
+    // 2) Expired key-only token: refused AND cleaned up in place (`shard_probe_count == 0`).
+    map.record_neighbor_probe(k, t0);
+    assert_eq!(map.shard_probe_count(&k), 1);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(
+            k,
+            cand,
+            true,
+            true,
+            None,
+            t0 + ARP_SOLICITED_WINDOW_NS + 1
+        ),
+        None
+    );
+    assert_eq!(map.get(&k), Some(held));
+    assert_eq!(map.mac_change_epoch_for(&k), epoch0);
+    assert_eq!(
+        map.shard_probe_count(&k),
+        0,
+        "expired probe token must be cleaned up in place"
+    );
+
+    // 3) Fail-closed clock sentinel guards: `probed_at_ns == 0` fails closed
+    //    even when `now_ns` is strictly within `ARP_SOLICITED_WINDOW_NS`,
+    //    and `now_ns == 0` fails closed WITHOUT evicting a live token.
+    map.record_neighbor_probe(k, 0);
+    assert_eq!(map.shard_probe_count(&k), 1);
+    assert!(
+        !map.peek_arp_reply_solicited(&k, 1_000),
+        "probed_at_ns == 0 sentinel must fail closed inside window"
+    );
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, cand, true, true, None, 1_000),
+        None,
+        "probed_at_ns == 0 sentinel must never authorize overwrite"
+    );
+    assert_eq!(map.shard_probe_count(&k), 1);
+    map.clear_neighbor_probe(&k);
+    assert_eq!(map.shard_probe_count(&k), 0);
+
+    map.record_neighbor_probe(k, t0);
+    assert_eq!(map.shard_probe_count(&k), 1);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, cand, true, true, None, 0),
+        None,
+        "now_ns == 0 clock sentinel must fail closed"
+    );
+    assert_eq!(
+        map.shard_probe_count(&k),
+        1,
+        "now_ns == 0 fail-closed must NOT evict a live probe token"
+    );
+    map.clear_neighbor_probe(&k);
+    assert_eq!(map.shard_probe_count(&k), 0);
+
+    // 4) Live MAC-bound token for `held`: differing `cand` refused, token kept.
+    map.record_neighbor_probe_for_mac(k, Some(held.mac), t0);
+    assert_eq!(map.shard_probe_count(&k), 1);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, cand, true, true, None, t0 + 100),
+        None
+    );
+    assert!(map.peek_arp_reply_solicited_for_mac(&k, Some(held.mac), t0 + 100));
+    assert_eq!(map.shard_probe_count(&k), 1);
+
+    // 5) Live key-only token, but wire O=0 or wire S=0: refused, token kept.
+    map.record_neighbor_probe(k, t0 + 100);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, cand, false, true, None, t0 + 101),
+        None
+    );
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, cand, true, false, None, t0 + 102),
+        None
+    );
+    assert!(map.peek_arp_reply_solicited_for_mac(&k, Some(cand.mac), t0 + 102));
+    assert_eq!(map.shard_probe_count(&k), 1);
+
+    // 6) Wire S=1|O=1 with live key-only token: converges and consumes token.
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, cand, true, true, None, t0 + 103),
+        Some(true)
+    );
+    assert_eq!(map.get(&k), Some(cand));
+    assert_eq!(map.mac_change_epoch_for(&k), epoch0 + 1);
+    assert!(!map.peek_arp_reply_solicited(&k, t0 + 103));
+    assert_eq!(map.shard_probe_count(&k), 0);
+
+    // 7) Immediate second S=1|O=1 without a new probe: refused.
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, third, true, true, None, t0 + 104),
+        None
+    );
+    assert_eq!(map.get(&k), Some(cand));
+
+    // 8) Exact MAC-bound token for `third`: authorizes `third` and consumes.
+    map.record_neighbor_probe_for_mac(k, Some(third.mac), t0 + 200);
+    assert_eq!(map.shard_probe_count(&k), 1);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(k, third, true, true, None, t0 + 201),
+        Some(true)
+    );
+    assert_eq!(map.get(&k), Some(third));
+    assert_eq!(map.mac_change_epoch_for(&k), epoch0 + 2);
+    assert!(!map.peek_arp_reply_solicited(&k, t0 + 201));
+    assert_eq!(map.shard_probe_count(&k), 0);
+
+    // 9) Static-only prior (absent from dynamic_neighbors): differing MAC
+    //    refused without probe, same-MAC returns Some(false) without inserting
+    //    or consuming token, differing MAC with probe inserts and bumps epoch.
+    let k_static = (7, IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x95)));
+    let static_epoch0 = map.mac_change_epoch_for(&k_static);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(
+            k_static,
+            cand,
+            true,
+            true,
+            Some(held.mac),
+            t0 + 300
+        ),
+        None
+    );
+    assert_eq!(map.get(&k_static), None);
+    assert_eq!(map.mac_change_epoch_for(&k_static), static_epoch0);
+
+    map.record_neighbor_probe(k_static, t0 + 300);
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(
+            k_static,
+            held,
+            true,
+            true,
+            Some(held.mac),
+            t0 + 301
+        ),
+        Some(false),
+        "same-MAC NA on static-only row is a no-op and preserves probe token"
+    );
+    assert_eq!(map.get(&k_static), None);
+    assert_eq!(map.shard_probe_count(&k_static), 1);
+
+    assert_eq!(
+        map.insert_ndp_na_if_override_allows_at(
+            k_static,
+            cand,
+            true,
+            true,
+            Some(held.mac),
+            t0 + 302
+        ),
+        Some(true)
+    );
+    assert_eq!(map.get(&k_static), Some(cand));
+    assert_eq!(map.mac_change_epoch_for(&k_static), static_epoch0 + 1);
+    assert_eq!(map.shard_probe_count(&k_static), 0);
+}
+
+/// #19230 concurrency pin: ONE key-only probe token raced by two concurrent
+/// threads delivering differing wire `S=1|O=1` NAs MUST authorize at most ONE
+/// winner — atomic check+consume under `shards[idx] -> arp_solicited_at[idx]`
+/// eliminates the peek-vs-take TOCTOU.
+#[test]
+fn ndp_na_at_concurrent_probe_token_single_winner_19230() {
+    use std::sync::{Barrier, Mutex};
+
+    const THREADS: usize = 2;
+    const ITERS: u16 = 64;
+    let map = ShardedNeighborMap::new();
+    let held = entry(0x10);
+    let t0 = 50_000_000_000u64;
+    let start = Barrier::new(THREADS);
+    let settled = Barrier::new(THREADS);
+    let results: Mutex<Vec<[Option<bool>; THREADS]>> =
+        Mutex::new(vec![[None; THREADS]; ITERS as usize]);
+
+    let mut expected_bumps_per_shard = [0u32; NUM_SHARDS];
+    for i in 0..ITERS {
+        let k = (
+            7,
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0x19, i + 1)),
+        );
+        map.insert(k, held);
+        map.record_neighbor_probe(k, t0);
+        expected_bumps_per_shard[ShardedNeighborMap::shard_index(&k)] += 1;
+    }
+    let epochs_before: [u32; NUM_SHARDS] = std::array::from_fn(|s| map.shard_mac_epoch(s));
+
+    std::thread::scope(|s| {
+        for tid in 0..THREADS {
+            let map = &map;
+            let results = &results;
+            let start = &start;
+            let settled = &settled;
+            s.spawn(move || {
+                let my_mac = entry(0xB0 + tid as u8);
+                for i in 0..ITERS {
+                    let k = (
+                        7,
+                        IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0x19, i + 1)),
+                    );
+                    start.wait();
+                    let r = map.insert_ndp_na_if_override_allows_at(
+                        k,
+                        my_mac,
+                        true,
+                        true,
+                        None,
+                        t0 + 1,
+                    );
+                    results.lock().unwrap()[i as usize][tid] = r;
+                    settled.wait();
+                }
+            });
+        }
+    });
+
+    let results = results.lock().unwrap();
+    for i in 0..ITERS {
+        let k = (
+            7,
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0x19, i + 1)),
+        );
+        let winners: Vec<usize> = (0..THREADS)
+            .filter(|tid| results[i as usize][*tid] == Some(true))
+            .collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "iter {i}: exactly one racer must consume the one-shot probe token"
+        );
+        let loser = 1 - winners[0];
+        assert_eq!(
+            results[i as usize][loser], None,
+            "iter {i}: loser must be refused (None)"
+        );
+        assert_eq!(
+            map.get(&k),
+            Some(entry(0xB0 + winners[0] as u8)),
+            "iter {i}: final entry must remain the sole winner's MAC"
+        );
+        assert!(!map.peek_arp_reply_solicited(&k, t0 + 1));
+    }
+    for s in 0..NUM_SHARDS {
+        assert_eq!(
+            map.shard_mac_epoch(s) - epochs_before[s],
+            expected_bumps_per_shard[s],
+            "shard {s}: epoch must bump exactly once per key winner, never for refused losers"
+        );
+    }
+}
+
+/// #19230 HPC layout pin: gating XSK NDP-NA on firewall-side probe evidence
+/// reuses `arp_solicited_at` with zero extra fields on `ProbedNeighbor` or
+/// `NeighborRecord`.
+#[test]
+fn neighbor_record_and_probed_neighbor_size_invariants_19230() {
+    assert!(
+        std::mem::size_of::<ProbedNeighbor>() <= 16,
+        "ProbedNeighbor grew beyond 16 bytes: {}",
+        std::mem::size_of::<ProbedNeighbor>()
+    );
+    assert!(
+        std::mem::size_of::<NeighborRecord>() <= 32,
+        "NeighborRecord grew beyond 32 bytes: {}",
+        std::mem::size_of::<NeighborRecord>()
+    );
 }

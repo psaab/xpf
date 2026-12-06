@@ -4934,6 +4934,7 @@ mod neighbor_lease_promotion_15769_tests {
                 NeighborEntry { mac },
                 true,
                 false,
+                None,
                 100,
             ),
             Some(true)
@@ -4962,6 +4963,7 @@ mod neighbor_lease_promotion_15769_tests {
                 NeighborEntry { mac },
                 true,
                 false,
+                None,
                 100,
             ),
             Some(true)
@@ -6872,6 +6874,7 @@ mod held_mac_verification_19231_tests {
                 NeighborEntry { mac: GENUINE_MAC },
                 false,
                 false,
+                None,
                 t0 + 200,
             ),
             Some(false)

@@ -287,8 +287,7 @@ fn outline_arp_reply_learn_and_program(
 /// recycles: the NA frame still transits the firewall, so the caller
 /// always returns `StageOutcome::Continue(())`.
 ///
-/// Behavior is byte-for-byte identical to the pre-#6261 inline block —
-/// pure codegen/layout change:
+/// Current learning guards:
 ///
 /// - #2790: unicast-only gate for the NA target address — an NA
 ///   advertising an unspecified / loopback / multicast target IP is not
@@ -296,28 +295,25 @@ fn outline_arp_reply_learn_and_program(
 ///   the neighbor write is suppressed; the NA frame still transits.
 /// - #2851: same anti-poisoning own-IP gate as the ARP-reply handler —
 ///   an NA advertising one of the router's OWN configured IPv6 addresses
-///   must not be learned. Runs BEFORE `insert_if_changed` so a rejected
-///   learn neither inserts nor bumps `mac_change_epoch`.
+///   must not be learned. Runs BEFORE any map mutation or epoch bump.
+/// - #15247: on-link / link-local target gate and 60 s RX-style lease
+///   until kernel confirmation backs the entry.
 /// - #2370: learn under the LOGICAL (L3) ifindex (VLAN sub-interface).
-/// - #4475 (opus-172 H-2): honor the RFC 4861 §7.2.5 Override (O) flag.
-///   An NA with Override=0 MUST NOT overwrite a cached neighbor entry
-///   that maps to a DIFFERENT link-layer address — the unsolicited-NA
-///   next-hop hijack primitive. A legitimate host announcing a
-///   link-layer-address change sets Override=1 (§7.2.6), so an Override=0
-///   NA is only allowed to create a first-time entry or refresh the same
-///   LLA; a live differing LLA is left untouched (this handler returns
-///   without learning — the NA frame still transits). #9893: the check
-///   and the write share one shard lock inside
-///   `insert_ndp_na_if_override_allows` (atomic CAS), closing the
-///   pre-#9893 best-effort TOCTOU where a concurrent differing-MAC insert
-///   between the `get` and the `insert_if_changed` was overwritten.
+/// - #4475 / #9893 / #11069 / #19230: atomic Override + firewall-probe
+///   CAS in `insert_ndp_na_if_override_allows_at` covering BOTH
+///   `dynamic_neighbors` and the static snapshot `forwarding.neighbors`:
+///   an Override=0 NA is silently refused against any live differing LLA;
+///   an Override=1 NA requires BOTH wire `S=1` AND an unexpired,
+///   MAC-compatible firewall probe token (`arp_solicited_at`), checked
+///   and consumed atomically under `shards[idx] -> arp_solicited_at[idx]`.
+///   Refused Override=1 attempts increment `na_unsolicited_override_refusals`
+///   and emit a 60 s rate-limited warning without touching the map or
+///   kernel. Same-MAC refreshes on static-only rows return `Some(false)`
+///   so kernel `NUD_PERMANENT`/`NUD_REACHABLE` entries are never
+///   downgraded to `NUD_STALE`.
 /// - #3048 / #5288: same change-detecting learn and bounded kernel
 ///   program as the ARP handler — an NA flood for a non-owned unicast
 ///   target must not storm netlink on the worker.
-///
-/// The generation (`mac_change_epoch`) / limiter ordering is preserved
-/// exactly; the Override check now happens ATOMICALLY WITH the write inside
-/// the CAS (pre-#9893 it read before the write across two locks).
 #[cold]
 #[inline(never)]
 fn outline_ndp_na_learn_and_program(
@@ -349,33 +345,40 @@ fn outline_ndp_na_learn_and_program(
             meta.ingress_vlan_id,
         )
         .unwrap_or(meta.ingress_ifindex as i32);
-        // #9893: atomic Override=0 CAS — the differing-MAC check and the
-        // insert share one shard lock inside the map. `None` means the
-        // gate refused a live differing LLA (return without learning; the
-        // NA frame still transits): either Override=0 (#9893, silent) or an
-        // unsolicited Override=1 (#11069, counted + alarmed). `Some(changed)`
-        // feeds the #5288 limiter.
+        let key = (ifindex, na.target_ip);
+        let static_prior_mac = worker_ctx.forwarding.neighbors.get(&key).map(|e| e.mac);
+        // #9893/#11069/#19230: atomic NDP-NA CAS under one shard lock.
+        // Never trust the NA's own wire S flag alone: replacing a live
+        // differing LLA (in dynamic_neighbors OR static forwarding.neighbors)
+        // requires wire O=1, wire S=1, AND an atomic one-shot match against
+        // firewall-side probe evidence (`arp_solicited_at`), matching the XSK
+        // ARP arm and both kernel-monitor arms. `None` means the gate refused
+        // a live differing LLA (return without learning; the NA frame still
+        // transits): either Override=0 (#9893, silent) or Override=1 lacking
+        // wire S=1 (#11069) or a matching live firewall probe token (#19230,
+        // counted + alarmed). `Some(changed)` feeds the #5288 limiter.
         let Some(changed) = worker_ctx
             .dynamic_neighbors
             .insert_ndp_na_if_override_allows_at(
-                (ifindex, na.target_ip),
+                key,
                 NeighborEntry { mac },
                 na.override_flag,
                 na.solicited,
+                static_prior_mac,
                 now_ns,
             )
         else {
-            if na.override_flag && !na.solicited {
+            if na.override_flag {
                 super::neighbor::report_na_unsolicited_override_refusal(
                     worker_ctx.dynamic_neighbors,
-                    (ifindex, na.target_ip),
+                    key,
                     mac,
                     now_ns,
                 );
             }
             return;
         };
-        if neigh_limiter.should_program((ifindex, na.target_ip), mac, changed, now_ns) {
+        if neigh_limiter.should_program(key, mac, changed, now_ns) {
             add_kernel_neighbor(ifindex, na.target_ip, mac);
         }
     }

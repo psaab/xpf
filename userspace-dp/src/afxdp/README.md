@@ -354,16 +354,35 @@ sync.
         verification cycle below — just as STALE so the kernel
         confirms it. A kernel `NUD_PROBE` of a differing MAC alone
         no longer updates it (see the refused-probe contract below).
-      - **NDP NA honors the Override (O) flag** (`parser.rs`
-        `NdpNeighborAdvert::override_flag` → the `stage_link_layer_classify`
-        NA arm). An NA with Override=0 is NOT allowed to overwrite a cached
-        entry that maps to a DIFFERENT link-layer address; it may only
-        create a first-time entry or refresh the same LLA. A legitimate
-        link-layer-address-change announcement sets Override=1 (§7.2.6), so
-        this blocks the Override=0 hijack subclass while preserving legit
-        MAC-change propagation. The check and write share one shard lock in
-        `insert_ndp_na_if_override_allows` (#9893), closing the earlier
-        read-then-write TOCTOU; a refusal leaves the map and kernel untouched.
+      - **NDP NA honors the Override (O) flag AND requires firewall-side
+        solicitation evidence** (`parser.rs`
+        `NdpNeighborAdvert::{override_flag, solicited}` → the
+        `stage_link_layer_classify` NA arm →
+        `ShardedNeighborMap::insert_ndp_na_if_override_allows_at`). An NA
+        with Override=0 is NOT allowed to overwrite a cached entry that
+        maps to a DIFFERENT link-layer address (#4475); an unsolicited
+        Override=1 NA (wire S=0) is also refused and counted (#11069).
+        Post-#19230, the wire Solicited (S) flag alone is NEVER trusted as
+        proof that this firewall solicited the neighbor: replacing a live
+        differing LLA (whether held in `dynamic_neighbors` or only in the
+        static snapshot `forwarding.neighbors`) requires wire `O=1`, wire
+        `S=1`, AND an atomic one-shot match against an unexpired,
+        MAC-compatible firewall probe token in `arp_solicited_at` (checked
+        and consumed under `shards[idx] → arp_solicited_at[idx]`,
+        eliminating the peek/take TOCTOU and matching XSK ARP and both
+        kernel-monitor arms). Per-shard `shard_probe_counts` short-circuits
+        lock-free when no probes are active on that shard, and `now_ns == 0`
+        / `probed_at_ns == 0` fail closed without evicting live tokens.
+        Same-MAC refreshes advance `last_seen_ns` (and RX lease if leased)
+        without touching `arp_solicited_at` (#13661/#15769/#19231), and
+        same-MAC refreshes on static-only rows return `Some(false)` so
+        kernel `NUD_PERMANENT`/`NUD_REACHABLE` entries are never downgraded
+        to `NUD_STALE`. First-time learns (absent from both dynamic and
+        static tables) create the entry with an RX lease (#15247) and
+        consume any matching probe token so a follow-up spoofed `S=1|O=1`
+        NA cannot reuse the window. Refused `O=1` overwrites increment
+        `na_unsolicited_override_refusals` and emit a 60 s rate-limited
+        warning, leaving the map and kernel untouched.
     ARP replies have no wire Override bit; the shim intentionally sends them
     to the kernel, so the RTM_NEWNEIGH neighbor monitor is the production
     input to `dynamic_neighbors` (the XSK parser arm is guarded as well).

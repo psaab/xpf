@@ -303,6 +303,11 @@ pub(crate) struct ShardedNeighborMap {
     /// Entries are keyed/sharded exactly like `shards`; no allocation or
     /// extra work occurs for non-ARP packets.
     arp_solicited_at: ShardedMap<(i32, IpAddr), Mutex<FastMap<(i32, IpAddr), ProbedNeighbor>>, NUM_SHARDS>,
+    /// #19230: per-shard count of entries in `arp_solicited_at`, stored under
+    /// each `arp_solicited_at` shard lock (`Release`) and checked lock-free
+    /// (`Acquire`) so unsolicited NA/ARP floods and steady-state refreshes
+    /// take zero `arp_solicited_at` locks when the shard has no active probes.
+    shard_probe_counts: [AtomicU32; NUM_SHARDS],
     /// #10704: cumulative count of unsolicited ARP/neighbor updates refused
     /// because they tried to replace a live differing MAC.
     arp_overwrite_refusals: AtomicU64,
@@ -346,6 +351,7 @@ impl ShardedNeighborMap {
         Self {
             shards: ShardedMap::new(),
             arp_solicited_at: ShardedMap::new(),
+            shard_probe_counts: std::array::from_fn(|_| AtomicU32::new(0)),
             shard_mac_epochs: std::array::from_fn(|_| AtomicU32::new(0)),
             learn_cap_drops: AtomicU64::new(0),
             insert_generation: AtomicU64::new(0),
@@ -430,6 +436,7 @@ impl ShardedNeighborMap {
             shard.retain(|_, probed| {
                 now_ns.saturating_sub(probed.probed_at_ns) <= ARP_SOLICITED_WINDOW_NS
             });
+            self.shard_probe_counts[idx].store(shard.len() as u32, Ordering::Release);
             if shard.len() >= MAX_SOLICITED_KEYS_PER_SHARD {
                 return;
             }
@@ -441,6 +448,7 @@ impl ShardedNeighborMap {
                 probed_at_ns: now_ns,
             },
         );
+        self.shard_probe_counts[idx].store(shard.len() as u32, Ordering::Release);
     }
 
     /// #15097: drop any probe token for `key`. Used when a kernel
@@ -454,7 +462,9 @@ impl ShardedNeighborMap {
         let mut shard = self.arp_solicited_at.shard_at(idx).get()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        shard.remove(key);
+        if shard.remove(key).is_some() {
+            self.shard_probe_counts[idx].store(shard.len() as u32, Ordering::Release);
+        }
     }
     /// #16505: drop only a MAC-bound token for `key`, preserving a
     /// key-only (locally-issued) token. A refused kernel `NUD_PROBE`
@@ -468,9 +478,14 @@ impl ShardedNeighborMap {
             .unwrap_or_else(|e| e.into_inner());
         if shard.get(key).is_some_and(|probed| probed.mac.is_some()) {
             shard.remove(key);
+            self.shard_probe_counts[idx].store(shard.len() as u32, Ordering::Release);
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn shard_probe_count(&self, key: &(i32, IpAddr)) -> u32 {
+        self.shard_probe_counts[shard_idx(key)].load(Ordering::Acquire)
+    }
 
     /// #13661: peek at recent-probe evidence WITHOUT consuming it.
     /// Authorization is only needed for accepted updates (a first learn or a
@@ -498,12 +513,16 @@ impl ShardedNeighborMap {
         now_ns: u64,
     ) -> bool {
         let idx = shard_idx(key);
+        if now_ns == 0 || self.shard_probe_counts[idx].load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let shard = self.arp_solicited_at.shard_at(idx).get()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match shard.get(key) {
             Some(probed) => {
-                now_ns.saturating_sub(probed.probed_at_ns) <= ARP_SOLICITED_WINDOW_NS
+                probed.probed_at_ns != 0
+                    && now_ns.saturating_sub(probed.probed_at_ns) <= ARP_SOLICITED_WINDOW_NS
                     && match (probed.mac, candidate) {
                         (None, _) => true,
                         (Some(bound), Some(cand)) => bound == cand,
@@ -517,12 +536,18 @@ impl ShardedNeighborMap {
     /// #10704: consume the recent-probe evidence for one ARP reply.
     pub(crate) fn take_arp_reply_solicited(&self, key: &(i32, IpAddr), now_ns: u64) -> bool {
         let idx = shard_idx(key);
+        if self.shard_probe_counts[idx].load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let mut shard = self.arp_solicited_at.shard_at(idx).get()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match shard.remove(key) {
             Some(probed) => {
-                now_ns.saturating_sub(probed.probed_at_ns) <= ARP_SOLICITED_WINDOW_NS
+                self.shard_probe_counts[idx].store(shard.len() as u32, Ordering::Release);
+                now_ns != 0
+                    && probed.probed_at_ns != 0
+                    && now_ns.saturating_sub(probed.probed_at_ns) <= ARP_SOLICITED_WINDOW_NS
             }
             None => false,
         }
@@ -812,41 +837,160 @@ impl ShardedNeighborMap {
         self.insert_ndp_na_if_override_allows_inner(key, val, true, solicited, Some(now_ns))
     }
 
-    /// #15247 (A66-03): XSK NDP-NA learn with an RX-style lease.
+    /// #19230: atomically check and consume a matching unexpired probe token
+    /// for `(key, candidate)` inside `arp_solicited_at[idx]`.
+    ///
+    /// Caller MUST already hold `shards[idx]` (preserving the strict
+    /// `shards[idx] -> arp_solicited_at[idx]` lock order shared with
+    /// `insert_confirmed_if_unchanged`).
+    ///
+    /// Short-circuits lock-free when `now_ns == 0` (fail-closed on clock
+    /// failure without evicting any live token) or when `shard_probe_counts[idx]`
+    /// is 0 (zero nested mutex locks in the empty steady state).
+    ///
+    /// Returns `true` iff an unexpired token with `probed_at_ns != 0` existed
+    /// and was either key-only (`mac == None`) or MAC-bound to `candidate`
+    /// (`mac == Some(candidate)`), removing it atomically so a single probe
+    /// cannot authorize two concurrent updates. Expired tokens are cleaned up
+    /// in place; live tokens bound to a different MAC are left untouched
+    /// (#15097/#19231).
+    fn take_matching_neighbor_probe_at_idx(
+        &self,
+        idx: usize,
+        key: &(i32, IpAddr),
+        candidate: [u8; 6],
+        now_ns: u64,
+    ) -> bool {
+        if now_ns == 0 || self.shard_probe_counts[idx].load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let mut shard = self
+            .arp_solicited_at
+            .shard_at(idx)
+            .get()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match shard.get(key).copied() {
+            Some(probed) => {
+                if probed.probed_at_ns == 0 {
+                    return false;
+                }
+                if now_ns.saturating_sub(probed.probed_at_ns) > ARP_SOLICITED_WINDOW_NS {
+                    shard.remove(key);
+                    self.shard_probe_counts[idx].store(shard.len() as u32, Ordering::Release);
+                    return false;
+                }
+                let matches_mac = match probed.mac {
+                    None => true,
+                    Some(bound) => bound == candidate,
+                };
+                if matches_mac {
+                    shard.remove(key);
+                    self.shard_probe_counts[idx].store(shard.len() as u32, Ordering::Release);
+                }
+                matches_mac
+            }
+            None => false,
+        }
+    }
+
+    /// #15247 (A66-03) / #19230: atomic XSK NDP-NA learn with an RX-style
+    /// lease, static-table prior awareness, and firewall-side probe-token
+    /// gating.
+    ///
+    /// Never trusts the NA's wire Solicited (`S`) flag alone as proof that
+    /// this firewall solicited the neighbor: replacing a live differing LLA
+    /// (whether currently held in `dynamic_neighbors` or only in the static
+    /// snapshot `forwarding.neighbors` passed as `static_prior_mac`) requires
+    /// BOTH `override_flag && wire_solicited` AND an unexpired MAC-compatible
+    /// firewall probe token (`record_neighbor_probe` /
+    /// `record_neighbor_probe_for_mac`), checked and consumed atomically
+    /// under `shards[idx] -> arp_solicited_at[idx]`.
+    ///
+    /// - Same-MAC refresh on a dynamic record: single `get_mut` probe, advances
+    ///   `last_seen_ns` (and RX lease if already leased) without locking or
+    ///   consuming any probe token (#13661/#15769/#19231), returns `Some(false)`.
+    /// - Same-MAC refresh on a static-only record (`prior == None`,
+    ///   `static_prior_mac == Some(val.mac)`): returns `Some(false)` without
+    ///   inserting a leased dynamic shadow or programming `NUD_STALE` (preserving
+    ///   kernel `NUD_PERMANENT`/`NUD_REACHABLE`).
+    /// - Differing MAC (dynamic or static-only) without `override_flag &&
+    ///   wire_solicited` or without a matching unexpired probe token: returns
+    ///   `None` with zero side effects (no map mutation, no shard-epoch bump,
+    ///   no `insert_generation` bump).
+    /// - First learn (`prior == None` and `static_prior_mac == None`): enforces
+    ///   `MAX_DYNAMIC_NEIGHBORS_PER_SHARD` (#5673), inserts with an RX lease
+    ///   (#15247), and consumes any matching probe token so a subsequent
+    ///   spoofed `S=1|O=1` NA cannot ride the leftover token.
     pub(crate) fn insert_ndp_na_if_override_allows_at(
         &self,
         key: (i32, IpAddr),
         val: NeighborEntry,
         override_flag: bool,
-        solicited: bool,
+        wire_solicited: bool,
+        static_prior_mac: Option<[u8; 6]>,
         now_ns: u64,
     ) -> Option<bool> {
-        self.insert_ndp_na_if_override_allows_inner(
-            key,
-            val,
-            override_flag,
-            solicited,
-            Some(now_ns),
-        )
+        let idx = shard_idx(&key);
+        let mut shard = self.lock_shard(idx);
+        if let Some(record) = shard.get_mut(&key) {
+            if record.entry.mac == val.mac {
+                record.last_seen_ns = record.last_seen_ns.max(now_ns);
+                if record.last_rx_learned_ns.is_some() {
+                    record.last_rx_learned_ns =
+                        record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
+                }
+                return Some(false);
+            }
+            // #9893/#11069/#19230: replacing a live differing LLA requires
+            // wire O=1, wire S=1, AND an atomic one-shot match against
+            // firewall-side probe evidence (`arp_solicited_at`).
+            if !(override_flag && wire_solicited)
+                || !self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns)
+            {
+                return None;
+            }
+            self.bump_shard_epoch(idx);
+        } else if let Some(static_mac) = static_prior_mac {
+            if static_mac == val.mac {
+                // Static-only live binding already matches this NA: do not
+                // downgrade kernel NUD_PERMANENT/NUD_REACHABLE to NUD_STALE
+                // and do not consume any active probe token.
+                return Some(false);
+            }
+            if !(override_flag && wire_solicited)
+                || !self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns)
+            {
+                return None;
+            }
+            self.bump_shard_epoch(idx);
+        } else {
+            if shard.len() >= MAX_DYNAMIC_NEIGHBORS_PER_SHARD {
+                self.learn_cap_drops.fetch_add(1, Ordering::Relaxed);
+                return Some(false);
+            }
+            // First learn: consume any matching one-shot probe token so a
+            // follow-up spoofed S=1|O=1 NA cannot immediately hijack the
+            // newly-created binding using the same probe window.
+            let _ = self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns);
+        }
+        shard.insert(key, NeighborRecord::xsk_learned(val, now_ns));
+        // #7156: AFTER the map write, Release-ordered — a worker that observes
+        // this generation is guaranteed to see the entry it announces.
+        self.insert_generation.fetch_add(1, Ordering::Release);
+        Some(true)
     }
 
-    /// #9893: atomic NDP Neighbor-Advertisement learn honoring RFC 4861 §7.2.5
-    /// Override under the key's shard lock.
-    /// Returns `None` when an Override=0 NA meets a live entry with a
-    /// DIFFERENT MAC — the unsolicited-NA next-hop hijack primitive (#4475).
-    /// The refusal makes no change: no insert, no `mac_change_epoch` bump,
-    /// no `learn_cap_drops` bump, no `insert_generation` bump. Otherwise
-    /// inserts exactly as `insert_if_changed` (same-MAC refresh → `Some(false)`,
-    /// cap refusal → `Some(false)`, first insert / MAC change → `Some(true)`
-    /// with the #3048/#5147/#5673/#7156 side effects) and returns `Some(changed)`.
-    ///
-    /// This closes the #4475 best-effort TOCTOU: the pre-#9893 call site did
-    /// `get` (lock #1) then `insert_if_changed` (lock #2), so a concurrent
-    /// insert of a differing MAC between the two locks was overwritten by
-    /// the Override=0 NA. The check and the write now share one shard lock,
-    /// so no interleave can slip between them. Costs nothing on the normal
-    /// path — one lock either way, one extra MAC compare on the NDP arm.
-    pub(crate) fn insert_ndp_na_if_override_allows(
+    /// #9893: internal low-level Override/solicited CAS under the key's shard
+    /// lock. Callers (`insert_if_changed`, `insert_arp_reply_if_solicited_allows`)
+    /// MUST have already verified firewall-side solicitation before passing
+    /// `solicited = true`; production XSK NDP-NA paths MUST call
+    /// `insert_ndp_na_if_override_allows_at` instead (#19230).
+    /// Returns `None` when `!effective_override` meets a live differing MAC.
+    /// Otherwise inserts (same-MAC refresh → `Some(false)`, cap refusal →
+    /// `Some(false)`, first insert / MAC change → `Some(true)` with the
+    /// #3048/#5147/#5673/#7156 side effects) and returns `Some(changed)`.
+    fn insert_ndp_na_if_override_allows(
         &self,
         key: (i32, IpAddr),
         val: NeighborEntry,

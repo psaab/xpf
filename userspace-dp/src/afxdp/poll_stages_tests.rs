@@ -2147,29 +2147,28 @@ fn ndp_na_override0_does_not_overwrite_live_differing_lla_4475() {
     );
 
     // 2) SOLICITED Override=1 NA (legitimate §7.2.6 LLA-change
-    //    announcement) — must update the binding. (#11069: an
-    //    UNSOLICITED Override=1 takes the Override=0 path and is refused
-    //    below; only solicited failover converges.)
+    //    announcement) — must update the binding ONLY after a firewall
+    //    probe is recorded (#11069/#19230: wire S=1|O=1 alone without a
+    //    local probe token is refused).
     let mut frame_ov1 = frame_ov0.clone();
     set_na_override_solicited(&mut frame_ov1);
-    assert!(
-        parser::parse_ndp_neighbor_advert(&frame_ov1)
-            .expect("override NA parses")
-            .override_flag,
-        "test frame must carry Override=1"
-    );
+    let parsed_ov1 = parser::parse_ndp_neighbor_advert(&frame_ov1).expect("override NA parses");
+    assert!(parsed_ov1.override_flag, "test frame must carry Override=1");
+    assert!(parsed_ov1.solicited, "test frame must carry Solicited=1");
+    neighbors.record_neighbor_probe((24, target), TEST_NOW_NS);
     let outcome = classify(&frame_ov1, meta, ctx);
     assert!(matches!(outcome, StageOutcome::Continue(())));
     assert_eq!(
         neighbors.get(&(24, target)).map(|e| e.mac),
         Some(na_mac),
-        "an Override=1 NA must update the binding (legit LLA change)"
+        "a firewall-solicited Override=1 NA must update the binding (legit LLA change)"
     );
 }
 
-/// #11069 stage proof: an UNSOLICITED Override=1 NA against a live
+/// #11069/#19230 stage proof: an UNSOLICITED Override=1 NA against a live
 /// differing LLA is refused AND counted exactly once through the production
-/// wiring (map gate + caller report); a SOLICITED Override=1 converges.
+/// wiring (map gate + caller report); a firewall-solicited Override=1 NA
+/// converges.
 #[test]
 fn ndp_na_unsolicited_override1_refused_and_counted_once_11069() {
     let forwarding: &'static ForwardingState = Box::leak(Box::new(build_forwarding_state(
@@ -2198,7 +2197,9 @@ fn ndp_na_unsolicited_override1_refused_and_counted_once_11069() {
         "exactly one count per refused packet (map + report must not double-count)"
     );
 
-    // Solicited Override=1: converges, no further count.
+    // Firewall-solicited Override=1 (wire S=1|O=1 + local probe): converges,
+    // no further count.
+    neighbors.record_neighbor_probe((24, target), TEST_NOW_NS);
     let mut frame_sol = frame_base.clone();
     set_na_override_solicited(&mut frame_sol);
     let outcome = classify(&frame_sol, meta, ctx);
@@ -2206,9 +2207,302 @@ fn ndp_na_unsolicited_override1_refused_and_counted_once_11069() {
     assert_eq!(
         neighbors.get(&(24, target)).map(|e| e.mac),
         Some(na_mac),
-        "solicited Override=1 must converge legitimate failover"
+        "firewall-solicited Override=1 must converge legitimate failover"
     );
     assert_eq!(neighbors.na_unsolicited_override_refusals(), 1);
+}
+
+/// #19230 fail-on-revert: XSK NDP NA learn MUST NOT trust the wire S flag
+/// alone as proof of solicitation. A spoofed wire S=1|O=1 (flags 0x60) NA
+/// with no recorded probe against a live differing MAC must be refused and
+/// counted (`na_unsolicited_override_refusals`), a MAC-bound probe for the
+/// held MAC must still refuse the attacker MAC without losing the held-MAC
+/// token, wire S=0|O=1 must be refused even with a key-only probe without
+/// burning it, and legitimate failover converges only after
+/// `record_neighbor_probe` (consuming the one-shot token so a follow-up
+/// spoof is refused).
+#[test]
+fn ndp_na_wire_solicited_override_without_probe_refused_19230() {
+    let forwarding = build_forwarding_state(&super::super::test_fixtures::nat_snapshot());
+    with_neighbor_learn_ctx(&forwarding, |ctx, neighbors| {
+        let meta = link_layer_meta(24, 0);
+        let (frame_base, target, attacker_mac) = ndp_na_frame();
+        let key = (24, target);
+        let live_mac = [0x02, 0x00, 0x00, 0x00, 0x0a, 0x0a];
+        let attacker2_mac = [0x02, 0x00, 0x00, 0x00, 0xde, 0xad];
+        assert_ne!(live_mac, attacker_mac);
+        assert_ne!(attacker_mac, attacker2_mac);
+
+        neighbors.insert(key, NeighborEntry { mac: live_mac });
+        let epoch_before = neighbors.mac_change_epoch_for(&key);
+        let gen_before = neighbors.insert_generation();
+
+        // Build wire S=1|O=1 (0x60) NA with attacker TLLA and verify parser flags.
+        let mut frame_s1_o1 = frame_base.clone();
+        set_na_override_solicited(&mut frame_s1_o1);
+        let parsed = parser::parse_ndp_neighbor_advert(&frame_s1_o1).expect("S=1|O=1 NA parses");
+        assert!(parsed.override_flag && parsed.solicited);
+        assert_eq!(parsed.target_mac, Some(attacker_mac));
+
+        // 1) No probe recorded: wire S=1|O=1 MUST be refused, counted once,
+        //    with zero epoch/generation bump.
+        assert!(matches!(
+            classify(&frame_s1_o1, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(
+            neighbors.get(&key).map(|e| e.mac),
+            Some(live_mac),
+            "wire S=1|O=1 NA with no recorded probe must NOT overwrite live binding (#19230)"
+        );
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 1);
+        assert_eq!(neighbors.mac_change_epoch_for(&key), epoch_before);
+        assert_eq!(neighbors.insert_generation(), gen_before);
+
+        // 2) MAC-bound probe for held MAC (`live_mac`, #15097/#19231):
+        //    attacker S=1|O=1 MUST still be refused, counted, and must NOT
+        //    clobber the held-MAC token.
+        neighbors.record_neighbor_probe_for_mac(key, Some(live_mac), TEST_NOW_NS);
+        assert!(matches!(
+            classify(&frame_s1_o1, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(live_mac));
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 2);
+        assert!(
+            neighbors.peek_arp_reply_solicited_for_mac(&key, Some(live_mac), TEST_NOW_NS),
+            "refused differing-MAC NA must leave held-MAC probe token intact"
+        );
+
+        // 3) Key-only probe recorded, but wire S=0|O=1 (unsolicited on wire):
+        //    still refused, counted, and must NOT burn the key-only probe token.
+        neighbors.record_neighbor_probe(key, TEST_NOW_NS);
+        let mut frame_s0_o1 = frame_base.clone();
+        set_na_override(&mut frame_s0_o1);
+        assert!(matches!(
+            classify(&frame_s0_o1, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(live_mac));
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 3);
+        assert!(
+            neighbors.peek_arp_reply_solicited_for_mac(&key, Some(attacker_mac), TEST_NOW_NS),
+            "refused wire S=0|O=1 NA must not consume the live key-only probe token"
+        );
+
+        // 4) Wire S=1|O=1 WITH the recorded key-only probe: converges, bumps
+        //    shard epoch, and does not increment refusal counter.
+        assert!(matches!(
+            classify(&frame_s1_o1, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(
+            neighbors.get(&key).map(|e| e.mac),
+            Some(attacker_mac),
+            "firewall-solicited S=1|O=1 NA must converge after record_neighbor_probe"
+        );
+        assert_eq!(neighbors.mac_change_epoch_for(&key), epoch_before + 1);
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 3);
+
+        // 5) One-shot token consumption: an immediate follow-up wire S=1|O=1
+        //    NA with a third MAC MUST be refused within the same 5s window.
+        let target_bytes = match target {
+            IpAddr::V6(v6) => v6.octets(),
+            IpAddr::V4(_) => unreachable!(),
+        };
+        let (mut frame_followup, _, _) =
+            ndp_na_frame_with_target_and_mac(target_bytes, attacker2_mac);
+        set_na_override_solicited(&mut frame_followup);
+        assert!(matches!(
+            classify(&frame_followup, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(
+            neighbors.get(&key).map(|e| e.mac),
+            Some(attacker_mac),
+            "one-shot probe token must be consumed on convergence"
+        );
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 4);
+    });
+}
+
+/// #19230 companion: first learn after `record_neighbor_probe` consumes the
+/// one-shot probe token so an immediate follow-up spoofed `S=1|O=1` NA
+/// cannot hijack the freshly-learned IPv6 neighbor.
+#[test]
+fn ndp_na_first_learn_consumes_probe_and_blocks_followup_spoof_19230() {
+    let forwarding = build_forwarding_state(&super::super::test_fixtures::nat_snapshot());
+    with_neighbor_learn_ctx(&forwarding, |ctx, neighbors| {
+        let meta = link_layer_meta(24, 0);
+        let target_bytes = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xab, 0xcd, 0xef, 0x01, 0x00, 0x00, 0x00, 0x92,
+        ];
+        let legit_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let spoof_mac = [0x02, 0x66, 0x77, 0x88, 0x99, 0xaa];
+        let (mut legit_frame, target, _) =
+            ndp_na_frame_with_target_and_mac(target_bytes, legit_mac);
+        let (mut spoof_frame, _, _) = ndp_na_frame_with_target_and_mac(target_bytes, spoof_mac);
+        set_na_override_solicited(&mut legit_frame);
+        set_na_override_solicited(&mut spoof_frame);
+        let key = (24, target);
+
+        neighbors.record_neighbor_probe(key, TEST_NOW_NS);
+        assert!(matches!(
+            classify(&legit_frame, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(legit_mac));
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 0);
+
+        // Follow-up spoof inside the same 5s window must be refused.
+        assert!(matches!(
+            classify(&spoof_frame, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(
+            neighbors.get(&key).map(|e| e.mac),
+            Some(legit_mac),
+            "first learn must consume the probe token so follow-up S=1|O=1 spoof fails"
+        );
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 1);
+    });
+}
+
+/// #19230/#13661 companion: a same-MAC NDP NA refresh MUST NOT consume an
+/// active probe token, so a subsequent solicited failover NA still converges.
+#[test]
+fn ndp_na_same_mac_refresh_preserves_probe_token_19230() {
+    let forwarding = build_forwarding_state(&super::super::test_fixtures::nat_snapshot());
+    with_neighbor_learn_ctx(&forwarding, |ctx, neighbors| {
+        let meta = link_layer_meta(24, 0);
+        let target_bytes = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xab, 0xcd, 0xef, 0x01, 0x00, 0x00, 0x00, 0x93,
+        ];
+        let live_mac = [0x02, 0x10, 0x20, 0x30, 0x40, 0x50];
+        let failover_mac = [0x02, 0x10, 0x20, 0x30, 0x40, 0x51];
+        let (mut same_frame, target, _) = ndp_na_frame_with_target_and_mac(target_bytes, live_mac);
+        let (mut failover_frame, _, _) =
+            ndp_na_frame_with_target_and_mac(target_bytes, failover_mac);
+        set_na_override_solicited(&mut same_frame);
+        set_na_override_solicited(&mut failover_frame);
+        let key = (24, target);
+
+        neighbors.insert(key, NeighborEntry { mac: live_mac });
+        neighbors.record_neighbor_probe(key, TEST_NOW_NS);
+
+        // Same-MAC refresh must not consume the token.
+        assert!(matches!(
+            classify(&same_frame, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(live_mac));
+        assert!(neighbors.peek_arp_reply_solicited(&key, TEST_NOW_NS));
+
+        // Failover NA consumes the preserved token and converges.
+        assert!(matches!(
+            classify(&failover_frame, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(failover_mac));
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 0);
+    });
+}
+
+/// #19230 static-table parity: a live IPv6 neighbor present ONLY in
+/// `forwarding.neighbors` (absent from `dynamic_neighbors`, e.g. static
+/// snapshot or post-`bulk_remove_manager_keys`) MUST NOT be hijacked by an
+/// unsolicited `S=1|O=1` or `S=0|O=0` NA, a same-MAC NA MUST NOT program
+/// `NUD_STALE` into the kernel (preserving `NUD_PERMANENT`/`NUD_REACHABLE`),
+/// and a firewall-solicited `S=1|O=1` NA after `record_neighbor_probe`
+/// converges cleanly.
+#[test]
+fn ndp_na_static_only_neighbor_protected_and_no_stale_downgrade_19230() {
+    let mut forwarding = build_forwarding_state(&super::super::test_fixtures::nat_snapshot());
+    let target_bytes = [
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xab, 0xcd, 0xef, 0x01, 0x00, 0x00, 0x00, 0x94,
+    ];
+    let live_mac = [0x02, 0x20, 0x30, 0x40, 0x50, 0x60];
+    let attacker_mac = [0x02, 0xde, 0xad, 0xbe, 0xef, 0x01];
+    let failover_mac = [0x02, 0x20, 0x30, 0x40, 0x50, 0x61];
+    let (same_base, target, _) = ndp_na_frame_with_target_and_mac(target_bytes, live_mac);
+    let (atk_base, _, _) = ndp_na_frame_with_target_and_mac(target_bytes, attacker_mac);
+    let (mut failover_frame, _, _) = ndp_na_frame_with_target_and_mac(target_bytes, failover_mac);
+    set_na_override_solicited(&mut failover_frame);
+
+    let key = (24, target);
+    forwarding
+        .neighbors
+        .insert(key, NeighborEntry { mac: live_mac });
+
+    with_neighbor_learn_ctx(&forwarding, |ctx, neighbors| {
+        let meta = link_layer_meta(24, 0);
+        assert!(
+            neighbors.get(&key).is_none(),
+            "precondition: neighbor exists ONLY in static forwarding.neighbors"
+        );
+        let epoch_before = neighbors.mac_change_epoch_for(&key);
+
+        // 1) Unsolicited S=1|O=1 with attacker MAC and no probe: refused and
+        //    counted once, dynamic_neighbors remains empty, no epoch bump.
+        let mut atk_s1_o1 = atk_base.clone();
+        set_na_override_solicited(&mut atk_s1_o1);
+        assert!(matches!(
+            classify(&atk_s1_o1, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert!(
+            neighbors.get(&key).is_none(),
+            "unsolicited S=1|O=1 NA must not hijack a static-only neighbor (#19230)"
+        );
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 1);
+        assert_eq!(neighbors.mac_change_epoch_for(&key), epoch_before);
+
+        // 2) Unsolicited S=0|O=0 with attacker MAC and no probe: silently
+        //    refused (no extra counter bump), dynamic_neighbors remains empty.
+        assert!(matches!(
+            classify(&atk_base, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert!(
+            neighbors.get(&key).is_none(),
+            "S=0|O=0 NA must not hijack a static-only neighbor (#19230)"
+        );
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 1);
+        assert_eq!(neighbors.mac_change_epoch_for(&key), epoch_before);
+
+        // 3) Same-MAC NA on static-only neighbor: no-op (no dynamic shadow,
+        //    no kernel NUD_STALE program through neigh_limiter).
+        let mut same_s1_o1 = same_base.clone();
+        set_na_override_solicited(&mut same_s1_o1);
+        let mut neigh_limiter = KernelNeighborProgramLimiter::new();
+        assert!(matches!(
+            stage_link_layer_classify(&same_s1_o1, meta, TEST_NOW_NS, &mut neigh_limiter, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert!(neighbors.get(&key).is_none());
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 1);
+        assert_eq!(neighbors.mac_change_epoch_for(&key), epoch_before);
+        // If stage_link_layer_classify had programmed `(key, live_mac)`,
+        // `should_program(key, live_mac, true, TEST_NOW_NS)` would return
+        // `false` (owning way already holds `live_mac`). Returning `true`
+        // proves no NUD_STALE kernel program was triggered.
+        assert!(
+            neigh_limiter.should_program(key, live_mac, true, TEST_NOW_NS),
+            "same-MAC NA on a static-only neighbor must not program NUD_STALE"
+        );
+
+        // 4) Firewall-solicited S=1|O=1 after record_neighbor_probe: converges
+        //    into dynamic_neighbors, bumps shard epoch, and consumes the token.
+        neighbors.record_neighbor_probe(key, TEST_NOW_NS);
+        assert!(matches!(
+            classify(&failover_frame, meta, ctx),
+            StageOutcome::Continue(())
+        ));
+        assert_eq!(neighbors.get(&key).map(|e| e.mac), Some(failover_mac));
+        assert_eq!(neighbors.mac_change_epoch_for(&key), epoch_before + 1);
+        assert_eq!(neighbors.na_unsolicited_override_refusals(), 1);
+        assert!(!neighbors.peek_arp_reply_solicited(&key, TEST_NOW_NS));
+    });
 }
 
 /// #15247 (A66-03) FAIL-ON-REVERT: off-link ARP senders / NA targets are
