@@ -121,6 +121,7 @@ scripts/image/xpf-grow-root
 scripts/image/xpf-uefi-slots
 scripts/image/xpf-kernel-promote
 scripts/image/incus-agent-setup
+scripts/image/grub.d/09_xpf
 scripts/image/test-grow-root.sh
 scripts/dist/selftest.sh
 scripts/dist/install.sh

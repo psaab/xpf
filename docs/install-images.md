@@ -822,13 +822,17 @@ regression. It covers:
 
 - shell parse-check (`sh`/`bash -n`) + `shellcheck` over the image/dist
   shell scripts (`xpf-day0-config`, `xpf-grow-root`, `xpf-uefi-slots`,
-  `xpf-kernel-promote`, `selftest.sh`, …). That list is a HAND enumeration,
-  so `scripts/test_selftest_lint_coverage_6499.py` guards it both ways:
-  every shipped `scripts/image/xpf-*` shell script must be listed (a
-  shipped production script with no parse check at all — #6499), and
-  every listed path must still exist (`run-selftests.sh:103` skips a
-  missing path silently, so a rename deletes a lint leg without a word
-  in the output);
+  `xpf-kernel-promote`, `incus-agent-setup`, `grub.d/09_xpf`,
+  `selftest.sh`, …). Those lists are HAND enumerations (`SH_SCRIPTS` in
+  `scripts/run-selftests.sh` and `SHELLCHECK_FILES` in
+  `scripts/ci_tooling_check.sh`), so
+  `scripts/test_selftest_lint_coverage_6499.py` guards both lists both
+  ways: every shell script recursively under `scripts/image/` (including
+  subdirectories such as `grub.d/*` and non-`xpf-` scripts — `#6499`,
+  `#19541`) must be listed in both lists, and every listed path must
+  still exist (`run-selftests.sh` skips a missing path silently with
+  `[ -f "$s" ] || continue`, so a rename would otherwise delete a lint
+  leg without a word in the output);
 - `scripts/image/test-grow-root.sh` — grow-root device resolution + stamp
   discipline (#1925);
 - `scripts/image/test_uefi_slots_6499.py` — the **boot-firmware**

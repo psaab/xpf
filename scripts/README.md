@@ -63,8 +63,9 @@ their respective split commits via `git show`, not the live working tree).
 ## The aggregate: `run-selftests.sh`
 
 `make selftest` runs, in order: §1 shell-syntax lint over a hand list
-(`SH_SCRIPTS` — guarded against drift by
-`test_selftest_lint_coverage_6499.py`), §2 optional shellcheck, §3 Python
+(`SH_SCRIPTS` — guarded alongside `ci_tooling_check.sh`'s
+`SHELLCHECK_FILES` against drift across all recursive `scripts/image/`
+shell scripts by `test_selftest_lint_coverage_6499.py`), §2 optional shellcheck, §3 Python
 unittests (globs `scripts/image/test_*.py`, `scripts/dist/test_*.py`,
 `scripts/deploy/test_*.py`, `scripts/test_*.py`, `scripts/*_test.py`),
 §3b `test/incus` Python via `unittest discover`, §4 shell self-tests
