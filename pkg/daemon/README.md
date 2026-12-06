@@ -4934,14 +4934,15 @@ never lock an operator out of a remote box it manages.
   `pkg/dataplane/userspace/filters.go` `NextTerm` field carries ONLY the
   authored wire bit; it MUST NOT override a real action. Fall-through is
   ONLY the authored `then next term`: it emits no TERMINATING verdict (its
-  honored `then log`/`then count` modifiers ride a NON-TERMINATING rule, so
-  the per-term log/count fires while later terms run; with no honored
-  modifier it emits nothing). A modifier-only term (empty action, NO
-  authored bit) is the opposite: Junos nonterminating actions carry an
-  implicit accept, so it TERMINATES as `accept` with its honored modifiers
-  riding the verdict, shadowing later discard/reject terms exactly as
-  userspace does (`then count bgp;` ahead of a final discard accepts
-  tcp/179). A `routing-instance` (PBR) term is explicitly NOT a
+  honored `then log`/`then count` modifiers emit NON-TERMINATING rule(s) — a
+  rate-limited log rule ahead of an optional counter rule (#19482) — so the
+  per-term log/count fires while later terms run; with no honored modifier it
+  emits nothing). A modifier-only term (empty action, NO authored bit) is the
+  opposite: Junos nonterminating actions carry an implicit accept, so it
+  TERMINATES as `accept` (with its counter riding the verdict and any `then
+  log`/`then syslog` emitted as a preceding rate-limited non-terminating rule,
+  #19482), shadowing later discard/reject terms exactly as userspace does
+  (`then count bgp;` ahead of a final discard accepts tcp/179). A `routing-instance` (PBR) term is explicitly NOT a
   fall-through: userspace sets `continue_term=false` when
   `routing_instance` is non-empty and the evaluator TERMINATES the matched
   term, returning its action — the empty-action placeholder `Accept` — so
@@ -4992,19 +4993,28 @@ never lock an operator out of a remote box it manages.
   `TestNftRuleFromTermUnknownActionFailsClosed` (known accept/discard still map
   correctly; unknown actions render `drop`).
 
-  **Non-terminating `then` modifier policy (#3445):** the kernel lo0 chain is
+  **Non-terminating `then` modifier policy (#3445, #19482):** the kernel lo0 chain is
   the PRIMARY enforcement for host-bound traffic, so a term's non-terminating
   `then` modifiers must not silently diverge from userspace. The policy is
   explicit per modifier — implement what nft can honor on a `hook input` chain,
   and WARN at commit for what it cannot, never silently drop:
   - **honored in nft:** `then log` / `then syslog` (both compile to `term.Log`)
-    → an nft `log prefix "xpf-lo0 <term>: "` statement (to journald), and
-    `then count <name>` → a NAMED nft counter (`counter name "<n>"`, the object
-    declared once in the table body by `buildLo0FilterPayload`; `nftables.
-    Lo0CounterName` sanitizes + prefixes the Junos name to a bare-safe `xpflo0_*`
-    identifier). nft executes a rule's statements left-to-right and the verdict
-    terminates, so these prepend the verdict; on a fall-through term they form a
-    NON-TERMINATING rule on their own (see the disposition bullet above).
+    → a dedicated NON-TERMINATING rate-limited nft rule
+    `<matches> limit rate 10/second burst 20 packets log prefix "xpf-lo0 <term>: "`
+    (to journald) emitted strictly AHEAD of the term's unconditional
+    counter/verdict rule(s) (#19482), and `then count <name>` → a NAMED nft
+    counter (`counter name "<n>"`, the object declared once in the table body by
+    `buildLo0FilterPayload`; `nftables.Lo0CounterName` sanitizes + prefixes the
+    Junos name to a bare-safe `xpflo0_*` identifier). Splitting `limit + log`
+    into its own non-terminating rule is load-bearing: Linux `nft_log` invokes
+    `printk` synchronously in `NET_RX` softirq without `net_ratelimit()`, so
+    rate-limiting bounds softirq/kmsg/journald load under remote floods, while
+    keeping `limit` off the counter/verdict rule prevents a failing `limit`
+    from short-circuiting the rule and skipping counters or verdicts (fail-open).
+    On a `reject` term, ONE shared rate-limited log rule precedes both reject
+    legs so mixed TCP+UDP floods share one per-term log budget. On an authored
+    `then next term`, `log` and `count` each emit non-terminating rule(s) with
+    no verdict.
   - **warned, not mirrored:** `then policer` (a Junos bandwidth+burst token
     bucket with a configurable then-action — nft `limit` cannot reproduce the
     rate mapping or the loss-priority action), `then dscp` (traffic-class
@@ -5031,9 +5041,10 @@ never lock an operator out of a remote box it manages.
     ICMP vs ICMPv6 from the packet, so the same pair is correct in both rendering
     passes). The pre-fix bare `reject` sent ICMP port-unreachable for ALL
     protocols (including TCP) — a different wire response than userspace.
-  Because a term can now lower to zero, one, or two rules, the lo0 table uses the
-  atomic `add table; delete table; table { ... }` idiom (shared with the
-  host-inbound table) instead of the prior `flush table`: `flush` does not delete
+  Because a term can now lower to zero to three rules (e.g., a logged `reject`
+  emits one rate-limited log rule plus two reject legs, #19482), the lo0 table
+  uses the atomic `add table; delete table; table { ... }` idiom (shared with
+  the host-inbound table) instead of the prior `flush table`: `flush` does not delete
   named counter objects, so redeclaring a `then count` counter on the next commit
   would collide ("File exists"). A consequence is the lo0 counters reset to zero
   on every rebuild — nothing scrapes them, so there is no metric impact. Pinned by

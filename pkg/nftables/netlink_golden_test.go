@@ -167,6 +167,16 @@ func TestGoldenExprEncoding(t *testing.T) {
 			},
 			want: "r00: log(key=4,prefix=\"xpf-lo0 t1: \") objref(type=1,name=\"xpflo0_c\") verdict(0)\n",
 		},
+		{
+			// nft: limit rate 10/second burst 20 packets log prefix "xpf-lo0 t1: "
+			// (#19482: non-terminating rate-limited lo0 log rule; LimitTypePkts=0,
+			// LimitTimeSecond=1, Over=false).
+			name: "limit_rate_log_prefix",
+			build: func(p *nlPlan) {
+				p.rule().limitRatePktsPerSec(10, 20).logPrefix("xpf-lo0 t1: ").emit()
+			},
+			want: "r00: limit(type=0,rate=10,unit=1,burst=20,over=false) log(key=4,prefix=\"xpf-lo0 t1: \")\n",
+		},
 	}
 
 	for _, tc := range cases {

@@ -48,7 +48,9 @@ package daemon
 //      even without a netns.
 
 import (
+	"errors"
 	"github.com/psaab/xpf/internal/testguard"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -56,12 +58,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	gnft "github.com/google/nftables"
 	"github.com/google/nftables/expr"
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	xnft "github.com/psaab/xpf/pkg/nftables"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -541,6 +545,300 @@ func runNftNetlinkParityInner(t *testing.T) {
 		oracleV4Only := buildLo0FilterPayload(cfg, "v4", "")
 		specV4Only := toNftLo0Spec(cfg, "v4", "")
 		parityCheck(t, xnft.Lo0TableName, oracleV4Only, func() error { _, err := inst.InstallLo0(specV4Only); return err })
+	})
+
+	// #19482: every logged lo0 rule shape emits a dedicated rate-limited
+	// non-terminating log rule ahead of the unconditional counter+verdict
+	// rule(s) with byte-identical kernel nft vs netlink parity across both
+	// IPv4 and IPv6.
+	t.Run("lo0_log_rate_limit_19482", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Firewall.FiltersInet = map[string]*config.FirewallFilter{
+			"log4": {Name: "log4", Terms: []*config.FirewallFilterTerm{
+				{Name: "log-accept", SourcePorts: []string{"1024", "2048"}, Protocols: []string{"tcp"}, DestinationPorts: []string{"22"}, Log: true, Count: "acc_cnt", Action: config.FilterActionAccept},
+				{Name: "log-discard", Protocols: []string{"udp"}, DestinationPorts: []string{"161"}, Log: true, Count: "drop_cnt", Action: config.FilterActionDiscard},
+				{Name: "log-reject", Log: true, Count: "rej_cnt", Action: config.FilterActionReject},
+				{Name: "log-next-only", Protocols: []string{"tcp"}, Log: true, NextTerm: true},
+				{Name: "log-next-count", Protocols: []string{"tcp"}, Log: true, Count: "next_cnt", NextTerm: true},
+				{Name: "log-mod-only", Protocols: []string{"udp"}, Log: true, Count: "mod_cnt"},
+				{Name: "log-pbr", Log: true, Count: "pbr_cnt", RoutingInstance: "mgmt"},
+				{Name: "log-bad-flags", TCPFlags: []string{"syn", "|", "ack"}, Log: true, Count: "flags_cnt", Action: config.FilterActionAccept},
+				{Name: "unlogged-ctrl", Protocols: []string{"tcp"}, DestinationPorts: []string{"443"}, Count: "ctrl_cnt", Action: config.FilterActionAccept},
+			}},
+		}
+		cfg.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+			"log6": {Name: "log6", Terms: []*config.FirewallFilterTerm{
+				{Name: "log6-discard", Protocols: []string{"udp"}, DestinationPorts: []string{"161"}, Log: true, Count: "drop6_cnt", Action: config.FilterActionDiscard},
+				{Name: "log6-reject", Log: true, Count: "rej6_cnt", Action: config.FilterActionReject},
+				{Name: "log6-next", Protocols: []string{"tcp"}, Log: true, Count: "next6_cnt", NextTerm: true},
+			}},
+		}
+		oracle := buildLo0FilterPayload(cfg, "log4", "log6")
+		if !strings.Contains(oracle, `limit rate 10/second burst 20 packets log prefix "xpf-lo0 log-discard: "`) {
+			t.Fatalf("oracle missing rate-limited lo0 log rule:\n%s", oracle)
+		}
+		spec := toNftLo0Spec(cfg, "log4", "log6")
+		parityCheck(t, xnft.Lo0TableName, oracle, func() error { _, err := inst.InstallLo0(spec); return err })
+	})
+
+	// #19482 live kernel enforcement + rate-limit proof: send 100 UDP packets
+	// rapidly (5x the 20-packet log burst) to a logged discard+count lo0 term
+	// on loopback inside this isolated netns. Verifies:
+	//   1. Kernel table readback holds distinct non-terminating log rule
+	//      (`limit 10/s burst 20` strictly ahead of `log`, no counter/verdict)
+	//      strictly before the unconditional counter+drop rule.
+	//   2. Instrumenting that exact installed log rule in-place with a trailing
+	//      `&expr.Counter{}` after `*expr.Log` proves kernel `nft_limit`
+	//      throttles `*expr.Log` executions (`20 <= logHits <= 20+10*elapsed+5`
+	//      and `logHits < floodPackets/2`), rather than logging every packet.
+	//   3. All 100 flood packets are dropped (timeout on blocked UDP socket)
+	//      AND counted unconditionally (`xpflo0_flood_drop == 100`), proving
+	//      over-limit packets never fail open, while a positive-control UDP
+	//      port delivers all 5 packets.
+	t.Run("lo0_log_rate_limit_live_enforcement_19482", func(t *testing.T) {
+		loLink, err := netlink.LinkByName("lo")
+		if err != nil {
+			t.Fatalf("LinkByName(lo): %v", err)
+		}
+		if err := netlink.LinkSetUp(loLink); err != nil {
+			t.Fatalf("LinkSetUp(lo): %v", err)
+		}
+
+		blockedConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen blocked UDP: %v", err)
+		}
+		defer blockedConn.Close()
+		allowedConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen allowed UDP: %v", err)
+		}
+		defer allowedConn.Close()
+
+		blockedPort := blockedConn.LocalAddr().(*net.UDPAddr).Port
+		allowedPort := allowedConn.LocalAddr().(*net.UDPAddr).Port
+
+		// Deliberately omit InternalExemptNetdevs so loopback packets traverse
+		// the installed logged discard+count term directly in this test netns.
+		spec := xnft.Lo0FilterSpec{
+			NoIPv6RejectZeroHopLimit: true,
+			V4Terms: []xnft.Lo0FilterTerm{
+				{
+					Name:             "flood-drop",
+					Protocols:        []string{"udp"},
+					DestinationPorts: []string{strconv.Itoa(blockedPort)},
+					Log:              true,
+					Count:            "flood_drop",
+					Action:           "discard",
+				},
+			},
+		}
+		defer func() { _ = inst.DeleteTable(xnft.Lo0TableName) }()
+		if _, err := inst.InstallLo0(spec); err != nil {
+			t.Fatalf("InstallLo0: %v", err)
+		}
+
+		conn, err := gnft.New()
+		if err != nil {
+			t.Fatalf("gnft.New: %v", err)
+		}
+		tbl := &gnft.Table{Family: gnft.TableFamilyINet, Name: xnft.Lo0TableName}
+		chain := &gnft.Chain{Name: "input", Table: tbl}
+		installedRules, err := conn.GetRules(tbl, chain)
+		if err != nil {
+			t.Fatalf("GetRules(xpf_lo0/input): %v", err)
+		}
+
+		wantCounter := xnft.Lo0CounterName("flood_drop")
+		var logRule, dropRule *gnft.Rule
+		logRuleIdx, dropRuleIdx := -1, -1
+		for idx, r := range installedRules {
+			hasLog, hasLimit, hasObjref, hasDrop := false, false, false, false
+			limitPos, logPos := -1, -1
+			for ei, e := range r.Exprs {
+				switch x := e.(type) {
+				case *expr.Limit:
+					hasLimit = true
+					limitPos = ei
+					if x.Type != expr.LimitTypePkts || x.Over || x.Rate != 10 || x.Unit != expr.LimitTimeSecond || x.Burst != 20 {
+						t.Fatalf("rule[%d] unexpected expr.Limit = %+v, want {Type:Pkts Over:false Rate:10 Unit:Second Burst:20}", idx, x)
+					}
+				case *expr.Log:
+					hasLog = true
+					logPos = ei
+				case *expr.Objref:
+					if x.Name == wantCounter {
+						hasObjref = true
+					}
+				case *expr.Verdict:
+					if x.Kind == expr.VerdictDrop {
+						hasDrop = true
+					}
+				}
+			}
+			if hasLog {
+				if logRule != nil {
+					t.Fatalf("expected single log rule in xpf_lo0/input, found multiple")
+				}
+				if !hasLimit || limitPos < 0 || limitPos >= logPos {
+					t.Fatalf("installed log rule missing expr.Limit strictly ahead of expr.Log (limitPos=%d logPos=%d)", limitPos, logPos)
+				}
+				for _, e := range r.Exprs {
+					switch e.(type) {
+					case *expr.Objref, *expr.Verdict, *expr.Reject:
+						t.Fatalf("installed log rule must be non-terminating without counter/verdict, found %T", e)
+					}
+				}
+				logRule = r
+				logRuleIdx = idx
+			}
+			if hasObjref && hasDrop {
+				if hasLimit || hasLog {
+					t.Fatalf("installed drop/counter rule must not carry expr.Limit or expr.Log")
+				}
+				dropRule = r
+				dropRuleIdx = idx
+			}
+		}
+		if logRule == nil || dropRule == nil {
+			t.Fatalf("xpf_lo0/input missing expected log/drop rules (logRule=%v dropRule=%v total=%d)", logRule != nil, dropRule != nil, len(installedRules))
+		}
+		if logRule.Handle == dropRule.Handle || logRuleIdx >= dropRuleIdx {
+			t.Fatalf("log rule (idx=%d handle=%d) must be distinct from and precede drop rule (idx=%d handle=%d)",
+				logRuleIdx, logRule.Handle, dropRuleIdx, dropRule.Handle)
+		}
+
+		// Instrument the installed log rule in-place with a trailing anonymous
+		// counter strictly AFTER `*expr.Log`. Because nft stops evaluating a
+		// rule when `*expr.Limit` fails, this trailing counter increments iff
+		// `*expr.Limit` passed and `*expr.Log` actually executed.
+		instrumentedExprs := make([]expr.Any, 0, len(logRule.Exprs)+1)
+		instrumentedExprs = append(instrumentedExprs, logRule.Exprs...)
+		instrumentedExprs = append(instrumentedExprs, &expr.Counter{})
+		conn.ReplaceRule(&gnft.Rule{
+			Table:  tbl,
+			Chain:  chain,
+			Handle: logRule.Handle,
+			Exprs:  instrumentedExprs,
+		})
+		if err := conn.Flush(); err != nil {
+			t.Fatalf("ReplaceRule(instrument log rule counter): %v", err)
+		}
+
+		sender, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: blockedPort})
+		if err != nil {
+			t.Fatalf("dial blocked UDP: %v", err)
+		}
+		defer sender.Close()
+		const floodPackets = 100
+		payload := []byte("xpf-19482-flood")
+		start := time.Now()
+		for i := 0; i < floodPackets; i++ {
+			if _, err := sender.Write(payload); err != nil {
+				t.Fatalf("send flood packet %d: %v", i, err)
+			}
+		}
+
+		ctrlSender, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: allowedPort})
+		if err != nil {
+			t.Fatalf("dial allowed UDP: %v", err)
+		}
+		defer ctrlSender.Close()
+		const ctrlPackets = 5
+		for i := 0; i < ctrlPackets; i++ {
+			if _, err := ctrlSender.Write(payload); err != nil {
+				t.Fatalf("send ctrl packet %d: %v", i, err)
+			}
+		}
+
+		// Positive control: all 5 packets to the unmatched port must arrive.
+		buf := make([]byte, 64)
+		for i := 0; i < ctrlPackets; i++ {
+			_ = allowedConn.SetReadDeadline(time.Now().Add(time.Second))
+			if _, _, err := allowedConn.ReadFromUDP(buf); err != nil {
+				t.Fatalf("positive-control UDP packet %d/%d not received: %v", i+1, ctrlPackets, err)
+			}
+		}
+
+		// Negative assertion: ZERO of the 100 flood packets may leak through;
+		// ReadFromUDP must fail specifically with a read timeout, not an
+		// unrelated socket error.
+		_ = blockedConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, _, err := blockedConn.ReadFromUDP(buf)
+		if err == nil {
+			t.Fatalf("logged discard term FAILED OPEN over log rate limit: received %d-byte packet on blocked port %d", n, blockedPort)
+		}
+		var netErr net.Error
+		if !errors.Is(err, os.ErrDeadlineExceeded) && (!errors.As(err, &netErr) || !netErr.Timeout()) {
+			t.Fatalf("blockedConn.ReadFromUDP failed with non-timeout error (expected deadline exceeded): %v", err)
+		}
+
+		elapsed := time.Since(start)
+
+		// Named nft counter readback: all 100 flood packets must be counted
+		// unconditionally (inline limit would have capped the counter at 20).
+		objs, err := conn.GetObjects(tbl)
+		if err != nil {
+			t.Fatalf("GetObjects(xpf_lo0): %v", err)
+		}
+		var gotPackets uint64
+		found := false
+		for _, obj := range objs {
+			if co, ok := obj.(*gnft.CounterObj); ok && co.Name == wantCounter {
+				gotPackets = co.Packets
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("named counter %q absent from kernel xpf_lo0 table", wantCounter)
+		}
+		if gotPackets != floodPackets {
+			t.Fatalf("named counter %q = %d packets, want %d (over-limit packets skipped unconditional counter)",
+				wantCounter, gotPackets, floodPackets)
+		}
+
+		// Log rule counter readback: prove kernel `nft_limit` actually
+		// throttled `*expr.Log` executions (burst >= 20 fired, while over-limit
+		// flood packets were suppressed well below floodPackets/2).
+		postRules, err := conn.GetRules(tbl, chain)
+		if err != nil {
+			t.Fatalf("post-flood GetRules(xpf_lo0/input): %v", err)
+		}
+		var logHits uint64
+		foundLogCounter := false
+		for _, r := range postRules {
+			hasLog := false
+			for _, e := range r.Exprs {
+				if _, ok := e.(*expr.Log); ok {
+					hasLog = true
+					break
+				}
+			}
+			if !hasLog {
+				continue
+			}
+			if len(r.Exprs) > 0 {
+				if c, ok := r.Exprs[len(r.Exprs)-1].(*expr.Counter); ok {
+					logHits = c.Packets
+					foundLogCounter = true
+					break
+				}
+			}
+		}
+		if !foundLogCounter {
+			t.Fatalf("instrumented trailing counter on log rule absent after flood")
+		}
+		maxAllowedLogHits := uint64(20) + uint64(elapsed.Seconds()*10) + 5
+		if logHits < 20 {
+			t.Fatalf("log rule executed only %d times on %d-packet flood, want >= 20 (initial burst did not fire)", logHits, floodPackets)
+		}
+		if logHits > maxAllowedLogHits || logHits >= floodPackets/2 {
+			t.Fatalf("kernel nft_limit did NOT throttle log executions: logHits=%d on %d-packet flood in %s (maxAllowed=%d, floodPackets/2=%d)",
+				logHits, floodPackets, elapsed, maxAllowedLogHits, floodPackets/2)
+		}
+		t.Logf("live kernel flood proof: sent=%d dropped_counter=%d log_hits=%d elapsed=%s max_allowed=%d",
+			floodPackets, gotPackets, logHits, elapsed, maxAllowedLogHits)
 	})
 
 	// #13955: IPv4 is-fragment cannot be represented at lo0's input hook.

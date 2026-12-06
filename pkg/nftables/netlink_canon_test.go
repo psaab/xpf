@@ -56,6 +56,8 @@ func canonExpr(p *nlPlan, e expr.Any) string {
 		return fmt.Sprintf("range(op=%d,from=%s,to=%s)", x.Op, hex.EncodeToString(x.FromData), hex.EncodeToString(x.ToData))
 	case *expr.Objref:
 		return fmt.Sprintf("objref(type=%d,name=%q)", x.Type, x.Name)
+	case *expr.Limit:
+		return fmt.Sprintf("limit(type=%d,rate=%d,unit=%d,burst=%d,over=%t)", x.Type, x.Rate, x.Unit, x.Burst, x.Over)
 	case *expr.Log:
 		return fmt.Sprintf("log(key=%d,prefix=%q)", x.Key, string(x.Data))
 	case *expr.Reject:

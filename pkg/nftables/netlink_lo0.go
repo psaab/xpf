@@ -7,7 +7,9 @@ package nftables
 // builder re-applies the family-filter / empty-set / match-nothing semantics
 // (mirroring nftFamilyAddrs / nftAddrPredicate) and the term disposition
 // (fall-through, reject pair, tcp-flags fail-closed, verdict mapping) that
-// nftRulesFromTerm encodes, so a term lowers to the SAME 0/1/2 kernel rules.
+// nftRulesFromTerm encodes, so a term lowers to the SAME kernel rules (0..3,
+// including a dedicated rate-limited non-terminating log rule when `then log` /
+// `then syslog` is set, #19482).
 
 import (
 	"fmt"
@@ -58,6 +60,22 @@ import (
 // preserved. No packet arriving from a wire interface can carry an skb mark,
 // and the bit survives `vrf_local_xmit` to the input hook.
 const Lo0VRFLocalMarkBit uint32 = 0x80000000
+
+const (
+	// lo0LogRatePerSec and lo0LogBurstPackets cap kernel nft_log printk/kmsg
+	// emissions per logged lo0 filter term (#19482). Linux nft_log calls
+	// nf_log_packet -> printk synchronously in NET_RX softirq without
+	// net_ratelimit(), and `inet xpf_lo0` runs at hook input priority 0 ahead
+	// of `xpf_hostinbound`, so an unthrottled lo0 `then log` / `then syslog`
+	// term is remotely triggerable per packet into kmsg/journald. Emitting the
+	// limit+log in a dedicated non-terminating rule ahead of the term's
+	// unconditional counter/verdict rule(s) bounds softirq/journald load while
+	// ensuring over-limit packets are still counted and enforced (a failing
+	// nft limit stops evaluation of remaining expressions in the same rule and
+	// would otherwise fail open).
+	lo0LogRatePerSec   uint64 = 10
+	lo0LogBurstPackets uint32 = 20
+)
 
 // buildLo0FilterNetlink queues the lo0 filter table (counters + chain + rules)
 // into the plan, mirroring buildLo0FilterPayload. The caller has created the
@@ -339,8 +357,9 @@ func buildLo0ImplicitDiscardNetlink(p *nlPlan, f nlFamily, family string, exempt
 	a.emit(verdictDrop()...)
 }
 
-// buildLo0TermNetlink lowers one filter term to 0, 1, or 2 kernel rules,
-// mirroring nftRulesFromTerm.
+// buildLo0TermNetlink lowers one filter term to 0..3 kernel rules, mirroring
+// nftRulesFromTerm (including the #19482 dedicated rate-limited non-terminating
+// log rule when `then log` / `then syslog` is configured).
 func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 	// #9875/#11896/#14132: a `from` leaf the dataplane does not enforce
 	// (term.UnknownFrom, #3307, or term.ValuelessFrom, #8480), conflicting
@@ -523,10 +542,26 @@ func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 			a.flexMatch(*t.FlexMatch)
 		}
 	}
-	applyMods := func(a *ruleAsm) {
-		if t.Log {
-			a.logPrefix(nftLo0LogPrefix(t.Name))
+	// #19482: emit `then log` / `then syslog` as a dedicated non-terminating
+	// rate-limited rule strictly ahead of the term's unconditional
+	// counter/verdict rule(s). Never place `expr.Limit` inline ahead of
+	// counter/verdict in the same rule: when `limit` fails, nft stops
+	// evaluating the remaining expressions in that rule, which would skip
+	// accounting and fail open on over-limit packets.
+	emitLogRule := func(extraMatch func(*ruleAsm)) {
+		if !t.Log {
+			return
 		}
+		al := p.rule()
+		applyMatches(al)
+		if extraMatch != nil {
+			extraMatch(al)
+		}
+		al.limitRatePktsPerSec(lo0LogRatePerSec, lo0LogBurstPackets)
+		al.logPrefix(nftLo0LogPrefix(t.Name))
+		al.emit()
+	}
+	applyCount := func(a *ruleAsm) {
 		if t.Count != "" {
 			a.counterRef(Lo0CounterName(t.Count))
 		}
@@ -535,17 +570,18 @@ func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 	// #5512: fail-closed override for an unrepresentable tcp-flags expression —
 	// a TCP-scoped drop instead of the term's widened verdict.
 	if tcpFailClosed {
+		emitLogRule(func(a *ruleAsm) { a.needL4proto(protoTCP) })
 		a := p.rule()
 		applyMatches(a)
 		a.needL4proto(protoTCP) // literal `meta l4proto 6` guard
-		applyMods(a)
+		applyCount(a)
 		a.emit(verdictDrop()...)
 		return
 	}
 
 	// Fall-through (#14632): ONLY an authored `then next term` (NextTerm set,
 	// no terminating action, no routing-instance) applies its honored
-	// modifiers and continues. Emit a non-terminating rule (no verdict) only
+	// modifiers and continues. Emit non-terminating rule(s) (no verdict) only
 	// when there is a modifier to honor; otherwise emit no rule. A
 	// modifier-only term (empty action, no authored bit) terminates below as
 	// the implicit accept verdict — Junos nonterminating actions carry an
@@ -554,10 +590,13 @@ func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 		if !t.Log && t.Count == "" {
 			return
 		}
-		a := p.rule()
-		applyMatches(a)
-		applyMods(a)
-		a.emit()
+		emitLogRule(nil)
+		if t.Count != "" {
+			a := p.rule()
+			applyMatches(a)
+			applyCount(a)
+			a.emit()
+		}
 		return
 	}
 
@@ -580,13 +619,18 @@ func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 	if t.Action == "reject" {
 		tcpReachable, tcpOnly := lo0RejectTCPReach(t)
 
+		// One shared per-term rate-limited log rule ahead of the reject leg(s),
+		// so a mixed TCP+UDP flood shares one log budget and every over-limit
+		// packet still reaches its unconditional counter + reject rule (#19482).
+		emitLogRule(nil)
+
 		// The TCP-RST rule is reachable only if TCP is among the term's
 		// protocols (or the term names none, matching every protocol).
 		if tcpReachable {
 			a1 := p.rule()
 			applyMatches(a1)
 			a1.needL4proto(protoTCP)
-			applyMods(a1)
+			applyCount(a1)
 			a1.emit(rejectTCPReset()...)
 		}
 
@@ -598,7 +642,7 @@ func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 		if !tcpOnly {
 			a2 := p.rule()
 			applyMatches(a2)
-			applyMods(a2)
+			applyCount(a2)
 			a2.emit(rejectICMPXAdminProhibited()...)
 		}
 		return
@@ -616,9 +660,10 @@ func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 			"term", t.Name, "action", t.Action)
 		verdict = verdictDrop()
 	}
+	emitLogRule(nil)
 	a := p.rule()
 	applyMatches(a)
-	applyMods(a)
+	applyCount(a)
 	a.emit(verdict...)
 }
 

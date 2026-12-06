@@ -1199,23 +1199,28 @@ func TestNftRuleFromTermFallThroughNoBareAccept(t *testing.T) {
 			NextTerm:  true,
 		}
 		rules := nftRulesFromTerm(term, fam, prefixLists)
-		if len(rules) != 1 {
-			t.Fatalf("next-term-count+log (%s): got %d rules, want 1: %v", fam, len(rules), rules)
+		// #19482: logged fall-through with counter splits into a rate-limited
+		// non-terminating log rule ahead of the unconditional counter rule.
+		if len(rules) != 2 {
+			t.Fatalf("next-term-count+log (%s): got %d rules, want 2: %v", fam, len(rules), rules)
 		}
-		got := rules[0]
-		want := nfprotoFor(fam) + ` meta l4proto 6 log prefix "xpf-lo0 t1: " counter name "xpflo0_tcp-seen"`
-		if got != want {
-			t.Errorf("next-term-count+log (%s):\n  got:  %s\n  want: %s", fam, got, want)
+		wantLog := nfprotoFor(fam) + ` meta l4proto 6 limit rate 10/second burst 20 packets log prefix "xpf-lo0 t1: "`
+		wantCount := nfprotoFor(fam) + ` meta l4proto 6 counter name "xpflo0_tcp-seen"`
+		if rules[0] != wantLog || rules[1] != wantCount {
+			t.Errorf("next-term-count+log (%s):\n  got:  %q\n  want: [%q %q]", fam, rules, wantLog, wantCount)
 		}
-		for _, verdict := range []string{"accept", "drop", "reject"} {
-			if strings.Contains(got, verdict) {
-				t.Errorf("authored fall-through (%s) emitted a terminating %q: %q", fam, verdict, got)
+		for _, r := range rules {
+			for _, verdict := range []string{"accept", "drop", "reject"} {
+				if strings.Contains(r, verdict) {
+					t.Errorf("authored fall-through (%s) emitted a terminating %q: %q", fam, verdict, r)
+				}
 			}
 		}
 	}
 
-	// #14632: the same count+log term WITHOUT the authored bit terminates as
-	// accept with the modifiers riding the verdict.
+	// #14632/#19482: the same count+log term WITHOUT the authored bit emits a
+	// rate-limited non-terminating log rule ahead of the unconditional
+	// counter+accept terminating rule.
 	for _, fam := range []string{"ip", "ip6"} {
 		term := &config.FirewallFilterTerm{
 			Name:      "t1",
@@ -1224,12 +1229,13 @@ func TestNftRuleFromTermFallThroughNoBareAccept(t *testing.T) {
 			Log:       true,
 		}
 		rules := nftRulesFromTerm(term, fam, prefixLists)
-		if len(rules) != 1 {
-			t.Fatalf("modifier-only-count+log (%s): got %d rules, want 1: %v", fam, len(rules), rules)
+		if len(rules) != 2 {
+			t.Fatalf("modifier-only-count+log (%s): got %d rules, want 2: %v", fam, len(rules), rules)
 		}
-		want := nfprotoFor(fam) + ` meta l4proto 6 log prefix "xpf-lo0 t1: " counter name "xpflo0_tcp-seen" accept`
-		if rules[0] != want {
-			t.Errorf("modifier-only-count+log (%s):\n  got:  %s\n  want: %s", fam, rules[0], want)
+		wantLog := nfprotoFor(fam) + ` meta l4proto 6 limit rate 10/second burst 20 packets log prefix "xpf-lo0 t1: "`
+		wantAccept := nfprotoFor(fam) + ` meta l4proto 6 counter name "xpflo0_tcp-seen" accept`
+		if rules[0] != wantLog || rules[1] != wantAccept {
+			t.Errorf("modifier-only-count+log (%s):\n  got:  %q\n  want: [%q %q]", fam, rules, wantLog, wantAccept)
 		}
 	}
 }
@@ -1335,16 +1341,16 @@ func TestLo0PayloadRoutingInstanceTerminatesAcceptNoOverDrop(t *testing.T) {
 	}
 }
 
-// TestNftRuleFromTermLogMirror is the #3445 M02 RED-on-revert: a term carrying
-// `then log` / `then syslog` (both set term.Log) must emit an nft `log`
-// statement on the kernel lo0 mirror, BEFORE the verdict. The pre-fix action
-// switch never read term.Log, so the configured filter log was silently dropped
-// for host-bound traffic the kernel handles. Reverting the fix drops the `log`
-// fragment and fails this test.
+// TestNftRuleFromTermLogMirror is the #3445 M02 / #19482 RED-on-revert: a term
+// carrying `then log` / `then syslog` (both set term.Log) must emit a dedicated
+// rate-limited non-terminating nft `log` rule strictly BEFORE the unconditional
+// verdict rule on the kernel lo0 mirror. The pre-#3445 action switch never read
+// term.Log; the pre-#19482 lowering emitted an unthrottled inline `log`.
 func TestNftRuleFromTermLogMirror(t *testing.T) {
 	prefixLists := map[string]*config.PrefixList{}
 
-	// log on a terminating accept: `<match> log prefix "..." accept`.
+	// log on a terminating accept: rate-limited non-terminating log rule ahead
+	// of unconditional `<match> accept`.
 	term := &config.FirewallFilterTerm{
 		Name:             "log-ssh",
 		Protocols:        []string{"tcp"},
@@ -1352,21 +1358,20 @@ func TestNftRuleFromTermLogMirror(t *testing.T) {
 		Log:              true,
 		Action:           config.FilterActionAccept,
 	}
-	got := nftRule(t, term, "ip", prefixLists)
-	want := `meta nfproto ipv4 meta l4proto 6 th dport 22 log prefix "xpf-lo0 log-ssh: " accept`
-	if got != want {
-		t.Errorf("log+accept:\n  got:  %s\n  want: %s", got, want)
-	}
-	if !strings.Contains(got, "log prefix") {
-		t.Errorf("term `then log` did not emit nft `log` (#3445 M02 regression): %q", got)
+	rules := nftRulesFromTerm(term, "ip", prefixLists)
+	wantLog := `meta nfproto ipv4 meta l4proto 6 th dport 22 limit rate 10/second burst 20 packets log prefix "xpf-lo0 log-ssh: "`
+	wantAccept := `meta nfproto ipv4 meta l4proto 6 th dport 22 accept`
+	if len(rules) != 2 || rules[0] != wantLog || rules[1] != wantAccept {
+		t.Errorf("log+accept:\n  got:  %q\n  want: [%q %q]", rules, wantLog, wantAccept)
 	}
 
-	// log on a discard: the log fires before the drop.
+	// log on a discard: rate-limited log rule precedes the unconditional drop.
 	dterm := &config.FirewallFilterTerm{Name: "log-drop", Log: true, Action: config.FilterActionDiscard}
-	dgot := nftRule(t, dterm, "ip", prefixLists)
-	dwant := `meta nfproto ipv4 log prefix "xpf-lo0 log-drop: " drop`
-	if dgot != dwant {
-		t.Errorf("log+discard:\n  got:  %s\n  want: %s", dgot, dwant)
+	drules := nftRulesFromTerm(dterm, "ip", prefixLists)
+	dwantLog := `meta nfproto ipv4 limit rate 10/second burst 20 packets log prefix "xpf-lo0 log-drop: "`
+	dwantDrop := `meta nfproto ipv4 drop`
+	if len(drules) != 2 || drules[0] != dwantLog || drules[1] != dwantDrop {
+		t.Errorf("log+discard:\n  got:  %q\n  want: [%q %q]", drules, dwantLog, dwantDrop)
 	}
 }
 

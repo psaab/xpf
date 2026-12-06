@@ -105,9 +105,9 @@ func TestNftActionNextTermTerminatesMirroringRust10253(t *testing.T) {
 		}
 	})
 
-	// The honored modifiers must ride the TERMINATING rule — a single rule
-	// carrying log + counter + verdict — not a non-terminating modifier rule
-	// that leaves later terms reachable.
+	// The honored modifiers must apply without letting the term fall through:
+	// #19482 splits the rate-limited non-terminating log rule ahead of the
+	// unconditional counter + terminating accept rule.
 	t.Run("modifiers-ride-terminating-rule", func(t *testing.T) {
 		term := &config.FirewallFilterTerm{
 			Name:     "clash-mods",
@@ -117,12 +117,13 @@ func TestNftActionNextTermTerminatesMirroringRust10253(t *testing.T) {
 			NextTerm: true,
 		}
 		rules := nftRulesFromTerm(term, "ip", prefixLists)
-		want := `meta nfproto ipv4 log prefix "xpf-lo0 clash-mods: " counter name "xpflo0_hits" accept`
-		if len(rules) != 1 {
-			t.Fatalf("accept + next-term + log/count: got %d rules, want 1: %v", len(rules), rules)
+		wantLog := `meta nfproto ipv4 limit rate 10/second burst 20 packets log prefix "xpf-lo0 clash-mods: "`
+		wantAccept := `meta nfproto ipv4 counter name "xpflo0_hits" accept`
+		if len(rules) != 2 {
+			t.Fatalf("accept + next-term + log/count: got %d rules, want 2: %v", len(rules), rules)
 		}
-		if rules[0] != want {
-			t.Errorf("accept + next-term + log/count:\n  got:  %s\n  want: %s", rules[0], want)
+		if rules[0] != wantLog || rules[1] != wantAccept {
+			t.Errorf("accept + next-term + log/count:\n  got:  %q\n  want: [%q %q]", rules, wantLog, wantAccept)
 		}
 	})
 }
@@ -145,8 +146,10 @@ func TestNftActionlessAndRITermsUnaffected10253(t *testing.T) {
 		}
 	}
 
-	// Authored-bit fall-through with honored modifiers: one NON-TERMINATING
-	// rule. Modifier-only WITHOUT the bit: one TERMINATING accept rule.
+	// Authored-bit fall-through with honored modifiers: NON-TERMINATING rules
+	// (rate-limited log rule + unconditional counter rule, #19482). Modifier-only
+	// WITHOUT the bit: rate-limited non-terminating log rule + TERMINATING
+	// counter+accept rule.
 	for _, c := range []struct {
 		name        string
 		term        *config.FirewallFilterTerm
@@ -156,12 +159,15 @@ func TestNftActionlessAndRITermsUnaffected10253(t *testing.T) {
 		{"implicit-modifier-only", &config.FirewallFilterTerm{Name: "t1", Count: "hits", Log: true}, true},
 	} {
 		rules := nftRulesFromTerm(c.term, "ip", prefixLists)
-		if len(rules) != 1 {
-			t.Fatalf("%s: got %d rules, want 1: %v", c.name, len(rules), rules)
+		if len(rules) != 2 {
+			t.Fatalf("%s: got %d rules, want 2: %v", c.name, len(rules), rules)
 		}
-		hasVerdict := strings.HasSuffix(rules[0], " accept")
+		if strings.HasSuffix(rules[0], " accept") {
+			t.Errorf("%s: log rule must be non-terminating: %q", c.name, rules[0])
+		}
+		hasVerdict := strings.HasSuffix(rules[1], " accept")
 		if hasVerdict != c.wantVerdict {
-			t.Errorf("%s: terminating-accept=%v, want %v: %q", c.name, hasVerdict, c.wantVerdict, rules[0])
+			t.Errorf("%s: terminating-accept=%v, want %v: %q", c.name, hasVerdict, c.wantVerdict, rules[1])
 		}
 	}
 

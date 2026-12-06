@@ -567,6 +567,14 @@ func (a *ruleAsm) oifname(names []string) *ruleAsm {
 func (a *ruleAsm) ctEstablishedRelated() *ruleAsm { return a.add(ctEstablishedRelated()...) }
 func (a *ruleAsm) ctDirectionReply() *ruleAsm     { return a.add(ctDirectionReply()...) }
 
+// limitRatePktsPerSec appends `limit rate <rate>/second burst <burst> packets`.
+// Because a failing nft limit stops evaluation of remaining expressions in the
+// same rule, callers guarding a log statement MUST place it in a dedicated
+// non-terminating rule ahead of any counter or verdict rule (#19482).
+func (a *ruleAsm) limitRatePktsPerSec(rate uint64, burst uint32) *ruleAsm {
+	return a.add(limitRatePktsPerSec(rate, burst)...)
+}
+
 // logPrefix appends `log prefix "<prefix>"` (non-terminating modifier).
 func (a *ruleAsm) logPrefix(prefix string) *ruleAsm { return a.add(logPrefix(prefix)...) }
 
@@ -1132,6 +1140,15 @@ func ifname16(name string) []byte {
 	b := make([]byte, 16)
 	copy(b, name)
 	return b
+}
+
+func limitRatePktsPerSec(rate uint64, burst uint32) []expr.Any {
+	return []expr.Any{&expr.Limit{
+		Type:  expr.LimitTypePkts,
+		Rate:  rate,
+		Unit:  expr.LimitTimeSecond,
+		Burst: burst,
+	}}
 }
 
 func logPrefix(prefix string) []expr.Any {

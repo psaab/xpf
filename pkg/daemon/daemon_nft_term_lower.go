@@ -255,21 +255,31 @@ const nftRefuseUnrepresentableFrom = `comment "unrepresentable from" __xpf_refus
 // than silently widening the rule (#13955).
 const nftRefuseIPv4Lo0Fragment = `comment "IPv4 lo0 fragment match unavailable after defragmentation" __xpf_refuse_ipv4_lo0_fragment__`
 
+// lo0LogLimitExpr is the per-term nft rate limit guarding lo0 `then log` /
+// `then syslog` statements on the kernel-primary host path (#19482),
+// independent of pkg/nftables so T1 parity verifies both sides.
+const lo0LogLimitExpr = "limit rate 10/second burst 20 packets"
+
 // nftRulesFromTerm converts a firewall filter term to the nftables rule lines
 // that mirror it onto the kernel lo0 input chain. It returns a slice because a
 // single term can lower to ZERO rules (a match-nothing or a pure fall-through
-// with no honored modifier), ONE rule (the common accept/discard/modifier-only
-// case), or TWO rules (a faithful `reject` — a TCP RST plus an ICMP/ICMPv6
-// admin-prohibited reply, #3445 H10). prefixLists expands source-prefix-list and
+// with no honored modifier), ONE rule (the common unlogged accept/discard/
+// modifier-only case, or a log-only fall-through), TWO rules (a logged
+// terminating/counted term, or an unlogged faithful `reject` — a TCP RST plus
+// an ICMP/ICMPv6 admin-prohibited reply, #3445 H10), or THREE rules (a logged
+// faithful `reject`: one shared rate-limited log rule ahead of the two reject
+// legs, #19482). prefixLists expands source-prefix-list and
 // destination-prefix-list references.
 //
-// #3445 modifier policy: the `then` modifiers nft CAN honor on a `hook input`
-// chain are emitted (`then log`/`then syslog` -> nft `log`; `then count <name>`
-// -> a named nft `counter`). The modifiers nft CANNOT faithfully honor on the
-// host-inbound mirror (policer rate-limit, dscp-rewrite, forwarding-class,
-// loss-priority CoS marking) are NOT silently dropped here — a commit-time
-// WARNING names each such term+modifier (config.validateLo0FilterKernelMirror
-// Warnings for policer/dscp-rewrite/forwarding-class, and the pre-existing #2507
+// #3445/#19482 modifier policy: the `then` modifiers nft CAN honor on a
+// `hook input` chain are emitted (`then log`/`then syslog` -> a dedicated
+// non-terminating rate-limited nft `limit rate ... log prefix "..."` rule ahead
+// of the counter/verdict rule(s); `then count <name>` -> a named nft
+// `counter`). The modifiers nft CANNOT faithfully honor on the host-inbound
+// mirror (policer rate-limit, dscp-rewrite, forwarding-class, loss-priority CoS
+// marking) are NOT silently dropped here — a commit-time WARNING names each
+// such term+modifier (config.validateLo0FilterKernelMirrorWarnings for
+// policer/dscp-rewrite/forwarding-class, and the pre-existing #2507
 // loss-priority warning), so the operator knows the kernel path will not enforce
 // them. See pkg/daemon/README.md "lo0 input filter".
 func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixLists map[string]*config.PrefixList) []string {
@@ -563,28 +573,34 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 	// actual route-selection. Falls through to the verdict emission below
 	// (empty action -> default accept).
 
-	// #3445: build the NON-TERMINATING modifier statements the kernel lo0 mirror
-	// can honor natively. nft executes a rule's statements left-to-right and the
-	// verdict terminates, so these prepend the verdict: a term renders as
-	// `<matches> log prefix "..." counter name "<n>" <verdict>`.
-	//   - then log / then syslog (both set term.Log) -> nft `log` (to journald),
-	//     with a stable prefix carrying the term name for operator correlation.
-	//   - then count <name> -> a NAMED nft counter so the kernel per-term match
-	//     count is observable (`nft list table inet xpf_lo0`). The object is
-	//     declared in the table body by buildLo0FilterPayload (nft requires the
+	// #3445/#19482: build the NON-TERMINATING modifier statements the kernel lo0
+	// mirror can honor natively:
+	//   - then log / then syslog (both set term.Log) -> a DEDICATED
+	//     non-terminating rate-limited nft rule
+	//     `<matches> limit rate 10/second burst 20 packets log prefix "..."`
+	//     emitted strictly AHEAD of the term's counter/verdict rule(s). Because
+	//     nft evaluates rule expressions left-to-right and stops the rule when
+	//     `limit` fails, placing `limit` inline ahead of `counter` or `<verdict>`
+	//     would skip accounting and enforcement on over-limit packets (fail-open).
+	//     Splitting keeps kernel printk/kmsg/journald bounded under floods while
+	//     counters and verdicts execute unconditionally.
+	//   - then count <name> -> a NAMED nft counter (`counter name "<n>"`) on the
+	//     unconditional counter/verdict rule so the kernel per-term match count
+	//     is observable (`nft list table inet xpf_lo0`). The object is declared
+	//     in the table body by buildLo0FilterPayload (nft requires the
 	//     declaration before the chain references it); the reference is quoted.
 	// policer / dscp-rewrite / forwarding-class / loss-priority are deliberately
 	// NOT emitted (they cannot be faithfully expressed on a host-inbound chain);
 	// they are surfaced as commit-time warnings instead (see the doc comment).
-	var mods []string
+	logStmt := ""
 	if term.Log {
-		mods = append(mods, `log prefix "`+nftLo0LogPrefix(term.Name)+`"`)
+		logStmt = lo0LogLimitExpr + ` log prefix "` + nftLo0LogPrefix(term.Name) + `"`
 	}
+	countMod := ""
 	if term.Count != "" {
-		mods = append(mods, `counter name "`+xnft.Lo0CounterName(term.Count)+`"`)
+		countMod = `counter name "` + xnft.Lo0CounterName(term.Count) + `"`
 	}
 	match := strings.Join(parts, " ")
-	modStr := strings.Join(mods, " ")
 
 	// #5512: fail-closed override for an unrepresentable tcp-flags expression.
 	// We could not render the flag narrowing, so emitting the term's normal
@@ -606,25 +622,39 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 	// prevents a bare `drop` from denying ALL host-inbound traffic. The guard is
 	// redundant-but-valid nft when the term already constrains l4proto to TCP,
 	// and family-agnostic (`meta l4proto` works in both the ip and ip6 pass, like
-	// the reject lowering below). The honored log/count modifiers ride the rule
-	// so the fail-closed drops stay observable.
+	// the reject lowering below). When logged, the rate-limited non-terminating
+	// log rule carries the same `meta l4proto 6` scope ahead of the unconditional
+	// counter+drop rule (#19482) so fail-closed drops stay observable without
+	// failing open over the log rate limit.
 	if tcpFlagsFailClosed {
-		return []string{joinNftFields(match, "meta l4proto 6", modStr, "drop")}
+		var out []string
+		if logStmt != "" {
+			out = append(out, joinNftFields(match, "meta l4proto 6", logStmt))
+		}
+		out = append(out, joinNftFields(match, "meta l4proto 6", countMod, "drop"))
+		return out
 	}
 
 	// Fall-through (#14632): ONLY an authored `then next term` (NextTerm set,
 	// no terminating action, no routing-instance) applies its modifiers and
 	// continues to the next term. A modifier-only term (empty action, no
 	// authored bit — Junos nonterminating actions) terminates below as the
-	// implicit `accept`, with its honored modifiers riding the verdict. An
+	// implicit `accept`, with its honored modifiers applied unconditionally. An
 	// explicit `then next term` paired with a real action is contradictory
 	// input; Rust `continue_term` is false for that shape, so it must reach
 	// the terminating verdict below.
 	if term.NextTerm && term.Action == config.FilterActionUnset && term.RoutingInstance == "" {
-		if modStr == "" {
+		var out []string
+		if logStmt != "" {
+			out = append(out, joinNftFields(match, logStmt))
+		}
+		if countMod != "" {
+			out = append(out, joinNftFields(match, countMod))
+		}
+		if len(out) == 0 {
 			return nil
 		}
-		return []string{joinNftFields(match, modStr)}
+		return out
 	}
 
 	// reject (#3445 H10): faithfully mirror the userspace reject-reply synthesis
@@ -636,14 +666,21 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 	// from the actual packet, so the SAME pair is correct in both the ip and ip6
 	// rendering passes and needs no L3 qualifier). The pre-fix bare `reject` sent
 	// ICMP port-unreachable for ALL protocols (including TCP) — a different wire
-	// response than userspace. The honored modifiers ride BOTH rules; the rules
-	// are mutually exclusive by l4proto, so each matched packet is logged/counted
+	// response than userspace. When logged, ONE shared per-term rate-limited
+	// non-terminating log rule precedes both reject legs (#19482) so a mixed
+	// TCP+UDP flood shares one log budget; the counter rides both mutually-
+	// exclusive reject rules so each matched packet is counted unconditionally
 	// exactly once.
 	if term.Action == config.FilterActionReject {
-		return []string{
-			joinNftFields(match, "meta l4proto 6", modStr, "reject with tcp reset"),
-			joinNftFields(match, modStr, "reject with icmpx type admin-prohibited"),
+		var out []string
+		if logStmt != "" {
+			out = append(out, joinNftFields(match, logStmt))
 		}
+		out = append(out,
+			joinNftFields(match, "meta l4proto 6", countMod, "reject with tcp reset"),
+			joinNftFields(match, countMod, "reject with icmpx type admin-prohibited"),
+		)
+		return out
 	}
 
 	// Terminating verdict. Mirror the Rust filter compiler's action mapping
@@ -677,7 +714,12 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 			"term", term.Name, "action", term.Action)
 		action = "drop"
 	}
-	return []string{joinNftFields(match, modStr, action)}
+	var out []string
+	if logStmt != "" {
+		out = append(out, joinNftFields(match, logStmt))
+	}
+	out = append(out, joinNftFields(match, countMod, action))
+	return out
 }
 
 // lo0PortFallbackL4ProtoExpr renders the nft TEXT form of the #9953 port

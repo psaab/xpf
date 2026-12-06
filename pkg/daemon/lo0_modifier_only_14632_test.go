@@ -22,19 +22,26 @@ import (
 func TestNftModifierOnlyTerminatesAsAccept14632(t *testing.T) {
 	prefixLists := map[string]*config.PrefixList{}
 
-	// Modifier-only with honored modifiers: terminating accept, modifiers ride.
+	// Modifier-only with honored modifiers: rate-limited non-terminating log
+	// rule ahead of unconditional counter + terminating implicit accept (#19482).
 	term := &config.FirewallFilterTerm{
 		Name: "count-bgp", Protocols: []string{"tcp"}, Count: "bgp", Log: true,
 	}
 	rules := nftRulesFromTerm(term, "ip", prefixLists)
-	if len(rules) != 1 {
-		t.Fatalf("modifier-only: got %d rules, want 1: %v", len(rules), rules)
+	if len(rules) != 2 {
+		t.Fatalf("modifier-only: got %d rules, want 2: %v", len(rules), rules)
 	}
-	if !strings.HasSuffix(rules[0], " accept") {
-		t.Errorf("modifier-only must terminate as implicit accept, got %q", rules[0])
+	if !strings.Contains(rules[0], "limit rate 10/second burst 20 packets") || !strings.Contains(rules[0], `log prefix "xpf-lo0 count-bgp: "`) {
+		t.Errorf("modifier-only first rule must be rate-limited log, got %q", rules[0])
 	}
-	if !strings.Contains(rules[0], `counter name "xpflo0_bgp"`) {
-		t.Errorf("modifier-only accept lost its count modifier: %q", rules[0])
+	if strings.HasSuffix(rules[0], " accept") {
+		t.Errorf("modifier-only log rule must be non-terminating, got %q", rules[0])
+	}
+	if !strings.HasSuffix(rules[1], " accept") {
+		t.Errorf("modifier-only must terminate as implicit accept, got %q", rules[1])
+	}
+	if !strings.Contains(rules[1], `counter name "xpflo0_bgp"`) {
+		t.Errorf("modifier-only accept lost its count modifier: %q", rules[1])
 	}
 
 	// Modifier-only with NO honored modifier (forwarding-class only): still a
@@ -49,17 +56,20 @@ func TestNftModifierOnlyTerminatesAsAccept14632(t *testing.T) {
 	}
 
 	// Control: authored `next term` (with the same honored modifiers) still
-	// falls through — a NON-TERMINATING rule with no verdict.
+	// falls through — NON-TERMINATING log rule + NON-TERMINATING counter rule,
+	// with no verdict on either (#19482).
 	nextTerm := &config.FirewallFilterTerm{
 		Name: "count-next", Protocols: []string{"tcp"}, Count: "bgp", Log: true, NextTerm: true,
 	}
 	nextRules := nftRulesFromTerm(nextTerm, "ip", prefixLists)
-	if len(nextRules) != 1 {
-		t.Fatalf("explicit next-term: got %d rules, want 1: %v", len(nextRules), nextRules)
+	if len(nextRules) != 2 {
+		t.Fatalf("explicit next-term: got %d rules, want 2: %v", len(nextRules), nextRules)
 	}
-	for _, verdict := range []string{"accept", "drop", "reject"} {
-		if strings.Contains(nextRules[0], verdict) {
-			t.Errorf("explicit next-term emitted a terminating %q: %q", verdict, nextRules[0])
+	for _, r := range nextRules {
+		for _, verdict := range []string{"accept", "drop", "reject"} {
+			if strings.Contains(r, verdict) {
+				t.Errorf("explicit next-term emitted a terminating %q: %q", verdict, r)
+			}
 		}
 	}
 }
