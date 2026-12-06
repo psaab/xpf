@@ -143,7 +143,7 @@ func (m *Manager) stopForNewGenerationLocked(cfg config.UserspaceConfig) error {
 		return fmt.Errorf("refusing to restart userspace dataplane helper, "+
 			"previous generation left running: %w", err)
 	}
-	m.stopLocked()
+	m.stopForRestartLocked()
 	return nil
 }
 
@@ -372,10 +372,21 @@ func (m *Manager) napiBootstrapGenerationCurrentLocked(
 func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error) {
 	pendingCrashRetry := m.helperCrash.LastExitWasCrash && m.proc == nil &&
 		m.procGen == m.helperCrash.restartGen
+	pendingBringUpRetry := m.bringUpRetry.active && m.proc == nil &&
+		m.procGen == m.bringUpRetry.gen
 	restartAttempt := m.restartAttemptInProgress
+	stoppedRunningForRestart := false
+	prevCfg := m.cfg
+	cfgAssigned := false
 	entryGen := m.procGen
 	defer func() {
 		if retErr != nil {
+			// Restore m.cfg if this failed attempt overwrote it after
+			// cmd.Start() and tore the unready child down (#19267), so a
+			// rejected Compile never poisons an active retry's config.
+			if cfgAssigned && m.proc == nil {
+				m.cfg = prevCfg
+			}
 			// Clear the in-progress marker on every failure return so a
 			// failed supervisor retry cannot leave bringUpGen naming a
 			// generation that is no longer being brought up (#18242
@@ -399,9 +410,20 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				}
 				return
 			}
-			if pendingCrashRetry && m.proc == nil &&
-				m.procGen != m.helperCrash.restartGen {
-				m.rearmHelperRestartLocked()
+			if pendingCrashRetry && m.proc == nil {
+				if m.procGen != m.helperCrash.restartGen {
+					m.rearmHelperRestartLocked()
+				}
+				return
+			}
+			if pendingBringUpRetry && m.proc == nil && !m.bringUpRetry.inProgress {
+				if m.procGen != m.bringUpRetry.gen {
+					m.rearmBringUpRetryLocked(retErr)
+				}
+				return
+			}
+			if stoppedRunningForRestart && m.proc == nil && !m.bringUpRetry.inProgress {
+				m.armBringUpRetryLocked(retErr)
 			}
 			return
 		}
@@ -437,11 +459,13 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 		if err := m.stopForNewGenerationLocked(cfg); err != nil {
 			return err
 		}
+		stoppedRunningForRestart = true
 	}
 	if m.proc != nil {
 		if err := m.stopForNewGenerationLocked(cfg); err != nil {
 			return err
 		}
+		stoppedRunningForRestart = true
 	}
 	m.clearLastStatusLocked()
 	binary, err := openValidatedBinary(cfg.Binary)
@@ -523,6 +547,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 	// parent's copy as soon as Start has handed it to the child.
 	_ = binary.Close()
 	m.cfg = cfg
+	cfgAssigned = true
 	m.proc = cmd
 	m.publishXSKLivenessProvenLocked()
 	// #5838: one waiter per generation, started here and nowhere else. Until
@@ -546,6 +571,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				}
 				slog.Info("userspace dataplane helper started", "pid", cmd.Process.Pid, "socket", cfg.ControlSocket)
 				m.bringUpGen = 0
+				m.clearBringUpRetryTimerLocked()
 				m.notifyHelperSupervisorLocked()
 				return nil
 			}
@@ -986,6 +1012,19 @@ func helperBinaryTrustReason(info os.FileInfo) string {
 }
 
 func (m *Manager) stopLocked() {
+	m.stopInternalLocked(false)
+}
+
+// stopForRestartLocked tears down the running helper ahead of an immediate
+// replacement bring-up (stopForNewGenerationLocked, syncSnapshotLocked). Unlike
+// terminal stopLocked (Close / Teardown / StopHelperForReset), it preserves an
+// open failed-bring-up election-debt episode across the stop-to-respawn so an
+// unarmed replacement restarted again cannot prematurely drop HA debt (#19267).
+func (m *Manager) stopForRestartLocked() {
+	m.stopInternalLocked(true)
+}
+
+func (m *Manager) stopInternalLocked(forRestart bool) {
 	// #5838 follow-up: retire this process generation FIRST — before the
 	// `m.proc == nil` early return below, which is exactly the branch an
 	// intentional stop takes when the helper has already crashed (the crash
@@ -1049,23 +1088,34 @@ func (m *Manager) stopLocked() {
 	}
 	// Capture this before the generation bump: a live child that misses the
 	// readiness deadline is retired as a planned stop, but its inherited
-	// crash-retry verdict must survive for the next retry.
+	// crash-retry or bring-up-retry verdict must survive for the next retry.
+	// Likewise, an internal stop-for-restart while a recovered replacement has
+	// not yet proved forwarding-ready must retain the bring-up debt (#19267).
 	failedCrashRetryBringUp := m.restartAttemptInProgress &&
 		m.helperCrash.LastExitWasCrash && m.bringUpGen != 0 &&
 		m.bringUpGen == m.procGen
+	failedBringUpRetry := m.bringUpGen != 0 && m.bringUpGen == m.procGen &&
+		(m.bringUpRetry.inProgress || m.helperDownBringUpFailed.Load())
+	preserveBringUpRestart := forRestart && m.helperDownBringUpFailed.Load()
 	if !preRetirementCrash || !m.restartAttemptInProgress {
 		m.procGen++
 	}
 	// #18704 review: the liveness tracker's generation ends here too, so
 	// silence recorded against the stopped helper cannot accrue into a wedge
 	// verdict while a planned stop-to-respawn runs.
-	if failedCrashRetryBringUp {
+	if failedCrashRetryBringUp || failedBringUpRetry || preserveBringUpRestart {
 		if m.liveTrack.retireAfterFailedCrashRetry() {
 			// The episode is still unarmed. Re-latch its lock-free half as
 			// well, so the following generation inherits the same verdict.
-			m.helperDownUnexpected.Store(true)
+			if failedCrashRetryBringUp {
+				m.helperDownUnexpected.Store(true)
+			}
+			if failedBringUpRetry || preserveBringUpRestart {
+				m.helperDownBringUpFailed.Store(true)
+			}
 		}
 	} else {
+		m.cancelBringUpRetryLocked()
 		m.liveTrack.retire()
 	}
 	// #18794: this retires the tracker's generation-local evidence, but the

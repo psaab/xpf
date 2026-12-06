@@ -46,6 +46,7 @@ func (m *Manager) noteHelperForwardingReady(gen uint64, now time.Time, status *P
 		return false
 	}
 	m.helperDownUnexpected.Store(false)
+	m.helperDownBringUpFailed.Store(false)
 	return true
 }
 
@@ -112,6 +113,8 @@ func (m *Manager) noteUnexpectedExitGraceLocked(now time.Time) {
 	switch {
 	case m.helperDownUnexpected.Load() || m.liveTrack.exitEpisodeOpen():
 		waive, why = true, "the previous exit's replacement died before forwarding readiness"
+	case m.helperDownBringUpFailed.Load():
+		waive, why = true, "the previous bring-up recovery had not reached forwarding readiness"
 	case prev != nil && now.Sub(*prev) < helperExitCrashLoopWindow:
 		waive, why = true, "another unexpected exit within "+helperExitCrashLoopWindow.String()
 	case m.liveTrack.suspectedNow():
@@ -145,11 +148,22 @@ func (m *Manager) noteUnexpectedExitGraceLocked(now time.Time) {
 // ctrl gate: a spawned but not-yet-serving generation still needs VIP-first
 // demotion (#18794). Called with m.mu held.
 func (m *Manager) handOffExitVerdictLocked(gen uint64, now time.Time) {
-	inherit := m.helperDownUnexpected.Load()
+	unexpected := m.helperDownUnexpected.Load()
+	bringUpFailed := m.helperDownBringUpFailed.Load()
+	inherit := unexpected || bringUpFailed
 	if hook := m.testAfterExitFlagRead; hook != nil {
 		hook()
 	}
-	m.liveTrack.resetWithGrace(gen, now, inherit, m.exitGraceDeadline())
+	grace := m.exitGraceDeadline()
+	var inheritedReason, inheritedLog string
+	if bringUpFailed {
+		grace = time.Time{}
+		if !unexpected {
+			inheritedReason = "first helper generation after a failed bring-up, not yet forwarding-ready and healthy"
+			inheritedLog = "userspace: helper restarted after a failed bring-up; holding election debt until it is forwarding-ready and healthy (#19267)"
+		}
+	}
+	m.liveTrack.resetWithGraceReason(gen, now, inherit, grace, inheritedReason, inheritedLog)
 	m.helperControlGeneration.Store(&helperControlGeneration{gen: gen})
 }
 

@@ -632,6 +632,7 @@ func (m *Manager) applyCompiledSnapshot(
 	// and it is deliberately insensitive to things that must not churn it.
 	processIdentityChangedDuringStartup :=
 		processRestartRequiredDuringStartup(pendingXSKStartup, m.cfg, ucfg)
+	stoppedRunningForRestart := false
 	if publishedPlanChangedDuringStartup || processIdentityChangedDuringStartup {
 		slog.Info(
 			"userspace: restarting helper during XSK startup",
@@ -656,6 +657,7 @@ func (m *Manager) applyCompiledSnapshot(
 		if err := m.stopForNewGenerationLocked(ucfg); err != nil {
 			return result, err
 		}
+		stoppedRunningForRestart = true
 		pendingXSKStartup = false
 		samePlanRefresh = false
 	}
@@ -730,11 +732,24 @@ func (m *Manager) applyCompiledSnapshot(
 		}
 	} else {
 		if err := m.programBootstrapMapsLocked(snap, ucfg); err != nil {
+			if stoppedRunningForRestart && m.proc == nil {
+				m.bringUpBootstrapMapsDirty = true
+				m.armBringUpRetryLocked(err)
+			}
 			return result, err
 		}
 	}
 	if err := m.ensureProcessLocked(ucfg); err != nil {
+		if !samePlanRefresh && m.proc == nil {
+			m.bringUpBootstrapMapsDirty = true
+		}
+		if stoppedRunningForRestart && m.proc == nil {
+			m.armBringUpRetryLocked(err)
+		}
 		return result, err
+	}
+	if !samePlanRefresh {
+		m.bringUpBootstrapMapsDirty = false
 	}
 	if err := m.ensureRequiredSnapshotProtocolLocked(snap); err != nil {
 		// The startup restart branch above may have torn the status loop down

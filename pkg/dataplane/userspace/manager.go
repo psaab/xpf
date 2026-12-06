@@ -260,6 +260,14 @@ type Manager struct {
 	// helperCrash records the last UNEXPECTED helper exit for the operator and
 	// drives the restart backoff. Zero value means "no crash on record".
 	helperCrash HelperCrashRecord
+	// bringUpRetry tracks bounded retry backoff after an intentional restart
+	// stops a running helper and fails to bring up its replacement (#19267).
+	// bringUpBootstrapMapsDirty records that a failed Compile mutated BPF
+	// bootstrap maps for a rejected config, so the next bring-up retry must
+	// reprogram them to match (m.lastSnapshot, m.cfg) before spawning.
+	// Guarded by mu.
+	bringUpRetry              helperBringUpRetryState
+	bringUpBootstrapMapsDirty bool
 	// helperCrashLastAt anchors the quiet window between unexpected exits and
 	// failed supervisor retries. The status loop closes a recovered episode
 	// only after this full interval has passed.
@@ -964,6 +972,12 @@ type Manager struct {
 	// successfully applied with ctrl.Enabled=1. The tracker then carries any
 	// remaining not-ready verdict through health hysteresis.
 	helperDownUnexpected atomic.Bool
+	// #19267: set when an intentional restart (binding-plan mismatch or
+	// Compile replacement) stops a running helper and fails to bring up its
+	// replacement. Raises immediate fail-closed HA election debt (no #18791
+	// grace) until a replacement becomes forwarding-ready or an intentional
+	// teardown cancels the episode.
+	helperDownBringUpFailed atomic.Bool
 	// #18791: the unexpected-exit grace (helper_exit_grace_18791.go): the
 	// monotonic deadline of the current exit's grace (nil = none: debt at
 	// once), why it was waived, and the monotonic time of the last unexpected

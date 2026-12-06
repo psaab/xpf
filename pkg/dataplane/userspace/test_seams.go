@@ -4,6 +4,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/psaab/xpf/pkg/config"
@@ -268,4 +270,107 @@ func NewModeManagerForTest(mode DataplaneMode) *Manager {
 func (m *Manager) HoldMuForTest() (release func()) {
 	m.mu.Lock()
 	return m.mu.Unlock
+}
+
+// BringUpRetryFixtureForTest drives a real Manager through a failed
+// syncSnapshotLocked binding-plan restart so cross-package daemon tests can
+// verify LegacyDataPlaneAdapter -> reassertTransitGate -> cluster RG weights
+// and helper-down demotion surfaces end-to-end without mocks (#19267).
+type BringUpRetryFixtureForTest struct {
+	manager    *Manager
+	mu         sync.Mutex
+	bringUpErr error
+	retries    []func()
+	nextIdx    int
+}
+
+// NewBringUpRetryFixtureForTest builds a Manager with a live supervised
+// stand-in child, a published snapshot whose binding plan differs from the
+// retained snapshot, and a failing restartBringupHook.
+func NewBringUpRetryFixtureForTest(bringUpErr error) (*BringUpRetryFixtureForTest, error) {
+	cmd := exec.Command("sleep", "300")
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	m := New()
+	m.setModeLocked(ModeUserspaceCompat)
+	m.disableCtrlMapHook = &policyRecoveryCtrlMapForTest{
+		value: userspaceCtrlValue{Enabled: 1},
+		have:  true,
+	}
+	f := &BringUpRetryFixtureForTest{
+		manager:    m,
+		bringUpErr: bringUpErr,
+	}
+	m.controlRequestHook = func(req ControlRequest, _ *ProcessStatus) error {
+		if req.Type == "shutdown" && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return nil
+	}
+	m.restartBringupHook = func(config.UserspaceConfig) error {
+		f.mu.Lock()
+		err := f.bringUpErr
+		f.mu.Unlock()
+		return err
+	}
+	m.restartTimerFn = func(_ time.Duration, fn func()) {
+		f.mu.Lock()
+		f.retries = append(f.retries, fn)
+		f.mu.Unlock()
+	}
+	m.mu.Lock()
+	m.proc = cmd
+	m.startHelperSupervisorLocked(cmd)
+	m.publishedSnapshot = 8
+	m.publishedPlanKey = "plan-before-restart"
+	m.xskLivenessProven = true
+	m.lastSnapshot = &ConfigSnapshot{
+		Generation: 9,
+		Userspace:  config.UserspaceConfig{Workers: 2},
+	}
+	m.mu.Unlock()
+	return f, nil
+}
+
+// ManagerForTest returns the fixture's real Manager.
+func (f *BringUpRetryFixtureForTest) ManagerForTest() *Manager {
+	return f.manager
+}
+
+// TriggerBindingPlanRestartForTest runs the real syncSnapshotLocked binding-plan
+// restart path under Manager.mu.
+func (f *BringUpRetryFixtureForTest) TriggerBindingPlanRestartForTest() error {
+	f.manager.mu.Lock()
+	defer f.manager.mu.Unlock()
+	return f.manager.syncSnapshotLocked()
+}
+
+// FireNextRetryForTest invokes the next captured supervisor retry callback
+// synchronously, returning false when no unconsumed retry is pending.
+func (f *BringUpRetryFixtureForTest) FireNextRetryForTest() bool {
+	f.mu.Lock()
+	if f.nextIdx >= len(f.retries) {
+		f.mu.Unlock()
+		return false
+	}
+	fn := f.retries[f.nextIdx]
+	f.nextIdx++
+	f.mu.Unlock()
+	fn()
+	return true
+}
+
+// FireLastRetryForTest re-invokes the most recently captured supervisor retry
+// callback so tests can verify generation fencing after Manager.Close().
+func (f *BringUpRetryFixtureForTest) FireLastRetryForTest() bool {
+	f.mu.Lock()
+	if len(f.retries) == 0 {
+		f.mu.Unlock()
+		return false
+	}
+	fn := f.retries[len(f.retries)-1]
+	f.mu.Unlock()
+	fn()
+	return true
 }

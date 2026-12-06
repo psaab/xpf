@@ -1917,6 +1917,13 @@ func TestRetryDebtRespawnFailureWarns9642(t *testing.T) {
 	}
 	h.m.mu.Unlock()
 	h.stopLoop(t)
+	// #19267: syncSnapshotLocked arms a supervisor bring-up retry timer on
+	// failure; stop it in cleanup so it does not fire after this test exits.
+	t.Cleanup(func() {
+		h.m.mu.Lock()
+		h.m.cancelBringUpRetryLocked()
+		h.m.mu.Unlock()
+	})
 	// No bring-up hook: the real ensureProcessLocked finds no helper binary.
 	h.m.mu.Lock()
 	err := h.m.syncSnapshotLocked()

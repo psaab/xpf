@@ -178,21 +178,24 @@ func (m *Manager) syncSnapshotLocked() error {
 			"fib_generation", m.lastSnapshot.FIBGeneration,
 		)
 		cfg := m.cfg
-		m.stopLocked()
+		m.stopForRestartLocked()
 		bringup := m.ensureProcessLocked
 		if m.restartBringupHook != nil {
 			bringup = m.restartBringupHook
 		}
 		if err := bringup(cfg); err != nil {
-			// No consumer to ensure: m.proc is nil so a tick would exit
-			// immediately, and that exit never clears syncCancel — ensuring
-			// here would wedge the slot stale against every future ensure.
-			// Bring-up retries on the next operator apply (which ensures).
-			// This boundary is terminal for the tick: log it at Warn every
-			// time (not rate-limited, not Debug) with the debt state, so a
-			// wedged helper + dead loop is never a silent outage.
+			// #19267: do not ensureStatusLoopLocked with m.proc == nil (its
+			// immediate exit never clears syncCancel and would wedge every
+			// future ensure), but arm a bounded supervisor bring-up retry and
+			// publish HA election debt immediately so the node neither sits
+			// helper-down with no recovery owner nor holds HA weight 255 with
+			// transit closed.
+			m.armBringUpRetryLocked(err)
 			slog.Warn("userspace: helper restart for binding plan change failed; no status-loop consumer until bring-up is retried",
-				"retry_debt", m.snapshotRetryDebtLocked(), "err", err)
+				"retry_debt", m.snapshotRetryDebtLocked(),
+				"retry_attempt", m.bringUpRetry.attempts,
+				"next_retry", m.bringUpRetry.nextRetry,
+				"err", err)
 			return fmt.Errorf("restart userspace helper for binding plan change: %w", err)
 		}
 		// #9642: stopLocked tore the status loop down and the respawn does not

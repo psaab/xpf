@@ -259,7 +259,35 @@ func helperRestartDelay(attempt int) time.Duration {
 	return d
 }
 
-// scheduleRestartTimer arms fn to run after d.
+// helperBringUpRetryState tracks bounded retry backoff after an intentional
+// restart (binding-plan change in syncSnapshotLocked, or a Compile restart
+// after stopForNewGenerationLocked) stops a running helper and fails to bring
+// up its replacement (#19267). Kept separate from helperCrash so ordinary
+// bring-up failures preserve #18394 crash-exit accounting while still giving
+// the node a durable retry owner and HA election debt.
+type helperBringUpRetryState struct {
+	active     bool
+	inProgress bool
+	gen        uint64
+	attempts   int
+	nextRetry  time.Time
+	timer      *time.Timer
+}
+
+// helperBringUpRetryDelay is the backoff for a failed-bring-up retry attempt
+// (1-based). Unlike an isolated crash of a previously healthy helper (whose
+// first retry is immediate, #18707), bring-up just failed here, so attempt 1
+// starts at helperRestartBackoffBase and doubles up to
+// helperRestartBackoffMax.
+func helperBringUpRetryDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	return helperRestartDelay(attempt + 1)
+}
+
+// scheduleRestartTimer arms fn to run after d and returns the underlying timer
+// when production time.AfterFunc is used (nil when the test seam is installed).
 //
 // It is a per-Manager field rather than a package var deliberately: a package
 // var is shared by every Manager in the process, so a supervisor goroutine from
@@ -267,12 +295,12 @@ func helperRestartDelay(attempt int) time.Duration {
 // appending a phantom restart to a slice that test is asserting on, from a
 // goroutine that does not hold that test's lock. That is a cross-test mutation
 // channel and a data race at the same time. Production leaves it nil.
-func (m *Manager) scheduleRestartTimer(d time.Duration, fn func()) {
+func (m *Manager) scheduleRestartTimer(d time.Duration, fn func()) *time.Timer {
 	if m.restartTimerFn != nil {
 		m.restartTimerFn(d, fn)
-		return
+		return nil
 	}
-	time.AfterFunc(d, fn)
+	return time.AfterFunc(d, fn)
 }
 
 // startHelperSupervisorLocked allocates the next process generation for cmd and
@@ -374,6 +402,10 @@ func (m *Manager) handleUnexpectedHelperExitLocked(g *helperGeneration) {
 		control.departed.Store(true)
 	}
 	m.helperDownUnexpected.Store(true)
+	// Crash supervision now owns recovery and election debt (with grace already
+	// waived above if liveTrack was suspected from a prior bring-up failure).
+	m.clearBringUpRetryTimerLocked()
+	m.helperDownBringUpFailed.Store(false)
 	// The Prometheus counter is per unexpected exit, not per completed
 	// episode; otherwise a persistent loop inside the quiet window is silent.
 	m.helperCrashUnexpectedExitsTotal++
@@ -460,7 +492,7 @@ func (m *Manager) scheduleHelperRestartLocked(gen uint64) {
 	m.helperCrash.NextRestart = time.Now().Add(delay)
 	slog.Warn("userspace dataplane helper restart scheduled",
 		"attempt", m.helperCrash.Restarts, "delay", delay)
-	m.scheduleRestartTimer(delay, func() { m.restartHelperAfterCrash(gen) })
+	_ = m.scheduleRestartTimer(delay, func() { m.restartHelperAfterCrash(gen) })
 }
 
 // rearmHelperRestartLocked preserves an already-counted crash attempt while
@@ -476,8 +508,137 @@ func (m *Manager) rearmHelperRestartLocked() {
 	m.helperCrash.NextRestart = time.Now().Add(delay)
 	slog.Warn("userspace dataplane helper crash retry re-armed after bring-up failure",
 		"attempt", m.helperCrash.Restarts, "delay", delay, "generation", gen)
-	m.scheduleRestartTimer(delay, func() { m.restartHelperAfterCrash(gen) })
+	_ = m.scheduleRestartTimer(delay, func() { m.restartHelperAfterCrash(gen) })
 	m.notifyHelperSupervisorLocked()
+}
+
+// bringUpRetryLoopingLocked reports whether an armed bring-up retry after an
+// intentional restart has saturated its backoff cap (#19267).
+func (m *Manager) bringUpRetryLoopingLocked() bool {
+	return m.bringUpRetry.active &&
+		(m.bringUpRetry.gen == m.procGen || m.bringUpRetry.inProgress || m.bringUpGen != 0) &&
+		helperBringUpRetryDelay(m.bringUpRetry.attempts) >= helperRestartBackoffMax
+}
+
+// armBringUpRetryLocked records that an intentional restart stopped a running
+// helper and failed to bring up its replacement (#19267). It raises immediate
+// fail-closed HA election debt (no #18791 grace: bring-up already failed) and
+// arms a bounded-backoff supervisor retry fenced on m.procGen so the helper
+// recovers automatically without waiting for a manual operator apply.
+func (m *Manager) armBringUpRetryLocked(err error) {
+	if m.proc != nil {
+		return
+	}
+	if m.bringUpRetry.active && m.bringUpRetry.gen == m.procGen {
+		return
+	}
+	m.helperDownBringUpFailed.Store(true)
+	m.scheduleBringUpRetryLocked(m.bringUpRetry.attempts+1, err)
+}
+
+// rearmBringUpRetryLocked re-fences an already-armed bring-up retry onto the
+// current process generation without advancing its attempt count when an
+// intervening Compile bring-up retires the generation carrying the retry.
+func (m *Manager) rearmBringUpRetryLocked(err error) {
+	if !m.bringUpRetry.active || m.proc != nil {
+		return
+	}
+	m.helperDownBringUpFailed.Store(true)
+	attempts := m.bringUpRetry.attempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	m.scheduleBringUpRetryLocked(attempts, err)
+}
+
+func (m *Manager) scheduleBringUpRetryLocked(attempt int, err error) {
+	if m.bringUpRetry.timer != nil {
+		m.bringUpRetry.timer.Stop()
+		m.bringUpRetry.timer = nil
+	}
+	gen := m.procGen
+	delay := helperBringUpRetryDelay(attempt)
+	m.bringUpRetry = helperBringUpRetryState{
+		active:    true,
+		gen:       gen,
+		attempts:  attempt,
+		nextRetry: time.Now().Add(delay),
+	}
+	slog.Warn("userspace dataplane helper bring-up retry scheduled (#19267)",
+		"attempt", attempt, "delay", delay, "generation", gen, "err", err)
+	m.bringUpRetry.timer = m.scheduleRestartTimer(delay, func() {
+		m.retryHelperBringUp(gen)
+	})
+	m.notifyHelperSupervisorLocked()
+}
+
+// clearBringUpRetryTimerLocked stops any pending bring-up retry timer and
+// clears the retry record while keeping helperDownBringUpFailed latched until
+// the replacement proves forwarding-ready.
+func (m *Manager) clearBringUpRetryTimerLocked() {
+	if m.bringUpRetry.timer != nil {
+		m.bringUpRetry.timer.Stop()
+	}
+	m.bringUpRetry = helperBringUpRetryState{}
+}
+
+// cancelBringUpRetryLocked cancels any pending bring-up retry and clears its
+// election-debt latch on a terminal intentional teardown (Close / Teardown /
+// StopHelperForReset / stopLocked outside a restart or failed bring-up).
+func (m *Manager) cancelBringUpRetryLocked() {
+	m.clearBringUpRetryTimerLocked()
+	m.bringUpBootstrapMapsDirty = false
+	m.helperDownBringUpFailed.Store(false)
+}
+
+// retryHelperBringUp retries helper bring-up after a failed intentional
+// restart (#19267). Mirrors restartHelperAfterCrash: restores BPF bootstrap
+// maps if a failed Compile dirtied them, runs ordinary bring-up against
+// current m.cfg, re-arms with exponential backoff on failure, and on success
+// resumes the status loop immediately so the pending snapshot is republished
+// while election debt remains held until forwarding-ready.
+func (m *Manager) retryHelperBringUp(gen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.bringUpRetry.active || m.bringUpRetry.gen != gen || m.procGen != gen || m.proc != nil {
+		return
+	}
+	m.bringUpRetry.timer = nil
+	m.bringUpRetry.inProgress = true
+	attempts := m.bringUpRetry.attempts
+	if m.bringUpBootstrapMapsDirty && m.lastSnapshot != nil {
+		if err := m.programBootstrapMapsLocked(m.lastSnapshot, m.cfg); err != nil {
+			m.bringUpRetry.inProgress = false
+			slog.Error("userspace dataplane helper bring-up retry failed to reprogram bootstrap maps; will retry (#19267)",
+				"attempt", attempts, "err", err)
+			if m.proc == nil && m.bringUpRetry.active {
+				m.scheduleBringUpRetryLocked(attempts+1, err)
+			}
+			return
+		}
+		m.bringUpBootstrapMapsDirty = false
+	}
+	bringup := m.ensureProcessLocked
+	if m.restartBringupHook != nil {
+		bringup = m.restartBringupHook
+	}
+	err := bringup(m.cfg)
+	m.bringUpRetry.inProgress = false
+	if err != nil {
+		slog.Error("userspace dataplane helper bring-up retry failed; will retry (#19267)",
+			"attempt", attempts, "err", err)
+		if m.proc == nil && m.bringUpRetry.active {
+			m.scheduleBringUpRetryLocked(attempts+1, err)
+		}
+		return
+	}
+	slog.Info("userspace dataplane helper recovered after failed bring-up (#19267)",
+		"attempts", attempts)
+	m.clearBringUpRetryTimerLocked()
+	m.notifyHelperSupervisorLocked()
+	if m.proc != nil {
+		m.ensureStatusLoopFirstPassNowLocked()
+	}
 }
 
 // completeHelperCrashRecoveryLocked ends the current episode after ordinary
@@ -574,7 +735,8 @@ func (m *Manager) publishHelperSupervisorStateLocked() {
 		running:    m.proc != nil && m.proc.Process != nil,
 	}
 	if !state.running {
-		state.crashLooping = m.procGen == m.helperCrash.restartGen && m.helperCrash.CrashLooping()
+		crashLoop := m.procGen == m.helperCrash.restartGen && m.helperCrash.CrashLooping()
+		state.crashLooping = crashLoop || m.bringUpRetryLoopingLocked()
 	}
 	m.helperSupervisorState.Store(state)
 	m.publishXSKLivenessProvenLocked()

@@ -1131,8 +1131,42 @@ would blackhole every flow handed to it.
   `helperWedgeClearAfter` (5 s). Before #18697 a single restart kept weight 255
   on the premise that it is short. On tcp one post-kill restart took 227 s with
   node0 primary and transit dead (#18696). An intentional stop or respawn (a
-  plan-key change, an operator stop) keeps the F2 pass-through: it neither
-  installs nor wipes arm debt, so a config commit does not move the RGs.
+  plan-key change, an operator stop) keeps the F2 pass-through while the
+  stop-to-respawn succeeds: it neither installs nor wipes arm debt, so a
+  healthy config commit does not move the RGs.
+- **Failed bring-up after an intentional stop (#19267).** If an intentional
+  restart stops a running helper (`syncSnapshotLocked` binding-plan mismatch,
+  `stopForNewGenerationLocked` in `applyCompiledSnapshot`, or replacement
+  restart inside `ensureProcessLocked`) and replacement bring-up fails with
+  `m.proc == nil`, the node no longer sits helper-down on the F2 pass-through
+  with no retry owner:
+  - `armBringUpRetryLocked` immediately sets the lock-free
+    `helperDownBringUpFailed` latch (no #18791 restart grace: bring-up already
+    failed) so `HelperElectionNotReady()`, `HelperElectionReason()`, and
+    `HelperControlUnresponsive()` report not-ready/unresponsive at once,
+    waking the daemon transit gate to install arm debt (weight 1) and enabling
+    VIP-first HA demotion;
+  - a bounded-backoff supervisor retry (`helperBringUpRetryDelay`:
+    `helperRestartBackoffBase` doubling up to `helperRestartBackoffMax`, fenced
+    on `m.procGen`) automatically retries bring-up against current `m.cfg` and
+    resumes `statusLoop` immediately (`ensureStatusLoopFirstPassNowLocked`) on
+    recovery, preserving `#18394` crash-exit accounting (`HelperCrashExitCount`
+    and `HelperCrashRecord.LastExitWasCrash` stay untouched);
+  - once repeated bring-up retries saturate `helperRestartBackoffMax`,
+    `HelperSupervisorState()` reports `(running=false, crashLooping=true)` so
+    even a non-preempt HA incumbent resigns its data RGs (RG0 excluded);
+  - on recovery, the replacement inherits the not-ready verdict through
+    `handOffExitVerdictLocked` until `noteHelperForwardingReady` proves
+    `ctrl=1`, XSK liveness, and BPF-ready bindings and healthy hysteresis
+    clears it. Internal restart stops (`stopForRestartLocked`, used by
+    `stopForNewGenerationLocked` and `syncSnapshotLocked`) preserve an open
+    bring-up debt episode across a subsequent restart of an unarmed
+    replacement; failed `ensureProcessLocked` bring-ups restore `m.cfg` and
+    failed `applyCompiledSnapshot` restarts mark `bringUpBootstrapMapsDirty`
+    so `retryHelperBringUp` reprograms bootstrap maps to match
+    `(m.lastSnapshot, m.cfg)` before spawning; only terminal teardowns
+    (`Close`, `Teardown`, `StopHelperForReset`, `stopLocked`) cancel the retry
+    timer and clear the bring-up debt cleanly.
 - **Restart grace on the exit debt (#18791).** The exit raises debt at the end
   of `helperExitGrace` (2.5 s) if the replacement has not become
   forwarding-ready by then. Readiness requires `ForwardingArmed`, successful

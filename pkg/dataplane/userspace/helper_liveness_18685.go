@@ -206,6 +206,10 @@ func (t *helperLivenessTracker) reset(gen uint64, now time.Time, inheritNotReady
 // episode with no debt. A zero or past graceUntil raises it at once, as reset
 // does.
 func (t *helperLivenessTracker) resetWithGrace(gen uint64, now time.Time, inheritNotReady bool, graceUntil time.Time) {
+	t.resetWithGraceReason(gen, now, inheritNotReady, graceUntil, "", "")
+}
+
+func (t *helperLivenessTracker) resetWithGraceReason(gen uint64, now time.Time, inheritNotReady bool, graceUntil time.Time, inheritedReason, inheritedLog string) {
 	t.mu.Lock()
 	defer t.unlockAndFlush()
 	t.gen = gen
@@ -231,9 +235,15 @@ func (t *helperLivenessTracker) resetWithGrace(gen uint64, now time.Time, inheri
 			args: []any{"generation", gen, "grace_left", graceUntil.Sub(now).Round(10 * time.Millisecond).String()}})
 	} else if inheritNotReady {
 		t.suspectedSince = now
-		t.reason = "first helper generation after an unexpected exit, not yet forwarding-ready and healthy"
+		if inheritedReason == "" {
+			inheritedReason = "first helper generation after an unexpected exit, not yet forwarding-ready and healthy"
+		}
+		if inheritedLog == "" {
+			inheritedLog = "userspace: helper restarted after an unexpected exit; holding election debt until it is forwarding-ready and healthy (#18697)"
+		}
+		t.reason = inheritedReason
 		t.pendingLogs = append(t.pendingLogs, trackerLog{warn: true,
-			msg:  "userspace: helper restarted after an unexpected exit; holding election debt until it is forwarding-ready and healthy (#18697)",
+			msg:  inheritedLog,
 			args: []any{"generation", gen}})
 	}
 	t.healthySince, t.healthyTrips = time.Time{}, 0
@@ -689,7 +699,11 @@ func (m *Manager) HelperElectionNotReady() bool {
 	// #18791: inside the unexpected-exit grace the exit alone raises nothing;
 	// the replacement may still become forwarding-ready in time. The wedge
 	// verdict is unchanged.
-	return (m.helperDownUnexpected.Load() && !m.exitGraceOpen(now)) || m.liveTrack.wedgeSuspected(now)
+	// #19267: a failed bring-up after an intentional stop raises debt at once
+	// with no grace because bring-up has already failed and transit is closed.
+	return m.helperDownBringUpFailed.Load() ||
+		(m.helperDownUnexpected.Load() && !m.exitGraceOpen(now)) ||
+		m.liveTrack.wedgeSuspected(now)
 }
 
 // HelperElectionReason explains HelperElectionNotReady for log lines (#18701).
@@ -697,6 +711,9 @@ func (m *Manager) HelperElectionNotReady() bool {
 func (m *Manager) HelperElectionReason() string {
 	if m == nil {
 		return ""
+	}
+	if m.helperDownBringUpFailed.Load() {
+		return "helper bring-up failed after intentional stop; replacement not yet forwarding-ready"
 	}
 	if m.helperDownUnexpected.Load() && !m.exitGraceOpen(time.Now()) {
 		if why := m.exitGraceWaiveReason.Load(); why != nil {
@@ -708,15 +725,15 @@ func (m *Manager) HelperElectionReason() string {
 }
 
 // HelperControlUnresponsive reports that the helper's control socket is not
-// answering: the unexpected-exit generation is absent or has not answered yet,
-// or control requests have gone unanswered for the demote span. An unarmed but
-// responsive replacement still takes the VIP-first path without being mistaken
-// for a silent control socket. Never takes m.mu.
+// answering: the unexpected-exit or failed-bring-up generation is absent or
+// has not answered yet, or control requests have gone unanswered for the
+// demote span. An unarmed but responsive replacement still takes the VIP-first
+// path without being mistaken for a silent control socket. Never takes m.mu.
 func (m *Manager) HelperControlUnresponsive() bool {
 	if m == nil {
 		return false
 	}
-	if m.helperDownUnexpected.Load() {
+	if m.helperDownUnexpected.Load() || m.helperDownBringUpFailed.Load() {
 		g := m.helperControlGeneration.Load()
 		if g == nil || g.departed.Load() || !g.answered.Load() {
 			return true
