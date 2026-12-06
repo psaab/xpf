@@ -229,6 +229,18 @@ func (db *DB) WriteActiveMarker(tree *config.ConfigTree, committed bool) error {
 	return db.writeTreeMarked(db.activePath(), tree, committed)
 }
 
+// DeleteActive durably removes active.json (#19261). Absent is not an error;
+// removal routes through fsatomic.RemoveDurable so the parent directory is
+// fsynced (matching DeleteConfirm, #4864/#17283). Used when a commit-confirmed
+// rollback restores a #10297 absent-active fail-closed state so a restart does
+// not load a materialized committed-empty active.json into bootClassNormal.
+func (db *DB) DeleteActive() error {
+	if _, err := fsatomic.RemoveDurable(db.activePath()); err != nil {
+		return fmt.Errorf("delete active config: %w", err)
+	}
+	return nil
+}
+
 // confirmRecord is the persisted pending commit-confirmed state (#4577). It
 // survives a daemon crash/reboot INSIDE the confirm window so the
 // auto-rollback safety hatch is not silently lost: the in-memory
@@ -256,6 +268,13 @@ type confirmRecord struct {
 	// state (committed=0 marker), matching the in-memory PromoteRollback
 	// #1922 Item 1b path — not persist an operator-committed-empty config.
 	FirstCommit bool `json:"first_commit"`
+	// PrevAbsent records that the commit-confirmed window was armed out of a
+	// #10297 absent-active fail-closed state (active.json was absent while
+	// rollback/.configdb markers survived, #19261). PrevTree holds only an
+	// empty placeholder tree, NOT an operator-committed empty config; rollback
+	// must durably remove active.json and keep compiled=nil /
+	// ErrConfigAbsentWithHistory rather than writing a committed-empty DB.
+	PrevAbsent bool `json:"prev_absent,omitempty"`
 	// GuardedHash binds this record to the still-UNCONFIRMED config it guards —
 	// the sha256 of the active tree's Format() text at arm time (#5835). On boot
 	// recovery, if the loaded active config's hash differs, a later commit /

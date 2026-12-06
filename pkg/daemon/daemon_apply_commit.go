@@ -424,6 +424,7 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	if err != nil {
 		return nil, err
 	}
+	d.failClosedBootstrapConfirmGen.Store(0)
 	var promotedGen uint64
 	var appliedDigest string
 	if d.store != nil {
@@ -879,6 +880,7 @@ func (d *Daemon) syncAndApplyWithAncestry(
 		// there is no active-config session state to invalidate.
 		return compiled, nil
 	}
+	d.failClosedBootstrapConfirmGen.Store(0)
 	// #5840: fail closed on a peer-synced standalone<->cluster transition.
 	// SyncApplyGated above has already promoted the accepted peer config to
 	// active (the store converges with the peer — no divergence, matching the
@@ -1156,6 +1158,7 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	// and falsely clears one whose true target is unappliable.
 	var peerSnapshotAuth *peerSnapshotProtocolAuthorization
 	var rollbackConfirmGen uint64
+	var armedFromFailClosedBootstrapNilTarget bool
 	oldActive, compiled, err := d.commitWithGenBinding(
 		discardGen,
 		func(gen uint64, cand *config.Config) error {
@@ -1228,7 +1231,22 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 			// for this target (representability is feed-aware).
 			rollbackTarget, rollbackPending, rollbackFirst, confirmGen := d.store.RollbackTargetForArm()
 			rollbackConfirmGen = confirmGen
-			if !rollbackFirst && rollbackTarget == nil {
+			// #19261: fail-closed bootstrap after a compile-failed present DB
+			// (#1960 / #6538) or an absent DB with surviving history (#10297)
+			// leaves everCommitted=true and compiled=nil while plain `commit`
+			// is refused for bootstrap. There is no compiled prior active
+			// config to pre-flight or restore; if the recovery window times
+			// out, executeConfirmedRollback handles prevCfg==nil with
+			// firstCommitRollback=false by returning to bootstrap without
+			// clearing everCommitted. Allow that exact provenance — and a
+			// nested extension of the same armed window generation — while
+			// keeping #17695's nil non-first target refusal fail-closed for
+			// every other non-bootstrap arm.
+			failClosedBootstrapNilTarget := !rollbackFirst && rollbackTarget == nil &&
+				((!rollbackPending && d.inBootstrap()) ||
+					(rollbackPending && confirmGen != 0 && confirmGen == d.failClosedBootstrapConfirmGen.Load()))
+			armedFromFailClosedBootstrapNilTarget = failClosedBootstrapNilTarget
+			if !rollbackFirst && rollbackTarget == nil && !failClosedBootstrapNilTarget {
 				switch {
 				case rollbackPending:
 					return fmt.Errorf("commit confirmed rollback target invariant: pending non-first window has no retained target")
@@ -1254,7 +1272,7 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 			// too. Outside that provenance the gate is unchanged. On a
 			// nested arm the #16668 target resolution above stands: the
 			// refused target is the retained one, not the active config.
-			if !rollbackFirst && !(d.inBootstrap() && d.bootstrapFromRefusedRollback.Load()) {
+			if !rollbackFirst && !failClosedBootstrapNilTarget && !(d.inBootstrap() && d.bootstrapFromRefusedRollback.Load()) {
 				if rerr := rollbackTargetAppliablePreflight(rollbackTarget, d.feedSnapshotsForConfig(rollbackTarget)); rerr != nil {
 					return rerr
 				}
@@ -1270,6 +1288,16 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	)
 	if err != nil {
 		return nil, err
+	}
+	if armedFromFailClosedBootstrapNilTarget {
+		newTarget, stillPending, newFirst, armedConfirmGen := d.store.RollbackTargetForArm()
+		if stillPending && !newFirst && newTarget == nil {
+			d.failClosedBootstrapConfirmGen.Store(armedConfirmGen)
+		} else {
+			d.failClosedBootstrapConfirmGen.Store(0)
+		}
+	} else {
+		d.failClosedBootstrapConfirmGen.Store(0)
 	}
 	var promotedGen uint64
 	var appliedDigest string
@@ -1436,6 +1464,7 @@ func (d *Daemon) executeConfirmedRollback(gen uint64) {
 		// pending rollback target — nothing happened, nothing to apply.
 		return
 	}
+	d.failClosedBootstrapConfirmGen.Store(0)
 	applyTarget := prevCfg
 	if prevCfg != nil && prevCfg == sampledTarget && refreshedTarget != nil {
 		applyTarget = refreshedTarget

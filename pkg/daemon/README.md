@@ -284,7 +284,16 @@ identifies a bootstrap rollback; after a first-commit rollback and restart,
 `Store.Load` can compile the never-committed empty tree to a non-nil config
 (#7291). Such a first-commit target is omitted from rollback-specific gates,
 while the candidate's device-map gate still runs. A missing target is refused
-for any non-first transaction.
+for any non-first transaction outside fail-closed bootstrap recovery (#19261):
+after a compile-failed active DB (#1960/#6538) or an absent active DB with
+surviving history (#10297), `everCommitted` is true while `compiled` is nil
+and plain `commit` is refused for bootstrap, so `commit confirmed` (and nested
+extensions of the exact armed generation recorded in
+`failClosedBootstrapConfirmGen`, re-hydrated across restart via
+`Store.RecoveredUncompiledConfirmGen`) permits the nil target while keeping
+candidate pre-flights active and returning to bootstrap on timeout without
+clearing `everCommitted` (and for `#10297`, removing `active.json` via
+`PrevAbsent` so restarts continue to return `ErrConfigAbsentWithHistory`).
 
 The rollback-target refusal is deliberately narrow: only `commit confirmed` is
 subject to it. Plain `commit` remains available to make a correction permanent.
@@ -305,6 +314,11 @@ confirms through the same session between the retained-target pre-flight and
 promotion, and covers both fresh-store nil and post-restart non-nil first-commit
 bootstrap targets; the configstore-level generation refusal is pinned in
 `pkg/configstore/confirm_target_17695_test.go`,
+`failclosed_bootstrap_commit_exit_19261_test.go` and
+`pkg/configstore/failclosed_bootstrap_confirm_19261_test.go` (in-band
+`commit confirmed` exit, restart-while-pending extension, and timeout/crash
+rollback preservation for `#1960`, `#6538`, and `#10297`, plus `#17695`
+non-bootstrap nil-target non-regression),
 `peer_snapshot_commit_confirmed_10782_test.go` (incompatible-peer refusal
 before promotion plus capable-peer and disconnected-peer controls),
 `rollback_target_mirror_9588_test.go` (one tolerant-compiled row per refusal

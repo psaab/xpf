@@ -121,6 +121,7 @@ func (s *Store) Load() error {
 		if s.absentActiveHasRecoveryMarkers() {
 			s.everCommitted = true
 			s.persistMarkerCommitted = true
+			s.activeAbsent = true
 			if err := s.migrateRescueAPIAuthSecrets(); err != nil {
 				return err
 			}
@@ -143,6 +144,7 @@ func (s *Store) Load() error {
 		// No persisted marker: this is a never-booted store. A saved rescue
 		// may be validated as a file-only recovery source before the daemon
 		// considers day-0 import; invalid rescue remains an ordinary fresh boot.
+		s.activeAbsent = false
 		if err := s.migrateRescueAPIAuthSecrets(); err != nil {
 			return err
 		}
@@ -155,6 +157,7 @@ func (s *Store) Load() error {
 	// field) reads committed=true (migration rule C3), so an upgrade never
 	// misclassifies an existing active config into bootstrap.
 	s.everCommitted = committed
+	s.activeAbsent = false
 	// Seed the degraded-retry marker from the on-disk state too (Copilot
 	// finding): if Load reads a never-committed DB (committed=0) and a later
 	// persist failure triggers the #1799 retry loop BEFORE any commit/sync
@@ -1248,6 +1251,7 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 			s.publishActiveLocked() // #9905: publish the new active snapshot
 			s.persistMarkerCommitted = false
 			s.everCommitted = false
+			s.activeAbsent = false
 			if sentinelErr != nil {
 				// Keep the durable FIRST active marker untouched until retry
 				// has made the clock-independent confirm sentinel durable.
@@ -1255,6 +1259,19 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 			} else {
 				perr = s.writeActiveMarker(prevTree, false)
 			}
+		} else if rec.PrevAbsent {
+			// #19261: this expired window was armed out of a #10297 absent-active
+			// fail-closed state. Reverting must remove active.json and keep
+			// compiled=nil / ErrConfigAbsentWithHistory rather than writing an
+			// empty committed=1 active.json that boots into bootClassNormal.
+			s.active = &config.ConfigTree{}
+			s.compiled = nil
+			s.publishActiveLocked() // #9905: publish the new active snapshot
+			s.persistMarkerCommitted = true
+			s.everCommitted = true
+			s.activeAbsent = true
+			perr = s.deleteActive()
+			recoverErr = ErrConfigAbsentWithHistory
 		} else {
 			compiled, cerr := s.compileTreeLenient(prevTree)
 			if cerr != nil {
@@ -1279,6 +1296,7 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 			s.publishActiveLocked() // #9905: publish the new active snapshot
 			s.persistMarkerCommitted = true
 			s.everCommitted = true
+			s.activeAbsent = false
 			perr = s.writeActive(prevTree)
 		}
 		// #5473: confirm.json removal is a DURABLE transition. Remove the
@@ -1294,11 +1312,13 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 		} else {
 			s.persistDegraded = false
 			s.confirmResolvePendingPersist = false
-			// #14578: boot recovery rewrote active.json (new inode) without
-			// shifting history; rebind rollback-meta.json or the NEXT restart
-			// tombstones the ladder. History was loaded at the top of Load, so
-			// s.history already holds the on-disk slots (tombstones included).
-			s.rebindRollbackMetadataLocked()
+			if !rec.PrevAbsent {
+				// #14578: boot recovery rewrote active.json (new inode) without
+				// shifting history; rebind rollback-meta.json or the NEXT restart
+				// tombstones the ladder. History was loaded at the top of Load, so
+				// s.history already holds the on-disk slots (tombstones included).
+				s.rebindRollbackMetadataLocked()
+			}
 			// #16492: the durable boot-recovery rollback supersedes a
 			// deferred api-auth migration; retire its staging record.
 			s.retireSupersededAPIAuthMigrationStaging()
@@ -1368,7 +1388,8 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 	// NOT be re-derived from confirmPrevCfg below, which goes nil on a compile
 	// failure too.
 	s.confirmPrevFirst = rec.FirstCommit
-	if rec.FirstCommit {
+	s.confirmPrevAbsent = rec.PrevAbsent
+	if rec.FirstCommit || rec.PrevAbsent {
 		s.confirmPrevCfg = nil
 	} else {
 		compiled, cerr := s.compileTreeLenient(prevTree)
@@ -1411,6 +1432,12 @@ func (s *Store) writeActive(tree *config.ConfigTree) error {
 		return s.writeActiveFn(tree)
 	}
 	return s.db.WriteActive(tree)
+}
+
+// deleteActive durably removes active.json when restoring a #10297
+// absent-active fail-closed state (#19261). Caller holds s.mu.
+func (s *Store) deleteActive() error {
+	return s.db.DeleteActive()
 }
 
 // writeActiveMarker persists tree as the on-disk active config with an
@@ -1816,26 +1843,34 @@ func (s *Store) retryActiveConfigPersistLocked(backoff time.Duration) {
 	if s.persistDegraded && s.persistRefusedTree != s.active &&
 		s.firstCommitRecoveryIntent == nil {
 		// #1922: re-write with the marker the failing path requested
-		// (committed=false only for a first-commit rollback). For every
-		// other path persistMarkerCommitted is true, so this matches the
-		// pre-#1922 committed=1 write exactly.
-		if err := s.writeActiveMarker(s.active, s.persistMarkerCommitted); err == nil {
+		// (committed=false only for a first-commit rollback). #19261: when
+		// restoring a #10297 absent-active fail-closed state, retry removing
+		// active.json instead of materializing an empty committed DB.
+		var err error
+		if s.activeAbsent {
+			err = s.deleteActive()
+		} else {
+			err = s.writeActiveMarker(s.active, s.persistMarkerCommitted)
+		}
+		if err == nil {
 			s.reconcilePersistedUnsharedLocked() // #15142: replacement now durable
 			s.persistDegraded = false
-			// #14578: the retry just created a new active.json inode. If the
-			// original writer was a commit/sync, its saveRollbackFiles already
-			// bound that generation — but a rollback/boot-recovery heal binds
-			// nothing, and even a commit heal races a newer active rewrite.
-			// Rebinding unconditionally is idempotent (history unchanged,
-			// generation bumps) and guarantees sidecar matches disk.
-			if s.rollbackPersistDelayed {
-				// #15190: the failed SyncApply deferred its shifted
-				// rollback save; the synced config is now durable, so
-				// persist the shifted ladder (clears the flag on
-				// success; a failure sets rollbackPersistDegraded).
-				s.saveRollbackFiles()
-			} else {
-				s.rebindRollbackMetadataLocked()
+			if !s.activeAbsent {
+				// #14578: the retry just created a new active.json inode. If the
+				// original writer was a commit/sync, its saveRollbackFiles already
+				// bound that generation — but a rollback/boot-recovery heal binds
+				// nothing, and even a commit heal races a newer active rewrite.
+				// Rebinding unconditionally is idempotent (history unchanged,
+				// generation bumps) and guarantees sidecar matches disk.
+				if s.rollbackPersistDelayed {
+					// #15190: the failed SyncApply deferred its shifted
+					// rollback save; the synced config is now durable, so
+					// persist the shifted ladder (clears the flag on
+					// success; a failure sets rollbackPersistDegraded).
+					s.saveRollbackFiles()
+				} else {
+					s.rebindRollbackMetadataLocked()
+				}
 			}
 			// #16492: the healed generation is now durable with its
 			// sidecar rebound (or its deferred ladder saved); retire a

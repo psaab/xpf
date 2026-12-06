@@ -467,6 +467,15 @@ func (d *Daemon) loadAndBootstrapConfig() (bool, error) {
 		// nil error: absent DB (start-fresh) or a valid loaded config.
 	}
 	firstCommitTeardownOwed = d.store.FirstCommitTeardownOwed()
+	// #19261: if Store.Load re-armed a pending non-first commit-confirmed
+	// window whose rollback target has no compiled config (uncompilable
+	// #1960/#6538 PrevTree or #10297 PrevAbsent), re-hydrate its armed
+	// generation so a nested commit-confirmed extension stays allowed after
+	// restart while keeping #17695's nil-target invariant fail-closed for
+	// every other non-bootstrap arm.
+	if gen, ok := d.store.RecoveredUncompiledConfirmGen(); ok {
+		d.failClosedBootstrapConfirmGen.Store(gen)
+	}
 
 	// #10297: an absent active.json with surviving rollback markers is
 	// another fail-closed case; importing xpf.conf would clobber history.

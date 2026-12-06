@@ -283,6 +283,7 @@ func (d *Daemon) confirmRollbackTargetHandledAtFire(
 		// Superseded between the check and the promotion; nothing to do.
 		return true
 	}
+	d.failClosedBootstrapConfirmGen.Store(0)
 	// #16665: record the provenance so the commit gates can distinguish
 	// this already-committed safe state (plain commit allowed; #6707
 	// gate skipped) from a generic first-takeover bootstrap.

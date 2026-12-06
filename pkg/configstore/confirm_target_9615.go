@@ -90,6 +90,22 @@ func (s *Store) RecoveredConfirmWindow() (target *config.Config, first bool, dea
 	return s.confirmPrevCfg, s.confirmPrevFirst, s.confirmDeadline, true
 }
 
+// RecoveredUncompiledConfirmGen reports the confirmGen of a boot-recovered
+// pending non-first window whose rollback target has no compiled config
+// (an uncompilable #1960/#6538 PrevTree or a #10297 PrevAbsent target), or
+// (0, false) otherwise (#19261).
+func (s *Store) RecoveredUncompiledConfirmGen() (uint64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.confirmRecovered || s.confirmTimer == nil || s.confirmPrevTree == nil {
+		return 0, false
+	}
+	if s.confirmPrevFirst || s.confirmPrevCfg != nil {
+		return 0, false
+	}
+	return s.confirmGen, true
+}
+
 // NoteConfirmTargetAlarm records an operator-visible alarm about the pending
 // window's rollback target: a journal entry, and the text ConfirmAlarm returns
 // for the CLI's pending-window line. It is cleared with the window.

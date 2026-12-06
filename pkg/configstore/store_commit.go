@@ -368,6 +368,7 @@ func (s *Store) commitWithDescriptionLocked(description, principal string, boots
 		// so the background retry re-writes committed=1 for C.
 		s.everCommitted = true
 		s.persistMarkerCommitted = true
+		s.activeAbsent = false
 		s.noteActivePersistFailureLocked("commit_postrename", err)
 		// #5473: this commit's config C is VISIBLE on disk (post-rename: the
 		// rename landed, only the dir-fsync is uncertain) and supersedes any
@@ -383,6 +384,7 @@ func (s *Store) commitWithDescriptionLocked(description, principal string, boots
 		s.persistDegraded = false       // disk now holds the current config
 		s.everCommitted = true          // #1922 step-0: a real commit has succeeded
 		s.persistMarkerCommitted = true // #1922: degraded-retry writes committed=1
+		s.activeAbsent = false
 		// #5473: this commit's config is now durable and supersedes any
 		// commit-confirmed window whose earlier resolution write failed. Drop
 		// the deferred (retained) confirm.json so a reboot does not re-drive a
@@ -720,6 +722,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 	// s.everCommitted = true ahead of the arm site, so by the time the rollback
 	// target is recorded the flag no longer says what it said on entry.
 	everCommittedOnEntry := s.everCommitted
+	activeAbsentOnEntry := s.activeAbsent
 
 	// #10696: persist the crash-recovery record before active.json. A crash
 	// after the durable active write must never leave an unconfirmed tree with
@@ -729,9 +732,9 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 	provisionalArmedAt := confirmWallNow()
 	provisionalDeadline := provisionalArmedAt.Add(duration)
 	armBootID := confirmBootID()
-	prevTree, prevFirst := s.active, !everCommittedOnEntry
+	prevTree, prevFirst, prevAbsent := s.active, !everCommittedOnEntry, activeAbsentOnEntry
 	if s.confirmTimer != nil {
-		prevTree, prevFirst = s.confirmPrevTree, s.confirmPrevFirst
+		prevTree, prevFirst, prevAbsent = s.confirmPrevTree, s.confirmPrevFirst, s.confirmPrevAbsent
 	}
 	previousHash := ""
 	previousDeadline := time.Time{}
@@ -796,6 +799,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		ArmedBootID:      "00000000-0000-0000-0000-000000000000",
 		PrevTree:         prevTree,
 		FirstCommit:      prevFirst,
+		PrevAbsent:       prevAbsent,
 		GuardedHash:      guardedConfigHash(committedTree),
 		PreviousHash:     previousHash,
 		PreviousDeadline: widestConfirmDeadline,
@@ -809,6 +813,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		ArmedBootID:      armBootID,
 		PrevTree:         prevTree,
 		FirstCommit:      prevFirst,
+		PrevAbsent:       prevAbsent,
 		GuardedHash:      guardedConfigHash(committedTree),
 		PreviousHash:     previousHash,
 		PreviousDeadline: previousDeadline,
@@ -834,6 +839,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		}
 		s.everCommitted = true
 		s.persistMarkerCommitted = true
+		s.activeAbsent = false
 		s.noteActivePersistFailureLocked("commit_confirmed_postrename", err)
 	} else {
 		s.persistDegraded = false // disk now holds the current config
@@ -842,6 +848,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		// never-committed marker again.
 		s.everCommitted = true
 		s.persistMarkerCommitted = true
+		s.activeAbsent = false
 	}
 	// #14993: the candidate is now the active generation and supersedes
 	// any FIRST-rollback teardown debt (see commitWithDescriptionLocked).
@@ -892,6 +899,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		// everCommittedOnEntry is the durable marker as it stood before this
 		// commit touched it, which is the authority the rollback branch needs.
 		s.confirmPrevFirst = !everCommittedOnEntry
+		s.confirmPrevAbsent = activeAbsentOnEntry
 	}
 
 	// Push current active to history
@@ -950,6 +958,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		ArmedBootID: armBootID,
 		PrevTree:    s.confirmPrevTree,
 		FirstCommit: s.confirmPrevFirst,
+		PrevAbsent:  s.confirmPrevAbsent,
 		GuardedHash: guardedConfigHash(s.active),
 	}
 	if err := s.writeConfirmState(finalRecord); err != nil {
@@ -1053,7 +1062,7 @@ func confirmRecordIdentity(rec *confirmRecord) string {
 	if rec == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s|%d|%t", rec.GuardedHash, rec.Deadline.UnixNano(), rec.FirstCommit)
+	return fmt.Sprintf("%s|%d|%t|%t", rec.GuardedHash, rec.Deadline.UnixNano(), rec.FirstCommit, rec.PrevAbsent)
 }
 
 // readConfirmRecordLocked reads the persisted record, or nil when there is
@@ -1264,6 +1273,7 @@ func (s *Store) cancelPendingConfirmTimerLocked() bool {
 	s.confirmPrevTree = nil
 	s.confirmPrevCfg = nil
 	s.confirmPrevFirst = false
+	s.confirmPrevAbsent = false
 	s.confirmDeadline = time.Time{} // #9615
 	s.confirmRecovered = false
 	s.confirmAlarm = ""
@@ -1511,8 +1521,15 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 	// success: the staged edits it was authorized for no longer exist.
 	discardedDirty := s.dirty
 
-	s.active = s.confirmPrevTree
-	s.compiled = s.confirmPrevCfg
+	prevAbsentRollback := s.confirmPrevAbsent
+	s.confirmPrevAbsent = false
+	if prevAbsentRollback {
+		s.active = &config.ConfigTree{}
+		s.compiled = nil
+	} else {
+		s.active = s.confirmPrevTree
+		s.compiled = s.confirmPrevCfg
+	}
 	s.publishActiveLocked() // #9905: publish the new active snapshot
 	if s.candidate != nil {
 		s.candidate = s.active.Clone()
@@ -1540,7 +1557,7 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 	// and ok is true — the store reverts to the empty tree. The caller
 	// (the daemon executor) detects prevCfg==nil and rolls the dataplane
 	// back via enterBootstrapMode rather than applying an empty config.
-	prevCfg = s.confirmPrevCfg
+	prevCfg = s.compiled
 	s.confirmPrevCfg = nil
 	// #6538: the recorded flag, not `prevCfg == nil`. A nil prevCfg ALSO
 	// happens when recoverPendingConfirmLocked could not compile the recovered
@@ -1588,9 +1605,20 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		// persists committed=0 (Codex r1 release-blocker).
 		s.persistMarkerCommitted = false
 		s.everCommitted = false
+		s.activeAbsent = false
 		perr = s.writeActiveMarker(s.active, false)
+	} else if prevAbsentRollback {
+		// #19261: this window was armed out of a #10297 absent-active
+		// fail-closed state. Restoring it must remove active.json instead of
+		// materializing a committed-empty active.json that would boot into
+		// bootClassNormal on the next restart.
+		s.persistMarkerCommitted = true
+		s.everCommitted = true
+		s.activeAbsent = true
+		perr = s.deleteActive()
 	} else {
 		s.persistMarkerCommitted = true
+		s.activeAbsent = false
 		perr = s.writeActive(s.active)
 	}
 	// #5473: model confirm.json removal as a DURABLE transition. The record is
@@ -1616,10 +1644,12 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		s.confirmResolvePendingPersist = false
 		// Defense in depth; clearConfirmResolutionPendingLocked is the primary clear.
 		s.firstCommitRecoveryIntent = nil
-		// #14578: writeActive created a new active.json inode; rebind the
-		// rollback sidecar to it or the next restart tombstones the ladder.
-		// History itself is unchanged by the revert, so only metadata moves.
-		s.rebindRollbackMetadataLocked()
+		if !prevAbsentRollback {
+			// #14578: writeActive created a new active.json inode; rebind the
+			// rollback sidecar to it or the next restart tombstones the ladder.
+			// History itself is unchanged by the revert, so only metadata moves.
+			s.rebindRollbackMetadataLocked()
+		}
 		// #16492: the durable rollback target supersedes a deferred
 		// api-auth migration; retire its staging record.
 		s.retireSupersededAPIAuthMigrationStaging()

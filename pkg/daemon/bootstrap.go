@@ -481,6 +481,7 @@ func (d *Daemon) enterBootstrapModeWithLifeline(restoreLifeline bool) error {
 	// re-sets the flag after this returns; clearing here prevents a
 	// stale refused provenance from surviving a later generic entry.
 	d.bootstrapFromRefusedRollback.Store(false)
+	d.failClosedBootstrapConfirmGen.Store(0)
 	d.bootstrapMode.Store(true)
 
 	// #15054: discharge any config-apply debt. A failed auto-rollback or

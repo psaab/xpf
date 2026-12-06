@@ -2244,6 +2244,19 @@ type Daemon struct {
 	// can be made permanent without a reboot. Generic bootstrap
 	// (factory / fail-closed / first-commit rollback) leaves it false.
 	bootstrapFromRefusedRollback atomic.Bool
+	// failClosedBootstrapConfirmGen records the confirmGen of a pending
+	// commit-confirmed window armed out of fail-closed bootstrap (#1960 /
+	// #10297 / #6538), where everCommitted is true and no compiled active
+	// config exists (#19261). Applying that commit can exit bootstrapMode
+	// while the window is still unconfirmed with a nil retained target;
+	// binding the exact armed generation (and re-hydrating it on restart
+	// from Store.RecoveredUncompiledConfirmGen) lets a nested
+	// commit-confirmed extend that window while keeping #17695's nil
+	// non-first target refusal fail-closed for every other non-bootstrap
+	// arm. Invalidated monotonically on confirmation via Store.confirmGen++,
+	// and explicitly zeroed on plain commit, HA sync, rollback promotion,
+	// and bootstrap entry.
+	failClosedBootstrapConfirmGen atomic.Uint64
 
 	// bootstrapLifelineMu protects the pre-takeover snapshot from an explicit
 	// commit-confirm resolving the first-commit window outside applySem.

@@ -216,6 +216,11 @@ type Store struct {
 	// never-committed (bootstrap). Default false on a new Store; Load sets
 	// it from the on-disk envelope marker (absent/legacy DB => true).
 	everCommitted bool
+	// activeAbsent records that this previously-committed store is in the
+	// #10297 absent-active fail-closed state (active.json is absent while
+	// rollback/.configdb markers survive, #19261). Cleared once an active
+	// config is persisted by commit/sync or loaded from a present active.json.
+	activeAbsent bool
 
 	// #1799 Option B (degrade-not-fail) state for the persist paths
 	// that must proceed in memory even when the disk write fails
@@ -401,6 +406,11 @@ type Store struct {
 	// inferring it later from a value that means two things, is what makes the
 	// two states distinguishable to every consumer.
 	confirmPrevFirst bool
+	// confirmPrevAbsent records that the pending commit-confirmed window was
+	// armed out of a #10297 absent-active fail-closed state (#19261). Rollback
+	// must remove active.json and restore activeAbsent=true / compiled=nil
+	// rather than persisting an empty committed=1 active.json.
+	confirmPrevAbsent bool
 	// #9615: the pending window's deadline, whether Load re-armed it from
 	// confirm.json (so the daemon never pre-flighted its target), and the
 	// operator alarm raised about that target. All cleared with the window.
@@ -1528,6 +1538,7 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	// retry loop) also stamps committed=1.
 	s.everCommitted = true
 	s.persistMarkerCommitted = true
+	s.activeAbsent = false
 	syncPersisted := true
 	syncActiveVisible := false
 	if err := s.writeActive(s.active); err != nil {
