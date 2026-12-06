@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/monitoriface"
 	"github.com/psaab/xpf/pkg/termsafe"
 )
@@ -133,6 +135,278 @@ func monitorTrafficCaptureLine(captureInterface, requestedInterface string) stri
 		captureInterface, requestedInterface)
 }
 
+func cutNumericVLANSuffix(name string) (string, bool) {
+	idx := strings.LastIndexByte(name, '.')
+	if idx <= 0 || idx == len(name)-1 {
+		return "", false
+	}
+	vlan, err := strconv.Atoi(name[idx+1:])
+	if err != nil || vlan < 1 || vlan > 4094 {
+		return "", false
+	}
+	return name[:idx], true
+}
+
+func matchesFabricMemberTarget(member string, targets []string) bool {
+	if member == "" {
+		return false
+	}
+	memberLinux := config.LinuxIfName(member)
+	memberParent, hasParent := cutNumericVLANSuffix(memberLinux)
+	for _, target := range targets {
+		if target == memberLinux || (hasParent && target == memberParent) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMonitorTrafficFabricInterface(cfg *config.Config, origName, kernelIface, captureIface string, targets []string) bool {
+	origBase, _, _ := config.SplitIfaceRef(origName)
+	if strings.HasPrefix(origBase, "fab") {
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	if cc := cfg.Chassis.Cluster; cc != nil {
+		for _, fabName := range []string{cc.FabricInterface, cc.Fabric1Interface} {
+			if fabName == "" {
+				continue
+			}
+			fabLinux := config.LinuxIfName(fabName)
+			if origBase == fabName || captureIface == fabLinux || kernelIface == fabLinux {
+				return true
+			}
+			if cfg.Interfaces.Interfaces != nil {
+				if fabIfc := cfg.Interfaces.Interfaces[fabName]; fabIfc != nil &&
+					matchesFabricMemberTarget(fabIfc.LocalFabricMember, targets) {
+					return true
+				}
+			}
+		}
+	}
+	if cfg.Interfaces.Interfaces == nil {
+		return false
+	}
+	for name, ifc := range cfg.Interfaces.Interfaces {
+		if ifc == nil || !strings.HasPrefix(name, "fab") || ifc.LocalFabricMember == "" {
+			continue
+		}
+		if matchesFabricMemberTarget(ifc.LocalFabricMember, targets) {
+			return true
+		}
+	}
+	return false
+}
+
+// unitResolvesOutsideParent reports whether a split unit ref resolves to a
+// kernel L3 tunnel or other non-parent netdev rather than its physical parent
+// (or a VLAN child on that parent). Such a unit does not inherit the parent's
+// AF_XDP binding for AF_PACKET visibility warnings.
+func unitResolvesOutsideParent(cfg *config.Config, s config.InterfaceRefSplit, kernelIface, parentKernel string) bool {
+	if cfg != nil && cfg.Interfaces.Interfaces != nil {
+		if ifc := cfg.Interfaces.Interfaces[s.Base]; ifc != nil {
+			if ifc.Tunnel != nil {
+				return true
+			}
+			if unitNum, err := strconv.Atoi(s.UnitTok); err == nil {
+				if unit, ok := config.LookupUnit(ifc, unitNum); ok && unit != nil && unit.Tunnel != nil {
+					return true
+				}
+			}
+		}
+	}
+	if parentKernel != "" && kernelIface != parentKernel && !strings.HasPrefix(kernelIface, parentKernel+".") {
+		return true
+	}
+	return false
+}
+
+func monitorTrafficBindTargets(cfg *config.Config, origName, kernelIface, captureIface string) []string {
+	targets := make([]string, 0, 6)
+	seen := make(map[string]struct{}, 6)
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, isControlPlane := dataplane.ControlPlaneNetdevNameClass(name); isControlPlane {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		targets = append(targets, name)
+	}
+
+	add(captureIface)
+	add(kernelIface)
+	if parent, ok := cutNumericVLANSuffix(captureIface); ok {
+		add(parent)
+	}
+	if parent, ok := cutNumericVLANSuffix(kernelIface); ok {
+		add(parent)
+	}
+	if cfg != nil {
+		if s := cfg.SplitInterfaceUnitRef(origName); s.HasUnit {
+			parentKernel := cfg.ResolveKernelIfName(s.Base)
+			if !unitResolvesOutsideParent(cfg, s, kernelIface, parentKernel) {
+				add(monitoriface.ResolvePhysicalParent(parentKernel))
+				add(parentKernel)
+			}
+		}
+		origBase, _, _ := config.SplitIfaceRef(origName)
+		if fabParent := cfg.ResolveFab(origBase); fabParent != origBase {
+			fabLinux := config.LinuxIfName(fabParent)
+			add(fabLinux)
+			if parent, ok := cutNumericVLANSuffix(fabLinux); ok {
+				add(parent)
+			}
+		}
+	}
+	return targets
+}
+
+// isActiveUserspaceBinding reports whether a helper binding currently diverts
+// packets via AF_XDP. BindingStatus.Armed is control-plane desired-state intent
+// and stays true during bind failures or link-cycle stop_workers quiesce while
+// Bound, XSKRegistered, and Ready are all false, so Armed alone is excluded.
+func isActiveUserspaceBinding(b dpuserspace.BindingStatus) bool {
+	return b.Bound || b.XSKRegistered || b.Ready
+}
+
+func matchActiveUserspaceBinding(status dpuserspace.ProcessStatus, targets []string) (string, bool) {
+	for _, target := range targets {
+		for _, b := range status.Bindings {
+			if b.Interface == target && isActiveUserspaceBinding(b) {
+				return target, true
+			}
+		}
+	}
+	return "", false
+}
+
+func matchConfiguredUserspaceBinding(cfg *config.Config, targets []string) (string, bool) {
+	bound := dpuserspace.UserspaceBoundLinuxInterfaces(cfg)
+	if len(bound) == 0 {
+		return "", false
+	}
+	boundSet := make(map[string]struct{}, len(bound))
+	for _, name := range bound {
+		boundSet[name] = struct{}{}
+	}
+	for _, target := range targets {
+		if _, ok := boundSet[target]; ok {
+			return target, true
+		}
+	}
+	return "", false
+}
+
+func formatUserspaceMonitorTrafficWarning(captureIface, boundDev string, isFabric, clustered bool) string {
+	safeCapture := termsafe.SanitizeForDisplay(captureIface)
+	safeBound := termsafe.SanitizeForDisplay(boundDev)
+
+	var lines []string
+	if boundDev == captureIface {
+		lines = append(lines, fmt.Sprintf(
+			"WARNING: %s is AF_XDP-bound by the userspace dataplane; AF_XDP fast-path RX/TX bypasses AF_PACKET and will not appear in tcpdump.",
+			safeBound))
+	} else {
+		lines = append(lines, fmt.Sprintf(
+			"WARNING: %s uses AF_XDP-bound parent %s in the userspace dataplane; AF_XDP fast-path RX/TX bypasses AF_PACKET and will not appear in tcpdump.",
+			safeCapture, safeBound))
+	}
+	lines = append(lines,
+		"Only slow-path, host-bound, exception, or reinjected traffic is visible here; 0 packets captured does not mean traffic did not arrive.",
+	)
+	if clustered {
+		lines = append(lines, fmt.Sprintf(
+			"For fast-path telemetry, use: show chassis cluster data-plane statistics, monitor interface %s, or capture on an external endpoint.",
+			safeBound))
+		if isFabric {
+			lines = append(lines, "For fabric redirect telemetry, use: show chassis cluster fabric statistics")
+		}
+	} else {
+		lines = append(lines, fmt.Sprintf(
+			"For fast-path telemetry, use: monitor interface %s, show chassis forwarding, or capture on an external endpoint.",
+			safeBound))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatFabricXDPMonitorTrafficWarning(clustered bool) string {
+	line := "WARNING: XDP-redirected packets on fabric interfaces bypass AF_PACKET and will not appear in tcpdump."
+	if clustered {
+		return line + "\nFor fabric redirect telemetry, use: show chassis cluster fabric statistics"
+	}
+	return line
+}
+
+// monitorTrafficVisibilityWarning returns an operator advisory when the
+// capture target is accelerated by AF_XDP (or loaded non-userspace XDP fabric
+// redirect) so fast-path RX/TX bypasses AF_PACKET tcpdump (#19507).
+// Control-plane interfaces (fxp*, em*) stay on the kernel path via
+// dataplane.ControlPlaneNetdevNameClass (#18740) and never warn.
+func (c *CLI) monitorTrafficVisibilityWarning(cfg *config.Config, origName, kernelIface, captureIface string) string {
+	if _, isControlPlane := dataplane.ControlPlaneNetdevNameClass(origName); isControlPlane {
+		return ""
+	}
+	if _, isControlPlane := dataplane.ControlPlaneNetdevNameClass(kernelIface); isControlPlane {
+		return ""
+	}
+	if _, isControlPlane := dataplane.ControlPlaneNetdevNameClass(captureIface); isControlPlane {
+		return ""
+	}
+	origBase, _, _ := config.SplitIfaceRef(origName)
+	if cfg != nil {
+		if fabParent := cfg.ResolveFab(origBase); fabParent != origBase {
+			if _, isControlPlane := dataplane.ControlPlaneNetdevNameClass(fabParent); isControlPlane {
+				return ""
+			}
+		}
+	}
+
+	clustered := (c != nil && c.cluster != nil) || (cfg != nil && cfg.Chassis.Cluster != nil)
+	targets := monitorTrafficBindTargets(cfg, origName, kernelIface, captureIface)
+	isFabric := isMonitorTrafficFabricInterface(cfg, origName, kernelIface, captureIface, targets)
+
+	// Single backend probe (#2114/#6743): every capability and loaded check
+	// below inspects the same resolved backend rather than re-reading c.dp.
+	backend := c.dpProbe()
+	isLoaded := false
+	if loadedDP, ok := backend.(interface{ IsLoaded() bool }); ok {
+		isLoaded = loadedDP.IsLoaded()
+	}
+
+	if provider, ok := backend.(cliUserspaceStatusProvider); ok {
+		if status, err := provider.Status(); err == nil {
+			boundDev, bound := matchActiveUserspaceBinding(status, targets)
+			if !bound {
+				return ""
+			}
+			return formatUserspaceMonitorTrafficWarning(captureIface, boundDev, isFabric, clustered)
+		}
+		// Userspace dataplane is installed, but helper status is temporarily
+		// unavailable: fall back to the config-derived AF_XDP bind set only
+		// when the dataplane is actually loaded.
+		if !isLoaded {
+			return ""
+		}
+		boundDev, bound := matchConfiguredUserspaceBinding(cfg, targets)
+		if !bound {
+			return ""
+		}
+		return formatUserspaceMonitorTrafficWarning(captureIface, boundDev, isFabric, clustered)
+	}
+
+	if isFabric && isLoaded {
+		return formatFabricXDPMonitorTrafficWarning(clustered)
+	}
+	return ""
+}
+
 // handleMonitorTraffic wraps tcpdump for live packet capture.
 func (c *CLI) handleMonitorTraffic(args []string) error {
 	ifaceArgs, allowHost := splitMonitorTrafficHostOverride(args)
@@ -168,10 +442,9 @@ func (c *CLI) handleMonitorTraffic(args []string) error {
 	origName := iface
 	iface = monitoriface.ResolvePhysicalParent(kernelIface)
 
-	// Warn about XDP redirect visibility on fabric interfaces (#138).
-	if strings.HasPrefix(origName, "fab") || strings.HasPrefix(origName, "em") {
-		fmt.Println("WARNING: XDP-redirected packets bypass AF_PACKET and will not appear in tcpdump.")
-		fmt.Println("For fabric redirect telemetry, use: show chassis cluster fabric statistics")
+	// Warn when AF_XDP / XDP fast-path bypasses AF_PACKET tcpdump (#138, #19507).
+	if warning := c.monitorTrafficVisibilityWarning(cfg, origName, kernelIface, iface); warning != "" {
+		fmt.Println(warning)
 		fmt.Println()
 	}
 

@@ -71,6 +71,29 @@ sibling files (same package, so unexported helpers stay reachable):
   `test security-zone` (the `policymatch` adapters).
 - `monitor_traffic.go` — `monitor` dispatch + `monitor traffic` tcpdump
   wrapper (joins the sibling `monitor.go` / `monitor_interface.go`).
+  - **AF_XDP / AF_PACKET visibility warning (#19507).** `handleMonitorTraffic`
+    calls `monitorTrafficVisibilityWarning` before launching `tcpdump`.
+    Control-plane interfaces (`fxp*`, `em*`) are excluded from both AF_XDP
+    binding and XDP shim attachment via `dataplane.ControlPlaneNetdevNameClass`
+    (#18740), so they stay on the kernel path and never emit an AF_PACKET
+    blindness warning. Under the userspace AF_XDP dataplane, the warning probes
+    `c.dpProbe()` once (#2114/#6743) and checks live active bindings
+    (`Bound || XSKRegistered || Ready`; `Armed` alone is desired-state intent
+    and stays silent during bind failure or link-cycle quiesce) against the
+    capture target and its resolved physical parent (for VLAN sub-interfaces,
+    RETHs, and fabric overlays, excluding per-unit kernel L3 tunnels). When
+    live helper status is temporarily unavailable, it falls back to
+    `userspace.UserspaceBoundLinuxInterfaces(cfg)` only when the probed
+    dataplane reports `IsLoaded()`. When AF_XDP is bound, it warns that
+    fast-path RX/TX bypasses AF_PACKET (only slow-path, host-bound, exception,
+    or reinjected traffic is visible) and points to `monitor interface
+    <bound-dev>` and external endpoint capture — plus `show chassis cluster
+    data-plane statistics` (and `show chassis cluster fabric statistics` for
+    fabric interfaces) when clustered, or `show chassis forwarding` on
+    standalone firewalls. Under a loaded non-userspace dataplane, only fabric
+    interfaces emit the XDP redirect warning; unbound and non-dataplane
+    interfaces stay silent. Remote `cmd/cli` rejects `monitor traffic` as
+    local-only.
 - `cli_request_chassis.go` — `request chassis cluster failover` /
   `data-plane`.
   - **The untargeted form on a data RG's owner runs the transfer
