@@ -294,11 +294,14 @@ pub(in crate::afxdp) fn record_zone_flood_alarm(
 }
 
 /// Fold this worker thread's coalesced per-zone flood deltas into the shared
-/// store. Called once per RX batch alongside `flush_recorded_zone_counters`.
-/// `slot_map` must be the SAME map the intervening `record_zone_flood_drop`
-/// calls used (guaranteed: both read the loop iteration's `forwarding`
-/// snapshot), so each slot's cached atomic block matches the zone it
-/// accumulated for.
+/// store. Called once per worker sweep alongside `flush_recorded_zone_counters`,
+/// and at `#18560` held-pass view transitions (`#19536`).
+/// `slot_map`/`caches` must belong to the SAME `ForwardingState` the
+/// intervening `record_zone_flood_drop` / `record_zone_flood_alarm` calls used
+/// (ordinary passes fold under the loop iteration's current `forwarding`; a
+/// held pass under a rotated retained view flushes prior current-view deltas
+/// on entry and its own deltas through `pass_forwarding`'s caches on exit), so
+/// each slot's cached atomic block matches the zone it accumulated for.
 pub(in crate::afxdp) fn flush_recorded_flood_counters(
     store: &FloodCounterStore,
     _slot_map: &ZoneSlotMap,

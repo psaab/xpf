@@ -34,6 +34,43 @@ pub(in crate::afxdp) fn held_pass_view<'a>(
     }
 }
 
+/// #19536: fold this worker thread's coalesced per-zone traffic and flood
+/// deltas through `forwarding`'s own `ZoneSlotCaches`.
+#[inline]
+pub(in crate::afxdp) fn flush_pending_zone_and_flood_counters(forwarding: &ForwardingState) {
+    crate::afxdp::zone_counters::flush_recorded_zone_counters(
+        &forwarding.zone_counter_store,
+        &forwarding.zone_counter_slot_map,
+        &forwarding.zone_counter_caches,
+    );
+    crate::afxdp::flood_counters::flush_recorded_flood_counters(
+        &forwarding.flood_counter_store,
+        &forwarding.flood_counter_slot_map,
+        &forwarding.flood_counter_caches,
+    );
+}
+
+/// #19536: before entering a `#18560` held pass under a rotated retained view
+/// (`!std::ptr::eq(pass_forwarding, current_forwarding)`), flush any pending
+/// thread-local zone/flood deltas accumulated by earlier ordinary passes in
+/// this worker tick (earlier bindings or earlier batches in `poll_binding`)
+/// through `current_forwarding`'s caches. Without this, the held pass's own
+/// exit flush would fold those ordinary-pass slots through `pass_forwarding`'s
+/// older slot caches (or mix two incompatible slot numberings in TLS).
+///
+/// When `std::ptr::eq(pass_forwarding, current_forwarding)` (validation-only
+/// FIB bumps or expired-view fallback), both passes share the exact same
+/// `ZoneSlotMap` and `ZoneSlotCaches`, so no pre-flush is needed.
+#[inline]
+pub(in crate::afxdp) fn flush_current_view_counters_before_held_pass(
+    current_forwarding: &ForwardingState,
+    pass_forwarding: &ForwardingState,
+) {
+    if !std::ptr::eq(pass_forwarding, current_forwarding) {
+        flush_pending_zone_and_flood_counters(current_forwarding);
+    }
+}
+
 pub(super) fn poll_binding(
     binding_index: usize,
     bindings: &mut [BindingWorker],
@@ -242,6 +279,7 @@ pub(super) fn poll_binding(
         if held_pass {
             let (held_view, pass_forwarding, pass_validation) =
                 held_pass_view(&binding.view_held, prev_views, now_ns, forwarding, *validation);
+            flush_current_view_counters_before_held_pass(forwarding.as_ref(), pass_forwarding);
             let pass = crate::afxdp::PassView {
                 prev_views: (!prev_views.is_empty()).then_some(&*prev_views),
                 held_pass: true,

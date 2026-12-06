@@ -7192,24 +7192,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     } else {
                                         raw_ns - baseline
                                     };
-                                    // #1635: direct slot map lookup;
-                                    // skip the sample on a miss
-                                    // (capacity exhausted or zone-id
-                                    // ≥ 65).
-                                        if let Some(slot) =
-                                            crate::afxdp::cold_path_hist::lookup_slot(
+                                    // #1635/#19536: direct slot map lookup;
+                                    // skip on miss or on a `#18560` held pass
+                                    // (whose retained `cold_path_slot_map` can
+                                    // disagree with the current view's zeroed
+                                    // `binding.cold_path` slots).
+                                    binding.cold_path.record_policy_sample_for_pass(
                                         &worker_ctx.forwarding.cold_path_slot_map,
+                                        pass.held_pass,
                                         from_zone_id,
                                         to_zone_id,
-                                            )
-                                        {
-                                        binding.cold_path.record_sample(
-                                            slot,
-                                            from_zone_id,
-                                            to_zone_id,
-                                            delta_ns,
-                                        );
-                                    }
+                                        delta_ns,
+                                    );
                                 }
                             }
                             if let PolicyAction::Permit = policy_result.action {
@@ -12437,20 +12431,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             } else {
                                                 raw_ns - baseline
                                             };
-                                            if let Some(slot) =
-                                                crate::afxdp::cold_path_hist::lookup_slot(
-                                                    &worker_ctx.forwarding.cold_path_slot_map,
-                                                    from_zone_id,
-                                                    to_zone_id,
-                                                )
-                                            {
-                                                binding.cold_path.record_sample(
-                                                    slot,
-                                                    from_zone_id,
-                                                    to_zone_id,
-                                                    delta_ns,
-                                                );
-                                            }
+                                            binding.cold_path.record_policy_sample_for_pass(
+                                                &worker_ctx.forwarding.cold_path_slot_map,
+                                                pass.held_pass,
+                                                from_zone_id,
+                                                to_zone_id,
+                                                delta_ns,
+                                            );
                                         }
                                     }
                                     if !matches!(policy_result.action, PolicyAction::Permit) {
@@ -14503,6 +14490,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     binding.flow.flow_cache.held_compare_only = false;
     if held_len > 0 {
         binding.view_held.drain(..held_len);
+    }
+    // #19536: fold any per-zone traffic or flood deltas recorded during a
+    // held pass through THAT pass's own `ZoneSlotCaches` before returning to
+    // ordinary passes (whose end-of-tick flush folds through the current
+    // `ForwardingState`'s caches). Without this, a zone-slot renumbering
+    // commit mis-attributes or drops held-pass counts.
+    if pass.held_pass {
+        crate::afxdp::worker::flush_pending_zone_and_flood_counters(worker_ctx.forwarding);
     }
 }
 #[expect(

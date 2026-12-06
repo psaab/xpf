@@ -934,7 +934,7 @@ impl WorkerColdPathCounters {
     /// bug (two distinct pairs mapped to one slot). Inlined; only
     /// invoked at the sampling rate.
     #[inline]
-    pub(in crate::afxdp) fn record_sample(
+    fn record_sample(
         &mut self,
         slot: u8,
         from_zone_id: u32,
@@ -955,6 +955,35 @@ impl WorkerColdPathCounters {
             self.first_key[slot] = key;
         } else if self.first_key[slot] != key {
             self.builder_collision[slot] = true;
+        }
+    }
+
+    /// #19536: record one policy-evaluation latency sample only on ordinary
+    /// passes (`!held_pass`).
+    ///
+    /// `binding.cold_path` slots are aligned with the worker's CURRENT
+    /// `ForwardingState.cold_path_slot_map` (reassigned slots are zeroed on
+    /// rotation in `adopt_rotated_forwarding`). A `#18560` held pass runs
+    /// under a retained OLD `ForwardingState`, whose `cold_path_slot_map`
+    /// may still map a removed zone-pair `P` to a slot `s` already
+    /// reassigned to `Q`. The post-cache `if pass.held_pass` guard already
+    /// prevents held passes from entering the slow path; gating here as well
+    /// pins the invariant locally so a held pass can never pollute `Q`'s
+    /// histogram or latch a sticky false `builder_collision[s]`.
+    #[inline]
+    pub(in crate::afxdp) fn record_policy_sample_for_pass(
+        &mut self,
+        slot_map: &ColdPathSlotMap,
+        held_pass: bool,
+        from_zone_id: u32,
+        to_zone_id: u32,
+        delta_ns: u64,
+    ) {
+        if held_pass {
+            return;
+        }
+        if let Some(slot) = lookup_slot(slot_map, from_zone_id, to_zone_id) {
+            self.record_sample(slot, from_zone_id, to_zone_id, delta_ns);
         }
     }
 

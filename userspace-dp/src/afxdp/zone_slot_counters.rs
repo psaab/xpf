@@ -489,8 +489,12 @@ impl<B: SlotBlock> ZoneSlotStore<B> {
     /// `worker_fold_makes_progress_while_status_reader_holds_the_lock`
     /// catches. The slot → zone attribution is fixed by which `Arc` each
     /// slot cached at build time, so a slot renumber across applies cannot
-    /// mis-attribute (the fold and the intervening `record_*` calls always
-    /// read the SAME slot map).
+    /// mis-attribute provided every view transition flushes pending deltas
+    /// against the view that recorded them: ordinary passes fold through
+    /// the current `ForwardingState` at the end of each worker sweep, while
+    /// a `#18560` held pass under a rotated retained view flushes prior
+    /// current-view pending deltas on entry (`poll_binding`) and its own
+    /// retained-view pending deltas on exit (`#19536`).
     ///
     /// `totals_of` selects the family's cache array inside the shared
     /// [`ZoneSlotCaches`] (family 1 or family 2).

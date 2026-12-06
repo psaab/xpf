@@ -2970,11 +2970,24 @@ own view's flow-cache entry:
   - A held batch does not end the poll's batch loop (`BatchShape`).
 - **What runs under the current view.** Only the descriptor pass (flow-cache
   lookup and replay, filters, zones) uses the left view's tables. The TX
-  enqueue, its CoS queue selection and fences, and the zone/flood counter
-  flush run under the current `forwarding`. A held packet's egress was decided
-  by its flow-cache entry, and a CoS runtime change clears the retained views.
-  A publish that renumbers zones can attribute one window of held packets'
-  zone counters to the new slot map (counters only).
+  enqueue and its CoS queue selection and fences run under the current
+  `forwarding`. A held packet's egress was decided by its flow-cache entry,
+  and a CoS runtime change clears the retained views.
+  - **Per-zone traffic/flood counters and cold-path histogram (#19536).**
+    Before entering a held pass under a rotated retained view
+    (`!std::ptr::eq(pass_forwarding, forwarding)`), `poll_binding` flushes
+    any pending current-view `ZONE_PENDING`/`FLOOD_PENDING` deltas through
+    `forwarding`'s caches (`flush_current_view_counters_before_held_pass`),
+    and `poll_binding_process_descriptor_in_view` flushes the held pass's
+    own pending deltas through `pass_forwarding`'s caches
+    (`flush_pending_zone_and_flood_counters`) before returning. A publish
+    that renumbers zone slots therefore never mis-attributes or drops
+    held-pass (or preceding ordinary-pass) counts. Cold-path histogram
+    accumulators (`binding.cold_path`) stay aligned with the current view's
+    `ColdPathSlotMap`: held passes exit at the post-cache guard, and
+    `WorkerColdPathCounters::record_policy_sample_for_pass` also skips
+    recording whenever `held_pass` is true so a reassigned slot `P -> Q`
+    can never latch `builder_collision`.
 - **Ordering.** On single-producer (native) RX rings, `#19059`'s
   straddling-batch unread guard breaks the ordinary batch at the first
   current-stamped descriptor after any parked packet so the held pass drains

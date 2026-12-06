@@ -1583,9 +1583,11 @@ pub(crate) fn worker_loop(
         // flush) so `show security policies hit-count` converges within a tick.
         crate::policy::flush_recorded_policy_hit_counters();
         // #3651: fold this worker's coalesced per-zone traffic tally into the
-        // shared zone-counter store, same cadence. `forwarding` is stable
-        // across this iteration's binding sweep, so the slot map matches the
-        // one the `record_zone_traffic` calls used.
+        // shared zone-counter store, same cadence. `forwarding` is stable for
+        // ordinary passes across this iteration's binding sweep; any `#18560`
+        // held pass under a rotated retained view flushes prior current-view
+        // deltas on entry and its own retained-view deltas on exit (#19536),
+        // so only current-view deltas remain here.
         // #5163: the fold is lock-free — it `fetch_add`s into the slot map's
         // cached per-zone atomics, so this per-batch call no longer takes the
         // shared store mutex that every worker used to bounce at line rate.
@@ -1595,8 +1597,8 @@ pub(crate) fn worker_loop(
             &forwarding.zone_counter_caches,
         );
         // #3651: and this worker's coalesced per-zone flood-EVENT tally. Same
-        // cadence and same `forwarding` snapshot, so the slot map matches the
-        // one the `record_screen_drop` calls resolved their slots against.
+        // cadence and same `#19536` held-pass view-boundary flush discipline,
+        // so every delta remaining here matches `forwarding`'s slot caches.
         // Coalesced rather than folded at the drop site because a SYN flood is
         // the primary screen-drop trigger: at attack rate every worker would be
         // `fetch_add`ing the SAME zone's cache line per packet (#1187).

@@ -12,10 +12,13 @@ mod lifecycle;
 pub(crate) use lifecycle::REVOCATION_FLOW_CACHE_WINDOW_DESCRIPTORS;
 /// #8586: the flat (whole-`bindings`) flow-cache eviction the worker loop's
 /// reconcile uses; the split-borrow sibling stays private to `poll_binding`.
+pub(in crate::afxdp) use lifecycle::flush_pending_zone_and_flood_counters;
 pub(in crate::afxdp) use lifecycle::invalidate_flow_cache_slots_for_keys;
 use lifecycle::poll_binding;
 #[cfg(test)]
-pub(in crate::afxdp) use lifecycle::held_pass_view;
+pub(in crate::afxdp) use lifecycle::{
+    flush_current_view_counters_before_held_pass, held_pass_view,
+};
 
 // #959 Phase 1: per-worker debug counters live in worker/telemetry.rs.
 mod telemetry;

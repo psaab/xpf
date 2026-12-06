@@ -795,6 +795,10 @@ mod tests_support;
 #[cfg(test)]
 #[path = "tests_matched_view_18560.rs"]
 mod tests_matched_view_18560;
+// #19536: held-pass zone/flood counter view isolation and cold-path slot guard.
+#[cfg(test)]
+#[path = "tests_held_pass_zone_counters_19536.rs"]
+mod tests_held_pass_zone_counters_19536;
 // #19034: a neighbor epoch advances exactly on a resolution change.
 #[cfg(test)]
 #[path = "tests_neighbor_epoch_refresh_19034.rs"]
