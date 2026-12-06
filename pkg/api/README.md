@@ -2813,6 +2813,15 @@ the drop fails loudly instead of going quietly vacuous.
   retracted "not implemented" claim). There is still no per-zone flood REST
   surface; Prometheus exports `xpf_userspace_zone_flood_drops_total{zone,
   flood_type}` and `xpf_userspace_flood_counter_overflow_active` (#13293).
+  Because `zone_flood_counters` is sparse (nonzero rows only),
+  `emitZoneFloodCounters` (#19504) emits zero baselines for all three flood
+  types (`syn_flood`, `icmp_flood`, `udp_flood`) for every resolved zone in
+  `flood_counter_slotted_zone_ids` when `flood_counter_layout_version > 0`
+  (including while `flood_counter_overflow_active` is true for other unslotted
+  zones) and all three flood types for every published `zone_flood_counters`
+  row, so `rate()`/`increase()` observe the first flood burst per zone;
+  pre-accounting helpers (`flood_counter_layout_version == 0`) and
+  unslotted/overflowed zones stay omitted rather than fabricating zeros.
   (`ClearAllCounters`) sends a `clear_flood_counters` IPC so the helper's
   cumulative store resets and the cleared value does not snap back on the next
   1 s poll. Pinned by `pkg/dataplane/flood_counter_retention_3651_test.go`,

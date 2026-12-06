@@ -1,10 +1,12 @@
 package api
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
@@ -139,5 +141,263 @@ func TestCollectCallsZoneFloodEmitter13293(t *testing.T) {
 	fetch := strings.Index(src, "userspaceStatus = fetchUserspaceStatus(dp)")
 	if fetch < 0 || strings.Index(src, call) < fetch {
 		t.Error("emitZoneFloodCounters called before status fetch")
+	}
+}
+
+func assertZoneFloodSamples19504(t *testing.T, got, want map[string]float64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Errorf("emitted %d flood samples, want %d\ngot:  %v\nwant: %v", len(got), len(want), got, want)
+	}
+	for k, w := range want {
+		v, ok := got[k]
+		if !ok {
+			t.Errorf("missing xpf_userspace_zone_flood_drops_total{%s} (want %v; all=%v)", k, w, got)
+			continue
+		}
+		if v != w {
+			t.Errorf("xpf_userspace_zone_flood_drops_total{%s} = %v, want %v", k, v, w)
+		}
+	}
+}
+
+// #19504: idle slotted zones on a current helper (FloodCounterLayoutVersion > 0)
+// must emit zero baselines for all three flood types so rate()/increase() see
+// the first flood burst per zone.
+func TestZoneFloodSlottedIdleZeroBaseline19504(t *testing.T) {
+	cfg := testCfg13293()
+	trustID := config.StableZoneID("trust")
+	untrustID := config.StableZoneID("untrust")
+
+	idle := &dpuserspace.ProcessStatus{
+		FloodCounterLayoutVersion:  1,
+		FloodCounterSlottedZoneIDs: []uint32{untrustID, trustID},
+	}
+	gotIdle, overflow, hasOverflow := gatherZoneFlood13293(t, idle, cfg)
+	if !hasOverflow || overflow != 0 {
+		t.Errorf("idle overflow gauge = %v present=%v, want 0 present", overflow, hasOverflow)
+	}
+	assertZoneFloodSamples19504(t, gotIdle, map[string]float64{
+		"trust/syn_flood":    0,
+		"trust/icmp_flood":   0,
+		"trust/udp_flood":    0,
+		"untrust/syn_flood":  0,
+		"untrust/icmp_flood": 0,
+		"untrust/udp_flood":  0,
+	})
+
+	// First burst on trust/syn_flood advances 0 -> 17 while siblings and idle
+	// zones remain present at 0.
+	burst := &dpuserspace.ProcessStatus{
+		FloodCounterLayoutVersion:  1,
+		FloodCounterSlottedZoneIDs: []uint32{trustID, untrustID},
+		ZoneFloodCounters: []dpuserspace.ZoneFloodCounterStatus{
+			{ZoneID: trustID, SynFloodEvents: 17},
+		},
+	}
+	gotBurst, _, _ := gatherZoneFlood13293(t, burst, cfg)
+	assertZoneFloodSamples19504(t, gotBurst, map[string]float64{
+		"trust/syn_flood":    17,
+		"trust/icmp_flood":   0,
+		"trust/udp_flood":    0,
+		"untrust/syn_flood":  0,
+		"untrust/icmp_flood": 0,
+		"untrust/udp_flood":  0,
+	})
+}
+
+// #19504: a published row emits all three flood types (including zero siblings),
+// and overlaps / duplicates across ZoneFloodCounters and FloodCounterSlottedZoneIDs
+// deduplicate without duplicate-series Gather errors.
+func TestZoneFloodSiblingZerosAndDedup19504(t *testing.T) {
+	cfg := testCfg13293()
+	trustID := config.StableZoneID("trust")
+	untrustID := config.StableZoneID("untrust")
+
+	status := &dpuserspace.ProcessStatus{
+		FloodCounterLayoutVersion:  1,
+		FloodCounterSlottedZoneIDs: []uint32{trustID, trustID, untrustID},
+		ZoneFloodCounters: []dpuserspace.ZoneFloodCounterStatus{
+			{ZoneID: trustID, SynFloodEvents: 9},
+			{ZoneID: trustID, SynFloodEvents: 99, ICMPFloodEvents: 88},
+		},
+	}
+	got, _, _ := gatherZoneFlood13293(t, status, cfg)
+	assertZoneFloodSamples19504(t, got, map[string]float64{
+		"trust/syn_flood":    9,
+		"trust/icmp_flood":   0,
+		"trust/udp_flood":    0,
+		"untrust/syn_flood":  0,
+		"untrust/icmp_flood": 0,
+		"untrust/udp_flood":  0,
+	})
+
+	// Even with FloodCounterLayoutVersion == 0, an explicitly published row
+	// proves that zone is measured and must emit its zero sibling flood types
+	// without fabricating zeros for unmentioned zones.
+	v0Row := &dpuserspace.ProcessStatus{
+		ZoneFloodCounters: []dpuserspace.ZoneFloodCounterStatus{
+			{ZoneID: trustID, UDPFloodEvents: 5},
+		},
+	}
+	gotV0, _, _ := gatherZoneFlood13293(t, v0Row, cfg)
+	assertZoneFloodSamples19504(t, gotV0, map[string]float64{
+		"trust/syn_flood":  0,
+		"trust/icmp_flood": 0,
+		"trust/udp_flood":  5,
+	})
+}
+
+// #19504: when FloodCounterOverflowActive is true (e.g. >63 zones or zid > u16::MAX),
+// zones present in FloodCounterSlottedZoneIDs are still genuinely counted at zero
+// and must emit zero baselines, while unslotted zones stay omitted.
+func TestZoneFloodOverflowEmitsSlottedOnly19504(t *testing.T) {
+	cfg := testCfg13293()
+	trustID := config.StableZoneID("trust")
+
+	status := &dpuserspace.ProcessStatus{
+		FloodCounterLayoutVersion:  1,
+		FloodCounterOverflowActive: true,
+		FloodCounterSlottedZoneIDs: []uint32{trustID},
+	}
+	got, overflow, hasOverflow := gatherZoneFlood13293(t, status, cfg)
+	if !hasOverflow || overflow != 1 {
+		t.Errorf("overflow gauge = %v present=%v, want 1 present", overflow, hasOverflow)
+	}
+	assertZoneFloodSamples19504(t, got, map[string]float64{
+		"trust/syn_flood":  0,
+		"trust/icmp_flood": 0,
+		"trust/udp_flood":  0,
+	})
+}
+
+// #19504: pre-#3651 helpers (FloodCounterLayoutVersion == 0) must not get
+// fabricated zero baselines, even if FloodCounterOverflowActive is false or
+// slotted IDs are spuriously populated.
+func TestZoneFloodVersionZeroNoFabricatedZeros19504(t *testing.T) {
+	cfg := testCfg13293()
+	trustID := config.StableZoneID("trust")
+
+	gotEmpty, overflow, has := gatherZoneFlood13293(t, &dpuserspace.ProcessStatus{}, cfg)
+	if !has || overflow != 0 {
+		t.Errorf("version-0 overflow gauge = %v present=%v, want 0 present", overflow, has)
+	}
+	if len(gotEmpty) != 0 {
+		t.Errorf("version-0 empty status must emit no flood series, got %v", gotEmpty)
+	}
+
+	gotSpurious, _, _ := gatherZoneFlood13293(t, &dpuserspace.ProcessStatus{
+		FloodCounterLayoutVersion:  0,
+		FloodCounterSlottedZoneIDs: []uint32{trustID},
+	}, cfg)
+	if len(gotSpurious) != 0 {
+		t.Errorf("version-0 status must ignore FloodCounterSlottedZoneIDs, got %v", gotSpurious)
+	}
+}
+
+// #19504: unknown and quarantined zone IDs in FloodCounterSlottedZoneIDs are
+// omitted rather than assigned a fabricated or quarantined zone label.
+func TestZoneFloodUnknownAndQuarantinedSlottedIDOmitted19504(t *testing.T) {
+	cfg := testCfg13293()
+	cfg.Security.Zones["junos-host"] = &config.ZoneConfig{Name: "junos-host"}
+	trustID := config.StableZoneID("trust")
+	reservedID := config.StableZoneID("junos-host")
+
+	apply := &dataplane.ApplyResult{ZoneIDs: map[string]uint32{
+		"trust":      trustID,
+		"untrust":    config.StableZoneID("untrust"),
+		"junos-host": reservedID,
+	}}
+	dp := &descriptorCoverageDP{Manager: dataplane.New(), apply: apply}
+	c := newCollector(&Server{dp: dp})
+	status := &dpuserspace.ProcessStatus{
+		FloodCounterLayoutVersion:  1,
+		FloodCounterSlottedZoneIDs: []uint32{9999, reservedID, trustID},
+	}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(&zoneFloodOnlyCollector13293{c: c, status: status, cfg: cfg})
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() != "xpf_userspace_zone_flood_drops_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			var zone, kind string
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "zone" {
+					zone = l.GetValue()
+				}
+				if l.GetName() == "flood_type" {
+					kind = l.GetValue()
+				}
+			}
+			got[zone+"/"+kind] = m.GetCounter().GetValue()
+		}
+	}
+	assertZoneFloodSamples19504(t, got, map[string]float64{
+		"trust/syn_flood":  0,
+		"trust/icmp_flood": 0,
+		"trust/udp_flood":  0,
+	})
+}
+
+// #19504: emitted flood-drop series follow deterministic sorted zone order and
+// fixed flood_type order (syn_flood, icmp_flood, udp_flood).
+func TestZoneFloodDeterministicOrder19504(t *testing.T) {
+	cfg := testCfg13293()
+	trustID := config.StableZoneID("trust")
+	untrustID := config.StableZoneID("untrust")
+
+	apply := &dataplane.ApplyResult{ZoneIDs: map[string]uint32{
+		"trust":   trustID,
+		"untrust": untrustID,
+	}}
+	dp := &descriptorCoverageDP{Manager: dataplane.New(), apply: apply}
+	c := newCollector(&Server{dp: dp})
+	status := &dpuserspace.ProcessStatus{
+		FloodCounterLayoutVersion:  1,
+		FloodCounterSlottedZoneIDs: []uint32{untrustID, trustID},
+		ZoneFloodCounters: []dpuserspace.ZoneFloodCounterStatus{
+			{ZoneID: untrustID, ICMPFloodEvents: 3},
+		},
+	}
+	ch := make(chan prometheus.Metric, 16)
+	c.emitZoneFloodCounters(ch, status, cfg)
+	close(ch)
+
+	var order []string
+	for m := range ch {
+		var pb dto.Metric
+		if err := m.Write(&pb); err != nil {
+			t.Fatalf("Write metric: %v", err)
+		}
+		if pb.Counter == nil {
+			continue
+		}
+		var zone, kind string
+		for _, l := range pb.GetLabel() {
+			if l.GetName() == "zone" {
+				zone = l.GetValue()
+			}
+			if l.GetName() == "flood_type" {
+				kind = l.GetValue()
+			}
+		}
+		order = append(order, zone+"/"+kind)
+	}
+	want := []string{
+		"trust/syn_flood",
+		"trust/icmp_flood",
+		"trust/udp_flood",
+		"untrust/syn_flood",
+		"untrust/icmp_flood",
+		"untrust/udp_flood",
+	}
+	if !reflect.DeepEqual(order, want) {
+		t.Errorf("emission order = %v, want %v", order, want)
 	}
 }

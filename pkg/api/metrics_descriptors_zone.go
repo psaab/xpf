@@ -172,7 +172,13 @@ func (c *xpfCollector) initZoneDescriptors() {
 	c.zoneFloodDropsTotal = prometheus.NewDesc(
 		"xpf_userspace_zone_flood_drops_total",
 		"Cumulative userspace screen flood drops attributed to a security "+
-			"zone, by flood type (syn_flood, icmp_flood, or udp_flood).",
+			"zone, by flood type (syn_flood, icmp_flood, or udp_flood). "+
+			"Emits zero baselines for every resolved zone holding a live "+
+			"helper flood-counter slot (flood_counter_layout_version > 0 and "+
+			"present in flood_counter_slotted_zone_ids) and all three flood "+
+			"types for any published row, so rate()/increase() see the first "+
+			"burst; omitted for pre-accounting helpers and unslotted/overflowed "+
+			"zones.",
 		[]string{"zone", "flood_type"}, nil,
 	)
 	c.zoneCountersUnpopulatedZones = prometheus.NewDesc(
