@@ -32,11 +32,13 @@ type childSelector struct {
 	IfID         uint32
 }
 
-// gatewayConn is one swanctl connection: the shared IKE parameters of a
-// gateway group plus every member VPN's children and PSKs (#15024).
+// gatewayConn is one swanctl connection: the shared IKE parameters and
+// single effective PSK of a gateway group plus every member VPN's children
+// (#15024, #19271).
 type gatewayConn struct {
 	name           string
 	member         string // representative (first sorted) member VPN
+	members        []string
 	vpn            *config.IPsecVPN
 	gw             *config.IPsecGateway
 	remoteAddrs    []string
@@ -48,7 +50,10 @@ type gatewayConn struct {
 	dpdDelay       int
 	dpdTimeout     int
 	children       []childSelector
-	pskValues      []pskValue
+	psk            pskValue
+	pskBytes       string
+	hasPSK         bool
+	pskConflict    bool
 	pskSelectorKey string
 }
 
@@ -141,7 +146,8 @@ func (m *Manager) generateConfig(ipsecCfg *config.IPsecConfig) string {
 // from the render — a skip class: an unrenderable gateway reference
 // (#2074), an unresolved ike-policy chain (#2270), an unusable IKE DH group
 // (#9919 F-161), an unsupported IKE authentication method, a malformed PSK,
-// a PSK connection with no effective secret (#14139), a responder-only or
+// a PSK connection with no effective secret (#14139), VPNs sharing one
+// named gateway whose effective PSKs disagree (#19271), a responder-only or
 // gateway-less PSK connection with no peer identity to scope its secret
 // to (#14591/#15989), a `protocol ah` proposal with no ESP render path
 // (#4298), a section-breaking VPN or gateway name (#9495), an unresolved
@@ -221,7 +227,9 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 	pskIdentityConflicts := make(map[string]config.IPsecPSKIdentityConflict)
 	for _, conflict := range config.IPsecPSKIdentityConflicts(ipsecCfg) {
 		for _, vpnName := range conflict.AffectedVPNs {
-			pskIdentityConflicts[vpnName] = conflict
+			if _, exists := pskIdentityConflicts[vpnName]; !exists {
+				pskIdentityConflicts[vpnName] = conflict
+			}
 		}
 	}
 
@@ -253,10 +261,19 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		vpn := ipsecCfg.VPNs[name]
 		if conflict, unsafe := pskIdentityConflicts[name]; unsafe {
 			skipped[name] = true
-			slog.Warn("skipping IPsec VPN: peer-only PSK identity collides with another connection or leaves a mixed hostname endpoint without an identity — configure distinct peer identities before loading",
-				"vpn", name, "gateway", conflict.Gateway, "other_vpn", conflict.OtherVPN,
-				"other_gateway", conflict.OtherGateway, "identity", conflict.Identity,
-				"other_identity", conflict.OtherIdentity, "rule", conflict.Rule)
+			if conflict.Kind == "gateway-group-psk-mismatch" {
+				otherVPN := conflict.OtherVPN
+				if name == otherVPN {
+					otherVPN = conflict.VPN
+				}
+				slog.Warn("skipping IPsec VPN: VPNs sharing one IKE gateway resolve to different effective pre-shared keys — configure one shared PSK per gateway (#19271)",
+					"vpn", name, "gateway", conflict.Gateway, "other_vpn", otherVPN)
+			} else {
+				slog.Warn("skipping IPsec VPN: peer-only PSK identity collides with another connection or leaves a mixed hostname endpoint without an identity — configure distinct peer identities before loading",
+					"vpn", name, "gateway", conflict.Gateway, "other_vpn", conflict.OtherVPN,
+					"other_gateway", conflict.OtherGateway, "identity", conflict.Identity,
+					"other_identity", conflict.OtherIdentity, "rule", conflict.Rule)
+			}
 			continue
 		}
 		// Expand once before writing the connection so an explicit selector set
@@ -627,9 +644,10 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		}
 
 		// This VPN passed every skip check. Fold it into its gateway
-		// connection (#15024): the first (sorted) member supplies the
-		// shared IKE parameters; later members contribute only children
-		// and PSKs. Per-child settings ride on each childSelector.
+		// connection (#15024, #19271): the first (sorted) member supplies the
+		// shared IKE parameters; later members contribute children and must
+		// agree on the single gateway PSK. Per-child settings ride on each
+		// childSelector.
 		dpd := deriveDPD(gw, vpn)
 		startAction := ""
 		if gw == nil || !responderOnlyGateway(gw) {
@@ -665,25 +683,53 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 			groupOrder = append(groupOrder, connKey)
 			rendered[connKey] = true
 		}
+		gc.members = append(gc.members, name)
 		gc.children = append(gc.children, enriched...)
 		renderedMembers[name] = true
-		if d, ok := decodedPSKs[name]; ok {
-			// #15991: carry the authored encoding with the value
-			// through the gateway-group fold. A hex PSK and an
-			// ASCII value that literally starts with "0x" are
-			// distinct credentials and must dedupe and render
-			// distinctly — never by string prefix alone.
-			pv := pskValue{value: d, hex: hexPSKs[name]}
-			seen := false
-			for _, v := range gc.pskValues {
-				if v == pv {
-					seen = true
+		if authMethod == "psk" {
+			if d, ok := decodedPSKs[name]; ok {
+				// #15991 / #19271: carry authored encoding with the single
+				// gateway PSK, comparing effective raw key bytes so identical
+				// keys (including hex case variants or ASCII/hex encodings of
+				// identical bytes) collapse cleanly while distinct keys
+				// (such as ASCII "0x61626364" vs hexadecimal "61626364")
+				// trigger the fail-closed conflict belt rather than ever
+				// comma-joining into one broken swanctl secret.
+				pv := pskValue{value: d, hex: hexPSKs[name]}
+				rawBytes := pskValueBytes(pv)
+				if !gc.hasPSK {
+					gc.psk = pv
+					gc.pskBytes = rawBytes
+					gc.hasPSK = true
+				} else if gc.pskBytes != rawBytes {
+					gc.pskConflict = true
+				} else if !gc.psk.hex && pv.hex {
+					gc.psk = pv
 				}
 			}
-			if !seen {
-				gc.pskValues = append(gc.pskValues, pv)
-			}
 		}
+	}
+	if len(groupOrder) > 0 {
+		// Second fail-closed belt behind IPsecPSKIdentityConflicts (#19271):
+		// drop any gateway group whose surviving members disagreed on their
+		// effective PSK so renderConfig can never emit a comma-joined secret.
+		kept := groupOrder[:0]
+		for _, key := range groupOrder {
+			gc := groups[key]
+			if gc.pskConflict {
+				slog.Warn("skipping IPsec gateway connection: member VPNs resolve to different effective pre-shared keys — configure one shared PSK per gateway (#19271)",
+					"connection", key, "members", gc.members)
+				delete(groups, key)
+				delete(rendered, key)
+				for _, mName := range gc.members {
+					delete(renderedMembers, mName)
+					skipped[mName] = true
+				}
+				continue
+			}
+			kept = append(kept, key)
+		}
+		groupOrder = kept
 	}
 	sort.Strings(groupOrder)
 
@@ -831,33 +877,35 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 	}
 	b.WriteString("}\n\n")
 
-	// Secrets — one ike-<connection> block per connection (#15024), holding
-	// every member VPN's distinct PSK comma-joined (swanctl `secret` is a
-	// comma-separated list) and scoped by the representative member's peer
-	// selectors (#3952). Identical PSKs collapse to one value.
+	// Secrets — one ike-<connection> block per PSK connection (#15024,
+	// #19271), holding the connection's single effective PSK scoped by the
+	// representative member's peer selectors (#3952). strongSwan's
+	// load_secret parses secrets.<id>.secret as ONE single value (never
+	// comma-split), matching Junos one-IKE-SA-one-PSK semantics; members
+	// sharing a gateway must agree on their effective PSK (enforced at
+	// strict commit and by the render belt above).
 	b.WriteString("secrets {\n")
 	for _, key := range groupOrder {
 		gc := groups[key]
-		if len(gc.pskValues) == 0 {
+		if !gc.hasPSK {
 			continue
 		}
 		remoteAddrs, localAddr, gw, _ := resolveRemoteAddr(ipsecCfg, gc.vpn)
 		fmt.Fprintf(&b, "  ike-%s {\n", gc.name)
-		if len(gc.pskValues) == 1 && gc.pskValues[0].hex {
-			// #15027 (A16-04): a lone hexadecimal PSK renders as
-			// raw bytes — swanctl's `0x` prefix makes strongSwan
-			// hex-decode the value (validated hex, no quoting
-			// needed), matching the peer holding the same Junos
-			// hex key. Quoting it derived the ASCII digits.
-			fmt.Fprintf(&b, "    secret = 0x%s\n", gc.pskValues[0].value)
+		if gc.psk.hex {
+			// #15027 (A16-04): a hexadecimal PSK renders as raw bytes —
+			// swanctl's `0x` prefix makes strongSwan hex-decode the
+			// value (validated hex, no quoting needed), matching the
+			// peer holding the same Junos hex key. Quoting it derived
+			// the ASCII digits.
+			fmt.Fprintf(&b, "    secret = 0x%s\n", gc.psk.value)
 		} else {
-			// ASCII and grouped renders go through
-			// swanctlSecretRendered: the loader decodes the
-			// VALUE, not the quoting (#15991 fold) — a quoted
-			// "0x…" still hex-decodes, so a colliding ASCII
-			// value is base64-armored (`0s<base64>`), which
-			// charon base64-decodes back to the literal bytes.
-			fmt.Fprintf(&b, "    secret = \"%s\"\n", escapeSwanctlQuoted(sanitizeSwanctlValue(swanctlSecretRendered(gc.pskValues))))
+			// #15991 fold: swanctl's loader decodes the VALUE, not the
+			// quoting — a quoted "0x…" still hex-decodes, so a colliding
+			// ASCII value is base64-armored (`0s<base64>`) by
+			// swanctlSecretToken, which charon base64-decodes back to
+			// the literal bytes; non-colliding ASCII renders verbatim.
+			fmt.Fprintf(&b, "    secret = \"%s\"\n", escapeSwanctlQuoted(sanitizeSwanctlValue(swanctlSecretToken(gc.psk))))
 		}
 		// Scope this PSK to its peer with id selectors (#3952). A PSK
 		// secret with NO id matches ANY peer, so with two or more PSK
@@ -875,6 +923,18 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 	b.WriteString("}\n")
 
 	return b.String(), rendered, renderedMembers, nil
+}
+
+// pskValueBytes returns the raw key bytes strongSwan loads for pv (#19271):
+// hex-decoded bytes when pv.hex is true (already validated by
+// validHexPSKRender), or the literal bytes otherwise.
+func pskValueBytes(pv pskValue) string {
+	if pv.hex {
+		if decoded, err := hex.DecodeString(pv.value); err == nil {
+			return string(decoded)
+		}
+	}
+	return pv.value
 }
 
 // hasDiscriminatingRemoteIdentityRender reports whether gw carries a

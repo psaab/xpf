@@ -103,58 +103,99 @@ func TestASCIIHexPrefixedPSK15991(t *testing.T) {
 		parseSwanctlDoc(t, text).at(t, "secrets", "ike-gw-a").requireSetting(t, "secret", `"0sMHg2MTYyNjM2NA=="`)
 	})
 
-	t.Run("grouped ascii 0x and hex same digits stay distinct", func(t *testing.T) {
+	t.Run("grouped ascii 0x and hex same digits are distinct and skipped rather than collapsed or comma-joined", func(t *testing.T) {
 		cfg := asciiHexFixture15991(
 			map[string]*config.IPsecVPN{
-				"ascii-0x": {Gateway: "gw", PSK: config.NewSecret("0x61626364")},
-				"hex":      {Gateway: "gw", PSK: config.NewSecret("61626364"), PSKHex: true},
+				"ascii-0x":  {Gateway: "gw", PSK: config.NewSecret("0x61626364")},
+				"hex":       {Gateway: "gw", PSK: config.NewSecret("61626364"), PSKHex: true},
+				"unrelated": {Gateway: "gw-ok", PSK: config.NewSecret("healthy-key")},
+			},
+			map[string]*config.IPsecGateway{
+				"gw":    {Name: "gw", Address: "203.0.113.1", IKEPolicy: "pol"},
+				"gw-ok": {Name: "gw-ok", Address: "203.0.113.2", IKEPolicy: "pol"},
+			})
+		text, rendered, err := m.renderConfig(cfg)
+		if err != nil {
+			t.Fatalf("renderConfig: %v", err)
+		}
+		// #15991 + #19271: ASCII "0x61626364" (10 bytes) and hexadecimal
+		// 61626364 (4 bytes "abcd") are distinct credentials, and swanctl
+		// secrets.<id>.secret takes ONE value (never comma-split). The
+		// conflicting gateway group must be skipped (never collapsed to one
+		// token or comma-joined into "0s...,0x..."), while unrelated gateways
+		// still render.
+		if rendered["gw"] || !rendered["gw-ok"] {
+			t.Fatalf("rendered = %v, want only {gw-ok}\n%s", rendered, text)
+		}
+		secrets := parseSwanctlDoc(t, text).at(t, "secrets")
+		if _, ok := parseSecretBlocks(t, text)["ike-gw"]; ok {
+			t.Fatalf("conflicting gateway must emit no ike-gw secret:\n%s", text)
+		}
+		secrets.at(t, "ike-gw-ok").requireSetting(t, "secret", `"healthy-key"`)
+	})
+
+	t.Run("grouped identical ascii 0x dedupes cleanly; adding differing plain skips group", func(t *testing.T) {
+		cfg := asciiHexFixture15991(
+			map[string]*config.IPsecVPN{
+				"a1": {Gateway: "gw", PSK: config.NewSecret("0x61626364")},
+				"a2": {Gateway: "gw", PSK: config.NewSecret("0x61626364")},
 			},
 			map[string]*config.IPsecGateway{
 				"gw": {Name: "gw", Address: "203.0.113.1", IKEPolicy: "pol"},
 			})
-		text, _, err := m.renderConfig(cfg)
+		text, rendered, err := m.renderConfig(cfg)
 		if err != nil {
 			t.Fatalf("renderConfig: %v", err)
 		}
-		// Both credentials survive as distinct comma elements (sorted
-		// member order, ascii-0x first): the ASCII member armored, the
-		// hex member as its 0x token. Pre-fix these collapsed to one
-		// raw-hex token (or, armored wrongly, would hex-decode at load).
-		parseSwanctlDoc(t, text).at(t, "secrets", "ike-gw").requireSetting(t, "secret", `"0sMHg2MTYyNjM2NA==,0x61626364"`)
-	})
-
-	t.Run("grouped identical ascii 0x dedupes, ascii 0x plus plain", func(t *testing.T) {
-		cfg := asciiHexFixture15991(
-			map[string]*config.IPsecVPN{
-				"a1":    {Gateway: "gw", PSK: config.NewSecret("0x61626364")},
-				"a2":    {Gateway: "gw", PSK: config.NewSecret("0x61626364")},
-				"plain": {Gateway: "gw", PSK: config.NewSecret("other")},
-			},
-			map[string]*config.IPsecGateway{
-				"gw": {Name: "gw", Address: "203.0.113.1", IKEPolicy: "pol"},
-			})
-		text, _, err := m.renderConfig(cfg)
-		if err != nil {
-			t.Fatalf("renderConfig: %v", err)
+		if !rendered["gw"] {
+			t.Fatalf("grouped identical ascii 0x must render:\n%s", text)
 		}
-		parseSwanctlDoc(t, text).at(t, "secrets", "ike-gw").requireSetting(t, "secret", `"0sMHg2MTYyNjM2NA==,other"`)
+		parseSwanctlDoc(t, text).at(t, "secrets", "ike-gw").requireSetting(t, "secret", `"0sMHg2MTYyNjM2NA=="`)
+
+		// Adding a third member with a differing plain PSK must fail closed
+		// rather than emit a broken comma-joined "0s...,other" secret (#19271).
+		cfg.VPNs["plain"] = &config.IPsecVPN{Gateway: "gw", PSK: config.NewSecret("other")}
+		text, rendered, err = m.renderConfig(cfg)
+		if err != nil {
+			t.Fatalf("renderConfig(conflict): %v", err)
+		}
+		if rendered["gw"] {
+			t.Fatalf("grouped differing ascii 0x + plain must be skipped, rendered=%v\n%s", rendered, text)
+		}
+		if _, ok := parseSecretBlocks(t, text)["ike-gw"]; ok {
+			t.Fatalf("conflicting gateway must emit no ike-gw secret:\n%s", text)
+		}
 	})
 
-	t.Run("grouped plain members unchanged", func(t *testing.T) {
+	t.Run("grouped identical plain dedupes; differing plain skips group", func(t *testing.T) {
 		cfg := asciiHexFixture15991(
 			map[string]*config.IPsecVPN{
 				"a1": {Gateway: "gw", PSK: config.NewSecret("secret-one")},
-				"a2": {Gateway: "gw", PSK: config.NewSecret("secret-two")},
+				"a2": {Gateway: "gw", PSK: config.NewSecret("secret-one")},
 			},
 			map[string]*config.IPsecGateway{
 				"gw": {Name: "gw", Address: "203.0.113.1", IKEPolicy: "pol"},
 			})
-		text, _, err := m.renderConfig(cfg)
+		text, rendered, err := m.renderConfig(cfg)
 		if err != nil {
 			t.Fatalf("renderConfig: %v", err)
 		}
-		// Byte-identical to the pre-#15991 grouped render.
-		parseSwanctlDoc(t, text).at(t, "secrets", "ike-gw").requireSetting(t, "secret", `"secret-one,secret-two"`)
+		if !rendered["gw"] {
+			t.Fatalf("grouped identical plain PSKs must render:\n%s", text)
+		}
+		parseSwanctlDoc(t, text).at(t, "secrets", "ike-gw").requireSetting(t, "secret", `"secret-one"`)
+
+		cfg.VPNs["a2"].PSK = config.NewSecret("secret-two")
+		text, rendered, err = m.renderConfig(cfg)
+		if err != nil {
+			t.Fatalf("renderConfig(conflict): %v", err)
+		}
+		if rendered["gw"] {
+			t.Fatalf("grouped differing plain PSKs must be skipped rather than comma-joined, rendered=%v\n%s", rendered, text)
+		}
+		if _, ok := parseSecretBlocks(t, text)["ike-gw"]; ok {
+			t.Fatalf("conflicting gateway must emit no ike-gw secret:\n%s", text)
+		}
 	})
 
 	t.Run("lone 0x with non-hex tail is base64-armored", func(t *testing.T) {

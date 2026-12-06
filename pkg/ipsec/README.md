@@ -404,11 +404,17 @@ all files stay in `package ipsec`, so the public API is unchanged.
   empty even with active tunnels. Golden fixtures captured from real output
   live in `testdata/swanctl_list_sas_*.txt`; edit the parser only alongside a
   fixture so it can't silently drift from reality again.
-- **One swanctl connection per IKE gateway (#15024).** VPNs referencing the
-  same defined gateway render as children of a single gateway-named
-  connection (the first sorted member supplies the shared IKE parameters;
-  per-child ESP/DF/start/DPD/if_id stay per VPN), with one `ike-<gateway>`
-  secret comma-joining the members' distinct PSKs. Two per-VPN connections
+- **One swanctl connection per IKE gateway (#15024, #19271).** VPNs
+  referencing the same defined gateway render as children of a single
+  gateway-named connection (the first sorted member supplies the shared IKE
+  parameters; per-child ESP/DF/start/DPD/if_id stay per VPN), with one
+  `ike-<gateway>` secret holding the gateway's single effective PSK.
+  strongSwan's `load_secret` parses `secrets.<id>.secret` as ONE single value
+  (never comma-split), matching Junos one-IKE-SA-one-PSK semantics: VPNs
+  sharing a gateway whose effective PSKs disagree are rejected at strict
+  commit (`IPsecPSKIdentityConflicts` / `validateIPsecResponderIdentityStrict`,
+  warning on tolerant load) and skipped as a group by the render belt rather
+  than comma-joining secrets. Two per-VPN connections
   made a peer that runs both VPNs as children of one IKE SA reject the
   second child's traffic selectors (TS_UNACCEPTABLE). Inline
   literal/hostname and empty endpoints keep per-VPN connections — except
@@ -973,8 +979,10 @@ all files stay in `package ipsec`, so the public API is unchanged.
   colliding with either prefix (e.g. `ascii-text 0x61626364`) is
   therefore base64-armored as `secret = "0s<base64 of the literal
   bytes>"`, which charon decodes back to exactly the authored
-  string; it also stays a distinct grouped element from a
-  hexadecimal key with the same digits. Non-colliding ASCII renders
+  string; because its raw key bytes differ from a hexadecimal key
+  with the same digits, combining both on one gateway is rejected at
+  strict commit and skipped by the render belt (#19271) rather than
+  collapsing or comma-joining them. Non-colliding ASCII renders
   are byte-identical to before.
 - **PSK secret `id` selectors (#3952).** Each `secrets { ike-<conn> {
   secret = ... } }` PSK block now emits `id-<n>` selector(s) scoping the

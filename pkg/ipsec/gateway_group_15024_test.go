@@ -32,11 +32,11 @@ func gatewayGroupCfg15024() *config.IPsecConfig {
 			"prop1": {Name: "prop1", EncryptionAlg: "aes-256-cbc", AuthAlg: "hmac-sha-256-128"},
 		},
 		VPNs: map[string]*config.IPsecVPN{
-			"vpn1": {PSK: config.NewSecret("secret-one"), Name: "vpn1", Gateway: "gw", IPsecPolicy: "ipsec-pol",
+			"vpn1": {PSK: config.NewSecret("shared-secret"), Name: "vpn1", Gateway: "gw", IPsecPolicy: "ipsec-pol",
 				TrafficSelectors: map[string]*config.IPsecTrafficSelector{
 					"ts1": {Name: "ts1", LocalIP: "10.1.0.0/24", RemoteIP: "10.9.1.0/24"},
 				}},
-			"vpn2": {PSK: config.NewSecret("secret-two"), Name: "vpn2", Gateway: "gw", IPsecPolicy: "ipsec-pol",
+			"vpn2": {PSK: config.NewSecret("shared-secret"), Name: "vpn2", Gateway: "gw", IPsecPolicy: "ipsec-pol",
 				TrafficSelectors: map[string]*config.IPsecTrafficSelector{
 					"ts2": {Name: "ts2", LocalIP: "10.2.0.0/24", RemoteIP: "10.9.2.0/24"},
 				}},
@@ -74,13 +74,29 @@ func TestGatewayGroupSecretsAndIndex15024(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderConfig: %v", err)
 	}
-	// Both VPNs' PSKs are scoped under the single gateway connection's secret.
+	// Both VPNs' shared PSK is scoped once under the single gateway connection's
+	// secret (swanctl secrets.<id>.secret takes a single value, never comma-split,
+	// #19271).
 	secrets := parseSwanctlDoc(t, text).at(t, "secrets")
 	if got := secrets.childNames(); !reflect.DeepEqual(got, []string{"ike-gw"}) {
 		t.Fatalf("secrets = %v, want [ike-gw]\n%s", got, text)
 	}
-	if s := secrets.at(t, "ike-gw").setting(t, "secret"); s != `"secret-one,secret-two"` && s != `"secret-two,secret-one"` {
-		t.Fatalf("ike-gw secret = %s, want both VPN PSKs\n%s", s, text)
+	secrets.at(t, "ike-gw").requireSetting(t, "secret", `"shared-secret"`)
+
+	// #19271: differing effective PSKs on one gateway must NOT render a literal
+	// comma-joined secret — the render belt fails closed and skips the group.
+	conflictCfg := gatewayGroupCfg15024()
+	conflictCfg.VPNs["vpn1"].PSK = config.NewSecret("secret-one")
+	conflictCfg.VPNs["vpn2"].PSK = config.NewSecret("secret-two")
+	conflictText, conflictRendered, err := m.renderConfig(conflictCfg)
+	if err != nil {
+		t.Fatalf("renderConfig(conflict): %v", err)
+	}
+	if len(conflictRendered) != 0 {
+		t.Fatalf("conflicting gateway PSKs must be skipped, rendered=%v\n%s", conflictRendered, conflictText)
+	}
+	if got := parseSwanctlDoc(t, conflictText).at(t, "secrets").childNames(); len(got) != 0 {
+		t.Fatalf("conflicting gateway PSKs must emit no secret (never comma-joined), got %v\n%s", got, conflictText)
 	}
 
 	idx := BuildSANameIndex(cfg)
@@ -119,7 +135,9 @@ func TestGatewayGroupSecretsAndIndex15024(t *testing.T) {
 func TestGatewayGroupDistinctGatewaysStaySeparate15024(t *testing.T) {
 	cfg := gatewayGroupCfg15024()
 	cfg.Gateways["gw2"] = &config.IPsecGateway{Name: "gw2", Address: "198.51.100.2", IKEPolicy: "ike-pol"}
+	cfg.VPNs["vpn1"].PSK = config.NewSecret("secret-one")
 	cfg.VPNs["vpn2"].Gateway = "gw2"
+	cfg.VPNs["vpn2"].PSK = config.NewSecret("secret-two")
 	text, rendered, err := (&Manager{}).renderConfig(cfg)
 	if err != nil {
 		t.Fatalf("renderConfig: %v", err)
@@ -127,11 +145,15 @@ func TestGatewayGroupDistinctGatewaysStaySeparate15024(t *testing.T) {
 	if len(rendered) != 2 || !rendered["gw"] || !rendered["gw2"] {
 		t.Fatalf("rendered = %v, want {gw gw2}\n%s", rendered, text)
 	}
-	conns := parseSwanctlDoc(t, text).at(t, "connections")
+	doc := parseSwanctlDoc(t, text)
+	conns := doc.at(t, "connections")
 	if got := conns.at(t, "gw", "children").childNames(); !reflect.DeepEqual(got, []string{"vpn1-ts1"}) {
 		t.Errorf("gw children = %v, want [vpn1-ts1]", got)
 	}
 	if got := conns.at(t, "gw2", "children").childNames(); !reflect.DeepEqual(got, []string{"vpn2-ts2"}) {
 		t.Errorf("gw2 children = %v, want [vpn2-ts2]", got)
 	}
+	secrets := doc.at(t, "secrets")
+	secrets.at(t, "ike-gw").requireSetting(t, "secret", `"secret-one"`)
+	secrets.at(t, "ike-gw2").requireSetting(t, "secret", `"secret-two"`)
 }

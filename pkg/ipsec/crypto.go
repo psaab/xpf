@@ -2,7 +2,6 @@ package ipsec
 
 import (
 	"encoding/base64"
-	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -69,14 +68,15 @@ func asciiValueCollidesWithSwanctlEncoding(v string) bool {
 	return v[1] == 'x' || v[1] == 'X' || v[1] == 's' || v[1] == 'S'
 }
 
-// swanctlSecretToken is the loader-facing token for one PSK element:
-// a hex-authored value keeps its `0x<hex>` token (#15027); an ASCII
-// value that collides with the loader's `0x`/`0s` decoding is
-// base64-armored as `0s<base64 of the literal bytes>` so charon
-// recovers exactly the authored string; any other ASCII value is
-// itself. Base64 output contains no comma, quote, backslash or
-// control byte, so armoring also removes those bytes from the token
-// (the surrounding render still sanitizes/escapes the joined value).
+// swanctlSecretToken is the loader-facing token for a connection's single PSK:
+// a hex-authored value keeps its `0x<hex>` token (#15027); an ASCII value
+// that collides with the loader's `0x`/`0s` decoding is base64-armored as
+// `0s<base64 of the literal bytes>` so charon recovers exactly the authored
+// string (#15991); any other ASCII value is itself. Base64 output contains no
+// comma, quote, backslash or control byte (the surrounding render still
+// sanitizes/escapes the quoted value). strongSwan's load_secret reads
+// secrets.<id>.secret as ONE single value — never a comma-separated list — so
+// multiple distinct PSKs are never joined into one secret (#19271).
 func swanctlSecretToken(pv pskValue) string {
 	if pv.hex {
 		return "0x" + pv.value
@@ -85,25 +85,4 @@ func swanctlSecretToken(pv pskValue) string {
 		return "0s" + base64.StdEncoding.EncodeToString([]byte(pv.value))
 	}
 	return pv.value
-}
-
-// swanctlSecretRendered is the value charon must receive for a
-// connection's PSK set, before the renderer's sanitize/escape pass:
-// a lone ASCII value renders its token directly; a grouped set
-// (#15024) is the comma-joined member tokens that the existing
-// render wraps in one quoted string. Per-element armoring is what
-// keeps a colliding ASCII member (and a hex member beside it)
-// loadable from that single string — the pre-fold renderer emitted
-// the ASCII bytes bare, so a grouped `"0x61626364,other"` loaded
-// with its first element hex-re-decoded (or, for a non-hex tail,
-// failed chunk_from_hex on the whole joined value).
-func swanctlSecretRendered(values []pskValue) string {
-	if len(values) == 1 {
-		return swanctlSecretToken(values[0])
-	}
-	parts := make([]string, len(values))
-	for i, pv := range values {
-		parts[i] = swanctlSecretToken(pv)
-	}
-	return strings.Join(parts, ",")
 }

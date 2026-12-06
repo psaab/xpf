@@ -161,12 +161,17 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 			"`security ike gateway <name>` with a remote-identity, "+
 			"or use an IP-literal endpoint (#16708)", name, rawGw)
 	}
-	// #17772: peer-only selectors must not expose a different credential to
-	// another connection. Compare complete effective peer selector sets
-	// (including IP-address defaults) against configured local-identity or
-	// the default local IP identity; diagnostics never expose PSK values.
+	// #17772 / #19271: peer-only selectors must not expose a different
+	// credential to another connection, and VPNs sharing one named IKE gateway
+	// must agree on one effective PSK (one IKE SA, one swanctl secret value).
+	// Compare complete effective peer selector sets (including IP-address
+	// defaults) against configured local-identity or the default local IP
+	// identity; diagnostics never expose PSK values.
 	if conflicts := IPsecPSKIdentityConflicts(ipsec); len(conflicts) != 0 {
 		c := conflicts[0]
+		if c.Kind == "gateway-group-psk-mismatch" {
+			return fmt.Errorf("security ipsec vpn %q and %q: both reference ike gateway %q but resolve to different effective pre-shared keys; one IKE gateway shares one IKE SA and one PSK (swanctl secrets.<id>.secret takes a single value) — configure the same pre-shared-key on the ike-policy or on every VPN sharing gateway %q, or use distinct ike gateways (#19271)", c.VPN, c.OtherVPN, c.Gateway, c.Gateway)
+		}
 		if c.Kind == "mixed-hostname-ip" {
 			return fmt.Errorf("security ipsec vpn %q: ike gateway %q has mixed hostname/IP endpoints including %q but no discriminating remote-identity; peer-only PSK selectors cover IP literals, not the hostname's resolved peer identity — configure `security ike gateway %s remote-identity <type> <value>` (#17772)", c.VPN, c.Gateway, c.Identity, c.Gateway)
 		}

@@ -42,23 +42,38 @@ type ipsecPSKIdentityGroup struct {
 	gateway         string
 	members         []string
 	psks            map[string]struct{}
+	firstVPN        string
+	firstPSK        string
+	mismatchVPN     string
 	peerSelectors   []ipsecPSKPeerSelector
 	localIdentities []ipsecPSKPeerSelector
 	mixedHostname   string
 }
 
-// IPsecPSKIdentityConflicts finds cross-connection peer-identity collisions
-// that would make strongSwan enumerate one PSK for another connection. The
-// selectors mirror the renderer: explicit remote-identity, dynamic-hostname
-// identity, or concrete IP gateway addresses. Configured local-identity, or
-// the effective local IP address when none is configured, is checked only
-// against another connection's peer selector; local identities are never
-// added to secret owners. Equal effective PSK sets under the same
+// IPsecPSKIdentityConflicts finds PSK credential and selector conflicts that
+// would prevent strongSwan from authenticating each connection with its own
+// secret:
+//   - VPNs sharing one named IKE gateway whose effective PSKs disagree
+//     (#19271): swanctl secrets.<id>.secret takes a single value (never
+//     comma-split) and one IKE gateway negotiates one Phase-1 IKE SA;
+//   - a mixed hostname/IP endpoint list without a discriminating remote
+//     identity (#17772);
+//   - cross-connection peer-identity collisions that would make strongSwan
+//     enumerate one PSK for another connection (#17772, #18428, #18682,
+//     #19020).
+//
+// The selectors mirror the renderer: explicit remote-identity,
+// dynamic-hostname identity, or concrete IP gateway addresses. Configured
+// local-identity, or the effective local IP address when none is configured,
+// is checked only against another connection's peer selector; local identities
+// are never added to secret owners. Equal effective PSK sets under the same
 // identity are one credential repeated, not a cross-key collision.
 //
-// Only VPN-referenced PSK connections with an effective key participate.
-// VPNs sharing one named gateway are one IKE connection and are grouped
-// before comparison, matching the renderer's gateway fold.
+// Only VPN-referenced PSK connections with a usable effective key participate
+// (empty, malformed hex, and malformed $9$ keys are left to #14139/#15027/#15990
+// and their per-VPN render belts). VPNs sharing one named gateway are one IKE
+// connection and are grouped before comparison, matching the renderer's
+// gateway fold.
 func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 	if ipsec == nil {
 		return nil
@@ -80,18 +95,10 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 		if !ipsecVPNAuthNeedsPSK(ipsec, gw) {
 			continue
 		}
-		psk := ipsecVPNEffPSK(ipsec, vpn, gw)
-		if psk == "" {
+		fingerprint, ok := ipsecVPNEffPSKBytes(ipsec, vpn, gw)
+		if !ok {
 			continue
 		}
-		if ipsecVPNPSKIsHex(ipsec, vpn, gw) {
-			if decoded, err := hex.DecodeString(psk); err == nil {
-				psk = string(decoded)
-			} else {
-				psk = "invalid-hex:" + psk
-			}
-		}
-		fingerprint := psk
 
 		key := "vpn:" + name
 		gatewayLabel := vpn.RawGatewaySpec()
@@ -110,6 +117,12 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 		}
 		group.members = append(group.members, name)
 		group.psks[fingerprint] = struct{}{}
+		if group.firstVPN == "" {
+			group.firstVPN = name
+			group.firstPSK = fingerprint
+		} else if group.mismatchVPN == "" && fingerprint != group.firstPSK {
+			group.mismatchVPN = name
+		}
 
 		endpoints := inlineEndpoints
 		if gw != nil {
@@ -163,21 +176,37 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 
 	var conflicts []IPsecPSKIdentityConflict
 	for _, group := range groups {
-		if group.mixedHostname == "" {
-			continue
+		if group.mixedHostname != "" {
+			conflicts = append(conflicts, IPsecPSKIdentityConflict{
+				VPN:          group.members[0],
+				Gateway:      group.gateway,
+				Identity:     group.mixedHostname,
+				Kind:         "mixed-hostname-ip",
+				AffectedVPNs: append([]string(nil), group.members...),
+			})
 		}
-		conflicts = append(conflicts, IPsecPSKIdentityConflict{
-			VPN:          group.members[0],
-			Gateway:      group.gateway,
-			Identity:     group.mixedHostname,
-			Kind:         "mixed-hostname-ip",
-			AffectedVPNs: append([]string(nil), group.members...),
-		})
+		if group.mismatchVPN != "" {
+			conflicts = append(conflicts, IPsecPSKIdentityConflict{
+				VPN:          group.firstVPN,
+				OtherVPN:     group.mismatchVPN,
+				Gateway:      group.gateway,
+				OtherGateway: group.gateway,
+				Kind:         "gateway-group-psk-mismatch",
+				AffectedVPNs: append([]string(nil), group.members...),
+			})
+		}
 	}
 
 	for i, a := range groups {
+		// #19271: a gateway group whose own members disagree on effective PSK
+		// is already rejected at commit and skipped by the render belt, so it
+		// emits no secret in strongSwan and must not cause a collateral skip
+		// of a healthy overlapping gateway on tolerant load.
+		if a.mismatchVPN != "" {
+			continue
+		}
 		for _, b := range groups[i+1:] {
-			if a.key == b.key || ipsecPSKSetsEqual(a.psks, b.psks) {
+			if b.mismatchVPN != "" || a.key == b.key || ipsecPSKSetsEqual(a.psks, b.psks) {
 				continue
 			}
 			// #18428/#18682: strongSwan selects a secret through has_owner()
@@ -264,16 +293,39 @@ func ipsecPSKSetsEqual(a, b map[string]struct{}) bool {
 	return true
 }
 
-func ipsecVPNPSKIsHex(ipsec *IPsecConfig, vpn *IPsecVPN, gw *IPsecGateway) bool {
-	if vpn.PSK.Reveal() != "" {
-		return vpn.PSKHex
+// ipsecVPNEffPSKBytes resolves the raw PSK bytes strongSwan would load for a
+// VPN, mirroring pkg/ipsec's precedence (vpn.PSK else gateway ike-policy PSK)
+// and decoding rules (#15027, #15990, #15991, #19271). Empty, malformed-hex,
+// and malformed/decode-to-empty $9$ keys return ok=false so #14139/#15027/#15990
+// report their own diagnostics at commit and tolerant renders keep a healthy
+// sibling when only the malformed member is skipped.
+func ipsecVPNEffPSKBytes(ipsec *IPsecConfig, vpn *IPsecVPN, gw *IPsecGateway) (string, bool) {
+	if ipsec == nil || vpn == nil {
+		return "", false
 	}
-	if gw != nil {
+	raw := vpn.PSK.Reveal()
+	isHex := vpn.PSKHex
+	if raw == "" && gw != nil {
 		if policy, ok := ipsec.IKEPolicies[gw.IKEPolicy]; ok && policy != nil {
-			return policy.PSKHex
+			raw = policy.PSK.Reveal()
+			isHex = policy.PSKHex
 		}
 	}
-	return false
+	if raw == "" {
+		return "", false
+	}
+	if isHex {
+		decoded, err := hex.DecodeString(raw)
+		if err != nil {
+			return "", false
+		}
+		return string(decoded), true
+	}
+	decoded, err := DecodeJunos9Secret(raw)
+	if err != nil || decoded == "" {
+		return "", false
+	}
+	return decoded, true
 }
 
 // IPsecPSKPeerSelectorsForEndpoints returns the ordered peer-only id selectors
