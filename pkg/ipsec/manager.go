@@ -1860,6 +1860,11 @@ func (m *Manager) terminateRemovedConns(removed []string) (terminated, failed []
 // not leaving the tunnel down by accident: the new config is loaded,
 // the peer (responder-only) or the first matching packet (trap)
 // re-establishes under the new settings, exactly as on a fresh load.
+//
+// For #15024 gateway-grouped connections, tearing down the gateway IKE SA
+// destroys every member VPN's child SAs, so re-initiation walks every
+// surviving active eager member VPN on that gateway and deduplicates by
+// child name rather than connection name (#19273).
 func (m *Manager) reinitiateChangedConnections(ipsecCfg *config.IPsecConfig, changed, terminated, deferred, failed []string, passiveVPNs map[string]bool) error {
 	if ipsecCfg == nil || (len(changed) == 0 && len(deferred) == 0) {
 		return nil
@@ -1886,31 +1891,40 @@ func (m *Manager) reinitiateChangedConnections(ipsecCfg *config.IPsecConfig, cha
 		return nil
 	}
 	// Membership is per-VPN (#15989 fold): a VPN the renderer skipped
-	// (e.g. a gateway-less PSK) must never initiate, and must not mark
-	// its connection done and suppress a healthy member that shares
-	// the connection name. A failed membership render falls back to
-	// the name-only walk (prior behavior).
+	// (e.g. a gateway-less PSK, #10681 invalid bind-interface, or #19271
+	// gateway PSK mismatch) must never initiate. A failed membership render
+	// falls back to the name-only walk (prior behavior).
 	var members map[string]bool
-	if _, _, m, err := (&Manager{}).renderConfigMembers(ipsecCfg); err == nil {
-		members = m
+	if _, _, renderedMembers, err := (&Manager{}).renderConfigMembers(ipsecCfg); err == nil {
+		members = renderedMembers
 	}
 	connectionKeys := gatewayKeysFor(ipsecCfg)
 	var errs []error
-	done := make(map[string]bool)
+	// #19273: terminateRemovedConns force-terminates a changed #15024
+	// gateway-grouped connection whole (`--terminate --ike <gateway> --force`),
+	// destroying every member VPN's child SAs. Deduplicate per child name
+	// rather than per gateway connection so EVERY surviving active eager
+	// member VPN's children on that gateway are re-initiated once each,
+	// while passive/standby, non-eager, and render-skipped siblings are
+	// never initiated and one child's error never drops remaining siblings.
+	doneChild := make(map[string]bool)
 	for _, name := range sortedVPNNames(ipsecCfg.VPNs) {
 		if members != nil && !members[name] {
 			continue
 		}
 		vpn := ipsecCfg.VPNs[name]
 		connName := connectionKeys[name]
-		if done[connName] || !changedSet[connName] || !terminatedSet[connName] {
+		if !changedSet[connName] || !terminatedSet[connName] {
 			continue
 		}
 		if passiveVPNs[name] || !vpnEagerlyInitiates(ipsecCfg, vpn) {
 			continue
 		}
-		done[connName] = true
 		for _, child := range effectiveTrafficSelectors(name, vpn) {
+			if doneChild[child.Name] {
+				continue
+			}
+			doneChild[child.Name] = true
 			if err := m.InitiateConnection(child.Name); err != nil {
 				errs = append(errs, fmt.Errorf("reinitiate changed IPsec connection %s child %s: %w",
 					connName, child.Name, err))

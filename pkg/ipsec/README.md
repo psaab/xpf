@@ -921,21 +921,31 @@ all files stay in `package ipsec`, so the public API is unchanged.
   Upgrade note: `renderedConnectionHashes` changes once on
   upgrade for `immediately` connections so `Apply` re-establishes them
   under the new recovery policy.
-- **Post-change reinitiation honours initiation intent (#14140).**
+- **Post-change reinitiation honours initiation intent and re-initiates all
+  eager gateway siblings (#14140, #19273).**
   `reinitiateChangedConnections` reinitiates a changed+terminated
   connection only when its NEW rendered policy would itself eagerly
   initiate —
   `establish-tunnels immediately` on a non-responder-only gateway (the
   `start_action = trap|start` arm, #19272, resolved through
   `resolveRemoteAddr` so a legacy inline endpoint counts and a
-  responder-only gateway does not).
-  `on-traffic` (trap), the #14592 unset default (also trap),
-  `responder-only`, and responder-only-gateway modes are terminated
-  but not eagerly reinitiated: the peer or the first matching packet
-  re-establishes under the new settings, as on a fresh load, and an
-  unrelated config change no longer fails Apply on a `swanctl --initiate`
-  against `%any`. The HA failover path (`reinitiateIPsecSAs`) is a
-  separate, explicitly operator-driven re-initiation and is unchanged.
+  responder-only gateway does not). Because `terminateRemovedConns` tears
+  down a `#15024` gateway-grouped connection whole (`swanctl --terminate
+  --ike <gateway> --force`), destroying every member VPN's child SAs,
+  `reinitiateChangedConnections` deduplicates per child name rather than
+  per gateway connection (#19273) so EVERY surviving active eager member
+  VPN's children on that gateway are re-initiated once each across
+  full-load, partial-load (#15129), and deferred-reinitiate (#17882)
+  settlement paths (and a single child's initiate error never skips
+  remaining sibling children). `on-traffic` (trap), the #14592 unset
+  default (also trap), `responder-only`, responder-only-gateway,
+  HA-passive (`ApplyHooks.PassiveVPNs`), and render-skipped (#10681,
+  #15989, #19271) VPNs are never eagerly initiated: the peer or the first
+  matching packet re-establishes non-eager tunnels under the new settings,
+  as on a fresh load, and an unrelated config change no longer fails Apply
+  on a `swanctl --initiate` against `%any`. The HA failover path
+  (`reinitiateIPsecSAs`) is a separate, explicitly operator-driven
+  re-initiation and is unchanged.
 - **Two VPNs may not render the same SA name (#9624).** The renderer keeps
   child names unique only within one VPN (#5122). Across VPNs, two
   ordinary-looking configs collide:
