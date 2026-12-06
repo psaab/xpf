@@ -1633,8 +1633,16 @@ constraint reminder in the #18719 sense (`docs/config-schema.md`,
 - **Kernel cells.** `make test-fabricsegment-kernel`, part of `make test`,
   runs the cells in `pkg/fabricsegment/sampler_linux_test.go`
   (`TapSamplerKernelCells18719`: tap and filter, parent down/up, bind while
-  down, parent re-created) under `unshare -rn` with `XPF_REQUIRE_NETNS=1`,
-  by name. Without a usable netns, the NOT-EXAMINED line names the cause.
+  down, parent re-created, fallback-tunnel netns `#19553`) under
+  `scripts/testguard-run.sh` with `XPF_REQUIRE_NETNS=1`, by name. Each cell
+  creates its own private network namespace via `testguard.EnterNewNetnsFrom`
+  (restoring its OS thread before unlock under `testguard.Run` / `#19088`,
+  with `Monitor` sampler goroutines isolated via `testguard.InNetns`), so
+  hosts with loaded tunnel modules (`ip_gre`, `sit`, `ip6_tunnel`, etc.) that
+  populate kernel fallback devices (`gre0`, `gretap0`, `erspan0`, `sit0`,
+  `ip6tnl0`, ...) under `net.core.fb_tunnels_only_for_init_net=0` run green
+  instead of failing an `"only lo"` link check. Without a usable netns, the
+  NOT-EXAMINED line names the cause.
   - The filter is counted with `PACKET_STATISTICS`, so an accept-all filter
     cannot hide behind the userspace re-check.
   - No XDP program is attached there, so those cells do not establish

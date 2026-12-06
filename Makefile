@@ -1513,7 +1513,7 @@ test-fabricsegment-kernel:
 			exit 1; \
 		fi; \
 		cause=$$(printf '%s\n' "$$out" | sed -n 's/^SKIP: //p' | head -1); \
-		echo "make test: NOT-EXAMINED — fabric-segment kernel cells (4 cells: #18719 tap/filter, parent down/up, bind while down, parent re-created)."; \
+		echo "make test: NOT-EXAMINED — fabric-segment kernel cells (5 cells: #18719 tap/filter, parent down/up, bind while down, parent re-created; #19553 fallback-tunnel netns)."; \
 		echo "  Cause: $${cause:-unknown (the leg returned 77 without a SKIP line)}. The real-kernel cells did not run."; \
 		exit 0; \
 	fi; \

@@ -1,7 +1,7 @@
 #!/bin/sh
 # selftest-fabricsegment-kernel_18719.sh — run the pkg/fabricsegment
-# real-kernel cells (#18719, #18751 review) under `unshare -rn` with
-# XPF_REQUIRE_NETNS=1.
+# real-kernel cells (#18719, #18751 review, #19553) under
+# scripts/testguard-run.sh with XPF_REQUIRE_NETNS=1.
 #
 # The cells drive the fabric-segment watcher's real AF_PACKET tap on veth
 # pairs: nothing queued before bind, the kernel cBPF filter (counted with
@@ -35,17 +35,29 @@ if ! command -v unshare >/dev/null 2>&1; then
 	echo "SKIP: unshare not found — cannot self-isolate a private netns"
 	exit 77
 fi
-if ! unshare -rn true 2>/dev/null; then
+# Probe private-netns capability before invoking testguard-run.sh so hosts
+# without unprivileged userns (or root) still report exit 77 (NOT-EXAMINED).
+# When already uid 0, avoid -r so we do not enter a nested userns.
+UNSHARE_FLAGS="-rn"
+if [ "$(id -u 2>/dev/null)" = "0" ]; then
+	UNSHARE_FLAGS="-n"
+fi
+if ! unshare "$UNSHARE_FLAGS" true 2>/dev/null; then
 	echo "SKIP: cannot create a private netns (needs unprivileged userns or root)"
 	exit 77
 fi
 
-CELLS="TestTapSamplerOnARealSegment18719 TestTapSamplerSurvivesParentDownUp18719 TestTapSamplerBoundWhileParentDown18719 TestTapSamplerParentRecreated18719"
+CELLS="TestTapSamplerOnARealSegment18719 TestTapSamplerSurvivesParentDownUp18719 TestTapSamplerBoundWhileParentDown18719 TestTapSamplerParentRecreated18719 TestTapSamplerRunsWithFallbackTunnelDevices19553"
 pattern=$(printf '%s' "$CELLS" | tr ' ' '|')
 
+# Run through scripts/testguard-run.sh (matching the daemon/nftables/routing
+# kernel selftests) so host-bin-shims/go under `make selftest` never triggers
+# a nested-userns root-view refusal (#19553).
 # -count=1: a cached PASS must never stand in for a run that did not happen.
 # -json=false: the guard below scans anchored `=== RUN` records.
-out=$(XPF_REQUIRE_NETNS=1 unshare -rn "$GO" test -json=false -count=1 -v -run "^(${pattern})\$" ./pkg/fabricsegment/ 2>&1)
+# -skip '': override any inherited GOFLAGS=-skip so subtests cannot skip.
+runner="$(cd "$(dirname "$0")/../.." && pwd)/scripts/testguard-run.sh"
+out=$(XPF_REQUIRE_NETNS=1 "$runner" "$GO" test -json=false -count=1 -v -run "^(${pattern})\$" -skip '' ./pkg/fabricsegment/ 2>&1)
 rc=$?
 
 fail=0
@@ -63,6 +75,10 @@ for cell in $CELLS; do
 		fail=1
 	fi
 done
+if printf '%s\n' "$out" | grep -qE -- '^[[:space:]]+--- SKIP: '; then
+	echo "FAIL: a fabric-segment kernel subtest SKIPPED under XPF_REQUIRE_NETNS=1 — the forcing broke"
+	fail=1
+fi
 if [ "$rc" -ne 0 ] || [ "$fail" -ne 0 ]; then
 	printf '%s\n' "$out"
 	echo "FAIL: fabric-segment kernel cells (go test rc=$rc)"

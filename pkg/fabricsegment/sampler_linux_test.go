@@ -14,30 +14,45 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
+	"github.com/psaab/xpf/internal/testguard"
 	"github.com/psaab/xpf/pkg/linuxsock"
 )
 
+// TestMain runs the package's tests under the #19088 thread-namespace guard:
+// after the tests, no OS thread may be left outside the package's network
+// namespace. Kernel cells isolate themselves per test via
+// testguard.EnterNewNetnsFrom (and testguard.InNetns for monitor goroutines),
+// so plain unprivileged `go test` still works without ExitIfUnsafe (#19553).
+func TestMain(m *testing.M) {
+	os.Exit(testguard.Run(m))
+}
+
 // TapSamplerKernelCells18719 names the kernel-path cells the
 // test/fabricsegment/selftest-fabricsegment-kernel_18719.sh leg forces by
-// name under `unshare -rn` with XPF_REQUIRE_NETNS=1.
+// name under scripts/testguard-run.sh with XPF_REQUIRE_NETNS=1.
 var TapSamplerKernelCells18719 = []string{
 	"TestTapSamplerOnARealSegment18719",
 	"TestTapSamplerSurvivesParentDownUp18719",
 	"TestTapSamplerBoundWhileParentDown18719",
 	"TestTapSamplerParentRecreated18719",
+	"TestTapSamplerRunsWithFallbackTunnelDevices19553",
 }
 
 // TestTapSamplerOnARealSegment18719 drives the real kernel path
 // (newFilteredTap, bindTap, the cBPF filter, readTap, ObserveFrame) on veth
-// pairs. It runs only in an otherwise EMPTY network namespace (only "lo"),
-// so it can never add interfaces to a host's namespace. Elsewhere it skips,
-// or fails under XPF_REQUIRE_NETNS=1 (make test-fabricsegment-kernel).
+// pairs. Each kernel cell enters a fresh private network namespace via
+// testguard.EnterNewNetnsFrom (#19553), so it never mutates the caller's or
+// host's namespace and works even when tunnel modules populate kernel fallback
+// devices (gre0, sit0, ip6tnl0, ...) in every new netns. Without CAP_NET_ADMIN
+// it skips, or fails under XPF_REQUIRE_NETNS=1 (make test-fabricsegment-kernel).
 //
 // What it pins:
 //   - nothing is queued between socket creation and bind: a frame from a
@@ -57,7 +72,7 @@ var TapSamplerKernelCells18719 = []string{
 // what it passes to the kernel can be seen. That is the loss gate's
 // positive control.
 func TestTapSamplerOnARealSegment18719(t *testing.T) {
-	requireEmptyNetns(t)
+	enterPrivateNetns(t)
 	fab, fabWire := vethPair(t, "xfs0", "xfs1")
 	other, otherWire := vethPair(t, "xfs2", "xfs3")
 
@@ -127,7 +142,7 @@ func TestTapSamplerOnARealSegment18719(t *testing.T) {
 // socket. The reader must keep going, so a foreign frame after the parent
 // is back still raises the alarm.
 func TestTapSamplerSurvivesParentDownUp18719(t *testing.T) {
-	requireEmptyNetns(t)
+	enterPrivateNetns(t)
 	fab, fabWire := vethPair(t, "xfs0", "xfs1")
 	link := linkFor(fab, fabWire)
 	rx := openTapT(t, link)
@@ -163,7 +178,7 @@ func TestTapSamplerSurvivesParentDownUp18719(t *testing.T) {
 // bound while the parent is down sees ENETDOWN first and must start
 // watching once the parent comes up.
 func TestTapSamplerBoundWhileParentDown18719(t *testing.T) {
-	requireEmptyNetns(t)
+	enterPrivateNetns(t)
 	fab, fabWire := vethPair(t, "xfs0", "xfs1")
 	link := linkFor(fab, fabWire)
 	if err := netlink.LinkSetDown(fab); err != nil {
@@ -189,12 +204,34 @@ func TestTapSamplerBoundWhileParentDown18719(t *testing.T) {
 // the fabric refresh re-keys it to the re-created parent a foreign frame
 // raises the alarm again.
 func TestTapSamplerParentRecreated18719(t *testing.T) {
-	requireEmptyNetns(t)
+	ns := enterPrivateNetns(t)
 	fab, fabWire := vethPair(t, "xfs0", "xfs1")
 	link := linkFor(fab, fabWire)
-	mon := NewMonitor(runTapSampler)
+	// Monitor.supervise spawns a background goroutine; switch that goroutine
+	// into ns via testguard.InNetns and drain all active calls before
+	// t.Cleanup closes ns and restores the main test thread (#19088, #19553).
+	var (
+		nsMu     sync.RWMutex
+		nsClosed bool
+	)
+	mon := NewMonitor(func(ctx context.Context, l Link, tracker *Tracker) error {
+		nsMu.RLock()
+		if nsClosed {
+			nsMu.RUnlock()
+			return context.Canceled
+		}
+		defer nsMu.RUnlock()
+		return testguard.InNetns(ns, func() error {
+			return runTapSampler(ctx, l, tracker)
+		})
+	})
 	mon.backoffMin, mon.backoffMax = 200*time.Millisecond, 200*time.Millisecond
-	defer mon.Stop()
+	defer func() {
+		mon.Stop()
+		nsMu.Lock()
+		nsClosed = true
+		nsMu.Unlock()
+	}()
 	mon.Update([]Link{link})
 	before := mac(t, "18:e8:29:00:03:a1")
 	waitUntil(t, 5*time.Second, "the first tap armed", func() bool { return mon.trackerFor(link) != nil })
@@ -245,25 +282,31 @@ var (
 func netnsUnavailable(t *testing.T, format string, args ...any) {
 	t.Helper()
 	msg := fmt.Sprintf(format, args...)
-	if os.Getenv("XPF_REQUIRE_NETNS") != "" {
-		t.Fatalf("%s (XPF_REQUIRE_NETNS is set)", msg)
+	if os.Getenv(testguard.RequireNetnsEnv) != "" {
+		t.Fatalf("%s (%s is set)", msg, testguard.RequireNetnsEnv)
 	}
-	t.Skipf("fabric-segment kernel cell needs an empty private netns with CAP_NET_ADMIN/CAP_NET_RAW (unshare -rn): %s", msg)
+	t.Skipf("fabric-segment kernel cell needs a private netns with CAP_NET_ADMIN/CAP_NET_RAW (unshare -rn): %s", msg)
 }
 
-func requireEmptyNetns(t *testing.T) {
+// enterPrivateNetns locks the test goroutine's OS thread and moves it into a
+// fresh private network namespace until the test ends, restoring the thread
+// before unlocking it via testguard.EnterNewNetnsFrom (#19088, #19553). Unlike
+// a "lo"-only link check, creating a fresh netns succeeds even when loaded
+// kernel tunnel modules (ip_gre, sit, ip6_tunnel, etc.) populate fallback
+// devices (gre0, gretap0, erspan0, sit0, ip6tnl0, ...) in every new netns,
+// and guarantees the cell never mutates the caller's or host's namespace.
+func enterPrivateNetns(t *testing.T) netns.NsHandle {
 	t.Helper()
-	links, err := netlink.LinkList()
+	ns, orig, err := testguard.EnterNewNetnsFrom(t)
 	if err != nil {
-		netnsUnavailable(t, "cannot list links: %v", err)
-		return
+		netnsUnavailable(t, "cannot enter a private netns: %v", err)
+		return netns.None()
 	}
-	for _, l := range links {
-		if l.Attrs().Name != "lo" {
-			netnsUnavailable(t, "not an empty network namespace (found %q); run under unshare -rn", l.Attrs().Name)
-			return
-		}
+	cur, err := testguard.ThreadNetnsLink()
+	if err != nil || cur == orig {
+		t.Fatalf("expected a distinct private netns (before=%q, after=%q, err=%v)", orig, cur, err)
 	}
+	return ns
 }
 
 func linkFor(fab, wire netlink.Link) Link {
@@ -507,21 +550,28 @@ func TestKernelCellRegistryMatchesTheLeg18719(t *testing.T) {
 		if !ok || fn.Body == nil || !strings.HasPrefix(fn.Name.Name, "Test") {
 			continue
 		}
+		found := false
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if found {
+				return false
+			}
 			if call, ok := n.(*ast.CallExpr); ok {
-				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "requireEmptyNetns" {
-					needNetns = append(needNetns, fn.Name.Name)
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "enterPrivateNetns" {
+					found = true
 					return false
 				}
 			}
 			return true
 		})
+		if found {
+			needNetns = append(needNetns, fn.Name.Name)
+		}
 	}
 	registry := append([]string(nil), TapSamplerKernelCells18719...)
 	sort.Strings(needNetns)
 	sort.Strings(registry)
 	if !equalStrings(needNetns, registry) {
-		t.Fatalf("cells calling requireEmptyNetns %v != TapSamplerKernelCells18719 %v", needNetns, registry)
+		t.Fatalf("cells calling enterPrivateNetns %v != TapSamplerKernelCells18719 %v", needNetns, registry)
 	}
 	leg, err := os.ReadFile("../../test/fabricsegment/selftest-fabricsegment-kernel_18719.sh")
 	if err != nil {
@@ -622,5 +672,101 @@ func TestReadTapTicksOnRecvTimeout18845(t *testing.T) {
 	case <-cleared:
 	case <-time.After(1 * time.Second):
 		t.Fatal("readTap did not fire tracker.Tick on silent socket timeout within 1s")
+	}
+}
+
+// fallbackTunnelNames19553 lists the DOWN addressless fallback tunnel devices
+// Linux auto-creates in every newly created netns when tunnel modules are
+// loaded under default net.core.fb_tunnels_only_for_init_net=0 (#19553).
+var fallbackTunnelNames19553 = []string{
+	"gre0", "gretap0", "erspan0",
+	"tunl0", "sit0",
+	"ip6tnl0", "ip6gre0",
+	"ip_vti0", "ip6_vti0",
+}
+
+// TestTapSamplerRunsWithFallbackTunnelDevices19553 (#19553): kernel cells
+// must succeed under XPF_REQUIRE_NETNS=1 even when the caller's netns (and
+// any newly created netns on a host with tunnel modules loaded) contains
+// kernel fallback tunnel devices such as gre0, ip6tnl0, and sit0.
+func TestTapSamplerRunsWithFallbackTunnelDevices19553(t *testing.T) {
+	outerNS := enterPrivateNetns(t)
+	outerLink, err := testguard.ThreadNetnsLink()
+	if err != nil {
+		t.Fatalf("read outer netns identity: %v", err)
+	}
+	seedFallback := func(t *testing.T, names []string) {
+		t.Helper()
+		for _, name := range names {
+			if _, err := netlink.LinkByName(name); err == nil {
+				continue
+			}
+			if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
+				t.Fatalf("seed fallback tunnel stand-in %s: %v", name, err)
+			}
+		}
+	}
+	seedFallback(t, fallbackTunnelNames19553)
+	t.Setenv(testguard.RequireNetnsEnv, "1")
+
+	t.Run("isolated-cell", func(t *testing.T) {
+		if err := testguard.EnterNetns(t, outerNS); err != nil {
+			t.Fatalf("join outer netns: %v", err)
+		}
+		enterPrivateNetns(t)
+		innerLink, err := testguard.ThreadNetnsLink()
+		if err != nil {
+			t.Fatalf("read inner netns identity: %v", err)
+		}
+		if innerLink == outerLink {
+			t.Fatalf("enterPrivateNetns stayed in outer netns %s", outerLink)
+		}
+		// Model net.core.fb_tunnels_only_for_init_net=0 with tunnel modules
+		// loaded: fallback devices also appear inside the freshly created netns.
+		seedFallback(t, []string{"gre0", "ip6tnl0", "sit0"})
+
+		fab, fabWire := vethPair(t, "xfs0", "xfs1")
+		link := linkFor(fab, fabWire)
+		rx := openTapT(t, link)
+		defer rx.Close()
+		tracker := NewTracker(link, nil)
+		stop := startReader(t, rx, tracker)
+		defer stop()
+		foreign := mac(t, "18:e8:29:00:05:a1")
+		sendUntilTracked(t, fabWire.Attrs().Index, tracker, foreign)
+
+		// While xfs0/xfs1 are still live in innerNS (before vethPair's
+		// t.Cleanup deletes them), verify they exist here and did NOT leak
+		// into outerNS (#19553).
+		for _, live := range []string{"xfs0", "xfs1"} {
+			if _, err := netlink.LinkByName(live); err != nil {
+				t.Fatalf("expected live test interface %s in inner netns: %v", live, err)
+			}
+		}
+		if err := testguard.InNetns(outerNS, func() error {
+			for _, leaked := range []string{"xfs0", "xfs1"} {
+				if _, err := netlink.LinkByName(leaked); err == nil {
+					return fmt.Errorf("live test interface %s leaked into outer netns", leaked)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Outer netns must remain untouched: all seeded fallback devices intact.
+	for _, kept := range fallbackTunnelNames19553 {
+		if _, err := netlink.LinkByName(kept); err != nil {
+			t.Fatalf("outer netns fallback device %s missing after cell: %v", kept, err)
+		}
+	}
+}
+
+// TestNetnsThreadDiscipline19553 enforces the static half of #19088 for
+// pkg/fabricsegment (the runtime half is testguard.Run in TestMain).
+func TestNetnsThreadDiscipline19553(t *testing.T) {
+	if err := testguard.CheckNetnsThreadDiscipline("."); err != nil {
+		t.Fatal(err)
 	}
 }

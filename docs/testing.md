@@ -496,11 +496,13 @@ calling thread's, `inNetns12034`).
   existing one (a subtest joining its parent's).
 - **The runtime guard** (`testguard.Run`, called from the TestMain of
   pkg/daemon, pkg/nftables, pkg/routing, pkg/dataplane/userspace,
-  pkg/flowexport, pkg/lldp, pkg/nfqueue and pkg/snmp: every package whose
-  tests switch a thread's network namespace in-process or re-exec themselves
-  into one. pkg/nfqueue's TestMain gains only the guard, not #18038's
-  `ExitIfUnsafe`: its kernel cells run in a re-executed `unshare -Urn` child,
-  and the guard covers that child's process too). After the tests it requires
+  pkg/fabricsegment, pkg/flowexport, pkg/lldp, pkg/nfqueue and pkg/snmp: every
+  package whose tests switch a thread's network namespace in-process or re-exec
+  themselves into one. pkg/nfqueue's and pkg/fabricsegment's TestMain gain only
+  the guard, not #18038's `ExitIfUnsafe`: pkg/nfqueue's kernel cells run in a
+  re-executed `unshare -Urn` child, and pkg/fabricsegment's kernel cells
+  isolate themselves per test via `testguard.EnterNewNetnsFrom` (#19553)). After
+  the tests it requires
   every OS thread of the test binary to be back in the namespace the package
   started in, polling up to 5 s, and fails the package otherwise, naming each
   thread and its namespace. New sites are caught by what they do, not by a
