@@ -1436,15 +1436,21 @@ the drop fails loudly instead of going quietly vacuous.
   Read-only GET handlers do not read a body and are out of scope. Add a new
   mutation handler via `decodeJSONBody`, not a bare `json.NewDecoder(r.Body)`,
   so the cap and 413 are inherited. Pinned by `http_dos_hardening_4150_test.go`.
-  **Connection-count bound (#16081, partitioned #16622).** The timeouts above bound each
+  **Connection-count bound (#16081, partitioned #16622, no accept-loop sleep #19277).** The timeouts above bound each
   connection's lifetime, not their number. Every REST listener (HTTP +
   HTTPS, every leg) now serves behind ONE per-Server gate
   (`apiMaxConnsTotal`, 256) in `conn_bound_16081.go`: at Accept, excess
   connections are closed immediately, counted
   (`xpf_rest_conn_refusals_total`; occupancy `xpf_rest_conn_active`) and
   logged at most ~1/sec; admitted connections release their slot exactly
-  once on Close (hijacked conns via the #7011 drain). Refusal returns a
-  temporary accept error so the serve loop retries rather than exits.
+  once on Close (hijacked conns via the #7011 drain). Refusals are absorbed
+  inside `boundedListener.Accept`'s own loop rather than surfaced as a
+  `Temporary()` accept error (#19277) — surfacing a temporary error drove
+  `http.Server.Serve` into its `5ms -> 1s` exponential backoff sleep and
+  unthrottled `logf` on the leg's single accept goroutine, letting one
+  saturated source throttle the whole leg to ~1 accept/s and defeat
+  per-source isolation. Real listener errors (including listener close on
+  drain/shutdown) still return immediately.
   The gate also enforces a per-source sub-limit
   (`apiMaxConnsPerSource`, 32; IPv6 aggregated by /64) so one
   unauthenticated source cannot hold all 256 slots and lock every other

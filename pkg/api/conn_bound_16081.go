@@ -1,7 +1,6 @@
 package api
 
 import (
-	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -159,8 +158,12 @@ func (g *apiConnGate) noteRefusal(addr net.Addr) {
 	if now-last < int64(time.Second) || !g.lastRefusalLog.CompareAndSwap(last, now) {
 		return
 	}
+	remote := "<unknown>"
+	if addr != nil {
+		remote = addr.String()
+	}
 	slog.Warn("api: REST connection refused at connection-count bound (#16081)",
-		"remote", addr.String(), "limit", g.limit, "per_source_limit", g.perSource, "refusals_total", g.refusals.Load())
+		"remote", remote, "limit", g.limit, "per_source_limit", g.perSource, "refusals_total", g.refusals.Load())
 }
 
 // RestConnRefusals returns the cumulative REST connections refused at the
@@ -207,43 +210,40 @@ func (s *Server) boundListener(ln net.Listener) net.Listener {
 }
 
 // A boundedListener refuses (closes + counts) accepted connections past the
-// gate limit. Accepted-but-refused connections never reach http.Server, so
-// they cost no goroutine and no read buffer — only the accept itself.
+// gate limit inside Accept itself. Accepted-but-refused connections never
+// reach http.Server, so they cost no goroutine, no read buffer, and no
+// http.Server temporary-error accept-loop backoff (#19277).
 type boundedListener struct {
 	net.Listener
 	gate *apiConnGate
 }
 
 func (l *boundedListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		// Listener errors (including close during drain) carry no
-		// connection and claim no slot.
-		return nil, err
-	}
-	if !l.gate.tryAcquire(c.RemoteAddr()) {
-		l.gate.noteRefusal(c.RemoteAddr())
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			// Listener errors (including close during drain) carry no
+			// connection and claim no slot; surface them immediately so
+			// http.Server.Serve exits cleanly on shutdown or applies its
+			// own handling to real OS accept errors.
+			return nil, err
+		}
+		remote := c.RemoteAddr()
+		if l.gate.tryAcquire(remote) {
+			return &gatedConn{Conn: c, gate: l.gate, source: remote}, nil
+		}
+		// #19277: absorb gate refusals inside Accept rather than returning a
+		// Temporary() net.Error to http.Server.Serve. Returning a temporary
+		// error triggers http.Server's 5ms->1s exponential backoff sleep and
+		// unthrottled logf on the leg's single accept goroutine, allowing one
+		// saturated source opening excess connections to throttle the leg to
+		// ~1 accept/s and starve all other sources (defeating #16622).
+		// Looping back to l.Listener.Accept blocks on the kernel accept queue
+		// until another connection arrives or the listener closes.
+		l.gate.noteRefusal(remote)
 		_ = c.Close()
-		// Refusal must not surface as an Accept error: http.Server treats a
-		// non-temporary Accept error as fatal and would exit the serve loop,
-		// turning the DoS bound into a self-DoS. A temporary error makes it
-		// back off and retry — the next Accept then blocks on the real
-		// listener until another connection arrives.
-		return nil, temporaryAcceptError{err: errors.New("api: REST connection-count bound reached")}
 	}
-	return &gatedConn{Conn: c, gate: l.gate, source: c.RemoteAddr()}, nil
 }
-
-// temporaryAcceptError implements net.Error with Temporary() == true so
-// http.Server's accept loop backs off and retries instead of exiting.
-// (http.Server checks the deprecated Temporary() via its internal
-// isTemporary helper for errors returned from Accept.)
-type temporaryAcceptError struct{ err error }
-
-func (e temporaryAcceptError) Error() string   { return e.err.Error() }
-func (e temporaryAcceptError) Timeout() bool   { return false }
-func (e temporaryAcceptError) Temporary() bool { return true }
-func (e temporaryAcceptError) Unwrap() error   { return e.err }
 
 // gatedConn releases its gate slot exactly once, on first Close.
 type gatedConn struct {

@@ -2,9 +2,12 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -389,11 +392,15 @@ func TestConnGatePerSourceKey16622(t *testing.T) {
 	}
 }
 
-// TestBoundedListenerTemporaryRefusal16081 unit-pins the serve-loop
-// contract: a refused Accept returns a TEMPORARY net.Error (http.Server
-// backs off, never exits) and the refused conn is closed without claiming
-// a slot; release happens exactly once across double Close.
-func TestBoundedListenerTemporaryRefusal16081(t *testing.T) {
+// TestBoundedListenerRefusalLoopsInternally16081 unit-pins the serve-loop
+// contract (#16081, updated #19277): a refused Accept closes the excess
+// connection, counts the refusal, and loops inside boundedListener.Accept
+// without surfacing a temporary net.Error to http.Server (which would drive
+// http.Server.Serve into its 5ms->1s exponential backoff sleep). Once a slot
+// frees, the same Accept call admits the next connection; closing the
+// underlying listener exits Accept immediately with net.ErrClosed; double
+// Close releases the admitted slot exactly once.
+func TestBoundedListenerRefusalLoopsInternally16081(t *testing.T) {
 	g := newAPIConnGate(1, 2)
 	clientLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -402,15 +409,15 @@ func TestBoundedListenerTemporaryRefusal16081(t *testing.T) {
 	defer func() { _ = clientLn.Close() }()
 	bl := &boundedListener{Listener: clientLn, gate: g}
 
-	acceptAsync := func() <-chan net.Conn {
-		ch := make(chan net.Conn, 1)
+	type acceptRes struct {
+		c   net.Conn
+		err error
+	}
+	acceptAsync := func() <-chan acceptRes {
+		ch := make(chan acceptRes, 1)
 		go func() {
 			c, aerr := bl.Accept()
-			if aerr != nil {
-				ch <- nil
-				return
-			}
-			ch <- c
+			ch <- acceptRes{c, aerr}
 		}()
 		return ch
 	}
@@ -421,44 +428,41 @@ func TestBoundedListenerTemporaryRefusal16081(t *testing.T) {
 		t.Fatalf("dial1: %v", err)
 	}
 	defer func() { _ = d1.Close() }()
-	a1 := <-acceptAsync()
-	if a1 == nil {
-		t.Fatal("first Accept returned nil conn")
+	first := <-acceptAsync()
+	if first.err != nil || first.c == nil {
+		t.Fatalf("first Accept = (%v, %v), want admitted conn", first.c, first.err)
 	}
+	a1 := first.c
 	if got := g.activeCount(); got != 1 {
 		t.Fatalf("active = %d after first admit, want 1", got)
 	}
 
-	// Second conn refused: Accept yields a temporary error, no conn.
-	d2, err := net.Dial("tcp", clientLn.Addr().String())
-	if err != nil {
-		t.Fatalf("dial2: %v", err)
+	// Start ONE Accept while the gate is full: subsequent excess connections
+	// must be refused, closed, and counted internally WITHOUT returning an
+	// error from Accept.
+	resCh := acceptAsync()
+	for i := range 2 {
+		d, derr := net.Dial("tcp", clientLn.Addr().String())
+		if derr != nil {
+			t.Fatalf("excess dial %d: %v", i, derr)
+		}
+		_ = d.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if n, rerr := d.Read(make([]byte, 8)); n > 0 || rerr == nil {
+			_ = d.Close()
+			t.Fatalf("refused peer %d read n=%d err=%v; want immediate close", i, n, rerr)
+		}
+		_ = d.Close()
 	}
-	defer func() { _ = d2.Close() }()
-	type acceptRes struct {
-		c   net.Conn
-		err error
+	if got := g.refusalsCount(); got != 2 {
+		t.Fatalf("refusals = %d, want 2", got)
 	}
-	resCh := make(chan acceptRes, 1)
-	go func() {
-		c, aerr := bl.Accept()
-		resCh <- acceptRes{c, aerr}
-	}()
-	res := <-resCh
-	if res.c != nil {
-		t.Fatalf("refused Accept returned conn %v, want nil", res.c)
+	if got := g.activeCount(); got != 1 {
+		t.Fatalf("active = %d while gate full, want 1", got)
 	}
-	var nerr net.Error
-	if res.err == nil || !isTemporary16081(res.err, &nerr) {
-		t.Fatalf("refused Accept err = %v, want temporary net.Error (serve loop must retry, not exit)", res.err)
-	}
-	if got := g.refusalsCount(); got != 1 {
-		t.Fatalf("refusals = %d, want 1", got)
-	}
-	// Refused peer observes close.
-	_ = d2.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, rerr := d2.Read(make([]byte, 8)); rerr == nil {
-		t.Fatal("refused peer read succeeded; want close")
+	select {
+	case res := <-resCh:
+		t.Fatalf("Accept returned early on gate refusal: (%v, %v); must loop internally without returning temporary error", res.c, res.err)
+	default:
 	}
 
 	// Double Close releases exactly once.
@@ -469,18 +473,563 @@ func TestBoundedListenerTemporaryRefusal16081(t *testing.T) {
 	if got := g.activeCount(); got != 0 {
 		t.Fatalf("active = %d after double close, want 0 (exactly-once release)", got)
 	}
+
+	// Now that a slot is free, the SAME pending Accept call admits the next dial.
+	d4, err := net.Dial("tcp", clientLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial4: %v", err)
+	}
+	defer func() { _ = d4.Close() }()
+	select {
+	case res := <-resCh:
+		if res.err != nil || res.c == nil {
+			t.Fatalf("Accept after slot release = (%v, %v), want admitted conn", res.c, res.err)
+		}
+		if got := g.activeCount(); got != 1 {
+			t.Fatalf("active = %d after re-admit, want 1", got)
+		}
+		// While gate is full again, absorb another refusal, then close the
+		// underlying listener: Accept must return net.ErrClosed immediately.
+		closeCh := acceptAsync()
+		d5, derr := net.Dial("tcp", clientLn.Addr().String())
+		if derr != nil {
+			t.Fatalf("dial5: %v", derr)
+		}
+		_ = d5.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if n, rerr := d5.Read(make([]byte, 8)); n > 0 || rerr == nil {
+			_ = d5.Close()
+			t.Fatalf("refused peer 5 read n=%d err=%v; want close", n, rerr)
+		}
+		_ = d5.Close()
+		if got := g.refusalsCount(); got != 3 {
+			t.Fatalf("refusals = %d, want 3", got)
+		}
+		if cerr := clientLn.Close(); cerr != nil {
+			t.Fatalf("close listener: %v", cerr)
+		}
+		select {
+		case closed := <-closeCh:
+			if closed.c != nil || !errors.Is(closed.err, net.ErrClosed) {
+				t.Fatalf("Accept after listener Close = (%v, %v), want (nil, net.ErrClosed)", closed.c, closed.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Accept did not return promptly after listener Close")
+		}
+		_ = res.c.Close()
+		if got := g.activeCount(); got != 0 {
+			t.Fatalf("active = %d after closing final conn, want 0", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending Accept did not admit new connection after slot release")
+	}
+
+	// Defensive check: nil RemoteAddr in noteRefusal must not panic on a fresh
+	// gate where the 1s log rate-limiter admits the slog.Warn path.
+	fresh := newAPIConnGate(1, 2)
+	fresh.noteRefusal(nil)
+	if got := fresh.refusalsCount(); got != 1 {
+		t.Fatalf("fresh refusals after nil-addr noteRefusal = %d, want 1", got)
+	}
+
+	// Real underlying listener errors (non-refusal) must be returned directly
+	// without looping or counting as gate refusals.
+	sentinel := errors.New("synthetic listener accept failure")
+	errLn := &boundedListener{Listener: errListener19277{err: sentinel}, gate: g}
+	if c, aerr := errLn.Accept(); c != nil || !errors.Is(aerr, sentinel) {
+		t.Fatalf("Accept on failing listener = (%v, %v), want (nil, %v)", c, aerr, sentinel)
+	}
+	if got := g.refusalsCount(); got != 3 {
+		t.Fatalf("refusals changed to %d on listener error, want 3", got)
+	}
 }
 
-func isTemporary16081(err error, target *net.Error) bool {
-	if err == nil {
-		return false
+type errListener19277 struct {
+	net.Listener
+	err error
+}
+
+func (e errListener19277) Accept() (net.Conn, error) { return nil, e.err }
+
+// #19277 decisive regression (HTTP): a single unauthenticated source that
+// saturates its per-source cap and continuously dials excess connections must
+// NOT drive http.Server.Serve into its 5ms->1s temporary-error accept-loop
+// sleep. A second legitimate source on the same listener must complete fresh
+// HTTP requests well below the 1s backoff floor throughout the flood.
+//
+// FAIL-ON-REVERT: restoring temporaryAcceptError in boundedListener.Accept
+// causes 15 consecutive refusals to exceed 8 seconds (5ms->10ms->...->1s)
+// and stalls every legitimate Source B request behind 1s accept sleeps.
+func TestRESTConnBoundRefusalNoAcceptBackoffHTTP19277(t *testing.T) {
+	origTotal, origPer := apiMaxConnsTotal, apiMaxConnsPerSource
+	apiMaxConnsTotal, apiMaxConnsPerSource = 16, 4
+	t.Cleanup(func() { apiMaxConnsTotal, apiMaxConnsPerSource = origTotal, origPer })
+
+	s := NewServer(Config{Addr: "127.0.0.1:0"})
+	ctx, cancel := context.WithCancel(context.Background())
+	var waited bool
+	t.Cleanup(func() {
+		cancel()
+		if !waited {
+			s.Wait()
+		}
+	})
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
-	ne, ok := err.(net.Error)
-	if !ok {
-		return false
+	addr := s.EffectiveHTTPAddr()
+	if addr == "" {
+		t.Fatal("no effective HTTP address after Start")
 	}
-	*target = ne
-	return ne.Temporary() //nolint:staticcheck // Temporary is the accept-loop contract http.Server checks.
+
+	dialFrom := func(srcIP string) (net.Conn, error) {
+		d := net.Dialer{
+			LocalAddr: &net.TCPAddr{IP: net.ParseIP(srcIP)},
+			Timeout:   2 * time.Second,
+		}
+		return d.Dial("tcp", addr)
+	}
+
+	// Source A (127.0.0.2) fills its perSource cap with live keep-alive conns.
+	held := make([]net.Conn, 0, 4)
+	for i := range 4 {
+		c, err := dialFrom("127.0.0.2")
+		if err != nil {
+			t.Fatalf("attacker hold dial %d: %v", i, err)
+		}
+		if _, err := fmt.Fprintf(c, "GET /health HTTP/1.1\r\nHost: %s\r\n\r\n", addr); err != nil {
+			_ = c.Close()
+			t.Fatalf("attacker hold write %d: %v", i, err)
+		}
+		readHealth20016081(t, c)
+		held = append(held, c)
+	}
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	if got := s.RestConnActive(); got != 4 {
+		t.Fatalf("RestConnActive = %d, want 4", got)
+	}
+
+	// Phase 1: 15 consecutive excess dials from Source A. With the old
+	// temporaryAcceptError bug, tempDelay ramps 5ms->10ms->...->1s so 15
+	// refusals take >8 seconds; absorbing inside Accept finishes in ms.
+	const burstRefusals = 15
+	burstStart := time.Now()
+	for i := range burstRefusals {
+		c, err := dialFrom("127.0.0.2")
+		if err != nil {
+			t.Fatalf("burst excess dial %d: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, rerr := c.Read(make([]byte, 64))
+		_ = c.Close()
+		if n > 0 || rerr == nil {
+			t.Fatalf("burst excess %d read n=%d err=%v; want refusal close", i, n, rerr)
+		}
+	}
+	if burstElapsed := time.Since(burstStart); burstElapsed > 2*time.Second {
+		t.Fatalf("%d excess refusals took %v (>2s); accept loop is backing off on refusal", burstRefusals, burstElapsed)
+	}
+	if got := s.RestConnRefusals(); got != burstRefusals {
+		t.Fatalf("RestConnRefusals after burst = %d, want %d", got, burstRefusals)
+	}
+
+	// Phase 2: Source A floods excess connections continuously while
+	// legitimate Source B (127.0.0.1) executes fresh HTTP requests.
+	stopFlood := make(chan struct{})
+	var floodWG sync.WaitGroup
+	var stopFloodOnce sync.Once
+	stopFloodFn := func() {
+		stopFloodOnce.Do(func() {
+			close(stopFlood)
+			floodWG.Wait()
+		})
+	}
+	floodWG.Add(1)
+	go func() {
+		defer floodWG.Done()
+		buf := make([]byte, 32)
+		for {
+			select {
+			case <-stopFlood:
+				return
+			default:
+			}
+			c, err := dialFrom("127.0.0.2")
+			if err != nil {
+				continue
+			}
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			_, _ = c.Read(buf)
+			_ = c.Close()
+		}
+	}()
+	defer stopFloodFn()
+
+	// Wait until the live flood has landed additional refusals on the leg.
+	floodReadyDeadline := time.Now().Add(2 * time.Second)
+	for s.RestConnRefusals() < burstRefusals+10 && time.Now().Before(floodReadyDeadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := s.RestConnRefusals(); got < burstRefusals+10 {
+		t.Fatalf("flood did not produce expected refusals: got %d, want >= %d", got, burstRefusals+10)
+	}
+
+	// Source B must complete fresh requests through Accept in <500ms each
+	// (well below http.Server's 1s temporary-error accept-backoff floor).
+	for i := range 5 {
+		func() {
+			reqStart := time.Now()
+			c, err := dialFrom("127.0.0.1")
+			if err != nil {
+				t.Fatalf("source B dial %d: %v", i, err)
+			}
+			defer func() { _ = c.Close() }()
+			if _, err := fmt.Fprintf(c, "GET /health HTTP/1.1\r\nHost: %s\r\n\r\n", addr); err != nil {
+				t.Fatalf("source B write %d: %v", i, err)
+			}
+			readHealth20016081(t, c)
+			if elapsed := time.Since(reqStart); elapsed >= 500*time.Millisecond {
+				t.Fatalf("source B request %d took %v (>=500ms) under Source A refusal flood", i, elapsed)
+			}
+		}()
+	}
+
+	stopFloodFn()
+
+	// Release Source A's held slots and confirm zero slot leaks.
+	for _, c := range held {
+		_ = c.Close()
+	}
+	held = held[:0]
+	releaseDeadline := time.Now().Add(2 * time.Second)
+	for s.RestConnActive() != 0 && time.Now().Before(releaseDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := s.RestConnActive(); got != 0 {
+		t.Fatalf("RestConnActive = %d after closing held conns, want 0 (slot leak)", got)
+	}
+
+	// Verify clean listener shutdown after flood.
+	cancel()
+	waited = true
+	done := make(chan struct{})
+	go func() {
+		s.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Wait did not return promptly on cancel after refusal flood")
+	}
+}
+
+// #19277 decisive regression (HTTPS): verifies the ServeTLS -> tls.NewListener
+// -> boundedListener stack also absorbs refusals without triggering accept-loop
+// backoff and releases TLS gatedConn slots cleanly.
+func TestRESTConnBoundRefusalNoAcceptBackoffHTTPS19277(t *testing.T) {
+	origTotal, origPer := apiMaxConnsTotal, apiMaxConnsPerSource
+	apiMaxConnsTotal, apiMaxConnsPerSource = 16, 4
+	t.Cleanup(func() { apiMaxConnsTotal, apiMaxConnsPerSource = origTotal, origPer })
+
+	s := NewServer(Config{
+		Addr:             "127.0.0.1:0",
+		TLS:              true,
+		HTTPSAddr:        "127.0.0.1:0",
+		TLSSelfSignedDir: t.TempDir(),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	var waited bool
+	t.Cleanup(func() {
+		cancel()
+		if !waited {
+			s.Wait()
+		}
+	})
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	httpsAddr := s.EffectiveHTTPSAddr()
+	if httpsAddr == "" {
+		t.Fatal("no effective HTTPS address after Start")
+	}
+
+	dialTLSFrom := func(srcIP string) (*tls.Conn, error) {
+		d := &tls.Dialer{
+			NetDialer: &net.Dialer{
+				LocalAddr: &net.TCPAddr{IP: net.ParseIP(srcIP)},
+				Timeout:   2 * time.Second,
+			},
+			Config: &tls.Config{InsecureSkipVerify: true},
+		}
+		c, err := d.Dial("tcp", httpsAddr)
+		if err != nil {
+			return nil, err
+		}
+		return c.(*tls.Conn), nil
+	}
+	dialRawFrom := func(srcIP string) (net.Conn, error) {
+		d := net.Dialer{
+			LocalAddr: &net.TCPAddr{IP: net.ParseIP(srcIP)},
+			Timeout:   2 * time.Second,
+		}
+		return d.Dial("tcp", httpsAddr)
+	}
+
+	// Source A (127.0.0.2) fills its 4 slots with live TLS keep-alive conns.
+	held := make([]net.Conn, 0, 4)
+	for i := range 4 {
+		c, err := dialTLSFrom("127.0.0.2")
+		if err != nil {
+			t.Fatalf("attacker TLS hold %d: %v", i, err)
+		}
+		if _, err := fmt.Fprintf(c, "GET /health HTTP/1.1\r\nHost: %s\r\n\r\n", httpsAddr); err != nil {
+			_ = c.Close()
+			t.Fatalf("attacker TLS write %d: %v", i, err)
+		}
+		readHealth20016081(t, c)
+		held = append(held, c)
+	}
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+
+	// 12 rapid excess connections from Source A (refused before TLS handshake).
+	const burstRefusals = 12
+	burstStart := time.Now()
+	for i := range burstRefusals {
+		c, err := dialRawFrom("127.0.0.2")
+		if err != nil {
+			t.Fatalf("https excess dial %d: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, rerr := c.Read(make([]byte, 32))
+		_ = c.Close()
+		if n > 0 || rerr == nil {
+			t.Fatalf("https excess %d read n=%d err=%v; want refusal close", i, n, rerr)
+		}
+	}
+	if burstElapsed := time.Since(burstStart); burstElapsed > 2*time.Second {
+		t.Fatalf("%d HTTPS excess refusals took %v (>2s); accept loop backed off on refusal", burstRefusals, burstElapsed)
+	}
+	if got := s.RestConnRefusals(); got != burstRefusals {
+		t.Fatalf("RestConnRefusals = %d, want %d", got, burstRefusals)
+	}
+
+	// Continuous background flood on HTTPS from Source A while Source B makes
+	// fresh TLS requests.
+	stopFlood := make(chan struct{})
+	var floodWG sync.WaitGroup
+	var stopFloodOnce sync.Once
+	stopFloodFn := func() {
+		stopFloodOnce.Do(func() {
+			close(stopFlood)
+			floodWG.Wait()
+		})
+	}
+	floodWG.Add(1)
+	go func() {
+		defer floodWG.Done()
+		buf := make([]byte, 32)
+		for {
+			select {
+			case <-stopFlood:
+				return
+			default:
+			}
+			c, err := dialRawFrom("127.0.0.2")
+			if err != nil {
+				continue
+			}
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			_, _ = c.Read(buf)
+			_ = c.Close()
+		}
+	}()
+	defer stopFloodFn()
+
+	floodReady := time.Now().Add(2 * time.Second)
+	for s.RestConnRefusals() < burstRefusals+10 && time.Now().Before(floodReady) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := s.RestConnRefusals(); got < burstRefusals+10 {
+		t.Fatalf("HTTPS flood did not produce expected refusals: got %d, want >= %d", got, burstRefusals+10)
+	}
+
+	for i := range 3 {
+		func() {
+			reqStart := time.Now()
+			c, err := dialTLSFrom("127.0.0.1")
+			if err != nil {
+				t.Fatalf("source B HTTPS dial %d: %v", i, err)
+			}
+			defer func() { _ = c.Close() }()
+			if _, err := fmt.Fprintf(c, "GET /health HTTP/1.1\r\nHost: %s\r\n\r\n", httpsAddr); err != nil {
+				t.Fatalf("source B HTTPS write %d: %v", i, err)
+			}
+			readHealth20016081(t, c)
+			if elapsed := time.Since(reqStart); elapsed >= 500*time.Millisecond {
+				t.Fatalf("source B HTTPS request %d took %v (>=500ms) under refusal flood", i, elapsed)
+			}
+		}()
+	}
+
+	stopFloodFn()
+
+	for _, c := range held {
+		_ = c.Close()
+	}
+	held = held[:0]
+	releaseDeadline := time.Now().Add(2 * time.Second)
+	for s.RestConnActive() != 0 && time.Now().Before(releaseDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := s.RestConnActive(); got != 0 {
+		t.Fatalf("RestConnActive = %d after closing TLS conns, want 0 (slot leak)", got)
+	}
+
+	cancel()
+	waited = true
+	done := make(chan struct{})
+	go func() {
+		s.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Wait did not return promptly on cancel after HTTPS refusal flood")
+	}
+}
+
+// #19277 regression (total-cap): rapid refusals against the global total cap
+// must not stall subsequent admission once a slot frees, must count accurately,
+// must not leak slots, and must shut down cleanly.
+func TestRESTConnBoundTotalCapRefusalNoBackoff19277(t *testing.T) {
+	origTotal, origPer := apiMaxConnsTotal, apiMaxConnsPerSource
+	apiMaxConnsTotal, apiMaxConnsPerSource = 2, 4
+	t.Cleanup(func() { apiMaxConnsTotal, apiMaxConnsPerSource = origTotal, origPer })
+
+	s := NewServer(Config{Addr: "127.0.0.1:0"})
+	ctx, cancel := context.WithCancel(context.Background())
+	var waited bool
+	t.Cleanup(func() {
+		cancel()
+		if !waited {
+			s.Wait()
+		}
+	})
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	addr := s.EffectiveHTTPAddr()
+	if addr == "" {
+		t.Fatal("no effective HTTP address after Start")
+	}
+
+	c1 := dialHealth16081(t, addr)
+	c2 := dialHealth16081(t, addr)
+	defer func() {
+		if c1 != nil {
+			_ = c1.Close()
+		}
+		if c2 != nil {
+			_ = c2.Close()
+		}
+	}()
+	if got := s.RestConnActive(); got != 2 {
+		t.Fatalf("RestConnActive = %d, want 2", got)
+	}
+
+	// 12 rapid total-cap refusals across two distinct source IPs.
+	const excess = 12
+	start := time.Now()
+	for i := range excess {
+		srcIP := "127.0.0.1"
+		if i%2 == 1 {
+			srcIP = "127.0.0.2"
+		}
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(srcIP)}, Timeout: 2 * time.Second}
+		c, err := d.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("total-cap excess dial %d: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, rerr := c.Read(make([]byte, 32))
+		_ = c.Close()
+		if n > 0 || rerr == nil {
+			t.Fatalf("total-cap excess %d read n=%d err=%v; want refusal close", i, n, rerr)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("%d total-cap refusals took %v (>2s); accept loop backed off", excess, elapsed)
+	}
+	if got := s.RestConnRefusals(); got != excess {
+		t.Fatalf("RestConnRefusals = %d, want %d", got, excess)
+	}
+	if got := s.RestConnActive(); got != 2 {
+		t.Fatalf("RestConnActive = %d, want 2", got)
+	}
+
+	// Free one slot: the very next connection must be admitted immediately
+	// with zero residual backoff sleep.
+	_ = c2.Close()
+	c2 = nil
+	deadline := time.Now().Add(2 * time.Second)
+	for s.RestConnActive() != 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := s.RestConnActive(); got != 1 {
+		t.Fatalf("RestConnActive = %d after releasing one slot, want 1", got)
+	}
+
+	func() {
+		admitStart := time.Now()
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")}, Timeout: 2 * time.Second}
+		c3, err := d.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("re-admit dial: %v", err)
+		}
+		defer func() { _ = c3.Close() }()
+		if _, err := fmt.Fprintf(c3, "GET /health HTTP/1.1\r\nHost: %s\r\n\r\n", addr); err != nil {
+			t.Fatalf("re-admit write: %v", err)
+		}
+		readHealth20016081(t, c3)
+		if elapsed := time.Since(admitStart); elapsed >= 500*time.Millisecond {
+			t.Fatalf("post-refusal admission took %v (>=500ms); residual accept backoff", elapsed)
+		}
+	}()
+	if got := s.RestConnRefusals(); got != excess {
+		t.Fatalf("RestConnRefusals changed to %d after admission, want %d", got, excess)
+	}
+
+	_ = c1.Close()
+	c1 = nil
+	deadline = time.Now().Add(2 * time.Second)
+	for s.RestConnActive() != 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := s.RestConnActive(); got != 0 {
+		t.Fatalf("RestConnActive = %d after closing all conns, want 0", got)
+	}
+
+	cancel()
+	waited = true
+	done := make(chan struct{})
+	go func() {
+		s.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Wait did not return promptly after total-cap refusals")
+	}
 }
 
 // TestRESTConnRefusalsMetric16081 drives the real collector emitters: the
