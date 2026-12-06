@@ -91,13 +91,18 @@ func (d *Daemon) onDHCPAddressChange() {
 	// (RestartHeartbeat), RETH MAC is set live (no XSK rebind), and
 	// BPF compile skips reconcile when the binding plan is unchanged.
 	if activeCfg := d.store.ActiveConfig(); activeCfg != nil {
-		// #9239: record whether a PD-for-RA existed BEFORE this pass and hand the
-		// previous value to the predicate. commitLease has already removed a
-		// withdrawn prefix by the time this callback runs, so the predicate's own
-		// `len(...) > 0` cannot tell a final withdrawal from a box that never had
-		// one. This is the only writer, and it runs once per lease-change event.
-		hadPDForRA := d.pdForRAPresent.Swap(
-			d.dhcp != nil && len(d.dhcp.DelegatedPrefixesForRA()) > 0)
+		// #9239 / #19266: record whether a live OR deprecated PD-for-RA
+		// existed BEFORE this pass and hand the previous value to the
+		// predicate. commitLease may remove a withdrawn prefix (or move it to
+		// deprecatedPDs, which later expires) before this callback runs, so
+		// tracking both sets atomically ensures standalone re-applies RA on
+		// withdrawal AND when the final deprecation window expires.
+		var hasPDForRA bool
+		if d.dhcp != nil {
+			live, dep := d.dhcp.DelegatedAndDeprecatedPrefixesForRA()
+			hasPDForRA = len(live) > 0 || len(dep) > 0
+		}
+		hadPDForRA := d.pdForRAPresent.Swap(hasPDForRA)
 		if d.dhcpLeaseChangeRequiresRecompile(activeCfg, hadPDForRA) {
 			slog.Info("DHCP address changed, recompiling dataplane")
 			// applyActiveConfig runs reconcileDNSLocked, so DNS is
@@ -466,10 +471,13 @@ func (d *Daemon) dhcpLeaseChangeRequiresRecompile(cfg *config.Config, hadPDForRA
 	if cfg == nil {
 		return false
 	}
-	// Prefix delegation can affect downstream addressing/RA and still needs
-	// a full re-apply.
-	if d.dhcp != nil && len(d.dhcp.DelegatedPrefixesForRA()) > 0 {
-		return true
+	// Prefix delegation (live or in RFC 7084 L-13 deprecation, #19266) can
+	// affect downstream addressing/RA and still needs a full re-apply.
+	if d.dhcp != nil {
+		live, dep := d.dhcp.DelegatedAndDeprecatedPrefixesForRA()
+		if len(live) > 0 || len(dep) > 0 {
+			return true
+		}
 	}
 	// #9239: ...and so does LOSING the last one. The withdrawal is the event
 	// that most needs RA re-applied, because in standalone mode this full-apply

@@ -23,6 +23,15 @@ func SetRecompileDebounceForTesting(delay time.Duration) func() {
 	return func() { recompileDebounce = previous }
 }
 
+// SetClockForTesting overrides the clock used for delegated-prefix expiry and
+// deprecation windows (#19266) and returns a restore function. Callers must
+// not use it from production code paths or parallel tests.
+func SetClockForTesting(fn func() time.Time) func() {
+	prev := dhcpTimeNow
+	dhcpTimeNow = fn
+	return func() { dhcpTimeNow = prev }
+}
+
 // SeedLeaseForTesting installs a lease record for tests. Callers
 // must not use this from production code paths.
 func (m *Manager) SeedLeaseForTesting(ifaceName string, af AddressFamily, lease *Lease) {
@@ -102,6 +111,7 @@ func NewManagerForTestingWithHooks(runClient func(ctx context.Context, ifaceName
 		clients:          make(map[clientKey]*dhcpClient),
 		leases:           make(map[clientKey]*Lease),
 		delegatedPDs:     make(map[string][]DelegatedPrefix),
+		deprecatedPDs:    make(map[string][]deprecatedPD),
 		duids:            make(map[string]dhcpv6.DUID),
 		duidTypes:        make(map[string]string),
 		v4opts:           make(map[string]*DHCPv4Options),
@@ -122,6 +132,7 @@ func (m *Manager) SeedDelegatedPrefixesForRATesting(sourceIface, raIface string,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.delegatedPDs[sourceIface] = append(m.delegatedPDs[sourceIface], pds...)
+	m.clearDeprecatedForLiveLocked(sourceIface, pds)
 	opts := m.v6opts[sourceIface]
 	if opts == nil {
 		opts = &DHCPv6Options{}
@@ -143,6 +154,7 @@ func (m *Manager) ReplaceDelegatedPrefixesForTesting(sourceIface string, pds []D
 		return
 	}
 	m.delegatedPDs[sourceIface] = append([]DelegatedPrefix(nil), pds...)
+	m.clearDeprecatedForLiveLocked(sourceIface, pds)
 }
 
 // RunningClientHandlesForTesting returns an opaque handle per running

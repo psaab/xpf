@@ -394,6 +394,7 @@ func (m *Manager) installAdoptedLeaseLocked(key clientKey, lease *Lease, pds []D
 	if key.family == AFInet6 {
 		if len(pds) > 0 {
 			m.delegatedPDs[key.iface] = pds
+			m.clearDeprecatedForLiveLocked(key.iface, pds)
 		} else {
 			delete(m.delegatedPDs, key.iface)
 		}
@@ -451,6 +452,16 @@ func (m *Manager) pruneOrphanLeasesLocked(desired map[clientKey]ClientSpec) []pr
 			continue
 		}
 		delete(m.delegatedPDs, iface)
+	}
+	for iface := range m.deprecatedPDs {
+		k6 := clientKey{iface: iface, family: AFInet6}
+		if _, running := m.clients[k6]; running {
+			continue
+		}
+		if _, ok := desired[k6]; ok {
+			continue
+		}
+		delete(m.deprecatedPDs, iface)
 	}
 	for iface := range m.adoptedV6RAOpts {
 		k6 := clientKey{iface: iface, family: AFInet6}

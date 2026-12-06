@@ -669,5 +669,33 @@ never retried and the stale IPv6 default-router identity lingered on hosts
   call site already only `slog.Warn`s that error. `srcAddr` is now written by the
   owner goroutine and read by `Status` under `m.mu`, so it carries its own
   `srcMu` guard (`getSrcAddr`/`setSrcAddr`).
+- **Withdrawn or replaced DHCPv6-PD prefixes advertise Preferred-Lifetime 0
+  instead of vanishing or being re-affirmed (#19266, RFC 7084 L-13 / RFC 9096
+  §3.5).** When an upstream DHCPv6 server withdraws an IA_PD prefix
+  (`ValidLifetime == 0`), refuses it (`NoPrefixAvail`), or replaces it before
+  expiry, `pkg/dhcp` retains the departed prefix in a bounded per-interface
+  deprecation set (`DeprecatedDelegatedPrefixesForRA`, capped at 32 entries per
+  WAN interface) with `PreferredLifetime = 0` and
+  `ValidLifetime = min(remaining, 7200s)` anchored to the departure instant
+  (never extended by duplicate withdrawals, and cleared immediately on
+  re-delegation or client shutdown). `buildRAConfigs` merges those deprecated
+  prefixes into the LAN RA config:
+  - **Co-resident static or replacement PD prefix:** the deprecated prefix is
+    appended with `PreferredLife = 0`, `PreferredLifeSet = true`, and
+    `ValidExpiresAt = departure + depValid` (`PreferredExpiresAt = 0`), so
+    `buildRA` emits a PIO with `PreferredLifetime = 0` and real-time-decaying
+    `ValidLifetime <= min(remaining, 7200s)` without churning `configEqual` or
+    `raDesiredHash`.
+  - **PD-only all-withdrawn interface:** instead of dropping the interface from
+    `desired` (which retired the old sender via `sendGoodbyeRA`, re-affirming
+    the withdrawn prefix 3× with positive remaining lifetimes), `buildRAConfigs`
+    emits `DefaultLifetime = 0` (`DefaultLifetimeSet = true`) alongside the
+    deprecated `PreferredLifetime = 0` PIOs. `Apply` hard-replaces the sender
+    and immediately bursts `RouterLifetime = 0, PreferredLifetime = 0` RAs, then
+    removes the sender once the deprecation window expires.
+  - **HA standby demotion unaffected:** deprecation is driven solely by actual
+    DHCPv6-PD departure state, never by blindly zeroing delegated PIOs in
+    `sendGoodbyeRA`, so a demoting cluster node never deprecates a live prefix
+    that its peer still owns.
 - Per RFC 5798, `AdvertiseInterval` is stored in milliseconds but goes
   on the wire in centiseconds. Don't double-convert.

@@ -302,9 +302,14 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 		}
 	}
 
+	var depChanged bool
 	m.mu.Lock()
 	m.leases[key] = lease
 	if applyPDs {
+		oldPDs := m.delegatedPDs[key.iface]
+		if len(oldPDs) == 0 && len(prevPDs) > 0 {
+			oldPDs = prevPDs
+		}
 		if len(prefixes) > 0 {
 			m.delegatedPDs[key.iface] = prefixes
 		} else {
@@ -312,11 +317,15 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 			// DelegatedPrefixesForRA() stops advertising it (#4874 B).
 			delete(m.delegatedPDs, key.iface)
 		}
+		// #19266: retain any non-expired departed prefixes in the bounded
+		// PreferredLifetime=0 deprecation set and un-deprecate any prefix
+		// that returned to the live set.
+		depChanged = m.reconcileDeprecatedPDsLocked(key.iface, oldPDs, prefixes, dhcpTimeNow())
 	}
 	m.mu.Unlock()
 
 	m.persistLease(key, lease)
-	m.notifyLeaseStateChanged(prev, lease, applyPDs && delegatedPrefixesChanged(prevPDs, prefixes), true)
+	m.notifyLeaseStateChanged(prev, lease, applyPDs && (delegatedPrefixesChanged(prevPDs, prefixes) || depChanged), true)
 	return nil
 }
 

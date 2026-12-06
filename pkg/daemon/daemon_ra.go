@@ -3,6 +3,7 @@ package daemon
 
 import (
 	"log/slog"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,25 +21,47 @@ var timeNowForRA = time.Now
 // PD-derived prefixes from DHCPv6 prefix delegation.
 func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig {
 	// #12533: per-RA-interface pin sets, unioned from every DHCPv6
-	// client that targets the interface. Keyed by resolved kernel name
-	// like raByIface below so the stamp lands on the merged config.
+	// client that targets the interface (live and deprecated, #19266).
+	// Keyed by resolved kernel name like raByIface below so the stamp
+	// lands on the merged config.
+	var livePDs, deprecatedPDs []dhcp.PDRAMapping
+	if d.dhcp != nil {
+		livePDs, deprecatedPDs = d.dhcp.DelegatedAndDeprecatedPrefixesForRA()
+	}
 	pinsByRA := make(map[string][]string)
 	if d.dhcp != nil {
-		seenSrc := make(map[string]bool)
-		for _, mapping := range d.dhcp.DelegatedPrefixesForRA() {
-			if seenSrc[mapping.Interface] {
-				continue
-			}
-			seenSrc[mapping.Interface] = true
-			pins := d.dhcp.PinnedPrefixesForRA(mapping.Interface)
-			if len(pins) == 0 {
-				continue
-			}
-			key := cfg.ResolveKernelIfName(mapping.RAIface)
-			for _, p := range pins {
-				pinsByRA[key] = append(pinsByRA[key], p.String())
+		type pinSrcKey struct {
+			src   string
+			raKey string
+		}
+		seenSrc := make(map[pinSrcKey]bool)
+		seenPin := make(map[string]map[string]bool)
+		collectPins := func(mappings []dhcp.PDRAMapping) {
+			for _, mapping := range mappings {
+				raKey := cfg.ResolveKernelIfName(mapping.RAIface)
+				sk := pinSrcKey{src: mapping.Interface, raKey: raKey}
+				if seenSrc[sk] {
+					continue
+				}
+				seenSrc[sk] = true
+				pins := d.dhcp.PinnedPrefixesForRA(mapping.Interface)
+				if len(pins) == 0 {
+					continue
+				}
+				if seenPin[raKey] == nil {
+					seenPin[raKey] = make(map[string]bool, len(pins))
+				}
+				for _, p := range pins {
+					ps := p.String()
+					if !seenPin[raKey][ps] {
+						seenPin[raKey][ps] = true
+						pinsByRA[raKey] = append(pinsByRA[raKey], ps)
+					}
+				}
 			}
 		}
+		collectPins(livePDs)
+		collectPins(deprecatedPDs)
 		for k := range pinsByRA {
 			sort.Strings(pinsByRA[k])
 		}
@@ -59,6 +82,16 @@ func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig 
 	// collision between two distinct static entries keeps the first entry
 	// (with a warning); ra.Apply refuses any residual duplicate outright.
 	raByIface := make(map[string]*config.RAInterfaceConfig)
+	activePrefixesByRA := make(map[string]map[netip.Prefix]bool)
+	recordActivePrefix := func(raKey string, p netip.Prefix) {
+		if !p.IsValid() {
+			return
+		}
+		if activePrefixesByRA[raKey] == nil {
+			activePrefixesByRA[raKey] = make(map[netip.Prefix]bool)
+		}
+		activePrefixesByRA[raKey][p.Masked()] = true
+	}
 	var result []*config.RAInterfaceConfig
 	for _, ra := range cfg.Protocols.RouterAdvertisement {
 		if ra == nil {
@@ -71,13 +104,21 @@ func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig 
 				"interface", clone.Interface, "kept", prev.Interface, "device", key)
 			continue
 		}
+		for _, sp := range clone.Prefixes {
+			if sp == nil {
+				continue
+			}
+			if parsed, err := netip.ParsePrefix(sp.Prefix); err == nil {
+				recordActivePrefix(key, parsed)
+			}
+		}
 		raByIface[key] = clone
 		result = append(result, clone)
 	}
 
 	if d.dhcp != nil {
-		// Merge PD-derived prefixes from DHCPv6 clients.
-		for _, mapping := range d.dhcp.DelegatedPrefixesForRA() {
+		// Merge live PD-derived prefixes from DHCPv6 clients.
+		for _, mapping := range livePDs {
 			subPrefix := dhcp.DeriveSubPrefix(mapping.Prefix, mapping.SubPrefLen)
 			if !subPrefix.IsValid() {
 				slog.Warn("DHCPv6 PD: invalid sub-prefix derivation",
@@ -125,6 +166,7 @@ func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig 
 			}
 
 			key := cfg.ResolveKernelIfName(mapping.RAIface)
+			recordActivePrefix(key, subPrefix)
 			if existing, ok := raByIface[key]; ok {
 				// Append prefix to existing RA interface config.
 				existing.Prefixes = append(existing.Prefixes, pfx)
@@ -147,6 +189,84 @@ func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig 
 			slog.Debug("DHCPv6 PD: advertising prefix via RA",
 				"prefix", subPrefix, "interface", mapping.RAIface,
 				"delegated_from", mapping.Interface)
+		}
+
+		// #19266: merge withdrawn/replaced PD prefixes retained in their
+		// bounded RFC 7084 L-13 / RFC 9096 §3.5 deprecation window so LAN RAs
+		// emit PreferredLifetime=0 and ValidLifetime<=min(remaining, 7200s)
+		// instead of silently vanishing or being re-affirmed with positive
+		// lifetimes on an all-withdrawn goodbye.
+		if len(deprecatedPDs) > 0 {
+			now := timeNowForRA()
+			deprecatedByRA := make(map[string]map[netip.Prefix]*config.RAPrefix)
+			for _, mapping := range deprecatedPDs {
+				subPrefix := dhcp.DeriveSubPrefix(mapping.Prefix, mapping.SubPrefLen)
+				if !subPrefix.IsValid() {
+					slog.Warn("DHCPv6 PD: invalid deprecated sub-prefix derivation",
+						"delegated", mapping.Prefix, "sub_len", mapping.SubPrefLen)
+					continue
+				}
+				if mapping.ValidLifetime <= 0 {
+					continue
+				}
+				if _, remValid := mapping.RemainingLifetimes(now); remValid <= 0 && !mapping.Obtained.IsZero() {
+					continue
+				}
+				key := cfg.ResolveKernelIfName(mapping.RAIface)
+				masked := subPrefix.Masked()
+				if activePrefixesByRA[key][masked] {
+					// Active statically or re-delegated: never deprecate an active prefix.
+					continue
+				}
+				pfx := &config.RAPrefix{
+					Prefix:           subPrefix.String(),
+					OnLink:           true,
+					Autonomous:       true,
+					Delegated:        true,
+					Pinned:           mapping.Pinned,
+					ValidLifetime:    int(mapping.ValidLifetime.Seconds()),
+					PreferredLife:    0,
+					PreferredLifeSet: true,
+				}
+				if exp := mapping.ExpiresAt(); !exp.IsZero() {
+					pfx.ValidExpiresAt = exp.UnixNano()
+				}
+				if deprecatedByRA[key] == nil {
+					deprecatedByRA[key] = make(map[netip.Prefix]*config.RAPrefix)
+				}
+				if prev, dup := deprecatedByRA[key][masked]; dup {
+					if pfx.ValidExpiresAt != 0 && (prev.ValidExpiresAt == 0 || pfx.ValidExpiresAt < prev.ValidExpiresAt) {
+						prev.ValidExpiresAt = pfx.ValidExpiresAt
+						prev.ValidLifetime = pfx.ValidLifetime
+					}
+					if pfx.Pinned {
+						prev.Pinned = true
+					}
+					continue
+				}
+				deprecatedByRA[key][masked] = pfx
+
+				if existing, ok := raByIface[key]; ok {
+					existing.Prefixes = append(existing.Prefixes, pfx)
+				} else {
+					// PD-only interface with no remaining static or live prefixes:
+					// advertise RouterLifetime=0 alongside the PreferredLifetime=0
+					// PIOs so hosts drop both the router and the withdrawn prefix
+					// instead of receiving a goodbye that re-affirms positive
+					// remaining lifetimes.
+					ra := &config.RAInterfaceConfig{
+						Interface:          mapping.RAIface,
+						DefaultLifetime:    0,
+						DefaultLifetimeSet: true,
+						Prefixes:           []*config.RAPrefix{pfx},
+					}
+					raByIface[key] = ra
+					result = append(result, ra)
+				}
+				slog.Debug("DHCPv6 PD: deprecating withdrawn prefix via RA",
+					"prefix", subPrefix, "interface", mapping.RAIface,
+					"delegated_from", mapping.Interface)
+			}
 		}
 	}
 

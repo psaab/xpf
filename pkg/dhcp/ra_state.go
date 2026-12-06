@@ -273,8 +273,20 @@ func (m *Manager) waitForIPv6TimerOrRA(
 	ifaceName string,
 	lease *Lease,
 ) (*Lease, bool) {
-	lease, _, outcome := m.waitForIPv6TimerOrRAWithPD(ctx, timer, key, ifaceName, lease, nil)
-	return lease, outcome == waitOutcomeTimer
+	for {
+		var outcome pdWaitOutcome
+		lease, _, outcome = m.waitForIPv6TimerOrRAWithPD(ctx, timer, key, ifaceName, lease, nil)
+		switch outcome {
+		case waitOutcomePDExpired:
+			// A retained deprecated PD expired and was pruned (recompile
+			// armed); keep waiting on timer without abandoning the live lease.
+			continue
+		case waitOutcomeTimer:
+			return lease, true
+		default: // waitOutcomeDone
+			return lease, false
+		}
+	}
 }
 
 type pdWaitOutcome int
@@ -308,8 +320,8 @@ func (m *Manager) waitForIPv6TimerOrRAWithPD(
 			return lease, pds, waitOutcomeTimer
 		case <-ctx.Done():
 			return lease, pds, waitOutcomeDone
-		case <-m.afterRA(nextIPv6WakeDelay(lease, time.Now(), pds)):
-			if kept, pruned := m.pruneDelegatedFor(ifaceName, pds, time.Now()); pruned {
+		case <-m.afterRA(nextIPv6WakeDelay(lease, dhcpTimeNow(), m.allExpiringPDsForWake(ifaceName, pds))):
+			if kept, pruned := m.pruneDelegatedFor(ifaceName, pds, dhcpTimeNow()); pruned {
 				return lease, kept, waitOutcomePDExpired
 			} else {
 				pds = kept

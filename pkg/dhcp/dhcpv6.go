@@ -59,6 +59,41 @@ var errV6NoBinding = errors.New("DHCPv6 server has no binding for the held IA_NA
 // returned ONLY when pdRefused was positively observed.
 var errV6PDRefused = errors.New("DHCPv6 server refused the IA_PD delegation (Status NoPrefixAvail)")
 
+// v6PDWithdrawnError signals that a Reply carried no usable IA_NA address and
+// no live IA_PD prefix, but explicitly withdrew one or more IA_PD prefixes
+// (ValidLifetime == 0, RFC 8415 §12.1) (#19266). Returning an error keeps
+// acquisition failing closed (#4874) while letting RENEW/REBIND withdraw and
+// deprecate only the named prefixes (preserving any co-held live prefixes) and
+// re-acquire when none remain.
+type v6PDWithdrawnError struct {
+	iface     string
+	withdrawn []DelegatedPrefix
+}
+
+func (e *v6PDWithdrawnError) Error() string {
+	return fmt.Sprintf("DHCPv6 reply on %s withdrew IA_PD prefix(es) (valid-lifetime 0)", e.iface)
+}
+
+// cleanupV6OnCancel tears down inline ctx.Done() state for a DHCPv6 client.
+// When any live or deprecated PD is cleared, scheduleRecompile is armed so
+// standalone RA senders (applied before reconcileDHCPClients stops the client)
+// tear down cleanly (#19266).
+func (m *Manager) cleanupV6OnCancel(key clientKey, ifaceName string, committed *Lease) {
+	if committed != nil && committed.Address.IsValid() {
+		m.removeAddress(ifaceName, committed)
+	}
+	m.mu.Lock()
+	hadPDOrDep := len(m.delegatedPDs[ifaceName]) > 0 || len(m.deprecatedPDs[ifaceName]) > 0
+	delete(m.leases, key)
+	delete(m.delegatedPDs, ifaceName)
+	delete(m.deprecatedPDs, ifaceName)
+	m.mu.Unlock()
+	m.deletePersistedLease(key)
+	if hadPDOrDep {
+		m.scheduleRecompile()
+	}
+}
+
 // runDHCPv6 runs the DHCPv6 solicit/request cycle with retries and
 // renewal. Initial acquisition is a Rapid-Solicit (or Information-Request
 // in stateless mode). At T1 the loop sends an RFC 8415 §18.2.4 RENEW to
@@ -129,6 +164,7 @@ func (m *Manager) runDHCPv6(ctx context.Context, ifaceName string) {
 		}
 	}
 
+acquireLoop:
 	for {
 		if ctx.Err() != nil {
 			return
@@ -138,6 +174,9 @@ func (m *Manager) runDHCPv6(ctx context.Context, ifaceName string) {
 			committed = nil
 			committedPDs = nil
 			leaseExpiryPending = false
+		}
+		if len(m.allExpiringPDsForWake(ifaceName, nil)) > 0 {
+			committedPDs, _ = m.pruneDelegatedFor(ifaceName, committedPDs, dhcpTimeNow())
 		}
 
 		if stateless {
@@ -199,28 +238,38 @@ func (m *Manager) runDHCPv6(ctx context.Context, ifaceName string) {
 					continue
 				}
 			} else {
-				select {
-				case <-retryWait:
-				case <-ctx.Done():
-					if cancelAcquire != nil {
-						cancelAcquire()
+			solicitWait:
+				for {
+					var depWake <-chan time.Time
+					if depPDs := m.allExpiringPDsForWake(ifaceName, nil); len(depPDs) > 0 {
+						depWake = m.afterRA(nextIPv6WakeDelay(nil, dhcpTimeNow(), depPDs))
 					}
-					return
-				case <-expiryDone:
-					if ctx.Err() != nil {
+					select {
+					case <-retryWait:
+						break solicitWait
+					case <-ctx.Done():
 						if cancelAcquire != nil {
 							cancelAcquire()
 						}
 						return
+					case <-expiryDone:
+						if ctx.Err() != nil {
+							if cancelAcquire != nil {
+								cancelAcquire()
+							}
+							return
+						}
+						m.abandonLeaseAfterExpiry(key, committed)
+						committed = nil
+						committedPDs = nil
+						leaseExpiryPending = false
+						if cancelAcquire != nil {
+							cancelAcquire()
+						}
+						continue acquireLoop
+					case <-depWake:
+						m.pruneDelegatedFor(ifaceName, nil, dhcpTimeNow())
 					}
-					m.abandonLeaseAfterExpiry(key, committed)
-					committed = nil
-					committedPDs = nil
-					leaseExpiryPending = false
-					if cancelAcquire != nil {
-						cancelAcquire()
-					}
-					continue
 				}
 			}
 			if cancelAcquire != nil {
@@ -234,14 +283,7 @@ func (m *Manager) runDHCPv6(ctx context.Context, ifaceName string) {
 			if cancelAcquire != nil {
 				cancelAcquire()
 			}
-			if committed != nil && committed.Address.IsValid() {
-				m.removeAddress(ifaceName, committed)
-			}
-			m.mu.Lock()
-			delete(m.leases, key)
-			delete(m.delegatedPDs, ifaceName)
-			m.mu.Unlock()
-			m.deletePersistedLease(key)
+			m.cleanupV6OnCancel(key, ifaceName, committed)
 			return
 		}
 		if !stateless && leaseExpiryPending &&
@@ -321,14 +363,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			select {
 			case <-m.after(reacquireBackstop):
 			case <-ctx.Done():
-				if (*committed).Address.IsValid() {
-					m.removeAddress(ifaceName, (*committed))
-				}
-				m.mu.Lock()
-				delete(m.leases, key)
-				delete(m.delegatedPDs, ifaceName)
-				m.mu.Unlock()
-				m.deletePersistedLease(key)
+				m.cleanupV6OnCancel(key, ifaceName, (*committed))
 				return false
 			}
 			break
@@ -373,14 +408,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			default: // waitOutcomeDone
 				if ctx.Err() != nil {
 					cancelLease()
-					if (*committed).Address.IsValid() {
-						m.removeAddress(ifaceName, (*committed))
-					}
-					m.mu.Lock()
-					delete(m.leases, key)
-					delete(m.delegatedPDs, ifaceName)
-					m.mu.Unlock()
-					m.deletePersistedLease(key)
+					m.cleanupV6OnCancel(key, ifaceName, (*committed))
 					return false
 				}
 				m.abandonLeaseAfterExpiry(key, (*committed))
@@ -397,14 +425,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 		if rerr == nil {
 			if ctx.Err() != nil {
 				cancelLease()
-				if (*committed).Address.IsValid() {
-					m.removeAddress(ifaceName, (*committed))
-				}
-				m.mu.Lock()
-				delete(m.leases, key)
-				delete(m.delegatedPDs, ifaceName)
-				m.mu.Unlock()
-				m.deletePersistedLease(key)
+				m.cleanupV6OnCancel(key, ifaceName, (*committed))
 				return false
 			}
 			if !stateless && leaseCtx.Err() != nil {
@@ -499,6 +520,24 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			cancelLease()
 			break
 		}
+		var pdWithdrawnErr *v6PDWithdrawnError
+		if errors.As(rerr, &pdWithdrawnErr) {
+			// #19266: PD-only RENEW Reply explicitly withdrew prefix(es) via
+			// ValidLifetime==0. Withdraw and deprecate only the named prefixes
+			// (preserving any co-held live prefixes); re-acquire if none remain.
+			slog.Info("DHCPv6: server withdrew IA_PD prefix(es) on renew (valid-lifetime 0), reconciling delegated prefixes",
+				"interface", ifaceName, "withdrawn", len(pdWithdrawnErr.withdrawn))
+			remaining, _ := m.withdrawDelegatedPDs(key, (*committed), (*committedPDs), pdWithdrawnErr.withdrawn)
+			(*committedPDs) = remaining
+			if len(remaining) == 0 {
+				if !stateless {
+					(*leaseExpiryAt) = deadline
+					(*leaseExpiryPending) = true
+				}
+				cancelLease()
+				break
+			}
+		}
 		slog.Warn("DHCPv6: T1 renewal failed, waiting for T2",
 			"interface", ifaceName, "err", rerr)
 
@@ -519,14 +558,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			default:
 				if ctx.Err() != nil {
 					cancelLease()
-					if (*committed).Address.IsValid() {
-						m.removeAddress(ifaceName, (*committed))
-					}
-					m.mu.Lock()
-					delete(m.leases, key)
-					delete(m.delegatedPDs, ifaceName)
-					m.mu.Unlock()
-					m.deletePersistedLease(key)
+					m.cleanupV6OnCancel(key, ifaceName, (*committed))
 					return false
 				}
 				m.abandonLeaseAfterExpiry(key, (*committed))
@@ -543,14 +575,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 		if rerr == nil {
 			if ctx.Err() != nil {
 				cancelLease()
-				if (*committed).Address.IsValid() {
-					m.removeAddress(ifaceName, (*committed))
-				}
-				m.mu.Lock()
-				delete(m.leases, key)
-				delete(m.delegatedPDs, ifaceName)
-				m.mu.Unlock()
-				m.deletePersistedLease(key)
+				m.cleanupV6OnCancel(key, ifaceName, (*committed))
 				return false
 			}
 			if !stateless && leaseCtx.Err() != nil {
@@ -622,6 +647,15 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				"interface", ifaceName)
 			m.clearDelegatedPDs(key, (*committed))
 			(*committedPDs) = nil
+		}
+		var pdWithdrawnRebindErr *v6PDWithdrawnError
+		if errors.As(rerr, &pdWithdrawnRebindErr) {
+			// #19266: PD-only REBIND Reply explicitly withdrew prefix(es) via
+			// ValidLifetime==0; reconcile and deprecate them before re-acquiring.
+			slog.Info("DHCPv6: server withdrew IA_PD prefix(es) on rebind (valid-lifetime 0), reconciling delegated prefixes",
+				"interface", ifaceName, "withdrawn", len(pdWithdrawnRebindErr.withdrawn))
+			remaining, _ := m.withdrawDelegatedPDs(key, (*committed), (*committedPDs), pdWithdrawnRebindErr.withdrawn)
+			(*committedPDs) = remaining
 		}
 		if stateless {
 			slog.Warn("DHCPv6: T2 information-request failed, retrying options",
@@ -1295,6 +1329,13 @@ func (m *Manager) parseV6ReplyChecked(ctx context.Context, ifaceName string, adv
 	// not fire, and the pdRefused commit arm clears the PDs there.
 	if result.pdRefused && !addr.IsValid() && len(result.prefixes) == 0 {
 		return nil, fmt.Errorf("DHCPv6 reply on %s: %w", ifaceName, errV6PDRefused)
+	}
+	// #19266: explicit ValidLifetime==0 IA_PD withdrawal with no usable IA_NA
+	// address or replacement prefix. Still returns a non-nil error so initial
+	// acquisition fails closed (#4874), while RENEW/REBIND can inspect the
+	// withdrawn set and deprecate only the named prefixes.
+	if !addr.IsValid() && len(result.prefixes) == 0 && len(result.withdrawnPDs) > 0 {
+		return nil, &v6PDWithdrawnError{iface: ifaceName, withdrawn: result.withdrawnPDs}
 	}
 
 	// A usable reply must yield either an IA_NA address or at least one
