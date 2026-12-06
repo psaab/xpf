@@ -2387,11 +2387,11 @@ type Daemon struct {
 	// so tests can capture uploaded bytes and assert they match the active config
 	// rather than the stale boot file d.opts.ConfigFile (#3867).
 	archiveTransfer func(ctx context.Context, srcPath, dest string) error
-	// archiveQueue serializes complete remote archive attempts. Transfers use
-	// one stable remote filename per site, so overlapping uploads could let an
-	// older snapshot overwrite a newer one even if debt bookkeeping is fenced.
-	archiveQueueMu   sync.Mutex
-	archiveQueueTail chan struct{}
+	// archiveQueueMu serializes lightweight archive control transitions
+	// (site retention, active-config debt checks, and per-site lane dispatch)
+	// without blocking on remote transfers (#11806/#19264). Per-site upload
+	// ordering is enforced by per-site single-flight lanes inside archiveDebt.
+	archiveQueueMu sync.Mutex
 	// archiveDebt retains current-config remote archive copies owed after a
 	// failed staging or site transfer (#11806). It is independent of the timer
 	// lifecycle: transfer-on-commit and periodic attempts share the same debt.

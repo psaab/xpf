@@ -165,14 +165,21 @@ func (d *Daemon) runArchiveTimer(interval int, sites []string, stop <-chan struc
 	}
 }
 
-// stopArchiveTimer stops the periodic archival timer at daemon shutdown. Safe
-// to call when no timer is running. #4078.
+// stopArchiveTimer stops the periodic archival timer, cancels any in-flight
+// remote archive transfers, and bounded-joins active archive workers at daemon
+// shutdown so SIGKILL teardown and staged temp-file cleanup finish before
+// process exit. Safe to call when no timer is running. #4078/#19264.
 func (d *Daemon) stopArchiveTimer() {
 	d.archiveTimer.mu.Lock()
-	defer d.archiveTimer.mu.Unlock()
 	if d.archiveTimer.stop != nil {
 		close(d.archiveTimer.stop)
 		d.archiveTimer.stop = nil
 	}
 	d.archiveTimer.key = ""
+	d.archiveTimer.mu.Unlock()
+	d.cancelInFlightArchives()
+	if !d.archiveDebt.waitWorkersTimeout(shutdownArchiveStopCap) {
+		slog.Warn("shutdown: timed out waiting for in-flight archive workers to exit",
+			"timeout", shutdownArchiveStopCap, "issue", "#19264")
+	}
 }

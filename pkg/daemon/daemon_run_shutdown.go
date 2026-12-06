@@ -392,6 +392,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	}
 	d.cancelIPsecRebindLoop()
 	d.cancelNATPoolAlarm()
+	d.cancelInFlightArchives()
 
 	if d.applyCancel != nil {
 		d.applyCancel()

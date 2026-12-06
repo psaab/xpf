@@ -108,6 +108,9 @@ func TestScpArchiveTransfer10298RejectsMITMAndAcceptsTrustedKey(t *testing.T) {
 		"-o", "UserKnownHostsFile=" + knownHosts,
 		"-o", "GlobalKnownHostsFile=/dev/null",
 		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-o", "ServerAliveInterval=5",
+		"-o", "ServerAliveCountMax=3",
 		"--", srcPath, dest,
 	}
 	if !reflect.DeepEqual(gotArgs, wantArgs) {

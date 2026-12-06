@@ -9,11 +9,21 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/fsatomic"
+)
+
+var (
+	// scpArchiveTransferTimeout bounds a single remote archive transfer
+	// attempt (#19264). Package var so tests can exercise timeout paths
+	// without waiting 30s.
+	scpArchiveTransferTimeout = 30 * time.Second
+	// scpArchiveWaitDelay caps the post-SIGKILL pipe-drain window after
+	// context cancellation (#1794/#19264).
+	scpArchiveWaitDelay = 5 * time.Second
 )
 
 // archiveConfig transfers the active config to remote archive sites
@@ -43,73 +53,180 @@ func (d *Daemon) archiveConfig(cfg *config.Config) {
 		if archival != nil && archival.TransferInterval > 0 {
 			periodicSites = append([]string(nil), archival.ArchiveSites...)
 		}
-		d.enqueueArchive(func() { d.archiveDebt.retain(periodicSites) })
+		d.enqueueArchive(func() { d.retainArchiveSites(periodicSites) })
 		return
 	}
-	d.archiveToSites(archival.ArchiveSites)
+	sites := append([]string(nil), archival.ArchiveSites...)
+	d.enqueueArchive(func() {
+		d.retainArchiveSites(sites)
+		d.archiveToSites(sites)
+	})
 }
 
-// enqueueArchive orders archive snapshots and debt transitions. An archive site
-// holds one canonical remote filename; FIFO attempts ensure an old snapshot can
-// never finish after and overwrite a newer one. Work is serialized with periodic
-// ticks and config changes while callers remain non-blocking.
+// enqueueArchive serializes lightweight archive control transitions without
+// spawning unbounded queued goroutines or blocking behind remote transfers
+// (#19264). Per-site upload ordering is enforced by per-site single-flight
+// workers in dispatchArchiveSites.
 func (d *Daemon) enqueueArchive(run func()) {
 	d.archiveQueueMu.Lock()
-	previous := d.archiveQueueTail
-	done := make(chan struct{})
-	d.archiveQueueTail = done
-	d.archiveQueueMu.Unlock()
-
-	go func() {
-		if previous != nil {
-			<-previous
-		}
-		defer close(done)
-		run()
-	}()
+	defer d.archiveQueueMu.Unlock()
+	run()
 }
 
-// archiveToSites queues serialization of the CURRENT active configuration
-// (Store.ShowActive) and its remote transfers. The queue prevents an older
-// asynchronous transfer from finishing after a newer snapshot and overwriting
-// the remote copy.
-func (d *Daemon) archiveToSites(sites []string) {
-	if len(sites) == 0 {
-		return
-	}
-	sitesCopy := append([]string(nil), sites...)
-	d.enqueueArchive(func() { d.archiveToSitesNow(sitesCopy) })
-}
-
-// archiveToSitesNow performs one serialized remote archive attempt. Its caller
-// owns the archive queue until every site has finished reading the staged file.
-func (d *Daemon) archiveToSitesNow(sites []string) {
-	// The config compiler preserves archive-site order; collapse duplicate
-	// destinations here so one attempt cannot concurrently write the same
-	// remote filename twice.
+func uniqueArchiveSites(sites []string) []string {
 	seen := make(map[string]struct{}, len(sites))
-	uniqueSites := sites[:0]
+	unique := make([]string, 0, len(sites))
 	for _, site := range sites {
 		if _, exists := seen[site]; exists {
 			continue
 		}
 		seen[site] = struct{}{}
-		uniqueSites = append(uniqueSites, site)
+		unique = append(unique, site)
 	}
-	sites = uniqueSites
-	if len(sites) == 0 {
+	return unique
+}
+
+// archiveToSites schedules serialization of the CURRENT active configuration
+// (Store.ShowActive) and its remote transfers. Each site runs in its own
+// single-flight coalescing lane so an older asynchronous transfer to a site
+// can never finish after a newer snapshot and overwrite the remote copy, while
+// a black-holed site cannot stall or starve healthy sites (#11806/#19264).
+func (d *Daemon) archiveToSites(sites []string) {
+	unique := uniqueArchiveSites(sites)
+	if len(unique) == 0 {
 		return
 	}
-	attempt := d.archiveDebt.begin(sites)
-	failAllSites := func(err error) {
-		for _, site := range sites {
-			d.archiveDebt.record(attempt, site, err)
+	// Use the construction-time backgroundApplyCtx rather than
+	// applyCancelContext so boot-phase archiveConfig does not race
+	// Daemon.Run()'s later write to applyCancelContext and still cancels on
+	// startup abort and Tier-0 shutdown (#19264).
+	d.dispatchArchiveSites(d.backgroundApplyCtx(), unique, true, 0)
+}
+
+// dispatchArchiveSites dispatches remote archive work across per-site lanes
+// (#19264). When forceNewSnapshot is true (commit or periodic timer), each
+// site either starts a fresh worker immediately or coalesces into the single
+// pending slot on its running lane. When forceNewSnapshot is false (debt
+// reassert), sites already running or within their consecutive-failure backoff
+// window are skipped so repeated ticks never stack retries or spawn extra
+// goroutines. Returns the number of newly spawned site workers.
+func (d *Daemon) dispatchArchiveSites(parentCtx context.Context, sites []string, forceNewSnapshot bool, retryInterval time.Duration) int {
+	if parentCtx == nil {
+		parentCtx = d.backgroundApplyCtx()
+	}
+	if parentCtx.Err() != nil || d.backgroundApplyCtx().Err() != nil {
+		return 0
+	}
+	d.archiveDebt.mu.Lock()
+	defer d.archiveDebt.mu.Unlock()
+	if d.archiveDebt.stopped {
+		return 0
+	}
+	now := time.Now()
+	started := 0
+	for _, site := range sites {
+		if !forceNewSnapshot {
+			if _, owed := d.archiveDebt.pending[site]; !owed {
+				continue
+			}
+			lane := d.archiveDebt.laneLocked(site)
+			if lane.running {
+				continue
+			}
+			if backoff := archiveRetryBackoff(lane.consecFailures, retryInterval); backoff > 0 && !lane.lastFailureAt.IsZero() && now.Sub(lane.lastFailureAt) < backoff {
+				continue
+			}
+			gen := d.archiveDebt.beginSiteLocked(site)
+			lane.running = true
+			lane.pending = false
+			lane.pendingCtx = nil
+			d.archiveDebt.workers.Add(1)
+			started++
+			go d.runArchiveSiteWorker(parentCtx, site, gen)
+			continue
 		}
+		gen := d.archiveDebt.beginSiteLocked(site)
+		lane := d.archiveDebt.laneLocked(site)
+		if lane.running {
+			lane.pending = true
+			lane.pendingCtx = parentCtx
+			continue
+		}
+		lane.running = true
+		lane.pending = false
+		lane.pendingCtx = nil
+		d.archiveDebt.workers.Add(1)
+		started++
+		go d.runArchiveSiteWorker(parentCtx, site, gen)
+	}
+	return started
+}
+
+// runArchiveSiteWorker owns one site's serialized upload lane, draining at
+// most one coalesced follow-up snapshot after each attempt before exiting.
+func (d *Daemon) runArchiveSiteWorker(parentCtx context.Context, site string, attempt uint64) {
+	defer d.archiveDebt.workers.Done()
+	curCtx := parentCtx
+	curAttempt := attempt
+	for {
+		d.archiveSingleSiteAttempt(curCtx, site, curAttempt)
+
+		d.archiveDebt.mu.Lock()
+		lane := d.archiveDebt.lanes[site]
+		if lane == nil || !lane.pending || d.archiveDebt.stopped {
+			if lane != nil {
+				lane.running = false
+				lane.pending = false
+				lane.pendingCtx = nil
+				lane.cancelInFlight = nil
+				if _, owed := d.archiveDebt.pending[site]; !owed && lane.consecFailures == 0 {
+					delete(d.archiveDebt.lanes, site)
+					delete(d.archiveDebt.siteGen, site)
+				}
+			}
+			d.archiveDebt.mu.Unlock()
+			return
+		}
+		nextCtx := lane.pendingCtx
+		if nextCtx == nil {
+			nextCtx = d.backgroundApplyCtx()
+		}
+		lane.pending = false
+		lane.pendingCtx = nil
+		if nextCtx.Err() != nil || d.backgroundApplyCtx().Err() != nil {
+			lane.running = false
+			lane.cancelInFlight = nil
+			if _, owed := d.archiveDebt.pending[site]; !owed && lane.consecFailures == 0 {
+				delete(d.archiveDebt.lanes, site)
+				delete(d.archiveDebt.siteGen, site)
+			}
+			d.archiveDebt.mu.Unlock()
+			return
+		}
+		curAttempt = d.archiveDebt.beginSiteLocked(site)
+		curCtx = nextCtx
+		d.archiveDebt.mu.Unlock()
+	}
+}
+
+// archiveSingleSiteAttempt stages the CURRENT active configuration into a
+// transient owner-only file and transfers it to one site under a bounded
+// timeout and shutdown-aware context, removing the temp copy as soon as that
+// site's attempt ends (#3867/#19264).
+func (d *Daemon) archiveSingleSiteAttempt(parentCtx context.Context, site string, attempt uint64) {
+	if parentCtx == nil {
+		parentCtx = d.backgroundApplyCtx()
+	}
+	if parentCtx.Err() != nil {
+		return
+	}
+	if daemonCtx := d.backgroundApplyCtx(); daemonCtx != nil && daemonCtx.Err() != nil {
+		return
 	}
 	if d.store == nil {
 		err := errors.New("no configuration store")
 		slog.Warn("config archival skipped: no configuration store")
-		failAllSites(err)
+		d.archiveDebt.record(attempt, site, err)
 		return
 	}
 
@@ -121,7 +238,7 @@ func (d *Daemon) archiveToSitesNow(sites []string) {
 	if active == "" {
 		err := errors.New("active configuration is empty")
 		slog.Warn("config archival skipped: active configuration is empty")
-		failAllSites(err)
+		d.archiveDebt.record(attempt, site, err)
 		return
 	}
 
@@ -135,13 +252,15 @@ func (d *Daemon) archiveToSitesNow(sites []string) {
 	tmpDir, err := os.MkdirTemp("", "xpf-archive-")
 	if err != nil {
 		slog.Warn("config archival failed: create temp dir", "err", err)
-		failAllSites(err)
+		d.archiveDebt.record(attempt, site, err)
 		return
 	}
+	defer os.RemoveAll(tmpDir)
+
 	srcPath := filepath.Join(tmpDir, base)
 	// AtomicGeneratedConfig (#1894/#1916): the staged snapshot is a
 	// regenerated config file, not durable state — it is deleted after the
-	// SCP uploads finish, so power-loss durability (fsync) is neither
+	// SCP upload finishes, so power-loss durability (fsync) is neither
 	// needed nor wanted on this transient copy. WriteFileAtomic writes a
 	// ".<base>.tmp-*" sibling in tmpDir and renames to srcPath, so the
 	// snapshot appears complete-or-not (a lister/reader never observes a
@@ -150,8 +269,7 @@ func (d *Daemon) archiveToSitesNow(sites []string) {
 	// transient copy owner-only (MkdirTemp already made the dir 0700).
 	if err := fsatomic.WriteFileAtomic(srcPath, []byte(active), 0600); err != nil {
 		slog.Warn("config archival failed: write temp config", "err", err)
-		os.RemoveAll(tmpDir)
-		failAllSites(err)
+		d.archiveDebt.record(attempt, site, err)
 		return
 	}
 
@@ -160,29 +278,47 @@ func (d *Daemon) archiveToSitesNow(sites []string) {
 		transfer = scpArchiveTransfer
 	}
 
-	var wg sync.WaitGroup
-	for _, site := range sites {
-		wg.Add(1)
-		go func(dest string) {
-			defer wg.Done()
-			redactedDest := config.RedactURL(dest)
-			slog.Info("archiving config", "destination", redactedDest)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			err := transfer(ctx, srcPath, dest)
-			d.archiveDebt.record(attempt, dest, err)
-			if err != nil {
-				// scp output may echo argv; scrub the exact destination first.
-				redactedErr := strings.ReplaceAll(err.Error(), dest, redactedDest)
-				slog.Warn("config archival failed", "destination", redactedDest, "err", redactedErr)
-			} else {
-				slog.Info("config archived successfully", "destination", redactedDest)
-			}
-		}(site)
+	timeout := scpArchiveTransferTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+	if daemonCtx := d.backgroundApplyCtx(); daemonCtx != nil && daemonCtx != parentCtx && daemonCtx.Done() != nil {
+		stopWatch := context.AfterFunc(daemonCtx, cancel)
+		defer stopWatch()
 	}
 
-	wg.Wait()
-	os.RemoveAll(tmpDir)
+	d.archiveDebt.mu.Lock()
+	if d.archiveDebt.stopped || d.archiveDebt.siteGen[site] != attempt {
+		// Shutdown latched, superseded by a newer commit, or withdrawn from
+		// config before launch.
+		d.archiveDebt.mu.Unlock()
+		return
+	}
+	if lane := d.archiveDebt.lanes[site]; lane != nil {
+		lane.cancelInFlight = cancel
+	}
+	d.archiveDebt.mu.Unlock()
+	defer func() {
+		d.archiveDebt.mu.Lock()
+		if lane := d.archiveDebt.lanes[site]; lane != nil {
+			lane.cancelInFlight = nil
+		}
+		d.archiveDebt.mu.Unlock()
+	}()
+
+	redactedDest := config.RedactURL(site)
+	slog.Info("archiving config", "destination", redactedDest)
+	err = transfer(ctx, srcPath, site)
+	d.archiveDebt.record(attempt, site, err)
+	if err != nil {
+		// scp output may echo argv; scrub the exact destination first.
+		redactedErr := strings.ReplaceAll(err.Error(), site, redactedDest)
+		slog.Warn("config archival failed", "destination", redactedDest, "err", redactedErr)
+	} else {
+		slog.Info("config archived successfully", "destination", redactedDest)
+	}
 }
 
 // scpArchiveTransfer is the default transfer-on-commit transport: scp the
@@ -196,6 +332,12 @@ func (d *Daemon) archiveToSitesNow(sites []string) {
 // and unapproved rotations; BatchMode=yes fails fast without prompting.
 // Missing/empty trust fails closed before exec. Update security { ssh-known-hosts ... }
 // and commit to trust a rotated key before the next transfer.
+//
+// #19264: ConnectTimeout + ServerAliveInterval/ServerAliveCountMax bound
+// black-holed TCP SYN drops and stalled SSH sessions below the context timeout;
+// Setpgid + process-group SIGKILL + WaitDelay ensure cancellation kills both
+// scp and its forked ssh child and never blocks CombinedOutput on inherited
+// pipes (#1794/#1880).
 func scpArchiveTransfer(ctx context.Context, srcPath, dest string) error {
 	if config.URLHasPassword(dest) {
 		return fmt.Errorf("config archival refused: inline URL password is not supported; use SSH key authentication")
@@ -226,13 +368,36 @@ func scpArchiveTransfer(ctx context.Context, srcPath, dest string) error {
 	// `--` ends scp option parsing (#4589 defense in depth): even a future
 	// destination shape that slipped the validator cannot be re-read as an
 	// scp option. Current OpenSSH scp accepts `--` before the operands.
-	out, err := exec.CommandContext(ctx, "scp",
+	cmd := exec.CommandContext(ctx, "scp",
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", "UserKnownHostsFile="+knownHosts,
 		"-o", "GlobalKnownHostsFile=/dev/null",
 		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-o", "ServerAliveInterval=5",
+		"-o", "ServerAliveCountMax=3",
 		"--", srcPath, dest,
-	).CombinedOutput()
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		// Negative pid targets the entire process group (scp + forked ssh
+		// child) so an orphaned ssh cannot hold inherited stdout/stderr pipes
+		// open after ctx expires (#19264).
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	waitDelay := scpArchiveWaitDelay
+	if waitDelay <= 0 {
+		waitDelay = 5 * time.Second
+	}
+	cmd.WaitDelay = waitDelay
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
 			trimmed = strings.ReplaceAll(trimmed, dest, config.RedactURL(dest))
