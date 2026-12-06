@@ -227,7 +227,7 @@ func TestAPIAuthDuplicateScalarControls14448(t *testing.T) {
 			"class read-only;\nclass read-only;\n" + apiAuthAlice14448,
 			apiAuthAlice14448,
 		} {
-			warnings, err := validateAPIAuthDuplicateScalarAST(apiAuthTree14448(t, body), false)
+			warnings, err := validateAPIAuthDuplicateScalarAST(apiAuthTree14448(t, body), nil, false)
 			if err != nil || len(warnings) != 0 {
 				t.Fatalf("body %q: warnings=%v err=%v, want none", body, warnings, err)
 			}

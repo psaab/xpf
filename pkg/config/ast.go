@@ -56,6 +56,12 @@ type Node struct {
 	// assigned by the #18771 recorder. Zero means unrecorded; clones preserve
 	// it so group expansion cannot collapse distinct source occurrences.
 	packedTailSite18771 uint64
+	// apiAuthWildcardScope is the compile-local group-body ownership ID
+	// stamped on wildcard nodes during ExpandGroups (#19257) so sibling
+	// wildcards authored in the same group share a scope while wildcards
+	// inherited from nested groups stay distinct. Zero on all non-wildcard
+	// and expanded-tree nodes.
+	apiAuthWildcardScope uint64
 
 	// leafMemberGroups9862 carries per-member quote/bracket and contributor
 	// provenance for a cross-group leaf-list union. It is aligned with
@@ -710,6 +716,7 @@ func cloneNodes(nodes []*Node) []*Node {
 			fromGroups:                     append([]string(nil), n.fromGroups...),
 			duplicateBlockMergeMarkers9023: append([]string(nil), n.duplicateBlockMergeMarkers9023...),
 			packedTailSite18771:            n.packedTailSite18771,
+			apiAuthWildcardScope:           n.apiAuthWildcardScope,
 			leafMemberGroups9862:           cloneLeafMemberGroups9862(n.leafMemberGroups9862),
 			Inactive:                       n.Inactive,
 			Line:                           n.Line,

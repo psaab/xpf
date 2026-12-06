@@ -46,6 +46,14 @@ type groupExpandBudget struct {
 	// groupRootLoginLeaves14447 tracks root-login leaves adopted from a
 	// group during this expansion (#14447), like the default-policy set.
 	groupRootLoginLeaves14447 map[*Node]bool
+	// groupAPIAuthScalarApplyID tracks api-auth class/expires leaves (and
+	// packed named api-auth leaves carrying them) adopted during a single
+	// group application, keyed to that application's ID (#19257).
+	groupAPIAuthScalarApplyID map[*Node]uint64
+	apiAuthWildcardScopeMap   map[apiAuthWildcardScopeKey]uint64
+	currentAPIAuthApplyID     uint64
+	nextAPIAuthApplyID        uint64
+	nextAPIAuthWildcardOwner  uint64
 	// applyLevelByNode15033 records, per node pointer, the origin LEVEL
 	// of the apply-groups application that adopted it (#15033): the
 	// hierarchy depth (len(ancestorPath)) at which that application sits.
@@ -629,7 +637,10 @@ func expandLevelRefs15033(nodes *[]*Node, groups map[string]*Node, ancestorPath 
 				appendDuplicateBlockMergeMarkersToLeaves9023(body, ref.markers)
 				prevOrigin15033 := budget.applyOriginLevel15033
 				budget.applyOriginLevel15033 = len(ancestorPath)
+				prevAPIAuthApplyID := budget.beginAPIAuthApplyScope()
+				markGroupAPIAuthScalarLeaves(budget, ancestorPath, body, budget.currentAPIAuthApplyID)
 				err := mergeNodes(nodes, body, ancestorPath, budget, name, vars, nil, haveExcept, deferWildcards)
+				budget.currentAPIAuthApplyID = prevAPIAuthApplyID
 				budget.applyOriginLevel15033 = prevOrigin15033
 				if err != nil {
 					return err
@@ -658,6 +669,7 @@ func expandLevelRefs15033(nodes *[]*Node, groups map[string]*Node, ancestorPath 
 			}
 			markDefaultPolicyGroupBlocks12823(budget, ancestorPath, cloned)
 			markGroupRootLoginLeaves14447(budget, ancestorPath, cloned)
+			stampGroupAPIAuthWildcardOwner(budget, cloned)
 			if haveExcept {
 				addNodeContrib9862(cloned, []string{name})
 			}
@@ -680,7 +692,10 @@ func expandLevelRefs15033(nodes *[]*Node, groups map[string]*Node, ancestorPath 
 			markGroupRootLoginLeaves14447(budget, ancestorPath, body)
 			prevOrigin15033 := budget.applyOriginLevel15033
 			budget.applyOriginLevel15033 = len(ancestorPath)
+			prevAPIAuthApplyID := budget.beginAPIAuthApplyScope()
+			markGroupAPIAuthScalarLeaves(budget, ancestorPath, body, budget.currentAPIAuthApplyID)
 			err := mergeNodes(nodes, body, ancestorPath, budget, name, vars, nil, haveExcept, deferWildcards)
+			budget.currentAPIAuthApplyID = prevAPIAuthApplyID
 			budget.applyOriginLevel15033 = prevOrigin15033
 			if err != nil {
 				return err
@@ -860,6 +875,7 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 		// destination (or, matching nothing, invents nothing) instead of
 		// being adopted literally as a phantom instance named `<*>`.
 		if braced := packedWildcardLeafBraced16548(ancestorPath, s); braced != nil {
+			braced.apiAuthWildcardScope = s.apiAuthWildcardScope
 			if haveExcept {
 				contrib := s.fromGroups
 				if len(contrib) == 0 {
@@ -877,6 +893,29 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 			continue
 		}
 		if s.IsLeaf {
+			// #19257: unpack zero-arg packed api-auth container leaves
+			// (`system services web-management api-auth ...;`, `api-auth ...;`)
+			// into braced containers so mixed packed/braced and split-sibling
+			// api-auth merges resolve through the unified container and scalar
+			// paths.
+			if synth := synthesizePackedAPIAuthContainer(ancestorPath, s); synth != nil {
+				if haveExcept {
+					contrib := s.fromGroups
+					if len(contrib) == 0 {
+						contrib = []string{group}
+					}
+					addNodeContrib9862([]*Node{synth}, contrib)
+				}
+				appendDuplicateBlockMergeMarkersToLeaves9023([]*Node{synth}, markers)
+				if err := budget.charge(countNodes(synth.Children)); err != nil {
+					return err
+				}
+				markGroupAPIAuthScalarLeaves(budget, appendPath(ancestorPath, synth.Keys), synth.Children, budget.currentAPIAuthApplyID)
+				if err := mergeNodes(dst, []*Node{synth}, ancestorPath, budget, group, vars, level, haveExcept, deferWildcards); err != nil {
+					return err
+				}
+				continue
+			}
 			// #15716: a group packed `system services ssh root-login
 			// <val>;` leaf at the top level has no leaf peer (the inline
 			// `system` is a braced container). Synthesise its braced shape
@@ -947,6 +986,12 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 				*dst = append(*dst, s)
 				continue
 			}
+			if shouldAdoptAPIAuthScalarBeside(budget, ancestorPath, peer, s) {
+				markGroupAPIAuthScalarNode(budget, ancestorPath, s)
+				budget.tagNewSubtree15033(s, budget.applyOriginLevel15033)
+				*dst = append(*dst, s)
+				continue
+			}
 			// #14425: a group routing-term terminal (then accept/reject,
 			// accept/reject inside then, or packed term ... then X) must
 			// materialize beside ANY peer terminal — authored inline or
@@ -1002,7 +1047,7 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 					// bodies (for example vrrp-group 01 after 1). Mark
 					// synthesized terminals so their scalar children take
 					// the same inline-wins leaf path as the first promotion.
-					if body != nil && canonicalAliasLeaf9859(ancestorPath, s) {
+					if body != nil && (canonicalAliasLeaf9859(ancestorPath, s) || isAPIAuthNamedPackedLeaf(ancestorPath, s)) {
 						markSynthTerminals9855(body)
 					}
 					if body == nil {
@@ -1077,6 +1122,7 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 					// in body inherits group provenance so a later group's
 					// conflicting value adopts beside it for the #14447 gate.
 					propagatePackedGroupRootLogin14447(budget, ancestorPath, peer, s, body)
+					propagatePackedGroupAPIAuthScalar(budget, ancestorPath, peer)
 					appendDuplicateBlockMergeMarkersToLeaves9023(body, markers)
 					if err := budget.charge(countNodes(body)); err != nil {
 						return err
@@ -1160,8 +1206,10 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 					!leafListUnionEligible(ancestorPath, rkey, rpeer, s) &&
 					!groupReplacePortUnionEligible(ancestorPath, rkey, rpeer, s) {
 					budget.replaceAdoptedPeer15033(dst, rpeer, s, budget.applyOriginLevel15033)
+					pruneShallowerAPIAuthScalarSiblings(budget, ancestorPath, dst, s, rkey)
 					markGroupDefaultPolicyStanza12923(budget, ancestorPath, s)
 					markGroupRootLoginLeaf14447(budget, ancestorPath, s)
+					markGroupAPIAuthScalarNode(budget, ancestorPath, s)
 				}
 				continue
 			}
@@ -1205,6 +1253,8 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 			// stanza can pair with it instead of being order-suppressed.
 			markGroupDefaultPolicyStanza12923(budget, ancestorPath, s)
 			markGroupRootLoginLeaf14447(budget, ancestorPath, s)
+			markGroupAPIAuthScalarNode(budget, ancestorPath, s)
+			s.apiAuthWildcardScope = 0
 			budget.tagNewSubtree15033(s, budget.applyOriginLevel15033)
 			*dst = append(*dst, s)
 			continue
@@ -1277,7 +1327,10 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 						return err
 					}
 					cloned := cloneNodes(s.Children)
-					if err := mergeNodes(&d.Children, cloned, appendPath(ancestorPath, d.Keys), budget, group, vars, level, haveExcept, deferWildcards); err != nil {
+					prevAPIAuthApplyID := budget.beginAPIAuthWildcardScope(s)
+					err := mergeNodes(&d.Children, cloned, appendPath(ancestorPath, d.Keys), budget, group, vars, level, haveExcept, deferWildcards)
+					budget.currentAPIAuthApplyID = prevAPIAuthApplyID
+					if err != nil {
 						return err
 					}
 					if haveExcept && len(d.Children) > leafKids {
@@ -1453,6 +1506,9 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 		// instead of twinning it (compiler last-wins then lost the
 		// inline address).
 		promoteInterfacePackedLeaves15032(ancestorPath, *dst, budget)
+		if len(s.Keys) > 0 {
+			promotePackedAPIAuthLeavesInDst(ancestorPath, *dst, s.Keys[0], budget)
+		}
 		found := false
 		if targets := sameKeyedContainers9802(*dst, s.Keys); len(targets) > 0 {
 			wild, rest := splitWildcardChildren9802(s.Children)
@@ -1494,6 +1550,7 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 			// inline precedence instead of adopting.
 			if peer := containerLeafPeer14418(ancestorPath, *dst, s); peer != nil {
 				budget.notePromoted9855(peer)
+				propagatePackedGroupAPIAuthScalar(budget, ancestorPath, peer)
 				children := dropConflictingTerminalThen14418(peer, cloneNodes(s.Children))
 				if err := budget.charge(countNodes(children)); err != nil {
 					return err
@@ -1615,6 +1672,7 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 			if len(s.Keys) == 1 {
 				budget.tagNewSubtree15033(s, budget.applyOriginLevel15033)
 			}
+			markGroupAPIAuthScalarLeaves(budget, appendPath(ancestorPath, s.Keys), s.Children, budget.currentAPIAuthApplyID)
 			*dst = append(*dst, s)
 		}
 	}

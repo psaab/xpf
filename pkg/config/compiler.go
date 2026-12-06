@@ -714,12 +714,13 @@ func compileTreeWithDerivedObserver18771(tree *ConfigTree, opts compileOpts, nod
 		return nil, nil, dupBlockErr
 	}
 
-	// #14448: duplicate api-auth class/expires gate — see
-	// validateAPIAuthDuplicateScalarAST. Pre-expansion, beside the #5180
-	// gate; strict rejects a conflicting duplicate, lenient warns and
-	// the reader keeps the last value.
+	// #14448/#19257: duplicate api-auth class/expires gate — see
+	// validateAPIAuthDuplicateScalarAST. Inspects top-level stanzas
+	// and every effective cluster-node group-expanded view; strict rejects
+	// a conflicting duplicate, lenient warns and the reader keeps the last
+	// value.
 	apiAuthDupWarnings, apiAuthDupErr := validateAPIAuthDuplicateScalarAST(
-		tree, opts.lenientAPIAuthDuplicateScalar)
+		tree, nodeID, opts.lenientAPIAuthDuplicateScalar)
 	if apiAuthDupErr != nil {
 		return nil, nil, apiAuthDupErr
 	}
