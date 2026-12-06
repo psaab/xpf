@@ -73,7 +73,7 @@ is right and this table needs an edit in the same change.
 | Runnable shell | 65 = 64 harnesses + `harness-result.sh` (the envelope) |
 | Sourced shell libraries | 23 — all named in `LIBRARIES` in `scripts/harness-census.sh` (`active-fw.sh`, `cluster-cell.sh`, `cluster-env.sh`, `cluster-lock.sh`, `cos-apply-lib.sh`, `deploy-lib.sh`, `fbf-steering-lib.sh`, `failover-client-lib.sh`, `failover-clock-lib.sh`, `failover-journal-lib.sh`, `ha-assurance-lib.sh`, `ha-smoke-iperf-lib.sh`, `host-inbound-lib.sh`, `iperf-throughput-lib.sh`, `mouse-elephant-lib.sh`, `newflow-ceiling-lib.sh`, `private-rg-lib.sh`, `screen-probe-lib.sh`, `stress-failover-lib.sh`, `target-services.sh`, `v6-na-recovery-lib-12495.sh`, `wire-config-snapshot-lib.sh`, `wire-gate-lib.sh`) |
 | Hermetic shell self-tests | 42 `*-selftest.sh`, listed below |
-| Python | 59 = 27 tests (`*_test.py`, `test_*.py`) + 32 modules/helpers (incl. `unittest_shim.py`, `wire-routing-separation-temporal-selftest.py`) |
+| Python | 62 = 29 tests (`*_test.py`, `test_*.py`) + 33 modules/helpers (incl. `unittest_shim.py`, `wire-routing-separation-temporal-selftest.py`) |
 | Cluster defs & fixtures | 26 tracked files that are neither `*.sh` nor `*.py` outside the Rust crates (listed under Non-code files) |
 | Rust crates | `cold-path-flooder/` (`Cargo.toml`, `Cargo.lock`, `src/main.rs`, `.gitignore`), `newflow-gen/` (same four) |
 | Declarations | `GO_BUILDTAG_REVIEWED`, `HARNESSES.unreached`, `LEDGER_COVERAGE.unreached`, `ledger-expected-red.txt` (counted in Non-code files above) |
@@ -162,7 +162,7 @@ a new one with no registration fails `scripts/selftest-census.sh` by name.
 
 ### Python modules vs tests
 
-Modules/helpers (32): `cluster_status_parse.py`,
+Modules/helpers (33): `cluster_status_parse.py`,
 `cos_be_contention_validate.py`, `cos_fixture_spec.py`, `fairness_cov.py`,
 `fairness_equal_flow_capture.py`, `fairness_multi_sample.py`,
 `fairness_surplus_giveback_validate.py`, `host_inbound_probe.py`,
@@ -173,14 +173,15 @@ Modules/helpers (32): `cluster_status_parse.py`,
 `step1-histogram-classify.py`, `step1-rate-spread-analysis.py`,
 `step1-rss-multinomial.py`, `step2-sched-switch-classify.py`,
 `step2-sched-switch-reduce.py`, `step3-tx-kick-classify.py`,
-`unittest_shim.py`, `v6-na-parse-12495.py`,
+`udp_session_probe.py`, `unittest_shim.py`, `v6-na-parse-12495.py`,
 `rg_move_soak.py` (the #18583 RG-move soak; `rg-move-soak.sh` runs it),
 `wire-routing-separation-temporal-selftest.py`, `wire_probe_burst.py`,
 `wire_raw_tcp_burst.py`, `wire_routing_probe.py`, `wire_tcp_accept.py`,
 `wire_tcp_hold.py`.
 
-Tests (27, run by `run-selftests.sh` §3b via `unittest discover` over
-`*_test.py`/`test_*.py`): `cluster_status_parse_test.py`,
+Tests (29, run by `run-selftests.sh` §3b via `unittest discover` over
+`*_test.py`/`test_*.py`): `capture_iperf_active_fw_test.py`,
+`cluster_status_parse_test.py`,
 `cos_be_contention_validate_test.py`, `cos_port_grid_test.py`,
 `fairness_cos_active_fw_test.py`, `fairness_cov_test.py`,
 `fairness_multi_sample_test.py`,
@@ -195,7 +196,8 @@ Tests (27, run by `run-selftests.sh` §3b via `unittest discover` over
 `step1_histogram_classify_test.py`, `step1_rate_spread_analysis_test.py`,
 `step1_rss_multinomial_test.py`, `step2_sched_switch_classify_test.py`,
 `step2_sched_switch_reduce_test.py`, `step3_tx_kick_classify_test.py`,
-`test_cos_apply_lib.py`, `test_mouse_latency_shell_test.py`.
+`test_cos_apply_lib.py`, `test_host_mutation_census.py`,
+`test_mouse_latency_shell_test.py`.
 
 ### Non-code files
 

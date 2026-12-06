@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
-# shellcheck source=test/incus/cluster-env.sh
-source "${PROJECT_ROOT}/test/incus/cluster-env.sh"
 
 usage() {
   cat <<'EOF'
@@ -36,27 +31,245 @@ require_cmd() {
   }
 }
 
-vm_is_primary() {
+# data_rg_primary_verdict <show-chassis-cluster-status-output>
+#
+# Classify a node's data-plane redundancy-group ownership (RG >= 1) from
+# `show chassis cluster status`. Control RG0 is intentionally ignored for
+# active-firewall eligibility (#19560: fw0 can hold RG0 while fw1 owns RG1/RG2).
+#
+# Prints exactly one line:
+#   PRIMARY         <msg>   local node is primary in EVERY data RG (RG >= 1)
+#                           and no peer row also reports primary in a data RG
+#   PARTIAL-PRIMARY <msg>   local node is primary in SOME (not all) data RGs
+#   STANDBY         <msg>   local node has valid non-primary rows in ALL data RGs
+#   INVALID         <msg>   reachable output empty, malformed, incomplete,
+#                           invalid state token, RG0-only, or dual-primary
+data_rg_primary_verdict() {
+  local status="${1-}"
+  if [[ -z "${status//[[:space:]]/}" ]]; then
+    printf 'INVALID %s\n' "cluster status was empty from reachable node"
+    return 0
+  fi
+  awk '
+  function is_valid_state(s) {
+    return (s == "primary" || s == "secondary" || s == "secondary-hold" || s == "lost" || s == "disabled")
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    sub(/^[ \t]+/, "", line)
+    sub(/[ \t]+$/, "", line)
+    if (line == "") next
+    low = tolower(line)
+
+    if (low ~ /^node name:/) {
+      n = split(line, f, /[ \t]+/)
+      if (n == 3 && tolower(f[3]) ~ /^node[0-9]+$/) {
+        tok = tolower(f[3])
+        if (local != "" && local != tok) {
+          bad_local++
+        } else {
+          local = tok
+        }
+      } else {
+        bad_local++
+      }
+      next
+    }
+
+    if (low ~ /^redundancy group:/) {
+      n = split(line, f, /[ \t]+/)
+      rg_tok = (n >= 3 ? f[3] : "")
+      sub(/,$/, "", rg_tok)
+      if (rg_tok ~ /^[0-9]+$/) {
+        rg_id = rg_tok + 0
+        if (rg_id in seen_rg) {
+          dup_rg++
+          in_rg = 0
+        } else {
+          seen_rg[rg_id] = 1
+          cur = rg_id
+          in_rg = 1
+          if (rg_id >= 1) {
+            data_order[++data_nrg] = rg_id
+          }
+        }
+      } else {
+        in_rg = 0
+        malformed++
+      }
+      next
+    }
+
+    n = split(line, f, /[ \t]+/)
+    if (n >= 1 && tolower(f[1]) ~ /^node[0-9]+$/) {
+      if (!in_rg) {
+        stray++
+      } else if (n < 3 || f[2] !~ /^[0-9]+$/) {
+        malformed++
+      } else {
+        row_node = tolower(f[1])
+        row_state = tolower(f[3])
+        if (!is_valid_state(row_state)) {
+          bad_state++
+        } else if (local != "" && row_node == local) {
+          if (saw_local[cur]) {
+            dup_row++
+          } else {
+            saw_local[cur] = 1
+            state[cur] = row_state
+          }
+        } else if (row_state == "primary") {
+          peer_primary[cur] = 1
+        }
+      }
+    }
+  }
+  END {
+    if (bad_local > 0) {
+      printf "INVALID %s\n", "malformed or conflicting Node name header in cluster status"
+      exit 0
+    }
+    if (local == "") {
+      printf "INVALID %s\n", "no Node name header in cluster status"
+      exit 0
+    }
+    if (malformed > 0) {
+      printf "INVALID %s\n", "status contains " malformed " malformed Redundancy group header or node row"
+      exit 0
+    }
+    if (bad_state > 0) {
+      printf "INVALID %s\n", "status contains " bad_state " invalid cluster state token(s)"
+      exit 0
+    }
+    if (dup_rg > 0) {
+      printf "INVALID %s\n", "status contains " dup_rg " duplicate Redundancy group block(s)"
+      exit 0
+    }
+    if (dup_row > 0) {
+      printf "INVALID %s\n", "status contains " dup_row " duplicate row(s) for " local
+      exit 0
+    }
+    if (stray > 0) {
+      printf "INVALID %s\n", "status contains " stray " node row(s) outside any Redundancy group block"
+      exit 0
+    }
+    if (data_nrg == 0) {
+      printf "INVALID %s\n", "status for " local " contains no data redundancy groups (RG >= 1)"
+      exit 0
+    }
+
+    seen_local_data = 0
+    primary_count = 0
+    summary = ""
+    not_primary = ""
+    missing = ""
+    dual_primary = ""
+    for (i = 1; i <= data_nrg; i++) {
+      rg = data_order[i]
+      if (!saw_local[rg]) {
+        summary = summary sprintf("%srg%d=<no row>", (summary == "" ? "" : " "), rg)
+        missing = missing sprintf("%srg%d", (missing == "" ? "" : ","), rg)
+        continue
+      }
+      seen_local_data++
+      summary = summary sprintf("%srg%d=%s", (summary == "" ? "" : " "), rg, state[rg])
+      if (state[rg] == "primary") {
+        primary_count++
+        if (peer_primary[rg]) {
+          dual_primary = dual_primary sprintf("%srg%d", (dual_primary == "" ? "" : ","), rg)
+        }
+      } else {
+        not_primary = not_primary sprintf("%srg%d", (not_primary == "" ? "" : ","), rg)
+      }
+    }
+
+    if (seen_local_data == 0) {
+      printf "INVALID %s\n", "status has " data_nrg " data redundancy group(s) but no row for " local " in any of them"
+      exit 0
+    }
+    if (missing != "") {
+      printf "INVALID %s\n", local " is missing local row in data redundancy group(s) " missing " (" summary ")"
+      exit 0
+    }
+    if (dual_primary != "") {
+      printf "INVALID %s\n", local " reports dual-primary with peer in data redundancy group(s) " dual_primary " (" summary ")"
+      exit 0
+    }
+    if (primary_count == data_nrg) {
+      printf "PRIMARY %s\n", local " is primary for all data redundancy groups (" summary ")"
+      exit 0
+    }
+    if (primary_count > 0) {
+      printf "PARTIAL-PRIMARY %s\n", local " owns only some data redundancy groups; not primary for " not_primary " (" summary ")"
+      exit 0
+    }
+    printf "STANDBY %s\n", local " is not primary for any data redundancy group (" summary ")"
+  }
+  ' <<<"$status"
+}
+
+vm_data_rg_verdict() {
   local project="$1"
   local vm="$2"
-  local output node
-  output=$(incus exec "${project}:${vm}" -- cli -c "show chassis cluster status" 2>/dev/null || true)
-  node=$(awk '/^Node name:/ {print $3; exit}' <<<"$output")
-  [[ -n "$node" ]] || return 1
-  awk -v node="$node" '$1 == node && $3 == "primary" { found=1 } END { exit(found ? 0 : 1) }' <<<"$output"
+  local probe_timeout="${STATUS_PROBE_TIMEOUT:-10}"
+  local output rc
+  if output=$(timeout "$probe_timeout" incus exec "${project}:${vm}" -- cli -c "show chassis cluster status" </dev/null 2>/dev/null); then
+    data_rg_primary_verdict "$output"
+    return 0
+  else
+    rc=$?
+    if [[ "$rc" -eq 124 ]]; then
+      printf 'UNREACHABLE %s\n' "timed out after ${probe_timeout}s querying cluster status on ${project}:${vm}"
+    else
+      printf 'UNREACHABLE %s\n' "failed to query cluster status on ${project}:${vm} (rc=${rc})"
+    fi
+    return 0
+  fi
+}
+
+select_active_fw_from_verdicts() {
+  local fw0="$1" v0="$2" fw1="$3" v1="$4"
+  local w0="${v0%% *}" w1="${v1%% *}"
+
+  if [[ "$w0" == "INVALID" || "$w1" == "INVALID" ]]; then
+    echo "ambiguous active firewall (invalid cluster status from reachable node): ${fw0}: ${v0} | ${fw1}: ${v1}" >&2
+    return 1
+  fi
+  if [[ "$w0" == "PRIMARY" && "$w1" == "PRIMARY" ]]; then
+    echo "ambiguous active firewall (split-brain: both nodes claim all data RGs): ${fw0}: ${v0} | ${fw1}: ${v1}" >&2
+    return 1
+  fi
+  if [[ "$w0" == "PRIMARY" && "$w1" == "PARTIAL-PRIMARY" ]]; then
+    echo "ambiguous active firewall (partial split-brain: ${fw1} also claims data RG ownership): ${fw0}: ${v0} | ${fw1}: ${v1}" >&2
+    return 1
+  fi
+  if [[ "$w1" == "PRIMARY" && "$w0" == "PARTIAL-PRIMARY" ]]; then
+    echo "ambiguous active firewall (partial split-brain: ${fw0} also claims data RG ownership): ${fw0}: ${v0} | ${fw1}: ${v1}" >&2
+    return 1
+  fi
+  if [[ "$w0" == "PRIMARY" && ( "$w1" == "STANDBY" || "$w1" == "UNREACHABLE" ) ]]; then
+    printf '%s\n' "$fw0"
+    return 0
+  fi
+  if [[ "$w1" == "PRIMARY" && ( "$w0" == "STANDBY" || "$w0" == "UNREACHABLE" ) ]]; then
+    printf '%s\n' "$fw1"
+    return 0
+  fi
+  if [[ "$w0" == "PARTIAL-PRIMARY" || "$w1" == "PARTIAL-PRIMARY" ]]; then
+    echo "ambiguous active firewall (split data-RG ownership across nodes): ${fw0}: ${v0} | ${fw1}: ${v1}" >&2
+    return 1
+  fi
+  echo "no active data-RG primary firewall found: ${fw0}: ${v0} | ${fw1}: ${v1}" >&2
+  return 1
 }
 
 detect_active_fw() {
   local project="$1" fw0="$2" fw1="$3"
-  if vm_is_primary "$project" "$fw0"; then
-    printf '%s\n' "$fw0"
-    return 0
-  fi
-  if vm_is_primary "$project" "$fw1"; then
-    printf '%s\n' "$fw1"
-    return 0
-  fi
-  return 1
+  local v0 v1
+  v0=$(vm_data_rg_verdict "$project" "$fw0")
+  v1=$(vm_data_rg_verdict "$project" "$fw1")
+  select_active_fw_from_verdicts "$fw0" "$v0" "$fw1" "$v1"
 }
 
 fw_ifaces() {
@@ -98,6 +311,13 @@ if intervals:
     print(f"tail_interval_gbps={intervals[-1]:.3f}")
 PY
 }
+
+main() {
+local script_dir project_root
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+project_root="$(cd "${script_dir}/../../../.." && pwd)"
+# shellcheck source=test/incus/cluster-env.sh
+source "${project_root}/test/incus/cluster-env.sh"
 
 FAMILY=""
 PARALLEL=1
@@ -148,6 +368,7 @@ done
 require_cmd incus
 require_cmd iperf3
 require_cmd python3
+require_cmd timeout
 
 if [[ -z "$TARGET" ]]; then
   if [[ "$FAMILY" == "4" ]]; then
@@ -161,16 +382,16 @@ if [[ "$FAMILY" == "6" && -z "$CAPTURE_SERVER" ]]; then
 fi
 [[ -z "$CAPTURE_SERVER" ]] || require_cmd grpcurl
 
-if [[ -z "$ARTIFACT_DIR" ]]; then
-  ARTIFACT_DIR="/tmp/iperf-grpc-tcpdump-$(date +%Y%m%d-%H%M%S)-v${FAMILY}"
-fi
-mkdir -p "$ARTIFACT_DIR"
-
 ACTIVE_FW=$(detect_active_fw "$PROJECT" "$FW0_VM" "$FW1_VM") || {
   echo "failed to detect active firewall" >&2
   exit 1
 }
 read -r FW_LAN_IF FW_WAN_IF < <(fw_ifaces "$ACTIVE_FW")
+
+if [[ -z "$ARTIFACT_DIR" ]]; then
+  ARTIFACT_DIR="/tmp/iperf-grpc-tcpdump-$(date +%Y%m%d-%H%M%S)-v${FAMILY}"
+fi
+mkdir -p "$ARTIFACT_DIR"
 
 FW_STATS_BEFORE="$ARTIFACT_DIR/fw-stats-before.txt"
 FW_STATS_AFTER="$ARTIFACT_DIR/fw-stats-after.txt"
@@ -198,7 +419,7 @@ wait_bg() {
 
 trap cleanup EXIT
 
-incus exec "${PROJECT}:${ACTIVE_FW}" -- cli -c 'show chassis cluster data-plane statistics' >"$FW_STATS_BEFORE"
+incus exec "${PROJECT}:${ACTIVE_FW}" -- cli -c 'show chassis cluster data-plane statistics' </dev/null >"$FW_STATS_BEFORE"
 
 if [[ -n "$CAPTURE_SERVER" ]]; then
   (
@@ -217,14 +438,14 @@ else
 fi
 
 if [[ "$FAMILY" == "4" ]]; then
-  if ! incus exec "${PROJECT}:${TARGET_VM}" -- sh -c 'command -v tcpdump >/dev/null 2>&1'; then
+  if ! incus exec "${PROJECT}:${TARGET_VM}" -- sh -c 'command -v tcpdump >/dev/null 2>&1' </dev/null; then
     echo "target capture requires tcpdump on ${PROJECT}:${TARGET_VM}" >&2
     exit 1
   fi
   TARGET_FILTER="(${BPF_FILTER}) and host ${TARGET} and tcp port 5201"
   (
     incus exec "${PROJECT}:${TARGET_VM}" -- timeout "$((DURATION + 2))" \
-      tcpdump -ni "${CAPTURE_INTERFACE}" -nn -tttt "$TARGET_FILTER"
+      tcpdump -ni "${CAPTURE_INTERFACE}" -nn -tttt "$TARGET_FILTER" </dev/null
   ) >"$TARGET_OUT" 2>&1 &
   TARGET_PID=$!
   TARGET_CAPTURE_READY=0
@@ -245,12 +466,12 @@ else
 fi
 
 (
-  incus exec "${PROJECT}:${ACTIVE_FW}" -- sh -lc "timeout $((DURATION + 2)) tcpdump -ni ${FW_LAN_IF} '${BPF_FILTER}' -nn -tttt"
+  incus exec "${PROJECT}:${ACTIVE_FW}" -- sh -lc "timeout $((DURATION + 2)) tcpdump -ni ${FW_LAN_IF} '${BPF_FILTER}' -nn -tttt" </dev/null
 ) >"$FW_LAN_OUT" 2>&1 &
 LAN_PID=$!
 
 (
-  incus exec "${PROJECT}:${ACTIVE_FW}" -- sh -lc "timeout $((DURATION + 2)) tcpdump -ni ${FW_WAN_IF} '${BPF_FILTER}' -nn -tttt"
+  incus exec "${PROJECT}:${ACTIVE_FW}" -- sh -lc "timeout $((DURATION + 2)) tcpdump -ni ${FW_WAN_IF} '${BPF_FILTER}' -nn -tttt" </dev/null
 ) >"$FW_WAN_OUT" 2>&1 &
 WAN_PID=$!
 sleep 1
@@ -263,7 +484,7 @@ if [[ -n "$CPORT" ]]; then
   IPERF_CMD+=("--cport" "$CPORT")
 fi
 
-if ! incus exec "${PROJECT}:${CLIENT_VM}" -- "${IPERF_CMD[@]}" >"$IPERF_JSON" 2>&1; then
+if ! incus exec "${PROJECT}:${CLIENT_VM}" -- "${IPERF_CMD[@]}" </dev/null >"$IPERF_JSON" 2>&1; then
   true
 fi
 
@@ -272,7 +493,7 @@ wait_bg "${TARGET_PID:-}"
 wait_bg "$LAN_PID"
 wait_bg "$WAN_PID"
 
-incus exec "${PROJECT}:${ACTIVE_FW}" -- cli -c 'show chassis cluster data-plane statistics' >"$FW_STATS_AFTER"
+incus exec "${PROJECT}:${ACTIVE_FW}" -- cli -c 'show chassis cluster data-plane statistics' </dev/null >"$FW_STATS_AFTER"
 
 if [[ "$FAMILY" == "4" ]]; then
   WIRE_CAPTURE="target-tcpdump.txt"
@@ -294,3 +515,9 @@ fi
   [[ -n "$CPORT" ]] && echo "cport=$CPORT"
   json_summary "$IPERF_JSON"
 } | tee "$SUMMARY"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
+fi

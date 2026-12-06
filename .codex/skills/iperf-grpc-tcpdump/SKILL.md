@@ -18,7 +18,9 @@ This skill targets the isolated `loss` userspace lab:
   `loss:xpf-mouse-target` at `IPERF_TARGET4` 172.16.80.202)
 
 The helper script:
-- detects the active firewall automatically
+- detects the data-plane active firewall automatically (all data RGs >= 1
+  primary on a single node; ignores control RG0 and fails closed on split or
+  ambiguous ownership)
 - family 6: starts the wire capture on the target box through `grpcurl`
   (`server-grpc.txt`); family 4: runs `tcpdump` inside the target
   container (`target-tcpdump.txt`), failing closed when it is missing
