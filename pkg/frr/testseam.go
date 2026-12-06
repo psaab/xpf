@@ -32,6 +32,10 @@ type RecordingExecutor struct {
 	TestErr error
 	// TestCalls counts FrrReloadPyTest invocations.
 	TestCalls int
+	// VtyshLoadResp and VtyshLoadErr are returned by VtyshLoad (zero values
+	// keep the historical benign nil, nil fallback).
+	VtyshLoadResp []byte
+	VtyshLoadErr  error
 
 	// ConfigBatches records every non-empty VtyshConfigLines batch that only
 	// binds next-hop-tracking maps (the #19083 static-NHT rebind and
@@ -159,9 +163,9 @@ func (r *RecordingExecutor) FrrReloadPyTest(_ context.Context, conf string) erro
 }
 
 func (r *RecordingExecutor) VtyshLoad(_ context.Context, conf string) ([]byte, error) {
-	// The degraded fallback path; the daemon-layer test does not assert on it,
-	// but it must not shell out, so return a benign success.
-	return nil, nil
+	// The degraded fallback path; zero values return a benign success so
+	// existing daemon-layer tests do not shell out.
+	return r.VtyshLoadResp, r.VtyshLoadErr
 }
 
 func (r *RecordingExecutor) VtyshLoadDaemon(context.Context, string, string) ([]byte, error) {

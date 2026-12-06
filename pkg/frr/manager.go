@@ -134,6 +134,11 @@ type Manager struct {
 	// (heldStaticNHTRestoreLocked19083).
 	staticNHTHeldAttempts19083 int
 	staticNHTHeldLastLog19083  time.Time
+	// authSecrets retains cleartext routing-auth tokens rendered into the
+	// current (and any unconverged prior) generation of frr.conf for Layer-2
+	// output/error scrubbing (#19295). Guarded by reloadMu.
+	authSecrets       []string
+	authSecretsLoaded bool
 	// hardReloadFail19137 rate-limits the "FRR reload failed" WARN per
 	// hard-failure episode (#19137), resetting when reload converges or drops
 	// back to additive fallback. Guarded by reloadMu.
@@ -1170,9 +1175,13 @@ func (m *Manager) commitManagedSectionIf(section string, overlays map[string]str
 	if err != nil {
 		return err
 	}
-	if err := m.writeManagedSection(section); err != nil {
+	prevContent, unmanagedContent, err := m.writeManagedSectionWithPrior(section)
+	if err != nil {
 		return err
 	}
+	sectionSecrets := extractFRRAuthSecrets(section)
+	unmanagedSecrets := extractFRRAuthSecrets(unmanagedContent)
+	m.updateAuthSecretsLocked(sectionSecrets, unmanagedSecrets, extractFRRAuthSecrets(prevContent))
 	m.qnhMetricOverlayCleanup = cleanup
 	m.qnhMetricOverlayBroadcastCleanup = broadcast
 	m.qnhMetricOverlays = cloneQNHMetricOverlays11447(overlays)
@@ -1184,6 +1193,9 @@ func (m *Manager) commitManagedSectionIf(section string, overlays map[string]str
 	slog.Info("FRR config written", "path", m.frrConf, "generation", m.confGen)
 
 	err = m.reloadLocked()
+	if err == nil {
+		m.finalizeAuthSecretsLocked(sectionSecrets, unmanagedSecrets)
+	}
 	m.noteReloadOutcomeLocked(err)
 	if err != nil && !errors.Is(err, ErrFRRReloadDegraded) {
 		m.logHardReloadFailureLocked19137(err)
@@ -1262,8 +1274,9 @@ func (m *Manager) loadQNHMetricConfig11447(parent context.Context, daemon, conte
 	defer cancel()
 	output, err := m.executor().VtyshLoadDaemon(ctx, daemon, path)
 	if err != nil {
-		failure := fmt.Errorf("vtysh -d %s -f QNH config: %w: %s", daemon, err, string(output))
-		if ctx.Err() == nil && strings.Contains(strings.ToLower(string(output)), "failed to connect to any daemons") {
+		unavailable := ctx.Err() == nil && strings.Contains(strings.ToLower(string(output)), "failed to connect to any daemons")
+		failure := fmt.Errorf("vtysh -d %s -f QNH config: %w: %s", daemon, m.scrubErrorLocked(err), m.scrubOutputLocked(string(output)))
+		if unavailable {
 			return fmt.Errorf("%w: %w", errQNHMetricDaemonUnavailable11447, failure)
 		}
 		return failure
@@ -1281,8 +1294,9 @@ func (m *Manager) loadQNHMetricIntegratedConfig11447(parent context.Context, con
 	defer cancel()
 	output, err := m.executor().VtyshLoad(ctx, path)
 	if err != nil {
-		failure := fmt.Errorf("vtysh -f integrated QNH config: %w: %s", err, string(output))
-		if ctx.Err() == nil && strings.Contains(strings.ToLower(string(output)), "failed to connect to any daemons") {
+		unavailable := ctx.Err() == nil && strings.Contains(strings.ToLower(string(output)), "failed to connect to any daemons")
+		failure := fmt.Errorf("vtysh -f integrated QNH config: %w: %s", m.scrubErrorLocked(err), m.scrubOutputLocked(string(output)))
+		if unavailable {
 			return fmt.Errorf("%w: %w", errQNHMetricDaemonUnavailable11447, failure)
 		}
 		return failure
@@ -1297,8 +1311,9 @@ func (m *Manager) qnhMetricDaemonCommand11447(parent context.Context, daemon, co
 	if err == nil {
 		return output, nil
 	}
-	failure := fmt.Errorf("vtysh -d %s -c %q: %w: %s", daemon, command, err, string(output))
-	if ctx.Err() == nil && strings.Contains(strings.ToLower(string(output)), "failed to connect to any daemons") {
+	unavailable := ctx.Err() == nil && strings.Contains(strings.ToLower(string(output)), "failed to connect to any daemons")
+	failure := fmt.Errorf("vtysh -d %s -c %q: %w: %s", daemon, scrubFRRAuthDirectives(command), m.scrubErrorLocked(err), m.scrubOutputLocked(string(output)))
+	if unavailable {
 		return nil, fmt.Errorf("%w: %w", errQNHMetricDaemonUnavailable11447, failure)
 	}
 	return nil, failure
@@ -1493,18 +1508,30 @@ func (m *Manager) clearIf(current func() bool) error {
 // writeManagedSection replaces the xpf-managed section in frr.conf.
 // If section is empty, the managed block is removed entirely.
 func (m *Manager) writeManagedSection(section string) error {
+	_, _, err := m.writeManagedSectionWithPrior(section)
+	return err
+}
+
+// writeManagedSectionWithPrior writes the managed section and returns the
+// pre-write file text and its stripped unmanaged outside-marker content so
+// commitManagedSectionIf can update auth-secret scrubbing without an extra
+// disk read (#19295).
+func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unmanagedContent string, err error) {
 	existing, err := os.ReadFile(m.frrConf)
 	if err != nil {
 		if os.IsNotExist(err) {
 			existing = []byte("log syslog informational\n")
 		} else {
-			return fmt.Errorf("read frr.conf: %w", err)
+			return "", "", fmt.Errorf("read frr.conf: %w", err)
 		}
+	} else {
+		prevContent = string(existing)
 	}
 
 	// Strip any existing managed section (see stripManagedSection for the
 	// torn-write / stale-marker invariants that logic protects).
-	content, _ := stripManagedSection(string(existing))
+	unmanagedContent, _ = stripManagedSection(string(existing))
+	content := unmanagedContent
 
 	// Append new managed section
 	if section != "" {
@@ -1519,9 +1546,9 @@ func (m *Manager) writeManagedSection(section string) error {
 	// what creates the orphaned-begin-marker state handled above in the first
 	// place). rename(2) within a filesystem is atomic.
 	if err := atomicWriteFile(m.frrConf, []byte(content), 0640, true); err != nil {
-		return fmt.Errorf("write frr.conf: %w", err)
+		return "", "", fmt.Errorf("write frr.conf: %w", err)
 	}
-	return nil
+	return prevContent, unmanagedContent, nil
 }
 
 // stripManagedSection removes the xpf-managed block (markerBegin..markerEnd)
@@ -1923,7 +1950,7 @@ func (m *Manager) reloadLocked() error {
 		return fmt.Errorf("FRR reload not started: %w", err)
 	}
 	pctx, pcancel := context.WithTimeout(m.lifetimeCtx(), reloadTimeout)
-	perr := m.executor().FrrReloadPy(pctx, m.frrConf)
+	perr := m.scrubErrorLocked(m.executor().FrrReloadPy(pctx, m.frrConf))
 	pcancel()
 	if perr == nil {
 		slog.Info("FRR reloaded via frr-reload.py (full diff)")
@@ -1969,9 +1996,9 @@ func (m *Manager) reloadLocked() error {
 		// primary behind the fallback error, defeating IsFRRReloadPyMissing
 		// (slow-cadence retry + the daemon's persistent-cause message, #9947).
 		var loadErr error = &vtyshReloadHardError19137{
-			vtyshErr: err,
+			vtyshErr: m.scrubErrorLocked(err),
 			primary:  perr,
-			output:   string(output),
+			output:   m.scrubOutputLocked(string(output)),
 		}
 		// #15183: frr-reload.py deletes lines absent from frr.conf —
 		// including the memory-only QNH `set metric` overlay — BEFORE it
@@ -2216,6 +2243,7 @@ func (m *Manager) retryReloadOnce(ctx context.Context) (stop, notFound bool) {
 	rctx, rcancel := context.WithTimeout(ctx, reloadTimeout)
 	defer rcancel()
 	if err := m.executor().FrrReloadPy(rctx, m.frrConf); err != nil {
+		err = m.scrubErrorLocked(err)
 		nf := isFrrReloadPyMissing(err)
 		if nf {
 			m.warnPytoolsOnce(err)
@@ -2245,6 +2273,7 @@ func (m *Manager) retryReloadOnce(ctx context.Context) (stop, notFound bool) {
 		return false, false
 	}
 	m.degraded.Store(false)
+	m.refreshDiskAuthSecretsLocked()
 	m.logHardReloadRecoveredLocked19137("degraded retry converged")
 	slog.Info("FRR reload converged after degraded fallback", "generation", gen)
 	// #19050: in-doubt fast lines still need their own verification.

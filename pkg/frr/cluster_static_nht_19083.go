@@ -317,7 +317,7 @@ func (m *Manager) rebindStaticNHTLocked19083(ctx context.Context, ex vtyshConfig
 		staticNHTBindLines19083(clusterStaticNHTRouteMap19083)...)
 	m.staticNHTRestorePending19083 = true
 	if out, err := ex.VtyshConfigLines(ctx, lines); err != nil {
-		return fmt.Errorf("re-evaluate static NHT (#19083): %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("re-evaluate static NHT (#19083): %w: %s", m.scrubErrorLocked(err), strings.TrimSpace(m.scrubOutputLocked(string(out))))
 	}
 	m.staticNHTRestorePending19083 = false
 	return nil
@@ -430,7 +430,7 @@ func (m *Manager) restoreStaticNHTBindingOnceLocked19083() error {
 	cancel()
 	if werr != nil {
 		return m.heldStaticNHTRestoreLocked19083(fmt.Errorf("restore static NHT binding (#19083): zebra had %s/%s: %w: %s",
-			r4.show(v4), r6.show(v6), werr, strings.TrimSpace(string(out))))
+			r4.show(v4), r6.show(v6), m.scrubErrorLocked(werr), strings.TrimSpace(m.scrubOutputLocked(string(out)))))
 	}
 	a4, q4 := m.readStaticNHTBinding19083("show ip nht route-map")
 	a6, q6 := m.readStaticNHTBinding19083("show ipv6 nht route-map")

@@ -107,7 +107,16 @@ type vtyshReloadHardError19137 struct {
 }
 
 func (e *vtyshReloadHardError19137) Error() string {
-	return fmt.Sprintf("vtysh reload: %v (primary frr-reload.py also failed: %v): %s", e.vtyshErr, e.primary, e.output)
+	vtyshStr := "<nil>"
+	if e.vtyshErr != nil {
+		vtyshStr = scrubFRRAuthDirectives(e.vtyshErr.Error())
+	}
+	primaryStr := "<nil>"
+	if e.primary != nil {
+		primaryStr = scrubFRRAuthDirectives(e.primary.Error())
+	}
+	return fmt.Sprintf("vtysh reload: %s (primary frr-reload.py also failed: %s): %s",
+		vtyshStr, primaryStr, scrubFRRAuthDirectives(e.output))
 }
 
 func (e *vtyshReloadHardError19137) Unwrap() []error {
@@ -171,7 +180,7 @@ func ClassifyReloadFailure19137(err error) string {
 		return prefix + "canceled"
 	}
 
-	if line := normalizeTempSuffix19137(firstNonEmptyLine19137(msg)); line != "" {
+	if line := scrubFRRAuthDirectives(normalizeTempSuffix19137(firstNonEmptyLine19137(msg))); line != "" {
 		return prefix + line
 	}
 	if prefix != "" {
@@ -200,10 +209,10 @@ func classifyVtyshHardError19137(vh *vtyshReloadHardError19137, msg string) stri
 		if fsClass, ok := fsErrorClass19137(vh.vtyshErr); ok {
 			vtyshStr = fsClass
 		} else {
-			vtyshStr = normalizeTempSuffix19137(strings.TrimSpace(vh.vtyshErr.Error()))
+			vtyshStr = scrubFRRAuthDirectives(normalizeTempSuffix19137(strings.TrimSpace(vh.vtyshErr.Error())))
 		}
 	}
-	outLine := normalizeTempSuffix19137(firstNonEmptyLine19137(vh.output))
+	outLine := scrubFRRAuthDirectives(normalizeTempSuffix19137(firstNonEmptyLine19137(vh.output)))
 	return prefix + "vtysh-reload:" + vtyshStr + ":" + outLine + suffix
 }
 

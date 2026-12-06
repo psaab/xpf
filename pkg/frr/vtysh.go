@@ -47,7 +47,12 @@ const vtyshTimeout = 15 * time.Second
 // stop-sigterm for TimeoutStopSec (2 minutes), and ends with systemd
 // SIGKILLing every FRR daemon (#1880). Bypassing the systemd job
 // machinery keeps the unit state untouched.
-const frrReloadScript = "/usr/lib/frr/frr-reload.py"
+//
+// Declared as a package var (like vtyshBinary below) so unit tests can point
+// it at a controllable script and exercise realExecutor's scrubbing and
+// tail-bounding paths directly without live FRR (#19295). Production never
+// assigns it; tests that do restore it with t.Cleanup.
+var frrReloadScript = "/usr/lib/frr/frr-reload.py"
 
 // vtyshBinary is the `vtysh` executable realExecutor runs. It is a package var
 // rather than a literal ONLY so a test can point it at a real, controllable
@@ -155,8 +160,13 @@ func (realExecutor) Vtysh(ctx context.Context, command string) (string, error) {
 		// vtysh prints its own parse errors (`% Unknown command: ...`) on
 		// STDOUT and exits 1, so the error carries a bounded copy of stdout
 		// too: callers such as the #19083 binding restore must tell a command
-		// vtysh does not know from a daemon that did not answer.
-		return "", fmt.Errorf("vtysh %q: %w: %s%s", command, err, stderr.String(), boundedVtyshOutput(stdout.String()))
+		// vtysh does not know from a daemon that did not answer. Scrub
+		// command, stderr, and stdout BEFORE bounding so truncation never
+		// severs a directive keyword from its secret operand (#19295).
+		return "", fmt.Errorf("vtysh %q: %w: %s%s",
+			scrubFRRAuthDirectives(command), err,
+			scrubFRRAuthDirectives(stderr.String()),
+			boundedVtyshOutput(scrubFRRAuthDirectives(stdout.String())))
 	}
 	return stdout.String(), nil
 }
@@ -185,14 +195,14 @@ func (realExecutor) VtyshStream(ctx context.Context, command string) (io.ReadClo
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("vtysh %q: stdout pipe: %w", command, err)
+		return nil, nil, fmt.Errorf("vtysh %q: stdout pipe: %w", scrubFRRAuthDirectives(command), err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("vtysh %q: %w: %s", command, err, stderr.String())
+		return nil, nil, fmt.Errorf("vtysh %q: %w: %s", scrubFRRAuthDirectives(command), err, scrubFRRAuthDirectives(stderr.String()))
 	}
 	finish := func() error {
 		if err := cmd.Wait(); err != nil {
-			return fmt.Errorf("vtysh %q: %w: %s", command, err, stderr.String())
+			return fmt.Errorf("vtysh %q: %w: %s", scrubFRRAuthDirectives(command), err, scrubFRRAuthDirectives(stderr.String()))
 		}
 		return nil
 	}
@@ -223,10 +233,13 @@ func (realExecutor) FrrReloadPy(ctx context.Context, conf string) error {
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		if len(out) > frrReloadOutputTail {
-			out = out[len(out)-frrReloadOutputTail:]
+		// Scrub BEFORE tail-slicing so a cut at frrReloadOutputTail never
+		// severs a directive keyword from its secret operand (#19295).
+		scrubbed := scrubFRROutputForConf(string(out), conf)
+		if len(scrubbed) > frrReloadOutputTail {
+			scrubbed = scrubbed[len(scrubbed)-frrReloadOutputTail:]
 		}
-		return fmt.Errorf("%s --reload %s: %w: %s", frrReloadScript, conf, err, out)
+		return fmt.Errorf("%s --reload %s: %w: %s", frrReloadScript, conf, err, scrubbed)
 	}
 	return nil
 }
@@ -246,14 +259,21 @@ func (realExecutor) FrrReloadPyTest(ctx context.Context, conf string) error {
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		if len(out) > frrReloadOutputTail {
-			out = out[len(out)-frrReloadOutputTail:]
+		scrubbed := scrubFRROutputForConf(string(out), conf)
+		if len(scrubbed) > frrReloadOutputTail {
+			scrubbed = scrubbed[len(scrubbed)-frrReloadOutputTail:]
 		}
-		return fmt.Errorf("%s --test %s: %w: %s", frrReloadScript, conf, err, out)
+		return fmt.Errorf("%s --test %s: %w: %s", frrReloadScript, conf, err, scrubbed)
 	}
 	// --test exits 0 even when a diff remains; the diff is in the output.
+	// Evaluate diff presence on the raw output, then scrub before embedding
+	// the diff in the returned error (#19295).
 	if len(out) > 0 && reloadTestHasDiff15203(out) {
-		return fmt.Errorf("%s --test %s: diff remains: %s", frrReloadScript, conf, out)
+		scrubbed := scrubFRROutputForConf(string(out), conf)
+		if len(scrubbed) > frrReloadOutputTail {
+			scrubbed = scrubbed[len(scrubbed)-frrReloadOutputTail:]
+		}
+		return fmt.Errorf("%s --test %s: diff remains: %s", frrReloadScript, conf, scrubbed)
 	}
 	return nil
 }
@@ -285,27 +305,42 @@ func reloadTestHasDiff15203(out []byte) bool {
 
 // VtyshLoad runs `vtysh -f <conf>` under ctx and returns CombinedOutput.
 // Mirrors the historical reload() fallback (frr.go:1068-1069 pre-split).
+// Output is scrubbed of routing-auth secrets before returning (#19295).
 func (realExecutor) VtyshLoad(ctx context.Context, conf string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, vtyshBinary, "-f", conf)
 	// WaitDelay caps the post-SIGKILL pipe-drain window (apply-reachable
 	// via the FRR reload fallback).
 	cmd.WaitDelay = 5 * time.Second
-	return cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		out = []byte(scrubFRROutputForConf(string(out), conf))
+	}
+	return out, err
 }
 
 // VtyshLoadDaemon loads a config file into a single daemon.
+// Output is scrubbed of routing-auth secrets before returning (#19295).
 func (realExecutor) VtyshLoadDaemon(ctx context.Context, daemon, conf string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, vtyshBinary, "-d", daemon, "-f", conf)
 	cmd.WaitDelay = 5 * time.Second
-	return cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		out = []byte(scrubFRROutputForConf(string(out), conf))
+	}
+	return out, err
 }
 
 // VtyshDaemon runs a command against exactly one daemon and returns
-// CombinedOutput for state verification.
+// CombinedOutput for state verification. On error, output is scrubbed of
+// routing-auth secrets (#19295).
 func (realExecutor) VtyshDaemon(ctx context.Context, daemon, command string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, vtyshBinary, "-d", daemon, "-c", command)
 	cmd.WaitDelay = 5 * time.Second
-	return cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	if err != nil && len(out) > 0 {
+		out = []byte(scrubFRRAuthDirectives(string(out)))
+	}
+	return out, err
 }
 
 // ErrVtyshBusy is returned when the process-wide FRR shell-out admission bound
@@ -356,7 +391,11 @@ func (m *Manager) vtysh(ctx context.Context, command string) (string, error) {
 		return "", ErrVtyshBusy
 	}
 	defer release()
-	return m.executor().Vtysh(ctx, command)
+	out, err := m.executor().Vtysh(ctx, command)
+	if err != nil {
+		return "", scrubError(err, nil)
+	}
+	return out, nil
 }
 
 // ExecVtysh runs an arbitrary vtysh command and returns the output.
@@ -480,11 +519,15 @@ func (realExecutor) VtyshConfigLines(ctx context.Context, lines []string) ([]byt
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if len(out) > 0 {
+			out = []byte(scrubFRROutput(string(out), extractFRRAuthSecrets(strings.Join(lines, "\n"))...))
+		}
 		return out, fmt.Errorf("vtysh configure (%d lines): %w", len(lines), err)
 	}
 	// vtysh can exit 0 after FRR rejected a line in a multi -c batch; a
 	// rejection message means the batch is partial, which is in doubt.
 	if bytes.Contains(out, []byte("% ")) {
+		out = []byte(scrubFRROutput(string(out), extractFRRAuthSecrets(strings.Join(lines, "\n"))...))
 		return out, fmt.Errorf("vtysh configure (%d lines): FRR reported an error", len(lines))
 	}
 	return out, nil
@@ -506,6 +549,9 @@ func (realExecutor) FrrReloadPyTestOutput(ctx context.Context, conf string) ([]b
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if len(out) > 0 {
+			out = []byte(scrubFRROutputForConf(string(out), conf))
+		}
 		return out, fmt.Errorf("%s --test %s: %w", frrReloadScript, conf, err)
 	}
 	return out, nil

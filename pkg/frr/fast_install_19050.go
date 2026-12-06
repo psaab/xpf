@@ -212,7 +212,7 @@ func (m *Manager) FastInstallStatics(want []string, precheck func() bool) (FastI
 	if err != nil {
 		m.markFastInDoubtLocked(lines)
 		slog.Warn("frr: fast static install failed; lines are in doubt until a verified reload (#19050)",
-			"err", err, "output", strings.TrimSpace(string(out)), "lines", lines)
+			"err", m.scrubErrorLocked(err), "output", strings.TrimSpace(m.scrubOutputLocked(string(out))), "lines", lines)
 		return FastInDoubt, lines
 	}
 	slog.Info("frr: fast static install (#19050)", "elapsed", elapsed, "lines", lines)
@@ -400,12 +400,12 @@ func (m *Manager) resolveFastInDoubtLocked(ctx context.Context) (stop, notFound 
 	// killed session's transaction is no longer pending (FRR behaviour to be
 	// pinned by the #19050 SIGSTOP lab cell).
 	if out, err := fx.VtyshConfigLines(rctx, nil); err != nil {
-		slog.Warn("frr: in-doubt barrier failed; retrying (#19050)", "err", err, "output", strings.TrimSpace(string(out)))
+		slog.Warn("frr: in-doubt barrier failed; retrying (#19050)", "err", m.scrubErrorLocked(err), "output", strings.TrimSpace(m.scrubOutputLocked(string(out))))
 		return false, false
 	}
 	diff, err := fx.FrrReloadPyTestOutput(rctx, m.frrConf)
 	if err != nil {
-		slog.Warn("frr: in-doubt --test failed; retrying (#19050)", "err", err)
+		slog.Warn("frr: in-doubt --test failed; retrying (#19050)", "err", m.scrubErrorLocked(err))
 		return false, false
 	}
 	if !reloadTestDiffMentions19050(diff, m.fastInDoubt.lines) {
@@ -421,6 +421,7 @@ func (m *Manager) resolveFastInDoubtLocked(ctx context.Context) (stop, notFound 
 		return false, false
 	}
 	if err := m.executor().FrrReloadPy(rctx, m.frrConf); err != nil {
+		err = m.scrubErrorLocked(err)
 		slog.Warn("frr: in-doubt authoritative reload failed; retrying (#19050)", "err", err)
 		// The failed reload may already have deleted the memory-only QNH
 		// overlay (#15183): restore it, and keep both causes.
