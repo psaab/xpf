@@ -651,7 +651,7 @@ func dnsAnswersContentEqual16606(a, b *config.Config) bool {
 	}
 	for k, va := range sa {
 		vb, ok := sb[k]
-		if !ok || va.DNSLookupFailed != vb.DNSLookupFailed || !slices.Equal(va.Prefixes, vb.Prefixes) {
+		if !ok || va.DNSLookupFailed != vb.DNSLookupFailed || va.DNSUnresolved != vb.DNSUnresolved || !slices.Equal(va.Prefixes, vb.Prefixes) {
 			return false
 		}
 	}

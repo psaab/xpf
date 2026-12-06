@@ -1694,6 +1694,148 @@ fn go_emitted_dns_quarantine_snapshot_accepts_and_enforces_sibling_17722() {
 }
 
 #[test]
+fn go_emitted_dns_family_empty_snapshot_accepts_and_evaluates_19252() {
+    const WIRE: &str = include_str!("../../testdata/dns_family_empty_19252.json");
+    let snapshot: ConfigSnapshot = serde_json::from_str(WIRE).expect("Go-built snapshot decodes");
+    assert_eq!(
+        snapshot.policies.len(),
+        9,
+        "fixture must contain all 9 rules"
+    );
+    let zone_id = |name: &str| {
+        snapshot
+            .zones
+            .iter()
+            .find(|zone| zone.name == name)
+            .unwrap_or_else(|| panic!("Go fixture lacks zone {name}"))
+            .id
+    };
+    let policy_id = |name: &str| {
+        snapshot
+            .policies
+            .iter()
+            .find(|rule| rule.name == name)
+            .unwrap_or_else(|| panic!("Go fixture lacks policy {name}"))
+            .policy_id
+    };
+    let trust = zone_id("trust");
+    let z_permit = zone_id("z-permit");
+    let z_deny = zone_id("z-deny");
+    let z_excl_permit = zone_id("z-excl-permit");
+    let z_excl_deny = zone_id("z-excl-deny");
+    let z_excl_reject = zone_id("z-excl-reject");
+    let z_mixed = zone_id("z-mixed");
+
+    let mut prepared = PreparedPolicyState::parse_snapshot(
+        &snapshot,
+        &PolicyCounterStore::default(),
+        std::sync::Arc::new(SchedulerHeartbeatLease::default()),
+    )
+    .expect("Go-built successful family-empty DNS snapshot must be accepted by Rust");
+    let state = prepared.take_state();
+    assert_eq!(state.rules.len(), 9);
+
+    let eval = |to_zone: u32, src: &str, dst: &str| {
+        evaluate_policy_result_with_len(
+            &state,
+            trust,
+            to_zone,
+            src.parse().expect("src"),
+            dst.parse().expect("dst"),
+            PROTO_TCP,
+            40000,
+            443,
+            64,
+        )
+    };
+
+    // Non-excluded PERMIT on empty book row -> MatchNone in both v4 and v6
+    // (must fall through to default-deny, never widen to MatchAny).
+    for (src, dst) in [
+        ("192.0.2.1", "198.51.100.1"),
+        ("2001:db8::1", "2001:db8::2"),
+    ] {
+        let res = eval(z_permit, src, dst);
+        assert_eq!(res.action, PolicyAction::Deny, "permit-empty {src}->{dst}");
+        assert_eq!(
+            res.policy_id, DEFAULT_POLICY_SENTINEL_ID,
+            "permit-empty must fall through to default"
+        );
+    }
+
+    // Non-excluded DENY on empty book row -> MatchNone in both v4 and v6
+    // (must reach permit-fallback, never widen to deny-all).
+    let fallback_id = policy_id("permit-fallback");
+    for (src, dst) in [
+        ("192.0.2.1", "198.51.100.1"),
+        ("2001:db8::1", "2001:db8::2"),
+    ] {
+        let res = eval(z_deny, src, dst);
+        assert_eq!(res.action, PolicyAction::Permit, "deny-empty {src}->{dst}");
+        assert_eq!(res.policy_id, fallback_id);
+    }
+
+    // Excluded PERMIT on empty book row -> MatchNone in both v4 and v6
+    // (fail-closed: must not invert to permit-all).
+    for (src, dst) in [
+        ("192.0.2.1", "198.51.100.1"),
+        ("2001:db8::1", "2001:db8::2"),
+    ] {
+        let res = eval(z_excl_permit, src, dst);
+        assert_eq!(
+            res.action,
+            PolicyAction::Deny,
+            "permit-excl-empty {src}->{dst}"
+        );
+        assert_eq!(res.policy_id, DEFAULT_POLICY_SENTINEL_ID);
+    }
+
+    // Excluded DENY lowered to non-excluded `any` -> matches all v4 & v6
+    // (enforcing `addr not in empty` fail-closed before permit-after-excl-deny).
+    let excl_deny_id = policy_id("deny-excl-empty");
+    for (src, dst) in [
+        ("192.0.2.1", "198.51.100.1"),
+        ("2001:db8::1", "2001:db8::2"),
+    ] {
+        let res = eval(z_excl_deny, src, dst);
+        assert_eq!(
+            res.action,
+            PolicyAction::Deny,
+            "deny-excl-empty {src}->{dst}"
+        );
+        assert_eq!(res.policy_id, excl_deny_id);
+    }
+
+    // Excluded REJECT lowered to non-excluded `any` -> matches all v4 & v6
+    // and preserves PolicyAction::Reject.
+    let excl_reject_id = policy_id("reject-excl-empty");
+    for (src, dst) in [
+        ("192.0.2.1", "198.51.100.1"),
+        ("2001:db8::1", "2001:db8::2"),
+    ] {
+        let res = eval(z_excl_reject, src, dst);
+        assert_eq!(
+            res.action,
+            PolicyAction::Reject,
+            "reject-excl-empty {src}->{dst}"
+        );
+        assert_eq!(res.policy_id, excl_reject_id);
+    }
+
+    // Mixed address-set {svc-v6, 10.0.0.0/24} -> matches 10.0.0.0/24 only.
+    let mixed_id = policy_id("permit-mixed");
+    let hit = eval(z_mixed, "192.0.2.1", "10.0.0.42");
+    assert_eq!(hit.action, PolicyAction::Permit);
+    assert_eq!(hit.policy_id, mixed_id);
+    let miss_v4 = eval(z_mixed, "192.0.2.1", "198.51.100.42");
+    assert_eq!(miss_v4.action, PolicyAction::Deny);
+    assert_eq!(miss_v4.policy_id, DEFAULT_POLICY_SENTINEL_ID);
+    let miss_v6 = eval(z_mixed, "2001:db8::1", "2001:db8::42");
+    assert_eq!(miss_v6.action, PolicyAction::Deny);
+    assert_eq!(miss_v6.policy_id, DEFAULT_POLICY_SENTINEL_ID);
+}
+
+#[test]
 fn dns_unresolved_rule_quarantines_to_deny_and_keeps_siblings() {
     // RED-on-revert: the prior parse_snapshot treated this marker as an
     // unrepresentable application term and rejected every sibling in the

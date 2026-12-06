@@ -270,12 +270,91 @@ func (a *Address) isUntaintedDNSOnly() bool {
 		len(a.TrailingTokens) == 0 && a.OversizedRange == ""
 }
 
-// hasSuccessfulFamilyEmptyDNS reports an untainted, family-scoped DNS entry
+// HasSuccessfulFamilyEmptyDNS reports an untainted, family-scoped DNS entry
 // whose successful resolution currently has no usable prefixes.
-func (a *Address) hasSuccessfulFamilyEmptyDNS() bool {
+func (a *Address) HasSuccessfulFamilyEmptyDNS() bool {
 	return a.isUntaintedDNSOnly() &&
 		(a.DNSFamily == "ipv4-only" || a.DNSFamily == "ipv6-only") &&
 		!a.DNSLookupFailed && !a.DNSUnresolved && len(a.DNSAddresses) == 0
+}
+
+// SideIsPureSuccessfulFamilyEmptyDNS reports whether addrs resolves in O(V+E)
+// time solely to one or more untainted, successful family-empty dns-name
+// entries (HasSuccessfulFamilyEmptyDNS), with NO concrete prefixes (from
+// UsableValues, wildcards, literals, or feed overlays), NO declared dynamic
+// bindings, NO unavailable DNS entries (DNSLookupFailed / DNSUnresolved), and
+// NO tainted, colliding, empty-set, unknown-member, or undefined members
+// (#19252). A single persistent visited set is shared across all tokens so
+// diamond address-set DAGs stay O(V+E) instead of exponential (#15003).
+func (ab *AddressBook) SideIsPureSuccessfulFamilyEmptyDNS(
+	addrs []string,
+	feedOverlay map[string][]string,
+	bindings map[string]*AddressBinding,
+) bool {
+	if ab == nil || len(addrs) == 0 {
+		return false
+	}
+	visited := make(map[string]bool)
+	hasFamilyEmpty := false
+	invalid := false
+	var walk func(name string)
+	walk = func(name string) {
+		if invalid {
+			return
+		}
+		if name == "" || IsPolicyAddressWildcardKeyword(name) {
+			invalid = true
+			return
+		}
+		if visited[name] {
+			return
+		}
+		visited[name] = true
+		if _, collision := ab.CollidingNames[name]; collision {
+			invalid = true
+			return
+		}
+		feedName := name
+		if _, authored, ok := ZoneLocalUnqualify(name); ok {
+			feedName = authored
+		}
+		if _, feedBound := feedOverlay[feedName]; feedBound || bindings[feedName] != nil {
+			invalid = true
+			return
+		}
+		if addr, ok := ab.Addresses[name]; ok {
+			if addr == nil || len(addr.UsableValues()) > 0 || !addr.HasSuccessfulFamilyEmptyDNS() {
+				invalid = true
+				return
+			}
+			hasFamilyEmpty = true
+			return
+		}
+		set, ok := ab.AddressSets[name]
+		if !ok || set == nil || len(set.UnknownMembers) > 0 || (len(set.Addresses) == 0 && len(set.AddressSets) == 0) {
+			invalid = true
+			return
+		}
+		for _, member := range set.Addresses {
+			walk(member)
+			if invalid {
+				return
+			}
+		}
+		for _, nested := range set.AddressSets {
+			walk(nested)
+			if invalid {
+				return
+			}
+		}
+	}
+	for _, tok := range addrs {
+		walk(tok)
+		if invalid {
+			return false
+		}
+	}
+	return hasFamilyEmpty && !invalid
 }
 
 // resolveDNSAddressEntry populates one entry FROM THE CACHE ONLY
@@ -443,13 +522,17 @@ func (ab *AddressBook) DNSEntryResolutionUnavailable(name string) bool {
 // DNSResolutionUnavailableOnly reports whether name's address-book closure
 // fails to resolve SOLELY because at least one untainted dns-name member has
 // unavailable resolution (lookup failed or cold-cache unresolved), with no
-// tainted, colliding, undefined, empty-set, unknown-member, or successful-empty
-// DNS failure anywhere in the closure (#18842).
+// tainted, colliding, undefined, empty-set, unknown-member, or unscoped
+// successful-empty DNS failure anywhere in the closure (#18842). A valid
+// successful family-empty sibling (ipv4-only / ipv6-only with zero matching
+// records, #19252) is runtime match-none rather than a static failure, so it
+// neither triggers this predicate on its own nor masks a genuinely unavailable
+// DNS sibling inside the same address-set.
 func (ab *AddressBook) DNSResolutionUnavailableOnly(name string) bool {
 	if ab == nil {
 		return false
 	}
-	err, dnsUnavailableOnly := policyMatchAddressBookResolution(ab, name)
+	err, dnsUnavailableOnly := policyMatchAddressBookResolutionWithOptions(ab, name, true)
 	return err != nil && dnsUnavailableOnly
 }
 
@@ -619,14 +702,16 @@ func (cfg *Config) CloneForDNSRefresh() *Config {
 }
 
 // DNSAnswerState is one dns-name entry's runtime DNS state: its current
-// prefixes (in order) and whether the latest resolution attempt failed
-// (DNSLookupFailed). Both consumers that compare runtime DNS state MUST
-// see the failure flag: a successful empty answer and a failed lookup
-// retaining an empty (or stale) answer have different enforcement
-// semantics (#16595, #17723).
+// prefixes (in order), whether the latest resolution attempt failed
+// (DNSLookupFailed), and whether the entry has not been resolved yet
+// (DNSUnresolved). Every consumer that compares runtime DNS state MUST see
+// both flags: a successful empty answer, a failed lookup retaining an empty
+// (or stale) answer, and a cold-cache unresolved entry have different
+// enforcement semantics (#16595, #17723, #17782, #19252).
 type DNSAnswerState struct {
 	Prefixes        []string
 	DNSLookupFailed bool
+	DNSUnresolved   bool
 }
 
 // DNSAnswersSnapshot returns identity->DNS state for every dns-name entry,
@@ -639,10 +724,11 @@ type DNSAnswerState struct {
 // two cannot drift on scope or ordering. Prefix slices are copied.
 // Ordering within an entry is preserved (resolver order); callers that
 // compare snapshots must treat order as significant, matching the
-// refresher's change detection. The DNSLookupFailed flag is part of the
-// compared state (#17723): dropping it would make a failure-only
-// transition (successful empty -> SERVFAIL, or SERVFAIL -> successful
-// empty, with unchanged prefixes) compare equal and never publish.
+// refresher's change detection. Both DNSLookupFailed (#17723) and
+// DNSUnresolved (#19252) are part of the compared state: dropping either
+// would make a flag-only transition (successful empty <-> SERVFAIL, or
+// cold-cache unresolved -> successful family-empty, with unchanged empty
+// prefixes) compare equal and never publish.
 func DNSAnswersSnapshot(cfg *Config) map[string]DNSAnswerState {
 	out := map[string]DNSAnswerState{}
 	if cfg == nil {
@@ -657,6 +743,7 @@ func DNSAnswersSnapshot(cfg *Config) map[string]DNSAnswerState {
 				out[dnsIdentityKey(scope, name)] = DNSAnswerState{
 					Prefixes:        append([]string(nil), a.DNSAddresses...),
 					DNSLookupFailed: a.DNSLookupFailed,
+					DNSUnresolved:   a.DNSUnresolved,
 				}
 			}
 		}

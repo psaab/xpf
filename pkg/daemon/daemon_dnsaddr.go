@@ -150,10 +150,10 @@ func dnsBookHasNames(cfg *config.Config) bool {
 	return has
 }
 
-// snapshotDNSAnswers captures scoped DNS state (prefixes and failure flag)
-// for every dns-name entry (#17723). Published configs are immutable
-// (#16687): their DNS fields change only by publishing a new generation, so
-// readers need no applySem. The enumeration itself lives in
+// snapshotDNSAnswers captures scoped DNS state (prefixes, failure flag, and
+// unresolved flag) for every dns-name entry (#17723, #19252). Published configs
+// are immutable (#16687): their DNS fields change only by publishing a new
+// generation, so readers need no applySem. The enumeration itself lives in
 // config.DNSAnswersSnapshot so the userspace hybrid guard compares exactly
 // the same identities and enforcement-relevant fields (#16606).
 func snapshotDNSAnswers(cfg *config.Config) map[string]config.DNSAnswerState {
@@ -166,7 +166,7 @@ func dnsAnswersEqual(a, b map[string]config.DNSAnswerState) bool {
 	}
 	for k, va := range a {
 		vb, ok := b[k]
-		if !ok || va.DNSLookupFailed != vb.DNSLookupFailed || len(va.Prefixes) != len(vb.Prefixes) {
+		if !ok || va.DNSLookupFailed != vb.DNSLookupFailed || va.DNSUnresolved != vb.DNSUnresolved || len(va.Prefixes) != len(vb.Prefixes) {
 			return false
 		}
 		for i := range va.Prefixes {

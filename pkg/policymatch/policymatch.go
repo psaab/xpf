@@ -2330,8 +2330,8 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpu
 	var srcMemo *addressExpansionMemo
 	if !dq.NeutralizeSource {
 		srcMemo = addressMemo.ruleScope()
-		if !matchAddrWithMemo(
-			cfg, q.FeedOverlay, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded,
+		if !matchPolicyAddrSideWithMemo(
+			cfg, q.FeedOverlay, pol.Action, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded,
 			q.SrcIP, q.SrcFamily, srcMemo,
 		) {
 			// The source side eliminated the rule: its own debt (if any) is
@@ -2344,8 +2344,8 @@ func ruleMatchesWithMemo(cfg *config.Config, q Query, pol *config.Policy, dq dpu
 	var dstMemo *addressExpansionMemo
 	if !dq.NeutralizeDestination {
 		dstMemo = addressMemo.ruleScope()
-		if !matchAddrWithMemo(
-			cfg, q.FeedOverlay, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded,
+		if !matchPolicyAddrSideWithMemo(
+			cfg, q.FeedOverlay, pol.Action, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded,
 			q.DstIP, q.DstFamily, dstMemo,
 		) {
 			// Destination eliminated the rule after the source side matched.
@@ -3278,11 +3278,11 @@ func isSkippedFragDenyWithMemo(
 	// deny that DOES overlap made both sides decisive (its skipped-deny
 	// override is exactly a verdict the feed content could change).
 	scope := addressMemo.ruleScope()
-	if !dq.NeutralizeSource && !matchAddrWithMemo(cfg, q.FeedOverlay, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded, q.SrcIP, q.SrcFamily, scope) {
+	if !dq.NeutralizeSource && !matchPolicyAddrSideWithMemo(cfg, q.FeedOverlay, pol.Action, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded, q.SrcIP, q.SrcFamily, scope) {
 		scope.adoptCache()
 		return false
 	}
-	if !dq.NeutralizeDestination && !matchAddrWithMemo(cfg, q.FeedOverlay, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded, q.DstIP, q.DstFamily, scope) {
+	if !dq.NeutralizeDestination && !matchPolicyAddrSideWithMemo(cfg, q.FeedOverlay, pol.Action, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded, q.DstIP, q.DstFamily, scope) {
 		scope.adoptCache()
 		return false
 	}

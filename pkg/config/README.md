@@ -942,8 +942,13 @@ answer. A lookup FAILURE keeps the last good answer (stale-while-error,
 `DNSLookupFailed`, #16595, retained in the cache), while a successful lookup
 with no usable address matches nothing (fail-closed). A successful
 family-scoped answer with only opposite-family addresses is also runtime-empty:
-it remains a successful answer and matches nothing, but junos-host projection
-omits only that term and preserves sibling static denies (#17721). The
+it remains a successful answer and matches nothing, junos-host projection
+omits only that term and preserves sibling static denies (#17721), and
+userspace transit policy lowering emits an empty match-none address-book row
+instead of the whole-snapshot `__unsupported_address__` sentinel (#19252; an
+excluded `deny`/`reject` side containing only family-empty DNS entries lowers
+to non-excluded `any` so it fails closed rather than falling through, while an
+excluded `permit` stays match-none). The
 family-specific warning identifies the successful family-empty result
 separately from a resolver failure. This does not exempt the successful-empty
 answer from strict validation. Resolution

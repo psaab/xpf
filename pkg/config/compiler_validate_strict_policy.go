@@ -329,6 +329,10 @@ func policyMatchAddressBookResolves(ab *AddressBook, name string) error {
 // cold cache or lookup failure. A successful zero-answer DNS lookup is not
 // transient and remains a resolution failure.
 func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool) {
+	return policyMatchAddressBookResolutionWithOptions(ab, name, false)
+}
+
+func policyMatchAddressBookResolutionWithOptions(ab *AddressBook, name string, tolerateFamilyEmpty bool) (error, bool) {
 	show := displayPolicyAddressBookName
 	seen := make(map[string]bool)
 	count := 0 // literal addresses accumulated (mirrors expanded slice length)
@@ -366,6 +370,9 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 			// expand to many); an empty expansion still fails closed.
 			values := addr.UsableValues()
 			if len(values) == 0 {
+				if tolerateFamilyEmpty && addr.HasSuccessfulFamilyEmptyDNS() {
+					return true
+				}
 				dnsUnavailable := addr.isUntaintedDNSOnly() &&
 					(addr.DNSLookupFailed || addr.DNSUnresolved)
 				if dnsUnavailable {

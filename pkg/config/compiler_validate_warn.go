@@ -379,7 +379,7 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 					warnings = append(warnings, fmt.Sprintf(
 						"address-book %q: dns-name %q lookup failed and no last-good address is available; it will match nothing until DNS resolves",
 						name, entry.DNSName))
-				case entry.hasSuccessfulFamilyEmptyDNS():
+				case entry.HasSuccessfulFamilyEmptyDNS():
 					warnings = append(warnings, fmt.Sprintf(
 						"address-book %q: dns-name %q resolved successfully but returned no usable addresses for %q; it will match nothing until DNS returns a usable address",
 						name, entry.DNSName, entry.DNSFamily))

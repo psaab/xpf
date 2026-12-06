@@ -275,6 +275,20 @@ func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]strin
 				return true, true, false
 			}
 		}
+		// #19252: a successful family-scoped DNS resolution with zero matching
+		// prefixes (e.g. ipv4-only against an AAAA-only answer, or ipv6-only
+		// against an A-only answer) is an authoritative match-none, NOT an
+		// unrepresentable address form. Its book row is intentionally empty
+		// (MatchNone in both families) and counts as concrete here, mirroring
+		// the #10014 fail-mode drop empty row above. Lookup failures and
+		// cold-cache unresolved entries stay (false, false) so #16595/#17722
+		// DNS-unavailable handling and quarantine continue to own them, and
+		// unscoped successful-empty or tainted entries stay (false, false) so
+		// they still fail closed via __unsupported_address__.
+		if addr.HasSuccessfulFamilyEmptyDNS() {
+			memo[name] = [2]bool{true, true}
+			return true, true, false
+		}
 		memo[name] = [2]bool{false, false}
 		return false, false, false
 	}

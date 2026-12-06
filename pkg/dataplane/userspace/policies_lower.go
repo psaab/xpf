@@ -285,6 +285,29 @@ func buildOneRuleSnapshot(
 	if dstUnrepresentable {
 		dstBookIDs, dstLiterals = nil, []string{unsupportedAddressSentinel}
 	}
+	srcExcluded := pol.Match.SourceAddressExcluded
+	dstExcluded := pol.Match.DestinationAddressExcluded
+	// #19252: for a DENY/REJECT rule whose excluded side contains ONLY
+	// successful family-empty dns-name entries (zero concrete prefixes in both
+	// families), mathematically `addr ∉ ∅` is always true. Leaving the empty
+	// book row with `*_excluded = true` would trip Rust's #2008 empty-excluded
+	// fail-closed guard (`!(v4_empty && v6_empty)`), turning the DENY into
+	// match-none (fail-open). Lower that side to non-excluded `any` so the
+	// DENY/REJECT enforces `addr ∉ ∅` while preserving the opposite side,
+	// zones, application terms, and action. For a PERMIT rule, keep the empty
+	// book row with `*_excluded = true` so Rust fails closed (matches nothing).
+	if denyClass && !srcUnrepresentable && !srcDNSMatchNone && srcExcluded &&
+		!policyAddressSideHasConcretePrefix(cfg, feedOverlay, nameToID, pol.Match.SourceAddresses) &&
+		cfg.Security.AddressBook.SideIsPureSuccessfulFamilyEmptyDNS(pol.Match.SourceAddresses, feedOverlay, cfg.Security.DynamicAddress.AddressBindings) {
+		srcBookIDs, srcLiterals = nil, []string{"any"}
+		srcExcluded = false
+	}
+	if denyClass && !dstUnrepresentable && !dstDNSMatchNone && dstExcluded &&
+		!policyAddressSideHasConcretePrefix(cfg, feedOverlay, nameToID, pol.Match.DestinationAddresses) &&
+		cfg.Security.AddressBook.SideIsPureSuccessfulFamilyEmptyDNS(pol.Match.DestinationAddresses, feedOverlay, cfg.Security.DynamicAddress.AddressBindings) {
+		dstBookIDs, dstLiterals = nil, []string{"any"}
+		dstExcluded = false
+	}
 	if dnsRuleQuarantined {
 		if srcDNSMatchNone {
 			rejectedSrc = offendingAddressTokens(addrRepresentable, pol.Match.SourceAddresses)
@@ -328,8 +351,8 @@ func buildOneRuleSnapshot(
 		ApplicationTerms:     applicationTerms,
 		Action:               policyActionString(pol.Action),
 		// #2008 H2: carry the match-inversion flags to the dataplane.
-		SourceAddressExcluded:      pol.Match.SourceAddressExcluded,
-		DestinationAddressExcluded: pol.Match.DestinationAddressExcluded,
+		SourceAddressExcluded:      srcExcluded,
+		DestinationAddressExcluded: dstExcluded,
 		// #2508: per-policy RT_FLOW SYSLOG log selection.
 		LogSessionInit:  logSessionInit,
 		LogSessionClose: logSessionClose,
