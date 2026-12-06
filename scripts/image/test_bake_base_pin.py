@@ -17,7 +17,9 @@ enforcement / return True unconditionally) the mismatch + unpinned tests go RED.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import os
 import sys
 import tempfile
@@ -221,6 +223,226 @@ class FetchBaseTests(_EnvGuard):
                 "a SUMS mismatch must not remove a cache matching the pinned digest")
             self.assertEqual(urls, [sums_url])
             authenticate.assert_called_once_with("26.04", digest)
+
+    def test_stale_mismatched_cache_is_evicted_and_refetched_on_pin_bump(self):
+        # #19527: a builder holding the previous serial's image at cache_dir/img
+        # must evict the stale entry and refetch from the pinned serial URL after
+        # a reviewed PINNED_BASE_SHA256/PINNED_BASE_SERIAL bump or XPF_BASE_SHA256
+        # override instead of failing forever against the old cached bytes.
+        stale_image = b"previous serial cached image"
+        new_image = b"new pinned serial image"
+        new_digest = hashlib.sha256(new_image).hexdigest()
+        releases_url = "https://mirror.invalid/releases"
+        base_url = f"{releases_url}/26.04/release-20260731"
+        img = "ubuntu-26.04-server-cloudimg-amd64.img"
+        os.environ["XPF_BASE_SHA256"] = new_digest
+        os.environ["XPF_UBUNTU_RELEASES_URL"] = releases_url
+        urls = []
+
+        def fake_run(argv, **_kwargs):
+            output = Path(argv[argv.index("-o") + 1])
+            url = argv[-1]
+            urls.append(url)
+            if url.endswith("/SHA256SUMS"):
+                output.write_text(f"{new_digest} *{img}\n", encoding="utf-8")
+            else:
+                output.write_bytes(new_image)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            work_dir = Path(tmp) / "work"
+            cache_dir.mkdir()
+            work_dir.mkdir()
+            cached = cache_dir / img
+            cached.write_bytes(stale_image)
+
+            stdout = io.StringIO()
+            with mock.patch.object(
+                    bake, "discover_base_release", return_value="26.04"), \
+                    mock.patch.object(bake, "run", side_effect=fake_run), \
+                    contextlib.redirect_stdout(stdout):
+                result = bake.fetch_base(str(cache_dir), str(work_dir))
+
+            self.assertEqual(urls, [f"{base_url}/{img}",
+                                    f"{base_url}/SHA256SUMS"])
+            self.assertEqual(result[3], str(cached))
+            self.assertEqual(result[4], new_digest)
+            self.assertTrue(result[5])
+            self.assertEqual(cached.read_bytes(), new_image)
+            self.assertEqual(list(cache_dir.iterdir()), [cached])
+            self.assertIn(str(cached), stdout.getvalue())
+            self.assertIn("evicting stale cache", stdout.getvalue())
+
+    def test_fresh_download_pin_mismatch_fails_closed_without_poisoning_cache(self):
+        # #19527: a fresh download whose digest mismatches the pin must NEVER be
+        # promoted into cache_dir/img, must remove its temp file, and must name
+        # both the download source and the cache path honestly.
+        bad_image = b"unexpected mirror bytes"
+        base_url = "https://mirror.invalid/26.04/release-20260731"
+        img = "ubuntu-26.04-server-cloudimg-amd64.img"
+        img_url = f"{base_url}/{img}"
+        os.environ["XPF_BASE_SHA256"] = FAKE
+        os.environ["XPF_BASE_URL"] = base_url
+        urls = []
+
+        def fake_run(argv, **_kwargs):
+            output = Path(argv[argv.index("-o") + 1])
+            url = argv[-1]
+            urls.append(url)
+            output.write_bytes(bad_image)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            work_dir = Path(tmp) / "work"
+            cache_dir.mkdir()
+            work_dir.mkdir()
+            cached = cache_dir / img
+
+            with mock.patch.object(
+                    bake, "discover_base_release", return_value="26.04"), \
+                    mock.patch.object(bake, "run", side_effect=fake_run):
+                with self.assertRaises(SystemExit) as ctx:
+                    bake.fetch_base(str(cache_dir), str(work_dir))
+
+            self.assertEqual(urls, [img_url])
+            self.assertFalse(cached.exists(),
+                             "unverified download must never be promoted into cache")
+            self.assertEqual(list(cache_dir.iterdir()), [],
+                             "temp file must be removed on pin mismatch")
+            err = str(ctx.exception)
+            self.assertIn(img_url, err)
+            self.assertIn(str(cached), err)
+            self.assertIn("unverified download discarded", err)
+
+    def test_stale_cache_and_bad_refetch_evicts_both_and_fails_closed(self):
+        # #19527: when pre-existing cached bytes mismatch the pin AND the mirror
+        # still serves unverified bytes on refetch, both the stale cache and the
+        # temp download are removed and the diagnostic names the mirror source.
+        stale_image = b"old serial bytes"
+        bad_refetch = b"wrong mirror bytes"
+        base_url = "https://mirror.invalid/26.04/release-20260731"
+        img = "ubuntu-26.04-server-cloudimg-amd64.img"
+        img_url = f"{base_url}/{img}"
+        os.environ["XPF_BASE_SHA256"] = FAKE
+        os.environ["XPF_BASE_URL"] = base_url
+        urls = []
+
+        def fake_run(argv, **_kwargs):
+            output = Path(argv[argv.index("-o") + 1])
+            urls.append(argv[-1])
+            output.write_bytes(bad_refetch)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            work_dir = Path(tmp) / "work"
+            cache_dir.mkdir()
+            work_dir.mkdir()
+            cached = cache_dir / img
+            cached.write_bytes(stale_image)
+
+            stdout = io.StringIO()
+            with mock.patch.object(
+                    bake, "discover_base_release", return_value="26.04"), \
+                    mock.patch.object(bake, "run", side_effect=fake_run), \
+                    contextlib.redirect_stdout(stdout):
+                with self.assertRaises(SystemExit) as ctx:
+                    bake.fetch_base(str(cache_dir), str(work_dir))
+
+            self.assertEqual(urls, [img_url])
+            self.assertEqual(list(cache_dir.iterdir()), [],
+                             "both stale cache and bad temp download must be removed")
+            self.assertIn("evicting stale cache", stdout.getvalue())
+            err = str(ctx.exception)
+            self.assertIn(img_url, err)
+            self.assertIn(str(cached), err)
+
+    def test_unpinned_without_escape_hatch_fails_before_download(self):
+        base_url = "https://mirror.invalid/99.99/release"
+        os.environ["XPF_BASE_URL"] = base_url
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            work_dir = Path(tmp) / "work"
+            cache_dir.mkdir()
+            work_dir.mkdir()
+            with mock.patch.object(
+                    bake, "discover_base_release", return_value="99.99"), \
+                    mock.patch.object(bake, "run") as run:
+                with self.assertRaises(SystemExit):
+                    bake.fetch_base(str(cache_dir), str(work_dir))
+            run.assert_not_called()
+            self.assertEqual(list(cache_dir.iterdir()), [])
+
+    def test_unpinned_flow_evicts_stale_cache_and_verifies_before_promote(self):
+        # #19527: unpinned dev mode (XPF_ALLOW_UNPINNED_BASE=1) must also evict
+        # stale cached bytes on SHA256SUMS mismatch and verify fresh downloads
+        # against SHA256SUMS before promoting them into cache.
+        base_url = "https://mirror.invalid/99.99/release"
+        img = "ubuntu-99.99-server-cloudimg-amd64.img"
+        img_url = f"{base_url}/{img}"
+        sums_url = f"{base_url}/SHA256SUMS"
+        good_image = b"fresh unpinned image"
+        good_digest = hashlib.sha256(good_image).hexdigest()
+        os.environ["XPF_ALLOW_UNPINNED_BASE"] = "1"
+        os.environ["XPF_BASE_URL"] = base_url
+
+        # (a) Stale cache evicted and replaced with verified download.
+        urls = []
+
+        def fake_run_good(argv, **_kwargs):
+            output = Path(argv[argv.index("-o") + 1])
+            url = argv[-1]
+            urls.append(url)
+            if url == sums_url:
+                output.write_text(f"{good_digest} *{img}\n", encoding="utf-8")
+            else:
+                output.write_bytes(good_image)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            work_dir = Path(tmp) / "work"
+            cache_dir.mkdir()
+            work_dir.mkdir()
+            cached = cache_dir / img
+            cached.write_bytes(b"stale unpinned bytes")
+
+            with mock.patch.object(
+                    bake, "discover_base_release", return_value="99.99"), \
+                    mock.patch.object(bake, "run", side_effect=fake_run_good):
+                result = bake.fetch_base(str(cache_dir), str(work_dir))
+
+            self.assertEqual(urls, [sums_url, img_url])
+            self.assertEqual(cached.read_bytes(), good_image)
+            self.assertEqual(result[4], good_digest)
+            self.assertFalse(result[5])
+            self.assertEqual(list(cache_dir.iterdir()), [cached])
+
+        # (b) Bad fresh download in unpinned mode is discarded and never cached.
+        def fake_run_bad(argv, **_kwargs):
+            output = Path(argv[argv.index("-o") + 1])
+            url = argv[-1]
+            if url == sums_url:
+                output.write_text(f"{good_digest} *{img}\n", encoding="utf-8")
+            else:
+                output.write_bytes(b"corrupt unpinned download")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            work_dir = Path(tmp) / "work"
+            cache_dir.mkdir()
+            work_dir.mkdir()
+            cached = cache_dir / img
+
+            with mock.patch.object(
+                    bake, "discover_base_release", return_value="99.99"), \
+                    mock.patch.object(bake, "run", side_effect=fake_run_bad):
+                with self.assertRaises(SystemExit) as ctx:
+                    bake.fetch_base(str(cache_dir), str(work_dir))
+
+            self.assertFalse(cached.exists())
+            self.assertEqual(list(cache_dir.iterdir()), [])
+            err = str(ctx.exception)
+            self.assertIn(img_url, err)
+            self.assertIn(str(cached), err)
 
 
 class ManifestProvenanceBindingTests(_EnvGuard):

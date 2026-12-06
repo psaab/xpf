@@ -930,13 +930,13 @@ def resolve_base_pin(rel):
     point respin between reviewed PINNED_BASE_SHA256 bumps, or an
     XPF_BASE_RELEASE override) and wins over the repo constant."""
     env = os.environ.get("XPF_BASE_SHA256")
-    if env:
+    if env is not None and env.strip():
         return env.strip().lower()
     pin = PINNED_BASE_SHA256.get(rel)
     return pin.strip().lower() if pin else None
 
 
-def authenticate_base_digest(rel, actual):
+def authenticate_base_digest(rel, actual, *, source=None, cache_path=None):
     """#4904 B: authenticate the downloaded base image against the repo-pinned
     digest (a trust anchor NOT under the mirror's control). Returns True when
     the digest matched a pin (authenticated), False when the base is unpinned
@@ -947,13 +947,17 @@ def authenticate_base_digest(rel, actual):
     pin = resolve_base_pin(rel)
     if pin:
         if actual.strip().lower() != pin:
-            die(f"base image digest {actual} does NOT match the pinned digest "
-                f"{pin} for Ubuntu {rel} — the mirror served bytes a reviewed "
-                "trust anchor does not vouch for. Refusing to bake a signed "
-                "image from an unauthenticated base (a compromised/wrong mirror, "
-                "or a stale pin after a Canonical respin: re-verify Canonical's "
-                "GPG-signed SHA256SUMS and bump PINNED_BASE_SHA256 via a "
-                "reviewed commit).")
+            origin = f" fetched from {source}" if source else ""
+            cache_note = (
+                f" (unverified download discarded; cache {cache_path} not updated)"
+                if cache_path else "")
+            die(f"base image digest {actual}{origin} does NOT match the pinned "
+                f"digest {pin} for Ubuntu {rel}{cache_note} — the mirror served "
+                "bytes a reviewed trust anchor does not vouch for. Refusing to "
+                "bake a signed image from an unauthenticated base (a "
+                "compromised/wrong mirror, or a stale pin after a Canonical "
+                "respin: re-verify Canonical's GPG-signed SHA256SUMS and bump "
+                "PINNED_BASE_SHA256 via a reviewed commit).")
         return True
     if os.environ.get("XPF_ALLOW_UNPINNED_BASE") == "1":
         print(f"WARNING: no pinned SHA256 for Ubuntu {rel} — the base image is "
@@ -1012,6 +1016,65 @@ def sha256(path):
     return h.hexdigest()
 
 
+def _download_base_temp(img_url, cache_dir, img):
+    """Download the base image into an exclusive temp file in `cache_dir`.
+
+    The caller MUST verify the temp file before promoting it with os.replace()
+    and unlink it on any failure so unverified bytes never poison the cache
+    (#19527).
+    """
+    fd, temp_cached = tempfile.mkstemp(
+        prefix=f".{img}.", suffix=".tmp", dir=cache_dir)
+    os.close(fd)
+    try:
+        run(sign.curl_fetch_argv(
+            img_url, temp_cached,
+            max_bytes=sign.FETCH_MAX_BYTES_BASE_IMAGE,
+            max_time=sign.FETCH_MAX_TIME_LARGE_S),
+            preexec_fn=sign.fetch_file_limit(
+                sign.FETCH_MAX_BYTES_BASE_IMAGE))
+    except BaseException:
+        try:
+            os.unlink(temp_cached)
+        except OSError:
+            pass
+        raise
+    return temp_cached
+
+
+def _fetch_upstream_sums(base_url, work_dir, img):
+    """Fetch and parse the same-endpoint SHA256SUMS entry for `img`.
+
+    This checksum only catches transport corruption; it is fetched from the
+    SAME mirror as the image and is NOT an authenticator against a malicious
+    mirror. Its download is small-file and time bounded (#10853).
+    """
+    sums = os.path.join(work_dir, "SHA256SUMS.upstream")
+    sums_url = f"{base_url}/SHA256SUMS"
+    run(sign.curl_fetch_argv(
+        sums_url, sums,
+        max_bytes=sign.FETCH_MAX_BYTES_SMALL,
+        max_time=sign.FETCH_MAX_TIME_SMALL_S),
+        preexec_fn=sign.fetch_file_limit(sign.FETCH_MAX_BYTES_SMALL))
+    expected = None
+    with open(sums, encoding="utf-8") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip("*") == img:
+                expected = parts[0].strip().lower()
+                break
+    if not expected:
+        die(f"no SHA256 for {img} in upstream {sums_url}")
+    return expected
+
+
+def _evict_stale_cache(cached):
+    try:
+        os.unlink(cached)
+    except FileNotFoundError:
+        pass
+
+
 def fetch_base(cache_dir, work_dir):
     releases_url = os.environ.get("XPF_UBUNTU_RELEASES_URL",
                                   "https://cloud-images.ubuntu.com/releases")
@@ -1027,60 +1090,94 @@ def fetch_base(cache_dir, work_dir):
         sign.validate_fetch_url(base_url, "base image URL (XPF_BASE_URL)")
     except sign.SignError as e:
         die(f"invalid base image URL: {e}")
+
     img = f"ubuntu-{rel}-server-cloudimg-amd64.img"
-    info(f"fetching Ubuntu {rel} server cloud image base ({base_url})")
+    img_url = f"{base_url}/{img}"
     cached = os.path.join(cache_dir, img)
-    if not os.path.isfile(cached):
-        temp_cached = cached + ".tmp"
+    pin = resolve_base_pin(rel)
+    if not pin and os.environ.get("XPF_ALLOW_UNPINNED_BASE") != "1":
+        # Fail closed before any network transfer when no trust anchor is set
+        # and the explicit dev escape hatch was not requested.
+        authenticate_base_digest(rel, "")
+
+    info(f"fetching Ubuntu {rel} server cloud image base ({base_url})")
+
+    cached_actual = None
+    if os.path.isfile(cached):
         try:
-            run(sign.curl_fetch_argv(
-                f"{base_url}/{img}", temp_cached,
-                max_bytes=sign.FETCH_MAX_BYTES_BASE_IMAGE,
-                max_time=sign.FETCH_MAX_TIME_LARGE_S),
-                preexec_fn=sign.fetch_file_limit(
-                    sign.FETCH_MAX_BYTES_BASE_IMAGE))
-            os.replace(temp_cached, cached)
-        finally:
+            cached_actual = sha256(cached)
+        except FileNotFoundError:
+            cached_actual = None
+
+    if pin:
+        # #19527: never trust a release-only cache filename blindly and never
+        # promote unverified bytes into the permanent cache. A pre-existing
+        # cache entry whose digest differs from the active pin (e.g. after a
+        # reviewed PINNED_BASE_SHA256/PINNED_BASE_SERIAL bump or an
+        # XPF_BASE_SHA256 override) is evicted and refetched; a pin-matching
+        # cache is authenticated BEFORE consulting the same-endpoint checksum
+        # so a moving or stale mirror checksum cannot delete a trusted copy.
+        if cached_actual == pin:
+            actual = cached_actual
+            pinned = authenticate_base_digest(rel, actual)
+        else:
+            if cached_actual is not None:
+                info(f"cached base image {cached} (sha256 {cached_actual}) "
+                     f"does not match pinned digest {pin} for Ubuntu {rel}; "
+                     f"evicting stale cache and refetching from {img_url}")
+                _evict_stale_cache(cached)
+            temp_cached = _download_base_temp(img_url, cache_dir, img)
             try:
-                os.unlink(temp_cached)
-            except OSError:
-                pass
+                actual = sha256(temp_cached)
+                pinned = authenticate_base_digest(
+                    rel, actual, source=img_url, cache_path=cached)
+                os.replace(temp_cached, cached)
+            finally:
+                try:
+                    os.unlink(temp_cached)
+                except OSError:
+                    pass
 
-    # Authenticate cached bytes BEFORE consulting the same-endpoint checksum.
-    # The pin is the trust anchor; a moving or stale mirror checksum must not
-    # remove a cached copy that still matches it.
-    actual = sha256(cached)
-    pinned = authenticate_base_digest(rel, actual)
-
-    # This same-endpoint SHA256SUMS only catches transport corruption; it is
-    # fetched from the SAME mirror as the image and is NOT an authenticator
-    # against a malicious mirror. Its download is small-file and time bounded.
-    sums = os.path.join(work_dir, "SHA256SUMS.upstream")
-    run(sign.curl_fetch_argv(
-        f"{base_url}/SHA256SUMS", sums,
-        max_bytes=sign.FETCH_MAX_BYTES_SMALL,
-        max_time=sign.FETCH_MAX_TIME_SMALL_S),
-        preexec_fn=sign.fetch_file_limit(sign.FETCH_MAX_BYTES_SMALL))
-    expected = None
-    with open(sums) as f:
-        for line in f:
-            parts = line.split()
-            if len(parts) == 2 and parts[1].lstrip("*") == img:
-                expected = parts[0]
-                break
-    if not expected:
-        die(f"no SHA256 for {img} in upstream SHA256SUMS")
-    if expected != actual:
-        if not pinned:
-            os.remove(cached)
-            die("base image SHA256 mismatch (cache removed — re-run)")
-        die("base image SHA256 mismatch despite the pinned digest; "
-            "pin-matching cache retained")
-    if pinned:
+        expected = _fetch_upstream_sums(base_url, work_dir, img)
+        if expected != actual:
+            die(f"base image SHA256 mismatch against {base_url}/SHA256SUMS "
+                f"({expected}) despite matching the pinned digest ({actual}); "
+                f"pin-matching cache retained at {cached}")
         info("base image checksum verified + matches the pinned digest "
              "(trust anchor).")
-    else:
+        return rel, base_url, img, cached, actual, pinned
+
+    # Unpinned dev flow (XPF_ALLOW_UNPINNED_BASE=1): verify against upstream
+    # SHA256SUMS BEFORE promoting a fresh download into cache, and evict +
+    # refetch any stale cached image whose digest no longer matches (#19527).
+    expected = _fetch_upstream_sums(base_url, work_dir, img)
+    if cached_actual == expected:
+        actual = cached_actual
+        pinned = authenticate_base_digest(rel, actual)
         info("base image checksum verified (UNPINNED base — not publishable).")
+        return rel, base_url, img, cached, actual, pinned
+
+    if cached_actual is not None:
+        info(f"cached base image {cached} (sha256 {cached_actual}) does not "
+             f"match upstream {base_url}/SHA256SUMS ({expected}); evicting "
+             f"stale cache and refetching from {img_url}")
+        _evict_stale_cache(cached)
+
+    temp_cached = _download_base_temp(img_url, cache_dir, img)
+    try:
+        actual = sha256(temp_cached)
+        if actual != expected:
+            die(f"base image digest {actual} fetched from {img_url} does NOT "
+                f"match upstream {base_url}/SHA256SUMS ({expected}); "
+                f"unverified download discarded and cache {cached} not updated")
+        pinned = authenticate_base_digest(rel, actual)
+        os.replace(temp_cached, cached)
+    finally:
+        try:
+            os.unlink(temp_cached)
+        except OSError:
+            pass
+    info("base image checksum verified (UNPINNED base — not publishable).")
     return rel, base_url, img, cached, actual, pinned
 
 

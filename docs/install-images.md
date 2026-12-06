@@ -222,12 +222,13 @@ keyring. These publish gates apply regardless of package-build mode.
 
 ### Base-image pin policy (#1943 / #4904-B)
 
-The base is a **reviewed pin**, not mirror-latest. Two constants in
+The base is a **reviewed pin**, not mirror-latest. Three constants in
 `scripts/image/bake.py` are the contract:
 
 | Constant | What it pins | How it moves |
 |---|---|---|
 | `PINNED_BASE_RELEASE` | the Ubuntu release (`"26.04"`) | a reviewed commit (a PR), never automatically |
+| `PINNED_BASE_SERIAL` | the Canonical serial directory (`"release-20260731"`) that serves the pinned bytes | bumped together with `PINNED_BASE_SHA256` in a reviewed commit |
 | `PINNED_BASE_SHA256` | that release's base-image digest | a reviewed commit, after re-verifying Canonical's GPG-signed `SHA256SUMS` against the UEC signing key `D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81` |
 
 The old default scraped `cloud-images.ubuntu.com` and took the
@@ -242,14 +243,28 @@ compromised mirror or a TLS/DNS/CA compromise — the mirror can serve
 matching malicious bytes *and* hash, and xpf would then sign the result
 with its RELEASE key.
 
+**Base-image cache behaviour (#19527):** `bake.py` caches the downloaded
+Ubuntu base under `${XDG_CACHE_HOME:-~/.cache}/xpf-image-bake/`. Fresh
+downloads land in an exclusive temp file and are verified against the
+active pin (or upstream `SHA256SUMS` under `XPF_ALLOW_UNPINNED_BASE=1`)
+**before** being promoted into the cache, so a bad download is discarded
+and never poisons the cache. If a pre-existing cached file's digest no
+longer matches the active pin (for example after a reviewed
+`PINNED_BASE_SHA256`/`PINNED_BASE_SERIAL` bump or an `XPF_BASE_SHA256`
+override), `bake.py` automatically evicts the stale cache entry and
+refetches from the pinned URL; a pin-matching cache entry is retained if
+a moving mirror's `SHA256SUMS` disagrees.
+
 **Refusals you can expect** (all `die()`, non-zero exit):
 
 - the downloaded base digest does not match `PINNED_BASE_SHA256` — a
   wrong/compromised mirror, or a stale pin after a Canonical respin
-  (re-verify the GPG-signed `SHA256SUMS`, then bump the pin in a
+  (the unverified download is discarded without updating the cache;
+  re-verify the GPG-signed `SHA256SUMS`, then bump the pin in a
   reviewed commit);
 - the resolved release has **no** pin entry and no `XPF_BASE_SHA256` —
-  the bake refuses rather than trusting a same-endpoint checksum.
+  the bake refuses before downloading rather than trusting a
+  same-endpoint checksum.
 
 **Opt-in overrides** (all one-off, none of them the default):
 
