@@ -27,9 +27,13 @@ import "fmt"
 // lands the node0 (or literal) expansion, already covered by a node view.
 //
 // Gates that keep their own View-1 pre-expansion union (zone, tunnel,
-// routing-instance, unit-alias, dup-name, bridge-domain, reth-LAG) leave
-// Fallback unset: their View 1 already covers a name inside an
-// un-expandable group, and adding the generic view would only duplicate it.
+// routing-instance, unit-alias, dup-name, bridge-domain) leave Fallback
+// unset: their View 1 already covers a name inside an un-expandable
+// group, and adding the generic view would only duplicate it. The
+// reth-LAG gate (#16586/#19260) keeps View 1 for concrete members AND
+// sets ExpandRanges + Fallback because View 1 skips unexpanded
+// `interface-range` macros, so a literal `groups "${node}"` candidate
+// still needs the generic fallback view to expand its ranges.
 type gateNodeViewOpts struct {
 	Tagged       bool
 	ExpandRanges bool

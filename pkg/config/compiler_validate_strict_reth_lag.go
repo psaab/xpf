@@ -108,12 +108,17 @@ func validateRethMultiChildAST(tree *ConfigTree, lenient bool) ([]string, error)
 		}
 	}
 	// Views 2/3: node0 / node1 tagged expansions via effectiveNodeViews
-	// (#17222), so children supplied only by an applied per-node group
-	// (or an interface-range / wildcard group) are seen even if view 1
-	// missed their concrete names. Expansion failure contributes
-	// nothing (best-effort, #1914); View 1 covers the un-expandable
-	// group, so no generic fallback view.
-	for _, view := range effectiveNodeViews(tree, gateNodeViewOpts{Tagged: true}) {
+	// (#17222), with ExpandRanges (#19260) so children supplied by an
+	// interface-range or applied per-node/wildcard group are expanded
+	// into concrete member names (matching sibling interface gates:
+	// VLAN tagging, QinQ, vlan-map, unit-alias). Fallback is enabled so
+	// a standalone candidate with a literal `groups "${node}"` (where
+	// neither per-node expansion succeeds, #13146/#17222) still expands
+	// its interface-range stanzas on the generic tree CompileConfig
+	// actually compiles, since View 1 skips unexpanded interface-range
+	// macros. Expansion failure contributes nothing (best-effort,
+	// #1914); View 1 covers literal members in un-expandable groups.
+	for _, view := range effectiveNodeViews(tree, gateNodeViewOpts{Tagged: true, ExpandRanges: true, Fallback: true}) {
 		collectExpandedRethMembers(view, add)
 	}
 
@@ -177,7 +182,13 @@ func collectRethMembersAST(ifaces *Node, add func(name, parent string)) {
 			continue
 		}
 		name := child.Keys[0]
-		if strings.ContainsAny(name, "<>*") {
+		// Skip macro and wildcard stanzas in View 1: an interface-range
+		// is not a physical child interface (without skipping it, a
+		// hierarchical `interface-range R { gigether-options { ... } }`
+		// records a phantom "interface-range" child in the unknown-slot
+		// bucket, #19260). Views 2/3 expand interface-range into its
+		// concrete member names with member-own override precedence.
+		if name == "interface-range" || strings.ContainsAny(name, "<>*") {
 			continue
 		}
 		body := packedBody(expandResolvingRun9792(child, interfaceSchema9792()), interfaceSchema9792())
@@ -198,16 +209,22 @@ func collectRethMembersAST(ifaces *Node, add func(name, parent string)) {
 
 // collectExpandedRethMembers compiles the expanded view's interfaces
 // leniently and collects redundant-parent members from the typed
-// result, so packed spellings the AST walk cannot resolve still
-// count. A compile error contributes nothing (best-effort union).
+// result, so range-expanded and packed spellings the AST walk cannot
+// resolve still count. Uses lenientCompileOpts() (#19260) so an
+// unrelated interface error (e.g. invalid speed/duplex/bandwidth on
+// another interface) cannot abort the view and silently drop lenient
+// #16586 warnings or break strict HA symmetry on peer-only groups. A
+// remaining compile error contributes nothing (best-effort union).
 func collectExpandedRethMembers(view *ConfigTree, add func(name, parent string)) {
 	ifacesNodes := view.FindChildren("interfaces")
 	if len(ifacesNodes) == 0 {
 		return
 	}
+	sideOpts := lenientCompileOpts()
+	var discard []string
 	ifaces := InterfacesConfig{Interfaces: make(map[string]*InterfaceConfig)}
 	for _, ifacesNode := range ifacesNodes {
-		if err := compileInterfaces(ifacesNode, &ifaces, compileOpts{lenientNonNumericUnit: true}, nil); err != nil {
+		if err := compileInterfaces(ifacesNode, &ifaces, sideOpts, &discard); err != nil {
 			return
 		}
 	}

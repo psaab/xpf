@@ -150,9 +150,7 @@ func TestStrictCompileOptsSingleSource17148(t *testing.T) {
 // a best-effort SIDE compile (its error is dropped by design), not a
 // strict/tolerant entry point. A new entry here is a reviewed decision,
 // not a convenience.
-var sideCompileExemptions17148 = map[string]string{
-	"compiler_validate_strict_reth_lag.go": "best-effort expanded reth-member union; not a commit gate",
-}
+var sideCompileExemptions17148 = map[string]string{}
 
 func assertNoBareCompileOptsLiterals17148(t *testing.T) {
 	t.Helper()
