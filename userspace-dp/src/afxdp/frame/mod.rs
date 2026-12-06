@@ -20,7 +20,7 @@ pub(in crate::afxdp) use generated::generated_reply_session_key;
 // so TX dispatch's `post_transform_inner_mtu` derives PTB from the same peer
 // route that the encap drop guard admits against (`mod wg` is private).
 pub(in crate::afxdp) use wg::{
-    WgPtbOutcome, consume_wg_outer_ptb, wg_selected_peer_outer,
+    WgEncapCommit, WgPtbOutcome, consume_wg_outer_ptb, wg_selected_peer_outer,
     wg_transit_egress_physical_egress_ifindex,
     wg_transit_selected_peer_inactive_rg,
     wg_transit_selected_peer_inactive_rg_for_dst,
@@ -112,7 +112,7 @@ pub(in crate::afxdp) use inspect::{
     fragment_protocol_from_frame, icmp_error_table_for_meta, icmp_reply_type,
     ipv4_is_any_fragment, ipv4_is_non_first_fragment,
     ipv6_addr_is_v4_mapped_or_compat, ipv6_ext_chain_over_limit,
-    ipv6_frame_has_v4_mapped_or_compat, ipv6_is_any_fragment, ipv6_is_non_first_fragment,
+    ipv6_frame_has_v4_mapped_or_compat, ipv6_is_non_first_fragment,
     is_ndp_hop255_frame, ndp_hop255_type,
     ipv6_is_nonatomically_fragmented, is_any_fragment, is_non_first_fragment,
     l2_dst_is_group_or_broadcast, l3_enforcement_flow_from_frame, l3_enforcement_flow_from_meta,
@@ -124,7 +124,7 @@ pub(in crate::afxdp) use inspect::{
     try_parse_metadata,
 };
 #[cfg(test)]
-pub(in crate::afxdp) use inspect::parse_session_flow;
+pub(in crate::afxdp) use inspect::{ipv6_is_any_fragment, parse_session_flow};
 
 pub(super) use inspect::{
     ZoneEncodedFabricStamp, frame_is_non_first_fragment, frame_l3_offset, frame_l4_offset,
@@ -979,7 +979,60 @@ pub(super) fn build_forwarded_frame_from_frame(
     expected_ports: Option<(u16, u16)>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
 ) -> Option<(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<wg::WgEncapCommit>)> {
-    let meta = meta.into();
+    build_forwarded_frame_from_frame_inner(
+        frame,
+        meta.into(),
+        decision,
+        forwarding,
+        apply_nat_on_fabric,
+        expected_ports,
+        dynamic_neighbors,
+        false,
+    )
+}
+
+/// #16512 / #19530: tunnel outer builder for the sub-1280 IPv6 outer
+/// fragmentation dispatcher. Same inner build + encap as
+/// `build_forwarded_frame_from_frame`, but allows IPv4-outer GRE to emit the
+/// DF-clear `(inner_budget, 1280]` outer frame that the caller immediately
+/// fragments via `outer_frag::fragment_outer_ipv4_frame`.
+pub(in crate::afxdp) fn build_forwarded_frame_for_sub1280_outer_frag(
+    frame: &[u8],
+    meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    apply_nat_on_fabric: bool,
+    expected_ports: Option<(u16, u16)>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<(
+    crate::afxdp::cos::redirect_pool::PooledBuffer,
+    Option<wg::WgEncapCommit>,
+)> {
+    build_forwarded_frame_from_frame_inner(
+        frame,
+        meta.into(),
+        decision,
+        forwarding,
+        apply_nat_on_fabric,
+        expected_ports,
+        dynamic_neighbors,
+        true,
+    )
+}
+
+fn build_forwarded_frame_from_frame_inner(
+    frame: &[u8],
+    meta: ForwardPacketMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    apply_nat_on_fabric: bool,
+    expected_ports: Option<(u16, u16)>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    allow_sub1280_outer_frag: bool,
+) -> Option<(
+    crate::afxdp::cos::redirect_pool::PooledBuffer,
+    Option<wg::WgEncapCommit>,
+)> {
     let mut out = vec![0u8; frame.len().saturating_add(4)];
     let written = build_forwarded_frame_into_from_frame(
         &mut out,
@@ -1016,8 +1069,19 @@ pub(super) fn build_forwarded_frame_from_frame(
                 dynamic_neighbors,
             )
             .map(|(frame, commit)| (frame.into(), Some(commit))),
-            Some(TunnelKind::Gre) => encapsulate_native_gre_frame(&out, meta, decision, forwarding)
-                .map(|frame| (frame.into(), None)),
+            Some(TunnelKind::Gre) => {
+                if allow_sub1280_outer_frag {
+                    crate::afxdp::gre::encapsulate_native_gre_frame_for_sub1280_outer_frag(
+                        &out,
+                        meta,
+                        decision,
+                        forwarding,
+                    )
+                } else {
+                    encapsulate_native_gre_frame(&out, meta, decision, forwarding)
+                }
+                .map(|frame| (frame.into(), None))
+            }
             // Unknown mode or missing endpoint row: fail closed.
             Some(TunnelKind::Unknown) | None => None,
         };

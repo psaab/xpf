@@ -180,6 +180,7 @@ pub(in crate::afxdp) struct EgressPtbOutcome {
     pub(in crate::afxdp) ptb_reply: Option<Vec<u8>>,
     pub(in crate::afxdp) mtu_signalled: bool,
     pub(in crate::afxdp) outer_fragments: Vec<Vec<u8>>,
+    pub(in crate::afxdp) outer_wg_commit: Option<crate::afxdp::frame::WgEncapCommit>,
 }
 
 #[inline]
@@ -358,18 +359,23 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
             mtu,
             uses_native_tunnel,
         );
-        if sub1280_tunnel && matches!(egress_decision, EgressMtuDecision::EmitPacketTooBig { .. }) {
-            if let Some(fragments) = build_sub1280_tunnel_outer_fragments(
+        if !is_nat64
+            && sub1280_tunnel
+            && matches!(egress_decision, EgressMtuDecision::EmitPacketTooBig { .. })
+        {
+            if let Some((fragments, outer_wg_commit)) = build_sub1280_tunnel_outer_fragments(
                 source_frame,
                 meta,
                 decision,
                 forwarding,
+                inner_dst,
                 dynamic_neighbors,
             ) {
                 return EgressPtbOutcome {
                     ptb_reply: None,
                     mtu_signalled: false,
                     outer_fragments: fragments,
+                    outer_wg_commit,
                 };
             }
             // Fragmentation unavailable: fall through to PTB+drop.
@@ -513,80 +519,88 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
         ptb_reply,
         mtu_signalled,
         outer_fragments: Vec::new(),
+        outer_wg_commit: None,
     }
 }
 
-/// #16512: build the tunnel outer for a sub-1280 IPv6 inner and fragment
-/// it at the outer MTU (RFC 8200 §5). Returns the outer fragments, or
-/// `None` when delivery is impossible here (IPv6 outer, DF outer, encap
-/// failure, inner already fragmented) — the caller then keeps PTB+drop.
+/// #16512 / #19530: build the tunnel outer for a sub-1280 IPv6 inner (up to
+/// 1280 octets, including already-fragmented IPv6 inners produced after xpf's
+/// own PTB(1280)) and fragment it at the outer MTU (RFC 8200 §5). Returns the
+/// outer fragments and deferred WG encap commit, or `None` when delivery is
+/// impossible here (NAT64, inner > 1280, IPv6 outer, DF outer, encap failure)
+/// — the caller then keeps PTB+drop.
 fn build_sub1280_tunnel_outer_fragments(
     source_frame: &[u8],
     meta: ForwardPacketMeta,
     decision: &SessionDecision,
     forwarding: &ForwardingState,
+    inner_dst: Option<std::net::IpAddr>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
-) -> Option<Vec<Vec<u8>>> {
+) -> Option<(Vec<Vec<u8>>, Option<crate::afxdp::frame::WgEncapCommit>)> {
+    if decision.nat.nat64 {
+        return None;
+    }
     let l3 =
         crate::afxdp::frame::nibble_trusted_stamp(source_frame, meta.l3_offset, meta.addr_family)
             .or_else(|| frame_l3_offset(source_frame))?;
     let inner = source_frame.get(l3..)?;
-    if crate::afxdp::frame::ipv6_is_any_fragment(inner) {
+    let inner_len = crate::afxdp::frame::packet_trimmed_len(inner, meta.addr_family)?;
+    if inner_len > 1280 {
         return None;
     }
-    let (built, wg_commit) =
-        crate::afxdp::frame::build_forwarded_frame_from_frame(
-            source_frame,
-            meta,
-            decision,
-            forwarding,
-            false,
-            None,
-            dynamic_neighbors,
-        )?;
-    if let Some(commit) = wg_commit {
-        if let Some(engine) = forwarding
-            .wg_engines
-            .get(&decision.resolution.tunnel_endpoint_id)
-        {
-            engine.note_encap_sent(&commit.peer_pubkey, commit.outcome);
-        }
+    let (outer_family, outer_mtu) = tunnel_outer_for_frag(
+        decision,
+        forwarding,
+        decision.nat.rewrite_dst.or(inner_dst),
+        dynamic_neighbors,
+    )?;
+    if outer_family != libc::AF_INET {
+        return None;
     }
+    let (built, wg_commit) = crate::afxdp::frame::build_forwarded_frame_for_sub1280_outer_frag(
+        source_frame,
+        meta,
+        decision,
+        forwarding,
+        false,
+        None,
+        dynamic_neighbors,
+    )?;
     let outer_l3 = frame_l3_offset(&built)?;
     let outer_ip = built.get(outer_l3..)?;
     if outer_ip.len() < 20 || outer_ip[0] >> 4 != 4 {
         return None;
     }
     let outer_total = u16::from_be_bytes([outer_ip[2], outer_ip[3]]) as usize;
-    let outer_mtu = tunnel_outer_mtu_for_frag(decision, forwarding)?;
-    if outer_total <= outer_mtu {
-        return Some(vec![built.to_vec()]);
-    }
-    crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&built, outer_l3, outer_mtu)
+    let fragments = if outer_total <= outer_mtu {
+        vec![built.buf]
+    } else {
+        crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&built, outer_l3, outer_mtu)?
+    };
+    Some((fragments, wg_commit))
 }
 
-fn tunnel_outer_mtu_for_frag(
+fn tunnel_outer_for_frag(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
-) -> Option<usize> {
+    inner_dst: Option<std::net::IpAddr>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<(i32, usize)> {
     let endpoint = forwarding
         .tunnel_endpoints
         .get(&decision.resolution.tunnel_endpoint_id)?;
     match endpoint.kind {
-        crate::afxdp::forwarding_build::TunnelKind::Gre => Some(
+        crate::afxdp::forwarding_build::TunnelKind::Gre => Some((
+            endpoint.outer_family,
             crate::afxdp::forwarding::tunnel_outer_mtu(forwarding, decision, endpoint),
-        ),
+        )),
         crate::afxdp::forwarding_build::TunnelKind::WireGuard => {
-            let mtu = forwarding
-                .egress
-                .get(&decision.resolution.egress_ifindex)
-                .or_else(|| forwarding.egress.get(&decision.resolution.tx_ifindex))
-                .map(|e| e.mtu)
-                .filter(|m| *m > 0)
-                .unwrap_or(1500);
-            Some(crate::afxdp::forwarding::min_nonzero_mtu(
-                mtu,
-                decision.resolution.transport_route_mtu as usize,
+            Some(crate::afxdp::frame::wg_selected_peer_outer(
+                decision,
+                forwarding,
+                endpoint,
+                inner_dst,
+                dynamic_neighbors,
             ))
         }
         _ => None,
@@ -1582,6 +1596,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
         let mut ptb_reply: Option<Vec<u8>> = None;
         let mut mtu_signalled = false;
         let mut outer_fragments: Vec<Vec<u8>> = Vec::new();
+        let mut outer_wg_commit: Option<crate::afxdp::frame::WgEncapCommit> = None;
         let mut flow_key = request.flow_key.take();
         {
             let tcp_segmentation_needed = forwarded_tcp_may_need_segmentation(
@@ -1785,10 +1800,11 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 ptb_reply = ptb_outcome.ptb_reply;
                 mtu_signalled = ptb_outcome.mtu_signalled;
                 outer_fragments = ptb_outcome.outer_fragments;
+                outer_wg_commit = ptb_outcome.outer_wg_commit;
                 // Skip the oversized-frame build/forward entirely when an
-                // egress-MTU PTB was signalled; the finalizer enqueues
-                // `ptb_reply` (if any) and recycles the ingress descriptor.
-                if !mtu_signalled {
+                // egress-MTU PTB was signalled or sub-1280 outer fragments
+                // were produced (enqueued below on the target binding).
+                if !mtu_signalled && outer_fragments.is_empty() {
                     // #1598 secondary fix: gate on `shared_exact` policy
                     // (not on `shared_queue_lease.is_some()`), see the
                     // doc comment on `request_runs_under_shared_exact_policy`
@@ -2194,6 +2210,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 target_binding_index,
                 request.target_ifindex,
             ) {
+                let mut enqueued_all = true;
                 for frag in fragments {
                     #[cfg(any(test, feature = "debug-log"))]
                     let frag_len = frag.len();
@@ -2207,7 +2224,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         cos_queue_id: request.cos_queue_id,
                         dscp_rewrite: request.dscp_rewrite,
                         mirror_clone: false,
-                        overlap_admissions: None,
+                        overlap_admissions: overlap_admissions.take(),
                         enqueue_ns: 0,
                     };
                     if enqueue_local_request_to_target_or_owner(target_binding, req).is_ok() {
@@ -2223,6 +2240,18 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         }
                     } else {
                         build_failed = true;
+                        enqueued_all = false;
+                        break;
+                    }
+                }
+                if enqueued_all {
+                    if let Some(commit) = outer_wg_commit.take() {
+                        if let Some(engine) = forwarding
+                            .wg_engines
+                            .get(&request.decision.resolution.tunnel_endpoint_id)
+                        {
+                            engine.note_encap_sent(&commit.peer_pubkey, commit.outcome);
+                        }
                     }
                 }
             } else {

@@ -1087,6 +1087,7 @@ pub(super) fn retry_pending_neigh(
         let ptb_reply = ptb_outcome.ptb_reply;
         let mtu_signalled = ptb_outcome.mtu_signalled;
         let outer_fragments = ptb_outcome.outer_fragments;
+        let outer_wg_commit = ptb_outcome.outer_wg_commit;
         if let Some(ptb_bytes) = ptb_reply {
             super::tx::dispatch::enqueue_forwarded_ptb_reply(
                 binding,
@@ -1103,62 +1104,39 @@ pub(super) fn retry_pending_neigh(
 
         // #16512: sub-1280 tunnel delivery via fragmented outers.
         if !outer_fragments.is_empty() {
-            let mut delivered = false;
-            if target_idx == binding_index {
-                for frag in &outer_fragments {
-                    binding.tx_pipeline.pending_tx_local.push_back(TxRequest {
-                        bytes: frag.clone().into(),
-                        expected_ports: None,
-                        expected_addr_family: pkt.meta.addr_family,
-                        expected_protocol: pkt.meta.protocol,
-                        flow_key: pkt.flow_key.clone(),
-                        egress_ifindex: decision.resolution.egress_ifindex,
-                        cos_queue_id: cos.queue_id,
-                        dscp_rewrite: cos.dscp_rewrite,
-                        mirror_clone: false,
-                        overlap_admissions: None,
-                        enqueue_ns: 0,
-                    });
-                    bound_pending_tx_local(binding);
-                    binding.tx_counters.pending_copy_tx_packets += 1;
-                    dbg_count! {
-                        let len = frag.len();
-                        dbg.enqueue_ok += 1;
-                        dbg.enqueue_copy += 1;
-                        dbg.tx_bytes_total += len as u64;
-                        dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
-                    }
-                }
-                delivered = true;
+            let ctx = OuterFragReplayTarget {
+                forwarding,
+                decision: &decision,
+                meta: pkt.meta,
+                flow_key: pkt.flow_key.as_ref(),
+                cos_queue_id: cos.queue_id,
+                dscp_rewrite: cos.dscp_rewrite,
+            };
+            let delivered = if target_idx == binding_index {
+                enqueue_replayed_outer_fragments(
+                    binding,
+                    outer_fragments,
+                    outer_wg_commit,
+                    &mut retry_overlap_admissions_10659,
+                    &ctx,
+                    dbg,
+                );
+                true
             } else if let Some(target) =
                 binding_by_index_mut(left, binding_index, binding, right, target_idx)
             {
-                for frag in &outer_fragments {
-                    target.tx_pipeline.pending_tx_local.push_back(TxRequest {
-                        bytes: frag.clone().into(),
-                        expected_ports: None,
-                        expected_addr_family: pkt.meta.addr_family,
-                        expected_protocol: pkt.meta.protocol,
-                        flow_key: pkt.flow_key.clone(),
-                        egress_ifindex: decision.resolution.egress_ifindex,
-                        cos_queue_id: cos.queue_id,
-                        dscp_rewrite: cos.dscp_rewrite,
-                        mirror_clone: false,
-                        overlap_admissions: None,
-                        enqueue_ns: 0,
-                    });
-                    bound_pending_tx_local(target);
-                    target.tx_counters.pending_copy_tx_packets += 1;
-                    dbg_count! {
-                        let len = frag.len();
-                        dbg.enqueue_ok += 1;
-                        dbg.enqueue_copy += 1;
-                        dbg.tx_bytes_total += len as u64;
-                        dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
-                    }
-                }
-                delivered = true;
-            }
+                enqueue_replayed_outer_fragments(
+                    target,
+                    outer_fragments,
+                    outer_wg_commit,
+                    &mut retry_overlap_admissions_10659,
+                    &ctx,
+                    dbg,
+                );
+                true
+            } else {
+                false
+            };
             if delivered {
                 counters.touched = true;
                 binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
@@ -1337,6 +1315,65 @@ pub(super) fn retry_pending_neigh(
         binding_lookup,
         shared_recycles,
     );
+}
+
+pub(in crate::afxdp) struct OuterFragReplayTarget<'a> {
+    pub(in crate::afxdp) forwarding: &'a ForwardingState,
+    pub(in crate::afxdp) decision: &'a SessionDecision,
+    pub(in crate::afxdp) meta: UserspaceDpMeta,
+    pub(in crate::afxdp) flow_key: Option<&'a SessionKey>,
+    pub(in crate::afxdp) cos_queue_id: Option<u8>,
+    pub(in crate::afxdp) dscp_rewrite: Option<u8>,
+}
+
+/// #16512 / #19530: enqueue sub-1280 fragmented tunnel outers onto `target`
+/// by value (zero per-fragment clone), attaching retry fragment-overlap
+/// admission tokens to fragment 0 only and committing the deferred WireGuard
+/// encap stats after TX admission.
+pub(in crate::afxdp) fn enqueue_replayed_outer_fragments(
+    target: &mut BindingWorker,
+    outer_fragments: Vec<Vec<u8>>,
+    outer_wg_commit: Option<crate::afxdp::frame::WgEncapCommit>,
+    overlap_admissions: &mut Option<crate::fragment_overlap::OverlapAdmissionTokens>,
+    ctx: &OuterFragReplayTarget<'_>,
+    dbg: &mut DebugPollCounters,
+) {
+    #[cfg(not(any(test, feature = "debug-log")))]
+    let _ = dbg;
+    for frag in outer_fragments {
+        #[cfg(any(test, feature = "debug-log"))]
+        let len = frag.len();
+        target.tx_pipeline.pending_tx_local.push_back(TxRequest {
+            bytes: frag.into(),
+            expected_ports: None,
+            expected_addr_family: ctx.meta.addr_family,
+            expected_protocol: ctx.meta.protocol,
+            flow_key: ctx.flow_key.cloned(),
+            egress_ifindex: ctx.decision.resolution.egress_ifindex,
+            cos_queue_id: ctx.cos_queue_id,
+            dscp_rewrite: ctx.dscp_rewrite,
+            mirror_clone: false,
+            overlap_admissions: overlap_admissions.take(),
+            enqueue_ns: 0,
+        });
+        bound_pending_tx_local(target);
+        target.tx_counters.pending_copy_tx_packets += 1;
+        dbg_count! {
+            dbg.enqueue_ok += 1;
+            dbg.enqueue_copy += 1;
+            dbg.tx_bytes_total += len as u64;
+            dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+        }
+    }
+    if let Some(commit) = outer_wg_commit {
+        if let Some(engine) = ctx
+            .forwarding
+            .wg_engines
+            .get(&ctx.decision.resolution.tunnel_endpoint_id)
+        {
+            engine.note_encap_sent(&commit.peer_pubkey, commit.outcome);
+        }
+    }
 }
 
 pub(super) fn learn_dynamic_neighbor_from_packet(

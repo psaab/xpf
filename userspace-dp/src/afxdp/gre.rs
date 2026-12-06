@@ -1623,7 +1623,31 @@ pub(super) fn encapsulate_native_gre_frame(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
 ) -> Option<Vec<u8>> {
-    let inner_meta = inner_meta.into();
+    encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, false)
+}
+
+/// #16512 / #19530: GRE outer builder for the sub-1280 IPv6 outer-fragmentation
+/// dispatcher. Admits only the `(inner_budget, 1280]` IPv6-inner band over an
+/// IPv4 outer (DF clear) past the whole-frame outer-MTU guard so the caller
+/// immediately splits the outer via `outer_frag::fragment_outer_ipv4_frame`.
+/// Non-fragmenting callers use `encapsulate_native_gre_frame`, keeping the
+/// fail-closed guard intact.
+pub(super) fn encapsulate_native_gre_frame_for_sub1280_outer_frag(
+    inner_frame: &[u8],
+    inner_meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+) -> Option<Vec<u8>> {
+    encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, true)
+}
+
+fn encapsulate_native_gre_frame_inner(
+    inner_frame: &[u8],
+    inner_meta: ForwardPacketMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    allow_sub1280_outer_frag: bool,
+) -> Option<Vec<u8>> {
     let endpoint = forwarding
         .tunnel_endpoints
         .get(&decision.resolution.tunnel_endpoint_id)?;
@@ -1688,7 +1712,14 @@ pub(super) fn encapsulate_native_gre_frame(
     // backstop, with PTB signalling handled by the TX dispatcher beforehand.
     let outer_l3_len = gre_encapped_outer_len(outer_ip_len, gre_len, inner_packet.len());
     let outer_mtu = tunnel_outer_mtu(forwarding, decision, endpoint);
-    if outer_l3_len > outer_mtu {
+    let sub1280_v6 = endpoint.outer_family == libc::AF_INET
+        && inner_meta.addr_family as i32 == libc::AF_INET6
+        && inner_packet.len() <= 1280
+        && {
+            let inner_budget = native_gre_inner_mtu(forwarding, decision);
+            inner_budget > 0 && inner_packet.len() > inner_budget
+        };
+    if outer_l3_len > outer_mtu && !(allow_sub1280_outer_frag && sub1280_v6) {
         GRE_ENCAP_DF_OVERSIZE_DROPS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -1742,10 +1773,6 @@ pub(super) fn encapsulate_native_gre_frame(
             // Copy inner IPv4 DF by default; IPv6 inners force DF except
             // on the #16512 sub-1280 delivery path, where the outer must
             // be fragmentable below IPv6 (RFC 8200 §5).
-            let inner_budget = native_gre_inner_mtu(forwarding, decision);
-            let sub1280_v6 = inner_meta.addr_family as i32 == libc::AF_INET6
-                && inner_packet.len() > inner_budget
-                && inner_packet.len() <= 1280;
             let outer_df = !sub1280_v6
                 && !endpoint.clear_dont_fragment_bit
                 && (inner_meta.addr_family as i32 != libc::AF_INET

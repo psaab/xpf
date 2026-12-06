@@ -117,3 +117,5 @@ mod martian_destination_11413;
 mod nat64_fragment_11353;
 #[path = "prebuilt_mirror_15251.rs"]
 mod prebuilt_mirror_15251;
+#[path = "sub1280_ipv6_frag_19530.rs"]
+mod sub1280_ipv6_frag_19530;
