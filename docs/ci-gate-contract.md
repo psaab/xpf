@@ -141,7 +141,7 @@ it still needs those instances; see `test/incus/test-wire-properties.sh`.
 | Wire hostinbound-deny | `make test-wire-hostinbound-deny` (the `test-wire-hostinbound-deny` recipe in `Makefile`) | Host-inbound deny verdicts observed on the wire |
 | Wire conntrack lifecycle | `make test-wire-conntrack-lifecycle` (the `test-wire-conntrack-lifecycle` recipe in `Makefile`) | Create/witness/evict lifecycle observed on the wire |
 | Wire routing separation | `make test-wire-routing-separation` (the `test-wire-routing-separation` recipe in `Makefile`) | Routing-separation probes observed on the wire |
-| Wire properties | `make test-wire-properties` (the `test-wire-properties` recipe in `Makefile`) | IPv6 transit plus a DF/1500-byte probe that accepts either PMTUD feedback or ordinary delivery (a passing run does not necessarily exercise reflection), through the local Incus hosts (see the PMTUD Reflection and Dual-Stack IPv6 Transit sections in `test/incus/test-wire-properties.sh`) |
+| Wire properties | `make test-wire-properties` (the `test-wire-properties` recipe in `Makefile`) | On-wire PMTUD ICMPv4 Type 3 Code 4 reflection against a temporarily lowered egress hop MTU (restored on exit; rejects plain echo reply, local EMSGSIZE, and silent drop) plus dual-stack IPv6 transit and inbound ICMPv6 checksum integrity through local Incus hosts (NPTv6 remains deferred per `docs/firewall-validation-harness-design.md` §10; see `test/incus/test-wire-properties.sh`; hermetic selftest via `make test-wire-properties-lib`) |
 | Connectivity smoke | `make test-connectivity` (the `test-connectivity` recipe in `Makefile`) | Cross-zone policy permit + SNAT (IPv4/IPv6) and cluster session sync |
 
 ### HA continuity and NAT failover gates

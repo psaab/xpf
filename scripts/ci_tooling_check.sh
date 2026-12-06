@@ -173,6 +173,8 @@ scripts/git-hooks/install.sh
 test/incus/ha-smoke-iperf-lib.sh
 scripts/tracked-artefact-census.sh
 scripts/tracked-artefact-census-selftest.sh
+test/incus/test-wire-properties.sh
+test/incus/test-wire-properties-selftest.sh
 "
 
 sh_ran=0

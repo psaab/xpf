@@ -55,14 +55,14 @@ a string, never just an exit code); `make harness-compare`,
 
 All run via `make CLUSTER_ENV=<env> test-<name>` and record to the
 ledger. Most also have a `*-lib` selftest target (hermetic, no cluster);
-`test-connectivity`, `test-restart-connectivity`, and
-`test-wire-properties` have none.
+`test-connectivity` and `test-restart-connectivity` have none
+(`test-wire-properties` has `test-wire-properties-lib`).
 
 | Gate target | Script | Proves |
 | --- | --- | --- |
 | `test-connectivity` | `test/incus/test-connectivity.sh` | End-to-end smoke: xpfd health, same-subnet and cross-zone ping v4/v6, VRF-aware |
 | `test-restart-connectivity` | `test/incus/test-restart-connectivity.sh` | Connectivity survives daemon/VM restart |
-| `test-wire-properties` | `test/incus/test-wire-properties.sh` | On-the-wire frame properties of forwarded traffic |
+| `test-wire-properties` | `test/incus/test-wire-properties.sh` | On-wire PMTUD ICMPv4 reflection (Type 3 Code 4 against a temporarily lowered egress MTU, restored on exit) and dual-stack IPv6 transit with inbound ICMPv6 checksum integrity (NPTv6 deferred to `nptv6-host` per `firewall-validation-harness-design.md` §10) |
 | `test-wire-zone-matrix` | `test/incus/wire-zone-matrix.sh` | Zone-pair allow/deny matrix (trust→untrust ALLOW, untrust→trust BLOCK, trust→trust ALLOW) |
 | `test-wire-policy-deny` | `test/incus/wire-policy-deny.sh` | Policy deny actually drops, with counters |
 | `test-wire-hostinbound-deny` | `test/incus/wire-hostinbound-deny.sh` | Host-inbound traffic denied where not permitted |

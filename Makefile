@@ -80,7 +80,7 @@ clean_cargo_verdict := $(or $(firstword $(clean_cargo_verdict)),remove)
 
 # eBPF compilation flags
 .PHONY: test-git-leg
-.PHONY: all generate generate-userspace-xdp build-userspace-xdp build build-ctl build-userspace-dp build-userspace-dp-debug-log check-userspace-dt-needed proto install clean test test-go test-rust test-miri miri-census test-miri-census-lib test-race-dp audit-check test-connectivity test-connectivity-mtr-selftest test-wire-properties test-failover test-rolling-upgrade test-double-failover test-active-active test-stress-failover test-ha-crash test-member-shim-loss test-chained-crash test-private-rg test-restart-connectivity test-harness-ledger-lib harness-compare harness-compare-all harness-coverage harness-ledger-lint test-wire-routing-separation test-wire-routing-separation-lib test-failover-clock-lib test-ha-assurance-lib test-failover-client-lib clippy-rust
+.PHONY: all generate generate-userspace-xdp build-userspace-xdp build build-ctl build-userspace-dp build-userspace-dp-debug-log check-userspace-dt-needed proto install clean test test-go test-rust test-miri miri-census test-miri-census-lib test-race-dp audit-check test-connectivity test-connectivity-mtr-selftest test-wire-properties test-wire-properties-lib test-failover test-rolling-upgrade test-double-failover test-active-active test-stress-failover test-ha-crash test-member-shim-loss test-chained-crash test-private-rg test-restart-connectivity test-harness-ledger-lib harness-compare harness-compare-all harness-coverage harness-ledger-lint test-wire-routing-separation test-wire-routing-separation-lib test-failover-clock-lib test-ha-assurance-lib test-failover-client-lib clippy-rust
 
 all: generate build build-ctl
 
@@ -2034,11 +2034,15 @@ perf-matrix-lib:
 test-connectivity-mtr-selftest:
 	./test/incus/connectivity-mtr-selftest.sh
 
-# On-wire properties test (PMTUD reflection + NPTv6 checksum neutrality)
+# On-wire properties test (PMTUD ICMPv4 reflection + dual-stack IPv6 transit; NPTv6 deferred per docs/firewall-validation-harness-design.md §10)
 test-wire-properties:
 	./test/incus/harness-result.sh run \
 		--gate test-wire-properties --adapter smoke-cells --env $(HARNESS_ENV) --hermetic \
 		-- ./test/incus/test-wire-properties.sh
+
+# Hermetic selftest for test-wire-properties.sh (PMTUD reflection oracle, MTU restore trap, IPv6 checksum check)
+test-wire-properties-lib:
+	./test/incus/test-wire-properties-selftest.sh
 
 # Cluster failover test (iperf3 through reboot — requires cluster + iperf3 server)
 test-failover:

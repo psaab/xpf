@@ -1,6 +1,6 @@
 # test/incus — Incus cluster harnesses
 
-Index for the 207 tracked files here (206 pre-existing + this README): cluster/measurement harnesses,
+Index for the 208 tracked files here (207 pre-existing + this README): cluster/measurement harnesses,
 sourced libraries, hermetic self-tests, Python modules and their tests,
 cluster definitions, and fixtures. Nothing in this directory moves when
 this index changes; every census below keys on the paths listed here.
@@ -69,10 +69,10 @@ is right and this table needs an edit in the same change.
 
 | Layer | Files |
 |---|---|
-| Shell, total | 129 `*.sh` = 65 runnable + 23 libraries + 41 self-tests (next rows; the harness census also sweeps in `test/{daemon,fabricsegment,mutation,nftables,routing}/*.sh` and `scripts/userspace-*.sh`: 81 runnable = 56 reached + 25 declared; see the note under the reached/declared lists) |
+| Shell, total | 130 `*.sh` = 65 runnable + 23 libraries + 42 self-tests (next rows; the harness census also sweeps in `test/{daemon,fabricsegment,mutation,nftables,routing}/*.sh` and `scripts/userspace-*.sh`: 81 runnable = 56 reached + 25 declared; see the note under the reached/declared lists) |
 | Runnable shell | 65 = 64 harnesses + `harness-result.sh` (the envelope) |
 | Sourced shell libraries | 23 — all named in `LIBRARIES` in `scripts/harness-census.sh` (`active-fw.sh`, `cluster-cell.sh`, `cluster-env.sh`, `cluster-lock.sh`, `cos-apply-lib.sh`, `deploy-lib.sh`, `fbf-steering-lib.sh`, `failover-client-lib.sh`, `failover-clock-lib.sh`, `failover-journal-lib.sh`, `ha-assurance-lib.sh`, `ha-smoke-iperf-lib.sh`, `host-inbound-lib.sh`, `iperf-throughput-lib.sh`, `mouse-elephant-lib.sh`, `newflow-ceiling-lib.sh`, `private-rg-lib.sh`, `screen-probe-lib.sh`, `stress-failover-lib.sh`, `target-services.sh`, `v6-na-recovery-lib-12495.sh`, `wire-config-snapshot-lib.sh`, `wire-gate-lib.sh`) |
-| Hermetic shell self-tests | 41 `*-selftest.sh`, listed below |
+| Hermetic shell self-tests | 42 `*-selftest.sh`, listed below |
 | Python | 59 = 27 tests (`*_test.py`, `test_*.py`) + 32 modules/helpers (incl. `unittest_shim.py`, `wire-routing-separation-temporal-selftest.py`) |
 | Cluster defs & fixtures | 26 tracked files that are neither `*.sh` nor `*.py` outside the Rust crates (listed under Non-code files) |
 | Rust crates | `cold-path-flooder/` (`Cargo.toml`, `Cargo.lock`, `src/main.rs`, `.gitignore`), `newflow-gen/` (same four) |
@@ -130,9 +130,9 @@ DIAGNOSTIC (17: 12 under `test/incus/` + 5 under `scripts/`) —
 `scripts/userspace-perf-compare.sh`, `scripts/userspace-phase-cycle.sh`;
 LAB-ONLY (1) — `test-v6-na-recovery-12495.sh`.
 
-That accounts for every `*.sh` here and in the census: 45 reached + 20 declared + 23 named `LIBRARIES` + 41 self-tests = 129 `*.sh` under `test/incus/`, and adding the 11 reached harnesses under `test/{daemon,fabricsegment,mutation,nftables,routing}/` plus the 5 declared `scripts/userspace-*.sh` yields the live census total of 81 runnable harnesses (56 reached, 25 declared).
+That accounts for every `*.sh` here and in the census: 45 reached + 20 declared + 23 named `LIBRARIES` + 42 self-tests = 130 `*.sh` under `test/incus/`, and adding the 11 reached harnesses under `test/{daemon,fabricsegment,mutation,nftables,routing}/` plus the 5 declared `scripts/userspace-*.sh` yields the live census total of 81 runnable harnesses (56 reached, 25 declared).
 
-### Hermetic shell self-tests (41)
+### Hermetic shell self-tests (42)
 
 `cluster-build-identity-selftest.sh`, `cluster-cell-selftest.sh`,
 `cluster-env-selftest.sh`, `compare-gate-selftest.sh`,
@@ -153,7 +153,8 @@ That accounts for every `*.sh` here and in the census: 45 reached + 20 declared 
 `private-rg-selftest.sh`, `rss-pin-selftest.sh`,
 `screen-probe-selftest.sh`,
 `selftest-census-selftest.sh`, `stress-failover-selftest.sh`,
-`target-services-selftest.sh`, `v6-na-recovery-12495-selftest.sh`,
+`target-services-selftest.sh`, `test-wire-properties-selftest.sh`,
+`v6-na-recovery-12495-selftest.sh`,
 `vm-target-guard-selftest.sh`,
 `wire-config-snapshot-selftest.sh`, `wire-gate-hermetic-selftest.sh`,
 `with-cluster-selftest.sh`. Registered in `scripts/run-selftests.sh`;

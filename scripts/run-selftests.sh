@@ -252,6 +252,8 @@ scripts/next-deb-version.sh
 scripts/next-deb-version-selftest.sh
 scripts/tracked-artefact-census.sh
 scripts/tracked-artefact-census-selftest.sh
+test/incus/test-wire-properties.sh
+test/incus/test-wire-properties-selftest.sh
 "
 shn_err="${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-selftest-shn.$$"
 for s in $SH_SCRIPTS; do
@@ -596,6 +598,9 @@ run_bash test/incus/wire-routing-separation.sh --selftest
 # --selftest arms need no cluster, lock, or network.
 run_bash test/incus/wire-nat-frag-needed.sh --selftest
 run_bash test/incus/t12-g2-9506.sh --selftest
+# #19549: standalone on-wire properties gate (PMTUD reflection oracle, egress
+# MTU restore trap, and dual-stack IPv6 checksum check) under a fake incus.
+run_bash test/incus/test-wire-properties-selftest.sh
 # #11056: the hermetic wire-gate legs — capture reduction over real tcpdump
 # transcripts, the gates' --fixture modes over measured transcripts, floor
 # binding, and near-miss rejection. --no-live keeps this aggregate
