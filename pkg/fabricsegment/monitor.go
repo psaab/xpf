@@ -39,7 +39,8 @@ type Monitor struct {
 	// wait sleeps out a restart delay, ticking the tracker; false if ctx
 	// ended first. waitTicking in production; tests use a fake clock.
 	wait    func(ctx context.Context, tracker *Tracker, d time.Duration) bool
-	running map[string]*monitored // by Link.key()
+	running map[string]*monitored   // by Link.key()
+	unarmed map[string]*unarmedLink // configured links not armed, by Link.Name (#19554)
 }
 
 type monitored struct {
@@ -47,10 +48,19 @@ type monitored struct {
 	tracker *Tracker
 	cancel  context.CancelFunc
 	// Guarded by Monitor.mu.
-	down      bool      // the sampler stopped and is waiting to restart
-	downSince time.Time // start of the current failure streak
-	lastErr   string
-	streak    bool // an exit has been logged and no stable run followed
+	down            bool      // the sampler stopped and is waiting to restart
+	downSince       time.Time // start of the current failure streak
+	lastErr         string
+	streak          bool // an exit has been logged and no stable run followed
+	peerUnresolved  bool // same link resampled transiently unarmable (#19554)
+	unresolvedSince time.Time
+	unresolvedWhy   string
+}
+
+type unarmedLink struct {
+	link  Link
+	since time.Time
+	why   string
 }
 
 // NewMonitor returns a monitor that starts samplers with sample.
@@ -63,6 +73,7 @@ func NewMonitor(sample sampleFunc) *Monitor {
 		transition: logTransition,
 		wait:       waitTicking,
 		running:    map[string]*monitored{},
+		unarmed:    map[string]*unarmedLink{},
 	}
 }
 
@@ -97,32 +108,119 @@ func SwapDefault(m *Monitor) *Monitor {
 // netdev and BOTH fabric MACs. Without the peer MAC every peer frame would
 // read as foreign, so a link is not armed until the peer resolves.
 func Armable(link Link) bool {
-	return link.ParentIfindex > 0 && len(link.LocalMAC) == 6 && len(link.PeerMAC) == 6 &&
-		!isZeroMAC(link.LocalMAC) && !isZeroMAC(link.PeerMAC)
+	return link.ParentIfindex > 0 && validMAC(link.LocalMAC) && validMAC(link.PeerMAC)
+}
+
+// sameLinkUnresolved reports whether incoming names the same configured
+// fabric link as existing while transiently unarmable (typically a link flap
+// or neighbor flush clearing PeerMAC, or a parent netdev momentarily absent).
+// A different fabric name, parent name, non-zero ifindex, or valid local/peer
+// MAC is a genuine identity change and returns false so Update retires the old
+// tracker (#19554).
+func sameLinkUnresolved(existing, incoming Link) bool {
+	if incoming.Name == "" || incoming.Name != existing.Name || incoming.Parent != existing.Parent {
+		return false
+	}
+	if incoming.ParentIfindex > 0 && incoming.ParentIfindex != existing.ParentIfindex {
+		return false
+	}
+	if validMAC(incoming.LocalMAC) && !macEqual(incoming.LocalMAC, existing.LocalMAC) {
+		return false
+	}
+	if validMAC(incoming.PeerMAC) && !macEqual(incoming.PeerMAC, existing.PeerMAC) {
+		return false
+	}
+	return !Armable(incoming)
+}
+
+func unarmableReason(link Link) string {
+	if link.ParentIfindex <= 0 || !validMAC(link.LocalMAC) {
+		return "fabric parent interface is unavailable"
+	}
+	return "peer fabric MAC is unresolved"
+}
+
+func linkLabel(name, parent string) string {
+	if parent == "" {
+		return name
+	}
+	return fmt.Sprintf("%s (%s)", name, parent)
+}
+
+func nonNegDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 // Update replaces the watched set with links. A link whose identity (parent,
-// either MAC) is unchanged keeps its sampler and its evidence; a changed or
-// removed link's sampler stops and its tracker is retired (a raised alarm
-// logs its clear). Unarmable links are not sampled.
+// either MAC) is unchanged keeps its sampler and its evidence; a previously
+// armed link that resamples transiently unarmable on the same parent (for
+// example PeerMAC cleared by a link flap or neighbor flush) retains its
+// sampler, tracker, and AlarmHold evidence while surfacing an unresolved
+// status warning until the peer resolves or the link is re-keyed/removed
+// (#19554). A changed or removed link's sampler stops and its tracker is
+// retired (a raised alarm logs its clear). Configured links that are not yet
+// armable are not sampled, and are reported as unwatched in Alarms.
 func (m *Monitor) Update(links []Link) {
 	if m == nil {
 		return
 	}
 	want := map[string]Link{}
+	wantNames := map[string]struct{}{}
+	unresolvedByName := map[string]Link{}
 	for _, link := range links {
 		if Armable(link) {
 			want[link.key()] = link
+			if link.Name != "" {
+				wantNames[link.Name] = struct{}{}
+			}
+			continue
+		}
+		if link.Name != "" {
+			unresolvedByName[link.Name] = link
 		}
 	}
+	for name := range wantNames {
+		delete(unresolvedByName, name)
+	}
+
+	type unresolvedEdge struct {
+		link       Link
+		unresolved bool
+		why        string
+	}
 	var retired []*monitored
+	var edges []unresolvedEdge
+
 	m.mu.Lock()
+	now := m.now()
+	preserved := map[string]struct{}{}
 	for key, mon := range m.running {
-		if _, ok := want[key]; !ok {
-			mon.cancel()
-			delete(m.running, key)
-			retired = append(retired, mon)
+		if _, ok := want[key]; ok {
+			if mon.peerUnresolved {
+				mon.peerUnresolved = false
+				mon.unresolvedSince = time.Time{}
+				mon.unresolvedWhy = ""
+				edges = append(edges, unresolvedEdge{link: mon.link, unresolved: false})
+			}
+			continue
 		}
+		if incoming, ok := unresolvedByName[mon.link.Name]; ok && sameLinkUnresolved(mon.link, incoming) {
+			why := unarmableReason(incoming)
+			if !mon.peerUnresolved {
+				mon.peerUnresolved = true
+				mon.unresolvedSince = now
+				edges = append(edges, unresolvedEdge{link: mon.link, unresolved: true, why: why})
+			}
+			mon.unresolvedWhy = why
+			preserved[mon.link.Name] = struct{}{}
+			continue
+		}
+		mon.cancel()
+		delete(m.running, key)
+		retired = append(retired, mon)
 	}
 	for key, link := range want {
 		if _, ok := m.running[key]; ok {
@@ -135,7 +233,30 @@ func (m *Monitor) Update(links []Link) {
 			go m.supervise(ctx, mon)
 		}
 	}
+	nextUnarmed := make(map[string]*unarmedLink, len(unresolvedByName))
+	for name, link := range unresolvedByName {
+		if _, ok := preserved[name]; ok {
+			continue
+		}
+		why := unarmableReason(link)
+		since := now
+		if prev, ok := m.unarmed[name]; ok && prev.link.Parent == link.Parent && prev.why == why {
+			since = prev.since
+		}
+		nextUnarmed[name] = &unarmedLink{link: link, since: since, why: why}
+	}
+	m.unarmed = nextUnarmed
 	m.mu.Unlock()
+
+	for _, e := range edges {
+		if e.unresolved {
+			slog.Warn("fabric segment: peer resolution lost on armed link; retaining watcher and alarm hold (#19554)",
+				"fabric", e.link.Name, "parent", e.link.Parent, "last_peer_mac", e.link.PeerMAC.String(), "reason", e.why)
+			continue
+		}
+		slog.Info("fabric segment: peer resolution restored on armed link (#19554)",
+			"fabric", e.link.Name, "parent", e.link.Parent, "peer_mac", e.link.PeerMAC.String())
+	}
 	for _, mon := range retired {
 		mon.tracker.Retire("fabric link identity changed or removed")
 	}
@@ -258,31 +379,78 @@ func (m *Monitor) ObserveUnstampedIngressDrops(dropsByParent map[string]uint64) 
 }
 
 // Alarms returns the operator-facing lines, ordered by link name: a raised
-// alarm, and a "watcher not running" line for a link whose sampler is down
-// (an unwatched link must not read as a clean one).
+// alarm, a "watcher not running" line for a link whose sampler is down or not
+// yet armed, and an unresolved-peer warning for an armed link holding its last
+// known peer across a transient neighbor flush (an unwatched or unresolved link
+// must not read as a clean one).
 func (m *Monitor) Alarms() []string {
 	if m == nil {
 		return nil
 	}
 	type row struct {
-		mon       *monitored
-		down      bool
-		downSince time.Time
-		lastErr   string
+		name            string
+		parent          string
+		mon             *monitored
+		down            bool
+		downSince       time.Time
+		lastErr         string
+		peerUnresolved  bool
+		unresolvedSince time.Time
+		unresolvedWhy   string
+		unarmed         bool
+		unarmedSince    time.Time
+		unarmedWhy      string
 	}
 	m.mu.Lock()
-	rows := make([]row, 0, len(m.running))
+	rows := make([]row, 0, len(m.running)+len(m.unarmed))
 	for _, mon := range m.running {
-		rows = append(rows, row{mon: mon, down: mon.down, downSince: mon.downSince, lastErr: mon.lastErr})
+		rows = append(rows, row{
+			name:            mon.link.Name,
+			parent:          mon.link.Parent,
+			mon:             mon,
+			down:            mon.down,
+			downSince:       mon.downSince,
+			lastErr:         mon.lastErr,
+			peerUnresolved:  mon.peerUnresolved,
+			unresolvedSince: mon.unresolvedSince,
+			unresolvedWhy:   mon.unresolvedWhy,
+		})
+	}
+	for _, u := range m.unarmed {
+		rows = append(rows, row{
+			name:         u.link.Name,
+			parent:       u.link.Parent,
+			unarmed:      true,
+			unarmedSince: u.since,
+			unarmedWhy:   u.why,
+		})
 	}
 	now := m.now()
 	m.mu.Unlock()
-	sort.Slice(rows, func(i, j int) bool { return rows[i].mon.link.Name < rows[j].mon.link.Name })
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].name != rows[j].name {
+			return rows[i].name < rows[j].name
+		}
+		if rows[i].parent != rows[j].parent {
+			return rows[i].parent < rows[j].parent
+		}
+		return !rows[i].unarmed && rows[j].unarmed
+	})
 	var out []string
 	for _, r := range rows {
+		if r.unarmed {
+			ago := nonNegDuration(now.Sub(r.unarmedSince)).Round(time.Second)
+			out = append(out, fmt.Sprintf("fabric link %s: the fabric-segment watcher is not running (%s for %s); non-peer source MACs on this link are not being watched until peer resolves (#19554)",
+				linkLabel(r.name, r.parent), r.unarmedWhy, ago))
+			continue
+		}
 		if r.down {
 			out = append(out, fmt.Sprintf("fabric link %s (%s): the fabric-segment watcher is not running (down %s: %s); non-peer source MACs on this link are not being watched, retrying (#18719)",
-				r.mon.link.Name, r.mon.link.Parent, now.Sub(r.downSince).Round(time.Second), strings.TrimSpace(r.lastErr)))
+				r.mon.link.Name, r.mon.link.Parent, nonNegDuration(now.Sub(r.downSince)).Round(time.Second), strings.TrimSpace(r.lastErr)))
+		} else if r.peerUnresolved {
+			ago := nonNegDuration(now.Sub(r.unresolvedSince)).Round(time.Second)
+			out = append(out, fmt.Sprintf("fabric link %s: %s (for %s); retaining watcher on last known peer %s and preserving alarm evidence until peer resolves (#19554)",
+				linkLabel(r.name, r.parent), r.unresolvedWhy, ago, r.mon.link.PeerMAC))
 		}
 		if line := r.mon.tracker.Alarm(now); line != "" {
 			out = append(out, line)

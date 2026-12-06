@@ -409,6 +409,10 @@ func macEqual(a, b net.HardwareAddr) bool {
 	return true
 }
 
+func validMAC(m net.HardwareAddr) bool {
+	return len(m) == 6 && !isZeroMAC(m)
+}
+
 func isZeroMAC(m net.HardwareAddr) bool {
 	for _, b := range m {
 		if b != 0 {

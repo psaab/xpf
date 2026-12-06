@@ -1584,7 +1584,16 @@ constraint reminder in the #18719 sense (`docs/config-schema.md`,
   - **Down/up.** An admin down/up of the parent (or a bind while it is down)
     reports ENETDOWN once on the bound socket, and the kernel re-hooks the
     socket when the parent comes back. The reader treats ENETDOWN as
-    transient and keeps reading.
+    transient and keeps reading. Across a transient neighbor flush or
+    carrier flap where `SyncFabricState` resamples the same configured
+    fabric parent with an unresolved peer MAC (including from the sibling
+    slot's refresh in dual-fabric clusters, #19554), `Monitor.Update`
+    retains the armed sampler, tracker, 15-minute `AlarmHold` evidence, and
+    unstamped-ingress baseline while emitting an unresolved-peer status
+    warning until the peer resolves (or the link genuinely changes identity
+    or is removed). Configured fabric links that have not yet resolved a
+    peer MAC are likewise reported as unwatched in `Monitor.Alarms` rather
+    than reading clean.
   - **Unregister.** An UNREGISTERED parent also reports ENETDOWN, but the
     kernel unbinds the socket (ifindex -1) and never re-hooks it, and a
     parent deleted while down unbinds it silently. So on every ENETDOWN and
