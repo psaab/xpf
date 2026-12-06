@@ -27,8 +27,9 @@
 //! (a disjoint `ScreenState` field) stays in the caller as PHASE 0; #9945
 //! validated hits still charge the aggregate and per-destination state.
 
-use rustc_hash::FxHashMap;
 use std::net::IpAddr;
+
+use super::dst_ttl_map::BoundedDstTtlMap;
 
 use super::packet::{PROTO_ICMP, PROTO_ICMPV6, PROTO_UDP, ScreenPacketInfo, ScreenProfile};
 use super::rate::{RateCounter, TokenBucket};
@@ -114,10 +115,15 @@ pub(super) struct ZoneScreenState {
     syn_cookie_ack_attempt_sketch: Option<SynRateSketch<TokenBucket>>,
 
     pub(super) syn_cookie_active_until_secs: u64,
-    /// #14635 per-(dst,port) cookie activation; bounded, perishable.
-    pub(super) syn_cookie_active_per_dst: FxHashMap<(IpAddr, u16), u64>,
-    /// #14635 per-(dst,port) alarm cadence.
-    syn_alarm_last_emit_per_dst: FxHashMap<(IpAddr, u16), u64>,
+    /// #14635/#19242 per-(dst,port) cookie activation; fixed-capacity O(1) TTL
+    /// table, pre-allocated iff `syn_cookie && syn_flood_threshold > 0 && !alarm_without_drop`.
+    pub(super) syn_cookie_active_per_dst: Option<BoundedDstTtlMap>,
+    /// #14635/#19242 per-(dst,port) enforce-mode alarm cadence; fixed-capacity
+    /// O(1) TTL table, pre-allocated iff `syn_flood_threshold > 0 &&
+    /// syn_flood_alarm_threshold > 0 && syn_flood_alarm_threshold < syn_flood_threshold &&
+    /// !alarm_without_drop` (`over_alarm && !over_attack` is unreachable when
+    /// `alarm_threshold >= attack_threshold`, including the Junos default).
+    pub(super) syn_alarm_last_emit_per_dst: Option<BoundedDstTtlMap>,
     /// #3607 standby SYN-cookie ACK validation budget (`TokenBucket`).
     pub(super) syn_cookie_standby_ack_counter: TokenBucket,
     /// #9902 F-023 flood-ACTIVE SYN-cookie ACK validation budget (`TokenBucket`).
@@ -203,6 +209,14 @@ impl ZoneScreenState {
         let syn_src_sketch = (profile.syn_flood_src_threshold > 0).then(SynRateSketch::for_src);
         let syn_cookie_ack_attempt_sketch =
             profile.syn_cookie.then(SynRateSketch::for_flood_dst);
+        let syn_cookie_active_per_dst =
+            (profile.syn_cookie && profile.syn_flood_threshold > 0 && !profile.alarm_without_drop)
+                .then(BoundedDstTtlMap::new);
+        let syn_alarm_last_emit_per_dst = (profile.syn_flood_threshold > 0
+            && profile.syn_flood_alarm_threshold > 0
+            && profile.syn_flood_alarm_threshold < profile.syn_flood_threshold
+            && !profile.alarm_without_drop)
+            .then(BoundedDstTtlMap::new);
         Self {
             profile,
             icmp_counter: TokenBucket::default(),
@@ -217,8 +231,8 @@ impl ZoneScreenState {
             syn_src_sketch,
             syn_cookie_ack_attempt_sketch,
             syn_cookie_active_until_secs: 0,
-            syn_cookie_active_per_dst: FxHashMap::default(),
-            syn_alarm_last_emit_per_dst: FxHashMap::default(),
+            syn_cookie_active_per_dst,
+            syn_alarm_last_emit_per_dst,
             syn_cookie_standby_ack_counter: TokenBucket::default(),
             syn_cookie_active_ack_counter: TokenBucket::default(),
             syn_cookie_profile_gen: 0,
@@ -310,13 +324,52 @@ impl ZoneScreenState {
         );
         if self.profile.syn_flood_alarm_threshold == 0 {
             self.syn_alarm_last_emit_sec = u64::MAX;
-            self.syn_alarm_last_emit_per_dst.clear();
         }
+        reconcile_flood_sketch(
+            &mut self.syn_alarm_last_emit_per_dst,
+            self.profile.syn_flood_threshold > 0
+                && self.profile.syn_flood_alarm_threshold > 0
+                && self.profile.syn_flood_alarm_threshold < self.profile.syn_flood_threshold
+                && !self.profile.alarm_without_drop,
+            BoundedDstTtlMap::new,
+        );
 
         // #9425 member 2 and #12876 — see the doc comment above.
+        let want_cookie_per_dst = self.profile.syn_cookie
+            && self.profile.syn_flood_threshold > 0
+            && !self.profile.alarm_without_drop;
         if self.profile.alarm_without_drop || activation_slice_changed {
             self.syn_cookie_active_until_secs = 0;
-            self.syn_cookie_active_per_dst.clear();
+        }
+        reconcile_flood_sketch(
+            &mut self.syn_cookie_active_per_dst,
+            want_cookie_per_dst,
+            BoundedDstTtlMap::new,
+        );
+        // Clear in place ONLY when the table survived reconciliation (avoid a
+        // redundant 32 KiB bucket-array fill immediately before dropping to None).
+        if activation_slice_changed
+            && let Some(map) = self.syn_cookie_active_per_dst.as_mut()
+        {
+            map.clear();
+        }
+    }
+
+    /// #14635/#19242: true iff SYN cookies are locally active for `dst_key` at
+    /// `now_secs`. Honours the legacy zone-wide latch ONLY when no per-key
+    /// entry has been recorded (forced-latch test seams with no live flood).
+    #[inline]
+    pub(super) fn is_syn_cookie_active_for_dst(
+        &self,
+        dst_key: (IpAddr, u16),
+        now_secs: u64,
+    ) -> bool {
+        match self.syn_cookie_active_per_dst.as_ref() {
+            Some(map) => {
+                map.is_active(&dst_key, now_secs)
+                    || (map.is_empty() && self.syn_cookie_active_until_secs > now_secs)
+            }
+            None => self.syn_cookie_active_until_secs > now_secs,
         }
     }
     /// #13952/#14324: consume one post-MAC FAILED ACK attempt for
@@ -524,17 +577,14 @@ impl ZoneScreenState {
                     return SynFloodGate::DropAggregate;
                 }
                 if !alarm_without_drop {
-                    // #14635: activate cookies PER KEY. The zone latch is
-                    // retained as the legacy/secondary state read by forced
-                    // test seams and the #13699 latch assertion; live ACK
-                    // and per-source decisions key on the per-dst map below,
-                    // so this latch no longer widens enforcement zone-wide.
+                    // #14635/#19242: activate cookies PER KEY in strict O(1)
+                    // with zero packet-path scans or heap allocations. The zone
+                    // latch is retained as the legacy/secondary state read by
+                    // forced test seams and the #13699 latch assertion; live
+                    // ACK and per-source decisions key on the per-dst table.
                     let until = now_secs.saturating_add(SynCookieCodec::EPOCH_SECS);
-                    self.syn_cookie_active_per_dst.retain(|_, v| *v > now_secs);
-                    if self.syn_cookie_active_per_dst.len() < 4096
-                        || self.syn_cookie_active_per_dst.contains_key(&dst_key)
-                    {
-                        self.syn_cookie_active_per_dst.insert(dst_key, until);
+                    if let Some(map) = self.syn_cookie_active_per_dst.as_mut() {
+                        map.upsert(dst_key, now_secs, until);
                     }
                     self.syn_cookie_active_until_secs =
                         self.syn_cookie_active_until_secs.max(until);
@@ -575,22 +625,13 @@ impl ZoneScreenState {
                     self.syn_alarm_last_emit_sec = now_secs;
                     alarm_raised = true;
                 }
-            } else {
-                let last = self
-                    .syn_alarm_last_emit_per_dst
-                    .get(&dst_key)
-                    .copied()
-                    .unwrap_or(u64::MAX);
-                if last != now_secs {
-                    self.syn_alarm_last_emit_per_dst
-                        .retain(|_, v| *v >= now_secs.saturating_sub(1));
-                    if self.syn_alarm_last_emit_per_dst.len() < 4096
-                        || self.syn_alarm_last_emit_per_dst.contains_key(&dst_key)
-                    {
-                        self.syn_alarm_last_emit_per_dst.insert(dst_key, now_secs);
-                    }
-                    alarm_raised = true;
-                }
+            } else if let Some(map) = self.syn_alarm_last_emit_per_dst.as_mut() {
+                // #19242: O(1) per-key 1s cadence. When all 4096 slots hold
+                // live alarms from `now_secs`, suppress additional emissions
+                // rather than running a full retain() or raising per-packet
+                // alarms for overflow keys.
+                let until = now_secs.saturating_add(1);
+                alarm_raised = map.activate_if_inactive(dst_key, now_secs, until);
             }
         }
         // Per-source skip keys on THIS destination only (plus audit mode,
@@ -598,12 +639,7 @@ impl ZoneScreenState {
         // per-source protection for unrelated services (#14635).
         let cookie_active = syn_cookie
             && !alarm_without_drop
-            && (self
-                .syn_cookie_active_per_dst
-                .get(&dst_key)
-                .is_some_and(|&u| u > now_secs)
-                || (self.syn_cookie_active_per_dst.is_empty()
-                    && self.syn_cookie_active_until_secs > now_secs));
+            && self.is_syn_cookie_active_for_dst(dst_key, now_secs);
         if syn_src_threshold > 0
             && !validated_client
             && !cookie_active

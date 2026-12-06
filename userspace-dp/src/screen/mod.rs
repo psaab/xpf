@@ -180,6 +180,7 @@ use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod dst_ttl_map;
 mod extract;
 mod packet;
 mod rate;
@@ -1543,18 +1544,13 @@ impl ScreenState {
         if (flags & TCP_ACK) == 0 || (flags & TCP_SYN) != 0 {
             return SynCookieAckVerdict::NotApplicable;
         }
-        // #14635: cookie activity is per (dst,port). A zone latch forced by
-        // test seams still counts, but a latch armed by one flooded service
+        // #14635/#19242: cookie activity is per (dst,port). A zone latch forced
+        // by test seams still counts, but a latch armed by one flooded service
         // must not drop ACKs for other services: only honour the zone latch
         // when this service's own key is also active, or when no per-key
         // entry exists at all (forced-latch seam with no live flood).
-        let per_dst_active = zstate
-            .syn_cookie_active_per_dst
-            .get(&(pkt.dst_ip, pkt.dst_port))
-            .is_some_and(|&u| u > now_secs);
-        let locally_active = per_dst_active
-            || (zstate.syn_cookie_active_per_dst.is_empty()
-                && zstate.syn_cookie_active_until_secs > now_secs);
+        let locally_active =
+            zstate.is_syn_cookie_active_for_dst((pkt.dst_ip, pkt.dst_port), now_secs);
         let zone_tag = zstate.syn_cookie_zone_tag;
         if is_closing(flags) {
             return if locally_active {
@@ -1779,3 +1775,6 @@ mod tests_14129_chained_frag;
 #[cfg(test)]
 #[path = "tests_16007_tiny_frag.rs"]
 mod tests_16007_tiny_frag;
+#[cfg(test)]
+#[path = "tests_19242_syn_flood_gate.rs"]
+mod tests_19242_syn_flood_gate;
