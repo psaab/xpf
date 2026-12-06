@@ -352,12 +352,17 @@ External only: `github.com/insomniacslk/dhcp`, `github.com/vishvananda/netlink`.
   the next daemon process re-adopts an unexpired lease whose kernel
   address is still present, renders it in the startup apply, and resumes
   in the renewal cycle (v4 RENEWING REQUEST / v6 RENEW) instead of
-  DISCOVER/SOLICIT. Expired or kernel-missing leases are discarded (and
-  their state file removed); NAK/NoBinding/expiry delete the persisted
-  state. `force-discover` opts the resumed v4 client out of the RENEW
-  (a full DORA runs; the adopted lease only bridges rendering). Only an
-  explicit stop — `Reconcile` removal/option change, `Renew`, `StopAll` —
-  cancels a client.
+  DISCOVER/SOLICIT. Expired, kernel-missing, or identity-mismatched
+  leases are discarded (and their state file removed); since #19263 every
+  persisted lease records `boot_id`, `machine_id`, and (for v6)
+  `client_duid` so address-less PD-only and stateless leases cannot cross
+  a reboot, zeroize machine-id rotation, or DUID clear/rotation.
+  NAK/NoBinding/expiry delete the persisted state. `force-discover` opts
+  the resumed v4 client out of the RENEW (a full DORA runs; the adopted
+  lease only bridges rendering). Only an explicit stop — `Reconcile`
+  removal/option change, `Renew`, `StopAll`, `FenceForReset` — cancels a
+  client (`FenceForReset` stops clients and drains/blocks lease and DUID
+  disk writes before zeroize without stripping live management addresses).
 - The lease-change callback is debounced 2 seconds to avoid floods during
   config apply. **That 2s is long enough to outlive daemon shutdown's only
   apply drain (#6788):** the callback re-enters a full config apply, so a lease

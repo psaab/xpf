@@ -102,6 +102,10 @@ const (
 //     (#10769 d05-F6). The daemon persists DUIDs in Dir(configFile), i.e.
 //     this root; a surviving DUID lets the next tenant's DHCPv6 server
 //     correlate the box with the prior tenant's leases.
+//   - dhcp-lease-*              — the DHCP client's durable per-interface
+//     v4/v6 lease files (#19263). Leaving them behind exposes prior-tenant
+//     WAN/DHCP metadata and allows address-less DHCPv6-PD leases to be
+//     re-adopted after zeroize.
 //
 // Removal is KEY-FIRST and DURABLY ordered (#4576/#5197): master.key is deleted
 // before the encrypted DB body AND the key unlink is fsynced (.configdb) before

@@ -500,6 +500,7 @@ func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
 		d.store.QuiesceJournal()
 	}
 	dhcpMayNeedRestore := false
+	dhcpClientsMayNeedRestore := false
 	ipsecMayNeedRestore := false
 	wipeStarted := false
 	wipeSucceeded := false
@@ -526,6 +527,14 @@ func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
 			if ipsecMayNeedRestore {
 				if restoreErr := d.restoreIPsecAfterFailedReset(); restoreErr != nil {
 					errs = append(errs, fmt.Errorf("restore IPsec after failed factory reset: %w", restoreErr))
+				}
+			}
+			if dhcpClientsMayNeedRestore && d.dhcp != nil && !wipeSucceeded && !d.dhcpClientsWipeSucceeded.Load() {
+				d.dhcp.UnfenceForReset()
+				if d.store != nil {
+					if cfg := d.store.ActiveConfig(); cfg != nil {
+						d.reconcileDHCPClients(cfg)
+					}
 				}
 			}
 			if dhcpMayNeedRestore {
@@ -573,6 +582,14 @@ func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
 	if err := d.quiesceDHCPForReset(); err != nil {
 		return resetFailed(fmt.Errorf("quiesce DHCP for factory reset: %w", err))
 	}
+	// #19263: stop and fence DHCPv4/DHCPv6 clients and their durable lease/DUID
+	// writers BEFORE the wipe erases <config-root>/dhcp-lease-* and
+	// dhcpv6-duid-*. Runs under applySem and outside ddnsResetMu so an active
+	// renewal racing zeroize cannot recreate erased lease files post-wipe.
+	if d.dhcp != nil {
+		dhcpClientsMayNeedRestore = true
+		d.dhcp.FenceForReset()
+	}
 	ipsecMayNeedRestore = d.ipsec != nil
 	if err := d.clearIPsecForReset(); err != nil {
 		return resetFailed(err)
@@ -590,6 +607,7 @@ func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
 	var verifyErr error
 	if wipeErr == nil {
 		wipeSucceeded = true
+		d.dhcpClientsWipeSucceeded.Store(true)
 		d.markFeedShrinkHistoryWipeSucceeded()
 		// The config is gone: stop serving the prior tenant at once rather
 		// than until the process stop ~1s later. Kernel transit is disarmed

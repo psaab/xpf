@@ -1155,6 +1155,13 @@ type Daemon struct {
 	// has fully succeeded, a later failed retry must not resume writers or leave
 	// the terminal reset generation.
 	resetWipeSucceeded atomic.Bool
+	// dhcpClientsWipeSucceeded is sticky once wipe() returns nil inside
+	// factoryReset (#19263): even if post-wipe verification or
+	// FlipResetHandoffClean subsequently fails (leaving resetWipeSucceeded
+	// false), <config-root> is already wiped, so resetFailed and later retries
+	// must never unfence or restart d.dhcp clients and recreate dhcp-lease-* or
+	// dhcpv6-duid-* files.
+	dhcpClientsWipeSucceeded atomic.Bool
 	// applyFenced marks the daemon as SHUTTING DOWN for background config
 	// applies (#6788). The fence is set before DHCP Quiesce and the apply
 	// drain, and never cleared because the process is exiting. The drain

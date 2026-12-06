@@ -290,6 +290,11 @@ func (m *Manager) saveDUID(ifaceName string, duid dhcpv6.DUID) error {
 	if err != nil {
 		return err
 	}
+	m.persistMu.RLock()
+	defer m.persistMu.RUnlock()
+	if m.persistFenced {
+		return errDHCPResetFenced
+	}
 	// Durable creation (#1894 code-r1): the state dir's own entry must
 	// be made durable on first creation or the DUID file can be lost
 	// with the whole directory after a power cut.

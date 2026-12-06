@@ -84,6 +84,10 @@ func (m *Manager) Reconcile(specs []ClientSpec) {
 	var stops []stopEntry
 
 	m.mu.Lock()
+	if m.resetFenced {
+		m.mu.Unlock()
+		return
+	}
 	// Install the desired option state first so fingerprint comparison
 	// below sees the new config identity. Running clients re-read the
 	// option maps mid-cycle, but any client observing changed options

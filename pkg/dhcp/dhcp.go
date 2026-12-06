@@ -5,6 +5,7 @@ package dhcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -559,6 +560,19 @@ type Manager struct {
 	// arms nothing and an already-elapsed timer's callback returns without
 	// dispatching. Guarded by mu.
 	quiesced bool
+	// resetFenced latches the #19263 factory-reset fence: while true, Start /
+	// Renew / Reconcile / AdoptPersistedLeases refuse to start clients or
+	// adopt leases, scheduleRecompile arms nothing, and client teardown skips
+	// kernel address removal so a DHCP management session remains reachable
+	// for the RPC response or failure recovery. Guarded by mu.
+	resetFenced bool
+	// persistMu serializes durable disk writes (persistLease, saveDUID,
+	// deletePersistedLease via RLock) against FenceForReset / UnfenceForReset
+	// (Lock) so in-flight writes drain before wipeConfigDir runs and no post-
+	// wipe write can recreate erased lease or DUID files (#19263). Never
+	// nested with mu.
+	persistMu     sync.RWMutex
+	persistFenced bool
 	// adoptedOnce latches the one-shot boot re-adoption (#16566):
 	// AdoptPersistedLeases runs on every apply via reconcileDHCPClients,
 	// but only the first pass may install persisted leases — a later
@@ -904,6 +918,10 @@ func (m *Manager) AdoptPersistedLeases(specs []ClientSpec) {
 	}
 
 	m.mu.Lock()
+	if m.resetFenced {
+		m.mu.Unlock()
+		return
+	}
 	pruned := m.pruneOrphanLeasesLocked(desired)
 	// Stage DHCPv6 RA/PD metadata for desired v6 specs that Reconcile has not
 	// yet populated into m.v6opts, so startup buildRAConfigs sees re-adopted
@@ -949,14 +967,16 @@ func (m *Manager) AdoptPersistedLeases(specs []ClientSpec) {
 
 	gwChanged := false
 	for _, key := range candidates {
-		lease, pds := m.loadVerifiedPersistedLease(key)
+		lease, pds := m.loadVerifiedPersistedLease(key, desired[key].DUIDType)
 		if lease == nil {
 			continue
 		}
 		m.mu.Lock()
 		installed := false
-		if _, running := m.clients[key]; !running {
-			installed = m.installAdoptedLeaseLocked(key, lease, pds)
+		if !m.resetFenced {
+			if _, running := m.clients[key]; !running {
+				installed = m.installAdoptedLeaseLocked(key, lease, pds)
+			}
 		}
 		m.mu.Unlock()
 		if installed {
@@ -1049,6 +1069,12 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 	key := clientKey{iface: ifaceName, family: af}
 
 	m.mu.Lock()
+	if m.resetFenced {
+		m.mu.Unlock()
+		slog.Info("DHCP: start refused; manager fenced for factory reset",
+			"interface", ifaceName, "family", af)
+		return false
+	}
 	if _, exists := m.clients[key]; exists {
 		m.mu.Unlock()
 		return true
@@ -1067,6 +1093,10 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 		return false
 	}
 	_, alreadyHasLease := m.leases[key]
+	wantDUIDType := ""
+	if af == AFInet6 {
+		wantDUIDType = m.duidTypes[ifaceName]
+	}
 	var (
 		candLease    *Lease
 		candPDs      []DelegatedPrefix
@@ -1081,9 +1111,15 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 		// !exists && desired && m.leases[key] == nil and atomically install
 		// the lease alongside m.clients[key], eliminating lock-drop clobber
 		// and removed-key publication races.
-		candLease, candPDs = m.loadVerifiedPersistedLease(key)
+		candLease, candPDs = m.loadVerifiedPersistedLease(key, wantDUIDType)
 
 		m.mu.Lock()
+		if m.resetFenced {
+			m.mu.Unlock()
+			slog.Info("DHCP: start refused; manager fenced for factory reset during adoption",
+				"interface", ifaceName, "family", af)
+			return false
+		}
 		if _, exists := m.clients[key]; exists {
 			m.mu.Unlock()
 			return true
@@ -1106,10 +1142,11 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 
 	// Use an independent context so DHCP clients are decoupled from the
 	// daemon lifecycle. Only an explicit stop (Reconcile removal, Renew,
-	// StopAll) cancels a client. During graceful restart (SIGTERM), the
-	// process exits without calling StopAll(), so addresses stay on
-	// interfaces for the next daemon to reuse — and, since #16566, the
-	// persisted lease is re-adopted above so routes/DNS/PD survive too.
+	// StopAll, FenceForReset) cancels a client. During graceful restart
+	// (SIGTERM), the process exits without calling StopAll(), so addresses
+	// stay on interfaces for the next daemon to reuse — and, since #16566
+	// (identity-bound since #19263), the persisted lease is re-adopted above
+	// so routes/DNS/PD survive same-boot restarts too.
 	cctx, cancel := context.WithCancel(context.Background())
 	dc := &dhcpClient{
 		cancel:      cancel,
@@ -1200,8 +1237,12 @@ func (m *Manager) finishClient(key clientKey, dc *dhcpClient) {
 		delete(m.delegatedPDs, key.iface)
 		delete(m.deprecatedPDs, key.iface)
 	}
+	fenced := m.resetFenced
 	m.mu.Unlock()
 
+	if fenced {
+		return
+	}
 	if lease != nil {
 		m.deletePersistedLease(key)
 	}
@@ -1323,6 +1364,10 @@ func (m *Manager) withdrawDelegatedPDs(key clientKey, expected *Lease, committed
 	return remaining, changed
 }
 
+// errDHCPResetFenced is returned by Renew and saveDUID while the DHCP manager
+// is fenced for a factory reset (#19263).
+var errDHCPResetFenced = errors.New("DHCP manager fenced for factory reset")
+
 // Renew restarts the DHCP client for the specified interface and address
 // family, causing it to go through a fresh DISCOVER/REQUEST cycle.
 // Returns an error if no DHCP client is running for the interface.
@@ -1332,6 +1377,10 @@ func (m *Manager) Renew(ifaceName string) error {
 	for _, af := range []AddressFamily{AFInet, AFInet6} {
 		key := clientKey{iface: ifaceName, family: af}
 		m.mu.Lock()
+		if m.resetFenced {
+			m.mu.Unlock()
+			return errDHCPResetFenced
+		}
 		dc, exists := m.clients[key]
 		m.mu.Unlock()
 
@@ -1396,6 +1445,71 @@ func (m *Manager) StopAll() {
 	m.mu.Unlock()
 }
 
+// FenceForReset stops all running DHCP clients, blocks new client starts and
+// renewals, and fences + drains durable lease and DUID disk writes (#19263).
+// Called by Daemon.factoryReset under applySem BEFORE the wipe erases
+// <config-root>/dhcp-lease-* and dhcpv6-duid-* so an active renewal racing
+// zeroize cannot recreate erased files post-wipe.
+//
+// Unlike Quiesce, FenceForReset does NOT wait on recompileWG (which may be
+// parked on applySem in onDHCPAddressChange -> deadlock). Unlike StopAll,
+// client cancellation under the reset fence skips kernel address removal and
+// lease-file deletion so a DHCP management link remains reachable for the RPC
+// response and a refused/failed reset remains recoverable via UnfenceForReset.
+func (m *Manager) FenceForReset() {
+	m.mu.Lock()
+	m.resetFenced = true
+	if m.recompileTimer != nil {
+		m.recompileTimer.Stop()
+		m.recompileTimer = nil
+	}
+	clients := make(map[clientKey]*dhcpClient, len(m.clients))
+	for k, v := range m.clients {
+		clients[k] = v
+	}
+	m.mu.Unlock()
+
+	// Fence and drain any in-flight persistLease / saveDUID / deletePersistedLease
+	// before cancelling clients or returning to the wipe. Never nested with m.mu.
+	m.persistMu.Lock()
+	m.persistFenced = true
+	m.persistMu.Unlock()
+
+	for _, dc := range clients {
+		dc.cancel()
+		<-dc.done
+	}
+
+	m.mu.Lock()
+	clear(m.deprecatedPDs)
+	if m.recompileTimer != nil {
+		m.recompileTimer.Stop()
+		m.recompileTimer = nil
+	}
+	m.mu.Unlock()
+}
+
+// UnfenceForReset lifts the factory-reset client and persistence fence after
+// a failed/refused reset so the daemon can reconcile and restart clients
+// cleanly (#19263). Cached in-memory DUIDs are cleared so a partial wipe that
+// already unlinked dhcpv6-duid-* cannot leave m.duids diverging from disk.
+func (m *Manager) UnfenceForReset() {
+	m.persistMu.Lock()
+	m.persistFenced = false
+	m.persistMu.Unlock()
+
+	m.mu.Lock()
+	clear(m.duids)
+	m.resetFenced = false
+	m.mu.Unlock()
+}
+
+func (m *Manager) isResetFenced() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resetFenced
+}
+
 // Close releases the netlink handle.
 func (m *Manager) Close() {
 	if m.nlHandle != nil {
@@ -1413,6 +1527,9 @@ func (m *Manager) Close() {
 // AddrReplace carried no lifetimes, so a missed AddrDel left the WAN
 // address bound forever.
 func (m *Manager) applyAddress(ifaceName string, lease *Lease) error {
+	if m.isResetFenced() {
+		return errDHCPResetFenced
+	}
 	if m.nlHandle == nil {
 		return nil // test-constructed Manager without netlink
 	}
@@ -1439,7 +1556,7 @@ func (m *Manager) applyAddress(ifaceName string, lease *Lease) error {
 
 // removeAddress removes the DHCP address and default route from the interface.
 func (m *Manager) removeAddress(ifaceName string, lease *Lease) {
-	if lease == nil {
+	if lease == nil || m.isResetFenced() {
 		return
 	}
 	if m.nlHandle == nil {
@@ -1563,10 +1680,10 @@ func (m *Manager) scheduleRecompile() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// #6788: once quiesced, arm nothing. Without this a lease event racing
-	// shutdown re-arms the 2s timer after Quiesce stopped it, and the callback
-	// lands after the apply drain — the exact ordering this closes.
-	if m.quiesced {
+	// #6788 / #19263: once quiesced or reset-fenced, arm nothing. Without this
+	// a lease event racing shutdown or zeroize re-arms the 2s timer after the
+	// fence stopped it.
+	if m.quiesced || m.resetFenced {
 		return
 	}
 	if m.recompileTimer != nil {
@@ -1589,7 +1706,7 @@ func (m *Manager) scheduleRecompile() {
 		//     registers. The counter cannot rise from zero concurrently with
 		//     Wait. Same Add/Wait discipline as configstore's archiveWG (#5869).
 		m.mu.Lock()
-		if m.quiesced {
+		if m.quiesced || m.resetFenced {
 			m.mu.Unlock()
 			return
 		}

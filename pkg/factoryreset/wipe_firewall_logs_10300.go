@@ -378,6 +378,10 @@ type Completion struct {
 	// durably so boot repair sweeps it instead of re-deriving the
 	// default from the (by then erased) config. "" when unknown.
 	helperPath string
+	// configDir is the resolved config root whose durable DHCP client lease
+	// artifacts (dhcp-lease-* and crash temps) are re-verified at final
+	// verification (#19263). Populated by performWipeWithLogInventory.
+	configDir string
 }
 
 // wipeComplete is the completion for legacy/test direct wipes with no
@@ -484,6 +488,7 @@ func performWipeWithLogInventory(configDir, configBase, archiveDir string, inv Z
 	// Final verification runs after every leg and immediately before the
 	// markers may clear, so a fence-escaper write that landed after an
 	// early per-leg check fails the wipe here with the boot gate intact.
+	completion.configDir = configDir
 	if err := wipeFinalEraseVerification(completion); err != nil {
 		errs = append(errs, err)
 	}

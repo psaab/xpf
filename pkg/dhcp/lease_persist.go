@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv6"
@@ -50,7 +51,75 @@ type persistedLease struct {
 	Routes       []persistedRoute `json:"routes,omitempty"`
 	ServerID     string           `json:"server_id,omitempty"`
 	ServerDUID   string           `json:"server_duid,omitempty"`
+	ClientDUID   string           `json:"client_duid,omitempty"`
+	BootID       string           `json:"boot_id,omitempty"`
+	MachineID    string           `json:"machine_id,omitempty"`
 	PDs          []persistedPD    `json:"pds,omitempty"`
+}
+
+// Deployment-identity readers for persisted lease binding (#19263).
+// Package vars only so unit tests can simulate a reboot (boot_id change) or
+// zeroize machine-id rotation without mutating host files.
+var (
+	leaseBootIDFn = func() string {
+		return readTrimmedIDFile("/proc/sys/kernel/random/boot_id")
+	}
+	leaseMachineIDFn = func() string {
+		return readTrimmedIDFile("/etc/machine-id")
+	}
+)
+
+func readTrimmedIDFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func currentLeaseBootID() string {
+	if leaseBootIDFn == nil {
+		return ""
+	}
+	return leaseBootIDFn()
+}
+
+func currentLeaseMachineID() string {
+	if leaseMachineIDFn == nil {
+		return ""
+	}
+	return leaseMachineIDFn()
+}
+
+// currentClientDUIDHex returns the hex-encoded bytes of the active DHCPv6
+// client DUID for ifaceName (cached in m.duids or persisted in stateDir),
+// validating against the normalized DUID type (matching getDUID / fingerprintV6,
+// #5855). It never generates or writes a new DUID.
+func (m *Manager) currentClientDUIDHex(ifaceName, wantDUIDType string) (string, bool) {
+	m.mu.Lock()
+	cached := m.duids[ifaceName]
+	if wantDUIDType == "" {
+		wantDUIDType = m.duidTypes[ifaceName]
+	}
+	m.mu.Unlock()
+
+	want := normalizeDUIDType(wantDUIDType)
+	if cached != nil {
+		if actualDUIDType(cached) == want {
+			return hex.EncodeToString(cached.ToBytes()), true
+		}
+	}
+	if m.stateDir == "" {
+		return "", false
+	}
+	persisted, err := m.loadDUID(ifaceName)
+	if err != nil || persisted == nil {
+		return "", false
+	}
+	if actualDUIDType(persisted) != want {
+		return "", false
+	}
+	return hex.EncodeToString(persisted.ToBytes()), true
 }
 
 type persistedRoute struct {
@@ -232,6 +301,10 @@ func (m *Manager) persistLease(key clientKey, lease *Lease) {
 		return
 	}
 	m.mu.Lock()
+	if m.resetFenced {
+		m.mu.Unlock()
+		return
+	}
 	var pds []DelegatedPrefix
 	if key.family == AFInet6 {
 		pds = append(pds, m.delegatedPDs[key.iface]...)
@@ -243,9 +316,22 @@ func (m *Manager) persistLease(key clientKey, lease *Lease) {
 		slog.Warn("DHCP: lease-state path", "interface", key.iface, "err", err)
 		return
 	}
-	data, err := json.Marshal(lease.toPersisted(pds))
+	pl := lease.toPersisted(pds)
+	pl.BootID = currentLeaseBootID()
+	pl.MachineID = currentLeaseMachineID()
+	if key.family == AFInet6 {
+		if duidHex, ok := m.currentClientDUIDHex(key.iface, ""); ok {
+			pl.ClientDUID = duidHex
+		}
+	}
+	data, err := json.Marshal(pl)
 	if err != nil {
 		slog.Warn("DHCP: marshal lease state", "interface", key.iface, "err", err)
+		return
+	}
+	m.persistMu.RLock()
+	defer m.persistMu.RUnlock()
+	if m.persistFenced {
 		return
 	}
 	if err := fsatomic.MkdirAllDurable(m.stateDir, 0755); err != nil {
@@ -268,6 +354,11 @@ func (m *Manager) deletePersistedLease(key clientKey) {
 	if err != nil {
 		return
 	}
+	m.persistMu.RLock()
+	defer m.persistMu.RUnlock()
+	if m.persistFenced {
+		return
+	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		slog.Warn("DHCP: remove lease state", "interface", key.iface, "err", err)
 		return
@@ -278,9 +369,10 @@ func (m *Manager) deletePersistedLease(key clientKey) {
 }
 
 // loadPersistedLease reads and validates one persisted lease. ok=false
-// (with the file removed) when absent, corrupt, expired, or not yet
-// valid; now is passed for testability.
-func (m *Manager) loadPersistedLease(key clientKey, now time.Time) (*Lease, []DelegatedPrefix, bool) {
+// (with the file removed) when absent, corrupt, expired, or its deployment /
+// client identity (boot ID, machine ID, or DHCPv6 client DUID) no longer
+// matches; now is passed for testability.
+func (m *Manager) loadPersistedLease(key clientKey, wantDUIDType string, now time.Time) (*Lease, []DelegatedPrefix, bool) {
 	if m.stateDir == "" {
 		return nil, nil, false
 	}
@@ -311,6 +403,56 @@ func (m *Manager) loadPersistedLease(key clientKey, now time.Time) (*Lease, []De
 	if lease.LeaseTime <= 0 && key.family != AFInet6 {
 		m.deletePersistedLease(key)
 		return nil, nil, false
+	}
+	// #19263: persisted leases are for same-boot graceful restart (#16566) and
+	// must never cross a reboot, appliance machine-id rotation, or DHCPv6
+	// client DUID reset/rotation. Address-less DHCPv6 leases (PD-only and
+	// stateless) have no kernel address for kernelHasAddress to verify, so they
+	// fail closed whenever boot identity or client DUID identity is missing,
+	// unreadable, or changed.
+	curBoot := currentLeaseBootID()
+	if pl.BootID != "" {
+		if curBoot == "" || pl.BootID != curBoot {
+			slog.Info("DHCP: persisted lease boot ID mismatch, discarding",
+				"interface", key.iface, "family", key.family)
+			m.deletePersistedLease(key)
+			return nil, nil, false
+		}
+	} else if !lease.Address.IsValid() {
+		slog.Info("DHCP: address-less persisted lease missing boot ID, discarding",
+			"interface", key.iface, "family", key.family)
+		m.deletePersistedLease(key)
+		return nil, nil, false
+	}
+	curMachine := currentLeaseMachineID()
+	if pl.MachineID != "" {
+		if curMachine == "" || pl.MachineID != curMachine {
+			slog.Info("DHCP: persisted lease machine ID mismatch, discarding",
+				"interface", key.iface, "family", key.family)
+			m.deletePersistedLease(key)
+			return nil, nil, false
+		}
+	} else if !lease.Address.IsValid() && curMachine != "" {
+		slog.Info("DHCP: address-less persisted lease missing machine ID, discarding",
+			"interface", key.iface, "family", key.family)
+		m.deletePersistedLease(key)
+		return nil, nil, false
+	}
+	if key.family == AFInet6 {
+		curDUIDHex, hasCurDUID := m.currentClientDUIDHex(key.iface, wantDUIDType)
+		if pl.ClientDUID != "" {
+			if !hasCurDUID || curDUIDHex != pl.ClientDUID {
+				slog.Info("DHCPv6: persisted lease client DUID mismatch, discarding",
+					"interface", key.iface)
+				m.deletePersistedLease(key)
+				return nil, nil, false
+			}
+		} else if !lease.Address.IsValid() {
+			slog.Info("DHCPv6: address-less persisted lease missing client DUID binding, discarding",
+				"interface", key.iface)
+			m.deletePersistedLease(key)
+			return nil, nil, false
+		}
 	}
 	// Expired finite leases are never re-adopted.
 	if exp := lease.ExpiresAt(); !exp.IsZero() && !now.Before(exp) {
@@ -369,8 +511,8 @@ func (m *Manager) kernelHasAddress(ifaceName string, lease *Lease) bool {
 // Callers install the returned lease atomically under m.mu via
 // installAdoptedLeaseLocked after verifying preconditions (no running client,
 // still desired, no concurrent lease).
-func (m *Manager) loadVerifiedPersistedLease(key clientKey) (*Lease, []DelegatedPrefix) {
-	lease, pds, ok := m.loadPersistedLease(key, time.Now())
+func (m *Manager) loadVerifiedPersistedLease(key clientKey, wantDUIDType string) (*Lease, []DelegatedPrefix) {
+	lease, pds, ok := m.loadPersistedLease(key, wantDUIDType, time.Now())
 	if !ok {
 		return nil, nil
 	}

@@ -304,6 +304,10 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 
 	var depChanged bool
 	m.mu.Lock()
+	if m.resetFenced {
+		m.mu.Unlock()
+		return errDHCPResetFenced
+	}
 	m.leases[key] = lease
 	if applyPDs {
 		oldPDs := m.delegatedPDs[key.iface]
@@ -334,6 +338,10 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 // exchanges, not the independent Router-Solicitation timer.
 func (m *Manager) commitRouterAdvertisementState(key clientKey, lease, prev *Lease) {
 	m.mu.Lock()
+	if m.resetFenced {
+		m.mu.Unlock()
+		return
+	}
 	m.leases[key] = lease
 	m.mu.Unlock()
 	m.persistLease(key, lease)

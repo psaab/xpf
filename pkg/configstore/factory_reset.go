@@ -813,8 +813,11 @@ func canonicalForbiddenAlias(resolved string) string {
 //     key, regenerated on the next boot (#4599).
 //   - dhcpv6-duid-*            — per-interface client identities retained under
 //     the config root (#10769).
-//   - owned editor backups     — backup names for config, journal, DUID, and
-//     rollback artifacts only; unrelated neighboring backups survive (#10769).
+//   - dhcp-lease-*             — per-interface durable DHCPv4/DHCPv6 client
+//     lease files retained under the config root (#19263).
+//   - owned editor backups     — backup names for config, journal, DUID, DHCP
+//     lease, and rollback artifacts only; unrelated neighboring backups survive
+//     (#10769, #19263).
 //   - .config.journal[.N]   — the JSONL audit journal + rotated segments
 //     (prior-tenant commit history; legacy fat lines may carry full config).
 //   - <configBase>          — the LIVE config file, matched by EXACT name (#5768)
@@ -972,6 +975,7 @@ func FactoryResetConfigDirWithSync(configDir, configBase string, syncDir func(st
 			name == ".config.journal" ||
 			strings.HasPrefix(name, ".config.journal.") ||
 			strings.HasPrefix(name, "dhcpv6-duid-") ||
+			strings.HasPrefix(name, "dhcp-lease-") ||
 			isTextRollbackSlot(name, configBase) ||
 			isOwnedFactoryResetBackup(name, configBase) ||
 			fsatomic.IsTempName(name) || isDay0StagedTemp(name) {
@@ -1055,6 +1059,7 @@ func isOwnedFactoryResetBackup(name, configBase string) bool {
 		stem == ".config.journal" ||
 		strings.HasPrefix(stem, ".config.journal.") ||
 		strings.HasPrefix(stem, "dhcpv6-duid-") ||
+		strings.HasPrefix(stem, "dhcp-lease-") ||
 		isTextRollbackSlot(stem, configBase)
 }
 

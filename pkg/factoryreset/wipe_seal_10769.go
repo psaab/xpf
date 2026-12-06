@@ -579,8 +579,18 @@ func verifyHelperStateAtFinalVerification(path string) error {
 	return errors.Join(errs...)
 }
 
+// isDHCPClientArtifactName reports whether name is a durable DHCP client lease
+// or DHCPv6 client DUID file, an editor backup of one, or a crash-leaked
+// fsatomic temp for one under the config root (#19263).
+func isDHCPClientArtifactName(name string) bool {
+	return strings.HasPrefix(name, "dhcp-lease-") ||
+		strings.HasPrefix(name, "dhcpv6-duid-") ||
+		((strings.HasPrefix(name, ".dhcp-lease-") || strings.HasPrefix(name, ".dhcpv6-duid-")) && fsatomic.IsTempName(name))
+}
+
 // wipeFinalEraseVerification re-proves the race-prone erase sets
-// immediately before the pending markers clear: Kea lease files, the daemon's
+// immediately before the pending markers clear: Kea lease files, durable DHCP
+// client lease and DUID files under the config root (#19263), the daemon's
 // feed-shrink history canonical and crash temps, and DDNS/IPsec state files
 // plus crash temps. Earlier legs erase and verify each of these, but later
 // legs run in between; a fence-escaper write landing after an early check must
@@ -595,6 +605,20 @@ func verifyHelperStateAtFinalVerification(path string) error {
 // behind it.
 func wipeFinalEraseVerification(completion Completion) error {
 	var errs []error
+	if completion.configDir != "" {
+		entries, err := os.ReadDir(completion.configDir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("zeroize: inspect config directory %s for DHCP client state files: %w", completion.configDir, err))
+			}
+		} else {
+			for _, entry := range entries {
+				if isDHCPClientArtifactName(entry.Name()) {
+					errs = append(errs, fmt.Errorf("zeroize: DHCP client state file %s present at final verification", filepath.Join(completion.configDir, entry.Name())))
+				}
+			}
+		}
+	}
 	for _, current := range wipeKeaLeasePaths {
 		for _, path := range dhcpserver.KeaLeaseWipePaths(current) {
 			if _, err := os.Lstat(path); err == nil {
