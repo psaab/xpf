@@ -1352,7 +1352,7 @@ fn concurrent_real_threads_protect_exact_and_conserve_root_19073() {
 }
 
 #[test]
-#[ignore = "wall-clock 6-thread stress; run explicitly in a runner VM"]
+#[ignore = "MEASUREMENT: wall-clock 6-thread stress; run explicitly in a runner VM"]
 fn concurrent_real_threads_25g_stress_19073() {
     use std::time::Duration;
 

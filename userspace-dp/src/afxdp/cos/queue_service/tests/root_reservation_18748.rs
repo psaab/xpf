@@ -673,7 +673,7 @@ fn per_batch_root_costs_at_most_two_lease_cas_per_batch_more_18748() {
 /// far above what six test workers can send so the lease word, not the rate,
 /// is what they contend on.
 #[test]
-#[ignore = "wall-clock microbench; run explicitly in a runner VM"]
+#[ignore = "MEASUREMENT: wall-clock microbench; run explicitly in a runner VM"]
 fn per_batch_root_contention_bench_18748() {
     const WORKERS: usize = 6;
     const RUN: std::time::Duration = std::time::Duration::from_millis(400);

@@ -702,7 +702,7 @@ fn pct_19147(sorted: &[u64], p: f64) -> u64 {
 ///   bookkeeping inside the lock and BPF-deletes its rows after it (fold 2).
 /// - **UNCLAIMED:** no claim, so the release is a holdings lookup.
 #[test]
-#[ignore = "#19147 P3-2 bench (root, real BPF map): cargo test --release --bins coordinator_release_lock_hold_bench -- --ignored --nocapture"]
+#[ignore = "MEASUREMENT: #19147 P3-2 bench (root, real BPF map): cargo test --release --bins coordinator_release_lock_hold_bench -- --ignored --nocapture"]
 fn coordinator_release_lock_hold_bench_19147() {
     use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
     const N: u16 = 4_000;

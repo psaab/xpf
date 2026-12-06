@@ -481,7 +481,7 @@ fn turn_attempt_scan_counts_with_1k_active_buckets_19143() {
 /// #19143 item 1 (report-only): measure scan counts and wall time on a
 /// 4,096-bucket flow-fair exact queue with `nonexact_turn` pending vs not pending.
 #[test]
-#[ignore = "report-only: 4096-bucket flow-fair drain-pass scan & latency measurement"]
+#[ignore = "MEASUREMENT: report-only 4096-bucket flow-fair drain-pass scan & latency measurement"]
 fn meas_4096_bucket_turn_pending_cost_19143() {
     let base_now = 2_000_000_000u64 + 50_000;
     let epoch = base_now / 1_000_000;

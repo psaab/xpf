@@ -177,14 +177,16 @@ fn check_arms(arms: &[(&str, Arm, f64)]) {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// The defect: the probe's placement at the production weight, with and
-/// without the lab's idle exact classes. While the 24g class demands,
-/// class 11 is owed the 1 Gb/s residual, so its floor is 0.9 of it.
+/// Report-only Gate 2 evaluation of the probe's placement at the production
+/// weight, with and without the lab's idle exact classes. `#19100` v6-local
+/// accepted per-binding fairness across workers (Gate 2) as report-only
+/// (`docs/cos-traffic-shaping.md`: CoV ~0.49 vs 0.383) and replaced this gate
+/// with `a_colocated_instance_gets_its_local_fraction_beside_a_capacity_bound_exact_flow_19100`.
 #[test]
-#[ignore = "#19100 v6-local gives up per-binding fairness across workers (CoV 0.39 vs 0.383): report-only"]
+#[ignore = "MEASUREMENT: #19100 v6-local accepted Gate 2 per-binding fairness as report-only (CoV ~0.49 vs 0.383); prints verdict without asserting"]
 fn a_class_instance_beside_a_capacity_bound_exact_flow_meets_gate_2_19100() {
     let floor = 0.9 * lab_residual_gbit();
-    check_arms(&[
+    let arms = [
         (
             "lab w16",
             lab_arm(&LAB_V6_WORKERS, V6_OFFERED_GBIT, LAB_Q11_WEIGHT, false),
@@ -195,7 +197,13 @@ fn a_class_instance_beside_a_capacity_bound_exact_flow_meets_gate_2_19100() {
             lab_arm(&LAB_V6_WORKERS, V6_OFFERED_GBIT, LAB_Q11_WEIGHT, true),
             floor,
         ),
-    ]);
+    ];
+    for (name, arm, floor) in &arms {
+        match check_every_seed(name, arm, gate_2_with_floors(arm, *floor)) {
+            Ok(()) => println!("GATE2-REPORT {name}: PASS"),
+            Err(report) => println!("GATE2-REPORT {name}: {report}"),
+        }
+    }
 }
 
 /// Control (the true twin): the same classes, rates, capacities, flows,
@@ -447,7 +455,7 @@ fn with_spare_capacity_a_colocated_instance_meets_gate_2_19119() {
 /// Report-only attribution for the capacity-sufficient regime (#19100 v2
 /// §3(b)): per-worker drain counters on the w9/w1/w3 instances.
 #[test]
-#[ignore = "report-only attribution, not a gate"]
+#[ignore = "MEASUREMENT: report-only attribution, not a gate"]
 fn diag_19100_capacity_sufficient() {
     let arms = [
         ("suff8-w16", lab_arm(&LAB_V6_WORKERS, 8, LAB_Q11_WEIGHT, false)),
@@ -484,7 +492,7 @@ fn diag_19100_capacity_sufficient() {
 /// Report-only: every arm's per-seed outcome, for the design record.
 /// `cargo test ... -- --ignored --nocapture meas_19100`.
 #[test]
-#[ignore = "report-only measurement, not a gate"]
+#[ignore = "MEASUREMENT: report-only measurement, not a gate"]
 fn meas_19100_lab_shape() {
     let arms = [
         ("lab-w16", lab_arm(&LAB_V6_WORKERS, V6_OFFERED_GBIT, LAB_Q11_WEIGHT, false)),
@@ -594,7 +602,7 @@ fn small_surplus_packets_cannot_take_exact_opportunities_19100() {
 /// opportunity credit, debt, coherent share), with w9's class 11 split into
 /// committed turn bytes and the ordinary path.
 #[test]
-#[ignore = "report-only v6.1 grid"]
+#[ignore = "MEASUREMENT: report-only v6.1 grid"]
 fn meas_v61_grid() {
     let mut shapes: Vec<(String, Arm, f64, usize)> = Vec::new();
     let grid: [(&str, u64, &[usize], u64); 3] = [
@@ -667,7 +675,7 @@ fn meas_v61_grid() {
 }
 
 #[test]
-#[ignore = "report-only v6.1 gate diagnostics"]
+#[ignore = "MEASUREMENT: report-only v6.1 gate diagnostics"]
 fn diag_v61_gate() {
     use crate::afxdp::cos::queue_service::residual::{V61_ACCRUALS, V61_DIAG};
     use std::sync::atomic::Ordering::Relaxed;
@@ -686,7 +694,7 @@ fn diag_v61_gate() {
 /// 25 Gb/s root, offered 14 on worker 0, which is the colocated instance.
 /// Exact on/off at 100/100 us, 1/1 ms and 5/5 ms; 96 KB and default roots.
 #[test]
-#[ignore = "report-only: R2 on/off on the #19100 mechanism"]
+#[ignore = "MEASUREMENT: report-only R2 on/off on the #19100 mechanism"]
 fn meas_r2_onoff_19100() {
     for (burst, label) in [(96_000u64, "96k"), (SHAPING_BYTES / 100, "default")] {
         for (on_ns, off_ns) in [(100_000u64, 100_000u64), (1_000_000, 1_000_000), (5_000_000, 5_000_000)] {

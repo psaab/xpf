@@ -1181,7 +1181,7 @@ fn a_turn_leaves_the_shared_residual_pool_alone_19100() {
 /// accrual cost (a queue-rate walk, two u128 quotient/remainder pairs, and on
 /// a denominator change two u128 rescales), measured, not asserted.
 #[test]
-#[ignore = "report-only: accrual cost per exact commit"]
+#[ignore = "MEASUREMENT: report-only accrual cost per exact commit"]
 fn meas_v63_accrual_cost_19100() {
     let rates = [12_499_999_999u64, 12_499_999_998];
     let mut root = lab_runtime(&rates, 96_000);

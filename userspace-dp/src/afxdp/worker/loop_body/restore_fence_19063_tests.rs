@@ -833,7 +833,7 @@ fn evidence_published_after_the_hold_still_keeps_the_session_19063() {
 /// other copy left to close A, A's RT_FLOW record is lost. The assertion is
 /// the CORRECT outcome; ignored with #19068.
 #[test]
-#[ignore = "residual: G1 replacement record (#19068)"]
+#[ignore = "#19068: residual G1 replacement record"]
 fn a_forward_resume_over_a_held_single_copy_keeps_the_old_record_19063() {
     let mut f = Fixture::with_key(0, udp_v4_key());
     let t0 = f.t0;

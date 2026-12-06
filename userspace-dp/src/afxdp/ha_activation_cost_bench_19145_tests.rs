@@ -43,7 +43,7 @@ fn set_rg1(coordinator: &Coordinator, active: bool) {
 }
 
 #[test]
-#[ignore = "#19145 cost bench: cargo test --release --bins activation_cost_bench -- --ignored --nocapture"]
+#[ignore = "MEASUREMENT: #19145 cost bench: cargo test --release --bins activation_cost_bench -- --ignored --nocapture"]
 fn activation_cost_bench_19145() {
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
