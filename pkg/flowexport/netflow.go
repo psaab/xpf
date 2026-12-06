@@ -11,37 +11,51 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// bootTimeFunc resolves the device boot instant used as the NetFlow v9
-// sysUptime reference (the NetFlow v9 header SysUptime and the FirstSwitched /
-// LastSwitched record fields are all "system uptime" relative — RFC 3954 §5.1
-// / §8). It is a seam so tests can inject a deterministic boot time. Defaults
-// to systemBootTime; overridden only by tests.
-var bootTimeFunc = systemBootTime
+// bootTimeFunc is an optional test seam (#4423 M13) that pins the device boot
+// instant used as the NetFlow v9 sysUptime reference (RFC 3954 §5.1 / §8).
+// Production leaves it nil so NewExporter and packetClock derive
+// boot = now.Round(0) - CLOCK_BOOTTIME from a single wall-clock reading per
+// packet (falling back to construction bootTime if CLOCK_BOOTTIME is
+// unavailable).
+var (
+	bootTimeFunc func() time.Time
+	// netflowNowFunc returns the current time for NetFlow v9 header encoding
+	// and tracker ticks. Defaults to time.Now; overridden only by tests.
+	netflowNowFunc = time.Now
+	// systemUptimeFunc reads elapsed time since boot (CLOCK_BOOTTIME).
+	// Defaults to readClockBoottime; overridden only by tests.
+	systemUptimeFunc = readClockBoottime
+)
 
-// systemBootTime returns the wall-clock instant the machine booted, computed
-// from CLOCK_BOOTTIME (seconds-since-boot) subtracted from now (#4423 M13).
-//
-// The exporter previously anchored sysUptime at time.Now() taken when the
-// exporter was CONSTRUCTED. After a daemon restart (config commit, crash
-// recovery, HA failback) that anchor moves forward to the restart instant, so
-// any flow that STARTED before the restart — a long-lived session, an
-// HA-synced session carrying an earlier creation timestamp — has StartTime
-// earlier than the anchor and uptimeMs clamps its FirstSwitched to 0,
-// truncating the flow age to "at boot". Anchoring at the real device boot
-// (which predates every session) makes FirstSwitched/LastSwitched and the
-// header SysUptime carry the true device-relative uptime instead. On the rare
-// error path we fall back to time.Now() (the pre-fix behaviour), never a zero
-// time.
-func systemBootTime() time.Time {
+func readClockBoottime() (time.Duration, bool) {
 	var ts unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
-		return time.Now()
+		return 0, false
 	}
 	uptime := time.Duration(ts.Sec)*time.Second + time.Duration(ts.Nsec)*time.Nanosecond
 	if uptime <= 0 {
-		return time.Now()
+		return 0, false
 	}
-	return time.Now().Add(-uptime)
+	return uptime, true
+}
+
+// systemBootTimeAt returns the wall-clock instant the machine booted in `now`'s
+// wall-clock domain, computed from CLOCK_BOOTTIME subtracted from now.Round(0)
+// (#4423 M13, #19510). Stripping Go's monotonic reading guarantees the anchor
+// is pure wall-clock time so header SysUptime tracks true CLOCK_BOOTTIME
+// (immune to NTP wall-clock steps and advancing across VM suspend/resume) while
+// staying in the exact same wall-clock domain as UnixSecs and record
+// FirstSwitched/LastSwitched. On the rare CLOCK_BOOTTIME error path it falls
+// back to fallbackBoot.Round(0) when non-zero, or now.Round(0), never zero.
+func systemBootTimeAt(now, fallbackBoot time.Time) time.Time {
+	nowWall := now.Round(0)
+	if uptime, ok := systemUptimeFunc(); ok {
+		return nowWall.Add(-uptime)
+	}
+	if !fallbackBoot.IsZero() {
+		return fallbackBoot.Round(0)
+	}
+	return nowWall
 }
 
 // NetFlow v9 field type IDs (RFC 3954).
@@ -319,7 +333,7 @@ func encodeDataFlowSet(records []FlowRecord, bootTime time.Time, opts V9Template
 	tmplID, fields, recSize := netflowTemplateConfig(records[0].IsIPv6, opts)
 	totalLen := dataFlowSetLen(len(records), recSize)
 	b := make([]byte, totalLen)
-	encodeDataFlowSetInto(b, records, bootTime, tmplID, fields, recSize, opts.IncludeFlowDir)
+	encodeDataFlowSetInto(b, records, bootTime, time.Time{}, tmplID, fields, recSize, opts.IncludeFlowDir)
 	return b
 }
 
@@ -343,7 +357,7 @@ func dataFlowSetLen(recordCount, recSize int) int {
 	return totalLen + pad
 }
 
-func encodeDataFlowSetInto(b []byte, records []FlowRecord, bootTime time.Time,
+func encodeDataFlowSetInto(b []byte, records []FlowRecord, bootTime, headerNow time.Time,
 	tmplID uint16, fields []templateField, recSize int, includeDir bool,
 ) {
 	if len(records) == 0 {
@@ -357,15 +371,15 @@ func encodeDataFlowSetInto(b []byte, records []FlowRecord, bootTime time.Time,
 	_ = fields // template field set is derived per family + IncludeFlowDir
 	for _, r := range records {
 		if isV6 {
-			off = encodeRecordV6(b, off, r, bootTime, recSize, includeDir)
+			off = encodeRecordV6(b, off, r, bootTime, headerNow, recSize, includeDir)
 		} else {
-			off = encodeRecordV4(b, off, r, bootTime, recSize, includeDir)
+			off = encodeRecordV4(b, off, r, bootTime, headerNow, recSize, includeDir)
 		}
 	}
 	clear(b[off:totalLen])
 }
 
-func encodeRecordV4(b []byte, off int, r FlowRecord, bootTime time.Time,
+func encodeRecordV4(b []byte, off int, r FlowRecord, bootTime, headerNow time.Time,
 	recSize int, includeDir bool,
 ) int {
 	startOff := off
@@ -393,9 +407,10 @@ func encodeRecordV4(b []byte, off int, r FlowRecord, bootTime time.Time,
 	off += 8
 	binary.BigEndian.PutUint64(b[off:off+8], r.Bytes)
 	off += 8
-	binary.BigEndian.PutUint32(b[off:off+4], uptimeMs(bootTime, r.StartTime))
+	firstSwitched, lastSwitched := switchedUptimeMs(bootTime, headerNow, r.StartTime, r.EndTime)
+	binary.BigEndian.PutUint32(b[off:off+4], firstSwitched)
 	off += 4
-	binary.BigEndian.PutUint32(b[off:off+4], uptimeMs(bootTime, r.EndTime))
+	binary.BigEndian.PutUint32(b[off:off+4], lastSwitched)
 	off += 4
 	b[off] = r.SrcMask
 	off++
@@ -441,7 +456,7 @@ func encodeRecordV4(b []byte, off int, r FlowRecord, bootTime time.Time,
 	return startOff + recSize
 }
 
-func encodeRecordV6(b []byte, off int, r FlowRecord, bootTime time.Time,
+func encodeRecordV6(b []byte, off int, r FlowRecord, bootTime, headerNow time.Time,
 	recSize int, includeDir bool,
 ) int {
 	startOff := off
@@ -468,9 +483,10 @@ func encodeRecordV6(b []byte, off int, r FlowRecord, bootTime time.Time,
 	off += 8
 	binary.BigEndian.PutUint64(b[off:off+8], r.Bytes)
 	off += 8
-	binary.BigEndian.PutUint32(b[off:off+4], uptimeMs(bootTime, r.StartTime))
+	firstSwitched, lastSwitched := switchedUptimeMs(bootTime, headerNow, r.StartTime, r.EndTime)
+	binary.BigEndian.PutUint32(b[off:off+4], firstSwitched)
 	off += 4
-	binary.BigEndian.PutUint32(b[off:off+4], uptimeMs(bootTime, r.EndTime))
+	binary.BigEndian.PutUint32(b[off:off+4], lastSwitched)
 	off += 4
 	b[off] = r.SrcMask
 	off++
@@ -523,12 +539,46 @@ func encodeRecordV6(b []byte, off int, r FlowRecord, bootTime time.Time,
 // the exact boundary.
 const NetflowSysUptimeWrapMs = uint64(1) << 32
 
+// uptimeMs returns milliseconds elapsed from boot to t in the wall-clock domain
+// (#19510), wrapping mod 2^32 (~49.7 days) per RFC 3954 §5.1/§8. Both operands
+// are stripped of Go's monotonic reading via Round(0) so header SysUptime
+// (computed from time.Now()) and record FirstSwitched/LastSwitched (computed
+// from wall-only dataplane timestamps) can never subtract across mismatched
+// clock domains.
 func uptimeMs(boot, t time.Time) uint32 {
-	d := t.Sub(boot)
+	d := t.Round(0).Sub(boot.Round(0))
 	if d < 0 {
 		return 0
 	}
 	return uint32(d.Milliseconds() % int64(NetflowSysUptimeWrapMs))
+}
+
+// switchedUptimeMs computes a NetFlow v9 record's (FirstSwitched, LastSwitched)
+// pair relative to boot in the wall-clock domain (#19510).
+//
+// An inverted record (StartTime > EndTime) clamps StartTime to EndTime. When
+// headerNow is non-zero (live sendRecords path) and EndTime lies ahead of
+// headerNow (for example, a backward wall-clock step between record stamping
+// and batch flush, or minor cross-CPU skew), the interval is shifted back onto
+// headerNow while preserving its measured duration so that
+// FirstSwitched <= LastSwitched <= SysUptime holds (outside a 2^32 ms wrap)
+// and RFC 3954 collectors do not see uint32 underflow on (SysUptime - LastSwitched).
+func switchedUptimeMs(boot, headerNow, start, end time.Time) (first, last uint32) {
+	bootWall := boot.Round(0)
+	startWall := start.Round(0)
+	endWall := end.Round(0)
+	if startWall.After(endWall) {
+		startWall = endWall
+	}
+	if !headerNow.IsZero() {
+		nowWall := headerNow.Round(0)
+		if endWall.After(nowWall) {
+			dur := endWall.Sub(startWall)
+			endWall = nowWall
+			startWall = nowWall.Add(-dur)
+		}
+	}
+	return uptimeMs(bootWall, startWall), uptimeMs(bootWall, endWall)
 }
 
 // Exporter sends NetFlow v9 packets to configured collectors.
@@ -542,6 +592,8 @@ type Exporter struct {
 	exporterCore
 	cfg             *ExportConfig
 	bootTime        time.Time
+	bootTimeFn      func() time.Time
+	dynamicBoot     bool
 	sourceID        uint32
 	fieldsV4        []templateField
 	fieldsV6        []templateField
@@ -563,12 +615,25 @@ type Exporter struct {
 // reconcile path) shares the same *ExportConfig with the session-close
 // callback so there is exactly one counter per exporter.
 func NewExporter(cfg *ExportConfig) (*Exporter, error) {
+	now := netflowNowFunc().Round(0)
+	bootFn := bootTimeFunc
+	var initialBoot time.Time
+	dynamicBoot := false
+	if bootFn != nil {
+		initialBoot = bootFn().Round(0)
+	} else {
+		initialBoot = systemBootTimeAt(now, now)
+		dynamicBoot = true
+	}
 	e := &Exporter{
 		cfg: cfg,
-		// #4423 M13: anchor sysUptime at real device boot, not exporter-
-		// construction time, so a session that started before a daemon restart
-		// is not truncated to FirstSwitched=0.
-		bootTime: bootTimeFunc(),
+		// #4423 M13 / #19510: anchor sysUptime at real device boot in the
+		// wall-clock domain (stripped of monotonic reading), and refresh from
+		// (nowWall - CLOCK_BOOTTIME) per packet in packetClock across NTP steps
+		// and VM suspend/resume.
+		bootTime:    initialBoot,
+		bootTimeFn:  bootFn,
+		dynamicBoot: dynamicBoot,
 		// #3740/#12148: stable per-group SourceID (RFC 3954 §5.1) derived
 		// from protocol/instance/template/family, so same-collector v4 and v6
 		// groups use separate observation domains. HA-symmetric (all inputs
@@ -616,7 +681,7 @@ func (e *Exporter) Run(ctx context.Context) {
 		case <-batchTicker.C:
 			// #15655: emit interim/final records for flows that hit the
 			// active/inactive timeouts since the last tick.
-			e.CollectDueExports(time.Now())
+			e.CollectDueExports(netflowNowFunc())
 			e.flushBatches()
 		}
 	}
@@ -660,17 +725,38 @@ func (e *Exporter) AbsorbSampledInto(dst *Exporter) {
 	e.exporterCore.AbsorbSampledInto(&dst.exporterCore)
 }
 
+// packetClock resolves the (now, boot) pair for one NetFlow v9 packet in a
+// single wall-clock domain (#19510). In production (dynamicBoot), both values
+// are derived from the same `now` reading via (now.Round(0) - CLOCK_BOOTTIME),
+// keeping SysUptime continuous across arbitrary forward/backward NTP steps and
+// VM suspend/resume while aligning FirstSwitched/LastSwitched with SysUptime
+// and UnixSecs.
+func (e *Exporter) packetClock() (now, boot time.Time) {
+	now = netflowNowFunc().Round(0)
+	switch {
+	case e.bootTimeFn != nil:
+		boot = e.bootTimeFn().Round(0)
+	case e.dynamicBoot:
+		boot = systemBootTimeAt(now, e.bootTime)
+	case !e.bootTime.IsZero():
+		boot = e.bootTime.Round(0)
+	default:
+		boot = systemBootTimeAt(now, now)
+	}
+	return now, boot
+}
+
 func (e *Exporter) sendTemplates() {
 	e.mu.Lock()
 	seq := e.seq
 	e.seq++
 	e.mu.Unlock()
 
-	now := time.Now()
+	now, boot := e.packetClock()
 	hdr := nfHeader{
 		Version:   9,
 		Count:     2, // 2 templates
-		SysUptime: uptimeMs(e.bootTime, now),
+		SysUptime: uptimeMs(boot, now),
 		UnixSecs:  uint32(now.Unix()),
 		SeqNumber: seq,
 		SourceID:  e.sourceID,
@@ -737,11 +823,11 @@ func (e *Exporter) sendRecords(records []FlowRecord) {
 		e.seq++
 		e.mu.Unlock()
 
-		now := time.Now()
+		now, boot := e.packetClock()
 		hdr := nfHeader{
 			Version:   9,
 			Count:     uint16(len(batch)),
-			SysUptime: uptimeMs(e.bootTime, now),
+			SysUptime: uptimeMs(boot, now),
 			UnixSecs:  uint32(now.Unix()),
 			SeqNumber: seq,
 			SourceID:  e.sourceID,
@@ -749,7 +835,7 @@ func (e *Exporter) sendRecords(records []FlowRecord) {
 
 		pkt := make([]byte, 20+dataLen)
 		encodeHeaderInto(pkt[:20], hdr)
-		encodeDataFlowSetInto(pkt[20:], batch, e.bootTime,
+		encodeDataFlowSetInto(pkt[20:], batch, boot, now,
 			tmplID, fields, recSize, e.cfg.V9TemplateOpts.IncludeFlowDir)
 		if e.conns.writeAll(pkt, "netflow data send failed") {
 			e.exportedFlows.Add(uint64(len(batch)))

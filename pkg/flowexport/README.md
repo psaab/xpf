@@ -1140,17 +1140,32 @@ Three hardening fixes to the exporter goroutine and its sysUptime clock.
   60 s, but the public `NewExporter` / `NewIPFIXExporter` constructors accept
   any `*ExportConfig`. `templateRefreshInterval` (`transport.go`) now clamps a
   non-positive rate to `defaultTemplateRefreshRate` (60 s).
-- **sysUptime anchored at device boot (M13).** The NetFlow v9 header
-  `SysUptime` and the record `FirstSwitched`/`LastSwitched` fields are all
-  "system uptime" relative (RFC 3954). The exporter anchored them at
-  `time.Now()` taken when the exporter was CONSTRUCTED, so after a daemon
-  restart (commit, crash recovery, HA failback) any flow that started before
-  the restart had `StartTime` earlier than the anchor and `uptimeMs` clamped
-  its `FirstSwitched` to 0 — truncating the flow age to "at boot". `bootTime`
-  is now `systemBootTime()` (now − `CLOCK_BOOTTIME`), the real device boot
-  instant which predates every session, via the `bootTimeFunc` seam (tests
-  inject a deterministic boot). IPFIX is unaffected — it exports absolute
-  `flowStart/EndMilliseconds`, not an uptime-relative value.
+- **sysUptime anchored at device boot + wall-clock parity (M13, #19510).** The
+  NetFlow v9 header `SysUptime` and the record `FirstSwitched`/`LastSwitched`
+  fields are all "system uptime" relative (RFC 3954). The exporter originally
+  anchored them at `time.Now()` taken when the exporter was CONSTRUCTED, so
+  after a daemon restart (commit, crash recovery, HA failback) any flow that
+  started before the restart had `StartTime` earlier than the anchor and
+  `uptimeMs` clamped its `FirstSwitched` to 0 — truncating the flow age to "at
+  boot". #4423 M13 anchored `bootTime` at `now − CLOCK_BOOTTIME` at construction,
+  but Go's `time.Now().Add(-uptime)` retained a monotonic reading: header
+  `SysUptime` then subtracted on `CLOCK_MONOTONIC` while wall-only close/open
+  record timestamps subtracted on `CLOCK_REALTIME`, so any post-construction NTP
+  wall-clock step skewed RFC 3954 collector timestamps permanently and could
+  invert `FirstSwitched > LastSwitched` on tracker exports. #19510 resolves
+  `(now, boot)` per packet in a single wall-clock domain
+  (`boot = now.Round(0) - CLOCK_BOOTTIME`, falling back to construction
+  `bootTime` if `CLOCK_BOOTTIME` is unavailable; tests pin `bootTimeFunc`,
+  `netflowNowFunc`, or `systemUptimeFunc`), strips monotonic readings in
+  `uptimeMs` / `switchedUptimeMs` (clamping inverted records and shifting
+  future-relative-to-header queued records onto `headerNow` while preserving
+  duration so `FirstSwitched <= LastSwitched <= SysUptime` holds outside a
+  2^32 ms wrap), and anchors wall-only `FlowTracker.TrackFlowOpen` timestamps
+  to the monotonic clock (`anchorMonotonic`) while projecting `deltaRecord`
+  windows `[StartTime, EndTime]` into `now`'s wall-clock domain so neither
+  NetFlow v9 nor IPFIX tracker records invert across wall-clock steps. IPFIX
+  close records export absolute `flowStart/EndMilliseconds`, not uptime-relative
+  values.
 
 NetFlow v9 `SysUptime`, `FirstSwitched`, and `LastSwitched` are uint32
 milliseconds and wrap every 2^32 ms (~49.7 days); `NetflowSysUptimeWrapMs`

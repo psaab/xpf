@@ -157,6 +157,27 @@ func NewFlowTracker(active, inactive time.Duration) *FlowTracker {
 
 func (t *FlowTracker) enabled() bool { return t != nil }
 
+// anchorMonotonic attaches ref's Go monotonic reading to a wall-only timestamp
+// without altering its wall-clock instant (#19510). Keeping a monotonic
+// reading on FlowTracker's initial start / lastExport / lastActivity ensures
+// first-window active/inactive timeout checks (`now.Sub(f.lastActivity)`,
+// `now.Sub(f.lastExport)`) stay in the monotonic domain across NTP wall-clock
+// steps when `now` comes from time.Now(), while preserving exact wall-clock
+// subtraction when callers pass synthetic wall-only timestamps.
+func anchorMonotonic(t, ref time.Time) time.Time {
+	if t.IsZero() || ref.IsZero() {
+		return t
+	}
+	if t != t.Round(0) || ref == ref.Round(0) {
+		return t
+	}
+	anchored := ref.Add(t.Sub(ref.Round(0)))
+	if !anchored.Equal(t) {
+		return t
+	}
+	return anchored
+}
+
 // TrackFlowOpen registers a newly opened flow. template supplies the
 // tuple/NAT/interface fields copied onto interim records; counters start
 // at zero. Re-opening an existing key resets its window.
@@ -164,12 +185,13 @@ func (t *FlowTracker) TrackFlowOpen(key FlowKey, start time.Time, template FlowR
 	if !t.enabled() {
 		return
 	}
+	start = anchorMonotonic(start, netflowNowFunc())
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.flows == nil {
 		t.flows = make(map[FlowKey]*trackedFlow)
 	}
-	template.StartTime = start
+	template.StartTime = start.Round(0)
 	t.removeIdleLocked(key)
 	t.flows[key] = &trackedFlow{key: key, start: start, lastExport: start, lastActivity: start, record: template}
 }
@@ -401,11 +423,26 @@ func (t *FlowTracker) CollectDueExports(now time.Time) []FlowRecord {
 // since the last export.
 func (f *trackedFlow) deltaRecord(now time.Time) FlowRecord {
 	r := f.record
-	r.StartTime = f.lastExport
-	if r.StartTime.IsZero() {
-		r.StartTime = f.start
+	winStart := f.lastExport
+	if winStart.IsZero() {
+		winStart = f.start
 	}
-	r.EndTime = now
+	endWall := now.Round(0)
+	if winStart.IsZero() {
+		r.StartTime = endWall
+	} else {
+		// Compute elapsed window duration via Go's monotonic-aware Sub
+		// (clamped >= 0) and project both endpoints into `now`'s wall-clock
+		// domain (#19510). This prevents a wall-clock step between window
+		// start and export from inverting StartTime > EndTime (on both
+		// NetFlow v9 and IPFIX) or inflating/deflating the window duration.
+		dur := now.Sub(winStart)
+		if dur < 0 {
+			dur = 0
+		}
+		r.StartTime = endWall.Add(-dur)
+	}
+	r.EndTime = endWall
 	// #16750: saturate like the close remainder (exporter_core.go
 	// satSub): a record that raced below its last-export baseline
 	// yields a zero delta, never a ~2^64 wrap that poisons collector
