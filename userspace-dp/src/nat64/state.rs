@@ -3,10 +3,13 @@
 //! `Nat64Prefix` / `Nat64State` built from config snapshots, the
 //! aggregate allocator budget, and the forward/reverse match verdicts.
 //!
-//! #16188 PURE CODE MOTION: every line below was moved verbatim from
-//! `nat64.rs` lines 198-2069. The only edits are the visibility
-//! widenings enumerated in `nat64/mod.rs`; no logic, no ordering and
-//! no signature changed.
+//! #16188: moved verbatim from `nat64.rs` lines 198-2069 at the
+//! split commit (04cad2a54f, 2026-10-21), with only the visibility
+//! widenings enumerated in `nat64/mod.rs`; no logic, ordering or
+//! signature changed in that move. Verified at that commit by
+//! `scripts/verify-nat64-split-16188.py` (pinned refs; it checks
+//! the split commit, not the current tree — this file has since
+//! been edited, e.g. #16481, #17059, #17072, #17076, #17099).
 
 use super::*;
 

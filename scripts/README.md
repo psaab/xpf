@@ -57,7 +57,8 @@ Not censuses, listed here so they are not mistaken for unindexed files:
 skills), `migrate-bpfrx-to-xpf.sh` (one-shot rename migration, run on the
 firewall VM), `verify-nat-source-split-6988.py`,
 `verify-nat-allocator-split-16135.py`, `verify-nat64-split-16188.py`
-(deterministic code-motion verifiers for their splits).
+(pinned `--base`/`--split` historical code-motion verifiers checking
+their respective split commits via `git show`, not the live working tree).
 
 ## The aggregate: `run-selftests.sh`
 
@@ -86,12 +87,13 @@ take minutes.
 
 ### Python tests by subsystem (all run through `run-selftests.sh` §3)
 
-- Root (10): `test_base_pin_docs_6501.py`, `test_close_keyword_lint.py`,
+- Root (11): `test_base_pin_docs_6501.py`, `test_close_keyword_lint.py`,
   `test_cut_stall_analyze.py`, `test_debhelper_token_placement.py`,
   `test_mtr_report_check.py`, `test_review_storage.py`,
   `test_run_selftests_python_skips_10750.py`,
   `test_selftest_lint_coverage_6499.py`,
   `test_selftest_main_guard_9669.py`, `test_skill_file_push_lint.py`,
+  `test_verify_nat64_split_16188.py`,
   plus the suffix-convention `userspace_ha_validation_matrix_test.py`.
 - `image/` (38 `test_*.py`): `test_bake_base_pin.py`,
   `test_bake_bridge_floor_10171.py`, `test_bake_dirty_detection_12158.py`,

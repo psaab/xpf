@@ -3,10 +3,14 @@
 //! ICMPv4<->ICMPv6 error type/code maps, embedded (quoted) packet
 //! translation, and the L4 checksum recompute arms.
 //!
-//! #16188 PURE CODE MOTION: every line below was moved verbatim from
-//! `nat64.rs` lines 3870-4685 (doc block included; it moved with its fn). The only edits are the visibility
-//! widenings enumerated in `nat64/mod.rs`; no logic, no ordering and
-//! no signature changed.
+//! #16188: moved verbatim from `nat64.rs` lines 3870-4685 (doc block
+//! included; it moved with its fn) at the split commit (04cad2a54f,
+//! 2026-10-21), with only the visibility widenings enumerated in
+//! `nat64/mod.rs`; no logic, ordering or signature changed in that
+//! move. Verified at that commit by
+//! `scripts/verify-nat64-split-16188.py` (pinned refs; it checks
+//! the split commit, not the current tree — this file has since
+//! been edited, e.g. #16666, #17266, #17757).
 
 use super::*;
 

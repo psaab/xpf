@@ -3,11 +3,14 @@
 //! Extension-header/fragment eligibility, the `write_*_into` cores,
 //! and the shared translate routines both frame builders call.
 //!
-//! #16188 PURE CODE MOTION: every line below was moved verbatim from
-//! `nat64.rs` lines 2684-3869. The only edits are the visibility
-//! widenings enumerated in `nat64/mod.rs`; no logic, no ordering and
-//! no signature changed. The deliberate `checksum16*` one-line
-//! forwards live in the sibling `checksum` submodule, untouched.
+//! #16188: moved verbatim from `nat64.rs` lines 2684-3869 at the
+//! split commit (04cad2a54f, 2026-10-21), with only the visibility
+//! widenings enumerated in `nat64/mod.rs`; no logic, ordering or
+//! signature changed in that move (the deliberate `checksum16*`
+//! one-line forwards moved into the sibling `checksum` submodule).
+//! Verified at that commit by `scripts/verify-nat64-split-16188.py`
+//! (pinned refs; it checks the split commit, not the current tree —
+//! this file has since been edited, e.g. #16666, #17266).
 
 use super::*;
 

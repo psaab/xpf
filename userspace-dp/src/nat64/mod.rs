@@ -198,28 +198,34 @@ use std::sync::Arc;
 use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 
 // ---------------------------------------------------------------------------
-// #16188: nat64.rs split into the nat64/ module (motion-only).
+// #16188: nat64.rs split into the nat64/ module at commit 04cad2a54f
+// (2026-10-21; parent d9ad9bfc10, 5,538-line flat userspace-dp/src/nat64.rs).
 //
 // The previous single-file userspace-dp/src/nat64.rs (5,538 lines)
 // mixed six independent concerns: prefix/state construction and
 // matching, the allocation reserve/release facade, the stateless
 // v6<->v4 translation cores, ICMP error + embedded-quote translation,
-// the checksum helpers, and the Ethernet frame builders. The split
-// localizes each concern; no behaviour, signature, or invariant
-// changed, and the deliberate checksum16* one-line forwards (kept
-// post-#13086) live untouched in nat64/checksum.rs.
+// the checksum helpers, and the Ethernet frame builders. At the split
+// commit (04cad2a54f), the split was pure code motion only: it
+// localized each concern with no behaviour, signature, or invariant
+// change in that move, and the deliberate checksum16* one-line
+// forwards (kept post-#13086) moved untouched into nat64/checksum.rs.
 //
 // Submodules are intentionally private; this mod.rs is the curated
 // public namespace and re-exports the pub(crate) symbols that
 // external callers reach as crate::nat64::*. Cross-submodule internal
 // items use pub(super): visible to this root (whose `use super::*`
 // children and glob re-exports then carry them) and to the test
-// modules below, never outside nat64/ -- exactly their pre-split
+// modules below, never outside nat64/ -- matching their pre-split
 // reach, since every widened item was private in the flat file.
 //
-// Visibility bill (the ONLY non-motion edits; machine-checked by
+// Split-time visibility bill (the ONLY non-motion edits at 04cad2a54f,
+// 75 widenings total; verified at that commit by
 // scripts/verify-nat64-split-16188.py, which reconstructs the
-// pre-split file byte-for-byte after un-applying them):
+// pre-split nat64.rs byte-for-byte from pinned --base/--split refs.
+// It checks the split commit, not the current tree — subsequent
+// commits such as #16481, #17059, and #17266 have evolved these
+// files):
 //   state.rs:    NAT64_PORT_LOW, NAT64_PORT_HIGH, parse_pool_v4,
 //                parse_nat64_rule (#17059, was nat64_rule_identity), build_deterministic_v6,
 //                (prev_prefix_is_deterministic removed by #16481),
@@ -234,6 +240,8 @@ use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 //                ICMP_DEST_UNREACHABLE, ICMP_TIME_EXCEEDED,
 //                ICMP_PARAMETER_PROBLEM, IPV6_MIN_MTU,
 //                NAT64_HEADER_DELTA, MAX_EMBEDDED_LEN,
+//                rfc1191_plateau_mtu,
+//                (next_frag_id, map_frag_id removed by #17266),
 //                ipv6_l4_offset_and_protocol,
 //                nat64_v6_translation_ineligible,
 //                ipv6_is_non_first_fragment, write_v6_to_v4_translate,
@@ -270,11 +278,13 @@ use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 // the release_nat64_allocation_with_mode doc (state tail -> reserve
 // head), the map_icmpv6_error_to_icmpv4 doc (translate tail -> icmp
 // head), and the write_v6_to_v4_nonfirst_translate doc (checksum tail
-// -> frames head). Their text is verbatim; only their file changed.
-// The `crate::ip_proto::*` mid-file `use` that sat inside the translate seam
-// (pre-split line 2736) now sits in this root's import block: a submodule's
-// private `use` is NOT forwarded by a sibling's `use super::*` glob, so leaving
-// it in translate.rs starved icmp/checksum/frames of PROTO_*.
+// -> frames head). Their text was verbatim in the split; only their
+// file changed. At the split commit, two mid-file `use` lines from the
+// translate seam (`crate::ip_proto::*` and `AtomicU32`, pre-split lines
+// 2736-2737) moved into this root's import block (`AtomicU32` was later
+// removed by #17266): a submodule's private `use` is NOT forwarded by a
+// sibling's `use super::*` glob, so leaving `crate::ip_proto::*` in
+// translate.rs starved icmp/checksum/frames of PROTO_*.
 //
 // The tests module's #[path] is respelled ../nat64_tests.rs for the
 // new depth, and its #2211 source scan now reads nat64/checksum.rs
