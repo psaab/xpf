@@ -38,6 +38,24 @@ func (c *CLI) fabricAuthKey() []byte {
 	return nil
 }
 
+// peerTargetNodeID resolves the intended receiving cluster node ID for #19491
+// signed mutation target binding, mirroring grpcapi.Server.fabricPeerTargetNodeID.
+func (c *CLI) peerTargetNodeID() (int, bool) {
+	if c.cluster == nil {
+		return 0, false
+	}
+	local := c.cluster.NodeID()
+	if c.cluster.PeerAlive() {
+		if pid := c.cluster.PeerNodeID(); pid != local && pid >= 0 && pid <= 255 {
+			return pid, true
+		}
+	}
+	if local == 0 || local == 1 {
+		return 1 - local, true
+	}
+	return 0, false
+}
+
 // peerEndpoint builds the host:port gRPC/dial target for a peer fabric address.
 // It uses net.JoinHostPort so an IPv6 fabric literal (e.g. 2001:db8::2) is
 // bracketed to [2001:db8::2]:50051; the pre-#4909 fmt.Sprintf("%s:%d") produced
@@ -99,7 +117,7 @@ func (c *CLI) dialPeerReachedContext(ctx context.Context) (*grpc.ClientConn, boo
 		// fresh nonce before binding its method and request arguments into the
 		// token, keeping each invocation distinct and all arguments authenticated.
 		grpc.WithPerRPCCredentials(grpcapi.NewFabricAuthCreds(c.fabricAuthKey)),
-		grpc.WithUnaryInterceptor(grpcapi.FabricAuthUnaryClientInterceptor),
+		grpc.WithUnaryInterceptor(grpcapi.NewFabricAuthUnaryClientInterceptor(c.peerTargetNodeID)),
 		grpc.WithStreamInterceptor(grpcapi.FabricAuthStreamClientInterceptor),
 	}
 	if vrfDevice != "" {

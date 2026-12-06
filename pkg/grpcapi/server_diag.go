@@ -54,16 +54,17 @@ func (s *Server) dialPeerReached(ctx context.Context) (*grpc.ClientConn, bool, e
 		return nil, false, status.FromContextError(err).Err()
 	}
 
-	// #4107: authenticate every RPC we dial on the peer's fabric listener with
-	// the control-link PSK. The unary interceptor gives each replay-protected
-	// mutation a fresh request nonce before hashing the full method and body,
-	// keeping changed arguments bound while allowing distinct invocations.
+	// #4107 / #19491: authenticate every RPC we dial on the peer's fabric
+	// listener with the control-link PSK. The unary interceptor stamps each
+	// replay-protected mutation with a fresh nonce bound to the target peer
+	// node ID and x-peer-forwarded state, and records it in s.fabricMutationReplay
+	// before transmit so a reflected packet cannot replay against this node.
 	// GetRequestMetadata still rotates tokens with the auth window; a not-yet-
 	// keyed node dials tokenless (dual-accept).
 	dialOpts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithPerRPCCredentials(fabricAuthCreds{keyFn: s.fabricAuthKey}),
-		grpc.WithUnaryInterceptor(FabricAuthUnaryClientInterceptor),
+		grpc.WithUnaryInterceptor(s.fabricAuthUnaryClientInterceptor),
 		grpc.WithStreamInterceptor(FabricAuthStreamClientInterceptor),
 	}
 	vrfDevice := ""

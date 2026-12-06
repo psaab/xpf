@@ -3,7 +3,6 @@ package grpcapi
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -88,10 +87,14 @@ import (
 // changed-argument substitution. #16020 additionally makes verified mutating
 // unary calls single-use per receiving Server process: ClearSessions and the
 // two fabric-safe SystemAction classes consume the token before the handler
-// runs, and a repeat is rejected. Read-only calls and MonitorInterface streams
-// remain replayable inside the window; the cache is process-local and is lost
-// on restart, and a token replayed to another receiver has a separate cache.
-// The fabric gRPC transport still has no TLS, so session tuples/NAT/status
+// runs, and a repeat is rejected. #19491 closes the sender-reflection residual:
+// outbound mutations are pre-consumed in the sender's replay cache before
+// transmit, cluster dialers bind target node ID and x-peer-forwarded inside the
+// HMAC-covered FabricNonce, and fabric-listener unary calls carry a trusted
+// context marker so they can never re-forward back to the peer. Read-only calls
+// and MonitorInterface streams remain replayable inside the window; the cache
+// is process-local and is lost on restart (signed target-node binding still
+// blocks cross-node reflection after restart). The fabric gRPC transport still has no TLS, so session tuples/NAT/status
 // remain plaintext on the control segment; mTLS with per-node certs is the
 // deferred stronger posture (#4047 convergence).
 // Residual 2 (clock skew): because the token is time-windowed, a wall-clock skew
@@ -190,6 +193,18 @@ func (c *fabricMutationReplayCache) consumeAt(identity [sha256.Size]byte, tokenW
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.consumeLocked(identity, tokenWindow, currentWindow)
+}
+
+// reset clears all cached replay entries and high-water state under c.mu.
+// Used by tests to simulate a daemon restart (cold replay cache) without
+// overwriting the struct's mutex value.
+func (c *fabricMutationReplayCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seen = nil
+	c.byWindow = nil
+	c.highWaterWindow = 0
+	c.highWaterSet = false
 }
 
 func (c *fabricMutationReplayCache) consumeLocked(identity [sha256.Size]byte, tokenWindow, currentWindow int64) fabricReplayCacheResult {
@@ -856,6 +871,9 @@ func (s *Server) fabricAuthUnaryInterceptor(ctx context.Context, req interface{}
 		return nil, err
 	}
 	if tokenOK && fabricMutationReplayProtected(info.FullMethod, req) {
+		if err := s.verifyFabricMutationBinding(ctx, info.FullMethod, req); err != nil {
+			return nil, err
+		}
 		switch s.fabricMutationReplay.consume(fabricMutationReplayIdentity(token, req), tokenWindow) {
 		case fabricReplayDuplicate:
 			const reason = "mutating request token was already used"
@@ -867,7 +885,7 @@ func (s *Server) fabricAuthUnaryInterceptor(ctx context.Context, req interface{}
 			return nil, status.Error(codes.ResourceExhausted, "fabric RPC replay cache is full; mutating request refused")
 		}
 	}
-	return handler(ctx, req)
+	return handler(withFabricAuthUnaryContext(ctx), req)
 }
 
 func fabricMutationReplayProtected(method string, req interface{}) bool {
@@ -886,13 +904,7 @@ func fabricMutationReplayProtected(method string, req interface{}) bool {
 // the HMAC-bound request digest before this key is derived. Requests from old
 // clients retain their existing token identity exactly.
 func fabricMutationReplayIdentity(token [sha256.Size]byte, req interface{}) [sha256.Size]byte {
-	var nonce []byte
-	switch r := req.(type) {
-	case *pb.ClearSessionsRequest:
-		nonce = r.GetFabricNonce()
-	case *pb.SystemActionRequest:
-		nonce = r.GetFabricNonce()
-	}
+	nonce := fabricMutationNonce(req)
 	if len(nonce) == 0 {
 		return token
 	}
@@ -991,6 +1003,7 @@ type fabricAuthMethodContextKey struct{}
 type fabricAuthContext struct {
 	method    string
 	reqDigest []byte
+	signTime  time.Time
 }
 
 func withFabricAuthMethod(ctx context.Context, method string) context.Context {
@@ -999,10 +1012,18 @@ func withFabricAuthMethod(ctx context.Context, method string) context.Context {
 	return context.WithValue(ctx, fabricAuthMethodContextKey{}, binding)
 }
 
-func withFabricAuthMethodAndReqDigest(ctx context.Context, method string, digest []byte) context.Context {
+func withFabricAuthBinding(ctx context.Context, method string, digest []byte, signTime time.Time) context.Context {
 	return context.WithValue(ctx, fabricAuthMethodContextKey{}, fabricAuthContext{
-		method: method, reqDigest: digest,
+		method: method, reqDigest: digest, signTime: signTime,
 	})
+}
+
+func fabricAuthSignTime(ctx context.Context) time.Time {
+	binding, _ := ctx.Value(fabricAuthMethodContextKey{}).(fabricAuthContext)
+	if !binding.signTime.IsZero() {
+		return binding.signTime
+	}
+	return time.Now()
 }
 
 // WithFabricAuthMethod is a narrow helper for custom fabric clients composing
@@ -1045,41 +1066,12 @@ func fabricAuthReqDigest(ctx context.Context) []byte {
 	return fabricAuthEmptyRequestDigest[:]
 }
 
-// fabricMutationRequestWithNonce clones a fabric-protected mutation and stamps
-// a fresh nonce before the request is hashed and sent. Read-only calls and
-// non-fabric-safe SystemAction verbs are passed through unchanged.
-func fabricMutationRequestWithNonce(method string, req interface{}) (interface{}, error) {
-	if !fabricMutationReplayProtected(method, req) {
-		return req, nil
-	}
-
-	nonce := make([]byte, sha256.Size)
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
-	}
-	switch r := req.(type) {
-	case *pb.ClearSessionsRequest:
-		if r == nil {
-			return nil, errors.New("fabric ClearSessions request is nil")
-		}
-		cloned := proto.Clone(r).(*pb.ClearSessionsRequest)
-		cloned.FabricNonce = nonce
-		return cloned, nil
-	case *pb.SystemActionRequest:
-		if r == nil {
-			return nil, errors.New("fabric SystemAction request is nil")
-		}
-		cloned := proto.Clone(r).(*pb.SystemActionRequest)
-		cloned.FabricNonce = nonce
-		return cloned, nil
-	default:
-		return nil, errors.New("fabric mutation request does not support a replay nonce")
-	}
-}
-
 // FabricAuthUnaryClientInterceptor carries the exact method being invoked —
 // and the nonce-bearing request's argument digest — to fabricAuthCreds. Install
-// it alongside NewFabricAuthCreds on every fabric client connection.
+// it alongside NewFabricAuthCreds on every fabric client connection. Cluster
+// dialers that know their target peer node ID should prefer
+// NewFabricAuthUnaryClientInterceptor (or Server.fabricAuthUnaryClientInterceptor)
+// so mutations also bind receiver node ID and x-peer-forwarded (#19491).
 func FabricAuthUnaryClientInterceptor(
 	ctx context.Context,
 	method string,
@@ -1088,16 +1080,7 @@ func FabricAuthUnaryClientInterceptor(
 	invoker grpc.UnaryInvoker,
 	opts ...grpc.CallOption,
 ) error {
-	req, err := fabricMutationRequestWithNonce(method, req)
-	if err != nil {
-		return err
-	}
-	digest, err := fabricRequestDigest(req)
-	if err != nil {
-		return err
-	}
-	ctx = withFabricAuthMethodAndReqDigest(ctx, method, digest)
-	return invoker(ctx, method, req, reply, cc, opts...)
+	return fabricAuthUnaryClientInterceptorWithOptions(nil, nil, nil)(ctx, method, req, reply, cc, invoker, opts...)
 }
 
 // FabricAuthStreamClientInterceptor carries the exact stream method being
@@ -1130,7 +1113,7 @@ func (c fabricAuthCreds) GetRequestMetadata(ctx context.Context, uri ...string) 
 	if method == "" || c.keyFn == nil {
 		return nil, nil
 	}
-	token := fabricAuthTokenHexForDigest(c.keyFn(), time.Now(), method, fabricAuthReqDigest(ctx))
+	token := fabricAuthTokenHexForDigest(c.keyFn(), fabricAuthSignTime(ctx), method, fabricAuthReqDigest(ctx))
 	if token == "" {
 		return nil, nil
 	}

@@ -32,9 +32,11 @@ import (
 // blocks; the `xpf-no-peer:1` gRPC metadata bypasses the peer dial
 // to prevent infinite recursion (#879).
 func (s *Server) showChassisForwarding(ctx context.Context, buf *strings.Builder) {
-	// #5883: the no-peer hop marker is read from the unforgeable in-process
-	// capability, not from caller-supplied metadata.
-	isPeerCall := peerMarkersFromContext(ctx).noPeer
+	// #5883 / #19491: the no-peer hop marker is read from the unforgeable
+	// in-process capability, and any unary call admitted on the fabric listener
+	// is structurally peer-originated so stripping xpf-no-peer can never cause
+	// a fabric call to re-proxy back to the peer.
+	isPeerCall := peerMarkersFromContext(ctx).noPeer || fabricAuthUnaryContext(ctx)
 
 	localBuf := s.buildLocalForwarding()
 

@@ -81,10 +81,12 @@ func withPeerMarkers(ctx context.Context, m peerMarkers) context.Context {
 	return context.WithValue(ctx, peerMarkerCtxKey, m)
 }
 
-// peerMarkersFromContext returns the trusted markers. A context with no
-// capability yields the zero value — both false — which is the SAFE direction
-// for both markers: false means "do the peer work", so a stripped or forged
-// header can only cause MORE work to be attempted, never less.
+// peerMarkersFromContext returns the trusted markers. On the loopback listener
+// the zero value (both false) is the safe direction because local calls must
+// still fan out to the peer. On the fabric listener, omitting x-peer-forwarded
+// is NOT safe for mutations (#19491 — stripping it could otherwise turn the
+// receiver into a re-signing/re-forwarding oracle), so peerForwardedFromContext
+// also honors fabricAuthUnaryContext and signed nonces bind x-peer-forwarded.
 func peerMarkersFromContext(ctx context.Context) peerMarkers {
 	m, _ := ctx.Value(peerMarkerCtxKey).(peerMarkers)
 	return m

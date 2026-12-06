@@ -414,12 +414,14 @@ func writeNeighSummary(buf *strings.Builder, neighbors []netlink.Neigh, stateFn 
 // peerForwardedFromContext reports whether this request was forwarded by the
 // cluster peer.
 //
-// #5883: it reads the in-process capability (peer_marker_5883.go), NOT the
-// `x-peer-forwarded` header. Only the fabric listener's interceptor promotes
-// that header into the capability, and only after #4107 auth has accepted the
-// call; the loopback listener strips it and promotes nothing. A caller cannot
-// set a context value, so the marker is no longer forgeable by anyone who can
-// merely reach a listener.
+// #5883 / #19491: it reads the in-process capability (peer_marker_5883.go) AND
+// the fabric-listener unary context marker (fabric_auth_reflection_19491.go),
+// NOT the raw `x-peer-forwarded` header. Only the fabric listener's chain sets
+// either capability, and only after #4107 auth has accepted the call; the
+// loopback listener strips the header and sets neither. Treating every
+// fabric-admitted unary call as already peer-forwarded ensures that stripping
+// the unsigned x-peer-forwarded header on the wire can never trick a node's
+// fabric listener into re-signing and re-forwarding a mutation back to its peer.
 func peerForwardedFromContext(ctx context.Context) bool {
-	return peerMarkersFromContext(ctx).forwarded
+	return peerMarkersFromContext(ctx).forwarded || fabricAuthUnaryContext(ctx)
 }

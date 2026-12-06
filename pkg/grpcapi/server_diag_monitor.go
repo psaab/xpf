@@ -694,13 +694,10 @@ const monitorNoPeerMarker = "xpf-no-peer"
 // spoof it to reach data it could not otherwise reach — the worst it can do is
 // force a would-be proxy to serve locally / report not-found.
 func monitorRequestForwardedFromPeer(ctx context.Context) bool {
-	// #5883: read the unforgeable in-process capability, not the raw header.
-	// The comment above is right that spoofing this marker reaches no data the
-	// caller could not otherwise reach — but "the worst it can do is force a
-	// would-be proxy to serve locally" is still a caller deciding a hop bound
-	// the operator did not, and it is the same key the session-clear path
-	// trusts. One mechanism for both, so neither can drift.
-	return peerMarkersFromContext(ctx).noPeer
+	// #5883 / #19491: read the unforgeable in-process capability (not the raw
+	// header) and honor the fabric-listener stream marker so stripping
+	// xpf-no-peer on the wire can never cause a fabric stream to re-proxy.
+	return peerMarkersFromContext(ctx).noPeer || fabricAuthStreamContext(ctx)
 }
 
 // monitorClusterState is the slice of the cluster manager the MonitorInterface
