@@ -395,54 +395,102 @@ pub(in crate::afxdp) fn is_wg_underlay_frame(
         && forwarding.owns_configured_ip(dst_ip)
 }
 
-/// #15102: is this frame a fragment (head or tail) of a WireGuard outer
-/// datagram to a configured listener? Heads are admitted by the ordinary
-/// listener/zone/ownership gates on their UDP header. Tails carry no UDP
-/// header, so they are admitted only when the reassembler already holds
-/// the head for the same outer identity — `has_head_for` is that check,
-/// supplied by the caller that owns the pool. A tail with no buffered
-/// head is not ours to buffer: it follows the ordinary path (and, in the
-/// shim's disposition, the kernel), exactly as a stray tail does today.
-pub(in crate::afxdp) fn is_wg_fragment_candidate(
+/// #19529: classification of an outer UDP fragment against configured
+/// WireGuard listeners before reassembly-pool admission.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::afxdp) enum WgFragmentDecision {
+    /// Admit to the worker's reassembly pool: either a WG transport-data head
+    /// passing listener/zone/ownership + canonical type + live `receiver_index`
+    /// checks, or a UDP tail matching an already-buffered head.
+    Admit,
+    /// Addressed to a configured WG listener as a transport-data head
+    /// (`type == 4`), but failed head verification (truncated < 8 B WG header
+    /// within declared outer IP length, nonzero reserved bytes, or unknown /
+    /// expired `receiver_index`). Consume and drop with zero pool state.
+    RejectHead,
+    /// Not a worker-owned WG fragment (transit UDP, non-listener port, wrong
+    /// zone, non-data WG record such as handshake/cookie, or stray tail).
+    NotCandidate,
+}
+
+/// #15102/#19529: classify whether `frame` is a WireGuard outer fragment
+/// (head or tail) to admit, reject at head admission, or leave untouched.
+/// Heads must pass listener/zone/ownership gates AND carry a canonical
+/// `WG_TYPE_DATA` 4-byte type word plus a live 4-byte `receiver_index` within
+/// the outer IP header's declared length (`outer_datagram_end`). Non-data
+/// payloads (handshake/cookie/unknown types) remain `NotCandidate` for the
+/// kernel/control socket. Tails carry no UDP header, so they are admitted only
+/// when the reassembler already holds the head for the same outer identity
+/// (`has_head_for_tail`).
+pub(in crate::afxdp) fn classify_wg_fragment(
     frame: &[u8],
     meta: UserspaceDpMeta,
     forwarding: &ForwardingState,
     has_head_for_tail: bool,
-) -> bool {
+) -> WgFragmentDecision {
     if !forwarding.has_wg_tunnels {
-        return false;
+        return WgFragmentDecision::NotCandidate;
     }
     if crate::afxdp::gre_reassembly::frame_is_first_fragment(frame, meta) {
         // Head: full listener admission on its UDP header.
         if meta.protocol != crate::ip_proto::PROTO_UDP {
-            return false;
+            return WgFragmentDecision::NotCandidate;
         }
         let Some(end) = outer_datagram_end(frame, meta) else {
-            return false;
+            return WgFragmentDecision::NotCandidate;
         };
         let l4 = meta.l4_offset as usize;
-        let Some(udp) = l4.checked_add(8).and_then(|e| frame.get(l4..e)) else {
-            return false;
+        let Some(udp_end) = l4.checked_add(8) else {
+            return WgFragmentDecision::NotCandidate;
         };
-        if udp.len() < 8 || l4 + 8 > end {
-            return false;
+        if udp_end > end {
+            return WgFragmentDecision::NotCandidate;
         }
+        let Some(udp) = frame.get(l4..udp_end) else {
+            return WgFragmentDecision::NotCandidate;
+        };
         let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
         let Some(dst_ip) = outer_destination_ip(frame, meta) else {
-            return false;
+            return WgFragmentDecision::NotCandidate;
         };
         let ingress_ifindex = logical_ingress_ifindex(forwarding, meta);
-        let Some((endpoint, _)) =
+        let Some((endpoint, engine)) =
             wg_endpoint_for_listen_port(forwarding, dst_port, dst_ip, ingress_ifindex)
         else {
-            return false;
+            return WgFragmentDecision::NotCandidate;
         };
-        wg_outer_zone_matches(forwarding, endpoint, ingress_ifindex, dst_ip)
-            && forwarding.owns_configured_ip(dst_ip)
+        if !wg_outer_zone_matches(forwarding, endpoint, ingress_ifindex, dst_ip)
+            || !forwarding.owns_configured_ip(dst_ip)
+        {
+            return WgFragmentDecision::NotCandidate;
+        }
+        // Bound WG payload strictly by the outer IP declared length (`end`) so
+        // trailing capture bytes past IP total_len cannot spoof a valid header.
+        let payload = frame.get(udp_end..end).unwrap_or(&[]);
+        if payload.first().copied() != Some(WG_TYPE_DATA) {
+            return WgFragmentDecision::NotCandidate;
+        }
+        // Require the 4-byte canonical type word ([4, 0, 0, 0]) and 4-byte
+        // little-endian receiver_index naming a live session before allocating
+        // any reassembly slot.
+        let Some(wg_head) = payload.get(..8) else {
+            return WgFragmentDecision::RejectHead;
+        };
+        if !super::handshake::is_canonical_type(wg_head, WG_TYPE_DATA) {
+            return WgFragmentDecision::RejectHead;
+        }
+        let receiver_index = u32::from_le_bytes([wg_head[4], wg_head[5], wg_head[6], wg_head[7]]);
+        if !engine.has_live_session(receiver_index) {
+            return WgFragmentDecision::RejectHead;
+        }
+        WgFragmentDecision::Admit
+    } else if has_head_for_tail
+        && crate::afxdp::gre_reassembly::fragment_upper_protocol(frame, meta)
+            == Some(crate::ip_proto::PROTO_UDP)
+    {
+        WgFragmentDecision::Admit
     } else {
-        has_head_for_tail
-            && crate::afxdp::gre_reassembly::fragment_upper_protocol(frame, meta)
-                == Some(crate::ip_proto::PROTO_UDP)
+        WgFragmentDecision::NotCandidate
     }
 }
 

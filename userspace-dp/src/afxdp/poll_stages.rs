@@ -467,7 +467,13 @@ pub(super) fn stage_native_gre_decap(
         } else {
             crate::afxdp::gre_reassembly::OfferAdmission::Tail
         };
-        return match reassembler.offer(raw_frame, meta, now_ns, admission) {
+        return match reassembler.offer_for_protocol(
+            raw_frame,
+            meta,
+            now_ns,
+            crate::ip_proto::PROTO_GRE,
+            admission,
+        ) {
             Some((frame, rmeta)) => {
                 let mut filtered = false;
                 let pkt = crate::afxdp::gre::try_native_gre_decap_from_frame_with_input_filter(
@@ -554,59 +560,74 @@ pub(super) fn stage_wg_decap(
     // #15102: an outer-fragmented WG datagram must be reassembled before
     // decap. Heads keep protocol UDP; tails carry the 255 sentinel with
     // UDP recoverable from the Fragment header / IP Protocol byte.
-    // #16028: heads create pool state (listener/zone/ownership admission
-    // in `is_wg_fragment_candidate` + per-source sub-quota in the pool);
+    // #16028/#19529: heads create pool state only after listener/zone/
+    // ownership + canonical WG_TYPE_DATA + live receiver_index admission in
+    // `classify_wg_fragment`, plus per-protocol and per-source pool quotas;
+    // unauthenticated WG data heads are consumed-and-counted with zero state;
     // tails consult only via the buffered-head check.
-    if crate::afxdp::gre_reassembly::frame_is_fragment_for_protocol(
-        raw_frame,
-        meta,
-        crate::ip_proto::PROTO_UDP,
-    ) {
+    if forwarding.has_wg_tunnels
+        && crate::afxdp::gre_reassembly::frame_is_fragment_for_protocol(
+            raw_frame,
+            meta,
+            crate::ip_proto::PROTO_UDP,
+        )
+    {
         let has_head = reassembler.has_admitted_head(raw_frame, meta, crate::ip_proto::PROTO_UDP);
-        if crate::afxdp::wg::decap::is_wg_fragment_candidate(raw_frame, meta, forwarding, has_head)
-        {
-            let admission = if crate::afxdp::gre_reassembly::frame_is_first_fragment(
-                raw_frame, meta,
-            ) {
-                crate::afxdp::gre_reassembly::OfferAdmission::Head
-            } else {
-                crate::afxdp::gre_reassembly::OfferAdmission::Tail
-            };
-            return match reassembler.offer_for_protocol(
-                raw_frame,
-                meta,
-                now_ns,
-                crate::ip_proto::PROTO_UDP,
-                admission,
-            ) {
-                Some((frame, rmeta)) => {
-                    let mut filtered = false;
-                    let pkt = crate::afxdp::wg::decap::try_wg_decap_from_frame_with_input_filter(
-                        &frame,
-                        rmeta,
-                        forwarding,
-                        wg_scratch,
-                        outer_input_filter_allows,
-                        &mut filtered,
-                    );
-                    if filtered {
-                        return WgDecapStage::FilterDropped;
+        match crate::afxdp::wg::decap::classify_wg_fragment(raw_frame, meta, forwarding, has_head) {
+            crate::afxdp::wg::decap::WgFragmentDecision::Admit => {
+                let admission = if crate::afxdp::gre_reassembly::frame_is_first_fragment(
+                    raw_frame, meta,
+                ) {
+                    crate::afxdp::gre_reassembly::OfferAdmission::Head
+                } else {
+                    crate::afxdp::gre_reassembly::OfferAdmission::Tail
+                };
+                return match reassembler.offer_for_protocol(
+                    raw_frame,
+                    meta,
+                    now_ns,
+                    crate::ip_proto::PROTO_UDP,
+                    admission,
+                ) {
+                    Some((frame, rmeta)) => {
+                        let mut filtered = false;
+                        let pkt =
+                            crate::afxdp::wg::decap::try_wg_decap_from_frame_with_input_filter(
+                                &frame,
+                                rmeta,
+                                forwarding,
+                                wg_scratch,
+                                outer_input_filter_allows,
+                                &mut filtered,
+                            );
+                        if filtered {
+                            return WgDecapStage::FilterDropped;
+                        }
+                        match pkt {
+                            Some(p) => WgDecapStage::Decapped(p.meta, p.frame),
+                            // Reassembled but not decryptable (e.g. forged
+                            // ciphertext under a sniffed receiver_index): fail
+                            // closed, do not fall through with a synthetic
+                            // frame downstream stages would misread.
+                            None => WgDecapStage::Buffered,
+                        }
                     }
-                    match pkt {
-                        Some(p) => WgDecapStage::Decapped(p.meta, p.frame),
-                        // Reassembled but not a WG record for us (e.g. a
-                        // handshake fragment the head check admitted on
-                        // port alone): fail closed, do not fall through
-                        // with a synthetic frame downstream stages would
-                        // misread as a native packet.
-                        None => WgDecapStage::Buffered,
-                    }
-                }
-                None => WgDecapStage::Buffered,
-            };
+                    None => WgDecapStage::Buffered,
+                };
+            }
+            crate::afxdp::wg::decap::WgFragmentDecision::RejectHead => {
+                // #19529: unauthenticated/unknown-session WG data head to our
+                // listener — consume and count with zero pool state so it
+                // neither exhausts reassembly slots nor leaks to the kernel.
+                crate::afxdp::gre_reassembly::note_outer_frag_drop();
+                return WgDecapStage::Buffered;
+            }
+            crate::afxdp::wg::decap::WgFragmentDecision::NotCandidate => {
+                // A UDP fragment that is not a worker-owned WG data candidate
+                // (stray tail, transit, non-listener port, or handshake/cookie)
+                // keeps its ordinary disposition below.
+            }
         }
-        // A UDP fragment that is not a WG candidate (stray tail, transit,
-        // non-listener port) keeps its ordinary disposition below.
     }
     let mut filtered = false;
     let decapped = crate::afxdp::wg::decap::try_wg_decap_from_frame_with_input_filter(

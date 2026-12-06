@@ -1980,6 +1980,20 @@ impl WgEngine {
         }
     }
 
+    /// #19529: whether `receiver_index` names a live (non-expired) session on
+    /// this engine. Used by WG outer-fragment head admission before allocating
+    /// reassembly pool state so unauthenticated or unknown-session UDP
+    /// fragments cannot occupy pool slots.
+    #[inline]
+    pub(crate) fn has_live_session(&self, receiver_index: u32) -> bool {
+        let now_ns = self.now_ns();
+        self.sessions_by_local_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&receiver_index)
+            .is_some_and(|session| !session.expired_at(now_ns))
+    }
+
     /// Hot-path decap.
     ///
     /// `wg_record` is the WG transport record extracted from the

@@ -20,18 +20,21 @@
 //! in [`GRE_OUTER_FRAG_DROPS`]; a completed datagram is returned exactly
 //! once as a synthetic unfragmented frame for the ordinary decap path.
 //!
-//! #16028: state CREATION is head-only and per-source sub-quota'd.
-//! `OfferAdmission::Head` (GRE: caller proved the outer tuple names a
-//! configured endpoint via the full `match_tunnel_endpoint` — transport
-//! domain, GRE key, resolved transport egress, ingress host-inbound —
-//! or WG: caller proved head listener/zone/ownership admission) is the
-//! only mode that may create an entry; a tail consults the pool and
-//! buffers only against a head-created entry, so a tail flood creates
-//! no state. Heads from one outer source may hold at most
-//! [`MAX_GRE_FRAG_DATAGRAMS_PER_SRC`] entries, so one (even configured,
-//! even correctly-keyed) peer's head-spoof flood cannot occupy the
-//! whole shared pool and starve the other protocol or other peers;
-//! entries contributed by a second source are never evicted by it.
+//! #16028/#19529: state CREATION is head-only, protocol-isolated, and
+//! per-source sub-quota'd. `OfferAdmission::Head` (GRE: caller proved the
+//! outer tuple names a configured endpoint via the full `match_tunnel_endpoint`
+//! — transport domain, GRE key, resolved transport egress, ingress
+//! host-inbound — or WG: caller proved listener/zone/ownership + canonical
+//! `WG_TYPE_DATA` + live `receiver_index`) is the only mode that may create an
+//! entry; a tail consults the pool and buffers only against a head-created
+//! entry, so a tail flood creates no state. Each tunnel protocol (`PROTO_GRE`,
+//! `PROTO_UDP`) may hold at most [`MAX_GRE_FRAG_DATAGRAMS_PER_PROTO`] entries
+//! (half the shared pool), guaranteeing neither protocol can starve the other
+//! even under multi-source floods. Within a protocol's reservation, any single
+//! outer source (IPv4 /32 or IPv6 /64 prefix) may hold at most
+//! [`MAX_GRE_FRAG_DATAGRAMS_PER_SRC`] entries (half the protocol slice), so
+//! one peer or flooding IPv6 /64 cannot starve another peer; entries
+//! contributed by another protocol or source are never evicted.
 
 use super::frame::IPV6_GENERIC_EXT_HEADERS;
 use super::types::UserspaceDpMeta;
@@ -42,12 +45,23 @@ pub(super) const MAX_GRE_FRAG_DATAGRAMS: usize = 64;
 pub(super) const MAX_GRE_FRAG_BYTES: usize = 64 * 1024;
 pub(super) const MAX_GRE_FRAGS_PER_DATAGRAM: usize = 32;
 pub(super) const GRE_FRAG_TIMEOUT_NS: u64 = 10_000_000_000;
-/// #16028: per-outer-source sub-quota of the shared 64-entry pool.
-/// One source may hold at most half the pool, so a second source
-/// (the other tunnel protocol's peer, or another peer) always has
-/// the other half available. No eviction: an over-quota head is a
-/// counted drop, never a reason to evict another source's entry.
-pub(super) const MAX_GRE_FRAG_DATAGRAMS_PER_SRC: usize = MAX_GRE_FRAG_DATAGRAMS / 2;
+/// #19529: per-protocol cap within the shared 64-entry pool.
+/// Neither GRE (`PROTO_GRE`) nor WireGuard (`PROTO_UDP`) may hold more than
+/// half the shared pool, so even a multi-source flood in one protocol can
+/// never exhaust the other protocol's reassembly reservation.
+pub(super) const MAX_GRE_FRAG_DATAGRAMS_PER_PROTO: usize = MAX_GRE_FRAG_DATAGRAMS / 2;
+/// #16028/#19529: per-outer-source sub-quota (half of a protocol's slice;
+/// aggregated by /64 prefix for IPv6). One source (or IPv6 /64) may hold at
+/// most half of its protocol's reservation, so a second peer in the same
+/// protocol always has room available. No eviction: an over-quota head is a
+/// counted drop, never a reason to evict another source's or protocol's entry.
+pub(super) const MAX_GRE_FRAG_DATAGRAMS_PER_SRC: usize = MAX_GRE_FRAG_DATAGRAMS_PER_PROTO / 2;
+
+const _: () = {
+    assert!(MAX_GRE_FRAG_DATAGRAMS_PER_PROTO * 2 <= MAX_GRE_FRAG_DATAGRAMS);
+    assert!(MAX_GRE_FRAG_DATAGRAMS_PER_SRC * 2 <= MAX_GRE_FRAG_DATAGRAMS_PER_PROTO);
+    assert!(MAX_GRE_FRAG_DATAGRAMS_PER_SRC > 0);
+};
 
 /// #16028: whether an offered fragment may CREATE a new pool entry.
 /// `Head` = caller-admitted head (offset 0, endpoint/listener gates
@@ -73,6 +87,31 @@ pub(in crate::afxdp) fn gre_outer_frag_counter_test_lock() -> std::sync::MutexGu
 
 fn counted_drop() {
     GRE_OUTER_FRAG_DROPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// #19529: count an outer-fragment drop rejected by caller-side head admission
+/// (e.g. an unauthenticated or unknown-session WG data head) before touching
+/// the reassembly pool.
+#[inline]
+pub(super) fn note_outer_frag_drop() {
+    counted_drop();
+}
+
+/// #19529: source-quota equivalence. IPv4 matches by exact /32; IPv6
+/// aggregates by /64 prefix so one host/subnet rotating interface identifiers
+/// cannot evade `MAX_GRE_FRAG_DATAGRAMS_PER_SRC`. Reassembly identity
+/// (`FragKey`) still uses the full 16-byte address so distinct peers in a /64
+/// never splice.
+#[inline]
+fn same_quota_source(a: &FragKey, b: &FragKey) -> bool {
+    if a.family != b.family {
+        return false;
+    }
+    match a.family as i32 {
+        libc::AF_INET => a.src[..4] == b.src[..4],
+        libc::AF_INET6 => a.src[..8] == b.src[..8],
+        _ => a.src == b.src,
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -445,6 +484,9 @@ impl GreReassembler {
     /// or counted-drop). The caller owns disposition of the returned frame.
     /// #16028: `admission` gates state CREATION (see [`OfferAdmission`]);
     /// a `Tail` offer against an existing entry still buffers/completes.
+    /// #19529: test-only — production callers must pass an explicit expected
+    /// upper protocol via [`Self::offer_for_protocol`].
+    #[cfg(test)]
     pub(super) fn offer(
         &mut self,
         frame: &[u8],
@@ -482,6 +524,17 @@ impl GreReassembler {
             counted_drop();
             return None;
         };
+        // #19529: structurally enforce the two-protocol pool invariant so
+        // `2 * MAX_GRE_FRAG_DATAGRAMS_PER_PROTO <= MAX_GRE_FRAG_DATAGRAMS`
+        // cannot be bypassed by any caller passing an untyped fragment with a
+        // third upper_protocol (e.g. IPv6 Fragment(Next=60) -> DestOpts).
+        if !matches!(
+            info.key.upper_protocol,
+            crate::ip_proto::PROTO_GRE | crate::ip_proto::PROTO_UDP
+        ) {
+            counted_drop();
+            return None;
+        }
         // #16028: admission must agree with the fragment's own offset.
         // A Head offer of a tail, or a Tail offer of a head, is a
         // caller bug / spoof shape — count and refuse, never create.
@@ -524,16 +577,26 @@ impl GreReassembler {
                 counted_drop();
                 return None;
             }
-            // #16028: per-source sub-quota. One outer source (across
-            // protocols/ingresses — the strictly stronger bound) may
-            // hold at most half the shared pool; an over-quota head
-            // is a counted drop and never evicts another source.
-            let src_entries = self
-                .entries
-                .keys()
-                .filter(|k| k.family == info.key.family && k.src == info.key.src)
-                .count();
-            if src_entries >= MAX_GRE_FRAG_DATAGRAMS_PER_SRC {
+            // #16028/#19529: enforce per-protocol reservation and per-source
+            // sub-quota (scoped within the protocol's reservation) in a single
+            // allocation-free pass over the <=64-entry map. Neither one
+            // protocol (across arbitrary sources) nor one source (IPv4 /32 or
+            // IPv6 /64 within a protocol) may starve another protocol or peer;
+            // over-quota heads are counted drops and never evict existing
+            // entries.
+            let mut proto_entries = 0usize;
+            let mut src_entries = 0usize;
+            for k in self.entries.keys() {
+                if k.upper_protocol == info.key.upper_protocol {
+                    proto_entries += 1;
+                    if same_quota_source(k, &info.key) {
+                        src_entries += 1;
+                    }
+                }
+            }
+            if proto_entries >= MAX_GRE_FRAG_DATAGRAMS_PER_PROTO
+                || src_entries >= MAX_GRE_FRAG_DATAGRAMS_PER_SRC
+            {
                 counted_drop();
                 return None;
             }
