@@ -73,8 +73,6 @@ fn import_synced(
     nat: crate::nat::NatDecision,
     source_nat_static: Option<bool>,
 ) -> bool {
-    let static_externals = state.static_nat.external_identities();
-    let nptv6_externals = state.nptv6.externals();
     crate::nat::reserve_synced_source_nat_allocation_untracked(
         &state.iface_nat_allocators,
         &state.source_nat_rules,
@@ -85,8 +83,8 @@ fn import_synced(
         0,
         crate::nat::SyncedSourceNatDomains {
             source_nat_static,
-            static_externals: Some(&static_externals),
-            nptv6_externals: Some(&nptv6_externals),
+            static_externals: state.static_nat.external_identities(),
+            nptv6_externals: Some(state.nptv6.externals_slice()),
         },
     )
 }

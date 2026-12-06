@@ -610,6 +610,25 @@ impl crate::afxdp::ha::SessionDomain {
         ),
         (),
     > {
+        let needs_snat_reserve = !entry.metadata.is_reverse
+            && !entry.decision.nat.nat64
+            && entry.decision.nat.rewrite_src.is_some();
+        let needs_nat64_reserve = !entry.metadata.is_reverse && entry.decision.nat.nat64;
+        let needs_persistent_inbound = existing_hold.is_some()
+            || (!entry.metadata.is_reverse
+                && !entry.decision.nat.nat64
+                && !entry.decision.nat.nptv6
+                && entry.decision.nat.rewrite_dst.is_some());
+        if !needs_snat_reserve && !needs_nat64_reserve && !needs_persistent_inbound {
+            entry.persistent_lease_hold = None;
+            return Ok((
+                AllocatorHolderSnapshot {
+                    source_nat: None,
+                    nat64: None,
+                },
+                None,
+            ));
+        }
         let now_ns = monotonic_nanos();
         // #7209: ONE load of the published view, bound for the whole call. Two
         // loads inside one import can straddle a publish and resolve the
@@ -617,72 +636,78 @@ impl crate::afxdp::ha::SessionDomain {
         // the pairing defect #6592 closed, reintroduced at a different layer.
         let view = self.runtime_view();
         let forwarding = view.forwarding();
-        // #15191: the non-pool domains, from this same generation.
-        let static_externals = forwarding.static_nat.external_identities();
-        let nptv6_externals = forwarding.nptv6.externals();
-        let domains = crate::nat::SyncedSourceNatDomains {
-            source_nat_static: entry.source_nat_static,
-            static_externals: Some(&static_externals),
-            nptv6_externals: Some(&nptv6_externals),
-        };
+        let (source_nat_reserved, source_nat_holders, selected_hold, displaced_hold) =
+            if needs_snat_reserve || needs_persistent_inbound {
+                // #15191 / #19247: borrow the memoized non-pool domains from
+                // this same generation with zero allocation and zero Arc
+                // refcount bounce.
+                let domains = crate::nat::SyncedSourceNatDomains {
+                    source_nat_static: entry.source_nat_static,
+                    static_externals: forwarding.static_nat.external_identities(),
+                    nptv6_externals: Some(forwarding.nptv6.externals_slice()),
+                };
 
-        let zones =
-            crate::afxdp::session_glue::synced_source_nat_zone_pair(forwarding, &entry.metadata);
-        // #7209: count the degraded path. Bumped HERE, on the coordinator's
-        // once-per-import pre-publish reservation, and deliberately NOT at the
-        // worker-side twin in `commands/upsert_synced.rs`: that one runs on
-        // EVERY worker for the same entry (the command is fanned out to each
-        // queue), so counting there would multiply one degraded import by the
-        // worker count and make the metric a function of `--workers` rather
-        // than of what happened.
-        //
-        // Counted only when the unresolved pair actually COST something. The
-        // reservation early-returns for a reverse session and for one with no
-        // source-NAT rewrite (`reserve_synced_source_nat_allocation_with_holder`
-        // returns on `is_reverse` and on `rewrite_src == None`), so for those
-        // the zone pair is never consulted and nothing is degraded. Counting
-        // them would make the metric a function of how much non-NAT traffic the
-        // peer syncs rather than of what was lost — an operator watching it
-        // would see it climb on a healthy cluster and learn to ignore it.
-        if zones.is_none() && !entry.metadata.is_reverse && entry.decision.nat.rewrite_src.is_some()
-        {
-            self.sessions
-                .synced_import_zone_unresolved
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        let (source_nat_reserved, source_nat_holders, persistent_selection) =
-            if capture_holder_snapshot {
-                crate::nat::reserve_synced_source_nat_allocation_untracked_with_holder_snapshot_and_hold(
-                    &forwarding.iface_nat_allocators,
-                    &forwarding.source_nat_rules,
-                    &entry.key,
-                    entry.decision.nat,
-                    entry.metadata.is_reverse,
-                    zones,
-                    now_ns,
-                    domains,
-                    existing_hold,
-                )
+                let zones = crate::afxdp::session_glue::synced_source_nat_zone_pair(
+                    forwarding,
+                    &entry.metadata,
+                );
+                // #7209: count the degraded path. Bumped HERE, on the
+                // coordinator's once-per-import pre-publish reservation, and
+                // deliberately NOT at the worker-side twin in
+                // `commands/upsert_synced.rs`: that one runs on EVERY worker
+                // for the same entry (the command is fanned out to each queue),
+                // so counting there would multiply one degraded import by the
+                // worker count and make the metric a function of `--workers`
+                // rather than of what happened.
+                //
+                // Counted only when the unresolved pair actually COST something.
+                // The reservation early-returns for a reverse session and for
+                // one with no source-NAT rewrite, so for those the zone pair is
+                // never consulted and nothing is degraded.
+                if zones.is_none() && needs_snat_reserve {
+                    self.sessions
+                        .synced_import_zone_unresolved
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if capture_holder_snapshot {
+                    let (reserved, holders, selection) =
+                        crate::nat::reserve_synced_source_nat_allocation_untracked_with_holder_snapshot_and_hold(
+                            &forwarding.iface_nat_allocators,
+                            &forwarding.source_nat_rules,
+                            &entry.key,
+                            entry.decision.nat,
+                            entry.metadata.is_reverse,
+                            zones,
+                            now_ns,
+                            domains,
+                            existing_hold,
+                        );
+                    (reserved, holders, selection.hold, selection.displaced_hold)
+                } else {
+                    let (reserved, selection) =
+                        crate::nat::reserve_synced_source_nat_allocation_untracked_with_hold(
+                            &forwarding.iface_nat_allocators,
+                            &forwarding.source_nat_rules,
+                            &entry.key,
+                            entry.decision.nat,
+                            entry.metadata.is_reverse,
+                            zones,
+                            now_ns,
+                            domains,
+                            existing_hold,
+                        );
+                    (reserved, None, selection.hold, selection.displaced_hold)
+                }
             } else {
-                let (reserved, selection) =
-                    crate::nat::reserve_synced_source_nat_allocation_untracked_with_hold(
-                        &forwarding.iface_nat_allocators,
-                        &forwarding.source_nat_rules,
-                        &entry.key,
-                        entry.decision.nat,
-                        entry.metadata.is_reverse,
-                        zones,
-                        now_ns,
-                        domains,
-                        existing_hold,
-                    );
-                (reserved, None, selection)
+                (true, None, None, None)
             };
-        entry.persistent_lease_hold = persistent_selection.hold;
+        entry.persistent_lease_hold = selected_hold;
         if !source_nat_reserved {
             return Err(());
         }
-        let (nat64_reserved, nat64_holders) = if capture_holder_snapshot {
+        let (nat64_reserved, nat64_holders) = if !needs_nat64_reserve {
+            (true, None)
+        } else if capture_holder_snapshot {
             crate::nat64::reserve_synced_nat64_allocation_untracked_with_holder_snapshot(
                 &forwarding.nat64,
                 &entry.key,
@@ -703,7 +728,7 @@ impl crate::afxdp::ha::SessionDomain {
             )
         };
         if !nat64_reserved {
-            let hold_changed = persistent_selection.hold != existing_hold;
+            let hold_changed = selected_hold != existing_hold;
             crate::nat::release_synced_source_nat_allocation_untracked_preserving_persistent_hold(
                 &forwarding.iface_nat_allocators,
                 &forwarding.source_nat_rules,
@@ -712,7 +737,7 @@ impl crate::afxdp::ha::SessionDomain {
                 entry.metadata.is_reverse,
                 now_ns,
             );
-            if hold_changed && let Some(candidate_hold) = persistent_selection.hold {
+            if hold_changed && let Some(candidate_hold) = selected_hold {
                 crate::nat::release_recorded_persistent_inbound_hold(
                     &forwarding.source_nat_rules,
                     candidate_hold,
@@ -726,7 +751,7 @@ impl crate::afxdp::ha::SessionDomain {
                 source_nat: source_nat_holders,
                 nat64: nat64_holders,
             },
-            persistent_selection.displaced_hold,
+            displaced_hold,
         ))
     }
 
@@ -792,79 +817,93 @@ impl crate::afxdp::ha::SessionDomain {
         if let Some(previous) = previous_entry
             && !previous.metadata.is_reverse
         {
-            let zones = crate::afxdp::session_glue::synced_source_nat_zone_pair(
-                forwarding,
-                &previous.metadata,
-            );
-            // #15191: the non-pool domains, from this same generation.
-            let prev_static_externals = forwarding.static_nat.external_identities();
-            let prev_nptv6_externals = forwarding.nptv6.externals();
-            let prev_domains = crate::nat::SyncedSourceNatDomains {
-                source_nat_static: previous.source_nat_static,
-                static_externals: Some(&prev_static_externals),
-                nptv6_externals: Some(&prev_nptv6_externals),
+            let previous_needs_snat =
+                !previous.decision.nat.nat64 && previous.decision.nat.rewrite_src.is_some();
+            let snat_restored = if previous_needs_snat {
+                let zones = crate::afxdp::session_glue::synced_source_nat_zone_pair(
+                    forwarding,
+                    &previous.metadata,
+                );
+                // #15191 / #19247: borrow the memoized non-pool domains from
+                // this same generation with zero allocation and zero Arc
+                // refcount bounce.
+                let prev_domains = crate::nat::SyncedSourceNatDomains {
+                    source_nat_static: previous.source_nat_static,
+                    static_externals: forwarding.static_nat.external_identities(),
+                    nptv6_externals: Some(forwarding.nptv6.externals_slice()),
+                };
+                let mut restored =
+                    crate::nat::reserve_synced_source_nat_allocation_untracked_preserving_persistent_hold(
+                        &forwarding.iface_nat_allocators,
+                        &forwarding.source_nat_rules,
+                        &previous.key,
+                        previous.decision.nat,
+                        false,
+                        zones,
+                        now_ns,
+                        prev_domains,
+                    );
+                if restored {
+                    if let Some(snapshot) = holder_snapshot.source_nat.as_ref() {
+                        let mask = snapshot.holder_mask();
+                        for worker_id in 0u32..128 {
+                            if mask & (1u128 << worker_id) != 0
+                                && !crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+                                    &forwarding.iface_nat_allocators,
+                                    &forwarding.source_nat_rules,
+                                    &previous.key,
+                                    previous.decision.nat,
+                                    false,
+                                    zones,
+                                    now_ns,
+                                    worker_id,
+                                    prev_domains,
+                                )
+                            {
+                                restored = false;
+                            }
+                        }
+                        if restored && !snapshot.restore_metadata() {
+                            restored = false;
+                        }
+                    }
+                }
+                restored
+            } else if let Some(snapshot) = holder_snapshot.source_nat.as_ref() {
+                snapshot.restore_metadata()
+            } else {
+                true
             };
-            let mut snat_restored =
-                crate::nat::reserve_synced_source_nat_allocation_untracked_preserving_persistent_hold(
-                    &forwarding.iface_nat_allocators,
-                    &forwarding.source_nat_rules,
+            let nat64_restored = if previous.decision.nat.nat64 {
+                let mut restored = crate::nat64::reserve_synced_nat64_allocation(
+                    &forwarding.nat64,
                     &previous.key,
                     previous.decision.nat,
                     false,
-                    zones,
                     now_ns,
-                    prev_domains,
                 );
-            if snat_restored {
-                if let Some(snapshot) = holder_snapshot.source_nat.as_ref() {
-                    let mask = snapshot.holder_mask();
-                    for worker_id in 0u32..128 {
-                        if mask & (1u128 << worker_id) != 0
-                            && !crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
-                                &forwarding.iface_nat_allocators,
-                                &forwarding.source_nat_rules,
-                                &previous.key,
-                                previous.decision.nat,
-                                false,
-                                zones,
-                                now_ns,
-                                worker_id,
-                                prev_domains,
-                            )
-                        {
-                            snat_restored = false;
-                        }
-                    }
-                    if snat_restored && !snapshot.restore_metadata() {
-                        snat_restored = false;
-                    }
-                }
-            }
-            let mut nat64_restored = crate::nat64::reserve_synced_nat64_allocation(
-                &forwarding.nat64,
-                &previous.key,
-                previous.decision.nat,
-                false,
-                now_ns,
-            );
-            if nat64_restored {
-                if let Some(mask) = holder_snapshot.nat64 {
-                    for worker_id in 0u32..128 {
-                        if mask & (1u128 << worker_id) != 0
-                            && !crate::nat64::reserve_synced_nat64_allocation_for_worker(
-                                &forwarding.nat64,
-                                &previous.key,
-                                previous.decision.nat,
-                                false,
-                                now_ns,
-                                worker_id,
-                            )
-                        {
-                            nat64_restored = false;
+                if restored {
+                    if let Some(mask) = holder_snapshot.nat64 {
+                        for worker_id in 0u32..128 {
+                            if mask & (1u128 << worker_id) != 0
+                                && !crate::nat64::reserve_synced_nat64_allocation_for_worker(
+                                    &forwarding.nat64,
+                                    &previous.key,
+                                    previous.decision.nat,
+                                    false,
+                                    now_ns,
+                                    worker_id,
+                                )
+                            {
+                                restored = false;
+                            }
                         }
                     }
                 }
-            }
+                restored
+            } else {
+                true
+            };
             previous_snat_restored = Some(snat_restored);
             previous_nat64_restored = Some(nat64_restored);
             if !snat_restored {

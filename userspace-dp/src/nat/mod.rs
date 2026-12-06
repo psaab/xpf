@@ -458,7 +458,7 @@ pub(crate) use source::process_source_nat_match_counters;
 // #6979: reachable fro the afxdp coordinator test that binds the retirement
 // wiring; the primitive itself stays covered by nat::tests_pool.
 pub(crate) use allocator::TranslatedTuple;
-pub(crate) use static_nat::{InterfaceStaticView, StaticExternalIdentities, StaticNatTable};
+pub(crate) use static_nat::{StaticExternalIdentities, StaticNatTable};
 pub(crate) use status::source_nat_pool_statuses;
 
 /// NatDecision is the cross-cutting output type for every NAT

@@ -166,16 +166,16 @@ fn pat_identity_excluded(
     peer || iface || static_owns || nptv6_owns
 }
 
-/// #16034: does any static external cover `rewrite_src` at ANY port, for
-/// an interface mint? Consults the per-build memoized
-/// [`crate::nat::InterfaceStaticView`] carried on interface rules (and
+/// #16034 / #19247: does any static external cover `rewrite_src` at ANY port,
+/// for an interface mint? Consults the per-build memoized
+/// [`crate::nat::StaticExternalIdentities`] shared by interface rules (and
 /// touched pool-rule siblings) — the mint path never rescans the whole
 /// static table. Own view first, then the identical shared view on
 /// siblings; the `rules` scan is over view presence, not table entries.
 fn interface_static_view<'a>(
     rule: &'a SourceNatRule,
     rules: &'a [SourceNatRule],
-) -> Option<&'a crate::nat::InterfaceStaticView> {
+) -> Option<&'a crate::nat::StaticExternalIdentities> {
     rule.iface_static_externals.as_deref().or_else(|| {
         rules
             .iter()

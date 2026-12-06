@@ -5,7 +5,7 @@ use super::{NatCounterStore, NatDecision, NatRuleCounter};
 use crate::StaticNATRuleSnapshot;
 use crate::prefix::{PrefixV4, PrefixV6};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -256,6 +256,13 @@ pub(crate) struct StaticNatTable {
     /// cold path (block rules are rare). Exact host entries above take
     /// precedence over an overlapping block.
     blocks: Vec<StaticNatBlock>,
+    /// #19247: memoized external-identity view built ONCE at the end of
+    /// `from_snapshots` from the finished `dnat` and `blocks` tables.
+    /// `StaticNatTable` is immutable after construction (all fields private,
+    /// no `&mut self` methods), so per-session callers borrow this view with
+    /// zero heap allocation and zero atomic refcount bounce. `None` when the
+    /// table has no installed entries so `Default::default()` allocates nothing.
+    external_identities: Option<Arc<StaticExternalIdentities>>,
 }
 
 /// #3031: a block-to-block static-NAT rule. `external` (the public side) and
@@ -281,50 +288,154 @@ pub(crate) struct StaticNatBlock {
     hit_counter: Option<Arc<NatRuleCounter>>,
 }
 
-/// #14368: one installed static external identity for the pool/NAT64 mint
-/// backstop. `external_port` is the port the static publish emits on the
-/// SNAT direction: `Some(match_dst_port)` for a port-mapped rule (the
-/// reverse SNAT un-translates the mapped port back to it), `None` for a
-/// whole-address rule (which preserves whatever source port its internal
-/// host used, so it can collide with ANY minted port on that address).
-/// `block` marks a #3031 block external: the address is the network base
-/// and `prefix_len`/`_v6` carry the span; the mint check must test the
-/// minted address against the whole prefix, not just the base.
+/// #19247: compact per-external-IP port ownership for [`StaticExternalIdentities`].
+///
+/// Whole-address (`None`) and single-port-mapped rules require zero secondary
+/// heap allocations, and `All` subsumes any port-mapped rules on the same IP.
+/// Multiple distinct port-mapped rules on one IP upgrade to an `FxHashSet<u16>`
+/// for O(1) build and O(1) `owns()` checks.
 #[derive(Clone, Debug)]
-pub(crate) struct StaticExternalIdentity {
-    pub(crate) external_ip: IpAddr,
-    pub(crate) external_port: Option<u16>,
-    pub(crate) block: Option<(u8, bool)>,
-    pub(crate) from_zone: String,
-    pub(crate) from_interface: String,
-    pub(crate) from_routing_instance: String,
-    pub(crate) internal_ip: IpAddr,
+enum StaticIpPorts {
+    All,
+    Single(u16),
+    Many(FxHashSet<u16>),
 }
 
-/// #14368: the static table's external identities as one shared view.
+impl StaticIpPorts {
+    #[inline]
+    fn from_port(port: Option<u16>) -> Self {
+        match port {
+            None => Self::All,
+            Some(p) => Self::Single(p),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, port: Option<u16>) {
+        match (self, port) {
+            (slot, None) => *slot = Self::All,
+            (Self::All, Some(_)) => {}
+            (slot @ Self::Single(_), Some(p)) => {
+                let Self::Single(existing) = *slot else {
+                    unreachable!();
+                };
+                if existing != p {
+                    let mut set = FxHashSet::default();
+                    set.insert(existing);
+                    set.insert(p);
+                    *slot = Self::Many(set);
+                }
+            }
+            (Self::Many(set), Some(p)) => {
+                set.insert(p);
+            }
+        }
+    }
+
+    #[inline]
+    fn owns_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    #[inline]
+    fn owns(&self, port: u16) -> bool {
+        match self {
+            Self::All => true,
+            Self::Single(p) => *p == port,
+            Self::Many(set) => set.contains(&port),
+        }
+    }
+}
+
+/// #14368 / #16034 / #19247: the static table's external identities as one
+/// shared, address- and prefix-length-indexed view built once in
+/// [`StaticNatTable::from_snapshots`].
 ///
-/// A pool or NAT64 mint must never publish `(E:P -> R)` while a static
-/// session can publish the same tuple: the static publish is unconditional
-/// (whole-address preserves the host's source port; port-mapped emits its
-/// fixed external port), so the ONLY safe mint posture is to refuse a
-/// candidate the static domain covers. This is a CONFIG relation (which
+/// A pool, interface, or NAT64 mint must never publish `(E:P -> R)` while a
+/// static session can publish the same tuple: the static publish is
+/// unconditional (whole-address preserves the host's source port; port-mapped
+/// emits its fixed external port), so the ONLY safe mint posture is to refuse
+/// a candidate the static domain covers. This is a CONFIG relation (which
 /// externals exist), resolved once at forwarding build; whether a static
 /// flow is live at mint time is unknowable to the allocator, and refusing
 /// on config alone is the conservative direction — the Go #14368 gate
 /// already rejects this config at strict commit, so the backstop only ever
 /// fires on lenient / peer-synced / handcrafted installs.
+///
+/// #19247: host externals are indexed by external address (`FxHashMap` ->
+/// compact [`StaticIpPorts`]) and block externals are indexed by IP family and
+/// distinct active prefix mask (`Vec<(mask, FxHashSet<net>)>`), so both
+/// build-time and per-session/mint lookups are O(1) in rule count, share one
+/// `Arc` across `StaticNatTable`, `SourceNatRule` (pool & interface), and
+/// `Nat64Prefix`, and perform zero per-query heap allocations.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StaticExternalIdentities {
-    entries: Vec<StaticExternalIdentity>,
+    /// Host external address -> compact port ownership (`All` for whole-address
+    /// static, `Single(p)` for one port-mapped rule, `Many(set)` for >=2).
+    by_ip: FxHashMap<IpAddr, StaticIpPorts>,
+    /// IPv4 block externals grouped by distinct active netmask (`!host_mask_v4(len)`).
+    /// Each entry owns every port on every address matching `(ip & mask) in nets`.
+    v4_blocks: Vec<(u32, FxHashSet<u32>)>,
+    /// IPv6 block externals grouped by distinct active netmask (`!host_mask_v6(len)`).
+    v6_blocks: Vec<(u128, FxHashSet<u128>)>,
+    /// Total installed static entries (all host entries across scope groups +
+    /// block rules).
+    total_entries: usize,
 }
 
 impl StaticExternalIdentities {
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.total_entries == 0
     }
+
     /// Number of installed static external identities in this view.
+    #[inline]
     pub(crate) fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.total_entries
+    }
+
+    /// Does any installed static block cover `ip`? Probes only the distinct
+    /// prefix masks actually present for `ip`'s address family (zero work when
+    /// no blocks of that family exist; hard-bounded <= 32 v4 / <= 128 v6).
+    #[inline]
+    fn block_covers(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                if self.v4_blocks.is_empty() {
+                    return false;
+                }
+                let bits = u32::from(v4);
+                self.v4_blocks
+                    .iter()
+                    .any(|(mask, nets)| nets.contains(&(bits & *mask)))
+            }
+            IpAddr::V6(v6) => {
+                if self.v6_blocks.is_empty() {
+                    return false;
+                }
+                let bits = u128::from(v6);
+                self.v6_blocks
+                    .iter()
+                    .any(|(mask, nets)| nets.contains(&(bits & *mask)))
+            }
+        }
+    }
+
+    /// #14368: does any static entry (whole-address, block, or port-mapped)
+    /// cover `ip` at ANY port? Used at wiring time to decide whether a
+    /// rule/prefix touches the static domain at all, on interface mints, and by
+    /// synced import's unknown-provenance check (`owns_no_reservation`).
+    #[inline]
+    pub(crate) fn covers_address(&self, ip: IpAddr) -> bool {
+        self.by_ip.contains_key(&ip) || self.block_covers(ip)
+    }
+
+    /// #16034: does a whole-address or block static cover `ip`? Such a rule owns
+    /// EVERY port on `ip`, so no PAT mint on `ip` can ever succeed.
+    #[inline]
+    pub(crate) fn owns_all_ports(&self, ip: IpAddr) -> bool {
+        self.by_ip.get(&ip).is_some_and(StaticIpPorts::owns_all) || self.block_covers(ip)
     }
 
     /// Would a static publish emit `(ip, port)`? Port-mapped entries collide
@@ -333,133 +444,9 @@ impl StaticExternalIdentities {
     /// prefix. Remote-agnostic, matching the PAT peer check's posture
     /// (#6979): refusing can decline a mint toward a remote the static rule
     /// never serves, which costs one refused flow, never a duplicate.
+    #[inline]
     pub(crate) fn owns(&self, ip: IpAddr, port: u16) -> bool {
-        self.entries.iter().any(|e| {
-            if let Some(p) = e.external_port {
-                if p != port {
-                    return false;
-                }
-            }
-            match e.block {
-                Some((len, _)) => NatPrefix {
-                    base: e.external_ip,
-                    len,
-                }
-                .contains(ip),
-                None => e.external_ip == ip,
-            }
-        })
-    }
-
-    /// #14368: does any static entry cover `ip` at ANY port? Used at wiring
-    /// time to decide whether a rule/prefix touches the static domain at
-    /// all, so untouched configs keep the `None` fast path.
-    pub(crate) fn covers_address(&self, ip: IpAddr) -> bool {
-        self.entries.iter().any(|e| match e.block {
-            Some((len, _)) => NatPrefix {
-                base: e.external_ip,
-                len,
-            }
-            .contains(ip),
-            None => e.external_ip == ip,
-        })
-    }
-
-    /// #16034 fold: the external ports (`None` = whole-address, owns every
-    /// port) of every entry covering `ip`, in table order. The interface
-    /// wiring pass resolves this once per egress candidate and stores the
-    /// small result in the per-build memoized view; the mint path then
-    /// never rescans the whole table.
-    pub(crate) fn entries_covering(&self, ip: IpAddr) -> Vec<Option<u16>> {
-        self.entries
-            .iter()
-            .filter(|e| match e.block {
-                Some((len, _)) => NatPrefix {
-                    base: e.external_ip,
-                    len,
-                }
-                .contains(ip),
-                None => e.external_ip == ip,
-            })
-            .map(|e| e.external_port)
-            .collect()
-    }
-
-    /// #16034 fold: build the per-build memoized interface view (see
-    /// `InterfaceStaticView`). One pass over the entries; host externals
-    /// index by address, block externals keep their prefix.
-    pub(crate) fn interface_view(&self) -> InterfaceStaticView {
-        let mut view = InterfaceStaticView {
-            total_entries: self.entries.len(),
-            ..Default::default()
-        };
-        for e in &self.entries {
-            match e.block {
-                Some((len, _)) => view.blocks.push(NatPrefix {
-                    base: e.external_ip,
-                    len,
-                }),
-                None => view
-                    .by_ip
-                    .entry(e.external_ip)
-                    .or_default()
-                    .push(e.external_port),
-            }
-        }
-        view
-    }
-}
-
-/// #16034 fold: per-build memoized static view for interface mints.
-///
-/// Built ONCE per forwarding build from the installed static identities:
-/// host externals are indexed by external address and block externals are
-/// kept as the (small) prefix list, so the interface mint path consults
-/// only this index — it never rescans the whole static table, and a
-/// sibling pool rule no longer re-derives the same answer per mint.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct InterfaceStaticView {
-    /// host external address -> external ports of its static entries
-    /// (`None` value = whole-address static, owns every port).
-    by_ip: std::collections::HashMap<IpAddr, Vec<Option<u16>>>,
-    /// Block externals (prefix base + len); each owns every port on
-    /// every address in its prefix.
-    blocks: Vec<NatPrefix>,
-    /// Total static entries examined at build time (diagnostics/tests).
-    total_entries: usize,
-}
-
-impl InterfaceStaticView {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_ip.is_empty() && self.blocks.is_empty()
-    }
-
-    pub(crate) fn entry_count(&self) -> usize {
-        self.total_entries
-    }
-
-    /// Any static (whole-address, block, or port-mapped) covers `ip`.
-    pub(crate) fn covers_address(&self, ip: IpAddr) -> bool {
-        self.by_ip.contains_key(&ip) || self.blocks.iter().any(|b| b.contains(ip))
-    }
-
-    /// A whole-address or block static covers `ip` — it owns EVERY port,
-    /// so no interface mint on this address can ever succeed.
-    pub(crate) fn owns_all_ports(&self, ip: IpAddr) -> bool {
-        self.by_ip
-            .get(&ip)
-            .is_some_and(|ports| ports.iter().any(Option::is_none))
-            || self.blocks.iter().any(|b| b.contains(ip))
-    }
-
-    /// Would a static publish emit `(ip, port)`? Whole-address/block
-    /// entries own every port; port-mapped entries only their fixed port.
-    pub(crate) fn owns(&self, ip: IpAddr, port: u16) -> bool {
-        self.owns_all_ports(ip)
-            || self
-                .by_ip
-                .get(&ip)
-                .is_some_and(|ports| ports.iter().any(|p| *p == Some(port)))
+        self.by_ip.get(&ip).is_some_and(|ports| ports.owns(port)) || self.block_covers(ip)
     }
 }
 
@@ -480,40 +467,77 @@ fn static_dnat_decision(
 }
 
 impl StaticNatTable {
-    /// #14368: the externals view the pool/NAT64 mint backstop consults.
-    /// Built from the SAME installed entries the match paths use — host
-    /// entries from the DNAT map (keyed by external ip + match port, so the
-    /// emitted external port is the key's port) and block entries from
-    /// `blocks` — so a rule the table dropped (mismatched block, /0,
-    /// port-on-block) contributes nothing, mirroring the Go gate's
-    /// StaticNATRuleExcludedReason scoping.
-    pub(crate) fn external_identities(&self) -> StaticExternalIdentities {
-        let mut entries = Vec::new();
+    /// #14368 / #19247: build the externals view once at the end of
+    /// `from_snapshots` from the SAME installed entries the match paths use —
+    /// host entries from `dnat` (keyed by external ip + match port) and block
+    /// entries from `blocks` — so dropped rules contribute nothing, mirroring
+    /// the Go gate's `StaticNATRuleExcludedReason` scoping.
+    fn build_external_identities(&self) -> Option<StaticExternalIdentities> {
+        if self.dnat.is_empty() && self.blocks.is_empty() {
+            return None;
+        }
+        let mut by_ip: FxHashMap<IpAddr, StaticIpPorts> = FxHashMap::default();
+        let mut total_entries = 0usize;
         for ((ip, port), group) in &self.dnat {
-            for entry in group {
-                entries.push(StaticExternalIdentity {
-                    external_ip: *ip,
-                    external_port: *port,
-                    block: None,
-                    from_zone: entry.from_zone.clone(),
-                    from_interface: entry.from_interface.clone(),
-                    from_routing_instance: entry.from_routing_instance.clone(),
-                    internal_ip: entry.internal_ip,
-                });
+            if group.is_empty() {
+                continue;
+            }
+            total_entries += group.len();
+            by_ip
+                .entry(*ip)
+                .and_modify(|ports| ports.insert(*port))
+                .or_insert_with(|| StaticIpPorts::from_port(*port));
+        }
+        let mut v4_by_mask: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
+        let mut v6_by_mask: FxHashMap<u128, FxHashSet<u128>> = FxHashMap::default();
+        for blk in &self.blocks {
+            total_entries += 1;
+            match blk.external.base {
+                IpAddr::V4(base) => {
+                    let mask = !host_mask_v4(blk.external.len);
+                    v4_by_mask
+                        .entry(mask)
+                        .or_default()
+                        .insert(u32::from(base) & mask);
+                }
+                IpAddr::V6(base) => {
+                    let mask = !host_mask_v6(blk.external.len);
+                    v6_by_mask
+                        .entry(mask)
+                        .or_default()
+                        .insert(u128::from(base) & mask);
+                }
             }
         }
-        for blk in &self.blocks {
-            entries.push(StaticExternalIdentity {
-                external_ip: blk.external.base,
-                external_port: None,
-                block: Some((blk.external.len, blk.external.base.is_ipv6())),
-                from_zone: blk.from_zone.clone(),
-                from_interface: blk.from_interface.clone(),
-                from_routing_instance: blk.from_routing_instance.clone(),
-                internal_ip: blk.internal.base,
-            });
+        if total_entries == 0 {
+            return None;
         }
-        StaticExternalIdentities { entries }
+        let mut v4_blocks: Vec<(u32, FxHashSet<u32>)> = v4_by_mask.into_iter().collect();
+        v4_blocks.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut v6_blocks: Vec<(u128, FxHashSet<u128>)> = v6_by_mask.into_iter().collect();
+        v6_blocks.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        Some(StaticExternalIdentities {
+            by_ip,
+            v4_blocks,
+            v6_blocks,
+            total_entries,
+        })
+    }
+
+    /// #19247: borrow the memoized external-identity view built once in
+    /// `from_snapshots`. Zero heap allocation and zero atomic refcount bounce.
+    /// Returns `None` when the table has no installed static-NAT rules.
+    #[inline]
+    pub(crate) fn external_identities(&self) -> Option<&StaticExternalIdentities> {
+        self.external_identities.as_deref()
+    }
+
+    /// #19247: share the memoized `Arc<StaticExternalIdentities>` built once
+    /// in `from_snapshots` with forwarding-build overlap wiring
+    /// (`wire_static_overlap_peers`).
+    #[inline]
+    pub(crate) fn external_identities_arc(&self) -> Option<Arc<StaticExternalIdentities>> {
+        self.external_identities.clone()
     }
 }
 
@@ -1081,6 +1105,10 @@ impl StaticNatTable {
                 .collect();
             table.snat_by_src.entry(*ip).or_default().extend(indexed);
         }
+        // #19247: memoize the external-identity view once from the finished
+        // maps and block list so per-session callers borrow it with zero
+        // allocation and zero atomic refcount bounce.
+        table.external_identities = table.build_external_identities().map(Arc::new);
         table
     }
 

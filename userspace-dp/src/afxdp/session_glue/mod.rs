@@ -185,6 +185,10 @@ mod conntrack_timeout_18530_tests;
 #[cfg(test)]
 #[path = "refresh_owner_rgs_budget_19027_tests.rs"]
 mod refresh_owner_rgs_budget_19027_tests;
+// #19247: memoized static-NAT external identities and non-NAT upsert gate.
+#[cfg(test)]
+#[path = "upsert_synced_static_externals_19247_tests.rs"]
+mod upsert_synced_static_externals_19247_tests;
 
 // #6600: the coordinator's pre-publish NAT reservation resolves the synced zone
 // pair through the SAME helper the worker-side upsert uses, so the two cannot

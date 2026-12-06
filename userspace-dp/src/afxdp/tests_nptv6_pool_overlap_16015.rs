@@ -366,7 +366,7 @@ fn ha_dynamic_import_with_populated_prefixes_is_refused_16015() {
     let mut snapshot = base_snapshot(INSIDE);
     snapshot.nptv6_rules = vec![nptv6_rule("wan")];
     let state = build_forwarding_state(&snapshot);
-    let prefixes = state.nptv6.externals();
+    let prefixes = state.nptv6.externals_slice();
     assert!(
         !prefixes.is_empty(),
         "fixture: production domains must carry populated prefixes"
@@ -389,7 +389,7 @@ fn ha_dynamic_import_with_populated_prefixes_is_refused_16015() {
         crate::nat::SyncedSourceNatDomains {
             source_nat_static: Some(false),
             static_externals: None,
-            nptv6_externals: Some(&prefixes),
+            nptv6_externals: Some(prefixes),
         },
     );
     assert!(
@@ -406,7 +406,7 @@ fn ha_genuine_nptv6_import_with_populated_prefixes_still_succeeds_16015() {
     let mut snapshot = base_snapshot(INSIDE);
     snapshot.nptv6_rules = vec![nptv6_rule("wan")];
     let state = build_forwarding_state(&snapshot);
-    let prefixes = state.nptv6.externals();
+    let prefixes = state.nptv6.externals_slice();
     let nat = crate::nat::NatDecision {
         rewrite_src: Some(INSIDE.parse().expect("rewrite")),
         nptv6: true,
@@ -423,7 +423,7 @@ fn ha_genuine_nptv6_import_with_populated_prefixes_still_succeeds_16015() {
         crate::nat::SyncedSourceNatDomains {
             source_nat_static: None,
             static_externals: None,
-            nptv6_externals: Some(&prefixes),
+            nptv6_externals: Some(prefixes),
         },
     );
     assert!(

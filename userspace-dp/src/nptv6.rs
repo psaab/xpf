@@ -689,6 +689,14 @@ impl Nptv6State {
         Arc::clone(&self.externals)
     }
 
+    /// #19247: borrow the memoized external-ownership slice directly with
+    /// zero heap allocation and zero `Arc::clone` atomic refcount bounce
+    /// across worker threads.
+    #[inline]
+    pub(crate) fn externals_slice(&self) -> &[Nptv6External] {
+        &self.externals
+    }
+
     /// #17067: number of installed external prefixes (log/diagnostic
     /// callers that previously counted a freshly built getter Vec).
     pub(crate) fn external_count(&self) -> usize {

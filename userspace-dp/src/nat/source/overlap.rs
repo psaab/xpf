@@ -894,15 +894,6 @@ pub(crate) fn static_owns_wire_identity(
     }
 }
 
-/// #16034 fold: build the per-build memoized interface static view from
-/// the installed identities in one pass (see `InterfaceStaticView`), so
-/// the interface mint path never rescans the whole static table.
-pub(crate) fn build_interface_static_view(
-    statics: &crate::nat::StaticExternalIdentities,
-) -> crate::nat::InterfaceStaticView {
-    statics.interface_view()
-}
-
 /// #16015: does an installed NPTv6 external prefix own `ip` (at any
 /// port — NPTv6 preserves the source port statelessly, so prefix
 /// membership IS ownership)? Zone-aware when `zone` is Some (the
@@ -978,29 +969,22 @@ pub(crate) fn wire_nptv6_overlap_peers(
 pub(crate) fn wire_static_overlap_peers(
     rules: &mut [SourceNatRule],
     prefixes: &mut [crate::nat64::Nat64Prefix],
-    statics: crate::nat::StaticExternalIdentities,
+    statics: Option<Arc<crate::nat::StaticExternalIdentities>>,
 ) {
-    if statics.is_empty() {
+    let Some(shared) = statics.filter(|s| !s.is_empty()) else {
         return;
-    }
-    let shared = Arc::new(statics);
-    // #16034 fold (1): resolve the interface view ONCE for this build.
-    // The view is an address index over the whole table (host externals
-    // by address, blocks as prefixes), so any runtime-resolved egress is
-    // answered without rescanning the table at mint time.
-    let iface_view = build_interface_static_view(&shared);
-    let iface_shared = if iface_view.is_empty() {
-        None
-    } else {
-        Some(Arc::new(iface_view))
     };
+    // #16034 / #19247: `StaticExternalIdentities` is already address- and
+    // prefix-length-indexed once in `StaticNatTable::from_snapshots`, so every
+    // interface rule, touched pool rule, and NAT64 prefix shares this single
+    // `Arc` with zero deep-clone.
     for rule in rules.iter_mut() {
         if rule.interface_mode {
             // #16034: an interface-only config has no pool rule to carry
             // the view, and the interface mint resolves its egress address
             // only at runtime — so the interface rule itself must hold the
             // memoized view. Sibling rules carry the same Arc.
-            rule.iface_static_externals = iface_shared.clone();
+            rule.iface_static_externals = Some(Arc::clone(&shared));
             continue;
         }
         if !rule.pool_mode {
@@ -1016,7 +1000,7 @@ pub(crate) fn wire_static_overlap_peers(
             rule.static_externals = Some(Arc::clone(&shared));
             // Pool rules can be siblings of an interface rule at mint
             // time; give touched pool rules the same memoized view.
-            rule.iface_static_externals = iface_shared.clone();
+            rule.iface_static_externals = Some(Arc::clone(&shared));
         }
     }
     for prefix in prefixes.iter_mut() {

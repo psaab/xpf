@@ -932,7 +932,7 @@ fn build_fallible_forwarding_state(
     crate::nat::wire_static_overlap_peers(
         &mut state.source_nat_rules,
         &mut state.nat64.prefixes,
-        state.static_nat.external_identities(),
+        state.static_nat.external_identities_arc(),
     );
     let mut nptv6 = Nptv6State::try_from_snapshots(&snapshot.nptv6_rules)?;
     if let Some(previous) = previous {

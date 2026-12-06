@@ -469,25 +469,28 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
             && (entry_origin.is_cluster_synced_origin()
                 || entry_origin == SessionOrigin::SharedPromote);
         if reserving_origin && !metadata.is_reverse && !alias_books_nothing {
-            // #15191: the non-pool domains, from this same generation.
-            let synced_static_externals = forwarding.static_nat.external_identities();
-            let synced_nptv6_externals = forwarding.nptv6.externals();
-            let synced_domains = crate::nat::SyncedSourceNatDomains {
-                source_nat_static: entry_source_nat_static,
-                static_externals: Some(&synced_static_externals),
-                nptv6_externals: Some(&synced_nptv6_externals),
-            };
-            crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
-                &forwarding.iface_nat_allocators,
-                &forwarding.source_nat_rules,
-                &key,
-                entry_decision.nat,
-                metadata.is_reverse,
-                synced_source_nat_zone_pair(forwarding, &metadata),
-                now_ns,
-                worker_id,
-                synced_domains,
-            );
+            if entry_decision.nat.rewrite_src.is_some() && !entry_decision.nat.nat64 {
+                // #15191 / #19247: borrow the memoized non-pool domains from
+                // this same generation with zero allocation and zero Arc
+                // refcount bounce, and skip the reservation altogether for
+                // non-SNAT and NAT64 flows.
+                let synced_domains = crate::nat::SyncedSourceNatDomains {
+                    source_nat_static: entry_source_nat_static,
+                    static_externals: forwarding.static_nat.external_identities(),
+                    nptv6_externals: Some(forwarding.nptv6.externals_slice()),
+                };
+                crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+                    &forwarding.iface_nat_allocators,
+                    &forwarding.source_nat_rules,
+                    &key,
+                    entry_decision.nat,
+                    metadata.is_reverse,
+                    synced_source_nat_zone_pair(forwarding, &metadata),
+                    now_ns,
+                    worker_id,
+                    synced_domains,
+                );
+            }
             sessions.set_persistent_lease_hold(&key, persistent_hold_for_install);
             // #4512: same treatment for NAT64. The translated `(pool v4, port)`
             // rides the synced `NatDecision` (`rewrite_src_port`), but the
@@ -497,15 +500,17 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
             // translated source (RFC 6146 BIB violation across a cross-node
             // failover). No-op for a non-NAT64 decision. Freed by the same
             // `release_nat64_allocation` on reap / delete-sync.
-            crate::nat64::reserve_synced_nat64_allocation_for_worker(
-                &forwarding.nat64,
-                &key,
-                entry_decision.nat,
-                metadata.is_reverse,
-                // #6528: same clock, same reason as the source-NAT reserve.
-                now_ns,
-                worker_id,
-            );
+            if entry_decision.nat.nat64 {
+                crate::nat64::reserve_synced_nat64_allocation_for_worker(
+                    &forwarding.nat64,
+                    &key,
+                    entry_decision.nat,
+                    metadata.is_reverse,
+                    // #6528: same clock, same reason as the source-NAT reserve.
+                    now_ns,
+                    worker_id,
+                );
+            }
         }
         // #15153 (B11-01): re-derive the PPTP association from the pair the
         // shared entry still carries. A worker respawn / full reconcile

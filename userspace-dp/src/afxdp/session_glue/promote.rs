@@ -420,32 +420,34 @@ fn reserve_reearned_forward_nat_for_worker(
     {
         return;
     }
-    let synced_static_externals = forwarding.static_nat.external_identities();
-    let synced_nptv6_externals = forwarding.nptv6.externals();
-    let synced_domains = crate::nat::SyncedSourceNatDomains {
-        source_nat_static,
-        static_externals: Some(&synced_static_externals),
-        nptv6_externals: Some(&synced_nptv6_externals),
-    };
-    crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
-        &forwarding.iface_nat_allocators,
-        &forwarding.source_nat_rules,
-        key,
-        decision.nat,
-        metadata.is_reverse,
-        super::synced_source_nat_zone_pair(forwarding, metadata),
-        now_ns,
-        worker_id,
-        synced_domains,
-    );
-    crate::nat64::reserve_synced_nat64_allocation_for_worker(
-        &forwarding.nat64,
-        key,
-        decision.nat,
-        metadata.is_reverse,
-        now_ns,
-        worker_id,
-    );
+    if decision.nat.rewrite_src.is_some() && !decision.nat.nat64 {
+        let synced_domains = crate::nat::SyncedSourceNatDomains {
+            source_nat_static,
+            static_externals: forwarding.static_nat.external_identities(),
+            nptv6_externals: Some(forwarding.nptv6.externals_slice()),
+        };
+        crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+            &forwarding.iface_nat_allocators,
+            &forwarding.source_nat_rules,
+            key,
+            decision.nat,
+            metadata.is_reverse,
+            super::synced_source_nat_zone_pair(forwarding, metadata),
+            now_ns,
+            worker_id,
+            synced_domains,
+        );
+    }
+    if decision.nat.nat64 {
+        crate::nat64::reserve_synced_nat64_allocation_for_worker(
+            &forwarding.nat64,
+            key,
+            decision.nat,
+            metadata.is_reverse,
+            now_ns,
+            worker_id,
+        );
+    }
 }
 
 /// #18552: what a reverse hit does with its forward row F.
