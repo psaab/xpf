@@ -536,6 +536,15 @@ type compileOpts struct {
 	// before assigning inline names and adds prefixes until each distinct
 	// connection has its own key, so the prefix namespace cannot drop a peer.
 	lenientIPsecGatewayNameCollision bool
+	// lenientIPsecGatewayLocalAddress19498 (#19498) downgrades the shared-
+	// gateway effective local-address mismatch reject
+	// (validateIPsecGatewayLocalAddressStrict) from a hard compile error to a
+	// warning on tolerant load / peer-sync paths (#1960). Two VPNs referencing
+	// one named IKE gateway share one swanctl connection and one local_addrs;
+	// strict commit rejects differing effective local addresses while tolerant
+	// load warns and lets the pkg/ipsec render belt skip the conflicting
+	// sibling with a local-address mismatch warning.
+	lenientIPsecGatewayLocalAddress19498 bool
 	// lenientIPsecBindTSOverlap (#11380) downgrades the shared-bind traffic
 	// selector overlap gate from a hard commit error to a warning on tolerant
 	// load / peer-sync paths. Such a warning preserves boot compatibility but
@@ -4071,6 +4080,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientIPsecEndpoints = true
 	o.lenientIPsecSANameCollision = true
 	o.lenientIPsecGatewayNameCollision = true
+	o.lenientIPsecGatewayLocalAddress19498 = true
 	o.lenientIPsecBindTSOverlap = true
 	o.lenientIPsecRouteTrafficSelectors = true
 	o.lenientIPsecProposalLifetime = true

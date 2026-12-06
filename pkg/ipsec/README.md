@@ -416,7 +416,7 @@ all files stay in `package ipsec`, so the public API is unchanged.
   empty even with active tunnels. Golden fixtures captured from real output
   live in `testdata/swanctl_list_sas_*.txt`; edit the parser only alongside a
   fixture so it can't silently drift from reality again.
-- **One swanctl connection per IKE gateway (#15024, #19271).** VPNs
+- **One swanctl connection per IKE gateway (#15024, #19271, #19498).** VPNs
   referencing the same defined gateway render as children of a single
   gateway-named connection (the first sorted member supplies the shared IKE
   parameters; per-child ESP/DF/start/close/DPD/if_id stay per VPN, while
@@ -428,7 +428,14 @@ all files stay in `package ipsec`, so the public API is unchanged.
   sharing a gateway whose effective PSKs disagree are rejected at strict
   commit (`IPsecPSKIdentityConflicts` / `validateIPsecResponderIdentityStrict`,
   warning on tolerant load) and skipped as a group by the render belt rather
-  than comma-joining secrets. Two per-VPN connections
+  than comma-joining secrets. Likewise, because a shared gateway connection
+  carries one `local_addrs`, VPNs sharing one named gateway must agree on
+  their canonical effective `local-address` (explicit per-VPN override,
+  gateway `local-address`, or `external-interface` IP): mismatches are
+  rejected at strict commit (`validateIPsecGatewayLocalAddressStrict`, warning
+  on tolerant load) and the conflicting sibling is skipped by the render belt
+  with a local-address mismatch diagnostic rather than the `#16676`
+  name-collision warning (#19498). Two per-VPN connections
   made a peer that runs both VPNs as children of one IKE SA reject the
   second child's traffic selectors (TS_UNACCEPTABLE). Inline
   literal/hostname and empty endpoints keep per-VPN connections — except

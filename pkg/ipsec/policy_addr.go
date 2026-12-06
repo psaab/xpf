@@ -1,11 +1,8 @@
 package ipsec
 
 import (
-	"fmt"
 	"net"
-	"sort"
 	"strconv"
-	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -236,23 +233,11 @@ func resolveGatewayFamilyHints(gateways map[string]*config.IPsecGateway) map[str
 }
 
 // gatewayRemoteFamilyHint determines the address family (4, 6, or 0 for
-// either) that the local-address for this gateway must match. A gateway with
-// a literal remote Address takes the family of that IP. A dynamic-hostname
-// gateway is responder-only (#14590): the peer dials in from an unknown
-// address presenting the FQDN as its IKE identity, so there is no remote
-// family to match and NO DNS lookup — the hint is family-agnostic (a bare
-// IP literal in the identity slot still classifies directly, without DNS).
+// either) that the local-address for this gateway must match. Delegates to
+// config.IPsecGatewayRemoteFamilyHint so commit-time validation (#19498) and
+// PrepareConfig share one pure derivation with no DNS lookup (#14590).
 func gatewayRemoteFamilyHint(gw *config.IPsecGateway) int {
-	if gw == nil {
-		return 0
-	}
-	if addrs := gw.EffectiveAddresses(); len(addrs) > 0 {
-		return config.IPsecEndpointFamilyHint(addrs)
-	}
-	if gw.DynamicHostname != "" {
-		return addressFamilyHint(gw.DynamicHostname)
-	}
-	return 0
+	return config.IPsecGatewayRemoteFamilyHint(gw)
 }
 
 // prepareConfigFromConfig is PrepareConfig resolved from the configuration ALONE (#9641).
@@ -290,82 +275,11 @@ func prepareConfigFromConfig(cfg *config.Config) (*config.IPsecConfig, map[strin
 }
 
 func resolveConfiguredInterfaceAddress(cfg *config.Config, ifaceRef string, family int) string {
-	ref := cfg.SplitInterfaceUnitRef(ifaceRef)
-	base := ref.Base
-	unitNum := 0
-	if ref.HasUnit {
-		if n, err := strconv.Atoi(ref.UnitTok); err == nil {
-			unitNum = n
-		}
-	}
-
-	ifc := cfg.Interfaces.Interfaces[base]
-	if ifc == nil {
-		return ""
-	}
-
-	// A link-local result needs the kernel device of the selected unit,
-	// not merely the configured base. ResolveKernelIfName handles VLAN
-	// IDs, IRB bridge devices, unit-0 collapse and RETH mapping.
-	kernelZone := func(ref string) string {
-		if resolved := cfg.ResolveKernelIfName(ref); resolved != "" {
-			return resolved
-		}
-		if resolved := config.LinuxIfName(cfg.ResolveReth(base)); resolved != "" {
-			return resolved
-		}
-		// Keep the prior non-empty zone when RETH resolution is
-		// degenerate: an unqualified link-local address loses the
-		// interface disambiguation entirely.
-		return config.LinuxIfName(base)
-	}
-
-	if unit, ok := ifc.Units[unitNum]; ok {
-		if addr := selectUnitAddress(unit, family); addr != "" {
-			return zoneQualify(addr, kernelZone(ifaceRef))
-		}
-	}
-
-	if !ref.HasUnit && len(ifc.Units) > 0 {
-		unitIDs := make([]int, 0, len(ifc.Units))
-		for id := range ifc.Units {
-			unitIDs = append(unitIDs, id)
-		}
-		sort.Ints(unitIDs)
-		for _, id := range unitIDs {
-			if addr := selectUnitAddress(ifc.Units[id], family); addr != "" {
-				return zoneQualify(addr, kernelZone(fmt.Sprintf("%s.%d", base, id)))
-			}
-		}
-	}
-
-	return ""
+	return config.ResolveIPsecConfiguredInterfaceAddress(cfg, ifaceRef, family)
 }
 
 func selectUnitAddress(unit *config.InterfaceUnit, family int) string {
-	if unit == nil {
-		return ""
-	}
-
-	candidates := make([]string, 0, 4+len(unit.Addresses))
-	// #15653: per-family primaries first so the family's designated
-	// address wins even when selectFamilyAddress is family-blind (-1).
-	candidates = append(candidates, unit.PrimaryAddressForFamily(false), unit.PrimaryAddressForFamily(true),
-		unit.PreferredAddressForFamily(false), unit.PreferredAddressForFamily(true))
-	candidates = append(candidates, unit.Addresses...)
-	groupIDs := make([]string, 0, len(unit.VRRPGroups))
-	for id := range unit.VRRPGroups {
-		groupIDs = append(groupIDs, id)
-	}
-	sort.Strings(groupIDs)
-	for _, id := range groupIDs {
-		if group := unit.VRRPGroups[id]; group != nil {
-			candidates = append(candidates, group.VirtualAddresses...)
-		}
-	}
-	// Global-wins is order-independent (#2885): selectFamilyAddress scans
-	// family-6 candidates for a global address before admitting link-local.
-	return selectFamilyAddress(candidates, family)
+	return config.SelectIPsecUnitAddress(unit, family)
 }
 
 func resolveKernelInterfaceAddress(ifaceName string, family int) string {
@@ -395,70 +309,15 @@ func resolveKernelInterfaceAddress(ifaceName string, family int) string {
 }
 
 // selectFamilyAddress chooses one address from candidates for the requested
-// family. For family 6 it scans twice: the first pass admits only
-// global-unicast addresses, and a link-local (fe80::/10) candidate is accepted
-// only if no global address is present. This makes "global wins" independent of
-// candidate enumeration order (config order or kernel order) — without it a
-// link-local enumerated before the global IPv6 would be selected first (#2885).
-// For family 4 and family-agnostic (0) selection, link-local is never admitted
-// by matchFamily, so a single pass is sufficient.
+// family, delegating to config.SelectIPsecFamilyAddress (#2885, #19498).
 func selectFamilyAddress(candidates []string, family int) string {
-	if family == 6 {
-		for _, c := range candidates {
-			if ip := bareIPGlobalOnly(c); ip != "" {
-				return ip
-			}
-		}
-	}
-	for _, c := range candidates {
-		if ip := bareIP(c, family); ip != "" {
-			return ip
-		}
-	}
-	return ""
+	return config.SelectIPsecFamilyAddress(candidates, family)
 }
 
-func bareIP(addr string, family int) string {
-	ip := parseBareIP(addr)
-	if ip == nil {
-		return ""
-	}
-	return matchFamily(ip, family)
-}
-
-// bareIPGlobalOnly is bareIP restricted to global-unicast IPv6 — the first pass
-// of the family-6 global-wins scan in selectFamilyAddress (#2885).
-func bareIPGlobalOnly(addr string) string {
-	ip := parseBareIP(addr)
-	if ip == nil || !ip.IsGlobalUnicast() || ip.To4() != nil {
-		return ""
-	}
-	return matchFamily(ip, 6)
-}
-
-func parseBareIP(addr string) net.IP {
-	if addr == "" {
-		return nil
-	}
-	if ip, _, err := net.ParseCIDR(addr); err == nil {
-		return ip
-	}
-	return net.ParseIP(addr)
-}
-
-// zoneQualify appends the IPv6 zone (%<iface>) to a link-local source address
-// so strongSwan/the kernel can pick the right interface when more than one
-// interface carries an fe80:: address (#2885). Non-link-local addresses, an
-// empty iface name, and addresses already carrying a zone are returned
-// unchanged.
+// zoneQualify appends the IPv6 zone (%<iface>) to a link-local source address,
+// delegating to config.ZoneQualifyIPsecAddress (#2885, #19498).
 func zoneQualify(addr, ifaceName string) string {
-	if ifaceName == "" || strings.Contains(addr, "%") {
-		return addr
-	}
-	if ip := net.ParseIP(addr); ip != nil && ip.IsLinkLocalUnicast() && ip.To4() == nil {
-		return addr + "%" + ifaceName
-	}
-	return addr
+	return config.ZoneQualifyIPsecAddress(addr, ifaceName)
 }
 
 func addressFamilyHint(addr string) int {
@@ -466,36 +325,5 @@ func addressFamilyHint(addr string) int {
 }
 
 func matchFamily(ip net.IP, family int) string {
-	if ip == nil {
-		return ""
-	}
-	// Global unicast covers the common case. IPv6 link-local unicast
-	// (fe80::/10) is also a valid IPsec local-bind source on point-to-point
-	// / link-local IPv6 links (#2885); IsGlobalUnicast() rejects it, so admit
-	// it explicitly here. Multicast, unspecified, and loopback stay excluded.
-	if !ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() {
-		return ""
-	}
-	switch family {
-	case 4:
-		// IPv4 link-local (169.254.0.0/16) is not a usable IPsec source.
-		if ip.IsLinkLocalUnicast() {
-			return ""
-		}
-		if ip4 := ip.To4(); ip4 != nil {
-			return ip4.String()
-		}
-	case 6:
-		if ip.To4() == nil {
-			return ip.String()
-		}
-	default:
-		// Family-agnostic selection: never surface a link-local address
-		// implicitly — only an explicit family-6 hint may bind link-local.
-		if ip.IsLinkLocalUnicast() {
-			return ""
-		}
-		return ip.String()
-	}
-	return ""
+	return config.MatchIPsecAddressFamily(ip, family)
 }

@@ -235,6 +235,19 @@ func runUniformGates(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 	}
 	cfg.Warnings = append(cfg.Warnings, gatewayRIRoutingWarnings...)
 
+	// #19498 checks that VPNs sharing one named IKE gateway agree on their
+	// effective local-address (one swanctl connection carries one local_addrs).
+	// Strict commit rejects mismatches; tolerant load warns and lets the
+	// pkg/ipsec render belt skip the conflicting sibling.
+	if err := validateIPsecGatewayLocalAddressStrict(cfg); err != nil {
+		if opts.lenientIPsecGatewayLocalAddress19498 {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("ipsec shared gateway local-address (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #15001 (A08-04) validates NAT zones. Strict compilation rejects a
 	// rule-set naming an undefined zone; the tolerant path warns per offender
 	// and records the rule-sets for dataplane skip (#1960).

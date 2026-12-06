@@ -110,7 +110,9 @@ func (m *Manager) generateConfig(ipsecCfg *config.IPsecConfig) string {
 // (#2074), an unresolved ike-policy chain (#2270), an unusable IKE DH group
 // (#9919 F-161), an unsupported IKE authentication method, a malformed PSK,
 // a PSK connection with no effective secret (#14139), VPNs sharing one
-// named gateway whose effective PSKs disagree (#19271), a responder-only or
+// named gateway whose effective PSKs disagree (#19271), VPNs sharing one
+// named gateway whose effective local-address values disagree (#19498), a
+// responder-only or
 // gateway-less PSK connection with no peer identity to scope its secret
 // to (#14591/#15989), a `protocol ah` proposal with no ESP render path
 // (#4298), a section-breaking VPN or gateway name (#9495), an unresolved
@@ -362,17 +364,29 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 			continue
 		}
 
-		// #16676/#17731 render belt: gatewayKeysFor reserves every named-
+		// #16676/#17731/#19498 render belt: gatewayKeysFor reserves every named-
 		// gateway key before assigning inline VPN keys, including any extra
 		// "inline-" prefix needed when a gateway uses that namespace.
 		// Retain this fail-closed backstop for any residual same-key,
-		// different-peer fold on tolerant loads: never attach this VPN's
-		// children to a connection owned by a different IKE endpoint.
+		// different-endpoint or conflicting effective local-address fold on
+		// tolerant loads: never attach this VPN's children to a connection
+		// owned by a different IKE endpoint or different effective local-address.
 		if existing, ok := groups[connKey]; ok {
-			if existing.gw != gw || !slices.Equal(existing.remoteAddrs, remoteAddrs) || existing.localAddr != localAddr || existing.authMethod != authMethod {
+			localMismatch := config.CanonicalIPsecLocalAddress(existing.localAddr) != config.CanonicalIPsecLocalAddress(localAddr)
+			if existing.gw != gw || !slices.Equal(existing.remoteAddrs, remoteAddrs) || localMismatch || existing.authMethod != authMethod {
 				skipped[name] = true
-				slog.Warn("skipping IPsec VPN: its swanctl connection name is already claimed by a VPN with a different gateway endpoint — rename the VPN or the gateway so each peer gets its own connection (#16676)",
-					"vpn", name, "connection", connKey)
+				if existing.gw == gw && gw != nil && slices.Equal(existing.remoteAddrs, remoteAddrs) && existing.authMethod == authMethod && localMismatch {
+					gwLabel := gw.Name
+					if gwLabel == "" {
+						gwLabel = connKey
+					}
+					slog.Warn("skipping IPsec VPN: shares IKE gateway with another VPN that resolved a different effective local-address — configure one consistent local-address on the gateway or on every VPN sharing it (#19498)",
+						"vpn", name, "other_vpn", existing.member, "gateway", gwLabel, "connection", connKey,
+						"local_address", localAddr, "existing_local_address", existing.localAddr)
+				} else {
+					slog.Warn("skipping IPsec VPN: its swanctl connection name is already claimed by a VPN with a different gateway endpoint — rename the VPN or the gateway so each peer gets its own connection (#16676)",
+						"vpn", name, "connection", connKey)
+				}
 				continue
 			}
 		}
