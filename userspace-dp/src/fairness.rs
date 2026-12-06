@@ -22,29 +22,34 @@
 /// i}`. The `S/N_v` cluster-aggregate scaling factor cancels because
 /// CoV is dimensionless.
 pub fn compute_cstruct(distribution: &[u32]) -> f64 {
-    let mut shares: Vec<f64> = Vec::new();
+    let mut n = 0u64;
+    let mut k = 0u64;
+    let mut min_a = u32::MAX;
+    let mut max_a = 0u32;
     for &a_i in distribution {
         if a_i == 0 {
             continue;
         }
-        let share = 1.0_f64 / (a_i as f64);
-        for _ in 0..a_i {
-            shares.push(share);
+        n += a_i as u64;
+        k += 1;
+        min_a = min_a.min(a_i);
+        max_a = max_a.max(a_i);
+    }
+    if n == 0 || k <= 1 || min_a == max_a {
+        return 0.0;
+    }
+    let n_f = n as f64;
+    let mean = (k as f64) / n_f;
+    let mut var_sum = 0.0_f64;
+    for &a_i in distribution {
+        if a_i == 0 {
+            continue;
         }
+        let a_f = a_i as f64;
+        let diff = (1.0_f64 / a_f) - mean;
+        var_sum += a_f * diff * diff;
     }
-    if shares.is_empty() {
-        return 0.0;
-    }
-    let mean = shares.iter().sum::<f64>() / (shares.len() as f64);
-    if mean == 0.0 {
-        return 0.0;
-    }
-    let var = shares
-        .iter()
-        .map(|s| (*s - mean).powi(2))
-        .sum::<f64>()
-        / (shares.len() as f64);
-    var.sqrt() / mean
+    (var_sum / n_f).sqrt() / mean
 }
 
 /// Compute observed CoV across the per-flow throughput vector

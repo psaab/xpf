@@ -210,12 +210,272 @@ fn guard_sum_tolerances_are_asymmetric_for_stale_overcount() {
 }
 
 #[test]
-fn trim_distribution_to_sum_removes_accepted_overcount_from_largest_buckets() {
+fn normalize_distribution_min_cstruct_handles_overcount_and_undercount() {
+    // Legitimate #1281 overcount on loaded buckets: ties with [4,4,4,0,0,0] at
+    // Cstruct=0, tie-breaker preserves observed active worker count (z=0).
     assert_eq!(
-        trim_distribution_to_sum(&[4, 4, 4, 3, 0, 0], 12),
+        normalize_distribution_min_cstruct(&[4, 4, 4, 3, 0, 0], 12),
         vec![3, 3, 3, 3, 0, 0]
     );
-    assert_eq!(trim_distribution_to_sum(&[1, 2, 3], 3), vec![1, 1, 1]);
-    assert_eq!(trim_distribution_to_sum(&[1, 2, 3], 10), vec![1, 2, 3]);
-    assert_eq!(trim_distribution_to_sum(&[0, 0, 0], 0), vec![0, 0, 0]);
+    // #19557: phantom +1 on idle/light worker must be zeroed (z=1) to reach
+    // Cstruct=0 rather than trimming a loaded bucket to [3,3,3,2,1,0].
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[3, 3, 3, 3, 1, 0], 12),
+        vec![3, 3, 3, 3, 0, 0]
+    );
+    // Unsorted / interleaved worker-index preservation.
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[0, 1, 3, 3, 3, 3], 12),
+        vec![0, 0, 3, 3, 3, 3]
+    );
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[2, 5, 2, 5], 10),
+        vec![0, 5, 0, 5]
+    );
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[1, 2, 2, 2, 2, 2], 12),
+        vec![2, 2, 2, 2, 2, 2]
+    );
+    // Rank-preserving remainder assignment ([6, 4] -> [4, 3], not [3, 4]).
+    assert_eq!(normalize_distribution_min_cstruct(&[6, 4], 7), vec![4, 3]);
+    // Non-unimodal overcount: z=0 gives [3,3,2,2] (0.204), z=1 gives [4,4,2,0]
+    // (0.333, goes UP), z=2 gives [5,5,0,0] (0.0, global min).
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[5, 5, 2, 2], 10),
+        vec![5, 5, 0, 0]
+    );
+    // Asymmetric multi-zero overcount ([10,10,2,1] target 15 zeroes both light
+    // workers -> [7,8,0,0]) and split_j > 0 overcount where delta < min active
+    // bucket ([10,10,5,5] target 28 keeps both 5s untouched -> [9,9,5,5]).
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[10, 10, 2, 1], 15),
+        vec![7, 8, 0, 0]
+    );
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[10, 10, 5, 5], 28),
+        vec![9, 9, 5, 5]
+    );
+    // #19557: accepted undercount restores missing count onto lightest active worker.
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[2, 2, 2, 2, 2, 1], 12),
+        vec![2, 2, 2, 2, 2, 2]
+    );
+    // Undercount where activating an apparently-idle worker beats keeping it at 0:
+    // 13 twos + one 1 + one 0 (sum 27, target 30) -> all 15 workers at 2 (Cstruct 0).
+    let mut dist_15 = vec![2u32; 13];
+    dist_15.push(1);
+    dist_15.push(0);
+    assert_eq!(
+        normalize_distribution_min_cstruct(&dist_15, 30),
+        vec![2u32; 15]
+    );
+    // Multi-zero undercount optimum (m=2 strictly beats m=0 [4,0,3,0,3,0] and
+    // m=1 [3,2,3,0,2,0] to reach Cstruct=0.0 at [2,2,2,2,2,0]).
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[2, 0, 2, 0, 2, 0], 10),
+        vec![2, 2, 2, 2, 2, 0]
+    );
+    // Exact match, empty, zero target, all-zero input.
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[1, 2, 3], 6),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[1, 2, 3], 3),
+        vec![1, 1, 1]
+    );
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[0, 0, 0], 0),
+        vec![0, 0, 0]
+    );
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[2, 1, 0], 0),
+        vec![0, 0, 0]
+    );
+    assert_eq!(
+        normalize_distribution_min_cstruct(&[], 5),
+        Vec::<u32>::new()
+    );
+    let all_zero_up = normalize_distribution_min_cstruct(&[0, 0, 0, 0], 2);
+    assert_eq!(all_zero_up.iter().sum::<u32>(), 2);
+    assert!(compute_cstruct(&all_zero_up) <= 1e-12);
+}
+
+#[test]
+fn normalize_distribution_min_and_max_cstruct_match_bruteforce_oracle() {
+    fn brute_overcount(
+        orig: &[u32],
+        idx: usize,
+        rem_sum: u32,
+        cur: &mut Vec<u32>,
+        best_min: &mut f64,
+        best_max: &mut f64,
+    ) {
+        if idx == orig.len() {
+            if rem_sum == 0 {
+                let c = compute_cstruct(cur);
+                if c < *best_min {
+                    *best_min = c;
+                }
+                if c > *best_max {
+                    *best_max = c;
+                }
+            }
+            return;
+        }
+        let max_v = orig[idx].min(rem_sum);
+        for v in 0..=max_v {
+            cur.push(v);
+            brute_overcount(orig, idx + 1, rem_sum - v, cur, best_min, best_max);
+            cur.pop();
+        }
+    }
+
+    fn brute_undercount(
+        orig: &[u32],
+        idx: usize,
+        rem_add: u32,
+        cur: &mut Vec<u32>,
+        best_min: &mut f64,
+        best_max: &mut f64,
+    ) {
+        if idx == orig.len() {
+            if rem_add == 0 {
+                let c = compute_cstruct(cur);
+                if c < *best_min {
+                    *best_min = c;
+                }
+                if c > *best_max {
+                    *best_max = c;
+                }
+            }
+            return;
+        }
+        for add in 0..=rem_add {
+            cur.push(orig[idx] + add);
+            brute_undercount(orig, idx + 1, rem_add - add, cur, best_min, best_max);
+            cur.pop();
+        }
+    }
+
+    let cases: &[&[u32]] = &[
+        &[3, 3, 3, 1, 0],
+        &[0, 1, 3, 3, 3],
+        &[5, 5, 2, 2],
+        &[2, 5, 2, 5],
+        &[4, 3, 2, 1, 0],
+        &[0, 1, 2, 3, 4],
+        &[2, 2, 2, 1, 0],
+        &[6, 1, 1, 0],
+        &[1, 0, 6, 1],
+        &[10, 10, 2, 1],
+        &[3, 3, 0, 0],
+        &[3, 0, 3, 0],
+        &[4, 0, 4, 4, 0],
+        &[1, 1, 1, 1],
+        &[4, 2, 0, 0],
+        &[5, 3, 1, 0],
+        &[0, 0, 0, 0],
+    ];
+    for &orig in cases {
+        let sum: u32 = orig.iter().sum();
+        // Full overcount range down to target == 0.
+        for delta in 1..=sum {
+            let target = sum - delta;
+            let got_min = normalize_distribution_min_cstruct(orig, target);
+            let got_max = normalize_distribution_max_cstruct(orig, target);
+            for (label, got) in [("min", &got_min), ("max", &got_max)] {
+                assert_eq!(got.len(), orig.len());
+                assert_eq!(got.iter().sum::<u32>(), target);
+                for (&g, &o) in got.iter().zip(orig.iter()) {
+                    assert!(
+                        g <= o,
+                        "overcount {label} violated g <= o: orig={orig:?} target={target} got={got:?}"
+                    );
+                }
+            }
+            let mut oracle_min = f64::INFINITY;
+            let mut oracle_max = -1.0_f64;
+            let mut cur = Vec::with_capacity(orig.len());
+            brute_overcount(orig, 0, target, &mut cur, &mut oracle_min, &mut oracle_max);
+            let got_min_c = compute_cstruct(&got_min);
+            let got_max_c = compute_cstruct(&got_max);
+            assert!(
+                (got_min_c - oracle_min).abs() < 1e-11,
+                "overcount min mismatch for orig={orig:?} target={target}: got={got_min:?} (c={got_min_c}) vs oracle={oracle_min}"
+            );
+            assert!(
+                (got_max_c - oracle_max).abs() < 1e-11,
+                "overcount max mismatch for orig={orig:?} target={target}: got={got_max:?} (c={got_max_c}) vs oracle={oracle_max}"
+            );
+        }
+        // Undercount range up to +8 for multi-zero shapes so m >= 2 optima are covered.
+        let max_delta = if orig.len() <= 4 { 8 } else { 6 };
+        for delta in 1..=max_delta {
+            let target = sum + delta;
+            let got_min = normalize_distribution_min_cstruct(orig, target);
+            let got_max = normalize_distribution_max_cstruct(orig, target);
+            for (label, got) in [("min", &got_min), ("max", &got_max)] {
+                assert_eq!(got.len(), orig.len());
+                assert_eq!(got.iter().sum::<u32>(), target);
+                for (&g, &o) in got.iter().zip(orig.iter()) {
+                    assert!(
+                        g >= o,
+                        "undercount {label} violated g >= o: orig={orig:?} target={target} got={got:?}"
+                    );
+                }
+            }
+            let mut oracle_min = f64::INFINITY;
+            let mut oracle_max = -1.0_f64;
+            let mut cur = Vec::with_capacity(orig.len());
+            brute_undercount(orig, 0, delta, &mut cur, &mut oracle_min, &mut oracle_max);
+            let got_min_c = compute_cstruct(&got_min);
+            let got_max_c = compute_cstruct(&got_max);
+            assert!(
+                (got_min_c - oracle_min).abs() < 1e-11,
+                "undercount min mismatch for orig={orig:?} target={target}: got={got_min:?} (c={got_min_c}) vs oracle={oracle_min}"
+            );
+            assert!(
+                (got_max_c - oracle_max).abs() < 1e-11,
+                "undercount max mismatch for orig={orig:?} target={target}: got={got_max:?} (c={got_max_c}) vs oracle={oracle_max}"
+            );
+        }
+    }
+}
+
+#[test]
+fn normalize_distribution_handles_64_workers_efficiently() {
+    let mut dist = Vec::with_capacity(64);
+    dist.resize(48, 4u32);
+    dist.resize(52, 1u32);
+    dist.resize(64, 0u32);
+    // Sum = 196, target = 192 (4 phantoms on light workers).
+    let got_over = normalize_distribution_min_cstruct(&dist, 192);
+    let mut want_over = Vec::with_capacity(64);
+    want_over.resize(48, 4u32);
+    want_over.resize(64, 0u32);
+    assert_eq!(got_over, want_over);
+    assert!(compute_cstruct(&got_over) <= 1e-12);
+
+    let got_over_max = normalize_distribution_max_cstruct(&dist, 192);
+    assert_eq!(got_over_max.iter().sum::<u32>(), 192);
+    for (&g, &o) in got_over_max.iter().zip(dist.iter()) {
+        assert!(g <= o);
+    }
+    assert!(compute_cstruct(&got_over_max) > 0.4);
+
+    // Undercount: 60 fours + 4 ones = 244, target = 256 (+12).
+    let mut dist_u = Vec::with_capacity(64);
+    dist_u.resize(60, 4u32);
+    dist_u.resize(64, 1u32);
+    let got_under = normalize_distribution_min_cstruct(&dist_u, 256);
+    assert_eq!(got_under, vec![4u32; 64]);
+    assert!(compute_cstruct(&got_under) <= 1e-12);
+
+    let got_under_max = normalize_distribution_max_cstruct(&dist_u, 256);
+    assert_eq!(got_under_max.iter().sum::<u32>(), 256);
+    for (&g, &o) in got_under_max.iter().zip(dist_u.iter()) {
+        assert!(g >= o);
+    }
+    assert!(compute_cstruct(&got_under_max) > 0.4);
 }

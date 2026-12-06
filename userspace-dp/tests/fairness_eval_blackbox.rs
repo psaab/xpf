@@ -741,33 +741,130 @@ fn rss_expectation_uses_observed_distribution_not_cstruct_normalized_copy() {
 }
 
 #[test]
-fn cstruct_max_expectation_uses_selected_gate2_cstruct() {
-    let tmp = TempGuard::new("rss_cstruct_max_uses_selected_cstruct");
+fn cstruct_max_expectation_uses_fail_closed_upper_bound() {
+    // #19557 supersedes #13658's single-value Cstruct sharing: Gate 2
+    // (`observed_cov - cstruct <= EPSILON`) and `cstruct-max`
+    // (`cstruct_upper <= max_allowed`) have OPPOSITE monotonicity in Cstruct.
+    // Lowering Gate 2's Cstruct to `min(cstruct_raw, cstruct_min_consistent)`
+    // is fail-closed for Gate 2, whereas passing that lowered value into
+    // `cstruct-max` is fail-open. Both gates now evaluate fail-closed against
+    // explicitly exported Report fields (`cstruct` for Gate 2, `cstruct_upper
+    // = max(cstruct_raw, cstruct_max_consistent)` for `cstruct-max`) so
+    // neither ever depends on a hidden number (#13658 transparency invariant).
+    let tmp = TempGuard::new("rss_cstruct_max_uses_fail_closed_upper");
     let (_sockets, json_str) = make_balanced_pass_inputs(12, 60);
     let tsv_str = make_distribution_tsv(&[4, 4, 4, 3, 0, 0], &timestamps_for(60), "ge-0-0-2");
 
-    let (output, verdict) = run_with_inputs(&tmp, &json_str, &tsv_str, &[
-        "--iface", "ge-0-0-2",
-        "--n-workers", "6",
-        "--warmup-secs", "0",
-        "--final-burst-secs", "0",
-        "--rss-expectation", "cstruct-max:1%",
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "cstruct-max must use the selected Gate-2 Cstruct (0), not the raw observed Cstruct (~0.125); stderr={}",
-        String::from_utf8_lossy(&output.stderr)
+    // [4,4,4,3,0,0] (expected 12, +3): Gate-2 lower bound is 0.0 ([3,3,3,3,0,0]),
+    // raw is 0.125, max-consistent is sqrt(3/8) ~0.6124 ([4,4,3,1,0,0]).
+    // cstruct-max:1% must FAIL fail-closed against cstruct_upper (~0.6124).
+    let (fail_out, fail_v) = run_with_inputs(
+        &tmp,
+        &json_str,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+            "--rss-expectation",
+            "cstruct-max:1%",
+        ],
     );
-    let v = verdict.expect("verdict JSON on selected-Cstruct PASS");
-    assert_eq!(v["verdict"], "PASS");
-    assert_eq!(v["cstruct"], 0.0);
     assert_eq!(
-        v["cstruct_distribution_a_i"],
+        fail_out.status.code(),
+        Some(1),
+        "cstruct-max:1% must FAIL fail-closed on cstruct_upper (~0.6124), not fail-open on Gate-2 cstruct=0; stderr={}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fv = fail_v.expect("verdict JSON on cstruct-max FAIL");
+    assert_eq!(fv["verdict"], "FAIL");
+    assert_eq!(fv["cstruct"], 0.0);
+    assert!((fv["cstruct_raw"].as_f64().unwrap() - 0.125).abs() < 1e-9);
+    assert!((fv["cstruct_max_consistent"].as_f64().unwrap() - (3.0_f64 / 8.0).sqrt()).abs() < 1e-6);
+    assert!((fv["cstruct_upper"].as_f64().unwrap() - (3.0_f64 / 8.0).sqrt()).abs() < 1e-6);
+    assert_eq!(
+        fv["cstruct_distribution_a_i"],
         serde_json::json!([3, 3, 3, 3, 0, 0])
     );
-    assert_eq!(v["cstruct_adjusted_for_a_i_overcount"], true);
-    assert_eq!(v["rss_expectation_pass"], true);
+    assert_eq!(fv["cstruct_adjusted_for_a_i_overcount"], true);
+    assert_eq!(fv["rss_expectation_pass"], false);
+    assert!(
+        fv["rss_expectation_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cstruct_upper="),
+        "reason must name cstruct_upper: {fv}"
+    );
+
+    // Threshold above cstruct_upper (~0.6124) PASSes cleanly.
+    let (pass_out, pass_v) = run_with_inputs(
+        &tmp,
+        &json_str,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+            "--rss-expectation",
+            "cstruct-max:65%",
+        ],
+    );
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "cstruct-max:65% above cstruct_upper (~0.6124) should PASS; stderr={}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pv = pass_v.expect("verdict JSON on cstruct-max PASS");
+    assert_eq!(pv["verdict"], "PASS");
+    assert_eq!(pv["rss_expectation_pass"], true);
+
+    // All four monotonicity-inversion counterexamples must FAIL fail-closed.
+    let counterexamples: &[(&[u32], &str, &str)] = &[
+        (&[3, 3, 3, 3, 1, 0], "cstruct-max:10%", "overcount +1 phantom"),
+        (&[4, 4, 4, 1, 1, 1], "cstruct-max:1%", "overcount +3 singletons"),
+        (&[3, 3, 3, 1, 0, 0], "cstruct-max:1%", "undercount -2 singleton"),
+        (&[2, 2, 2, 2, 1, 1], "cstruct-max:5%", "undercount -2 on 6 workers"),
+    ];
+    for &(dist, rss_arg, label) in counterexamples {
+        let case_tsv = make_distribution_tsv(dist, &timestamps_for(60), "ge-0-0-2");
+        let (out, v_opt) = run_with_inputs(
+            &tmp,
+            &json_str,
+            &case_tsv,
+            &[
+                "--iface",
+                "ge-0-0-2",
+                "--n-workers",
+                "6",
+                "--warmup-secs",
+                "0",
+                "--final-burst-secs",
+                "0",
+                "--rss-expectation",
+                rss_arg,
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label} ({rss_arg}) must FAIL fail-closed; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let cv = v_opt.expect("verdict JSON");
+        assert_eq!(cv["verdict"], "FAIL", "{label}: {cv}");
+        assert_eq!(cv["rss_expectation_pass"], false, "{label}: {cv}");
+    }
 }
 
 #[test]
@@ -1380,6 +1477,268 @@ fn all_zero_throughput_fails_gate1_case_d16540() {
             s.contains("Gate 1") && s.contains("no throughput")
         }),
         "failure_reasons must contain a Gate 1 no-throughput entry; got: {reasons:?}"
+    );
+}
+
+#[test]
+fn gate2_overcount_phantom_on_idle_worker_fails_closed() {
+    // #19557: observed {3,3,3,3,1,0} (sum=13, expected=12, +1 within
+    // over_tolerance=3). The old largest-bucket-only trim could only
+    // produce {3,3,3,2,1,0} (Cstruct=0.4472), allowing an unfair run
+    // (3 flows at 0.12x, 9 flows at 1.0x -> observed_cov=0.4885, 0
+    // starved) to false-PASS Gate 2 with gap=0.0413 <= 0.05.
+    // Stream-consistent min-Cstruct normalization removes the phantom
+    // on the light/idle worker -> {3,3,3,3,0,0} (Cstruct=0.0), so
+    // Gate 2 fails closed with exit 1.
+    let tmp = TempGuard::new("overcount_idle_phantom");
+    let sockets: Vec<u64> = (5..17).collect();
+    let mut intervals: Vec<Vec<StreamSample>> = Vec::new();
+    for i in 0..60u64 {
+        let mut iv = Vec::new();
+        for (idx, &sock) in sockets.iter().enumerate() {
+            let bps = if idx < 3 { 1.2e8 } else { 1.0e9 };
+            iv.push(StreamSample {
+                socket: sock,
+                start: i as f64,
+                end: i as f64 + 1.0,
+                bits_per_second: bps,
+            });
+        }
+        intervals.push(iv);
+    }
+    let json_str = synth_iperf3_json(60, &sockets, intervals);
+    let tsv_str = make_distribution_tsv(&[3, 3, 3, 3, 1, 0], &timestamps_for(60), "ge-0-0-2");
+
+    let (output, verdict) = run_with_inputs(
+        &tmp,
+        &json_str,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "phantom +1 on idle/light worker must FAIL Gate 2 (exit 1), not false-PASS; stderr={}\nstdout={}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
+    );
+    let v = verdict.expect("verdict JSON on Gate 2 FAIL");
+    assert_eq!(v["verdict"], "FAIL");
+    assert_eq!(v["starved_flow_count"], 0);
+    assert_eq!(v["a_i_sum_check_ok"], true);
+    assert_eq!(v["distribution_a_i"], serde_json::json!([3, 3, 3, 3, 1, 0]));
+    assert_eq!(
+        v["cstruct_distribution_a_i"],
+        serde_json::json!([3, 3, 3, 3, 0, 0])
+    );
+    assert_eq!(v["cstruct_adjusted_for_a_i_overcount"], true);
+    assert_eq!(v["cstruct_adjusted_for_a_i_undercount"], false);
+    assert!(
+        v["cstruct"].as_f64().unwrap_or(1.0).abs() < 1e-9,
+        "min-consistent Cstruct must be 0.0: {v}"
+    );
+    let cstruct_raw = v["cstruct_raw"].as_f64().expect("cstruct_raw f64");
+    assert!(
+        (cstruct_raw - 4.0 / (5.0 * 3.0_f64.sqrt())).abs() < 1e-6,
+        "cstruct_raw must reflect observed [3,3,3,3,1,0]: got {cstruct_raw}"
+    );
+    let cstruct_max = v["cstruct_max_consistent"]
+        .as_f64()
+        .expect("cstruct_max_consistent f64");
+    assert!(
+        (cstruct_max - 1.0 / 5.0_f64.sqrt()).abs() < 1e-6,
+        "cstruct_max_consistent must reflect [3,3,3,2,1,0]: got {cstruct_max}"
+    );
+    let cstruct_upper = v["cstruct_upper"].as_f64().expect("cstruct_upper f64");
+    assert!((cstruct_upper - cstruct_raw).abs() < 1e-9);
+    let observed_cov = v["observed_cov"].as_f64().expect("observed_cov f64");
+    assert!(
+        (observed_cov - 0.48852715).abs() < 1e-4,
+        "observed_cov must be ~0.4885: got {observed_cov}"
+    );
+    let gap = v["gap"].as_f64().expect("gap f64");
+    assert!(
+        (gap - observed_cov).abs() < 1e-6,
+        "gap must equal observed_cov when cstruct=0: gap={gap}, observed_cov={observed_cov}"
+    );
+    let reasons = v["failure_reasons"]
+        .as_array()
+        .expect("failure_reasons array");
+    assert_eq!(reasons.len(), 1, "expected only Gate 2 failure: {reasons:?}");
+    assert!(
+        reasons.iter().any(|r| {
+            let s = r.as_str().unwrap_or("");
+            s.contains("Gate 2")
+                && s.contains("telemetry ambiguity")
+                && s.contains("overcount")
+                && s.contains("sum(a_i)=13 vs expected=12")
+        }),
+        "failure_reasons must report Gate 2 and overcount telemetry ambiguity; got: {reasons:?}"
+    );
+}
+
+#[test]
+fn gate2_accepted_undercount_normalizes_and_fails_closed() {
+    // #19557: observed {2,2,2,2,2,1} (sum=11, expected=12, -1 within
+    // under_tolerance=2). Previously undercounts received zero
+    // normalization, leaving Cstruct=sqrt(10)/12 (~0.2635) and allowing
+    // observed_cov=0.30 (gap=0.0365 <= 0.05) to false-PASS Gate 2.
+    // Stream-consistent min-Cstruct completion restores the missing flow
+    // -> {2,2,2,2,2,2} (Cstruct=0.0), so Gate 2 fails closed with exit 1.
+    let tmp = TempGuard::new("undercount_fail_closed");
+    let sockets: Vec<u64> = (5..17).collect();
+    let mut intervals: Vec<Vec<StreamSample>> = Vec::new();
+    for i in 0..60u64 {
+        let mut iv = Vec::new();
+        for (idx, &sock) in sockets.iter().enumerate() {
+            // 6 streams at 1.3 Gbps, 6 streams at 0.7 Gbps -> mean 1.0,
+            // stddev 0.3, exact observed_cov = 0.30, 0 starved.
+            let bps = if idx < 6 { 1.3e9 } else { 0.7e9 };
+            iv.push(StreamSample {
+                socket: sock,
+                start: i as f64,
+                end: i as f64 + 1.0,
+                bits_per_second: bps,
+            });
+        }
+        intervals.push(iv);
+    }
+    let json_str = synth_iperf3_json(60, &sockets, intervals);
+    let tsv_str = make_distribution_tsv(&[2, 2, 2, 2, 2, 1], &timestamps_for(60), "ge-0-0-2");
+
+    let (output, verdict) = run_with_inputs(
+        &tmp,
+        &json_str,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "accepted undercount [2,2,2,2,2,1] with CoV=0.30 must FAIL Gate 2 (exit 1), not false-PASS; stderr={}\nstdout={}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
+    );
+    let v = verdict.expect("verdict JSON on Gate 2 FAIL");
+    assert_eq!(v["verdict"], "FAIL");
+    assert_eq!(v["starved_flow_count"], 0);
+    assert_eq!(v["a_i_sum_check_ok"], true);
+    assert_eq!(v["distribution_a_i"], serde_json::json!([2, 2, 2, 2, 2, 1]));
+    assert_eq!(
+        v["cstruct_distribution_a_i"],
+        serde_json::json!([2, 2, 2, 2, 2, 2])
+    );
+    assert_eq!(v["cstruct_adjusted_for_a_i_overcount"], false);
+    assert_eq!(v["cstruct_adjusted_for_a_i_undercount"], true);
+    assert!(
+        v["cstruct"].as_f64().unwrap_or(1.0).abs() < 1e-9,
+        "min-consistent Cstruct must be 0.0: {v}"
+    );
+    let cstruct_raw = v["cstruct_raw"].as_f64().expect("cstruct_raw f64");
+    assert!(
+        (cstruct_raw - 10.0_f64.sqrt() / 12.0).abs() < 1e-6,
+        "cstruct_raw must reflect observed [2,2,2,2,2,1]: got {cstruct_raw}"
+    );
+    let cstruct_max = v["cstruct_max_consistent"]
+        .as_f64()
+        .expect("cstruct_max_consistent f64");
+    assert!(
+        (cstruct_max - 1.0 / 3.0).abs() < 1e-6,
+        "cstruct_max_consistent must reflect [3,2,2,2,2,1]: got {cstruct_max}"
+    );
+    let cstruct_upper = v["cstruct_upper"].as_f64().expect("cstruct_upper f64");
+    assert!((cstruct_upper - cstruct_max).abs() < 1e-9);
+    let observed_cov = v["observed_cov"].as_f64().expect("observed_cov f64");
+    assert!(
+        (observed_cov - 0.30).abs() < 1e-4,
+        "observed_cov must be ~0.30: got {observed_cov}"
+    );
+    let gap = v["gap"].as_f64().expect("gap f64");
+    assert!(
+        (gap - observed_cov).abs() < 1e-6,
+        "gap must equal observed_cov when cstruct=0: gap={gap}, observed_cov={observed_cov}"
+    );
+    let reasons = v["failure_reasons"]
+        .as_array()
+        .expect("failure_reasons array");
+    assert_eq!(reasons.len(), 1, "expected only Gate 2 failure: {reasons:?}");
+    assert!(
+        reasons.iter().any(|r| {
+            let s = r.as_str().unwrap_or("");
+            s.contains("Gate 2")
+                && s.contains("telemetry ambiguity")
+                && s.contains("undercount")
+                && s.contains("sum(a_i)=11 vs expected=12")
+        }),
+        "failure_reasons must report Gate 2 and undercount telemetry ambiguity; got: {reasons:?}"
+    );
+}
+
+#[test]
+fn gate2_accepted_undercount_balanced_traffic_still_passes() {
+    // A healthy balanced run whose recency-window telemetry drops one
+    // count ({2,2,2,2,2,1} vs expected 12) normalizes to {2,2,2,2,2,2}
+    // (Cstruct=0.0) and still PASSes when observed_cov is within epsilon.
+    let tmp = TempGuard::new("undercount_balanced_pass");
+    let (_sockets, json_str) = make_balanced_pass_inputs(12, 60);
+    let tsv_str = make_distribution_tsv(&[2, 2, 2, 2, 2, 1], &timestamps_for(60), "ge-0-0-2");
+
+    let (output, verdict) = run_with_inputs(
+        &tmp,
+        &json_str,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "balanced run with accepted undercount should PASS; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let v = verdict.expect("verdict JSON on undercount PASS");
+    assert_eq!(v["verdict"], "PASS");
+    assert_eq!(v["a_i_sum_check_ok"], true);
+    assert_eq!(
+        v["cstruct_distribution_a_i"],
+        serde_json::json!([2, 2, 2, 2, 2, 2])
+    );
+    assert_eq!(v["cstruct_adjusted_for_a_i_overcount"], false);
+    assert_eq!(v["cstruct_adjusted_for_a_i_undercount"], true);
+    assert!(v["cstruct"].as_f64().unwrap_or(1.0).abs() < 1e-9);
+    assert!(
+        (v["cstruct_raw"].as_f64().unwrap() - 10.0_f64.sqrt() / 12.0).abs() < 1e-6,
+        "cstruct_raw must reflect observed [2,2,2,2,2,1]: {v}"
+    );
+    assert!(
+        (v["cstruct_max_consistent"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-6,
+        "cstruct_max_consistent must reflect [3,2,2,2,2,1]: {v}"
     );
 }
 

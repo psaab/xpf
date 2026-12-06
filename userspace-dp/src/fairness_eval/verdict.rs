@@ -1,9 +1,10 @@
 use crate::fairness::{compute_cstruct, is_saturated};
 
 use super::per_worker::{
-    direction_multiplier, guard_sum_tolerances, max_worker_flow_share, trim_distribution_to_sum,
+    CSTRUCT_TIE_EPS, direction_multiplier, guard_sum_tolerances, max_worker_flow_share,
+    normalize_distribution_max_cstruct, normalize_distribution_min_cstruct,
 };
-use super::rss::{evaluate_rss_expectation, RssExpectation};
+use super::rss::{RssExpectation, evaluate_rss_expectation};
 
 pub(crate) const EPSILON: f64 = 0.05;
 // Tolerance for the harness fail-fast guard per Codex round-4
@@ -13,11 +14,14 @@ pub(crate) const EPSILON: f64 = 0.05;
 // (direction_multiplier=1 when iface_filter_active=true, 2 for
 // legacy/bidirectional input).
 //
-// #1281: active-flow gauges can report recently-active/stale flow-cache
-// entries persistently enough to survive the steady-state median. Preserve
-// the stricter undercount guard because missing telemetry masks real flow
-// loss, but allow a bounded one-sided overcount window and normalize that
-// accepted overcount before computing Cstruct.
+// #1281 / #19557: active-flow gauges can report recently-active/stale
+// flow-cache entries (overcount) or drop slow/heavily-shaped streams
+// between packets (undercount) persistently enough to survive the
+// steady-state median. Preserve the stricter undercount guard because
+// missing telemetry masks real flow loss, allow a bounded one-sided
+// overcount window, and normalize BOTH accepted overcounts and accepted
+// undercounts fail-closed before computing Cstruct bounds (lower bound
+// for Gate 2, upper bound for cstruct-max).
 pub(crate) const GUARD_RELATIVE: f64 = 0.10;
 pub(crate) const GUARD_OVERCOUNT_DIVISOR: u32 = 4;
 pub(crate) const GUARD_ABSOLUTE: u32 = 2;
@@ -46,6 +50,10 @@ pub(crate) struct VerdictInput<'a> {
 pub(crate) struct VerdictDecision {
     pub(crate) cstruct_distribution_a_i: Vec<u32>,
     pub(crate) cstruct_adjusted_for_a_i_overcount: bool,
+    pub(crate) cstruct_adjusted_for_a_i_undercount: bool,
+    pub(crate) cstruct_raw: f64,
+    pub(crate) cstruct_max_consistent: f64,
+    pub(crate) cstruct_upper: f64,
     pub(crate) rss_expectation_pass: bool,
     pub(crate) rss_expectation_reason: String,
     pub(crate) max_worker_flow_share: f64,
@@ -98,43 +106,69 @@ pub(crate) fn evaluate(input: VerdictInput<'_>) -> VerdictDecision {
     };
     let a_i_sum_check_ok = a_i_abs_delta <= tolerance;
 
-    // Candidate normalized distribution: trim an accepted overcount down
-    // to the expected sum. `trim_distribution_to_sum` removes from the
-    // LARGEST bucket, which for an evenly-loaded overcount MANUFACTURES
-    // skew and RAISES Cstruct — loosening the Gate-2 tolerance
-    // (observed_CoV ≤ Cstruct + 0.05). That is fail-open in exactly the
-    // wrong direction (V-4). Gate on the TIGHTER of raw vs trimmed
-    // Cstruct (fail-closed): the overcount normalization may only tighten
-    // the ceiling, never loosen it. The legitimate #1281 stale-overcount
-    // cases (e.g. {4,4,4,3,0,0} → {3,3,3,3,0,0}) trim to a LOWER Cstruct,
-    // so they still normalize; only a trim that would raise Cstruct falls
-    // back to the raw ceiling.
-    let trimmed_distribution_a_i = if a_i_delta > 0 && a_i_sum_check_ok {
-        trim_distribution_to_sum(input.distribution_a_i, expected_sum)
-    } else {
-        input.distribution_a_i.to_vec()
-    };
+    // Candidate stream-consistent normalization (#19557, superseding #4274's
+    // largest-bucket-only trim): when sum(a_i) != expected_sum within the
+    // accepted guard tolerances, telemetry alone cannot pinpoint which
+    // workers carried the stale (+delta) or recency-expired (-delta) counts.
+    // Compute the exact stream-consistent interval
+    // [cstruct_min_consistent, cstruct_max_consistent] over all distributions
+    // summing to expected_sum (removing delta counts from any workers for
+    // overcount — including zeroing phantoms on light/idle workers — or
+    // restoring -delta counts to any workers for undercount).
+    //
+    // Gate 2 (`observed_cov - cstruct <= EPSILON`) and RSS `cstruct-max`
+    // (`cstruct_upper <= max_allowed`) have OPPOSITE monotonicity in Cstruct:
+    // - Gate 2 gates fail-closed on the LOWER bound
+    //   `cstruct = min(cstruct_raw, cstruct_min_consistent)` (normalization
+    //   may only tighten Gate 2, never loosen it, preserving V-4).
+    // - `cstruct-max` gates fail-closed on the UPPER bound
+    //   `cstruct_upper = max(cstruct_raw, cstruct_max_consistent)` (cannot
+    //   use the lowered Gate-2 bound or an overcount/undercount would make
+    //   `cstruct-max` fail-open).
     let cstruct_raw = compute_cstruct(input.distribution_a_i);
-    let cstruct_trimmed = compute_cstruct(&trimmed_distribution_a_i);
-    let (cstruct_distribution_a_i, cstruct) = if cstruct_trimmed < cstruct_raw {
-        (trimmed_distribution_a_i, cstruct_trimmed)
+    let (candidate_min_dist, cstruct_min_consistent, cstruct_max_consistent) =
+        if a_i_delta != 0 && a_i_sum_check_ok {
+            let min_dist = normalize_distribution_min_cstruct(input.distribution_a_i, expected_sum);
+            let max_dist = normalize_distribution_max_cstruct(input.distribution_a_i, expected_sum);
+            let min_c = compute_cstruct(&min_dist);
+            let max_c = compute_cstruct(&max_dist);
+            (min_dist, min_c, max_c)
+        } else {
+            (input.distribution_a_i.to_vec(), cstruct_raw, cstruct_raw)
+        };
+    let cstruct_adjusted = cstruct_min_consistent + CSTRUCT_TIE_EPS < cstruct_raw;
+    let (cstruct_distribution_a_i, cstruct) = if cstruct_adjusted {
+        (candidate_min_dist, cstruct_min_consistent)
     } else {
         (input.distribution_a_i.to_vec(), cstruct_raw)
     };
-    let cstruct_adjusted_for_a_i_overcount = cstruct_distribution_a_i != input.distribution_a_i;
+    let cstruct_upper = cstruct_raw.max(cstruct_max_consistent);
+    let cstruct_adjusted_for_a_i_overcount = cstruct_adjusted && a_i_delta > 0;
+    let cstruct_adjusted_for_a_i_undercount = cstruct_adjusted && a_i_delta < 0;
 
     let n_active: u32 = input.distribution_a_i.iter().filter(|&&a| a > 0).count() as u32;
     let max_worker_flow_share = max_worker_flow_share(input.distribution_a_i);
     // Distribution-based RSS expectations describe actual RSS placement and
-    // therefore use observed `a_i`; `cstruct-max` is specifically a ceiling
-    // on Gate 2's selected, fail-closed Cstruct, not on a second raw-only
-    // Cstruct value hidden from the report (#13658).
-    let (rss_expectation_pass, rss_expectation_reason) = evaluate_rss_expectation(
+    // therefore use observed `a_i`. `cstruct-max` is an upper-bound check
+    // (opposite monotonicity to Gate 2) and therefore gates fail-closed on
+    // `cstruct_upper = max(cstruct_raw, cstruct_max_consistent)`, which is
+    // exported alongside `cstruct`, `cstruct_raw`, and `cstruct_max_consistent`
+    // in Report so the gate never depends on an unprinted number (#13658/#19557).
+    let (rss_expectation_pass, mut rss_expectation_reason) = evaluate_rss_expectation(
         input.rss_expectation,
         input.distribution_a_i,
-        cstruct,
+        cstruct_upper,
         input.n_total_workers,
     );
+    if matches!(input.rss_expectation, RssExpectation::CstructMax(_))
+        && ((cstruct_upper - cstruct).abs() > CSTRUCT_TIE_EPS
+            || (cstruct_max_consistent - cstruct_raw).abs() > CSTRUCT_TIE_EPS)
+    {
+        rss_expectation_reason.push_str(&format!(
+            " (fail-closed cstruct_upper={cstruct_upper:.4}: raw={cstruct_raw:.4}, \
+             max_consistent={cstruct_max_consistent:.4}; gate2 cstruct={cstruct:.4})"
+        ));
+    }
     let gap = input.observed_cov - cstruct;
 
     // Saturation: structural cap = (n_active / n_total_workers) × shaper_rate.
@@ -184,9 +218,25 @@ pub(crate) fn evaluate(input: VerdictInput<'_>) -> VerdictDecision {
         }
     }
     if gap > EPSILON {
-        failure_reasons.push(format!(
-            "Gate 2 (per-flow CoV): observed_cov - cstruct = {gap:.4} > epsilon {EPSILON}"
-        ));
+        let mut reason =
+            format!("Gate 2 (per-flow CoV): observed_cov - cstruct = {gap:.4} > epsilon {EPSILON}");
+        if a_i_sum_check_ok
+            && a_i_delta != 0
+            && input.observed_cov - cstruct_max_consistent <= EPSILON
+        {
+            let direction = if a_i_delta > 0 {
+                "overcount"
+            } else {
+                "undercount"
+            };
+            reason.push_str(&format!(
+                " (telemetry ambiguity: {direction} sum(a_i)={a_i_sum} vs expected={expected_sum} \
+                 gives stream-consistent cstruct in [{cstruct_min_consistent:.4}, {cstruct_max_consistent:.4}], \
+                 raw={cstruct_raw:.4}, fail-closed gate={cstruct:.4}; re-run with exact active-flow telemetry \
+                 if RSS was genuinely skewed)"
+            ));
+        }
+        failure_reasons.push(reason);
     }
     if !a_i_sum_check_ok {
         let direction = if a_i_delta > 0 { "above" } else { "below" };
@@ -240,6 +290,10 @@ pub(crate) fn evaluate(input: VerdictInput<'_>) -> VerdictDecision {
     VerdictDecision {
         cstruct_distribution_a_i,
         cstruct_adjusted_for_a_i_overcount,
+        cstruct_adjusted_for_a_i_undercount,
+        cstruct_raw,
+        cstruct_max_consistent,
+        cstruct_upper,
         rss_expectation_pass,
         rss_expectation_reason,
         max_worker_flow_share,
@@ -309,6 +363,8 @@ mod tests {
         );
         assert_eq!(d.cstruct_distribution_a_i, vec![3, 3]);
         assert!(!d.cstruct_adjusted_for_a_i_overcount);
+        assert!(!d.cstruct_adjusted_for_a_i_undercount);
+        assert!(d.cstruct_raw <= 1e-9);
         assert_eq!(d.verdict, "FAIL");
         assert!(
             d.failure_reasons.iter().any(|r| r.contains("Gate 2")),
@@ -328,7 +384,253 @@ mod tests {
         let d = evaluate(base_input(&dist, &rss, 0.0, 12, 6));
         assert_eq!(d.cstruct_distribution_a_i, vec![3, 3, 3, 3, 0, 0]);
         assert!(d.cstruct_adjusted_for_a_i_overcount);
-        assert!(d.cstruct <= 1e-9, "trimmed Cstruct is 0.0, got {}", d.cstruct);
+        assert!(!d.cstruct_adjusted_for_a_i_undercount);
+        assert!(d.cstruct_raw > 0.12);
+        assert!(
+            d.cstruct <= 1e-9,
+            "trimmed Cstruct is 0.0, got {}",
+            d.cstruct
+        );
+    }
+
+    #[test]
+    fn overcount_phantom_on_idle_worker_fails_closed_gate2() {
+        // #19557: {3,3,3,3,1,0} with expected_sum=12 (+1 within over_tolerance=3).
+        // Stream-consistent {3,3,3,3,0,0} has Cstruct=0.0, max-consistent
+        // {3,3,3,2,1,0} has Cstruct=0.4472, so observed_cov=0.4885 MUST fail
+        // Gate 2 with an overcount telemetry-ambiguity diagnostic note.
+        let dist = [3u32, 3, 3, 3, 1, 0];
+        let rss = RssExpectation::Any;
+        let d = evaluate(base_input(&dist, &rss, 0.4885, 12, 6));
+        assert_eq!(d.cstruct_distribution_a_i, vec![3, 3, 3, 3, 0, 0]);
+        assert!(d.cstruct_adjusted_for_a_i_overcount);
+        assert!(!d.cstruct_adjusted_for_a_i_undercount);
+        assert!(d.cstruct <= 1e-9);
+        assert!((d.cstruct_raw - 4.0 / (5.0 * 3.0_f64.sqrt())).abs() < 1e-9);
+        assert!((d.cstruct_max_consistent - 1.0 / 5.0_f64.sqrt()).abs() < 1e-9);
+        assert!((d.cstruct_upper - d.cstruct_raw).abs() < 1e-9);
+        assert_eq!(d.verdict, "FAIL");
+        assert!(
+            d.failure_reasons.iter().any(|r| {
+                r.contains("Gate 2")
+                    && r.contains("telemetry ambiguity")
+                    && r.contains("overcount")
+                    && r.contains("sum(a_i)=13 vs expected=12")
+            }),
+            "must fail Gate 2 with overcount ambiguity note: {:?}",
+            d.failure_reasons
+        );
+    }
+
+    #[test]
+    fn accepted_undercount_normalizes_and_fails_closed_gate2() {
+        // #19557: {2,2,2,2,2,1} with expected_sum=12 (-1 within under_tolerance=2).
+        // Stream-consistent {2,2,2,2,2,2} has Cstruct=0.0, max-consistent
+        // {3,2,2,2,2,1} has Cstruct=1/3, so observed_cov=0.30 MUST fail Gate 2.
+        let dist = [2u32, 2, 2, 2, 2, 1];
+        let rss = RssExpectation::Any;
+        let d = evaluate(base_input(&dist, &rss, 0.30, 12, 6));
+        assert_eq!(d.cstruct_distribution_a_i, vec![2, 2, 2, 2, 2, 2]);
+        assert!(!d.cstruct_adjusted_for_a_i_overcount);
+        assert!(d.cstruct_adjusted_for_a_i_undercount);
+        assert!(d.cstruct <= 1e-9);
+        assert!((d.cstruct_raw - 10.0_f64.sqrt() / 12.0).abs() < 1e-9);
+        assert!((d.cstruct_max_consistent - 1.0 / 3.0).abs() < 1e-9);
+        assert!((d.cstruct_upper - 1.0 / 3.0).abs() < 1e-9);
+        assert_eq!(d.verdict, "FAIL");
+        assert!(
+            d.failure_reasons.iter().any(|r| {
+                r.contains("Gate 2")
+                    && r.contains("telemetry ambiguity")
+                    && r.contains("undercount")
+                    && r.contains("sum(a_i)=11 vs expected=12")
+            }),
+            "must fail Gate 2 with undercount ambiguity note: {:?}",
+            d.failure_reasons
+        );
+    }
+
+    #[test]
+    fn genuinely_skewed_run_with_stale_entry_fails_closed_and_surfaces_ambiguity() {
+        // Lens 3 caveat: true [3,3,3,2,1,0] (Cstruct=0.4472) + 1 stale entry on
+        // worker 3 -> observed [3,3,3,3,1,0]. Fail-closed gating refuses to PASS
+        // when telemetry cannot distinguish [3,3,3,2,1,0] from [3,3,3,3,0,0],
+        // and surfaces cstruct_raw + ambiguity note in the Gate 2 reason.
+        let dist = [3u32, 3, 3, 3, 1, 0];
+        let rss = RssExpectation::Any;
+        let d = evaluate(base_input(&dist, &rss, 0.4472, 12, 6));
+        assert_eq!(d.verdict, "FAIL");
+        assert!(d.cstruct <= 1e-9);
+        assert!(d.cstruct_raw > 0.46);
+        assert!(
+            d.failure_reasons.iter().any(|r| {
+                r.contains("Gate 2") && r.contains("telemetry ambiguity") && r.contains("overcount")
+            }),
+            "must explain telemetry ambiguity: {:?}",
+            d.failure_reasons
+        );
+    }
+
+    #[test]
+    fn telemetry_ambiguity_gates_on_cstruct_max_consistent_not_raw() {
+        let rss = RssExpectation::Any;
+
+        // Witness 1: [3,3,3,3,1,0] (+1, expected 12) has cstruct_raw=0.4619 but
+        // cstruct_max_consistent=0.4472 ([3,3,3,2,1,0]). observed_cov=0.5050
+        // fails for EVERY stream-consistent distribution (0.5050 - 0.4472 = 0.0578 > 0.05),
+        // so it must NOT spuriously blame telemetry ambiguity even though
+        // 0.5050 - 0.4619 = 0.0431 <= 0.05.
+        let d_uncond = evaluate(base_input(&[3, 3, 3, 3, 1, 0], &rss, 0.5050, 12, 6));
+        assert_eq!(d_uncond.verdict, "FAIL");
+        assert!(
+            d_uncond
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("Gate 2"))
+        );
+        assert!(
+            !d_uncond
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("telemetry ambiguity")),
+            "0.5050 fails for all stream-consistent trims; must not blame telemetry: {:?}",
+            d_uncond.failure_reasons
+        );
+
+        // Witness 2: [2,2,2,2,2,1] (-1, expected 12) has cstruct_raw=0.2635 and
+        // cstruct_max_consistent=0.3333 ([3,2,2,2,2,1]). observed_cov=0.3333
+        // exceeds cstruct_raw+0.05 but IS passable under a stream-consistent
+        // completion, so it MUST report telemetry ambiguity.
+        let d_under = evaluate(base_input(&[2, 2, 2, 2, 2, 1], &rss, 0.3333, 12, 6));
+        assert_eq!(d_under.verdict, "FAIL");
+        assert!(
+            d_under.failure_reasons.iter().any(|r| {
+                r.contains("Gate 2")
+                    && r.contains("telemetry ambiguity")
+                    && r.contains("undercount")
+                    && r.contains("sum(a_i)=11 vs expected=12")
+            }),
+            "0.3333 is within stream-consistent [0, 0.3333]; must flag ambiguity: {:?}",
+            d_under.failure_reasons
+        );
+
+        // Witness 3: V-4 non-adjusted overcount [3,3] (expected 5, +1) has
+        // cstruct_raw=0.0, cstruct=0.0 (cstruct_adjusted=false), and
+        // cstruct_max_consistent=0.2041 ([3,2]). observed_cov=0.2041 fails
+        // Gate 2 fail-closed and MUST report telemetry ambiguity.
+        let d_v4 = evaluate(base_input(&[3, 3], &rss, 0.2041, 5, 2));
+        assert_eq!(d_v4.verdict, "FAIL");
+        assert!(!d_v4.cstruct_adjusted_for_a_i_overcount);
+        assert!(
+            d_v4.failure_reasons.iter().any(|r| {
+                r.contains("Gate 2")
+                    && r.contains("telemetry ambiguity")
+                    && r.contains("overcount")
+                    && r.contains("sum(a_i)=6 vs expected=5")
+            }),
+            "V-4 [3,3]->[3,2] at 0.2041 must flag telemetry ambiguity: {:?}",
+            d_v4.failure_reasons
+        );
+    }
+
+    #[test]
+    fn unconditional_gate2_failure_omits_telemetry_ambiguity_note() {
+        let dist = [3u32, 3, 3, 3, 1, 0];
+        let rss = RssExpectation::Any;
+        let d = evaluate(base_input(&dist, &rss, 0.80, 12, 6));
+        assert_eq!(d.verdict, "FAIL");
+        assert!(d.failure_reasons.iter().any(|r| r.contains("Gate 2")));
+        assert!(
+            !d.failure_reasons
+                .iter()
+                .any(|r| r.contains("telemetry ambiguity")),
+            "unconditional failure must not add ambiguity note: {:?}",
+            d.failure_reasons
+        );
+    }
+
+    #[test]
+    fn undercount_normalization_never_loosens_gate2() {
+        // V-4 dual for undercount: [2,2] observed with expected_sum=5 (-1 within
+        // under_tolerance=2). Only stream-consistent completion is [3,2] (Cstruct
+        // ~0.2041 > raw 0.0). Gate 2 must keep the tighter raw ceiling (0.0) so
+        // observed_cov=0.10 FAILS Gate 2.
+        let dist = [2u32, 2];
+        let rss = RssExpectation::Any;
+        let d = evaluate(base_input(&dist, &rss, 0.10, 5, 2));
+        assert!(
+            d.cstruct <= 1e-9,
+            "must keep tighter raw ceiling 0.0, got {}",
+            d.cstruct
+        );
+        assert_eq!(d.cstruct_distribution_a_i, vec![2, 2]);
+        assert!(!d.cstruct_adjusted_for_a_i_undercount);
+        assert!(!d.cstruct_adjusted_for_a_i_overcount);
+        assert!((d.cstruct_max_consistent - 1.0 / 24.0_f64.sqrt()).abs() < 1e-9);
+        assert_eq!(d.verdict, "FAIL");
+        assert!(
+            d.failure_reasons
+                .iter()
+                .any(|r| r.contains("Gate 2") && r.contains("undercount")),
+            "must fail Gate 2 with undercount ambiguity: {:?}",
+            d.failure_reasons
+        );
+    }
+
+    #[test]
+    fn out_of_tolerance_undercount_skips_normalization() {
+        // [2,2,2,2,1,0] has sum=9 vs expected=12 (-3 exceeds under_tolerance=2).
+        // Sum guard fails and normalization must be skipped completely.
+        let dist = [2u32, 2, 2, 2, 1, 0];
+        let rss = RssExpectation::Any;
+        let d = evaluate(base_input(&dist, &rss, 0.0, 12, 6));
+        assert!(!d.a_i_sum_check_ok);
+        assert_eq!(d.cstruct_distribution_a_i, vec![2, 2, 2, 2, 1, 0]);
+        assert!(!d.cstruct_adjusted_for_a_i_undercount);
+        assert!(!d.cstruct_adjusted_for_a_i_overcount);
+        assert!((d.cstruct - d.cstruct_raw).abs() < 1e-12);
+        assert!((d.cstruct_max_consistent - d.cstruct_raw).abs() < 1e-12);
+        assert!((d.cstruct_upper - d.cstruct_raw).abs() < 1e-12);
+        assert_eq!(d.verdict, "FAIL");
+        assert!(
+            d.failure_reasons
+                .iter()
+                .any(|r| r.contains("Harness guard"))
+        );
+    }
+
+    #[test]
+    fn cstruct_max_rss_expectation_uses_fail_closed_upper_bound() {
+        // Opposite monotonicity to Gate 2: cstruct-max checks `cstruct_upper <= max`,
+        // so it must NEVER gate on the lowered Gate-2 min-consistent bound.
+        let cases: &[(&[u32], f64, &str)] = &[
+            (&[3, 3, 3, 3, 1, 0], 0.10, "+1 phantom on idle worker"),
+            (&[4, 4, 4, 1, 1, 1], 0.01, "+3 overcount on 3 singletons"),
+            (&[3, 3, 3, 1, 0, 0], 0.01, "-2 undercount with singleton"),
+            (&[2, 2, 2, 2, 1, 1], 0.05, "-2 undercount on 6 workers"),
+            (&[4, 4, 4, 3, 0, 0], 0.01, "+3 overcount (#13658 shape)"),
+        ];
+        for &(dist, max_allowed, label) in cases {
+            let rss = RssExpectation::CstructMax(max_allowed);
+            let d = evaluate(base_input(dist, &rss, 0.0, 12, 6));
+            assert!(
+                !d.rss_expectation_pass,
+                "{label}: cstruct-max:{max_allowed} must FAIL fail-closed on cstruct_upper={} (raw={}, max_consistent={})",
+                d.cstruct_upper, d.cstruct_raw, d.cstruct_max_consistent,
+            );
+            assert_eq!(d.verdict, "FAIL", "{label} must FAIL verdict");
+            assert!(
+                d.rss_expectation_reason.contains("cstruct_upper="),
+                "{label}: reason must expose cstruct_upper: {}",
+                d.rss_expectation_reason
+            );
+        }
+
+        // Passing bound above cstruct_upper succeeds cleanly.
+        let rss_ok = RssExpectation::CstructMax(0.65);
+        let d_ok = evaluate(base_input(&[4, 4, 4, 3, 0, 0], &rss_ok, 0.0, 12, 6));
+        assert!(d_ok.rss_expectation_pass);
+        assert_eq!(d_ok.verdict, "PASS");
     }
 
     #[test]

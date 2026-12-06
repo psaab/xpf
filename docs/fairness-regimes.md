@@ -636,7 +636,32 @@ Any fairness measurement run MUST report:
    missing scrape (no worker on the source emitted) is not fabricated
    into spurious zeros.
 5. **Computed `Cstruct`**: the structural CoV ceiling for the
-   observed `{aᵢ}`.
+   observed `{aᵢ}`. When `sum(aᵢ)` differs from the expected stream
+   count (`non_starved_streams × dir_mult`) within the accepted harness
+   guard tolerances (`-max(10%, 2)` undercount from recency-window
+   dropouts, `+max(ceil(N/4), 2)` overcount from stale entries),
+   `fairness-eval` computes the exact stream-consistent interval
+   `[Cstruct_min_consistent, Cstruct_max_consistent]` across all
+   distributions summing to `expected_sum` — removing `delta` counts
+   from any workers for overcounts (including zeroing phantoms on
+   idle/light workers) or restoring `-delta` counts onto any workers
+   for undercounts (#19557). Because Gate 2 (`observed_CoV - Cstruct ≤
+   0.05`) and `--rss-expectation cstruct-max` (`Cstruct_upper ≤ max`)
+   have opposite monotonicity in `Cstruct`, each gates fail-closed on
+   its conservative endpoint: Gate 2 gates on the lower bound
+   `cstruct = min(Cstruct_raw, Cstruct_min_consistent)` (preserving V-4:
+   normalization can never loosen Gate 2), while `cstruct-max` gates on
+   the upper bound `cstruct_upper = max(Cstruct_raw,
+   Cstruct_max_consistent)`. All four values (`cstruct`, `cstruct_raw`,
+   `cstruct_max_consistent`, `cstruct_upper`) plus the adjustment flags
+   (`cstruct_adjusted_for_a_i_overcount`,
+   `cstruct_adjusted_for_a_i_undercount`) are exported in the verdict
+   JSON. When strict fail-closed gating causes a Gate 2 FAIL even though
+   at least one stream-consistent distribution would have passed
+   (`observed_CoV - Cstruct_max_consistent ≤ 0.05`), the verdict refuses
+   to PASS and appends a telemetry-ambiguity diagnostic to the Gate 2
+   failure reason so the operator can distinguish telemetry error from
+   scheduler unfairness.
 6. **Saturation determination**: which regime the run is in (per
    the "Saturation detection" section) and the supporting
    time-series.
