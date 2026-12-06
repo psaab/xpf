@@ -165,7 +165,12 @@ func TestAnyServiceAdmitsEveryIPProtocol6618(t *testing.T) {
 	// Nothing may drop behind the full admit — the #3361 catch-all is exactly
 	// what hostInboundEmitsDrop suppresses for a full-admit zone. A drop here
 	// would deny every protocol the bare accept did not reach first.
+	// Only inspect `chain input`; the #19214 `host_reply_guard` base chain
+	// (priority -5) exclusively gates non-reply frames on `xpf-usp2`.
 	for i, r := range p.rules {
+		if i < len(p.ruleChains) && p.ruleChains[i] != "input" {
+			continue
+		}
 		if line := canonRule(p, r); strings.Contains(line, "verdict(0)") {
 			t.Errorf("rule %d is a DROP in an `any-service`-only ruleset; nothing may deny behind the full admit: %q", i, line)
 		}

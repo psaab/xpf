@@ -363,6 +363,7 @@ class DebShipsNoSysctlTests(unittest.TestCase):
     ALLOWED_TUN_KEYS = {
         "-net.ipv4.conf.xpf-usp0.rp_filter = 0",
         "-net.ipv4.conf.xpf-usp1.rp_filter = 0",
+        "-net.ipv4.conf.xpf-usp2.rp_filter = 0",
     }
 
     @classmethod

@@ -216,6 +216,7 @@ func buildHostInboundFenceNetlink(p *nlPlan, spec FenceSpec) {
 	emitHostInboundNonUnicastFenceDropsNetlink(p, spec.Views, spec.UnzonedIngressNetdevs, spec.UnzonedIngressVRFSlaves)
 	p.rule().ctEstablishedRelated().emit(verdictAccept()...)
 	buildFenceDropsAfterMandatoryAdmitsNetlink(p, spec)
+	emitHostReplyGuardChainNetlink(p)
 }
 
 // buildLo0FenceNetlink mirrors buildLo0FencePayload. The lo0 cold-boot fence

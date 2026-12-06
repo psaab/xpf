@@ -1697,3 +1697,94 @@ fn ipsec_inner_descriptor_matches_shared_parser_17164() {
         );
     }
 }
+
+/// #19214: pin `AtomicHostReplyRateLimiter` against rollover underflow and
+/// backward `window_sec` races:
+/// - advancing to second `T+1` resets counters; a lagging worker arriving with
+///   `now_sec = T` must NOT roll `window_sec` backward or clear `T+1` counters;
+/// - packet-limit and byte-limit rejections and post-rollover `refund()` calls
+///   must never underflow counters to `u64::MAX` (full-second blackhole).
+#[test]
+fn atomic_host_reply_rate_limiter_monotonic_and_no_underflow_19214() {
+    let lim = AtomicHostReplyRateLimiter::new_at(2, 150, 100);
+
+    // Second 100: admit 2 packets totaling 100 bytes; 3rd rejected on pkt cap.
+    assert_eq!(lim.try_admit_at(100, 60), Some(100));
+    assert_eq!(lim.try_admit_at(100, 40), Some(100));
+    assert_eq!(lim.try_admit_at(100, 10), None);
+    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 2);
+    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 100);
+
+    // Advance to second 101: window resets and admits 1 packet (80 bytes).
+    assert_eq!(lim.try_admit_at(101, 80), Some(101));
+    assert_eq!(lim.window_sec.load(Ordering::Relaxed), 101);
+    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 1);
+    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 80);
+
+    // Lagging worker with older timestamp 100 must NOT roll window_sec back or
+    // zero active counters for second 101.
+    assert_eq!(lim.try_admit_at(100, 100), None); // 80 + 100 > 150 byte cap
+    assert_eq!(lim.window_sec.load(Ordering::Relaxed), 101);
+    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 1);
+    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 80);
+
+    // Second 101 still admits a 60-byte packet (80 + 60 <= 150) using the
+    // monotonic active window (101), proving the rollback above did not corrupt
+    // packets_in_window.
+    assert_eq!(lim.try_admit_at(100, 60), Some(101));
+    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 2);
+    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 140);
+
+    // Roll over to second 102, then invoke a stale refund for second 101 AND an
+    // over-sized refund for second 102 when counters are 0: neither may wrap to
+    // u64::MAX, and second 102 must remain usable.
+    assert_eq!(lim.try_admit_at(102, 200), None); // exceeds 150 byte cap on fresh window
+    assert_eq!(lim.window_sec.load(Ordering::Relaxed), 102);
+    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 0);
+    lim.refund(101, 80);
+    lim.refund(102, 80);
+    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.try_admit_at(102, 100), Some(102));
+}
+
+/// #19214: when `xpf-usp2` fails a day-2 `SIOCSIFMTU` reprogram while `xpf-usp0`
+/// and `xpf-usp1` converge, `reconcile_delegated_mtu` retries only `xpf-usp2`
+/// and updates aggregate `mtu()` once `xpf-usp2` recovers.
+#[test]
+fn host_reply_partial_mtu_failure_recovers_19214() {
+    let r = SlowPathReinjector::new_without_worker(1500);
+    *crate::sync_util::lock_tolerant(&r.status_host_reply.device_name) =
+        crate::afxdp::HOST_REPLY_SLOW_PATH_TUN.to_string();
+
+    let mut programmed = Vec::new();
+    let live = r.reconcile_mtu(9000, |name, mtu| {
+        programmed.push((name.to_string(), mtu));
+        if name == crate::afxdp::HOST_REPLY_SLOW_PATH_TUN {
+            Err("SIOCSIFMTU: transient xpf-usp2 failure".to_string())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(live, 1500);
+    assert_eq!(r.status().live_mtu, 9000);
+    assert_eq!(r.delegated_status().live_mtu, 9000);
+    assert_eq!(r.host_reply_status().live_mtu, 1500);
+    assert!(r.host_reply_status().degraded);
+
+    programmed.clear();
+    let recovered = r.reconcile_delegated_mtu(9000, |name, mtu| {
+        programmed.push((name.to_string(), mtu));
+        Ok(())
+    });
+    assert_eq!(recovered, 9000);
+    assert_eq!(r.mtu(), 9000);
+    assert_eq!(r.host_reply_status().live_mtu, 9000);
+    assert!(!r.host_reply_status().degraded);
+    assert_eq!(
+        programmed,
+        vec![(crate::afxdp::HOST_REPLY_SLOW_PATH_TUN.to_string(), 9000)],
+        "recovery must reprogram only the lagging xpf-usp2 outlet"
+    );
+}

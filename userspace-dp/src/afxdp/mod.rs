@@ -608,6 +608,15 @@ const DEFAULT_SLOW_PATH_TUN: &str = "xpf-usp0";
 /// stay equal to Go `HostInboundDelegatedIfname` (pinned by test, same as
 /// DEFAULT_SLOW_PATH_TUN ↔ HostInboundReinjectIfname).
 pub(crate) const DELEGATED_SLOW_PATH_TUN: &str = "xpf-usp1";
+/// #19214: dedicated reply-only slow-path TUN for untranslated interface-SNAT
+/// session-miss TCP/UDP reply candidates. Kernel `inet xpf_hostinbound` `chain
+/// host_reply_guard` (`hook input priority -5`, ahead of `xpf_lo0` at 0 and
+/// `chain input` at 10) admits only `ct state established,related ct direction
+/// reply` on this device and drops every other packet. Isolated channel, worker
+/// thread, and lock-free pre-allocation rate limiter prevent WAN floods from
+/// starving `xpf-usp1` (`Adjudicated`/`Delegated`) or `xpf-usp0` (`Trusted`).
+/// Must stay equal to Go `HostInboundReplyIfname` (pinned by test).
+pub(crate) const HOST_REPLY_SLOW_PATH_TUN: &str = "xpf-usp2";
 const LOCAL_TUNNEL_DELIVERY_QUEUE_DEPTH: usize = 4096;
 const HA_WATCHDOG_STALE_AFTER_SECS: u64 = 10;
 const FABRIC_ZONE_MAC_MAGIC: u8 = 0xfe;

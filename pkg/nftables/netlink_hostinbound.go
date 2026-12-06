@@ -145,6 +145,28 @@ func buildHostInboundNetlink(p *nlPlan, spec HostInboundSpec) {
 	for i, prog := range spec.Programs {
 		p.inChain(chains[i], func() { emitJunosHostProgramChainNetlink(p, prog) })
 	}
+	emitHostReplyGuardChainNetlink(p)
+}
+
+// emitHostReplyGuardChainNetlink installs the #19214 reply-only base chain on
+// `hook input priority -5` (strictly after conntrack at -200 and strictly
+// before xpf_lo0 at 0 and xpf_hostinbound `chain input` at 10). Every packet
+// NOT arriving on xpf-usp2 immediately accepts in one rule; every packet on
+// xpf-usp2 MUST match kernel conntrack `established,related` in the `reply`
+// direction or drops immediately — preventing unsolicited WAN probes from
+// triggering xpf_lo0 reject/log/counter/policer side effects (#3485) or
+// reaching xpf_hostinbound `chain input` (where unscoped established/fallback
+// rules could bypass junos-host, cross-zone isolation, or DHCP backstops).
+func emitHostReplyGuardChainNetlink(p *nlPlan) {
+	guard := p.inputChain("host_reply_guard", hostReplyGuardPriority)
+	if guard == nil {
+		return
+	}
+	p.inChain(guard, func() {
+		p.rule().iifnameExcept([]string{HostInboundReplyIfname}).emit(verdictAccept()...)
+		p.rule().ctEstablishedRelated().ctDirectionReply().emit(verdictAccept()...)
+		p.rule().emit(verdictDrop()...)
+	})
 }
 
 // emitHostInboundStaleReplyGuards mirrors hostInboundStaleReplyGuardText:

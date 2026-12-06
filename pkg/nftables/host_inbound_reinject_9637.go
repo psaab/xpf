@@ -62,6 +62,18 @@ const HostInboundReinjectIfname = "xpf-usp0"
 // TestHostInboundReinjectTunName.
 const HostInboundDelegatedIfname = "xpf-usp1"
 
+// HostInboundReplyIfname is the dedicated reply-only slow-path TUN (#19214)
+// for untranslated interface-SNAT session-miss TCP/UDP reply candidates.
+// Kernel `inet xpf_hostinbound` `chain host_reply_guard` (`hook input priority
+// -5`, strictly after conntrack at -200 and strictly before `xpf_lo0` at 0 and
+// `xpf_hostinbound` `chain input` at 10) admits only `ct state
+// established,related ct direction reply` on this device and drops every other
+// packet arriving on it. Only genuine kernel conntrack reply-direction packets
+// can ever reach `xpf_lo0` or `xpf_hostinbound` `chain input`. It MUST stay
+// equal to Rust `HOST_REPLY_SLOW_PATH_TUN` (`userspace-dp/src/afxdp/mod.rs`),
+// pinned by `TestHostInboundReinjectTunName9637`.
+const HostInboundReplyIfname = "xpf-usp2"
+
 // HostInboundAcceptReinject is the accept-counter type-class key for the
 // reinject exemption (#4759 pattern). It is deliberately NOT a member of
 // HostInboundAcceptCounterTypes: those are UNCONDITIONAL global accepts, while

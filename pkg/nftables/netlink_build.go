@@ -139,6 +139,26 @@ func (p *nlPlan) regularChain(name string) *nftables.Chain {
 	return chain
 }
 
+// inputChain declares a base filter chain on the input hook in the plan's
+// table with policy accept (#19214).
+func (p *nlPlan) inputChain(name string, priority nftables.ChainPriority) *nftables.Chain {
+	if p.err != nil {
+		return nil
+	}
+	prio := priority
+	policy := nftables.ChainPolicyAccept
+	chain := p.c.AddChain(&nftables.Chain{
+		Name:     name,
+		Table:    p.table,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookInput,
+		Priority: &prio,
+		Policy:   &policy,
+	})
+	p.chains = append(p.chains, chain)
+	return chain
+}
+
 // outputChain declares a base filter chain on the output hook in the plan's
 // table with policy accept (#18786).
 func (p *nlPlan) outputChain(name string, priority nftables.ChainPriority) *nftables.Chain {

@@ -35,10 +35,11 @@ const HostInboundGapTableName = "xpf_hostinbound_gap"
 const HostInboundPreActivationTableName = "xpf_hostinbound_preactivation"
 
 // Base-chain hook-input priorities, mirroring the pkg/daemon constants
-// nftLo0FilterPriority (0) < nftHostInboundPriority (10) <
-// nftHostInboundGapPriority (11) < early input barrier (12) <
-// nftHostInboundPreActivationPriority (13).
+// nftHostReplyGuardPriority (-5) < nftLo0FilterPriority (0) <
+// nftHostInboundPriority (10) < nftHostInboundGapPriority (11) <
+// early input barrier (12) < nftHostInboundPreActivationPriority (13).
 const (
+	hostReplyGuardPriority           = -5
 	lo0FilterPriority                = 0
 	hostInboundPriority              = 10
 	hostInboundGapPriority           = 11

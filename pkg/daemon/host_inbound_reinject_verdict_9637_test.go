@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	xnft "github.com/psaab/xpf/pkg/nftables"
 	"golang.org/x/sys/unix"
@@ -182,11 +183,32 @@ func synV6(src, dst string, sport uint16, seq uint32) []byte {
 	return append(ip, tcp...)
 }
 
-func nftCounterMap9637(t *testing.T) map[string]uint64 {
+func udpV4(src, dst string, sport, dport uint16, payload []byte) []byte {
+	s, d := net.ParseIP(src).To4(), net.ParseIP(dst).To4()
+	udpLen := 8 + len(payload)
+	ip := make([]byte, 20)
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], uint16(20+udpLen))
+	ip[8] = 64
+	ip[9] = 17
+	copy(ip[12:16], s)
+	copy(ip[16:20], d)
+	ipChecksum(ip)
+	udp := make([]byte, udpLen)
+	binary.BigEndian.PutUint16(udp[0:2], sport)
+	binary.BigEndian.PutUint16(udp[2:4], dport)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(udpLen))
+	copy(udp[8:], payload)
+	// UDPv4 checksum 0 is valid per RFC 768 (optional for IPv4) and avoids
+	// duplicating pseudo-header checksum code in the test helper.
+	return append(ip, udp...)
+}
+
+func nftCounterMapTable9637(t *testing.T, table string) map[string]uint64 {
 	t.Helper()
-	out, err := exec.Command(findNft(), "list", "table", "inet", xnft.HostInboundTableName).CombinedOutput()
+	out, err := exec.Command(findNft(), "list", "table", "inet", table).CombinedOutput()
 	if err != nil {
-		t.Fatalf("nft list table: %v: %s", err, out)
+		t.Fatalf("nft list table %s: %v: %s", table, err, out)
 	}
 	m := map[string]uint64{}
 	cur := ""
@@ -208,6 +230,11 @@ func nftCounterMap9637(t *testing.T) map[string]uint64 {
 		}
 	}
 	return m
+}
+
+func nftCounterMap9637(t *testing.T) map[string]uint64 {
+	t.Helper()
+	return nftCounterMapTable9637(t, xnft.HostInboundTableName)
 }
 
 func expectCounterDelta9637(t *testing.T, name string, before, delta uint64) {
@@ -307,6 +334,117 @@ func hostInboundReinjectVerdictNetnsChild9637(t *testing.T) {
 	write(usp1, synV6("2001:db8:61::101", "2001:db8:99::1", 40005, seq))
 	seq++
 	expectCounterDelta9637(t, unzonedDenyV6, beforeDeny, 1)
+
+	// R1/R2/R3 (#19214): dedicated reply-only TUN (`xpf-usp2`) guarded by
+	// `chain host_reply_guard` at `hook input priority -5` (strictly before
+	// `xpf_lo0` at priority 0 and `xpf_hostinbound` `chain input` at 10).
+	lo0Cfg := &config.Config{
+		Firewall: config.FirewallConfig{
+			FiltersInet: map[string]*config.FirewallFilter{
+				"re-protect-19214": {
+					Name: "re-protect-19214",
+					Terms: []*config.FirewallFilterTerm{
+						{
+							Name:        "count-udp-reply",
+							Protocols:   []string{"udp"},
+							SourcePorts: []string{"5353"},
+							Count:       "lo0_reply_19214",
+							Action:      "accept",
+						},
+						{
+							Name:             "reject-unsol-syn",
+							Protocols:        []string{"tcp"},
+							DestinationPorts: []string{"22"},
+							Count:            "lo0_unsol_19214",
+							Action:           "reject",
+						},
+						{
+							Name:   "allow-rest",
+							Action: "accept",
+						},
+					},
+				},
+			},
+		},
+	}
+	lo0Payload := buildLo0FilterPayload(lo0Cfg, "re-protect-19214", "")
+	lo0Cmd := exec.Command(findNft(), "-f", "-")
+	lo0Cmd.Stdin = strings.NewReader(lo0Payload)
+	if out, err := lo0Cmd.CombinedOutput(); err != nil {
+		t.Fatalf("nft -f lo0: %v: %s", err, out)
+	}
+	usp2 := openTun9637(t, xnft.HostInboundReplyIfname)
+	run("ip", "link", "set", xnft.HostInboundReplyIfname, "up")
+	run("ip", "route", "add", "10.0.61.102/32", "dev", xnft.HostInboundReplyIfname)
+
+	lo0ReplyCounter := xnft.Lo0CounterName("lo0_reply_19214")
+	lo0UnsolCounter := xnft.Lo0CounterName("lo0_unsol_19214")
+
+	// R1 (#3485 + #19214): unsolicited SYN on xpf-usp2 must drop at priority -5
+	// BEFORE xpf_lo0 (priority 0) and BEFORE xpf_hostinbound chain input (10).
+	beforeReinject, beforeWanDeny := nftCounterMap9637(t)[reinject], nftCounterMap9637(t)[wanDeny]
+	write(usp2, synV4("10.0.61.102", "172.16.80.8", 40006, seq))
+	seq++
+	time.Sleep(150 * time.Millisecond)
+	if got := nftCounterMapTable9637(t, xnft.Lo0TableName)[lo0UnsolCounter]; got != 0 {
+		t.Fatalf("R1: unsolicited SYN on xpf-usp2 reached xpf_lo0 (counter=%d, want 0)", got)
+	}
+	if got := nftCounterMap9637(t)[reinject]; got != beforeReinject {
+		t.Fatalf("R1: unsolicited SYN on xpf-usp2 touched reinject accept (%d -> %d)", beforeReinject, got)
+	}
+	if got := nftCounterMap9637(t)[wanDeny]; got != beforeWanDeny {
+		t.Fatalf("R1: unsolicited SYN on xpf-usp2 reached chain input wanDeny (%d -> %d)", beforeWanDeny, got)
+	}
+
+	// R2 (#19214 positive): firewall-originated UDP flow creates a real kernel
+	// conntrack entry; its reply injected on xpf-usp2 must pass host_reply_guard
+	// (-5), increment xpf_lo0 (0) ONCE, pass xpf_hostinbound (10), and arrive at
+	// the originating local UDP socket.
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("172.16.80.8"), Port: 0})
+	if err != nil {
+		t.Fatalf("R2: listen udp4: %v", err)
+	}
+	defer sock.Close()
+	localPort := uint16(sock.LocalAddr().(*net.UDPAddr).Port)
+	if _, err := sock.WriteToUDP([]byte("req-19214"), &net.UDPAddr{IP: net.ParseIP("10.0.61.102"), Port: 5353}); err != nil {
+		t.Fatalf("R2: send outbound udp: %v", err)
+	}
+	// Drain the outbound datagram from usp2 so conntrack is guaranteed seeded.
+	drainBuf := make([]byte, 2048)
+	_ = usp2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := usp2.Read(drainBuf); err != nil {
+		t.Fatalf("R2: drain outbound udp from xpf-usp2: %v", err)
+	}
+	write(usp2, udpV4("10.0.61.102", "172.16.80.8", 5353, localPort, []byte("reply-19214")))
+	_ = sock.SetReadDeadline(time.Now().Add(2 * time.Second))
+	recvBuf := make([]byte, 256)
+	n, _, err := sock.ReadFromUDP(recvBuf)
+	if err != nil {
+		t.Fatalf("R2: firewall-originated UDP reply on xpf-usp2 was not delivered to socket: %v", err)
+	}
+	if string(recvBuf[:n]) != "reply-19214" {
+		t.Fatalf("R2: unexpected reply payload %q", string(recvBuf[:n]))
+	}
+	if got := nftCounterMapTable9637(t, xnft.Lo0TableName)[lo0ReplyCounter]; got != 1 {
+		t.Fatalf("R2: genuine reply on xpf-usp2 must evaluate xpf_lo0 exactly once, got count=%d", got)
+	}
+
+	// R3 (#19214 negative UDP): unsolicited UDP to a different local port with
+	// no conntrack entry must drop at priority -5 before xpf_lo0 and the socket.
+	unsolSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("172.16.80.8"), Port: 0})
+	if err != nil {
+		t.Fatalf("R3: listen udp4: %v", err)
+	}
+	defer unsolSock.Close()
+	unsolPort := uint16(unsolSock.LocalAddr().(*net.UDPAddr).Port)
+	write(usp2, udpV4("10.0.61.102", "172.16.80.8", 5353, unsolPort, []byte("unsol-19214")))
+	_ = unsolSock.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if n, _, err := unsolSock.ReadFromUDP(recvBuf); err == nil {
+		t.Fatalf("R3: unsolicited UDP on xpf-usp2 reached socket (%q)", string(recvBuf[:n]))
+	}
+	if got := nftCounterMapTable9637(t, xnft.Lo0TableName)[lo0ReplyCounter]; got != 1 {
+		t.Fatalf("R3: unsolicited UDP on xpf-usp2 reached xpf_lo0 (count=%d, want 1)", got)
+	}
 	_ = seq
 
 	fmt.Println("NETNS-TUN-PASSED-9637")

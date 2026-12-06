@@ -300,6 +300,11 @@ func nftInst() xnft.Installer {
 // (nft_chain_priority_test.go) pins nftLo0FilterPriority < nftHostInboundPriority
 // so the spread cannot silently regress back to a shared priority.
 const (
+	// nftHostReplyGuardPriority is the `hook input` priority of the #19214
+	// reply-only TUN guard chain inside xpf_hostinbound. It evaluates after
+	// conntrack (-200) and strictly before xpf_lo0 (0) and xpf_hostinbound
+	// `chain input` (10).
+	nftHostReplyGuardPriority = -5
 	// nftLo0FilterPriority is the `hook input` priority of xpf_lo0. It evaluates
 	// before host-inbound filtering.
 	nftLo0FilterPriority = 0
@@ -2153,6 +2158,9 @@ func buildFenceTablePayload(tableName string, priority int, views []dpuserspace.
 	}
 	emitDHCPBackstopHostInboundDeny(&rules, unleasedV4, unleasedV6, vrfBackstop)
 	rules = append(rules, "  }")
+	if guardStaleReplies {
+		emitHostReplyGuardChain(&rules)
+	}
 	rules = append(rules, "}")
 	return strings.Join(rules, "\n") + "\n"
 }
@@ -3273,8 +3281,24 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 	for i, p := range programs {
 		emitJunosHostProgramChain(&rules, i, p)
 	}
+	emitHostReplyGuardChain(&rules)
 	rules = append(rules, "}")
 	return strings.Join(rules, "\n") + "\n"
+}
+
+// emitHostReplyGuardChain renders the #19214 reply-only base chain inside
+// `inet xpf_hostinbound` at `hook input priority -5` (strictly after conntrack
+// at -200 and strictly before `xpf_lo0` at 0 and `xpf_hostinbound` `chain
+// input` at 10). Mirrors emitHostReplyGuardChainNetlink in pkg/nftables.
+func emitHostReplyGuardChain(rules *[]string) {
+	*rules = append(*rules,
+		"  chain host_reply_guard {",
+		fmt.Sprintf("    type filter hook input priority %d; policy accept;", nftHostReplyGuardPriority),
+		"    iifname != \""+xnft.HostInboundReplyIfname+"\" accept",
+		"    ct state established,related ct direction reply accept",
+		"    drop",
+		"  }",
+	)
 }
 
 // zeroHopLimitLocalDropText is the #16841 Junos default rejection for

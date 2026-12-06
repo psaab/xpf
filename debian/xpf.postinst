@@ -580,15 +580,18 @@ case "$1" in
         # host /proc) are a no-op (#10733/#16455).
         if [ -d "$XPF_SYSTEMD_RUN_DIR" ] && \
            { [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp0/rp_filter" ] || \
-             [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp1/rp_filter" ]; }; then
+             [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp1/rp_filter" ] || \
+             [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp2/rp_filter" ]; }; then
             if [ -x "$XPF_SYSTEMD_SYSCTL" ]; then
                 "$XPF_SYSTEMD_SYSCTL" \
                     --prefix=/net/ipv4/conf/xpf-usp0 \
-                    --prefix=/net/ipv4/conf/xpf-usp1 2>/dev/null || true
+                    --prefix=/net/ipv4/conf/xpf-usp1 \
+                    --prefix=/net/ipv4/conf/xpf-usp2 2>/dev/null || true
             elif [ -x "$XPF_SYSTEMD_SYSCTL_FALLBACK" ]; then
                 "$XPF_SYSTEMD_SYSCTL_FALLBACK" \
                     --prefix=/net/ipv4/conf/xpf-usp0 \
-                    --prefix=/net/ipv4/conf/xpf-usp1 2>/dev/null || true
+                    --prefix=/net/ipv4/conf/xpf-usp1 \
+                    --prefix=/net/ipv4/conf/xpf-usp2 2>/dev/null || true
             fi
         fi
         # State under /etc/xpf (.configdb, node-id, master.key) is runtime

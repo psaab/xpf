@@ -120,6 +120,7 @@ func TestSlowpathTunRPFilterSysctlDropin19210(t *testing.T) {
 	wantIfnames := []string{
 		xnft.HostInboundReinjectIfname,
 		xnft.HostInboundDelegatedIfname,
+		xnft.HostInboundReplyIfname,
 	}
 	if errs := verifySlowpathTunSysctlDropin19210(string(rawBytes), wantIfnames); len(errs) > 0 {
 		t.Fatalf("%s contract violation:\n- %s", dropinPath, strings.Join(errs, "\n- "))
@@ -203,6 +204,7 @@ func TestSlowpathTunRPFilterSysctlDropin19210(t *testing.T) {
 		"--strict",
 		"--prefix=/net/ipv4/conf/"+xnft.HostInboundReinjectIfname,
 		"--prefix=/net/ipv4/conf/"+xnft.HostInboundDelegatedIfname,
+		"--prefix=/net/ipv4/conf/"+xnft.HostInboundReplyIfname,
 		dropinPath,
 	)
 	if out, err := prefixedCmd.CombinedOutput(); err != nil {
@@ -267,8 +269,10 @@ func TestSlowpathTunRPFilterPackaging19210(t *testing.T) {
 		`[ -d "$XPF_SYSTEMD_RUN_DIR" ]`,
 		`"$XPF_PROC_DIR/sys/net/ipv4/conf/` + xnft.HostInboundReinjectIfname + `/rp_filter"`,
 		`"$XPF_PROC_DIR/sys/net/ipv4/conf/` + xnft.HostInboundDelegatedIfname + `/rp_filter"`,
+		`"$XPF_PROC_DIR/sys/net/ipv4/conf/` + xnft.HostInboundReplyIfname + `/rp_filter"`,
 		`--prefix=/net/ipv4/conf/` + xnft.HostInboundReinjectIfname,
 		`--prefix=/net/ipv4/conf/` + xnft.HostInboundDelegatedIfname,
+		`--prefix=/net/ipv4/conf/` + xnft.HostInboundReplyIfname,
 	} {
 		if !strings.Contains(postinst, needle) {
 			t.Errorf("debian/xpf.postinst missing %q", needle)
@@ -292,7 +296,8 @@ func TestSlowpathTunRPFilterPostinstExecution19210(t *testing.T) {
 		t.Fatalf("read debian/xpf.postinst: %v", err)
 	}
 	wantArgs := "--prefix=/net/ipv4/conf/" + xnft.HostInboundReinjectIfname + "\n" +
-		"--prefix=/net/ipv4/conf/" + xnft.HostInboundDelegatedIfname + "\n"
+		"--prefix=/net/ipv4/conf/" + xnft.HostInboundDelegatedIfname + "\n" +
+		"--prefix=/net/ipv4/conf/" + xnft.HostInboundReplyIfname + "\n"
 
 	for _, tc := range []struct {
 		name          string
@@ -314,6 +319,13 @@ func TestSlowpathTunRPFilterPostinstExecution19210(t *testing.T) {
 			tunPresent:    xnft.HostInboundDelegatedIfname,
 			systemdBooted: true,
 			useFallback:   true,
+			sysctlExit:    "0",
+			wantCalled:    true,
+		},
+		{
+			name:          "usp2-present-applies-prefixes",
+			tunPresent:    xnft.HostInboundReplyIfname,
+			systemdBooted: true,
 			sysctlExit:    "0",
 			wantCalled:    true,
 		},

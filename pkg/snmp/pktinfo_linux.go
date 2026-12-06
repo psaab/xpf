@@ -140,6 +140,7 @@ func parsePktinfo(oob []byte) pktinfo {
 const (
 	reinjectTUNUSP0 = "xpf-usp0"
 	reinjectTUNUSP1 = "xpf-usp1"
+	reinjectTUNUSP2 = "xpf-usp2"
 )
 
 // isUserspaceReinjectTUN reports whether ifindex currently belongs to one of
@@ -155,7 +156,7 @@ func isUserspaceReinjectTUN(ifindex int) bool {
 	if err != nil {
 		return false
 	}
-	return iface.Name == reinjectTUNUSP0 || iface.Name == reinjectTUNUSP1
+	return iface.Name == reinjectTUNUSP0 || iface.Name == reinjectTUNUSP1 || iface.Name == reinjectTUNUSP2
 }
 
 // oob returns the reply control message for one request:

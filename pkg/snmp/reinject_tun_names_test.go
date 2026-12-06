@@ -32,4 +32,11 @@ func TestReinjectTUNNamesPinnedToRust(t *testing.T) {
 	if got, want := reinjectTUNUSP1, string(d[1]); got != want {
 		t.Errorf("snmp reinjectTUNUSP1 %q != Rust DELEGATED_SLOW_PATH_TUN %q", got, want)
 	}
+	r := regexp.MustCompile(`pub\(crate\) const HOST_REPLY_SLOW_PATH_TUN:\s*&str\s*=\s*"([^"]+)"`).FindSubmatch(raw)
+	if r == nil {
+		t.Fatal("HOST_REPLY_SLOW_PATH_TUN declaration not found in userspace-dp/src/afxdp/mod.rs")
+	}
+	if got, want := reinjectTUNUSP2, string(r[1]); got != want {
+		t.Errorf("snmp reinjectTUNUSP2 %q != Rust HOST_REPLY_SLOW_PATH_TUN %q", got, want)
+	}
 }

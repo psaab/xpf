@@ -169,6 +169,10 @@ pub(in crate::afxdp) enum SlowPathOutlet {
     Trusted,
     Adjudicated,
     Delegated,
+    /// #19214: dedicated reply-only TUN (`xpf-usp2`) with isolated queue and
+    /// lock-free pre-allocation rate limiter; kernel `xpf_hostinbound` and
+    /// `xpf_lo0` drop every non-reply packet arriving on this device.
+    HostReply,
 }
 
 /// The ONLY trusted path is a `LocalDelivery` disposition through the
@@ -425,6 +429,44 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path_from_frame_with_outlet(
         );
         return false;
     }
+    if outlet == SlowPathOutlet::HostReply {
+        // #19214: fast-fail before allocating `Vec<u8>` or touching the global
+        // `recent_exceptions` mutex so an external WAN flood targeting an
+        // interface-SNAT IP cannot churn heap memory or starve `xpf-usp1`.
+        if decision.resolution.tunnel_endpoint_id != 0 {
+            live.tunnel_encap_unresolved_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let l3 = meta.l3_offset as usize;
+        let Some(l3_slice) = frame.get(l3..).filter(|s| !s.is_empty()) else {
+            live.slow_path_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let Some(slow_path) = slow_path else {
+            live.slow_path_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        return match slow_path.try_enqueue_host_reply_slice(l3_slice) {
+            Ok(EnqueueOutcome::Accepted) => {
+                live.record_slow_path_accept(
+                    decision.resolution.disposition,
+                    reason,
+                    l3_slice.len() as u64,
+                );
+                true
+            }
+            Ok(EnqueueOutcome::RateLimited) => {
+                live.slow_path_drops.fetch_add(1, Ordering::Relaxed);
+                live.slow_path_rate_limited.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Ok(EnqueueOutcome::QueueFull) | Ok(EnqueueOutcome::MtuExceeded) | Err(_) => {
+                live.slow_path_drops.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        };
+    }
     // #16511 / #19213: select the TCP MSS budget (opposite family for NAT64,
     // `all-tcp` / `gre-in` for lladdrless xfrmi reinjection).
     let mut nat64_mss_meta = crate::afxdp::ForwardPacketMeta::from(meta);
@@ -573,6 +615,9 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path_from_frame_with_outlet(
         SlowPathOutlet::Trusted => slow_path.enqueue(packet),
         SlowPathOutlet::Adjudicated => slow_path.enqueue_adjudicated(packet),
         SlowPathOutlet::Delegated => slow_path.enqueue_delegated(packet),
+        SlowPathOutlet::HostReply => {
+            unreachable!("HostReply returns via pre-allocation path above")
+        }
     };
     let accepted = match enqueue_outcome {
         Ok(EnqueueOutcome::Accepted) => {

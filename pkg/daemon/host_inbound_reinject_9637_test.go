@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -384,21 +385,42 @@ func TestHostInboundReinjectTunName9637(t *testing.T) {
 	if got, want := xnft.HostInboundDelegatedIfname, string(d[1]); got != want {
 		t.Errorf("Go HostInboundDelegatedIfname %q != Rust DELEGATED_SLOW_PATH_TUN %q", got, want)
 	}
+	r := regexp.MustCompile(`pub\(crate\) const HOST_REPLY_SLOW_PATH_TUN:\s*&str\s*=\s*"([^"]+)"`).FindSubmatch(raw)
+	if r == nil {
+		t.Fatal("HOST_REPLY_SLOW_PATH_TUN declaration not found in userspace-dp/src/afxdp/mod.rs")
+	}
+	if got, want := xnft.HostInboundReplyIfname, string(r[1]); got != want {
+		t.Errorf("Go HostInboundReplyIfname %q != Rust HOST_REPLY_SLOW_PATH_TUN %q", got, want)
+	}
 	views, unzonedV4, unzonedV6 := reinjectViews9637()
 	for _, freshFlag := range []bool{true, false} {
 		payload := buildHostInboundFilterPayload(views, unzonedV4, unzonedV6, nil, nil, freshFlag)
 		if strings.Contains(payload, xnft.HostInboundDelegatedIfname) {
 			t.Errorf("fresh=%v: no render surface may reference the delegated device:\n%s", freshFlag, payload)
 		}
+		wantReplyGuard := strings.Join([]string{
+			"  chain host_reply_guard {",
+			fmt.Sprintf("    type filter hook input priority %d; policy accept;", nftHostReplyGuardPriority),
+			`    iifname != "` + xnft.HostInboundReplyIfname + `" accept`,
+			"    ct state established,related ct direction reply accept",
+			"    drop",
+			"  }",
+		}, "\n")
+		if !strings.Contains(payload, wantReplyGuard) {
+			t.Errorf("fresh=%v: missing reply-only TUN guard chain %q:\n%s", freshFlag, wantReplyGuard, payload)
+		}
 	}
-	// networkd keeps its copy of the delegated name as a literal (importing
-	// the SSOT would cycle); pin that it still spells the SSOT value.
+	// networkd keeps its copy of the delegated/reply names as literals (importing
+	// the SSOT would cycle); pin that it still spells the SSOT values.
 	nwd, err := os.ReadFile(filepath.Join("..", "networkd", "networkd.go"))
 	if err != nil {
 		t.Fatalf("reading networkd.go for the delegated TUN literal: %v", err)
 	}
 	if !strings.Contains(string(nwd), `"`+xnft.HostInboundDelegatedIfname+`"`) {
 		t.Errorf("pkg/networkd/networkd.go must spell the delegated TUN %q (rp_filter restore)", xnft.HostInboundDelegatedIfname)
+	}
+	if !strings.Contains(string(nwd), `"`+xnft.HostInboundReplyIfname+`"`) {
+		t.Errorf("pkg/networkd/networkd.go must spell the reply TUN %q (rp_filter restore)", xnft.HostInboundReplyIfname)
 	}
 }
 

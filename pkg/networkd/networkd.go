@@ -961,13 +961,13 @@ var procSysNetRoot = "/proc/sys/net/ipv4"
 // reinjection will be dropped until it is lowered (#2378). This runs only on
 // the reload/clear path, never per-packet.
 func restoreSlowPathRPFilter() {
-	// #9637 operator narrowing: the delegated outlet needs the same
-	// rp_filter=0 treatment — its reinjects are judged by destination and
-	// a strict filter would silently drop them on ingress. The name MUST
-	// stay equal to nftables.HostInboundDelegatedIfname (kept as a literal
-	// here: importing that package would cycle networkd→nftables→dataplane
-	// →networkd).
-	for _, tunName := range []string{"xpf-usp0", "xpf-usp1"} {
+	// #9637 operator narrowing + #19214 reply-only TUN: delegated and host-reply
+	// outlets need the same rp_filter=0 treatment — a strict filter would
+	// silently drop reinjects on ingress. Names MUST stay equal to
+	// nftables.HostInboundDelegatedIfname / HostInboundReplyIfname (kept as
+	// literals here: importing that package would cycle networkd→nftables→
+	// dataplane→networkd).
+	for _, tunName := range []string{"xpf-usp0", "xpf-usp1", "xpf-usp2"} {
 		restoreSlowPathRPFilterOn(tunName)
 	}
 }

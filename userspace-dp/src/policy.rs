@@ -1984,6 +1984,14 @@ impl PolicyState {
         self.has_scheduled_rules
     }
 
+    /// #19214: whether this snapshot carries any `junos-host` policy rule.
+    /// Allows the LocalDelivery session-miss arm to skip the non-counting
+    /// `junos-host` reply-delegation probe when no host rules are configured.
+    #[inline]
+    pub(crate) fn has_junos_host_rules(&self) -> bool {
+        self.has_junos_host_rules
+    }
+
     #[inline]
     pub(crate) fn is_scheduler_policy_counter_idx(&self, counter_idx: u32) -> bool {
         counter_idx

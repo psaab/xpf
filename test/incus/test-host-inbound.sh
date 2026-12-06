@@ -229,6 +229,87 @@ cleanup_ssh_probe_listener() {
 	for inst in "$FW0" "$FW1"; do
 		incus exec "$inst" -- pkill -f "$HI_SSH_LISTENER_MARK" >/dev/null 2>&1 || true
 	done
+	incus exec "$CLUSTER_WAN_VLAN80_HOST" -- pkill -f "$HI_SELF_ORIGIN_MARK" >/dev/null 2>&1 || true
+}
+
+# #19214: firewall-originated TCP/UDP probe over interface-SNAT reth0.80.
+# Starts a dual-stack TCP+UDP echo listener on $CLUSTER_WAN_VLAN80_HOST and
+# originates IPv4/IPv6 TCP and UDP connections from the RG1 primary firewall
+# bound to reth0.80's interface-SNAT address. Pre-fix, peer replies arriving on
+# the ephemeral local port were dropped by the userspace host-inbound session-
+# miss gate on ping-only wan before kernel ct direction reply accept saw them.
+HI_SELF_ORIGIN_MARK="xpf-hi-smoke-self-origin-19214"
+HI_SELF_ORIGIN_PORT="${HI_SELF_ORIGIN_PORT:-19214}"
+start_self_origin_echo_listener() {
+	local py
+	incus exec "$CLUSTER_WAN_VLAN80_HOST" -- pkill -f "$HI_SELF_ORIGIN_MARK" >/dev/null 2>&1 || true
+	py="import socket, threading
+MARK = \"${HI_SELF_ORIGIN_MARK}\"
+PORT = ${HI_SELF_ORIGIN_PORT}
+def tcp_loop():
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((\"::\", PORT))
+    s.listen(16)
+    while True:
+        c, _ = s.accept()
+        try:
+            d = c.recv(64)
+            c.sendall(d or b\"OK\")
+        finally:
+            c.close()
+def udp_loop():
+    u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    u.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    u.bind((\"::\", PORT))
+    while True:
+        d, addr = u.recvfrom(256)
+        u.sendto(d or b\"OK\", addr)
+threading.Thread(target=tcp_loop, daemon=True).start()
+udp_loop()"
+	incus exec "$CLUSTER_WAN_VLAN80_HOST" -- bash -c "nohup python3 -c '$py' >/tmp/xpf-hi-self-origin-19214.log 2>&1 &" >/dev/null 2>&1 \
+		|| die "cannot start #19214 self-origin echo listener on $CLUSTER_WAN_VLAN80_HOST"
+	sleep 1
+	incus exec "$CLUSTER_WAN_VLAN80_HOST" -- pgrep -f "$HI_SELF_ORIGIN_MARK" >/dev/null 2>&1 \
+		|| die "#19214 self-origin echo listener failed to start on $CLUSTER_WAN_VLAN80_HOST"
+	info "#19214 self-origin TCP/UDP echo listener on ${CLUSTER_WAN_VLAN80_HOST}:${HI_SELF_ORIGIN_PORT}"
+}
+
+run_self_origin_reth080_probe() {
+	local label="$1" fw_inst="$2" fam src_ip peer_ip proto py_probe out
+	for fam in inet inet6; do
+		if [[ "$fam" == inet ]]; then
+			src_ip="${TARGET_ADDR[wan-vlan80-v4]}"
+			peer_ip="$(incus exec "$CLUSTER_WAN_VLAN80_HOST" -- ip -4 route get "$src_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+		else
+			src_ip="${TARGET_ADDR[wan-vlan80-v6]}"
+			peer_ip="$(incus exec "$CLUSTER_WAN_VLAN80_HOST" -- ip -6 route get "$src_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+		fi
+		if [[ -z "$peer_ip" ]]; then
+			fail "[${label}] self-origin reth0.80 ${fam}: could not resolve peer address on ${CLUSTER_WAN_VLAN80_HOST}"
+			continue
+		fi
+		for proto in tcp udp; do
+			py_probe="import socket, sys
+fam = socket.AF_INET6 if sys.argv[1] == 'inet6' else socket.AF_INET
+socktype = socket.SOCK_STREAM if sys.argv[2] == 'tcp' else socket.SOCK_DGRAM
+s = socket.socket(fam, socktype)
+s.settimeout(float(sys.argv[5]))
+s.bind((sys.argv[3], 0))
+s.connect((sys.argv[4], int(sys.argv[6])))
+s.sendall(b'XPF19214')
+data = s.recv(64)
+s.close()
+sys.exit(0 if data == b'XPF19214' else 1)"
+			if out="$(incus exec "$fw_inst" -- python3 -c "$py_probe" "$fam" "$proto" "$src_ip" "$peer_ip" "$HI_PROBE_TIMEOUT" "$HI_SELF_ORIGIN_PORT" 2>&1)"; then
+				pass "[${label}] self-origin reth0.80 ${fam}/${proto} (${src_ip} -> ${peer_ip}:${HI_SELF_ORIGIN_PORT}): reply delivered (#19214)"
+			else
+				fail "[${label}] self-origin reth0.80 ${fam}/${proto} (${src_ip} -> ${peer_ip}:${HI_SELF_ORIGIN_PORT}): reply dropped or timed out (${out:-rc!=0})"
+			fi
+		done
+	done
 }
 
 # ── Phase 0: preconditions ───────────────────────────────────────────
@@ -291,6 +372,7 @@ done
 [[ "$POSTURE_FAIL" -eq 0 ]] || die "zone posture precondition failed — update the expectation table rather than weakening a cell"
 trap cleanup_ssh_probe_listener EXIT
 start_ssh_probe_listener
+start_self_origin_echo_listener
 
 # ── Phase 1: derive probe targets from the box's own config ──────────
 
@@ -407,6 +489,7 @@ rg_primary() {
 info "Phase 1: host-inbound matrix (baseline)"
 BASELINE="$(run_matrix baseline)"
 score_matrix baseline "$BASELINE"
+run_self_origin_reth080_probe baseline "$( [[ "$(rg_primary 1)" == "node1" ]] && echo "$FW1" || echo "$FW0" )"
 
 # ── Phase 3: the HA-failover leg ─────────────────────────────────────
 

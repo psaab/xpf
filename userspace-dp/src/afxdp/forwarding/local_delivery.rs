@@ -62,6 +62,151 @@ pub(in crate::afxdp) fn should_cache_local_delivery_session_on_miss(
     crate::tcp_flags::has_syn(tcp_flags) && !crate::tcp_flags::is_closing(tcp_flags)
 }
 
+/// #19214: TCP flags that can legitimately belong to a reply/teardown segment
+/// for a firewall-originated TCP flow arriving on a session-miss.
+///
+/// - Initial SYN (`SYN=1, ACK=0`) is NEVER a reply (always an unsolicited new
+///   inbound connection attempt) and MUST stay subject to userspace
+///   host-inbound and `to-zone junos-host` deny enforcement.
+/// - `SYN|ACK` without FIN/RST is the peer's handshake reply to our outbound SYN.
+/// - Non-SYN packets carrying ACK or RST (without illegal `FIN|RST`: `ACK`,
+///   `PSH|ACK`, `FIN|ACK`, `RST`, `RST|ACK`) are established data, teardowns,
+///   or connection-refused resets for a firewall-originated flow.
+/// - Bare `FIN` (`0x01`), `FIN|RST` (`0x05`/`0x15`), anomalous segments with
+///   no SYN/ACK/RST (null, pure PSH, pure URG, ECE/CWR-only), and closing-SYN
+///   combinations (`SYN|FIN`, `SYN|RST`, `SYN|ACK|FIN`, `SYN|ACK|RST`) are
+///   NEVER valid replies.
+#[inline]
+pub(in crate::afxdp) fn is_tcp_host_reply_flags(tcp_flags: u8, tcp_flags_unknown: bool) -> bool {
+    if tcp_flags_unknown {
+        return false;
+    }
+    let has_syn = crate::tcp_flags::has_syn(tcp_flags);
+    let has_ack = crate::tcp_flags::has_ack(tcp_flags);
+    let has_fin = crate::tcp_flags::has_fin(tcp_flags);
+    let has_rst = crate::tcp_flags::has_rst(tcp_flags);
+    if has_syn {
+        has_ack && !has_fin && !has_rst
+    } else {
+        !(has_fin && has_rst) && (has_ack || has_rst)
+    }
+}
+
+/// Inputs for [`is_interface_nat_host_reply_delegation_candidate`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::afxdp) struct InterfaceNatHostReplyContext<'a> {
+    pub(in crate::afxdp) dst_ip: IpAddr,
+    pub(in crate::afxdp) dst_port: u16,
+    pub(in crate::afxdp) protocol: u8,
+    pub(in crate::afxdp) tcp_flags: u8,
+    pub(in crate::afxdp) tcp_flags_unknown: bool,
+    pub(in crate::afxdp) has_inbound_nat_translation: bool,
+    pub(in crate::afxdp) resolving_table: Option<&'a str>,
+}
+
+/// True iff `resolving_table` refers to the kernel MAIN routing table
+/// (`None`, `""`, `"inet.0"`, or `"inet6.0"`). Non-MAIN VRF tables must never
+/// be injected onto the MAIN-table `xpf-usp2` TUN.
+#[inline]
+fn is_main_route_table(resolving_table: Option<&str>) -> bool {
+    matches!(
+        resolving_table,
+        None | Some("") | Some(DEFAULT_V4_TABLE) | Some(DEFAULT_V6_TABLE)
+    )
+}
+
+/// #19214: reports whether a session-miss `LocalDelivery` TCP/UDP packet
+/// addressed to an untranslated MAIN-table interface-SNAT local address may be
+/// a reply to a firewall-originated flow and can safely be delegated to the
+/// kernel via `SlowPathOutlet::HostReply` (`xpf-usp2`), where `inet
+/// xpf_hostinbound` `chain host_reply_guard` (`hook input priority -5`,
+/// strictly before `xpf_lo0` at 0 and `chain input` at 10) admits only
+/// `ct state established,related ct direction reply` and drops every other
+/// packet arriving on `xpf-usp2`.
+///
+/// Safety invariants:
+/// 1. Untranslated MAIN-table interface-NAT target only
+///    (`!has_inbound_nat_translation`, `is_main_route_table`, non-tunnel owner
+///    interface in MAIN routing instance via `interface_nat_local_resolution`).
+///    Pre-routing DNAT / NPTv6 and non-MAIN VRF targets never take this path.
+/// 2. Protocol & reply shape:
+///    - TCP: only reply/teardown flag combinations (`is_tcp_host_reply_flags`);
+///      initial SYN, bare FIN, FIN|RST, and anomalous segments return false.
+///    - UDP: excludes any configured WireGuard listener `(dst_ip, dst_port)`
+///      across all zones so WG zone/owner enforcement stays authoritative.
+///    - Other protocols return false.
+/// 3. Unambiguous owner-zone fail-closed guard (`#6722`/`#7025`):
+///    `state.egress_zone_id(owner_ifindex)` MUST resolve a non-zero
+///    unambiguous zone ID (ambiguous/unzoned ifindexes fail closed), and the
+///    destination owner interface/zone must NOT admit `(protocol, dst_port)` —
+///    defense-in-depth alongside `xpf-usp2`'s kernel reply-only drops so
+///    unsolicited probes to owner-admitted service ports drop immediately in
+///    userspace with proper deny counters/events and zero TUN reinject work.
+/// 4. Callers MUST skip userspace `lo0` (avoiding `#3485` reflection/forging on
+///    unsolicited probes and double-counting on genuine replies — `inet
+///    xpf_hostinbound` `chain host_reply_guard` at priority -5 drops every
+///    non-reply on `xpf-usp2` strictly before `xpf_lo0` at priority 0, while
+///    genuine replies evaluate `xpf_lo0` once), leave `host_inbound_gate_proof
+///    = false`, route via `SlowPathOutlet::HostReply` (`xpf-usp2`), and NOT
+///    cache `LocalMiss`.
+#[cold]
+#[inline(never)]
+pub(in crate::afxdp) fn is_interface_nat_host_reply_delegation_candidate(
+    state: &ForwardingState,
+    ctx: &InterfaceNatHostReplyContext<'_>,
+) -> bool {
+    if ctx.has_inbound_nat_translation || !is_main_route_table(ctx.resolving_table) {
+        return false;
+    }
+    match ctx.protocol {
+        PROTO_TCP => {
+            if !is_tcp_host_reply_flags(ctx.tcp_flags, ctx.tcp_flags_unknown) {
+                return false;
+            }
+        }
+        PROTO_UDP => {
+            if crate::afxdp::wg::decap::is_configured_wg_listener_destination(
+                ctx.dst_port,
+                ctx.dst_ip,
+                state,
+            ) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    let Some(owner_res) = interface_nat_local_resolution(state, ctx.dst_ip, None) else {
+        return false;
+    };
+    if owner_res.tunnel_endpoint_id != 0 {
+        return false;
+    }
+    let owner_ifindex = owner_res.local_ifindex;
+    if state
+        .ifindex_to_routing_instance
+        .get(&owner_ifindex)
+        .is_some_and(|ri| !ri.is_empty())
+    {
+        return false;
+    }
+    // #6722/#7025: read only the unambiguous zone ledger; never fall back to
+    // the debug mirror `egress.zone_id` or ingress zone.
+    let owner_zone_id = state.egress_zone_id(owner_ifindex);
+    if owner_zone_id == 0 {
+        return false;
+    }
+    !host_inbound_admits_iface_for_destination(
+        state,
+        owner_ifindex,
+        owner_zone_id,
+        ctx.protocol,
+        ctx.dst_port,
+        ctx.dst_ip.is_ipv6(),
+        0,
+        ctx.dst_ip,
+    )
+}
+
 pub(in crate::afxdp) fn install_helper_local_session_on_miss(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,

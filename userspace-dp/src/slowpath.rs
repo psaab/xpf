@@ -1,19 +1,19 @@
-use crate::io_uring_write::WriteResult;
 use crate::afxdp::ipsec_inner_queue::{
-    reason as ipsec_reason, IpsecInnerDescriptor, IpsecInnerVerdict, IpsecInnerWorkerTransport,
-    IPSEC_INNER_STN_MAX,
+    IPSEC_INNER_STN_MAX, IpsecInnerDescriptor, IpsecInnerVerdict, IpsecInnerWorkerTransport,
+    reason as ipsec_reason,
 };
+use crate::io_uring_write::WriteResult;
 use crate::slowpath_reinject_9506::{
-    classify_leased_write, AdmissionClass, AdmitDecision, ReinjectCore, ReinjectLease,
-    ReinjectStatusSnapshot, SubmitFrame, TransferVerdict, ADMIT_BAD_LEASE, ADMIT_FULL,
-    ADMIT_SHUTDOWN, ADMIT_STALE, SUBMIT_FLAG_DRY_RUN,
+    ADMIT_BAD_LEASE, ADMIT_FULL, ADMIT_SHUTDOWN, ADMIT_STALE, AdmissionClass, AdmitDecision,
+    ReinjectCore, ReinjectLease, ReinjectStatusSnapshot, SUBMIT_FLAG_DRY_RUN, SubmitFrame,
+    TransferVerdict, classify_leased_write,
 };
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -30,8 +30,15 @@ const INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Poll granularity for that handshake.
 const INIT_HANDSHAKE_POLL: Duration = Duration::from_millis(1);
 const DEFAULT_QUEUE_DEPTH: usize = 16_384;
+/// #19214: bounded dedicated channel depth for the reply-only slow-path TUN
+/// (`xpf-usp2`), isolated from `xpf-usp0` and `xpf-usp1` (`Adjudicated`).
+const HOST_REPLY_QUEUE_DEPTH: usize = 2_048;
 const DEFAULT_RATE_LIMIT_PACKETS_PER_SEC: u64 = 1_000_000;
 const DEFAULT_RATE_LIMIT_BYTES_PER_SEC: u64 = 4 * 1024 * 1024 * 1024;
+/// #19214: conservative lock-free rate limits for unverified interface-SNAT
+/// reply candidates (`xpf-usp2`), evaluated before allocating a `Vec<u8>`.
+const HOST_REPLY_RATE_LIMIT_PACKETS_PER_SEC: u64 = 10_000;
+const HOST_REPLY_RATE_LIMIT_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
@@ -70,7 +77,6 @@ struct MtuRetryState {
     next_retry_tick: u32,
     was_degraded: bool,
 }
-
 
 #[derive(Clone, Debug, Default)]
 pub struct SlowPathStatus {
@@ -123,12 +129,130 @@ enum PacketQueue {
     Adjudicated,
     /// Queue one of the xpf-usp1 multi-queue TUN; TC clears its mark.
     Delegated,
+    /// #19214: dedicated reply-only xpf-usp2 single queue; kernel nftables
+    /// accepts only `ct state established,related ct direction reply` and
+    /// drops everything else.
+    HostReply,
 }
 fn rate_limiter_index(queue: PacketQueue) -> usize {
     match queue {
         PacketQueue::Trusted => 0,
         PacketQueue::Adjudicated => 1,
         PacketQueue::Delegated => 2,
+        PacketQueue::HostReply => {
+            unreachable!(
+                "HostReply uses AtomicHostReplyRateLimiter via try_enqueue_host_reply_slice"
+            )
+        }
+    }
+}
+
+/// #19214: lock-free per-second window rate limiter for `SlowPathOutlet::HostReply`.
+/// Evaluated BEFORE `frame[l3..].to_vec()` so an external WAN flood targeting an
+/// interface-SNAT IP cannot allocate heap memory or contend on any global mutex.
+struct AtomicHostReplyRateLimiter {
+    max_packets_per_sec: AtomicU64,
+    max_bytes_per_sec: AtomicU64,
+    window_sec: AtomicU64,
+    packets_in_window: AtomicU64,
+    bytes_in_window: AtomicU64,
+}
+
+impl AtomicHostReplyRateLimiter {
+    fn new(max_packets_per_sec: u64, max_bytes_per_sec: u64) -> Self {
+        let now_sec = crate::afxdp::monotonic_nanos() / 1_000_000_000;
+        Self::new_at(max_packets_per_sec, max_bytes_per_sec, now_sec)
+    }
+
+    fn new_at(max_packets_per_sec: u64, max_bytes_per_sec: u64, initial_sec: u64) -> Self {
+        Self {
+            max_packets_per_sec: AtomicU64::new(max_packets_per_sec),
+            max_bytes_per_sec: AtomicU64::new(max_bytes_per_sec),
+            window_sec: AtomicU64::new(initial_sec),
+            packets_in_window: AtomicU64::new(0),
+            bytes_in_window: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn try_admit(&self, bytes: u64) -> Option<u64> {
+        let now_sec = crate::afxdp::monotonic_nanos() / 1_000_000_000;
+        self.try_admit_at(now_sec, bytes)
+    }
+
+    #[inline]
+    fn try_admit_at(&self, now_sec: u64, bytes: u64) -> Option<u64> {
+        let mut cur_sec = self.window_sec.load(Ordering::Acquire);
+        if now_sec > cur_sec {
+            if self
+                .window_sec
+                .compare_exchange(cur_sec, now_sec, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.packets_in_window.store(0, Ordering::Release);
+                self.bytes_in_window.store(0, Ordering::Release);
+                cur_sec = now_sec;
+            } else {
+                cur_sec = self.window_sec.load(Ordering::Acquire);
+            }
+        }
+        let active_sec = cur_sec.max(now_sec);
+        let max_pkts = self.max_packets_per_sec.load(Ordering::Relaxed);
+        let max_bytes = self.max_bytes_per_sec.load(Ordering::Relaxed);
+        // Read-only fast-reject avoids MESI write-invalidation thrash under flood.
+        if self.packets_in_window.load(Ordering::Relaxed) >= max_pkts
+            || self
+                .bytes_in_window
+                .load(Ordering::Relaxed)
+                .saturating_add(bytes)
+                > max_bytes
+        {
+            return None;
+        }
+        // Bounded CAS reservation never overshoots and never needs wrapping fetch_sub.
+        if self
+            .packets_in_window
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                (v < max_pkts).then_some(v + 1)
+            })
+            .is_err()
+        {
+            return None;
+        }
+        if self
+            .bytes_in_window
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                let next = v.saturating_add(bytes);
+                (next <= max_bytes).then_some(next)
+            })
+            .is_err()
+        {
+            if self.window_sec.load(Ordering::Acquire) == active_sec {
+                let _ =
+                    self.packets_in_window
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                            Some(v.saturating_sub(1))
+                        });
+            }
+            return None;
+        }
+        Some(active_sec)
+    }
+
+    #[inline]
+    fn refund(&self, window_sec: u64, bytes: u64) {
+        if self.window_sec.load(Ordering::Acquire) == window_sec {
+            let _ = self
+                .packets_in_window
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+            let _ = self
+                .bytes_in_window
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(bytes))
+                });
+        }
     }
 }
 
@@ -145,13 +269,14 @@ fn admission_class(queue: PacketQueue) -> Option<AdmissionClass> {
     match queue {
         PacketQueue::Adjudicated => Some(AdmissionClass::Adjudicated),
         PacketQueue::Delegated => Some(AdmissionClass::Delegated),
-        PacketQueue::Trusted => None,
+        PacketQueue::Trusted | PacketQueue::HostReply => None,
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlowPathWorkerOutlet {
     Trusted,
     Delegated,
+    HostReply,
 }
 struct QueueMarkClassifier {
     hook: libbpf_sys::bpf_tc_hook,
@@ -248,13 +373,7 @@ fn load_queue_mark_program(queue_mapping: u32, mark: u32) -> Result<i32, String>
             0,
             0,
         ),
-        bpf_insn(
-            libbpf_sys::BPF_JMP | libbpf_sys::BPF_EXIT,
-            0,
-            0,
-            0,
-            0,
-        ),
+        bpf_insn(libbpf_sys::BPF_JMP | libbpf_sys::BPF_EXIT, 0, 0, 0, 0),
     ];
     let name = b"xpf_usp1_queue_mark\0";
     let license = b"GPL\0";
@@ -290,10 +409,7 @@ fn install_queue_mark_classifier(ifname: &str) -> Result<QueueMarkClassifier, St
             io::Error::last_os_error()
         ));
     }
-    let prog_fd = load_queue_mark_program(
-        ADJUDICATED_QUEUE_MAPPING,
-        ADJUDICATED_TRANSIT_MARK,
-    )?;
+    let prog_fd = load_queue_mark_program(ADJUDICATED_QUEUE_MAPPING, ADJUDICATED_TRANSIT_MARK)?;
     let mut hook = libbpf_sys::bpf_tc_hook {
         sz: std::mem::size_of::<libbpf_sys::bpf_tc_hook>() as u64,
         ifindex: ifindex as i32,
@@ -397,7 +513,9 @@ impl RateLimiter {
 
     /// Accrue elapsed time into both token buckets, capped at their capacities.
     fn refill_at(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         self.last_refill = now;
 
         // A zero rate admits nothing and never accrues tokens.
@@ -583,7 +701,8 @@ impl SharedStatus {
                      (slow-path DEGRADED: jumbo frames > {DEFAULT_TUN_MTU} will be refused)"
                 );
                 self.set_last_error(err);
-                self.live_mtu.store(DEFAULT_TUN_MTU as i64, Ordering::Relaxed);
+                self.live_mtu
+                    .store(DEFAULT_TUN_MTU as i64, Ordering::Relaxed);
                 self.degraded.store(true, Ordering::Relaxed);
                 DEFAULT_TUN_MTU
             }
@@ -673,12 +792,21 @@ pub struct SlowPathReinjector {
     /// this outlet. The armed fence has no device-wide xpf-usp1 accept: only
     /// exact-marked q0 traffic is admitted; unmarked delegated q1 stays DROP.
     tx_delegated: SyncSender<PacketRequest>,
+    /// #19214: dedicated reply-only outlet (`xpf-usp2`), completely isolated
+    /// from `tx_delegated` so WAN floods can never starve `#19213`/`#9506`
+    /// `Adjudicated` (`xfrmi`/IPsec) traffic.
+    tx_host_reply: SyncSender<PacketRequest>,
     /// Independent buckets prevent one outlet from starving its siblings.
     limiters: [Mutex<RateLimiter>; 3],
+    /// #19214: lock-free conservative rate limiter for `tx_host_reply`, checked
+    /// before allocating a `Vec<u8>`.
+    host_reply_limiter: AtomicHostReplyRateLimiter,
     status: Arc<SharedStatus>,
     /// Per-outlet status for the delegated TUN (live MTU, degraded, active,
     /// counters). Admission and MTU gating read the outlet's own status.
     status_delegated: Arc<SharedStatus>,
+    /// #19214: per-outlet status for the reply-only TUN (`xpf-usp2`).
+    status_host_reply: Arc<SharedStatus>,
     /// #10069: logical-tick retry state for delegated MTU recovery. This is
     /// preserved with the reinjector across snapshots and bounds SIOCSIFMTU
     /// attempts under a persistent delegated failure.
@@ -772,7 +900,6 @@ fn ipsec_inner_descriptor(
         match crate::afxdp::frame::parse_inner_protocol_and_offsets(bytes, inner_family) {
             Some((protocol, rel_l4_offset, payload_offset)) => {
                 (rel_l4_offset, protocol, payload_offset)
-
             }
             None => (0, 0, 0),
         }
@@ -817,7 +944,6 @@ fn ipsec_inner_descriptor(
         enqueue_ns: 0,
     }
 }
-
 
 impl SlowPathReinjector {
     /// Create the slow-path reinjector and spawn its worker.
@@ -880,6 +1006,27 @@ impl SlowPathReinjector {
             })
             .map_err(|e| format!("spawn delegated slow-path worker: {e}"))?;
 
+        // #19214: dedicated reply-only outlet (`xpf-usp2`) with its own
+        // bounded queue and worker thread so interface-SNAT reply candidates
+        // can never share backpressure with `xpf-usp1` (`Adjudicated`).
+        let status_host_reply = Arc::new(SharedStatus::new());
+        let (tx_host_reply, rx_host_reply) = mpsc::sync_channel(HOST_REPLY_QUEUE_DEPTH);
+        let thread_status_host_reply = status_host_reply.clone();
+        let host_reply_name = crate::afxdp::HOST_REPLY_SLOW_PATH_TUN.to_string();
+        thread::Builder::new()
+            .name("xpf-slowpath-reply".to_string())
+            .spawn(move || {
+                slow_path_worker(
+                    &host_reply_name,
+                    mtu,
+                    rx_host_reply,
+                    thread_status_host_reply,
+                    SlowPathWorkerOutlet::HostReply,
+                    None,
+                )
+            })
+            .map_err(|e| format!("spawn host-reply slow-path worker: {e}"))?;
+
         // #7820: wait for the worker to report EITHER that it is live or why it
         // is not, instead of returning Ok the instant the thread is spawned.
         //
@@ -904,7 +1051,15 @@ impl SlowPathReinjector {
             // diagnostic is possible here by construction.
             let a = status.init_outcome();
             let b = status_delegated.init_outcome();
-            match handshake_step(a, b, Instant::now() >= deadline) {
+            let c = status_host_reply.init_outcome();
+            let ab = if a == OutletInit::Failed || b == OutletInit::Failed {
+                OutletInit::Failed
+            } else if a == OutletInit::Live && b == OutletInit::Live {
+                OutletInit::Live
+            } else {
+                OutletInit::Starting
+            };
+            match handshake_step(ab, c, Instant::now() >= deadline) {
                 HandshakePoll::Wait => thread::sleep(INIT_HANDSHAKE_POLL),
                 HandshakePoll::Ready => break,
                 HandshakePoll::Fail => {
@@ -915,8 +1070,13 @@ impl SlowPathReinjector {
                             "slow-path worker failed without a recorded cause".to_string()
                         }));
                     }
-                    return Err(status_delegated.last_error_if_set().unwrap_or_else(|| {
-                        "delegated slow-path worker failed without a recorded cause".to_string()
+                    if b == OutletInit::Failed {
+                        return Err(status_delegated.last_error_if_set().unwrap_or_else(|| {
+                            "delegated slow-path worker failed without a recorded cause".to_string()
+                        }));
+                    }
+                    return Err(status_host_reply.last_error_if_set().unwrap_or_else(|| {
+                        "host-reply slow-path worker failed without a recorded cause".to_string()
                     }));
                 }
             }
@@ -927,14 +1087,20 @@ impl SlowPathReinjector {
             ipsec_inner_transport: Arc::new(IpsecInnerWorkerTransport::new([])),
             tx,
             tx_delegated,
+            tx_host_reply,
             limiters: std::array::from_fn(|_| {
                 Mutex::new(RateLimiter::new(
                     DEFAULT_RATE_LIMIT_PACKETS_PER_SEC,
                     DEFAULT_RATE_LIMIT_BYTES_PER_SEC,
                 ))
             }),
+            host_reply_limiter: AtomicHostReplyRateLimiter::new(
+                HOST_REPLY_RATE_LIMIT_PACKETS_PER_SEC,
+                HOST_REPLY_RATE_LIMIT_BYTES_PER_SEC,
+            ),
             status,
             status_delegated,
+            status_host_reply,
             mtu_retry: Mutex::new(MtuRetryState::default()),
             mtu: AtomicI64::new(mtu as i64),
             #[cfg(test)]
@@ -976,33 +1142,50 @@ impl SlowPathReinjector {
     /// Same hermetic constructor with an injected completion core for the
     /// lease/socket tests.
     #[cfg(test)]
-    pub(crate) fn new_without_worker_with_core(
-        mtu: i32,
-        reinject_core: Arc<ReinjectCore>,
-    ) -> Self {
+    pub(crate) fn new_without_worker_with_core(mtu: i32, reinject_core: Arc<ReinjectCore>) -> Self {
         let status = Arc::new(SharedStatus::new());
         let (tx, rx) = mpsc::sync_channel(DEFAULT_QUEUE_DEPTH);
         std::mem::forget(rx);
         status.active.store(true, Ordering::Relaxed);
-        status.init_state.store(OutletInit::Live as u8, Ordering::Relaxed);
+        status
+            .init_state
+            .store(OutletInit::Live as u8, Ordering::Relaxed);
         let status_delegated = Arc::new(SharedStatus::new());
         let (tx_delegated, rx_delegated) = mpsc::sync_channel(DEFAULT_QUEUE_DEPTH);
         std::mem::forget(rx_delegated);
         status_delegated.active.store(true, Ordering::Relaxed);
-        status_delegated.init_state.store(OutletInit::Live as u8, Ordering::Relaxed);
+        status_delegated
+            .init_state
+            .store(OutletInit::Live as u8, Ordering::Relaxed);
+        let status_host_reply = Arc::new(SharedStatus::new());
+        let (tx_host_reply, rx_host_reply) = mpsc::sync_channel(HOST_REPLY_QUEUE_DEPTH);
+        std::mem::forget(rx_host_reply);
+        status_host_reply.active.store(true, Ordering::Relaxed);
+        status_host_reply
+            .live_mtu
+            .store(mtu as i64, Ordering::Relaxed);
+        status_host_reply
+            .init_state
+            .store(OutletInit::Live as u8, Ordering::Relaxed);
         Self {
             reinject_core,
             ipsec_inner_transport: Arc::new(IpsecInnerWorkerTransport::new([])),
             tx,
             tx_delegated,
+            tx_host_reply,
             limiters: std::array::from_fn(|_| {
                 Mutex::new(RateLimiter::new(
                     DEFAULT_RATE_LIMIT_PACKETS_PER_SEC,
                     DEFAULT_RATE_LIMIT_BYTES_PER_SEC,
                 ))
             }),
+            host_reply_limiter: AtomicHostReplyRateLimiter::new(
+                HOST_REPLY_RATE_LIMIT_PACKETS_PER_SEC,
+                HOST_REPLY_RATE_LIMIT_BYTES_PER_SEC,
+            ),
             status,
             status_delegated,
+            status_host_reply,
             mtu_retry: Mutex::new(MtuRetryState::default()),
             mtu: AtomicI64::new(mtu as i64),
             #[cfg(test)]
@@ -1040,7 +1223,9 @@ impl SlowPathReinjector {
     #[cfg(test)]
     pub(crate) fn force_mtu_state_for_test(&self, mtu: i32, live_mtu: i32, degraded: bool) {
         self.mtu.store(mtu as i64, Ordering::Relaxed);
-        self.status.live_mtu.store(live_mtu as i64, Ordering::Relaxed);
+        self.status
+            .live_mtu
+            .store(live_mtu as i64, Ordering::Relaxed);
         self.status.degraded.store(degraded, Ordering::Relaxed);
     }
 
@@ -1083,25 +1268,50 @@ impl SlowPathReinjector {
         let live_trusted = self.reconcile_outlet_mtu(&self.status, desired_mtu, &mut programmer);
         let live_delegated =
             self.reconcile_outlet_mtu(&self.status_delegated, desired_mtu, &mut programmer);
-        let live = live_trusted.min(live_delegated);
+        // #19214: reprogram live `xpf-usp2` when its worker has named the TUN
+        // (keeps 2-outlet workerless MTU-retry unit tests untouched).
+        let host_reply_named =
+            !crate::sync_util::lock_tolerant(&self.status_host_reply.device_name).is_empty();
+        let live_host_reply = if host_reply_named {
+            self.reconcile_outlet_mtu(&self.status_host_reply, desired_mtu, &mut programmer)
+        } else {
+            desired_mtu
+        };
+        let live = live_trusted.min(live_delegated).min(live_host_reply);
         // Record what was ACTUALLY installed (== desired on success, or the
         // retained live MTU on a failed program) so mtu() never over-reports a
         // ceiling the device cannot honour.
         self.mtu.store(live as i64, Ordering::Relaxed);
         live
     }
-    /// Reprogram only the delegated outlet. This is used once the trusted
-    /// outlet has converged, so recovery does not re-issue a trusted ioctl on
-    /// every delegated retry.
+    /// Reprogram lagging non-trusted outlets (delegated and, when named,
+    /// host-reply). Used once the trusted outlet has converged, so recovery
+    /// does not re-issue a trusted ioctl on every retry.
     pub(crate) fn reconcile_delegated_mtu(
         &self,
         desired_mtu: i32,
         mut programmer: impl FnMut(&str, i32) -> Result<(), String>,
     ) -> i32 {
-        let live_delegated =
-            self.reconcile_outlet_mtu(&self.status_delegated, desired_mtu, &mut programmer);
+        let cur_delegated = self.status_delegated.live_mtu.load(Ordering::Relaxed) as i32;
+        let live_delegated = if cur_delegated != desired_mtu {
+            self.reconcile_outlet_mtu(&self.status_delegated, desired_mtu, &mut programmer)
+        } else {
+            cur_delegated
+        };
+        let host_reply_named =
+            !crate::sync_util::lock_tolerant(&self.status_host_reply.device_name).is_empty();
+        let live_host_reply = if host_reply_named {
+            let cur_host_reply = self.status_host_reply.live_mtu.load(Ordering::Relaxed) as i32;
+            if cur_host_reply != desired_mtu {
+                self.reconcile_outlet_mtu(&self.status_host_reply, desired_mtu, &mut programmer)
+            } else {
+                cur_host_reply
+            }
+        } else {
+            desired_mtu
+        };
         let live_trusted = self.status.live_mtu.load(Ordering::Relaxed) as i32;
-        let live = live_trusted.min(live_delegated);
+        let live = live_trusted.min(live_delegated).min(live_host_reply);
         self.mtu.store(live as i64, Ordering::Relaxed);
         live
     }
@@ -1143,8 +1353,7 @@ impl SlowPathReinjector {
             }
         }
         state.was_degraded = delegated_degraded;
-        state.attempts < MTU_RETRY_MAX_ATTEMPTS_PER_WINDOW
-            && state.tick >= state.next_retry_tick
+        state.attempts < MTU_RETRY_MAX_ATTEMPTS_PER_WINDOW && state.tick >= state.next_retry_tick
     }
 
     /// Record the result of a delegated retry and apply exponential backoff
@@ -1164,7 +1373,6 @@ impl SlowPathReinjector {
         let shift = state.attempts.saturating_sub(1).min(3) as u32;
         state.next_retry_tick = state.tick.saturating_add(1u32 << shift);
     }
-
 
     fn reconcile_outlet_mtu(
         &self,
@@ -1204,6 +1412,84 @@ impl SlowPathReinjector {
             bytes,
             PacketQueue::Delegated,
         )
+    }
+
+    /// #19214: enqueue one untranslated interface-SNAT host-reply candidate to
+    /// the dedicated reply-only TUN (`xpf-usp2`). Live MTU and the lock-free
+    /// conservative rate limiter are checked BEFORE allocating `Vec<u8>`, so
+    /// a WAN flood drops with zero heap allocations and zero mutex contention.
+    pub fn try_enqueue_host_reply_slice(&self, l3_bytes: &[u8]) -> Result<EnqueueOutcome, String> {
+        let packet_len = l3_bytes.len() as u64;
+        let status = &self.status_host_reply;
+        let live_mtu = status.live_mtu.load(Ordering::Relaxed);
+        if live_mtu > 0 && packet_len > live_mtu as u64 {
+            status.mtu_dropped_packets.fetch_add(1, Ordering::Relaxed);
+            status.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            status
+                .dropped_bytes
+                .fetch_add(packet_len, Ordering::Relaxed);
+            return Ok(EnqueueOutcome::MtuExceeded);
+        }
+        let Some(window_sec) = self.host_reply_limiter.try_admit(packet_len) else {
+            status.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            status
+                .dropped_bytes
+                .fetch_add(packet_len, Ordering::Relaxed);
+            status.rate_limited_packets.fetch_add(1, Ordering::Relaxed);
+            return Ok(EnqueueOutcome::RateLimited);
+        };
+        let bytes = l3_bytes.to_vec();
+        status.queued_packets.fetch_add(1, Ordering::Relaxed);
+        match self.tx_host_reply.try_send(PacketRequest {
+            bytes,
+            queue: PacketQueue::HostReply,
+            lease: None,
+            flow_tag: 0,
+            connection_id: 0,
+        }) {
+            Ok(()) => Ok(EnqueueOutcome::Accepted),
+            Err(TrySendError::Full(req)) => {
+                self.host_reply_limiter.refund(window_sec, packet_len);
+                status.queued_packets.fetch_sub(1, Ordering::Relaxed);
+                status.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                status
+                    .dropped_bytes
+                    .fetch_add(req.bytes.len() as u64, Ordering::Relaxed);
+                status.queue_full_packets.fetch_add(1, Ordering::Relaxed);
+                Ok(EnqueueOutcome::QueueFull)
+            }
+            Err(TrySendError::Disconnected(req)) => {
+                self.host_reply_limiter.refund(window_sec, packet_len);
+                status.queued_packets.fetch_sub(1, Ordering::Relaxed);
+                status.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                status
+                    .dropped_bytes
+                    .fetch_add(req.bytes.len() as u64, Ordering::Relaxed);
+                let err = "host-reply slow-path worker is not running".to_string();
+                status.set_last_error(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_host_reply_rate_limit_for_test(
+        &self,
+        max_packets_per_sec: u64,
+        max_bytes_per_sec: u64,
+    ) {
+        self.host_reply_limiter
+            .max_packets_per_sec
+            .store(max_packets_per_sec, Ordering::Relaxed);
+        self.host_reply_limiter
+            .max_bytes_per_sec
+            .store(max_bytes_per_sec, Ordering::Relaxed);
+        self.host_reply_limiter
+            .packets_in_window
+            .store(0, Ordering::Relaxed);
+        self.host_reply_limiter
+            .bytes_in_window
+            .store(0, Ordering::Relaxed);
     }
 
     /// #9506 S9.5 permit join: hand one worker-adjudicated WouldPermit
@@ -1252,7 +1538,6 @@ impl SlowPathReinjector {
         }
     }
 
-
     fn enqueue_on(
         &self,
         tx: &SyncSender<PacketRequest>,
@@ -1263,7 +1548,10 @@ impl SlowPathReinjector {
         self.enqueue_request(tx, status, bytes, queue, None, 0, 0, true)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+    )]
     fn enqueue_request(
         &self,
         tx: &SyncSender<PacketRequest>,
@@ -1302,9 +1590,7 @@ impl SlowPathReinjector {
             status
                 .dropped_bytes
                 .fetch_add(packet_len, Ordering::Relaxed);
-            status
-                .rate_limited_packets
-                .fetch_add(1, Ordering::Relaxed);
+            status.rate_limited_packets.fetch_add(1, Ordering::Relaxed);
             if record_class {
                 if let Some(class) = admission_class(queue) {
                     self.reinject_core.record_class_refused(class);
@@ -1352,9 +1638,7 @@ impl SlowPathReinjector {
                 status
                     .dropped_bytes
                     .fetch_add(req.bytes.len() as u64, Ordering::Relaxed);
-                status
-                    .queue_full_packets
-                    .fetch_add(1, Ordering::Relaxed);
+                status.queue_full_packets.fetch_add(1, Ordering::Relaxed);
                 if record_class {
                     if let Some(class) = admission_class(queue) {
                         self.reinject_core.record_class_refused(class);
@@ -1403,8 +1687,10 @@ impl SlowPathReinjector {
                 decision.admitted = false;
                 decision.reason = ADMIT_BAD_LEASE;
             } else {
-                let allowed = crate::sync_util::lock_tolerant(&self.limiters[rate_limiter_index(PacketQueue::Adjudicated)])
-                    .would_allow(frame.bytes.len());
+                let allowed = crate::sync_util::lock_tolerant(
+                    &self.limiters[rate_limiter_index(PacketQueue::Adjudicated)],
+                )
+                .would_allow(frame.bytes.len());
                 if !allowed {
                     decision.admitted = false;
                     decision.reason = ADMIT_BAD_LEASE;
@@ -1434,11 +1720,7 @@ impl SlowPathReinjector {
     /// D11/V1 admission: copy the Go-owned submit bytes into a bounded slab
     /// and hand the descriptor to the Rust worker transport. V1 never enters
     /// q0 and never asks Rust to permit a frame.
-    fn submit_ipsec_inner_v1(
-        &self,
-        frame: SubmitFrame,
-        connection_id: u64,
-    ) -> AdmitDecision {
+    fn submit_ipsec_inner_v1(&self, frame: SubmitFrame, connection_id: u64) -> AdmitDecision {
         let mut decision = self.reinject_core.admit_with_class_owner(
             &frame,
             Some(AdmissionClass::Adjudicated),
@@ -1460,7 +1742,6 @@ impl SlowPathReinjector {
             decision.admitted = false;
             decision.reason = reason;
         };
-
 
         let pool = self.ipsec_inner_transport.pool();
         let Some(slab_id) = pool.acquire() else {
@@ -1491,7 +1772,6 @@ impl SlowPathReinjector {
         }
         decision
     }
-
 
     pub(crate) fn submit_adjudicated_frame(&self, frame: SubmitFrame) -> AdmitDecision {
         self.submit_adjudicated_frame_for_connection(frame, 0)
@@ -1558,13 +1838,15 @@ impl SlowPathReinjector {
             pool.force_release(pooled.slab_id);
             return decision;
         }
-        let adjudicated_limiter =
-            &self.limiters[rate_limiter_index(PacketQueue::Adjudicated)];
+        let adjudicated_limiter = &self.limiters[rate_limiter_index(PacketQueue::Adjudicated)];
         let allowed = crate::sync_util::lock_tolerant(adjudicated_limiter).allow(frame.bytes.len());
         if !allowed {
             pool.force_release(pooled.slab_id);
-            self.reinject_core
-                .refuse_queued_for(connection_id, &frame.lease, "rate limited".to_string());
+            self.reinject_core.refuse_queued_for(
+                connection_id,
+                &frame.lease,
+                "rate limited".to_string(),
+            );
             self.reinject_core
                 .record_class_refused(AdmissionClass::Adjudicated);
             decision.admitted = false;
@@ -1599,7 +1881,8 @@ impl SlowPathReinjector {
         self.submit_adjudicated_frame(frame)
     }
     pub(crate) fn publish_reinject_epochs(&self, permit_epoch: u64, queue_epochs: &[(u16, u64)]) {
-        self.reinject_core.publish_epochs(permit_epoch, queue_epochs);
+        self.reinject_core
+            .publish_epochs(permit_epoch, queue_epochs);
     }
 
     pub(crate) fn reinject_core(&self) -> Arc<ReinjectCore> {
@@ -1610,25 +1893,16 @@ impl SlowPathReinjector {
         self.ipsec_inner_transport.clone()
     }
 
-    pub(crate) fn prepare_ipsec_inner_workers(
-        &self,
-        worker_ids: impl IntoIterator<Item = u32>,
-    ) {
+    pub(crate) fn prepare_ipsec_inner_workers(&self, worker_ids: impl IntoIterator<Item = u32>) {
         for worker_id in worker_ids {
             self.ipsec_inner_transport.prepare_worker(worker_id);
         }
     }
 
-    pub(crate) fn publish_ipsec_inner_workers(
-        &self,
-        worker_ids: impl IntoIterator<Item = u32>,
-    ) {
+    pub(crate) fn publish_ipsec_inner_workers(&self, worker_ids: impl IntoIterator<Item = u32>) {
         self.ipsec_inner_transport.publish_workers(worker_ids);
     }
-    pub(crate) fn complete_ipsec_inner_verdict(
-        &self,
-        verdict: IpsecInnerVerdict,
-    ) -> bool {
+    pub(crate) fn complete_ipsec_inner_verdict(&self, verdict: IpsecInnerVerdict) -> bool {
         self.reinject_core.resolve_ipsec_inner_verdict(verdict)
     }
 
@@ -1647,6 +1921,10 @@ impl SlowPathReinjector {
     /// projections.
     pub fn delegated_status(&self) -> SlowPathStatus {
         self.status_delegated.snapshot()
+    }
+    /// #19214: snapshot of the dedicated reply-only outlet's status (`xpf-usp2`).
+    pub fn host_reply_status(&self) -> SlowPathStatus {
+        self.status_host_reply.snapshot()
     }
     /// Test-only observation of successfully queued packet classes. `true`
     /// means the packet carried `PacketQueue::Delegated`; `false` means the
@@ -1686,21 +1964,27 @@ fn slow_path_worker(
     reinject_core: Option<Arc<ReinjectCore>>,
 ) {
     let (tun, adjudicated_tun, actual_name, _classifier) = match outlet {
-        SlowPathWorkerOutlet::Trusted => match open_tun_with_flags(name, false) {
-            Ok((tun, actual_name)) => (tun, None, actual_name, None),
-            Err(err) => {
-                status.set_last_error(err);
-                status.init_state.store(OutletInit::Failed as u8, Ordering::Relaxed);
-                status.active.store(false, Ordering::Relaxed);
-                return;
+        SlowPathWorkerOutlet::Trusted | SlowPathWorkerOutlet::HostReply => {
+            match open_tun_with_flags(name, false) {
+                Ok((tun, actual_name)) => (tun, None, actual_name, None),
+                Err(err) => {
+                    status.set_last_error(err);
+                    status
+                        .init_state
+                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
+                    status.active.store(false, Ordering::Relaxed);
+                    return;
+                }
             }
-        },
+        }
         SlowPathWorkerOutlet::Delegated => {
             let first = match open_tun_with_flags(name, true) {
                 Ok(v) => v,
                 Err(err) => {
                     status.set_last_error(err);
-                    status.init_state.store(OutletInit::Failed as u8, Ordering::Relaxed);
+                    status
+                        .init_state
+                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
                     status.active.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -1709,7 +1993,9 @@ fn slow_path_worker(
                 Ok(v) => v,
                 Err(err) => {
                     status.set_last_error(err);
-                    status.init_state.store(OutletInit::Failed as u8, Ordering::Relaxed);
+                    status
+                        .init_state
+                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
                     status.active.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -1720,7 +2006,9 @@ fn slow_path_worker(
                     first.1, second.1
                 );
                 status.set_last_error(err);
-                status.init_state.store(OutletInit::Failed as u8, Ordering::Relaxed);
+                status
+                    .init_state
+                    .store(OutletInit::Failed as u8, Ordering::Relaxed);
                 status.active.store(false, Ordering::Relaxed);
                 return;
             }
@@ -1728,7 +2016,9 @@ fn slow_path_worker(
                 Ok(classifier) => classifier,
                 Err(err) => {
                     status.set_last_error(err);
-                    status.init_state.store(OutletInit::Failed as u8, Ordering::Relaxed);
+                    status
+                        .init_state
+                        .store(OutletInit::Failed as u8, Ordering::Relaxed);
                     status.active.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -1746,7 +2036,9 @@ fn slow_path_worker(
     status.active.store(true, Ordering::Relaxed);
     // #9637 GPT-1: publish initialization only after the complete outlet
     // setup, including the structural queue classifier.
-    status.init_state.store(OutletInit::Live as u8, Ordering::Relaxed);
+    status
+        .init_state
+        .store(OutletInit::Live as u8, Ordering::Relaxed);
 
     let mut mode = match crate::io_uring_write::RingWriter::new(256) {
         Ok(ring) => {
@@ -1764,7 +2056,8 @@ fn slow_path_worker(
         status.queued_packets.fetch_sub(1, Ordering::Relaxed);
         let fd = match (outlet, req.queue) {
             (SlowPathWorkerOutlet::Trusted, PacketQueue::Trusted)
-            | (SlowPathWorkerOutlet::Delegated, PacketQueue::Delegated) => tun.as_raw_fd(),
+            | (SlowPathWorkerOutlet::Delegated, PacketQueue::Delegated)
+            | (SlowPathWorkerOutlet::HostReply, PacketQueue::HostReply) => tun.as_raw_fd(),
             (SlowPathWorkerOutlet::Delegated, PacketQueue::Adjudicated) => adjudicated_tun
                 .as_ref()
                 .expect("delegated outlet owns the adjudicated queue")
@@ -1843,11 +2136,7 @@ struct SlowPathWriteOutcome {
 /// outcome (packet fate + ring health). The io_uring arm classifies a runtime
 /// ring failure via [`classify_io_uring_write`]; the sync arm can never fail the
 /// ring, so it is always healthy.
-fn write_packet_with_mode(
-    mode: &mut WriteMode,
-    fd: i32,
-    bytes: Vec<u8>,
-) -> SlowPathWriteOutcome {
+fn write_packet_with_mode(mode: &mut WriteMode, fd: i32, bytes: Vec<u8>) -> SlowPathWriteOutcome {
     match mode {
         WriteMode::IoUring(ring) => {
             // Move the owned buffer into the ring. A stream write to the packet
@@ -1876,9 +2165,8 @@ fn write_packet_with_lease(
     match mode {
         WriteMode::IoUring(ring) => {
             let result = ring.write(fd, bytes, false, "slow-path");
-            let leased = classify_leased_write(result, |buffer| {
-                sync_classified_verdict(fd, &buffer)
-            });
+            let leased =
+                classify_leased_write(result, |buffer| sync_classified_verdict(fd, &buffer));
             let legacy = leased_outcome_to_status(
                 &leased.verdict,
                 leased.ring_terminal,
@@ -2009,10 +2297,7 @@ fn leased_outcome_to_status(
 /// The `sync_fallback` thunk receives the handed-back buffer (only the
 /// `NothingWritten` arm invokes it). Factored so the classification is
 /// unit-testable without a live ring or TUN.
-fn classify_io_uring_write<F>(
-    result: WriteResult,
-    sync_fallback: F,
-) -> SlowPathWriteOutcome
+fn classify_io_uring_write<F>(result: WriteResult, sync_fallback: F) -> SlowPathWriteOutcome
 where
     F: FnOnce(Vec<u8>) -> Result<(), String>,
 {
@@ -2046,9 +2331,8 @@ where
             // correlate it with the teardown drain. Only a FATAL ring demotes; a
             // retry-ceiling storm keeps io_uring.
             let message = format!("{message} (in-flight id {id}, buffer retained)");
-            let demotion_cause = fatal_ring.then(|| {
-                format!("slow-path io_uring ring failure, demoting to sync: {message}")
-            });
+            let demotion_cause = fatal_ring
+                .then(|| format!("slow-path io_uring ring failure, demoting to sync: {message}"));
             SlowPathWriteOutcome {
                 result: Err(message),
                 ring_terminal: fatal_ring,
@@ -2382,10 +2666,7 @@ pub(crate) fn tun_creation_usable() -> bool {
     rc == 0
 }
 
-fn open_tun_with_flags(
-    name: &str,
-    multi_queue: bool,
-) -> Result<(std::fs::File, String), String> {
+fn open_tun_with_flags(name: &str, multi_queue: bool) -> Result<(std::fs::File, String), String> {
     // O_CLOEXEC so the TUN fd is NOT inherited by any child process xpfd execs
     // (frr-reload, ip, sysctl helpers, etc.) — a leaked TUN fd in a child both
     // wastes a descriptor and pins the device open past helper exit (#2480).
@@ -2501,8 +2782,9 @@ fn set_if_up(name: &str) -> Result<(), String> {
     // close risks reporting close's errno, not the ioctl's failure. The seam
     // captures-then-closes in one place; mirrors the SIOCGIFFLAGS
     // capture-before-close above.
-    let (set_rc, set_err, close_rc) =
-        ioctl_then_close(sock, |s| unsafe { libc::ioctl(s, libc::SIOCSIFFLAGS, &ifr) });
+    let (set_rc, set_err, close_rc) = ioctl_then_close(sock, |s| unsafe {
+        libc::ioctl(s, libc::SIOCSIFFLAGS, &ifr)
+    });
     if set_rc < 0 {
         return Err(format!("SIOCSIFFLAGS {}: {}", name, set_err));
     }

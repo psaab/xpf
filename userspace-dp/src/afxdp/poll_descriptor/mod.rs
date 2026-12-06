@@ -67,6 +67,9 @@ pub(crate) use policy_revalidation::{
     revalidate_zone_policy_sessionless_denies_for_test,
 };
 #[cfg(test)]
+#[path = "interface_nat_host_reply_19214_tests.rs"]
+mod interface_nat_host_reply_19214_tests;
+#[cfg(test)]
 #[path = "persistent_inbound_hold_16619_tests.rs"]
 mod persistent_inbound_hold_16619_tests;
 mod pmech_replay;
@@ -2905,6 +2908,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // pass arms (or the owner-only solicited-reply exemption);
                 // an unproven LocalDelivery therefore cannot select Trusted.
                 let mut host_inbound_gate_proof = false;
+                // #19214: set only when a session-miss LocalDelivery packet to
+                // an untranslated MAIN-table interface-SNAT address is
+                // delegated to the dedicated reply-only TUN (`xpf-usp2`).
+                // Never combined with `host_inbound_gate_proof = true`.
+                let mut host_reply_delegated = false;
                 // #10886: identify a closing tuple reused by a bare SYN
                 // without mutating local or shared state. An owner takes the
                 // ordinary new-flow policy path; foreign arrivals remain
@@ -6534,48 +6542,78 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // reject/RST/counter/log (codex-review-118 M1). Only an
                         // ADMITTED packet pays the lo0 evaluation. Gated on
                         // LocalDelivery so transit traffic never pays for it.
-                        if resolution.disposition == ForwardingDisposition::LocalDelivery {
+                        let is_local_delivery_miss = decision.resolution.disposition
+                            == ForwardingDisposition::LocalDelivery;
+                        let mut host_bound_dst_miss = None;
+                        if is_local_delivery_miss {
                             let host_bound_dst = host_bound_policy_dst(
                                 flow,
                                 flow.forward_key.dst_port,
                                 Some(policy_dst_ip),
                                 Some(policy_dst_port),
                             );
-                            match host_inbound_gated_lo0_action(
-                                worker_ctx.forwarding,
-                                // #3609: the host-inbound override is keyed by
-                                // the LOGICAL unit ifindex (already resolved
-                                // above for the zone-pair lookup); pass it, not
-                                // the raw physical `meta.ingress_ifindex`.
-                                ingress_logical,
-                                from_zone_id,
-                                host_bound_dst.0,
-                                host_bound_dst.1,
-                                host_bound_dst.0.is_ipv6(),
-                                // #3171: first L4 byte = ICMP/ICMPv6 type, so
-                                // error/PMTUD control messages are admitted on a
-                                // ping-less zone (mirrors the kernel chain). 0
-                                // for non-ICMP (ignored by host_inbound_admits).
-                                // #5140: read the INNER type via `packet_frame`
-                                // (decapped frame post native-GRE, else
-                                // `raw_frame`) — `meta.l4_offset` is inner-relative
-                                // after `stage_native_gre_decap`, so the outer
-                                // `raw_frame` would read the wrong byte and could
-                                // host-admit an ordinary echo as an exempt error.
-                                packet_frame
-                                    .get(meta.l4_offset as usize)
-                                    .copied()
-                                    .unwrap_or(0),
-                                crate::afxdp::frame::term_match_extra_from_frame(
-                                    packet_frame,
-                                    meta,
-                                ),
-                                flow,
-                                meta,
-                                ingress_zone_override,
-                                now_ns,
-                            ) {
-                                None => {
+                            host_bound_dst_miss = Some(host_bound_dst);
+                            // #3171: first L4 byte = ICMP/ICMPv6 type, so
+                            // error/PMTUD control messages are admitted on a
+                            // ping-less zone (mirrors the kernel chain). 0
+                            // for non-ICMP (ignored by host_inbound_admits).
+                            // #5140: read the INNER type via `packet_frame`
+                            // (decapped frame post native-GRE, else
+                            // `raw_frame`) — `meta.l4_offset` is inner-relative
+                            // after `stage_native_gre_decap`, so the outer
+                            // `raw_frame` would read the wrong byte and could
+                            // host-admit an ordinary echo as an exempt error.
+                            let icmp_first_l4_byte = packet_frame
+                                .get(meta.l4_offset as usize)
+                                .copied()
+                                .unwrap_or(0);
+                            let reply_ctx = InterfaceNatHostReplyContext {
+                                dst_ip: effective_resolution_target,
+                                dst_port: host_bound_dst.1,
+                                protocol: meta.protocol,
+                                tcp_flags: meta.tcp_flags,
+                                tcp_flags_unknown,
+                                has_inbound_nat_translation: pre_routing_dnat.is_some()
+                                    || nptv6_inbound.is_some(),
+                                resolving_table: route_table_override.as_deref(),
+                            };
+                            let host_inbound_admitted =
+                                crate::afxdp::forwarding::host_inbound_admits_iface_for_destination(
+                                    worker_ctx.forwarding,
+                                    // #3609: the host-inbound override is keyed by
+                                    // the LOGICAL unit ifindex (already resolved
+                                    // above for the zone-pair lookup); pass it, not
+                                    // the raw physical `meta.ingress_ifindex`.
+                                    ingress_logical,
+                                    from_zone_id,
+                                    meta.protocol,
+                                    host_bound_dst.1,
+                                    host_bound_dst.0.is_ipv6(),
+                                    icmp_first_l4_byte,
+                                    host_bound_dst.0,
+                                );
+                            if !host_inbound_admitted {
+                                // #19214: replies to firewall-originated
+                                // TCP/UDP flows sourced from MAIN-table
+                                // interface-SNAT addresses arrive on XSK as
+                                // session misses with an ephemeral destination
+                                // port. Delegate qualifying candidates to the
+                                // dedicated reply-only TUN (`xpf-usp2`) WITHOUT
+                                // running userspace `lo0`: kernel `inet
+                                // xpf_hostinbound` `chain host_reply_guard`
+                                // (priority -5, strictly before `xpf_lo0` at 0
+                                // and `chain input` at 10) accepts only `ct
+                                // state established,related ct direction reply`
+                                // and drops every other `xpf-usp2` packet so
+                                // unsolicited probes trigger zero `lo0` side
+                                // effects (#3485) and genuine replies evaluate
+                                // kernel `xpf_lo0` once.
+                                if is_interface_nat_host_reply_delegation_candidate(
+                                    worker_ctx.forwarding,
+                                    &reply_ctx,
+                                ) {
+                                    host_reply_delegated = true;
+                                } else {
                                     // Host-inbound denied: silent drop, never
                                     // cached.
                                     dbg_count!(telemetry.dbg.local += 1);
@@ -6604,6 +6642,54 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 }
+                            } else if worker_ctx.forwarding.policy.has_junos_host_rules()
+                                && is_interface_nat_host_reply_delegation_candidate(
+                                    worker_ctx.forwarding,
+                                    &reply_ctx,
+                                )
+                                && matches!(
+                                    junos_host_policy_eval(
+                                        worker_ctx.forwarding,
+                                        flow,
+                                        host_bound_dst,
+                                        from_zone_id,
+                                        meta.pkt_len as u64,
+                                        true,
+                                        policy_packet_icmp(packet_frame, meta),
+                                        now_ns,
+                                        true,
+                                    ),
+                                    Some(result) if !matches!(result.action, PolicyAction::Permit)
+                                )
+                            {
+                                // #19214: ingress zone admitted the tuple, but
+                                // `to-zone junos-host` would deny/reject it
+                                // while the owner zone denies the port. Kernel
+                                // `ct direction reply accept` precedes
+                                // `junos-host`; delegate to `xpf-usp2` without
+                                // running userspace `lo0`, without setting
+                                // `host_inbound_gate_proof`, and without
+                                // caching `LocalMiss`.
+                                host_reply_delegated = true;
+                            } else {
+                                // Normal host-inbound admitted path: evaluate
+                                // userspace `lo0` filter and stamp Trusted proof.
+                                let lo0_extra = crate::afxdp::frame::term_match_extra_from_frame(
+                                    packet_frame,
+                                    meta,
+                                );
+                                let (lo0_action, lo0_log) = lo0_action_for_solicited_reply(
+                                    worker_ctx.forwarding,
+                                    ingress_logical,
+                                    lo0_extra,
+                                    flow,
+                                    meta,
+                                    ingress_zone_override,
+                                    now_ns,
+                                );
+                                // Reaching the admitted arm proves the H2
+                                // host-inbound gate passed for this packet.
+                                host_inbound_gate_proof = true;
                                 // #2521/#3615: `filter_terminal` enqueues the lo0
                                 // reject reply FIRST, then emits the lo0
                                 // filter-log with the TRUTHFUL action (a
@@ -6611,28 +6697,23 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // returns true iff the packet must be dropped
                                 // (discard/reject). An accepted lo0 `then log`
                                 // flow still emits and falls through.
-                                Some((lo0_action, lo0_log)) => {
-                                    // Reaching the admitted arm proves the H2
-                                    // host-inbound gate passed for this packet.
-                                    host_inbound_gate_proof = true;
-                                    if filter_terminal(
-                                        &mut binding.tx_pipeline,
-                                        worker_ctx.forwarding,
-                                        worker_ctx.event_stream,
-                                        binding.ifindex,
-                                        packet_frame,
-                                        meta,
-                                        flow,
-                                        telemetry.counters,
-                                        lo0_action,
-                                        lo0_log,
-                                        now_ns,
-                                    ) {
-                                        dbg_count!(telemetry.dbg.local += 1);
-                                        dbg_count!(telemetry.dbg.policy_deny += 1);
-                                        binding.scratch.scratch_recycle.push(desc.addr);
-                                        continue;
-                                    }
+                                if filter_terminal(
+                                    &mut binding.tx_pipeline,
+                                    worker_ctx.forwarding,
+                                    worker_ctx.event_stream,
+                                    binding.ifindex,
+                                    packet_frame,
+                                    meta,
+                                    flow,
+                                    telemetry.counters,
+                                    lo0_action,
+                                    lo0_log,
+                                    now_ns,
+                                ) {
+                                    dbg_count!(telemetry.dbg.local += 1);
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
+                                    binding.scratch.scratch_recycle.push(desc.addr);
+                                    continue;
                                 }
                             }
                         }
@@ -6647,34 +6728,32 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // (#3706); a no-match continues to local delivery with
                         // the default no-policy metadata. No-op unless a
                         // junos-host policy is configured.
-                        let junos_host_outcome =
-                            if resolution.disposition == ForwardingDisposition::LocalDelivery {
-                                junos_host_local_policy(
-                                    worker_ctx.forwarding,
-                                    worker_ctx.event_stream,
-                                    &mut binding.tx_pipeline,
-                                    binding.ifindex,
-                                    packet_frame,
-                                    telemetry.counters,
-                                    flow,
-                                    meta,
-                                    // #9529: post-translation destination.
-                                    host_bound_policy_dst(
-                                        flow,
-                                        flow.forward_key.dst_port,
-                                        Some(policy_dst_ip),
-                                        Some(policy_dst_port),
-                                    ),
-                                    decision.nat,
-                                    from_zone_id,
-                                    meta.pkt_len as u64,
-                                    now_ns,
-                                    false,
-                                    true,
-                                )
-                            } else {
-                                JunosHostLocalPolicy::NoMatch
-                            };
+                        let junos_host_outcome = if is_local_delivery_miss && !host_reply_delegated
+                        {
+                            let policy_dst = host_bound_dst_miss.expect(
+                                "host_bound_dst computed for LocalDelivery miss",
+                            );
+                            junos_host_local_policy(
+                                worker_ctx.forwarding,
+                                worker_ctx.event_stream,
+                                &mut binding.tx_pipeline,
+                                binding.ifindex,
+                                packet_frame,
+                                telemetry.counters,
+                                flow,
+                                meta,
+                                // #9529: post-translation destination.
+                                policy_dst,
+                                decision.nat,
+                                from_zone_id,
+                                meta.pkt_len as u64,
+                                now_ns,
+                                false,
+                                true,
+                            )
+                        } else {
+                            JunosHostLocalPolicy::NoMatch
+                        };
                         if matches!(junos_host_outcome, JunosHostLocalPolicy::Dropped) {
                             dbg_count!(telemetry.dbg.local += 1);
                             dbg_count!(telemetry.dbg.policy_deny += 1);
@@ -6697,15 +6776,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // late per-arm meters are gone so no packet is
                         // charged twice; the cacheable arm stores the
                         // gate's handles on the installed session.
-                        let cache_local_delivery = resolution.disposition
-                            == ForwardingDisposition::LocalDelivery
+                        let cache_local_delivery = is_local_delivery_miss
+                            && !host_reply_delegated
                             && should_cache_local_delivery_session_on_miss(
                                 worker_ctx.forwarding,
                                 effective_resolution_target,
-                                resolution,
+                                decision.resolution,
                                 meta.protocol,
                                 meta.tcp_flags,
-                                crate::afxdp::icmp::meta_l4_flags_unknown(packet_frame, meta),
+                                tcp_flags_unknown,
                             )
                             && !(flow.forward_key.protocol == PROTO_UDP
                                 && crate::afxdp::wg::decap::is_wg_listener_tuple(
@@ -14257,6 +14336,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // zero, whose TC classifier adds the fence
                                 // mark.
                                 SlowPathOutlet::Adjudicated
+                            } else if host_reply_delegated {
+                                // #19214: dedicated reply-only TUN (`xpf-usp2`)
+                                // isolated from `xpf-usp1` and guarded by `inet
+                                // xpf_hostinbound` `chain host_reply_guard`
+                                // (priority -5, ahead of `xpf_lo0` and `input`).
+                                SlowPathOutlet::HostReply
                             } else if reinject_host_authorized(
                                 decision.resolution.disposition,
                                 host_inbound_gate_proof,

@@ -219,6 +219,32 @@ pub(in crate::afxdp) fn is_wg_listener_tuple(
         && forwarding.owns_configured_ip(dst_ip)
 }
 
+/// #19214: whether `(dst_ip, dst_port)` matches ANY configured WireGuard
+/// listener regardless of the packet's ingress zone or transport instance.
+/// Used on the session-miss `LocalDelivery` reply-delegation gate so a
+/// cross-zone UDP probe addressed to a WireGuard listen port on an
+/// interface-SNAT IP is never delegated to `xpf-usp2` and remains denied in
+/// userspace under ingress-zone host-inbound enforcement.
+#[inline]
+pub(in crate::afxdp) fn is_configured_wg_listener_destination(
+    dst_port: u16,
+    dst_ip: std::net::IpAddr,
+    forwarding: &ForwardingState,
+) -> bool {
+    if !forwarding.has_wg_tunnels || dst_port == 0 {
+        return false;
+    }
+    forwarding.wg_engines.keys().any(|id| {
+        forwarding.tunnel_endpoints.get(id).is_some_and(|endpoint| {
+            endpoint.kind == TunnelKind::WireGuard
+                && endpoint.wg_listen_port == dst_port
+                && (endpoint.source == dst_ip
+                    || endpoint.source.is_unspecified()
+                    || endpoint.source.is_ipv4() != dst_ip.is_ipv4())
+        })
+    })
+}
+
 /// The WireGuard tunnel endpoint listening on `dst_port` at local address
 /// `dst_ip` in the resolved ingress interface's transport routing instance,
 /// with its live engine.

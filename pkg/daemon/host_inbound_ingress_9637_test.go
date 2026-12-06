@@ -73,7 +73,18 @@ func TestHostInboundIngressRulesShape9637(t *testing.T) {
 		t.Error("wan's ingress rules must not admit ssh: wan does not list it")
 	}
 	lastIngress, firstDest := -1, -1
+	inInputChain := false
 	for i, l := range lines {
+		if l == "  chain input {" {
+			inInputChain = true
+			continue
+		}
+		if inInputChain && l == "  }" {
+			break
+		}
+		if !inInputChain {
+			continue
+		}
 		s := strings.TrimSpace(l)
 		if strings.HasPrefix(s, "iifname ") {
 			lastIngress = i

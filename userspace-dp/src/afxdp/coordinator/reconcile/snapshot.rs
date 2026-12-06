@@ -465,31 +465,37 @@ pub(in crate::afxdp) fn reconcile_preserved_slow_path_mtu(
 ) -> bool {
     let trusted = slow_path.status();
     let delegated = slow_path.delegated_status();
+    let host_reply = slow_path.host_reply_status();
+    let host_reply_named = !host_reply.device_name.is_empty();
     let trusted_needs_reconcile = desired_mtu != trusted.live_mtu;
     let delegated_needs_reconcile = desired_mtu != delegated.live_mtu;
+    let host_reply_needs_reconcile = host_reply_named && desired_mtu != host_reply.live_mtu;
 
-    if !trusted_needs_reconcile && !delegated_needs_reconcile {
+    if !trusted_needs_reconcile && !delegated_needs_reconcile && !host_reply_needs_reconcile {
         return false;
     }
 
-    // Trusted is already converged, so retry only the delegated outlet. This
-    // is the previously missing recovery path and avoids re-issuing a trusted
-    // ioctl while delegated backoff is in progress.
-    if !trusted_needs_reconcile && delegated_needs_reconcile {
-        if !slow_path.delegated_mtu_retry_permitted(desired_mtu, delegated.degraded) {
+    // Trusted is already converged, so retry only lagging non-trusted outlets
+    // (delegated and/or named host-reply). This avoids re-issuing a trusted
+    // ioctl while backoff recovery is in progress.
+    if !trusted_needs_reconcile && (delegated_needs_reconcile || host_reply_needs_reconcile) {
+        if !slow_path
+            .delegated_mtu_retry_permitted(desired_mtu, delegated.degraded || host_reply.degraded)
+        {
             return false;
         }
         // `reconcile_delegated_mtu` returns the aggregate minimum MTU for the
-        // reinjector. Retry state must instead follow the delegated outlet:
-        // the trusted outlet can already be at `desired_mtu` while delegated
-        // remains lagging and degraded.
+        // reinjector. Retry state must instead follow the lagging non-trusted
+        // outlet(s): the trusted outlet can already be at `desired_mtu` while
+        // delegated or host-reply remains lagging and degraded.
         slow_path.reconcile_delegated_mtu(desired_mtu, &mut programmer);
-        let succeeded = slow_path.delegated_status().live_mtu == desired_mtu;
+        let succeeded = slow_path.delegated_status().live_mtu == desired_mtu
+            && (!host_reply_named || slow_path.host_reply_status().live_mtu == desired_mtu);
         slow_path.record_delegated_mtu_retry(succeeded);
         if succeeded {
             eprintln!(
-                "xpf-ha: delegated slow-path TUN MTU reconciled to {desired_mtu} \
-                 after a day-2 config change (#10069); delegated reinjected frames \
+                "xpf-ha: delegated/reply slow-path TUN MTU reconciled to {desired_mtu} \
+                 after a day-2 config change (#10069/#19214); reinjected frames \
                  up to {desired_mtu} bytes are now accepted."
             );
         }

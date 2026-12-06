@@ -90,6 +90,12 @@ func TestNftLocalDeliveryChainsDistinctPriority(t *testing.T) {
 // STRICTLY-INCREASING hook-input priorities. Equalizing any pair — the simplest
 // way to reintroduce order-nondeterminism — turns this RED directly.
 func TestNftLocalDeliveryPriorityConstantsOrdered(t *testing.T) {
+	if nftHostReplyGuardPriority >= nftLo0FilterPriority {
+		t.Fatalf("nftHostReplyGuardPriority (%d) must be < nftLo0FilterPriority (%d): "+
+			"the #19214 reply-only TUN guard must drop non-reply frames on xpf-usp2 "+
+			"strictly before xpf_lo0 evaluates (#3485)",
+			nftHostReplyGuardPriority, nftLo0FilterPriority)
+	}
 	if nftLo0FilterPriority >= nftHostInboundPriority {
 		t.Fatalf("nftLo0FilterPriority (%d) must be < nftHostInboundPriority (%d): "+
 			"the lo0 input filter must evaluate before the host-inbound backstop "+
