@@ -206,6 +206,7 @@ type Store struct {
 	// step-0 committed marker. nil (production) routes to
 	// db.WriteActiveMarker. Set via SetWriteActiveMarkerForTesting.
 	writeActiveMarkerFn func(*config.ConfigTree, bool) error
+	deleteActiveFn      func() error
 
 	// everCommitted is the #1922 step-0 marker as loaded/observed in
 	// memory: true once a config has been successfully committed or
@@ -232,14 +233,16 @@ type Store struct {
 	// backoff fields are test seams; zero means the production
 	// defaults (1s initial, doubling to a 60s cap).
 	persistDegraded bool
-	// rollbackPersistDelayed records that a degrade-not-fail SyncApply
-	// shifted s.history but its saveRollbackFiles was deferred because
-	// the synced active.json never landed (#15190): writing the shifted
-	// slots/sidecar then would bind rollback-meta.json to the unwritten
-	// tree and a pre-heal restart would refuse every slot. The persist
-	// retry saves the shifted ladder once the synced config is durable
-	// (its rebind covers the no-shift case; this flag covers the shift).
-	// Guarded by mu; cleared by any successful saveRollbackFiles.
+	// rollbackPersistDelayed records that a degrade-not-fail promotion
+	// (SyncApply or commit-confirmed timeout/recovery rollback) shifted
+	// s.history but its saveRollbackFiles was deferred because the
+	// replacement active.json change never landed (#15190, #19480):
+	// writing the shifted slots/sidecar then would bind rollback-meta.json
+	// to the unwritten tree and a pre-heal restart would refuse every slot.
+	// The persist retry saves the shifted ladder once the replacement
+	// active state is durable (its rebind covers the no-shift case; this
+	// flag covers the shift). Guarded by mu; cleared by any successful
+	// saveRollbackFiles.
 	rollbackPersistDelayed     bool
 	persistRetryActive         bool
 	persistRetryInitialBackoff time.Duration

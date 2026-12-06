@@ -1543,10 +1543,16 @@ per-path:
 
 The store owns ONLY the store-state promotion primitive
 (`PromoteRollback(gen) (prevCfg, ok)`): under `s.mu` it honors the
-#1817 `confirmGen` staleness guard, promotes `active`/`compiled` to the
-saved pre-confirmed state, persists with the #1799 degrade-not-fail
-semantics, journals `auto_rollback`, and returns the compiled
-pre-confirmed config. It does NOT touch the dataplane.
+#1817 `confirmGen` staleness guard, prepares `#16064` rollback skew
+metadata, pushes the timed-out unconfirmed active tree onto `s.history`
+(preserving it in `rollback 1` per Junos `rollback 1; commit` semantics,
+#19480), promotes `active`/`compiled` to the saved pre-confirmed state,
+persists with the #1799 degrade-not-fail semantics (persisting the
+shifted rollback ladder via `saveRollbackFiles`, or deferring it via
+`rollbackPersistDelayed` on a pre-rename active write failure), journals
+`auto_rollback`, and returns the compiled pre-confirmed config. Expired-
+window boot recovery (`recoverPendingConfirmLocked`) mirrors the same
+history-push and persistence semantics. It does NOT touch the dataplane.
 
 The DAEMON owns the rollback *transaction*. xpfd registers
 `executeConfirmedRollback` via `SetRollbackExecutor` at daemon init, so
@@ -2019,16 +2025,20 @@ owned by the `journal/` subpackage.
   remote syslog — not on-box journal survival. `system_action` is deliberately
   EXCLUDED from `ListCommitHistory` (`show system commit` shows config commits
   only).
-- **Commit-history rows (#16721, #17748)** — `ListCommitHistoryRows`
+- **Commit-history rows (#16721, #17748, #19480)** — `ListCommitHistoryRows`
   reconciles each filtered commit row's `ConfigHash` against the active
   tree and retained rollback ladder; it emits a label only for a matching
   generation. This keeps labels aligned after history pushes without
   commit rows (such as `SyncApply`), timeout rollback, and bounded journal
   tails. A changed `config_sync` hash is a live-generation barrier so an
   older identical-content commit cannot claim a sync-produced active tree;
-  a same-hash sync creates no barrier. The live commit is 0 /`rollback 0`;
-  k>=1 names the commit whose tree `rollback k` stages. `commit_confirm`
-  and `auto_rollback` rows
+  a same-hash sync creates no barrier. Because a timed-out
+  `commit_confirmed` tree is pushed into rollback slot 1 (#19480), its
+  `commit_confirmed` row maps to its retained rollback slot (`1` right
+  after timeout, shifting deeper on later commits) while being disqualified
+  from claiming live slot 0 (even on a no-op `commit confirmed`). The live
+  commit is 0 / `rollback 0`; k>=1 names the commit whose tree `rollback k`
+  stages. `commit_confirm` and `auto_rollback` rows
   have no label. Every
   confirmation path (explicit confirm, plain commit, HA sync
   supersede, RG demotion) journals one `commit_confirm` row with its
@@ -2188,11 +2198,10 @@ owned by the `journal/` subpackage.
   When `active.json` is absent, surviving rollback slots remain available for
   the fail-closed recovery path (#10297). Generationless legacy metadata keeps
   its prior interpretation.
-- **Active rewrites without a history shift rebind the sidecar (#14578, #15023).**
-  `PromoteRollback` (commit-confirmed timeout), expired-window boot recovery
-  (`recoverPendingConfirmLocked`), and the degraded persist-retry heal
-  (`retryActiveConfigPersistLocked`) rewrite `active.json` (new inode) without
-  pushing/shifting rollback history. Each now calls
+- **Active rewrites without a history shift rebind the sidecar (#14578, #15023, #19480).**
+  The degraded persist-retry heal (`retryActiveConfigPersistLocked`, when
+  no shifted ladder was deferred) rewrites `active.json` (new inode)
+  without pushing/shifting rollback history, and calls
   `rebindRollbackMetadataLocked` after its successful active write: it bumps
   the sidecar generation and re-binds the slot set to the new active
   hash/inode. Slot identity is derived from the IN-MEMORY history, never
@@ -2201,33 +2210,43 @@ owned by the `journal/` subpackage.
   bytes diverge; a tombstone always records (and restores) the tombstone
   marker. A slot that cannot be made to match is recorded with an invalid
   (zero) identity so the next load tombstones it, and the rebind stays
-  degraded. Without the #14578 rebind the next restart saw a generation
-  mismatch and tombstoned the whole ladder; without the #15023 correction
-  the rebind blessed a stale/tombstoned slot left by a prior slot-write
-  failure and cleared the degraded flag. Rebind failure is degrade-not-fail
+  degraded. `PromoteRollback` (commit-confirmed timeout) and expired-window
+  boot recovery (`recoverPendingConfirmLocked`) now push the timed-out
+  unconfirmed tree onto `s.history` (#19480) and persist the shifted ladder
+  via `saveRollbackFiles` (with `#16064` preparation before `writeActive`
+  and `#15190` `rollbackPersistDelayed` deferral on pre-rename active
+  write failure), preserving the #14578 sidecar-binding guarantee while
+  retaining the timed-out configuration at `rollback 1`. Without the
+  #14578 rebind/save the next restart saw a generation mismatch and
+  tombstoned the whole ladder; without the #15023 correction the rebind
+  blessed a stale/tombstoned slot left by a prior slot-write failure and
+  cleared the degraded flag. Rebind/save failure is degrade-not-fail
   (`RollbackHistoryDegraded` + journal), never blocking the rollback itself.
-  Guarded by `rollback_rebind_14578_test.go` (runtime, boot, and retry paths)
-  and `rollback_rebind_15023_test.go` (stale live slot, failed rewrite,
-  tombstone, healthy-ladder control).
-- **A history shift without an active rewrite defers the sidecar (#15190).**
-  The inverse of #14578: `SyncApply` pushes the old active onto history
-  and then `writeActive` fails pre-rename (degrade-not-fail), so the
-  shifted slots were written with a sidecar bound (via
-  `rollbackActiveBindingForWrite`, which reads the in-memory tree) to
-  the unwritten synced config while `active.json` still held the old
-  tree. A restart before the persist retry healed refused every slot
-  on the generation mismatch, and the next save tombstoned the ladder
-  in memory — silent loss of the standby's rollback history with
-  `RollbackHistoryDegraded` false. `SyncApply` now defers the shifted
-  `saveRollbackFiles` on a pre-rename failure (`rollbackPersistDelayed`):
-  the on-disk slots/sidecar still describe the old active, so a pre-heal
-  restart yields its readable pre-sync ladder, and
-  `retryActiveConfigPersistLocked` saves the shifted ladder once the
-  synced config is durable (its #14578 rebind covers the no-shift case).
-  A post-rename failure already made the new tree visible, so the shifted
-  save still runs immediately. Guarded by
+  Guarded by `rollback_rebind_14578_test.go` (runtime, boot, and retry paths),
+  `rollback_rebind_15023_test.go` (stale live slot, failed rewrite,
+  tombstone, healthy-ladder control), and
+  `commit_confirmed_rollback_ladder_19480_test.go`.
+- **A history shift without an active rewrite defers the sidecar (#15190, #19480).**
+  The inverse of #14578: when `SyncApply`, `PromoteRollback`, or expired
+  boot recovery (`recoverPendingConfirmLocked`) pushes the displaced active
+  tree onto history and then `writeActive` (or `deleteActive`) fails
+  pre-rename (degrade-not-fail), writing the shifted slots immediately
+  would bind `rollback-meta.json` (via `rollbackActiveBindingForWrite`,
+  which reads the in-memory tree) to the unwritten replacement while
+  `active.json` still held the old tree. A restart before the persist retry
+  healed would refuse every slot on the generation mismatch, and the next
+  save would tombstone the ladder in memory — silent loss of rollback
+  history with `RollbackHistoryDegraded` false. Those paths now defer the
+  shifted `saveRollbackFiles` on a pre-rename failure
+  (`rollbackPersistDelayed`): the on-disk slots/sidecar still describe the
+  old active, so a pre-heal restart yields its readable pre-shift ladder,
+  and `retryActiveConfigPersistLocked` saves the shifted ladder once the
+  replacement active state is durable (its #14578 rebind covers the
+  no-shift case). A post-rename failure already made the new tree visible,
+  so the shifted save still runs immediately. Guarded by
   `sync_rollback_binding_15190_test.go` (degraded restart, retry heal,
-  post-rename control, successful-sync control).
+  post-rename control, successful-sync control) and
+  `commit_confirmed_rollback_ladder_19480_test.go`.
 - Rollback-history degradation (#3441 L1): a rollback-slot write or the
   trailing dir-sync failing no longer just logs a warning. The commit
   still succeeds (the canonical active config already persisted via the

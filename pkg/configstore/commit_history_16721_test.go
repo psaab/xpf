@@ -274,23 +274,41 @@ func TestCommitHistorySlotSkipsAutoRollback16721(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Labels name the restored generation: set-three is live (0).
-	// rollback 1 restores "one" — the tree set-one produced (the
-	// confirmed commit's tree was reverted away), so set-one is
-	// labelled 1; the rolled-back commit_confirmed row itself gets
-	// no label (its tree exists in no slot).
+	// #19480: auto-rollback pushed the timed-out "two" tree onto the
+	// rollback ladder (slot 1 at timeout, now shifted to slot 2 by
+	// set-three). rollback 1 restores "one" (set-one, label 1), and
+	// rollback 2 restores "two" (the timed-out commit_confirmed, label 2).
+	// auto_rollback itself never gets a slot label.
 	if got := slotOf16721(rows, "set-three"); got != 0 {
 		t.Errorf("slot(set-three) = %d, want 0", got)
 	}
 	if got := slotOf16721(rows, "set-one"); got != 1 {
 		t.Errorf("slot(set-one) = %d, want 1", got)
 	}
+	foundConfirmed := false
 	for _, r := range rows {
 		if r.Entry.Action == "auto_rollback" && r.RollbackSlot != -1 {
 			t.Errorf("auto_rollback row got slot %d, want -1", r.RollbackSlot)
 		}
-		if r.Entry.Action == "commit_confirmed" && r.RollbackSlot != -1 {
-			t.Errorf("rolled-back commit_confirmed row got label %d, want -1", r.RollbackSlot)
+		if r.Entry.Action == "commit_confirmed" {
+			foundConfirmed = true
+			if r.RollbackSlot != 2 {
+				t.Errorf("timed-out commit_confirmed row got label %d, want 2", r.RollbackSlot)
+			}
 		}
+	}
+	if !foundConfirmed {
+		t.Fatal("missing timed-out commit_confirmed row")
+	}
+	assertLabels17748(t, s)
+	if err := s.Rollback(2); err != nil {
+		t.Fatalf("rollback 2: %v", err)
+	}
+	if staged := s.ShowCandidate(); !strings.Contains(staged, "host-name two") {
+		t.Errorf("rollback 2 staged %q, want timed-out host two", staged)
+	}
+	if err := s.Rollback(0); err != nil {
+		t.Fatal(err)
 	}
 	out := RenderCommitHistory(rows, false)
 	// auto_rollback row renders with a blank label.
@@ -345,10 +363,10 @@ func assertLabels17748(t *testing.T, s *Store) {
 	}
 }
 
-// #17748 RED-1: the timeout reverts active from confirmed C to B but
-// leaves the deeper ladder [B,A,...] intact. B is still the live commit
-// (label 0); rollback 1 also restores B, so A belongs to retained slot 2,
-// not to the positional label 1. The old labeler emits A=1.
+// #17748 / #19480: the timeout reverts active from confirmed C ("three") to B
+// ("two") and pushes C onto the rollback ladder, leaving [C, B, A, empty].
+// B is the live commit (label 0), the timed-out commit_confirmed C maps to
+// rollback 1, rollback 2 holds pre-confirm B, and A belongs to retained slot 3.
 func TestCommitHistoryLabelsAutoRollbackDeepLadder17748(t *testing.T) {
 	s := newTestStore(t)
 	if err := s.EnterConfigure(); err != nil {
@@ -367,25 +385,52 @@ func TestCommitHistoryLabelsAutoRollbackDeepLadder17748(t *testing.T) {
 	if got := s.ActiveConfig().System.HostName; got != "two" {
 		t.Fatalf("premise: active must revert to two, got %q", got)
 	}
-	if got := len(s.ListHistory()); got != 3 {
-		t.Fatalf("premise: ladder depth = %d, want 3", got)
+	if got := len(s.ListHistory()); got != 4 {
+		t.Fatalf("premise: ladder depth = %d, want 4", got)
 	}
 	rows, err := s.ListCommitHistoryRows(50)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := slotOf16721(rows, "set-two"); got != 0 {
-		t.Errorf("#17748: slot(set-two) = %d, want 0 (active)", got)
+		t.Errorf("#17748/#19480: slot(set-two) = %d, want 0 (active)", got)
 	}
-	if got := slotOf16721(rows, "set-one"); got != 2 {
-		t.Errorf("#17748: slot(set-one) = %d, want 2", got)
+	if got := slotOf16721(rows, "set-one"); got != 3 {
+		t.Errorf("#17748/#19480: slot(set-one) = %d, want 3", got)
+	}
+	foundConfirmed := false
+	for _, r := range rows {
+		if r.Entry.Action == "commit_confirmed" {
+			foundConfirmed = true
+			if r.RollbackSlot != 1 {
+				t.Errorf("#19480: timed-out commit_confirmed slot = %d, want 1", r.RollbackSlot)
+			}
+		}
+		if r.Entry.Action == "auto_rollback" && r.RollbackSlot != -1 {
+			t.Errorf("auto_rollback slot = %d, want -1", r.RollbackSlot)
+		}
+	}
+	if !foundConfirmed {
+		t.Fatal("missing timed-out commit_confirmed row")
 	}
 	assertLabels17748(t, s)
 	if err := s.Rollback(1); err != nil {
 		t.Fatal(err)
 	}
+	if staged := s.ShowCandidate(); !strings.Contains(staged, "host-name three") {
+		t.Errorf("rollback 1 staged %q, want timed-out host three", staged)
+	}
+	if err := s.Rollback(2); err != nil {
+		t.Fatal(err)
+	}
 	if staged := s.ShowCandidate(); !strings.Contains(staged, "host-name two") {
-		t.Errorf("rollback 1 staged %q, want host two", staged)
+		t.Errorf("rollback 2 staged %q, want pre-confirm host two", staged)
+	}
+	if err := s.Rollback(3); err != nil {
+		t.Fatal(err)
+	}
+	if staged := s.ShowCandidate(); !strings.Contains(staged, "host-name one") {
+		t.Errorf("rollback 3 staged %q, want host one", staged)
 	}
 }
 
@@ -578,9 +623,11 @@ func TestCommitHistoryLabelsDuplicateTrees17748(t *testing.T) {
 	assertLabels17748(t, s)
 }
 
-// RED-on-revert: if the auto_rollback suppression is removed, the reverted
-// confirmed row's duplicate A hash steals slot 2 from the surviving set-one
-// row. Expected labels are confirmed=-1, set-one=2, set-two=0.
+// #17748 / #19480: when a timed-out commit_confirmed shares a hash with an
+// earlier commit (set-one), both generations are retained in the ladder:
+// active=two (slot 0 = set-two), slot 1 = timed-out commit_confirmed ("one"),
+// slot 2 = pre-confirm "two", slot 3 = surviving set-one ("one"). Neither
+// row steals the other's slot.
 func TestCommitHistoryAutoRollbackSuppressesDuplicateHash17748(t *testing.T) {
 	s := newTestStore(t)
 	if err := s.EnterConfigure(); err != nil {
@@ -598,38 +645,53 @@ func TestCommitHistoryAutoRollbackSuppressesDuplicateHash17748(t *testing.T) {
 	if got := s.ActiveConfig().System.HostName; got != "two" {
 		t.Fatalf("premise: timeout must restore set-two, got %q", got)
 	}
-	if got := len(s.ListHistory()); got != 3 {
-		t.Fatalf("premise: ladder depth = %d, want 3", got)
+	if got := len(s.ListHistory()); got != 4 {
+		t.Fatalf("premise: ladder depth = %d, want 4", got)
 	}
 
 	rows, err := s.ListCommitHistoryRows(50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := slotOf16721(rows, "set-one"); got != 2 {
-		t.Errorf("#17748: surviving set-one row = %d, want slot 2", got)
+	if got := slotOf16721(rows, "set-one"); got != 3 {
+		t.Errorf("#17748/#19480: surviving set-one row = %d, want slot 3", got)
 	}
 	if got := slotOf16721(rows, "set-two"); got != 0 {
-		t.Errorf("#17748: live set-two row = %d, want slot 0", got)
+		t.Errorf("#17748/#19480: live set-two row = %d, want slot 0", got)
 	}
 	foundConfirmed := false
 	for _, row := range rows {
 		if row.Entry.Action == "commit_confirmed" {
 			foundConfirmed = true
-			if row.RollbackSlot != -1 {
-				t.Errorf("reverted commit_confirmed row got slot %d, want -1", row.RollbackSlot)
+			if row.RollbackSlot != 1 {
+				t.Errorf("#19480: timed-out commit_confirmed row got slot %d, want 1", row.RollbackSlot)
 			}
+		}
+		if row.Entry.Action == "auto_rollback" && row.RollbackSlot != -1 {
+			t.Errorf("auto_rollback row got slot %d, want -1", row.RollbackSlot)
 		}
 	}
 	if !foundConfirmed {
-		t.Fatal("missing reverted commit_confirmed row")
+		t.Fatal("missing timed-out commit_confirmed row")
 	}
 	assertLabels17748(t, s)
 
 	if err := s.Rollback(1); err != nil {
 		t.Fatal(err)
 	}
+	if staged := s.ShowCandidate(); !strings.Contains(staged, "host-name one") {
+		t.Errorf("rollback 1 staged %q, want timed-out host one", staged)
+	}
+	if err := s.Rollback(2); err != nil {
+		t.Fatal(err)
+	}
 	if staged := s.ShowCandidate(); !strings.Contains(staged, "host-name two") {
-		t.Errorf("rollback 1 staged %q, want host two", staged)
+		t.Errorf("rollback 2 staged %q, want pre-confirm host two", staged)
+	}
+	if err := s.Rollback(3); err != nil {
+		t.Fatal(err)
+	}
+	if staged := s.ShowCandidate(); !strings.Contains(staged, "host-name one") {
+		t.Errorf("rollback 3 staged %q, want surviving set-one host one", staged)
 	}
 }

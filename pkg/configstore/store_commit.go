@@ -1523,13 +1523,38 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 
 	prevAbsentRollback := s.confirmPrevAbsent
 	s.confirmPrevAbsent = false
+	targetTree := s.confirmPrevTree
 	if prevAbsentRollback {
-		s.active = &config.ConfigTree{}
-		s.compiled = nil
-	} else {
-		s.active = s.confirmPrevTree
-		s.compiled = s.confirmPrevCfg
+		targetTree = &config.ConfigTree{}
 	}
+	var revertedTree *config.ConfigTree
+	if s.active != nil {
+		revertedTree = s.active.Clone()
+	}
+	if !prevAbsentRollback {
+		// #16064 / #19480: publish the old-history/next-active dual binding
+		// before active.json is rewritten and before s.active/s.history shift,
+		// so a crash between active rename and saveRollbackFiles still recovers
+		// byte-verifiable history instead of mass-tombstoning the ladder.
+		if err := s.prepareRollbackForCommit(targetTree, ""); err != nil {
+			slog.Warn("failed to prepare rollback metadata for commit-confirmed timeout", "err", err)
+		}
+	}
+	if revertedTree != nil {
+		// #19480: preserve the timed-out unconfirmed configuration in rollback
+		// slot 1 (matching Junos `rollback 1; commit` auto-rollback semantics)
+		// instead of discarding it and leaving a duplicate of active in slot 1.
+		s.history.Push(&HistoryEntry{
+			Config:    revertedTree,
+			Timestamp: time.Now(),
+		})
+	}
+	targetCompiled := s.confirmPrevCfg
+	if prevAbsentRollback {
+		targetCompiled = nil
+	}
+	s.active = targetTree
+	s.compiled = targetCompiled
 	s.publishActiveLocked() // #9905: publish the new active snapshot
 	if s.candidate != nil {
 		s.candidate = s.active.Clone()
@@ -1635,6 +1660,18 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		// rollback target durably (clearConfirmResolutionPendingLocked).
 		s.noteActivePersistFailureLocked("auto_rollback", perr)
 		s.confirmResolvePendingPersist = true
+		if !prevAbsentRollback && isPostRenameDurabilityFailure(perr) {
+			// #15190 / #19480: a post-rename durability failure already made
+			// the reverted active.json visible on disk, so persist the shifted
+			// ladder immediately to stay bound to it across a crash.
+			s.saveRollbackFiles()
+		} else {
+			// #15190 / #19480: on a pre-rename active write (or deleteActive)
+			// failure, disk still holds the unconfirmed active.json. Defer
+			// saving the shifted ladder until persist retry lands the rollback
+			// target durably so a pre-heal restart keeps its readable ladder.
+			s.rollbackPersistDelayed = true
+		}
 	} else {
 		// The rollback target is durable — drop the crash-recovery record now.
 		// #4577: idempotent on the residual crash window between the successful
@@ -1644,12 +1681,10 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		s.confirmResolvePendingPersist = false
 		// Defense in depth; clearConfirmResolutionPendingLocked is the primary clear.
 		s.firstCommitRecoveryIntent = nil
-		if !prevAbsentRollback {
-			// #14578: writeActive created a new active.json inode; rebind the
-			// rollback sidecar to it or the next restart tombstones the ladder.
-			// History itself is unchanged by the revert, so only metadata moves.
-			s.rebindRollbackMetadataLocked()
-		}
+		// #19480 / #14578: persist the shifted rollback ladder (including the
+		// timed-out unconfirmed config at slot 1) and bind rollback-meta.json
+		// to the new active.json inode (or absent-active slot hashes for #19261).
+		s.saveRollbackFiles()
 		// #16492: the durable rollback target supersedes a deferred
 		// api-auth migration; retire its staging record.
 		s.retireSupersededAPIAuthMigrationStaging()
@@ -1828,10 +1863,12 @@ func (s *Store) ListCommitHistory(limit int) ([]*JournalEntry, error) {
 // stored in rollback slots. Rows with no matching active/retained tree stay
 // unlabelled. Matching is one-to-one and newest-first per hash, preserving
 // distinct commit rows even when consecutive commits have identical trees.
-// commit_confirm and auto_rollback rows never receive labels. An
-// auto_rollback row also suppresses the nearest earlier commit row it
-// reverted before the remaining rows are matched to the restored active
-// generation and ladder.
+// commit_confirm and auto_rollback rows never receive labels. Because a
+// timed-out commit_confirmed tree is pushed onto the rollback ladder (#19480),
+// a reverted commit_confirmed row remains eligible for its retained rollback
+// slot (e.g. slot 1 immediately after timeout, or deeper after later commits)
+// while being disqualified from claiming live slot 0 (even when its config
+// hash matched the pre-confirm active config).
 //
 // A config_sync that changes the active hash is a generation barrier: its
 // active generation has no commit row, so older same-hash commit rows may
@@ -1851,6 +1888,13 @@ func (s *Store) ListCommitHistoryRows(limit int) ([]CommitHistoryRow, error) {
 	var rows []CommitHistoryRow
 	syncBoundary := 0
 	activeHash := ""
+	// windowBreaks records row-index boundaries where a non-rendered journal
+	// event (an unreadable confirm.json on boot (#8566) or a config_sync)
+	// terminated any prior pending commit_confirmed window. Walking backward
+	// across such a boundary must clear inRevertedWindow so an earlier
+	// surviving commit_confirmed row is never misclassified as reverted by a
+	// later auto_rollback.
+	windowBreaks := make(map[int]bool)
 	for _, e := range entries {
 		switch e.Action {
 		case "commit", "commit_confirmed", "auto_rollback":
@@ -1858,7 +1902,10 @@ func (s *Store) ListCommitHistoryRows(limit int) ([]CommitHistoryRow, error) {
 			activeHash = e.ConfigHash
 		case "commit_confirm":
 			rows = append(rows, CommitHistoryRow{Entry: e, RollbackSlot: -1})
+		case "confirm_recovery_read_error":
+			windowBreaks[len(rows)] = true
 		case "config_sync":
+			windowBreaks[len(rows)] = true
 			if e.ConfigHash == "" || activeHash == "" || e.ConfigHash != activeHash {
 				syncBoundary = len(rows)
 			}
@@ -1867,38 +1914,65 @@ func (s *Store) ListCommitHistoryRows(limit int) ([]CommitHistoryRow, error) {
 	}
 
 	// Index eligible commit rows newest-first by their post-commit tree
-	// hash. A timeout-reverted commit is no longer present in either the
-	// active tree or the retained ladder, so omit it before matching.
+	// hash. Any commit_confirmed row (including a nested chain) that was
+	// rolled back by a following auto_rollback is retained in the rollback
+	// ladder (#19480), so it stays eligible for slot >= 1 while being
+	// marked reverted so it can never claim live slot 0.
 	byHash := make(map[string][]int)
-	reverted := 0
+	reverted := make(map[int]bool)
+	inRevertedWindow := false
 	for i := len(rows) - 1; i >= 0; i-- {
+		if windowBreaks[i+1] {
+			inRevertedWindow = false
+		}
 		e := rows[i].Entry
 		switch e.Action {
 		case "auto_rollback":
-			reverted++
-		case "commit", "commit_confirmed":
-			if reverted > 0 {
-				reverted--
-				continue
+			inRevertedWindow = true
+		case "commit_confirmed":
+			if inRevertedWindow {
+				reverted[i] = true
 			}
 			if e.ConfigHash != "" {
 				byHash[e.ConfigHash] = append(byHash[e.ConfigHash], i)
 			}
+		case "commit":
+			inRevertedWindow = false
+			if e.ConfigHash != "" {
+				byHash[e.ConfigHash] = append(byHash[e.ConfigHash], i)
+			}
+		case "commit_confirm":
+			inRevertedWindow = false
 		}
 	}
 
 	// Consume one matching row per real config generation. An active-tree
-	// match must be at or after the latest changed-sync boundary; older
-	// rows cannot stand in for a sync-produced active generation.
-	// Empty hashes and unreadable tombstone slots cannot be labeled.
+	// match must be at or after the latest changed-sync boundary and cannot
+	// be a commit_confirmed row that timed out; older rows cannot stand in
+	// for a sync-produced active generation. Empty hashes and unreadable
+	// tombstone slots cannot be labeled.
 	labelTree := func(tree *config.ConfigTree, slot, minimumRow int) {
 		hash := journalConfigHash(tree)
 		matches := byHash[hash]
-		if hash == "" || len(matches) == 0 || matches[0] < minimumRow {
+		if hash == "" || len(matches) == 0 {
 			return
 		}
-		rows[matches[0]].RollbackSlot = slot
-		byHash[hash] = matches[1:]
+		pick := -1
+		for j, rowIdx := range matches {
+			if rowIdx < minimumRow {
+				break
+			}
+			if slot == 0 && reverted[rowIdx] {
+				continue
+			}
+			pick = j
+			break
+		}
+		if pick < 0 {
+			return
+		}
+		rows[matches[pick]].RollbackSlot = slot
+		byHash[hash] = append(matches[:pick], matches[pick+1:]...)
 	}
 	labelTree(s.active, 0, syncBoundary)
 	for slot := 1; slot <= s.history.Len(); slot++ {

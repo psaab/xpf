@@ -195,12 +195,15 @@ func (s *Store) writeRollbackMetadataGenerationNextBound(generation uint64,
 
 // rebindRollbackMetadataLocked rewrites rollback-meta.json so it binds the
 // CURRENT s.history slot set to the CURRENT on-disk active.json (#14578).
-// Callers that rewrite active.json without shifting history (commit-confirmed
-// timeout revert, boot recovery, persist-retry heal) must call this after a
-// successful active write; otherwise the stale active hash/inode makes the
-// next loadRollbackHistory tombstone every slot (#10723 generation check).
-// The generation is bumped so the rebound sidecar is a new generation, not a
-// mutation of the old one.
+// Callers that rewrite active.json without shifting history (non-shifting
+// persist-retry heals in retryActiveConfigPersistLocked when
+// !s.rollbackPersistDelayed) call this after a successful active write;
+// otherwise the stale active hash/inode makes the next loadRollbackHistory
+// tombstone every slot (#10723 generation check). Commit-confirmed timeout
+// revert (PromoteRollback) and expired-window boot recovery
+// (recoverPendingConfirmLocked) shift history (#19480) and persist via
+// saveRollbackFiles instead. The generation is bumped so the rebound
+// sidecar is a new generation, not a mutation of the old one.
 //
 // Slot identity is derived from the IN-MEMORY history, never from whatever
 // bytes happen to be on disk (#15023): for a live entry the expected bytes
@@ -382,19 +385,30 @@ func (s *Store) readRollbackMetadataSnapshotFull() rollbackMetadataSnapshot {
 // still matches s.active. Skipped only when there is no primary binding to
 // preserve (fresh or legacy DB, or the sidecar names a different active).
 func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, description string) error {
-	if s.filePath == "" || s.active == nil || committedTree == nil {
+	if s.filePath == "" || s.active == nil || committedTree == nil || s.rollbackPersistDelayed {
 		return nil
 	}
 	snap := s.readRollbackMetadataSnapshotFull()
 	if snap.Generation == 0 || snap.ActiveHash == "" || snap.Identity.Inode == 0 {
 		return nil
 	}
+	activeHash := guardedConfigHash(s.active)
 	// #16064 fold: a skew-recovered store's sidecar still names the PREVIOUS
 	// active hash while s.active is the certified next active. That mismatch
 	// is precisely the re-arm case and must not skip preparation.
-	if snap.ActiveHash != guardedConfigHash(s.active) &&
-		!(snap.NextActiveHash != "" && snap.NextActiveHash == guardedConfigHash(s.active)) {
+	recoveredSkew := snap.NextActiveHash != "" && snap.NextActiveHash == activeHash &&
+		snap.ActiveHash != activeHash
+	if snap.ActiveHash != activeHash && !recoveredSkew {
 		return nil
+	}
+	if recoveredSkew {
+		// #19480 defense-in-depth: only treat a NextActiveHash match as a
+		// recovered crash skew when on-disk active.json actually holds
+		// s.active; never overwrite rollback-meta.json from unpersisted memory.
+		diskHash, _, ok := s.rollbackActiveBindingFromDisk()
+		if !ok || diskHash != activeHash {
+			return nil
+		}
 	}
 	// The caller's in-memory history is already the authority in both the
 	// clean and skew-recovered states; committed sidecar entries break their
@@ -411,8 +425,6 @@ func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, descr
 	if hl := len(s.history.List()); hl > preparedLen {
 		preparedLen = hl
 	}
-	recoveredSkew := snap.NextActiveHash != "" && snap.NextActiveHash == guardedConfigHash(s.active) &&
-		snap.ActiveHash != guardedConfigHash(s.active)
 	prepared := make([]rollbackSlotMetadataEntry, preparedLen)
 	for i := 0; i < preparedLen; i++ {
 		var entry *HistoryEntry

@@ -42,19 +42,18 @@ func rollbackHost14578(t *testing.T, s *Store, n int) string {
 	return ""
 }
 
-func assertLadder14578(t *testing.T, s *Store, want1, want2 string) {
+func assertLadder14578(t *testing.T, s *Store, want ...string) {
 	t.Helper()
-	if got := rollbackHost14578(t, s, 1); got != want1 {
-		t.Errorf("rollback 1 host = %q, want %q", got, want1)
-	}
-	if got := rollbackHost14578(t, s, 2); got != want2 {
-		t.Errorf("rollback 2 host = %q, want %q", got, want2)
+	for i, w := range want {
+		if got := rollbackHost14578(t, s, i+1); got != w {
+			t.Errorf("rollback %d host = %q, want %q", i+1, got, w)
+		}
 	}
 	if s.RollbackHistoryDegraded() {
 		t.Error("RollbackHistoryDegraded = true, want false")
 	}
-	// No tombstone marker on disk in any slot.
-	for i := 1; i <= 3; i++ {
+	// No tombstone marker on disk in any expected live slot.
+	for i := 1; i <= len(want); i++ {
 		data, err := os.ReadFile(s.rollbackPath(i))
 		if err != nil {
 			continue
@@ -97,11 +96,10 @@ func TestPromoteRollbackRebindsRollbackHistory_14578(t *testing.T) {
 	if got := s2.ActiveConfig().System.HostName; got != "hostB" {
 		t.Fatalf("active after restart = %q, want hostB", got)
 	}
-	// History after commits: slot1=B(prev of C), slot2=A ... after revert to B,
-	// ladder should still resolve: rollback1 = B? History is not shifted by
-	// PromoteRollback (it doesn't push). At CommitConfirmed C, history pushed B,
-	// before that B's commit pushed A. So slot1=B, slot2=A.
-	assertLadder14578(t, s2, "hostB", "hostA")
+	// #14578 / #19480: PromoteRollback pushes timed-out C onto the rollback
+	// ladder and persists the shifted slots bound to the new active.json inode.
+	// Ladder: slot 1=C (timed-out), slot 2=B (prev of C), slot 3=A (prev of B).
+	assertLadder14578(t, s2, "hostC", "hostB", "hostA")
 
 	// Further commit must leave no tombstones and shift correctly.
 	if err := s2.EnterConfigure(); err != nil {
@@ -112,21 +110,8 @@ func TestPromoteRollbackRebindsRollbackHistory_14578(t *testing.T) {
 	if err := s3.Load(); err != nil {
 		t.Fatalf("Load after further commit: %v", err)
 	}
-	// After D commit: slot1 = B (active before D), slot2 = B? Let's check:
-	// history in s2 loaded [B,A], D commit pushes B -> [B,B,A] so 1=B,2=B
-	// Just assert slot1 is B and no tombstone, slot2 readable.
-	if got := rollbackHost14578(t, s3, 1); got != "hostB" {
-		t.Errorf("after D rollback1 = %q want hostB", got)
-	}
-	for i := 1; i <= 3; i++ {
-		data, err := os.ReadFile(s3.rollbackPath(i))
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(data), rollbackTombstoneMarkerPrefix) {
-			t.Errorf("after D slot %d tombstone", i)
-		}
-	}
+	// After D commit: slot 1=B, slot 2=C, slot 3=B, slot 4=A.
+	assertLadder14578(t, s3, "hostB", "hostC", "hostB", "hostA")
 }
 
 // Boot path: commit A, B, commit-confirmed C, crash past deadline, boot recovery, restart again.
@@ -156,12 +141,12 @@ func TestBootRecoveryRebindsRollbackHistory_14578(t *testing.T) {
 		t.Fatalf("boot1 active = %q want hostB", got)
 	}
 
-	// Boot 2: ladder must survive
+	// Boot 2: shifted ladder [C, B, A] must survive
 	s3 := newTestStoreAt(t, path)
 	if err := s3.Load(); err != nil {
 		t.Fatalf("boot2 Load: %v", err)
 	}
-	assertLadder14578(t, s3, "hostB", "hostA")
+	assertLadder14578(t, s3, "hostC", "hostB", "hostA")
 }
 
 // Persist-retry path: PromoteRollback write fails, retry heals, restart must keep ladder.
@@ -206,5 +191,5 @@ func TestPersistRetryRebindsRollbackHistory_14578(t *testing.T) {
 	if got := s2.ActiveConfig().System.HostName; got != "hostB" {
 		t.Fatalf("active after retry+restart = %q want hostB", got)
 	}
-	assertLadder14578(t, s2, "hostB", "hostA")
+	assertLadder14578(t, s2, "hostC", "hostB", "hostA")
 }
