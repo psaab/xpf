@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -226,12 +225,13 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 	// Count pools: named pools + interface-mode rules
 	type ruleSetKey struct{ from, to string }
 	type poolInfo struct {
-		name      string
-		address   string
-		total     int // total ports (0 = N/A for interface)
-		used      int
-		usedKnown bool
-		isIface   bool
+		name       string
+		address    string
+		total      int // total ports (0 = N/A for interface)
+		used       int
+		usedKnown  bool
+		isIface    bool
+		zoneScoped bool
 		// PortNoTranslation pools preserve the source port, so port
 		// availability/utilization do not apply even when the helper reports
 		// the structurally-zero UsedPorts value (#9995).
@@ -265,6 +265,14 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 		})
 	}
 
+	sourcePairQuarantined := func(rs *config.NATRuleSet) bool {
+		if natshow.NATRuleSetZoneScoped(rs, false) {
+			return natshow.ZonePairQuarantined(cfg, rs.FromZone, rs.ToZone)
+		}
+		return config.ZoneQuarantineExcludedReason(rs.FromZone, cfg) != "" ||
+			config.ZoneQuarantineExcludedReason(rs.ToZone, cfg) != ""
+	}
+
 	// Interface-mode pools (count from rules, deduplicated by zone pair).
 	ifacePoolSeen := make(map[ruleSetKey]struct{})
 	for _, rs := range cfg.Security.NAT.Source {
@@ -276,12 +284,12 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 				}
 				ifacePoolSeen[key] = struct{}{}
 				pools = append(pools, poolInfo{
-					name:    fmt.Sprintf("%s (interface)", natshow.NATScopeSlashLabelCLI(rs)),
-					address: "interface",
-					isIface: true,
-					pairQuarantined: config.ZoneQuarantineExcludedReason(rs.FromZone, cfg) != "" ||
-						config.ZoneQuarantineExcludedReason(rs.ToZone, cfg) != "",
-					key: key,
+					name:            fmt.Sprintf("%s (interface)", natshow.NATScopeSlashLabelCLI(rs)),
+					address:         "interface",
+					isIface:         true,
+					zoneScoped:      natshow.NATRuleSetZoneScoped(rs, false),
+					pairQuarantined: sourcePairQuarantined(rs),
+					key:             key,
 				})
 			}
 		}
@@ -295,34 +303,10 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 		// Build reverse zone ID map
 		var zoneByID map[uint16]string
 		if cr != nil {
-			zoneByID = make(map[uint16]string, len(cr.ZoneIDs))
-			names := make([]string, 0, len(cr.ZoneIDs))
-			for name := range cr.ZoneIDs {
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			quarantineNames := config.ZoneQuarantineNamesForConfig(cfg)
-			quarantined := config.ZoneQuarantineExclusions(quarantineNames)
-			for _, name := range names {
-				if _, drop := quarantined[name]; drop {
-					continue
-				}
-				id32 := cr.ZoneIDs[name]
-				if id32 > 0xFFFF {
-					continue
-				}
-				id := uint16(id32)
-				owner := config.StableZoneIDOwner(quarantineNames, id32)
-				if owner == "" {
-					if _, exists := zoneByID[id]; exists {
-						continue
-					}
-					owner = name
-				}
-				if owner == name {
-					zoneByID[id] = name
-				}
-			}
+			// #16557/#19506: sessions carry the low 16 bits of the u32
+			// StableZoneID; project surviving zones to u16 instead of
+			// dropping ids > 0xFFFF.
+			zoneByID = survivorZoneNames16(cr.ZoneIDs, cfg)
 			// #8606: occupancy comes from the helper's live status. The
 			// legacy `nat_port_counters` map is seeded with `rand.Uint64()`
 			// and nothing has advanced it since #1476 deleted the eBPF
@@ -362,9 +346,27 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 		// A truncated scan under-counts the per-pool/zone-pair session
 		// figures below; warn so they are not read as authoritative (#2469).
 		warnSessionScan(errV4, errV6)
+		// #19506: mark interface-mode pool usage known only when a loaded
+		// apply result attributed sessions cleanly for a zone-scoped pair
+		// whose endpoints are both present in the low-16 reverse map
+		// (omitting empty/stale ZoneIDs, low-16-zero zones, and low-16
+		// alias losers); otherwise leave usedKnown false ("unknown").
+		var mappedZones map[string]struct{}
+		if zoneByID != nil && errV4 == nil && errV6 == nil {
+			mappedZones = make(map[string]struct{}, len(zoneByID))
+			for _, name := range zoneByID {
+				mappedZones[name] = struct{}{}
+			}
+		}
 		for i := range pools {
-			if pools[i].isIface {
+			if !pools[i].isIface || mappedZones == nil || !pools[i].zoneScoped {
+				continue
+			}
+			_, fromMapped := mappedZones[pools[i].key.from]
+			_, toMapped := mappedZones[pools[i].key.to]
+			if fromMapped && toMapped {
 				pools[i].used = rsSessions[pools[i].key]
+				pools[i].usedKnown = true
 			}
 		}
 	}
@@ -466,8 +468,7 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 	showZonePairs := len(rsSessions) > 0
 	if !showZonePairs {
 		for _, rs := range cfg.Security.NAT.Source {
-			if config.ZoneQuarantineExcludedReason(rs.FromZone, cfg) != "" ||
-				config.ZoneQuarantineExcludedReason(rs.ToZone, cfg) != "" {
+			if sourcePairQuarantined(rs) {
 				showZonePairs = true
 				break
 			}
@@ -481,8 +482,7 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 			if !natshow.NATRuleSetZoneScoped(rs, false) {
 				continue
 			}
-			if config.ZoneQuarantineExcludedReason(rs.FromZone, cfg) != "" ||
-				config.ZoneQuarantineExcludedReason(rs.ToZone, cfg) != "" {
+			if sourcePairQuarantined(rs) {
 				fmt.Printf("%-30s %-12s\n",
 					fmt.Sprintf("%s -> %s", zoneLabel(rs.FromZone), zoneLabel(rs.ToZone)),
 					config.ZoneQuarantineLiveCountersUnavailable)
@@ -925,35 +925,9 @@ func (c *CLI) showNATDestinationSummary(cfg *config.Config) error {
 			}
 		}
 
-		// Count active DNAT sessions by iterating sessions
-		zoneByID := make(map[uint16]string, len(cr.ZoneIDs))
-		names := make([]string, 0, len(cr.ZoneIDs))
-		for name := range cr.ZoneIDs {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		quarantineNames := config.ZoneQuarantineNamesForConfig(cfg)
-		quarantined := config.ZoneQuarantineExclusions(quarantineNames)
-		for _, name := range names {
-			if _, drop := quarantined[name]; drop {
-				continue
-			}
-			id32 := cr.ZoneIDs[name]
-			if id32 > 0xFFFF {
-				continue
-			}
-			id := uint16(id32)
-			owner := config.StableZoneIDOwner(quarantineNames, id32)
-			if owner == "" {
-				if _, exists := zoneByID[id]; exists {
-					continue
-				}
-				owner = name
-			}
-			if owner == name {
-				zoneByID[id] = name
-			}
-		}
+		// Count active DNAT sessions by iterating sessions (#16557/#19506:
+		// sessions carry the low 16 bits of the u32 StableZoneID).
+		zoneByID := survivorZoneNames16(cr.ZoneIDs, cfg)
 		errV4 := c.dp.IterateSessions(func(_ dataplane.SessionKey, val dataplane.SessionValue) bool {
 			if val.IsReverse == 0 && val.Flags&dataplane.SessFlagDNAT != 0 {
 				totalDNAT++

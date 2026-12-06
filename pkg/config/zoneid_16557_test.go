@@ -79,3 +79,50 @@ func TestZoneID16557ResidualCollisionGate(t *testing.T) {
 	}
 	_ = fmt.Sprintf
 }
+
+func TestSurvivorZoneNames16Canonical19506(t *testing.T) {
+	if StableZoneID("zzq17760") != StableZoneID("zzq8100") {
+		t.Fatal("premise: zzq17760/zzq8100 no longer collide")
+	}
+	collidingID := StableZoneID("zzq17760")
+	trustID := StableZoneID("trust")
+	cfg := &Config{
+		Security: SecurityConfig{
+			Zones: map[string]*ZoneConfig{
+				"alpha":    {Name: "alpha"},
+				"beta":     {Name: "beta"},
+				"gamma":    {Name: "gamma"},
+				"lowzero":  {Name: "lowzero"},
+				"rawzero":  {Name: "rawzero"},
+				"trust":    {Name: "trust"},
+				"zzq17760": {Name: "zzq17760"},
+				"zzq8100":  {Name: "zzq8100"},
+			},
+		},
+	}
+	zoneIDs := map[string]uint32{
+		"beta":     0x00011234,
+		"alpha":    0x00021234,
+		"gamma":    0x00031234,
+		"lowzero":  0x00010000,
+		"rawzero":  0,
+		"trust":    trustID,
+		"zzq17760": collidingID,
+		"zzq8100":  collidingID,
+	}
+	for i := range 200 {
+		got := SurvivorZoneNames16(zoneIDs, cfg)
+		if got[0x1234] != "alpha" {
+			t.Fatalf("iter %d: alias 0x1234 = %q, want sorted-first \"alpha\"", i, got[0x1234])
+		}
+		if name, ok := got[0]; ok {
+			t.Fatalf("iter %d: key 0 mapped to %q, want absent", i, name)
+		}
+		if got[uint16(trustID)] != "trust" {
+			t.Fatalf("iter %d: trust = %q, want \"trust\"", i, got[uint16(trustID)])
+		}
+		if got[uint16(collidingID)] != "zzq17760" {
+			t.Fatalf("iter %d: colliding survivor = %q, want \"zzq17760\"", i, got[uint16(collidingID)])
+		}
+	}
+}

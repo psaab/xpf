@@ -265,6 +265,24 @@ never imports this package.
   reading and it is still printed: the baseline is what makes a large ratio
   legible as a cliff rather than as a busy pool.
 
+- **`show security nat source summary` and `destination summary` project
+  surviving u32 `StableZoneID` values to low 16 bits via canonical
+  `config.SurvivorZoneNames16` (#19506).** Session records carry only the low
+  16 bits of the u32 zone id (`#16557`), so `pkg/cli`, `pkg/natshow`,
+  `pkg/grpcapi`, and `pkg/api` all delegate to `config.SurvivorZoneNames16`
+  instead of skipping ids `> 0xFFFF` or iterating maps non-deterministically.
+  `SurvivorZoneNames16` omits any ID whose low 16 bits are `0` (wire
+  unassigned) and breaks low-16-bit alias ties deterministically by
+  lexicographically smallest surviving zone name. Interface-mode pools in
+  `show security nat source summary` set `usedKnown = true` (rendering the
+  measured count, including `0` when idle) only when the dataplane is loaded,
+  an apply result is present, both IPv4 and IPv6 session scans succeed
+  cleanly, the rule-set is zone-scoped, and both endpoint zones are present in
+  the low-16 reverse map; otherwise they keep `usedKnown = false`
+  (`"unknown"`). Zone-quarantined and fully duplicate-membership
+  interface-quarantined pairs (`natshow.ZonePairQuarantined`,
+  `#16659`/`#17691`) render `UNAVAILABLE`.
+
 - **A session-derived view runs IN xpfd, so its memory is the control
   plane's (#8597).** `showTopTalkers` used to append one formatted row per
   SESSION, sort the whole slice, and print twenty. `MaxSessions` is dynamic

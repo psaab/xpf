@@ -669,3 +669,25 @@ func SurvivorZoneNames(zoneIDs map[string]uint32, cfg *Config) map[uint32]string
 	}
 	return m
 }
+
+// SurvivorZoneNames16 projects SurvivorZoneNames onto the frozen u16
+// session/event wire zone-ID space (#16557, #19506). Non-zero u32 IDs
+// whose low 16 bits are 0 (and raw ID 0) are omitted because wire ID 0
+// means unassigned / no zone (#18515) and must never be attributed to a
+// real zone. Distinct surviving zones truncating to the same low 16 bits
+// alias on the wire; break ties deterministically by lexicographically
+// smallest surviving zone name instead of Go map iteration order.
+func SurvivorZoneNames16(zoneIDs map[string]uint32, cfg *Config) map[uint16]string {
+	full := SurvivorZoneNames(zoneIDs, cfg)
+	out := make(map[uint16]string, len(full))
+	for id, name := range full {
+		id16 := uint16(id)
+		if id16 == 0 {
+			continue
+		}
+		if prev, exists := out[id16]; !exists || name < prev {
+			out[id16] = name
+		}
+	}
+	return out
+}

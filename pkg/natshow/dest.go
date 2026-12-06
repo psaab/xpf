@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -56,31 +55,8 @@ func RenderDestRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config, 
 	// unmeasured-state claim #7423 removed.
 	armed := dp != nil && dp.IsLoaded() && cr != nil
 	if armed {
-		zoneByID := make(map[uint16]string, len(cr.ZoneIDs))
-		names := make([]string, 0, len(cr.ZoneIDs))
-		for name := range cr.ZoneIDs {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		quarantineNames := config.ZoneQuarantineNamesForConfig(cfg)
-		quarantined := config.ZoneQuarantineExclusions(quarantineNames)
-		for _, name := range names {
-			if _, drop := quarantined[name]; drop {
-				continue
-			}
-			// #16557: sessions carry the low 16 bits of the u32 id.
-			id := uint16(cr.ZoneIDs[name])
-			owner := config.StableZoneIDOwner(quarantineNames, cr.ZoneIDs[name])
-			if owner == "" {
-				if _, exists := zoneByID[id]; exists {
-					continue
-				}
-				owner = name
-			}
-			if owner == name {
-				zoneByID[id] = name
-			}
-		}
+		// #16557/#19506: sessions carry the low 16 bits of the u32 id.
+		zoneByID := config.SurvivorZoneNames16(cr.ZoneIDs, cfg)
 		// walkSessionValues re-tests dp/IsLoaded internally — see the note in
 		// RenderSourceRuleDetail on why that double-check is deliberate.
 		scanErr = walkSessionValues(ctx, dp,

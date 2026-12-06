@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -74,31 +73,8 @@ func renderSourceRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config
 	// unmeasured-state claim #7423 removed.
 	armed := dp != nil && dp.IsLoaded() && cr != nil
 	if armed {
-		zoneByID := make(map[uint16]string, len(cr.ZoneIDs))
-		names := make([]string, 0, len(cr.ZoneIDs))
-		for name := range cr.ZoneIDs {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		quarantineNames := config.ZoneQuarantineNamesForConfig(cfg)
-		quarantined := config.ZoneQuarantineExclusions(quarantineNames)
-		for _, name := range names {
-			if _, drop := quarantined[name]; drop {
-				continue
-			}
-			// #16557: sessions carry the low 16 bits of the u32 id.
-			id := uint16(cr.ZoneIDs[name])
-			owner := config.StableZoneIDOwner(quarantineNames, cr.ZoneIDs[name])
-			if owner == "" {
-				if _, exists := zoneByID[id]; exists {
-					continue
-				}
-				owner = name
-			}
-			if owner == name {
-				zoneByID[id] = name
-			}
-		}
+		// #16557/#19506: sessions carry the low 16 bits of the u32 id.
+		zoneByID := config.SurvivorZoneNames16(cr.ZoneIDs, cfg)
 		// walkSessionValues re-tests dp/IsLoaded internally. That is a
 		// deliberate double-check, not dead code: `armed` also gates the
 		// translation-hits read and the rule-set aggregate below, so it
@@ -276,32 +252,11 @@ func renderSourceRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config
 		zoneScoped := NATRuleSetZoneScoped(rs, false)
 		// #17691: duplicate-membership members bind to neither claimant, but
 		// a zone pair can still carry measured sessions through its surviving
-		// members. Suppress the tally only when either zone has no surviving
-		// member; marking a mixed healthy/quarantined zone pair UNAVAILABLE
-		// hides a real zone-pair aggregate.
-		interfaceQuarantinedPair := false
-		if zoneScoped {
-			for _, zoneName := range []string{rs.FromZone, rs.ToZone} {
-				zone := cfg.Security.Zones[zoneName]
-				if zone == nil || len(zone.Interfaces) == 0 {
-					continue
-				}
-				allInterfacesQuarantined := true
-				for _, ifName := range zone.Interfaces {
-					if config.ZoneInterfaceQuarantineReason(cfg, zoneName, ifName) == "" {
-						allInterfacesQuarantined = false
-						break
-					}
-				}
-				if allInterfacesQuarantined {
-					interfaceQuarantinedPair = true
-				}
-			}
-		}
+		// members. Suppress the tally only when either zone is quarantined or
+		// has no surviving member; marking a mixed healthy/quarantined zone
+		// pair UNAVAILABLE hides a real zone-pair aggregate.
 		quarantinedPair := zoneScoped &&
-			(interfaceQuarantinedPair ||
-				config.ZoneQuarantineExcludedReason(rs.FromZone, cfg) != "" ||
-				config.ZoneQuarantineExcludedReason(rs.ToZone, cfg) != "")
+			ZonePairQuarantined(cfg, rs.FromZone, rs.ToZone)
 		if quarantinedPair {
 			fmt.Fprintf(w, "  Rule-set %s: sessions for this zone pair: %s\n\n",
 				rs.Name, config.ZoneQuarantineLiveCountersUnavailable)

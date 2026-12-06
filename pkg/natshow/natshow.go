@@ -426,6 +426,40 @@ func NATScopeHeaderCLI(rs *config.NATRuleSet, cfg *config.Config, dest bool) str
 	return fmt.Sprintf("From %s: %s, To %s: %s", from.label, from.value, to.label, to.value)
 }
 
+// ZonePairQuarantined reports whether any named zone is excluded by
+// StableZoneID/reserved/poisoned zone quarantine or has configured interfaces
+// that are ALL quarantined by duplicate membership (#16659/#17691). A zone
+// with surviving healthy interfaces (or no configured interfaces) is not
+// suppressed by interface quarantine so mixed pairs retain their live tally.
+func ZonePairQuarantined(cfg *config.Config, zones ...string) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, zoneName := range zones {
+		if zoneName == "" {
+			continue
+		}
+		if config.ZoneQuarantineExcludedReason(zoneName, cfg) != "" {
+			return true
+		}
+		zone := cfg.Security.Zones[zoneName]
+		if zone == nil || len(zone.Interfaces) == 0 {
+			continue
+		}
+		allQuarantined := true
+		for _, ifName := range zone.Interfaces {
+			if config.ZoneInterfaceQuarantineReason(cfg, zoneName, ifName) == "" {
+				allQuarantined = false
+				break
+			}
+		}
+		if allQuarantined {
+			return true
+		}
+	}
+	return false
+}
+
 type Reader interface {
 	IsLoaded() bool
 	IterateSessions(fn func(dataplane.SessionKey, dataplane.SessionValue) bool) error
