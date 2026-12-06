@@ -3311,12 +3311,14 @@ operators to ignore both.
 ## Test fixture Unix-socket paths
 
 AF_UNIX `sun_path` is 108 bytes including its terminator, leaving 107 bytes for
-the pathname. Go 1.26 places `t.TempDir()` below
-`GOTMPDIR`, so an inherited long `GOTMPDIR` and a long test name can make an
-otherwise valid socket fixture path exceed the kernel limit.
+the pathname. Go 1.24.9 (`go.mod`, test runners, and CI) places `t.TempDir()`
+below `TMPDIR` with uncapped test names (ignoring `GOTMPDIR`), while Go >=1.26
+places it below `GOTMPDIR` with a 64-byte name cap (#19552). An inherited long
+`TMPDIR`/`GOTMPDIR` or a long test/subtest name can therefore make an otherwise
+valid socket fixture path exceed the kernel limit.
 Socket-only fixtures use the package's existing `shortSockDir9322(t)` helper;
 keep unrelated non-socket temporary files on `t.TempDir()`. The crash-window
 fixture executes its helper binary too, so its short fixture directory is a
 direct child of `/var/worktrees`. That root-owned sticky parent passes the
-helper-path trust check. Do not mask the socket-path issue by overriding
-`GOTMPDIR` in test recipes.
+helper-path trust check. Do not mask long test-name overflows by ad-hoc
+`TMPDIR`/`GOTMPDIR` overrides in individual test recipes.

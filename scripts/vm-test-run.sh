@@ -187,8 +187,13 @@
 # the path the sync refuses (exit 2) instead.
 #
 # The command runs via `bash -lc` in /work/<name>/src with
-# CARGO_TARGET_DIR=/work/<name>/target, TMPDIR=/work/<name>/tmp and
-# GOTMPDIR=/wtgt. The exit status is the command's.
+# CARGO_TARGET_DIR=/work/<name>/target, and TMPDIR=/wtgt GOTMPDIR=/wtgt when
+# /wtgt is a writable directory (else both fall back to /work/<name>/tmp so
+# Makefile's Go-test TMPDIR := $(GOTMPDIR) never reverts to an unwritable
+# /wtgt). Go 1.24.9 (go.mod) roots testing.T.TempDir() in TMPDIR and ignores
+# GOTMPDIR (#19552), so aligning both to /wtgt on provisioned runners keeps
+# t.TempDir() AF_UNIX socket paths under the 107-octet sun_path limit
+# regardless of lane name length. The exit status is the command's.
 set -euo pipefail
 
 runner="${XPF_TEST_RUNNER:-udp:xpf-testrunner}"
@@ -724,7 +729,7 @@ fi
 # get their own cache so they never leave root-owned entries in runner's.
 gocache=/home/runner/.cache/go-build
 [[ "$as_root" -eq 1 ]] && gocache=/root/.cache/go-build
-env_prefix="export CARGO_TARGET_DIR='${base}/target' TMPDIR='${base}/tmp' GOTMPDIR=/wtgt GOCACHE='${gocache}' GOFLAGS='-buildvcs=false' XPF_TEST_RUNNER_LANE='${name}'; mkdir -p /wtgt 2>/dev/null || true; [ -f \"\$HOME/.cargo/env\" ] && . \"\$HOME/.cargo/env\"; cd '${base}/src' || { echo 'vm-test-run: no source tree at ${base}/src (sync it first)' >&2; exit 2; }"
+env_prefix="export CARGO_TARGET_DIR='${base}/target' TMPDIR='${base}/tmp' GOTMPDIR='${base}/tmp' GOCACHE='${gocache}' GOFLAGS='-buildvcs=false' XPF_TEST_RUNNER_LANE='${name}'; [ -d /wtgt ] || mkdir -p -m 1777 /wtgt 2>/dev/null || true; if [ -d /wtgt ] && [ -w /wtgt ]; then export TMPDIR=/wtgt GOTMPDIR=/wtgt; fi; [ -f \"\$HOME/.cargo/env\" ] && . \"\$HOME/.cargo/env\"; cd '${base}/src' || { echo 'vm-test-run: no source tree at ${base}/src (sync it first)' >&2; exit 2; }"
 # #19080: a mutation lane says so to everything it runs.
 [[ "$mutation" -eq 1 ]] && env_prefix+="; export XPF_MUTATION_LANE=1"
 # #19139: one stream, in write order (see "Stream order" above).

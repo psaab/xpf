@@ -1,58 +1,88 @@
-// Command sunpath-canary is the executed AF_UNIX length canary for
-// #16494, run by scripts/scratch-pinning-selftest.sh under the pinned
-// GOTMPDIR/TMPDIR.
+// Command sunpath-canary runs the executed AF_UNIX sun_path canary tests
+// under the caller's real Go toolchain, TMPDIR, and GOTMPDIR (#16494, #19552).
 //
-// It reproduces Go's testing.TempDir path shape exactly: a 64-byte
-// test-name prefix (the cap in testing.(*common).makeTempDir) plus a
-// 10-digit random suffix (os.MkdirTemp's nextRandom is a uint32 in
-// decimal, at most 10 digits), then the /001 sequence directory
-// testing.TempDir appends, then control.sock. Binding that socket
-// fails with EINVAL when the pinned root is too long — the failure
-// the pre-#16494 modelled-path check (71 bytes, a shape Go never
-// produces) could not detect.
-//
-// scratch-pinning-selftest.sh also runs it under a deliberately
-// over-long root and requires failure there, so a canary that stops
-// binding (or a root check that stops measuring the real shape)
-// reds in both directions.
+// Do NOT hand-model testing.T.TempDir() path construction here: Go 1.24.9
+// (go.mod / runners / CI) roots t.TempDir() in TMPDIR with uncapped test names
+// (ignoring GOTMPDIR), while Go >=1.26 reads GOTMPDIR and caps names at 64
+// bytes. Executing `go test` on this package measures the active toolchain's
+// real t.TempDir() path and binds control.sock against the kernel 107-octet
+// AF_UNIX sun_path limit.
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
-	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
+func resolveGoBinary() (string, error) {
+	if goroot := runtime.GOROOT(); goroot != "" {
+		cand := filepath.Join(goroot, "bin", "go")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, nil
+		}
+	}
+	return exec.LookPath("go")
+}
+
+func resolvePackageDir() (string, error) {
+	if _, self, _, ok := runtime.Caller(0); ok && filepath.IsAbs(self) {
+		dir := filepath.Dir(self)
+		if info, err := os.Stat(filepath.Join(dir, "canary_test.go")); err == nil && !info.IsDir() {
+			return dir, nil
+		}
+	}
+	for _, cand := range []string{".", filepath.Join("scripts", "sunpath-canary")} {
+		if info, err := os.Stat(filepath.Join(cand, "canary_test.go")); err == nil && !info.IsDir() {
+			return filepath.Abs(cand)
+		}
+	}
+	return "", errors.New("cannot locate scripts/sunpath-canary package directory")
+}
+
 func main() {
-	root := os.Getenv("GOTMPDIR")
-	if root == "" {
-		root = os.Getenv("TMPDIR")
-	}
-	if root == "" {
-		fmt.Fprintln(os.Stderr, "sunpath-canary: GOTMPDIR and TMPDIR both unset")
-		os.Exit(2)
-	}
-	// 64-byte name prefix + fixed 10-digit stand-in for the random
-	// suffix MkdirTemp appends: the longest directory testing.TempDir
-	// can create for one test.
-	name := "TestSunpathCanaryBindsControlSockUnderPinnedGoTmp16494XXXXXXXXXX" + "3191902123"
-	dir := filepath.Join(root, name, "001")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		fmt.Fprintf(os.Stderr, "sunpath-canary: mkdir %q: %v\n", dir, err)
-		os.Exit(2)
-	}
-	defer os.RemoveAll(filepath.Join(root, name))
-	sock := filepath.Join(dir, "control.sock")
-	if len(sock) > 107 {
-		fmt.Fprintf(os.Stderr, "sunpath-canary: socket path is %d octets, over the 107-octet AF_UNIX sun_path limit: %q\n", len(sock), sock)
-		os.Exit(1)
-	}
-	ln, err := net.Listen("unix", sock)
+	pkgDir, err := resolvePackageDir()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "sunpath-canary: bind %q (%d octets): %v\n", sock, len(sock), err)
+		fmt.Fprintf(os.Stderr, "sunpath-canary: %v\n", err)
+		os.Exit(2)
+	}
+	goBin, err := resolveGoBinary()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sunpath-canary: resolve go binary: %v\n", err)
+		os.Exit(2)
+	}
+	var out bytes.Buffer
+	cmd := exec.Command(
+		goBin,
+		"test",
+		"-json=false",
+		"-count=1",
+		"-v",
+		"-skip=",
+		"-run", "^TestSunpathCanaryBindsControlSockUnderPinnedGoTmp16494XXXXXXXXXX$",
+		".",
+	)
+	cmd.Dir = pkgDir
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err = cmd.Run()
+	if err != nil {
+		os.Stderr.Write(out.Bytes())
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			os.Exit(exitErr.ExitCode())
+		}
+		fmt.Fprintf(os.Stderr, "sunpath-canary: exec %s test: %v\n", goBin, err)
+		os.Exit(2)
+	}
+	os.Stdout.Write(out.Bytes())
+	if !strings.Contains(out.String(), "sunpath-canary: bound ") {
+		fmt.Fprintln(os.Stderr, "sunpath-canary: go test exited 0 without binding control.sock (was the canary skipped?)")
 		os.Exit(1)
 	}
-	defer ln.Close()
-	fmt.Printf("sunpath-canary: bound %q (%d octets)\n", sock, len(sock))
 }

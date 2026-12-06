@@ -132,16 +132,19 @@ for f in test/incus/harness-census-selftest.sh \
   grep -q 'FATAL: cannot create work dir\|FATAL: work dir not created\|cannot create sandbox dir\|cannot create leg cell dir' "$root/$f" || { echo "FAIL: $f does not fail loudly on mktemp failure (#16477)"; fail=1; }
 done
 
-# AF_UNIX sun_path budget (#16494): executed canary, not a modelled
-# path. The pre-#16494 check modelled a 71-byte socket Go never
-# produces (26-char test dir, no /001 sequence dir); Go's real
-# testing.TempDir shape is <GOTMPDIR>/<name[:64]><random>/001/<sock>,
-# which under the old 28-char root is 120 octets for control.sock.
-# scripts/sunpath-canary reproduces that shape and binds it. It must
-# PASS under the pinned short root and FAIL under a long root, so a
-# canary that stops binding reds here too. If /wtgt cannot be created
-# (unprivileged host without the dir), the positive leg SKIPs loudly
-# rather than falling back to a long root; the negative leg still runs.
+# AF_UNIX sun_path budget (#16494, #19552): executed `go test` canary using
+# real testing.T.TempDir(), never a hand-modelled formula. Go 1.24.9 (go.mod /
+# runners / CI) roots t.TempDir() in TMPDIR (ignoring GOTMPDIR) with uncapped
+# names, while Go >=1.26 reads GOTMPDIR and caps names at 64 bytes. We:
+#   1. Query Makefile's EFFECTIVE test-go recipe env (both with TMPDIR unset
+#      and with a long inherited lane TMPDIR) and run the real `go test`
+#      canary under those exact values (no hardcoded TMPDIR=/wtgt masking).
+#   2. In a vm-test-run.sh runner lane (XPF_TEST_RUNNER_LANE set), run the
+#      real `go test` canary under the unmodified inherited TMPDIR/GOTMPDIR.
+#   3. Run the mismatch negative control (on Go <1.26: GOTMPDIR=/wtgt with
+#      long TMPDIR; on Go >=1.26: long GOTMPDIR with TMPDIR=/wtgt) plus the
+#      both-long negative control, requiring the real sun_path failure so a
+#      broken or non-binding canary reds in both directions.
 # #19040: ensure the active scratch dirs exist without touching /var/worktrees
 # when the caller sets TMPDIR/GOCACHE/CARGO_TARGET_DIR (a runner lane sets
 # these and has no /var/worktrees for this user to create, and TMPDIR may
@@ -149,29 +152,132 @@ done
 mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" || { echo "FAIL: cannot create scratch dir ${TMPDIR:-/var/worktrees/.cache/tmpdir}"; fail=1; }
 mkdir -p "${GOCACHE:-/var/worktrees/.cache/go-build}" || { echo "FAIL: cannot create scratch dir ${GOCACHE:-/var/worktrees/.cache/go-build}"; fail=1; }
 [ -n "${CARGO_TARGET_DIR:-}" ] || mkdir -p /var/worktrees/.cache/cargo || { echo "FAIL: cannot create scratch dir /var/worktrees/.cache/cargo"; fail=1; }
+
+mk_testgo_unset=""
+mk_testgo_long=""
+mk_testgo_empty_go=""
+mk_probe_shim=$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-mkprobe-shim.XXXXXX") || { echo "FAIL: cannot create shim dir for test-go TMPDIR probe"; fail=1; }
+if [ -n "${mk_probe_shim:-}" ]; then
+  printf '#!/bin/sh\nexit 0\n' > "$mk_probe_shim/mkdir"
+  chmod +x "$mk_probe_shim/mkdir"
+  cat > "$mk_probe_shim/probe.mk" <<'MK'
+include Makefile
+test-race-dp:
+	@:
+test-go:
+	@printf '%s %s\n' "$$TMPDIR" "$$GOTMPDIR"
+MK
+  mk_testgo_unset=$(cd "$root" && env -u TMPDIR -u GOTMPDIR -u MAKEFLAGS -u MFLAGS \
+    PATH="$mk_probe_shim:$PATH" GOCACHE="$mk_probe_shim" CARGO_TARGET_DIR="$mk_probe_shim" \
+    make -s --no-print-directory -f "$mk_probe_shim/probe.mk" test-go 2>/dev/null)
+  mk_testgo_long=$(cd "$root" && env -u GOTMPDIR -u MAKEFLAGS -u MFLAGS \
+    PATH="$mk_probe_shim:$PATH" TMPDIR="/work/wt-19552-long-lane-name/tmp" GOCACHE="$mk_probe_shim" CARGO_TARGET_DIR="$mk_probe_shim" \
+    make -s --no-print-directory -f "$mk_probe_shim/probe.mk" test-go 2>/dev/null)
+  mk_testgo_empty_go=$(cd "$root" && env -u TMPDIR -u MAKEFLAGS -u MFLAGS \
+    PATH="$mk_probe_shim:$PATH" GOTMPDIR="" GOCACHE="$mk_probe_shim" CARGO_TARGET_DIR="$mk_probe_shim" \
+    make -s --no-print-directory -f "$mk_probe_shim/probe.mk" test-go 2>/dev/null)
+  rm -rf "$mk_probe_shim"
+fi
+if [ "$mk_testgo_unset" = "/wtgt /wtgt" ]; then
+  echo "ok: Makefile test-go exports effective TMPDIR=/wtgt GOTMPDIR=/wtgt when TMPDIR is unset (#19552)"
+else
+  echo "FAIL: Makefile test-go effective TMPDIR/GOTMPDIR with TMPDIR unset is '$mk_testgo_unset', want '/wtgt /wtgt' (#19552)"; fail=1
+fi
+if [ "$mk_testgo_long" = "/wtgt /wtgt" ]; then
+  echo "ok: Makefile test-go overrides long inherited lane TMPDIR to /wtgt (#19552)"
+else
+  echo "FAIL: Makefile test-go effective TMPDIR/GOTMPDIR with long inherited TMPDIR is '$mk_testgo_long', want '/wtgt /wtgt' (#19552)"; fail=1
+fi
+if [ "$mk_testgo_empty_go" = "/wtgt /wtgt" ]; then
+  echo "ok: Makefile test-go guards empty GOTMPDIR='' to /wtgt without clobbering TMPDIR (#19552)"
+else
+  echo "FAIL: Makefile test-go effective TMPDIR/GOTMPDIR with GOTMPDIR='' is '$mk_testgo_empty_go', want '/wtgt /wtgt' (#19552)"; fail=1
+fi
+mk_tmpdir=${mk_testgo_unset%% *}
+mk_gotmpdir=${mk_testgo_unset#* }
+[ -n "$mk_tmpdir" ] || mk_tmpdir=/wtgt
+[ -n "$mk_gotmpdir" ] || mk_gotmpdir=/wtgt
+
 GO=${GO:-go}
+canary_test="TestSunpathCanaryBindsControlSockUnderPinnedGoTmp16494XXXXXXXXXX"
 canary_out=""
-if mkdir -p /wtgt 2>/dev/null; then
-  if canary_out=$(GOTMPDIR=/wtgt TMPDIR=/wtgt GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" "$GO" run ./scripts/sunpath-canary 2>&1); then
-    echo "ok: sunpath canary binds under pinned /wtgt root: $canary_out"
+go_ver=$(cd "$root" && "$GO" env GOVERSION 2>/dev/null || true)
+go_reads_gotmpdir=0
+case "$go_ver" in
+  go1.2[6-9]*|go1.[3-9][0-9]*|go[2-9].*) go_reads_gotmpdir=1 ;;
+esac
+canary_red_ok() {
+  printf '%s\n' "$1" | grep -q "over the 107-octet AF_UNIX sun_path limit" &&
+    printf '%s\n' "$1" | grep -q -- "--- FAIL: ${canary_test}"
+}
+
+mkdir -p "$mk_tmpdir" "$mk_gotmpdir" 2>/dev/null || true
+if [ -d "$mk_tmpdir" ] && [ -w "$mk_tmpdir" ] && [ -d "$mk_gotmpdir" ] && [ -w "$mk_gotmpdir" ]; then
+  if canary_out=$(cd "$root" && TMPDIR="$mk_tmpdir" GOTMPDIR="$mk_gotmpdir" GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" \
+      "$GO" test -json=false -count=1 -v -skip= -run "^${canary_test}$" ./scripts/sunpath-canary 2>&1) &&
+      printf '%s\n' "$canary_out" | grep -q "sunpath-canary: bound "; then
+    echo "ok: executed go test sunpath canary binds under Makefile test-go env (TMPDIR=$mk_tmpdir GOTMPDIR=$mk_gotmpdir, $go_ver)"
   else
-    echo "FAIL: sunpath canary does not bind under pinned /wtgt root: $canary_out"; fail=1
+    echo "FAIL: executed go test sunpath canary failed under Makefile test-go env (TMPDIR=$mk_tmpdir GOTMPDIR=$mk_gotmpdir, $go_ver): $canary_out"; fail=1
   fi
 else
-  echo "SKIP: cannot create /wtgt; sunpath canary positive leg not run (create /wtgt writable to enable it)"
+  echo "SKIP: $mk_tmpdir or $mk_gotmpdir is not a writable directory; sunpath canary Makefile-env positive leg not run (create /wtgt writable to enable it)"
 fi
-# Any root past the budget reds the canary (a 28-char root already overruns
-# it); this one sits under TMPDIR when set (#19040). The 28-char suffix alone
-# makes sunpath-canary's full socket path at least 121 octets (even for
-# TMPDIR=/), well past the 107-octet AF_UNIX sun_path bound.
-longroot="${TMPDIR:-/var/worktrees/.cache}/go-tmp-canary-longroot-16494"
-mkdir -p "$longroot" || { echo "FAIL: cannot create long canary root"; fail=1; }
-if canary_out=$(GOTMPDIR="$longroot" TMPDIR="$longroot" GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" "$GO" run ./scripts/sunpath-canary 2>&1); then
-  echo "FAIL: sunpath canary unexpectedly binds under long root $longroot: $canary_out"; fail=1
-else
-  echo "ok: sunpath canary reds under long root ($longroot): $canary_out"
+
+if [ -n "${XPF_TEST_RUNNER_LANE:-}" ]; then
+  if canary_out=$(cd "$root" && GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" \
+      "$GO" test -json=false -count=1 -v -skip= -run "^${canary_test}$" ./scripts/sunpath-canary 2>&1) &&
+      printf '%s\n' "$canary_out" | grep -q "sunpath-canary: bound "; then
+    echo "ok: executed go test sunpath canary binds under runner lane env (lane=$XPF_TEST_RUNNER_LANE TMPDIR=${TMPDIR:-} GOTMPDIR=${GOTMPDIR:-}, $go_ver)"
+  else
+    echo "FAIL: executed go test sunpath canary failed under runner lane env (lane=$XPF_TEST_RUNNER_LANE TMPDIR=${TMPDIR:-} GOTMPDIR=${GOTMPDIR:-}, $go_ver): $canary_out"; fail=1
+  fi
 fi
-rmdir "$longroot" 2>/dev/null || true
+
+# Negative legs: any root past the budget reds the real t.TempDir() canary.
+# The 35-char suffix alone pushes the socket path to >=128 octets (even under
+# TMPDIR=/), well past the 107-octet AF_UNIX sun_path limit.
+longroot=$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/go-tmp-canary-longroot-16494.XXXXXX") || { echo "FAIL: cannot create long canary root"; fail=1; }
+if [ -n "${longroot:-}" ]; then
+  mkdir -p /wtgt 2>/dev/null || true
+  if [ -d /wtgt ] && [ -w /wtgt ]; then
+    if [ "$go_reads_gotmpdir" -eq 0 ]; then
+      # Go <1.26 (including go1.24.9): GOTMPDIR=/wtgt is IGNORED by t.TempDir();
+      # a long TMPDIR must trip the canary even when GOTMPDIR=/wtgt (#19552).
+      if canary_out=$(cd "$root" && GOTMPDIR=/wtgt TMPDIR="$longroot" GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" \
+          "$GO" test -json=false -count=1 -v -skip= -run "^${canary_test}$" ./scripts/sunpath-canary 2>&1); then
+        echo "FAIL: sunpath canary unexpectedly bound under $go_ver mismatch (GOTMPDIR=/wtgt TMPDIR=$longroot): $canary_out"; fail=1
+      elif canary_red_ok "$canary_out"; then
+        echo "ok: sunpath canary catches $go_ver GOTMPDIR=/wtgt + long TMPDIR mismatch ($longroot) (#19552)"
+      else
+        echo "FAIL: sunpath canary failed for unexpected reason under $go_ver mismatch (GOTMPDIR=/wtgt TMPDIR=$longroot): $canary_out"; fail=1
+      fi
+    else
+      # Go >=1.26: t.TempDir() reads GOTMPDIR first; a long GOTMPDIR must trip
+      # the canary even when TMPDIR=/wtgt (#19552).
+      if canary_out=$(cd "$root" && GOTMPDIR="$longroot" TMPDIR=/wtgt GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" \
+          "$GO" test -json=false -count=1 -v -skip= -run "^${canary_test}$" ./scripts/sunpath-canary 2>&1); then
+        echo "FAIL: sunpath canary unexpectedly bound under $go_ver mismatch (GOTMPDIR=$longroot TMPDIR=/wtgt): $canary_out"; fail=1
+      elif canary_red_ok "$canary_out"; then
+        echo "ok: sunpath canary catches $go_ver long GOTMPDIR + TMPDIR=/wtgt mismatch ($longroot) (#19552)"
+      else
+        echo "FAIL: sunpath canary failed for unexpected reason under $go_ver mismatch (GOTMPDIR=$longroot TMPDIR=/wtgt): $canary_out"; fail=1
+      fi
+    fi
+  else
+    echo "SKIP: /wtgt is not a writable directory; sunpath canary $go_ver mismatch negative leg not run (create /wtgt writable to enable it)"
+  fi
+
+  if canary_out=$(cd "$root" && GOTMPDIR="$longroot" TMPDIR="$longroot" GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" \
+      "$GO" test -json=false -count=1 -v -skip= -run "^${canary_test}$" ./scripts/sunpath-canary 2>&1); then
+    echo "FAIL: sunpath canary unexpectedly bound under long root $longroot: $canary_out"; fail=1
+  elif canary_red_ok "$canary_out"; then
+    echo "ok: sunpath canary reds under long root ($longroot)"
+  else
+    echo "FAIL: sunpath canary failed for unexpected reason under long root $longroot: $canary_out"; fail=1
+  fi
+  rm -rf "$longroot"
+fi
 # #19040: two independent censuses. The workstation tmpdir default is created
 # ONLY when TMPDIR is unset, and a set TMPDIR is never overridden. A runner
 # lane sets TMPDIR and has no /var/worktrees; an unconditional

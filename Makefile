@@ -31,22 +31,32 @@ LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildTime
 # These are defaults (:?=) — an explicit caller TMPDIR/GOCACHE/GOTMPDIR/
 # CARGO_TARGET_DIR wins. They exist so Go/Python/cargo subprocesses spawned
 # by any recipe cannot fall back to /tmp, /dev/shm, or /var/tmp.
-# #16494: GOTMPDIR is the exception — it must stay SHORT, not under
-# /var/worktrees/.cache. Go's testing.TempDir builds
-# <GOTMPDIR>/<name[:64]><random>/001/<sock>, so even /wtgt (5 chars)
-# yields a 97-octet control.sock path and the old 28-char go-tmp root
-# yielded 120 octets, past the 107-octet sun_path limit: 45+ socket
-# tests failed with "bind: invalid argument". /wtgt is created below
-# (and by scratch-pinning-selftest) when missing; if it cannot be
-# created, go test legs fail loudly at TempDir instead of silently
-# falling back to a long root. The executed canary in
-# scripts/scratch-pinning-selftest.sh pins this bound both ways.
+# #16494 + #19552: Go test TempDir must stay SHORT, not under
+# /var/worktrees/.cache. go.mod (and runners/CI) runs Go 1.24.9, where
+# testing.T.TempDir() roots in TMPDIR (ignoring GOTMPDIR) with uncapped
+# test names; Go >=1.26 reads GOTMPDIR and caps names at 64 bytes. Under
+# either toolchain, a 28-char root (/var/worktrees/.cache/tmpdir) pushes
+# a 64-byte test name + 10-digit random + /001/control.sock to 120 octets,
+# past the 107-octet Linux AF_UNIX sun_path limit ("bind: invalid argument"),
+# while /wtgt (5 chars) keeps it at 97 octets. So GOTMPDIR defaults to /wtgt
+# AND Go test targets (GO_TEST_TMPDIR_TARGETS below) export
+# TMPDIR := $(GOTMPDIR) so the short pin is active on Go 1.24.9 as well as
+# Go >=1.26 without moving non-Go Makefile scratch out of
+# /var/worktrees/.cache/tmpdir. /wtgt is created below (and by
+# scratch-pinning-selftest) when missing; if it cannot be created, go test
+# legs fail loudly at TempDir instead of silently falling back to a long
+# root. The executed `go test` canary in scripts/sunpath-canary (run by
+# scripts/scratch-pinning-selftest.sh against Makefile's effective test-go
+# env and the Go 1.24.9 mismatch) pins this bound in both directions.
 TMPDIR ?= /var/worktrees/.cache/tmpdir
 ifeq ($(strip $(TMPDIR)),)
 override TMPDIR := /var/worktrees/.cache/tmpdir
 endif
 GOCACHE ?= /var/worktrees/.cache/go-build
 GOTMPDIR ?= /wtgt
+ifeq ($(strip $(GOTMPDIR)),)
+override GOTMPDIR := /wtgt
+endif
 # #18839: the default CARGO_TARGET_DIR is BOX-WIDE, shared by every worktree
 # and lane on this host. `make clean` must never delete it (see `clean:`).
 CARGO_TARGET_DIR_SHARED := /var/worktrees/.cache/cargo
@@ -58,6 +68,18 @@ export TMPDIR GOCACHE GOTMPDIR CARGO_TARGET_DIR
 HOST_BIN_SHIMS := $(CURDIR)/test/support/host-bin-shims
 TEST_COMMAND_TARGETS := test-go test-race-dp test-shim-run test-memlock-guards test-frrconf-root
 $(TEST_COMMAND_TARGETS): export PATH := $(HOST_BIN_SHIMS):$(PATH)
+# #19552: align TMPDIR to $(GOTMPDIR) on Go test targets so Go 1.24.9's
+# testing.T.TempDir() (which reads TMPDIR and ignores GOTMPDIR) uses the
+# short /wtgt root (#16494) while non-Go recipes keep TMPDIR under
+# /var/worktrees/.cache/tmpdir (or caller TMPDIR).
+GO_TEST_TMPDIR_TARGETS := $(TEST_COMMAND_TARGETS) test-git-leg test-mutate-lib \
+	test-routing-kernel test-routing-kernel-lib \
+	test-daemon-kernel test-daemon-kernel-lib \
+	test-fabricsegment-kernel test-fabricsegment-kernel-lib \
+	test-nftables-kernel test-nftables-kernel-lib \
+	test-rule-dscp-lib test-cos-apply-lib test-fbf-steering-lib \
+	go-fortest-seam-rule test-go-fortest-seam-rule-lib
+$(GO_TEST_TMPDIR_TARGETS): export TMPDIR := $(GOTMPDIR)
 $(shell mkdir -p $(TMPDIR) $(GOCACHE) $(GOTMPDIR) $(CARGO_TARGET_DIR))
 # #18839: what `make clean` may do with CARGO_TARGET_DIR, decided here by make
 # on the resolved path (realpath when it exists, so a symlink or a trailing
@@ -324,14 +346,16 @@ test-frrconf-root:
 # line, and the package set is DERIVED from the registry rather than written
 # down, so adding a guard in a new package cannot leave it unrun.
 #
-# Scratch pin (#14833): all build/test scratch lives under /var/worktrees,
-# except GOTMPDIR (#16494, see the pin at the top of this file).
-# Several of these guards bind an AF_UNIX control socket under the temp
-# dir, and a long TMPDIR pushes the path past the 107-octet sun_path
-# limit — "bind: invalid argument", which reads like a dataplane defect
-# and is not one. /wtgt is 5 chars, so a Go test temp dir
-# (<TMPDIR>/Test<Name><random>/001/sock) stays under 107 octets; the
-# executed canary in scripts/scratch-pinning-selftest.sh proves it.
+# Scratch pin (#14833, #16494, #19552): all build/test scratch lives under
+# /var/worktrees, except Go test temp (GOTMPDIR and Go test targets' TMPDIR,
+# see the pin at the top of this file). Several of these guards bind an
+# AF_UNIX control socket under t.TempDir(), and on Go 1.24.9 (which reads
+# TMPDIR and ignores GOTMPDIR) a long TMPDIR pushes the path past the
+# 107-octet sun_path limit — "bind: invalid argument", which reads like a
+# dataplane defect and is not one. /wtgt is 5 chars, so a Go test temp dir
+# (<root>/Test<Name><random>/001/control.sock) stays under 107 octets; the
+# executed `go test` canary in scripts/sunpath-canary (checked by
+# scripts/scratch-pinning-selftest.sh) proves it.
 .PHONY: test-memlock-guards
 test-memlock-guards:
 	@if [ "$$(id -u)" != "0" ]; then \

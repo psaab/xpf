@@ -6339,9 +6339,11 @@ predicate have their cells in `pkg/cluster/transfer_retry_18715_test.go`.
 ## Test fixture Unix-socket paths
 
 AF_UNIX `sun_path` is 108 bytes including its terminator, leaving 107 bytes for
-the pathname. Go 1.26 places `t.TempDir()` below
-`GOTMPDIR`, so a long inherited `GOTMPDIR` and test name can overflow that
-limit in socket fixtures. Tests that bind or dial Unix sockets use
-`shortTmpSocket(t, name)` to allocate a short socket path; keep unrelated
-non-socket temporary files on `t.TempDir()`. Do not work around the limit by
-overriding `GOTMPDIR` in test recipes.
+the pathname. Go 1.24.9 (`go.mod`, test runners, and CI) places `t.TempDir()`
+below `TMPDIR` with uncapped test names (ignoring `GOTMPDIR`), while Go >=1.26
+places it below `GOTMPDIR` with a 64-byte name cap (#19552). A long inherited
+`TMPDIR`/`GOTMPDIR` or long test/subtest name can therefore overflow the kernel
+limit in socket fixtures. Tests that bind or dial Unix sockets with long names
+use `shortTmpSocket(t, name)` to allocate a short socket path; keep unrelated
+non-socket temporary files on `t.TempDir()`. Do not mask long test-name
+overflows by ad-hoc `TMPDIR`/`GOTMPDIR` overrides in individual test recipes.

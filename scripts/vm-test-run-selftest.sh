@@ -178,6 +178,7 @@ bash)
 	body=$3 ;;
 *) exit 93 ;;
 esac
+[[ -n "${MOCK_WTGT:-}" ]] && body=${body//\/wtgt/$MOCK_WTGT}
 body=${body//\/work\//$MOCK_ROOT/work/}
 body=${body//\/var\/lib\/xpf/$MOCK_ROOT/varlibxpf}
 body=${body//\/run\/xpf-root-lane/$MOCK_ROOT/run/xpf-root-lane}
@@ -1064,6 +1065,54 @@ if mutant cleanup-any-status 's/^\tif \[\[ "\$rc" -eq 0 \]\]; then$/\tif true; t
 	if [[ ! -d "$tmp/work/cl" ]]; then ok "mutation cleanup-any-status: the failing-command cell fails"; else bad "mutation cleanup-any-status: the lane survived"; fi
 fi
 rm -rf "$tmp/work/cl"
+
+# ── #19552: short TMPDIR alignment with GOTMPDIR=/wtgt on Go 1.24.9 ───────
+long_lane="wt-19552-very-long-lane-name"
+mkdir -p "$tmp/work/$long_lane/src" "$tmp/work/$long_lane/tmp" "$tmp/wtgt" "$tmp/wtgt-ro"
+chmod 0555 "$tmp/wtgt-ro"
+trap 'chmod 0755 "$tmp/wtgt-ro" 2>/dev/null || true; cleanup_cl_holder; rm -rf "$tmp"' EXIT
+: >"$tmp/wtgt-blocker"
+wtgt_env_run() {
+	local under=$1 tag=$2 mock_wtgt=$3 rc=0
+	(cd "$tmp/repo" && env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" MOCK_WTGT="$mock_wtgt" \
+		bash "$under" --runner mock:runner --name "$long_lane" --no-sync -- \
+		'printf "%s %s\n" "$TMPDIR" "$GOTMPDIR"') \
+		>"$tmp/$tag.out" 2>"$tmp/$tag.err" || rc=$?
+	echo "$rc"
+}
+rc=$(wtgt_env_run "$script" wtgt-short "$tmp/wtgt")
+strip_own "$tmp/wtgt-short.out"
+if [[ "$rc" == 0 && "$(cat "$tmp/wtgt-short.out.cmd")" == "$tmp/wtgt $tmp/wtgt" ]]; then
+	ok "#19552: writable /wtgt aligns TMPDIR=/wtgt with GOTMPDIR=/wtgt even for a long lane name"
+else
+	bad "#19552: writable /wtgt (rc $rc) got '$(cat "$tmp/wtgt-short.out.cmd")', want '$tmp/wtgt $tmp/wtgt'"
+fi
+rc=$(wtgt_env_run "$script" wtgt-fallback "$tmp/wtgt-blocker/wtgt")
+strip_own "$tmp/wtgt-fallback.out"
+if [[ "$rc" == 0 && "$(cat "$tmp/wtgt-fallback.out.cmd")" == "$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp" ]]; then
+	ok "#19552: uncreatable /wtgt falls back both TMPDIR and GOTMPDIR cleanly to /work/<lane>/tmp"
+else
+	bad "#19552: uncreatable /wtgt fallback (rc $rc) got '$(cat "$tmp/wtgt-fallback.out.cmd")', want '$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp'"
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+	rc=$(wtgt_env_run "$script" wtgt-ro "$tmp/wtgt-ro")
+	strip_own "$tmp/wtgt-ro.out"
+	if [[ "$rc" == 0 && "$(cat "$tmp/wtgt-ro.out.cmd")" == "$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp" ]]; then
+		ok "#19552: read-only /wtgt (0555) falls back both TMPDIR and GOTMPDIR cleanly to /work/<lane>/tmp"
+	else
+		bad "#19552: read-only /wtgt fallback (rc $rc) got '$(cat "$tmp/wtgt-ro.out.cmd")', want '$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp'"
+	fi
+fi
+if mutant no-short-tmpdir 's|if \[ -d /wtgt \] && \[ -w /wtgt \]; then export TMPDIR=/wtgt GOTMPDIR=/wtgt; fi; ||'; then
+	rc=$(wtgt_env_run "$tmp/no-short-tmpdir.sh" wtgt-mut "$tmp/wtgt")
+	strip_own "$tmp/wtgt-mut.out"
+	if [[ "$rc" == 0 && "$(cat "$tmp/wtgt-mut.out.cmd")" == "$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp" ]]; then
+		ok "mutation no-short-tmpdir: the #19552 short-TMPDIR alignment cell fails (reverts to /work/<lane>/tmp)"
+	else
+		bad "mutation no-short-tmpdir: unexpected rc=$rc out='$(cat "$tmp/wtgt-mut.out.cmd")'"
+	fi
+fi
+chmod 0755 "$tmp/wtgt-ro" 2>/dev/null || true
 
 echo "vm-test-run selftest: ${pass} passed, ${fail} failed, ${skip} skipped"
 [[ "$fail" -eq 0 ]]

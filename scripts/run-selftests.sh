@@ -33,9 +33,13 @@ cd "$ROOT" || { echo "FATAL: cannot cd to repo root $ROOT" >&2; exit 1; }
 # Scratch pin (#14833): defaults only — an explicit caller env wins.
 # Children (python tempfile, shell mktemp, go test) inherit these, so
 # no leg can fall back to /tmp, /dev/shm, or /var/tmp by default.
-# #16494: GOTMPDIR defaults to the short /wtgt root (5 chars), not
-# /var/worktrees/.cache/go-tmp (28): Go test TempDir paths under the
-# long root exceed the 107-octet AF_UNIX sun_path limit. See Makefile.
+# #16494 + #19552: GOTMPDIR defaults to the short /wtgt root (5 chars), not
+# /var/worktrees/.cache/go-tmp (28): Go test TempDir paths under a long root
+# exceed the 107-octet AF_UNIX sun_path limit. Because Go 1.24.9 (go.mod)
+# roots t.TempDir() in TMPDIR (ignoring GOTMPDIR) while Go >=1.26 reads
+# GOTMPDIR, run_shell/run_bash below also pass TMPDIR="$GOTMPDIR" to Go-test
+# legs when $GOTMPDIR is a writable directory (leaving non-Go legs and
+# scratch-pinning-selftest.sh on the caller/default TMPDIR). See Makefile.
 TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
 GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}"
 GOTMPDIR="${GOTMPDIR:-/wtgt}"
@@ -77,6 +81,28 @@ faill() { echo "  FAIL: $*" >&2; FAIL=$((FAIL + 1)); FAILED_LEGS="$FAILED_LEGS $
 # with "Bad substitution" — a syntax error, not a real result. Rather than
 # rewrite a bash library into POSIX so its own test can run, run it with the
 # interpreter it is written for, and SKIP rather than fail when bash is absent.
+# #19552: Go-test legs run under TMPDIR="$GOTMPDIR" when $GOTMPDIR is writable
+# so Go 1.24.9 t.TempDir() honors the short /wtgt root even when make selftest
+# is invoked with a long default TMPDIR. Non-Go legs and scratch-pinning-selftest
+# keep the caller/default TMPDIR.
+leg_tmpdir() {
+	case "$1" in
+	scripts/go-test-json-selftest.sh | \
+	scripts/test-git-leg.sh | \
+	test/routing/selftest-rule-dscp_7796.sh | \
+	test/routing/selftest-routing-kernel_9812.sh | \
+	test/daemon/selftest-daemon-kernel_15241.sh | \
+	test/fabricsegment/selftest-fabricsegment-kernel_18719.sh | \
+	test/nftables/selftest-nftables-kernel_18745.sh)
+		if [ -d "$GOTMPDIR" ] && [ -w "$GOTMPDIR" ]; then
+			printf '%s' "$GOTMPDIR"
+			return
+		fi
+		;;
+	esac
+	printf '%s' "$TMPDIR"
+}
+
 run_bash() {
 	script=$1
 	shift
@@ -88,7 +114,8 @@ run_bash() {
 		skipl "$script (bash not installed)"
 		return
 	fi
-	out=$(bash "$script" "$@" 2>&1)
+	leg_tmp=$(leg_tmpdir "$script")
+	out=$(TMPDIR="$leg_tmp" bash "$script" "$@" 2>&1)
 	rc=$?
 	if [ "$rc" -eq 0 ]; then
 		passl "$script"
@@ -107,7 +134,8 @@ run_shell() {
 		faill "$script (not present -- a registered leg that is gone)"
 		return
 	fi
-	out=$(sh "$script" "$@" 2>&1)
+	leg_tmp=$(leg_tmpdir "$script")
+	out=$(TMPDIR="$leg_tmp" sh "$script" "$@" 2>&1)
 	rc=$?
 	if [ "$rc" -eq 0 ]; then
 		passl "$script"
