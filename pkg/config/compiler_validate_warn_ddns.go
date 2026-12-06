@@ -335,8 +335,7 @@ func ddnsCheckIPURLValid(u string) bool {
 // in the userinfo, e.g. https://user:%p@host/upd) that are not valid
 // percent-encoding and would make url.Parse fail or mangle the string (same
 // reason RedactURL is string-based, #2781). Only the scheme + host portion is
-// checked; any %-specifier or {{...}} placeholder in userinfo/path/query is
-// tolerated. The input is TrimSpace'd before validating so this stays byte-for-
+// checked; any %-specifier in userinfo/path/query is tolerated. The input is TrimSpace'd before validating so this stays byte-for-
 // byte in lockstep with the runtime gate, which trims (newGenericBackend trims
 // p.URLTemplate before constructing): a leading-whitespace template must not
 // warn at commit while the runtime trims+accepts it (#2841 lockstep fold).

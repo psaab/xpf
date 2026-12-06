@@ -121,7 +121,8 @@ func newGenericBackend(p *config.DDNSProvider, client *http.Client) (*genericBac
 // https://user:%p@host/upd) which are not valid percent-encoding and make
 // url.Parse fail or mangle the string (the same reason RedactURL is string-based,
 // #2781). It validates ONLY the scheme + host portion and tolerates any
-// %-specifier or {{...}} placeholder in the userinfo/path/query.
+// %-specifier in the userinfo/path/query (renderGenericURL expands only
+// %h/%i/%u/%p/%%).
 //
 // The error message embeds the template through config.RedactURL: a generic
 // template routinely carries a credential in the userinfo (https://user:%p@...)

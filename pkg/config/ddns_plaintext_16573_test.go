@@ -55,14 +55,13 @@ func TestDDNS16573StrictRejectsPercentEscapedLiteral(t *testing.T) {
 }
 
 func TestDDNS16573SpecifierOnlyControlsAccepted(t *testing.T) {
-	// Non-credential specifier-only / placeholder-only controls are not
-	// credential-carrying by the literal detector.
+	// Non-credential specifier-only controls are not credential-carrying by
+	// the literal detector. (The former {{token}} rows were removed in #19569:
+	// nothing expands {{...}} so renderGenericURL sends them verbatim.)
 	controls := []string{
 		"http://host.example/upd?host=%h&ip=%i",
 		"http://host.example/upd?lit=%%",
 		"http://host.example/upd?x=%h%i%%",
-		"http://host.example/upd?x={{token}}",
-		"http://host.example/upd?x=%h{{token}}%i",
 		"http://host.example/upd?flag=&ip=%i",
 		"http://host.example/upd?flag&ip=%i",
 		"http://host.example/update/SECRET",

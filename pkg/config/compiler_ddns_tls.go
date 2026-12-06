@@ -59,11 +59,12 @@ func DDNSCredentialBearingFields(backend, user, pass, server, urlTemplate string
 // literal query value on an http:// template is operator-supplied data
 // sent in cleartext — the safe rule is that a literal query value counts
 // as credential-carrying. A value counts as literal when, after removing
-// every recognised specifier (%h/%i/%u/%p/%%) and every {{...}}
-// placeholder, any byte remains (#16573): a percent-escaped token such
+// every recognised renderGenericURL specifier (%h/%i/%u/%p/%%), any byte
+// remains (#16573, #19569): a percent-escaped token such
 // as %2B%2F%3D is NOT a specifier — renderGenericURL transmits unknown
 // %x verbatim, so the escaped credential goes out unchanged in
-// cleartext. A keyless query component counts as literal only when it
+// cleartext. Likewise nothing expands {{...}}; renderGenericURL transmits
+// braces and enclosed bytes verbatim, so {{SECRET}} is literal (#19569). A keyless query component counts as literal only when it
 // contains such an escaped/unknown '%' sequence (?%2B%2F%3D carries the
 // escaped token with no key at all); a plain keyless flag (?flag) is a
 // pinned value-less control and stays unflagged. Bare path segments
@@ -133,24 +134,18 @@ func DDNSTemplateCarriesLiteralToken(tmpl string) bool {
 }
 
 // ddnsTemplateValueHasLiteral reports whether a template value carries any
-// literal byte after removing recognised specifiers and placeholders.
-// Recognised specifiers are %h, %i, %u, %p and %% (renderGenericURL).
-// Any other %x — including percent-escapes such as %2B/%2F/%3D and a
-// trailing '%' — is transmitted verbatim, hence literal. An unterminated
-// "{{" is transmitted verbatim too, hence literal; a terminated
-// "{{...}}" placeholder (through the first "}}") is not.
+// literal byte after removing recognised renderGenericURL specifiers.
+// Recognised specifiers are %h, %i, %u, %p and %% (pkg/ddns renderGenericURL).
+// Any other byte — including unknown %x sequences, percent-escapes such as
+// %2B/%2F/%3D, a trailing '%', and brace-wrapped values such as "{{SECRET}}"
+// (nothing expands "{{...}}"; renderGenericURL transmits braces and their
+// contents verbatim, #19569) — is transmitted verbatim, hence literal.
 func ddnsTemplateValueHasLiteral(v string) bool {
 	for i := 0; i < len(v); {
 		if v[i] == '%' && i+1 < len(v) {
 			switch v[i+1] {
 			case 'h', 'i', 'u', 'p', '%':
 				i += 2
-				continue
-			}
-		}
-		if v[i] == '{' && i+1 < len(v) && v[i+1] == '{' {
-			if end := strings.Index(v[i+2:], "}}"); end >= 0 {
-				i += 2 + end + 2
 				continue
 			}
 		}

@@ -16,8 +16,9 @@ import (
 // config.DDNSTemplateCarriesLiteralToken is the one detector:
 // percent-escaped literal values (%2B/%2F/%3D etc.) and percent-escaped
 // keyless query components must refuse a non-loopback http:// generic
-// template at construction AND issuance, while specifier-only,
-// placeholder-only, https and loopback http templates still work.
+// template at construction AND issuance, while specifier-only, https, and
+// loopback http templates still work (#19569 removed the non-existent
+// {{...}} placeholder exemption).
 //
 // RED-on-revert: restore the '%'-free isLiteral predicate (and the
 // '='-only query scan) and every probe below constructs clean.
@@ -66,8 +67,6 @@ func TestDDNS16573GenericSpecifierOnlyControlsConstruct(t *testing.T) {
 		"http://host.example/upd?host=%h&ip=%i",
 		"http://host.example/upd?lit=%%",
 		"http://host.example/upd?x=%h%i%%",
-		"http://host.example/upd?x={{token}}",
-		"http://host.example/upd?x=%h{{token}}%i",
 		"http://host.example/upd?flag=&ip=%i",
 		"http://host.example/upd?flag&ip=%i",
 		"http://host.example/upd?ip=%i&",

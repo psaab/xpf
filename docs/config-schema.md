@@ -13777,8 +13777,11 @@ reserved for whole-dataplane selection where a rewrite shim
     That validator is deliberately TEMPLATE-AWARE and string-based (not
     `net/url`): it extracts the scheme + host and tolerates the inadyn
     `%h/%i/%u/%p` specifiers (including a credential in the userinfo, e.g.
-    `https://user:%p@host/upd`, which would make `url.Parse` fail) and `{{...}}`
-    placeholders in the rest of the URL — same rationale as `RedactURL` (#2781).
+    `https://user:%p@host/upd`, which would make `url.Parse` fail) in the rest
+    of the URL — same rationale as `RedactURL` (#2781). Nothing expands
+    `{{...}}` placeholders; `renderGenericURL` transmits braces verbatim, so
+    brace-wrapped values are treated as literal tokens by the plaintext-HTTP
+    credential gate (#19569).
     Both the commit mirror and the runtime gate `TrimSpace` the template before
     validating so they stay byte-for-byte in lockstep (a leading-whitespace
     template must not warn while the runtime trims+accepts it). The malformed

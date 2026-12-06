@@ -46,11 +46,17 @@ var DDNSPlaintextVectors = []DDNSPlaintextVector{
 	{Template: "http://host.example/upd?p=LITERALP", CredentialBearing: true, LiteralToken: true},
 	{Template: "http://host.example/upd?foo=LITERALBAR", CredentialBearing: true, LiteralToken: true},
 	{Template: "http://host.example/upd?hostname=%h&myip=%i&token=LITERALTOKEN", CredentialBearing: true, LiteralToken: true},
+	// Brace-wrapped literal values (#19569): nothing expands {{...}};
+	// renderGenericURL transmits braces and inner bytes verbatim.
+	{Template: "http://host.example/upd?token={{LITERALTOKEN}}", CredentialBearing: true, LiteralToken: true},
+	{Template: "http://host.example/upd?x=%h{{LITERALTOKEN}}%i", CredentialBearing: true, LiteralToken: true},
+	{Template: "http://host.example/update/token={{SECRET}}", CredentialBearing: true, LiteralToken: true},
 	// Literal authority userinfo: credential-bearing, but no literal
 	// query/path token (the query is specifier-only).
 	{Template: "http://user:pass@host.example/upd?ip=%i", CredentialBearing: true, LiteralToken: false},
 	// Controls.
 	{Template: "https://host.example/upd?token=LITERALTOKEN", CredentialBearing: true, LiteralToken: true},
+	{Template: "https://host.example/upd?token={{LITERALTOKEN}}", CredentialBearing: true, LiteralToken: true},
 	{Template: "http://host.example/upd?ip=%i&hostname=%h", CredentialBearing: false, LiteralToken: false},
 	{Template: "http://host.example/upd?flag&ip=%i", CredentialBearing: false, LiteralToken: false},
 	{Template: "http://host.example/update/SECRET", CredentialBearing: false, LiteralToken: false},
