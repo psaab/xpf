@@ -445,7 +445,9 @@ type SessionEntry struct {
 //   - Offset mode (default): Total/Limit/Offset describe a best-effort
 //     limit/offset window over a live map traversal.
 //   - Cursor mode (page_size>0): PageSize and NextPageToken describe a
-//     stable cursor page; an empty NextPageToken marks the last page.
+//     cursor page; an empty NextPageToken marks the last page. If the cursor
+//     key expires before the next page is requested, the endpoint returns
+//     HTTP 410 Gone instead of restarting from bucket 0 (#19275).
 //     Total is omitted in cursor mode (it would require a full scan).
 type SessionListResponse struct {
 	Total int `json:"total"`

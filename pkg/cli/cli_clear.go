@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -327,6 +328,10 @@ func (b *cliClearBatchV4) deleteAll(c *CLI, agg *sessionClearErrors) (deleted, r
 	return deleted, removed
 }
 
+// maxCLIClearCursorExpiredRetries bounds consecutive zero-progress retries when
+// a filtered clear's live anchor expires concurrently (#19275).
+const maxCLIClearCursorExpiredRetries = 8
+
 // clearFilteredV4Bounded deletes every matching v4 session (plus companions)
 // while holding at most O(cliClearFilteredBatch) keys. Cursor primary
 // (IterateSessionsFrom from a live anchor, one O(N) pass, deferred anchor
@@ -341,6 +346,7 @@ func clearFilteredV4Bounded(c *CLI, f *sessionFilter, agg *sessionClearErrors) i
 	cur, prev := &a, &b
 	prevValid := false
 	var cursor *dataplane.SessionKey
+	expiredRetries := 0
 	for {
 		cur.reset()
 		iterErr := iterDP.IterateSessionsFrom(cursor, func(key dataplane.SessionKey, val dataplane.SessionValue) bool {
@@ -352,6 +358,42 @@ func clearFilteredV4Bounded(c *CLI, f *sessionFilter, agg *sessionClearErrors) i
 			}
 			return !cur.collect(key, val)
 		})
+		if errors.Is(iterErr, dataplane.ErrSessionCursorExpired) {
+			if cliClearBatchObserver != nil && len(cur.fwd) > 0 {
+				cliClearBatchObserver(len(cur.fwd))
+			}
+			attempted := 0
+			removed := 0
+			if prevValid {
+				attempted += len(prev.fwd)
+				d, r := prev.deleteAll(c, agg)
+				deleted += d
+				removed += r
+				prevValid = false
+			}
+			if len(cur.fwd) > 0 {
+				attempted += len(cur.fwd)
+				d, r := cur.deleteAll(c, agg)
+				deleted += d
+				removed += r
+			}
+			if attempted > 0 && removed == 0 {
+				agg.add("v4 iterate", iterErr)
+				return deleted
+			}
+			if removed > 0 {
+				expiredRetries = 0
+			} else {
+				expiredRetries++
+				if expiredRetries >= maxCLIClearCursorExpiredRetries {
+					agg.add("v4 iterate", iterErr)
+					return deleted
+				}
+			}
+			cursor = nil
+			continue
+		}
+		expiredRetries = 0
 		agg.add("v4 iterate", iterErr)
 		if cliClearBatchObserver != nil {
 			cliClearBatchObserver(len(cur.fwd))
@@ -472,6 +514,7 @@ func clearFilteredV6Bounded(c *CLI, f *sessionFilter, agg *sessionClearErrors) i
 	cur, prev := &a, &b
 	prevValid := false
 	var cursor *dataplane.SessionKeyV6
+	expiredRetries := 0
 	for {
 		cur.reset()
 		iterErr := iterDP.IterateSessionsV6From(cursor, func(key dataplane.SessionKeyV6, val dataplane.SessionValueV6) bool {
@@ -483,6 +526,42 @@ func clearFilteredV6Bounded(c *CLI, f *sessionFilter, agg *sessionClearErrors) i
 			}
 			return !cur.collect(key, val)
 		})
+		if errors.Is(iterErr, dataplane.ErrSessionCursorExpired) {
+			if cliClearBatchObserver != nil && len(cur.fwd) > 0 {
+				cliClearBatchObserver(len(cur.fwd))
+			}
+			attempted := 0
+			removed := 0
+			if prevValid {
+				attempted += len(prev.fwd)
+				d, r := prev.deleteAll(c, agg)
+				deleted += d
+				removed += r
+				prevValid = false
+			}
+			if len(cur.fwd) > 0 {
+				attempted += len(cur.fwd)
+				d, r := cur.deleteAll(c, agg)
+				deleted += d
+				removed += r
+			}
+			if attempted > 0 && removed == 0 {
+				agg.add("v6 iterate", iterErr)
+				return deleted
+			}
+			if removed > 0 {
+				expiredRetries = 0
+			} else {
+				expiredRetries++
+				if expiredRetries >= maxCLIClearCursorExpiredRetries {
+					agg.add("v6 iterate", iterErr)
+					return deleted
+				}
+			}
+			cursor = nil
+			continue
+		}
+		expiredRetries = 0
 		agg.add("v6 iterate", iterErr)
 		if cliClearBatchObserver != nil {
 			cliClearBatchObserver(len(cur.fwd))

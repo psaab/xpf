@@ -183,6 +183,13 @@ func haStateFromActive(active bool) string {
 // no_enrich is set, and computes the exact Total with a cancellation-sampled
 // count-only scan shared by the filtered and unfiltered cases.
 //
+// If the cursor key encoded in page_token (or a live mid-walk anchor) has
+// expired from the BPF hash map, IterateSessions[V6]From returns
+// dataplane.ErrSessionCursorExpired rather than silently restarting from
+// bucket 0; getSessionsCursor maps that sentinel to codes.FailedPrecondition
+// so callers restart pagination instead of receiving duplicate rows or looping
+// indefinitely (#19275).
+//
 // The cursor-iteration provider interface (sessionCursorIterator)
 // lives in runtime.go alongside grpcRuntime and the userspace
 // provider probes; we fall through to the legacy full-table scan
@@ -293,6 +300,9 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 			if errors.Is(err, dpuserspace.ErrCursorIterationUnsupported) {
 				return s.getSessionsLegacy(ctx, req)
 			}
+			if errors.Is(err, dataplane.ErrSessionCursorExpired) {
+				return nil, status.Errorf(codes.FailedPrecondition, "v4 session page_token cursor expired; restart pagination: %v", err)
+			}
 			return nil, status.Errorf(codes.Internal, "v4 session iteration: %v", err)
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -350,6 +360,9 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 			}
 			if errors.Is(err, dpuserspace.ErrCursorIterationUnsupported) {
 				return s.getSessionsLegacy(ctx, req)
+			}
+			if errors.Is(err, dataplane.ErrSessionCursorExpired) {
+				return nil, status.Errorf(codes.FailedPrecondition, "v6 session page_token cursor expired; restart pagination: %v", err)
 			}
 			return nil, status.Errorf(codes.Internal, "v6 session iteration: %v", err)
 		}
@@ -1562,27 +1575,38 @@ func (b *clearBatchV4) collect(key dataplane.SessionKey, val dataplane.SessionVa
 	return len(b.fwd) >= clearFilteredBatch
 }
 
+// maxClearCursorExpiredRetries bounds consecutive zero-progress retries when a
+// filtered clear's live anchor expires concurrently (#19275). When deletes
+// remove keys (forward progress), the counter resets so a large clear always
+// drains cleanly; only persistent zero-progress expiry stops and surfaces the
+// error.
+const maxClearCursorExpiredRetries = 8
+
 // deleteAll deletes the collected forward keys (counting successes) and reverse
 // companions, aggregating failures exactly as the
 // pre-#5454 inline path did (a benign ErrKeyNotExist on the computed reverse
-// companion of a NAT'd session is not a failure — #2468). Returns the
-// number of forward sessions successfully deleted.
-func (b *clearBatchV4) deleteAll(s *Server, agg *clearErrors) int {
-	deleted := 0
+// companion of a NAT'd session is not a failure — #2468). Returns deleted
+// (forward keys removed by this call) and removed (deleted plus already-gone
+// forward keys, measuring forward progress when a cursor expires concurrently).
+func (b *clearBatchV4) deleteAll(s *Server, agg *clearErrors) (deleted, removed int) {
 	for _, key := range b.fwd {
 		err := s.dp.DeleteSession(key)
 		if err == nil {
 			deleted++
+			removed++
 			continue
 		}
 		// A forward key already gone is benign here (GC race / anchor-restart
 		// re-collect — see addExceptNotFound): not our delete, not a failure.
 		agg.addExceptNotFound("v4 forward delete", err)
+		if dataplane.IsKeyNotFound(err) {
+			removed++
+		}
 	}
 	for _, key := range b.rev {
 		agg.addExceptNotFound("v4 reverse delete", s.dp.DeleteSession(key))
 	}
-	return deleted
+	return deleted, removed
 }
 
 // clearFilteredSessionsV4 deletes every v4 session matching filter, plus each
@@ -1618,10 +1642,12 @@ func (s *Server) clearFilteredSessionsV4(ctx context.Context, filter *sessionFil
 	cur, prev := &a, &b
 	prevValid := false // prev holds the previous chunk, deferred for delete
 	var cursor *dataplane.SessionKey
+	expiredRetries := 0
 	for {
 		if ctx.Err() != nil {
 			if prevValid {
-				deleted += prev.deleteAll(s, agg)
+				d, _ := prev.deleteAll(s, agg)
+				deleted += d
 			}
 			agg.add("v4 clear canceled", ctx.Err())
 			return deleted
@@ -1640,6 +1666,49 @@ func (s *Server) clearFilteredSessionsV4(ctx context.Context, filter *sessionFil
 			}
 			return !cur.collect(key, val) // stop once the chunk is full
 		})
+		if errors.Is(iterErr, dataplane.ErrSessionCursorExpired) {
+			// Live anchor (or mid-walk anchor) expired concurrently (#19275).
+			// Drain collected chunks so the map shrinks, then reset cursor=nil
+			// and continue clearing remaining matches instead of failing.
+			if clearFilteredBatchObserver != nil && len(cur.fwd) > 0 {
+				clearFilteredBatchObserver(len(cur.fwd))
+			}
+			attempted := 0
+			removed := 0
+			if prevValid {
+				attempted += len(prev.fwd)
+				d, r := prev.deleteAll(s, agg)
+				deleted += d
+				removed += r
+				prevValid = false
+			}
+			if len(cur.fwd) > 0 {
+				attempted += len(cur.fwd)
+				d, r := cur.deleteAll(s, agg)
+				deleted += d
+				removed += r
+			}
+			if canceled {
+				agg.add("v4 clear canceled", ctx.Err())
+				return deleted
+			}
+			if attempted > 0 && removed == 0 {
+				agg.add("v4 iterate", iterErr)
+				return deleted
+			}
+			if removed > 0 {
+				expiredRetries = 0
+			} else {
+				expiredRetries++
+				if expiredRetries >= maxClearCursorExpiredRetries {
+					agg.add("v4 iterate", iterErr)
+					return deleted
+				}
+			}
+			cursor = nil
+			continue
+		}
+		expiredRetries = 0
 		agg.add("v4 iterate", iterErr)
 		if clearFilteredBatchObserver != nil {
 			clearFilteredBatchObserver(len(cur.fwd))
@@ -1647,12 +1716,14 @@ func (s *Server) clearFilteredSessionsV4(ctx context.Context, filter *sessionFil
 		// The previous chunk's anchor stayed live through this iterate (we
 		// resumed from it), so it is safe to delete now that the call returned.
 		if prevValid {
-			deleted += prev.deleteAll(s, agg)
+			d, _ := prev.deleteAll(s, agg)
+			deleted += d
 			prevValid = false
 		}
 		full := len(cur.fwd) >= clearFilteredBatch && iterErr == nil && !canceled
 		if !full {
-			deleted += cur.deleteAll(s, agg)
+			d, _ := cur.deleteAll(s, agg)
+			deleted += d
 			if canceled {
 				agg.add("v4 clear canceled", ctx.Err())
 			}
@@ -1696,7 +1767,8 @@ func (s *Server) clearFilteredSessionsV4Rescan(ctx context.Context, filter *sess
 		if len(b.fwd) == 0 {
 			return deleted
 		}
-		deleted += b.deleteAll(s, agg)
+		d, _ := b.deleteAll(s, agg)
+		deleted += d
 		// A short chunk (or an iterate error) means the scan reached the end.
 		if len(b.fwd) < clearFilteredBatch || iterErr != nil {
 			return deleted
@@ -1723,21 +1795,24 @@ func (b *clearBatchV6) collect(key dataplane.SessionKeyV6, val dataplane.Session
 	return len(b.fwd) >= clearFilteredBatch
 }
 
-func (b *clearBatchV6) deleteAll(s *Server, agg *clearErrors) int {
-	deleted := 0
+func (b *clearBatchV6) deleteAll(s *Server, agg *clearErrors) (deleted, removed int) {
 	for _, key := range b.fwd {
 		err := s.dp.DeleteSessionV6(key)
 		if err == nil {
 			deleted++
+			removed++
 			continue
 		}
 		// Already-gone forward key is benign here (see clearBatchV4.deleteAll).
 		agg.addExceptNotFound("v6 forward delete", err)
+		if dataplane.IsKeyNotFound(err) {
+			removed++
+		}
 	}
 	for _, key := range b.rev {
 		agg.addExceptNotFound("v6 reverse delete", s.dp.DeleteSessionV6(key))
 	}
-	return deleted
+	return deleted, removed
 }
 
 // clearFilteredSessionsV6 is the IPv6 analogue of clearFilteredSessionsV4; see
@@ -1752,10 +1827,12 @@ func (s *Server) clearFilteredSessionsV6(ctx context.Context, filter *sessionFil
 	cur, prev := &a, &b
 	prevValid := false
 	var cursor *dataplane.SessionKeyV6
+	expiredRetries := 0
 	for {
 		if ctx.Err() != nil {
 			if prevValid {
-				deleted += prev.deleteAll(s, agg)
+				d, _ := prev.deleteAll(s, agg)
+				deleted += d
 			}
 			agg.add("v6 clear canceled", ctx.Err())
 			return deleted
@@ -1774,17 +1851,62 @@ func (s *Server) clearFilteredSessionsV6(ctx context.Context, filter *sessionFil
 			}
 			return !cur.collect(key, val)
 		})
+		if errors.Is(iterErr, dataplane.ErrSessionCursorExpired) {
+			// Live anchor (or mid-walk anchor) expired concurrently (#19275).
+			// Drain collected chunks so the map shrinks, then reset cursor=nil
+			// and continue clearing remaining matches instead of failing.
+			if clearFilteredBatchObserver != nil && len(cur.fwd) > 0 {
+				clearFilteredBatchObserver(len(cur.fwd))
+			}
+			attempted := 0
+			removed := 0
+			if prevValid {
+				attempted += len(prev.fwd)
+				d, r := prev.deleteAll(s, agg)
+				deleted += d
+				removed += r
+				prevValid = false
+			}
+			if len(cur.fwd) > 0 {
+				attempted += len(cur.fwd)
+				d, r := cur.deleteAll(s, agg)
+				deleted += d
+				removed += r
+			}
+			if canceled {
+				agg.add("v6 clear canceled", ctx.Err())
+				return deleted
+			}
+			if attempted > 0 && removed == 0 {
+				agg.add("v6 iterate", iterErr)
+				return deleted
+			}
+			if removed > 0 {
+				expiredRetries = 0
+			} else {
+				expiredRetries++
+				if expiredRetries >= maxClearCursorExpiredRetries {
+					agg.add("v6 iterate", iterErr)
+					return deleted
+				}
+			}
+			cursor = nil
+			continue
+		}
+		expiredRetries = 0
 		agg.add("v6 iterate", iterErr)
 		if clearFilteredBatchObserver != nil {
 			clearFilteredBatchObserver(len(cur.fwd))
 		}
 		if prevValid {
-			deleted += prev.deleteAll(s, agg)
+			d, _ := prev.deleteAll(s, agg)
+			deleted += d
 			prevValid = false
 		}
 		full := len(cur.fwd) >= clearFilteredBatch && iterErr == nil && !canceled
 		if !full {
-			deleted += cur.deleteAll(s, agg)
+			d, _ := cur.deleteAll(s, agg)
+			deleted += d
 			if canceled {
 				agg.add("v6 clear canceled", ctx.Err())
 			}
@@ -1821,7 +1943,8 @@ func (s *Server) clearFilteredSessionsV6Rescan(ctx context.Context, filter *sess
 		if len(b.fwd) == 0 {
 			return deleted
 		}
-		deleted += b.deleteAll(s, agg)
+		d, _ := b.deleteAll(s, agg)
+		deleted += d
 		if len(b.fwd) < clearFilteredBatch || iterErr != nil {
 			return deleted
 		}

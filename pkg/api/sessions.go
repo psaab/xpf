@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -303,12 +304,14 @@ func (s *Server) sessionsOffset(w http.ResponseWriter, r *http.Request, q *sessi
 // sessionsCursor serves cursor-based pagination using the same stable
 // page_token machinery as gRPC: it iterates v4 then v6 from the cursor,
 // emitting up to page_size matching rows and a next_page_token that resumes
-// exactly after the last row. Because IterateSessionsFrom resumes AFTER the
-// cursor key, pages never skip or duplicate rows across map mutation the way
-// the offset path can (#3421 H4). Rows use the SAME #3419 enrichment +
-// reverse-counter merge as the offset path, so cursor and offset modes
-// report identical rows and counters. An iterator error fails the request
-// (#2469).
+// exactly after the last row. Because IterateSessionsFrom verifies the cursor
+// key and refuses to fall back to bucket 0 when it has expired, pages never
+// silently restart or duplicate rows across map mutation (#3421 H4, #19275);
+// if the cursor key (or a live mid-walk anchor) expires before completion,
+// sessionsCursor fails closed with HTTP 410 Gone so callers restart pagination.
+// Rows use the SAME #3419 enrichment + reverse-counter merge as the offset
+// path, so cursor and offset modes report identical rows and counters. Any
+// other iterator error fails the request with HTTP 500 (#2469).
 func (s *Server) sessionsCursor(w http.ResponseWriter, r *http.Request, iterDP sessionCursorIterator, q *sessionQuery, view sessionView, pageSize int) {
 	startV4 := true
 	startV6 := false
@@ -377,6 +380,10 @@ func (s *Server) sessionsCursor(w http.ResponseWriter, r *http.Request, iterDP s
 			lastV4 = key
 			return true
 		}); err != nil {
+			if errors.Is(err, dataplane.ErrSessionCursorExpired) {
+				writeError(w, http.StatusGone, "session page_token cursor expired; restart pagination")
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "iterate sessions: "+err.Error())
 			return
 		}
@@ -416,6 +423,10 @@ func (s *Server) sessionsCursor(w http.ResponseWriter, r *http.Request, iterDP s
 			lastV6 = key
 			return true
 		}); err != nil {
+			if errors.Is(err, dataplane.ErrSessionCursorExpired) {
+				writeError(w, http.StatusGone, "session page_token cursor expired; restart pagination")
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "iterate sessions_v6: "+err.Error())
 			return
 		}

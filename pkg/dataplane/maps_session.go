@@ -140,9 +140,219 @@ func (m *Manager) IterateSessionsV6(fn func(SessionKeyV6, SessionValueV6) bool) 
 	return iter.Err()
 }
 
-// IterateSessionsFrom iterates v4 session entries starting after cursorKey.
-// If cursorKey is nil, iteration starts from the beginning.
-// fn returns false to stop iteration.
+// ErrSessionCursorExpired is returned by IterateSessionsFrom and
+// IterateSessionsV6From when the caller's cursor key (or a live mid-walk
+// anchor key) is no longer present in the BPF hash map, or cannot be advanced
+// without risking a Linux htab_map_get_next_key restart from bucket 0.
+//
+// On a BPF_MAP_TYPE_HASH map, BPF_MAP_GET_NEXT_KEY on an absent key falls
+// through to find_first_elem and silently restarts iteration from bucket 0,
+// duplicating previously yielded rows and potentially preventing paginated
+// consumers from ever terminating (#19275). Returning this sentinel lets API
+// surfaces fail closed (gRPC FailedPrecondition / REST 410 Gone) and lets
+// bounded filtered-clear walkers intentionally delete progress and rescan from
+// the start.
+var ErrSessionCursorExpired = errors.New("session cursor expired")
+
+// maxSessionCursorMissRetries bounds consecutive Lookup-miss retries from the
+// same anchor (or from nil before the first yielded entry) so extreme
+// concurrent churn cannot spin unboundedly inside a single cursor walk.
+const maxSessionCursorMissRetries = 64
+
+// sessionHashMap is the subset of *ebpf.Map used by IterateSessionsFrom and
+// IterateSessionsV6From. Keeping the cursor walk on this interface lets unit
+// tests deterministically exercise kernel htab_map_get_next_key bucket-0
+// restart races in unprivileged environments while production passes the real
+// *ebpf.Map directly.
+type sessionHashMap interface {
+	Lookup(key, valueOut interface{}) error
+	NextKey(key, nextKeyOut interface{}) error
+}
+
+// advanceSessionFromAnchor advances strictly after a known-present anchor key
+// and re-verifies anchor presence + session identity afterwards so a
+// concurrent deletion between Lookup and NextKey cannot silently wrap
+// htab_map_get_next_key back to bucket 0.
+func advanceSessionFromAnchor[K comparable, BV any](
+	sm sessionHashMap,
+	mapName string,
+	anchor K,
+	anchorID, anchorCreated uint64,
+	identity func(*BV) (uint64, uint64),
+	nextOut *K,
+) (bool, error) {
+	if err := sm.NextKey(&anchor, nextOut); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil // end of map
+		}
+		return false, fmt.Errorf("%s NextKey: %w", mapName, err)
+	}
+	if *nextOut == anchor {
+		return false, ErrSessionCursorExpired
+	}
+	var probe BV
+	if err := sm.Lookup(&anchor, &probe); err != nil {
+		if IsKeyNotFound(err) {
+			return false, ErrSessionCursorExpired
+		}
+		return false, fmt.Errorf("%s cursor lookup: %w", mapName, err)
+	}
+	probeID, probeCreated := identity(&probe)
+	if probeID != anchorID || probeCreated != anchorCreated {
+		return false, ErrSessionCursorExpired
+	}
+	return true, nil
+}
+
+// iterateSessionsFromMap walks a BPF hash session map starting strictly after
+// cursorKey (or from the beginning when cursorKey is nil) without ever passing
+// a known-absent key to BPF_MAP_GET_NEXT_KEY or allowing an expired cursor /
+// vanished mid-walk anchor to silently restart iteration from bucket 0 (#19275).
+func iterateSessionsFromMap[K comparable, BV any, V any](
+	sm sessionHashMap,
+	mapName string,
+	cursorKey *K,
+	identity func(*BV) (uint64, uint64),
+	convert func(*BV) V,
+	fn func(K, V) bool,
+) error {
+	var curKey K
+	var anchor K
+	var anchorID, anchorCreated uint64
+	hasAnchor := false
+
+	if cursorKey != nil {
+		// O(1) hash lookup before NextKey: if cursorKey already expired, fail
+		// immediately instead of triggering htab_map_get_next_key's
+		// find_first_elem scan from bucket 0.
+		var cursorVal BV
+		if err := sm.Lookup(cursorKey, &cursorVal); err != nil {
+			if IsKeyNotFound(err) {
+				return ErrSessionCursorExpired
+			}
+			return fmt.Errorf("%s cursor lookup: %w", mapName, err)
+		}
+		anchor = *cursorKey
+		anchorID, anchorCreated = identity(&cursorVal)
+		hasAnchor = true
+
+		hasNext, err := advanceSessionFromAnchor(sm, mapName, anchor, anchorID, anchorCreated, identity, &curKey)
+		if err != nil {
+			return err
+		}
+		if !hasNext {
+			return nil // cursor is at the end of the map
+		}
+	} else {
+		if err := sm.NextKey(nil, &curKey); err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				return nil // empty map
+			}
+			return fmt.Errorf("%s NextKey: %w", mapName, err)
+		}
+	}
+
+	missRetries := 0
+	for {
+		var val BV
+		if err := sm.Lookup(&curKey, &val); err != nil {
+			if !IsKeyNotFound(err) {
+				return fmt.Errorf("%s Lookup: %w", mapName, err)
+			}
+			// curKey disappeared between NextKey and Lookup. NEVER call
+			// sm.NextKey(curKey, ...) on a key that just failed Lookup: on a
+			// BPF hash map that is guaranteed to restart from bucket 0.
+			missRetries++
+			if missRetries > maxSessionCursorMissRetries {
+				return ErrSessionCursorExpired
+			}
+			if !hasAnchor {
+				// No cursor was supplied and zero rows have been yielded yet,
+				// so retrying from nil yields the new first element with zero
+				// duplicates.
+				var retry K
+				if err := sm.NextKey(nil, &retry); err != nil {
+					if errors.Is(err, ebpf.ErrKeyNotExist) {
+						return nil
+					}
+					return fmt.Errorf("%s NextKey: %w", mapName, err)
+				}
+				curKey = retry
+				continue
+			}
+			// Re-verify our last live anchor and advance from it instead.
+			var anchorVal BV
+			if err := sm.Lookup(&anchor, &anchorVal); err != nil {
+				if IsKeyNotFound(err) {
+					return ErrSessionCursorExpired
+				}
+				return fmt.Errorf("%s cursor lookup: %w", mapName, err)
+			}
+			id, created := identity(&anchorVal)
+			if id != anchorID || created != anchorCreated {
+				return ErrSessionCursorExpired
+			}
+			var retry K
+			hasNext, err := advanceSessionFromAnchor(sm, mapName, anchor, anchorID, anchorCreated, identity, &retry)
+			if err != nil {
+				return err
+			}
+			if !hasNext {
+				return nil
+			}
+			if retry == curKey {
+				return ErrSessionCursorExpired
+			}
+			curKey = retry
+			continue
+		}
+
+		missRetries = 0
+		curID, curCreated := identity(&val)
+
+		// Advance while curKey is known present (before fn runs enrichment
+		// syscalls), minimizing the concurrent-expiry window. Only surface an
+		// advance error if fn asks to continue walking.
+		var next K
+		hasNext, advanceErr := advanceSessionFromAnchor(sm, mapName, curKey, curID, curCreated, identity, &next)
+
+		if !fn(curKey, convert(&val)) {
+			return nil
+		}
+		if advanceErr != nil {
+			return advanceErr
+		}
+		if !hasNext {
+			return nil
+		}
+		anchor = curKey
+		anchorID, anchorCreated = curID, curCreated
+		hasAnchor = true
+		curKey = next
+	}
+}
+
+func bpfSessionV4Identity(v *bpfSessionValue) (uint64, uint64) {
+	return v.SessionID, v.Created
+}
+
+func bpfSessionV4Convert(v *bpfSessionValue) SessionValue {
+	return v.sessionValue()
+}
+
+func bpfSessionV6Identity(v *bpfSessionValueV6) (uint64, uint64) {
+	return v.SessionID, v.Created
+}
+
+func bpfSessionV6Convert(v *bpfSessionValueV6) SessionValueV6 {
+	return v.sessionValue()
+}
+
+// IterateSessionsFrom iterates v4 session entries starting strictly after
+// cursorKey. If cursorKey is nil, iteration starts from the beginning.
+// fn returns false to stop iteration. Returns ErrSessionCursorExpired if
+// cursorKey (or a live mid-walk anchor) is no longer present in the map,
+// preventing a silent BPF hash-map restart from bucket 0 (#19275).
 func (m *Manager) IterateSessionsFrom(cursorKey *SessionKey, fn func(SessionKey, SessionValue) bool) error {
 	sm, present, st := m.lookupMapLocked("sessions")
 	if st == registryFresh {
@@ -151,52 +361,14 @@ func (m *Manager) IterateSessionsFrom(cursorKey *SessionKey, fn func(SessionKey,
 	if !present {
 		return fmt.Errorf("sessions map not found")
 	}
-
-	var nextKey SessionKey
-	var startKey interface{} = cursorKey
-	if cursorKey == nil {
-		startKey = nil
-	}
-
-	// Get the first key to iterate from.
-	if err := sm.NextKey(startKey, &nextKey); err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return nil // no entries or cursor at end
-		}
-		return fmt.Errorf("sessions NextKey: %w", err)
-	}
-
-	for {
-		var val bpfSessionValue
-		if err := sm.Lookup(nextKey, &val); err != nil {
-			// Entry may have been deleted between NextKey and Lookup; skip.
-			var next SessionKey
-			if err := sm.NextKey(nextKey, &next); err != nil {
-				if errors.Is(err, ebpf.ErrKeyNotExist) {
-					return nil
-				}
-				return fmt.Errorf("sessions NextKey: %w", err)
-			}
-			nextKey = next
-			continue
-		}
-		if !fn(nextKey, val.sessionValue()) {
-			return nil
-		}
-		var next SessionKey
-		if err := sm.NextKey(nextKey, &next); err != nil {
-			if errors.Is(err, ebpf.ErrKeyNotExist) {
-				return nil // end of map
-			}
-			return fmt.Errorf("sessions NextKey: %w", err)
-		}
-		nextKey = next
-	}
+	return iterateSessionsFromMap(sm, "sessions", cursorKey, bpfSessionV4Identity, bpfSessionV4Convert, fn)
 }
 
-// IterateSessionsV6From iterates v6 session entries starting after cursorKey.
-// If cursorKey is nil, iteration starts from the beginning.
-// fn returns false to stop iteration.
+// IterateSessionsV6From iterates v6 session entries starting strictly after
+// cursorKey. If cursorKey is nil, iteration starts from the beginning.
+// fn returns false to stop iteration. Returns ErrSessionCursorExpired if
+// cursorKey (or a live mid-walk anchor) is no longer present in the map,
+// preventing a silent BPF hash-map restart from bucket 0 (#19275).
 func (m *Manager) IterateSessionsV6From(cursorKey *SessionKeyV6, fn func(SessionKeyV6, SessionValueV6) bool) error {
 	sm, present, st := m.lookupMapLocked("sessions_v6")
 	if st == registryFresh {
@@ -205,45 +377,7 @@ func (m *Manager) IterateSessionsV6From(cursorKey *SessionKeyV6, fn func(Session
 	if !present {
 		return fmt.Errorf("sessions_v6 map not found")
 	}
-
-	var nextKey SessionKeyV6
-	var startKey interface{} = cursorKey
-	if cursorKey == nil {
-		startKey = nil
-	}
-
-	if err := sm.NextKey(startKey, &nextKey); err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return nil
-		}
-		return fmt.Errorf("sessions_v6 NextKey: %w", err)
-	}
-
-	for {
-		var val bpfSessionValueV6
-		if err := sm.Lookup(nextKey, &val); err != nil {
-			var next SessionKeyV6
-			if err := sm.NextKey(nextKey, &next); err != nil {
-				if errors.Is(err, ebpf.ErrKeyNotExist) {
-					return nil
-				}
-				return fmt.Errorf("sessions_v6 NextKey: %w", err)
-			}
-			nextKey = next
-			continue
-		}
-		if !fn(nextKey, val.sessionValue()) {
-			return nil
-		}
-		var next SessionKeyV6
-		if err := sm.NextKey(nextKey, &next); err != nil {
-			if errors.Is(err, ebpf.ErrKeyNotExist) {
-				return nil
-			}
-			return fmt.Errorf("sessions_v6 NextKey: %w", err)
-		}
-		nextKey = next
-	}
+	return iterateSessionsFromMap(sm, "sessions_v6", cursorKey, bpfSessionV6Identity, bpfSessionV6Convert, fn)
 }
 
 // BatchIterateSessions iterates sessions using batch lookup for reduced
