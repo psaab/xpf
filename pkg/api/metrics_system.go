@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -396,25 +397,97 @@ func (c *xpfCollector) collectSystemMetrics(ch chan<- prometheus.Metric) {
 		}
 	}
 
-	// CPU usage from /proc/stat: report the inter-scrape delta, NOT the
-	// since-boot cumulative average (#4707). The counters in /proc/stat are
-	// monotonic-since-boot, so dividing them directly yields a lifetime
-	// average that barely moves once uptime is high. c.updateCPUUtilization
-	// folds this sample into the collector's running state and returns the
-	// (busyΔ/totalΔ) utilization to emit; it reports emit=false on the first
-	// scrape (no predecessor) so no bogus value is published.
-	if f, err := os.Open("/proc/stat"); err == nil {
-		defer f.Close()
-		scanner := bufio.NewScanner(f)
-		if scanner.Scan() {
-			if cur, ok := parseProcStatCPU(scanner.Text()); ok {
-				if userPct, systemPct, emit := c.updateCPUUtilization(cur, float64(runtime.NumCPU())); emit {
-					c.emitConstMetric(ch, c.sysCPUUser, prometheus.GaugeValue, userPct)
-					c.emitConstMetric(ch, c.sysCPUSystem, prometheus.GaugeValue, systemPct)
-				}
-			}
+	// CPU usage from /proc/stat: report the bounded-window utilization delta,
+	// NOT the since-boot cumulative average (#4707), and decouple sampling from
+	// closely spaced multi-scraper bursts (#19505). sampleCPUUtilization
+	// serializes /proc/stat reads under c.cpuMu, holds the cached utilization
+	// within the minimum interval/tick window, and reports emit=false until a
+	// valid window has completed.
+	if userPct, systemPct, emit := c.sampleCPUUtilization(
+		readProcStatCPU, time.Now, float64(runtime.NumCPU()),
+	); emit {
+		c.emitConstMetric(ch, c.sysCPUUser, prometheus.GaugeValue, userPct)
+		c.emitConstMetric(ch, c.sysCPUSystem, prometheus.GaugeValue, systemPct)
+	}
+}
+
+const (
+	// cpuUtilMinTicksPerCPU is the minimum monotonic /proc/stat total-tick
+	// delta per CPU core required before advancing cpuSamplePrev and
+	// recomputing utilization (#19505). At Linux USER_HZ=100, 50 ticks/CPU
+	// provides 0.5s of headroom under cpuUtilMinInterval (absorbing
+	// nsec_to_clock_t truncation, CONFIG_HZ phase jitter, and up to 50%
+	// offlined/quota-throttled cores) while still capping single-tick
+	// quantization error to <= 2% of one CPU regardless of core count.
+	// Scrapes arriving before this window elapses reuse the last valid cached
+	// utilization instead of stealing the predecessor or emitting omitted /
+	// {0,50,100}*NCPU quantized spikes.
+	cpuUtilMinTicksPerCPU = 50.0
+
+	// cpuUtilMinInterval bounds how often collectSystemMetrics opens and
+	// parses /proc/stat once a predecessor sample is recorded (#19505).
+	// Closely spaced scrapes inside this interval serve the cached
+	// utilization without extra procfs syscalls or predecessor contention.
+	cpuUtilMinInterval = time.Second
+)
+
+// readProcStatCPU opens /proc/stat and parses its aggregate "cpu " line.
+func readProcStatCPU() (cpuSample, bool) {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return cpuSample{}, false
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	if !scanner.Scan() {
+		return cpuSample{}, false
+	}
+	return parseProcStatCPU(scanner.Text())
+}
+
+func isFiniteCPUSample(s cpuSample) bool {
+	return !math.IsNaN(s.userNice) && !math.IsInf(s.userNice, 0) &&
+		!math.IsNaN(s.system) && !math.IsInf(s.system, 0) &&
+		!math.IsNaN(s.total) && !math.IsInf(s.total, 0) &&
+		s.userNice >= 0 && s.system >= 0 && s.total >= 0
+}
+
+func isValidCPUCount(cpus float64) bool {
+	return !math.IsNaN(cpus) && !math.IsInf(cpus, 0) && cpus > 0
+}
+
+// sampleCPUUtilization serializes /proc/stat reads with collector state
+// transitions under c.cpuMu (#19505) so concurrent scrape lanes can never read
+// /proc/stat out of order, and serves the cached utilization within
+// cpuUtilMinInterval without reopening /proc/stat or stealing cpuSamplePrev.
+func (c *xpfCollector) sampleCPUUtilization(
+	readFn func() (cpuSample, bool),
+	nowFn func() time.Time,
+	cpus float64,
+) (userPct, systemPct float64, emit bool) {
+	if !isValidCPUCount(cpus) || readFn == nil || nowFn == nil {
+		return 0, 0, false
+	}
+	c.cpuMu.Lock()
+	defer c.cpuMu.Unlock()
+
+	if c.cpuSampleValid && !c.cpuSampleAt.IsZero() {
+		if elapsed := nowFn().Sub(c.cpuSampleAt); elapsed >= 0 && elapsed < cpuUtilMinInterval {
+			return c.cpuUserPct, c.cpuSystemPct, c.cpuPctValid
 		}
 	}
+
+	cur, ok := readFn()
+	if !ok {
+		return 0, 0, false
+	}
+	userPct, systemPct, emit, advanced := c.updateCPUUtilizationLocked(cur, cpus)
+	if advanced {
+		// Stamp completion time after readFn returns so a slow /proc/stat read
+		// does not shorten the next minimum interval below cpuUtilMinInterval.
+		c.cpuSampleAt = nowFn()
+	}
+	return userPct, systemPct, emit
 }
 
 // cpuSample holds the cumulative /proc/stat CPU tick counters needed to
@@ -465,32 +538,102 @@ func parseProcStatCPU(line string) (cpuSample, bool) {
 // sample. This is the #4707 delta — NOT cur.userNice/cur.total (the reverted
 // cumulative form yields a stale since-boot average).
 func cpuUtilization(prev, cur cpuSample, cpus float64) (userPct, systemPct float64, ok bool) {
+	if !isValidCPUCount(cpus) || !isFiniteCPUSample(prev) || !isFiniteCPUSample(cur) {
+		return 0, 0, false
+	}
 	dTotal := cur.total - prev.total
 	dUserNice := cur.userNice - prev.userNice
 	dSystem := cur.system - prev.system
-	if dTotal <= 0 || cpus <= 0 || dUserNice < 0 || dSystem < 0 {
+	if !(dTotal > 0) || !(dUserNice >= 0) || !(dSystem >= 0) {
 		return 0, 0, false
 	}
-	return dUserNice / dTotal * 100 * cpus, dSystem / dTotal * 100 * cpus, true
+	// Guard against rare tickless-kernel idle jitter where busy deltas slightly
+	// exceed dTotal, keeping userPct+systemPct bounded to 100*cpus.
+	denom := dTotal
+	busy := dUserNice + dSystem
+	if math.IsInf(busy, 0) {
+		return 0, 0, false
+	}
+	if busy > denom {
+		denom = busy
+	}
+	userPct = dUserNice / denom * 100 * cpus
+	systemPct = dSystem / denom * 100 * cpus
+	if math.IsNaN(userPct) || math.IsInf(userPct, 0) ||
+		math.IsNaN(systemPct) || math.IsInf(systemPct, 0) {
+		return 0, 0, false
+	}
+	return userPct, systemPct, true
 }
 
-// updateCPUUtilization folds a fresh /proc/stat cpu sample into the collector's
-// running state and returns the inter-scrape utilization to emit (#4707). emit
-// is false on the first sample (no predecessor) or when the counters did not
-// advance, so the caller emits nothing rather than a bogus since-boot average.
-// Guarded by c.mu because Collect can run concurrently for parallel scrapers.
+// updateCPUUtilization folds a serialized /proc/stat cpu sample into the
+// collector's running state and returns the bounded-window utilization to emit
+// (#4707, #19505). emit is false until a valid baseline + minimum tick window
+// has completed. Closely spaced forward scrapes (< cpuUtilMinTicksPerCPU*cpus
+// elapsed ticks) preserve cpuSamplePrev and reuse the last valid cached
+// percentages. A backward counter reset rebaselines cpuSamplePrev and omits
+// one scrape so the next valid window recovers cleanly.
 func (c *xpfCollector) updateCPUUtilization(cur cpuSample, cpus float64) (userPct, systemPct float64, emit bool) {
-	c.mu.Lock()
-	prev := c.cpuSamplePrev
-	havePrev := c.cpuSampleValid
-	c.cpuSamplePrev = cur
-	c.cpuSampleValid = true
-	c.mu.Unlock()
+	c.cpuMu.Lock()
+	defer c.cpuMu.Unlock()
+	userPct, systemPct, emit, _ = c.updateCPUUtilizationLocked(cur, cpus)
+	return userPct, systemPct, emit
+}
 
-	if !havePrev {
-		return 0, 0, false
+func (c *xpfCollector) updateCPUUtilizationLocked(cur cpuSample, cpus float64) (userPct, systemPct float64, emit, advanced bool) {
+	if !isValidCPUCount(cpus) {
+		return 0, 0, false, false
 	}
-	return cpuUtilization(prev, cur, cpus)
+	if !isFiniteCPUSample(cur) {
+		if c.cpuPctValid {
+			return c.cpuUserPct, c.cpuSystemPct, true, false
+		}
+		return 0, 0, false, false
+	}
+	if !c.cpuSampleValid {
+		c.cpuSamplePrev = cur
+		c.cpuSampleValid = true
+		c.cpuPctValid = false
+		return 0, 0, false, true
+	}
+
+	prev := c.cpuSamplePrev
+	dTotal := cur.total - prev.total
+	dUserNice := cur.userNice - prev.userNice
+	dSystem := cur.system - prev.system
+
+	// Counter wrap/reset or single-field backward regression on a serialized
+	// /proc/stat stream: rebaseline immediately and omit this scrape so the
+	// next full window recovers cleanly instead of wedging stale cached values.
+	if dTotal < 0 || dUserNice < 0 || dSystem < 0 {
+		c.cpuSamplePrev = cur
+		c.cpuUserPct = 0
+		c.cpuSystemPct = 0
+		c.cpuPctValid = false
+		return 0, 0, false, true
+	}
+
+	minTicks := cpuUtilMinTicksPerCPU * cpus
+	if !(dTotal >= minTicks) {
+		if c.cpuPctValid {
+			return c.cpuUserPct, c.cpuSystemPct, true, false
+		}
+		return 0, 0, false, false
+	}
+
+	userPct, systemPct, ok := cpuUtilization(prev, cur, cpus)
+	if !ok {
+		if c.cpuPctValid {
+			return c.cpuUserPct, c.cpuSystemPct, true, false
+		}
+		return 0, 0, false, false
+	}
+
+	c.cpuSamplePrev = cur
+	c.cpuUserPct = userPct
+	c.cpuSystemPct = systemPct
+	c.cpuPctValid = true
+	return userPct, systemPct, true, true
 }
 
 // parseMemInfoKB extracts the numeric kB value from a /proc/meminfo line.

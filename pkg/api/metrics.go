@@ -286,18 +286,26 @@ type xpfCollector struct {
 	daemonUptime *prometheus.Desc
 	daemonMemRSS *prometheus.Desc
 
-	// #4707: previous /proc/stat aggregate-cpu tick sample, used to compute
-	// the inter-scrape CPU-utilization delta. The pre-#4707 collector divided
-	// cumulative-since-boot busy ticks by cumulative total ticks and exported
-	// the ratio as a gauge — a lifetime average that barely moves as uptime
-	// grows, so a real CPU spike at hour 100 was invisible and load alarms
-	// silently never fired. We now persist the prior sample and report
-	// (busyΔ/totalΔ) between consecutive scrapes (the idiomatic Prometheus
-	// approach). Guarded by c.mu because Collect can run concurrently for
-	// parallel scrapers. cpuSampleValid is false until the first scrape has
-	// stored a predecessor, so no CPU gauge is emitted that first round.
+	// #4707 / #19505: bounded-window /proc/stat aggregate-cpu sampling state.
+	// The pre-#4707 collector divided cumulative-since-boot busy ticks by
+	// cumulative total ticks (a lifetime average that barely moved as uptime
+	// grew). #4707 switched to inter-scrape deltas, and #19505 decouples that
+	// state from closely spaced multi-scraper bursts (HA Prometheus pairs or
+	// ad-hoc curl /metrics): cpuMu serializes /proc/stat capture with state
+	// updates so concurrent scrapes never reorder reads, cpuSamplePrev only
+	// advances once a monotonic minimum tick window (cpuUtilMinTicksPerCPU*cpus)
+	// has elapsed, and sub-window scrapes reuse the cached percentages without
+	// stealing cpuSamplePrev or emitting omitted/spiked gauges. A serialized
+	// backward counter reset rebaselines cpuSamplePrev and omits one scrape so
+	// recovery happens on the next window rather than wedging stale values.
+	// cpuSampleValid is false until the first scrape stores a baseline.
+	cpuMu          sync.Mutex
 	cpuSamplePrev  cpuSample
 	cpuSampleValid bool
+	cpuSampleAt    time.Time
+	cpuUserPct     float64
+	cpuSystemPct   float64
+	cpuPctValid    bool
 
 	// #1780: per-phase age of the Go periodic neighbor-maintenance loop.
 	neighborPeriodicAge *prometheus.Desc
