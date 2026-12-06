@@ -414,8 +414,8 @@ func enumeratePCINICs() ([]pciNIC, error) {
 		if a.sortKey != b.sortKey {
 			return a.sortKey < b.sortKey
 		}
-		if a.busAddr != b.busAddr {
-			return a.busAddr < b.busAddr
+		if cmp := netname.ComparePCIAddr(a.busAddr, b.busAddr); cmp != 0 {
+			return cmp < 0
 		}
 		// A known port number is a stronger hardware identity than a
 		// representor label; unknown values sort after known ones.

@@ -498,8 +498,8 @@ func EnumeratePresentNICs() ([]PresentNIC, error) {
 		nics = append(nics, nic)
 	}
 	sort.Slice(nics, func(i, j int) bool {
-		if nics[i].PCIAddr != nics[j].PCIAddr {
-			return nics[i].PCIAddr < nics[j].PCIAddr
+		if cmp := netname.ComparePCIAddr(nics[i].PCIAddr, nics[j].PCIAddr); cmp != 0 {
+			return cmp < 0
 		}
 		return nics[i].Name < nics[j].Name
 	})

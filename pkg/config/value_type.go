@@ -66,9 +66,10 @@ const (
 	// check so an operator cannot paste cleartext into an
 	// encrypted-password directive. #1944.
 	ValueCryptHash
-	// ValuePCIAddr is a PCI bus address (DDDD:BB:DD.F, e.g.
-	// 0000:09:00.0), the #1956 device-map primary identity key. Validated
-	// by ValidatePCIAddr.
+	// ValuePCIAddr is a canonical Linux sysfs PCI bus address
+	// (<domain>:<bus>:<slot>.<func> with 4-8 hex domain digits, e.g.
+	// 0000:09:00.0 or 10000:e1:00.0), the #1956 device-map primary identity
+	// key. Validated by ValidatePCIAddr.
 	ValuePCIAddr
 	// ValueMAC is a MAC address (xx:xx:xx:xx:xx:xx), the #1956 device-map
 	// permanent-MAC fallback identity key. Validated by ValidateMAC.

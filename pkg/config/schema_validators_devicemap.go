@@ -4,46 +4,37 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"github.com/psaab/xpf/pkg/netname"
 )
 
-// ValidatePCIAddr accepts a PCI bus address in the canonical
-// DDDD:BB:DD.F form (e.g. 0000:09:00.0), the #1956 device-map primary
-// identity key. The format mirrors what netname.PCIAddrFromDevicePath
-// produces from sysfs (pkg/netname) so a committed key resolves against the
-// live enumeration without normalization drift. The shorter BB:DD.F form
-// (no domain) is rejected: sysfs always carries the 4-digit domain, and
-// accepting an ambiguous short form would silently never match.
+// ValidatePCIAddr accepts a PCI bus address in the canonical Linux sysfs
+// <domain>:<bus>:<slot>.<func> form (4-8 lowercase hex domain digits per
+// Linux "%04x", e.g. 0000:09:00.0 or 10000:e1:00.0), the #1956 device-map
+// primary identity key. Single-sourced via netname.IsCanonicalPCIAddr (#19564)
+// so a committed key always agrees with netname.PCIAddrFromDevicePath without
+// normalization drift. The shorter BB:DD.F form (no domain) is rejected: sysfs
+// always carries the domain, and accepting an ambiguous short form would
+// silently never match.
 func ValidatePCIAddr(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return fmt.Errorf("missing value (expected a PCI bus address, e.g. 0000:09:00.0)")
 	}
 	if !pciAddrCanonical(trimmed) {
-		return fmt.Errorf("not a canonical PCI bus address (got %q; expected DDDD:BB:DD.F, "+
-			"e.g. 0000:09:00.0 — copy it from `show chassis device-map candidates`)", raw)
+		return fmt.Errorf("not a canonical PCI bus address (got %q; expected DDDD:BB:DD.F "+
+			"with 4-8 hex domain digits, e.g. 0000:09:00.0 or 10000:e1:00.0 — "+
+			"copy it from `show chassis device-map candidates`)", raw)
 	}
 	return nil
 }
 
-// pciAddrCanonical reports whether s is exactly DDDD:BB:DD.F where each
-// field is lower-case hex of the right width (domain 4, bus 2, device 2,
-// function 1). sysfs uses lower-case; we require it so two spellings of
-// the same address can never both be present in one map.
+// pciAddrCanonical reports whether s is a canonical Linux sysfs PCI bus
+// address (4-8 lowercase hex domain digits with no redundant leading zero
+// beyond width 4, 2 hex bus digits, 2 hex slot digits in 00..1f, 1 function
+// digit in 0..7). Single-sourced on netname.IsCanonicalPCIAddr (#19564).
 func pciAddrCanonical(s string) bool {
-	// 0000:00:00.0 = 12 chars.
-	if len(s) != 12 || s[4] != ':' || s[7] != ':' || s[10] != '.' {
-		return false
-	}
-	isHex := func(lo, hi int) bool {
-		for i := lo; i < hi; i++ {
-			c := s[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-				return false
-			}
-		}
-		return true
-	}
-	return isHex(0, 4) && isHex(5, 7) && isHex(8, 10) && isHex(11, 12)
+	return netname.IsCanonicalPCIAddr(s)
 }
 
 // ValidateMAC accepts a 6-octet MAC address in colon-separated lower- or

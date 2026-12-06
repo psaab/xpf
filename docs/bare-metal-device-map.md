@@ -107,7 +107,7 @@ immediately on commit.
 
 | Key | Stable across | Use |
 |-----|---------------|-----|
-| `pci <DDDD:BB:DD.F>` | reboot, kernel-name renumber, RETH virtual-MAC flip, firmware update | **Primary.** Durable for onboard/PF NICs. |
+| `pci <domain:BB:DD.F>` | reboot, kernel-name renumber, RETH virtual-MAC flip, firmware update | **Primary.** Durable for onboard/PF NICs. Accepts canonical Linux sysfs BDFs with 4-8 lowercase hex domain digits (e.g. `0000:09:00.0` or wide VMD domains such as `10000:e1:00.0`; #19564). |
 | `mac <xx:xx:xx:xx:xx:xx>` | reslot, bus renumber | **Fallback.** Compared against the *permanent* MAC, never the running MAC. |
 | `key <pci-then-mac\|mac-then-pci\|pci\|mac>` | — | Resolution order. Default `pci-then-mac`. |
 

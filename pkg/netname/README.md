@@ -66,11 +66,25 @@ edge is a larger commitment than a zero-import leaf.
 - `FromAltNames(alts)` — the altname udev's NamePolicy would assign.
 - `FromUdevProperties(props)` — `ID_NET_NAME_ONBOARD` → `SLOT` → `PATH`.
 - `FromPCIAddr(addr, multifunction)` — best-effort derivation; blind to the port
-  suffix (`np0`) and SR-IOV VF parentage, so it is the last resort.
-- `PCIAddrFromDevicePath(realPath)` / `PCIAddrForNetdev(name)` — the
-  sysfs→BDF step (#17119): resolved `device` symlink target (or netdev
-  name) to the device's own PCI address, `virtioN` counting as its parent
-  function, `""` for a non-PCI bus below a PCI ancestor (#14595).
+  suffix (`np0`) and SR-IOV VF parentage, so it is the last resort. Fails
+  closed (`""`) when the derived name exceeds Linux's 15-byte primary netdev
+  limit (`IFNAMSIZ - 1`), because `systemd-udevd` cannot assign a >=16-byte
+  primary `IFLA_IFNAME` and `.link` `OriginalName=` only matches the primary
+  sysname, never altnames (#19564).
+- `ParsePCIAddr(s)` / `IsCanonicalPCIAddr(s)` / `ComparePCIAddr(a, b)` —
+  single-source canonical Linux sysfs BDF parser, validator, and numeric
+  comparator (#19564). Matches Linux `dev_set_name` (`"%04x:%02x:%02x.%d"`):
+  4-8 lowercase hex domain digits (32-bit `uint32`; no redundant leading zero
+  beyond width 4, so domains `>= 0x10000` such as Intel VMD `10000:e1:00.0`
+  through `ffffffff:ff:1f.7` have one canonical spelling), 2 hex bus digits,
+  2 hex slot digits in `00..1f`, and 1 function digit in `0..7`. Shared by
+  `PCIAddrFromDevicePath`, `config.ValidatePCIAddr`, `devicemap`, and
+  `daemon` enumeration so validation, extraction, and sorting cannot drift.
+- `PCIAddrFromDevicePath(realPath)` / `PCIAddrForNetdev(name)` /
+  `PCIAddrForNetdevIn(root, name)` — the sysfs→BDF step (#17119, #19564):
+  resolved `device` symlink target (or netdev name) to the device's own
+  canonical PCI address across 4-8 hex domain digits, `virtioN` counting as
+  its parent function, `""` for a non-PCI bus below a PCI ancestor (#14595).
 - `FunctionSuffix(multifunction, fn)` / `Multifunction(addr)` — the `f<n>` rule
   and the `PCI_HEADER_TYPE` probe behind it.
 - `Resolve(alts, pciAddr)` — the chain. Callers pass altnames because each call

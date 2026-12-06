@@ -259,7 +259,7 @@ func deriveKernelName(ifName string) string {
 	if name := kernelNameFromAltNames(ifName); name != "" {
 		return name
 	}
-	pciAddr := netname.PCIAddrForNetdev(ifName)
+	pciAddr := netname.PCIAddrForNetdevIn(sysClassNetRoot, ifName)
 	if pciAddr == "" {
 		return ""
 	}

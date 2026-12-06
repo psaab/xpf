@@ -53,7 +53,8 @@ type DeviceMapEntry struct {
 	// (e.g. "ge-0/0/3", "fxp0"). Stored Junos-style with slashes; the
 	// daemon converts to the Linux kernel name (ge-0-0-3) via LinuxIfName.
 	LogicalName string
-	// PCIAddr is the primary identity key (DDDD:BB:DD.F), "" if unset.
+	// PCIAddr is the primary identity key (<domain>:<bus>:<slot>.<func>,
+	// 4-8 hex domain digits per Linux %04x), "" if unset.
 	PCIAddr string
 	// MAC is the permanent/factory-MAC fallback key, "" if unset. Compared
 	// against PermHWAddr, never the running MAC (RETH virtual-MAC alternates
