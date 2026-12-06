@@ -45,9 +45,10 @@ protocols { isis { interface reth0.0; interface reth1.0; } }
 	if _, err := CompileConfig(parseHierText(t, same)); err == nil {
 		t.Fatal("identical per-node ISO NETs spanning RG1+RG2 accepted (#16865 F3 control)")
 	}
-	// R2: node1 carrying node0's NET bytes in a different grouping
-	// (4900.0101.0000.0000.0100 == 49.0001.0100.0000.0001.00) must
-	// still reject — canonical bytes are identical.
+	// R2 / #19497: node1 carrying node0's NET bytes in a non-canonical grouping
+	// (4900.0101.0000.0000.0100) must reject (ValidISISNET rejects
+	// non-canonical dot grouping matching FRR YANG, so the cluster node-view
+	// check fails closed and CompileConfig rejects).
 	sameBytes := strings.Replace(src,
 		"node1 { interfaces { lo0 { unit 0 { family iso { address 49.0001.0100.0000.0002.00; } } } } }",
 		"node1 { interfaces { lo0 { unit 0 { family iso { address 4900.0101.0000.0000.0100; } } } } }", 1)
@@ -55,13 +56,13 @@ protocols { isis { interface reth0.0; interface reth1.0; } }
 		t.Fatal("sameBytes fixture did not rewrite node1")
 	}
 	if _, err := CompileConfig(parseHierText(t, sameBytes)); err == nil {
-		t.Fatal("grouping-equivalent per-node ISO NETs accepted as distinct (#16865 R2)")
+		t.Fatal("non-canonical dot-grouped per-node ISO NET accepted as distinct (#16865 R2, #19497)")
 	}
 }
 
-// B-NEW-1 (explicit source): per-node `protocols isis net` in case /
-// grouping variants of one NET must still reject through the cluster
-// gate (canonical comparison), not just the ISO source.
+// B-NEW-1 (explicit source): per-node `protocols isis net` in case variants
+// of one NET (and non-canonical dot-grouped NETs rejected by ValidISISNET per
+// #19497) must reject through the cluster gate, not just the ISO source.
 func TestClusterISISExplicitCanonicalSameRejected16865(t *testing.T) {
 	base := `groups {
   node0 { protocols { isis { net NET0; } } }
@@ -87,7 +88,7 @@ protocols { isis { interface reth0.0; interface reth1.0; } }
 		wantErr          bool
 	}{
 		{"case variants same NET", "49.0001.ABCD.0000.0001.00", "49.0001.abcd.0000.0001.00", true},
-		{"grouping variants same NET", "49.0001.0100.0000.0001.00", "4900.0101.0000.0000.0100", true},
+		{"non-canonical grouping rejected (#19497)", "49.0001.0100.0000.0001.00", "4900.0101.0000.0000.0100", true},
 		{"distinct NETs accepted", "49.0001.0100.0000.0001.00", "49.0001.0100.0000.0002.00", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

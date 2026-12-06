@@ -397,7 +397,7 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 				// leaf with the same NET validator as `protocols isis net`
 				// so a malformed NET rejects at commit, and compile it
 				// into InterfaceUnit.ISOAddresses for the IS-IS derivation.
-				"address": {desc: "ISO NET address", args: 1, placeholder: "<net-address>", valueType: ValueIdentifier, valueDesc: "IS-IS NET (hex octets in dot-separated groups, 8 to 20 octets)", valueExamples: []string{"49.0001.0100.0000.0001.00"}, validator: ValidateISISNET, children: nil},
+				"address": {desc: "ISO NET address", args: 1, placeholder: "<net-address>", valueType: ValueIdentifier, valueDesc: "IS-IS NET (canonical XX.XXXX...00 grouping, 8 to 20 even octets with NSEL 00)", valueExamples: []string{"49.0001.0100.0000.0001.00"}, validator: ValidateISISNET, children: nil},
 			}},
 		}},
 	}},

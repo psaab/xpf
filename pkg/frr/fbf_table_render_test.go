@@ -51,9 +51,10 @@ func TestRenderedRoutingConfigAcceptedByFRR11417(t *testing.T) {
 		}
 	}
 	tests := []struct {
-		name    string
-		config  FullConfig
-		keyword string
+		name        string
+		config      FullConfig
+		keyword     string
+		mustContain []string
 	}{
 		{
 			name: "forwarding IPv4 IPv6 and preferred route",
@@ -125,6 +126,29 @@ func TestRenderedRoutingConfigAcceptedByFRR11417(t *testing.T) {
 			},
 			keyword: " bandwidth ",
 		},
+		{
+			name: "IS-IS boundary NETs 8-octet and 20-octet canonical (#19497)",
+			config: FullConfig{
+				ISIS: &config.ISISConfig{
+					NET:        "49.0123.6452.1972.00",
+					Level:      "level-2",
+					Interfaces: []*config.ISISInterface{{Name: "ge-0-0-0"}},
+				},
+				Instances: []InstanceConfig{{
+					Name: "ISIS20", VRFName: "vrf-ISIS20", TableID: 102,
+					ISIS: &config.ISISConfig{
+						NET:        "49.0001.0002.0003.0004.0005.0006.0007.0008.0009.00",
+						Level:      "level-1-2",
+						Interfaces: []*config.ISISInterface{{Name: "ge-0-0-1"}},
+					},
+				}},
+			},
+			keyword: "router isis ",
+			mustContain: []string{
+				" net 49.0123.6452.1972.00\n",
+				" net 49.0001.0002.0003.0004.0005.0006.0007.0008.0009.00\n",
+			},
+		},
 	}
 	// #16125 / W1.12 (#16206): the per-protocol golden corpus is also
 	// the real-FRR oracle corpus. Each golden fixture that renders a
@@ -143,15 +167,21 @@ func TestRenderedRoutingConfigAcceptedByFRR11417(t *testing.T) {
 		oracleRuns16125++
 		cfg := gf.config
 		tests = append(tests, struct {
-			name    string
-			config  FullConfig
-			keyword string
+			name        string
+			config      FullConfig
+			keyword     string
+			mustContain []string
 		}{name: "golden16125 " + gf.name, config: *cfg, keyword: gf.keyword})
 	}
 	t.Logf("W1.12 vtysh oracle denominator (#16125): %d/%d golden fixtures carry a vtysh-validated stanza; %d hand-authored cases; vtysh present so none skip in this run", oracleRuns16125, oracleTotal16125, len(tests)-oracleRuns16125)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			rendered := New().buildManagedSection(&tc.config)
+			for _, want := range tc.mustContain {
+				if !strings.Contains(rendered, want) {
+					t.Fatalf("rendered config missing %q:\n%s", want, rendered)
+				}
+			}
 			if output, err := validateRenderedRouting11417(t, vtysh, rendered); err != nil {
 				t.Fatalf("FRR validation failed: %v\n%s\nconfig:\n%s", err, output, rendered)
 			}

@@ -2324,7 +2324,7 @@ needs no `local-as`/`peer-as`. Before #16572 these statements were
 unmodelled: the interface form compiled to an *active* interface and
 the gate then asked the operator to admit the excluded protocol.
 
-### IS-IS NET from `family iso address` (#16865)
+### IS-IS NET from `family iso address` (#16865, #19497)
 
 Junos has no `protocols isis net` statement: the NET is configured as
 `interfaces lo0 unit 0 family iso address <NET>` (preferably on lo0).
@@ -2332,13 +2332,23 @@ xpf models `family iso address` (validated by `ValidateISISNET`) and
 derives `ISISConfig.NET` from it at compile time when no explicit
 `protocols isis net` was authored — per scope: the default scope uses
 interfaces owned by no routing instance, an instance uses its own
-members, lo0 first in each. NET identity compares canonical bytes, so
-case/dot-grouping spellings of the same NET are one identity. A
-disagreeing explicit/ISO pair, or two distinct in-scope ISO NETs, is
-rejected at strict commit as an ambiguous identity. An enabled IS-IS
-scope (global or routing-instance) with interfaces but no derivable
-NET is rejected at strict commit; on tolerant load it warns and the
-FRR renderer withholds the whole `router isis` stanza rather than
+members, lo0 first in each. `ValidISISNET` / `ValidateISISNET` enforce
+FRR's exact `net` acceptance contract (#19497): FRR's `frr-isisd.yang`
+`typedef net-address` pattern
+(`[a-fA-F0-9]{2}(\.[a-fA-F0-9]{4}){3,9}\.[a-fA-F0-9]{2}`) plus isisd's
+northbound validation (`nsel byte (last byte) in area address must be 0`)
+and `dotformat2buff` dot placement — canonical `XX.XXXX(.XXXX){2..8}.00`
+grouping, even octet counts 8..20, ASCII hex digits, and NSEL `00`.
+Non-zero NSEL, non-canonical dot grouping (such as 2-hex or 4-hex
+groups), odd-octet lengths, and lengths outside 8..20 octets are rejected
+at strict commit and omitted/withheld by the FRR render belt rather than
+hard-failing `frr-reload.py`. NET identity compares canonical bytes, so
+hex-case spellings of the same NET are one identity while authored case
+is preserved. A disagreeing explicit/ISO pair, or two distinct in-scope
+ISO NETs, is rejected at strict commit as an ambiguous identity. An
+enabled IS-IS scope (global or routing-instance) with interfaces but no
+derivable NET is rejected at strict commit; on tolerant load it warns and
+the FRR renderer withholds the whole `router isis` stanza rather than
 activating a NET-less process. A NET-less scope with no enabled
 interfaces stays inert.
 

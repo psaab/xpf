@@ -119,34 +119,37 @@ func ValidateOSPFVirtualLinkNeighbor(raw string) error {
 }
 
 // ValidISISNET reports whether s is an IS-IS NET that FRR's `net` command
-// accepts: hex digits in dot-separated groups of whole octets, 8 to 20 octets in
-// total (lib dotformat2buff and isis_area_net_address's length bounds).
+// accepts verbatim: FRR's YANG `typedef net-address` in frr-isisd.yang
+// (`[a-fA-F0-9]{2}(\.[a-fA-F0-9]{4}){3,9}\.[a-fA-F0-9]{2}`), isisd's
+// dotformat2buff dot placement (at byte offsets 2 + 5*k, max length 50), and
+// isisd's northbound validation (`nsel byte (last byte) in area address must
+// be 0`). Together those restrict a NET to canonical XX.XXXX(.XXXX){2..8}.00
+// grouping — even octet counts 8..20 (string lengths 20..50 in steps of 5) with
+// ASCII hex digits and final NSEL octet 00 (#19497).
 func ValidISISNET(s string) bool {
-	if s == "" || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") {
+	n := len(s)
+	if n < 20 || n > 50 || n%5 != 0 {
 		return false
 	}
-	digits := 0
-	for _, group := range strings.Split(s, ".") {
-		if group == "" || len(group)%2 != 0 {
+	isHex := func(c byte) bool {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	}
+	if !isHex(s[0]) || !isHex(s[1]) {
+		return false
+	}
+	for i := 2; i < n-3; i += 5 {
+		if s[i] != '.' || !isHex(s[i+1]) || !isHex(s[i+2]) || !isHex(s[i+3]) || !isHex(s[i+4]) {
 			return false
 		}
-		for i := 0; i < len(group); i++ {
-			c := group[i]
-			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
-				return false
-			}
-		}
-		digits += len(group)
 	}
-	octets := digits / 2
-	return octets >= 8 && octets <= 20
+	return s[n-3] == '.' && s[n-2] == '0' && s[n-1] == '0'
 }
 
 // ValidateISISNET is the commit-time form of ValidISISNET.
 func ValidateISISNET(raw string) error {
 	if !ValidISISNET(raw) {
-		return fmt.Errorf("IS-IS NET %q is not a valid NET (hex octets in dot-separated groups, "+
-			"8 to 20 octets, e.g. 49.0001.1921.6800.1001.00)", raw)
+		return fmt.Errorf("IS-IS NET %q is not a valid NET (canonical XX.XXXX...00 grouping, "+
+			"8 to 20 even octets with NSEL 00, e.g. 49.0001.1921.6800.1001.00)", raw)
 	}
 	return nil
 }

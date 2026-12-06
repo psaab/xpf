@@ -364,13 +364,15 @@ func igpIdentityScopes16810(cfg *Config) []igpIdentityScope16810 {
 					names = append(names, iface.Name)
 				}
 			}
-			// Preserve the canonical full NET for diagnostics and
-			// case/grouping-equivalent representations of one authored NET.
-			// Cross-node exemption compares only the system ID below; an
-			// invalid NET remains raw here so the NET gate owns diagnostics.
+			// Preserve the dotted NET (lowercased when valid) for readable
+			// diagnostics and case-equivalent representations of one authored
+			// NET (#19497 fixes dot grouping at canonical XX.XXXX...00).
+			// Passing the dotted form also keeps CanonicalISISSystemID valid
+			// in igpIdentityNodeViewsDistinct16810 (#17874); an invalid NET
+			// remains raw here so the NET gate owns diagnostics.
 			identity := isis.NET
-			if canon := canonicalNET16865(identity); canon != "" {
-				identity = canon
+			if ValidISISNET(identity) {
+				identity = strings.ToLower(identity)
 			}
 			scopes = append(scopes, igpIdentityScope16810{
 				key: key + "/isis", scopeLabel: prefix + "protocols isis",

@@ -20,8 +20,9 @@ package config
 // strict gate to reject.
 //
 // Identity comparison is by canonical NET bytes (canonicalNET16865),
-// so hex case / dot-grouping spellings of the same NET are one
-// identity (#16865 F4); the authored spelling is preserved for
+// so hex-case spellings of the same NET are one identity (#16865 F4);
+// ValidISISNET enforces FRR's canonical XX.XXXX...00 dot grouping and
+// NSEL=00 (#19497), and the authored hex case is preserved for
 // rendering and diagnostics.
 //
 // Gate (validateISISNETPresenceStrict): an enabled IS-IS scope with
@@ -37,8 +38,8 @@ import (
 	"strings"
 )
 
-// canonicalNET16865 returns the canonical byte identity of a NET:
-// dot grouping removed, hex lower-cased. "" for an invalid NET.
+// canonicalNET16865 returns the canonical byte identity of a valid
+// NET: dots removed, hex lower-cased. "" for an invalid NET.
 func canonicalNET16865(s string) string {
 	if !ValidISISNET(s) {
 		return ""
@@ -258,14 +259,14 @@ func validateISISNETPresenceStrict(cfg *Config, lenient bool) ([]string, error) 
 		}
 		if isis.NET == "" {
 			if len(invalidCandidates) > 0 && len(validCandidates) == 0 {
-				return report(fmt.Sprintf("%s: `family iso address %s` on %s is not a valid IS-IS NET (hex octets in dot-separated groups, 8 to 20 octets, e.g. 49.0001.0100.0000.0001.00); IS-IS has no NET and cannot form adjacencies — fix the ISO address or set `protocols isis net` (#16865)", scope, invalidCandidates[0].value, invalidCandidates[0].ref))
+				return report(fmt.Sprintf("%s: `family iso address %s` on %s is not a valid IS-IS NET (canonical XX.XXXX...00 grouping, 8 to 20 even octets with NSEL 00, e.g. 49.0001.0100.0000.0001.00); IS-IS has no NET and cannot form adjacencies — fix the ISO address or set `protocols isis net` (#16865)", scope, invalidCandidates[0].value, invalidCandidates[0].ref))
 			}
 			return report(fmt.Sprintf("%s: IS-IS is configured with interfaces but no NET — Junos carries the NET as `interfaces lo0 unit 0 family iso address <NET>` (or set `protocols isis net <NET>`); without a NET isisd has no system-id, forms no adjacency and originates no LSP (#16865)", scope))
 		}
 		if !ValidISISNET(isis.NET) {
 			// The schema validator and the renderer belt already cover
 			// the explicit leaf; a hand-built config reaches here.
-			return report(fmt.Sprintf("%s: IS-IS NET %q is not a valid NET (hex octets in dot-separated groups, 8 to 20 octets, e.g. 49.0001.0100.0000.0001.00) (#16865)", scope, isis.NET))
+			return report(fmt.Sprintf("%s: IS-IS NET %q is not a valid NET (canonical XX.XXXX...00 grouping, 8 to 20 even octets with NSEL 00, e.g. 49.0001.0100.0000.0001.00) (#16865)", scope, isis.NET))
 		}
 		return nil
 	}

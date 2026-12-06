@@ -712,7 +712,7 @@ var schemaProtocols = &schemaNode{desc: "Protocols configuration", children: map
 		"disable": {desc: "Disable RIP", children: nil},
 	}},
 	"isis": {desc: "IS-IS configuration", children: map[string]*schemaNode{
-		"net": {desc: "NET address", args: 1, valueType: ValueIdentifier, placeholder: "<net-address>", validator: ValidateISISNET, children: nil},
+		"net": {desc: "NET address", args: 1, valueType: ValueIdentifier, placeholder: "<net-address>", valueDesc: "IS-IS NET (canonical XX.XXXX...00 grouping, 8 to 20 even octets with NSEL 00)", valueExamples: []string{"49.0001.0100.0000.0001.00"}, validator: ValidateISISNET, children: nil},
 		// #8446: BOTH spell the same concept and both compile into
 		// ISISConfig.Level. Typed so a non-canonical value (notably
 		// `level-2-only`, the spelling this product's OWN renderer

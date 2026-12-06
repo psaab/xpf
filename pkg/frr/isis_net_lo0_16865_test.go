@@ -71,14 +71,34 @@ func TestISISNETLessWithheldOnTolerant16865(t *testing.T) {
 	if strings.Contains(got, "router isis") {
 		t.Fatalf("hand-built NET-less IS-IS rendered:\n%s", got)
 	}
-	// Malformed NET with an interface is withheld.
+	// Malformed or FRR-rejected NETs with an interface are withheld (#16865, #19497),
+	// in both global and VRF scopes.
+	for _, vrf := range []string{"", "vrf-TENANT"} {
+		for _, badNET := range []string{
+			"49.0001",
+			"49.0001.1921.6800.1001.01",
+			"49.00.01.19.21.68.00.10.01.00",
+			"490001.1921.6800.1001.00",
+			"49.00.1921.6800.1001.00",
+		} {
+			got = m.generateProtocols(nil, nil, nil, nil, &config.ISISConfig{
+				NET:        badNET,
+				Level:      "level-2",
+				Interfaces: []*config.ISISInterface{{Name: "trust0"}},
+			}, vrf, 0, nil, nil)
+			if strings.Contains(got, "router isis") {
+				t.Fatalf("FRR-rejected NET %q (vrf=%q) IS-IS stanza rendered:\n%s", badNET, vrf, got)
+			}
+		}
+	}
+	// VRF positive control: valid NET in a VRF renders with the VRF suffix.
 	got = m.generateProtocols(nil, nil, nil, nil, &config.ISISConfig{
-		NET:        "49.0001",
+		NET:        "49.0001.0100.0000.0002.00",
 		Level:      "level-2",
 		Interfaces: []*config.ISISInterface{{Name: "trust0"}},
-	}, "", 0, nil, nil)
-	if strings.Contains(got, "router isis") {
-		t.Fatalf("malformed-NET IS-IS rendered:\n%s", got)
+	}, "vrf-TENANT", 0, nil, nil)
+	if !strings.Contains(got, "router isis xpf vrf vrf-TENANT\n") || !strings.Contains(got, " net 49.0001.0100.0000.0002.00\n") {
+		t.Fatalf("valid-NET VRF control did not render:\n%s", got)
 	}
 	// Controls: valid NET renders; NET-less without interfaces stays inert.
 	got = m.generateProtocols(nil, nil, nil, nil, &config.ISISConfig{

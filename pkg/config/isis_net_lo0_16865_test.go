@@ -238,7 +238,8 @@ func TestISISNETRoutingInstanceScoped16865(t *testing.T) {
 	}
 }
 
-// F4: case / dot-grouping equivalents are one identity.
+// F4: hex-case equivalents are one identity; non-canonical dot grouping
+// is rejected by ValidateISISNET to match FRR YANG (#19497).
 func TestISISNETCanonicalEquivalence16865(t *testing.T) {
 	cfg, err := CompileConfig(buildTree(t, []string{
 		"set interfaces lo0 unit 0 family iso address 49.0001.ABCD.0000.0001.00",
@@ -251,18 +252,35 @@ func TestISISNETCanonicalEquivalence16865(t *testing.T) {
 	if cfg.Protocols.ISIS.NET != "49.0001.abcd.0000.0001.00" {
 		t.Fatalf("explicit spelling not preserved: %q", cfg.Protocols.ISIS.NET)
 	}
-	// Grouping-equivalent duplicates (same bytes, different groups):
-	// 49.0001.0100.0000.0001.00 == 4900.0101.0000.0000.0100.
+	// Case-equivalent duplicate ISO addresses across interfaces collapse
+	// to one identity and preserve lo0's first-authored spelling.
 	cfg2, err := CompileConfig(buildTree(t, []string{
-		"set interfaces lo0 unit 0 family iso address 49.0001.0100.0000.0001.00",
-		"set interfaces ge-0/0/1 unit 0 family iso address 4900.0101.0000.0000.0100",
+		"set interfaces lo0 unit 0 family iso address 49.0001.ABCD.0000.0001.00",
+		"set interfaces ge-0/0/1 unit 0 family iso address 49.0001.abcd.0000.0001.00",
 		"set protocols isis interface ge-0/0/1.0",
 	}))
 	if err != nil {
-		t.Fatalf("grouping-equivalent NETs falsely conflicted: %v", err)
+		t.Fatalf("case-equivalent duplicate ISO NETs falsely conflicted: %v", err)
 	}
-	if cfg2.Protocols.ISIS.NET != "49.0001.0100.0000.0001.00" {
+	if cfg2.Protocols.ISIS.NET != "49.0001.ABCD.0000.0001.00" {
 		t.Fatalf("derived NET = %q, want first-authored spelling", cfg2.Protocols.ISIS.NET)
+	}
+	// #19497: non-canonical dot grouping (e.g. 4900.0101.0000.0000.0100) is
+	// rejected by FRR's frr-isisd.yang net-address pattern and must reject at
+	// schema validation (and at strict compile when it is the sole ISO source).
+	badGroupTree := buildTree(t, []string{
+		"set interfaces lo0 unit 0 family iso address 49.0001.0100.0000.0001.00",
+		"set interfaces ge-0/0/1 unit 0 family iso address 4900.0101.0000.0000.0100",
+		"set protocols isis interface ge-0/0/1.0",
+	})
+	if err := SchemaValidate(badGroupTree); err == nil {
+		t.Fatal("non-canonical dot-grouped ISO NET accepted by SchemaValidate (#19497)")
+	}
+	if _, err := CompileConfig(buildTree(t, []string{
+		"set interfaces lo0 unit 0 family iso address 4900.0101.0000.0000.0100",
+		"set protocols isis interface ge-0/0/1.0",
+	})); err == nil {
+		t.Fatal("non-canonical dot-grouped sole ISO NET accepted by CompileConfig (#19497)")
 	}
 }
 

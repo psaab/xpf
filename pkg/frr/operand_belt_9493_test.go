@@ -89,10 +89,30 @@ func TestScalarOperandBelts9493(t *testing.T) {
 	isis := func(net string) string {
 		return m.generateProtocols(nil, nil, nil, nil, &config.ISISConfig{NET: net, Level: "level-2"}, "", 0, nil, nil)
 	}
-	if out := isis("49.0001.1921.6800.1001.00"); !strings.Contains(out, " net 49.0001.1921.6800.1001.00\n") {
-		t.Fatalf("control: a valid NET must render, got:\n%s", out)
+	for _, goodNET := range []string{
+		"49.0001.1921.6800.1001.00",
+		"49.0001.1921.6800.00",
+		"49.0001.ABCD.EF01.2345.00",
+		"49.0001.0002.0003.0004.0005.0006.0007.0008.0009.00",
+	} {
+		if out := isis(goodNET); !strings.Contains(out, " net "+goodNET+"\n") {
+			t.Fatalf("control: valid NET %q must render, got:\n%s", goodNET, out)
+		}
 	}
-	for _, bad := range []string{"49.0001.0000.0000.0001.00 POISON", "49.0001", "49.0001.zzzz.6800.1001.00"} {
+	for _, bad := range []string{
+		"49.0001.0000.0000.0001.00 POISON",
+		"49.0001",
+		"49.0001.zzzz.6800.1001.00",
+		// #19497: shapes FRR's frr-isisd.yang or isisd NSEL==00 rejects.
+		"49.0001.1921.6800.1001.01",
+		"49.0001.1921.6800.1001.ff",
+		"49.00.01.19.21.68.00.10.01.00",
+		"490001.1921.6800.1001.00",
+		"4900.0101.0000.0000.0100",
+		"49.00.1921.6800.1001.00",
+		"49.0001.1921.00",
+		"49.0001.0002.0003.0004.0005.0006.0007.0008.0009.000a.00",
+	} {
 		if out := isis(bad); strings.Contains(out, " net ") {
 			t.Errorf("NET %q rendered:\n%s", bad, out)
 		}

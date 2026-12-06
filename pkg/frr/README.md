@@ -313,6 +313,13 @@ carry a `valueType`.
 The render belts cover the path the gate cannot reach:
 
 - **Omit with a warning:** a malformed `update-source`, `virtual-link` or `net`.
+  #19497 tightens `config.ValidISISNET` (shared by the commit validator on
+  `protocols isis net` / `family iso address` and the `renderISIS16125` belt)
+  to match FRR's `frr-isisd.yang` `typedef net-address` pattern and `isisd`
+  NSEL=00 northbound check (`^[0-9A-Fa-f]{2}(\.[0-9A-Fa-f]{4}){3,9}\.00$`,
+  canonical `XX.XXXX...00` grouping, 8..20 even octets, NSEL `00`), so non-zero
+  NSEL, non-canonical dot grouping, and odd-octet NETs reject at strict commit
+  and are withheld/omitted on tolerant load instead of failing `frr-reload.py`.
 - **Clamp:** `cost` to 65535 and `multihop` to 255. Omitting them would fall
   back to FRR's defaults and pull traffic onto the link or drop a multihop
   session.
