@@ -1202,7 +1202,14 @@ Per branch head `<branch>@<SHA>` for issue `#<n>`, in order:
    - the Step 3 item 1 log check: `docs/log/<issue>.md` present in the
      branch diff with Timestamp / Action / File(s) / Validation / Risk;
    - the instruction census, online, from the branch worktree:
-     `python3 scripts/instructions-census.py --online --base origin/master`.
+     `python3 scripts/instructions-census.py --online --base origin/master`;
+   - the close-keyword lint from the branch worktree:
+     `make close-keyword-lint` (or
+     `python3 scripts/close_keyword_lint.py --commits origin/master..HEAD`),
+     so no negated, scope-disclaimed, or hyphen-compound close keyword
+     reaches `master` via `git cherry-pick` + `git push origin master`
+     (install the opt-in `commit-msg` and `pre-push` hooks with
+     `make install-git-hooks` as a local backstop).
    Missing or uncovered item → do NOT land; return to Step 3.
    Delta classes (unchanged): `ledger-only` (nothing more),
    `docs/comments-only` (one seat confirms), `code` non-behavioural

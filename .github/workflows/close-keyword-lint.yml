@@ -1,19 +1,27 @@
-# close-keyword-lint.yml (#9551, #15241 A58-02): refuse a NEGATED GitHub
-# close keyword on every pull request, at a point nobody can forget.
+# close-keyword-lint.yml (#9551, #15241 A58-02, #19534): advisory check
+# refusing negated, scope-disclaimed, or hyphen-compound GitHub close
+# keywords on pull_request events.
 #
-# GitHub's close-keyword parser does not read negation: a PR title, PR body
-# or commit message saying an issue stays open closes it at merge when a
-# close verb stands in front of the number. It wrongly closed #9016 (via a
-# PR-body scope heading) and #9412 (via a commit message) on one day.
-# The title matters because the squash-landed master commit's subject IS
-# the title.
+# GitHub's close-keyword parser does not read negation and treats `-` as a
+# word boundary: a PR title, PR body, or commit message saying an issue stays
+# open or using a hyphen compound (`fail-closed #N`, `half-fixed: #N`) closes
+# that issue when it reaches the default branch. It wrongly closed #9016 (via
+# a PR-body scope heading), #9412 (via a commit message), and #6728 (via
+# `half-fixed: #6728`). The title matters because a squash-landed commit's
+# subject IS the title.
 #
-# All legs live in scripts/close_keyword_lint_ci.sh -- the PR title, the PR
-# body and every commit message in the PR's base..head range -- which this
-# job calls with the title and body passed through `env`, never
-# interpolated into a command line, so neither can inject shell. The
-# selftest and the campaign landing pipeline call the same script, so
-# there is exactly one grammar, not three.
+# All PR legs live in scripts/close_keyword_lint_ci.sh -- the PR title, the
+# PR body, and every commit message in the PR's base..head range -- called
+# with the title and body passed through `env`, never interpolated into a
+# command line, so neither can inject shell.
+#
+# Scope limit (#19534): this workflow runs on `pull_request` events only and
+# is advisory (master has no required status contexts). Direct-commit
+# landings (`git cherry-pick` + `git push origin master`, no PRs) do NOT
+# trigger it; they are checked by `make close-keyword-lint` in the Step 4
+# landing checklist (.claude/skills/campaign/SKILL.md) and the opt-in local
+# `commit-msg` / `pre-push` hooks (`make install-git-hooks`). All paths call
+# `scripts/close_keyword_lint.py`, so there is exactly one grammar.
 #
 # `edited` is load-bearing in the trigger list: without it a PR title or
 # body edited after opening -- the #9016 shape -- would never re-run this

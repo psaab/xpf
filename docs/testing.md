@@ -264,7 +264,8 @@ cell now pins `DEB_GIT_COUNT`.
 `make selftest` itself stops at once on a runner: its prerequisite
 `close-keyword-lint` lints `origin/master..HEAD`, which needs `.git`. Run the
 suite there as `sh scripts/run-selftests.sh` (what `make selftest` runs after
-that lint), and run `make close-keyword-lint` on the workstation. Legs that
+that lint), and run `make close-keyword-lint` on the workstation or in a
+`--with-git` runner lane (`scripts/vm-test-run.sh --with-git -- make close-keyword-lint`). Legs that
 run git themselves (for example `scripts/no-git-stash-selftest.sh`, which uses
 `git grep`) still fail on a runner for the same reason.
 

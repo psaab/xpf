@@ -1420,7 +1420,13 @@ scope-explaining sentence earlier in the body said "Does not close #7406."
 followed by a paragraph beginning `` `#NNNN` `` reads to the parser as
 `close #NNNN` across the blank line.
 
-**Merge pre-flight — run it on the FLATTENED body.** These phrases wrap across
+**Watch hyphen-compound words (#19534).** GitHub treats `-` as a word
+boundary, so `fail-closed #N`, `already-fixed #N`, `required-fix #N`, and
+`half-fixed: #N` all auto-close `#N` even with no negation cue (unlike
+`snake_fix #N`, where `_` is a word character). Reword to `fail-closed
+(Refs #N)` or put `#N` first.
+
+**Merge / push pre-flight — run it on the FLATTENED body.** These phrases wrap across
 lines and carry `**` mid-token, so a line-based `grep` misses them; that is how
 this got past a reviewer who was specifically looking for it:
 
@@ -1433,30 +1439,46 @@ Every hit must be an issue you intend to close. Also check every commit
 message body — GitHub scans those on the default branch too, so a clean PR
 body does not save you.
 
-**It is mechanical now (#9551, partial).** `scripts/close_keyword_lint.py`
-implements GitHub's documented grammar plus the two measured shapes above. It
-refuses a close pair that follows a negation, or a scoping heading, within its
-own clause, and names the issue and the spellings that pass. Verdicts are per
-pair, so a `Closes #N` in the same body goes through. The
-`close-keyword-lint` GitHub Actions workflow checks the PR body and every
-commit message on `opened`, `edited`, `synchronize`, and `reopened` events;
-it runs on every PR but is advisory because master has no required status
-contexts. It passes the body through `env`, never interpolated into a command
-line. The separate `CI tests` workflow also runs on every PR; the current
-workflow contract and its manual-gate limits are in
-[`ci-gate-contract.md`](ci-gate-contract.md).
+**It is mechanical now (#9551, #19534).** `scripts/close_keyword_lint.py`
+implements GitHub's documented grammar plus the measured shapes above: it
+refuses a close pair that follows a negation (including 72-column soft-wrapped
+continuations across unterminated lines), sits under a scoping heading, or is
+the tail of a hyphenated compound (`fail-closed #N`, `already-fixed #N`,
+`half-fixed: #N`), and names the issue and the spellings that pass. Verdicts
+are per pair, so a `Closes #N` in the same body goes through, and standalone
+`Closes #N` trailers, blank-line-separated paragraphs, and terminated sentences
+do not inherit a negation from the line above.
 
-- `make selftest` first runs `make close-keyword-lint`, which checks every
-  commit message in this branch (`origin/master..HEAD`), then runs
-  `scripts/run-selftests.sh`. Invoke it before merge when changing the
-  image/day-0/dist/deploy tooling covered by those self-tests.
+Enforcement scope (each surface calls `scripts/close_keyword_lint.py`):
 
-- `make close-keyword-lint` checks this branch's commit messages
+- **Direct-commit landing (default since 2026-11-05; see
+  `docs/close-all-issues-plan.md` Section 7 and `.claude/skills/campaign/SKILL.md`
+  Step 4):** run `make close-keyword-lint` (`origin/master..HEAD`) in the Step 4
+  landing checklist before `git cherry-pick` + `git push origin master`.
+  Because `git cherry-pick` does not invoke `commit-msg` and direct pushes do
+  not trigger `pull_request` workflows, install the opt-in local hooks with
+  `make install-git-hooks` (which installs both `commit-msg` and `pre-push`).
+- **Pull requests (advisory):** the `close-keyword-lint` GitHub Actions workflow
+  (`.github/workflows/close-keyword-lint.yml`) calls
+  `scripts/close_keyword_lint_ci.sh` on `opened`, `edited`, `synchronize`, and
+  `reopened` events to check the PR title, PR body, and commit range (passing
+  title and body through `env`, never interpolated into a command line). It is
+  advisory because master has no required status contexts, and it does not run
+  on direct pushes to `master`. The separate `CI tests` workflow also runs on
+  every PR; the current workflow contract and its manual-gate limits are in
+  [`ci-gate-contract.md`](ci-gate-contract.md).
+- **`make selftest`:** depends on `close-keyword-lint` (`Makefile`
+  `selftest: close-keyword-lint`) before running `scripts/run-selftests.sh`.
+  Because `close-keyword-lint` needs `.git`, runner-VM lanes without `.git`
+  run `sh scripts/run-selftests.sh` directly (`docs/testing.md`) and run
+  `make close-keyword-lint` separately (or with `vm-test-run.sh --with-git`).
+- **`make close-keyword-lint`:** checks this branch's commit messages
   (`origin/master..HEAD`); with `PR=<n>` it checks that PR's body and commit
   messages.
-- `make install-git-hooks` installs a `commit-msg` hook that refuses at commit
-  time. It is not installed by default, because one hooks directory can serve
-  every worktree of a clone.
+- **`make install-git-hooks`:** opt-in installer for both `commit-msg` (refuses
+  at `git commit` time) and `pre-push` (refuses at `git push` time, including
+  cherry-picked commits). Neither is installed by default, because one hooks
+  directory can serve every worktree of a clone.
 
 **Why this is worth a section.** The failure is invisible after the fact: the
 wrongly-closed issue reads `COMPLETED`, so every subsequent sweep for open work
@@ -1486,15 +1508,17 @@ reopening a legitimately-closed issue is its own kind of damage.
 
 ### Merging
 
-- **Every code change lands via PR.** Even revert commits. Even
-  "obviously right" one-line fixes. Even cherry-picks from someone
-  else's branch. If you find yourself typing `git push origin master`
-  for anything except a docs-only maintenance skill that explicitly
-  does that (see first principle #6), stop — open a PR.
-- Squash-merge, single commit per PR on master. Commit message is the
-  PR title.
-- Do not merge with failing tests. Do not `--no-verify` to skip hooks.
-- Close referenced issues with a pointer to the merge commit and the
+> **Superseded for campaign landing (user directive 2026-11-05):** Work lands
+> on `master` via direct `git cherry-pick` + `git push origin master` with no
+> PRs and no merges. See `docs/close-all-issues-plan.md` Section 7 and
+> `.claude/skills/campaign/SKILL.md` Step 4 (including the pre-landing
+> `make close-keyword-lint` check and opt-in `pre-push` hook). The rules below
+> apply only if an explicit PR workflow is used.
+
+- **No `--no-verify` to skip hooks**, and do not land with failing tests.
+- When a PR is used: squash-merge, single commit per PR on master (commit
+  message is the PR title).
+- Close referenced issues with a pointer to the landed commit and the
   specific follow-up issues if any part was deferred.
 
 ## Project-specific reminders

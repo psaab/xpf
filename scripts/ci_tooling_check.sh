@@ -168,6 +168,7 @@ scripts/close_keyword_lint_ci.sh
 scripts/proto_regen_check.sh
 scripts/proto-regen-check-selftest.sh
 scripts/git-hooks/commit-msg
+scripts/git-hooks/pre-push
 scripts/git-hooks/install.sh
 test/incus/ha-smoke-iperf-lib.sh
 scripts/tracked-artefact-census.sh

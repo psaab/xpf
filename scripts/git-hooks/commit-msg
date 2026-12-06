@@ -1,5 +1,6 @@
 #!/bin/sh
-# commit-msg hook (#9551): refuse a NEGATED GitHub close keyword in the message.
+# commit-msg hook (#9551, #19534): refuse a negated, scope-disclaimed, or
+# hyphen-compound GitHub close keyword in the commit message.
 # A sentence saying a commit does not fix an issue, written with the close verb
 # in front of the number, closes that issue when the commit reaches the default
 # branch.

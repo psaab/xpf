@@ -1295,19 +1295,22 @@ test-target-services-lib:
 	bash ./test/incus/target-services-selftest.sh
 	bash ./test/incus/mouse-target-setup-selftest.sh
 
-# #9551: refuse a NEGATED GitHub close keyword. GitHub's parser does not read
-# negation, so a sentence saying an issue stays open closes it at merge when a
-# close verb stands in front of the number. scripts/close_keyword_lint_ci.sh
-# holds both pull-request legs (the body and the commit range). `make selftest`
-# reaches the lint's cells through scripts/run-selftests.sh's
-# `scripts/test_*.py` glob. The PR-body workflow draft and its required
-# `workflow` OAuth scope are recorded in docs/log/9551.md as a human step.
+# #9551, #19534: refuse a negated, scope-disclaimed, or hyphen-compound GitHub
+# close keyword. GitHub's parser does not read negation and treats `-` as a
+# word boundary, so a sentence saying an issue stays open or a hyphen compound
+# (`fail-closed #N`, `half-fixed: #N`) closes that issue when it reaches the
+# default branch. scripts/close_keyword_lint_ci.sh holds all three pull-request
+# legs (title, body, and commit range) for the advisory PR workflow. Direct-
+# commit landings check commits via `make close-keyword-lint` (Step 4 checklist)
+# and the opt-in `commit-msg` / `pre-push` hooks. `make selftest` reaches the
+# lint's cells through scripts/run-selftests.sh's `scripts/test_*.py` glob.
 #   close-keyword-lint           lint this branch's commit messages
 #                                (origin/master..HEAD); PR=<n> lints that PR's
 #                                body and commit messages instead (needs gh)
-#   install-git-hooks            install the commit-msg hook: honours
-#                                core.hooksPath, refuses to replace a different
-#                                hook, and fails open in a worktree without the lint
+#   install-git-hooks            install the commit-msg and pre-push hooks:
+#                                honours core.hooksPath, refuses to replace a
+#                                different hook, and fails open in a worktree
+#                                without the lint
 #   test-close-keyword-lint-lib  the lint's cells (make selftest runs them too)
 .PHONY: close-keyword-lint install-git-hooks test-close-keyword-lint-lib
 close-keyword-lint:

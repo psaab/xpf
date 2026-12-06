@@ -518,11 +518,13 @@ skill. Work lands on `master` as ordinary commits:
   SHA everywhere this plan says "PR head".
 - **Parent lands.** After the checklist (three named seats clear,
   gates at the gated SHA, parent firsthand verification, per-change
-  log): `git fetch origin master`; rebase the branch in its own
-  worktree if behind (re-review the moved head); from the clean
-  control checkout `git cherry-pick <first>..<last>` in branch
-  order; `git push origin master`. Conflicts are fixed on the branch,
-  never resolved in the control tree.
+  log, instruction census, `make close-keyword-lint` — canonical
+  checklist in `.claude/skills/campaign/SKILL.md` Step 4): `git fetch
+  origin master`; rebase the branch in its own worktree if behind
+  (re-review the moved head); from the clean control checkout
+  `git cherry-pick <first>..<last>` in branch order; `git push origin
+  master`. Conflicts are fixed on the branch, never resolved in the
+  control tree.
 - **Close + clean up.** Verify `git log --oneline -3 origin/master`;
   close the issue citing the landed master SHA(s) + gate result;
   delete the landed branch. No `Closes #<n>` keyword is relied on.
@@ -546,6 +548,11 @@ skill. Work lands on `master` as ordinary commits:
 - Instruction expiry markers and mirrored text are checked by
   `make instructions-census` (hermetic, CI) and the parent-only
   online census before landing (`--online --base origin/master`).
+- Close-keyword hygiene on the direct-landing path is checked before
+  landing by `make close-keyword-lint` (`.claude/skills/campaign/SKILL.md`
+  Step 4) and locally by the opt-in `commit-msg` and `pre-push` hooks
+  (`make install-git-hooks`), since `git cherry-pick` skips
+  `commit-msg` and direct pushes bypass the `pull_request` workflow.
 
 ## 8. Host isolation and test execution
 

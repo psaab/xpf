@@ -242,6 +242,7 @@ scripts/proto-regen-check-selftest.sh
 scripts/ci_tooling_check.sh
 scripts/ci-tooling-check-selftest.sh
 scripts/git-hooks/commit-msg
+scripts/git-hooks/pre-push
 scripts/git-hooks/install.sh
 test/incus/ha-smoke-iperf-lib.sh
 test/incus/rg-move-soak.sh

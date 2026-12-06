@@ -1,0 +1,97 @@
+#!/bin/sh
+# pre-push hook (#19534 E12-R7-F1): refuse a negated, scope-disclaimed, or
+# hyphen-compound GitHub close keyword in any commit being pushed.
+#
+# `git cherry-pick` does not invoke `commit-msg`, and direct-commit landing
+# pushes cherry-picked commits directly to `origin/master` with no PR.
+# Installed by `make install-git-hooks` alongside `commit-msg`. Fails open
+# when the worktree predates the linter or python3 is unavailable.
+remote_name=${1:-}
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+lint="$top/scripts/close_keyword_lint.py"
+[ -f "$lint" ] || exit 0
+if ! command -v python3 >/dev/null 2>&1; then
+	echo "pre-push: python3 not found; the #9551/#19534 close-keyword lint did NOT run" >&2
+	exit 0
+fi
+
+# Resolve the remote's default branch ref (in addition to master/main) so
+# pushing a commit onto the default branch always lints remote..local, even
+# if that commit was previously pushed to a non-default branch with --no-verify.
+default_ref=""
+has_remote_refs=0
+if [ -n "$remote_name" ]; then
+	if [ -n "$(git for-each-ref --count=1 "refs/remotes/$remote_name" 2>/dev/null)" ]; then
+		has_remote_refs=1
+	fi
+	sym=$(git symbolic-ref -q "refs/remotes/$remote_name/HEAD" 2>/dev/null || true)
+	case "$sym" in
+	"refs/remotes/$remote_name/"*)
+		default_ref="refs/heads/${sym#"refs/remotes/$remote_name/"}"
+		;;
+	esac
+fi
+
+# Collect every commit SHA being pushed across all ref updates on stdin.
+shas=""
+while read -r _local_ref local_oid remote_ref remote_oid || [ -n "$local_oid" ]; do
+	[ -n "$local_oid" ] || continue
+	# Ref deletion (local OID is all zeros): nothing is pushed.
+	case "$local_oid" in
+	*[!0]*) ;;
+	*) continue ;;
+	esac
+	# Skip non-commit objects (e.g. tags pointing to blobs or trees).
+	local_commit=$(git rev-parse --verify -q "${local_oid}^{commit}" 2>/dev/null) || continue
+
+	# Determine whether remote_oid is all zeros (new ref on remote).
+	is_new=0
+	case "$remote_oid" in
+	*[!0]*) ;;
+	*) is_new=1 ;;
+	esac
+
+	remote_commit=""
+	if [ "$is_new" -eq 0 ]; then
+		remote_commit=$(git rev-parse --verify -q "${remote_oid}^{commit}" 2>/dev/null || true)
+	fi
+
+	is_default=0
+	case "$remote_ref" in
+	refs/heads/master | refs/heads/main) is_default=1 ;;
+	*)
+		if [ -n "$default_ref" ] && [ "$remote_ref" = "$default_ref" ]; then
+			is_default=1
+		fi
+		;;
+	esac
+
+	if [ -n "$remote_commit" ] && [ "$is_default" -eq 1 ]; then
+		# Pushing to the default branch: lint every commit not yet on it.
+		revs=$(git rev-list "${remote_commit}..${local_commit}") || exit 2
+	elif [ -n "$remote_commit" ]; then
+		# Updating an existing non-default branch (e.g. rebase onto or merge
+		# from origin/master): exclude commits already on the remote so legacy
+		# default-branch history is not re-linted.
+		if [ "$has_remote_refs" -eq 1 ]; then
+			revs=$(git rev-list "$local_commit" --not "$remote_commit" --remotes="$remote_name") || exit 2
+		else
+			revs=$(git rev-list "$local_commit" --not "$remote_commit" --remotes) || exit 2
+		fi
+	else
+		# New remote ref (or unseen remote_oid): lint commits not already on
+		# remote-tracking refs for this remote (or any remote when pushing by URL).
+		if [ "$has_remote_refs" -eq 1 ]; then
+			revs=$(git rev-list "$local_commit" --not --remotes="$remote_name") || exit 2
+		else
+			revs=$(git rev-list "$local_commit" --not --remotes) || exit 2
+		fi
+	fi
+	if [ -n "$revs" ]; then
+		shas="${shas}${revs}
+"
+	fi
+done
+
+[ -n "$shas" ] || exit 0
+printf '%s' "$shas" | python3 "$lint" --commit-shas -
