@@ -1073,7 +1073,17 @@ link-locals (a static fe80::/64, the stable RETH LL) still scope, with
 per-unit provenance (a static on unit A never satisfies unit B). The
 installed deny keeps covering link-local destinations — the chain is
 `policy accept`, so pending-intent is deliberately stricter than
-enforceability for DHCP-intent scopes. Unzoned DHCP units with no lease
+enforceability for DHCP-intent scopes. Since #19269, every non-lifeline
+ingress scope (zoned direct and VRF scopes including member-`iifname` twins,
+ambiguous ingress with lifeline co-member exclusion, and unzoned direct/VRF
+ingress) also structurally enforces `ip6 daddr fe80::/10` with the view's exact
+`host-inbound-traffic` allowlist and counted default-deny (and an uncounted
+drop in the host-inbound cold-boot fence after mandatory ND, established, and
+DHCPv6 reply admits), alongside an ingress-scoped `ip6 daddr fe80::/10` unicast
+ND admit for ND-retaining views (honoring `protocols ndp except`). This closes
+the carrier-down commit -> late kernel EUI-64 `fe80::` appearance window where
+the 1 Hz XDP classifier sync installs the new link-local into
+`USERSPACE_LOCAL_V6` without a commit. Unzoned DHCP units with no lease
 yet are NOT pending (no hold — a never-leasing unit must not strand the
 global barrier); instead the first apply renders per-family LAST-placed
 `iifname <dev> meta nfproto <fam> fib daddr type { local, anycast } drop` rules

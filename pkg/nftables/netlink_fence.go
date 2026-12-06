@@ -216,7 +216,43 @@ func buildHostInboundFenceNetlink(p *nlPlan, spec FenceSpec) {
 	emitHostInboundNonUnicastFenceDropsNetlink(p, spec.Views, spec.UnzonedIngressNetdevs, spec.UnzonedIngressVRFSlaves)
 	p.rule().ctEstablishedRelated().emit(verdictAccept()...)
 	buildFenceDropsAfterMandatoryAdmitsNetlink(p, spec)
+	emitHostInboundLinkLocalFenceDropsNetlink(p, spec.Views, spec.UnzonedIngressNetdevs, spec.UnzonedIngressVRFSlaves)
 	emitHostReplyGuardChainNetlink(p)
+}
+
+// emitHostInboundLinkLocalFenceDropsNetlink denies IPv6 link-local destinations
+// on every non-lifeline ingress scope during a host-inbound cold-boot fence
+// (#19269), closing the late-fe80:: carrier-up window when no real table is
+// loaded. Placed after mandatory ND admits, established flows, and DHCPv6
+// reply admits so neighbor discovery, active sessions, and leasing survive.
+func emitHostInboundLinkLocalFenceDropsNetlink(p *nlPlan, views []HostInboundZoneView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
+	linkLocal := []string{"fe80::/10"}
+	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
+	if len(unzonedIngressVRFSlaves) > 0 {
+		p.rule().sdifname(unzonedIngressVRFSlaves).daddr(famV6, linkLocal, false).emit(verdictDrop()...)
+		p.rule().iifname(unzonedIngressVRFSlaves).daddr(famV6, linkLocal, false).emit(verdictDrop()...)
+	}
+	if len(unzonedIngressNetdevs) > 0 {
+		p.rule().iifname(unzonedIngressNetdevs).daddr(famV6, linkLocal, false).emit(verdictDrop()...)
+	}
+	for _, v := range views {
+		direct := hostInboundDirectIngressNetdevs(v)
+		if len(direct) > 0 {
+			p.rule().iifname(direct).daddr(famV6, linkLocal, false).emit(verdictDrop()...)
+		}
+		for _, scope := range v.IngressVRFScopes {
+			if scope.Master != "" && len(scope.Slaves) > 0 {
+				p.rule().iifname([]string{scope.Master}).sdifname(scope.Slaves).
+					daddr(famV6, linkLocal, false).emit(verdictDrop()...)
+				p.rule().iifname(scope.Slaves).
+					daddr(famV6, linkLocal, false).emit(verdictDrop()...)
+			}
+		}
+	}
+	if len(ambiguous) > 0 {
+		p.ambiguousIngressRule(ambiguous, ambiguousLifelineSlaves).daddr(famV6, linkLocal, false).emit(verdictDrop()...)
+	}
 }
 
 // buildLo0FenceNetlink mirrors buildLo0FencePayload. The lo0 cold-boot fence

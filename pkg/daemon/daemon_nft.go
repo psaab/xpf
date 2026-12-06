@@ -2157,6 +2157,9 @@ func buildFenceTablePayload(tableName string, priority int, views []dpuserspace.
 		rules = append(rules, "    ip6 daddr "+nftAddrSet(unzonedV6)+" drop")
 	}
 	emitDHCPBackstopHostInboundDeny(&rules, unleasedV4, unleasedV6, vrfBackstop)
+	if guardStaleReplies {
+		emitHostInboundLinkLocalFenceDrops(&rules, views, unzonedIngressNetdevs, unzonedIngressVRFSlaves)
+	}
 	rules = append(rules, "  }")
 	if guardStaleReplies {
 		emitHostReplyGuardChain(&rules)
@@ -2257,11 +2260,13 @@ func emitHostInboundNDPAcceptsText(rules *[]string, views []dpuserspace.ZoneHost
 		scoped := false
 		emitIngress := func(prefix string) {
 			scoped = true
-			// Unicast union dests plus link-scope multicast, two rules
-			// (multicast dests are not in the unicast union).
+			// Unicast union dests plus link-local (#19269) and link-scope
+			// multicast (multicast and late link-local dests may be absent
+			// from the unicast union).
 			if len(zoneIngressV6) > 0 {
 				*rules = append(*rules, "    "+prefix+"ip6 daddr "+nftAddrSet(zoneIngressV6)+" "+ndRule)
 			}
+			*rules = append(*rules, "    "+prefix+"ip6 daddr fe80::/10 "+ndRule)
 			*rules = append(*rules, "    "+prefix+"ip6 daddr ff02::/16 "+ndRule)
 		}
 		if len(direct) > 0 {
@@ -3039,6 +3044,7 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 			addCounter(xnft.HostInboundDenyCounterName(v.Zone, "ip"))
 		}
 		if hostInboundEmitsDrop(v, v.V6Addrs) || hostInboundEmitsIngressDrop(v, zoneIngressV6) ||
+			hostInboundEmitsLinkLocalIngressDrop(v) ||
 			hostInboundEmitsWireGuardGuard(v.V6Addrs, wgListenPorts) ||
 			hostInboundEmitsWireGuardGuard(v.IngressDenyV6, wgListenPorts) {
 			addCounter(xnft.HostInboundDenyCounterName(v.Zone, "ip6"))
@@ -3057,15 +3063,14 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 	if hostInboundEmitsAmbiguousIngressDrop(views, ingressV4) {
 		addCounter(xnft.HostInboundDenyCounterName(dpuserspace.UnzonedHostInboundZoneLabel, "ip"))
 	}
-	if hostInboundEmitsAmbiguousIngressDrop(views, ingressV6) {
+	if len(hostInboundAmbiguousIngressNetdevs(views)) > 0 {
 		addCounter(xnft.HostInboundDenyCounterName(dpuserspace.UnzonedHostInboundZoneLabel, "ip6"))
 	}
 	if hostInboundEmitsUnzonedIngressDrop(unzonedIngressNetdevs, ingressV4) ||
 		hostInboundEmitsUnzonedIngressDrop(unzonedIngressVRFSlaves, ingressV4) {
 		addCounter(xnft.HostInboundDenyCounterName(dpuserspace.UnzonedHostInboundZoneLabel, "ip"))
 	}
-	if hostInboundEmitsUnzonedIngressDrop(unzonedIngressNetdevs, ingressV6) ||
-		hostInboundEmitsUnzonedIngressDrop(unzonedIngressVRFSlaves, ingressV6) {
+	if len(unzonedIngressNetdevs) > 0 || len(unzonedIngressVRFSlaves) > 0 {
 		addCounter(xnft.HostInboundDenyCounterName(dpuserspace.UnzonedHostInboundZoneLabel, "ip6"))
 	}
 	// #9637 residual: the reinject-accept counter is declared exactly when the
@@ -3239,27 +3244,32 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 	// LOCAL_IN master, so a zoned sibling cannot admit the unzoned member.
 	emitHostInboundUnzonedVRFIngressDrop(&rules, unzonedIngressVRFSlaves, "ip", ingressV4)
 	emitHostInboundUnzonedVRFIngressDrop(&rules, unzonedIngressVRFSlaves, "ip6", ingressV6)
+	emitHostInboundUnzonedVRFIngressDrop(&rules, unzonedIngressVRFSlaves, "ip6", []string{"fe80::/10"})
 	// #11574: exact accepts follow the counted mismatch drops emitted before
 	// stateful and service admits; only the unique same-zone ingress/daddr tuple
 	// reaches these accepts.
 	emitHostInboundWireGuardIngressAccepts(&rules, views, "ip", wgListenPorts, wgZonePorts)
 	emitHostInboundWireGuardIngressAccepts(&rules, views, "ip6", wgListenPorts, wgZonePorts)
-	// #9637/#12229: each unambiguous ingress scope judges every zone-owned and
-	// lifeline-withheld destination using that view's service policy. Ambiguous
-	// scopes retain destination-owner service admits and their counted catch-all.
+	// #9637/#12229/#19269: each unambiguous ingress scope judges every
+	// zone-owned and lifeline-withheld destination plus IPv6 link-locals
+	// (fe80::/10) using that view's service policy. Ambiguous scopes retain
+	// destination-owner service admits and their counted catch-all.
 	for _, v := range views {
 		emitHostInboundZoneIngress(&rules, v, "ip", zoneIngressV4)
 		emitHostInboundZoneIngress(&rules, v, "ip6", zoneIngressV6)
+		emitHostInboundZoneLinkLocalIngress(&rules, v)
 	}
 	emitHostInboundAmbiguousIngressAccepts(&rules, views, "ip")
 	emitHostInboundAmbiguousIngressDrop(&rules, views, "ip", ingressV4)
 	emitHostInboundAmbiguousIngressAccepts(&rules, views, "ip6")
 	emitHostInboundAmbiguousIngressDrop(&rules, views, "ip6", ingressV6)
-	// #11409: unzoned ingress cannot reach a zoned destination's service
-	// fallback or the residual established accept. Non-physical reinjection
-	// devices intentionally retain destination policy.
+	emitHostInboundAmbiguousIngressDrop(&rules, views, "ip6", []string{"fe80::/10"})
+	// #11409/#19269: unzoned ingress cannot reach a zoned destination's
+	// service fallback or the residual established accept. Non-physical
+	// reinjection devices intentionally retain destination policy.
 	emitHostInboundUnzonedIngressDrop(&rules, unzonedIngressNetdevs, "ip", ingressV4)
 	emitHostInboundUnzonedIngressDrop(&rules, unzonedIngressNetdevs, "ip6", ingressV6)
+	emitHostInboundUnzonedIngressDrop(&rules, unzonedIngressNetdevs, "ip6", []string{"fe80::/10"})
 	// Preserve the broad established-flow behavior for ingress not otherwise
 	// adjudicated; both source guards above run first.
 	rules = append(rules, "    ct state established,related accept")
@@ -3551,6 +3561,37 @@ func emitHostInboundNonUnicastFenceDrops(rules *[]string, views []dpuserspace.Zo
 		if len(ambiguous) > 0 {
 			*rules = append(*rules, "    "+hostInboundAmbiguousIngressPrefix(ambiguous, ambiguousLifelineSlaves)+family+" daddr "+nftAddrSet(addrs)+" drop")
 		}
+	}
+}
+
+// emitHostInboundLinkLocalFenceDrops mirrors
+// emitHostInboundLinkLocalFenceDropsNetlink (#19269): denies IPv6 link-local
+// destinations on every non-lifeline ingress scope during a host-inbound
+// cold-boot fence after mandatory ND, established, and DHCPv6 reply admits.
+func emitHostInboundLinkLocalFenceDrops(rules *[]string, views []dpuserspace.ZoneHostInboundView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
+	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
+	if len(unzonedIngressVRFSlaves) > 0 {
+		*rules = append(*rules, "    meta sdifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" ip6 daddr fe80::/10 drop")
+		*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" ip6 daddr fe80::/10 drop")
+	}
+	if len(unzonedIngressNetdevs) > 0 {
+		*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressNetdevs)+" ip6 daddr fe80::/10 drop")
+	}
+	for _, v := range views {
+		direct := hostInboundDirectIngressNetdevs(v)
+		if len(direct) > 0 {
+			*rules = append(*rules, "    iifname "+nftIifnameSet(direct)+" ip6 daddr fe80::/10 drop")
+		}
+		for _, vrf := range v.IngressVRFScopes {
+			if vrf.Master != "" && len(vrf.Slaves) > 0 {
+				*rules = append(*rules, "    "+hostInboundVRFIngressPrefix(vrf.Master, vrf.Slaves)+"ip6 daddr fe80::/10 drop")
+				*rules = append(*rules, "    iifname "+nftIifnameSet(vrf.Slaves)+" ip6 daddr fe80::/10 drop")
+			}
+		}
+	}
+	if len(ambiguous) > 0 {
+		*rules = append(*rules, "    "+hostInboundAmbiguousIngressPrefix(ambiguous, ambiguousLifelineSlaves)+"ip6 daddr fe80::/10 drop")
 	}
 }
 func appendHostInboundScreenFloodSet(rules *[]string, name, keyType string, size int) {

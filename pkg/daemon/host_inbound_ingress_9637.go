@@ -321,6 +321,13 @@ func hostInboundEmitsIngressDrop(v dpuserspace.ZoneHostInboundView, dests []stri
 		hostInboundEmitsDrop(v, dests)
 }
 
+// hostInboundEmitsLinkLocalIngressDrop reports whether
+// emitHostInboundZoneLinkLocalIngress emits a counted catch-all drop (#19269).
+func hostInboundEmitsLinkLocalIngressDrop(v dpuserspace.ZoneHostInboundView) bool {
+	return (len(hostInboundDirectIngressNetdevs(v)) > 0 || len(v.IngressVRFScopes) > 0) &&
+		!hostInboundAllowsAll(v)
+}
+
 // hostInboundAmbiguousIngressNetdevs returns the builder's single, sorted list
 // of effective netdevs claimed by multiple zone views. The builder attaches
 // this list to one view only, rather than duplicating its global guard.
@@ -366,6 +373,26 @@ func emitHostInboundZoneIngress(rules *[]string, v dpuserspace.ZoneHostInboundVi
 			continue
 		}
 		emitHostInboundZoneIngressScope(rules, v, hostInboundVRFIngressPrefix(scope.Master, scope.Slaves), family, dests)
+	}
+}
+
+// emitHostInboundZoneLinkLocalIngress mirrors
+// emitHostInboundZoneLinkLocalIngressNetlink (#19269): enforces the view's
+// exact host-inbound policy against IPv6 link-local destinations (fe80::/10)
+// on every direct and VRF ingress owned by the view (including VRF
+// member-iifname twins, #16861).
+func emitHostInboundZoneLinkLocalIngress(rules *[]string, v dpuserspace.ZoneHostInboundView) {
+	linkLocal := []string{"fe80::/10"}
+	direct := hostInboundDirectIngressNetdevs(v)
+	if len(direct) > 0 {
+		emitHostInboundZoneIngressScope(rules, v, "iifname "+nftIifnameSet(direct)+" ", "ip6", linkLocal)
+	}
+	for _, scope := range v.IngressVRFScopes {
+		if scope.Master == "" || len(scope.Slaves) == 0 {
+			continue
+		}
+		emitHostInboundZoneIngressScope(rules, v, hostInboundVRFIngressPrefix(scope.Master, scope.Slaves), "ip6", linkLocal)
+		emitHostInboundZoneIngressScope(rules, v, "iifname "+nftIifnameSet(scope.Slaves)+" ", "ip6", linkLocal)
 	}
 }
 

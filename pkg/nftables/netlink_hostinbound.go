@@ -110,27 +110,32 @@ func buildHostInboundNetlink(p *nlPlan, spec HostInboundSpec) {
 	// LOCAL_IN master, so a zoned sibling cannot admit an unzoned member.
 	emitHostInboundUnzonedVRFIngressDropNetlink(p, spec.UnzonedIngressVRFSlaves, famV4, ingressV4)
 	emitHostInboundUnzonedVRFIngressDropNetlink(p, spec.UnzonedIngressVRFSlaves, famV6, ingressV6)
+	emitHostInboundUnzonedVRFIngressDropNetlink(p, spec.UnzonedIngressVRFSlaves, famV6, []string{"fe80::/10"})
 	// #11574: selected WG ports are admitted only for the matching unique
 	// destination-owner ingress zone. Their remaining tuples are denied before
 	// host-service or any-service rules can reach broad accepts.
 	emitHostInboundWireGuardIngressNetlink(p, spec.Views, famV4, spec.WGListenPorts, spec.WGZonePorts)
 	emitHostInboundWireGuardIngressNetlink(p, spec.Views, famV6, spec.WGListenPorts, spec.WGZonePorts)
-	// #9637/#12229: each unambiguous ingress scope judges every zone-owned and
-	// lifeline-withheld destination using that view's service policy. Ambiguous
-	// scopes retain destination-owner service admits and their counted catch-all.
+	// #9637/#12229/#19269: each unambiguous ingress scope judges every
+	// zone-owned and lifeline-withheld destination plus IPv6 link-locals
+	// (fe80::/10) using that view's service policy. Ambiguous scopes retain
+	// destination-owner service admits and their counted catch-all.
 	zoneIngressV4, zoneIngressV6 := hostInboundZoneIngressDestinations(spec.Views)
 	for _, v := range spec.Views {
 		emitHostInboundZoneIngressNetlink(p, v, famV4, zoneIngressV4)
 		emitHostInboundZoneIngressNetlink(p, v, famV6, zoneIngressV6)
+		emitHostInboundZoneLinkLocalIngressNetlink(p, v)
 	}
 	emitHostInboundAmbiguousIngressAcceptsNetlink(p, spec.Views, famV4)
 	emitHostInboundAmbiguousIngressDropNetlink(p, spec.Views, famV4, ingressV4)
 	emitHostInboundAmbiguousIngressAcceptsNetlink(p, spec.Views, famV6)
 	emitHostInboundAmbiguousIngressDropNetlink(p, spec.Views, famV6, ingressV6)
-	// #11409: physical ingress with no surviving zone is denied before the
-	// residual established accept and destination-only fallback.
+	emitHostInboundAmbiguousIngressDropNetlink(p, spec.Views, famV6, []string{"fe80::/10"})
+	// #11409/#19269: physical ingress with no surviving zone is denied before
+	// the residual established accept and destination-only fallback.
 	emitHostInboundUnzonedIngressDropNetlink(p, spec.UnzonedIngressNetdevs, famV4, ingressV4)
 	emitHostInboundUnzonedIngressDropNetlink(p, spec.UnzonedIngressNetdevs, famV6, ingressV6)
+	emitHostInboundUnzonedIngressDropNetlink(p, spec.UnzonedIngressNetdevs, famV6, []string{"fe80::/10"})
 	p.rule().ctEstablishedRelated().emit(verdictAccept()...)
 	for _, v := range spec.Views {
 		emitHostInboundZoneNetlink(p, v, famV4, v.V4Addrs)
@@ -241,7 +246,7 @@ func declareHostInboundCounters(p *nlPlan, spec HostInboundSpec) {
 			decl(HostInboundScreenFloodCounterName(rule, true))
 		}
 	}
-	ingressV4, ingressV6 := hostInboundIngressDestinations(spec.Views, spec.UnzonedV4, spec.UnzonedV6)
+	ingressV4, _ := hostInboundIngressDestinations(spec.Views, spec.UnzonedV4, spec.UnzonedV6)
 	zoneIngressV4, zoneIngressV6 := hostInboundZoneIngressDestinations(spec.Views)
 	for _, v := range spec.Views {
 		if hostInboundEmitsDrop(v, v.V4Addrs) || hostInboundEmitsIngressDrop(v, zoneIngressV4) ||
@@ -250,6 +255,7 @@ func declareHostInboundCounters(p *nlPlan, spec HostInboundSpec) {
 			decl(HostInboundDenyCounterName(v.Zone, "ip"))
 		}
 		if hostInboundEmitsDrop(v, v.V6Addrs) || hostInboundEmitsIngressDrop(v, zoneIngressV6) ||
+			hostInboundEmitsLinkLocalIngressDrop(v) ||
 			hostInboundWGGuardEmits(v.V6Addrs, spec.WGListenPorts) ||
 			hostInboundWGGuardEmits(v.IngressDenyV6, spec.WGListenPorts) {
 			decl(HostInboundDenyCounterName(v.Zone, "ip6"))
@@ -266,15 +272,14 @@ func declareHostInboundCounters(p *nlPlan, spec HostInboundSpec) {
 	if hostInboundEmitsAmbiguousIngressDrop(spec.Views, ingressV4) {
 		decl(HostInboundDenyCounterName(unzonedHostInboundZoneLabel, "ip"))
 	}
-	if hostInboundEmitsAmbiguousIngressDrop(spec.Views, ingressV6) {
+	if len(hostInboundAmbiguousIngressNetdevs(spec.Views)) > 0 {
 		decl(HostInboundDenyCounterName(unzonedHostInboundZoneLabel, "ip6"))
 	}
 	if hostInboundEmitsUnzonedIngressDrop(spec.UnzonedIngressNetdevs, ingressV4) ||
 		hostInboundEmitsUnzonedIngressDrop(spec.UnzonedIngressVRFSlaves, ingressV4) {
 		decl(HostInboundDenyCounterName(unzonedHostInboundZoneLabel, "ip"))
 	}
-	if hostInboundEmitsUnzonedIngressDrop(spec.UnzonedIngressNetdevs, ingressV6) ||
-		hostInboundEmitsUnzonedIngressDrop(spec.UnzonedIngressVRFSlaves, ingressV6) {
+	if len(spec.UnzonedIngressNetdevs) > 0 || len(spec.UnzonedIngressVRFSlaves) > 0 {
 		decl(HostInboundDenyCounterName(unzonedHostInboundZoneLabel, "ip6"))
 	}
 	// #9637 residual: the reinject-accept counter, declared exactly when the
@@ -389,6 +394,13 @@ func emitHostInboundNDPAcceptsCountedNetlink(p *nlPlan, views []HostInboundZoneV
 				a.icmpType(famV6, []uint8{133, 134, 135, 136})
 				counter(a)
 			}
+			// #19269: admit unicast ND (NUD NS, solicited NA, RS/RA) to any
+			// link-local on this retaining view's ingress, even when fe80::
+			// appeared after the snapshot and is absent from zoneIngressV6.
+			ll := mk()
+			ll.daddr(famV6, []string{"fe80::/10"}, false)
+			ll.icmpType(famV6, []uint8{133, 134, 135, 136})
+			counter(ll)
 			a := mk()
 			a.daddr(famV6, []string{"ff02::/16"}, false)
 			a.icmpType(famV6, []uint8{133, 134, 135, 136})

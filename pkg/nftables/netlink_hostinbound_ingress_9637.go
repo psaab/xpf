@@ -56,6 +56,14 @@ func hostInboundEmitsIngressDrop(v HostInboundZoneView, dests []string) bool {
 		hostInboundEmitsDrop(v, dests)
 }
 
+// hostInboundEmitsLinkLocalIngressDrop reports whether the view emits a
+// counted catch-all drop for IPv6 link-local destinations on its ingress scope
+// (#19269).
+func hostInboundEmitsLinkLocalIngressDrop(v HostInboundZoneView) bool {
+	return (len(hostInboundDirectIngressNetdevs(v)) > 0 || len(v.IngressVRFScopes) > 0) &&
+		!hostInboundAllowsAll(v)
+}
+
 func hostInboundWGGuardEmits(addrs []string, listenPorts []uint16) bool {
 	return len(addrs) > 0 && len(listenPorts) > 0
 }
@@ -330,6 +338,36 @@ func emitHostInboundZoneIngressNetlink(p *nlPlan, v HostInboundZoneView, f nlFam
 		}
 		emitHostInboundZoneIngressScopeNetlink(p, v, f, func() *ruleAsm {
 			return p.rule().iifname([]string{scope.Master}).sdifname(scope.Slaves).daddr(f, dests, false)
+		})
+	}
+}
+
+// emitHostInboundZoneLinkLocalIngressNetlink enforces the view's exact
+// host-inbound policy against IPv6 link-local destinations (fe80::/10) on
+// every direct and VRF ingress owned by the view (#19269). Linux addrconf
+// defers EUI-64 fe80:: creation on a non-RETH interface until carrier arrives,
+// so snapshotted daddr sets omit late-appearing link-locals while the 1 Hz XDP
+// classifier poll adds them to USERSPACE_LOCAL_V6; judging fe80::/10 by
+// ingress scope closes that policy-accept bypass with zero race window. VRF
+// scopes emit both master+sdifname and member-iifname twins (#16861).
+func emitHostInboundZoneLinkLocalIngressNetlink(p *nlPlan, v HostInboundZoneView) {
+	linkLocal := []string{"fe80::/10"}
+	direct := hostInboundDirectIngressNetdevs(v)
+	if len(direct) > 0 {
+		emitHostInboundZoneIngressScopeNetlink(p, v, famV6, func() *ruleAsm {
+			return p.rule().iifname(direct).daddr(famV6, linkLocal, false)
+		})
+	}
+	for _, scope := range v.IngressVRFScopes {
+		if scope.Master == "" || len(scope.Slaves) == 0 {
+			continue
+		}
+		sc := scope
+		emitHostInboundZoneIngressScopeNetlink(p, v, famV6, func() *ruleAsm {
+			return p.rule().iifname([]string{sc.Master}).sdifname(sc.Slaves).daddr(famV6, linkLocal, false)
+		})
+		emitHostInboundZoneIngressScopeNetlink(p, v, famV6, func() *ruleAsm {
+			return p.rule().iifname(sc.Slaves).daddr(famV6, linkLocal, false)
 		})
 	}
 }
