@@ -99,7 +99,7 @@ func TestJunos9DaemonCopyPreservesProvenance15990(t *testing.T) {
 				" ip ospf message-digest-key 1 md5 $9$\n",
 				" ip ospf authentication-key $9$\n",
 				" ip rip authentication string $9$\n",
-				" area-password md5 $9$\n",
+				" area-password md5 $9$ authenticate snp validate\n",
 				" isis password md5 $9$\n",
 			} {
 				if !strings.Contains(got, want) {

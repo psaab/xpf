@@ -305,7 +305,7 @@ func TestJunos9PrefixedPlaintextOSPFISIS15990(t *testing.T) {
 			for _, want := range []string{
 				" ip ospf message-digest-key 1 md5 $9$\n",
 				" ip ospf authentication-key $9$\n",
-				" area-password md5 $9$\n",
+				" area-password md5 $9$ authenticate snp validate\n",
 				" isis password md5 $9$\n",
 			} {
 				if !strings.Contains(got, want) {
@@ -372,7 +372,7 @@ func TestJunos9MalformedOSPFISISWithheld15990(t *testing.T) {
 	if strings.Contains(got, "interface trust0\n") || strings.Contains(got, "$9$") {
 		t.Errorf("malformed IS-IS interface credential was activated or rendered literally (#15990):\n%s", got)
 	}
-	if !strings.Contains(got, " area-password md5 s3cret\n") || !strings.Contains(got, "interface trust1\n") ||
+	if !strings.Contains(got, " area-password md5 s3cret authenticate snp validate\n") || !strings.Contains(got, "interface trust1\n") ||
 		!strings.Contains(got, " isis password md5 s3cret\n") {
 		t.Errorf("healthy IS-IS global/interface controls were withheld (#15990):\n%s", got)
 	}

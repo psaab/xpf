@@ -204,12 +204,17 @@ func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, v
 						"authentication-type md5 to authenticate with a digest (#9105)",
 						"accepted", config.AuthTypeSpellings())
 				}
+				// #19364: FRR isisd defaults `authenticate-snp` to `none`,
+				// leaving CSNP/PSNP PDUs unauthenticated when bare
+				// area-password/domain-password is emitted. Append
+				// `authenticate snp validate` so both LSPs and SNPs are
+				// authenticated and verified on receipt.
 				if config.AuthTypeIsMD5(isis.AuthType) {
-					fmt.Fprintf(b, " area-password md5 %s\n", isisGlobalTok14977)
-					fmt.Fprintf(b, " domain-password md5 %s\n", isisGlobalTok14977)
+					fmt.Fprintf(b, " area-password md5 %s authenticate snp validate\n", isisGlobalTok14977)
+					fmt.Fprintf(b, " domain-password md5 %s authenticate snp validate\n", isisGlobalTok14977)
 				} else {
-					fmt.Fprintf(b, " area-password clear %s\n", isisGlobalTok14977)
-					fmt.Fprintf(b, " domain-password clear %s\n", isisGlobalTok14977)
+					fmt.Fprintf(b, " area-password clear %s authenticate snp validate\n", isisGlobalTok14977)
+					fmt.Fprintf(b, " domain-password clear %s authenticate snp validate\n", isisGlobalTok14977)
 				}
 			}
 			b.WriteString("exit\n!\n")
@@ -299,6 +304,19 @@ func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, v
 						fmt.Fprintf(b, " isis password md5 %s\n", isisIfaceTok14977[iface.Name])
 					} else {
 						fmt.Fprintf(b, " isis password clear %s\n", isisIfaceTok14977[iface.Name])
+					}
+				} else if isisGlobalTok14977 != "" {
+					// #19364: FRR isisd does not authenticate IIH (hello)
+					// PDUs from area-password/domain-password; circuits
+					// without an explicit per-interface override inherit the
+					// pre-validated protocol-level key and auth type (#14977,
+					// #19296, #19496). Applied to passive circuits too (as
+					// RIP does) so removing `passive` via frr-reload never
+					// opens an unauthenticated-hello window.
+					if config.AuthTypeIsMD5(isis.AuthType) {
+						fmt.Fprintf(b, " isis password md5 %s\n", isisGlobalTok14977)
+					} else {
+						fmt.Fprintf(b, " isis password clear %s\n", isisGlobalTok14977)
 					}
 				}
 				// `isis bfd` / `isis bfd profile <name>` are interface-scoped

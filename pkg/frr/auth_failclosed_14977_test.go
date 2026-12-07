@@ -141,7 +141,7 @@ func TestISISUnrenderableAuthDoesNotActivate14977(t *testing.T) {
 	keyed := &config.ISISConfig{NET: "49.0001.0100.0000.0001.00", Level: "level-2", AuthType: "md5", AuthKey: config.NewSecret("s3cret"),
 		Interfaces: []*config.ISISInterface{{Name: "trust0", AuthType: "md5", AuthKey: config.NewSecret("s3cret")}}}
 	got := New().generateProtocols(nil, nil, nil, nil, keyed, "", 0, nil, nil)
-	for _, w := range []string{"router isis xpf\n", " area-password md5 s3cret\n", " ip router isis xpf\n", " isis password md5 s3cret\n"} {
+	for _, w := range []string{"router isis xpf\n", " area-password md5 s3cret authenticate snp validate\n", " ip router isis xpf\n", " isis password md5 s3cret\n"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("keyed IS-IS lost %q:\n%s", w, got)
 		}
@@ -166,7 +166,7 @@ func TestISISBadIfaceAuthKeepsHealthyGlobal14977(t *testing.T) {
 			{Name: "trust1", AuthType: "md5", AuthKey: config.NewSecret("s3cret")},
 		}}
 	got := New().generateProtocols(nil, nil, nil, nil, isis, "", 0, nil, nil)
-	if !strings.Contains(got, " area-password md5 s3cret\n") {
+	if !strings.Contains(got, " area-password md5 s3cret authenticate snp validate\n") {
 		t.Fatalf("healthy global IS-IS auth was suppressed with the bad interface:\n%s", got)
 	}
 	if strings.Contains(got, "interface trust0\n") {

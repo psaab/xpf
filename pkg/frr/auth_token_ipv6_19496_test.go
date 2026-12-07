@@ -255,7 +255,7 @@ func TestISISFailClosedOnIPv6AuthKey19496(t *testing.T) {
 			if strings.Contains(got, "interface eth0\n") {
 				t.Errorf("IS-IS interface with IPv6-parsable key must be omitted fail-closed:\n%s", got)
 			}
-			if !strings.Contains(got, " area-password md5 my:secret:key\n") {
+			if !strings.Contains(got, " area-password md5 my:secret:key authenticate snp validate\n") {
 				t.Errorf("healthy IS-IS global colon-bearing non-IPv6 password missing:\n%s", got)
 			}
 			if !strings.Contains(got, " isis password md5 10:20:30\n") {

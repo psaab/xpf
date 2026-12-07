@@ -2587,8 +2587,9 @@ func TestGenerateProtocols_ISISAuth(t *testing.T) {
 	got := m.generateProtocols(nil, nil, nil, nil, isis, "", 0, nil, nil)
 
 	checks := []string{
-		"area-password md5 isisSecret\n",
-		"domain-password md5 isisSecret\n",
+		"area-password md5 isisSecret authenticate snp validate\n",
+		"domain-password md5 isisSecret authenticate snp validate\n",
+		" isis password md5 isisSecret\n",
 	}
 	for _, want := range checks {
 		if !strings.Contains(got, want) {
@@ -2611,8 +2612,9 @@ func TestGenerateProtocols_ISISAuthClear(t *testing.T) {
 	got := m.generateProtocols(nil, nil, nil, nil, isis, "", 0, nil, nil)
 
 	checks := []string{
-		"area-password clear plainpw\n",
-		"domain-password clear plainpw\n",
+		"area-password clear plainpw authenticate snp validate\n",
+		"domain-password clear plainpw authenticate snp validate\n",
+		" isis password clear plainpw\n",
 	}
 	for _, want := range checks {
 		if !strings.Contains(got, want) {

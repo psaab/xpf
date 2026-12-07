@@ -34,8 +34,8 @@ var keyBearingLines = map[string]int{
 	"ip ospf message-digest-key":   6, // ip ospf message-digest-key <id> md5 <key>
 	"ip ospf authentication-key":   4, // ip ospf authentication-key <key>
 	"ip rip authentication string": 5, // ip rip authentication string <key>
-	"area-password":                3, // area-password <alg> <key>
-	"domain-password":              3, // domain-password <alg> <key>
+	"area-password":                6, // area-password <alg> <key> authenticate snp validate
+	"domain-password":              6, // domain-password <alg> <key> authenticate snp validate
 	"isis password":                4, // isis password <alg> <key>
 }
 

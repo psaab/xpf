@@ -22,9 +22,9 @@ func TestISISKeyedRenderUnchanged14399(t *testing.T) {
 		want []string
 	}{
 		{"global md5", &config.ISISConfig{NET: "49.0001.0100.0000.0001.00", Level: "level-2", AuthType: "md5", AuthKey: config.NewSecret("s3cret")},
-			[]string{" area-password md5 s3cret\n", " domain-password md5 s3cret\n"}},
+			[]string{" area-password md5 s3cret authenticate snp validate\n", " domain-password md5 s3cret authenticate snp validate\n"}},
 		{"global simple", &config.ISISConfig{NET: "49.0001.0100.0000.0001.00", Level: "level-2", AuthType: "simple", AuthKey: config.NewSecret("s3cret")},
-			[]string{" area-password clear s3cret\n", " domain-password clear s3cret\n"}},
+			[]string{" area-password clear s3cret authenticate snp validate\n", " domain-password clear s3cret authenticate snp validate\n"}},
 		{"iface md5", &config.ISISConfig{NET: "49.0001.0100.0000.0001.00", Level: "level-2", Interfaces: []*config.ISISInterface{{Name: "trust0", AuthType: "md5", AuthKey: config.NewSecret("s3cret")}}},
 			[]string{" isis password md5 s3cret\n"}},
 		{"iface simple", &config.ISISConfig{NET: "49.0001.0100.0000.0001.00", Level: "level-2", Interfaces: []*config.ISISInterface{{Name: "trust0", AuthType: "simple", AuthKey: config.NewSecret("s3cret")}}},

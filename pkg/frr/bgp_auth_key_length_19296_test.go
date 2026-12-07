@@ -140,8 +140,8 @@ func TestISISOverlongAuthKeyFailClosed19296(t *testing.T) {
 				}
 			}
 			for _, want := range []string{
-				" area-password md5 " + key254 + "\n",
-				" domain-password md5 " + key254 + "\n",
+				" area-password md5 " + key254 + " authenticate snp validate\n",
+				" domain-password md5 " + key254 + " authenticate snp validate\n",
 				"interface ge-0/0/3.0\n",
 				" isis password md5 " + key254 + "\n",
 			} {
@@ -247,7 +247,7 @@ func TestBGPAndISISJunos9PostDecodeRenderBelt19296(t *testing.T) {
 	if strings.Contains(got, "interface ge-0/0/1.0") || strings.Contains(got, key255) {
 		t.Fatalf("compiled $9$ 255-byte IS-IS interface was not omitted fail-closed:\n%s", got)
 	}
-	if !strings.Contains(got, " area-password md5 "+key254+"\n") ||
+	if !strings.Contains(got, " area-password md5 "+key254+" authenticate snp validate\n") ||
 		!strings.Contains(got, "interface ge-0/0/2.0\n") ||
 		!strings.Contains(got, " isis password md5 "+key254+"\n") {
 		t.Fatalf("compiled $9$ 254-byte IS-IS keys did not render:\n%s", got)
@@ -283,7 +283,7 @@ func TestBGPAndISISJunos9PostDecodeRenderBelt19296(t *testing.T) {
 	if strings.Contains(gotDirectISIS, "interface ge-0/0/1.0") || strings.Contains(gotDirectISIS, key255) {
 		t.Fatalf("unprocessed $9$ 255-byte IS-IS interface was not omitted fail-closed:\n%s", gotDirectISIS)
 	}
-	if !strings.Contains(gotDirectISIS, " area-password md5 "+key254+"\n") ||
+	if !strings.Contains(gotDirectISIS, " area-password md5 "+key254+" authenticate snp validate\n") ||
 		!strings.Contains(gotDirectISIS, " isis password md5 "+key254+"\n") {
 		t.Fatalf("unprocessed $9$ 254-byte IS-IS keys did not render decoded:\n%s", gotDirectISIS)
 	}

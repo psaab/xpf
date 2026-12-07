@@ -2655,6 +2655,19 @@ form from the same resolved sources (`redistributeEntries`) the other routers us
 - the levels come from the router's is-type, through the same `CanonicalISISLevel`
   the is-type line uses. level-1 renders level-1, level-1-2 renders one line per
   level, and anything else renders the narrow level-2 default.
+- **IS-IS protocol-level authentication authenticates SNPs and inherits onto
+  circuits (#19364).** FRR `isisd` defaults `authenticate-snp` to `none` on
+  bare `area-password` / `domain-password` (authenticating LSPs only) and does
+  not apply area/domain passwords to IIH (hello) PDUs. `renderISIS16125`
+  therefore emits `area-password <md5|clear> <tok> authenticate snp validate`
+  and `domain-password <md5|clear> <tok> authenticate snp validate`, and
+  inherits the pre-validated protocol-level key and auth type onto every
+  enabled IS-IS interface without an explicit per-interface `authentication-key`
+  override (`isis password <md5|clear> <tok>`, including passive circuits to
+  match RIP and avoid an unauthenticated-hello window when `passive` is
+  removed via `frr-reload`). An explicit per-interface key overrides the
+  protocol-level key on that circuit; a broken or keyless per-interface auth
+  still fails closed by omitting only that circuit (#14399/#14977/#19296).
 - **Junos `loops N` renders as FRR `allowas-in N-1` (#15009).**
   Junos `loops` hides a route when the local AS is detected N or more
   times (allows N-1 occurrences; `loops 1` is the default 0-allowed

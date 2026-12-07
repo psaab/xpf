@@ -1501,8 +1501,8 @@ arm:
 | site | recognised | anything else |
 |---|---|---|
 | RIP | `ip rip authentication mode md5` | `mode text` |
-| IS-IS area/domain | `area-password md5` | `area-password clear` |
-| IS-IS per-interface | `isis password md5` | `isis password clear` |
+| IS-IS area/domain | `area-password md5 <tok> authenticate snp validate` | `area-password clear <tok> authenticate snp validate` |
+| IS-IS per-interface (or inherited) | `isis password md5 <tok>` | `isis password clear <tok>` |
 
 So a one-character typo does not remove authentication — it **silently
 downgrades md5 to plaintext**, putting the operator's key on the wire in the
@@ -1676,6 +1676,21 @@ The fix mirrors #15013 (RIP), #16628/#17680 (OSPF), and #14977:
 
 Both bounds count **bytes** (not runes) of the **post-`$9$`-decode**
 plaintext, matching the fixed-width byte buffers in Linux and FRR.
+
+### `protocols isis` protocol-level authentication covers LSPs, SNPs, and IIH hellos (#19364)
+
+In FRR `isisd` (`frr-isisd.yang`), bare `area-password` / `domain-password`
+defaults `authenticate-snp` to `none` (leaving CSNP/PSNP PDUs unauthenticated)
+and does not authenticate IIH (hello) PDUs, which require circuit-level
+`isis password`. `renderISIS16125` now emits `authenticate snp validate` on
+both `area-password` and `domain-password`, and inherits the pre-validated
+protocol-level key and `authentication-type` onto every enabled IS-IS
+interface without an explicit per-interface `authentication-key` override
+(including passive circuits, matching RIP and preventing an unauthenticated
+hello window if `passive` is later removed). Per-interface
+`authentication-key` / `authentication-type` overrides protocol-level auth on
+that interface, while invalid or keyless per-interface auth continues to fail
+closed (#14399, #14977, #19296).
 
 ### `protocols isis interface <if> level` — the PER-INTERFACE circuit type (#8450)
 

@@ -149,6 +149,44 @@ func TestRenderedRoutingConfigAcceptedByFRR11417(t *testing.T) {
 				" net 49.0001.0002.0003.0004.0005.0006.0007.0008.0009.00\n",
 			},
 		},
+		{
+			name: "IS-IS protocol auth SNP validate and IIH inheritance across levels and VRF (#19364)",
+			config: FullConfig{
+				ISIS: &config.ISISConfig{
+					NET:      "49.0001.0100.0000.0001.00",
+					Level:    "level-1",
+					AuthType: "md5",
+					AuthKey:  config.NewSecret("global-md5"),
+					Interfaces: []*config.ISISInterface{
+						{Name: "ge-0-0-0"},
+						{Name: "ge-0-0-1", AuthType: "simple", AuthKey: config.NewSecret("iface-clr")},
+						{Name: "lo0", Passive: true},
+					},
+				},
+				Instances: []InstanceConfig{{
+					Name: "ISISAUTH", VRFName: "vrf-ISISAUTH", TableID: 103,
+					ISIS: &config.ISISConfig{
+						NET:      "49.0001.0100.0000.0002.00",
+						Level:    "level-2",
+						AuthType: "simple",
+						AuthKey:  config.NewSecret("vrf-clear"),
+						Interfaces: []*config.ISISInterface{
+							{Name: "ge-0-0-2"},
+						},
+					},
+				}},
+			},
+			keyword: "router isis ",
+			mustContain: []string{
+				" area-password md5 global-md5 authenticate snp validate\n",
+				" domain-password md5 global-md5 authenticate snp validate\n",
+				" isis password md5 global-md5\n",
+				" isis password clear iface-clr\n",
+				" area-password clear vrf-clear authenticate snp validate\n",
+				" domain-password clear vrf-clear authenticate snp validate\n",
+				" isis password clear vrf-clear\n",
+			},
+		},
 	}
 	// #16125 / W1.12 (#16206): the per-protocol golden corpus is also
 	// the real-FRR oracle corpus. Each golden fixture that renders a

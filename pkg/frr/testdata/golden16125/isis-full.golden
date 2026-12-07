@@ -8,14 +8,15 @@ router isis xpf
  redistribute ipv6 connected level-1
  redistribute ipv6 connected level-2
  metric-style wide
- area-password md5 isis-secret
- domain-password md5 isis-secret
+ area-password md5 isis-secret authenticate snp validate
+ domain-password md5 isis-secret authenticate snp validate
 exit
 !
 interface ge-0-0-0
  ip router isis xpf
  ipv6 router isis xpf
  isis metric 10
+ isis password md5 isis-secret
  isis bfd
  isis bfd profile xpf-300-3
 exit
@@ -25,6 +26,7 @@ interface ge-0-0-1
  ipv6 router isis xpf
  isis circuit-type level-2-only
  isis passive
+ isis password md5 isis-secret
 exit
 !
 bfd
