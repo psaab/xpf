@@ -1659,11 +1659,19 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	// no epoch exists (snapshot predating the epoch field; the first
 	// install below then establishes the epoch). On a no-snapshot feed
 	// the remembered epoch (when restored) is that baseline (#14994).
+	// #19380: exempt an identical refetch of the already-installed snapshot
+	// (!changed), matching shrinkTripped/malformedTripped. Tightening
+	// min-retain-percent or lowering min-old-count via Apply carries the
+	// installed snapshot and un-rebased epoch forward; evaluating churn on
+	// an unchanged body self-refuses the installed set, marks the healthy
+	// feed STALE, and drops it under hold-interval. Any changed candidate
+	// (or no-snapshot first fetch) still evaluates against the preserved
+	// epoch baseline without rebasing it.
 	churnBaseline := fs.epochContentPrefixes
 	if len(churnBaseline) == 0 {
 		churnBaseline = fs.prefixes
 	}
-	churnTripped := (fs.hasSnapshot || len(fs.epochContentPrefixes) > 0) &&
+	churnTripped := (fs.hasSnapshot || len(fs.epochContentPrefixes) > 0) && changed &&
 		contentChurnTripped(churnBaseline, res.prefixes, thresholds)
 	epochChurnTripped := churnTripped && len(fs.epochContentPrefixes) > 0
 	// #16085: a degraded (malformed-line) candidate that drops a

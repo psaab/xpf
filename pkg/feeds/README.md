@@ -28,8 +28,11 @@ the configured minimum retained percentage of that high-water count and meets
 the absolute-drop threshold, even if the immediately previous snapshot was
 already reduced. An acknowledged shrink installs only the reviewed candidate
 and starts a new epoch at its count; growth raises the high-water mark.
-An identical refetch of an already installed sub-high-water set is accepted;
-only a changed candidate is compared with the retained epoch baseline.
+An identical refetch of an already installed set (including a sub-high-water
+or rotated set carried across shrink-guard threshold tightening, #19380) is
+accepted without rebasing the epoch; only a changed candidate (or a
+no-snapshot first fetch against a remembered baseline) is compared with the
+retained epoch baselines.
 
 For feeds meeting the minimum-old-count threshold, the guard also compares
 exact-prefix overlap with the epoch content baseline (#14395): the exact set
