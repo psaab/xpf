@@ -25,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from load_subject import load_subject  # noqa: E402
@@ -134,6 +135,100 @@ class DispatchUsesSnapshotTests(unittest.TestCase):
         self.assertEqual(uploaded, "ORIG",
                          "publish uploaded the post-gate REPLACED bytes — the "
                          "TOCTOU snapshot is not in effect (#4904 C).")
+
+
+class GateImagesStagingRefusalTests(unittest.TestCase):
+    """#19460: publish.gate_images must fail closed on leaked dot-prefixed
+    staging dirs/files (e.g. SIGKILL mid-signing) and nested SHA256SUMS."""
+
+    VER = "9"
+
+    def setUp(self):
+        self.dist = tempfile.mkdtemp(prefix="xpf-pub19460-")
+        self.addCleanup(shutil.rmtree, self.dist, ignore_errors=True)
+        self.expected = {}
+        for name in publish.sign.bake_set_basenames(self.VER):
+            Path(self.dist, name).write_text(f"{name}\n")
+            self.expected[name] = "a" * 64
+        self.sums = os.path.join(self.dist, f"xpf-{self.VER}.SHA256SUMS")
+        Path(self.sums).write_text("manifest\n")
+        Path(self.sums + ".minisig").write_text("sig\n")
+
+    def _run_gate_images(self):
+        with mock.patch.object(publish, "image_pubkey",
+                               return_value=["dummy.pub"]), \
+                mock.patch.object(publish.sign, "verify_manifest_map",
+                                  return_value=dict(self.expected)), \
+                mock.patch.object(publish.sign, "verify_image_artifact",
+                                  return_value=None):
+            return publish.gate_images(self.dist, require_installer=False)
+
+    def test_clean_tree_with_channel_latest_passes(self):
+        stable = os.path.join(self.dist, "stable")
+        os.makedirs(stable)
+        Path(stable, "latest.json").write_text("{}\n")
+        Path(stable, "latest.json.minisig").write_text("sig\n")
+        Path(stable, "latest.json.minisig.0123456789ABCDEF").write_text("s2\n")
+        versions, _pub = self._run_gate_images()
+        self.assertEqual(set(versions), {self.VER})
+
+    def test_empty_leaked_signing_dir_refused(self):
+        stage = os.path.join(
+            self.dist, f".xpf-{self.VER}.SHA256SUMS.signing.leaked")
+        os.makedirs(stage, mode=0o700)
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_gate_images()
+        self.assertIn("hidden/staging directory", str(ctx.exception))
+
+    def test_populated_leaked_signing_dir_refused(self):
+        stage = os.path.join(
+            self.dist, f".xpf-{self.VER}.SHA256SUMS.signing.leaked")
+        os.makedirs(stage, mode=0o700)
+        Path(stage, f"xpf-{self.VER}.SHA256SUMS").write_text("staged\n")
+        Path(stage, f"xpf-{self.VER}.SHA256SUMS.minisig").write_text("sig\n")
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_gate_images()
+        self.assertIn("hidden/staging directory", str(ctx.exception))
+
+    def test_hidden_staging_file_refused(self):
+        Path(self.dist, f".xpf-{self.VER}.SHA256SUMS.abc.tmp").write_text("t")
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_gate_images()
+        self.assertIn("hidden/staging file", str(ctx.exception))
+
+    def test_nested_sha256sums_and_non_latest_minisig_refused(self):
+        nested = os.path.join(self.dist, "stable")
+        os.makedirs(nested)
+        Path(nested, f"xpf-{self.VER}.SHA256SUMS").write_text("nested\n")
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_gate_images()
+        self.assertIn("unexpected file", str(ctx.exception))
+
+        os.unlink(os.path.join(nested, f"xpf-{self.VER}.SHA256SUMS"))
+        Path(nested, f"xpf-{self.VER}.SHA256SUMS.minisig").write_text("sig\n")
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_gate_images()
+        self.assertIn("unexpected file", str(ctx.exception))
+
+    def test_allowlist_helper_restricts_top_level_and_dots(self):
+        self.assertTrue(
+            publish._is_allowed_publish_file("xpf-9.SHA256SUMS", at_top=True))
+        self.assertFalse(
+            publish._is_allowed_publish_file("xpf-9.SHA256SUMS", at_top=False))
+        self.assertFalse(
+            publish._is_allowed_publish_file(
+                "xpf-9.SHA256SUMS.minisig", at_top=False))
+        self.assertFalse(
+            publish._is_allowed_publish_file(
+                ".xpf-9.SHA256SUMS.minisig", at_top=True))
+        self.assertTrue(
+            publish._is_allowed_publish_file("latest.json", at_top=False))
+        self.assertTrue(
+            publish._is_allowed_publish_file(
+                "latest.json.minisig", at_top=False))
+        self.assertTrue(
+            publish._is_allowed_publish_file(
+                "latest.json.minisig.0123456789ABCDEF", at_top=False))
 
 
 if __name__ == "__main__":

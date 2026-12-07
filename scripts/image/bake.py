@@ -43,6 +43,7 @@ import os
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1614,7 +1615,49 @@ def render_snapshot_manifest(snapshot, sizes=None):
         die(f"cannot render manifest: missing snapshot size for {e} (#10853)")
 
 
-def sign_manifest_step_from_snapshot(out_dir, sums, ver, snapshot, work,
+def _configured_seckeys():
+    """Return configured minisign secret key paths in signing order.
+
+    Reads XPF_SIGN_SECKEY followed by XPF_SIGN_SECKEYS (each split on
+    os.pathsep, stripped, non-empty), matching publish.py and Makefile.
+    """
+    keys = []
+    for name in ("XPF_SIGN_SECKEY", "XPF_SIGN_SECKEYS"):
+        value = os.environ.get(name)
+        if value:
+            keys.extend(
+                part.strip() for part in value.split(os.pathsep)
+                if part.strip()
+            )
+    return keys
+
+
+def _default_file_mode():
+    """Return 0o666 masked by the process umask (clamping POSIX default ACLs)."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def _fsync_file(path):
+    """Flush a staged file's bytes before atomically replacing it into place."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path):
+    """Flush directory metadata after atomic rename(s) and temp cleanup."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sign_manifest_step_from_snapshot(out_dir, sums, ver, snapshot, work=None,
                                      sizes=None):
     """Sign the in-memory `snapshot` via a PRIVATE manifest file (#1924 §5.1).
 
@@ -1623,10 +1666,10 @@ def sign_manifest_step_from_snapshot(out_dir, sums, ver, snapshot, work,
     signs directly through sign.sign_manifest rather than that CLI.
     Fail-OPEN at bake (a dev bake without a key still produces artifacts);
     fail-CLOSED at publish (scripts/dist/publish.py refuses unsigned artifacts).
-    XPF_SIGN_SECKEY is a PATH to the secret key; the bytes never enter this
-    process. The pinned public key is copied into dist/ so the published tree
-    is self-describing (its trust root remains the in-repo checked-in copy,
-    not this convenience copy).
+    XPF_SIGN_SECKEY / XPF_SIGN_SECKEYS are PATHS to minisign secret keys; the
+    bytes never enter this process. The pinned public key is copied into dist/
+    so the published tree is self-describing (its trust root remains the
+    in-repo checked-in copy, not this convenience copy).
 
     #9921 F-068 (parent review): the signed bytes MUST come from memory,
     never from reopening the writable live manifest. The pre-sign assert
@@ -1634,40 +1677,110 @@ def sign_manifest_step_from_snapshot(out_dir, sums, ver, snapshot, work,
     minisign would then reopen the live pathname for signing — a writer
     swapping the sums file in that window gets their bytes signed while every
     assertion passed on the good bytes. So: render the snapshot to a manifest
-    inside a private 0700 dir, minisign THAT file, and os.replace() the pair over
-    the live sums + .minisig. A crash between the two renames leaves new
-    sums beside a stale-or-absent sig, which publish refuses (fail-closed;
-    same shape as sign.write_and_sign_manifest).
+    inside a private 0700 dir, minisign THAT file, fsync the staged pair, and
+    os.replace() the pair over the live sums + .minisig[.<key-id>].
+
+    #19460: the private 0700 signing directory MUST be created inside `sums`'s
+    own directory (`dist/`), NOT inside `work` (`$TMPDIR`). `work` and `dist/`
+    commonly live on different filesystems (e.g. `/var/worktrees` or tmpfs
+    `/tmp` vs `/home`), where `os.replace()` across mounts raises `EXDEV`.
+    `work` is retained in the signature for caller compatibility. A crash
+    between the renames leaves new sums beside a stale-or-absent sig, which
+    publish refuses (fail-closed; same shape as sign.write_and_sign_manifest).
     """
-    seckey = os.environ.get("XPF_SIGN_SECKEY")
-    if not seckey:
+    _ = work
+    seckeys = _configured_seckeys()
+    if not seckeys:
         print("WARNING: XPF_SIGN_SECKEY unset — manifest NOT signed. This "
               "dev artifact is NOT publishable; `make dist-publish` will "
               "refuse it. Set XPF_SIGN_SECKEY=<path-to-minisign-seckey> to "
               "sign (#1924).", file=sys.stderr)
         return
+    seckey_arg = seckeys[0] if len(seckeys) == 1 else seckeys
+    stage = None
     try:
         bake_files = [os.path.join(out_dir, name)
                       for name in sign.bake_set_basenames(ver)]
         sign.assert_bake_set(sums, bake_files)
         assert_live_matches_manifest(bake_files, sums, snapshot)
         sign.require_minisign()
-        stage = os.path.join(work, "signing")
-        os.makedirs(stage, mode=0o700, exist_ok=True)
+        sums_dir = os.path.dirname(os.path.abspath(sums))
+        stage = tempfile.mkdtemp(
+            prefix=f".{os.path.basename(sums)}.signing.",
+            dir=sums_dir,
+        )
         os.chmod(stage, 0o700)
+        default_mode = None
         priv = os.path.join(stage, os.path.basename(sums))
         with open(priv, "w") as f:
             f.write(render_snapshot_manifest(snapshot, sizes))
-        sig = sign.sign_manifest(priv, seckey,
-                                 comment=f"xpf image {ver} sha256sums")
+            f.flush()
+            if os.path.exists(sums):
+                priv_mode = stat.S_IMODE(os.stat(sums).st_mode)
+            else:
+                default_mode = _default_file_mode()
+                priv_mode = default_mode
+            os.fchmod(f.fileno(), priv_mode)
+            os.fsync(f.fileno())
+        priv_sig = priv + ".minisig"
+        generated = sign.sign_manifest(priv, seckey_arg,
+                                       comment=f"xpf image {ver} sha256sums")
+        staged_sigs = (list(generated)
+                       if isinstance(generated, (list, tuple))
+                       else [generated])
+        if not staged_sigs:
+            raise sign.SignError("sign_manifest returned no signature paths")
+        final_sigs = []
+        seen_targets = set()
+        for source in staged_sigs:
+            if not isinstance(source, (str, os.PathLike)):
+                raise sign.SignError(
+                    f"unexpected signature path {source!r} from sign_manifest")
+            source_str = os.fspath(source)
+            if not source_str.startswith(priv_sig):
+                raise sign.SignError(
+                    f"unexpected signature path {source_str!r} for "
+                    f"{priv_sig!r}")
+            suffix = source_str[len(priv_sig):]
+            if suffix != "" and not re.fullmatch(r"\.[0-9A-Fa-f]{16}", suffix):
+                raise sign.SignError(
+                    f"unexpected signature suffix {suffix!r} in "
+                    f"{source_str!r}")
+            target = sums + ".minisig" + suffix
+            if target in seen_targets:
+                raise sign.SignError(
+                    f"duplicate signature target {target!r} from "
+                    "sign_manifest")
+            seen_targets.add(target)
+            if os.path.exists(target):
+                shutil.copymode(target, source_str)
+            else:
+                if default_mode is None:
+                    default_mode = _default_file_mode()
+                os.chmod(source_str, default_mode)
+            _fsync_file(source_str)
+            final_sigs.append(target)
+        if sums + ".minisig" not in seen_targets:
+            raise sign.SignError(
+                f"sign_manifest did not produce canonical signature "
+                f"{sums + '.minisig'!r}")
         os.replace(priv, sums)
-        os.replace(sig, sums + ".minisig")
-        info(f"signed manifest: {os.path.basename(sums + '.minisig')}")
+        for source, target in zip(staged_sigs, final_sigs):
+            os.replace(os.fspath(source), target)
+        sign._remove_stale_signatures(sums + ".minisig", final_sigs)
+        shutil.rmtree(stage)
+        stage = None
+        _fsync_dir(sums_dir)
+        sig_names = ", ".join(os.path.basename(path) for path in final_sigs)
+        info(f"signed manifest: {sig_names}")
         pub_src = sign.DEFAULT_IMAGE_PUBKEY
         if os.path.isfile(pub_src):
             shutil.copyfile(pub_src, os.path.join(out_dir, "xpf-image.pub"))
-    except sign.SignError as e:
+    except (sign.SignError, OSError) as e:
         die(f"image signing FAILED: {e}")
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def finalize_artifacts(*, validate_step, sign_step):
@@ -1997,7 +2110,7 @@ def main():
             die(f"the baked image carries no usable inventory at "
                 f"{image_inventory.INVENTORY_GUEST_PATH}: {e}")
         info(f"guest kernel {guest_kernel}, {len(inventory_pkgs)} packages recorded")
-        if os.environ.get("XPF_SIGN_SECKEY"):
+        if _configured_seckeys():
             info("reading the archive keyring from the image with virt-cat...")
             try:
                 image_keyring = out_text([

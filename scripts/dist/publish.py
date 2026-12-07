@@ -107,14 +107,18 @@ IMAGE_ARTIFACT_SUFFIXES = (".qcow2", ".incus-metadata.tar.gz")
 
 def _is_allowed_publish_file(name, at_top):
     """Default-deny allowlist for NON-image files in the image publish tree."""
-    if name.endswith((".minisig", ".SHA256SUMS")):
-        return True
-    if re.search(r"\.minisig\.[0-9A-Fa-f]{16}\Z", name):
-        return True
+    if name.startswith("."):
+        return False
     if at_top:
+        if name.endswith(".minisig") or re.search(
+                r"\.minisig\.[0-9A-Fa-f]{16}\Z", name):
+            return True
         return (name in ("install.sh", "xpf-image.pub")
-                or name.endswith((".manifest", ".pkgs")))
-    return name == "latest.json"
+                or name.endswith((".SHA256SUMS", ".manifest", ".pkgs")))
+    if name in ("latest.json", "latest.json.minisig"):
+        return True
+    return re.fullmatch(
+        r"latest\.json\.minisig\.[0-9A-Fa-f]{16}", name) is not None
 
 
 def archive_pubkey():
@@ -535,12 +539,18 @@ def gate_images(dist, require_installer=True):
         # does not follow dir symlinks, but a backend that dereferences them
         # (some sync tools) could upload nested unverified bytes the sweep
         # never saw. Refuse any symlink (dir or file) outside apt/.
-        for d in list(dirs):
-            if os.path.islink(os.path.join(root, d)):
-                rel = os.path.relpath(os.path.join(root, d), dist)
+        for d in sorted(list(dirs)):
+            dpath = os.path.join(root, d)
+            if os.path.islink(dpath):
+                rel = os.path.relpath(dpath, dist)
                 die(f"symlinked directory in the image publish set: {rel} — "
                     "refusing (a dereferencing backend could upload "
                     "unverified bytes).")
+            if d.startswith("."):
+                rel = os.path.relpath(dpath, dist)
+                die(f"hidden/staging directory in the image publish set: "
+                    f"{rel} — refusing to upload stray or interrupted "
+                    "staging data (remove it before publishing).")
         at_top = os.path.abspath(root) == os.path.abspath(dist)
         for name in sorted(files):
             full = os.path.join(root, name)
@@ -549,6 +559,10 @@ def gate_images(dist, require_installer=True):
                 die(f"symlink in the image publish set: {rel} — refusing "
                     "(a dereferencing backend could upload unverified bytes).")
             rel = os.path.relpath(full, dist)
+            if name.startswith("."):
+                die(f"hidden/staging file in the image publish set: {rel} — "
+                    "refusing to upload stray or interrupted staging data "
+                    "(remove it before publishing).")
             if name.endswith(IMAGE_ARTIFACT_SUFFIXES):
                 # Image artifacts live ONLY at the top level (the bake writes
                 # dist/xpf-<ver>.*). A nested one (e.g. dist/stable/xpf-evil.qcow2)

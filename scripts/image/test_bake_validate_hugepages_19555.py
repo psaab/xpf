@@ -326,6 +326,7 @@ class BakeHugepagesFastFailAndManifestTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"XDG_CACHE_HOME": temp}, clear=False),
             ):
                 os.environ.pop("XPF_SIGN_SECKEY", None)
+                os.environ.pop("XPF_SIGN_SECKEYS", None)
                 rc = bake.main()
 
             self.assertEqual(rc, 0)
