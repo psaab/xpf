@@ -51,23 +51,27 @@ func flowTraceFileNameError(name string) error {
 	return nil
 }
 
-// Flow-trace rotation bounds (#3424). The persistent `security flow
-// traceoptions file <name> size <s> files <n>` knob was copied verbatim by the
-// compiler with no range check, so a committed `size 1 files 1000000000` made
-// every matching trace line exceed the threshold and turned each rotation into
-// a ~1e9-iteration rename loop run synchronously from the event callback under
-// the writer mutex (a per-event CPU storm). These bounds match the interactive
-// `monitor security flow file` limits (pkg/cli/monitor.go) so the persistent
-// and on-demand trace paths agree: a minimum size large enough that a normal
-// burst of trace lines does not rotate on every write, a 1 GiB ceiling, and a
-// small generation count whose rename loop is bounded. They are the single
-// source of truth for both the commit-time gate (validateFlowTraceSizeFilesAST)
-// and the runtime fail-safe clamp (logging.NewTraceWriter).
+// Flow-trace rotation bounds and defaults (#3424, #19457). The persistent
+// `security flow traceoptions file <name> size <s> files <n>` knob was copied
+// verbatim by the compiler with no range check, so a committed `size 1 files
+// 1000000000` made every matching trace line exceed the threshold and turned
+// each rotation into a ~1e9-iteration rename loop run synchronously from the
+// event callback under the writer mutex (a per-event CPU storm). These bounds
+// and defaults are the single source of truth shared across the persistent
+// commit-time gate (validateFlowTraceSizeFilesAST), the persistent runtime
+// writer (logging.NewTraceWriter), and the interactive console monitor
+// (`monitor security flow file`, pkg/cli/monitor.go): a minimum size large
+// enough that a normal burst of trace lines does not rotate on every write, a
+// 1 GiB ceiling, a bounded generation count, and finite 10 MiB x 3 defaults
+// when `size` or `files` is omitted so neither path ever writes an unbounded
+// trace file.
 const (
-	FlowTraceMinFileSize  = 10240      // bytes (10 KiB)
-	FlowTraceMaxFileSize  = 1073741824 // bytes (1 GiB)
-	FlowTraceMinFileCount = 2
-	FlowTraceMaxFileCount = 1000
+	FlowTraceMinFileSize      = 10240            // bytes (10 KiB)
+	FlowTraceMaxFileSize      = 1073741824       // bytes (1 GiB)
+	FlowTraceDefaultFileSize  = 10 * 1024 * 1024 // bytes (10 MiB)
+	FlowTraceMinFileCount     = 2
+	FlowTraceMaxFileCount     = 1000
+	FlowTraceDefaultFileCount = 3
 )
 
 // validateFlowTraceFileAST is the #3420 commit-time path-traversal gate for

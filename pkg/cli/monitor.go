@@ -64,6 +64,10 @@ func sanitizeTraceFilename(name string) error {
 // are additionally gated at PermControl (pkg/cli/permissions.go, #5038) so a
 // view-only class cannot trigger this root-privileged write at all.
 func openTraceFile(name string) (*os.File, string, error) {
+	return openTraceFileInDir(traceLogDir, name)
+}
+
+func openTraceFileInDir(dir, name string) (*os.File, string, error) {
 	if err := sanitizeTraceFilename(name); err != nil {
 		return nil, "", err
 	}
@@ -90,26 +94,26 @@ func openTraceFile(name string) (*os.File, string, error) {
 	//
 	// A DANGLING symlink already failed here (MkdirAll: file exists), so the
 	// case this closes is specifically a symlink to an existing directory.
-	if fi, err := os.Lstat(traceLogDir); err == nil {
+	if fi, err := os.Lstat(dir); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return nil, "", fmt.Errorf("trace dir %s is a symlink; refusing to "+
-				"write root-owned flow telemetry through it (#8482)", traceLogDir)
+				"write root-owned flow telemetry through it (#8482)", dir)
 		}
 		if !fi.IsDir() {
 			return nil, "", fmt.Errorf("trace dir %s exists and is not a directory "+
 				"(mode %v); refusing to write flow telemetry (#8482)",
-				traceLogDir, fi.Mode())
+				dir, fi.Mode())
 		}
 	} else if !os.IsNotExist(err) {
 		// Fail closed on any error that is not "absent" — an EACCES or a
 		// dangling-link EIO here means we cannot establish what the path is,
 		// and MkdirAll would be deciding that for us.
-		return nil, "", fmt.Errorf("stat trace dir %s: %w", traceLogDir, err)
+		return nil, "", fmt.Errorf("stat trace dir %s: %w", dir, err)
 	}
-	if err := os.MkdirAll(traceLogDir, 0o700); err != nil {
-		return nil, "", fmt.Errorf("create trace dir %s: %w", traceLogDir, err)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("create trace dir %s: %w", dir, err)
 	}
-	path := filepath.Join(traceLogDir, name)
+	path := filepath.Join(dir, name)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, path, err
@@ -132,15 +136,15 @@ func openTraceFile(name string) (*os.File, string, error) {
 // is the total number of generations to keep (active + archives) and is
 // clamped to a 2 minimum. It honors the operator's `files` cap so a long
 // running trace cannot grow without bound (#3379).
-func rotateTraceFile(cur *os.File, name string, maxFiles int) (*os.File, error) {
+func rotateTraceFile(dir string, cur *os.File, name string, maxFiles int) (*os.File, error) {
 	// Best-effort close of the old descriptor. A Close error does not gate the
 	// cap (the file's bytes are already on disk), so it must not abort the
 	// rotation — the rename/remove below are what enforce maxFiles.
 	_ = cur.Close()
-	if maxFiles < 2 {
-		maxFiles = 2
+	if maxFiles < config.FlowTraceMinFileCount {
+		maxFiles = config.FlowTraceMinFileCount
 	}
-	base := filepath.Join(traceLogDir, name)
+	base := filepath.Join(dir, name)
 	// Drop the oldest archive so the generation count stays within maxFiles. A
 	// missing oldest archive is expected (fewer than maxFiles generations have
 	// accumulated yet) and is fine; any other Remove failure means the count
@@ -174,14 +178,38 @@ func rotateTraceFile(cur *os.File, name string, maxFiles int) (*os.File, error) 
 		return nil, fmt.Errorf("trace rotate: syncing the directory after the "+
 			"generation shift: %w", err)
 	}
-	f, _, err := openTraceFile(name)
+	f, _, err := openTraceFileInDir(dir, name)
 	return f, err
 }
 
+// effectiveMonitorTraceRotation resolves unset (<= 0) rotation limits to the
+// persistent traceoptions defaults (10 MiB x 3, #19457) so console `monitor
+// security flow file <name>` without explicit `size`/`files` never writes an
+// unbounded trace file. Positive values are capped at the configured maximums
+// and maxFiles is floored at FlowTraceMinFileCount so generation shifting
+// always keeps active + archive.
+func effectiveMonitorTraceRotation(maxSize int64, maxFiles int) (int64, int) {
+	if maxSize <= 0 {
+		maxSize = config.FlowTraceDefaultFileSize
+	} else if maxSize > config.FlowTraceMaxFileSize {
+		maxSize = config.FlowTraceMaxFileSize
+	}
+	if maxFiles <= 0 {
+		maxFiles = config.FlowTraceDefaultFileCount
+	} else if maxFiles < config.FlowTraceMinFileCount {
+		maxFiles = config.FlowTraceMinFileCount
+	} else if maxFiles > config.FlowTraceMaxFileCount {
+		maxFiles = config.FlowTraceMaxFileCount
+	}
+	return maxSize, maxFiles
+}
+
 // traceWriter wraps the active flow-trace file and enforces size/count based
-// rotation (#3379). A zero maxSize disables rotation (unbounded, the pre-3379
-// behavior only when the operator configured no `size`).
+// rotation (#3379, #19457). Unset (<= 0) maxSize/maxFiles are resolved via
+// effectiveMonitorTraceRotation to the persistent traceoptions defaults
+// (10 MiB x 3) so rotation is always bounded.
 type traceWriter struct {
+	dir      string
 	name     string
 	maxSize  int64
 	maxFiles int
@@ -190,7 +218,8 @@ type traceWriter struct {
 }
 
 func newTraceWriter(name string, f *os.File, maxSize int64, maxFiles int) *traceWriter {
-	w := &traceWriter{name: name, maxSize: maxSize, maxFiles: maxFiles, f: f}
+	maxSize, maxFiles = effectiveMonitorTraceRotation(maxSize, maxFiles)
+	w := &traceWriter{dir: traceLogDir, name: name, maxSize: maxSize, maxFiles: maxFiles, f: f}
 	if fi, err := f.Stat(); err == nil {
 		w.written = fi.Size()
 	}
@@ -201,7 +230,7 @@ func newTraceWriter(name string, f *os.File, maxSize int64, maxFiles int) *trace
 // the active file past maxSize. The byte budget includes the trailing newline.
 func (w *traceWriter) writeLine(line string) error {
 	if w.maxSize > 0 && w.written > 0 && w.written+int64(len(line))+1 > w.maxSize {
-		nf, err := rotateTraceFile(w.f, w.name, w.maxFiles)
+		nf, err := rotateTraceFile(w.dir, w.f, w.name, w.maxFiles)
 		if err != nil {
 			return err
 		}
@@ -322,7 +351,9 @@ type monitorFlowState struct {
 
 func newMonitorFlowState() *monitorFlowState {
 	return &monitorFlowState{
-		filters: make(map[string]*monitorFlowFilter),
+		fileSize: config.FlowTraceDefaultFileSize,
+		files:    config.FlowTraceDefaultFileCount,
+		filters:  make(map[string]*monitorFlowFilter),
 	}
 }
 
@@ -472,9 +503,9 @@ func (c *CLI) handleMonitorSecurityFlowFile(args []string) error {
 	}
 	filename := args[0]
 	// Seed from current state so existing size/files/match survive a command
-	// that only changes one option.
-	fileSize := c.monitorFlow.fileSize
-	files := c.monitorFlow.files
+	// that only changes one option, falling back to the bounded 10 MiB x 3
+	// defaults if unset (#19457).
+	fileSize, files := effectiveMonitorTraceRotation(c.monitorFlow.fileSize, c.monitorFlow.files)
 	matchPat := c.monitorFlow.match
 	matchRe := c.monitorFlow.matchRe
 
@@ -487,8 +518,8 @@ func (c *CLI) handleMonitorSecurityFlowFile(args []string) error {
 			}
 			i++
 			v, err := strconv.ParseInt(args[i], 10, 64)
-			if err != nil || v < 10240 || v > 1073741824 {
-				fmt.Println("error: size must be 10240..1073741824")
+			if err != nil || v < config.FlowTraceMinFileSize || v > config.FlowTraceMaxFileSize {
+				fmt.Printf("error: size must be %d..%d\n", config.FlowTraceMinFileSize, config.FlowTraceMaxFileSize)
 				return nil
 			}
 			fileSize = v
@@ -499,8 +530,8 @@ func (c *CLI) handleMonitorSecurityFlowFile(args []string) error {
 			}
 			i++
 			v, err := strconv.Atoi(args[i])
-			if err != nil || v < 2 || v > 1000 {
-				fmt.Println("error: files must be 2..1000")
+			if err != nil || v < config.FlowTraceMinFileCount || v > config.FlowTraceMaxFileCount {
+				fmt.Printf("error: files must be %d..%d\n", config.FlowTraceMinFileCount, config.FlowTraceMaxFileCount)
 				return nil
 			}
 			files = v
@@ -719,10 +750,10 @@ func (c *CLI) handleMonitorSecurityFlowStart() error {
 	// <regex>` filter actually drops non-matching trace lines (#2288).
 	matchRe := c.monitorFlow.matchRe
 
-	// Snapshot the rotation limits for the writer (#3379).
+	// Snapshot the rotation limits for the writer (#3379, #19457), applying
+	// the bounded 10 MiB x 3 defaults if either limit is unset.
 	traceName := c.monitorFlow.filename
-	maxSize := c.monitorFlow.fileSize
-	maxFiles := c.monitorFlow.files
+	maxSize, maxFiles := effectiveMonitorTraceRotation(c.monitorFlow.fileSize, c.monitorFlow.files)
 
 	// Open trace file inside /var/log with a sanitized basename, O_NOFOLLOW,
 	// regular-file verification and mode 0600 (#3378).
@@ -862,7 +893,10 @@ func (c *CLI) showMonitorSecurityFlow() error {
 		fmt.Printf("  Monitor security flow last error: %v\n", c.monitorFlow.lastErr)
 	}
 	if c.monitorFlow.filename != "" {
+		maxSize, maxFiles := effectiveMonitorTraceRotation(c.monitorFlow.fileSize, c.monitorFlow.files)
 		fmt.Printf("  Monitor security flow trace file: %s\n", filepath.Join(traceLogDir, c.monitorFlow.filename))
+		fmt.Printf("  Monitor security flow trace size: %d bytes\n", maxSize)
+		fmt.Printf("  Monitor security flow trace files: %d\n", maxFiles)
 	} else {
 		fmt.Printf("  Monitor security flow trace file: (not configured)\n")
 	}

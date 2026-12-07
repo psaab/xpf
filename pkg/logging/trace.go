@@ -319,11 +319,11 @@ func NewTraceWriter(opts *config.FlowTraceoptions) (*TraceWriter, error) {
 
 	maxSize := int64(opts.FileSize)
 	if maxSize <= 0 {
-		maxSize = 10 * 1024 * 1024 // 10MB default
+		maxSize = config.FlowTraceDefaultFileSize // 10 MiB default
 	}
 	maxFiles := opts.FileCount
 	if maxFiles <= 0 {
-		maxFiles = 3
+		maxFiles = config.FlowTraceDefaultFileCount
 	}
 	// Clamp size/files to the same bounds the commit-time gate enforces
 	// (#3424). The strict gate rejects an out-of-range value, but a

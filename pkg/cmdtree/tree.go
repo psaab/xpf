@@ -1061,8 +1061,8 @@ var OperationalTree = map[string]*Node{
 				// #9505: handleMonitorSecurityFlowFile loops over size/files/match.
 				"file": {Desc: "Configure flow trace file", Options: true, Children: map[string]*Node{
 					"<filename>": {Desc: "Name of trace file"},
-					"files":      {Desc: "Maximum number of trace files (2..1000)", ValueType: ValueInteger},
-					"size":       {Desc: "Maximum trace file size (10240..1073741824)", ValueType: ValueInteger},
+					"files":      {Desc: "Maximum number of trace files (2..1000, default 3)", ValueType: ValueInteger},
+					"size":       {Desc: "Maximum trace file size in bytes (10240..1073741824, default 10485760)", ValueType: ValueInteger},
 					"match":      {Desc: "Regular expression for lines to log", ValueType: ValueIdentifier},
 				}},
 				// #9505: handleMonitorSecurityFlowFilter loops over the options after
