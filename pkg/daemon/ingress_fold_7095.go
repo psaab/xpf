@@ -236,7 +236,7 @@ func buildNatScopeFoldFnWithIfaces(cfg *config.Config, ifaces []net.Interface) f
 			if unit == nil || unit.VlanID <= 0 {
 				continue
 			}
-			parentName := cfg.ResolveReth(name)
+			parentName, isReth := cfg.ResolveRethBase(name)
 			parentLinux := config.LinuxIfName(parentName)
 			parentIdx, ok := indexByLinuxName[parentLinux]
 			if !ok || parentIdx == 0 {
@@ -259,7 +259,7 @@ func buildNatScopeFoldFnWithIfaces(cfg *config.Config, ifaces []net.Interface) f
 			if hasChild && childIdx != 0 {
 				byIfindex[int32(childIdx)] = parentVLAN{parentIdx, uint16(unit.VlanID)}
 			}
-			if strings.HasPrefix(name, "reth") &&
+			if isReth &&
 				parentLinux != config.LinuxIfName(name) &&
 				!hasChild {
 				// Match buildInterfaceSnapshots' sorted interface/unit order
@@ -289,8 +289,12 @@ func buildNatScopeFoldFnWithIfaces(cfg *config.Config, ifaces []net.Interface) f
 // config with no such unit keeps the legacy vlan-0 fold bit-identically
 // instead of newly resolving (or dropping) scopes it folded before.
 func snapshotHasRethVlanUnit(cfg *config.Config) bool {
+	owners := cfg.RethRGOwners()
 	for name, ifc := range cfg.Interfaces.Interfaces {
-		if ifc == nil || !strings.HasPrefix(name, "reth") {
+		if ifc == nil {
+			continue
+		}
+		if _, isReth := owners[name]; !isReth {
 			continue
 		}
 		for _, unit := range ifc.Units {

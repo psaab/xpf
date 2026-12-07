@@ -220,6 +220,24 @@ func SlotToNodeID(slot int) int {
 	return 0
 }
 
+// rethMemberLocalityScore scores one redundant-parent member candidate for the
+// local cluster node. Returns (0, false) when localNodeID is known and the
+// member belongs to the remote slot, omitting remote-only candidates.
+func rethMemberLocalityScore(localNodeID int, memberName string) (int, bool) {
+	score := 1
+	if localNodeID >= 0 {
+		slot := InterfaceSlot(memberName)
+		if slot >= 0 {
+			if SlotToNodeID(slot) == localNodeID {
+				score = 2
+			} else {
+				return 0, false
+			}
+		}
+	}
+	return score, true
+}
+
 // RethToPhysical returns a map of reth name → local physical member name.
 // Built from interfaces that have RedundantParent set.
 func (c *Config) RethToPhysical() map[string]string {
@@ -234,26 +252,16 @@ func (c *Config) RethToPhysical() map[string]string {
 			continue
 		}
 		if ifc.RedundantParent != "" {
-			score := 1
-			if localNodeID >= 0 {
-				slot := InterfaceSlot(ifc.Name)
-				if slot >= 0 {
-					if SlotToNodeID(slot) == localNodeID {
-						score = 2
-					} else {
-						score = 0
-					}
-				}
-			}
 			// A known cluster node cannot use a member scored as remote.
 			// Omitting score-0 candidates leaves a remote-only RETH unresolved,
 			// while unknown-slot candidates (score 1) and all single-node
 			// candidates (localNodeID == -1) retain their existing behavior.
-			if localNodeID >= 0 && score == 0 {
+			score, ok := rethMemberLocalityScore(localNodeID, ifc.Name)
+			if !ok {
 				continue
 			}
-			prev, ok := m[ifc.RedundantParent]
-			if !ok || score > bestScore[ifc.RedundantParent] ||
+			prev, exists := m[ifc.RedundantParent]
+			if !exists || score > bestScore[ifc.RedundantParent] ||
 				(score == bestScore[ifc.RedundantParent] && ifc.Name < prev) {
 				m[ifc.RedundantParent] = ifc.Name
 				bestScore[ifc.RedundantParent] = score
@@ -261,6 +269,61 @@ func (c *Config) RethToPhysical() map[string]string {
 		}
 	}
 	return m
+}
+
+// ResolveRethBase resolves a bare interface name (either nominal `reth*` or a
+// structural RETH owner such as `bond0`) to its local physical member name when
+// any local member names it as its `gigether-options redundant-parent`
+// (#19437). Unlike ResolveReth, it matches the exact interface name without
+// splitting on ".", so a declared dotted interface name is never confused with
+// a unit ref of another RETH base (#8994). Uses the same locality scoring and
+// lexical tie-breaking as RethToPhysical without allocating intermediate maps.
+func (c *Config) ResolveRethBase(name string) (string, bool) {
+	if c == nil || name == "" || len(c.Interfaces.Interfaces) == 0 {
+		return name, false
+	}
+	localNodeID := -1
+	if c.Chassis.Cluster != nil {
+		localNodeID = c.Chassis.Cluster.NodeID
+	}
+	var bestPhys string
+	bestScore := -1
+	found := false
+	for _, ifc := range c.Interfaces.Interfaces {
+		if ifc == nil || ifc.RedundantParent != name {
+			continue
+		}
+		score, ok := rethMemberLocalityScore(localNodeID, ifc.Name)
+		if !ok {
+			continue
+		}
+		if !found || score > bestScore || (score == bestScore && ifc.Name < bestPhys) {
+			bestPhys = ifc.Name
+			bestScore = score
+			found = true
+		}
+	}
+	if !found {
+		return name, false
+	}
+	return bestPhys, true
+}
+
+// HasRedundantMembers reports whether any other configured interface in c
+// names name as its `gigether-options redundant-parent`, independent of
+// cluster node locality (#19437). Unlike ResolveRethBase, this answers
+// structural RETH ownership identically on both HA nodes even when the only
+// declared member belongs to the peer slot. Zero allocations.
+func (c *Config) HasRedundantMembers(name string) bool {
+	if c == nil || name == "" {
+		return false
+	}
+	for otherName, ifc := range c.Interfaces.Interfaces {
+		if ifc != nil && otherName != name && ifc.RedundantParent == name {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveReth resolves "reth0" or "reth0.50" to the physical member equivalent.
@@ -309,8 +372,8 @@ func (c *Config) ResolveFab(ref string) string {
 // snapshotLinuxName has no such ambiguity because it branches on `unit != nil`
 // — a structural fact. A caller holding the structure must be able to say so.
 func (c *Config) resolveBareKernelIfName(name string) string {
-	if strings.HasPrefix(name, "reth") {
-		return LinuxIfName(c.ResolveReth(name))
+	if phys, ok := c.ResolveRethBase(name); ok {
+		return LinuxIfName(phys)
 	}
 	return LinuxIfName(name)
 }
@@ -332,7 +395,8 @@ func (c *Config) resolveBareKernelIfName(name string) string {
 //
 // Resolution semantics, in order:
 //  1. Bare refs (no "." suffix):
-//     - reth* → ResolveReth → physical member, LinuxIfName.
+//     - structural or nominal RETH owner → ResolveRethBase → local physical
+//     member, LinuxIfName (#19437).
 //     - all others (fxp0, em0, fab0, lo, ge-0/0/0, gr-0/0/0, st0):
 //     LinuxIfName(ref). Matches snapshotLinuxName for the no-unit
 //     case.
@@ -506,14 +570,14 @@ func (c *Config) ResolveKernelIfNameWith(ref string, tunMap map[string]string) s
 	if c.Interfaces.Interfaces == nil {
 		return LinuxIfName(c.ResolveReth(ref))
 	}
-	if _, ifc, ok := LookupInterfaceByLinuxName(c, base); ok {
+	if stanzaKey, ifc, ok := LookupInterfaceByLinuxName(c, base); ok {
 		// #9815: resolve unit members by linux-spelled stanza identity,
 		// while retaining the existing exact-first dotted and tunnel arms.
 		if unit, ok := LookupUnit(ifc, unitNum); ok {
 			if unit.Tunnel != nil && unit.Tunnel.Name != "" {
 				return unit.Tunnel.Name
 			}
-			kernelBase := LinuxIfName(c.ResolveReth(base))
+			kernelBase := c.resolveBareKernelIfName(stanzaKey)
 			if unit.VlanID > 0 {
 				return fmt.Sprintf("%s.%d", kernelBase, unit.VlanID)
 			}

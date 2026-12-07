@@ -45,6 +45,20 @@ func TestResolveKernelIfName_DriftGuardVsSnapshotLinuxName(t *testing.T) {
 					50: {Number: 50, VlanID: 50},
 				}},
 				"ge-0/0/2": {Name: "ge-0/0/2", RedundantParent: "reth0"},
+				// #19437: structural RETH owner not spelled reth* (bare,
+				// untagged unit 0, nonzero untagged unit, VLAN-tagged units)
+				// plus a plain non-RETH bond1 negative control.
+				"bond0": {Name: "bond0", RedundancyGroup: 2, Units: map[int]*config.InterfaceUnit{
+					0:  {Number: 0, VlanID: 0},
+					5:  {Number: 5, VlanID: 0},
+					50: {Number: 50, VlanID: 50},
+					80: {Number: 80, VlanID: 180},
+				}},
+				"ge-0/0/1": {Name: "ge-0/0/1", RedundantParent: "bond0"},
+				"bond1": {Name: "bond1", Units: map[int]*config.InterfaceUnit{
+					0:  {Number: 0, VlanID: 0},
+					50: {Number: 50, VlanID: 50},
+				}},
 				// #6861 F3: unit 0 alone does NOT exercise the tunnel-map
 				// lookup. For a unit-0 ref the map answer ("gr-0-0-0") and
 				// ResolveKernelIfName's fallback (unit.Number == 0 ->
@@ -104,6 +118,39 @@ func TestResolveKernelIfName_DriftGuardVsSnapshotLinuxName(t *testing.T) {
 			t.Errorf("drift: ref %q (ifName=%q, unit=%+v) got %q, want %q",
 				ref, tc.ifName, tc.unit, got, want)
 		}
+	}
+
+	// #19437: assert absolute resolved netdevs for the structural non-reth*
+	// owner and its plain non-RETH control, so a shared prefix-gated bug in
+	// both resolvers cannot pass parity silently.
+	wantExact := map[string]string{
+		"bond0":    "ge-0-0-1",
+		"bond0.0":  "ge-0-0-1",
+		"bond0.5":  "ge-0-0-1.5",
+		"bond0.50": "ge-0-0-1.50",
+		"bond0.80": "ge-0-0-1.180",
+		"bond1":    "bond1",
+		"bond1.0":  "bond1",
+		"bond1.50": "bond1.50",
+	}
+	for ref, want := range wantExact {
+		if got := cfg.ResolveKernelIfName(ref); got != want {
+			t.Errorf("ResolveKernelIfName(%q) = %q, want %q", ref, got, want)
+		}
+	}
+	bond0 := cfg.Interfaces.Interfaces["bond0"]
+	if got := snapshotLinuxName(cfg, "bond0", bond0, nil); got != "ge-0-0-1" {
+		t.Errorf("snapshotLinuxName(bond0, nil) = %q, want ge-0-0-1", got)
+	}
+	if got := snapshotLinuxName(cfg, "bond0", bond0, bond0.Units[0]); got != "ge-0-0-1" {
+		t.Errorf("snapshotLinuxName(bond0, unit 0) = %q, want ge-0-0-1", got)
+	}
+	if got := snapshotLinuxName(cfg, "bond0", bond0, bond0.Units[50]); got != "ge-0-0-1.50" {
+		t.Errorf("snapshotLinuxName(bond0, unit 50) = %q, want ge-0-0-1.50", got)
+	}
+	bond1 := cfg.Interfaces.Interfaces["bond1"]
+	if got := snapshotLinuxName(cfg, "bond1", bond1, nil); got != "bond1" {
+		t.Errorf("snapshotLinuxName(bond1, nil) = %q, want bond1", got)
 	}
 }
 

@@ -64,6 +64,20 @@ func TestResolverAgreement8994(t *testing.T) {
 		"set interfaces ip-0/0/9.0 unit 0 family inet address 10.9.1.1/24",
 		// Declared with a dot AND colliding with gr-0/0/0 unit 0's map entry.
 		"set interfaces gr-0/0/0.0 unit 0 family inet address 10.9.2.1/24",
+		// #19437: structural RETH owner not spelled reth* (bare, unit 0, VLAN unit)
+		// plus a plain non-RETH control.
+		"set chassis cluster cluster-id 1",
+		"set chassis cluster authentication-key test-cluster-psk-8994",
+		"set chassis cluster reth-count 2",
+		"set chassis cluster no-private-rg-election",
+		"set chassis cluster redundancy-group 1 node 0 priority 200",
+		"set chassis cluster redundancy-group 1 node 1 priority 100",
+		"set interfaces ge-0/0/1 gigether-options redundant-parent bond0",
+		"set interfaces bond0 redundant-ether-options redundancy-group 1",
+		"set interfaces bond0 vlan-tagging",
+		"set interfaces bond0 unit 0 family inet address 10.9.3.1/24",
+		"set interfaces bond0 unit 50 vlan-id 50 family inet address 10.9.50.1/24",
+		"set interfaces bond1 unit 0 family inet address 10.9.4.1/24",
 	} {
 		path, err := config.ParseSetCommand(l)
 		if err != nil {
@@ -110,6 +124,33 @@ func TestResolverAgreement8994(t *testing.T) {
 			"reproduces exactly this. The NOTE in pkg/config/types.go asks for these to "+
 			"be kept in step and cannot detect it; this cell can.",
 			len(diverged), strings.Join(diverged, "\n  "))
+	}
+
+	// #19437: verify the structural non-reth* owner resolves to its physical
+	// member on both bare and unit forms (and plain bond1 stays bond1).
+	bond0 := cfg.Interfaces.Interfaces["bond0"]
+	for _, tc := range []struct {
+		ref  string
+		unit *config.InterfaceUnit
+		want string
+	}{
+		{"bond0", nil, "ge-0-0-1"},
+		{"bond0.0", bond0.Units[0], "ge-0-0-1"},
+		{"bond0.50", bond0.Units[50], "ge-0-0-1.50"},
+	} {
+		if got := cfg.ResolveKernelIfName(tc.ref); got != tc.want {
+			t.Errorf("#19437: ResolveKernelIfName(%q) = %q, want %q", tc.ref, got, tc.want)
+		}
+		if got := snapshotLinuxName(cfg, "bond0", bond0, tc.unit); got != tc.want {
+			t.Errorf("#19437: snapshotLinuxName(bond0, unit=%v) = %q, want %q", tc.unit, got, tc.want)
+		}
+	}
+	bond1 := cfg.Interfaces.Interfaces["bond1"]
+	if got := cfg.ResolveKernelIfName("bond1"); got != "bond1" {
+		t.Errorf("#19437: plain bond1 ResolveKernelIfName = %q, want bond1", got)
+	}
+	if got := snapshotLinuxName(cfg, "bond1", bond1, nil); got != "bond1" {
+		t.Errorf("#19437: plain bond1 snapshotLinuxName = %q, want bond1", got)
 	}
 }
 

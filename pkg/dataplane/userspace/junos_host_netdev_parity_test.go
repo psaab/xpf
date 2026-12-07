@@ -112,6 +112,29 @@ func TestJunosHostZoneNetdevsMatchSnapshot(t *testing.T) {
 			}
 			return cfg
 		}(),
+		// #19437: structural RETH owner not named reth* (bare, unit 0, VLAN
+		// unit) alongside a plain non-RETH bond1 control.
+		"structural non-reth owner": func() *config.Config {
+			cfg := &config.Config{
+				Chassis: config.ChassisConfig{Cluster: &config.ClusterConfig{NodeID: 0}},
+			}
+			cfg.Interfaces.Interfaces = map[string]*config.InterfaceConfig{
+				"ge-0/0/1": {Name: "ge-0/0/1", RedundantParent: "bond0"},
+				"bond0": {Name: "bond0", RedundancyGroup: 1, Units: map[int]*config.InterfaceUnit{
+					0:  {Number: 0, Addresses: []string{"10.0.61.1/24"}},
+					50: {Number: 50, VlanID: 50, Addresses: []string{"10.0.50.1/24"}},
+				}},
+				"bond1": {Name: "bond1", Units: map[int]*config.InterfaceUnit{
+					0: {Number: 0, Addresses: []string{"10.0.62.1/24"}},
+				}},
+			}
+			cfg.Security.Zones = map[string]*config.ZoneConfig{
+				"lan":   {Name: "lan", Interfaces: []string{"bond0.0"}},
+				"wan":   {Name: "wan", Interfaces: []string{"bond0.50"}},
+				"plain": {Name: "plain", Interfaces: []string{"bond1.0"}},
+			}
+			return cfg
+		}(),
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {

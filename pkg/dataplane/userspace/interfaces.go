@@ -89,10 +89,8 @@ func shouldUseLogicalOnlyParentBoundRethVLAN(cfg *config.Config, ifName string, 
 	if cfg == nil || unit == nil || childIfindex > 0 || parentIfindex <= 0 || unit.VlanID <= 0 {
 		return false
 	}
-	if !strings.HasPrefix(ifName, "reth") {
-		return false
-	}
-	return config.LinuxIfName(cfg.ResolveReth(ifName)) != config.LinuxIfName(ifName)
+	phys, ok := cfg.ResolveRethBase(ifName)
+	return ok && config.LinuxIfName(phys) != config.LinuxIfName(ifName)
 }
 
 // userspaceBindTargetNetdev returns the Linux netdev that the userspace
@@ -1150,23 +1148,17 @@ func snapshotLinuxName(cfg *config.Config, ifName string, iface *config.Interfac
 			}
 		}
 		if unit.VlanID > 0 {
-			return fmt.Sprintf("%s.%d", config.LinuxIfName(cfg.ResolveReth(ifName)), unit.VlanID)
+			resolvedBase, _ := cfg.ResolveRethBase(ifName)
+			return fmt.Sprintf("%s.%d", config.LinuxIfName(resolvedBase), unit.VlanID)
 		}
-		if strings.HasPrefix(ifName, "reth") {
-			if unit.Number == 0 {
-				return config.LinuxIfName(cfg.ResolveReth(ifName))
-			}
-			return config.LinuxIfName(cfg.ResolveReth(fmt.Sprintf("%s.%d", ifName, unit.Number)))
-		}
+		resolvedBase, _ := cfg.ResolveRethBase(ifName)
 		if unit.Number == 0 {
-			return config.LinuxIfName(ifName)
+			return config.LinuxIfName(resolvedBase)
 		}
-		return config.LinuxIfName(fmt.Sprintf("%s.%d", ifName, unit.Number))
+		return config.LinuxIfName(fmt.Sprintf("%s.%d", resolvedBase, unit.Number))
 	}
-	if strings.HasPrefix(ifName, "reth") {
-		return config.LinuxIfName(cfg.ResolveReth(ifName))
-	}
-	return config.LinuxIfName(ifName)
+	resolvedBase, _ := cfg.ResolveRethBase(ifName)
+	return config.LinuxIfName(resolvedBase)
 }
 
 // rethEffectiveDisabled reports whether iface or its paired RETH/local-member
@@ -1486,22 +1478,18 @@ func egressIdentitiesCohere(cfg *config.Config, identities map[string]string) bo
 		// interfaces; the kernel gives them one device. Nothing designates
 		// either as the other's port, so the device identifies no single zone.
 		//
-		// MEASURED SURVIVOR (#6722 round 11), and dead for a stronger reason
-		// than that round recorded. A same-owner pair puts the SAME name in both
-		// argument positions, and `egressRethMemberOf(X, X)` is a contradiction
-		// on the name alone: the `reth` position demands
-		// `strings.HasPrefix(X, "reth")` and the `member` position is handed to
-		// `egressMemberIsBarePort`, which refuses exactly that prefix. No config
-		// satisfies both, so the fall-through cannot admit a same-owner pair
-		// whatever the `redundant-parent` says — the round-11 note read the
-		// refusal as contingent on the parent match, and it is not.
+		// MEASURED SURVIVOR (#6722 round 11, updated #19437), and dead for a
+		// stronger reason than that round recorded. A same-owner pair puts the
+		// SAME name in both argument positions, and `egressRethMemberOf(X, X)`
+		// is unconditionally false because `config.LinuxIfName(X) ==
+		// config.LinuxIfName(X)` fails the canonicalization-equality guard
+		// before `egressMemberIsBarePort` is ever reached. No config satisfies
+		// it whatever the `redundant-parent` says.
 		//
 		// Kept because it states the rule at the level the rule is about
-		// (identity vs. interface) rather than as a name-shape accident, and
-		// because that accident is exactly the kind of thing a later change
-		// unpicks: relaxing either prefix test would silently re-admit this
-		// shape through a branch nobody was watching. Recorded as a survivor
-		// rather than deleted or claimed to be load-bearing.
+		// (identity vs. interface) rather than relying on the downstream guard.
+		// Recorded as a survivor rather than deleted or claimed to be
+		// load-bearing.
 		return false
 	}
 	return egressRethMemberOf(cfg, owners[0], owners[1]) ||
@@ -1509,10 +1497,16 @@ func egressIdentitiesCohere(cfg *config.Config, identities map[string]string) bo
 }
 
 // egressRethMemberOf reports whether `member` is a valid redundant-ethernet
-// member port of `reth` (#6722): `reth` is a reth interface, `member` names it
-// as its `gigether-options redundant-parent`, and `member` is a bare L2 port.
+// member port of `reth` (#6722, #19437): `reth` is a configured RETH owner
+// (either nominal `reth*` or structural non-`reth*`), `member` names it as its
+// `gigether-options redundant-parent`, the two do not canonicalize to the same
+// Linux device (#5832 canonicalization collision / self-parent), and `member`
+// is a bare L2 port.
 func egressRethMemberOf(cfg *config.Config, member, reth string) bool {
-	if !strings.HasPrefix(reth, "reth") {
+	if cfg == nil || cfg.Interfaces.Interfaces == nil {
+		return false
+	}
+	if config.LinuxIfName(member) == config.LinuxIfName(reth) {
 		return false
 	}
 	if cfg.Interfaces.Interfaces[reth] == nil {
@@ -1522,26 +1516,30 @@ func egressRethMemberOf(cfg *config.Config, member, reth string) bool {
 	if ifc == nil || ifc.RedundantParent != reth {
 		return false
 	}
-	return egressMemberIsBarePort(member, ifc)
+	return egressMemberIsBarePort(cfg, member, ifc)
 }
 
 // egressMemberIsBarePort states POSITIVELY what a redundant-ethernet member is
 // allowed to be: a port that contributes a netdev and nothing else (#6722).
 //
-// Junos models a reth as ONE interface described by several nodes — the `rethN`
-// node owns the logical units, addresses, security zone and CoS, and each member
-// node contributes only a physical port. That model is why a member's row may
-// share the reth's ifindex without making it ambiguous, so the model's
+// Junos models a reth as ONE interface described by several nodes — the RETH
+// owner node owns the logical units, addresses, security zone and CoS, and each
+// member node contributes only a physical port. That model is why a member's
+// row may share the reth's ifindex without making it ambiguous, so the model's
 // conditions are exactly the conditions of the deference. An interface that
-// carries its own logical units, its own tunnel, or that is itself a reth has an
-// L3 identity of its own and is not a port.
+// carries its own logical units, its own tunnel, or that is itself a RETH
+// (nominally `reth*`, carrying a redundancy-group, or structurally owning
+// members of its own) has an L3 identity of its own and is not a port.
 //
 // validateRethMemberStrict (pkg/config/compiler_validate_strict_reth_member.go)
 // rejects each of these at commit and quotes this rule; this is the runtime half
 // that must hold on the tolerant load / peer-sync path, where those rejections
 // are downgraded to warnings (#1960 no-brick).
-func egressMemberIsBarePort(name string, ifc *config.InterfaceConfig) bool {
-	if ifc == nil || strings.HasPrefix(name, "reth") {
+func egressMemberIsBarePort(cfg *config.Config, name string, ifc *config.InterfaceConfig) bool {
+	if ifc == nil || strings.HasPrefix(name, "reth") || ifc.RedundancyGroup > 0 {
+		return false
+	}
+	if cfg.HasRedundantMembers(name) {
 		return false
 	}
 	if ifc.Tunnel != nil {

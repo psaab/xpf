@@ -1721,23 +1721,17 @@ func junosHostLinuxNameWith(cfg *Config, ifName string, unit *InterfaceUnit, tun
 			}
 		}
 		if unit.VlanID > 0 {
-			return fmt.Sprintf("%s.%d", LinuxIfName(cfg.ResolveReth(ifName)), unit.VlanID)
+			resolvedBase, _ := cfg.ResolveRethBase(ifName)
+			return fmt.Sprintf("%s.%d", LinuxIfName(resolvedBase), unit.VlanID)
 		}
-		if strings.HasPrefix(ifName, "reth") {
-			if unit.Number == 0 {
-				return LinuxIfName(cfg.ResolveReth(ifName))
-			}
-			return LinuxIfName(cfg.ResolveReth(fmt.Sprintf("%s.%d", ifName, unit.Number)))
-		}
+		resolvedBase, _ := cfg.ResolveRethBase(ifName)
 		if unit.Number == 0 {
-			return LinuxIfName(ifName)
+			return LinuxIfName(resolvedBase)
 		}
-		return LinuxIfName(fmt.Sprintf("%s.%d", ifName, unit.Number))
+		return LinuxIfName(fmt.Sprintf("%s.%d", resolvedBase, unit.Number))
 	}
-	if strings.HasPrefix(ifName, "reth") {
-		return LinuxIfName(cfg.ResolveReth(ifName))
-	}
-	return LinuxIfName(ifName)
+	resolvedBase, _ := cfg.ResolveRethBase(ifName)
+	return LinuxIfName(resolvedBase)
 }
 
 // junosHostZoneByInterface maps each explicitly zoned interface ref and each

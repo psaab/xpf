@@ -179,11 +179,9 @@ func userspaceRxMTUParentStanza(cfg *Config, base, target string) (string, *Inte
 	// target is exactly that member, the RETH stanza supplies the
 	// interface MTU and carries the units; the member stanza is only
 	// the resolved device.
-	if strings.HasPrefix(base, "reth") {
-		if ifc, ok := LookupInterface(cfg, base); ok {
-			if member := cfg.ResolveReth(base); member != "" && LinuxIfName(member) == target {
-				return base, ifc
-			}
+	if ifc, ok := LookupInterface(cfg, base); ok {
+		if member, isReth := cfg.ResolveRethBase(base); isReth && LinuxIfName(member) == target {
+			return base, ifc
 		}
 	}
 	if key, ifc, ok := LookupInterfaceByLinuxName(cfg, target); ok {

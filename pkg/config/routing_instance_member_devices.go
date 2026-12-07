@@ -115,16 +115,15 @@ func LogicalUnitDeviceKey(base string, unitNum int, unit *InterfaceUnit) string 
 	return base
 }
 
-// logicalUnitKernelBase maps the logical RETH name to its local physical
-// member, without paying for a RETH map lookup for ordinary interfaces. A
-// declared dotted interface remains a whole-device identity, not a RETH unit
-// suffix (#8994).
+// logicalUnitKernelBase maps a structural or nominal RETH owner name to its
+// local physical member (#19437). Exact-key lookup via ResolveRethBase ensures
+// a declared dotted interface remains a whole-device identity unless a member
+// explicitly names that dotted interface as its redundant-parent (#8994).
 func logicalUnitKernelBase(cfg *Config, base string) string {
-	if cfg != nil && strings.HasPrefix(base, "reth") {
-		if strings.Contains(base, ".") && cfg.Interfaces.Interfaces[base] != nil {
-			return LinuxIfName(base)
+	if cfg != nil {
+		if phys, ok := cfg.ResolveRethBase(base); ok {
+			return LinuxIfName(phys)
 		}
-		return LinuxIfName(cfg.ResolveReth(base))
 	}
 	return LinuxIfName(base)
 }
@@ -151,7 +150,8 @@ func LogicalUnitDeviceKeyForRef(cfg *Config, ref string) string {
 		return LinuxIfName(s.Literal)
 	}
 	var unit *InterfaceUnit
-	if _, ifc, ok := LookupInterfaceByLinuxName(cfg, s.Base); ok {
+	if stanzaKey, ifc, ok := LookupInterfaceByLinuxName(cfg, s.Base); ok {
+		base = logicalUnitKernelBase(cfg, stanzaKey)
 		unit = ifc.Units[unitNum]
 	}
 	return LogicalUnitDeviceKey(base, unitNum, unit)

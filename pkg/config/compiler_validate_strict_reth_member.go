@@ -34,16 +34,16 @@ import (
 //     no-op, and no aliasing happens at all — yet the interface would present
 //     as a member whose "parent" is the very row the deference defers to.
 //
-//   - A RETH naming a redundant parent of ITS OWN (#6722 round 7). A reth is
-//     the L3 OWNER of a redundant pair, never a port, so this inverts the
-//     relation the deference is built on. Measured ACCEPTED by strict
-//     `CompileConfig` before this clause: `reth1 gigether-options
+//   - A RETH naming a redundant parent of ITS OWN (#6722 round 7, extended to
+//     structural RETH owners in #19437). A RETH — whether nominal `reth*`,
+//     carrying a `redundancy-group`, or structurally named as `redundant-parent`
+//     by member ports — is the L3 OWNER of a redundant pair, never a port, so
+//     this inverts the relation the deference is built on. Measured ACCEPTED by
+//     strict `CompileConfig` before this clause: `reth1 gigether-options
 //     redundant-parent reth0` gives `RethToPhysical[reth0] = reth1`, so reth0's
-//     rows land on the netdev name `reth1` that no NIC carries. A non-cycling
-//     `reth1 redundant-parent ge-0/0/1` splits the two resolvers instead:
-//     `ResolveKernelIfName` (types.go) reads `RethToPhysical` UNGATED for a
-//     dotted ref, so `ge-0/0/1.0` displays as `reth1` while the dataplane binds
-//     `ge-0-0-1`.
+//     rows land on the netdev name `reth1` that no NIC carries; a non-cycling
+//     `reth1 redundant-parent ge-0/0/1` likewise maps `ge-0/0/1`'s rows onto
+//     the nonexistent netdev `reth1`.
 //
 //   - A member naming a parent that is not configured. There is no RETH row on
 //     the shared netdev to take the L3 identity from, so the ifindex is left
@@ -110,23 +110,28 @@ func validateRethMemberStrict(cfg *Config) error {
 					"or remove the redundant-parent line",
 				name)
 		}
-		if strings.HasPrefix(name, "reth") {
+		if strings.HasPrefix(name, "reth") || ifc.RedundancyGroup > 0 || cfg.HasRedundantMembers(name) {
 			// The consequences are stated as POSSIBILITIES on purpose, and each
 			// one names the sub-branch it belongs to. Which of them follows
 			// depends on the rest of the config — on whether this interface wins
 			// `RethToPhysical`'s scoring against the parent's real physical
-			// ports, and on whether the parent is itself a reth — and every
-			// earlier spelling asserted one unconditionally and was measured
-			// false for a shape this very gate rejects (#6722 rounds 8 and 9: a
-			// reth parent that already has a real member marks nothing; a
-			// two-name cycle whose reth has a lower-named third member marks
-			// neither cycle row). What IS unconditional is the entry into the
-			// scoring and the contested device, so those two are stated flatly.
+			// ports — and every earlier spelling asserted one unconditionally
+			// and was measured false for a shape this very gate rejects (#6722
+			// rounds 8 and 9: a reth parent that already has a real member marks
+			// nothing; a two-name cycle whose reth has a lower-named third
+			// member marks neither cycle row). What IS unconditional is the
+			// entry into the scoring and the contested device, so those two are
+			// stated flatly.
+			//
+			// Structural RETH owners (carrying a redundancy-group or named by
+			// member ports via `redundant-parent`) are refused symmetrically
+			// with nominal `reth*` names, matching `egressMemberIsBarePort` on
+			// the tolerant path (#19437).
 			//
 			// The remedy names %q = `name` — the interface carrying the
-			// offending line — in both sub-branches. Round 9 pointed it at
-			// `parent`, which reads as advice to edit a physical port that has no
-			// members and no redundant-parent line of its own (#6722 round 10 N2).
+			// offending line. Round 9 pointed it at `parent`, which reads as
+			// advice to edit a physical port that has no members and no
+			// redundant-parent line of its own (#6722 round 10 N2).
 			return fmt.Errorf(
 				"interface %q is a redundant-ethernet interface and also names "+
 					"`gigether-options redundant-parent %s`; a reth OWNS the L3 "+
@@ -139,20 +144,14 @@ func validateRethMemberStrict(cfg *Config) error {
 					"independent claimants and no member relation between them, so "+
 					"the snapshot builder refuses to name an egress security zone "+
 					"for it and every transit flow out of it falls to the default "+
-					"policy. When %s IS itself a reth, winning that scoring also "+
-					"puts %q's addresses, security zone and ifindex on the netdev "+
-					"name %q — which, a reth not being a kernel device, no NIC "+
-					"carries. When %s is NOT a reth it splits the two resolvers "+
-					"instead, because `ResolveKernelIfName` honours this map entry "+
-					"for a dotted reference where the dataplane's "+
-					"`snapshotLinuxName` does not, so units under %s DISPLAY on one "+
-					"device and forward on another. Name the physical ports "+
-					"(ge-/xe-/et-) as the members of %q and remove the "+
-					"redundant-parent line from it",
+					"policy. Winning that scoring also puts %q's addresses, "+
+					"security zone and ifindex on the netdev name %q — which, a "+
+					"reth not being a kernel device, no NIC carries. Name the "+
+					"physical ports (ge-/xe-/et-) as the members of %q and remove "+
+					"the redundant-parent line from it",
 				name, parent,
 				name, parent, parent,
-				parent, parent, name,
-				parent, parent,
+				parent, name,
 				name)
 		}
 		if _, ok := LookupInterface(cfg, parent); !ok {

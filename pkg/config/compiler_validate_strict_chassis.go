@@ -275,11 +275,12 @@ func interfaceMonitorPeerOfDeclaredReth(cfg *Config, name string, rgID int) bool
 	tail := linuxName[dash+1+slotEnd:]
 	candidateNode := SlotToNodeID(slot)
 
+	rethOwners := cfg.RethRGOwners()
 	for parentName, parent := range cfg.Interfaces.Interfaces {
 		if parent == nil || parent.RedundancyGroup != rgID {
 			continue
 		}
-		if _, ok := RethIndex(parentName); !ok {
+		if _, ok := rethOwners[parentName]; !ok && !cfg.HasRedundantMembers(parentName) {
 			continue
 		}
 		for _, member := range cfg.Interfaces.Interfaces {
