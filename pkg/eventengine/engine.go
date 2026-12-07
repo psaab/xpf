@@ -438,7 +438,7 @@ type Engine struct {
 	// by its own mutex (not e.mu) so it is safe even when attributesMatch is
 	// exercised directly by a matcher-only test that does not hold e.mu.
 	invalidWarnMu sync.Mutex
-	invalidWarnAt map[string]int64
+	invalidWarnAt map[string]time.Time
 
 	// Injectable clock for tests; nil means time.Now.
 	nowFn func() time.Time
@@ -534,7 +534,7 @@ func New(store *configstore.Store, commitFn CommitFn) *Engine {
 		regexCache:    make(map[string]*regexp.Regexp),
 		eventIndex:    make(map[string][]*config.EventPolicy),
 		policyOrder:   make(map[string]int),
-		invalidWarnAt: make(map[string]int64),
+		invalidWarnAt: make(map[string]time.Time),
 		actions:       make(chan plannedAction, actionQueueDepth),
 		stopCh:        make(chan struct{}),
 		publishWake:   make(chan struct{}, 1),

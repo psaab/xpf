@@ -602,14 +602,26 @@ func (d *Daemon) fullResyncAttempt(countShed bool) (handled, exported bool) {
 		d.warnUserspaceFullResyncGap("retry backoff active")
 		return false, false
 	}
-	slog.Info("userspace event stream: full resync requested, triggering bulk export")
 	// #9766: hold the fallback loop's drain and stream delta callback off the
 	// whole export-and-queue transaction; see full_resync_transaction_9767.go.
+	// Recheck and update backoff state under userspaceDeltaSyncMu so concurrent
+	// callers (event-stream worker vs owed-resync repayment) cannot bypass a
+	// freshly armed backoff or reorder holdOff/clear across unlock (#19401).
 	d.userspaceDeltaSyncMu.Lock()
+	if d.fullResyncHeldOff(time.Now()) {
+		d.userspaceDeltaSyncMu.Unlock()
+		d.warnUserspaceFullResyncGap("retry backoff active")
+		return false, false
+	}
+	slog.Info("userspace event stream: full resync requested, triggering bulk export")
 	_, err := d.exportUserspaceOwnerRGSessionsWithConfig(exporter, cfg, rgIDs)
-	d.userspaceDeltaSyncMu.Unlock()
 	if err != nil {
 		d.holdOffFullResync(time.Now())
+	} else {
+		d.clearFullResyncHoldOff()
+	}
+	d.userspaceDeltaSyncMu.Unlock()
+	if err != nil {
 		slog.Warn("userspace event stream: full resync export failed; the frame is not acknowledged",
 			"err", err, "retry_after", fullResyncRetryBackoff)
 		return false, false

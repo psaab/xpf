@@ -70,9 +70,14 @@ func Surfaces() []Surface {
 // disagree about their rate.
 const Interval = 30 * time.Second
 
+// monoEpoch is the process-lifetime reference for nowNanos so production
+// throttling reads Go's monotonic clock and is immune to wall-clock steps
+// (#19401).
+var monoEpoch = time.Now()
+
 // nowNanos is the injectable clock. The interval is the thing under test, so a
 // test must step across it without sleeping. Production never replaces it.
-var nowNanos = func() int64 { return time.Now().UnixNano() }
+var nowNanos = func() int64 { return int64(time.Since(monoEpoch)) }
 
 // resetForTest clears all windows. Package state is process-wide, so tests
 // that assert a FIRST emission must start from a known state or they measure
@@ -167,7 +172,10 @@ func Note(s Surface, key string) (emit bool, suppressed uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := nowNanos()
-	if b.started && now-b.lastNanos < int64(Interval) {
+	// Clamp negative elapsed so even an injected backward clock step cannot
+	// silence denial warnings for the duration of the step (#19401). Unsigned
+	// subtraction after now >= b.lastNanos also prevents signed overflow.
+	if b.started && now >= b.lastNanos && uint64(now)-uint64(b.lastNanos) < uint64(Interval) {
 		b.suppressed++
 		return false, 0
 	}

@@ -424,13 +424,16 @@ func (e *Engine) attributesMatch(pol *config.EventPolicy, ev rpm.Event) bool {
 // not swallow the first warning about a distinct bad line on another policy.
 func (e *Engine) flagAttributesInvalid(policy, attr, reason string) {
 	e.counters.attributesInvalid.Add(1)
-	now := e.now().UnixNano()
 	e.invalidWarnMu.Lock()
+	now := e.now()
 	if e.invalidWarnAt == nil {
-		e.invalidWarnAt = make(map[string]int64)
+		e.invalidWarnAt = make(map[string]time.Time)
 	}
-	last := e.invalidWarnAt[policy]
-	warn := last == 0 || now-last >= int64(10*time.Second)
+	last, ok := e.invalidWarnAt[policy]
+	elapsed := now.Sub(last)
+	// Preserve Go's monotonic clock via time.Time and clamp negative elapsed
+	// so backward wall-clock steps cannot pin the per-policy throttle (#19401).
+	warn := !ok || elapsed < 0 || elapsed >= 10*time.Second
 	if warn {
 		e.invalidWarnAt[policy] = now
 	}

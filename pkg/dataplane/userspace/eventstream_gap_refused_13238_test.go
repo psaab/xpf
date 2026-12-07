@@ -63,7 +63,8 @@ func gap13238Setup(t *testing.T) (*EventStream, net.Conn, chan uint64, *atomic.I
 	}
 	// Prime the decode-failure rate limiter as if a malformed frame fired a
 	// resync moments ago — the exact window in which the gap was masked.
-	es.lastDecodeResyncNanos.Store(time.Now().UnixNano())
+	now := time.Now()
+	es.lastDecodeResyncAt.Store(&now)
 	return es, conn, dispatched, &resyncCalls, good
 }
 

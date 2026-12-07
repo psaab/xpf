@@ -209,14 +209,14 @@ func TestSkewScanIsThrottled6708(t *testing.T) {
 	if first == "" {
 		t.Fatal("the first scan produced no clause; the fixture is not skewed")
 	}
-	before := s.fabricSkew.lastScanNanos.Load()
+	before := s.fabricSkew.lastScanAt.Load()
 
 	// A second call inside the interval must NOT re-scan...
 	if got := s.noteFabricAuthSkew(countingKeys, strings.Repeat("cd", 32), now.Add(time.Second), ""); got != first {
 		t.Fatalf("a throttled call re-scanned (clause changed to %q); an attacker "+
 			"can drive this path at will and each scan costs ~481 HMACs", got)
 	}
-	if s.fabricSkew.lastScanNanos.Load() != before {
+	if s.fabricSkew.lastScanAt.Load() != before {
 		t.Fatal("the throttle timestamp moved on a suppressed call, so the window " +
 			"slides forward on attacker traffic and never closes")
 	}
@@ -233,7 +233,7 @@ func TestSkewScanIsThrottled6708(t *testing.T) {
 	if got := scan(now.Add(fabricAuthSkewScanInterval + time.Second)); got != "" {
 		_ = got
 	}
-	s.fabricSkew.lastScanNanos.Store(0)
+	s.fabricSkew.lastScanAt.Store(nil)
 	if got := s.noteFabricAuthSkew(countingKeys, strings.Repeat("cd", 32), now.Add(time.Minute), ""); got != "" {
 		t.Fatalf("an unexplained token reported a skew clause (%q); an unverifiable "+
 			"token must not be labelled a clock problem", got)

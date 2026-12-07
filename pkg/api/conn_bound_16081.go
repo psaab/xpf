@@ -85,8 +85,9 @@ type apiConnGate struct {
 	active    atomic.Int64
 	refusals  atomic.Uint64
 	// lastRefusalLog rate-limits the refusal log line (~1/sec); the counter
-	// above is the rate-independent observable.
-	lastRefusalLog atomic.Int64 // unix nanos
+	// above is the rate-independent observable. Storing *time.Time preserves
+	// Go's monotonic clock reading (#19401).
+	lastRefusalLog atomic.Pointer[time.Time]
 	// mu guards sources. Accept is not a hot path (management plane), so a
 	// plain mutex keeps the global+per-source check atomic without CAS
 	// loops spanning two counters.
@@ -151,11 +152,26 @@ func (g *apiConnGate) refusalsCount() uint64 { return g.refusals.Load() }
 // activeCount is the number of admitted, not-yet-closed connections.
 func (g *apiConnGate) activeCount() int64 { return g.active.Load() }
 
+// allowRefusalLog reports whether a refusal warning should emit at now and
+// atomically records now when admitted. Storing *time.Time preserves Go's
+// monotonic clock reading so production wall-clock steps cannot silence
+// refusal logs; the elapsed >= 0 guard also re-anchors on backward wall-only
+// steps (#19401).
+func (g *apiConnGate) allowRefusalLog(now time.Time) bool {
+	last := g.lastRefusalLog.Load()
+	if last != nil {
+		elapsed := now.Sub(*last)
+		if elapsed >= 0 && elapsed < time.Second {
+			return false
+		}
+	}
+	stamped := now
+	return g.lastRefusalLog.CompareAndSwap(last, &stamped)
+}
+
 func (g *apiConnGate) noteRefusal(addr net.Addr) {
 	g.refusals.Add(1)
-	now := time.Now().UnixNano()
-	last := g.lastRefusalLog.Load()
-	if now-last < int64(time.Second) || !g.lastRefusalLog.CompareAndSwap(last, now) {
+	if !g.allowRefusalLog(time.Now()) {
 		return
 	}
 	remote := "<unknown>"

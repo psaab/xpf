@@ -95,9 +95,10 @@ const (
 // fabricSkewState is the measured peer clock skew, guarded by atomics because
 // it is written from gRPC interceptor goroutines and read by a show surface.
 type fabricSkewState struct {
-	// lastScanNanos is the throttle: the wall time of the most recent scan,
-	// attempted or not.
-	lastScanNanos atomic.Int64
+	// lastScanAt is the throttle: timestamp of the most recent scan, attempted
+	// or not. Storing *time.Time preserves Go's monotonic clock reading so
+	// wall-clock steps cannot pin or bypass the scan throttle (#19401).
+	lastScanAt atomic.Pointer[time.Time]
 	// skewSeconds is the peer's clock minus ours, in seconds, positive when the
 	// peer is AHEAD. Meaningful only when atNanos is non-zero.
 	skewSeconds atomic.Int64
@@ -159,15 +160,20 @@ func (s *Server) noteFabricAuthSkew(keys [][]byte, tokenHex string, now time.Tim
 }
 
 func (s *Server) noteFabricAuthSkewForDigest(keys [][]byte, tokenHex string, now time.Time, method string, reqDigest []byte) string {
-	nowNanos := now.UnixNano()
-	last := s.fabricSkew.lastScanNanos.Load()
-	if last != 0 && nowNanos-last < int64(fabricAuthSkewScanInterval) {
-		// Throttled. Reuse a recent measurement rather than reporting nothing:
-		// the operator asking "why is my cross-node show empty" gets the same
-		// answer whether or not their RPC happened to win the throttle.
+	last := s.fabricSkew.lastScanAt.Load()
+	if last != nil {
+		elapsed := now.Sub(*last)
+		if elapsed >= 0 && elapsed < fabricAuthSkewScanInterval {
+			// Throttled. Reuse a recent measurement rather than reporting nothing:
+			// the operator asking "why is my cross-node show empty" gets the same
+			// answer whether or not their RPC happened to win the throttle.
+			return s.fabricSkewClause()
+		}
+	}
+	stamped := now
+	if !s.fabricSkew.lastScanAt.CompareAndSwap(last, &stamped) {
 		return s.fabricSkewClause()
 	}
-	s.fabricSkew.lastScanNanos.Store(nowNanos)
 
 	skew, ok := measureFabricAuthSkewForDigest(keys, tokenHex, now, method, reqDigest)
 	if !ok {
@@ -184,7 +190,7 @@ func (s *Server) noteFabricAuthSkewForDigest(keys [][]byte, tokenHex string, now
 		return ""
 	}
 	s.fabricSkew.skewSeconds.Store(skew)
-	s.fabricSkew.atNanos.Store(nowNanos)
+	s.fabricSkew.atNanos.Store(now.UnixNano())
 	if !s.fabricSkew.reported.Swap(true) {
 		slog.Warn(
 			"cluster: a fabric auth token authenticated under an accepted key but at a window outside the accept band — the PSK is correct. Almost always a peer wall clock skewed past the fabric auth window; a stale or replayed token is indistinguishable here. Every cross-node fabric RPC (session queries, aggregation, clear propagation, cross-node failover) will fail authentication until the clocks agree. Forwarding, VRRP and failover are NOT affected — the heartbeat authenticates independently. Synchronise NTP on both nodes.",

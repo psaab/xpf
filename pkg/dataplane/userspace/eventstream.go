@@ -97,10 +97,10 @@ type EventStream struct {
 	// Gaps trigger the resync path through a DEDICATED debounced limiter —
 	// never the shared session-decode budget — and count separately, so
 	// SessionSyncResyncs stays session-only.
-	telemetryGapResyncs         atomic.Uint64
-	pendingOverflowDisconnects  atomic.Uint64
-	peerCredRejections          atomic.Uint64
-	lastTelemetryGapResyncNanos atomic.Int64
+	telemetryGapResyncs        atomic.Uint64
+	pendingOverflowDisconnects atomic.Uint64
+	peerCredRejections         atomic.Uint64
+	lastTelemetryGapResyncAt   atomic.Pointer[time.Time]
 	// Callbacks are invoked on the reader goroutine and may be updated
 	// dynamically by control-plane code.
 	callbackMu          sync.RWMutex
@@ -166,25 +166,26 @@ type EventStream struct {
 	// the rate-limiter is throttling — the resync/reconnect loop the naive
 	// #5483 fix would have produced, now bounded.
 	DecodeResyncSuppressed atomic.Uint64
-	// lastDecodeResyncNanos is the wall-clock nanosecond timestamp of the last
-	// FIRED decode-failure resync. It rate-limits both the onFullResync trigger
-	// (shared control socket — must not be hammered, per CLAUDE.md) and the WARN
-	// log so a persistently-undecodable stream cannot flood either. The watermark
-	// advance in handleSessionDecodeFailure is NOT gated by it — advancing on
-	// every undecodable frame is what breaks the loop (#6130).
-	lastDecodeResyncNanos atomic.Int64
-	PolicyDenyEvents      atomic.Uint64
-	ScreenDropEvents      atomic.Uint64
-	ScreenAlarmEvents     atomic.Uint64 // screen event with action=PERMIT (#2298)
-	FilterLogEvents       atomic.Uint64
-	SessionCloseEvents    atomic.Uint64 // #2460: RT_FLOW SESSION_CLOSE frames
-	SessionCreateEvents   atomic.Uint64 // #2508: RT_FLOW SESSION_CREATE frames
-	PolicyDenyDrops       atomic.Uint64
-	ScreenDropDrops       atomic.Uint64
-	FilterLogDrops        atomic.Uint64
-	SessionCloseDrops     atomic.Uint64 // #2460
-	SessionCreateDrops    atomic.Uint64 // #2508
-	UnknownFrameDrops     atomic.Uint64
+	// lastDecodeResyncAt is the timestamp of the last FIRED decode-failure
+	// resync, retaining Go's monotonic clock reading (#19401). It rate-limits
+	// both the onFullResync trigger (shared control socket — must not be
+	// hammered, per CLAUDE.md) and the WARN log so a persistently-undecodable
+	// stream cannot flood either. The watermark advance in
+	// handleSessionDecodeFailure is NOT gated by it — advancing on every
+	// undecodable frame is what breaks the loop (#6130).
+	lastDecodeResyncAt  atomic.Pointer[time.Time]
+	PolicyDenyEvents    atomic.Uint64
+	ScreenDropEvents    atomic.Uint64
+	ScreenAlarmEvents   atomic.Uint64 // screen event with action=PERMIT (#2298)
+	FilterLogEvents     atomic.Uint64
+	SessionCloseEvents  atomic.Uint64 // #2460: RT_FLOW SESSION_CLOSE frames
+	SessionCreateEvents atomic.Uint64 // #2508: RT_FLOW SESSION_CREATE frames
+	PolicyDenyDrops     atomic.Uint64
+	ScreenDropDrops     atomic.Uint64
+	FilterLogDrops      atomic.Uint64
+	SessionCloseDrops   atomic.Uint64 // #2460
+	SessionCreateDrops  atomic.Uint64 // #2508
+	UnknownFrameDrops   atomic.Uint64
 }
 
 // NewEventStream creates an EventStream for the given Unix socket path.
@@ -1051,21 +1052,35 @@ func (es *EventStream) handleSessionDecodeFailure(seq uint64, prevSeq *uint64) b
 	return es.applyRefusedFrameInOrder(seq)
 }
 
+// allowRateLimitedResync reports whether a rate-limited resync should fire at
+// now and atomically records now when admitted. Storing *time.Time preserves
+// Go's monotonic clock reading so production wall-clock steps cannot pin or
+// bypass the limiter; the elapsed >= 0 guard also treats a backward wall-only
+// clock step as expired and re-anchors the window at now (#19401).
+func allowRateLimitedResync(slot *atomic.Pointer[time.Time], now time.Time, interval time.Duration) bool {
+	last := slot.Load()
+	if last != nil {
+		elapsed := now.Sub(*last)
+		if elapsed >= 0 && elapsed < interval {
+			return false
+		}
+	}
+	stamped := now
+	return slot.CompareAndSwap(last, &stamped)
+}
+
 // triggerRateLimitedResync fires a full resync (onFullResync) plus a WARN for a
 // REFUSED correctness-critical session-sync frame — an undecodable frame
 // (#6130) or an oversized/framing-desynced frame (#6132). The trigger and log
 // are rate-limited by decodeFailureResyncInterval off the shared
-// lastDecodeResyncNanos timestamp so a persistently-bad stream cannot hammer the
+// lastDecodeResyncAt timestamp so a persistently-bad stream cannot hammer the
 // shared control socket (CLAUDE.md forbids >1/s) or flood the log: a fired call
 // bumps SessionSyncResyncs and re-baselines the peer from table truth; a
 // suppressed call bumps DecodeResyncSuppressed. The caller is responsible for
 // the loop-break (advancing the watermark past the refused frame) — this only
 // performs the shared, rate-limited resync side.
 func (es *EventStream) triggerRateLimitedResync(reason string, seq uint64) {
-	nowNanos := time.Now().UnixNano()
-	last := es.lastDecodeResyncNanos.Load()
-	if last == 0 || nowNanos-last >= int64(decodeFailureResyncInterval) {
-		es.lastDecodeResyncNanos.Store(nowNanos)
+	if allowRateLimitedResync(&es.lastDecodeResyncAt, time.Now(), decodeFailureResyncInterval) {
 		es.SessionSyncResyncs.Add(1)
 		slog.Warn("event stream: "+reason+"; forcing rate-limited full resync",
 			"seq", seq, "last_applied", es.lastAppliedSeq.Load())
@@ -1091,12 +1106,9 @@ const telemetryGapResyncInterval = 30 * time.Second
 // first observed on a telemetry frame. Dedicated limiter + counter: sharing
 // triggerRateLimitedResync would let routine telemetry loss starve the
 // critical session-decode resync budget. First gap always fires (limiter
-// starts at zero), keeping tests deterministic.
+// starts unset), keeping tests deterministic.
 func (es *EventStream) triggerTelemetryGapResync(seq uint64) {
-	nowNanos := time.Now().UnixNano()
-	last := es.lastTelemetryGapResyncNanos.Load()
-	if last == 0 || nowNanos-last >= int64(telemetryGapResyncInterval) {
-		es.lastTelemetryGapResyncNanos.Store(nowNanos)
+	if allowRateLimitedResync(&es.lastTelemetryGapResyncAt, time.Now(), telemetryGapResyncInterval) {
 		es.telemetryGapResyncs.Add(1)
 		slog.Warn("event stream: telemetry sequence gap; forcing debounced full resync",
 			"seq", seq, "last_applied", es.lastAppliedSeq.Load())

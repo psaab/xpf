@@ -150,7 +150,7 @@ func TestFullResyncIsNotAcknowledgedWhenAnInstallMissesTheSendQueue_9767(t *test
 			}
 
 			queuedTypes9767(ss)
-			d.fullResyncRetryAt.Store(0) // the backoff passes
+			d.clearFullResyncHoldOff() // the backoff passes
 			if !d.handleEventStreamFullResync() {
 				t.Fatal("control: with room in the send queue the same resync must be acknowledged")
 			}
@@ -182,7 +182,7 @@ func TestFullResyncIsNotAcknowledgedWhenTheSchemaGateWithholdsTheBatch_9767(t *t
 	}
 
 	d.recordUserspaceDeltaSchema(local)
-	d.fullResyncRetryAt.Store(0)
+	d.clearFullResyncHoldOff()
 	if !d.handleEventStreamFullResync() {
 		t.Fatal("control: with a matching schema the resync must be acknowledged")
 	}
@@ -207,7 +207,7 @@ func TestFullResyncRetryInsideTheBackoffDoesNotReExport_9767(t *testing.T) {
 			"helper export", got)
 	}
 
-	d.fullResyncRetryAt.Store(0) // the backoff passes
+	d.clearFullResyncHoldOff() // the backoff passes
 	if !d.handleEventStreamFullResync() {
 		t.Fatal("control: after the backoff, with room in the queue, the retry must be acknowledged")
 	}

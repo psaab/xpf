@@ -106,8 +106,9 @@ type fabricConnGate struct {
 	peerHeld atomic.Int64 // admitted connections currently holding reserve-eligible (peer) slots
 	refusals atomic.Uint64
 	// lastRefusalLog rate-limits the refusal log line (~1/sec); the counter
-	// above is the rate-independent observable.
-	lastRefusalLog atomic.Int64 // unix nanos
+	// above is the rate-independent observable. Storing *time.Time preserves
+	// Go's monotonic clock reading (#19401).
+	lastRefusalLog atomic.Pointer[time.Time]
 	// isPeer classifies a remote address as the configured peer. It is the
 	// Server's fabricPeerAddrFn-backed check in production; a gate built
 	// without one treats every source as non-peer (fail-closed: the general
@@ -167,11 +168,26 @@ func (g *fabricConnGate) refusalsCount() uint64 { return g.refusals.Load() }
 // activeCount is the number of admitted, not-yet-closed connections.
 func (g *fabricConnGate) activeCount() int64 { return g.active.Load() }
 
+// allowRefusalLog reports whether a fabric refusal warning should emit at now
+// and atomically records now when admitted. Storing *time.Time preserves Go's
+// monotonic clock reading so production wall-clock steps cannot silence
+// refusal logs; the elapsed >= 0 guard also re-anchors on backward wall-only
+// steps (#19401).
+func (g *fabricConnGate) allowRefusalLog(now time.Time) bool {
+	last := g.lastRefusalLog.Load()
+	if last != nil {
+		elapsed := now.Sub(*last)
+		if elapsed >= 0 && elapsed < time.Second {
+			return false
+		}
+	}
+	stamped := now
+	return g.lastRefusalLog.CompareAndSwap(last, &stamped)
+}
+
 func (g *fabricConnGate) noteRefusal(addr net.Addr) {
 	g.refusals.Add(1)
-	now := time.Now().UnixNano()
-	last := g.lastRefusalLog.Load()
-	if now-last < int64(time.Second) || !g.lastRefusalLog.CompareAndSwap(last, now) {
+	if !g.allowRefusalLog(time.Now()) {
 		return
 	}
 	slog.Warn("grpcapi: fabric connection refused at pre-auth connection bound (#16478)",

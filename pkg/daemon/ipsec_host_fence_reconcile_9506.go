@@ -12,6 +12,48 @@ import (
 
 var ipsecFenceLinkByIndex = netlink.LinkByIndex
 
+const ipsecOverlayRetryBackoff = 250 * time.Millisecond
+
+type ipsecOverlayRetryState struct {
+	watchGeneration uint64
+	closeRequestSeq uint64
+	armedAt         time.Time
+}
+
+// ipsecOverlayRetryHeldOff reports whether the per-(generation, sequence)
+// overlay reconcile retry backoff is still active at now. Storing time.Time
+// preserves Go's monotonic clock reading so production wall-clock steps cannot
+// pin CLOSING fence install/ACK or OPEN retire; elapsed >= 0 also unblocks
+// synthetic backward wall-clock steps (#19401).
+func (d *Daemon) ipsecOverlayRetryHeldOff(permit *permitRecord, now time.Time) bool {
+	if permit == nil {
+		return false
+	}
+	retry := d.ipsecOverlayRetry.Load()
+	if retry == nil ||
+		retry.watchGeneration != permit.watchGeneration ||
+		retry.closeRequestSeq != permit.closeRequestSeq {
+		return false
+	}
+	elapsed := now.Sub(retry.armedAt)
+	return elapsed >= 0 && elapsed < ipsecOverlayRetryBackoff
+}
+
+// armIpsecOverlayRetry arms the overlay reconcile retry backoff for permit
+// starting at now.
+func (d *Daemon) armIpsecOverlayRetry(permit *permitRecord, now time.Time) {
+	d.ipsecOverlayRetry.Store(&ipsecOverlayRetryState{
+		watchGeneration: permit.watchGeneration,
+		closeRequestSeq: permit.closeRequestSeq,
+		armedAt:         now,
+	})
+}
+
+// clearIpsecOverlayRetry clears any armed overlay reconcile retry backoff.
+func (d *Daemon) clearIpsecOverlayRetry() {
+	d.ipsecOverlayRetry.Store(nil)
+}
+
 // ipsecHostInputFenceOverlay derives the iifname-only candidate from the
 // immutable permit record. MasterIndex is resolved at reconciliation time so
 // route/master renames cannot leave an overlay attached to an old name.
@@ -289,9 +331,7 @@ func (d *Daemon) holdIpsecHostInputFenceForDivertTransition(extraMasters []strin
 	}
 	d.ipsecOverlay.Store(desired)
 	d.ipsecOverlayAcked.Store(desired)
-	d.ipsecOverlayRetryGeneration.Store(0)
-	d.ipsecOverlayRetrySequence.Store(0)
-	d.ipsecOverlayRetryUntil.Store(0)
+	d.clearIpsecOverlayRetry()
 	return nil
 }
 
@@ -329,10 +369,7 @@ func (d *Daemon) reconcileIpsecHostInputFence(ctx context.Context) {
 	if permit == nil {
 		return
 	}
-	now := time.Now()
-	if d.ipsecOverlayRetryGeneration.Load() == permit.watchGeneration &&
-		d.ipsecOverlayRetrySequence.Load() == permit.closeRequestSeq &&
-		d.ipsecOverlayRetryUntil.Load() > now.UnixNano() {
+	if d.ipsecOverlayRetryHeldOff(permit, time.Now()) {
 		return
 	}
 	active := d.activeHostInputFenceOverlay()
@@ -350,14 +387,10 @@ func (d *Daemon) reconcileIpsecHostInputFence(ctx context.Context) {
 		d.setHostInputFenceOverlay(old)
 	}
 	markRetry := func() {
-		d.ipsecOverlayRetryGeneration.Store(permit.watchGeneration)
-		d.ipsecOverlayRetrySequence.Store(permit.closeRequestSeq)
-		d.ipsecOverlayRetryUntil.Store(time.Now().Add(250 * time.Millisecond).UnixNano())
+		d.armIpsecOverlayRetry(permit, time.Now())
 	}
 	clearRetry := func() {
-		d.ipsecOverlayRetryGeneration.Store(0)
-		d.ipsecOverlayRetrySequence.Store(0)
-		d.ipsecOverlayRetryUntil.Store(0)
+		d.clearIpsecOverlayRetry()
 	}
 
 	if permit.state == ipsecPermitOpen {

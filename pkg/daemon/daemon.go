@@ -205,14 +205,12 @@ type Daemon struct {
 	// ipsecCaptureKernelOrphaned (#14696): a guarded/actor failure
 	// retained kernel quarantine/divert tables while the runtime
 	// pointers were cleared via restore(nil). Guarded by ipsecCaptureMu.
-	ipsecCaptureKernelOrphaned  bool
-	ipsecOverlay                atomic.Pointer[xnft.HostInputFenceOverlay]
-	ipsecOverlayAcked           atomic.Pointer[xnft.HostInputFenceOverlay]
-	ipsecOverlayRetryUntil      atomic.Int64
-	ipsecOverlayRetryGeneration atomic.Uint64
-	ipsecOverlayRetrySequence   atomic.Uint64
-	ipsecTopologyDirty          atomic.Bool
-	ipsecTopologySubscribed     atomic.Bool
+	ipsecCaptureKernelOrphaned bool
+	ipsecOverlay               atomic.Pointer[xnft.HostInputFenceOverlay]
+	ipsecOverlayAcked          atomic.Pointer[xnft.HostInputFenceOverlay]
+	ipsecOverlayRetry          atomic.Pointer[ipsecOverlayRetryState]
+	ipsecTopologyDirty         atomic.Bool
+	ipsecTopologySubscribed    atomic.Bool
 
 	// --- always-on transit-gate link watcher (#9848) ---
 	// The watcher has its own subscription seam so it remains independent of
@@ -2211,9 +2209,9 @@ type Daemon struct {
 	userspaceDeltaBeforeLockForTest func()
 	userspaceDeltaAfterLockForTest  func()
 	userspaceDeltaAfterQueueForTest func()
-	// fullResyncRetryAt and fullResyncInstallWaitForTest: see
+	// fullResyncRetryArmedAt and fullResyncInstallWaitForTest: see
 	// full_resync_transaction_9767.go.
-	fullResyncRetryAt            atomic.Int64
+	fullResyncRetryArmedAt       atomic.Pointer[time.Time]
 	fullResyncInstallWaitForTest time.Duration
 	// userspaceDemotionPrepUntil suppresses duplicate demotion prep for the
 	// same RG during a single failover transition. Manual failover can now

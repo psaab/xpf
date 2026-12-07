@@ -54,13 +54,29 @@ func (d *Daemon) fullResyncInstallWait() time.Duration {
 	return fullResyncInstallWait
 }
 
-// fullResyncHeldOff reports whether a failed attempt's backoff is still running.
+// fullResyncHeldOff reports whether a failed attempt's backoff is still
+// running. Storing *time.Time preserves Go's monotonic clock reading so
+// production wall-clock steps (chrony makestep, date -s) cannot pin or bypass
+// the backoff; the elapsed >= 0 guard also treats a backward wall-only step
+// as expired (#19401).
 func (d *Daemon) fullResyncHeldOff(now time.Time) bool {
-	return now.UnixNano() < d.fullResyncRetryAt.Load()
+	armed := d.fullResyncRetryArmedAt.Load()
+	if armed == nil {
+		return false
+	}
+	elapsed := now.Sub(*armed)
+	return elapsed >= 0 && elapsed < fullResyncRetryBackoff
 }
 
+// holdOffFullResync arms the post-failure export backoff starting at now.
 func (d *Daemon) holdOffFullResync(now time.Time) {
-	d.fullResyncRetryAt.Store(now.Add(fullResyncRetryBackoff).UnixNano())
+	stamped := now
+	d.fullResyncRetryArmedAt.Store(&stamped)
+}
+
+// clearFullResyncHoldOff clears any armed post-failure export backoff.
+func (d *Daemon) clearFullResyncHoldOff() {
+	d.fullResyncRetryArmedAt.Store(nil)
 }
 
 // drainUserspaceSessionDeltasLocked runs one fallback-loop drain batch under
