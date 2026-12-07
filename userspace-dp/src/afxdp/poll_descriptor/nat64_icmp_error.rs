@@ -162,7 +162,9 @@ pub(super) fn try_translate_nat64_icmp_error(
                 sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                 return EmbeddedIcmpReversal::NotHandled;
             };
-            let Some(capacity) = packet_frame.len().checked_add(44) else {
+            let Some(capacity) =
+                packet_frame.len().checked_add(crate::nat64::NAT64_V4_TO_V6_MAX_FRAME_DELTA)
+            else {
                 sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                 return EmbeddedIcmpReversal::NotHandled;
             };
@@ -342,3 +344,7 @@ pub(super) fn try_translate_nat64_icmp_error(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "nat64_icmp_error_first_frag_19441_tests.rs"]
+mod first_frag_19441_tests;

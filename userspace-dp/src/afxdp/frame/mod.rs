@@ -688,7 +688,7 @@ pub(super) fn build_nat64_l3_packet_for_slow_path(
         libc::AF_INET => {
             let reverse = nat64_reverse?;
             let non_first = is_non_first_fragment(packet, libc::AF_INET as u8);
-            let mut out = vec![0; packet.len().saturating_add(40)];
+            let mut out = vec![0; packet.len().saturating_add(crate::nat64::NAT64_V4_TO_V6_MAX_L3_DELTA)];
             let written = if non_first {
                 crate::nat64::write_v4_to_v6_nonfirst_into_preserve_ttl(
                     &mut out,
@@ -848,7 +848,7 @@ fn build_nat64_inner_frame(
             // endpoints from the AF_INET fragment association. The v4-side
             // association is installed only after an admitted reverse first
             // fragment reaches the session-hit record site.
-            let capacity = frame.len().checked_add(44)?;
+            let capacity = frame.len().checked_add(crate::nat64::NAT64_V4_TO_V6_MAX_FRAME_DELTA)?;
             let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
             crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, capacity);
             let reverse_non_first = frame_l3_offset(frame).is_some_and(|l3| {

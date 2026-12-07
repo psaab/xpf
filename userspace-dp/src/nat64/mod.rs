@@ -333,6 +333,9 @@ use translate::*;
 #[path = "../nat64_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+mod icmp_error_first_frag_19441_tests;
+
 /// #9069: every NAT64 recompute arm applies the codebase's ONE zero-checksum
 /// rule, and applies it only where that rule says to.
 ///

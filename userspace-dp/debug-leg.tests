@@ -729,7 +729,9 @@ xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_8896_encapsulates_the_re
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_8896_tunnel_marked_decision_is_encapsulated_not_plaintext
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_8896_unknown_mode_and_missing_row_still_fail_closed
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_gre_mss_uses_translated_family_16511
+xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_inner_frame_v4_to_v6_icmp_error_quoted_first_frag_vlan_19441
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_mss_clamped_both_directions_15948
+xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_slow_path_v4_to_v6_icmp_error_quoted_first_frag_19441
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_v4_fragment_accounts_for_ipv6_fragment_header_budget_13943
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_v4_reply_fragments_at_ipv6_egress_mtu_13943
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_v4_reply_fragments_at_sub1280_ipv6_egress_mtu_14658
@@ -1259,6 +1261,8 @@ xpf-userspace-dp	afxdp::poll_descriptor::interface_nat_host_reply_19214_tests::i
 xpf-userspace-dp	afxdp::poll_descriptor::interface_nat_host_reply_19214_tests::junos_host_deny_reject_and_permit_counter_parity_19214
 xpf-userspace-dp	afxdp::poll_descriptor::interface_nat_host_reply_19214_tests::predicate_negative_invariants_non_ifnat_proto_vrf_ambiguous_tunnel_19214
 xpf-userspace-dp	afxdp::poll_descriptor::miss_local_policer_15949_tests::snat_excluded_local_target_still_meters_15949
+xpf-userspace-dp	afxdp::poll_descriptor::nat64_icmp_error::first_frag_19441_tests::poll_nat64_icmp_error_quoted_first_frag_v4_to_v6_oversized_1280_19441
+xpf-userspace-dp	afxdp::poll_descriptor::nat64_icmp_error::first_frag_19441_tests::poll_nat64_icmp_error_quoted_first_frag_v4_to_v6_untagged_and_vlan_19441
 xpf-userspace-dp	afxdp::poll_descriptor::persistent_inbound_hold_16619_tests::acquire_persistent_inbound_hold_with_snat_takes_hold_16619
 xpf-userspace-dp	afxdp::poll_descriptor::poisoned_dnat_counter_16483_tests::flow_backed_healthy_dnat_counts_once_per_install_16483
 xpf-userspace-dp	afxdp::poll_descriptor::poisoned_dnat_counter_16483_tests::flow_backed_poisoned_dnat_counts_drop_16483
@@ -2781,6 +2785,9 @@ xpf-userspace-dp	fragment_overlap::tests::nat64_protocols_do_not_union_completio
 xpf-userspace-dp	fragment_overlap::tests::nat64_tcp_udp_trains_with_colliding_truncated_ids_complete_10861
 xpf-userspace-dp	fragment_overlap::tests::post_nat_sender_quota_is_per_tenant_14127
 xpf-userspace-dp	fragment_overlap::tests::translated_key_nat64_truncation_collision_9950
+xpf-userspace-dp	nat64::icmp_error_first_frag_19441_tests::nat64_v4_to_v6_icmp_error_quoted_first_frag_truncates_to_ipv6_min_mtu_19441
+xpf-userspace-dp	nat64::icmp_error_first_frag_19441_tests::nat64_v4_to_v6_icmp_error_quoted_first_frag_udp_and_tcp_19441
+xpf-userspace-dp	nat64::icmp_error_first_frag_19441_tests::nat64_v4_to_v6_icmp_error_unfragmented_control_19441
 xpf-userspace-dp	nat64::nat64_zero_checksum_ssot_9069_tests::a_nonzero_checksum_is_never_rewritten_9069
 xpf-userspace-dp	nat64::nat64_zero_checksum_ssot_9069_tests::a_zero_folding_icmpv6_checksum_is_canonicalised_9069
 xpf-userspace-dp	nat64::nat64_zero_checksum_ssot_9069_tests::a_zero_tcp_checksum_is_left_alone_9069

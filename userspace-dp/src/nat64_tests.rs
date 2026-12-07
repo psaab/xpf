@@ -10984,7 +10984,7 @@ fn nat64_15956_into_builders_byte_identical_with_poisoned_dst() {
         frame.extend_from_slice(&0x0800u16.to_be_bytes());
         frame.extend_from_slice(&pkt);
         let want = build_nat64_v4_to_v6_frame(&frame, dst6, src6, [0x11; 6], [0x22; 6], 0).expect("ref v4to6");
-        let mut dst = vec![0xEEu8; frame.len() + 44];
+        let mut dst = vec![0xEEu8; frame.len() + NAT64_V4_TO_V6_MAX_FRAME_DELTA];
         let n = build_nat64_v4_to_v6_frame_into(&mut dst, &frame, dst6, src6, [0x11; 6], [0x22; 6], 0).expect("into v4to6");
         check("v4to6", &want, &dst[..n]);
 
@@ -11009,7 +11009,7 @@ fn nat64_15956_into_builders_byte_identical_with_poisoned_dst() {
         eframe.extend_from_slice(&err);
         let want = build_nat64_v4_to_v6_icmp_error_frame(&eframe, dst6, src6, Some(5000), [0x11; 6], [0x22; 6], 0)
             .expect("ref v4to6 icmp err");
-        let mut dst = vec![0xEEu8; eframe.len() + 44];
+        let mut dst = vec![0xEEu8; eframe.len() + NAT64_V4_TO_V6_MAX_FRAME_DELTA];
         let n = build_nat64_v4_to_v6_icmp_error_frame_into(&mut dst, &eframe, dst6, src6, Some(5000), [0x11; 6], [0x22; 6], 0)
             .expect("into v4to6 icmp err");
         check("v4to6-icmp-error", &want, &dst[..n]);

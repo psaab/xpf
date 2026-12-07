@@ -2915,7 +2915,7 @@ fn nat64_15956_reverse_udp_checksum_read_bounded_by_written() {
     let want = crate::nat64::build_nat64_v4_to_v6_frame(&frame, src6, dst6, [0x11; 6], [0x22; 6], 0)
         .expect("ref zero-csum udp");
     assert_ne!(&want[14 + 40 + 6..14 + 40 + 8], &[0, 0], "generated UDP checksum must be non-zero");
-    let mut dst = vec![0xEEu8; frame.len() + 44];
+    let mut dst = vec![0xEEu8; frame.len() + crate::nat64::NAT64_V4_TO_V6_MAX_FRAME_DELTA];
     let n = crate::nat64::build_nat64_v4_to_v6_frame_into(&mut dst, &frame, src6, dst6, [0x11; 6], [0x22; 6], 0)
         .expect("into zero-csum udp");
     assert_eq!(&dst[..n], &want[..], "zero-csum reverse UDP diverged under poison");
@@ -2936,14 +2936,14 @@ fn nat64_15956_reverse_udp_checksum_read_bounded_by_written() {
     short[14 + 2..14 + 4].copy_from_slice(&24u16.to_be_bytes());
     let s = checksum16(&short[14..34]);
     short[14 + 10..14 + 12].copy_from_slice(&s.to_be_bytes());
-    let mut dst = vec![0xEEu8; short.len() + 44];
+    let mut dst = vec![0xEEu8; short.len() + crate::nat64::NAT64_V4_TO_V6_MAX_FRAME_DELTA];
     assert!(
         crate::nat64::build_nat64_v4_to_v6_frame_into(&mut dst, &short, src6, dst6, [0x11; 6], [0x22; 6], 0).is_none(),
         "truncated reverse UDP must fail closed via the bounded read, not read past written"
     );
     // Direct translator cell: same packet at the L3 _into level.
     let short_l3 = &short[14..];
-    let mut l3dst = vec![0xEEu8; short_l3.len() + 40];
+    let mut l3dst = vec![0xEEu8; short_l3.len() + crate::nat64::NAT64_V4_TO_V6_MAX_L3_DELTA];
     assert!(
         crate::nat64::write_v4_to_v6_into(&mut l3dst, short_l3, src6, dst6).is_none(),
         "truncated reverse UDP L3 translate must fail closed"
@@ -3150,4 +3150,197 @@ fn nat64_wg_mss_uses_translated_family_16511() {
         1365,
         "#16511: WG MSS for an emitted IPv6 inner must be 1365 (20 below the v4 value)"
     );
+}
+
+/// Helper for #19441 tests: build an untagged Ethernet + IPv4 ICMPv4 Time
+/// Exceeded frame quoting an IPv4 UDP first fragment (`MF=1, offset=0`).
+fn build_v4_icmp_error_quoting_first_frag_19441(
+    router_v4: Ipv4Addr,
+    pool_v4: Ipv4Addr,
+    server_v4: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    frag_ident: u16,
+) -> Vec<u8> {
+    let mut quoted = vec![0u8; 28];
+    quoted[0] = 0x45;
+    quoted[2..4].copy_from_slice(&28u16.to_be_bytes());
+    quoted[4..6].copy_from_slice(&frag_ident.to_be_bytes());
+    quoted[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF=1, offset=0
+    quoted[8] = 64;
+    quoted[9] = PROTO_UDP;
+    quoted[12..16].copy_from_slice(&pool_v4.octets());
+    quoted[16..20].copy_from_slice(&server_v4.octets());
+    let q_sum = checksum16(&quoted[..20]);
+    quoted[10..12].copy_from_slice(&q_sum.to_be_bytes());
+    quoted[20..22].copy_from_slice(&src_port.to_be_bytes());
+    quoted[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    quoted[24..26].copy_from_slice(&8u16.to_be_bytes());
+    quoted[26..28].copy_from_slice(&0x1122u16.to_be_bytes());
+
+    let outer_l3_len = 20 + 8 + quoted.len();
+    let mut frame = vec![0u8; 14 + outer_l3_len];
+    frame[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    frame[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    let ip = &mut frame[14..];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(outer_l3_len as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&0x0007u16.to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = PROTO_ICMP;
+    ip[12..16].copy_from_slice(&router_v4.octets());
+    ip[16..20].copy_from_slice(&pool_v4.octets());
+    let ip_sum = checksum16(&ip[..20]);
+    ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+
+    ip[20] = 11; // Time Exceeded
+    ip[21] = 0;
+    ip[28..].copy_from_slice(&quoted);
+    let icmp_sum = checksum16(&ip[20..]);
+    ip[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
+    frame
+}
+
+/// #19441 RED-on-revert test for `build_nat64_l3_packet_for_slow_path`
+/// (`afxdp/frame/mod.rs:691`): an AF_INET ICMPv4 error quoting an `MF=1,
+/// offset=0` first fragment expands by +48 L3 bytes; reverting line 691 back
+/// to `+40` returns `None`.
+#[test]
+fn nat64_slow_path_v4_to_v6_icmp_error_quoted_first_frag_19441() {
+    let router_v4 = Ipv4Addr::new(172, 16, 80, 1);
+    let pool_v4 = Ipv4Addr::new(203, 0, 113, 1);
+    let server_v4 = Ipv4Addr::new(8, 8, 8, 8);
+    let client_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let router_v6: Ipv6Addr = "64:ff9b::ac10:5001".parse().unwrap();
+    let frag_ident = 0x4321u16;
+    let src_port = 40001u16;
+    let dst_port = 53u16;
+
+    let frame = build_v4_icmp_error_quoting_first_frag_19441(
+        router_v4, pool_v4, server_v4, src_port, dst_port, frag_ident,
+    );
+    let l3_len = frame.len() - 14;
+    let mut meta = nat64_reverse_meta();
+    meta.protocol = PROTO_ICMP;
+    meta.pkt_len = frame.len() as u16;
+    let decision = icmp_test_decision(NatDecision {
+        nat64: true,
+        ..NatDecision::default()
+    });
+    let info = Nat64ReverseInfo {
+        orig_src_v6: client_v6,
+        orig_dst_v6: router_v6,
+    };
+
+    let out = build_nat64_l3_packet_for_slow_path(&frame, meta, &decision, Some(&info), false)
+        .expect("#19441: slow-path NAT64 v4->v6 builder must size for +48 quoted first frag");
+    assert_eq!(out.len(), l3_len + 48, "L3 must expand by exactly +48 bytes");
+    assert_eq!(out[0] >> 4, 6);
+    assert_eq!(u16::from_be_bytes([out[4], out[5]]) as usize, out.len() - 40);
+    assert_eq!(out[6], PROTO_ICMPV6);
+    assert_eq!(out[7], 64, "slow-path handoff must preserve ingress TTL/Hop Limit");
+    assert_eq!(&out[8..24], &router_v6.octets());
+    assert_eq!(&out[24..40], &client_v6.octets());
+    assert_eq!(out[40], 3, "ICMPv6 Time Exceeded");
+    assert_eq!(out[41], 0);
+    assert_eq!(
+        checksum16_ipv6(router_v6, client_v6, PROTO_ICMPV6, &out[40..]),
+        0,
+        "outer ICMPv6 checksum must verify"
+    );
+    let emb = &out[48..];
+    assert_eq!(emb[6], 44, "embedded IPv6 must carry Fragment Header");
+    assert_eq!(emb[40], PROTO_UDP);
+    assert_eq!(emb[41], 0);
+    assert_eq!(u16::from_be_bytes([emb[42], emb[43]]), 0x0001);
+    assert_eq!(
+        u32::from_be_bytes([emb[44], emb[45], emb[46], emb[47]]),
+        u32::from(frag_ident)
+    );
+    assert_eq!(u16::from_be_bytes([emb[48], emb[49]]), src_port);
+    assert_eq!(u16::from_be_bytes([emb[50], emb[51]]), dst_port);
+}
+
+/// #19441 RED-on-revert test for `build_nat64_inner_frame`
+/// (`afxdp/frame/mod.rs:851`): an untagged AF_INET ICMPv4 error quoting an
+/// `MF=1, offset=0` first fragment needs +48 untagged and +52 with egress VLAN.
+/// Reverting line 851 to `44` fails both arms; reverting it to `48` fails the
+/// `tx_vlan_id = 80` arm.
+#[test]
+fn nat64_inner_frame_v4_to_v6_icmp_error_quoted_first_frag_vlan_19441() {
+    let router_v4 = Ipv4Addr::new(172, 16, 80, 1);
+    let pool_v4 = Ipv4Addr::new(203, 0, 113, 1);
+    let server_v4 = Ipv4Addr::new(8, 8, 8, 8);
+    let client_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let router_v6: Ipv6Addr = "64:ff9b::ac10:5001".parse().unwrap();
+    let frag_ident = 0x5678u16;
+    let src_port = 40001u16;
+    let dst_port = 53u16;
+
+    let frame = build_v4_icmp_error_quoting_first_frag_19441(
+        router_v4, pool_v4, server_v4, src_port, dst_port, frag_ident,
+    );
+    let l3_len = frame.len() - 14;
+    let mut meta = nat64_reverse_meta();
+    meta.protocol = PROTO_ICMP;
+    meta.pkt_len = frame.len() as u16;
+    let info = Nat64ReverseInfo {
+        orig_src_v6: client_v6,
+        orig_dst_v6: router_v6,
+    };
+
+    for (tx_vlan_id, eth_len) in [(0u16, 14usize), (80u16, 18usize)] {
+        let mut decision = icmp_test_decision(NatDecision {
+            nat64: true,
+            ..NatDecision::default()
+        });
+        decision.resolution.tx_vlan_id = tx_vlan_id;
+
+        let out = build_nat64_forwarded_frame(
+            &frame,
+            meta,
+            &decision,
+            Some(&info),
+            false,
+            &ForwardingState::default(),
+            None,
+        )
+        .expect("#19441: build_nat64_inner_frame must size for +48/+52 quoted first frag");
+        assert_eq!(out.len(), eth_len + l3_len + 48);
+        if tx_vlan_id > 0 {
+            assert_eq!(&out[12..14], &0x8100u16.to_be_bytes());
+            assert_eq!(&out[14..16], &tx_vlan_id.to_be_bytes());
+            assert_eq!(&out[16..18], &0x86ddu16.to_be_bytes());
+        } else {
+            assert_eq!(&out[12..14], &0x86ddu16.to_be_bytes());
+        }
+        let v6 = &out[eth_len..];
+        assert_eq!(v6[0] >> 4, 6);
+        assert_eq!(u16::from_be_bytes([v6[4], v6[5]]) as usize, v6.len() - 40);
+        assert_eq!(v6[6], PROTO_ICMPV6);
+        assert_eq!(v6[7], 63);
+        assert_eq!(&v6[8..24], &router_v6.octets());
+        assert_eq!(&v6[24..40], &client_v6.octets());
+        assert_eq!(v6[40], 3, "ICMPv6 Time Exceeded");
+        assert_eq!(v6[41], 0);
+        assert_eq!(
+            checksum16_ipv6(router_v6, client_v6, PROTO_ICMPV6, &v6[40..]),
+            0,
+            "outer ICMPv6 checksum must verify"
+        );
+        let emb = &v6[48..];
+        assert_eq!(emb[6], 44, "embedded IPv6 must carry Fragment Header");
+        assert_eq!(emb[40], PROTO_UDP);
+        assert_eq!(emb[41], 0);
+        assert_eq!(u16::from_be_bytes([emb[42], emb[43]]), 0x0001);
+        assert_eq!(
+            u32::from_be_bytes([emb[44], emb[45], emb[46], emb[47]]),
+            u32::from(frag_ident)
+        );
+        assert_eq!(u16::from_be_bytes([emb[48], emb[49]]), src_port);
+        assert_eq!(u16::from_be_bytes([emb[50], emb[51]]), dst_port);
+    }
 }

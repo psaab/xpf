@@ -483,7 +483,14 @@ pub(super) fn write_icmpv6_error_with_embedded(
     embedded: &EmbeddedV4ToV6,
 ) -> Option<usize> {
     let embedded_in = src.get(8..)?;
-    let mut scratch = [0u8; MAX_EMBEDDED_LEN];
+    // #19441: RFC 4443 §2.4(c) / RFC 7915 §4.2 require the translated ICMPv6
+    // error (40B outer IPv6 + 8B ICMPv6 + embedded IPv6) to stay within the
+    // 1280-byte IPv6 minimum MTU. Sizing the stack scratch to
+    // `MAX_ICMPV6_EMBEDDED_LEN` (1232 bytes) ensures oversized quotes —
+    // including quotes carrying an 8B Fragment Header — truncate cleanly to
+    // <= 1280B total while keeping standard quotes (and RFC 792 8-byte L4
+    // headers) completely intact.
+    let mut scratch = [0u8; MAX_ICMPV6_EMBEDDED_LEN];
     let embedded_len = translate_embedded_v4_to_v6(&mut scratch, embedded_in, embedded)?;
 
     let total = 8 + embedded_len;
@@ -608,23 +615,20 @@ pub(super) fn translate_embedded_v4_to_v6(
         _ => return None,
     };
 
-    // #9129 Half B: a fragmented quote needs an IPv6 Fragment Header, or its
-    // Identification and M flag are simply lost -- this function never read
-    // quote_in[4..8] and set `out[6] = next_header` unconditionally, so the
-    // translated quote described an unfragmented datagram that was never sent.
-    // The OUTER v4->v6 translator already emits the header (#2488); this is the
-    // embedded twin of that code, and RFC 7915 §5.2 asks for the same thing.
-    //
-    // Only a FIRST fragment reaches here: `parse_embedded_v4` (#1852) refuses a
-    // quote whose offset is non-zero, because it has no L4 header to read. It
-    // filters on OFFSET ONLY, so an `MF=1, offset=0` quote passes -- which is
-    // exactly the case that was losing its fields. The offset is copied anyway
-    // so this arm does not depend on that upstream guard for its correctness.
+    // #9129 Half B / #19441: a first-fragment quote (`MF=1, offset=0`) needs an
+    // IPv6 Fragment Header, or its Identification and M flag are lost. Reject
+    // non-first quoted IPv4 fragments (`offset > 0`), mirroring
+    // `embedded_v6_to_v4_layout` (`icmp.rs:162-164`): a non-first fragment
+    // carries opaque payload bytes rather than an L4 header, so port/ICMP-type
+    // rewrites at `l4_start` would corrupt payload data.
     let v4_frag_word = u16::from_be_bytes([quote_in[6], quote_in[7]]);
     let v4_more = (v4_frag_word & 0x2000) != 0;
     let v4_offset_units = v4_frag_word & 0x1FFF;
+    if v4_offset_units != 0 {
+        return None;
+    }
     let v4_ident = u16::from_be_bytes([quote_in[4], quote_in[5]]);
-    let is_fragment = v4_more || v4_offset_units != 0;
+    let is_fragment = v4_more;
     let frag_hdr_len = if is_fragment { 8 } else { 0 };
     // RFC 7915 §4.2 preserves the original IPv4 payload length and adds only
     // the generated Fragment Header, if this quoted packet needs one. This is
@@ -642,14 +646,12 @@ pub(super) fn translate_embedded_v4_to_v6(
     let end = total_len_field.min(quote_in.len());
     let mut l4 = quote_in.get(ihl..end)?;
 
-    // The Fragment Header costs 8 bytes the caller's scratch was not sized
-    // for: quote_in is already clamped to MAX_EMBEDDED_LEN - NAT64_HEADER_DELTA
-    // so that `40 + l4_len` lands exactly on MAX_EMBEDDED_LEN at the maximum.
-    // Growing past that would make `dst.get_mut(..total)` return None and turn
-    // an unfaithful translation into a DROPPED ICMP error, which is a worse
-    // outcome than the defect. Shorten the quote instead -- truncating a quote
-    // is always legal for an ICMP error, and the receiver's demux keys on the
-    // leading tuple, which is retained.
+    // Bound the emitted L4 tail to the caller's scratch capacity (`dst.len()`,
+    // e.g. `MAX_ICMPV6_EMBEDDED_LEN` = 1232 in `write_icmpv6_error_with_embedded`
+    // so outer IPv6 stays <= 1280B per RFC 4443 §2.4(c) / RFC 7915 §4.2, or
+    // `MAX_EMBEDDED_LEN` for direct callers). Truncating an oversized quote's
+    // trailing payload preserves the Fragment Header and leading L4 tuple
+    // instead of failing `dst.get_mut(..total)` and dropping the ICMP error.
     let max_l4 = dst.len().saturating_sub(40 + frag_hdr_len);
     if l4.len() > max_l4 {
         l4 = &l4[..max_l4];

@@ -355,7 +355,8 @@ pub(crate) fn build_nat64_v6_to_v4_frame(
 }
 
 /// Build a complete Ethernet + IPv6 frame from an Ethernet + IPv4 frame.
-/// Used for reverse NAT64 (IPv4→IPv6): frame grows by 20 bytes.
+/// Used for reverse NAT64 (IPv4→IPv6): L3 grows by 20 bytes (up to +48 bytes
+/// for an ICMPv4 error quoting a first fragment; #19441).
 ///
 /// `src_v6` and `dst_v6` are the restored IPv6 addresses.
 pub(crate) fn build_nat64_v4_to_v6_frame_into(
@@ -365,7 +366,7 @@ pub(crate) fn build_nat64_v4_to_v6_frame_into(
     let l3 = frame_l3_offset(frame)?;
     let packet = frame.get(l3..)?;
     let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
-    let capacity = packet.len().checked_add(2 * NAT64_HEADER_DELTA as usize)?;
+    let capacity = packet.len().checked_add(NAT64_V4_TO_V6_MAX_L3_DELTA)?;
     let out = out.get_mut(..eth_len.checked_add(capacity)?)?;
     write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x86dd)?;
     let written = write_v4_to_v6_into(&mut out[eth_len..], packet, src_v6, dst_v6)?;
@@ -387,12 +388,13 @@ pub(crate) fn build_nat64_v4_to_v6_frame(
     // Single output allocation (the unavoidable `TxRequest.bytes`): IPv4→IPv6
     // grows the outer L3 header by 20 bytes (40-byte IPv6 header vs 20-byte IPv4
     // header). An ICMP-error message ALSO grows its embedded quoted packet by
-    // another 20 bytes (#2219), so the worst-case IPv6 frame is
-    // `eth_len + ipv4_packet.len() + 40`. Allocate that upper bound, write the
-    // translated IPv6 L3 directly into the tail with the allocation-free `_into`
-    // core (no intermediate L3 `Vec`, no second copy — #2211), then truncate to
-    // the exact length.
-    let mut out = vec![0u8; eth_len + ipv4_packet.len().saturating_add(2 * NAT64_HEADER_DELTA as usize)];
+    // another 20 bytes (#2219) plus 8 bytes for an embedded Fragment Header on
+    // a quoted first fragment (#19441), so the worst-case IPv6 frame is
+    // `eth_len + ipv4_packet.len() + NAT64_V4_TO_V6_MAX_L3_DELTA` (+48).
+    // Allocate that upper bound, write the translated IPv6 L3 directly into the
+    // tail with the allocation-free `_into` core (no intermediate L3 `Vec`, no
+    // second copy — #2211), then truncate to the exact length.
+    let mut out = vec![0u8; eth_len + ipv4_packet.len().saturating_add(NAT64_V4_TO_V6_MAX_L3_DELTA)];
     // #2844: SSOT Ethernet writer (see build_nat64_v6_to_v4_frame).
     write_eth_header_slice(&mut out, eth_dst, eth_src, vlan_id, 0x86dd)?;
     let written = write_v4_to_v6_into(&mut out[eth_len..], ipv4_packet, src_v6, dst_v6)?;
@@ -465,7 +467,7 @@ pub(crate) fn build_nat64_v4_to_v6_icmp_error_frame_into(
     let l3 = frame_l3_offset(frame)?;
     let packet = frame.get(l3..)?;
     let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
-    let capacity = packet.len().checked_add(2 * NAT64_HEADER_DELTA as usize)?;
+    let capacity = packet.len().checked_add(NAT64_V4_TO_V6_MAX_L3_DELTA)?;
     let out = out.get_mut(..eth_len.checked_add(capacity)?)?;
     write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x86dd)?;
     let written = write_v4_to_v6_icmp_error_into(
@@ -487,7 +489,7 @@ pub(crate) fn build_nat64_v4_to_v6_icmp_error_frame(
     let l3 = frame_l3_offset(frame)?;
     let ipv4_packet = frame.get(l3..)?;
     let eth_len = if vlan_id > 0 { 18 } else { 14 };
-    let mut out = vec![0u8; eth_len + ipv4_packet.len().saturating_add(2 * NAT64_HEADER_DELTA as usize)];
+    let mut out = vec![0u8; eth_len + ipv4_packet.len().saturating_add(NAT64_V4_TO_V6_MAX_L3_DELTA)];
     write_eth_header_slice(&mut out, eth_dst, eth_src, vlan_id, 0x86dd)?;
     let written = write_v4_to_v6_icmp_error_into(
         &mut out[eth_len..],

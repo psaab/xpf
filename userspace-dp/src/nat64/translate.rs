@@ -52,6 +52,25 @@ pub(super) const NAT64_HEADER_DELTA: u32 = 20;
 /// adjustment for a packet in error that carries one is 28, not 20.
 pub(super) const NAT64_FRAGMENT_HEADER_LEN: u32 = 8;
 
+/// #19441: worst-case L3 byte growth of an IPv4→IPv6 NAT64 translation:
+/// +20 bytes for the outer IPv4→IPv6 header, +20 bytes for an embedded quoted
+/// IPv4→IPv6 header inside an ICMPv4 error, and +8 bytes for an embedded IPv6
+/// Fragment Header when the quoted IPv4 packet is a first fragment (`MF=1,
+/// offset=0`).
+pub(crate) const NAT64_V4_TO_V6_MAX_L3_DELTA: usize =
+    2 * NAT64_HEADER_DELTA as usize + NAT64_FRAGMENT_HEADER_LEN as usize;
+
+/// #19441: worst-case Ethernet-frame byte growth of an IPv4→IPv6 NAT64
+/// translation, adding up to 4 bytes for inserting an 802.1Q VLAN tag on an
+/// untagged ingress frame.
+pub(crate) const NAT64_V4_TO_V6_MAX_FRAME_DELTA: usize = NAT64_V4_TO_V6_MAX_L3_DELTA + 4;
+
+/// Maximum translated embedded IPv6 packet size inside an ICMPv6 error
+/// message so the outer IPv6 packet stays within `IPV6_MIN_MTU` (1280 bytes)
+/// per RFC 4443 §2.4(c) / RFC 7915 §4.2:
+/// `1280 - 40 (outer IPv6) - 8 (ICMPv6 error header) = 1232`.
+pub(super) const MAX_ICMPV6_EMBEDDED_LEN: usize = IPV6_MIN_MTU as usize - 40 - 8;
+
 /// RFC 1191 Table 7-1 plateaus (lowest MTU of each group), descending.
 /// Used only when a pre-RFC 1191 router reports Next-Hop MTU 0 in a
 /// Fragmentation-Needed message: RFC 7915 §4.2 requires the greatest
@@ -72,13 +91,13 @@ pub(super) fn rfc1191_plateau_mtu(quoted_total_len: u32) -> u32 {
 }
 
 
-/// Maximum embedded (quoted) original-packet bytes the ICMP-error translator
-/// processes. RFC 4443 lets an ICMPv6 error quote "as much of the invoking
-/// packet as possible" up to the IPv6 minimum MTU (1280). The translated
-/// embedded packet is built into a fixed stack scratch buffer — NO per-packet
-/// heap allocation (#2211) — sized for the v6 worst case; v4→v6 embedded
-/// translation grows the header by 20 bytes, so the scratch headroom must cover
-/// `1280 + 20`.
+/// Maximum embedded (quoted) original-packet bytes accepted by the v6→v4
+/// ICMP-error translator and direct `translate_embedded_v4_to_v6` helpers.
+/// RFC 4443 lets an ICMPv6 error quote "as much of the invoking packet as
+/// possible" up to the IPv6 minimum MTU (1280). The translated embedded
+/// packet is built into a fixed stack scratch buffer — NO per-packet heap
+/// allocation (#2211); the v4→v6 ICMPv6 error writer bounds its own stack
+/// scratch to [`MAX_ICMPV6_EMBEDDED_LEN`] (1232) so outer IPv6 stays <= 1280.
 pub(super) const MAX_EMBEDDED_LEN: usize = 1280 + NAT64_HEADER_DELTA as usize;
 
 
@@ -844,10 +863,12 @@ pub(crate) fn translate_v4_to_v6(
 ) -> Option<Vec<u8>> {
     // IPv4→IPv6 grows the outer header by 20 bytes (40-byte v6 header vs the
     // 20-byte v4 header). An ICMP-error message ALSO grows its embedded quoted
-    // packet by another 20 bytes (the embedded v4 header expands to a v6
-    // header). The worst-case output is therefore `packet.len() + 40`. Allocate
-    // that upper bound, then truncate to the exact written length.
-    let mut out = vec![0u8; packet.len().saturating_add(2 * NAT64_HEADER_DELTA as usize)];
+    // packet by another 20 bytes (embedded v4→v6 header) plus up to 8 bytes
+    // for an embedded IPv6 Fragment Header when the quote is a first fragment
+    // (#19441). The worst-case output is therefore
+    // `packet.len() + NAT64_V4_TO_V6_MAX_L3_DELTA` (+48). Allocate that upper
+    // bound, then truncate to the exact written length.
+    let mut out = vec![0u8; packet.len().saturating_add(NAT64_V4_TO_V6_MAX_L3_DELTA)];
     let written = write_v4_to_v6_into(&mut out, packet, src_v6, dst_v6)?;
     out.truncate(written);
     Some(out)
@@ -856,10 +877,12 @@ pub(crate) fn translate_v4_to_v6(
 /// Allocation-free IPv4→IPv6 translation: write the translated IPv6 L3 packet
 /// directly into `dst` and return the number of bytes written (#2211).
 ///
-/// `dst` must be at least `40 + 8 + (ipv4_total_len - ihl)` bytes for a
-/// fragmented input (the extra 8 bytes are the inserted IPv6 Fragment Header,
-/// #2488) and `40 + (ipv4_total_len - ihl)` otherwise; on a too-small buffer
-/// the function returns `None` without writing a partial frame. Behavior on a
+/// `dst` must hold up to `packet.len() + NAT64_V4_TO_V6_MAX_L3_DELTA` (+48)
+/// for ICMP errors quoting a fragmented IPv4 packet (#19441),
+/// `40 + 8 + (ipv4_total_len - ihl)` for a fragmented outer input (the extra
+/// 8 bytes are the inserted IPv6 Fragment Header, #2488), and
+/// `40 + (ipv4_total_len - ihl)` otherwise; on a too-small buffer the function
+/// returns `None` without writing a partial frame. Behavior on a
 /// non-fragmented input is byte-identical to the previous `Vec`-allocating
 /// translator.
 pub(crate) fn write_v4_to_v6_into(
@@ -1026,7 +1049,8 @@ pub(super) fn write_v4_to_v6_translate(
     // relying on a zero-initialized destination: zero byte 1's low nibble +
     // bytes 2-3 (the flow label). The payload-length field (bytes 4-5) is
     // patched after the L4 length is known — an ICMP-error translation grows
-    // the embedded packet by 20 bytes.
+    // the embedded packet by up to 28 bytes (+20B IPv6 header, +8B Fragment
+    // Header on a quoted first fragment; #19441).
     let hdr = dst.get_mut(..40)?;
     hdr[0] = 0x60 | (tos >> 4); // version=6 | TC[7:4]
     hdr[1] = (tos & 0x0f) << 4; // TC[3:0] | flow-label high nibble (0)
@@ -1055,9 +1079,10 @@ pub(super) fn write_v4_to_v6_translate(
 
     // Translate the L4 region into the output tail and learn its final length.
     // `get_mut(l4_off..)` only borrows the space actually present in `dst`; the
-    // ICMP-error path may need up to 20 bytes more than the input L4 (embedded
-    // packet growth), so the frame builder over-allocates by 20. A Fragment
-    // Header shifts the L4 region 8 bytes further into the buffer.
+    // ICMP-error path may need up to 28 bytes more than the input L4 (+20B
+    // embedded IPv6 header + 8B embedded Fragment Header, #19441), so the
+    // frame builders size `dst` for `NAT64_V4_TO_V6_MAX_L3_DELTA` (+48 total).
+    // A Fragment Header shifts the L4 region 8 bytes further into the buffer.
     let l4_off = 40 + frag_hdr_len;
     let l4_dst = dst.get_mut(l4_off..)?;
     let l4_len = if protocol == PROTO_ICMP {
