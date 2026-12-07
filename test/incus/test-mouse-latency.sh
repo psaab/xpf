@@ -462,20 +462,27 @@ incus_exec "$SOURCE" sh -c \
 MPSTAT_PID=$!
 
 # ---- step 6: probe driver (M coroutines, closed-loop)
+# mouse_latency_probe.py exits 0 when validity.ok is true and 2 when it wrote
+# probe.json with validity.ok=false. Capture the exit status instead of
+# discarding it with `|| true` so abnormal crashes/transport failures
+# invalidate the rep explicitly (#19429).
+set +e
 incus_exec "$SOURCE" python3 /tmp/mouse_latency_probe.py \
     --target "$MOUSE_TARGET_V4" --port "$MOUSE_PORT" \
     --concurrency "$M" --duration "$DURATION" \
     --payload-bytes 64 --connection-mode "$MOUSE_PROBE_CONNECTION_MODE" \
     --min-interval-ms "$MOUSE_PROBE_MIN_INTERVAL_MS" \
     --out "/tmp/probe-${REP_TAG}.json" \
-    > "${OUT_DIR}/probe-stdout.log" 2>&1 || true
-
-set +e
+    > "${OUT_DIR}/probe-stdout.log" 2>&1
+probe_rc=$?
 incus_run file pull \
     "${INCUS_REMOTE}:${SOURCE}/tmp/probe-${REP_TAG}.json" \
     "${OUT_DIR}/probe.json" 2>/dev/null
 probe_pull_rc=$?
 set -e
+if [[ $probe_rc -ne 0 && $probe_rc -ne 2 ]]; then
+    invalidate "probe-rc${probe_rc}"
+fi
 # Catch a missing/empty/malformed probe.json early (Copilot R2 #2)
 # instead of letting the matrix wrapper silently treat the absence
 # as "validity false" and lose attribution.

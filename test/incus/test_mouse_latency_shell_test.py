@@ -309,6 +309,67 @@ class TargetSplitWiringTests(unittest.TestCase):
     def test_the_mouse_probe_uses_the_mouse_target(self):
         self.assertIn('--target "$MOUSE_TARGET_V4" --port "$MOUSE_PORT"', SCRIPT)
 
+    def test_the_mouse_probe_captures_exit_status_and_invalidates_abnormal_rc(self):
+        """#19429: execute step 6 under bash -euo pipefail across probe_rc in (0, 2, 1, 137)."""
+        m = re.search(
+            r'(?ms)^# ---- step 6: probe driver.*?(?=^# ---- step 8:)',
+            SCRIPT,
+        )
+        self.assertIsNotNone(
+            m, "step 6 probe invocation block must exist in test-mouse-latency.sh"
+        )
+        step6 = m.group(0)
+        for fake_rc, want_invalid in (
+            (0, None),
+            (2, None),
+            (1, "INVALID-probe-rc1"),
+            (137, "INVALID-probe-rc137"),
+        ):
+            with self.subTest(probe_rc=fake_rc), tempfile.TemporaryDirectory() as tmp:
+                harness = os.path.join(tmp, "step6.sh")
+                pull_marker = os.path.join(tmp, "PULL_RAN")
+                with open(harness, "w") as f:
+                    f.write(
+                        "set -euo pipefail\n"
+                        'INCUS_REMOTE="local"\n'
+                        'SOURCE="src-box"\n'
+                        'MOUSE_TARGET_V4="192.0.2.10"\n'
+                        'MOUSE_PORT="6200"\n'
+                        'M="10"\n'
+                        'DURATION="60"\n'
+                        'MOUSE_PROBE_CONNECTION_MODE="persistent"\n'
+                        'MOUSE_PROBE_MIN_INTERVAL_MS="20"\n'
+                        'REP_TAG="cell_N0_M10_rep_00"\n'
+                        f'OUT_DIR="{tmp}"\n'
+                        f'incus_exec() {{ return {fake_rc}; }}\n'
+                        'incus_run() {\n'
+                        f'    : > "{pull_marker}"\n'
+                        '    printf \'{"validity": {"ok": true}}\\n\' > "${OUT_DIR}/probe.json"\n'
+                        '    return 0\n'
+                        '}\n'
+                        'invalidate() { : > "${OUT_DIR}/INVALID-$1"; echo "REP INVALID: $1" >&2; exit 0; }\n'
+                        + step6 + "\n"
+                        'echo "CONTINUED"\n'
+                    )
+                proc = subprocess.run(
+                    ["bash", harness], capture_output=True, text=True, timeout=30
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue(
+                    os.path.exists(pull_marker),
+                    "probe.json pull must run before invalidation",
+                )
+                invalid_files = sorted(
+                    name for name in os.listdir(tmp) if name.startswith("INVALID-")
+                )
+                if want_invalid is None:
+                    self.assertEqual(invalid_files, [])
+                    self.assertIn("CONTINUED", proc.stdout)
+                else:
+                    self.assertEqual(invalid_files, [want_invalid])
+                    self.assertNotIn("CONTINUED", proc.stdout)
+                    self.assertIn(f"REP INVALID: probe-rc{fake_rc}", proc.stderr)
+
     def test_the_reachability_preflight_uses_the_mouse_target(self):
         # The preflight opens the ECHO port; checking it on the elephant
         # target would probe a host that need not run an echo daemon at all.

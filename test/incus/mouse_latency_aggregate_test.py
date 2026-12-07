@@ -346,10 +346,6 @@ class LoadCellRepsInvalidMarkerTests(unittest.TestCase):
             self.assertTrue(has_invalid_marker(d))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class VoidNotAttributableTests(unittest.TestCase):
     """#8259 — the gate must refuse a verdict it cannot attribute.
 
@@ -603,3 +599,179 @@ class MixedTargetPairTests(unittest.TestCase):
         # _make_rep sets p999 = p99 + 10 for every rep, so the p999 sample
         # is the p99 sample shifted by +10 us: same spread.
         self.assertEqual(s["iqr_p999_across_reps"], s["iqr_p99_across_reps"])
+
+
+class RightCensoringAggregateTests(unittest.TestCase):
+    """#19429: summarize_cell and decide must surface error rates and refuse to
+    PASS when errors cover the gated quantile's upper tail (error_rate >= 1 - q).
+    """
+
+    @staticmethod
+    def _make_error_rep(
+        *,
+        p999: int,
+        attempted: int = 214_000,
+        errors: int = 0,
+        ok: bool = True,
+        connection_mode: str = "persistent",
+        min_interval_ms: float = 20.0,
+    ) -> dict:
+        completed = attempted - errors
+        return {
+            "rtt_us": {"p50": 400, "p95": 600, "p99": 750, "p999": p999},
+            "totals": {
+                "attempted": attempted,
+                "completed": completed,
+                "errors": errors,
+                "error_rate": errors / max(1, attempted),
+                "achieved_rps_total": completed / 60.0,
+                "attempts_per_coroutine": [attempted // 100] * 100,
+            },
+            "validity": {"ok": ok, "reasons": []},
+            "config": {
+                "connection_mode": connection_mode,
+                "min_interval_ms": min_interval_ms,
+            },
+        }
+
+    def test_summarize_cell_forwards_error_counts_rate_and_starvation(self):
+        starvation_payload = {
+            "verdict": "concentrated-tail-is-a-result",
+            "starved_coroutines": [0],
+            "median_attempts": 2140,
+            "min_attempts": 150,
+            "attribution": {"read_us": [0]},
+            "unattributable": [],
+        }
+        reps = []
+        for _ in range(10):
+            rep = self._make_error_rep(p999=5_000_000, errors=300)
+            rep["validity"]["starvation"] = starvation_payload
+            reps.append(rep)
+        s = summarize_cell(reps, representative_percentile="p999")
+        self.assertEqual(s["status"], "OK")
+        self.assertEqual(s["median_rep"]["attempted"], 214_000)
+        self.assertEqual(s["median_rep"]["completed"], 213_700)
+        self.assertEqual(s["median_rep"]["errors"], 300)
+        self.assertAlmostEqual(s["median_rep"]["error_rate"], 300 / 214_000)
+        self.assertEqual(s["median_rep"]["starvation"], starvation_payload)
+
+    def test_error_rate_only_fallback_without_counts_fails_closed(self):
+        """Summaries carrying only error_rate (no errors/attempted) still fail closed."""
+        from mouse_latency_aggregate import _is_right_censored
+
+        self.assertTrue(_is_right_censored({"error_rate": 0.001}, "p999_us"))
+        self.assertFalse(_is_right_censored({"error_rate": 0.0009}, "p999_us"))
+        self.assertFalse(_is_right_censored({"error_rate": True}, "p999_us"))
+
+        probe_cfg = {"connection_mode": "persistent", "min_interval_ms": 20.0}
+        idle = {
+            "status": "OK",
+            "probe_config": probe_cfg,
+            "median_rep": {"p999_us": 800, "error_rate": 0.0},
+        }
+        loaded = {
+            "status": "OK",
+            "probe_config": probe_cfg,
+            "median_rep": {"p999_us": 800, "error_rate": 0.002},
+        }
+        v = decide(
+            {(0, 100): idle, (100, 100): loaded},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        self.assertEqual(v["verdict"], "FAIL")
+        self.assertTrue(v["right_censored"])
+        self.assertAlmostEqual(v["loaded_error_rate"], 0.002)
+        self.assertNotIn("loaded_errors", v)
+
+    def test_loaded_right_censored_p999_fails_even_with_low_legacy_rtt(self):
+        """Even if a legacy probe dropped timeouts from rtt_us.p999, error_rate >= 0.001 fails."""
+        from mouse_latency_aggregate import render_markdown
+
+        idle = summarize_cell(
+            [self._make_error_rep(p999=800, errors=0) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        # Legacy/synthetic artifact where rtt_us.p999 stayed 800 despite 0.14% errors.
+        loaded = summarize_cell(
+            [self._make_error_rep(p999=800, errors=300) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        v = decide(
+            {(0, 100): idle, (100, 100): loaded},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        self.assertEqual(v["verdict"], "FAIL")
+        self.assertEqual(exit_status_for_verdict(v["verdict"]), 1)
+        self.assertTrue(v["right_censored"])
+        self.assertEqual(v["loaded_errors"], 300)
+        self.assertAlmostEqual(v["loaded_error_rate"], 300 / 214_000)
+        md = render_markdown({(0, 100): idle, (100, 100): loaded}, v)
+        self.assertIn("**Verdict:** FAIL", md)
+        self.assertIn("ratio = ", md)
+        self.assertIn("right-censored", md)
+
+    def test_exact_tail_mass_boundary_for_p999(self):
+        """error_rate == 0.001 (1/1000) fails p999_us; 0.0009 (9/10000) passes if latency passes."""
+        idle = summarize_cell(
+            [self._make_error_rep(p999=800, attempted=10_000, errors=0) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        at_boundary = summarize_cell(
+            [self._make_error_rep(p999=900, attempted=10_000, errors=10) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        below_boundary = summarize_cell(
+            [self._make_error_rep(p999=900, attempted=10_000, errors=9) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        v_at = decide(
+            {(0, 100): idle, (100, 100): at_boundary},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        v_below = decide(
+            {(0, 100): idle, (100, 100): below_boundary},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        self.assertEqual(v_at["verdict"], "FAIL")
+        self.assertEqual(v_below["verdict"], "PASS")
+
+    def test_idle_right_censored_returns_insufficient_data_not_pass(self):
+        """A broken idle baseline (5 s timeouts in idle) must not let a broken loaded cell PASS."""
+        idle = summarize_cell(
+            [self._make_error_rep(p999=5_000_000, errors=300) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        loaded = summarize_cell(
+            [self._make_error_rep(p999=5_000_000, errors=300) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        v = decide(
+            {(0, 100): idle, (100, 100): loaded},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        self.assertEqual(v["verdict"], "INSUFFICIENT-DATA")
+        self.assertEqual(exit_status_for_verdict(v["verdict"]), 2)
+        self.assertEqual(v["idle_errors"], 300)
+        self.assertAlmostEqual(v["idle_error_rate"], 300 / 214_000)
+
+    def test_median_rep_ranks_right_censored_reps_above_clean_reps(self):
+        """5 legacy censored reps (low rtt, high error_rate) + 5 clean reps must select a censored median."""
+        censored = [self._make_error_rep(p999=700, errors=300) for _ in range(5)]
+        clean = [self._make_error_rep(p999=900, errors=0) for _ in range(5)]
+        m = median_rep_by_percentile(censored + clean, "p999")
+        self.assertEqual(m["totals"]["errors"], 300)
+
+
+if __name__ == "__main__":
+    unittest.main()

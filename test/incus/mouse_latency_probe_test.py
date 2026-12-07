@@ -518,10 +518,6 @@ class PersistentConnectionModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(result["phase_us"]["drain_us"]["count"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ConcentratedTailAttributionTests(unittest.TestCase):
     """#8277: the gate must be able to return FAIL on a concentrated tail.
 
@@ -737,3 +733,577 @@ class ConcentratedTailAttributionTests(unittest.TestCase):
         # And the consumer must read the SAME literals, or the attribution
         # silently degrades to "unattributable" and #8277's defect returns.
         self.assertEqual(probe.attribute_starvation(rec), "read_us")
+
+
+class RightCensoringAndZeroCompletionTests(unittest.TestCase):
+    """#19429: timed-out transactions must never be right-censored into PASS,
+    and 0-completion coroutines must never be admitted via #8277 read_us.
+    """
+
+    @staticmethod
+    def _build_rep(
+        *,
+        attempts_per_coro,
+        rtts_us,
+        errors,
+        coroutine_diagnostics,
+        censored_rtts_us=None,
+    ):
+        attempted = sum(attempts_per_coro)
+        completed = len(rtts_us)
+        return {
+            "config": {
+                "connection_mode": "persistent",
+                "min_interval_ms": 20.0,
+            },
+            "totals": {
+                "attempted": attempted,
+                "completed": completed,
+                "errors": errors,
+                "error_rate": errors / max(1, attempted),
+                "attempts_per_coroutine": attempts_per_coro,
+                "achieved_rps_total": completed / 60.0,
+            },
+            "coroutines": coroutine_diagnostics,
+            "rtt_us": _compute_percentiles(
+                rtts_us,
+                censored_rtts_us=censored_rtts_us,
+                errors=errors,
+            ),
+            "validity": compute_validity(
+                len(attempts_per_coro),
+                attempts_per_coro,
+                completed=completed,
+                errors=errors,
+                coroutine_diagnostics=coroutine_diagnostics,
+            ),
+        }
+
+    def _healthy_100m_rep(self, rtt_us: int = 800):
+        attempts = [2140] * 100
+        diags = [
+            probe.coroutine_diagnostic_record(
+                i, 2140, 2140, 0, [rtt_us],
+                {"read_us": [rtt_us], "sleep_overshoot_us": [200], "drain_us": [50]},
+            )
+            for i in range(100)
+        ]
+        return self._build_rep(
+            attempts_per_coro=attempts,
+            rtts_us=[rtt_us] * sum(attempts),
+            errors=0,
+            coroutine_diagnostics=diags,
+        )
+
+    def test_healthy_baseline_100e100m_passes_cleanly(self):
+        """Positive control: clean 100E100M reps still PASS the p99.9 gate."""
+        import mouse_latency_aggregate as agg
+
+        idle_reps = [self._healthy_100m_rep(800) for _ in range(10)]
+        loaded_reps = [self._healthy_100m_rep(1200) for _ in range(10)]
+        idle = agg.summarize_cell(idle_reps, representative_percentile="p999")
+        loaded = agg.summarize_cell(loaded_reps, representative_percentile="p999")
+        v = agg.decide(
+            {(0, 100): idle, (100, 100): loaded},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        self.assertEqual(v["verdict"], "PASS")
+        self.assertEqual(v["loaded_errors"], 0)
+        self.assertEqual(v["loaded_error_rate"], 0.0)
+
+    def test_shape_a_monotonicity_4_9s_completion_vs_5_1s_timeout(self):
+        """Shape A: 100 coros x 3 timeouts (0.14%) must fail strictly worse than 4.9 s."""
+        import mouse_latency_aggregate as agg
+
+        attempts = [2140] * 100  # 214,000 total; 300/214,000 = 0.14% (<1%, >0.1%)
+        healthy_diags = [
+            probe.coroutine_diagnostic_record(
+                i, 2140, 2140, 0, [4_900_000],
+                {"read_us": [4_900_000], "sleep_overshoot_us": [200], "drain_us": [50]},
+            )
+            for i in range(100)
+        ]
+        rep_4_9s = self._build_rep(
+            attempts_per_coro=attempts,
+            rtts_us=[800] * 213_700 + [4_900_000] * 300,
+            errors=0,
+            coroutine_diagnostics=healthy_diags,
+        )
+
+        timeout_diags = [
+            probe.coroutine_diagnostic_record(
+                i, 2140, 2137, 3, [800],
+                {"read_us": [800], "sleep_overshoot_us": [200], "drain_us": [50]},
+            )
+            for i in range(100)
+        ]
+        rep_5_1s = self._build_rep(
+            attempts_per_coro=attempts,
+            rtts_us=[800] * 213_700,
+            errors=300,
+            censored_rtts_us=[5_000_000] * 300,
+            coroutine_diagnostics=timeout_diags,
+        )
+
+        # Both reps are valid measurements (error_rate=0.14% < 1%, uniform attempts).
+        self.assertTrue(rep_4_9s["validity"]["ok"], rep_4_9s["validity"]["reasons"])
+        self.assertTrue(rep_5_1s["validity"]["ok"], rep_5_1s["validity"]["reasons"])
+
+        # Strict monotonicity: 5.1 s timeouts must score strictly worse than 4.9 s completions.
+        self.assertEqual(rep_4_9s["rtt_us"]["p999"], 4_900_000)
+        self.assertGreaterEqual(rep_5_1s["rtt_us"]["p999"], 5_000_000)
+        self.assertGreater(rep_5_1s["rtt_us"]["p999"], rep_4_9s["rtt_us"]["p999"])
+
+        idle = agg.summarize_cell(
+            [self._healthy_100m_rep(800) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        loaded_4_9s = agg.summarize_cell([rep_4_9s] * 10, representative_percentile="p999")
+        loaded_5_1s = agg.summarize_cell([rep_5_1s] * 10, representative_percentile="p999")
+
+        v_4_9s = agg.decide(
+            {(0, 100): idle, (100, 100): loaded_4_9s},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        v_5_1s = agg.decide(
+            {(0, 100): idle, (100, 100): loaded_5_1s},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        self.assertEqual(v_4_9s["verdict"], "FAIL")
+        self.assertEqual(v_5_1s["verdict"], "FAIL")
+        self.assertGreater(v_5_1s["ratio"], v_4_9s["ratio"])
+        self.assertEqual(v_5_1s["loaded_errors"], 300)
+        self.assertAlmostEqual(v_5_1s["loaded_error_rate"], 300 / 214_000)
+
+    def test_shape_b_zero_completion_blackhole_is_unattributable_and_never_passes(self):
+        """Shape B: 20/100 coros with 0 completions and 12 x 5 s read timeouts."""
+        import mouse_latency_aggregate as agg
+
+        attempts = [12] * 20 + [2900] * 80
+        diags = []
+        for i in range(100):
+            if i < 20:
+                # Even if a caller passes non-empty phases from timed-out
+                # attempts, completed=0 must record no phase maxima.
+                diags.append(
+                    probe.coroutine_diagnostic_record(
+                        i, 12, 0, 12, [],
+                        {"read_us": [5_000_000] * 12, "drain_us": [50] * 12, "connect_us": [100] * 12},
+                    )
+                )
+            else:
+                diags.append(
+                    probe.coroutine_diagnostic_record(
+                        i, 2900, 2900, 0, [800],
+                        {"read_us": [800], "sleep_overshoot_us": [200], "drain_us": [50]},
+                    )
+                )
+
+        # Contract from docs/fairness-regimes.md: 0-completion coroutines record
+        # no phase maxima and are unattributable (never read_us).
+        for i in range(20):
+            self.assertIsNone(diags[i]["max_read_us"])
+            self.assertIsNone(diags[i]["max_drain_us"])
+            self.assertIsNone(diags[i]["max_sleep_overshoot_us"])
+            self.assertIsNone(probe.attribute_starvation(diags[i]))
+
+        # Defense in depth: attribute_starvation also refuses completed=0 even
+        # when handed a synthetic dict with a populated max_read_us.
+        self.assertIsNone(
+            probe.attribute_starvation({"id": 0, "completed": 0, "max_read_us": 5_000_000})
+        )
+
+        rep = self._build_rep(
+            attempts_per_coro=attempts,
+            rtts_us=[800] * (80 * 2900),
+            errors=240,
+            censored_rtts_us=[5_000_000] * 240,
+            coroutine_diagnostics=diags,
+        )
+        # Must NOT be admitted as concentrated-tail-is-a-result!
+        self.assertFalse(rep["validity"]["ok"])
+        self.assertEqual(rep["validity"]["starvation"]["unattributable"], list(range(20)))
+        self.assertNotEqual(
+            rep["validity"]["starvation"].get("verdict"),
+            "concentrated-tail-is-a-result",
+        )
+        # Right-censored percentiles still expose the >=5 s tail (240/232,240 = 0.103%).
+        self.assertGreaterEqual(rep["rtt_us"]["p999"], 5_000_000)
+
+        idle = agg.summarize_cell(
+            [self._healthy_100m_rep(800) for _ in range(10)],
+            representative_percentile="p999",
+        )
+        loaded = agg.summarize_cell([rep] * 10, representative_percentile="p999")
+        self.assertEqual(loaded["status"], "INSUFFICIENT-VALID-REPS")
+        v = agg.decide(
+            {(0, 100): idle, (100, 100): loaded},
+            gate_elephants=100,
+            gate_mice=100,
+            gate_percentile="p999_us",
+        )
+        self.assertNotEqual(v["verdict"], "PASS")
+        self.assertEqual(v["verdict"], "INSUFFICIENT-DATA")
+
+    def test_short_elapsed_censored_error_is_floored_to_timeout_ceiling(self):
+        """Deadline-truncated or instant errors must never score below 5 s."""
+        p = _compute_percentiles(
+            [800] * 995,
+            censored_rtts_us=[150, 200, 500, 1000, 50_000],
+            errors=5,
+        )
+        self.assertGreaterEqual(p["p999"], 5_000_000)
+        self.assertGreaterEqual(p["max"], 5_000_000)
+
+    def test_record_censored_us_preserves_elapsed_above_timeout_ceiling(self):
+        """An elapsed stall > 5 s must be preserved, never clamped down to 5 s."""
+        clock = _FakeClock(start_ns=1_000_000_000)
+        original_time = probe.time
+        probe.time = clock
+        try:
+            started_ns = clock.monotonic_ns()
+            clock.advance_us(6_500_000)
+            censored = []
+            probe._record_censored_us(censored, started_ns)
+        finally:
+            probe.time = original_time
+        self.assertEqual(censored, [6_500_000])
+        combined = probe._combine_completed_and_censored(
+            [800], censored_rtts_us=censored, errors=1
+        )
+        self.assertEqual(combined, [800, 6_500_000])
+
+    def test_combine_completed_and_censored_lifts_floor_strictly_above_max_rtt(self):
+        """Even if jitter pushes a completion >= 5 s, censored errors stay strictly higher."""
+        self.assertEqual(
+            probe._combine_completed_and_censored(
+                [800, 5_200_000], censored_rtts_us=[5_000_000], errors=1
+            ),
+            [800, 5_200_000, 5_200_001],
+        )
+        self.assertEqual(
+            probe._combine_completed_and_censored(
+                [800, 5_200_000], censored_rtts_us=[5_000_000], errors=2
+            ),
+            [800, 5_200_000, 5_200_001, 5_200_001],
+        )
+        self.assertEqual(
+            probe._combine_completed_and_censored(
+                [5_000_000], censored_rtts_us=[5_000_000], errors=1
+            ),
+            [5_000_000, 5_000_001],
+        )
+
+    def test_attribute_starvation_ignores_bool_values(self):
+        """Booleans are int subclasses in Python and must not count as timings/counts."""
+        self.assertIsNone(
+            probe.attribute_starvation({"completed": 1, "max_read_us": True})
+        )
+        self.assertEqual(
+            probe.attribute_starvation(
+                {"completed": 1, "max_read_us": False, "max_drain_us": 50}
+            ),
+            "drain_us",
+        )
+        self.assertEqual(
+            probe.attribute_starvation(
+                {"completed": False, "max_read_us": 5_000_000}
+            ),
+            "read_us",
+        )
+
+
+class _FakeClock:
+    """Deterministic monotonic clock isolated to `mouse_latency_probe.time`."""
+
+    def __init__(self, start_ns: int = 1_000_000_000):
+        self._now_ns = start_ns
+
+    def monotonic_ns(self) -> int:
+        return self._now_ns
+
+    def monotonic(self) -> float:
+        return self._now_ns / 1_000_000_000.0
+
+    def advance_us(self, us: int) -> None:
+        self._now_ns += us * 1000
+
+
+class RealCoroutineTimeoutCensoringTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the real coroutine loops (_run_persistent_probe_coro and
+    _run_per_attempt_probe_coro) rather than hand-built `phases={}`.
+    """
+
+    class _FakeWriter:
+        def __init__(self):
+            self._closing = False
+            self.last_payload = b""
+            self.transport = CloseWriterTests._Transport()
+
+        def is_closing(self):
+            return self._closing
+
+        def write(self, data):
+            self.last_payload = data
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            self._closing = True
+
+        async def wait_closed(self):
+            return None
+
+    async def test_healthy_closed_loop_localhost_echo_has_zero_end_of_duration_censoring(self):
+        """Positive control: healthy in-flight attempts at deadline finish cleanly (0 errors)."""
+        async def handle_echo(reader, writer):
+            try:
+                while True:
+                    data = await reader.read(4096)
+                    if not data:
+                        break
+                    writer.write(data)
+                    await writer.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle_echo, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            for mode in ("persistent", "per-attempt"):
+                with self.subTest(connection_mode=mode):
+                    args = SimpleNamespace(
+                        target="127.0.0.1",
+                        port=port,
+                        concurrency=10,
+                        duration=0.1,
+                        payload_bytes=16,
+                        connection_mode=mode,
+                        min_interval_ms=0.0,
+                    )
+                    result = await _run(args)
+                    self.assertGreater(result["totals"]["completed"], 0)
+                    self.assertEqual(result["totals"]["errors"], 0)
+                    self.assertEqual(result["rtt_us"], result["completed_rtt_us"])
+                    self.assertLess(result["rtt_us"]["max"], 100_000)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def _run_real_blackhole_case(self, *, connection_mode: str):
+        # Coroutines 0..1 are black-holed on readexactly (raise TimeoutError
+        # after 100 event-loop turns); coroutines 2..9 echo deterministically
+        # while advancing a work-driven fake monotonic clock (no wall-clock sleep).
+        blackhole_indices = {0, 1}
+        coro_indices = {}
+        task_indices = {}
+        clock = _FakeClock(start_ns=1_000_000_000)
+        original_open_connection = probe.asyncio.open_connection
+        original_time = probe.time
+        coro_name = (
+            "_run_persistent_probe_coro"
+            if connection_mode == "persistent"
+            else "_run_per_attempt_probe_coro"
+        )
+        original_probe_coro = getattr(probe, coro_name)
+        writer_cls = self._FakeWriter
+
+        class FakeReader:
+            def __init__(self, writer, *, blackhole: bool):
+                self._writer = writer
+                self._blackhole = blackhole
+
+            async def readexactly(self, n):
+                if self._blackhole:
+                    # Yield 100 turns so healthy coroutines outpace black-holed
+                    # coroutines deterministically with zero wall-clock sleep.
+                    for _ in range(100):
+                        await asyncio.sleep(0)
+                    raise asyncio.TimeoutError("simulated 5 s read timeout")
+                await asyncio.sleep(0)
+                clock.advance_us(100)
+                return self._writer.last_payload[:n]
+
+        async def fake_open_connection(_target, _port):
+            idx = task_indices.get(asyncio.current_task(), -1)
+            writer = writer_cls()
+            reader = FakeReader(writer, blackhole=(idx in blackhole_indices))
+            return reader, writer
+
+        async def tagged_probe_coro(*args, **kwargs):
+            attempt_counter = args[6]
+            idx = coro_indices.setdefault(id(attempt_counter), len(coro_indices))
+            task_indices[asyncio.current_task()] = idx
+            return await original_probe_coro(*args, **kwargs)
+
+        probe.time = clock
+        probe.asyncio.open_connection = fake_open_connection
+        setattr(probe, coro_name, tagged_probe_coro)
+        try:
+            args = SimpleNamespace(
+                target="127.0.0.1",
+                port=6200,
+                concurrency=10,
+                duration=0.6,
+                payload_bytes=16,
+                connection_mode=connection_mode,
+                min_interval_ms=0.0,
+            )
+            return await _run(args)
+        finally:
+            probe.time = original_time
+            probe.asyncio.open_connection = original_open_connection
+            setattr(probe, coro_name, original_probe_coro)
+
+    def _assert_real_blackhole_result(self, result: dict) -> None:
+        # Coroutines 0 and 1 completed 0 transactions with repeated read timeouts.
+        for idx in (0, 1):
+            c = result["coroutines"][idx]
+            self.assertEqual(c["completed"], 0)
+            self.assertGreater(c["errors"], 0)
+            self.assertIsNone(c["max_read_us"])
+            self.assertIsNone(c["max_drain_us"])
+            self.assertIsNone(c["max_sleep_overshoot_us"])
+            self.assertIsNone(probe.attribute_starvation(c))
+
+        # Healthy coroutines completed >= 5000 transactions; error_rate < 1%,
+        # so validity fails specifically on unattributable starvation.
+        self.assertGreater(result["totals"]["completed"], 0)
+        self.assertGreater(result["totals"]["errors"], 0)
+        self.assertGreaterEqual(result["totals"]["attempted"], 5000)
+        self.assertLess(result["totals"]["error_rate"], 0.01)
+        self.assertEqual(
+            result["totals"]["attempted"],
+            result["totals"]["completed"] + result["totals"]["errors"],
+        )
+        # Reverted finally: read_us recording would include timed-out reads.
+        self.assertEqual(
+            result["phase_us"]["read_us"]["count"],
+            result["totals"]["completed"],
+        )
+        # Must NOT be admitted as concentrated-tail-is-a-result.
+        self.assertFalse(result["validity"]["ok"])
+        starvation = result["validity"].get("starvation", {})
+        self.assertNotEqual(starvation.get("verdict"), "concentrated-tail-is-a-result")
+        self.assertTrue(
+            set((0, 1)).issubset(set(starvation.get("unattributable", []))),
+            f"expected black-holed coros 0,1 in unattributable; got {result['validity']}",
+        )
+        # Right-censored timeouts enter rtt_us and histogram_us.
+        self.assertGreaterEqual(result["rtt_us"]["max"], 5_000_000)
+        self.assertEqual(
+            sum(result["histogram_us"]["counts"]),
+            result["totals"]["attempted"],
+        )
+
+    async def test_persistent_real_blackhole_coro_records_no_read_us_and_fails_closed(self):
+        result = await self._run_real_blackhole_case(connection_mode="persistent")
+        self._assert_real_blackhole_result(result)
+
+    async def test_per_attempt_real_blackhole_coro_records_no_read_us_and_fails_closed(self):
+        result = await self._run_real_blackhole_case(connection_mode="per-attempt")
+        self._assert_real_blackhole_result(result)
+
+    async def _run_real_spread_timeout_case(self, *, connection_mode: str):
+        # Deterministic work-driven Shape A: 10 coroutines, virtual duration=0.6 s
+        # advancing 100 us per read (~6000 attempts >= 5000 floor), 1 timeout per
+        # 250 reads per coroutine (0.4% error rate: <1% validity ceiling, >0.1%
+        # p99.9 tail mass).
+        coro_indices = {}
+        task_indices = {}
+        per_coro_reads = [0] * 10
+        clock = _FakeClock(start_ns=1_000_000_000)
+        original_open_connection = probe.asyncio.open_connection
+        original_time = probe.time
+        coro_name = (
+            "_run_persistent_probe_coro"
+            if connection_mode == "persistent"
+            else "_run_per_attempt_probe_coro"
+        )
+        original_probe_coro = getattr(probe, coro_name)
+        writer_cls = self._FakeWriter
+
+        class SpreadReader:
+            def __init__(self, writer, idx: int):
+                self._writer = writer
+                self._idx = idx
+
+            async def readexactly(self, n):
+                await asyncio.sleep(0)
+                clock.advance_us(100)
+                per_coro_reads[self._idx] += 1
+                if per_coro_reads[self._idx] % 250 == 0:
+                    raise asyncio.TimeoutError("simulated 5 s read timeout")
+                return self._writer.last_payload[:n]
+
+        async def fake_open_connection(_target, _port):
+            idx = task_indices.get(asyncio.current_task(), 0)
+            writer = writer_cls()
+            return SpreadReader(writer, idx), writer
+
+        async def tagged_probe_coro(*args, **kwargs):
+            attempt_counter = args[6]
+            idx = coro_indices.setdefault(id(attempt_counter), len(coro_indices))
+            task_indices[asyncio.current_task()] = idx
+            return await original_probe_coro(*args, **kwargs)
+
+        probe.time = clock
+        probe.asyncio.open_connection = fake_open_connection
+        setattr(probe, coro_name, tagged_probe_coro)
+        try:
+            args = SimpleNamespace(
+                target="127.0.0.1",
+                port=6200,
+                concurrency=10,
+                duration=0.6,
+                payload_bytes=16,
+                connection_mode=connection_mode,
+                min_interval_ms=0.0,
+            )
+            return await _run(args)
+        finally:
+            probe.time = original_time
+            probe.asyncio.open_connection = original_open_connection
+            setattr(probe, coro_name, original_probe_coro)
+
+    def _assert_real_spread_timeout_result(self, result: dict) -> None:
+        self.assertTrue(result["validity"]["ok"], result["validity"]["reasons"])
+        self.assertGreaterEqual(result["totals"]["attempted"], 5000)
+        self.assertGreater(result["totals"]["errors"], 0)
+        self.assertLess(result["totals"]["error_rate"], 0.01)
+        self.assertGreaterEqual(result["totals"]["error_rate"], 0.002)
+        # Gated rtt_us p999 reflects the >=5 s right-censored timeouts while
+        # completed_rtt_us stays sub-millisecond.
+        self.assertGreaterEqual(result["rtt_us"]["p999"], 5_000_000)
+        self.assertLess(result["completed_rtt_us"]["p999"], 100_000)
+        self.assertEqual(
+            result["phase_us"]["read_us"]["count"],
+            result["totals"]["completed"],
+        )
+        self.assertEqual(
+            sum(result["histogram_us"]["counts"]),
+            result["totals"]["attempted"],
+        )
+
+    async def test_persistent_real_spread_read_timeouts_raise_p999_above_5s(self):
+        """Real coroutine path for Shape A (persistent): 0.4% spread read timeouts."""
+        result = await self._run_real_spread_timeout_case(connection_mode="persistent")
+        self._assert_real_spread_timeout_result(result)
+
+    async def test_per_attempt_real_spread_read_timeouts_raise_p999_above_5s(self):
+        """Real coroutine path for Shape A (per-attempt): 0.4% spread read timeouts."""
+        result = await self._run_real_spread_timeout_case(connection_mode="per-attempt")
+        self._assert_real_spread_timeout_result(result)
+
+
+if __name__ == "__main__":
+    unittest.main()

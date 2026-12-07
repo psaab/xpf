@@ -45,6 +45,19 @@ GATE_PERCENTILE_TO_RTT_KEY = {
     "p99_us": "p99",
     "p999_us": "p999",
 }
+# Exact inverse tail mass 1 / (1 - q) for each gated percentile (#19429).
+# When error_rate >= 1 - q (equivalently errors * denom >= attempted), the
+# gated q-th quantile of attempted transactions lies in the right-censored
+# error tail and cannot PASS.
+GATE_PERCENTILE_TAIL_DENOM = {
+    "p50_us": 2,
+    "p95_us": 20,
+    "p99_us": 100,
+    "p999_us": 1000,
+}
+RTT_KEY_TO_GATE_PERCENTILE = {
+    rtt_key: gate_key for gate_key, rtt_key in GATE_PERCENTILE_TO_RTT_KEY.items()
+}
 REQUIRED_VALID_REPS = 10
 DEFAULT_PROBE_CONFIG = {
     "connection_mode": "per-attempt",
@@ -205,13 +218,50 @@ def select_valid_reps(reps: List[dict]) -> List[dict]:
     return [r for r in reps if r.get("validity", {}).get("ok")]
 
 
+def _is_right_censored(metrics: dict, gate_percentile: str) -> bool:
+    """Return True if errored attempts cover the gated quantile's upper tail.
+
+    Uses exact integer multiplication (`errors * denom >= attempted`) when
+    counts are present to avoid floating-point rounding drift at the boundary
+    (e.g. `1 / 1000` for `p999_us`), falling back to `error_rate >= 1/denom`
+    for synthetic or partial summaries.
+    """
+    denom = GATE_PERCENTILE_TAIL_DENOM.get(gate_percentile)
+    if denom is None or not isinstance(metrics, dict):
+        return False
+    errors = metrics.get("errors")
+    attempted = metrics.get("attempted")
+    if (
+        isinstance(errors, int)
+        and not isinstance(errors, bool)
+        and isinstance(attempted, int)
+        and not isinstance(attempted, bool)
+        and attempted > 0
+    ):
+        return errors * denom >= attempted
+    error_rate = metrics.get("error_rate")
+    if isinstance(error_rate, (int, float)) and not isinstance(error_rate, bool):
+        return error_rate >= (1.0 / denom)
+    return False
+
+
+def _rep_is_right_censored(rep: dict, percentile_key: str) -> bool:
+    gate_percentile = RTT_KEY_TO_GATE_PERCENTILE.get(percentile_key)
+    if gate_percentile is None:
+        return False
+    return _is_right_censored(rep.get("totals") or {}, gate_percentile)
+
+
 def median_rep_by_percentile(valid_reps: List[dict], percentile_key: str = "p99") -> Optional[dict]:
     """Return the rep at the median position of the selected percentile."""
     if not valid_reps:
         return None
     sortable = sorted(
         valid_reps,
-        key=lambda r: r.get("rtt_us", {}).get(percentile_key) or 0,
+        key=lambda r: (
+            1 if _rep_is_right_censored(r, percentile_key) else 0,
+            r.get("rtt_us", {}).get(percentile_key) or 0,
+        ),
     )
     return sortable[len(sortable) // 2]
 
@@ -304,6 +354,11 @@ def summarize_cell(reps: List[dict], representative_percentile: str = "p99") -> 
             "attempts_per_second_per_coroutine_iqr":
                 totals.get("attempts_per_second_per_coroutine_iqr"),
             "attempts_per_coroutine": totals.get("attempts_per_coroutine"),
+            "attempted": totals.get("attempted"),
+            "completed": totals.get("completed"),
+            "errors": totals.get("errors"),
+            "error_rate": totals.get("error_rate"),
+            "starvation": (median.get("validity") or {}).get("starvation"),
             "phase_us": median.get("phase_us"),
             "coroutines": median.get("coroutines"),
         }
@@ -406,16 +461,38 @@ def decide(
                 f"loaded={loaded_probe_config}, idle={idle_probe_config}"
             ),
         }
-    loaded_value = (gate_loaded.get("median_rep") or {}).get(gate_percentile)
-    idle_value = (gate_idle.get("median_rep") or {}).get(gate_percentile)
+    loaded_median = gate_loaded.get("median_rep") or {}
+    idle_median = gate_idle.get("median_rep") or {}
+    loaded_value = loaded_median.get(gate_percentile)
+    idle_value = idle_median.get(gate_percentile)
     if loaded_value is None or idle_value is None or idle_value == 0:
         return {
             "verdict": "INSUFFICIENT-DATA",
             "reason": f"missing {gate_percentile} in gate cell",
         }
+    # #19429: right-censored errors at or above the gated quantile's tail mass
+    # (1 - q; e.g. error_rate >= 0.001 for p999_us) mean the true quantile is
+    # unbounded. An errored idle baseline invalidates the denominator
+    # (INSUFFICIENT-DATA); an errored loaded cell cannot PASS (FAIL).
+    if _is_right_censored(idle_median, gate_percentile):
+        out = {
+            "verdict": "INSUFFICIENT-DATA",
+            "reason": (
+                f"idle cell {gate_percentile} is right-censored by probe errors "
+                f"(errors={idle_median.get('errors')}, "
+                f"error_rate={idle_median.get('error_rate')})"
+            ),
+        }
+        if idle_median.get("errors") is not None:
+            out["idle_errors"] = idle_median.get("errors")
+        if idle_median.get("error_rate") is not None:
+            out["idle_error_rate"] = idle_median.get("error_rate")
+        return out
+    loaded_censored = _is_right_censored(loaded_median, gate_percentile)
     ratio = loaded_value / idle_value
+    passed = (ratio <= threshold_ratio) and not loaded_censored
     verdict = {
-        "verdict": "PASS" if ratio <= threshold_ratio else "FAIL",
+        "verdict": "PASS" if passed else "FAIL",
         "ratio": ratio,
         "idle_us": idle_value,
         "loaded_us": loaded_value,
@@ -426,6 +503,22 @@ def decide(
             f"{threshold_ratio:g} * {gate_percentile}(N=0, M={gate_mice})"
         ),
     }
+    if loaded_median.get("errors") is not None:
+        verdict["loaded_errors"] = loaded_median.get("errors")
+    if loaded_median.get("error_rate") is not None:
+        verdict["loaded_error_rate"] = loaded_median.get("error_rate")
+    if idle_median.get("errors") is not None:
+        verdict["idle_errors"] = idle_median.get("errors")
+    if idle_median.get("error_rate") is not None:
+        verdict["idle_error_rate"] = idle_median.get("error_rate")
+    if loaded_censored:
+        verdict["right_censored"] = True
+        verdict["reason"] = (
+            f"loaded cell {gate_percentile} is right-censored by probe errors "
+            f"(errors={loaded_median.get('errors')}, "
+            f"error_rate={loaded_median.get('error_rate')}, "
+            f"tail_mass={1.0 / GATE_PERCENTILE_TAIL_DENOM[gate_percentile]:g})"
+        )
     if gate_percentile == "p99_us":
         verdict["p99_idle_us"] = idle_value
         verdict["p99_loaded_us"] = loaded_value
@@ -477,7 +570,7 @@ def render_markdown(summaries: Dict[CellKey, dict], verdict: dict) -> str:
             f"idle {verdict['idle_us']} us); "
             f"threshold ≤ {verdict['threshold']}"
         )
-    elif "reason" in verdict:
+    if "reason" in verdict:
         lines.append(f"  reason: {verdict['reason']}")
     return "\n".join(lines)
 
