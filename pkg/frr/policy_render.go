@@ -1006,7 +1006,7 @@ func renderNextPolicyTarget(body string, sequence int) string {
 // uniquePolicySourceProtocols returns the unique FRR source-protocol matches
 // in first-seen order. Normalize before dedup so Junos "direct" and FRR
 // "connected" produce one sequence; retaining order keeps rendered output
-// deterministic. An empty set stays empty for emitVariants' "" sentinel.
+// deterministic. An empty set stays empty for emitVariantsForCommunities' "" sentinel.
 func uniquePolicySourceProtocols(protos []string) []string {
 	if len(protos) == 0 {
 		return nil
@@ -1085,23 +1085,25 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// ...) and rely on a later term to accept/reject is silently
 		// TRUNCATED — the later terms never execute (#2451).
 		//
-		// FRR's `on-match next` makes a permit sequence run its `set`
-		// clauses and then CONTINUE evaluating the following sequences,
-		// which is exactly Junos fall-through. We emit it for every
-		// non-terminating term (rendered as `permit` above). A terminating
-		// term — `then accept` (permit, stop) or `then reject` (deny, stop)
-		// — must NOT get `on-match next`. `then next policy` is distinct:
-		// it stops this policy's remaining terms and bypasses its explicit
-		// default, so its matched sequence gets an `on-match goto` resolved
-		// to the next policy's first sequence (or the chain fallback).
+		// FRR's `on-match next` (for single-variant terms) and `on-match goto
+		// <nextTermSeq>` (for multi-variant OR/split terms, #17867/#19481)
+		// make a permit sequence run its `set` clauses and then CONTINUE at
+		// the next term, matching Junos fall-through and single-execution
+		// semantics. Only `action == "permit"` non-terminating terms carry
+		// these continuations — FRR rejects continuations on `deny`
+		// sequences, so terminating `accept`/`reject` and any deny-forced
+		// conflicting/unknown action never emit one. `then next policy` is
+		// distinct: it stops this policy's remaining terms and bypasses its
+		// explicit default, so its matched sequence gets an `on-match goto`
+		// resolved to the next policy's first sequence (or the chain
+		// fallback).
 		//
 		// Both continuations fire only on a MATCHED sequence: if a term's
 		// match clauses fail, FRR moves to the next sequence regardless.
 		// Ordinary fall-through reaches the policy default; next-policy
 		// jumps over it. The selected continuation is emitted after the
 		// term's match/set clauses, immediately before `exit`, below.
-		nonTerminating := !term.NextPolicy && term.Action != "accept" && term.Action != "reject" &&
-			!(term.NextTerm && term.NextPolicy)
+		nonTerminating := action == "permit" && !validNextPolicy && term.Action != "accept"
 
 		// #9881 fail-closed term rule (parent-review HIGH): the access-list
 		// loop omits flagged/invalid lists, but a `match as-path` reference
@@ -1176,7 +1178,7 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// no rendered entry. A mixed list with ONE rendered family is not
 		// fully dangling: its fine ref keeps emitting below.
 		// #14700: for a reject term the dropped family still needs a
-		// per-family deny-all (see emitVariants). The fine branch never
+		// per-family deny-all (see emitTermVariants). The fine branch never
 		// matches routes of the dropped family, so those routes were
 		// exclusively the dropped branch's responsibility; letting them
 		// fall through to later accepts / the BGP default is fail-open,
@@ -1454,7 +1456,7 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 
 			// Junos "from protocol [ bgp ospf static ]" matches ANY listed
 			// protocol. FRR stores only one source-protocol match per
-			// route-map sequence, so emitVariants dispatches one sequence per
+			// route-map sequence, so emitVariantsForCommunities dispatches one sequence per
 			// unique canonical protocol value and this body emits at most one match line.
 			if fromProtocol != "" {
 				// #16577 render belt: a poisoned tolerant-load term is
@@ -1695,13 +1697,14 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 				fmt.Fprintf(&b, " set origin %s\n", sanitizeFRRValue(term.Origin))
 			}
 
-			// Non-terminating term: fall through to the next sequence after
-			// running this term's set clauses (Junos fall-through; #2451).
-			// In a SPLIT term BOTH per-family sequences carry on-match next
-			// for a non-terminating term — each is its own permit sequence
-			// and must continue to later terms. A terminating term gets none
-			// in either half (the v4-route case stops at the v4 sequence; the
-			// v6-route case stops at the v6 sequence).
+			// Non-terminating term: fall through to the next term after running
+			// this term's set clauses (Junos fall-through; #2451). Single-variant
+			// terms emit `on-match next`; multi-variant terms (both chain-lowered
+			// #17867 and ordinary OR/split expansions #19481) emit
+			// `on-match goto <nextTermSeq>` so a matched variant executes the
+			// term's actions once and skips all remaining sibling variants of the
+			// same term. Terminating terms (`accept`/`reject`) emit no
+			// continuation; `then next policy` jumps via nextPolicySequenceMarker.
 			if validNextPolicy {
 				fmt.Fprintf(&b, " %s\n", nextPolicySequenceMarker)
 			} else if nonTerminating {
@@ -1787,7 +1790,7 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 			continue
 		}
 
-		// emitVariants emits the cross-product of the from-* OR sets for one
+		// emitVariantsForCommunities emits the cross-product of the from-* OR sets for one
 		// route-filter family group (seqFam/rfs/famPL), advancing seq by 10 per
 		// sequence. Iteration order is fixed (prefix-list, per-family refs,
 		// community, as-path, protocol) so output is deterministic.
@@ -1839,17 +1842,13 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 				}
 			}
 		}
-		emitVariantsForCommunity := func(seqFam string, rfs []indexedRouteFilter, famPL, comm string) {
-			emitVariantsForCommunities(seqFam, rfs, famPL, []string{comm})
-		}
-		emitVariants := func(seqFam string, rfs []indexedRouteFilter, famPL string) {
-			emitVariantsForCommunities(seqFam, rfs, famPL, orElseEmpty(term.FromCommunity))
-		}
-		// Count the actual mixed-chain body variants before emission so
-		// continuation targets are final when each sequence is written.
-		// This mirrors emitVariantsForCommunities' dangling-ref skips
-		// without allocating its per-prefix-list family-ref slices.
-		mixedChainBodyVariantCount := func() int {
+		// Count the exact body variants that emitTermVariants will render for
+		// the supplied community OR-set before emission so non-terminating
+		// multi-variant terms can emit a final `on-match goto <nextTermSeq>`
+		// on each sibling sequence (#17867, #19481). Mirrors
+		// emitVariantsForCommunities and the family/dangling guards without
+		// allocating per-prefix-list family-ref slices.
+		bodyVariantCount := func(communities []string) int {
 			prefixListRefs := 0
 			if len(term.PrefixList) == 0 {
 				prefixListRefs = 1
@@ -1862,13 +1861,23 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 					if danglingPrefixList[plName] {
 						continue
 					}
-					hasV4, hasV6 := config.PrefixListFamilies(po.PrefixLists[plName])
+					var pl *config.PrefixList
+					if po != nil {
+						pl = po.PrefixLists[plName]
+					}
+					hasV4, hasV6 := config.PrefixListFamilies(pl)
 					if hasV4 && !prefixListRefMissingAtRender(po, plName, "ip") {
 						prefixListRefs++
 					}
 					if hasV6 && !prefixListRefMissingAtRender(po, plName, "ipv6") {
 						prefixListRefs++
 					}
+				}
+			}
+			communityRefs := 0
+			for _, comm := range communities {
+				if !danglingCommunity[comm] {
+					communityRefs++
 				}
 			}
 			asPathRefs := len(term.FromASPath)
@@ -1886,13 +1895,20 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 			if protocolRefs == 0 {
 				protocolRefs = 1
 			}
-			familyRefs := 1
+			familyRefs := 0
 			if mixedFamily {
-				familyRefs = 2
+				if !v4Dangling {
+					familyRefs++
+				}
+				if !v6Dangling {
+					familyRefs++
+				}
+			} else if !singleDangling {
+				familyRefs = 1
 			}
 			maxInt := int(^uint(0) >> 1)
 			count := 1
-			for _, dimension := range [...]int{prefixListRefs, asPathRefs, protocolRefs, familyRefs} {
+			for _, dimension := range [...]int{prefixListRefs, communityRefs, asPathRefs, protocolRefs, familyRefs} {
 				if dimension == 0 {
 					return 0
 				}
@@ -1906,7 +1922,7 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 		// emitPartialPrefixListDeny14700 renders one bare deny-all per
 		// dropped family of a partially-dangling reject term (#14700).
 		// The fine families' deny sequences have already been emitted by
-		// emitVariants; this closes the dropped families. Bare deny has
+		// emitVariantsForCommunities; this closes the dropped families. Bare deny has
 		// no family match, so it technically matches every family — but
 		// fine-family routes that matched the term's other AND clauses
 		// already terminated at the fine deny, and valid configs never
@@ -1955,30 +1971,23 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 			slog.Warn("frr: term route-filter absent from frr.conf; skipping dangling match",
 				"route_map", routeMapName, "term", term.Name)
 		}
-		if config.CommunityMixedChainTermCanLower16869(po, term, hasPartialDanglingPrefixList) {
-			// The sole chain alternative gates the shared Cartesian body:
-			// member failure skips the term, while success still requires every
-			// sibling match. A matched nonterminating variant jumps past the
-			// remaining variants so an overlapping OR cannot repeat set actions.
-			publicName := term.FromCommunity[0]
-			chainStart := seq
-			bodySeq := chainStart + communityChainSlots16835(po, publicName)*10
+		emitTermVariants := func(communities []string) {
 			if nonTerminating && !validNextPolicy {
-				if variants := mixedChainBodyVariantCount(); variants > 1 {
-					termFallthroughTarget = fmt.Sprintf("on-match goto %d", bodySeq+variants*10)
+				const maxInt = int(^uint(0) >> 1)
+				if variants := bodyVariantCount(communities); variants > 1 && variants <= (maxInt-seq)/10 {
+					termFallthroughTarget = fmt.Sprintf("on-match goto %d", seq+variants*10)
 				}
 			}
-			seq = bodySeq
 			if mixedFamily {
 				if v4Dangling {
 					emitDanglingGroup()
 				} else {
-					emitVariantsForCommunity("v4", v4rf, inlinePrefixListName(routeMapName, plPrefix, term.Name, "_v4"), "")
+					emitVariantsForCommunities("v4", v4rf, inlinePrefixListName(routeMapName, plPrefix, term.Name, "_v4"), communities)
 				}
 				if v6Dangling {
 					emitDanglingGroup()
 				} else {
-					emitVariantsForCommunity("v6", v6rf, inlinePrefixListName(routeMapName, plPrefix, term.Name, "_v6"), "")
+					emitVariantsForCommunities("v6", v6rf, inlinePrefixListName(routeMapName, plPrefix, term.Name, "_v6"), communities)
 				}
 				emitPartialPrefixListDeny14700()
 			} else if singleDangling {
@@ -1988,33 +1997,28 @@ func (m *Manager) renderPolicyTermSequencesWithDefinitions(po *config.PolicyOpti
 				for i, rf := range term.RouteFilters {
 					all[i] = indexedRouteFilter{i, rf}
 				}
-				emitVariantsForCommunity("", all, inlinePrefixListName(routeMapName, plPrefix, term.Name, ""), "")
+				emitVariantsForCommunities("", all, inlinePrefixListName(routeMapName, plPrefix, term.Name, ""), communities)
 				emitPartialPrefixListDeny14700()
 			}
+		}
+		if config.CommunityMixedChainTermCanLower16869(po, term, hasPartialDanglingPrefixList) {
+			// The sole chain alternative gates the shared Cartesian body:
+			// member failure skips the term, while success still requires every
+			// sibling match. A matched nonterminating variant jumps past the
+			// remaining variants so an overlapping OR cannot repeat set actions.
+			publicName := term.FromCommunity[0]
+			chainStart := seq
+			bodySeq := chainStart + communityChainSlots16835(po, publicName)*10
+			seq = bodySeq
+			emitTermVariants([]string{""})
 			communityMemberChainSequences16835(&b, routeMapName, publicName,
 				communityChainMembers16835(po, publicName), chainStart, bodySeq, seq)
-		} else if mixedFamily {
-			if v4Dangling {
-				emitDanglingGroup()
-			} else {
-				emitVariants("v4", v4rf, inlinePrefixListName(routeMapName, plPrefix, term.Name, "_v4"))
-			}
-			if v6Dangling {
-				emitDanglingGroup()
-			} else {
-				emitVariants("v6", v6rf, inlinePrefixListName(routeMapName, plPrefix, term.Name, "_v6"))
-			}
-			emitPartialPrefixListDeny14700()
-		} else if singleDangling {
-			emitDanglingGroup()
 		} else {
-			all := make([]indexedRouteFilter, len(term.RouteFilters))
-			for i, rf := range term.RouteFilters {
-				all[i] = indexedRouteFilter{i, rf}
-			}
-			plName := inlinePrefixListName(routeMapName, plPrefix, term.Name, "")
-			emitVariants("", all, plName)
-			emitPartialPrefixListDeny14700()
+			// #19481: ordinary multi-variant non-terminating terms (OR'd
+			// communities, prefix-lists, as-paths, protocols, mixed families)
+			// share the same jump-past-siblings target so cumulative actions
+			// like `set as-path prepend` execute once per term.
+			emitTermVariants(orElseEmpty(term.FromCommunity))
 		}
 	}
 
@@ -2136,8 +2140,10 @@ func (m *Manager) renderRouteMapForPolicyWithFallback(po *config.PolicyOptionsCo
 //   - Each policy's terms evaluate IN ORDER (A, then B, then C). A term's
 //     terminating `then accept`/`then reject` wins immediately (permit/deny,
 //     stop); a non-terminating term applies its set clauses and falls through
-//     (on-match next). `then next policy` jumps around remaining terms and the
-//     policy default to the next policy's first sequence.
+//     (`on-match next` for a single sequence, `on-match goto <nextTermSeq>`
+//     across multi-variant terms, #17867/#19481). `then next policy` jumps
+//     around remaining terms and the policy default to the next policy's first
+//     sequence.
 //   - An explicit policy-level default (`then accept`/`then reject`) normally
 //     terminates the chain with a match-all permit/deny. A `next policy` term
 //     can bypass that default for routes matching that term; unmatched routes

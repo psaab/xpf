@@ -166,13 +166,16 @@ func renderPolicy17867(t *testing.T, terms []*config.PolicyTerm) (string, []rout
 		Communities: map[string]*config.CommunityDef{
 			"SH":  {Name: "SH", Members: []string{"65000:.*", ".*:100"}},
 			"SH2": {Name: "SH2", Members: []string{".*:.*", "1:2"}},
+			"C1":  {Name: "C1", Members: []string{"65000:1"}},
+			"C2":  {Name: "C2", Members: []string{"65000:2"}},
 		},
 		PrefixLists: map[string]*config.PrefixList{
 			"PL":  {Name: "PL", Prefixes: []string{"10.0.0.0/8"}},
 			"PL2": {Name: "PL2", Prefixes: []string{"10.0.0.0/8"}},
 		},
 		ASPaths: map[string]*config.ASPathDef{
-			"AP": {Name: "AP", Regex: "65000"},
+			"AP":  {Name: "AP", Regex: "65000"},
+			"AP2": {Name: "AP2", Regex: "65000"},
 		},
 		PolicyStatements: map[string]*config.PolicyStatement{
 			"P": {Name: "P", Terms: terms, DefaultAction: "accept"},
@@ -259,42 +262,145 @@ func TestCommunityChainRepeatedRefsSequenceCountMatchesEmission17867(t *testing.
 }
 
 func TestCommunityChainMixedOverlappingVariantsApplyActionOnce17867(t *testing.T) {
-	term := &config.PolicyTerm{
-		Name:          "mixed-modify",
-		FromCommunity: []string{"SH"},
-		PrefixList:    []string{"PL", "PL2"},
-		ASPathPrepend: []string{"65001"},
-	}
-	got, seqs, lists := renderPolicy17867(t, []*config.PolicyTerm{
-		term,
-		{Name: "later-accept", Action: "accept"},
-	})
-	route := routeInput17867{communities: "65000:100", otherMatches: allOtherMatches17867(seqs, true)}
-	result, applied := evaluateRouteMapActions17867(seqs, lists, route)
-	prepends := 0
-	for _, action := range applied {
-		if strings.HasPrefix(action, "set as-path prepend ") {
-			prepends++
+	countPrepends := func(applied []string) int {
+		n := 0
+		for _, action := range applied {
+			if strings.HasPrefix(action, "set as-path prepend ") {
+				n++
+			}
 		}
+		return n
 	}
-	if result != "permit" || prepends != 1 {
-		t.Fatalf("overlapping sibling variants returned %s after %d prepends, want permit after exactly one\n%s", result, prepends, got)
+	cases := []struct {
+		name              string
+		term              *config.PolicyTerm
+		bothCommunities   string
+		secondCommunities string
+		missCommunities   string
+		secondOtherClause string
+	}{
+		{
+			name: "mixed-chain-prefix-lists",
+			term: &config.PolicyTerm{
+				Name:          "mixed-modify",
+				FromCommunity: []string{"SH"},
+				PrefixList:    []string{"PL", "PL2"},
+				ASPathPrepend: []string{"65001"},
+			},
+			bothCommunities:   "65000:100",
+			secondCommunities: "65000:100",
+			missCommunities:   "65000:7",
+			secondOtherClause: "match ip address prefix-list PL2",
+		},
+		{
+			name: "ordinary-single-member-communities",
+			term: &config.PolicyTerm{
+				Name:          "or-communities",
+				FromCommunity: []string{"C1", "C2"},
+				ASPathPrepend: []string{"65001"},
+			},
+			bothCommunities:   "65000:1 65000:2",
+			secondCommunities: "65000:2",
+			missCommunities:   "65000:9",
+		},
+		{
+			name: "ordinary-overlapping-prefix-lists",
+			term: &config.PolicyTerm{
+				Name:          "or-prefix-lists",
+				PrefixList:    []string{"PL", "PL2"},
+				ASPathPrepend: []string{"65001"},
+			},
+			secondOtherClause: "match ip address prefix-list PL2",
+		},
+		{
+			name: "ordinary-overlapping-as-paths",
+			term: &config.PolicyTerm{
+				Name:          "or-as-paths",
+				FromASPath:    []string{"AP", "AP2"},
+				ASPathPrepend: []string{"65001"},
+			},
+			secondOtherClause: "match as-path AP2",
+		},
+		{
+			name: "ordinary-multi-distinct-mixed-communities",
+			term: &config.PolicyTerm{
+				Name:          "multi-distinct-mixed",
+				FromCommunity: []string{"SH", "SH2"},
+				PrefixList:    []string{"PL", "PL2"},
+				ASPathPrepend: []string{"65001"},
+			},
+			bothCommunities:   "65000:100 1:2",
+			secondCommunities: "1:2 65000:7",
+			missCommunities:   "65000:7",
+			secondOtherClause: "match ip address prefix-list PL2",
+		},
+		{
+			name: "ordinary-dangling-and-valid-communities",
+			term: &config.PolicyTerm{
+				Name:          "dangling-and-valid",
+				FromCommunity: []string{"C1", "C2", "MISSING"},
+				ASPathPrepend: []string{"65001"},
+			},
+			bothCommunities:   "65000:1 65000:2",
+			secondCommunities: "65000:2",
+			missCommunities:   "65000:9",
+		},
 	}
 
-	secondOnly := allOtherMatches17867(seqs, false)
-	secondOnly["match ip address prefix-list PL2"] = true
-	result, applied = evaluateRouteMapActions17867(seqs, lists, routeInput17867{
-		communities:  "65000:100",
-		otherMatches: secondOnly,
-	})
-	prepends = 0
-	for _, action := range applied {
-		if strings.HasPrefix(action, "set as-path prepend ") {
-			prepends++
-		}
-	}
-	if result != "permit" || prepends != 1 {
-		t.Fatalf("second-only sibling variant returned %s after %d prepends, want permit after exactly one\n%s", result, prepends, got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, seqs, lists := renderPolicy17867(t, []*config.PolicyTerm{
+				tc.term,
+				{
+					Name:               "later-accept",
+					HasLocalPreference: true,
+					LocalPreference:    250,
+					Action:             "accept",
+				},
+			})
+
+			bothRoute := routeInput17867{
+				communities:  tc.bothCommunities,
+				otherMatches: allOtherMatches17867(seqs, true),
+			}
+			result, applied := evaluateRouteMapActions17867(seqs, lists, bothRoute)
+			if result != "permit" || countPrepends(applied) != 1 {
+				t.Fatalf("overlapping alternatives returned %s after %d prepends (applied=%v), want permit after exactly 1\n%s",
+					result, countPrepends(applied), applied, got)
+			}
+			if !strings.Contains(strings.Join(applied, "\n"), "set local-preference 250") {
+				t.Fatalf("overlapping match must continue into later-accept (got applied=%v)\n%s", applied, got)
+			}
+
+			secondOther := allOtherMatches17867(seqs, false)
+			if tc.secondOtherClause != "" {
+				secondOther[tc.secondOtherClause] = true
+			}
+			result, applied = evaluateRouteMapActions17867(seqs, lists, routeInput17867{
+				communities:  tc.secondCommunities,
+				otherMatches: secondOther,
+			})
+			if result != "permit" || countPrepends(applied) != 1 {
+				t.Fatalf("second-only alternative returned %s after %d prepends (applied=%v), want permit after exactly 1\n%s",
+					result, countPrepends(applied), applied, got)
+			}
+			if !strings.Contains(strings.Join(applied, "\n"), "set local-preference 250") {
+				t.Fatalf("second-only match must continue into later-accept (got applied=%v)\n%s", applied, got)
+			}
+
+			missRoute := routeInput17867{
+				communities:  tc.missCommunities,
+				otherMatches: allOtherMatches17867(seqs, false),
+			}
+			result, applied = evaluateRouteMapActions17867(seqs, lists, missRoute)
+			if result != "permit" || countPrepends(applied) != 0 {
+				t.Fatalf("non-matching route returned %s after %d prepends (applied=%v), want permit after 0\n%s",
+					result, countPrepends(applied), applied, got)
+			}
+			if !strings.Contains(strings.Join(applied, "\n"), "set local-preference 250") {
+				t.Fatalf("non-matching route must fall through to later-accept (got applied=%v)\n%s", applied, got)
+			}
+		})
 	}
 }
 
