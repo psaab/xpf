@@ -107,16 +107,17 @@ func normalizeCompactNodesWithPackedTailGate18771(nodes []*Node, schema *schemaN
 		if !readOnly && kw == "interfaces" && child == schemaInterfaces {
 			n += normalizeElidedInterface15062(node)
 		}
-		// #18771 Slice C: peel top-level/container wildcard elisions
-		// (`routing-instances <ri> <stmt...>`, `bridge-domains <bd> ...`, and
+		// #18771 Slice C / #19422: peel top-level/container wildcard elisions
+		// (`routing-instances <ri> ...`, `bridge-domains <bd> ...`, and
 		// `security address-book <book> ...`) into their braced container
 		// shape before recursion, mirroring normalizeElidedInterface15062.
-		// For `routing-instances`, require a packed statement tail past the
-		// instance name (`len(node.Keys) > 2`) so a named root carrying a
-		// braced body like `routing-instances extra { apply-groups-except G; ... }`
-		// (#9657) is never rewritten into an instance named `extra`.
-		if !readOnly && kw == "routing-instances" && child == schemaRoutingInstances && len(node.Keys) > 2 {
-			n += normalizeElidedWildcardContainer18771(node, "")
+		// For `routing-instances`, normalizeElidedRoutingInstancesContainer19422
+		// folds both packed tails (`len(node.Keys) > 2`) and braced elided
+		// instances (`routing-instances ri1 { ... }`), while preserving the
+		// #9657 named container root shape (`routing-instances extra {
+		// apply-groups-except G; ri7 { instance-type ...; } }`).
+		if !readOnly && kw == "routing-instances" && child == schemaRoutingInstances {
+			n += normalizeElidedRoutingInstancesContainer19422(node)
 		}
 		if !readOnly && kw == "bridge-domains" && child == schemaBridgeDomains {
 			n += normalizeElidedWildcardContainer18771(node, "")

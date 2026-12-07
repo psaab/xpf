@@ -186,9 +186,9 @@ func mergeDuplicateBlocks9023(tree *ConfigTree) []duplicateBlockMerge9023 {
 		}
 		merged = append(merged, merge)
 	}
-	var rootsMerged bool
-	tree.Children, rootsMerged = mergeDuplicateRoutingInstanceContainers9023(tree.Children)
-	if rootsMerged {
+	var mergedRoot *Node
+	tree.Children, mergedRoot = mergeDuplicateRoutingInstanceContainers9023(tree.Children)
+	if mergedRoot != nil {
 		merged = append(merged, duplicateBlockMerge9023{
 			kind: duplicateBlockMergeContainer9023, parent: "routing-instances",
 		})
@@ -210,13 +210,13 @@ func mergeDuplicateBlocks9023(tree *ConfigTree) []duplicateBlockMerge9023 {
 			}
 			return
 		}
-		var containersMerged bool
-		n.Children, containersMerged = mergeDuplicateRoutingInstanceContainers9023(n.Children)
-		if containersMerged {
+		var mergedContainer *Node
+		n.Children, mergedContainer = mergeDuplicateRoutingInstanceContainers9023(n.Children)
+		if mergedContainer != nil {
 			appendMerge(duplicateBlockMerge9023{
 				kind: duplicateBlockMergeContainer9023, parent: "routing-instances",
 				scope: scope, group: group,
-			}, namedChild9023(n, "routing-instances"))
+			}, mergedContainer)
 		}
 		for _, site := range dupBlockMergeSites9023 {
 			if n.Name() != site.parent {
@@ -511,16 +511,37 @@ func resolveDuplicateBlockMergeWarnings9023(tree *ConfigTree, merges []duplicate
 }
 
 // mergeDuplicateRoutingInstanceContainers9023 folds sibling
-// `routing-instances` containers into the first container. Hierarchical input
+// `routing-instances` containers into the first eligible container and returns
+// that target node when a merge occurred (or nil otherwise). Hierarchical input
 // preserves repeated top-level blocks as separate roots, while compileSections
 // dispatches each root independently; joining them here makes identical names
 // visible to the dynamic-instance fold below.
-func mergeDuplicateRoutingInstanceContainers9023(children []*Node) ([]*Node, bool) {
+//
+// Elided `routing-instances <ri> ...` roots (including packed one-line tails
+// and braced apply-statement roots) are peeled into canonical
+// `routing-instances { ... }` form before merging (#19422) so callers that
+// bypass normalizeCompactStanzas never drop Keys[1] or lose packed statements.
+// Inactive containers, leaf apply-statement roots (`routing-instances
+// apply-groups G;`), bare leaves, and #9657 named container roots are left
+// unmerged.
+func mergeDuplicateRoutingInstanceContainers9023(children []*Node) ([]*Node, *Node) {
 	var first *Node
 	kept := make([]*Node, 0, len(children))
 	merged := false
 	for _, child := range children {
-		if child == nil || child.Name() != "routing-instances" || child.IsLeaf {
+		if child == nil || child.Inactive || child.Name() != "routing-instances" {
+			kept = append(kept, child)
+			continue
+		}
+		if child.IsLeaf && len(child.Keys) >= 2 && isApplyStatementKeyword(child.Keys[1]) {
+			kept = append(kept, child)
+			continue
+		}
+		if child.IsLeaf && len(child.Keys) <= 2 {
+			kept = append(kept, child)
+			continue
+		}
+		if len(child.Keys) == 2 && !child.IsLeaf && isNamedRoutingInstancesRoot19422(child) {
 			kept = append(kept, child)
 			continue
 		}
@@ -529,14 +550,38 @@ func mergeDuplicateRoutingInstanceContainers9023(children []*Node) ([]*Node, boo
 			kept = append(kept, child)
 			continue
 		}
+		peelElidedRoutingInstancesContainerForMerge19422(first)
+		peelElidedRoutingInstancesContainerForMerge19422(child)
 		first.Children = append(first.Children, child.Children...)
 		first.IsLeaf = false
 		merged = true
 	}
 	if !merged {
-		return children, false
+		return children, nil
 	}
-	return kept, true
+	return kept, first
+}
+
+// peelElidedRoutingInstancesContainerForMerge19422 peels an elided
+// `routing-instances <ri> ...` root into `routing-instances { <ri> ... }` and
+// expands any packed level-2 instance tail via normalizeElidedRoutingInstance9620
+// so callers that bypass normalizeCompactStanzas preserve both `Keys[1]` and
+// packed statements (#19422).
+func peelElidedRoutingInstancesContainerForMerge19422(node *Node) {
+	if node == nil || len(node.Keys) < 2 {
+		return
+	}
+	if normalizeElidedRoutingInstancesContainer19422(node) == 0 {
+		return
+	}
+	if schemaRoutingInstances == nil || schemaRoutingInstances.wildcard == nil {
+		return
+	}
+	for _, peeled := range node.Children {
+		if peeled != nil && len(peeled.Keys) >= 2 && !isApplyStatementNode(peeled) {
+			normalizeElidedRoutingInstance9620(peeled, schemaRoutingInstances.wildcard)
+		}
+	}
 }
 
 // mergeDuplicateNamedChildren9023 folds repeated dynamic-name children into
