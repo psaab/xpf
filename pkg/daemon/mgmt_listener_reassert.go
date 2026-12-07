@@ -113,22 +113,38 @@ func (d *Daemon) mgmtBindStaleLegs() (httpStale, httpsStale, ok bool) {
 	want := endpointOf(mgmt.committedDesired(cfg))
 	mgmt.mu.Lock()
 	cur, curSet, srv := mgmt.cur, mgmt.curSet, mgmt.srv
+	httpsDesiredDegraded := mgmt.httpsDesiredDegraded
 	mgmt.mu.Unlock()
-	if !curSet {
+	var httpsLive []string
+	if srv != nil {
+		_, httpsLive = srv.ServingLegAddrs()
+	}
+	if !curSet && len(httpsLive) == 0 {
 		return false, false, false
 	}
-	if cur.tls && want.tls {
-		httpsStale = want.httpsDegraded || cur.httpsDegraded || !mgmtAddrsEqual(cur.httpsBindAddrs(), want.httpsBindAddrs())
+	curHTTPS := cur.httpsBindAddrs()
+	curHTTPSDegraded := cur.httpsDegraded
+	if len(httpsLive) > 0 {
+		// #19434: judge staleness against the actually serving HTTPS legs too,
+		// so legs recovered out-of-band by api.Server.recoverHTTPSLegsIfNeeded
+		// while m.cur.tls is still false are still monitored for IP/VRF drift.
+		curHTTPS = httpsLive
+		if !cur.tls {
+			curHTTPSDegraded = httpsDesiredDegraded
+		}
 	}
-	if len(cur.httpAddrs()) > 0 && len(want.httpAddrs()) > 0 {
+	if len(curHTTPS) > 0 && want.tls {
+		httpsStale = want.httpsDegraded || curHTTPSDegraded || !mgmtAddrsEqual(curHTTPS, want.httpsBindAddrs())
+	}
+	if curSet && len(cur.httpAddrs()) > 0 && len(want.httpAddrs()) > 0 {
 		httpStale = want.httpDegraded || cur.httpDegraded || !mgmtAddrsEqual(cur.httpAddrs(), want.httpAddrs())
 	}
 	if srv != nil && (!httpStale || !httpsStale) {
 		staleHTTP, staleHTTPS := srv.StaleVRFLegs()
-		if len(cur.httpAddrs()) > 0 && len(want.httpAddrs()) > 0 && len(staleHTTP) > 0 {
+		if curSet && len(cur.httpAddrs()) > 0 && len(want.httpAddrs()) > 0 && len(staleHTTP) > 0 {
 			httpStale = true
 		}
-		if cur.tls && want.tls && len(staleHTTPS) > 0 {
+		if len(curHTTPS) > 0 && want.tls && len(staleHTTPS) > 0 {
 			httpsStale = true
 		}
 	}
@@ -170,18 +186,45 @@ func (d *Daemon) mgmtBindStaleAddrs(https bool) []string {
 	}
 	want := endpointOf(mgmt.committedDesired(cfg))
 	mgmt.mu.Lock()
-	cur, curSet := mgmt.cur, mgmt.curSet
+	cur, curSet, srv := mgmt.cur, mgmt.curSet, mgmt.srv
+	httpsDesiredDegraded := mgmt.httpsDesiredDegraded
 	mgmt.mu.Unlock()
-	if !curSet {
-		return nil
-	}
 	if https {
-		if !cur.tls || !want.tls {
+		var httpsLive []string
+		if srv != nil {
+			_, httpsLive = srv.ServingLegAddrs()
+		}
+		if !curSet && len(httpsLive) == 0 {
 			return nil
 		}
-		if want.httpsDegraded || cur.httpsDegraded || !mgmtAddrsEqual(cur.httpsBindAddrs(), want.httpsBindAddrs()) {
-			return want.httpsBindAddrs()
+		curHTTPS := cur.httpsBindAddrs()
+		curHTTPSDegraded := cur.httpsDegraded
+		if len(httpsLive) > 0 {
+			curHTTPS = httpsLive
+			if !cur.tls {
+				curHTTPSDegraded = httpsDesiredDegraded
+			}
 		}
+		if len(curHTTPS) == 0 || !want.tls {
+			return nil
+		}
+		wantHTTPS := want.httpsBindAddrs()
+		if want.httpsDegraded || curHTTPSDegraded {
+			return wantHTTPS
+		}
+		// Only promote Listening plural rows when at least one live serving leg
+		// is no longer in wantHTTPS (e.g. IP replacement). A partial dual-stack
+		// subset where every live leg IS in wantHTTPS already reports the
+		// missing family Failed (or promotes singular HTTPS to Stale when a new
+		// family appeared) without demoting the healthy family's row.
+		for _, a := range curHTTPS {
+			if !addrInSet(a, wantHTTPS) {
+				return wantHTTPS
+			}
+		}
+		return nil
+	}
+	if !curSet {
 		return nil
 	}
 	if len(cur.httpAddrs()) == 0 || len(want.httpAddrs()) == 0 {

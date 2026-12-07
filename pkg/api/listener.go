@@ -579,6 +579,42 @@ func (s *Server) EffectiveHTTPSAddr() string {
 	return ""
 }
 
+// LegBinding pairs a serving listener leg's configured/requested address
+// (srv.Addr) with its actual bound socket address (ln.Addr().String(), which
+// resolves ephemeral :0 binds to concrete ports) and its positional slot index
+// in s.httpsLegs (#19434).
+type LegBinding struct {
+	Slot      int
+	Requested string
+	Bound     string
+}
+
+// ServingHTTPSBindings returns the (slot, requested, bound) tuple for every
+// currently serving HTTPS leg, in leg order (#19434). Callers use Slot and
+// Requested to match legs against the desired bind set even when an earlier
+// dual-stack slot failed to bind (nil hole) and Bound to display the concrete
+// socket address.
+func (s *Server) ServingHTTPSBindings() []LegBinding {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	var out []LegBinding
+	for i, leg := range s.httpsLegs {
+		if !leg.serving() {
+			continue
+		}
+		var req string
+		if leg.srv != nil {
+			req = leg.srv.Addr
+		}
+		out = append(out, LegBinding{
+			Slot:      i,
+			Requested: req,
+			Bound:     leg.ln.Addr().String(),
+		})
+	}
+	return out
+}
+
 // HTTPSServing reports whether EVERY configured HTTPS leg is serving
 // (#14583: a dual-stack leg set with one family down is not serving — the
 // daemon fingerprint must not record it converged). With no HTTPS legs it
@@ -586,7 +622,11 @@ func (s *Server) EffectiveHTTPSAddr() string {
 func (s *Server) HTTPSServing() bool {
 	s.lifeMu.Lock()
 	defer s.lifeMu.Unlock()
-	return legsAllServing(s.httpsLegs, len(s.httpsServers))
+	want := len(s.httpsServers)
+	if s.tlsDesiredConfigured.Load() && len(s.httpsDesiredAddrs) > want {
+		want = len(s.httpsDesiredAddrs)
+	}
+	return legsAllServing(s.httpsLegs, want)
 }
 
 // HTTPServing reports whether EVERY configured HTTP leg is serving (#14583,

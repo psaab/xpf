@@ -47,10 +47,10 @@ func (d *Daemon) effectiveListeners() sysservices.Listeners {
 		// binds on loopback, so report the requested address as Listening.
 		ls.GRPC = sysservices.Listener{Addr: d.opts.GRPCAddr, State: sysservices.StateListening}
 	}
-	ls.HTTP = d.mgmt.Load().effectiveHTTPListener()
-	ls.HTTPS = d.mgmt.Load().effectiveHTTPSListener()
-	ls.HTTPs = d.mgmt.Load().effectiveHTTPListeners()
-	ls.HTTPSs = d.mgmt.Load().effectiveHTTPSListeners()
+	mgmt := d.mgmt.Load()
+	ls.HTTP = mgmt.effectiveHTTPListener()
+	ls.HTTPs = mgmt.effectiveHTTPListeners()
+	ls.HTTPS, ls.HTTPSs = mgmt.effectiveHTTPSRows()
 	// #14582: a leg the reconciler recorded as converged can still be STALE —
 	// serving, but at an address the current config no longer resolves to
 	// (the interface address appeared/was replaced after the last reconcile,

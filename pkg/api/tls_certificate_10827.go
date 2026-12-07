@@ -558,6 +558,13 @@ func (s *Server) managementTLSGetCertificateFromSlot(slot *managementTLSCertific
 	return &state.certificate, nil
 }
 
+// RefreshManagementTLSCertificateForTest triggers one certificate-monitor
+// refresh cycle synchronously (including out-of-band HTTPS-leg recovery via
+// recoverHTTPSLegsIfNeeded) for cross-package tests in pkg/daemon (#19434).
+func (s *Server) RefreshManagementTLSCertificateForTest() {
+	s.refreshManagementTLSCertificate()
+}
+
 func (s *Server) refreshManagementTLSCertificate() {
 	// Lock order (#16706): tlsCertificateMu BEFORE lifeMu. The install /
 	// publish half runs under tlsCertificateMu; HTTPS-leg recovery

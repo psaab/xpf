@@ -112,6 +112,12 @@ func TestMgmtBootHTTPSBindFailureIsRetriedByTheNextCommit_5561(t *testing.T) {
 			"test below false forever, so ReconcileHTTPS is never called again (#5561 round 14, "+
 			"MAJOR 5)", m.cur.tls, m.cur.httpsAddr)
 	}
+	// #19434: keeping m.cur.tls false for retry debt must NOT hide the failed
+	// HTTPS leg as StateDisabled — operator status must report StateFailed at
+	// the configured address.
+	if got := m.effectiveHTTPSListener(); got.State != sysservices.StateFailed || got.Addr != "10.0.0.1:8443" {
+		t.Fatalf("effective HTTPS listener after boot bind failure = %+v, want Failed at 10.0.0.1:8443 (#19434)", got)
+	}
 
 	// An UNCHANGED commit — the ordinary case, and the one that must retry.
 	reg.failAddr["10.0.0.1:8443"] = false
@@ -124,6 +130,9 @@ func TestMgmtBootHTTPSBindFailureIsRetriedByTheNextCommit_5561(t *testing.T) {
 	if !m.cur.tls || m.cur.httpsAddr != "10.0.0.1:8443" {
 		t.Fatalf("HTTPS fingerprint = (tls=%v %q) after the successful retry, want the converged leg",
 			m.cur.tls, m.cur.httpsAddr)
+	}
+	if got := m.effectiveHTTPSListener(); got.State != sysservices.StateListening {
+		t.Fatalf("effective HTTPS listener after retry = %+v, want Listening", got)
 	}
 }
 

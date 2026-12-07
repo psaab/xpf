@@ -16,6 +16,7 @@ pkg/api.(Server).HTTPHandlerForTest	cross-package seam: called by tests in pkg/d
 pkg/api.(Server).HTTPSCertForTest	cross-package seam: called by tests in pkg/daemon
 pkg/api.(Server).HTTPSHandlerForTest	cross-package seam: called by tests in pkg/daemon
 pkg/api.(Server).HTTPSLegDrainedForTest	cross-package seam: called by tests in pkg/daemon
+pkg/api.(Server).RefreshManagementTLSCertificateForTest	cross-package seam: called by tests in pkg/daemon (#19434)
 pkg/api.DefaultTLSSelfSignedDirForTesting	cross-package seam: called by tests in pkg/daemon (#19102)
 pkg/api.MutationBodyBudgetForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/api.MutationBodyBytesAdmittedForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)

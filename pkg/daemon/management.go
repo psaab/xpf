@@ -114,6 +114,14 @@ type managementReconciler struct {
 	// `(bind failed)` in `show system services` (#6401). Distinct from cur.addr,
 	// which advances only on a successful bind.
 	lastHTTPAttempt string
+	// httpsDesired / httpsDesiredAddrs / httpsDesiredDegraded record the
+	// most-recent configured HTTPS intent BEFORE bind/cert-prep (#19434),
+	// mirroring lastHTTPAttempt so a failed initial HTTPS bind or certificate
+	// preparation reports StateFailed (never StateDisabled) and drives the
+	// #6803 re-assert owner while keeping m.cur strictly live-converged.
+	httpsDesired         bool
+	httpsDesiredAddrs    []string
+	httpsDesiredDegraded bool
 }
 
 // mgmtEndpoint fingerprints the listener-defining fields. An auth change does
@@ -356,9 +364,13 @@ func (m *managementReconciler) startLocked(ctx context.Context, next api.Config)
 	if next.BindDeviceIfIndexFn == nil && m.baseCfg.BindDeviceIfIndexFn != nil {
 		next.BindDeviceIfIndexFn = m.baseCfg.BindDeviceIfIndexFn
 	}
-	// Record the attempted HTTP bind BEFORE Start so a bind failure (curSet stays
-	// false) can report it as `(bind failed)` in `show system services` (#6401).
+	// Record the attempted HTTP and desired HTTPS binds BEFORE Start so a boot
+	// failure (HTTP curSet false, or HTTPS bind/cert-prep failure) reports
+	// `(bind failed)` in `show system services` instead of `disabled`
+	// (#6401, #19434).
+	nextE := endpointOf(next)
 	m.lastHTTPAttempt = next.Addr
+	m.recordHTTPSDesiredLocked(next, nextE)
 	srv := api.NewServer(next)
 	err := srv.Start(ctx)
 	// Adopt the server WHETHER OR NOT the boot bind succeeded (#5561 round 14,
@@ -377,69 +389,31 @@ func (m *managementReconciler) startLocked(ctx context.Context, next api.Config)
 		m.cur, m.curSet = mgmtEndpoint{}, false
 		return err
 	}
-	m.cur, m.curSet = endpointOf(next), true
-	// An HTTPS bind failure at boot is deliberately NON-fatal (Start logs it and
-	// keeps the HTTP plane up), so a nil error does not mean the HTTPS leg is
-	// serving. Recording the desired HTTPS fingerprint as CONVERGED anyway meant
-	// the leg-changed test below (`next.TLS != m.cur.tls || ...`) was false on
-	// every subsequent unchanged commit and ReconcileHTTPS was never called —
-	// the boot HTTPS failure was permanent and silent. Ask the server what is
-	// actually serving instead (#5561 round 14, MAJOR 5).
+	m.cur, m.curSet = nextE, true
+	// An HTTPS bind or cert-prep failure at boot is deliberately NON-fatal
+	// (Start logs it and keeps the HTTP plane up), so a nil error does not mean
+	// all HTTPS legs are serving. Recording the desired HTTPS fingerprint as
+	// CONVERGED anyway meant the leg-changed test below was false on every
+	// subsequent unchanged commit and ReconcileHTTPS was never called — the boot
+	// HTTPS failure was permanent and silent (#5561 round 14, MAJOR 5).
+	//
+	// Resync m.cur to ONLY the HTTPS legs that are actually serving (empty on
+	// total failure; the surviving family on a partial dual-stack boot failure),
+	// while m.httpsDesired* retains the full configured intent so status,
+	// metrics, and the #6803 re-assert owner report StateFailed rather than
+	// StateDisabled (#19434).
 	if next.TLS && !srv.HTTPSServing() {
-		m.cur.tls, m.cur.httpsAddr, m.cur.httpsAddrs, m.cur.httpsDegraded = false, "", nil, false
-	}
-	return nil
-}
-
-// effectiveHTTPSListener returns the effective STATE of the HTTPS REST listener
-// (#8597 K86), asking the server what is actually serving rather than trusting
-// the converged fingerprint — the same question the commit-path reconcile asks
-// with `next.TLS && !m.srv.HTTPSServing()`, applied to the steady state.
-//
-// Disabled when TLS is not configured; Failed when it IS configured and nothing
-// is serving (boot bind failure, or an unexpected serve exit that left the leg
-// installed-but-dead); else Listening on the actual bound address.
-func (m *managementReconciler) effectiveHTTPSListener() sysservices.Listener {
-	if m == nil {
-		return sysservices.Listener{State: sysservices.StateDisabled}
-	}
-	m.mu.Lock()
-	if !m.curSet || !m.cur.tls {
-		m.mu.Unlock()
-		return sysservices.Listener{State: sysservices.StateDisabled}
-	}
-	srv := m.srv
-	httpsAddr := m.cur.httpsAddr
-	httpsDegraded := m.cur.httpsDegraded
-	var bound string
-	if srv != nil {
-		bound = srv.EffectiveHTTPSAddr()
-	}
-	m.mu.Unlock()
-	if bound == "" {
-		// Configured but not serving: report Failed against the address the
-		// reconciler last tried, not a stale Listening on a dead socket.
-		return sysservices.Listener{Addr: httpsAddr, State: sysservices.StateFailed}
-	}
-	if httpsDegraded {
-		// #14582: serving only on the loopback fallback because the configured
-		// interface had no usable address at resolution time. That is not
-		// Listening on the configured interface; report Stale (a non-Listening
-		// state the re-assert owner keys on) against the fallback bound. The
-		// record may instead be non-degraded but STALE (the interface address
-		// was replaced after convergence) — that case is decided by the
-		// reconciler-level mgmtBindStale check, which needs d.store and so
-		// lives outside this m.mu-only snapshot.
-		return sysservices.Listener{Addr: bound, State: sysservices.StateStale}
-	}
-	if srv != nil {
-		if _, staleHTTPS := srv.StaleVRFLegs(); len(staleHTTPS) > 0 {
-			// #19561: socket is still open in LISTEN, but its SO_BINDTODEVICE
-			// VRF ifindex is dead or replaced — report Stale, never Listening.
-			return sysservices.Listener{Addr: bound, State: sysservices.StateStale}
+		_, httpsLive := srv.ServingLegAddrs()
+		if len(httpsLive) > 0 {
+			m.cur.tls = true
+			m.cur.httpsAddrs = append([]string(nil), httpsLive...)
+			m.cur.httpsAddr = httpsLive[0]
+			m.cur.httpsDegraded = next.HTTPSBindDegraded
+		} else {
+			m.cur.tls, m.cur.httpsAddr, m.cur.httpsAddrs, m.cur.httpsDegraded = false, "", nil, false
 		}
 	}
-	return sysservices.Listener{Addr: bound, State: sysservices.StateListening}
+	return nil
 }
 
 // effectiveHTTPListener returns the effective STATE of the HTTP REST listener
@@ -506,11 +480,11 @@ func (m *managementReconciler) effectiveHTTPListener() sysservices.Listener {
 	return sysservices.Listener{Addr: bound, State: sysservices.StateListening}
 }
 
-// effectiveHTTPListeners / effectiveHTTPSListeners return one row per
-// configured bind address (#14583), for the sysservices plural snapshot. A
-// configured address with no serving leg is Failed with that address; a
-// serving leg is Listening with its actual bound address (or Stale when its
-// SO_BINDTODEVICE VRF ifindex is dead/replaced, #19561).
+// effectiveHTTPListeners returns one row per configured HTTP bind address
+// (#14583), for the sysservices plural snapshot. A configured address with no
+// serving leg is Failed with that address; a serving leg is Listening with its
+// actual bound address (or Stale when its SO_BINDTODEVICE VRF ifindex is
+// dead/replaced, #19561).
 func (m *managementReconciler) effectiveHTTPListeners() []sysservices.Listener {
 	if m == nil {
 		return nil
@@ -536,31 +510,6 @@ func (m *managementReconciler) effectiveHTTPListeners() []sysservices.Listener {
 	if srv != nil {
 		if staleHTTP, _ := srv.StaleVRFLegs(); len(staleHTTP) > 0 {
 			markStaleVRFLegRows(rows, want, staleHTTP)
-		}
-	}
-	return rows
-}
-
-func (m *managementReconciler) effectiveHTTPSListeners() []sysservices.Listener {
-	if m == nil {
-		return nil
-	}
-	m.mu.Lock()
-	if !m.curSet || !m.cur.tls {
-		m.mu.Unlock()
-		return nil
-	}
-	want := append([]string(nil), m.cur.httpsBindAddrs()...)
-	srv := m.srv
-	var bound []string
-	if srv != nil {
-		bound = srv.EffectiveHTTPSAddrs()
-	}
-	m.mu.Unlock()
-	rows := mgmtListenerRows(want, bound)
-	if srv != nil {
-		if _, staleHTTPS := srv.StaleVRFLegs(); len(staleHTTPS) > 0 {
-			markStaleVRFLegRows(rows, want, staleHTTPS)
 		}
 	}
 	return rows
@@ -828,7 +777,28 @@ func (m *managementReconciler) reconcileTo(next api.Config) error {
 	// server what is actually serving is the same question startTo asks after the
 	// boot bind (#5561 round 14, MAJOR 5); this is that check applied to the
 	// steady state rather than only to boot.
-	if next.TLS != m.cur.tls || !mgmtAddrsEqual(nextE.httpsBindAddrs(), m.cur.httpsBindAddrs()) || next.HTTPSBindDegraded != m.cur.httpsDegraded || scopeChanged || httpsVRFStale || (next.TLS && !m.srv.HTTPSServing()) {
+	// #19434: record the desired HTTPS intent BEFORE calling ReconcileHTTPSAddrs
+	// so a day-2 enable failure leaves effectiveHTTPSListener reporting
+	// StateFailed (not StateDisabled) while m.cur.tls preserves #5561 retry
+	// debt. Also drive ReconcileHTTPSAddrs when disabling a previously desired
+	// (or out-of-band recovered) HTTPS plane whose m.cur.tls was still false,
+	// or when rolling back a failed same-arity day-2 address move (where
+	// nextE.httpsBindAddrs() matches retained m.cur.httpsBindAddrs() but
+	// differs from prevHTTPSDesiredAddrs), so api.Server resets
+	// tlsDesiredConfigured/httpsDesiredAddrs/httpsBindHosts cleanly without
+	// bouncing any already-serving leg.
+	prevHTTPSDesired := m.httpsDesired
+	prevHTTPSDesiredAddrs := m.httpsDesiredAddrs
+	m.recordHTTPSDesiredLocked(next, nextE)
+	_, httpsLivePre := m.srv.ServingLegAddrs()
+	if next.TLS != m.cur.tls ||
+		next.TLS != prevHTTPSDesired ||
+		(!next.TLS && len(httpsLivePre) > 0) ||
+		!mgmtAddrsEqual(nextE.httpsBindAddrs(), m.cur.httpsBindAddrs()) ||
+		!mgmtAddrsEqual(nextE.httpsBindAddrs(), prevHTTPSDesiredAddrs) ||
+		next.HTTPSBindDegraded != m.cur.httpsDegraded ||
+		scopeChanged || httpsVRFStale ||
+		(next.TLS && !m.srv.HTTPSServing()) {
 		hErr := m.srv.ReconcileHTTPSAddrs(next.TLS, nextE.httpsBindAddrs())
 		m.syncCurFromLiveLocked(next)
 		if hErr != nil {
