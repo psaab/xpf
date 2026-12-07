@@ -66,6 +66,7 @@ func natPoolAlarmInapplicableWarnings(cfg *Config) []string {
 	// was never going to be evaluated for a different reason, which is a less
 	// useful sentence.
 	referenced := NATPoolAlarmReferencedPools(cfg)
+	detRefs := DeterministicPoolReferences(cfg)
 	var out []string
 	for _, name := range sortedReferencedPoolRefs(referenced) {
 		ref := referenced[name]
@@ -73,14 +74,15 @@ func natPoolAlarmInapplicableWarnings(cfg *Config) []string {
 		if !ok || p == nil {
 			continue
 		}
-		// #9902 F-026: deterministic FIRST. The old shape (address-only
-		// filter, then a deterministic skip) made the deterministic arm
-		// unreachable behind the `!PortNoTranslation` gate for
-		// deterministic+port-bearing pools — the class this sentence is
-		// about. A deterministic+address-only pool reports the
-		// deterministic sentence only (the block structure, not the port
-		// mode, is the operative cause).
-		if p.Deterministic != nil {
+		// #9902 F-026 / #19446: emit the deterministic advisory ONLY when the
+		// pool's deterministic configuration is actually enforced by the
+		// userspace dataplane (DeterministicPoolEnforcedWithRef). An
+		// unenforceable deterministic pool — such as an IPv4-host deterministic
+		// pool referenced only by NAT64 (round-robin PAT) or a leniently-loaded
+		// `port no-translation` + `port deterministic` pool (address-only per
+		// #15675) — must not contradict the #4559 advisory by claiming per-block
+		// deterministic enforcement.
+		if DeterministicPoolEnforcedWithRef(p, detRefs[name]) {
 			out = append(out, fmt.Sprintf(
 				"security nat source pool %q is deterministic (per-subscriber "+
 					"blocks), so the configured `pool-utilization-alarm "+

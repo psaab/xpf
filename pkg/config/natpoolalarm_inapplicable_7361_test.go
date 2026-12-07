@@ -143,24 +143,19 @@ func TestAdvisoryReachesValidateConfig7361(t *testing.T) {
 	}
 }
 
-// DETERMINISTIC pools measure only a partial signal (#9902 F-026, narrowed by
-// the #9896 fold 2): the ports leg is excluded — aggregate utilization cannot
-// predict per-block exhaustion — while the tracked-flow leg fires for this
-// class. They get their OWN sentence — never the address-only one, even when
-// the pool is ALSO address-only (the block structure, not the port mode, is
-// the operative cause). Silence about a threshold that fires only partially
-// is the harm #7361 exists to end, and it applies to this class identically.
+// DETERMINISTIC + ADDRESS-ONLY (#9902 updated for #15675/#19446): `#15675`
+// made `port no-translation` and `port deterministic` mutually exclusive at
+// strict commit and suppressed deterministic wire fields on lenient load
+// (nat_source.go:645), so the dataplane runs address-only (`port
+// no-translation`), NOT deterministic blocks. `natPoolAlarmInapplicableWarnings`
+// therefore emits the truthful address-only sentence rather than contradicting
+// the #4559 accepted-but-not-enforced advisory; genuine deterministic pools are
+// pinned by TestDeterministicPortBearingPoolWarns9902 below.
 func TestDeterministicPoolFlagged9902(t *testing.T) {
 	w := warnFor7361(t,
 		"set security nat source pool det address 203.0.113.40",
 		"set security nat source pool det port no-translation",
 		"set security nat source pool det address-persistent",
-		// The deterministic config lives under `port deterministic ...`, not a
-		// bare `deterministic`. The first version of this fixture used the bare
-		// path, never set pool.Deterministic, and so asserted the skip against a
-		// pool that was not deterministic at all — it failed loudly, which is
-		// the good direction, but it is the same class as any fixture that does
-		// not reach the condition it names.
 		"set security nat source pool det port deterministic block-size 64",
 		"set security nat source pool det port deterministic host address 10.0.0.0/28",
 		"set security nat source rule-set rs from zone trust",
@@ -176,13 +171,13 @@ func TestDeterministicPoolFlagged9902(t *testing.T) {
 		}
 	}
 	if len(flagged) != 1 {
-		t.Fatalf("expected exactly one advisory for the deterministic pool, got %d: %v", len(flagged), w)
+		t.Fatalf("expected exactly one advisory for the lenient det+no-translation pool, got %d: %v", len(flagged), w)
 	}
-	if !strings.Contains(flagged[0], "cannot predict per-block exhaustion") {
-		t.Errorf("deterministic pool must get the deterministic sentence, got: %s", flagged[0])
+	if !strings.Contains(flagged[0], "port no-translation") {
+		t.Errorf("lenient det+no-translation pool runs address-only (#15675/#19446) and must get the address-only sentence, got: %s", flagged[0])
 	}
-	if strings.Contains(flagged[0], "no-translation") {
-		t.Errorf("deterministic+address-only pool must not get the address-only sentence, got: %s", flagged[0])
+	if strings.Contains(flagged[0], "cannot predict per-block exhaustion") {
+		t.Errorf("lenient det+no-translation pool must not claim deterministic per-block enforcement, got: %s", flagged[0])
 	}
 }
 
@@ -192,7 +187,7 @@ func TestDeterministicPoolFlagged9902(t *testing.T) {
 func TestDeterministicPortBearingPoolWarns9902(t *testing.T) {
 	w := warnFor7361(t,
 		"set security nat source pool detpb address 203.0.113.41",
-		"set security nat source pool detpb port range 1024 65535",
+		"set security nat source pool detpb port range 1024 to 65535",
 		"set security nat source pool detpb port deterministic block-size 64",
 		"set security nat source pool detpb port deterministic host address 10.0.0.0/28",
 		"set security nat source rule-set rs from zone trust",

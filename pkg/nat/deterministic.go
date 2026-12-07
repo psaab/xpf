@@ -36,7 +36,6 @@ import (
 	"net"
 	"net/netip"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -214,14 +213,14 @@ func LookupForward(view AppliedView, poolName, host string) (*ForwardResult, *Lo
 		return nil, lerrf(ErrCodeMalformedInput, "unparseable subscriber address %q", host)
 	}
 	ip := net.ParseIP(trimmed)
-	nat64Refs := nat64ReferencedPools(cfg)
+	refs := config.DeterministicPoolReferences(cfg)
 
 	if poolName != "" {
 		pool, ok := cfg.Security.NAT.SourcePools[poolName]
 		if !ok || pool == nil {
 			return nil, lerrf(ErrCodeUnknownPool, "no source NAT pool named %q in the applied configuration", poolName)
 		}
-		p, perr := poolParams(pool, nat64Refs[poolName])
+		p, perr := poolParamsWithRef(pool, refs[poolName])
 		if perr != nil {
 			return nil, perr
 		}
@@ -232,7 +231,7 @@ func LookupForward(view AppliedView, poolName, host string) (*ForwardResult, *Lo
 	var matched []string
 	var lastNonMatch *LookupError
 	for _, name := range sortedDeterministicPoolNames(cfg) {
-		p, perr := poolParams(cfg.Security.NAT.SourcePools[name], nat64Refs[name])
+		p, perr := poolParamsWithRef(cfg.Security.NAT.SourcePools[name], refs[name])
 		if perr != nil {
 			continue
 		}
@@ -279,14 +278,14 @@ func LookupReverse(view AppliedView, poolName, natIP string, natPort uint16) (*R
 	if natPort == 0 {
 		return nil, lerrf(ErrCodeMalformedInput, "translated port must be 1-65535")
 	}
-	nat64Refs := nat64ReferencedPools(cfg)
+	refs := config.DeterministicPoolReferences(cfg)
 
 	if poolName != "" {
 		pool, ok := cfg.Security.NAT.SourcePools[poolName]
 		if !ok || pool == nil {
 			return nil, lerrf(ErrCodeUnknownPool, "no source NAT pool named %q in the applied configuration", poolName)
 		}
-		p, perr := poolParams(pool, nat64Refs[poolName])
+		p, perr := poolParamsWithRef(pool, refs[poolName])
 		if perr != nil {
 			return nil, perr
 		}
@@ -296,7 +295,7 @@ func LookupReverse(view AppliedView, poolName, natIP string, natPort uint16) (*R
 	var results []*ReverseResult
 	var matched []string
 	for _, name := range sortedDeterministicPoolNames(cfg) {
-		p, perr := poolParams(cfg.Security.NAT.SourcePools[name], nat64Refs[name])
+		p, perr := poolParamsWithRef(cfg.Security.NAT.SourcePools[name], refs[name])
 		if perr != nil {
 			continue
 		}
@@ -343,62 +342,23 @@ func sortedDeterministicPoolNames(cfg *config.Config) []string {
 	return names
 }
 
-// nat64ReferencedPools records the source pools whose deterministic IPv6
-// subscriber mappings are actually activated by the applied NAT64 rules.
-// An IPv6 deterministic stanza on an unreferenced source pool remains a
-// round-robin pool in the dataplane and must not be exposed as deterministic
-// by this forensic readback API.
-func nat64ReferencedPools(cfg *config.Config) map[string]bool {
-	refs := make(map[string]bool)
-	if cfg == nil {
-		return refs
-	}
-	for _, rs := range cfg.Security.NAT.NAT64 {
-		// Count a pool as deterministically enforced only when the referencing
-		// rule is one the dataplane actually installs. buildNAT64Snapshots
-		// (pkg/dataplane/userspace/nat64.go) drops a rule with an empty prefix,
-		// and userspace-dp/src/nat64/state.rs (parse_nat64_rule) skips any rule whose prefix is not
-		// EXACTLY `<ipv6>/96` (the RFC 6052 well-known/network-specific prefix
-		// this build supports). A rule with an empty, non-/96, or unparseable
-		// prefix installs nothing, so its source pool's IPv6 subscribers are
-		// never mapped — exposing them as deterministic would confidently
-		// report a translation the dataplane does not perform (#5794 forensic
-		// accuracy). A bare reference (pre-fold) over-reported these.
-		if rs != nil && rs.SourcePool != "" && nat64PrefixInstallable(rs.Prefix) {
-			refs[rs.SourcePool] = true
-		}
-	}
-	return refs
-}
-
-// nat64PrefixInstallable mirrors the NAT64 rule-prefix gate in
-// userspace-dp/src/nat64/state.rs (parse_nat64_rule): a rule installs only when its prefix splits on
-// '/' into EXACTLY two parts, the mask parses as 96, and the address parses as
-// an IPv6 (not IPv4-mapped) address. An empty prefix, a missing/extra slash, a
-// non-/96 mask, or an unparseable address makes the dataplane skip the whole
-// rule, so the referenced pool is not deterministically enforced.
-func nat64PrefixInstallable(prefix string) bool {
-	parts := strings.Split(prefix, "/")
-	if len(parts) != 2 {
-		return false
-	}
-	if n, err := strconv.Atoi(parts[1]); err != nil || n != 96 {
-		return false
-	}
-	// Colon-strict Go/Rust-parity classification (never To4()): Rust
-	// Ipv6Addr::from_str accepts an IPv4-mapped literal such as
-	// ::ffff:192.0.2.1/96, so the reference gate must too — To4() would
-	// wrongly reject it and report the pool unreferenced while the dataplane
-	// installs the rule (a false-negative divergence).
-	return config.NATAddrFamily(parts[0]) == "v6"
-}
-
 // poolParams resolves a source pool's deterministic block-allocation
-// parameters. It mirrors deterministicSourceNATFields (mode 1) and
+// parameters using a simple NAT64-referenced boolean for direct pool-level
+// helpers and parity checks. Applied-view lookups call poolParamsWithRef with
+// config.DeterministicPoolReferences(cfg) (#19446).
+func poolParams(pool *config.NATPool, nat64Referenced bool) (detParams, *LookupError) {
+	return poolParamsWithRef(pool, config.DeterministicPoolRefState{
+		NAT64Any:         nat64Referenced,
+		NAT64Installable: nat64Referenced,
+	})
+}
+
+// poolParamsWithRef resolves a source pool's deterministic block-allocation
+// parameters under ref. It mirrors deterministicSourceNATFields (mode 1) and
 // deterministicNAT64V6Fields (mode 2) in pkg/dataplane/userspace, and the
 // Rust allocator's DeterministicV4 / DeterministicV6, so the lookup and the
 // enforced dataplane mapping stay identical.
-func poolParams(pool *config.NATPool, nat64Referenced bool) (detParams, *LookupError) {
+func poolParamsWithRef(pool *config.NATPool, ref config.DeterministicPoolRefState) (detParams, *LookupError) {
 	var p detParams
 	if pool == nil || pool.Deterministic == nil {
 		return p, lerrf(ErrCodeNotDeterministic, "pool has no deterministic port allocation configured")
@@ -441,6 +401,20 @@ func poolParams(pool *config.NATPool, nat64Referenced bool) (detParams, *LookupE
 
 	switch mode {
 	case ModeV4:
+		// #19446: an IPv4-host deterministic pool cannot drive NAT64 IPv6
+		// subscribers; buildNAT64SnapshotsWithFeeds drops the deterministic
+		// fields and Rust falls back to round-robin PAT over the pool. Refuse
+		// forensic attribution whenever an installable NAT64 rule uses the
+		// pool (NAT64-only or dual-referenced on lenient load) or when the
+		// pool is referenced only by NAT64.
+		if ref.NAT64Installable {
+			return p, lerrf(ErrCodeNotDeterministic,
+				"pool has an IPv4 deterministic host address but is referenced by an installed NAT64 rule; NAT64 translations are round-robin, not deterministic")
+		}
+		if ref.NAT64Any && !ref.SNAT {
+			return p, lerrf(ErrCodeNotDeterministic,
+				"pool has an IPv4 deterministic host address but is referenced only by a NAT64 rule-set; NAT64 cannot enforce IPv4-host deterministic mappings")
+		}
 		// Mode 1: IPv4 subscriber. Uses the pool's own port range.
 		portLow, portHigh, ok := poolPortRangeV4(pool)
 		if !ok {
@@ -474,9 +448,13 @@ func poolParams(pool *config.NATPool, nat64Referenced bool) (detParams, *LookupE
 		// (#15283, default 1024-65535); the subscriber count is
 		// pool-bounded (len(pool) * blocks_per_ip), matching the Rust
 		// Nat64Prefix build.
-		if !nat64Referenced {
+		if !ref.NAT64Installable {
 			return p, lerrf(ErrCodeNotDeterministic,
 				"pool is not referenced by a NAT64 rule; translations are round-robin, not deterministic")
+		}
+		if ref.SNAT {
+			return p, lerrf(ErrCodeNotDeterministic,
+				"pool has an IPv6 deterministic host address but is also referenced by a source-NAT rule; source-NAT translations are round-robin, breaking deterministic exclusivity")
 		}
 		portLow, portHigh, ok := poolPortRangeV4(pool)
 		if !ok {

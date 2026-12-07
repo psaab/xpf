@@ -61,6 +61,7 @@ func (c *xpfCollector) collectNATPoolMetrics(ch chan<- prometheus.Metric, dp api
 			runtimePools = v.SourceNATPools
 		}
 	}
+	detRefs := config.DeterministicPoolReferences(cfg)
 	for name, pool := range cfg.Security.NAT.SourcePools {
 		if pool == nil {
 			// Tolerant restore and HA peer-sync may preserve nil map values.
@@ -127,7 +128,12 @@ func (c *xpfCollector) collectNATPoolMetrics(ch chan<- prometheus.Metric, dp api
 					float64(rp.UsedPorts), name)
 			}
 		}
-		if pool.Deterministic != nil {
+		// #19446: publish deterministic info and block-utilization gauges only
+		// when the pool is usable (neither config-refused nor runtime-quarantined)
+		// and its deterministic configuration is actively enforceable by the
+		// userspace dataplane (e.g., not an IPv4-host pool wired to a nat64
+		// rule-set, which falls back to round-robin PAT).
+		if unusable == "" && config.DeterministicPoolEnforcedWithRef(pool, detRefs[name]) {
 			c.emitConstMetric(ch, c.natPoolDeterministicInfo, prometheus.GaugeValue,
 				1.0, name,
 				strconv.Itoa(pool.Deterministic.BlockSize),

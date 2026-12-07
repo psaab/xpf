@@ -356,6 +356,7 @@ func (m *Monitor) evaluate() {
 	// snapshot — iterating SourcePools directly would HOLD its alarm forever
 	// (the prune never fires).
 	referenced := config.NATPoolAlarmReferencedPools(cfg)
+	detRefs := config.DeterministicPoolReferences(cfg)
 
 	eligible := map[string]bool{}
 	for poolName, ref := range referenced {
@@ -388,8 +389,13 @@ func (m *Monitor) evaluate() {
 		// first packet and never clears. The tracked-flow leg has no such
 		// pathology: live/max is monotonic in the resource that actually
 		// refuses.
+		// #19446: exclude the ports leg as deterministic ONLY when the
+		// dataplane actively enforces deterministic blocks for this pool
+		// (e.g., a NAT64-only IPv4-host deterministic pool falls back to
+		// round-robin PAT and still measures real port utilization).
+		detEnforced := config.DeterministicPoolEnforcedWithRef(p, detRefs[poolName])
 		addrOnly := p.PortNoTranslation && ref.SNAT
-		flowOnly := p.Deterministic != nil || addrOnly
+		flowOnly := detEnforced || addrOnly
 		eligible[poolName] = true
 		if !flowOnly {
 			// Port-bearing PAT pools are structurally measurable; a
@@ -466,7 +472,7 @@ func (m *Monitor) evaluate() {
 			// did not fall below the threshold, the measurement is gone).
 			// The monitor keeps no measurability history to tell a convert
 			// from a flap, and the convert contract is the pinned one.
-			if p.Deterministic != nil {
+			if detEnforced {
 				m.clear(poolName, "utilization no longer measurable", nil)
 				m.markInapplicable(poolName, "deterministic pool (per-subscriber blocks): "+
 					"aggregate port utilization cannot predict per-block exhaustion, "+

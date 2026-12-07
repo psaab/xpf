@@ -1433,6 +1433,7 @@ func validateSourceNATDeterministicStrict(cfg *Config) error {
 		return nil
 	}
 	pools := cfg.Security.NAT.SourcePools
+	refs := DeterministicPoolReferences(cfg)
 	names := make([]string, 0, len(pools))
 	for name := range pools {
 		names = append(names, name)
@@ -1460,7 +1461,7 @@ func validateSourceNATDeterministicStrict(cfg *Config) error {
 		if det.HostAddress == "" {
 			return fmt.Errorf("pool %q: deterministic host address required", pool.Name)
 		}
-		_, hostNet, err := net.ParseCIDR(det.HostAddress)
+		ip, hostNet, err := net.ParseCIDR(det.HostAddress)
 		if err != nil {
 			return fmt.Errorf("pool %q: invalid host address %q: %w", pool.Name, det.HostAddress, err)
 		}
@@ -1490,6 +1491,9 @@ func validateSourceNATDeterministicStrict(cfg *Config) error {
 		}
 
 		if bits == 128 {
+			if ip.To4() != nil {
+				return fmt.Errorf("pool %q: IPv4-mapped IPv6 deterministic host address %q is not supported; use a native IPv4 CIDR for mode 1 or a native IPv6 /32 or /64 prefix for NAPT64 (#19446)", pool.Name, det.HostAddress)
+			}
 			if ones != 32 && ones != 64 {
 				return fmt.Errorf("pool %q: IPv6 host prefix must be /32 or /64, got /%d", pool.Name, ones)
 			}
@@ -1507,6 +1511,16 @@ func validateSourceNATDeterministicStrict(cfg *Config) error {
 			// than misreporting it as a capacity shortfall).
 			if ones == 0 {
 				return fmt.Errorf("pool %q: IPv4 deterministic host prefix /0 (%s) is not enforceable: the subscriber count (2^32) exceeds the 32-bit deterministic host range, so the dataplane would silently fall back to round-robin PAT; configure a /1 or narrower host prefix", pool.Name, det.HostAddress)
+			}
+			// #19446: an IPv4-host deterministic pool (mode 1) cannot drive
+			// NAT64 IPv6 subscribers — buildNAT64SnapshotsWithFeeds rejects
+			// IPv4 hosts in deterministicNAT64V6Fields and Rust
+			// build_deterministic_v6 falls back to round-robin PAT over the
+			// pool. Reject referencing it from any `security nat nat64`
+			// rule-set on strict commit (downgraded to a warning on lenient
+			// load so persisted configs still boot).
+			if ref := refs[name]; ref.NAT64Any {
+				return fmt.Errorf("pool %q: IPv4 deterministic host address %s cannot be used by security nat nat64 rule-set %q: NAT64 translates IPv6 subscribers and would silently fall back to round-robin PAT; configure an IPv6 /32 or /64 deterministic host prefix for NAPT64 or use a non-deterministic pool for nat64 (#19446)", pool.Name, det.HostAddress, ref.FirstNAT64RuleSet)
 			}
 			hostCount := uint64(1) << uint(bits-ones)
 			if totalBlocks < hostCount {
