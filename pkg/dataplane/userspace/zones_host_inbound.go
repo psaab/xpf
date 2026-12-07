@@ -637,6 +637,7 @@ func buildZoneHostInboundViewsFromSnaps(cfg *config.Config, snaps []InterfaceSna
 	// The VIP is added to its interface's EFFECTIVE-token group (#3362), so a VIP
 	// on an overridden interface is scoped by that interface's override.
 	zoneByIface := buildInterfaceZoneMap(cfg)
+	rethToPhys := cfg.RethToPhysical()
 	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for n := range cfg.Interfaces.Interfaces {
 		ifNames = append(ifNames, n)
@@ -644,7 +645,7 @@ func buildZoneHostInboundViewsFromSnaps(cfg *config.Config, snaps []InterfaceSna
 	sort.Strings(ifNames)
 	for _, ifName := range ifNames {
 		iface := cfg.Interfaces.Interfaces[ifName]
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		unitNums := make([]int, 0, len(iface.Units))
@@ -1106,6 +1107,7 @@ func buildUnzonedHostInboundAddrsFromSnaps(cfg *config.Config, snaps []Interface
 	// bindings; zoneByIface is the authoritative unzoned test, and a VIP
 	// co-owned by a surviving zoned unit is subtracted via addUnzoned.
 	{
+		rethToPhys := cfg.RethToPhysical()
 		ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
 		for name := range cfg.Interfaces.Interfaces {
 			ifNames = append(ifNames, name)
@@ -1113,7 +1115,7 @@ func buildUnzonedHostInboundAddrsFromSnaps(cfg *config.Config, snaps []Interface
 		sort.Strings(ifNames)
 		for _, ifName := range ifNames {
 			iface := cfg.Interfaces.Interfaces[ifName]
-			if iface == nil || iface.Disable {
+			if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 				continue
 			}
 			unitNums := make([]int, 0, len(iface.Units))
@@ -1223,6 +1225,7 @@ func BuildUnzonedDHCPUnleasedNetdevs(cfg *config.Config, snaps []InterfaceSnapsh
 	}
 	seenV4 := map[string]bool{}
 	seenV6 := map[string]bool{}
+	rethToPhys := cfg.RethToPhysical()
 	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for n := range cfg.Interfaces.Interfaces {
 		ifNames = append(ifNames, n)
@@ -1230,7 +1233,7 @@ func BuildUnzonedDHCPUnleasedNetdevs(cfg *config.Config, snaps []InterfaceSnapsh
 	sort.Strings(ifNames)
 	for _, ifName := range ifNames {
 		iface := cfg.Interfaces.Interfaces[ifName]
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		unitNums := make([]int, 0, len(iface.Units))
@@ -1406,8 +1409,9 @@ func buildUnzonedVRFDHCPBackstops(cfg *config.Config, snaps []InterfaceSnapshot)
 		}
 	}
 	seenV4, seenV6 := map[string]bool{}, map[string]bool{}
+	rethToPhys := cfg.RethToPhysical()
 	for ifName, iface := range cfg.Interfaces.Interfaces {
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		for number, unit := range iface.Units {
@@ -1453,6 +1457,7 @@ func buildZonedDHCPHostInboundBackstopNetdevs(cfg *config.Config) (HostInboundDH
 	seenV4, seenV6, seenVRFV4, seenVRFV6 := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	seenAdmitV6, seenVRFAdmitV6 := map[string]bool{}, map[string]bool{}
 	deniedDevices := map[string]bool{}
+	rethToPhys := cfg.RethToPhysical()
 	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for name := range cfg.Interfaces.Interfaces {
 		ifNames = append(ifNames, name)
@@ -1460,7 +1465,7 @@ func buildZonedDHCPHostInboundBackstopNetdevs(cfg *config.Config) (HostInboundDH
 	sort.Strings(ifNames)
 	for _, ifName := range ifNames {
 		iface := cfg.Interfaces.Interfaces[ifName]
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		unitNums := make([]int, 0, len(iface.Units))
@@ -1661,6 +1666,7 @@ func forEachFirewallLocalAddrFromSnaps(cfg *config.Config, snaps []InterfaceSnap
 	// of the RG master only, so on the backup node the snapshot above misses it
 	// (#3172). This walk is not restricted to ZONED units: a VIP on an unzoned
 	// interface is still a firewall-local address.
+	rethToPhys := cfg.RethToPhysical()
 	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for n := range cfg.Interfaces.Interfaces {
 		ifNames = append(ifNames, n)
@@ -1668,7 +1674,7 @@ func forEachFirewallLocalAddrFromSnaps(cfg *config.Config, snaps []InterfaceSnap
 	sort.Strings(ifNames)
 	for _, ifName := range ifNames {
 		iface := cfg.Interfaces.Interfaces[ifName]
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		unitNums := make([]int, 0, len(iface.Units))

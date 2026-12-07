@@ -409,10 +409,11 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 		domain    uint32
 		ambiguous bool
 	}
+	rethToPhys := cfg.RethToPhysical()
 	sharedNetdevClaims := make(map[string]sharedNetdevClaim)
 	for _, ownerName := range names {
 		ownerIface := cfg.Interfaces.Interfaces[ownerName]
-		if ownerIface == nil || ownerIface.Disable {
+		if ownerIface == nil || rethEffectiveDisabled(cfg, ownerName, ownerIface, rethToPhys) {
 			continue
 		}
 		unitNums := make([]int, 0, len(ownerIface.Units))
@@ -452,6 +453,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 		linuxName := snapshotLinuxName(cfg, name, iface, nil)
 		ifindex, mtu, hardwareAddr, addresses := buildLinkSnapshot(linuxName)
 		addresses = leftovers.filterLive(ifindex, linuxName, addresses)
+		ifaceDisabled := rethEffectiveDisabled(cfg, name, iface, rethToPhys)
 		// #14575: a unit-disabled unit 0 collapses onto this base netdev, so
 		// its disable suppresses the base row's addresses too (interface-level
 		// Disable already does). Other units keep their own rows below.
@@ -459,7 +461,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 		if u0, ok := iface.Units[0]; ok && u0 != nil && u0.Disable {
 			unit0Disabled = true
 		}
-		if iface.Disable || unit0Disabled {
+		if ifaceDisabled || unit0Disabled {
 			addresses = nil
 		}
 		// Use the interface's own RG, or inherit from RETH parent.
@@ -509,7 +511,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				}
 			}
 		}
-		if baseRoutingDomain == 0 && !iface.Disable {
+		if baseRoutingDomain == 0 && !ifaceDisabled {
 			if claim, ok := sharedNetdevClaims[linuxName]; ok && !claim.ambiguous {
 				baseRoutingInstance = claim.instance
 				baseRoutingDomain = claim.domain
@@ -534,7 +536,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 		// NOT overlaid here: that unit's own row carries the marker
 		// and the helper's designated-wins merge honours it without
 		// rewriting a foreign interface's row.
-		if u0, ok := iface.Units[0]; ok && u0 != nil && !iface.Disable && !u0.Disable &&
+		if u0, ok := iface.Units[0]; ok && u0 != nil && !ifaceDisabled && !u0.Disable &&
 			snapshotLinuxName(cfg, name, iface, u0) == linuxName {
 			for _, primary := range []string{u0.PrimaryAddressForFamily(false), u0.PrimaryAddressForFamily(true)} {
 				if primary == "" {
@@ -563,7 +565,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 			ParentLinuxName: "",
 			NativeVLANID:    iface.NativeVlanID,
 			Ifindex:         ifindex,
-			AdminDisabled:   baseRowAdminDisabled(cfg, name, iface, linuxName),
+			AdminDisabled:   baseRowAdminDisabledWithReth(cfg, name, iface, linuxName, rethToPhys),
 			ParentIfindex:   0,
 			RXQueues:        userspaceRXQueueCountFn(linuxName),
 			VLANID:          0,
@@ -644,7 +646,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				}
 			}
 			addresses = mergeInterfaceAddressSnapshots(addresses, buildConfiguredAddressSnapshots(unit.Addresses, unit.PrimaryAddressForFamily(false), unit.PrimaryAddressForFamily(true)))
-			if iface.Disable || unit.Disable {
+			if ifaceDisabled || unit.Disable {
 				addresses = nil
 			}
 			out = append(out, InterfaceSnapshot{
@@ -656,7 +658,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				LinuxName:                 linuxUnit,
 				ParentLinuxName:           parentLinux,
 				Ifindex:                   ifindex,
-				AdminDisabled:             iface.Disable || unit.Disable,
+				AdminDisabled:             ifaceDisabled || unit.Disable,
 				ParentIfindex:             parentIfindex,
 				LogicalOnly:               logicalOnly,
 				RXQueues:                  rxQueues,
@@ -1167,17 +1169,51 @@ func snapshotLinuxName(cfg *config.Config, ifName string, iface *config.Interfac
 	return config.LinuxIfName(ifName)
 }
 
-// baseRowAdminDisabled is a base row's AdminDisabled: the interface's own
-// `disable`, or a disabled unit 0 that collapses onto the same netdev (#14575;
-// a VLAN-tagged unit 0 has its own netdev and does not). Structural attach
-// admission refuses such an owner (refreshStructuralAttachAdmission). The
-// #19110 missing-data-member readiness uses this same rule, so a member the
-// attach paths refuse is never a readiness blocker.
-func baseRowAdminDisabled(cfg *config.Config, name string, iface *config.InterfaceConfig, linuxName string) bool {
+// rethEffectiveDisabled reports whether iface or its paired RETH/local-member
+// stanza is administratively disabled (#19478), matching the dataplane compiler's
+// logical-OR rule across both live actuators and systemd-networkd.
+func rethEffectiveDisabled(cfg *config.Config, name string, iface *config.InterfaceConfig, rethToPhys map[string]string) bool {
 	if iface == nil {
 		return false
 	}
 	if iface.Disable {
+		return true
+	}
+	if cfg == nil || cfg.Interfaces.Interfaces == nil {
+		return false
+	}
+	if iface.RedundantParent != "" {
+		if reth := cfg.Interfaces.Interfaces[iface.RedundantParent]; reth != nil && reth.Disable {
+			return true
+		}
+	}
+	if rethToPhys == nil {
+		rethToPhys = cfg.RethToPhysical()
+	}
+	if physName, ok := rethToPhys[name]; ok {
+		if member := cfg.Interfaces.Interfaces[physName]; member != nil && member.Disable {
+			return true
+		}
+	}
+	return false
+}
+
+// baseRowAdminDisabled is a base row's AdminDisabled: the interface's own
+// `disable`, its paired RETH/local-member `disable` (#19478), or a disabled
+// unit 0 that collapses onto the same netdev (#14575; a VLAN-tagged unit 0 has
+// its own netdev and does not). Structural attach admission refuses such an
+// owner (refreshStructuralAttachAdmission). The #19110 missing-data-member
+// readiness uses this same rule, so a member the attach paths refuse is never
+// a readiness blocker.
+func baseRowAdminDisabled(cfg *config.Config, name string, iface *config.InterfaceConfig, linuxName string) bool {
+	return baseRowAdminDisabledWithReth(cfg, name, iface, linuxName, nil)
+}
+
+func baseRowAdminDisabledWithReth(cfg *config.Config, name string, iface *config.InterfaceConfig, linuxName string, rethToPhys map[string]string) bool {
+	if iface == nil {
+		return false
+	}
+	if rethEffectiveDisabled(cfg, name, iface, rethToPhys) {
 		return true
 	}
 	u0, ok := iface.Units[0]

@@ -83,6 +83,9 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 	if d.cluster != nil && cfg.Chassis.Cluster != nil && d.dataplane() != nil {
 		cc := cfg.Chassis.Cluster
 		for rethName, physName := range rethToPhys {
+			if rethMemberAdminDisabled(cfg, rethName, physName) {
+				continue
+			}
 			rethRG, owned := rethRGOwners[rethName]
 			if !owned || rethRG <= 0 {
 				continue
@@ -485,6 +488,9 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 		// rollback of a prepare whose cycle then aborted.
 
 		for rethName, physName := range rethToPhys {
+			if rethMemberAdminDisabled(cfg, rethName, physName) {
+				continue
+			}
 			rethRG, owned := rethRGOwners[rethName]
 			if !owned || rethRG <= 0 {
 				continue
@@ -1039,6 +1045,23 @@ func (d *Daemon) finishRethMemberLinkTailWithConfig(cfg *config.Config, linuxNam
 	}
 	d.renewLinkCycleLease()
 	return tagStripErr
+}
+
+// rethMemberAdminDisabled reports whether either the RETH stanza or its local
+// physical member stanza is administratively disabled (#19478). Disabled
+// members stay down with no XDP attached and must never be cycled/upped by
+// RETH MAC programming or defer AF_XDP worker startup.
+func rethMemberAdminDisabled(cfg *config.Config, rethName, physName string) bool {
+	if cfg == nil || cfg.Interfaces.Interfaces == nil {
+		return false
+	}
+	if rethCfg := cfg.Interfaces.Interfaces[rethName]; rethCfg != nil && rethCfg.Disable {
+		return true
+	}
+	if memberCfg := cfg.Interfaces.Interfaces[physName]; memberCfg != nil && memberCfg.Disable {
+		return true
+	}
+	return false
 }
 
 func rethMemberRxVlanExempt(cfg *config.Config, linuxName string, rethCfg *config.InterfaceConfig) bool {

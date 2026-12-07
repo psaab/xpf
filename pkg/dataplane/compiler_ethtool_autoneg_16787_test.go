@@ -23,11 +23,15 @@ import (
 func ethtoolRecorder16787(t *testing.T, failOn func(args []string) error) *[][]string {
 	t.Helper()
 	oldRegistryPath := configstore.EthtoolForcedRegistryPath
-	configstore.EthtoolForcedRegistryPath = filepath.Join(t.TempDir(), "state", "ethtool-forced.json")
+	oldLinkDir := ethtoolLinkDir
+	tmpDir := t.TempDir()
+	configstore.EthtoolForcedRegistryPath = filepath.Join(tmpDir, "state", "ethtool-forced.json")
+	ethtoolLinkDir = filepath.Join(tmpDir, "networkd")
 	resetEthtoolForcedForTest()
 	t.Cleanup(func() {
 		resetEthtoolForcedForTest()
 		configstore.EthtoolForcedRegistryPath = oldRegistryPath
+		ethtoolLinkDir = oldLinkDir
 	})
 	var calls [][]string
 	mockEthtool(t, func(args ...string) ([]byte, error) {

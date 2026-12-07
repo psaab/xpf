@@ -79,18 +79,27 @@ func CollectInstances(cfg *config.Config) []*Instance {
 	if cfg == nil {
 		return nil
 	}
+	rethToPhys := cfg.RethToPhysical()
 	var instances []*Instance
 	for _, ifName := range sortedIfNames(cfg) {
 		ifc := cfg.Interfaces.Interfaces[ifName]
-		// #16834: a disabled interface owns no address and must not run
-		// VRRP — the same premise #15763/#13149 use to drop its VIPs from
-		// every host-inbound drop scope. Without this gate the group
+		// #16834/#19478: a disabled interface (or a RETH whose local physical
+		// member is disabled on this node) owns no address and must not run
+		// standalone VRRP — the same premise #15763/#13149 use to drop its
+		// VIPs from every host-inbound drop scope. Without this gate the group
 		// still claims MASTER and installs its VIP on a down netdev, so
 		// the kernel input chain falls through to policy accept for
 		// VIP-destined host traffic (fail-open). CollectRethInstances
-		// already skips ifc.Disable (#16590).
+		// already skips ifc.Disable (#16590) and intentionally retains
+		// member-only disable so checkVIPReadinessForConfig detects link-down
+		// and fails over the RG to the healthy peer.
 		if ifc == nil || ifc.Disable {
 			continue
+		}
+		if physName, ok := rethToPhys[ifName]; ok {
+			if member := cfg.Interfaces.Interfaces[physName]; member != nil && member.Disable {
+				continue
+			}
 		}
 		unitNums := make([]int, 0, len(ifc.Units))
 		for unitNum := range ifc.Units {

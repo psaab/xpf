@@ -54,7 +54,7 @@ func hostInboundInterfaceAdminDisabled(cfg *config.Config, ref string) bool {
 	if ifc == nil {
 		return false
 	}
-	if ifc.Disable {
+	if rethEffectiveDisabled(cfg, s.Base, ifc, nil) {
 		return true
 	}
 	if !s.HasUnit {
@@ -107,9 +107,10 @@ func addresslessEnforcingZonesFromSnapshots(cfg *config.Config, snaps []Interfac
 	}
 	lifelines := hostInboundLifelineSet(cfg)
 	zoneByIface := buildInterfaceZoneMap(cfg)
+	rethToPhys := cfg.RethToPhysical()
 	dhcpIntent := make(map[string]bool)
 	for ifName, iface := range cfg.Interfaces.Interfaces {
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		for un, unit := range iface.Units {
@@ -309,6 +310,7 @@ func addresslessEnforcingInterfacesFromSnapshots(cfg *config.Config, snaps []Int
 			}
 		}
 	}
+	rethToPhys := cfg.RethToPhysical()
 	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for n := range cfg.Interfaces.Interfaces {
 		ifNames = append(ifNames, n)
@@ -316,7 +318,7 @@ func addresslessEnforcingInterfacesFromSnapshots(cfg *config.Config, snaps []Int
 	sort.Strings(ifNames)
 	for _, ifName := range ifNames {
 		iface := cfg.Interfaces.Interfaces[ifName]
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		for un, unit := range iface.Units {
@@ -346,7 +348,7 @@ func addresslessEnforcingInterfacesFromSnapshots(cfg *config.Config, snaps []Int
 	var out []AddresslessEnforcingInterface
 	for _, ifName := range ifNames {
 		iface := cfg.Interfaces.Interfaces[ifName]
-		if iface == nil || iface.Disable {
+		if iface == nil || rethEffectiveDisabled(cfg, ifName, iface, rethToPhys) {
 			continue
 		}
 		unitNums := make([]int, 0, len(iface.Units))

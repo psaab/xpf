@@ -1123,14 +1123,12 @@ func (st *zoneMapState) ensureBridgeDomainMemberVLANs(dp DataPlane, cfg *config.
 			result.recordUnarmedSurface(missingInterfaceRecord(m.physName, m.vlanID, "bridge-domain "+m.bridge, err))
 			continue
 		}
-		vlanDisabled := false
-		if dc, ok := cfg.Interfaces.Interfaces[m.cfgName]; ok && dc != nil {
-			if dc.Disable {
-				vlanDisabled = true
-			} else if du, ok := dc.Units[m.unitNum]; ok && du != nil && du.Disable {
-				vlanDisabled = true
-			}
+		memberCfg, effectiveCfg := rethStanzaPair(cfg, m.cfgName)
+		var unitCfg *config.InterfaceUnit
+		if effectiveCfg != nil {
+			unitCfg = effectiveCfg.Units[m.unitNum]
 		}
+		vlanDisabled := effectiveUnitDisabled(memberCfg, effectiveCfg, unitCfg)
 		subIfindex, vlanCreated, err := ensureVLANSubInterfaceFn(m.physName, m.vlanID, vlanDisabled)
 		if vlanCreated {
 			result.markHostMutated("created VLAN sub-interface")
@@ -1214,17 +1212,19 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		return nil
 	}
 
+	// #19478: resolve the single (memberCfg, effectiveCfg) stanza pair once so
+	// VLAN-child admin state, ethtool speed/duplex, and parent admin state all
+	// agree with buildInterfaceNetworkdModels.
+	memberCfg, effectiveCfg := rethStanzaPair(cfg, cfgName)
+
 	// #9845: a refused child MTU write, retried once after the parent write below.
 	var mtuRetry9845 *vlanMTUPending9845
 	if vlanID > 0 {
-		vlanDisabled := false
-		if dc, ok := cfg.Interfaces.Interfaces[cfgName]; ok && dc != nil {
-			if dc.Disable {
-				vlanDisabled = true
-			} else if du, ok := dc.Units[unitNum]; ok && du != nil && du.Disable {
-				vlanDisabled = true
-			}
+		var unitCfg *config.InterfaceUnit
+		if effectiveCfg != nil {
+			unitCfg = effectiveCfg.Units[unitNum]
 		}
+		vlanDisabled := effectiveUnitDisabled(memberCfg, effectiveCfg, unitCfg)
 		// VLAN sub-interface: create it, populate vlan_iface_map
 		subIfindex, vlanCreated, err := ensureVLANSubInterfaceFn(physName, vlanID, vlanDisabled)
 		if vlanCreated {
@@ -1294,20 +1294,20 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		var subPrimaryV4, subPrimaryV6 string
 		isDHCPSub := false
 		isReth := false
-		if ifCfg, ok := cfg.Interfaces.Interfaces[cfgName]; ok && ifCfg != nil {
-			if unit, ok := ifCfg.Units[unitNum]; ok && unit != nil {
-				// #14575: a unit-disabled unit reconciles to no addresses.
-				if !unit.Disable {
+		if effectiveCfg != nil {
+			if unit, ok := effectiveCfg.Units[unitNum]; ok && unit != nil {
+				// #14575/#16833/#17866/#19478: a disabled unit, parent
+				// interface, or RETH local member reconciles to no addresses
+				// and keeps no standalone VRRP VIPs.
+				if !vlanDisabled {
 					addrs = unit.Addresses
 					subPrimaryV4 = unit.PrimaryAddressForFamily(false)
 					subPrimaryV6 = unit.PrimaryAddressForFamily(true)
+					keepAddrs = interfaceUnitStandaloneVRRPVIPs(effectiveCfg, unit)
 				}
-				// #16833/#17866: only an enabled unit on an enabled
-				// interface can own standalone VRRP VIPs.
-				keepAddrs = interfaceUnitStandaloneVRRPVIPs(ifCfg, unit)
 				isDHCPSub = unit.DHCP || unitHasDHCPv6(unit)
 			}
-			if ifCfg.RedundancyGroup > 0 {
+			if effectiveCfg.RedundancyGroup > 0 {
 				isReth = true
 			}
 		}
@@ -1348,7 +1348,13 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		// nothing to delegate to, and the userspace dataplane never
 		// adjudicates it either (its ingress exclusion keys on the base
 		// name).
-		if class, ok := ControlPlaneNetdevNameClass(physName); ok {
+		if vlanDisabled {
+			if !st.attachedXDP[subIfindex] {
+				st.attachedXDP[subIfindex] = true
+				slog.Info("skipping XDP attachment for disabled VLAN sub-interface",
+					"name", subName, "ifindex", subIfindex)
+			}
+		} else if class, ok := ControlPlaneNetdevNameClass(physName); ok {
 			if !st.attachedXDP[subIfindex] {
 				st.attachedXDP[subIfindex] = true
 				result.recordUnarmedSurface(
@@ -1485,9 +1491,11 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 			retryVLANSubInterfaceMTU9845(result, mtuRetry9845)
 		}
 
-		// Apply interface speed/duplex via ethtool if configured
-		if ifCfg, ok := cfg.Interfaces.Interfaces[cfgName]; ok && ifCfg != nil {
-			result.applyEthtool(physName, ifCfg)
+		// Apply interface speed/duplex via ethtool using the unified RETH/member
+		// stanza of record (#19478: member authoritative, RETH fallback).
+		if memberCfg != nil || effectiveCfg != nil {
+			speed, duplex, _ := effectivePhysicalLinkLeaves(memberCfg, effectiveCfg)
+			result.applyEthtoolLeaves(physName, speed, duplex)
 		}
 
 		// Tune ring buffers and txqueuelen BEFORE XDP attachment
@@ -1510,7 +1518,7 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		// merely got a warning; a bool computed here would be a second place to
 		// get that judgement wrong.
 		var downErr error
-		if ifCfg, ok := cfg.Interfaces.Interfaces[cfgName]; ok && ifCfg != nil && ifCfg.Disable {
+		if effectiveInterfaceDisabled(memberCfg, effectiveCfg) {
 			isDisabled = true
 			if nlErr == nil {
 				if downErr = zoneLinkSetDownSeam(nl); downErr != nil {
@@ -1650,6 +1658,10 @@ func rethRecoveryExcludedNames(cfg *config.Config, previous map[string]struct{})
 // to result.ManagedInterfaces and names recorded in seen for dedup / the
 // unmanaged strip.
 func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, seen map[string]bool) {
+	// #19478: seed boot-applied forced .link modes before networkd.Apply can
+	// rewrite or remove 10-xpf-*.link files, even on configs with no zoned
+	// interfaces reaching applyEthtool.
+	ensureEthtoolForcedLoaded()
 	physPlans := planPhysDesired(cfg)
 
 	// Collect managed interface info for networkd config generation.
@@ -1925,6 +1937,9 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 			originalName = ""
 		}
 
+		ifaceDisabled := effectiveInterfaceDisabled(ifCfg, effectiveCfg)
+		linkSpeed, linkDuplex, linkDescription := effectivePhysicalLinkLeaves(ifCfg, effectiveCfg)
+
 		if effectiveCfg.TaggingEnabled() {
 			// VLAN parent: none of its tagged units' addresses, just rename. The
 			// exceptions are the addresses the parent carries itself:
@@ -1933,9 +1948,12 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 			// vlanParentVRRPSource) and, on a non-RETH parent, the real
 			// addresses of untagged units (#16795, untaggedUnitAddresses), which
 			// planPhysDesired installs on this device.
-			parentAddrs := vlanParentVRRPSource(effectiveCfg, isVRRPReth, clusterID, clusterNodeID)
-			if own := untaggedUnitAddressesFor(cfg, effectiveIfName, linuxName, effectiveCfg, isVRRPReth, physPlans, zonedUntaggedUnits(cfg, effectiveIfName, effectiveCfg)); len(own) > 0 {
-				parentAddrs = append(parentAddrs, own...)
+			var parentAddrs []string
+			if !ifaceDisabled {
+				parentAddrs = vlanParentVRRPSource(effectiveCfg, isVRRPReth, clusterID, clusterNodeID)
+				if own := untaggedUnitAddressesFor(cfg, effectiveIfName, linuxName, effectiveCfg, isVRRPReth, physPlans, zonedUntaggedUnits(cfg, effectiveIfName, effectiveCfg)); len(own) > 0 {
+					parentAddrs = append(parentAddrs, own...)
+				}
 			}
 			if !seen[linuxName] {
 				seen[linuxName] = true
@@ -1944,11 +1962,11 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					MACAddress:   mac,
 					OriginalName: originalName,
 					IsVLANParent: true,
-					Disable:      ifCfg.Disable,
-					Speed:        ifCfg.Speed,
-					Duplex:       ifCfg.Duplex,
+					Disable:      ifaceDisabled,
+					Speed:        linkSpeed,
+					Duplex:       linkDuplex,
 					MTU:          vlanParentMTU(effectiveCfg, linuxName, physPlans),
-					Description:  ifCfg.Description,
+					Description:  linkDescription,
 					VRFName:      mgmtVRFName,
 					// #9721: the advert source, plus KeepAddresses so a
 					// networkctl reload keeps the VIPs VRRP adds to this
@@ -1968,10 +1986,10 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					// real addresses, so the rendered addresses survive a
 					// reconfigure instead of being stripped as foreign.
 					// Tagged-only parents render exactly as before.
-					KeepAddresses: len(parentAddrs) > 0 || interfaceCarriesStandaloneVRRP(effectiveCfg),
+					KeepAddresses: !ifaceDisabled && (len(parentAddrs) > 0 || interfaceCarriesStandaloneVRRP(effectiveCfg)),
 					// #15061: an untagged standalone VIP is foreign (never
 					// rendered); a tagged-only parent keeps neither flag.
-					KeepForeignStatic: interfaceCarriesStandaloneVRRP(effectiveCfg),
+					KeepForeignStatic: !ifaceDisabled && interfaceCarriesStandaloneVRRP(effectiveCfg),
 				})
 			}
 			// VLAN sub-interfaces get their own .network file
@@ -1990,7 +2008,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 						if dhcpv6 {
 							iaTypes = unitDHCPv6IATypes(unit)
 						}
-						unitDisabled := unit != nil && unit.Disable
+						unitDisabled := effectiveUnitDisabled(ifCfg, effectiveCfg, unit)
 						if unitDisabled {
 							addrs, primaryAddr, primaryAddrV6, preferredAddr, preferredAddrV6 = nil, "", "", "", ""
 							dhcpv4, dhcpv6, iaTypes = false, false, nil
@@ -2014,8 +2032,8 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 							Disable:            unitDisabled,
 							MTU:                unit.MTU,
 							Description:        unit.Description,
-							KeepAddresses:      (isVRRPReth || (unitCarriesStandaloneVRRP(unit) && !effectiveCfg.Disable)) && !unitDisabled,
-							KeepForeignStatic:  unitCarriesStandaloneVRRP(unit) && !unitDisabled && !effectiveCfg.Disable,
+							KeepAddresses:      (isVRRPReth || unitCarriesStandaloneVRRP(unit)) && !unitDisabled,
+							KeepForeignStatic:  unitCarriesStandaloneVRRP(unit) && !unitDisabled,
 							VRFName:            mgmtVRFName,
 						})
 					}
@@ -2108,10 +2126,15 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 				if unitMTU > 0 {
 					mtu = unitMTU
 				}
+				rowDisabled := ifaceDisabled || allUnitsDisabled
+				if rowDisabled {
+					addrs, primaryAddr, primaryAddrV6, preferredAddr, preferredAddrV6 = nil, "", "", "", ""
+					dhcpv4, dhcpv6, dhcpv6Stateless, dhcpv6IATypes = false, false, false, nil
+				}
 				// Existing isVRRPReth path: replace configured addresses with the
 				// cluster-scoped placeholder without changing its election-mode-
 				// agnostic predicate. In native VRRP mode, VRRP manages the VIPs.
-				if isVRRPReth && !allUnitsDisabled {
+				if isVRRPReth && !rowDisabled {
 					addrs = []string{config.RethPlaceholderAddress(clusterID, effectiveCfg.RedundancyGroup, clusterNodeID)}
 					primaryAddr, primaryAddrV6, preferredAddr, preferredAddrV6 = "", "", "", ""
 				}
@@ -2128,18 +2151,18 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					DHCPv6:             dhcpv6,
 					DHCPv6Stateless:    dhcpv6Stateless,
 					DHCPv6IATypes:      dhcpv6IATypes,
-					Disable:            ifCfg.Disable || allUnitsDisabled,
+					Disable:            rowDisabled,
 					DADDisable:         dadDisable,
-					Speed:              ifCfg.Speed,
-					Duplex:             ifCfg.Duplex,
+					Speed:              linkSpeed,
+					Duplex:             linkDuplex,
 					MTU:                mtu,
 					VRFName:            mgmtVRFName,
-					Description:        ifCfg.Description,
+					Description:        linkDescription,
 					// #15061: compose with the RETH keep — a standalone
 					// vrrp-group's VIPs are foreign to networkd on any row.
-					KeepAddresses: (isVRRPReth || interfaceCarriesStandaloneVRRP(effectiveCfg)) && !allUnitsDisabled,
+					KeepAddresses: (isVRRPReth || interfaceCarriesStandaloneVRRP(effectiveCfg)) && !rowDisabled,
 					// #15061: standalone VIPs are foreign to networkd.
-					KeepForeignStatic: interfaceCarriesStandaloneVRRP(effectiveCfg) && !allUnitsDisabled,
+					KeepForeignStatic: interfaceCarriesStandaloneVRRP(effectiveCfg) && !rowDisabled,
 				})
 			}
 		}

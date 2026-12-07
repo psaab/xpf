@@ -227,10 +227,8 @@ func rxVlanCompileExempt(
 	nl netlink.Link,
 	nlErr error,
 ) bool {
-	if cfg != nil && cfg.Interfaces.Interfaces != nil {
-		if dc := cfg.Interfaces.Interfaces[cfgName]; dc != nil && dc.Disable {
-			return true
-		}
+	if memberCfg, effectiveCfg := rethStanzaPair(cfg, cfgName); effectiveInterfaceDisabled(memberCfg, effectiveCfg) {
+		return true
 	}
 	if _, isControlPlane := ControlPlaneNetdevNameClass(physName); isControlPlane {
 		return true

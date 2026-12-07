@@ -305,12 +305,15 @@ func planPhysDesired(cfg *config.Config) map[string]*physDesired {
 				seenAddr[physName][a] = true
 				pd.addrs = append(pd.addrs, a)
 			}
-			for _, vip := range interfaceUnitStandaloneVRRPVIPs(ifCfg, unit) {
-				if seenKeep[physName][vip] {
-					continue
+			memberCfg, effectiveCfg := rethStanzaPair(cfg, cfgName)
+			if !effectiveInterfaceDisabled(memberCfg, effectiveCfg) {
+				for _, vip := range interfaceUnitStandaloneVRRPVIPs(ifCfg, unit) {
+					if seenKeep[physName][vip] {
+						continue
+					}
+					seenKeep[physName][vip] = true
+					pd.keepAddrs = append(pd.keepAddrs, vip)
 				}
-				seenKeep[physName][vip] = true
-				pd.keepAddrs = append(pd.keepAddrs, vip)
 			}
 			if pd.primaryV4 == "" {
 				pd.primaryV4 = unit.PrimaryAddressForFamily(false)

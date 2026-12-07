@@ -73,14 +73,25 @@ func readEthtoolForcedRegistry() map[string]bool {
 	return live
 }
 
-// loadEthtoolForcedLocked reads the registry once, on first use. Lazy loading
-// lets tests redirect the durable path before any registry access.
+// loadEthtoolForcedLocked reads the registry once, on first use, and seeds any
+// boot-applied forced modes from xpf-managed .link units (#19478). Lazy loading
+// lets tests redirect both paths before any registry access.
 func loadEthtoolForcedLocked() {
 	if ethtoolForcedLoaded {
 		return
 	}
 	ethtoolForcedLive = readEthtoolForcedRegistry()
+	seeded := false
+	for ifaceName := range readEthtoolForcedFromLinkDir(ethtoolLinkDir) {
+		if !ethtoolForcedLive[ifaceName] {
+			ethtoolForcedLive[ifaceName] = true
+			seeded = true
+		}
+	}
 	ethtoolForcedLoaded = true
+	if seeded {
+		persistEthtoolForcedLocked()
+	}
 }
 
 // persistEthtoolForcedLocked saves a deterministic snapshot. The caller holds
@@ -131,6 +142,15 @@ func ethtoolForcedContains(ifaceName string) bool {
 	defer ethtoolForcedMu.Unlock()
 	loadEthtoolForcedLocked()
 	return ethtoolForcedLive[ifaceName]
+}
+
+// ensureEthtoolForcedLoaded eagerly seeds ethtoolForcedLive from both the
+// durable registry and boot-applied 10-xpf-*.link units before networkd.Apply
+// can rewrite or remove those .link files (#19478).
+func ensureEthtoolForcedLoaded() {
+	ethtoolForcedMu.Lock()
+	loadEthtoolForcedLocked()
+	ethtoolForcedMu.Unlock()
 }
 
 // resetEthtoolForcedForTest clears the #16787 forced registry. Tests that
@@ -2096,8 +2116,15 @@ func rxVlanOffloadActivationError(physName string, ensureErr error) error {
 // while an unconditional revert on every auto interface would ethtool-write
 // interfaces xpf never touched.
 func (r *CompileResult) applyEthtool(ifaceName string, ifCfg *config.InterfaceConfig) {
-	speed := parseSpeed(ifCfg.Speed)
-	duplex := parseDuplex(ifCfg.Duplex)
+	if ifCfg == nil {
+		return
+	}
+	r.applyEthtoolLeaves(ifaceName, ifCfg.Speed, ifCfg.Duplex)
+}
+
+func (r *CompileResult) applyEthtoolLeaves(ifaceName, speedCfg, duplexCfg string) {
+	speed := parseSpeed(speedCfg)
+	duplex := parseDuplex(duplexCfg)
 	if speed == "" && duplex == "" {
 		if !ethtoolForcedContains(ifaceName) {
 			return
@@ -2127,13 +2154,13 @@ func (r *CompileResult) applyEthtool(ifaceName string, ifCfg *config.InterfaceCo
 	}
 	if out, err := runEthtool(args...); err != nil {
 		slog.Warn("failed to apply ethtool settings",
-			"name", ifaceName, "speed", ifCfg.Speed, "duplex", ifCfg.Duplex,
+			"name", ifaceName, "speed", speedCfg, "duplex", duplexCfg,
 			"err", fmt.Sprintf("%v: %s", err, strings.TrimSpace(string(out))))
 	} else {
 		r.ethtoolApplied[cacheKey] = true
 		markEthtoolForced(ifaceName)
 		slog.Info("applied ethtool settings", "name", ifaceName,
-			"speed", ifCfg.Speed, "duplex", ifCfg.Duplex)
+			"speed", speedCfg, "duplex", duplexCfg)
 	}
 }
 
