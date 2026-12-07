@@ -1,15 +1,16 @@
-// #5782: SessionCount() is a full v4+v6 session-map iteration holding the
-// per-bucket BPF-map locks for O(table) — the SAME lock-contention DoS class
-// #5708 bounded for the IterateSessions* read-scans, but reachable UNGATED via
-// two client surfaces: the GetStatus RPC and `show system buffers[-detail]`
-// (ShowText). Both now draw from the shared diagcmd.SessionWalkLimiter and fail
-// fast with ResourceExhausted on contention, exactly like the read-scans and
-// sessions-top.
+// #5782: SessionCount() is a full v4+v6 session-map iteration — the SAME
+// scan-concurrency DoS class #5708 bounded for the IterateSessions* read-scans,
+// reachable UNGATED via two client surfaces: the GetStatus RPC and
+// `show system buffers[-detail]` (ShowText). Both draw from the shared
+// diagcmd.SessionWalkLimiter. `show system buffers[-detail]` fails fast with
+// ResourceExhausted on contention; #19456 refined GetStatus to skip the walk
+// and degrade SessionCount to 0 while still serving liveness/cluster facts so
+// view-class scan saturation cannot refuse new CLI/SSH logins.
 //
 // FAIL-ON-REVERT: remove the sessionWalkLimiter.Acquire() gate from GetStatus /
 // showBuffers / showBuffersDetail and an over-cap call proceeds straight to the
-// SessionCount walk and returns a normal response — the ResourceExhausted +
-// "SessionCount not walked" assertions below go RED.
+// SessionCount walk — the "SessionCount not walked" / ResourceExhausted
+// assertions below go RED.
 package grpcapi
 
 import (
@@ -43,6 +44,7 @@ func (d *countBoundDP) SessionCount() (int, int) {
 }
 
 func (d *countBoundDP) SessionCountContext(context.Context) (int, int, error) {
+	atomic.AddInt32(&d.countCalls, 1)
 	return d.v4, d.v6, nil
 }
 
@@ -56,8 +58,9 @@ func newCountBoundServer(t *testing.T, dp *countBoundDP) *Server {
 	}
 }
 
-// GetStatus's SessionCount walk is gated: a saturated limiter → ResourceExhausted
-// with NO walk; after a slot frees → the correct count.
+// GetStatus's SessionCount walk is gated: a saturated limiter degrades
+// SessionCount to 0 with NO walk (#19456) while still serving liveness fields;
+// after a slot frees → the correct count.
 func TestGRPCGetStatusSessionCountBound_5782(t *testing.T) {
 	orig := sessionWalkLimiter
 	t.Cleanup(func() { sessionWalkLimiter = orig })
@@ -67,27 +70,39 @@ func TestGRPCGetStatusSessionCountBound_5782(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to pre-acquire the only slot: %v", err)
 	}
+	defer release()
 
 	dp := &countBoundDP{Manager: dataplane.New(), v4: 3, v6: 5}
 	s := newCountBoundServer(t, dp)
+	refusalsBefore := sessionWalkLimiter.Refusals()
 
-	_, err = s.GetStatus(context.Background(), &pb.GetStatusRequest{})
-	if !isResourceExhausted(err) {
-		release()
-		t.Fatalf("GetStatus with a saturated session-walk limiter: err = %v, want codes.ResourceExhausted (admission gate not consulted)", err)
+	resp, err := s.GetStatus(context.Background(), &pb.GetStatusRequest{})
+	if err != nil {
+		t.Fatalf("GetStatus with a saturated session-walk limiter: err = %v, want degraded OK (#19456)", err)
+	}
+	if !resp.DataplaneLoaded {
+		t.Fatal("GetStatus with a saturated limiter must still report DataplaneLoaded=true")
+	}
+	if resp.SessionCount != 0 {
+		t.Fatalf("GetStatus SessionCount = %d with a saturated limiter, want 0 (degraded, no walk)", resp.SessionCount)
 	}
 	if n := atomic.LoadInt32(&dp.countCalls); n != 0 {
-		release()
-		t.Fatalf("SessionCount walked %d times despite a saturated limiter — the gate must fail fast BEFORE the walk", n)
+		t.Fatalf("SessionCount walked %d times despite a saturated limiter — the gate must skip BEFORE the walk", n)
+	}
+	if got := sessionWalkLimiter.Refusals(); got != refusalsBefore+1 {
+		t.Fatalf("sessionWalkLimiter.Refusals() = %d, want %d (admission gate not consulted)", got, refusalsBefore+1)
 	}
 
 	release()
-	resp, err := s.GetStatus(context.Background(), &pb.GetStatusRequest{})
+	resp, err = s.GetStatus(context.Background(), &pb.GetStatusRequest{})
 	if err != nil {
 		t.Fatalf("GetStatus after slot release: %v", err)
 	}
 	if resp.SessionCount != 8 {
 		t.Fatalf("GetStatus SessionCount = %d, want 8 (v4=3 + v6=5) — the admitted path must return the real count", resp.SessionCount)
+	}
+	if n := atomic.LoadInt32(&dp.countCalls); n != 1 {
+		t.Fatalf("SessionCount walked %d times after slot release, want 1", n)
 	}
 }
 
@@ -134,7 +149,8 @@ func TestGRPCShowBuffersSessionCountBound_5782(t *testing.T) {
 // The gated SessionCount surfaces draw from the PROCESS-WIDE
 // diagcmd.SessionWalkLimiter — the SAME instance the REST + gRPC read-scans use
 // — so a mix of scrapers cannot collectively exceed the aggregate budget.
-// Saturating the shared singleton directly must make GetStatus ResourceExhausted.
+// Saturating the shared singleton directly must skip GetStatus's session walk
+// (degrading SessionCount to 0 without failing the liveness RPC, #19456).
 func TestGRPCSessionCountDrawsFromSharedLimiter_5782(t *testing.T) {
 	if sessionWalkLimiter != diagcmd.SessionWalkLimiter {
 		t.Fatal("grpcapi sessionWalkLimiter is not the shared diagcmd.SessionWalkLimiter instance; the SessionCount budget is not aggregated with the read-scans")
@@ -158,7 +174,18 @@ func TestGRPCSessionCountDrawsFromSharedLimiter_5782(t *testing.T) {
 
 	dp := &countBoundDP{Manager: dataplane.New(), v4: 1, v6: 1}
 	s := newCountBoundServer(t, dp)
-	if _, err := s.GetStatus(context.Background(), &pb.GetStatusRequest{}); !isResourceExhausted(err) {
-		t.Fatalf("GetStatus with the shared limiter saturated: err = %v, want codes.ResourceExhausted (handler not drawing from the shared instance)", err)
+	refusalsBefore := diagcmd.SessionWalkLimiter.Refusals()
+	resp, err := s.GetStatus(context.Background(), &pb.GetStatusRequest{})
+	if err != nil {
+		t.Fatalf("GetStatus with the shared limiter saturated: err = %v, want degraded OK (#19456)", err)
+	}
+	if resp.SessionCount != 0 {
+		t.Fatalf("GetStatus SessionCount = %d with shared limiter saturated, want 0", resp.SessionCount)
+	}
+	if n := atomic.LoadInt32(&dp.countCalls); n != 0 {
+		t.Fatalf("SessionCount walked %d times despite saturated shared limiter", n)
+	}
+	if got := diagcmd.SessionWalkLimiter.Refusals(); got != refusalsBefore+1 {
+		t.Fatalf("shared limiter Refusals() = %d, want %d (handler not drawing from shared instance)", got, refusalsBefore+1)
 	}
 }

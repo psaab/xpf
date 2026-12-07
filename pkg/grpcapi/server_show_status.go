@@ -21,38 +21,20 @@ import (
 )
 
 func (s *Server) GetStatus(ctx context.Context, _ *pb.GetStatusRequest) (*pb.GetStatusResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	var cfg *config.Config
+	if s.store != nil {
+		cfg = s.store.ActiveConfig()
+	}
 	resp := &pb.GetStatusResponse{
 		Uptime:          time.Since(s.startTime).Truncate(time.Second).String(),
 		DataplaneLoaded: s.dp != nil && s.dp.IsLoaded(),
-		ConfigLoaded:    s.store.ActiveConfig() != nil,
+		ConfigLoaded:    cfg != nil,
 	}
-	if cfg := s.store.ActiveConfig(); cfg != nil {
+	if cfg != nil {
 		resp.ZoneCount = int32(len(cfg.Security.Zones))
-	}
-	// #3929: read the live session count from the dataplane session table (the
-	// same source `show security flow session` uses), NOT the retired Go
-	// conntrack GC's sweep stats (`pkg/conntrack`, deleted in #17155). On the
-	// userspace dataplane (the only live forwarding path) that sweep never ran
-	// (#333), so its TotalEntries was permanently 0 — this reported 0 sessions
-	// on every real deployment. SessionCount counts
-	// forward entries only, so it is the live session total.
-	if s.dp != nil && s.dp.IsLoaded() {
-		// Gate the cancellable full-table walk through the same admission
-		// limiter as the other session scans.
-		release, err := sessionWalkLimiter.Acquire()
-		if err != nil {
-			return nil, status.Error(codes.ResourceExhausted,
-				"session scan concurrency limit reached; retry shortly")
-		}
-		defer release()
-		v4, v6, err := backendSessionCountContext(ctx, s.dp)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, status.FromContextError(ctx.Err()).Err()
-			}
-			return nil, sessionCountStatus(ctx, err)
-		}
-		resp.SessionCount = int32(v4 + v6)
 	}
 	if s.cluster != nil {
 		// #19169: the role needs only RG0's state, not a readiness probe.
@@ -64,6 +46,31 @@ func (s *Server) GetStatus(ctx context.Context, _ *pb.GetStatusRequest) (*pb.Get
 			}
 		}
 		resp.ClusterNodeId = int32(s.cluster.NodeID())
+	}
+	// #3929: read the live session count from the dataplane session table (the
+	// same source `show security flow session` uses), NOT the retired Go
+	// conntrack GC's sweep stats (`pkg/conntrack`, deleted in #17155). On the
+	// userspace dataplane (the only live forwarding path) that sweep never ran
+	// (#333), so its TotalEntries was permanently 0 — this reported 0 sessions
+	// on every real deployment. SessionCount counts forward entries only, so
+	// it is the live session total.
+	//
+	// #5782/#19456: gate the cancellable full-table walk through the shared
+	// sessionWalkLimiter so GetStatus cannot bypass the aggregate scan cap,
+	// but degrade SessionCount (leave 0 and skip the walk) instead of failing
+	// the RPC with ResourceExhausted on saturation. GetStatus is the remote
+	// CLI's startup liveness/cluster probe and the fabric peer probe —
+	// saturating the 4-slot scan budget with view-class scans must not refuse
+	// new CLI/SSH logins or withhold liveness/cluster facts.
+	if resp.DataplaneLoaded {
+		if release, err := sessionWalkLimiter.Acquire(); err == nil {
+			defer release()
+			v4, v6, err := backendSessionCountContext(ctx, s.dp)
+			if err != nil {
+				return nil, sessionCountStatus(ctx, err)
+			}
+			resp.SessionCount = int32(v4 + v6)
+		}
 	}
 	return resp, nil
 }

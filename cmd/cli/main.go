@@ -180,20 +180,9 @@ func main() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	resp, err := client.GetStatus(ctx, &pb.GetStatusRequest{})
-	cancel()
+	resp, err := probeStartup(client, *addr)
 	if err != nil {
-		// #15077: a PermissionDenied from the startup probe is an
-		// authorization verdict, not a reachability failure — the
-		// daemon IS reachable and refused the probe. Report it as
-		// such; "cannot reach xpfd" blames the network and sends the
-		// operator debugging a healthy daemon.
-		if status.Code(err) == codes.PermissionDenied {
-			fmt.Fprintf(os.Stderr, "cli: access denied by xpfd at %s: %v\n", *addr, err)
-			os.Exit(1)
-		}
-		fmt.Fprintf(os.Stderr, "cli: cannot reach xpfd at %s: %v\n", *addr, err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 
@@ -288,7 +277,7 @@ func main() {
 	defer rl.Close()
 	c.rl = rl
 
-	fmt.Printf("cli — connected to xpfd (uptime: %s)\n", resp.Uptime)
+	fmt.Println(formatConnectBanner(resp.Uptime))
 	fmt.Println("Type '?' for help")
 	fmt.Println()
 
@@ -351,6 +340,77 @@ func main() {
 	if c.configMode.Load() {
 		exitConfigureBounded(client)
 	}
+}
+
+// startupProbeTimeout bounds the initial GetStatus reachability probe.
+const startupProbeTimeout = 5 * time.Second
+
+// formatConnectBanner formats the interactive startup greeting, omitting the
+// "(uptime: ...)" suffix when the startup probe degraded without an uptime
+// value (for example after an admission ResourceExhausted from an older xpfd).
+func formatConnectBanner(uptime string) string {
+	if uptime != "" {
+		return fmt.Sprintf("cli — connected to xpfd (uptime: %s)", uptime)
+	}
+	return "cli — connected to xpfd"
+}
+
+// isAdmissionResourceExhausted reports whether err is a server-side
+// admission/concurrency ResourceExhausted (e.g. an older xpfd whose
+// GetStatus hit SessionWalkLimiter) rather than an empty or gRPC/HTTP2
+// transport ResourceExhausted refusal (#19456, #19501).
+func isAdmissionResourceExhausted(err error) bool {
+	if status.Code(err) != codes.ResourceExhausted {
+		return false
+	}
+	msg := strings.TrimSpace(strings.ToLower(status.Convert(err).Message()))
+	if msg == "" {
+		return false
+	}
+	for _, transport := range []string{
+		"larger than max",
+		"message too large",
+		"rst_stream",
+		"flow_control_error",
+		"enhance_your_calm",
+		"received invalid frame",
+	} {
+		if strings.Contains(msg, transport) {
+			return false
+		}
+	}
+	return true
+}
+
+// probeStartup runs the CLI's initial GetStatus reachability probe.
+//
+// #15077: codes.PermissionDenied is an authorization verdict, not a
+// reachability failure — report it distinctly rather than blaming the
+// network.
+//
+// #19456: a server-side admission codes.ResourceExhausted (e.g. against an
+// unupgraded xpfd whose GetStatus was rejected by SessionWalkLimiter) proves
+// the daemon IS reachable and accepted the RPC (matching #8597's peer-probe
+// invariant). Proceed with an empty GetStatusResponse so clusterRole and
+// clusterNodeID start empty and refreshPrompt populates them on subsequent
+// commits instead of refusing CLI/SSH login with "cannot reach xpfd".
+func probeStartup(client pb.BpfrxServiceClient, addr string) (*pb.GetStatusResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), startupProbeTimeout)
+	defer cancel()
+	resp, err := client.GetStatus(ctx, &pb.GetStatusRequest{})
+	if err != nil {
+		if status.Code(err) == codes.PermissionDenied {
+			return nil, fmt.Errorf("cli: access denied by xpfd at %s: %w", addr, err)
+		}
+		if isAdmissionResourceExhausted(err) {
+			return &pb.GetStatusResponse{}, nil
+		}
+		return nil, fmt.Errorf("cli: cannot reach xpfd at %s: %w", addr, err)
+	}
+	if resp == nil {
+		return &pb.GetStatusResponse{}, nil
+	}
+	return resp, nil
 }
 
 // exitConfigureTimeout bounds the ExitConfigure control RPC the CLI issues
