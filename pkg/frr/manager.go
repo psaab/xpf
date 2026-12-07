@@ -1524,6 +1524,20 @@ func (m *Manager) writeManagedSection(section string) error {
 // staging + renameat + dirfd fsync (never following symlinks on read, stat,
 // or write).
 func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unmanagedContent string, err error) {
+	// Defense-in-depth (#19455): fail closed before touching frr.conf if a
+	// managed section body ever carries a whole-line framing marker. Every
+	// rendered line starts with a keyword, leading whitespace, or a fixed
+	// comment, and sanitizeFRRValue strips CR/LF from free-text values, so
+	// normal builds cannot trip this.
+	if section != "" {
+		if _, _, ok := findMarkerLine(section, 0, markerBegin); ok {
+			return "", "", fmt.Errorf("write frr.conf: managed section body contains reserved begin marker line")
+		}
+		if _, _, ok := findMarkerLine(section, 0, markerEnd); ok {
+			return "", "", fmt.Errorf("write frr.conf: managed section body contains reserved end marker line")
+		}
+	}
+
 	dir, base, err := splitFRRConfPath19532(m.frrConf)
 	if err != nil {
 		return "", "", fmt.Errorf("write frr.conf: %w", err)
@@ -1547,7 +1561,7 @@ func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unm
 	}
 
 	// Strip any existing managed section (see stripManagedSection for the
-	// torn-write / stale-marker invariants that logic protects).
+	// torn-write / stale-marker / whole-line invariants that logic protects).
 	unmanagedContent, _ = stripManagedSection(string(existing))
 	content := unmanagedContent
 
@@ -1556,6 +1570,9 @@ func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unm
 		content = strings.TrimRight(content, "\n") + "\n"
 		content += markerBegin + "\n"
 		content += section
+		if !strings.HasSuffix(section, "\n") {
+			content += "\n"
+		}
 		content += markerEnd + "\n"
 	}
 
@@ -1569,54 +1586,116 @@ func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unm
 	return prevContent, unmanagedContent, nil
 }
 
-// stripManagedSection removes the xpf-managed block (markerBegin..markerEnd)
+// findMarkerLine returns the byte span [lineStart, lineEnd) of the first whole
+// line in content starting at or after offset from whose text equals marker
+// after stripping an optional trailing '\r' before '\n' or EOF (#19455). If
+// from lands mid-line (from > 0 && content[from-1] != '\n'), search begins on
+// the next line so a partial suffix can never match mid-line.
+//
+// lineStart is the offset of the first byte of the marker line. lineEnd is the
+// offset immediately after the line terminator ('\n' or '\r\n'), or
+// len(content) when the marker line ends at EOF without a newline.
+func findMarkerLine(content string, from int, marker string) (lineStart, lineEnd int, ok bool) {
+	if marker == "" || from < 0 {
+		return -1, -1, false
+	}
+	pos := from
+	if pos > 0 && pos <= len(content) && content[pos-1] != '\n' {
+		relNL := strings.IndexByte(content[pos:], '\n')
+		if relNL < 0 {
+			return -1, -1, false
+		}
+		pos += relNL + 1
+	}
+	for pos < len(content) {
+		relNL := strings.IndexByte(content[pos:], '\n')
+		var rawEnd, nextPos int
+		if relNL >= 0 {
+			rawEnd = pos + relNL
+			nextPos = rawEnd + 1
+		} else {
+			rawEnd = len(content)
+			nextPos = len(content)
+		}
+		line := content[pos:rawEnd]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if line == marker {
+			return pos, nextPos, true
+		}
+		pos = nextPos
+	}
+	return -1, -1, false
+}
+
+// findManagedSectionBounds locates the xpf-managed block delimited by whole-line
+// markerBegin and markerEnd lines (#19455). It is the single source of truth
+// shared by stripManagedSection and all managed-section readers
+// (extractManagedSection).
+//
+// Invariants enforced:
+//   - Whole-line matching (#19455): markers match ONLY when occupying an entire
+//     line (with LF, CRLF, or EOF termination). Substring occurrences inside
+//     indented FRR commands (e.g. ` neighbor ... description ! END BPFRX ...`),
+//     AS-path/community regexes, or operator comments with extra prefix/suffix
+//     text are never matched.
+//   - End-after-begin anchoring (#2908): markerEnd is searched strictly after
+//     the markerBegin line so a stale end marker before begin cannot invert
+//     the bounds and duplicate unmanaged content.
+//   - Orphaned-begin tail (#1646): a markerBegin with no following markerEnd
+//     (e.g. a pre-#1894 torn write) spans to EOF so strip discards the corrupt
+//     tail rather than leaving two begin markers.
+//
+// When found is true:
+//   - blockStart..blockEnd spans from the start of the markerBegin line through
+//     the end of the markerEnd line (including its terminator), or len(content)
+//     when markerEnd is absent.
+//   - bodyStart..bodyEnd spans the managed body strictly between the marker
+//     lines (or bodyStart..len(content) when markerEnd is absent).
+func findManagedSectionBounds(content string) (blockStart, bodyStart, bodyEnd, blockEnd int, found bool) {
+	beginStart, beginEnd, ok := findMarkerLine(content, 0, markerBegin)
+	if !ok {
+		return -1, -1, -1, -1, false
+	}
+	if endStart, endEnd, ok := findMarkerLine(content, beginEnd, markerEnd); ok {
+		return beginStart, beginEnd, endStart, endEnd, true
+	}
+	return beginStart, beginEnd, len(content), len(content), true
+}
+
+// extractManagedSection returns the body inside the whole-line managed section
+// (or from the line after markerBegin to EOF on an orphaned begin) and whether
+// a managed section was found. Single source of truth for all managed-section
+// readers (#19455).
+func extractManagedSection(content string) (string, bool) {
+	_, bodyStart, bodyEnd, _, found := findManagedSectionBounds(content)
+	if !found {
+		return "", false
+	}
+	return content[bodyStart:bodyEnd], true
+}
+
+// stripManagedSection removes every xpf-managed block (markerBegin..markerEnd)
 // from content, returning the stripped content and whether anything was
 // removed (changed=false means content had no managed section and is returned
-// verbatim). It is the pure core shared by writeManagedSection (which strips
-// before appending the new section) and StripManagedSectionFile.
+// verbatim). Looping ensures that even a previously duplicated managed block
+// leaves zero stale managed sections behind. It is the pure core shared by
+// writeManagedSection (which strips before appending the new section) and
+// StripManagedSectionFile.
 //
-// A correct file has a begin marker followed by an end marker. But a prior
-// torn write (the pre-#1894 os.WriteFile was not atomic — a crash or disk-full
-// mid-write can truncate after the begin marker) can leave an orphaned
-// markerBegin with no markerEnd. If we only stripped on the both-found case,
-// the orphan would survive: a caller appending a second managed block would
-// leave two begin markers, and the next write's strings.Index(markerEnd) would
-// match the new block's end while content[:start] cuts from the orphaned begin
-// — deleting everything between them, which may include unrelated FRR config
-// the operator appended. So a begin with no end is treated as a corrupt tail
-// and discarded to EOF.
-//
-// The end-marker search is anchored AFTER the begin marker (#2908). A stale
-// end-marker positioned *before* the begin marker (an operator hand-edit, an
-// interleaved partial copy, or external tooling) must not be matched: an
-// unanchored strings.Index(content, markerEnd) would return end < start, and
-// the strip content[:start] + content[end:] would then DUPLICATE the text
-// between end and start while leaving the live begin marker in place —
-// corrupting the file with two begin markers and breaking FRR reload.
-// Anchoring the search keeps the end >= start invariant, so the slice can
-// never duplicate. (This is distinct from the #1646 orphaned-begin case
-// handled by the else branch.)
+// Delegates marker boundary detection to findManagedSectionBounds (#19455,
+// #2908, #1646).
 func stripManagedSection(content string) (string, bool) {
-	start := strings.Index(content, markerBegin)
-	if start < 0 {
-		return content, false
-	}
-	// Search for the end marker strictly after the begin marker, then map the
-	// relative index back to an absolute offset.
-	searchFrom := start + len(markerBegin)
-	if rel := strings.Index(content[searchFrom:], markerEnd); rel >= 0 {
-		end := searchFrom + rel + len(markerEnd)
-		// Also consume the trailing newline.
-		if end < len(content) && content[end] == '\n' {
-			end++
+	changed := false
+	for {
+		blockStart, _, _, blockEnd, found := findManagedSectionBounds(content)
+		if !found {
+			return content, changed
 		}
-		return content[:start] + content[end:], true
+		content = content[:blockStart] + content[blockEnd:]
+		changed = true
 	}
-	// Orphaned begin marker (torn write): discard from the begin marker to EOF.
-	// Whatever followed an unterminated managed block is xpf-generated partial
-	// config that must not be preserved, and keeping the orphan begin would
-	// cause the next write to over-cut.
-	return content[:start], true
 }
 
 // StripManagedSectionFile removes the xpf-managed section from the frr.conf at

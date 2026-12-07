@@ -810,17 +810,9 @@ func qnhMetricRouteMapSequencesFromConfig11447(text string) qnhMetricSequenceSet
 }
 
 func qnhMetricRouteMapSequencesFromManagedConfig11447(text string) qnhMetricSequenceSet11447 {
-	start := strings.Index(text, markerBegin)
-	if start < 0 {
+	section, ok := extractManagedSection(text)
+	if !ok {
 		return newQNHMetricSequenceSet11447()
-	}
-	start += len(markerBegin)
-	if start < len(text) && text[start] == '\n' {
-		start++
-	}
-	section := text[start:]
-	if end := strings.Index(section, markerEnd); end >= 0 {
-		section = section[:end]
 	}
 	return qnhMetricRouteMapSequencesFromConfig11447(section)
 }
@@ -851,17 +843,9 @@ func qnhMetricNonQNHSequencesFromConfig11447(text string) qnhMetricSequenceSet11
 }
 
 func qnhMetricNonQNHSequencesFromManagedConfig11447(text string) qnhMetricSequenceSet11447 {
-	start := strings.Index(text, markerBegin)
-	if start < 0 {
+	section, ok := extractManagedSection(text)
+	if !ok {
 		return newQNHMetricSequenceSet11447()
-	}
-	start += len(markerBegin)
-	if start < len(text) && text[start] == '\n' {
-		start++
-	}
-	section := text[start:]
-	if end := strings.Index(section, markerEnd); end >= 0 {
-		section = section[:end]
 	}
 	return qnhMetricNonQNHSequencesFromConfig11447(section)
 }
@@ -932,17 +916,9 @@ func qnhMetricSequencesFromOverlay11447(overlays map[string]string) qnhMetricSeq
 }
 
 func qnhMetricSequencesFromManagedConfig11447(text string) qnhMetricSequenceSet11447 {
-	start := strings.Index(text, markerBegin)
-	if start < 0 {
+	section, ok := extractManagedSection(text)
+	if !ok {
 		return newQNHMetricSequenceSet11447()
-	}
-	start += len(markerBegin)
-	if start < len(text) && text[start] == '\n' {
-		start++
-	}
-	section := text[start:]
-	if end := strings.Index(section, markerEnd); end >= 0 {
-		section = section[:end]
 	}
 	return qnhMetricSequencesFromConfig11447(section)
 }
@@ -975,17 +951,9 @@ func qnhMetricSequencesWithSetMetricFromConfig11447(text string) qnhMetricSequen
 }
 
 func qnhMetricSequencesWithSetMetricFromManagedConfig11447(text string) qnhMetricSequenceSet11447 {
-	start := strings.Index(text, markerBegin)
-	if start < 0 {
+	section, ok := extractManagedSection(text)
+	if !ok {
 		return newQNHMetricSequenceSet11447()
-	}
-	start += len(markerBegin)
-	if start < len(text) && text[start] == '\n' {
-		start++
-	}
-	section := text[start:]
-	if end := strings.Index(section, markerEnd); end >= 0 {
-		section = section[:end]
 	}
 	return qnhMetricSequencesWithSetMetricFromConfig11447(section)
 }

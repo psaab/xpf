@@ -190,6 +190,9 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 				if !validFRROSPFArea(area.ID) {
 					slog.Warn("frr: omitting an OSPF area stanza with an invalid area id (#9820)",
 						"area", sanitizeFRRValue(area.ID))
+				} else if area.AreaType != "stub" && area.AreaType != "nssa" {
+					slog.Warn("frr: omitting an OSPF area stanza with an invalid area type (#19455)",
+						"area", sanitizeFRRValue(area.ID), "area_type", sanitizeFRRValue(area.AreaType))
 				} else if isBackboneArea14585(area.ID) {
 					slog.Warn("frr: omitting an OSPF area-type stanza for the backbone area (#14585)",
 						"area", sanitizeFRRValue(area.ID), "area_type", sanitizeFRRValue(area.AreaType))
@@ -414,7 +417,12 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 				fmt.Fprintf(b, " ip ospf priority %d\n", iface.Priority)
 			}
 			if iface.NetworkType != "" {
-				fmt.Fprintf(b, " ip ospf network %s\n", iface.NetworkType)
+				if canon, ok := config.CanonicalOSPFNetworkType(iface.NetworkType); ok {
+					fmt.Fprintf(b, " ip ospf network %s\n", canon)
+				} else {
+					slog.Warn("frr: omitting OSPF interface network type with an invalid value (#19455)",
+						"interface", sanitizeFRRValue(iface.Name), "network_type", sanitizeFRRValue(iface.NetworkType))
+				}
 			}
 			if iface.AuthType == "md5" {
 				b.WriteString(md5Block.String())

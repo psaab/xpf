@@ -324,7 +324,8 @@ func (m *Manager) rebindStaticNHTLocked19083(ctx context.Context, ex vtyshConfig
 }
 
 // writtenSectionBindsStaticNHT19083 reports whether frr.conf as last written
-// binds the primary map (cluster mode). Caller holds reloadMu.
+// binds the primary map inside the xpf-managed section (cluster mode). Caller
+// holds reloadMu.
 func (m *Manager) writtenSectionBindsStaticNHT19083() (bool, error) {
 	data, err := readFRRConfNoFollow19532(m.frrConf)
 	if err != nil {
@@ -333,7 +334,12 @@ func (m *Manager) writtenSectionBindsStaticNHT19083() (bool, error) {
 		}
 		return false, err
 	}
-	return strings.Contains(string(data), staticNHTBindLines19083(clusterStaticNHTRouteMap19083)[0]+"\n"), nil
+	section, ok := extractManagedSection(string(data))
+	if !ok {
+		return false, nil
+	}
+	_, _, bound := findMarkerLine(section, 0, staticNHTBindLines19083(clusterStaticNHTRouteMap19083)[0])
+	return bound, nil
 }
 
 // restoreStaticNHTBindingLocked19083 runs before every diff reload

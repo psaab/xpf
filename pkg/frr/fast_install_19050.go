@@ -354,14 +354,9 @@ func (m *Manager) writtenStaticLines19050() ([]string, error) {
 		}
 		return nil, err
 	}
-	text := string(data)
-	start := strings.Index(text, markerBegin)
-	if start < 0 {
+	section, ok := extractManagedSection(string(data))
+	if !ok {
 		return nil, nil
-	}
-	section := text[start+len(markerBegin):]
-	if end := strings.Index(section, markerEnd); end >= 0 {
-		section = section[:end]
 	}
 	var out []string
 	for _, line := range strings.Split(section, "\n") {
