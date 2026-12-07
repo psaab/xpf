@@ -311,6 +311,47 @@ the debounced `onAddressChange` callback when content changed.
   #14997). Committing needs no run-loop change — the existing
   reconcile/commit arms store a live prefix carried by a RENEW/REBIND
   reply as soon as it arrives.
+- **Mixed-IA `StatusNoBinding` re-establishment and missing IA_NA re-request
+  (#19384, residual of #15069, RFC 8415 §18.2.10.1 / §18.3.4)**:
+  - *Leg A (`IA_PD` `StatusNoBinding` while `IA_NA` renews)*:
+    `extractDelegatedPrefixesPinned` and `parseV6ReplyChecked` distinguish
+    `StatusNoBinding` from delegation refusal (`StatusNoPrefixAvail` and
+    other non-Success codes; stray IAPREFIXes are still ignored per #10858).
+    When a RENEW/REBIND Reply renews `IA_NA` and returns `IA_PD`
+    `StatusNoBinding`, `pdRefused` stays false and `pdNoBinding` is set;
+    after committing the renewed `IA_NA`, `reestablishV6MissingIA` sends a
+    single bounded RFC 8415 §18.2.10.1 `REQUEST` (`exchangeRequest` via
+    `buildV6RequestMessage` + `v6RequestMatcher`, pinned to the responding
+    server's DUID and carrying only the missing empty `IA_PD` + hint) to
+    re-establish `IA_PD` without disturbing the live `IA_NA`. A granted
+    prefix replaces any un-renewed prior PD (deprecating replaced prefixes
+    via #19266); an explicit `NoPrefixAvail` on that `REQUEST` clears held
+    PDs; a timeout or repeated `NoBinding` leaves the renewed `IA_NA` intact
+    and waits for the next cycle (at most one `REQUEST` per cycle, preventing
+    busy-spins). `StatusNoPrefixAvail` directly on RENEW/REBIND still
+    withdraws PDs immediately without sending `REQUEST` (#14598). On PD-only
+    clients (`wantNA=false`), `IA_PD` `StatusNoBinding` surfaces
+    `errV6NoBinding` to re-acquire immediately while `StatusNoPrefixAvail`
+    still returns `errV6PDRefused` (#15224).
+  - *Leg B (missing `IA_NA` while `IA_PD` renews)*: `buildV6RenewMessage`
+    mirrors #15069 via `v6WantsNA` (matching `parseV6ReplyChecked`'s default
+    `wantNA=true` when `iaTypes` is empty), including an empty `IA_NA`
+    (IAID `v6IANAIAID(hwaddr)`) on RENEW/REBIND whenever `ia-na` is
+    configured and no address is held. An allocating server's RENEW/REBIND
+    grant commits directly alongside the renewed `IA_PD`; a non-allocating
+    server's `IA_NA` `StatusNoBinding` with live `IA_PD` sets `naNoBinding`
+    (when `!held.Address.IsValid()`; a held addressed lease still returns
+    `errV6NoBinding` per #15071), commits the renewed `IA_PD`, and runs one
+    bounded `exchangeRequest` (`REQUEST` for empty `IA_NA`) that merges
+    DNS/domain-search and still-live RA state (`mergeV6RequestedIANA` prunes
+    expired RA gateway/routes at `now` so RA state expired during the
+    `REQUEST` RTT is never resurrected) and installs the acquired address
+    while keeping `IA_PD` intact. When a Reply carries `IA_NA`
+    `StatusNoBinding` alongside an explicit `IA_PD` refusal (`NoPrefixAvail`)
+    or withdrawal (`ValidLifetime == 0`) and no live IA, explicit PD teardown
+    (`errV6PDRefused` / `v6PDWithdrawnError`) takes precedence so refused or
+    withdrawn prefixes are always cleared/deprecated before re-acquiring
+    (#15224, #19266). Pinned by `dhcpv6_mixed_ia_nobinding_19384_test.go`.
 - **NAK immediately revokes the lease (#9944, #3956, #14600)**: a NAK
   accepted under the rules above is an explicit lease revocation — from
   the granting server in RENEWING/RENEW, or from any server in

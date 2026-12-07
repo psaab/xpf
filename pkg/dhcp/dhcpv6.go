@@ -38,11 +38,11 @@ import (
 var errV6AddrInvalidated = errors.New("DHCPv6 reply explicitly invalidated the held IA_NA address (valid-lifetime 0)")
 
 // errV6NoBinding signals that the granting server answered a Renew/Rebind
-// with Status NoBinding for the held IA_NA (#15071, RFC 8415 §18.2.4: the
-// client MUST send a Request to re-establish the binding). It is distinct
-// from a silent IA_NA omission, which keeps the held address via
-// carry-forward until its valid expiry (#1844 anti-outage).
-var errV6NoBinding = errors.New("DHCPv6 server has no binding for the held IA_NA (Status NoBinding)")
+// with Status NoBinding for a held IA (#15071, #19384, RFC 8415 §18.2.4 /
+// §18.2.10.1: the client must re-establish the binding rather than waiting
+// for T2). It is distinct from a silent IA omission, which keeps the held
+// binding via carry-forward/retain until its valid expiry (#1844 anti-outage).
+var errV6NoBinding = errors.New("DHCPv6 server has no binding for held IA (Status NoBinding)")
 
 // errV6PDRefused signals that a Reply explicitly refused the IA_PD
 // delegation (non-Success IA_PD status, e.g. NoPrefixAvail) and granted
@@ -68,6 +68,7 @@ var errV6PDRefused = errors.New("DHCPv6 server refused the IA_PD delegation (Sta
 type v6PDWithdrawnError struct {
 	iface     string
 	withdrawn []DelegatedPrefix
+	reacquire bool
 }
 
 func (e *v6PDWithdrawnError) Error() string {
@@ -454,7 +455,7 @@ func (m *Manager) commitV6RenewalResult(
 		"address", (*committed).Address,
 		"delegated_prefixes", len(renewed.prefixes),
 		"lease_time", (*committed).LeaseTime)
-	return v6StepContinue
+	return m.reestablishV6MissingIA(ctx, ifaceName, key, mode, tracker, renewed, committed, committedPDs)
 }
 
 // runV6RenewalCycle runs the T1/T2 renewal cycle for a committed v6
@@ -599,9 +600,10 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 					break
 				}
 				if errors.Is(rerr, errV6NoBinding) {
-					// #15071: Status NoBinding (RFC 8415 §18.2.4) — re-acquire
-					// without waiting for T2; keep held address until replaced.
-					slog.Info("DHCPv6: server reports NoBinding for held IA_NA, re-acquiring via Request",
+					// #15071 / #19384: Status NoBinding (RFC 8415 §18.2.4) —
+					// re-acquire without waiting for T2; keep held bindings
+					// until replaced.
+					slog.Info("DHCPv6: server reports NoBinding for held IA, re-acquiring",
 						"interface", ifaceName, "address", (*committed).Address)
 					if plan.finiteExp {
 						(*leaseExpiryAt) = deadline
@@ -632,7 +634,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 						"interface", ifaceName, "withdrawn", len(pdWithdrawnErr.withdrawn))
 					remaining, _ := m.withdrawDelegatedPDs(key, (*committed), (*committedPDs), pdWithdrawnErr.withdrawn)
 					(*committedPDs) = remaining
-					if len(remaining) == 0 {
+					if len(remaining) == 0 || pdWithdrawnErr.reacquire {
 						if plan.finiteExp {
 							(*leaseExpiryAt) = deadline
 							(*leaseExpiryPending) = true
@@ -697,8 +699,8 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			break
 		}
 		if errors.Is(rerr, errV6NoBinding) {
-			// #15071: NoBinding on REBIND — re-acquire via Solicit/Request.
-			slog.Info("DHCPv6: server reports NoBinding for held IA_NA on rebind, re-acquiring via Request",
+			// #15071 / #19384: NoBinding on REBIND — re-acquire via Solicit/Request.
+			slog.Info("DHCPv6: server reports NoBinding for held IA on rebind, re-acquiring",
 				"interface", ifaceName, "address", (*committed).Address)
 		}
 		if errors.Is(rerr, errV6PDRefused) {
@@ -742,10 +744,16 @@ type dhcpv6Result struct {
 	// — an RFC 8415 §12.1 explicit withdrawal (#4874 B) — plus, when
 	// pdRefused is set, a refusal marker for held prefixes.
 	withdrawnPDs []DelegatedPrefix
-	// pdRefused is true when the reply's IA_PD carried a non-Success
-	// status (e.g. NoPrefixAvail): the server refused the delegation, so
-	// held PDs must not be extended past their own lifetimes (#14598).
+	// pdRefused is true when the reply's IA_PD carried a non-Success refusal
+	// status (e.g. NoPrefixAvail, distinct from StatusNoBinding): the server
+	// refused the delegation, so held PDs must not be extended past their own
+	// lifetimes (#14598, #19384).
 	pdRefused bool
+	// naNoBinding / pdNoBinding record an RFC 8415 §18.3.4 StatusNoBinding on
+	// a Renew/Rebind Reply when the sibling IA succeeded, signaling the run
+	// loop to send a bounded RFC 8415 §18.2.10.1 REQUEST (#19384).
+	naNoBinding bool
+	pdNoBinding bool
 	// routers is the complete observation from this exchange's RS/RA window.
 	routers   []observedRouter
 	raSampled bool
@@ -840,16 +848,16 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 		return &dhcpv6Result{lease: lease, routers: routers, raSampled: true}, nil
 	}
 
-	var adv *dhcpv6.Message
+	var (
+		adv       *dhcpv6.Message
+		parseOpts = v6opts
+		parsePrev = prev
+	)
 	switch mode {
-	case exchangeRenew, exchangeRebind:
-		rebind := mode == exchangeRebind
-		// Renew/rebind echo the actual held IA_NA/IA_PD, so use only the
-		// client-id + ORO modifiers — NOT the acquisition IA_PD hint
-		// (which would merge a hint prefix into our real IA_PD). When no
-		// PD is held but ia-pd is configured, buildV6RenewMessage
-		// re-requests the delegation with an empty IA_PD carrying this
-		// hint instead (#15069).
+	case exchangeRenew, exchangeRebind, exchangeRequest:
+		// Renew/rebind echo held IA_NA/IA_PD (or empty IAs when configured
+		// but unheld, #15069/#19384); exchangeRequest sends a targeted RFC
+		// 8415 §18.2.10.1 REQUEST for the missing IA(s) after NoBinding.
 		renewMods := m.buildDHCPv6RenewModifiers(ifaceName, v6opts)
 		var (
 			iaTypes []string
@@ -866,14 +874,30 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 				}
 			}
 		}
-		msg, err := buildV6RenewMessage(client.InterfaceAddr(), prev, prevPDs, rebind, renewMods, iaTypes, pdHint)
-		if err != nil {
-			return nil, fmt.Errorf("DHCPv6 build %s: %w", mode, err)
-		}
-		adv, err = client.SendAndRead(exCtx, nclient6.AllDHCPRelayAgentsAndServers, msg,
-			v6RenewMatcher(m, msg, prev, rebind))
-		if err != nil {
-			return nil, fmt.Errorf("DHCPv6 %s: %w", mode, err)
+		if mode == exchangeRequest {
+			reqNA, reqPD := v6RequestTargets(iaTypes, prev, prevPDs)
+			msg, err := buildV6RequestMessage(client.InterfaceAddr(), prev, reqNA, reqPD, renewMods, pdHint)
+			if err != nil {
+				return nil, fmt.Errorf("DHCPv6 build request: %w", err)
+			}
+			adv, err = client.SendAndRead(exCtx, nclient6.AllDHCPRelayAgentsAndServers, msg,
+				v6RequestMatcher(msg, prev.v6ServerDUID))
+			if err != nil {
+				return nil, fmt.Errorf("DHCPv6 request: %w", err)
+			}
+			parseOpts = scopedV6OptionsForRequest(v6opts, reqNA, reqPD)
+			parsePrev = nil
+		} else {
+			rebind := mode == exchangeRebind
+			msg, err := buildV6RenewMessage(client.InterfaceAddr(), prev, prevPDs, rebind, renewMods, iaTypes, pdHint)
+			if err != nil {
+				return nil, fmt.Errorf("DHCPv6 build %s: %w", mode, err)
+			}
+			adv, err = client.SendAndRead(exCtx, nclient6.AllDHCPRelayAgentsAndServers, msg,
+				v6RenewMatcher(m, msg, prev, rebind))
+			if err != nil {
+				return nil, fmt.Errorf("DHCPv6 %s: %w", mode, err)
+			}
 		}
 	default:
 		adv, err = v6Acquire(exCtx, client, mods)
@@ -883,11 +907,13 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 	}
 
 	wantNA := v6IANAIAID(client.InterfaceAddr())
-	result, err := m.parseV6ReplyChecked(raCtx, ifaceName, adv, v6opts, &wantNA, &v6IAPDIAID, prev)
+	result, err := m.parseV6ReplyChecked(raCtx, ifaceName, adv, parseOpts, &wantNA, &v6IAPDIAID, parsePrev)
 	if err != nil {
 		return nil, err
 	}
-	result.routers = m.observedRouterAdvertisements(raCtx, ifaceName)
+	if mode != exchangeRequest {
+		result.routers = m.observedRouterAdvertisements(raCtx, ifaceName)
+	}
 	result.raSampled = true
 	return result, nil
 }
@@ -926,6 +952,27 @@ func v6IANAStatusCode(adv *dhcpv6.Message, expectedIAID *[4]byte) *dhcpv6.OptSta
 			continue
 		}
 		return ianaOpt.Options.Status()
+	}
+	return nil
+}
+
+// v6IAPDStatusCode returns the StatusCode option inside the IA_PD matching
+// expectedIAID, or nil when no matching IA_PD carries a status (#19384).
+func v6IAPDStatusCode(adv *dhcpv6.Message, expectedIAID *[4]byte) *dhcpv6.OptStatusCode {
+	if adv == nil {
+		return nil
+	}
+	for _, opt := range adv.Options.Options {
+		iapdOpt, ok := opt.(*dhcpv6.OptIAPD)
+		if !ok {
+			continue
+		}
+		if expectedIAID != nil && iapdOpt.IaId != *expectedIAID {
+			continue
+		}
+		if st := iapdOpt.Options.Status(); st != nil {
+			return st
+		}
 	}
 	return nil
 }
@@ -1376,40 +1423,45 @@ func (m *Manager) parseV6ReplyChecked(ctx context.Context, ifaceName string, adv
 		return nil, fmt.Errorf("DHCPv6 reply on %s: %w", ifaceName, errV6AddrInvalidated)
 	}
 
-	// #15071: a Renew/Rebind Reply whose IA_NA carries Status NoBinding
-	// means the server has lost the binding — RFC 8415 §18.2.4 requires
-	// the client to send a Request (re-acquire). Surface it distinctly so
-	// the run loop re-acquires instead of carrying the address forward.
-	// selectIANAAddress skips a non-Success IA_NA, so addr is invalid here
-	// whenever this fires. Only when a held lease exists (renew/rebind):
-	// on acquisition prev is nil and the generic guard below applies.
+	// #15071 / #15224 / #19266 / #19384: classify explicit IA_PD teardown
+	// (NoPrefixAvail refusal or ValidLifetime==0 withdrawal) BEFORE IA_NA
+	// StatusNoBinding when no usable IA_NA or live IA_PD was granted, so a
+	// Reply carrying IA_NA NoBinding alongside IA_PD NoPrefixAvail or
+	// ValidLifetime==0 never skips clearDelegatedPDs / withdrawDelegatedPDs.
 	var held *Lease
 	if len(prev) > 0 {
 		held = prev[0]
 	}
+	naNoBinding := false
 	if wantNA && !addr.IsValid() && held != nil {
 		if st := v6IANAStatusCode(adv, expectedNA); st != nil && st.StatusCode == iana.StatusNoBinding {
-			return nil, fmt.Errorf("DHCPv6 reply on %s: %w", ifaceName, errV6NoBinding)
+			naNoBinding = true
 		}
 	}
-
-	// #15224 (A39-02): an explicit IA_PD refusal (pdRefused) that granted
-	// nothing usable must surface as the typed refusal, not the generic
-	// transient error — otherwise a PD-only client (wantNA=false, which
-	// never reaches the pdRefused commit arm because parse fails here)
-	// keeps advertising the refused prefix until its lifetime ends. The
-	// mixed path is unaffected: a usable IA_NA address makes this guard
-	// not fire, and the pdRefused commit arm clears the PDs there.
+	pdNoBinding := false
+	if wantPD && len(result.prefixes) == 0 && !result.pdRefused && held != nil {
+		if st := v6IAPDStatusCode(adv, expectedPD); st != nil && st.StatusCode == iana.StatusNoBinding {
+			pdNoBinding = true
+		}
+	}
 	if result.pdRefused && !addr.IsValid() && len(result.prefixes) == 0 {
 		return nil, fmt.Errorf("DHCPv6 reply on %s: %w", ifaceName, errV6PDRefused)
 	}
-	// #19266: explicit ValidLifetime==0 IA_PD withdrawal with no usable IA_NA
-	// address or replacement prefix. Still returns a non-nil error so initial
-	// acquisition fails closed (#4874), while RENEW/REBIND can inspect the
-	// withdrawn set and deprecate only the named prefixes.
 	if !addr.IsValid() && len(result.prefixes) == 0 && len(result.withdrawnPDs) > 0 {
-		return nil, &v6PDWithdrawnError{iface: ifaceName, withdrawn: result.withdrawnPDs}
+		return nil, &v6PDWithdrawnError{
+			iface:     ifaceName,
+			withdrawn: result.withdrawnPDs,
+			reacquire: naNoBinding && held != nil && held.Address.IsValid(),
+		}
 	}
+	if naNoBinding && (held.Address.IsValid() || len(result.prefixes) == 0) {
+		return nil, fmt.Errorf("DHCPv6 reply on %s: %w", ifaceName, errV6NoBinding)
+	}
+	if pdNoBinding && !addr.IsValid() {
+		return nil, fmt.Errorf("DHCPv6 reply on %s: %w", ifaceName, errV6NoBinding)
+	}
+	result.naNoBinding = naNoBinding
+	result.pdNoBinding = pdNoBinding
 
 	// A usable reply must yield either an IA_NA address or at least one
 	// LIVE delegated prefix. Count live PDs regardless of wantNA so a
@@ -1701,12 +1753,20 @@ func extractDelegatedPrefixesPinned(msg *dhcpv6.Message, ifaceName string, now t
 		if len(expectedIAID) > 0 && expectedIAID[0] != nil && iapdOpt.IaId != *expectedIAID[0] {
 			continue
 		}
-		if !v6StatusOK(iapdOpt.Options.Status()) {
-			// #14598: a non-Success IA_PD (e.g. NoPrefixAvail) is an explicit
-			// refusal, not silence. It authorises withdrawing held prefixes
-			// of this IA; stray IAPREFIX sub-options are ignored (the
-			// #10858 stray-option rule). The matcher already authenticated
-			// this Reply, so this cannot be spoofed into a teardown.
+		if st := iapdOpt.Options.Status(); !v6StatusOK(st) {
+			// #19384: StatusNoBinding is NOT a delegation refusal (RFC 8415
+			// §18.3.4 / §18.2.10.1): the server has no record of this IA_PD
+			// binding and expects a REQUEST, not silent prefix deletion.
+			// Still skip any stray IAPREFIX sub-options (#10858).
+			if st != nil && st.StatusCode == iana.StatusNoBinding {
+				continue
+			}
+			// #14598: any other non-Success IA_PD (e.g. NoPrefixAvail) is an
+			// explicit refusal, not silence. It authorises withdrawing held
+			// prefixes of this IA; stray IAPREFIX sub-options are ignored
+			// (the #10858 stray-option rule). The matcher already
+			// authenticated this Reply, so this cannot be spoofed into a
+			// teardown.
 			pdRefused = true
 			withdrawn = append(withdrawn, DelegatedPrefix{Interface: ifaceName, Obtained: now})
 			continue

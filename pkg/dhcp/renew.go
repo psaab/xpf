@@ -3,6 +3,9 @@ package dhcp
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"time"
@@ -364,7 +367,7 @@ func (m *Manager) v6ExchangeWithRA(exchangeCtx, raCtx context.Context, ifaceName
 	if err != nil || result == nil || result.lease == nil {
 		return result, err
 	}
-	if !result.raSampled {
+	if mode != exchangeRequest && !result.raSampled {
 		result.routers = m.observedRouterAdvertisements(raCtx, ifaceName)
 		result.raSampled = true
 	}
@@ -454,15 +457,18 @@ func v4RenewDest(prev *Lease, rebind bool) *net.UDPAddr {
 // dhcpv6.NewSolicit does) and IA_PD uses {0,0,0,1} (as
 // buildDHCPv6Modifiers does), so the server matches the existing binding.
 //
-// #15069 (A39-01): when ia-pd is configured (iaTypes contains "ia-pd")
-// but no delegation is currently held — the initial acquisition
-// answered NoPrefixAvail, a renewal refused/withdrew it, or the
-// #14598 per-prefix expiry pruned it — the RENEW/REBIND must still
-// carry an empty IA_PD (with the acquisition hint from pdHint when
-// non-nil) so the server can grant a prefix on this cycle. Without
-// it, an IA_NA-only RENEW renews the address forever and the missing
-// delegation is never re-requested until the IA_NA itself expires
-// or an operator runs request dhcp renew.
+// #15069 (A39-01) / #19384: when ia-pd is configured (iaTypes contains
+// "ia-pd") but no delegation is currently held — the initial acquisition
+// answered NoPrefixAvail, a renewal refused/withdrew it, or the #14598
+// per-prefix expiry pruned it — the RENEW/REBIND still carries an empty
+// IA_PD (with the acquisition hint from pdHint when non-nil) so the server
+// can grant a prefix on this cycle (or answer NoBinding so the client sends
+// an RFC 8415 §18.2.10.1 REQUEST). Symmetrically, when ia-na is configured
+// (including the default empty iaTypes, matching parseV6ReplyChecked) but no
+// IA_NA address is currently held (e.g. initial acquisition granted only
+// IA_PD), the RENEW/REBIND carries an empty IA_NA (IAID derived from
+// hwaddr) so the missing address is re-requested rather than staying absent
+// forever while IA_PD keeps renewing.
 func buildV6RenewMessage(hwaddr net.HardwareAddr, prev *Lease, prevPDs []DelegatedPrefix, rebind bool, mods []dhcpv6.Modifier, iaTypes []string, pdHint *dhcpv6.OptIAPrefix) (*dhcpv6.Message, error) {
 	msg, err := dhcpv6.NewMessage()
 	if err != nil {
@@ -485,17 +491,18 @@ func buildV6RenewMessage(hwaddr net.HardwareAddr, prev *Lease, prevPDs []Delegat
 		dhcpv6.WithServerID(prev.v6ServerDUID)(msg)
 	}
 
-	// Echo the held IA_NA address.
+	// Echo the held IA_NA address, or, when none is held but ia-na is
+	// configured (including default empty iaTypes), re-request with an
+	// empty IA_NA (#19384).
 	if prev != nil && prev.Address.IsValid() {
-		var iaid [4]byte
-		if l := len(hwaddr); l >= 4 {
-			copy(iaid[:], hwaddr[l-4:l])
-		}
+		iaid := v6IANAIAID(hwaddr)
 		dhcpv6.WithIANA(dhcpv6.OptIAAddress{
 			IPv6Addr:      net.IP(prev.Address.Addr().AsSlice()),
 			ValidLifetime: prev.LeaseTime,
 		})(msg)
 		dhcpv6.WithIAID(iaid)(msg)
+	} else if v6WantsNA(iaTypes) {
+		msg.AddOption(&dhcpv6.OptIANA{IaId: v6IANAIAID(hwaddr)})
 	}
 
 	// Echo the held delegated prefixes (IA_PD), or, when none are
@@ -513,21 +520,97 @@ func buildV6RenewMessage(hwaddr net.HardwareAddr, prev *Lease, prevPDs []Delegat
 				},
 			})
 		}
-		dhcpv6.WithIAPD([4]byte{0, 0, 0, 1}, prefixes...)(msg)
+		dhcpv6.WithIAPD(v6IAPDIAID, prefixes...)(msg)
 	} else if v6WantsPD(iaTypes) {
 		if pdHint != nil {
-			dhcpv6.WithIAPD([4]byte{0, 0, 0, 1}, pdHint)(msg)
+			dhcpv6.WithIAPD(v6IAPDIAID, pdHint)(msg)
 		} else {
-			dhcpv6.WithIAPD([4]byte{0, 0, 0, 1})(msg)
+			dhcpv6.WithIAPD(v6IAPDIAID)(msg)
 		}
 	}
 
 	return msg, nil
 }
 
+// buildV6RequestMessage builds an RFC 8415 §18.2.2 / §18.2.10.1 REQUEST
+// addressed to prev.v6ServerDUID to establish bindings for the missing IA(s)
+// after a RENEW/REBIND Reply returned Status NoBinding (#19384). Only the
+// requested empty IA(s) are included (with the acquisition IAIDs and any
+// configured PD prefix-length hint) so co-held live bindings are left
+// undisturbed.
+func buildV6RequestMessage(hwaddr net.HardwareAddr, prev *Lease, requestNA, requestPD bool, mods []dhcpv6.Modifier, pdHint *dhcpv6.OptIAPrefix) (*dhcpv6.Message, error) {
+	if prev == nil || prev.v6ServerDUID == nil {
+		return nil, fmt.Errorf("DHCPv6 request requires a target server DUID")
+	}
+	if !requestNA && !requestPD {
+		return nil, fmt.Errorf("DHCPv6 request requires at least one IA")
+	}
+	msg, err := dhcpv6.NewMessage()
+	if err != nil {
+		return nil, err
+	}
+	msg.MessageType = dhcpv6.MessageTypeRequest
+	for _, mod := range mods {
+		mod(msg)
+	}
+	msg.AddOption(dhcpv6.OptElapsedTime(0))
+	dhcpv6.WithServerID(prev.v6ServerDUID)(msg)
+	if requestNA {
+		msg.AddOption(&dhcpv6.OptIANA{IaId: v6IANAIAID(hwaddr)})
+	}
+	if requestPD {
+		if pdHint != nil {
+			dhcpv6.WithIAPD(v6IAPDIAID, pdHint)(msg)
+		} else {
+			dhcpv6.WithIAPD(v6IAPDIAID)(msg)
+		}
+	}
+	return msg, nil
+}
+
+// v6RequestMatcher accepts a Reply tied to an RFC 8415 §18.2.10.1 REQUEST's
+// transaction ID, client DUID, and target server DUID (#19384). Unlike
+// v6ReplyMatches (used during Solicit/Advertise acquisition), it accepts a
+// Reply from the target server even when the requested IA carries a refusal
+// status (e.g. NoPrefixAvail / NoAddrsAvail) so the client stops
+// retransmitting immediately and lets parseV6ReplyChecked classify the status.
+func v6RequestMatcher(req *dhcpv6.Message, expectedServer dhcpv6.DUID) nclient6.Matcher {
+	var clientID dhcpv6.DUID
+	if req != nil {
+		clientID = req.Options.ClientID()
+	}
+	return func(resp *dhcpv6.Message) bool {
+		if req == nil || resp == nil ||
+			resp.MessageType != dhcpv6.MessageTypeReply ||
+			resp.TransactionID != req.TransactionID ||
+			clientID == nil ||
+			!sameDUID(resp.Options.ClientID(), clientID) {
+			return false
+		}
+		serverID := resp.Options.ServerID()
+		return serverID != nil && expectedServer != nil && sameDUID(serverID, expectedServer)
+	}
+}
+
+// v6WantsNA reports whether the configured IA types include ia-na
+// (matching parseV6ReplyChecked's default wantNA=true when iaTypes is
+// empty), so the renew and request builders re-request a missing IA_NA
+// only when one is configured (#19384).
+func v6WantsNA(iaTypes []string) bool {
+	if len(iaTypes) == 0 {
+		return true
+	}
+	for _, t := range iaTypes {
+		if t == "ia-na" {
+			return true
+		}
+	}
+	return false
+}
+
 // v6WantsPD reports whether the configured IA types include ia-pd
-// (the same membership parse parseV6ReplyChecked applies), so the
-// renew builder re-requests a missing delegation only when one was
+// (the same membership parseV6ReplyChecked applies), so the renew and
+// request builders re-request a missing delegation only when one was
 // configured (#15069).
 func v6WantsPD(iaTypes []string) bool {
 	for _, t := range iaTypes {
@@ -536,4 +619,200 @@ func v6WantsPD(iaTypes []string) bool {
 		}
 	}
 	return false
+}
+
+// v6RequestTargets determines which configured IA(s) an exchangeRequest
+// should request from prev and prevPDs (#19384): IA_NA when configured and
+// not currently held, IA_PD when configured and prevPDs is empty.
+func v6RequestTargets(iaTypes []string, prev *Lease, prevPDs []DelegatedPrefix) (requestNA, requestPD bool) {
+	requestNA = v6WantsNA(iaTypes) && (prev == nil || !prev.Address.IsValid())
+	requestPD = v6WantsPD(iaTypes) && len(prevPDs) == 0
+	return requestNA, requestPD
+}
+
+// scopedV6OptionsForRequest returns a shallow copy of opts whose IATypes
+// contain only the IA(s) requested by an RFC 8415 §18.2.10.1 REQUEST
+// (#19384), preserving PinnedPrefixes, RAIface, and other interface settings
+// while keeping parseV6ReplyChecked focused on the requested IA(s).
+func scopedV6OptionsForRequest(opts *DHCPv6Options, requestNA, requestPD bool) *DHCPv6Options {
+	iaTypes := make([]string, 0, 2)
+	if requestNA {
+		iaTypes = append(iaTypes, "ia-na")
+	}
+	if requestPD {
+		iaTypes = append(iaTypes, "ia-pd")
+	}
+	if opts == nil {
+		return &DHCPv6Options{IATypes: iaTypes}
+	}
+	cp := *opts
+	cp.IATypes = iaTypes
+	return &cp
+}
+
+// mergeV6RequestedIANA merges a newly acquired IA_NA lease from an
+// exchangeRequest Reply with the previously committed PD-bearing lease so
+// DNS, domain-search, server DUID, and still-live RA gateway/route state are
+// preserved when the IA_NA-only Reply omits them (#19384). Expired RA state
+// is pruned at now before copying and on the merged result so an RA gateway
+// or route that expired during the REQUEST RTT is never resurrected.
+func mergeV6RequestedIANA(prev, requested *Lease, now time.Time) *Lease {
+	merged := *requested
+	merged.leaseExpiryApplies = true
+	if prev != nil {
+		held := *prev
+		held.ClasslessRoutes = append([]LeaseRoute(nil), prev.ClasslessRoutes...)
+		held.raRouteExpires = cloneRARouteExpiries(prev.raRouteExpires)
+		expireIPv6RouterState(&held, now)
+		if merged.Interface == "" {
+			merged.Interface = held.Interface
+		}
+		if merged.Family == 0 {
+			merged.Family = held.Family
+		}
+		if merged.v6ServerDUID == nil {
+			merged.v6ServerDUID = held.v6ServerDUID
+		}
+		if len(merged.DNS) == 0 && len(held.DNS) > 0 {
+			merged.DNS = append([]netip.Addr(nil), held.DNS...)
+		}
+		if len(merged.DomainSearch) == 0 && len(held.DomainSearch) > 0 {
+			merged.DomainSearch = append([]string(nil), held.DomainSearch...)
+		}
+		if !merged.Gateway.IsValid() && held.Gateway.IsValid() {
+			merged.Gateway = held.Gateway
+			merged.raGatewayExpiresAt = held.raGatewayExpiresAt
+			merged.raGatewayPreference = held.raGatewayPreference
+		}
+		if len(merged.ClasslessRoutes) == 0 && len(held.ClasslessRoutes) > 0 {
+			merged.ClasslessRoutes = append([]LeaseRoute(nil), held.ClasslessRoutes...)
+			merged.raRouteExpires = cloneRARouteExpiries(held.raRouteExpires)
+		}
+	}
+	expireIPv6RouterState(&merged, now)
+	return &merged
+}
+
+// reestablishV6MissingIA runs a single bounded RFC 8415 §18.2.10.1 REQUEST
+// after a RENEW/REBIND Reply succeeded for one IA while returning Status
+// NoBinding for the other (#19384):
+//   - Leg A (renewed.pdNoBinding): requests IA_PD from the responding server
+//     while keeping the renewed IA_NA intact; commits newly granted PDs,
+//     clears held PDs on explicit NoPrefixAvail (errV6PDRefused), and leaves
+//     the renewed IA_NA intact on timeout/non-grant without spinning.
+//   - Leg B (renewed.naNoBinding, no held IA_NA): requests IA_NA from the
+//     responding server while keeping the renewed IA_PD intact; merges and
+//     commits the newly granted IA_NA address, and keeps the renewed IA_PD
+//     intact on refusal/timeout without spinning.
+//
+// At most one REQUEST attempt runs per renewal cycle so a misbehaving server
+// returning NoBinding indefinitely cannot busy-spin.
+func (m *Manager) reestablishV6MissingIA(
+	ctx context.Context,
+	ifaceName string, key clientKey,
+	mode dhcpExchangeMode,
+	tracker *v6RenewalTracker,
+	renewed *dhcpv6Result,
+	committed **Lease, committedPDs *[]DelegatedPrefix,
+) v6CycleStep {
+	if renewed == nil || (*committed) == nil {
+		return v6StepContinue
+	}
+	needPD := renewed.pdNoBinding
+	needNA := renewed.naNoBinding && !(*committed).Address.IsValid()
+	if !needPD && !needNA {
+		return v6StepContinue
+	}
+
+	reqCtx := ctx
+	cancelReq := func() {}
+	if (*committed).LeaseTime > 0 && (*committed).LeaseTime < infiniteLifetime {
+		rem := (*committed).LeaseTime
+		if exp := (*committed).ExpiresAt(); !exp.IsZero() {
+			rem = remainingTimer(exp, m.now())
+		}
+		if rem <= 0 {
+			return v6StepContinue
+		}
+		reqCtx, cancelReq = context.WithTimeout(ctx, rem)
+	}
+	defer cancelReq()
+
+	if needPD {
+		slog.Info("DHCPv6: server reported NoBinding for IA_PD on "+mode.String()+", sending Request to re-establish",
+			"interface", ifaceName)
+		reqRes, reqErr := m.v6ExchangeWithRA(reqCtx, reqCtx, ifaceName, exchangeRequest, (*committed), nil)
+		if ctx.Err() != nil {
+			m.cleanupV6OnCancel(key, ifaceName, (*committed))
+			return v6StepCancelled
+		}
+		switch {
+		case reqErr == nil && reqRes != nil && len(reqRes.prefixes) > 0:
+			if reqCtx.Err() != nil {
+				slog.Warn("DHCPv6: skipping IA_PD commit after lease deadline elapsed during Request",
+					"interface", ifaceName)
+				return v6StepContinue
+			}
+			if exp := (*committed).ExpiresAt(); !exp.IsZero() && !m.now().Before(exp) {
+				slog.Warn("DHCPv6: skipping IA_PD commit after IA_NA lease expired during Request",
+					"interface", ifaceName)
+				return v6StepContinue
+			}
+			if cerr := m.commitLease(key, (*committed), (*committed), reqRes.prefixes, (*committedPDs), true); cerr != nil {
+				slog.Warn("DHCPv6: failed to commit re-established IA_PD",
+					"interface", ifaceName, "err", cerr)
+				return v6StepContinue
+			}
+			(*committedPDs) = reqRes.prefixes
+			for _, dp := range reqRes.prefixes {
+				obt := dp.Obtained
+				if obt.IsZero() {
+					obt = (*committed).Obtained
+				}
+				tracker.clear(makeV6AttemptKey(dp.Prefix, obt, true))
+			}
+			tracker.retain((*committed), (*committedPDs))
+			slog.Info("DHCPv6: re-established IA_PD via Request",
+				"interface", ifaceName, "delegated_prefixes", len(reqRes.prefixes))
+		case errors.Is(reqErr, errV6PDRefused):
+			slog.Info("DHCPv6: server refused IA_PD on Request after NoBinding",
+				"interface", ifaceName)
+			if len(*committedPDs) > 0 {
+				m.clearDelegatedPDs(key, (*committed))
+				(*committedPDs) = nil
+				tracker.retain((*committed), (*committedPDs))
+			}
+		default:
+			slog.Warn("DHCPv6: Request to re-establish IA_PD after NoBinding did not obtain a prefix",
+				"interface", ifaceName, "err", reqErr)
+		}
+	}
+
+	if needNA {
+		slog.Info("DHCPv6: server reported NoBinding for IA_NA on "+mode.String()+", sending Request to re-establish",
+			"interface", ifaceName)
+		reqRes, reqErr := m.v6ExchangeWithRA(reqCtx, reqCtx, ifaceName, exchangeRequest, (*committed), (*committedPDs))
+		if ctx.Err() != nil {
+			m.cleanupV6OnCancel(key, ifaceName, (*committed))
+			return v6StepCancelled
+		}
+		if reqErr == nil && reqRes != nil && reqRes.lease != nil && reqRes.lease.Address.IsValid() {
+			merged := mergeV6RequestedIANA((*committed), reqRes.lease, m.now())
+			if cerr := m.commitLease(key, merged, (*committed), (*committedPDs), (*committedPDs), false); cerr != nil {
+				slog.Warn("DHCPv6: failed to apply re-established IA_NA address",
+					"interface", ifaceName, "address", merged.Address, "err", cerr)
+				return v6StepContinue
+			}
+			(*committed) = merged
+			tracker.clear(makeV6AttemptKey(merged.Address, merged.Obtained, false))
+			tracker.retain((*committed), (*committedPDs))
+			slog.Info("DHCPv6: re-established IA_NA via Request",
+				"interface", ifaceName, "address", merged.Address, "lease_time", merged.LeaseTime)
+		} else {
+			slog.Warn("DHCPv6: Request to re-establish IA_NA after NoBinding did not obtain an address",
+				"interface", ifaceName, "err", reqErr)
+		}
+	}
+
+	return v6StepContinue
 }

@@ -38,6 +38,7 @@ const (
 	exchangeAcquire dhcpExchangeMode = iota // DHCPv4 DISCOVER / DHCPv6 SOLICIT
 	exchangeRenew                           // T1: unicast REQUEST(RENEW) / RENEW
 	exchangeRebind                          // T2: broadcast REQUEST(REBIND) / REBIND
+	exchangeRequest                         // RFC 8415 §18.2.10.1 REQUEST after NoBinding
 )
 
 func (mode dhcpExchangeMode) String() string {
@@ -46,6 +47,8 @@ func (mode dhcpExchangeMode) String() string {
 		return "renew"
 	case exchangeRebind:
 		return "rebind"
+	case exchangeRequest:
+		return "request"
 	default:
 		return "acquire"
 	}
