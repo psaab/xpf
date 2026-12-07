@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+
+	"github.com/psaab/xpf/pkg/config"
 )
 
 // VRRPv3 constants.
@@ -14,6 +16,28 @@ const (
 
 	// VRRPv3 header is 8 bytes (before IP addresses).
 	vrrpHeaderLen = 8
+
+	// L3 header sizes used for VRRP advert wire-length and MTU math (#19453).
+	ipv4HeaderLen = 20
+	ipv6HeaderLen = 40
+
+	// maxVRRPL2HeaderLen covers Ethernet (14B) plus up to two 802.1Q/802.1ad
+	// VLAN tags (8B) = 22 bytes.
+	maxVRRPL2HeaderLen = 14 + 8
+
+	// maxVRRPPayloadIPv6 is the wire length of a VRRPv3 IPv6 advertisement
+	// carrying the maximum MaxAdvertAddrCount (255) addresses: 8 + 16*255 = 4088.
+	maxVRRPPayloadIPv6 = vrrpHeaderLen + MaxAdvertAddrCount*16
+
+	// maxVRRPFrameIPv6 is the Ethernet+QinQ+IPv6+VRRPv3 frame size of a
+	// maximum 255-address IPv6 advert: 22 + 40 + 4088 = 4150 bytes.
+	maxVRRPFrameIPv6 = maxVRRPL2HeaderLen + ipv6HeaderLen + maxVRRPPayloadIPv6
+
+	// maxVRRPReceiveBufSize sizes all VRRP receive buffers (AF_PACKET SOCK_RAW,
+	// IPv4 raw, IPv6 raw) to hold a full 255-address IPv6 VRRPv3 Ethernet frame
+	// (4150 bytes) plus headroom for IPv6 extension headers walked by
+	// walkIPv6ExtHeaders (#19453). Rounded to 4608 bytes (9 * 512).
+	maxVRRPReceiveBufSize = 4608
 )
 
 // MinAdvertAddrCount / MaxAdvertAddrCount bound the number of virtual IP
@@ -351,4 +375,21 @@ func MaxConfiguredVIPs(isIPv6 bool) int {
 		return MaxAdvertAddrCount - 1
 	}
 	return MaxAdvertAddrCount
+}
+
+// MaxConfiguredVIPsForMTU returns the largest number of configured virtual
+// addresses of one family that fit in BOTH the VRRPv3 1-byte Count field and
+// an unfragmented IP packet on a link with L3 MTU mtu (#19453). Delegates to
+// config.MaxVRRPVirtualAddressesForMTU so commit validation and runtime guards
+// share a single formula. When mtu <= 0, only MaxConfiguredVIPs applies.
+func MaxConfiguredVIPsForMTU(isIPv6 bool, mtu int) int {
+	wireMax := MaxConfiguredVIPs(isIPv6)
+	if mtu <= 0 {
+		return wireMax
+	}
+	mtuMax := config.MaxVRRPVirtualAddressesForMTU(isIPv6, mtu)
+	if mtuMax < wireMax {
+		return mtuMax
+	}
+	return wireMax
 }

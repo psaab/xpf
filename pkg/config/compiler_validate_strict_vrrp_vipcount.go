@@ -25,6 +25,17 @@ import (
 const (
 	MaxVRRPVirtualAddressesIPv4 = 255
 	MaxVRRPVirtualAddressesIPv6 = 254
+
+	// DefaultVRRPEffectiveMTU is the assumed L3 MTU when neither the interface
+	// nor the unit configures an explicit MTU (#19453). Standard Ethernet runs
+	// at 1500 bytes, where IPv6 VRRPv3 adverts with >=90 configured VIPs
+	// (40 + 8 + 16*91 = 1504 bytes) fragment with Next-Header 44 and are
+	// unconditionally dropped by peers.
+	DefaultVRRPEffectiveMTU = 1500
+
+	vrrpIPv4HeaderLen = 20
+	vrrpIPv6HeaderLen = 40
+	vrrpHeaderLen     = 8
 )
 
 // maxVRRPVirtualAddresses returns the per-family configured-VIP ceiling.
@@ -33,6 +44,52 @@ func maxVRRPVirtualAddresses(isIPv6 bool) int {
 		return MaxVRRPVirtualAddressesIPv6
 	}
 	return MaxVRRPVirtualAddressesIPv4
+}
+
+// VRRPAdvertPacketLen returns the L3 IP packet length (IP header + VRRPv3
+// header + wire addresses, including the mandatory IPv6 link-local prepend)
+// for configuredVIPs virtual addresses of the given family (#19453).
+// Returns 0 when configuredVIPs <= 0.
+func VRRPAdvertPacketLen(isIPv6 bool, configuredVIPs int) int {
+	if configuredVIPs <= 0 {
+		return 0
+	}
+	if isIPv6 {
+		return vrrpIPv6HeaderLen + vrrpHeaderLen + (configuredVIPs+1)*16
+	}
+	return vrrpIPv4HeaderLen + vrrpHeaderLen + configuredVIPs*4
+}
+
+// MaxVRRPVirtualAddressesForMTU returns the largest number of configured
+// virtual addresses of one family that fit in BOTH the VRRPv3 1-byte Count
+// field and an unfragmented IP packet on a link with L3 MTU mtu (#19453).
+// When mtu <= 0, only the wire-format limit applies.
+func MaxVRRPVirtualAddressesForMTU(isIPv6 bool, mtu int) int {
+	wireMax := maxVRRPVirtualAddresses(isIPv6)
+	if mtu <= 0 {
+		return wireMax
+	}
+	var mtuMax int
+	if isIPv6 {
+		avail := mtu - vrrpIPv6HeaderLen - vrrpHeaderLen
+		if avail < 16 {
+			return 0
+		}
+		mtuMax = avail/16 - 1
+	} else {
+		avail := mtu - vrrpIPv4HeaderLen - vrrpHeaderLen
+		if avail < 0 {
+			return 0
+		}
+		mtuMax = avail / 4
+	}
+	if mtuMax < 0 {
+		return 0
+	}
+	if mtuMax < wireMax {
+		return mtuMax
+	}
+	return wireMax
 }
 
 // countVRRPVIPFamilies counts distinct canonical address/prefix identities by
@@ -62,9 +119,17 @@ func countVRRPVIPFamilies(vips []string) (nV4, nV6 int) {
 }
 
 // vrrpVIPCountErr builds the operator-facing rejection for an over-capacity
-// family, or nil when both families fit. `where` names the offending config
-// object (interface/unit/group) and is prefixed onto the message.
+// family against the wire-format ceiling only, or nil when both families fit.
+// `where` names the offending config object (interface/unit/group) and is
+// prefixed onto the message.
 func vrrpVIPCountErr(where string, vips []string) error {
+	return vrrpVIPCountErrForMTU(where, vips, 0)
+}
+
+// vrrpVIPCountErrForMTU checks both the RFC 5798 1-byte Count field ceiling
+// and, when mtu > 0, that the resulting IPv4/IPv6 VRRPv3 advertisement fits
+// unfragmented in L3 MTU mtu (#19453).
+func vrrpVIPCountErrForMTU(where string, vips []string, mtu int) error {
 	nV4, nV6 := countVRRPVIPFamilies(vips)
 	for _, fam := range []struct {
 		isIPv6 bool
@@ -78,20 +143,125 @@ func vrrpVIPCountErr(where string, vips []string) error {
 			"IPv6 advertisement)"},
 	} {
 		limit := maxVRRPVirtualAddresses(fam.isIPv6)
-		if fam.n <= limit {
-			continue
+		if fam.n > limit {
+			return fmt.Errorf("%s carries %d %s virtual addresses, which exceeds the "+
+				"maximum of %d that fit in a VRRPv3 advertisement%s — the "+
+				"advertisement's address count is a single wire byte (RFC 5798 "+
+				"§5.2.4), so every advert for this group would fail to build while "+
+				"the node still claimed the virtual addresses: the peer stops "+
+				"hearing this master, promotes itself, and both nodes answer for "+
+				"the same addresses — reduce the virtual-address count or split the "+
+				"addresses across additional groups",
+				where, fam.n, fam.name, limit, fam.extra)
 		}
-		return fmt.Errorf("%s carries %d %s virtual addresses, which exceeds the "+
-			"maximum of %d that fit in a VRRPv3 advertisement%s — the "+
-			"advertisement's address count is a single wire byte (RFC 5798 "+
-			"§5.2.4), so every advert for this group would fail to build while "+
-			"the node still claimed the virtual addresses: the peer stops "+
-			"hearing this master, promotes itself, and both nodes answer for "+
-			"the same addresses — reduce the virtual-address count or split the "+
-			"addresses across additional groups",
-			where, fam.n, fam.name, limit, fam.extra)
+		if mtu > 0 && fam.n > 0 {
+			mtuLimit := MaxVRRPVirtualAddressesForMTU(fam.isIPv6, mtu)
+			if fam.n > mtuLimit {
+				pktLen := VRRPAdvertPacketLen(fam.isIPv6, fam.n)
+				return fmt.Errorf("%s carries %d %s virtual addresses, which exceeds the "+
+					"maximum of %d that fit unfragmented in the effective L3 MTU %d "+
+					"(advertisement IP packet is %d bytes) — fragmented VRRP adverts "+
+					"are dropped by peers, causing master-down expiry and dual-MASTER; "+
+					"reduce the virtual-address count, split across additional groups, "+
+					"or raise the L3 family MTU to at least %d (Ethernet media mtu "+
+					"+14 untagged / +18 tagged)",
+					where, fam.n, fam.name, mtuLimit, mtu, pktLen, pktLen)
+			}
+		}
 	}
 	return nil
+}
+
+// vrrpEffectiveParentMTU returns the compiled L3 MTU of ifc's physical/parent
+// link using the same precedence as validateVlanUnitMTUStrict (#9837),
+// validateIPv6UnitMTUStrict (#13936), and planPhysDesired, or 0 when unset.
+// Disabled units are ignored (#16590), and canonical "irb" units are
+// independent logical SVIs that do not share a physical parent link (#19453).
+func vrrpEffectiveParentMTU(ifName string, ifc *InterfaceConfig, unitNums []int, referenced map[string]map[int]bool) int {
+	if ifName == "irb" {
+		return ifc.MTU
+	}
+	for _, un := range unitNums {
+		sibling := ifc.Units[un]
+		if sibling == nil || sibling.Disable || sibling.VlanID > 0 || sibling.Tunnel != nil ||
+			sibling.MTU <= 0 || !referenced[ifName][un] {
+			continue
+		}
+		return sibling.MTU
+	}
+	// Unzoned fallback: when no enabled untagged unit is zone-referenced, let
+	// the lowest-numbered enabled untagged non-tunnel unit with MTU > 0
+	// override ifc.MTU (matching planPhysDesired's unit-MTU override).
+	hasRefUntagged := false
+	for _, un := range unitNums {
+		sibling := ifc.Units[un]
+		if sibling != nil && !sibling.Disable && sibling.VlanID <= 0 &&
+			sibling.Tunnel == nil && referenced[ifName][un] {
+			hasRefUntagged = true
+			break
+		}
+	}
+	if !hasRefUntagged {
+		for _, un := range unitNums {
+			sibling := ifc.Units[un]
+			if sibling == nil || sibling.Disable || sibling.VlanID > 0 ||
+				sibling.Tunnel != nil || sibling.MTU <= 0 {
+				continue
+			}
+			return sibling.MTU
+		}
+	}
+	return ifc.MTU
+}
+
+// vrrpEffectiveUnitMTU returns the effective L3 MTU for a specific unit
+// carrying VRRP adverts, defaulting to DefaultVRRPEffectiveMTU (1500) when
+// neither the unit nor the interface configures an MTU (#19453).
+// Tagged VLAN sub-interfaces are clamped to effectiveParent because Linux
+// refuses a VLAN child MTU above its parent's (vlan_dev_change_mtu, #9837).
+func vrrpEffectiveUnitMTU(ifName string, unitNum int, unit *InterfaceUnit, parentMTU int, referenced map[string]map[int]bool) int {
+	if ifName == "irb" {
+		if unit != nil && unit.MTU > 0 {
+			return unit.MTU
+		}
+		if parentMTU > 0 {
+			return parentMTU
+		}
+		return DefaultVRRPEffectiveMTU
+	}
+	effectiveParent := parentMTU
+	if effectiveParent <= 0 {
+		effectiveParent = DefaultVRRPEffectiveMTU
+	}
+	if unit == nil {
+		return effectiveParent
+	}
+	mtu := unit.MTU
+	if unit.VlanID > 0 {
+		if mtu <= 0 || mtu > effectiveParent {
+			mtu = effectiveParent
+		}
+		return mtu
+	}
+	if referenced[ifName][unitNum] || mtu <= 0 {
+		return effectiveParent
+	}
+	return mtu
+}
+
+// vrrpEffectiveUntaggedRethMTU returns the effective L3 MTU for an untagged
+// RETH whose unit addresses concatenate into a single VRRP instance (#19453).
+func vrrpEffectiveUntaggedRethMTU(ifc *InterfaceConfig, unitNums []int, parentMTU int) int {
+	if parentMTU > 0 {
+		return parentMTU
+	}
+	for _, un := range unitNums {
+		unit := ifc.Units[un]
+		if unit != nil && !unit.Disable && unit.VlanID <= 0 && unit.Tunnel == nil && unit.MTU > 0 {
+			return unit.MTU
+		}
+	}
+	return DefaultVRRPEffectiveMTU
 }
 
 // validateVRRPVIPCountStrict hard-rejects, at commit / commit-check, a VRRP
@@ -141,6 +311,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 
 	// Deterministic walk so the first-error commit-check message is stable
 	// across map-ordered runs, matching the sibling strict validators.
+	referenced := vlanUnitMTUReferencedUnits9837(cfg)
 	names := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for name := range cfg.Interfaces.Interfaces {
 		names = append(names, name)
@@ -157,6 +328,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 			unitNums = append(unitNums, n)
 		}
 		sort.Ints(unitNums)
+		parentMTU := vrrpEffectiveParentMTU(ifName, ifc, unitNums, referenced)
 
 		// Explicit `vrrp-group` blocks: one instance per group, carrying that
 		// group's own virtual-address list.
@@ -165,6 +337,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 			if unit == nil || len(unit.VRRPGroups) == 0 {
 				continue
 			}
+			unitMTU := vrrpEffectiveUnitMTU(ifName, un, unit, parentMTU, referenced)
 			gkeys := make([]string, 0, len(unit.VRRPGroups))
 			for k := range unit.VRRPGroups {
 				gkeys = append(gkeys, k)
@@ -177,7 +350,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 				}
 				where := fmt.Sprintf("interfaces %s unit %d vrrp-group %d",
 					ifName, un, vg.ID)
-				if err := vrrpVIPCountErr(where, vg.VirtualAddresses); err != nil {
+				if err := vrrpVIPCountErrForMTU(where, vg.VirtualAddresses, unitMTU); err != nil {
 					return err
 				}
 			}
@@ -188,30 +361,47 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 			continue
 		}
 		if ifc.TaggingEnabled() {
-			// One instance per addressed unit.
+			// Mirror RethVIPsByRG: each tagged unit (VlanID > 0) builds its own
+			// sub-interface instance, while untagged units (VlanID == 0) share
+			// the parent netdev and concatenate into one instance.
+			var untagged []string
 			for _, un := range unitNums {
 				unit := ifc.Units[un]
-				if unit == nil || len(unit.Addresses) == 0 {
+				if unit == nil || unit.Disable || len(unit.Addresses) == 0 {
 					continue
 				}
+				if unit.VlanID <= 0 {
+					untagged = append(untagged, unit.Addresses...)
+					continue
+				}
+				unitMTU := vrrpEffectiveUnitMTU(ifName, un, unit, parentMTU, referenced)
 				where := fmt.Sprintf("interfaces %s unit %d (reth "+
 					"redundancy-group %d VRRP)", ifName, un, ifc.RedundancyGroup)
-				if err := vrrpVIPCountErr(where, unit.Addresses); err != nil {
+				if err := vrrpVIPCountErrForMTU(where, unit.Addresses, unitMTU); err != nil {
+					return err
+				}
+			}
+			if len(untagged) > 0 {
+				rethMTU := vrrpEffectiveUntaggedRethMTU(ifc, unitNums, parentMTU)
+				where := fmt.Sprintf("interfaces %s (reth redundancy-group %d VRRP)",
+					ifName, ifc.RedundancyGroup)
+				if err := vrrpVIPCountErrForMTU(where, untagged, rethMTU); err != nil {
 					return err
 				}
 			}
 			continue
 		}
-		// Untagged: every unit's addresses land in ONE instance.
+		// Untagged: every enabled unit's addresses land in ONE instance.
 		var all []string
 		for _, un := range unitNums {
-			if unit := ifc.Units[un]; unit != nil {
+			if unit := ifc.Units[un]; unit != nil && !unit.Disable {
 				all = append(all, unit.Addresses...)
 			}
 		}
+		rethMTU := vrrpEffectiveUntaggedRethMTU(ifc, unitNums, parentMTU)
 		where := fmt.Sprintf("interfaces %s (reth redundancy-group %d VRRP)",
 			ifName, ifc.RedundancyGroup)
-		if err := vrrpVIPCountErr(where, all); err != nil {
+		if err := vrrpVIPCountErrForMTU(where, all, rethMTU); err != nil {
 			return err
 		}
 	}

@@ -121,6 +121,16 @@ func (vi *vrrpInstance) becomeMaster() bool {
 	gen := vi.ownerGen.Load()
 
 	vi.vipMu.Lock()
+	// Re-check advert capacity under vipMu to close the TOCTOU window against a
+	// concurrent updateInterfaceMTU / updateVIPsWithMTU demotion (#19453).
+	if capErr := vi.getAdvertCapacityErr(); capErr != nil {
+		vi.setState(StateBackup)
+		vi.vipMu.Unlock()
+		slog.Debug("vrrp: advert capacity invalidated during promotion, not claiming ownership (fail-closed)",
+			"key", vi.key(), "err", capErr)
+		vi.emitEvent()
+		return false
+	}
 	res := vi.addVIPsLocked()
 	superseded := vi.ownerGen.Load() != gen
 	if !res.ok() || superseded {

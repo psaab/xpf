@@ -755,6 +755,10 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			// so it neither allocates nor restarts on a steady config.
 
 			probe, probeErr := m.resolveIface(inst.Interface)
+			probeMTU := 0
+			if probeErr == nil {
+				probeMTU = ifaceMTU(probe)
+			}
 			if probeErr == nil && probe.Index != existing.iface.Index {
 				ifindexChanged = true
 			} else if probeErr != nil {
@@ -775,6 +779,29 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			// reth-advertise-interval or gratuitous-arp-count is silently dropped
 			// until an unrelated restart (#5087).
 			existingVIPs := existing.vipsSnapshot()
+			vipSetChanged := !vipsEqual(existingVIPs, inst.VirtualAddresses)
+			vipUpdateBlocked := false
+			if !ifindexChanged && vipSetChanged {
+				effectiveMTU := probeMTU
+				if effectiveMTU <= 0 {
+					effectiveMTU = existing.getIfaceMTU()
+				}
+				if err := checkAdvertCapacityForMTU(inst.VirtualAddresses, effectiveMTU); err != nil {
+					slog.Warn("vrrp: retaining instance for desired VIP set exceeding interface MTU",
+						"key", existing.key(), "mtu", effectiveMTU, "err", err)
+					buildFailReason[key] = fmt.Sprintf(
+						"virtual addresses cannot produce an unfragmented advertisement on %s (MTU %d): %v",
+						inst.Interface, effectiveMTU, err)
+					vipUpdateBlocked = true
+				}
+			}
+			// Refresh live MTU on unchanged or blocked-VIP paths (valid VIP
+			// changes pass probeMTU into updateVIPsWithMTU so simultaneous MTU
+			// drop + VIP shrink uses deleteFirst cleanly). Also retain any
+			// existing advertCapacityErr during transient resolveIface misses.
+			if !ifindexChanged && (!vipSetChanged || vipUpdateBlocked) {
+				m.refreshExistingInstanceMTU(existing, key, probeMTU, buildFailReason)
+			}
 			if !ifindexChanged &&
 				existing.cfg.Priority == inst.Priority &&
 				existing.cfg.Preempt == inst.Preempt &&
@@ -783,8 +810,8 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 				existing.cfg.GARPCount == inst.GARPCount &&
 				existing.cfg.TrackInterface == inst.TrackInterface &&
 				existing.cfg.TrackPriorityCost == inst.TrackPriorityCost &&
-				vipsEqual(existingVIPs, inst.VirtualAddresses) {
-				continue // No change.
+				(!vipSetChanged || vipUpdateBlocked) {
+				continue // No change (or blocked VIP edit with no scalar change).
 			}
 			// Config changes on a bound interface update in place. In
 			// particular, a VIP-set edit must never stop a MASTER: stop()
@@ -795,9 +822,8 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			// the set; family sockets are retained when a family loses its
 			// last VIP.
 			if !ifindexChanged {
-				vipSetChanged := !vipsEqual(existingVIPs, inst.VirtualAddresses)
 				vipSocketsReady := true
-				if vipSetChanged {
+				if vipSetChanged && !vipUpdateBlocked {
 					oldV4, oldV6 := vipFamiliesIn(existingVIPs)
 					newV4, newV6 := vipFamiliesIn(inst.VirtualAddresses)
 					if (newV4 && !oldV4) || (newV6 && !oldV6) {
@@ -832,12 +858,14 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 				if trackIfaceChanged {
 					m.seedTrackState(existing, inst.TrackInterface)
 				}
-				if vipSetChanged && vipSocketsReady {
-					if err := existing.updateVIPs(inst.VirtualAddresses); err != nil {
+				if vipSetChanged && !vipUpdateBlocked && vipSocketsReady {
+					if err := existing.updateVIPsWithMTU(inst.VirtualAddresses, probeMTU); err != nil {
 						slog.Warn("vrrp: VIP set updated with kernel truth; reconcile will retry incomplete actuation",
 							"key", existing.key(), "err", err)
 						buildFailReason[key] = err.Error()
 					}
+				} else if vipSetChanged && !vipUpdateBlocked && !vipSocketsReady {
+					m.refreshExistingInstanceMTU(existing, key, probeMTU, buildFailReason)
 				}
 				continue
 			}
@@ -877,6 +905,15 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 				reason = "ifindex rebind failed: " + reason
 			}
 			buildFailReason[key] = reason
+			continue
+		}
+		if err := checkAdvertCapacityForMTU(inst.VirtualAddresses, ifaceMTU(iface)); err != nil {
+			slog.Warn("vrrp: skipping instance whose virtual addresses exceed interface MTU",
+				"interface", inst.Interface, "group_id", inst.GroupID,
+				"mtu", ifaceMTU(iface), "vip_count", len(inst.VirtualAddresses), "err", err)
+			buildFailReason[key] = fmt.Sprintf(
+				"virtual addresses cannot produce an unfragmented advertisement on %s (MTU %d): %v",
+				inst.Interface, ifaceMTU(iface), err)
 			continue
 		}
 
@@ -1300,11 +1337,12 @@ func (m *Manager) RXDropStats() map[string]uint64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	stats := make(map[string]uint64, len(m.instances)*3)
+	stats := make(map[string]uint64, len(m.instances)*4)
 	for _, vi := range m.instances {
 		k := vi.key()
 		stats[k+"/drops"] = vi.rxDrops.Load()
 		stats[k+"/received"] = vi.rxReceived.Load()
+		stats[k+"/truncated"] = vi.rxTruncated.Load()
 		stats[k+"/unrecognized_master_adverts"] = vi.unrecognizedMasterAdverts.Load()
 	}
 	return stats
@@ -1396,6 +1434,22 @@ var rawConnJoinGroup = func(rawConn *ipv4.RawConn, ifi *net.Interface, group *ne
 // socket (#17217).
 var v6JoinGroup = func(fd int, mreq *unix.IPv6Mreq) error {
 	return unix.SetsockoptIPv6Mreq(fd, unix.IPPROTO_IPV6, unix.IPV6_JOIN_GROUP, mreq)
+}
+
+// v6SetDontFrag performs the IPV6_DONTFRAG setsockopt. Package var so tests
+// can verify the option value and best-effort degradation without CAP_NET_RAW
+// (#19453).
+var v6SetDontFrag = func(fd, val int) error {
+	return unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_DONTFRAG, val)
+}
+
+// applyIPv6DontFrag sets IPV6_DONTFRAG=1 best-effort on the ip6:112 raw socket
+// (#19453): peers hard-drop Next-Header 44 (Fragment) in both cBPF and
+// walkIPv6ExtHeaders, so EMSGSIZE is strictly preferable to silent fragmentation.
+func applyIPv6DontFrag(fd int, ifName string) {
+	if err := v6SetDontFrag(fd, 1); err != nil {
+		slog.Debug("vrrp: enable IPV6_DONTFRAG failed", "interface", ifName, "err", err)
+	}
 }
 
 // packetAddAllmultiMembership performs the PACKET_ADD_MEMBERSHIP (ALLMULTI)
@@ -1801,6 +1855,10 @@ func openIPv6Socket(ifName string, iface *net.Interface, isVLAN bool) (net.Packe
 		if err := unix.SetsockoptInt(int(rawfd), unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_LOOP, 0); err != nil {
 			slog.Debug("vrrp: disable ipv6 multicast loopback failed", "interface", ifName, "err", err)
 		}
+		// Never fragment IPv6 VRRP adverts (#19453): peers hard-drop Next-Header
+		// 44 (Fragment) in both cBPF and walkIPv6ExtHeaders, so EMSGSIZE is
+		// strictly preferable to silent fragmentation.
+		applyIPv6DontFrag(int(rawfd), ifName)
 	}); err != nil {
 		slog.Warn("vrrp: ipv6 join multicast failed, VRRP adverts may not be received", "interface", ifName, "err", err)
 	}
@@ -1813,6 +1871,27 @@ func htons(v uint16) uint16 {
 	b := [2]byte{}
 	binary.BigEndian.PutUint16(b[:], v)
 	return binary.NativeEndian.Uint16(b[:])
+}
+
+// refreshExistingInstanceMTU updates a running instance's cached MTU (when
+// probeMTU > 0) or preserves an existing advertCapacityErr in buildFailReason
+// during a transient resolveIface failure (#19453).
+func (m *Manager) refreshExistingInstanceMTU(existing *vrrpInstance, key instanceKey, probeMTU int, buildFailReason map[instanceKey]string) {
+	if probeMTU > 0 {
+		if mtuErr := existing.updateInterfaceMTU(probeMTU); mtuErr != nil {
+			if _, already := buildFailReason[key]; !already {
+				buildFailReason[key] = fmt.Sprintf(
+					"virtual addresses exceed interface MTU %d: %v", probeMTU, mtuErr)
+			}
+		}
+		return
+	}
+	if capErr := existing.getAdvertCapacityErr(); capErr != nil {
+		if _, already := buildFailReason[key]; !already {
+			buildFailReason[key] = fmt.Sprintf(
+				"virtual addresses exceed interface MTU: %v", capErr)
+		}
+	}
 }
 
 // vipsEqual compares ordered configured representations. Spelling/order-only

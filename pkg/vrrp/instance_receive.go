@@ -110,7 +110,7 @@ func (vi *vrrpInstance) expectedIfindex() int {
 
 // receiver reads VRRP packets from the per-instance raw socket.
 func (vi *vrrpInstance) receiver() {
-	buf := make([]byte, 1500)
+	buf := make([]byte, maxVRRPReceiveBufSize)
 	vi.socketMu.RLock()
 	rawConn, conn := vi.rawConn, vi.conn
 	vi.socketMu.RUnlock()
@@ -202,7 +202,7 @@ func (vi *vrrpInstance) receiver() {
 // IPv6 header for raw sockets, so ReadFrom returns the VRRP payload directly.
 // Source address comes from the addr parameter of ReadFrom.
 func (vi *vrrpInstance) receiverIPv6() {
-	buf := make([]byte, 1500)
+	buf := make([]byte, maxVRRPReceiveBufSize)
 	vi.socketMu.RLock()
 	conn, recv := vi.ipv6Conn, vi.ipv6Recv
 	vi.socketMu.RUnlock()
@@ -261,6 +261,9 @@ func (vi *vrrpInstance) receiverIPv6() {
 			}
 		}
 
+		// buf is sized to maxVRRPReceiveBufSize (4608B), exceeding the 4088B
+		// maximum legal VRRPv3 IPv6 payload (ip6:112 strips IPv6 headers);
+		// AF_PACKET enforces MSG_TRUNC explicitly via unix.Recvmsg (#19453).
 		if n < vrrpHeaderLen {
 			continue
 		}
@@ -329,7 +332,7 @@ func (vi *vrrpInstance) receiverIPv6() {
 // VLAN_VALID / VID 0 means "not proven tagged-sibling", so native
 // delivery is never regressed on a kernel that omits the cmsg.
 func (vi *vrrpInstance) receiverAfPacket() {
-	buf := make([]byte, 1500)
+	buf := make([]byte, maxVRRPReceiveBufSize)
 	oob := make([]byte, unix.CmsgSpace(int(unsafe.Sizeof(unix.TpacketAuxdata{}))))
 	// The bound netdev's VLAN-ness is fixed for the life of the socket
 	// (openSocketWith derives the same value from the same spelling), so
@@ -342,7 +345,7 @@ func (vi *vrrpInstance) receiverAfPacket() {
 		default:
 		}
 
-		n, oobn, _, from, err := afPacketRecvmsg(vi.afPacketFD, buf, oob, 0)
+		n, oobn, flags, from, err := afPacketRecvmsg(vi.afPacketFD, buf, oob, 0)
 		if err != nil {
 			select {
 			case <-vi.stopCh:
@@ -373,6 +376,15 @@ func (vi *vrrpInstance) receiverAfPacket() {
 			if tci, tagged := afPacketAuxdataVLANTag(oob, oobn); tagged && tci&0x0fff != 0 {
 				continue
 			}
+		}
+
+		// Drop frames truncated by the kernel because they exceeded our
+		// receive buffer (#19453). Feeding truncated bytes into
+		// ParseVRRPPacket fails only at slog.Debug and silently starves the
+		// peer election (dual-MASTER).
+		if flags&unix.MSG_TRUNC != 0 || n > len(buf) {
+			vi.warnRXTruncated(n, len(buf))
+			continue
 		}
 
 		// Need at least 14 bytes to read the ethertype.
@@ -493,8 +505,6 @@ func (vi *vrrpInstance) parseAfPacketIPv4(buf []byte, n, ethHeaderLen int) {
 // preceded by one or more IPv6 extension headers (#2155); walkIPv6ExtHeaders
 // finds the real payload offset.
 func (vi *vrrpInstance) parseAfPacketIPv6(buf []byte, n, ethHeaderLen int) {
-	const ipv6HeaderLen = 40
-
 	// Minimum: eth header + 40-byte IPv6 + 8-byte VRRP.
 	if n < ethHeaderLen+ipv6HeaderLen+vrrpHeaderLen {
 		return
@@ -588,7 +598,6 @@ func (vi *vrrpInstance) enqueuePacket(pkt *VRRPPacket, isIPv6 bool) {
 // nor read out of bounds.
 func walkIPv6ExtHeaders(ip6 []byte, ip6Len int) (int, bool) {
 	const (
-		ipv6HeaderLen     = 40
 		maxIPv6ExtHeaders = 8
 		nhVRRP            = 112
 		nhHopByHop        = 0
@@ -666,6 +675,22 @@ func (vi *vrrpInstance) warnRXDrop() {
 	}
 	slog.Warn("vrrp: rx channel full, dropping advertisements",
 		"key", vi.key(), "total_drops", drops)
+}
+
+// warnRXTruncated increments the truncated-frame counter and logs a
+// rate-limited warning when recvmsg reports MSG_TRUNC (#19453).
+func (vi *vrrpInstance) warnRXTruncated(n, bufLen int) {
+	trunc := vi.rxTruncated.Add(1)
+	now := time.Now().UnixNano()
+	last := vi.lastTruncWarn.Load()
+	if elapsed := now - last; elapsed >= 0 && elapsed < int64(10*time.Second) {
+		return
+	}
+	if !vi.lastTruncWarn.CompareAndSwap(last, now) {
+		return
+	}
+	slog.Warn("vrrp: received truncated advertisement (MSG_TRUNC), dropping frame",
+		"key", vi.key(), "bytes_read", n, "buf_size", bufLen, "total_truncated", trunc)
 }
 
 // afPacketRecvmsg is the recvmsg(2) entry point used by receiverAfPacket.

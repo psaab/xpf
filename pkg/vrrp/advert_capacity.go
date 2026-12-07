@@ -34,6 +34,15 @@ func splitVIPsByFamily(vips []string) (v4Addrs, v6Addrs []net.IP) {
 	return v4Addrs, v6Addrs
 }
 
+// ifaceMTU extracts a positive L3 MTU from iface, or returns 0 when iface is
+// nil or carries no MTU (synthetic unit-test interfaces).
+func ifaceMTU(iface *net.Interface) int {
+	if iface == nil || iface.MTU <= 0 {
+		return 0
+	}
+	return iface.MTU
+}
+
 // checkAdvertCapacity reports why the given configured virtual-address set cannot
 // produce a legal VRRPv3 advertisement, or nil if it can (#6779).
 //
@@ -71,6 +80,16 @@ func splitVIPsByFamily(vips []string) (v4Addrs, v6Addrs []net.IP) {
 // The predicate is pure for a given VIP list. It is evaluated at construction
 // and again when updateVIPs changes the live configuration (#10780).
 func checkAdvertCapacity(vips []string) error {
+	return checkAdvertCapacityForMTU(vips, 0)
+}
+
+// checkAdvertCapacityForMTU checks both the RFC 5798 1-byte Count field
+// ceiling and, when mtu > 0, that the resulting IPv4/IPv6 advertisement fits
+// unfragmented inside interface L3 MTU mtu (#6779, #19453). On Linux, an IPv6
+// advert exceeding MTU fragments with Next-Header 44 (Fragment), which both
+// vrrpCBPFFilter and walkIPv6ExtHeaders unconditionally drop — causing peer
+// masterDownTimer expiry and dual-MASTER.
+func checkAdvertCapacityForMTU(vips []string, mtu int) error {
 	v4Addrs, v6Addrs := splitVIPsByFamily(config.DedupeVRRPVIPs(vips))
 
 	if n := len(v4Addrs); n > MaxConfiguredVIPs(false) {
@@ -84,26 +103,44 @@ func checkAdvertCapacity(vips []string) error {
 			"§6.1 reserves the first slot for the mandatory link-local prepend); "+
 			"every IPv6 advert would fail to build", n, MaxConfiguredVIPs(true))
 	}
+	if mtu > 0 {
+		if n := len(v4Addrs); n > MaxConfiguredVIPsForMTU(false, mtu) {
+			pktLen := config.VRRPAdvertPacketLen(false, n)
+			return fmt.Errorf("%d IPv4 virtual addresses produce a %d-byte IPv4 "+
+				"VRRPv3 advertisement exceeding interface MTU %d (max %d VIPs); "+
+				"fragmented adverts are dropped by peers",
+				n, pktLen, mtu, MaxConfiguredVIPsForMTU(false, mtu))
+		}
+		if n := len(v6Addrs); n > MaxConfiguredVIPsForMTU(true, mtu) {
+			pktLen := config.VRRPAdvertPacketLen(true, n)
+			return fmt.Errorf("%d IPv6 virtual addresses produce a %d-byte IPv6 "+
+				"VRRPv3 advertisement exceeding interface MTU %d (max %d VIPs); "+
+				"fragmented adverts (Next-Header 44) are dropped by peers",
+				n, pktLen, mtu, MaxConfiguredVIPsForMTU(true, mtu))
+		}
+	}
 	return nil
 }
 
-// instanceAdvertCapacityErr evaluates checkAdvertCapacity for a new instance's
-// configured VIP set and emits the single operator-facing Error for it (#6779).
+// instanceAdvertCapacityErr evaluates checkAdvertCapacityForMTU for a new
+// instance's configured VIP set and interface MTU, emitting the single
+// operator-facing Error for it (#6779, #19453).
 //
-// VIP-set changes are applied in place, so updateVIPs re-evaluates this
-// predicate and emits the same Error for a newly invalid set. becomeMaster
-// consults the stored result on every promotion attempt without re-parsing the
-// list — and, more importantly, without re-logging: that path retries every
-// masterDownInterval (~97ms for a RETH instance), so an Error there would put
-// ~10 lines/second into the journal for as long as the bad config is loaded,
-// exactly the flooding CLAUDE.md's logging rules forbid.
-func instanceAdvertCapacityErr(cfg Instance) error {
-	err := checkAdvertCapacity(cfg.VirtualAddresses)
+// VIP-set and MTU changes are applied in place, so updateVIPs /
+// updateInterfaceMTU re-evaluate this predicate and emit the same Error for a
+// newly invalid set. becomeMaster consults the stored result on every
+// promotion attempt without re-parsing the list — and, more importantly,
+// without re-logging: that path retries every masterDownInterval (~97ms for a
+// RETH instance), so an Error there would put ~10 lines/second into the
+// journal for as long as the bad config is loaded, exactly the flooding
+// CLAUDE.md's logging rules forbid.
+func instanceAdvertCapacityErr(cfg Instance, mtu int) error {
+	err := checkAdvertCapacityForMTU(cfg.VirtualAddresses, mtu)
 	if err != nil {
 		slog.Error("vrrp: configured virtual addresses cannot produce a legal "+
 			"advertisement; this instance will never claim MASTER (fail-closed)",
 			"key", StateKey(cfg.Interface, cfg.GroupID, cfg.Family),
-			"vip_count", len(cfg.VirtualAddresses), "err", err)
+			"vip_count", len(cfg.VirtualAddresses), "mtu", mtu, "err", err)
 	}
 	return err
 }

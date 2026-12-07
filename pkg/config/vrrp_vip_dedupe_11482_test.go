@@ -17,7 +17,9 @@ func TestVRRPVIPCountDeduplicatesCanonicalIdentities(t *testing.T) {
 func TestCompileVRRPGroupDeduplicatesCanonicalVIPs(t *testing.T) {
 	const base = "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::1/64 " +
 		"vrrp-group 1 virtual-address "
-	lines := make([]string, 0, MaxVRRPVirtualAddressesIPv6+1)
+	lines := make([]string, 0, MaxVRRPVirtualAddressesIPv6+2)
+	// #19453: 254 IPv6 VIPs require jumbo MTU (>= 4128 L3) to fit unfragmented.
+	lines = append(lines, "set interfaces ge-0/0/0 mtu 9014")
 	for _, vip := range vipCountV6(MaxVRRPVirtualAddressesIPv6) {
 		lines = append(lines, base+vip+"/64")
 	}
@@ -55,6 +57,7 @@ func TestUntaggedRETHCapacityDeduplicatesAcrossUnits(t *testing.T) {
 	cfg := &Config{Interfaces: InterfacesConfig{Interfaces: map[string]*InterfaceConfig{
 		"reth0": {
 			RedundancyGroup: 1,
+			MTU:             9000, // #19453: 254 IPv6 VIPs require jumbo L3 MTU >= 4128
 			Units: map[int]*InterfaceUnit{
 				0: {Addresses: vips},
 				1: {Addresses: []string{alias}},

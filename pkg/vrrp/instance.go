@@ -345,14 +345,17 @@ type vrrpInstance struct {
 	preemptNowCh    chan struct{} // signals coordinated preemption from ReleaseSyncHold
 	resignCh        chan struct{} // signals forced resignation (manual failover)
 	configUpdatedCh chan struct{} // signals updateConfigHeld mutated cfg (#2900 hold re-validate)
+	mtuStateCh      chan struct{} // signals out-of-band MTU demotion or recovery (#19453)
 
 	rxCh    chan *VRRPPacket
 	stopCh  chan struct{}
 	stopped chan struct{}
 
 	// RX backpressure counters (atomic).
-	rxDrops    atomic.Uint64 // packets dropped due to full rxCh
-	rxReceived atomic.Uint64 // total packets delivered to rxCh
+	rxDrops       atomic.Uint64 // packets dropped due to full rxCh
+	rxReceived    atomic.Uint64 // total packets delivered to rxCh
+	rxTruncated   atomic.Uint64 // frames dropped due to MSG_TRUNC (#19453)
+	lastTruncWarn atomic.Int64  // Unix nanos of last truncation warning (#19453)
 	// lastDropWarn is the Unix-nanos timestamp of the last drop warning we
 	// logged (rate-limited). It is an atomic.Int64 because warnRXDrop is
 	// called concurrently from both receiver() and receiverIPv6() on the
@@ -471,26 +474,30 @@ type vrrpInstance struct {
 	resignAcks  []*ResignBarrier
 
 	// advertCapacityErr is non-nil when the current configured VIP set cannot
-	// produce a legal VRRPv3 advertisement, so becomeMaster must not claim
-	// ownership (#6779). Initialized by newInstance and recomputed under mu on
-	// each in-place VIP-set update (#10780).
+	// produce a legal unfragmented VRRPv3 advertisement for ifaceMTU, so
+	// becomeMaster must not claim ownership (#6779, #19453). Initialized by
+	// newInstance and recomputed under mu on VIP-set or MTU updates (#10780).
+	ifaceMTU          int // cached interface L3 MTU (0 = unknown); guarded by mu
 	advertCapacityErr error
 }
 
 func newInstance(cfg Instance, iface *net.Interface, eventCh chan<- VRRPEvent, onEventDrop func()) *vrrpInstance {
 	cfg.VirtualAddresses = config.DedupeVRRPVIPs(cfg.VirtualAddresses)
-	capErr := instanceAdvertCapacityErr(cfg) // #6779, advert_capacity.go
+	mtu := ifaceMTU(iface)
+	capErr := instanceAdvertCapacityErr(cfg, mtu) // #6779, #19453
 	return &vrrpInstance{
 		cfg:               cfg,
 		desiredPreempt:    cfg.Preempt,
 		state:             StateInitialize,
 		iface:             iface,
+		ifaceMTU:          mtu,
 		eventCh:           eventCh,
 		afPacketFD:        -1,
 		ipv6FD:            -1,
 		preemptNowCh:      make(chan struct{}, 1),
 		resignCh:          make(chan struct{}, 1),
 		configUpdatedCh:   make(chan struct{}, 1),
+		mtuStateCh:        make(chan struct{}, 1),
 		rxCh:              make(chan *VRRPPacket, 64),
 		stopCh:            make(chan struct{}),
 		stopped:           make(chan struct{}),
@@ -1155,6 +1162,8 @@ func (vi *vrrpInstance) stepBackup(masterDownTimer, advertTimer, preemptHoldTime
 				"master-down timer while no peer advert has been heard (#7579)",
 				"key", vi.key(), "interval", d)
 		}
+	case <-vi.mtuStateCh:
+		vi.reconcileMTUStateTimers(masterDownTimer, advertTimer)
 	}
 	return false
 }
@@ -1251,14 +1260,25 @@ func (vi *vrrpInstance) stepMaster(masterDownTimer, advertTimer *time.Timer) (st
 		vi.resignForShutdown()
 		return true
 	case pkt := <-vi.rxCh:
+		if vi.reconcileDemotedMasterTimers(masterDownTimer, advertTimer) {
+			return false
+		}
 		vi.handleMasterRx(pkt, masterDownTimer, advertTimer)
 	case <-advertTimer.C:
+		if vi.reconcileDemotedMasterTimers(masterDownTimer, advertTimer) {
+			return false
+		}
 		seq := vi.sendSeqNow()
 		sentPriority := vi.getPriority()
 		vi.sendAdvert(sentPriority)
 		vi.noteAdvertPrioritySeq(seq, sentPriority)
 		vi.armAdvertTimer(advertTimer)
+	case <-vi.mtuStateCh:
+		vi.reconcileDemotedMasterTimers(masterDownTimer, advertTimer)
 	case <-vi.configUpdatedCh:
+		if vi.reconcileDemotedMasterTimers(masterDownTimer, advertTimer) {
+			return false
+		}
 		// Day-2 in-place update while MASTER (#15689). Consuming the
 		// token here is what stops it leaking into a future BACKUP
 		// tenure. When the advertise interval or the effective

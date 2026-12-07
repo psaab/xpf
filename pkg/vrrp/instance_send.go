@@ -180,11 +180,16 @@ func (vi *vrrpInstance) sendPacket(pkt *VRRPPacket, isIPv6 bool) error {
 	if err != nil {
 		return err
 	}
+	if mtu := vi.getIfaceMTU(); mtu > 0 && ipv4HeaderLen+len(data) > mtu {
+		return fmt.Errorf("ipv4 VRRP advert %d bytes exceeds interface %s MTU %d",
+			ipv4HeaderLen+len(data), vi.cfg.Interface, mtu)
+	}
 
 	hdr := &ipv4.Header{
 		Version:  4,
 		Len:      20,
 		TotalLen: 20 + len(data),
+		Flags:    ipv4.DontFragment,
 		TTL:      255,
 		Protocol: vrrpProto,
 		Src:      srcIP,
@@ -261,6 +266,12 @@ func (vi *vrrpInstance) sendPacketIPv6(pkt *VRRPPacket) error {
 	data, err := pkt.Marshal(true, srcIP, dstIP)
 	if err != nil {
 		return err
+	}
+	// Refuse to emit an IPv6 advert that exceeds the interface MTU (#19453):
+	// the kernel would fragment it with Next-Header 44, which peers drop.
+	if mtu := vi.getIfaceMTU(); mtu > 0 && ipv6HeaderLen+len(data) > mtu {
+		return fmt.Errorf("ipv6 VRRP advert %d bytes exceeds interface %s MTU %d",
+			ipv6HeaderLen+len(data), vi.cfg.Interface, mtu)
 	}
 
 	// Don't set Zone — the socket already has IPV6_MULTICAST_IF bound

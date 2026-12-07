@@ -3,6 +3,7 @@ package vrrp
 import (
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -36,13 +37,121 @@ func (vi *vrrpInstance) vipsSnapshot() []string {
 }
 
 // getAdvertCapacityErr reports whether the CURRENT configured VIP set can
-// produce a legal VRRPv3 advertisement (#6779). Mu-guarded: updateVIPs
-// recomputes it on every in-place VIP-set change; becomeMaster consults it
-// before claiming ownership.
+// produce a legal VRRPv3 advertisement (#6779, #19453). Mu-guarded: updateVIPs
+// and updateInterfaceMTU recompute it; becomeMaster consults it before
+// claiming ownership.
 func (vi *vrrpInstance) getAdvertCapacityErr() error {
 	vi.mu.RLock()
 	defer vi.mu.RUnlock()
 	return vi.advertCapacityErr
+}
+
+// getIfaceMTU returns the instance's cached interface L3 MTU (0 when unknown).
+func (vi *vrrpInstance) getIfaceMTU() int {
+	vi.mu.RLock()
+	defer vi.mu.RUnlock()
+	return vi.ifaceMTU
+}
+
+// notifyMTUStateChange wakes run() non-blockingly after an out-of-band MTU
+// demotion or capacity recovery (#19453).
+func (vi *vrrpInstance) notifyMTUStateChange() {
+	if vi.mtuStateCh == nil {
+		return
+	}
+	select {
+	case vi.mtuStateCh <- struct{}{}:
+	default:
+	}
+}
+
+// reconcileDemotedMasterTimers cleans up MASTER timers if an out-of-band
+// capacity demotion transitioned this instance out of StateMaster while
+// stepMaster was blocked in select (#19453). Returns true when no longer MASTER.
+func (vi *vrrpInstance) reconcileDemotedMasterTimers(masterDownTimer, advertTimer *time.Timer) bool {
+	if vi.getState() == StateMaster {
+		return false
+	}
+	stopAndDrainTimer(advertTimer)
+	stopAndDrainTimer(masterDownTimer)
+	vi.armMasterDownTimer(masterDownTimer)
+	return true
+}
+
+// reconcileMTUStateTimers handles an mtuStateCh wake in stepBackup: stops any
+// lingering advertTimer and re-arms masterDownTimer so a recovered BACKUP
+// re-enters election cleanly without wedging (#19453).
+func (vi *vrrpInstance) reconcileMTUStateTimers(masterDownTimer, advertTimer *time.Timer) {
+	stopAndDrainTimer(advertTimer)
+	stopAndDrainTimer(masterDownTimer)
+	vi.armMasterDownTimer(masterDownTimer)
+}
+
+// demoteMasterForCapacityLocked removes VIPs BEFORE publishing StateBackup
+// (matching becomeBackupNoResignAck), applies any stashed resignation and
+// discards one-shot preempt tokens, and wakes run() via mtuStateCh (#19453).
+// Caller MUST hold vi.vipMu and NOT vi.mu.
+func (vi *vrrpInstance) demoteMasterForCapacityLocked() error {
+	cleanupErr := vi.removeVIPsLocked(nil)
+	vi.setState(StateBackup)
+	vi.applyPendingResign()
+	vi.mu.Lock()
+	vi.skipNextPreemptHold = false
+	vi.mu.Unlock()
+	vi.discardPendingPreemptNow()
+	vi.notifyMTUStateChange()
+	return cleanupErr
+}
+
+// updateInterfaceMTU refreshes the cached interface L3 MTU and re-evaluates
+// advert capacity (#19453). When a live MTU drop makes an active MASTER's VIP
+// set exceed the unfragmented advert size, it demotes to BACKUP and withdraws
+// VIPs fail-closed rather than emitting fragmented adverts that peers drop.
+func (vi *vrrpInstance) updateInterfaceMTU(mtu int) error {
+	if mtu <= 0 {
+		return nil
+	}
+	vi.mu.RLock()
+	same := vi.ifaceMTU == mtu
+	existingErr := vi.advertCapacityErr
+	stateNow := vi.state
+	vi.mu.RUnlock()
+	if same && !(existingErr != nil && stateNow == StateMaster) {
+		return existingErr
+	}
+
+	vi.vipMu.Lock()
+	vi.mu.Lock()
+	vi.ifaceMTU = mtu
+	prevErr := vi.advertCapacityErr
+	capErr := checkAdvertCapacityForMTU(vi.cfg.VirtualAddresses, mtu)
+	vi.advertCapacityErr = capErr
+	state := vi.state
+	vipCount := len(vi.cfg.VirtualAddresses)
+	vi.mu.Unlock()
+
+	var cleanupErr error
+	if capErr != nil && state == StateMaster {
+		cleanupErr = vi.demoteMasterForCapacityLocked()
+	}
+	vi.vipMu.Unlock()
+
+	if capErr != nil {
+		if prevErr == nil {
+			slog.Error("vrrp: interface MTU change makes configured virtual addresses "+
+				"exceed unfragmented advertisement size; refusing MASTER (fail-closed)",
+				"key", vi.key(), "vip_count", vipCount, "mtu", mtu, "err", capErr)
+		}
+		if state == StateMaster {
+			vi.surfaceStaleVIP(cleanupErr, "mtu-capacity-fail-closed")
+			vi.emitEvent()
+		}
+	} else if prevErr != nil {
+		// Capacity recovered after an MTU restore: wake stepBackup so
+		// masterDownTimer re-arms cleanly (#19453).
+		vi.notifyMTUStateChange()
+	}
+	return capErr
 }
 
 // vipSetDelta partitions a desired VIP set against the current one by parsed
@@ -115,6 +224,10 @@ func vipSetDelta(old, want []string) (added, removed []string) {
 // set). Socket I/O (advert, GARP) and the state event run AFTER the unlock,
 // matching becomeMaster.
 func (vi *vrrpInstance) updateVIPs(desired []string) error {
+	return vi.updateVIPsWithMTU(desired, 0)
+}
+
+func (vi *vrrpInstance) updateVIPsWithMTU(desired []string, newMTU int) error {
 	want := config.DedupeVRRPVIPs(append([]string(nil), desired...))
 
 	vi.vipMu.Lock()
@@ -123,6 +236,10 @@ func (vi *vrrpInstance) updateVIPs(desired []string) error {
 	old := append([]string(nil), vi.cfg.VirtualAddresses...)
 	state := vi.state
 	gen := vi.ownerGen.Load()
+	if newMTU > 0 {
+		vi.ifaceMTU = newMTU
+	}
+	mtu := vi.ifaceMTU
 	vi.mu.Unlock()
 
 	added, removed := vipSetDelta(old, want)
@@ -136,13 +253,35 @@ func (vi *vrrpInstance) updateVIPs(desired []string) error {
 		if !vipsEqual(old, want) {
 			vi.cfg.VirtualAddresses = want
 		}
-		// A dedupe can shrink the raw list without changing vipSetDelta.
-		// Recompute capacity from the canonical set rather than keeping a
-		// stale entry-count result.
-		vi.advertCapacityErr = checkAdvertCapacity(want)
+		// A dedupe or MTU change can alter capacity without changing
+		// vipSetDelta. Recompute capacity and demote fail-closed if invalid.
+		prevErr := vi.advertCapacityErr
+		capErr := checkAdvertCapacityForMTU(want, mtu)
+		vi.advertCapacityErr = capErr
+		curState := vi.state
 		vi.mu.Unlock()
+
+		var capCleanupErr error
+		if capErr != nil && curState == StateMaster {
+			capCleanupErr = vi.demoteMasterForCapacityLocked()
+		}
 		vi.vipMu.Unlock()
+
+		if capErr != nil {
+			slog.Error("vrrp: virtual addresses cannot produce an unfragmented "+
+				"advertisement; refusing MASTER ownership and withdrawing VIPs",
+				"key", vi.key(), "vip_count", len(want), "mtu", mtu, "err", capErr)
+			if curState == StateMaster {
+				vi.surfaceStaleVIP(capCleanupErr, "update-capacity-fail-closed")
+			}
+		} else if prevErr != nil {
+			vi.notifyMTUStateChange()
+		}
 		vi.emitEvent()
+		if capErr != nil || capCleanupErr != nil {
+			return fmt.Errorf("vrrp: VIP set update capacity failure on %s: capacity_err=%v cleanup_err=%v",
+				vi.key(), capErr, capCleanupErr)
+		}
 		return nil
 	}
 
@@ -152,7 +291,7 @@ func (vi *vrrpInstance) updateVIPs(desired []string) error {
 	union := make([]string, 0, len(old)+len(added))
 	union = append(union, old...)
 	union = append(union, added...)
-	deleteFirst := checkAdvertCapacity(union) != nil
+	deleteFirst := checkAdvertCapacityForMTU(union, mtu) != nil
 
 	var addRes vipActuationResult
 	var removeErr error
@@ -238,7 +377,8 @@ func (vi *vrrpInstance) updateVIPs(desired []string) error {
 		}
 	}
 	vi.cfg.VirtualAddresses = newSet
-	capErr := checkAdvertCapacity(newSet)
+	prevCapErr := vi.advertCapacityErr
+	capErr := checkAdvertCapacityForMTU(newSet, mtu)
 	vi.advertCapacityErr = capErr
 	addedSet, removedSet := vipSetDelta(old, newSet)
 	updateGarpEpoch := vi.garpEpoch.Load()
@@ -267,8 +407,7 @@ func (vi *vrrpInstance) updateVIPs(desired []string) error {
 		// Defensive fail-closed path. The capacity-aware ordering above keeps
 		// every validated old/new transition legal, but a future bypass must
 		// never leave an address-owning MASTER that cannot serialize adverts.
-		vi.setState(StateBackup)
-		capCleanupErr = vi.removeVIPsLocked(nil)
+		capCleanupErr = vi.demoteMasterForCapacityLocked()
 		curState = vi.getState()
 		curGen = vi.ownerGen.Load()
 	}
@@ -298,6 +437,8 @@ func (vi *vrrpInstance) updateVIPs(desired []string) error {
 		if state == StateMaster {
 			vi.surfaceStaleVIP(capCleanupErr, "update-capacity-fail-closed")
 		}
+	} else if prevCapErr != nil {
+		vi.notifyMTUStateChange()
 	}
 
 	// A new VIP can coincide with the cached advert source (e.g. the VIP

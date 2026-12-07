@@ -104,7 +104,13 @@ func TestVRRPVIPCountOverCapFailsCommit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			over := tc.cap + 1
-			tree := buildTree(t, vrrpGroupVIPSetLines(over, tc.isIPv6))
+			lines := vrrpGroupVIPSetLines(over, tc.isIPv6)
+			if tc.isIPv6 {
+				// #19453: configure jumbo MTU so 255 IPv6 VIPs specifically
+				// exercises the RFC 5798 1-byte wire Count ceiling.
+				lines = append([]string{"set interfaces ge-0/0/0 mtu 9014"}, lines...)
+			}
+			tree := buildTree(t, lines)
 
 			cfg, err := CompileConfig(tree)
 			if err == nil {
@@ -148,7 +154,14 @@ func TestVRRPVIPCountAtCapCommits(t *testing.T) {
 		{"inet6", true, MaxVRRPVirtualAddressesIPv6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildTree(t, vrrpGroupVIPSetLines(tc.cap, tc.isIPv6))
+			lines := vrrpGroupVIPSetLines(tc.cap, tc.isIPv6)
+			if tc.isIPv6 {
+				// #19453: 254 IPv6 VIPs produce a 4128-byte IPv6 advert
+				// (40+8+16*255), which requires jumbo MTU >= 4128 to avoid
+				// fragmentation; pin the wire-format ceiling on a jumbo link.
+				lines = append([]string{"set interfaces ge-0/0/0 mtu 9014"}, lines...)
+			}
+			tree := buildTree(t, lines)
 			cfg, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("%d %s virtual addresses is exactly the cap and must "+
