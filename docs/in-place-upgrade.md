@@ -2544,9 +2544,21 @@ the crashed-roll self-recovery contract below: the lease now stays alive
 ONLY while the orchestrator is live, so an EXPIRED lease is an unambiguous
 crash signal — a slow-but-alive driver no longer looks crashed.
 
-The poll decides "the node rebooted" from an AFFIRMATIVE signal only — a
-CHANGED `boot_id` (`/proc/sys/kernel/random/boot_id`, recorded pre-arm) or the
-candidate kernel actually running — never from an empty status read (#4905-A).
+The poll decides "the node rebooted" from a POSITIVE BOOT-RELATIVE signal only
+— a CHANGED `boot_id` (`/proc/sys/kernel/random/boot_id`, recorded pre-arm),
+or, ONLY when `boot_id` could not be read, a proven kernel-release transition
+from a positively-observed non-candidate pre-arm `uname -r` to the candidate
+kernel — never from an empty status read (#4905-A) and never from
+`running == candidate` on an unchanged `boot_id` (#19398). When both pre- and
+post-arm `boot_id` reads succeed, an unchanged `boot_id` affirmatively
+disproves a reboot even if `uname -r == candidate`, and `roll_one` checks
+`uname -r` before draining/arming so a node already on the candidate is
+refused before any drain. If an already-on-candidate node still reaches `arm`
+(e.g. a transient pre-arm `uname -r` failure) and `arm` refuses without
+rebooting, `rebooted` stays `False`, the poll exits on the first `armed=none`
+observation instead of spinning `--boot-deadline`, `completed` stays `False`,
+and the `finally` rejoins the drained node while preserving both roll leases
+for `KernelSelfRecovery`.
 The node-exec wrapper returns a STRUCTURED result (exit code + stderr), so a
 transient SSH/incus drop or control-socket contention is distinguished from a
 real reboot: an un-ok read is retried, not misread as a completed revert.

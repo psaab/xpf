@@ -2609,19 +2609,29 @@ def _boot_id(runner, backend, node):
     return res.out.strip() if res.ok else ""
 
 
-def _reboot_confirmed(pre_boot_id, cur_boot_id, running, version):
-    """Affirmative reboot test (#4905-A). A reboot is confirmed ONLY by a
-    positive signal — a CHANGED boot_id, or the candidate kernel actually
-    running — NEVER by an empty/failed status read. Returns True iff an
-    affirmative signal is present.
+def _reboot_confirmed(pre_boot_id, cur_boot_id, running, version,
+                      pre_running=""):
+    """Affirmative reboot test (#4905-A, #19398).
 
-    This is the crux of the #4905-A fix: the old loop set rebooted=True on ANY
-    empty `uname -r` read, so one transient SSH/incus blip made a
-    still-drained-and-running node look like a completed revert, and the finally
-    skipped its rejoin — leaving the node ForceSecondary with its leases gone."""
-    if cur_boot_id and pre_boot_id and cur_boot_id != pre_boot_id:
-        return True
-    if running and version and running == version:
+    A reboot is confirmed ONLY by a positive boot-relative signal — NEVER by an
+    empty/failed status read, and NEVER by `running == version` alone when
+    `boot_id` did not change or the node was already running `version` before
+    `arm`:
+
+      1. When BOTH `pre_boot_id` and `cur_boot_id` were read, `boot_id`
+         (/proc/sys/kernel/random/boot_id, fresh UUID per boot) is
+         authoritative: a CHANGED `boot_id` proves a reboot, and an UNCHANGED
+         `boot_id` affirmatively disproves one even when `running == version`
+         (e.g. a node already on the candidate before `arm` whose `arm` refused
+         without rebooting, #19398).
+      2. When either `boot_id` could not be read (""), fall back to a
+         kernel-release transition ONLY when `pre_running` was positively known
+         to differ from `version` and `running` now equals `version`. Unknown
+         ("") or already-candidate `pre_running` never proves a reboot."""
+    if cur_boot_id and pre_boot_id:
+        return cur_boot_id != pre_boot_id
+    if (pre_running and pre_running != version
+            and running and version and running == version):
         return True
     return False
 
@@ -2722,6 +2732,17 @@ def cmd_kernel_roll(args):
                                  holder, lease_ttl, f"drain {node}",
                                  on_lost=_note_lost_lease,
                                  on_unreachable=_note_unconfirmable)
+            # Pre-drain running-kernel check (#19398): `xpfd upgrade kernel arm`
+            # refuses when `uname -r` is already the candidate (and clears any
+            # prior promotion marker before preflight fails). Check BEFORE
+            # draining so an already-on-candidate node is never needlessly
+            # ForceSecondary-drained or stranded.
+            pre_running_ok, pre_running = _running_kernel_result(
+                runner, backend, node)
+            if not runner.dry and pre_running_ok and pre_running == version:
+                die(f"{node} is already running candidate kernel {version}; "
+                    f"refusing to drain/arm without rebooting — stopping "
+                    f"before draining {node} or touching {peer} (#19398).")
             # 2. DRAIN node -> peer via the non-interactive in-guest verb, which
             #    CONFIRMS the strong drain predicate (peer holds RGs, sync clean)
             #    before returning — so we never arm an undrained primary (r1
@@ -2737,18 +2758,28 @@ def cmd_kernel_roll(args):
             # 4. arm+install+reboot into the candidate (in-guest verb). `arm`
             #    reboots on success and the exec transport drops — expected, so
             #    check=False. BUT a FAILED arm (UEFI/NVRAM preflight, package
-            #    install) also returns nonzero WITHOUT rebooting, which would
-            #    leave the node drained-but-running (r1 Codex High). We cannot
-            #    distinguish the two by exit code, so the poll below detects a
-            #    no-reboot (uname never changes off known-good while armed=none),
-            #    and the finally REJOINS a drained node that never rebooted.
+            #    install, already-on-candidate) also returns nonzero WITHOUT
+            #    rebooting, which would leave the node drained-but-running (r1
+            #    Codex High). We cannot distinguish the two by exit code alone,
+            #    so the poll below requires boot-relative proof of a reboot
+            #    (changed boot_id, or a proven pre_running -> candidate
+            #    transition when boot_id is unavailable), and the finally
+            #    REJOINS a drained node that never rebooted (#4905-A, #19398).
             # Record the pre-arm boot_id (#4905-A): a CHANGED boot_id after the
-            # arm is the AFFIRMATIVE proof the node actually rebooted. Reading
-            # it here — after a confirmed drain, before arm — is on a healthy,
-            # reachable node, so it normally succeeds; if it can't be read we
-            # fall back to the running==candidate signal (a promote still sets
-            # rebooted, and an unconfirmed reboot conservatively rejoins).
+            # arm is the AUTHORITATIVE proof the node actually rebooted; an
+            # UNCHANGED boot_id affirmatively disproves a reboot even if
+            # `uname -r == version` (#19398). If the pre-drain `uname -r` read
+            # failed transiently, retry it before `arm` so we still catch an
+            # already-on-candidate node and still hold `pre_running` for the
+            # boot_id-unavailable fallback.
             pre_boot_id = _boot_id(runner, backend, node)
+            if not pre_running and not runner.dry:
+                pre_running_ok, pre_running = _running_kernel_result(
+                    runner, backend, node)
+                if pre_running_ok and pre_running == version:
+                    die(f"{node} is already running candidate kernel "
+                        f"{version} before arm; refusing to arm without "
+                        f"rebooting — rejoining {node} (#19398).")
             # FENCE (#5816): arm REBOOTS the node — the highest-consequence
             # mutation. Re-verify ownership of both leases (and refresh the
             # deadline) on the still-reachable node before we commit to the
@@ -2759,8 +2790,9 @@ def cmd_kernel_roll(args):
                                  on_lost=_note_lost_lease,
                                  on_unreachable=_note_unconfirmable)
             print(f"   arming candidate {version} on {node} (will reboot)...")
-            _node_exec(runner, backend, node,
-                       ["xpfd", "upgrade", "kernel", "arm", version], check=False)
+            arm_res = _node_exec_result(
+                runner, backend, node,
+                ["xpfd", "upgrade", "kernel", "arm", version])
             if runner.dry:
                 print(f"   (dry-run) would poll {node} for promoted={version}, "
                       f"then `xpfd upgrade kernel rejoin`")
@@ -2800,12 +2832,15 @@ def cmd_kernel_roll(args):
                     # the node drained + ForceSecondary (#4905-A). Do NOT touch
                     # `rebooted`; just retry.
                     continue
-                # Node is reachable. Confirm a reboot ONLY from an affirmative
-                # signal: a changed boot_id, or the candidate kernel running.
+                # Node is reachable. Confirm a reboot ONLY from a positive
+                # boot-relative signal (changed boot_id, or proven kernel
+                # transition when boot_id is unavailable) — never from
+                # `running == version` on an unchanged boot_id (#4905-A, #19398).
                 cur_boot_id = _boot_id(runner, backend, node)
-                if _reboot_confirmed(pre_boot_id, cur_boot_id, running, version):
+                if _reboot_confirmed(pre_boot_id, cur_boot_id, running,
+                                     version, pre_running):
                     rebooted = True
-                if st.get("promoted") == version and running == version:
+                if rebooted and st.get("promoted") == version and running == version:
                     promoted = True
                     break
                 # REVERT detection requires an AFFIRMATIVE status read (Copilot):
@@ -2822,8 +2857,9 @@ def cmd_kernel_roll(args):
                 # signature (running==known-good, armed=none) while still drained
                 # — it must NOT be classified as a revert, or `completed=True`
                 # would suppress the finally-rejoin and strand the node drained.
-                # With the #4905-A fix, `rebooted` is now set ONLY by a confirmed
-                # boot_id change, so a transient blip can no longer forge it.
+                # With the #4905-A / #19398 fix, `rebooted` is set ONLY by a
+                # boot-relative confirmation, so neither a transient blip nor an
+                # already-running candidate kernel can forge it.
                 if (rebooted and running != version and "armed" in st
                         and st.get("armed") == "none"):
                     # node REBOOTED to a NON-candidate kernel and nothing is armed
@@ -2834,13 +2870,17 @@ def cmd_kernel_roll(args):
                     die(f"{node} REVERTED (running {running}, not {version}); "
                         f"stopping the roll — {peer} stays primary, {node} is on "
                         f"its known-good kernel. Investigate before retrying.")
-                # NOT rebooted + armed=none + running==known-good post-drain ->
-                # `arm` failed its preflight without rebooting. Stop polling now;
-                # `completed` stays False + `rebooted` stays False, so the finally
-                # rejoins the still-drained node and the timeout `die` below
-                # reports the arm failure.
+                # NOT rebooted + armed=none post-drain -> `arm` failed its
+                # preflight without rebooting (whether running known-good OR
+                # already running `version`, #19398). Stop polling now;
+                # `completed` stays False + `rebooted` stays False, so the
+                # finally rejoins the still-drained node and preserves leases.
+                # When `pre_boot_id` was captured, require `cur_boot_id ==
+                # pre_boot_id` so a single transient `boot_id` read failure
+                # after a genuine revert cannot short-circuit as a no-reboot.
                 if (not rebooted and "armed" in st
-                        and st.get("armed") == "none" and running != version):
+                        and st.get("armed") == "none"
+                        and (not pre_boot_id or cur_boot_id == pre_boot_id)):
                     break
             if not promoted:
                 # If the node rebooted (revert/hang) the drain is already gone and
@@ -2848,9 +2888,12 @@ def cmd_kernel_roll(args):
                 # NEVER rebooted (arm failed pre-reboot) the finally rejoins the
                 # still-drained node. `rebooted` distinguishes the two.
                 completed = rebooted
+                arm_detail = ""
+                if not rebooted and not arm_res.ok and arm_res.err.strip():
+                    arm_detail = f"; arm stderr: {arm_res.err.strip()}"
                 die(f"{node} did not promote {version} within {poll_deadline}s "
-                    f"(running={running}, rebooted={rebooted}); stopping — "
-                    f"{peer} stays primary"
+                    f"(running={running}, rebooted={rebooted}{arm_detail}); "
+                    f"stopping — {peer} stays primary"
                     + ("" if rebooted else f"; rejoining {node} (it never rebooted)"))
             print(f"   {node} promoted {version}")
             # 6. REJOIN + CONFIRM sync re-established BEFORE we touch the peer
