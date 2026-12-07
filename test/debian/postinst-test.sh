@@ -116,8 +116,12 @@ patched_postinst() {
         *"CURRENT_DIR=$ROOT/var/lib/xpf/versions/current") ;;
         *) echo "FAIL: patched postinst missing rewritten CURRENT_DIR assignment"; exit 1 ;;
     esac
-    grep -Fqx "            elif [ -f $ROOT/etc/xpf/node-id ]; then" "$ROOT/postinst" || {
-        echo "FAIL: patched postinst missing rewritten node-id gate"; exit 1; }
+    [ "$(grep -E '^XPF_NODE_ID_FILE=' "$ROOT/postinst" || true)" = "XPF_NODE_ID_FILE=$ROOT/etc/xpf/node-id" ] || {
+        echo "FAIL: patched postinst missing rewritten XPF_NODE_ID_FILE assignment"; exit 1; }
+    [ "$(grep -E '^XPF_CONFIGDB_DIR=' "$ROOT/postinst" || true)" = "XPF_CONFIGDB_DIR=$ROOT/etc/xpf/.configdb" ] || {
+        echo "FAIL: patched postinst missing rewritten XPF_CONFIGDB_DIR assignment"; exit 1; }
+    grep -Fqx '            elif [ "$CLUSTER_MODE" = "clustered" ]; then' "$ROOT/postinst" || {
+        echo "FAIL: patched postinst missing clustered-mode stage-only gate"; exit 1; }
     grep -Fq "[ \"\$XPFD_PRIOR_ACTIVE\" = \"1\" ] && [ -d $ROOT/run/systemd/system ] && ! systemctl is-active --quiet xpfd" "$ROOT/postinst" || {
         echo "FAIL: patched postinst missing prior-active-gated systemd-directory safety net"; exit 1; }
     grep -Fq "if [ -e $ROOT/etc/xpf/appliance ] || [ -d $ROOT/etc/xpf/.configdb ]; then" "$ROOT/postinst" || {
@@ -165,6 +169,7 @@ build_hardened() {
 #!/bin/sh
 case "$1" in
     publish-generation) exit 0 ;;  # published; node-id makes it stage-only
+    check-cluster)      echo "standalone"; exit 0 ;;
     upgrade)            exit 0 ;;
     version)            echo "xpfd VER (commit x, built y)"; exit 0 ;;
     *)                  echo "unknown command \"$1\"" >&2; exit 1 ;;
@@ -671,6 +676,7 @@ scenario_legacy_no_current_leaves_absent() {
 #!/bin/sh
 case "$1" in
     publish-generation) exit 0 ;;
+    check-cluster) echo "standalone"; exit 0 ;;
     upgrade) exit 0 ;;
     *) echo "unknown \"$1\"" >&2; exit 1 ;;
 esac
@@ -1194,6 +1200,7 @@ EOF
 case "$1" in
     version) echo "xpfd ${POSTINST_STAGE_VERSION:-v2} (staged)" ;;
     publish-generation) exit "${POSTINST_PUBLISH_RC:-0}" ;;
+    check-cluster) echo "standalone"; exit 0 ;;
     upgrade)
         if [ "${POSTINST_CUT_RC:-0}" = 0 ] &&
            [ "${POSTINST_KEEP_CURRENT:-0}" != 1 ]; then
@@ -1527,6 +1534,7 @@ echo "xpfd \$*" >> "$XPFD_CALL_LOG"
 case "\$1" in
     version) echo "xpfd v2 (staged)" ;;
     publish-generation) exit 0 ;;
+    check-cluster) echo "standalone"; exit 0 ;;
     upgrade)
         : > "$CUT_MARKER"
         if [ "$cut_rc" = "0" ]; then
@@ -1995,6 +2003,179 @@ EOF
         echo "FAIL: daemon-reload must precede recovery systemctl start xpfd:"; cat "$SYSTEMCTL_LOG"; exit 1; }
 }
 
+# === #19402: file-less cluster members & unreadable config DB fail-closed ===
+# Build a fixture with NO /etc/xpf/node-id, a present /etc/xpf/.configdb,
+# an active xpfd.service, and a configurable check-cluster stub.
+build_fileless_configdb_fixture_19402() {
+    cc_rc="$1"
+    cc_stdout="$2"
+    cc_stderr="${3:-}"
+    pub_rc="${4:-0}"
+    build_standalone_systemd_fixture 0 active 0 enabled 0 0
+    mkdir -p "$ROOT/etc/xpf/.configdb"
+    printf '{}\n' > "$ROOT/etc/xpf/.configdb/active.json"
+    [ ! -e "$ROOT/etc/xpf/node-id" ] && [ ! -L "$ROOT/etc/xpf/node-id" ] || {
+        echo "FAIL: precondition: node-id must be absent"; exit 1; }
+    CC_ARGS_LOG="$ROOT/check-cluster.args"
+    export CC_ARGS_LOG
+    cat > "$STAGED/xpfd" <<EOF
+#!/bin/sh
+echo "xpfd \$*" >> "$XPFD_CALL_LOG"
+case "\$1" in
+    version) echo "xpfd v2 (staged)" ;;
+    publish-generation) exit "$pub_rc" ;;
+    check-cluster)
+        shift
+        printf '%s\n' "\$@" > "$CC_ARGS_LOG"
+        if [ -n "$cc_stderr" ]; then
+            printf '%s\n' "$cc_stderr" >&2
+        fi
+        if [ -n "$cc_stdout" ]; then
+            printf '%s\n' "$cc_stdout"
+        fi
+        exit "$cc_rc"
+        ;;
+    upgrade)
+        : > "$CUT_MARKER"
+        ln -sfn v2 "$CURRENT"
+        exit 0
+        ;;
+    *) exit 9 ;;
+esac
+EOF
+    chmod +x "$STAGED/xpfd"
+}
+
+scenario_upgrade_fileless_cluster_configdb_stages_only_19402() {
+    build_fileless_configdb_fixture_19402 3 \
+        "clustered: committed config DB $ROOT/etc/xpf/.configdb configures chassis cluster"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    [ -f "$CC_ARGS_LOG" ] || {
+        echo "FAIL: postinst did not invoke xpfd check-cluster when configdb exists without node-id"; exit 1; }
+    grep -Fqx "$ROOT/etc/xpf/node-id" "$CC_ARGS_LOG" || {
+        echo "FAIL: check-cluster did not receive rewritten node-id path"; cat "$CC_ARGS_LOG"; exit 1; }
+    grep -Fqx "$ROOT/etc/xpf/.configdb" "$CC_ARGS_LOG" || {
+        echo "FAIL: check-cluster did not receive rewritten configdb path"; cat "$CC_ARGS_LOG"; exit 1; }
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran uncoordinated xpfd upgrade on file-less cluster member"; exit 1
+    fi
+    if [ -e "$CUT_MARKER" ]; then
+        echo "FAIL: cut executed on file-less cluster member"; exit 1
+    fi
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start on file-less cluster member"; exit 1
+    fi
+    grep -Fq 'clustered node' "$ROOT/postinst.log" || {
+        echo "FAIL: postinst log missing clustered-node stage-only notice"; cat "$ROOT/postinst.log"; exit 1; }
+    grep -Fq 'xpfd upgrade --rolling' "$ROOT/postinst.log" || {
+        echo "FAIL: postinst log missing --rolling guidance"; cat "$ROOT/postinst.log"; exit 1; }
+    [ ! -e "$ROOT/var/lib/xpf/upgrade-deferred" ] || {
+        echo "FAIL: intentional file-less clustered stage-only recorded a cut failure"; exit 1; }
+}
+
+scenario_upgrade_fileless_cluster_publish_deferred_hints_rolling_19402() {
+    build_fileless_configdb_fixture_19402 3 \
+        "clustered: committed config DB $ROOT/etc/xpf/.configdb configures chassis cluster" "" 2
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade despite deferred publish on file-less cluster member"; exit 1
+    fi
+    grep -Fqx 'reason=publish-deferred' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: deferred publish did not record publish-deferred"; exit 1; }
+    grep -Fqx 'recovery=xpfd publish-generation && xpfd upgrade --rolling' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: file-less clustered publish-deferred recovery hint omitted --rolling:"
+        cat "$ROOT/var/lib/xpf/upgrade-deferred"
+        exit 1; }
+}
+
+scenario_upgrade_unreadable_configdb_fails_closed_19402() {
+    build_fileless_configdb_fixture_19402 1 "" "check-cluster: corrupt active.json"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran uncoordinated xpfd upgrade despite unreadable config DB"; exit 1
+    fi
+    if [ -e "$CUT_MARKER" ]; then
+        echo "FAIL: cut executed despite unreadable config DB"; exit 1
+    fi
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start despite indeterminate cluster membership"; exit 1
+    fi
+    grep -Fq 'cannot determine cluster membership' "$ROOT/postinst.log" || {
+        echo "FAIL: missing fail-closed indeterminate warning"; cat "$ROOT/postinst.log"; exit 1; }
+    grep -Fq 'xpfd upgrade --rolling' "$ROOT/postinst.log" || {
+        echo "FAIL: fail-closed indeterminate warning omitted --rolling"; cat "$ROOT/postinst.log"; exit 1; }
+    grep -Fqx 'reason=cut-failed' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: unreadable config DB fail-closed path did not record cut-failed"; exit 1; }
+    grep -Fqx 'recovery=xpfd upgrade --rolling' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: unreadable config DB recovery hint omitted --rolling:"
+        cat "$ROOT/var/lib/xpf/upgrade-deferred"
+        exit 1; }
+}
+
+scenario_upgrade_standalone_configdb_still_cuts_over_19402() {
+    # Emit a benign warning on stderr to verify stderr warnings never poison
+    # stdout "standalone" classification.
+    build_fileless_configdb_fixture_19402 0 "standalone" "WARN benign config warning"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    [ -f "$CC_ARGS_LOG" ] || {
+        echo "FAIL: postinst did not invoke xpfd check-cluster for standalone configdb"; exit 1; }
+    grep -Fq 'xpfd upgrade --if-active' "$XPFD_CALL_LOG" || {
+        echo "FAIL: standalone configdb node did not auto-cut with --if-active"; exit 1; }
+    [ "$(readlink "$CURRENT")" = "v2" ] || {
+        echo "FAIL: standalone configdb node did not flip versions/current to v2"; exit 1; }
+}
+
+scenario_upgrade_check_cluster_empty_stdout_fails_closed_19402() {
+    build_fileless_configdb_fixture_19402 0 ""
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade when check-cluster exited 0 without standalone token"; exit 1
+    fi
+    grep -Fqx 'reason=cut-failed' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: missing cut-failed record for malformed check-cluster stdout"; exit 1; }
+    grep -Fqx 'recovery=xpfd upgrade --rolling' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: malformed check-cluster stdout recovery hint omitted --rolling"; exit 1; }
+}
+
+scenario_upgrade_absent_configdb_invokes_check_cluster_and_fails_closed_19402() {
+    # Prove postinst does NOT short-circuit on shell `[ ! -e "$XPF_CONFIGDB_DIR" ]`
+    # (which returns false on EACCES/EIO/ESTALE too): even when .configdb does
+    # not appear to exist in shell `test`, check-cluster MUST still run and a
+    # non-zero exit (simulating EACCES on node-id or .configdb) must fail closed.
+    build_fileless_configdb_fixture_19402 1 "" "check-cluster: stat /etc/xpf/node-id: permission denied"
+    rm -rf "$ROOT/etc/xpf/.configdb"
+    [ ! -e "$ROOT/etc/xpf/.configdb" ] && [ ! -L "$ROOT/etc/xpf/.configdb" ] || {
+        echo "FAIL: precondition: .configdb must be absent for shell test"; exit 1; }
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    [ -f "$CC_ARGS_LOG" ] || {
+        echo "FAIL: postinst skipped xpfd check-cluster when .configdb failed shell test -e"; exit 1; }
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran uncoordinated xpfd upgrade despite check-cluster EACCES failure"; exit 1
+    fi
+    if [ -e "$CUT_MARKER" ]; then
+        echo "FAIL: cut executed despite check-cluster EACCES failure"; exit 1
+    fi
+    if grep -Eq '^systemctl start ' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: postinst ran systemctl start despite check-cluster EACCES failure"; exit 1
+    fi
+    grep -Fqx 'reason=cut-failed' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: absent-configdb check-cluster failure did not record cut-failed"; exit 1; }
+    grep -Fqx 'recovery=xpfd upgrade --rolling' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: absent-configdb check-cluster failure omitted --rolling hint"; exit 1; }
+}
+
+scenario_upgrade_check_cluster_rc3_without_prefix_fails_closed_19402() {
+    build_fileless_configdb_fixture_19402 3 "unprefixed-garbage"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "v1" 2>"$ROOT/postinst.log"
+    if grep -Fq 'xpfd upgrade' "$XPFD_CALL_LOG"; then
+        echo "FAIL: postinst ran xpfd upgrade when check-cluster exited 3 without clustered: prefix"; exit 1
+    fi
+    grep -Fqx 'reason=cut-failed' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: rc=3 without clustered: prefix must record indeterminate cut-failed"; exit 1; }
+    grep -Fqx 'recovery=xpfd upgrade --rolling' "$ROOT/var/lib/xpf/upgrade-deferred" || {
+        echo "FAIL: rc=3 without clustered: prefix omitted --rolling hint"; exit 1; }
+}
+
 run_scenario first_install_configure_empty_seeds_layout
 run_scenario first_install_seed_failure_falls_back_to_staged
 run_scenario first_install_killed_during_seed_keeps_launch_links
@@ -2063,4 +2244,11 @@ run_scenario abort_remove_starts_xpfd_via_deb_systemd_invoke
 run_scenario stage_only_pre19418_writes_compat_dropin
 run_scenario stage_only_post19418_skips_compat_dropin
 run_scenario failed_cut_pre19418_reloads_compat_dropin_before_start
+run_scenario upgrade_fileless_cluster_configdb_stages_only_19402
+run_scenario upgrade_fileless_cluster_publish_deferred_hints_rolling_19402
+run_scenario upgrade_unreadable_configdb_fails_closed_19402
+run_scenario upgrade_standalone_configdb_still_cuts_over_19402
+run_scenario upgrade_check_cluster_empty_stdout_fails_closed_19402
+run_scenario upgrade_absent_configdb_invokes_check_cluster_and_fails_closed_19402
+run_scenario upgrade_check_cluster_rc3_without_prefix_fails_closed_19402
 echo "ALL POSTINST SCENARIOS PASSED"

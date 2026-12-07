@@ -142,6 +142,14 @@ func RewriteRetiredDataplaneTypeForPeerSync(tree *config.ConfigTree) int {
 	return rewriteRetiredDataplaneType(tree, SyncCaller)
 }
 
+// RewriteRetiredDataplaneTypeReadOnly strips retired dataplane-type leaves
+// from an in-memory tree during read-only inspection probes (such as #19402
+// cluster-membership classification) without emitting Store.Load or HA
+// peer-sync warnings.
+func RewriteRetiredDataplaneTypeReadOnly(tree *config.ConfigTree) int {
+	return rewriteRetiredDataplaneType(tree, quietProbeCaller)
+}
+
 // systemBlocksOf returns every top-level child whose first key is
 // `system`. Mirrors tree.FindChild's matching rule but returns all
 // matches instead of the first.
@@ -201,12 +209,14 @@ func rewriteRetiredLeavesIn(system *config.Node, caller retireRewriteCaller) int
 	for _, child := range system.Children {
 		if isRetiredDataplaneLeaf(child) {
 			retired := child.Keys[1]
-			slog.Warn(
-				caller.warnMessage(),
-				"dataplane_type", retired,
-				"rationale", retiredDataplaneTypes[retired],
-				"remediation", caller.remediation(),
-			)
+			if caller != quietProbeCaller {
+				slog.Warn(
+					caller.warnMessage(),
+					"dataplane_type", retired,
+					"rationale", retiredDataplaneTypes[retired],
+					"remediation", caller.remediation(),
+				)
+			}
 			rewrites++
 			continue
 		}
@@ -274,13 +284,15 @@ func rewriteRetiredPackedTail(system *config.Node, caller retireRewriteCaller) i
 	for i := 1; i < len(keys); i++ {
 		if keys[i] == "dataplane-type" && i+1 < len(keys) {
 			if rationale, ok := retiredDataplaneTypes[keys[i+1]]; ok {
-				slog.Warn(
-					caller.warnMessage(),
-					"dataplane_type", keys[i+1],
-					"rationale", rationale,
-					"remediation", caller.remediation(),
-					"spelling", "packed",
-				)
+				if caller != quietProbeCaller {
+					slog.Warn(
+						caller.warnMessage(),
+						"dataplane_type", keys[i+1],
+						"rationale", rationale,
+						"remediation", caller.remediation(),
+						"spelling", "packed",
+					)
+				}
 				rewrites++
 				i++ // consume the value too
 				continue
@@ -333,6 +345,10 @@ const (
 	// the operator must update the primary's config so future
 	// sync rounds converge cleanly.
 	SyncCaller
+
+	// quietProbeCaller: rewrite invoked by read-only preflight probes (#19402)
+	// that must not emit HA peer-sync or boot warnings on standalone hosts.
+	quietProbeCaller
 )
 
 func (c retireRewriteCaller) warnMessage() string {

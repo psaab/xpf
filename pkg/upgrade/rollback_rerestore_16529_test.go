@@ -56,7 +56,7 @@ func seedPreservedAutoRollback16529(t *testing.T, withBit bool) (*Runner, Config
 	if !fs.unitRunning {
 		t.Fatal("seed: rolled-back daemon is not running")
 	}
-	commit := string(preContent) + `{"operator":"post-rollback-fix"}`
+	commit := rollbackV1Snap + `{"Children":[{"Keys":["system","host-name","post-rollback-fix"]}]}`
 	mkfile(t, dbFile, commit)
 	// Legacy seeds must not carry the bit on disk either: rewrite the
 	// journal exactly as a pre-#16529 binary would have left it. The
@@ -125,7 +125,7 @@ func TestControlHealthyRollbackThenCommitUnaffected16529(t *testing.T) {
 		t.Fatalf("healthy rollback must clear its journal (err=%v)", serr)
 	}
 	dbFile := filepath.Join(cfg.ConfigDBDir, "active.json")
-	commit := `{"operator":"after-healthy-rollback"}`
+	commit := `{"Children":[{"Keys":["system","host-name","after-healthy-rollback"]}]}`
 	mkfile(t, dbFile, commit)
 	// A re-run stages nothing new (staged is still 2.0.0, now healthy):
 	// it must complete the cut without touching the commit pre-FLIP, and
@@ -180,8 +180,8 @@ func TestResumeOperatorRollbackRunningHealthyKeepsCommit16529(t *testing.T) {
 	// health gate preserved the journal. The operator commits on the
 	// running 1.0.0 daemon.
 	must(t, fx.r.flip("1.0.0"))
-	mkfile(t, filepath.Join(fx.cfg.ConfigDBDir+".old", "active.json"), rollbackV1Snap+`{"live":true}`)
-	live := rollbackV1Snap + `{"operator":"post-rollback-fix"}`
+	mkfile(t, filepath.Join(fx.cfg.ConfigDBDir+".old", "active.json"), rollbackV1Snap+`{"Children":[{"Keys":["system","host-name","live"]}]}`)
+	live := rollbackV1Snap + `{"Children":[{"Keys":["system","host-name","post-rollback-fix"]}]}`
 	mkfile(t, filepath.Join(fx.cfg.ConfigDBDir, "active.json"), live)
 	snapDir := filepath.Join(fx.cfg.VersionsDir, ".2.0.0.dbsnap")
 	j := &Journal{

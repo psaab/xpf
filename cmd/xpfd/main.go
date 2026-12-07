@@ -43,6 +43,7 @@ const (
 	cmdSeedRuntime
 	cmdPublishGeneration
 	cmdVerifyDataplane
+	cmdCheckCluster
 	cmdCheckConfig
 	cmdExportConfig
 	cmdTransitBarrier
@@ -118,6 +119,8 @@ func classifyCommand(argv []string) xpfdCommand {
 		return cmdPublishGeneration
 	case "verify-dataplane":
 		return cmdVerifyDataplane
+	case "check-cluster":
+		return cmdCheckCluster
 	case "check-config":
 		return cmdCheckConfig
 	case "export-config":
@@ -305,6 +308,19 @@ func main() {
 		// and opens boot fences, while exit 3 (REJECT) and exit 1 (hard
 		// error) still fail closed. See verify_dataplane.go.
 		runVerifyDataplaneCmd(os.Args[2:])
+		return
+
+	case cmdCheckCluster:
+		// #19402: pure, read-only cluster-membership probe for debian/xpf.postinst.
+		// Checks /etc/xpf/node-id AND the committed active config DB without
+		// creating directories or taking any lock.
+		// Exit codes: 0 standalone ("standalone" on stdout), 3 clustered
+		// ("clustered: <reason>" on stdout), 1 indeterminate/error (fail closed),
+		// 2 bad flags/args.
+		code := runCheckClusterSubcommand(os.Args[2:], os.Stdout, os.Stderr)
+		if code != 0 {
+			os.Exit(code)
+		}
 		return
 
 	case cmdCheckConfig:

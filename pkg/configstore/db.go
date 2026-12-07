@@ -205,6 +205,85 @@ func (db *DB) ReadActive() (*config.ConfigTree, error) {
 	return tree, err
 }
 
+// ErrConfigDBDirInvalid reports that a config DB directory path is empty,
+// symlinked, or not a directory (#19402). Callers such as post-STOP upgrade
+// crash recovery must fail closed on it and never bypass it via fallback paths.
+var ErrConfigDBDirInvalid = errors.New("config db dir invalid")
+
+// ReadActiveReadOnly loads the active configuration from dbDir WITHOUT
+// creating, chmodding, or sweeping dbDir (#19402). Safe for read-only
+// upgrade and packaging preflight gates on fresh, unowned, or read-only hosts.
+//
+// Return contract:
+//   - dbDir or active.json absent (os.ErrNotExist): (nil, nil)
+//   - active.json present and valid: (tree, nil)
+//   - dbDir empty/symlinked/non-directory (wrapping ErrConfigDBDirInvalid),
+//     or any stat/read/envelope/decrypt/parse failure: (nil, err) so callers
+//     can fail closed.
+func ReadActiveReadOnly(dbDir string) (*config.ConfigTree, error) {
+	if dbDir == "" {
+		return nil, fmt.Errorf("%w: config db dir path is empty", ErrConfigDBDirInvalid)
+	}
+	clean := filepath.Clean(dbDir)
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat config db dir %s: %w", clean, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %w", ErrConfigDBDirInvalid, refuseSymlinkedDBDir(clean))
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("%w: config db dir %s is not a directory (mode %s)",
+			ErrConfigDBDirInvalid, clean, fi.Mode())
+	}
+	db := &DB{dir: clean}
+	tree, _, err := db.readTreeMeta(db.activePath())
+	if err != nil {
+		return nil, err
+	}
+	return tree, nil
+}
+
+// HasHistoryArtifactsReadOnly reports, READ-ONLY, whether dbDir contains any
+// canonical #10297 recovery/history artifact (confirm.json,
+// first-commit-teardown.json, api-auth-migration.json) without creating,
+// chmodding, or sweeping dbDir (#19402). Returns (false, nil) when dbDir does
+// not exist or has no history artifacts; returns a non-nil error if dbDir is
+// symlinked, not a directory, or unreadable so callers fail closed.
+func HasHistoryArtifactsReadOnly(dbDir string) (bool, error) {
+	if dbDir == "" {
+		return false, fmt.Errorf("%w: config db dir path is empty", ErrConfigDBDirInvalid)
+	}
+	clean := filepath.Clean(dbDir)
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat config db dir %s: %w", clean, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %w", ErrConfigDBDirInvalid, refuseSymlinkedDBDir(clean))
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("%w: config db dir %s is not a directory (mode %s)",
+			ErrConfigDBDirInvalid, clean, fi.Mode())
+	}
+	entries, err := os.ReadDir(clean)
+	if err != nil {
+		return false, fmt.Errorf("read config db dir %s: %w", clean, err)
+	}
+	for _, entry := range entries {
+		if isHistoryArtifactName(entry.Name()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ReadActiveMeta loads the active configuration AND the #1922 step-0
 // committed marker. committed is TRUE when the file is absent (no marker to
 // honor — Load treats absent as start-fresh anyway), TRUE for a legacy

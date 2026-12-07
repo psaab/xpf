@@ -89,7 +89,7 @@ func stageFreshDowngradeGeneration12177(t *testing.T, r *Runner, cfg Config,
 	return genid
 }
 
-const downgradeLiveDB12177 = "#xpf-config-envelope v=2 writer=3.0.0 ast=1 min-reader=2 rollback-fmt=1 committed=1\n{\"live\":true}"
+const downgradeLiveDB12177 = "#xpf-config-envelope v=2 writer=3.0.0 ast=1 min-reader=2 rollback-fmt=1 committed=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"live\"]}]}"
 
 // TestEnvelopeRefusal_DoesNotWedgeRollback12177 is the #12177 PREFLIGHT
 // regression: a staged downgrade refused by the forward envelope gate must
@@ -309,8 +309,10 @@ func TestEnvelopeRefusal_UnverifiablePredecessorDoesNotWedge12177(t *testing.T) 
 	}
 
 	// With the refusal journal cleared, a rerun reports the current envelope
-	// incompatibility at INIT rather than refusing behind a stuck PREFLIGHT.
-	rerunErr := r.Run(Options{})
+	// incompatibility at INIT rather than refusing behind a stuck PREFLIGHT
+	// (ClusterCoordinated exercises the #10847/#12177 forward envelope gate
+	// directly while live active.json carries a future v=3 envelope).
+	rerunErr := r.Run(Options{ClusterCoordinated: true})
 	if rerunErr == nil || !strings.HasPrefix(rerunErr.Error(), "refuse-before-PREFLIGHT:") {
 		t.Fatalf("rerun error = %v, want a clean INIT envelope refusal", rerunErr)
 	}
@@ -378,9 +380,11 @@ func TestEnvelopeRefusal_PreStopRisePreservesPredecessor12177(t *testing.T) {
 			}
 
 			// A rerun is a fresh refusal at INIT, not a resume that is stuck
-			// behind RollbackTo's in-flight-journal guard.
+			// behind RollbackTo's in-flight-journal guard (ClusterCoordinated
+			// exercises the #10847/#12177 forward envelope gate and rollback
+			// directly while live active.json carries a future v=3 envelope).
 			fs.calls = nil
-			rerunErr := r.Run(Options{})
+			rerunErr := r.Run(Options{ClusterCoordinated: true})
 			if rerunErr == nil || !strings.HasPrefix(rerunErr.Error(), "refuse-before-PREFLIGHT:") {
 				t.Fatalf("rerun error = %v, want clean INIT envelope refusal", rerunErr)
 			}
@@ -397,7 +401,7 @@ func TestEnvelopeRefusal_PreStopRisePreservesPredecessor12177(t *testing.T) {
 			if got, err := r.defaultRollbackTarget("3.0.0"); err != nil || got != "2.0.0" {
 				t.Fatalf("default rollback target = %q, err=%v; want 2.0.0", got, err)
 			}
-			if err := r.RollbackTo(tc.target, RollbackOptions{}); err != nil {
+			if err := r.RollbackTo(tc.target, RollbackOptions{ClusterCoordinated: true}); err != nil {
 				t.Fatalf("RollbackTo(%q) after pre-STOP refusal: %v", tc.target, err)
 			}
 			if got := currentTarget(t, cfg); got != "2.0.0" {

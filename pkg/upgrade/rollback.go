@@ -91,12 +91,12 @@ func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 		}
 	}
 	if !opts.ClusterCoordinated {
-		present, err := r.clusterNodeIDPresent()
+		membership, err := r.checkClusterMembership()
 		if err != nil {
-			return fmt.Errorf("upgrade --rollback: refusing standalone rollback with indeterminate cluster membership (%w); resolve the marker lookup failure or run `xpfd upgrade --rollback --rolling`; the unit was NOT stopped", err)
+			return fmt.Errorf("upgrade --rollback: refusing standalone rollback with indeterminate cluster membership (%w); resolve the marker/config-DB failure or run `xpfd upgrade --rollback --rolling`; the unit was NOT stopped", err)
 		}
-		if present {
-			return fmt.Errorf("upgrade --rollback: refusing standalone rollback on clustered node (%s present); use `xpfd upgrade --rollback --rolling` for a coordinated drain; the unit was NOT stopped", r.cfg.NodeIDPath)
+		if membership.Clustered {
+			return fmt.Errorf("upgrade --rollback: refusing standalone rollback on clustered node (%s); use `xpfd upgrade --rollback --rolling` for a coordinated drain; the unit was NOT stopped", membership.Reason)
 		}
 	}
 

@@ -176,7 +176,7 @@ func TestVerifyFailure_PreservesCommittedPredecessor14720(t *testing.T) {
 			// Distinctive live-DB marker: PREFLIGHT snapshots the live DB
 			// into .1.0.0.dbsnap; without the #16765 fix the marker lands
 			// in the predecessor's rollback snapshot.
-			const liveMarker = "{\"marker\":\"LIVE-2.0.0-ERA-DB\"}"
+			const liveMarker = "{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"LIVE-2.0.0-ERA-DB\"]}]}"
 			mkfile(t, filepath.Join(cfg.ConfigDBDir, "active.json"),
 				"#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n"+liveMarker)
 			fs.verifyPass = false
@@ -215,7 +215,7 @@ func TestVerifyFailure_SameGenerationReusePreservesPredecessor14720(t *testing.T
 	// Falsify the installed .srcgen so COPY takes the same-generation resume
 	// path (mirrors stageDowngradeTarget12177).
 	mkfile(t, r.srcGenPath("1.0.0"), genid+"\n")
-	const liveMarker = "{\"marker\":\"LIVE-2.0.0-ERA-DB\"}"
+	const liveMarker = "{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"LIVE-2.0.0-ERA-DB\"]}]}"
 	mkfile(t, filepath.Join(cfg.ConfigDBDir, "active.json"),
 		"#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n"+liveMarker)
 	fs.verifyPass = false

@@ -19,13 +19,17 @@ import (
 
 var binaryUpgradeStatusPath = upgrade.DefaultBinaryUpgradeStatusPath
 
-// Distinct exit codes returned by `xpfd upgrade --if-active` (#19531):
+// Distinct exit codes returned by `xpfd upgrade --if-active` (#19531) and
+// `xpfd check-cluster` (#19402):
 //   - 4: unit definitively inactive before STOP -> postinst stages only
 //     (no failure record, no fallback `systemctl start`).
 //   - 5: Sys.UnitActive probe failed before STOP -> postinst records durable
 //     cut-failed status while still skipping fallback `systemctl start`
 //     (STOP was never attempted).
+//   - 3 (check-cluster): node is a chassis-cluster member (via node-id or
+//     committed active config DB) -> postinst stages only and hints --rolling.
 const (
+	exitCodeClustered              = 3
 	exitCodeUnitInactiveBeforeStop = 4
 	exitCodeUnitActiveProbeFailed  = 5
 )
@@ -123,36 +127,17 @@ func runUpgradeSubcommand(args []string) {
 		return
 	}
 
-	// #5284 belt-and-suspenders: fail FAST on a clustered node before
-	// building a cut. A bare `xpfd upgrade` on a member (/etc/xpf/node-id
-	// present) selects the UNCOORDINATED standalone STOP->FLIP->START flow
-	// solely because `--rolling` was omitted (#4869 rejects only leftover
-	// positional args). The authoritative invariant is enforced in
-	// Runner.Run (the final privileged boundary, which also catches the
+	// #5284/#5573/#19402 belt-and-suspenders: fail FAST on a clustered or
+	// indeterminate node before invoking Runner.Run. A bare `xpfd upgrade` on
+	// a member (/etc/xpf/node-id present OR committed active config DB
+	// configures chassis cluster) selects the UNCOORDINATED standalone
+	// STOP->FLIP->START flow solely because `--rolling` was omitted (#4869
+	// rejects only leftover positional args). The authoritative invariant is
+	// enforced in Runner.Run (the final privileged boundary, which also catches
 	// postinst / recovery-doc callers), but rejecting here gives the operator
-	// the earliest, clearest message and never even builds the Runner.
-	present, cerr := upgrade.ClusterNodeIDPresent(cfg.NodeIDPath)
-	if cerr != nil {
-		// #5573: the cluster-identity marker exists-check failed with a
-		// non-ENOENT error (EACCES/EIO/ESTALE/LSM denial/mount fault). Fail
-		// CLOSED rather than assume standalone — an unreadable marker on a real
-		// HA node must not be misread as "standalone" and let the uncoordinated
-		// STOP->FLIP->START cut blackhole the node. The authoritative gate in
-		// Runner.Run also fails closed on this, but rejecting here gives the
-		// operator the earliest, clearest message and never builds the Runner.
-		fmt.Fprintf(os.Stderr, "upgrade: refusing an UNCOORDINATED standalone cut: cannot "+
-			"determine cluster membership (%v). Assuming standalone when the "+
-			"cluster-identity marker (%s) is unreadable could blackhole a real HA "+
-			"node. Resolve the marker lookup failure, or run `xpfd upgrade --rolling` "+
-			"for a coordinated per-node drain, then retry\n", cerr, upgrade.DefaultNodeIDFile)
-		os.Exit(1)
-	}
-	if present {
-		fmt.Fprintf(os.Stderr, "upgrade: refusing an UNCOORDINATED standalone cut on a "+
-			"cluster member (%s present); the standalone STOP->FLIP->START flow does "+
-			"NOT drain to the peer and would blackhole traffic if the peer is not "+
-			"ready. Run `xpfd upgrade --rolling` for a coordinated per-node drain + "+
-			"cut so the cluster keeps forwarding\n", upgrade.DefaultNodeIDFile)
+	// the earliest, clearest message.
+	if err := checkStandaloneUpgradeAllowed(r); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 
@@ -190,6 +175,68 @@ func runBinaryUpgradeStatusSubcommand(w io.Writer, args []string, path string) e
 	}
 	upgrade.RenderBinaryUpgradeStatus(w, upgrade.ReadBinaryUpgradeStatus(path))
 	return nil
+}
+
+// checkStandaloneUpgradeAllowed enforces the #5284/#5573/#19402 CLI fast-fail
+// gate for bare `xpfd upgrade`, delegating to r.CheckClusterMembership() so
+// the CLI shares the exact journal-aware membership contract (including
+// post-STOP standalone crash-recovery snapshot fallback) enforced by
+// Runner.Run. Extracted from runUpgradeSubcommand so the CLI refusal wording
+// and fail-closed behavior are unit-testable without os.Exit.
+func checkStandaloneUpgradeAllowed(r *upgrade.Runner) error {
+	membership, err := r.CheckClusterMembership()
+	if err != nil {
+		return fmt.Errorf("upgrade: refusing an UNCOORDINATED standalone cut: cannot "+
+			"determine cluster membership (%w). Assuming standalone when cluster "+
+			"membership cannot be proven could blackhole a real HA node. Resolve "+
+			"the marker/config-DB failure, or run `xpfd upgrade --rolling` for a "+
+			"coordinated per-node drain, then retry", err)
+	}
+	if membership.Clustered {
+		return fmt.Errorf("upgrade: refusing an UNCOORDINATED standalone cut on a "+
+			"cluster member (%s); the standalone STOP->FLIP->START flow does NOT "+
+			"drain to the peer and would blackhole traffic if the peer is not "+
+			"ready. Run `xpfd upgrade --rolling` for a coordinated per-node drain + "+
+			"cut so the cluster keeps forwarding", membership.Reason)
+	}
+	return nil
+}
+
+// runCheckClusterSubcommand implements `xpfd check-cluster` (#19402) — a pure,
+// read-only, lock-free probe consumed by debian/xpf.postinst so apt upgrade
+// classifies file-less chassis-cluster members (and unreadable/corrupt config
+// DBs) identically to Runner.Run and daemon startup.
+//
+// Exit codes:
+//   - 0 (stdout: "standalone"): genuinely standalone (no node-id, no clustered
+//     committed active config DB)
+//   - 3 (stdout: "clustered: <reason>"): cluster member (node-id present OR
+//     committed active config DB compiles with Chassis.Cluster != nil)
+//   - 1 (stderr: error): indeterminate membership — caller MUST fail closed
+//   - 2 (stderr: usage/flag error): invalid flags or unexpected positional args
+func runCheckClusterSubcommand(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("check-cluster", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	nodeIDFile := fs.String("node-id-file", upgrade.DefaultNodeIDFile, "cluster node-id marker path")
+	configDBDir := fs.String("configdb-dir", upgrade.DefaultConfigDBDir, "config DB directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "check-cluster: unexpected argument(s) %v; usage: xpfd check-cluster [--node-id-file path] [--configdb-dir dir]\n", fs.Args())
+		return 2
+	}
+	membership, err := upgrade.CheckClusterMembership(*nodeIDFile, *configDBDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "check-cluster: %v\n", err)
+		return 1
+	}
+	if membership.Clustered {
+		fmt.Fprintf(stdout, "clustered: %s\n", membership.Reason)
+		return exitCodeClustered
+	}
+	fmt.Fprintln(stdout, "standalone")
+	return 0
 }
 
 // upgradeArgsSelectKernel reports whether `xpfd upgrade <args...>` routes to the
@@ -302,18 +349,17 @@ func defaultUpgradeUnitActive(ctx context.Context, unit string) (bool, error) {
 // defaultUpgradeControlSocket resolves the helper control-socket path from the
 // ACTIVE config so an operator `system dataplane control-socket <path>`
 // override is honored (a cutover gate that probed the wrong socket would
-// false-negative and roll back a healthy upgrade). Best-effort and read-only:
-// on any failure it falls back to the default path — which is what a
-// default-config deployment's helper listens on (mirrors the #1993 boot probe's
-// DefaultControlSocketPath(nil) precedent). It never MUTATES config state.
+// false-negative and roll back a healthy upgrade). Best-effort and strictly
+// read-only (via ReadActiveReadOnly, never creating/chmodding/sweeping
+// .configdb before the cluster gate runs, #19402): on any failure it falls
+// back to the default path — which is what a default-config deployment's
+// helper listens on (mirrors the #1993 boot probe's DefaultControlSocketPath(nil)
+// precedent). It never MUTATES config state.
 func defaultUpgradeControlSocket(configDBDir string) string {
-	if fi, err := os.Stat(configDBDir); err == nil && fi.IsDir() {
-		if db, derr := configstore.NewDB(configDBDir); derr == nil {
-			if tree, rerr := db.ReadActive(); rerr == nil && tree != nil {
-				if cfg, cerr := config.CompileConfigLenient(tree); cerr == nil && cfg != nil {
-					return dpuserspace.DefaultControlSocketPath(cfg)
-				}
-			}
+	if tree, rerr := configstore.ReadActiveReadOnly(configDBDir); rerr == nil && tree != nil {
+		configstore.RewriteRetiredDataplaneTypeReadOnly(tree)
+		if cfg, cerr := config.CompileConfigLenient(tree); cerr == nil && cfg != nil {
+			return dpuserspace.DefaultControlSocketPath(cfg)
 		}
 	}
 	return dpuserspace.DefaultControlSocketPath(nil)

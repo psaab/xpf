@@ -37,7 +37,10 @@ func TestRun_ForwardEnvelopeReaderGateRejectsMalformedHeader10847(t *testing.T) 
 	r, cfg := testEnv(t, fs)
 	mkfile(t, filepath.Join(cfg.ConfigDBDir, "active.json"), "#xpf-config-envelope v=\n{}")
 
-	err := r.Run(Options{AllowNoRollbackFirstCut: true})
+	// ClusterCoordinated bypasses the #19402 pre-lock cluster gate so this cell
+	// keeps direct RED-on-revert coverage of #10847's validateForwardEnvelopeCompatibility
+	// malformed-header rejection.
+	err := r.Run(Options{AllowNoRollbackFirstCut: true, ClusterCoordinated: true})
 	if err == nil || !strings.Contains(err.Error(), "malformed live config DB envelope") {
 		t.Fatalf("Run error = %v, want malformed-envelope refusal", err)
 	}
@@ -49,7 +52,7 @@ func TestRun_ForwardEnvelopeReaderGateAllowsLegacyAndCompatibleDB10847(t *testin
 		name string
 		db   string
 	}{
-		{name: "legacy non-enveloped", db: `{"legacy":true}`},
+		{name: "legacy non-enveloped", db: `{"Children":[{"Keys":["system","host-name","legacy"]}]}`},
 		{name: "compatible envelope", db: "#xpf-config-envelope v=2 writer=2.0.0 ast=1 min-reader=2 rollback-fmt=1 committed=1\n{}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

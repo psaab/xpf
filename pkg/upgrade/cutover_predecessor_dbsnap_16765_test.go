@@ -10,7 +10,7 @@ import (
 // liveMarker16765 is a distinctive live-DB payload for the 2.0.0 era. If it
 // ever appears in .1.0.0.dbsnap the predecessor's rollback snapshot has been
 // overwritten with the wrong-era DB (#16765).
-const liveMarker16765 = "{\"marker\":\"LIVE-2.0.0-ERA-DB\"}"
+const liveMarker16765 = "{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"LIVE-2.0.0-ERA-DB\"]}]}"
 
 const liveEnvelope16765 = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n"
 
@@ -37,8 +37,8 @@ func TestPreStopEnvelopeRefusal_PreservesPredecessorSnapshot16765(t *testing.T) 
 	}
 	fs.readerVersionsByDir["1.0.0"] = 1
 	active := filepath.Join(cfg.ConfigDBDir, "active.json")
-	mkfile(t, active, liveEnvelope16765+"{\"gen\":\"pre\"}")
-	const risen = "#xpf-config-envelope v=3 writer=test ast=1 min-reader=3 rollback-fmt=1\n{\"gen\":\"risen\"}"
+	mkfile(t, active, liveEnvelope16765+"{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"pre\"]}]}")
+	const risen = "#xpf-config-envelope v=3 writer=test ast=1 min-reader=3 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"risen\"]}]}"
 	fs.verifyHook = func() { mkfile(t, active, risen) }
 	fs.calls = nil
 
@@ -193,8 +193,8 @@ func TestResumeCutBoundarySnapshotSurvives17817(t *testing.T) {
 				t.Fatalf("seed COPIED journal: %v", err)
 			}
 
-			const boundary = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"marker\":\"CUT-BOUNDARY-17817\"}"
-			const resumed = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"marker\":\"LIVE-AFTER-RESUME-17817\"}"
+			const boundary = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"CUT-BOUNDARY-17817\"]}]}"
+			const resumed = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"LIVE-AFTER-RESUME-17817\"]}]}"
 			if crashAfter == StateVerified {
 				if err := r.verify(j); err != nil {
 					t.Fatalf("seed VERIFY: %v", err)
@@ -259,7 +259,7 @@ func TestPredecessorSnapshotBackupFailurePreservesOriginal17817(t *testing.T) {
 	}
 	fs.readerVersionsByDir["1.0.0"] = 1
 	mkfile(t, filepath.Join(cfg.ConfigDBDir, "active.json"),
-		"#xpf-config-envelope v=3 writer=test ast=1 min-reader=3 rollback-fmt=1\n{\"marker\":\"incompatible\"}")
+		"#xpf-config-envelope v=3 writer=test ast=1 min-reader=3 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"incompatible\"]}]}")
 	j := &Journal{
 		State:              StatePreflight,
 		TargetVersion:      "1.0.0",
@@ -278,7 +278,9 @@ func TestPredecessorSnapshotBackupFailurePreservesOriginal17817(t *testing.T) {
 	}
 	t.Cleanup(func() { backupSnapshotCopyTree = originalCopy })
 
-	err := r.Run(Options{})
+	// ClusterCoordinated bypasses the #19402 pre-lock cluster gate so this cell
+	// reaches #17817's predecessor-snapshot backup path with its v=3 fixture.
+	err := r.Run(Options{ClusterCoordinated: true})
 	if err == nil || !strings.Contains(err.Error(), "copy committed snapshot backup") {
 		t.Errorf("Run error = %v, want committed snapshot backup failure", err)
 	}
@@ -342,9 +344,11 @@ func TestResumeUnreadableCommittedStampPreservesOriginal17817(t *testing.T) {
 			}
 			fs.readerVersionsByDir["1.0.0"] = 1
 			mkfile(t, filepath.Join(cfg.ConfigDBDir, "active.json"),
-				"#xpf-config-envelope v=3 writer=test ast=1 min-reader=3 rollback-fmt=1\n{\"marker\":\"skew\"}")
+				"#xpf-config-envelope v=3 writer=test ast=1 min-reader=3 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"skew\"]}]}")
 
-			err = r.Run(Options{})
+			// ClusterCoordinated bypasses the #19402 pre-lock cluster gate so this
+			// cell reaches #17817's committed-stamp backup gate with its v=3 fixture.
+			err = r.Run(Options{ClusterCoordinated: true})
 			if err == nil || !strings.Contains(err.Error(), "backup committed predecessor: read committed stamp") {
 				t.Fatalf("Run error = %v, want fail-closed committed-stamp backup error", err)
 			}

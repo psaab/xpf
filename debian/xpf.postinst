@@ -22,11 +22,14 @@
 #    copies staging into a versioned runtime dir, runs the kernel
 #    verify gate, flips atomically, and pins the unit ExecStart to the
 #    concrete version so a respawn never resolves a mismatched helper).
-#  - CLUSTERED node (/etc/xpf/node-id present): STAGE-ONLY. The postinst
-#    does NOT cut — a clustered node is cut ONLY by `xpfd upgrade
-#    --rolling`, which sequences a controlled per-node drain so the
-#    cluster keeps forwarding. Keyed on node-id ALONE so a degraded-HA
-#    node never falls through to an uncoordinated standalone cut.
+#  - CLUSTERED node (/etc/xpf/node-id present OR committed active config DB
+#    configures `chassis cluster`, #19402): STAGE-ONLY. The postinst does
+#    NOT cut — a clustered node is cut ONLY by `xpfd upgrade --rolling`,
+#    which sequences a controlled per-node drain so the cluster keeps
+#    forwarding. Keyed on static identity + committed config (never on live
+#    cluster health) so a degraded-HA or file-less cluster member never
+#    falls through to an uncoordinated standalone cut; an unreadable or
+#    corrupt config DB fails closed (stage-only).
 
 set -e
 
@@ -40,6 +43,8 @@ SBIN=/usr/local/sbin
 BINS="xpfd cli xpf-userspace-dp xpf-day0-config"
 
 XPF_RUN_DIR=/run/xpf
+XPF_NODE_ID_FILE=/etc/xpf/node-id
+XPF_CONFIGDB_DIR=/etc/xpf/.configdb
 
 XPF_VERSIONS_DIR=/var/lib/xpf/versions
 XPF_UPGRADE_STATUS=/var/lib/xpf/upgrade-deferred
@@ -111,6 +116,55 @@ policy_rc_d_allows() {
             return 1
         fi
     fi
+    return 0
+}
+
+# #5284/#5573/#19402: classify cluster membership using BOTH signals the
+# daemon runtime honors — /etc/xpf/node-id presence AND the committed active
+# config DB (/etc/xpf/.configdb). Sets CLUSTER_MODE to:
+#   - clustered:     node-id exists OR active config DB compiles with
+#                    chassis cluster -> stage-only, hint --rolling
+#   - standalone:    no node-id AND (no config DB OR active config DB
+#                    proven standalone) -> standalone cut permitted
+#   - indeterminate: config DB exists but probe failed / DB unreadable
+#                    or corrupt -> FAIL CLOSED (stage-only, never cut)
+classify_cluster_mode() {
+    CLUSTER_MODE=indeterminate
+    CLUSTER_REASON=
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        CLUSTER_MODE=standalone
+        return 0
+    fi
+    if [ -f "$XPF_NODE_ID_FILE" ] || [ -e "$XPF_NODE_ID_FILE" ] || [ -L "$XPF_NODE_ID_FILE" ]; then
+        CLUSTER_MODE=clustered
+        CLUSTER_REASON="node-id present"
+        return 0
+    fi
+    # Do NOT short-circuit on shell `[ ! -e "$XPF_CONFIGDB_DIR" ]`: POSIX
+    # `test -e`/`-L` return false on non-ENOENT stat failures (EACCES/EIO/
+    # ESTALE), which would collapse an unreadable path to standalone. Always
+    # delegate to `xpfd check-cluster`, which distinguishes ENOENT from real
+    # stat errors via os.Stat/os.Lstat (#5573/#19402).
+    _cc_rc=0
+    _cc_out=$("$STAGED/xpfd" check-cluster \
+        --node-id-file "$XPF_NODE_ID_FILE" \
+        --configdb-dir "$XPF_CONFIGDB_DIR") || _cc_rc=$?
+    if [ "$_cc_rc" -eq 0 ] && [ "$_cc_out" = "standalone" ]; then
+        CLUSTER_MODE=standalone
+        return 0
+    fi
+    if [ "$_cc_rc" -eq 3 ]; then
+        case "$_cc_out" in
+            "clustered: "*)
+                CLUSTER_MODE=clustered
+                CLUSTER_REASON="${_cc_out#clustered: }"
+                [ -n "$CLUSTER_REASON" ] || CLUSTER_REASON="committed config DB configures chassis cluster"
+                return 0
+                ;;
+        esac
+    fi
+    CLUSTER_MODE=indeterminate
+    CLUSTER_REASON="${_cc_out:-check-cluster exited $_cc_rc}"
     return 0
 }
 
@@ -600,19 +654,20 @@ case "$1" in
             # cuts). A publish failure does NOT fail configure (a non-zero
             # postinst half-configures dpkg, worse than a deferred cut).
             #
-            # #5284: the DEFERRED/FAILED-publish recovery hints below must name
-            # the CORRECT cut verb for THIS node. On a clustered node
-            # (/etc/xpf/node-id present) the uncoordinated `xpfd upgrade` is
-            # REFUSED (the standalone STOP->FLIP->START cut stops the local
-            # daemon without draining to the peer — it would blackhole traffic
-            # if the peer is not ready); the operator MUST use the coordinated
-            # rolling driver. Emit `--rolling` in the hint on a clustered node
-            # so the recovery guidance never points at the bare verb the
-            # runtime gate rejects.
-            if [ -f /etc/xpf/node-id ]; then
-                CUT_HINT="xpfd upgrade --rolling"
-            else
+            # #5284/#19402: the DEFERRED/FAILED-publish recovery hints below
+            # must name the CORRECT cut verb for THIS node. On a clustered node
+            # (/etc/xpf/node-id present OR committed active config DB configures
+            # chassis cluster) or when cluster membership is indeterminate, the
+            # uncoordinated `xpfd upgrade` is REFUSED (the standalone
+            # STOP->FLIP->START cut stops the local daemon without draining to
+            # the peer — it would blackhole traffic if the peer is not ready);
+            # the operator MUST use the coordinated rolling driver. Emit
+            # `--rolling` in the hint whenever standalone cannot be proven.
+            classify_cluster_mode
+            if [ "$CLUSTER_MODE" = "standalone" ]; then
                 CUT_HINT="xpfd upgrade"
+            else
+                CUT_HINT="xpfd upgrade --rolling"
             fi
             PUBLISH_OK=0
             if "$STAGED/xpfd" publish-generation; then
@@ -641,25 +696,26 @@ case "$1" in
             # dpkg has refreshed the staging path. Whether we now CUT OVER
             # to it depends on whether this is a clustered node:
             #
-            #  - CLUSTERED node (/etc/xpf/node-id present): STAGE-ONLY. We
-            #    MUST NOT perform a local single-node cut — that would take
-            #    one node down uncoordinated and bypass the rolling drain.
-            #    The cut is driven ONLY by `xpfd upgrade --rolling` (operator
-            #    or the dogfood deploy driver), which sequences the
-            #    controlled drain and itself checks peer liveness. The gate
-            #    is keyed on the node-id file ALONE, NOT on a "live cluster"
-            #    check: a degraded-HA node (node-id present but peer/daemon
-            #    down at apt time) must NOT fall through to a standalone cut.
-            #    "live cluster" is a ROLLING-readiness check, not postinst
-            #    cut permission.
+            #  - CLUSTERED node (/etc/xpf/node-id present OR committed active
+            #    config DB compiles with chassis cluster, #19402): STAGE-ONLY.
+            #    We MUST NOT perform a local single-node cut — that would take
+            #    one node down uncoordinated and bypass the rolling drain. The
+            #    cut is driven ONLY by `xpfd upgrade --rolling` (operator or
+            #    the dogfood deploy driver), which sequences the controlled
+            #    drain and itself checks peer liveness. Keyed on static
+            #    node-id + committed config DB (never on live cluster health)
+            #    so neither a degraded-HA node nor a file-less cluster member
+            #    falls through to a standalone cut; an unreadable/corrupt
+            #    config DB fails closed (stage-only). "live cluster" is a
+            #    ROLLING-readiness check, not postinst cut permission.
             #
-            #  - STANDALONE node (no node-id): invoke the verified
-            #    single-node STOP->FLIP->START cut. This is a bounded,
-            #    MEASURED multi-second dataplane gap (the helper cannot be
-            #    re-attached today — true zero-gap is future M-mech-2); the
-            #    verify gate + atomic flip + rollback still earn their keep
-            #    over a blind binary swap. The operator can suppress the
-            #    auto-cut with XPF_NO_POSTINST_CUT=1 and run `xpfd upgrade`
+            #  - STANDALONE node (no node-id and no clustered config DB):
+            #    invoke the verified single-node STOP->FLIP->START cut. This is
+            #    a bounded, MEASURED multi-second dataplane gap (the helper
+            #    cannot be re-attached today — true zero-gap is future
+            #    M-mech-2); the verify gate + atomic flip + rollback still earn
+            #    their keep over a blind binary swap. The operator can suppress
+            #    the auto-cut with XPF_NO_POSTINST_CUT=1 and run `xpfd upgrade`
             #    manually.
             # #19531: capture prior xpfd systemd active/enabled state BEFORE
             # deciding whether to perform a standalone auto-cut. Never auto-cut
@@ -688,15 +744,20 @@ case "$1" in
                 # re-publishes + cuts once the blocker clears.
                 echo "xpf: staged generation not published — skipping the cut;" \
                      "recover with: xpfd publish-generation && $CUT_HINT" >&2
-            elif [ -f /etc/xpf/node-id ]; then
-                echo "xpf: clustered node (node-id present) — staged only;" \
+            elif [ "$CLUSTER_MODE" = "clustered" ]; then
+                echo "xpf: clustered node ($CLUSTER_REASON) — staged only;" \
                      "cut over with: xpfd upgrade --rolling" >&2
-            elif [ "${XPF_NO_POSTINST_CUT:-}" = "1" ]; then
-                echo "xpf: XPF_NO_POSTINST_CUT=1 — staged only;" \
-                     "cut over with: xpfd upgrade" >&2
             elif [ -n "${DPKG_ROOT:-}" ]; then
                 echo "xpf: DPKG_ROOT is set — staged only;" \
                      "cut over with: xpfd upgrade" >&2
+            elif [ "${XPF_NO_POSTINST_CUT:-}" = "1" ]; then
+                echo "xpf: XPF_NO_POSTINST_CUT=1 — staged only;" \
+                     "cut over with: $CUT_HINT" >&2
+            elif [ "$CLUSTER_MODE" != "standalone" ]; then
+                echo "xpf: WARNING cannot determine cluster membership ($CLUSTER_REASON) —" \
+                     "staged only; refusing uncoordinated standalone cut." \
+                     "Resolve the config DB issue or cut over with: xpfd upgrade --rolling" >&2
+                record_upgrade_failure cut-failed "$CUT_HINT"
             elif ! policy_rc_d_allows xpfd.service restart; then
                 echo "xpf: policy-rc.d denied xpfd.service restart — staged only;" \
                      "cut over with: xpfd upgrade" >&2

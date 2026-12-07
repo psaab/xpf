@@ -84,7 +84,7 @@ func seedSupersededStopped12615(t *testing.T, fs *fakeSystem, u stoppedUnit12615
 	}
 
 	snap := filepath.Join(cfg.VersionsDir, ".2.0.0.dbsnap")
-	mkfile(t, filepath.Join(snap, "active.json"), readerV1DB12615+`{"gen":"A-stale-cut-boundary"}`)
+	mkfile(t, filepath.Join(snap, "active.json"), readerV1DB12615+`{"Children":[{"Keys":["system","host-name","A-stale-cut-boundary"]}]}`)
 	jStale := &Journal{TargetVersion: "2.0.0", PreviousVersion: "1.0.0", State: StateStopped,
 		SourceGeneration: gOld, DBSnapshotPath: snap, AdvancedStateFloor: true}
 	if err := r.saveJournal(jStale); err != nil {
@@ -243,7 +243,7 @@ func TestCut_SupersededStoppedRefusesPreviousOnUnreadableDB_12615(t *testing.T) 
 			fs := newFakeSystem(t, "2.0.0")
 			r, cfg, partial := seedSupersededStopped12615(t, fs, tc.unit)
 			fs.readerVersionsByDir = map[string]int{"1.0.0": 1}
-			db := readerV2DB12615 + `{"gen":"written-by-unverified-2.0.0"}`
+			db := readerV2DB12615 + `{"Children":[{"Keys":["system","host-name","written-by-unverified-2-0-0"]}]}`
 			mkfile(t, filepath.Join(cfg.ConfigDBDir, "active.json"), db)
 			wasRunning, wasExe := fs.unitRunning, fs.runningUnitExe
 
@@ -281,9 +281,9 @@ func TestCut_SupersededStoppedRechecksDBAfterStop_12615(t *testing.T) {
 			r, cfg, partial := seedSupersededStopped12615(t, fs, tc.unit)
 			fs.readerVersionsByDir = map[string]int{"1.0.0": 1}
 			dbFile := filepath.Join(cfg.ConfigDBDir, "active.json")
-			mkfile(t, dbFile, readerV1DB12615+`{"gen":"readable-at-pre-stop-check"}`)
+			mkfile(t, dbFile, readerV1DB12615+`{"Children":[{"Keys":["system","host-name","readable-at-pre-stop-check"]}]}`)
 			fs.stopHook = func() {
-				mkfile(t, dbFile, readerV2DB12615+`{"gen":"final-commit-by-unverified-2.0.0"}`)
+				mkfile(t, dbFile, readerV2DB12615+`{"Children":[{"Keys":["system","host-name","final-commit-by-unverified-2-0-0"]}]}`)
 			}
 
 			err := r.Run(Options{})
@@ -358,7 +358,7 @@ func TestCut_SupersededStoppedKeepsPostStopCommits_12615(t *testing.T) {
 			r, cfg, _ := seedSupersededStopped12615(t, fs, tc.unit)
 			fs.readerVersionsByDir = map[string]int{"1.0.0": 1}
 			mkfile(t, filepath.Join(cfg.ConfigDBDir, "active.json"),
-				readerV1DB12615+`{"gen":"B-post-stop-commit"}`)
+				readerV1DB12615+`{"Children":[{"Keys":["system","host-name","B-post-stop-commit"]}]}`)
 			if !tc.healthy {
 				fs.healthFailVersions["3.0.0"] = true
 			}

@@ -232,54 +232,57 @@ func (r *Runner) Run(opts Options) (err error) {
 	// boundary is the post-journal check below, which classifies the
 	// persisted stop state before honouring the signal.
 
-	// ---- CLUSTER GATE (#5284): refuse an UNCOORDINATED standalone cut on a
-	// clustered node. This is the FINAL privileged boundary — evaluated
-	// BEFORE the host-wide upgrade lock and BEFORE any journal read or live
-	// mutation — so EVERY caller of the standalone flow is caught, not just
-	// the `xpfd upgrade` CLI arg path: the postinst deferred-publish recovery
-	// hint and the recovery docs both emit the bare verb, and #4869 only
-	// rejects leftover POSITIONAL args (a valid empty arg set still selects
-	// Runner.Run purely because `--rolling` was omitted).
+	// ---- CLUSTER GATE (#5284, #5573, #19402): refuse an UNCOORDINATED
+	// standalone cut on a clustered node. This is the FINAL privileged boundary
+	// — evaluated BEFORE the host-wide upgrade lock and BEFORE any journal read
+	// or live mutation — so EVERY caller of the standalone flow is caught, not
+	// just the `xpfd upgrade` CLI arg path: the postinst deferred-publish
+	// recovery hint and the recovery docs both emit the bare verb, and #4869
+	// only rejects leftover POSITIONAL args (a valid empty arg set still
+	// selects Runner.Run purely because `--rolling` was omitted).
 	//
-	// A node with /etc/xpf/node-id is HA-managed. The standalone
-	// STOP->FLIP->START flow reaches StopUnit after only the host-local
-	// upgrade lock, with NO peer/RG-ownership transfer or peer-readiness
-	// fence — so stopping the local daemon can blackhole traffic when the
-	// peer is not ready to take over. The coordinated rolling driver
-	// (RunRolling) drains the node to its peer first, then invokes THIS Run
-	// with ClusterCoordinated=true; that is the only sanctioned path on a
-	// clustered node. Fail CLOSED with guidance (do NOT auto-reroute), and do
-	// NOT stop the unit. Standalone nodes (no node-id) are unaffected.
+	// A node is HA-managed whenever EITHER /etc/xpf/node-id is present OR the
+	// committed active config DB compiles with Chassis.Cluster != nil (covering
+	// file-less cluster members running the node0 fallback or explicit
+	// `chassis cluster node` leaves, #19402). The standalone STOP->FLIP->START
+	// flow reaches StopUnit after only the host-local upgrade lock, with NO
+	// peer/RG-ownership transfer or peer-readiness fence — so stopping the
+	// local daemon can blackhole traffic when the peer is not ready to take
+	// over. The coordinated rolling driver (RunRolling) drains the node to its
+	// peer first, then invokes THIS Run with ClusterCoordinated=true; that is
+	// the only sanctioned path on a clustered node. Fail CLOSED with guidance
+	// (do NOT auto-reroute), and do NOT stop the unit. Standalone nodes (no
+	// node-id and no clustered config DB) are unaffected.
 	if !opts.ClusterCoordinated {
-		present, cerr := r.clusterNodeIDPresent()
+		membership, cerr := r.checkClusterMembership()
 		if cerr != nil {
-			// #5573: the marker exists-check itself FAILED with a non-ENOENT
-			// error (EACCES/EIO/ESTALE/LSM denial/mount fault). We cannot prove
-			// this is a standalone node, so we CANNOT safely take the
-			// uncoordinated STOP->FLIP->START path — assuming standalone when
-			// the cluster-identity marker is unreadable would blackhole a real
-			// HA node whose peer is not ready to take over. Fail CLOSED here at
-			// the same pre-lock/pre-journal/pre-mutation boundary as the
-			// clustered refusal below; do NOT stop the unit.
+			// #5573/#19402: cluster-membership determination FAILED (non-ENOENT
+			// node-id stat error OR present-but-unreadable/corrupt/uncompilable
+			// active config DB). We cannot prove this is a standalone node, so
+			// we CANNOT safely take the uncoordinated STOP->FLIP->START path —
+			// assuming standalone when membership is unprovable would blackhole
+			// a real HA node whose peer is not ready to take over. Fail CLOSED
+			// here at the same pre-lock/pre-journal/pre-mutation boundary as
+			// the clustered refusal below; do NOT stop the unit.
 			return fmt.Errorf("refuse-standalone-cut-indeterminate-cluster-membership: "+
 				"cannot determine whether this node is a cluster member (%w). The "+
 				"UNCOORDINATED standalone STOP->FLIP->START cut is refused because "+
-				"assuming standalone when the cluster-identity marker is unreadable "+
+				"assuming standalone when cluster membership cannot be proven "+
 				"would blackhole traffic if this is in fact an HA node whose peer is "+
-				"not ready. Resolve the marker lookup failure, or run "+
+				"not ready. Resolve the marker/config-DB failure, or run "+
 				"`xpfd upgrade --rolling` for a coordinated per-node drain, then "+
 				"retry. The unit was NOT stopped", cerr)
 		}
-		if present {
+		if membership.Clustered {
 			return fmt.Errorf("refuse-standalone-cut-on-clustered-node: this node is a "+
-				"cluster member (%s present) but the upgrade was invoked as an "+
+				"cluster member (%s) but the upgrade was invoked as an "+
 				"UNCOORDINATED standalone cut (no --rolling). The standalone "+
 				"STOP->FLIP->START flow stops the local daemon WITHOUT draining to the "+
 				"peer or fencing on peer readiness, which blackholes traffic if the peer "+
 				"is not ready to take over. Use the coordinated rolling upgrade instead: "+
 				"`xpfd upgrade --rolling` (drains this node to its peer, cuts, then "+
 				"rejoins election so the cluster keeps forwarding). The unit was NOT "+
-				"stopped", r.cfg.NodeIDPath)
+				"stopped", membership.Reason)
 		}
 	}
 

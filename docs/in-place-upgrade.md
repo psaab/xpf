@@ -392,7 +392,9 @@ xpfd upgrade --rollback --rolling [--target <version>] [--rejoin-deadline <durat
 without `--rolling`.
 
 Without `--rolling`, the command is for a standalone node and refuses when
-`/etc/xpf/node-id` marks the node as clustered. On HA, run the rolling form
+`/etc/xpf/node-id` or the committed active config DB (`chassis cluster`)
+marks the node as clustered (and fails closed if either signal is unreadable
+or corrupt, `#19402`). On HA, run the rolling form
 externally sequenced secondary-first, one node at a time: roll the passive
 node, wait for sync re-establishment and per-redundancy-group rejoin, then
 roll the other node. Before demoting, it gates in order on rollback
@@ -809,45 +811,52 @@ publish-generation guard runs BEFORE the host-wide lock is taken). Legitimate
 arity is preserved: `arm` still takes exactly one operand (the target kernel
 version); the no-operand verbs take none.
 
-**Clustered-node standalone-cut invariant (#5284).** Arg parsing alone is
-NOT enough: a VALID empty arg set (a plain `xpfd upgrade`) still selects
+**Clustered-node standalone-cut invariant (#5284, #19402).** Arg parsing alone
+is NOT enough: a VALID empty arg set (a plain `xpfd upgrade`) still selects
 `Runner.Run` purely because `--rolling` was omitted, and the postinst
 deferred-publish recovery hint and this doc's recovery snippets emit that
-bare verb. `Runner.Run` therefore enforces the invariant at the FINAL
-privileged boundary — BEFORE the host-wide upgrade lock and BEFORE any
-journal read or `StopUnit`: if the cluster-identity marker
-`/etc/xpf/node-id` is PRESENT and the cut was NOT invoked by the rolling
-driver, the run is refused (`refuse-standalone-cut-on-clustered-node`)
-with guidance to use `xpfd upgrade --rolling`. It fails CLOSED (never
-auto-reroutes) and the unit is NOT stopped, so the daemon keeps
-forwarding. Presence — not content — is the signal, matching the daemon's
-own HA boot-class gate (`pkg/daemon` `hasNodeIDFile`). This catches ALL
-callers of the standalone flow, not just the CLI arg path; the CLI also
-rejects early (belt-and-suspenders) for the clearest message. The rolling
-driver (`RunRolling`) legitimately performs the per-node cut AFTER its
-drain, so it invokes the inner `Runner.Run` with an internal
-`ClusterCoordinated` flag that bypasses this gate — the gate distinguishes
-a BARE standalone cut from a rolling-driver-invoked local cut, so
+bare verb. `Runner.Run` and `Runner.RollbackTo` therefore enforce the invariant
+at the FINAL privileged boundary — BEFORE the host-wide upgrade lock and BEFORE
+any journal read or `StopUnit`: if EITHER the cluster-identity marker
+`/etc/xpf/node-id` is PRESENT OR the committed active config DB
+(`/etc/xpf/.configdb/active.json`) compiles with `chassis cluster` configured
+(including a file-less node0 fallback or explicit `chassis cluster node` leaf,
+`#19402`), and the cut/rollback was NOT invoked by the rolling driver, the run
+is refused (`refuse-standalone-cut-on-clustered-node` / standalone rollback
+refusal) with guidance to use `xpfd upgrade --rolling` (or
+`xpfd upgrade --rollback --rolling`). It fails CLOSED (never auto-reroutes) and
+the unit is NOT stopped, so the daemon keeps forwarding. This catches ALL
+callers of the standalone flow, not just the CLI arg path; the CLI also rejects
+early (belt-and-suspenders) for the clearest message. The rolling driver
+(`RunRolling` / `RunRollingRollback`) legitimately performs the per-node cut
+AFTER its drain, so it invokes the inner `Runner.Run` / `Runner.RollbackTo`
+with an internal `ClusterCoordinated` flag that bypasses this gate — the gate
+distinguishes a BARE standalone cut from a rolling-driver-invoked local cut, so
 coordinated rolling upgrades are never blocked. A standalone node (no
-`/etc/xpf/node-id`) is entirely unaffected.
+`/etc/xpf/node-id` and no clustered committed config DB) is entirely
+unaffected.
 
-**Indeterminate-membership fail-closed contract (#5573).** The
-presence test is a tri-state, not a boolean. `ClusterNodeIDPresent`
-returns `(true,nil)` when the marker exists (clustered), `(false,nil)`
-ONLY for `os.IsNotExist` / ENOENT (genuinely standalone → proceed), and
-`(false,err)` for EVERY other `os.Stat` failure — EACCES, EIO, ESTALE,
-LSM denial, mount fault. A non-ENOENT lookup error means HA membership
-is UNKNOWN, and BOTH the CLI belt-and-suspenders check and the
-`Runner.Run` privileged gate FAIL CLOSED on it
-(`refuse-standalone-cut-indeterminate-cluster-membership`): they refuse
-the uncoordinated cut and do NOT stop the unit, because assuming
-standalone when the marker is unreadable would let the
-STOP→FLIP→START flow blackhole a real HA node whose peer is not ready.
-Before #5573 the predicate returned `err == nil` for every error, so an
-unreadable marker on a clustered node collapsed to "standalone" and both
-gates were bypassed — a fail-OPEN HA-safety hole. The fix is
-error-classification only; failover timing and the VRRP/session-sync
-state machines are untouched.
+**Indeterminate-membership fail-closed contract (#5573, #19402).** The
+membership check (`CheckClusterMembership`, backed by `ClusterNodeIDPresent`
+and read-only `configstore.ReadActiveReadOnly` + lenient compile) is a
+tri-state, not a boolean. It classifies a node as standalone ONLY when
+`/etc/xpf/node-id` returns `os.IsNotExist` (ENOENT) AND the committed active
+config DB is either absent (ENOENT) or cleanly decodes and compiles with
+`Chassis.Cluster == nil`. ANY non-ENOENT `os.Stat` failure on
+`/etc/xpf/node-id` (EACCES, EIO, ESTALE, LSM denial, mount fault) OR any
+present-but-unreadable, symlinked, corrupt, undecryptable, too-new-envelope,
+or uncompilable active config DB means HA membership is UNKNOWN, and ALL three
+gates — `debian/xpf.postinst` (via `xpfd check-cluster`), the CLI
+belt-and-suspenders check, and the `Runner.Run` / `Runner.RollbackTo`
+privileged gates — FAIL CLOSED on it
+(`refuse-standalone-cut-indeterminate-cluster-membership`): they refuse the
+uncoordinated cut/rollback and do NOT stop the unit, because assuming
+standalone when membership cannot be proven would let the STOP→FLIP→START flow
+blackhole a real HA node whose peer is not ready. Before #5573 an unreadable
+marker collapsed to standalone, and before #19402 a file-less clustered member
+(or corrupt config DB without `node-id`) collapsed to standalone — both
+fail-OPEN HA-safety holes are closed. Failover timing and the
+VRRP/session-sync state machines are untouched.
 
 1. assert peer alive + session sync established + HA protocol compatible
    (`CurrentHAProtocolVersion`) + session-sync WIRE version compatible
@@ -1054,7 +1063,8 @@ case (NOT implemented here — see #1922).
   seed-runtime` (#1964 mechanism A) — seed the versioned runtime + sbin
   links, NO cut. The daemon comes up resolving `versions/current` with a
   real rollback target in place.
-- STANDALONE node (no `/etc/xpf/node-id`), UPGRADE: the postinst captures
+- STANDALONE node (no `/etc/xpf/node-id` and no clustered committed config
+  DB), UPGRADE: the postinst captures
   prior `xpfd.service` active/enabled state and consults `policy-rc.d`
   (`xpfd.service restart`, exit `101` denies) before cutting (#19531). If
   `xpfd.service` is not active (administratively stopped, disabled, masked, or
@@ -1077,9 +1087,13 @@ case (NOT implemented here — see #1922).
   (e.g. a host where seeding/migration was skipped) — the postinst logs the
   non-zero cut and leaves the old daemon running, gating the restart safety net
   on prior active state.
-- CLUSTERED node (node-id present), UPGRADE: STAGE-ONLY. Cut ONLY via
-  `xpfd upgrade --rolling`. Keyed on node-id ALONE so a degraded-HA node
-  never falls through to an uncoordinated standalone cut.
+- CLUSTERED node (`/etc/xpf/node-id` present OR committed active config DB
+  configures `chassis cluster`, `#19402`), UPGRADE: STAGE-ONLY. Cut ONLY via
+  `xpfd upgrade --rolling`. Keyed on static identity + committed config DB
+  (via read-only `xpfd check-cluster`), never on live cluster health, so
+  neither a degraded-HA node nor a file-less cluster member falls through to
+  an uncoordinated standalone cut; an unreadable or corrupt config DB fails
+  closed (stage-only with durable `cut-failed` status and `--rolling` hint).
 - UPGRADE (any node type): the postinst NEVER repoints an existing or
   dangling sbin link (that would let the running daemon resolve a
   different-version helper, or steal an increment-B-staged dangling link
@@ -1329,10 +1343,11 @@ window for ALL FOUR managed binaries:
   staged binary while `/usr/local/sbin/xpfd` is still the old binary, which
   does not know the `status` verb. Read the record with
   `/usr/local/share/xpf/staged/xpfd upgrade status`; this is a read-only
-  operator command. **On a CLUSTERED node** (`/etc/xpf/node-id` present), use
+  operator command. **On a CLUSTERED node** (`/etc/xpf/node-id` present or
+  committed active config DB configures `chassis cluster`, `#19402`), use
   `xpfd upgrade --rolling`, never the bare standalone verb; the postinst
-  recovery hint is node-id-aware and the runtime gate in `Runner.Run` refuses
-  an uncoordinated cut (#5284).
+  recovery hint is cluster-aware and the runtime gate in `Runner.Run` refuses
+  an uncoordinated cut (#5284, #19402).
   If `xpfd upgrade status` reports unreadable, a leftover
   `/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable` marker blocks all CLI
   clears, even if the ordinary status record is readable. Fix the underlying

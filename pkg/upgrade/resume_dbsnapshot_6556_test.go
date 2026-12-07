@@ -56,7 +56,7 @@ func TestRun_ResumedCutRetakesDBSnapshot6556(t *testing.T) {
 			}
 
 			dbFile := filepath.Join(cfg.ConfigDBDir, "active.json")
-			const preContent = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"gen\":\"pre-interruption\"}"
+			const preContent = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"pre-interruption\"]}]}"
 			mkfile(t, dbFile, preContent)
 
 			stageUnhealthy2_0_0(t, fs, cfg)
@@ -67,7 +67,7 @@ func TestRun_ResumedCutRetakesDBSnapshot6556(t *testing.T) {
 
 			// THE INTERRUPTION WINDOW. The daemon is still up (nothing before
 			// STOPPED touches live state), so the operator commits.
-			const windowContent = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"gen\":\"committed-during-interruption\"}"
+			const windowContent = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"committed-during-interruption\"]}]}"
 			mkfile(t, dbFile, windowContent)
 
 			// Resume. The cut completes, the health check fails, and the
@@ -120,7 +120,7 @@ func TestRun_ResumedCutPastStoppedKeepsOriginalSnapshot6556(t *testing.T) {
 	}
 
 	dbFile := filepath.Join(cfg.ConfigDBDir, "active.json")
-	const preContent = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"gen\":\"pre-upgrade\"}"
+	const preContent = "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"pre-upgrade\"]}]}"
 	mkfile(t, dbFile, preContent)
 
 	stageUnhealthy2_0_0(t, fs, cfg)

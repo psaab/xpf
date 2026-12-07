@@ -77,6 +77,12 @@ real upgrade/cleanup side effects (`dispatch_test.go`,
   support it, preserving rollback and stage-only upgrade compatibility with
   pre-#19418 binaries.
 
+- `xpfd check-cluster [--node-id-file path] [--configdb-dir dir]` — read-only,
+  lock-free cluster-membership probe for `debian/xpf.postinst` (#19402). Exits
+  0 (`standalone` on stdout) when neither `node-id` nor the committed active
+  config DB indicates chassis-cluster mode, 3 (`clustered: <reason>` on stdout)
+  when clustered, 1 on indeterminate/unreadable state (fail closed), and 2 on
+  invalid flags/arguments.
 - `xpfd check-config <config-file>` — runs strict config validation and the
   device-map management-stranding preflight, then prints any non-fatal compile
   advisories as `warning:` lines while retaining a successful exit status.
@@ -118,9 +124,9 @@ real upgrade/cleanup side effects (`dispatch_test.go`,
 - A kernel without bridge nf_tables reports degraded success with a warning
   when the inet barrier is active; inet failures and real bridge errors fail.
 
-The `version`, `protocol-versions`, and `verify-dataplane` probes reject
-positional arguments (and `verify-dataplane` rejects unknown flags) rather than
-silently ignoring them. Kernel-upgrade flags
+The `version`, `protocol-versions`, `check-cluster`, and `verify-dataplane`
+probes reject positional arguments (and `check-cluster` / `verify-dataplane`
+reject unknown flags) rather than silently ignoring them. Kernel-upgrade flags
 precede the arm target, for example
 `xpfd upgrade kernel arm --strict-watchdog 6.18.1`; the promotion gate honors
 its `--unit` value when checking the active service.
@@ -133,8 +139,13 @@ units run without a TTY and skip that path.
 
 ## Cluster mode
 
-`/etc/xpf/node-id` selects node (`0` or `1`); absence is standalone.
-Cluster nodes pick up the bondless-RETH naming convention
+`/etc/xpf/node-id` selects node (`0` or `1`) for shared `${node}` configs;
+even when `/etc/xpf/node-id` is absent, daemon startup activates chassis-cluster
+mode whenever the committed active config DB compiles with `chassis cluster`
+(including the `#15031` node0 fallback or explicit `chassis cluster node`
+leaves). Upgrade, rollback, and `debian/xpf.postinst` gates (`xpfd
+check-cluster`, `#19402`) enforce both signals and fail closed if membership
+cannot be proven. Cluster nodes pick up the bondless-RETH naming convention
 (`fxp0`, `em0`, `ge-{0,7}-0-X`) and run the chassis-cluster state
 machine.
 

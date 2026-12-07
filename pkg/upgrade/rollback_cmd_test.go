@@ -36,9 +36,9 @@ func setupRollback(t *testing.T, cur, prev, snapHeader string) *rollbackFixture 
 		t.Fatal(err)
 	}
 	snapActive := filepath.Join(cfg.VersionsDir, "."+cur+".dbsnap", "active.json")
-	mkfile(t, snapActive, snapHeader+"{\"rolled\":true}")
+	mkfile(t, snapActive, snapHeader+`{"Children":[{"Keys":["system","host-name","rolled"]}]}`)
 	liveActive := filepath.Join(cfg.ConfigDBDir, "active.json")
-	mkfile(t, liveActive, snapHeader+"{\"live\":true}")
+	mkfile(t, liveActive, snapHeader+`{"Children":[{"Keys":["system","host-name","live"]}]}`)
 	return &rollbackFixture{r: r, cfg: cfg, fs: fs, cur: cur,
 		snapActive: snapActive, liveActive: liveActive}
 }
@@ -89,7 +89,7 @@ func TestRollbackTo_AdjacentHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pre-rollback live DB was not retained at .old: %v", err)
 	}
-	if string(old) != rollbackV1Snap+`{"live":true}` {
+	if string(old) != rollbackV1Snap+`{"Children":[{"Keys":["system","host-name","live"]}]}` {
 		t.Errorf("retained .old DB = %q, want original live DB", old)
 	}
 	// Drop-in pins the CONCRETE target path (flip.go 6c), not the symlink.
@@ -124,7 +124,10 @@ func TestRollbackTo_SkewRefusesPreStop(t *testing.T) {
 	skew := "#xpf-config-envelope v=99 writer=9.9.9 ast=1 min-reader=99 rollback-fmt=1 committed=1\n"
 	fx := setupRollback(t, "2.0.0", "1.0.0", skew)
 	beforeLive, _ := os.ReadFile(fx.liveActive)
-	err := fx.r.RollbackTo("", RollbackOptions{})
+	// ClusterCoordinated bypasses the #19402 pre-lock cluster gate so this cell
+	// keeps direct coverage of the rollback snapshot envelope-skew gate while
+	// both live and snapshot carry the v=99 envelope.
+	err := fx.r.RollbackTo("", RollbackOptions{ClusterCoordinated: true})
 	if err == nil {
 		t.Fatal("RollbackTo with v99/min-reader-99 snapshot vs v2-reader target succeeded; want envelope-skew refusal")
 	}
@@ -534,7 +537,7 @@ func TestRollbackTo_ResumeAfterRestoreKeepsOld(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retained .old missing after resume: %v", err)
 	}
-	if string(old) != rollbackV1Snap+`{"live":true}` {
+	if string(old) != rollbackV1Snap+`{"Children":[{"Keys":["system","host-name","live"]}]}` {
 		t.Errorf("retained .old changed during resume: %q", old)
 	}
 }

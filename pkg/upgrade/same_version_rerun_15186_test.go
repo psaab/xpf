@@ -36,7 +36,7 @@ func TestRerunAlreadyLiveCommittedIsNoOp15186(t *testing.T) {
 	// Mutate the live DB after the cut: a re-run that (wrongly) re-snapshots
 	// would replace .2.0.0.dbsnap with these bytes.
 	liveDB := filepath.Join(cfg.ConfigDBDir, "active.json")
-	mkfile(t, liveDB, "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"after\":\"cut\"}")
+	mkfile(t, liveDB, "#xpf-config-envelope v=1 writer=test ast=1 min-reader=1 rollback-fmt=1\n{\"Children\":[{\"Keys\":[\"system\",\"host-name\",\"after-cut\"]}]}")
 	beforeSnap := dbsnapBytes15186(t, cfg, "2.0.0")
 	if string(beforeSnap) == "live-mutated" {
 		t.Fatal("precondition")

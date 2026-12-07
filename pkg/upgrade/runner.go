@@ -5,12 +5,15 @@ import (
 	"debug/elf"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/upgrade/lock"
 	"github.com/psaab/xpf/pkg/upgrade/manifest"
@@ -313,10 +316,245 @@ func ClusterNodeIDPresent(path string) (bool, error) {
 	return true, nil
 }
 
-// clusterNodeIDPresent classifies THIS runner's configured cluster-identity
-// marker (see ClusterNodeIDPresent for the tri-state contract).
-func (r *Runner) clusterNodeIDPresent() (bool, error) {
-	return ClusterNodeIDPresent(r.cfg.NodeIDPath)
+// ClusterMembership classifies whether this node is a chassis-cluster member
+// for the standalone-cut and standalone-rollback safety gates (#5284, #5573,
+// #19402).
+type ClusterMembership struct {
+	Clustered bool
+	Reason    string
+}
+
+// classifyActiveTree compiles an already-loaded active ConfigTree using the
+// same tolerant normalization and lenient compile path Store.Load uses when
+// /etc/xpf/node-id is absent (nodeID < 0, including the #15031 node0 fallback),
+// without mutating disk or emitting HA peer-sync warnings.
+func classifyActiveTree(tree *config.ConfigTree, source string) (ClusterMembership, error) {
+	configstore.RewriteRetiredDataplaneTypeReadOnly(tree)
+	config.SanitizeTreeControlChars(tree)
+	config.NormalizeTreeAnnotations(tree)
+	compiled, err := config.CompileConfigLenient(tree)
+	if err != nil {
+		return ClusterMembership{}, fmt.Errorf(
+			"cannot determine cluster membership: compile active config DB %s: %w", source, err)
+	}
+	if compiled != nil && compiled.Chassis.Cluster != nil {
+		return ClusterMembership{
+			Clustered: true,
+			Reason:    fmt.Sprintf("committed config DB %s configures chassis cluster", source),
+		}, nil
+	}
+	return ClusterMembership{}, nil
+}
+
+// CheckClusterMembership classifies cluster membership from BOTH signals the
+// daemon runtime honours (#5284, #5573, #19402):
+//
+//  1. The install-time cluster-identity marker at nodeIDPath
+//     (ClusterNodeIDPresent):
+//     - present        -> (Clustered: true, nil)
+//     - non-ENOENT err -> fail CLOSED (err != nil)
+//     - ENOENT         -> fall through to signal 2.
+//  2. The committed active config DB at configDBDir (read-only via
+//     configstore.ReadActiveReadOnly + tolerant CompileConfigLenient, matching
+//     Store.Load when nodeID < 0 — including the #15031 node0 fallback for
+//     shared `${node}` configs and explicit `chassis cluster node` leaves):
+//     - dbDir or active.json absent (ENOENT) with no surviving #10297 history
+//     artifacts -> (Clustered: false, nil)
+//     - active.json absent while #10297 history/recovery artifacts survive in
+//     configDBDir -> fail CLOSED (err != nil)
+//     - compiles with Chassis.Cluster != nil -> (Clustered: true, nil)
+//     - compiles with Chassis.Cluster == nil -> (Clustered: false, nil)
+//     - unreadable/symlinked/non-dir/corrupt/undecryptable/too-new/uncompilable
+//     DB -> fail CLOSED (err != nil).
+//
+// Empty nodeIDPath or configDBDir fall back to DefaultNodeIDFile /
+// DefaultConfigDBDir so CLI, Runner, and postinst callers agree.
+func CheckClusterMembership(nodeIDPath, configDBDir string) (ClusterMembership, error) {
+	if nodeIDPath == "" {
+		nodeIDPath = DefaultNodeIDFile
+	}
+	if configDBDir == "" {
+		configDBDir = DefaultConfigDBDir
+	}
+	present, err := ClusterNodeIDPresent(nodeIDPath)
+	if err != nil {
+		return ClusterMembership{}, err
+	}
+	if present {
+		return ClusterMembership{
+			Clustered: true,
+			Reason:    fmt.Sprintf("%s present", nodeIDPath),
+		}, nil
+	}
+	tree, err := configstore.ReadActiveReadOnly(configDBDir)
+	if err != nil {
+		return ClusterMembership{}, fmt.Errorf(
+			"cannot determine cluster membership: read active config DB %s: %w", configDBDir, err)
+	}
+	if tree == nil {
+		hasHist, herr := configstore.HasHistoryArtifactsReadOnly(configDBDir)
+		if herr != nil {
+			return ClusterMembership{}, fmt.Errorf(
+				"cannot determine cluster membership: inspect config DB %s history markers: %w", configDBDir, herr)
+		}
+		if hasHist {
+			return ClusterMembership{}, fmt.Errorf(
+				"cannot determine cluster membership: active.json is absent in %s while history/recovery markers survive (#10297)",
+				configDBDir)
+		}
+		return ClusterMembership{}, nil
+	}
+	return classifyActiveTree(tree, configDBDir)
+}
+
+// isConfinedDBSnapshotPath reports whether snapPath is a direct `.dbsnap`
+// child of r.cfg.VersionsDir whose version token is a safe single segment.
+func (r *Runner) isConfinedDBSnapshotPath(snapPath string) bool {
+	if snapPath == "" {
+		return false
+	}
+	cleanSnap := filepath.Clean(snapPath)
+	cleanVersions := filepath.Clean(r.cfg.VersionsDir)
+	if filepath.Dir(cleanSnap) != cleanVersions {
+		return false
+	}
+	base := filepath.Base(cleanSnap)
+	if !strings.HasPrefix(base, ".") || !strings.HasSuffix(base, ".dbsnap") {
+		return false
+	}
+	ver := strings.TrimSuffix(strings.TrimPrefix(base, "."), ".dbsnap")
+	return ValidateVersionSegment(ver) == nil
+}
+
+// classifyRequiredSnapshot classifies cluster membership from a confined
+// pre-STOP DB snapshot directory. Unlike CheckClusterMembership, an absent
+// snapshot dir or absent active.json inside snapPath FAILS CLOSED (never
+// treated as standalone), so a missing/empty snapshot can never override a
+// fail-closed live DB error or mid-swap DB disappearance.
+func (r *Runner) classifyRequiredSnapshot(snapPath string) (ClusterMembership, error) {
+	if !r.isConfinedDBSnapshotPath(snapPath) {
+		return ClusterMembership{}, fmt.Errorf(
+			"cannot determine cluster membership: pre-STOP snapshot path %q is outside %s",
+			snapPath, r.cfg.VersionsDir)
+	}
+	tree, err := configstore.ReadActiveReadOnly(snapPath)
+	if err != nil {
+		return ClusterMembership{}, fmt.Errorf(
+			"cannot determine cluster membership: read pre-STOP snapshot %s: %w", snapPath, err)
+	}
+	if tree == nil {
+		return ClusterMembership{}, fmt.Errorf(
+			"cannot determine cluster membership: pre-STOP snapshot %s has no active.json", snapPath)
+	}
+	return classifyActiveTree(tree, snapPath)
+}
+
+// hasDBRestoreSwapResidue reports whether mid-swap rollback residue
+// (.configdb.old or .configdb.restore.partial from flip.go) exists beside
+// r.cfg.ConfigDBDir, or if stat fails with a non-ENOENT error (fail closed).
+func (r *Runner) hasDBRestoreSwapResidue() (bool, error) {
+	for _, p := range []string{r.cfg.ConfigDBDir + ".old", r.cfg.ConfigDBDir + ".restore.partial"} {
+		if _, err := os.Lstat(p); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, fmt.Errorf("stat DB restore swap residue %s: %w", p, err)
+		}
+	}
+	return false, nil
+}
+
+// CheckClusterMembership classifies THIS runner's node using its configured
+// node-id marker, active config DB, and (for post-STOP crash-recovery resumes)
+// confined pre-STOP DB snapshot (#5284, #5573, #19402). Exported so CLI
+// fast-fail gates share the exact journal-aware contract enforced by
+// Runner.Run and Runner.RollbackTo.
+func (r *Runner) CheckClusterMembership() (ClusterMembership, error) {
+	return r.checkClusterMembership()
+}
+
+// checkClusterMembership classifies THIS runner's node using both its
+// configured node-id marker and its active config DB (#19402).
+//
+// Post-STOP crash-recovery rules (when /etc/xpf/node-id is genuinely ENOENT):
+//   - If live active.json cannot be read (e.g. a newer target ran post-STOP
+//     and migrated the envelope before crashing), AND the live ConfigDBDir is
+//     NOT invalid/symlinked (ErrConfigDBDirInvalid is never bypassed), consult
+//     the confined pre-STOP snapshot in j.DBSnapshotPath for StateStopped /
+//     StateFlipped / StateRollingBack. The snapshot MUST contain a present,
+//     readable active.json (ENOENT fails closed).
+//   - If live ConfigDBDir or live active.json is ENOENT (for example a crash
+//     mid-DB-swap in flip.go between renaming ConfigDBDir -> .old and moving
+//     .restore.partial -> ConfigDBDir) while a post-STOP journal or swap
+//     residue exists, consult j.DBSnapshotPath with the same strict present-DB
+//     requirement so a clustered node mid-swap can never collapse to standalone.
+func (r *Runner) checkClusterMembership() (ClusterMembership, error) {
+	present, nerr := ClusterNodeIDPresent(r.cfg.NodeIDPath)
+	if nerr != nil {
+		return ClusterMembership{}, nerr
+	}
+	if present {
+		return ClusterMembership{
+			Clustered: true,
+			Reason:    fmt.Sprintf("%s present", r.cfg.NodeIDPath),
+		}, nil
+	}
+
+	tree, err := configstore.ReadActiveReadOnly(r.cfg.ConfigDBDir)
+	if err != nil {
+		liveErr := fmt.Errorf("cannot determine cluster membership: read active config DB %s: %w",
+			r.cfg.ConfigDBDir, err)
+		// Never bypass a symlinked/non-dir live ConfigDBDir via snapshot fallback.
+		if errors.Is(err, configstore.ErrConfigDBDirInvalid) {
+			return ClusterMembership{}, liveErr
+		}
+		j, jerr := r.loadJournal()
+		if jerr == nil && j != nil && j.DBSnapshotPath != "" &&
+			(j.State == StateStopped || j.State == StateFlipped || j.State == StateRollingBack) {
+			if snapM, serr := r.classifyRequiredSnapshot(j.DBSnapshotPath); serr == nil {
+				return snapM, nil
+			}
+		}
+		return ClusterMembership{}, liveErr
+	}
+
+	if tree == nil {
+		// Live ConfigDBDir or active.json is absent. Before accepting standalone,
+		// guard against (1) an interrupted post-STOP DB swap where ConfigDBDir
+		// was moved aside to .old and (2) #10297 surviving history artifacts.
+		residue, rerr := r.hasDBRestoreSwapResidue()
+		if rerr != nil {
+			return ClusterMembership{}, fmt.Errorf("cannot determine cluster membership: %w", rerr)
+		}
+		j, jerr := r.loadJournal()
+		if jerr != nil {
+			if residue {
+				return ClusterMembership{}, fmt.Errorf(
+					"cannot determine cluster membership: live active.json absent with DB swap residue and unreadable journal: %w", jerr)
+			}
+		} else if j != nil && (j.State == StateStopped || j.State == StateFlipped || j.State == StateRollingBack) {
+			if j.DBSnapshotPath != "" || residue {
+				return r.classifyRequiredSnapshot(j.DBSnapshotPath)
+			}
+		}
+		if residue {
+			return ClusterMembership{}, fmt.Errorf(
+				"cannot determine cluster membership: active.json is absent in %s while DB restore swap residue (.old/.restore.partial) exists",
+				r.cfg.ConfigDBDir)
+		}
+		hasHist, herr := configstore.HasHistoryArtifactsReadOnly(r.cfg.ConfigDBDir)
+		if herr != nil {
+			return ClusterMembership{}, fmt.Errorf(
+				"cannot determine cluster membership: inspect config DB %s history markers: %w", r.cfg.ConfigDBDir, herr)
+		}
+		if hasHist {
+			return ClusterMembership{}, fmt.Errorf(
+				"cannot determine cluster membership: active.json is absent in %s while history/recovery markers survive (#10297)",
+				r.cfg.ConfigDBDir)
+		}
+		return ClusterMembership{}, nil
+	}
+
+	return classifyActiveTree(tree, r.cfg.ConfigDBDir)
 }
 
 // versionDir returns the runtime dir for ver.
