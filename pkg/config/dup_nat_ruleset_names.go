@@ -5,6 +5,22 @@ import (
 	"sort"
 )
 
+type snatDuplicateContextPair struct {
+	first, second string
+	fromKey       string
+	toKey         string
+}
+
+func formatSourceNATDuplicateContextPair(p snatDuplicateContextPair) string {
+	return fmt.Sprintf("source NAT rule-sets %q and %q have the same from/to "+
+		"context (from [%s], to [%s]): Junos does not allow two source NAT "+
+		"rule sets with the same source and destination conditions, and in "+
+		"xpf the rule-sets are evaluated in definition order so the rules of "+
+		"%q — including any `source-nat off` exemption — are unreachable "+
+		"behind an earlier matching rule in %q; merge them into one "+
+		"rule-set (#16607)", p.first, p.second, p.fromKey, p.toKey, p.second, p.first)
+}
+
 // validateSourceNATDuplicateContextAST rejects (strict) or warns (lenient)
 // when two DISTINCTLY-NAMED source-NAT rule-sets share the same normalised
 // (from, to) context (#16607).
@@ -38,16 +54,49 @@ import (
 // rule-sets; lenient (Load / peer-sync, #1960) warns and keeps the historical
 // concatenated behaviour.
 func validateSourceNATDuplicateContextAST(tree *ConfigTree, lenient bool) ([]string, error) {
+	return validateSourceNATDuplicateContextASTWithCanonicalizer(tree, nil, lenient, false)
+}
+
+// validateSourceNATDuplicateContextCanonicalized (#19448) re-runs the #16607
+// duplicate source-NAT context gate after interface scopes can be
+// canonicalized through cfg.CanonicalNATInterfaceScopeRef (#16827).
+//
+// The pre-compilation validateSourceNATDuplicateContextExpandedAST pass
+// compares raw AST scope strings before interfaces and IPsec bind-interface
+// memberships are compiled, so bare or non-canonical numeric unit aliases
+// (`ge-0/0/1` vs `ge-0/0/1.0`, `lo0` vs `lo0.0`, `ge-0/0/1.00` vs
+// `ge-0/0/1.0`, unitless tunnels / bound `st0` vs `.0`) look distinct there
+// and then fold to identical effective contexts in
+// canonicalizeNATInterfaceScopes(cfg). Using cfg.CanonicalNATInterfaceScopeRef
+// mirrors the exact canonicalization performed by both the compiler and
+// buildSourceNATSnapshots while keeping unresolved/multi-unit bare refs bare.
+//
+// On the lenient path, pairs whose raw scope keys were already identical are
+// skipped so they are not double-warned alongside dupSNATCtxWarnings.
+func validateSourceNATDuplicateContextCanonicalized(tree *ConfigTree, cfg *Config, lenient bool) ([]string, error) {
+	if tree == nil || cfg == nil {
+		return nil, nil
+	}
+	return validateSourceNATDuplicateContextASTWithCanonicalizer(
+		tree, cfg.CanonicalNATInterfaceScopeRef, lenient, lenient,
+	)
+}
+
+func validateSourceNATDuplicateContextASTWithCanonicalizer(
+	tree *ConfigTree,
+	canonicalizeIface func(string) string,
+	lenient bool,
+	skipRawEqual bool,
+) ([]string, error) {
 	if tree == nil {
 		return nil, nil
 	}
-	type ctxPair struct {
-		first, second string
-		fromKey       string
-		toKey         string
+	type seenRuleSet struct {
+		name   string
+		rawKey string
 	}
-	var pairs []ctxPair
-	seen := map[string]string{} // ctxKey -> first rule-set name
+	var pairs []snatDuplicateContextPair
+	seen := map[string]seenRuleSet{} // ctxKey -> first rule-set
 	reported := map[string]bool{}
 	for _, top := range tree.Children {
 		if top.Name() != "security" {
@@ -60,24 +109,34 @@ func validateSourceNATDuplicateContextAST(tree *ConfigTree, lenient bool) ([]str
 						continue
 					}
 					fromScopes, toScopes := collectNATScopes(rsInst.node, true, "source")
-					key := scopeSetKey(fromScopes) + "\x00" + scopeSetKey(toScopes)
+					rawKey := ""
+					if skipRawEqual {
+						rawKey = scopeSetKey(fromScopes) + "\x00" + scopeSetKey(toScopes)
+					}
+					fromKey := scopeSetKeyWithCanonicalizer(fromScopes, canonicalizeIface)
+					toKey := scopeSetKeyWithCanonicalizer(toScopes, canonicalizeIface)
+					key := fromKey + "\x00" + toKey
 					first, ok := seen[key]
 					if !ok {
-						seen[key] = rsInst.name
+						seen[key] = seenRuleSet{name: rsInst.name, rawKey: rawKey}
 						continue
 					}
-					if first == rsInst.name {
+					if first.name == rsInst.name {
 						// Same-name duplicate: #6454 owns it.
 						continue
 					}
-					pairKey := key + "\x00" + first + "\x00" + rsInst.name
+					if skipRawEqual && first.rawKey == rawKey {
+						// Already reported by pre-compilation raw AST scan.
+						continue
+					}
+					pairKey := key + "\x00" + first.name + "\x00" + rsInst.name
 					if reported[pairKey] {
 						continue
 					}
 					reported[pairKey] = true
-					pairs = append(pairs, ctxPair{
-						first: first, second: rsInst.name,
-						fromKey: scopeSetKey(fromScopes), toKey: scopeSetKey(toScopes),
+					pairs = append(pairs, snatDuplicateContextPair{
+						first: first.name, second: rsInst.name,
+						fromKey: fromKey, toKey: toKey,
 					})
 				}
 			}
@@ -92,23 +151,98 @@ func validateSourceNATDuplicateContextAST(tree *ConfigTree, lenient bool) ([]str
 		}
 		return pairs[i].second < pairs[j].second
 	})
-	format := func(p ctxPair) string {
-		return fmt.Sprintf("source NAT rule-sets %q and %q have the same from/to "+
-			"context (from [%s], to [%s]): Junos does not allow two source NAT "+
-			"rule sets with the same source and destination conditions, and in "+
-			"xpf the rule-sets are evaluated in definition order so the rules of "+
-			"%q — including any `source-nat off` exemption — are unreachable "+
-			"behind an earlier matching rule in %q; merge them into one "+
-			"rule-set (#16607)", p.first, p.second, p.fromKey, p.toKey, p.second, p.first)
-	}
 	if !lenient {
-		return nil, fmt.Errorf("%s", format(pairs[0]))
+		return nil, fmt.Errorf("%s", formatSourceNATDuplicateContextPair(pairs[0]))
 	}
 	warnings := make([]string, 0, len(pairs))
 	for _, p := range pairs {
-		warnings = append(warnings, format(p))
+		warnings = append(warnings, formatSourceNATDuplicateContextPair(p))
 	}
 	return warnings, nil
+}
+
+// validateSourceNATDuplicateContextCompiled checks a compiled *Config for
+// distinctly-named source-NAT rule-sets whose canonicalized (from, to) scope
+// sets collide (#16607/#19448). Used by the #5876 peer-effective source-NAT
+// view (which inspects only the lenient-compiled peer *Config, not its AST) so
+// a peer-only canonicalized interface collision is rejected on the origin
+// commit too.
+func validateSourceNATDuplicateContextCompiled(cfg *Config) error {
+	if cfg == nil || len(cfg.Security.NAT.Source) < 2 {
+		return nil
+	}
+	type rsScopes struct {
+		name string
+		from []natMatchScope
+		to   []natMatchScope
+	}
+	var ordered []*rsScopes
+	byName := make(map[string]*rsScopes)
+	for _, rs := range cfg.Security.NAT.Source {
+		if rs == nil || rs.Name == "" {
+			continue
+		}
+		entry, ok := byName[rs.Name]
+		if !ok {
+			entry = &rsScopes{name: rs.Name}
+			byName[rs.Name] = entry
+			ordered = append(ordered, entry)
+		}
+		entry.from = append(entry.from, compiledNATFromScope(cfg, rs))
+		entry.to = append(entry.to, compiledNATToScope(cfg, rs))
+	}
+	var pairs []snatDuplicateContextPair
+	seen := make(map[string]string, len(ordered))
+	for _, entry := range ordered {
+		fromKey := scopeSetKey(entry.from)
+		toKey := scopeSetKey(entry.to)
+		key := fromKey + "\x00" + toKey
+		first, ok := seen[key]
+		if !ok {
+			seen[key] = entry.name
+			continue
+		}
+		pairs = append(pairs, snatDuplicateContextPair{
+			first: first, second: entry.name,
+			fromKey: fromKey, toKey: toKey,
+		})
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].first != pairs[j].first {
+			return pairs[i].first < pairs[j].first
+		}
+		return pairs[i].second < pairs[j].second
+	})
+	return fmt.Errorf("%s", formatSourceNATDuplicateContextPair(pairs[0]))
+}
+
+func compiledNATFromScope(cfg *Config, rs *NATRuleSet) natMatchScope {
+	switch {
+	case rs.FromInterface != "":
+		return natMatchScope{kind: "interface", value: cfg.CanonicalNATInterfaceScopeRef(rs.FromInterface)}
+	case rs.FromRoutingInstance != "":
+		return natMatchScope{kind: "routing-instance", value: rs.FromRoutingInstance}
+	case rs.FromRoutingInstanceDefault:
+		return natMatchScope{kind: "routing-instance", value: FBFDefaultRoutingInstance}
+	default:
+		return natMatchScope{kind: "zone", value: rs.FromZone}
+	}
+}
+
+func compiledNATToScope(cfg *Config, rs *NATRuleSet) natMatchScope {
+	switch {
+	case rs.ToInterface != "":
+		return natMatchScope{kind: "interface", value: cfg.CanonicalNATInterfaceScopeRef(rs.ToInterface)}
+	case rs.ToRoutingInstance != "":
+		return natMatchScope{kind: "routing-instance", value: rs.ToRoutingInstance}
+	case rs.ToRoutingInstanceDefault:
+		return natMatchScope{kind: "routing-instance", value: FBFDefaultRoutingInstance}
+	default:
+		return natMatchScope{kind: "zone", value: rs.ToZone}
+	}
 }
 
 // validateSourceNATDuplicateContextExpandedAST checks effective source-NAT
@@ -150,12 +284,18 @@ func validateSourceNATDuplicateContextExpandedAST(tree *ConfigTree, lenient bool
 // and repeated spellings never change the key. The empty value renders as
 // the match-any wildcard marker.
 func scopeSetKey(scopes []natMatchScope) string {
+	return scopeSetKeyWithCanonicalizer(scopes, nil)
+}
+
+func scopeSetKeyWithCanonicalizer(scopes []natMatchScope, canonicalizeIface func(string) string) string {
 	uniq := make(map[string]bool, len(scopes))
 	parts := make([]string, 0, len(scopes))
 	for _, s := range scopes {
 		v := s.value
 		if v == "" {
 			v = "<any>"
+		} else if s.kind == "interface" && canonicalizeIface != nil {
+			v = canonicalizeIface(v)
 		}
 		p := s.kind + " " + v
 		if uniq[p] {

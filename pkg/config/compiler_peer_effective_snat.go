@@ -97,6 +97,12 @@ func validateSourceNATStrictView(cfg *Config) error {
 	if err := validateNATMatchApplicationsStrict(cfg, false); err != nil {
 		return err
 	}
+	// #16607/#19448: duplicate source-NAT rule-set contexts (including
+	// interface-scope aliases canonicalized onto the same logical unit) that
+	// collide only on the peer's effective view must be rejected at commit.
+	if err := validateSourceNATDuplicateContextCompiled(cfg); err != nil {
+		return err
+	}
 	// #5144: source-NAT / NAT64 external-tuple overlap. A `${node}`/groups
 	// rewrite that makes the peer's resolved pool set overlap (differently-named
 	// overlapping source pools, a source pool that also backs a NAT64 rule-set,

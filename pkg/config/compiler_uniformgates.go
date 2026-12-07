@@ -271,6 +271,17 @@ func runUniformGates(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 	// gate judges them, so an admitted ref is the name the dataplane
 	// compares; bare refs that cannot resolve stay bare for the gate.
 	canonicalizeNATInterfaceScopes(cfg)
+	// #19448 (#16607 residual): re-check duplicate source-NAT contexts using
+	// canonicalized interface scopes so bare/padded aliases (`ge-0/0/1` vs
+	// `ge-0/0/1.0`, `lo0` vs `lo0.0`, `ge-0/0/1.00` vs `ge-0/0/1.0`) cannot
+	// slip past the pre-compile AST gate and silently shadow a later rule-set.
+	if w, err := validateSourceNATDuplicateContextCanonicalized(
+		tree, cfg, opts.lenientSourceNATDuplicateContext,
+	); err != nil {
+		return err
+	} else {
+		cfg.Warnings = append(cfg.Warnings, w...)
+	}
 	if err := validateNATUndefinedScopeStrict(cfg); err != nil {
 		if opts.lenientNATUndefinedScope {
 			for _, offender := range natUndefinedScopeOffenders(cfg) {
