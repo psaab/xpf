@@ -611,6 +611,51 @@ func appendNormalizedComment(b *strings.Builder, raw string) bool {
 	return false
 }
 
+// NormalizeAnnotationText canonicalizes annotation comment text identically to
+// the hierarchical lexer's block-comment normalization (#15718, #19250, #19479):
+// ASCII and Unicode whitespace runs (matching unicode.IsSpace / strings.Fields)
+// collapse to a single ASCII space, leading/trailing whitespace is trimmed
+// (whitespace-only input becomes ""), and output is bounded by
+// maxPendingCommentBytes on a valid UTF-8 rune boundary.
+func NormalizeAnnotationText(comment string) string {
+	if comment == "" {
+		return ""
+	}
+	var b strings.Builder
+	appendNormalizedComment(&b, comment)
+	return b.String()
+}
+
+// NormalizeTreeAnnotations canonicalizes every Node.Annotation in tree in place
+// using NormalizeAnnotationText so trees decoded from pre-#19479 JSON match the
+// hierarchical Format()->Parse() representation identically. Returns true if
+// any node's annotation changed.
+func NormalizeTreeAnnotations(tree *ConfigTree) bool {
+	if tree == nil {
+		return false
+	}
+	return normalizeNodeAnnotations(tree.Children)
+}
+
+func normalizeNodeAnnotations(nodes []*Node) bool {
+	changed := false
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if n.Annotation != "" {
+			if norm := NormalizeAnnotationText(n.Annotation); norm != n.Annotation {
+				n.Annotation = norm
+				changed = true
+			}
+		}
+		if len(n.Children) > 0 && normalizeNodeAnnotations(n.Children) {
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (l *Lexer) readString(line, col int) Token {
 	l.advance() // opening quote
 	var b strings.Builder

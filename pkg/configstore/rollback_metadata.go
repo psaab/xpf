@@ -393,20 +393,29 @@ func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, descr
 		return nil
 	}
 	activeHash := guardedConfigHash(s.active)
+	matchesActiveHash := func(h string) bool {
+		if h == "" {
+			return false
+		}
+		return h == activeHash || (s.loadRawActiveHash != "" && h == s.loadRawActiveHash)
+	}
 	// #16064 fold: a skew-recovered store's sidecar still names the PREVIOUS
 	// active hash while s.active is the certified next active. That mismatch
 	// is precisely the re-arm case and must not skip preparation.
-	recoveredSkew := snap.NextActiveHash != "" && snap.NextActiveHash == activeHash &&
-		snap.ActiveHash != activeHash
-	if snap.ActiveHash != activeHash && !recoveredSkew {
+	// #19479: on the first commit after an upgrade boot where Load normalized
+	// s.active in memory, active.json and the sidecar still carry
+	// s.loadRawActiveHash, so match either effective or raw on-disk hash.
+	recoveredSkew := matchesActiveHash(snap.NextActiveHash) && !matchesActiveHash(snap.ActiveHash)
+	if !matchesActiveHash(snap.ActiveHash) && !recoveredSkew {
 		return nil
 	}
 	if recoveredSkew {
 		// #19480 defense-in-depth: only treat a NextActiveHash match as a
 		// recovered crash skew when on-disk active.json actually holds
-		// s.active; never overwrite rollback-meta.json from unpersisted memory.
+		// s.active (or its pre-normalization disk hash); never overwrite
+		// rollback-meta.json from unpersisted memory.
 		diskHash, _, ok := s.rollbackActiveBindingFromDisk()
-		if !ok || diskHash != activeHash {
+		if !ok || !matchesActiveHash(diskHash) {
 			return nil
 		}
 	}
@@ -514,7 +523,10 @@ func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, descr
 	}
 	boundActive := snap.ActiveHash
 	if recoveredSkew {
-		boundActive = guardedConfigHash(s.active)
+		boundActive = activeHash
+		if s.loadRawActiveHash != "" && snap.NextActiveHash == s.loadRawActiveHash {
+			boundActive = s.loadRawActiveHash
+		}
 	}
 	return s.writeRollbackMetadataGenerationNextBound(
 		snap.Generation, prepared, guardedConfigHash(committedTree), boundActive)

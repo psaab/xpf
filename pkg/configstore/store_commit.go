@@ -411,6 +411,7 @@ func (s *Store) commitWithDescriptionLocked(description, principal string, boots
 
 	// Promote candidate to active
 	s.active = committedTree
+	s.loadRawActiveHash = ""
 	s.advisoryBaselineTree = committedTree // #18719: callers invalidate if reminders were not presented
 	s.candidate = s.active.Clone()
 	s.bumpCandidatePromotionLocked() // #5848: fresh candidate retains apply lineage
@@ -769,10 +770,17 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 			return nil, fmt.Errorf("commit confirmed failed: cannot bind prior rollback generation: %w", err)
 		}
 		previousHash = guardedConfigHash(diskActive)
+		normalizedDiskHash := previousHash
+		if normalizePendingConfirmTree(diskActive) {
+			normalizedDiskHash = guardedConfigHash(diskActive)
+		}
+		matchesDiskActive := func(h string) bool {
+			return h != "" && (h == previousHash || h == normalizedDiskHash)
+		}
 		switch {
-		case previous.GuardedHash == previousHash:
+		case matchesDiskActive(previous.GuardedHash):
 			previousDeadline = previous.Deadline
-		case previous.PreviousHash == previousHash:
+		case matchesDiskActive(previous.PreviousHash):
 			previousDeadline = previous.PreviousDeadline
 			if previousDeadline.IsZero() {
 				previousDeadline = previous.Deadline
@@ -910,6 +918,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 
 	// Promote candidate to active
 	s.active = committedTree
+	s.loadRawActiveHash = ""
 	s.advisoryBaselineTree = committedTree // #18719: callers invalidate if reminders were not presented
 	s.candidate = s.active.Clone()
 	s.bumpCandidatePromotionLocked() // #5848: fresh candidate retains apply lineage
@@ -1554,6 +1563,7 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		targetCompiled = nil
 	}
 	s.active = targetTree
+	s.loadRawActiveHash = ""
 	s.compiled = targetCompiled
 	s.publishActiveLocked() // #9905: publish the new active snapshot
 	if s.candidate != nil {

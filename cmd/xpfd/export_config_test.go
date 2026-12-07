@@ -275,3 +275,40 @@ func TestOfflineExportRejectsMalformedTaggedAPIAuthWithoutMutation_10825(t *test
 		t.Fatal("failed offline export mutated active.json")
 	}
 }
+
+func TestOfflineExportNormalizesLegacyAnnotationWhitespace19479(t *testing.T) {
+	root := t.TempDir()
+	dbDir := filepath.Join(root, ".configdb")
+	db, err := configstore.NewDB(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, parseErrs := config.NewParser("system {\n    host-name fw1;\n}\n").Parse()
+	if len(parseErrs) != 0 {
+		t.Fatalf("parse fixture: %v", parseErrs)
+	}
+	tree.Children[0].Annotation = "  legacy  \u00a0  note  "
+	tree.Children[0].Children[0].Annotation = "   "
+	if err := db.WriteActive(tree); err != nil {
+		t.Fatalf("WriteActive: %v", err)
+	}
+	outPath := filepath.Join(root, "export.conf")
+	if err := exportActiveConfig(dbDir, outPath); err != nil {
+		t.Fatalf("exportActiveConfig: %v", err)
+	}
+	exported, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(exported), "/* legacy note */") {
+		t.Fatalf("exported config missing normalized annotation:\n%s", exported)
+	}
+	reparsed, parseErrs := config.NewParser(string(exported)).Parse()
+	if len(parseErrs) != 0 {
+		t.Fatalf("reparse exported: %v", parseErrs)
+	}
+	if reparsed.Format() != string(exported) {
+		t.Fatalf("exported config is not Format()->Parse() idempotent:\nexported:\n%s\nreparsed:\n%s",
+			exported, reparsed.Format())
+	}
+}

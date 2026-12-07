@@ -115,6 +115,7 @@ func exportActiveConfig(configDBDir, outPath string) error {
 	if _, err := config.HashAPIAuthSecrets(tree); err != nil {
 		return fmt.Errorf("offline export refused: migrate api-auth credentials in %s before export: %w", configDBDir, err)
 	}
+	config.NormalizeTreeAnnotations(tree)
 	text := tree.Format()
 	if text == "" {
 		return fmt.Errorf("active configuration in %s is empty (nothing to export)", configDBDir)

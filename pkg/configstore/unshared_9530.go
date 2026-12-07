@@ -403,13 +403,35 @@ func (s *Store) ConfigSyncDivergenceAlarm() string {
 }
 
 // loadUnsharedMarkLocked restores the mark at boot. Callers hold s.mu.
-func (s *Store) loadUnsharedMarkLocked() {
+// rawActiveDigest is activeTreeDigest(tree) captured BEFORE Store.Load applied
+// tolerant-load normalizations (#1373, #1798, #19479); when normalization
+// changed the effective active digest, a mark binding rawActiveDigest is
+// rebound to activeTreeDigest(s.active) so upgrade boots neither lose genuine
+// SyncDivergence detection nor wedge push+ACK clearing.
+func (s *Store) loadUnsharedMarkLocked(rawActiveDigest string) {
 	rec, err := s.db.ReadUnshared()
 	if err != nil {
 		slog.Warn("configstore: ignoring an unreadable unshared-commit mark", "err", err, "issue", "#9530")
 		return
 	}
 	s.unshared = rec
+	activeDigest := activeTreeDigest(s.active)
+	if rec != nil && rawActiveDigest != "" && activeDigest != rawActiveDigest {
+		if rec.Discarded == nil && rec.Digest == rawActiveDigest {
+			rebound := *rec
+			rebound.Digest = activeDigest
+			s.setUnsharedLocked(&rebound)
+			rec = &rebound
+		} else if rec.Discarded != nil && rec.Discarded.AdoptedDigest == rawActiveDigest {
+			d := *rec.Discarded
+			d.AdoptedDigest = activeDigest
+			rebound := &unsharedRecord{
+				Digest: activeDigest, At: d.At, Discarded: &d,
+			}
+			s.setUnsharedLocked(rebound)
+			rec = rebound
+		}
+	}
 	if rec != nil && rec.Discarded != nil {
 		d := rec.Discarded
 		s.divergence = &SyncDivergence{
@@ -421,7 +443,7 @@ func (s *Store) loadUnsharedMarkLocked() {
 		// to its durable alarm form so it cannot re-classify. Otherwise
 		// the replacement never landed; keep Digest so the re-sync (or
 		// the retry heal through reconcile) re-raises / completes it.
-		if activeTreeDigest(s.active) == d.AdoptedDigest && rec.Digest != d.AdoptedDigest {
+		if activeDigest == d.AdoptedDigest && rec.Digest != d.AdoptedDigest {
 			s.setUnsharedLocked(&unsharedRecord{
 				Digest: d.AdoptedDigest, At: d.At, Discarded: d,
 			})

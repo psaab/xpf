@@ -988,6 +988,10 @@ func (t *ConfigTree) AnnotatePath(path []string, comment string) error {
 	if len(path) == 0 {
 		return fmt.Errorf("%w: (empty path)", ErrPathNotFound)
 	}
+	// #19479: canonicalize annotation text identically to the hierarchical
+	// lexer's block-comment normalization so Format()->Parse() is idempotent
+	// across HA sync, rollback slots, and JSON persistence.
+	comment = NormalizeAnnotationText(comment)
 	if n := resolveExactPath(t.Children, path); n != nil {
 		n.Annotation = comment
 		return nil

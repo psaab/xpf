@@ -2670,3 +2670,14 @@ node0 expansion: conflicting group defaults are strict-rejected and
 tolerant-load fail-closed exactly as on node0; identical actions,
 inline overrides, and the `resolved using default node0 context`
 warning are unchanged. See `docs/config-schema.md` "#15031".
+
+**Canonical annotation whitespace normalization (#19479):** `AnnotatePath`,
+`SanitizeTreeControlChars` (when scrubbing a node's annotation), and
+`NormalizeTreeAnnotations` share the hierarchical lexer's
+`appendNormalizedComment` implementation via `NormalizeAnnotationText`
+(collapsing ASCII/Unicode whitespace runs to a single ASCII space, trimming
+leading/trailing whitespace so whitespace-only annotations clear to `""`,
+and enforcing the `maxPendingCommentBytes` UTF-8 rune-boundary cap from
+#19250). Every annotation stored via `annotate`, flat replay, or JSON load
+therefore matches `Parse(Format(t))` identically, keeping `Format()`
+idempotent across HA config sync, rollback slots, and JSON persistence.

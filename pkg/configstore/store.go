@@ -691,6 +691,14 @@ type Store struct {
 	// the marker is keyed on the config text, a stale value can only make the
 	// shortcut MORE conservative (one idempotent re-apply), never falsely converged.
 	appliedDigest string
+
+	// loadRawActiveHash records the raw on-disk guardedConfigHash(tree) captured
+	// in Store.Load before tolerant-load normalizations (retired dataplane-type
+	// rewrite, #1798 control-character scrub, #19479 annotation whitespace
+	// normalization) altered the in-memory active tree (#19479). Empty when the
+	// on-disk active already matched the effective in-memory tree or after any
+	// subsequent active promotion / durable active write replaces active.json.
+	loadRawActiveHash string
 }
 
 // New creates a new config store. It fails closed when the .configdb
@@ -1400,6 +1408,9 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 		slog.Warn("sanitized control characters in peer-synced config value",
 			"path", p, "issue", "#1798")
 	}
+	// #19479: keep any annotation preserved by chassisPreserve or scrubbed by
+	// control-character sanitization in canonical lexer form.
+	config.NormalizeTreeAnnotations(tree)
 
 	// #12163: capture legacy credential equivalence before #10826 replaces
 	// cleartext secrets with fresh salted verifiers. This signal affects only
@@ -1469,6 +1480,7 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	}
 
 	s.active = tree
+	s.loadRawActiveHash = ""
 	s.compiled = compiled
 	s.publishPreparedActiveLocked(nextSnapshot) // #9905: publish the prepared active snapshot
 	// Clearing an unshared mark durably removes its record. Do that only

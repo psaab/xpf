@@ -969,11 +969,20 @@ per-path:
   The boot ID remains diagnostic provenance; neither value is a monotonic
   deadline that can survive reboot.
   Pending recovery evaluates the guarded/previous hashes against BOTH
-  the raw on-disk generation (captured before Load's tolerant repairs)
+  the raw on-disk generation (captured before Load's tolerant repairs:
+  retired dataplane-type rewrite, #1798 control-character scrub, and
+  #19479 annotation whitespace normalization)
   and the effective normalized tree, and normalizes the record's
   `PrevTree` with the same repairs before compiling or promoting it
-  (#14168); a live record recognized only via the raw hash is rebound
-  to the effective hash, while unrelated generations remain stale.
+  (#14168, #19479); a live (non-expired) record recognized only via the
+  raw hash or carrying an unnormalized `PrevTree` is rebound to the
+  effective hash, while unrelated generations remain stale. When Load's
+  repairs change the in-memory active tree, `Store` also retains the raw
+  on-disk hash (`loadRawActiveHash`) until the next active promotion so
+  `prepareRollbackForCommit` still certifies `#16064` next-active skew on
+  the first post-upgrade commit, and `loadUnsharedMarkLocked` rebinds any
+  persisted `#9530`/`#15142` `unshared.json` matching the raw on-disk
+  digest to the effective digest.
 
   Before a FIRST rollback writes the never-committed active marker (#12167),
   it first persists `confirm.json` with a past-deadline sentinel. If the

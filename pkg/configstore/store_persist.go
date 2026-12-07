@@ -107,6 +107,7 @@ func (s *Store) Load() error {
 		return fmt.Errorf("read config: %w: %w", ErrConfigDBUnreadable, err)
 	}
 	if tree == nil {
+		s.loadRawActiveHash = ""
 		// An absent active.json is the genuine fresh-store signal ONLY when
 		// no rollback/.configdb markers survive. A numbered text rollback
 		// slot (the canonical history) or a .configdb recovery marker
@@ -182,6 +183,7 @@ func (s *Store) Load() error {
 	// superseded.
 	activeHashOnDisk := guardedConfigHash(tree)
 	rawActiveHashOnDisk := activeHashOnDisk
+	rawActiveDigestOnDisk := activeTreeDigest(tree)
 	s.discardSupersededFirstCommitTeardownLocked(activeHashOnDisk)
 
 	rewriteRetiredDataplaneType(tree, LoadCaller)
@@ -196,6 +198,18 @@ func (s *Store) Load() error {
 	for _, p := range config.SanitizeTreeControlChars(tree) {
 		slog.Warn("sanitized control characters in persisted config value",
 			"path", p, "issue", "#1798")
+	}
+	// #19479: canonicalize persisted annotations from pre-fix active.json
+	// builds identically to the hierarchical lexer so active.Format() is
+	// idempotent across HA sync and rollback slots. Runs after capturing
+	// rawActiveHashOnDisk and rawActiveDigestOnDisk so pre-fix confirm.json,
+	// rollback-meta, and unshared.json bindings remain valid (#14168, #16064,
+	// #9530).
+	config.NormalizeTreeAnnotations(tree)
+	if guardedConfigHash(tree) != rawActiveHashOnDisk {
+		s.loadRawActiveHash = rawActiveHashOnDisk
+	} else {
+		s.loadRawActiveHash = ""
 	}
 	// #10826: read generation-bound history before changing active.json. The
 	// staged transition below preserves this snapshot through every durable
@@ -304,7 +318,7 @@ func (s *Store) Load() error {
 	// #6538: the recovery can leave the store with a nil compiled config (its
 	// rollback target failed even the lenient compile). Load MUST NOT report
 	// success in that state — see recoverPendingConfirmLocked.
-	s.loadUnsharedMarkLocked() // #9530
+	s.loadUnsharedMarkLocked(rawActiveDigestOnDisk) // #9530
 	if err := s.recoverPendingConfirmLocked(rawActiveHashOnDisk); err != nil {
 		return err
 	}
@@ -350,11 +364,12 @@ func (s *Store) loadRescueFallbackLocked() error {
 	// Selection is not promotion. Keep the durable/in-memory provenance as
 	// never-committed and leave the rescue bytes reachable only by `load rescue`.
 	s.active = &config.ConfigTree{}
+	s.loadRawActiveHash = ""
 	s.everCommitted = false
 	s.persistMarkerCommitted = false
 	s.compiled = nil
 	s.publishActiveLocked()
-	s.loadUnsharedMarkLocked()
+	s.loadUnsharedMarkLocked("")
 	return ErrConfigRescueFallback
 }
 
@@ -487,6 +502,7 @@ func (s *Store) migrateActiveAPIAuthSecrets(tree *config.ConfigTree, committed, 
 	if err := s.writeActiveMarker(tree, committed); err != nil {
 		return false, fmt.Errorf("persist hashed api-auth credentials: %w: %v", ErrConfigDBUnreadable, err)
 	}
+	s.loadRawActiveHash = ""
 	if liveRecord {
 		rec.PreviousHash = ""
 		rec.PreviousDeadline = time.Time{}
@@ -918,9 +934,10 @@ func recoveredConfirmDelay(deadline, now, armedAt time.Time) time.Duration {
 
 // normalizePendingConfirmTree applies the same tolerant-load repairs
 // Store.Load applies to the active tree (retired dataplane-type rewrite,
-// #1798 control-character scrub) to a pending-confirm rollback target.
-// It returns true when it changed the tree. A first-commit empty target
-// is untouched in practice: neither repair fires on an empty tree.
+// #1798 control-character scrub, #19479 annotation whitespace normalization)
+// to a pending-confirm rollback target. It returns true when it changed the
+// tree. A first-commit empty target is untouched in practice: none of the
+// repairs fires on an empty tree.
 func normalizePendingConfirmTree(tree *config.ConfigTree) bool {
 	if tree == nil {
 		return false
@@ -929,6 +946,9 @@ func normalizePendingConfirmTree(tree *config.ConfigTree) bool {
 	for _, p := range config.SanitizeTreeControlChars(tree) {
 		slog.Warn("sanitized control characters in pending commit-confirmed rollback target",
 			"path", p, "issue", "#14168")
+		changed = true
+	}
+	if config.NormalizeTreeAnnotations(tree) {
 		changed = true
 	}
 	return changed
@@ -1155,17 +1175,29 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 	// raw target (a raw target that later becomes active through a plain
 	// commit would otherwise never see Load's rewrite).
 	prevChanged := normalizePendingConfirmTree(prevTree)
-	// #14168: rebind a live record recognized only through the raw on-disk
-	// hash to the effective generation before any other durable write of
-	// this record (notably the #12167 FIRST sentinel). Bound to the same
-	// raw/effective pair the staleness check accepted; an unrelated
-	// generation never reaches here, and a record already binding the
-	// effective hash is untouched. Best-effort by design: on write failure
-	// the original record remains valid recovery evidence under the raw
-	// alias, so recovery proceeds and the next boot re-attempts the rebind.
+
+	recoveryNow := confirmWallNow()
+	deadlineExpired := recoveryNow.After(deadline)
+	clockMovedBackward := !rec.ArmedAt.IsZero() && recoveryNow.Before(rec.ArmedAt)
+	clockSkewAlarm := false
+	if !deadlineExpired && !clockMovedBackward && s.db.confirmRecoveryClockSkewCheck != nil {
+		clockSkewAlarm = s.db.confirmRecoveryClockSkewCheck(s.compiled)
+		if !clockSkewAlarm {
+			recoveryNow = confirmWallNow()
+			deadlineExpired = recoveryNow.After(deadline)
+			clockMovedBackward = !rec.ArmedAt.IsZero() && recoveryNow.Before(rec.ArmedAt)
+		}
+	}
+	// #14168 / #19479: rebind a LIVE record recognized only through the raw
+	// on-disk hash (or carrying an unnormalized PrevTree) to the effective
+	// generation. Skip the rebind write when the window is already expired:
+	// the expired branch rolls back immediately below, and overwriting
+	// GuardedHash on disk before writeActive(prevTree) would break disk-active
+	// binding if writeActive fails degraded.
 	guardedNeedsRebind := rec.GuardedHash != "" && rec.GuardedHash != activeHash && matchesActive(rec.GuardedHash)
 	previousNeedsRebind := rec.PreviousHash != "" && rec.PreviousHash != activeHash && matchesActive(rec.PreviousHash)
-	if (prevChanged || guardedNeedsRebind || previousNeedsRebind) && !rec.Resolved {
+	if !(deadlineExpired || clockSkewAlarm || clockMovedBackward) &&
+		(prevChanged || guardedNeedsRebind || previousNeedsRebind) && !rec.Resolved {
 		rebound := *rec
 		rebound.PrevTree = prevTree
 		if guardedNeedsRebind {
@@ -1182,18 +1214,6 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 		}
 	}
 
-	recoveryNow := confirmWallNow()
-	deadlineExpired := recoveryNow.After(deadline)
-	clockMovedBackward := !rec.ArmedAt.IsZero() && recoveryNow.Before(rec.ArmedAt)
-	clockSkewAlarm := false
-	if !deadlineExpired && !clockMovedBackward && s.db.confirmRecoveryClockSkewCheck != nil {
-		clockSkewAlarm = s.db.confirmRecoveryClockSkewCheck(s.compiled)
-		if !clockSkewAlarm {
-			recoveryNow = confirmWallNow()
-			deadlineExpired = recoveryNow.After(deadline)
-			clockMovedBackward = !rec.ArmedAt.IsZero() && recoveryNow.Before(rec.ArmedAt)
-		}
-	}
 	if deadlineExpired || clockSkewAlarm || clockMovedBackward {
 		// The operator never confirmed, so the unconfirmed config on disk
 		// must NOT stand. Revert to the prev tree with the same persistence
@@ -1253,6 +1273,7 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 			})
 		}
 		s.active = targetTree
+		s.loadRawActiveHash = ""
 		var perr error
 		activeWriteAttempted := true
 		// recoverErr is the #6538 fail-closed signal, returned at the end of

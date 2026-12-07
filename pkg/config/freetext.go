@@ -587,11 +587,17 @@ func sanitizeNodesControlCharsWithSites(nodes []*Node, base, displayBase []strin
 				n.Keys[i] = sanitizeControlChars(k)
 			}
 		}
+		sanitizedAnn := false
 		if hasControlChars(n.Annotation) {
 			n.Annotation = sanitizeControlChars(n.Annotation)
+			sanitizedAnn = true
 		}
 		if hasCommentDelim(n.Annotation) {
 			n.Annotation = sanitizeCommentDelim(n.Annotation)
+			sanitizedAnn = true
+		}
+		if sanitizedAnn {
+			n.Annotation = NormalizeAnnotationText(n.Annotation)
 		}
 
 		if len(n.Children) > 0 {
