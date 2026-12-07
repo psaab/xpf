@@ -260,7 +260,7 @@ func validateDeviceMapStrict(cfg *Config) error {
 			seenPCI[e.PCIAddr] = e.LogicalName
 		}
 		if e.MAC != "" {
-			macKey := strings.ToLower(e.MAC)
+			macKey := strings.ToLower(normalizeMAC(e.MAC))
 			if prev, ok := seenMAC[macKey]; ok {
 				return fmt.Errorf("chassis device-map: MAC %s is bound to both %q and %q — "+
 					"one NIC cannot be two interfaces", e.MAC, prev, e.LogicalName)

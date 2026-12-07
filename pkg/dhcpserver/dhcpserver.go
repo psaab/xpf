@@ -1252,7 +1252,7 @@ func (m *Manager) warnAmbiguousV4SubnetSelection(srv *config.DHCPLocalServerConf
 // (consistent with the tolerant-load skip guard) rather than emit a
 // malformed reservation.
 func canonicalMAC(mac string) (string, bool) {
-	hw, err := net.ParseMAC(mac)
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
 	if err != nil {
 		return "", false
 	}
@@ -1567,10 +1567,11 @@ type keaSubnetSkip struct {
 }
 
 // keaWalkHooks carries the generators' warning seams into the shared
-// walk. Either hook may be nil (SubnetIDAssignments15694 passes none).
+// walk. Any hook may be nil (SubnetIDAssignments15694 passes none).
 type keaWalkHooks struct {
 	skip   func(keaSubnetSkip)
 	badMAC func(group *config.DHCPServerGroup, sb *config.DHCPStaticBinding)
+	dupMAC func(group *config.DHCPServerGroup, pool *config.DHCPPool, sb *config.DHCPStaticBinding, hw, keptIP string)
 }
 
 // walkKeaSubnets is the ONE stable group/pool walk behind
@@ -1620,11 +1621,18 @@ func walkKeaSubnets(groups map[string]*config.DHCPServerGroup, hooks keaWalkHook
 			if pool.RangeLow != "" && pool.RangeHigh != "" {
 				rs.pools = append(rs.pools, keaPool{Pool: fmt.Sprintf("%s - %s", pool.RangeLow, pool.RangeHigh)})
 			}
-			// #2243: per-subnet static (fixed/reserved) host reservations.
-			// Commit-time validation has already rejected a malformed MAC,
-			// an out-of-subnet address, or a duplicate identity/address, so
-			// this is a direct mapping; an unparseable MAC reaching the
-			// tolerant path is skipped via the badMAC hook.
+			// #2243/#19386: per-subnet static (fixed/reserved) host reservations.
+			// Commit-time validation rejects a malformed MAC, an out-of-subnet
+			// address, or a duplicate canonical MAC/address in the same pool.
+			// On the tolerant load / peer-sync path (or an unvalidated config),
+			// skip an unparseable MAC via badMAC and deduplicate by canonical
+			// hw-address per subnet via dupMAC (first valid binding wins) so
+			// Kea never sees duplicate hw-address reservations in one subnet
+			// (which Kea rejects as DuplicateHost, refusing the whole family).
+			var seenHW map[string]string
+			if len(pool.StaticBindings) > 0 {
+				seenHW = make(map[string]string, len(pool.StaticBindings))
+			}
 			for _, sb := range pool.StaticBindings {
 				if sb == nil || sb.MACAddress == "" || sb.FixedAddress == "" {
 					continue
@@ -1636,6 +1644,13 @@ func walkKeaSubnets(groups map[string]*config.DHCPServerGroup, hooks keaWalkHook
 					}
 					continue
 				}
+				if keptIP, dup := seenHW[hw]; dup {
+					if hooks.dupMAC != nil {
+						hooks.dupMAC(group, pool, sb, hw, keptIP)
+					}
+					continue
+				}
+				seenHW[hw] = sb.FixedAddress
 				rs.reservations = append(rs.reservations, keaReservationBinding{
 					HWAddress: hw,
 					IPAddress: sb.FixedAddress,
@@ -1721,6 +1736,10 @@ func (m *Manager) generateKea4Config(cfg *config.DHCPServerConfig) error {
 		badMAC: func(group *config.DHCPServerGroup, sb *config.DHCPStaticBinding) {
 			m.warn("skipping DHCP static binding with unparseable MAC",
 				"group", group.Name, "mac", sb.MACAddress)
+		},
+		dupMAC: func(group *config.DHCPServerGroup, pool *config.DHCPPool, sb *config.DHCPStaticBinding, hw, keptIP string) {
+			m.warn("skipping duplicate DHCP static binding for hw-address already rendered in this subnet (Kea refuses duplicate hw-address reservations and stops serving every pool of the family)",
+				"group", group.Name, "pool", pool.Name, "hw_address", hw, "mac", sb.MACAddress, "fixed_address", sb.FixedAddress, "kept_fixed_address", keptIP)
 		},
 	}
 	if err := walkKeaSubnets(cfg.DHCPLocalServer.Groups, hooks, func(rs renderedSubnet) error {
@@ -1843,6 +1862,10 @@ func (m *Manager) generateKea6Config(cfg *config.DHCPServerConfig) error {
 		badMAC: func(group *config.DHCPServerGroup, sb *config.DHCPStaticBinding) {
 			m.warn("skipping DHCPv6 static binding with unparseable MAC",
 				"group", group.Name, "mac", sb.MACAddress)
+		},
+		dupMAC: func(group *config.DHCPServerGroup, pool *config.DHCPPool, sb *config.DHCPStaticBinding, hw, keptIP string) {
+			m.warn("skipping duplicate DHCPv6 static binding for hw-address already rendered in this subnet (Kea refuses duplicate hw-address reservations and stops serving every pool of the family)",
+				"group", group.Name, "pool", pool.Name, "hw_address", hw, "mac", sb.MACAddress, "fixed_address", sb.FixedAddress, "kept_fixed_address", keptIP)
 		},
 	}
 	if err := walkKeaSubnets(cfg.DHCPv6LocalServer.Groups, hooks, func(rs renderedSubnet) error {

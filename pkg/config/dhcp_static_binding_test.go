@@ -363,3 +363,248 @@ func TestDHCPStaticBindingLenientGate(t *testing.T) {
 		t.Fatalf("CompileConfigForNodeLenient: want a DHCP-static-binding downgrade warning, got %+v", cfgN.Warnings)
 	}
 }
+
+// buildV6StaticBindingTree returns a candidate tree with one v6 pool and the
+// supplied static-binding set lines appended.
+func buildV6StaticBindingTree(t *testing.T, lines ...string) *ConfigTree {
+	t.Helper()
+	tree := &ConfigTree{}
+	base := []string{
+		"set system services dhcpv6-local-server group lan6 interface ge-0-0-0",
+		"set system services dhcpv6-local-server group lan6 pool office6 subnet 2001:db8::/64",
+		"set system services dhcpv6-local-server group lan6 pool office6 address-range low 2001:db8::100 high 2001:db8::200",
+	}
+	for _, cmd := range append(base, lines...) {
+		path, err := ParseSetCommand(cmd)
+		if err != nil {
+			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
+		}
+		if err := tree.SetPath(path); err != nil {
+			t.Fatalf("SetPath(%q): %v", cmd, err)
+		}
+	}
+	return tree
+}
+
+// TestDHCPStaticBindingRejectsDuplicateMACAcrossSpellings19386 is the
+// FAIL-ON-REVERT proof for #19386: ValidateMAC accepts colon, hyphen, and Cisco
+// dotted-triplet MAC spellings (upper or lower case), and the Kea renderer
+// canonicalizes every binding via net.ParseMAC().String(). Pre-fix,
+// validateDHCPStaticBindingsStrict keyed seenMAC on strings.ToLower(sb.MACAddress),
+// so one MAC authored in two separator spellings with distinct fixed-addresses
+// passed SchemaValidate + CompileConfig clean and emitted duplicate hw-address
+// reservations in one Kea subnet.
+func TestDHCPStaticBindingRejectsDuplicateMACAcrossSpellings19386(t *testing.T) {
+	pairs := []struct {
+		name  string
+		mac1  string
+		mac2  string
+		canon string
+	}{
+		{"colon_vs_dotted", "00:11:22:33:44:55", "0011.2233.4455", "00:11:22:33:44:55"},
+		{"colon_vs_hyphen", "00:11:22:33:44:55", "00-11-22-33-44-55", "00:11:22:33:44:55"},
+		{"hyphen_vs_dotted", "00-11-22-33-44-55", "0011.2233.4455", "00:11:22:33:44:55"},
+		{"upper_colon_vs_lower_dotted", "AA:BB:CC:DD:EE:FF", "aabb.ccdd.eeff", "aa:bb:cc:dd:ee:ff"},
+		{"lower_hyphen_vs_upper_dotted", "aa-bb-cc-dd-ee-ff", "AABB.CCDD.EEFF", "aa:bb:cc:dd:ee:ff"},
+	}
+
+	assertRejectedStrictAndWarnedLenient := func(t *testing.T, build func() *ConfigTree, mac1, mac2, canon, group, pool string) {
+		t.Helper()
+		// SchemaValidate must accept both spellings (this proves the strict
+		// duplicate-MAC gate, not the schema, is the operative boundary).
+		if err := SchemaValidate(build()); err != nil {
+			t.Fatalf("SchemaValidate unexpectedly rejected valid MAC spellings (%s, %s): %v", mac1, mac2, err)
+		}
+		_, err := CompileConfig(build())
+		if err == nil {
+			t.Fatalf("CompileConfig accepted duplicate MAC spellings %q and %q in one pool", mac1, mac2)
+		}
+		for _, want := range []string{"duplicates the hardware-address", canon, mac1, mac2, group, pool} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		// Tolerant load / peer-sync paths must downgrade to warning (#1960).
+		cfg, err := CompileConfigLenient(build())
+		if err != nil {
+			t.Fatalf("CompileConfigLenient returned error: %v", err)
+		}
+		if !hasWarningContaining(cfg.Warnings, "duplicates the hardware-address") {
+			t.Fatalf("CompileConfigLenient missing duplicate-MAC warning: %+v", cfg.Warnings)
+		}
+		cfgN, err := CompileConfigForNodeLenient(build(), 0)
+		if err != nil {
+			t.Fatalf("CompileConfigForNodeLenient returned error: %v", err)
+		}
+		if !hasWarningContaining(cfgN.Warnings, "duplicates the hardware-address") {
+			t.Fatalf("CompileConfigForNodeLenient missing duplicate-MAC warning: %+v", cfgN.Warnings)
+		}
+	}
+
+	for _, tc := range pairs {
+		t.Run("v4_flat_"+tc.name, func(t *testing.T) {
+			assertRejectedStrictAndWarnedLenient(t, func() *ConfigTree {
+				return buildV4StaticBindingTree(t,
+					"set system services dhcp-local-server group lan pool office static-binding "+tc.mac1+" fixed-address 10.0.1.50",
+					"set system services dhcp-local-server group lan pool office static-binding "+tc.mac2+" fixed-address 10.0.1.51",
+				)
+			}, tc.mac1, tc.mac2, tc.canon, "lan", "office")
+		})
+
+		t.Run("v4_hier_"+tc.name, func(t *testing.T) {
+			input := `system {
+    services {
+        dhcp-local-server {
+            group lan {
+                interface ge-0-0-0;
+                pool office {
+                    subnet 10.0.1.0/24;
+                    static-binding ` + tc.mac1 + ` {
+                        fixed-address 10.0.1.50;
+                    }
+                    static-binding ` + tc.mac2 + ` {
+                        fixed-address 10.0.1.51;
+                    }
+                }
+            }
+        }
+    }
+}
+`
+			assertRejectedStrictAndWarnedLenient(t, func() *ConfigTree {
+				tree, errs := NewParser(input).Parse()
+				if len(errs) > 0 {
+					t.Fatalf("parse errors: %v", errs)
+				}
+				return tree
+			}, tc.mac1, tc.mac2, tc.canon, "lan", "office")
+		})
+
+		t.Run("v6_flat_"+tc.name, func(t *testing.T) {
+			assertRejectedStrictAndWarnedLenient(t, func() *ConfigTree {
+				return buildV6StaticBindingTree(t,
+					"set system services dhcpv6-local-server group lan6 pool office6 static-binding "+tc.mac1+" fixed-address 2001:db8::50",
+					"set system services dhcpv6-local-server group lan6 pool office6 static-binding "+tc.mac2+" fixed-address 2001:db8::51",
+				)
+			}, tc.mac1, tc.mac2, tc.canon, "lan6", "office6")
+		})
+
+		t.Run("v6_hier_"+tc.name, func(t *testing.T) {
+			input := `system {
+    services {
+        dhcpv6-local-server {
+            group lan6 {
+                interface ge-0-0-0;
+                pool office6 {
+                    subnet 2001:db8::/64;
+                    static-binding ` + tc.mac1 + ` {
+                        fixed-address 2001:db8::50;
+                    }
+                    static-binding ` + tc.mac2 + ` {
+                        fixed-address 2001:db8::51;
+                    }
+                }
+            }
+        }
+    }
+}
+`
+			assertRejectedStrictAndWarnedLenient(t, func() *ConfigTree {
+				tree, errs := NewParser(input).Parse()
+				if len(errs) > 0 {
+					t.Fatalf("parse errors: %v", errs)
+				}
+				return tree
+			}, tc.mac1, tc.mac2, tc.canon, "lan6", "office6")
+		})
+	}
+
+	// Control 1: distinct MACs written in different spelling styles in one pool
+	// must compile cleanly.
+	t.Run("control_distinct_macs_different_spellings", func(t *testing.T) {
+		tree := buildV4StaticBindingTree(t,
+			"set system services dhcp-local-server group lan pool office static-binding 00:11:22:33:44:55 fixed-address 10.0.1.50",
+			"set system services dhcp-local-server group lan pool office static-binding 0011.2233.4456 fixed-address 10.0.1.51",
+			"set system services dhcp-local-server group lan pool office static-binding 00-11-22-33-44-57 fixed-address 10.0.1.52",
+		)
+		if _, err := CompileConfig(tree); err != nil {
+			t.Fatalf("CONTROL BROKE: distinct MACs rejected: %v", err)
+		}
+	})
+
+	// Control 2: same MAC in two different pools on DIFFERENT subnets is legal
+	// (Kea reservations are per-subnet, e.g. a roaming host across VLANs).
+	t.Run("control_same_mac_across_distinct_subnets", func(t *testing.T) {
+		tree := &ConfigTree{}
+		cmds := []string{
+			"set system services dhcp-local-server group lan interface ge-0-0-0",
+			"set system services dhcp-local-server group lan pool p1 subnet 10.0.1.0/24",
+			"set system services dhcp-local-server group lan pool p1 static-binding 00:11:22:33:44:55 fixed-address 10.0.1.50",
+			"set system services dhcp-local-server group lan pool p2 subnet 10.0.2.0/24",
+			"set system services dhcp-local-server group lan pool p2 static-binding 0011.2233.4455 fixed-address 10.0.2.50",
+			"set system services dhcpv6-local-server group lan6 interface ge-0-0-1",
+			"set system services dhcpv6-local-server group lan6 pool p6a subnet 2001:db8:1::/64",
+			"set system services dhcpv6-local-server group lan6 pool p6a static-binding 00:11:22:33:44:55 fixed-address 2001:db8:1::50",
+			"set system services dhcpv6-local-server group lan6 pool p6b subnet 2001:db8:2::/64",
+			"set system services dhcpv6-local-server group lan6 pool p6b static-binding 00-11-22-33-44-55 fixed-address 2001:db8:2::50",
+		}
+		for _, cmd := range cmds {
+			path, err := ParseSetCommand(cmd)
+			if err != nil {
+				t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
+			}
+			if err := tree.SetPath(path); err != nil {
+				t.Fatalf("SetPath(%q): %v", cmd, err)
+			}
+		}
+		if _, err := CompileConfig(tree); err != nil {
+			t.Fatalf("CONTROL BROKE: same MAC across distinct subnets rejected: %v", err)
+		}
+	})
+
+	// Control 3: same MAC across two pools sharing the SAME masked subnet is
+	// still rejected at strict commit (via the #9785 duplicate-subnet gate).
+	t.Run("control_same_mac_across_duplicate_subnet_pools", func(t *testing.T) {
+		tree := &ConfigTree{}
+		cmds := []string{
+			"set system services dhcp-local-server group lan interface ge-0-0-0",
+			"set system services dhcp-local-server group lan pool p1 subnet 10.0.1.0/24",
+			"set system services dhcp-local-server group lan pool p1 static-binding 00:11:22:33:44:55 fixed-address 10.0.1.50",
+			"set system services dhcp-local-server group lan pool p2 subnet 10.0.1.1/24",
+			"set system services dhcp-local-server group lan pool p2 static-binding 0011.2233.4455 fixed-address 10.0.1.51",
+		}
+		for _, cmd := range cmds {
+			path, err := ParseSetCommand(cmd)
+			if err != nil {
+				t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
+			}
+			if err := tree.SetPath(path); err != nil {
+				t.Fatalf("SetPath(%q): %v", cmd, err)
+			}
+		}
+		if _, err := CompileConfig(tree); err == nil {
+			t.Fatalf("expected strict compile rejection for duplicate pool subnet")
+		}
+	})
+}
+
+// TestDeviceMapStrictRejectsUnnormalizedDuplicateMAC19386 verifies the sibling
+// device-map duplicate-MAC gate canonicalizes MAC spellings even when called
+// directly on hand-constructed DeviceMapEntry structs (bypassing
+// compileDeviceMap's normalizeMAC call).
+func TestDeviceMapStrictRejectsUnnormalizedDuplicateMAC19386(t *testing.T) {
+	cfg := &Config{
+		Chassis: ChassisConfig{
+			DeviceMap: &DeviceMapConfig{
+				Entries: []DeviceMapEntry{
+					{LogicalName: "ge-0/0/1", MAC: "00:11:22:33:44:55"},
+					{LogicalName: "ge-0/0/2", MAC: "0011.2233.4455"},
+				},
+			},
+		},
+	}
+	err := validateDeviceMapStrict(cfg)
+	if err == nil || !strings.Contains(err.Error(), "bound to both") {
+		t.Fatalf("want duplicate-MAC rejection in validateDeviceMapStrict, got %v", err)
+	}
+}

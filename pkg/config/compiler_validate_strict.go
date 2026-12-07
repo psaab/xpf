@@ -306,14 +306,17 @@ func isKnownProcessName(name string) bool {
 //   - a fixed-address outside the enclosing pool's subnet (Kea silently
 //     ignores such a reservation, so the client never gets the reserved
 //     address — fail loud instead);
-//   - a duplicate MAC identity or duplicate fixed-address within the same
-//     pool (the reservation set would be ambiguous / Kea-rejected).
+//   - a duplicate canonical MAC identity (re-parsed via net.ParseMAC so colon,
+//     hyphen, Cisco dotted-triplet, and case spellings collide on one
+//     hw-address, matching the Kea renderer — #19386) or duplicate
+//     fixed-address within the same pool (the reservation set would be
+//     ambiguous / Kea-rejected).
 //
 // The MAC shape itself is already gated by the schema (ValidateMAC); this
-// validator re-parses it only to normalize the duplicate-identity key. A
-// binding with no Subnet on its pool skips the in-subnet check (the pool is
-// then incomplete in other ways the operator will hit first) but still gets
-// the family/duplicate checks.
+// validator re-parses it via net.ParseMAC to normalize the duplicate-identity
+// key. A binding with no Subnet on its pool skips the in-subnet check (the
+// pool is then incomplete in other ways the operator will hit first) but still
+// gets the family/duplicate checks.
 func validateDHCPStaticBindingsStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil
@@ -346,7 +349,11 @@ func validateDHCPStaticBindingsStrict(cfg *Config) error {
 						havePrefix = true
 					}
 				}
-				seenMAC := make(map[string]string, len(pool.StaticBindings))
+				type seenMACBinding struct {
+					mac  string
+					addr string
+				}
+				seenMAC := make(map[string]seenMACBinding, len(pool.StaticBindings))
 				seenAddr := make(map[string]string, len(pool.StaticBindings))
 				for _, sb := range pool.StaticBindings {
 					if sb == nil {
@@ -370,11 +377,18 @@ func validateDHCPStaticBindingsStrict(cfg *Config) error {
 					if havePrefix && !prefix.Contains(addr) {
 						return fmt.Errorf("%s fixed-address %q is outside the pool subnet %s (Kea would silently drop the reservation)", where, sb.FixedAddress, pool.Subnet)
 					}
-					macKey := strings.ToLower(sb.MACAddress)
-					if prev, dup := seenMAC[macKey]; dup {
-						return fmt.Errorf("%s duplicates the hardware-address already bound to %s in the same pool", where, prev)
+					trimmedMAC := strings.TrimSpace(sb.MACAddress)
+					macKey := strings.ToLower(trimmedMAC)
+					if hw, err := net.ParseMAC(trimmedMAC); err == nil {
+						macKey = hw.String()
 					}
-					seenMAC[macKey] = sb.FixedAddress
+					if prev, dup := seenMAC[macKey]; dup {
+						if prev.mac == sb.MACAddress {
+							return fmt.Errorf("%s duplicates the hardware-address %s already bound to %s in the same pool", where, macKey, prev.addr)
+						}
+						return fmt.Errorf("%s duplicates the hardware-address %s (previously authored as %q, bound to %s) in the same pool", where, macKey, prev.mac, prev.addr)
+					}
+					seenMAC[macKey] = seenMACBinding{mac: sb.MACAddress, addr: sb.FixedAddress}
 					addrKey := addr.String()
 					if prevMAC, dup := seenAddr[addrKey]; dup {
 						return fmt.Errorf("%s fixed-address %q is already reserved for %s in the same pool", where, sb.FixedAddress, prevMAC)
