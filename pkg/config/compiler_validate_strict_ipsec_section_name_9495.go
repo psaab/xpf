@@ -8,7 +8,7 @@ import (
 )
 
 // validateIPsecSectionNamesStrict rejects an IPsec VPN or IKE gateway name outside the swanctl
-// section-name allowlist (#9495, #19435).
+// section-name allowlist (#9495, #19416, #19435).
 //
 // Both names are written raw as swanctl section headers: the gateway name (or VPN name for inline
 // endpoints) as the connection and `ike-<name>` secret, and the VPN name as the child of a VPN
@@ -26,9 +26,33 @@ import (
 // skips a name that still reaches it (ipsecname.SectionBreaking). Traffic-selector names need no
 // gate here: ipsecname.ChildBase maps every other character, '.' included since #9495, to '-'.
 func validateIPsecSectionNamesStrict(cfg *Config) error {
+	if errs := collectIPsecSectionNameViolations(cfg); len(errs) > 0 {
+		return errs[0]
+	}
+	return nil
+}
+
+// validateIPsecSectionNamesLenient returns one tolerant-path warning for every IPsec VPN or IKE
+// gateway name outside ipsecname.SectionSafe (#9495, #19416), so an offending VPN name never
+// masks an offending gateway name (or vice versa) during tolerant load / peer-sync.
+func validateIPsecSectionNamesLenient(cfg *Config) []string {
+	errs := collectIPsecSectionNameViolations(cfg)
+	if len(errs) == 0 {
+		return nil
+	}
+	warnings := make([]string, 0, len(errs))
+	for _, err := range errs {
+		warnings = append(warnings,
+			fmt.Sprintf("ipsec VPN section name (downgraded to warning on tolerant path): %v", err))
+	}
+	return warnings
+}
+
+func collectIPsecSectionNameViolations(cfg *Config) []error {
 	if cfg == nil {
 		return nil
 	}
+	var errs []error
 	names := make([]string, 0, len(cfg.Security.IPsec.VPNs))
 	for name := range cfg.Security.IPsec.VPNs {
 		names = append(names, name)
@@ -38,9 +62,9 @@ func validateIPsecSectionNamesStrict(cfg *Config) error {
 		if ipsecname.SectionSafe(name) {
 			continue
 		}
-		return fmt.Errorf("security ipsec vpn %q: the name %s. It is written raw as a swanctl section "+
+		errs = append(errs, fmt.Errorf("security ipsec vpn %q: the name %s. It is written raw as a swanctl section "+
 			"name; use only letters, digits, '-' and '_' (and avoid reserved keyword 'include')",
-			name, ipsecSectionNameViolationReason(name))
+			name, ipsecSectionNameViolationReason(name)))
 	}
 
 	gwNames := make([]string, 0, len(cfg.Security.IPsec.Gateways))
@@ -52,11 +76,11 @@ func validateIPsecSectionNamesStrict(cfg *Config) error {
 		if ipsecname.SectionSafe(name) {
 			continue
 		}
-		return fmt.Errorf("security ike gateway %q: the name %s. It is written raw as a swanctl section "+
+		errs = append(errs, fmt.Errorf("security ike gateway %q: the name %s. It is written raw as a swanctl section "+
 			"name; use only letters, digits, '-' and '_' (and avoid reserved keyword 'include')",
-			name, ipsecSectionNameViolationReason(name))
+			name, ipsecSectionNameViolationReason(name)))
 	}
-	return nil
+	return errs
 }
 
 // ipsecSectionNameViolationReason explains why name fails ipsecname.SectionSafe.

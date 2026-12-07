@@ -178,3 +178,101 @@ func TestIPsecGatewayNameMustBeSectionSafe19435(t *testing.T) {
 		}
 	}
 }
+
+// TestIPsecGatewaySectionName19416 pins #19416: FQDN-style dotted, colon, percent, slash,
+// whitespace, and braced IKE gateway names (referenced or unreferenced) are rejected at strict
+// commit while valid gateway names commit cleanly, and tolerant load emits a warning for EVERY
+// offending VPN and gateway so an earlier VPN violation never masks a broken gateway like
+// hub.example.net.
+func TestIPsecGatewaySectionName19416(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		gw     string
+		reject bool
+	}{
+		{"fqdn dotted", "hub.example.net", true},
+		{"colon", "hub:site", true},
+		{"percent", "hub%site", true},
+		{"slash", "hub/site", true},
+		{"whitespace", "hub site", true},
+		{"braces", "hub{1}", true},
+		{"valid dash", "gw-1", false},
+		{"valid underscore and dash", "hub_site-2", false},
+	} {
+		t.Run("referenced/"+tc.name, func(t *testing.T) {
+			tree := parseSetCommands(t,
+				`set security ike gateway "`+tc.gw+`" address 198.51.100.1`,
+				`set security ipsec vpn v1 ike gateway "`+tc.gw+`"`,
+				`set security ipsec vpn v1 bind-interface st0.0`,
+				`set security ipsec vpn v1 pre-shared-key ascii-text fixture-secret`,
+			)
+			cfg, err := CompileConfig(tree)
+			if tc.reject {
+				if err == nil || !strings.Contains(err.Error(), "security ike gateway") || !strings.Contains(err.Error(), tc.gw) {
+					t.Fatalf("strict CompileConfig must reject gateway %q naming it, got %v", tc.gw, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("strict CompileConfig must accept valid gateway %q, got %v", tc.gw, err)
+				}
+				if cfg.Security.IPsec.Gateways[tc.gw] == nil {
+					t.Fatalf("FIXTURE: gateway %q missing from compiled config", tc.gw)
+				}
+			}
+
+			lenient, lerr := CompileConfigLenient(tree)
+			if lerr != nil {
+				t.Fatalf("CompileConfigLenient(%q) failed: %v", tc.gw, lerr)
+			}
+			warnedGW := false
+			for _, w := range lenient.Warnings {
+				if strings.Contains(w, "ipsec VPN section name") && strings.Contains(w, tc.gw) {
+					warnedGW = true
+				}
+			}
+			if warnedGW != tc.reject {
+				t.Errorf("lenient warning naming %q = %v, want %v (warnings=%v)", tc.gw, warnedGW, tc.reject, lenient.Warnings)
+			}
+		})
+
+		t.Run("unreferenced/"+tc.name, func(t *testing.T) {
+			tree := parseSetCommands(t,
+				`set security ike gateway "`+tc.gw+`" address 198.51.100.1`,
+			)
+			_, err := CompileConfig(tree)
+			if tc.reject {
+				if err == nil || !strings.Contains(err.Error(), "security ike gateway") || !strings.Contains(err.Error(), tc.gw) {
+					t.Fatalf("strict CompileConfig must reject unreferenced gateway %q, got %v", tc.gw, err)
+				}
+			} else if err != nil {
+				t.Fatalf("strict CompileConfig must accept unreferenced valid gateway %q, got %v", tc.gw, err)
+			}
+		})
+	}
+
+	t.Run("lenient reports both offending VPN and offending gateway", func(t *testing.T) {
+		tree := parseSetCommands(t,
+			`set security ike gateway "hub.example.net" address 198.51.100.1`,
+			`set security ike gateway "site:two" address 198.51.100.2`,
+			`set security ipsec vpn "bad.vpn" ike gateway "hub.example.net"`,
+			`set security ipsec vpn "bad.vpn" bind-interface st0.0`,
+			`set security ipsec vpn "bad.vpn" pre-shared-key ascii-text fixture-secret`,
+		)
+		lenient, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient failed: %v", err)
+		}
+		for _, want := range []string{`security ipsec vpn "bad.vpn"`, `security ike gateway "hub.example.net"`, `security ike gateway "site:two"`} {
+			found := false
+			for _, w := range lenient.Warnings {
+				if strings.Contains(w, "ipsec VPN section name") && strings.Contains(w, want) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("CompileConfigLenient warnings missing %q; got %v", want, lenient.Warnings)
+			}
+		}
+	})
+}

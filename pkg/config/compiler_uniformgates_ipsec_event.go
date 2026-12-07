@@ -303,34 +303,32 @@ func runUniformGatesIPsecEvent(tree *ConfigTree, cfg *Config, opts compileOpts) 
 		}
 	}
 
-	// #9623: reject an IPsec name that becomes a swanctl SA identifier but is
-	// not display-safe (a C1 control, a line or paragraph separator, or invalid
-	// UTF-8). The name renders raw into the swanctl config, but GetSAStatus
-	// display-escapes it (#6584), so HA IPsec SA sync publishes a DIFFERENT
-	// string and the peer's `swanctl --initiate --child` / `--terminate --ike`
-	// never matches it: that tunnel is not re-initiated on failover. Strict on
-	// commit / commit-check; lenient on load / peer-sync (warn so the config
+	// #9623/#19416: reject an IPsec VPN or IKE gateway name that becomes a
+	// swanctl SA identifier but is not display-safe (a C1 control, a line or
+	// paragraph separator, or invalid UTF-8). The name renders raw into the
+	// swanctl config, but GetSAStatus display-escapes it (#6584), so HA IPsec
+	// SA sync publishes a DIFFERENT string and the peer's
+	// `swanctl --initiate --child` / `--terminate --ike` never matches it: that
+	// tunnel is not re-initiated on failover. Strict on commit / commit-check;
+	// lenient on load / peer-sync (warn on every offending name so the config
 	// still boots).
-	if err := validateIPsecSANamesDisplaySafeStrict(cfg); err != nil {
-		if opts.lenientIPsecSANameDisplay {
-			cfg.Warnings = append(cfg.Warnings,
-				fmt.Sprintf("ipsec SA name display safety (downgraded to warning on tolerant path): %v", err))
-		} else {
-			return err
-		}
+	if opts.lenientIPsecSANameDisplay {
+		cfg.Warnings = append(cfg.Warnings, validateIPsecSANamesDisplaySafeLenient(cfg)...)
+	} else if err := validateIPsecSANamesDisplaySafeStrict(cfg); err != nil {
+		return err
 	}
 
-	// #9495: an IPsec VPN name is written raw as a swanctl section header, and a name outside
-	// letters, digits, '-' and '_' can make strongSwan discard every tunnel in the file, inject
-	// settings, or rename the tunnel. Strict on commit / commit-check; lenient on load / peer-sync
-	// (warn, and the pkg/ipsec render belt skips a name that would actually break the file).
-	if err := validateIPsecSectionNamesStrict(cfg); err != nil {
-		if opts.lenientIPsecSectionName {
-			cfg.Warnings = append(cfg.Warnings,
-				fmt.Sprintf("ipsec VPN section name (downgraded to warning on tolerant path): %v", err))
-		} else {
-			return err
-		}
+	// #9495/#19416/#19435: IPsec VPN and IKE gateway names are written raw as
+	// swanctl section headers, and a name outside letters, digits, '-' and '_'
+	// (or reserved lexer keyword 'include') can make strongSwan discard every
+	// tunnel in the file, inject settings, or rename the tunnel. Strict on
+	// commit / commit-check; lenient on load / peer-sync (warn on every
+	// offending VPN and gateway, and the pkg/ipsec render belt skips any name
+	// that would actually break the file).
+	if opts.lenientIPsecSectionName {
+		cfg.Warnings = append(cfg.Warnings, validateIPsecSectionNamesLenient(cfg)...)
+	} else if err := validateIPsecSectionNamesStrict(cfg); err != nil {
+		return err
 	}
 
 	// #14139 (D5-06): a PSK-authenticated VPN with no effective secret
