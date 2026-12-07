@@ -34,6 +34,21 @@ the apply path pays no fsync (the file is regenerated on every apply).
   If charon is unreachable or the candidate is proven loaded, the
   candidate stays on disk and its set is promoted for charon's next start
   (#16853, #17882).
+  A **whole-file parse failure** (`syntax error`, `invalid config file`,
+  `failed to open config file`, `too many nested includes`,
+  `settings with ... not supported`, `failed to parse settings`, or an
+  explicit `no connections found` / `no pools found` unload when connections
+  or the marker pool were rendered, whether `swanctl --load-all` exited 0 or
+  non-zero on strongSwan 6.0.5) is caught
+  by `reloadResultWithExpectation19436` (#19436): `applyConfig` does not
+  promote the candidate, does not fire `Loaded`, bypasses `probeReload17882`
+  (whose empty-loaded-set arm would otherwise keep the broken candidate as
+  indeterminate), and restores + reloads the prior `xpf.conf` bytes (or
+  removes the unloaded initial file). If a malformed foreign
+  `/etc/swanctl/conf.d/*.conf` causes the rollback reload to fail as well,
+  the prior `xpf.conf` stays restored on disk and the joined error surfaces
+  loudly while intentional empty-VPN clears (`no connections found, N
+  unloaded` without parse diagnostics) still succeed.
   A **partial** load — a parseable `loaded N of M ..., F failed to load`
   summary for connections, pools, or authorities, with any exit code including
   0 — is different (#14589):
@@ -273,6 +288,11 @@ all files stay in `package ipsec`, so the public API is unchanged.
 - `policy.go` — swanctl config generation (`renderConfig`/`generateConfig`,
   traffic-selector resolution, value sanitizers, identity formatting,
   `authMethodToSwan`, `xfrmiIfID`).
+- `reload_parse_fail_19436.go` — zero-exit whole-file `swanctl --load-all`
+  parse/open failure and unexpected-empty-load classification plus
+  restore-and-reload rollback recovery (`parseFailureReloadError`,
+  `reloadResultWithExpectation19436`,
+  `rollbackReloadAfterParseFailure19436`, #19436).
 - `test_seams.go` — test-only seams (`SetSwanctlForTesting`); production
   code never calls them.
 - `zeroize.go` — factory-reset erasure of the durable connection state

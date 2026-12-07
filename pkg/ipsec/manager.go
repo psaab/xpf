@@ -688,7 +688,7 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 	if written != nil {
 		written()
 	}
-	if _, err := m.reloadResult(); err != nil {
+	if _, err := m.reloadResultWithExpectation19436(len(rendered) > 0, true); err != nil {
 		var perr *partialReloadError
 		if errors.As(err, &perr) {
 			loadedNames, loadedHashes, rerr := m.recoverPartialLoad14589(ipsecCfg, generation, rendered, hashes, prior, havePrior, perr, passiveVPNs)
@@ -700,6 +700,14 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 			// fixes the refused VPN; the recovered set travels on the
 			// partialApplyError for ApplyGeneration to promote.
 			return loadedNames, loadedHashes, nil, &partialApplyError{err: err, names: loadedNames, hashes: loadedHashes}
+		}
+		var parseErr *parseFailureReloadError
+		if errors.As(err, &parseErr) {
+			slog.Warn("swanctl reload hit config parse failure; restoring and reloading prior config (#19436)", "err", err)
+			if rbErr := m.rollbackReloadAfterParseFailure19436(prior, havePrior); rbErr != nil {
+				return nil, nil, nil, errors.Join(err, rbErr)
+			}
+			return nil, nil, nil, err
 		}
 		// A complete prior-set match is the only failure outcome that restores
 		// the prior bytes. An exact candidate match proves charon loaded this
@@ -999,7 +1007,7 @@ func (m *Manager) recoverPartialLoad14589(ipsecCfg *config.IPsecConfig, generati
 		if werr := fsatomic.WriteFileAtomic(m.configPath, []byte(text), 0600); werr != nil {
 			return nil, nil, errors.Join(perr, fmt.Errorf("write reconciled config after partial load: %w", werr))
 		}
-		if _, rerr := m.reloadResult(); rerr != nil {
+		if _, rerr := m.reloadResultWithExpectation19436(len(loadedSet) > 0, true); rerr != nil {
 			// Verification reload failed (possibly another partial):
 			// fall back to a true rollback rather than leaving the
 			// subset file unverified.
@@ -1099,7 +1107,8 @@ func (m *Manager) rollbackReload14589(prior []byte, havePrior bool) error {
 	if err := m.restoreConfigAfterFailedReload(prior, havePrior); err != nil {
 		return err
 	}
-	if _, err := m.reloadResult(); err != nil {
+	expectConns, expectPool := priorReloadExpectations19436(prior, havePrior)
+	if _, err := m.reloadResultWithExpectation19436(expectConns, expectPool); err != nil {
 		return fmt.Errorf("rollback reload after partial load: %w", err)
 	}
 	return nil
@@ -1216,6 +1225,9 @@ func connNamesInConfigText14589(text string) []string {
 	inConns := false
 	for _, line := range strings.Split(text, "\n") {
 		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") {
+			continue
+		}
 		if trim == "connections {" {
 			inConns = true
 			continue
@@ -1391,26 +1403,19 @@ func (e *partialReloadError) Unwrap() error { return e.err }
 
 // reload runs swanctl --load-all. A nil return means the candidate is
 // what charon runs. A *partialReloadError means charon loaded only a
-// subset (see #14589); any other error means charon kept the prior
-// config (vici/exec/total failure). swanctl may exit 0 on a partial,
-// so the output text, not just the exit code, is the verdict
-// (docs/ipsec-swanctl-load-proof.md).
+// subset (see #14589); a *parseFailureReloadError means swanctl hit a
+// whole-file config parse/open failure or unloaded expected content
+// despite exiting 0 (#19436); any other error means charon kept the prior
+// config (vici/exec/total failure). swanctl may exit 0 on a partial or
+// whole-file parse error, so the output text, not just the exit code, is
+// the verdict (docs/ipsec-swanctl-load-proof.md).
 func (m *Manager) reload() error {
 	_, err := m.reloadResult()
 	return err
 }
 
 func (m *Manager) reloadResult() (partialLoadSummary, error) {
-	output, err := m.sc("--load-all")
-	outStr := string(output)
-	if summary, partial := parsePartialLoad14589(outStr); partial {
-		return summary, &partialReloadError{summary: summary, output: outStr, err: err}
-	}
-	if err != nil {
-		return partialLoadSummary{}, fmt.Errorf("swanctl --load-all: %w: %s", err, outStr)
-	}
-	slog.Info("swanctl config reloaded")
-	return partialLoadSummary{}, nil
+	return m.reloadResultWithExpectation19436(false, false)
 }
 
 // pendingConnDiff computes removals and content changes without advancing the
