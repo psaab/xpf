@@ -120,7 +120,7 @@ func staticRouteNode() *schemaNode {
 					// the route-level leaf; 0 still diverges from FRR's default.
 					"preference": {desc: "Preference", args: 1, placeholder: "<value>",
 						valueType: ValueInteger, valueDesc: "Route preference / administrative distance (1..254; lower = more preferred, default 5)",
-						valueExamples: []string{"5", "100"}, validator: ValidateInteger(1, 254), children: nil},
+						valueExamples: []string{"5", "100"}, validator: ValidateInteger(MinStaticRoutePreference, MaxStaticRoutePreference), children: nil},
 					// In userspace installs, metric orders equal-preference
 					// next-hops into failover tiers; equal metrics remain ECMP.
 					// Management-VRF routes use Linux priorities for the tiers.
@@ -145,7 +145,7 @@ func staticRouteNode() *schemaNode {
 			// preserves 0, so zero also remains invalid.
 			"preference": {desc: "Route preference (administrative distance)", args: 1, placeholder: "<value>",
 				valueType: ValueInteger, valueDesc: "Route preference / administrative distance (1..254; lower = more preferred, default 5)",
-				valueExamples: []string{"5", "100"}, validator: ValidateInteger(1, 254), children: nil},
+				valueExamples: []string{"5", "100"}, validator: ValidateInteger(MinStaticRoutePreference, MaxStaticRoutePreference), children: nil},
 		},
 	}
 }
@@ -193,7 +193,7 @@ var schemaRoutingOptions = &schemaNode{desc: "Routing options", children: map[st
 				// (mirroring staticRouteNode's #3771/#11454/#12060 contract).
 				"preference": {desc: "Route preference (administrative distance)", args: 1, placeholder: "<value>",
 					valueType: ValueInteger, valueDesc: "Route preference / administrative distance (1..254; lower = more preferred, default 130)",
-					valueExamples: []string{"130", "210"}, validator: ValidateInteger(1, 254), children: nil},
+					valueExamples: []string{"130", "210"}, validator: ValidateInteger(MinStaticRoutePreference, MaxStaticRoutePreference), children: nil},
 			}},
 	}},
 }}

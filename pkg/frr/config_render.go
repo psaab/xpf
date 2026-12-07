@@ -220,7 +220,7 @@ func staticRouteRendersFIB(sr *config.StaticRoute) bool {
 
 const (
 	dhcpRoutePreference       = 200
-	frrStaticRouteDistanceMax = 254 // 255 is zebra's DISTANCE_INFINITY sentinel.
+	frrStaticRouteDistanceMax = config.MaxStaticRoutePreference // 255 is zebra's DISTANCE_INFINITY sentinel.
 )
 
 // staticRouteBeatsDHCP reports whether an emitted static route has an
@@ -248,8 +248,8 @@ func staticRouteBeatsDHCP(sr *config.StaticRoute) bool {
 }
 
 func effectiveStaticRouteDistance(preference int) int {
-	if preference == 0 {
-		return 5
+	if preference <= 0 {
+		return config.DefaultStaticRoutePreference
 	}
 	if preference > frrStaticRouteDistanceMax {
 		return frrStaticRouteDistanceMax
@@ -258,6 +258,11 @@ func effectiveStaticRouteDistance(preference int) int {
 }
 
 func clampFRRStaticRouteDistance(preference int) int {
+	if preference < 0 {
+		slog.Warn("static route preference is negative; normalizing to default distance (#19464)",
+			"preference", preference, "default", config.DefaultStaticRoutePreference)
+		return config.DefaultStaticRoutePreference
+	}
 	if preference > frrStaticRouteDistanceMax {
 		slog.Warn("static route preference exceeds FRR's installable distance; clamping (#12060)",
 			"preference", preference, "maximum", frrStaticRouteDistanceMax)
@@ -265,7 +270,7 @@ func clampFRRStaticRouteDistance(preference int) int {
 	}
 	// Zero is an omitted Junos preference; render its default distance 5.
 	if preference == 0 {
-		return 5
+		return config.DefaultStaticRoutePreference
 	}
 	return preference
 }

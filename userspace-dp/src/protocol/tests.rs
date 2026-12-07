@@ -4823,6 +4823,58 @@ fn apply_snapshot_rejects_oversize_collector_port_1977() {
     );
 }
 
+// #19464: NUM_WIDTH residual for RouteSnapshot.preference (Go int -> Rust i32).
+// Coerced values emitted by Go's Layer-A guard (0 direct/omitted, 5 default/
+// normalized negative, 254 FRR installable ceiling) must decode cleanly; values
+// outside Rust i32 (i32::MAX + 1, u32::MAX + 1, i32::MIN - 1) abort the entire
+// apply_snapshot decode (the exact mechanism Go's build-boundary guard prevents).
+#[test]
+fn apply_snapshot_decodes_clamped_route_preference_19464() {
+    let json = r#"{
+      "type": "apply_snapshot",
+      "snapshot": {
+        "version": 3, "generation": 1, "generated_at": "2026-12-07T00:00:00Z",
+        "summary": {"host_name":"fw","dataplane_type":"userspace","interface_count":0,"zone_count":0,"policy_count":0,"scheduler_count":0,"ha_enabled":false},
+        "routes": [
+          {"table":"inet.0","family":"inet","destination":"10.0.0.0/24","discard":false,"preference":0},
+          {"table":"inet.0","family":"inet","destination":"10.1.0.0/16","next_hops":["192.0.2.1"],"discard":false,"preference":5},
+          {"table":"inet.0","family":"inet","destination":"10.2.0.0/16","next_hops":["192.0.2.2"],"discard":false,"preference":254}
+        ]
+      }
+    }"#;
+    let req: ControlRequest =
+        serde_json::from_str(json).expect("clamped route preferences must decode");
+    let snap = req.snapshot.expect("snapshot present");
+    assert_eq!(snap.routes.len(), 3);
+    assert_eq!(snap.routes[0].preference, 0);
+    assert_eq!(snap.routes[1].preference, 5);
+    assert_eq!(snap.routes[2].preference, 254);
+}
+
+#[test]
+fn apply_snapshot_rejects_oversize_route_preference_19464() {
+    for bad in ["2147483648", "4294967296", "-2147483649"] {
+        let json = format!(
+            r#"{{
+              "type": "apply_snapshot",
+              "snapshot": {{
+                "version": 3, "generation": 1, "generated_at": "2026-12-07T00:00:00Z",
+                "summary": {{"host_name":"fw","dataplane_type":"userspace","interface_count":0,"zone_count":0,"policy_count":0,"scheduler_count":0,"ha_enabled":false}},
+                "routes": [
+                  {{"table":"inet.0","family":"inet","destination":"10.1.0.0/16","next_hops":["192.0.2.1"],"discard":false,"preference":{bad}}}
+                ]
+              }}
+            }}"#
+        );
+        let err = serde_json::from_str::<ControlRequest>(&json)
+            .expect_err("route preference outside i32 must abort whole apply_snapshot decode");
+        assert!(
+            err.to_string().contains("invalid value") || err.to_string().contains("expected"),
+            "preference {bad}: unexpected error: {err}"
+        );
+    }
+}
+
 // #2170: the SessionSyncRequest install generation must round-trip as a
 // numeric field, and a legacy payload that omits `generation` must decode to 0
 // (serde default). Wire parity with the Go SessionSyncRequest.Generation field.

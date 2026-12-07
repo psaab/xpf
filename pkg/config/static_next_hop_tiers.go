@@ -30,8 +30,21 @@ func StaticRouteNextHopTiers(route *StaticRoute) []StaticRouteNextHopTier {
 	groups := make(map[key][]NextHopEntry, len(route.NextHops))
 	for _, nextHop := range route.NextHops {
 		preference := route.Preference
+		hasPreference := route.HasPreference
 		if nextHop.HasPreference {
 			preference = nextHop.Preference
+			hasPreference = true
+		}
+		// #19464: clamp out-of-range tolerant-path preferences to FRR's
+		// installable ceiling (254) and normalize negative or explicitly-zero
+		// preferences to Junos's static default (5), while preserving an
+		// omitted Go zero value (HasPreference == false). This keeps QNH ECMP
+		// grouping aligned with FRR and prevents int64 overflow in
+		// ManagementPrio when preference is near math.MaxInt64.
+		if preference < 0 || (preference == 0 && hasPreference) {
+			preference = DefaultStaticRoutePreference
+		} else if preference > MaxStaticRoutePreference {
+			preference = MaxStaticRoutePreference
 		}
 		metric := 0
 		if nextHop.HasMetric && nextHop.Metric >= 0 && uint64(nextHop.Metric) <= uint64(^uint32(0)) {

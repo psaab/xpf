@@ -16,9 +16,11 @@ package userspace
 //
 // Scope: ONLY the wire-reaching fields (the 11 fields / Layer-A coercions),
 // plus tcp_maximum_window (#16482: wire-reaching since #15753, coerced in
-// buildFlowSnapshot to the schema ceiling 1048576). version-ipfix timeouts
-// do NOT reach Layer A (buildFlowExportSnapshot reads fm.Version9 only),
-// so they are EXCLUDED - their typing is UX parity only.
+// buildFlowSnapshot to the schema ceiling 1048576) and RouteSnapshot.Preference
+// (#19464: static/QNH route preference coerced in buildRouteSnapshots to FRR's
+// installable ceiling 254 and default 5 for non-positive authored values).
+// version-ipfix timeouts do NOT reach Layer A (buildFlowExportSnapshot reads
+// fm.Version9 only), so they are EXCLUDED - their typing is UX parity only.
 
 import (
 	"math"
@@ -152,6 +154,18 @@ func numwidthFields() []layerBField {
 				return -2
 			},
 		},
+		{
+			// #19464: RouteSnapshot.Preference crosses the snapshot as Go int
+			// into Rust i32. Layer B is ValidateInteger(1, 254) on static route
+			// and qualified-next-hop preference (schema_routing.go); Layer A
+			// coerces authored values <= 0 to default 5 and > 254 to FRR's
+			// installable ceiling 254, matching clampFRRStaticRouteDistance.
+			name:     "route_preference_i32",
+			validate: intValidator(config.MinStaticRoutePreference, config.MaxStaticRoutePreference),
+			coerce: func(v int) int {
+				return coerceWireStaticRoutePreference("route.preference", v, true)
+			},
+		},
 	}
 }
 
@@ -170,9 +184,11 @@ func coerceSamplingRate(v int) int {
 func TestNumWidth_LayerAB_Agreement(t *testing.T) {
 	// Boundary values spanning every wire width and runtime floor.
 	values := []int64{
-		-1, 0, 1,
+		math.MinInt32 - 1, math.MinInt32, -1, 0, 1,
 		config.MinFlowInactiveTimeoutSeconds - 1, config.MinFlowInactiveTimeoutSeconds, // #19509 floor boundary
+		config.MaxStaticRoutePreference, config.MaxStaticRoutePreference + 1, // #19464 FRR distance ceiling
 		65535, 65536, // u16 boundary
+		math.MaxInt32, math.MaxInt32 + 1, // i32 boundary (#19464)
 		math.MaxUint32, math.MaxUint32 + 1, // u32 boundary
 		config.MaxDurationSeconds, config.MaxDurationSeconds + 1, // u64 session cap
 	}

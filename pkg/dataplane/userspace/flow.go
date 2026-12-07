@@ -100,6 +100,51 @@ func coerceWireTCPMaximumWindow(field string, v int) int {
 	return v
 }
 
+// coerceWireStaticRoutePreference clamps an int destined for the Rust i32
+// RouteSnapshot.preference wire field (#19464, #1977/#16482 Layer-A guard).
+// Strict commits enforce [config.MinStaticRoutePreference,
+// config.MaxStaticRoutePreference] (1..254), but tolerant-load / HA peer-sync
+// configs (#1960) can deliver out-of-range 64-bit ints:
+//   - values > 254 cap to config.MaxStaticRoutePreference (254), matching
+//     FRR's clampFRRStaticRouteDistance (#12060) so userspace FIB and FRR
+//     agree on 255..i32::MAX and values > i32::MAX never abort apply_snapshot
+//     serde decoding;
+//   - negative values (and explicitly-authored 0 when explicit is true)
+//     normalize to config.DefaultStaticRoutePreference (5), matching FRR's
+//     static default so values < i32::MIN never abort serde decoding and
+//     negative i32s never trigger Rust's RoutePreferenceOutOfRange (#3771);
+//   - 0 with explicit=false (direct/connected rows and zero-value Go structs)
+//     and 1..254 pass through unchanged.
+func coerceWireStaticRoutePreference(field string, v int, explicit bool) int {
+	if v < 0 {
+		slog.Warn("userspace: negative i32 wire route preference normalized to default (#19464)",
+			"field", field, "value", v, "default", config.DefaultStaticRoutePreference)
+		return config.DefaultStaticRoutePreference
+	}
+	if v == 0 && explicit {
+		slog.Warn("userspace: zero i32 wire static route preference normalized to default (#19464)",
+			"field", field, "value", v, "default", config.DefaultStaticRoutePreference)
+		return config.DefaultStaticRoutePreference
+	}
+	if v > config.MaxStaticRoutePreference {
+		slog.Warn("userspace: out-of-range i32 wire route preference capped to FRR installable ceiling (#19464)",
+			"field", field, "value", v, "cap", config.MaxStaticRoutePreference)
+		return config.MaxStaticRoutePreference
+	}
+	return v
+}
+
+// warnQualifiedNextHopPreferences emits the Layer-A coercion diagnostic for
+// any explicitly-authored qualified-next-hop preference that
+// config.StaticRouteNextHopTiers clamped into [1, 254] (#19464).
+func warnQualifiedNextHopPreferences(hops []config.NextHopEntry) {
+	for _, nh := range hops {
+		if nh.HasPreference {
+			coerceWireStaticRoutePreference("route.qualified_next_hop.preference", nh.Preference, true)
+		}
+	}
+}
+
 func buildFlowSnapshot(cfg *config.Config) FlowSnapshot {
 	snap := FlowSnapshot{
 		AllowDNSReply:                    cfg.Security.Flow.AllowDNSReply,

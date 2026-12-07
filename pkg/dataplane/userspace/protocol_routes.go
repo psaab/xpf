@@ -37,6 +37,8 @@ type RouteSnapshot struct {
 	// which for the common single-route-per-prefix case is a no-op). 0 is a
 	// legitimate value (it deserializes back to 0 under serde default), so
 	// omitempty only suppresses the wire byte for an explicit preference 0.
+	// Rust decodes this field as i32 and rejects negatives; the Go snapshot
+	// builder coerces out-of-range values into [0, 254] (#19464).
 	Preference int `json:"preference,omitempty"`
 	// MTU is the selected route's route-wide L3 MTU (RTAX_MTU). Zero means
 	// absent/unknown and imposes no extra constraint. An old helper would

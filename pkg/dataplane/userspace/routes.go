@@ -444,7 +444,7 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 				Discard:      route.Discard,
 				NextTable:    route.NextTable,
 				RulePriority: nextTableRulePriorities[route],
-				Preference:   route.Preference,
+				Preference:   coerceWireStaticRoutePreference("route.preference", route.Preference, route.HasPreference),
 				// #16614: a config-authored next-table static is a Junos
 				// route in this table (LPM + terminal target miss). Only
 				// rows that actually carry a leak target are marked; the
@@ -471,8 +471,9 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 				if len(nextHops) == 0 {
 					continue
 				}
+				warnQualifiedNextHopPreferences(tier.NextHops)
 				snap := base
-				snap.Preference = tier.Preference
+				snap.Preference = coerceWireStaticRoutePreference("route.preference", tier.Preference, false)
 				snap.metricTierOrder = tier.Metric
 				snap.NextHops = nextHops
 				addConfigSnapshot(snap)
@@ -1259,6 +1260,7 @@ func validateRouteSnapshotForWire(snap RouteSnapshot) (RouteSnapshot, bool) {
 			"family", snap.Family, "discard", snap.Discard)
 		return RouteSnapshot{}, false
 	}
+	snap.Preference = coerceWireStaticRoutePreference("route.preference", snap.Preference, false)
 	return snap, true
 }
 

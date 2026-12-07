@@ -363,6 +363,21 @@ type RoutingOptionsConfig struct {
 	InterfaceRoutesRibGroupV6 string // global interface-routes { rib-group inet6 <name>; }
 }
 
+// Static-route administrative distance bounds shared across strict-commit
+// schema validation, FRR staticd rendering (#12060), and the userspace FIB
+// wire coercion (#19464).
+const (
+	// DefaultStaticRoutePreference is the Junos default administrative distance
+	// for static routes (5).
+	DefaultStaticRoutePreference = 5
+	// MinStaticRoutePreference is the minimum strict-commit static/generate
+	// route preference accepted by FRR staticd (1).
+	MinStaticRoutePreference = 1
+	// MaxStaticRoutePreference is the maximum installable FRR static/generate
+	// route preference (254; 255 is FRR zebra's DISTANCE_INFINITY sentinel).
+	MaxStaticRoutePreference = 254
+)
+
 // DefaultGenerateRoutePreference is the Junos default administrative distance
 // for `routing-options generate route` (and aggregate) routes (#19270).
 // Keeping generate routes at 130 (instead of FRR staticd's omitted-distance
@@ -379,8 +394,8 @@ func EffectiveGenerateRoutePreference(preference int) int {
 	if preference <= 0 {
 		return DefaultGenerateRoutePreference
 	}
-	if preference > 254 {
-		return 254
+	if preference > MaxStaticRoutePreference {
+		return MaxStaticRoutePreference
 	}
 	return preference
 }
