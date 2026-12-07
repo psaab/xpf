@@ -245,7 +245,15 @@ HA mode does not do hitless restart.
 
 Between cycles it restores fw0 as the owner of every RG with the same
 verdict and the same `RESTORE_FW0_WAIT` / `RESTORE_FW0_BUDGET` knobs as the
-hard crash test (see "Restoring fw0 between phases" above).
+hard crash test (see "Restoring fw0 between phases" above). Each cycle verifies
+`fw0` owns all RGs before restarting, removes any stale ping log, waits
+boundedly for the tracked `ping` PID to exit before parsing, requires a single
+valid statistics summary with `transmitted == PING_COUNT` (failing closed on
+empty, unreadable, truncated, error-only, zero-transmitted, or over-received
+logs), and verifies that `systemctl restart xpfd` exited 0 and changed both
+`InvocationID` and `MainPID` with `ActiveState=active`, `SubState=running`, and
+`NRestarts=0` (`test/incus/restart-connectivity-lib.sh`,
+`test/incus/restart-connectivity-selftest.sh`, #19461).
 
 ### 6a. One-node RG-move soak (`make test-rg-move-soak`)
 

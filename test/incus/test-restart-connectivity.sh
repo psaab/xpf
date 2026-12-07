@@ -37,28 +37,48 @@ source "${SCRIPT_DIR}/cluster-env.sh"
 source "${SCRIPT_DIR}/deploy-lib.sh"
 # shellcheck source=test/incus/ha-assurance-lib.sh
 source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+# shellcheck source=test/incus/restart-connectivity-lib.sh
+source "${SCRIPT_DIR}/restart-connectivity-lib.sh"
 
 IPERF_TARGET="${IPERF_TARGET:-$IPERF_TARGET4}"
 RESTART_CYCLES="${RESTART_CYCLES:-3}"
 MAX_LOST_PINGS="${MAX_LOST_PINGS:-2}"       # allow 1-2 for VRRP transition
-PING_COUNT=40                                # pings per cycle (0.5s interval = 20s)
-PING_INTERVAL="0.5"
-PRE_RESTART_PINGS=6                          # pings before restart (3s)
-SETTLE_TIME="${SETTLE_TIME:-20}"             # seconds between cycles for cluster stabilization
+PING_COUNT="${PING_COUNT:-40}"              # pings per cycle (0.5s interval = 20s)
+PING_INTERVAL="${PING_INTERVAL:-0.5}"
+PING_REPLY_TIMEOUT="${PING_REPLY_TIMEOUT:-2}"
+PRE_RESTART_WAIT="${PRE_RESTART_WAIT:-3}"   # seconds of pre-restart pings (~6 probes)
+if [[ -z "${PING_WAIT_TIMEOUT+x}" ]]; then
+	if [[ "$PING_COUNT" =~ ^[1-9][0-9]{0,8}$ && "$PING_REPLY_TIMEOUT" =~ ^[1-9][0-9]{0,8}$ && "$PING_INTERVAL" =~ ^(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?$ ]]; then
+		PING_WAIT_TIMEOUT=$(restart_default_ping_wait_timeout "$PING_COUNT" "$PING_INTERVAL" "$PING_REPLY_TIMEOUT")
+	else
+		PING_WAIT_TIMEOUT=35
+	fi
+fi
+PING_WAIT_POLL="${PING_WAIT_POLL:-1}"
+SETTLE_TIME="${SETTLE_TIME:-20}"            # seconds between cycles for cluster stabilization
 
 PASS=0
 FAIL=0
 ERRORS=()
-PING_LOG="/tmp/xpf-restart-ping.log"
+PING_LOG="${PING_LOG:-/tmp/xpf-restart-ping-$$.log}"
+PING_PID_FILE="${PING_PID_FILE:-/tmp/xpf-restart-ping-$$.pid}"
+ACTIVE_PING_PID=""
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 die()   { echo "FATAL: $*" >&2; exit 2; }
 
+if ! knob_err=$(restart_validate_knobs \
+	"$IPERF_TARGET" "$RESTART_CYCLES" "$MAX_LOST_PINGS" \
+	"$PING_COUNT" "$PING_INTERVAL" "$PING_REPLY_TIMEOUT" \
+	"$PRE_RESTART_WAIT" "$PING_WAIT_TIMEOUT" "$PING_WAIT_POLL" "$SETTLE_TIME"); then
+	die "$knob_err"
+fi
+
 instance_running() {
 	local status
-	status=$(incus info "$1" 2>/dev/null | grep -o "RUNNING" || true)
+	status=$(incus info "$1" </dev/null 2>/dev/null | grep -o "RUNNING" || true)
 	[[ "$status" == "RUNNING" ]]
 }
 
@@ -80,9 +100,12 @@ cleanup() {
 	local rc=$?
 	trap - EXIT INT TERM
 	set +e
-	incus exec "$CLUSTER_LAN_HOST" -- pkill -9 ping 2>/dev/null || true
+	# Unconditionally stop via tracked PID or pidfile fallback so INT/TERM
+	# during restart_start_ping cannot leave an orphan remote ping running.
+	restart_stop_ping "$CLUSTER_LAN_HOST" "$ACTIVE_PING_PID" "$PING_PID_FILE" "$PING_LOG"
+	ACTIVE_PING_PID=""
 	# Ensure fw0 xpfd is running
-	incus exec "$FW0" -- systemctl start xpfd 2>/dev/null || true
+	incus exec "$FW0" -- systemctl start xpfd </dev/null 2>/dev/null || true
 	sleep 5 || true
 	# #18757: reset ManualFailover holds on both nodes and verify no Manual=yes remains.
 	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
@@ -102,7 +125,7 @@ for inst in "$FW0" "$FW1" "$CLUSTER_LAN_HOST"; do
 done
 
 for inst in "$FW0" "$FW1"; do
-	if ! incus exec "$inst" -- systemctl is-active --quiet xpfd 2>/dev/null; then
+	if ! incus exec "$inst" -- systemctl is-active --quiet xpfd </dev/null 2>/dev/null; then
 		die "xpfd not active on $inst"
 	fi
 done
@@ -116,11 +139,11 @@ else
 fi
 
 # Pre-warm ARP
-incus exec "$FW0" -- ping -c 1 -W 3 "$IPERF_TARGET" &>/dev/null || true
+incus exec "$FW0" -- ping -c 1 -W 3 -- "$IPERF_TARGET" </dev/null &>/dev/null || true
 sleep 1
 
 # Verify baseline connectivity
-if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$IPERF_TARGET" &>/dev/null; then
+if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 -- "$IPERF_TARGET" </dev/null &>/dev/null; then
 	pass "baseline connectivity OK ($IPERF_TARGET)"
 else
 	die "no baseline connectivity to $IPERF_TARGET from ${CLUSTER_LAN_HOST}"
@@ -133,36 +156,134 @@ total_lost=0
 for cycle in $(seq 1 "$RESTART_CYCLES"); do
 	info "Cycle ${cycle}/${RESTART_CYCLES}: restart xpfd on fw0 while pinging"
 
+	# Verify fw0 actually owns all RGs before restarting it (e.g. if a prior
+	# restore_fw0_primary failed), rather than restarting a standby node.
+	if ! fw0_is_primary; then
+		fail "cycle${cycle}: fw0 is not primary before restart"
+		continue
+	fi
+
 	# Clear stale sessions
-	incus exec "$FW0" -- cli -c "clear security flow session all" 2>/dev/null || true
+	incus exec "$FW0" -- cli -c "clear security flow session all" </dev/null 2>/dev/null || true
 	sleep 1
 
-	# Start continuous ping in background on lan-host
-	incus exec "$CLUSTER_LAN_HOST" -- bash -c \
-		"ping -c ${PING_COUNT} -i ${PING_INTERVAL} ${IPERF_TARGET} > ${PING_LOG} 2>&1 &"
-
-	# Wait for a few pings to succeed before restart (3s)
-	sleep 3
-
-	# Restart xpfd on fw0
-	incus exec "$FW0" -- systemctl restart xpfd 2>/dev/null || true
-
-	# Wait for ping to finish (~22s total ping time minus 3s pre-restart + 5s buffer)
-	sleep 22
-
-	# Parse ping results
-	ping_output=$(incus exec "$CLUSTER_LAN_HOST" -- cat "$PING_LOG" 2>/dev/null || true)
-	transmitted=$(echo "$ping_output" | grep -oP '\d+ packets transmitted' | grep -oP '^\d+' || echo "0")
-	received=$(echo "$ping_output" | grep -oP '\d+ received' | grep -oP '^\d+' || echo "0")
-	lost=$((transmitted - received))
-	loss_pct=$(echo "$ping_output" | grep -oP '\d+(\.\d+)?% packet loss' | grep -oP '^[0-9.]+' || echo "100")
-
-	if [[ "$lost" -le "$MAX_LOST_PINGS" ]]; then
-		pass "cycle${cycle}: ${received}/${transmitted} received, ${lost} lost (${loss_pct}% loss, max allowed: ${MAX_LOST_PINGS})"
+	# Record pre-restart xpfd identity on fw0 (#19461).
+	pre_inv=""
+	pre_pid=""
+	pre_active=""
+	pre_sub=""
+	pre_err=""
+	if pre_state=$(restart_read_unit_state "$FW0" xpfd); then
+		read -r _ pre_inv pre_pid pre_active pre_sub _ <<<"$pre_state"
+		if [[ "$pre_active" != "active" || "$pre_sub" != "running" ]]; then
+			pre_err="xpfd not active/running on ${FW0} before restart (ActiveState=${pre_active}, SubState=${pre_sub}, MainPID=${pre_pid})"
+		elif [[ -z "$pre_inv" || "$pre_inv" == "-" || ! "$pre_pid" =~ ^[1-9][0-9]{0,8}$ ]]; then
+			pre_err="incomplete pre-restart xpfd identity on ${FW0} (InvocationID=${pre_inv}, MainPID=${pre_pid})"
+		fi
 	else
-		fail "cycle${cycle}: ${received}/${transmitted} received, ${lost} lost (${loss_pct}% loss, max allowed: ${MAX_LOST_PINGS})"
+		pre_err="${pre_state#ERR }"
 	fi
-	total_lost=$((total_lost + lost))
+
+	if [[ -n "$pre_err" ]]; then
+		fail "cycle${cycle}: cannot verify pre-restart xpfd state (${pre_err})"
+	elif ! ping_start_out=$(restart_start_ping \
+		"$CLUSTER_LAN_HOST" "$PING_COUNT" "$PING_INTERVAL" "$PING_REPLY_TIMEOUT" \
+		"$IPERF_TARGET" "$PING_LOG" "$PING_PID_FILE"); then
+		fail "cycle${cycle}: ${ping_start_out#ERR }"
+	else
+		read -r _ ping_pid <<<"$ping_start_out"
+		ACTIVE_PING_PID="$ping_pid"
+
+		# Wait for a few pings to succeed before restart
+		sleep "$PRE_RESTART_WAIT"
+
+		# Restart xpfd on fw0 without discarding exit status or stderr (#19461).
+		restart_rc=0
+		restart_err=""
+		if restart_err=$(incus exec "$FW0" -- systemctl restart xpfd </dev/null 2>&1); then
+			restart_rc=0
+		else
+			restart_rc=$?
+		fi
+		restart_err=$(restart_sanitize_oneline "$restart_err" 140)
+
+		# Wait boundedly for the exact ping PID to exit before reading PING_LOG.
+		# On any wait/poll failure, stop the remote ping before clearing ACTIVE_PING_PID.
+		ping_wait_ok=1
+		ping_wait_err=""
+		if ! ping_wait_out=$(restart_wait_ping_exit \
+			"$CLUSTER_LAN_HOST" "$ping_pid" "$PING_WAIT_TIMEOUT" "$PING_WAIT_POLL"); then
+			ping_wait_ok=0
+			ping_wait_err="${ping_wait_out#ERR }"
+			restart_stop_ping "$CLUSTER_LAN_HOST" "$ping_pid" "$PING_PID_FILE" "$PING_LOG"
+		fi
+		ACTIVE_PING_PID=""
+
+		# Attest that xpfd actually restarted cleanly (new InvocationID, new MainPID,
+		# ActiveState=active, SubState=running, and NRestarts=0).
+		restart_ok=1
+		restart_fail_reason=""
+		if post_state=$(restart_read_unit_state "$FW0" xpfd); then
+			read -r _ post_inv post_pid post_active post_sub post_nrestarts <<<"$post_state"
+			if ! trans_out=$(restart_verify_transition \
+				"$pre_inv" "$pre_pid" "$pre_active" "$pre_sub" \
+				"$post_inv" "$post_pid" "$post_active" "$post_sub" "$post_nrestarts" \
+				"$restart_rc" "$restart_err"); then
+				restart_ok=0
+				restart_fail_reason="${trans_out#ERR }"
+			fi
+		else
+			restart_ok=0
+			if (( restart_rc != 0 )); then
+				restart_fail_reason="systemctl restart xpfd failed (rc=${restart_rc}${restart_err:+: ${restart_err}}); post-restart check: ${post_state#ERR }"
+			else
+				restart_fail_reason="post-restart xpfd check failed: ${post_state#ERR }"
+			fi
+		fi
+
+		# Read and strictly parse PING_LOG (fail-closed on unreadable, empty, truncated, or invalid summary).
+		ping_parse_ok=0
+		ping_fail_reason=""
+		transmitted=0
+		received=0
+		lost=0
+		loss_pct=""
+		if (( ping_wait_ok == 0 )); then
+			ping_fail_reason="$ping_wait_err"
+		else
+			if ping_output=$(restart_read_ping_log "$CLUSTER_LAN_HOST" "$PING_LOG" 2>&1); then
+				if parse_out=$(restart_parse_ping_summary "$ping_output" "$PING_COUNT"); then
+					read -r _ transmitted received lost loss_pct <<<"$parse_out"
+					ping_parse_ok=1
+				else
+					ping_fail_reason="${parse_out#ERR }"
+				fi
+			else
+				ping_log_err=$(restart_sanitize_oneline "$ping_output" 140)
+				ping_fail_reason="unable to read ping log ${PING_LOG}: ${ping_log_err:-read failed}"
+			fi
+		fi
+
+		restart_cleanup_ping_files "$CLUSTER_LAN_HOST" "$PING_PID_FILE" "$PING_LOG"
+
+		if (( ping_parse_ok == 1 )); then
+			total_lost=$((total_lost + lost))
+		fi
+
+		if (( restart_ok == 0 )); then
+			if (( ping_parse_ok == 1 )); then
+				fail "cycle${cycle}: xpfd restart verification failed (${restart_fail_reason}); ping ${received}/${transmitted} received, ${lost} lost (${loss_pct}% loss)"
+			else
+				fail "cycle${cycle}: xpfd restart verification failed (${restart_fail_reason}); ping invalid (${ping_fail_reason})"
+			fi
+		elif (( ping_parse_ok == 0 )); then
+			fail "cycle${cycle}: ping failed closed (${ping_fail_reason})"
+		elif (( lost <= 10#$MAX_LOST_PINGS )); then
+			pass "cycle${cycle}: ${received}/${transmitted} received, ${lost} lost (${loss_pct}% loss, max allowed: ${MAX_LOST_PINGS})"
+		else
+			fail "cycle${cycle}: ${received}/${transmitted} received, ${lost} lost (${loss_pct}% loss, max allowed: ${MAX_LOST_PINGS})"
+		fi
+	fi
 
 	# Wait for cluster to stabilize before next cycle
 	sleep "$SETTLE_TIME"
@@ -174,7 +295,7 @@ for cycle in $(seq 1 "$RESTART_CYCLES"); do
 	fi
 
 	# Pre-warm ARP for next cycle
-	incus exec "$FW0" -- ping -c 1 -W 3 "$IPERF_TARGET" &>/dev/null || true
+	incus exec "$FW0" -- ping -c 1 -W 3 -- "$IPERF_TARGET" </dev/null &>/dev/null || true
 	sleep 1
 done
 
@@ -183,14 +304,14 @@ done
 info "Final health checks"
 
 for inst in "$FW0" "$FW1"; do
-	if incus exec "$inst" -- systemctl is-active --quiet xpfd 2>/dev/null; then
+	if incus exec "$inst" -- systemctl is-active --quiet xpfd </dev/null 2>/dev/null; then
 		pass "final: xpfd active on $inst"
 	else
 		fail "final: xpfd not active on $inst"
 	fi
 done
 
-if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$IPERF_TARGET" &>/dev/null; then
+if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 -- "$IPERF_TARGET" </dev/null &>/dev/null; then
 	pass "final: connectivity OK"
 else
 	fail "final: connectivity lost"

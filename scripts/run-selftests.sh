@@ -248,6 +248,9 @@ test/incus/newflow-ceiling-harness.sh
 test/incus/stress-failover-lib.sh
 test/incus/test-stress-failover.sh
 test/incus/stress-failover-selftest.sh
+test/incus/restart-connectivity-lib.sh
+test/incus/test-restart-connectivity.sh
+test/incus/restart-connectivity-selftest.sh
 test/incus/mouse-elephant-lib.sh
 test/incus/mouse-elephant-selftest.sh
 scripts/harness-census.sh
@@ -614,6 +617,9 @@ run_bash test/incus/private-rg-selftest.sh
 # fake Incus/make/sleep with abort, TERM, Ctrl-C-under-tee cleanup, journal,
 # config, readiness, and two-node guards.
 run_bash test/incus/private-rg-fullcycle-selftest.sh
+# #19461: fail-closed ping-summary parser, bounded ping exit wait, and systemd
+# InvocationID/MainPID restart attestation for test-restart-connectivity.sh.
+run_bash test/incus/restart-connectivity-selftest.sh
 # #9531: the wire deny-gate verdict matrices. Hermetic — each --selftest
 # drives its script's shared verdict core (counts in, WIRE_GATE line out)
 # with no cluster, no lock; the live probe→capture→verdict path is proven

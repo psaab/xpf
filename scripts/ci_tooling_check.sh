@@ -143,6 +143,9 @@ test/incus/newflow-ceiling-harness.sh
 test/incus/stress-failover-lib.sh
 test/incus/test-stress-failover.sh
 test/incus/stress-failover-selftest.sh
+test/incus/restart-connectivity-lib.sh
+test/incus/test-restart-connectivity.sh
+test/incus/restart-connectivity-selftest.sh
 test/incus/mouse-elephant-lib.sh
 test/incus/mouse-elephant-selftest.sh
 scripts/harness-census.sh
