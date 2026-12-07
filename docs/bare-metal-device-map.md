@@ -393,7 +393,12 @@ if present. Loading rescue does not delete the saved file.
 account/key/sshd reconciliation has not finished; `credential-apply-failed`
 means import succeeded but that reconcile did not converge. `import-failed`
 means the file could not be read/parsed/committed or was rejected by the
-device-map preflight.
+device-map preflight. `db-compile-failed` means a previously committed active
+config DB failed to compile (forcing fail-closed bootstrap mode, even if
+expired commit-confirmed recovery rolled back on disk); `db-absent-with-history`
+means the active config DB is absent while rollback/recovery history survives
+(or a factory reset is pending), suppressing day-0 import in fail-closed
+bootstrap mode.
 
 On an HA node, a rescue that adds the clustered topology cannot be committed
 live from this fallback because xpfd has no boot-constructed cluster runtime.
@@ -403,11 +408,14 @@ then start xpfd. The restart imports the clustered config and constructs the
 HA runtime from it. Do not weaken the runtime topology gate to make rescue
 commit in place.
 
-`bootstrap_import_failed` is true for `import-failed` and
-`credential-apply-failed`. Neither state forces a 503: the box remains
-reachable, and surfacing the cause is the goal. A real import failure emits a
-`BOOTSTRAP_IMPORT_FAILED` event; credential-apply detail remains in the
-daemon journal.
+`bootstrap_import_failed` is true for `import-failed`,
+`credential-apply-failed`, `db-compile-failed`, and `db-absent-with-history`.
+None of those states forces a 503 on `/health`: `import-failed`,
+`db-compile-failed`, and `db-absent-with-history` leave the box reachable in
+the lifeline-safe bootstrap state for repair and emit a
+`BOOTSTRAP_IMPORT_FAILED` event, while `credential-apply-failed` means the
+imported configuration is active (configured access may be incomplete, with
+reconcile detail remaining in the daemon journal).
 
 `show system bootstrap-import` renders the same recorded snapshot through
 `pkg/bootstrapshow`, shared by the in-process console CLI and the gRPC

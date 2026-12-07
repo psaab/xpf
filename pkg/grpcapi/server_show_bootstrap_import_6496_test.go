@@ -65,6 +65,8 @@ func TestShowTextBootstrapImportMatchesTheSharedRenderer(t *testing.T) {
 		{Status: bootstrapshow.StatusNoConfig, UnixSec: 1755792000},
 		{Status: bootstrapshow.StatusLoadedDB, UnixSec: 1755792000},
 		{Status: bootstrapshow.StatusFailed, Error: "boom", UnixSec: 1755792000, Failed: true},
+		{Status: bootstrapshow.StatusDBCompileFailed, Error: "compile failed", UnixSec: 1755792000, Failed: true},
+		{Status: bootstrapshow.StatusDBAbsentWithHistory, Error: "active db absent", UnixSec: 1755792000, Failed: true},
 		{},
 	} {
 		s := NewServer("127.0.0.1:0", Config{

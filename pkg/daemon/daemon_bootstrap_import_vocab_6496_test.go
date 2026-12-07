@@ -30,6 +30,8 @@ func TestEveryRecordableStatusIsRenderable(t *testing.T) {
 		bootstrapImportPending,
 		bootstrapImportCredentialFailed,
 		bootstrapImportFailed,
+		bootstrapImportDBCompileFailed,
+		bootstrapImportDBAbsentWithHistory,
 	}
 	for _, st := range recordable {
 		var b bytes.Buffer
@@ -68,6 +70,14 @@ func TestFailedFlagTracksTheFailedStatusOnly(t *testing.T) {
 	d.recordBootstrapImport(bootstrapImportCredentialFailed, "credential failure")
 	if got := d.BootstrapImportSnapshot(); !got.Failed {
 		t.Error("credential-apply-failed must report Failed")
+	}
+	d.recordBootstrapImport(bootstrapImportDBCompileFailed, "compile error")
+	if got := d.BootstrapImportSnapshot(); !got.Failed || got.Error != "compile error" {
+		t.Errorf("db-compile-failed snapshot = %+v, want Failed=true with recorded detail", got)
+	}
+	d.recordBootstrapImport(bootstrapImportDBAbsentWithHistory, "active db absent")
+	if got := d.BootstrapImportSnapshot(); !got.Failed || got.Error != "active db absent" {
+		t.Errorf("db-absent-with-history snapshot = %+v, want Failed=true with recorded detail", got)
 	}
 }
 

@@ -466,7 +466,7 @@ Bootstrap configuration import:
   The box is in the lifeline-safe bootstrap state; ...
 ```
 
-The seven status values are `ok` (the text config was imported and committed,
+The nine status values are `ok` (the text config was imported and committed,
 and the initial host-credential reconciliation succeeded),
 `credential-apply-pending` (import succeeded but initial host credentials are
 still being applied), `credential-apply-failed` (import committed but that
@@ -474,16 +474,24 @@ reconciliation did not converge), `loaded-from-db` (an active config was already
 present, so no file import was attempted — the normal steady-state boot),
 `no-config` (nothing to import: the expected factory boot), `rescue-fallback`
 (a saved rescue file validated in a never-committed empty state but was not
-installed; an operator must explicitly run `load rescue`), and `import-failed`
+installed; an operator must explicitly run `load rescue`), `import-failed`
 (a file could not be read, parsed, committed, or survived the device-map strand
-preflight, or the loader rejected a medium at commit-check).
+preflight, or the loader rejected a medium at commit-check), `db-compile-failed`
+(a previously committed active config DB failed to compile and the daemon
+entered fail-closed bootstrap mode, including when expired commit-confirmed
+recovery healed the DB on disk while keeping this boot fail-closed), and
+`db-absent-with-history` (the active config DB is absent while rollback/recovery
+history survives or a factory reset is pending, so stale day-0 import was
+suppressed and the daemon entered fail-closed bootstrap mode).
 
-`import-failed` is INFORMATIONAL, not a fault state: the box is still
-reachable, so neither this command nor `/health` treats it as a reason to pull
-the box. It emits a `BOOTSTRAP_IMPORT_FAILED` event. `credential-apply-failed`
-is also informational and does not force a health 503; it means the imported
-configuration is active but configured access may be incomplete. Its specific
-reconcile error remains in the daemon journal.
+`import-failed`, `db-compile-failed`, and `db-absent-with-history` all set
+`bootstrap_import_failed: true`, emit a `BOOTSTRAP_IMPORT_FAILED` event, and
+render fail-closed remediation guidance on `show system bootstrap-import`. They
+are non-fatal on `/health` (HTTP 200): the box remains reachable in the
+lifeline-safe bootstrap state for repair. `credential-apply-failed` also sets
+`bootstrap_import_failed: true` without forcing a health 503; it means the
+imported configuration is active but configured access may be incomplete, and
+its specific reconcile error remains in the daemon journal.
 
 The same status is on the loopback REST probe for scripted checks:
 

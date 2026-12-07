@@ -45,7 +45,38 @@ const (
 	// bootstrapImportFailed: a text config file was present but could not be
 	// read/parsed/committed (or was rejected by the device-map preflight).
 	bootstrapImportFailed = bootstrapshow.StatusFailed
+	// bootstrapImportDBCompileFailed: a previously committed active config DB
+	// failed to compile (#1960/#19415), forcing fail-closed bootstrap mode
+	// (including when #9884 expired-confirm recovery rolled back on disk).
+	bootstrapImportDBCompileFailed = bootstrapshow.StatusDBCompileFailed
+	// bootstrapImportDBAbsentWithHistory: active config DB is absent while
+	// rollback/recovery markers survive (#10297/#19415), or a factory reset is
+	// pending; day-0 import was suppressed and boot failed closed.
+	bootstrapImportDBAbsentWithHistory = bootstrapshow.StatusDBAbsentWithHistory
 )
+
+func isBootstrapImportFailedStatus(status string) bool {
+	switch status {
+	case bootstrapImportFailed,
+		bootstrapImportCredentialFailed,
+		bootstrapImportDBCompileFailed,
+		bootstrapImportDBAbsentWithHistory:
+		return true
+	default:
+		return false
+	}
+}
+
+func emitsBootstrapImportFailedEvent(status string) bool {
+	switch status {
+	case bootstrapImportFailed,
+		bootstrapImportDBCompileFailed,
+		bootstrapImportDBAbsentWithHistory:
+		return true
+	default:
+		return false
+	}
+}
 
 // BootstrapImport is a snapshot of the day-0 / bootstrap config-import
 // outcome (#4184). Consumed by /health and `show system bootstrap-import`.
@@ -53,8 +84,9 @@ type BootstrapImport struct {
 	Status  string // a bootstrapImport* constant ("" until recorded)
 	Error   string // safe detail for a failed outcome
 	UnixSec int64  // when the latest outcome transition was recorded
-	// Failed is true for import or initial credential-apply failure. The
-	// expected factory no-config state is NOT failed, so health stays healthy.
+	// Failed is true for a fail-closed DB load, text import, or initial
+	// credential-apply failure. The expected factory no-config state is NOT
+	// failed, so health stays healthy.
 	Failed bool
 }
 
@@ -68,7 +100,7 @@ func (d *Daemon) recordBootstrapImport(status, detail string) {
 	d.bootstrapImportUnixSec = time.Now().Unix()
 	d.bootstrapMu.Unlock()
 
-	if status != bootstrapImportFailed {
+	if !emitsBootstrapImportFailedEvent(status) {
 		return
 	}
 	// Emit a durable, in-band event so `monitor`/event-stream subscribers and
@@ -112,8 +144,7 @@ func (d *Daemon) BootstrapImportSnapshot() BootstrapImport {
 		Status:  d.bootstrapImportStatus,
 		Error:   d.bootstrapImportError,
 		UnixSec: d.bootstrapImportUnixSec,
-		Failed: d.bootstrapImportStatus == bootstrapImportFailed ||
-			d.bootstrapImportStatus == bootstrapImportCredentialFailed,
+		Failed:  isBootstrapImportFailedStatus(d.bootstrapImportStatus),
 	}
 }
 

@@ -54,15 +54,25 @@ const (
 	// never-committed empty state; it is not active until explicitly loaded.
 	// The daemon remains in bootstrap/lifeline mode.
 	StatusRescueFallback = "rescue-fallback"
+	// StatusDBCompileFailed: a previously committed active config DB was
+	// present on disk but failed to compile (#1960/#19415), including when
+	// expired commit-confirmed recovery (#9884) rolled back on disk while this
+	// boot stayed fail-closed in bootstrap/lifeline mode.
+	StatusDBCompileFailed = "db-compile-failed"
+	// StatusDBAbsentWithHistory: the active config DB is absent while
+	// rollback/recovery markers survive (#10297/#19415), or a factory reset is
+	// pending. Day-0 import was suppressed and the daemon entered fail-closed
+	// bootstrap/lifeline mode.
+	StatusDBAbsentWithHistory = "db-absent-with-history"
 )
 
 // Snapshot is the recorded outcome. It mirrors daemon.BootstrapImport
 // without importing pkg/daemon (which imports both show paths).
 type Snapshot struct {
 	Status  string // a Status* constant; "" when the decision has not been reached yet
-	Error   string // safe detail for an import or initial credential-apply failure
+	Error   string // safe detail for a boot load, import, or initial credential-apply failure
 	UnixSec int64  // when the outcome was last updated
-	Failed  bool   // true for a text-import or initial credential-apply failure
+	Failed  bool   // true for a fail-closed DB load, text-import, or initial credential-apply failure
 }
 
 // explain returns the operator-facing meaning of a status. An UNKNOWN status
@@ -90,6 +100,13 @@ func explain(status string) string {
 			"offline promotion"
 	case StatusFailed:
 		return "a configuration could NOT be applied — see Error below"
+	case StatusDBCompileFailed:
+		return "the previously committed configuration DB failed to compile; " +
+			"the daemon entered fail-closed bootstrap mode — see Error below"
+	case StatusDBAbsentWithHistory:
+		return "the active configuration DB is absent while rollback/recovery history " +
+			"survives (or a factory reset is pending); day-0 import was suppressed and " +
+			"the daemon entered fail-closed bootstrap mode — see Error below"
 	case "":
 		return "the daemon has not yet reached the boot-time import decision"
 	default:
@@ -129,12 +146,26 @@ func Render(w io.Writer, s Snapshot) {
 	// dressed up as one.
 	if s.Failed {
 		fmt.Fprintln(w, "")
-		if s.Status == StatusCredentialFailed {
+		switch s.Status {
+		case StatusCredentialFailed:
 			fmt.Fprintln(w, "  The day-0 configuration was imported, but host credentials")
 			fmt.Fprintln(w, "  did not converge; configured access may be incomplete.")
 			fmt.Fprintln(w, "  Inspect the daemon journal, fix the cause, then re-apply")
 			fmt.Fprintln(w, "  or commit the configuration.")
-		} else {
+		case StatusDBCompileFailed:
+			fmt.Fprintln(w, "  The box is in the lifeline-safe fail-closed bootstrap state;")
+			fmt.Fprintln(w, "  interface/dataplane takeover is suppressed and live non-management")
+			fmt.Fprintln(w, "  host addresses are fenced. Fix the configuration from this CLI")
+			fmt.Fprintln(w, "  and run 'commit confirmed' (or roll back to a working revision),")
+			fmt.Fprintln(w, "  or repair/remove the on-disk config DB.")
+		case StatusDBAbsentWithHistory:
+			fmt.Fprintln(w, "  The box is in the lifeline-safe fail-closed bootstrap state;")
+			fmt.Fprintln(w, "  stale day-0 text-config import and interface/dataplane takeover")
+			fmt.Fprintln(w, "  are suppressed to preserve surviving rollback/recovery state.")
+			fmt.Fprintln(w, "  Recover explicitly from rollback history ('rollback N' then")
+			fmt.Fprintln(w, "  'commit confirmed'), commit a valid configuration from this CLI,")
+			fmt.Fprintln(w, "  or complete any pending factory reset.")
+		default:
 			fmt.Fprintln(w, "  The box is in the lifeline-safe bootstrap state; the running")
 			fmt.Fprintln(w, "  configuration is NOT the one on the day-0 medium. Fix the cause")
 			fmt.Fprintln(w, "  above, then either commit the corrected configuration from this")

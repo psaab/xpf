@@ -493,6 +493,92 @@ func TestHealthHandler_BootstrapImportNoConfigNotFailed(t *testing.T) {
 	}
 }
 
+// TestHealthHandler_ReportsFailClosedBootStatuses_19415 is the /health JSON
+// serialization and #5031 redaction contract test for #19415 fail-closed DB
+// load statuses (db-compile-failed, db-absent-with-history) plus loaded-from-db.
+// Live-daemon end-to-end RED-on-revert coverage driving Store.Load ->
+// loadAndBootstrapConfig -> apiServerConfig -> /health lives in
+// pkg/daemon/hb165_bootstrap_batch_test.go.
+func TestHealthHandler_ReportsFailClosedBootStatuses_19415(t *testing.T) {
+	const secretSentinel = "secret-should-not-leak-19415"
+	cases := []struct {
+		name       string
+		snap       BootstrapImportSnapshot
+		wantStatus string
+		wantFailed bool
+	}{
+		{
+			name: "db-compile-failed",
+			snap: BootstrapImportSnapshot{
+				Status:  "db-compile-failed",
+				Error:   "compile config: " + secretSentinel,
+				UnixSec: 1_700_000_000,
+				Failed:  true,
+			},
+			wantStatus: "db-compile-failed",
+			wantFailed: true,
+		},
+		{
+			name: "db-absent-with-history",
+			snap: BootstrapImportSnapshot{
+				Status:  "db-absent-with-history",
+				Error:   "active config DB is absent: " + secretSentinel,
+				UnixSec: 1_700_000_000,
+				Failed:  true,
+			},
+			wantStatus: "db-absent-with-history",
+			wantFailed: true,
+		},
+		{
+			name: "loaded-from-db-positive-control",
+			snap: BootstrapImportSnapshot{
+				Status:  "loaded-from-db",
+				UnixSec: 1_700_000_000,
+				Failed:  false,
+			},
+			wantStatus: "loaded-from-db",
+			wantFailed: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{
+				bootstrapImportFn: func() BootstrapImportSnapshot { return tc.snap },
+			}
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", "/health", nil)
+			s.healthHandler(rr, req)
+
+			if rr.Code != 200 {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if strings.Contains(rr.Body.String(), secretSentinel) {
+				t.Fatalf("/health leaked bootstrap error detail: %s", rr.Body.String())
+			}
+			var resp Response
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			data, ok := resp.Data.(map[string]any)
+			if !ok {
+				t.Fatalf("data = %T, want map", resp.Data)
+			}
+			if st, _ := data["bootstrap_import_status"].(string); st != tc.wantStatus {
+				t.Errorf("bootstrap_import_status = %q, want %q", st, tc.wantStatus)
+			}
+			if failed, _ := data["bootstrap_import_failed"].(bool); failed != tc.wantFailed {
+				t.Errorf("bootstrap_import_failed = %v, want %v", failed, tc.wantFailed)
+			}
+			if _, present := data["bootstrap_import_error"]; present {
+				t.Error("bootstrap_import_error must be absent from unauthenticated /health (#5031)")
+			}
+			if ts, _ := data["bootstrap_import_unix"].(float64); ts == 0 {
+				t.Error("bootstrap_import_unix should be populated")
+			}
+		})
+	}
+}
+
 // TestHealthHandler_RollbackHistoryHealthy pins the complementary half:
 // with the fn wired and reporting healthy, the field is present and false.
 func TestHealthHandler_RollbackHistoryHealthy(t *testing.T) {

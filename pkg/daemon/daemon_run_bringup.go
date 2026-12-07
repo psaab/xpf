@@ -411,7 +411,8 @@ func (d *Daemon) loadAndBootstrapConfig() (bool, error) {
 	absentActiveWithHistory := false
 	rescueFallback := false
 	firstCommitTeardownOwed := false
-	switch loadErr := d.store.Load(); classifyLoadError(loadErr) {
+	loadErr := d.store.Load()
+	switch classifyLoadError(loadErr) {
 	case loadFatalUnreadable:
 		// Point recovery at the actual unreadable artifact — the config
 		// DB under .configdb/, NOT the text config file (Copilot).
@@ -507,15 +508,38 @@ func (d *Daemon) loadAndBootstrapConfig() (bool, error) {
 		} else {
 			d.recordBootstrapImport(bootstrapImportPending, "")
 		}
+	} else if configCompileFailed {
+		// #19415: a previously committed active DB that failed to compile
+		// forces fail-closed bootstrap mode (#1960), including when #9884
+		// expired-confirm recovery healed ActiveConfig() on disk while
+		// returning ErrConfigCompile. Never record no-config or loaded-from-db.
+		detail := ""
+		if loadErr != nil {
+			detail = loadErr.Error()
+		}
+		if d.store.ActiveConfig() != nil {
+			detail = fmt.Sprintf("%s (expired commit-confirmed rollback healed the active DB on disk, "+
+				"but this boot remained fail-closed in bootstrap mode)", detail)
+		}
+		d.recordBootstrapImport(bootstrapImportDBCompileFailed, detail)
+	} else if absentActiveWithHistory {
+		// #19415: active.json disappeared while rollback/recovery markers
+		// survive (#10297), or a factory reset is pending; day-0 import was
+		// suppressed and boot failed closed. Never record factory no-config.
+		detail := ""
+		if loadErr != nil {
+			detail = loadErr.Error()
+		}
+		d.recordBootstrapImport(bootstrapImportDBAbsentWithHistory, detail)
 	} else if rescueFallback {
 		d.recordBootstrapImport(bootstrapImportRescueFallback, "")
-	} else if d.store.ActiveConfig() != nil {
+	} else if !firstCommitTeardownOwed && d.store.ActiveConfig() != nil {
 		slog.Info("configuration loaded from db")
 		d.recordBootstrapImport(bootstrapImportLoadedDB, "")
 	} else {
-		// No DB config and bootstrap-from-file suppressed (e.g. a present
-		// committed config that failed to compile, #1960). Record no-config
-		// so /health reflects that no active config is installed.
+		// No committed active config and day-0 import suppressed for a
+		// non-error never-committed state (e.g. #12155 durable first-commit
+		// rollback teardown still pending cleanup).
 		d.recordBootstrapImport(bootstrapImportNoConfig, "")
 	}
 

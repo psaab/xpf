@@ -45,12 +45,13 @@ func (s *Server) healthHandler(w http.ResponseWriter, _ *http.Request) {
 			return
 		}
 	}
-	// #4184: surface the day-0 / bootstrap config-import outcome. This is a
-	// non-fatal field (like rollback_history_degraded): a failed import leaves
-	// the box in the lifeline-safe bootstrap state, so it does NOT force a 503
-	// — the point is visibility of "why didn't my config apply" beyond a
-	// single boot-time journald WARN. The factory no-config state reports
-	// bootstrap_import_status without bootstrap_import_failed set.
+	// #4184/#19415: surface the boot-time config-load / day-0 import outcome.
+	// This is a non-fatal field (like rollback_history_degraded): a failed
+	// import or fail-closed DB load leaves the box in the lifeline-safe
+	// bootstrap state, so it does NOT force a 503 — the point is visibility of
+	// why the config did not apply beyond a boot-time journald WARN/ERROR. The
+	// genuine factory no-config state reports bootstrap_import_status without
+	// bootstrap_import_failed set.
 	if s.bootstrapImportFn != nil {
 		b := s.bootstrapImportFn()
 		if b.Status != "" {

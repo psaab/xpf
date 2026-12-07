@@ -57,6 +57,8 @@ func TestConsoleBootstrapImportMatchesTheSharedRenderer(t *testing.T) {
 		{Status: bootstrapshow.StatusPending, UnixSec: 1755792000},
 		{Status: bootstrapshow.StatusCredentialFailed, Error: "credential failure", UnixSec: 1755792000, Failed: true},
 		{Status: bootstrapshow.StatusFailed, Error: "boom", UnixSec: 1755792000, Failed: true},
+		{Status: bootstrapshow.StatusDBCompileFailed, Error: "compile failed", UnixSec: 1755792000, Failed: true},
+		{Status: bootstrapshow.StatusDBAbsentWithHistory, Error: "active db absent", UnixSec: 1755792000, Failed: true},
 		{},
 	} {
 		c := &CLI{}

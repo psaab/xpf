@@ -25,6 +25,8 @@ func TestEveryStatusRendersItsOwnMeaning(t *testing.T) {
 		{StatusCredentialFailed, "credential-apply-failed"},
 		{StatusFailed, "import-failed"},
 		{StatusRescueFallback, "rescue-fallback"},
+		{StatusDBCompileFailed, "db-compile-failed"},
+		{StatusDBAbsentWithHistory, "db-absent-with-history"},
 	}
 	seen := map[string]string{}
 	for _, c := range cases {
@@ -182,5 +184,67 @@ func TestZeroTimestampIsOmittedNotRenderedAsEpoch(t *testing.T) {
 	}
 	if strings.Contains(out, "Recorded:") {
 		t.Errorf("no Recorded line should appear without a timestamp:\n%s", out)
+	}
+}
+
+// #19415: fail-closed DB load states must render actionable fail-closed
+// remediation and error details, and MUST NEVER render factory-boot or
+// day-0 medium messaging.
+func TestFailClosedDBStatusesRenderRemediationNotFactoryBoot_19415(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         string
+		detail         string
+		wantSubstrings []string
+	}{
+		{
+			name:   "db-compile-failed",
+			status: StatusDBCompileFailed,
+			detail: `compile config: config DB present but does not compile: apply-groups: group "badgroup" not defined`,
+			wantSubstrings: []string{
+				"Status:   db-compile-failed",
+				"failed to compile",
+				"lifeline-safe fail-closed bootstrap state",
+				"commit confirmed",
+				`group "badgroup" not defined`,
+			},
+		},
+		{
+			name:   "db-absent-with-history",
+			status: StatusDBAbsentWithHistory,
+			detail: "active config DB is absent while rollback history survives",
+			wantSubstrings: []string{
+				"Status:   db-absent-with-history",
+				"rollback/recovery history",
+				"lifeline-safe fail-closed bootstrap state",
+				"rollback N",
+				"active config DB is absent while rollback history survives",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := render(Snapshot{
+				Status:  tc.status,
+				Error:   tc.detail,
+				UnixSec: 1755792000,
+				Failed:  true,
+			})
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(out, want) {
+					t.Errorf("status %q missing %q in output:\n%s", tc.status, want, out)
+				}
+			}
+			for _, forbidden := range []string{
+				"factory boot",
+				"expected, not a failure",
+				"day-0 medium",
+				"unrecognized status",
+			} {
+				if strings.Contains(out, forbidden) {
+					t.Errorf("status %q must NOT contain %q:\n%s", tc.status, forbidden, out)
+				}
+			}
+		})
 	}
 }

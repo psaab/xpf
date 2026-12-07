@@ -140,10 +140,10 @@ type CompileHealthSnapshot struct {
 // callback returning this; /health surfaces the day-0 config-import outcome so
 // a failed bootstrap import is visible beyond a single journald WARN.
 type BootstrapImportSnapshot struct {
-	Status  string // "ok" | "loaded-from-db" | "rescue-fallback" | "no-config" | "credential-apply-pending" | "credential-apply-failed" | "import-failed" | ""
-	Error   string // detail when Status reports an apply failure
+	Status  string // "ok" | "loaded-from-db" | "rescue-fallback" | "no-config" | "credential-apply-pending" | "credential-apply-failed" | "import-failed" | "db-compile-failed" | "db-absent-with-history" | ""
+	Error   string // detail when Status reports a boot load or apply failure
 	UnixSec int64
-	Failed  bool // true for an import or initial credential-apply failure
+	Failed  bool // true for a fail-closed DB load, import, or initial credential-apply failure
 }
 
 // BinaryUpgradeStatusSnapshot mirrors the durable postinst result without
