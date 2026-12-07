@@ -92,10 +92,10 @@ func ValidateBGPClusterID(raw string) error {
 	if trimmed == "" {
 		return fmt.Errorf("missing value (expected a BGP cluster-id: an IPv4 dotted-quad like 10.0.0.1, or an integer 1..4294967295)")
 	}
-	// Strict-validator contract: validClusterID in pkg/frr parses the
-	// RAW string (net.ParseIP / ParseUint, no trim), so a padded value
-	// this validator trimmed would be committed and then silently
-	// omitted from frr.conf — the route reflector falls back to its
+	// Strict-validator contract: validClusterID in pkg/frr delegates to
+	// ValidateBGPClusterID (#19444), so a padded value this validator
+	// trimmed would be committed and then omitted from frr.conf if the
+	// render side parsed raw — the route reflector falls back to its
 	// router-id, defeating RR loop prevention (#14377). Padding IS
 	// authorable (quoted strings preserve it verbatim), so refuse it
 	// here as well as centrally (#17177 checkToken). Migration: use
@@ -108,6 +108,9 @@ func ValidateBGPClusterID(raw string) error {
 	if ip := net.ParseIP(trimmed); ip != nil {
 		if ip.To4() == nil {
 			return fmt.Errorf("invalid cluster-id %q (an IPv6 address is not a valid BGP cluster-id; use an IPv4 dotted-quad or a 32-bit integer)", raw)
+		}
+		if addr, err := netip.ParseAddr(trimmed); err == nil && addr.Is4In6() {
+			return fmt.Errorf("invalid cluster-id %q (an IPv4-mapped IPv6 literal is not a valid BGP cluster-id; FRR takes only an IPv4 dotted-quad or a 32-bit integer)", raw)
 		}
 		return nil
 	}

@@ -962,11 +962,11 @@ func validateBGPRouterASStrict(cfg *Config) error {
 // cannot load — exactly the fail-class this gate closes.
 //
 // A router-id is the 32-bit dotted-quad form even for IPv6 protocols, so the
-// check is net.ParseIP + To4()!=nil (net/netip ParseAddr+Is4 is equivalent;
-// To4 keeps the validator on the same net.* surface the file already uses for
-// other address checks). Empty is allowed at every scope — an unset router-id
-// is omitted by the renderer and FRR auto-derives one, which is the documented
-// Junos/FRR default.
+// check is ValidFRRRouterID (netip.ParseAddr + Is4, #19444), rejecting
+// IPv4-mapped IPv6 literals (::ffff:a.b.c.d) that Go's net.ParseIP + To4()
+// falsely accepts but FRR's A.B.C.D grammar refuses. Empty is allowed at every
+// scope — an unset router-id is omitted by the renderer and FRR auto-derives
+// one, which is the documented Junos/FRR default.
 //
 // Both the global `protocols {}` and per-routing-instance scopes are checked,
 // covering OSPF, OSPFv3, and BGP. Routing instances are walked in declaration
@@ -987,7 +987,14 @@ func validateRouterIDStrict(cfg *Config) error {
 		if routerID == "" {
 			return nil
 		}
-		if ip := net.ParseIP(routerID); ip == nil || ip.To4() == nil {
+		if !ValidFRRRouterID(routerID) {
+			if FRRAddrIsMapped(routerID) {
+				return fmt.Errorf("%s%s router-id %q is an IPv4-mapped IPv6 literal, "+
+					"not a valid IPv4 dotted-quad address — FRR/vtysh requires a 32-bit "+
+					"IPv4 router-id for all routing protocols (including OSPFv3 and "+
+					"BGP) and rejects mapped literals, failing the frr-reload",
+					scope, proto, routerID)
+			}
 			return fmt.Errorf("%s%s router-id %q is not a valid IPv4 "+
 				"dotted-quad address — FRR/vtysh requires a 32-bit IPv4 "+
 				"router-id for all routing protocols (including OSPFv3 and "+
@@ -2606,26 +2613,39 @@ func validateBGPDuplicateNeighborStrict(cfg *Config) error {
 		if bgp == nil {
 			return nil
 		}
-		// first[addr] is the group that claimed the address earliest in
-		// authoring order. A later entry for that address matters only when
+		// first[canonicalAddr] is the group (and authored spelling) that
+		// claimed the peer earliest in authoring order. Keying on
+		// CanonicalBGPNeighborIdentity (#19444) catches distinct IPv6
+		// spellings of one peer (e.g. 2001:db8::1 vs 2001:DB8::1 or
+		// 2001:0db8::0001). A later entry for that address matters only when
 		// it names a DIFFERENT group; repeats within one group are the
 		// per-AST-node artifact described above.
-		first := make(map[string]string, len(bgp.Neighbors))
+		type seenNeighbor struct {
+			group string
+			raw   string
+		}
+		first := make(map[string]seenNeighbor, len(bgp.Neighbors))
 		var dups []string
 		for _, n := range bgp.Neighbors {
 			if n == nil {
 				continue
 			}
-			prev, seen := first[n.Address]
+			key := CanonicalBGPNeighborIdentity(n.Address)
+			prev, seen := first[key]
 			if !seen {
-				first[n.Address] = n.GroupName
+				first[key] = seenNeighbor{group: n.GroupName, raw: n.Address}
 				continue
 			}
-			if prev == n.GroupName {
+			if prev.group == n.GroupName {
 				continue
 			}
-			dups = append(dups, fmt.Sprintf("%sprotocols bgp neighbor %q is configured in "+
-				"more than one group (%s and %s)", scope, n.Address, prev, n.GroupName))
+			if prev.raw != n.Address {
+				dups = append(dups, fmt.Sprintf("%sprotocols bgp neighbor %q (same IP %s as %q) is configured in "+
+					"more than one group (%s and %s)", scope, n.Address, key, prev.raw, prev.group, n.GroupName))
+			} else {
+				dups = append(dups, fmt.Sprintf("%sprotocols bgp neighbor %q is configured in "+
+					"more than one group (%s and %s)", scope, n.Address, prev.group, n.GroupName))
+			}
 		}
 		if len(dups) == 0 {
 			return nil

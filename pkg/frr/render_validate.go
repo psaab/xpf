@@ -18,9 +18,7 @@ package frr
 import (
 	"log/slog"
 	"math"
-	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -68,34 +66,31 @@ func sanitizeFRRValue(s string) string {
 // validRouterID reports whether a router-id is a valid 32-bit IPv4
 // dotted-quad. FRR/vtysh requires an IPv4 router-id for ALL routing
 // protocols (including the IPv6 protocols OSPFv3 and BGP) and rejects
-// anything else, failing the whole frr-reload. This is the render-side
-// defense-in-depth for #2980: commit-time validation
+// anything else (including IPv4-mapped IPv6 literals like ::ffff:10.0.0.1,
+// #19444), failing the whole frr-reload. This is the render-side
+// defense-in-depth for #2980/#19444: commit-time validation
 // (validateRouterIDStrict, pkg/config) hard-rejects a bad router-id, but
 // the tolerant load / peer-sync paths only warn (#1960 no-brick), so the
 // renderer must keep a leniently-loaded malformed router-id out of frr.conf
 // entirely. Empty is intentionally invalid here (the caller already gates
 // on != "" and an empty value is omitted so FRR auto-derives the router-id).
 func validRouterID(s string) bool {
-	ip := net.ParseIP(s)
-	return ip != nil && ip.To4() != nil
+	return config.ValidFRRRouterID(s)
 }
 
 // validClusterID reports whether a BGP route-reflector cluster-id is one of
 // the two forms FRR/vtysh's `bgp cluster-id <A.B.C.D | (1-4294967295)>` grammar
 // accepts: an IPv4 dotted-quad or a 32-bit unsigned integer in 1..4294967295.
-// Render-side defense-in-depth for #4919: `protocols bgp cluster-id` is stored
-// verbatim, so a tolerant-load / peer-synced / rolled-back config may carry a
-// malformed value (e.g. `not.an.ip`, an IPv6 literal, or an embedded-newline
-// injection). FRR rejects anything else and fails the whole frr-reload, so the
-// renderer must keep a leniently-loaded bad cluster-id out of frr.conf
-// entirely. Commit / commit-check stay strict (config.ValidateBGPClusterID).
-// Mirrors validRouterID; the accept set matches ValidateBGPClusterID exactly.
+// Render-side defense-in-depth for #4919/#19444: `protocols bgp cluster-id` is
+// stored verbatim, so a tolerant-load / peer-synced / rolled-back config may
+// carry a malformed value (e.g. `not.an.ip`, an IPv6 literal, an IPv4-mapped
+// IPv6 literal `::ffff:10.0.0.1`, or an embedded-newline injection). FRR
+// rejects anything else and fails the whole frr-reload, so the renderer must
+// keep a leniently-loaded bad cluster-id out of frr.conf entirely. Commit /
+// commit-check stay strict (config.ValidateBGPClusterID). Delegates to
+// config.ValidateBGPClusterID so the accept set matches exactly.
 func validClusterID(s string) bool {
-	if ip := net.ParseIP(s); ip != nil {
-		return ip.To4() != nil
-	}
-	v, err := strconv.ParseUint(s, 10, 32)
-	return err == nil && v >= 1
+	return config.ValidateBGPClusterID(s) == nil
 }
 
 // logOmittedBGPClusterID warns when a non-empty cluster-id is omitted at

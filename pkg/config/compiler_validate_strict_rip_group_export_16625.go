@@ -66,15 +66,28 @@ func validateRIPGroupExportStrict(cfg *Config, lenient bool) ([]string, error) {
 		}
 		return fmt.Errorf("%s: %s (#16625)", scope, msg)
 	}
+	var tunnelNames map[string]string
+	tunnelNamesLoaded := false
+	resolveIface := func(ref string) string {
+		if !tunnelNamesLoaded {
+			tunnelNames = tunnelNameMapFn(cfg)
+			tunnelNamesLoaded = true
+		}
+		if resolved := cfg.ResolveKernelIfNameWith(ref, tunnelNames); resolved != "" {
+			return resolved
+		}
+		return ref
+	}
 	check := func(scope string, rip *RIPConfig) error {
 		if rip == nil || len(rip.Groups) == 0 {
 			return nil
 		}
-		// interface -> (group name, export key, export list)
+		// resolved kernel device -> (group name, export key, export list, authored spelling)
 		type owner struct {
 			group string
 			key   string
 			list  []string
+			raw   string
 		}
 		owners := make(map[string]owner)
 		// Interfaces that are global neighbors: their effective
@@ -95,23 +108,41 @@ func validateRIPGroupExportStrict(cfg *Config, lenient bool) ([]string, error) {
 		// the group filter — the global chain does not create a
 		// second filter. So only multi-group conflicts are
 		// inexpressible.
+		//
+		// Key on ResolveKernelIfNameWith (#19444) — the exact resolver
+		// pkg/frr's resolveRIPIfNames applies before calling
+		// RIPContestedInterfaces16625 — so cross-spelled references to
+		// one kernel device (ge-0/0/1.0 vs ge-0-0-1.0 vs ge-0/0/1,
+		// VLAN units, RETH->member) are rejected at strict commit
+		// instead of committing clean and being silently withheld at
+		// FRR render.
 		for _, g := range rip.Groups {
 			if g == nil {
 				continue
 			}
 			key := ripGroupExportKey16625(g.Export)
 			for _, iface := range g.Interfaces {
-				if prev, ok := owners[iface]; ok {
+				resolved := resolveIface(iface)
+				if prev, ok := owners[resolved]; ok {
 					if prev.key != key {
-						return report(scope, fmt.Sprintf(
+						ifaceDesc := iface
+						if prev.raw != iface {
+							ifaceDesc = fmt.Sprintf("%s (same kernel device %s as %s)", iface, resolved, prev.raw)
+						} else if resolved != iface {
+							ifaceDesc = fmt.Sprintf("%s (kernel device %s)", iface, resolved)
+						}
+						if err := report(scope, fmt.Sprintf(
 							"interface %s is in rip groups %q (export %v) and %q (export %v) with different export policies; "+
 								"ripd supports only one outbound filter per interface, so this per-group boundary cannot be rendered. "+
 								"Give the interface a single group or make the group exports identical",
-							iface, prev.group, prev.list, g.Name, g.Export))
+							ifaceDesc, prev.group, prev.list, g.Name, g.Export)); err != nil {
+							return err
+						}
+						continue
 					}
 					continue
 				}
-				owners[iface] = owner{group: g.Name, key: key, list: g.Export}
+				owners[resolved] = owner{group: g.Name, key: key, list: g.Export, raw: iface}
 			}
 		}
 		return nil

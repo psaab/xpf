@@ -63,10 +63,15 @@ import (
 // node's own list, turning the union back into a last-node-wins drop, silently.
 
 // findBGPNeighbor9192 returns the already-compiled neighbor for
-// (group, address) within one BGP instance, or nil.
+// (group, canonical IP identity) within one BGP instance, or nil.
+// Canonicalizing via CanonicalBGPNeighborIdentity (#19444) ensures two
+// spellings of the same IPv6 peer in one group (e.g. 2001:db8::1 and
+// 2001:DB8::1) merge into one *BGPNeighbor rather than emitting duplicate peer
+// definitions.
 func findBGPNeighbor9192(neighbors []*BGPNeighbor, group, addr string) *BGPNeighbor {
+	key := CanonicalBGPNeighborIdentity(addr)
 	for _, n := range neighbors {
-		if n != nil && n.GroupName == group && n.Address == addr {
+		if n != nil && n.GroupName == group && CanonicalBGPNeighborIdentity(n.Address) == key {
 			return n
 		}
 	}

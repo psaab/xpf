@@ -732,13 +732,17 @@ func (m *Manager) applyFull(fc *FullConfig, current func() bool) error {
 			if n == nil || !validBGPNeighborAddress(n.Address) {
 				continue
 			}
-			first, exists := firstByAddress[n.Address]
+			key := config.CanonicalBGPNeighborIdentity(n.Address)
+			first, exists := firstByAddress[key]
 			if !exists {
-				firstByAddress[n.Address] = n
+				firstByAddress[key] = n
 				continue
 			}
 			if first.GroupName == n.GroupName {
 				continue
+			}
+			if first.Address != n.Address {
+				return fmt.Errorf("BGP neighbor %q (same IP %s as %q) is configured in multiple groups (%q and %q); FRR keeps one neighbor object per address", n.Address, key, first.Address, first.GroupName, n.GroupName)
 			}
 			return fmt.Errorf("BGP neighbor %q is configured in multiple groups (%q and %q); FRR keeps one neighbor object per address", n.Address, first.GroupName, n.GroupName)
 		}

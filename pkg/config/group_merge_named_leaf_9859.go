@@ -33,6 +33,12 @@ var canonicalAlias9859 = map[*schemaNode]bool{
 	// distinct case-sensitive base64 keys remain separate.
 	schemaInterfaces.wildcard.children["tunnel"].children["wireguard"].children["peer"]:                  true,
 	schemaInterfaces.wildcard.children["unit"].children["tunnel"].children["wireguard"].children["peer"]: true,
+	// #19444: BGP neighbor addresses fold by CanonicalBGPNeighborIdentity in
+	// findBGPNeighbor9192 (shared by global and routing-instance BGP via
+	// schemaRoutingInstanceProtocols), so cross-spelled IPv6 peers (e.g.
+	// 2001:db8::1 vs 2001:DB8::1) must share one identity during apply-groups
+	// merge, descent, and apply-groups-except so inline overrides win.
+	schemaProtocols.children["bgp"].children["group"].children["neighbor"]: true,
 }
 
 // canonicalIdentity9859 returns the compiler-facing identity for a registered
@@ -52,6 +58,8 @@ func canonicalIdentity9859(leafSchema *schemaNode, keys []string) (string, bool)
 			return hexKey, true
 		}
 		return raw, true
+	case isBGPNeighborSchema(leafSchema):
+		return CanonicalBGPNeighborIdentity(raw), true
 	default:
 		// Chassis RGs, regular/CoS units, and VRRP group IDs are all
 		// consumed by strconv.Atoi/int-keyed compiler maps.
@@ -452,4 +460,82 @@ func canonicalWireguardPeerContainers(ancestorPath [][]string, dst []*Node, keys
 		}
 	}
 	return out
+}
+
+func isBGPNeighborSchema(leafSchema *schemaNode) bool {
+	return leafSchema == schemaProtocols.children["bgp"].children["group"].children["neighbor"]
+}
+
+func isBGPNeighborParent(ancestorPath [][]string) bool {
+	parent := schemaAtAncestorPath(ancestorPath)
+	return parent != nil && isBGPNeighborSchema(resolveSchemaChild(parent, "neighbor"))
+}
+
+// bgpNeighborKeysMatch reports whether pathKeys and childKeys name the same
+// BGP neighbor IP identity across distinct IPv6 spellings (e.g. 2001:db8::1
+// vs 2001:DB8::1 or 2001:0db8::0001) at a BGP `neighbor` schema site (#19444).
+func bgpNeighborKeysMatch(ancestorPath [][]string, pathKeys, childKeys []string) bool {
+	if len(pathKeys) != 2 || len(childKeys) != 2 || pathKeys[0] != "neighbor" || childKeys[0] != "neighbor" {
+		return false
+	}
+	if !isBGPNeighborParent(ancestorPath) {
+		return false
+	}
+	return CanonicalBGPNeighborIdentity(pathKeys[1]) == CanonicalBGPNeighborIdentity(childKeys[1])
+}
+
+// canonicalBGPNeighborContainers returns non-leaf BGP neighbor containers in
+// dst whose address normalizes to the same canonical IP identity as keys
+// (#19444). This lets cross-spelled IPv6 group/inline peers merge with inline
+// precedence and share apply-groups-except exclusions.
+func canonicalBGPNeighborContainers(ancestorPath [][]string, dst []*Node, keys []string) []*Node {
+	if len(keys) != 2 || keys[0] != "neighbor" || !isBGPNeighborParent(ancestorPath) {
+		return nil
+	}
+	want := CanonicalBGPNeighborIdentity(keys[1])
+	var out []*Node
+	for _, d := range dst {
+		if d == nil || d.IsLeaf || len(d.Keys) != 2 || d.Keys[0] != "neighbor" {
+			continue
+		}
+		if CanonicalBGPNeighborIdentity(d.Keys[1]) == want {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// canonicalBGPNeighborLeafPeer finds a bare or packed inline BGP neighbor leaf
+// in dst whose address normalizes to the same canonical IP identity as group
+// container s, promotes it in place to a container, and returns it (#19444).
+// This preserves inline precedence when one side is a braced container and the
+// other is a bare (`neighbor X;`) or packed (`neighbor X authentication-key K;`)
+// leaf.
+func canonicalBGPNeighborLeafPeer(ancestorPath [][]string, dst []*Node, s *Node) *Node {
+	if s == nil || s.IsLeaf || len(s.Keys) != 2 || s.Keys[0] != "neighbor" || len(s.Children) == 0 {
+		return nil
+	}
+	if keysContainWildcard(s.Keys) || !isBGPNeighborParent(ancestorPath) {
+		return nil
+	}
+	leafSchema := schemaProtocols.children["bgp"].children["group"].children["neighbor"]
+	want := CanonicalBGPNeighborIdentity(s.Keys[1])
+	for _, d := range dst {
+		if d == nil || !d.IsLeaf || len(d.Keys) < 2 || d.Keys[0] != "neighbor" {
+			continue
+		}
+		if CanonicalBGPNeighborIdentity(d.Keys[1]) != want {
+			continue
+		}
+		if len(d.Keys) == 2 && len(d.Children) == 0 {
+			d.IsLeaf = false
+			d.Children = nil
+			return d
+		}
+		if promotePackedLeafPeer14418(leafSchema, d) {
+			return d
+		}
+		return nil
+	}
+	return nil
 }

@@ -2,7 +2,7 @@ package config
 
 import (
 	"fmt"
-	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -109,10 +109,13 @@ func ValidateFRRPrefixListName(raw string) error {
 }
 
 // ValidateOSPFVirtualLinkNeighbor accepts an OSPF virtual-link neighbor router
-// ID: an IPv4 dotted-quad, which is the only form FRR's `area A virtual-link
-// A.B.C.D` accepts.
+// ID: a bare 32-bit IPv4 dotted-quad, which is the only form FRR's
+// `area A virtual-link A.B.C.D` accepts (#9493, #19444).
 func ValidateOSPFVirtualLinkNeighbor(raw string) error {
-	if ip := net.ParseIP(raw); ip == nil || ip.To4() == nil {
+	if addr, err := netip.ParseAddr(raw); err == nil && addr.Is4In6() {
+		return fmt.Errorf("virtual-link neighbor %q is an IPv4-mapped IPv6 literal, not an IPv4 router ID (a dotted-quad such as 10.0.0.1)", raw)
+	}
+	if !ValidFRRRouterID(raw) {
 		return fmt.Errorf("virtual-link neighbor %q is not an IPv4 router ID (a dotted-quad such as 10.0.0.1)", raw)
 	}
 	return nil

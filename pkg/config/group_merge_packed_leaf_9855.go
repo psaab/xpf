@@ -189,6 +189,14 @@ func promoteLeafPeerForPackedGroup9855(ancestorPath [][]string, peer, s *Node) (
 		}
 	}
 	span, ok := identitySpan9855(leafSchema, s.Keys, peer.Keys)
+	if !ok && isBGPNeighborSchema(leafSchema) &&
+		len(s.Keys) >= 2 && len(peer.Keys) >= 2 &&
+		s.Keys[0] == "neighbor" && peer.Keys[0] == "neighbor" &&
+		CanonicalBGPNeighborIdentity(s.Keys[1]) == CanonicalBGPNeighborIdentity(peer.Keys[1]) {
+		// #19444: cross-spelled IPv6 BGP neighbor packed/bare leaves merge
+		// onto one peer with inline precedence rather than diverging.
+		span, ok = 2, true
+	}
 	if !ok {
 		return nil, false
 	}

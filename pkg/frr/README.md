@@ -1612,7 +1612,8 @@ R22 #5).
   and reverted for exactly this reason. The duplication was a COMPILER
   representation defect — `compileBGP` appended one `*BGPNeighbor` per AST node,
   and a bare `neighbor <ip>` declaration plus a later `neighbor <ip> <leaf>` are
-  two nodes — and it is fixed there, by find-or-create on (GroupName, Address).
+  two nodes — and it is fixed there, by find-or-create on `(GroupName,
+  CanonicalBGPNeighborIdentity(Address))` (#19444).
   `TestBGPNeighborMergeRendersOneDeclaration9192` asserts BOTH halves at this
   layer: exactly one declaration line, and the `activate` / route-map lines
   still present. (The route-map DEFINITION collectors
@@ -1693,8 +1694,9 @@ R22 #5).
   `validateRouterIDStrict` (`pkg/config`) hard-rejects a non-IPv4 router-id at
   commit/commit-check (both the global `protocols {}` and per-routing-instance
   scopes, covering OSPF/OSPFv3/BGP), naming the scope and protocol; lenient
-  (warn) on load/HA-sync (#1960). The check is `net.ParseIP` + `To4() != nil`
-  (a router-id is the dotted-quad form even for v6 protocols); an empty
+  (warn) on load/HA-sync (#1960). The check is `config.ValidFRRRouterID`
+  (`netip.ParseAddr` + `Is4()`, rejecting IPv4-mapped IPv6 literals per #19444;
+  a router-id is the dotted-quad form even for v6 protocols); an empty
   router-id is allowed and omitted so FRR auto-derives one. As
   defense-in-depth the renderer (`policy_render.go`, `validRouterID` guard at
   each of the three `generateProtocols` render sites) SKIPS an invalid

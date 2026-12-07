@@ -64,6 +64,34 @@ func FRRAddrIsMapped(s string) bool {
 	return false
 }
 
+// ValidFRRRouterID reports whether s is a bare 32-bit IPv4 dotted-quad
+// suitable for FRR's A.B.C.D router-id and OSPF virtual-link neighbor grammar
+// (#2980, #9493, #19444). Uses netip.ParseAddr + Is4 rather than net.ParseIP
+// + To4() != nil so IPv4-mapped IPv6 literals (::ffff:a.b.c.d), IPv6 literals,
+// whitespace-padded tokens, zoned addresses, and CIDR prefixes are all
+// rejected.
+func ValidFRRRouterID(s string) bool {
+	a, err := netip.ParseAddr(s)
+	return err == nil && a.Is4()
+}
+
+// CanonicalBGPNeighborIdentity returns the canonical IP identity string for a
+// BGP neighbor address (#19444). When raw parses as a zoneless IP literal via
+// netip.ParseAddr, it returns addr.String() (RFC 5952 lowercase compressed
+// IPv6, dotted-quad IPv4, or ::ffff:a.b.c.d for IPv4-mapped IPv6) so distinct
+// spellings of one peer (e.g. 2001:db8::1, 2001:DB8::1, 2001:0db8::0001,
+// 2001:db8:0::1) share one identity across same-group node merging (#9192),
+// the strict duplicate-neighbor gate (#9007), and the FRR render-side
+// duplicate belt (#11399). Unparseable or zoned tolerant-load strings fall
+// back to raw unchanged.
+func CanonicalBGPNeighborIdentity(raw string) string {
+	a, err := netip.ParseAddr(raw)
+	if err != nil || a.Zone() != "" {
+		return raw
+	}
+	return a.String()
+}
+
 // FRRNextHopAddressOperand reports whether a next-hop address is renderable
 // as a single FRR gateway operand (#6795; exported spelling of the
 // pkg/frr render belt's validFRRNextHopAddress so pkg/routing exception

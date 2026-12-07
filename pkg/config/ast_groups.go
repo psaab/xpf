@@ -523,10 +523,12 @@ func walkGroupToContext(groupChildren []*Node, ancestorPath [][]string) []*Node 
 				}
 				continue
 			}
-			// Exact match, wildcard match (group keys may contain <*>), or
-			// canonical WireGuard peer key equivalence across hex/base64 (#19563).
+			// Exact match, wildcard match (group keys may contain <*>),
+			// canonical WireGuard peer key equivalence (#19563), or canonical
+			// BGP neighbor IP equivalence (#19444).
 			if keysEqual(child.Keys, pathKeys) || keysMatchWildcard(pathKeys, child.Keys) ||
-				wireguardPeerKeysMatch(ancestorPath[:i], pathKeys, child.Keys) {
+				wireguardPeerKeysMatch(ancestorPath[:i], pathKeys, child.Keys) ||
+				bgpNeighborKeysMatch(ancestorPath[:i], pathKeys, child.Keys) {
 				if !matched {
 					next = child.Children
 					matched = true
@@ -1432,6 +1434,9 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 			for _, alias := range canonicalWireguardPeerContainers(ancestorPath, *dst, s.Keys) {
 				scope = collectExceptNames9862(alias.Children, vars, scope)
 			}
+			for _, alias := range canonicalBGPNeighborContainers(ancestorPath, *dst, s.Keys) {
+				scope = collectExceptNames9862(alias.Children, vars, scope)
+			}
 		}
 		if scope[group] {
 			continue
@@ -1519,6 +1524,9 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 		if len(targets) == 0 {
 			targets = canonicalWireguardPeerContainers(ancestorPath, *dst, s.Keys)
 		}
+		if len(targets) == 0 {
+			targets = canonicalBGPNeighborContainers(ancestorPath, *dst, s.Keys)
+		}
 		if len(targets) > 0 {
 			wild, rest := splitWildcardChildren9802(s.Children)
 			// #9802 follow-up: route EACH concrete child to the stanza that can
@@ -1576,6 +1584,19 @@ func mergeNodes(dst *[]*Node, src []*Node, ancestorPath [][]string, budget *grou
 			// precedence instead of letting the #4325 guard below drop
 			// the whole container.
 			if peer := barePresenceContainerPeer16546(ancestorPath, *dst, s); peer != nil {
+				budget.notePromoted9855(peer)
+				children := cloneNodes(s.Children)
+				if err := budget.charge(countNodes(children)); err != nil {
+					return err
+				}
+				if err := mergeNodes(&peer.Children, children, appendPath(ancestorPath, peer.Keys), budget, group, vars, scope, haveExcept, deferWildcards); err != nil {
+					return err
+				}
+				continue
+			}
+			// #19444: a group BGP neighbor container whose inline peer is a
+			// bare or packed leaf naming the same canonical IPv6 peer.
+			if peer := canonicalBGPNeighborLeafPeer(ancestorPath, *dst, s); peer != nil {
 				budget.notePromoted9855(peer)
 				children := cloneNodes(s.Children)
 				if err := budget.charge(countNodes(children)); err != nil {
