@@ -777,7 +777,7 @@ func (s *Server) configHistoryHandler(w http.ResponseWriter, _ *http.Request) {
 	for i, e := range entries {
 		result[i] = HistoryEntry{
 			Index:     i + 1,
-			Timestamp: e.Timestamp.Format("2006-01-02 15:04:05"),
+			Timestamp: configstore.FormatRollbackTimestamp(e.Timestamp),
 		}
 	}
 	writeOK(w, result)

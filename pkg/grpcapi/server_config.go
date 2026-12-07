@@ -641,7 +641,7 @@ func (s *Server) ListHistory(_ context.Context, _ *pb.ListHistoryRequest) (*pb.L
 	for i, e := range entries {
 		resp.Entries = append(resp.Entries, &pb.HistoryEntry{
 			Index:     int32(i + 1),
-			Timestamp: e.Timestamp.Format("2006-01-02 15:04:05"),
+			Timestamp: configstore.FormatRollbackTimestamp(e.Timestamp),
 		})
 	}
 	return resp, nil

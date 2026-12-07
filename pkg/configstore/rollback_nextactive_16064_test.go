@@ -162,12 +162,17 @@ func TestGateDrivesLoad16064(t *testing.T) {
 	if len(entries) < 2 {
 		t.Fatalf("partial-rewrite restart loaded %d positions, want >=2", len(entries))
 	}
-	// Slot 1 was rewritten to future bytes (old active host-c): pending path.
+	// Slot 1 was rewritten to future bytes (old active host-c): pending path
+	// carries host-c's own commit comment (#19487), while restarted active
+	// carries NextActiveComment ("commit host-d distinct comment").
 	if entries[0].Config == nil || !strings.Contains(entries[0].Config.Format(), "host-c") {
 		t.Fatalf("slot 1 = %#v, want host-c via pending hash", entries[0])
 	}
-	if entries[0].Comment != "commit host-d distinct comment" {
-		t.Fatalf("slot 1 comment = %q, want its own pending comment", entries[0].Comment)
+	if entries[0].Comment != "commit host-c" {
+		t.Fatalf("slot 1 comment = %q, want its own pending comment %q", entries[0].Comment, "commit host-c")
+	}
+	if restarted.activeComment != "commit host-d distinct comment" {
+		t.Fatalf("restarted activeComment = %q, want %q", restarted.activeComment, "commit host-d distinct comment")
 	}
 	// Slot 2 kept pre-shift bytes (host-b at old slot 2): chain path.
 	// Slot 2 kept pre-shift bytes: old slot 2 held host-a-era history; the
@@ -374,9 +379,10 @@ func TestSkewFallbackExactSlotMapping16064(t *testing.T) {
 	if len(entries) < 3 {
 		t.Fatalf("pre-shift: loaded %d entries, want >=3", len(entries))
 	}
-	// Exact pre-shift mapping: slot1=mx-c, slot2=mx-b, slot3=mx-a.
+	// Exact pre-shift mapping: slot1=mx-c, slot2=mx-b, slot3=mx-a, each with
+	// its own commit comment (#19487).
 	wantHosts := []string{"mx-c", "mx-b", "mx-a"}
-	wantComments := []string{"cmt-mx-d", "cmt-mx-c", "cmt-mx-b"}
+	wantComments := []string{"cmt-mx-c", "cmt-mx-b", "cmt-mx-a"}
 	for i := 0; i < 3; i++ {
 		if !strings.Contains(format(entries[i]), wantHosts[i]) {
 			t.Fatalf("pre-shift slot %d content = %q, want %s (full: %#v)", i+1, format(entries[i]), wantHosts[i], entries[i])
@@ -427,12 +433,13 @@ func TestSkewFallbackExactSlotMapping16064(t *testing.T) {
 	if len(e2) < 2 {
 		t.Fatalf("partial: loaded %d entries, want >=2", len(e2))
 	}
-	// Slot 1 rewritten: future entry = mx-e active tree (pending path).
+	// Slot 1 rewritten: future entry = mx-e active tree (pending path) with
+	// mx-e's own commit comment recovered across Cycle 1's crash (#19487).
 	if !strings.Contains(format(e2[0]), "mx-e") {
 		t.Fatalf("partial slot 1 = %q, want mx-e (rewritten future bytes)", format(e2[0]))
 	}
-	if e2[0].Comment != "cmt-mx-f" {
-		t.Fatalf("partial slot 1 comment = %q, want pending %q", e2[0].Comment, "cmt-mx-f")
+	if e2[0].Comment != "cmt-mx-e" {
+		t.Fatalf("partial slot 1 comment = %q, want pending %q", e2[0].Comment, "cmt-mx-e")
 	}
 	// Fold 3: preparation snapshots every current slot, so the untouched
 	// second-generation slot 2 (mx-b) now survives via CurrentHash.
@@ -555,9 +562,9 @@ func TestTwoCrashCyclesExactHistory16064(t *testing.T) {
 			// per position — any wrong-index admission breaks the pair.
 			type hc struct{ host, comment string }
 			allowed := []map[hc]bool{
-				{{"cy-e", "cmt-cy-f"}: true, {"cy-c", "cmt-cy-d"}: true, {"cy-d", "cmt-cy-e"}: true},
-				{{"cy-d", "cmt-cy-e"}: true, {"cy-b", "cmt-cy-c"}: true, {"cy-c", "cmt-cy-d"}: true},
-				{{"cy-c", "cmt-cy-d"}: true, {"cy-a", "cmt-cy-b"}: true, {"cy-b", "cmt-cy-c"}: true},
+				{{"cy-e", "cmt-cy-e"}: true, {"cy-c", "cmt-cy-c"}: true, {"cy-d", "cmt-cy-d"}: true},
+				{{"cy-d", "cmt-cy-d"}: true, {"cy-b", "cmt-cy-b"}: true, {"cy-c", "cmt-cy-c"}: true},
+				{{"cy-c", "cmt-cy-c"}: true, {"cy-a", "cmt-cy-a"}: true, {"cy-b", "cmt-cy-b"}: true},
 			}
 			hostOf := func(e *HistoryEntry) string {
 				f := format(e)
@@ -707,8 +714,11 @@ func TestSkewEqualContentLandedAttrs16064(t *testing.T) {
 	if len(entries) < 1 || entries[0].Config == nil {
 		t.Fatalf("landed equal-content crash lost slot 1: %#v", entries)
 	}
-	if entries[0].Comment != "dup-third" {
-		t.Fatalf("landed slot 1 comment = %q, want pending %q (Rewritten set)", entries[0].Comment, "dup-third")
+	if entries[0].Comment != "dup-second" {
+		t.Fatalf("landed slot 1 comment = %q, want pending %q (Rewritten set)", entries[0].Comment, "dup-second")
+	}
+	if restarted.activeComment != "dup-third" {
+		t.Fatalf("restarted activeComment = %q, want %q", restarted.activeComment, "dup-third")
 	}
 }
 
@@ -773,26 +783,26 @@ func TestSkewDeeperEqualLandedAttrs16064(t *testing.T) {
 	if live < 2 {
 		t.Fatalf("deeper landed crash lost history: %#v", entries)
 	}
-	// The entry carrying future (pending) content must carry pending comment.
+	// The entry carrying future (pending) content must carry its own pending comment (#19487).
 	for _, e := range entries {
-		if e != nil && e.Config != nil && strings.Contains(e.Config.Format(), "other-host") && e.Comment == "other-fourth" {
+		if e != nil && e.Config != nil && strings.Contains(e.Config.Format(), "other-host") && e.Comment == "other-third" {
 			return // pending attrs observed on a rewritten position
 		}
 	}
 	// Fallback: slot 1 rewritten distinct content carries pending comment.
-	if len(entries) > 0 && entries[0].Config != nil && entries[0].Comment == "other-fourth" {
+	if len(entries) > 0 && entries[0].Config != nil && entries[0].Comment == "other-third" {
 		return
 	}
 	t.Fatalf("no rewritten position carries pending comment: %#v", entries)
 }
 
 // TestSkewDeeperEqualExactAttrs16064 (fold 7) asserts EXACT comment+timestamp
-// at the deeper equal-content slot in both directions, with deterministic
-// stamped timestamps so values are exact, not just live:
-//   - landed (slots 1-2 written, crash at 3): deeper dup slot takes pending
-//     attrs (comment "other-third", the PendingComment recorded for it);
+// at the deeper equal-content slot (slot 2) in both directions, with
+// deterministic stamped timestamps so values are exact, not just live (#19487):
+//   - landed (slots 1-2 written, crash at 3): deeper dup slot 2 takes pending
+//     attrs (comment "dup-second", fixed);
 //   - control (crash before slot 1): same position keeps current attrs
-//     (comment "dup-second", fixed+1h).
+//     (comment "dup-first", fixed+1h).
 func TestSkewDeeperEqualExactAttrs16064(t *testing.T) {
 	fixed := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	seed := func(t *testing.T, s *Store) {
@@ -854,44 +864,41 @@ func TestSkewDeeperEqualExactAttrs16064(t *testing.T) {
 		return nil
 	}
 
-	// Landed direction.
+	// Landed direction: slot 1 holds rewritten old-active (other-host, "other-third"),
+	// slot 2 holds rewritten dup-host with pending attrs ("dup-second", fixed).
 	path := filepath.Join(t.TempDir(), "xpf.conf")
 	s := newTestStoreAt(t, path)
 	seed(t, s)
 	crash(t, s, map[string]bool{"xpf.conf.1": true, "xpf.conf.2": true})
 	restarted := newTestStoreAt(t, path)
 	restarted.loadRollbackHistory()
-	dup := findDup(t, restarted.history.List())
-	if dup.Comment != "other-third" {
-		t.Fatalf("landed deeper slot comment = %q, want pending %q", dup.Comment, "other-third")
+	landedEntries := restarted.history.List()
+	dup := findDup(t, landedEntries)
+	if dup.Comment != "dup-second" {
+		t.Fatalf("landed deeper slot comment = %q, want pending %q", dup.Comment, "dup-second")
 	}
 	if !dup.Timestamp.Equal(fixed) {
 		t.Fatalf("landed deeper slot ts = %v, want pending %v", dup.Timestamp, fixed)
 	}
+	if len(landedEntries) < 2 || landedEntries[1].Comment != "dup-second" || !landedEntries[1].Timestamp.Equal(fixed) {
+		t.Fatalf("landed slot 2 = %#v, want pending (dup-second, %v)", landedEntries, fixed)
+	}
 
-	// Control: crash before slot 1.
+	// Control: crash before slot 1. Slot 1 keeps ("dup-second", fixed) and the
+	// deeper equal-content slot 2 keeps CURRENT attrs ("dup-first", fixed+1h).
 	path2 := filepath.Join(t.TempDir(), "xpf.conf")
 	s2 := newTestStoreAt(t, path2)
 	seed(t, s2)
 	crash(t, s2, map[string]bool{})
 	restarted2 := newTestStoreAt(t, path2)
 	restarted2.loadRollbackHistory()
-	dup2 := findDup(t, restarted2.history.List())
-	if dup2.Comment != "other-third" {
-		// First dup position in control is the chain slot (other-third is the
-		// committed comment of the head history entry); assert it did NOT
-		// take the crashing commit's pending comment.
-		if dup2.Comment == "other-fourth" {
-			t.Fatalf("control slot took pending comment: %#v", dup2)
-		}
+	controlEntries := restarted2.history.List()
+	dup2 := findDup(t, controlEntries)
+	if dup2.Comment != "dup-second" || !dup2.Timestamp.Equal(fixed) {
+		t.Fatalf("control slot 1 dup = (%q,%v), want current (%q,%v)", dup2.Comment, dup2.Timestamp, "dup-second", fixed)
 	}
-	if dup2.Comment == "other-fourth" {
-		t.Fatalf("control deeper slot comment = %q, must not be pending %q", dup2.Comment, "other-fourth")
-	}
-	// Exact current attrs for the control's first dup position: head entry
-	// was stamped fixed (index 0) with committed comment other-third.
-	if dup2.Comment != "other-third" || !dup2.Timestamp.Equal(fixed) {
-		t.Fatalf("control dup = (%q,%v), want current (%q,%v)", dup2.Comment, dup2.Timestamp, "other-third", fixed)
+	if len(controlEntries) < 2 || controlEntries[1].Comment != "dup-first" || !controlEntries[1].Timestamp.Equal(fixed.Add(time.Hour)) {
+		t.Fatalf("control slot 2 dup = %#v, want current (%q,%v)", controlEntries, "dup-first", fixed.Add(time.Hour))
 	}
 }
 

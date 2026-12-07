@@ -108,6 +108,9 @@ func (s *Store) Load() error {
 	}
 	if tree == nil {
 		s.loadRawActiveHash = ""
+		s.activeTimestamp = time.Time{}
+		s.activeComment = ""
+		s.clearLoadedConfirmPrevLocked()
 		// An absent active.json is the genuine fresh-store signal ONLY when
 		// no rollback/.configdb markers survive. A numbered text rollback
 		// slot (the canonical history) or a .configdb recovery marker
@@ -364,6 +367,9 @@ func (s *Store) loadRescueFallbackLocked() error {
 	// Selection is not promotion. Keep the durable/in-memory provenance as
 	// never-committed and leave the rescue bytes reachable only by `load rescue`.
 	s.active = &config.ConfigTree{}
+	s.activeTimestamp = time.Time{}
+	s.activeComment = ""
+	s.clearLoadedConfirmPrevLocked()
 	s.loadRawActiveHash = ""
 	s.everCommitted = false
 	s.persistMarkerCommitted = false
@@ -989,6 +995,7 @@ func normalizePendingConfirmTree(tree *config.ConfigTree) bool {
 // config is the safety property, and the operator needs the reverted tree
 // reachable to fix it from the CLI.
 func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
+	defer s.clearLoadedConfirmPrevLocked()
 	rec, err := s.db.ReadConfirm()
 	if err != nil {
 		// #8566: this used to be a bare WARN + `return nil`, so `Load` reported
@@ -1165,6 +1172,11 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 	if prevTree == nil {
 		prevTree = &config.ConfigTree{}
 	}
+	// #19487: capture pre-normalization hashes of prevTree BEFORE
+	// normalizePendingConfirmTree mutates it (#14168), so recovery can still
+	// match pre-normalization sidecar, rollback-history, and journal entries.
+	rawPrevGuardedHash := guardedConfigHash(prevTree)
+	rawPrevJournalHash := journalConfigHash(prevTree)
 	// #14168: normalize the rollback target exactly as Load normalized the
 	// active tree. Without this a target committed on an older build — a
 	// retired dataplane-type leaf is the concrete case — reached the
@@ -1253,6 +1265,12 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 			revertedTree = s.active.Clone()
 		}
 		targetTree := prevTree
+		var targetTimestamp time.Time
+		var targetComment string
+		if !rec.FirstCommit && !rec.PrevAbsent {
+			targetTimestamp, targetComment = s.resolveConfirmPrevMetadataLocked(prevTree, rawPrevGuardedHash, rawPrevJournalHash)
+		}
+		s.clearLoadedConfirmPrevLocked()
 		if rec.PrevAbsent {
 			targetTree = &config.ConfigTree{}
 		}
@@ -1260,19 +1278,23 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 			// #16064 / #19480: publish the old-history/next-active dual
 			// binding before active.json is rewritten and before
 			// s.active/s.history shift.
-			if err := s.prepareRollbackForCommit(targetTree, ""); err != nil {
+			if err := s.prepareRollbackForCommit(targetTree, targetTimestamp, targetComment); err != nil {
 				slog.Warn("failed to prepare rollback metadata for commit-confirmed boot recovery", "err", err)
 			}
 		}
 		if revertedTree != nil {
-			// #19480: preserve the timed-out unconfirmed configuration in
-			// rollback slot 1 on boot recovery, matching runtime PromoteRollback.
+			// #19480 / #19487: preserve the timed-out unconfirmed configuration
+			// in rollback slot 1 on boot recovery with ITS OWN commit timestamp
+			// and comment, matching runtime PromoteRollback.
 			s.history.Push(&HistoryEntry{
 				Config:    revertedTree,
-				Timestamp: time.Now(),
+				Timestamp: s.activeTimestamp,
+				Comment:   s.activeComment,
 			})
 		}
 		s.active = targetTree
+		s.activeTimestamp = targetTimestamp
+		s.activeComment = targetComment
 		s.loadRawActiveHash = ""
 		var perr error
 		activeWriteAttempted := true
@@ -1438,6 +1460,12 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 	// failure too.
 	s.confirmPrevFirst = rec.FirstCommit
 	s.confirmPrevAbsent = rec.PrevAbsent
+	if rec.FirstCommit || rec.PrevAbsent {
+		s.confirmPrevTimestamp = time.Time{}
+		s.confirmPrevComment = ""
+	} else {
+		s.confirmPrevTimestamp, s.confirmPrevComment = s.resolveConfirmPrevMetadataLocked(prevTree, rawPrevGuardedHash, rawPrevJournalHash)
+	}
 	if rec.FirstCommit || rec.PrevAbsent {
 		s.confirmPrevCfg = nil
 	} else {

@@ -51,19 +51,38 @@ import (
 // completed commit publishes current metadata with all preparation fields
 // cleared before it returns.
 type rollbackMetadataFile struct {
-	Version       int                         `json:"version"`
-	Generation    uint64                      `json:"generation,omitempty"`
-	ActiveHash    string                      `json:"active_hash,omitempty"`
-	ActiveDevice  uint64                      `json:"active_device,omitempty"`
-	ActiveInode   uint64                      `json:"active_inode,omitempty"`
-	ActiveModTime time.Time                   `json:"active_mod_time,omitempty"`
-	Entries       []rollbackSlotMetadataEntry `json:"entries"`
+	Version       int       `json:"version"`
+	Generation    uint64    `json:"generation,omitempty"`
+	ActiveHash    string    `json:"active_hash,omitempty"`
+	ActiveDevice  uint64    `json:"active_device,omitempty"`
+	ActiveInode   uint64    `json:"active_inode,omitempty"`
+	ActiveModTime time.Time `json:"active_mod_time,omitempty"`
+	// ActiveTimestamp and ActiveComment record when the current active
+	// generation was committed and its description (#19487), so the next commit
+	// after a restart pushes the outgoing active generation's own metadata into
+	// rollback slot 1. Additive fields on version 1: older sidecars omit them
+	// and fall back to active.json's mtime on upgrade.
+	ActiveTimestamp time.Time                   `json:"active_timestamp,omitzero"`
+	ActiveComment   string                      `json:"active_comment,omitempty"`
+	Entries         []rollbackSlotMetadataEntry `json:"entries"`
 	// NextActiveHash is the guarded hash of the committed tree whose active
 	// rename this preparation record immediately precedes (#16064). It certifies
 	// the one-generation skew whenever the durable active.json hash matches it,
 	// including when it equals ActiveHash (same-content commit): the active
 	// file identity still moved, so the skew is real.
 	NextActiveHash string `json:"next_active_hash,omitempty"`
+	// NextActiveTimestamp and NextActiveComment carry the incoming active
+	// generation's commit metadata during #16064 preparation (#19487) so a
+	// crash between WriteActive and saveRollbackFiles still restores the new
+	// active generation's own timestamp and comment on boot.
+	NextActiveTimestamp time.Time `json:"next_active_timestamp,omitzero"`
+	NextActiveComment   string    `json:"next_active_comment,omitempty"`
+	// ConfirmPrevTimestamp and ConfirmPrevComment persist the activeTimestamp
+	// and activeComment of confirmPrevTree while a commit-confirmed window is
+	// pending (#19487), so boot recovery restores the rollback target's exact
+	// commit metadata without altering confirm.json's strict schema.
+	ConfirmPrevTimestamp time.Time `json:"confirm_prev_timestamp,omitzero"`
+	ConfirmPrevComment   string    `json:"confirm_prev_comment,omitempty"`
 }
 
 type rollbackSlotMetadataEntry struct {
@@ -155,31 +174,58 @@ func rollbackSlotIdentityForPath(path string) (rollbackSlotIdentity, bool) {
 	}, true
 }
 
+type rollbackPrepareConfirmPrev struct {
+	override  bool
+	timestamp time.Time
+	comment   string
+}
+
 func (s *Store) writeRollbackMetadataGeneration(generation uint64, entries []rollbackSlotMetadataEntry) error {
 	return s.writeRollbackMetadataGenerationNext(generation, entries, "")
 }
 
 func (s *Store) writeRollbackMetadataGenerationNext(generation uint64,
 	entries []rollbackSlotMetadataEntry, nextActiveHash string) error {
-	return s.writeRollbackMetadataGenerationNextBound(generation, entries, nextActiveHash, "")
+	return s.writeRollbackMetadataGenerationNextBound(
+		generation, entries, nextActiveHash, time.Time{}, "", "", rollbackPrepareConfirmPrev{})
 }
 
 func (s *Store) writeRollbackMetadataGenerationNextBound(generation uint64,
-	entries []rollbackSlotMetadataEntry, nextActiveHash, boundActiveHash string) error {
+	entries []rollbackSlotMetadataEntry, nextActiveHash string, nextActiveTimestamp time.Time,
+	nextActiveComment, boundActiveHash string, confirmPrev rollbackPrepareConfirmPrev) error {
 	path := s.rollbackMetadataPath()
 	activeHash, activeIdentity := s.rollbackActiveBindingForWrite()
 	if boundActiveHash != "" {
 		activeHash = boundActiveHash
 	}
+	var confirmPrevTS time.Time
+	var confirmPrevComment string
+	switch {
+	case confirmPrev.override:
+		confirmPrevTS = confirmPrev.timestamp
+		confirmPrevComment = confirmPrev.comment
+	case s.confirmPrevTree != nil:
+		confirmPrevTS = s.confirmPrevTimestamp
+		confirmPrevComment = s.confirmPrevComment
+	case s.loadedConfirmPrevValid:
+		confirmPrevTS = s.loadedConfirmPrevTimestamp
+		confirmPrevComment = s.loadedConfirmPrevComment
+	}
 	data, err := json.MarshalIndent(rollbackMetadataFile{
-		Version:        rollbackMetadataVersion,
-		Generation:     generation,
-		ActiveHash:     activeHash,
-		ActiveDevice:   activeIdentity.Device,
-		ActiveInode:    activeIdentity.Inode,
-		ActiveModTime:  activeIdentity.ModTime,
-		Entries:        entries,
-		NextActiveHash: nextActiveHash,
+		Version:              rollbackMetadataVersion,
+		Generation:           generation,
+		ActiveHash:           activeHash,
+		ActiveDevice:         activeIdentity.Device,
+		ActiveInode:          activeIdentity.Inode,
+		ActiveModTime:        activeIdentity.ModTime,
+		ActiveTimestamp:      s.activeTimestamp,
+		ActiveComment:        s.activeComment,
+		Entries:              entries,
+		NextActiveHash:       nextActiveHash,
+		NextActiveTimestamp:  nextActiveTimestamp,
+		NextActiveComment:    nextActiveComment,
+		ConfirmPrevTimestamp: confirmPrevTS,
+		ConfirmPrevComment:   confirmPrevComment,
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal rollback metadata: %w", err)
@@ -332,11 +378,17 @@ func (s *Store) rebindRollbackMetadataLocked() {
 // the #16064 preparation binding for a commit whose active rename may already
 // have landed.
 type rollbackMetadataSnapshot struct {
-	Generation     uint64
-	ActiveHash     string
-	Identity       rollbackSlotIdentity
-	Entries        []rollbackSlotMetadataEntry
-	NextActiveHash string
+	Generation           uint64
+	ActiveHash           string
+	Identity             rollbackSlotIdentity
+	ActiveTimestamp      time.Time
+	ActiveComment        string
+	Entries              []rollbackSlotMetadataEntry
+	NextActiveHash       string
+	NextActiveTimestamp  time.Time
+	NextActiveComment    string
+	ConfirmPrevTimestamp time.Time
+	ConfirmPrevComment   string
 }
 
 func (s *Store) readRollbackMetadataSnapshot() (uint64, string, rollbackSlotIdentity, []rollbackSlotMetadataEntry) {
@@ -368,8 +420,14 @@ func (s *Store) readRollbackMetadataSnapshotFull() rollbackMetadataSnapshot {
 		Identity: rollbackSlotIdentity{
 			Device: file.ActiveDevice, Inode: file.ActiveInode, ModTime: file.ActiveModTime,
 		},
-		Entries:        file.Entries,
-		NextActiveHash: file.NextActiveHash,
+		ActiveTimestamp:      file.ActiveTimestamp,
+		ActiveComment:        file.ActiveComment,
+		Entries:              file.Entries,
+		NextActiveHash:       file.NextActiveHash,
+		NextActiveTimestamp:  file.NextActiveTimestamp,
+		NextActiveComment:    file.NextActiveComment,
+		ConfirmPrevTimestamp: file.ConfirmPrevTimestamp,
+		ConfirmPrevComment:   file.ConfirmPrevComment,
 	}
 }
 
@@ -384,7 +442,12 @@ func (s *Store) readRollbackMetadataSnapshotFull() rollbackMetadataSnapshot {
 // next commit because the sidecar's identity is stale but its hash binding
 // still matches s.active. Skipped only when there is no primary binding to
 // preserve (fresh or legacy DB, or the sidecar names a different active).
-func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, description string) error {
+func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, commitTime time.Time, description string) error {
+	return s.prepareRollbackForCommitWithConfirmPrev(committedTree, commitTime, description, rollbackPrepareConfirmPrev{})
+}
+
+func (s *Store) prepareRollbackForCommitWithConfirmPrev(committedTree *config.ConfigTree, commitTime time.Time,
+	description string, confirmPrev rollbackPrepareConfirmPrev) error {
 	if s.filePath == "" || s.active == nil || committedTree == nil || s.rollbackPersistDelayed {
 		return nil
 	}
@@ -424,7 +487,11 @@ func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, descr
 	// binding if a prior crash consumed entries (e.g. an admitted tombstone
 	// at the tail), which is exactly the re-arm case (#16064 fold 3). Every
 	// entry here is therefore rebuilt fresh from format bytes.
-	futureEntries := []*HistoryEntry{{Config: s.active.Clone(), Timestamp: time.Now(), Comment: description}}
+	// #19487: future slot 1 holds the OUTGOING s.active generation with ITS OWN
+	// commit timestamp and comment (s.activeTimestamp / s.activeComment), while
+	// the incoming commitTime / description travel in NextActiveTimestamp /
+	// NextActiveComment for the new active generation.
+	futureEntries := []*HistoryEntry{{Config: s.active.Clone(), Timestamp: s.activeTimestamp, Comment: s.activeComment}}
 	futureEntries = append(futureEntries, s.history.List()...)
 	limit := s.history.MaxSize()
 	if limit > 0 && len(futureEntries) > limit {
@@ -529,7 +596,7 @@ func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, descr
 		}
 	}
 	return s.writeRollbackMetadataGenerationNextBound(
-		snap.Generation, prepared, guardedConfigHash(committedTree), boundActive)
+		snap.Generation, prepared, guardedConfigHash(committedTree), commitTime, description, boundActive, confirmPrev)
 }
 
 // rollbackSkewSlotAdmission is the production #16064 loader gate: given the
@@ -588,6 +655,16 @@ func rollbackSkewSlotAdmission(snap rollbackMetadataSnapshot, pendingSkew bool, 
 	if want == "" || slotHash != want {
 		return false, time.Time{}, ""
 	}
+	// #19487: post-#19487 sidecars carry each generation's own timestamp and
+	// comment on snap.ActiveTimestamp (for snap.ActiveHash) and metadata[i-2]
+	// (for metadata[i-2].Hash). Pre-#19487 sidecars omit snap.ActiveTimestamp
+	// and retain the legacy shifted i-1 attribute mapping.
+	if !snap.ActiveTimestamp.IsZero() {
+		if i == 1 {
+			return true, snap.ActiveTimestamp, snap.ActiveComment
+		}
+		return true, metadata[i-2].Timestamp, metadata[i-2].Comment
+	}
 	if ts, c, found := rollbackMetadataTimestampForSlot(metadata, i-1); found {
 		return true, ts, c
 	}
@@ -615,15 +692,20 @@ func (s *Store) rollbackActiveBindingForWrite() (string, rollbackSlotIdentity) {
 }
 
 func (s *Store) rollbackActiveBindingFromDisk() (string, rollbackSlotIdentity, bool) {
-	tree, err := s.db.ReadActive()
+	hash, identity, _, ok := s.rollbackActiveBindingFromDiskWithMeta()
+	return hash, identity, ok
+}
+
+func (s *Store) rollbackActiveBindingFromDiskWithMeta() (string, rollbackSlotIdentity, bool, bool) {
+	tree, committed, err := s.db.ReadActiveMeta()
 	if err != nil || tree == nil {
-		return "", rollbackSlotIdentity{}, false
+		return "", rollbackSlotIdentity{}, false, false
 	}
 	identity, ok := rollbackSlotIdentityForPath(s.rollbackActivePath())
 	if !ok {
-		return "", rollbackSlotIdentity{}, false
+		return "", rollbackSlotIdentity{}, false, false
 	}
-	return guardedConfigHash(tree), identity, true
+	return guardedConfigHash(tree), identity, committed, true
 }
 
 func rollbackMetadataForSlot(entries []rollbackSlotMetadataEntry, slot int, data []byte, identity rollbackSlotIdentity, identityOK bool) (time.Time, string, bool) {

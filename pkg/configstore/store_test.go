@@ -1729,16 +1729,22 @@ func TestCommitWithDescription(t *testing.T) {
 		t.Errorf("expected action 'commit', got %q", entries[0].Action)
 	}
 
-	// Verify history entry has comment
+	// After the first commit, slot 1 holds the pre-first-commit empty tree
+	// (never committed, so empty comment and zero timestamp); the description
+	// belongs to the active generation until superseded (#19487).
 	histEntries := s.ListHistory()
 	if len(histEntries) != 1 {
 		t.Fatalf("expected 1 history entry, got %d", len(histEntries))
 	}
-	if histEntries[0].Comment != "initial trust zone setup" {
-		t.Errorf("expected comment 'initial trust zone setup', got %q", histEntries[0].Comment)
+	if histEntries[0].Comment != "" {
+		t.Errorf("expected empty comment on pre-first-commit empty slot, got %q", histEntries[0].Comment)
+	}
+	if !histEntries[0].Timestamp.IsZero() {
+		t.Errorf("expected zero timestamp on pre-first-commit empty slot, got %v", histEntries[0].Timestamp)
 	}
 
-	// Second commit without description should still work
+	// Second commit without description supersedes commit 1 into rollback 1,
+	// carrying commit 1's own description and timestamp.
 	s.SetFromInput("interfaces eth1 unit 0 family inet address 10.1.0.1/24")
 	s.SetFromInput("security zones security-zone untrust interfaces eth1.0")
 	cfg2, err := s.Commit()
@@ -1759,6 +1765,16 @@ func TestCommitWithDescription(t *testing.T) {
 	// Second entry should have no detail
 	if entries[1].Detail != "" {
 		t.Errorf("expected empty detail for second commit, got %q", entries[1].Detail)
+	}
+	histEntries = s.ListHistory()
+	if len(histEntries) != 2 {
+		t.Fatalf("expected 2 history entries after second commit, got %d", len(histEntries))
+	}
+	if histEntries[0].Comment != "initial trust zone setup" {
+		t.Errorf("expected rollback 1 comment 'initial trust zone setup', got %q", histEntries[0].Comment)
+	}
+	if !histEntries[0].Timestamp.Equal(entries[0].Timestamp) {
+		t.Errorf("rollback 1 timestamp = %v, want commit 1 timestamp %v", histEntries[0].Timestamp, entries[0].Timestamp)
 	}
 }
 

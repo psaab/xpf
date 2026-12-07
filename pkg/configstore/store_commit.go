@@ -352,10 +352,14 @@ func (s *Store) commitWithDescriptionLocked(description, principal string, boots
 	// — whereas C is already the durable content, so converging to it needs
 	// no further write to hold the invariant.
 	resolutionDrained := false
+	// #19487: capture the incoming commit timestamp once so activeTimestamp,
+	// #16064 NextActiveTimestamp, and the audit journal entry agree to the
+	// nanosecond.
+	commitTime := s.commitNowLocked()
 	// #16064: publish the old-history/next-active dual binding before the active
 	// rename. This is best-effort history protection only; active.json remains
 	// canonical and a preparation write failure must not reject the commit.
-	if err := s.prepareRollbackForCommit(committedTree, description); err != nil {
+	if err := s.prepareRollbackForCommit(committedTree, commitTime, description); err != nil {
 		slog.Warn("failed to prepare rollback metadata for commit", "err", err)
 	}
 	if err := s.writeActive(committedTree); err != nil {
@@ -402,15 +406,19 @@ func (s *Store) commitWithDescriptionLocked(description, principal string, boots
 	// new commit; a no-op when no debt is owed.
 	s.discardSupersededFirstCommitTeardownLocked(guardedConfigHash(committedTree))
 
-	// Push current active to history with description
+	// Push current active to history with ITS OWN commit timestamp and comment
+	// (#19487), then promote candidate to active with the new commit metadata.
 	s.history.Push(&HistoryEntry{
 		Config:    s.active.Clone(),
-		Timestamp: time.Now(),
-		Comment:   description,
+		Timestamp: s.activeTimestamp,
+		Comment:   s.activeComment,
 	})
 
 	// Promote candidate to active
 	s.active = committedTree
+	s.activeTimestamp = commitTime
+	s.activeComment = description
+	s.clearLoadedConfirmPrevLocked()
 	s.loadRawActiveHash = ""
 	s.advisoryBaselineTree = committedTree // #18719: callers invalidate if reminders were not presented
 	s.candidate = s.active.Clone()
@@ -465,6 +473,7 @@ func (s *Store) commitWithDescriptionLocked(description, principal string, boots
 
 	// Log to journal with description
 	s.journalLog(&JournalEntry{
+		Timestamp:  commitTime,
 		Action:     "commit",
 		Detail:     description,
 		ConfigHash: journalConfigHash(s.active),
@@ -833,9 +842,25 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		return nil, fmt.Errorf("commit confirmed failed: persist rollback record before active config: %w", err)
 	}
 	runCommitConfirmedCrashHook(commitConfirmedStageRecord)
+	// #19487: capture the incoming commit-confirmed timestamp once so
+	// activeTimestamp, #16064 NextActiveTimestamp, and the journal entry match.
+	// Also publish the rollback target's confirm_prev_timestamp / comment into
+	// the #16064 preparation record before WriteActive so a crash between
+	// WriteActive and saveRollbackFiles still recovers the exact rollback target
+	// metadata on boot.
+	commitTime := s.commitNowLocked()
+	var nextConfirmPrev rollbackPrepareConfirmPrev
+	nextConfirmPrev.override = true
+	if s.confirmTimer != nil {
+		nextConfirmPrev.timestamp = s.confirmPrevTimestamp
+		nextConfirmPrev.comment = s.confirmPrevComment
+	} else if everCommittedOnEntry && !activeAbsentOnEntry {
+		nextConfirmPrev.timestamp = s.activeTimestamp
+		nextConfirmPrev.comment = s.activeComment
+	}
 	// #16064: same best-effort rollback preparation as the plain commit path,
 	// after the durable confirm record and immediately before active rename.
-	if err := s.prepareRollbackForCommit(committedTree, ""); err != nil {
+	if err := s.prepareRollbackForCommitWithConfirmPrev(committedTree, commitTime, "", nextConfirmPrev); err != nil {
 		slog.Warn("failed to prepare rollback metadata for commit confirmed", "err", err)
 	}
 	if err := s.writeActive(committedTree); err != nil {
@@ -880,6 +905,8 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		// Save current active state for potential rollback.
 		s.confirmPrevTree = s.active.Clone()
 		s.confirmPrevCfg = s.compiled
+		s.confirmPrevTimestamp = s.activeTimestamp
+		s.confirmPrevComment = s.activeComment
 		// #6538 records first-commit-ness HERE, where it is known, instead of
 		// re-deriving it later from confirmPrevCfg==nil. #7291 corrects WHAT is
 		// recorded: the durable never-committed marker, not the compiled
@@ -910,14 +937,19 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		s.confirmPrevAbsent = activeAbsentOnEntry
 	}
 
-	// Push current active to history
+	// Push current active to history with ITS OWN commit timestamp and comment
+	// (#19487), then promote candidate to active with the new commit metadata.
 	s.history.Push(&HistoryEntry{
 		Config:    s.active.Clone(),
-		Timestamp: time.Now(),
+		Timestamp: s.activeTimestamp,
+		Comment:   s.activeComment,
 	})
 
 	// Promote candidate to active
 	s.active = committedTree
+	s.activeTimestamp = commitTime
+	s.activeComment = ""
+	s.clearLoadedConfirmPrevLocked()
 	s.loadRawActiveHash = ""
 	s.advisoryBaselineTree = committedTree // #18719: callers invalidate if reminders were not presented
 	s.candidate = s.active.Clone()
@@ -931,6 +963,7 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 
 	// Log to journal
 	s.journalLog(&JournalEntry{
+		Timestamp:  commitTime,
 		Action:     "commit_confirmed",
 		ConfigHash: journalConfigHash(s.active),
 		Principal:  principal,
@@ -1281,6 +1314,8 @@ func (s *Store) cancelPendingConfirmTimerLocked() bool {
 	s.confirmTimer = nil
 	s.confirmPrevTree = nil
 	s.confirmPrevCfg = nil
+	s.confirmPrevTimestamp = time.Time{}
+	s.confirmPrevComment = ""
 	s.confirmPrevFirst = false
 	s.confirmPrevAbsent = false
 	s.confirmDeadline = time.Time{} // #9615
@@ -1533,6 +1568,12 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 	prevAbsentRollback := s.confirmPrevAbsent
 	s.confirmPrevAbsent = false
 	targetTree := s.confirmPrevTree
+	targetTimestamp := s.confirmPrevTimestamp
+	targetComment := s.confirmPrevComment
+	if prevAbsentRollback || s.confirmPrevFirst {
+		targetTimestamp = time.Time{}
+		targetComment = ""
+	}
 	if prevAbsentRollback {
 		targetTree = &config.ConfigTree{}
 	}
@@ -1545,17 +1586,19 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		// before active.json is rewritten and before s.active/s.history shift,
 		// so a crash between active rename and saveRollbackFiles still recovers
 		// byte-verifiable history instead of mass-tombstoning the ladder.
-		if err := s.prepareRollbackForCommit(targetTree, ""); err != nil {
+		if err := s.prepareRollbackForCommit(targetTree, targetTimestamp, targetComment); err != nil {
 			slog.Warn("failed to prepare rollback metadata for commit-confirmed timeout", "err", err)
 		}
 	}
 	if revertedTree != nil {
-		// #19480: preserve the timed-out unconfirmed configuration in rollback
-		// slot 1 (matching Junos `rollback 1; commit` auto-rollback semantics)
-		// instead of discarding it and leaving a duplicate of active in slot 1.
+		// #19480 / #19487: preserve the timed-out unconfirmed configuration in
+		// rollback slot 1 with ITS OWN commit timestamp and comment (matching
+		// `show system commit history`, which labels the timed-out
+		// commit_confirmed row as slot 1).
 		s.history.Push(&HistoryEntry{
 			Config:    revertedTree,
-			Timestamp: time.Now(),
+			Timestamp: s.activeTimestamp,
+			Comment:   s.activeComment,
 		})
 	}
 	targetCompiled := s.confirmPrevCfg
@@ -1563,6 +1606,9 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		targetCompiled = nil
 	}
 	s.active = targetTree
+	s.activeTimestamp = targetTimestamp
+	s.activeComment = targetComment
+	s.clearLoadedConfirmPrevLocked()
 	s.loadRawActiveHash = ""
 	s.compiled = targetCompiled
 	s.publishActiveLocked() // #9905: publish the new active snapshot
@@ -1587,6 +1633,8 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 
 	s.confirmTimer = nil
 	s.confirmPrevTree = nil
+	s.confirmPrevTimestamp = time.Time{}
+	s.confirmPrevComment = ""
 	// #1922 Item 1b: first-commit rollback target. On a fresh-store FIRST
 	// commit confirmed, confirmPrevCfg is nil here, so prevCfg below is nil
 	// and ok is true — the store reverts to the empty tree. The caller
@@ -2137,6 +2185,94 @@ func multisetLineDiffCounts(oldLines, newLines []string) (added, removed int) {
 	return len(newLines) - matched, len(oldLines) - matched
 }
 
+// clearLoadedConfirmPrevLocked drops transient confirm-prev and skew-active
+// metadata cached by loadRollbackHistory once boot recovery completes or any
+// subsequent promotion advances s.active (#19487). Caller holds s.mu.
+func (s *Store) clearLoadedConfirmPrevLocked() {
+	s.loadedConfirmPrevValid = false
+	s.loadedConfirmPrevTimestamp = time.Time{}
+	s.loadedConfirmPrevComment = ""
+	s.loadedSkewPrevActiveHash = ""
+	s.loadedSkewPrevActiveTimestamp = time.Time{}
+	s.loadedSkewPrevActiveComment = ""
+}
+
+// historyMetadataForHashesLocked finds the most recent live rollback history
+// entry matching any non-empty journal config hash in hashes (#19487). Caller
+// holds s.mu.
+func (s *Store) historyMetadataForHashesLocked(hashes ...string) (time.Time, string, bool) {
+	matches := func(h string) bool {
+		if h == "" {
+			return false
+		}
+		for _, want := range hashes {
+			if want != "" && h == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, entry := range s.history.List() {
+		if entry != nil && entry.Config != nil && matches(journalConfigHash(entry.Config)) {
+			return entry.Timestamp, entry.Comment, true
+		}
+	}
+	return time.Time{}, "", false
+}
+
+// resolveConfirmPrevMetadataLocked recovers the original commit timestamp and
+// comment for a pending commit-confirmed rollback target during boot recovery
+// (#19487) without modifying confirm.json's strict schema:
+//  1. persisted confirm_prev_timestamp / confirm_prev_comment from
+//     rollback-meta.json (captured by loadRollbackHistory when the sidecar
+//     matched active, including #16064 pendingSkew and #10825 migrationAlias);
+//  2. #16064 pendingSkew sidecar ActiveTimestamp/ActiveComment when ActiveHash
+//     matches prevTree (pre- or post-normalization);
+//  3. legacy pre-#19487 fallback: newest live rollback history slot matching
+//     prevTree (pre- or post-normalization), then newest commit-producing
+//     journal entry (commit, commit_confirmed, config_sync) matching either
+//     hash (covering tombstoned/rotated-out/empty slots).
+//
+// Caller holds s.mu.
+func (s *Store) resolveConfirmPrevMetadataLocked(prevTree *config.ConfigTree, rawPrevGuardedHash, rawPrevJournalHash string) (time.Time, string) {
+	if s.loadedConfirmPrevValid {
+		return s.loadedConfirmPrevTimestamp, s.loadedConfirmPrevComment
+	}
+	normPrevGuardedHash := guardedConfigHash(prevTree)
+	if s.loadedSkewPrevActiveHash != "" &&
+		(s.loadedSkewPrevActiveHash == rawPrevGuardedHash ||
+			(normPrevGuardedHash != "" && s.loadedSkewPrevActiveHash == normPrevGuardedHash)) &&
+		(!s.loadedSkewPrevActiveTimestamp.IsZero() || s.loadedSkewPrevActiveComment != "") {
+		return s.loadedSkewPrevActiveTimestamp, s.loadedSkewPrevActiveComment
+	}
+	normPrevJournalHash := journalConfigHash(prevTree)
+	if ts, comment, ok := s.historyMetadataForHashesLocked(rawPrevJournalHash, normPrevJournalHash); ok {
+		return ts, comment
+	}
+	if s.journal != nil {
+		if entries, err := s.journal.Tail(0); err == nil {
+			for i := len(entries) - 1; i >= 0; i-- {
+				e := entries[i]
+				if e == nil || e.ConfigHash == "" {
+					continue
+				}
+				switch e.Action {
+				case "commit", "commit_confirmed", "config_sync":
+					if (rawPrevJournalHash != "" && e.ConfigHash == rawPrevJournalHash) ||
+						(normPrevJournalHash != "" && e.ConfigHash == normPrevJournalHash) {
+						comment := ""
+						if e.Action == "commit" {
+							comment = e.Detail
+						}
+						return e.Timestamp, comment
+					}
+				}
+			}
+		}
+	}
+	return time.Time{}, ""
+}
+
 // rollbackPath returns the file path for rollback slot n (1-based).
 func (s *Store) rollbackPath(n int) string {
 	return filepath.Join(filepath.Dir(s.filePath), fmt.Sprintf("%s.%d", filepath.Base(s.filePath), n))
@@ -2298,7 +2434,7 @@ func (s *Store) loadRollbackHistory() {
 
 	snap := s.readRollbackMetadataSnapshotFull()
 	generation, metadataActiveHash, metadataActiveIdentity, metadata := snap.Generation, snap.ActiveHash, snap.Identity, snap.Entries
-	currentActiveHash, currentActiveIdentity, currentActiveOK := s.rollbackActiveBindingFromDisk()
+	currentActiveHash, currentActiveIdentity, currentActiveCommitted, currentActiveOK := s.rollbackActiveBindingFromDiskWithMeta()
 
 	migrationStage, migrationStageOK := s.readAPIAuthMigrationStaging()
 	migrationAlias := currentActiveOK && apiAuthMigrationAliasMatches(
@@ -2316,6 +2452,47 @@ func (s *Store) loadRollbackHistory() {
 		snap.NextActiveHash == currentActiveHash
 	generationMismatch := strictMismatch && !migrationAlias && !nextActiveCertifiesDisk
 	pendingSkew := strictMismatch && nextActiveCertifiesDisk
+
+	// #19487: restore the active generation's own commit timestamp and comment.
+	// Never-committed (committed=0) and absent-active stores keep zero/empty.
+	// On a certified #16064 crash skew, active.json holds the prepared next
+	// generation so restore NextActive*; on normal load restore Active* when
+	// the sidecar matches; on legacy pre-#19487 sidecars (or uncertified
+	// active rewrites) fall back to active.json's own mtime.
+	s.activeTimestamp = time.Time{}
+	s.activeComment = ""
+	s.clearLoadedConfirmPrevLocked()
+	if currentActiveOK && currentActiveCommitted {
+		sidecarMatchesActive := !generationMismatch &&
+			(pendingSkew || migrationAlias || snap.ActiveHash == "" || snap.ActiveHash == currentActiveHash)
+		if sidecarMatchesActive && (!snap.ConfirmPrevTimestamp.IsZero() || snap.ConfirmPrevComment != "") {
+			s.loadedConfirmPrevValid = true
+			s.loadedConfirmPrevTimestamp = snap.ConfirmPrevTimestamp
+			s.loadedConfirmPrevComment = snap.ConfirmPrevComment
+		}
+		if pendingSkew && snap.ActiveHash != "" && (!snap.ActiveTimestamp.IsZero() || snap.ActiveComment != "") {
+			s.loadedSkewPrevActiveHash = snap.ActiveHash
+			s.loadedSkewPrevActiveTimestamp = snap.ActiveTimestamp
+			s.loadedSkewPrevActiveComment = snap.ActiveComment
+		}
+		switch {
+		case pendingSkew:
+			if !snap.NextActiveTimestamp.IsZero() || snap.NextActiveComment != "" {
+				s.activeTimestamp = snap.NextActiveTimestamp
+				s.activeComment = snap.NextActiveComment
+			} else {
+				s.activeTimestamp = currentActiveIdentity.ModTime
+			}
+		case generationMismatch:
+			s.activeTimestamp = currentActiveIdentity.ModTime
+		case (snap.ActiveHash == "" || snap.ActiveHash == currentActiveHash || migrationAlias) &&
+			(!snap.ActiveTimestamp.IsZero() || snap.ActiveComment != ""):
+			s.activeTimestamp = snap.ActiveTimestamp
+			s.activeComment = snap.ActiveComment
+		default:
+			s.activeTimestamp = currentActiveIdentity.ModTime
+		}
+	}
 	for i := 1; i <= s.history.MaxSize(); i++ {
 		path := s.rollbackPath(i)
 		// #8597 (muse-004 K70): bounded, like every other authoritative read in
@@ -2382,7 +2559,7 @@ func (s *Store) loadRollbackHistory() {
 		if pendingSkew {
 			if valid, ts, comment := rollbackSkewSlotAdmission(snap, pendingSkew, i, rollbackSlotHash(data), identity, identityOK); valid {
 				skewSlotValid = true
-				if !ts.IsZero() || comment != "" {
+				if i-1 < len(metadata) || !ts.IsZero() || comment != "" {
 					slotTimestamp = ts
 					slotComment = comment
 				}

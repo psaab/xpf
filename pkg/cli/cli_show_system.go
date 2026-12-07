@@ -1135,7 +1135,7 @@ func (c *CLI) handleShowSystem(args []string) error {
 			return nil
 		}
 		for i, entry := range entries {
-			fmt.Printf("  rollback %d: %s\n", i+1, entry.Timestamp.Format("2006-01-02 15:04:05"))
+			fmt.Printf("  rollback %d: %s\n", i+1, configstore.FormatRollbackTimestamp(entry.Timestamp))
 		}
 		return nil
 

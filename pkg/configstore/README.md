@@ -2212,6 +2212,25 @@ owned by the `journal/` subpackage.
   When `active.json` is absent, surviving rollback slots remain available for
   the fail-closed recovery path (#10297). Generationless legacy metadata keeps
   its prior interpretation.
+- **Rollback slots carry committed-at metadata, not supersession time (#19487).**
+  `Store` tracks the active generation's own commit timestamp and description
+  (`activeTimestamp`, `activeComment`) and persists them in `rollback-meta.json`
+  (`active_timestamp`, `active_comment`, plus `next_active_timestamp` /
+  `next_active_comment` during `#16064` preparation and
+  `confirm_prev_timestamp` / `confirm_prev_comment` while a `commit confirmed`
+  window is pending). Plain commits, `commit confirmed`, timeout auto-rollbacks
+  (`PromoteRollback` / `recoverPendingConfirmLocked`), and distinct `SyncApply`
+  promotions push the outgoing active generation's own metadata onto `s.history`
+  rather than the incoming commit's timestamp/comment, so `ListHistory()[k-1]`
+  agrees with `ListCommitHistoryRows` slot `k` across CLI `show system rollback`,
+  gRPC `ListHistory`, and REST `/api/v1/config/history`. Boot confirm recovery
+  restores the rollback target's original metadata from `confirm_prev_*` (falling
+  back to `#16064` pre-skew `active_*`, then pre-/post-normalization `s.history`
+  and journal commit rows on legacy sidecars) without changing `confirm.json`'s
+  strict schema. The pre-first-commit empty tree carries a zero timestamp
+  formatted by `FormatRollbackTimestamp` as `initial (uncommitted)`. Pre-#19487
+  sidecars without `active_timestamp` load cleanly and fall back to
+  `active.json`'s mtime for the active generation.
 - **Active rewrites without a history shift rebind the sidecar (#14578, #15023, #19480).**
   The degraded persist-retry heal (`retryActiveConfigPersistLocked`, when
   no shifted ladder was deferred) rewrites `active.json` (new inode)

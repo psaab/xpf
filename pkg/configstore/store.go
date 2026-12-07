@@ -699,6 +699,62 @@ type Store struct {
 	// on-disk active already matched the effective in-memory tree or after any
 	// subsequent active promotion / durable active write replaces active.json.
 	loadRawActiveHash string
+
+	// activeTimestamp and activeComment record when the current s.active
+	// generation was committed (or synced/promoted) and its commit description
+	// (#19487). When a later commit, commit-confirmed, sync, or timeout
+	// auto-rollback supersedes s.active, these attributes are pushed onto
+	// s.history alongside s.active.Clone() so rollback slot N carries the
+	// commit time and comment of the generation stored in slot N, not the
+	// next-newer generation that superseded it. Zero/empty for the initial
+	// pre-first-commit empty tree or absent-active placeholder. Guarded by mu.
+	activeTimestamp time.Time
+	activeComment   string
+
+	// confirmPrevTimestamp and confirmPrevComment preserve the activeTimestamp
+	// and activeComment of confirmPrevTree while a commit-confirmed window is
+	// pending (kept intact across nested commit-confirmed arms, matching
+	// confirmPrevTree) so PromoteRollback restores the rollback target's own
+	// commit metadata onto s.active (#19487). Guarded by mu.
+	confirmPrevTimestamp time.Time
+	confirmPrevComment   string
+
+	// loadedConfirmPrev* and loadedSkewPrevActive* cache the persisted
+	// confirm-prev and pre-skew active metadata captured from rollback-meta.json
+	// by loadRollbackHistory before Store.Load runs any api-auth migration
+	// rewrite and before recoverPendingConfirmLocked consumes them (#19487).
+	// Always cleared once recoverPendingConfirmLocked finishes or any promotion
+	// advances s.active. Guarded by mu.
+	loadedConfirmPrevValid        bool
+	loadedConfirmPrevTimestamp    time.Time
+	loadedConfirmPrevComment      string
+	loadedSkewPrevActiveHash      string
+	loadedSkewPrevActiveTimestamp time.Time
+	loadedSkewPrevActiveComment   string
+
+	// commitClock overrides time.Now when stamping commit, commit-confirmed,
+	// and sync generations (SetCommitClockForTesting, #19487). Nil in
+	// production. Guarded by mu.
+	commitClock func() time.Time
+}
+
+// commitNowLocked returns the wall-clock timestamp for a new active
+// generation. Caller holds s.mu.
+func (s *Store) commitNowLocked() time.Time {
+	if s.commitClock != nil {
+		return s.commitClock()
+	}
+	return time.Now()
+}
+
+// SetCommitClockForTesting overrides the wall clock used to stamp commit,
+// commit-confirmed, and sync generations on this Store (#19487). Per-Store so
+// parallel tests across packages can pin deterministic timestamps without
+// sleeping or mutating package globals. Nil restores time.Now.
+func (s *Store) SetCommitClockForTesting(fn func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commitClock = fn
 }
 
 // New creates a new config store. It fails closed when the .configdb
@@ -1447,12 +1503,16 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	// handles legacy cleartext credentials whose fresh salts change the
 	// rendered digest. Real credential changes fail verification, and real
 	// non-credential changes fail structural equivalence, so both still push.
+	syncTime := s.commitNowLocked()
 	syncShiftedHistory := incomingDigest != activeDigest && !syncEquivalentToActive
 	var historyEntry *HistoryEntry
 	if syncShiftedHistory {
+		// #19487: stamp the outgoing active generation with its own commit
+		// timestamp and comment, not the incoming sync time.
 		historyEntry = &HistoryEntry{
 			Config:    s.active.Clone(),
-			Timestamp: time.Now(),
+			Timestamp: s.activeTimestamp,
+			Comment:   s.activeComment,
 		}
 	}
 	var candidate *config.ConfigTree
@@ -1479,6 +1539,15 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 		s.history.Push(historyEntry)
 	}
 
+	// #19487: advance active metadata when sync installs a new generation,
+	// initializes a never-committed store, or materializes active.json over a
+	// #10297 absent-active store; an idempotent repeat sync (#12163) over an
+	// already-present committed active generation preserves its commit metadata.
+	if syncShiftedHistory || !s.everCommitted || s.activeAbsent {
+		s.activeTimestamp = syncTime
+		s.activeComment = ""
+	}
+	s.clearLoadedConfirmPrevLocked()
 	s.active = tree
 	s.loadRawActiveHash = ""
 	s.compiled = compiled
@@ -1607,6 +1676,7 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	}
 
 	s.journalLog(&JournalEntry{
+		Timestamp:  syncTime,
 		Action:     "config_sync",
 		ConfigHash: nextJournalHash,
 		Principal:  "system:cluster-sync",

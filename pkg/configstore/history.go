@@ -15,6 +15,18 @@ type HistoryEntry struct {
 	Comment   string
 }
 
+// FormatRollbackTimestamp formats a rollback slot's commit timestamp for
+// display across CLI, gRPC, and REST history surfaces (#19487). A zero
+// timestamp marks a generation that was never committed (such as the initial
+// pre-first-commit empty tree) and renders explicitly instead of Go's zero
+// time "0001-01-01 00:00:00".
+func FormatRollbackTimestamp(ts time.Time) string {
+	if ts.IsZero() {
+		return "initial (uncommitted)"
+	}
+	return ts.Format("2006-01-02 15:04:05")
+}
+
 // History is a fixed-size ring buffer for configuration history.
 type History struct {
 	entries []*HistoryEntry

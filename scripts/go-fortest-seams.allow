@@ -87,6 +87,7 @@ pkg/configstore.(Store).CancelConfirmTimerForTesting	cross-package seam: called 
 pkg/configstore.(Store).ConfirmGenForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon
 pkg/configstore.(Store).InvokeRollbackTimerForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon
 pkg/configstore.(Store).SetAfterCandidateGateSampleForTesting	cross-package seam: called by tests in pkg/api, pkg/grpcapi
+pkg/configstore.(Store).SetCommitClockForTesting	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/grpcapi (#19487)
 pkg/configstore.(Store).SetCompiledForTesting	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon and 1 more
 pkg/configstore.(Store).SetConfirmPrevCfgForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/configstore.(Store).SetPersistRetryBackoffForTesting	cross-package seam: called by tests in pkg/daemon

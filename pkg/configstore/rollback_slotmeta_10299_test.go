@@ -156,17 +156,20 @@ func TestRollbackSlotMetadataRejectsStaleManifestForDuplicateBytes_10299(t *test
 	if _, err := s.CommitWithDescription("same-bytes-old"); err != nil {
 		t.Fatalf("first no-op commit: %v", err)
 	}
+	if _, err := s.CommitWithDescription("same-bytes-new"); err != nil {
+		t.Fatalf("second no-op commit: %v", err)
+	}
 	_, _, _, stale := s.readRollbackMetadataSnapshot()
 	stale = append([]rollbackSlotMetadataEntry(nil), stale...)
 	if len(stale) == 0 || stale[0].Comment != "same-bytes-old" {
 		t.Fatalf("setup: stale sidecar lacks the duplicate-byte comment: %#v", stale)
 	}
-	if _, err := s.CommitWithDescription("same-bytes-new"); err != nil {
-		t.Fatalf("second no-op commit: %v", err)
+	if _, err := s.CommitWithDescription("same-bytes-push"); err != nil {
+		t.Fatalf("third no-op commit: %v", err)
 	}
 	_, _, _, fresh := s.readRollbackMetadataSnapshot()
-	if len(fresh) == 0 || fresh[0].Hash != stale[0].Hash {
-		t.Fatalf("setup: no-op commits did not retain identical slot bytes: stale=%#v fresh=%#v", stale, fresh)
+	if len(fresh) == 0 || fresh[0].Hash != stale[0].Hash || fresh[0].Comment != "same-bytes-new" {
+		t.Fatalf("setup: no-op commits did not retain identical slot bytes with new comment: stale=%#v fresh=%#v", stale, fresh)
 	}
 	if stale[0].Inode == fresh[0].Inode && stale[0].ModTime.Equal(fresh[0].ModTime) {
 		t.Fatalf("setup: rollback slot rewrite did not change its file identity: stale=%#v fresh=%#v", stale[0], fresh[0])
