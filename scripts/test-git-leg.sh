@@ -29,11 +29,21 @@ GIT_LEG_TESTS=(
 	"./pkg/refactoraudit/ TestGeneratorDeterministic"
 	"./pkg/refactoraudit/ TestAuditedPathPredicateAgreesWithGenerator"
 	"./pkg/refactoraudit/ TestTouchedFileCrossedModularityThreshold"
+	"./pkg/refactoraudit/ TestNoUnresolvedConflictMarkers"
+	"./pkg/refactoraudit/ TestClosedIssue8276IsNotNamedAsTheIPsecOwner9506"
 	"./pkg/config/ TestNoTrackedFileCarriesARealClusterKey18744"
 	"./pkg/dataplane/ TestFreshnessGateRejectsHandRegeneratedManifest13963"
+	"./pkg/dataplane/ TestLegacyBPFRemovalManifestCoversTrackedGeneratedArtifacts"
+	"./pkg/dataplane/ TestLegacyBPFRemovalManifestCoversTrackedBPFSourceTree"
+	"./pkg/dataplane/ TestLegacyBPFRemovalManifestEntriesResolveToTrackedFiles"
+	"./pkg/docsref/ TestNoNewDanglingDocCitations"
+	"./pkg/docsref/ TestBaselineHasNoResolvedOrUncitedEntries"
 	"./pkg/docsref/ TestNoNewDanglingSourcePathCitations"
 	"./pkg/docsref/ TestSourcePathBaselineNoResolvedOrUncited"
 	"./pkg/docsref/ TestNoTrackedFileIgnoredByGitignore17315"
+	"./pkg/memlockcensus/ TestMemlockCensusMatchesTheTree"
+	"./pkg/memlockcensus/ TestTheScannerExcludesItselfAndOnlyItself"
+	"./pkg/upgrade/manifest/ TestManagedBinaryDriftCanary"
 )
 
 if [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]]; then

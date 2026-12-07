@@ -175,12 +175,18 @@ PY
 	[ $? -eq 124 ] && ext_timedout=yes
 
 	read -r built collected failed verdict < <(mutation_score_log "$lang" "$log" "$applied" "$ext_timedout")
+	# #19410: a Go cell whose $GOTESTJSON_LOG stayed empty never ran the main
+	# `go test -json ./...` suite. Refuse to turn an earlier non-JSON failure
+	# (or partial log) into a fake KILLED/ESCAPED verdict.
+	if [ "$lang" = go ]; then
+		verdict=$(mutation_verdict_require_go_json "$verdict" "$GOTESTJSON_LOG")
+	fi
 	# #8231 attribution. Only for go, only when the cell named a target, and only
 	# when the stream actually arrived — an empty or missing side file must NOT
 	# be read as "no failing tests", which is the indistinguishable-from-healthy
 	# value this whole mechanism exists to avoid.
 	attributed=no
-	if [ "$lang" = go ] && [ -n "${target:-}" ] && [ -s "$GOTESTJSON_LOG" ]; then
+	if [ "$lang" = go ] && [ -n "${target:-}" ] && [ -s "$GOTESTJSON_LOG" ] && [[ "$verdict" != VOID* && "$verdict" != REFUSED* ]]; then
 		# shellcheck disable=SC2046  # deliberate word-splitting: the helper
 		# takes the failing names as separate arguments.
 		verdict=$(mutation_verdict_for_target "$verdict" "$target" \
@@ -192,7 +198,10 @@ PY
 			verdict=$(mutation_verdict_for_message "$verdict" "$target" "$expect" "$GOTESTJSON_LOG")
 		fi
 	elif [ -n "${expect:-}" ]; then
-		echo "[$label] note: the expect column needs a target column and a go -json stream; ignored"
+		case "$verdict" in
+		VOID*|REFUSED*) ;;
+		*) echo "[$label] note: the expect column needs a target column and a go -json stream; ignored" ;;
+		esac
 	fi
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
 		"$label" "$file" "$lang" "$applied" "$built" "$collected" "$failed" "$verdict" >> "$OUT"

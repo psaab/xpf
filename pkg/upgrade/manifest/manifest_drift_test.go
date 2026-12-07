@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testguard"
 )
 
 // repoRoot walks up from this test file's directory until it finds go.mod,
@@ -769,6 +771,7 @@ func TestManagedBinaryDriftCanary(t *testing.T) {
 	for _, name := range want {
 		nameSet[name] = true
 	}
+	testguard.RequireGitCheckout(t, root)
 	out, err := exec.Command("git", "-C", root, "ls-files").Output()
 	if err != nil {
 		t.Fatalf("git ls-files: %v (the census needs a git checkout)", err)

@@ -534,10 +534,18 @@ GOTESTJSON ?=
 # panic; scripts/go-test-json.sh / go-test-watch.sh VOID such a leg (exit 3).
 # `keep` makes VOID sticky: a later failing leg cannot overwrite status 3, so
 # the recipe ends "Error 3" (make itself exits 2 on any recipe failure).
+# #19410: test-race-dp runs via the shared TEST_RACE_DP_RECIPE variable
+# directly inside test-go's shell rather than as a hard Make prerequisite or
+# via $(MAKE). Avoiding a prerequisite prevents a race-leg failure from
+# aborting Make before go vet, go test ./..., GOTESTJSON, and the censuses
+# run; avoiding $(MAKE) keeps `make -n test-go` / `make -n test` a true
+# dry-run (no implicit `+` recursive execution) and preserves sticky exit 3
+# (VOID timeout) from go-test-watch.sh without GNU Make normalizing it to 2.
 GOTEST_TIMEOUT ?= 60m
-test-go: test-race-dp
+test-go:
 	@status=0; \
 	keep() { [ "$$status" -eq 3 ] || status=$$1; }; \
+	( $(TEST_RACE_DP_RECIPE) ) || keep $$?; \
 	$(GO) vet ./... || keep $$?; \
 	[ -z "$(GOTESTJSON)" ] || : > "$(GOTESTJSON)"; \
 	bash ./scripts/go-test-json.sh "$(GOTESTJSON)" "$(GO)" -timeout $(GOTEST_TIMEOUT) ./... || keep $$?; \
@@ -591,30 +599,37 @@ check-nft-deadcode:
 # spelling here too: pkg/cluster's TestRaceGateCoversTheClusterProbes6550
 # parses this line, and pkg/daemon's canary reads the FIRST -run line in
 # this recipe, so this leg must stay BELOW the pkg/daemon one.
+define TEST_RACE_DP_RECIPE
+race_status=0; \
+race_keep() { [ "$$race_status" -eq 3 ] || race_status=$$1; }; \
+for alt in DataplaneCell NATPoolAlarm ForwardingStatus BootstrapExit RuntimeDataplaneNeverBareRootManager EventStreamFallbackLoop ConnectedDrain RunUserspaceEventStream LiveDataPlane_ GRPCShowBuffers_ SystemAction_ GRPCServer_ RESTServer_ ManagementProbe ConsoleCLIProbeWiring FullResync ReconcilePassUsesOneDataplaneSnapshot ReconcileBlackholeWrappersStillReloadPerCall MTUWarningsCrossCommitRace ReappliesRSSKey; do \
+  $(GO) test -list "^Test.*($$alt)" ./pkg/daemon/ | grep -q '^Test' || { echo "test-race-dp: pkg/daemon -run alternative $$alt matches no test" >&2; race_keep 1; }; \
+done; \
+bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/daemon/ -run 'DataplaneCell|NATPoolAlarm|ForwardingStatus|BootstrapExit|RuntimeDataplaneNeverBareRootManager|EventStreamFallbackLoop|ConnectedDrain|RunUserspaceEventStream|LiveDataPlane_|GRPCShowBuffers_|SystemAction_|GRPCServer_|RESTServer_|ManagementProbe|ConsoleCLIProbeWiring|FullResync|ReconcilePassUsesOneDataplaneSnapshot|ReconcileBlackholeWrappersStillReloadPerCall|MTUWarningsCrossCommitRace|ReappliesRSSKey' -count=2 || race_keep $$?; \
+for alt in ArmedGate PreArm AllConcurrentSaveNoRace StatusPathReadRacesCompileWrite DetachXDPIsSerializedWithFenceLease RSSBootKeyFIFOAtThePathNeverBlocks RSSKeyReapply HungProbeIsBoundedByTheDiagnosticBudget19110 NeverDetachesALinkRegisteredMeanwhile19110 AtMostOneOccupantProbeInFlight19110; do \
+  $(GO) test -list "^Test.*($$alt)" ./pkg/dataplane/ | grep -q '^Test' || { echo "test-race-dp: pkg/dataplane -run alternative $$alt matches no test" >&2; race_keep 1; }; \
+done; \
+bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/dataplane/ -run 'ArmedGate|PreArm|AllConcurrentSaveNoRace|StatusPathReadRacesCompileWrite|DetachXDPIsSerializedWithFenceLease|RSSBootKeyFIFOAtThePathNeverBlocks|RSSKeyReapply|HungProbeIsBoundedByTheDiagnosticBudget19110|NeverDetachesALinkRegisteredMeanwhile19110|AtMostOneOccupantProbeInFlight19110' -count=2 || race_keep $$?; \
+for alt in DoesNotRaceUpdateGroups6550 DoesNotHoldMuAcrossManagerCallback6550 DoesNotRaceStopHeartbeat7257 StartHeartbeatSupersededByStopDoesNotPublish7257; do \
+  $(GO) test -list "^Test.*($$alt)" ./pkg/cluster/ | grep -q '^Test' || { echo "test-race-dp: pkg/cluster -run alternative $$alt matches no test" >&2; race_keep 1; }; \
+done; \
+bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/cluster/ -run 'DoesNotRaceUpdateGroups6550|DoesNotHoldMuAcrossManagerCallback6550|DoesNotRaceStopHeartbeat7257|StartHeartbeatSupersededByStopDoesNotPublish7257' -count=2 || race_keep $$?; \
+for alt in 17175 18760 9051; do \
+  $(GO) test -list "^Test.*($$alt)" ./pkg/grpcapi/ | grep -q '^Test' || { echo "test-race-dp: pkg/grpcapi -run alternative $$alt matches no test" >&2; race_keep 1; }; \
+done; \
+bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/grpcapi/ -run '17175|18760|9051' -count=2 || race_keep $$?; \
+bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) -run 'Race|Concurrent' -count=1 $$($(GO) list ./pkg/... ./cmd/...) || race_keep $$?; \
+(exit $$race_status)
+endef
+
 test-race-dp:
-	@for alt in DataplaneCell NATPoolAlarm ForwardingStatus BootstrapExit RuntimeDataplaneNeverBareRootManager EventStreamFallbackLoop ConnectedDrain RunUserspaceEventStream LiveDataPlane_ GRPCShowBuffers_ SystemAction_ GRPCServer_ RESTServer_ ManagementProbe ConsoleCLIProbeWiring FullResync ReconcilePassUsesOneDataplaneSnapshot ReconcileBlackholeWrappersStillReloadPerCall MTUWarningsCrossCommitRace ReappliesRSSKey; do \
-		$(GO) test -list "^Test.*($$alt)" ./pkg/daemon/ | grep -q '^Test' || { echo "test-race-dp: pkg/daemon -run alternative $$alt matches no test" >&2; exit 1; }; \
-	done
-	bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/daemon/ -run 'DataplaneCell|NATPoolAlarm|ForwardingStatus|BootstrapExit|RuntimeDataplaneNeverBareRootManager|EventStreamFallbackLoop|ConnectedDrain|RunUserspaceEventStream|LiveDataPlane_|GRPCShowBuffers_|SystemAction_|GRPCServer_|RESTServer_|ManagementProbe|ConsoleCLIProbeWiring|FullResync|ReconcilePassUsesOneDataplaneSnapshot|ReconcileBlackholeWrappersStillReloadPerCall|MTUWarningsCrossCommitRace|ReappliesRSSKey' -count=2
-	@for alt in ArmedGate PreArm AllConcurrentSaveNoRace StatusPathReadRacesCompileWrite DetachXDPIsSerializedWithFenceLease RSSBootKeyFIFOAtThePathNeverBlocks RSSKeyReapply HungProbeIsBoundedByTheDiagnosticBudget19110 NeverDetachesALinkRegisteredMeanwhile19110 AtMostOneOccupantProbeInFlight19110; do \
-		$(GO) test -list "^Test.*($$alt)" ./pkg/dataplane/ | grep -q '^Test' || { echo "test-race-dp: pkg/dataplane -run alternative $$alt matches no test" >&2; exit 1; }; \
-	done
-	bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/dataplane/ -run 'ArmedGate|PreArm|AllConcurrentSaveNoRace|StatusPathReadRacesCompileWrite|DetachXDPIsSerializedWithFenceLease|RSSBootKeyFIFOAtThePathNeverBlocks|RSSKeyReapply|HungProbeIsBoundedByTheDiagnosticBudget19110|NeverDetachesALinkRegisteredMeanwhile19110|AtMostOneOccupantProbeInFlight19110' -count=2
-	@for alt in DoesNotRaceUpdateGroups6550 DoesNotHoldMuAcrossManagerCallback6550 DoesNotRaceStopHeartbeat7257 StartHeartbeatSupersededByStopDoesNotPublish7257; do \
-		$(GO) test -list "^Test.*($$alt)" ./pkg/cluster/ | grep -q '^Test' || { echo "test-race-dp: pkg/cluster -run alternative $$alt matches no test" >&2; exit 1; }; \
-	done
-	bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/cluster/ -run 'DoesNotRaceUpdateGroups6550|DoesNotHoldMuAcrossManagerCallback6550|DoesNotRaceStopHeartbeat7257|StartHeartbeatSupersededByStopDoesNotPublish7257' -count=2
-	@for alt in 17175 18760 9051; do \
-		$(GO) test -list "^Test.*($$alt)" ./pkg/grpcapi/ | grep -q '^Test' || { echo "test-race-dp: pkg/grpcapi -run alternative $$alt matches no test" >&2; exit 1; }; \
-	done
-	bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) ./pkg/grpcapi/ -run '17175|18760|9051' -count=2
-	bash ./scripts/go-test-watch.sh $(GO) test -race -timeout $(GOTEST_TIMEOUT) -run 'Race|Concurrent' -count=1 $$($(GO) list ./pkg/... ./cmd/...)
+	@$(TEST_RACE_DP_RECIPE)
 
 # #16715: the property leg above races every Race/Concurrent-named test
 # in pkg/ and cmd/ by property, not by a hand-kept package list, so the
 # SNMP #13127 and syslog #9916 cells (and the next race-named cell in
 # any package) run under -race in `make test-go` via the test-race-dp
-# prerequisite. It deliberately has no per-package -list pre-check:
+# leg. It deliberately has no per-package -list pre-check:
 # -run 'Race|Concurrent' matching zero tests in a package is a
 # legitimate empty result, and pkg/docsref's
 # TestRaceGateCoversAllRaceNamedTests16715 census fails if any

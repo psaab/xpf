@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testguard"
 )
 
 // #9506: #8276 ("price the bounded kernel->userspace capture bridge for
@@ -127,9 +129,10 @@ func TestClosedOwnerCensusFlagsAStaleOwnerClaim9506(t *testing.T) {
 // repository.
 func TestClosedIssue8276IsNotNamedAsTheIPsecOwner9506(t *testing.T) {
 	root := repoRoot(t)
+	testguard.RequireGitCheckout(t, root)
 	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
 	if err != nil {
-		t.Skipf("git ls-files unavailable (%v); the census needs a git checkout", err)
+		t.Fatalf("git ls-files failed inside git checkout: %v", err)
 	}
 	seen := map[string]bool{}
 	var files []censusFile9506

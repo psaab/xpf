@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testguard"
 )
 
 const (
@@ -27,6 +29,7 @@ var legacyBPFManifestCodeSpanRE = regexp.MustCompile("`([^`]+)`")
 
 func TestLegacyBPFRemovalManifestCoversTrackedGeneratedArtifacts(t *testing.T) {
 	t.Parallel()
+	testguard.RequireGitCheckout(t, legacyBPFManifestRepoRoot)
 
 	manifest := readLegacyBPFManifest(t)
 	deletePaths := markdownPathSetForLegacyBPFManifest(
@@ -70,6 +73,7 @@ func TestLegacyBPFRemovalManifestCoversTrackedGeneratedArtifacts(t *testing.T) {
 
 func TestLegacyBPFRemovalManifestCoversTrackedBPFSourceTree(t *testing.T) {
 	t.Parallel()
+	testguard.RequireGitCheckout(t, legacyBPFManifestRepoRoot)
 
 	manifest := readLegacyBPFManifest(t)
 	deletePaths := markdownPathSetForLegacyBPFManifest(
@@ -107,6 +111,7 @@ func TestLegacyBPFRemovalManifestCoversTrackedBPFSourceTree(t *testing.T) {
 
 func TestLegacyBPFRemovalManifestEntriesResolveToTrackedFiles(t *testing.T) {
 	t.Parallel()
+	testguard.RequireGitCheckout(t, legacyBPFManifestRepoRoot)
 
 	manifest := readLegacyBPFManifest(t)
 	tracked := stringSet(gitTrackedFilesForLegacyBPFManifest(t))
@@ -197,7 +202,6 @@ func readLegacyBPFManifest(t *testing.T) string {
 func gitTrackedFilesForLegacyBPFManifest(t *testing.T, patterns ...string) []string {
 	t.Helper()
 
-	requireGitForLegacyBPFManifest(t)
 	args := append([]string{"ls-files", "--"}, patterns...)
 	cmd := exec.Command("git", args...)
 	cmd.Dir = legacyBPFManifestRepoRoot
@@ -216,17 +220,6 @@ func gitTrackedFilesForLegacyBPFManifest(t *testing.T, patterns ...string) []str
 	}
 	sort.Strings(files)
 	return files
-}
-
-func requireGitForLegacyBPFManifest(t *testing.T) {
-	t.Helper()
-
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skipf("git not available; skipping #1476 manifest canary: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(legacyBPFManifestRepoRoot, ".git")); err != nil {
-		t.Skipf("not a git checkout; skipping #1476 manifest canary: %v", err)
-	}
 }
 
 func markdownPathSetForLegacyBPFManifest(t *testing.T, section string) map[string]bool {

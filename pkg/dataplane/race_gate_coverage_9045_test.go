@@ -51,8 +51,10 @@ func dataplaneRaceRunPattern(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("read Makefile: %v", err)
 	}
+	lines := strings.Split(string(src), "\n")
+	var recipe []string
 	inRecipe := false
-	for _, line := range strings.Split(string(src), "\n") {
+	for _, line := range lines {
 		if strings.HasPrefix(line, "test-race-dp:") {
 			inRecipe = true
 			continue
@@ -63,6 +65,24 @@ func dataplaneRaceRunPattern(t *testing.T) string {
 		if line != "" && !strings.HasPrefix(line, "\t") {
 			break // the recipe ends at the first non-indented, non-blank line
 		}
+		recipe = append(recipe, line)
+		if strings.Contains(line, "$(TEST_RACE_DP_RECIPE)") {
+			inDef := false
+			for _, dl := range lines {
+				if strings.TrimSpace(dl) == "define TEST_RACE_DP_RECIPE" {
+					inDef = true
+					continue
+				}
+				if inDef {
+					if strings.TrimSpace(dl) == "endef" {
+						break
+					}
+					recipe = append(recipe, dl)
+				}
+			}
+		}
+	}
+	for _, line := range recipe {
 		// #16715: only a `test -race` line is the race leg. The #15241
 		// `go test -list` pre-check lines also name ./pkg/dataplane/
 		// and mention -run in their echo text, and since ce649fc they

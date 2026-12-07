@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testguard"
 )
 
 // baselineFile is the grandfathered census of citations that do not resolve on
@@ -27,17 +29,51 @@ const baselineFile = "testdata/known_dangling.txt"
 // checking exactly zero citations. Keep this POSIX-compatible.
 var citationRe = regexp.MustCompile(`docs/(research|pr)/[A-Za-z0-9._@/+-]+\.md`)
 
+// validateRepoRoot checks that root looks like the repository root by
+// requiring go.mod (never .git), so pure file-reading census tests execute on
+// plain runner lanes that sync the tree without .git (#19410).
+func validateRepoRoot(root string) error {
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		return fmt.Errorf("repo root %s missing expected go.mod: %w", root, err)
+	}
+	return nil
+}
+
 // repoRoot is pkg/docsref -> ../..
+// Pure file-reading census tests use repoRoot directly and run on plain
+// runner lanes (which sync the tree without .git, #19410). Tests that
+// shell out to `git` call testguard.RequireGitCheckout(t, root) and run in
+// `make test-git-leg`.
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
-		t.Fatalf("repo root %s does not look like a checkout: %v", root, err)
+	if err := validateRepoRoot(root); err != nil {
+		t.Fatal(err)
 	}
 	return root
+}
+
+// TestValidateRepoRootDoesNotRequireGit19410 pins the #19410 plain-lane
+// invariant so reverting validateRepoRoot from go.mod back to .git fails even
+// when executed inside a full git checkout or under mutate.sh.
+func TestValidateRepoRootDoesNotRequireGit19410(t *testing.T) {
+	t.Parallel()
+
+	noGitDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(noGitDir, "go.mod"), []byte("module example.com/test\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod fixture: %v", err)
+	}
+	if err := validateRepoRoot(noGitDir); err != nil {
+		t.Fatalf("validateRepoRoot rejected a plain tree with go.mod and no .git: %v", err)
+	}
+
+	emptyDir := t.TempDir()
+	if err := validateRepoRoot(emptyDir); err == nil {
+		t.Fatal("validateRepoRoot accepted an empty directory without go.mod")
+	}
 }
 
 // citations returns cited-path -> sorted citing files, over TRACKED files only.
@@ -207,6 +243,7 @@ func loadBaseline(t *testing.T) map[string]bool {
 // that does not exist on master, without adding it to the baseline.
 func TestNoNewDanglingDocCitations(t *testing.T) {
 	root := repoRoot(t)
+	testguard.RequireGitCheckout(t, root)
 	baseline := loadBaseline(t)
 	cited := citations(t, root)
 
@@ -247,6 +284,7 @@ func TestNoNewDanglingDocCitations(t *testing.T) {
 // one that nothing cites.
 func TestBaselineHasNoResolvedOrUncitedEntries(t *testing.T) {
 	root := repoRoot(t)
+	testguard.RequireGitCheckout(t, root)
 	baseline := loadBaseline(t)
 	cited := citations(t, root)
 

@@ -72,6 +72,7 @@ func raceGateRunPattern(t *testing.T) string {
 		t.Fatalf("read Makefile: %v", err)
 	}
 	lines := strings.Split(string(src), "\n")
+	var recipe []string
 	inRecipe := false
 	for _, line := range lines {
 		if strings.HasPrefix(line, "test-race-dp:") {
@@ -85,6 +86,24 @@ func raceGateRunPattern(t *testing.T) string {
 		if line != "" && !strings.HasPrefix(line, "\t") {
 			break
 		}
+		recipe = append(recipe, line)
+		if strings.Contains(line, "$(TEST_RACE_DP_RECIPE)") {
+			inDef := false
+			for _, dl := range lines {
+				if strings.TrimSpace(dl) == "define TEST_RACE_DP_RECIPE" {
+					inDef = true
+					continue
+				}
+				if inDef {
+					if strings.TrimSpace(dl) == "endef" {
+						break
+					}
+					recipe = append(recipe, dl)
+				}
+			}
+		}
+	}
+	for _, line := range recipe {
 		if !strings.Contains(line, "-run") {
 			continue
 		}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
+	"github.com/psaab/xpf/internal/testguard"
 )
 
 // repoRoot walks up to the directory holding go.mod, so the scan reads the
@@ -110,6 +111,7 @@ func scanTree(t *testing.T) []Site {
 // guard is a dead entry that makes the registry overstate what is conditional,
 // which is the same false-record harm one surface over.
 func TestMemlockCensusMatchesTheTree(t *testing.T) {
+	testguard.RequireGitCheckout(t, repoRoot(t))
 	tree := scanTree(t)
 
 	// Positive control on the scanner itself. If the scan comes back empty the
@@ -357,6 +359,7 @@ func TestRemedyTextNamesTheCapabilityTheGuardsNeed9337(t *testing.T) {
 // a prefix or a directory — the two ways this would silently grow.
 func TestTheScannerExcludesItselfAndOnlyItself(t *testing.T) {
 	root := repoRoot(t)
+	testguard.RequireGitCheckout(t, root)
 
 	if _, err := os.Stat(filepath.Join(root, selfFile)); err != nil {
 		t.Fatalf("selfFile %q does not exist: %v — an exclusion naming a path that "+

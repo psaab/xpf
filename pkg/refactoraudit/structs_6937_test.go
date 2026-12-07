@@ -2,7 +2,6 @@ package refactoraudit
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -12,21 +11,12 @@ import (
 
 // #6937 canary for the struct-heterogeneity signal.
 
-func repoRoot6937(t *testing.T) string {
-	t.Helper()
-	out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
-	if err != nil {
-		t.Skipf("not in a git checkout: %v", err)
-	}
-	return strings.TrimSpace(string(out))
-}
-
 // TestStructFloorsMatchShellConstants6937 pins the Go constants against
 // refactoring-audit-lib.sh. Two copies of a threshold drift, and the whole
 // reason that lib exists is that the generator and the gate must classify
 // identically (#6232/#7253).
 func TestStructFloorsMatchShellConstants6937(t *testing.T) {
-	root := repoRoot6937(t)
+	root := repoRoot(t)
 	b, err := os.ReadFile(filepath.Join(root, "scripts", "refactoring-audit-lib.sh"))
 	if err != nil {
 		t.Fatalf("read lib: %v", err)

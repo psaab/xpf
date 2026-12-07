@@ -281,8 +281,10 @@ func TestRaceGateCoversTheClusterProbes6550(t *testing.T) {
 		t.Fatalf("read Makefile: %v", err)
 	}
 	var pattern string
+	lines := strings.Split(string(src), "\n")
+	var recipe []string
 	inRecipe := false
-	for _, line := range strings.Split(string(src), "\n") {
+	for _, line := range lines {
 		if strings.HasPrefix(line, "test-race-dp:") {
 			inRecipe = true
 			continue
@@ -294,6 +296,24 @@ func TestRaceGateCoversTheClusterProbes6550(t *testing.T) {
 		if line != "" && !strings.HasPrefix(line, "\t") {
 			break
 		}
+		recipe = append(recipe, line)
+		if strings.Contains(line, "$(TEST_RACE_DP_RECIPE)") {
+			inDef := false
+			for _, dl := range lines {
+				if strings.TrimSpace(dl) == "define TEST_RACE_DP_RECIPE" {
+					inDef = true
+					continue
+				}
+				if inDef {
+					if strings.TrimSpace(dl) == "endef" {
+						break
+					}
+					recipe = append(recipe, dl)
+				}
+			}
+		}
+	}
+	for _, line := range recipe {
 		if !strings.Contains(line, "./pkg/cluster/") {
 			continue
 		}

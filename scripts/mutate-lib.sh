@@ -355,6 +355,48 @@ mutation_verdict_for_message() {
 	printf 'KILLED-WRONG-MSG\n'
 }
 
+# mutation_verdict_require_go_json VERDICT JSONLOG -> verdict
+#
+# #19410: Go mutation cells run `GOTESTJSON=<file> make test-go`. If the JSON
+# side file is missing, empty, whitespace-only, or contains corrupt/non-event
+# JSON, the main `go test -json ./...` suite never emitted a trustworthy event
+# stream (e.g. a prerequisite or earlier gate aborted before `go test ./...`
+# started, or output was truncated/corrupted). Previously mutate.sh only
+# skipped target attribution when `$GOTESTJSON_LOG` was empty, leaving the
+# count-based verdict intact and scoring every Go mutant KILLED on an
+# unrelated pre-suite failure; whitespace-only or corrupt files also slipped
+# past `-s` and turned KILLED into a false ESCAPED(other tests failed: ).
+#
+# Preserves any existing VOID(...) / REFUSED(...) verdict (e.g. build break,
+# timeout, infrastructure, not applied) because those already name the more
+# specific cause; converts KILLED or ESCAPED with an empty/whitespace-only
+# stream into VOID(empty GOTESTJSON_LOG) and corrupt/non-event JSON into
+# VOID(invalid GOTESTJSON_LOG).
+mutation_verdict_require_go_json() {
+	local verdict="$1" jsonlog="$2"
+	case "$verdict" in
+	VOID*|REFUSED*)
+		printf '%s\n' "$verdict"
+		return
+		;;
+	esac
+	if [ -z "$jsonlog" ] || [ ! -f "$jsonlog" ] || [ ! -s "$jsonlog" ] || ! grep -q '[^[:space:]]' "$jsonlog"; then
+		printf 'VOID(empty GOTESTJSON_LOG)\n'
+		return
+	fi
+	if ! jq -n -e '
+		reduce inputs as $ev (0;
+			if ($ev | type == "object" and (.Action | type == "string")) then . + 1
+			else error("not a go test event")
+			end
+		) > 0
+	' <"$jsonlog" >/dev/null 2>&1; then
+		printf 'VOID(invalid GOTESTJSON_LOG)\n'
+		return
+	fi
+	printf '%s\n' "$verdict"
+}
+
 # mutation_score_log LANG LOG APPLIED -> "BUILT COLLECTED FAILED VERDICT"
 # mutation_score_log LANG LOG APPLIED [TIMEDOUT] -> "BUILT COLLECTED FAILED VERDICT"
 #

@@ -45,8 +45,10 @@ var raceNameRe16715 = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*(?:Race|Co
 // tests below can feed it fixtures.
 func parseRaceLegs16715(mk string) []raceLeg16715 {
 	var legs []raceLeg16715
+	allLines := strings.Split(mk, "\n")
+	var recipe []string
 	inRecipe := false
-	for _, line := range strings.Split(mk, "\n") {
+	for _, line := range allLines {
 		if strings.HasPrefix(line, "test-race-dp:") {
 			inRecipe = true
 			continue
@@ -57,6 +59,24 @@ func parseRaceLegs16715(mk string) []raceLeg16715 {
 		if line != "" && !strings.HasPrefix(line, "\t") {
 			break
 		}
+		recipe = append(recipe, line)
+		if strings.Contains(line, "$(TEST_RACE_DP_RECIPE)") {
+			inDef := false
+			for _, dl := range allLines {
+				if strings.TrimSpace(dl) == "define TEST_RACE_DP_RECIPE" {
+					inDef = true
+					continue
+				}
+				if inDef {
+					if strings.TrimSpace(dl) == "endef" {
+						break
+					}
+					recipe = append(recipe, dl)
+				}
+			}
+		}
+	}
+	for _, line := range recipe {
 		if !strings.Contains(line, "test -race") {
 			continue
 		}

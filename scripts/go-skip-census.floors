@@ -254,7 +254,25 @@
 # (TestRealFrrReloadPyAcceptsHardenedFlags19463, skipping only when
 # /usr/lib/frr/frr-reload.py is not installed on the test host): total 671 -> 672,
 # other 505 -> 506.
-total        = 672
+# #19410 migrates the remaining bypassed git-dependent Go tests onto
+# testguard.RequireGitCheckout + scripts/test-git-leg.sh (forced under
+# XPF_REQUIRE_GIT=1 in `make test-git-leg`) and removes unnecessary `.git`
+# checks from pure file-reading censuses (pkg/docsref repoRoot -> go.mod,
+# pkg/refactoraudit/structs_6937_test.go -> repoRoot(t)):
+#   - removed 5 raw `t.Skipf` sites: -1 pkg/refactoraudit/structs_6937_test.go
+#     (now runs unconditionally on plain lanes), -2 private skip helper in
+#     pkg/dataplane/legacy_bpf_manifest_canary_test.go, -1
+#     pkg/refactoraudit/conflict_markers_test.go, -1
+#     pkg/refactoraudit/closed_owner_8276_9506_test.go;
+#   - added 10 `testguard.RequireGitCheckout` sites (1:1 with the 10 new
+#     entries in scripts/test-git-leg.sh): +2 pkg/docsref/docsref_test.go,
+#     +2 pkg/memlockcensus/census_8371_test.go, +1
+#     pkg/upgrade/manifest/manifest_drift_test.go, +3
+#     pkg/dataplane/legacy_bpf_manifest_canary_test.go, +1
+#     pkg/refactoraudit/conflict_markers_test.go, +1
+#     pkg/refactoraudit/closed_owner_8276_9506_test.go.
+# Net delta: +5 total (672 -> 677), +5 other (506 -> 511).
+total        = 677
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
@@ -263,7 +281,7 @@ priv-absent  = 147
 priv-present = 18
 
 # Everything else: environment-, tool- and fixture-gated skips.
-other        = 506
+other        = 511
 
 # Skips this census counted but could NOT classify: `t.SkipNow()` (no message
 # by construction) and non-literal messages. Deliberately a REPORTED bucket

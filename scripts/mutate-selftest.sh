@@ -481,6 +481,70 @@ ck "two dirty targets are both reported" "2" \
 	"$(mutation_dirty_targets " M a.go
  M b.rs" 2>/dev/null | wc -l | tr -d ' ')"
 
+echo "== empty / invalid GOTESTJSON_LOG guard (#19410) =="
+# Pre-#19410 defect: when `test-race-dp` aborted before `test-go`'s recipe ran,
+# `$GOTESTJSON_LOG` stayed empty, target attribution was skipped, and the
+# pre-suite `--- FAIL:` scored every Go mutant KILLED.
+: > "$W/empty-gotest.json"
+printf '   \n\t\n' > "$W/whitespace-gotest.json"
+printf 'not valid json at all\n' > "$W/corrupt-gotest.json"
+printf '{"Action":"pass","Test":"TestA"}\n{"Action":"fail"\n' > "$W/truncated-gotest.json"
+printf '{}\n' > "$W/nonevent-gotest.json"
+cat > "$W/pre-suite-fail.log" <<'EOF'
+--- FAIL: TestRaceGateCoversAllRaceNamedTests16715 (0.00s)
+    docsref_test.go:38: repo root /work/lane does not look like a checkout: stat .git: no such file or directory
+FAIL	github.com/psaab/xpf/pkg/docsref	0.02s
+make: *** [Makefile:611: test-race-dp] Error 1
+EOF
+read -r _ _ _ pre_suite_verdict < <(mutation_score_log go "$W/pre-suite-fail.log" yes)
+ck "pre-suite failure fixture initially scores KILLED before JSON guard (#19410)" \
+	"KILLED" "$pre_suite_verdict"
+ck "empty GOTESTJSON_LOG turns that pre-suite KILLED into VOID (#19410)" \
+	"VOID(empty GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json "$pre_suite_verdict" "$W/empty-gotest.json")"
+ck "empty path argument turns KILLED into VOID (#19410)" \
+	"VOID(empty GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json KILLED "")"
+ck "missing GOTESTJSON_LOG path turns KILLED into VOID (#19410)" \
+	"VOID(empty GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json KILLED "$W/does-not-exist.json")"
+ck "whitespace-only GOTESTJSON_LOG turns KILLED into VOID (#19410)" \
+	"VOID(empty GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json KILLED "$W/whitespace-gotest.json")"
+ck "corrupt non-JSON GOTESTJSON_LOG turns KILLED into VOID (#19410)" \
+	"VOID(invalid GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json KILLED "$W/corrupt-gotest.json")"
+ck "truncated trailing JSON in GOTESTJSON_LOG turns KILLED into VOID (#19410)" \
+	"VOID(invalid GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json KILLED "$W/truncated-gotest.json")"
+ck "valid JSON object without string Action turns KILLED into VOID (#19410)" \
+	"VOID(invalid GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json KILLED "$W/nonevent-gotest.json")"
+ck "empty GOTESTJSON_LOG turns ESCAPED into VOID (#19410)" \
+	"VOID(empty GOTESTJSON_LOG)" \
+	"$(mutation_verdict_require_go_json ESCAPED "$W/empty-gotest.json")"
+ck "empty GOTESTJSON_LOG preserves a more specific VOID(build break) (#19410)" \
+	"VOID(build break)" \
+	"$(mutation_verdict_require_go_json 'VOID(build break)' "$W/empty-gotest.json")"
+ck "empty GOTESTJSON_LOG preserves VOID(run did not finish: timeout) (#19410)" \
+	"VOID(run did not finish: timeout)" \
+	"$(mutation_verdict_require_go_json 'VOID(run did not finish: timeout)' "$W/empty-gotest.json")"
+ck "empty GOTESTJSON_LOG preserves REFUSED verdicts unchanged (#19410)" \
+	"REFUSED(no gate covers: rust)" \
+	"$(mutation_verdict_require_go_json 'REFUSED(no gate covers: rust)' "$W/empty-gotest.json")"
+ck "non-empty valid GOTESTJSON_LOG keeps KILLED (#19410 positive control)" \
+	"KILLED" \
+	"$(mutation_verdict_require_go_json KILLED "$W/msg.json")"
+ck "non-empty valid GOTESTJSON_LOG keeps ESCAPED (#19410 positive control)" \
+	"ESCAPED" \
+	"$(mutation_verdict_require_go_json ESCAPED "$W/msg.json")"
+# Wiring check: mutate.sh must wire the exact live assignment line calling
+# mutation_verdict_require_go_json on $GOTESTJSON_LOG (anchored so comments or
+# dead branches cannot satisfy it).
+# shellcheck disable=SC2016  # literal shell variables matched in mutate.sh
+grep -qE '^[[:space:]]*verdict=\$\(mutation_verdict_require_go_json "\$verdict" "\$GOTESTJSON_LOG"\)[[:space:]]*$' "$here/mutate.sh" && r=0 || r=1
+ck "scripts/mutate.sh wires mutation_verdict_require_go_json on Go cells (#19410)" "0" "$r"
+
 echo
 if [ "$fails" -eq 0 ]; then
 	echo "mutate-selftest: all checks passed"

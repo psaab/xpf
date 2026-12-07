@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testguard"
 )
 
 // conflict_markers_test.go — a repo-wide sweep for unresolved merge-conflict
@@ -55,10 +57,11 @@ func markerPrefixes() []string {
 // makes the gate usable in a repo whose log discusses its own merges.
 func TestNoUnresolvedConflictMarkers(t *testing.T) {
 	root := repoRootForMarkerSweep(t)
+	testguard.RequireGitCheckout(t, root)
 
 	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
 	if err != nil {
-		t.Skipf("git ls-files unavailable (%v); the sweep needs a git checkout", err)
+		t.Fatalf("git ls-files failed inside git checkout: %v", err)
 	}
 	// DEDUPE. `git ls-files` returns one row per STAGE for an unmerged path, so
 	// during a conflicted merge the very file this gate is about appears three
