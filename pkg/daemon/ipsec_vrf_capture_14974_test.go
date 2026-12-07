@@ -31,13 +31,14 @@ func vrfHandles14974() []ipsecQueueHandle {
 			Number: uint16(2401 + i),
 			Epoch:  3,
 			Key: ipsecQueueKey{
-				Generation: 5,
-				Family:     c.family,
-				Hook:       c.hook,
-				Owner:      "vpn-a",
-				STN:        "st0.0",
-				Ifindex:    11,
-				Master:     "vrf-blue",
+				Generation:    5,
+				Family:        c.family,
+				Hook:          c.hook,
+				Owner:         "vpn-a",
+				STN:           "st0.0",
+				Ifindex:       11,
+				Master:        "vrf-blue",
+				MasterIfindex: 22,
 			},
 		})
 	}
@@ -75,6 +76,7 @@ func TestIpsecCaptureDivertSpecVRFEnslaved14974(t *testing.T) {
 	plain := vrfHandles14974()
 	for i := range plain {
 		plain[i].Key.Master = ""
+		plain[i].Key.MasterIfindex = 0
 		plain[i].Key.STN = "st0"
 	}
 	spec2, err := ipsecCaptureDivertSpec(plain)
@@ -109,8 +111,8 @@ func TestIpsecCaptureQueuePlanResolvesVRFMaster14974(t *testing.T) {
 		t.Fatalf("keys = %d, want 4 classes", len(plan.Keys))
 	}
 	for _, k := range plan.Keys {
-		if k.Master != "vrf-blue" {
-			t.Fatalf("key %+v Master = %q, want vrf-blue", k, k.Master)
+		if k.Master != "vrf-blue" || k.MasterIfindex != 22 {
+			t.Fatalf("key %+v Master/MasterIfindex = (%q,%d), want (vrf-blue,22)", k, k.Master, k.MasterIfindex)
 		}
 	}
 	ipsecFenceLinkByIndex = func(index int) (netlink.Link, error) {

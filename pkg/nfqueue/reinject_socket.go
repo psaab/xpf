@@ -589,6 +589,9 @@ func encodeSubmitBatch(frames []AdjudicatedFrame) ([]byte, error) {
 		if item.Origin.OwnedIfindex == 0 {
 			return nil, errors.New("nfqueue: reinject origin ifindex is required")
 		}
+		if item.Origin.IsVRFEnslaved() {
+			return nil, errors.New("nfqueue: VRF-enslaved capture origin cannot be submitted to main-table reinject")
+		}
 		owner, stn := item.Origin.Owner, item.Origin.STN
 		if len(owner) > 64 || len(stn) > 16 || owner == "" || stn == "" || !utf8.ValidString(owner) || !utf8.ValidString(stn) {
 			return nil, errors.New("nfqueue: invalid reinject origin owner/STN")

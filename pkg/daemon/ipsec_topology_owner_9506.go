@@ -208,7 +208,17 @@ func classifyIpsecTopologyLinksWithInstalled(links []netlink.Link, ready ipsecRe
 		return tuples, ready
 	}
 	for _, tuple := range tuples {
-		if tuple.Kind != "xfrmi" || tuple.MasterIndex == 0 {
+		if tuple.Kind != "xfrmi" {
+			continue
+		}
+		installedMaster, installedMasterIfindex, found := installedMasterForTunnel(installed, tuple.Name)
+		if !found {
+			continue
+		}
+		if tuple.MasterIndex == 0 {
+			if installedMaster != "" || installedMasterIfindex != 0 {
+				ready = ipsecReadyUnsafe
+			}
 			continue
 		}
 		masterLink, err := ipsecFenceLinkByIndex(tuple.MasterIndex)
@@ -216,32 +226,28 @@ func classifyIpsecTopologyLinksWithInstalled(links []netlink.Link, ready ipsecRe
 			continue // classify already marked this UNKNOWN
 		}
 		liveMaster := masterLink.Attrs().Name
-		installedMaster, found := installedMasterForTunnel(installed, tuple.Name)
-		if !found {
-			continue
-		}
-		if installedMaster != liveMaster {
+		if installedMaster != liveMaster || installedMasterIfindex != tuple.MasterIndex {
 			ready = ipsecReadyUnsafe
 		}
 	}
 	return tuples, ready
 }
 
-// installedMasterForTunnel returns the Master carried by the installed
-// divert for the tunnel whose xfrmi device is tunnelName. STN is the
-// authored bind ref (st0.0 or st0); the census Name is the device name,
+// installedMasterForTunnel returns the Master name and MasterIfindex carried
+// by the installed divert for the tunnel whose xfrmi device is tunnelName. STN
+// is the authored bind ref (st0.0 or st0); the census Name is the device name,
 // which XFRMIfNameAndID derives from the bind.
-func installedMasterForTunnel(rt *ipsecCaptureRuntime, tunnelName string) (string, bool) {
+func installedMasterForTunnel(rt *ipsecCaptureRuntime, tunnelName string) (string, int, bool) {
 	if rt == nil {
-		return "", false
+		return "", 0, false
 	}
 	for _, h := range rt.handles {
 		dev, _ := config.XFRMIfNameAndID(h.Key.STN)
 		if dev == tunnelName {
-			return h.Key.Master, true
+			return h.Key.Master, h.Key.MasterIfindex, true
 		}
 	}
-	return "", false
+	return "", 0, false
 }
 
 func classifyIpsecTopologyLinks(links []netlink.Link, ready ipsecReadyResult) ([]ipsecTopologyTuple, ipsecReadyResult) {

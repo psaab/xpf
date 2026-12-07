@@ -165,8 +165,8 @@ func assertDivertMaster16420(t *testing.T, staged *ipsecCaptureRuntime) {
 		}
 	}
 	for _, h := range staged.handles {
-		if h.Key.Master != "vrf-blue" {
-			t.Fatalf("handle key %+v Master = %q, want vrf-blue", h.Key, h.Key.Master)
+		if h.Key.Master != "vrf-blue" || h.Key.MasterIfindex != 22 {
+			t.Fatalf("handle key %+v Master/MasterIfindex = (%q,%d), want (vrf-blue,22)", h.Key, h.Key.Master, h.Key.MasterIfindex)
 		}
 	}
 }
@@ -178,6 +178,9 @@ func TestQueuePlanUsesConfiguredMasterBeforeEnslavement16420(t *testing.T) {
 	origLink, origFence := ipsecCaptureLinkByName, ipsecFenceLinkByIndex
 	t.Cleanup(func() { ipsecCaptureLinkByName, ipsecFenceLinkByIndex = origLink, origFence })
 	ipsecCaptureLinkByName = func(name string) (netlink.Link, error) {
+		if name == "vrf-blue" {
+			return &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-blue", Index: 22}}, nil
+		}
 		return &netlink.Xfrmi{LinkAttrs: netlink.LinkAttrs{Name: name, Index: 11, MasterIndex: 0}}, nil
 	}
 	ipsecFenceLinkByIndex = func(index int) (netlink.Link, error) {
@@ -194,8 +197,8 @@ func TestQueuePlanUsesConfiguredMasterBeforeEnslavement16420(t *testing.T) {
 		t.Fatalf("keys = %d, want 4", len(plan.Keys))
 	}
 	for _, k := range plan.Keys {
-		if k.Master != "vrf-blue" {
-			t.Fatalf("key %+v Master = %q, want vrf-blue from configured RI member", k, k.Master)
+		if k.Master != "vrf-blue" || k.MasterIfindex != 22 {
+			t.Fatalf("key %+v Master/MasterIfindex = (%q,%d), want (vrf-blue,22) from configured RI member", k, k.Master, k.MasterIfindex)
 		}
 	}
 }
@@ -229,16 +232,17 @@ func TestCensusRefusesOpenOnStaleDivertMaster16420(t *testing.T) {
 	vrf, xfrmi, outlet := vrfTopologyLinks15067()
 	stubTopology15067(t, []netlink.Link{xfrmi, vrf, outlet}, map[int]netlink.Link{22: vrf})
 
-	mkRuntime := func(master string) *ipsecCaptureRuntime {
+	mkRuntime := func(master string, masterIfindex int) *ipsecCaptureRuntime {
 		handles := vrfHandles14974()
 		for i := range handles {
 			handles[i].Key.Master = master
+			handles[i].Key.MasterIfindex = masterIfindex
 		}
 		return &ipsecCaptureRuntime{handles: handles}
 	}
 
 	// Stale iifname-only installed divert (Master="") + enslaved live link.
-	d := &Daemon{ipsecS4: newIpsecSupervisor(), ipsecCapture: mkRuntime("")}
+	d := &Daemon{ipsecS4: newIpsecSupervisor(), ipsecCapture: mkRuntime("", 0)}
 	d.ipsecTopologySubscribed.Store(true)
 	d.pollIpsecTopology()
 	snap := d.ipsecS4.watch.Load()
@@ -250,7 +254,7 @@ func TestCensusRefusesOpenOnStaleDivertMaster16420(t *testing.T) {
 	}
 
 	// Control: installed divert matches the live master -> SAFE + OPEN.
-	d2 := &Daemon{ipsecS4: newIpsecSupervisor(), ipsecCapture: mkRuntime("vrf-blue")}
+	d2 := &Daemon{ipsecS4: newIpsecSupervisor(), ipsecCapture: mkRuntime("vrf-blue", 22)}
 	d2.ipsecTopologySubscribed.Store(true)
 	d2.pollIpsecTopology()
 	snap2 := d2.ipsecS4.watch.Load()

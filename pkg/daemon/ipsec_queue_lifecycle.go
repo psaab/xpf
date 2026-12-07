@@ -34,7 +34,11 @@ type ipsecQueueKey struct {
 	Ifindex    int
 	// Master is the VRF master name when STN's xfrmi is VRF-enslaved
 	// (#14974), resolved at queue-plan time; empty when unenslaved.
-	Master string
+	// MasterIfindex is that VRF master's kernel ifindex (#19391), carried into
+	// CaptureOrigin.MasterIfindex so NFQA_IFINDEX_INDEV validates against the
+	// VRF master and same-name VRF recreation rotates the generation.
+	Master        string
+	MasterIfindex int
 }
 
 type ipsecQueueHandle struct {

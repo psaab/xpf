@@ -113,6 +113,9 @@ func ipsecCaptureRegisterOrigins(registry *nfqueue.OriginRegistry, handles []ips
 		if handle.Number == 0 || handle.Key.Ifindex <= 0 || handle.Key.Owner == "" || handle.Key.STN == "" {
 			return fmt.Errorf("ipsec capture: invalid origin handle %+v", handle)
 		}
+		if handle.Key.MasterIfindex < 0 || (handle.Key.Master == "") != (handle.Key.MasterIfindex == 0) {
+			return fmt.Errorf("ipsec capture: inconsistent VRF master provenance %+v", handle)
+		}
 		family := nfqueue.CaptureFamilyInet
 		if handle.Key.Family == ipsecFamilyBridge {
 			family = nfqueue.CaptureFamilyBridge
@@ -126,11 +129,12 @@ func ipsecCaptureRegisterOrigins(registry *nfqueue.OriginRegistry, handles []ips
 			return fmt.Errorf("ipsec capture: unknown origin hook %d", handle.Key.Hook)
 		}
 		if err := registry.Register(handle.Number, nfqueue.CaptureOrigin{
-			Family:       family,
-			Hook:         hook,
-			Owner:        handle.Key.Owner,
-			STN:          handle.Key.STN,
-			OwnedIfindex: uint32(handle.Key.Ifindex),
+			Family:        family,
+			Hook:          hook,
+			Owner:         handle.Key.Owner,
+			STN:           handle.Key.STN,
+			OwnedIfindex:  uint32(handle.Key.Ifindex),
+			MasterIfindex: uint32(handle.Key.MasterIfindex),
 		}); err != nil {
 			return err
 		}
@@ -154,10 +158,11 @@ func ipsecCaptureQueueEpochSnapshot(handles []ipsecQueueHandle) []dpuserspace.Qu
 }
 
 type pmechTunnelZone struct {
-	ifID    uint32
-	ifindex uint32
-	zoneID  uint32
-	reason  nfqueue.ZoneReason
+	ifID          uint32
+	ifindex       uint32
+	masterIfindex uint32
+	zoneID        uint32
+	reason        nfqueue.ZoneReason
 }
 
 // pmechZoneSnapshot freezes the live-ifindex map per capture generation.
@@ -247,7 +252,8 @@ func (s *pmechZoneSnapshot) ValidateOrigin(origin nfqueue.CaptureOrigin) nfqueue
 	if !ok || tunnel.ifID == 0 {
 		return nfqueue.ZoneReasonUnknownGeneration
 	}
-	if tunnel.ifindex == 0 || tunnel.ifindex != origin.OwnedIfindex {
+	if tunnel.ifindex == 0 || tunnel.ifindex != origin.OwnedIfindex ||
+		tunnel.masterIfindex != origin.MasterIfindex {
 		return nfqueue.ZoneReasonStaleGeneration
 	}
 	if tunnel.reason != nfqueue.ZoneReasonZoned {
@@ -346,11 +352,13 @@ func buildPMechZoneSnapshot(cfg *config.Config, handles []ipsecQueueHandle, gene
 		if !ok {
 			continue
 		}
-		if tunnel.ifindex != 0 && tunnel.ifindex != uint32(handle.Key.Ifindex) {
+		if tunnel.ifindex != 0 && (tunnel.ifindex != uint32(handle.Key.Ifindex) ||
+			tunnel.masterIfindex != uint32(handle.Key.MasterIfindex)) {
 			tunnel.reason = nfqueue.ZoneReasonStaleGeneration
 			tunnel.zoneID = 0
 		}
 		tunnel.ifindex = uint32(handle.Key.Ifindex)
+		tunnel.masterIfindex = uint32(handle.Key.MasterIfindex)
 		snapshot.tunnels[handle.Key.STN] = tunnel
 	}
 	for ifID, binds := range seenBind {
@@ -459,6 +467,13 @@ func (r *ipsecCaptureRuntime) tunnelRowsSnapshot() []dpuserspace.IpsecTunnelRowS
 	invalid := make(map[string]struct{})
 	for _, handle := range r.handles {
 		stn := handle.Key.STN
+		// #19391: Rust's IpsecTunnelRows / PMechInventory / xpf-usp1 re-entry
+		// path is strictly main-table-only (domain 0 / table 254). Omit
+		// VRF-enslaved tunnels from main-table tunnel rows so Rust also fails
+		// closed if any frame were ever submitted for a VRF tunnel.
+		if handle.Key.Master != "" || handle.Key.MasterIfindex != 0 {
+			continue
+		}
 		if stn == "" || handle.Key.Ifindex <= 0 || int64(handle.Key.Ifindex) > int64(1<<31-1) {
 			if stn != "" {
 				invalid[stn] = struct{}{}
@@ -1106,55 +1121,77 @@ func tunnelRef(bind string) string {
 	return bind + ".0"
 }
 
-// resolveIpsecTunnelMaster returns the VRF master name the divert must
-// match for one tunnel, and ok=false when capture must fail closed.
+// resolveIpsecTunnelMaster returns the VRF master name and kernel ifindex
+// the divert and provenance registry must match for one tunnel, and ok=false
+// when capture must fail closed.
 //
 // The configured routing-instance member is authoritative for intent: a
 // tunnel listed in exactly one non-forwarding instance must render that
 // instance's VRF device even if the live link has not been enslaved yet
 // (#16420 — the stage previously sampled the pre-bind master and installed
 // an iifname-only rule that never matches enslaved traffic). When the live
-// link IS enslaved, its master must agree with the configured VRF; a
-// mismatch, an unresolvable master, an ambiguous (multi-instance) member,
-// or a management-class membership fails closed. A tunnel with no
-// configured member uses the live master exactly as #14974 did.
-func resolveIpsecTunnelMaster(cfg *config.Config, ref, ifname string, link netlink.Link) (string, bool) {
-	configured, configuredOK := configuredTunnelVRFMaster(cfg, ref)
+// link IS enslaved, its master must agree with the configured VRF; when it is
+// not yet enslaved, the configured VRF device must already exist as a VRF link
+// so its kernel ifindex is known for OriginRegistry provenance (#19391). A
+// mismatch, an unresolvable master or master ifindex, an ambiguous
+// (multi-instance) member, or a management-class membership fails closed. A
+// tunnel with no configured member uses the live master exactly as #14974 did.
+func resolveIpsecTunnelMaster(cfg *config.Config, ref, ifname string, link netlink.Link) (string, uint32, bool) {
+	tunnelIndex := uint32(0)
+	if link != nil && link.Attrs() != nil && link.Attrs().Index > 0 {
+		tunnelIndex = uint32(link.Attrs().Index)
+	}
+	configured, configuredOK := configuredTunnelVRFMaster(cfg, ref, ifname)
 	live := ""
+	liveIndex := uint32(0)
 	if link != nil && link.Attrs() != nil && link.Attrs().MasterIndex > 0 {
 		masterLink, err := ipsecFenceLinkByIndex(link.Attrs().MasterIndex)
-		if err != nil || masterLink == nil || masterLink.Attrs() == nil || masterLink.Attrs().Name == "" {
-			return "", false
+		if err != nil || masterLink == nil || masterLink.Attrs() == nil ||
+			masterLink.Attrs().Name == "" || masterLink.Type() != "vrf" {
+			return "", 0, false
 		}
 		live = masterLink.Attrs().Name
+		liveIndex = uint32(link.Attrs().MasterIndex)
+		if liveIndex == tunnelIndex {
+			return "", 0, false
+		}
 	}
 	if !configuredOK {
-		return "", false
+		return "", 0, false
 	}
 	if configured != "" {
-		if live != "" && live != configured {
-			return "", false
+		if live != "" {
+			if live != configured {
+				return "", 0, false
+			}
+			return configured, liveIndex, true
 		}
-		return configured, true
+		masterLink, err := ipsecCaptureLinkByName(configured)
+		if err != nil || masterLink == nil || masterLink.Attrs() == nil ||
+			masterLink.Attrs().Index <= 0 || uint32(masterLink.Attrs().Index) == tunnelIndex ||
+			masterLink.Type() != "vrf" {
+			return "", 0, false
+		}
+		return configured, uint32(masterLink.Attrs().Index), true
 	}
-	return live, true
+	return live, liveIndex, true
 }
 
 // configuredTunnelVRFMaster returns the VRF device name for the single
-// non-forwarding routing-instance that lists ref as a member, "" when no
-// instance does, and ok=false when membership is ambiguous or reserved.
-func configuredTunnelVRFMaster(cfg *config.Config, ref string) (string, bool) {
+// non-forwarding routing-instance that lists ref or ifname as a member, ""
+// when no instance does, and ok=false when membership is ambiguous or reserved.
+func configuredTunnelVRFMaster(cfg *config.Config, ref, ifname string) (string, bool) {
 	if cfg == nil {
 		return "", true
 	}
 	tunMap := cfg.TunnelNameMap()
 	found := ""
 	for _, ri := range cfg.RoutingInstances {
-		if ri == nil || ri.InstanceType == "forwarding" || config.IsReservedRoutingInstanceName(ri.Name) {
+		if ri == nil || ri.Name == "" || ri.InstanceType == "forwarding" || config.IsReservedRoutingInstanceName(ri.Name) {
 			continue
 		}
 		for _, key := range config.RoutingInstanceMemberDeviceKeysForInstance(cfg, tunMap, ri) {
-			if key.LinuxName == ref {
+			if key.LinuxName == ifname || key.LinuxName == ref {
 				if config.IsManagementIfName(key.LinuxName) {
 					return "", false
 				}
@@ -1185,6 +1222,7 @@ func buildIpsecCaptureQueuePlan(cfg *config.Config, generation uint64) (ipsecCap
 		name, bind    string
 		ifID, ifindex uint32
 		master        string
+		masterIfindex uint32
 	}
 	valid := make([]validTunnel, 0, len(names))
 	for _, name := range names {
@@ -1204,12 +1242,15 @@ func buildIpsecCaptureQueuePlan(cfg *config.Config, generation uint64) (ipsecCap
 			continue
 		}
 		ifindex := uint32(link.Attrs().Index)
-		master, masterOK := resolveIpsecTunnelMaster(cfg, tunnelRef(vpn.BindInterface), ifname, link)
+		master, masterIfindex, masterOK := resolveIpsecTunnelMaster(cfg, tunnelRef(vpn.BindInterface), ifname, link)
 		if !masterOK {
 			plan.addQuarantine(xnft.IpsecQuarantineReasonLinkLookup)
 			continue
 		}
-		valid = append(valid, validTunnel{name: name, bind: vpn.BindInterface, ifID: ifID, ifindex: ifindex, master: master})
+		valid = append(valid, validTunnel{
+			name: name, bind: vpn.BindInterface, ifID: ifID, ifindex: ifindex,
+			master: master, masterIfindex: masterIfindex,
+		})
 		plan.Quarantine.CandidateIfindices = append(plan.Quarantine.CandidateIfindices, ifindex)
 	}
 	// Every distinct VPN claimant sharing one if_id is contested, including
@@ -1237,13 +1278,14 @@ func buildIpsecCaptureQueuePlan(cfg *config.Config, generation uint64) (ipsecCap
 			{ipsecFamilyBridge, ipsecHookInput},
 		} {
 			plan.Keys = append(plan.Keys, ipsecQueueKey{
-				Generation: generation,
-				Family:     class.family,
-				Hook:       class.hook,
-				Owner:      tunnel.name,
-				STN:        tunnel.bind,
-				Ifindex:    int(tunnel.ifindex),
-				Master:     tunnel.master,
+				Generation:    generation,
+				Family:        class.family,
+				Hook:          class.hook,
+				Owner:         tunnel.name,
+				STN:           tunnel.bind,
+				Ifindex:       int(tunnel.ifindex),
+				Master:        tunnel.master,
+				MasterIfindex: int(tunnel.masterIfindex),
 			})
 		}
 	}
@@ -1435,12 +1477,28 @@ func (d *Daemon) stageIpsecCapture(cfg *config.Config) (old, staged *ipsecCaptur
 			Queue:              queue,
 			QueueNumber:        handle.Number,
 			Tunnel:             uint32(handle.Key.Ifindex),
+			VRF:                uint32(handle.Key.MasterIfindex),
 			Generation:         handle.Key.Generation,
 			SnapshotGeneration: handle.Key.Generation,
 			ConfigGeneration:   handle.Key.Generation,
 			FIBGeneration:      uint32(handle.Key.Generation),
 			QueueEpoch:         handle.Epoch,
 		})
+	}
+	vrfWarned := make(map[string]struct{})
+	for _, handle := range handles {
+		if handle.Key.Master == "" {
+			continue
+		}
+		key := handle.Key.Owner + "\x00" + handle.Key.STN + "\x00" + handle.Key.Master
+		if _, seen := vrfWarned[key]; seen {
+			continue
+		}
+		vrfWarned[key] = struct{}{}
+		slog.Warn("ipsec capture: VRF-enslaved route-based VPN plaintext will be dropped with D11 OTHER_DOMAIN (adjudicated TUN re-entry supports main table only, #19391)",
+			"vpn", handle.Key.Owner, "tunnel", handle.Key.STN,
+			"vrf", handle.Key.Master, "vrf_ifindex", handle.Key.MasterIfindex,
+			"tunnel_ifindex", handle.Key.Ifindex)
 	}
 	zoneSnapshot := buildPMechZoneSnapshot(cfg, handles, generation, uint32(generation))
 	submitPath, completePath := ipsecCaptureReinjectSocketPaths(dpuserspace.DefaultControlSocketPath(cfg))
@@ -1478,7 +1536,8 @@ func (d *Daemon) stageIpsecCapture(cfg *config.Config) (old, staged *ipsecCaptur
 					if origin.Family == family && origin.Hook == hook &&
 						origin.Owner == handle.Key.Owner &&
 						origin.STN == handle.Key.STN &&
-						origin.OwnedIfindex == uint32(handle.Key.Ifindex) {
+						origin.OwnedIfindex == uint32(handle.Key.Ifindex) &&
+						origin.MasterIfindex == uint32(handle.Key.MasterIfindex) {
 						return true
 					}
 				}

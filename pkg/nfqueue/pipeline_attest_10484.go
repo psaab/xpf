@@ -704,6 +704,9 @@ func (l *D11AttestationLedger) Snapshot() D11LedgerSnapshot {
 		if a.Origin.OwnedIfindex != b.Origin.OwnedIfindex {
 			return a.Origin.OwnedIfindex < b.Origin.OwnedIfindex
 		}
+		if a.Origin.MasterIfindex != b.Origin.MasterIfindex {
+			return a.Origin.MasterIfindex < b.Origin.MasterIfindex
+		}
 		if a.FrameDigest != b.FrameDigest {
 			return bytes.Compare(a.FrameDigest[:], b.FrameDigest[:]) < 0
 		}
@@ -893,6 +896,9 @@ func (p *CapturePipeline) validateD11Frame(frame CaptureFrame) (ZoneEvaluation, 
 	if frame.origin.Family != CaptureFamilyInet || frame.origin.Hook != CaptureHookForward {
 		return ZoneEvaluation{}, d11ValidationFailure(ReasonUnsupportedHook, errors.New("unsupported family or hook"))
 	}
+	if frame.origin.IsVRFEnslaved() {
+		return ZoneEvaluation{}, d11ValidationFailure(ReasonOtherDomain, errors.New("VRF-enslaved tunnel routing domain unsupported for main-table adjudication"))
+	}
 	if p.attestation != nil {
 		if p.attestation.OriginValid != nil {
 			if !p.attestation.OriginValid(frame.origin) {
@@ -979,8 +985,14 @@ func (p *CapturePipeline) attestSubmit(frames []CaptureFrame) {
 	for _, frame := range frames {
 		evaluation, err := p.validateD11Frame(frame)
 		if err != nil {
+			reason := d11ValidationDenyReason(err)
+			if reason == ReasonOtherDomain {
+				p.mu.Lock()
+				p.stats.OtherDomainDrops++
+				p.mu.Unlock()
+			}
 			p.attestation.Ledger.RecordFailure(frame, err.Error())
-			p.emitD11Deny(frame, d11ValidationDenyReason(err))
+			p.emitD11Deny(frame, reason)
 			p.finishFrame(frame, VerdictDrop)
 			continue
 		}

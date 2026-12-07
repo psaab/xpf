@@ -254,6 +254,7 @@ type PipelineStats struct {
 	LateCompletions        uint64
 	FlowRetires            uint64
 	L2Unsupported          uint64
+	OtherDomainDrops       uint64 // #19391: VRF-enslaved frames denied with ReasonOtherDomain
 	FragmentDrops          uint64
 	// #10478 Phase 2a witness: drained from the bounded handoff into pipeline
 	// accounting (all receive-time dispositions).
@@ -795,6 +796,9 @@ func zoneReasonWire(reason ZoneReason) IpsecInnerReason {
 }
 
 func (p *CapturePipeline) evaluateShadowFrame(frame CaptureFrame) {
+	if p.shadowDivergeVRFEnslaved(frame) {
+		return
+	}
 	if p == nil || p.zoneEvaluator == nil || p.zoneSnapshot == nil || !p.zoneSnapshot.Current() {
 		if p != nil {
 			p.mu.Lock()
@@ -844,6 +848,10 @@ func (p *CapturePipeline) submitEligible(frames []CaptureFrame) {
 				p.mu.Unlock()
 				p.emitDeny(frame, ReasonUnsupportedHook)
 				p.finishFrame(frame, VerdictDrop)
+				continue
+			}
+			if frame.origin.IsVRFEnslaved() {
+				p.dropVRFOtherDomain(frame)
 				continue
 			}
 			if p.zoneEvaluator == nil || p.zoneSnapshot == nil {

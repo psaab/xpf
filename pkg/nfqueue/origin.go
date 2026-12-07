@@ -26,12 +26,36 @@ const (
 // CaptureOrigin is the immutable ownership identity of one NFQUEUE number.
 // Queue numbers are never sufficient identity on their own: rotation can
 // recycle a number only with a new queue epoch and a new registry instance.
+//
+// For an unenslaved (main-table) tunnel, MasterIfindex is 0 and Linux
+// NFQA_IFINDEX_INDEV carries OwnedIfindex (the tunnel's xfrmi ifindex).
+// For a VRF-enslaved tunnel (#19391), Linux vrf_l3_rcv switches skb->dev to
+// the VRF master before LOCAL_IN/FORWARD, so NFQA_IFINDEX_INDEV carries
+// MasterIfindex while OwnedIfindex retains the tunnel's own xfrmi ifindex for
+// zone snapshots, tunnel rows, and deny attribution.
 type CaptureOrigin struct {
-	Family       CaptureFamily
-	Hook         CaptureHook
-	Owner        string
-	STN          string
-	OwnedIfindex uint32
+	Family        CaptureFamily
+	Hook          CaptureHook
+	Owner         string
+	STN           string
+	OwnedIfindex  uint32
+	MasterIfindex uint32
+}
+
+// ExpectedIndevIfindex returns the NFQA_IFINDEX_INDEV the kernel delivers for
+// packets captured on this origin: MasterIfindex for VRF-enslaved tunnels and
+// OwnedIfindex for unenslaved main-table tunnels (#19391).
+func (o CaptureOrigin) ExpectedIndevIfindex() uint32 {
+	if o.MasterIfindex != 0 {
+		return o.MasterIfindex
+	}
+	return o.OwnedIfindex
+}
+
+// IsVRFEnslaved reports whether this capture origin belongs to a non-default
+// VRF routing domain rather than the main routing table.
+func (o CaptureOrigin) IsVRFEnslaved() bool {
+	return o.MasterIfindex != 0
 }
 
 // OriginRegistry maps queue numbers to immutable capture origins. A queue may
@@ -82,7 +106,8 @@ func (r *OriginRegistry) Lookup(queue uint16) (CaptureOrigin, bool) {
 func validCaptureOrigin(origin CaptureOrigin) bool {
 	return (origin.Family == CaptureFamilyInet || origin.Family == CaptureFamilyBridge) &&
 		(origin.Hook == CaptureHookForward || origin.Hook == CaptureHookInput) &&
-		origin.Owner != "" && origin.STN != "" && origin.OwnedIfindex != 0
+		origin.Owner != "" && origin.STN != "" && origin.OwnedIfindex != 0 &&
+		(origin.MasterIfindex == 0 || origin.MasterIfindex != origin.OwnedIfindex)
 }
 
 const (
@@ -161,15 +186,51 @@ func ValidateProvenance(packet *Packet, registry *OriginRegistry) error {
 	if !ok {
 		return &ProvenanceError{Queue: packet.queueID, Expected: expected, Field: "hook", Reason: "unsupported hook"}
 	}
-	got := CaptureOrigin{Family: family, Hook: hook, Owner: expected.Owner, STN: expected.STN, OwnedIfindex: packet.indevIfindex}
+	expectedIndev := expected.ExpectedIndevIfindex()
+	got := CaptureOrigin{Family: family, Hook: hook, Owner: expected.Owner, STN: expected.STN}
+	if expected.MasterIfindex != 0 {
+		got.OwnedIfindex = expected.OwnedIfindex
+		got.MasterIfindex = packet.indevIfindex
+	} else {
+		got.OwnedIfindex = packet.indevIfindex
+	}
 	if got.Family != expected.Family {
 		return &ProvenanceError{Queue: packet.queueID, Expected: expected, Got: got, Field: "family"}
 	}
 	if got.Hook != expected.Hook {
 		return &ProvenanceError{Queue: packet.queueID, Expected: expected, Got: got, Field: "hook"}
 	}
-	if got.OwnedIfindex == 0 || got.OwnedIfindex != expected.OwnedIfindex {
+	if packet.indevIfindex == 0 || packet.indevIfindex != expectedIndev {
 		return &ProvenanceError{Queue: packet.queueID, Expected: expected, Got: got, Field: "ifindex"}
 	}
 	return nil
+}
+
+// shadowDivergeVRFEnslaved accounts shadow-phase divergence for a VRF-enslaved
+// capture origin, which Enforcing terminally drops with ReasonOtherDomain (#19391).
+func (p *CapturePipeline) shadowDivergeVRFEnslaved(frame CaptureFrame) bool {
+	if p == nil || !frame.origin.IsVRFEnslaved() {
+		return false
+	}
+	p.mu.Lock()
+	p.stats.ShadowDivergences++
+	p.mu.Unlock()
+	return true
+}
+
+// dropVRFOtherDomain fails closed on a VRF-enslaved capture origin before
+// main-table adjudication/re-entry (#19391). Rust d14_zone_gate and xpf-usp1
+// TUN re-entry only support the default main routing table (domain 0 / table
+// 254), so VRF frames emit ReasonOtherDomain and drop rather than leaking into
+// the main table.
+func (p *CapturePipeline) dropVRFOtherDomain(frame CaptureFrame) {
+	p.mu.Lock()
+	p.stats.OtherDomainDrops++
+	p.mu.Unlock()
+	if !p.emitDeny(frame, ReasonOtherDomain) {
+		p.mu.Lock()
+		p.stats.DenyEventUnavailable++
+		p.mu.Unlock()
+	}
+	p.finishFrame(frame, VerdictDrop)
 }
