@@ -96,6 +96,9 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 		if recreated || webMgmtNeedsVRFRebind {
 			d.rebindWebMgmtForVRFRecreate(config.ManagementVRFDeviceName, nil)
 		}
+		if recreated {
+			d.reconcileDHCPRelayAfterVRFReassert(nil)
+		}
 		return
 	}
 	rebound := false
@@ -141,6 +144,9 @@ func (d *Daemon) reassertMgmtVRFOnce(ctx context.Context) {
 	}
 	if recreated || webMgmtNeedsVRFRebind {
 		d.rebindWebMgmtForVRFRecreate(config.ManagementVRFDeviceName, nil)
+	}
+	if recreated || rebound {
+		d.reconcileDHCPRelayAfterVRFReassert(nil)
 	}
 }
 

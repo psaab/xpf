@@ -27,6 +27,15 @@ to the interface name.
   `Config.ResolveKernelIfName` for the config being applied, immediately before
   `Apply`. nil = identity (the pre-#9406 behaviour). See "Interface identity vs
   bind name" below.
+- `SetVRFDeviceResolver(fn)` — `vrf_19388.go`. Installs the authored-reference →
+  Linux VRF master device resolver (`vrf-<instance>`, `vrf-mgmt`, or `""` for
+  default VRF) used to `SO_BINDTODEVICE`-scope DHCPv4 `giaddr:67`, DHCPv6
+  `[linkAddr]:547`, and per-VRF DHCPv6 link-local `[::]:547` server sockets
+  (#19388). nil = unscoped.
+- `SetVRFMasterMoveSeqResolver(fn)` — `vrf_19388.go`. Installs the kernel-device →
+  monotonic VRF master-move counter (`routing.Manager.VRFMasterMoveSeq`) so
+  `Apply` and the in-session drift watcher restart affected relay sessions on
+  VRF master moves or VRF device re-creation (#19388).
 
 ## Callers
 
@@ -844,9 +853,12 @@ when no GUA/ULA is available, and the peer address of the received packet
 (normally link-local, but global and ULA unicast peers are accepted), then sent
 to every configured server on UDP/547. A link-local link-address always carries
 the Interface-ID option because it cannot identify the return link by itself.
-GUA/ULA upstream sockets retain exact-IP binds for their existing
-per-interface SO_REUSEPORT demultiplexing. A link-local fallback uses the
-manager's shared unspecified, route-selected upstream socket; its receive
+GUA/ULA upstream sockets retain exact-IP binds (unscoped in the default VRF,
+`SO_BINDTODEVICE=<vrfDevice>` for VRF-enslaved interfaces, #19388) for their
+existing per-interface SO_REUSEPORT demultiplexing. A link-local fallback uses
+the manager's per-VRF shared unspecified, route-selected upstream socket
+(`replyDispatcher` for the default VRF and `vrfReplyDispatchers[vrfDevice]` for
+VRF-enslaved interfaces); its receive
 dispatcher routes Relay-Reply packets by Interface-ID instead of relying on
 SO_REUSEPORT fanout, so link identity stays independent of the wire source.
 When an override shares one Interface-ID across relays, the dispatcher further
@@ -944,9 +956,11 @@ OFFER/ACK to forward in the first place; clients still dedupe on
 - **`SO_BROADCAST` on the client listener** so broadcast OFFER/ACK replies
   to `255.255.255.255:68` are delivered (Linux returns `EACCES` on a
   limited-broadcast `sendto` without it). The server conn does not set
-  `SO_BROADCAST` (server replies to the relay are unicast) or
-  `SO_BINDTODEVICE` (the routed reply may arrive via the WAN path, not the
-  client interface).
+  `SO_BROADCAST` (server replies to the relay are unicast); it omits
+  `SO_BINDTODEVICE` on default-VRF interfaces (the routed reply may arrive via
+  the WAN path, not the client interface) and sets
+  `SO_BINDTODEVICE=<vrfDevice>` on VRF-enslaved interfaces so Linux consults
+  the VRF's local and routing tables (#19388).
 - **Server-facing socket binds `giaddr:67` (BOOTPS), not an ephemeral port
   (#2888).** RFC 2131 §4.1 specifies a server unicasts its reply back to the
   relay agent at the `giaddr` it saw in the relayed request, destination port
@@ -960,7 +974,8 @@ OFFER/ACK to forward in the first place; clients still dedupe on
   specific `giaddr`) would otherwise fail `EADDRINUSE`. The client listener is
   `SO_BINDTODEVICE`-pinned to the LAN interface and receives broadcasts, while
   the server conn binds the **specific** unicast `giaddr` with `IP_PKTINFO`
-  enabled and no `SO_BINDTODEVICE`; Linux delivers unicasts addressed to
+  enabled (unscoped in the default VRF, or `SO_BINDTODEVICE=<vrfDevice>` for
+  VRF-enslaved interfaces, #19388); Linux delivers unicasts addressed to
   `giaddr:67` to the address-specific socket in preference to the wildcard
   listener, where `BOOTREQUEST`s with a relay-interface `ipi_ifindex` are
   dispatched to the owning interface's `clientRequestProcessor` (#19285) and

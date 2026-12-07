@@ -403,8 +403,8 @@ func TestDHCPv6ReplyDispatcherRoutesByInterfaceID10198(t *testing.T) {
 	allowed := []*net.UDPAddr{{IP: net.ParseIP("::1"), Port: senderAddr.Port}}
 	clientA := newFakeConn()
 	clientB := newFakeConn()
-	relayA := &dhcpV6Relay{ifaceName: "ll-a", kernelName: "lo"}
-	relayB := &dhcpV6Relay{ifaceName: "ll-b", kernelName: "lo"}
+	relayA := &dhcpV6Relay{ifaceName: "ll-a", kernelName: "lo", pending: newPendingTableOf[pending6Key, pending6Entry](64, pendingTTL, time.Now)}
+	relayB := &dhcpV6Relay{ifaceName: "ll-b", kernelName: "lo", pending: newPendingTableOf[pending6Key, pending6Entry](64, pendingTTL, time.Now)}
 	server, releaseA, err := dispatcher.register(context.Background(), relayA, clientA, allowed, []byte("ll-a"))
 	if err != nil {
 		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {

@@ -94,13 +94,16 @@ func (d *Daemon) rebindRIMembersOutsideTheirVRF(cfg *config.Config) {
 	ensured := make(map[string]bool)
 	rebindVRFs := make(map[string]bool)
 	failedVRFs := make(map[string]bool)
+	moved := false
 	for _, m := range d.riMembersOutsideTheirVRF(cfg) {
 		if m.conflict != nil {
 			d.detachRIMemberDeviceConflict(*m.conflict)
+			moved = true
 			continue
 		}
 		if m.unbind {
 			d.detachRemovedRIMemberFromVRF(m)
+			moved = true
 			continue
 		}
 		if m.needsDevice {
@@ -129,6 +132,8 @@ func (d *Daemon) rebindRIMembersOutsideTheirVRF(cfg *config.Config) {
 		if err := d.routing.BindInterfaceToVRF(m.linuxName, m.instance); err != nil {
 			slog.Error("routing-instance member VRF bind failed; will retry",
 				"interface", m.linuxName, "instance", m.instance, "err", err)
+		} else {
+			moved = true
 		}
 	}
 	for _, dev := range d.webMgmtStaleTenantVRFDevices() {
@@ -145,6 +150,9 @@ func (d *Daemon) rebindRIMembersOutsideTheirVRF(cfg *config.Config) {
 		for _, dev := range devs {
 			d.rebindWebMgmtForVRFRecreate(dev, cfg)
 		}
+	}
+	if moved || len(rebindVRFs) > 0 {
+		d.reconcileDHCPRelayAfterVRFReassert(cfg)
 	}
 }
 

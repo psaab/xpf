@@ -684,7 +684,11 @@ type RelayStats struct {
 	// two differ under the canonical Junos spelling, and an operator staring
 	// at an all-zero counter row needs to see WHICH device this relay is on —
 	// that row is otherwise indistinguishable from an idle segment.
-	KernelInterface  string
+	KernelInterface string
+	// VRFDevice is the Linux VRF master device ("vrf-<instance>", "vrf-mgmt")
+	// that server-facing sockets are SO_BINDTODEVICE-scoped to, or "" for the
+	// default routing context (#19388).
+	VRFDevice        string
 	RequestsRelayed  uint64
 	RepliesForwarded uint64
 
@@ -827,6 +831,11 @@ type relaySpec struct {
 	// the old socket down and bind the new device, and equal() is the only
 	// thing that decides that.
 	kernelName string
+	// vrfDevice is the Linux VRF master device ("vrf-<instance>" or
+	// "vrf-mgmt") that server-facing sockets bind via SO_BINDTODEVICE, or ""
+	// for the default routing context (#19388). Participates in equal() so
+	// moving an interface into/out of a routing-instance restarts its session.
+	vrfDevice string
 	// maxHopCount is the RFC 1542 §4.1.1 loop-protection hop limit (#4309):
 	// a client request whose hops field has reached this value is dropped.
 	// 0 = unset = the default (defaultMaxHopCount, 16). A change requires a
@@ -848,6 +857,9 @@ func (s relaySpec) equal(o relaySpec) bool {
 		return false
 	}
 	if s.kernelName != o.kernelName {
+		return false
+	}
+	if s.vrfDevice != o.vrfDevice {
 		return false
 	}
 	if s.maxHopCount != o.maxHopCount {
@@ -885,12 +897,14 @@ type interfaceRelay struct {
 	// SO_BINDTODEVICE, the giaddr address lookup, the #2347 ifindex drift
 	// check, the #2076 raw-L2 sender — takes THIS, because none of them can
 	// find a device whose name contains '/' or a Junos unit suffix.
-	kernelName       string
-	cancel           context.CancelFunc
-	done             chan struct{}
-	stopping         bool // protected by Manager.mu; set when a bounded join times out
-	requestsRelayed  atomic.Uint64
-	repliesForwarded atomic.Uint64
+	kernelName         string
+	vrfDevice          string
+	observedVRFMoveSeq atomic.Uint64
+	cancel             context.CancelFunc
+	done               chan struct{}
+	stopping           bool // protected by Manager.mu; set when a bounded join times out
+	requestsRelayed    atomic.Uint64
+	repliesForwarded   atomic.Uint64
 
 	// requestsDroppedBackup counts client requests dropped because this node is
 	// BACKUP (not MASTER) for the interface's redundancy group (#2456). It is
@@ -1089,6 +1103,12 @@ type Manager struct {
 	// config being applied; nil means IDENTITY, the pre-#9406 behaviour.
 	// Guarded by mu because Apply reads it while a commit may be setting it.
 	ifNameResolverFn func(string) string
+	// vrfDeviceResolverFn maps an authored interface reference to its Linux
+	// VRF master device ("vrf-<instance>", "vrf-mgmt", or "" for default VRF)
+	// (#19388). vrfMoveSeqFn reads routing.Manager.VRFMasterMoveSeq(kernelName)
+	// so VRF master changes restart affected sessions. Both guarded by mu.
+	vrfDeviceResolverFn func(string) string
+	vrfMoveSeqFn        func(string) uint64
 
 	// relayGate, when non-nil, gates the upstream relay-forward on this node's
 	// VRRP/cluster MASTER state for the relay interface's redundancy group
@@ -1228,10 +1248,12 @@ func defaultPacketConnFactory(ctx context.Context, ifaceName string,
 					if ctrlErr = setBindToDevice(fd, ifaceName); ctrlErr != nil {
 						return
 					}
-				} else {
-					// Enable IP_PKTINFO on the unbound-device giaddr:67 server
-					// socket so ReadMsgUDP yields the kernel-verified ingress
-					// ifindex for unicast BOOTREQUEST demux (#19285).
+				}
+				if !broadcast {
+					// Enable IP_PKTINFO on the giaddr:67 server socket (both
+					// default-VRF and VRF-scoped, #19285/#19388) so ReadMsgUDP
+					// yields the kernel-verified ingress ifindex for unicast
+					// BOOTREQUEST demux.
 					if ctrlErr = setIPPacketInfo(fd); ctrlErr != nil {
 						return
 					}
@@ -1354,6 +1376,8 @@ type desiredRelay struct {
 	ifaceName string
 	// kernelName is the resolved Linux device for ifaceName (#9406).
 	kernelName string
+	vrfDevice  string
+	vrfMoveSeq uint64
 	groupName  string
 	spec       relaySpec
 	servers    []*net.UDPAddr
@@ -1519,6 +1543,7 @@ func (m *Manager) Apply(ctx context.Context, cfg *config.DHCPRelayConfig) error 
 		}
 	}
 	desired := computeDesired(cfg, resolveIfName)
+	applyVRFScopeToDesired(desired, m.vrfDeviceResolver(), m.vrfMasterMoveSeqResolver())
 	// Phase 1 (under lock): decide which running relays to stop and which
 	// desired relays to start, mutating m.relays to the post-reconcile set.
 	// We collect relays to stop and start them OUTSIDE the lock so the bounded
@@ -1552,15 +1577,16 @@ func (m *Manager) Apply(ctx context.Context, cfg *config.DHCPRelayConfig) error 
 				"interface", name)
 			continue
 		}
-		if !ir.spec.equal(d.spec) {
+		if !ir.spec.equal(d.spec) || ir.observedVRFMoveSeq.Load() != d.vrfMoveSeq {
 			toStop = append(toStop, ir)
 			delete(m.relays, name)
 			replaced[name] = ir
-			slog.Info("dhcp-relay: restarting (config changed)",
+			slog.Info("dhcp-relay: restarting (config or VRF changed)",
 				"interface", name,
 				"old_servers", ir.spec.servers, "new_servers", d.spec.servers,
 				"old_always_broadcast", ir.spec.alwaysBroadcast,
-				"new_always_broadcast", d.spec.alwaysBroadcast)
+				"new_always_broadcast", d.spec.alwaysBroadcast,
+				"old_vrf", ir.spec.vrfDevice, "new_vrf", d.spec.vrfDevice)
 		}
 	}
 
@@ -1591,6 +1617,7 @@ func (m *Manager) Apply(ctx context.Context, cfg *config.DHCPRelayConfig) error 
 		ir := &interfaceRelay{
 			ifaceName:       d.ifaceName,
 			kernelName:      d.kernelName,
+			vrfDevice:       d.vrfDevice,
 			cancel:          cancel,
 			done:            make(chan struct{}),
 			spec:            d.spec,
@@ -1604,6 +1631,7 @@ func (m *Manager) Apply(ctx context.Context, cfg *config.DHCPRelayConfig) error 
 			pending:        newPendingTable(pendingCapacity, pendingTTL, m.now),
 			pendingClamped: pendingClamped,
 		}
+		ir.observedVRFMoveSeq.Store(d.vrfMoveSeq)
 		m.relays[name] = ir
 		toStart = append(toStart, struct {
 			ir      *interfaceRelay
@@ -1724,6 +1752,7 @@ func (m *Manager) Stats() []RelayStats {
 		stats = append(stats, RelayStats{
 			Interface:                    ir.ifaceName,
 			KernelInterface:              ir.kernelName,
+			VRFDevice:                    ir.vrfDevice,
 			RequestsRelayed:              ir.requestsRelayed.Load(),
 			RepliesForwarded:             ir.repliesForwarded.Load(),
 			RequestsDroppedBackup:        ir.requestsDroppedBackup.Load(),
@@ -1748,12 +1777,13 @@ func (m *Manager) Stats() []RelayStats {
 	}
 	if m.v6 != nil {
 		m.v6.mu.Lock()
-		dispatcherStats := m.v6.replyDispatcher.stats()
+		dispatcherStats := m.v6.allReplyDispatcherStatsLocked()
 		for _, relay := range m.v6.relays {
 			stats = append(stats, RelayStats{
 				Family:                      "inet6",
 				Interface:                   relay.ifaceName,
 				KernelInterface:             relay.kernelName,
+				VRFDevice:                   relay.vrfDevice,
 				RequestsRelayed:             relay.requestsRelayed.Load(),
 				RepliesForwarded:            relay.repliesForwarded.Load(),
 				RequestsDroppedBackup:       relay.requestsDroppedBackup.Load(),
@@ -1950,6 +1980,9 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	// detection entirely, so the baseline capture must not call a nil resolver
 	// (it would panic at session startup). nil resolver → degraded baseline 0.
 	var boundIfindex atomic.Int64
+	var boundVRFIfindex atomic.Int64
+	boundVRFMoveSeq := m.vrfMasterMoveSeq(bindName)
+	ir.observedVRFMoveSeq.Store(boundVRFMoveSeq)
 	if m.resolveIfindex != nil {
 		idx, ierr := m.resolveIfindex(bindName)
 		if ierr != nil {
@@ -1957,6 +1990,11 @@ func (m *Manager) runRelaySession(ctx context.Context,
 				"interface", ifaceName, "err", ierr)
 		} else if idx > 0 {
 			boundIfindex.Store(int64(idx))
+		}
+		if ir.vrfDevice != "" {
+			if vidx, verr := m.resolveIfindex(ir.vrfDevice); verr == nil && vidx > 0 {
+				boundVRFIfindex.Store(int64(vidx))
+			}
 		}
 	}
 
@@ -1995,23 +2033,25 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	// even to the distinct, specific giaddr — would otherwise fail EADDRINUSE.
 	// The client listener is SO_BINDTODEVICE-pinned to the LAN interface and
 	// receives broadcasts, while the server conn binds the SPECIFIC unicast
-	// giaddr with IP_PKTINFO and no BINDTODEVICE (the server reply arrives via
-	// the routed WAN path). Because Linux __udp4_lib_lookup prefers the exact
+	// giaddr with IP_PKTINFO; it leaves SO_BINDTODEVICE unset for default-VRF
+	// interfaces (routed WAN path) and binds SO_BINDTODEVICE=<vrfDevice> for
+	// VRF-enslaved interfaces so Linux consults the VRF's local/routing tables
+	// (#19388). Because Linux __udp4_lib_lookup prefers the exact
 	// (giaddr, 67) bucket over 0.0.0.0:67, unicast BOOTREQUESTs addressed to
 	// giaddr:67 (e.g. a downstream relay's chained request) also arrive here
 	// and are dispatched by IP_PKTINFO ingress ifindex to the owning relay's
 	// clientRequestProcessor (#19285).
-	serverConn, err := m.newConn(sctx, "", true, false,
+	serverConn, err := m.newConn(sctx, ir.vrfDevice, true, false,
 		&net.UDPAddr{IP: giaddr, Port: relayPort})
 	if err != nil {
 		// #2787: likewise transient — the giaddr may have just been removed
-		// (interface flap) or the ephemeral bind momentarily failed. Retry
-		// instead of dying. Only a cancelled session ctx is terminal.
+		// (interface flap) or the VRF device is not yet up. Retry instead of
+		// dying. Only a cancelled session ctx is terminal.
 		if sctx.Err() != nil {
 			return sessionStop
 		}
 		slog.Warn("dhcp-relay: server conn failed, will retry",
-			"interface", ifaceName, "err", err,
+			"interface", ifaceName, "vrf", ir.vrfDevice, "err", err,
 			"interval", m.retryInterval)
 		return sessionRetry
 	}
@@ -2045,7 +2085,7 @@ func (m *Manager) runRelaySession(ctx context.Context,
 
 	slog.Info("dhcp-relay: listening",
 		"interface", ifaceName, "giaddr", giaddr, "ifindex", boundIfindex.Load(),
-		"always_broadcast", ir.alwaysBroadcast, "raw_l2", l2 != nil,
+		"vrf", ir.vrfDevice, "always_broadcast", ir.alwaysBroadcast, "raw_l2", l2 != nil,
 		"trust_option_82", ir.trustOption82, "max_packet_rate_pps", ir.maxPacketRate)
 
 	// Per-session client->server request processor shared between the wildcard
@@ -2098,7 +2138,7 @@ func (m *Manager) runRelaySession(ctx context.Context,
 	// ifindexCheck<=0 or no ifindex resolver; a degraded ifindex baseline
 	// (boundIfindex==0) treats a later real index as drift only if the baseline
 	// was real (see the guard below).
-	if m.ifindexCheck > 0 && m.resolveIfindex != nil {
+	if m.ifindexCheck > 0 && (m.resolveIfindex != nil || m.vrfMasterMoveSeqResolver() != nil) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -2110,24 +2150,54 @@ func (m *Manager) runRelaySession(ctx context.Context,
 					return
 				case <-ticker.C:
 					// #2347: ifindex drift.
-					if live, lerr := m.resolveIfindex(bindName); lerr != nil {
-						// Tolerant: keep the listener; this is not drift.
-						slog.Debug("dhcp-relay: ifindex re-resolve failed, keeping listener",
-							"interface", ifaceName, "err", lerr)
-					} else if curBound := int(boundIfindex.Load()); curBound == 0 {
-						// Degraded capture: adopt the first real reading as the
-						// baseline rather than treating it as drift.
-						if live > 0 {
-							boundIfindex.Store(int64(live))
-							m.registerSessionIfindex(live, proc)
+					if m.resolveIfindex != nil {
+						if live, lerr := m.resolveIfindex(bindName); lerr != nil {
+							// Tolerant: keep the listener; this is not drift.
+							slog.Debug("dhcp-relay: ifindex re-resolve failed, keeping listener",
+								"interface", ifaceName, "err", lerr)
+						} else if curBound := int(boundIfindex.Load()); curBound == 0 {
+							// Degraded capture: adopt the first real reading as the
+							// baseline rather than treating it as drift.
+							if live > 0 {
+								boundIfindex.Store(int64(live))
+								m.registerSessionIfindex(live, proc)
+							}
+						} else if live != curBound {
+							slog.Info("dhcp-relay: detected ifindex drift",
+								"interface", ifaceName,
+								"old_ifindex", curBound, "new_ifindex", live)
+							driftDetected.Store(true)
+							cancel()
+							return
 						}
-					} else if live != curBound {
-						slog.Info("dhcp-relay: detected ifindex drift",
-							"interface", ifaceName,
-							"old_ifindex", curBound, "new_ifindex", live)
-						driftDetected.Store(true)
-						cancel()
-						return
+
+						// #19388: VRF device ifindex drift (VRF delete+recreate).
+						if ir.vrfDevice != "" {
+							if vlive, verr := m.resolveIfindex(ir.vrfDevice); verr == nil && vlive > 0 {
+								if curVRF := int(boundVRFIfindex.Load()); curVRF == 0 {
+									boundVRFIfindex.Store(int64(vlive))
+								} else if vlive != curVRF {
+									slog.Info("dhcp-relay: detected VRF device ifindex drift",
+										"interface", ifaceName, "vrf", ir.vrfDevice,
+										"old_ifindex", curVRF, "new_ifindex", vlive)
+									driftDetected.Store(true)
+									cancel()
+									return
+								}
+							}
+						}
+					}
+
+					// #19388: VRF master-move counter advance (VRFMasterMoveSeq).
+					if moveFn := m.vrfMasterMoveSeqResolver(); moveFn != nil {
+						if curSeq := moveFn(bindName); curSeq != boundVRFMoveSeq {
+							slog.Info("dhcp-relay: detected VRF master move",
+								"interface", ifaceName, "vrf", ir.vrfDevice,
+								"old_seq", boundVRFMoveSeq, "new_seq", curSeq)
+							driftDetected.Store(true)
+							cancel()
+							return
+						}
 					}
 
 					// #3960: primary-IPv4 (giaddr) change under a stable ifindex.

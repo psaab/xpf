@@ -54,6 +54,9 @@ type dhcpV6ReplyTarget struct {
 
 type dhcpV6ReplyDispatcher struct {
 	mu               sync.Mutex
+	vrfDevice        string
+	resolveIfindex   ifindexResolver
+	boundVRFIfindex  int
 	server           net.PacketConn
 	shared           *dhcpV6SharedPacketConn
 	serverCtx        context.Context
@@ -213,11 +216,12 @@ type dhcpV6LinkResolver func(string) (net.IP, error)
 type dhcpV6RelaySpec struct {
 	servers     []string
 	kernelName  string
+	vrfDevice   string
 	interfaceID string
 }
 
 func (s dhcpV6RelaySpec) equal(other dhcpV6RelaySpec) bool {
-	if s.kernelName != other.kernelName || s.interfaceID != other.interfaceID || len(s.servers) != len(other.servers) {
+	if s.kernelName != other.kernelName || s.vrfDevice != other.vrfDevice || s.interfaceID != other.interfaceID || len(s.servers) != len(other.servers) {
 		return false
 	}
 	for i := range s.servers {
@@ -229,13 +233,15 @@ func (s dhcpV6RelaySpec) equal(other dhcpV6RelaySpec) bool {
 }
 
 type dhcpV6Relay struct {
-	ifaceName  string
-	kernelName string
-	spec       dhcpV6RelaySpec
-	cancel     context.CancelFunc
-	done       chan struct{}
-	stopping   bool // accessed under m.mu; set when a bounded join times out
-	linkAddr   net.IP
+	ifaceName          string
+	kernelName         string
+	vrfDevice          string
+	observedVRFMoveSeq atomic.Uint64
+	spec               dhcpV6RelaySpec
+	cancel             context.CancelFunc
+	done               chan struct{}
+	stopping           bool // accessed under m.mu; set when a bounded join times out
+	linkAddr           net.IP
 
 	// maxPacketRate is the resolved per-interface ingress rate limit in
 	// packets per second (#5670, P1-2). The DHCPv6 subset has no
@@ -292,18 +298,25 @@ func (r *dhcpV6Relay) adoptCountersFrom(old *dhcpV6Relay) {
 type dhcpV6DesiredRelay struct {
 	ifaceName  string
 	kernelName string
+	vrfDevice  string
+	vrfMoveSeq uint64
 	groupName  string
 	spec       dhcpV6RelaySpec
 	servers    []*net.UDPAddr
 }
 
 type dhcpV6Manager struct {
-	mu              sync.Mutex
-	relays          map[string]*dhcpV6Relay
-	newConn         dhcpV6ConnFactory
-	resolveLink     dhcpV6LinkResolver
-	retryInterval   time.Duration
-	replyDispatcher *dhcpV6ReplyDispatcher
+	mu                  sync.Mutex
+	relays              map[string]*dhcpV6Relay
+	newConn             dhcpV6ConnFactory
+	newConnVRF          func(context.Context, string, string, net.IP) (dhcpV6Sockets, error)
+	newServerVRF        func(context.Context, string) (net.PacketConn, error)
+	resolveLink         dhcpV6LinkResolver
+	retryInterval       time.Duration
+	replyDispatcher     *dhcpV6ReplyDispatcher
+	vrfReplyDispatchers map[string]*dhcpV6ReplyDispatcher
+	vrfDeviceResolverFn func(string) string
+	vrfMoveSeqFn        func(string) uint64
 	// resolveIfindex + ifindexCheck drive the #2347 drift detector for the
 	// SO_BINDTODEVICE-pinned client listener (P2-3). now is the clock seam
 	// for the #5670 ingress token bucket (P1-2). All three are seams so
@@ -316,7 +329,7 @@ type dhcpV6Manager struct {
 func newDHCPV6Manager() *dhcpV6Manager {
 	return &dhcpV6Manager{
 		relays:          make(map[string]*dhcpV6Relay),
-		newConn:         defaultDHCPV6ConnFactory,
+		newConnVRF:      defaultDHCPV6ConnFactoryVRF,
 		resolveLink:     defaultDHCPV6LinkResolver,
 		retryInterval:   startupRetryInterval,
 		replyDispatcher: newDHCPV6ReplyDispatcher(),
@@ -326,27 +339,18 @@ func newDHCPV6Manager() *dhcpV6Manager {
 	}
 }
 
-func (m *dhcpV6Manager) replyDispatcherSnapshot() *dhcpV6ReplyDispatcher {
-	if m == nil {
-		return nil
-	}
-	m.mu.Lock()
-	dispatcher := m.replyDispatcher
-	m.mu.Unlock()
-	return dispatcher
-}
-
 func (m *dhcpV6Manager) apply(ctx context.Context, cfg *config.DHCPRelayV6Config, resolveIfName func(string) string, shouldRelay func(string) bool, stopDeadline time.Time) error {
 	if m == nil {
 		return nil
 	}
 	desired := computeDHCPV6Desired(cfg, resolveIfName)
+	applyVRFScopeToDesiredV6(desired, m.vrfDeviceResolver(), m.vrfMasterMoveSeqResolver())
 	m.mu.Lock()
 	var stop []*dhcpV6Relay
 	replaced := make(map[string]*dhcpV6Relay)
 	for name, relay := range m.relays {
 		d, ok := desired[name]
-		if relay.stopping || !ok || !relay.spec.equal(d.spec) {
+		if relay.stopping || !ok || !relay.spec.equal(d.spec) || relay.observedVRFMoveSeq.Load() != d.vrfMoveSeq {
 			stop = append(stop, relay)
 			replaced[name] = relay
 			delete(m.relays, name)
@@ -368,12 +372,14 @@ func (m *dhcpV6Manager) apply(ctx context.Context, cfg *config.DHCPRelayV6Config
 		relay := &dhcpV6Relay{
 			ifaceName:     d.ifaceName,
 			kernelName:    d.kernelName,
+			vrfDevice:     d.vrfDevice,
 			spec:          d.spec,
 			maxPacketRate: defaultMaxPacketRate,
 			pending:       newPendingTableOf[pending6Key, pending6Entry](pendingCapacity, pendingTTL, m.now),
 			cancel:        cancel,
 			done:          make(chan struct{}),
 		}
+		relay.observedVRFMoveSeq.Store(d.vrfMoveSeq)
 		m.relays[name] = relay
 		start = append(start, startRelay{desired: d, relay: relay, ctx: rctx, shouldRelay: shouldRelay})
 	}
@@ -520,44 +526,6 @@ func computeDHCPV6Desired(cfg *config.DHCPRelayV6Config, resolveIfName func(stri
 	return desired
 }
 
-func defaultDHCPV6ConnFactory(ctx context.Context, ifaceName string, linkAddr net.IP) (dhcpV6Sockets, error) {
-	clientListen := dhcpV6ListenConfig(ifaceName)
-	clientRaw, err := clientListen.ListenPacket(ctx, "udp6", "[::]:547")
-	if err != nil {
-		return dhcpV6Sockets{}, err
-	}
-	udpClient, ok := clientRaw.(*net.UDPConn)
-	if !ok {
-		_ = clientRaw.Close()
-		return dhcpV6Sockets{}, fmt.Errorf("DHCPv6 relay requires UDPConn, got %T", clientRaw)
-	}
-	iface, err := net.InterfaceByName(ifaceName)
-	if err != nil {
-		_ = udpClient.Close()
-		return dhcpV6Sockets{}, err
-	}
-	client := &dhcpV6ClientSocket{PacketConn: udpClient, ipv6: ipv6.NewPacketConn(udpClient)}
-	group := &net.UDPAddr{IP: net.ParseIP(dhcpv6RelayMulticast)}
-	if err := client.JoinGroup(iface, group); err != nil {
-		_ = client.Close()
-		return dhcpV6Sockets{}, fmt.Errorf("join DHCPv6 relay multicast group: %w", err)
-	}
-	if linkAddr != nil && linkAddr.IsLinkLocalUnicast() {
-		// Link-local relays use the manager's centralized route-selected
-		// receive socket so Interface-ID, not SO_REUSEPORT, chooses the relay.
-		return dhcpV6Sockets{client: client, serverShared: true, iface: iface, group: group}, nil
-	}
-	serverListen := dhcpV6ListenConfig("")
-	serverAddr := dhcpV6UpstreamBindAddr(linkAddr, "", dhcpv6RelayPort)
-	server, err := serverListen.ListenPacket(ctx, "udp6", serverAddr)
-	if err != nil {
-		_ = client.LeaveGroup(iface, group)
-		_ = client.Close()
-		return dhcpV6Sockets{}, err
-	}
-	return dhcpV6Sockets{client: client, server: server, iface: iface, group: group}, nil
-}
-
 func dhcpV6UpstreamBindAddr(linkAddr net.IP, _ string, port int) string {
 	if linkAddr != nil && linkAddr.To16() != nil && linkAddr.To4() == nil && !linkAddr.IsUnspecified() && !linkAddr.IsMulticast() && !linkAddr.IsLoopback() && !linkAddr.IsLinkLocalUnicast() && linkAddr.IsGlobalUnicast() {
 		return (&net.UDPAddr{IP: linkAddr, Port: port}).String()
@@ -566,9 +534,7 @@ func dhcpV6UpstreamBindAddr(linkAddr net.IP, _ string, port int) string {
 }
 
 func defaultDHCPV6ServerFactory(ctx context.Context) (net.PacketConn, error) {
-	listen := dhcpV6ListenConfig("")
-	return listen.ListenPacket(ctx, "udp6",
-		dhcpV6UpstreamBindAddr(nil, "", dhcpv6RelayPort))
+	return defaultDHCPV6ServerFactoryForVRF("")(ctx)
 }
 
 func (d *dhcpV6ReplyDispatcher) register(ctx context.Context, relay *dhcpV6Relay, client net.PacketConn, servers []*net.UDPAddr, interfaceID []byte) (net.PacketConn, func(), error) {
@@ -584,12 +550,20 @@ func (d *dhcpV6ReplyDispatcher) register(ctx context.Context, relay *dhcpV6Relay
 	if relay != nil && relay.linkAddr != nil {
 		target.linkAddr = append(net.IP(nil), relay.linkAddr.To16()...)
 	}
+	liveVRFIdx := d.probeVRFIfindex()
 	d.mu.Lock()
 	if d.targets == nil {
 		d.targets = make(map[string][]*dhcpV6ReplyTarget)
 	}
 	start := false
-	if d.server == nil {
+	var oldCancel context.CancelFunc
+	coldStart := d.server == nil
+	staleStart := !coldStart && d.vrfDevice != "" && liveVRFIdx > 0 &&
+		d.boundVRFIfindex > 0 && d.boundVRFIfindex != liveVRFIdx
+	if !coldStart && !staleStart && d.vrfDevice != "" && d.boundVRFIfindex == 0 && liveVRFIdx > 0 {
+		d.boundVRFIfindex = liveVRFIdx
+	}
+	if coldStart || staleStart {
 		factory := d.newServer
 		if factory == nil {
 			factory = defaultDHCPV6ServerFactory
@@ -601,8 +575,14 @@ func (d *dhcpV6ReplyDispatcher) register(ctx context.Context, relay *dhcpV6Relay
 			d.mu.Unlock()
 			return nil, nil, err
 		}
+		oldCancel = d.serverCancel
 		d.server = server
-		d.shared = &dhcpV6SharedPacketConn{conn: server}
+		d.boundVRFIfindex = liveVRFIdx
+		if d.shared == nil {
+			d.shared = &dhcpV6SharedPacketConn{conn: server}
+		} else {
+			d.shared.swap(server)
+		}
 		d.serverCtx = generationCtx
 		d.serverCancel = generationCancel
 		d.running = true
@@ -613,6 +593,9 @@ func (d *dhcpV6ReplyDispatcher) register(ctx context.Context, relay *dhcpV6Relay
 	key := string(target.interfaceID)
 	d.targets[key] = append(d.targets[key], target)
 	d.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 	if start {
 		go d.run(underlying)
 	}
@@ -647,6 +630,7 @@ func (d *dhcpV6ReplyDispatcher) unregister(target *dhcpV6ReplyTarget) {
 	}
 	if len(d.targets) == 0 && d.server != nil {
 		d.server = nil
+		d.boundVRFIfindex = 0
 		d.running = false
 		shared = d.shared
 		d.shared = nil
@@ -672,6 +656,7 @@ func (d *dhcpV6ReplyDispatcher) restart(failed net.PacketConn) net.PacketConn {
 		}
 		if len(d.targets) == 0 {
 			d.server = nil
+			d.boundVRFIfindex = 0
 			d.running = false
 			shared := d.shared
 			d.shared = nil
@@ -700,6 +685,7 @@ func (d *dhcpV6ReplyDispatcher) restart(failed net.PacketConn) net.PacketConn {
 		}
 		d.mu.Unlock()
 
+		nextVRFIdx := d.probeVRFIfindex()
 		server, err := factory(generationCtx)
 		if err != nil {
 			timer := time.NewTimer(10 * time.Millisecond)
@@ -720,6 +706,7 @@ func (d *dhcpV6ReplyDispatcher) restart(failed net.PacketConn) net.PacketConn {
 		}
 		if len(d.targets) == 0 {
 			d.server = nil
+			d.boundVRFIfindex = 0
 			d.running = false
 			shared := d.shared
 			d.shared = nil
@@ -737,6 +724,7 @@ func (d *dhcpV6ReplyDispatcher) restart(failed net.PacketConn) net.PacketConn {
 			return nil
 		}
 		d.server = server
+		d.boundVRFIfindex = nextVRFIdx
 		if d.shared == nil {
 			d.shared = &dhcpV6SharedPacketConn{}
 		}
@@ -1070,10 +1058,24 @@ func (m *dhcpV6Manager) run(relay *dhcpV6Relay, ctx context.Context, servers []*
 			continue
 		}
 		relay.linkAddr = linkAddr
-		sockets, err := m.newConn(ctx, relay.kernelName, linkAddr)
+		var boundIfindex int
+		var boundVRFIfindex int
+		boundVRFMoveSeq := m.vrfMasterMoveSeq(relay.kernelName)
+		relay.observedVRFMoveSeq.Store(boundVRFMoveSeq)
+		if m.resolveIfindex != nil {
+			if idx, ierr := m.resolveIfindex(relay.kernelName); ierr == nil && idx != 0 {
+				boundIfindex = idx
+			}
+			if relay.vrfDevice != "" {
+				if vidx, verr := m.resolveIfindex(relay.vrfDevice); verr == nil && vidx != 0 {
+					boundVRFIfindex = vidx
+				}
+			}
+		}
+		sockets, err := m.openSockets(ctx, relay.kernelName, relay.vrfDevice, linkAddr)
 		if err != nil {
 			closeDHCPV6Sockets(sockets)
-			slog.Warn("dhcpv6-relay: cannot open sockets", "interface", relay.ifaceName, "error", err)
+			slog.Warn("dhcpv6-relay: cannot open sockets", "interface", relay.ifaceName, "vrf", relay.vrfDevice, "error", err)
 			if !m.waitStartupRetry(ctx) {
 				return
 			}
@@ -1089,17 +1091,12 @@ func (m *dhcpV6Manager) run(relay *dhcpV6Relay, ctx context.Context, servers []*
 		}
 		var releaseReplyDispatcher func()
 		if sockets.serverShared && sockets.server == nil {
-			m.mu.Lock()
-			if m.replyDispatcher == nil {
-				m.replyDispatcher = newDHCPV6ReplyDispatcher()
-			}
-			dispatcher := m.replyDispatcher
-			m.mu.Unlock()
+			dispatcher := m.replyDispatcherForVRF(relay.vrfDevice)
 			server, release, err := dispatcher.register(ctx, relay, sockets.client, servers,
 				effectiveDHCPv6InterfaceID(relay.spec.interfaceID, relay.ifaceName))
 			if err != nil {
 				closeDHCPV6Sockets(sockets)
-				slog.Warn("dhcpv6-relay: cannot open shared DHCPv6 server socket", "interface", relay.ifaceName, "error", err)
+				slog.Warn("dhcpv6-relay: cannot open shared DHCPv6 server socket", "interface", relay.ifaceName, "vrf", relay.vrfDevice, "error", err)
 				if !m.waitStartupRetry(ctx) {
 					return
 				}
@@ -1120,9 +1117,15 @@ func (m *dhcpV6Manager) run(relay *dhcpV6Relay, ctx context.Context, servers []*
 		if sockets.group == nil {
 			sockets.group = &net.UDPAddr{IP: net.ParseIP(dhcpv6RelayMulticast)}
 		}
-		m.runDHCPV6Session(relay, ctx, servers, shouldRelay, sockets)
+		rebindNow := m.runDHCPV6Session(relay, ctx, servers, shouldRelay, sockets, boundIfindex, boundVRFIfindex, boundVRFMoveSeq)
 		if releaseReplyDispatcher != nil {
 			releaseReplyDispatcher()
+		}
+		if rebindNow {
+			if ctx.Err() != nil {
+				return
+			}
+			continue
 		}
 		if !m.waitStartupRetry(ctx) {
 			return
@@ -1157,9 +1160,10 @@ func closeDHCPV6Sockets(sockets dhcpV6Sockets) {
 	}
 }
 
-func (m *dhcpV6Manager) runDHCPV6Session(relay *dhcpV6Relay, ctx context.Context, servers []*net.UDPAddr, shouldRelay func(string) bool, sockets dhcpV6Sockets) {
+func (m *dhcpV6Manager) runDHCPV6Session(relay *dhcpV6Relay, ctx context.Context, servers []*net.UDPAddr, shouldRelay func(string) bool, sockets dhcpV6Sockets, boundIfindex, boundVRFIfindex int, boundVRFMoveSeq uint64) bool {
 	closeDone := make(chan struct{})
 	sessionCtx, cancel := context.WithCancel(ctx)
+	var rebindNow atomic.Bool
 	go func() {
 		select {
 		case <-sessionCtx.Done():
@@ -1176,24 +1180,19 @@ func (m *dhcpV6Manager) runDHCPV6Session(relay *dhcpV6Relay, ctx context.Context
 		closeDHCPV6Sockets(sockets)
 	}()
 	// The client socket is SO_BINDTODEVICE-pinned. GUA/ULA server sockets keep
-	// their exact-IP binds; link-local relays use the shared route-selected
-	// server socket and dispatch replies by Interface-ID. Re-resolve the client
-	// interface index and selected link identity during a live session; either
-	// drift makes this session stale and the supervisor reopens both sockets
-	// (#2347/#3960, P2-3).
-	var boundIfindex int
-	if m.resolveIfindex != nil {
-		if idx, err := m.resolveIfindex(relay.kernelName); err == nil && idx != 0 {
-			boundIfindex = idx
-		}
-	}
+	// their exact-IP binds (scoped to relay.vrfDevice when non-empty, #19388);
+	// link-local relays use the per-VRF shared route-selected server socket
+	// and dispatch replies by Interface-ID. Re-resolve the client interface
+	// index, VRF device ifindex, VRF master-move seq, and selected link
+	// identity during a live session; any drift makes this session stale and
+	// the supervisor reopens sockets immediately (#2347/#3960/#19388, P2-3).
 
 	var wg sync.WaitGroup
 	wg.Add(1)
 	if !sockets.serverShared {
 		wg.Add(1)
 	}
-	if m.ifindexCheck > 0 && (m.resolveIfindex != nil || m.resolveLink != nil) {
+	if m.ifindexCheck > 0 && (m.resolveIfindex != nil || m.resolveLink != nil || m.vrfMasterMoveSeqResolver() != nil) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1209,13 +1208,43 @@ func (m *dhcpV6Manager) runDHCPV6Session(relay *dhcpV6Relay, ctx context.Context
 							if boundIfindex == 0 {
 								boundIfindex = idx
 							} else if idx != boundIfindex {
+								rebindNow.Store(true)
 								cancel()
 								return
 							}
 						}
+						if relay.vrfDevice != "" {
+							if vidx, err := m.resolveIfindex(relay.vrfDevice); err == nil && vidx != 0 {
+								if boundVRFIfindex == 0 {
+									boundVRFIfindex = vidx
+								} else if vidx != boundVRFIfindex {
+									if sockets.serverShared {
+										if d := m.replyDispatcherSnapshotForVRF(relay.vrfDevice); d != nil {
+											d.closeStaleServerIfBoundTo(boundVRFIfindex)
+										}
+									}
+									rebindNow.Store(true)
+									cancel()
+									return
+								}
+							}
+						}
+					}
+					if moveFn := m.vrfMasterMoveSeqResolver(); moveFn != nil {
+						if curSeq := moveFn(relay.kernelName); curSeq != boundVRFMoveSeq {
+							if sockets.serverShared && relay.vrfDevice != "" {
+								if d := m.replyDispatcherSnapshotForVRF(relay.vrfDevice); d != nil {
+									d.closeStaleServerIfVRFChanged()
+								}
+							}
+							rebindNow.Store(true)
+							cancel()
+							return
+						}
 					}
 					if m.resolveLink != nil {
 						if current, err := m.resolveLink(relay.kernelName); err == nil && !current.Equal(relay.linkAddr) {
+							rebindNow.Store(true)
 							cancel()
 							return
 						}
@@ -1234,10 +1263,11 @@ func (m *dhcpV6Manager) runDHCPV6Session(relay *dhcpV6Relay, ctx context.Context
 			defer wg.Done()
 			defer cancel()
 			m.runDHCPV6ServerLoop(sessionCtx, relay, sockets.server, sockets.client, servers,
-				effectiveDHCPv6InterfaceID(relay.spec.interfaceID, relay.ifaceName), m.replyDispatcherSnapshot())
+				effectiveDHCPv6InterfaceID(relay.spec.interfaceID, relay.ifaceName), m.replyDispatcherSnapshotForVRF(relay.vrfDevice))
 		}()
 	}
 	wg.Wait()
+	return rebindNow.Load()
 }
 
 func (m *dhcpV6Manager) runDHCPV6ClientLoop(ctx context.Context, relay *dhcpV6Relay, client, server net.PacketConn, linkAddr net.IP, servers []*net.UDPAddr, shouldRelay func(string) bool) {
@@ -1281,12 +1311,12 @@ func (m *dhcpV6Manager) runDHCPV6ClientLoop(ctx context.Context, relay *dhcpV6Re
 			}
 			packet, err := dhcpv6.FromBytes(buf[:n])
 			if err != nil {
-				if dispatcher := m.replyDispatcherSnapshot(); dispatcher != nil {
+				if dispatcher := m.replyDispatcherSnapshotForVRF(relay.vrfDevice); dispatcher != nil {
 					dispatcher.droppedParse.Add(1)
 				}
 				continue
 			}
-			if dispatcher := m.replyDispatcherSnapshot(); dispatcher != nil {
+			if dispatcher := m.replyDispatcherSnapshotForVRF(relay.vrfDevice); dispatcher != nil {
 				dispatcher.dispatchFromClientSocket(packet, source, relay)
 			}
 			continue
@@ -1413,8 +1443,12 @@ func (m *dhcpV6Manager) runDHCPV6ServerLoop(ctx context.Context, relay *dhcpV6Re
 				iidMismatch := got != nil && !bytes.Equal(got, expectedInterfaceID)
 				linkAddrMismatch := !outer.LinkAddr.Equal(relay.linkAddr)
 				if iidMismatch || linkAddrMismatch {
-					if dispatcher != nil {
-						dispatcher.dispatch(packet, source)
+					targetDispatcher := dispatcher
+					if targetDispatcher == nil && m != nil {
+						targetDispatcher = m.replyDispatcherSnapshotForVRF(relay.vrfDevice)
+					}
+					if targetDispatcher != nil {
+						targetDispatcher.dispatch(packet, source)
 						continue
 					}
 					relay.repliesDroppedIID.Add(1)
