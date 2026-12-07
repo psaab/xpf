@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "a2598a2676e642ecea4974d1b707acf4a6543314c0c3464a2251fcfb0bffcd33"
+	snapshotShapeGolden8892 = "954da79e32d698c704adb56440416b0f60d9dc3113df05e539dd5f0b31b00dc8"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -707,6 +707,15 @@ const (
 	// bucket under scope family "any". ProtocolVersion and golden move
 	// together.
 	// Digest: a2598a2676e642ecea4974d1b707acf4a6543314c0c3464a2251fcfb0bffcd33.
+	// v79 STANDS (#19425): SourceNATRuleSnapshot.RuleSet is in-process Go
+	// metadata tagged `json:"-"`: it qualifies source-NAT overlap quarantine
+	// and AppliedNATSnapshotVerdicts by (rule-set, rule) so distinct rule-sets
+	// sharing a bare rule name do not cross-quarantine. Nothing serializes it,
+	// so the helper-parsed `source_nat` wire is byte-identical (Rust consumes
+	// each row's own `pool_unusable` independently). The walk records the `-`
+	// tag, moving the digest by that single line (same STANDS arm as #18728).
+	// ProtocolVersion stays at 79.
+	// Digest: 954da79e32d698c704adb56440416b0f60d9dc3113df05e539dd5f0b31b00dc8.
 	snapshotShapeVersion8892 = 79
 )
 

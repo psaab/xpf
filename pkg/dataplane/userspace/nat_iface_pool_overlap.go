@@ -40,6 +40,27 @@ import (
 // the gap #7645 left. DHCP address changes trigger a full recompile, so a lease
 // that creates an overlap is detected on the rebuild it causes.
 
+const (
+	natOverlapKindSource = "source"
+	natOverlapKindNAT64  = "nat64"
+)
+
+// natOverlapRuleKey uniquely identifies one pool-bearing NAT snapshot row so
+// overlap quarantine never crosses between distinct source-NAT rule-sets or
+// between source-NAT and NAT64 rules that share a bare name (#19425).
+type natOverlapRuleKey struct {
+	kind    string
+	ruleSet string
+	rule    string
+}
+
+func formatNATRuleIdentity(ruleSet, rule string) string {
+	if ruleSet == "" {
+		return rule
+	}
+	return ruleSet + "/" + rule
+}
+
 // interfaceSNATPoolOverlap is one (address, pool rule, interface rule) finding.
 type interfaceSNATPoolOverlap struct {
 	// Address is the host form of the overlapping egress address.
@@ -48,12 +69,23 @@ type interfaceSNATPoolOverlap struct {
 	Interface string
 	// InterfaceRule and PoolRule name the two rules whose domains collide.
 	InterfaceRule string
-	PoolRule      string
+	// PoolKind identifies whether the overlapping pool row belongs to
+	// snap.SourceNAT ("source") or snap.NAT64 ("nat64") (#19425).
+	PoolKind string
+	// PoolRuleSet names the source-NAT rule-set owning PoolRule (empty for
+	// NAT64 or legacy synthetic snapshots without RuleSet populated).
+	PoolRuleSet string
+	PoolRule    string
 }
 
 func (o interfaceSNATPoolOverlap) String() string {
+	poolLabel := formatNATRuleIdentity(o.PoolRuleSet, o.PoolRule)
+	if o.PoolKind == natOverlapKindNAT64 {
+		return fmt.Sprintf("address %s on %s: interface-mode rule %q and nat64 rule-set %q",
+			o.Address, o.Interface, o.InterfaceRule, poolLabel)
+	}
 	return fmt.Sprintf("address %s on %s: interface-mode rule %q and pool rule %q",
-		o.Address, o.Interface, o.InterfaceRule, o.PoolRule)
+		o.Address, o.Interface, o.InterfaceRule, poolLabel)
 }
 
 // snatOverlapScans counts DETECTOR RUNS; snatOverlapAddresses is the count from
@@ -94,7 +126,12 @@ func interfaceSNATEgressCandidatesFromSnapshot(snap *ConfigSnapshot) map[string]
 	}
 	out := make(map[string]string)
 	rules := append([]SourceNATRuleSnapshot(nil), snap.SourceNAT...)
-	sort.SliceStable(rules, func(i, j int) bool { return rules[i].Name < rules[j].Name })
+	sort.SliceStable(rules, func(i, j int) bool {
+		if rules[i].RuleSet != rules[j].RuleSet {
+			return rules[i].RuleSet < rules[j].RuleSet
+		}
+		return rules[i].Name < rules[j].Name
+	})
 	ifaces := append([]InterfaceSnapshot(nil), snap.Interfaces...)
 	sort.SliceStable(ifaces, func(i, j int) bool { return ifaces[i].Name < ifaces[j].Name })
 
@@ -113,7 +150,7 @@ func interfaceSNATEgressCandidatesFromSnapshot(snap *ConfigSnapshot) map[string]
 				}
 				if _, seen := out[host]; !seen {
 					out[host] = fmt.Sprintf("interface-mode source-NAT rule %q egress %s",
-						rule.Name, ifc.Name)
+						formatNATRuleIdentity(rule.RuleSet, rule.Name), ifc.Name)
 				}
 			}
 		}
@@ -267,27 +304,37 @@ func detectInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) []interfaceSNATPoolOv
 	}
 
 	rules := append([]SourceNATRuleSnapshot(nil), snap.SourceNAT...)
-	sort.SliceStable(rules, func(i, j int) bool { return rules[i].Name < rules[j].Name })
+	sort.SliceStable(rules, func(i, j int) bool {
+		if rules[i].RuleSet != rules[j].RuleSet {
+			return rules[i].RuleSet < rules[j].RuleSet
+		}
+		return rules[i].Name < rules[j].Name
+	})
 
+	type overlapSeenKey struct {
+		host string
+		rule natOverlapRuleKey
+	}
 	var out []interfaceSNATPoolOverlap
-	seen := make(map[string]struct{})
-	addFindings := func(poolRule string, members []string) {
+	seen := make(map[overlapSeenKey]struct{})
+	addFindings := func(kind, ruleSet, poolRule string, members []string) {
+		ruleKey := natOverlapRuleKey{kind: kind, ruleSet: ruleSet, rule: poolRule}
 		for _, member := range members {
 			for _, host := range poolMemberCandidateHosts(member, candidates) {
-				label, isCandidate := candidates[host]
-				if !isCandidate {
+				if _, isCandidate := candidates[host]; !isCandidate {
 					continue
 				}
-				_ = label
-				key := host + "\x00" + poolRule
-				if _, dup := seen[key]; dup {
+				sk := overlapSeenKey{host: host, rule: ruleKey}
+				if _, dup := seen[sk]; dup {
 					continue
 				}
-				seen[key] = struct{}{}
+				seen[sk] = struct{}{}
 				out = append(out, interfaceSNATPoolOverlap{
 					Address:       host,
 					Interface:     ifaceNameFor[host],
 					InterfaceRule: ifaceRuleFor[host],
+					PoolKind:      kind,
+					PoolRuleSet:   ruleSet,
 					PoolRule:      poolRule,
 				})
 			}
@@ -297,7 +344,7 @@ func detectInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) []interfaceSNATPoolOv
 		if rule.InterfaceMode || len(rule.PoolAddresses) == 0 {
 			continue
 		}
-		addFindings(rule.Name, rule.PoolAddresses)
+		addFindings(natOverlapKindSource, rule.RuleSet, rule.Name, rule.PoolAddresses)
 	}
 	nat64Rules := append([]NAT64RuleSnapshot(nil), snap.NAT64...)
 	sort.SliceStable(nat64Rules, func(i, j int) bool { return nat64Rules[i].Name < nat64Rules[j].Name })
@@ -305,11 +352,17 @@ func detectInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) []interfaceSNATPoolOv
 		if len(rule.PoolAddresses) == 0 {
 			continue
 		}
-		addFindings(rule.Name, rule.PoolAddresses)
+		addFindings(natOverlapKindNAT64, "", rule.Name, rule.PoolAddresses)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Address != out[j].Address {
 			return out[i].Address < out[j].Address
+		}
+		if out[i].PoolKind != out[j].PoolKind {
+			return out[i].PoolKind < out[j].PoolKind
+		}
+		if out[i].PoolRuleSet != out[j].PoolRuleSet {
+			return out[i].PoolRuleSet < out[j].PoolRuleSet
 		}
 		return out[i].PoolRule < out[j].PoolRule
 	})
@@ -342,12 +395,24 @@ func reportInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) {
 		return
 	}
 
-	quarantined := make(map[string]struct{}, len(overlaps))
+	quarantined := make(map[natOverlapRuleKey]struct{}, len(overlaps))
 	for _, o := range overlaps {
-		quarantined[o.PoolRule] = struct{}{}
+		quarantined[natOverlapRuleKey{
+			kind:    o.PoolKind,
+			ruleSet: o.PoolRuleSet,
+			rule:    o.PoolRule,
+		}] = struct{}{}
 	}
 	for i := range snap.SourceNAT {
-		if _, hit := quarantined[snap.SourceNAT[i].Name]; !hit {
+		if snap.SourceNAT[i].InterfaceMode || len(snap.SourceNAT[i].PoolAddresses) == 0 {
+			continue
+		}
+		key := natOverlapRuleKey{
+			kind:    natOverlapKindSource,
+			ruleSet: snap.SourceNAT[i].RuleSet,
+			rule:    snap.SourceNAT[i].Name,
+		}
+		if _, hit := quarantined[key]; !hit {
 			continue
 		}
 		snap.SourceNAT[i].PoolUnusable = true
@@ -358,19 +423,19 @@ func reportInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) {
 			snap.SourceNAT[i].PoolUnusableReason = poolUnusableReasonIfaceOverlap
 		}
 	}
-	// #14962: the detector has iterated snap.NAT64 since #14367, but this
-	// quarantine only stamped snap.SourceNAT — a NAT64 finding was logged
-	// and then translated anyway, so the NAT64 allocator could still mint
-	// the colliding (address, port). NAT64 snapshots now carry the same
-	// PoolUnusable transport; Rust installs such a prefix with an empty
-	// pool (MatchUnavailable/drop), never minting and never falling
-	// through to NoPrefixMatch routing. Same preserve-existing-reason
-	// rule as the SNAT arm above. Rule names share one namespace in the
-	// `quarantined` set (detector keys findings by rule name across both
-	// slices); a name collision between a SNAT and a NAT64 rule therefore
-	// quarantines both — fail-closed in the safe direction.
+	// #14962/#19425: the detector has iterated snap.NAT64 since #14367, and
+	// NAT64 snapshots carry the same PoolUnusable transport; Rust installs
+	// such a prefix with an empty pool (MatchUnavailable/drop), never minting
+	// and never falling through to NoPrefixMatch routing. Same
+	// preserve-existing-reason rule as the SNAT arm above. Findings are keyed
+	// by (kind, ruleSet, rule) so distinct source-NAT rule-sets and NAT64
+	// rule-sets sharing a bare name never quarantine each other.
 	for i := range snap.NAT64 {
-		if _, hit := quarantined[snap.NAT64[i].Name]; !hit {
+		key := natOverlapRuleKey{
+			kind: natOverlapKindNAT64,
+			rule: snap.NAT64[i].Name,
+		}
+		if _, hit := quarantined[key]; !hit {
 			continue
 		}
 		snap.NAT64[i].PoolUnusable = true
@@ -384,6 +449,8 @@ func reportInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) {
 			"QUARANTINED; its live flows drain and interface-mode mints on the address "+
 			"fail closed until they do",
 			"address", o.Address,
+			"pool_kind", o.PoolKind,
+			"pool_ruleset", o.PoolRuleSet,
 			"pool_rule", o.PoolRule,
 			"interface_rule", o.InterfaceRule,
 			"issue", "#7717")

@@ -46,11 +46,8 @@ func (s *Server) natRuntimeVerdicts() dpuserspace.AppliedNATSnapshotVerdicts {
 	return provider.AppliedNATSnapshotVerdicts()
 }
 
-func natRuleRuntimeReason(v dpuserspace.AppliedNATSnapshotVerdicts, ruleName string) string {
-	if !v.Available {
-		return ""
-	}
-	return v.SourceNATRules[ruleName]
+func natRuleRuntimeReason(v dpuserspace.AppliedNATSnapshotVerdicts, ruleSet, ruleName string) string {
+	return v.SourceNATRuleReason(ruleSet, ruleName)
 }
 
 func natPoolRuntimeReason(v dpuserspace.AppliedNATSnapshotVerdicts, poolName string) string {
@@ -87,7 +84,7 @@ func (s *Server) GetNATSource(_ context.Context, _ *pb.GetNATSourceRequest) (*pb
 			// #7473: carry the builder's verdict, from the same pkg/config
 			// composition the CLI and REST surfaces use, so the three cannot
 			// disagree about which rules are armed.
-			if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(s.natRuntimeVerdicts(), rule.Name)); reason != "" {
+			if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(s.natRuntimeVerdicts(), rs.Name, rule.Name)); reason != "" {
 				info.NotInstalled = true
 				info.NotInstalledReason = config.SourceNATDisarmReasonText(reason)
 			}
@@ -506,7 +503,7 @@ func (s *Server) GetNATRuleStats(_ context.Context, req *pb.GetNATRuleStatsReque
 				if pool, ok := cfg.Security.NAT.SourcePools[rule.Then.PoolName]; ok && pool != nil && pool.PortNoTranslation {
 					srcInfo.PortNoTranslation = true
 				}
-				if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(s.natRuntimeVerdicts(), rule.Name)); reason != "" {
+				if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(s.natRuntimeVerdicts(), rs.Name, rule.Name)); reason != "" {
 					srcInfo.NotInstalled = true
 					srcInfo.NotInstalledReason = config.SourceNATDisarmReasonText(reason)
 				}

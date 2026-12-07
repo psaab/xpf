@@ -143,6 +143,7 @@ func copyPreparedSectionsBack(next, publishSnap *ConfigSnapshot) {
 	next.MirrorConfigs = publishSnap.MirrorConfigs
 	next.MirrorExclusions = publishSnap.MirrorExclusions
 	next.SourceNAT = publishSnap.SourceNAT
+	next.NAT64 = publishSnap.NAT64
 	next.Zones = publishSnap.Zones
 	next.Summary = publishSnap.Summary
 	next.ZoneSetValidated = publishSnap.ZoneSetValidated

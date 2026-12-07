@@ -146,7 +146,17 @@ func (s *Server) showNATSourceRuleDetail(ctx context.Context, cfg *config.Config
 	defer release()
 	natshow.RenderSourceRuleDetailWithRuntime(walkCtx, buf, cfg, s.dp, s.applyResult, func() natshow.RuntimeVerdicts {
 		v := s.natRuntimeVerdicts()
-		if !v.Available || len(v.SourceNATRules) == 0 {
+		if !v.Available {
+			return nil
+		}
+		if len(v.SourceNATRuleVerdicts) > 0 {
+			out := make(natshow.RuntimeVerdicts, len(v.SourceNATRuleVerdicts))
+			for k, reason := range v.SourceNATRuleVerdicts {
+				out[natshow.SourceRuleRuntimeKey(k.RuleSet, k.Rule)] = reason
+			}
+			return out
+		}
+		if len(v.SourceNATRules) == 0 {
 			return nil
 		}
 		return natshow.RuntimeVerdicts(v.SourceNATRules)

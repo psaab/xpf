@@ -178,6 +178,14 @@ func (m *Manager) AppliedSnapshotGeneration() uint64 {
 	return m.appliedSnapshot.Generation
 }
 
+// SourceNATRuleKey identifies one source-NAT rule by its owning rule-set and
+// rule name (#19425). Distinct rule-sets may legally reuse the same bare rule
+// name, so runtime disarm verdicts must be scoped to this pair.
+type SourceNATRuleKey struct {
+	RuleSet string
+	Rule    string
+}
+
 // AppliedNATSnapshotVerdicts is the per-rule runtime NOT-INSTALLED verdict
 // carried by the helper's last reconciled snapshot (#16547). The snapshot
 // builder stamps PoolUnusable/PoolUnusableReason at build time — including
@@ -188,8 +196,13 @@ func (m *Manager) AppliedSnapshotGeneration() uint64 {
 // this view instead of re-deriving the quarantine from config.
 type AppliedNATSnapshotVerdicts struct {
 	Available bool
-	// SourceNATRules maps rule name -> PoolUnusableReason for every
-	// source-NAT snapshot row with PoolUnusable set.
+	// SourceNATRuleVerdicts maps (rule-set, rule) -> PoolUnusableReason for
+	// every source-NAT snapshot row with PoolUnusable set (#19425). Callers
+	// should query via SourceNATRuleReason rather than bare SourceNATRules.
+	SourceNATRuleVerdicts map[SourceNATRuleKey]string
+	// SourceNATRules maps bare rule name -> PoolUnusableReason for legacy or
+	// synthetic snapshots whose rows omit RuleSet. Populated only when
+	// row.RuleSet == "" so rule-set-scoped rows never alias across rule-sets.
 	SourceNATRules map[string]string
 	// SourceNATPools maps pool name -> PoolUnusableReason, derived from
 	// both SourceNAT and NAT64 snapshot rows referencing that pool (#16547,
@@ -199,6 +212,21 @@ type AppliedNATSnapshotVerdicts struct {
 	SourceNATPools map[string]string
 	// NAT64Rules maps NAT64 rule-set name -> PoolUnusableReason.
 	NAT64Rules map[string]string
+}
+
+// SourceNATRuleReason returns the runtime disarm reason for (ruleSet,
+// ruleName), or "" when the runtime view is unavailable or the rule is armed
+// (#19425). When SourceNATRuleVerdicts is populated, lookup is strictly
+// rule-set-qualified; otherwise it falls back to bare SourceNATRules for
+// legacy or synthetic fixtures that omit RuleSet.
+func (v AppliedNATSnapshotVerdicts) SourceNATRuleReason(ruleSet, ruleName string) string {
+	if !v.Available {
+		return ""
+	}
+	if len(v.SourceNATRuleVerdicts) > 0 {
+		return v.SourceNATRuleVerdicts[SourceNATRuleKey{RuleSet: ruleSet, Rule: ruleName}]
+	}
+	return v.SourceNATRules[ruleName]
 }
 
 // AppliedNATSnapshotVerdicts returns the runtime disarm verdicts from the
@@ -229,10 +257,11 @@ func (m *Manager) AppliedNATSnapshotVerdicts() AppliedNATSnapshotVerdicts {
 	}
 	snap := m.lastSnapshot
 	out := AppliedNATSnapshotVerdicts{
-		Available:      true,
-		SourceNATRules: make(map[string]string),
-		SourceNATPools: make(map[string]string),
-		NAT64Rules:     make(map[string]string),
+		Available:             true,
+		SourceNATRuleVerdicts: make(map[SourceNATRuleKey]string),
+		SourceNATRules:        make(map[string]string),
+		SourceNATPools:        make(map[string]string),
+		NAT64Rules:            make(map[string]string),
 	}
 	poolBad := make(map[string]string)
 	poolUsable := make(map[string]bool)
@@ -248,8 +277,14 @@ func (m *Manager) AppliedNATSnapshotVerdicts() AppliedNATSnapshotVerdicts {
 		if reason == "" {
 			reason = "pool_unusable"
 		}
-		if _, exists := out.SourceNATRules[row.Name]; !exists {
-			out.SourceNATRules[row.Name] = reason
+		key := SourceNATRuleKey{RuleSet: row.RuleSet, Rule: row.Name}
+		if _, exists := out.SourceNATRuleVerdicts[key]; !exists {
+			out.SourceNATRuleVerdicts[key] = reason
+		}
+		if row.RuleSet == "" {
+			if _, exists := out.SourceNATRules[row.Name]; !exists {
+				out.SourceNATRules[row.Name] = reason
+			}
 		}
 		if row.PoolName != "" {
 			if _, exists := poolBad[row.PoolName]; !exists {

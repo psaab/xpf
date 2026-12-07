@@ -152,7 +152,7 @@ func (c *CLI) showNATSource(cfg *config.Config, args []string) error {
 				action := natshow.SourceRuleAction(rule)
 				fmt.Printf("  Rule: %s -> %s\n", rule.Name, action)
 				fmt.Printf("    Match source-address: %s\n", natshow.RuleMatchSource(rule))
-				if line := natNotInstalledLine(c.sourceNATRuleNotInstalledRuntime(cfg, rule, c.natRuntimeVerdicts()), true); line != "" {
+				if line := natNotInstalledLine(c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, c.natRuntimeVerdicts()), true); line != "" {
 					fmt.Println(line)
 				}
 			}
@@ -655,7 +655,7 @@ func (c *CLI) showNATSourceRuleSet(cfg *config.Config, rsName string) error {
 			srcMatch := natshow.RuleMatchSource(rule)
 			dstMatch := natshow.RuleMatchDestination(rule)
 			fmt.Printf("    Match: source %s destination %s\n", srcMatch, dstMatch)
-			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rule, c.natRuntimeVerdicts())
+			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, c.natRuntimeVerdicts())
 			if line := natNotInstalledLine(excludedReason, true); line != "" {
 				fmt.Println("  " + line)
 			}
@@ -714,7 +714,7 @@ func (c *CLI) showNATSourceRuleAll(cfg *config.Config, ruleName string) error {
 			fmt.Printf("Rule-set: %-20s Rule: %-12s %s  Action: %s\n",
 				rs.Name, rule.Name, natshow.NATScopeLabelCLI(rs, false), action)
 			fmt.Printf("  Match: source %s destination %s\n", srcMatch, dstMatch)
-			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rule, c.natRuntimeVerdicts())
+			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, c.natRuntimeVerdicts())
 			if line := natNotInstalledLine(excludedReason, true); line != "" {
 				fmt.Println(line)
 			}

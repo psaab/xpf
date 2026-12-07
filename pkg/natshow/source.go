@@ -10,6 +10,41 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 )
 
+// RuntimeVerdicts carries the applied snapshot's per-rule runtime disarm
+// reasons (#16547, #19425): SourceRuleRuntimeKey(ruleSet, ruleName) ->
+// PoolUnusableReason token for source-NAT rules (or bare rule name for legacy
+// synthetic fixtures), and rule-set name -> PoolUnusableReason for NAT64.
+// A nil/empty map reproduces the config-only rendering exactly.
+type RuntimeVerdicts map[string]string
+
+// SourceRuleRuntimeKey encodes a (ruleSet, ruleName) pair for RuntimeVerdicts
+// so two source-NAT rule-sets sharing a bare rule name never alias (#19425).
+// The NUL separator cannot appear in a Junos rule-set or rule name, and an
+// empty rule-set ("\x00" + ruleName) stays distinct from a legacy bare-name
+// fixture key.
+func SourceRuleRuntimeKey(ruleSet, ruleName string) string {
+	return ruleSet + "\x00" + ruleName
+}
+
+// SourceRuleReason returns the runtime disarm reason for (ruleSet, ruleName),
+// or "" when armed (#19425). When any rule-set-qualified key (encoded with
+// SourceRuleRuntimeKey) is present in r, lookup is strictly rule-set-qualified;
+// otherwise it falls back to bare ruleName for legacy/synthetic fixtures.
+func (r RuntimeVerdicts) SourceRuleReason(ruleSet, ruleName string) string {
+	if len(r) == 0 {
+		return ""
+	}
+	if reason, ok := r[SourceRuleRuntimeKey(ruleSet, ruleName)]; ok {
+		return reason
+	}
+	for k := range r {
+		if strings.ContainsRune(k, '\x00') {
+			return ""
+		}
+	}
+	return r[ruleName]
+}
+
 // RenderSourceRuleDetail renders detailed source NAT rule information,
 // including pool details, translation hit counters, and active session
 // counts per rule-set.
@@ -23,13 +58,6 @@ import (
 // the guard (so an empty config never touches dataplane state). A nil
 // crFn, or a crFn returning nil, reproduces the "not loaded" path (no
 // session counts, no translation hits).
-// RuntimeVerdicts carries the applied snapshot's per-rule runtime disarm
-// reasons (#16547): rule name -> PoolUnusableReason token for rules the
-// snapshot builder quarantined for a runtime-only cause (the #7717
-// iface_snat_egress_overlap quarantine). A nil/empty map reproduces the
-// config-only rendering exactly.
-type RuntimeVerdicts map[string]string
-
 func RenderSourceRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config, dp Reader, crFn func() *dataplane.ApplyResult) {
 	renderSourceRuleDetail(ctx, w, cfg, dp, crFn, nil)
 }
@@ -133,6 +161,7 @@ func renderSourceRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config
 				fmt.Fprintf(w, "      IP protocol:           %s\n", strings.Join(protos, " "))
 			}
 			fmt.Fprintf(w, "    Action:                  %s\n", action)
+			runtimeReason := runtime.SourceRuleReason(rs.Name, rule.Name)
 			// #9877: a rule-level exclusion (dropped match leaves) annotates for
 			// EVERY mode — pool, interface, actionless — so it is asked BEFORE
 			// the pool-mode gate, in the builder's precedence. The reason is
@@ -155,22 +184,22 @@ func renderSourceRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config
 					configReason := config.SourceNATPoolDisarmedReason(
 						cfg.Security.NAT.SourcePools[rule.Then.PoolName],
 						rule.Then.PoolName, overBudgetPools)
-					// #16547: fold in the applied snapshot's runtime
-					// quarantine. Config wins; the runtime token only
-					// fills the gap (iface_snat_egress_overlap) the
-					// config verdict cannot see.
+					// #16547/#19425: fold in the applied snapshot's runtime
+					// quarantine keyed by (rule-set, rule). Config wins; the
+					// runtime token only fills the gap
+					// (iface_snat_egress_overlap) the config verdict cannot see.
 					reason := configReason
 					if reason == "" {
-						reason = runtime[rule.Name]
+						reason = runtimeReason
 					}
 					noteNotInstalled(w, config.SourceNATDisarmReasonText(reason))
 				}
 				noteLenientTerminalAction(w, cfg, "source", rs.Name, rule.Name)
 			}
-			// #16547: a runtime-quarantined rule owns no live counter
-			// either — gate the hits line on the runtime verdict as well
-			// as the config exclusion above.
-			runtimeDisarmed := excludedReason == "" && runtime[rule.Name] != ""
+			// #16547/#19425: a runtime-quarantined rule owns no live counter
+			// either — gate the hits line on the rule-set-qualified runtime
+			// verdict as well as the config exclusion above.
+			runtimeDisarmed := excludedReason == "" && rule.Then.PoolName != "" && runtimeReason != ""
 
 			if rule.Then.PoolName != "" && cfg.Security.NAT.SourcePools != nil {
 				if pool, ok := cfg.Security.NAT.SourcePools[rule.Then.PoolName]; ok {

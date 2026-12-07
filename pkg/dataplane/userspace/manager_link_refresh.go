@@ -149,6 +149,7 @@ func (m *Manager) RefreshInterfaceRowsForLink(cfg *config.Config, linuxName stri
 	// The alias must be detached before mutating NAT quarantine, because a
 	// no-hash refresh must not alter the retained snapshot.
 	next.SourceNAT = append([]SourceNATRuleSnapshot(nil), next.SourceNAT...)
+	next.NAT64 = append([]NAT64RuleSnapshot(nil), next.NAT64...)
 	// Deriving validated state from locally recorded collisions alone is
 	// wrong when next copies an already-reduced snapshot but the current
 	// config's runtime quarantine cannot reproduce the prior record: the

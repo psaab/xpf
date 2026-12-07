@@ -216,6 +216,7 @@ func (m *Manager) rebuildDerivedSectionsAfterRevalidate(snap *ConfigSnapshot) {
 	// #14964: preserve both full-build quarantines on this snapshot rebuild.
 	// Detach NAT rows before the reporter mutates only this publish copy.
 	snap.SourceNAT = append([]SourceNATRuleSnapshot(nil), snap.SourceNAT...)
+	snap.NAT64 = append([]NAT64RuleSnapshot(nil), snap.NAT64...)
 	publishedZonesBefore := append([]ZoneSnapshot(nil), snap.Zones...)
 	priorCollisions := snap.zoneIDCollisions
 	priorValidated := snap.ZoneSetValidated

@@ -67,11 +67,12 @@ func (c *CLI) natRuntimeVerdicts() dpuserspace.AppliedNATSnapshotVerdicts {
 }
 
 // sourceNATRuleNotInstalledRuntime is sourceNATRuleNotInstalled with the
-// applied snapshot's runtime quarantine folded in (#16547).
-func (c *CLI) sourceNATRuleNotInstalledRuntime(cfg *config.Config, rule *config.NATRule, v dpuserspace.AppliedNATSnapshotVerdicts) string {
+// applied snapshot's rule-set-qualified runtime quarantine folded in
+// (#16547, #19425).
+func (c *CLI) sourceNATRuleNotInstalledRuntime(cfg *config.Config, ruleSet string, rule *config.NATRule, v dpuserspace.AppliedNATSnapshotVerdicts) string {
 	var rt string
-	if v.Available && rule != nil {
-		rt = v.SourceNATRules[rule.Name]
+	if rule != nil {
+		rt = v.SourceNATRuleReason(ruleSet, rule.Name)
 	}
 	return config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, rt)
 }
@@ -87,9 +88,19 @@ func (c *CLI) sourceNATPoolNotInstalledRuntime(cfg *config.Config, pool *config.
 }
 
 // natRuntimeVerdictsForShow adapts the snapshot verdicts to the
-// natshow detail renderer's runtime map.
+// natshow detail renderer's runtime map (#16547, #19425).
 func natRuntimeVerdictsForShow(v dpuserspace.AppliedNATSnapshotVerdicts) natshow.RuntimeVerdicts {
-	if !v.Available || len(v.SourceNATRules) == 0 {
+	if !v.Available {
+		return nil
+	}
+	if len(v.SourceNATRuleVerdicts) > 0 {
+		out := make(natshow.RuntimeVerdicts, len(v.SourceNATRuleVerdicts))
+		for k, reason := range v.SourceNATRuleVerdicts {
+			out[natshow.SourceRuleRuntimeKey(k.RuleSet, k.Rule)] = reason
+		}
+		return out
+	}
+	if len(v.SourceNATRules) == 0 {
 		return nil
 	}
 	return natshow.RuntimeVerdicts(v.SourceNATRules)

@@ -316,6 +316,7 @@ func buildSourceNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map[stri
 			}
 
 			out = append(out, SourceNATRuleSnapshot{
+				RuleSet:                          rs.Name,
 				Name:                             rule.Name,
 				FromZone:                         rs.FromZone,
 				ToZone:                           rs.ToZone,

@@ -919,13 +919,14 @@ var builderRuleSetAxisExemptions6812 = mergeAxisExemptions6812(
 		"Snapshot.LenientMatchDropped",
 	),
 	productionConstantAxes6812(
-		"scope is a property of the RULE-SET: buildSourceNATSnapshotsWithFeeds stamps "+
-			"all six from `rs` for every rule of that rule-set, so within one block they "+
+		"RuleSet and scope are properties of the RULE-SET: buildSourceNATSnapshotsWithFeeds stamps "+
+			"them from `rs` for every rule of that rule-set, so within one block they "+
 			"are identical for EVERY config — not just this fixture. A within-block sort "+
 			"keyed on any of them is a no-op in production too, so exempting them here "+
 			"costs no coverage. (At the per-TIER grouping they are a different matter, "+
 			"and that table records them honestly.)",
 		snapshotWitness6812(),
+		"Snapshot.RuleSet",
 		"Snapshot.FromZone", "Snapshot.ToZone", "Snapshot.FromInterface",
 		"Snapshot.ToInterface", "Snapshot.FromRoutingInstance", "Snapshot.ToRoutingInstance",
 	),
