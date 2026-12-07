@@ -283,6 +283,7 @@ var collectorDescDHCP = []int{
 	xpfCollectorDescFieldIndex("surfaceADDNSSkippedTotal"),
 	xpfCollectorDescFieldIndex("surfaceADDNSScopes"),
 	xpfCollectorDescFieldIndex("surfaceADDNSOrphaned"),
+	xpfCollectorDescFieldIndex("surfaceADDNSObserveFailing"),
 	xpfCollectorDescFieldIndex("surfaceADDNSDegraded"),
 	xpfCollectorDescFieldIndex("surfaceADDNSUnsignedActive"),
 }

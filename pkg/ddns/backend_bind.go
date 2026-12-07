@@ -48,6 +48,7 @@ type bindConfig struct {
 	sourceAddr  netip.Addr // bound source IP; zero ⇒ none
 	bindDevice  string     // SO_BINDTODEVICE target (dest-interface or VRF dev)
 	routingInst string     // routing-instance name (informational / VRF dev)
+	dialFamily  Family     // optional forced dial family (FamilyV4/FamilyV6); 0 ⇒ none
 }
 
 // An interface-name resolver maps a Junos interface reference (as an operator
@@ -160,9 +161,9 @@ func (b bindConfig) validateDevice() error {
 	return nil
 }
 
-// isSet reports whether the bindConfig requests any binding.
+// isSet reports whether the bindConfig requests any binding or dial-family pin.
 func (b bindConfig) isSet() bool {
-	return b.sourceAddr.IsValid() || b.bindDevice != ""
+	return b.sourceAddr.IsValid() || b.bindDevice != "" || b.dialFamily == FamilyV4 || b.dialFamily == FamilyV6
 }
 
 // dialer builds the net.Dialer the *dns.Client uses for both the UDP-first and
@@ -208,44 +209,51 @@ func (b bindConfig) dialer(timeout time.Duration) *net.Dialer {
 	}
 	src := b.sourceAddr
 	dev := b.bindDevice
-	return &net.Dialer{
+	d := &net.Dialer{
 		Timeout: timeout,
-		Control: func(network, _ string, c syscall.RawConn) error {
-			var serr error
-			if err := c.Control(func(fd uintptr) {
-				if dev != "" {
-					// SO_BINDTODEVICE pins egress to the named device; for a VRF
-					// the device is the VRF master (Linux's VRF socket-binding
-					// model), matching pkg/grpcapi's VRF-bind pattern. It is
-					// family-agnostic, so it applies on every dial.
-					if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, dev); e != nil {
-						serr = e
-						return
-					}
-				}
-				if src.IsValid() && sourceMatchesDialFamily(src, network) {
-					// Bind the source IP (ephemeral port). unix.Bind on the raw fd
-					// before connect sets the socket's local address for both UDP
-					// and TCP. Only reached when the source family matches the dial
-					// socket's family, so the Sockaddr type can never mismatch the
-					// socket (no EAFNOSUPPORT on a dual-stack lookup, #2901).
-					var sa unix.Sockaddr
-					if src.Is4() {
-						sa = &unix.SockaddrInet4{Addr: src.As4()}
-					} else {
-						sa = &unix.SockaddrInet6{Addr: src.As16()}
-					}
-					if e := unix.Bind(int(fd), sa); e != nil {
-						serr = e
-						return
-					}
-				}
-			}); err != nil {
-				return err
-			}
-			return serr
-		},
 	}
+	if !src.IsValid() && dev == "" {
+		// Dial-family pin only (e.g. checkip scope family without source/device
+		// bind): constrainDialNetwork rewrites "tcp" -> "tcp4"/"tcp6" without
+		// needing a raw-socket Control hook.
+		return d
+	}
+	d.Control = func(network, _ string, c syscall.RawConn) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) {
+			if dev != "" {
+				// SO_BINDTODEVICE pins egress to the named device; for a VRF
+				// the device is the VRF master (Linux's VRF socket-binding
+				// model), matching pkg/grpcapi's VRF-bind pattern. It is
+				// family-agnostic, so it applies on every dial.
+				if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, dev); e != nil {
+					serr = e
+					return
+				}
+			}
+			if src.IsValid() && sourceMatchesDialFamily(src, network) {
+				// Bind the source IP (ephemeral port). unix.Bind on the raw fd
+				// before connect sets the socket's local address for both UDP
+				// and TCP. Only reached when the source family matches the dial
+				// socket's family, so the Sockaddr type can never mismatch the
+				// socket (no EAFNOSUPPORT on a dual-stack lookup, #2901).
+				var sa unix.Sockaddr
+				if src.Is4() {
+					sa = &unix.SockaddrInet4{Addr: src.As4()}
+				} else {
+					sa = &unix.SockaddrInet6{Addr: src.As16()}
+				}
+				if e := unix.Bind(int(fd), sa); e != nil {
+					serr = e
+					return
+				}
+			}
+		}); err != nil {
+			return err
+		}
+		return serr
+	}
+	return d
 }
 
 // sourceMatchesDialFamily reports whether the source-address family is
@@ -267,13 +275,20 @@ func sourceMatchesDialFamily(src netip.Addr, network string) bool {
 	}
 }
 
-// sourceDialFamily returns the address-family suffix ("4" or "6") that a
-// configured source-address pins the dial to, and whether a pin applies (#5327).
-// A pin applies ONLY when a source-address is configured: it is the operator's
-// multi-WAN / security egress control and MUST always be honored. A device-only
-// bind (SO_BINDTODEVICE) is family-agnostic and imposes no family pin, and a
-// no-binding config never reaches the constrained path.
+// sourceDialFamily returns the address-family suffix ("4" or "6") that pins
+// the dial, and whether a pin applies (#5327, #19389). An explicit dialFamily
+// pin (set by family-scoped checkip clients) takes precedence and has already
+// been checked for compatibility against any configured source-address.
+// Otherwise a configured source-address pins the dial to its own family. A
+// device-only bind with no source-address and no dialFamily remains
+// family-agnostic.
 func (b bindConfig) sourceDialFamily() (suffix string, ok bool) {
+	switch b.dialFamily {
+	case FamilyV4:
+		return "4", true
+	case FamilyV6:
+		return "6", true
+	}
 	if !b.sourceAddr.IsValid() {
 		return "", false
 	}
@@ -331,4 +346,34 @@ func networkFamilySuffix(network string) string {
 	default:
 		return ""
 	}
+}
+
+// resolveProviderBindConfigForFamily resolves a provider's source/device/VRF
+// binding and optionally pins the dial address family (#19389). family==0 leaves
+// the dial family unpinned (for provider DNS updates, which may connect over
+// either family unless source-address pins one). FamilyV4/FamilyV6 force
+// tcp4/tcp6 for checkip probes; if a source-address is ALSO configured in the
+// opposite family, this fails closed so #5327 source-binding is never silently
+// skipped.
+func resolveProviderBindConfigForFamily(p *config.DDNSProvider, family Family, resolve func(string) string) (bindConfig, error) {
+	b, err := resolveProviderBindConfig(p, resolve)
+	if err != nil {
+		return bindConfig{}, err
+	}
+	if family == 0 {
+		return b, nil
+	}
+	if family != FamilyV4 && family != FamilyV6 {
+		return bindConfig{}, fmt.Errorf("ddns: invalid dial address family %d", family)
+	}
+	if b.sourceAddr.IsValid() && (family == FamilyV4) != b.sourceAddr.Is4() {
+		want := "inet"
+		if family == FamilyV6 {
+			want = "inet6"
+		}
+		return bindConfig{}, fmt.Errorf("ddns: configured source-address %s does not match checkip scope family %s",
+			b.sourceAddr, want)
+	}
+	b.dialFamily = family
+	return b, nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -317,11 +318,117 @@ func (m *SurfaceAManager) recordScopeErrorForScope(rt *surfaceAState, scopeID, f
 		"fqdn", fqdn, "backoff", delay, "err", scrubbed)
 }
 
+// surfaceAPersistentObserveFailureThreshold is the number of consecutive failed
+// address observations (ok=false) after which a scope transitions from its
+// prior state (published/pending) to SurfaceAStateError on the operator status
+// surface (#19389). A single transient miss (1–2 passes, e.g. a DHCP restart
+// flush window or brief netlink/network hiccup) stays non-alarming so healthy
+// scopes do not flap; persistent observation failures (e.g. broken checkip-url,
+// wrong-family/empty checkip body, unreachable endpoint) surface loudly while
+// keeping durable ownership (never withdrawing on observation failure).
+const surfaceAPersistentObserveFailureThreshold = 3
+
+// observeFailureEscalates reports whether persistent ok=false observations for
+// (source, hasOwned) should escalate to SurfaceAStateError + ObserveFailing
+// (#19389). External checkip scopes ALWAYS escalate (a broken checkip-url or
+// wrong-family/empty response stalls bring-up and renumbering alike), and any
+// previously-owned scope ALWAYS escalates (stale DNS RR while tracking is
+// stalled). An unowned local dhcp/interface scope waiting on initial lease
+// acquisition or link bring-up records diagnostic LastError + ObserveFail but
+// stays pending instead of alarming as error.
+func observeFailureEscalates(source AddressSource, hasOwned bool) bool {
+	return source == AddressSourceCheckIP || hasOwned
+}
+
+// clearRuntimeObserveState clears a scope's observation-failure and
+// observe-backoff state while leaving publish/withdraw state intact (#19389).
+func clearRuntimeObserveState(rt *surfaceAState) {
+	if rt == nil {
+		return
+	}
+	rt.observeFailures = 0
+	rt.observeFailing = false
+	rt.observeErr = ""
+	rt.observeErrAt = time.Time{}
+	rt.observeNextEligible = time.Time{}
+	rt.observeBackoff = 0
+}
+
+// ClearStandbyObserveFailures clears per-scope observation-failure and
+// observe-backoff state when this node is demoted to full HA standby (not
+// MASTER for any RG) (#19389). Durable ownership and publish/withdraw history
+// are preserved; clearing observation errors prevents a demoted primary that
+// failed over away from a WAN outage from staying stuck at SurfaceAStateError /
+// ObserveFailing > 0 while the healthy peer owns updates.
+func (m *SurfaceAManager) ClearStandbyObserveFailures() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, rt := range m.runtime {
+		clearRuntimeObserveState(rt)
+	}
+}
+
+// recordObserveFailureLocked records a failed/empty address observation
+// (ok=false) on a scope (#19389). Always increments m.observeFail and the
+// per-scope consecutive failure streak and records the scrubbed reason and
+// timestamp. When observeFailureEscalates(sc.Source, hasOwned) holds and the
+// streak reaches surfaceAPersistentObserveFailureThreshold, it marks the scope
+// observeFailing (driving SurfaceAStateError + Stats().ObserveFailing) and
+// emits a single slog.Warn (differentiating owned vs unowned scopes) so
+// repeated passes do not spam the journal and recovery automatically re-arms
+// the warning. Caller holds m.mu.
+func (m *SurfaceAManager) recordObserveFailureLocked(rt *surfaceAState, sc SurfaceAScope, obs AddressObservation, obsTimedOut bool, now time.Time) {
+	m.observeFail++
+	rt.observeFailures++
+	rt.observeErrAt = now
+	reason := strings.TrimSpace(obs.Err)
+	if reason == "" {
+		switch {
+		case sc.Source == AddressSourceCheckIP && obsTimedOut:
+			reason = "checkip address observation timed out"
+		case sc.Source == AddressSourceCheckIP:
+			reason = "checkip address observation failed: no usable address returned"
+		default:
+			reason = "address observation failed: no usable address observed"
+		}
+	}
+	rt.observeErr = scrubLastErrorText(reason)
+	_, hasOwned := m.state.get(sc.effectiveKey(), surfaceAIdentity, "")
+	if !observeFailureEscalates(sc.Source, hasOwned) {
+		return
+	}
+	if rt.observeFailures >= surfaceAPersistentObserveFailureThreshold {
+		wasFailing := rt.observeFailing
+		rt.observeFailing = true
+		if !wasFailing {
+			msg := "ddns surface-a: persistent address observation failure; address tracking stalled (keeping existing record)"
+			if !hasOwned {
+				msg = "ddns surface-a: persistent address observation failure; no record published yet"
+			}
+			slog.Warn(msg,
+				"fqdn", sc.FQDN, "source", sc.Source, "consecutive_failures", rt.observeFailures, "err", rt.observeErr)
+		}
+	}
+}
+
+// clearObserveFailureLocked clears a scope's observation-failure and
+// observe-backoff state once an observation succeeds (ok=true), logging
+// recovery if the scope had escalated to observeFailing (#19389). Unconditional
+// across sources so switching a scope away from checkip leaves no residual
+// observe backoff behind. Caller holds m.mu.
+func (m *SurfaceAManager) clearObserveFailureLocked(rt *surfaceAState, sc SurfaceAScope) {
+	if rt.observeFailing {
+		slog.Info("ddns surface-a: address observation recovered",
+			"fqdn", sc.FQDN, "source", sc.Source, "prior_failures", rt.observeFailures)
+	}
+	clearRuntimeObserveState(rt)
+}
+
 // recordObserveTimeout arms per-scope observe backoff when a checkip endpoint
 // hangs past its observe sub-deadline (#19517). Unlike recordScopeErrorForScope
-// it does not set lastErr or withdraw ownership: checkip timeouts remain
-// transient observation misses, while backing off avoids re-burning the hung
-// endpoint on every reconcile pass.
+// it does not touch publish/withdraw backoff or withdraw ownership: checkip
+// timeouts remain observation failures tracked by recordObserveFailureLocked
+// (#19389), while backing off avoids re-burning the hung endpoint every pass.
 func (m *SurfaceAManager) recordObserveTimeout(rt *surfaceAState, scopeID, fqdn string, maxBackoff time.Duration, now time.Time) {
 	if maxBackoff <= 0 {
 		maxBackoff = defaultErrorBackoffMax

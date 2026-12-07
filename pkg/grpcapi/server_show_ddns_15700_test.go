@@ -54,3 +54,26 @@ func TestShowServicesDynamicDNS_OrphanAndTargets_15700(t *testing.T) {
 		t.Errorf("blank update-server or credential leak:\n%s", out)
 	}
 }
+
+func TestShowServicesDynamicDNS_ObserveFailureCounters_19389(t *testing.T) {
+	s := &Server{
+		surfaceADDNSStatsFn: func() *ddnspkg.SurfaceAStats {
+			return &ddnspkg.SurfaceAStats{
+				Scopes:         1,
+				Skipped:        4,
+				BackedOff:      2,
+				ObserveFail:    7,
+				ObserveFailing: 2,
+			}
+		},
+	}
+	var buf strings.Builder
+	s.showServicesDynamicDNS(&config.Config{}, &buf, false)
+	out := buf.String()
+	if !strings.Contains(out, "observe-fail=7") {
+		t.Errorf("gRPC summary missing observe-fail=7:\n%s", out)
+	}
+	if !strings.Contains(out, "Observe-failing scopes: 2") {
+		t.Errorf("gRPC summary missing Observe-failing scopes: 2:\n%s", out)
+	}
+}

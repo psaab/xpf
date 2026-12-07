@@ -164,32 +164,48 @@ func TestSurfaceAHTTPClientRebuiltWhenBindingChanges(t *testing.T) {
 }
 
 // TestSurfaceACheckIPClientReused proves the checkip-probe path (the other
-// ~30s-per-pass HTTP caller named in #2904) also reuses the manager's cached
-// per-binding client rather than rebuilding a transport every probe.
+// ~30s-per-pass HTTP caller named in #2904) reuses the manager's cached
+// per-(binding, family) client across passes while isolating FamilyV4, FamilyV6,
+// and dual-stack DNS-update clients onto separate pools (#19389).
 func TestSurfaceACheckIPClientReused(t *testing.T) {
 	m := NewSurfaceAManager()
 	p := &config.DDNSProvider{Name: "p", Backend: "generic"}
 
-	c1, err := m.CheckIPClient(p)
+	c4a, err := m.CheckIPClient(p, FamilyV4)
 	if err != nil {
-		t.Fatalf("CheckIPClient 1: %v", err)
+		t.Fatalf("CheckIPClient(v4) 1: %v", err)
 	}
-	c2, err := m.CheckIPClient(p)
+	c4b, err := m.CheckIPClient(p, FamilyV4)
 	if err != nil {
-		t.Fatalf("CheckIPClient 2: %v", err)
+		t.Fatalf("CheckIPClient(v4) 2: %v", err)
 	}
-	if c1 != c2 {
-		t.Fatalf("checkip probe rebuilt the HTTP client (%p vs %p) — not reusing the cached transport (#2904)", c1, c2)
+	if c4a != c4b {
+		t.Fatalf("checkip probe rebuilt the IPv4 HTTP client (%p vs %p) — not reusing the cached transport (#2904)", c4a, c4b)
 	}
 
-	// And it shares the SAME client the DNS-update backend uses for the same
-	// binding (one pool for the provider's whole HTTP surface).
+	c6a, err := m.CheckIPClient(p, FamilyV6)
+	if err != nil {
+		t.Fatalf("CheckIPClient(v6) 1: %v", err)
+	}
+	c6b, err := m.CheckIPClient(p, FamilyV6)
+	if err != nil {
+		t.Fatalf("CheckIPClient(v6) 2: %v", err)
+	}
+	if c6a != c6b {
+		t.Fatalf("checkip probe rebuilt the IPv6 HTTP client (%p vs %p) — not reusing the cached transport (#2904)", c6a, c6b)
+	}
+	if c4a == c6a {
+		t.Fatal("IPv4 and IPv6 checkip probes must not share one cached HTTP client pool (#19389)")
+	}
+
+	// DNS-update backends stay unpinned (dual-stack unless source-address is
+	// configured) and must not share the family-pinned checkip pools (#19389).
 	u, err := m.resolveBackend(&config.DDNSProvider{Name: "p", Backend: "generic",
 		URLTemplate: "https://example.test/u?ip=%i"}, "h.example.test", 60)
 	if err != nil {
 		t.Fatalf("resolveBackend: %v", err)
 	}
-	if httpClientOf(t, u) != c1 {
-		t.Fatal("checkip and update path must share one cached transport for the same binding (#2904)")
+	if httpClientOf(t, u) == c4a || httpClientOf(t, u) == c6a {
+		t.Fatal("checkip family-pinned client must not share a dual-stack transport pool with DNS updates (#19389)")
 	}
 }

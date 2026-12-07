@@ -139,6 +139,11 @@ func (s SurfaceAScope) scopeID() string { return s.effectiveKey().scopePrefix() 
 type AddressObservation struct {
 	Addr   netip.Addr
 	Source AddressSource
+	// Err carries an optional, credential-free operator diagnostic when
+	// AddressObserver returns ok=false (for example a checkip transport error,
+	// source-bind mismatch, missing checkip-url, or wrong-family/empty checkip
+	// response) (#19389).
+	Err string
 }
 
 // AddressObserver observes the current address for a Surface A scope (plan
@@ -204,9 +209,17 @@ type surfaceAState struct {
 	// independently of DNS-provider publish/withdraw backoff (#19517). A hung
 	// checkip endpoint backs off instead of burning its probe budget on every
 	// pass, without altering the publish/withdraw error status or withdrawing
-	// any owned record (checkip timeout remains a transient observation miss).
+	// any owned record.
 	observeNextEligible time.Time
 	observeBackoff      time.Duration
+	// observeFailures / observeFailing / observeErr / observeErrAt track
+	// consecutive ok=false address observations (#19389) so persistent
+	// observation failures surface on StatusViews and SurfaceAStats instead of
+	// leaving an owned scope silently reporting "published" forever.
+	observeFailures int
+	observeFailing  bool
+	observeErr      string
+	observeErrAt    time.Time
 	// backoffFromWithdraw records whether the armed backoff came from a failed
 	// WITHDRAW (true) or a failed PUBLISH (false) (#4423 M03). The backoff window
 	// gates only the wire op it was armed for: a publish-failure backoff must NOT
@@ -460,6 +473,9 @@ type SurfaceAManager struct {
 	deleteFail uint64
 	skipped    uint64 // unchanged-and-not-yet-forced skips
 	backedOff  uint64 // scopes skipped this pass because still in error backoff
+	// observeFail counts failed/empty address observations (ok=false) across
+	// Surface A reconcile passes (#19389).
+	observeFail uint64
 	// skippedNoBackend counts scopes skipped because the provider resolved to the
 	// no-op backend (a half-configured HTTP provider whose constructor errored on
 	// a missing credential — newSurfaceAHTTP degrades to nopUpdater{}). Such a
@@ -594,22 +610,27 @@ func productionSurfaceABackend(p *config.DDNSProvider, fqdn string, ttl int) (DN
 	return resolveSurfaceABackend(p, fqdn, ttl, nil)
 }
 
-// CheckIPClient returns the bound *http.Client a checkip probe should use for a
-// provider, reusing the manager's cached per-binding client (#2904) so the
-// ~30s checkip probe reuses the keep-alive connection pool instead of doing a
-// full TCP+TLS handshake every reconcile pass. The bind-resolution error (a
-// malformed source-address) is returned alongside the UNBOUND default client
-// (fail-open, matching NewCheckIPClient); the probe is a transient observation,
-// never a withdraw. When the cache is nil (a test manager) it falls back to
-// building a fresh client.
-func (m *SurfaceAManager) CheckIPClient(p *config.DDNSProvider) (*http.Client, error) {
+// CheckIPClient returns the bound *http.Client a checkip probe should use for
+// a provider AND scope address family (FamilyV4 -> tcp4, FamilyV6 -> tcp6),
+// reusing the manager's cached per-(binding, family) client (#2904, #19389).
+// Family-keyed pools keep IPv4 and IPv6 checkip probes isolated from each other
+// and from dual-stack DNS-update backends so Happy Eyeballs or HTTP/2 keep-alive
+// pooling can never cross families. An invalid family, a malformed
+// source-address, or a source-address in the opposite family fails closed with
+// a non-nil error (alongside an uncached unbound default client) so
+// CheckIPBound skips the probe. When the cache is nil (a test manager) it falls
+// back to building a fresh family-pinned client.
+func (m *SurfaceAManager) CheckIPClient(p *config.DDNSProvider, family Family) (*http.Client, error) {
+	if family != FamilyV4 && family != FamilyV6 {
+		return newHTTPClient(), fmt.Errorf("ddns checkip: invalid address family %d", family)
+	}
 	// #5070: resolve a destination-interface binding to the local node's kernel
 	// device via the per-pass resolver (set at Reconcile start; the observer that
 	// calls this runs inside that same locked pass). Nil ⇒ leaf fallback.
 	if m.httpClients == nil {
-		return newProviderHTTPClient(p, m.ifResolver)
+		return newProviderHTTPClientForFamily(p, family, m.ifResolver)
 	}
-	return m.httpClients.clientFor(p, m.ifResolver)
+	return m.httpClients.clientForFamily(p, family, m.ifResolver)
 }
 
 // SetCheckIPRootCAsForTesting replaces the TLS trust roots on every client
@@ -968,10 +989,13 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// default — and drop any cached client whose key is gone. An active binding is
 	// always in `live` so it is never closed.
 	if m.httpClients != nil {
-		live := make(map[string]struct{}, len(scopes)+len(catalog)+1)
+		live := make(map[string]struct{}, len(scopes)*2+len(catalog)+1)
 		live[""] = struct{}{} // unbound default (nil provider / fail-open client)
 		for _, sc := range scopes {
 			live[bindCacheKey(sc.Provider)] = struct{}{}
+			if sc.Source == AddressSourceCheckIP {
+				live[bindCacheKeyForFamily(sc.Provider, sc.Key.Family)] = struct{}{}
+			}
 		}
 		for _, p := range catalog {
 			live[bindCacheKey(p)] = struct{}{}
@@ -997,7 +1021,10 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		}
 		if !admit(sc.Key) {
 			// Per-RG gate closed: stop writing, never withdraw (plan §5.6). The
-			// peer that masters this RG owns the refresh.
+			// peer that masters this RG owns the refresh. Clear any stale
+			// observation-failure state captured before demotion so this standby
+			// does not stay stuck in SurfaceAStateError / ObserveFailing (#19389).
+			clearRuntimeObserveState(m.runtime[sc.scopeID()])
 			slog.Debug("ddns surface-a: scope not writable from this node (per-RG gate closed); not publishing, not withdrawing",
 				"fqdn", sc.FQDN, "rg", sc.Key.RGOwner, "iface", sc.Key.Interface)
 			continue
@@ -1075,6 +1102,11 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		if _, stillConfigured := desired[sid]; stillConfigured {
 			continue
 		}
+		// Binding removed from config: clear observation-failure state on the
+		// retained runtime entry (keeping withdraw backoff/error intact) so
+		// withdraw-pending / orphaned / gated-out records never inflate
+		// Stats().ObserveFailing (#19389).
+		clearRuntimeObserveState(m.runtime[sid])
 		if !admit(osc) {
 			continue
 		}
@@ -1196,6 +1228,27 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		}
 	}
 
+	// Prune stale runtime entries for unowned removed scopes and clear
+	// observation-failure state on any removed-but-owned runtime entry
+	// (withdraw-pending / orphaned / deferred / gated-out) so
+	// Stats().ObserveFailing only counts live failing scopes (#19389).
+	if ctx.Err() == nil && len(m.runtime) > 0 {
+		ownedSIDs := make(map[string]struct{}, len(m.state.records))
+		for _, owned := range m.state.all() {
+			ownedSIDs[owned.scopeOf().scopePrefix()] = struct{}{}
+		}
+		for sid, rt := range m.runtime {
+			if _, ok := desired[sid]; ok {
+				continue
+			}
+			if _, ok := ownedSIDs[sid]; ok {
+				clearRuntimeObserveState(rt)
+				continue
+			}
+			delete(m.runtime, sid)
+		}
+	}
+
 	m.prevUnsignedNonLoopback = m.unsignedNonLoopbackActive
 	m.cleanupInFlight = false
 	if err := m.state.save(); err != nil {
@@ -1257,6 +1310,12 @@ func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Conte
 	}
 	now = m.currentTime()
 	if !ok {
+		if parentCtx.Err() != nil {
+			// Pass expired or daemon shutting down (#19517): do not record a
+			// spurious observation failure or arm observe backoff.
+			return nil
+		}
+		m.recordObserveFailureLocked(rt, sc, obs, obsTimedOut, now)
 		if sc.Source == AddressSourceCheckIP && obsTimedOut {
 			// Hung checkip probe tripped its observe sub-deadline: back off the
 			// checkip probe so subsequent passes skip it instead of re-burning
@@ -1264,15 +1323,14 @@ func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Conte
 			// never-withdraw posture.
 			m.recordObserveTimeout(rt, sid, sc.FQDN, sc.ErrorBackoffMax, now)
 		}
-		// Transient observation failure: leave the scope untouched (never
-		// withdraw on a transient — the never-blackhole rule, plan §8.2).
-		slog.Debug("ddns surface-a: address observation failed (transient); leaving scope untouched", "fqdn", sc.FQDN)
+		// Never withdraw on an observation failure (the never-blackhole rule,
+		// plan §8.2); persistent failures surface in StatusViews/SurfaceAStats
+		// via recordObserveFailureLocked (#19389).
+		slog.Debug("ddns surface-a: address observation failed; leaving scope untouched",
+			"fqdn", sc.FQDN, "consecutive_failures", rt.observeFailures, "err", rt.observeErr)
 		return nil
 	}
-	if sc.Source == AddressSourceCheckIP {
-		rt.observeNextEligible = time.Time{}
-		rt.observeBackoff = 0
-	}
+	m.clearObserveFailureLocked(rt, sc)
 	// #19517: if the parent pass context (shutdown / pass deadline) or this
 	// scope's sub-deadline expired while observe ran, stop before touching the
 	// durable store or provider wire — never write bogus PublishPending=true or
@@ -2591,12 +2649,25 @@ func (m *SurfaceAManager) StatusViews(scopes []SurfaceAScope) []SurfaceAStatusVi
 			}
 		}
 		rt := m.runtime[sid]
+		persistentObserveErr := false
 		if rt != nil {
 			v.LastPublished = rt.lastPublished
 			v.LastError = scrubLastErrorText(rt.lastErr)
 			v.LastErrorAt = rt.lastErrAt
+			if rt.observeErr != "" && (v.LastError == "" || !rt.observeErrAt.Before(v.LastErrorAt)) {
+				v.LastError = scrubLastErrorText(rt.observeErr)
+				v.LastErrorAt = rt.observeErrAt
+			}
+			persistentObserveErr = rt.observeFailing
 		}
 		switch {
+		case persistentObserveErr:
+			// #19389: consecutive observation failures have persisted past the
+			// transient threshold — address tracking is stalled. Surface error
+			// (with Published still showing the last confirmed address so the
+			// operator sees both what stale RR remains live and why tracking
+			// stopped) instead of silently claiming `published` or `pending`.
+			v.State = SurfaceAStateError
 		// #7423 row 5: ownership is not settlement. A record written ahead of
 		// the wire add carries PublishPending=true, and its own type doc says
 		// "with PublishPending=true the record is NOT settled" — yet this arm
@@ -2736,6 +2807,13 @@ type SurfaceAStats struct {
 	Skipped          uint64
 	BackedOff        uint64
 	SkippedNoBackend uint64
+	// ObserveFail is the cumulative count of failed/empty address observations
+	// (ok=false) across Surface A reconcile passes (#19389).
+	ObserveFail uint64
+	// ObserveFailing is the current count of scopes in persistent observation
+	// failure (consecutive failures >= surfaceAPersistentObserveFailureThreshold)
+	// whose address tracking is stalled (#19389).
+	ObserveFailing int
 	// DeleteCoowned is the count of wire deletes DEFERRED because the RR is still
 	// co-owned by a Surface B DHCP lease scope (#5748, the cross-surface arm of the
 	// #5709 co-ownership guard). Under the #6015 deterministic tie-break Surface A is
@@ -2787,6 +2865,12 @@ func (m *SurfaceAManager) ForceRefresh() {
 func (m *SurfaceAManager) Stats() SurfaceAStats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	observeFailing := 0
+	for _, rt := range m.runtime {
+		if rt != nil && rt.observeFailing {
+			observeFailing++
+		}
+	}
 	return SurfaceAStats{
 		Scopes:                    len(m.state.records),
 		UpsertOK:                  m.upsertOK,
@@ -2796,6 +2880,8 @@ func (m *SurfaceAManager) Stats() SurfaceAStats {
 		Skipped:                   m.skipped,
 		BackedOff:                 m.backedOff,
 		SkippedNoBackend:          m.skippedNoBackend,
+		ObserveFail:               m.observeFail,
+		ObserveFailing:            observeFailing,
 		DeleteCoowned:             m.deleteCoowned,
 		Orphaned:                  len(m.orphans),
 		Degraded:                  m.degraded,

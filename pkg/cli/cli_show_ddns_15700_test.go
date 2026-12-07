@@ -159,3 +159,30 @@ system {
 		t.Errorf("provider target leaked credential:\n%s", out)
 	}
 }
+
+func TestShowServicesDynamicDNS_ObserveFailureCounters_19389(t *testing.T) {
+	store := newConfigStore(t, filepath.Join(t.TempDir(), "xpf.conf"))
+	c := &CLI{
+		store: store,
+		surfaceADDNSStatsFn: func() *ddnspkg.SurfaceAStats {
+			return &ddnspkg.SurfaceAStats{
+				Scopes:         1,
+				Skipped:        4,
+				BackedOff:      2,
+				ObserveFail:    7,
+				ObserveFailing: 2,
+			}
+		},
+	}
+	var err error
+	out := captureStdout(t, func() { err = c.showServicesDynamicDNS(false) })
+	if err != nil {
+		t.Fatalf("showServicesDynamicDNS: %v", err)
+	}
+	if !strings.Contains(out, "observe-fail=7") {
+		t.Errorf("CLI summary missing observe-fail=7:\n%s", out)
+	}
+	if !strings.Contains(out, "Observe-failing scopes: 2") {
+		t.Errorf("CLI summary missing Observe-failing scopes: 2:\n%s", out)
+	}
+}

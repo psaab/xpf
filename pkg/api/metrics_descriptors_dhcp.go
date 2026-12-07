@@ -102,6 +102,12 @@ func (c *xpfCollector) initDHCPDescriptors() {
 			"deferred (old creds are redacted and the old endpoint is usually gone).",
 		nil, nil,
 	)
+	c.surfaceADDNSObserveFailing = prometheus.NewDesc(
+		"xpf_ddns_surface_a_observe_failing",
+		"Current number of Surface A DDNS scopes in persistent address "+
+			"observation failure whose tracking is stalled (#19389).",
+		nil, nil,
+	)
 	c.surfaceADDNSDegraded = prometheus.NewDesc(
 		"xpf_ddns_surface_a_degraded",
 		"1 when the Surface A DDNS ownership state is unloadable and the "+

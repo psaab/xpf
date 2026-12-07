@@ -30,7 +30,7 @@ moved with its assertions intact.
 | `backend_route53.go` | Route 53 backend (#2691 P3): SigV4-signed `ChangeResourceRecordSets` UPSERT/DELETE change batch. **Publish + withdraw are OWNERSHIP-SCOPED read-modify-writes (#5389):** Route 53 UPSERT/DELETE act on a WHOLE RRset at name+type, so `UpsertLease` first `ListResourceRecordSets`-reads the live members, `mergeUpsertValues` drops ONLY xpf's own prior value (`rec.PrevAddr`) and adds `rec.Addr` while PRESERVING every co-resident FOREIGN value, and UPSERTs the merged set (a live set already equal to the desired one is a no-op). `DeleteLease` reads the live set and removes ONLY xpf's own value: foreign members remaining ⇒ UPSERT the reduced set (live TTL); xpf's value being the sole member ⇒ DELETE the whole RRset (exact live-TTL match); xpf's value absent / set absent ⇒ idempotent no-op. A bare single-value UPSERT (pre-#5389) create-or-replaced the entire RRset and silently deleted a manually-managed round-robin member or another host's A/AAAA at a shared FQDN. **Concurrency caveat:** Route 53 has no compare-and-swap for `ChangeResourceRecordSets`, so the RMW is not atomic — a foreign member added between the List and the change is not seen; the Surface A per-RG HA gate makes xpf a single writer for the name (same residual window the Cloudflare/RFC 2136 value-specific fixes accept). **Same-value limitation (#16086 A10-16):** an RRset member is a bare value with no ID/comment provenance, so a foreign value IDENTICAL to xpf's cannot be told apart and is stripped with it on withdraw (distinct foreign values are preserved) — documented on `DeleteLease`; do not point two autonomous publishers at the same Route 53 name+type+value. |
 | `sigv4.go` | Minimal self-contained AWS SigV4 signer for Route 53 (no AWS SDK dependency). |
 | `backend_generic.go` | Generic templated backend (#2691 P3, inadyn "custom"): `%h/%i/%u/%p/%%` URL template + success-token matcher — config-only, no Go code per provider. **Success classification (#2838):** the 2xx body is matched by WHOLE TOKEN (`matchesGenericOK`), not raw `strings.Contains`. A default/`ok-response` token (`good`/`nochg`/`ok`/`true`/`updated`, case-insensitive) is a success only when it equals a trimmed response line or is the leading whitespace-delimited field of a line (so dyndns2-style `good <ip>` still passes). A configured multi-word `ok-response` (e.g. `good nochg`) is split into whole tokens on whitespace (#5557), so each word is matched independently exactly like the default set; storing it as one space-joined element could never match — the embedded space makes the leading-field path dead, so a dyndns2-shape `good nochg <ip>` body was wrongly classified as a failed update (error spam + backoff, DNS goes stale). A body that merely *contains* a token — `not ok`, `error: ok token invalid`, `update not good`, or an HTML page with an `OK` button — is a FAILURE; the old substring matcher turned those explicit provider errors into false successes, after which Surface A recorded ownership and suppressed retry, leaving DNS stale while the router believed the address was published. **Withdraw (#2772):** a single update template has no portable delete verb and xpf exposes no delete template, so `DeleteLease` FAILS (`errGenericDeleteUnsupported`) rather than silently reporting success; the engine keeps ownership so the abandoned record stays operator-visible (was a silent no-op that dropped ownership while the record kept resolving). **Template validation (#2841):** `newGenericBackend` validates the `url-template` with `validateGenericURLTemplate` — the SAME discipline as checkip's `validateCheckIPURL` (a case-INSENSITIVE http(s) scheme per RFC 3986 §3.1 + a non-empty host), so a host-less (`https:///upd`) or wrong-scheme (`ftp://`) template fails closed at construction instead of accepting the backend and only failing at the first publish (the old check was a bare `HasPrefix("http(s)://")` with no host parse). It is deliberately TEMPLATE-AWARE and string-based, NOT `net/url`-based (like `RedactURL`, #2781): it extracts the scheme + host portion and tolerates the inadyn `%h/%i/%u/%p` specifiers anywhere in the userinfo/path/query — a credential embedded in the userinfo (`https://user:%p@host/upd`) makes `url.Parse` fail on the bare `%p`, so it must NOT be validated with `url.Parse`. A typo is also warned at commit by `config.validateSurfaceADDNSWarnings` (mirror `ddnsGenericURLTemplateValid`, RedactURL'd in the message), matching the checkip-url warning. |
-| `checkip.go` | Opt-in external address source (#2691 P3): `CheckIP` uses the supplied HTTP client (nil selects the unbound default), validates HTTPS URLs case-insensitively (#14372/#2842), and skips non-public or explicitly allowlisted candidates. `NewCheckIPClient(provider)` builds the provider source/interface/VRF-bound client (#2846); `CheckIPBound` refuses to probe through an unbound fallback after a binding error (#3733). |
+| `checkip.go` | Opt-in external address source (#2691 P3): `CheckIP` uses the supplied HTTP client (nil selects the unbound default), validates HTTPS URLs case-insensitively (#14372/#2842), and skips non-public or explicitly allowlisted candidates. `NewCheckIPClientForFamily(provider, family)` and `SurfaceAManager.CheckIPClient(provider, family)` build/cache family-pinned (`tcp4`/`tcp6`) source/interface/VRF-bound clients (#2846, #19389) isolated from opposite-family and dual-stack update pools; `CheckIPBound` refuses to probe through an unbound fallback after a binding or source-family mismatch error (#3733, #19389). |
 | `backend_bind.go` | Source-address, destination-interface, and routing-instance binding for DDNS transports (#2665), including kernel-device resolution and `SO_BINDTODEVICE` socket binding. |
 | `backend_plaintext_14386.go` | Runtime guard refusing credentialed requests to non-loopback plaintext HTTP endpoints (#14386); the loopback exemption exists for test harnesses only — production configuration is hard-rejected (strict) or dropped (lenient) before backend construction (`pkg/config/compiler_system_ddns.go:110`), so no local provider depends on it. |
 | `withdraw_anchor.go` | Per-address-family last-live-backend selection so owned records can be withdrawn without sending one family's cleanup to the other family's endpoint (#7521). |
@@ -246,15 +246,25 @@ above in miniature — and the control decodes the Basic header to assert it
 carries the CONFIGURED password, so the gate cannot pass for a reason unrelated
 to the guard.
 
-`checkip-url` failures are REPORTED, not silent. `CheckIP`/`CheckIPBound` return
-`(addr, ok, err)`: a refused redirect, a malformed URL, an unreachable endpoint
-or a non-2xx status come back with a stated reason, while the ordinary
-dual-stack miss (endpoint answered, no address of the requested family) stays
-`ok=false, err=nil`. The daemon logs the failure once per (provider, error)
-— a `checkip-url` that redirects cross-host would otherwise be an
-indistinguishable, permanent "transient observation failure" with no operator
-signal at all, the class #2773/#3737 closed for the publish path.
-`TestCheckIPNoAddressIsNotAnError` is the over-reach guard on that split.
+`checkip-url` failures are REPORTED, not silent (#6545, #19389). `CheckIP`/`CheckIPBound` return
+`(addr, ok, err)`: a refused redirect, a malformed URL, an unreachable endpoint,
+a source-family mismatch, or a non-2xx status come back with a stated reason,
+while an endpoint answering over the scope's family with no usable address of
+that family returns `ok=false, err=nil`. The daemon logs probe failures once per
+`(provider, interface, unit, family, error)` and clears those per-scope dedup
+entries on recovery so future outages warn again without cross-WAN or
+cross-family interference; it also populates `AddressObservation.Err` on every
+failed or empty checkip (and dhcp/interface) observation so `SurfaceAManager`
+records `ObserveFail` (`xpf_ddns_surface_a_skipped_total{reason="observe-failed"}`),
+promotes persistent observation failures (≥3 consecutive `ok=false` passes for
+any checkip scope or any owned scope; unowned local dhcp/interface bring-up
+waits stay `pending` with diagnostic `LastError`) to `SurfaceAStateError` +
+`ObserveFailing` (`xpf_ddns_surface_a_observe_failing`) while preserving durable
+ownership (never withdrawing on observation failure), clears observation-failure
+state on recovery, binding removal, or HA standby demotion
+(`ClearStandbyObserveFailures`), and recovers back to `published` once
+observation succeeds again. `TestCheckIPNoAddressIsNotAnError` is the over-reach
+guard on the `CheckIP` split.
 
 **The reported reason is credential-free.** Making the failure operator-visible
 also made it operator-LOGGED: the daemon writes the error as a `slog.Warn`
@@ -1481,28 +1491,21 @@ P1b (closes **#2663, #2664, #2665**) builds on the P1a spine:
   the wrong source (fail-closed; the publish path via the cached client is #4437,
   the checkip probe is #3733's `CheckIPBound` gate — see the two bullets below).
 
-- **HTTP client / connection-pool reuse across reconcile passes (#2904)** — the
+- **HTTP client / connection-pool reuse across reconcile passes (#2904, #19389)** — the
   Surface A engine rebuilds the lightweight backend OBJECT every reconcile pass
   (resolve-per-Reconcile, #2691) — that is cheap — but each rebuild used to call
   `newProviderHTTPClient`, allocating a brand-new `http.Transport` with its own
   empty keep-alive pool. Every ~30s checkip probe and DNS update then paid a full
   TCP + TLS handshake from scratch (wasted CPU, added latency, ephemeral-port
-  churn). The `SurfaceAManager` now owns an `httpClientCache` keyed on the
-  provider's source-binding inputs ONLY (`source-address` /
-  `destination-interface` / `routing-instance`, `bindCacheKey`); the manager-bound
-  resolver (`resolveBackend`) and the checkip path (`CheckIPClient`) pull the
-  cached `*http.Client` per binding and thread it into the backend constructors
-  (`new{Dyndns2,Cloudflare,Route53,Generic}Backend(p, client)` — a nil client
-  makes the constructor build its own, the pre-#2904 path used by direct/test
-  callers). Two providers with the same binding share one transport (safe: a
-  transport's pool is keyed on the destination host:port, so reuse only ever
-  connects to the host a request targets; the client carries no credential/URL —
-  those live on the backend object and apply per-request). The cache invalidates
-  implicitly: a commit that changes a binding leaf resolves a NEW key and builds a
-  fresh bound transport. Cardinality is bounded by the number of distinct
-  configured bindings. Backed by the FAIL-ON-REVERT suite
-  `surface_a_httpcache_2904_test.go` (same-binding reuse, cross-provider
-  same-binding reuse, per-leaf invalidation, checkip↔update shared pool).
+  churn). The `SurfaceAManager` owns an `httpClientCache`: DNS-update backends
+  (`resolveBackend`) key on the provider's source-binding inputs (`bindCacheKey`),
+  while checkip probes (`CheckIPClient(p, family)`) key on `(binding, family)`
+  (`bindCacheKeyForFamily`) and pin `Transport.DialContext` to `tcp4`/`tcp6` so
+  IPv4 and IPv6 checkip probes never share a dual-stack Happy-Eyeballs or HTTP/2
+  keep-alive pool with each other or with provider updates. The cache invalidates
+  implicitly on binding changes and `Reconcile` reaps stale binding/family keys.
+  Backed by `surface_a_httpcache_2904_test.go` and
+  `surface_a_checkip_af_19389_test.go`.
 - **Cached-client source-bind fail-closed (#4437)** — `httpClientCache.clientFor`
   returns the UNBOUND default client ALONGSIDE the bind-resolution error for a
   malformed `source-address` (the error path is deliberately not cached so a
@@ -1911,9 +1914,12 @@ its OWN learned address — on top of the SAME spine, without forking the engine
   `State`: `published` (owns a record), `unpublished` (the provider resolved to
   the no-op backend — `errSurfaceANoBackend`, a half-configured provider; the
   reason is in `LastError`, no backoff armed), `error` (the last publish attempt
-  failed; reason + backoff armed), `pending` (configured, not yet owned, no
-  recorded error — never attempted or waiting on an address observation / backoff
-  window), or `withdraw-pending` (owned but no longer configured). Before #2843
+  failed with reason + backoff armed, OR address observation has failed
+  persistently for ≥3 consecutive passes with `LastError`/`LastErrorAt` set while
+  keeping durable ownership and `Published` as the last confirmed address,
+  #19389), `pending` (configured, not yet owned, no recorded error — never
+  attempted or waiting on a transient address observation / backoff window), or
+  `withdraw-pending` (owned but no longer configured). Before #2843
   the status was built from ownership records ONLY, so a scope that failed before
   its first publish — most acutely a half-configured provider whose
   `errSurfaceANoBackend` was swallowed without `recordScopeError` — was INVISIBLE

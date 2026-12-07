@@ -495,9 +495,12 @@ func (s *Server) showServicesDynamicDNS(cfg *config.Config, buf *strings.Builder
 	buf.WriteString("\n  Counters:\n")
 	fmt.Fprintf(buf, "    Publishes: ok=%d fail=%d\n", st.UpsertOK, st.UpsertFail)
 	fmt.Fprintf(buf, "    Withdraws: ok=%d fail=%d\n", st.DeleteOK, st.DeleteFail)
-	fmt.Fprintf(buf, "    Skipped:   unchanged=%d backoff=%d no-backend=%d\n", st.Skipped, st.BackedOff, st.SkippedNoBackend)
+	fmt.Fprintf(buf, "    Skipped:   unchanged=%d backoff=%d no-backend=%d observe-fail=%d\n", st.Skipped, st.BackedOff, st.SkippedNoBackend, st.ObserveFail)
 	fmt.Fprintf(buf, "    Published records: %d\n", st.Scopes)
 	fmt.Fprintf(buf, "    Orphaned records:  %d\n", st.Orphaned)
+	if st.ObserveFailing > 0 {
+		fmt.Fprintf(buf, "    Observe-failing scopes: %d\n", st.ObserveFailing)
+	}
 
 	if detail && s.surfaceADDNSStatusFn != nil {
 		views := s.surfaceADDNSStatusFn()

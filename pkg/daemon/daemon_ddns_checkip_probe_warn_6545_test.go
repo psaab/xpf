@@ -168,14 +168,19 @@ func TestCheckIPPlaintextPublishesNothing(t *testing.T) {
 }
 
 // TestCheckIPNoAddressDoesNotWarn is the over-reach guard. An endpoint that
-// ANSWERS but carries no address of the requested family is the ordinary
-// dual-stack miss (a v4-only checkip service probed for AAAA) — it happens on
-// every pass for every v6-less deployment and must stay SILENT. Warning on it
-// would trade one silent failure for a permanent stream of false alarms.
+// ANSWERS over the scope's address family but carries no usable address of
+// that family in its body does not emit the per-probe transport warning on a
+// single probe (persistent empty/wrong-family observations are escalated by
+// SurfaceAManager after repeated passes, #19389).
 func TestCheckIPNoAddressDoesNotWarn(t *testing.T) {
+	var returnV4 atomic.Bool
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// A valid 200 with a v4 address and no v6 one.
-		_, _ = w.Write([]byte("93.184.216.34\n"))
+		if returnV4.Load() {
+			_, _ = w.Write([]byte("93.184.216.34\n"))
+			return
+		}
+		// Valid 200 over IPv4 carrying only an IPv6 address (no usable IPv4).
+		_, _ = w.Write([]byte("2606:4700:4700::1111\n"))
 	}))
 	defer srv.Close()
 
@@ -188,22 +193,25 @@ func TestCheckIPNoAddressDoesNotWarn(t *testing.T) {
 	scope := checkIPScope(&config.DDNSProvider{
 		Name: "goodprov", Backend: "duckdns", CheckIPURL: srv.URL,
 	})
-	// Probe the V6 family against a v4-only body: a legitimate miss.
-	scope.Key.Family = ddns.FamilyV6
+	// Probe V4 over tcp4 against the IPv4 TLS server while it answers with no
+	// IPv4 address in the body: cerr == nil, so checkIPWarnMsg stays silent on
+	// a single probe (while obs.Err still records the reason for SurfaceAManager).
+	scope.Key.Family = ddns.FamilyV4
 
-	if _, ok := obs(context.Background(), scope); ok {
-		t.Fatal("a v4-only checkip body must not yield a v6 observation")
+	if obsv, ok := obs(context.Background(), scope); ok {
+		t.Fatal("a v6-only checkip body must not yield a v4 observation")
+	} else if obsv.Err == "" {
+		t.Fatal("empty/wrong-family checkip observation must still populate AddressObservation.Err (#19389)")
 	}
 	if n := rec.count(checkIPWarnMsg); n != 0 {
-		t.Fatalf("an ordinary no-address-of-this-family miss warned %d time(s); it is the "+
-			"normal dual-stack case and must stay silent, or every v6-less deployment "+
-			"logs a false alarm", n)
+		t.Fatalf("a 200-OK no-address-of-this-family miss warned %d time(s) on a single probe; "+
+			"checkIPWarnMsg is for transport/HTTP/URL failures (persistent misses escalate in SurfaceAManager)", n)
 	}
 
-	// Same endpoint, the family it CAN answer: still no warning, and a real
-	// observation — proof the harness reaches the server at all, so the zero
-	// above is not a vacuous pass.
-	scope.Key.Family = ddns.FamilyV4
+	// Same endpoint, once it returns a usable IPv4 address: still no warning,
+	// and a real observation — proof the harness reaches the server at all, so
+	// the zero above is not a vacuous pass.
+	returnV4.Store(true)
 	obsv, ok := obs(context.Background(), scope)
 	if !ok || obsv.Addr.String() != "93.184.216.34" {
 		t.Fatalf("v4 probe = %v ok=%v, want 93.184.216.34 true (the harness must actually "+

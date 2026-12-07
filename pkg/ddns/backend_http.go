@@ -214,11 +214,10 @@ func newHTTPClientBound(b bindConfig) *http.Client {
 		ExpectContinueTimeout: time.Second,
 	}
 	if d := b.dialer(httpDialTimeout); d != nil {
-		// #5327: pin the dial to the configured source-address family via a
-		// DialContext wrapper (constrainDialNetwork) so Happy-Eyeballs cannot pick
-		// the other family and skip the source bind — which would egress the update
-		// from a kernel-chosen source on the wrong WAN. A device-only bind (no
-		// source-address) passes the network through unchanged.
+		// #5327 / #19389: pin the dial network via constrainDialNetwork when a
+		// scope dialFamily (checkip) or source-address is configured so Happy
+		// Eyeballs cannot pick the other family. A device-only bind with no
+		// source-address and no dialFamily passes the network through unchanged.
 		tr.DialContext = b.boundDialContext(d)
 	}
 	return &http.Client{
@@ -471,47 +470,11 @@ func bindCacheKey(p *config.DDNSProvider) string {
 }
 
 // clientFor returns the cached bound *http.Client for the provider's source
-// binding, building and caching it on first use. The bind-resolution error (a
-// malformed source-address) is returned alongside the UNBOUND default client;
-// the error path is NOT cached so a corrected source-address on the next commit
-// rebuilds cleanly. Returning the unbound client is a convenience for the
-// no-source caller — a NON-nil error means the source could NOT be honored, and
-// every caller MUST fail CLOSED on it (skip the publish / probe) rather than
-// egress from that unbound client: the publish resolver (resolveSurfaceABackend,
-// #4437) and the checkip observer (CheckIPBound, #3733) both do.
-// resolveIf is the OPTIONAL committed-config interface-name resolver
-// (cfg.ResolveKernelIfName) threaded from the daemon so a destination-interface
-// binding resolves to the real kernel device (#5070). The cache KEY stays the
-// raw binding leaves (bindCacheKey) so the #2956 reap stays consistent; only the
-// bound client's SO_BINDTODEVICE target is resolved.
+// binding (with no scope-family dial pin — for DNS update backends), building
+// and caching it on first use. See clientForFamily (checkip.go) for the
+// family-pinned checkip path (#19389) and #6754 resolved-binding verification.
 func (c *httpClientCache) clientFor(p *config.DDNSProvider, resolveIf ...func(string) string) (*http.Client, error) {
-	b, err := resolveProviderBindConfig(p, firstResolver(resolveIf))
-	if err != nil {
-		return newHTTPClient(), err
-	}
-	key := bindCacheKey(p)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if ent, ok := c.clients[key]; ok {
-		if ent.bind == b {
-			return ent.client, nil
-		}
-		// #6754: same raw leaves, DIFFERENT resolved binding. The old client's
-		// SO_BINDTODEVICE points at a device this provider no longer egresses
-		// from, so reusing it would keep publishing from the wrong interface
-		// with no error anywhere. Release its idle pool — the reap keys on the
-		// binding leaves, which have NOT changed, so it would never collect
-		// this transport — and rebuild.
-		closeIdleConns(ent.client)
-	}
-	cl := newHTTPClientBound(b)
-	if c.rootCAs != nil {
-		if tr, ok := cl.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
-			tr.TLSClientConfig.RootCAs = c.rootCAs
-		}
-	}
-	c.clients[key] = &cachedBoundClient{client: cl, bind: b}
-	return cl, nil
+	return c.clientForFamily(p, 0, resolveIf...)
 }
 
 // reap closes the idle-connection pool of, and evicts, every cached client whose

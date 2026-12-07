@@ -276,6 +276,7 @@ type xpfCollector struct {
 	surfaceADDNSSkippedTotal   *prometheus.Desc
 	surfaceADDNSScopes         *prometheus.Desc
 	surfaceADDNSOrphaned       *prometheus.Desc
+	surfaceADDNSObserveFailing *prometheus.Desc
 	surfaceADDNSDegraded       *prometheus.Desc
 	surfaceADDNSUnsignedActive *prometheus.Desc
 

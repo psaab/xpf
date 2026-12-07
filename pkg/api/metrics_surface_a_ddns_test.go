@@ -34,6 +34,8 @@ func TestSurfaceADDNSSkippedNoBackendMetric(t *testing.T) {
 				Skipped:          4,
 				BackedOff:        2,
 				SkippedNoBackend: 5,
+				ObserveFail:      3,
+				ObserveFailing:   2,
 			}
 		},
 	}
@@ -77,5 +79,26 @@ func TestSurfaceADDNSSkippedNoBackendMetric(t *testing.T) {
 	}
 	if v, ok := reasonValue("xpf_ddns_surface_a_skipped_total", "backoff"); !ok || v != 2 {
 		t.Errorf("surface_a skipped backoff = %v (ok=%v), want 2", v, ok)
+	}
+	if v, ok := reasonValue("xpf_ddns_surface_a_skipped_total", "observe-failed"); !ok || v != 3 {
+		t.Errorf("surface_a skipped observe-failed = %v (ok=%v), want 3", v, ok)
+	}
+	gaugeValue := func(name string) (float64, bool) {
+		for _, m := range metrics {
+			if descName(m.Desc()) != name {
+				continue
+			}
+			var dm dto.Metric
+			if err := m.Write(&dm); err != nil {
+				t.Fatalf("metric Write: %v", err)
+			}
+			if g := dm.GetGauge(); g != nil {
+				return g.GetValue(), true
+			}
+		}
+		return 0, false
+	}
+	if v, ok := gaugeValue("xpf_ddns_surface_a_observe_failing"); !ok || v != 2 {
+		t.Errorf("surface_a observe_failing gauge = %v (ok=%v), want 2", v, ok)
 	}
 }

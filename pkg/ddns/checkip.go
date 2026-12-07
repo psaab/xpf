@@ -65,7 +65,11 @@ var ipAddrRe = regexp.MustCompile(
 // typed pre-transport error, but do not re-plumb %w through doRequest.
 func CheckIP(ctx context.Context, client *http.Client, urlStr string, wantV4 bool, allowlist []netip.Addr) (netip.Addr, bool, error) {
 	if client == nil {
-		client = newHTTPClient()
+		fam := FamilyV6
+		if wantV4 {
+			fam = FamilyV4
+		}
+		client = newHTTPClientBound(bindConfig{dialFamily: fam})
 	}
 	// Fail-closed on an obviously malformed checkip-url (#2773). http.NewRequest
 	// accepts ftp://, "not a url", and http:// (no host), so without this gate a
@@ -116,10 +120,12 @@ func CheckIP(ctx context.Context, client *http.Client, urlStr string, wantV4 boo
 // intended egress, whether source-bound or unbound-by-config), the probe runs
 // normally.
 //
-// The bindErr gate is exact: the source-bind resolver (resolveProviderBindConfig
-// → resolveBindConfig) returns an error ONLY when a source-address IS configured
-// but does not parse — i.e. a source was requested and could not be honored. A
-// source-address that resolves but is not currently assigned, or a destination-
+// The bindErr gate is exact: the source-bind resolver
+// (resolveProviderBindConfigForFamily → resolveBindConfig) returns an error
+// when a source-address does not parse, when its address family disagrees with
+// the scope's checkip family (#19389), or when the scope family is invalid —
+// i.e. the requested egress/family pin could not be honored. A source-address
+// that resolves but is not currently assigned, or a destination-
 // interface / VRF that is down, surfaces later as a DIAL error inside CheckIP,
 // which already returns ok=false (fail-closed) on its own — so this gate is the
 // one residual fall-open the bind-error branch left open.
@@ -141,15 +147,86 @@ func CheckIPBound(ctx context.Context, client *http.Client, urlStr string, wantV
 // NewCheckIPClient builds the HTTP client a checkip probe should use, bound to
 // the provider's configured source-address / destination-interface / routing-
 // instance (#2846) so the external "what is my IP" query egresses from the SAME
-// source as the DDNS updates do — not the kernel default route. A malformed
-// source-address returns the unbound default client plus the error so the caller
-// can log it and degrade gracefully. The caller MUST treat that error as
-// fail-closed for the checkip oracle (route the probe through CheckIPBound, which
-// refuses to fall back to the default route, #3733) — the returned unbound
-// client is only for callers whose fall-open is acceptable (generic HTTP update
-// backends). A nil provider yields the unbound default client, no error.
+// source as the DDNS updates do — not the kernel default route. Prefer
+// NewCheckIPClientForFamily (or SurfaceAManager.CheckIPClient) whenever probing
+// for a specific Surface A scope family so the TCP dial is pinned to tcp4/tcp6
+// (#19389). A malformed source-address returns the unbound default client plus
+// the error so the caller can fail closed via CheckIPBound (#3733).
 func NewCheckIPClient(p *config.DDNSProvider) (*http.Client, error) {
 	return newProviderHTTPClient(p)
+}
+
+// NewCheckIPClientForFamily builds a checkip HTTP client pinned to the scope's
+// address family (tcp4 for FamilyV4, tcp6 for FamilyV6) in addition to the
+// provider's source/interface/VRF binding (#19389). An invalid family or a
+// source-address in the opposite family fails closed with a non-nil error so
+// CheckIPBound never probes over the wrong family or abandons a source bind.
+func NewCheckIPClientForFamily(p *config.DDNSProvider, family Family) (*http.Client, error) {
+	if family != FamilyV4 && family != FamilyV6 {
+		return newHTTPClient(), fmt.Errorf("ddns checkip: invalid address family %d", family)
+	}
+	return newProviderHTTPClientForFamily(p, family)
+}
+
+// bindCacheKeyForFamily extends bindCacheKey with a NUL-separated address-family
+// discriminator when family is FamilyV4 or FamilyV6 (#19389). family==0 returns
+// bindCacheKey(p) unchanged so DNS-update backends and family-pinned checkip
+// probes never share one dual-stack keep-alive/HTTP2 connection pool.
+func bindCacheKeyForFamily(p *config.DDNSProvider, family Family) string {
+	base := bindCacheKey(p)
+	switch family {
+	case FamilyV4:
+		return base + "\x00af4"
+	case FamilyV6:
+		return base + "\x00af6"
+	default:
+		return base
+	}
+}
+
+// newProviderHTTPClientForFamily builds a fresh bound HTTP client pinned to
+// family (or unpinned when family==0). Errors fail closed to callers that pass
+// the returned error through CheckIPBound or resolveSurfaceABackend.
+func newProviderHTTPClientForFamily(p *config.DDNSProvider, family Family, resolveIf ...func(string) string) (*http.Client, error) {
+	b, err := resolveProviderBindConfigForFamily(p, family, firstResolver(resolveIf))
+	if err != nil {
+		return newHTTPClient(), err
+	}
+	return newHTTPClientBound(b), nil
+}
+
+// clientForFamily returns the cached bound *http.Client for (provider binding,
+// family), building and caching it on first use (#2904, #6754, #19389). A
+// non-zero family pins the dial to tcp4/tcp6 and isolates its keep-alive/HTTP2
+// connection pool from both the opposite family and dual-stack update clients.
+// Bind-resolution errors (malformed source-address, source-family mismatch, or
+// invalid family) are NOT cached and return the unbound default alongside the
+// error so callers fail closed.
+func (c *httpClientCache) clientForFamily(p *config.DDNSProvider, family Family, resolveIf ...func(string) string) (*http.Client, error) {
+	b, err := resolveProviderBindConfigForFamily(p, family, firstResolver(resolveIf))
+	if err != nil {
+		return newHTTPClient(), err
+	}
+	key := bindCacheKeyForFamily(p, family)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ent, ok := c.clients[key]; ok {
+		if ent.bind == b {
+			return ent.client, nil
+		}
+		// #6754: same raw leaves, DIFFERENT resolved binding. Release the old
+		// transport's idle pool (reap keys on raw leaves so it will never
+		// collect this entry) and rebuild.
+		closeIdleConns(ent.client)
+	}
+	cl := newHTTPClientBound(b)
+	if c.rootCAs != nil {
+		if tr, ok := cl.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+			tr.TLSClientConfig.RootCAs = c.rootCAs
+		}
+	}
+	c.clients[key] = &cachedBoundClient{client: cl, bind: b}
+	return cl, nil
 }
 
 // parseCheckIPBody scans a checkip response body for the first valid address of

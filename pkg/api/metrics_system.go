@@ -96,7 +96,7 @@ func (c *xpfCollector) collectDDNSMetrics(ch chan<- prometheus.Metric) {
 // Surface A (router/interface-address) DDNS manager snapshot (#2691 P2). The
 // family is omitted entirely when no SurfaceAStatsFn is wired or it returns nil
 // (NoDataplane). Label cardinality is CLOSED: result in {ok,fail}; reason in
-// {unchanged,backoff,no-backend}.
+// {unchanged,backoff,no-backend,observe-failed}.
 func (c *xpfCollector) collectSurfaceADDNSMetrics(ch chan<- prometheus.Metric) {
 	if c.deps.surfaceAStatsFn == nil {
 		return
@@ -119,10 +119,14 @@ func (c *xpfCollector) collectSurfaceADDNSMetrics(ch chan<- prometheus.Metric) {
 		float64(st.BackedOff), "backoff")
 	c.emitConstMetric(ch, c.surfaceADDNSSkippedTotal, prometheus.CounterValue,
 		float64(st.SkippedNoBackend), "no-backend")
+	c.emitConstMetric(ch, c.surfaceADDNSSkippedTotal, prometheus.CounterValue,
+		float64(st.ObserveFail), "observe-failed")
 	c.emitConstMetric(ch, c.surfaceADDNSScopes, prometheus.GaugeValue,
 		float64(st.Scopes))
 	c.emitConstMetric(ch, c.surfaceADDNSOrphaned, prometheus.GaugeValue,
 		float64(st.Orphaned))
+	c.emitConstMetric(ch, c.surfaceADDNSObserveFailing, prometheus.GaugeValue,
+		float64(st.ObserveFailing))
 	var degraded float64
 	if st.Degraded {
 		degraded = 1
