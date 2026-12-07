@@ -43,8 +43,9 @@ package cluster
 //   - Per-frame seal (authConn.sealFrame / verifyFrame): on an authenticated
 //     connection every frame gets an 8-byte per-connection sequence + a
 //     32-byte HMAC keyed by the directional frame key from Noise Split(). The
-//     receiver rejects a bad HMAC (forgery / tamper) or a non-increasing
-//     sequence (replay). Frames on an unauthenticated connection are
+//     receiver rejects a bad HMAC (forgery / tamper), a non-increasing
+//     sequence (replay), or a sequence gap (frame suppression, #19450). Frames
+//     on an unauthenticated connection are
 //     pass-through — identical to the legacy wire, so dual-accept never
 //     changes the bytes.
 
@@ -131,6 +132,8 @@ var (
 var (
 	errSyncFrameAuth              = errors.New("cluster sync: frame HMAC verification failed")
 	errSyncFrameReplay            = errors.New("cluster sync: frame sequence replay/regression")
+	errSyncFrameSeqGap            = errors.New("cluster sync: frame sequence gap")
+	errSyncFrameSeqExhausted      = errors.New("cluster sync: frame sequence space exhausted")
 	errUnkeyedAuthorityGraceEnded = errors.New(unkeyedAuthorityExpiredReason)
 )
 
@@ -329,11 +332,13 @@ func (id peerProcessIdentity) sameProcess(other peerProcessIdentity) bool {
 }
 
 // authConn wraps a session-sync connection after the setup handshake. When
-// key != nil the connection is AUTHENTICATED: every frame written through
-// writeFull gets a per-connection sequence + HMAC trailer (sealFrame) and
-// receiveLoop verifies + replay-checks it (verifyFrame). key == nil is an
-// UNAUTHENTICATED (dual-accept) pass-through — byte-identical to the legacy
-// path — so the same wrapper type covers both negotiated postures.
+// readKey/writeKey != nil the connection is AUTHENTICATED in that direction:
+// every frame written through writeFull gets a per-connection sequence + HMAC
+// trailer (sealFrame/sealFrameWithSeq) and receiveLoop verifies the HMAC,
+// replay-checks it, and enforces contiguous sequence integrity (verifyFrame,
+// #19450). Nil keys are an UNAUTHENTICATED (dual-accept) pass-through —
+// byte-identical to the legacy path — so the same wrapper type covers both
+// negotiated postures.
 type authConn struct {
 	net.Conn
 	// readKey and writeKey are the per-connection frame-MAC key, held
@@ -456,9 +461,16 @@ type authConn struct {
 	// read under SessionSync.writeMu.
 	strictGraceRetired bool
 
-	sendSeq atomic.Uint64 // monotonic per-connection send counter
-	// recvSeq/recvSeen are the replay watermark, touched only by the single
-	// receiveLoop goroutine that owns this connection — no lock needed.
+	sendSeq atomic.Uint64 // monotonic per-connection send counter (1, 2, 3, ...)
+	// writeDesynced latches true once a partial write or sequence exhaustion
+	// leaves the outbound framing unusable (#19450). Checked at the top of
+	// writeFull so no subsequent writer can emit bytes onto a half-written
+	// frame or past an exhausted sequence space — even while the read half is
+	// draining under #18521 peerClosed or flushing under #18525 stopFlush.
+	writeDesynced atomic.Bool
+	// recvSeq/recvSeen track the contiguous receive watermark (first frame
+	// must be seq 1, each subsequent frame recvSeq+1), touched only by the
+	// single receiveLoop goroutine that owns this connection — no lock needed.
 	recvSeq  uint64
 	recvSeen bool
 
@@ -487,7 +499,13 @@ func (a *authConn) authed() bool { return a.readAuthed() && a.writeAuthed() }
 // every write to a connection — so the assigned sequence order equals the
 // on-wire order.
 func (a *authConn) sealFrame(frame []byte) []byte {
-	seq := a.sendSeq.Add(1)
+	return a.sealFrameWithSeq(frame, a.sendSeq.Add(1))
+}
+
+// sealFrameWithSeq seals frame using an explicit sequence number without
+// mutating a.sendSeq. writeFull uses this so a zero-byte write error never
+// advances sendSeq on a connection that a caller leaves open (#19450).
+func (a *authConn) sealFrameWithSeq(frame []byte, seq uint64) []byte {
 	out := make([]byte, len(frame)+syncAuthFrameTrailerSize)
 	n := copy(out, frame)
 	binary.LittleEndian.PutUint64(out[n:n+8], seq)
@@ -499,11 +517,12 @@ func (a *authConn) sealFrame(frame []byte) []byte {
 }
 
 // verifyFrame authenticates the trailer that follows a frame on an
-// authenticated connection and enforces the strictly-increasing per-connection
-// sequence (replay/regression guard). header+payload are the frame as read by
-// receiveLoop; trailer is the syncAuthFrameTrailerSize bytes read immediately
-// after. On success it advances the watermark; any error causes receiveLoop to
-// drop the connection.
+// authenticated connection and enforces strict contiguous per-connection
+// sequence integrity: the first verified frame must carry seq == 1, and every
+// subsequent frame must carry recvSeq + 1 (#19450). header+payload are the
+// frame as read by receiveLoop; trailer is the syncAuthFrameTrailerSize bytes
+// read immediately after. On success it advances the watermark; any error
+// leaves the watermark unchanged and causes receiveLoop to drop the connection.
 func (a *authConn) verifyFrame(header, payload, trailer []byte) error {
 	if len(trailer) != syncAuthFrameTrailerSize {
 		return errSyncFrameAuth
@@ -517,8 +536,17 @@ func (a *authConn) verifyFrame(header, payload, trailer []byte) error {
 	if !hmac.Equal(trailer[8:], mac.Sum(nil)) {
 		return errSyncFrameAuth
 	}
-	if a.recvSeen && seq <= a.recvSeq {
-		return errSyncFrameReplay
+	if !a.recvSeen {
+		if seq != 1 {
+			return errSyncFrameSeqGap
+		}
+	} else {
+		if seq <= a.recvSeq {
+			return errSyncFrameReplay
+		}
+		if seq-a.recvSeq != 1 {
+			return errSyncFrameSeqGap
+		}
 	}
 	a.recvSeq = seq
 	a.recvSeen = true

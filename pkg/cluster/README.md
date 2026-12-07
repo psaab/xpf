@@ -2819,10 +2819,16 @@ connection is authenticated, then seals every subsequent frame.
   pre-#7163 derivation handed both directions the same bytes. The frame FORMAT
   is deliberately unchanged: the defect being closed is the KEY, not the seal,
   and replacing both in one flag day would put two independent wire changes in
-  one change. The receiver rejects a bad
-  HMAC (forgery/tamper) or a non-increasing sequence (replay/regression) and
-  drops the connection. `writeFull` is the single chokepoint that seals (all
-  writers hold `s.writeMu`, so sequence order equals wire order);
+  one change. The receiver rejects a bad HMAC (forgery/tamper), a
+  non-increasing sequence (replay/regression), or a sequence gap (frame
+  suppression, requiring `seq == 1` on the first verified frame and
+  `recvSeq + 1` on every subsequent frame, #19450) and drops the connection.
+  `writeFull` is the single chokepoint that seals (all writers hold
+  `s.writeMu`, so sequence order equals wire order; zero-byte write errors
+  leave `sendSeq` unchanged, while partial writes and sequence exhaustion
+  latch `writeDesynced` and tear down through `disconnectConn` /
+  `disconnectIfWriteDesynced` so `#18521` `noteDrop` attribution and
+  `peerClosed` drain protection stay intact);
   `receiveLoop` is the single reader that strips + verifies the trailer.
   Chose a signed per-frame trailer over a bare sequence because a sequence
   without a MAC is forgeable (an on-path attacker just uses seq+1); the MAC

@@ -1046,6 +1046,7 @@ func (s *SessionSync) sendBarrierAck(conn net.Conn, seq uint64) {
 	if err != nil {
 		s.stats.Errors.Add(1)
 		slog.Warn("cluster sync: barrier ack write failed", "seq", seq, "err", err)
+		s.disconnectIfWriteDesynced(conn, "barrier ack write failed", err)
 		return
 	}
 	slog.Info("cluster sync: barrier ack sent",
@@ -1101,6 +1102,7 @@ func (s *SessionSync) sendBulkAck(conn net.Conn, epoch uint64) {
 	if err != nil {
 		s.stats.Errors.Add(1)
 		slog.Warn("cluster sync: bulk ack write failed", "epoch", epoch, "err", err)
+		s.disconnectIfWriteDesynced(conn, "bulk ack write failed", err)
 		return
 	}
 	slog.Info("cluster sync: bulk ack sent",

@@ -1108,6 +1108,7 @@ func (s *SessionSync) sendCapabilities(conn net.Conn) {
 	s.writeMu.Unlock()
 	if err != nil {
 		slog.Warn("cluster sync: failed to advertise capabilities", "err", err)
+		s.disconnectIfWriteDesynced(conn, "capabilities write failed", err)
 	}
 }
 

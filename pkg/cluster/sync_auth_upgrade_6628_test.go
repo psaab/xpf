@@ -92,16 +92,34 @@ func newUpgEnd(t *testing.T, key string, node int) *upgEnd {
 	return &upgEnd{s: s, ac: ac, wire: remote}
 }
 
-// pump reads one frame off e's wire and delivers it to the OTHER end's
-// handleMessage, which is exactly what that end's receiveLoop would do.
-// Returns the message type delivered.
-//
-// Frames are moved one at a time on purpose: the whole correctness argument is
-// about which frame is the boundary for each direction's key switch, and a
-// harness that let both sides run free could not distinguish "switched at the
-// right frame" from "settled correctly eventually".
-// readUpgradeFrame reads one frame off e's wire WITHOUT delivering it, draining the
-// auth trailer when sealed says the writer was sealing as it wrote.
+// readUpgradeFrameRaw reads one frame off e's wire WITHOUT delivering it,
+// returning the header, body, and optional auth trailer when sealed says the
+// writer was sealing as it wrote.
+func readUpgradeFrameRaw(t *testing.T, e *upgEnd, sealed bool) (hdr, body, trailer []byte) {
+	t.Helper()
+	_ = e.wire.SetReadDeadline(time.Now().Add(3 * time.Second))
+	hdr = make([]byte, syncHeaderSize)
+	if _, err := io.ReadFull(e.wire, hdr); err != nil {
+		t.Fatalf("read frame header: %v", err)
+	}
+	length := binary.LittleEndian.Uint32(hdr[8:12])
+	body = make([]byte, length)
+	if length > 0 {
+		if _, err := io.ReadFull(e.wire, body); err != nil {
+			t.Fatalf("read frame body: %v", err)
+		}
+	}
+	if sealed {
+		trailer = make([]byte, syncAuthFrameTrailerSize)
+		if _, err := io.ReadFull(e.wire, trailer); err != nil {
+			t.Fatalf("read frame trailer: %v", err)
+		}
+	}
+	return hdr, body, trailer
+}
+
+// readUpgradeFrame reads one frame off e's wire WITHOUT delivering it, draining
+// the auth trailer when sealed says the writer was sealing as it wrote.
 //
 // Separate from pump because a single handler can emit two frames at DIFFERENT
 // postures — handleAuthUpgradeProof writes the Confirm unsealed and then, if a
@@ -109,26 +127,13 @@ func newUpgEnd(t *testing.T, key string, node int) *upgEnd {
 // model both.
 func readUpgradeFrame(t *testing.T, e *upgEnd, sealed bool) (uint8, []byte) {
 	t.Helper()
-	_ = e.wire.SetReadDeadline(time.Now().Add(3 * time.Second))
-	hdr := make([]byte, syncHeaderSize)
-	if _, err := io.ReadFull(e.wire, hdr); err != nil {
-		t.Fatalf("read frame header: %v", err)
-	}
-	length := binary.LittleEndian.Uint32(hdr[8:12])
-	body := make([]byte, length)
-	if length > 0 {
-		if _, err := io.ReadFull(e.wire, body); err != nil {
-			t.Fatalf("read frame body: %v", err)
-		}
-	}
-	if sealed {
-		if _, err := io.ReadFull(e.wire, make([]byte, syncAuthFrameTrailerSize)); err != nil {
-			t.Fatalf("read frame trailer: %v", err)
-		}
-	}
+	hdr, body, _ := readUpgradeFrameRaw(t, e, sealed)
 	return hdr[4], body
 }
 
+// pump reads one frame off from's wire, verifies its auth trailer when to is
+// already authenticated on read (matching receiveLoop's verifyFrame contract),
+// and delivers it to to's handleMessage. Returns the message type delivered.
 func pump(t *testing.T, from *upgEnd, to *upgEnd) uint8 {
 	t.Helper()
 	// The trailer is drained only when the writer was ALREADY sealing before
@@ -140,10 +145,15 @@ func pump(t *testing.T, from *upgEnd, to *upgEnd) uint8 {
 	// drain goes wrong by exactly one trailer — the step below then fails on a
 	// bogus message type, which is the same desync the ordering contract
 	// exists to prevent, surfaced here instead of on a live cluster.
-	typ, body := readUpgradeFrame(t, from, from.sealedOut)
+	hdr, body, trailer := readUpgradeFrameRaw(t, from, from.sealedOut)
+	if to.ac.readAuthed() {
+		if err := to.ac.verifyFrame(hdr, body, trailer); err != nil {
+			t.Fatalf("pump verifyFrame failed on msg type %d: %v", hdr[4], err)
+		}
+	}
 	to.sealedOut = to.ac.writeAuthed()
-	to.s.handleMessage(to.ac, typ, body)
-	return typ
+	to.s.handleMessage(to.ac, hdr[4], body)
+	return hdr[4]
 }
 
 // expectSilence asserts that e has written nothing.

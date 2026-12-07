@@ -433,6 +433,7 @@ func (s *SessionSync) ReconcileConnectionAuth(reason string) {
 			slog.Warn("cluster sync: could not start the in-place auth upgrade; the connection "+
 				"stays exactly as it is (#6628)", "reason", reason, "err", err,
 				"remote", connRemoteAddrString(c))
+			s.disconnectIfWriteDesynced(c, "auth upgrade start write failed", err)
 		}
 	}
 	// Enforce the default #10717 pre-key connection lifetime on this pass too.
@@ -603,6 +604,12 @@ func (s *SessionSync) handleAuthUpgradeRequest(conn net.Conn, payload []byte) bo
 	if !ok {
 		return false
 	}
+	var desyncErr error
+	defer func() {
+		if desyncErr != nil {
+			s.disconnectIfWriteDesynced(ac, "auth upgrade hello write failed", desyncErr)
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if bytes.Equal(ac.authPSK, key) {
@@ -627,12 +634,14 @@ func (s *SessionSync) handleAuthUpgradeRequest(conn net.Conn, payload []byte) bo
 	if st := ac.upgrade; st != nil && st.initiator && !st.complete() &&
 		len(st.hello) > 0 && bytes.Equal(st.forPSK, key) {
 		if err := s.writeFrameLocked(ac, syncMsgAuthUpgradeHello, st.hello, nil); err != nil {
+			desyncErr = err
 			slog.Warn("cluster sync: could not re-send the auth-upgrade hello the peer "+
 				"asked for; the connection stays as it is (#6628)", "err", err)
 		}
 		return true
 	}
 	if err := s.emitUpgradeHelloLocked(ac, fabricIdx, key); err != nil {
+		desyncErr = err
 		slog.Warn("cluster sync: could not answer the peer's auth-upgrade request; the "+
 			"connection stays as it is (#6628)", "err", err)
 	}
@@ -695,6 +704,12 @@ func (s *SessionSync) handleAuthUpgradeHello(conn net.Conn, payload []byte) bool
 	// reopens the window the guard below exists to close. The cost is one
 	// X25519 keygen and one AEAD open per candidate, on a path that runs at
 	// config-commit rate, not per packet.
+	var desyncErr error
+	defer func() {
+		if desyncErr != nil {
+			s.disconnectIfWriteDesynced(ac, "auth upgrade proof write failed", desyncErr)
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -775,6 +790,7 @@ func (s *SessionSync) handleAuthUpgradeHello(conn net.Conn, payload []byte) bool
 		// The msg2 did not go out, so the initiator will not switch its read
 		// direction. Install nothing: a half-switched posture is the one state
 		// that could desync a survivor.
+		desyncErr = err
 		slog.Warn("cluster sync: auth-upgrade proof send failed; the connection stays as it "+
 			"is (#6628)", "err", err)
 		return false
@@ -816,6 +832,13 @@ func (s *SessionSync) handleAuthUpgradeProof(conn net.Conn, payload []byte) bool
 	// acquired under writeMu anywhere in this package.
 	fabricIdx, haveFabric := s.fabricIndexOf(conn)
 
+	var desyncReason string
+	var desyncErr error
+	defer func() {
+		if desyncErr != nil {
+			s.disconnectIfWriteDesynced(ac, desyncReason, desyncErr)
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -871,6 +894,8 @@ func (s *SessionSync) handleAuthUpgradeProof(conn net.Conn, payload []byte) bool
 		// read direction — and this node must therefore NOT switch its write.
 		// readKey stays installed: the responder has already switched its
 		// write, so reverting would desync the direction that IS working.
+		desyncReason = "auth upgrade confirm write failed"
+		desyncErr = err
 		slog.Warn("cluster sync: auth-upgrade confirm send failed; the outbound direction "+
 			"stays un-upgraded (#6628)", "err", err)
 		return true
@@ -899,6 +924,8 @@ func (s *SessionSync) handleAuthUpgradeProof(conn net.Conn, payload []byte) bool
 	// responder needs to install its read key before reading it.
 	if live := s.authKey(); len(live) > 0 && !bytes.Equal(st.forPSK, live) && haveFabric {
 		if err := s.emitUpgradeHelloLocked(ac, fabricIdx, live); err != nil {
+			desyncReason = "auth upgrade deferred hello write failed"
+			desyncErr = err
 			slog.Warn("cluster sync: could not start the rotation round deferred while this "+
 				"exchange was in flight; the connection stays authenticated under the "+
 				"previous key until the next commit (#6628)", "err", err)
@@ -927,6 +954,12 @@ func (s *SessionSync) handleAuthUpgradeConfirm(conn net.Conn, payload []byte) bo
 			"connection as it is (#6628)", "len", len(payload))
 		return false
 	}
+	var desyncErr error
+	defer func() {
+		if desyncErr != nil {
+			s.disconnectIfWriteDesynced(ac, "auth upgrade deferred request write failed", desyncErr)
+		}
+	}()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -965,6 +998,7 @@ func (s *SessionSync) handleAuthUpgradeConfirm(conn net.Conn, payload []byte) bo
 	// now, so prompt.
 	if live := s.authKey(); len(live) > 0 && !bytes.Equal(ac.authPSK, live) {
 		if err := s.writeFrameLocked(ac, syncMsgAuthUpgradeRequest, []byte{syncAuthUpgradeVersion}, nil); err != nil {
+			desyncErr = err
 			slog.Warn("cluster sync: could not prompt for the rotation round deferred while "+
 				"this exchange was in flight (#6628)", "err", err)
 		}

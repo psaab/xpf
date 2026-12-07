@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -83,22 +84,67 @@ func rebaseSaturates(peerTS uint64, offset int64) bool {
 // with pre-encoded frames). On an AUTHENTICATED connection (#4107 F23) it seals
 // each complete frame with a per-connection sequence + HMAC trailer here, once,
 // so the seal covers all writers uniformly. All callers hold s.writeMu, so the
-// assigned sequence order equals the on-wire order. Frames on an
-// unauthenticated (dual-accept) connection are written unchanged.
+// assigned sequence order equals the on-wire order. #19450: sendSeq advances
+// only once bytes hit the wire; a zero-byte failure leaves sendSeq untouched so
+// callers that intentionally keep the stream alive on transient errors cannot
+// introduce a spurious sequence gap. A partial write or sequence-space
+// exhaustion latches ac.writeDesynced so no subsequent writer can emit bytes
+// onto a half-written frame, while deferring socket teardown to the caller's
+// disconnectConn / disconnectIfWriteDesynced path so #18521 first-writer-wins
+// noteDrop attribution and peerClosed receive-drain protection stay intact.
+// Frames on an unauthenticated (dual-accept) connection are written unchanged.
 func writeFull(conn net.Conn, buf []byte) error {
-	if ac, ok := conn.(*authConn); ok && ac.writeAuthed() {
-		buf = ac.sealFrame(buf)
+	ac, isAuth := conn.(*authConn)
+	if isAuth && ac.writeDesynced.Load() {
+		return net.ErrClosed
+	}
+	seal := isAuth && ac.writeAuthed()
+	var nextSeq uint64
+	if seal {
+		cur := ac.sendSeq.Load()
+		if cur == math.MaxUint64 {
+			ac.writeDesynced.Store(true)
+			return errSyncFrameSeqExhausted
+		}
+		nextSeq = cur + 1
 	}
 	if err := conn.SetWriteDeadline(time.Now().Add(syncWriteDeadline)); err != nil {
 		return err
 	}
 	defer conn.SetWriteDeadline(time.Time{})
+	if seal {
+		buf = ac.sealFrameWithSeq(buf, nextSeq)
+	}
+	wrote := 0
 	for len(buf) > 0 {
 		n, err := conn.Write(buf)
+		wrote += n
 		if err != nil {
+			if wrote > 0 {
+				if seal {
+					ac.sendSeq.Store(nextSeq)
+				}
+				if isAuth {
+					ac.writeDesynced.Store(true)
+				}
+			}
 			return err
 		}
+		if n == 0 {
+			if wrote > 0 {
+				if seal {
+					ac.sendSeq.Store(nextSeq)
+				}
+				if isAuth {
+					ac.writeDesynced.Store(true)
+				}
+			}
+			return io.ErrShortWrite
+		}
 		buf = buf[n:]
+	}
+	if seal {
+		ac.sendSeq.Store(nextSeq)
 	}
 	return nil
 }

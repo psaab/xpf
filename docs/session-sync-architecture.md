@@ -1181,11 +1181,11 @@ cannot open a capture taken on an earlier connection
 (`TestConfigCryptoReconnectDerivesFreshKey6629`).
 
 **Authenticated links (#15041).** On a connection that completed the
-Noise_NNpsk0 handshake, the ephemeral exchange is not the key source: it
-is an ordinary droppable frame, `verifyFrame` admits sequence gaps, and
-an active relay could suppress both type-30 frames and let the bounded
-wait lapse into cleartext type 8 — disclosing the PSK on a link that IS
-authenticated. Authenticated connections instead derive the config key
+Noise_NNpsk0 handshake, the ephemeral exchange is not the key source: before
+#19450 closed sequence gaps in `verifyFrame`, an active relay could suppress
+both type-30 frames and let the bounded wait lapse into cleartext type 8 —
+disclosing the PSK on a link that IS authenticated. Authenticated connections
+instead derive the config key
 from the handshake secret (`configKeyFromHandshake`: HKDF over the
 canonically ordered pair of directional frame keys, purpose-bound info
 string), which both ends already hold and no wire frame can suppress.

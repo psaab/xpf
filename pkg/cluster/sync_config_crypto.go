@@ -46,20 +46,20 @@ package cluster
 // one message type.
 //
 // #15041 (A24-03): on an AUTHENTICATED connection the ephemeral exchange
-// above is no longer the key source at all. That exchange is an ordinary
-// droppable frame, and verifyFrame admits sequence gaps, so an active
-// relay could suppress both ConfigKeyExchange frames and let the 2s
-// await lapse into cleartext on a keyed same-version link. Authenticated
-// connections now derive the config key from the Noise handshake secret
-// (configKeyFromHandshake) with no wire exchange to suppress; the
-// ephemeral path remains only for unauthenticated (legacy/unkeyed)
-// connections, where the cleartext fallback is the pinned #6629
-// mixed-version behaviour.
+// above is no longer the key source at all. Before #19450 closed sequence
+// gaps in verifyFrame, an active relay could suppress both ConfigKeyExchange
+// frames and let the 2s await lapse into cleartext on a keyed same-version
+// link. Authenticated connections derive the config key directly from the
+// Noise handshake secret (configKeyFromHandshake) with no wire exchange to
+// suppress; the ephemeral path remains only for unauthenticated
+// (legacy/unkeyed) connections, where the cleartext fallback is the pinned
+// #6629 mixed-version behaviour.
 //
-// It is deliberately NOT a change to the frame seal. `sealFrame`
-// (sync_auth.go) still provides the HMAC and anti-replay for authenticated
-// connections, unchanged. This adds confidentiality to ONE message type; it
-// does not replace the authentication scheme.
+// It is deliberately NOT a change to the frame seal. `sealFrame` /
+// `verifyFrame` (sync_auth.go) still provide the HMAC, anti-replay, and
+// contiguous sequence integrity (#19450) for authenticated connections. This
+// adds confidentiality to ONE message type; it does not replace the
+// authentication scheme.
 //
 // WHY NOT EXCLUDE THE LEAF FROM THE PAYLOAD. Three shipped positions are
 // mutually incompatible, and excluding the leaf resolves the knot in the
@@ -339,6 +339,7 @@ func (s *SessionSync) sendConfigKeyExchange(conn net.Conn) {
 	if err != nil {
 		slog.Warn("cluster sync: failed to send config-sync key exchange; config payloads "+
 			"on this connection will be sent in CLEARTEXT (#6629)", "err", err)
+		s.disconnectIfWriteDesynced(conn, "config key exchange write failed", err)
 	}
 }
 
@@ -419,12 +420,11 @@ func configKeyFromHandshake(conn net.Conn) []byte {
 // keying the cluster is standing in precisely the exposed window, and the
 // first push on that connection is the moment the information is actionable.
 //
-// #15041: on an AUTHENTICATED connection the key is derived from the
-// handshake secret instead (configKeyFromHandshake) and the droppable
-// ephemeral exchange is never consulted: a relay that suppresses every
-// ConfigKeyExchange frame can no longer force the cleartext fallback on a
-// keyed same-version link. Only unauthenticated (legacy/unkeyed)
-// connections take the exchange-plus-timeout path below.
+// #15041: on an AUTHENTICATED connection the key is derived directly from
+// the handshake secret (configKeyFromHandshake) with no wire exchange to
+// suppress (#19450 additionally rejects sequence gaps on authenticated
+// frames). Only unauthenticated (legacy/unkeyed) connections take the
+// exchange-plus-timeout path below.
 func (s *SessionSync) awaitConfigKey(conn net.Conn) []byte {
 	if key := configKeyFromHandshake(conn); key != nil {
 		return key

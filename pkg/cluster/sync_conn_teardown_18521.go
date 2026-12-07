@@ -314,6 +314,20 @@ func (s *SessionSync) disconnectConn(conn net.Conn, reason string, err error) {
 	s.disconnectConnNow(conn, reason, err)
 }
 
+// disconnectIfWriteDesynced tears down conn when a failed write left its
+// outbound framing desynchronized (partial frame written or sequence space
+// exhausted, #19450). Zero-byte write errors leave writeDesynced false and
+// return without disconnecting, preserving advisory / NEVER-DROPS error
+// handling. Respects #18521 peerClosed via disconnectConn and stamps noteDrop
+// before aborting.
+//
+// Caller MUST NOT hold s.writeMu (disconnectConn acquires s.mu).
+func (s *SessionSync) disconnectIfWriteDesynced(conn net.Conn, reason string, err error) {
+	if ac, ok := conn.(*authConn); ok && ac != nil && ac.writeDesynced.Load() {
+		s.disconnectConn(conn, reason, err)
+	}
+}
+
 // disconnectConnNow tears conn down unconditionally: the receive loop's own
 // exit, the watchdog's no-progress judgment, and policy teardowns (retired
 // peer identity, strict session authentication).
@@ -499,6 +513,10 @@ func tcpConnSendQueue(tc *net.TCPConn) (outq int, ok bool) {
 func beginStopFlushLocked(conn net.Conn) bool {
 	d := syncConnDiagFor(conn)
 	d.noteDrop("session sync stopping", nil)
+	if ac, ok := conn.(*authConn); ok && ac != nil && ac.writeDesynced.Load() {
+		abortSyncConn(conn)
+		return false
+	}
 	if d == nil || syncTCPConn(conn) == nil || d.peerClosed.Load() {
 		abortSyncConn(conn)
 		return false
@@ -540,6 +558,12 @@ func (s *SessionSync) flushOnStop(conns []net.Conn) {
 				outq, ok = tcpConnSendQueue(tc)
 			}
 			d.stopFlush.Store(false)
+			if ac, ok := conn.(*authConn); ok && ac != nil && ac.writeDesynced.Load() {
+				abortSyncConn(conn)
+				slog.Warn("cluster sync: stop aborting session-sync connection with truncated outbound frame (#19450)",
+					"unsent_bytes", outq, "remote", connRemoteAddrString(conn))
+				return
+			}
 			if ok && outq == 0 {
 				_ = conn.Close()
 				slog.Info("cluster sync: stop flushed the session-sync connection and closed it",

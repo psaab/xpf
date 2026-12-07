@@ -238,10 +238,11 @@ func (s *SessionSync) receiveLoop(ctx context.Context, conn net.Conn) {
 				return
 			}
 		}
-		// #4107 F23: on an authenticated connection every frame carries a
-		// per-connection sequence + HMAC trailer. Read and verify it before the
-		// message is trusted; a bad HMAC (forgery/tamper) or a non-increasing
-		// sequence (replay/regression) drops the connection.
+		// #4107 F23 / #19450: on an authenticated connection every frame
+		// carries a per-connection sequence + HMAC trailer. Read and verify it
+		// before the message is trusted; a bad HMAC (forgery/tamper), a
+		// non-increasing sequence (replay/regression), or a sequence gap
+		// (frame suppression) drops the connection.
 		if needAuthTrailer {
 			trailer := make([]byte, syncAuthFrameTrailerSize)
 			if _, err := io.ReadFull(conn, trailer); err != nil {

@@ -562,6 +562,7 @@ func (s *SessionSync) sendFenceAck(conn net.Conn, seq uint64, res FenceResult) {
 	if err != nil {
 		s.stats.Errors.Add(1)
 		slog.Warn("cluster sync: fence ack write failed", "seq", seq, "err", err)
+		s.disconnectIfWriteDesynced(conn, "fence ack write failed", err)
 		return
 	}
 	s.stats.FenceAcksSent.Add(1)
