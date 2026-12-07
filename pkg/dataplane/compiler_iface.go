@@ -747,6 +747,12 @@ func compileZones(dp DataPlane, cfg *config.Config, result *CompileResult) error
 	// Store pending XDP ifindexes for deferred attachment after all compile phases.
 	result.pendingXDP = st.xdpIfindexes
 	result.tunnelIfindexes = st.tunnelIfindexes
+	if len(st.writtenVlanIface) > 0 {
+		result.ensuredVLANIfindexes = make(map[int]bool, len(st.writtenVlanIface))
+		for idx := range st.writtenVlanIface {
+			result.ensuredVLANIfindexes[int(idx)] = true
+		}
+	}
 
 	// Collect managed interface info for networkd config generation. The `seen`
 	// set is threaded through every model builder so an interface is emitted
@@ -2579,6 +2585,13 @@ func stripUnmanagedInterfaces(
 			mappedLinuxNames[config.LinuxIfName(e.LogicalName)] = true
 		}
 	}
+	configured := make(map[string]bool, len(seen))
+	for name, ok := range seen {
+		if ok {
+			configured[name] = true
+		}
+	}
+	protectedParents := buildProtectedVLANParents(cfg, daemonOwned)
 	allIfaces, _ := interfaceLister()
 	for _, iface := range allIfaces {
 		name := iface.Name
@@ -2586,11 +2599,14 @@ func stripUnmanagedInterfaces(
 		if name == "lo" || seen[name] || daemonOwned[name] {
 			continue
 		}
-		// Skip VLAN sub-interfaces of managed parents
-		if idx := strings.IndexByte(name, '.'); idx >= 0 {
-			if seen[name[:idx]] {
-				continue
-			}
+		// Delete stale xpf-created 802.1Q VLAN sub-interfaces of managed
+		// parents (#19454) while leaving protected, externally matched, and
+		// non-xpf dotted children untouched.
+		if handleDottedUnmanagedCandidate(
+			iface, allIfaces, result, configured, seen, protectedParents,
+			leaveAloneUnmapped, mappedLinuxNames, externalNetwork,
+		) {
+			continue
 		}
 		// #1956 leave-alone: skip any NIC that is not a mapped logical name
 		// (mapped-but-unconfigured NICs still fall through to the normal

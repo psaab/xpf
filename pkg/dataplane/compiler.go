@@ -287,9 +287,10 @@ type CompileResult struct {
 	// pendingXDP collects interface indexes for deferred XDP shim attachment.
 	// Attachment happens AFTER all compilation phases so the shim only attaches
 	// once compilation and pre-mutation validation succeed.
-	pendingXDP          []int
-	tunnelIfindexes     map[int]bool // tunnel interfaces: XDP ingress only, no redirect
-	genericXDPIfindexes map[int]bool // interfaces that must use generic XDP only
+	pendingXDP           []int
+	tunnelIfindexes      map[int]bool // tunnel interfaces: XDP ingress only, no redirect
+	genericXDPIfindexes  map[int]bool // interfaces that must use generic XDP only
+	ensuredVLANIfindexes map[int]bool // VLAN children ensured by programZoneMaps (#19454/#14574)
 
 	// unarmedSurfaces records attach points the CONFIG required but the
 	// compiler DECLINED to arm while still returning success (#5275) — the

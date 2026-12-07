@@ -1024,8 +1024,10 @@ type ExternalMatchSet struct {
 type externalNetworkMatch struct {
 	namePatterns []string
 	macPatterns  []string
+	typePatterns []string
 	hasName      bool
 	hasMAC       bool
+	hasType      bool
 	unsupported  bool
 }
 
@@ -1043,9 +1045,53 @@ func (m ExternalMatchSet) MatchesForApply(name, mac string) bool {
 	return m.matches(name, mac, true)
 }
 
+// MatchesChildByName reports whether any external rule matches VLAN childName
+// (with mac) via a child-specific positive Name= predicate (#19454). Like
+// MatchesForApply, unknown [Match] keys (e.g. Driver=8021q, Path=, Kind=vlan)
+// are tolerated conservatively so operator-managed VLANs are not deleted,
+// while Type= is evaluated against "vlan" when present. Requiring both an
+// overall Name= match (honoring !child vetoes) and at least one positive
+// pattern matching childName but not parentName accepts explicit/wildcard
+// child rules (Name=ge-0-0-1.999, Name=ge-0-0-1.*, Name=*.999,
+// Name=ge-0-0-1 ge-0-0-1.999) while rejecting negated-parent catch-alls
+// (Name=!ge-0-0-1, Name=* !ge-0-0-1) and parent-MAC-only rules.
+func (m ExternalMatchSet) MatchesChildByName(childName, parentName, mac string) bool {
+	for _, rule := range m.rules {
+		if !rule.hasName {
+			continue
+		}
+		if rule.hasType && !externalPatternListMatches(rule.typePatterns, "vlan") {
+			continue
+		}
+		if !externalPatternListMatches(rule.namePatterns, childName) {
+			continue
+		}
+		if !externalPatternListHasChildSpecificPositive(rule.namePatterns, childName, parentName) {
+			continue
+		}
+		if rule.hasMAC && !externalMACAddressListMatches(rule.macPatterns, mac) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func externalPatternListHasChildSpecificPositive(patterns []string, childName, parentName string) bool {
+	for _, pattern := range patterns {
+		if strings.HasPrefix(pattern, "!") {
+			continue
+		}
+		if fnmatchInterfaceName(pattern, childName) && !fnmatchInterfaceName(pattern, parentName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m ExternalMatchSet) matches(name, mac string, allowUnknown bool) bool {
 	for _, rule := range m.rules {
-		if rule.unsupported && !allowUnknown {
+		if (rule.unsupported || rule.hasType) && !allowUnknown {
 			continue
 		}
 		if !rule.hasName && !rule.hasMAC {
@@ -1164,6 +1210,23 @@ func FindExternallyManaged(dir string) ExternalMatchSet {
 					// Name stays inert, matching master.
 					rule.unsupported = true
 				}
+			case "Type":
+				if value == "" {
+					rule.typePatterns = nil
+					rule.hasType = false
+					continue
+				}
+				lineNegated := strings.HasPrefix(value, "!")
+				if lineNegated {
+					value = value[1:]
+				}
+				for _, pattern := range strings.Fields(value) {
+					if lineNegated {
+						pattern = "!" + pattern
+					}
+					rule.typePatterns = append(rule.typePatterns, pattern)
+				}
+				rule.hasType = len(rule.typePatterns) > 0
 			default:
 				rule.unsupported = true
 			}
