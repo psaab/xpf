@@ -252,6 +252,9 @@ test/incus/stress-failover-selftest.sh
 test/incus/restart-connectivity-lib.sh
 test/incus/test-restart-connectivity.sh
 test/incus/restart-connectivity-selftest.sh
+test/incus/member-shim-loss-lib.sh
+test/incus/member-shim-loss-failover.sh
+test/incus/member-shim-loss-selftest.sh
 test/incus/mouse-elephant-lib.sh
 test/incus/mouse-elephant-selftest.sh
 scripts/harness-census.sh
@@ -623,6 +626,10 @@ run_bash test/incus/private-rg-fullcycle-selftest.sh
 # #19461: fail-closed ping-summary parser, bounded ping exit wait, and systemd
 # InvocationID/MainPID restart attestation for test-restart-connectivity.sh.
 run_bash test/incus/restart-connectivity-selftest.sh
+# #19399: fail-closed ping-gap scoring (pre-T0 positive control, post-T0 reply
+# requirement, trailing-silence window end, OFFL, locale/awk portability) for
+# test/incus/member-shim-loss-failover.sh P4/P6.
+run_bash test/incus/member-shim-loss-selftest.sh
 # #9531: the wire deny-gate verdict matrices. Hermetic — each --selftest
 # drives its script's shared verdict core (counts in, WIRE_GATE line out)
 # with no cluster, no lock; the live probe→capture→verdict path is proven

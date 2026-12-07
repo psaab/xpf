@@ -147,6 +147,9 @@ test/incus/stress-failover-selftest.sh
 test/incus/restart-connectivity-lib.sh
 test/incus/test-restart-connectivity.sh
 test/incus/restart-connectivity-selftest.sh
+test/incus/member-shim-loss-lib.sh
+test/incus/member-shim-loss-failover.sh
+test/incus/member-shim-loss-selftest.sh
 test/incus/mouse-elephant-lib.sh
 test/incus/mouse-elephant-selftest.sh
 scripts/harness-census.sh

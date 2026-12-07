@@ -147,6 +147,7 @@ test/incus/failover-journal-lib.sh
 test/incus/host-inbound-lib.sh
 test/incus/iperf-throughput-lib.sh
 test/incus/ha-smoke-iperf-lib.sh
+test/incus/member-shim-loss-lib.sh
 test/incus/mouse-elephant-lib.sh
 test/incus/newflow-ceiling-lib.sh
 test/incus/private-rg-lib.sh

@@ -43,6 +43,8 @@ source "${SCRIPT_DIR}/cluster-env.sh"
 source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 # shellcheck source=test/incus/cos-apply-lib.sh
 source "${SCRIPT_DIR}/cos-apply-lib.sh"
+# shellcheck source=test/incus/member-shim-loss-lib.sh
+source "${SCRIPT_DIR}/member-shim-loss-lib.sh"
 
 VARIANT=main
 case "${1:-}" in
@@ -128,7 +130,7 @@ trap 'exit 143' TERM
 
 node_ref() { if [[ "$1" == 0 ]]; then echo "$FW0"; else echo "$FW1"; fi; }
 now() { date +%s.%N; }
-elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.2f", b - a }'; }
+elapsed() { LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN { printf "%.2f", b - a }'; }
 
 # The local RETH member (Linux name) of RG on node n, from the node's config.
 member_of() {
@@ -224,16 +226,16 @@ offset_of() { # incus-ref
 	a=$(now)
 	c=$(incus exec "$1" -- date +%s.%N)
 	b=$(now)
-	awk -v a="$a" -v b="$b" -v c="$c" 'BEGIN { printf "%.3f", c - (a + b) / 2 }'
+	LC_ALL=C awk -v a="$a" -v b="$b" -v c="$c" 'BEGIN { printf "%.3f", c - (a + b) / 2 }'
 }
 # Journal lines since orchestrator-<epoch> on node<n> matching <regex>, with
 # their stamps converted to the orchestrator's clock.
 journal_since() {
 	local off since
 	off=$([[ "$1" == 0 ]] && echo "$OFF0" || echo "$OFF1")
-	since=$(awk -v t="$2" -v o="$off" 'BEGIN { printf "%d", t + o - 2 }')
+	since=$(LC_ALL=C awk -v t="$2" -v o="$off" 'BEGIN { printf "%d", t + o - 2 }')
 	incus exec "$(node_ref "$1")" -- journalctl -u xpfd --since "@$since" -o short-unix --no-pager 2>/dev/null |
-		awk -v pat="$3" -v o="$off" '$0 ~ pat { $1 = sprintf("%.3f", $1 - o); print }' || true
+		LC_ALL=C awk -v pat="$3" -v o="$off" '$0 ~ pat { $1 = sprintf("%.3f", $1 - o); print }' || true
 }
 first_stamp() { awk 'NR == 1 { print $1 }'; }
 first_stamp_rg() { awk -v pat="$1" '!found && $0 ~ pat { print $1; found = 1 }'; }
@@ -241,12 +243,8 @@ first_stamp_rg() { awk -v pat="$1" '!found && $0 ~ pat { print $1; found = 1 }';
 # A ping train from the LAN host; replies are stamped (-D) on the LAN host's
 # clock for gap analysis. The -w deadline ends it even if this script dies.
 start_ping() { # target outfile seconds
-	incus exec "$CLUSTER_LAN_HOST" -- ping -D -n -i 0.01 -w "$3" "$1" >"$2" 2>&1 &
+	incus exec "$CLUSTER_LAN_HOST" -- env LC_ALL=C ping -D -n -i 0.01 -w "$3" -- "$1" </dev/null >"$2" 2>&1 &
 	PIDS+=("$!")
-}
-# The largest gap between consecutive replies at or after orchestrator-<epoch>.
-max_gap_after() {
-	awk -v t0="$2" -v o="$OFFL" -F'[][]' '/bytes from/ { t = $2 - o; if (t < t0) { last = t; next } if (last == "") last = t0; g = t - last; if (g > max) max = g; last = t } END { printf "%.2f", max + 0 }' "$1"
 }
 
 # Convert a Linux RETH member name (e.g. ge-0-0-2) back to Junos syntax
@@ -344,18 +342,13 @@ info "RG$RG members: node0 $M0 ($IFACE_PATH_0), node1 $M1 ($IFACE_PATH_1)"
 OFF0=$(offset_of "$FW0")
 OFF1=$(offset_of "$FW1")
 OFFL=$(offset_of "$CLUSTER_LAN_HOST")
-skew=$(awk -v a="$OFF0" -v b="$OFF1" 'BEGIN { d = a - b; if (d < 0) d = -d; printf "%.3f", d }')
+skew=$(LC_ALL=C awk -v a="$OFF0" -v b="$OFF1" 'BEGIN { d = a - b; if (d < 0) d = -d; printf "%.3f", d }')
 info "node clock skew ${skew}s (offsets vs this host: node0 ${OFF0}s, node1 ${OFF1}s, LAN host ${OFFL}s)"
-if awk -v s="$skew" -v m="$SKEW_VOID" 'BEGIN { exit !(s > m) }'; then
+if LC_ALL=C awk -v s="$skew" -v m="$SKEW_VOID" 'BEGIN { exit !(s > m) }'; then
 	void_exit "node clock skew ${skew}s exceeds ${SKEW_VOID}s"
 fi
 
 # ── Inject ────────────────────────────────────────────────────────────
-PING_SECONDS=$((MOVE_DEADLINE + NO_FLAP + 20))
-start_ping "$WAN_TARGET" "$WORK/rg1.txt" "$PING_SECONDS"
-start_ping "$RG2_TARGET" "$WORK/rg2.txt" "$PING_SECONDS"
-sleep 3
-
 if [[ "$VARIANT" == lone ]]; then
 	info "--lone: stopping node1's xpfd"
 	LONE_XPFD_STOPPED=1
@@ -363,10 +356,15 @@ if [[ "$VARIANT" == lone ]]; then
 	sleep 5
 fi
 
+PING_SECONDS=$((MOVE_DEADLINE + NO_FLAP + 60))
+start_ping "$WAN_TARGET" "$WORK/rg1.txt" "$PING_SECONDS"
+start_ping "$RG2_TARGET" "$WORK/rg2.txt" "$PING_SECONDS"
+sleep 3
+
 for n in 0 1; do
 	la=$(incus exec "$(node_ref "$n")" -- cut -d' ' -f1 /proc/loadavg)
 	echo "loadavg node$n=$la (firewall node)"
-	if awk -v l="$la" -v m="$LOAD_VOID" 'BEGIN { exit !(l > m) }'; then
+	if LC_ALL=C awk -v l="$la" -v m="$LOAD_VOID" 'BEGIN { exit !(l > m) }'; then
 		void_exit "firewall node$n 1-minute loadavg $la exceeds $LOAD_VOID at injection"
 	fi
 done
@@ -388,7 +386,8 @@ MOVED_AT=""
 FLAPS=0
 NONE_SEEN=0
 last=0
-end=$(awk -v t="$T0" -v w="$((MOVE_DEADLINE + NO_FLAP))" 'BEGIN { printf "%.0f", t + w }')
+OBS_END=$(LC_ALL=C awk -v t="$T0" -v w="$((MOVE_DEADLINE + NO_FLAP))" 'BEGIN { printf "%.3f", t + w }')
+end=$(LC_ALL=C awk -v e="$OBS_END" 'BEGIN { n = int(e); if (e > n) n++; printf "%d", n }')
 while (($(date +%s) < end)); do
 	o=$(owner_of_rg "$RG")
 	[[ "$o" == none ]] && NONE_SEEN=$((NONE_SEEN + 1))
@@ -419,8 +418,6 @@ req1_rg=$(journal_since 1 "$T0" "$REQ_RE" | first_stamp_rg "rg=$RG( |$)")
 commit1_rg=$(journal_since 1 "$T0" "$COMMIT_RE" | first_stamp_rg "rg=$RG( |$)")
 serve0_rg=$(journal_since 0 "$T0" "$SERVE_RE" | first_stamp_rg "rg=$RG( |$)")
 
-in_band() { awk -v x="$1" -v lo="$2" -v hi="$3" 'BEGIN { exit !(x >= lo && x <= hi) }'; }
-
 case "$VARIANT" in
 main)
 	# P1
@@ -446,11 +443,14 @@ main)
 		fail "P3 RG$RG move: ${MOVED_AT:+$(elapsed "$T0" "$MOVED_AT")s after injection}${MOVED_AT:-no move}; node1 request=${req1_rg:-none} commit=${commit1_rg:-none}; node0 served=${serve0_rg:-none}"
 	fi
 	# P4
-	gap=$(max_gap_after "$WORK/rg1.txt" "$T0")
-	if [[ -n "$MOVED_AT" ]] && in_band "$gap" 0 "$LOSS_BOUND"; then
-		pass "P4 RG$RG path loss ${gap}s (bound ${LOSS_BOUND}s)"
+	if gap=$(max_gap_after "$WORK/rg1.txt" "$T0" "$OBS_END" "$OFFL"); then
+		if [[ -n "$MOVED_AT" ]] && in_band "$gap" 0 "$LOSS_BOUND"; then
+			pass "P4 RG$RG path loss ${gap}s (bound ${LOSS_BOUND}s)"
+		else
+			fail "P4 RG$RG path loss ${gap}s (bound ${LOSS_BOUND}s, moved=${MOVED_AT:-no})"
+		fi
 	else
-		fail "P4 RG$RG path loss ${gap}s (bound ${LOSS_BOUND}s, moved=${MOVED_AT:-no})"
+		fail "P4 RG$RG path loss invalid/unrecovered (${gap:-empty}; bound ${LOSS_BOUND}s, moved=${MOVED_AT:-no})"
 	fi
 	# P5
 	if [[ "$FLAPS" == 0 && "$FINAL_OWNER" == 1 ]]; then
@@ -483,11 +483,14 @@ standby)
 esac
 
 # P6 (every variant): the RG2-only path.
-gap2=$(max_gap_after "$WORK/rg2.txt" "$T0")
-if in_band "$gap2" 0 "$RG2_GAP_BOUND"; then
-	pass "P6 RG$OTHER_RG-only path largest gap ${gap2}s"
+if gap2=$(max_gap_after "$WORK/rg2.txt" "$T0" "$OBS_END" "$OFFL"); then
+	if in_band "$gap2" 0 "$RG2_GAP_BOUND"; then
+		pass "P6 RG$OTHER_RG-only path largest gap ${gap2}s"
+	else
+		fail "P6 RG$OTHER_RG-only path largest gap ${gap2}s (bound ${RG2_GAP_BOUND}s)"
+	fi
 else
-	fail "P6 RG$OTHER_RG-only path largest gap ${gap2}s (bound ${RG2_GAP_BOUND}s)"
+	fail "P6 RG$OTHER_RG-only path invalid/unrecovered (${gap2:-empty}; bound ${RG2_GAP_BOUND}s)"
 fi
 
 # ── Recover (P7 on the main arm) and restore ──────────────────────────

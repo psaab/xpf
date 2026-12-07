@@ -69,10 +69,10 @@ is right and this table needs an edit in the same change.
 
 | Layer | Files |
 |---|---|
-| Shell, total | 132 `*.sh` = 65 runnable + 24 libraries + 43 self-tests (next rows; the harness census also sweeps in `test/{daemon,fabricsegment,mutation,nftables,routing}/*.sh` and `scripts/userspace-*.sh`: 81 runnable = 56 reached + 25 declared; see the note under the reached/declared lists) |
+| Shell, total | 134 `*.sh` = 65 runnable + 25 libraries + 44 self-tests (next rows; the harness census also sweeps in `test/{daemon,fabricsegment,mutation,nftables,routing}/*.sh` and `scripts/userspace-*.sh`: 81 runnable = 56 reached + 25 declared; see the note under the reached/declared lists) |
 | Runnable shell | 65 = 64 harnesses + `harness-result.sh` (the envelope) |
-| Sourced shell libraries | 24 — all named in `LIBRARIES` in `scripts/harness-census.sh` (`active-fw.sh`, `cluster-cell.sh`, `cluster-env.sh`, `cluster-lock.sh`, `cos-apply-lib.sh`, `deploy-lib.sh`, `fbf-steering-lib.sh`, `failover-client-lib.sh`, `failover-clock-lib.sh`, `failover-journal-lib.sh`, `ha-assurance-lib.sh`, `ha-smoke-iperf-lib.sh`, `host-inbound-lib.sh`, `iperf-throughput-lib.sh`, `mouse-elephant-lib.sh`, `newflow-ceiling-lib.sh`, `private-rg-lib.sh`, `restart-connectivity-lib.sh`, `screen-probe-lib.sh`, `stress-failover-lib.sh`, `target-services.sh`, `v6-na-recovery-lib-12495.sh`, `wire-config-snapshot-lib.sh`, `wire-gate-lib.sh`) |
-| Hermetic shell self-tests | 43 `*-selftest.sh`, listed below |
+| Sourced shell libraries | 25 — all named in `LIBRARIES` in `scripts/harness-census.sh` (`active-fw.sh`, `cluster-cell.sh`, `cluster-env.sh`, `cluster-lock.sh`, `cos-apply-lib.sh`, `deploy-lib.sh`, `fbf-steering-lib.sh`, `failover-client-lib.sh`, `failover-clock-lib.sh`, `failover-journal-lib.sh`, `ha-assurance-lib.sh`, `ha-smoke-iperf-lib.sh`, `host-inbound-lib.sh`, `iperf-throughput-lib.sh`, `member-shim-loss-lib.sh`, `mouse-elephant-lib.sh`, `newflow-ceiling-lib.sh`, `private-rg-lib.sh`, `restart-connectivity-lib.sh`, `screen-probe-lib.sh`, `stress-failover-lib.sh`, `target-services.sh`, `v6-na-recovery-lib-12495.sh`, `wire-config-snapshot-lib.sh`, `wire-gate-lib.sh`) |
+| Hermetic shell self-tests | 44 `*-selftest.sh`, listed below |
 | Python | 62 = 29 tests (`*_test.py`, `test_*.py`) + 33 modules/helpers (incl. `unittest_shim.py`, `wire-routing-separation-temporal-selftest.py`) |
 | Cluster defs & fixtures | 26 tracked files that are neither `*.sh` nor `*.py` outside the Rust crates (listed under Non-code files) |
 | Rust crates | `cold-path-flooder/` (`Cargo.toml`, `Cargo.lock`, `src/main.rs`, `.gitignore`), `newflow-gen/` (same four) |
@@ -130,9 +130,9 @@ DIAGNOSTIC (17: 12 under `test/incus/` + 5 under `scripts/`) —
 `scripts/userspace-perf-compare.sh`, `scripts/userspace-phase-cycle.sh`;
 LAB-ONLY (1) — `test-v6-na-recovery-12495.sh`.
 
-That accounts for every `*.sh` here and in the census: 45 reached + 20 declared + 24 named `LIBRARIES` + 43 self-tests = 132 `*.sh` under `test/incus/`, and adding the 11 reached harnesses under `test/{daemon,fabricsegment,mutation,nftables,routing}/` plus the 5 declared `scripts/userspace-*.sh` yields the live census total of 81 runnable harnesses (56 reached, 25 declared).
+That accounts for every `*.sh` here and in the census: 45 reached + 20 declared + 25 named `LIBRARIES` + 44 self-tests = 134 `*.sh` under `test/incus/`, and adding the 11 reached harnesses under `test/{daemon,fabricsegment,mutation,nftables,routing}/` plus the 5 declared `scripts/userspace-*.sh` yields the live census total of 81 runnable harnesses (56 reached, 25 declared).
 
-### Hermetic shell self-tests (43)
+### Hermetic shell self-tests (44)
 
 `cluster-build-identity-selftest.sh`, `cluster-cell-selftest.sh`,
 `cluster-env-selftest.sh`, `compare-gate-selftest.sh`,
@@ -147,7 +147,7 @@ That accounts for every `*.sh` here and in the census: 45 reached + 20 declared 
 `host-inbound-selftest.sh`, `ignored-cell-census-selftest.sh`,
 `instructions-census-selftest.sh`,
 `iperf-throughput-selftest.sh`, `make-guard-probes-selftest.sh`,
-`miri-census-selftest.sh`, `mirror-census-selftest.sh`,
+`member-shim-loss-selftest.sh`, `miri-census-selftest.sh`, `mirror-census-selftest.sh`,
 `mouse-elephant-selftest.sh`, `mouse-target-setup-selftest.sh`,
 `newflow-ceiling-selftest.sh`, `private-rg-fullcycle-selftest.sh`,
 `private-rg-selftest.sh`, `restart-connectivity-selftest.sh`, `rss-pin-selftest.sh`,
