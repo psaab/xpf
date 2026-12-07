@@ -115,6 +115,12 @@ type System interface {
 	// `--capability-check` probe and returns the envelope format major it can
 	// read. It MUST NOT start a daemon or mutate runtime state.
 	EnvelopeReaderVersion(bin string) (int, error)
+	// SupportsVerifyDataplaneBoot runs the target binary's pure
+	// `--capability-check` probe (#19418) and reports whether it advertises
+	// `verify-dataplane-boot=1`. A valid probe response without that key
+	// (pre-#19418 binaries) returns (false, nil); an exec error or malformed
+	// probe output returns a non-nil error.
+	SupportsVerifyDataplaneBoot(bin string) (bool, error)
 	// ProtocolVersions runs the target binary's pure `protocol-versions`
 	// probe (#14991) and parses its HA / session-sync protocol constants.
 	// It MUST NOT start a daemon or mutate runtime state. A malformed or

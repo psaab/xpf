@@ -116,7 +116,10 @@ DEB_ONLY = {"xpfd.service", "xpf-day0-config.service"}
 EXTERNAL_REF_TARGETS = {"systemd-networkd.service"}
 
 # The sed transform debian/rules applies to the xpfd unit source.
-XPFD_GATE_LINE = "ExecStartPre=/usr/local/sbin/xpfd verify-dataplane"
+# #19418: ExecStartPre uses --boot so kernel-accepted below-floor/unmeasured
+# shims warn loudly and allow xpfd to start (opening boot fences), while
+# verifier REJECT (exit 3) and hard errors (exit 1) still fail closed.
+XPFD_GATE_LINE = "ExecStartPre=/usr/local/sbin/xpfd verify-dataplane --boot"
 XPFD_SOURCE = "test/incus/xpfd.service"
 
 
@@ -395,6 +398,19 @@ class SystemdUnitCanaryTests(unittest.TestCase):
         self.assertNotEqual(reverted, text)
         problems = canary_problems(parse_rules(reverted), bake, unit_texts, source_units)
         self.assertTrue(any("--no-start" in s for s in problems), problems)
+
+
+    def test_seeded_xpfd_gate_missing_boot_flag_reds(self):
+        """#19418: dropping --boot from debian/rules ExecStartPre MUST red."""
+        _, bake, unit_texts, source_units = _load()
+        text = RULES.read_text()
+        reverted = text.replace(
+            "ExecStartPre=/usr/local/sbin/xpfd verify-dataplane --boot",
+            "ExecStartPre=/usr/local/sbin/xpfd verify-dataplane",
+        )
+        self.assertNotEqual(reverted, text)
+        problems = canary_problems(parse_rules(reverted), bake, unit_texts, source_units)
+        self.assertTrue(any("gate line" in s for s in problems), problems)
 
 
 if __name__ == "__main__":

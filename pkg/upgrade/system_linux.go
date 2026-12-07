@@ -191,32 +191,67 @@ func (s *realSystem) BinaryVersion(bin string) (string, error) {
 		"(want \"xpfd <version> ...\"): %q", bin, trimmed)
 }
 
-// EnvelopeReaderVersion invokes the target's side-effect-free
-// `--capability-check` probe and parses its envelope reader major. The target
-// path is supplied by the validated rollback version directory, never PATH.
-func (s *realSystem) EnvelopeReaderVersion(bin string) (int, error) {
+// probeCapabilities runs the target's side-effect-free `--capability-check`
+// probe and parses its key=value lines. The target path is supplied by the
+// validated version directory, never PATH.
+func probeCapabilities(bin string) (reader int, verifyBoot bool, err error) {
 	cmd := exec.Command(bin, "--capability-check")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
-		return 0, fmt.Errorf("%s capability-check: %w (output: %s)",
+		return 0, false, fmt.Errorf("%s capability-check: %w (output: %s)",
 			bin, err, strings.TrimSpace(out.String()))
 	}
+	sawReader := false
 	for _, line := range strings.Split(out.String(), "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if key != "configdb-envelope-version" || !ok {
+		if !ok {
 			continue
 		}
-		reader, err := strconv.Atoi(value)
-		if err != nil || reader < 1 {
-			return 0, fmt.Errorf("%s capability-check: invalid "+
-				"configdb-envelope-version=%q", bin, value)
+		switch key {
+		case "configdb-envelope-version":
+			v, perr := strconv.Atoi(value)
+			if perr != nil || v < 1 {
+				return 0, false, fmt.Errorf("%s capability-check: invalid "+
+					"configdb-envelope-version=%q", bin, value)
+			}
+			reader = v
+			sawReader = true
+		case "verify-dataplane-boot":
+			switch value {
+			case "1":
+				verifyBoot = true
+			case "0":
+				verifyBoot = false
+			default:
+				return 0, false, fmt.Errorf("%s capability-check: invalid "+
+					"verify-dataplane-boot=%q", bin, value)
+			}
 		}
-		return reader, nil
 	}
-	return 0, fmt.Errorf("%s capability-check: missing configdb-envelope-version "+
-		"in output %q", bin, strings.TrimSpace(out.String()))
+	if !sawReader {
+		return 0, false, fmt.Errorf("%s capability-check: missing configdb-envelope-version "+
+			"in output %q", bin, strings.TrimSpace(out.String()))
+	}
+	return reader, verifyBoot, nil
+}
+
+// EnvelopeReaderVersion invokes the target's side-effect-free
+// `--capability-check` probe and parses its envelope reader major. The target
+// path is supplied by the validated rollback version directory, never PATH.
+func (s *realSystem) EnvelopeReaderVersion(bin string) (int, error) {
+	reader, _, err := probeCapabilities(bin)
+	return reader, err
+}
+
+// SupportsVerifyDataplaneBoot invokes the target's side-effect-free
+// `--capability-check` probe (#19418) and reports whether it advertises
+// `verify-dataplane-boot=1`. Missing key on valid output (pre-#19418 binary)
+// returns (false, nil); exec failure or malformed output returns an error.
+func (s *realSystem) SupportsVerifyDataplaneBoot(bin string) (bool, error) {
+	_, verifyBoot, err := probeCapabilities(bin)
+	return verifyBoot, err
 }
 
 // ProtocolVersions invokes the target binary's side-effect-free

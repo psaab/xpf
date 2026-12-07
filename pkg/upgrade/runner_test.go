@@ -51,6 +51,11 @@ type fakeSystem struct {
 	// parent-directory basename (staged generation or installed version tag).
 	readerVersionsByDir map[string]int
 	readerErr           error
+	// verifyBootByDir optionally overrides SupportsVerifyDataplaneBoot by the
+	// binary's parent-directory basename (#19418). Absent entries default to
+	// true (current post-#19418 binary behavior).
+	verifyBootByDir map[string]bool
+	verifyBootErr   error
 	// protocolVersionsByDir optionally overrides the #14991 target probe by
 	// the binary's parent-directory kind: "staged" for a staged-gen xpfd,
 	// otherwise the version-dir basename (rollback target). Nil entries
@@ -212,6 +217,17 @@ func (f *fakeSystem) EnvelopeReaderVersion(bin string) (int, error) {
 		return 0, f.readerErr
 	}
 	return f.readerVersion, nil
+}
+func (f *fakeSystem) SupportsVerifyDataplaneBoot(bin string) (bool, error) {
+	if f.verifyBootErr != nil {
+		return false, f.verifyBootErr
+	}
+	if f.verifyBootByDir != nil {
+		if v, ok := f.verifyBootByDir[filepath.Base(filepath.Dir(bin))]; ok {
+			return v, nil
+		}
+	}
+	return true, nil
 }
 func (f *fakeSystem) ProtocolVersions(bin string) (*ImageVersions, error) {
 	if f.protocolVersionsErr != nil {

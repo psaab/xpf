@@ -186,8 +186,15 @@ func writeProtocolVersions(w io.Writer, command, buildVersion string, args ...st
 	return nil
 }
 
+func writeCapabilityCheck(w io.Writer) {
+	_, _ = fmt.Fprintf(w, "configdb-envelope-version=%d\n", configstore.EnvelopeFormatVersion)
+	_, _ = fmt.Fprintf(w, "configdb-min-reader-version=%d\n", configstore.EnvelopeMinReaderVersion)
+	_, _ = fmt.Fprintf(w, "verify-dataplane-boot=1\n")
+}
+
 func parseVerifyDataplaneArgs(args []string) error {
-	return parseNoOperandArgs("verify-dataplane", args)
+	_, err := parseVerifyDataplaneOptions(args)
+	return err
 }
 
 func main() {
@@ -201,16 +208,16 @@ func main() {
 		return
 
 	case cmdCapabilityCheck:
-		// Pure rollback preflight probe: this path reports compile-time
-		// envelope support and performs no filesystem, daemon, or dataplane
-		// work. Reject extra operands so a future caller cannot accidentally
-		// turn the probe into a side-effecting mode.
+		// Pure rollback/compatibility preflight probe: this path reports
+		// compile-time capabilities (envelope support and verify-dataplane
+		// --boot support, #19418) and performs no filesystem, daemon, or
+		// dataplane work. Reject extra operands so a future caller cannot
+		// accidentally turn the probe into a side-effecting mode.
 		if len(os.Args) != 2 {
 			fmt.Fprintf(os.Stderr, "--capability-check: unexpected argument(s) %v\n", os.Args[2:])
 			os.Exit(1)
 		}
-		fmt.Printf("configdb-envelope-version=%d\n", configstore.EnvelopeFormatVersion)
-		fmt.Printf("configdb-min-reader-version=%d\n", configstore.EnvelopeMinReaderVersion)
+		writeCapabilityCheck(os.Stdout)
 		return
 
 	case cmdProtocolVersions:
@@ -282,24 +289,22 @@ func main() {
 		return
 
 	case cmdVerifyDataplane:
-		// #1864 deploy-time pre-flight: run the kernel BPF verifier against
-		// the shim object EMBEDDED IN THIS BINARY without touching any
-		// production state (anonymous maps, no pin writes, no attach, nothing
-		// detached — a running daemon's loaded program keeps forwarding). Its
-		// spec validation does READ the live pins for ABI compatibility.
+		// #1864 deploy-time pre-flight / #19418 boot ExecStartPre gate: run
+		// the kernel BPF verifier against the shim object EMBEDDED IN THIS
+		// BINARY without touching any production state (anonymous maps, no
+		// pin writes, no attach, nothing detached — a running daemon's loaded
+		// program keeps forwarding). Its spec validation does READ the live
+		// pins for ABI compatibility.
 		// Exit 3 is ONLY the kernel-verifier reject; any other refusal (for
-		// example a live pinned-map ABI mismatch) exits 1, except the
-		// #16701 headroom refusals (4 below floor, 5 unmeasured).
-		// Deploy tooling pushes the NEW binary to a temp path and runs
-		// this BEFORE stopping the old daemon; a REJECT refuses the deploy
-		// instead of killing the dataplane (the 2026-06-10 incident shape).
-		if err := parseVerifyDataplaneArgs(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
-		// #16701: also enforce the headroom floor on THIS kernel
-		// (exit 4 below floor, 5 unmeasured) — see verify_dataplane.go.
-		runVerifyDataplaneCmd()
+		// example a live pinned-map ABI mismatch) exits 1. In default deploy
+		// mode (#16701), below-floor headroom exits 4 and unmeasured stats
+		// exit 5; deploy tooling pushes the NEW binary to a temp path and
+		// runs this BEFORE stopping the old daemon. With --boot (#19418,
+		// used by xpfd.service ExecStartPre), kernel-accepted below-floor /
+		// unmeasured shims log a loud WARNING ALARM and exit 0 so xpfd starts
+		// and opens boot fences, while exit 3 (REJECT) and exit 1 (hard
+		// error) still fail closed. See verify_dataplane.go.
+		runVerifyDataplaneCmd(os.Args[2:])
 		return
 
 	case cmdCheckConfig:

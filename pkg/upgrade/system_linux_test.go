@@ -193,6 +193,73 @@ func TestEnvelopeReaderVersion_RefusesMalformedProbe(t *testing.T) {
 	}
 }
 
+func TestSupportsVerifyDataplaneBoot19418(t *testing.T) {
+	s := &realSystem{systemdUnitDir: t.TempDir(), unit: "xpfd"}
+	cases := []struct {
+		name    string
+		out     string
+		code    int
+		want    bool
+		wantErr bool
+	}{
+		{
+			name: "post-19418 advertises verify-dataplane-boot=1",
+			out:  "configdb-envelope-version=1\nconfigdb-min-reader-version=1\nverify-dataplane-boot=1\n",
+			code: 0,
+			want: true,
+		},
+		{
+			name: "pre-19418 omits verify-dataplane-boot key",
+			out:  "configdb-envelope-version=1\nconfigdb-min-reader-version=1\n",
+			code: 0,
+			want: false,
+		},
+		{
+			name: "explicit verify-dataplane-boot=0 returns false without error",
+			out:  "configdb-envelope-version=1\nverify-dataplane-boot=0\n",
+			code: 0,
+			want: false,
+		},
+		{
+			name:    "malformed verify-dataplane-boot value returns error",
+			out:     "configdb-envelope-version=1\nverify-dataplane-boot=yes\n",
+			code:    0,
+			wantErr: true,
+		},
+		{
+			name:    "missing configdb-envelope-version returns error",
+			out:     "verify-dataplane-boot=1\n",
+			code:    0,
+			wantErr: true,
+		},
+		{
+			name:    "non-zero exec error returns error",
+			out:     "unknown flag: --capability-check\n",
+			code:    2,
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "xpfd-cap")
+			writeFakeVersionBin(t, bin, tc.out, tc.code)
+			got, err := s.SupportsVerifyDataplaneBoot(bin)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("SupportsVerifyDataplaneBoot = (%v, nil), want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SupportsVerifyDataplaneBoot error = %v, want nil", err)
+			}
+			if got != tc.want {
+				t.Fatalf("SupportsVerifyDataplaneBoot = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestProtocolVersionsProbe14991(t *testing.T) {
 	s := &realSystem{systemdUnitDir: t.TempDir(), unit: "xpfd"}
 	bin := filepath.Join(t.TempDir(), "xpfd-proto")

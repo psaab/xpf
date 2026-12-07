@@ -621,20 +621,41 @@ Guard layers (`build-userspace-xdp.sh`):
    verdicts whose provenance is absent, unpinned, off-pin, or
    unscrubbed-env — an unpinned or codegen-tainted install can no
    longer ship as a plain PASS.
-3. **Deploy pre-flight** — `xpfd verify-dataplane` runs the same
-   verify-only load against the object embedded in the invoked
-   binary (exit 0 PASS / 3 verifier REJECT / 1 other / 4 loads but
-   below the headroom floor on this kernel / 5 loads but unmeasured;
-   #16701). It prints the processed-insn count, headroom, floor and
-   running kernel on every arm and enforces the same 15% floor
-   shimverify enforces on the build host, on the kernel that will
-   actually load the object — guest kernels have charged the same
-   object 3.8–6.1% more (#15645, #15854). There is no guest-side
-   override; a below-floor deploy is refused here and must be a
-   deliberate build-time decision instead.
-   `test/incus/cluster-setup.sh deploy_vm()` pushes the new binary to
-   a temp path and runs this BEFORE stopping the old daemon — a
-   REJECT refuses the deploy with the old dataplane still forwarding.
+3. **Deploy pre-flight vs every-boot `ExecStartPre` (#16701, #19418)** —
+   `xpfd verify-dataplane` (default deploy/upgrade/bake pre-flight mode) runs
+   the same verify-only load against the object embedded in the invoked
+   binary (exit 0 PASS / 3 verifier REJECT / 1 other / 2 usage / 4 loads but
+   below the headroom floor on this kernel / 5 loads but unmeasured; #16701).
+   It prints the processed-insn count, headroom, floor and running kernel on
+   every arm and enforces the same 15% floor shimverify enforces on the build
+   host, on the kernel that will actually load the object — guest kernels have
+   charged the same object 3.8–6.1% more (#15645, #15854). There is no
+   ambient guest-side env-var override: `XPF_SHIM_ALLOW_LOW_HEADROOM=1` is
+   strictly a build-time `cmd/shimverify` override and is NOT honoured by
+   `xpfd verify-dataplane` (deploy pre-flight still refuses below-floor
+   builds with exit 4 while the old dataplane keeps forwarding).
+   `test/incus/cluster-setup.sh deploy_vm()`, `test/incus/setup.sh`,
+   `pkg/upgrade` (`realSystem.VerifyDataplane` and
+   `realKernelSystem.VerifyDataplane`), and the bake/validation scripts all
+   invoke `xpfd verify-dataplane` without `--boot` BEFORE stopping the old
+   daemon or promoting a candidate kernel.
+
+   By contrast, every-boot `ExecStartPre` in the packaged `xpfd.service`
+   (`debian/rules`) and in the version-pinning drop-in (`pkg/upgrade/flip.go`,
+   `10-xpf-version.conf`, gated on `verify-dataplane-boot=1` from
+   `--capability-check` so rollbacks to pre-#19418 binaries keep bare
+   `verify-dataplane`, paired with `debian/xpf.postinst`'s pre-cutover
+   compatibility pin for stage-only upgrades over freshly-seeded pre-#19418
+   binaries) invokes `xpfd verify-dataplane --boot` (#19418).
+   Under `--boot`, kernel verifier REJECT (exit 3) and hard errors such as
+   live-pin ABI mismatches or unreadable objects (exit 1) STILL fail closed
+   and abort start; when the running kernel ACCEPTS the shim but headroom is
+   below 15% or unmeasured (exits 4/5 in deploy mode), `--boot` emits a loud
+   `WARNING ALARM` diagnostic on stderr (preserving kernel, counts, headroom,
+   and floor) and exits 0 so `xpfd.service` starts and opens the early boot
+   fences (`xpf_input_barrier` / `xpf_transit_barrier`) instead of wedging
+   SSH, management, and HA after a routine kernel update or an explicit
+   `XPF_SHIM_ALLOW_LOW_HEADROOM=1` build.
 
    The shared `validateUserspaceShimSpec` gate this runs also performs
    an **ABI compatibility check** (#5307): it compares the embedded shim's
@@ -947,9 +968,14 @@ Guard layers (`build-userspace-xdp.sh`):
      establishes source/object freshness and remains kernel-independent;
      it does not claim that the recorded headroom applies to the current
      kernel. The shimverify banner prints the measurement kernel, and
-     `xpfd verify-dataplane` independently measures/prints count and
-     headroom on the RUNNING kernel and enforces the same 15% floor
-     there (exit 4 below floor, 5 unmeasured; no guest-side override).
+     `xpfd verify-dataplane` (deploy/upgrade/bake pre-flight, without `--boot`)
+     independently measures/prints count and headroom on the RUNNING kernel and
+     enforces the same 15% floor there (exit 4 below floor, 5 unmeasured; no
+     ambient env-var override). Every-boot `ExecStartPre` invokes
+     `xpfd verify-dataplane --boot` (#19418), which still fails closed on
+     kernel REJECT (exit 3) and hard errors (exit 1) while warning loudly and
+     exiting 0 on kernel-accepted below-floor/unmeasured shims so boot fences
+     open.
      The floor's early warning thus fires on the kernel that will
      actually load the object, not only on the build host. Still true
      from #6884: the 947,188 figure in

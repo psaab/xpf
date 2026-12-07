@@ -197,10 +197,12 @@ of the rolling/kernel drain paths (#5845).
   binary or a benign `version`-format drift hard-fails the cut rather than
   keying `versions/` by garbage (#1967 C1; `BinaryVersion` never falls back
   to the raw output).
-- **VERIFY** — `versions/<ver>/xpfd verify-dataplane` against the running
-  kernel. `verify-dataplane` loads the embedded shim against anonymous maps,
-  reads live pins for ABI compatibility, and writes nothing. A REJECT aborts with
-  the live dataplane untouched. On a verify failure the just-copied
+- **VERIFY** — `versions/<ver>/xpfd verify-dataplane` (strict deploy mode,
+  without `--boot`) against the running kernel. `verify-dataplane` loads the
+  embedded shim against anonymous maps, reads live pins for ABI compatibility,
+  and writes nothing. A REJECT (exit 3), hard/ABI error (exit 1), below-floor
+  headroom (exit 4), or unmeasured headroom (exit 5) aborts with the live
+  dataplane untouched. On a verify failure the just-copied
   `versions/<ver>/` is removed and the journal is rewound below COPIED, so
   a same-version retry (operator drops a corrected binary into `staged/`)
   RE-copies and re-verifies rather than re-verifying the stale failing copy
@@ -228,9 +230,19 @@ of the rolling/kernel drain paths (#5845).
 2. **Concrete-version ExecStart** — the FLIP templates the unit
    `ExecStart`/`ExecStartPre` to the literal `/var/lib/xpf/versions/<ver>/xpfd`
    path (NOT the `current` symlink — systemd does NOT symlink-resolve
-   `argv[0]`). So `dir(os.Args[0])` is the matching-version dir and even
-   a transient respawn resolves the matching-version `xpf-userspace-dp`,
-   never the shared `/usr/local/sbin` link.
+   `argv[0]`). `writeUnitDropin` probes the target binary with
+   `--capability-check` and emits `ExecStartPre=<ver>/xpfd verify-dataplane
+   --boot` (#19418) when it advertises `verify-dataplane-boot=1`, so every
+   subsequent boot still fails closed on kernel REJECT (exit 3) and hard errors
+   (exit 1) while warning loudly and allowing `xpfd` to start (opening boot
+   fences) if a later kernel update leaves a kernel-accepted shim below the
+   15% deploy headroom floor or unmeasured; rollbacks to pre-#19418 binaries
+   omit `--boot` so systemd never hits exit 2 on an unknown flag. Likewise,
+   `debian/xpf.postinst` pins a pre-cutover `10-xpf-version.conf` without
+   `--boot` when staging an upgrade over a freshly-seeded pre-#19418 live
+   binary until `xpfd upgrade` / `--rolling` cuts over. So `dir(os.Args[0])`
+   is the matching-version dir and even a transient respawn resolves the
+   matching-version `xpf-userspace-dp`, never the shared `/usr/local/sbin` link.
 
 ### Post-start helper-readiness gate (#5286)
 

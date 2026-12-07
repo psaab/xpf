@@ -53,6 +53,50 @@ XPF_SYSTEMD_SYSCTL=/usr/lib/systemd/systemd-sysctl
 XPF_SYSTEMD_SYSCTL_FALLBACK=/lib/systemd/systemd-sysctl
 XPF_POLICY_RC_D=/usr/sbin/policy-rc.d
 
+# #19418: protect freshly-seeded pre-#19418 hosts across a stage-only or
+# failed-cut upgrade. dpkg unpacks the new xpfd.service carrying
+# `ExecStartPre=/usr/local/sbin/xpfd verify-dataplane --boot`, while the live
+# /usr/local/sbin/xpfd still resolves to the pre-#19418 binary (which exits 2
+# on `--boot`). If 10-xpf-version.conf does not already exist and the live
+# binary does not advertise `verify-dataplane-boot=1` via `--capability-check`,
+# pin 10-xpf-version.conf to the live binary without `--boot` so any restart,
+# reboot, or failed-cut recovery before `xpfd upgrade` / `--rolling` succeeds.
+# Subsequent `xpfd upgrade` cut-over atomically replaces 10-xpf-version.conf.
+ensure_legacy_boot_gate_compat_dropin() {
+    _compat_mode="${1:-}"
+    [ -z "${DPKG_ROOT:-}" ] || return 0
+    _dropin_dir="$SYSTEMD_ETC_DIR/xpfd.service.d"
+    _dropin="$_dropin_dir/10-xpf-version.conf"
+    if [ -e "$_dropin" ] || [ -L "$_dropin" ]; then
+        return 0
+    fi
+    [ -x "$SBIN/xpfd" ] || return 0
+    _live_xpfd=$(readlink -f "$SBIN/xpfd" 2>/dev/null || true)
+    if [ -z "$_live_xpfd" ] || [ ! -x "$_live_xpfd" ]; then
+        _live_xpfd="$SBIN/xpfd"
+    fi
+    _cap_out=$("$_live_xpfd" --capability-check 2>/dev/null || true)
+    if printf '%s\n' "$_cap_out" | grep -qx 'verify-dataplane-boot=1'; then
+        return 0
+    fi
+    mkdir -p "$_dropin_dir"
+    _tmp_dropin="$_dropin_dir/.10-xpf-version.conf.tmp.$$"
+    cat > "$_tmp_dropin" <<EOF
+# Pre-cutover compatibility pin (#19418). Live xpfd predates
+# verify-dataplane --boot; omit --boot until xpfd upgrade cuts over.
+[Service]
+ExecStartPre=
+ExecStartPre=$_live_xpfd verify-dataplane
+ExecStart=
+ExecStart=$_live_xpfd
+EOF
+    chmod 0644 "$_tmp_dropin"
+    mv -f "$_tmp_dropin" "$_dropin"
+    if [ "$_compat_mode" = "reload" ] && [ -d "$XPF_SYSTEMD_RUN_DIR" ]; then
+        systemctl --system daemon-reload >/dev/null 2>&1 || true
+    fi
+}
+
 # Consult Debian policy-rc.d (matching deb-systemd-invoke semantics, #19531):
 # exit 101 denies the service action; 0, 104, or an absent/non-executable
 # policy-rc.d permits it.
@@ -722,6 +766,7 @@ case "$1" in
                     # non-booted env (docker/chroot/bake) systemctl exits
                     # non-zero and, under set -e, would fail the postinst.
                     if [ "$XPFD_PRIOR_ACTIVE" = "1" ] && [ -d /run/systemd/system ] && ! systemctl is-active --quiet xpfd; then
+                        ensure_legacy_boot_gate_compat_dropin reload
                         echo "xpf: unit not active after a failed cut-over; restarting" >&2
                         systemctl start xpfd 2>/dev/null || \
                             echo "xpf: WARNING could not restart xpfd; run: xpfd upgrade" >&2
@@ -742,6 +787,7 @@ case "$1" in
                     fi
                 fi
             fi
+            ensure_legacy_boot_gate_compat_dropin
         fi
         # #19210: on a live booted systemd box where xpf's slow-path TUN
         # devices already exist (including clustered stage-only upgrades that

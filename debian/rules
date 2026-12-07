@@ -54,23 +54,29 @@ STAGED = /usr/local/share/xpf/staged
 # same files); the package re-homes them at /lib/systemd/system.
 #
 # The package-owned xpfd.service gets an ExecStartPre verify-dataplane
-# gate injected (plan §6.2 / §7): the #1864/#1869 kernel-verifier gate
-# must run at EVERY boot, not only once at bake time — a later kernel
-# change or a skipped bake validation must never reach ExecStart with a
-# verifier-failing shim. exit 3 = REJECT aborts the start. We inject it
-# here (rather than editing test/incus/xpfd.service) so the gate ships in
-# the appliance package without changing the dev/test unit source; the
-# binary the gate runs is the live /usr/local/sbin/xpfd symlink.
+# --boot gate injected (plan §6.2 / §7, #19418): the #1864/#1869
+# kernel-verifier gate must run at EVERY boot, not only once at bake
+# time — a later kernel change or a skipped bake validation must never
+# reach ExecStart with a verifier-failing shim. exit 3 = REJECT and
+# exit 1 = hard error still abort the start; --boot warns loudly and
+# exits 0 when the running kernel ACCEPTED the shim but headroom is
+# below the 15% deploy floor (exit 4 in deploy mode) or unmeasured
+# (exit 5 in deploy mode), so a routine kernel update or an explicit
+# XPF_SHIM_ALLOW_LOW_HEADROOM=1 build cannot wedge xpfd.service behind
+# xpf-input-closed / xpf-transit-closed. We inject it here (rather than
+# editing test/incus/xpfd.service) so the gate ships in the appliance
+# package without changing the dev/test unit source; the binary the
+# gate runs is the live /usr/local/sbin/xpfd symlink.
 override_dh_auto_build:
 	$(MAKE) build build-ctl build-userspace-dp
 	@# Match ExecStart tolerating leading whitespace and spaces around '='
 	@# (systemd accepts those), then HARD-ASSERT the gate landed — a silent
 	@# sed miss (e.g. if the unit source is reformatted) must FAIL the build,
 	@# never ship a package-staged unit that skips the verifier (AGY r2).
-	sed -E '/^[[:space:]]*ExecStart[[:space:]]*=/i ExecStartPre=/usr/local/sbin/xpfd verify-dataplane' \
+	sed -E '/^[[:space:]]*ExecStart[[:space:]]*=/i ExecStartPre=/usr/local/sbin/xpfd verify-dataplane --boot' \
 	    test/incus/xpfd.service > debian/xpf.xpfd.service
-	grep -q '^ExecStartPre=/usr/local/sbin/xpfd verify-dataplane$$' debian/xpf.xpfd.service || \
-	    { echo "FATAL: ExecStartPre verify-dataplane injection failed (xpfd.service ExecStart line not matched)" >&2; exit 1; }
+	grep -q '^ExecStartPre=/usr/local/sbin/xpfd verify-dataplane --boot$$' debian/xpf.xpfd.service || \
+	    { echo "FATAL: ExecStartPre verify-dataplane --boot injection failed (xpfd.service ExecStart line not matched)" >&2; exit 1; }
 	cp scripts/image/xpf-day0-config.service debian/xpf.xpf-day0-config.service
 	@# #16445: stage the decoupled ssh host-key regenerator. Its
 	@# key-absence gate must reach deb-installed hosts too, not only

@@ -439,6 +439,10 @@ _fake_remote_bash() {
 	# pass (a mock that silently returns 0 for an unrecognized body inverts the
 	# result of every REJECT test in this file).
 	if [[ "$body" == *"verify-dataplane"* ]]; then
+		if [[ "$body" == *"--boot"* ]]; then
+			echo "ERROR: deploy pre-flight must never pass --boot (#19418): $body" >&2
+			return 99
+		fi
 		return "$FAKE_VERIFY_RC"
 	fi
 	# deploy_verify_running_xpfd: effective ExecStart query (systemctl show
@@ -1320,7 +1324,7 @@ unit_shadow_fixture() {
 	esac
 	if [[ "$packaged" == 1 ]]; then
 		mkdir -p "$FAKE_VM/usr/lib/systemd/system"
-		printf '[Service]\nExecStartPre=/usr/local/sbin/xpfd verify-dataplane\nExecStart=/usr/local/sbin/xpfd\nKillMode=mixed\n' \
+		printf '[Service]\nExecStartPre=/usr/local/sbin/xpfd verify-dataplane --boot\nExecStart=/usr/local/sbin/xpfd\nKillMode=mixed\n' \
 			>"$FAKE_VM/usr/lib/systemd/system/xpfd.service"
 	fi
 	ln -s /etc/systemd/system/xpfd.service "$etc/multi-user.target.wants/xpfd.service"

@@ -1888,6 +1888,113 @@ EOF
         echo "FAIL: abort-remove did not start xpfd.service via deb-systemd-invoke"; exit 1; }
 }
 
+scenario_stage_only_pre19418_writes_compat_dropin() {
+    mkdir -p "$ROOT/usr/local/share/xpf/staged" "$ROOT/usr/local/sbin" \
+             "$ROOT/var/lib/xpf/versions/1.0.0" "$ROOT/etc/xpf" \
+             "$ROOT/run/systemd/system" "$ROOT/bin"
+    touch "$ROOT/etc/xpf/node-id"
+    for b in $BINS; do
+        printf '#!/bin/sh\necho "%s 2.0.0"\n' "$b" > "$ROOT/usr/local/share/xpf/staged/$b"
+        chmod +x "$ROOT/usr/local/share/xpf/staged/$b"
+        printf '#!/bin/sh\necho "%s 1.0.0"\n' "$b" > "$ROOT/var/lib/xpf/versions/1.0.0/$b"
+        chmod +x "$ROOT/var/lib/xpf/versions/1.0.0/$b"
+    done
+    # Pre-#19418 live xpfd: responds to --capability-check WITHOUT verify-dataplane-boot=1.
+    cat > "$ROOT/var/lib/xpf/versions/1.0.0/xpfd" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--capability-check" ]; then
+    printf 'configdb-envelope-version=1\nconfigdb-min-reader-version=1\n'
+    exit 0
+fi
+printf 'xpfd 1.0.0 (commit old, built old)\n'
+EOF
+    chmod +x "$ROOT/var/lib/xpf/versions/1.0.0/xpfd"
+    ln -s 1.0.0 "$ROOT/var/lib/xpf/versions/current"
+    for b in $BINS; do
+        ln -s "$ROOT/var/lib/xpf/versions/current/$b" "$ROOT/usr/local/sbin/$b"
+    done
+    SYSTEMCTL_LOG="$ROOT/systemctl.log"
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$SYSTEMCTL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "1.0.0" 2>"$ROOT/postinst.log"
+    DROPIN="$ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf"
+    [ -f "$DROPIN" ] || { echo "FAIL: stage-only over pre-#19418 xpfd did not write compat drop-in"; exit 1; }
+    LIVE_BIN="$ROOT/var/lib/xpf/versions/1.0.0/xpfd"
+    grep -Fqx "ExecStartPre=$LIVE_BIN verify-dataplane" "$DROPIN" || {
+        echo "FAIL: compat drop-in missing bare verify-dataplane line:"; cat "$DROPIN"; exit 1; }
+    if grep -E '^ExecStartPre=' "$DROPIN" | grep -Fq -- "--boot"; then
+        echo "FAIL: compat drop-in ExecStartPre for pre-#19418 binary must not pass --boot:"; cat "$DROPIN"; exit 1
+    fi
+    grep -Fqx "ExecStart=$LIVE_BIN" "$DROPIN" || {
+        echo "FAIL: compat drop-in missing concrete ExecStart:"; cat "$DROPIN"; exit 1; }
+}
+
+scenario_stage_only_post19418_skips_compat_dropin() {
+    mkdir -p "$ROOT/usr/local/share/xpf/staged" "$ROOT/usr/local/sbin" \
+             "$ROOT/var/lib/xpf/versions/2.0.0" "$ROOT/etc/xpf" \
+             "$ROOT/run/systemd/system" "$ROOT/bin"
+    touch "$ROOT/etc/xpf/node-id"
+    for b in $BINS; do
+        printf '#!/bin/sh\necho "%s 2.1.0"\n' "$b" > "$ROOT/usr/local/share/xpf/staged/$b"
+        chmod +x "$ROOT/usr/local/share/xpf/staged/$b"
+        printf '#!/bin/sh\necho "%s 2.0.0"\n' "$b" > "$ROOT/var/lib/xpf/versions/2.0.0/$b"
+        chmod +x "$ROOT/var/lib/xpf/versions/2.0.0/$b"
+    done
+    # Post-#19418 live xpfd: advertises verify-dataplane-boot=1.
+    cat > "$ROOT/var/lib/xpf/versions/2.0.0/xpfd" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--capability-check" ]; then
+    printf 'configdb-envelope-version=1\nconfigdb-min-reader-version=1\nverify-dataplane-boot=1\n'
+    exit 0
+fi
+printf 'xpfd 2.0.0 (commit new, built new)\n'
+EOF
+    chmod +x "$ROOT/var/lib/xpf/versions/2.0.0/xpfd"
+    ln -s 2.0.0 "$ROOT/var/lib/xpf/versions/current"
+    for b in $BINS; do
+        ln -s "$ROOT/var/lib/xpf/versions/current/$b" "$ROOT/usr/local/sbin/$b"
+    done
+    cat > "$ROOT/bin/systemctl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "2.0.0" 2>"$ROOT/postinst.log"
+    DROPIN="$ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf"
+    if [ -e "$DROPIN" ]; then
+        echo "FAIL: post-#19418 live binary should not get a compat drop-in:"; cat "$DROPIN"; exit 1
+    fi
+}
+
+scenario_failed_cut_pre19418_reloads_compat_dropin_before_start() {
+    build_standalone_systemd_fixture 0 active 0 enabled 1 1
+    # Ensure live xpfd resolves to a pre-#19418 versioned binary.
+    mkdir -p "$ROOT/var/lib/xpf/versions/1.0.0"
+    cat > "$ROOT/var/lib/xpf/versions/1.0.0/xpfd" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--capability-check" ]; then
+    printf 'configdb-envelope-version=1\nconfigdb-min-reader-version=1\n'
+    exit 0
+fi
+printf 'xpfd 1.0.0 (commit old, built old)\n'
+EOF
+    chmod +x "$ROOT/var/lib/xpf/versions/1.0.0/xpfd"
+    rm -f "$ROOT/var/lib/xpf/versions/current" "$ROOT/usr/local/sbin/xpfd"
+    ln -s 1.0.0 "$ROOT/var/lib/xpf/versions/current"
+    ln -s "$ROOT/var/lib/xpf/versions/current/xpfd" "$ROOT/usr/local/sbin/xpfd"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "1.0.0" 2>"$ROOT/postinst.log"
+    DROPIN="$ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf"
+    [ -f "$DROPIN" ] || { echo "FAIL: failed cut over pre-#19418 xpfd did not write compat drop-in"; exit 1; }
+    reload_line=$(grep -n '^systemctl --system daemon-reload' "$SYSTEMCTL_LOG" | head -n1 | cut -d: -f1)
+    start_line=$(grep -n '^systemctl start xpfd' "$SYSTEMCTL_LOG" | head -n1 | cut -d: -f1)
+    [ -n "$reload_line" ] && [ -n "$start_line" ] && [ "$reload_line" -lt "$start_line" ] || {
+        echo "FAIL: daemon-reload must precede recovery systemctl start xpfd:"; cat "$SYSTEMCTL_LOG"; exit 1; }
+}
+
 run_scenario first_install_configure_empty_seeds_layout
 run_scenario first_install_seed_failure_falls_back_to_staged
 run_scenario first_install_killed_during_seed_keeps_launch_links
@@ -1953,4 +2060,7 @@ run_scenario first_install_starts_xpfd_via_deb_systemd_invoke
 run_scenario first_install_unowned_starts_xpfd_before_input_closed_enable
 run_scenario first_install_dpkg_root_skips_start
 run_scenario abort_remove_starts_xpfd_via_deb_systemd_invoke
+run_scenario stage_only_pre19418_writes_compat_dropin
+run_scenario stage_only_post19418_skips_compat_dropin
+run_scenario failed_cut_pre19418_reloads_compat_dropin_before_start
 echo "ALL POSTINST SCENARIOS PASSED"

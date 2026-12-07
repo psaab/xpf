@@ -341,18 +341,33 @@ func (r *Runner) repointSymlinkAbs(linkPath, absTarget string) error {
 }
 
 // writeUnitDropin templates the xpfd unit ExecStart/ExecStartPre to the
-// concrete versioned path.
+// concrete versioned path. ExecStartPre passes --boot (#19418) ONLY when the
+// target binary advertises `verify-dataplane-boot=1` via `--capability-check`,
+// so post-#19418 boots warn loudly and start xpfd on kernel-accepted
+// below-floor/unmeasured shims (still failing closed on exit 3 REJECT / exit 1
+// error), while rollbacks or recovery to pre-#19418 binaries emit bare
+// `verify-dataplane` and never fail with exit 2 on an unknown flag. Upgrade
+// and kernel-promote pre-flight gates (realSystem.VerifyDataplane /
+// realKernelSystem.VerifyDataplane) always remain in strict deploy mode
+// without --boot.
 func (r *Runner) writeUnitDropin(ver string) error {
 	xpfd := filepath.Join(r.versionDir(ver), "xpfd")
+	verifyCmd := xpfd + " verify-dataplane"
+	useBoot, err := r.cfg.Sys.SupportsVerifyDataplaneBoot(xpfd)
+	if err != nil {
+		r.logf("upgrade: WARNING capability-check for %s failed (%v); omitting --boot in unit drop-in for compatibility", xpfd, err)
+	} else if useBoot {
+		verifyCmd += " --boot"
+	}
 	content := fmt.Sprintf(`# Managed by xpf-upgrade (#1917 increment B). Pins ExecStart to the
 # concrete versioned binary so a helper respawn resolves the matching
 # version's xpf-userspace-dp (systemd does not symlink-resolve argv[0]).
 [Service]
 ExecStartPre=
-ExecStartPre=%s verify-dataplane
+ExecStartPre=%s
 ExecStart=
 ExecStart=%s
-`, xpfd, xpfd)
+`, verifyCmd, xpfd)
 	return r.cfg.Sys.WriteUnitDropin(r.cfg.Unit, unitDropinName, content)
 }
 

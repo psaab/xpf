@@ -63,8 +63,19 @@ real upgrade/cleanup side effects (`dispatch_test.go`,
 - `xpfd upgrade` — runs the verified binary or kernel upgrade workflow.
 - `xpfd seed-runtime` — seeds the versioned runtime layout on first install.
 - `xpfd publish-generation` — publishes a complete staged binary generation.
-- `xpfd verify-dataplane` — verifies the embedded userspace shim without
-  touching production dataplane state.
+- `xpfd verify-dataplane [--boot]` — verifies the embedded userspace shim
+  without touching production dataplane state. In default deploy/upgrade
+  pre-flight mode, exits 0 on measured PASS (>= 15% verifier headroom), 3 on
+  kernel verifier REJECT, 4 on kernel-accepted below-floor headroom, 5 on
+  kernel-accepted unmeasured headroom, 1 on hard error, and 2 on bad flags or
+  positional arguments. With `--boot` (used by `xpfd.service` `ExecStartPre`),
+  exit 3 (REJECT) and exit 1 (hard error) still fail closed, while
+  kernel-accepted below-floor / unmeasured shims log a loud `WARNING ALARM` on
+  stderr and exit 0 so `xpfd` starts and opens the early boot fences (#19418).
+  `xpfd --capability-check` advertises `verify-dataplane-boot=1` so
+  `pkg/upgrade` and `debian/xpf.postinst` emit `--boot` only for binaries that
+  support it, preserving rollback and stage-only upgrade compatibility with
+  pre-#19418 binaries.
 
 - `xpfd check-config <config-file>` — runs strict config validation and the
   device-map management-stranding preflight, then prints any non-fatal compile
@@ -108,7 +119,8 @@ real upgrade/cleanup side effects (`dispatch_test.go`,
   when the inet barrier is active; inet failures and real bridge errors fail.
 
 The `version`, `protocol-versions`, and `verify-dataplane` probes reject
-positional arguments rather than silently ignoring them. Kernel-upgrade flags
+positional arguments (and `verify-dataplane` rejects unknown flags) rather than
+silently ignoring them. Kernel-upgrade flags
 precede the arm target, for example
 `xpfd upgrade kernel arm --strict-watchdog 6.18.1`; the promotion gate honors
 its `--unit` value when checking the active service.
