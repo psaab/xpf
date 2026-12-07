@@ -1,11 +1,10 @@
 package configstore
 
-// #1896: pre/post equivalence and integration coverage for the compact
-// journal. `show system commit` renders Timestamp/Action/Detail from
-// ListCommitHistory; the v1 reader (whole-file parse, last-N slice,
-// THEN filter to commit actions) is reimplemented here as the oracle
-// and compared against the bounded tail reader over a legacy fat
-// journal with interleaved non-commit actions.
+// #1896 / #19486: legacy fat-journal decoding and integration coverage for the
+// compact journal. `show system commit` renders Timestamp/Action/Detail from
+// ListCommitHistory; the whole-file oracle below decodes legacy v1 lines,
+// filters to commit actions, and slices the last `limit` matching commits
+// (#19486: non-commit rows must not starve commit history).
 
 import (
 	"crypto/sha256"
@@ -31,9 +30,10 @@ type v1JournalEntry struct {
 	After     *config.Config `json:"after"`
 }
 
-// v1ListCommitHistory is the pre-#1896 implementation, kept verbatim
-// as the equivalence oracle: read whole file, parse every line, slice
-// to the last `limit`, then filter to commit actions.
+// v1ListCommitHistory is the whole-file oracle over a legacy fat v1 journal:
+// parse every line, filter to commit actions, then slice to the last `limit`
+// matching entries (#19486: post-filter limit so non-commit rows cannot starve
+// commit history).
 func v1ListCommitHistory(path string, limit int) ([]*JournalEntry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -42,7 +42,7 @@ func v1ListCommitHistory(path string, limit int) ([]*JournalEntry, error) {
 		}
 		return nil, err
 	}
-	var entries []*JournalEntry
+	var commits []*JournalEntry
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -51,17 +51,13 @@ func v1ListCommitHistory(path string, limit int) ([]*JournalEntry, error) {
 		if err := json.Unmarshal([]byte(line), entry); err != nil {
 			continue
 		}
-		entries = append(entries, entry)
-	}
-	if limit > 0 && len(entries) > limit {
-		entries = entries[len(entries)-limit:]
-	}
-	var commits []*JournalEntry
-	for _, e := range entries {
-		switch e.Action {
+		switch entry.Action {
 		case "commit", "commit_confirmed", "auto_rollback":
-			commits = append(commits, e)
+			commits = append(commits, entry)
 		}
+	}
+	if limit > 0 && len(commits) > limit {
+		commits = commits[len(commits)-limit:]
 	}
 	return commits, nil
 }
@@ -100,10 +96,10 @@ func writeLegacyJournal(t *testing.T, path string, n int) {
 	}
 }
 
-// TestListCommitHistoryLegacyEquivalence: over a fat v1 journal the
-// bounded reader must return exactly what the v1 whole-file reader
-// returned — same entries, same order, same Timestamp/Action/Detail
-// (the fields `show system commit` prints).
+// TestListCommitHistoryLegacyEquivalence: over a fat v1 journal with
+// interleaved non-commit actions, the bounded post-filter reader (#19486) must
+// return the same commit entries, order, and Timestamp/Action/Detail fields as
+// the whole-file post-filter oracle (`show system commit` fields).
 func TestListCommitHistoryLegacyEquivalence(t *testing.T) {
 	dir := t.TempDir()
 	journalPath := filepath.Join(dir, ".config.journal")

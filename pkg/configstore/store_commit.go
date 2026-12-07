@@ -1165,12 +1165,18 @@ func (s *Store) noteConfirmRemoveFailureLocked(action string, err error) {
 	slog.Error("failed to durably remove the resolved commit-confirmed record; a restart "+
 		"before the background retry heals could resurrect a stale rollback",
 		"action", action, "err", err, "issue", "#5835")
+	wasDegraded := s.confirmRemoveDegraded
 	s.confirmRemoveDegraded = true
-	s.journalLog(&JournalEntry{
-		Action:    "confirm_remove_error",
-		Detail:    fmt.Sprintf("%s: durable removal of pending commit-confirmed record failed: %v", action, err),
-		Principal: "system:configstore",
-	})
+	// #19486: edge-trigger confirm_remove_error on transition into
+	// confirmRemoveDegraded so repeated retries while confirm.json removal is
+	// failing do not flood the audit journal.
+	if !wasDegraded {
+		s.journalLog(&JournalEntry{
+			Action:    "confirm_remove_error",
+			Detail:    fmt.Sprintf("%s: durable removal of pending commit-confirmed record failed: %v", action, err),
+			Principal: "system:configstore",
+		})
+	}
 	s.ensurePersistRetryLoopLocked()
 }
 
@@ -1888,17 +1894,16 @@ type CommitHistoryRow struct {
 }
 
 // ListCommitHistory returns recent commit journal entries in journal
-// order (most recent last). MEMORY is bounded by limit (#1896): the
-// tail scan stops after limit entries — but work is O(scanned suffix),
-// up to O(segment) per segment when entries are sparse, all under the
-// journal lock; "O(limit)" in older comments names the memory, not the
-// I/O (#9898). Semantics preserved from v1: the last `limit` entries
-// of ANY action are read first, THEN filtered to commit actions —
-// fewer than `limit` commits can come back when other actions
-// interleave. limit <= 0 reads everything subject to the per-segment
-// byte cap (persist_failure_test relies on it).
+// order (most recent last). MEMORY is bounded by limit (#1896, #19486): when
+// limit > 0, the reverse scan stops after collecting limit commit-family rows
+// (commit, commit_confirmed, commit_confirm, auto_rollback), skipping
+// interleaved non-commit actions (config_sync, persist_error, system_action,
+// etc.) so non-commit bursts cannot starve commit history — work is still
+// O(scanned suffix), up to O(segment) per segment when commit rows are sparse,
+// all under the journal lock (#9898). limit <= 0 reads everything subject to
+// the per-segment byte cap (persist_failure_test relies on it).
 // ListCommitHistory obtains the rows from ListCommitHistoryRows, which holds
-// Store.mu while pairing the journal tail with the active tree and retained
+// Store.mu while pairing the journal scan with the active tree and retained
 // ladder, so concurrent commits cannot mix generations across those sources.
 func (s *Store) ListCommitHistory(limit int) ([]*JournalEntry, error) {
 	rows, err := s.ListCommitHistoryRows(limit)
@@ -1910,6 +1915,32 @@ func (s *Store) ListCommitHistory(limit int) ([]*JournalEntry, error) {
 		commits[i] = r.Entry
 	}
 	return commits, nil
+}
+
+// syncGapSummary summarizes all config_sync entries observed between two
+// adjacent rendered commit-history rows in O(1) memory during a reverse
+// journal scan (#19486).
+type syncGapSummary struct {
+	present       bool
+	alwaysBarrier bool
+	uniformHash   string
+	lastHash      string
+}
+
+func (g *syncGapSummary) observeReverse(configHash string) {
+	if !g.present {
+		g.present = true
+		g.lastHash = configHash
+		if configHash == "" {
+			g.alwaysBarrier = true
+		} else {
+			g.uniformHash = configHash
+		}
+		return
+	}
+	if configHash == "" || configHash != g.uniformHash {
+		g.alwaysBarrier = true
+	}
 }
 
 // ListCommitHistoryRows is ListCommitHistory plus the Junos rollback
@@ -1932,20 +1963,16 @@ func (s *Store) ListCommitHistory(limit int) ([]*JournalEntry, error) {
 // active generation has no commit row, so older same-hash commit rows may
 // match retained slots but cannot claim live slot 0. An equivalent sync
 // creates no barrier. This also avoids positional skew after sync pushes
-// without commit rows or journal-tail truncation. The rows remain limited
-// to the bounded journal tail; generations with no matching row stay
-// unlabelled.
+// without commit rows or journal-tail truncation. When limit > 0, the scan
+// collects up to limit commit-family rows post-filter (#19486) while
+// preserving sync-barrier and confirm-window-break semantics; generations with
+// no matching row stay unlabelled.
 func (s *Store) ListCommitHistoryRows(limit int) ([]CommitHistoryRow, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	entries, err := s.journal.Tail(limit)
-	if err != nil {
-		return nil, err
-	}
 	var rows []CommitHistoryRow
 	syncBoundary := 0
-	activeHash := ""
 	// windowBreaks records row-index boundaries where a non-rendered journal
 	// event (an unreadable confirm.json on boot (#8566) or a config_sync)
 	// terminated any prior pending commit_confirmed window. Walking backward
@@ -1953,21 +1980,87 @@ func (s *Store) ListCommitHistoryRows(limit int) ([]CommitHistoryRow, error) {
 	// surviving commit_confirmed row is never misclassified as reverted by a
 	// later auto_rollback.
 	windowBreaks := make(map[int]bool)
-	for _, e := range entries {
-		switch e.Action {
-		case "commit", "commit_confirmed", "auto_rollback":
-			rows = append(rows, CommitHistoryRow{Entry: e, RollbackSlot: -1})
-			activeHash = e.ConfigHash
-		case "commit_confirm":
-			rows = append(rows, CommitHistoryRow{Entry: e, RollbackSlot: -1})
-		case "confirm_recovery_read_error":
-			windowBreaks[len(rows)] = true
-		case "config_sync":
-			windowBreaks[len(rows)] = true
-			if e.ConfigHash == "" || activeHash == "" || e.ConfigHash != activeHash {
-				syncBoundary = len(rows)
+
+	if limit <= 0 {
+		entries, err := s.journal.Tail(0)
+		if err != nil {
+			return nil, err
+		}
+		activeHash := ""
+		for _, e := range entries {
+			switch e.Action {
+			case "commit", "commit_confirmed", "auto_rollback":
+				rows = append(rows, CommitHistoryRow{Entry: e, RollbackSlot: -1})
+				activeHash = e.ConfigHash
+			case "commit_confirm":
+				rows = append(rows, CommitHistoryRow{Entry: e, RollbackSlot: -1})
+			case "confirm_recovery_read_error":
+				windowBreaks[len(rows)] = true
+			case "config_sync":
+				windowBreaks[len(rows)] = true
+				if e.ConfigHash == "" || activeHash == "" || e.ConfigHash != activeHash {
+					syncBoundary = len(rows)
+				}
+				activeHash = e.ConfigHash
 			}
-			activeHash = e.ConfigHash
+		}
+	} else {
+		// #19486: reverse-scan until limit commit-family rows are collected
+		// rather than slicing raw Tail(limit) pre-filter, so bursts of
+		// non-commit entries cannot starve commit history while memory stays
+		// O(limit) and syncBoundary/windowBreaks remain exact.
+		newestFirst := make([]*JournalEntry, 0, min(limit, 64))
+		revSyncGaps := make(map[int]*syncGapSummary)
+		revWindowBreaks := make(map[int]bool)
+		err := s.journal.ScanReverse(func(e *JournalEntry) bool {
+			gapIdx := len(newestFirst)
+			switch e.Action {
+			case "commit", "commit_confirmed", "auto_rollback", "commit_confirm":
+				newestFirst = append(newestFirst, e)
+				return len(newestFirst) < limit
+			case "confirm_recovery_read_error":
+				revWindowBreaks[gapIdx] = true
+			case "config_sync":
+				revWindowBreaks[gapIdx] = true
+				gap := revSyncGaps[gapIdx]
+				if gap == nil {
+					gap = &syncGapSummary{}
+					revSyncGaps[gapIdx] = gap
+				}
+				gap.observeReverse(e.ConfigHash)
+			}
+			return true
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		n := len(newestFirst)
+		if n > 0 {
+			rows = make([]CommitHistoryRow, n)
+			activeHash := ""
+			applyGap := func(pos int) {
+				revIdx := n - pos
+				if revWindowBreaks[revIdx] {
+					windowBreaks[pos] = true
+				}
+				if gap := revSyncGaps[revIdx]; gap != nil && gap.present {
+					if gap.alwaysBarrier || activeHash == "" || gap.uniformHash != activeHash {
+						syncBoundary = pos
+					}
+					activeHash = gap.lastHash
+				}
+			}
+			applyGap(0)
+			for pos := 0; pos < n; pos++ {
+				e := newestFirst[n-1-pos]
+				rows[pos] = CommitHistoryRow{Entry: e, RollbackSlot: -1}
+				switch e.Action {
+				case "commit", "commit_confirmed", "auto_rollback":
+					activeHash = e.ConfigHash
+				}
+				applyGap(pos + 1)
+			}
 		}
 	}
 

@@ -170,12 +170,15 @@ func (s *Store) FirstCommitTeardownGeneration() string {
 // publication. Caller holds s.mu.
 func (s *Store) deferFirstCommitTeardownMarkerLocked(err error) {
 	s.confirmResolvePendingPersist = true
+	wasDegraded := s.persistDegraded
 	s.persistDegraded = true
-	s.journalLog(&JournalEntry{
-		Action:    "persist_error",
-		Detail:    fmt.Sprintf("persist FIRST-rollback teardown debt: %v", err),
-		Principal: "system:configstore",
-	})
+	if !wasDegraded {
+		s.journalLog(&JournalEntry{
+			Action:    "persist_error",
+			Detail:    fmt.Sprintf("persist FIRST-rollback teardown debt: %v", err),
+			Principal: "system:configstore",
+		})
+	}
 	slog.Error("failed to persist FIRST-rollback teardown debt; retaining confirm.json for retry",
 		"err", err, "issue", "#12155")
 	s.ensurePersistRetryLoopLocked()

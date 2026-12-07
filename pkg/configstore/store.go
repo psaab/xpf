@@ -1473,6 +1473,12 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	// the rollback-history decision; SyncApply still promotes, persists, and
 	// returns the compiled config so the caller retries every failed apply.
 	syncEquivalentToActive := config.ConfigTreesEquivalentForSync(s.active, tree)
+	if syncEquivalentToActive && s.active != nil {
+		// #19486: reuse the standing active tree's verified bcrypt hashes on
+		// equivalent legacy cleartext retries so repeated syncs do not re-salt
+		// s.active away from the logged config_sync / commit ConfigHash.
+		tree = s.active.Clone()
+	}
 
 	// #10826: lenient compilers hash a private expansion clone for runtime
 	// credentials, but SyncApply persists this source tree below. Hash the
@@ -1539,11 +1545,13 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 		s.history.Push(historyEntry)
 	}
 
-	// #19487: advance active metadata when sync installs a new generation,
-	// initializes a never-committed store, or materializes active.json over a
-	// #10297 absent-active store; an idempotent repeat sync (#12163) over an
-	// already-present committed active generation preserves its commit metadata.
-	if syncShiftedHistory || !s.everCommitted || s.activeAbsent {
+	// #19487 / #19486: advance active metadata and append a config_sync audit
+	// record when sync installs a new generation, initializes a never-committed
+	// store, or materializes active.json over a #10297 absent-active store; an
+	// idempotent repeat sync (#12163) over an already-present committed active
+	// generation preserves its commit metadata and avoids flooding the journal.
+	syncAdvancedGeneration := syncShiftedHistory || !s.everCommitted || s.activeAbsent
+	if syncAdvancedGeneration {
 		s.activeTimestamp = syncTime
 		s.activeComment = ""
 	}
@@ -1675,12 +1683,14 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 		}
 	}
 
-	s.journalLog(&JournalEntry{
-		Timestamp:  syncTime,
-		Action:     "config_sync",
-		ConfigHash: nextJournalHash,
-		Principal:  "system:cluster-sync",
-	})
+	if syncAdvancedGeneration {
+		s.journalLog(&JournalEntry{
+			Timestamp:  syncTime,
+			Action:     "config_sync",
+			ConfigHash: nextJournalHash,
+			Principal:  "system:cluster-sync",
+		})
+	}
 
 	// #15190: on a pre-rename writeActive failure the synced tree never
 	// landed, so writing the shifted slots now would bind

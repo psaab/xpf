@@ -1115,6 +1115,38 @@ func (j *Journal) Tail(limit int) ([]*Entry, error) {
 	return out, nil
 }
 
+// ScanReverse visits parsed entries across all owned journal segments from
+// newest to oldest, invoking visit for each entry and stopping early as soon
+// as visit returns false (#19486). Missing segments are tolerated as gaps;
+// symlinked or non-regular segments fail closed with an error. Like Tail,
+// ScanReverse holds j.mu across the scan and runs the one-time
+// permission-repair and legacy-payload scrub passes on first use; visit must
+// not call back into j.
+func (j *Journal) ScanReverse(visit func(*Entry) bool) error {
+	if visit == nil {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	j.migratePermsLocked()
+	scrubNormalized := j.scrubNormalized
+	j.scrubNormalized = false
+
+	keepGoing := true
+	for seg := 0; seg <= j.maxSegments && keepGoing; seg++ {
+		var err error
+		keepGoing, err = scanSegmentReverse(j.segmentPath(seg), func(e *Entry) bool {
+			renormScrubbedSchemaEntry(e, scrubNormalized)
+			return visit(e)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // renormScrubbedSchema restores Schema=0 on entries the #15143 scrub
 // normalized during this call. A legacy line carries no schema
 // marker; the scrub re-marshals it as a compact Entry, which stamps
@@ -1127,9 +1159,13 @@ func renormScrubbedSchema(entries []*Entry, scrubNormalized bool) {
 		return
 	}
 	for _, e := range entries {
-		if e != nil && e.Schema == SchemaV2 && e.ConfigHash == "" {
-			e.Schema = 0
-		}
+		renormScrubbedSchemaEntry(e, true)
+	}
+}
+
+func renormScrubbedSchemaEntry(e *Entry, scrubNormalized bool) {
+	if scrubNormalized && e != nil && e.Schema == SchemaV2 && e.ConfigHash == "" {
+		e.Schema = 0
 	}
 }
 
@@ -1202,6 +1238,25 @@ func tailSegment(path string, limit int) ([]*Entry, error) {
 	return tailScan(f, fi.Size(), limit)
 }
 
+// scanSegmentReverse visits entries from the END of one segment file, newest
+// first, stopping early if visit returns false. A missing segment yields
+// (true, nil).
+func scanSegmentReverse(path string, visit func(*Entry) bool) (bool, error) {
+	f, err := openSegmentNoFollow(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat journal segment: %w", err)
+	}
+	return scanReverse(f, fi.Size(), visit)
+}
+
 // openSegmentNoFollow opens a journal segment for reading without following a
 // symlinked final component (#9897 F-038) — the read-side twin of the
 // O_NOFOLLOW + IsRegular discipline appendLocked already enforces. Without it
@@ -1271,7 +1326,25 @@ func refuseSymlinkedSegment(path string) error {
 // across chunks. Split out on (io.ReaderAt, size) so tests can prove
 // boundedness with a counting reader.
 func tailScan(r io.ReaderAt, size int64, limit int) ([]*Entry, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	var entries []*Entry
+	_, err := scanReverse(r, size, func(e *Entry) bool {
+		entries = append(entries, e)
+		return len(entries) < limit
+	})
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// scanReverse visits newline-terminated JSON entries from the end of r,
+// newest first, reading backwards in readChunk-sized chunks and stopping as
+// soon as visit returns false. Returns whether scanning should continue into
+// older segments.
+func scanReverse(r io.ReaderAt, size int64, visit func(*Entry) bool) (bool, error) {
 	// pending holds the head fragment of the region processed so far:
 	// a (possibly partial) line whose beginning may still be in an
 	// earlier chunk, terminated by at most one '\n' at its end.
@@ -1280,8 +1353,9 @@ func tailScan(r io.ReaderAt, size int64, limit int) ([]*Entry, error) {
 	// maxTailLineBytes (AGY plan-r1 F4); its bytes are discarded until
 	// the scanner resyncs at the previous newline.
 	skipping := false
+	keepGoing := true
 	off := size
-	for off > 0 && len(entries) < limit {
+	for off > 0 && keepGoing {
 		n := int64(readChunk)
 		if off < n {
 			n = off
@@ -1289,7 +1363,7 @@ func tailScan(r io.ReaderAt, size int64, limit int) ([]*Entry, error) {
 		off -= n
 		chunk := make([]byte, n)
 		if _, err := r.ReadAt(chunk, off); err != nil {
-			return nil, fmt.Errorf("read journal segment: %w", err)
+			return false, fmt.Errorf("read journal segment: %w", err)
 		}
 		buf := chunk
 		if skipping {
@@ -1318,9 +1392,9 @@ func tailScan(r io.ReaderAt, size int64, limit int) ([]*Entry, error) {
 			complete := buf[nl+1:]
 			pending = buf[:nl+1] // head fragment incl. its terminating '\n'
 			lines := bytes.Split(complete, []byte{'\n'})
-			for i := len(lines) - 1; i >= 0 && len(entries) < limit; i-- {
+			for i := len(lines) - 1; i >= 0 && keepGoing; i-- {
 				if e := parseLine(lines[i]); e != nil {
-					entries = append(entries, e)
+					keepGoing = visit(e)
 				}
 			}
 		}
@@ -1336,12 +1410,12 @@ func tailScan(r io.ReaderAt, size int64, limit int) ([]*Entry, error) {
 	}
 	// Whatever is left runs from offset 0: the file's first line (or
 	// the whole file when it contains no newline at all).
-	if len(pending) > 0 && len(entries) < limit {
+	if len(pending) > 0 && keepGoing {
 		if e := parseLine(bytes.TrimSuffix(pending, []byte{'\n'})); e != nil {
-			entries = append(entries, e)
+			keepGoing = visit(e)
 		}
 	}
-	return entries, nil
+	return keepGoing, nil
 }
 
 // parseLine decodes one JSONL line; nil for blank or unparseable lines

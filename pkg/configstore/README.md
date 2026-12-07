@@ -2066,14 +2066,19 @@ owned by the `journal/` subpackage.
   file to its journal entry. Best-effort correlation only — slots
   shift every commit and only ~50 are kept.
 - **Bounded reads** — `ListCommitHistory(limit)` bounds MEMORY, not work
-  (#1896, #9898): `journal.Tail` reverse-scans segments newest-first in
-  64 KiB chunks and stops at `limit` entries, but sparse segments scan
-  whole (up to O(segment) I/O under the journal lock). Semantics
-  preserved from v1: last `limit` entries of ANY action, then filtered to
-  commit actions. `limit <= 0` reads everything subject to the 16 MiB
-  per-segment cap (over-cap refuses loudly, never partial). Line assembly
-  is capped at 16 MiB (corrupt newline-free content is skipped, not
-  buffered whole).
+  (#1896, #9898, #19486): when `limit > 0`, `journal.ScanReverse` reverse-scans
+  segments newest-first in 64 KiB chunks and stops once `limit` commit-family
+  rows (`commit`, `commit_confirmed`, `commit_confirm`, `auto_rollback`) have
+  been collected, skipping non-commit actions (`config_sync`, `persist_error`,
+  `system_action`, etc.) so non-commit bursts cannot starve `show system commit
+  history` while keeping `syncBoundary`/`windowBreaks` exact in O(limit) memory;
+  sparse segments still scan whole (up to O(segment) I/O under the journal
+  lock). `limit <= 0` reads everything via `journal.Tail(0)` subject to the
+  16 MiB per-segment cap (over-cap refuses loudly, never partial). Line assembly
+  is capped at 16 MiB (corrupt newline-free content is skipped, not buffered
+  whole). Identical HA `SyncApplyGated` retries over an already-present
+  committed generation do not append duplicate `config_sync` journal rows
+  (#19486).
 - **Detail cap (#4891)** — an operator-supplied commit description is
   bounded at `maxCommitDescriptionBytes` (4 KiB). `CommitWithDescription`
   rejects an over-cap comment with a clear error BEFORE persist/promote

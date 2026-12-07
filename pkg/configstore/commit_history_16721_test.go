@@ -561,9 +561,11 @@ func TestCommitHistoryLabelsEquivalentSync17748(t *testing.T) {
 	assertLabels17748(t, s)
 }
 
-// #17748 Tail(3) control: the sync-pushed generation between B and D
-// is absent from commit rows, and A is outside the bounded journal tail.
-// B must keep its actual retained slot 2 rather than being relabelled 1.
+// #17748 / #19486 bounded-window control: the sync-pushed generation between B
+// and D is absent from commit rows, and with limit=2 A is outside the bounded
+// commit window. B must keep its actual retained slot 2 rather than being
+// relabelled 1; with limit=3 the post-filter scan recovers all 3 commit rows
+// despite the interleaved config_sync.
 func TestCommitHistoryLabelsBoundedWindow17748(t *testing.T) {
 	s := newTestStore(t)
 	if err := s.EnterConfigure(); err != nil {
@@ -575,18 +577,28 @@ func TestCommitHistoryLabelsBoundedWindow17748(t *testing.T) {
 		t.Fatalf("SyncApply: %v", err)
 	}
 	commitHost16721(t, s, "four", "set-four")
-	rows, err := s.ListCommitHistoryRows(3)
+	rows, err := s.ListCommitHistoryRows(2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 2 {
-		t.Fatalf("tail window rows = %d, want 2 (config_sync is filtered)", len(rows))
+		t.Fatalf("bounded window rows(2) = %d, want 2", len(rows))
 	}
 	if got := slotOf16721(rows, "set-four"); got != 0 {
 		t.Errorf("#17748: slot(set-four) = %d, want 0", got)
 	}
 	if got := slotOf16721(rows, "set-two"); got != 2 {
 		t.Errorf("#17748: slot(set-two) = %d, want 2", got)
+	}
+	allThree, err := s.ListCommitHistoryRows(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allThree) != 3 {
+		t.Fatalf("#19486: post-filter rows(3) = %d, want 3 (config_sync must not consume a commit slot)", len(allThree))
+	}
+	if got := slotOf16721(allThree, "set-one"); got != 3 {
+		t.Errorf("#17748: slot(set-one) = %d, want 3", got)
 	}
 	assertLabels17748(t, s)
 	if err := s.Rollback(2); err != nil {

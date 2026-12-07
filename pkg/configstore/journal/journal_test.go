@@ -1005,3 +1005,218 @@ loop:
 		}
 	}
 }
+
+// TestScanReverseEarlyStopAndMultiSegment19486 verifies that ScanReverse
+// visits entries newest-first across rotated segments, stops early without
+// opening older segments when visit returns false, tolerates missing segment
+// gaps (.1 absent while .2 exists), refuses symlinked segments when reached,
+// and runs the one-time permission repair and #15143 legacy-payload scrub
+// (preserving Schema=0 on first view, SchemaV2 on subsequent views).
+func TestScanReverseEarlyStopAndMultiSegment19486(t *testing.T) {
+	t.Run("early stop across rotated segments and symlink boundary", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".config.journal")
+		// 512 B per segment x 3 segments (~1.5 KiB) retains all 12 entries
+		// (~1.2 KiB total) while forcing rotation across at least 2 segments.
+		j := New(path, WithMaxSegmentBytes(512), WithMaxSegments(2))
+
+		for i := range 12 {
+			action := "persist_error"
+			if i == 1 || i == 6 || i == 11 {
+				action = "commit"
+			}
+			if err := j.Log(&Entry{Action: action, Detail: fmt.Sprintf("e%02d", i)}); err != nil {
+				t.Fatalf("Log %d: %v", i, err)
+			}
+		}
+		if _, err := os.Stat(path + ".1"); err != nil {
+			t.Fatalf("premise: expected rotated segment .1 to exist: %v", err)
+		}
+
+		// Collect up to 2 commits across rotated segments and stop early.
+		var commits []string
+		visited := 0
+		if err := j.ScanReverse(func(e *Entry) bool {
+			visited++
+			if e.Action == "commit" {
+				commits = append(commits, e.Detail)
+				return len(commits) < 2
+			}
+			return true
+		}); err != nil {
+			t.Fatalf("ScanReverse: %v", err)
+		}
+		if len(commits) != 2 || commits[0] != "e11" || commits[1] != "e06" {
+			t.Fatalf("commits = %v, want [e11 e06]", commits)
+		}
+		all, err := j.Tail(0)
+		if err != nil {
+			t.Fatalf("Tail(0): %v", err)
+		}
+		if len(all) != 12 {
+			t.Fatalf("premise: retained entries = %d, want 12", len(all))
+		}
+		if visited >= len(all) {
+			t.Fatalf("ScanReverse visited %d of %d retained entries; expected early stop before oldest entries", visited, len(all))
+		}
+
+		// Replace .1 with a symlink: stopping on the first entry in .0 must
+		// succeed (proving .1 is never opened), while scanning into .1 must
+		// fail closed with an error.
+		seg1 := path + ".1"
+		target := filepath.Join(dir, "other.journal")
+		if err := os.WriteFile(target, []byte(`{"v":2,"action":"commit","detail":"spoof"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(seg1)
+		if err := os.Symlink(target, seg1); err != nil {
+			t.Fatal(err)
+		}
+		earlyCount := 0
+		if err := j.ScanReverse(func(*Entry) bool {
+			earlyCount++
+			return false
+		}); err != nil {
+			t.Fatalf("ScanReverse early stop on segment .0 failed (opened symlinked .1?): %v", err)
+		}
+		if earlyCount != 1 {
+			t.Fatalf("early stop visited %d entries, want 1", earlyCount)
+		}
+		if err := j.ScanReverse(func(*Entry) bool { return true }); err == nil {
+			t.Fatal("ScanReverse over symlinked segment succeeded; want refusal error")
+		}
+	})
+
+	t.Run("missing middle segment gap still scans older segments", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".config.journal")
+		j := New(path, WithMaxSegmentBytes(256), WithMaxSegments(2))
+
+		// Write enough entries to populate .0, .1, and .2.
+		for i := range 9 {
+			if err := j.Log(&Entry{Action: "commit", Detail: fmt.Sprintf("g%02d", i)}); err != nil {
+				t.Fatalf("Log %d: %v", i, err)
+			}
+		}
+		for _, seg := range []string{path, path + ".1", path + ".2"} {
+			if _, err := os.Stat(seg); err != nil {
+				t.Fatalf("premise: expected segment %s to exist: %v", seg, err)
+			}
+		}
+		seg0Entries, err := tailSegment(path, 100)
+		if err != nil || len(seg0Entries) == 0 {
+			t.Fatalf("premise: tailSegment(.0) = (%d, %v)", len(seg0Entries), err)
+		}
+		seg2Entries, err := tailSegment(path+".2", 100)
+		if err != nil || len(seg2Entries) == 0 {
+			t.Fatalf("premise: tailSegment(.2) = (%d, %v)", len(seg2Entries), err)
+		}
+
+		// Delete .1 to create a mid-rotation gap; ScanReverse must still visit
+		// .0 then .2 in newest-first order (RED if os.IsNotExist stops scanning).
+		if err := os.Remove(path + ".1"); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		if err := j.ScanReverse(func(e *Entry) bool {
+			got = append(got, e.Detail)
+			return true
+		}); err != nil {
+			t.Fatalf("ScanReverse across missing .1: %v", err)
+		}
+		want := make([]string, 0, len(seg0Entries)+len(seg2Entries))
+		for _, e := range seg0Entries {
+			want = append(want, e.Detail)
+		}
+		for _, e := range seg2Entries {
+			want = append(want, e.Detail)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("ScanReverse across gap = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("ScanReverse[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	t.Run("first-use ScanReverse scrubs legacy v1 secrets, repairs perms, and renorms schema", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".config.journal")
+		const secretCanary = "legacy-scanreverse-secret-19486"
+		ts1 := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+		ts2 := time.Date(2026, 2, 1, 10, 5, 0, 0, time.UTC).Format(time.RFC3339Nano)
+		ts3 := time.Date(2026, 2, 1, 10, 10, 0, 0, time.UTC).Format(time.RFC3339Nano)
+		// Mix: (1) pure legacy v1 line (no "v", secret payload), (2) v2-marked
+		// line without config_hash (exercises first-view renormScrubbedSchemaEntry
+		// -> Schema=0 on first ScanReverse, SchemaV2 on second), (3) modern v2
+		// line with config_hash (stays SchemaV2 on both views).
+		legacy := fmt.Sprintf(
+			`{"timestamp":%q,"action":"commit","detail":"old-v1","before":null,"after":{"Secret":%q}}`+"\n"+
+				`{"v":2,"timestamp":%q,"action":"commit","detail":"renorm-target","before":null,"after":{"Secret":%q}}`+"\n"+
+				`{"v":2,"timestamp":%q,"action":"commit","detail":"modern-v2","config_hash":"abc123"}`+"\n",
+			ts1, secretCanary, ts2, secretCanary, ts3,
+		)
+		if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		j := New(path)
+		var first []*Entry
+		if err := j.ScanReverse(func(e *Entry) bool {
+			first = append(first, e)
+			return true
+		}); err != nil {
+			t.Fatalf("first ScanReverse: %v", err)
+		}
+		if len(first) != 3 || first[0].Detail != "modern-v2" || first[1].Detail != "renorm-target" || first[2].Detail != "old-v1" {
+			t.Fatalf("first ScanReverse entries = %+v, want [modern-v2 renorm-target old-v1]", first)
+		}
+		if first[0].Schema != SchemaV2 || first[0].ConfigHash != "abc123" {
+			t.Errorf("first[0] modern-v2 = (Schema=%d ConfigHash=%q), want (%d, abc123)", first[0].Schema, first[0].ConfigHash, SchemaV2)
+		}
+		if first[1].Schema != 0 {
+			t.Errorf("first[1] renorm-target Schema = %d, want 0 (first-view renorm after scrub)", first[1].Schema)
+		}
+		if first[2].Schema != 0 {
+			t.Errorf("first[2] old-v1 Schema = %d, want 0", first[2].Schema)
+		}
+
+		// On-disk file must be scrubbed of secrets and tightened to 0600.
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Errorf("journal perms after first-use ScanReverse = %04o, want 0600", perm)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), secretCanary) || strings.Contains(string(raw), `"after"`) {
+			t.Fatalf("legacy payload/secret survived first-use ScanReverse scrub:\n%s", raw)
+		}
+
+		// Second ScanReverse sees scrubNormalized cleared: renorm-target now
+		// reads its persisted SchemaV2 while old-v1 stays 0 and modern-v2 stays SchemaV2.
+		var second []*Entry
+		if err := j.ScanReverse(func(e *Entry) bool {
+			second = append(second, e)
+			return true
+		}); err != nil {
+			t.Fatalf("second ScanReverse: %v", err)
+		}
+		if len(second) != 3 {
+			t.Fatalf("second ScanReverse len = %d, want 3", len(second))
+		}
+		if second[0].Schema != SchemaV2 || second[1].Schema != SchemaV2 || second[2].Schema != 0 {
+			t.Errorf("second ScanReverse schemas = [%d %d %d], want [%d %d 0]",
+				second[0].Schema, second[1].Schema, second[2].Schema, SchemaV2, SchemaV2)
+		}
+	})
+}

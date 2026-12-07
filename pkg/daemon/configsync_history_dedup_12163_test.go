@@ -10,21 +10,49 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore/journal"
 )
 
 // TestPersistentConfigSyncNACKPreservesDistinctHistory12163 drives the real
 // handleConfigSync -> syncAndApply path with a persistent apply failure and a
 // legacy cleartext API-auth payload. Each failed attempt promotes the peer
 // config but leaves ActiveApplied false, so the next identical delivery must
-// retry apply without evicting distinct rollback targets.
+// retry apply without evicting distinct rollback targets or flooding the
+// config journal with duplicate config_sync rows (#12163, #19486).
 func TestPersistentConfigSyncNACKPreservesDistinctHistory12163(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.db")
 	store := newConfigStore(t, configPath)
-	for _, host := range []string{"history-a-12163", "history-b-12163"} {
-		text := renderSyncedConfigText(t, "system host-name "+host)
-		if _, err := store.SyncApply(text, nil); err != nil {
-			t.Fatalf("SyncApply seed %s: %v", host, err)
+	// Seed one local commit (so show system commit history has a real commit
+	// row to retain across 60 NACK retries, #19486) followed by one synced
+	// generation.
+	if err := store.EnterConfigure(); err != nil {
+		t.Fatalf("EnterConfigure: %v", err)
+	}
+	if err := store.SetFromInput("system host-name history-a-12163"); err != nil {
+		t.Fatalf("SetFromInput seed a: %v", err)
+	}
+	if _, err := store.CommitWithDescription("seed-local-commit-19486"); err != nil {
+		t.Fatalf("CommitWithDescription seed a: %v", err)
+	}
+	store.ExitConfigure()
+	if _, err := store.SyncApply(renderSyncedConfigText(t, "system host-name history-b-12163"), nil); err != nil {
+		t.Fatalf("SyncApply seed b: %v", err)
+	}
+
+	countConfigSyncJournal := func(t *testing.T) int {
+		t.Helper()
+		j := journal.New(filepath.Join(filepath.Dir(configPath), ".config.journal"))
+		entries, err := j.Tail(0)
+		if err != nil {
+			t.Fatalf("journal.Tail(0): %v", err)
 		}
+		n := 0
+		for _, e := range entries {
+			if e != nil && e.Action == "config_sync" {
+				n++
+			}
+		}
+		return n
 	}
 
 	var applyCalls int
@@ -81,6 +109,21 @@ func TestPersistentConfigSyncNACKPreservesDistinctHistory12163(t *testing.T) {
 	}
 	if activeText := store.ShowActive(); strings.Contains(activeText, "correct-horse-battery") {
 		t.Fatalf("legacy cleartext credential was persisted in active config:\n%s", activeText)
+	}
+
+	// #19486: 60 identical failed-apply retries must append at most ONE
+	// config_sync journal entry for history-c (total 2: history-b + history-c),
+	// never 60, and show system commit history must stay non-empty with the
+	// local commit retaining its true rollback slot (slot 2).
+	if got := countConfigSyncJournal(t); got != 2 {
+		t.Fatalf("config_sync journal entries after %d persistent NACKs = %d, want 2 (1 seed + 1 for history-c)", retries, got)
+	}
+	rows, err := store.ListCommitHistoryRows(50)
+	if err != nil {
+		t.Fatalf("ListCommitHistoryRows(50) after %d NACKs: %v", retries, err)
+	}
+	if len(rows) != 1 || rows[0].Entry.Detail != "seed-local-commit-19486" || rows[0].RollbackSlot != 2 {
+		t.Fatalf("ListCommitHistoryRows(50) after %d NACKs = %+v, want 1 row (seed-local-commit-19486, slot 2)", retries, rows)
 	}
 
 	activeDB, err := os.ReadFile(filepath.Join(filepath.Dir(configPath), ".configdb", "active.json"))
@@ -140,5 +183,10 @@ func TestPersistentConfigSyncNACKPreservesDistinctHistory12163(t *testing.T) {
 	if entries[0] == nil || entries[0].Config == nil ||
 		!strings.Contains(entries[0].Config.Format(), "history-c-12163") {
 		t.Fatal("distinct non-credential change did not retain the previous active config at the history head")
+	}
+	// Each genuinely distinct sync (changedSecretText + otherText) appends its
+	// own config_sync audit row (2 -> 4).
+	if got := countConfigSyncJournal(t); got != 4 {
+		t.Fatalf("config_sync journal entries after 2 distinct syncs = %d, want 4", got)
 	}
 }

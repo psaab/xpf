@@ -1724,16 +1724,22 @@ func (s *Store) ConfirmRemovalDegraded() bool {
 func (s *Store) noteActivePersistFailureLocked(action string, err error) {
 	slog.Error("active config persist failed — running config is not durable; restart would load stale config",
 		"action", action, "err", err, "issue", "#1799")
+	wasDegraded := s.persistDegraded
 	s.persistDegraded = true
 	// The retry loop re-writes s.active with the marker last requested by the
 	// failing path. Callers that need the never-committed marker (Item 1b)
 	// set s.persistMarkerCommitted=false BEFORE invoking this; all other
 	// paths leave it at the default true.
-	s.journalLog(&JournalEntry{
-		Action:    "persist_error",
-		Detail:    fmt.Sprintf("%s: write active config failed: %v", action, err),
-		Principal: "system:configstore",
-	})
+	// #19486: edge-trigger persist_error on transition into persistDegraded
+	// (matching rollback_persist_error / archive_persist_error) so repeated
+	// HA retries during a persistent disk fault do not flood the journal.
+	if !wasDegraded {
+		s.journalLog(&JournalEntry{
+			Action:    "persist_error",
+			Detail:    fmt.Sprintf("%s: write active config failed: %v", action, err),
+			Principal: "system:configstore",
+		})
+	}
 	s.ensurePersistRetryLoopLocked()
 }
 
