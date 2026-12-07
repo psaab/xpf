@@ -82,7 +82,7 @@ func New() (*Manager, error) {
 	// cycle: BindInterfaceToVRF takes no lock); vrf is constructed first.
 	m.tunnel = &tunnelManager{ops: h, vrfBinder: m.vrf, keepalives: make(map[string]*keepaliveRunner)}
 	m.xfrm = &xfrmManager{ops: h}
-	m.nextTbl = &nextTableManager{ops: dscpRuleOps{h}, mainRoutes: importMainLearnedRoutes}
+	m.nextTbl = &nextTableManager{ops: dscpRuleOps{h}, learnedRoutes: ImportLearnedRoutes}
 	m.ribGroup = &ribGroupManager{ops: dscpRuleOps{h}}
 	m.pbr = &pbrManager{ops: dscpRuleOps{h}}
 	m.probePin = &probePinManager{ops: h}
@@ -280,13 +280,44 @@ func (m *Manager) ApplyNextTableRules(routes []*config.StaticRoute, instances []
 
 // RefreshNextTableCarveouts reconciles ONLY the main-table exception band of
 // the next-table rules against the current config plus the live main-table
-// dump (#17971). Target lookups and miss shadows are left installed; the
-// daemon route listener calls this on its coalesced actuation so learned
-// main routes appearing or withdrawing between commits converge the
-// exception band without a full leak reinstall. The arguments mirror
-// ApplyNextTableRules.
+// dump (#17971, #19426). Target lookups and miss shadows are left installed;
+// zero-leak configs short-circuit with zero netlink calls.
 func (m *Manager) RefreshNextTableCarveouts(routes []*config.StaticRoute, instances []*config.RoutingInstanceConfig, ingressIfaces []string) error {
 	return m.nextTbl.RefreshCarveouts(routes, instances, ingressIfaces)
+}
+
+// PrepareNextTableCarveouts performs the read-only live main-table dump and
+// derives the bounded desired carve-out set without mutating kernel rules
+// (#19426), allowing callers to run the dump outside applySem before
+// reconciling under applySem via ReconcilePreparedNextTableCarveouts.
+func (m *Manager) PrepareNextTableCarveouts(routes []*config.StaticRoute, instances []*config.RoutingInstanceConfig, ingressIfaces []string) (PreparedNextTableCarveouts, error) {
+	return m.nextTbl.PrepareCarveouts(routes, instances, ingressIfaces)
+}
+
+// ReconcilePreparedNextTableCarveouts converges the kernel's slot-0 main-table
+// carve-out band to a precomputed plan using make-before-break differential
+// reconciliation (#19426).
+func (m *Manager) ReconcilePreparedNextTableCarveouts(prepared PreparedNextTableCarveouts) error {
+	return m.nextTbl.ReconcilePreparedCarveouts(prepared)
+}
+
+// NextTableCarveoutsMayExist reports whether any main-table carve-out rule may
+// still be installed in the kernel (#19426).
+func (m *Manager) NextTableCarveoutsMayExist() bool {
+	if m == nil || m.nextTbl == nil {
+		return false
+	}
+	return m.nextTbl.CarveoutsMayExist()
+}
+
+// NextTableLearnedCapShedKey returns the canonical #8355 shed-group key that
+// the last applied next-table carve-out reconciliation converged against
+// (#19426).
+func (m *Manager) NextTableLearnedCapShedKey() string {
+	if m == nil || m.nextTbl == nil {
+		return ""
+	}
+	return m.nextTbl.LastLearnedCapShedKey()
 }
 
 // ApplyRibGroupRules creates ip rules implementing rib-group route leaking.

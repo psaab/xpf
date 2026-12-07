@@ -58,6 +58,17 @@ func NewManagerWithRuleOpsForTest(ops ruleOps) *Manager {
 	return m
 }
 
+// NewManagerWithRuleAndMainRoutesForTest builds a *Manager like
+// NewManagerWithRuleOpsForTest while also wiring the live main-table dump seam
+// used by dynamic next-table carve-outs (#19426), so cross-package tests in
+// pkg/daemon can hermetically verify out-of-applySem carve-out preparation and
+// differential reconciliation without netlink.
+func NewManagerWithRuleAndMainRoutesForTest(ops ruleOps, mainRoutes func() ([]LearnedRoute, error)) *Manager {
+	m := NewManagerWithRuleOpsForTest(ops)
+	m.nextTbl.mainRoutes = mainRoutes
+	return m
+}
+
 // NewManagerWithRouteListerForTest builds a *Manager whose route-read domain
 // (routeReader) is backed by the supplied routeLister instead of a live
 // *netlink.Handle. It exists so tests in dependent packages (e.g. pkg/grpcapi)

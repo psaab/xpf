@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/psaab/xpf/pkg/coalesce"
 	"github.com/psaab/xpf/pkg/config"
@@ -73,6 +74,7 @@ func routeEventWarrantsRefresh(tableID int, importedTableIDs []int) bool {
 // markRouteListenerImmediately preserves keepalive liveness changes even if a
 // transition races listener startup.
 func (d *Daemon) markRouteListenerImmediately() {
+	d.routeListenerCarveoutDirty.Store(true)
 	if loop := d.routeListenerLoop.Load(); loop != nil {
 		loop.MarkImmediately()
 		return
@@ -117,12 +119,35 @@ func (d *Daemon) routeListener(ctx context.Context, loop *coalesce.Loop) {
 			if !routeEventWarrantsRefresh(upd.Route.Table, d.importedRouteTableIDs()) {
 				return
 			}
+			if !d.routeListenerCarveoutDirty.Load() && d.routeUpdateAffectsCarveouts(upd) {
+				d.routeListenerCarveoutDirty.Store(true)
+			}
 			// MARK only. The publish is the coalescer's decision, never this
 			// goroutine's — see the per-event note above.
 			d.routeListenerMarks.Add(1)
 			loop.Mark()
 		},
 	}.Run(ctx)
+}
+
+// routeUpdateAffectsCarveouts reports whether a kernel route update can add,
+// change, or withdraw a next-table main-table carve-out under the active
+// config (#19426). Non-main tables, nil/default destinations, zero-leak
+// configs, and prefixes outside every admitted leak prefix return false; table
+// and destination guards run first to avoid ActiveConfig and slice allocations
+// on the nlWatch hot path.
+func (d *Daemon) routeUpdateAffectsCarveouts(upd netlink.RouteUpdate) bool {
+	if d == nil || d.store == nil || upd.Route.Table != unix.RT_TABLE_MAIN || upd.Route.Dst == nil {
+		return false
+	}
+	cfg := d.store.ActiveConfig()
+	if !hasConfiguredNextTableRoute(cfg) {
+		return false
+	}
+	routes, ingressIfaces := nextTableApplyInputs(cfg)
+	return routing.RouteUpdateAffectsNextTableCarveouts(
+		routes, cfg.RoutingInstances, ingressIfaces,
+		upd.Route.Table, upd.Route.Family, upd.Route.Dst)
 }
 
 // routeListenerCatchUp marks the coalescer for a post-gap refresh.
@@ -134,6 +159,7 @@ func (d *Daemon) routeListenerCatchUp(loop *coalesce.Loop) {
 	if loop == nil {
 		return
 	}
+	d.routeListenerCarveoutDirty.Store(true)
 	loop.Mark()
 }
 
@@ -174,6 +200,7 @@ func (d *Daemon) routeListenerErrorCallback(loop *coalesce.Loop) func(error) {
 		// nlWatch already logs the receive error under watcher=route;
 		// this callback's job is the counter + the refresh mark.
 		d.routeListenerErrors.Add(1)
+		d.routeListenerCarveoutDirty.Store(true)
 		loop.Mark()
 	}
 }
@@ -194,6 +221,35 @@ func (d *Daemon) importedRouteTableIDs() []int {
 	return routing.LearnedRouteTableIDs(instance)
 }
 
+// learnedRouteCapShedReporter is the optional surface implemented by
+// *dpuserspace.Manager exposing the canonical #8355 shed-group key from its
+// most recent route snapshot build (#19426). known is false until the helper
+// publisher has actually evaluated a route snapshot.
+type learnedRouteCapShedReporter interface {
+	LearnedRouteCapShedKey() (key string, known bool)
+}
+
+// learnedCapShedParityDiverged reports whether a live helper route snapshot
+// and the next-table carve-out reconciler disagree on the #8355 shed-group set
+// (#19426). Returns false when the helper has not yet evaluated a route
+// snapshot (!known) or when cfg admits zero next-table leaks, preventing retry
+// storms when either plane did not evaluate the #8355 cap.
+func (d *Daemon) learnedCapShedParityDiverged(cfg *config.Config, pub routeOverlayPublisher) bool {
+	if d.routing == nil || !hasConfiguredNextTableRoute(cfg) {
+		return false
+	}
+	rep, ok := pub.(learnedRouteCapShedReporter)
+	if !ok {
+		return false
+	}
+	helperKey, known := rep.LearnedRouteCapShedKey()
+	if !known || helperKey == d.routing.NextTableLearnedCapShedKey() {
+		return false
+	}
+	routes, ingressIfaces := nextTableApplyInputs(cfg)
+	return routing.HasAdmittedNextTableLeaks(routes, cfg.RoutingInstances, ingressIfaces)
+}
+
 // actuateLearnedRouteRefresh republishes a routes-only snapshot so the helper
 // FIB picks up learned kernel routes and committed tunnel keepalive transitions.
 //
@@ -206,7 +262,45 @@ func (d *Daemon) importedRouteTableIDs() []int {
 // state dirty and the loop retries on the next throttle-paced sweep rather
 // than losing the event.
 func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+
+	// #19426: perform the read-only live learned-route dump and bounded
+	// carve-out derivation OUTSIDE applySem so large routing tables never
+	// starve HA transfer pre-activation's 500ms applySem wait budget. Only the
+	// fast O(delta) rule reconciliation runs under applySem; zero-leak steady
+	// state and non-overlapping refreshes skip both dump and rule list.
+	listenerActive := d.routeListenerLoop.Load() != nil
+	carveoutDirty := !listenerActive || d.routeListenerCarveoutDirty.Swap(false)
+	prepEpoch := d.routingApplyEpoch.Load()
+	var preparedCarveouts routing.PreparedNextTableCarveouts
+	var preparedCfg *config.Config
+	if carveoutDirty && d.routing != nil && d.store != nil {
+		if preCfg := d.store.ActiveConfig(); preCfg != nil {
+			if hasConfiguredNextTableRoute(preCfg) {
+				routes, ingressIfaces := nextTableApplyInputs(preCfg)
+				prep, err := d.routing.PrepareNextTableCarveouts(routes, preCfg.RoutingInstances, ingressIfaces)
+				if err != nil {
+					d.routeListenerCarveoutDirty.Store(true)
+					slog.Warn("route listener: next-table carve-out prepare failed — staying dirty for retry",
+						"err", err)
+					return false
+				}
+				preparedCarveouts = prep
+				preparedCfg = preCfg
+			} else if d.routing.NextTableCarveoutsMayExist() {
+				// Zero-leak transition with lingering carve-outs: schedule a
+				// zero-desired teardown under applySem without dumping routes.
+				preparedCfg = preCfg
+			}
+		}
+	}
+
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
+		if carveoutDirty {
+			d.routeListenerCarveoutDirty.Store(true)
+		}
 		return false
 	}
 	defer d.applySem.Release(1)
@@ -217,18 +311,23 @@ func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
 		// will publish anyway. Converged.
 		return true
 	}
-	// #17971: the same kernel route churn that stales the helper FIB also
-	// stales the next-table main-table exception band — a learned main route
-	// more specific than a leak prefix needs a slot-0 carve-out, and a
-	// withdrawn one leaves a stale exception behind. Reconcile that band
-	// from the live main-table dump BEFORE republishing, so the helper
-	// snapshot and the kernel rule state converge together. A failure keeps
-	// the coalescer dirty: the carve-out band is a forwarding instruction,
-	// and silently accepting a stale one here would re-create the
-	// kernel/helper divergence this refresh exists to close.
-	if err := d.refreshNextTableCarveouts(cfg); err != nil {
-		slog.Warn("route listener: next-table carve-out refresh failed — staying dirty for retry",
-			"err", err)
+	// #17971 / #19426: converge the next-table main-table exception band
+	// differentially BEFORE republishing the helper FIB snapshot. If a commit
+	// or policy-rule re-apply ran while the read-only dump executed outside
+	// applySem, stay dirty so the next sweep prepares against the new state.
+	if preparedCfg != nil {
+		if cfg != preparedCfg || d.routingApplyEpoch.Load() != prepEpoch {
+			d.routeListenerCarveoutDirty.Store(true)
+			return false
+		}
+		if err := d.routing.ReconcilePreparedNextTableCarveouts(preparedCarveouts); err != nil {
+			d.routeListenerCarveoutDirty.Store(true)
+			slog.Warn("route listener: next-table carve-out refresh failed — staying dirty for retry",
+				"err", err)
+			return false
+		}
+	} else if carveoutDirty && d.routing != nil && (hasConfiguredNextTableRoute(cfg) || d.routing.NextTableCarveoutsMayExist()) {
+		d.routeListenerCarveoutDirty.Store(true)
 		return false
 	}
 	pub, ok := d.dataplane().(routeOverlayPublisher)
@@ -251,7 +350,12 @@ func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
 	}
 	if !published && !d.pendingFIBBump {
 		// Duplicate-skip: the helper routes did not move and no earlier
-		// generation bump is still owed.
+		// generation bump is still owed. Still check for #8355 shed-state
+		// parity in case a prior helper snapshot crossed the cap.
+		if d.learnedCapShedParityDiverged(cfg, pub) {
+			d.routeListenerCarveoutDirty.Store(true)
+			return false
+		}
 		return true
 	}
 	if _, err := pub.BumpFIBGeneration(); err != nil {
@@ -263,6 +367,14 @@ func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
 	d.pendingFIBBump = false
 	if !published {
 		slog.Info("route listener: retried FIB generation bump after earlier failure")
+	}
+	// #19426: if outside-leak or VRF route events caused the helper FIB to
+	// cross the #8355 learned-route cap in either direction (or change which
+	// groups are shed), arm a follow-up carve-out refresh so kernel carve-outs
+	// converge to the identical shed-group state on the next coalesced sweep.
+	if d.learnedCapShedParityDiverged(cfg, pub) {
+		d.routeListenerCarveoutDirty.Store(true)
+		return false
 	}
 	return true
 }

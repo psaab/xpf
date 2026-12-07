@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/config"
@@ -94,12 +96,29 @@ const (
 // seam; it reconciles against live kernel ip-rule state.
 type nextTableManager struct {
 	ops ruleOps
-	// mainRoutes dumps the live main-table routes the learned-route
-	// importer adopts (#17971). Nil means the dynamic carve-out leg is
-	// unavailable: only configured-static main exceptions are derived. The
-	// production Manager (routing.New) always wires it; nil occurs only in
-	// partial test constructions that do not exercise the dynamic leg.
+	// mainRoutes dumps live main-table learned routes when explicitly wired by
+	// tests (#17971). When nil, learnedRoutes is consulted with the full
+	// LearnedRouteTableIDs(instanceTableIDs) set for #8355 cross-table parity.
 	mainRoutes func() ([]LearnedRoute, error)
+	// learnedRoutes dumps all imported routing tables (main + routing
+	// instances) so CapLearnedRouteGroups evaluates the exact same combined
+	// table set as the helper FIB snapshot (#19426). Wired to
+	// ImportLearnedRoutes by routing.New().
+	learnedRoutes func(tableIDs []int) ([]LearnedRoute, error)
+	// learnedRouteCap overrides DefaultLearnedRouteCap when positive (#19426).
+	learnedRouteCap int
+	// maxDynamicCarveoutsPerFam overrides
+	// MaxNextTableDynamicCarveoutRulesPerFamily when positive (#19426).
+	maxDynamicCarveoutsPerFam int
+	// carveoutsMayExist tracks whether any main-table carve-out rule may still
+	// exist in the kernel so a transition to zero admitted leaks tears down
+	// stale carve-outs before enabling the zero-netlink fast path (#19426).
+	carveoutsMayExist atomic.Bool
+	// capStateMu guards lastLearnedCapShedKey and lastWarnedCapState for
+	// edge-triggered warning deduplication and #8355 cap-crossing detection.
+	capStateMu            sync.Mutex
+	lastLearnedCapShedKey string
+	lastWarnedCapState    dynamicCarveoutWarnState
 }
 
 // Apply creates Linux policy routing rules (ip rule) for static routes
@@ -337,9 +356,11 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 		definedInstances[name] = struct{}{}
 	}
 	admittedLeakRoutes := nextTableAdmittedRoutes(installedLeakRoutes, tableIDs, len(ingressIfaces))
-	if err := n.reconcileMainCarveouts(routes, admittedLeakRoutes, definedInstances, ingressIfaces); err != nil {
-		errs = append(errs, err)
-		return errors.Join(errs...)
+	if len(admittedLeakRoutes) > 0 {
+		if err := n.reconcileMainCarveoutsForInstances(routes, admittedLeakRoutes, instances, definedInstances, ingressIfaces); err != nil {
+			errs = append(errs, err)
+			return errors.Join(errs...)
+		}
 	}
 
 	return errors.Join(errs...)
@@ -736,6 +757,12 @@ func (n *nextTableManager) clear() error {
 					"delete stale next-table rule prio %d: %w", r.Priority, delErr))
 			}
 		}
+	}
+	if len(errs) == 0 {
+		n.carveoutsMayExist.Store(false)
+		n.resetCarveoutCapState()
+	} else {
+		n.carveoutsMayExist.Store(true)
 	}
 	return errors.Join(errs...)
 }

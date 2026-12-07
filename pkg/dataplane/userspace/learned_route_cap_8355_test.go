@@ -55,6 +55,110 @@ func TestLearnedRouteCapIsDerivedFromTheDeadline8355(t *testing.T) {
 	}
 }
 
+// TestLearnedRouteCapMatchesRoutingDefault19426 pins parity between the
+// deadline-derived helper FIB cap and routing.DefaultLearnedRouteCap so the
+// kernel dynamic carve-out leg (#19426) never drifts from #8355's threshold.
+func TestLearnedRouteCapMatchesRoutingDefault19426(t *testing.T) {
+	if got, want := routing.DefaultLearnedRouteCap, maxLearnedRoutes(); got != want {
+		t.Fatalf("routing.DefaultLearnedRouteCap = %d, want maxLearnedRoutes() = %d", got, want)
+	}
+}
+
+// TestManagerLearnedRouteCapShedKey19426 pins (*Manager).LearnedRouteCapShedKey
+// across unknown startup, retained-without-snapshot no-op, uncapped, multi-group
+// capped (canonical count-invariant ordering matching LearnedRouteQuotaGroupsKey),
+// and return to uncapped (#19426).
+func TestManagerLearnedRouteCapShedKey19426(t *testing.T) {
+	var nilMgr *Manager
+	if key, known := nilMgr.LearnedRouteCapShedKey(); key != "" || known {
+		t.Fatalf("nil Manager LearnedRouteCapShedKey = (%q, %v), want (\"\", false)", key, known)
+	}
+
+	m := &Manager{}
+	if key, known := m.LearnedRouteCapShedKey(); key != "" || known {
+		t.Fatalf("fresh Manager LearnedRouteCapShedKey = (%q, %v), want (\"\", false)", key, known)
+	}
+
+	// PublishRouteOverlaySnapshotOutcome with m.lastSnapshot == nil does not
+	// evaluate routes and must leave known == false (Trap B).
+	outcome, err := m.PublishRouteOverlaySnapshotOutcome(&config.Config{}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("PublishRouteOverlaySnapshotOutcome(no snapshot): %v", err)
+	}
+	if outcome != RouteOverlayRetained {
+		t.Fatalf("outcome = %v, want RouteOverlayRetained", outcome)
+	}
+	if key, known := m.LearnedRouteCapShedKey(); key != "" || known {
+		t.Fatalf("after no-snapshot overlay call: LearnedRouteCapShedKey = (%q, %v), want (\"\", false)", key, known)
+	}
+
+	// Uncapped build records ("", true).
+	underRoutes := []routing.LearnedRoute{
+		{TableID: 254, Family: unix.AF_INET, Protocol: "ospf", Destination: "10.0.0.0/24", NextHops: []string{"192.0.2.1"}},
+	}
+	if _, capped := capLearnedRouteGroups(underRoutes); capped {
+		t.Fatal("1-route set unexpectedly capped")
+	}
+	m.mu.Lock()
+	m.recordLearnedRouteCapShedKeyLocked(false)
+	m.mu.Unlock()
+	if key, known := m.LearnedRouteCapShedKey(); key != "" || !known {
+		t.Fatalf("uncapped LearnedRouteCapShedKey = (%q, %v), want (\"\", true)", key, known)
+	}
+
+	// Multi-group over-cap build: both (254, AF_INET, bgp) and (254, AF_INET6, bgp)
+	// exceed limit on their own; verify canonical order is count-invariant and
+	// matches routing.LearnedRouteQuotaGroupsKey.
+	limit := maxLearnedRoutes()
+	mkMultiOver := func(v4Count, v6Count int) []routing.LearnedRoute {
+		out := make([]routing.LearnedRoute, 0, v4Count+v6Count)
+		for range v6Count {
+			out = append(out, routing.LearnedRoute{TableID: 254, Family: unix.AF_INET6, Protocol: "bgp"})
+		}
+		for range v4Count {
+			out = append(out, routing.LearnedRoute{TableID: 254, Family: unix.AF_INET, Protocol: "bgp"})
+		}
+		return out
+	}
+	wantKey := routing.LearnedRouteQuotaGroupsKey([]routing.LearnedRouteQuotaGroup{
+		{TableID: 254, Family: unix.AF_INET6, Protocol: "bgp", Count: limit + 2},
+		{TableID: 254, Family: unix.AF_INET, Protocol: "bgp", Count: limit + 1},
+	})
+	if _, capped := capLearnedRouteGroups(mkMultiOver(limit+1, limit+2)); !capped {
+		t.Fatal("multi-group over-cap set did not cap")
+	}
+	m.mu.Lock()
+	m.recordLearnedRouteCapShedKeyLocked(true)
+	m.mu.Unlock()
+	key1, known1 := m.LearnedRouteCapShedKey()
+	if !known1 || key1 != wantKey {
+		t.Fatalf("multi-group capped LearnedRouteCapShedKey = (%q, %v), want (%q, true)", key1, known1, wantKey)
+	}
+
+	// Swap which family has the larger count: canonical key must stay identical.
+	if _, capped := capLearnedRouteGroups(mkMultiOver(limit+5, limit+1)); !capped {
+		t.Fatal("swapped-count multi-group set did not cap")
+	}
+	m.mu.Lock()
+	m.recordLearnedRouteCapShedKeyLocked(true)
+	m.mu.Unlock()
+	key2, known2 := m.LearnedRouteCapShedKey()
+	if !known2 || key2 != key1 {
+		t.Fatalf("count-swapped LearnedRouteCapShedKey = (%q, %v), want (%q, true)", key2, known2, key1)
+	}
+
+	// Return to uncapped transitions back to ("", true).
+	if _, capped := capLearnedRouteGroups(underRoutes); capped {
+		t.Fatal("uncapped return unexpectedly capped")
+	}
+	m.mu.Lock()
+	m.recordLearnedRouteCapShedKeyLocked(false)
+	m.mu.Unlock()
+	if key, known := m.LearnedRouteCapShedKey(); key != "" || !known {
+		t.Fatalf("returned-uncapped LearnedRouteCapShedKey = (%q, %v), want (\"\", true)", key, known)
+	}
+}
+
 // THE DECISION, asserted as behaviour: over the cap, NOTHING is imported.
 //
 // A cell that only checked "fewer than N routes were imported" would pass for a

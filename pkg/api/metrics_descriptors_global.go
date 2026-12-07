@@ -152,6 +152,13 @@ func (c *xpfCollector) initGlobalDescriptors() {
 			"including at zero (#9019, #9522).",
 		nil, nil,
 	)
+	c.nextTableDynamicCarveoutCapHitsTotal = prometheus.NewDesc(
+		"xpf_next_table_dynamic_carveout_cap_hits_total",
+		"Total applied next-table main-table carve-out reconciles that reached "+
+			"the per-family dynamic carve-out cap and omitted one or more "+
+			"learned prefixes. Always emitted, including at zero (#19426).",
+		nil, nil,
+	)
 	c.learnedRouteImportCapped = prometheus.NewDesc(
 		"xpf_learned_route_import_capped",
 		"1 while the forwarding state the userspace helper's live workers serve "+

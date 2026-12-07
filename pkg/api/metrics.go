@@ -144,6 +144,7 @@ type xpfCollector struct {
 	helperElectionNotReady                 *prometheus.Desc
 	helperWedgeKillsTotal                  *prometheus.Desc
 	learnedRouteCapHitsTotal               *prometheus.Desc
+	nextTableDynamicCarveoutCapHitsTotal   *prometheus.Desc
 	learnedRouteCapGroupShedsTotal         *prometheus.Desc
 	learnedRouteCapGroupShedsByFamilyTotal *prometheus.Desc
 	// #9654: capped NOW, from helper status; emitted only when known.

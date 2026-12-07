@@ -176,6 +176,7 @@ pkg/routing.NewManagerWithLinkAndTermOpsForTest	cross-package seam: called by te
 pkg/routing.NewManagerWithLinkOpsForTest	cross-package seam: called by tests in pkg/cli, pkg/cluster, pkg/daemon and 2 more; also named in non-test code in pkg/routing
 pkg/routing.NewManagerWithLinkTermAndRuleOpsForTest	cross-package seam: called by tests in pkg/daemon
 pkg/routing.NewManagerWithRouteListerForTest	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi
+pkg/routing.NewManagerWithRuleAndMainRoutesForTest	cross-package seam: called by tests in pkg/daemon (#19426)
 pkg/routing.NewManagerWithRuleOpsForTest	cross-package seam: called by tests in pkg/daemon
 pkg/routing.SetLearnedRouteListFnForTest	cross-package seam: called by tests in pkg/dataplane/userspace
 pkg/scheduler.(Scheduler).LatchRepublishForTesting	cross-package seam: called by tests in pkg/daemon

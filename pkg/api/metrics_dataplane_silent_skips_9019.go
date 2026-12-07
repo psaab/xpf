@@ -6,6 +6,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/psaab/xpf/pkg/dataplane/userspace"
+	"github.com/psaab/xpf/pkg/routing"
 )
 
 // #9019: export the two userspace-dataplane counters that record work the box
@@ -84,6 +85,8 @@ func (c *xpfCollector) emitDataplaneSilentSkips(ch chan<- prometheus.Metric) {
 		prometheus.CounterValue, float64(userspace.StatusPollDecodeErrors()))
 	c.emitConstMetric(ch, c.learnedRouteCapHitsTotal,
 		prometheus.CounterValue, float64(userspace.LearnedRouteCapHits()))
+	c.emitConstMetric(ch, c.nextTableDynamicCarveoutCapHitsTotal,
+		prometheus.CounterValue, float64(routing.NextTableDynamicCarveoutCapHits()))
 	protocolHits := userspace.LearnedRouteCapHitsByProtocol()
 	protocols := make([]string, 0, len(protocolHits))
 	for protocol := range protocolHits {

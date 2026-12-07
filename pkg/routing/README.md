@@ -443,18 +443,33 @@ same family and priority and does not validate DSCP/action fields.
   the dynamic learned leg landed there (see below), connected routes
   remain excluded.
 
-  Dynamic carve-outs (#17971) extend the exception set beyond configured
+  Dynamic carve-outs (#17971, #19426) extend the exception set beyond configured
   statics: slot-0 main lookups are also minted for live learned main-table
-  rows (the `ImportLearnedRoutes` dump over table 254) strictly more
-  specific than an admitted leak prefix — BGP/OSPF/RIP/ISIS/DHCP/zebra
-  installs, operator routes, and blackhole/unreachable negatives. Apply
-  reconciles the whole exception band on every commit, and the daemon
-  route listener re-runs only that band (`RefreshNextTableCarveouts`) on
-  its coalesced actuation so learned churn between commits converges
-  without reinstalling leak lookups or shadows. A failed live dump leaves
-  the installed band untouched and surfaces an error. Connected
-  (gateway-less) main routes remain excluded: the importer rejects them
-  and their parity needs the RG-ownership-aware connected set (#15742).
+  rows (the `ImportLearnedRoutes` dump over `LearnedRouteTableIDs(instances)`)
+  strictly more specific than an admitted leak prefix — BGP/OSPF/RIP/ISIS/DHCP/
+  zebra installs, operator routes, and blackhole/unreachable negatives. Before
+  derivation, learned rows across main and configured instance tables pass
+  through `CapLearnedRouteGroups` with the shared #8355 cap
+  (`DefaultLearnedRouteCap`) so over-cap groups are shed identically to the
+  helper FIB snapshot; surviving table-254 dynamic carve-outs are then bounded
+  prefix-atomically per family at `MaxNextTableDynamicCarveoutRulesPerFamily`
+  (512, non-BGP before BGP, longer prefix first, canonical IP order) with
+  edge-triggered warnings and `NextTableDynamicCarveoutCapHits` telemetry
+  (`xpf_next_table_dynamic_carveout_cap_hits_total`, recorded only on applied
+  reconciles). Reconciliation is make-before-break and O(delta): both families
+  are listed before any mutation, missing rules are added first, and stale
+  rules (including duplicate kernel copies and legacy unsuppressed rules) are
+  deleted only after all adds succeed; any `RuleList` or `RuleAdd` error
+  preserves the entire prior band (rolling back only newly added delta rules)
+  instead of collapsing the band to empty. Zero-leak configs tear down any
+  previously installed carve-outs once (`carveoutsMayExist`) and thereafter
+  short-circuit with zero netlink calls, and the daemon route listener runs the
+  read-only dump via `PrepareNextTableCarveouts` outside `applySem` and
+  reconciles only the diff under `applySem`
+  (`ReconcilePreparedNextTableCarveouts`), also triggering a follow-up refresh
+  when outside-leak/VRF churn crosses the #8355 cap in either direction.
+  Connected (gateway-less) main routes remain excluded: the importer rejects
+  them and their parity needs the RG-ownership-aware connected set (#15742).
 
   The `maxNextTableRules` admission cap remains separate from priority
   assignment. Its eligible routes are drawn down IPv4-first (#6583), with

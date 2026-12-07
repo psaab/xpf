@@ -10,11 +10,13 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/psaab/xpf/pkg/dataplane/userspace"
+	"github.com/psaab/xpf/pkg/routing"
 )
 
 const (
 	napiSkipMetric9019                = "xpf_napi_probe_target_skips_total"
 	routeCapMetric9019                = "xpf_learned_route_cap_hits_total"
+	carveoutCapMetric19426            = "xpf_next_table_dynamic_carveout_cap_hits_total"
 	protocolRouteCapMetric10824       = "xpf_learned_route_cap_group_sheds_total"
 	familyProtocolRouteCapMetric11441 = "xpf_learned_route_cap_group_sheds_by_family_total"
 )
@@ -47,7 +49,7 @@ func collectAll9019(t *testing.T) map[string]float64 {
 				continue
 			}
 			d := m.Desc().String()
-			for _, name := range []string{napiSkipMetric9019, routeCapMetric9019} {
+			for _, name := range []string{napiSkipMetric9019, routeCapMetric9019, carveoutCapMetric19426} {
 				if strings.Contains(d, name) {
 					out[name] = pbm.GetCounter().GetValue()
 				}
@@ -67,7 +69,7 @@ func collectAll9019(t *testing.T) map[string]float64 {
 // and cannot distinguish "never skipped" from "not scraped" (#3464 / #8312).
 func TestDataplaneSilentSkipsAreScrapable9019(t *testing.T) {
 	got := collectAll9019(t)
-	for _, name := range []string{napiSkipMetric9019, routeCapMetric9019} {
+	for _, name := range []string{napiSkipMetric9019, routeCapMetric9019, carveoutCapMetric19426} {
 		if _, ok := got[name]; !ok {
 			t.Errorf("%s did not reach a scrape; the counter is incremented by the "+
 				"dataplane and read by nothing, which is the #9019 defect restated", name)
@@ -87,6 +89,7 @@ func TestDataplaneSilentSkipsAreDescribed9019(t *testing.T) {
 		for _, name := range []string{
 			napiSkipMetric9019,
 			routeCapMetric9019,
+			carveoutCapMetric19426,
 			protocolRouteCapMetric10824,
 			familyProtocolRouteCapMetric11441,
 		} {
@@ -98,6 +101,7 @@ func TestDataplaneSilentSkipsAreDescribed9019(t *testing.T) {
 	for _, name := range []string{
 		napiSkipMetric9019,
 		routeCapMetric9019,
+		carveoutCapMetric19426,
 		protocolRouteCapMetric10824,
 		familyProtocolRouteCapMetric11441,
 	} {
@@ -200,6 +204,9 @@ func TestDataplaneSilentSkipsReadTheLiveCounter9019(t *testing.T) {
 	}
 	if want := float64(userspace.LearnedRouteCapHits()); got[routeCapMetric9019] != want {
 		t.Errorf("%s = %v, accessor says %v", routeCapMetric9019, got[routeCapMetric9019], want)
+	}
+	if want := float64(routing.NextTableDynamicCarveoutCapHits()); got[carveoutCapMetric19426] != want {
+		t.Errorf("%s = %v, accessor says %v", carveoutCapMetric19426, got[carveoutCapMetric19426], want)
 	}
 }
 

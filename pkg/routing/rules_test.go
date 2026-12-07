@@ -128,7 +128,7 @@ func (f *fakeRuleOps) RuleDel(r *netlink.Rule) error {
 		if want.Type == 0 {
 			want.Type = unix.RTN_UNICAST
 		}
-		if reflect.DeepEqual(stored, want) {
+		if !found && reflect.DeepEqual(stored, want) {
 			found = true
 			continue
 		}

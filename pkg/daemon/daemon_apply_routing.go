@@ -301,6 +301,7 @@ func (d *Daemon) applyPolicyRoutingRules(cfg *config.Config) error {
 
 	// 3b. Apply next-table policy routing rules (ip rule)
 	if d.routing != nil {
+		d.routingApplyEpoch.Add(1)
 		// allRoutes is the DEFAULT instance's routing-options statics and
 		// ingressIfaces its kernel ifname set, derived by the shared
 		// nextTableApplyInputs (#9420 scoping, #1781 fresh-slice hazard);
@@ -414,11 +415,32 @@ func nextTableApplyInputs(cfg *config.Config) ([]*config.StaticRoute, []string) 
 	return allRoutes, routing.DefaultInstanceIngressIfaces(cfg)
 }
 
+// hasConfiguredNextTableRoute reports whether cfg carries at least one
+// installable default-instance static route with a next-table directive
+// (#19426). Used to short-circuit carve-out refreshes with zero allocations
+// and zero netlink calls on the common zero-leak configuration.
+func hasConfiguredNextTableRoute(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, sr := range cfg.RoutingOptions.StaticRoutes {
+		if sr != nil && !sr.NoInstall && sr.NextTable != "" {
+			return true
+		}
+	}
+	for _, sr := range cfg.RoutingOptions.Inet6StaticRoutes {
+		if sr != nil && !sr.NoInstall && sr.NextTable != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // refreshNextTableCarveouts reconciles ONLY the next-table main-table
-// exception band (#17971) against the live kernel main table. The daemon
-// route listener calls it on its coalesced actuation so learned main routes
-// that appear or withdraw between commits converge the slot-0 carve-outs
-// without reinstalling the leak lookups or shadows. The caller owns
+// exception band (#17971, #19426) against the live kernel routing tables.
+// Delegates directly to RefreshNextTableCarveouts so a zero-leak transition
+// tears down any previously installed carve-outs once and steady-state
+// zero-leak refreshes short-circuit with zero netlink calls. The caller owns
 // applySem, exactly like the commit path.
 func (d *Daemon) refreshNextTableCarveouts(cfg *config.Config) error {
 	if d.routing == nil || cfg == nil {

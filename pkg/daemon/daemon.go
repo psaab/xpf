@@ -267,6 +267,16 @@ type Daemon struct {
 	// routeListenerPending preserves urgent refresh requests that arrive before
 	// the route listener loop is installed during startup.
 	routeListenerPending atomic.Bool
+	// routeListenerCarveoutDirty records whether a main-table route event
+	// overlapping an admitted next-table leak (or a subscription gap/error)
+	// occurred since the last carve-out reconciliation (#19426). Non-main and
+	// non-overlapping events still refresh the helper FIB without triggering a
+	// main-table carve-out dump/reconcile.
+	routeListenerCarveoutDirty atomic.Bool
+	// routingApplyEpoch is bumped on every applyPolicyRoutingRules pass under
+	// applySem (#19426) so an out-of-lock PrepareNextTableCarveouts cannot
+	// reconcile a stale plan across a same-pointer routing re-apply.
+	routingApplyEpoch atomic.Uint64
 
 	// #7194: last session-delta schema fingerprint advertised by the RUNNING
 	// helper, recorded from the ProcessStatus that DrainSessionDeltas returns.

@@ -5,7 +5,9 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/vishvananda/netlink"
@@ -633,6 +635,154 @@ func LearnedRouteTableIDs(instanceTableIDs []int) []int {
 		out = append(out, id)
 	}
 	return out
+}
+
+// DefaultLearnedRouteCap is the #8355 combined learned-route admission limit
+// matching pkg/dataplane/userspace's deadline-derived maxLearnedRoutes()
+// (7 MiB at 113 bytes/route = 64956). Shared here so kernel dynamic carve-outs
+// (#19426) shed the exact same (table, family, protocol) groups as the helper
+// FIB snapshot. Pinned against maxLearnedRoutes() in
+// pkg/dataplane/userspace/learned_route_cap_8355_test.go.
+const DefaultLearnedRouteCap = 64956
+
+// LearnedRouteQuotaGroup identifies one (table, family, protocol) group shed
+// by CapLearnedRouteGroups along with the number of routes it contained.
+type LearnedRouteQuotaGroup struct {
+	TableID  int
+	Family   int
+	Protocol string
+	Count    int
+}
+
+type learnedRouteQuotaKey struct {
+	tableID  int
+	family   int
+	protocol string
+}
+
+// CapLearnedRouteGroups sheds whole (table, family, protocol) groups when the
+// combined learned route count exceeds limit (#8355, #10824, #11441, #19426).
+// Oversized groups (> limit on their own) are shed first; BGP groups are then
+// shed before other protocols, and remaining groups are shed largest-first
+// with deterministic (family, protocol, tableID) tie-breaking until the
+// surviving set fits. No group is partially imported, and the input slice is
+// not mutated.
+func CapLearnedRouteGroups(routes []LearnedRoute, limit int) ([]LearnedRoute, []LearnedRouteQuotaGroup) {
+	if limit <= 0 || len(routes) <= limit {
+		return routes, nil
+	}
+
+	counts := make(map[learnedRouteQuotaKey]int)
+	keys := make([]learnedRouteQuotaKey, 0)
+	for i := range routes {
+		key := learnedRouteQuotaKey{
+			tableID:  routes[i].TableID,
+			family:   routes[i].Family,
+			protocol: routes[i].Protocol,
+		}
+		if _, exists := counts[key]; !exists {
+			keys = append(keys, key)
+		}
+		counts[key]++
+	}
+
+	dropped := make(map[learnedRouteQuotaKey]struct{})
+	remaining := len(routes)
+	for _, key := range keys {
+		if counts[key] > limit {
+			dropped[key] = struct{}{}
+			remaining -= counts[key]
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		isBGPi, isBGPj := keys[i].protocol == "bgp", keys[j].protocol == "bgp"
+		if isBGPi != isBGPj {
+			return isBGPi
+		}
+		if counts[keys[i]] != counts[keys[j]] {
+			return counts[keys[i]] > counts[keys[j]]
+		}
+		if keys[i].family != keys[j].family {
+			return keys[i].family < keys[j].family
+		}
+		if keys[i].protocol != keys[j].protocol {
+			return keys[i].protocol < keys[j].protocol
+		}
+		return keys[i].tableID < keys[j].tableID
+	})
+	for _, key := range keys {
+		if remaining <= limit {
+			break
+		}
+		if _, alreadyDropped := dropped[key]; alreadyDropped {
+			continue
+		}
+		dropped[key] = struct{}{}
+		remaining -= counts[key]
+	}
+
+	if len(dropped) == 0 {
+		return routes, nil
+	}
+
+	shed := make([]LearnedRouteQuotaGroup, 0, len(dropped))
+	for _, key := range keys {
+		if _, isShed := dropped[key]; !isShed {
+			continue
+		}
+		shed = append(shed, LearnedRouteQuotaGroup{
+			TableID:  key.tableID,
+			Family:   key.family,
+			Protocol: key.protocol,
+			Count:    counts[key],
+		})
+	}
+
+	kept := make([]LearnedRoute, 0, remaining)
+	for i := range routes {
+		key := learnedRouteQuotaKey{
+			tableID:  routes[i].TableID,
+			family:   routes[i].Family,
+			protocol: routes[i].Protocol,
+		}
+		if _, isShed := dropped[key]; !isShed {
+			kept = append(kept, routes[i])
+		}
+	}
+	return kept, shed
+}
+
+// LearnedRouteQuotaGroupsKey formats a deterministic canonical key for the
+// shed (table, family, protocol) groups returned by CapLearnedRouteGroups
+// (#19426). Independent of per-group route counts so identical shed sets always
+// compare equal; empty string means no groups were shed.
+func LearnedRouteQuotaGroupsKey(groups []LearnedRouteQuotaGroup) string {
+	if len(groups) == 0 {
+		return ""
+	}
+	ordered := make([]LearnedRouteQuotaGroup, len(groups))
+	copy(ordered, groups)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].TableID != ordered[j].TableID {
+			return ordered[i].TableID < ordered[j].TableID
+		}
+		if ordered[i].Family != ordered[j].Family {
+			return ordered[i].Family < ordered[j].Family
+		}
+		return ordered[i].Protocol < ordered[j].Protocol
+	})
+	var b strings.Builder
+	for i, g := range ordered {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(g.TableID))
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(g.Family))
+		b.WriteByte(':')
+		b.WriteString(g.Protocol)
+	}
+	return b.String()
 }
 
 // Compile-time assertion that the vendored netlink route enumerator keeps

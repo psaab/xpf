@@ -2,7 +2,6 @@ package userspace
 
 import (
 	"log/slog"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,10 +182,44 @@ func learnedRouteFamilyName(family int) string {
 	}
 }
 
-type learnedRouteQuotaKey struct {
-	tableID  int
-	family   int
-	protocol string
+var learnedRouteCapLastShed struct {
+	sync.Mutex
+	key string
+}
+
+func setLastLearnedRouteCapShedKey(key string) {
+	learnedRouteCapLastShed.Lock()
+	learnedRouteCapLastShed.key = key
+	learnedRouteCapLastShed.Unlock()
+}
+
+func lastLearnedRouteCapShedKey() string {
+	learnedRouteCapLastShed.Lock()
+	defer learnedRouteCapLastShed.Unlock()
+	return learnedRouteCapLastShed.key
+}
+
+func (m *Manager) recordLearnedRouteCapShedKeyLocked(capped bool) {
+	m.lastLearnedRouteCapShedKnown = true
+	if capped {
+		m.lastLearnedRouteCapShedKey = lastLearnedRouteCapShedKey()
+		return
+	}
+	m.lastLearnedRouteCapShedKey = ""
+}
+
+// LearnedRouteCapShedKey returns the canonical #8355 shed-group key from the
+// most recent route snapshot build on this Manager (#19426). known is false
+// until this Manager has built at least one route snapshot; when known is true,
+// an empty string means the last route snapshot build shed no learned-route
+// groups.
+func (m *Manager) LearnedRouteCapShedKey() (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastLearnedRouteCapShedKey, m.lastLearnedRouteCapShedKnown
 }
 
 // capLearnedRouteGroups sheds whole (table, family, protocol) groups rather
@@ -195,88 +228,37 @@ type learnedRouteQuotaKey struct {
 // before other protocols; remaining groups are shed largest-first until the
 // combined set fits. A flood in one family cannot merge into the other
 // family's group, and no group is partially imported.
+//
+// Delegates the pure group-shedding algorithm to routing.CapLearnedRouteGroups
+// so kernel dynamic carve-outs (#19426) and the helper FIB snapshot share one
+// canonical shedding decision.
 func capLearnedRouteGroups(routes []routing.LearnedRoute) ([]routing.LearnedRoute, bool) {
 	limit := maxLearnedRoutes()
-	if limit <= 0 || len(routes) <= limit {
-		return routes, false
-	}
-
-	counts := make(map[learnedRouteQuotaKey]int)
-	keys := make([]learnedRouteQuotaKey, 0)
-	for _, route := range routes {
-		key := learnedRouteQuotaKey{tableID: route.TableID, family: route.Family, protocol: route.Protocol}
-		if _, exists := counts[key]; !exists {
-			keys = append(keys, key)
-		}
-		counts[key]++
-	}
-
-	dropped := make(map[learnedRouteQuotaKey]struct{})
-	remaining := len(routes)
-	for _, key := range keys {
-		if counts[key] > limit {
-			dropped[key] = struct{}{}
-			remaining -= counts[key]
-		}
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		isBGPi, isBGPj := keys[i].protocol == "bgp", keys[j].protocol == "bgp"
-		if isBGPi != isBGPj {
-			return isBGPi
-		}
-		if counts[keys[i]] != counts[keys[j]] {
-			return counts[keys[i]] > counts[keys[j]]
-		}
-		if keys[i].family != keys[j].family {
-			return keys[i].family < keys[j].family
-		}
-		if keys[i].protocol != keys[j].protocol {
-			return keys[i].protocol < keys[j].protocol
-		}
-		return keys[i].tableID < keys[j].tableID
-	})
-	for _, key := range keys {
-		if remaining <= limit {
-			break
-		}
-		if _, alreadyDropped := dropped[key]; alreadyDropped {
-			continue
-		}
-		dropped[key] = struct{}{}
-		remaining -= counts[key]
-	}
-
-	if len(dropped) == 0 {
+	kept, shed := routing.CapLearnedRouteGroups(routes, limit)
+	if len(shed) == 0 {
+		setLastLearnedRouteCapShedKey("")
 		return routes, false
 	}
 	if !learnedRouteCapExceeded(len(routes)) {
+		setLastLearnedRouteCapShedKey("")
 		return routes, false
 	}
-	for _, key := range keys {
-		if _, shed := dropped[key]; !shed {
-			continue
-		}
-		protocol := key.protocol
+	setLastLearnedRouteCapShedKey(routing.LearnedRouteQuotaGroupsKey(shed))
+	for _, group := range shed {
+		protocol := group.Protocol
 		if protocol == "" {
 			protocol = "unknown"
 		}
-		noteLearnedRouteCapProtocolHit(key.family, protocol)
-		family := learnedRouteFamilyName(key.family)
+		noteLearnedRouteCapProtocolHit(group.Family, protocol)
+		family := learnedRouteFamilyName(group.Family)
 		slog.Warn("learned-route protocol/table/family group shed to keep the snapshot within its publish budget",
-			"table_id", key.tableID,
+			"table_id", group.TableID,
 			"family", family,
 			"protocol", protocol,
-			"learned_routes", counts[key],
+			"learned_routes", group.Count,
 			"cap", limit,
 			"publish_budget", learnedRoutePublishBudget.String(),
 		)
-	}
-	kept := routes[:0]
-	for _, route := range routes {
-		key := learnedRouteQuotaKey{tableID: route.TableID, family: route.Family, protocol: route.Protocol}
-		if _, shed := dropped[key]; !shed {
-			kept = append(kept, route)
-		}
 	}
 	return kept, true
 }

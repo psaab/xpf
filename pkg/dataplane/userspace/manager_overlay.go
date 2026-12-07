@@ -245,6 +245,7 @@ func (m *Manager) PublishRouteOverlaySnapshotOutcome(cfg *config.Config, overlay
 		if routeErr != nil {
 			return RouteOverlayRetained, fmt.Errorf("build route overlay snapshot: %w", routeErr)
 		}
+		m.recordLearnedRouteCapShedKeyLocked(next.LearnedRouteImportCapped)
 		next.builtRouteOverlay = cloneRouteOverlay(desiredOverlay)
 		next.Interfaces = markConnectedRGPeerOwned(cfg, next.Interfaces, m.rgPrimaryNowLocked())
 		if schedulerState != nil {
@@ -350,6 +351,7 @@ func (m *Manager) PublishRouteOverlaySnapshotOutcome(cfg *config.Config, overlay
 	if err != nil {
 		return RouteOverlayRetained, fmt.Errorf("build route overlay snapshot: %w", err)
 	}
+	m.recordLearnedRouteCapShedKeyLocked(next.LearnedRouteImportCapped)
 	next.builtRouteOverlay = cloneRouteOverlay(desiredOverlay)
 	next.Interfaces = markConnectedRGPeerOwned(cfg, next.Interfaces, m.rgPrimaryNowLocked())
 

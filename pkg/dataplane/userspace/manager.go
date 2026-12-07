@@ -408,8 +408,10 @@ type Manager struct {
 	// (#19470). Guarded by m.mu.
 	cosSojournWindow cosSojournWindowTracker
 	// nowFn optionally overrides time.Now in package tests. Guarded by m.mu.
-	nowFn        func() time.Time
-	lastSnapshot *ConfigSnapshot
+	nowFn                        func() time.Time
+	lastSnapshot                 *ConfigSnapshot
+	lastLearnedRouteCapShedKey   string
+	lastLearnedRouteCapShedKnown bool
 	// bindingIfindexView is the immutable, atomically published projection of
 	// lastSnapshot's AF_XDP-bound physical parents and logical child -> parent
 	// mappings (#19458). SNMP ifTable/ifXTable reads this lock-free so helper

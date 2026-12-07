@@ -142,6 +142,7 @@ var collectorDescGlobal = []int{
 	xpfCollectorDescFieldIndex("helperElectionNotReady"),
 	xpfCollectorDescFieldIndex("helperWedgeKillsTotal"),
 	xpfCollectorDescFieldIndex("learnedRouteCapHitsTotal"),
+	xpfCollectorDescFieldIndex("nextTableDynamicCarveoutCapHitsTotal"),
 	xpfCollectorDescFieldIndex("learnedRouteImportCapped"),
 	xpfCollectorDescFieldIndex("degradedPathTotal"),
 	xpfCollectorDescFieldIndex("managementTLSCertificateInvalidTotal"),
