@@ -444,7 +444,7 @@ fn assert_forward_row_owned_by_rg1(sessions: &SessionTable, when: &str) {
 fn demote_rg1(sessions: &mut SessionTable, forwarding: &ForwardingState, now_ns: u64) {
     let now_secs = now_ns / 1_000_000_000;
     let mut cancelled = Vec::new();
-    let mut cancelled_seen = rustc_hash::FxHashSet::default();
+    let mut cancelled_seen = FastSet::default();
     crate::afxdp::session_glue::handle_demote_owner_rgs_for_test(
         sessions,
         crate::afxdp::bpf_map::SteeringMap::unshared_for_test(-1),

@@ -337,6 +337,11 @@ impl SessionManager {
             mirror_restore_failed: AtomicU64::new(0),
         }
     }
+    #[cfg(test)]
+    pub(in crate::afxdp) fn new_for_test() -> Self {
+        Self::new()
+    }
+
     /// #9856: BUSY check for a fresh kick. `Some(open_seq)` when a non-idle
     /// window is open (caller fails WITHOUT consuming a sequence); `None`
     /// when kick may proceed (no window, or idle-expired — the subsequent

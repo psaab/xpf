@@ -84,14 +84,20 @@ impl<T: std::fmt::Debug> std::fmt::Debug for PaddedShard<T> {
     }
 }
 
+/// #19405: domain-separation salt for outer shard selection so
+/// `shard_index_with_seed` never hashes with the identical `HotPathSeededState`
+/// initial state as an inner `FastMap`/`HashMap<K, V, HotPathSeededState>`
+/// seeded from `hot_path_hash_seed()`. Without this salt, every key routed to
+/// shard `s` satisfies `(h & (N - 1)) == s` for the inner map's identical
+/// 64-bit hash `h`, collapsing all keys in shard `s` onto `1/N` of the inner
+/// SwissTable's buckets (100% single-bucket aliasing for small shards).
+const SHARD_INDEX_DOMAIN_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// Compile-time-guarded keyed placement for an ordinary key.
 #[inline]
-pub(crate) fn shard_index_with_seed<K: Hash + ?Sized, const N: usize>(
-    key: &K,
-    seed: u64,
-) -> usize {
+pub(crate) fn shard_index_with_seed<K: Hash + ?Sized, const N: usize>(key: &K, seed: u64) -> usize {
     let () = ShardedMap::<(), (), N>::GUARD;
-    (HotPathSeededState::new(seed).hash_one(key) as usize) & (N - 1)
+    (HotPathSeededState::new(seed ^ SHARD_INDEX_DOMAIN_SALT).hash_one(key) as usize) & (N - 1)
 }
 
 /// Compile-time-guarded keyed placement for a caller-folded digest.
@@ -254,5 +260,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shard_placement_does_not_alias_inner_hot_path_seeded_buckets_19405() {
+        const NUM_SHARDS: usize = 64;
+        const MASK: u64 = (NUM_SHARDS - 1) as u64;
+        for seed in [
+            0x0123_4567_89ab_cdefu64,
+            crate::hot_hash_seed::hot_path_hash_seed(),
+        ] {
+            let inner_state = HotPathSeededState::new(seed);
+            let mut inner_buckets = std::collections::HashSet::new();
+            let mut in_shard_zero = 0usize;
+            for k in 0u64..100_000 {
+                if shard_index_with_seed::<u64, NUM_SHARDS>(&k, seed) == 0 {
+                    inner_buckets.insert(inner_state.hash_one(&k) & MASK);
+                    in_shard_zero += 1;
+                    if in_shard_zero == 256 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                in_shard_zero, 256,
+                "premise: must collect 256 keys landing in shard 0"
+            );
+            assert!(
+                inner_buckets.len() >= 48,
+                "seed {seed:#x}: keys routed to shard 0 aliased into only {} of {NUM_SHARDS} inner low-6-bit buckets (expected >= 48)",
+                inner_buckets.len()
+            );
+        }
+    }
 }
-

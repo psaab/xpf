@@ -102,8 +102,8 @@ fn test_binding_identity() -> BindingIdentity {
     }
 }
 
-fn zone_names() -> FastMap<u32, String> {
-    let mut m: FastMap<u32, String> = FastMap::default();
+fn zone_names() -> FxHashMap<u32, String> {
+    let mut m: FxHashMap<u32, String> = FxHashMap::default();
     m.insert(1, "lan".to_string());
     m.insert(2, "wan".to_string());
     m

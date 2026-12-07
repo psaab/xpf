@@ -407,8 +407,8 @@ pub(in crate::afxdp) struct ForwardingState {
     /// row-sourced zone let the final row re-arm an ifindex this map holds
     /// ambiguous.
     pub(in crate::afxdp) ifindex_unambiguous_zone_id: FastMap<i32, u32>,
-    pub(in crate::afxdp) zone_name_to_id: FastMap<String, u32>,
-    pub(in crate::afxdp) zone_id_to_name: FastMap<u32, String>,
+    pub(in crate::afxdp) zone_name_to_id: FxHashMap<String, u32>,
+    pub(in crate::afxdp) zone_id_to_name: FxHashMap<u32, String>,
     /// #18518: low 16 bits -> full zone id over `zone_id_to_name`'s keys,
     /// `0` when two admitted ids share their low 16 bits. A V1 fabric zone
     /// stamp carries only those 16 bits (two MAC bytes) since #16557 made
@@ -614,7 +614,7 @@ pub(in crate::afxdp) struct ForwardingState {
     /// `set_opening_overrides` alongside `session_timeouts`. Empty when no zone
     /// configures a syn-flood timeout (the common case), byte-identical to
     /// pre-#3527.
-    pub(in crate::afxdp) session_opening_overrides: FastMap<u32, u64>,
+    pub(in crate::afxdp) session_opening_overrides: FxHashMap<u32, u64>,
     pub(in crate::afxdp) policy: PolicyState,
     /// Configuration generation whose policy table is held by `policy`.
     /// RT_FLOW closes re-resolve a rule ID against this table and stamp the
@@ -664,18 +664,18 @@ pub(in crate::afxdp) struct ForwardingState {
     pub(in crate::afxdp) bindless_ipsec_selector_fence:
         crate::afxdp::ipsec_selector_fence::BindlessIpsecSelectorFence,
     pub(in crate::afxdp) nptv6: Nptv6State,
-    pub(in crate::afxdp) screen_profiles: FastMap<String, ScreenProfile>,
+    pub(in crate::afxdp) screen_profiles: FxHashMap<String, ScreenProfile>,
     /// #3082: zone → name of a screen profile the zone REFERENCES but that was
     /// undefined when the snapshot was built. Distinct from `screen_profiles`
     /// (which only holds resolved profiles): a zone present here but absent
     /// from `screen_profiles` is a lenient-path fail-open — the dataplane
     /// emits a rate-limited runtime WARN for it (verdict still Pass). A zone
     /// in neither map simply has no screen configured (legit Pass).
-    pub(in crate::afxdp) screen_missing_profiles: FastMap<String, UnresolvedProfileRef>,
+    pub(in crate::afxdp) screen_missing_profiles: FxHashMap<String, UnresolvedProfileRef>,
     /// #7888: zone -> screen profile name for zones whose profile IS DEFINED
     /// but enables no check. Kept separate from `screen_missing_profiles`
     /// because the two select different runtime WARN texts.
-    pub(in crate::afxdp) screen_inert_profiles: FastMap<String, UnresolvedProfileRef>,
+    pub(in crate::afxdp) screen_inert_profiles: FxHashMap<String, UnresolvedProfileRef>,
     pub(in crate::afxdp) syn_cookie_master_key: SynCookieMasterKey,
     /// #9173: the key ring from `ConfigSnapshot::syn_cookie_key_ring`, resolved:
     /// the published bases, from which the helper derives each rotation period's

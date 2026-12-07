@@ -1190,7 +1190,7 @@ impl Coordinator {
         self.session_domain.test_install_local_forward_session(idx)
     }
 
-    pub fn zone_name_to_id_ref(&self) -> &FastMap<String, u32> {
+    pub fn zone_name_to_id_ref(&self) -> &FxHashMap<String, u32> {
         &self.forwarding.zone_name_to_id
     }
 

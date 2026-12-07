@@ -2303,8 +2303,24 @@ impl SessionTable {
     /// key, its reverse companion, or its NAT'd wire key — never `bare_tuple`.
     pub(crate) fn shared_established_for_wire_at(
         &self,
-        shared_sessions: &std::sync::Arc<std::sync::Mutex<rustc_hash::FxHashMap<SessionKey, crate::afxdp::SyncedSessionEntry>>>,
-        shared_forward_wire_sessions: &std::sync::Arc<std::sync::Mutex<rustc_hash::FxHashMap<SessionKey, crate::afxdp::SyncedSessionEntry>>>,
+        shared_sessions: &std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<
+                    SessionKey,
+                    crate::afxdp::SyncedSessionEntry,
+                    HotPathSeededState,
+                >,
+            >,
+        >,
+        shared_forward_wire_sessions: &std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<
+                    SessionKey,
+                    crate::afxdp::SyncedSessionEntry,
+                    HotPathSeededState,
+                >,
+            >,
+        >,
         wire_key: &SessionKey,
     ) -> bool {
         // #16217 (fold B5): O(1) keyed gets only. A qualifying row is

@@ -32,7 +32,8 @@
 //!     `hold - 250 ms >= 750 ms` before `t_arm + hold` can reach `Close`.
 
 use super::{SessionKey, SessionOrigin};
-use rustc_hash::FxHashMap;
+use crate::hot_hash_seed::HotPathSeededState;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -103,13 +104,23 @@ impl LiveServedSlot {
 #[derive(Default)]
 pub(crate) struct LiveServedRegistry {
     count: AtomicUsize,
-    clocks: Mutex<FxHashMap<SessionKey, (u64, Arc<LiveServedClock>)>>,
+    clocks: Mutex<HashMap<SessionKey, (u64, Arc<LiveServedClock>), HotPathSeededState>>,
 }
 
 impl LiveServedRegistry {
     #[inline]
     pub(crate) fn has_any(&self) -> bool {
         self.count.load(Ordering::Acquire) != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_uses_hot_path_seeded_hasher(&self) {
+        fn pin<K, V>(_: &HashMap<K, V, HotPathSeededState>) {}
+        let guard = self
+            .clocks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pin(&*guard);
     }
 
     /// Synchronize the forward key's live clock under `shared_sessions` lock.

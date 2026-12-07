@@ -1205,8 +1205,8 @@ fn shard_v6_s3_clique_disperses_pinned_and_seed_sensitive_12794() {
     };
     assert_eq!(dist(42), dist(42));
     assert_ne!(dist(42), dist(43));
-    // Pinned vectors (keyed multiply-mix, seed 42).
-    assert_eq!(shard_idx_with(42, &key_v4(7, 42)), 46, "pinned v4 shard");
+    // Pinned vectors (keyed multiply-mix + #19405 shard domain salt, seed 42).
+    assert_eq!(shard_idx_with(42, &key_v4(7, 42)), 55, "pinned v4 shard");
     assert_eq!(
         shard_idx_with(
             42,
@@ -1215,12 +1215,12 @@ fn shard_v6_s3_clique_disperses_pinned_and_seed_sensitive_12794() {
                 IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))
             )
         ),
-        4,
+        38,
         "pinned v6 shard"
     );
     assert_eq!(
         shard_idx_with(42, &(-1, IpAddr::V6("fd00::dead:beef".parse().unwrap()))),
-        27,
+        20,
         "pinned v6-ula shard"
     );
 }

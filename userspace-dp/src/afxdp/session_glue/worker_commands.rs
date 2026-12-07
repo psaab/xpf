@@ -209,7 +209,7 @@ fn dispatch_transition_debt_op(
     now_ns: u64,
     now_secs: u64,
     cancelled_keys: &mut Vec<SessionKey>,
-    cancelled_keys_seen: &mut rustc_hash::FxHashSet<SessionKey>,
+    cancelled_keys_seen: &mut FastSet<SessionKey>,
     vacate_all_shared_exact_slots: &mut bool,
     refresh_sweep: &mut RefreshOwnerRgsSweep,
 ) {
@@ -307,8 +307,7 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
     // beside `cancelled_keys` (not pre-sized) so the O(1) membership
     // test persists across the multiple DemoteOwnerRGS arms in one
     // dispatch loop while common (no-demote) ticks pay no allocation.
-    let mut cancelled_keys_seen: rustc_hash::FxHashSet<SessionKey> =
-        rustc_hash::FxHashSet::default();
+    let mut cancelled_keys_seen: FastSet<SessionKey> = FastSet::default();
     let mut exported_sequences = Vec::new();
     // #15950: the adopted window's sequences (last export command only);
     // `exported_sequences` above keeps every accept for #7201.

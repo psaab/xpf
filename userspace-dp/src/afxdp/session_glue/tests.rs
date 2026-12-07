@@ -14016,7 +14016,7 @@ fn flush_session_deltas_session_close_reresolves_policy_id_after_reorder() {
     // SESSION_CLOSE RT_FLOW [136:140] slot — NOT the frozen install-time id (5).
     // Reverting emit_session_close_rt_flow / the flush re-resolution to read
     // `delta.metadata.policy_id` makes [136:140] read 5 → RED.
-    let mut zone_map = FastMap::default();
+    let mut zone_map = rustc_hash::FxHashMap::default();
     zone_map.insert("lan".to_string(), 1u32);
     zone_map.insert("wan".to_string(), 2u32);
 
@@ -23897,7 +23897,7 @@ fn demote_owner_rgs_resolves_live_route_before_restamp_11373() {
     let forwarding_after = build_forwarding_state(&snapshot);
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut cancelled_keys = Vec::new();
-    let mut cancelled_keys_seen = rustc_hash::FxHashSet::default();
+    let mut cancelled_keys_seen = FastSet::default();
     assert!(!super::commands::handle_demote_owner_rgs(
         &mut sessions,
         SteeringMap::unshared_for_test(-1),

@@ -169,7 +169,7 @@ fn demote(
     state: &ForwardingState,
 ) -> ForwardingResolution {
     let mut cancelled_keys = Vec::new();
-    let mut cancelled_keys_seen = rustc_hash::FxHashSet::default();
+    let mut cancelled_keys_seen = FastSet::default();
     let _ = super::commands::handle_demote_owner_rgs(
         sessions,
         SteeringMap::unshared_for_test(-1),
@@ -1267,7 +1267,7 @@ fn command(
     ));
     if demote {
         let mut cancelled_keys = Vec::new();
-        let mut cancelled_keys_seen = rustc_hash::FxHashSet::default();
+        let mut cancelled_keys_seen = FastSet::default();
         let _ = super::commands::handle_demote_owner_rgs(
             &mut sessions,
             SteeringMap::unshared_for_test(-1),

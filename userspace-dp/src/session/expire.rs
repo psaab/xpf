@@ -264,7 +264,8 @@ impl SessionTable {
         // (e.g. a #18742 floor ending later inside `now_tick`), skipped by
         // `owed_pair_companions` so the same call never classifies/probes them
         // twice. Zero-alloc when empty.
-        let mut deferred_to_now_tick: FxHashSet<SessionKey> = FxHashSet::default();
+        let mut deferred_to_now_tick: std::collections::HashSet<SessionKey, HotPathSeededState> =
+            std::collections::HashSet::default();
         let mut pops_left = EXPIRY_PASS_MAX_POPS;
         'ticks: while self.wheel.cursor_tick < now_tick {
             let bucket_idx = bucket_for_tick(self.wheel.cursor_tick);
@@ -381,7 +382,9 @@ impl SessionTable {
         ha: Option<&ExpireHaContext<'_>>,
         expired_entries: &mut Vec<ExpiredSession>,
         hint_still_queued: bool,
-        mut deferred_to_now_tick: Option<&mut FxHashSet<SessionKey>>,
+        mut deferred_to_now_tick: Option<
+            &mut std::collections::HashSet<SessionKey, HotPathSeededState>,
+        >,
     ) {
         // Case 1: entry already removed elsewhere — drop hint.
         let Some(entry) = self.entry_by_key(&key) else {
@@ -978,10 +981,11 @@ impl SessionTable {
         reaped: &[ExpiredSession],
         now_ns: u64,
         now_tick: u64,
-        deferred_to_now_tick: &FxHashSet<SessionKey>,
+        deferred_to_now_tick: &std::collections::HashSet<SessionKey, HotPathSeededState>,
     ) -> Vec<(SessionKey, u64)> {
         let mut owed = Vec::new();
-        let mut seen: FxHashSet<SessionKey> = FxHashSet::default();
+        let mut seen: std::collections::HashSet<SessionKey, HotPathSeededState> =
+            std::collections::HashSet::default();
         for row in reaped {
             // The same derivation the retention probe uses: a row's own NAT
             // decision recovers its companion in both directions.

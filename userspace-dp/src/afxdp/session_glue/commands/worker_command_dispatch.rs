@@ -12,7 +12,7 @@ pub(in crate::afxdp::session_glue) struct WorkerCommandDispatchContext<'a> {
     pub(in crate::afxdp::session_glue) now_secs: u64,
     pub(in crate::afxdp::session_glue) cancelled_keys: &'a mut Vec<SessionKey>,
     pub(in crate::afxdp::session_glue) cancelled_keys_seen:
-        &'a mut rustc_hash::FxHashSet<SessionKey>,
+        &'a mut FastSet<SessionKey>,
     pub(in crate::afxdp::session_glue) exported_sequences: &'a mut Vec<u64>,
     pub(in crate::afxdp::session_glue) export_window_sequences: &'a mut Vec<u64>,
     pub(in crate::afxdp::session_glue) export_owner_rgs: &'a mut Vec<i32>,

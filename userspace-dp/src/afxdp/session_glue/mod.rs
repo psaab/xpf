@@ -50,7 +50,7 @@ pub(crate) fn handle_demote_owner_rgs_for_test(
     now_ns: u64,
     now_secs: u64,
     cancelled_keys: &mut Vec<crate::session::SessionKey>,
-    cancelled_keys_seen: &mut rustc_hash::FxHashSet<crate::session::SessionKey>,
+    cancelled_keys_seen: &mut crate::afxdp::FastSet<crate::session::SessionKey>,
 ) -> bool {
     commands::handle_demote_owner_rgs(
         sessions, session_map, conntrack_v4_fd, conntrack_v6_fd, forwarding,

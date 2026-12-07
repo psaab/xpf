@@ -35,7 +35,7 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use core::ffi::{c_int, c_void};
 use ipnet::{Ipv4Net, Ipv6Net};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::io::{self, Read};

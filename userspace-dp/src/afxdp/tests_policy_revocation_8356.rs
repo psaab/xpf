@@ -8698,7 +8698,7 @@ fn demote_standby_permit_repromote_revokes_10507() {
     ha_demoted.insert(1, inactive_rg_10507(122));
     let neighbors = Arc::new(crate::afxdp::sharded_neighbor::ShardedNeighborMap::new());
     let mut cancelled = Vec::new();
-    let mut cancelled_seen = rustc_hash::FxHashSet::default();
+    let mut cancelled_seen = FastSet::default();
     crate::afxdp::session_glue::handle_demote_owner_rgs_for_test(
         &mut sessions,
         crate::afxdp::bpf_map::SteeringMap::unshared_for_test(-1),

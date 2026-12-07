@@ -12,7 +12,7 @@ use super::super::*;
 /// plan v2).
 ///
 /// #5155: the dedup uses a companion
-/// `cancelled_keys_seen` `FxHashSet` for an O(1) membership test rather than
+/// `cancelled_keys_seen` `FastSet` for an O(1) membership test rather than
 /// a linear scan. `SessionTable::demote_owner_rg` retags every ordinary origin
 /// (including `WorkerLocalImport`) as `SyncImport` but preserves node-local
 /// `TunOrigin` and transient local seeds; it does NOT remove the entry from
@@ -43,7 +43,7 @@ pub(in crate::afxdp::session_glue) fn handle_demote_owner_rgs(
     now_ns: u64,
     now_secs: u64,
     cancelled_keys: &mut Vec<SessionKey>,
-    cancelled_keys_seen: &mut rustc_hash::FxHashSet<SessionKey>,
+    cancelled_keys_seen: &mut FastSet<SessionKey>,
 ) -> bool {
     // #9752: report terminal observations (see refresh path above).
     let mut observed_terminal = false;

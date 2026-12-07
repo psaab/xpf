@@ -76,7 +76,9 @@ fn reverse_direction_discriminator(d: TunnelDiscriminator) -> TunnelDiscriminato
 /// same fields), and hash/Eq consistency holds because equal keys build
 /// byte-identical images. The hasher itself (keyed, per-process seed) is
 /// unchanged — only the number of folds per key drops (~12 → 6/9).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(test), derive(PartialEq, Eq))]
+#[cfg_attr(test, derive(Eq))]
+#[derive(Clone, Debug, PartialOrd, Ord)]
 pub(crate) struct SessionKey {
     pub addr_family: u8,
     pub protocol: u8,
@@ -216,6 +218,38 @@ thread_local! {
     /// Test builds only; the production `Hash` is unchanged.
     pub(crate) static SESSION_KEY_HASHES_FOR_TEST: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    /// #19405 test instrument: `SessionKey::eq` comparisons performed on this
+    /// thread so collision-resistance tests assert deterministic probe work
+    /// (O(1) vs O(N)) instead of wall-clock durations (#8218 Clause 1). Test
+    /// builds only; non-test builds keep derived `PartialEq` unchanged.
+    pub(crate) static SESSION_KEY_EQ_COMPARISONS_FOR_TEST: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl PartialEq for SessionKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        SESSION_KEY_EQ_COMPARISONS_FOR_TEST.with(|count| count.set(count.get() + 1));
+        let Self {
+            addr_family,
+            protocol,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            discriminator,
+            routing_domain,
+        } = self;
+        *addr_family == other.addr_family
+            && *protocol == other.protocol
+            && *src_ip == other.src_ip
+            && *dst_ip == other.dst_ip
+            && *src_port == other.src_port
+            && *dst_port == other.dst_port
+            && *discriminator == other.discriminator
+            && *routing_domain == other.routing_domain
+    }
 }
 
 impl std::hash::Hash for SessionKey {

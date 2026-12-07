@@ -133,13 +133,25 @@ static HOT_PATH_SEED: OnceLock<u64> = OnceLock::new();
 /// cancellations in its polynomial hash.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HotPathSeededState {
-    seed: u64,
+    /// Pre-mixed initial state `splitmix64(seed ^ 0xa076_1d64_78bd_642f)` so
+    /// every `build_hasher()` avoids repeating the key-schedule mix on the
+    /// hot path (#19405). Identical hash output bit-for-bit.
+    initial_state: u64,
 }
 
 impl HotPathSeededState {
     #[inline]
     pub(crate) const fn new(seed: u64) -> Self {
-        Self { seed }
+        Self {
+            initial_state: splitmix64(seed ^ 0xa076_1d64_78bd_642f),
+        }
+    }
+}
+
+impl Default for HotPathSeededState {
+    #[inline]
+    fn default() -> Self {
+        Self::new(hot_path_hash_seed())
     }
 }
 
@@ -155,7 +167,7 @@ pub(crate) struct KeyedFxHasher {
 }
 
 #[inline]
-fn splitmix64(mut x: u64) -> u64 {
+const fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
@@ -227,7 +239,7 @@ impl std::hash::BuildHasher for HotPathSeededState {
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
         KeyedFxHasher {
-            state: splitmix64(self.seed ^ 0xa076_1d64_78bd_642f),
+            state: self.initial_state,
         }
     }
 }

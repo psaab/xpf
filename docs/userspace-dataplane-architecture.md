@@ -828,14 +828,21 @@ Mechanism, ownership records and retry-debt semantics: `pkg/daemon/README.md`,
 
 #### Session Table (`session.rs`)
 
-Per-worker hash table using a SEEDED `FxHasher` (`FxSeededState`, fast
-non-cryptographic hash keyed by a per-boot secret).
+Per-worker and shared cross-worker session hash tables using the keyed
+multiply-mix hasher (`HotPathSeededState`, fast non-cryptographic hash
+keyed by a per-boot secret).
 
-> **Hot-path hash hardening (#2364).** The node-local hot-path hashes
-> that key on attacker-controllable values — the session indices
-> (`SessionKey`-keyed `key_to_handle` / `nat_reverse_index` /
-> `forward_wire_index` / `reverse_translated_index`, plus the per-IP
-> `session_limit_{src,dst}_counts`), the flow-cache set index
+> **Hot-path hash hardening (#2364, #12603, #12778, #19405).** The
+> node-local hot-path hashes that key on attacker-controllable values —
+> the per-worker session indices (`SessionKey`-keyed `key_to_handle` /
+> `nat_reverse_index` / `forward_wire_index` / `reverse_translated_index`,
+> plus the per-IP `session_limit_{src,dst}_counts`), the shared
+> cross-worker session tables and indexes (`SessionManager.{synced, nat,
+> forward_wire}`, `OwnerRgSessionIndex`, `SharedNatAmbiguityIndex`,
+> `SharedSessionBareTupleIndex`, `SharedServedAliasIndex`,
+> `SharedSessionIdIndex`, `SharedEntryKeyIndex`,
+> `UnownedLocalAuthorityIndex`, `LiveServedRegistry`, and the `afxdp`
+> `FastMap`/`FastSet` aliases), the flow-cache set index
 > (`FlowCache::set_index`), the fabric queue hash
 > (`worker::fabric_queue_hash`), and the screen SYN/ICMP/UDP-flood
 > per-source/per-destination count-min sketch cell index
@@ -846,7 +853,8 @@ non-cryptographic hash keyed by a per-boot secret).
 > never-zero path that backs the CoS SFQ seed). The seed is:
 > per-boot random (defeats offline collision construction — an off-box
 > sender can no longer precompute keys that thrash one flow-cache set,
-> chain a session-map bucket, or pin attack flows onto one fabric worker),
+> chain a per-worker or shared session-map bucket under the global mutex,
+> or pin attack flows onto one fabric worker),
 > stable for the process lifetime (so a flow's set/bucket/fabric-queue is
 > consistent across its life — caches/maps and fragment ordering keep
 > working), and NODE-LOCAL ONLY. The seed is never part of any wire
@@ -856,10 +864,11 @@ non-cryptographic hash keyed by a per-boot secret).
 > egress bindings, so the peer does not need to agree. Hashes that
 > require cross-node or cross-restart determinism are therefore deliberately
 > **excluded** from seeding (none of the seeded sites have that
-> requirement). `owner_rg_sessions` (keyed by `i32` RG/ifindex with inner
-> sets of internally allocated `u32` handles) stays on the unseeded
+> requirement). Per-worker `owner_rg_sessions` (keyed by `i32` RG/ifindex
+> with inner sets of internally allocated `u32` handles) and small
+> operator-configured zone/screen lookup maps stay on the unseeded
 > `FxHasher` — neither key class is an off-box attacker surface. Cost is
-> one extra seed word per hasher; no per-packet allocation.
+> one pre-mixed seed word per hasher; no per-packet allocation.
 
 ```
 SessionKey {

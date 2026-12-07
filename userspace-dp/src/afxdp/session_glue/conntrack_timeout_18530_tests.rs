@@ -338,7 +338,7 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
     let ha_state = BTreeMap::new();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let mut cancelled_keys = Vec::new();
-    let mut cancelled_keys_seen = rustc_hash::FxHashSet::default();
+    let mut cancelled_keys_seen = FastSet::default();
     let mut exported_sequences = Vec::new();
     let mut export_window_sequences = Vec::new();
     let mut export_owner_rgs = Vec::new();

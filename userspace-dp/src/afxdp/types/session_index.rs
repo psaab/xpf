@@ -2,8 +2,15 @@ use super::*;
 use crate::hot_hash_seed::HotPathSeededState;
 use crate::session::{BareSessionTuple, SessionScope};
 use std::collections::{HashMap, HashSet};
-pub(in crate::afxdp) type FastMap<K, V> = FxHashMap<K, V>;
-pub(in crate::afxdp) type FastSet<T> = FxHashSet<T>;
+/// #19405: node-local maps/sets in `afxdp` use the per-process keyed
+/// [`HotPathSeededState`] so attacker-controllable keys (`SessionKey` in
+/// `SessionManager.{synced, nat, forward_wire}`, `OwnerRgSessionIndex`,
+/// `SharedNatAmbiguityIndex`, `SharedServedAliasIndex`, `SharedEntryKeyIndex`,
+/// `UnownedLocalAuthorityIndex`, steering/neighbor tables, etc.) cannot be
+/// precomputed offline into O(N) `FxBuildHasher` collision chains under global
+/// or sharded mutexes.
+pub(in crate::afxdp) type FastMap<K, V> = HashMap<K, V, HotPathSeededState>;
+pub(in crate::afxdp) type FastSet<T> = HashSet<T, HotPathSeededState>;
 pub(in crate::afxdp) type OwnerRgSessionIndex = FastMap<i32, FastSet<SessionKey>>;
 /// Per-wire-key owner multiset payload (#15106): the live forward owners
 /// claiming one shared alias key, in publish order. Inline capacity 2 so
@@ -1218,3 +1225,7 @@ mod bare_tuple_keyed_hash_tests_12778 {
         assert_eq!(index.total_scope_count(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "session_index_keyed_hash_19405_tests.rs"]
+mod keyed_hash_19405_tests;
