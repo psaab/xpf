@@ -11136,3 +11136,317 @@ fn nat64_17076_built_prefix_stores_only_plural_scope() {
     );
     assert!(crate::nat64::state::union_scope(&[], "").is_empty());
 }
+
+// #19465: NAT64 prefixes own dedicated PortAllocators; source_nat_pool_statuses_with_nat64
+// must export their live snapshots (occupancy, port range, address count, exhaustion,
+// allocator_id) keyed by pool_name so AppliedNATView and pkg/natpoolalarm evaluate
+// NAT64-only source pools.
+#[test]
+fn nat64_19465_source_nat_pool_statuses_exports_allocator_snapshot() {
+    let snap = NAT64RuleSnapshot {
+        name: "rs-nat64".to_string(),
+        pool_name: "p64".to_string(),
+        prefix: "64:ff9b::/96".to_string(),
+        pool_addresses: vec!["198.51.100.1".to_string(), "198.51.100.2".to_string()],
+        port_low: 2000,
+        port_high: 2009,
+        ..Default::default()
+    };
+    let state = Nat64State::from_snapshots(&[snap]);
+
+    let initial = crate::nat::source_nat_pool_statuses_with_nat64(&[], &state);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].pool_name, "p64");
+    assert_eq!(initial[0].rule_name, "rs-nat64");
+    assert_eq!(initial[0].address_count, 2);
+    assert_eq!(initial[0].port_low, 2000);
+    assert_eq!(initial[0].port_high, 2009);
+    assert_eq!(initial[0].used_ports, 0);
+    assert_eq!(initial[0].live_flows, 0);
+    assert_eq!(initial[0].max_tracked_flows, 20);
+    assert_ne!(initial[0].allocator_id, 0);
+
+    // Allocate 3 distinct flows and verify used_ports / live_flows / allocations_total advance.
+    let dst_v4 = Ipv4Addr::new(8, 8, 8, 8);
+    for i in 0..3u16 {
+        let src_v6: Ipv6Addr = format!("2001:db8::{}", i + 1).parse().unwrap();
+        state
+            .allocate_source(0, crate::ip_proto::PROTO_TCP, src_v6, dst_v4, 40000 + i, 443, 1)
+            .expect("allocate NAT64 flow");
+    }
+
+    let after = crate::nat::source_nat_pool_statuses_with_nat64(&[], &state);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].pool_name, "p64");
+    assert_eq!(after[0].used_ports, 3);
+    assert_eq!(after[0].live_flows, 3);
+    assert_eq!(after[0].allocations_total, 3);
+    assert_eq!(after[0].exhaustion_total, 0);
+    assert_eq!(after[0].allocator_id, initial[0].allocator_id);
+}
+
+// #19465: filling a NAT64 pool's port window reports full utilization and
+// increments exhaustion_total in the exported pool status snapshot.
+#[test]
+fn nat64_19465_source_nat_pool_statuses_reports_exhaustion() {
+    let snap = NAT64RuleSnapshot {
+        name: "rs-tiny".to_string(),
+        pool_name: "p64-tiny".to_string(),
+        prefix: "64:ff9b::/96".to_string(),
+        pool_addresses: vec!["198.51.100.10".to_string()],
+        port_low: 5000,
+        port_high: 5001, // 2 ports total
+        ..Default::default()
+    };
+    let state = Nat64State::from_snapshots(&[snap]);
+    let dst_v4 = Ipv4Addr::new(1, 1, 1, 1);
+
+    for i in 0..2u16 {
+        let src_v6: Ipv6Addr = format!("2001:db8:1::{}", i + 1).parse().unwrap();
+        state
+            .allocate_source(0, crate::ip_proto::PROTO_TCP, src_v6, dst_v4, 10000 + i, 80, 1)
+            .expect("fill tiny NAT64 pool");
+    }
+    let third_src: Ipv6Addr = "2001:db8:1::99".parse().unwrap();
+    let err = state
+        .allocate_source(0, crate::ip_proto::PROTO_TCP, third_src, dst_v4, 10099, 80, 2)
+        .expect_err("third flow must exhaust 2-port NAT64 pool");
+    assert_eq!(err, SourceNatFailureReason::AllocatorExhausted);
+
+    let statuses = crate::nat::source_nat_pool_statuses_with_nat64(&[], &state);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].pool_name, "p64-tiny");
+    assert_eq!(statuses[0].address_count, 1);
+    assert_eq!(statuses[0].port_low, 5000);
+    assert_eq!(statuses[0].port_high, 5001);
+    assert_eq!(statuses[0].used_ports, 2);
+    assert_eq!(statuses[0].live_flows, 2);
+    assert_eq!(statuses[0].max_tracked_flows, 2);
+    assert_eq!(statuses[0].exhaustion_total, 1);
+}
+
+// #19465: multiple NAT64 prefixes sharing a source-pool name aggregate into ONE
+// status entry (no duplicate pool rows, no double-counted address_count, full
+// used_ports/exhaustion visibility across both prefixes, deterministic ordering,
+// and allocator_id changes when either prefix rebuilds).
+#[test]
+fn nat64_19465_source_nat_pool_statuses_aggregates_shared_pool_deterministically() {
+    let p_z = NAT64RuleSnapshot {
+        name: "rs-z".to_string(),
+        pool_name: "p-zeta".to_string(),
+        prefix: "2001:db8:99::/96".to_string(),
+        pool_addresses: vec!["203.0.113.1".to_string()],
+        port_low: 6000,
+        port_high: 6009,
+        ..Default::default()
+    };
+    let p_a1 = NAT64RuleSnapshot {
+        name: "rs-a1".to_string(),
+        pool_name: "p-alpha".to_string(),
+        prefix: "64:ff9b::/96".to_string(),
+        pool_addresses: vec!["198.51.100.1".to_string()],
+        port_low: 7000,
+        port_high: 7001, // 2 ports
+        ..Default::default()
+    };
+    let p_a2 = NAT64RuleSnapshot {
+        name: "rs-a2".to_string(),
+        pool_name: "p-alpha".to_string(),
+        prefix: "64:ff9b:1::/96".to_string(),
+        pool_addresses: vec!["198.51.100.1".to_string()],
+        port_low: 7000,
+        port_high: 7001, // 2 ports
+        ..Default::default()
+    };
+    let state = Nat64State::from_snapshots(&[p_z.clone(), p_a1.clone(), p_a2.clone()]);
+    let dst_v4 = Ipv4Addr::new(9, 9, 9, 9);
+
+    // Allocate 1 flow on rs-a1, fill + exhaust rs-a2.
+    state
+        .allocate_source(1, crate::ip_proto::PROTO_UDP, "2001:db8:a::1".parse().unwrap(), dst_v4, 1001, 53, 1)
+        .expect("rs-a1 flow 1");
+    state
+        .allocate_source(2, crate::ip_proto::PROTO_UDP, "2001:db8:b::1".parse().unwrap(), dst_v4, 2001, 53, 1)
+        .expect("rs-a2 flow 1");
+    state
+        .allocate_source(2, crate::ip_proto::PROTO_UDP, "2001:db8:b::2".parse().unwrap(), dst_v4, 2002, 53, 1)
+        .expect("rs-a2 flow 2");
+    assert_eq!(
+        state.allocate_source(2, crate::ip_proto::PROTO_UDP, "2001:db8:b::3".parse().unwrap(), dst_v4, 2003, 53, 2),
+        Err(SourceNatFailureReason::AllocatorExhausted)
+    );
+
+    let statuses = crate::nat::source_nat_pool_statuses_with_nat64(&[], &state);
+    // Deterministic lexicographic ordering by pool_name, no duplicate p-alpha row.
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0].pool_name, "p-alpha");
+    assert_eq!(statuses[1].pool_name, "p-zeta");
+
+    let alpha = &statuses[0];
+    assert_eq!(alpha.rule_name, "rs-a1");
+    assert_eq!(alpha.address_count, 1, "shared pool address_count must not double-count");
+    assert_eq!(alpha.port_low, 7000);
+    assert_eq!(alpha.port_high, 7001);
+    assert_eq!(
+        alpha.used_ports, 2,
+        "used_ports must report peak prefix occupancy (bounded <= capacity)"
+    );
+    assert_eq!(
+        alpha.live_flows, 2,
+        "live_flows must come from the highest-pressure prefix"
+    );
+    assert_eq!(alpha.max_tracked_flows, 2);
+    assert_eq!(alpha.allocations_total, 3, "lifetime allocations_total sums across prefixes");
+    assert_eq!(alpha.exhaustion_total, 1, "exhaustion on second prefix must surface");
+    assert_ne!(alpha.allocator_id, 0);
+
+    // Reordering the participating prefixes in config (reusing the same
+    // allocators) must yield the exact same rule_name, occupancy, and
+    // combined allocator_id (no spurious exhaustion rebase on config reorder).
+    let reordered = Nat64State::from_snapshots_with_previous(
+        &[p_a2.clone(), p_z.clone(), p_a1.clone()],
+        Some(&state),
+        2,
+        2,
+    );
+    let statuses_reordered = crate::nat::source_nat_pool_statuses_with_nat64(&[], &reordered);
+    assert_eq!(statuses_reordered.len(), 2);
+    assert_eq!(
+        statuses_reordered[0], *alpha,
+        "shared-pool NAT64 status must be invariant to prefix ordering"
+    );
+
+    // Rebuild only rs-a2 (range change) -> combined allocator_id must change so
+    // exhaustion tracking silently rebases.
+    let mut p_a2_rebuilt = p_a2;
+    p_a2_rebuilt.port_high = 7003;
+    let state2 = Nat64State::from_snapshots_with_previous(
+        &[p_z, p_a1, p_a2_rebuilt],
+        Some(&state),
+        3,
+        3,
+    );
+    let statuses2 = crate::nat::source_nat_pool_statuses_with_nat64(&[], &state2);
+    assert_eq!(statuses2.len(), 2);
+    assert_ne!(
+        statuses2[0].allocator_id, alpha.allocator_id,
+        "rebuilding one participating prefix must change combined allocator_id"
+    );
+}
+
+// #19465: prefixes with empty pool_name are omitted, an all-unusable NAT64 pool
+// emits no status row, a constructed prefix wins over an unusable sibling, a
+// constructed SNAT rule suppresses duplicate NAT64 emission, and a poisoned
+// (unconstructed) SNAT rule does not suppress a constructed NAT64 sibling.
+#[test]
+fn nat64_19465_source_nat_pool_statuses_filters_and_deduplicates() {
+    let empty_name = NAT64RuleSnapshot {
+        name: "rs-empty".to_string(),
+        pool_name: String::new(),
+        prefix: "64:ff9b::/96".to_string(),
+        pool_addresses: vec!["198.51.100.1".to_string()],
+        ..Default::default()
+    };
+    let all_unusable = NAT64RuleSnapshot {
+        name: "rs-all-bad".to_string(),
+        pool_name: "p-quarantined".to_string(),
+        prefix: "64:ff9b:4::/96".to_string(),
+        pool_addresses: vec!["198.51.100.4".to_string()],
+        pool_unusable: true,
+        pool_unusable_reason: "iface_snat_egress_overlap".to_string(),
+        ..Default::default()
+    };
+    let unusable = NAT64RuleSnapshot {
+        name: "rs-bad".to_string(),
+        pool_name: "p-mixed".to_string(),
+        prefix: "64:ff9b:1::/96".to_string(),
+        pool_addresses: vec!["198.51.100.2".to_string()],
+        pool_unusable: true,
+        pool_unusable_reason: "invalid_pool".to_string(),
+        ..Default::default()
+    };
+    let usable = NAT64RuleSnapshot {
+        name: "rs-good".to_string(),
+        pool_name: "p-mixed".to_string(),
+        prefix: "64:ff9b:2::/96".to_string(),
+        pool_addresses: vec!["198.51.100.3".to_string()],
+        port_low: 8000,
+        port_high: 8009,
+        ..Default::default()
+    };
+    let overlap_nat64 = NAT64RuleSnapshot {
+        name: "rs-overlap".to_string(),
+        pool_name: "p-snat".to_string(),
+        prefix: "64:ff9b:3::/96".to_string(),
+        pool_addresses: vec!["203.0.113.9".to_string()],
+        port_low: 9000,
+        port_high: 9009,
+        ..Default::default()
+    };
+    let poisoned_snat_nat64 = NAT64RuleSnapshot {
+        name: "rs-over-poisoned-snat".to_string(),
+        pool_name: "p-poisoned-snat".to_string(),
+        prefix: "64:ff9b:5::/96".to_string(),
+        pool_addresses: vec!["203.0.113.10".to_string()],
+        port_low: 9100,
+        port_high: 9109,
+        ..Default::default()
+    };
+    let state = Nat64State::from_snapshots(&[
+        empty_name,
+        all_unusable,
+        unusable,
+        usable,
+        overlap_nat64,
+        poisoned_snat_nat64,
+    ]);
+
+    let snat_rules = crate::nat::parse_source_nat_rules(&[
+        crate::SourceNATRuleSnapshot {
+            name: "snat-r1".to_string(),
+            from_zone: "trust".to_string(),
+            to_zone: "untrust".to_string(),
+            pool_name: "p-snat".to_string(),
+            pool_addresses: vec!["203.0.113.9/32".to_string()],
+            port_low: 9000,
+            port_high: 9009,
+            ..Default::default()
+        },
+        crate::SourceNATRuleSnapshot {
+            name: "snat-poisoned".to_string(),
+            from_zone: "trust".to_string(),
+            to_zone: "untrust".to_string(),
+            pool_name: "p-poisoned-snat".to_string(),
+            pool_addresses: vec!["203.0.113.10/32".to_string()],
+            port_low: 9100,
+            port_high: 9109,
+            pool_unusable: true,
+            pool_unusable_reason: "invalid_pool".to_string(),
+            ..Default::default()
+        },
+    ]);
+
+    let statuses = crate::nat::source_nat_pool_statuses_with_nat64(&snat_rules, &state);
+    assert!(
+        statuses.iter().all(|s| s.pool_name != "p-quarantined"),
+        "all-unusable NAT64 pool must emit no status row, got {statuses:?}"
+    );
+    let p_snat_rows: Vec<_> = statuses.iter().filter(|s| s.pool_name == "p-snat").collect();
+    assert_eq!(p_snat_rows.len(), 1);
+    assert_eq!(p_snat_rows[0].rule_name, "snat-r1");
+
+    let p_mixed = statuses
+        .iter()
+        .find(|s| s.pool_name == "p-mixed")
+        .expect("constructed NAT64 sibling must be emitted");
+    assert_eq!(p_mixed.rule_name, "rs-good");
+    assert_eq!(p_mixed.address_count, 1);
+    assert_eq!(p_mixed.max_tracked_flows, 10);
+
+    let constructed_over_poisoned = statuses
+        .iter()
+        .find(|s| s.pool_name == "p-poisoned-snat" && s.max_tracked_flows > 0)
+        .expect("poisoned SNAT rule must not suppress constructed NAT64 row");
+    assert_eq!(constructed_over_poisoned.rule_name, "rs-over-poisoned-snat");
+    assert_eq!(constructed_over_poisoned.max_tracked_flows, 10);
+}

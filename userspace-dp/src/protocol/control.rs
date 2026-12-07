@@ -338,7 +338,10 @@ use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 // identity (pool_kind + nat64_prefix + nat64_scope). A v76 helper drops
 // them and falls back to the in-band string parse, misrouting a
 // same-named source pool and collapsing scoped same-/96 NAT64 tenants.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 77;
+// v77 -> v78 (#19465): NAT64RuleSnapshot carries pool_name so the helper
+// exports each NAT64 prefix's PortAllocator status in source_nat_pools
+// keyed by pool name for AppliedNATView and pkg/natpoolalarm.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 78;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

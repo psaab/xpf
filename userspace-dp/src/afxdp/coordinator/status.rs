@@ -1404,7 +1404,10 @@ impl super::Coordinator {
     }
 
     pub fn source_nat_pool_statuses(&self) -> Vec<crate::protocol::SourceNatPoolStatus> {
-        crate::nat::source_nat_pool_statuses(&self.forwarding.source_nat_rules)
+        crate::nat::source_nat_pool_statuses_with_nat64(
+            &self.forwarding.source_nat_rules,
+            &self.forwarding.nat64,
+        )
     }
 
     #[cfg(test)]

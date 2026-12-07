@@ -66,8 +66,10 @@ type AppliedNATView struct {
 	// (deterministic vs not) and rule references.
 	Config *config.Config
 	// Pools is deduplicated by pool name from the last 1 Hz status poll
-	// (rules sharing a pool share one Arc<PortAllocatorShared> and report
-	// identical UsedPorts, so one entry per pool is taken — never summed).
+	// (covering both `security nat source` rules and `security nat nat64`
+	// rule-sets, #19465; SNAT rules sharing a pool share one allocator, and
+	// NAT64 prefixes sharing a pool are aggregated by peak occupancy in Rust,
+	// so one entry per pool is taken — never summed).
 	Pools map[string]AppliedNATPoolStatus
 	// AppliedGeneration is the generation the helper has applied.
 	AppliedGeneration uint64
@@ -190,9 +192,10 @@ type AppliedNATSnapshotVerdicts struct {
 	// source-NAT snapshot row with PoolUnusable set.
 	SourceNATRules map[string]string
 	// SourceNATPools maps pool name -> PoolUnusableReason, derived from
-	// the snapshot rows referencing that pool. A pool is reported only
-	// when every snapshot row referencing it is unusable; a usable row
-	// referencing the same pool keeps the pool armed.
+	// both SourceNAT and NAT64 snapshot rows referencing that pool (#16547,
+	// #19465). A pool is reported only when every snapshot row referencing it
+	// is unusable; a usable row referencing the same pool keeps the pool
+	// armed.
 	SourceNATPools map[string]string
 	// NAT64Rules maps NAT64 rule-set name -> PoolUnusableReason.
 	NAT64Rules map[string]string
@@ -254,13 +257,11 @@ func (m *Manager) AppliedNATSnapshotVerdicts() AppliedNATSnapshotVerdicts {
 			}
 		}
 	}
-	for name, reason := range poolBad {
-		if !poolUsable[name] {
-			out.SourceNATPools[name] = reason
-		}
-	}
 	for i := range snap.NAT64 {
 		row := &snap.NAT64[i]
+		if row.PoolName != "" && !row.PoolUnusable {
+			poolUsable[row.PoolName] = true
+		}
 		if !row.PoolUnusable {
 			continue
 		}
@@ -270,6 +271,16 @@ func (m *Manager) AppliedNATSnapshotVerdicts() AppliedNATSnapshotVerdicts {
 		}
 		if _, exists := out.NAT64Rules[row.Name]; !exists {
 			out.NAT64Rules[row.Name] = reason
+		}
+		if row.PoolName != "" {
+			if _, exists := poolBad[row.PoolName]; !exists {
+				poolBad[row.PoolName] = reason
+			}
+		}
+	}
+	for name, reason := range poolBad {
+		if !poolUsable[name] {
+			out.SourceNATPools[name] = reason
 		}
 	}
 	return out

@@ -527,7 +527,12 @@ const (
 	// and falls back to parsing the in-band `nat64-deterministic-{idx}`
 	// string, which misroutes a source pool of that name into the NAT64
 	// arms — so the pairing must refuse rather than degrade.
-	ProtocolVersion = 77
+	// v77 -> v78 (#19465): NAT64RuleSnapshot carries pool_name so the
+	// helper exports each NAT64 prefix's PortAllocator status in
+	// ProcessStatus.SourceNATPools keyed by pool name for AppliedNATView
+	// and pkg/natpoolalarm. A v77 helper ignores pool_name and never
+	// publishes NAT64 pool occupancy/exhaustion snapshots.
+	ProtocolVersion = 78
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural

@@ -16087,10 +16087,19 @@ provided one (an explicit `clear-threshold 0` is still rejected).
   loudly.
 
 The thresholds are a single GLOBAL pair (no per-pool override syntax in the
-parsed Junos grammar). Regression coverage:
+parsed Junos grammar) and apply to every rule-referenced source pool — both
+`security nat source` rules and `security nat nat64` rule-sets (#19465,
+single-sourced via `config.NATPoolAlarmReferencedPools` for both runtime
+evaluation and the commit-time partial-signal advisory; because NAT64 always
+allocates translated ports in its per-prefix `PortAllocator`, the address-only
+`port no-translation` advisory and ports-leg exclusion apply only to pools
+referenced by `security nat source`, while deterministic pools are partial-signal
+in both domains). Regression coverage:
 `pkg/config/compiler_nat_pool_alarm_test.go` (strict reject + lenient
 accept-with-warning + valid-no-warning + raise-only default + explicit-clear
-still-validated). The runtime consumer (#2079) is
+still-validated) and `pkg/config/natpoolalarm_inapplicable_7361_test.go`
+(address-only and deterministic advisories across both source-NAT and NAT64
+pools). The runtime consumer (#2079) is
 documented in `docs/deterministic-nat-cgnat.md`.
 
 NOTE: `pool-utilization-alarm` is not yet a typed `setSchema` leaf (no

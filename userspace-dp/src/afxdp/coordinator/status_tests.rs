@@ -1138,3 +1138,54 @@ fn filter_term_counters_publishes_only_counted_terms_16454() {
         "counted term must publish its recorded hits (#16454)"
     );
 }
+
+/// #19465: Coordinator::source_nat_pool_statuses -> project_status must publish
+/// NAT64 prefix PortAllocator snapshots onto ProcessStatus.source_nat_pools.
+#[test]
+fn refresh_status_publishes_nat64_source_nat_pool_statuses_19465() {
+    let mut coordinator = Coordinator::new();
+    let nat64 = crate::nat64::Nat64State::from_snapshots(&[crate::NAT64RuleSnapshot {
+        name: "rs-nat64".to_string(),
+        pool_name: "p64".to_string(),
+        prefix: "64:ff9b::/96".to_string(),
+        pool_addresses: vec!["198.51.100.1".to_string()],
+        port_low: 4000,
+        port_high: 4009,
+        ..Default::default()
+    }]);
+    nat64
+        .allocate_source(
+            0,
+            crate::ip_proto::PROTO_TCP,
+            "2001:db8::1".parse().unwrap(),
+            std::net::Ipv4Addr::new(8, 8, 8, 8),
+            12345,
+            443,
+            1,
+        )
+        .expect("allocate NAT64 flow");
+    coordinator.forwarding.nat64 = nat64;
+
+    let mut state = crate::server::state::ServerState {
+        status: Default::default(),
+        snapshot: None,
+        afxdp: coordinator,
+        state_writer: Arc::new(crate::state_writer::StateWriter::new()),
+        quarantined_after_panic: false,
+        snapshot_policy_mismatch_total: 0,
+    };
+
+    crate::server::helpers::status::project_status(&mut state);
+
+    assert_eq!(state.status.source_nat_pools.len(), 1);
+    let row = &state.status.source_nat_pools[0];
+    assert_eq!(row.pool_name, "p64");
+    assert_eq!(row.rule_name, "rs-nat64");
+    assert_eq!(row.address_count, 1);
+    assert_eq!(row.port_low, 4000);
+    assert_eq!(row.port_high, 4009);
+    assert_eq!(row.used_ports, 1);
+    assert_eq!(row.live_flows, 1);
+    assert_eq!(row.max_tracked_flows, 10);
+    assert_ne!(row.allocator_id, 0);
+}

@@ -112,6 +112,7 @@ xpf-userspace-dp	afxdp::coordinator::status::tests::drain_incremental_residue_st
 xpf-userspace-dp	afxdp::coordinator::status::tests::drain_mixed_residue_arms_only_incremental_binding_16630
 xpf-userspace-dp	afxdp::coordinator::status::tests::filter_term_counters_publishes_only_counted_terms_16454
 xpf-userspace-dp	afxdp::coordinator::status::tests::process_status_exports_nat64_over_budget_and_deterministic_downgrade_counters_13284
+xpf-userspace-dp	afxdp::coordinator::status::tests::refresh_status_publishes_nat64_source_nat_pool_statuses_19465
 xpf-userspace-dp	afxdp::coordinator::status::tests::refresh_status_publishes_snat_revoked_sessions_total_16215
 xpf-userspace-dp	afxdp::coordinator::status::tests::refresh_status_stamps_zone_and_flood_layout_versions_when_quiet_14619
 xpf-userspace-dp	afxdp::coordinator::status::tests::unzoned_policy_denial_counters_reach_status_and_policy_snapshot_11503
@@ -2865,6 +2866,10 @@ xpf-userspace-dp	nat64::tests::nat64_16484_scoped_first_rule_pool_edit_still_res
 xpf-userspace-dp	nat64::tests::nat64_16484_scoped_second_rule_pool_edit_reseeds_own_tenant
 xpf-userspace-dp	nat64::tests::nat64_17059_unusable_reapply_does_not_grow_past_the_prefix_cap
 xpf-userspace-dp	nat64::tests::nat64_17076_built_prefix_stores_only_plural_scope
+xpf-userspace-dp	nat64::tests::nat64_19465_source_nat_pool_statuses_aggregates_shared_pool_deterministically
+xpf-userspace-dp	nat64::tests::nat64_19465_source_nat_pool_statuses_exports_allocator_snapshot
+xpf-userspace-dp	nat64::tests::nat64_19465_source_nat_pool_statuses_filters_and_deduplicates
+xpf-userspace-dp	nat64::tests::nat64_19465_source_nat_pool_statuses_reports_exhaustion
 xpf-userspace-dp	nat64::tests::nat64_3025_incremental_helper_wrong_delta_breaks
 xpf-userspace-dp	nat64::tests::nat64_3025_v4_to_v6_tcp_incremental_equals_recompute
 xpf-userspace-dp	nat64::tests::nat64_3025_v4_to_v6_udp_incremental_equals_recompute

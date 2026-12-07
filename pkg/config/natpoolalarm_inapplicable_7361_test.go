@@ -234,3 +234,113 @@ func TestAlarmWithoutRaiseThresholdDoesNotWarn7361(t *testing.T) {
 			"configured, nothing claims to fire and the sentence would be false", w)
 	}
 }
+
+// #19465: every valid NAT64 source pool is NAT64-only (#5144 forbids sharing
+// an external IPv4 pool between `security nat source` and `security nat
+// nat64`). `natPoolAlarmInapplicableWarnings` shares
+// `NATPoolAlarmReferencedPools` with `pkg/natpoolalarm.Monitor.evaluate` so
+// NAT64-only pools emit the exact same partial-signal advisories (and no false
+// warnings on port-bearing PAT pools).
+func TestNAT64OnlyPoolAlarmAdvisories19465(t *testing.T) {
+	t.Run("pat pool emits no false inapplicable warning", func(t *testing.T) {
+		w := warnFor7361(t,
+			"set security nat source pool p64pat address 198.51.100.1/32",
+			"set security nat source pool p64pat port range 2000 3000",
+			"set security nat nat64 rule-set rs64 prefix 64:ff9b::/96",
+			"set security nat nat64 rule-set rs64 source-pool p64pat",
+			"set security nat source pool-utilization-alarm raise-threshold 85",
+		)
+		if len(w) != 0 {
+			t.Fatalf("NAT64 PAT pool must not emit inapplicable warning, got: %v", w)
+		}
+	})
+
+	t.Run("deterministic NAT64 pool warns via ValidateConfig", func(t *testing.T) {
+		lines := []string{
+			"set security nat source pool p64det address 198.51.100.2/32",
+			"set security nat source pool p64det port deterministic block-size 64",
+			"set security nat source pool p64det port deterministic host address 2001:db8::/32",
+			"set security nat nat64 rule-set rs64 prefix 64:ff9b::/96",
+			"set security nat nat64 rule-set rs64 source-pool p64det",
+			"set security nat source pool-utilization-alarm raise-threshold 85",
+		}
+		w := warnFor7361(t, lines...)
+		if len(w) != 1 {
+			t.Fatalf("expected 1 advisory for deterministic NAT64 pool, got %d: %v", len(w), w)
+		}
+		for _, want := range []string{`"p64det"`, "cannot predict per-block exhaustion", "85"} {
+			if !strings.Contains(w[0], want) {
+				t.Errorf("advisory missing %q: %s", want, w[0])
+			}
+		}
+
+		// Confirm it reaches ValidateConfig end-to-end.
+		tree := &ConfigTree{}
+		for _, l := range lines {
+			path, err := ParseSetCommand(l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tree.SetPath(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient: %v", err)
+		}
+		found := false
+		for _, vw := range ValidateConfig(cfg) {
+			if strings.Contains(vw, `"p64det"`) && strings.Contains(vw, "cannot predict per-block exhaustion") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("NAT64 deterministic advisory did not reach ValidateConfig")
+		}
+	})
+
+	t.Run("port no-translation on NAT64-only pool emits no false address-only advisory", func(t *testing.T) {
+		// NAT64 has no address-only dataplane mode: it runs full PAT
+		// 1024..=65535 and increments used_ports, so warning "allocates no
+		// ports / permanently 0%" would be factually false.
+		w := warnFor7361(t,
+			"set security nat source pool p64nt address 198.51.100.3/32",
+			"set security nat source pool p64nt port no-translation",
+			"set security nat nat64 rule-set rs64 prefix 64:ff9b::/96",
+			"set security nat nat64 rule-set rs64 source-pool p64nt",
+			"set security nat source pool-utilization-alarm raise-threshold 90",
+		)
+		if len(w) != 0 {
+			t.Fatalf("NAT64-only port no-translation pool must not emit false address-only advisory, got: %v", w)
+		}
+	})
+
+	t.Run("NATPoolAlarmReferencedPools tags SNAT vs NAT64 domains", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Security.NAT.Source = []*NATRuleSet{
+			nil,
+			{Name: "s1", Rules: []*NATRule{
+				nil,
+				{Name: "r1", Then: NATThen{PoolName: "psrc"}},
+				{Name: "r2", Then: NATThen{PoolName: "pboth"}},
+			}},
+		}
+		cfg.Security.NAT.NAT64 = []*NAT64RuleSet{
+			nil,
+			{Name: "n1", Prefix: "64:ff9b::/96", SourcePool: "p64"},
+			{Name: "n2", Prefix: "64:ff9b:1::/96", SourcePool: "pboth"},
+			{Name: "n3", Prefix: "64:ff9b:2::/96", SourcePool: ""},
+		}
+		got := NATPoolAlarmReferencedPools(cfg)
+		if len(got) != 3 ||
+			got["psrc"] != (NATPoolAlarmPoolRef{SNAT: true}) ||
+			got["p64"] != (NATPoolAlarmPoolRef{NAT64: true}) ||
+			got["pboth"] != (NATPoolAlarmPoolRef{SNAT: true, NAT64: true}) {
+			t.Fatalf("NATPoolAlarmReferencedPools = %+v, unexpected domain tags", got)
+		}
+		if empty := NATPoolAlarmReferencedPools(nil); len(empty) != 0 {
+			t.Fatalf("nil config referenced pools = %v, want empty", empty)
+		}
+	})
+}

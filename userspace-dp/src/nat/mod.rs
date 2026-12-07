@@ -459,7 +459,9 @@ pub(crate) use source::process_source_nat_match_counters;
 // wiring; the primitive itself stays covered by nat::tests_pool.
 pub(crate) use allocator::TranslatedTuple;
 pub(crate) use static_nat::{StaticExternalIdentities, StaticNatTable};
+#[cfg(test)]
 pub(crate) use status::source_nat_pool_statuses;
+pub(crate) use status::source_nat_pool_statuses_with_nat64;
 
 /// NatDecision is the cross-cutting output type for every NAT
 /// concern (DNAT, SNAT, static, NAT64, NPTv6). It lives at the

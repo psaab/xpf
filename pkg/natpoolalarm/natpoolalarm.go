@@ -15,8 +15,10 @@
 // transition (never per tick).
 //
 // Design constraints (see docs/research/2079-nat-pool-util-alarm/plan.md):
-//   - No Rust / wire change: the helper already echoes 1 Hz pool counters and
-//     last_snapshot_generation; this is pure Go.
+//   - Reuses the helper's 1 Hz `SourceNATPoolStatus` counters and
+//     `last_snapshot_generation`; #9902 added `allocator_id` for exhaustion
+//     tracking and #19465 added `NAT64RuleSnapshot.pool_name` (v78) plus NAT64
+//     `PortAllocator` status export on the slow coordinator status path.
 //   - No new control-socket request: the sampler reads the manager's cached
 //     status + applied snapshot (AppliedNATView), no socket I/O (CLAUDE.md
 //     control-socket-contention rule).
@@ -343,31 +345,20 @@ func (m *Monitor) evaluate() {
 	}
 
 	// Eligibility is RULE-REFERENCED config: a pool is eligible only if a
-	// configured source-NAT rule references it AND the pool exists. Every
-	// class is eligible for the tracked-flow leg (deterministic arms enforce
-	// the same cap — only the PORTS leg is class-excluded); a flow-only pool
-	// with no flow-cap data is recorded inapplicable below instead. The
-	// status producer is rule-derived, so a pool with no referencing rule
-	// never appears in the snapshot — iterating SourcePools directly would
-	// HOLD its alarm forever (the prune never fires). Mirror
-	// buildSourceNATSnapshots' defensive nil skips.
-	referenced := map[string]bool{}
-	for _, rs := range cfg.Security.NAT.Source {
-		if rs == nil {
-			continue
-		}
-		for _, rule := range rs.Rules {
-			if rule == nil {
-				continue
-			}
-			if rule.Then.PoolName != "" {
-				referenced[rule.Then.PoolName] = true
-			}
-		}
-	}
+	// configured `security nat source` rule or `security nat nat64` rule-set
+	// references it AND the pool exists (#19465, single-sourced with
+	// `natPoolAlarmInapplicableWarnings`). Every class is eligible for the
+	// tracked-flow leg (deterministic arms enforce the same cap — only the
+	// PORTS leg is class-excluded); a flow-only pool with no flow-cap data is
+	// recorded inapplicable below instead. The status producer is rule-derived
+	// (both source-NAT rules and NAT64 prefixes export their PortAllocator
+	// snapshots), so a pool with no referencing rule never appears in the
+	// snapshot — iterating SourcePools directly would HOLD its alarm forever
+	// (the prune never fires).
+	referenced := config.NATPoolAlarmReferencedPools(cfg)
 
 	eligible := map[string]bool{}
-	for poolName := range referenced {
+	for poolName, ref := range referenced {
 		p, ok := cfg.Security.NAT.SourcePools[poolName]
 		if !ok || p == nil {
 			continue // rule references a missing pool → not eligible
@@ -382,17 +373,23 @@ func (m *Monitor) evaluate() {
 		// the next flow while aggregate port utilization reads healthy.
 		// Only the PORTS leg stays class-excluded: for deterministic pools
 		// aggregate utilization cannot predict per-block exhaustion, and
-		// for address-only pools (`port no-translation`) UsedPorts is
+		// for SNAT address-only pools (`port no-translation`) UsedPorts is
 		// permanently 0 (`reserve_address_only` never touches occupancy —
-		// it records ownership in `live.address_only_owners`). #7361's
-		// address-count redefinition stays rejected for the reason it
-		// gives: addresses are handed out round-robin and freely REUSED
-		// across flows with different destination tuples, so a one-address
-		// pool would report 100% after its first flow and stay there while
-		// serving thousands more — an alarm that fires on the first packet
-		// and never clears. The tracked-flow leg has no such pathology:
-		// live/max is monotonic in the resource that actually refuses.
-		flowOnly := p.Deterministic != nil || p.PortNoTranslation
+		// it records ownership in `live.address_only_owners`). #19465: a
+		// NAT64-only pool has no address-only dataplane path (`NAT64RuleSnapshot`
+		// carries no `pool_no_translation` field and `nat64_effective_port_range`
+		// runs full PAT 1024..=65535), so `PortNoTranslation` excludes the
+		// ports leg ONLY when a `security nat source` rule references the pool
+		// (`ref.SNAT`). #7361's address-count redefinition stays rejected for
+		// the reason it gives: addresses are handed out round-robin and freely
+		// REUSED across flows with different destination tuples, so a
+		// one-address pool would report 100% after its first flow and stay
+		// there while serving thousands more — an alarm that fires on the
+		// first packet and never clears. The tracked-flow leg has no such
+		// pathology: live/max is monotonic in the resource that actually
+		// refuses.
+		addrOnly := p.PortNoTranslation && ref.SNAT
+		flowOnly := p.Deterministic != nil || addrOnly
 		eligible[poolName] = true
 		if !flowOnly {
 			// Port-bearing PAT pools are structurally measurable; a
@@ -504,6 +501,7 @@ func (m *Monitor) evaluate() {
 			m.clear(poolName, "pool no longer eligible", nil)
 		}
 	}
+	m.pruneInapplicable(eligible)
 
 	// #9902 F-026: exhaustion-event pass. Eligibility here is
 	// rule-referenced + pool-exists, CLASS-AGNOSTIC: a deterministic pool's
@@ -622,6 +620,7 @@ func (m *Monitor) clearAll(reason string) {
 	}
 	m.mu.Lock()
 	m.exhBaseline = map[string]*exhBaseline{}
+	m.inapplicable = nil
 	m.mu.Unlock()
 }
 
@@ -883,9 +882,23 @@ func (m *Monitor) clearInapplicable(poolName string) {
 	delete(m.inapplicable, poolName)
 }
 
+// pruneInapplicable drops inapplicability records for pools no longer in the
+// eligible rule-referenced set (source-NAT or NAT64, #19465).
+func (m *Monitor) pruneInapplicable(eligible map[string]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for poolName := range m.inapplicable {
+		if !eligible[poolName] {
+			delete(m.inapplicable, poolName)
+		}
+	}
+}
+
 // InapplicableReason returns why a pool's utilization alarm cannot fire, or ""
-// when it can (#7361). Rendering surfaces use it to show NOT APPLICABLE instead
-// of a healthy-looking 0%.
+// when it can (#7361, #19465). Retained as the monitor's runtime applicability
+// record for diagnostics and tests (covering both source-NAT and NAT64
+// rule-referenced pools); commit-time advisories are emitted by
+// `config.ValidateConfig` (`natPoolAlarmInapplicableWarnings`).
 func (m *Monitor) InapplicableReason(poolName string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()

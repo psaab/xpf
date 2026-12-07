@@ -7,12 +7,16 @@ stanza. Before #2079 the stanza was parsed and stored
 who configured it got a silent no-op. vSRX raises a `show security alarms` entry
 and emits a NAT syslog event when a source pool's port utilization crosses the
 raise threshold, and clears below the clear threshold; this package implements
-that behaviour entirely in the Go control plane.
+that control-plane monitor over the helper's 1 Hz `SourceNATPoolStatus`
+snapshots (with `allocator_id` added in #9902 and NAT64 prefix pool status
+export added in #19465).
 
 ## What it does
 
 A slow (10s) daemon-resident loop (`Monitor.run`) samples the helper's
-LAST-APPLIED NAT pool snapshot and, for each rule-referenced source pool,
+LAST-APPLIED NAT pool snapshot and, for each rule-referenced source pool
+(referenced by either `security nat source` rules or `security nat nat64`
+rule-sets, #19465 — single-sourced via `config.NATPoolAlarmReferencedPools`),
 computes utilization as the max of the ports leg
 `UsedPorts * 100 / (AddressCount * (PortHigh - PortLow + 1))` — where
 `AddressCount` is the unique expanded address count (duplicate and overlapping
@@ -69,8 +73,11 @@ unmeasurable) DO fire once a coherent applied config is available.
   rule).
 - **No per-tick logging** — the syslog emit is gated entirely behind a raise/
   clear transition.
-- The utilization half reuses the existing 1 Hz `SourceNATPoolStatus` counters
-  and `last_snapshot_generation` with no Rust change (#2079).
+- The utilization half reuses the 1 Hz `SourceNATPoolStatus` counters and
+  `last_snapshot_generation`; `source_nat_pool_statuses_with_nat64` (#19465)
+  also exports NAT64 prefix `PortAllocator` snapshots (keyed by
+  `NAT64RuleSnapshot.pool_name`, ProtocolVersion v78) so NAT64-only source
+  pools (#5144) are evaluated identically to `security nat source` pools.
 - The exhaustion half adds one additive `allocator_id` u64 to the pool row
   (#9902 F-026), defaulted on both planes so mixed-version pairs still decode.
 
@@ -168,6 +175,15 @@ raise=0/clear=0 is an always-firing alarm). See `docs/config-schema.md` #2079.
   lockstep, status-sequence publish/fail/clear semantics.
 - `../daemon/natpoolalarm_projection_9902_test.go` — sampler field projection.
 - `../config/compiler_nat_pool_alarm_test.go` — commit-time threshold validation.
+- `natpoolalarm_nat64_19465_test.go` — NAT64-only source pools: PAT utilization
+  raise/hold/clear, exhaustion raise/refresh/clear-3/rebase, deterministic
+  flow-leg + `InapplicableReason` + exhaustion + `clearAll`/unreference prune,
+  and NAT64-only `port no-translation` evaluating the real ports leg.
+- `../dataplane/userspace/nat64_pool_status_19465_test.go` — NAT64 snapshot
+  `PoolName` stamping, `AppliedNATView` surfacing NAT64 pool counters, and
+  `AppliedNATSnapshotVerdicts` folding quarantined NAT64 pools into
+  `SourceNATPools`.
 - `../config/natpoolalarm_inapplicable_7361_test.go` — address-only advisory +
-  deterministic sentence (narrowed to the partial-signal claim, #9896).
+  deterministic sentence (narrowed to the partial-signal claim, #9896),
+  including NAT64-only pool parity (#19465).
 - `../api/metrics_test.go` — `max_tracked_flows` denominator emission.

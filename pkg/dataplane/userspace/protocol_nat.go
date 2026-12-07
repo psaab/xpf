@@ -350,7 +350,13 @@ type DestinationNATRuleSnapshot struct {
 // NAT64RuleSnapshot captures a NAT64 prefix and its IPv4 source pool for the
 // userspace dataplane.
 type NAT64RuleSnapshot struct {
-	Name          string   `json:"name"`
+	Name string `json:"name"`
+	// #19465: the referenced `security nat source pool` name, carried so the
+	// helper exports this prefix's PortAllocator occupancy in
+	// ProcessStatus.SourceNATPools keyed by pool name for AppliedNATView and
+	// pkg/natpoolalarm. Rides the v78 protocol bump: a v77 helper ignores it
+	// and never publishes NAT64 pool occupancy/exhaustion snapshots.
+	PoolName      string   `json:"pool_name,omitempty"`
 	Prefix        string   `json:"prefix"`         // e.g. "64:ff9b::/96"
 	PoolAddresses []string `json:"pool_addresses"` // resolved IPv4 pool addresses
 	// #15678: optional ingress scoping. FromZone / FromRoutingInstance

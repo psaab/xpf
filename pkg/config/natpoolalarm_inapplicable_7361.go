@@ -60,24 +60,15 @@ func natPoolAlarmInapplicableWarnings(cfg *Config) []string {
 	if cfg.Security.NAT.PoolUtilizationAlarm.RaiseThreshold <= 0 {
 		return nil // no threshold configured — nothing claims to fire
 	}
-	// Only a pool a rule actually REFERENCES is monitored, mirroring the
-	// monitor's own eligibility walk. Warning about an unreferenced pool would
-	// report an alarm that was never going to be evaluated for a different
-	// reason, which is a less useful sentence.
-	referenced := map[string]bool{}
-	for _, rs := range cfg.Security.NAT.Source {
-		if rs == nil {
-			continue
-		}
-		for _, rule := range rs.Rules {
-			if rule == nil || rule.Then.PoolName == "" {
-				continue
-			}
-			referenced[rule.Then.PoolName] = true
-		}
-	}
+	// Only a pool a rule actually REFERENCES is monitored, sharing the
+	// monitor's own eligibility walk (source-NAT rules AND NAT64 rule-sets,
+	// #19465). Warning about an unreferenced pool would report an alarm that
+	// was never going to be evaluated for a different reason, which is a less
+	// useful sentence.
+	referenced := NATPoolAlarmReferencedPools(cfg)
 	var out []string
-	for _, name := range sortedReferencedPools(referenced) {
+	for _, name := range sortedReferencedPoolRefs(referenced) {
+		ref := referenced[name]
 		p, ok := cfg.Security.NAT.SourcePools[name]
 		if !ok || p == nil {
 			continue
@@ -102,7 +93,13 @@ func natPoolAlarmInapplicableWarnings(cfg *Config) []string {
 				name, cfg.Security.NAT.PoolUtilizationAlarm.RaiseThreshold))
 			continue
 		}
-		if !p.PortNoTranslation {
+		// #19465: NAT64 has no address-only (`port no-translation`) dataplane
+		// mode — `NAT64RuleSnapshot` carries no `pool_no_translation` wire
+		// field and `nat64_effective_port_range` expands 0/0 to full PAT
+		// 1024..=65535, allocating real ports and incrementing `used_ports`.
+		// Emit the address-only advisory ONLY when a `security nat source`
+		// rule references the pool (`ref.SNAT`).
+		if !p.PortNoTranslation || !ref.SNAT {
 			continue
 		}
 		out = append(out, fmt.Sprintf(
@@ -118,10 +115,59 @@ func natPoolAlarmInapplicableWarnings(cfg *Config) []string {
 	return out
 }
 
-// sortedReferencedPools returns m's keys in sorted order, so the advisory is
+// NATPoolAlarmPoolRef records which NAT domains reference a source pool
+// (#19465). Distinguishing SNAT vs NAT64 references keeps `PortNoTranslation`
+// accurate: SNAT runs address-only mode when `PortNoTranslation` is set, while
+// NAT64 always allocates translated ports in its per-prefix `PortAllocator`.
+type NATPoolAlarmPoolRef struct {
+	SNAT  bool
+	NAT64 bool
+}
+
+// NATPoolAlarmReferencedPools returns every source-NAT pool name referenced by
+// a configured `security nat source` rule or `security nat nat64` rule-set,
+// tagged with the referencing NAT domains.
+//
+// Single-sourced (#19465): both `Monitor.evaluate` (`pkg/natpoolalarm`, for
+// the utilization and exhaustion legs) and `natPoolAlarmInapplicableWarnings`
+// above share this walk so runtime evaluation and commit-time advisories
+// cannot drift apart. Every valid NAT64 source pool is NAT64-only (#5144
+// forbids sharing an external IPv4 pool between `security nat source` and
+// `security nat nat64`), so omitting `cfg.Security.NAT.NAT64` previously left
+// every NAT64 pool blind to both the monitor and the commit-time advisory.
+func NATPoolAlarmReferencedPools(cfg *Config) map[string]NATPoolAlarmPoolRef {
+	referenced := map[string]NATPoolAlarmPoolRef{}
+	if cfg == nil {
+		return referenced
+	}
+	for _, rs := range cfg.Security.NAT.Source {
+		if rs == nil {
+			continue
+		}
+		for _, rule := range rs.Rules {
+			if rule == nil || rule.Then.PoolName == "" {
+				continue
+			}
+			ref := referenced[rule.Then.PoolName]
+			ref.SNAT = true
+			referenced[rule.Then.PoolName] = ref
+		}
+	}
+	for _, rs := range cfg.Security.NAT.NAT64 {
+		if rs == nil || rs.SourcePool == "" {
+			continue
+		}
+		ref := referenced[rs.SourcePool]
+		ref.NAT64 = true
+		referenced[rs.SourcePool] = ref
+	}
+	return referenced
+}
+
+// sortedReferencedPoolRefs returns m's keys in sorted order, so the advisory is
 // deterministic across runs — map iteration is randomized, and a warning list
 // that reorders makes a golden or a diff useless.
-func sortedReferencedPools(m map[string]bool) []string {
+func sortedReferencedPoolRefs(m map[string]NATPoolAlarmPoolRef) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)

@@ -58,6 +58,12 @@ pub(crate) struct Nat64Prefix {
     /// never select a sibling's allocator. Empty only for prefixes
     /// built outside the snapshot loop (test constructors).
     pub(crate) name: String,
+    /// #19465: the referenced `security nat source pool` name, carried from
+    /// `NAT64RuleSnapshot.pool_name` so `source_nat_pool_statuses` exports
+    /// this prefix's `PortAllocator` snapshot keyed by pool name for
+    /// `AppliedNATView` and `natpoolalarm`. Empty when the rule-set has no
+    /// source-pool configured (or test constructors).
+    pub(crate) pool_name: String,
     /// First 96 bits of the NAT64 prefix (e.g. 64:ff9b::).
     pub(crate) prefix_bytes: [u8; 12],
     /// #15678: optional ingress scoping, resolved once at build by
@@ -176,6 +182,7 @@ impl Nat64Prefix {
     ) -> Self {
         Self {
             name: String::new(),
+            pool_name: String::new(),
             prefix_bytes,
             from_zones: Vec::new(),
             from_routing_instances: Vec::new(),
@@ -202,6 +209,7 @@ impl Clone for Nat64Prefix {
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
+            pool_name: self.pool_name.clone(),
             prefix_bytes: self.prefix_bytes,
             from_zones: self.from_zones.clone(),
             from_routing_instances: self.from_routing_instances.clone(),
@@ -1332,6 +1340,7 @@ impl Nat64State {
             let pool_index_v4 = nat64_pool_index(&pool_v4);
             prefixes.push(Nat64Prefix {
                 name: snap.name.clone(),
+                pool_name: snap.pool_name.clone(),
                 prefix_bytes,
                 from_zones: scope_key.from_zones.clone(),
                 from_routing_instances: scope_key.from_routing_instances.clone(),

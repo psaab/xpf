@@ -338,6 +338,11 @@ pub(crate) struct DestinationNATRuleSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub(crate) struct NAT64RuleSnapshot {
     pub name: String,
+    /// #19465: the referenced `security nat source pool` name, carried so
+    /// `source_nat_pool_statuses` exports this prefix's `PortAllocator`
+    /// snapshot keyed by pool name for `AppliedNATView` and `natpoolalarm`.
+    #[serde(rename = "pool_name", default)]
+    pub pool_name: String,
     #[serde(default)]
     pub prefix: String,
     /// #15678: optional ingress scoping. Empty = unscoped on that axis;

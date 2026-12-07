@@ -254,6 +254,7 @@ func buildNAT64SnapshotsWithFeeds(cfg *config.Config, feedOverlay map[string][]s
 		singularWire := config.NATRoutingInstanceScopeWire(cfg, rs.FromRoutingInstance, rs.FromRoutingInstanceDefault)
 		out = append(out, NAT64RuleSnapshot{
 			Name:                       rs.Name,
+			PoolName:                   rs.SourcePool,
 			Prefix:                     config.NormaliseNAT64PrefixForSnapshot(rs.Prefix),
 			PoolAddresses:              poolAddresses,
 			FromZone:                   rs.FromZone,

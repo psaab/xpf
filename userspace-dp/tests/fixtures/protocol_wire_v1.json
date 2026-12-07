@@ -1873,6 +1873,7 @@
     "parent_unbindable": false,
     "peer_address": "",
     "peer_mac": "",
+    "peer_mac_pinned": false,
     "rx_queues": 0,
     "up": false
   },
@@ -2474,6 +2475,7 @@
     "name": "",
     "no_v6_frag_header": false,
     "pool_addresses": [],
+    "pool_name": "",
     "pool_unusable": false,
     "pool_unusable_reason": "",
     "port_high": 0,

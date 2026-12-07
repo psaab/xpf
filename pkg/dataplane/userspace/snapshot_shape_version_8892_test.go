@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "3efa3788059188e138eae337a69e433f4116b0029f286d7dd1270daa4ccfaf68"
+	snapshotShapeGolden8892 = "8d85ed52c28bfb6f049ad1c07e690648ba2b41e185dd5ac071fc8bfea74e7e68"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -696,7 +696,13 @@ const (
 	// tag, so the digest moves by exactly that one line (measured against the
 	// 3966cff11f base, which passes with 9f1e98f4...). ProtocolVersion stays
 	// at 77. Digest: 3efa3788059188e138eae337a69e433f4116b0029f286d7dd1270daa4ccfaf68.
-	snapshotShapeVersion8892 = 77
+	// v77 -> v78 (#19465, rebased onto #19489 1d04ce1a02): NAT64RuleSnapshot
+	// gains pool_name so the helper exports NAT64 PortAllocator occupancy and
+	// exhaustion snapshots keyed by pool name in ProcessStatus.SourceNATPools,
+	// and FabricSnapshot carries PeerMACPinned (#19489). ProtocolVersion and
+	// golden move together.
+	// Digest: 8d85ed52c28bfb6f049ad1c07e690648ba2b41e185dd5ac071fc8bfea74e7e68.
+	snapshotShapeVersion8892 = 78
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {
