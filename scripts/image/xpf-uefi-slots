@@ -21,13 +21,17 @@
 # (re)creating ONLY what is missing — a firmware reset / VM redefinition that
 # wiped NVRAM self-heals, and repeated boots never duplicate slots.
 #
-# It seeds xpf-A first only when neither slot is yet in BootOrder (fresh box).
-# Once either slot is present, it preserves the current front — including an
-# operator-selected non-xpf entry — instead of mistaking it for a fresh box,
-# UNLESS the front is the distributor (ubuntu/shim) entry and the recorded
-# front says xpf last wrote a slot front: that is a bootloader postinst's
-# NVRAM rewrite (#16449), not an operator choice, so the recorded slot front
-# is re-asserted. See the recorded-front block below.
+# When neither slot is yet in BootOrder, it consults the recorded front
+# (/var/lib/xpf/uefi-bootorder-front) first: on full UEFI NVRAM loss after a
+# promotion to xpf-B, it restores xpf-B first instead of blindly reseeding
+# xpf-A (which would silently boot the superseded rollback kernel below the
+# anti-rollback floor, #19409); on a genuine fresh box (no recorded front),
+# it seeds xpf-A first. Once either slot is present, it preserves the current
+# front — including an operator-selected non-xpf entry — instead of mistaking
+# it for a fresh box, UNLESS the front is the distributor (ubuntu/shim) entry
+# and the recorded front says xpf last wrote a slot front: that is a
+# bootloader postinst's NVRAM rewrite (#16449), not an operator choice, so the
+# recorded slot front is re-asserted. See the recorded-front block below.
 
 set -u
 
@@ -154,15 +158,42 @@ record_front() {
     return 0
 }
 
-# read_recorded_front : sets REC_FRONT / REC_SLOT, or empties.
+# read_recorded_front : sets REC_FRONT / REC_SLOT / REC_OP_FRONT, or empties.
+# REC_OP_FRONT=1 iff a valid non-slot (operator) front was recorded
+# (valid 4-hex front= AND an explicit empty `slot=` line).
+# Rejects files containing any NUL byte (POSIX dash $(...) strips NULs) and
+# validates strictly on the first ^front= and ^slot= lines inside sed.
 read_recorded_front() {
-    REC_FRONT=""; REC_SLOT=""
-    [ -f "$STATE_FILE" ] || return 0
-    REC_FRONT=$(sed -nE 's/^front=([0-9A-Fa-f]{4})$/\1/p' "$STATE_FILE" 2>/dev/null | head -1)
-    REC_SLOT=$(sed -nE 's/^slot=(xpf-A|xpf-B)$/\1/p' "$STATE_FILE" 2>/dev/null | head -1)
-    # A recorded slot implies a recorded slot front; inconsistency = garbled.
-    [ -n "$REC_SLOT" ] && [ -z "$REC_FRONT" ] && REC_SLOT=""
+    REC_FRONT=""; REC_SLOT=""; REC_OP_FRONT=""
+    [ -f "$STATE_FILE" ] && [ -r "$STATE_FILE" ] || return 0
+    _rec_raw_len=$(wc -c < "$STATE_FILE" 2>/dev/null)
+    _rec_clean_len=$(tr -d '\000' < "$STATE_FILE" 2>/dev/null | wc -c)
+    [ "${_rec_raw_len:-x}" -eq "${_rec_clean_len:-y}" ] 2>/dev/null || return 0
+    _rec_front_raw=$(sed -nE '/^front=/{s/^front=([0-9A-Fa-f]{4})$/\1/p;q;}' "$STATE_FILE" 2>/dev/null)
+    REC_FRONT=$(printf '%s' "$_rec_front_raw" | tr 'a-f' 'A-F')
+    _rec_slot_line=$(sed -nE '/^slot=/{/^slot=(xpf-A|xpf-B)?$/p;q;}' "$STATE_FILE" 2>/dev/null)
+    case "$_rec_slot_line" in
+        "slot=xpf-A") [ -n "$REC_FRONT" ] && REC_SLOT="xpf-A" ;;
+        "slot=xpf-B") [ -n "$REC_FRONT" ] && REC_SLOT="xpf-B" ;;
+        "slot=")      [ -n "$REC_FRONT" ] && REC_OP_FRONT=1 ;;
+    esac
     return 0
+}
+
+# build_bootorder <current-order> <front-id> [extra-front-id ...]
+# Emits a clean, deduplicated comma-separated BootOrder with the valid
+# 4-hex front id(s) first, followed by the remaining valid 4-hex entries
+# from <current-order> in first-seen order. Drops empty tokens (e.g. from
+# a trailing comma in firmware BootOrder) and case-insensitive duplicates.
+build_bootorder() {
+    _bo_cur="$1"
+    shift
+    {
+        for _bo_id in "$@"; do
+            [ -n "$_bo_id" ] && printf '%s\n' "$_bo_id"
+        done
+        printf '%s\n' "$_bo_cur" | tr ',' '\n'
+    } | grep -E '^[0-9A-Fa-f]{4}$' | awk '!seen[toupper($0)]++' | paste -sd, -
 }
 
 # --sync-only: refresh the slot loaders from EFI/ubuntu and exit. Used
@@ -423,23 +454,105 @@ elif [ -n "$PRE_HAS_XPF" ]; then
         log "non-xpf entry $PRE_FRONT already leads BootOrder; preserving"
     fi
     record_front "$PRE_FRONT" "" "$ORDER"
-elif [ -n "$A_ID" ]; then
-    # Neither xpf slot was present in the pre-run BootOrder (fresh box) —
-    # deterministic seed: xpf-A first, xpf-B second, then other entries.
-    REST=$(echo "$ORDER" | tr ',' '\n' | grep -vxF "$A_ID" | grep -vxF "${B_ID:-__none__}" | paste -sd, -)
-    # This remains non-destructive except for the intentional initial default.
-    NEW="$A_ID"
-    [ -n "$B_ID" ] && NEW="$NEW,$B_ID"
-    [ -n "$REST" ] && NEW="$NEW,$REST"
-    log "seeding BootOrder: $NEW (was: $ORDER)"
-    if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
-        ORDER="$NEW"
-    else
-        log "WARNING: failed to seed BootOrder (non-fatal)"
-    fi
-    record_front "$A_ID" "xpf-A" "$ORDER"
 else
-    log "no xpf-A slot id; leaving BootOrder unchanged"
+    # Neither xpf slot was present in the pre-run BootOrder: either a
+    # fresh box (no recorded front) or a full UEFI NVRAM loss (VM
+    # redefinition / fresh OVMF VARS / CMOS reset, #19409). Consult the
+    # recorded front before falling back to the fresh-box xpf-A default
+    # so full NVRAM recovery never silently demotes a promoted xpf-B
+    # slot back to the superseded rollback kernel in xpf-A.
+    read_recorded_front
+    PRE_FRONT_UP=$(printf '%s' "$PRE_FRONT" | tr 'a-f' 'A-F')
+    if [ -n "$REC_OP_FRONT" ] && [ -n "$PRE_FRONT" ] && \
+            [ "$PRE_FRONT_UP" = "$REC_FRONT" ]; then
+        # The operator explicitly placed this non-xpf entry in front
+        # before both xpf slots disappeared, and it still leads
+        # PRE_ORDER — preserve it rather than overriding the operator,
+        # while ensuring any existing/recreated xpf-A/xpf-B entries are
+        # reachable behind it without duplicates.
+        NEW=$(build_bootorder "$ORDER" "$PRE_FRONT" "$A_ID" "$B_ID")
+        if [ "$NEW" != "$ORDER" ]; then
+            log "preserving recorded operator BootOrder front $PRE_FRONT after xpf slot loss: $NEW (was: $ORDER)"
+            if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
+                ORDER="$NEW"
+                record_front "$PRE_FRONT" "" "$ORDER"
+            else
+                log "WARNING: failed to re-assert recorded operator default (non-fatal)"
+            fi
+        else
+            log "recorded operator entry $PRE_FRONT already leads BootOrder; preserving"
+            record_front "$PRE_FRONT" "" "$ORDER"
+        fi
+    else
+        SEED_SLOT=""
+        SEED_ID=""
+        OTHER_ID=""
+        SEED_REASON="fresh"
+        if [ "$REC_SLOT" = "xpf-B" ]; then
+            if [ -n "$B_ID" ]; then
+                SEED_SLOT="xpf-B"
+                SEED_ID="$B_ID"
+                OTHER_ID="$A_ID"
+                SEED_REASON="recovery"
+            elif [ -n "$A_ID" ]; then
+                log "WARNING: full NVRAM recovery wanted recorded front xpf-B, but xpf-B slot id is unavailable; falling back to xpf-A ($A_ID)"
+                SEED_SLOT="xpf-A"
+                SEED_ID="$A_ID"
+                SEED_REASON="fallback"
+            else
+                log "WARNING: full NVRAM recovery wanted recorded front xpf-B, but neither xpf-B nor xpf-A slot id is available; leaving BootOrder unchanged"
+            fi
+        elif [ "$REC_SLOT" = "xpf-A" ]; then
+            if [ -n "$A_ID" ]; then
+                SEED_SLOT="xpf-A"
+                SEED_ID="$A_ID"
+                OTHER_ID="$B_ID"
+                SEED_REASON="recovery"
+            elif [ -n "$B_ID" ]; then
+                log "WARNING: full NVRAM recovery wanted recorded front xpf-A, but xpf-A slot id is unavailable; falling back to xpf-B ($B_ID)"
+                SEED_SLOT="xpf-B"
+                SEED_ID="$B_ID"
+                SEED_REASON="fallback"
+            else
+                log "WARNING: full NVRAM recovery wanted recorded front xpf-A, but neither xpf-A nor xpf-B slot id is available; leaving BootOrder unchanged"
+            fi
+        elif [ -n "$A_ID" ]; then
+            if [ -n "$REC_OP_FRONT" ]; then
+                log "WARNING: recorded operator front $REC_FRONT missing after full NVRAM loss; seeding xpf-A ($A_ID)"
+            fi
+            SEED_SLOT="xpf-A"
+            SEED_ID="$A_ID"
+            OTHER_ID="$B_ID"
+        else
+            log "no xpf-A slot id; leaving BootOrder unchanged"
+        fi
+
+        if [ -n "$SEED_ID" ]; then
+            # Non-destructive except for placing the selected xpf slot(s) first,
+            # dropping any trailing/empty tokens or duplicate Boot#### IDs.
+            NEW=$(build_bootorder "$ORDER" "$SEED_ID" "$OTHER_ID")
+            if [ "$NEW" != "$ORDER" ]; then
+                if [ "$SEED_REASON" = "recovery" ]; then
+                    log "full NVRAM recovery: restoring recorded front $SEED_SLOT ($SEED_ID): $NEW (was: $ORDER)"
+                else
+                    log "seeding BootOrder: $NEW (was: $ORDER)"
+                fi
+                if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
+                    ORDER="$NEW"
+                    record_front "$SEED_ID" "$SEED_SLOT" "$ORDER"
+                else
+                    log "WARNING: failed to seed BootOrder (non-fatal)"
+                fi
+            else
+                if [ "$SEED_REASON" = "recovery" ]; then
+                    log "full NVRAM recovery: recorded front $SEED_SLOT ($SEED_ID) already leads BootOrder: $ORDER"
+                else
+                    log "seeded slot $SEED_SLOT ($SEED_ID) already leads BootOrder: $ORDER"
+                fi
+                record_front "$SEED_ID" "$SEED_SLOT" "$ORDER"
+            fi
+        fi
+    fi
 fi
 
 log "done"

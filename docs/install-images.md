@@ -734,20 +734,34 @@ with "BootOrder front ... is neither A/B slot" — permanently, because
 `xpf-uefi-slots` used to preserve *any* non-xpf front as an operator
 choice.
 
-The registrar now records the front it leaves on every run in
-`/var/lib/xpf/uefi-bootorder-front` (`front=` / `slot=` / `order=`).
-When the current front is the distributor entry (`\EFI\ubuntu\shimx64.efi`)
-and the recorded front is an xpf slot, the registrar re-asserts the
-recorded slot front: the distributor entry appeared *after* xpf's last
-write, so it is the postinst's rewrite, not an operator choice. A
-genuine operator front is still preserved: a PXE (or any non-distributor)
-front is never taken over, and a distributor front with **no** recorded
-slot front (fresh state, or an operator front recorded earlier) is
-preserved and recorded as the operator front. Missing or garbled state
-never causes a takeover. The baked image never ships a recorded front
-(it is in the sysprep purge list), so a clone's first boot seeds and
-records its own slot front. After the recovery boot, `BootCurrent` is
-the slot again and the kernel arm proceeds.
+The registrar and kernel promotion (`xpfd upgrade kernel promote`) both
+maintain `/var/lib/xpf/uefi-bootorder-front` (`front=` / `slot=` /
+`order=`), written atomically whenever `BootOrder` is confirmed,
+promoted, or reverted. When the current front is the distributor entry
+(`\EFI\ubuntu\shimx64.efi`) and the recorded front is an xpf slot, the
+registrar re-asserts the recorded slot front: the distributor entry
+appeared *after* xpf's last write, so it is the postinst's rewrite, not
+an operator choice. A genuine operator front is still preserved: a PXE
+(or any non-distributor) front is never taken over, and a distributor
+front with **no** recorded slot front (fresh state, or an operator front
+recorded earlier) is preserved and recorded as the operator front.
+Missing or garbled state never causes a takeover. The baked image never
+ships a recorded front (it is in the sysprep purge list), so a clone's
+first boot seeds and records its own slot front. After the recovery
+boot, `BootCurrent` is the slot again and the kernel arm proceeds.
+
+The same recorded front also governs full UEFI NVRAM loss (#19409):
+because `xpfd upgrade kernel promote` updates
+`/var/lib/xpf/uefi-bootorder-front` immediately on promotion (and
+restores it on revert), even a full NVRAM wipe (VM redefinition, fresh
+OVMF VARS, or CMOS reset) immediately after promotion without an
+intervening intact-NVRAM reboot restores the promoted slot (`xpf-B`,
+falling back with a warning if that slot is missing from the ESP) rather
+than blindly reseeding `xpf-A` (which would silently boot the superseded
+rollback kernel below the anti-rollback floor). A fresh box with no
+state file (or a corrupt state file) still seeds `xpf-A` first, and a
+recorded operator front that still leads `BootOrder` is preserved (with
+existing/recreated xpf slots kept reachable behind it).
 
 
 ### #7163 — session-sync is a FLAG DAY at wire version 2

@@ -362,6 +362,12 @@ type KernelSystem interface {
 	// NON-DESTRUCTIVELY (preserving all other entries), making it the
 	// durable default. Used to promote the candidate slot.
 	SetBootOrderFront(bootID string) error
+	// WriteBootOrderFront durably persists /var/lib/xpf/uefi-bootorder-front
+	// (matching scripts/image/xpf-uefi-slots:record_front byte-for-byte) so
+	// full UEFI NVRAM loss recovery (#19409) and distributor-takeover recovery
+	// (#16449) observe the promoted or restored slot immediately without
+	// waiting for an extra intact-NVRAM reboot.
+	WriteBootOrderFront(frontID, slot string, order []string) error
 	// DisarmWatchdog stops the hardware watchdog after a successful promote or
 	// a failed arm unwind.
 	DisarmWatchdog() error

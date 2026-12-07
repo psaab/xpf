@@ -991,6 +991,12 @@ func (r *KernelRunner) verifyAndPromote(j *KernelJournal, candID, running string
 	if err := r.advanceKernelFloor(j); err != nil {
 		return KernelRollOutcome{}, r.revert(j, fmt.Errorf("persist anti-rollback floor: %w", err))
 	}
+	// Persist the promoted slot in /var/lib/xpf/uefi-bootorder-front (#19409):
+	// xpf-uefi-slots.service already ran early in this candidate boot while
+	// BootOrder still led with the old slot, so without updating the recorded
+	// front here a full NVRAM loss before an extra intact-NVRAM reboot would
+	// read the stale pre-promotion slot and boot below kernel-floor.
+	r.recordBootOrderFront(candID, j.InactiveSlot)
 	if err := sys.DisarmWatchdog(); err != nil {
 		r.logf("kernel-upgrade promote: WARNING disarm watchdog: %v", err)
 	}
@@ -1155,6 +1161,8 @@ func (r *KernelRunner) restoreKnownGood(j *KernelJournal) {
 		if activeID, ok := entries[j.ActiveSlot]; ok {
 			if err := sys.SetBootOrderFront(activeID); err != nil {
 				r.logf("kernel-upgrade: WARNING restore known-good BootOrder front: %v", err)
+			} else {
+				r.recordBootOrderFront(activeID, j.ActiveSlot)
 			}
 		} else {
 			r.logf("kernel-upgrade: WARNING active slot %s not in NVRAM", j.ActiveSlot)

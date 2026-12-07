@@ -50,15 +50,21 @@ type fakeKernelSystem struct {
 	// non-zero exit after the write). The write must still be visible so
 	// the arm's clear-on-failure and the boot-time trial predicate see
 	// the queued one-shot the error claimed never happened.
-	setBootNextLands    bool
-	rebootErr           error
-	armWatchdogCalls    int
-	disarmWatchdogCalls int
-	bootOrderFrontErr   bool
-	verifyPass          bool
-	verifyErr           error
-	beaconPass          bool
-	beaconErr           error
+	setBootNextLands       bool
+	rebootErr              error
+	armWatchdogCalls       int
+	disarmWatchdogCalls    int
+	bootOrderFrontErr      bool
+	bootOrderFrontID       string
+	bootOrderFrontSlot     string
+	bootOrderFrontOrder    []string
+	bootOrderFrontWrites   int
+	bootOrderFrontWriteErr error
+	bootOrderFrontWriteFn  func(frontID, slot string, order []string) error
+	verifyPass             bool
+	verifyErr              error
+	beaconPass             bool
+	beaconErr              error
 
 	rebooted        bool
 	promotionMarker string
@@ -260,6 +266,20 @@ func (f *fakeKernelSystem) SetBootOrderFront(id string) error {
 		}
 	}
 	f.order = out
+	return nil
+}
+func (f *fakeKernelSystem) WriteBootOrderFront(frontID, slot string, order []string) error {
+	f.log("record-bootorder-front:" + slot + ":" + frontID)
+	f.bootOrderFrontWrites++
+	if f.bootOrderFrontWriteErr != nil {
+		return f.bootOrderFrontWriteErr
+	}
+	f.bootOrderFrontID = frontID
+	f.bootOrderFrontSlot = slot
+	f.bootOrderFrontOrder = append([]string(nil), order...)
+	if f.bootOrderFrontWriteFn != nil {
+		return f.bootOrderFrontWriteFn(frontID, slot, order)
+	}
 	return nil
 }
 func (f *fakeKernelSystem) DisarmWatchdog() error {

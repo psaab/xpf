@@ -29,6 +29,11 @@ hypotheticals:
     the front xpf leaves and re-asserts a recorded SLOT front when the
     distributor entry appears in front; a genuine operator front (PXE, or
     Ubuntu with no recorded slot front) is still preserved.
+  * full NVRAM loss (#19409) — when both xpf-A and xpf-B are absent from
+    BootOrder (VM redefinition / fresh OVMF VARS / CMOS reset), blindly
+    seeding xpf-A first silently demotes a promoted xpf-B box back to the
+    superseded rollback kernel below the anti-rollback floor. The registrar
+    must consult the recorded front first and restore xpf-B when recorded.
 
 Method: the REAL script, run by a REAL /bin/sh, with PATH shadowed by mocks:
 `efibootmgr` models NVRAM as two state files, and `findmnt`/`lsblk` provide the
@@ -109,6 +114,29 @@ create)
     else printf '%s' "$id" > "$NV/order"; fi
     ;;
 order)
+    [ -n "${MOCK_BOOTORDER_RC:-}" ] && exit "$MOCK_BOOTORDER_RC"
+    # Validate BootOrder syntax strictly like real efibootmgr: non-empty,
+    # no leading/trailing/empty comma tokens, every token 4 hex digits,
+    # and no duplicate Boot#### IDs.
+    [ -n "$neworder" ] || exit 1
+    case ",$neworder," in
+        *,,*) exit 1 ;;
+    esac
+    _seen=","
+    _oldifs="$IFS"
+    IFS=","
+    for _tok in $neworder; do
+        case "$_tok" in
+            [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+            *) IFS="$_oldifs"; exit 1 ;;
+        esac
+        _utok=$(printf '%s' "$_tok" | tr 'a-f' 'A-F')
+        case "$_seen" in
+            *",$_utok,"*) IFS="$_oldifs"; exit 1 ;;
+        esac
+        _seen="${_seen}${_utok},"
+    done
+    IFS="$_oldifs"
     printf '%s' "$neworder" > "$NV/order"
     ;;
 render)
@@ -173,8 +201,9 @@ class _SlotsBase(unittest.TestCase):
             self.skipTest("no host block device to name as the ESP source")
         self.esp_src, self.esp_disk = esp_src, esp_disk
 
-        self.tmp = Path(tempfile.mkdtemp(prefix="xpf-uefi-slots-test."))
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)]))
+        tmp = Path(tempfile.mkdtemp(prefix="xpf-uefi-slots-test."))
+        self.tmp = tmp
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)])
 
         self.devroot = self.tmp / "dev"
         self.devroot.mkdir()
@@ -577,6 +606,249 @@ class DistributorTakeover16449Tests(_SlotsBase):
         self.assertEqual(self.recorded(),
                          {"front": a, "slot": "xpf-A",
                           "order": ",".join(self.order())})
+
+
+class FullNvramLoss19409Tests(_SlotsBase):
+    """#19409: full UEFI NVRAM loss must respect the recorded BootOrder front.
+
+    RED on master: when both xpf-A and xpf-B are absent from BootOrder
+    (PRE_HAS_XPF empty), the registrar fell through to the fresh-seed arm
+    without calling read_recorded_front, blindly writing A_ID,B_ID,... and
+    overwriting /var/lib/xpf/uefi-bootorder-front with slot=xpf-A even when
+    xpf-B was the promoted slot.
+    """
+
+    def test_full_nvram_loss_empty_bootorder_restores_recorded_slot_b(self):
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000")
+        self.seed([], "")
+        res = self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [b, a],
+                         "full NVRAM loss with recorded slot=xpf-B must "
+                         "restore xpf-B ahead of xpf-A")
+        self.assertEqual(self.recorded(),
+                         {"front": b, "slot": "xpf-B", "order": f"{b},{a}"})
+        self.assertIn("full NVRAM recovery", res.stderr)
+        self.assertIn("xpf-B", res.stderr)
+        # Idempotent on subsequent boot.
+        self.run_slots()
+        self.assertEqual(self.order(), [b, a])
+        self.assertEqual(self.recorded().get("slot"), "xpf-B")
+
+    def test_full_nvram_loss_firmware_default_bootorder_restores_recorded_slot_b(self):
+        # Firmware auto-recreated non-xpf entries (e.g. UEFI Shell / ubuntu /
+        # PXE) after NVRAM wipe; neither xpf slot is in PRE_ORDER.
+        shell = "0005|UEFI Shell|\\EFI\\shell.efi"
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000,0001")
+        self.seed([shell, UBUNTU, PXE], "0005,0000,0001")
+        self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [b, a, "0005", "0000", "0001"])
+        self.assertEqual(self.recorded(),
+                         {"front": b, "slot": "xpf-B",
+                          "order": ",".join(self.order())})
+
+    def test_full_bootorder_loss_actively_reorders_recorded_slot_b_first(self):
+        # BootOrder lost both xpf slots (PRE_ORDER="0005"), while xpf-B's
+        # entry (0008) survived and xpf-A must be recreated. Creating xpf-A
+        # prepends A_ID ahead of 0005 without 0008 in ORDER — so restoring B
+        # requires an explicit --bootorder rewrite, not passive reliance on
+        # efibootmgr --create's prepend ordering.
+        shell = "0005|UEFI Shell|\\EFI\\shell.efi"
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0005")
+        self.seed(["0008|xpf-B|\\EFI\\xpf-B\\shimx64.efi", shell], "0005")
+        res = self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        self.assertEqual(self.order(), ["0008", a, "0005"])
+        self.assertTrue(any("--bootorder" in c for c in self.calls()),
+                        "registrar did not actively rewrite BootOrder to put "
+                        "recorded xpf-B first")
+        self.assertIn("restoring recorded front xpf-B", res.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": "0008", "slot": "xpf-B",
+                          "order": f"0008,{a},0005"})
+
+    def test_full_nvram_loss_recorded_slot_b_only_b_staged(self):
+        # Only xpf-B exists on the ESP: full NVRAM loss with recorded xpf-B
+        # must restore B_ID first without requiring A_ID to be present.
+        (self.esp / "EFI" / "xpf-A" / "shimx64.efi").unlink()
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000")
+        self.seed([UBUNTU], "0000")
+        self.run_slots()
+        self.assertEqual(self.ids_for("xpf-A"), [])
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [b, "0000"])
+        self.assertEqual(self.recorded(),
+                         {"front": b, "slot": "xpf-B", "order": f"{b},0000"})
+
+    def test_full_nvram_loss_recorded_slot_b_missing_esp_falls_back_to_slot_a(self):
+        # Recorded front says xpf-B, but xpf-B is missing from the ESP while
+        # xpf-A is intact: must warn loudly and fall back cleanly to A_ID.
+        (self.esp / "EFI" / "xpf-B" / "shimx64.efi").unlink()
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000")
+        self.seed([UBUNTU], "0000")
+        res = self.run_slots()
+        self.assertEqual(self.ids_for("xpf-B"), [])
+        a = self.ids_for("xpf-A")[0]
+        self.assertEqual(self.order(), [a, "0000"])
+        self.assertIn("WARNING", res.stderr)
+        self.assertIn("xpf-B", res.stderr)
+        self.assertIn("falling back to xpf-A", res.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": a, "slot": "xpf-A", "order": f"{a},0000"})
+
+    def test_full_nvram_loss_recorded_slot_a_restores_slot_a_first(self):
+        self.seed_recorded("0007", "xpf-A", "0007,0008,0000")
+        self.seed([UBUNTU], "0000")
+        res = self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [a, b, "0000"])
+        self.assertIn("full NVRAM recovery: restoring recorded front xpf-A",
+                      res.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": a, "slot": "xpf-A",
+                          "order": f"{a},{b},0000"})
+
+    def test_full_nvram_loss_recorded_slot_a_missing_esp_falls_back_to_slot_b(self):
+        # Symmetric fallback: recorded front says xpf-A, but xpf-A is unstaged
+        # on the ESP while xpf-B is intact -> warn loudly and fall back to B.
+        (self.esp / "EFI" / "xpf-A" / "shimx64.efi").unlink()
+        self.seed_recorded("0007", "xpf-A", "0007,0008,0000")
+        self.seed([UBUNTU], "0000")
+        res = self.run_slots()
+        self.assertEqual(self.ids_for("xpf-A"), [])
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [b, "0000"])
+        self.assertIn("WARNING", res.stderr)
+        self.assertIn("xpf-A", res.stderr)
+        self.assertIn("falling back to xpf-B", res.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": b, "slot": "xpf-B", "order": f"{b},0000"})
+
+    def test_full_nvram_loss_absent_state_file_seeds_slot_a(self):
+        # Genuine factory first boot (no recorded state file) with empty
+        # NVRAM must still deterministically seed xpf-A first.
+        self.assertFalse(self.state_file.exists())
+        self.seed([], "")
+        self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [a, b])
+        self.assertEqual(self.recorded(),
+                         {"front": a, "slot": "xpf-A", "order": f"{a},{b}"})
+
+    def test_full_nvram_loss_corrupt_state_file_seeds_slot_a(self):
+        pwn = self.tmp / "pwned-metachar"
+        for name, content in (
+            ("binary-garbage", "garbage\x00not a state file\n"),
+            ("nul-in-empty-slot", "front=0000\nslot=\x00\norder=0000\n"),
+            ("nul-in-slot-b", "front=0008\nslot=xpf-B\x00\norder=0008\n"),
+            ("missing-front", "slot=xpf-B\norder=0008,0007\n"),
+            ("missing-slot-line", "front=0000\norder=0000,0007\n"),
+            ("unknown-slot", "front=0000\nslot=garbage\norder=0000,0007\n"),
+            ("corrupt-first-front", "front=ZZZZ\nfront=0008\nslot=xpf-B\n"),
+            ("shell-metacharacters",
+             f"front=$(touch {pwn})\nslot=xpf-B;touch {pwn}\n"),
+        ):
+            with self.subTest(case=name):
+                self.setUp()
+                self.state_file.write_text(content)
+                self.seed([UBUNTU], "0000")
+                self.run_slots()
+                a = self.ids_for("xpf-A")[0]
+                b = self.ids_for("xpf-B")[0]
+                self.assertEqual(self.order(), [a, b, "0000"])
+                self.assertEqual(self.recorded(),
+                                 {"front": a, "slot": "xpf-A",
+                                  "order": f"{a},{b},0000"})
+                self.assertFalse(pwn.exists(),
+                                 "shell metacharacters in state file executed")
+
+    def test_full_nvram_loss_bootorder_failure_preserves_existing_state_file(self):
+        # If efibootmgr --bootorder fails when restoring xpf-B (or falling
+        # back), do NOT overwrite /var/lib/xpf/uefi-bootorder-front with a
+        # state that was never committed to NVRAM.
+        shell = "0005|UEFI Shell|\\EFI\\shell.efi"
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0005")
+        self.seed(["0008|xpf-B|\\EFI\\xpf-B\\shimx64.efi", shell], "0005")
+        self.env_extra["MOCK_BOOTORDER_RC"] = "1"
+        res = self.run_slots()
+        self.assertIn("WARNING: failed to seed BootOrder", res.stderr)
+        # Original recorded state must remain completely untouched.
+        self.assertEqual(self.recorded(),
+                         {"front": "0008", "slot": "xpf-B",
+                          "order": "0008,0007,0005"})
+
+    def test_full_nvram_loss_recorded_operator_front_surviving_preserved(self):
+        # Operator explicitly placed PXE (0001) first (recorded with empty
+        # slot=), then both xpf slots disappeared while 0001 still leads
+        # PRE_ORDER: preserve the operator's front instead of stealing it.
+        self.seed_recorded("0001", "", "0001,0007,0008,0000")
+        self.seed([UBUNTU, PXE], "0001,0000")
+        self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), ["0001", a, b, "0000"])
+        self.assertEqual(self.recorded().get("front"), "0001")
+        self.assertEqual(self.recorded().get("slot"), "")
+
+    def test_bootorder_only_wipe_surviving_operator_front_reinserts_existing_slots(self):
+        # BootOrder dropped both xpf slots (PRE_ORDER="0001,0000") while
+        # 0007 (xpf-A) and 0008 (xpf-B) still exist in NVRAM entries (so
+        # register_slot does not call --create). Preserving operator front
+        # 0001 must still re-insert 0007 and 0008 behind it cleanly.
+        self.seed_recorded("0001", "", "0001,0007,0008,0000")
+        self.seed(["0007|xpf-A|\\EFI\\xpf-A\\shimx64.efi",
+                   "0008|xpf-B|\\EFI\\xpf-B\\shimx64.efi", UBUNTU, PXE],
+                  "0001,0000")
+        self.run_slots()
+        self.assertEqual(self.order(), ["0001", "0007", "0008", "0000"])
+        self.assertEqual(self.recorded(),
+                         {"front": "0001", "slot": "",
+                          "order": "0001,0007,0008,0000"})
+
+    def test_full_nvram_loss_lowercase_hex_operator_front_case_normalized(self):
+        # Lowercase hex in recorded front=000a matches uppercase Boot000A.
+        pxe_a = "000A|UEFI PXE-A|PciRoot(0x0)/Pci(0x3,0x0)"
+        self.seed_recorded("000a", "", "000a,0007,0008,0000")
+        self.seed([UBUNTU, pxe_a], "000A,0000")
+        self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), ["000A", a, b, "0000"])
+        self.assertEqual(self.recorded().get("front"), "000A")
+        self.assertEqual(self.recorded().get("slot"), "")
+
+    def test_full_nvram_loss_trailing_comma_and_duplicates_sanitized(self):
+        # Firmware BootOrder with trailing comma and duplicate entries must
+        # be sanitized cleanly (no empty tokens or duplicates passed to
+        # efibootmgr --bootorder, which strict MOCK_EFIBOOTMGR rejects).
+        shell = "0005|UEFI Shell|\\EFI\\shell.efi"
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0005,0000")
+        self.seed(["0008|xpf-B|\\EFI\\xpf-B\\shimx64.efi", shell, UBUNTU],
+                  "0005,0005,0000,")
+        self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        self.assertEqual(self.order(), ["0008", a, "0005", "0000"])
+        self.assertEqual(self.recorded(),
+                         {"front": "0008", "slot": "xpf-B",
+                          "order": f"0008,{a},0005,0000"})
+
+    def test_full_nvram_loss_recorded_operator_front_wiped_seeds_slot_a(self):
+        # Operator had PXE (0001) recorded, then a total NVRAM wipe erased
+        # 0001 too (PRE_ORDER empty): fall back cleanly to seeding xpf-A.
+        self.seed_recorded("0001", "", "0001,0007,0008")
+        self.seed([], "")
+        res = self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [a, b])
+        self.assertIn("WARNING", res.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": a, "slot": "xpf-A", "order": f"{a},{b}"})
 
 
 class NonFatalDegradeTests(_SlotsBase):
