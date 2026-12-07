@@ -610,6 +610,8 @@ fn cached_cos_tx_selection_flowless(
             );
             filter_dscp_rewrite = input_result.dscp_rewrite;
             filter_forwarding_class = input_result.forwarding_class;
+            // #19472: dedups shared runtime IDs across output + ingress,
+            // matching `MeteredThreeColorPolicers` on the live flowless path.
             three_color_policers.extend(input_result.three_color_policers);
         }
     }
@@ -794,6 +796,8 @@ fn resolve_cached_cos_tx_selection_impl(
             if output_filter.is_none() {
                 filter_counters = ingress_result.counters;
             }
+            // #19472: dedups shared runtime IDs across output + ingress,
+            // matching `MeteredThreeColorPolicers` on the live flow-keyed path.
             three_color_policers.extend(ingress_result.three_color_policers);
         }
     }
@@ -1271,6 +1275,12 @@ fn resolve_cos_tx_selection_internal(
         let mut filter_counters = crate::filter::CachedFilterCounters::default();
         let mut three_color_policers = crate::filter::CachedThreeColorPolicers::default();
         let mut deferred_policer_dscp_rewrite = None;
+        // #19472: track metered policer runtime IDs across the egress output
+        // walk and ingress input re-walk on the stack (no Arc clones, no heap
+        // allocs) so a shared filter term is metered once per packet, matching
+        // `CachedThreeColorPolicers` dedup on flow-cache replay and deferred
+        // settlement.
+        let mut metered_policers = crate::filter::MeteredThreeColorPolicers::new();
         // #6236 PR-2C: fold the `needs_tx_eval` precheck and the output-filter
         // fetch into ONE lookup (see the cached flowless arm above).
         let mut reject = false;
@@ -1299,7 +1309,7 @@ fn resolve_cos_tx_selection_internal(
                     meta.pkt_len as u64,
                 )
             } else if let Some(now_ns) = now_ns {
-                crate::filter::evaluate_filter_ref_tx_selection_runtime_counted(
+                crate::filter::evaluate_filter_ref_tx_selection_runtime_counted_dedup(
                     output_filter,
                     src_ip,
                     dst_ip,
@@ -1310,6 +1320,7 @@ fn resolve_cos_tx_selection_internal(
                     extra,
                     meta.pkt_len as u64,
                     now_ns,
+                    &mut metered_policers,
                 )
             } else {
                 crate::filter::evaluate_filter_ref_tx_selection_counted(
@@ -1341,6 +1352,7 @@ fn resolve_cos_tx_selection_internal(
             filter_log = output_result.log_match;
             if defer_side_effects {
                 filter_counters = output_result.counters;
+                // #19472: dedups shared runtime IDs with the ingress arm below.
                 three_color_policers.extend(output_result.three_color_policers);
                 deferred_policer_dscp_rewrite = output_result.dscp_rewrite;
             }
@@ -1404,7 +1416,7 @@ fn resolve_cos_tx_selection_internal(
                         meta.pkt_len as u64,
                     )
                 } else if let Some(now_ns) = now_ns {
-                    crate::filter::evaluate_filter_ref_tx_selection_runtime_uncounted(
+                    crate::filter::evaluate_filter_ref_tx_selection_runtime_uncounted_dedup(
                         ingress_filter,
                         src_ip,
                         dst_ip,
@@ -1415,6 +1427,7 @@ fn resolve_cos_tx_selection_internal(
                         input_extra,
                         meta.pkt_len as u64,
                         now_ns,
+                        &mut metered_policers,
                     )
                 } else {
                     crate::filter::evaluate_filter_ref_tx_selection_uncounted(
@@ -1431,6 +1444,8 @@ fn resolve_cos_tx_selection_internal(
                 };
                 drop |= ingress_result.policer_drop;
                 if defer_side_effects {
+                    // #19472: dedups shared runtime IDs across output + ingress,
+                    // matching `MeteredThreeColorPolicers` on the live flowless path.
                     three_color_policers.extend(ingress_result.three_color_policers);
                 }
                 filter_forwarding_class = ingress_result.forwarding_class;
@@ -1545,6 +1560,12 @@ fn resolve_cos_tx_selection_internal(
     } else {
         None
     };
+    // #19472: track metered policer runtime IDs across the egress output walk
+    // and the ingress input re-walk on the stack (zero Arc clones, zero heap
+    // allocations) so a policer term reached through both hooks is charged
+    // once per packet, matching `CachedThreeColorPolicers` dedup on flow-cache
+    // replay (`resolve_cached_cos_tx_selection_impl`) and deferred settlement.
+    let mut metered_policers = crate::filter::MeteredThreeColorPolicers::new();
     // #6236 PR-2C: `output_filter` is already gated on `needs_tx_eval()` by
     // `interface_output_filter_needing_tx_eval`, so no second `.filter()`.
     let output_result = if let Some(output_filter) = output_filter {
@@ -1561,7 +1582,7 @@ fn resolve_cos_tx_selection_internal(
                 meta.pkt_len as u64,
             )
         } else if let Some(now_ns) = now_ns {
-            crate::filter::evaluate_filter_ref_tx_selection_runtime_counted(
+            crate::filter::evaluate_filter_ref_tx_selection_runtime_counted_dedup(
                 output_filter,
                 flow_key.src_ip,
                 flow_key.dst_ip,
@@ -1572,6 +1593,7 @@ fn resolve_cos_tx_selection_internal(
                 extra,
                 meta.pkt_len as u64,
                 now_ns,
+                &mut metered_policers,
             )
         } else {
             crate::filter::evaluate_filter_ref_tx_selection_counted(
@@ -1633,7 +1655,7 @@ fn resolve_cos_tx_selection_internal(
                 meta.pkt_len as u64,
             )
         } else if let Some(now_ns) = now_ns {
-            crate::filter::evaluate_filter_ref_tx_selection_runtime_uncounted(
+            crate::filter::evaluate_filter_ref_tx_selection_runtime_uncounted_dedup(
                 ingress_filter,
                 ingress_key.src_ip,
                 ingress_key.dst_ip,
@@ -1644,6 +1666,7 @@ fn resolve_cos_tx_selection_internal(
                 extra,
                 meta.pkt_len as u64,
                 now_ns,
+                &mut metered_policers,
             )
         } else {
             crate::filter::evaluate_filter_ref_tx_selection_uncounted(
@@ -1672,6 +1695,8 @@ fn resolve_cos_tx_selection_internal(
     let (filter_counters, three_color_policers, deferred_policer_dscp_rewrite) =
         if defer_side_effects {
             let mut policers = output_result.three_color_policers;
+            // #19472: dedups shared runtime IDs across output + ingress,
+            // matching `MeteredThreeColorPolicers` on the live metered path.
             policers.extend(ingress_policers);
             (
                 output_result.counters,

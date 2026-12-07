@@ -14182,3 +14182,256 @@ fn live_tx_selection_walks_do_not_clone_handles_16496() {
     drop(walk);
     crate::filter::flush_recorded_filter_counters();
 }
+
+/// #19472: architectural invariant + single-walk dedup guard for
+/// `MeteredThreeColorPolicers`.
+///
+/// Pins the actual `MeteredThreeColorPolicerEntry` and
+/// `MeteredThreeColorPolicers` layout (8-byte drop-free entries, inline-8
+/// `SmallVec`), verifies that a caller-owned `MeteredThreeColorPolicers`
+/// populated by `evaluate_filter_ref_tx_selection_runtime_counted_dedup`
+/// retains zero `Arc` clones while both `metered` and `res` are alive, and
+/// verifies zero heap allocations for <=8 distinct policers plus clean spill
+/// and cached `dscp_rewrite` replay when >8 distinct policers are metered.
+#[test]
+fn tx_selection_live_walk_dedups_repeated_policer_id_zero_alloc_19472() {
+    use std::sync::Arc as StdArc;
+
+    assert_eq!(
+        std::mem::size_of::<MeteredThreeColorPolicerEntry>(),
+        8,
+        "#19472: MeteredThreeColorPolicerEntry must stay 8 bytes (no hidden padding)"
+    );
+    assert!(
+        !std::mem::needs_drop::<MeteredThreeColorPolicerEntry>(),
+        "#19472: MeteredThreeColorPolicerEntry must be drop-free (no Arc handles)"
+    );
+    assert_eq!(
+        std::mem::size_of::<MeteredThreeColorPolicers>(),
+        std::mem::size_of::<smallvec::SmallVec<[MeteredThreeColorPolicerEntry; 8]>>(),
+        "#19472: MeteredThreeColorPolicers layout must match SmallVec<[MeteredThreeColorPolicerEntry; 8]>"
+    );
+
+    let treatments = ThreeColorTreatments {
+        green: ColorTreatment::default(),
+        yellow: ColorTreatment::default(),
+        red: ColorTreatment::drop(),
+    };
+    let state = ThreeColorPolicerState::sr_tcm_with_treatments(1_000, 1_000, 1, true, treatments)
+        .expect("valid srTCM");
+    let shared_pol = StdArc::new(ThreeColorPolicerRuntime::new(
+        97_472,
+        "shared-pol".into(),
+        state,
+    ));
+    let make_term_with =
+        |id: u32, name: &str, pol: &StdArc<ThreeColorPolicerRuntime>, cont: bool| FilterTerm {
+            id,
+            name: name.into(),
+            source_v4: Vec::new(),
+            source_v6: Vec::new(),
+            dest_v4: Vec::new(),
+            dest_v6: Vec::new(),
+            source_addr_constrained: false,
+            dest_addr_constrained: false,
+            source_except: false,
+            dest_except: false,
+            protocol_bitmap: [0; 4],
+            protocol_match_enabled: false,
+            source_ports: PortMatcher::Any,
+            dest_ports: PortMatcher::Any,
+            source_port_constrained: false,
+            dest_port_constrained: false,
+            source_port_except: false,
+            dest_port_except: false,
+            dscp_bitmap: 0,
+            dscp_match_enabled: false,
+            tcp_flags_mask: None,
+            tcp_flags_forbidden: None,
+            is_fragment: false,
+            icmp_type_bitmap: [0; 4],
+            icmp_type_match_enabled: false,
+            icmp_code_bitmap: [0; 4],
+            icmp_code_match_enabled: false,
+            flex_enabled: false,
+            flex_offset: 0,
+            flex_length: 0,
+            flex_value: 0,
+            flex_mask: 0,
+            flex_match_start: FlexMatchStart::Layer3,
+            action: FilterAction::Accept,
+            continue_term: cont,
+            count: String::new(),
+            has_count: false,
+            log: false,
+            policer_name: StdArc::from(""),
+            three_color_policer: Some(StdArc::clone(pol)),
+            routing_instance: StdArc::from(""),
+            forwarding_class: StdArc::from(""),
+            dscp_rewrite: None,
+            counter: StdArc::new(FilterTermCounter::default()),
+        };
+    let filter = Filter {
+        id: 1,
+        name: "dup-pol".into(),
+        family: "inet".into(),
+        terms: vec![
+            make_term_with(1, "t1", &shared_pol, true),
+            make_term_with(2, "t2", &shared_pol, false),
+        ],
+        affects_tx_selection: false,
+        affects_route_lookup: false,
+        has_counter_terms: false,
+        has_log_terms: false,
+        has_terminal_action_terms: false,
+        has_dscp_match_terms: false,
+        has_per_packet_l4_match_terms: false,
+        has_three_color_policer_terms: true,
+    };
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let strong_before = StdArc::strong_count(&shared_pol);
+
+    // Caller-owned tracker stays alive across the strong-count check so a
+    // regression that stored `Arc<ThreeColorPolicerRuntime>` in the tracker
+    // or on `res.three_color_policers` immediately fails this assertion.
+    let mut metered = MeteredThreeColorPolicers::new();
+    let (res, allocs) = crate::test_alloc::count_allocs(|| {
+        evaluate_filter_ref_tx_selection_runtime_counted_dedup(
+            &filter,
+            src,
+            dst,
+            PROTO_TCP,
+            12345,
+            443,
+            0,
+            TermMatchExtra::default(),
+            800,
+            0,
+            &mut metered,
+        )
+    });
+    assert_eq!(allocs, 0, "#19472: metered dedup walk must not allocate");
+    assert!(
+        res.three_color_policers.is_empty(),
+        "#19472/#16496: live metered walk must not collect policer handles"
+    );
+    assert_eq!(
+        StdArc::strong_count(&shared_pol),
+        strong_before,
+        "#19472/#16496: live metered tracker + result must hold zero policer Arc clones"
+    );
+    assert!(
+        !res.policer_drop,
+        "#19472: 800B must admit once against 1000B CBS"
+    );
+    assert!(res.policer_metered);
+    drop(res);
+    drop(metered);
+    let st = shared_pol.status();
+    assert_eq!(st.green_packets, 1);
+    assert_eq!(st.green_bytes, 800);
+    assert_eq!(st.red_packets, 0);
+    assert_eq!(st.drop_packets, 0);
+
+    // Spill (>8 distinct policer IDs) + dscp_rewrite replay: 10 distinct
+    // policers (first marks DSCP 46, remaining 9 carry no rewrite) followed by
+    // a re-walk hitting policer 0 again must spill cleanly, meter each of the
+    // 10 runtimes once, and replay policer 0's DSCP 46 on the second encounter.
+    let spill_pols: Vec<StdArc<ThreeColorPolicerRuntime>> = (0..10u32)
+        .map(|i| {
+            let t = ThreeColorTreatments {
+                green: if i == 0 {
+                    ColorTreatment::rewrite(46)
+                } else {
+                    ColorTreatment::default()
+                },
+                yellow: ColorTreatment::default(),
+                red: ColorTreatment::drop(),
+            };
+            let s = ThreeColorPolicerState::sr_tcm_with_treatments(1_000, 1_000, 1, true, t)
+                .expect("valid srTCM");
+            StdArc::new(ThreeColorPolicerRuntime::new(
+                97_500 + i,
+                format!("spill-pol-{i}"),
+                s,
+            ))
+        })
+        .collect();
+    let spill_terms: Vec<FilterTerm> = spill_pols
+        .iter()
+        .enumerate()
+        .map(|(i, p)| make_term_with(i as u32 + 1, &format!("s{i}"), p, i + 1 < spill_pols.len()))
+        .collect();
+    let spill_filter = Filter {
+        id: 2,
+        name: "spill-pol".into(),
+        family: "inet".into(),
+        terms: spill_terms,
+        affects_tx_selection: true,
+        affects_route_lookup: false,
+        has_counter_terms: false,
+        has_log_terms: false,
+        has_terminal_action_terms: false,
+        has_dscp_match_terms: false,
+        has_per_packet_l4_match_terms: false,
+        has_three_color_policer_terms: true,
+    };
+    let replay_filter = Filter {
+        id: 3,
+        name: "replay-pol".into(),
+        family: "inet".into(),
+        terms: vec![make_term_with(1, "r0", &spill_pols[0], false)],
+        affects_tx_selection: true,
+        affects_route_lookup: false,
+        has_counter_terms: false,
+        has_log_terms: false,
+        has_terminal_action_terms: false,
+        has_dscp_match_terms: false,
+        has_per_packet_l4_match_terms: false,
+        has_three_color_policer_terms: true,
+    };
+    let mut spill_metered = MeteredThreeColorPolicers::new();
+    let first = evaluate_filter_ref_tx_selection_runtime_counted_dedup(
+        &spill_filter,
+        src,
+        dst,
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+        800,
+        0,
+        &mut spill_metered,
+    );
+    assert!(!first.policer_drop);
+    assert_eq!(first.dscp_rewrite, Some(46));
+    let second = evaluate_filter_ref_tx_selection_runtime_uncounted_dedup(
+        &replay_filter,
+        src,
+        dst,
+        PROTO_TCP,
+        12345,
+        443,
+        0,
+        TermMatchExtra::default(),
+        800,
+        0,
+        &mut spill_metered,
+    );
+    assert!(!second.policer_drop);
+    assert_eq!(
+        second.dscp_rewrite,
+        Some(46),
+        "#19472: spilled dedup hit must replay recorded policer DSCP rewrite without re-metering"
+    );
+    for (i, pol) in spill_pols.iter().enumerate() {
+        let st = pol.status();
+        assert_eq!(
+            st.green_packets, 1,
+            "#19472: spill policer {i} must be metered exactly once"
+        );
+        assert_eq!(st.red_packets, 0);
+    }
+}

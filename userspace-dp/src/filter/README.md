@@ -219,20 +219,37 @@ Mirrors the BPF firewall-filter pipeline in userspace.
   path. Different terms using the same configured name retain distinct
   handles; duplicate references to one compiled term are still metered
   once.
-  Like `CachedFilterCounters`, the container is a `SmallVec<[_; 2]>`
-  (built once at flow-cache install, only `for_each`-read on the
-  per-packet replay), so the common single/dual-policer case records with
-  no heap allocation and any spill to the heap for >2 policers happens off
-  the packet hot path. **Before #4566 this was a fixed two-`Option`
-  (`first`/`second`) layout that SILENTLY DROPPED the 3rd (and beyond)
-  fall-through policer on the cached path** — a flow with >=3 fall-through
-  three-color policer terms escaped the 3rd+ term's rate limit on every
-  cached packet (rate-limit slack, not a permit/deny bypass; the uncached
-  full-eval path always metered each). Growing the array (option a) was
-  chosen over declining the flow-cache for such flows (option b): the
-  cached-path replay already iterates a variable count via `for_each`, the
-  spill is off the hot path, and this keeps the cached and live paths
-  meter-identical for ALL policer counts rather than diverging above two.
+  Like `CachedFilterCounters`, `CachedThreeColorPolicers` is backed by a
+  `SmallVec<[_; 2]>` (built once at flow-cache install, only
+  `for_each`-read on the per-packet replay), so the common single/dual-
+  policer case records with no heap allocation and any spill to the heap
+  for >2 policers happens off the packet hot path. **Before #4566 this
+  was a fixed two-`Option` (`first`/`second`) layout that SILENTLY DROPPED
+  the 3rd (and beyond) fall-through policer on the cached path** — a flow
+  with >=3 fall-through three-color policer terms escaped the 3rd+ term's
+  rate limit on every cached packet (rate-limit slack, not a permit/deny
+  bypass; the uncached full-eval path always metered each). Growing the
+  array (option a) was chosen over declining the flow-cache for such flows
+  (option b): the cached-path replay already iterates a variable count via
+  `for_each`, the spill is off the hot path, and this keeps the cached and
+  live paths meter-identical for ALL policer counts rather than diverging
+  above two.
+
+  **Live TX-selection parity (#19472):** when the same compiled filter is
+  bound to both ingress `filter input` and egress `filter output` (or when
+  duplicate references to one scoped runtime `id` appear within a walk),
+  `resolve_cos_tx_selection_internal` threads a stack-resident
+  `MeteredThreeColorPolicers` tracker (`SmallVec<[MeteredThreeColorPolicerEntry; 8]>`,
+  zero `Arc` clones per #16496, zero heap allocations on the fast path per
+  #17272) across both the egress output walk
+  (`evaluate_filter_ref_tx_selection_runtime_counted_dedup`) and the
+  ingress input re-walk
+  (`evaluate_filter_ref_tx_selection_runtime_uncounted_dedup`) on both the
+  flow-keyed and flowless arms. Already-metered runtime IDs replay their
+  recorded `ThreeColorPolicerAction` without re-invoking `runtime.meter`,
+  keeping live TX-selection 1× meter-identical with flow-cache replay
+  (`resolve_cached_cos_tx_selection_impl` + `apply_cached_three_color_policers`)
+  and deferred settlement (`CachedThreeColorPolicers::extend`).
 
   **No-match is the Junos implicit final DISCARD (#18728).** A packet that
   matches no term of a filter is discarded, as on Junos (Juniper, "How
@@ -490,7 +507,7 @@ Mirrors the BPF firewall-filter pipeline in userspace.
   `term.counter` Arc, so counting it there double-counts every packet of a
   non-cacheable flow (DSCP-sensitive / NAT64 / NPTv6) and the seed packet of
   a cacheable one. The ingress leg therefore uses the counter-suppressed
-  eval variant (`evaluate_filter_ref_tx_selection_{,runtime_}uncounted`,
+  eval variant (`evaluate_filter_ref_tx_selection_{uncounted,runtime_uncounted_dedup}`,
   `count_terms == false`): fc/dscp/log accumulate and the policer STILL
   meters, but `record_filter_counter` is NOT called. The OUTPUT-filter leg
   KEEPS counting: an output filter is action-evaluated nowhere else, so its

@@ -9378,3 +9378,587 @@ fn enqueue_oversize_leaves_flow_fair_occupancy_and_backlog_clean_19096() {
     assert_eq!(binding.live.tx_submit_error_drops.load(Ordering::Relaxed), 1);
     assert_eq!(binding.live.tx_errors.load(Ordering::Relaxed), 1);
 }
+
+fn assert_policer_statuses_match_19472(
+    live: &[crate::protocol::ThreeColorPolicerStatus],
+    cached: &[crate::protocol::ThreeColorPolicerStatus],
+    ctx: &str,
+) {
+    assert_eq!(live.len(), cached.len(), "{ctx}: status row count mismatch");
+    for (l, c) in live.iter().zip(cached.iter()) {
+        assert_eq!(l.id, c.id, "{ctx}: id mismatch");
+        assert_eq!(l.name, c.name, "{ctx}: name mismatch");
+        assert_eq!(l.family, c.family, "{ctx}: family mismatch");
+        assert_eq!(l.filter_name, c.filter_name, "{ctx}: filter_name mismatch");
+        assert_eq!(l.term_name, c.term_name, "{ctx}: term_name mismatch");
+        assert_eq!(
+            l.green_packets, c.green_packets,
+            "{ctx}: green_packets mismatch"
+        );
+        assert_eq!(l.green_bytes, c.green_bytes, "{ctx}: green_bytes mismatch");
+        assert_eq!(
+            l.yellow_packets, c.yellow_packets,
+            "{ctx}: yellow_packets mismatch"
+        );
+        assert_eq!(
+            l.yellow_bytes, c.yellow_bytes,
+            "{ctx}: yellow_bytes mismatch"
+        );
+        assert_eq!(l.red_packets, c.red_packets, "{ctx}: red_packets mismatch");
+        assert_eq!(l.red_bytes, c.red_bytes, "{ctx}: red_bytes mismatch");
+        assert_eq!(
+            l.drop_packets, c.drop_packets,
+            "{ctx}: drop_packets mismatch"
+        );
+        assert_eq!(l.drop_bytes, c.drop_bytes, "{ctx}: drop_bytes mismatch");
+    }
+}
+
+fn shared_in_out_policed_filter_snapshot(is_v6: bool) -> ConfigSnapshot {
+    let family = if is_v6 { "inet6" } else { "inet" };
+    let filter_name = if is_v6 {
+        "shared-pol-v6"
+    } else {
+        "shared-pol-v4"
+    };
+    ConfigSnapshot {
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "reth1.0".into(),
+                ifindex: 101,
+                parent_ifindex: 5,
+                vlan_id: 0,
+                hardware_addr: "02:bf:72:00:61:01".into(),
+                filter_input_v4: if is_v6 {
+                    String::new()
+                } else {
+                    filter_name.into()
+                },
+                filter_input_v6: if is_v6 {
+                    filter_name.into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.0".into(),
+                ifindex: 202,
+                hardware_addr: "02:bf:72:00:80:08".into(),
+                filter_output_v4: if is_v6 {
+                    String::new()
+                } else {
+                    filter_name.into()
+                },
+                filter_output_v6: if is_v6 {
+                    filter_name.into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            },
+        ],
+        filters: vec![FirewallFilterSnapshot {
+            name: filter_name.into(),
+            family: family.into(),
+            terms: vec![FirewallTermSnapshot {
+                name: "meter-all".into(),
+                action: "accept".into(),
+                policer: "cap-1k".into(),
+                ..Default::default()
+            }],
+        }],
+        three_color_policers: vec![ThreeColorPolicerSnapshot {
+            name: "cap-1k".into(),
+            mode: "single-rate".into(),
+            color_blind: true,
+            committed_rate_bytes_per_sec: 1_000,
+            committed_burst_bytes: 1_000,
+            peak_or_excess_burst_bytes: 1,
+            then_action: "discard".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// #19472: a single policed filter bound to BOTH ingress `filter input` and
+/// egress `filter output` must charge its shared `ThreeColorPolicerRuntime`
+/// ONCE per packet on the live TX-selection path (`resolve_cos_tx_selection_at_prenat`),
+/// matching flow-cache replay (`resolve_cached_cos_tx_selection_prenat` +
+/// `apply_cached_three_color_policers`), with zero heap allocations and no
+/// policer handle retention on the returned `CoSTxSelection`.
+///
+/// FAIL-ON-REVERT: without cross-walk dedup, packet 1 (800B against a 1000B
+/// CBS bucket) debits 2x800B = 1600B across output + ingress walks, dropping
+/// packet 1 on the live path (green=1, red=1, drop=1) while flow-cache replay
+/// admits packet 1 (green=1, red=0, drop=0).
+#[test]
+fn shared_in_out_policer_live_matches_flow_cache_replay_19472() {
+    let snap = shared_in_out_policed_filter_snapshot(false);
+    let live_fwd = build_forwarding_state(&snap);
+    let cached_fwd = build_forwarding_state(&snap);
+
+    let key = count4085_v4_key();
+    let mut meta = count4085_meta(false);
+    meta.pkt_len = 800;
+
+    // Precondition: both hooks share the exact same Arc<Filter> and runtime.
+    let in_f = live_fwd
+        .filter_state
+        .iface_filter_v4_fast
+        .get(&101)
+        .unwrap();
+    let out_f = live_fwd
+        .filter_state
+        .iface_filter_out_v4_fast
+        .get(&202)
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(in_f, out_f),
+        "precondition: same compiled Filter"
+    );
+    let shared_rt = live_fwd.filter_state.three_color_policers[0].clone();
+    let strong_before = Arc::strong_count(&shared_rt);
+
+    let cached_desc = resolve_cached_cos_tx_selection_prenat(&cached_fwd, 202, meta, &key, &key);
+    assert_eq!(
+        cached_desc.three_color_policers.len(),
+        1,
+        "cached descriptor deduplicates shared runtime id"
+    );
+
+    // Three packets: 800B at t=0 (admit, 200B left), 800B at t=0 (drop),
+    // 800B at t=1s (refilled +1000B -> 1000B -> admit).
+    let timestamps = [0u64, 0, 1_000_000_000];
+    let mut live_admitted = 0usize;
+    let mut cached_admitted = 0usize;
+    for (idx, &now_ns) in timestamps.iter().enumerate() {
+        let (live_sel, allocs) = crate::test_alloc::count_allocs(|| {
+            resolve_cos_tx_selection_at_prenat(
+                &live_fwd,
+                202,
+                meta,
+                Some(&key),
+                Some(&key),
+                TermMatchExtra::default(),
+                now_ns,
+                None,
+                None,
+            )
+        });
+        assert_eq!(
+            allocs, 0,
+            "#19472/#17272: live shared-policer TX selection must not heap-allocate (pkt {idx})"
+        );
+        assert!(
+            live_sel.three_color_policers.is_empty(),
+            "#19472/#16496: live CoSTxSelection must not retain policer handles (pkt {idx})"
+        );
+        assert_eq!(
+            Arc::strong_count(&shared_rt),
+            strong_before,
+            "#19472/#16496: live CoSTxSelection must not retain policer Arc clone (pkt {idx})"
+        );
+        let cached_action = crate::filter::apply_cached_three_color_policers(
+            &cached_desc.three_color_policers,
+            now_ns,
+            meta.pkt_len as u64,
+        );
+        assert_eq!(
+            live_sel.drop,
+            cached_desc.drop || cached_action.drop,
+            "#19472: live vs cached drop mismatch at pkt {idx} (t={now_ns})"
+        );
+        if !live_sel.drop {
+            live_admitted += 1;
+        }
+        if !(cached_desc.drop || cached_action.drop) {
+            cached_admitted += 1;
+        }
+    }
+
+    assert_eq!(live_admitted, 2, "#19472: live must admit pkt 0 and pkt 2");
+    assert_eq!(cached_admitted, 2, "cached must admit pkt 0 and pkt 2");
+
+    let live_status = live_fwd.filter_state.three_color_policer_statuses();
+    let cached_status = cached_fwd.filter_state.three_color_policer_statuses();
+    assert_eq!(live_status.len(), 1);
+    assert_eq!(cached_status.len(), 1);
+    assert_eq!(live_status[0].green_packets, 2);
+    assert_eq!(live_status[0].green_bytes, 1_600);
+    assert_eq!(live_status[0].red_packets, 1);
+    assert_eq!(live_status[0].red_bytes, 800);
+    assert_eq!(live_status[0].drop_packets, 1);
+    assert_eq!(live_status[0].drop_bytes, 800);
+    assert_policer_statuses_match_19472(
+        &live_status,
+        &cached_status,
+        "#19472 flow-keyed v4 live vs cached",
+    );
+}
+
+/// #19472: flowless live TX-selection (`flow_key = None`) must likewise meter
+/// a shared input+output policer term once per packet, matching flowless
+/// cached replay (`resolve_cached_cos_tx_selection_flowless_with_ingress`).
+#[test]
+fn shared_in_out_policer_flowless_live_matches_cached_19472() {
+    let snap = shared_in_out_policed_filter_snapshot(false);
+    let live_fwd = build_forwarding_state(&snap);
+    let cached_fwd = build_forwarding_state(&snap);
+
+    let wire = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_ICMP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, 100)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200)),
+        src_port: 0,
+        dst_port: 0,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let mut meta = count4085_meta(false);
+    meta.protocol = PROTO_ICMP;
+    meta.pkt_len = 800;
+
+    let cached_desc = resolve_cached_cos_tx_selection_flowless_with_ingress(
+        &cached_fwd,
+        202,
+        meta,
+        &wire,
+        Some(&wire),
+    );
+    assert_eq!(cached_desc.three_color_policers.len(), 1);
+
+    let extra = TermMatchExtra {
+        ports_unknown: true,
+        ..Default::default()
+    };
+    for (idx, now_ns) in [0u64, 0, 1_000_000_000].into_iter().enumerate() {
+        let live_sel = resolve_cos_tx_selection_at_prenat(
+            &live_fwd,
+            202,
+            meta,
+            None,
+            None,
+            extra,
+            now_ns,
+            Some(&wire),
+            Some(&wire),
+        );
+        let cached_action = crate::filter::apply_cached_three_color_policers(
+            &cached_desc.three_color_policers,
+            now_ns,
+            meta.pkt_len as u64,
+        );
+        assert_eq!(
+            live_sel.drop,
+            cached_desc.drop || cached_action.drop,
+            "#19472 flowless: live vs cached drop mismatch at pkt {idx}"
+        );
+    }
+
+    let live_status = live_fwd.filter_state.three_color_policer_statuses();
+    let cached_status = cached_fwd.filter_state.three_color_policer_statuses();
+    assert_eq!(live_status[0].green_packets, 2);
+    assert_eq!(live_status[0].red_packets, 1);
+    assert_eq!(live_status[0].drop_packets, 1);
+    assert_policer_statuses_match_19472(
+        &live_status,
+        &cached_status,
+        "#19472 flowless v4 live vs cached",
+    );
+}
+
+/// #19472: IPv6 parity check for a single `family inet6` policed filter bound
+/// to both ingress input and egress output.
+#[test]
+fn shared_in_out_policer_v6_live_matches_cached_19472() {
+    let snap = shared_in_out_policed_filter_snapshot(true);
+    let live_fwd = build_forwarding_state(&snap);
+    let cached_fwd = build_forwarding_state(&snap);
+
+    let key = count4085_v6_key();
+    let mut meta = count4085_meta(true);
+    meta.pkt_len = 800;
+
+    let cached_desc = resolve_cached_cos_tx_selection_prenat(&cached_fwd, 202, meta, &key, &key);
+    assert_eq!(cached_desc.three_color_policers.len(), 1);
+
+    let live_first = resolve_cos_tx_selection_at_prenat(
+        &live_fwd,
+        202,
+        meta,
+        Some(&key),
+        Some(&key),
+        TermMatchExtra::default(),
+        0,
+        None,
+        None,
+    );
+    let cached_first = crate::filter::apply_cached_three_color_policers(
+        &cached_desc.three_color_policers,
+        0,
+        meta.pkt_len as u64,
+    );
+    assert!(!live_first.drop, "#19472 v6: pkt 1 must be admitted once");
+    assert_eq!(live_first.drop, cached_first.drop);
+
+    let live_second = resolve_cos_tx_selection_at_prenat(
+        &live_fwd,
+        202,
+        meta,
+        Some(&key),
+        Some(&key),
+        TermMatchExtra::default(),
+        0,
+        None,
+        None,
+    );
+    let cached_second = crate::filter::apply_cached_three_color_policers(
+        &cached_desc.three_color_policers,
+        0,
+        meta.pkt_len as u64,
+    );
+    assert!(
+        live_second.drop,
+        "#19472 v6: pkt 2 must drop on exhausted CBS"
+    );
+    assert_eq!(live_second.drop, cached_second.drop);
+    assert_policer_statuses_match_19472(
+        &live_fwd.filter_state.three_color_policer_statuses(),
+        &cached_fwd.filter_state.three_color_policer_statuses(),
+        "#19472 flow-keyed v6 live vs cached",
+    );
+}
+
+/// #19472 positive control: TWO DISTINCT filters (`in-pol` and `out-pol`)
+/// referencing the SAME configured policer name (`shared-name`) get distinct
+/// term-scoped `ThreeColorPolicerRuntime` IDs and MUST BOTH be metered once
+/// per packet on both live and cached paths (dedup must not suppress distinct
+/// runtimes).
+#[test]
+fn distinct_in_out_filters_same_policer_name_both_meter_19472_control() {
+    let snap = ConfigSnapshot {
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "reth1.0".into(),
+                ifindex: 101,
+                parent_ifindex: 5,
+                vlan_id: 0,
+                hardware_addr: "02:bf:72:00:61:01".into(),
+                filter_input_v4: "in-pol".into(),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.0".into(),
+                ifindex: 202,
+                hardware_addr: "02:bf:72:00:80:08".into(),
+                filter_output_v4: "out-pol".into(),
+                ..Default::default()
+            },
+        ],
+        filters: vec![
+            FirewallFilterSnapshot {
+                name: "in-pol".into(),
+                family: "inet".into(),
+                terms: vec![FirewallTermSnapshot {
+                    name: "meter".into(),
+                    action: "accept".into(),
+                    policer: "shared-name".into(),
+                    ..Default::default()
+                }],
+            },
+            FirewallFilterSnapshot {
+                name: "out-pol".into(),
+                family: "inet".into(),
+                terms: vec![FirewallTermSnapshot {
+                    name: "meter".into(),
+                    action: "accept".into(),
+                    policer: "shared-name".into(),
+                    ..Default::default()
+                }],
+            },
+        ],
+        three_color_policers: vec![ThreeColorPolicerSnapshot {
+            name: "shared-name".into(),
+            mode: "single-rate".into(),
+            color_blind: true,
+            committed_rate_bytes_per_sec: 1_000,
+            committed_burst_bytes: 1_000,
+            peak_or_excess_burst_bytes: 1,
+            then_action: "discard".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let live_fwd = build_forwarding_state(&snap);
+    let cached_fwd = build_forwarding_state(&snap);
+    let key = count4085_v4_key();
+    let mut meta = count4085_meta(false);
+    meta.pkt_len = 800;
+
+    let cached_desc = resolve_cached_cos_tx_selection_prenat(&cached_fwd, 202, meta, &key, &key);
+    assert_eq!(
+        cached_desc.three_color_policers.len(),
+        2,
+        "distinct filters must retain 2 independent runtimes"
+    );
+
+    let live_sel = resolve_cos_tx_selection_at_prenat(
+        &live_fwd,
+        202,
+        meta,
+        Some(&key),
+        Some(&key),
+        TermMatchExtra::default(),
+        0,
+        None,
+        None,
+    );
+    let cached_action = crate::filter::apply_cached_three_color_policers(
+        &cached_desc.three_color_policers,
+        0,
+        meta.pkt_len as u64,
+    );
+    assert!(!live_sel.drop);
+    assert!(!cached_action.drop);
+
+    let live_status = live_fwd.filter_state.three_color_policer_statuses();
+    let cached_status = cached_fwd.filter_state.three_color_policer_statuses();
+    assert_eq!(live_status.len(), 2);
+    for row in &live_status {
+        assert_eq!(
+            row.green_packets, 1,
+            "control: distinct runtime {} must be metered once",
+            row.filter_name
+        );
+        assert_eq!(row.green_bytes, 800);
+    }
+    assert_policer_statuses_match_19472(
+        &live_status,
+        &cached_status,
+        "#19472 distinct filters control",
+    );
+}
+
+/// #19472 split-tuple parity: one filter bound to both ingress input and
+/// egress output with a shared fall-through term (`t-shared`, matched by both
+/// pre-translation and post-translation tuples) plus a pre-translation-only
+/// term (`t-pre-only`). `t-shared` must be charged ONCE while `t-pre-only` is
+/// still charged ONCE on the ingress re-walk — matching cached replay.
+#[test]
+fn shared_in_out_policer_split_tuple_dedups_shared_term_only_19472() {
+    let snap = ConfigSnapshot {
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "reth1.0".into(),
+                ifindex: 101,
+                parent_ifindex: 5,
+                vlan_id: 0,
+                hardware_addr: "02:bf:72:00:61:01".into(),
+                filter_input_v4: "split-pol".into(),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.0".into(),
+                ifindex: 202,
+                hardware_addr: "02:bf:72:00:80:08".into(),
+                filter_output_v4: "split-pol".into(),
+                ..Default::default()
+            },
+        ],
+        filters: vec![FirewallFilterSnapshot {
+            name: "split-pol".into(),
+            family: "inet".into(),
+            terms: vec![
+                FirewallTermSnapshot {
+                    name: "t-shared".into(),
+                    action: String::new(),
+                    next_term: true,
+                    policer: "cap-1k".into(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "t-pre-only".into(),
+                    source_addresses: vec!["10.0.61.0/24".into()],
+                    action: "accept".into(),
+                    policer: "cap-1k".into(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "t-accept".into(),
+                    action: "accept".into(),
+                    ..Default::default()
+                },
+            ],
+        }],
+        three_color_policers: vec![ThreeColorPolicerSnapshot {
+            name: "cap-1k".into(),
+            mode: "single-rate".into(),
+            color_blind: true,
+            committed_rate_bytes_per_sec: 1_000,
+            committed_burst_bytes: 1_000,
+            peak_or_excess_burst_bytes: 1,
+            then_action: "discard".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let live_fwd = build_forwarding_state(&snap);
+    let cached_fwd = build_forwarding_state(&snap);
+
+    let pre_key = count4085_v4_key();
+    let mut post_key = pre_key.clone();
+    post_key.src_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let mut meta = count4085_meta(false);
+    meta.pkt_len = 800;
+
+    let cached_desc =
+        resolve_cached_cos_tx_selection_prenat(&cached_fwd, 202, meta, &post_key, &pre_key);
+    assert_eq!(
+        cached_desc.three_color_policers.len(),
+        2,
+        "t-shared (deduped) + t-pre-only = 2 distinct runtimes"
+    );
+
+    let live_sel = resolve_cos_tx_selection_at_prenat(
+        &live_fwd,
+        202,
+        meta,
+        Some(&post_key),
+        Some(&pre_key),
+        TermMatchExtra::default(),
+        0,
+        None,
+        None,
+    );
+    let cached_action = crate::filter::apply_cached_three_color_policers(
+        &cached_desc.three_color_policers,
+        0,
+        meta.pkt_len as u64,
+    );
+    assert!(!live_sel.drop, "#19472: shared term must not double-debit");
+    assert_eq!(live_sel.drop, cached_action.drop);
+
+    let live_status = live_fwd.filter_state.three_color_policer_statuses();
+    let cached_status = cached_fwd.filter_state.three_color_policer_statuses();
+    assert_eq!(live_status.len(), 2);
+    for term_name in ["t-shared", "t-pre-only"] {
+        let row = live_status
+            .iter()
+            .find(|r| r.term_name == term_name)
+            .expect("term row present");
+        assert_eq!(
+            row.green_packets, 1,
+            "#19472: term {term_name} must be charged exactly once"
+        );
+        assert_eq!(row.green_bytes, 800);
+        assert_eq!(row.red_packets, 0);
+    }
+    assert_policer_statuses_match_19472(
+        &live_status,
+        &cached_status,
+        "#19472 split-tuple live vs cached",
+    );
+}

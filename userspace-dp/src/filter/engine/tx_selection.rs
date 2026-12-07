@@ -1,12 +1,12 @@
 // TX-selection evaluation extracted from engine.rs by #1546.
 // Bodies byte-identical with the pre-split versions; `term_matches*`
 // invocations go through `super::matching::*` and policer application
-// through `super::policer::apply_term_three_color_policer`.
+// through `super::policer::apply_term_three_color_policer_dedup`.
 //
 // Hot path on the userspace-dp dataplane:
 //   evaluate_filter_ref_tx_selection_counted_v{4,6}
-//     -> term_matches_v{4,6}                (super::matching, inline(always))
-//     -> apply_term_three_color_policer     (super::policer, inline)
+//     -> term_matches_v{4,6}                  (super::matching, inline(always))
+//     -> apply_term_three_color_policer_dedup (super::policer, inline)
 //     -> TxSelectionFilterResult::default() | construct return
 //
 // `policer_action.dscp_rewrite.or(term.dscp_rewrite)` precedence is
@@ -18,7 +18,7 @@ use super::eval::filter_log_match;
 use super::matching::{
     AddrFamily, V4Family, V6Family, term_matches_family,
 };
-use super::policer::apply_term_three_color_policer;
+use super::policer::{MeteredThreeColorPolicers, apply_term_three_color_policer_dedup};
 
 #[inline]
 pub(crate) fn evaluate_filter_ref_tx_selection_counted<'a>(
@@ -45,6 +45,7 @@ pub(crate) fn evaluate_filter_ref_tx_selection_counted<'a>(
         None,
         true,
         false,
+        None,
     )
 }
 
@@ -82,6 +83,7 @@ pub(crate) fn evaluate_filter_ref_tx_selection_uncounted<'a>(
         None,
         false,
         false,
+        None,
     )
 }
 
@@ -110,14 +112,54 @@ pub(crate) fn evaluate_filter_ref_tx_selection_runtime_counted<'a>(
         Some(now_ns),
         true,
         false,
+        None,
+    )
+}
+
+/// #19472: counted, metered TX-selection walk sharing a stack-resident
+/// [`MeteredThreeColorPolicers`] tracker across the egress `filter output`
+/// walk and the ingress `filter input` re-walk so a shared policer runtime ID
+/// is never charged twice per packet (parity with `CachedThreeColorPolicers`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
+pub(crate) fn evaluate_filter_ref_tx_selection_runtime_counted_dedup<'a>(
+    filter: &'a Filter,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    dscp: u8,
+    extra: TermMatchExtra<'_>,
+    packet_bytes: u64,
+    now_ns: u64,
+    metered: &mut MeteredThreeColorPolicers,
+) -> TxSelectionFilterResult<'a> {
+    evaluate_filter_ref_tx_selection_runtime(
+        filter,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        dscp,
+        extra,
+        packet_bytes,
+        Some(now_ns),
+        true,
+        false,
+        Some(metered),
     )
 }
 
 /// #4085: three-color-policer-metered but counter-suppressed sibling of
-/// [`evaluate_filter_ref_tx_selection_runtime_counted`]. See
-/// [`evaluate_filter_ref_tx_selection_uncounted`] for why the ingress leg must
-/// not re-record `then count` — this variant threads `now_ns` so the ingress
-/// three-color policer still meters, while suppressing the double count.
+/// [`evaluate_filter_ref_tx_selection_runtime_counted`]. Production callers
+/// thread a shared [`MeteredThreeColorPolicers`] via
+/// [`evaluate_filter_ref_tx_selection_runtime_uncounted_dedup`] (#19472);
+/// this standalone wrapper stays `#[cfg(test)]` for unit tests.
+#[cfg(test)]
 pub(crate) fn evaluate_filter_ref_tx_selection_runtime_uncounted<'a>(
     filter: &'a Filter,
     src_ip: IpAddr,
@@ -143,6 +185,46 @@ pub(crate) fn evaluate_filter_ref_tx_selection_runtime_uncounted<'a>(
         Some(now_ns),
         false,
         false,
+        None,
+    )
+}
+
+/// #4085/#19472: counter-suppressed, policer-deduped ingress TX-selection
+/// sibling of [`evaluate_filter_ref_tx_selection_runtime_counted_dedup`].
+/// Skips re-metering any policer runtime ID already charged by the egress
+/// output walk (or earlier in this walk) without cloning `Arc` handles or
+/// heap-allocating on the fast path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
+pub(crate) fn evaluate_filter_ref_tx_selection_runtime_uncounted_dedup<'a>(
+    filter: &'a Filter,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    dscp: u8,
+    extra: TermMatchExtra<'_>,
+    packet_bytes: u64,
+    now_ns: u64,
+    metered: &mut MeteredThreeColorPolicers,
+) -> TxSelectionFilterResult<'a> {
+    evaluate_filter_ref_tx_selection_runtime(
+        filter,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        dscp,
+        extra,
+        packet_bytes,
+        Some(now_ns),
+        false,
+        false,
+        Some(metered),
     )
 }
 
@@ -178,6 +260,7 @@ pub(crate) fn evaluate_filter_ref_tx_selection_deferred<'a>(
         None,
         false,
         true,
+        None,
     )
 }
 
@@ -204,6 +287,7 @@ fn evaluate_filter_ref_tx_selection_runtime<'a>(
     // Only the deferrable walk passes true; live walks charge inline and
     // collect nothing.
     collect_deferred: bool,
+    metered: Option<&mut MeteredThreeColorPolicers>,
 ) -> TxSelectionFilterResult<'a> {
     evaluate_filter_ref_tx_selection_runtime_inner(
         filter,
@@ -219,6 +303,7 @@ fn evaluate_filter_ref_tx_selection_runtime<'a>(
         count_terms,
         collect_deferred,
         0,
+        metered,
     )
 }
 
@@ -241,6 +326,7 @@ fn evaluate_filter_ref_tx_selection_runtime_inner<'a>(
     // routing-bearing remainder passes its defer index so already-metered
     // terms are not charged again.
     from_term: usize,
+    metered: Option<&mut MeteredThreeColorPolicers>,
 ) -> TxSelectionFilterResult<'a> {
     debug_assert!(from_term <= filter.terms.len());
     match (src_ip, dst_ip) {
@@ -258,6 +344,7 @@ fn evaluate_filter_ref_tx_selection_runtime_inner<'a>(
             count_terms,
             collect_deferred,
             from_term,
+            metered,
         ),
         (IpAddr::V6(src), IpAddr::V6(dst)) => evaluate_filter_ref_tx_selection_counted_v6(
             filter,
@@ -273,6 +360,7 @@ fn evaluate_filter_ref_tx_selection_runtime_inner<'a>(
             count_terms,
             collect_deferred,
             from_term,
+            metered,
         ),
         _ => TxSelectionFilterResult::default(),
     }
@@ -294,6 +382,7 @@ fn evaluate_filter_ref_tx_selection_counted_family<'a, F: AddrFamily>(
     count_terms: bool,
     collect_deferred: bool,
     from_term: usize,
+    metered: Option<&mut MeteredThreeColorPolicers>,
 ) -> TxSelectionFilterResult<'a> {
     // #2544: accumulate modifiers across fall-through terms (forwarding-class,
     // dscp-rewrite, policer metering + drop, log). A matched fall-through term
@@ -302,6 +391,15 @@ fn evaluate_filter_ref_tx_selection_counted_family<'a, F: AddrFamily>(
     // must run for a fall-through term too, so it is invoked on every match.
     // #15189: the term slice starts at `from_term` (0 on full walks).
     // #16128: one family-generic body behind the v4/v6 wrappers.
+    // #19472: dedup metered policer runtime IDs via a stack-resident tracker
+    // (shared across output + ingress walks when supplied, or local to this
+    // metered walk) to stay meter-identical with `CachedThreeColorPolicers`.
+    let mut local_metered = MeteredThreeColorPolicers::new();
+    let mut metered = if now_ns.is_some() {
+        Some(metered.unwrap_or(&mut local_metered))
+    } else {
+        None
+    };
     let mut acc = TxSelectionFilterResult::default();
     for term in &filter.terms[from_term.min(filter.terms.len())..] {
         if !term_matches_family::<F>(
@@ -326,6 +424,7 @@ fn evaluate_filter_ref_tx_selection_counted_family<'a, F: AddrFamily>(
             now_ns,
             packet_bytes,
             collect_deferred,
+            metered.as_deref_mut(),
         );
         if !term.continue_term {
             acc.action = term.action;
@@ -351,10 +450,23 @@ fn evaluate_filter_ref_tx_selection_counted_v4<'a>(
     count_terms: bool,
     collect_deferred: bool,
     from_term: usize,
+    metered: Option<&mut MeteredThreeColorPolicers>,
 ) -> TxSelectionFilterResult<'a> {
     evaluate_filter_ref_tx_selection_counted_family::<V4Family>(
-        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, packet_bytes, now_ns,
-        count_terms, collect_deferred, from_term,
+        filter,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        dscp,
+        extra,
+        packet_bytes,
+        now_ns,
+        count_terms,
+        collect_deferred,
+        from_term,
+        metered,
     )
 }
 
@@ -377,13 +489,15 @@ fn merge_matched_tx_modifiers<'a>(
     // #16496: only the deferrable walk collects handles for replay;
     // live walks charge inline and must not clone them.
     collect_deferred: bool,
+    // #19472: per-packet dedup tracker for metered walks (no Arc clones).
+    metered: Option<&mut MeteredThreeColorPolicers>,
 ) {
     // #15268: deferrable walks (`now_ns == None` + `collect_deferred`)
     // collect the policer handle and meter at admission instead of
     // metering a reply that may never be sent. Metered walks keep
-    // metering inline exactly as before.
+    // metering inline, deduplicating shared runtime IDs via `metered`.
     let policer_action = if now_ns.is_some() {
-        apply_term_three_color_policer(term, now_ns, packet_bytes)
+        apply_term_three_color_policer_dedup(term, now_ns, packet_bytes, metered)
     } else {
         ThreeColorPolicerAction::default()
     };
@@ -425,10 +539,23 @@ fn evaluate_filter_ref_tx_selection_counted_v6<'a>(
     count_terms: bool,
     collect_deferred: bool,
     from_term: usize,
+    metered: Option<&mut MeteredThreeColorPolicers>,
 ) -> TxSelectionFilterResult<'a> {
     evaluate_filter_ref_tx_selection_counted_family::<V6Family>(
-        filter, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra, packet_bytes, now_ns,
-        count_terms, collect_deferred, from_term,
+        filter,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        dscp,
+        extra,
+        packet_bytes,
+        now_ns,
+        count_terms,
+        collect_deferred,
+        from_term,
+        metered,
     )
 }
 
@@ -464,6 +591,7 @@ pub(crate) fn evaluate_filter_ref_tx_selection_runtime_routing_bearing<'a>(
         false,
         false,
         0,
+        None,
     )
 }
 
@@ -504,6 +632,7 @@ pub(crate) fn routing_bearing_remainder_policer_drop_from(
         false,
         false,
         from_term,
+        None,
     )
     .policer_drop
 }

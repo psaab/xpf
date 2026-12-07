@@ -48,19 +48,24 @@ pub(crate) use eval::{
     evaluate_interface_filter_routing_instance_counted,
     evaluate_interface_filter_routing_instance_event_counted,
 };
+#[cfg(test)]
+pub(crate) use policer::MeteredThreeColorPolicerEntry;
 pub(crate) use policer::{
-    apply_cached_three_color_policers, filter_state_has_input_three_color_policer,
+    MeteredThreeColorPolicers, apply_cached_three_color_policers,
+    filter_state_has_input_three_color_policer,
 };
 pub(crate) use tx_selection::{
-    evaluate_filter_ref_tx_selection_counted,
-    evaluate_filter_ref_tx_selection_deferred,
+    evaluate_filter_ref_tx_selection_counted, evaluate_filter_ref_tx_selection_deferred,
     evaluate_filter_ref_tx_selection_runtime_counted,
+    evaluate_filter_ref_tx_selection_runtime_counted_dedup,
     evaluate_filter_ref_tx_selection_runtime_routing_bearing,
-    evaluate_filter_ref_tx_selection_runtime_uncounted, evaluate_filter_ref_tx_selection_uncounted, filter_state_has_input_tx_selection,
+    evaluate_filter_ref_tx_selection_runtime_uncounted_dedup,
+    evaluate_filter_ref_tx_selection_uncounted, filter_state_has_input_tx_selection,
     interface_output_filter_needing_tx_eval, routing_bearing_remainder_policer_drop_from,
 };
 #[cfg(test)]
 pub(crate) use tx_selection::{
+    evaluate_filter_ref_tx_selection_runtime_uncounted,
     evaluate_interface_filter_tx_selection_counted,
     evaluate_interface_output_filter_tx_selection_counted,
 };
