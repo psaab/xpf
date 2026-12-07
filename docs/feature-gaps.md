@@ -405,15 +405,27 @@ non-first fragments; the ordering gap is closed by the drop, not by screen cover
 
 xpf has TCP session timeouts (established, initial, closing, time-wait), UDP/ICMP timeouts, TCP MSS clamping, allow-dns-reply, allow-embedded-icmp, GRE performance acceleration, and flow traceoptions (packet-filter source-prefix / destination-prefix / `protocol` — M8/#2008).
 
-**TCP MSS clamping contexts (#2486).** The userspace AF_XDP forwarding
-path enforces three of the four Junos `security flow tcp-mss` contexts,
+**TCP MSS clamping contexts (#2486, #19467).** The userspace dataplane
+enforces three of the four Junos `security flow tcp-mss` contexts,
 selected per-packet at frame build (`select_tcp_mss`,
-`userspace-dp/src/afxdp/forwarding/mod.rs`):
+`userspace-dp/src/afxdp/forwarding/mss.rs`) and applied across transit
+slow-path and IPsec-inner permit paths:
 
 - `all-tcp` — clamps every forwarded TCP SYN (IPv4 and IPv6); also the
   universal fallback for the contexts below. On tunnel egress it is a
   ceiling only on the implicit MTU-derived value (#14664): with no
   `gre-out` set, a tunnel-bound SYN gets `min(derived, all-tcp)`.
+  #19467 enforces `all-tcp` on both remaining transit paths:
+  (a) same-family transit slow-path reinjections in
+  `maybe_reinject_slow_path_from_frame_with_outlet`
+  (`userspace-dp/src/afxdp/tx/dispatch/slow_path.rs`, gated to
+  non-`LocalDelivery` dispositions so host-inbound TCP is not clamped —
+  covering outbound route-based IPsec `xfrmi` `MissingNeighbor`,
+  permitted `NoRoute`, and `ForwardCandidate` build-failure fallbacks),
+  and (b) inbound decrypted route-based IPsec transit in
+  `forward_ipsec_inner_permit_descriptor`
+  (`userspace-dp/src/afxdp/ipsec_inner.rs`, forwarding permitted inner
+  packets to the `xpf-usp1` q0 adjudicated TUN).
 - `gre-in` — clamps an inbound GRE-decapped SYN. The decap stage marks
   the inner packet with `GRE_DECAP_INGRESS_FLAG` in `meta_flags` so the
   builder can select this value (fixes the prior silent full-MSS
@@ -425,13 +437,16 @@ selected per-packet at frame build (`select_tcp_mss`,
   WireGuard uses the overhead-aware derived value (#2299), likewise
   capped by `all-tcp` (`gre-out` is a GRE-only knob and never caps WG).
 - `ipsec-vpn` — **rejected at commit** (`validateTCPMSSRanges`,
-  pkg/config/compiler_security.go). IPsec is processed by the
-  kernel XFRM stack; the decrypted inner packets re-enter the userspace
-  path as plain traffic with no IPsec marker, so no IPsec context reaches
-  the MSS clamp. Carrying it as accepted-but-dead config was worse than
-  rejecting it; operators should use `all-tcp` to clamp all forwarded
-  TCP. Lenient (boot/peer-sync) load warn-loads a legacy `ipsec-vpn`
-  value but does NOT enforce it.
+  `pkg/config/compiler_security_flow.go`). IPsec ESP/AH is processed by
+  the kernel XFRM stack (`xfrmi` is excluded from AF_XDP ingress via
+  `SecureTunnel`, so decrypted inner packets do not re-enter AF_XDP;
+  inbound transit is adjudicated through the `#9506` S9.5 IPsec-inner
+  permit path and outbound `xfrmi` transit through the `xpf-usp1` q0
+  slow path). Carrying `ipsec-vpn` as accepted-but-dead config was worse
+  than rejecting it; operators should use `all-tcp` to clamp all
+  forwarded TCP including both directions of route-based IPsec transit
+  (#19467). Lenient (boot/peer-sync) load warn-loads a legacy
+  `ipsec-vpn` value but does NOT enforce it.
 
 Before #2486 only the tunnel-egress (`gre-out` / WG) context was
 enforced; `all-tcp` and `gre-in` were accepted on the wire but never

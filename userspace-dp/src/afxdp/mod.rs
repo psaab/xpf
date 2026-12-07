@@ -2260,3 +2260,6 @@ mod tests_zone_counter_12865;
 #[cfg(test)]
 #[path = "tests_tunnel_outer_frag_filter_19528.rs"]
 mod tests_tunnel_outer_frag_filter_19528;
+#[cfg(test)]
+#[path = "tests_tcp_mss_slow_path_19467.rs"]
+mod tests_tcp_mss_slow_path_19467;

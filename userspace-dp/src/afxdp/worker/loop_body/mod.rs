@@ -28,12 +28,13 @@
 
 use super::*;
 use crate::afxdp::ipsec_inner::{
-    IpsecInnerAdvisory, IpsecInnerInput, adjudicate_descriptor, verdict_from_decision,
+    IpsecInnerAdvisory, IpsecInnerInput, adjudicate_descriptor,
+    forward_ipsec_inner_permit_descriptor, verdict_from_decision,
 };
 use crate::afxdp::ipsec_inner_queue::{
     IPSEC_INNER_DRAIN_BUDGET, IpsecInnerDoubleBatch, IpsecInnerVerdict, reason as ipsec_reason,
 };
-use crate::slowpath_reinject_9506::{ReinjectLease, SUBMIT_FLAG_FORWARD};
+use crate::slowpath_reinject_9506::SUBMIT_FLAG_FORWARD;
 // #1776: the one-shot setup phase (thread pin, TSC calibration,
 // initial ArcSwap load_fulls, binding construction, BPF-map-FD
 // cache, initial cos_status publish) lives in loop_body/setup.rs.
@@ -906,24 +907,12 @@ pub(crate) fn worker_loop(
                         if decision.is_would_permit() && descriptor.flags & SUBMIT_FLAG_FORWARD != 0
                         {
                             if let Some(slow_path) = slow_path.as_ref() {
-                                let lease = ReinjectLease {
-                                    request_id: descriptor.request_id,
-                                    permit_epoch: descriptor.permit_epoch,
-                                    queue_number: descriptor.queue_number,
-                                    queue_epoch: descriptor.queue_epoch,
-                                };
-                                let forwarded = match transport.pool().buffer(descriptor.slab_id) {
-                                    Some(buffer) => match buffer.get(..descriptor.len as usize) {
-                                        Some(bytes) => slow_path.forward_ipsec_inner_permit(
-                                            bytes.to_vec(),
-                                            lease,
-                                            descriptor.flow_tag,
-                                            descriptor.connection_id,
-                                        ),
-                                        None => false,
-                                    },
-                                    None => false,
-                                };
+                                let forwarded = forward_ipsec_inner_permit_descriptor(
+                                    view,
+                                    transport.pool().as_ref(),
+                                    descriptor,
+                                    slow_path,
+                                );
                                 if !forwarded {
                                     // The completion entry is already a
                                     // definitive Refused terminal (or was

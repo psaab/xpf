@@ -553,6 +553,48 @@ pub(crate) fn adjudicate_descriptor(
     adjudicate_ipsec_inner(view, input)
 }
 
+/// #9506 S9.5 / #19467: forward a worker-adjudicated `WouldPermit`
+/// `SUBMIT_FLAG_FORWARD` descriptor into the adjudicated slow-path TUN (`xpf-usp1`
+/// q0), applying `security flow tcp-mss all-tcp` clamping to TCP SYN / SYN+ACK
+/// packets when configured.
+///
+/// Every packet reaching this helper has already passed `d14_zone_gate` with
+/// `ForwardingDisposition::ForwardCandidate` (never host-local `LocalDelivery`).
+/// Reads `tcp_mss_all_tcp` from the caller's already-loaded `RuntimeView` (zero
+/// extra `RuntimeView` loads, preserving the D13 single-load contract) and
+/// clamps in place on the owned L3 buffer before enqueueing (zero extra heap
+/// allocations).
+pub(in crate::afxdp) fn forward_ipsec_inner_permit_descriptor(
+    view: &RuntimeView,
+    pool: &IpsecInnerSlabPool,
+    descriptor: &IpsecInnerDescriptor,
+    slow_path: &crate::slowpath::SlowPathReinjector,
+) -> bool {
+    let Some(buffer) = pool.buffer(descriptor.slab_id) else {
+        return false;
+    };
+    let Some(bytes) = buffer.get(..descriptor.len as usize) else {
+        return false;
+    };
+    let mut packet = bytes.to_vec();
+    let max_mss = crate::afxdp::forwarding::effective_tcp_mss(view.forwarding().as_ref());
+    if max_mss > 0 {
+        let _ = crate::afxdp::frame::clamp_tcp_mss(&mut packet, max_mss);
+    }
+    let lease = crate::slowpath_reinject_9506::ReinjectLease {
+        request_id: descriptor.request_id,
+        permit_epoch: descriptor.permit_epoch,
+        queue_number: descriptor.queue_number,
+        queue_epoch: descriptor.queue_epoch,
+    };
+    slow_path.forward_ipsec_inner_permit(
+        packet,
+        lease,
+        descriptor.flow_tag,
+        descriptor.connection_id,
+    )
+}
+
 /// Per-protocol synthetic meta flag. It is intentionally not GRE/WG's bit.
 pub(crate) const IPSEC_INNER_INGRESS_FLAG: u8 = 1 << 6;
 

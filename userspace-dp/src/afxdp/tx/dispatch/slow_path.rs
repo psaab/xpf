@@ -467,18 +467,25 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path_from_frame_with_outlet(
             }
         };
     }
-    // #16511 / #19213: select the TCP MSS budget (opposite family for NAT64,
-    // `all-tcp` / `gre-in` for lladdrless xfrmi reinjection).
-    let mut nat64_mss_meta = crate::afxdp::ForwardPacketMeta::from(meta);
-    if decision.nat.nat64 {
-        nat64_mss_meta.addr_family = match nat64_mss_meta.addr_family as i32 {
-            x if x == libc::AF_INET => libc::AF_INET6 as u8,
-            x if x == libc::AF_INET6 => libc::AF_INET as u8,
-            other => other as u8,
-        };
-    }
-    let nat64_mss =
-        crate::afxdp::forwarding::select_tcp_mss(forwarding, &decision, &nat64_mss_meta);
+    // #16511 / #19213 / #19467: select the TCP MSS budget for transit
+    // slow-path reinjections (opposite family for NAT64; `all-tcp` / `gre-in`
+    // for same-family transit such as outbound `xfrmi` `MissingNeighbor`,
+    // permitted `NoRoute`, and `ForwardCandidate` build-failure fallbacks).
+    // `LocalDelivery` (host-inbound) is NOT transit, so leave its SYNs
+    // unclamped.
+    let selected_mss = if decision.resolution.disposition == ForwardingDisposition::LocalDelivery {
+        0
+    } else {
+        let mut mss_meta = crate::afxdp::ForwardPacketMeta::from(meta);
+        if decision.nat.nat64 {
+            mss_meta.addr_family = match mss_meta.addr_family as i32 {
+                x if x == libc::AF_INET => libc::AF_INET6 as u8,
+                x if x == libc::AF_INET6 => libc::AF_INET as u8,
+                other => other as u8,
+            };
+        }
+        crate::afxdp::forwarding::select_tcp_mss(forwarding, &decision, &mss_meta)
+    };
     let packet = if decision.nat.nat64 {
         crate::afxdp::frame::build_nat64_l3_packet_for_slow_path_with_mss(
             frame,
@@ -486,19 +493,14 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path_from_frame_with_outlet(
             &decision,
             nat64_reverse,
             forwarding.nat64.no_v6_frag_header,
-            nat64_mss,
+            selected_mss,
         )
     } else {
         let mut pkt = extract_l3_packet_with_nat(frame, meta, decision.nat);
         if let Some(ref mut l3) = pkt
-            && decision.resolution.disposition == ForwardingDisposition::MissingNeighbor
-            && decision.resolution.tunnel_endpoint_id == 0
-            && forwarding
-                .lladdrless_egress
-                .contains(&decision.resolution.egress_ifindex)
-            && nat64_mss > 0
+            && selected_mss > 0
         {
-            let _ = crate::afxdp::frame::clamp_tcp_mss(l3, nat64_mss);
+            let _ = crate::afxdp::frame::clamp_tcp_mss(l3, selected_mss);
         }
         pkt
     };

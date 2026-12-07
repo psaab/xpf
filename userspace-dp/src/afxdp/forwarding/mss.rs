@@ -5,18 +5,26 @@ use super::*;
 
 /// Return the `security flow tcp-mss all-tcp` clamp value (0 = unset).
 ///
-/// #2486: `all-tcp` is the context-agnostic clamp — it applies to every
-/// forwarded TCP SYN regardless of tunnel context, and also serves as
-/// the fallback for the per-context selectors (`gre-in`, tunnel egress)
-/// below. #14664: on tunnel egress it is a ceiling only on the implicit
-/// MTU-derived value — an explicit `gre-out` is more specific and stays
+/// #2486 / #19467: `all-tcp` is the context-agnostic clamp — it applies to
+/// every forwarded TCP SYN (IPv4 and IPv6) regardless of tunnel context, and
+/// also serves as the fallback for the per-context selectors (`gre-in`, tunnel
+/// egress) below:
+///   - AF_XDP userspace frame builders (`select_tcp_mss`),
+///   - same-family and NAT64 transit slow-path reinjections
+///     (`tx/dispatch/slow_path.rs`, gated to non-`LocalDelivery` transit,
+///     including outbound route-based IPsec `xfrmi` `MissingNeighbor`, permitted
+///     `NoRoute`, and `ForwardCandidate` build-failure fallbacks), and
+///   - inbound decrypted route-based IPsec transit adjudicated via `#9506`
+///     S9.5 (`ipsec_inner::forward_ipsec_inner_permit_descriptor` into the
+///     adjudicated TUN `xpf-usp1` q0; `xfrmi` is excluded from AF_XDP ingress
+///     via `SecureTunnel` and does not re-enter AF_XDP).
+/// #14664: on tunnel egress it is a ceiling only on the implicit MTU-derived
+/// value — an explicit `gre-out` is more specific and stays
 /// `min(gre-out, derived)` irrespective of `all-tcp` (see `select_tcp_mss`).
-/// `ipsec-vpn` is NOT read here: there is no IPsec context in the
-/// userspace forward-build path (ESP/AH/IKE is local-delivered to the
-/// kernel XFRM stack and the decrypted inner packets re-enter as plain
-/// traffic with no IPsec marker), so `security flow tcp-mss ipsec-vpn`
-/// is rejected at commit (pkg/config compiler) rather than carried as
-/// dead config.
+/// `ipsec-vpn` is NOT read here and is rejected at commit
+/// (`pkg/config/compiler_security_flow.go`) rather than carried as dead config;
+/// operators use `all-tcp` to clamp all forwarded TCP including route-based
+/// IPsec transit in both directions.
 pub(in crate::afxdp) fn effective_tcp_mss(forwarding: &ForwardingState) -> u16 {
     forwarding.tcp_mss_all_tcp
 }
