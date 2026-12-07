@@ -65,9 +65,10 @@ func buildFirewallFilterSnapshots(cfg *config.Config) []FirewallFilterSnapshot {
 			continue
 		}
 		snap := FirewallFilterSnapshot{
-			Name:   name,
-			Family: "inet",
-			Terms:  buildFilterTermSnapshots(name, filter, cfg),
+			Name:         name,
+			Family:       "inet",
+			OriginFamily: filter.OriginFamily,
+			Terms:        buildFilterTermSnapshots(name, filter, cfg),
 		}
 		appendImplicitDiscard(&snap, filter)
 		out = append(out, snap)
@@ -84,9 +85,10 @@ func buildFirewallFilterSnapshots(cfg *config.Config) []FirewallFilterSnapshot {
 			continue
 		}
 		snap := FirewallFilterSnapshot{
-			Name:   name,
-			Family: "inet6",
-			Terms:  buildFilterTermSnapshots(name, filter, cfg),
+			Name:         name,
+			Family:       "inet6",
+			OriginFamily: filter.OriginFamily,
+			Terms:        buildFilterTermSnapshots(name, filter, cfg),
 		}
 		appendImplicitDiscard(&snap, filter)
 		out = append(out, snap)

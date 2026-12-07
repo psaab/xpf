@@ -128,6 +128,7 @@ fn forwarding(p: Posture) -> ForwardingState {
                 reject_message_type: String::new(),
                 ..Default::default()
             }],
+            ..Default::default()
         });
     }
     if p.dmz_junos_host_deny {
@@ -182,6 +183,7 @@ fn forwarding(p: Posture) -> ForwardingState {
                 reject_message_type: String::new(),
                 ..Default::default()
             }],
+            ..Default::default()
         });
         s.flow.lo0_filter_input_v4 = "protect-re".to_string();
     }

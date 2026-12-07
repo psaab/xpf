@@ -236,6 +236,7 @@ fn is_fragment_term_14631_first_fragment_faces_port_term_trailing_matches() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     let state: FilterState = crate::filter::parse_filter_state(&filters, &[], &[], "", "")
         .expect("filter compiles");
@@ -278,6 +279,7 @@ fn is_fragment_term_14631_first_fragment_faces_port_term_trailing_matches() {
         name: "f6".into(),
         family: "inet6".into(),
         terms: filters[0].terms.clone(),
+        ..Default::default()
     }];
     let state6: FilterState = crate::filter::parse_filter_state(&filters6, &[], &[], "", "")
         .expect("v6 filter compiles");

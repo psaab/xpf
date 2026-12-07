@@ -1580,6 +1580,7 @@ fn host_inbound_gate_to_reinject_chokepoint_is_end_to_end_10522() {
             action: "accept".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let forwarding = build_forwarding_state(&snapshot);
     let ha_state = txn_ha_state();
@@ -3695,6 +3696,7 @@ fn lo0_ike_discard_snapshot_10525() -> ConfigSnapshot {
             action: "discard".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot
 }
@@ -4717,6 +4719,7 @@ fn esp_in_udp_lo0_discard_snapshot_14125() -> ConfigSnapshot {
             action: "discard".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot
 }
@@ -6060,6 +6063,7 @@ fn lladdrless_xfrmi_egress_output_filter_discard_blocks_miss_and_hit_19213() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         });
         let forwarding = build_forwarding_state(&snapshot);
         let ha_state = txn_ha_state();
@@ -6129,6 +6133,7 @@ fn lladdrless_xfrmi_egress_output_filter_discard_blocks_miss_and_hit_19213() {
                 action: "discard".to_string(),
                 ..Default::default()
             }],
+            ..Default::default()
         });
         let forwarding_block = build_forwarding_state(&snapshot_block);
 

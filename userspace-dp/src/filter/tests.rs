@@ -265,6 +265,7 @@ fn basic_accept_discard() {
                     destination_ports_except: vec![],
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -324,6 +325,7 @@ fn reject_action_compiles_distinct_from_discard() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -373,6 +375,7 @@ fn interface_filter_log_match_returns_filter_and_term_identity() {
                 reject_message_type: String::new(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 7,
@@ -421,6 +424,7 @@ fn interface_filter_log_match_captures_pbr_term_for_cache_replay_14121() {
                 routing_instance: "blue".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 7,
@@ -477,6 +481,7 @@ fn input_filter_counters_cached_includes_pbr_term_14121() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 7,
@@ -534,6 +539,7 @@ fn pbr_input_term_enforces_three_color_policer_fc_and_dscp_on_runtime_tx_selecti
                 policer: "tcp-10m".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[ThreeColorPolicerSnapshot {
@@ -616,6 +622,7 @@ fn pbr_input_term_policer_replay_contains_pbr_term_14659() {
                 policer: "tcp-10m".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[ThreeColorPolicerSnapshot {
@@ -689,6 +696,7 @@ fn non_routing_walk_preserves_next_term_policer_drop_before_pbr_14659() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &[ThreeColorPolicerSnapshot {
@@ -782,6 +790,7 @@ fn port_range_matching() {
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -866,6 +875,7 @@ fn destination_port_except_negation() {
                 source_ports_except: vec![],
                 destination_ports_except: vec!["22".into(), "80".into()],
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -965,6 +975,7 @@ fn source_port_except_negation() {
                 source_ports_except: vec!["53".into()],
                 destination_ports_except: vec![],
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -1231,6 +1242,7 @@ fn protocol_matching() {
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -1276,6 +1288,7 @@ fn protocol_bitmap_rejects_unresolved_fragment_header_protocol_v4_and_v6_11338()
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "proto-v6".into(),
@@ -1286,6 +1299,7 @@ fn protocol_bitmap_rejects_unresolved_fragment_header_protocol_v4_and_v6_11338()
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "proto-255".into(),
@@ -1296,6 +1310,7 @@ fn protocol_bitmap_rejects_unresolved_fragment_header_protocol_v4_and_v6_11338()
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -1489,6 +1504,7 @@ fn dscp_rewrite_action() {
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -1551,6 +1567,7 @@ fn dscp_rewrite_action_allows_default_zero() {
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -1598,6 +1615,7 @@ fn single_rate_policer_discard_is_enforced() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[PolicerSnapshot {
             name: "rl-1kbps".into(),
@@ -1772,6 +1790,7 @@ fn three_color_runtime_ids_and_miss_path_counters_are_stable() {
                 policer: "alpha".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[
             ThreeColorPolicerSnapshot {
@@ -1882,6 +1901,7 @@ fn single_rate_policer_instances_are_term_scoped_11333() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[PolicerSnapshot {
             name: "shared-legacy".into(),
@@ -1934,6 +1954,7 @@ fn flow_cache_hits_run_three_color_policer() {
                 policer: "cache-pol".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[ThreeColorPolicerSnapshot {
             name: "cache-pol".into(),
@@ -2014,6 +2035,7 @@ fn flow_cache_hit_runs_all_three_fall_through_policers() {
                 fall_through_term("t-beta", "beta", false),
                 fall_through_term("t-gamma", "gamma", true),
             ],
+            ..Default::default()
         }],
         &[policer("alpha"), policer("beta"), policer("gamma")],
     );
@@ -2090,6 +2112,7 @@ fn flow_cache_hit_runs_both_fall_through_policers() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[policer("alpha"), policer("beta")],
     );
@@ -2252,6 +2275,7 @@ fn equivalent_snapshot_refresh_preserves_three_color_state_and_counters() {
             policer: "stable-pol".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let policers = [ThreeColorPolicerSnapshot {
         name: "stable-pol".into(),
@@ -2335,6 +2359,7 @@ fn three_color_adding_lower_sorted_policer_does_not_reset_existing_runtime() {
             policer: "stable-pol".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let stable = ThreeColorPolicerSnapshot {
         name: "stable-pol".into(),
@@ -2422,6 +2447,7 @@ fn three_color_compatible_refresh_observes_old_runtime_mutations_after_rebuild()
             policer: "stable-pol".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let policers = [ThreeColorPolicerSnapshot {
         name: "stable-pol".into(),
@@ -2500,6 +2526,7 @@ fn changed_snapshot_shape_resets_three_color_runtime_state() {
             policer: "stable-pol".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let original = [ThreeColorPolicerSnapshot {
         name: "stable-pol".into(),
@@ -2583,6 +2610,7 @@ fn counted_filter_15108(count_name: &str, action: &str) -> Vec<FirewallFilterSna
             destination_ports: vec!["80".into()],
             ..Default::default()
         }],
+        ..Default::default()
     }]
 }
 
@@ -2763,6 +2791,7 @@ fn dup_name_filter_16460() -> Vec<FirewallFilterSnapshot> {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }]
 }
 
@@ -3035,6 +3064,7 @@ fn unsupported_three_color_snapshots_fail_closed_in_rust_compiler() {
                     policer: "bad-pol".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[snapshot],
         );
@@ -3085,6 +3115,7 @@ fn three_color_empty_then_action_uses_default_discard() {
                 policer: "default-action-pol".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[ThreeColorPolicerSnapshot {
             name: "default-action-pol".into(),
@@ -3154,6 +3185,7 @@ fn cached_three_color_policer_instances_are_term_scoped_11333() {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "out".into(),
@@ -3164,6 +3196,7 @@ fn cached_three_color_policer_instances_are_term_scoped_11333() {
                     policer: "same-pol".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[ThreeColorPolicerSnapshot {
@@ -3328,6 +3361,7 @@ fn multiple_terms_first_match_wins() {
                     destination_ports_except: vec![],
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -3404,6 +3438,7 @@ fn source_dest_address_matching() {
                 source_ports_except: vec![],
                 destination_ports_except: vec![],
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -3457,6 +3492,7 @@ fn interface_filter_assignment() {
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "protect-RE-v6".into(),
@@ -3466,6 +3502,7 @@ fn interface_filter_assignment() {
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "egress-v4".into(),
@@ -3478,6 +3515,7 @@ fn interface_filter_assignment() {
                     destination_ports: vec!["5201".into()],
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "egress-v6".into(),
@@ -3490,6 +3528,7 @@ fn interface_filter_assignment() {
                     destination_ports: vec!["5201".into()],
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -3579,6 +3618,7 @@ fn filter_result_forwarding_class_defaults_none_zero_alloc() {
                     destination_ports: vec!["5201".into()],
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             // Output filter with NO forwarding-class term at all.
             FirewallFilterSnapshot {
@@ -3589,6 +3629,7 @@ fn filter_result_forwarding_class_defaults_none_zero_alloc() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -3663,6 +3704,7 @@ fn filter_result_modifiers_roundtrip_5444() {
                 forwarding_class: "assured".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         // #6540: `p-lo` must be DEFINED. Before #6540 this fixture named a
         // policer that existed nowhere, the compiler resolved it to `None`,
@@ -3761,21 +3803,25 @@ fn parse_filter_state_prequalifies_interface_and_lo0_filter_keys() {
                     routing_instance: "sfmix".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "egress-v6".into(),
                 family: "inet6".into(),
                 terms: vec![],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "protect-re".into(),
                 family: "inet".into(),
                 terms: vec![],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "protect-re-v6".into(),
                 family: "inet6".into(),
                 terms: vec![],
+                ..Default::default()
             },
         ],
         &[],
@@ -3838,6 +3884,7 @@ fn accept_only_output_filter_does_not_need_tx_eval() {
                 destination_ports: vec!["5201".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -3879,6 +3926,7 @@ fn counter_only_output_filter_needs_tx_eval_and_sets_aggregate() {
                 count: "wan-bytes".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -3946,6 +3994,7 @@ fn duplicate_ifindex_output_filter_aggregate_is_last_wins() {
                     count: "wan-bytes".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "plain".into(),
@@ -3955,6 +4004,7 @@ fn duplicate_ifindex_output_filter_aggregate_is_last_wins() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -4003,6 +4053,7 @@ fn accept_filter_16059(name: &str, family: &str) -> FirewallFilterSnapshot {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }
 }
 
@@ -4542,6 +4593,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     routing_instance: "ri".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "pbr6".into(),
@@ -4552,6 +4604,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     routing_instance: "ri".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "dscp4".into(),
@@ -4562,6 +4615,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     dscp_values: vec![46],
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "dscp6".into(),
@@ -4572,6 +4626,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     dscp_values: vec![46],
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "ppl4".into(),
@@ -4583,6 +4638,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     tcp_flags: Some(0x02),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "ppl6".into(),
@@ -4594,6 +4650,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     tcp_flags: Some(0x02),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "count4".into(),
@@ -4604,6 +4661,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     count: "c4".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "log6".into(),
@@ -4616,6 +4674,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     reject_message_type: String::new(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "plain4".into(),
@@ -4625,6 +4684,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "plain6".into(),
@@ -4634,6 +4694,7 @@ fn capability_accessors_equal_fast_map_flags_for_unique_ifindices() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -4839,31 +4900,37 @@ fn pr2c_folded_single_lookup_equals_two_lookup_path() {
                 name: "dscp4".into(),
                 family: "inet".into(),
                 terms: vec![dscp_term(true, false)],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "dscp6".into(),
                 family: "inet6".into(),
                 terms: vec![dscp_term(true, false)],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "ppl4".into(),
                 family: "inet".into(),
                 terms: vec![dscp_term(false, true)],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "ppl6".into(),
                 family: "inet6".into(),
                 terms: vec![dscp_term(false, true)],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "both4".into(),
                 family: "inet".into(),
                 terms: vec![dscp_term(true, true)],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "both6".into(),
                 family: "inet6".into(),
                 terms: vec![dscp_term(true, true)],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "pbr4".into(),
@@ -4874,6 +4941,7 @@ fn pr2c_folded_single_lookup_equals_two_lookup_path() {
                     routing_instance: "ri".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "pbr6".into(),
@@ -4884,6 +4952,7 @@ fn pr2c_folded_single_lookup_equals_two_lookup_path() {
                     routing_instance: "ri".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "count4".into(),
@@ -4894,6 +4963,7 @@ fn pr2c_folded_single_lookup_equals_two_lookup_path() {
                     count: "c4".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "log6".into(),
@@ -4906,6 +4976,7 @@ fn pr2c_folded_single_lookup_equals_two_lookup_path() {
                     reject_message_type: String::new(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "plain4".into(),
@@ -4915,6 +4986,7 @@ fn pr2c_folded_single_lookup_equals_two_lookup_path() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "plain6".into(),
@@ -4924,6 +4996,7 @@ fn pr2c_folded_single_lookup_equals_two_lookup_path() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -5079,6 +5152,7 @@ fn interface_filter_routing_instance_counted_returns_matching_override() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -5150,6 +5224,7 @@ fn pbr_destination_port_term_matches_and_fails_closed_no_bypass() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -5243,6 +5318,7 @@ fn output_filter_reevaluated_from_egress_config_not_session_state() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     let build =
         || parse_filter_state(&filters, &[], &ifaces, "", "").expect("filter state compiles");
@@ -5313,6 +5389,7 @@ fn interface_output_filter_counted_records_term_hits() {
                 destination_ports: vec!["5201".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -5368,6 +5445,7 @@ fn interface_output_filter_without_count_does_not_record_term_hits() {
                 destination_ports: vec!["5201".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -5418,6 +5496,7 @@ fn lo0_filter_evaluation() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -5466,6 +5545,7 @@ fn lo0_protocol_filter_does_not_wildcard_unresolved_native_fragment_11338() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -5525,6 +5605,7 @@ fn dscp_match_in_term() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -5575,6 +5656,7 @@ fn input_dscp_filter_ifindexes_changed_detects_cached_action_change() {
                 action: "accept".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         std::slice::from_ref(&iface),
     );
@@ -5591,6 +5673,7 @@ fn input_dscp_filter_ifindexes_changed_detects_cached_action_change() {
                 reject_message_type: String::new(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[iface],
     );
@@ -5618,6 +5701,7 @@ fn input_dscp_filter_ifindexes_changed_ignores_unchanged_filter() {
             reject_message_type: String::new(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let old = make_filter_state_with_interfaces(
         std::slice::from_ref(&filter),
@@ -5644,6 +5728,7 @@ fn input_dscp_filter_ifindexes_changed_ignores_positional_filter_id_change() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let dscp_filter = FirewallFilterSnapshot {
         name: "dscp-filter".into(),
@@ -5657,6 +5742,7 @@ fn input_dscp_filter_ifindexes_changed_ignores_positional_filter_id_change() {
             reject_message_type: String::new(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let old = make_filter_state_with_interfaces(
         &[unrelated.clone(), dscp_filter.clone()],
@@ -5690,6 +5776,7 @@ fn input_dscp_filter_ifindexes_changed_detects_three_color_shape_change() {
             policer: "stable-pol".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let original = [ThreeColorPolicerSnapshot {
         name: "stable-pol".into(),
@@ -5766,6 +5853,7 @@ fn input_dscp_filter_ifindexes_changed_detects_filter_added_to_interface() {
             reject_message_type: String::new(),
             ..Default::default()
         }],
+        ..Default::default()
     };
 
     // `old` has no DSCP-sensitive filter bound to ifindex 10.
@@ -5801,6 +5889,7 @@ fn input_dscp_filter_ifindexes_changed_detects_filter_removed_from_interface() {
             reject_message_type: String::new(),
             ..Default::default()
         }],
+        ..Default::default()
     };
 
     // `old` has the DSCP-sensitive filter bound to ifindex 10.
@@ -5837,6 +5926,7 @@ fn input_dscp_filter_ifindexes_changed_ignores_counter_only_edit_16889() {
             count: count.into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let old =
         make_filter_state_with_interfaces(&[filter("counter-old")], std::slice::from_ref(&iface));
@@ -5862,6 +5952,7 @@ fn input_dscp_filter_ifindexes_changed_ignores_per_packet_term_edit_16889() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let old = make_filter_state_with_interfaces(&[filter(0)], std::slice::from_ref(&iface));
     let new = make_filter_state_with_interfaces(&[filter(46)], &[iface]);
@@ -5888,6 +5979,7 @@ fn input_dscp_filter_ifindexes_changed_detects_cached_effect_in_added_term_16889
         name: "dscp-filter".into(),
         family: "inet".into(),
         terms,
+        ..Default::default()
     };
     let old = make_filter_state_with_interfaces(
         &[filter(vec![term("existing", 0, "best-effort")])],
@@ -5926,6 +6018,7 @@ fn input_dscp_filter_ifindexes_changed_tracks_pbr_routing_instance_16889() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let old = make_filter_state_with_interfaces(&[filter("blue")], std::slice::from_ref(&iface));
     let new = make_filter_state_with_interfaces(&[filter("red")], &[iface]);
@@ -5956,6 +6049,7 @@ fn input_dscp_filter_ifindexes_changed_scopes_to_changed_interface_16889() {
             action: action.into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let interfaces = [changed_iface, stable_iface];
     let old = make_filter_state_with_interfaces(
@@ -5999,6 +6093,7 @@ fn input_per_packet_l4_filter_ifindexes_changed_tracks_one_interface_16889() {
             action: action.into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let interfaces = [changed_iface, stable_iface];
     let old = make_filter_state_with_interfaces(
@@ -6043,6 +6138,7 @@ fn lo0_test_filter(name: &str, family: &str, action: &str) -> FirewallFilterSnap
             action: action.into(),
             ..Default::default()
         }],
+        ..Default::default()
     }
 }
 
@@ -6174,6 +6270,7 @@ fn evaluate_filter_returns_reject_action() {
                 action: "reject".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -6203,6 +6300,7 @@ fn evaluate_filter_missing_key_returns_default_accept() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -6230,6 +6328,7 @@ fn evaluate_filter_empty_filter_returns_default_accept() {
             name: "empty".into(),
             family: "inet".into(),
             terms: vec![],
+            ..Default::default()
         }],
         &[],
     );
@@ -6268,6 +6367,7 @@ fn evaluate_filter_mixed_address_family_returns_default_accept() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -6309,6 +6409,7 @@ fn evaluate_filter_ipv6_matches_term() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -6360,6 +6461,7 @@ fn evaluate_lo0_filter_ipv6_path() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -6412,6 +6514,7 @@ fn evaluate_interface_filter_ipv6_input_path() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -6449,6 +6552,7 @@ fn evaluate_filter_counted_increments_term_counter() {
                 count: "web-hits".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -6511,6 +6615,7 @@ fn evaluate_filter_counted_increments_term_counter_ipv6() {
                 count: "web-hits-v6".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -6570,6 +6675,7 @@ fn interface_filter_non_routing_counted_defers_pbr_term() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -6655,6 +6761,7 @@ fn interface_filter_tx_selection_wrappers_dispatch_and_default() {
                     forwarding_class: "iperf-a".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "tx-out".into(),
@@ -6667,6 +6774,7 @@ fn interface_filter_tx_selection_wrappers_dispatch_and_default() {
                     forwarding_class: "iperf-b".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -6767,6 +6875,7 @@ fn thin_accessor_predicates() {
                     forwarding_class: "iperf-a".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "dscp-only-in".into(),
@@ -6777,6 +6886,7 @@ fn thin_accessor_predicates() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "dscp-out".into(),
@@ -6787,6 +6897,7 @@ fn thin_accessor_predicates() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -6845,6 +6956,7 @@ fn dscp_only_filter_does_not_imply_tx_selection() {
                 action: "accept".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -6900,6 +7012,7 @@ fn cached_and_runtime_tx_selection_agree_on_plain_term() {
                 reject_message_type: String::new(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -6985,6 +7098,7 @@ fn per_packet_filter(
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }]
 }
 
@@ -7128,6 +7242,7 @@ fn tcp_flags_term_forbidden_mask_excludes_negated_flag() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     let state = make_filter_state(&filter, &[]);
     let eval = |flags: u8| {
@@ -7189,6 +7304,7 @@ fn tcp_flags_term_forbidden_only_mask() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     let state = make_filter_state(&filter, &[]);
     let eval = |flags: u8| {
@@ -7485,6 +7601,7 @@ fn per_packet_match_action_applies_with_count() {
             tcp_flags: Some(0x02),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let state = make_filter_state(&filters, &[]);
     let r = evaluate_filter_counted(
@@ -7814,6 +7931,7 @@ fn icmp_type_set_filter(types: Vec<u8>) -> Vec<FirewallFilterSnapshot> {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }]
 }
 
@@ -7900,6 +8018,7 @@ fn unknown_nonempty_action_fails_closed_discard() {
                 action: "future-permit".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -7941,6 +8060,7 @@ fn empty_action_falls_through_to_accept() {
                 action: String::new(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -7996,6 +8116,7 @@ fn term_2400_all_malformed_source_address_fails_closed_v4() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8031,6 +8152,7 @@ fn term_2400_all_malformed_destination_address_fails_closed_v4() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8065,6 +8187,7 @@ fn term_2400_all_malformed_source_address_fails_closed_v6() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8102,6 +8225,7 @@ fn term_2400_all_malformed_destination_address_fails_closed_v6() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8138,6 +8262,7 @@ fn term_2400_all_malformed_source_port_fails_closed() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8173,6 +8298,7 @@ fn term_2400_all_malformed_destination_port_fails_closed() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8210,6 +8336,7 @@ fn term_2400_bare_host_source_address_scopes_correctly() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8264,6 +8391,7 @@ fn term_2400_valid_unscoped_term_still_matches_all() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8301,6 +8429,7 @@ fn term_2400_valid_scoped_term_matches_only_its_scope() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8375,6 +8504,7 @@ fn term_2400_composes_with_2362_tcp_flags() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8413,6 +8543,7 @@ fn term_2400_composes_with_2362_tcp_flags() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8450,6 +8581,7 @@ fn term_2400_partial_malformed_address_keeps_valid_scope() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -8494,6 +8626,7 @@ fn filter_for_protocol(token: &str) -> Result<FilterState, SnapshotIntegrityErro
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -8707,6 +8840,7 @@ fn filter_with_tcp_flags_unparseable(
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -8812,6 +8946,7 @@ fn crossfield_filter_full(
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -9196,6 +9331,7 @@ fn crossfield_filter_fragment(
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -9343,11 +9479,13 @@ fn protocol_2505_error_names_the_family_for_reused_filter_names() {
                 name: "dup".into(),
                 family: "inet".into(),
                 terms: vec![good_term()],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "dup".into(),
                 family: "inet6".into(),
                 terms: vec![bad_term()],
+                ..Default::default()
             },
         ],
         &[],
@@ -9386,6 +9524,7 @@ fn protocol_2505_empty_list_is_unconstrained() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -9424,6 +9563,7 @@ fn filter_with_marked_term(
             name: "f".into(),
             family: family.into(),
             terms: vec![term],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -9696,6 +9836,7 @@ fn filter_with_address_scope(
             name: "f".into(),
             family: family.into(),
             terms: vec![term],
+            ..Default::default()
         }],
         &[],
         &[],
@@ -9777,6 +9918,7 @@ fn filter_parse_port_spec_rejects_signed_6477() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -9810,6 +9952,7 @@ fn filter_parse_port_spec_rejects_signed_6477() {
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
         );
@@ -9984,6 +10127,7 @@ fn missing_filter_ref_3296_input_v4_rejects_not_accepts() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -10065,6 +10209,7 @@ fn defined_filter_ref_3296_compiles_cleanly() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -10146,6 +10291,7 @@ fn prefix_list_positive_scopes_term_to_listed_addrs() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10207,6 +10353,7 @@ fn prefix_list_except_inverts_membership() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10267,6 +10414,7 @@ fn prefix_list_except_inverts_membership_v6() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10332,6 +10480,7 @@ fn empty_positive_prefix_list_scope_matches_nothing() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10378,6 +10527,7 @@ fn empty_positive_prefix_list_scope_accept_does_not_match_all() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10423,6 +10573,7 @@ fn empty_except_prefix_list_scope_matches_all() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10486,6 +10637,7 @@ fn unresolved_sole_except_polarity_is_load_bearing_5097() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10523,6 +10675,7 @@ fn unresolved_sole_except_polarity_is_load_bearing_5097() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10563,6 +10716,7 @@ fn except_v4_list_does_not_constrain_v6_packet() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10648,6 +10802,7 @@ fn fallthrough_explicit_next_term_reaches_later_discard() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10705,6 +10860,7 @@ fn modifier_only_term_implicit_accept_14632() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10764,6 +10920,7 @@ fn fallthrough_terminal_term_still_returns_immediately() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10808,6 +10965,7 @@ fn fallthrough_no_later_match_uses_default_accept_with_modifiers() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -10865,6 +11023,7 @@ fn fallthrough_tx_selection_applies_forwarding_class_then_discards() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -10927,6 +11086,7 @@ fn terminal_discard_with_next_term_still_discards_5142() {
                 next_term: true, // contradiction: terminal + fall-through
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -10969,6 +11129,7 @@ fn terminal_reject_with_next_term_still_rejects_5142() {
                 next_term: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -11015,6 +11176,7 @@ fn terminal_discard_with_next_term_beats_later_accept_5142() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -11059,6 +11221,7 @@ fn modifier_only_next_term_still_falls_through_5142() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -11139,6 +11302,7 @@ fn cached_tx_selection_records_all_fallthrough_count_terms() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &ifaces,
@@ -11229,6 +11393,7 @@ fn fallthrough_log_action_follows_terminal_discard() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -11283,6 +11448,7 @@ fn fallthrough_log_action_follows_terminal_reject() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -11326,6 +11492,7 @@ fn fallthrough_log_action_terminating_log_term_unchanged() {
                 reject_message_type: String::new(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -11390,6 +11557,7 @@ fn log_only_helper_matches_full_evaluator_latest_term_and_action() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 7,
@@ -11476,6 +11644,7 @@ fn pbr_evaluator_preserves_fallthrough_log_before_routing_instance() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 12,
@@ -11526,6 +11695,7 @@ fn pbr_evaluator_log_on_routing_instance_term_itself() {
                 routing_instance: "green".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 13,
@@ -11619,6 +11789,7 @@ fn pbr_miss_path_counts_fallthrough_term_exactly_once() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 14,
@@ -11739,6 +11910,7 @@ fn pbr_miss_path_terminal_discard_before_routing_instance_counts_once() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 15,
@@ -11821,6 +11993,7 @@ fn non_pbr_miss_path_counts_fallthrough_term_once() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 16,
@@ -11896,6 +12069,7 @@ fn pbr_session_hit_path_counts_fallthrough_term_per_packet() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[crate::InterfaceSnapshot {
             ifindex: 17,
@@ -11974,6 +12148,7 @@ fn flex_filter(family: &str, proto: &str, flex: FlexMatchSnapshot) -> Vec<Firewa
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }]
 }
 
@@ -12652,6 +12827,7 @@ fn destination_port_except_unresolved_fails_closed_3205() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
     );
@@ -12695,6 +12871,7 @@ fn destination_port_except_resolved_name_matches_3205() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -12768,6 +12945,7 @@ fn port_both_positive_and_except_positive_wins_3716() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
     );
@@ -12862,6 +13040,7 @@ fn policer_ref_fixture_6540(
                 policer: policer_name.into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         vec![crate::InterfaceSnapshot {
             name: "ge-0/0/0.0".into(),
@@ -13261,6 +13440,7 @@ fn dport_except_22_filter_7174(family: &str) -> Vec<FirewallFilterSnapshot> {
             destination_ports_except: vec!["22".into()],
             ..Default::default()
         }],
+        ..Default::default()
     }]
 }
 
@@ -13399,6 +13579,7 @@ fn three_color_loss_priority_meters_without_dropping_9503() {
                 policer: "marking-pol".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[ThreeColorPolicerSnapshot {
             name: "marking-pol".into(),
@@ -13458,6 +13639,7 @@ fn three_color_forwarding_class_meters_without_dropping_9882() {
                 policer: "marking-pol".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[ThreeColorPolicerSnapshot {
             name: "marking-pol".into(),
@@ -13544,6 +13726,7 @@ fn family_differential_empty_except_port_except_16128() {
                     },
                     scoped,
                 ],
+                ..Default::default()
             }],
             &[],
         )
@@ -13808,6 +13991,7 @@ fn family_differential_other_walkers_16128() {
                 name: "diff".into(),
                 family: family.into(),
                 terms: vec![scoped],
+                ..Default::default()
             }],
             &[iface],
         );
@@ -13846,6 +14030,7 @@ fn family_differential_other_walkers_16128() {
                 name: "diff".into(),
                 family: family.into(),
                 terms: vec![scoped_pos],
+                ..Default::default()
             }],
             &[if input_field_v4 {
                 crate::InterfaceSnapshot { ifindex: 7, filter_input_v4: "diff".into(), ..Default::default() }

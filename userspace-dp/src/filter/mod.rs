@@ -730,7 +730,7 @@ pub(crate) struct ThreeColorPolicerRuntime {
 
 impl PartialEq for ThreeColorPolicerRuntime {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.name == other.name
+        self.id == other.id && self.name == other.name && self.scope == other.scope
     }
 }
 
@@ -914,7 +914,7 @@ impl ThreeColorPolicerRuntime {
     }
 
     pub(crate) fn same_runtime_shape_as(&self, other: &Self) -> bool {
-        if self.id != other.id || self.name != other.name {
+        if self.id != other.id || self.name != other.name || self.scope != other.scope {
             return false;
         }
         self.state.same_runtime_shape(&other.state)
@@ -1139,10 +1139,13 @@ pub(crate) use compiler::*;
 pub(crate) use engine::*;
 pub(crate) use policer::*;
 /// Identity for one live policer bucket. A compiled filter term owns one
-/// runtime regardless of how many interface hooks attach that filter; distinct
-/// family/filter/term references never share a bucket merely because their
-/// configured policer names match. Unreferenced definitions retain one
-/// name-scoped runtime so their status remains visible.
+/// runtime regardless of how many interface hooks attach that filter; paired
+/// `inet`/`inet6` arms dual-compiled from `firewall family any filter` share
+/// one bucket under scope family `"any"` (#19447), while separately authored
+/// `family inet` / `family inet6` filters and distinct filter/term references
+/// never share a bucket merely because their configured policer names match.
+/// Unreferenced definitions retain one name-scoped runtime so their status
+/// remains visible.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum PolicerRuntimeScope {
     Term {
@@ -1446,6 +1449,11 @@ mod tests;
 #[cfg(test)]
 #[path = "static_verdict_7212_tests.rs"]
 mod static_verdict_7212_tests;
+
+// #19447: shared dual-stack policer bucket for `family any` filters.
+#[cfg(test)]
+#[path = "family_any_policer_19447_tests.rs"]
+mod family_any_policer_19447_tests;
 
 #[cfg(test)]
 #[path = "implicit_discard_18728_tests.rs"]

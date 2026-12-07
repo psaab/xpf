@@ -58,6 +58,7 @@ fn forwarding_with_input_filter(
         name: "edge-in".into(),
         family: if v6 { "inet6".into() } else { "inet".into() },
         terms,
+        ..Default::default()
     }];
     // A second VLAN unit on a different physical parent, used only by the VLAN
     // cell. Harmless elsewhere: nothing attaches a filter to it there.
@@ -93,6 +94,7 @@ fn forwarding_with_empty_blue_pbr() -> ForwardingState {
         name: "edge-in".into(),
         family: "inet".into(),
         terms: vec![pbr_term("pbr-route", "5201", "accept")],
+        ..Default::default()
     }];
     snapshot.interfaces.push(InterfaceSnapshot {
         name: "blue0".into(),
@@ -123,6 +125,7 @@ fn forwarding_with_empty_blue_per_packet_pbr() -> ForwardingState {
         name: "edge-in".into(),
         family: "inet".into(),
         terms: vec![term],
+        ..Default::default()
     }];
     snapshot.interfaces.push(InterfaceSnapshot {
         name: "blue0".into(),
@@ -188,11 +191,13 @@ fn forwarding_with_two_input_filters(
             name: "on-a".into(),
             family: "inet".into(),
             terms: permit,
+            ..Default::default()
         },
         FirewallFilterSnapshot {
             name: "on-b".into(),
             family: "inet".into(),
             terms: deny,
+            ..Default::default()
         },
     ];
     for iface in snapshot.interfaces.iter_mut() {
@@ -2328,6 +2333,7 @@ fn forwarding_with_blue_pbr_tunnel_10630() -> ForwardingState {
         name: "edge-in".into(),
         family: "inet".into(),
         terms: vec![pbr_term("pbr-route", "5201", "accept")],
+        ..Default::default()
     }];
     snapshot.interfaces.push(InterfaceSnapshot {
         name: "blue0".into(),
@@ -2376,6 +2382,7 @@ fn forwarding_with_green_pbr_native_10630() -> ForwardingState {
         name: "edge-in".into(),
         family: "inet".into(),
         terms: vec![term],
+        ..Default::default()
     }];
     snapshot.interfaces.push(InterfaceSnapshot {
         name: "green0".into(),
@@ -2432,6 +2439,7 @@ fn forwarding_with_green_pbr_tunnel_10630() -> ForwardingState {
         name: "edge-in".into(),
         family: "inet".into(),
         terms: vec![term],
+        ..Default::default()
     }];
     snapshot.interfaces.push(InterfaceSnapshot {
         name: "green0".into(),
@@ -3198,6 +3206,7 @@ fn forwarding_with_ri_local_12056(
             name: "edge-in".into(),
             family: family.into(),
             terms: vec![term],
+            ..Default::default()
         }];
     }
     build_forwarding_state(&snapshot)
@@ -3901,6 +3910,7 @@ fn local_delivery_hit_replays_input_policer_14120() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -3996,6 +4006,7 @@ fn transit_hit_defers_input_policer_to_tx_selection_14120() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -4062,6 +4073,7 @@ fn stale_local_delivery_policer_captures_with_packet_extra_14317() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -4157,6 +4169,7 @@ fn no_local_entry_local_delivery_meters_input_policer_inline_14317() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -4244,6 +4257,7 @@ fn no_local_entry_local_delivery_count_increments_with_policer_15794() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -4358,6 +4372,7 @@ fn fresh_local_delivery_red_policer_reports_uncounted_15794() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -4463,6 +4478,7 @@ fn stale_local_delivery_red_policer_reports_uncounted_15794() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     // Burst 100 < 900-byte packet: first metered packet is already red.
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
@@ -4577,7 +4593,7 @@ fn zombie_policer_cleared_when_filter_loses_policer_15949() {
     assert!(sessions.install_with_protocol_with_origin(flow.forward_key.clone(), local_decision, metadata(), SessionOrigin::ForwardFlow, 1_000, PROTO_TCP, 0));
     // Seed zombie handles: capture from a policed gen-1 filter.
     let mut snap = policy_deny_snapshot();
-    snap.filters = vec![FirewallFilterSnapshot { name: "edge-in".into(), family: "inet".into(), terms: vec![FirewallTermSnapshot { name: "police".into(), protocols: vec!["tcp".into()], destination_ports: vec!["5201".into()], policer: "host-pol".into(), action: "accept".into(), ..Default::default() }] }];
+    snap.filters = vec![FirewallFilterSnapshot { name: "edge-in".into(), family: "inet".into(), terms: vec![FirewallTermSnapshot { name: "police".into(), protocols: vec!["tcp".into()], destination_ports: vec!["5201".into()], policer: "host-pol".into(), action: "accept".into(), ..Default::default() }], ..Default::default() }];
     snap.three_color_policers = vec![crate::ThreeColorPolicerSnapshot { name: "host-pol".into(), mode: "single-rate".into(), color_blind: true, committed_rate_bytes_per_sec: 1, committed_burst_bytes: 100, peak_or_excess_burst_bytes: 50, then_action: "discard".into(), ..Default::default() }];
     for iface in snap.interfaces.iter_mut() { if iface.ifindex == LAN_IFINDEX { iface.filter_input_v4 = "edge-in".into(); } }
     let forwarding1 = build_forwarding_state(&snap);
@@ -4616,6 +4632,7 @@ fn policed_forwarding_15949(terms: Vec<FirewallTermSnapshot>) -> ForwardingState
         name: "edge-in".into(),
         family: "inet".into(),
         terms,
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -4904,6 +4921,7 @@ fn snapshot_with_ecmp_tunnels_19215(
             name: "edge-in".into(),
             family: "inet".into(),
             terms: vec![pbr_term("pbr-route", "5201", "accept")],
+            ..Default::default()
         }];
         for iface in snapshot.interfaces.iter_mut() {
             if iface.ifindex == LAN_IFINDEX {
@@ -5073,6 +5091,7 @@ fn dual_tunnel_ecmp_pin_uses_per_flow_hash_and_revokes_on_removal_or_retarget_19
                 name: "edge-in".into(),
                 family: "inet".into(),
                 terms: vec![term],
+                ..Default::default()
             }];
             for iface in snap_retarget.interfaces.iter_mut() {
                 if iface.ifindex == LAN_IFINDEX {
@@ -5551,6 +5570,7 @@ fn non_tunneled_pbr_transition_uses_per_flow_ecmp_hash_19215() {
         name: "edge-in".into(),
         family: "inet".into(),
         terms: vec![term],
+        ..Default::default()
     }];
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == LAN_IFINDEX {

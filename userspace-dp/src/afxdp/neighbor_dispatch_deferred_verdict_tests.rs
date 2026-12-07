@@ -70,6 +70,7 @@ fn forwarding_with_output_filter(action: &str, log: bool) -> ForwardingState {
                 log,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });

@@ -1773,6 +1773,7 @@ fn syn_cookie_host_admission_three_arm_15947() {
                 action: "reject".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[],

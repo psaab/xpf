@@ -1336,6 +1336,7 @@ fn txn_flow_cache_hit_replays_input_filter_then_count_3777() {
             count: "c-all".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -1478,6 +1479,7 @@ fn txn_flow_cache_seed_charges_static_input_then_count_10566() {
             count: "c-all".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -1624,6 +1626,7 @@ fn txn_flow_cache_per_packet_input_declines_cache_10566() {
             count: "c-all".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let forwarding = build_forwarding_state(&snapshot);
     let ha_state = txn_ha_state();
@@ -1749,6 +1752,7 @@ fn txn_flow_cache_udp_miss_seed_suppresses_duplicate_input_count_10566() {
             count: "c-all".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let forwarding = build_forwarding_state(&snapshot);
     let ha_state = txn_ha_state();
@@ -1880,6 +1884,7 @@ fn txn_flow_cache_seed_charges_folded_input_count_once_10566() {
             forwarding_class: "expedited-forwarding".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let forwarding = build_forwarding_state(&snapshot);
     let ha_state = txn_ha_state();
@@ -2420,6 +2425,7 @@ fn txn_flow_cache_hit_reclassifies_ba_queue_and_lp_rewrite_per_packet_11430() {
             dscp_rewrite: Some(42),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let filtered_forwarding = build_forwarding_state(&filtered_snapshot);
     run_flow(&filtered_forwarding, 12347, 10, 0, 42, &[(46, 1, 42)]);
@@ -2453,6 +2459,7 @@ fn txn_flow_cache_hit_ttl_check_precedes_egress_accounting_3779() {
             count: "c-out".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -2856,6 +2863,7 @@ fn txn_flow_cache_hit_ttl_expired_does_not_charge_three_color_policer_4422() {
             policer: "p-out".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
         name: "p-out".to_string(),
@@ -5925,6 +5933,7 @@ fn txn_static_input_count_charged_on_non_cacheable_session_hit_13641() {
             count: "c-all".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let forwarding = build_forwarding_state(&snapshot);
     let ha_state = txn_ha_state();

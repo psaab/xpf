@@ -2285,6 +2285,7 @@ impl Coordinator {
                     count: "web".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
             &[crate::ThreeColorPolicerSnapshot {

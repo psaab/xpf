@@ -2758,6 +2758,7 @@ mod lo0_gate_tests {
                     action: "reject".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
             &[],
@@ -2810,6 +2811,7 @@ mod lo0_gate_tests {
                         action: "discard".into(),
                         ..Default::default()
                     }],
+                    ..Default::default()
                 },
                 crate::FirewallFilterSnapshot {
                     name: "block-ike-source-v6".into(),
@@ -2822,6 +2824,7 @@ mod lo0_gate_tests {
                         action: "discard".into(),
                         ..Default::default()
                     }],
+                    ..Default::default()
                 },
             ],
             &[],
@@ -3143,6 +3146,7 @@ mod lo0_gate_tests {
                         log: true,
                         ..Default::default()
                     }],
+                    ..Default::default()
                 }],
                 &[],
                 &[],
@@ -3271,6 +3275,7 @@ mod lo0_gate_tests {
                     count: "lo0-udp".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[crate::PolicerSnapshot {
                 name: "rl-1kb".into(),
@@ -3399,6 +3404,7 @@ mod lo0_gate_tests {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
             &[crate::ThreeColorPolicerSnapshot {
@@ -3584,6 +3590,7 @@ mod lo0_gate_tests {
                 name: "edge-in".into(),
                 family: "inet".into(),
                 terms,
+                ..Default::default()
             }],
             &[],
             &[crate::ThreeColorPolicerSnapshot {
@@ -3683,6 +3690,7 @@ mod lo0_gate_tests {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             }],
             &[],
             &[crate::ThreeColorPolicerSnapshot {
@@ -4029,6 +4037,7 @@ mod filter_terminal_tests {
                     protocols: vec!["icmp".into()],
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
             &[crate::InterfaceSnapshot {

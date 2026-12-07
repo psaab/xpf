@@ -618,6 +618,7 @@ fn build_live_forward_request_meters_non_l4_metadata_flow() {
                 policer: "gre-pol".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[ThreeColorPolicerSnapshot {
@@ -752,6 +753,7 @@ fn build_live_forward_request_marks_empty_cos_selection_resolved() {
                 policer: "gre-pol".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[ThreeColorPolicerSnapshot {
@@ -867,6 +869,7 @@ fn build_live_forward_request_emits_output_filter_log_event() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {
@@ -1036,6 +1039,7 @@ fn live_forward_filter_log_zones_6722(egress_ifindex: i32) -> (ForwardingState, 
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {

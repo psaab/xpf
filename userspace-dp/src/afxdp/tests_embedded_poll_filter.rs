@@ -8769,6 +8769,7 @@ fn poll_descriptor_input_filter_discard_drops_and_logs() {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -8951,6 +8952,7 @@ fn poll_descriptor_session_hit_rechecks_dscp_input_filter() {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -9202,6 +9204,7 @@ fn poll_descriptor_lo0_filter_discard_drops_without_reinject() {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -9400,6 +9403,7 @@ fn poll_descriptor_lo0_filter_drops_cached_local_delivery_session_hit() {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -9699,6 +9703,7 @@ fn input_filter_discard_drops_the_embedded_icmp_reversal_7359() {
                 action: "discard".to_string(),
                 ..Default::default()
             }],
+            ..Default::default()
         });
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == 12 {
@@ -10034,6 +10039,7 @@ fn input_filter_count_term_advances_for_the_embedded_icmp_reversal_7359() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         });
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == 12 {
@@ -10345,6 +10351,7 @@ fn the_7359_fixture_actually_attaches_its_input_filter() {
                 action: "discard".to_string(),
                 ..Default::default()
             }],
+            ..Default::default()
         });
     let mut attached = 0;
     for iface in snapshot.interfaces.iter_mut() {
@@ -12249,6 +12256,7 @@ fn g9528_attach(snapshot: &mut ConfigSnapshot, on_wan: bool, term: FirewallTermS
         name: G9528_FILTER.to_string(),
         family: "inet".to_string(),
         terms: vec![term],
+        ..Default::default()
     });
     for iface in snapshot.interfaces.iter_mut() {
         if (on_wan && iface.ifindex == 12) || (!on_wan && iface.ifindex == 24) {

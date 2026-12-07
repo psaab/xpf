@@ -131,6 +131,7 @@ fn h18_14239_live_forward_fragment_uses_frame_derived_ingress_protocol() {
                 dscp_rewrite: Some(46),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "trickle".into(),
@@ -1294,6 +1295,7 @@ fn flowless_snat_egress_output_filter_matches_the_postnat_tuple_8367() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }];
         let forwarding = build_forwarding_state(&snapshot);
 
@@ -1709,6 +1711,7 @@ fn flowless_non_first_fragment_dropped_by_is_fragment_input_filter_3291() {
             action: "discard".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.neighbors = vec![frag_transit_wan_neighbor()];
     let forwarding = build_forwarding_state(&snapshot);
@@ -1749,6 +1752,7 @@ fn flowless_protocol_filter_uses_fragment_header_protocol_11338() {
             action: "discard".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.neighbors = vec![frag_transit_wan_neighbor()];
     let forwarding = build_forwarding_state(&snapshot);
@@ -1825,6 +1829,7 @@ fn flowless_non_first_fragment_steered_by_pbr_routing_instance_3291() {
             routing_instance: "scrub".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.neighbors = vec![frag_transit_wan_neighbor()];
     let forwarding = build_forwarding_state(&snapshot);
@@ -1926,6 +1931,7 @@ fn permit_all_with_input_filter_9894(
         name: filter_name.to_string(),
         family: "inet".to_string(),
         terms,
+        ..Default::default()
     }];
     snapshot.neighbors = vec![frag_transit_wan_neighbor()];
     build_forwarding_state(&snapshot)
@@ -2275,6 +2281,7 @@ fn non_first_fragment_v6_not_dropped_by_port_matching_output_filter() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -2495,6 +2502,7 @@ fn nat_ordinary_association_hit_still_runs_interface_input_filter_5798() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         let forwarding = build_forwarding_state(&snapshot);
 

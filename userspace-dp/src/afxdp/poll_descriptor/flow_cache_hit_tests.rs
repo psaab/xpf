@@ -5497,6 +5497,7 @@ fn cached_filter_pinned_queue_refreshes_ingress_lp_rewrite_11679() {
                 forwarding_class: "bulk-data".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(crate::ClassOfServiceSnapshot {
             forwarding_classes: vec![

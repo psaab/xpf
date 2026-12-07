@@ -385,6 +385,7 @@ mod flowless_local_delivery_tests {
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
             &[],
@@ -422,6 +423,7 @@ mod flowless_local_delivery_tests {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
             &[crate::ThreeColorPolicerSnapshot {

@@ -1567,6 +1567,28 @@ type FirewallFilter struct {
 	// (validateFirewallInterfaceSpecificWarnings); the dataplane never reads
 	// it.
 	InterfaceSpecific bool
+	// OriginFamily records the authored `firewall family <af>` token when it
+	// differs from the per-family pool map the filter was compiled into
+	// (currently "any" for `firewall family any filter`, which dual-compiles
+	// into both FiltersInet and FiltersInet6 — #4287/#19447). Empty for direct
+	// `family inet` / `family inet6` filters. Consumers use PolicerScopeFamily
+	// to bind both compiled arms of a `family any` filter term to one shared
+	// policer bucket instead of minting independent per-family buckets (2x
+	// aggregate CIR/burst). Tagged omitempty so direct inet/inet6 filters keep
+	// byte-identical compiled-config JSON.
+	OriginFamily string `json:",omitempty"`
+}
+
+// PolicerScopeFamily returns the scope-family key for term-scoped policer
+// buckets (#19447). A filter authored under `firewall family any filter`
+// returns "any" for both its compiled inet and inet6 arms so dual-stack
+// traffic shares one configured token bucket; direct `family inet` and
+// `family inet6` filters remain isolated under their own family.
+func (f *FirewallFilter) PolicerScopeFamily(family string) string {
+	if f != nil && f.OriginFamily == "any" {
+		return "any"
+	}
+	return family
 }
 
 // FilterAction is the terminating action of a firewall filter term

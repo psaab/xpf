@@ -944,6 +944,7 @@ fn flowless_icmp_lo0_filter_and_junos_host_policy_interaction_19249() {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             crate::FirewallFilterSnapshot {
                 name: "lo0-v6".into(),
@@ -962,6 +963,7 @@ fn flowless_icmp_lo0_filter_and_junos_host_policy_interaction_19249() {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
         ],
         &[],
@@ -1014,6 +1016,7 @@ fn flowless_icmp_lo0_filter_and_junos_host_policy_interaction_19249() {
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             crate::FirewallFilterSnapshot {
                 name: "lo0-v6".into(),
@@ -1025,6 +1028,7 @@ fn flowless_icmp_lo0_filter_and_junos_host_policy_interaction_19249() {
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         &[],
@@ -1243,6 +1247,7 @@ fn flowless_icmp_lo0_filter_and_junos_host_policy_interaction_19249() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &[],

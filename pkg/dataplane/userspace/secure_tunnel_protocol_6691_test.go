@@ -42,7 +42,9 @@ const preSecureTunnelProtocolVersion = 4
 // the secure-tunnel feature's immutable compatibility floor is independently
 // recorded as MinProtocolSecureTunnelRefusal.
 // 77 includes #17099's typed NAT-lease pool identity.
-const secureTunnelSnapshotProtocolVersion = 77
+// 78 includes #19465's NAT64RuleSnapshot.PoolName and #19489's FabricSnapshot.PeerMACPinned.
+// 79 includes #19447's FirewallFilterSnapshot.OriginFamily for shared family-any policers.
+const secureTunnelSnapshotProtocolVersion = 79
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state

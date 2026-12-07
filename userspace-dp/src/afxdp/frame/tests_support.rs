@@ -296,6 +296,7 @@ pub(super) fn pbr_nat64_snapshot() -> crate::ConfigSnapshot {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         nat64_rules: vec![crate::NAT64RuleSnapshot {
             name: "nat64".to_string(),
@@ -398,6 +399,7 @@ pub(super) fn pbr_output_filter_snapshot() -> crate::ConfigSnapshot {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             crate::FirewallFilterSnapshot {
                 name: "deny-80".to_string(),
@@ -416,6 +418,7 @@ pub(super) fn pbr_output_filter_snapshot() -> crate::ConfigSnapshot {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             crate::FirewallFilterSnapshot {
                 name: "allow-all".to_string(),
@@ -425,6 +428,7 @@ pub(super) fn pbr_output_filter_snapshot() -> crate::ConfigSnapshot {
                     action: "accept".to_string(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         ..Default::default()

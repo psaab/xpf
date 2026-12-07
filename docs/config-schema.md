@@ -10348,6 +10348,25 @@ Fail-on-revert: `pkg/config/compiler_firewall_family_any_4287_test.go` (both
 pools populated for a `family any` discard; strict reject + lenient warn for
 the any+inet6 collision; lone `family any` no-false-reject).
 
+### Shared dual-stack term policer bucket under `family any` (#19447)
+
+Dual-compiling a `family any` filter into `fw.FiltersInet` and `fw.FiltersInet6`
+previously discarded the `family any` origin, so both dataplanes keyed term
+policer buckets by pool family (`"inet"` vs `"inet6"`) and minted two
+independent buckets with full CIR/CBS — giving a dual-stack sender splitting
+traffic across IPv4 and IPv6 **2x** aggregate rate and burst.
+
+`compileFirewall` now stamps `FirewallFilter.OriginFamily = "any"` (preserved
+across `cloneFirewallFilter16001` and `#11321` member clones), `filters.go`
+propagates `origin_family` on `FirewallFilterSnapshot` (wire protocol v79),
+and both the userspace filter compiler (`PolicerRuntimeScope::for_term`) and
+the retired-eBPF filter compiler (`policerScope`) key `family any` terms under
+`"any"` via `PolicerScopeFamily` so both compiled arms share one token bucket
+(1x aggregate CIR/CBS, one `"any"` policer status row with `show firewall`
+lookup parity and `#15108` refresh carry-forward). Separately authored
+`family inet` and `family inet6` filters sharing a name leave `OriginFamily`
+empty and retain independent per-family policer buckets.
+
 ### Family-specific matches under `family any` are rejected (#4296)
 
 The #4287 dual-compile has a residual: a `family any` term whose `from` block

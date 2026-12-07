@@ -290,6 +290,7 @@ fn wg_fixture_19528(
         name: "underlay-in".to_string(),
         family: family.to_string(),
         terms,
+        ..Default::default()
     }];
     snapshot.three_color_policers = policers;
     let underlay = snapshot
@@ -347,6 +348,7 @@ fn gre_v4_outer_fragment_is_fragment_discard_and_count_19528() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot
         .interfaces
@@ -471,6 +473,7 @@ fn gre_v6_outer_fragment_is_fragment_discard_and_count_19528() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot
         .interfaces
@@ -579,6 +582,7 @@ fn gre_v4_and_v6_outer_fragment_accept_counts_and_polices_once_per_fragment_1952
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
             name: "p-gre".to_string(),
@@ -707,6 +711,7 @@ fn gre_v4_and_v6_outer_fragment_accept_counts_and_polices_once_per_fragment_1952
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -1253,6 +1258,7 @@ fn source_prefix_discard_stops_incomplete_gre_and_wg_fragment_floods_pre_pool_19
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -1484,6 +1490,7 @@ fn non_fragmented_gre_and_wg_unaffected_by_is_fragment_term_19528() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -2163,6 +2170,7 @@ fn zeroed_meta_flow_addrs_recover_wire_outer_v4_and_v6_19528() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -2234,6 +2242,7 @@ fn zeroed_meta_flow_addrs_recover_wire_outer_v4_and_v6_19528() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -2307,6 +2316,7 @@ fn policer_red_drops_outer_fragments_gre_and_wg_19528() {
                 action: "accept".to_string(),
                 ..Default::default()
             }],
+            ..Default::default()
         }];
         snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
             name: "p-tight".to_string(),
@@ -2481,6 +2491,7 @@ fn out_of_order_transit_and_not_candidate_fragments_evaluate_once_19528() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -2722,6 +2733,7 @@ fn outer_fragment_then_reject_and_then_log_semantics_19528() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -2808,6 +2820,7 @@ fn outer_fragment_then_reject_and_then_log_semantics_19528() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         snapshot
             .interfaces
@@ -2901,6 +2914,7 @@ fn outer_fragment_then_reject_and_then_log_semantics_19528() {
                 action: "reject".to_string(),
                 ..Default::default()
             }],
+            ..Default::default()
         }];
         snapshot
             .interfaces

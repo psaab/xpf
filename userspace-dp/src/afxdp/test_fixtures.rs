@@ -558,6 +558,7 @@ pub(super) fn native_gre_pbr_snapshot(include_neighbor: bool) -> ConfigSnapshot 
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot
 }
@@ -596,6 +597,7 @@ pub(super) fn native_gre_pbr_action_snapshot(action: &str) -> ConfigSnapshot {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     });
     snapshot
 }

@@ -148,6 +148,7 @@ fn shape_state(name: &str, terms: Vec<FirewallTermSnapshot>) -> FilterState {
             name: "edge-in".into(),
             family: "inet".into(),
             terms,
+            ..Default::default()
         }],
         7,
         false,
@@ -352,6 +353,7 @@ fn static_verdict_charges_no_counter_on_the_v6_leaf_7212() {
                 FirewallTermSnapshot { next_term: true, ..counted_term("mark", "", "c-mark6") },
                 counted_term("deny", "discard", "c-deny6"),
             ],
+            ..Default::default()
         }],
         9,
         true,

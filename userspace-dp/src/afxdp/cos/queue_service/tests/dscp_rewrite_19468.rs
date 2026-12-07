@@ -99,11 +99,13 @@ fn build_uniform_be_snapshot(rule_kind: UniformRuleKind, exact_q0: bool) -> Conf
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
     let v6_filter = FirewallFilterSnapshot {
         name: "pin-ef-v6".into(),
         family: "inet6".into(),
         terms: v4_filter.terms.clone(),
+        ..Default::default()
     };
 
     ConfigSnapshot {

@@ -479,6 +479,7 @@ fn reject_reply_dropped_by_egress_output_filter() {
                 protocols: vec!["icmp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {
@@ -780,6 +781,7 @@ fn filter_reject_output_filter_drop_uses_filter_counter() {
                 protocols: vec!["icmp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {
@@ -1433,6 +1435,7 @@ fn vlan_drop_tcp_snapshot() -> crate::ConfigSnapshot {
                 protocols: vec!["tcp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     }
@@ -1581,6 +1584,7 @@ fn reject_reply_non_vlan_classify_unchanged_3035() {
                 protocols: vec!["tcp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -2845,6 +2849,7 @@ fn egress_filtered_reject_does_not_drain_zone_token_5569() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {
@@ -3064,6 +3069,7 @@ fn token_allowed_reject_enqueues_with_classify_verdict_5569() {
                 forwarding_class: "iperf-a".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(crate::ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -3975,6 +3981,7 @@ fn reject_15268_forwarding() -> (ForwardingState, std::sync::Arc<crate::filter::
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {

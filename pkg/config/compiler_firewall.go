@@ -646,6 +646,13 @@ func compileFirewall(node *Node, fw *FirewallConfig) error {
 
 			for _, filterInst := range namedInstances(afNode.FindChildren("filter")) {
 				filter := &FirewallFilter{Name: filterInst.name}
+				// #19447: preserve the authored `family any` origin across the
+				// dual-compile into FiltersInet and FiltersInet6 (and across
+				// cloneFirewallFilter16001) so downstream policer compilers
+				// bind both arms to one shared bucket instead of 2x aggregate.
+				if af == "any" {
+					filter.OriginFamily = "any"
+				}
 
 				// #4316 (fable-167 F-3a): record interface-specific so the
 				// commit advisory can flag the single-shared-counter divergence.
@@ -1222,7 +1229,18 @@ func firewallFilterEffectiveKey15997(f *FirewallFilter) string {
 		return "<nil>"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "name=%q ifaceSpecific=%v terms=%d;", f.Name, f.InterfaceSpecific, len(f.Terms))
+	hasPolicer := false
+	for _, t := range f.Terms {
+		if t != nil && t.Policer != "" {
+			hasPolicer = true
+			break
+		}
+	}
+	policerOrigin := ""
+	if hasPolicer {
+		policerOrigin = f.OriginFamily
+	}
+	fmt.Fprintf(&b, "name=%q ifaceSpecific=%v policerOrigin=%q terms=%d;", f.Name, f.InterfaceSpecific, policerOrigin, len(f.Terms))
 	for _, t := range f.Terms {
 		if t == nil {
 			b.WriteString("term=nil;")

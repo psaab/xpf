@@ -168,6 +168,22 @@ fn lower_single_rate_policer_templates(
     }
 }
 
+/// #19447: scope-family key for term-scoped policer runtimes.
+/// A `firewall family any filter` compiles into paired `inet` and `inet6`
+/// snapshot arms with `origin_family == "any"`. Keying both arms under
+/// `"any"` binds them to the exact same `Arc<ThreeColorPolicerRuntime>`
+/// so dual-stack traffic shares one configured CIR/CBS bucket (1x
+/// aggregate) instead of minting independent per-family buckets (2x).
+/// Separately authored `family inet` and `family inet6` filters carry an
+/// empty `origin_family` and stay isolated under `"inet"` and `"inet6"`.
+fn policer_scope_family(filter: &FirewallFilterSnapshot) -> &str {
+    if filter.origin_family == "any" {
+        "any"
+    } else {
+        filter.family.as_str()
+    }
+}
+
 /// Materialize one runtime per referenced filter term. Existing runtimes are
 /// reused only when their scope-derived ID and immutable policer shape match.
 /// Definitions with no term reference retain one name-scoped runtime for
@@ -182,13 +198,14 @@ fn build_term_scoped_policer_runtimes(
     let mut scopes = Vec::new();
     let mut referenced_names = rustc_hash::FxHashSet::<&str>::default();
     for filter in filters {
+        let scope_family = policer_scope_family(filter);
         for term in &filter.terms {
             if term.policer.is_empty() {
                 continue;
             }
             referenced_names.insert(term.policer.as_str());
             scopes.push(PolicerRuntimeScope::for_term(
-                &filter.family,
+                scope_family,
                 &filter.name,
                 &term.name,
                 &term.policer,
@@ -265,6 +282,7 @@ fn parse_filter_table(
 ) -> Result<(), SnapshotIntegrityError> {
     for (filter_idx, snap) in filters.iter().enumerate() {
         let key = qualify_filter_key(&snap.family, &snap.name);
+        let scope_family = policer_scope_family(snap);
         let terms = snap
             .terms
             .iter()
@@ -274,6 +292,7 @@ fn parse_filter_table(
                     t,
                     term_idx as u32,
                     &snap.family,
+                    scope_family,
                     &snap.name,
                     &state.three_color_policer_by_scope,
                     defined_policers,
@@ -839,6 +858,7 @@ fn parse_term(
     snap: &FirewallTermSnapshot,
     id: u32,
     filter_family: &str,
+    policer_scope_family: &str,
     filter_name: &str,
     three_color_policers: &rustc_hash::FxHashMap<
         PolicerRuntimeScope,
@@ -863,7 +883,7 @@ fn parse_term(
         None
     } else {
         let scope = PolicerRuntimeScope::for_term(
-            filter_family,
+            policer_scope_family,
             filter_name,
             &snap.name,
             &snap.policer,

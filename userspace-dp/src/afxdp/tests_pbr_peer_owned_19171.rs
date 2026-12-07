@@ -113,6 +113,7 @@ fn snapshot(selection: Selection, neighbor: bool) -> crate::ConfigSnapshot {
         name: "edge-in".into(),
         family: "inet".into(),
         terms: vec![term],
+        ..Default::default()
     }];
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == WAN_UNIT || iface.ifindex == FABRIC_PARENT {

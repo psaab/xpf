@@ -622,6 +622,15 @@ Concurrency model (#5390):
   and NOT a per-worker shard. All workers meter the same bucket for a given
   compiled term, so that term receives its configured CIR/PIR regardless of
   RSS/workers; distinct terms get independent configured buckets by default.
+  #19447: paired `inet` and `inet6` snapshots dual-compiled from `firewall
+  family any filter` carry `origin_family = "any"` (protocol v79), so both
+  arms key `PolicerRuntimeScope::for_term("any", filter, term, policer)` and
+  bind to the **same** `Arc<ThreeColorPolicerRuntime>` — enforcing 1x
+  configured CIR/CBS across combined IPv4+IPv6 traffic (and emitting one
+  `family = "any"` status row with no double-counting) instead of minting two
+  per-family buckets (2x aggregate). Separately authored `family inet` and
+  `family inet6` filters of the same name leave `origin_family` empty and
+  keep independent per-family buckets.
   The metered hot path takes no lock: both buckets live in one `AtomicU64`
   (`ThreeColorPolicerHot`, `#[repr(align(64))]` to isolate the CAS word
   from the Relaxed per-color counters) and are refilled/consumed through

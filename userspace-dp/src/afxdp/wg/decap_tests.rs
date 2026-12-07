@@ -866,6 +866,7 @@ fn wiring_fixture_with_outer_input_filter_and_log(
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot.three_color_policers = if policer {
         vec![crate::ThreeColorPolicerSnapshot {
@@ -1188,6 +1189,7 @@ fn poll_loop_wg_secondary_named_vrf_local_fallback_charges_once_18820() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![crate::ThreeColorPolicerSnapshot {
         name: "p-wg".to_string(),
@@ -2478,6 +2480,7 @@ fn tun_origin_forwarding_opts(
                 action: "discard".to_string(),
                 ..Default::default()
             }],
+            ..Default::default()
         });
         snap.flow.lo0_filter_input_v4 = "protect-re".to_string();
     }

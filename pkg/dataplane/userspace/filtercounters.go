@@ -44,6 +44,16 @@ func BuildCloneCounterFold16464(cfg *config.Config) map[string]CloneCounterFold1
 					out[family] = m
 				}
 				m[name] = source
+				// #19447: family-any policer status rows carry Family="any";
+				// mirror the clone->source entry there so folding finds them.
+				if scopeFamily := f.PolicerScopeFamily(family); scopeFamily != family {
+					sm := out[scopeFamily]
+					if sm == nil {
+						sm = make(CloneCounterFold16464)
+						out[scopeFamily] = sm
+					}
+					sm[name] = source
+				}
 			}
 		}
 	}

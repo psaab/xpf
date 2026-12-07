@@ -130,6 +130,13 @@ pub(crate) struct FirewallFilterSnapshot {
     pub name: String,
     #[serde(default)]
     pub family: String,
+    /// #19447: authored firewall family when dual-compiled from a
+    /// protocol-independent stanza (currently `"any"` for `firewall family
+    /// any filter`). Empty for direct `family inet` / `family inet6`
+    /// filters. When `"any"`, term-scoped policer runtimes key on `"any"`
+    /// so both the `inet` and `inet6` arms share one token bucket.
+    #[serde(rename = "origin_family", default)]
+    pub origin_family: String,
     // #2214: null-tolerant. A filter declared with zero terms makes the Go
     // builder emit `terms:null` (nil slice, no `,omitempty`); plain `default`
     // only covers an ABSENT key, so an explicit null would abort the whole

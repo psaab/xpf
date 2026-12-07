@@ -167,6 +167,7 @@ fn syn_cookie_reply_dropped_by_egress_output_filter() {
                 protocols: vec!["tcp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {
@@ -233,6 +234,7 @@ fn vlan_drop_tcp_snapshot() -> crate::ConfigSnapshot {
                 protocols: vec!["tcp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     }
@@ -372,6 +374,7 @@ fn syn_cookie_reply_non_vlan_classify_unchanged_3035() {
                 protocols: vec!["tcp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -843,6 +846,7 @@ fn syn_cookie_output_filter_drop_has_no_allocations_19005() {
                 protocols: vec!["tcp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {

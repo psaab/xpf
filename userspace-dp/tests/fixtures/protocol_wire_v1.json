@@ -1909,6 +1909,7 @@
   "firewall_filter_snapshot": {
     "family": "",
     "name": "",
+    "origin_family": "",
     "terms": []
   },
   "firewall_filter_term_counter_status": {

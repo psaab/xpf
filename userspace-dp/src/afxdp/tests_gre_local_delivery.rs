@@ -3053,6 +3053,7 @@ fn gre_outer_input_filter_discard_counts_and_drops_pre_decap_12041() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot
         .interfaces
@@ -3140,6 +3141,7 @@ fn gre_outer_input_filter_permit_still_decaps_12041() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot
         .interfaces
@@ -3211,6 +3213,7 @@ fn gre_outer_ce_over_not_ect_counts_underlay_once_12289() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
         name: "p-gre".to_string(),
@@ -3509,6 +3512,7 @@ fn local_delivery_non_syn_ack_input_policer_drops_second_packet_14317() {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
         name: "host-pol".into(),

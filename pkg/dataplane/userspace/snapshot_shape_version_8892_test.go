@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "8d85ed52c28bfb6f049ad1c07e690648ba2b41e185dd5ac071fc8bfea74e7e68"
+	snapshotShapeGolden8892 = "a2598a2676e642ecea4974d1b707acf4a6543314c0c3464a2251fcfb0bffcd33"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -702,7 +702,12 @@ const (
 	// and FabricSnapshot carries PeerMACPinned (#19489). ProtocolVersion and
 	// golden move together.
 	// Digest: 8d85ed52c28bfb6f049ad1c07e690648ba2b41e185dd5ac071fc8bfea74e7e68.
-	snapshotShapeVersion8892 = 78
+	// v78 -> v79 (#19447): FirewallFilterSnapshot carries origin_family so
+	// dual-compiled `firewall family any filter` arms share one policer
+	// bucket under scope family "any". ProtocolVersion and golden move
+	// together.
+	// Digest: a2598a2676e642ecea4974d1b707acf4a6543314c0c3464a2251fcfb0bffcd33.
+	snapshotShapeVersion8892 = 79
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

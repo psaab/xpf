@@ -341,7 +341,11 @@ use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 // v77 -> v78 (#19465): NAT64RuleSnapshot carries pool_name so the helper
 // exports each NAT64 prefix's PortAllocator status in source_nat_pools
 // keyed by pool name for AppliedNATView and pkg/natpoolalarm.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 78;
+// v78 -> v79 (#19447): FirewallFilterSnapshot carries origin_family ("any"
+// for dual-compiled `firewall family any filter` arms) so both inet and
+// inet6 arms bind to one shared policer bucket instead of two independent
+// per-family buckets (2x aggregate CIR/CBS).
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 79;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

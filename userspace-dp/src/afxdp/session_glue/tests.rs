@@ -474,6 +474,7 @@ fn purge_sessions_for_input_filter_rotation_keeps_unchanged_ingress_16889() {
             action: action.into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let interfaces = [changed_iface, unchanged_iface];
     let old_filter_state = crate::filter::parse_filter_state(

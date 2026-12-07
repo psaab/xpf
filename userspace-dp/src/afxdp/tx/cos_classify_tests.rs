@@ -1487,6 +1487,7 @@ fn resolve_cos_queue_id_prefers_egress_output_filter_forwarding_class() {
                     forwarding_class: "best-effort".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "wan-classify".into(),
@@ -1499,6 +1500,7 @@ fn resolve_cos_queue_id_prefers_egress_output_filter_forwarding_class() {
                     forwarding_class: "expedited-forwarding".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         class_of_service: Some(ClassOfServiceSnapshot {
@@ -2160,6 +2162,7 @@ fn resolve_cos_queue_id_uses_reverse_output_source_port_filter() {
                 forwarding_class: "iperf-a".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -2307,6 +2310,7 @@ fn resolve_cached_cos_tx_selection_prefers_egress_output_filter_and_keeps_counte
                     forwarding_class: "best-effort".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "wan-classify".into(),
@@ -2320,6 +2324,7 @@ fn resolve_cached_cos_tx_selection_prefers_egress_output_filter_and_keeps_counte
                     forwarding_class: "expedited-forwarding".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         class_of_service: Some(ClassOfServiceSnapshot {
@@ -2446,6 +2451,7 @@ fn resolve_cos_queue_id_uses_ingress_input_filter_when_no_output_filter_exists()
                 forwarding_class: "expedited-forwarding".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -2570,6 +2576,7 @@ fn resolve_cached_cos_tx_selection_uses_ingress_input_filter_when_no_output_exis
                 forwarding_class: "expedited-forwarding".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -2713,6 +2720,7 @@ fn ingress_input_filter_rewalk_uses_prenat_key_5158() {
                 forwarding_class: "expedited-forwarding".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -2888,6 +2896,7 @@ fn resolve_cached_cos_tx_selection_keeps_counter_only_output_filter_hits() {
                 count: "wan-hits".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![CoSForwardingClassSnapshot {
@@ -2975,6 +2984,7 @@ fn resolve_cos_tx_selection_counts_counter_only_output_filter_hits() {
                 count: "wan-hits".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![CoSForwardingClassSnapshot {
@@ -3073,6 +3083,7 @@ fn resolve_cos_tx_selection_drops_terminal_output_filter_without_log() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3131,6 +3142,7 @@ fn resolve_cos_tx_selection_drops_reject_output_filter_without_log() {
                 action: "reject".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3255,6 +3267,7 @@ fn resolve_cos_tx_selection_flowless_enforces_output_discard() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3315,6 +3328,7 @@ fn flowless_output_protocol_filter_uses_native_fragment_header_11338() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3395,6 +3409,7 @@ fn resolve_cos_tx_selection_flowless_enforces_output_reject() {
                 action: "reject".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3439,6 +3454,7 @@ fn resolve_cos_tx_selection_flowless_enforces_output_log() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3487,6 +3503,7 @@ fn resolve_cos_tx_selection_flowless_port_term_does_not_spuriously_drop() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3535,6 +3552,7 @@ fn resolve_cached_cos_tx_selection_flowless_enforces_output_discard() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3596,6 +3614,7 @@ fn resolve_cached_cos_tx_selection_flowless_enforces_output_reject() {
                 action: "reject".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3643,6 +3662,7 @@ fn resolve_cached_cos_tx_selection_flowless_enforces_output_log() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3690,6 +3710,7 @@ fn resolve_cached_cos_tx_selection_flowless_port_term_does_not_spuriously_drop()
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3751,6 +3772,7 @@ fn resolve_cached_cos_tx_selection_flowless_captures_counter_only_output_filter(
                 count: "wan-hits".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3876,6 +3898,7 @@ fn cached_flowless_output_filter_matches_the_postnat_source_8367() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3998,6 +4021,7 @@ fn cached_flowless_output_filter_reads_family_and_protocol_from_the_wire_key_836
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -4051,6 +4075,7 @@ fn cached_flowless_output_filter_reads_family_and_protocol_from_the_wire_key_836
                     log: true,
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "wan-v6".into(),
@@ -4060,6 +4085,7 @@ fn cached_flowless_output_filter_reads_family_and_protocol_from_the_wire_key_836
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -4112,6 +4138,7 @@ fn resolve_cos_tx_selection_flowless_counts_counter_only_output_filter() {
                 count: "wan-hits".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -4190,6 +4217,7 @@ fn resolve_cos_tx_selection_uses_ingress_filter_dscp_rewrite_when_no_output_filt
                 dscp_rewrite: Some(0),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -4316,6 +4344,7 @@ fn resolve_cos_tx_selection_skips_ingress_filter_without_tx_selection_effects() 
                 routing_instance: "sfmix".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![CoSForwardingClassSnapshot {
@@ -4416,6 +4445,7 @@ fn resolve_cos_tx_selection_returns_none_when_no_cos_or_tx_selection_filters_exi
                 routing_instance: "sfmix".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -4901,6 +4931,7 @@ fn resolve_cos_queue_id_preserves_ingress_classification_when_output_filter_has_
                     forwarding_class: "expedited-forwarding".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "wan-classify".into(),
@@ -4912,6 +4943,7 @@ fn resolve_cos_queue_id_preserves_ingress_classification_when_output_filter_has_
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         class_of_service: Some(ClassOfServiceSnapshot {
@@ -5030,6 +5062,7 @@ fn resolve_cos_tx_selection_preserves_output_filter_dscp_rewrite_without_forward
                 dscp_rewrite: Some(46),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![CoSForwardingClassSnapshot {
@@ -5454,6 +5487,7 @@ fn forwarding_with_v4_output_filter(
             name: filter_name.into(),
             family: "inet".into(),
             terms: vec![term],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -5538,6 +5572,7 @@ fn classify_generated_reply_uses_logical_egress_ifindex_3026() {
                 protocols: vec!["icmp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -5590,6 +5625,7 @@ fn classify_generated_reply_uses_logical_egress_ifindex_3026() {
                 protocols: vec!["icmp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -5648,6 +5684,7 @@ fn classify_generated_reply_assigns_forwarding_class_queue() {
                 forwarding_class: "iperf-a".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -6009,6 +6046,7 @@ fn resolve_cos_tx_selection_honors_tcp_flags_per_packet_match() {
                 tcp_flags: Some(0x02), // SYN
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![
@@ -6201,6 +6239,7 @@ fn pbr_classify_then_route_snapshot() -> ConfigSnapshot {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "trickle".into(),
@@ -6490,6 +6529,7 @@ fn input_count_fc_snapshot(is_v6: bool) -> ConfigSnapshot {
                 forwarding_class: "expedited-forwarding".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(count_fc_two_class_service()),
         ..Default::default()
@@ -6535,6 +6575,7 @@ fn input_count_policer_snapshot() -> ConfigSnapshot {
                 policer: "trickle".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "trickle".into(),
@@ -6588,6 +6629,7 @@ fn input_count_only_snapshot() -> ConfigSnapshot {
                 count: "lan-hits".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(count_fc_two_class_service()),
         ..Default::default()
@@ -6998,6 +7040,7 @@ fn hb166_t3_middle_case_snapshot() -> ConfigSnapshot {
                     forwarding_class: "expedited-forwarding".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             // Output filter counts only — NO `then forwarding-class`.
             FirewallFilterSnapshot {
@@ -7011,6 +7054,7 @@ fn hb166_t3_middle_case_snapshot() -> ConfigSnapshot {
                     count: "wan-hits".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         class_of_service: Some(ClassOfServiceSnapshot {
@@ -7684,6 +7728,7 @@ fn cached_cos_tx_selection_carries_the_reject_message_type_6854() {
             name: "wan-reject-l3".into(),
             family: "inet".into(),
             terms: vec![term(mt)],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -8018,6 +8063,7 @@ fn tx_queue_follows_ingress_unit_classifier_not_egress_11679() {
             forwarding_class: "bulk-data".into(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     let filtered_forwarding = build_forwarding_state(&filtered_snapshot);
     let filter_classified = resolve_cos_tx_selection(
@@ -8164,6 +8210,7 @@ fn h18_input_l3_policer_snapshot() -> ConfigSnapshot {
                 dscp_rewrite: Some(46),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "trickle".into(),
@@ -8626,6 +8673,7 @@ fn filter_forwarding_class_keys_egress_rewrite_over_ba_class_14636() {
             forwarding_class: "voice".into(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     if let Some(cos) = s.class_of_service.as_mut() {
         cos.dscp_rewrite_rules[0]
@@ -8827,6 +8875,7 @@ fn generated_reply_deferred_classify_defers_count_and_policer_15268() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "trickle".into(),
@@ -9464,6 +9513,7 @@ fn shared_in_out_policed_filter_snapshot(is_v6: bool) -> ConfigSnapshot {
                 policer: "cap-1k".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "cap-1k".into(),
@@ -9765,6 +9815,7 @@ fn distinct_in_out_filters_same_policer_name_both_meter_19472_control() {
                     policer: "shared-name".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "out-pol".into(),
@@ -9775,6 +9826,7 @@ fn distinct_in_out_filters_same_policer_name_both_meter_19472_control() {
                     policer: "shared-name".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
@@ -9889,6 +9941,7 @@ fn shared_in_out_policer_split_tuple_dedups_shared_term_only_19472() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "cap-1k".into(),

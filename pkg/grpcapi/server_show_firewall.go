@@ -51,7 +51,11 @@ func writeThreeColorPolicerStatus(buf *strings.Builder, ps dpuserspace.ThreeColo
 	if ps.ColorBlind {
 		colorMode = "color-blind"
 	}
-	fmt.Fprintf(buf, "    Policer %s (%s, %s):\n", ps.Name, mode, colorMode)
+	if ps.Family == "any" {
+		fmt.Fprintf(buf, "    Policer %s (%s, %s, shared family any):\n", ps.Name, mode, colorMode)
+	} else {
+		fmt.Fprintf(buf, "    Policer %s (%s, %s):\n", ps.Name, mode, colorMode)
+	}
 	fmt.Fprintf(buf, "      green (conform):  %d packets, %d bytes\n", ps.GreenPackets, ps.GreenBytes)
 	fmt.Fprintf(buf, "      yellow (exceed):  %d packets, %d bytes\n", ps.YellowPackets, ps.YellowBytes)
 	fmt.Fprintf(buf, "      red (violate):    %d packets, %d bytes\n", ps.RedPackets, ps.RedBytes)
@@ -234,7 +238,7 @@ func (s *Server) showFirewall(cfg *config.Config, buf *strings.Builder) {
 				}
 				if term.Policer != "" {
 					key := dpuserspace.ThreeColorPolicerStatusKey{
-						Family: family, FilterName: name, TermName: term.Name, Policer: term.Policer,
+						Family: filter.PolicerScopeFamily(family), FilterName: name, TermName: term.Name, Policer: term.Policer,
 					}
 					if ps, ok := policerStatuses[key]; ok {
 						writeThreeColorPolicerStatus(buf, ps)
@@ -731,7 +735,7 @@ func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config,
 				}
 				if term.Policer != "" {
 					key := dpuserspace.ThreeColorPolicerStatusKey{
-						Family: family, FilterName: filterName, TermName: term.Name, Policer: term.Policer,
+						Family: filter.PolicerScopeFamily(family), FilterName: filterName, TermName: term.Name, Policer: term.Policer,
 					}
 					if ps, ok := policerStatuses[key]; ok {
 						writeThreeColorPolicerStatus(buf, ps)

@@ -82,6 +82,7 @@ fn mgmt_forwarding(mgmt_is_functional: bool, policies: Vec<PolicyRuleSnapshot>) 
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
 
     build_forwarding_state(&s)

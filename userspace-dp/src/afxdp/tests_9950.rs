@@ -875,6 +875,7 @@ fn f035_terminal_tail_dscp_output_refusal_keeps_overlap_anchored_10285() {
             action: "discard".into(),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.interfaces[1].filter_output_v4 = "wan-drop-ef".into();
     let forwarding = build_forwarding_state(&snapshot);

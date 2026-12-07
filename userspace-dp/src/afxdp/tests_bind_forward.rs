@@ -722,6 +722,7 @@ fn build_live_forward_request_from_frame_drops_logged_output_filter_discard() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -905,6 +906,7 @@ fn build_live_forward_request_from_frame_output_filter_reject_sends_rst_3608() {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1108,6 +1110,7 @@ fn output_filter_reject_carries_the_configured_icmp_code_6854() {
                 reject_message_type: "host-unreachable".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1369,6 +1372,7 @@ fn output_filter_matches_post_snat_source_forward_leg_3642() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1510,6 +1514,7 @@ fn output_filter_matches_post_snat_dest_reverse_leg_3642() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1645,6 +1650,7 @@ fn output_filter_matches_post_dnat_dest_3642() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -2812,6 +2818,7 @@ fn measure_c19_flowless_reaches_cached_filter_7174() {
                 source_ports_except: vec![],
                 destination_ports_except: vec!["22".into()],
             }],
+            ..Default::default()
         }],
         &[],
         &[],

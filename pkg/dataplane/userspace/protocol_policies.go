@@ -3,9 +3,17 @@ package userspace
 import "github.com/psaab/xpf/pkg/config"
 
 type FirewallFilterSnapshot struct {
-	Name   string                 `json:"name"`
-	Family string                 `json:"family"` // "inet" or "inet6"
-	Terms  []FirewallTermSnapshot `json:"terms"`
+	Name   string `json:"name"`
+	Family string `json:"family"` // "inet" or "inet6"
+	// OriginFamily records the authored firewall family when the filter was
+	// dual-compiled from a protocol-independent stanza (currently "any" for
+	// `firewall family any filter`, #19447). Empty for direct `family inet`
+	// and `family inet6` filters. The Rust filter compiler keys term-scoped
+	// policer runtimes under "any" when OriginFamily == "any" so both the
+	// inet and inet6 compiled arms share one token bucket instead of minting
+	// independent per-family buckets (2x aggregate CIR/burst).
+	OriginFamily string                 `json:"origin_family,omitempty"`
+	Terms        []FirewallTermSnapshot `json:"terms"`
 	// ImplicitDiscard marks a filter with no terminal catch-all term
 	// (!config.FirewallFilterHasCatchAll, #18728). Such a filter's Terms END
 	// with the synthetic term ImplicitDiscardTermName (no `from`, `then count

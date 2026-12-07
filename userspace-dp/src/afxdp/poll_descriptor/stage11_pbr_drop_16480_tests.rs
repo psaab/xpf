@@ -54,6 +54,7 @@ fn pbr_drop_forwarding(action: &str) -> ForwardingState {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == INGRESS_IFINDEX as i32 {
@@ -295,6 +296,7 @@ fn stage11_claimed_passthrough_accept_counts_once_16480() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == INGRESS_IFINDEX as i32 {

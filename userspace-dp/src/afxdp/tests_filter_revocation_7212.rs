@@ -108,6 +108,7 @@ fn revocation_snapshot(terms: Vec<FirewallTermSnapshot>) -> ConfigSnapshot {
         name: "edge-in".into(),
         family: "inet".into(),
         terms,
+        ..Default::default()
     }];
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == LAN_IFINDEX {

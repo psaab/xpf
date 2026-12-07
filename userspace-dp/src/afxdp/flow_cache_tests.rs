@@ -1352,6 +1352,7 @@ fn from_forward_decision_skips_cache_for_dscp_matched_output_filter() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[InterfaceSnapshot {
@@ -1408,6 +1409,7 @@ fn from_forward_decision_skips_cache_for_dscp_matched_input_filter() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[InterfaceSnapshot {
@@ -1464,6 +1466,7 @@ fn from_forward_decision_skips_cache_for_per_packet_l4_input_filter() {
                 tcp_flags: Some(0x02),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[InterfaceSnapshot {
@@ -1516,6 +1519,7 @@ fn from_forward_decision_skips_cache_for_per_packet_l4_output_filter() {
                 is_fragment: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[InterfaceSnapshot {
@@ -1607,6 +1611,7 @@ fn dscp_input_gate_blocks_flow_cache_insertion_via_runbook_pattern() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[InterfaceSnapshot {
@@ -1679,6 +1684,7 @@ fn dscp_output_gate_blocks_flow_cache_insertion_via_runbook_pattern() {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[InterfaceSnapshot {

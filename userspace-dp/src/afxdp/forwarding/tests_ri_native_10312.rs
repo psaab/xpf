@@ -154,6 +154,7 @@ fn pbr_snapshot_for(steer_dst: &str, target_instance: &str) -> ConfigSnapshot {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     }];
     snapshot
         .interfaces

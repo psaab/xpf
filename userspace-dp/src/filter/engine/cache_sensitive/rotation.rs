@@ -508,6 +508,7 @@ mod cache_sensitive_2400_tests {
                 name: "f".into(),
                 family: "inet".into(),
                 terms: vec![snap],
+                ..Default::default()
             }],
             &[],
             &[],

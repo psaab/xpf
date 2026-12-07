@@ -1748,6 +1748,7 @@ fn mirror_filter_forwarding() -> ForwardingState {
                 action: "discard".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..ConfigSnapshot::default()
     };
@@ -1860,6 +1861,7 @@ fn accepting_counted_mirror_filter_forwarding() -> ForwardingState {
                 count: "accept-only".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..ConfigSnapshot::default()
     };

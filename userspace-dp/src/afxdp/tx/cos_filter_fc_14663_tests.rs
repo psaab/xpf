@@ -95,6 +95,7 @@ fn snapshot_14663(materialize_ef: bool) -> ConfigSnapshot {
                 forwarding_class: "expedited-forwarding".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         class_of_service: Some(ClassOfServiceSnapshot {
             forwarding_classes: vec![fc("best-effort", 0), fc("expedited-forwarding", 5)],
@@ -641,6 +642,7 @@ fn snapshot_14663_output_filter() -> ConfigSnapshot {
             forwarding_class: "expedited-forwarding".into(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     snapshot
 }

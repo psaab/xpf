@@ -2122,6 +2122,7 @@ fn nat64_association_hit_still_runs_interface_input_filter_5798() {
                         ..Default::default()
                     },
                 ],
+                ..Default::default()
             });
         }
         let forwarding = build_forwarding_state(&snapshot);
@@ -2690,6 +2691,7 @@ fn nat64_frag_assoc_hit_counts_route_lookup_affecting_input_filter_5798() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     });
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -2872,6 +2874,7 @@ fn nat64_frag_assoc_hit_applies_matching_pbr_discard_6927() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     });
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -3285,6 +3288,7 @@ fn t_run_6836(
             log: logs,
             ..Default::default()
         }],
+        ..Default::default()
     };
     snapshot.filters = vec![term("nat64-egress-v4", v4_logs)];
     if attach_v6 {
@@ -3664,11 +3668,13 @@ fn nat64_flowless_fragment_output_filter_matches_the_postnat_tuple_7656() {
                 name: "pnat-v4".to_string(),
                 family: "inet".to_string(),
                 terms: vec![term_v4],
+                ..Default::default()
             },
             crate::protocol::FirewallFilterSnapshot {
                 name: "pnat-v6".to_string(),
                 family: "inet6".to_string(),
                 terms: vec![term_v6],
+                ..Default::default()
             },
         ];
 

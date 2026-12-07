@@ -48,6 +48,7 @@ fn policed_forwarding_snapshot() -> crate::protocol::ConfigSnapshot {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -76,6 +77,7 @@ fn policed_forwarding_snapshot() -> crate::protocol::ConfigSnapshot {
             action: "accept".into(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     // junos-host permit: a late-metered packet must not charge it.
     snapshot.policies.push(PolicyRuleSnapshot {
@@ -490,6 +492,7 @@ fn snat_excluded_local_target_still_meters_15949() {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -621,6 +624,7 @@ fn transit_via_local_vip_not_double_metered_15949() {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
     snapshot.three_color_policers = vec![ThreeColorPolicerSnapshot {
         name: "host-pol".into(),
@@ -702,6 +706,7 @@ fn accepted_then_screen_dropped_still_emits_filter_log_15949() {
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == 24 {

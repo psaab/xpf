@@ -471,6 +471,7 @@ fn snapshot_with_lan_input_filter(terms: Vec<FirewallTermSnapshot>) -> ConfigSna
         name: "lan-in-19226".into(),
         family: "inet".into(),
         terms,
+        ..Default::default()
     });
     for iface in &mut snapshot.interfaces {
         if iface.ifindex == LAN_IFINDEX_19226 {
@@ -486,6 +487,7 @@ fn snapshot_with_wan_input_filter(terms: Vec<FirewallTermSnapshot>) -> ConfigSna
         name: "wan-in-19226".into(),
         family: "inet".into(),
         terms,
+        ..Default::default()
     });
     for iface in &mut snapshot.interfaces {
         if iface.ifindex == WAN_LOGICAL_IFINDEX_19226 {
@@ -501,6 +503,7 @@ fn snapshot_with_wan_output_filter(terms: Vec<FirewallTermSnapshot>) -> ConfigSn
         name: "wan-out-19226".into(),
         family: "inet".into(),
         terms,
+        ..Default::default()
     });
     for iface in &mut snapshot.interfaces {
         if iface.ifindex == WAN_LOGICAL_IFINDEX_19226 {
@@ -1381,6 +1384,7 @@ fn fabric_redirect_ttl1_and_output_filter_drop_leaves_session_open_19226() {
                     tcp_flags_term("fab-drop-rst", crate::tcp_flags::TCP_RST, "discard"),
                     accept_all_term(),
                 ],
+                ..Default::default()
             });
             for iface in &mut snap.interfaces {
                 if iface.ifindex == 21 {
@@ -1795,6 +1799,7 @@ fn local_delivery_and_lladdrless_drop_gates_leave_session_open_19226() {
                         tcp_flags_term("lo0-rst", crate::tcp_flags::TCP_RST, "discard"),
                         accept_all_term(),
                     ],
+                    ..Default::default()
                 });
                 snap.flow.lo0_filter_input_v4 = "lo0-drop-rst".into();
             }
@@ -1931,6 +1936,7 @@ fn local_delivery_and_lladdrless_drop_gates_leave_session_open_19226() {
             tcp_flags_term("xfrmi-rst", crate::tcp_flags::TCP_RST, "discard"),
             accept_all_term(),
         ],
+        ..Default::default()
     });
     snap.interfaces.push(InterfaceSnapshot {
         name: "st0.0".into(),

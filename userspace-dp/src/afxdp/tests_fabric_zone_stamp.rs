@@ -4458,6 +4458,7 @@ fn pbr_discard_of_quarantined_flow_counts_ambiguous_drop_11061() {
             count: "hits-11061".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == 21 {
@@ -4536,6 +4537,7 @@ fn pbr_discard_of_domain_zero_flow_does_not_count_ambiguous_drop_11061() {
             count: "hits-11061".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == 21 {
@@ -4629,6 +4631,7 @@ fn flowless_icmp_error_pbr_discard_on_quarantine_counts_11061() {
             count: "hits-11061".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     for iface in snapshot.interfaces.iter_mut() {
         if iface.ifindex == 21 {

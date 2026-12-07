@@ -527,6 +527,7 @@ fn build_local_time_exceeded_request_resolves_logical_ingress_for_classify_6102(
                 protocols: vec!["icmp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {

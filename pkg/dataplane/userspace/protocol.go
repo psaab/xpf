@@ -532,7 +532,13 @@ const (
 	// ProcessStatus.SourceNATPools keyed by pool name for AppliedNATView
 	// and pkg/natpoolalarm. A v77 helper ignores pool_name and never
 	// publishes NAT64 pool occupancy/exhaustion snapshots.
-	ProtocolVersion = 78
+	// v78 -> v79 (#19447): FirewallFilterSnapshot carries origin_family
+	// ("any" for dual-compiled `firewall family any filter` arms) so the
+	// helper binds both the inet and inet6 arms of a family-any term to
+	// one shared policer bucket. A v78 helper ignores origin_family and
+	// mints two independent per-family buckets (2x aggregate CIR/CBS),
+	// which is the defect this field closes.
+	ProtocolVersion = 79
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural

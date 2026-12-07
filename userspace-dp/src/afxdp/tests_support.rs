@@ -179,6 +179,7 @@ pub(super) fn build_output_filter_state(
             name: filter_name.into(),
             family: "inet".into(),
             terms: vec![term],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {
@@ -966,6 +967,7 @@ pub(super) fn run_input_filter_accept_log_poll(
             log: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let forwarding = build_forwarding_state(&snapshot);
@@ -4166,6 +4168,7 @@ pub(super) fn wan_drop_443_forwarding() -> ForwardingState {
                 log: true,
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     })

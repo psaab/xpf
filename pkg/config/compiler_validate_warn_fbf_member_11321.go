@@ -177,24 +177,40 @@ func memberFBFKernelBandDiagnostics11321(cfg *Config, suppress bool) []string {
 					}
 				}
 				if len(suppressedTerms) != 0 {
-					cloneKey := h.family + ":" + h.filter
+					// #19447: a `family any` filter dual-compiled into both
+					// FiltersInet and FiltersInet6 must reuse ONE shared
+					// synthetic clone name across both pools (still inserting
+					// distinct per-pool FirewallFilter clones for #16001
+					// isolation). Minting separate clone names per family
+					// splits PolicerRuntimeScope / policerScope into two
+					// independent buckets (2x aggregate CIR/CBS).
+					scopeFamily := filter.PolicerScopeFamily(h.family)
+					cloneKey := scopeFamily + ":" + h.filter
 					cloneName := suppressedCloneNames[cloneKey]
+					var filters map[string]*FirewallFilter
+					if h.family == "inet" {
+						filters = cfg.Firewall.FiltersInet
+					} else {
+						filters = cfg.Firewall.FiltersInet6
+					}
 					if cloneName == "" {
 						cloneSequence++
 						cloneName = fmt.Sprintf("__xpf_11589_suppressed_%d", cloneSequence)
-						var filters map[string]*FirewallFilter
-						if h.family == "inet" {
-							filters = cfg.Firewall.FiltersInet
-						} else {
-							filters = cfg.Firewall.FiltersInet6
+						nameTaken := func(n string) bool {
+							if scopeFamily == "any" {
+								return cfg.Firewall.FiltersInet[n] != nil || cfg.Firewall.FiltersInet6[n] != nil
+							}
+							return filters[n] != nil
 						}
-						for filters[cloneName] != nil {
+						for nameTaken(cloneName) {
 							cloneSequence++
 							cloneName = fmt.Sprintf("__xpf_11589_suppressed_%d", cloneSequence)
 						}
+						suppressedCloneNames[cloneKey] = cloneName
+					}
+					if filters[cloneName] == nil {
 						clone := cloneFilterForMemberFBFSuppression11321(filter, h.filter, cloneName, suppressedTerms)
 						filters[cloneName] = clone
-						suppressedCloneNames[cloneKey] = cloneName
 					}
 					if h.family == "inet" {
 						unit.FilterInputV4 = cloneName

@@ -107,6 +107,7 @@ func compileFirewallFilters(dp DataPlane, cfg *config.Config, result *CompileRes
 			if filter == nil {
 				continue
 			}
+			scopeFamily := filter.PolicerScopeFamily(family)
 			for _, term := range filter.Terms {
 				if term == nil || term.Policer == "" {
 					continue
@@ -115,7 +116,7 @@ func compileFirewallFilters(dp DataPlane, cfg *config.Config, result *CompileRes
 					continue
 				}
 				referenced[term.Policer] = true
-				scopes = append(scopes, policerScope{family, name, term.Name, term.Policer})
+				scopes = append(scopes, policerScope{scopeFamily, name, term.Name, term.Policer})
 			}
 		}
 	}
@@ -202,7 +203,7 @@ func compileFirewallFilters(dp DataPlane, cfg *config.Config, result *CompileRes
 		startIdx := ruleIdx
 		var allRules []FilterRule
 		for _, term := range filter.Terms {
-			rules := expandFilterTerm(term, AFInet, riTableIDs, cfg.PolicyOptions.PrefixLists, scopedPolicerID(policerIDs, "inet", name, term))
+			rules := expandFilterTerm(term, AFInet, riTableIDs, cfg.PolicyOptions.PrefixLists, scopedPolicerID(policerIDs, filter.PolicerScopeFamily("inet"), name, term))
 			for _, rule := range rules {
 				if ruleIdx >= MaxFilterRules {
 					slog.Warn("filter rule limit reached", "filter", name, "term", term.Name)
@@ -252,7 +253,7 @@ func compileFirewallFilters(dp DataPlane, cfg *config.Config, result *CompileRes
 		startIdx := ruleIdx
 		var allRules []FilterRule
 		for _, term := range filter.Terms {
-			rules := expandFilterTerm(term, AFInet6, riTableIDs, cfg.PolicyOptions.PrefixLists, scopedPolicerID(policerIDs, "inet6", name, term))
+			rules := expandFilterTerm(term, AFInet6, riTableIDs, cfg.PolicyOptions.PrefixLists, scopedPolicerID(policerIDs, filter.PolicerScopeFamily("inet6"), name, term))
 			for _, rule := range rules {
 				if ruleIdx >= MaxFilterRules {
 					slog.Warn("filter rule limit reached", "filter", name, "term", term.Name)

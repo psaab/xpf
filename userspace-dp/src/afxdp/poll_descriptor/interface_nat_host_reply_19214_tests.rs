@@ -637,6 +637,7 @@ fn host_reply_skips_userspace_lo0_preserving_3485_and_no_double_eval_19214() {
             action: "reject".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     });
     let forwarding = build_forwarding_state(&snapshot);
     let lo0_count = || -> u64 {

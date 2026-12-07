@@ -47,6 +47,7 @@ fn run_prebuilt_dispatch(
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             &[],
             &[crate::InterfaceSnapshot {

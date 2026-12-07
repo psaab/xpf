@@ -28,6 +28,7 @@ fn three_color_snapshot(burst: u64) -> ConfigSnapshot {
                 policer: "stable-pol".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         three_color_policers: vec![ThreeColorPolicerSnapshot {
             name: "stable-pol".into(),
@@ -5425,6 +5426,7 @@ fn build_forwarding_state_enables_tx_selection_for_counter_only_output_filter() 
                 count: "wan-bytes".into(),
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -5498,6 +5500,7 @@ fn has_output_needs_tx_eval_matches_old_two_clause_gate() {
                     forwarding_class: "expedited".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "count6".into(),
@@ -5508,6 +5511,7 @@ fn has_output_needs_tx_eval_matches_old_two_clause_gate() {
                     count: "c6".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "deny".into(),
@@ -5517,6 +5521,7 @@ fn has_output_needs_tx_eval_matches_old_two_clause_gate() {
                     action: "discard".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "plain".into(),
@@ -5526,6 +5531,7 @@ fn has_output_needs_tx_eval_matches_old_two_clause_gate() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
             FirewallFilterSnapshot {
                 name: "plain6".into(),
@@ -5535,6 +5541,7 @@ fn has_output_needs_tx_eval_matches_old_two_clause_gate() {
                     action: "accept".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -11276,6 +11283,7 @@ fn zone_counter_rejection_rows() -> Vec<(
             tcp_flags_unparseable: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let mut cos = zone_counter_snapshot_with_zones(&ZONE_COUNTER_CANDIDATE_ZONES);
@@ -11454,6 +11462,7 @@ fn counter_residue_rejection_rows() -> Vec<(
             tcp_flags_unparseable: true,
             ..Default::default()
         }],
+        ..Default::default()
     }];
 
     let mut cos = base();

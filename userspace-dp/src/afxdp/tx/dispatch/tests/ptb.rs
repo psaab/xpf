@@ -444,6 +444,7 @@ fn forwarding_for_ptb_with_output_term(
             name: "ptb-out".into(),
             family: "inet".into(),
             terms: vec![term],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {
@@ -542,6 +543,7 @@ fn forwarding_for_ptb_vlan_subif_6102(mtu: usize) -> ForwardingState {
                 protocols: vec!["icmp".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }],
         &[],
         &[crate::InterfaceSnapshot {

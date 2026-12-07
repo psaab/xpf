@@ -1098,6 +1098,7 @@ fn filter_term_counters_publishes_only_counted_terms_16454() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
         &[],
         &[],

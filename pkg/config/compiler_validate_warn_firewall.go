@@ -104,8 +104,9 @@ func validateSingleRatePolicerMarkingWarnings(cfg *Config) []string {
 
 // validateLogicalInterfacePolicerWarnings reports that the accepted sharing
 // flag survives compilation but has no runtime consumer (#11812). Userspace
-// creates policer state per (family, filter, term), not one instance shared
-// across protocol families on an interface.
+// creates policer state per (scope-family, filter, term) — where `family any`
+// filters share one bucket across their own inet/inet6 arms (#19447) — not one
+// instance shared across distinct per-family filters or logical-interface hooks.
 func validateLogicalInterfacePolicerWarnings(cfg *Config) []string {
 	if cfg == nil {
 		return nil
