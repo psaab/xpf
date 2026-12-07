@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import shutil
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -22,7 +25,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from load_subject import load_subject  # noqa: E402
 
 _HERE = Path(__file__).resolve().parent
+_PROMOTE_SCRIPT = _HERE / "xpf-kernel-promote"
 validate = load_subject("validate", _HERE / "validate.py")
+
+_PROMOTE_PATHS = (
+    "/var/lib/xpf/versions/current/xpfd",
+    "/usr/local/sbin/xpfd",
+    "/var/lib/xpf/kernel-promote-binary",
+    "/var/lib/xpf/kernel-upgrade.state",
+    "/var/lib/xpf/kernel-promote-refusal",
+)
 
 _KVER = "7.0.0-15-generic"
 _EFIBOOTMGR = "\n".join((
@@ -57,6 +69,100 @@ def _hash_output():
         for filename in validate._AB_LOADER_FILES:
             lines.append(f"HASH {d} {filename} {'a' * 64}")
     return "\n".join(lines) + "\n"
+
+
+def _run_real_promote_ordinary_boot(tmp_dir: Path) -> str:
+    """Run the real xpf-kernel-promote on an absent-journal ordinary boot.
+
+    State paths are re-rooted into tmp_dir so the test is hermetic and never
+    reads or mutates /var/lib/xpf. Returns the real journal output (stdout +
+    stderr) that journald records for xpf-kernel-promote.service (#19408).
+    """
+    fake_root = tmp_dir / "root"
+    stub_bin = tmp_dir / "bin"
+    stub_bin.mkdir(parents=True, exist_ok=True)
+
+    stub_xpfd = tmp_dir / "live-xpfd"
+    stub_xpfd.write_text(
+        "#!/bin/sh\n"
+        'echo "no armed kernel candidate; nothing to promote"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub_xpfd.chmod(0o755)
+
+    stub_systemctl = stub_bin / "systemctl"
+    stub_systemctl.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "show" ]; then\n'
+        '  case "$*" in\n'
+        '    *MainPID*) echo 0 ;;\n'
+        '    *ControlGroup*) echo "" ;;\n'
+        '    *ExecStart*) printf \'{ path=%s ; argv[]=%s }\\n\' "$STUB_XPFD" "$STUB_XPFD" ;;\n'
+        '    *LoadState*) echo loaded ;;\n'
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub_systemctl.chmod(0o755)
+
+    text = _PROMOTE_SCRIPT.read_text(encoding="utf-8")
+    for p in _PROMOTE_PATHS:
+        text = text.replace(p, str(fake_root) + p)
+    script_copy = tmp_dir / "xpf-kernel-promote"
+    script_copy.write_text(text, encoding="utf-8")
+    script_copy.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{stub_bin}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
+    env["STUB_XPFD"] = str(stub_xpfd)
+    res = subprocess.run(
+        ["/bin/sh", str(script_copy)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        raise AssertionError(
+            f"xpf-kernel-promote ordinary boot exited {res.returncode}: {res.stderr}"
+        )
+    return res.stdout + res.stderr
+
+
+def _run_guest_journal_grep(tmp_dir: Path, command: str, journal_text: str) -> bool:
+    """Execute validate.py's real guest_sh grep command against stub journalctl."""
+    jbin = tmp_dir / "jbin"
+    jbin.mkdir(parents=True, exist_ok=True)
+    journal_file = tmp_dir / "promote.journal"
+    journal_file.write_text(journal_text, encoding="utf-8")
+    stub_journalctl = jbin / "journalctl"
+    stub_journalctl.write_text(
+        "#!/bin/sh\n"
+        'if [ "$*" != "-u xpf-kernel-promote -b --no-pager" ]; then\n'
+        '  echo "unexpected journalctl args: $*" >&2\n'
+        "  exit 99\n"
+        "fi\n"
+        'cat "$STUB_JOURNAL_FILE"\n',
+        encoding="utf-8",
+    )
+    stub_journalctl.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{jbin}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
+    env["STUB_JOURNAL_FILE"] = str(journal_file)
+    res = subprocess.run(
+        ["/bin/sh", "-c", command],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode == 99:
+        raise AssertionError(res.stderr.strip())
+    return res.returncode == 0
 
 
 class GateReactionTests(unittest.TestCase):
@@ -111,19 +217,24 @@ class GateReactionTests(unittest.TestCase):
                 return _result("captured unit journal\n")
             raise AssertionError(f"unexpected guest command: {cmd!r}")
 
-        def guest_sh(_inst, command):
-            if "no armed kernel candidate recorded" in command:
-                return branch != "ordinary-boot-log"
-            return True
+        with tempfile.TemporaryDirectory(prefix="xpf-ab-react-") as td:
+            tmp_dir = Path(td)
+            promote_journal = (
+                "" if branch == "ordinary-boot-log"
+                else _run_real_promote_ordinary_boot(tmp_dir)
+            )
 
-        output = io.StringIO()
-        with mock.patch.object(self.harness, "_wait"), \
-                mock.patch.object(self.harness, "_show_unit", side_effect=show_unit), \
-                mock.patch.object(self.harness, "guest", side_effect=guest), \
-                mock.patch.object(self.harness, "guest_sh", side_effect=guest_sh), \
-                contextlib.redirect_stdout(output):
-            self.harness.assert_ab_kernel_channel("guest")
-        return output.getvalue()
+            def guest_sh(_inst, command):
+                return _run_guest_journal_grep(tmp_dir, command, promote_journal)
+
+            output = io.StringIO()
+            with mock.patch.object(self.harness, "_wait"), \
+                    mock.patch.object(self.harness, "_show_unit", side_effect=show_unit), \
+                    mock.patch.object(self.harness, "guest", side_effect=guest), \
+                    mock.patch.object(self.harness, "guest_sh", side_effect=guest_sh), \
+                    contextlib.redirect_stdout(output):
+                self.harness.assert_ab_kernel_channel("guest")
+            return output.getvalue()
 
     def test_image_seal_bad_identity_fails_and_sealed_inventory_passes(self):
         def run_seal(bad):

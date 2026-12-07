@@ -296,12 +296,15 @@ with *"A/B slots not both registered ... the first-boot registration oneshot
 must run first"*.
 
 Note what scenario A does **not** assert about the promotion gate: the
-`promotion gate: clean` journal line. That line is emitted only once the gate
-has exec'd xpfd to run the promote verb. On a factory boot with nothing armed
-the script exits 0 much earlier, logging `no armed kernel candidate recorded`,
-so requiring the former would fail every good image. The gate asserts
-`ExecMainStatus=0` plus that ordinary-boot line, which together prove the unit
-**executed** rather than being skipped by a Condition.
+`promotion gate: clean` journal line. That line is emitted only if the gate
+resolves `xpfd` and runs the promote verb. On a factory boot with nothing armed
+the script always logs `no kernel candidate in trial recorded` on the
+ordinary-boot decision path (before any deferred-prune collector run, #16809 /
+#17860 / #19408). The gate asserts `ExecMainStatus=0` plus that ordinary-boot
+line, which together prove the unit **executed** and took the ordinary-boot
+branch rather than being skipped by a Condition or refusing with exit 0 (and
+the cross-language canary in `scripts/test_validate_promote_gate_canary_19408.py`
+binds `validate.py`'s literal directly to `scripts/image/xpf-kernel-promote`).
 
 The three slot properties are checked separately because they have three
 different causes: registered *exactly once* (a duplicate makes `BootNext`

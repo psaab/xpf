@@ -265,6 +265,14 @@ def _qemu_img_verdict(imginfo, min_bytes):
 # arm unless BOTH are registered, so one is as unavailable as none.
 _AB_SLOTS = ("xpf-A", "xpf-B")
 
+# Ordinary-boot decision line logged by scripts/image/xpf-kernel-promote when
+# neither an arm record nor an active trial journal is present (#16809, #19408).
+# Exported as a module constant and bound directly to the real shell script's
+# output by scripts/test_validate_promote_gate_canary_19408.py and
+# scripts/image/test_validate_gate_reactions_10770.py so log-string changes in
+# xpf-kernel-promote cannot silently break Scenario A again.
+_PROMOTE_ORDINARY_BOOT_LOG = "no kernel candidate in trial recorded"
+
 # An efibootmgr entry line is "BootXXXX[*]<space>LABEL<TAB>loader-path". The
 # label is followed by a TAB and the path, NOT line-end — anchoring at $ is the
 # miss that created duplicate slots live during #1930. Mirrors the shell regex
@@ -1909,13 +1917,15 @@ class Harness:
           3. the promotion gate ran clean on this ordinary boot.
 
         On (3), note what is NOT asserted: the "promotion gate: clean" line.
-        That line is only emitted once the gate has exec'd xpfd to run the
-        promote verb. On a factory boot with nothing armed the script exits 0
-        much earlier, logging "no armed kernel candidate recorded", so requiring
-        the former here would fail every good image. What IS asserted is that
-        the unit ran and exited 0, plus the ordinary-boot line, which together
-        prove the gate EXECUTED rather than being skipped by a Condition — the
-        thing an operator is relying on when they arm a candidate later.
+        That line is emitted only if the gate resolves xpfd and runs the
+        promote verb. On a factory boot with nothing armed the script always
+        logs `_PROMOTE_ORDINARY_BOOT_LOG` ("no kernel candidate in trial
+        recorded") before any deferred-prune collector run (#16809, #17860,
+        #19408). What IS asserted is that the unit ran and exited 0, plus that
+        ordinary-boot decision line, which together prove the gate EXECUTED
+        and took the ordinary-boot branch rather than being skipped by a
+        Condition or refusing with exit 0 — the thing an operator is relying
+        on when they arm a candidate later.
         """
         info("#1930 LANE-1: A/B slot registration + promotion gate...")
 
@@ -1983,11 +1993,13 @@ class Harness:
             jrn = self.guest(inst, "journalctl", "-u", "xpf-kernel-promote", "-b",
                         "--no-pager", check=False, capture=True).stdout
             fail(f"#1930 promotion gate: {reason}\n{jrn[-800:]}")
-        if not self.guest_sh(inst,
-                        'journalctl -u xpf-kernel-promote -b --no-pager '
-                        '| grep -q "no armed kernel candidate recorded"'):
+        probe = (
+            "journalctl -u xpf-kernel-promote -b --no-pager "
+            f"| grep -qF {shlex.quote(_PROMOTE_ORDINARY_BOOT_LOG)}"
+        )
+        if not self.guest_sh(inst, probe):
             fail("#1930 promotion gate did not log the ordinary-boot path "
-                 "(\"no armed kernel candidate recorded\") — it exited 0 without "
+                 f'("{_PROMOTE_ORDINARY_BOOT_LOG}") — it exited 0 without '
                  "reaching its decision, so an armed candidate would go "
                  "unverified on a later boot")
         info("  promotion gate ran clean on this ordinary boot")
