@@ -2234,9 +2234,8 @@ func groupReplacePortUnionEligible(ancestorPath [][]string, key string, dst, src
 	if !isGroupReplacePortSchema(ancestorPath, key) {
 		return false
 	}
-	// Reuse #14444's range predicate: it covers the hyphen range
-	// (`1000-2000`, a single token that leafListCarriesRange misses
-	// and resolveFilterPort expands to a range) as well as `to`.
+	// Reuse #14444's range predicate: it covers numeric and named-port
+	// hyphen ranges (`1000-2000`, `http-https`) as well as `to`.
 	return !groupReplaceBlockCarriesRange14444(dst) && !groupReplaceBlockCarriesRange14444(src)
 }
 
@@ -2276,9 +2275,19 @@ func prefixListDefinitionInstanceDiffers14417(ancestorPath [][]string, peer, s *
 }
 
 // leafListCarriesRange reports whether a leaf-list node packs a Junos range
-// separator ("to", as in a port range `3000 to 4000`) onto its value list.
-// Such a leaf is a range, not a set — union/dedup would corrupt it.
+// separator ("to", as in `3000 to 4000`) onto its value list. Such a leaf
+// carries a range, not a plain set — union/dedup would corrupt it.
+//
+// Deliberately does NOT match numeric hyphen tokens (`^\d+-\d+$`): this helper
+// gates ALL ~130+ non-groupReplace leaf-lists, where user-defined names such
+// as `address 10-20`, `application 8000-8080`, or `source-prefix-list 10-20`
+// are valid single-token members that must still union under apply-groups.
+// Numeric and named-port hyphen range detection is scoped strictly to
+// groupReplace port leaves in groupReplaceBlockCarriesRange14444.
 func leafListCarriesRange(n *Node) bool {
+	if n == nil || len(n.Keys) == 0 {
+		return false
+	}
 	for _, v := range firewallMatchValues(n) {
 		if v == "to" {
 			return true

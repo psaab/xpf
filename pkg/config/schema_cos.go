@@ -747,7 +747,7 @@ var schemaFirewall = &schemaNode{desc: "Firewall filters and policers", children
 						"destination-port":        {desc: "Match destination port", args: 1, multi: true, groupReplace: true, placeholder: "<port>", children: nil, refuseNonLeafBlockChildren: true},
 						"source-port":             {desc: "Match source port", args: 1, multi: true, groupReplace: true, placeholder: "<port>", children: nil, refuseNonLeafBlockChildren: true},
 						"destination-port-except": {desc: "Match all destination ports EXCEPT these", args: 1, multi: true, groupReplace: true, placeholder: "<port>", children: nil, refuseNonLeafBlockChildren: true},
-						"source-port-except":      {desc: "Match all source ports EXCEPT these", args: 1, multi: true, placeholder: "<port>", children: nil, refuseNonLeafBlockChildren: true},
+						"source-port-except":      {desc: "Match all source ports EXCEPT these", args: 1, multi: true, groupReplace: true, placeholder: "<port>", children: nil, refuseNonLeafBlockChildren: true},
 						"icmp-type":               {desc: "Match ICMP type (numeric)", args: 1, multi: true, placeholder: "<type>", children: nil, refuseNonLeafBlockChildren: true},
 						"icmp-code":               {desc: "Match ICMP code (numeric)", args: 1, multi: true, placeholder: "<code>", children: nil, refuseNonLeafBlockChildren: true},
 						"tcp-flags":               {desc: "Match TCP flags", args: 1, multi: true, placeholder: "<flags>", children: nil, refuseNonLeafBlockChildren: true},

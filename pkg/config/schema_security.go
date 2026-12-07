@@ -749,7 +749,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 					// this child alone. `no-translation`, allocation, and
 					// deterministic modifiers stay visible to their own schema
 					// validators and are compiled as sibling port settings.
-					"range": {desc: "Explicit source port range for the pool (<low> to <high>)", multi: true, absorbBeforeWildcard: true, tailValidator: validateSourcePoolPortRangeTail16717, children: nil},
+					"range": {desc: "Explicit source port range for the pool (<low> to <high>)", multi: true, groupReplace: true, absorbBeforeWildcard: true, tailValidator: validateSourcePoolPortRangeTail16717, children: nil},
 					// #3906: preserve the original source port (1:1) — the
 					// pool translates the address only. Value-less leaf.
 					"no-translation": {desc: "Preserve the source port (translate the address only)", children: nil},
