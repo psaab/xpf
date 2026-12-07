@@ -2474,16 +2474,27 @@ R22 #5).
   production uses `realExecutor{}` (which `exec.Command`s the real
   binary). A zero-value `Manager{}` is tolerated via the `executor()`
   accessor — useful for same-package literals.
-- Reload mechanism (#1880): the primary reload is a DIRECT bounded
-  `/usr/lib/frr/frr-reload.py --reload <frr.conf>` — NEVER
-  `systemctl reload frr`. On FRR 10.6 the unit's ExecReload
+- Reload mechanism (#1880, #19463): the primary reload is a DIRECT bounded
+  `/usr/lib/frr/frr-reload.py --reload --logfile /dev/null --log-level error --rundir <0700-tmp> <frr.conf>`
+  — NEVER `systemctl reload frr`. On FRR 10.6 the unit's ExecReload
   (frrinit.sh reload) unconditionally restarts watchfrr, the
   Type=forking unit's MainPID, so every systemd-mediated reload cancels
   its own job, parks frr.service in `stop-sigterm` for 2 minutes, and
   ends with systemd SIGKILLing all FRR daemons. The direct invocation
   keeps the unit state untouched and restores stale-config REMOVAL on
   commit (the systemctl branch had been 100%-failing, so every reload
-  silently ran the additive fallback).
+  silently ran the additive fallback). Passing `--logfile /dev/null` and
+  `--log-level error` (on both `--reload` and `--test`) plus a
+  per-invocation `0700` `--rundir` (removed via `defer os.RemoveAll`
+  after reload teardown, preferring root-owned `/run/xpf` tmpfs) prevents
+  root `xpfd` from opening a logfile inside `frr`-owned `/var/log/frr`
+  (where `uid frr` could plant a symlink that Python's
+  `logging.FileHandler` would follow even if `--stdout` were set) or
+  staging cleartext `reload-XXXXXX.txt` temps inside `frr`-owned
+  `/var/run/frr`, and keeps cleartext routing auth passwords off disk
+  across adds, deletes, rotations, timeouts, and errors; reload failure
+  diagnostics still flow to stdout/stderr and are scrubbed in memory by
+  `scrubFRROutputForConf` before returning.
 - Each reload leg gets its OWN 15-second `context.WithTimeout`: the
   primary and, when it fails (any cause, including timeout), a FRESH
   context for the additive `vtysh -f` fallback. The real executor runs

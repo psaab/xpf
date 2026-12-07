@@ -44,11 +44,16 @@ gRPC package; clean cutover, no aliases kept in `pkg/grpcapi`.
 - The #10769 image-seal legs (`wipeImageSealResidue`) erase host-owned
   state (root `.ssh`, `/var/log`, `/tmp`, machine-id, hostname, …) ONLY
   on an appliance host — the bake-written `/etc/xpf/appliance` marker
-  (`wipeIsApplianceHost`, #16448). A foreign-host `.deb` install keeps
-  host-owned files; only xpf-owned state (and xpf-owned
-  `/etc/resolv.conf`) is erased there, and root revocation falls back to
-  the marker-aware `wipeRootLoginAccount`. `RedirectWipePathsForTesting`
-  plants the marker by default so hermetic fixtures assert the appliance
-  contract; foreign-host cells remove it.
+  (`wipeIsApplianceHost`, #16448). On appliance hosts, `wipeClearVarLogDir`
+  guards `/var/log/frr/frr-reload.log*` via dirfd/`O_NOFOLLOW` before
+  clearing `/var/log` so symlinked/hardlinked reload logs fail closed and
+  stay retry-persistent (#19463). A foreign-host `.deb` install keeps
+  host-owned files; only xpf-owned state (including legacy
+  `/var/log/frr/frr-reload.log*` swept via dirfd/`O_NOFOLLOW` in
+  `wipeFirewallLogs` without touching other FRR daemon logs, #19463, and
+  xpf-owned `/etc/resolv.conf`) is erased there, and root revocation
+  falls back to the marker-aware `wipeRootLoginAccount`.
+  `RedirectWipePathsForTesting` plants the marker by default so hermetic
+  fixtures assert the appliance contract; foreign-host cells remove it.
 
 Performance: operator-triggered maintenance path, no hot-path impact.

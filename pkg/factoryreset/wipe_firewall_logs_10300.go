@@ -97,21 +97,31 @@ func wipeValidLogBaseName(name string) bool {
 	return true
 }
 
+// stripLogCompressionSuffix removes one recognized host-logrotate compression
+// extension (.gz, .xz, .bz2, .zst) from s (#19463).
+func stripLogCompressionSuffix(s string) string {
+	for _, suf := range []string{".gz", ".xz", ".bz2", ".zst"} {
+		if trimmed, ok := strings.CutSuffix(s, suf); ok {
+			return trimmed
+		}
+	}
+	return s
+}
+
 // wipeIsLogGeneration reports whether entry is the active log file (base)
 // or one of the rotated generations. xpf's writers use path.1, path.2, ...
 // and host logrotate commonly adds either numeric/compressed forms
-// (path.1.gz) or dateext forms (path-YYYYMMDD / path-YYYY-MM-DD, optionally
-// compressed). The match is exact-base plus one recognized suffix, so a
-// sibling such as "messages-other" is never treated as xpf's log.
+// (path.1.gz / .xz / .bz2 / .zst) or dateext forms (path-YYYYMMDD /
+// path-YYYY-MM-DD, optionally compressed). The match is exact-base plus one
+// recognized suffix, so a sibling such as "messages-other" or
+// "frr-reload.log.keep" is never treated as xpf's log.
 func wipeIsLogGeneration(entry, base string) bool {
 	if entry == base {
 		return true
 	}
 	rest, ok := strings.CutPrefix(entry, base+".")
 	if ok {
-		if strings.HasSuffix(rest, ".gz") {
-			rest = strings.TrimSuffix(rest, ".gz")
-		}
+		rest = stripLogCompressionSuffix(rest)
 		if rest == "" {
 			return false
 		}
@@ -126,9 +136,7 @@ func wipeIsLogGeneration(entry, base string) bool {
 	if !ok {
 		return false
 	}
-	if strings.HasSuffix(rest, ".gz") {
-		rest = strings.TrimSuffix(rest, ".gz")
-	}
+	rest = stripLogCompressionSuffix(rest)
 	switch len(rest) {
 	case 8: // dateext -YYYYMMDD
 		for i := 0; i < len(rest); i++ {
@@ -253,6 +261,9 @@ func wipeRemoveRsyslogDropins(dir string, fail func(error), skipped *[]configsto
 //   - /var/log/xpf-flow-trace/*, the whole dedicated flow-trace dir
 //     (interactive monitor trace #5038 and, since #16576, the configured
 //     persistent trace plus its rotations);
+//   - /var/log/frr/frr-reload.log plus recognized rotated generations
+//     (legacy cleartext routing-auth log residue, #19463 — erased narrowly
+//     via dirfd/O_NOFOLLOW without touching other FRR daemon logs);
 //   - /var/log/<name> and recognized host-rotation forms for each configured
 //     `system syslog file` output;
 //
@@ -271,15 +282,17 @@ func wipeFirewallLogs(inv ZeroizeLogInventory) error {
 	var skipped []configstore.SymlinkedTarget
 	var hardlinks []configstore.HardlinkedPath
 
-	// Static legs: the security log (fixed default path) and the dedicated
-	// interactive-trace namespace. RemoveAll on a symlinked trace dir unlinks
-	// the LINK only and is honest here: openTraceFile refuses a symlinked dir
-	// (#8482), so nothing xpf owns was ever written through it.
+	// Static legs: the security log (fixed default path), the dedicated
+	// interactive-trace namespace, and legacy FRR reload logs (#19463).
+	// RemoveAll on a symlinked trace dir unlinks the LINK only and is honest
+	// here: openTraceFile refuses a symlinked dir (#8482), so nothing xpf owns
+	// was ever written through it.
 	wipeRemoveLogGenerations(wipeSecurityLogDir, wipeSecurityLogBase, fail, &hardlinks)
 	found, herr := configstore.CollectHardlinkedFiles(wipeFlowTraceDir, "")
 	hardlinks = append(hardlinks, found...)
 	fail(herr)
 	fail(os.RemoveAll(wipeFlowTraceDir))
+	wipeRemoveFRRReloadLogs(wipeVarLogDir, fail, &skipped, &hardlinks)
 
 	// Configured persistent trace, plus the writer's rotated generations.
 	// Since #16576 the persistent writer is confined to the same dedicated

@@ -429,9 +429,11 @@ func wipeImageSealResidue() error {
 		// `logfiles` is part of SYSPREP_ENABLE_OPS. Empty /var/log while retaining
 		// the directory for the still-running reset action; post-reset log entries
 		// may be written before xpfd stops, but prior-tenant persisted entries are
-		// unlinked. On a foreign host /var/log is the host's audit trail; only
-		// the xpf-owned firewall logs (wipeFirewallLogs) are erased there.
-		fail(wipeClearDir(wipeVarLogDir))
+		// unlinked. wipeClearVarLogDir guards /var/log/frr/frr-reload.log* before
+		// os.RemoveAll can silently unlink a symlinked reload log (#19463). On a
+		// foreign host /var/log is the host's audit trail; only the xpf-owned
+		// firewall logs and legacy frr-reload logs (wipeFirewallLogs) are erased.
+		fail(wipeClearVarLogDir(wipeVarLogDir))
 		// The volatile journal is host log state on a foreign host too.
 		fail(wipeClearDir(wipeRunJournalDir))
 	}

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -74,6 +75,29 @@ var vtyshBinary = "vtysh"
 // message carries (the interesting part is at the tail).
 const frrReloadOutputTail = 1024
 
+// frrReloadLogfile and frrReloadLogLevel harden every frr-reload.py
+// invocation (#19463):
+//   - H64-R3-F2: Debian packages /var/log/frr as frr:adm 0755 (non-sticky,
+//     non-world-writable, so fs.protected_symlinks does not block root from
+//     following a symlink planted by uid frr). Upstream frr-reload.py opens
+//     --logfile via Python logging.FileHandler (append without O_NOFOLLOW)
+//     unconditionally under --reload — even when --stdout is also passed.
+//     Routing --logfile to /dev/null ensures root xpfd never opens a file in
+//     frr-owned /var/log/frr.
+//   - G38-R1-F3: frr-reload.py defaults to --log-level info, dumping every
+//     added/deleted config line (including cleartext BGP/OSPF/IS-IS/RIP
+//     passwords) into its logfile, and logs failed delete commands at ERROR.
+//     Pairing --logfile /dev/null with --log-level error keeps cleartext
+//     routing secrets off disk across adds, deletes, rotations, and errors
+//     and skips formatting INFO pformat diffs, while frr-reload.py's ERROR
+//     stdout handler and vtysh child pipes still return diagnostics to
+//     CombinedOutput() where realExecutor scrubs them with
+//     scrubFRROutputForConf.
+const (
+	frrReloadLogfile  = os.DevNull
+	frrReloadLogLevel = "error"
+)
+
 // frrExecutor is the package-private indirection that all vtysh and
 // frr-reload.py shell-outs route through. Production code uses
 // realExecutor; tests inject a fake. The interface covers the distinct
@@ -91,20 +115,22 @@ type frrExecutor interface {
 	// before and a caller with a shorter deadline wins.
 	Vtysh(ctx context.Context, command string) (string, error)
 
-	// FrrReloadPy runs `frr-reload.py --reload <conf>` with the supplied
-	// context (which carries the 15s reload timeout). The config path is
-	// a parameter so tests that override Manager.frrConf exercise the
-	// real wiring. A nil return means the FULL diff (including removals)
-	// converged. (#1880 — replaces the retired SystemctlReload.)
+	// FrrReloadPy runs `frr-reload.py --reload --logfile /dev/null --log-level error --rundir <0700-tmp> <conf>`
+	// with the supplied context (which carries the 15s reload timeout). The
+	// config path is a parameter so tests that override Manager.frrConf
+	// exercise the real wiring. A nil return means the FULL diff (including
+	// removals) converged. (#1880 — replaces the retired SystemctlReload;
+	// #19463 hardens logfile, log-level, and private 0700 rundir.)
 	FrrReloadPy(ctx context.Context, conf string) error
 
-	// FrrReloadPyTest runs `frr-reload.py --test <conf>` under ctx: it asks
-	// frr-reload.py to compute the diff against the LIVE running config
-	// WITHOUT applying it. A nil return means the running config already
-	// matches conf (no Lines To Add / Lines To Delete); a non-nil return
-	// means a diff remains (or the check itself failed). reloadLocked uses
-	// it after a failed --reload to tell a benign failure whose end state
-	// is already correct (#15203) from a genuine non-convergence.
+	// FrrReloadPyTest runs `frr-reload.py --test --stdout --logfile /dev/null --log-level error <conf>`
+	// under ctx: it asks frr-reload.py to compute the diff against the LIVE
+	// running config WITHOUT applying it. A nil return means the running
+	// config already matches conf (no Lines To Add / Lines To Delete); a
+	// non-nil return means a diff remains (or the check itself failed).
+	// reloadLocked uses it after a failed --reload to tell a benign failure
+	// whose end state is already correct (#15203) from a genuine
+	// non-convergence. (#19463 pins --logfile and --log-level.)
 	FrrReloadPyTest(ctx context.Context, conf string) error
 
 	// VtyshLoad runs integrated `vtysh -f <conf>` and returns CombinedOutput.
@@ -209,7 +235,30 @@ func (realExecutor) VtyshStream(ctx context.Context, command string) (io.ReadClo
 	return stdout, finish, nil
 }
 
-// FrrReloadPy runs `frr-reload.py --reload <conf>` under ctx.
+// mkFrrReloadRunDir creates a per-invocation 0700 directory for frr-reload.py's
+// --rundir temp file (reload-XXXXXX.txt, which carries cleartext routing-auth
+// lines during the add pass; #19463). Upstream defaults --rundir to
+// frr-owned /var/run/frr (0755), exposing the same uid-frr -> root boundary
+// and stranding cleartext temp files if SIGKILL fires on timeout. Prefers a
+// root-owned non-symlink /run/xpf (tmpfs) when running as root; otherwise
+// creates a private 0700 directory via os.MkdirTemp.
+func mkFrrReloadRunDir() (string, error) {
+	if os.Geteuid() == 0 {
+		if st, err := os.Lstat("/run/xpf"); err == nil && st.IsDir() {
+			if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys.Uid == 0 {
+				if dir, merr := os.MkdirTemp("/run/xpf", "frr-reload-*"); merr == nil {
+					return dir, nil
+				}
+			}
+		}
+	}
+	return os.MkdirTemp("", "xpf-frr-reload-*")
+}
+
+// FrrReloadPy runs `frr-reload.py --reload --logfile /dev/null --log-level error --rundir <0700-tmp> <conf>`
+// under ctx (#19463: never opens a root logfile inside frr-owned /var/log/frr,
+// never stages cleartext reload-XXXXXX.txt temps inside frr-owned /var/run/frr,
+// and never writes cleartext routing-auth secrets to disk).
 //
 // Process-group teardown contract (#1880): frr-reload.py spawns vtysh
 // children to apply the diff; exec.CommandContext's default Cancel
@@ -217,9 +266,22 @@ func (realExecutor) VtyshStream(ctx context.Context, command string) (io.ReadClo
 // vtysh writer racing the fallback `vtysh -f`. Setpgid puts the whole
 // tree in its own process group and Cancel SIGKILLs the group, so by
 // the time Run returns (bounded by WaitDelay) no child writer
-// survives.
+// survives. The deferred os.RemoveAll(runDir) runs after Run returns so
+// any reload-XXXXXX.txt stranded by SIGKILL is always removed.
 func (realExecutor) FrrReloadPy(ctx context.Context, conf string) error {
-	cmd := exec.CommandContext(ctx, frrReloadScript, "--reload", conf)
+	runDir, err := mkFrrReloadRunDir()
+	if err != nil {
+		return fmt.Errorf("%s --reload %s: create private rundir: %w", frrReloadScript, conf, err)
+	}
+	defer os.RemoveAll(runDir)
+
+	cmd := exec.CommandContext(ctx, frrReloadScript,
+		"--reload",
+		"--logfile", frrReloadLogfile,
+		"--log-level", frrReloadLogLevel,
+		"--rundir", runDir,
+		conf,
+	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -244,11 +306,18 @@ func (realExecutor) FrrReloadPy(ctx context.Context, conf string) error {
 	return nil
 }
 
-// FrrReloadPyTest runs `frr-reload.py --test <conf>` under ctx. Same
-// process-group teardown contract as FrrReloadPy: the script spawns vtysh
-// children to read the running config, and none may survive a cancel.
+// FrrReloadPyTest runs `frr-reload.py --test --stdout --logfile /dev/null --log-level error <conf>`
+// under ctx (#19463). Same process-group teardown contract as FrrReloadPy: the
+// script spawns vtysh children to read the running config, and none may survive
+// a cancel.
 func (realExecutor) FrrReloadPyTest(ctx context.Context, conf string) error {
-	cmd := exec.CommandContext(ctx, frrReloadScript, "--test", "--stdout", conf)
+	cmd := exec.CommandContext(ctx, frrReloadScript,
+		"--test",
+		"--stdout",
+		"--logfile", frrReloadLogfile,
+		"--log-level", frrReloadLogLevel,
+		conf,
+	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -533,12 +602,18 @@ func (realExecutor) VtyshConfigLines(ctx context.Context, lines []string) ([]byt
 	return out, nil
 }
 
-// FrrReloadPyTestOutput runs `frr-reload.py --test --stdout <conf>` and returns
-// its output unjudged (#19050 B: the in-doubt resolution matches the diff
-// against the in-doubt lines itself). Same process-group contract as
-// FrrReloadPyTest.
+// FrrReloadPyTestOutput runs `frr-reload.py --test --stdout --logfile /dev/null --log-level error <conf>`
+// and returns its output unjudged (#19050 B: the in-doubt resolution matches
+// the diff against the in-doubt lines itself; #19463: suppresses INFO logs and
+// pins --logfile to /dev/null). Same process-group contract as FrrReloadPyTest.
 func (realExecutor) FrrReloadPyTestOutput(ctx context.Context, conf string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, frrReloadScript, "--test", "--stdout", conf)
+	cmd := exec.CommandContext(ctx, frrReloadScript,
+		"--test",
+		"--stdout",
+		"--logfile", frrReloadLogfile,
+		"--log-level", frrReloadLogLevel,
+		conf,
+	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
