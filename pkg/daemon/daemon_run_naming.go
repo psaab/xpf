@@ -3,11 +3,50 @@ package daemon
 import (
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
+
+// bootNamingModeMarkerPath records the host's boot-scoped startup naming mode
+// ("positional" or "mapped") in /run/xpf (tmpfs, preserved across xpfd
+// restarts via RuntimeDirectoryPreserve=yes and cleared on host reboot).
+// Redirected into TestMain's temp dir under test (#19084/#19414).
+var bootNamingModeMarkerPath = "/run/xpf/naming-mode"
+
+const (
+	bootNamingModePositional = "positional"
+	bootNamingModeMapped     = "mapped"
+)
+
+func readBootNamingMode() string {
+	data, err := os.ReadFile(bootNamingModeMarkerPath)
+	if err != nil {
+		return ""
+	}
+	switch strings.TrimSpace(string(data)) {
+	case bootNamingModePositional:
+		return bootNamingModePositional
+	case bootNamingModeMapped:
+		return bootNamingModeMapped
+	default:
+		return ""
+	}
+}
+
+func writeBootNamingMode(mode string) error {
+	dir := filepath.Dir(bootNamingModeMarkerPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o750)
+	return fsatomic.WriteFileAtomic(bootNamingModeMarkerPath, []byte(mode+"\n"), 0o644)
+}
 
 // setupInterfaceNaming enumerates and renames the PCI NICs to vSRX-style names
 // (fxp0, em0, ge-X-0-Y), sets up the bootstrap lifeline, and applies the #801
@@ -96,19 +135,39 @@ func (d *Daemon) setupInterfaceNaming() error {
 			// #1956: device-map mode (opt-in) renames ONLY mapped NICs by
 			// stable identity and leaves the rest alone. Positional mode
 			// (no device-map) is bit-identical to pre-#1956.
-			if err := applyStartupNamingPolicyForBoot(d.store.ActiveConfig(), nodeID, clusterMode,
-				userspaceWorkers, rssEnabled, rssAllowed, d.resolveProtectedInterfaces(),
-				d.store != nil && d.store.EverCommitted()); err != nil {
-				// #10751/B2: a barrier-gate refusal aborts startup before
-				// any link activation (the phase returns this error and
-				// managers/dataplane never start). Other naming failures
-				// keep the historical warn-and-continue.
-				if errors.Is(err, errEarlyInputProtectionRefused) {
-					return err
+			var bootCfg *config.Config
+			if d.store != nil {
+				bootCfg = d.store.ActiveConfig()
+			}
+			// #19414: if this host already booted under positional naming
+			// (/run/xpf/naming-mode == "positional"), an xpfd restart or
+			// upgrade after committing a first device-map must NOT run
+			// enumerateAndRenameMapped mid-boot: doing so would live-rename
+			// NICs and scrub positional .link files before reboot, breaking
+			// commit-confirmed rollback. Keep positional mode active until
+			// the next host reboot (tmpfs clears /run/xpf/naming-mode).
+			if deviceMapNamingActive(bootCfg) && readBootNamingMode() == bootNamingModePositional {
+				slog.Info("interface naming: host booted under positional naming; "+
+					"deferring device-map renames and live teardown until next host reboot",
+					"marker", bootNamingModeMarkerPath)
+				d.deviceMapNamingConverged.Store(false)
+			} else {
+				err := applyStartupNamingPolicyForBoot(bootCfg, nodeID, clusterMode,
+					userspaceWorkers, rssEnabled, rssAllowed, d.resolveProtectedInterfaces(),
+					d.store != nil && d.store.EverCommitted())
+				d.recordStartupNamingMode(bootCfg, err)
+				if err != nil {
+					// #10751/B2: a barrier-gate refusal aborts startup before
+					// any link activation (the phase returns this error and
+					// managers/dataplane never start). Other naming failures
+					// keep the historical warn-and-continue.
+					if errors.Is(err, errEarlyInputProtectionRefused) {
+						return err
+					}
+					// Log stays generic: helper already selected device-map vs
+					// positional; callers care only that startup naming failed.
+					slog.Warn("interface naming failed", "err", err)
 				}
-				// Log stays generic: helper already selected device-map vs
-				// positional; callers care only that startup naming failed.
-				slog.Warn("interface naming failed", "err", err)
 			}
 			// #801: host tunables + coalescence. Runs after the interface
 			// rename but still before the dataplane is loaded — matches
@@ -162,9 +221,46 @@ func (d *Daemon) applyStartupNamingForConfig(cfg *config.Config) error {
 		return nil
 	}
 	nodeID, clusterMode, userspaceWorkers, rssEnabled, rssAllowed := namingParamsFromConfig(cfg)
-	return applyStartupNamingPolicyForBoot(cfg, nodeID, clusterMode, userspaceWorkers,
+	err := applyStartupNamingPolicyForBoot(cfg, nodeID, clusterMode, userspaceWorkers,
 		rssEnabled, rssAllowed, d.resolveProtectedInterfaces(),
 		d.store != nil && d.store.EverCommitted())
+	d.recordStartupNamingMode(cfg, err)
+	return err
+}
+
+// recordStartupNamingMode updates the fail-closed mapped-naming latch and the
+// boot-scoped /run/xpf/naming-mode marker (#19414).
+//
+//   - Barrier refusal (errEarlyInputProtectionRefused) aborts before either
+//     naming branch runs, leaving both latch and marker unchanged.
+//   - Mapped naming (deviceMapNamingActive(cfg)) sets deviceMapNamingConverged
+//     and persists "mapped" ONLY when err == nil; a #5490 strand refusal or
+//     transient rename/reload error leaves the latch false (fail-closed) so
+//     subsequent applies suppress live teardown.
+//   - Positional naming leaves deviceMapNamingConverged false and persists
+//     "positional" so an xpfd restart/upgrade before host reboot defers any
+//     newly committed device-map until next reboot.
+func (d *Daemon) recordStartupNamingMode(cfg *config.Config, err error) {
+	if errors.Is(err, errEarlyInputProtectionRefused) {
+		return
+	}
+	if deviceMapNamingActive(cfg) {
+		if err == nil {
+			d.deviceMapNamingConverged.Store(true)
+			if werr := writeBootNamingMode(bootNamingModeMapped); werr != nil {
+				slog.Warn("interface naming: failed to persist boot naming mode marker",
+					"mode", bootNamingModeMapped, "path", bootNamingModeMarkerPath, "err", werr)
+			}
+		} else {
+			d.deviceMapNamingConverged.Store(false)
+		}
+		return
+	}
+	d.deviceMapNamingConverged.Store(false)
+	if werr := writeBootNamingMode(bootNamingModePositional); werr != nil {
+		slog.Warn("interface naming: failed to persist boot naming mode marker",
+			"mode", bootNamingModePositional, "path", bootNamingModeMarkerPath, "err", werr)
+	}
 }
 
 // maybeReapplyConfigArrivalNaming re-runs startup naming exactly once when a

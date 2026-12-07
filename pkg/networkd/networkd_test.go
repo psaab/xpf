@@ -834,3 +834,37 @@ func TestApply_EmptySetPreservesProtected(t *testing.T) {
 		}
 	}
 }
+
+// TestApplyWithPreservedExemptsRetryDebtFromSweep_19414 verifies that
+// ApplyWithPreserved exempts per-apply retained device-map teardown retry-debt
+// markers from the stale-file sweep while still sweeping unrelated stale units.
+func TestApplyWithPreservedExemptsRetryDebtFromSweep_19414(t *testing.T) {
+	stubNetworkctl(t)
+	dir := t.TempDir()
+	m := NewInDir(dir)
+
+	for _, f := range []string{
+		"10-xpf-ge-0-0-9.link",
+		"10-xpf-ge-0-0-9.network",
+		"10-xpf-stale0.link",
+		"10-xpf-stale0.network",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("[Match]\nName=x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := m.ApplyWithPreserved(nil, map[string]bool{"ge-0-0-9": true}); err != nil {
+		t.Fatalf("ApplyWithPreserved: %v", err)
+	}
+	for _, f := range []string{"10-xpf-ge-0-0-9.link", "10-xpf-ge-0-0-9.network"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Errorf("preserved retry-debt file %s was swept: %v", f, err)
+		}
+	}
+	for _, f := range []string{"10-xpf-stale0.link", "10-xpf-stale0.network"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); !os.IsNotExist(err) {
+			t.Errorf("unrelated stale file %s should have been swept, stat err=%v", f, err)
+		}
+	}
+}

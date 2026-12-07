@@ -271,6 +271,44 @@ GENUINE rename-back / reload failure retains-and-errors. This mirrors the #4956
 startup rename/reload aggregation and the #4901 retain-on-failed-delete
 discipline.
 
+### Positional-to-device-map safety & configured unmapped NICs (#19414)
+
+Live managed→unmapped teardown obeys three additional safety boundaries so
+enabling a device-map on a running positionally-named box (or configuring an
+unmapped kernel-named NIC under `leave-alone`) never causes a live outage or
+breaks `commit confirmed` rollback:
+
+- **Fail-closed naming-mode gate & boot-scoped `/run/xpf/naming-mode`.** Live
+  teardown runs only after mapped startup naming (`enumerateAndRenameMapped`)
+  has converged in the current process. When the daemon booted with positional
+  naming, it records `positional` in `/run/xpf/naming-mode` (tmpfs, preserved
+  across `xpfd` restarts/upgrades and cleared on host reboot) so both the
+  current process and any pre-reboot `xpfd` restart defer newly committed
+  device-map renames and live teardown until the next host reboot (keeping
+  `commit confirmed` rollback intact while still applying `leave-alone`
+  bring-down suppression immediately on commit). The sole in-boot transition to
+  `mapped` is a config-less HA node (`emptyHANamingPending`) whose one-shot
+  config-arrival mapped naming succeeds. Likewise, if startup or bootstrap-exit
+  mapped naming fails or hits a `#5490` strand-management refusal, live teardown
+  stays suppressed fail-closed.
+- **Configured and referenced interfaces are never torn down.** Even after
+  booting into device-map mode, teardown skips any interface configured in
+  `interfaces` or referenced as a cluster control/fabric/RG-monitor link,
+  fabric parent, security-zone interface, bridge-domain member, or
+  routing-instance member (including unmapped kernel-named NICs such as
+  `enp8s0`). When such a kernel-named NIC is later unconfigured and already
+  wears its host-predictable name, teardown reclaims its stale
+  `.link`/`.network` markers without a live rename or spurious fail-closed
+  error.
+- **AF_XDP worker coordination & durable retry-debt preservation.** When
+  teardown does perform a live rename-back of an unmapped, unconfigured NIC, it
+  stops AF_XDP workers via `PrepareLinkCycle` before cycling the link and
+  rebinds via `NotifyLinkCycle` (#5103). If `PrepareLinkCycle`, `rename-back`,
+  or predictable-name resolution fails, the rename is skipped/retried and the
+  retained `10-xpf-<name>.{link,network}` markers are explicitly preserved
+  across the subsequent `networkd.Apply` stale-file sweep so the retry debt
+  survives to the next commit.
+
 ### A collision phase 1 could not break (#7205)
 
 `breakNameCollisions` is phase 1 of the shared two-pass rename, used by BOTH

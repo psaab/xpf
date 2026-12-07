@@ -355,18 +355,61 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 	// CLOSED instead of reporting success while the wrong live interface name
 	// persists and the retry debt is destroyed. errors.Join preserves any error
 	// the later networkd.Apply also records.
+	needLinkCycleRecovery := false
+	// #7007: set when an aborted link-cycle prepare rebound WITHOUT releasing
+	// the apply's lease (shared by device-map teardown and RETH programming).
+	rethRollbackKeptLease := false
+	var teardownRetained map[string]bool
 	if cfg.Chassis.DeviceMap.Active() {
-		renamedNames, err := teardownUnmappedManaged(cfg.Chassis.DeviceMap, protectedForConfig(cfg))
-		for former, current := range renamedNames {
-			if _, tracked := d.lastRethMembers[former]; tracked {
-				delete(d.lastRethMembers, former)
-				d.lastRethMembers[current] = struct{}{}
+		if !d.deviceMapNamingConverged.Load() {
+			// #19414: fail-closed gate — live managed->unmapped teardown runs
+			// ONLY after mapped startup naming (enumerateAndRenameMapped) has
+			// actually converged in this process. On a positional boot (incl.
+			// an xpfd restart before host reboot) or after a #5490 strand
+			// refusal / transient mapped-naming error, skip live teardown so
+			// positionally-named NICs keep their live kernel names and
+			// commit-confirmed rollback stays intact.
+			slog.Info("device-map teardown: skipping live managed->unmapped teardown until " +
+				"device-map startup naming has converged (renames take effect at next boot)")
+		} else {
+			var teardownRuntime dataplane.RuntimeDataPlane
+			teardownPrepared := false
+			beforeTeardownCycle := func() error {
+				rt := d.dataplane()
+				if rt == nil {
+					return nil
+				}
+				teardownRuntime = rt
+				teardownPrepared = true
+				slog.Info("userspace: stopping workers before device-map teardown rename")
+				return rt.Link().PrepareLinkCycle()
 			}
-		}
-		if err != nil {
-			slog.Warn("device-map teardown failed; retaining durable state, failing commit closed",
-				"err", err)
-			result.Phase.Networkd = errors.Join(result.Phase.Networkd, err)
+			teardownRes, err := teardownUnmappedManaged(
+				cfg, protectedForConfig(cfg), beforeTeardownCycle)
+			teardownRetained = teardownRes.retained
+			for former, current := range teardownRes.renamed {
+				if _, tracked := d.lastRethMembers[former]; tracked {
+					delete(d.lastRethMembers, former)
+					d.lastRethMembers[current] = struct{}{}
+				}
+			}
+			if teardownRes.cycled {
+				needLinkCycleRecovery = true
+			} else if teardownPrepared {
+				// PrepareLinkCycle ran and failed before any link cycle: rebind
+				// keeping the lease so the end-of-apply arm releases it (#6871/#7007).
+				rethRollbackKeptLease = true
+				if rerr := teardownRuntime.Link().NotifyLinkCycleKeepingLease(); rerr != nil {
+					result.DataplaneRearmBlocked = true
+					result.Phase.Networkd = errors.Join(result.Phase.Networkd,
+						fmt.Errorf("%w: %w", errRethPrepareLinkCycle, rerr))
+				}
+			}
+			if err != nil {
+				slog.Warn("device-map teardown failed; retaining durable state, failing commit closed",
+					"err", err)
+				result.Phase.Networkd = errors.Join(result.Phase.Networkd, err)
+			}
 		}
 	}
 
@@ -393,7 +436,7 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 	// networkd write error does not skip RETH MAC programming, VRRP VIP
 	// reconcile, FRR, RA, IPsec, etc. and leave HA state half-applied.
 	if d.networkd != nil && networkdApplyResult != nil {
-		if err := d.networkd.Apply(networkdApplyResult.ManagedInterfaces); err != nil {
+		if err := d.networkd.ApplyWithPreserved(networkdApplyResult.ManagedInterfaces, teardownRetained); err != nil {
 			slog.Warn("failed to apply networkd config", "err", err)
 			// errors.Join (not assignment) so a device-map teardown failure
 			// recorded just above (#5309) is not clobbered — both fail-closed.
@@ -419,20 +462,11 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 	// VRRP + gratuitous NA handle failover; RA goodbye packets handle IPv6
 	// default gateway transitions. Must run AFTER networkd.Apply() so .link
 	// renames are applied first.
-	needLinkCycleRecovery := false
 	// #15276: redundancy groups whose RETH member MAC actually changed this
 	// apply, cycled or not. Step 2.6b announces for exactly these RGs: a live
 	// (no-cycle) MAC change flushes no address, so the cycle reconcile does
 	// not fire, yet neighbours still hold the old MAC.
 	macChangedRGs := make(map[int]bool)
-	// #7007: set when an aborted member's in-loop rollback rebound WITHOUT
-	// releasing the apply's lease. It is what makes the end-of-apply release
-	// below unconditional in effect — 2.6b2 is gated on needLinkCycleRecovery,
-	// so an apply where every member ABORTS (nothing cycled) reaches no
-	// NotifyLinkCycle at all and would otherwise strand the lease to the
-	// deferred abandon, turning that backstop's ERROR into routine noise for
-	// exactly the reason the issue rejects a refcount.
-	rethRollbackKeptLease := false
 	// #16860: restore former members BEFORE recovery/programming the current
 	// set, so a swapped-out port no longer carries the virtual MAC that the
 	// missing-member search (or a sibling) could match, and no two local

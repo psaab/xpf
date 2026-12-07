@@ -74,6 +74,16 @@ var linkCycleAcquisitionSites = map[string]acquisitionSite{
 		"which no AST fact establishes. The proof is behavioural and lives in the " +
 		"test named by linkCycleUnprovenFormBindings"},
 	"pkg/daemon/daemon_apply_dataplane.go:(*Daemon).applyDataplaneAndHACore: " +
+		"rt.Link().PrepareLinkCycle [in a func literal beforeTeardownCycle]": {occurrences: 1, reason: "" +
+		"#19414: live device-map managed->unmapped teardown cycles the link " +
+		"(setDown -> setName -> setUp), so it takes the same AF_XDP worker " +
+		"join (#5103). It sits inside step 2.45 of applyDataplaneAndHACore, " +
+		"inside the deferred abandonLinkCycleLease — but it is written in " +
+		"the beforeTeardownCycle CALLBACK, so containment is a property of " +
+		"teardownUnmappedManaged invoking it synchronously, which no AST fact " +
+		"establishes. The proof is behavioural and lives in the test named by " +
+		"linkCycleUnprovenFormBindings"},
+	"pkg/daemon/daemon_apply_dataplane.go:(*Daemon).applyDataplaneAndHACore: " +
 		"rt.Link().PrepareLinkCycle [in a func literal renameJoin]": {occurrences: 1, reason: "" +
 		"#6911: renameRethMember cycles the member link too (setDown -> setName -> " +
 		"setUp), so it takes the same worker join. Like the site above it sits in " +
@@ -139,6 +149,9 @@ var linkCycleUnprovenFormBindings = map[string]string{
 	"pkg/daemon/daemon_apply_dataplane.go:(*Daemon).programRethMACWithWorkerJoin: " +
 		"rt.Link().PrepareLinkCycle [in a func literal beforeCycle]": "" +
 		"TestRethMACHookRunsOnTheCallersGoroutine_6871",
+	"pkg/daemon/daemon_apply_dataplane.go:(*Daemon).applyDataplaneAndHACore: " +
+		"rt.Link().PrepareLinkCycle [in a func literal beforeTeardownCycle]": "" +
+		"TestTeardownUnmappedHookRunsOnTheCallersGoroutine_19414",
 	"pkg/daemon/daemon_apply_dataplane.go:(*Daemon).applyDataplaneAndHACore: " +
 		"rt.Link().PrepareLinkCycle [in a func literal renameJoin]": "" +
 		"TestRenameRethMemberHookRunsOnTheCallersGoroutine_6911",

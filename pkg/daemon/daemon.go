@@ -2328,6 +2328,15 @@ type Daemon struct {
 	// the clustered configuration. Consumed after naming succeeds.
 	emptyHANamingPending atomic.Bool
 
+	// deviceMapNamingConverged records positive evidence that mapped startup
+	// naming (enumerateAndRenameMapped) actually converged in this process
+	// (#19414). Defaults to false (fail-closed): while false — on a positional
+	// boot, on an xpfd restart before reboot after a positional boot, or after
+	// a #5490 strand refusal / transient mapped-naming error — live
+	// managed->unmapped teardown is suppressed so NICs are never live-renamed
+	// at commit time and commit-confirmed rollback stays intact.
+	deviceMapNamingConverged atomic.Bool
+
 	// proxyARPEnabled tracks the (interface name → enabled families) set the
 	// proxy-ARP/NDP responder sysctl was last enabled for (#2475). On each
 	// reconcile the daemon diffs the new desired set against this remembered

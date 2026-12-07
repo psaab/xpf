@@ -483,6 +483,15 @@ func NewInDir(networkDir string) *Manager {
 // Interfaces with existing non-xpf networkd configs (e.g. management
 // interface) are skipped to avoid conflicts.
 func (m *Manager) Apply(interfaces []InterfaceConfig) error {
+	return m.ApplyWithPreserved(interfaces, nil)
+}
+
+// ApplyWithPreserved behaves like Apply while also exempting each interface in
+// preserved from the stale-file sweep (keeping its existing
+// 10-xpf-<name>.{link,network} files on disk). Used by the daemon to preserve
+// #5309/#19414 fail-closed device-map teardown retry-debt markers across the
+// Step 2.5 stale-file sweep when rename-back or PrepareLinkCycle fails.
+func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map[string]bool) error {
 	// An empty desired set is NOT a no-op (#2988): if the last xpf-managed
 	// interface is removed, the stale `10-xpf-*` sweep below must still run
 	// so old .network/.link/.netdev snippets do not resurrect addresses,
@@ -618,6 +627,16 @@ func (m *Manager) Apply(interfaces []InterfaceConfig) error {
 			expected[filePrefix+name+".link"] = true
 			expected[filePrefix+name+".network"] = true
 		}
+	}
+	// #19414: preserve fail-closed device-map teardown retry-debt markers
+	// retained by Step 2.45 so the stale-file sweep below cannot destroy the
+	// durable record that the next commit must retry the rename-back (#5309).
+	for name, keep := range preserved {
+		if !keep || name == "" {
+			continue
+		}
+		expected[filePrefix+name+".link"] = true
+		expected[filePrefix+name+".network"] = true
 	}
 
 	changed := false

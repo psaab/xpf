@@ -79,7 +79,7 @@ func TestTeardownUnmappedManagedNoOpWhenAllMapped(t *testing.T) {
 		Entries:        []config.DeviceMapEntry{{LogicalName: "ge-0/0/3", PCIAddr: "0000:09:00.0"}},
 		UnmappedPolicy: config.DeviceMapPolicyLeaveAlone,
 	}
-	teardownUnmappedManaged(dm, nil) // must not panic, must not remove the .link
+	teardownUnmappedManaged(&config.Config{Chassis: config.ChassisConfig{DeviceMap: dm}}, nil, nil) // must not panic, must not remove the .link
 	if _, err := os.Stat(filepath.Join(dir, linkPrefix+"ge-0-0-3.link")); err != nil {
 		t.Fatalf("teardown removed a still-mapped .link: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestTeardownManageDownIsNoOp(t *testing.T) {
 		Entries:        []config.DeviceMapEntry{{LogicalName: "ge-0/0/3", PCIAddr: "0000:09:00.0"}},
 		UnmappedPolicy: config.DeviceMapPolicyManageDown,
 	}
-	teardownUnmappedManaged(dm, nil)
+	teardownUnmappedManaged(&config.Config{Chassis: config.ChassisConfig{DeviceMap: dm}}, nil, nil)
 	if _, err := os.Stat(filepath.Join(dir, linkPrefix+"ge-0-0-9.link")); err != nil {
 		t.Fatalf("manage-down teardown must not touch .link files: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestTeardownSkipsProtectedInterface(t *testing.T) {
 		Entries:        []config.DeviceMapEntry{{LogicalName: "ge-0/0/3", PCIAddr: "0000:09:00.0"}},
 		UnmappedPolicy: config.DeviceMapPolicyLeaveAlone,
 	}
-	teardownUnmappedManaged(dm, map[string]bool{"fxp0": true})
+	teardownUnmappedManaged(&config.Config{Chassis: config.ChassisConfig{DeviceMap: dm}}, map[string]bool{"fxp0": true}, nil)
 	if _, err := os.Stat(filepath.Join(dir, linkPrefix+"fxp0.link")); err != nil {
 		t.Fatalf("teardown removed the protected fxp0 .link (lockout!): %v", err)
 	}

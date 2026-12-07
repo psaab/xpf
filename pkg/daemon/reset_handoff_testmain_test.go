@@ -71,6 +71,7 @@ func redirectProductionStatePaths19084(dir string) {
 	eventModeSecurityLogPath = filepath.Join(dir, "var-log-xpf", "security.log")
 	_ = api.SetDefaultTLSSelfSignedDirForTesting(filepath.Join(etc, "xpf/tls"))
 	_ = dataplane.SetRSSBootKeyPathForTest(filepath.Join(dir, "run-xpf", "rss-hash-key"))
+	bootNamingModeMarkerPath = filepath.Join(dir, "run-xpf", "naming-mode")
 }
 
 // TestMain points package-level external/stateful paths at disposable locations.

@@ -839,11 +839,123 @@ func protectedForConfig(cfg *config.Config) map[string]bool {
 	return protectedInterfaces(mgmtLeaf)
 }
 
+// configuredNamesForDeviceMapTeardown returns the set of Linux interface names
+// actively configured or referenced by cfg (interfaces, RETH members, cluster
+// control/fabric/RG-monitor links, fabric member parents, security zones,
+// bridge-domain members, routing-instance members, and system management leaf).
+// Teardown must never live-rename or drop durable markers for these interfaces:
+// the dataplane apply just programmed them and networkd.Apply immediately
+// follows with their managed units (#19414).
+func configuredNamesForDeviceMapTeardown(cfg *config.Config) map[string]bool {
+	configured := make(map[string]bool)
+	if cfg == nil {
+		return configured
+	}
+	tunMap := cfg.TunnelNameMap()
+	addRef := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if base, _, _ := config.SplitIfaceRef(raw); base != "" {
+			configured[config.LinuxIfName(base)] = true
+		}
+		// #8994/#9821: preserve declared dotted interfaces and VLAN-ID-mapped
+		// logical refs via the config-aware unit split and kernel resolver.
+		if split := cfg.SplitInterfaceUnitRef(raw); split.Base != "" {
+			configured[config.LinuxIfName(split.Base)] = true
+		}
+		if resolved := cfg.ResolveKernelIfNameWith(raw, tunMap); resolved != "" {
+			configured[resolved] = true
+			if rbase, _, _ := config.SplitIfaceRef(resolved); rbase != "" {
+				configured[rbase] = true
+			}
+		}
+		configured[config.LinuxIfName(raw)] = true
+	}
+	if cfg.System.ManagementInterface != "" {
+		addRef(cfg.System.ManagementInterface)
+	}
+	if cc := cfg.Chassis.Cluster; cc != nil {
+		addRef(cc.ControlInterface)
+		addRef(cc.FabricInterface)
+		addRef(cc.Fabric1Interface)
+		for _, rg := range cc.RedundancyGroups {
+			if rg == nil {
+				continue
+			}
+			for _, mon := range rg.InterfaceMonitors {
+				if mon != nil {
+					addRef(mon.Interface)
+				}
+			}
+			if rg.IPMonitoring != nil {
+				for _, target := range rg.IPMonitoring.Targets {
+					if target != nil {
+						addRef(target.Interface)
+					}
+				}
+			}
+		}
+	}
+	for ifName, ifCfg := range cfg.Interfaces.Interfaces {
+		addRef(ifName)
+		if ifCfg == nil {
+			continue
+		}
+		addRef(ifCfg.Name)
+		addRef(ifCfg.LocalFabricMember)
+		for _, member := range ifCfg.FabricMembers {
+			addRef(member)
+		}
+	}
+	for _, z := range cfg.Security.Zones {
+		if z == nil {
+			continue
+		}
+		for _, ifRef := range z.Interfaces {
+			addRef(ifRef)
+		}
+	}
+	for _, bd := range cfg.BridgeDomains {
+		if bd == nil {
+			continue
+		}
+		for _, member := range bd.Members {
+			addRef(member)
+		}
+	}
+	for _, ri := range cfg.RoutingInstances {
+		if ri == nil {
+			continue
+		}
+		for _, ifRef := range ri.Interfaces {
+			addRef(ifRef)
+		}
+	}
+	return configured
+}
+
+// deviceMapTeardownResult carries the outcomes of teardownUnmappedManaged:
+//   - renamed: old logical name -> new predictable host name for completed live
+//     renames (used to preserve former-RETH MAC restoration identity, #17890).
+//   - retained: unmapped interface names whose durable 10-xpf-<name>.{link,network}
+//     markers were intentionally kept on failure (#5309/#19414) so Step 2.5
+//     networkd.Apply does not sweep the retry debt away.
+//   - cycled: true if any live renameInterfaceFn call was attempted after
+//     beforeCycle succeeded (caller must rebind AF_XDP workers via NotifyLinkCycle).
+type deviceMapTeardownResult struct {
+	renamed  map[string]string
+	retained map[string]bool
+	cycled   bool
+}
+
 // teardownUnmappedManaged is the #1956 V-4 managed->unmapped teardown,
 // ordered to run BEFORE networkd.Apply on the live apply path. It is the
 // single authority for the leave-alone transition: a NIC that xpf PREVIOUSLY
 // managed (has a 10-xpf-<name>.link on disk) but whose name is no longer a
-// desired binding is renamed back to its host-predictable name and its xpf
+// desired binding, not #1922-protected, and not actively configured/referenced
+// in cfg (#19414) is renamed back to its host-predictable name and its xpf
 // .link/.network removed — so by the time networkd.Apply's stale-file sweep
 // runs, that interface is already absent from BOTH the desired set and the
 // on-disk xpf set and Apply has nothing to half-clean (which would otherwise
@@ -851,45 +963,58 @@ func protectedForConfig(cfg *config.Config) map[string]bool {
 //
 // The "previously managed" source of truth is the 10-xpf-*.link glob (the
 // durable record of what xpf renamed), NOT the now-absent config. It runs
-// only in device-map mode with leave-alone; manage-down keeps today's
+// only in device-map mode with leave-alone once mapped startup naming has
+// converged (fail-closed gate in the caller, #19414); manage-down keeps today's
 // claim-all teardown via the compiler reconcile. It is no-op idempotent:
 // when nothing transitioned, it touches nothing (operator priority #1 —
 // zero churn on an unrelated commit).
 //
 // Fail-closed (#5309): the teardown RETURNS an error and RETAINS the durable
-// markers on a genuine failure. When the rename-back of a live device fails
-// (EBUSY / name collision) or no predictable name can be resolved for a device
-// still wearing the xpf name, the `10-xpf-<name>.link` marker and its matching
-// `.network` are KEPT — deleting them would drop xpf management AND leave the
-// live interface under the wrong name (stale host routing ownership) while
-// destroying the retry debt (the durable markers are the only record that the
-// next commit must retry the teardown). The markers are reclaimed ONLY when the
-// rename-back SUCCEEDED, or when no live device wears the name (already torn
-// down / never present — an idempotent no-op that reclaims any leftover files
-// without error). Rename-back and networkctl-reload failures are aggregated via
-// errors.Join and surfaced so the caller (daemon_apply) fails the commit closed,
-// mirroring the #4956 startup aggregation and the #4901 retain-on-failed-delete
-// discipline.
-// Successful live renames are returned as old-name -> new-name mappings so
-// daemon apply can preserve any outstanding former-RETH restoration identity.
-func teardownUnmappedManaged(dm *config.DeviceMapConfig, protected map[string]bool) (map[string]string, error) {
-	if !dm.Active() || dm.EffectiveUnmappedPolicy() != config.DeviceMapPolicyLeaveAlone {
-		return nil, nil
+// markers on a genuine failure, also surfacing those target names in
+// result.retained so Step 2.5 networkd.ApplyWithPreserved does not sweep the
+// retry debt away (#19414). When the rename-back of a live device fails
+// (EBUSY / name collision / AF_XDP worker-join refusal) or no predictable name
+// can be resolved for a device still wearing an xpf name, the
+// `10-xpf-<name>.link` marker and its matching `.network` are KEPT. The
+// markers are reclaimed ONLY when the rename-back SUCCEEDED, when the live
+// device already wears its host-predictable name (e.g. a previously configured
+// kernel-named NIC such as enp8s0 that was unconfigured, #19414), or when no
+// live device wears the name (already torn down / never present — an idempotent
+// no-op that reclaims any leftover files without error).
+//
+// beforeCycle, when non-nil, is invoked synchronously and lazily once before
+// the first live renameInterfaceFn call so callers can stop AF_XDP workers via
+// PrepareLinkCycle (#5103/#19414). If beforeCycle returns an error, no live
+// rename runs and durable markers are retained.
+func teardownUnmappedManaged(
+	cfg *config.Config,
+	protected map[string]bool,
+	beforeCycle func() error,
+) (deviceMapTeardownResult, error) {
+	var res deviceMapTeardownResult
+	if cfg == nil {
+		return res, nil
 	}
-	desiredNames := make(map[string]bool)
+	dm := cfg.Chassis.DeviceMap
+	if !dm.Active() || dm.EffectiveUnmappedPolicy() != config.DeviceMapPolicyLeaveAlone {
+		return res, nil
+	}
+	desiredNames := make(map[string]bool, len(dm.Entries))
 	for _, e := range dm.Entries {
 		desiredNames[config.LinuxIfName(e.LogicalName)] = true
 	}
+	configuredNames := configuredNamesForDeviceMapTeardown(cfg)
 
 	entries, err := os.ReadDir(linkDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil // no link dir → nothing was ever managed → no-op
+			return res, nil // no link dir → nothing was ever managed → no-op
 		}
-		return nil, fmt.Errorf("device-map teardown: read link dir: %w", err)
+		return res, fmt.Errorf("device-map teardown: read link dir: %w", err)
 	}
 	reloaded := false
-	var renamedNames map[string]string
+	cyclePrepared := false
+	var cyclePrepareErr error
 	var teardownErrs []error
 	for _, fe := range entries {
 		fname := fe.Name()
@@ -914,26 +1039,62 @@ func teardownUnmappedManaged(dm *config.DeviceMapConfig, protected map[string]bo
 				"(kept managed to preserve the management lifeline)", "name", target)
 			continue
 		}
-		// A previously-managed NIC is no longer mapped. If a live device is
-		// still wearing this xpf name, restore it to its predictable host name
-		// FIRST — and only reclaim the durable markers when that succeeds.
+		// #19414: NEVER live-rename or strip durable markers for an interface
+		// that is still configured or referenced by cfg (data ports, HA control
+		// link em0, fabric parents, or unmapped kernel-named NICs like enp8s0).
+		// rt.ApplyConfig just programmed it and networkd.Apply follows right
+		// behind with its managed unit.
+		if configuredNames[target] {
+			slog.Info("device-map teardown: skipping configured interface left unmapped "+
+				"(kept intact while actively configured)", "name", target)
+			continue
+		}
+		// A previously-managed, now-unmapped and unconfigured NIC. If a live
+		// device is still wearing this xpf name, restore it to its predictable
+		// host name FIRST — and only reclaim the durable markers when that
+		// succeeds (or when it already wears its predictable host name).
 		predictable, live := teardownRestoreTargetFn(target)
 		renameOK := true // no live device to rename → safe to reclaim files
 		switch {
 		case !live:
 			// Already renamed back / never present. Nothing to restore; fall
 			// through to the (idempotent) marker reclaim below.
-		case predictable == "" || predictable == target:
-			// A live device still wears the xpf name but no distinct
-			// predictable name is resolvable. Dropping management now would
-			// strand the device under the wrong name AND destroy the retry
-			// debt. RETAIN the markers and fail closed (#5309).
+		case predictable == "":
+			// A live device still wears the xpf name but no predictable name
+			// is resolvable. Dropping management now would strand the device
+			// under the wrong name AND destroy the retry debt. RETAIN the
+			// markers and fail closed (#5309).
 			renameOK = false
 			slog.Warn("device-map teardown: no predictable name to restore unmapped NIC; "+
 				"retaining durable state for retry (fail-closed)", "name", target)
 			teardownErrs = append(teardownErrs,
 				fmt.Errorf("no predictable name to restore unmapped NIC %q", target))
+		case predictable == target:
+			// #19414: the live device ALREADY wears its host-predictable name
+			// (e.g. a previously-configured kernel-named NIC such as enp8s0
+			// whose interface config was removed). No live rename is needed;
+			// reclaim the stale xpf markers below.
+			slog.Info("device-map teardown: unmapped NIC already wears its host-predictable "+
+				"name; reclaiming stale xpf markers without live rename", "name", target)
 		default:
+			// #5103/#19414: join AF_XDP workers before any live link DOWN/UP
+			// rename. If PrepareLinkCycle fails, skip the rename and retain
+			// durable markers so the commit fails closed for retry.
+			if beforeCycle != nil && !cyclePrepared {
+				cyclePrepared = true
+				cyclePrepareErr = beforeCycle()
+			}
+			if cyclePrepareErr != nil {
+				renameOK = false
+				slog.Warn("device-map teardown: AF_XDP worker join failed before rename-back; "+
+					"skipping live rename and retaining durable state for retry (fail-closed)",
+					"name", target, "to", predictable, "err", cyclePrepareErr)
+				teardownErrs = append(teardownErrs,
+					fmt.Errorf("prepare link cycle before rename-back %s -> %s: %w",
+						target, predictable, cyclePrepareErr))
+				break
+			}
+			res.cycled = true
 			err := renameInterfaceFn(target, predictable)
 			renameCompleted := err == nil
 			if err != nil {
@@ -954,18 +1115,22 @@ func teardownUnmappedManaged(dm *config.DeviceMapConfig, protected map[string]bo
 					"from", target, "to", predictable)
 			}
 			if renameCompleted {
-				if renamedNames == nil {
-					renamedNames = make(map[string]string)
+				if res.renamed == nil {
+					res.renamed = make(map[string]string)
 				}
-				renamedNames[target] = predictable
+				res.renamed[target] = predictable
 				reloaded = true
 			}
 		}
 		// Retire the managed markers only after the name change completed (or
-		// there was no live device). A typed post-rename link-up error still
-		// returns below, but keeping the stale OriginalName= rule would rename
-		// this host interface back to the removed logical name on reboot.
+		// there was no live device / device already wore its predictable name).
+		// On failure, record target in res.retained so Step 2.5 networkd.Apply
+		// does not sweep the retry-debt markers away (#5309/#19414).
 		if !renameOK {
+			if res.retained == nil {
+				res.retained = make(map[string]bool)
+			}
+			res.retained[target] = true
 			continue
 		}
 		if err := os.Remove(filepath.Join(linkDir, fname)); err == nil {
@@ -985,10 +1150,10 @@ func teardownUnmappedManaged(dm *config.DeviceMapConfig, protected map[string]bo
 		}
 	}
 	if len(teardownErrs) > 0 {
-		return renamedNames, fmt.Errorf("device-map teardown: %d step(s) failed: %w",
+		return res, fmt.Errorf("device-map teardown: %d step(s) failed: %w",
 			len(teardownErrs), errors.Join(teardownErrs...))
 	}
-	return renamedNames, nil
+	return res, nil
 }
 
 // teardownRestoreTarget resolves the rename-back target for the

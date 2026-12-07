@@ -372,6 +372,7 @@ func TestFormerRethRestoreFollowsDeviceMapTeardownRename17890(t *testing.T) {
 	dir := withTempLinkDir(t)
 	f := installFormerFixture16860(t)
 	d := twoMemberRethDaemon(t, &leaseTracingLinkController{})
+	d.deviceMapNamingConverged.Store(true)
 	if err := d.applyConfigLocked(context.Background(), formerOnlyMemberConfig17890("ge-0/0/1")); err != nil {
 		t.Fatalf("apply1: %v", err)
 	}

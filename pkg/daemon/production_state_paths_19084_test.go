@@ -78,6 +78,7 @@ func currentRedirectedProductionPaths19084() map[string]string {
 		"applianceMarkerFile":                    applianceMarkerFile,
 		"sshdPAMCommonAuthPath":                  sshdPAMCommonAuthPath,
 		"hostnamePath":                           hostnamePath,
+		"bootNamingModeMarkerPath":               bootNamingModeMarkerPath,
 		"api.defaultTLSSelfSignedDir":            api.DefaultTLSSelfSignedDirForTesting(),
 	}
 	for name, p := range cluster.StateDirPathsForTesting() {
