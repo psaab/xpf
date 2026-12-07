@@ -347,22 +347,16 @@ func formatNodeKeyPath(n *Node) string {
 			}
 		}
 		omitBrackets := hasQuotedKeyword && allMembersSafe
-		if !omitBrackets {
-			parts = append(parts, "[")
-		}
-		for j := i; j < run; j++ {
-			if omitBrackets {
+		if omitBrackets {
+			for j := i; j < run; j++ {
 				if keyNeedsAuthoredQuote(n, j) {
 					parts = append(parts, `"`+keyEscaper.Replace(n.Keys[j])+`"`)
 				} else {
 					parts = append(parts, quoteKey(n.Keys[j]))
 				}
-			} else {
-				parts = append(parts, bracketedLeafKey(n, j))
 			}
-		}
-		if !omitBrackets {
-			parts = append(parts, "]")
+		} else {
+			parts = appendBracketedLeafRun(parts, n, i, run)
 		}
 		i = run
 	}

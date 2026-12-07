@@ -252,9 +252,10 @@ func (n *Node) QuotedKeyPath() string {
 }
 
 // quotedLeafKeyPath renders a leaf known to carry bracket provenance,
-// wrapping each maximal bracketed run in `[ ... ]` so a re-parse records
-// the same KeysBracketed mask. Keys outside a run render exactly as
-// QuotedKeyPath renders them.
+// wrapping each maximal bracketed run in `[ ... ]` (or `[] <k>` for
+// gap-loss survivors containing mid-token brackets) so a re-parse records
+// the same Keys and KeysBracketed mask. Keys outside a run render exactly
+// as QuotedKeyPath renders them.
 func (n *Node) quotedLeafKeyPath() string {
 	parts := make([]string, 0, len(n.Keys)+2)
 	for i := 0; i < len(n.Keys); {
@@ -271,37 +272,102 @@ func (n *Node) quotedLeafKeyPath() string {
 		for run < len(n.Keys) && n.KeyBracketed(run) {
 			run++
 		}
-		parts = append(parts, "[")
-		for j := i; j < run; j++ {
-			parts = append(parts, bracketedLeafKey(n, j))
-		}
-		parts = append(parts, "]")
+		parts = appendBracketedLeafRun(parts, n, i, run)
 		i = run
 	}
 	return strings.Join(parts, " ")
+}
+
+// appendBracketedLeafRun appends the rendered tokens for a maximal bracketed
+// key run n.Keys[start:end] to parts. Normal keys (bareKeySafe, authored-quoted,
+// or fallback-quoted) are grouped inside `[ ... ]`. Unquoted #16530 gap-loss
+// survivors containing mid-token bracket bytes (bracketedGapLossBareSafe) are
+// emitted outside `[ ... ]` with a leading tokenless pair (`[] <k>`) so
+// re-parsing scans them at bracket depth 0 as one exact unquoted
+// TokenIdentifier with KeysBracketed set — avoiding the token splitting and
+// premature bracket closing that occurs at bracket depth 1.
+func appendBracketedLeafRun(parts []string, n *Node, start, end int) []string {
+	inBracket := false
+	for j := start; j < end; j++ {
+		k := n.Keys[j]
+		if !n.KeyQuoted(j) && !bareKeySafe(k) && bracketedGapLossBareSafe(k) {
+			if inBracket {
+				parts = append(parts, "]")
+				inBracket = false
+			}
+			parts = append(parts, "[]", k)
+			continue
+		}
+		if !inBracket {
+			parts = append(parts, "[")
+			inBracket = true
+		}
+		parts = append(parts, bracketedLeafKey(n, j))
+	}
+	if inBracket {
+		parts = append(parts, "]")
+	}
+	return parts
 }
 
 // bracketedLeafKey renders one key inside a re-emitted `[ ... ]` group.
 // An authored-quoted key stays quoted — the quotes are what make a
 // bracketed value faithful text rather than list sugar, and dropping
 // them would flip a quoted control (`[ "65000" ]`, accepted) into the
-// unquoted form the #9881 gate rejects. An unquoted key is emitted
-// verbatim: it was lexed as one bare token, and quoteKey would wrap
-// tokens containing bracket characters (`0-9]+`, a gap-loss survivor)
-// in quotes, which re-parse as quoted and defeat the bracket bit this
-// rendering exists to preserve. A key that cannot appear as one bare
-// token at all (whitespace or a delimiter — only a hand-built node can
-// carry one) falls back to quoteKey so the token itself survives, at
-// the cost of the flag.
+// unquoted form the #9881 gate rejects. An unquoted key inside `[ ... ]`
+// is emitted bare strictly when bareKeySafe accepts it (via quoteKey —
+// enforcing the #6523/#19443 contract against empty strings, comment
+// introducers, non-ident characters including `[`/`]`, and parserMarkers
+// such as `inactive:`). Safe #16530 gap-loss survivors containing
+// mid-token brackets are emitted outside `[ ... ]` by appendBracketedLeafRun.
 func bracketedLeafKey(n *Node, i int) string {
 	k := n.Keys[i]
 	if n.KeyQuoted(i) {
 		return `"` + keyEscaper.Replace(k) + `"`
 	}
-	if strings.ContainsAny(k, " \t\r\n\";{}") {
-		return quoteKey(k)
+	return quoteKey(k)
+}
+
+// bracketedGapLossBareSafe reports whether a non-bareKeySafe unquoted
+// key is a safe #16530 gap-loss survivor containing mid-token bracket
+// bytes (such as `0-9]+` from `as-path AP1 []0-9]+;`). Such tokens are
+// emitted outside `[ ... ]` as `[] <k>` where the lexer scans `<k>` at
+// bracket depth 0, so `<k>` must start with an identifier byte, contain
+// only identifier bytes plus at least one '[' or ']', re-lex at depth 0
+// into exactly one TokenIdentifier equal to `<k>` followed by EOF with
+// bracketDepth == 0, and not match any parserMarkers entry.
+func bracketedGapLossBareSafe(s string) bool {
+	if s == "" || !isIdentChar(s[0]) {
+		return false
 	}
-	return k
+	hasBracket := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '[' || ch == ']' {
+			hasBracket = true
+			continue
+		}
+		if !isIdentChar(ch) {
+			return false
+		}
+	}
+	if !hasBracket {
+		return false
+	}
+	l := NewLexer(s)
+	tok := l.Next()
+	if tok.Type != TokenIdentifier || tok.Value != s {
+		return false
+	}
+	if l.Next().Type != TokenEOF || l.bracketDepth != 0 {
+		return false
+	}
+	for _, marker := range parserMarkers {
+		if s == marker {
+			return false
+		}
+	}
+	return true
 }
 
 // keyNeedsAuthoredQuote reports whether key i must be re-emitted QUOTED to
