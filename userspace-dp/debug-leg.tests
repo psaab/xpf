@@ -3053,11 +3053,15 @@ xpf-userspace-dp	nat64::tests::write_v6_to_v4_into_byte_identical_to_vec_transla
 xpf-userspace-dp	nat64::tests::write_v6_to_v4_into_writes_caller_buffer_without_realloc
 xpf-userspace-dp	nat::allocator::tests_deterministic_vectors_17124::deterministic_nat_vectors_fixture_17124
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::collision_requeue_keeps_dedup_bit_16035
+xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::keyed_probe_racy_bit_set_between_load_and_cas_advances_19406
+xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::keyed_probe_word_skip_bounds_and_no_occupied_excluded_19406
+xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::keyed_probe_wraparound_and_non_aligned_boundaries_19406
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::occupancy_recycle_ring_size_and_direct_push_o1_19245
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::occupancy_seam_claims_fresh_then_recycles_fifo_16135
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::occupancy_seam_port_of_rejects_out_of_range_16135
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::occupancy_seam_reserve_and_block_probe_16135
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::repeat_free_refreshes_quarantine_stamp_16035
+xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::small_pool_quarantine_mask_o_range_and_exclusion_19406
 xpf-userspace-dp	nat::source::synced::tests::failed_owner_transfer_keeps_incumbent_hold_17683
 xpf-userspace-dp	nat::tests_15948::deterministic_v6_active_bib_not_in_expiry_index_15948
 xpf-userspace-dp	nat::tests_15948::idle_lease_merge_refuses_idle_pat_contended_15948
@@ -3085,6 +3089,8 @@ xpf-userspace-dp	nat::tests_16035::tiny_pool_udp_freed_port_quarantined_16035
 xpf-userspace-dp	nat::tests_19245::default_large_pool_warm_all_ports_zero_ring_tokens_and_o1_free_19245
 xpf-userspace-dp	nat::tests_19245::large_pool_det_to_pat_flip_reclaims_without_ring_tokens_19245
 xpf-userspace-dp	nat::tests_19245::small_pool_quarantine_boundary_and_o1_repeat_free_19245
+xpf-userspace-dp	nat::tests_19406::pat_allocator_256_small_pool_quarantine_o_range_19406
+xpf-userspace-dp	nat::tests_19406::pat_allocator_64512_95_and_99_pct_word_skip_bounds_19406
 xpf-userspace-dp	nat::tests_addr_only_index_13690::address_only_roundrobin_records_selected_addr_index_v4_13690
 xpf-userspace-dp	nat::tests_addr_only_index_13690::address_only_roundrobin_records_selected_addr_index_v6_13690
 xpf-userspace-dp	nat::tests_addr_only_persistent_idle_14671::idle_persistent_address_only_blocks_duplicate_wire_persistent_14671

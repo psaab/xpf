@@ -3554,12 +3554,13 @@ impl PortAllocator {
         }
     }
 
-    /// Test-only: `claim_in_block` attempt accounting for pool address
-    /// `addr_index` since construction: (bitmap words loaded, `claim_offset`
-    /// attempts). The seam that makes the #9902 word-skip MEASURABLE — the
-    /// return value (first-free port) is identical with or without it. Use
-    /// `debug_seed_owner` to prepare dense-prefix fixtures: it sets bits
-    /// without touching these counters, so one measured allocation reads exact.
+    /// Test-only: `claim_in_block` and `claim_seeded_filtered_at` attempt
+    /// accounting for pool address `addr_index` since construction: (bitmap
+    /// words loaded, `claim_offset` attempts). The seam that makes the #9902
+    /// and #19406 word-skips MEASURABLE — the claimed port is identical with
+    /// or without it. Use `debug_seed_owner` to prepare dense fixtures: it
+    /// sets bits without touching these counters, so one measured allocation
+    /// reads exact.
     #[cfg(test)]
     pub(super) fn debug_probe_attempts(&self, addr_index: usize) -> (u64, u64) {
         match self.shared.occupancy.get(addr_index) {
@@ -3568,6 +3569,17 @@ impl PortAllocator {
                 occ.probe_claim_rmws.load(Ordering::Relaxed),
             ),
             None => (0, 0),
+        }
+    }
+
+    /// Test-only: small-pool quarantine stamp check counter for pool address
+    /// `addr_index` since construction (#19406). Pins O(range) total checks
+    /// instead of O(range * ring) per-offset queue scans.
+    #[cfg(test)]
+    pub(super) fn debug_probe_quarantine_checks(&self, addr_index: usize) -> u64 {
+        match self.shared.occupancy.get(addr_index) {
+            Some(occ) => occ.probe_quarantine_checks.load(Ordering::Relaxed),
+            None => 0,
         }
     }
 

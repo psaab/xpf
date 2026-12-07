@@ -13,7 +13,10 @@
 //! these at compile time; changing FIFO/atomic behaviour breaks them at
 //! run time.
 
-use super::occupancy::{AddressOccupancy, RecycleRing, SMALL_POOL_QUARANTINE_MAX_RANGE};
+use super::occupancy::{
+    AddressOccupancy, RecycleRing, SMALL_POOL_QUARANTINE_MAX_RANGE, pat_keyed_offset,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[test]
 fn occupancy_seam_claims_fresh_then_recycles_fifo_16135() {
@@ -235,4 +238,568 @@ fn occupancy_recycle_ring_size_and_direct_push_o1_19245() {
     // Claiming clears the port's quarantine stamp so an immediately following
     // unpublished free (stamp 0) cannot inherit a stale quarantine window.
     assert!(!small.port_quarantined(reclaimed, T0 + 30_000_000_000));
+}
+
+/// Find a key whose `pat_keyed_offset(secret, key, range)` equals `target`.
+fn find_key_for_start(secret: u64, range: u32, target: u32) -> u64 {
+    for k in 0..10_000_000u64 {
+        if pat_keyed_offset(secret, k, range) == target {
+            return k;
+        }
+    }
+    panic!("failed to find key hitting start={target} for range={range}");
+}
+
+/// #19406: on a 64,512-port address at 95% and 99% occupancy, the keyed PAT
+/// fresh-port probe must word-skip occupied runs in O(L/64) Acquire loads,
+/// issue at most 1 `claim_offset` (`fetch_or`) RMW (<= 2 mean/worst-case
+/// single-threaded = 1), and NEVER invoke `excluded(offset)` on already-
+/// occupied offsets.
+///
+/// FAIL-ON-REVERT: restoring the per-offset `for i in 0..self.range` loop
+/// calls `excluded(offset)` and `claim_offset` on every occupied offset,
+/// pushing RMWs and excluded calls from 1 to ~L (hundreds/thousands).
+#[test]
+fn keyed_probe_word_skip_bounds_and_no_occupied_excluded_19406() {
+    const RANGE: u32 = 64_512;
+    const PORT_LOW: u16 = 1024;
+    const SECRET: u64 = 0x1940_6000_0001;
+
+    // 1) Deterministic dense-run fixture: L occupied ports immediately from
+    // `start`, wrapping past the end of the bitmap.
+    for &(occ_pct, run_len) in &[(95u32, 61_286u32), (99u32, 63_866u32)] {
+        let occ = AddressOccupancy::new(PORT_LOW, RANGE);
+        let key = 42u64 + u64::from(occ_pct);
+        let start = pat_keyed_offset(SECRET, key, RANGE);
+        for i in 0..run_len {
+            let off = (start + i) % RANGE;
+            assert!(occ.reserve(PORT_LOW + off as u16));
+        }
+        let expected_off = (start + run_len) % RANGE;
+        let excluded_calls = AtomicU64::new(0);
+        let excluded_hit_occupied = AtomicBool::new(false);
+        let claimed = occ
+            .claim_seeded_filtered_at(
+                key,
+                SECRET,
+                &|off| {
+                    excluded_calls.fetch_add(1, Ordering::Relaxed);
+                    if occ.is_occupied(off) {
+                        excluded_hit_occupied.store(true, Ordering::Relaxed);
+                    }
+                    false
+                },
+                T0,
+            )
+            .expect("must find free port after dense occupied run");
+        assert_eq!(claimed, PORT_LOW + expected_off as u16);
+        let loads = occ.probe_word_loads.load(Ordering::Relaxed);
+        let rmws = occ.probe_claim_rmws.load(Ordering::Relaxed);
+        let max_loads = u64::from(run_len.div_ceil(64)) + 1;
+        assert_eq!(
+            rmws, 1,
+            "{occ_pct}% dense run (L={run_len}): expected exactly 1 claim RMW, got {rmws}"
+        );
+        assert!(
+            loads <= max_loads && loads >= u64::from(run_len / 64),
+            "{occ_pct}% dense run (L={run_len}): word loads {loads} outside [{}..={max_loads}]",
+            run_len / 64
+        );
+        assert!(
+            !excluded_hit_occupied.load(Ordering::Relaxed),
+            "{occ_pct}% dense run: excluded() must NEVER be called on occupied offsets"
+        );
+        assert_eq!(
+            excluded_calls.load(Ordering::Relaxed),
+            1,
+            "{occ_pct}% dense run: excluded() must run only on the candidate free offset"
+        );
+    }
+
+    // 2) Pseudo-random 95% and 99% occupancy across 64 distinct keys: assert
+    // mean and worst-case single-threaded RMWs == 1 (<= 2), per-claim word
+    // loads <= ceil(L/64) + 1, and zero `excluded` invocations on occupied bits.
+    for &occ_pct in &[95u32, 99u32] {
+        let occ = AddressOccupancy::new(PORT_LOW, RANGE);
+        let target_occupied = (u64::from(RANGE) * u64::from(occ_pct) / 100) as usize;
+        // Deterministic stride fills a well-mixed subset without touching probe counters.
+        let mut occupied_bitmap = vec![false; RANGE as usize];
+        let mut idx = 0usize;
+        for _ in 0..target_occupied {
+            while occupied_bitmap[idx] {
+                idx = (idx + 1) % RANGE as usize;
+            }
+            occupied_bitmap[idx] = true;
+            assert!(occ.reserve(PORT_LOW + idx as u16));
+            idx = (idx + 997) % RANGE as usize;
+        }
+        assert_eq!(occ.occupied_count(), target_occupied);
+
+        let mut total_rmws = 0u64;
+        for k in 0..64u64 {
+            let start = pat_keyed_offset(SECRET, k, RANGE);
+            // Compute exact occupied prefix length L before the first free offset.
+            let mut run_l = 0u32;
+            while occupied_bitmap[((start + run_l) % RANGE) as usize] {
+                run_l += 1;
+            }
+            let expected_off = (start + run_l) % RANGE;
+            let loads_before = occ.probe_word_loads.load(Ordering::Relaxed);
+            let rmws_before = occ.probe_claim_rmws.load(Ordering::Relaxed);
+            let ex_calls = AtomicU64::new(0);
+            let ex_on_occ = AtomicBool::new(false);
+            let port = occ
+                .claim_seeded_filtered_at(
+                    k,
+                    SECRET,
+                    &|off| {
+                        ex_calls.fetch_add(1, Ordering::Relaxed);
+                        if occupied_bitmap[off as usize] {
+                            ex_on_occ.store(true, Ordering::Relaxed);
+                        }
+                        false
+                    },
+                    T0,
+                )
+                .expect("free port exists");
+            assert_eq!(port, PORT_LOW + expected_off as u16);
+            let loads = occ.probe_word_loads.load(Ordering::Relaxed) - loads_before;
+            let rmws = occ.probe_claim_rmws.load(Ordering::Relaxed) - rmws_before;
+            total_rmws += rmws;
+            assert_eq!(
+                rmws, 1,
+                "{occ_pct}% random k={k} (L={run_l}): expected 1 RMW, got {rmws}"
+            );
+            assert!(
+                loads <= u64::from(run_l.div_ceil(64)) + 1,
+                "{occ_pct}% random k={k} (L={run_l}): word loads {loads} exceeded ceil(L/64)+1"
+            );
+            assert!(
+                !ex_on_occ.load(Ordering::Relaxed),
+                "{occ_pct}% random k={k}: excluded() called on occupied offset"
+            );
+            assert_eq!(ex_calls.load(Ordering::Relaxed), 1);
+            // Release back without touching probe counters to keep occupancy constant.
+            assert!(occ.free_no_recycle(port));
+        }
+        assert!(
+            total_rmws <= 64 * 2,
+            "{occ_pct}% random: mean RMWs must stay <= 2"
+        );
+    }
+}
+
+/// #19406: wrap-around and non-64-aligned edge masks across small and large
+/// ranges (`range` = 1, 65, 100, 256, 257, 64_512): mid-word `start`, `start`
+/// at bit 0 / bit 63 / `range - 1`, single free bit just before `start`
+/// forcing full wrap, exact circular order when multiple free bits exist, and
+/// all-free-bits-excluded returning `None` with zero RMWs.
+#[test]
+fn keyed_probe_wraparound_and_non_aligned_boundaries_19406() {
+    const PORT_LOW: u16 = 1024;
+    const SECRET: u64 = 0x1940_6000_0002;
+
+    let cases: &[(u32, &[u32])] = &[
+        (1, &[0]),
+        (65, &[0, 31, 63, 64]),
+        (100, &[0, 37, 63, 64, 99]),
+        (256, &[0, 63, 64, 130, 255]),
+        (257, &[0, 63, 64, 255, 256]),
+        (64_512, &[0, 63, 64, 32_005, 64_511]),
+    ];
+
+    for &(range, starts) in cases {
+        let nwords = (range as usize).div_ceil(64) as u64;
+        for &start in starts {
+            let key = find_key_for_start(SECRET, range, start);
+            // (a) Single free bit right before `start`: forces full wrap.
+            let sole_free = (start + range - 1) % range;
+            let occ = AddressOccupancy::new(PORT_LOW, range);
+            for off in 0..range {
+                if off != sole_free {
+                    assert!(occ.reserve(PORT_LOW + off as u16));
+                }
+            }
+            let ex_calls = AtomicU64::new(0);
+            let got = occ.claim_seeded_filtered_at(
+                key,
+                SECRET,
+                &|off| {
+                    assert_eq!(
+                        off, sole_free,
+                        "range={range} start={start}: excluded called on occupied offset {off}"
+                    );
+                    ex_calls.fetch_add(1, Ordering::Relaxed);
+                    false
+                },
+                T0,
+            );
+            assert_eq!(
+                got,
+                Some(PORT_LOW + sole_free as u16),
+                "range={range} start={start}: full-wrap claim must find sole_free={sole_free}"
+            );
+            assert_eq!(occ.probe_claim_rmws.load(Ordering::Relaxed), 1);
+            let loads = occ.probe_word_loads.load(Ordering::Relaxed);
+            // Full wrap loads every word at most once, plus at most 1 reload of
+            // `start`'s split word when `start % 64 != 0`.
+            assert!(
+                loads <= nwords + 1,
+                "range={range} start={start}: full-wrap loads {loads} > nwords+1 ({})",
+                nwords + 1
+            );
+            assert_eq!(ex_calls.load(Ordering::Relaxed), 1);
+
+            // (b) Exact circular order: when two bits are free (one before
+            // `start`, one after `start`), the earlier circular one wins.
+            if range >= 3 {
+                let first_free = (start + 1) % range;
+                let second_free = (start + range - 1) % range;
+                let occ2 = AddressOccupancy::new(PORT_LOW, range);
+                for off in 0..range {
+                    if off != first_free && off != second_free {
+                        assert!(occ2.reserve(PORT_LOW + off as u16));
+                    }
+                }
+                let claimed = occ2
+                    .claim_seeded_filtered_at(key, SECRET, &|_| false, T0)
+                    .expect("two free bits");
+                assert_eq!(
+                    claimed,
+                    PORT_LOW + first_free as u16,
+                    "range={range} start={start}: must claim first free in wrap order"
+                );
+            }
+
+            // (c) All free bits excluded: returns None, 0 claim RMWs, excluded
+            // invoked ONLY on free bits.
+            let occ3 = AddressOccupancy::new(PORT_LOW, range);
+            for off in 0..range {
+                if off != sole_free && off != start {
+                    assert!(occ3.reserve(PORT_LOW + off as u16));
+                }
+            }
+            let expected_free = if sole_free == start { 1u64 } else { 2u64 };
+            let ex_all = AtomicU64::new(0);
+            let res = occ3.claim_seeded_filtered_at(
+                key,
+                SECRET,
+                &|off| {
+                    assert!(
+                        off == sole_free || off == start,
+                        "range={range} start={start}: excluded called on occupied {off}"
+                    );
+                    ex_all.fetch_add(1, Ordering::Relaxed);
+                    true
+                },
+                T0,
+            );
+            assert_eq!(res, None, "range={range} start={start}: all free excluded");
+            assert_eq!(occ3.probe_claim_rmws.load(Ordering::Relaxed), 0);
+            assert_eq!(ex_all.load(Ordering::Relaxed), expected_free);
+        }
+    }
+}
+
+/// #19406: deterministic race simulation where another claimer sets the target
+/// bit between `words[w].load(Acquire)` and `claim_offset` (`fetch_or`). The
+/// word-skip loop must advance cleanly without infinite-looping and claim the
+/// next free bit (both same-word and cross-word, large and small ranges), or
+/// exit cleanly with `None` if the racer took the last free port.
+#[test]
+fn keyed_probe_racy_bit_set_between_load_and_cas_advances_19406() {
+    const PORT_LOW: u16 = 1024;
+    const SECRET: u64 = 0x1940_6000_0003;
+
+    for &range in &[64u32, 1024u32] {
+        let start = 5u32;
+        let key = find_key_for_start(SECRET, range, start);
+
+        // (a) Same-word race: offsets 7 and 20 free; racer steals 7 inside
+        // `excluded(7)` (after `load(Acquire)` saw 7 free, before `fetch_or`).
+        let occ = AddressOccupancy::new(PORT_LOW, range);
+        for off in 0..range {
+            if off != 7 && off != 20 {
+                assert!(occ.reserve(PORT_LOW + off as u16));
+            }
+        }
+        let raced = AtomicBool::new(false);
+        let claimed = occ
+            .claim_seeded_filtered_at(
+                key,
+                SECRET,
+                &|off| {
+                    if off == 7 && !raced.swap(true, Ordering::Relaxed) {
+                        assert!(occ.reserve(PORT_LOW + 7));
+                    }
+                    false
+                },
+                T0,
+            )
+            .expect("must advance past lost CAS to second free bit");
+        assert_eq!(claimed, PORT_LOW + 20);
+        assert_eq!(occ.probe_claim_rmws.load(Ordering::Relaxed), 2);
+        assert_eq!(occ.occupied_count(), range as usize);
+
+        // (b) Cross-word wrap race: only offsets 7 (word 0) and 2 (wrap-around
+        // before start) are free; racer steals 7, claimer must wrap and claim 2.
+        let occ2 = AddressOccupancy::new(PORT_LOW, range);
+        for off in 0..range {
+            if off != 7 && off != 2 {
+                assert!(occ2.reserve(PORT_LOW + off as u16));
+            }
+        }
+        let raced2 = AtomicBool::new(false);
+        let claimed2 = occ2
+            .claim_seeded_filtered_at(
+                key,
+                SECRET,
+                &|off| {
+                    if off == 7 && !raced2.swap(true, Ordering::Relaxed) {
+                        assert!(occ2.reserve(PORT_LOW + 7));
+                    }
+                    false
+                },
+                T0,
+            )
+            .expect("must wrap and claim offset 2 after losing CAS on offset 7");
+        assert_eq!(claimed2, PORT_LOW + 2);
+        assert_eq!(occ2.probe_claim_rmws.load(Ordering::Relaxed), 2);
+
+        // (c) Last-free-bit race: only offset 7 is free; racer steals it,
+        // `occupied == range` fast-exits cleanly with `None`.
+        let occ3 = AddressOccupancy::new(PORT_LOW, range);
+        for off in 0..range {
+            if off != 7 {
+                assert!(occ3.reserve(PORT_LOW + off as u16));
+            }
+        }
+        let raced3 = AtomicBool::new(false);
+        let res = occ3.claim_seeded_filtered_at(
+            key,
+            SECRET,
+            &|off| {
+                if off == 7 && !raced3.swap(true, Ordering::Relaxed) {
+                    assert!(occ3.reserve(PORT_LOW + 7));
+                }
+                false
+            },
+            T0,
+        );
+        assert_eq!(res, None, "raced last bit must terminate cleanly with None");
+        assert_eq!(occ3.probe_claim_rmws.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// #19406: 256-port small-range quarantine fixture verifying:
+/// 1. O(range) quarantine checks (not O(range * ring) = 65,536) via stack
+///    `[u64; 4]` bitmask ORed directly into each 64-bit bitmap word.
+/// 2. Unquarantined free port is claimed over 255 quarantined ports with <= 5
+///    word loads, 1 RMW, and <= 2 recycle mutex locks.
+/// 3. All 256 quarantined returns `None` (#16035 hard quarantine — quarantined
+///    ports are never claimed inside the window) with O(range) checks and 0 RMWs.
+/// 4. Excluding the sole unquarantined port returns `None` (excluded respected;
+///    quarantined ports still refused).
+/// 5. Concurrent unstamped free between keyed probe and recycled phase still
+///    evaluates `excluded(offset)` unlocked (`evaluated_mask` + `unevaluated_free`
+///    fallback), never claiming an excluded port and cleanly claiming an allowed
+///    one.
+#[test]
+fn small_pool_quarantine_mask_o_range_and_exclusion_19406() {
+    const RANGE: u32 = SMALL_POOL_QUARANTINE_MAX_RANGE;
+    const PORT_LOW: u16 = 1024;
+    const SECRET: u64 = 0x1940_6000_0004;
+
+    // Fixture 1: 255 quarantined + 1 unquarantined free (offset 200).
+    let occ = AddressOccupancy::new(PORT_LOW, RANGE);
+    for off in 0..RANGE {
+        let port = PORT_LOW + off as u16;
+        assert!(occ.reserve(port));
+        if off == 200 {
+            // Unpublished rollback / unstamped free: NOT quarantined.
+            assert!(occ.free_recycle_at(port, 0));
+        } else {
+            assert!(occ.free_recycle_at(port, T0));
+        }
+    }
+    let key = find_key_for_start(SECRET, RANGE, 10);
+    let locks_before = occ.recycle_lock_acquisitions.load(Ordering::Relaxed);
+    let ex_calls = AtomicU64::new(0);
+    let claimed = occ
+        .claim_seeded_filtered_at(
+            key,
+            SECRET,
+            &|_| {
+                ex_calls.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            T0 + 1,
+        )
+        .expect("must claim the sole unquarantined free port");
+    assert_eq!(claimed, PORT_LOW + 200);
+    assert_eq!(occ.probe_claim_rmws.load(Ordering::Relaxed), 1);
+    assert!(occ.probe_word_loads.load(Ordering::Relaxed) <= 5);
+    assert!(
+        occ.probe_quarantine_checks.load(Ordering::Relaxed) <= u64::from(RANGE) + 2,
+        "quarantine checks must be O(range), got {}",
+        occ.probe_quarantine_checks.load(Ordering::Relaxed)
+    );
+    assert!(
+        occ.recycle_lock_acquisitions.load(Ordering::Relaxed) - locks_before <= 2,
+        "small-pool probe must lock recycle at most twice (mask build + claim)"
+    );
+    assert!(
+        ex_calls.load(Ordering::Relaxed) <= 2,
+        "masked quarantined bits must not invoke excluded(), got {} calls",
+        ex_calls.load(Ordering::Relaxed)
+    );
+
+    // Fixture 2: all 256 quarantined -> returns None (#16035 hard quarantine)
+    // with O(range) total quarantine checks, 0 RMWs, <= 1 excluded() call.
+    assert!(occ.free_recycle_at(PORT_LOW + 200, T0));
+    let loads_b = occ.probe_word_loads.load(Ordering::Relaxed);
+    let rmws_b = occ.probe_claim_rmws.load(Ordering::Relaxed);
+    let qchecks_b = occ.probe_quarantine_checks.load(Ordering::Relaxed);
+    let locks_b = occ.recycle_lock_acquisitions.load(Ordering::Relaxed);
+    let ex_all_q = AtomicU64::new(0);
+    assert_eq!(
+        occ.claim_seeded_filtered_at(
+            key,
+            SECRET,
+            &|_| {
+                ex_all_q.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            T0 + 1,
+        ),
+        None,
+        "#16035: all-quarantined small pool must return None"
+    );
+    assert_eq!(occ.probe_claim_rmws.load(Ordering::Relaxed) - rmws_b, 0);
+    assert!(occ.probe_word_loads.load(Ordering::Relaxed) - loads_b <= 5);
+    let qchecks = occ.probe_quarantine_checks.load(Ordering::Relaxed) - qchecks_b;
+    assert!(
+        qchecks <= u64::from(RANGE) * 2 + 1,
+        "all-quarantined checks must be O(range), got {qchecks}"
+    );
+    assert_eq!(
+        occ.recycle_lock_acquisitions.load(Ordering::Relaxed) - locks_b,
+        2
+    );
+    assert_eq!(
+        ex_all_q.load(Ordering::Relaxed),
+        1,
+        "all-quarantined small pool must call excluded() at most once, not 256 times"
+    );
+
+    // Fixture 3: 255 quarantined + 1 unquarantined free, and that 1 free port
+    // is excluded -> must return None with 0 RMWs (excluded respected; never
+    // falls back to claiming a quarantined port).
+    assert!(occ.reserve(PORT_LOW + 200));
+    assert!(occ.free_recycle_at(PORT_LOW + 200, 0));
+    // Clear stamp directly via claim+unpublished-free cycle:
+    let rmws_b3 = occ.probe_claim_rmws.load(Ordering::Relaxed);
+    // Use a fresh occupancy so offset 200 has stamp == 0 cleanly.
+    let occ_ex = AddressOccupancy::new(PORT_LOW, RANGE);
+    for off in 0..RANGE {
+        let port = PORT_LOW + off as u16;
+        assert!(occ_ex.reserve(port));
+        if off == 200 {
+            assert!(occ_ex.free_no_recycle(port));
+        } else {
+            assert!(occ_ex.free_recycle_at(port, T0));
+        }
+    }
+    assert_eq!(
+        occ_ex.claim_seeded_filtered_at(key, SECRET, &|off| off == 200, T0 + 1),
+        None,
+        "excluding the sole unquarantined port must return None, not claim a quarantined port"
+    );
+    assert_eq!(occ_ex.probe_claim_rmws.load(Ordering::Relaxed), 0);
+    let _ = rmws_b3;
+
+    // Fixture 4: 255 occupied + 1 free non-quarantined -> excluded() never
+    // invoked on occupied offsets, 1 RMW, <= 5 word loads, 1 recycle lock.
+    let occ_dense = AddressOccupancy::new(PORT_LOW, RANGE);
+    for off in 0..RANGE {
+        if off != 200 {
+            assert!(occ_dense.reserve(PORT_LOW + off as u16));
+        }
+    }
+    let dense_ex = AtomicU64::new(0);
+    let dense_got = occ_dense
+        .claim_seeded_filtered_at(
+            key,
+            SECRET,
+            &|off| {
+                assert_eq!(
+                    off, 200,
+                    "excluded() must not run on occupied small-pool offset"
+                );
+                dense_ex.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            T0 + 1,
+        )
+        .expect("must claim sole free small-pool port");
+    assert_eq!(dense_got, PORT_LOW + 200);
+    assert_eq!(dense_ex.load(Ordering::Relaxed), 1);
+    assert_eq!(occ_dense.probe_claim_rmws.load(Ordering::Relaxed), 1);
+    assert!(occ_dense.probe_word_loads.load(Ordering::Relaxed) <= 5);
+    assert_eq!(
+        occ_dense.recycle_lock_acquisitions.load(Ordering::Relaxed),
+        1
+    );
+
+    // Fixture 5: concurrent unstamped free between keyed probe and recycled
+    // phase. Offsets 0..7 are occupied during keyed probe; offset 7 is free &
+    // excluded. Inside `excluded(7)`, simulate another thread calling
+    // `free_recycle(PORT_LOW + 3)` (unstamped).
+    // (a) When offset 3 is ALSO excluded, it must NOT be claimed!
+    let occ_race_ex = AddressOccupancy::new(PORT_LOW, 8);
+    for off in 0..7u32 {
+        assert!(occ_race_ex.reserve(PORT_LOW + off as u16));
+    }
+    let key8 = find_key_for_start(SECRET, 8, 0);
+    let freed_once = AtomicBool::new(false);
+    let res_race_ex = occ_race_ex.claim_seeded_filtered_at(
+        key8,
+        SECRET,
+        &|off| {
+            if off == 7 && !freed_once.swap(true, Ordering::Relaxed) {
+                assert!(occ_race_ex.free_recycle(PORT_LOW + 3));
+            }
+            off == 7 || off == 3
+        },
+        T0,
+    );
+    assert_eq!(
+        res_race_ex, None,
+        "concurrently freed port that is excluded must NOT be claimed via recycled phase"
+    );
+    assert_eq!(occ_race_ex.probe_claim_rmws.load(Ordering::Relaxed), 0);
+
+    // (b) When offset 3 is NOT excluded, unlocked fallback claims it cleanly!
+    let occ_race_ok = AddressOccupancy::new(PORT_LOW, 8);
+    for off in 0..7u32 {
+        assert!(occ_race_ok.reserve(PORT_LOW + off as u16));
+    }
+    let freed_once2 = AtomicBool::new(false);
+    let res_race_ok = occ_race_ok.claim_seeded_filtered_at(
+        key8,
+        SECRET,
+        &|off| {
+            if off == 7 && !freed_once2.swap(true, Ordering::Relaxed) {
+                assert!(occ_race_ok.free_recycle(PORT_LOW + 3));
+            }
+            off == 7
+        },
+        T0,
+    );
+    assert_eq!(
+        res_race_ok,
+        Some(PORT_LOW + 3),
+        "concurrently freed non-excluded port must be claimed via unlocked fallback"
+    );
+    assert_eq!(occ_race_ok.probe_claim_rmws.load(Ordering::Relaxed), 1);
 }

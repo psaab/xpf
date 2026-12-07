@@ -328,25 +328,25 @@ impl RecycleRing {
         Self::quarantined(self.range, state.freed_at_of(offset), now_ns)
     }
 
-    /// #19244: populate `out` with all offsets currently quarantined at
-    /// `now_ns` (`range <= SMALL_POOL_QUARANTINE_MAX_RANGE`, <= 256 bits)
-    /// so `claim_seeded_filtered_at` can skip quarantined offsets without
-    /// holding `self.recycle` across caller `excluded` callbacks or
-    /// re-acquiring the mutex on every quarantined slot.
+    /// #19244 + #19406: populate `out` with all offsets currently quarantined at
+    /// `now_ns` (`range <= SMALL_POOL_QUARANTINE_MAX_RANGE`, <= 256 bits) in a
+    /// single O(range) pass over the direct-indexed timestamp table, returning
+    /// the number of slots inspected so tests can pin the O(range) bound.
     #[inline]
     pub(in crate::nat::allocator) fn fill_quarantined_mask(
         &self,
         now_ns: u64,
         out: &mut [u64; SMALL_POOL_QUARANTINE_WORDS],
-    ) {
+    ) -> usize {
         let Some(state) = self.state.as_deref() else {
-            return;
+            return 0;
         };
         for (offset, &freed_at_ns) in state.freed_at.iter().enumerate() {
             if Self::quarantined(self.range, freed_at_ns, now_ns) {
                 out[offset / 64] |= 1u64 << (offset % 64);
             }
         }
+        state.freed_at.len()
     }
 
     /// Clear a claimed offset's quarantine timestamp in O(1) without touching
@@ -395,16 +395,23 @@ impl RecycleRing {
 pub(in crate::nat::allocator) struct AddressOccupancy {
     pub(in crate::nat::allocator) words: Vec<AtomicU64>,
     pub(in crate::nat::allocator) recycle: Mutex<RecycleRing>,
-    /// #9902 F-098: test-only attempt accounting for `claim_in_block` (the
-    /// deterministic block probe). `probe_word_loads` counts bitmap words
-    /// loaded; `probe_claim_rmws` counts `claim_offset` attempts. The bound
-    /// test pins loads ≈ words and RMWs ≈ 1 on a dense-prefix fixture — the
-    /// architectural contract the word-skip exists to provide (per-port CAS
-    /// would show RMWs ≈ occupied ports). Compiled out of production builds.
+    /// #9902 F-098 + #19406: test-only attempt accounting for `claim_in_block`
+    /// (deterministic block probe) and `claim_seeded_filtered_at` (keyed PAT
+    /// probe). `probe_word_loads` counts bitmap words loaded;
+    /// `probe_claim_rmws` counts `claim_offset` (`fetch_or`) attempts. The
+    /// bound tests pin loads ≈ ceil(L/64) + 1 and RMWs ≈ 1 on dense fixtures —
+    /// the architectural contract the word-skip exists to provide (per-port
+    /// CAS would show RMWs ≈ occupied ports). Compiled out of production
+    /// builds.
     #[cfg(test)]
     pub(in crate::nat::allocator) probe_word_loads: AtomicU64,
     #[cfg(test)]
     pub(in crate::nat::allocator) probe_claim_rmws: AtomicU64,
+    /// #19406: test-only count of small-pool quarantine stamp checks during
+    /// `claim_seeded_filtered_at`, pinning O(range) total checks instead of
+    /// O(range * ring) quadratic scans. Compiled out of production builds.
+    #[cfg(test)]
+    pub(in crate::nat::allocator) probe_quarantine_checks: AtomicU64,
     /// #19245: test-only count of `self.recycle.lock()` acquisitions on
     /// production occupancy paths (`claim_seeded_filtered_at`, `free_recycle_at`,
     /// `port_quarantined`, `claim_recycled_only_at`). Non-zero on small-pool
@@ -473,6 +480,8 @@ impl AddressOccupancy {
             probe_word_loads: AtomicU64::new(0),
             #[cfg(test)]
             probe_claim_rmws: AtomicU64::new(0),
+            #[cfg(test)]
+            probe_quarantine_checks: AtomicU64::new(0),
             #[cfg(test)]
             recycle_lock_acquisitions: AtomicU64::new(0),
             occupied: AtomicU32::new(0),
@@ -612,7 +621,45 @@ impl AddressOccupancy {
         self.claim_seeded_filtered_at(key, secret, excluded, 0)
     }
 
+    /// Mask out-of-segment bits in bitmap word `w` for closed offset interval
+    /// `[seg_start, seg_end]` as occupied (1), leaving only in-segment bits
+    /// potentially 0 (free). Shared by `claim_seeded_filtered_at` (#19406) and
+    /// `claim_in_block_from` (#9902 F-098).
+    #[inline]
+    fn mask_segment_word(
+        mut word: u64,
+        w: usize,
+        first_word: usize,
+        last_word: usize,
+        seg_start: u32,
+        seg_end: u32,
+    ) -> u64 {
+        if w == first_word {
+            let lead = seg_start % 64;
+            if lead != 0 {
+                word |= (1u64 << lead) - 1;
+            }
+        }
+        if w == last_word {
+            let tail = seg_end % 64;
+            if tail != 63 {
+                word |= !((1u64 << (tail + 1)) - 1);
+            }
+        }
+        word
+    }
+
     /// Seed-pinned core of [`Self::claim_filtered_at`] for deterministic tests.
+    ///
+    /// #19406: uses `#9902` F-098 64-bit word-skipping in exact `#16011`
+    /// wrap-around order (`[start, range - 1]`, then `[0, start - 1]`). Each
+    /// spanned word is loaded ONCE with `Ordering::Acquire`, out-of-segment
+    /// bits are masked as occupied, full (`!word == 0`) words are skipped in
+    /// O(1), and only zero (free) bits are visited via `trailing_zeros()`.
+    /// `excluded(offset)` is invoked ONLY on candidate free bits (never on
+    /// already-occupied bits), and `claim_offset(offset)` (`fetch_or` RMW) is
+    /// issued ONLY after bitmap-free, `!excluded`, and small-range quarantine
+    /// checks pass.
     pub(in crate::nat::allocator) fn claim_seeded_filtered_at(
         &self,
         key: u64,
@@ -627,79 +674,132 @@ impl AddressOccupancy {
             return None;
         }
         let start = pat_keyed_offset(secret, key, self.range);
-        // #19245: large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`)
-        // never quarantine and never push tokens onto `recycle` — probe the
-        // atomic bitmap completely lock-free, invoking `excluded(offset)`
-        // without holding any lock.
+        let (segments, seg_count) = if start == 0 {
+            ([(0u32, self.range - 1), (0, 0)], 1usize)
+        } else {
+            ([(start, self.range - 1), (0, start - 1)], 2usize)
+        };
+        // #19245 + #19406: large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`)
+        // never quarantine and never push tokens onto `recycle` — word-skip the
+        // atomic bitmap completely lock-free, invoking `excluded(offset)` and
+        // `claim_offset(offset)` only on candidate zero bits.
         if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
-            for i in 0..self.range {
-                let offset = start.wrapping_add(i) % self.range;
-                if excluded(offset) {
-                    continue;
-                }
-                if self.claim_offset(offset) {
-                    return self.port_of(offset);
-                }
-                if self.occupied.load(Ordering::Relaxed) >= self.range {
-                    return None;
+            for &(seg_start, seg_end) in &segments[..seg_count] {
+                let first_word = (seg_start / 64) as usize;
+                let last_word = (seg_end / 64) as usize;
+                for w in first_word..=last_word {
+                    let word = self.words[w].load(Ordering::Acquire);
+                    #[cfg(test)]
+                    self.probe_word_loads.fetch_add(1, Ordering::Relaxed);
+                    let masked =
+                        Self::mask_segment_word(word, w, first_word, last_word, seg_start, seg_end);
+                    let mut pending = !masked;
+                    while pending != 0 {
+                        let bit = pending.trailing_zeros();
+                        pending &= pending - 1;
+                        let offset = w as u32 * 64 + bit;
+                        if excluded(offset) {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        self.probe_claim_rmws.fetch_add(1, Ordering::Relaxed);
+                        if self.claim_offset(offset) {
+                            return self.port_of(offset);
+                        }
+                        if self.occupied.load(Ordering::Relaxed) >= self.range {
+                            return None;
+                        }
+                    }
                 }
             }
             return None;
         }
 
-        // #16035 + #19244: small ranges (`<= 256` ports) enforce quarantine
-        // atomically under `self.recycle` (preventing a concurrent free from
-        // racing between the quarantine check and `claim_offset`), while NEVER
-        // invoking caller `excluded(offset)` while holding `self.recycle`.
-        // Holding `self.recycle` across `excluded` (which probes peer
-        // allocators' `live` locks) violates the invariant that `recycle` is
-        // innermost (`live -> recycle`), creating a cross-allocator lock cycle.
+        // #16035 + #19244 + #19406: small ranges (`<= 256` ports) word-skip
+        // occupied and quarantined bits using 32-byte inline `[u64; 4]`
+        // stack bitsets (zero heap allocation).
         //
-        // Record excluded offsets and lazily snapshot quarantined offsets in
-        // 32-byte inline `[u64; 4]` bitsets (zero heap allocation):
-        // - Common case (first free non-excluded slot): 1 recycle lock, 0 scan.
-        // - All-quarantined case: 1 recycle lock fills `skip_quarantined`, then
-        //   the remaining slots skip in registers without re-locking.
-        // - Recycled FIFO drain below checks `excluded_mask` under `recycle`
-        //   without calling `excluded(offset)` under the mutex.
+        // Concurrency invariant:
+        // - `excluded(offset)` is invoked ONLY on candidate free, non-
+        //   quarantined bits and NEVER while holding `self.recycle` (holding
+        //   `recycle` across peer-probing `excluded` violates `live -> recycle`
+        //   and causes an ABBA deadlock, #19244).
+        // - The authoritative `recycle.is_offset_quarantined(offset, now_ns)`,
+        //   `self.claim_offset(offset)`, and `recycle.clear_stamp(offset)` stay
+        //   atomic under ONE `self.recycle` lock acquisition, matching
+        //   `free_recycle_at` (which clears the bit and stamps quarantine under
+        //   `self.recycle`) so a concurrent release cannot race between the
+        //   quarantine check and the claim CAS.
+        // - `skip_quarantined` is lazily populated in ONE O(range) pass on the
+        //   first quarantined hit and ORed directly into each 64-bit word, so
+        //   all remaining quarantined bits are skipped in registers with zero
+        //   mutex acquisitions, zero `excluded` calls, and zero `fetch_or` RMWs.
+        // - `evaluated_mask` tracks which offsets had `excluded` evaluated so
+        //   the recycled phase never claims a port freed concurrently after its
+        //   word was scanned without first checking `excluded` unlocked.
+        let mut evaluated_mask = [0u64; SMALL_POOL_QUARANTINE_WORDS];
         let mut excluded_mask = [0u64; SMALL_POOL_QUARANTINE_WORDS];
         let mut skip_quarantined = [0u64; SMALL_POOL_QUARANTINE_WORDS];
         let mut quarantine_loaded = false;
-        for i in 0..self.range {
-            let offset = start.wrapping_add(i) % self.range;
-            let word = (offset / 64) as usize;
-            let bit = 1u64 << (offset % 64);
-            if excluded(offset) {
-                excluded_mask[word] |= bit;
-                continue;
-            }
-            if (skip_quarantined[word] & bit) != 0 {
-                continue;
-            }
-            if self.is_occupied(offset) {
-                if self.occupied.load(Ordering::Relaxed) >= self.range {
-                    return None;
+        for &(seg_start, seg_end) in &segments[..seg_count] {
+            let first_word = (seg_start / 64) as usize;
+            let last_word = (seg_end / 64) as usize;
+            for w in first_word..=last_word {
+                let word = self.words[w].load(Ordering::Acquire);
+                #[cfg(test)]
+                self.probe_word_loads.fetch_add(1, Ordering::Relaxed);
+                let masked = Self::mask_segment_word(
+                    word | skip_quarantined[w],
+                    w,
+                    first_word,
+                    last_word,
+                    seg_start,
+                    seg_end,
+                );
+                let mut pending = !masked;
+                while pending != 0 {
+                    let bit_idx = pending.trailing_zeros();
+                    pending &= pending - 1;
+                    let bit = 1u64 << bit_idx;
+                    let offset = w as u32 * 64 + bit_idx;
+                    evaluated_mask[w] |= bit;
+                    if excluded(offset) {
+                        excluded_mask[w] |= bit;
+                        continue;
+                    }
+                    #[cfg(test)]
+                    self.recycle_lock_acquisitions
+                        .fetch_add(1, Ordering::Relaxed);
+                    let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(test)]
+                    self.probe_quarantine_checks.fetch_add(1, Ordering::Relaxed);
+                    if recycle.is_offset_quarantined(offset, now_ns) {
+                        if !quarantine_loaded {
+                            quarantine_loaded = true;
+                            let checked =
+                                recycle.fill_quarantined_mask(now_ns, &mut skip_quarantined);
+                            #[cfg(test)]
+                            self.probe_quarantine_checks
+                                .fetch_add(checked as u64, Ordering::Relaxed);
+                            #[cfg(not(test))]
+                            let _ = checked;
+                        } else {
+                            skip_quarantined[w] |= bit;
+                        }
+                        pending &= !skip_quarantined[w];
+                        continue;
+                    }
+                    #[cfg(test)]
+                    self.probe_claim_rmws.fetch_add(1, Ordering::Relaxed);
+                    if self.claim_offset(offset) {
+                        recycle.clear_stamp(offset);
+                        return self.port_of(offset);
+                    }
+                    drop(recycle);
+                    if self.occupied.load(Ordering::Relaxed) >= self.range {
+                        return None;
+                    }
                 }
-                continue;
-            }
-            #[cfg(test)]
-            self.recycle_lock_acquisitions
-                .fetch_add(1, Ordering::Relaxed);
-            let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
-            if recycle.is_offset_quarantined(offset, now_ns) {
-                if !quarantine_loaded {
-                    quarantine_loaded = true;
-                    recycle.fill_quarantined_mask(now_ns, &mut skip_quarantined);
-                }
-                continue;
-            }
-            if self.claim_offset(offset) {
-                recycle.clear_stamp(offset);
-                return self.port_of(offset);
-            }
-            drop(recycle);
-            if self.occupied.load(Ordering::Relaxed) >= self.range {
-                return None;
             }
         }
 
@@ -777,6 +877,7 @@ impl AddressOccupancy {
         }
 
         let mut retained: Vec<(u16, u32)> = Vec::new();
+        let mut unevaluated_free = [0u64; SMALL_POOL_QUARANTINE_WORDS];
         let mut claimed = None;
         // #9392: one walk, counted once. This is the denominator, and it is
         // incremented AFTER the `occupied >= range` short-circuit above on
@@ -785,6 +886,8 @@ impl AddressOccupancy {
         // ratio exists to expose.
         self.recycle_scan_walks.fetch_add(1, Ordering::Relaxed);
         let mut pops = 0u64;
+        #[cfg(test)]
+        let mut qchecks = 0u64;
         if let Some(state) = recycle.state.as_deref_mut() {
             while let Some(port) = state.queue.pop_front() {
                 pops += 1;
@@ -792,11 +895,12 @@ impl AddressOccupancy {
                 // owns no bit, so it was never marked and there is nothing to
                 // unmark.
                 if let Some(offset) = self.offset_of(port) {
-                    // FOLD (#16350 fold-3) + #19244: consult the precomputed
-                    // `excluded_mask` instead of calling `excluded(offset)`
-                    // while holding `self.recycle`. Every in-range offset was
-                    // evaluated during the keyed probe loop above.
-                    if (excluded_mask[(offset / 64) as usize] & (1u64 << (offset % 64))) != 0 {
+                    let w = (offset / 64) as usize;
+                    let bit = 1u64 << (offset % 64);
+                    // FOLD (#16350 fold-3) + #19244 + #19406: consult the
+                    // precomputed `excluded_mask` instead of calling
+                    // `excluded(offset)` while holding `self.recycle`.
+                    if (excluded_mask[w] & bit) != 0 {
                         retained.push((port, offset));
                         continue;
                     }
@@ -804,11 +908,30 @@ impl AddressOccupancy {
                     // reuse delay is retained with its ORIGINAL free time
                     // (untouched in `state.freed_at[offset]`), never claimed
                     // and never dropped.
+                    #[cfg(test)]
+                    {
+                        qchecks += 1;
+                    }
                     if RecycleRing::quarantined(self.range, state.freed_at_of(offset), now_ns) {
                         retained.push((port, offset));
                         continue;
                     }
+                    // #19406: avoid a `fetch_or` RMW on an already-occupied
+                    // collision token, and never claim a port that skipped
+                    // `excluded(offset)` during the keyed probe without
+                    // evaluating `excluded` unlocked first (#19244).
+                    if self.is_occupied(offset) {
+                        retained.push((port, offset));
+                        continue;
+                    }
+                    if (evaluated_mask[w] & bit) == 0 {
+                        unevaluated_free[w] |= bit;
+                        retained.push((port, offset));
+                        continue;
+                    }
                     state.unmark(offset);
+                    #[cfg(test)]
+                    self.probe_claim_rmws.fetch_add(1, Ordering::Relaxed);
                     if self.claim_offset(offset) {
                         state.clear_stamp(offset);
                         claimed = Some(port);
@@ -823,6 +946,11 @@ impl AddressOccupancy {
                 state.requeue(port, offset);
             }
         }
+        #[cfg(test)]
+        if qchecks != 0 {
+            self.probe_quarantine_checks
+                .fetch_add(qchecks, Ordering::Relaxed);
+        }
         // #9392: ONE relaxed RMW for the whole walk rather than one per pop.
         // `pops == 0` still stores, because the store is unconditional in the
         // walks counter above and a walk that popped nothing (an empty FIFO) is
@@ -830,7 +958,42 @@ impl AddressOccupancy {
         // found nothing to recycle", which is a different reading from a walk
         // that never happened.
         self.recycle_scan_pops.fetch_add(pops, Ordering::Relaxed);
-        claimed
+        drop(recycle);
+        if claimed.is_some() {
+            return claimed;
+        }
+
+        // #19406 + #19244: concurrent-free race fallback. Any port that was
+        // occupied (or quarantined) during the keyed probe and became free +
+        // unquarantined before the recycled walk is evaluated unlocked here
+        // and claimed atomically under `self.recycle`.
+        for (w, &mask) in unevaluated_free.iter().enumerate() {
+            let mut pending = mask;
+            while pending != 0 {
+                let bit_idx = pending.trailing_zeros();
+                pending &= pending - 1;
+                let offset = w as u32 * 64 + bit_idx;
+                if excluded(offset) {
+                    continue;
+                }
+                #[cfg(test)]
+                self.recycle_lock_acquisitions
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(test)]
+                self.probe_quarantine_checks.fetch_add(1, Ordering::Relaxed);
+                if recycle.is_offset_quarantined(offset, now_ns) {
+                    continue;
+                }
+                #[cfg(test)]
+                self.probe_claim_rmws.fetch_add(1, Ordering::Relaxed);
+                if self.claim_offset(offset) {
+                    recycle.clear_stamp(offset);
+                    return self.port_of(offset);
+                }
+            }
+        }
+        None
     }
 
     /// Test-only: ONLY the recycled phase (FIFO drain with retain).
@@ -994,22 +1157,11 @@ impl AddressOccupancy {
         let first_word = (start / 64) as usize;
         let last_word = (end / 64) as usize;
         for w in first_word..=last_word {
-            let mut word = self.words[w].load(Ordering::Acquire);
+            let word = self.words[w].load(Ordering::Acquire);
             #[cfg(test)]
             self.probe_word_loads.fetch_add(1, Ordering::Relaxed);
-            if w == first_word {
-                let lead = start % 64;
-                if lead != 0 {
-                    word |= (1u64 << lead) - 1;
-                }
-            }
-            if w == last_word {
-                let tail = end % 64;
-                if tail != 63 {
-                    word |= !((1u64 << (tail + 1)) - 1);
-                }
-            }
-            let mut pending = !word;
+            let masked = Self::mask_segment_word(word, w, first_word, last_word, start, end);
+            let mut pending = !masked;
             while pending != 0 {
                 let bit = pending.trailing_zeros();
                 pending &= pending - 1;

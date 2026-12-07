@@ -246,6 +246,10 @@ mod tests_16035;
 #[cfg(test)]
 #[path = "tests_19245.rs"]
 mod tests_19245;
+// #19406: keyed PAT fresh-port probe word-skipping and small-pool quarantine mask.
+#[cfg(test)]
+#[path = "tests_19406.rs"]
+mod tests_19406;
 // #17028: persistent-lease join/retire parity across all six modes.
 #[cfg(test)]
 #[path = "tests_join_parity_17028.rs"]
