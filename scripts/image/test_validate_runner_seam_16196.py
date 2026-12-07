@@ -350,6 +350,9 @@ class SkipLedgerTests(unittest.TestCase):
             # Pre-create the serial log scenario_qemu polls: a guest that
             # booted and applied day-0, so the leg completes its PASS path
             # instead of spinning 360s against the fake.
+            # QemuSerialChannelContractTests below pins the real unit file's
+            # journal+console routing so this synthetic fixture cannot mask
+            # a StandardOutput/StandardError=journal regression (#19432).
             orig_build = validate.make_config_drive.build_config_drive
 
             def build(conf, out, validate=True):
@@ -483,6 +486,74 @@ class SubprocessReachMapTests(unittest.TestCase):
         # (write_day0_iso(run=...)), leaving only the check-config child.
         mcd = (_HERE / "make_config_drive.py").read_text()
         self.assertEqual(mcd.count("subprocess.run("), 1)
+
+
+class QemuSerialChannelContractTests(unittest.TestCase):
+    """Pin the Scenario Q serial-console channel contract (#19432).
+
+    test_qemu_boot_leg_lifetime_dispatches_through_fake_popen synthesizes
+    qemu-serial.log to exercise the Popen seam. That synthetic fixture would
+    stay green even if xpf-day0-config.service stopped routing output to the
+    console. These checks parse the real unit file and validate.py's
+    scenario_qemu AST so a channel mismatch fails here immediately.
+    """
+
+    @staticmethod
+    def _service_directives(unit_path: Path) -> dict[str, str]:
+        directives: dict[str, str] = {}
+        section = None
+        for raw in unit_path.read_text().splitlines():
+            line = raw.strip()
+            if not line or line[0] in "#;":
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].strip()
+                continue
+            if section == "Service" and "=" in line:
+                key, _, val = line.partition("=")
+                directives[key.strip()] = val.strip()
+        return directives
+
+    def test_day0_unit_routes_stdout_and_stderr_to_journal_and_console(self):
+        directives = self._service_directives(
+            _HERE / "xpf-day0-config.service")
+        self.assertEqual(
+            directives.get("StandardOutput"),
+            "journal+console",
+            "xpf-day0-config.service must tee stdout to /dev/console so "
+            "scenario_qemu observes 'day-0 config installed' on serial",
+        )
+        self.assertEqual(
+            directives.get("StandardError"),
+            "journal+console",
+            "xpf-day0-config.service must tee stderr to /dev/console so "
+            "scenario_qemu observes 'REJECTED by commit-check' on serial",
+        )
+
+    def test_scenario_qemu_polls_serial_for_loader_markers(self):
+        tree = ast.parse((_HERE / "validate.py").read_text())
+        harness = next(
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.ClassDef) and n.name == "Harness"
+        )
+        fn = next(
+            n for n in harness.body
+            if isinstance(n, ast.FunctionDef) and n.name == "scenario_qemu"
+        )
+        polled = set()
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Compare)
+                    and len(node.ops) == 1
+                    and isinstance(node.ops[0], ast.In)
+                    and isinstance(node.left, ast.Constant)
+                    and isinstance(node.left.value, str)
+                    and isinstance(node.comparators[0], ast.Name)
+                    and node.comparators[0].id == "txt"):
+                polled.add(node.left.value)
+        self.assertEqual(
+            polled,
+            {"day-0 config installed", "REJECTED by commit-check"},
+        )
 
 
 if __name__ == "__main__":

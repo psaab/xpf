@@ -26,8 +26,12 @@ Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=120
 ExecStart=/usr/local/sbin/xpf-day0-config
-StandardOutput=journal
-StandardError=journal
+# Route stdout/stderr to both journald (for `journalctl -u xpf-day0-config`
+# and Scenarios B/C) and /dev/console (so QEMU `-serial file:` captures
+# "day-0 config installed" and "REJECTED by commit-check" in validate.py
+# Scenario Q; #19432). The loader never echoes config contents or secrets.
+StandardOutput=journal+console
+StandardError=journal+console
 SyslogIdentifier=xpf-day0
 
 [Install]
