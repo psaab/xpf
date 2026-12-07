@@ -70,6 +70,10 @@ func validateUserspaceRxMTUStrict(cfg *Config) error {
 	if parent.Netdev != "" && LinuxIfName(parentName) != parent.Netdev {
 		device = fmt.Sprintf(" (bind netdev %s)", parent.Netdev)
 	}
+	mtuBasis := "the interface-level media mtu minus 14, or minus 18 when VLAN tagging, #16594; a family mtu is already L3"
+	if parentIfc, ok := LookupInterface(cfg, parentName); ok && isMediaMTUExempt16594(parentName, parentIfc) {
+		mtuBasis = "for exempt logical/tunnel interfaces such as irb, the interface-level mtu is already L3, #16594; a family mtu is already L3"
+	}
 	return fmt.Errorf(
 		"interface %s%s has effective MTU %d, above the userspace dataplane's single-frame receive "+
 			"budget of %d bytes (a %d-byte UMEM frame minus %d bytes of headroom — "+
@@ -78,9 +82,8 @@ func validateUserspaceRxMTUStrict(cfg *Config) error {
 			"larger than the budget cannot reach a worker, so this MTU would commit clean "+
 			"and then drop at line rate or refuse the AF_XDP bind. Lower the effective "+
 			"parent mtu to at most %d (the effective MTU is the L3 value programmed on the "+
-			"netdev: the interface-level media mtu minus 14, or minus 18 when VLAN tagging, "+
-			"#16594; a family mtu is already L3), or remove %s from its security zone (#16244)",
+			"netdev: %s), or remove %s from its security zone (#16244)",
 		parentName, device, parent.MTU, userspaceRxMTUBudget, userspaceUMEMFrameSize,
 		userspaceXDPacketHeadroom+userspaceUMEMHeadroom, userspaceXDPacketHeadroom,
-		userspaceUMEMHeadroom, userspaceRxMTUBudget, parentName)
+		userspaceUMEMHeadroom, userspaceRxMTUBudget, mtuBasis, parentName)
 }

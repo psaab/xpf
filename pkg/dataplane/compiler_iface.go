@@ -1947,7 +1947,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					Disable:      ifCfg.Disable,
 					Speed:        ifCfg.Speed,
 					Duplex:       ifCfg.Duplex,
-					MTU:          ifCfg.MTU,
+					MTU:          vlanParentMTU(effectiveCfg, linuxName, physPlans),
 					Description:  ifCfg.Description,
 					VRFName:      mgmtVRFName,
 					// #9721: the advert source, plus KeepAddresses so a
@@ -2085,7 +2085,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					if unit.DADDisable {
 						dadDisable = true
 					}
-					if unit.MTU > 0 && (unitMTU == 0 || unit.MTU < unitMTU) {
+					if unit.MTU > 0 && unitMTU == 0 {
 						unitMTU = unit.MTU
 					}
 					if v := unit.PrimaryAddressForFamily(false); v != "" && primaryAddr == "" {
@@ -2101,9 +2101,11 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 						preferredAddrV6 = v
 					}
 				}
-				// Unit-level MTU (family inet/inet6) overrides interface-level MTU
-				mtu := ifCfg.MTU
-				if unitMTU > 0 && (mtu == 0 || unitMTU < mtu) {
+				// Unit-level MTU (family inet/inet6) overrides interface-level
+				// MTU unconditionally at the lowest enabled unit number,
+				// matching planPhysDesired (#19477).
+				mtu := effectiveCfg.MTU
+				if unitMTU > 0 {
 					mtu = unitMTU
 				}
 				// Existing isVRRPReth path: replace configured addresses with the

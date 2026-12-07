@@ -252,3 +252,37 @@ func vlanParentVRRPSource(ifCfg *config.InterfaceConfig, isVRRPReth bool, cluste
 	}
 	return nil
 }
+
+// vlanParentMTU returns the MTU for a VLAN parent networkd model so it
+// agrees with planPhysDesired (#19477). When the planner owns this device,
+// its explicit MTU already folds zoned untagged units (lowest unit number)
+// over effectiveCfg.MTU, while a materialized default (mtuExplicit == false)
+// maps to 0 (Linux default) so an unzoned untagged sibling cannot diverge
+// from the planner. When the device is unzoned (no planner MTU), it uses
+// effectiveCfg.MTU overridden by the lowest-numbered enabled untagged unit.
+func vlanParentMTU(effectiveCfg *config.InterfaceConfig, linuxName string, physPlans map[string]*physDesired) int {
+	if pd := physPlans[linuxName]; pd != nil {
+		if pd.mtuExplicit {
+			return pd.mtu
+		}
+		if pd.mtu > 0 {
+			return 0
+		}
+	}
+	if effectiveCfg == nil {
+		return 0
+	}
+	mtu := effectiveCfg.MTU
+	unitNums := make([]int, 0, len(effectiveCfg.Units))
+	for n := range effectiveCfg.Units {
+		unitNums = append(unitNums, n)
+	}
+	sort.Ints(unitNums)
+	for _, n := range unitNums {
+		u := effectiveCfg.Units[n]
+		if u != nil && !u.Disable && u.VlanID <= 0 && u.MTU > 0 {
+			return u.MTU
+		}
+	}
+	return mtu
+}

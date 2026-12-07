@@ -133,7 +133,7 @@ func TestUserspaceMTUTaggedRETHParentRejected16244(t *testing.T) {
 	if err == nil {
 		t.Fatal("strict node commit ACCEPTED an over-budget tagged RETH parent")
 	}
-	for _, want := range []string{"reth0", "ge-0-0-2", "9000", "#16244"} {
+	for _, want := range []string{"reth0", "ge-0-0-2", "8982", "#16244"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("tagged RETH refusal %q does not name %q", err.Error(), want)
 		}

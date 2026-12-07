@@ -35,13 +35,16 @@ package config
 // operator asked the kernel to judge. The kernel/driver still owns the
 // real floor and rejects loudly at write time.
 //
-// Tunnel/loopback-class names (gr-/ip-/st/fti/lo) and fab/reth/irb
-// logical devices have no Ethernet media on the named device itself:
-// their MTU is already an L3/device MTU in Junos terms, so the authored
-// value passes through untranslated. Their underlying physical parents,
-// when separately configured, translate on their own stanzas. Aggregated
-// Ethernet has a media MTU and is translated by the same Ethernet overhead
-// rules as other Ethernet.
+// Tunnel/loopback-class names (gr-/ip-/st/fti/lo) and fab/irb logical
+// devices have no Ethernet media on the named device itself: their MTU
+// is already an L3/device MTU in Junos terms, so the authored value
+// passes through untranslated. Their underlying physical parents, when
+// separately configured, translate on their own stanzas. Aggregated
+// Ethernet (#17719) and redundant Ethernet (#19477) have a media MTU
+// and are translated by the same Ethernet overhead rules as other
+// Ethernet; for reth<N>, the translated MTU on the reth stanza is the
+// single source of the member netdev MTU for both planPhysDesired and
+// networkd.
 
 const (
 	ethernetHeaderBytes16594 = 14
@@ -60,8 +63,17 @@ func mediaMTUOverhead16594(ifc *InterfaceConfig) int {
 // isMediaMTUExempt16594 reports whether the named interface has no
 // Ethernet media MTU to translate: tunnel/loopback-class names (via the
 // canonical #6731 lexical predicate, plus the authoritative Tunnel
-// stanza), fabric overlays, redundant ethernet and IRB logical devices.
+// stanza), fabric overlays, and the canonical bare `irb` logical SVI.
 // Exempt values are already L3/device MTUs.
+//
+// `reth<N>` is NOT exempt (#19477): like `ae<N>` (#17719), a redundant
+// Ethernet interface carries a Junos media MTU, and the `reth<N>` stanza
+// is the sole source of its local member netdev's MTU in both the
+// dataplane planner and networkd models.
+//
+// Canonical IRB is bare `"irb"` (units `irb.<unit>` resolved via
+// IRBToBridge), matching every resolver in the tree; `irb<N>` (e.g.
+// `irb0`) is not an IRB device and is not exempted.
 func isMediaMTUExempt16594(name string, ifc *InterfaceConfig) bool {
 	if ifc == nil {
 		return true
@@ -77,7 +89,7 @@ func isMediaMTUExempt16594(name string, ifc *InterfaceConfig) bool {
 		return true
 	}
 	switch {
-	case ifNameNumericSuffix(base, "reth"), ifNameNumericSuffix(base, "irb"),
+	case base == "irb",
 		ifNameNumericSuffix(base, "fab"),
 		ifNameNumericSuffix(base, "lo"):
 		return true
