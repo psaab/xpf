@@ -158,8 +158,27 @@ mutation_uncovered() {
 # The memory half has no such collision today — `cannot allocate memory` appears
 # in no fixture in this tree — but it is filtered through the same pass so a
 # future injected-OOM fixture does not reintroduce this defect.
+# #19571: Cargo reports an OOM-killed (or externally SIGKILLed) test binary or
+# build process as `process didn't exit successfully: ... (signal: 9, SIGKILL:
+# kill)`. Treat that as infrastructure invalidation (`VOID`) so an OOM kill
+# mid-suite after earlier passing tests can never score `ESCAPED` or `KILLED`.
+# Single `awk` pass (no pipe) keeps `set -o pipefail` free of SIGPIPE on early
+# exit and strips ANSI SGR/OSC codes emitted under `CARGO_TERM_COLOR=always`.
 mutation_infra_broken() {
-	grep -viE 'injected:' "$1" | grep -qiE 'no space left on device|cannot allocate memory'
+	awk '
+	{
+		line = $0
+		gsub(/\033\][^\007\033]*(\007|\033\\)/, "", line)
+		gsub(/\033\[[0-9;]*[A-Za-z]/, "", line)
+		low = tolower(line)
+		if (low ~ /injected:/) next
+		if (low ~ /no space left on device|cannot allocate memory|process didn\047t exit successfully:.*signal: 9, sigkill/) {
+			found = 1
+			exit 0
+		}
+	}
+	END { exit(found ? 0 : 1) }
+	' "$1"
 }
 
 # mutation_timed_out LOG -> 0 when the run did not FINISH.
@@ -200,8 +219,34 @@ mutation_timed_out() {
 mutation_go_build_broken() {
 	grep -qE '\[build failed\]|^[^[:space:]]+\.go:[0-9]+:[0-9]+: ' "$1"
 }
+
+# A Rust build break, WITHOUT matching Cargo's test-failure epilogue (#19571).
+#
+# `^error(\[E[0-9]+\])?:` made the error code optional and therefore matched any
+# column-0 `error:` line, including Cargo's standard test-failure epilogue
+# (`error: test failed, to rerun pass ...` and, under `--no-fail-fast`,
+# `error: N target(s) failed:`). Because `mutation_verdict` checks `built != yes`
+# before `failed -gt 0`, every real Rust test failure scored `VOID(build break)`
+# instead of `KILLED`.
+#
+# Match explicit rustc/cargo/rustup build diagnostics after stripping ANSI
+# SGR/OSC escape sequences (which `CARGO_TERM_COLOR=always` injects before and
+# inside `error[E....]:`). Single `awk` pass avoids `sed | grep -q` SIGPIPE
+# under `set -o pipefail`.
 mutation_rust_build_broken() {
-	grep -qE '^error(\[E[0-9]+\])?:|^error: could not compile' "$1"
+	awk '
+	{
+		line = $0
+		gsub(/\033\][^\007\033]*(\007|\033\\)/, "", line)
+		gsub(/\033\[[0-9;]*[A-Za-z]/, "", line)
+		if (line ~ /^error\[E[0-9]+\]:/) { found = 1; exit 0 }
+		if (line ~ /^error: (could not compile |aborting due to |linking with |failed to run custom build command for |failed to parse manifest|failed to load manifest|no matching package named |failed to select a version|failed to get .* as a dependency|failed to resolve|manifest path .* does not exist|[Pp]ackage .* does not have feature|no (bin|lib|test|bench|example) target named |the lock file .* needs to be updated|failed to run .*rustc.* to learn about target-specific information|internal compiler error:|linker .* not found|could not exec the linker |proc[- ]macro( derive)? panicked|couldn\047t read |toolchain .* is not installed)/) {
+			found = 1
+			exit 0
+		}
+	}
+	END { exit(found ? 0 : 1) }
+	' "$1"
 }
 
 # mutation_go_collected LOG -> number of PACKAGES the run reported on.
@@ -241,8 +286,84 @@ mutation_go_failed_names_json() {
 		sort -u
 }
 
-mutation_rust_collected() { grep -cE '^test .* \.\.\. ' "$1"; }
-mutation_rust_failed() { grep -cE '^test .* \.\.\. FAILED' "$1"; }
+mutation_rust_collected() {
+	awk '
+	{
+		line = $0
+		gsub(/\033\][^\007\033]*(\007|\033\\)/, "", line)
+		gsub(/\033\[[0-9;]*[A-Za-z]/, "", line)
+		if (line ~ /^test .* \.\.\. /) count++
+	}
+	END { print count + 0 }
+	' "$1"
+}
+
+# Count failing Rust tests, including abnormal test-binary exits (SIGSEGV,
+# SIGABRT, SIGBUS, SIGFPE, SIGILL, or non-101 exit status) that abort the
+# harness before libtest prints `... FAILED` (#19571). Excludes:
+#   - `signal: 9, SIGKILL` (OOM/external kill -> infrastructure VOID),
+#   - `build-script-build` / non-test `error:` blocks (build break, not a kill),
+#   - normal exit status 101 (already counted per `... FAILED` line).
+# Strips ANSI SGR/OSC escapes so `CARGO_TERM_COLOR=always` never hides a
+# failure marker.
+mutation_rust_failed() {
+	awk '
+	BEGIN { count = 0; in_test_fail = 0; counted_abnormal = 0; saw_sigkill = 0 }
+	{
+		line = $0
+		gsub(/\033\][^\007\033]*(\007|\033\\)/, "", line)
+		gsub(/\033\[[0-9;]*[A-Za-z]/, "", line)
+
+		if (line ~ /^test .* \.\.\. FAILED([[:space:]]|$)/) {
+			count++
+			in_test_fail = 0
+			counted_abnormal = 0
+			saw_sigkill = 0
+			next
+		}
+
+		# A mid-test crash in single-threaded libtest writes `error: test failed`
+		# immediately after `test <name> ... ` with no intervening newline.
+		if (line ~ /(^| \.\.\. )error: test failed/) {
+			in_test_fail = 1
+			counted_abnormal = 0
+			saw_sigkill = 0
+			next
+		}
+
+		if (line ~ /^error(\[E[0-9]+\])?:/ || line ~ /^running [0-9]+ tests?/ || line ~ /^test .* \.\.\. /) {
+			in_test_fail = 0
+			counted_abnormal = 0
+			saw_sigkill = 0
+			next
+		}
+
+		if (line ~ /^[[:space:]]*process didn\047t exit successfully:/) {
+			if (line ~ /signal: 9, SIGKILL/) {
+				saw_sigkill = 1
+				next
+			}
+			if (!in_test_fail || line ~ /build-script-build/ || line ~ /\(exit status: 101\)/) {
+				next
+			}
+			if (!counted_abnormal) {
+				count++
+				counted_abnormal = 1
+			}
+			next
+		}
+
+		if (line ~ /^note: test exited abnormally;/) {
+			if (!counted_abnormal && !saw_sigkill) {
+				count++
+				counted_abnormal = 1
+			}
+			next
+		}
+	}
+	END { print count + 0 }
+	' "$1"
+}
 
 # mutation_verdict APPLIED BUILT COLLECTED FAILED INFRA [TIMEDOUT] -> verdict
 #

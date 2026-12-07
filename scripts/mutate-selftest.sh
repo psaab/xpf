@@ -169,12 +169,73 @@ ck "a mutation that did not apply is VOID, whatever the log says" \
 	"$(mutation_score_log go "$W/escape.log" no)"
 
 echo "== rust scoring =="
+# #19571: real `cargo test` output emits a column-0
+# `error: test failed, to rerun pass ...` epilogue after failing tests (and
+# under `--no-fail-fast`, `error: N target(s) failed:`). Matching bare `^error:`
+# scored every real Rust kill as VOID(build break); omitting that epilogue here
+# kept the selftest green while production scoring was broken.
 cat > "$W/rust-kill.log" <<'EOF'
+running 2 tests
 test session::tests::reaps_on_time_wait ... FAILED
 test session::tests::reaps_on_closing ... ok
+
+failures:
+    session::tests::reaps_on_time_wait
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--bin xpf-userspace-dp`
 EOF
-ck "rust named failure is a kill" "yes 2 1 KILLED" \
+ck "rust named failure with cargo epilogue is a kill (#19571)" "yes 2 1 KILLED" \
 	"$(mutation_score_log rust "$W/rust-kill.log" yes)"
+
+cat > "$W/rust-kill-nofailfast.log" <<'EOF'
+running 2 tests
+test session::tests::reaps_on_time_wait ... FAILED
+test session::tests::reaps_on_closing ... ok
+
+---- session::tests::reaps_on_time_wait stdout ----
+error: synthetic test diagnostic on stdout
+thread 'session::tests::reaps_on_time_wait' panicked at src/session/mod.rs:42:9:
+assertion failed
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--bin xpf-userspace-dp`
+running 1 test
+test guard_passes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `--bin xpf-userspace-dp`
+EOF
+ck "rust --no-fail-fast failure with target summary is a kill (#19571)" "yes 3 1 KILLED" \
+	"$(mutation_score_log rust "$W/rust-kill-nofailfast.log" yes)"
+
+cat > "$W/rust-kill-multi-target.log" <<'EOF'
+test session::tests::a ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+error: test failed, to rerun pass `--bin xpf-userspace-dp`
+test guard_9546 ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+error: test failed, to rerun pass `--test integration_guard`
+error: 2 targets failed:
+    `--bin xpf-userspace-dp`
+    `--test integration_guard`
+EOF
+ck "rust multi-target --no-fail-fast failure is a kill (#19571)" "yes 2 2 KILLED" \
+	"$(mutation_score_log rust "$W/rust-kill-multi-target.log" yes)"
+
+cat > "$W/rust-escape.log" <<'EOF'
+running 2 tests
+test session::tests::reaps_on_time_wait ... ok
+test session::tests::reaps_on_closing ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+EOF
+ck "rust passing run with no failures is an escape (#19571)" "yes 2 0 ESCAPED" \
+	"$(mutation_score_log rust "$W/rust-escape.log" yes)"
 
 cat > "$W/rust-build.log" <<'EOF'
 error[E0308]: mismatched types
@@ -182,6 +243,204 @@ error: could not compile `userspace-dp` (lib test) due to 1 previous error
 EOF
 ck "rust build break is VOID" "no 0 0 VOID(build break)" \
 	"$(mutation_score_log rust "$W/rust-build.log" yes)"
+
+cat > "$W/rust-build-code-only.log" <<'EOF'
+error[E0425]: cannot find value `missing_var` in this scope
+ --> userspace-dp/src/session/mod.rs:42:5
+EOF
+ck "rust coded error[E....] without summary is VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-code-only.log" yes)"
+
+cat > "$W/rust-build-could-not-compile.log" <<'EOF'
+error: expected `;`, found `}`
+ --> userspace-dp/src/session/mod.rs:42:1
+error: could not compile `userspace-dp` (bin "xpf-userspace-dp" test) due to 1 previous error
+EOF
+ck "rust uncoded syntax/macro error with could not compile is VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-could-not-compile.log" yes)"
+
+cat > "$W/rust-build-aborting.log" <<'EOF'
+error: no rules expected the token `foo`
+ --> userspace-dp/src/session/mod.rs:42:12
+error: aborting due to 1 previous error
+EOF
+ck "rust uncoded macro error with aborting due to is VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-aborting.log" yes)"
+
+cat > "$W/rust-build-linker.log" <<'EOF'
+error: linking with `cc` failed: exit status: 1
+  |
+  = note: /usr/bin/ld: cannot find -lmissing
+EOF
+ck "rust linker failure is VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-linker.log" yes)"
+
+cat > "$W/rust-build-script.log" <<'EOF'
+error: failed to run custom build command for `userspace-dp v0.1.0 (/work/userspace-dp)`
+Caused by:
+  process didn't exit successfully: `/work/target/debug/build/userspace-dp-abc/build-script-build` (exit status: 1)
+EOF
+ck "rust custom build script failure is VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-script.log" yes)"
+
+cat > "$W/rust-build-mixed-with-tests.log" <<'EOF'
+error[E0080]: evaluation panicked: bench invariant violated
+error: could not compile `userspace-dp` (bench "snat_allocator") due to 1 previous error
+running 2 tests
+test session::tests::reaps_on_time_wait ... FAILED
+test session::tests::reaps_on_closing ... ok
+error: test failed, to rerun pass `--bin xpf-userspace-dp`
+EOF
+ck "rust build break in one leg still outranks collected/failed tests in another (#19571)" "no 2 1 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-mixed-with-tests.log" yes)"
+
+# #19571 R2 (Finding 1): abnormal test-binary crashes (SIGSEGV/SIGABRT) after
+# passing tests emit no `... FAILED` line; they must score KILLED, never
+# ESCAPED, while OOM SIGKILL must score VOID(infrastructure) and normal exit
+# status 101 must not double-count.
+cat > "$W/rust-kill-sigsegv.log" <<'EOF'
+running 3 tests
+test session::tests::ok_a ... ok
+test session::tests::ok_b ... ok
+test session::tests::crashes_on_null ... error: test failed, to rerun pass `--bin xpf-userspace-dp`
+
+Caused by:
+  process didn't exit successfully: `/work/target/release/deps/xpf_userspace_dp-abc --test-threads=1` (signal: 11, SIGSEGV: invalid memory reference)
+note: test exited abnormally; to see the full output pass --nocapture to the harness.
+EOF
+ck "rust test SIGSEGV after passing tests scores KILLED (#19571)" "yes 3 1 KILLED" \
+	"$(mutation_score_log rust "$W/rust-kill-sigsegv.log" yes)"
+
+cat > "$W/rust-kill-sigabrt-nocapture.log" <<'EOF'
+running 2 tests
+test session::tests::ok_a ... ok
+test session::tests::ok_b ... ok
+error: test failed, to rerun pass `--bin xpf-userspace-dp`
+
+Caused by:
+  process didn't exit successfully: `/work/target/release/deps/xpf_userspace_dp-abc --test-threads=1 --nocapture` (signal: 6, SIGABRT: process abort signal)
+EOF
+ck "rust test SIGABRT without note line (--nocapture) scores KILLED (#19571)" "yes 2 1 KILLED" \
+	"$(mutation_score_log rust "$W/rust-kill-sigabrt-nocapture.log" yes)"
+
+cat > "$W/rust-oom-sigkill.log" <<'EOF'
+running 2 tests
+test session::tests::ok_a ... ok
+test session::tests::ok_b ... ok
+error: test failed, to rerun pass `--bin xpf-userspace-dp`
+
+Caused by:
+  process didn't exit successfully: `/work/target/release/deps/xpf_userspace_dp-abc --test-threads=1` (signal: 9, SIGKILL: kill)
+note: test exited abnormally; to see the full output pass --nocapture to the harness.
+EOF
+ck "rust test OOM SIGKILL after passing tests scores VOID(infrastructure) (#19571)" \
+	"yes 2 0 VOID(infrastructure: disk or memory)" \
+	"$(mutation_score_log rust "$W/rust-oom-sigkill.log" yes)"
+
+cat > "$W/rust-kill-exit101-no-double.log" <<'EOF'
+test session::tests::a ... FAILED
+test session::tests::b ... ok
+error: test failed, to rerun pass `--bin xpf-userspace-dp`
+Caused by:
+  process didn't exit successfully: `/work/target/release/deps/xpf_userspace_dp-abc --test-threads=1` (exit status: 101)
+EOF
+ck "rust exit status 101 alongside FAILED does not double-count (#19571)" "yes 2 1 KILLED" \
+	"$(mutation_score_log rust "$W/rust-kill-exit101-no-double.log" yes)"
+
+# #19571 R2 (Finding 2): ANSI SGR/OSC colored output under
+# `CARGO_TERM_COLOR=always` must not bypass build-break or failure detection.
+printf '\033[1m\033[31merror[\033]8;;https://doc.rust-lang.org/error_codes/E0308.html\033\\E0308\033]8;;\033\\]\033[0m\033[1m: mismatched types\033[0m\n\033[1m\033[91merror\033[0m\033[1m:\033[0m could not compile `userspace-dp` (lib test) due to 1 previous error\n' \
+	> "$W/rust-build-ansi.log"
+ck "rust ANSI/OSC-colored build break scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-ansi.log" yes)"
+
+printf 'test session::tests::a ... \033[32mok\033[0m\ntest session::tests::b ... \033[32mok\033[0m\n\033[1m\033[31merror[E0308]\033[0m\033[1m: mismatched types\033[0m\n' \
+	> "$W/rust-build-ansi-mixed.log"
+ck "rust ANSI-colored build break mixed with passing tests scores VOID(build break) (#19571)" \
+	"no 2 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-ansi-mixed.log" yes)"
+
+printf 'test session::tests::a ... \033[31mFAILED\033[0m\ntest session::tests::b ... \033[32mok\033[0m\n\033[1m\033[91merror\033[0m: test failed, to rerun pass `--bin xpf-userspace-dp`\n' \
+	> "$W/rust-kill-ansi.log"
+ck "rust ANSI-colored test failure with cargo epilogue scores KILLED (#19571)" "yes 2 1 KILLED" \
+	"$(mutation_score_log rust "$W/rust-kill-ansi.log" yes)"
+
+grep -qE '^[[:space:]]*gate_rust\(\).*CARGO_TERM_COLOR=never' "$here/mutate.sh" && r=0 || r=1
+ck "scripts/mutate.sh sets CARGO_TERM_COLOR=never in gate_rust (#19571)" "0" "$r"
+
+# #19571 R2 (Finding 3): Cargo/rustc/rustup build errors outside the initial 5
+# prefixes (manifest, dep/feature/target/lockfile, ICE, linker-exec,
+# proc-macro, unreadable source, rustup toolchain) must score VOID(build break)
+# even when another leg in make test-rust collected passing tests.
+cat > "$W/rust-build-feature-mixed.log" <<'EOF'
+running 2 tests
+test session::tests::a ... ok
+test session::tests::b ... ok
+error: Package `userspace-dp v0.1.0 (/work/userspace-dp)` does not have feature `debug-log`
+EOF
+ck "rust missing feature error alongside passing leg scores VOID(build break) (#19571)" \
+	"no 2 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-feature-mixed.log" yes)"
+
+cat > "$W/rust-build-ice-mixed.log" <<'EOF'
+running 2 tests
+test session::tests::a ... ok
+test session::tests::b ... ok
+error: internal compiler error: compiler/rustc_mir/src/lib.rs:1:1: unexpected
+EOF
+ck "rust internal compiler error alongside passing leg scores VOID(build break) (#19571)" \
+	"no 2 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-ice-mixed.log" yes)"
+
+cat > "$W/rust-build-manifest.log" <<'EOF'
+error: failed to parse manifest at `/work/userspace-dp/Cargo.toml`
+EOF
+ck "rust manifest parse failure scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-manifest.log" yes)"
+
+cat > "$W/rust-build-target.log" <<'EOF'
+error: no bin target named `xpf-userspace-dp`
+EOF
+ck "rust missing target error scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-target.log" yes)"
+
+cat > "$W/rust-build-lockfile.log" <<'EOF'
+error: the lock file /work/userspace-dp/Cargo.lock needs to be updated but --locked was passed to prevent this
+EOF
+ck "rust stale lockfile error scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-lockfile.log" yes)"
+
+cat > "$W/rust-build-linker-exec.log" <<'EOF'
+error: linker `cc` not found
+EOF
+ck "rust linker not found scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-linker-exec.log" yes)"
+
+cat > "$W/rust-build-proc-macro.log" <<'EOF'
+error: proc-macro panicked
+EOF
+ck "rust proc-macro panic scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-proc-macro.log" yes)"
+
+cat > "$W/rust-build-unreadable.log" <<'EOF'
+error: couldn't read userspace-dp/src/missing.rs: No such file or directory
+EOF
+ck "rust unreadable source file scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-unreadable.log" yes)"
+
+cat > "$W/rust-build-rustup.log" <<'EOF'
+error: toolchain '1.98.1-x86_64-unknown-linux-gnu' is not installed
+EOF
+ck "rust missing rustup toolchain scores VOID(build break) (#19571)" "no 0 0 VOID(build break)" \
+	"$(mutation_score_log rust "$W/rust-build-rustup.log" yes)"
+
+cat > "$W/rust-nonbuild-epilogues.log" <<'EOF'
+test session::tests::a ... FAILED
+error: bench failed, to rerun pass `--bench snat_allocator`
+error: doctest failed, to rerun pass `--doc`
+EOF
+ck "rust bench/doctest failure epilogues do not trigger build break (#19571)" "yes 1 1 KILLED" \
+	"$(mutation_score_log rust "$W/rust-nonbuild-epilogues.log" yes)"
 
 echo "== the HANG (#7611) =="
 # The fifth void shape, and the only one that leaves NO trace a `^--- FAIL`

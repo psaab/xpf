@@ -111,7 +111,7 @@ gate_go() {
 	# reading depends on it); 3/4 of the cell budget leaves room for build.
 	(cd "$REPO" && GOTESTJSON="$GOTESTJSON_LOG" GOTEST_TIMEOUT="$((MUTATE_CELL_TIMEOUT * 3 / 4))s" timeout --kill-after=30s "$MUTATE_CELL_TIMEOUT" make test-go) 2>&1
 }
-gate_rust() { (cd "$REPO" && timeout --kill-after=30s "$MUTATE_CELL_TIMEOUT" make test-rust) 2>&1; }
+gate_rust() { (cd "$REPO" && CARGO_TERM_COLOR=never timeout --kill-after=30s "$MUTATE_CELL_TIMEOUT" make test-rust) 2>&1; }
 
 printf 'cell\tfile\tlang\tapplied\tbuilt\tcollected\tfailed\tverdict\n' > "$OUT"
 
