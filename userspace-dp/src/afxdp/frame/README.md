@@ -10,7 +10,7 @@ inspect or rewrite a packet sitting in a UMEM frame.
 |------|---------|
 | `mod.rs` | Re-export hub + cross-module helpers (`apply_dscp_rewrite_to_frame`, `decode_frame_summary`, `frame_has_tcp_rst`, etc.). |
 | `byte_writes.rs` | In-place IP and L4 port rewrites (`write_ipv4_dst`, `write_ipv4_src`, `write_ipv6_dst`, `write_ipv6_src`, `write_l4_dst_port`, `write_l4_src_port`). |
-| `checksum.rs` | IPv4 header + L4 checksum incremental adjust + recompute. Owns the `checksum16_*` family, the `ChecksumFamily` enum, and the two zero-checksum predicates (`l4_udp_checksum_optional` — RFC 768 received-0 skip, IPv4 UDP only (#1840); `adjust_zero_checksum_illegal` — computed-0 → 0xFFFF canonicalization, v4 UDP / v6 UDP+ICMPv6 (#1839)). The v6 adjusters/recompute take a caller-supplied `rel_l4` (ext-aware offset, #1838). |
+| `checksum.rs` | IPv4 header + L4 checksum incremental adjust + recompute. Owns the `checksum16_*` family, the `ChecksumFamily` enum, and the two zero-checksum predicates (`l4_udp_checksum_optional` — received-0 UDP skip for both IPv4 per RFC 768 and IPv6 per RFC 6935/6936 / RFC 8200 §8.1 (#19466); `adjust_zero_checksum_illegal` — computed-0 → 0xFFFF canonicalization from a non-zero baseline, v4 UDP / v6 UDP+ICMPv6 (#1839)). The v6 adjusters/recompute take a caller-supplied `rel_l4` (ext-aware offset, #1838). |
 | `inspect.rs` | Read-only parsers / matchers used by screen, policy, conntrack hot paths. |
 | `addr_class.rs` | Address classification (#6926) — broadcast / multicast / directed-broadcast / invalid-ICMP-error-source predicates, split out of `inspect.rs` when it crossed the 2000-LOC [REFACTOR] tier. Chosen as the seam because it is the one group in that file with **zero** internal dependencies, so the move carried the whole property rather than scattering it. `inspect.rs` re-exports the consumed `pub(in crate::afxdp)` names because current callers use both a bare `use` and a fully-qualified `frame::inspect::` path. |
 | `generated.rs` | #2238: `generated_reply_session_key()` — parse a LOCALLY-GENERATED reply frame (Time Exceeded / policy-reject RST/ICMP-unreachable / SYN-cookie SYN-ACK/ACK-RST) back into its OWN egress `(SessionKey, ForwardPacketMeta)` so the output classifier (`tx::classify_generated_reply`) keys on the reply's real tuple, not the trigger's. Reuses `frame_l3_offset` + the bounded v6 ext-header walk (one wire parser). Cold path only; `None` on a parse failure → caller fails CLOSED. |
@@ -54,16 +54,18 @@ inspect or rewrite a packet sitting in a UMEM frame.
   cannot drift between paths. Every adjuster call within one
   `apply_nat_ipv6` invocation uses the SAME threaded `rel_l4` as the
   byte writes it balances — never re-derive mid-function.
-- **Zero-checksum rules are predicate-routed (#1839/#1840)**: the
-  RFC 768 received-0 skip (`l4_udp_checksum_optional`) is IPv4-UDP
-  only; the computed-0 → 0xFFFF canonicalization
-  (`adjust_zero_checksum_illegal`) covers v4 UDP and v6 UDP+ICMPv6
-  (NOT TCP — a computed TCP 0x0000 is wire-valid in both families).
-  Both rewrite paths route through the same predicates;
-  `apply_nat_port_rewrite` additionally applies the no-op-port parity
-  rule (v6 UDP stored 0x0000 + any port-NAT decision → 0xFFFF, even
-  when the port value is identical) so the descriptor's ≡0-delta
-  behavior matches byte-for-byte.
+- **Zero-checksum rules are predicate-routed (#1839/#1840/#19466)**: the
+  received-0 UDP skip (`l4_udp_checksum_optional`) covers UDP in BOTH
+  families — IPv4 per RFC 768 and IPv6 tunnel mode per RFC 6935/6936 as
+  allowed by RFC 8200 §8.1 (matching Linux netfilter `nf_nat_proto.c`;
+  incrementally folding a NAT delta into stored 0x0000 fabricates an
+  invalid non-zero checksum). The computed-0 → 0xFFFF canonicalization
+  (`adjust_zero_checksum_illegal`) covers v4 UDP and v6 UDP+ICMPv6 when
+  adjusting a non-zero baseline (NOT TCP — a computed TCP 0x0000 is
+  wire-valid in both families). Both the descriptor fast path
+  (`rewrite/ipv4.rs`, `rewrite/ipv6.rs`) and the generic rewrite path
+  (`checksum.rs`, `frame/mod.rs`) route through the same predicates and
+  agree byte-for-byte, including identity port NAT on stored 0x0000.
 - **Non-first fragments skip all L4 byte ops (#1852)**: a non-first IP
   fragment has no L4 header at the post-IP offset — those bytes are
   payload. The orchestrators compute the predicate ONCE
@@ -496,15 +498,15 @@ In-tree proptest harness (plan:
   payload-length field, oracle checksums, segment count), NAT
   composition.
 
-The #1838/#1839/#1840 defect trio is fixed and the domain gates that
-encoded it are lifted: NAT-applying and segmentation generators emit
-v6 extension-header chains, and the differential runs unmasked. The
-former defect pins are flipped to positive regression pins
+The #1838/#1839/#1840/#19466 defects are fixed and the domain gates that
+encoded them are lifted: NAT-applying and segmentation generators emit
+v6 extension-header chains and zero-checksum UDP datagrams in both
+families (RFC 768 v4 / RFC 6935+6936 v6 tunnel mode), and the
+differential runs unmasked. The regression pins cover every edge
 (`pin_1838_*_rewrites_real_l4`, `pin_1839_*_parity`,
-`pin_1840_*_family_gated` + the v4-skip counterpart and the
-same-port stored-zero parity pin). Valid-packet generators still
-never emit v6 UDP 0x0000 checksums — malformed per RFC 8200 §8.1 —
-so that encoding lives only in the deterministic pins.
+`pin_19466_v6_udp_zero_checksum_preserved`, `pin_19466_v6_tcp_zero_checksum_still_updated`,
+`pin_1840_v4_udp_zero_skip_preserved`, `pin_same_port_v6_udp_zero_parity_rule`,
+and `descriptor_v6_udp_computed_zero_canonicalizes`).
 
 Conventions:
 

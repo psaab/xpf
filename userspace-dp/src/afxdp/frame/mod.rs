@@ -2079,10 +2079,8 @@ pub(super) fn apply_nat_ipv6(
 // parameter's `ChecksumFamily` is `pub(in crate::afxdp::frame)` and
 // every caller lives in this file (apply_nat_ipv4/ipv6), so the fn
 // follows the type.
-// #[inline(always)] is a structural guarantee, not a perf tweak: both
-// callers pass `family` as a compile-time constant, so inlining folds
-// the v6-only §5.5 branch out of the v4 NAT path entirely (Codex
-// PR #1853 review — the v4 hot path must not pay for the v6 rule).
+// #[inline(always)] keeps `family` a compile-time constant at both call
+// sites so predicate dispatch in `adjust_l4_checksum_port` folds cleanly.
 #[inline(always)]
 pub(in crate::afxdp::frame) fn apply_nat_port_rewrite(
     packet: &mut [u8],
@@ -2121,28 +2119,6 @@ pub(in crate::afxdp::frame) fn apply_nat_port_rewrite(
         if old_port != new_dst_port {
             write_l4_dst_port(packet, l4_offset, new_dst_port);
             adjust_l4_checksum_port(packet, l4_offset, protocol, family, old_port, new_dst_port)?;
-        }
-    }
-
-    // #1840 §5.5 no-op-port parity rule: v6 UDP with a port-NAT
-    // decision present (even value-identity) mirrors the descriptor's
-    // ≡0-delta application, which canonicalizes a stored 0x0000 to
-    // 0xFFFF. If an old != new adjust already ran above, the stored
-    // value is no longer literal 0x0000 (the adjusters canonicalize
-    // their own computed zeros), so this only fires on the
-    // short-circuited identity case. v4 UDP stored-0 keeps the
-    // RFC 768 skip.
-    if family == ChecksumFamily::V6
-        && protocol == PROTO_UDP
-        && (nat.rewrite_src_port.is_some() || nat.rewrite_dst_port.is_some())
-    {
-        let csum_off = l4_offset.checked_add(6)?;
-        if let Some(stored) = packet.get(csum_off..csum_off + 2)
-            && stored == [0, 0]
-        {
-            packet
-                .get_mut(csum_off..csum_off + 2)?
-                .copy_from_slice(&0xFFFFu16.to_be_bytes());
         }
     }
 
@@ -2268,18 +2244,16 @@ pub(in crate::afxdp::frame) fn write_icmp_identifier(
 
 /// Incremental L4 checksum update for a single 16-bit port change.
 /// `family` gates the two zero-checksum rules through the shared
-/// predicates (#1840): the RFC 768 received-0 skip is IPv4-UDP-only
-/// (a v6 UDP 0x0000 is malformed per RFC 8200 §8.1 and gets adjusted
-/// like any other value), and the computed-0 canonicalization follows
-/// `adjust_zero_checksum_illegal` (UDP both families; ICMPv6 has no
-/// ports so only UDP is reachable here — identical output to the old
-/// unconditional UDP match, routed through the predicate for
-/// one-source-of-truth uniformity).
+/// predicates (#1839/#19466): stored-0 UDP preservation
+/// (`l4_udp_checksum_optional`) covers UDP in BOTH families (RFC 768 for
+/// IPv4, RFC 6935/6936 tunnel mode allowed by RFC 8200 §8.1 for IPv6),
+/// and computed-0 canonicalization follows `adjust_zero_checksum_illegal`
+/// (UDP both families; ICMPv6 has no ports so only UDP is reachable here,
+/// turning a non-zero baseline that folds to `0x0000` into `0xFFFF`).
 // Visibility narrowed from pub(super) in #1840 (same rationale as
 // apply_nat_port_rewrite — callers are all in frame/).
 // #[inline(always)]: same structural constant-family fold as
-// apply_nat_port_rewrite (the RFC 768 skip predicate becomes a
-// compile-time constant per call site).
+// apply_nat_port_rewrite (the predicates fold cleanly at each call site).
 #[inline(always)]
 pub(in crate::afxdp::frame) fn adjust_l4_checksum_port(
     packet: &mut [u8],

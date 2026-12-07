@@ -15,10 +15,11 @@
 //!     bytes — apply/undo restores the VALUE class, but the
 //!     one's-complement zero has two encodings and the round trip is
 //!     not representation-stable by design.
-//!   - #1840 fixed: valid-packet generators still never emit v6 UDP
-//!     zero checksums (malformed per RFC 8200 §8.1 — outside the
-//!     valid domain); the malformed encoding is covered by the
-//!     deterministic pins below.
+//!   - #19466 fixed: valid-packet generators emit zero-checksum UDP
+//!     datagrams in both families (RFC 768 for IPv4; RFC 6935/6936
+//!     tunnel mode allowed by RFC 8200 §8.1 for IPv6); both paths
+//!     preserve stored 0x0000 while keeping computed-0 → 0xFFFF
+//!     canonicalization for non-zero baselines.
 
 use super::oracle::{checksum_byte_ranges, first_diff_outside, oracle_packet_valid};
 use super::strategies::{
@@ -119,8 +120,9 @@ proptest! {
             pkt.rel_l4,
         );
 
-        // RFC 768 pin: a v4 UDP datagram sent without a checksum keeps
-        // the 0x0000 encoding through both rewrites.
+        // RFC 768 (v4) / RFC 6935+6936 (v6, #19466) pin: a UDP datagram
+        // sent without a checksum keeps the 0x0000 encoding through both
+        // rewrites.
         if pkt.udp_zero_csum {
             let off = pkt.rel_l4 + 6;
             prop_assert_eq!(&packet[off..off + 2], &[0u8, 0u8]);
@@ -1407,36 +1409,62 @@ fn pin_1839_v6_tcp_zero_encoding_parity() {
     }
 }
 
-/// #1839 descriptor-scope matrix (deterministic): a v6 UDP checksum
-/// that computes to 0x0000 via the descriptor's ≡0 delta IS
-/// canonicalized to 0xFFFF (RFC 8200 §8.1) — the predicate scoping
-/// removed TCP from the canonicalization, not UDP.
+/// #1839/#19466 computed-zero canonicalization (deterministic): a v6 UDP
+/// datagram arriving with a NON-ZERO valid checksum whose NAT delta folds
+/// the checksum to 0x0000 MUST still canonicalize to 0xFFFF (RFC 8200 §8.1)
+/// on BOTH the descriptor fast path and the generic path, with exact byte
+/// parity — stored-zero preservation (#19466) must NEVER leak a freshly
+/// computed 0x0000 onto the wire.
 #[test]
 fn descriptor_v6_udp_computed_zero_canonicalizes() {
-    let pkt = pin_packet_v6_with_zero_csum(PROTO_UDP);
-    // NOTE: stored 0x0000 with a genuinely-zero sum. For UDP this
-    // stored encoding is the malformed RFC 8200 case; the descriptor's
-    // delta application turns it into the canonical 0xFFFF.
+    let mut pkt = pin_packet(true, PROTO_UDP, 64, Vec::new());
+    let l4 = pkt.l4();
     let csum_rel = pkt.rel_l4 + 6;
+    let csum_off = l4 + 6;
+    let new_sport = pkt.src_port.wrapping_add(1);
+    let src = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt.frame[14 + 8..14 + 24]).unwrap());
+    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt.frame[14 + 24..14 + 40]).unwrap());
+
+    // Balance the last two payload bytes so the POST-NAT segment (with
+    // `new_sport`) has raw checksum 0x0000 (canonical wire encoding 0xFFFF).
+    let end = pkt.frame.len();
+    pkt.frame[l4..l4 + 2].copy_from_slice(&new_sport.to_be_bytes());
+    pkt.frame[csum_off..csum_off + 2].copy_from_slice(&[0, 0]);
+    pkt.frame[end - 2..].copy_from_slice(&[0, 0]);
+    let balance = checksum16_ipv6(src, dst, PROTO_UDP, &pkt.frame[l4..]);
+    pkt.frame[end - 2..].copy_from_slice(&balance.to_be_bytes());
+    assert_eq!(
+        checksum16_ipv6(src, dst, PROTO_UDP, &pkt.frame[l4..]),
+        0x0000,
+        "test setup: post-NAT raw checksum must be 0x0000"
+    );
+
+    // Restore the pre-NAT source port and write the valid non-zero pre-NAT
+    // UDP checksum.
+    pkt.frame[l4..l4 + 2].copy_from_slice(&pkt.src_port.to_be_bytes());
+    let pre_nat_csum = checksum16_ipv6(src, dst, PROTO_UDP, &pkt.frame[l4..]);
+    assert_ne!(pre_nat_csum, 0x0000, "test setup: pre-NAT checksum must be non-zero");
+    assert_ne!(pre_nat_csum, 0xffff, "test setup: pre-NAT checksum must not be 0xFFFF");
+    pkt.frame[csum_off..csum_off + 2].copy_from_slice(&pre_nat_csum.to_be_bytes());
+    assert!(oracle_packet_valid(&pkt.frame[pkt.l3..], AF6, PROTO_UDP, pkt.rel_l4, false).is_ok());
+
     let nat = NatDecision {
-        rewrite_src_port: Some(pkt.src_port),
+        rewrite_src_port: Some(new_sport),
         ..NatDecision::default()
     };
-    let desc = XdpDesc {
-        addr: DIFF_ADDR as u64,
-        len: pkt.frame.len() as u32,
-        options: 0,
-    };
-    let area = area_with_frame(&pkt.frame);
-    let rd = descriptor_for_packet(&pkt, nat, 0);
-    let d = apply_rewrite_descriptor(&area, desc, pkt.meta, &rd, None)
-        .expect("descriptor succeeds");
-    let out_d = area.slice(d.offset as usize, d.len as usize).unwrap();
+    let (out_g, out_d) = run_both_paths(&pkt, nat);
     assert_eq!(
         u16::from_be_bytes([out_d[14 + csum_rel], out_d[14 + csum_rel + 1]]),
         0xffff,
-        "v6 UDP computed-zero must canonicalize to 0xFFFF on the descriptor path"
+        "v6 UDP non-zero baseline folding to 0 must canonicalize to 0xFFFF on descriptor path"
     );
+    assert_eq!(
+        u16::from_be_bytes([out_g[14 + csum_rel], out_g[14 + csum_rel + 1]]),
+        0xffff,
+        "v6 UDP non-zero baseline folding to 0 must canonicalize to 0xFFFF on generic path"
+    );
+    assert_eq!(out_g, out_d, "v6 UDP computed-zero canonicalization parity");
+    assert!(oracle_packet_valid(&out_d[14..], AF6, PROTO_UDP, pkt.rel_l4, false).is_ok());
 }
 
 /// Run the full generic in-place rewrite and the descriptor fast path
@@ -1469,44 +1497,121 @@ fn run_both_paths(pkt: &ValidPacket, nat: NatDecision) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// (f) #1840 (D2) FIXED pin: the RFC 768 zero-checksum skip in
-/// `adjust_l4_checksum_port` is family-gated (`l4_udp_checksum_optional`
-/// — IPv4 UDP only). A (malformed per RFC 8200 §8.1) v6 UDP datagram
-/// with stored 0x0000 gets its checksum adjusted through a generic
-/// port rewrite, byte-identical to the descriptor path's delta
-/// application. (Flipped from the #1824 defect pin asserting the
-/// ungated skip.)
+/// (f) #19466 pin (supersedes #1840 family gate): a v6 UDP datagram
+/// carrying stored checksum 0x0000 (RFC 6935/6936 tunnel mode, allowed
+/// by RFC 8200 §8.1) MUST preserve 0x0000 across same-family IPv6 SNAT,
+/// DNAT, static NAT (dual-sided), and port-rewriting NAT on BOTH the
+/// descriptor fast path and the generic rewrite path, with exact
+/// byte-for-byte parity (matching Linux netfilter `nf_nat_proto.c`).
 #[test]
-fn pin_1840_v6_udp_zero_skip_family_gated() {
-    let mut pkt = pin_packet(true, PROTO_UDP, 64, Vec::new());
-    let csum_off = pkt.l4() + 6;
-    // Force the malformed v6-UDP-zero encoding.
-    pkt.frame[csum_off..csum_off + 2].copy_from_slice(&[0, 0]);
+fn pin_19466_v6_udp_zero_checksum_preserved() {
+    let new_src: Ipv6Addr = "2001:db8:aaaa::10".parse().unwrap();
+    let new_dst: Ipv6Addr = "2001:db8:bbbb::20".parse().unwrap();
+
+    for (label, ext) in [
+        ("plain", Vec::new()),
+        ("ext-hbh", vec![ExtHdr::HopByHop(1)]),
+    ] {
+        let mut pkt = pin_packet(true, PROTO_UDP, 64, ext);
+        let csum_off = pkt.l4() + 6;
+        pkt.frame[csum_off..csum_off + 2].copy_from_slice(&[0, 0]);
+        pkt.udp_zero_csum = true;
+        let new_sport = pkt.src_port.wrapping_add(7);
+        let new_dport = pkt.dst_port.wrapping_add(13);
+
+        let cases = [
+            (
+                "snat-addr-only",
+                NatDecision {
+                    rewrite_src: Some(IpAddr::V6(new_src)),
+                    ..NatDecision::default()
+                },
+            ),
+            (
+                "dnat-addr-only",
+                NatDecision {
+                    rewrite_dst: Some(IpAddr::V6(new_dst)),
+                    ..NatDecision::default()
+                },
+            ),
+            (
+                "static-dual-addr",
+                NatDecision {
+                    rewrite_src: Some(IpAddr::V6(new_src)),
+                    rewrite_dst: Some(IpAddr::V6(new_dst)),
+                    ..NatDecision::default()
+                },
+            ),
+            (
+                "port-only",
+                NatDecision {
+                    rewrite_src_port: Some(new_sport),
+                    ..NatDecision::default()
+                },
+            ),
+            (
+                "snat+dnat+ports",
+                NatDecision {
+                    rewrite_src: Some(IpAddr::V6(new_src)),
+                    rewrite_dst: Some(IpAddr::V6(new_dst)),
+                    rewrite_src_port: Some(new_sport),
+                    rewrite_dst_port: Some(new_dport),
+                    ..NatDecision::default()
+                },
+            ),
+        ];
+
+        for (case_name, nat) in cases {
+            let mut packet = pkt.l3_packet();
+            assert!(
+                apply_nat_ipv6(&mut packet, pkt.rel_l4, PROTO_UDP, nat, false).is_some(),
+                "{label}/{case_name}: apply_nat_ipv6 must succeed"
+            );
+            assert_eq!(
+                u16::from_be_bytes([packet[pkt.rel_l4 + 6], packet[pkt.rel_l4 + 7]]),
+                0x0000,
+                "{label}/{case_name}: generic path must preserve v6 UDP stored 0x0000"
+            );
+
+            let (out_g, out_d) = run_both_paths(&pkt, nat);
+            let out_csum = 14 + pkt.rel_l4 + 6;
+            assert_eq!(
+                u16::from_be_bytes([out_d[out_csum], out_d[out_csum + 1]]),
+                0x0000,
+                "{label}/{case_name}: descriptor path must preserve v6 UDP stored 0x0000"
+            );
+            assert_eq!(
+                out_g, out_d,
+                "{label}/{case_name}: generic and descriptor outputs must be byte-identical"
+            );
+        }
+    }
+}
+
+/// #19466 TCP guard: unlike UDP, IPv6 TCP stored 0x0000 is a valid
+/// one's-complement checksum value and MUST still be updated (NEVER
+/// skipped) across address and port NAT on BOTH paths.
+#[test]
+fn pin_19466_v6_tcp_zero_checksum_still_updated() {
+    let pkt = pin_packet_v6_with_zero_csum(PROTO_TCP);
+    let csum_rel = pkt.rel_l4 + 16;
+    assert_eq!(
+        u16::from_be_bytes([pkt.frame[14 + csum_rel], pkt.frame[14 + csum_rel + 1]]),
+        0x0000,
+        "test setup: v6 TCP starts at valid 0x0000"
+    );
     let nat = NatDecision {
+        rewrite_src: Some(IpAddr::V6("2001:db8:aaaa::10".parse().unwrap())),
         rewrite_src_port: Some(pkt.src_port.wrapping_add(1)),
         ..NatDecision::default()
     };
-
-    // Generic path: port rewritten AND checksum adjusted from 0.
-    let mut packet = pkt.l3_packet();
-    assert!(apply_nat_ipv6(&mut packet, pkt.rel_l4, PROTO_UDP, nat, false).is_some());
-    assert_eq!(
-        u16::from_be_bytes([packet[40], packet[41]]),
-        pkt.src_port.wrapping_add(1),
-        "generic path rewrites the port"
-    );
-    assert_ne!(
-        u16::from_be_bytes([packet[40 + 6], packet[40 + 7]]),
-        0x0000,
-        "#1840 fixed: malformed v6 UDP stored-0 is adjusted, not skipped"
-    );
-
-    // Full-path parity: generic output byte-identical to descriptor.
     let (out_g, out_d) = run_both_paths(&pkt, nat);
-    assert_eq!(
-        out_g, out_d,
-        "#1840 fixed: both paths agree byte-for-byte on the malformed v6 UDP input"
-    );
+    let csum_g = u16::from_be_bytes([out_g[14 + csum_rel], out_g[14 + csum_rel + 1]]);
+    let csum_d = u16::from_be_bytes([out_d[14 + csum_rel], out_d[14 + csum_rel + 1]]);
+    assert_ne!(csum_g, 0x0000, "v6 TCP stored 0x0000 must be updated on generic path");
+    assert_ne!(csum_d, 0x0000, "v6 TCP stored 0x0000 must be updated on descriptor path");
+    assert_eq!(out_g, out_d, "v6 TCP stored 0x0000 NAT parity");
+    assert!(oracle_packet_valid(&out_d[14..], AF6, PROTO_TCP, pkt.rel_l4, false).is_ok());
 }
 
 /// #1840 family-gate regression guard (v4 counterpart): the RFC 768
@@ -1547,17 +1652,17 @@ fn pin_1840_v4_udp_zero_skip_preserved() {
     assert_eq!(out_g, out_d, "v4 zero-skip parity is byte-exact");
 }
 
-/// #1840 §5.5 same-port residual pin: malformed v6 UDP stored-0 ×
-/// IDENTITY port rewrite. The generic short-circuit (old == new) never
-/// calls the adjuster, but the no-op-port parity rule writes the
-/// canonical 0xFFFF — matching the descriptor's ≡0-delta application.
-/// The v4 counterpart stays 0x0000 on both paths (RFC 768 skip).
+/// #19466 same-port parity pin (replaces #1840 §5.5): v6 UDP stored-0 ×
+/// IDENTITY port rewrite preserves 0x0000 on BOTH the generic path and the
+/// descriptor fast path (even though the descriptor's identity-port delta
+/// is 0xFFFF != 0), matching the v4 counterpart byte-for-byte.
 #[test]
 fn pin_same_port_v6_udp_zero_parity_rule() {
-    // v6: both paths emit 0xFFFF.
+    // v6: both paths preserve 0x0000.
     let mut pkt = pin_packet(true, PROTO_UDP, 64, Vec::new());
     let csum_off = pkt.l4() + 6;
     pkt.frame[csum_off..csum_off + 2].copy_from_slice(&[0, 0]);
+    pkt.udp_zero_csum = true;
     let nat = NatDecision {
         rewrite_src_port: Some(pkt.src_port), // identity
         ..NatDecision::default()
@@ -1566,18 +1671,18 @@ fn pin_same_port_v6_udp_zero_parity_rule() {
     assert!(apply_nat_ipv6(&mut packet, pkt.rel_l4, PROTO_UDP, nat, false).is_some());
     assert_eq!(
         u16::from_be_bytes([packet[40 + 6], packet[40 + 7]]),
-        0xffff,
-        "§5.5 rule: identity port-NAT on stored-0 v6 UDP canonicalizes to 0xFFFF"
+        0x0000,
+        "#19466: identity port-NAT on stored-0 v6 UDP preserves 0x0000"
     );
     let (out_g, out_d) = run_both_paths(&pkt, nat);
     let out_csum = 14 + pkt.rel_l4 + 6;
     assert_eq!(
         u16::from_be_bytes([out_g[out_csum], out_g[out_csum + 1]]),
-        0xffff
+        0x0000
     );
     assert_eq!(
         u16::from_be_bytes([out_d[out_csum], out_d[out_csum + 1]]),
-        0xffff
+        0x0000
     );
     assert_eq!(out_g, out_d, "identity-port v6 UDP stored-0 parity");
 

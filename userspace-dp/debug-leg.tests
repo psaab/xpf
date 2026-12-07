@@ -342,8 +342,9 @@ xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::ipv4_proto_58_i
 xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::ipv4_recognized_proto_overflow_returns_none
 xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::ipv4_tcp_zero_not_canonicalized
 xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::ipv6_icmpv6_zero_canonicalizes_to_ffff
+xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::ipv6_udp_stored_zero_preserved_by_address_adjusters_19466
 xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::recompute_ipv6_icmpv6_computed_zero_canonicalizes_to_ffff
-xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::udp_checksum_optional_is_v4_udp_only
+xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::udp_checksum_optional_covers_udp_both_families
 xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::v4_field_delta_table
 xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::v6_addr_bytes_offsets_match_old_constants
 xpf-userspace-dp	afxdp::frame::checksum::l4_offset_helper_tests::v6_field_delta_table
@@ -508,7 +509,8 @@ xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_17261_descriptor_truncat
 xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_1838_generic_v6_nat_ext_header_rewrites_real_l4
 xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_1839_v6_tcp_zero_encoding_parity
 xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_1840_v4_udp_zero_skip_preserved
-xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_1840_v6_udp_zero_skip_family_gated
+xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_19466_v6_tcp_zero_checksum_still_updated
+xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_19466_v6_udp_zero_checksum_preserved
 xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_5466_descriptor_fragment_decline_frame_untouched
 xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_5466_descriptor_success_matches_generic
 xpf-userspace-dp	afxdp::frame::prop_tests::rewrite::pin_5466_descriptor_vlan_push_memmove_decline_frame_untouched
@@ -887,7 +889,7 @@ xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::local_destination_is
 xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::only_type_four_is_claimed_by_the_worker_8274
 xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::steered_set_membership_9587
 xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::unreadable_payload_stays_kernel_steered_8274
-xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::adjust_l4_checksum_port_v4_skip_v6_no_skip
+xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::adjust_l4_checksum_port_preserves_udp_zero_both_families
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::apply_descriptor_fabric_redirect_skips_nat_when_flag_is_false
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::apply_descriptor_ipv4_dnat_removes_vlan
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::apply_descriptor_ipv4_no_nat_ttl_and_checksum
@@ -1944,7 +1946,7 @@ xpf-userspace-dp	afxdp::tests_9782::post_nat_expected_ports_matrix_9782
 xpf-userspace-dp	afxdp::tests_9782::v4_udp_zero_checksum_preserved_under_reorder_9782
 xpf-userspace-dp	afxdp::tests_9782::v6_tcp_snat_port_survives_expected_ports_9782
 xpf-userspace-dp	afxdp::tests_9782::v6_udp_snat_port_survives_expected_ports_9782
-xpf-userspace-dp	afxdp::tests_9782::v6_udp_zero_checksum_computed_under_reorder_9782
+xpf-userspace-dp	afxdp::tests_9782::v6_udp_zero_checksum_preserved_under_reorder_9782
 xpf-userspace-dp	afxdp::tests_9950::f036_dnat_reply_nonfirst_translated_on_wire_9950
 xpf-userspace-dp	afxdp::tests_9950::f053_pool_snat_reply_nonfirst_translated_on_wire_9950
 xpf-userspace-dp	afxdp::tests_bind_forward::a_sibling_workers_replica_carries_zero_counters_for_a_live_session_7919

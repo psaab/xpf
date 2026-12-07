@@ -13,7 +13,8 @@ use super::super::byte_writes::{
     write_ipv6_dst, write_ipv6_src, write_l4_dst_port, write_l4_src_port,
 };
 use super::super::checksum::{
-    adjust_zero_checksum_illegal, l4_checksum_field_delta_v6, ChecksumFamily,
+    adjust_zero_checksum_illegal, l4_checksum_field_delta_v6, l4_udp_checksum_optional,
+    ChecksumFamily,
 };
 use super::super::v6_rel_l4_offset;
 use crate::afxdp::{RewriteDescriptor, UserspaceDpMeta, PROTO_TCP, PROTO_UDP};
@@ -141,24 +142,30 @@ pub(in crate::afxdp::frame) fn apply_rewrite_descriptor_ipv6(
             debug_assert!(packet.len() >= l4_csum_off + 2);
             let old_l4_csum =
                 u16::from_be_bytes([packet[l4_csum_off], packet[l4_csum_off + 1]]);
-            let mut l4sum = (!old_l4_csum as u32) & 0xffff;
-            l4sum += rd.l4_csum_delta as u32;
-            while (l4sum >> 16) != 0 {
-                l4sum = (l4sum & 0xffff) + (l4sum >> 16);
-            }
-            let new_l4 = !(l4sum as u16);
-            // #1839: computed-zero canonicalization scoped to the
-            // shared predicate (UDP + ICMPv6 for v6 — RFC 8200 §8.1
-            // mandates the 0 → 0xFFFF substitution for UDP only; a
-            // computed TCP 0x0000 is valid on the wire and now matches
-            // both the generic adjusters and v4 TCP behavior).
-            let final_csum =
-                if new_l4 == 0 && adjust_zero_checksum_illegal(meta.protocol, ChecksumFamily::V6) {
+            // Skip UDP checksum update if stored 0x0000 (RFC 6935/6936 tunnel
+            // mode allowed by RFC 8200 §8.1; #19466). TCP and ICMPv6 always
+            // update.
+            if !l4_udp_checksum_optional(meta.protocol, ChecksumFamily::V6) || old_l4_csum != 0 {
+                let mut l4sum = (!old_l4_csum as u32) & 0xffff;
+                l4sum += rd.l4_csum_delta as u32;
+                while (l4sum >> 16) != 0 {
+                    l4sum = (l4sum & 0xffff) + (l4sum >> 16);
+                }
+                let new_l4 = !(l4sum as u16);
+                // #1839: computed-zero canonicalization scoped to the
+                // shared predicate (UDP + ICMPv6 for v6 — RFC 8200 §8.1
+                // mandates the 0 → 0xFFFF substitution for UDP; a
+                // computed TCP 0x0000 is valid on the wire and matches
+                // both the generic adjusters and v4 TCP behavior).
+                let final_csum = if new_l4 == 0
+                    && adjust_zero_checksum_illegal(meta.protocol, ChecksumFamily::V6)
+                {
                     0xFFFFu16
                 } else {
                     new_l4
                 };
-            packet[l4_csum_off..l4_csum_off + 2].copy_from_slice(&final_csum.to_be_bytes());
+                packet[l4_csum_off..l4_csum_off + 2].copy_from_slice(&final_csum.to_be_bytes());
+            }
         }
     }
 }

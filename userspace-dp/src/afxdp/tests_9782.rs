@@ -649,15 +649,11 @@ fn v6_udp_snat_port_survives_expected_ports_9782() {
 }
 
 #[test]
-fn v6_udp_zero_checksum_computed_under_reorder_9782() {
-    // #1840: the zero-checksum skip is IPv4-only (RFC 8200 §8.1 mandates
-    // v6 UDP checksums), so a stored-0 v6 input gains a computed checksum
-    // through NAT. NOTE (adjacent gap, pre-existing, NOT this fix): the
-    // adjusters increment from the stored 0, which is not generally a
-    // valid checksum — identical before/after the reorder (enforce no-ops
-    // on untorn ports either way); a full recompute there is separate
-    // work. This cell pins only that the reorder preserves the port and
-    // the adjuster ran (nonzero) rather than skipped.
+fn v6_udp_zero_checksum_preserved_under_reorder_9782() {
+    // #19466 (supersedes #1840): RFC 6935/6936 tunnel mode (allowed by
+    // RFC 8200 §8.1) permits zero-checksum UDP/IPv6 datagrams, and
+    // incrementing from stored 0x0000 fabricates an invalid checksum.
+    // Same-family IPv6 NAT preserves 0x0000 while translating the port.
     let frame = build_v6_udp_frame(
         "2001:559:8585:ef00::102".parse().unwrap(),
         "2001:559:8585:80::200".parse().unwrap(),
@@ -676,7 +672,11 @@ fn v6_udp_zero_checksum_computed_under_reorder_9782() {
         Some((53001, 53)),
     );
     assert_eq!(u16::from_be_bytes([out[58], out[59]]), 40002);
-    assert_ne!(u16::from_be_bytes([out[64], out[65]]), 0);
+    assert_eq!(
+        u16::from_be_bytes([out[64], out[65]]),
+        0,
+        "v6 UDP zero checksum must stay zero (#19466)"
+    );
 }
 
 #[test]

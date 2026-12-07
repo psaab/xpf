@@ -1253,17 +1253,19 @@ fn apply_dscp_rewrite_to_ipv6_frame_updates_traffic_class() {
 }
 
 
-/// #1840: adjust_l4_checksum_port family pair — the RFC 768 stored-0
-/// skip fires for IPv4 UDP only; the same stored-0 v6 UDP input gets
-/// adjusted. Deterministic example (miri-COVERABLE twin of the
-/// prop_tests pins -- coverable, not covered: `afxdp::frame::` is not in
+/// #19466: adjust_l4_checksum_port preserves stored 0x0000 for UDP in BOTH
+/// IPv4 (RFC 768) and IPv6 (RFC 6935/6936 tunnel mode, allowed by RFC 8200
+/// §8.1), still updates stored 0x0000 for TCP in both families, and still
+/// canonicalizes a non-zero UDP checksum folding to 0x0000 into 0xFFFF.
+/// Deterministic example (miri-COVERABLE twin of the prop_tests pins --
+/// coverable, not covered: `afxdp::frame::` is not in
 /// userspace-dp/MIRI.registry, see #9499).
 #[test]
-fn adjust_l4_checksum_port_v4_skip_v6_no_skip() {
+fn adjust_l4_checksum_port_preserves_udp_zero_both_families() {
     // 8-byte UDP header at offset 0; checksum bytes at 6..8 = 0.
     let base = [0x12u8, 0x34, 0x56, 0x78, 0x00, 0x08, 0x00, 0x00];
 
-    // v4: stored 0 => skip (bytes unchanged).
+    // v4 UDP: stored 0 => preserved (bytes unchanged).
     let mut p = base;
     assert_eq!(
         adjust_l4_checksum_port(&mut p, 0, PROTO_UDP, ChecksumFamily::V4, 0x1234, 0x4321),
@@ -1271,21 +1273,35 @@ fn adjust_l4_checksum_port_v4_skip_v6_no_skip() {
     );
     assert_eq!(p, base, "v4 UDP stored-0 must keep the RFC 768 skip");
 
-    // v6: stored 0 => adjusted like any other value.
+    // v6 UDP: stored 0 => preserved (RFC 6935/6936 tunnel mode, #19466).
     let mut p = base;
     assert_eq!(
         adjust_l4_checksum_port(&mut p, 0, PROTO_UDP, ChecksumFamily::V6, 0x1234, 0x4321),
         Some(())
     );
-    let updated = u16::from_be_bytes([p[6], p[7]]);
     assert_eq!(
-        updated,
-        checksum16_adjust(0, &[0x1234], &[0x4321]),
-        "v6 UDP stored-0 must be incrementally adjusted (#1840)"
+        p, base,
+        "v6 UDP stored-0 must be preserved (#19466)"
     );
-    assert_ne!(updated, 0, "adjusted value is non-zero for this delta");
 
-    // Non-zero stored checksum adjusts identically on both families.
+    // TCP (both families): stored 0 => MUST still be updated (not skipped).
+    for family in [ChecksumFamily::V4, ChecksumFamily::V6] {
+        let mut tcp = [0u8; 20];
+        tcp[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        assert_eq!(
+            adjust_l4_checksum_port(&mut tcp, 0, PROTO_TCP, family, 0x1234, 0x4321),
+            Some(())
+        );
+        let updated = u16::from_be_bytes([tcp[16], tcp[17]]);
+        assert_eq!(
+            updated,
+            checksum16_adjust(0, &[0x1234], &[0x4321]),
+            "TCP stored-0 must still be updated for {family:?}"
+        );
+        assert_ne!(updated, 0);
+    }
+
+    // Non-zero stored UDP checksum adjusts identically on both families.
     let mut p4 = base;
     p4[6..8].copy_from_slice(&0xBEEFu16.to_be_bytes());
     let mut p6 = p4;
@@ -1301,6 +1317,24 @@ fn adjust_l4_checksum_port_v4_skip_v6_no_skip() {
         p4, p6,
         "non-zero stored checksum: families behave identically"
     );
+
+    // Non-zero UDP checksum folding to 0x0000 MUST still canonicalize to 0xFFFF.
+    let start = checksum16_adjust(0, &[0x4321], &[0x1234]);
+    assert_ne!(start, 0);
+    assert_eq!(checksum16_adjust(start, &[0x1234], &[0x4321]), 0);
+    for family in [ChecksumFamily::V4, ChecksumFamily::V6] {
+        let mut p = base;
+        p[6..8].copy_from_slice(&start.to_be_bytes());
+        assert_eq!(
+            adjust_l4_checksum_port(&mut p, 0, PROTO_UDP, family, 0x1234, 0x4321),
+            Some(())
+        );
+        assert_eq!(
+            u16::from_be_bytes([p[6], p[7]]),
+            0xffff,
+            "non-zero UDP folding to 0 must canonicalize to 0xFFFF for {family:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

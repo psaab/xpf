@@ -39,10 +39,11 @@
 //!     byte equality (empty mask). P-N1's apply+undo round trip still
 //!     masks checksum bytes — it restores the value class, not the
 //!     one's-complement zero representation.
-//!   - #1840: valid-packet generators still never emit v6 UDP checksum
-//!     0x0000 — that encoding is malformed per RFC 8200 §8.1 (outside
-//!     the VALID domain); the deterministic pins in `rewrite.rs` cover
-//!     the malformed encoding on both paths.
+//!   - #19466: valid-packet generators emit zero-checksum UDP datagrams
+//!     in both families (RFC 768 for IPv4; RFC 6935/6936 tunnel mode
+//!     allowed by RFC 8200 §8.1 for IPv6); both paths preserve stored
+//!     0x0000 while keeping computed-0 → 0xFFFF canonicalization for
+//!     non-zero baselines.
 
 use super::*;
 use proptest::prelude::*;

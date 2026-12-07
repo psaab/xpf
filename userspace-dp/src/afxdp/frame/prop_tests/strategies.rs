@@ -14,10 +14,9 @@
 //!
 //! NAT-applying properties see ext-headered v6 packets too (#1838
 //! fixed — the generators were widened when the fixed-40 defect was
-//! closed). Valid-packet generators still never emit v6 UDP zero
-//! checksums: that encoding is malformed on the wire (RFC 8200 §8.1),
-//! so it stays outside the VALID domain and is covered by the
-//! deterministic #1840 pins in `rewrite.rs` instead.
+//! closed) and zero-checksum UDP datagrams in both families (#19466 —
+//! RFC 768 for IPv4, RFC 6935/6936 tunnel mode allowed by RFC 8200 §8.1
+//! for IPv6).
 
 use super::*;
 
@@ -314,9 +313,8 @@ pub(super) fn build_valid_frame(spec: &PacketSpec) -> ValidPacket {
             checksum16_ipv4(s4, d4, spec.protocol, &frame[seg_start..])
         };
         let stored = if spec.protocol == PROTO_UDP {
-            if !spec.v6 && spec.udp_zero_csum {
-                // RFC 768: IPv4 UDP "no checksum" encoding. Never
-                // emitted for v6 (#1840 — that input is malformed).
+            if spec.udp_zero_csum {
+                // RFC 768 (IPv4) / RFC 6935+6936 tunnel mode (IPv6, #19466).
                 0u16
             } else if sum == 0 {
                 0xffff
@@ -377,7 +375,7 @@ pub(super) fn build_valid_frame(spec: &PacketSpec) -> ValidPacket {
         dst_ip,
         src_port,
         dst_port,
-        udp_zero_csum: !spec.v6 && spec.protocol == PROTO_UDP && spec.udp_zero_csum,
+        udp_zero_csum: spec.protocol == PROTO_UDP && spec.udp_zero_csum,
         l4_header_len,
         payload_len: spec.payload_len,
     }
@@ -625,7 +623,7 @@ pub(super) fn arb_parse_packet(max_ext: usize) -> impl Strategy<Value = ValidPac
                     }
                     p => p,
                 };
-                let udp_zero_csum = udp_zero && !v6 && protocol == PROTO_UDP;
+                let udp_zero_csum = udp_zero && protocol == PROTO_UDP;
                 let ext = if v6 { ext } else { Vec::new() };
                 let spec = spec_from_parts(
                     parts,
@@ -646,8 +644,8 @@ pub(super) fn arb_parse_packet(max_ext: usize) -> impl Strategy<Value = ValidPac
 /// Valid packets for NAT-applying properties (P-N1..P-N4, P-T4 inputs):
 /// TCP/UDP only, TTL ≥ 2, v6 with ext-header chains up to 4 headers
 /// (re-admitted when #1838 was fixed — the chain stays within the
-/// 6-iteration walk bound), v6 UDP checksum never zero (malformed per
-/// RFC 8200 §8.1 — covered by the deterministic #1840 pins instead).
+/// 6-iteration walk bound), and UDP zero-checksum mode in both families
+/// (#19466 — RFC 768 for v4, RFC 6935/6936 tunnel mode for v6).
 pub(super) fn arb_nat_packet() -> impl Strategy<Value = ValidPacket> {
     (
         arb_tuple_parts(256),
@@ -659,7 +657,7 @@ pub(super) fn arb_nat_packet() -> impl Strategy<Value = ValidPacket> {
         any::<u32>(),
     )
         .prop_map(|(parts, v6, protocol, ihl, ext, udp_zero, seq)| {
-            let udp_zero_csum = udp_zero && !v6 && protocol == PROTO_UDP;
+            let udp_zero_csum = udp_zero && protocol == PROTO_UDP;
             let ext = if v6 { ext } else { Vec::new() };
             let spec = spec_from_parts(
                 parts,

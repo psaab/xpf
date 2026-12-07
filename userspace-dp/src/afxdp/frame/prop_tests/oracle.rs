@@ -18,14 +18,15 @@ use super::*;
 
 /// Validate the L3 packet (no Ethernet header) at a *known* L4 offset.
 /// `rel_l4` comes from generator ground truth, never from the parsers
-/// under test. `v4_udp_zero_ok` permits the RFC 768 "no checksum"
-/// encoding (only ever true for v4 UDP inputs built that way).
+/// under test. `udp_zero_ok` permits a stored `0x0000` UDP checksum
+/// (RFC 768 for IPv4; RFC 6935/6936 tunnel mode allowed by RFC 8200 §8.1
+/// for IPv6 — only ever true when the input datagram arrived with `0x0000`).
 pub(super) fn oracle_packet_valid(
     packet: &[u8],
     addr_family: u8,
     protocol: u8,
     rel_l4: usize,
-    v4_udp_zero_ok: bool,
+    udp_zero_ok: bool,
 ) -> Result<(), String> {
     if addr_family == strategies::AF4 {
         if packet.len() < 20 {
@@ -70,7 +71,7 @@ pub(super) fn oracle_packet_valid(
                 }
                 let stored = u16::from_be_bytes([seg[6], seg[7]]);
                 if stored == 0 {
-                    if !v4_udp_zero_ok {
+                    if !udp_zero_ok {
                         return Err("v4 UDP checksum became 0 unexpectedly".into());
                     }
                 } else if checksum16_ipv4(src, dst, PROTO_UDP, seg) != 0 {
@@ -120,9 +121,13 @@ pub(super) fn oracle_packet_valid(
                 }
                 let stored = u16::from_be_bytes([seg[6], seg[7]]);
                 if stored == 0 {
-                    return Err("v6 UDP stored checksum is 0x0000 (RFC 8200 violation)".into());
-                }
-                if checksum16_ipv6(src, dst, PROTO_UDP, seg) != 0 {
+                    if !udp_zero_ok {
+                        return Err(
+                            "v6 UDP stored checksum became 0x0000 unexpectedly (RFC 8200 §8.1)"
+                                .into(),
+                        );
+                    }
+                } else if checksum16_ipv6(src, dst, PROTO_UDP, seg) != 0 {
                     return Err("v6 UDP checksum invalid".into());
                 }
             }
@@ -151,12 +156,11 @@ pub(super) fn oracle_packet_valid(
 /// - v4: IP header checksum (10..12) + L4 checksum.
 /// - v6: L4 checksum only (no IP header checksum).
 ///
-/// NOT used by P-N3 anymore: since the #1838/#1839/#1840 trio fix the
-/// descriptor and generic paths agree byte-for-byte (the computed-zero
-/// canonicalization is predicate-scoped on both, the RFC 768 skip is
-/// family-gated on both, and the §5.5 no-op-port rule closes the
-/// stored-zero identity corner), so the differential runs with an
-/// EMPTY mask.
+/// NOT used by P-N3 anymore: since the #1838/#1839/#1840/#19466 fixes the
+/// descriptor and generic paths agree byte-for-byte (computed-zero
+/// canonicalization is predicate-scoped on both, and stored-0 UDP
+/// preservation covers both IPv4 and IPv6 on both paths including identity
+/// port NAT), so the differential runs with an EMPTY mask.
 pub(super) fn checksum_byte_ranges(
     addr_family: u8,
     protocol: u8,

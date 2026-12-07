@@ -165,23 +165,31 @@ pub(in crate::afxdp::frame) fn l4_checksum_field_delta_v6(protocol: u8) -> Optio
     }
 }
 
-/// Whether a received UDP datagram carries an OPTIONAL checksum that
-/// may legitimately be 0x0000 (RFC 768 — the checksum is optional for
-/// IPv4 UDP and 0x0000 means "no checksum was computed"). The
-/// incremental-adjust path must NOT fabricate a checksum for such a
-/// packet, so it skips. The skip is IPv4-only (#1840): RFC 8200 §8.1
-/// makes the UDP checksum mandatory for IPv6, so a v6 UDP 0x0000 is
-/// malformed input and the adjusters update it like any other value.
+/// Whether a received UDP datagram carries an optional/omitted checksum
+/// encoded as `0x0000` that incremental NAT must preserve rather than
+/// adjust.
+///
+/// Applies to UDP in BOTH families (#19466):
+/// - IPv4 UDP: optional checksum per RFC 768 (`0x0000` = no checksum).
+/// - IPv6 UDP: zero checksum permitted for tunnel encapsulations under
+///   RFC 6935 / RFC 6936 as allowed by RFC 8200 §8.1 (e.g., VXLAN/Geneve
+///   with `udp6zerocsumtx`/`udp6zerocsumrx`).
+///
+/// Incrementally folding a NAT delta into stored `0x0000` fabricates a
+/// bogus non-zero checksum unrelated to the payload, breaking RFC
+/// 6935/6936 receivers. Preserving `0x0000` matches Linux netfilter
+/// `nf_nat_proto.c` and IPv4 same-family behavior.
 ///
 /// This is a DISTINCT concept from `adjust_zero_checksum_illegal` (which
-/// canonicalizes a freshly-computed 0x0000 to 0xFFFF). It is intentionally
-/// kept as its own predicate so the two RFC concepts are not conflated.
+/// canonicalizes a freshly-computed `0x0000` from a non-zero baseline to
+/// `0xFFFF`). It is intentionally kept as its own predicate so the two
+/// RFC concepts are not conflated.
 #[inline(always)]
 pub(in crate::afxdp::frame) fn l4_udp_checksum_optional(
     protocol: u8,
-    family: ChecksumFamily,
+    _family: ChecksumFamily,
 ) -> bool {
-    family == ChecksumFamily::V4 && protocol == PROTO_UDP
+    protocol == PROTO_UDP
 }
 
 /// Map the metadata `addr_family` byte onto a `ChecksumFamily`. `None`
@@ -602,6 +610,9 @@ pub(in crate::afxdp) fn adjust_l4_checksum_ipv6_words(
         *packet.get(checksum_offset)?,
         *packet.get(checksum_offset + 1)?,
     ]);
+    if l4_udp_checksum_optional(protocol, ChecksumFamily::V6) && current == 0 {
+        return Some(());
+    }
     let mut updated = checksum16_adjust(current, old_words, new_words);
     if adjust_zero_checksum_illegal(protocol, ChecksumFamily::V6) && updated == 0 {
         updated = 0xffff;
@@ -631,6 +642,9 @@ pub(super) fn adjust_l4_checksum_ipv6_addr_bytes(
         *packet.get(checksum_offset)?,
         *packet.get(checksum_offset + 1)?,
     ]);
+    if l4_udp_checksum_optional(protocol, ChecksumFamily::V6) && current == 0 {
+        return Some(());
+    }
     let mut updated = checksum16_adjust_ipv6_addr_bytes(current, old_addr, new_addr);
     if adjust_zero_checksum_illegal(protocol, ChecksumFamily::V6) && updated == 0 {
         updated = 0xffff;
@@ -871,17 +885,146 @@ mod l4_offset_helper_tests {
     }
 
     #[test]
-    fn udp_checksum_optional_is_v4_udp_only() {
-        // #1840 family table: the RFC 768 "no checksum" skip exists
-        // for IPv4 UDP ONLY. RFC 8200 §8.1 makes the checksum
-        // mandatory for IPv6 UDP, so no v6 protocol may skip.
+    fn udp_checksum_optional_covers_udp_both_families() {
+        // #19466: received stored-0 UDP preservation applies to UDP in BOTH
+        // families (RFC 768 for IPv4; RFC 6935/6936 tunnel mode allowed by
+        // RFC 8200 §8.1 for IPv6). TCP and ICMP/ICMPv6 never skip.
         assert!(l4_udp_checksum_optional(PROTO_UDP, ChecksumFamily::V4));
         assert!(!l4_udp_checksum_optional(PROTO_TCP, ChecksumFamily::V4));
         assert!(!l4_udp_checksum_optional(PROTO_ICMPV6, ChecksumFamily::V4));
         assert!(!l4_udp_checksum_optional(PROTO_ICMP, ChecksumFamily::V4));
-        assert!(!l4_udp_checksum_optional(PROTO_UDP, ChecksumFamily::V6));
+        assert!(l4_udp_checksum_optional(PROTO_UDP, ChecksumFamily::V6));
         assert!(!l4_udp_checksum_optional(PROTO_TCP, ChecksumFamily::V6));
         assert!(!l4_udp_checksum_optional(PROTO_ICMPV6, ChecksumFamily::V6));
+        assert!(!l4_udp_checksum_optional(PROTO_ICMP, ChecksumFamily::V6));
+    }
+
+    #[test]
+    fn ipv6_udp_stored_zero_preserved_by_address_adjusters_19466() {
+        // #19466: both v6 incremental address adjusters preserve stored 0x0000
+        // for UDP (RFC 6935/6936 tunnel mode) while still updating TCP stored
+        // 0x0000 and still canonicalizing non-zero UDP folding to 0x0000 into
+        // 0xFFFF.
+        let old_addr: [u8; 16] = "2001:db8:1::1".parse::<Ipv6Addr>().unwrap().octets();
+        let new_addr: [u8; 16] = "2001:db8:2::99".parse::<Ipv6Addr>().unwrap().octets();
+        let old_words = ipv6_words_from_octets(old_addr);
+        let new_words = ipv6_words_from_octets(new_addr);
+
+        // 1. UDP stored 0x0000 stays 0x0000 in adjust_l4_checksum_ipv6_addr_bytes.
+        let mut p = vec![0u8; 60];
+        p[6] = PROTO_UDP;
+        assert_eq!(
+            adjust_l4_checksum_ipv6_addr_bytes(&mut p, 40, PROTO_UDP, &old_addr, &new_addr),
+            Some(())
+        );
+        assert_eq!(
+            u16::from_be_bytes([p[46], p[47]]),
+            0x0000,
+            "adjust_l4_checksum_ipv6_addr_bytes must preserve v6 UDP stored 0x0000"
+        );
+
+        // 2. UDP stored 0x0000 stays 0x0000 in adjust_l4_checksum_ipv6_words.
+        let mut p = vec![0u8; 60];
+        p[6] = PROTO_UDP;
+        assert_eq!(
+            adjust_l4_checksum_ipv6_words(&mut p, 40, PROTO_UDP, &old_words, &new_words),
+            Some(())
+        );
+        assert_eq!(
+            u16::from_be_bytes([p[46], p[47]]),
+            0x0000,
+            "adjust_l4_checksum_ipv6_words must preserve v6 UDP stored 0x0000"
+        );
+
+        // 3. TCP stored 0x0000 MUST still be updated (not skipped) in both adjusters.
+        let mut p_tcp_bytes = vec![0u8; 60];
+        p_tcp_bytes[6] = PROTO_TCP;
+        assert_eq!(
+            adjust_l4_checksum_ipv6_addr_bytes(
+                &mut p_tcp_bytes,
+                40,
+                PROTO_TCP,
+                &old_addr,
+                &new_addr,
+            ),
+            Some(())
+        );
+        let want_tcp = checksum16_adjust(0, &old_words, &new_words);
+        assert_ne!(want_tcp, 0, "test setup: non-zero delta for TCP");
+        assert_eq!(
+            u16::from_be_bytes([p_tcp_bytes[56], p_tcp_bytes[57]]),
+            want_tcp,
+            "adjust_l4_checksum_ipv6_addr_bytes must still update v6 TCP stored 0x0000"
+        );
+
+        let mut p_tcp_words = vec![0u8; 60];
+        p_tcp_words[6] = PROTO_TCP;
+        assert_eq!(
+            adjust_l4_checksum_ipv6_words(&mut p_tcp_words, 40, PROTO_TCP, &old_words, &new_words),
+            Some(())
+        );
+        assert_eq!(
+            u16::from_be_bytes([p_tcp_words[56], p_tcp_words[57]]),
+            want_tcp,
+            "adjust_l4_checksum_ipv6_words must still update v6 TCP stored 0x0000"
+        );
+
+        // 4. UDP non-zero baseline folding to 0x0000 MUST still canonicalize to 0xFFFF.
+        // Pick start = checksum16_adjust(0, &new_words, &old_words) so adjusting
+        // old_words -> new_words folds back to raw 0x0000.
+        let start = checksum16_adjust(0, &new_words, &old_words);
+        assert_ne!(start, 0, "test setup: non-zero pre-NAT checksum");
+        assert_eq!(checksum16_adjust(start, &old_words, &new_words), 0);
+
+        let mut p_canon_bytes = vec![0u8; 60];
+        p_canon_bytes[6] = PROTO_UDP;
+        p_canon_bytes[46..48].copy_from_slice(&start.to_be_bytes());
+        assert_eq!(
+            adjust_l4_checksum_ipv6_addr_bytes(
+                &mut p_canon_bytes,
+                40,
+                PROTO_UDP,
+                &old_addr,
+                &new_addr,
+            ),
+            Some(())
+        );
+        assert_eq!(
+            u16::from_be_bytes([p_canon_bytes[46], p_canon_bytes[47]]),
+            0xffff,
+            "v6 UDP non-zero baseline folding to 0 must canonicalize to 0xFFFF (_addr_bytes)"
+        );
+
+        let mut p_canon_words = vec![0u8; 60];
+        p_canon_words[6] = PROTO_UDP;
+        p_canon_words[46..48].copy_from_slice(&start.to_be_bytes());
+        assert_eq!(
+            adjust_l4_checksum_ipv6_words(
+                &mut p_canon_words,
+                40,
+                PROTO_UDP,
+                &old_words,
+                &new_words,
+            ),
+            Some(())
+        );
+        assert_eq!(
+            u16::from_be_bytes([p_canon_words[46], p_canon_words[47]]),
+            0xffff,
+            "v6 UDP non-zero baseline folding to 0 must canonicalize to 0xFFFF (_words)"
+        );
+
+        // 5. Truncated UDP header (missing checksum bytes) still fails closed with None.
+        let mut short = vec![0u8; 46];
+        short[6] = PROTO_UDP;
+        assert_eq!(
+            adjust_l4_checksum_ipv6_addr_bytes(&mut short, 40, PROTO_UDP, &old_addr, &new_addr),
+            None
+        );
+        assert_eq!(
+            adjust_l4_checksum_ipv6_words(&mut short, 40, PROTO_UDP, &old_words, &new_words),
+            None
+        );
     }
 
     #[test]
