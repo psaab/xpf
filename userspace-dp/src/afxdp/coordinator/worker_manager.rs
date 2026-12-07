@@ -202,13 +202,15 @@ impl WorkerManager {
     ///
     /// #6242: the two-pass signal-ALL-then-join-ALL order is load-bearing —
     /// join one worker while its peers are unsignalled and a peer that blocks
-    /// on a shared resource deadlocks the join. The XSK/heartbeat slot deletion
-    /// runs over `live` (slot-keyed) while the coordinator FDs are still open,
-    /// BEFORE clearing. `clear_records()` then drops each record's handle +
-    /// panic + exception_ring + last_resolution `Arc`s together, in one step —
-    /// subsuming the three `Coordinator.*.clear()` the pre-#6242 layout ran and
-    /// removing the dead #5289 content-clear loops that iterated the
-    /// already-emptied maps.
+    /// on a shared resource deadlocks the join. Heartbeat slot zeroing and XSK
+    /// slot deletion run over `live` (slot-keyed) while the coordinator FDs
+    /// are still open, BEFORE clearing — zeroing `userspace_heartbeat` first
+    /// so the XDP shim immediately sees `HEARTBEAT_STALE` before XSK sockets
+    /// are removed from `userspace_xsk_map`. `clear_records()` then drops each
+    /// record's handle + panic + exception_ring + last_resolution `Arc`s
+    /// together, in one step — subsuming the three `Coordinator.*.clear()` the
+    /// pre-#6242 layout ran and removing the dead #5289 content-clear loops
+    /// that iterated the already-emptied maps.
     pub(super) fn stop_and_clear(
         &mut self,
         xsk_map_fd: Option<&crate::afxdp::bpf_map::OwnedFd>,
@@ -227,14 +229,36 @@ impl WorkerManager {
         for (_worker_id, join) in std::mem::take(&mut self.joins) {
             let _ = join.join();
         }
-        if let Some(fd) = xsk_map_fd {
-            for (&slot, _) in &self.live {
-                let _ = delete_xsk_slot(fd.fd, slot);
-            }
-        }
+        // #19469: authoritative backstop zeroing heartbeat slots BEFORE
+        // deleting XSK slots. `BindingWorker::drop` already zeroes each live
+        // binding's slot before its XSK socket closes during `join.join()`;
+        // this post-join loop covers pre-bind / `SpawnFailed` /
+        // `BindIncomplete` slots where no `BindingWorker` survived.
+        // `userspace_heartbeat` is a `BPF_MAP_TYPE_ARRAY`, so
+        // `bpf_map_delete_elem` always returns `-EINVAL`. Writing `0` via
+        // `clear_heartbeat_slot` immediately makes `binding_ready_slot` report
+        // `HEARTBEAT_STALE` instead of keeping stopped slots heartbeat-fresh
+        // for up to 5s (and hitting `REDIRECT_ERR` after XSK removal).
         if let Some(fd) = heartbeat_map_fd {
             for (&slot, _) in &self.live {
-                let _ = delete_heartbeat_slot(fd.fd, slot);
+                if let Err(err) = clear_heartbeat_slot(fd.fd, slot) {
+                    eprintln!(
+                        "xpf-userspace-dp: teardown clear_heartbeat_slot failed slot={slot} fd={}: {err}",
+                        fd.fd
+                    );
+                }
+            }
+        }
+        if let Some(fd) = xsk_map_fd {
+            for (&slot, _) in &self.live {
+                if let Err(err) = delete_xsk_slot(fd.fd, slot) {
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        eprintln!(
+                            "xpf-userspace-dp: teardown delete_xsk_slot failed slot={slot} fd={}: {err}",
+                            fd.fd
+                        );
+                    }
+                }
             }
         }
         self.clear_records();
@@ -770,4 +794,147 @@ mod records_authority_tests_7209 {
     // assertion — that `clear_records` actually clears — is already made by
     // cell `a`. A cell whose assertion cannot fail is worse than no cell: it
     // reads as coverage of the refcount guarantee and provides none.
+}
+
+#[cfg(test)]
+mod heartbeat_teardown_19469_tests {
+    use super::*;
+    use crate::afxdp::WorkerCommand;
+    use crate::afxdp::bpf_map::{
+        OwnedFd, create_heartbeat_array_map_for_test, heartbeat_fresh_mono, lookup_heartbeat_slot,
+        require_heartbeat_array_root, update_heartbeat_slot,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    fn test_record(stop: Arc<AtomicBool>) -> WorkerRuntimeRecord {
+        let handle = WorkerHandle {
+            stop,
+            heartbeat: Arc::new(AtomicU64::new(0)),
+            commands: Arc::new(Mutex::new(VecDeque::<WorkerCommand>::new())),
+            session_export_ack: Arc::new(AtomicU64::new(0)),
+            cos_status: Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
+            runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
+            cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
+        };
+        WorkerRuntimeRecord::for_test(handle)
+    }
+
+    #[test]
+    fn stop_and_clear_clears_live_state_even_when_heartbeat_fd_errors_19469() {
+        let mut workers = WorkerManager::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        workers.register(0, test_record(stop), None);
+        workers.live.insert(1, Arc::new(BindingLiveState::new()));
+        workers.identities.insert(
+            1,
+            BindingIdentity {
+                slot: 1,
+                queue_id: 0,
+                worker_id: 0,
+                interface: Arc::<str>::from("ge-0-0-0"),
+                ifindex: 10,
+            },
+        );
+
+        let bad_xsk = OwnedFd { fd: -1 };
+        let bad_hb = OwnedFd { fd: -1 };
+        workers.stop_and_clear(Some(&bad_xsk), Some(&bad_hb));
+
+        assert!(
+            worker_stop.load(Ordering::Relaxed),
+            "stop_and_clear must signal worker stop even when map FDs error"
+        );
+        assert!(workers.records().is_empty());
+        assert!(workers.live.is_empty());
+        assert!(workers.identities.is_empty());
+    }
+
+    #[test]
+    fn stop_and_clear_zeroes_heartbeat_array_slots_after_joining_workers_19469() {
+        if !require_heartbeat_array_root(
+            "stop_and_clear_zeroes_heartbeat_array_slots_after_joining_workers_19469",
+        ) {
+            return;
+        }
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let hb_fd = Arc::new(create_heartbeat_array_map_for_test(16));
+        let unrelated_slot: u32 = 9;
+        let unrelated_ts = monotonic_nanos().max(60_000_000_000);
+        update_heartbeat_slot(hb_fd.fd, unrelated_slot, unrelated_ts).expect("seed unrelated slot");
+
+        let mut workers = WorkerManager::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let stamped = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_stamped = Arc::clone(&stamped);
+        let worker_hb_fd = Arc::clone(&hb_fd);
+        let join = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !worker_stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                let now = monotonic_nanos().max(60_000_000_000);
+                update_heartbeat_slot(worker_hb_fd.fd, 2, now).expect("worker stamp slot 2");
+                update_heartbeat_slot(worker_hb_fd.fd, 5, now).expect("worker stamp slot 5");
+                worker_stamped.store(true, Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        workers.register(0, test_record(stop), Some(join));
+        workers.live.insert(2, Arc::new(BindingLiveState::new()));
+        workers.live.insert(5, Arc::new(BindingLiveState::new()));
+
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stamped.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "worker thread did not stamp heartbeat slots in time"
+            );
+            std::thread::yield_now();
+        }
+        assert_ne!(
+            lookup_heartbeat_slot(hb_fd.fd, 2).expect("lookup slot 2 before stop"),
+            0,
+            "slot 2 must have a live heartbeat before stop_and_clear"
+        );
+        assert_ne!(
+            lookup_heartbeat_slot(hb_fd.fd, 5).expect("lookup slot 5 before stop"),
+            0,
+            "slot 5 must have a live heartbeat before stop_and_clear"
+        );
+
+        workers.stop_and_clear(None, Some(hb_fd.as_ref()));
+
+        assert!(workers.records().is_empty());
+        assert!(workers.live.is_empty());
+        assert!(workers.identities.is_empty());
+
+        let slot2_after = lookup_heartbeat_slot(hb_fd.fd, 2).expect("lookup slot 2 after stop");
+        let slot5_after = lookup_heartbeat_slot(hb_fd.fd, 5).expect("lookup slot 5 after stop");
+        let slot9_after =
+            lookup_heartbeat_slot(hb_fd.fd, unrelated_slot).expect("lookup unrelated slot");
+        assert_eq!(slot2_after, 0, "stop_and_clear must zero live slot 2");
+        assert_eq!(slot5_after, 0, "stop_and_clear must zero live slot 5");
+        assert_eq!(
+            slot9_after, unrelated_ts,
+            "stop_and_clear must not alter unrelated slot 9"
+        );
+
+        let now_ns = monotonic_nanos().max(60_000_000_000);
+        let timeout_ns = 5_000u64 * 1_000_000;
+        assert!(
+            now_ns.wrapping_sub(slot2_after) > timeout_ns,
+            "zeroed slot 2 must immediately classify as HEARTBEAT_STALE in binding_ready_slot"
+        );
+        assert!(!heartbeat_fresh_mono(slot2_after, now_ns));
+        assert!(!heartbeat_fresh_mono(slot5_after, now_ns));
+    }
 }

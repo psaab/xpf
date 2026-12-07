@@ -285,6 +285,7 @@ vm-test-root:
 	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-memlock-guards
 	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-xfrm-lifecycle
 	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-ctrl-row-root
+	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-heartbeat-array-root
 	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-frrconf-root
 	@$(MAKE) --no-print-directory test-testguard-overlay
 	@echo "make vm-test-root: the privilege-gated VM legs ran."
@@ -300,6 +301,18 @@ vm-test-root:
 test-ctrl-row-root:
 	XPF_REQUIRE_CTRL_ROW_ROOT=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
 		--bin xpf-userspace-dp -- --exact afxdp::bpf_map::ctrl_row::ctrl_row_root_tests::ctrl_row_root_18560
+
+# #19469: real BPF_MAP_TYPE_ARRAY verification for userspace_heartbeat slot
+# zeroing (`clear_heartbeat_slot`, `BindingWorker::drop` / bind rollback, and
+# `WorkerManager::stop_and_clear`). Unprivileged runs SKIP cleanly; this root
+# leg sets XPF_REQUIRE_HEARTBEAT_ARRAY_ROOT=1 so missing CAP_BPF fails it.
+.PHONY: test-heartbeat-array-root
+test-heartbeat-array-root:
+	XPF_REQUIRE_HEARTBEAT_ARRAY_ROOT=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
+		--bin xpf-userspace-dp -- --test-threads=1 --exact \
+		afxdp::bpf_map::ha::heartbeat_clear_19469_tests::clear_heartbeat_slot_writes_zero_on_real_bpf_array_19469 \
+		afxdp::coordinator::worker_manager::heartbeat_teardown_19469_tests::stop_and_clear_zeroes_heartbeat_array_slots_after_joining_workers_19469 \
+		afxdp::worker::heartbeat_drop_19469_tests::binding_worker_drop_and_bind_rollback_zero_real_bpf_array_19469
 
 # #19077: 4484 Case 1 (`frr.conf` group migration from root:root 0644 to
 # root:<frr-gid> 0640) needs a gid the process can fchown its own file to.

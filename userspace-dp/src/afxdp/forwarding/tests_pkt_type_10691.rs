@@ -29,7 +29,12 @@ fn run_lan_transit_10691(
         &frame,
         meta,
     );
-    (batch, dbg, sessions.len(), binding.scratch.scratch_recycle)
+    (
+        batch,
+        dbg,
+        sessions.len(),
+        std::mem::take(&mut binding.scratch.scratch_recycle),
+    )
 }
 
 fn run_lan_transit_v6_10691(
@@ -51,7 +56,12 @@ fn run_lan_transit_v6_10691(
         &frame,
         meta,
     );
-    (batch, dbg, sessions.len(), binding.scratch.scratch_recycle)
+    (
+        batch,
+        dbg,
+        sessions.len(),
+        std::mem::take(&mut binding.scratch.scratch_recycle),
+    )
 }
 
 fn peer_owns_wan_rg_10691() -> BTreeMap<i32, HAGroupRuntime> {

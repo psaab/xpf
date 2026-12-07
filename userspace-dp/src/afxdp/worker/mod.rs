@@ -722,6 +722,9 @@ impl BindingWorker {
             },
         };
         if register_xsk_now {
+            // #19469: if XSKMAP registration fails, returning Err drops
+            // `binding`, whose `Drop` impl zeroes `userspace_heartbeat[slot]`
+            // and `live.last_heartbeat` strictly before closing the XSK fd.
             register_binding_xsk(&binding, xsk_map_fd)?;
         }
         update_binding_debug_state(&mut binding);
@@ -1007,6 +1010,59 @@ impl BindingWorker {
     }
 }
 
+fn clear_binding_heartbeat_slot(
+    slot: u32,
+    heartbeat_map_fd: c_int,
+    live: &BindingLiveState,
+    context: &str,
+) {
+    live.set_last_heartbeat_at(0);
+    if heartbeat_map_fd >= 0 {
+        if let Err(err) = clear_heartbeat_slot(heartbeat_map_fd, slot) {
+            eprintln!(
+                "xpf-userspace-dp: {context} clear_heartbeat_slot failed slot={slot} fd={heartbeat_map_fd}: {err}"
+            );
+        }
+    }
+}
+
+fn rollback_heartbeat_slots_on_bind_failure<'a>(
+    bindings: impl IntoIterator<Item = &'a BindingWorker>,
+) {
+    for binding in bindings {
+        clear_binding_heartbeat_slot(
+            binding.slot,
+            binding.bpf_maps.heartbeat_map_fd,
+            &binding.live,
+            "shared-bind rollback",
+        );
+    }
+}
+
+/// #19469: zero `userspace_heartbeat[slot]` and `live.last_heartbeat` strictly
+/// BEFORE struct fields (`self.xsk.device` -> `xsk_socket__delete`) drop.
+///
+/// When a worker exits `worker_loop` (or unwinds on panic), `DeviceQueue::drop`
+/// closes the XSK socket and immediately evicts the slot from `USERSPACE_XSK_MAP`
+/// during `join.join()` — before `WorkerManager::stop_and_clear` reaches its
+/// post-join map cleanup (and on a single-worker panic, `stop_and_clear` never
+/// runs). Zeroing the heartbeat here ensures `binding_ready_slot` immediately
+/// observes `HEARTBEAT_STALE` before the XSK entry vanishes.
+///
+/// Safety: `Coordinator::bpf_maps` keeps `heartbeat_map_fd` alive until after
+/// `stop_and_clear` joins every worker; `BindingWorker` is the unique owner of
+/// its slot; test fixtures with `heartbeat_map_fd == -1` skip cleanly.
+impl Drop for BindingWorker {
+    fn drop(&mut self) {
+        clear_binding_heartbeat_slot(
+            self.slot,
+            self.bpf_maps.heartbeat_map_fd,
+            &self.live,
+            "binding-drop",
+        );
+    }
+}
+
 fn register_binding_xsk(
     binding: &BindingWorker,
     xsk_map_fd: c_int,
@@ -1218,8 +1274,12 @@ fn create_shared_binding_group(
             Ok(binding) => created.push((binding, plan.xsk_map_fd)),
             Err(err) => {
                 let msg = format!("shared UMEM group {group_key} bind failed: {err}");
+                // #19469: returning Err drops `created`, invoking `Drop for
+                // BindingWorker` to zero each created binding's heartbeat slot
+                // strictly before its XSK socket closes.
                 for live in &group_lives {
                     live.clear_socket_state();
+                    live.set_last_heartbeat_at(0);
                     live.set_error(msg.clone());
                 }
                 return Err(SharedGroupBindError::new(group_key, plans, msg));
@@ -1231,11 +1291,21 @@ fn create_shared_binding_group(
     for (binding, xsk_map_fd) in &created {
         if let Err(err) = register_binding_xsk(binding, *xsk_map_fd) {
             let msg = format!("shared UMEM group {group_key} XSKMAP registration failed: {err}");
+            // #19469: zero heartbeats BEFORE `delete_xsk_slot` removes any
+            // already-registered XSKMAP entry (which runs before `created` drops).
+            rollback_heartbeat_slots_on_bind_failure(created.iter().map(|(binding, _)| binding));
             for (map_fd, slot) in registered {
-                let _ = delete_xsk_slot(map_fd, slot);
+                if let Err(del_err) = delete_xsk_slot(map_fd, slot) {
+                    if del_err.raw_os_error() != Some(libc::ENOENT) {
+                        eprintln!(
+                            "xpf-userspace-dp: shared-bind rollback delete_xsk_slot failed slot={slot} fd={map_fd}: {del_err}"
+                        );
+                    }
+                }
             }
             for live in &group_lives {
                 live.clear_socket_state();
+                live.set_last_heartbeat_at(0);
                 live.set_error(msg.clone());
             }
             return Err(SharedGroupBindError::new(group_key, plans, msg));
@@ -2154,6 +2224,101 @@ mod tests {
             counters.cos_queue_lease_acquire_v8_calls, 23,
             "the new-flow refresh must not disturb the CoS lease counters its \
              sibling refresher owns"
+        );
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_drop_19469_tests {
+    use super::*;
+    use crate::afxdp::bpf_map::{
+        create_heartbeat_array_map_for_test, lookup_heartbeat_slot, require_heartbeat_array_root,
+        touch_heartbeat, update_heartbeat_slot,
+    };
+
+    #[test]
+    fn binding_worker_drop_clears_live_heartbeat_and_skips_negative_fd_19469() {
+        let binding = BindingWorker::new_for_mirror_test(4, 0, 10, 0);
+        assert_eq!(binding.bpf_maps.heartbeat_map_fd, -1);
+        let live = Arc::clone(&binding.live);
+        live.set_last_heartbeat_at(60_000_000_000);
+        assert_eq!(live.last_heartbeat.load(Ordering::Relaxed), 60_000_000_000);
+
+        drop(binding);
+
+        assert_eq!(
+            live.last_heartbeat.load(Ordering::Relaxed),
+            0,
+            "BindingWorker::drop must zero live.last_heartbeat even when heartbeat_map_fd == -1"
+        );
+    }
+
+    #[test]
+    fn binding_worker_drop_and_bind_rollback_zero_real_bpf_array_19469() {
+        if !require_heartbeat_array_root(
+            "binding_worker_drop_and_bind_rollback_zero_real_bpf_array_19469",
+        ) {
+            return;
+        }
+        let hb_fd = create_heartbeat_array_map_for_test(16);
+        let now_ns = monotonic_nanos().max(60_000_000_000);
+        let unrelated_slot: u32 = 11;
+        update_heartbeat_slot(hb_fd.fd, unrelated_slot, now_ns).expect("seed unrelated slot");
+
+        // Part A: `Drop for BindingWorker` zeroes the BPF array slot and live
+        // heartbeat strictly before `self.xsk.device` drops.
+        let mut binding = BindingWorker::new_for_mirror_test(4, 0, 10, 0);
+        binding.bpf_maps.heartbeat_map_fd = hb_fd.fd;
+        let live = Arc::clone(&binding.live);
+        touch_heartbeat(hb_fd.fd, 4, &live, now_ns).expect("stamp slot 4");
+        assert_eq!(
+            lookup_heartbeat_slot(hb_fd.fd, 4).expect("lookup 4 before drop"),
+            now_ns
+        );
+        assert_eq!(live.last_heartbeat.load(Ordering::Relaxed), now_ns);
+
+        drop(binding);
+
+        assert_eq!(
+            lookup_heartbeat_slot(hb_fd.fd, 4).expect("lookup 4 after drop"),
+            0,
+            "BindingWorker::drop must zero userspace_heartbeat[slot]"
+        );
+        assert_eq!(
+            live.last_heartbeat.load(Ordering::Relaxed),
+            0,
+            "BindingWorker::drop must zero live.last_heartbeat"
+        );
+        assert_eq!(
+            lookup_heartbeat_slot(hb_fd.fd, unrelated_slot).expect("lookup unrelated slot"),
+            now_ns
+        );
+
+        // Part B: `rollback_heartbeat_slots_on_bind_failure` zeroes every
+        // created binding's slot BEFORE `delete_xsk_slot` and BEFORE drop.
+        let mut b6 = BindingWorker::new_for_mirror_test(6, 0, 10, 0);
+        b6.bpf_maps.heartbeat_map_fd = hb_fd.fd;
+        let mut b8 = BindingWorker::new_for_mirror_test(8, 0, 10, 1);
+        b8.bpf_maps.heartbeat_map_fd = hb_fd.fd;
+        touch_heartbeat(hb_fd.fd, 6, &b6.live, now_ns).expect("stamp slot 6");
+        touch_heartbeat(hb_fd.fd, 8, &b8.live, now_ns).expect("stamp slot 8");
+
+        rollback_heartbeat_slots_on_bind_failure([&b6, &b8]);
+
+        assert_eq!(
+            lookup_heartbeat_slot(hb_fd.fd, 6).expect("lookup 6 after rollback"),
+            0
+        );
+        assert_eq!(
+            lookup_heartbeat_slot(hb_fd.fd, 8).expect("lookup 8 after rollback"),
+            0
+        );
+        assert_eq!(b6.live.last_heartbeat.load(Ordering::Relaxed), 0);
+        assert_eq!(b8.live.last_heartbeat.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            lookup_heartbeat_slot(hb_fd.fd, unrelated_slot)
+                .expect("lookup unrelated after rollback"),
+            now_ns
         );
     }
 }

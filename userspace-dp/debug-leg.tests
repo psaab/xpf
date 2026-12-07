@@ -191,6 +191,8 @@ xpf-userspace-dp	afxdp::coordinator::wg_control::tun_origin::tests::wg_tun_origi
 xpf-userspace-dp	afxdp::coordinator::wg_control::tun_origin::tests::wg_tun_origin_icmpv6_reply_does_not_initiate_14958
 xpf-userspace-dp	afxdp::coordinator::wg_control::tun_origin::tests::wg_tun_origin_icmpv6_reply_publish_skips_14958
 xpf-userspace-dp	afxdp::coordinator::wg_control::tun_origin::tests::wg_tun_origin_outer_recursion
+xpf-userspace-dp	afxdp::coordinator::worker_manager::heartbeat_teardown_19469_tests::stop_and_clear_clears_live_state_even_when_heartbeat_fd_errors_19469
+xpf-userspace-dp	afxdp::coordinator::worker_manager::heartbeat_teardown_19469_tests::stop_and_clear_zeroes_heartbeat_array_slots_after_joining_workers_19469
 xpf-userspace-dp	afxdp::cos::admission::tests::admission_ecn_per_flow_threshold_matches_share_cap_denominator
 xpf-userspace-dp	afxdp::cos::admission::tests::shared_exact_buffer_shard_limit_partitions_bytes_and_floors_to_frame
 xpf-userspace-dp	afxdp::cos::admission::tests::shared_exact_buffer_shard_limit_respects_partition_and_frame_floor

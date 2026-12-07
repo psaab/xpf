@@ -473,11 +473,11 @@ fn plan_workers(
 
 /// #6240 phase: PUBLISH. Move the owned BPF map FDs onto `coord.bpf_maps`
 /// (transferring ownership so `stop_inner`'s teardown order governs their drop —
-/// join workers, delete XSK/heartbeat slots while the FDs live, THEN drop the
-/// `OwnedFd`s) and publish the mirror-target + CoS owner/active-shard maps the
-/// workers read — BEFORE any replay or launch. Verbatim move of the pre-#6240
-/// inline block (the `session_map_raw_fd` read stays in the shell, before the
-/// move).
+/// join workers, zero heartbeat slots and delete XSK slots while the FDs live,
+/// THEN drop the `OwnedFd`s) and publish the mirror-target + CoS
+/// owner/active-shard maps the workers read — BEFORE any replay or launch.
+/// Verbatim move of the pre-#6240 inline block (the `session_map_raw_fd` read
+/// stays in the shell, before the move).
 fn publish_runtime(
     coord: &mut Coordinator,
     workers: &BTreeMap<u32, Vec<BindingPlan>>,
