@@ -239,12 +239,22 @@ func (s *Store) EnterConfigureSession(sessionID string) error {
 		return err
 	}
 	if s.configDir {
-		// Allow re-entry by same session — and treat it as activity, so a
-		// long-lived interactive session refreshes its idle lease (#4476)
-		// rather than being reclaimed out from under itself.
+		// Allow re-entry by same session in the same (shared) mode — and treat
+		// it as activity, so a long-lived interactive session refreshes its
+		// idle lease (#4476) rather than being reclaimed out from under itself.
 		if sessionID != "" && s.configHolder == sessionID {
 			s.configLockAt = time.Now()
 			return nil
+		}
+		// #19488: check effectiveHolderLocked() BEFORE reclaimStaleLockLocked.
+		// If this session already holds the lock in EXCLUSIVE mode, cross-mode
+		// re-entry must NOT fall through to reclaimStaleLockLocked (which past
+		// the 10-minute idle lease would wipe this session's own staged
+		// candidate, clear its dirty bit, delete its reclaimedHolders mark,
+		// and return nil) and must NOT silently downgrade exclusive -> shared
+		// or report misleading ErrConfigLocked ("locked by another user").
+		if sessionID != "" && s.effectiveHolderLocked() == sessionID {
+			return fmt.Errorf("%w (currently exclusive; requested shared)", ErrConfigAlreadyInMode)
 		}
 		// #4476: reclaim a stale lease before rejecting. The current holder may
 		// be a REST client that took the lock and never released it — the
@@ -319,15 +329,25 @@ func (s *Store) enterConfigureExclusive(holder string) error {
 		// ordering is the whole fix for the second row above.
 		//
 		// AND IT MATCHES ON exclusiveHolder, NOT effectiveHolderLocked(). Using
-		// the effective holder would make a SHARED-mode holder's call to this
-		// function return nil while leaving the lock shared: the caller would
-		// believe it had upgraded to exclusive and would not have. A silent
-		// failure to acquire the stronger lock is worse than a refusal, so a
-		// shared holder asking for exclusive falls through and is refused --
-		// which is what it already did before this change.
+		// the effective holder for the nil return would make a SHARED-mode
+		// holder's call to this function return nil while leaving the lock
+		// shared: the caller would believe it had upgraded to exclusive and
+		// would not have. A silent failure to acquire the stronger lock is
+		// worse than a refusal.
 		if s.exclusiveHolder == holder {
 			s.configLockAt = time.Now()
 			return nil
+		}
+		// #19488: check effectiveHolderLocked() BEFORE reclaimStaleLockLocked.
+		// Letting a shared-mode holder fall through to reclaimStaleLockLocked
+		// meant that past the 10-minute idle lease the holder reclaimed its
+		// own lock, wiped its staged candidate, deleted its reclaimedHolders
+		// mark, and returned nil; on a fresh lease it returned misleading
+		// ErrConfigLocked ("locked by another user"). Refuse cross-mode
+		// re-entry explicitly with ErrConfigAlreadyInMode while leaving the
+		// staged candidate and idle-lease timestamp untouched.
+		if s.effectiveHolderLocked() == holder {
+			return fmt.Errorf("%w (currently shared; requested exclusive)", ErrConfigAlreadyInMode)
 		}
 		// #4476: reclaim a stale lease before rejecting, same idle-lease
 		// contract as EnterConfigureSession.

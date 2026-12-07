@@ -82,6 +82,7 @@ pkg/config.FRRNameAlias16867ForTest	cross-package seam: called by tests in pkg/f
 pkg/config.SeedDNSAnswerCacheForTest	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon
 pkg/config.SetLookupAddressDNSNameForTest	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/configstore and 1 more
 pkg/config.ValidateClusterAuthKeyOverlapForTest	cross-package seam: called by tests in pkg/cluster
+pkg/configstore.(Store).BackdateConfigLockForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi (#19488)
 pkg/configstore.(Store).CancelConfirmTimerForTesting	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon and 1 more
 pkg/configstore.(Store).ConfirmGenForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon
 pkg/configstore.(Store).InvokeRollbackTimerForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon

@@ -192,6 +192,13 @@ func (c *ctl) dispatchOperational(line string) error {
 	}
 	switch parts[0] {
 	case "configure":
+		// #19488: defense-in-depth if dispatchOperational("configure ...") is
+		// invoked directly while already in configuration mode. Checked before
+		// the non-TTY guard and before issuing EnterConfigure RPC so neither
+		// the daemon lock nor local editPath is disturbed.
+		if c.configMode.Load() {
+			return fmt.Errorf("already in configuration mode; exit configuration mode before running configure")
+		}
 		// Hard-error when the readline instance is nil (i.e. `cli -c
 		// "configure"` from a non-TTY context). Entering configuration
 		// mode without a follow-up interactive command is useless: -c
@@ -508,6 +515,12 @@ func (c *ctl) dispatchConfig(line string) error {
 	case "run":
 		if len(parts) < 2 {
 			return fmt.Errorf("run: missing command")
+		}
+		// #19488: reject `run configure ...` from inside configuration mode so
+		// the active session never sends a cross-mode EnterConfigure RPC on
+		// the same gRPC connection or clears its local editPath.
+		if parts[1] == "configure" {
+			return fmt.Errorf("already in configuration mode; exit configuration mode before running configure")
 		}
 		return c.dispatchOperational(strings.Join(parts[1:], " "))
 

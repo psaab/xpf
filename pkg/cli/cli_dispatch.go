@@ -496,6 +496,11 @@ func (c *CLI) dispatchOperational(line string) error {
 	}
 	switch parts[0] {
 	case "configure":
+		// #19488: defense-in-depth if dispatchOperational("configure ...") is
+		// invoked directly while this console already holds the config lock.
+		if c.store != nil && c.store.InConfigModeForSession(localConfigSessionID) {
+			return fmt.Errorf("already in configuration mode; exit configuration mode before running configure")
+		}
 		if c.cluster != nil && !c.cluster.IsLocalPrimary(0) {
 			return fmt.Errorf("error: node is not primary for RG0, configure on the primary node")
 		}
@@ -705,6 +710,13 @@ func (c *CLI) dispatchConfig(line string) error {
 	case "run":
 		if len(parts) < 2 {
 			return fmt.Errorf("run: missing command")
+		}
+		// #19488: reject `run configure ...` (including unambiguous prefix
+		// abbreviations like `run conf`) from inside configuration mode so the
+		// active session cannot re-enter configure or attempt a cross-mode
+		// lock acquisition over its own staged candidate.
+		if resolved, err := resolveCommand(parts[1], operationalCommands); err == nil && resolved == "configure" {
+			return fmt.Errorf("already in configuration mode; exit configuration mode before running configure")
 		}
 		return c.dispatchOperational(strings.Join(parts[1:], " "))
 	case "annotate":

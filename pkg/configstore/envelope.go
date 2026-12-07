@@ -77,6 +77,19 @@ var ErrRescueNotFound = errors.New("no rescue configuration exists")
 // preserved for operators that grep logs; only the error VALUE is new.
 var ErrConfigLocked = errors.New("configuration is locked by another user")
 
+// ErrConfigAlreadyInMode tags an EnterConfigureSession /
+// EnterConfigureExclusive refusal when the calling session ALREADY holds the
+// configuration lock in the OTHER mode (a shared-mode holder calling
+// EnterConfigureExclusive, or an exclusive-mode holder calling
+// EnterConfigureSession) (#19488).
+//
+// Cross-mode re-entry is refused BEFORE reclaimStaleLockLocked so an idle
+// holder cannot reclaim its own expired lease and silently wipe its staged
+// candidate, and returns a distinct sentinel rather than ErrConfigLocked
+// ("locked by another user"), which is false when the caller itself is the
+// holder and would mislead deferrable retry loops.
+var ErrConfigAlreadyInMode = errors.New("session is already in configuration mode in a different mode; exit configuration mode before changing modes")
+
 // ErrClusterReadOnly tags a rejected config mutation on a cluster node that
 // is NOT the RG0 primary (a read-only secondary; config authority is the
 // primary). It is returned both at the EnterConfigure* gate AND on every

@@ -1743,8 +1743,13 @@ config-edit DoS.
   (`PromoteRollback`) are timer/peer paths, not user activity, and do not
   refresh.
 - **Reclaim on acquire** — `EnterConfigureSession` /
-  `EnterConfigureExclusive` call `reclaimStaleLockLocked()` before
-  rejecting a would-be entrant. It releases the current lock (mirroring
+  `EnterConfigureExclusive` check same-mode self-reentry (`configHolder` /
+  `exclusiveHolder`, refreshing `configLockAt`) and then cross-mode
+  same-holder re-entry (`effectiveHolderLocked()`, refusing with
+  `ErrConfigAlreadyInMode` without touching the candidate or idle lease,
+  #19488) **before** calling `reclaimStaleLockLocked()`. Only a *different*
+  session may reclaim a lock idle past `configLockLeaseTTL`:
+  `reclaimStaleLockLocked()` releases the current lock (mirroring
   `ForceExitConfigure`'s teardown, including `exclusiveHolder` /
   `editPath`) **only** when `time.Since(configLockAt) >=
   configLockLeaseTTL`, then the caller enters cleanly. A stale lock is

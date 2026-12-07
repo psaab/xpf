@@ -110,3 +110,18 @@ func (s *Store) SetAfterCandidateGateSampleForTesting(fn func()) {
 	s.afterCandidateGateSampleForTesting = fn
 	s.mu.Unlock()
 }
+
+// BackdateConfigLockForTesting rewinds the active config lock's idle-lease
+// timestamp by by so cross-package tests (pkg/cli, pkg/grpcapi) can exercise
+// the idle-lease boundary deterministically without sleeping (#19488).
+// Returns false if the store is not currently in configuration mode. Not for
+// production callers.
+func (s *Store) BackdateConfigLockForTesting(by time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.configDir {
+		return false
+	}
+	s.configLockAt = s.configLockAt.Add(-by)
+	return true
+}
