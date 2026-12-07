@@ -44,6 +44,7 @@ patched_postinst() {
       -e "s#/etc/xpf/node-id#$ROOT/etc/xpf/node-id#g" \
       -e "s#/etc/xpf/appliance#$ROOT/etc/xpf/appliance#g" \
       -e "s#/etc/xpf/\.configdb#$ROOT/etc/xpf/.configdb#g" \
+      -e "s#/usr/local/sbin/xpf-uefi-slots#$ROOT/usr/local/sbin/xpf-uefi-slots#g" \
       -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
       "$POSTINST" > "$ROOT/postinst.raw"
     # #19531/#16458: simulate debhelper's substitution of the standalone
@@ -119,6 +120,21 @@ patched_postinst() {
         echo "FAIL: patched postinst missing rewritten node-id gate"; exit 1; }
     grep -Fq "[ \"\$XPFD_PRIOR_ACTIVE\" = \"1\" ] && [ -d $ROOT/run/systemd/system ] && ! systemctl is-active --quiet xpfd" "$ROOT/postinst" || {
         echo "FAIL: patched postinst missing prior-active-gated systemd-directory safety net"; exit 1; }
+    grep -Fq "if [ -e $ROOT/etc/xpf/appliance ] || [ -d $ROOT/etc/xpf/.configdb ]; then" "$ROOT/postinst" || {
+        echo "FAIL: patched postinst missing rewritten #16458 foreign-host guard"; exit 1; }
+    awk -v app="$ROOT/etc/xpf/appliance" -v db="$ROOT/etc/xpf/.configdb" '
+      {
+        line = $0
+        while ((i = index(line, app)) > 0) line = substr(line, 1, i - 1) substr(line, i + length(app))
+        while ((i = index(line, db)) > 0) line = substr(line, 1, i - 1) substr(line, i + length(db))
+        if (index(line, "/etc/xpf/appliance") > 0 || index(line, "/etc/xpf/.configdb") > 0) {
+          exit 1
+        }
+      }
+    ' "$ROOT/postinst" || {
+        echo "FAIL: patched postinst still contains un-rewritten /etc/xpf/appliance or /etc/xpf/.configdb reference"; exit 1; }
+    grep -Fq "UEFI_SLOTS_BIN=\"\${XPF_UEFI_SLOTS_BIN:-$ROOT/usr/local/sbin/xpf-uefi-slots}\"" "$ROOT/postinst" || {
+        echo "FAIL: patched postinst missing rewritten UEFI_SLOTS_BIN default"; exit 1; }
 }
 
 run_scenario() {
@@ -747,20 +763,30 @@ scenario_oldbug_repairs_to_staged_proves_nontautology() {
 # #10751 fresh-install barrier: with no live daemon and booted systemd, the
 # first-install branch must start the barrier live (dh_installsystemd
 # --no-start only stages it for next boot).
-patched_postinst_barrier_live() {
+# Re-arms ONLY the barrier gate and stubs nft with no table present; leaves
+# $ROOT/etc/xpf unmarked so each scenario explicitly chooses its #16458
+# ownership state (unowned, appliance marker, or .configdb directory).
+patched_postinst_barrier_gate() {
     # Re-arm ONLY the barrier gate; the path rewrite leaves the production
     # systemd-directory predicate intact but no fixture directory exists here.
+    # shellcheck disable=SC2016  # literal \$SBIN matched inside postinst source
     sed -i 's|^            if \[ -d .*/run/systemd/system \] && \[ -x "\$SBIN/xpfd" \]; then # 10751-BARRIER-GATE|            if true; then # 10751-BARRIER-GATE|' "$ROOT/postinst"
     grep -Fq 'if true; then # 10751-BARRIER-GATE' "$ROOT/postinst" || {
         echo "FAIL: barrier gate re-arm did not match (postinst drift?)"; exit 1; }
-    # Mark the sandbox host as xpf-owned (#16458) so the fresh-install barrier
-    # scenarios exercise the barrier injection path deterministically on any
-    # test host (regardless of host /etc/xpf state).
+    NFT_TABLE_PRESENT=no
+    NFT_TABLE_SHELL=no
+    export NFT_TABLE_PRESENT NFT_TABLE_SHELL
+    unset FLOCK_HELD FLOCK_ERROR
+    stub_nft
+}
+
+mark_xpf_appliance() {
     mkdir -p "$ROOT/etc/xpf"
     : > "$ROOT/etc/xpf/appliance"
-    NFT_TABLE_PRESENT=no
-    export NFT_TABLE_PRESENT
-    stub_nft
+}
+
+mark_xpf_configdb() {
+    mkdir -p "$ROOT/etc/xpf/.configdb"
 }
 
 stub_systemctl() {
@@ -779,7 +805,8 @@ EOF
 
 scenario_first_install_starts_barrier_without_daemon() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 1
     PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure ""
     grep -Fq 'nft list table inet xpf_input_barrier' "$NFT_LOG" || {
@@ -792,7 +819,8 @@ scenario_first_install_starts_barrier_without_daemon() {
 
 scenario_first_install_injects_barrier_with_active_unhanded_daemon() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 0
     PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure ""
     grep -Fq 'nft list table inet xpf_input_barrier' "$NFT_LOG" || {
@@ -876,14 +904,15 @@ EOF
 
 scenario_first_install_skips_barrier_when_table_live() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 0
     NFT_TABLE_PRESENT=yes
     export NFT_TABLE_PRESENT
     PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure ""
     grep -Fq 'nft list table inet xpf_input_barrier' "$NFT_LOG" || {
         echo "FAIL: postinst did not probe kernel barrier state"; exit 1; }
-    if grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
         echo "FAIL: postinst injected the barrier despite a live table"; exit 1
     fi
     if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl is-active --quiet xpfd' "$SYSTEMCTL_LOG"; then
@@ -893,7 +922,8 @@ scenario_first_install_skips_barrier_when_table_live() {
 
 scenario_first_install_injects_barrier_when_table_shell() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 0
     NFT_TABLE_PRESENT=yes
     NFT_TABLE_SHELL=yes
@@ -907,7 +937,8 @@ scenario_first_install_injects_barrier_when_table_shell() {
 
 scenario_first_install_skips_barrier_with_live_handoff_marker() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 0
     stub_flock
     FLOCK_HELD=yes
@@ -915,7 +946,7 @@ scenario_first_install_skips_barrier_with_live_handoff_marker() {
     mkdir -p "$ROOT/run/xpf"
     : > "$ROOT/run/xpf/early-input-handoff.done"
     PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure ""
-    if grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
         echo "FAIL: postinst injected the barrier despite a handoff marker (raw-binary daemon?)"; exit 1
     fi
     if [ -e "$NFT_LOG" ] && grep -Fq 'nft list table' "$NFT_LOG"; then
@@ -928,7 +959,8 @@ scenario_first_install_skips_barrier_with_live_handoff_marker() {
 
 scenario_first_install_injects_barrier_with_stale_handoff_marker() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 1
     stub_flock
     unset FLOCK_HELD
@@ -944,7 +976,8 @@ scenario_first_install_injects_barrier_with_stale_handoff_marker() {
 
 scenario_first_install_proceeds_without_flock_binary() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 1
     # NOTE: no stub_flock — and the system PATH is withheld so flock(1)
     # is genuinely unresolvable; every OTHER external the fresh-install
@@ -971,7 +1004,8 @@ scenario_first_install_proceeds_without_flock_binary() {
 
 scenario_first_install_skips_barrier_on_flock_error() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 0
     stub_flock
     FLOCK_ERROR=yes
@@ -985,7 +1019,7 @@ scenario_first_install_skips_barrier_on_flock_error() {
     # the generic-nonzero branch (residual contract), not a util-linux code.
     grep -Fq 'flock exit=2' "$FLOCK_LOG" || {
         echo "FAIL: flock stub did not take the error path (fixture vacuous)"; exit 1; }
-    if grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
         echo "FAIL: postinst injected despite a flock error (residual contract: errors read live)"; exit 1
     fi
     if [ -e "$NFT_LOG" ] && grep -Fq 'nft list table' "$NFT_LOG"; then
@@ -995,7 +1029,8 @@ scenario_first_install_skips_barrier_on_flock_error() {
 
 scenario_first_install_toctou_recreated_marker_is_0600() {
     build_first_install_success
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 1
     stub_flock_toctou
     command -v stat >/dev/null 2>&1 || { echo "FAIL: test host lacks stat for the mode assert"; exit 1; }
@@ -1020,9 +1055,102 @@ scenario_first_install_toctou_recreated_marker_is_0600() {
         echo "FAIL: TOCTOU-recreated marker mode = $mode, want 600 (probe must run under umask 077)"; exit 1; }
 }
 
+# === #16458/#19417: foreign-host barrier GUARD matrix ===
+# Unowned host (neither $ROOT/etc/xpf/appliance nor $ROOT/etc/xpf/.configdb):
+# GUARD=0 must skip both `systemctl is-active --quiet xpfd` and
+# `systemctl enable --now xpf-input-closed.service` (RED on a GUARD=1 mutant).
+scenario_first_install_unowned_host_skips_barrier_16458() {
+    build_first_install_success
+    patched_postinst_barrier_gate
+    stub_systemctl 1
+    [ ! -e "$ROOT/etc/xpf/appliance" ] && [ ! -e "$ROOT/etc/xpf/.configdb" ] || {
+        echo "FAIL: precondition: sandbox host must be unowned"; exit 1; }
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "" 2>"$ROOT/stderr.txt"
+    grep -Fq 'nft list table inet xpf_input_barrier' "$NFT_LOG" || {
+        echo "FAIL: postinst did not enter barrier gate before evaluating #16458 GUARD"; exit 1; }
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: unowned host enabled live input barrier despite GUARD=0"; exit 1
+    fi
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl is-active --quiet xpfd' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: unowned host ran systemctl is-active --quiet xpfd despite GUARD=0"; exit 1
+    fi
+    [ ! -e "$SYSTEMCTL_LOG" ] || {
+        echo "FAIL: unowned host invoked systemctl unexpectedly: $(cat "$SYSTEMCTL_LOG")"; exit 1; }
+    grep -Fq 'host is not xpf-owned' "$ROOT/stderr.txt" || {
+        echo "FAIL: unowned host did not log #16458 GUARD=0 skip message"; exit 1; }
+}
+
+# Owned via appliance marker only ($ROOT/etc/xpf/appliance exists, .configdb absent):
+# GUARD=1 probes xpfd and enables+starts xpf-input-closed.service.
+scenario_first_install_appliance_only_marker_injects_barrier_16458() {
+    build_first_install_success
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
+    stub_systemctl 1
+    [ -e "$ROOT/etc/xpf/appliance" ] && [ ! -e "$ROOT/etc/xpf/.configdb" ] || {
+        echo "FAIL: precondition: expected appliance-only ownership marker"; exit 1; }
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "" 2>"$ROOT/stderr.txt"
+    grep -Fq 'nft list table inet xpf_input_barrier' "$NFT_LOG" || {
+        echo "FAIL: appliance-only install did not probe kernel barrier state"; exit 1; }
+    grep -Fq 'systemctl is-active --quiet xpfd' "$SYSTEMCTL_LOG" || {
+        echo "FAIL: appliance-only install did not probe xpfd under GUARD=1"; exit 1; }
+    grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG" || {
+        echo "FAIL: appliance-only install did not enable live input barrier under GUARD=1"; exit 1; }
+    if grep -Fq 'host is not xpf-owned' "$ROOT/stderr.txt"; then
+        echo "FAIL: appliance-only install logged unowned-host skip message"; exit 1
+    fi
+}
+
+# Owned via committed configdb directory only ($ROOT/etc/xpf/.configdb dir exists,
+# appliance marker absent): GUARD=1 probes xpfd and enables+starts the barrier.
+scenario_first_install_configdb_only_marker_injects_barrier_16458() {
+    build_first_install_success
+    patched_postinst_barrier_gate
+    mark_xpf_configdb
+    stub_systemctl 1
+    [ ! -e "$ROOT/etc/xpf/appliance" ] && [ -d "$ROOT/etc/xpf/.configdb" ] || {
+        echo "FAIL: precondition: expected configdb-dir-only ownership marker"; exit 1; }
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "" 2>"$ROOT/stderr.txt"
+    grep -Fq 'nft list table inet xpf_input_barrier' "$NFT_LOG" || {
+        echo "FAIL: configdb-only install did not probe kernel barrier state"; exit 1; }
+    grep -Fq 'systemctl is-active --quiet xpfd' "$SYSTEMCTL_LOG" || {
+        echo "FAIL: configdb-only install did not probe xpfd under GUARD=1"; exit 1; }
+    grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG" || {
+        echo "FAIL: configdb-only install did not enable live input barrier under GUARD=1"; exit 1; }
+    if grep -Fq 'host is not xpf-owned' "$ROOT/stderr.txt"; then
+        echo "FAIL: configdb-only install logged unowned-host skip message"; exit 1
+    fi
+}
+
+# Regular file at $ROOT/etc/xpf/.configdb (not a directory, appliance absent):
+# `[ -d .../etc/xpf/.configdb ]` is false so GUARD=0 skips systemctl.
+scenario_first_install_configdb_regular_file_skips_barrier_16458() {
+    build_first_install_success
+    patched_postinst_barrier_gate
+    mkdir -p "$ROOT/etc/xpf"
+    : > "$ROOT/etc/xpf/.configdb"
+    stub_systemctl 1
+    [ ! -e "$ROOT/etc/xpf/appliance" ] && [ -f "$ROOT/etc/xpf/.configdb" ] && [ ! -d "$ROOT/etc/xpf/.configdb" ] || {
+        echo "FAIL: precondition: expected regular file (non-dir) at .configdb"; exit 1; }
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure "" 2>"$ROOT/stderr.txt"
+    grep -Fq 'nft list table inet xpf_input_barrier' "$NFT_LOG" || {
+        echo "FAIL: regular-file .configdb install did not enter barrier gate"; exit 1; }
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl enable --now xpf-input-closed.service' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: regular-file .configdb enabled live input barrier despite [ -d ] false"; exit 1
+    fi
+    if [ -e "$SYSTEMCTL_LOG" ] && grep -Fq 'systemctl is-active --quiet xpfd' "$SYSTEMCTL_LOG"; then
+        echo "FAIL: regular-file .configdb ran systemctl is-active --quiet xpfd despite [ -d ] false"; exit 1
+    fi
+    [ ! -e "$SYSTEMCTL_LOG" ] || {
+        echo "FAIL: regular-file .configdb invoked systemctl unexpectedly: $(cat "$SYSTEMCTL_LOG")"; exit 1; }
+    grep -Fq 'host is not xpf-owned' "$ROOT/stderr.txt" || {
+        echo "FAIL: regular-file .configdb did not take GUARD=0 unowned branch"; exit 1; }
+}
+
 scenario_upgrade_never_starts_barrier() {
     build_hardened "1.0.0"
-    patched_postinst_barrier_live
+    patched_postinst_barrier_gate
+    mark_xpf_appliance
     stub_systemctl 1
     grep -Fq '10751-BARRIER-GATE' "$ROOT/postinst" || {
         echo "FAIL: barrier block missing from patched postinst; absence pin would be vacuous"; exit 1; }
@@ -1632,6 +1760,10 @@ scenario_standalone_dpkg_root_skips_cut_and_start() {
 scenario_first_install_starts_xpfd_via_deb_systemd_invoke() {
     build_first_install_success
     mkdir -p "$ROOT/run/systemd/system" "$ROOT/bin"
+    NFT_TABLE_PRESENT=no
+    NFT_TABLE_SHELL=no
+    export NFT_TABLE_PRESENT NFT_TABLE_SHELL
+    stub_nft
     DSI_LOG="$ROOT/deb-systemd-invoke.log"
     DSH_LOG="$ROOT/deb-systemd-helper.log"
     SYSTEMCTL_LOG="$ROOT/systemctl.log"
@@ -1668,6 +1800,10 @@ scenario_first_install_unowned_starts_xpfd_before_input_closed_enable() {
     # never pulls in the global input DROP barrier.
     build_first_install_success
     mkdir -p "$ROOT/run/systemd/system" "$ROOT/bin"
+    NFT_TABLE_PRESENT=no
+    NFT_TABLE_SHELL=no
+    export NFT_TABLE_PRESENT NFT_TABLE_SHELL
+    stub_nft
     ORDER_LOG="$ROOT/order.log"
     cat > "$ROOT/bin/systemctl" <<EOF
 #!/bin/sh
@@ -1689,6 +1825,9 @@ EOF
     chmod +x "$ROOT/bin/deb-systemd-invoke"
     XPF_TEST_SIMULATE_INPUT_CLOSED_ENABLE=1 PATH="$ROOT/bin:$PATH" \
         "$ROOT/postinst" configure "" 2>"$ROOT/postinst.log"
+    if grep -Fq 'systemctl enable --now xpf-input-closed.service' "$ORDER_LOG"; then
+        echo "FAIL: unowned host enabled live input barrier during first-install ordering check"; exit 1
+    fi
     start_line=$(grep -n -F 'deb-systemd-invoke start xpfd.service' "$ORDER_LOG" | head -n1 | cut -d: -f1)
     enable_line=$(grep -n -F 'deb-systemd-helper enable xpf-input-closed.service' "$ORDER_LOG" | head -n1 | cut -d: -f1)
     [ -n "$start_line" ] || { echo "FAIL: xpfd.service start not logged"; exit 1; }
@@ -1702,6 +1841,10 @@ EOF
 scenario_first_install_dpkg_root_skips_start() {
     build_first_install_success
     mkdir -p "$ROOT/run/systemd/system" "$ROOT/bin"
+    NFT_TABLE_PRESENT=no
+    NFT_TABLE_SHELL=no
+    export NFT_TABLE_PRESENT NFT_TABLE_SHELL
+    stub_nft
     DSI_LOG="$ROOT/deb-systemd-invoke.log"
     cat > "$ROOT/bin/systemctl" <<'EOF'
 #!/bin/sh
@@ -1766,6 +1909,10 @@ run_scenario first_install_injects_barrier_with_stale_handoff_marker
 run_scenario first_install_proceeds_without_flock_binary
 run_scenario first_install_skips_barrier_on_flock_error
 run_scenario first_install_toctou_recreated_marker_is_0600
+run_scenario first_install_unowned_host_skips_barrier_16458
+run_scenario first_install_appliance_only_marker_injects_barrier_16458
+run_scenario first_install_configdb_only_marker_injects_barrier_16458
+run_scenario first_install_configdb_regular_file_skips_barrier_16458
 run_scenario upgrade_never_starts_barrier
 run_scenario recovers_cli_through_current
 run_scenario recovers_helper_through_current
