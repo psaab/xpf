@@ -13,6 +13,13 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 )
 
+// ErrInterfaceCountersNotApplicable aliases dataplane.ErrInterfaceCountersNotApplicable
+// so operator packages that already depend on pkg/dataplane/userspace
+// (such as pkg/monitoriface) can classify design-unbound kernel-path and
+// logical-child interface counter reads via errors.Is without adding a
+// direct import of root pkg/dataplane (#19373).
+var ErrInterfaceCountersNotApplicable = dataplane.ErrInterfaceCountersNotApplicable
+
 type userspaceCounterSnapshot struct {
 	rxPackets         uint64
 	txPackets         uint64

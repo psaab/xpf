@@ -1,6 +1,7 @@
 package monitoriface
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,14 @@ import (
 	"github.com/psaab/xpf/pkg/termsafe"
 	"github.com/vishvananda/netlink"
 )
+
+// ErrInterfaceCountersNotApplicable aliases the userspace/dataplane sentinel
+// returned when per-interface dataplane counters do not apply to a netdev by
+// design (unbound kernel-path interfaces such as fxp*/em*/lo*/fab*/tunnels or
+// logical VLAN children). ReadSnapshot treats this as a clean fallback to
+// authoritative kernel link statistics rather than a counter-read failure
+// (#19373, #19503).
+var ErrInterfaceCountersNotApplicable = dpuserspace.ErrInterfaceCountersNotApplicable
 
 // InterfaceCounters is the monitor-interface package's local counter shape.
 // Callers adapt broader dataplane implementations to this struct so this
@@ -36,6 +45,14 @@ type RuntimeDataPlane interface {
 // CounterReader is kept as the older name for callers and docs that describe
 // the monitor package's interface-counter dependency.
 type CounterReader = RuntimeDataPlane
+
+// userspaceCounterSource is an optional capability implemented by CounterReader
+// adapters (CLI, gRPC) that know whether ReadInterfaceCounters returns
+// userspace helper binding sums rather than disjoint kernel/BPF interface
+// counters (#19373).
+type userspaceCounterSource interface {
+	InterfaceCountersIncludeUserspace() bool
+}
 
 type StatusReader func() (dpuserspace.ProcessStatus, error)
 
@@ -79,6 +96,15 @@ type Snapshot struct {
 	// the renderer distinguishes by the reader being absent).
 	DataplaneCountersNote string
 	KernelStatsNote       string
+
+	// DataplaneCountersIncludeUserspace records that RxBytes/TxBytes/RxPkts/TxPkts
+	// already came from userspace helper binding sums via CounterReader
+	// (#13273, #19373). When true, displayTrafficCounters and
+	// snapshotTrafficDeltas use Rx*/Tx* directly instead of adding
+	// Snapshot.Userspace a second time, and kernel link stats do not overwrite
+	// an authoritative idle zero. Zero value (false) preserves disjoint
+	// kernel/BPF + userspace snapshots.
+	DataplaneCountersIncludeUserspace bool
 }
 
 type trafficDeltas struct {
@@ -168,6 +194,23 @@ func deltaU64Rebase(curr uint64, baseline *uint64) (uint64, bool) {
 // they run later in this render. baseline.Userspace is never touched here.
 func rebaselineInterfaceTrafficCounters(snap, prev, baseline *Snapshot, deltas *trafficDeltas) {
 	if snap == nil || baseline == nil || deltas == nil {
+		return
+	}
+	// A counter-domain switch (kernel/BPF <-> userspace-backed helper bindings)
+	// restarts the cumulative series even when the new value exceeds the old
+	// baseline, so mark all four deltas invalid and rebaseline to the new source
+	// without touching baseline.Userspace (#19373, #10839).
+	if snap.DataplaneCountersIncludeUserspace != baseline.DataplaneCountersIncludeUserspace ||
+		(prev != nil && snap.DataplaneCountersIncludeUserspace != prev.DataplaneCountersIncludeUserspace) {
+		deltas.rxPktsReset = true
+		deltas.txPktsReset = true
+		deltas.rxBytesReset = true
+		deltas.txBytesReset = true
+		baseline.RxPkts = snap.RxPkts
+		baseline.TxPkts = snap.TxPkts
+		baseline.RxBytes = snap.RxBytes
+		baseline.TxBytes = snap.TxBytes
+		baseline.DataplaneCountersIncludeUserspace = snap.DataplaneCountersIncludeUserspace
 		return
 	}
 	// Per-counter kernel fields; the matching prev field selects the
@@ -271,12 +314,13 @@ func displayTrafficCounters(snap *Snapshot) trafficCounters {
 		rxPkts:  snap.RxPkts,
 		txPkts:  snap.TxPkts,
 	}
-	if !hasUserspaceTrafficSource(snap.Userspace) {
+	if snap.DataplaneCountersIncludeUserspace || !hasUserspaceTrafficSource(snap.Userspace) {
 		return counters
 	}
-	// Userspace/XSK forwarding is accounted in the helper bindings rather than
-	// the kernel/BPF interface snapshots that back monitor output, so fold both
-	// directions into the displayed totals.
+	// When snap.Rx*/Tx* hold disjoint kernel/BPF interface counters, fold both
+	// directions of userspace/XSK helper binding traffic into the displayed
+	// totals. When DataplaneCountersIncludeUserspace is true, snap.Rx*/Tx*
+	// already contain those helper binding sums (#19373).
 	counters.rxBytes += snap.Userspace.RxBytes
 	counters.txBytes += snap.Userspace.TxBytes
 	counters.rxPkts += snap.Userspace.RxPackets
@@ -318,11 +362,28 @@ func snapshotTrafficDeltas(curr, prev *Snapshot) trafficDeltas {
 	if curr == nil || prev == nil {
 		return deltas
 	}
+	if curr.DataplaneCountersIncludeUserspace != prev.DataplaneCountersIncludeUserspace {
+		// Counter source switched between kernel/BPF fallback and
+		// userspace-backed helper bindings; subtracting across unrelated
+		// cumulative epochs would fabricate spikes or false zeros (#19373).
+		deltas.rxPktsReset = true
+		deltas.txPktsReset = true
+		deltas.rxBytesReset = true
+		deltas.txBytesReset = true
+		return deltas
+	}
 
 	deltas.rxPkts, deltas.rxPktsReset = deltaU64(curr.RxPkts, prev.RxPkts)
 	deltas.txPkts, deltas.txPktsReset = deltaU64(curr.TxPkts, prev.TxPkts)
 	deltas.rxBytes, deltas.rxBytesReset = deltaU64(curr.RxBytes, prev.RxBytes)
 	deltas.txBytes, deltas.txBytesReset = deltaU64(curr.TxBytes, prev.TxBytes)
+
+	if curr.DataplaneCountersIncludeUserspace {
+		// CounterReader already returned the helper's binding sums for this
+		// interface; adding Userspace deltas again would double-count rates
+		// and deltas (#19373).
+		return deltas
+	}
 
 	if hasUserspaceTrafficSource(curr.Userspace) && hasUserspaceTrafficSource(prev.Userspace) {
 		userDelta, reset := deltaU64(curr.Userspace.RxPackets, prev.Userspace.RxPackets)
@@ -694,6 +755,13 @@ func AggregateUserspaceSnapshot(kernelName string, status dpuserspace.ProcessSta
 	return snap
 }
 
+func counterReaderIncludesUserspace(counterReader CounterReader, userspace *UserspaceSnapshot) bool {
+	if src, ok := counterReader.(userspaceCounterSource); ok {
+		return src.InterfaceCountersIncludeUserspace()
+	}
+	return hasUserspaceTrafficSource(userspace)
+}
+
 func ReadSnapshot(counterReader CounterReader, statusReader StatusReader, kernelName string) (Snapshot, error) {
 	iface, err := net.InterfaceByName(kernelName)
 	if err != nil {
@@ -701,17 +769,35 @@ func ReadSnapshot(counterReader CounterReader, statusReader StatusReader, kernel
 	}
 	snap := Snapshot{Timestamp: time.Now()}
 
+	dpReadOK := false
 	if counterReader != nil && counterReader.IsLoaded() {
 		if ctrs, err := counterReader.ReadInterfaceCounters(iface.Index); err == nil {
+			dpReadOK = true
 			snap.RxBytes = ctrs.RxBytes
 			snap.TxBytes = ctrs.TxBytes
 			snap.RxPkts = ctrs.RxPackets
 			snap.TxPkts = ctrs.TxPackets
-		} else {
+		} else if !errors.Is(err, ErrInterfaceCountersNotApplicable) {
 			// #7422 row 10: without this the fields stay 0 and render as a
 			// genuinely idle interface.
+			// #19373/#19503: ErrInterfaceCountersNotApplicable marks a
+			// design-unbound kernel-path netdev or logical child, where kernel
+			// link statistics below are authoritative rather than a read error.
 			snap.DataplaneCountersNote = err.Error()
 		}
+	}
+
+	if statusReader != nil {
+		status, err := statusReader()
+		if err != nil {
+			snap.Userspace = &UserspaceSnapshot{StatusNote: err.Error()}
+		} else {
+			snap.Userspace = AggregateUserspaceSnapshot(kernelName, status)
+		}
+	}
+
+	if dpReadOK && counterReaderIncludesUserspace(counterReader, snap.Userspace) {
+		snap.DataplaneCountersIncludeUserspace = true
 	}
 
 	link, err := netlink.LinkByName(kernelName)
@@ -729,7 +815,7 @@ func ReadSnapshot(counterReader CounterReader, statusReader StatusReader, kernel
 			snap.RxFrame = stats.RxFrameErrors
 			snap.TxCarrier = stats.TxCarrierErrors
 			snap.Collisions = stats.Collisions
-			if snap.RxBytes == 0 && snap.TxBytes == 0 {
+			if !snap.DataplaneCountersIncludeUserspace && snap.RxBytes == 0 && snap.TxBytes == 0 {
 				snap.RxBytes = stats.RxBytes
 				snap.TxBytes = stats.TxBytes
 				snap.RxPkts = stats.RxPackets
@@ -739,15 +825,6 @@ func ReadSnapshot(counterReader CounterReader, statusReader StatusReader, kernel
 			// The link resolved but carries no statistics block. Distinct from
 			// a failed lookup and equally invisible in the rendered zeros.
 			snap.KernelStatsNote = "link carries no statistics"
-		}
-	}
-
-	if statusReader != nil {
-		status, err := statusReader()
-		if err != nil {
-			snap.Userspace = &UserspaceSnapshot{StatusNote: err.Error()}
-		} else {
-			snap.Userspace = AggregateUserspaceSnapshot(kernelName, status)
 		}
 	}
 

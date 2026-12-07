@@ -50,6 +50,18 @@ func (a monitorInterfaceServerDataPlane) ReadInterfaceCounters(ifindex int) (mon
 	}, nil
 }
 
+// InterfaceCountersIncludeUserspace reports whether the published dataplane's
+// ReadInterfaceCounters already aggregates userspace helper binding counters
+// (#13273, #19373). Resolves through dpProbe() so live indirection wrappers
+// preserve capability detection (#2114, #6743).
+func (a monitorInterfaceServerDataPlane) InterfaceCountersIncludeUserspace() bool {
+	if a.server == nil {
+		return false
+	}
+	_, ok := a.server.dpProbe().(userspaceStatusProvider)
+	return ok
+}
+
 func (s *Server) monitorInterfaceDataplane() monitoriface.RuntimeDataPlane {
 	if s == nil || s.dp == nil {
 		return nil

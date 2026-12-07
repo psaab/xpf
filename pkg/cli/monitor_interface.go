@@ -43,6 +43,18 @@ func (a monitorInterfaceRuntimeDataPlane) ReadInterfaceCounters(ifindex int) (mo
 	}, nil
 }
 
+// InterfaceCountersIncludeUserspace reports whether the published dataplane's
+// ReadInterfaceCounters already aggregates userspace helper binding counters
+// (#13273, #19373). Resolves through dpProbe() so live indirection wrappers
+// preserve capability detection (#2114, #6743).
+func (a monitorInterfaceRuntimeDataPlane) InterfaceCountersIncludeUserspace() bool {
+	if a.cli == nil {
+		return false
+	}
+	_, ok := a.cli.dpProbe().(cliUserspaceStatusProvider)
+	return ok
+}
+
 // setRawMode puts the terminal into raw mode for single-character reads.
 //
 // VMIN=0/VTIME=1 selects a poll-with-timeout read: os.Stdin.Read returns
