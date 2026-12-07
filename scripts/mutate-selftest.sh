@@ -804,6 +804,281 @@ ck "non-empty valid GOTESTJSON_LOG keeps ESCAPED (#19410 positive control)" \
 grep -qE '^[[:space:]]*verdict=\$\(mutation_verdict_require_go_json "\$verdict" "\$GOTESTJSON_LOG"\)[[:space:]]*$' "$here/mutate.sh" && r=0 || r=1
 ck "scripts/mutate.sh wires mutation_verdict_require_go_json on Go cells (#19410)" "0" "$r"
 
+echo "== TSV spec row parser: empty new / consecutive tabs (#19572) =="
+# Pre-#19572 defect: `while IFS=$'\t' read -r label file old new target expect`
+# treated tab as IFS whitespace and collapsed consecutive `\t\t`, shifting
+# `target` into `new` and `expect` into `target` on every deletion cell (empty
+# `new`) carrying a `target` column.
+p_label="" p_file="" p_old="" p_new="" p_target="" p_expect=""
+
+# 4-column deletion row (empty new, no target, no expect).
+mutation_parse_spec_row $'D4\tpkg/a.go\t\\tfoo()\\n\t' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "4-col deletion row returns 0 (#19572)" "0" "$r"
+ck "4-col deletion row keeps label|file|old|new|target|expect (#19572)" \
+	'D4|pkg/a.go|\tfoo()\n|||' \
+	"$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# 5-column deletion row (empty new + target, no trailing tab).
+mutation_parse_spec_row $'D5\tpkg/a.go\t\\tm.refreshGenericDataMembers(cfg)\\n\t\tTestRefresh19110' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "5-col deletion row returns 0 (#19572)" "0" "$r"
+ck "5-col deletion row preserves empty new and target (#19572)" \
+	'D5|pkg/a.go|\tm.refreshGenericDataMembers(cfg)\n||TestRefresh19110|' \
+	"$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# 5-column deletion row with trailing tab (empty expect, like 19110.tsv M13).
+mutation_parse_spec_row $'D5t\tpkg/a.go\t\\tm.refreshGenericDataMembers(cfg)\\n\t\tTestRefresh19110\t' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "5-col deletion row with trailing tab preserves empty new and target (#19572)" \
+	'0|D5t|pkg/a.go|\tm.refreshGenericDataMembers(cfg)\n||TestRefresh19110|' \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# 6-column deletion row (empty new + target + expect).
+mutation_parse_spec_row $'D6\tpkg/a.go\t\\t\\tif mem.disabled {\\n\\t\\t}\\n\t\tTestDisabled19110\tunder a stale verdict' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "6-col deletion row preserves empty new, target, and expect (#19572)" \
+	'0|D6|pkg/a.go|\t\tif mem.disabled {\n\t\t}\n||TestDisabled19110|under a stale verdict' \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# Empty target with non-empty expect (both with non-empty new and empty new).
+mutation_parse_spec_row $'ET1\tpkg/a.go\told\tnew\t\tonly expect' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "empty target with non-empty new and expect does not shift expect into target (#19572)" \
+	'0|ET1|pkg/a.go|old|new||only expect' \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+mutation_parse_spec_row $'ET2\tpkg/a.go\told\t\t\tonly expect' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "empty new AND empty target with non-empty expect preserves both empty fields (#19572)" \
+	'0|ET2|pkg/a.go|old|||only expect' \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# Leading/trailing spaces, spaces-only new, backslashes, quotes, globs, and %s.
+mutation_parse_spec_row $'WS1\tpkg/a.go\t  \\t*p[0] = "a\\\\b"  \t   \tTestWS\t  want "%s"  ' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "leading/trailing spaces, spaces-only new, backslashes, globs preserved verbatim (#19572)" \
+	'0|WS1|pkg/a.go|  \t*p[0] = "a\\b"  |   |TestWS|  want "%s"  ' \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# CRLF trailing CR stripped without eating escaped \r; extra 7th col ignored.
+mutation_parse_spec_row $'CR5\tpkg/a.go\told\\r\t\tTestCR5\r' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "CRLF stripped from 5-col deletion row while escaped \\r stays (#19572)" \
+	'0|CR5|pkg/a.go|old\r||TestCR5|' \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+mutation_parse_spec_row $'EX7\tpkg/a.go\told\t\tTestEX7\texpect msg\textra col 7\r' \
+	p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "extra 7th column and CRLF do not corrupt expect (#19572)" \
+	'0|EX7|pkg/a.go|old||TestEX7|expect msg' \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# Comments, blank lines, whitespace-only lines, and empty-label rows return 1
+# and clear output variables so stale state from a prior row never leaks.
+mutation_parse_spec_row '# a comment row' p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "comment row skipped and output vars cleared (#19572)" "1||||||" \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+mutation_parse_spec_row '' p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "empty row skipped (#19572)" "1" "$r"
+
+mutation_parse_spec_row $'   \t  ' p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "whitespace-only row skipped (#19572)" "1" "$r"
+
+mutation_parse_spec_row $'\tpkg/a.go\told\tnew\tTestX' p_label p_file p_old p_new p_target p_expect && r=0 || r=1
+ck "empty-label row skipped and output vars cleared (#19572)" "1||||||" \
+	"$r|$p_label|$p_file|$p_old|$p_new|$p_target|$p_expect"
+
+# Spec file with CRLF, comments, empty-new rows, and final line WITHOUT trailing newline.
+printf '# header comment\n\nC1\tpkg/b.go\told1\t\tTestB1\r\nC2\tpkg/a.go\told2\t\tTestA2\tmsg2' > "$W/no-nl.tsv"
+ck "mutation_spec_files reads CRLF and final line without trailing newline (#19572)" \
+	$'pkg/a.go\npkg/b.go' "$(mutation_spec_files "$W/no-nl.tsv")"
+
+echo "== real in-tree test/mutants/19110.tsv empty-new rows (#19572) =="
+spec_19110="$here/../test/mutants/19110.tsv"
+if [ -f "$spec_19110" ]; then
+	r19110_total=0
+	r19110_empty_new=0
+	r19110_missing_target=0
+	r19110_summary=""
+	m13_old=""
+	while IFS= read -r row || [ -n "$row" ]; do
+		mutation_parse_spec_row "$row" p_label p_file p_old p_new p_target p_expect || continue
+		r19110_total=$((r19110_total + 1))
+		[ -z "$p_target" ] && r19110_missing_target=$((r19110_missing_target + 1))
+		if [ -z "$p_new" ]; then
+			r19110_empty_new=$((r19110_empty_new + 1))
+			r19110_summary="${r19110_summary}${p_label}|${p_file}|${p_target}|${p_expect}"$'\n'
+			[ "$p_label" = "M13-Compile-skips-refresh" ] && m13_old="$p_old"
+		fi
+	done < "$spec_19110"
+	ck "19110.tsv parses all 79 rows with non-empty target (#19572)" \
+		"79|0" "$r19110_total|$r19110_missing_target"
+	ck "19110.tsv yields all 7 empty-new deletion rows without shifting target into new (#19572)" \
+		"7" "$r19110_empty_new"
+	ck "19110.tsv M13 old anchor preserves escaped \\t and \\n verbatim (#19572)" \
+		'\tm.refreshGenericDataMembers(cfg)\n' "$m13_old"
+	want_19110_del="$(cat <<'EOF'
+M13-Compile-skips-refresh|pkg/dataplane/userspace/manager_compile.go|TestCompileRefreshesGenericDataMembersAfterTheAttach19110|
+M15-mapper-loses-blocker|pkg/dataplane/userspace/manager_ha.go|TestGenericDataMemberBlocksTakeoverWhilePeerAlive19110|
+M16-occupied-falls-back-to-generic|pkg/dataplane/loader.go|TestPersistentOccupancyFailsWithoutGenericFallback19110|
+R15-disabled-member-blocks-under-a-stale-verdict|pkg/dataplane/userspace/missing_data_member_19110.go|TestMissingDataMemberDisabledMemberIsNotABlocker19110|under a stale verdict
+R19-status-loop-never-observes|pkg/dataplane/userspace/process_status.go|TestStatusLoopObservesAfterUnlock19110|does not call
+R27-refresh-never-bumps-the-generation|pkg/dataplane/userspace/manager_link_refresh.go|TestMissingDataMemberReplacedDeviceDropsTheExemption19110|within the freshness window
+R33-compile-records-no-baseline|pkg/dataplane/userspace/generic_data_member_19110.go|TestMissingDataMemberUnrelatedLinkEventKeepsTheExemption19110|unrelated link event
+EOF
+)"
+	ck "19110.tsv all 7 empty-new rows preserve exact file, target, and expect (#19572)" \
+		"$want_19110_del" "${r19110_summary%$'\n'}"
+else
+	echo "  FAIL test/mutants/19110.tsv missing at $spec_19110"
+	fails=$((fails + 1))
+fi
+
+echo "== end-to-end hermetic mutate.sh deletion cells (#19572) =="
+# Wiring checks on scripts/mutate.sh itself: must not have a live `IFS=$'\t' read`
+# loop and must dispatch spec rows through `mutation_parse_spec_row`.
+# shellcheck disable=SC2016  # literal shell syntax matched in mutate.sh
+grep -qE "^[[:space:]]*[^#]*IFS=\\\$'\\\\t'[[:space:]]+read" "$here/mutate.sh" && r=1 || r=0
+ck "scripts/mutate.sh contains no live IFS=\$'\\t' read loop (#19572)" "0" "$r"
+grep -qE '^[[:space:]]*mutation_parse_spec_row[[:space:]]' "$here/mutate.sh" && r=0 || r=1
+ck "scripts/mutate.sh parses spec rows via mutation_parse_spec_row (#19572)" "0" "$r"
+
+# Full end-to-end dry/mock execution of scripts/mutate.sh with hermetic mock
+# `git` and `make` shims: verifies deletion cells with 4/5/6 columns (plus an
+# empty-target+expect cell and a final line without trailing newline) actually
+# delete the Go line instead of inserting the target test name, run NAME and
+# MESSAGE attribution, and restore the source file afterwards.
+e2e_dir="$W/e2e"
+e2e_repo="$e2e_dir/repo"
+e2e_orig="$e2e_dir/orig"
+e2e_bin="$e2e_dir/bin"
+mkdir -p "$e2e_repo/pkg/demo" "$e2e_orig/pkg/demo" "$e2e_bin" "$e2e_dir/work"
+
+cat > "$e2e_repo/pkg/demo/demo.go" <<'EOF'
+package demo
+
+func Compile(m *Manager, cfg *Config) {
+	m.refreshGenericDataMembers(cfg)
+	m.finish()
+}
+EOF
+cp "$e2e_repo/pkg/demo/demo.go" "$e2e_orig/pkg/demo/demo.go"
+
+cat > "$e2e_dir/expected-deleted.go" <<'EOF'
+package demo
+
+func Compile(m *Manager, cfg *Config) {
+	m.finish()
+}
+EOF
+
+cat > "$e2e_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-C" ]; then
+	repo="$2"
+	shift 2
+else
+	repo="."
+fi
+case "${1:-}" in
+status)
+	exit 0
+	;;
+diff)
+	file="${*: -1}"
+	cmp -s "$repo/$file" "$E2E_ORIG_DIR/$file"
+	exit $?
+	;;
+*)
+	exit 1
+	;;
+esac
+EOF
+chmod +x "$e2e_bin/git"
+
+cat > "$e2e_bin/make" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+seq_file="$E2E_DIR/call.seq"
+n=0
+[ -f "$seq_file" ] && n=$(cat "$seq_file")
+n=$((n + 1))
+printf '%s\n' "$n" > "$seq_file"
+cp "pkg/demo/demo.go" "$E2E_DIR/observed-$n.go"
+
+if ! cmp -s "pkg/demo/demo.go" "$E2E_DIR/expected-deleted.go"; then
+	echo "# github.com/psaab/xpf/pkg/demo"
+	echo "pkg/demo/demo.go:4:1: syntax error: unexpected mutated line"
+	printf 'FAIL\tgithub.com/psaab/xpf/pkg/demo [build failed]\n'
+	exit 1
+fi
+
+cat > "$GOTESTJSON" <<'JSON'
+{"Action":"run","Package":"github.com/psaab/xpf/pkg/demo","Test":"TestCompileRefreshesGenericDataMembersAfterTheAttach19110"}
+{"Action":"output","Package":"github.com/psaab/xpf/pkg/demo","Test":"TestCompileRefreshesGenericDataMembersAfterTheAttach19110","Output":"    compile_test.go:42: missing refresh after attach\n"}
+{"Action":"fail","Package":"github.com/psaab/xpf/pkg/demo","Test":"TestCompileRefreshesGenericDataMembersAfterTheAttach19110"}
+{"Action":"fail","Package":"github.com/psaab/xpf/pkg/demo"}
+JSON
+echo "--- FAIL: TestCompileRefreshesGenericDataMembersAfterTheAttach19110 (0.01s)"
+echo "    compile_test.go:42: missing refresh after attach"
+printf 'FAIL\tgithub.com/psaab/xpf/pkg/demo\t0.01s\n'
+exit 1
+EOF
+chmod +x "$e2e_bin/make"
+
+# Note: last line intentionally omits trailing newline.
+{
+	printf '# deletion cell e2e spec\n'
+	printf 'D4-no-target\tpkg/demo/demo.go\t\\tm.refreshGenericDataMembers(cfg)\\n\t\n'
+	printf 'D5-target-only\tpkg/demo/demo.go\t\\tm.refreshGenericDataMembers(cfg)\\n\t\tTestCompileRefreshesGenericDataMembersAfterTheAttach19110\t\n'
+	printf 'D6-expect-hit\tpkg/demo/demo.go\t\\tm.refreshGenericDataMembers(cfg)\\n\t\tTestCompileRefreshesGenericDataMembersAfterTheAttach19110\tmissing refresh after attach\n'
+	printf 'D6-empty-target\tpkg/demo/demo.go\t\\tm.refreshGenericDataMembers(cfg)\\n\t\t\tmissing refresh after attach\n'
+	printf 'D6-expect-miss\tpkg/demo/demo.go\t\\tm.refreshGenericDataMembers(cfg)\\n\t\tTestCompileRefreshesGenericDataMembersAfterTheAttach19110\tunrelated failure text'
+} > "$e2e_dir/spec.tsv"
+
+e2e_out="$e2e_dir/results.tsv"
+e2e_stdout="$e2e_dir/stdout.log"
+PATH="$e2e_bin:$PATH" \
+	REPO="$e2e_repo" \
+	MUTATE_WORKDIR="$e2e_dir/work" \
+	GOTESTJSON_LOG="$e2e_dir/gotest.json" \
+	E2E_DIR="$e2e_dir" \
+	E2E_ORIG_DIR="$e2e_orig" \
+	bash "$here/mutate.sh" "$e2e_dir/spec.tsv" "$e2e_out" > "$e2e_stdout" 2>&1
+e2e_rc=$?
+ck "e2e mutate.sh exits 0 on deletion spec (#19572)" "0" "$e2e_rc"
+ck "e2e mutate.sh ran all 5 deletion cells including no-newline last row (#19572)" \
+	"5" "$(cat "$e2e_dir/call.seq" 2>/dev/null || echo 0)"
+
+for idx in 1 2 3 4 5; do
+	cmp -s "$e2e_dir/observed-$idx.go" "$e2e_dir/expected-deleted.go" && r=0 || r=1
+	ck "e2e cell $idx deleted the line verbatim instead of inserting target (#19572)" "0" "$r"
+done
+
+cmp -s "$e2e_repo/pkg/demo/demo.go" "$e2e_orig/pkg/demo/demo.go" && r=0 || r=1
+ck "e2e mutate.sh restored target file byte-identical after batch (#19572)" "0" "$r"
+
+e2e_verdicts="$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$e2e_out")"
+want_e2e_verdicts="$(cat <<'EOF'
+D4-no-target=KILLED
+D5-target-only=KILLED
+D6-expect-hit=KILLED
+D6-empty-target=KILLED
+D6-expect-miss=KILLED-WRONG-MSG
+EOF
+)"
+ck "e2e deletion cells score KILLED / KILLED-WRONG-MSG with full attribution (#19572)" \
+	"$want_e2e_verdicts" "$e2e_verdicts"
+
+grep -q 'attributed by NAME to TestCompileRefreshesGenericDataMembersAfterTheAttach19110' "$e2e_stdout" && r=0 || r=1
+ck "e2e stdout reports NAME attribution on deletion cell (#19572)" "0" "$r"
+grep -q 'and by MESSAGE: its output contains the expected text' "$e2e_stdout" && r=0 || r=1
+ck "e2e stdout reports MESSAGE attribution on 6-col deletion cell (#19572)" "0" "$r"
+grep -q '\[D6-empty-target\] note: the expect column needs a target column' "$e2e_stdout" && r=0 || r=1
+ck "e2e empty-target+expect cell keeps expect separate and logs note (#19572)" "0" "$r"
+
 echo
 if [ "$fails" -eq 0 ]; then
 	echo "mutate-selftest: all checks passed"

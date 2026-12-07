@@ -67,7 +67,7 @@ CONFIGURED_GATES="${MUTATE_GATES:-go rust}"
 #
 # Refusal, not a warning: the failure it prevents is a whole matrix of
 # indistinguishable results, and a warning scrolls past.
-preflight_files="$(awk -F'\t' '!/^#/ && NF >= 2 { print $2 }' "$SPEC" | sort -u)"
+preflight_files="$(mutation_spec_files "$SPEC")"
 if [ -n "$preflight_files" ]; then
 	# shellcheck disable=SC2086
 	preflight_status="$(git -C "$REPO" status --porcelain -- $preflight_files 2>/dev/null)"
@@ -119,9 +119,13 @@ printf 'cell\tfile\tlang\tapplied\tbuilt\tcollected\tfailed\tverdict\n' > "$OUT"
 # specs keep working and keep their count-based verdict — the column is what
 # lets the driver say "the failing test is the one this cell targets" instead of
 # asking the reader to check.
-while IFS=$'\t' read -r label file old new target expect; do
-	[ -z "${label:-}" ] && continue
-	case "$label" in \#*) continue ;; esac
+# #19572: read raw lines with `IFS=` and parse via `mutation_parse_spec_row`
+# instead of `IFS=$'\t' read`. Tab is IFS whitespace, so `IFS=$'\t' read`
+# collapses consecutive tabs (`\t\t`), shifting `target` into `new` (and
+# `expect` into `target`) on every deletion cell with an empty `new` column.
+label="" file="" old="" new="" target="" expect=""
+while IFS= read -r row || [ -n "$row" ]; do
+	mutation_parse_spec_row "$row" label file old new target expect || continue
 
 	langs=$(mutation_langs_of "$file" | tr '\n' ' ')
 	if ! mutation_can_score "$langs" "$CONFIGURED_GATES"; then

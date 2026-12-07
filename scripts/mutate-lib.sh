@@ -87,6 +87,86 @@ mutation_dirty_targets() {
 	return 1
 }
 
+# mutation_parse_spec_row ROW LABEL_VAR FILE_VAR OLD_VAR NEW_VAR TARGET_VAR EXPECT_VAR
+#
+# #19572: Parse one TAB-separated mutation spec row:
+#   label <TAB> file <TAB> old <TAB> new [<TAB> target [<TAB> expect]]
+#
+# `IFS=$'\t' read -r ...` is WRONG for TSV in POSIX/bash: tab is an IFS
+# whitespace character, so consecutive tabs (`\t\t`) collapse into one
+# delimiter. Whenever a deletion mutant has an empty `new` column followed by a
+# `target` column (#8231) and optional `expect` column (#9564), `read` shifts
+# `target` into `new` and `expect` into `target` (dropping `expect`), so the
+# applier replaces the deleted source line with the literal target test name ->
+# VOID(build break) and lost attribution.
+#
+# Splitting explicitly on literal `$'\t'` with parameter expansion:
+#   - preserves empty fields (empty `new` with 4/5/6 columns, empty `target`
+#     with non-empty `expect`, trailing tabs);
+#   - preserves leading/trailing spaces and backslashes (`\t`, `\n`, `\\`)
+#     verbatim inside every field;
+#   - strips a single trailing CR (`\r`) for CRLF tolerance;
+#   - caps at the 6 defined columns (matching `test/mutants/run_focused.py`'s
+#     `f[:6]`), so trailing tabs or extra note columns do not corrupt `expect`;
+#   - returns 1 (leaving output vars cleared) for blank lines, `#` comments, or
+#     rows with an empty `label`.
+mutation_parse_spec_row() {
+	local _mpsr_rest="${1-}"
+	local _mpsr_v_label="$2" _mpsr_v_file="$3" _mpsr_v_old="$4"
+	local _mpsr_v_new="$5" _mpsr_v_target="$6" _mpsr_v_expect="$7"
+	local _mpsr_tab=$'\t'
+	local _mpsr_val _mpsr_var _mpsr_label
+
+	_mpsr_rest="${_mpsr_rest%$'\r'}"
+	for _mpsr_var in "$_mpsr_v_label" "$_mpsr_v_file" "$_mpsr_v_old" \
+		"$_mpsr_v_new" "$_mpsr_v_target" "$_mpsr_v_expect"; do
+		printf -v "$_mpsr_var" '%s' ""
+	done
+
+	case "$_mpsr_rest" in
+	\#*) return 1 ;;
+	*[![:space:]]*) ;;
+	*) return 1 ;;
+	esac
+
+	for _mpsr_var in "$_mpsr_v_label" "$_mpsr_v_file" "$_mpsr_v_old" \
+		"$_mpsr_v_new" "$_mpsr_v_target" "$_mpsr_v_expect"; do
+		if [[ "$_mpsr_rest" == *"$_mpsr_tab"* ]]; then
+			_mpsr_val="${_mpsr_rest%%"$_mpsr_tab"*}"
+			_mpsr_rest="${_mpsr_rest#*"$_mpsr_tab"}"
+		else
+			_mpsr_val="$_mpsr_rest"
+			_mpsr_rest=""
+		fi
+		printf -v "$_mpsr_var" '%s' "$_mpsr_val"
+	done
+
+	_mpsr_label="${!_mpsr_v_label}"
+	if [ -z "$_mpsr_label" ]; then
+		for _mpsr_var in "$_mpsr_v_label" "$_mpsr_v_file" "$_mpsr_v_old" \
+			"$_mpsr_v_new" "$_mpsr_v_target" "$_mpsr_v_expect"; do
+			printf -v "$_mpsr_var" '%s' ""
+		done
+		return 1
+	fi
+	return 0
+}
+
+# mutation_spec_files SPEC -> sorted unique target file paths from SPEC.
+# Shares mutation_parse_spec_row with mutate.sh so pre-flight target discovery
+# and the cell loop never disagree on comments, CRLF, or missing final newlines.
+mutation_spec_files() {
+	local spec="$1" row label file old new target expect
+	label="" file="" old="" new="" target="" expect=""
+	while IFS= read -r row || [ -n "$row" ]; do
+		mutation_parse_spec_row "$row" label file old new target expect || continue
+		if [ -n "$file" ]; then
+			printf '%s\n' "$file"
+		fi
+	done < "$spec" | sort -u
+	: "$label" "$old" "$new" "$target" "$expect"
+}
+
 mutation_lang_of() {
 	case "$1" in
 	*.go) printf 'go\n' ;;
