@@ -59,9 +59,17 @@ func TestTopOfRangePortHasNoEndElement_9005(t *testing.T) {
 			want:  []string{"0050", "0051!end", "0400"},
 		},
 		{
-			name:  "two ranges, the second reaching 65535",
+			// #19362: 1-1023 and 1024-65535 are immediately adjacent, so
+			// closed-interval normalization merges them into [1, 65535] with
+			// no same-key 0400!end/0400 boundary and no wrapped 0000!end (#9005).
+			name:  "two adjacent ranges, the second reaching 65535",
 			ports: []nlPort{{lo: 1, hi: 1023}, {lo: 1024, hi: 65535}},
-			want:  []string{"0001", "0400!end", "0400"},
+			want:  []string{"0001"},
+		},
+		{
+			name:  "two disjoint ranges, the second reaching 65535",
+			ports: []nlPort{{lo: 1, hi: 1022}, {lo: 1024, hi: 65535}},
+			want:  []string{"0001", "03ff!end", "0400"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

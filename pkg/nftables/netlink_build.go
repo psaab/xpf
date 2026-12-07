@@ -720,18 +720,7 @@ func (p *nlPlan) pfxAddrMatch(field string, f nlFamily, addrs []string, except b
 	}
 	var els []nftables.SetElement
 	if interval {
-		for _, pfx := range pfxs {
-			els = append(els, nftables.SetElement{Key: addrBytes(pfx.Addr(), f)})
-			// #8597: a prefix reaching the top of the key space has no
-			// "first address not covered", so it gets NO end element and the
-			// interval runs open to the end of the range. Emitting a wrapped
-			// end put the marker at the BOTTOM of the key space instead — see
-			// prefixNext for the two encodings that produced, and what the
-			// kernel stored for each.
-			if end, ok := prefixNext(pfx); ok {
-				els = append(els, nftables.SetElement{Key: addrBytes(end, f), IntervalEnd: true})
-			}
-		}
+		els = normalizePrefixIntervalElements(pfxs, f)
 	} else {
 		for _, pfx := range pfxs {
 			els = append(els, nftables.SetElement{Key: addrBytes(pfx.Addr(), f)})
@@ -750,6 +739,12 @@ func (p *nlPlan) pfxAddrMatch(field string, f nlFamily, addrs []string, except b
 func (p *nlPlan) portMatch(off uint32, ports []nlPort, except bool) []expr.Any {
 	if len(ports) == 0 {
 		return nil
+	}
+	for _, pt := range ports {
+		if pt.lo > pt.hi {
+			p.fail(fmt.Errorf("inverted port range %d-%d", pt.lo, pt.hi))
+			return nil
+		}
 	}
 	load := &expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: off, Len: 2}
 	op := expr.CmpOpEq
@@ -777,18 +772,7 @@ func (p *nlPlan) portMatch(off uint32, ports []nlPort, except bool) []expr.Any {
 	}
 	var els []nftables.SetElement
 	if interval {
-		for _, pt := range ports {
-			els = append(els, nftables.SetElement{Key: binaryutil.BigEndian.PutUint16(pt.lo)})
-			// #9005, the port twin of #8597: a range reaching the top of the
-			// key space has no "first port not covered", so it gets NO end
-			// element and the interval runs open to the end of the range.
-			// Emitting the wrapped end put the marker at the BOTTOM of the key
-			// space (`0000!end`) instead — the same encoding #8597 measured and
-			// rejected for addresses, on the same kernel representation.
-			if end, ok := portNext(pt.hi); ok {
-				els = append(els, nftables.SetElement{Key: end, IntervalEnd: true})
-			}
-		}
+		els = normalizePortIntervalElements(ports)
 	} else {
 		for _, pt := range ports {
 			els = append(els, nftables.SetElement{Key: binaryutil.BigEndian.PutUint16(pt.lo)})
@@ -1177,19 +1161,30 @@ func rejectICMPXAdminProhibited() []expr.Any {
 
 // --- set allocation ---------------------------------------------------------
 
+// addAnonSet validates (for interval sets) or deduplicates (for exact sets)
+// elements and registers an anonymous constant set on the plan's table.
 func (p *nlPlan) addAnonSet(keyType nftables.SetDatatype, interval bool, elements []nftables.SetElement) *nftables.Set {
 	if p.err != nil {
 		return nil
+	}
+	if interval {
+		if err := validateNormalizedIntervalElements(elements, int(keyType.Bytes)); err != nil {
+			p.fail(fmt.Errorf("nftables add anonymous interval set: %w", err))
+			return nil
+		}
+	} else {
+		elements = dedupExactSetElements(elements)
 	}
 	set := &nftables.Set{
 		Table:     p.table,
 		Anonymous: true,
 		Constant:  true,
 		Interval:  interval,
-		// AutoMerge lets the kernel merge overlapping/adjacent intervals (a lo0
-		// filter set like { 10.0.0.0/8, 10.0.1.0/24 } has overlapping members),
-		// mirroring nft's own anonymous-interval-set handling. Without it the
-		// kernel rejects overlapping elements with EEXIST — a false fail-closed.
+		// AutoMerge only writes NFTNL_UDATA_SET_MERGE_ELEMENTS into opaque
+		// NFTA_SET_USERDATA (for nft CLI metadata compatibility); Linux
+		// netfilter never reads userdata and never sorts or merges elements
+		// in-kernel. Userspace closed-interval normalization in
+		// interval_normalize.go is authoritative (#19362).
 		AutoMerge: interval,
 		KeyType:   keyType,
 	}
@@ -1238,36 +1233,6 @@ func prefixMask(bits int, addrLen uint32) []byte {
 	return mask
 }
 
-// prefixNext returns the first address NOT covered by the prefix — the interval
-// END for an anonymous interval set — and whether such an address EXISTS.
-//
-// #8597 (muse-004 K06): it does not exist for a prefix whose last address is
-// the top of the key space (0.0.0.0/0, ::/0, 128.0.0.0/1, ...), and this used
-// to fall back to the UNSPECIFIED address, which is the BOTTOM. Measured by
-// installing the set and reading it back from the kernel:
-//
-//	{0.0.0.0/0, 10.0.0.0/8}
-//	  -> 00000000 start, 00000000 END, 0a000000 start, 0b000000 END
-//	     the /0 member is a ZERO-WIDTH interval: a term that must match
-//	     everything matches nothing. Fail-CLOSED.
-//
-//	{128.0.0.0/1, 10.0.0.0/8}
-//	  -> 00000000 END, 0a000000 start, 0b000000 END, 80000000 start
-//	     the wrapped end sorts to the BOTTOM of the key space, an end marker
-//	     with no start before it, while 128.0.0.0 is left open to the top.
-//	     Fail-OPEN at the bottom.
-//
-// Two wrong encodings in opposite directions from one fallback. Returning
-// ok=false lets the caller OMIT the end element, which is the representation
-// for an interval that runs to the top of the range.
-func prefixNext(pfx netip.Prefix) (netip.Addr, bool) {
-	next := lastAddr(pfx).Next()
-	if !next.IsValid() {
-		return netip.Addr{}, false
-	}
-	return next, true
-}
-
 func lastAddr(pfx netip.Prefix) netip.Addr {
 	a := pfx.Masked().Addr()
 	if a.Is4() {
@@ -1291,21 +1256,4 @@ func orLastBits(b []byte, hostBits int) {
 			hostBits = 0
 		}
 	}
-}
-
-// portNext returns the big-endian interval end for a port range upper bound —
-// the first port NOT covered — and false when there is none because the range
-// reaches the top of the key space (#9005).
-//
-// It replaces portEnd, which returned a WRAPPED 0x0000 for hi == 0xffff. That
-// is not an end marker at the top; it is an end marker at the BOTTOM, and the
-// kernel stores it as such. The address side reached the same conclusion in
-// #8597 and its `prefixNext` has the identical shape and contract, which is why
-// this returns (value, ok) rather than a sentinel: a caller cannot forget to
-// check, and the two key types now answer the question the same way.
-func portNext(hi uint16) ([]byte, bool) {
-	if hi == 0xffff {
-		return nil, false
-	}
-	return binaryutil.BigEndian.PutUint16(hi + 1), true
 }

@@ -446,6 +446,112 @@ func runNftNetlinkParityInner(t *testing.T) {
 		parityCheck(t, xnft.Lo0TableName, oracle, func() error { _, err := inst.InstallLo0(spec); return err })
 	})
 
+	// #19362: anonymous interval set normalization parity against `nft -f -`
+	// for nested, adjacent ascending, top-of-range+interior, and unsorted
+	// overlapping IPv4/IPv6/port sets across both lo0 and junos-host rules.
+	t.Run("interval_set_normalization_19362", func(t *testing.T) {
+		lo0Cfg := &config.Config{}
+		lo0Cfg.Firewall.FiltersInet = map[string]*config.FirewallFilter{
+			"lo0_iv": {Terms: []*config.FirewallFilterTerm{
+				{
+					Name:             "nested-v4",
+					SourceAddresses:  []string{"10.0.0.0/8", "10.0.1.0/24"},
+					Protocols:        []string{"tcp"},
+					DestinationPorts: []string{"22", "23", "1024-2000"},
+					Action:           config.FilterActionDiscard,
+				},
+				{
+					Name:             "top-v4-adj-ports",
+					SourceAddresses:  []string{"128.0.0.0/1", "192.0.2.0/24"},
+					Protocols:        []string{"udp"},
+					DestinationPorts: []string{"1-1023", "1024-65535"},
+					Action:           config.FilterActionDiscard,
+				},
+				{
+					Name:             "unsorted-overlap",
+					SourceAddresses:  []string{"198.51.100.0/24", "10.2.0.0/16", "10.1.0.0/16"},
+					Protocols:        []string{"tcp"},
+					DestinationPorts: []string{"2001-3000", "1000-2000", "500-999"},
+					Action:           config.FilterActionAccept,
+				},
+			}},
+		}
+		lo0Cfg.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+			"lo0_iv6": {Terms: []*config.FirewallFilterTerm{
+				{
+					Name:            "nested-v6",
+					SourceAddresses: []string{"2001:db8::/32", "2001:db8:1::/48"},
+					Action:          config.FilterActionDiscard,
+				},
+				{
+					Name:          "top-v6-mc",
+					DestAddresses: []string{"ff00::/8", "ff02::/16"},
+					Action:        config.FilterActionDiscard,
+				},
+			}},
+		}
+		lo0Oracle := buildLo0FilterPayload(lo0Cfg, "lo0_iv", "lo0_iv6")
+		lo0Spec := toNftLo0Spec(lo0Cfg, "lo0_iv", "lo0_iv6")
+		parityCheck(t, xnft.Lo0TableName, lo0Oracle, func() error { _, err := inst.InstallLo0(lo0Spec); return err })
+
+		jhViews := []dpuserspace.ZoneHostInboundView{{
+			Zone:           "untrust",
+			SystemServices: []string{"ping"},
+			V4Addrs:        []string{"198.51.100.2"},
+			V6Addrs:        []string{"2001:db8:ffff::2"},
+			IngressNetdevs: []string{"ge-0-0-1"},
+		}}
+		jhProgs := []dpuserspace.JunosHostProgram{{
+			Zone:           "untrust",
+			IngressIfnames: []string{"ge-0-0-1"},
+			RulesV4: []config.JunosHostDenyRule{
+				{
+					Family: "ip",
+					Src:    []string{"10.0.0.0/8", "10.0.1.0/24"},
+					DstAny: true,
+					L4: []config.JunosHostDenyL4{{
+						Proto: config.HostInboundProtoTCP,
+						Ports: []config.PortRange{{Lo: 22, Hi: 22}, {Lo: 23, Hi: 23}, {Lo: 1024, Hi: 2000}},
+					}},
+					Verdict: config.JunosHostDrop,
+				},
+				{
+					Family: "ip",
+					Src:    []string{"128.0.0.0/1", "192.0.2.0/24"},
+					DstAny: true,
+					L4: []config.JunosHostDenyL4{{
+						Proto: config.HostInboundProtoUDP,
+						Ports: []config.PortRange{{Lo: 1, Hi: 1023}, {Lo: 1024, Hi: 65535}},
+					}},
+					Verdict: config.JunosHostDrop,
+				},
+				{
+					Family:  "ip",
+					Src:     []string{"0.0.0.0/0", "10.0.0.0/8"},
+					DstAny:  true,
+					Verdict: config.JunosHostDrop,
+				},
+			},
+			RulesV6: []config.JunosHostDenyRule{
+				{
+					Family:  "ip6",
+					Src:     []string{"2001:db8::/32", "2001:db8:1::/48"},
+					DstAny:  true,
+					Verdict: config.JunosHostDrop,
+				},
+				{
+					Family:  "ip6",
+					SrcAny:  true,
+					Dst:     []string{"ff00::/8", "ff02::/16"},
+					Verdict: config.JunosHostDrop,
+				},
+			},
+		}}
+		jhOracle := buildHostInboundFilterPayload(jhViews, nil, nil, jhProgs, nil, true)
+		jhSpec := toNftHostInboundSpec(jhViews, nil, nil, jhProgs, nil, nil, true)
+		parityCheck(t, xnft.HostInboundTableName, jhOracle, func() error { return inst.InstallHostInbound(jhSpec) })
+	})
+
 	// #18728: both families' implicit final discard with a MULTI-name
 	// exemption (cluster control link + fabric), the anonymous-set `iifname
 	// != { .. }` form; lo0_filter above covers the single-name ("lo") form

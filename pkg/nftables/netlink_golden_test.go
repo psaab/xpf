@@ -143,13 +143,22 @@ func TestGoldenExprEncoding(t *testing.T) {
 			want:  "r00: meta(key=15,reg=1) cmp(op=0,reg=1,0a) payload(base=1,off=24,len=16,reg=1) bitwise(len=16,mask=ffffffff000000000000000000000000,xor=00000000000000000000000000000000) cmp(op=0,reg=1,20010db8000000000000000000000000) verdict(1)\n",
 		},
 		{
-			// nft: ip daddr { 10.1.0.0/16, 10.2.0.0/16 } accept  (MULTI prefix ->
-			// interval set of [network, next) half-open ranges)
+			// nft: ip daddr { 10.1.0.0/16, 10.2.0.0/16 } accept  (MULTI adjacent
+			// prefixes -> merged into one [10.1.0.0, 10.3.0.0) interval, #19362)
 			name: "v4_daddr_multi_prefix_interval_accept",
 			build: func(p *nlPlan) {
 				p.rule().daddr(famV4, []string{"10.1.0.0/16", "10.2.0.0/16"}, false).emit(verdictAccept()...)
 			},
-			want: "r00: meta(key=15,reg=1) cmp(op=0,reg=1,02) payload(base=1,off=16,len=4,reg=1) lookup(inv=false,set=[0a010000,0a020000,0a020000!end,0a030000!end]) verdict(1)\n",
+			want: "r00: meta(key=15,reg=1) cmp(op=0,reg=1,02) payload(base=1,off=16,len=4,reg=1) lookup(inv=false,set=[0a010000,0a030000!end]) verdict(1)\n",
+		},
+		{
+			// nft: ip daddr { 10.1.0.0/16, 10.3.0.0/16 } accept  (MULTI disjoint
+			// prefixes -> two [network, next) half-open ranges)
+			name: "v4_daddr_disjoint_multi_prefix_interval_accept",
+			build: func(p *nlPlan) {
+				p.rule().daddr(famV4, []string{"10.1.0.0/16", "10.3.0.0/16"}, false).emit(verdictAccept()...)
+			},
+			want: "r00: meta(key=15,reg=1) cmp(op=0,reg=1,02) payload(base=1,off=16,len=4,reg=1) lookup(inv=false,set=[0a010000,0a020000!end,0a030000,0a040000!end]) verdict(1)\n",
 		},
 		{
 			// nft: ip saddr != { 192.0.2.10 } drop  (permit-subtraction, inverted lookup)

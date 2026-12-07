@@ -70,22 +70,24 @@ func TestTopOfRangePrefixHasNoEndElement_8597(t *testing.T) {
 		{
 			name: "v4 default route in a multi-prefix list",
 			fam:  famV4, addrs: []string{"0.0.0.0/0", "10.0.0.0/8"},
-			// 0.0.0.0/0 opens at the bottom and never closes; 10/8 is an
-			// ordinary closed interval.
-			want: []string{"00000000", "0a000000", "0b000000!end"},
+			// #19362: 0.0.0.0/0 subsumes 10.0.0.0/8, so closed-interval
+			// normalization merges them into one open interval at 0.0.0.0 with
+			// NO wrapped 00000000!end (#8597) and NO premature 0b000000!end.
+			want: []string{"00000000"},
 		},
 		{
 			name: "v4 prefix whose last address is the top",
 			fam:  famV4, addrs: []string{"128.0.0.0/1", "10.0.0.0/8"},
-			want: []string{"80000000", "0a000000", "0b000000!end"},
+			// #19362: sorted ascending; 10/8 stays closed and 128/1 runs open
+			// to the top of the key space with NO wrapped end (#8597).
+			want: []string{"0a000000", "0b000000!end", "80000000"},
 		},
 		{
 			name: "v6 default route",
 			fam:  famV6, addrs: []string{"::/0", "2001:db8::/32"},
+			// #19362: ::/0 subsumes 2001:db8::/32 -> single open interval.
 			want: []string{
 				"00000000000000000000000000000000",
-				"20010db8000000000000000000000000",
-				"20010db9000000000000000000000000!end",
 			},
 		},
 	} {
@@ -123,9 +125,11 @@ func TestOrdinaryPrefixesStillGetTheirEnd_8597(t *testing.T) {
 	}
 }
 
-// TestPrefixNextReportsWhetherAnEndExists_8597 pins the helper's contract
-// directly. The boolean is the whole change: a value with no way to say "there
-// is none" is what forced the wrapped fallback.
+// TestPrefixNextReportsWhetherAnEndExists_8597 pins the live production
+// top-of-range successor contract (incBigEndian over lastAddr and
+// normalizePrefixIntervalElements, #8597/#19362): a prefix reaching the top of
+// the key space has no successor and must emit only a START element with NO
+// wrapped IntervalEnd.
 func TestPrefixNextReportsWhetherAnEndExists_8597(t *testing.T) {
 	for _, tc := range []struct {
 		pfx  string
@@ -142,20 +146,36 @@ func TestPrefixNextReportsWhetherAnEndExists_8597(t *testing.T) {
 		{"8000::/1", ""},
 	} {
 		p := netip.MustParsePrefix(tc.pfx)
-		end, ok := prefixNext(p)
+		f := famV4
+		if p.Addr().Is6() {
+			f = famV6
+		}
+		endBytes, ok := incBigEndian(addrBytes(lastAddr(p), f))
+		els := normalizePrefixIntervalElements([]netip.Prefix{p}, f)
 		if tc.want == "" {
 			if ok {
-				t.Errorf("prefixNext(%s) = (%v, true); this prefix reaches the top of the "+
-					"key space and has NO first-address-not-covered", tc.pfx, end)
+				t.Errorf("incBigEndian(lastAddr(%s)) = (%x, true); this prefix reaches the top of the "+
+					"key space and has NO first-address-not-covered", tc.pfx, endBytes)
+			}
+			if len(els) != 1 || els[0].IntervalEnd {
+				t.Errorf("normalizePrefixIntervalElements(%s) = %v; want single open START element", tc.pfx, els)
 			}
 			continue
 		}
 		if !ok {
-			t.Errorf("prefixNext(%s) reported no end; want %s", tc.pfx, tc.want)
+			t.Errorf("incBigEndian(lastAddr(%s)) reported no end; want %s", tc.pfx, tc.want)
 			continue
 		}
-		if end.String() != tc.want {
-			t.Errorf("prefixNext(%s) = %v, want %s", tc.pfx, end, tc.want)
+		endAddr, valid := netip.AddrFromSlice(endBytes)
+		if !valid || endAddr.String() != tc.want {
+			t.Errorf("incBigEndian(lastAddr(%s)) = %v (valid=%t), want %s", tc.pfx, endAddr, valid, tc.want)
+		}
+		if len(els) != 2 || els[0].IntervalEnd || !els[1].IntervalEnd {
+			t.Fatalf("normalizePrefixIntervalElements(%s) = %v; want [START, END]", tc.pfx, els)
+		}
+		elEnd, valid := netip.AddrFromSlice(els[1].Key)
+		if !valid || elEnd.String() != tc.want {
+			t.Errorf("normalizePrefixIntervalElements(%s) end = %v (valid=%t), want %s", tc.pfx, elEnd, valid, tc.want)
 		}
 	}
 }

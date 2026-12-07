@@ -194,9 +194,21 @@ those types into the self-contained spec structs in `netlink_spec.go`.
 - Issue #450: deleting the RST table without immediate atomic recreate
   gives the kernel a window to send RSTs for connections owned by the peer
   during HA failover. The atomic delete+add via `Flush()` is the fix.
-- Anonymous INTERVAL sets set `AutoMerge` so overlapping/adjacent CIDR
-  members (e.g. a lo0 `{ 10.0.0.0/8, 10.0.1.0/24 }`) merge in-kernel like
-  nft rather than EEXIST-failing the install (a false fail-closed).
+- Anonymous INTERVAL sets MUST be normalized in userspace before `AddSet`
+  (`interval_normalize.go`, #19362): `google/nftables` `Set.AutoMerge` only
+  writes `NFTNL_UDATA_SET_MERGE_ELEMENTS` into opaque `NFTA_SET_USERDATA`
+  (ignored by Linux netfilter; `nft` itself sorts and merges intervals in
+  userspace). Sending unsorted, nested, or adjacent unmerged interval
+  elements either fails the whole table install with `-EEXIST`/`-ENOTEMPTY`
+  (e.g. `{ 10.0.0.0/8, 10.0.1.0/24 }`) or silently drops boundary/tail
+  matches (e.g. adjacent `[22, 23, 1024-2000]` or top-of-range plus
+  interior `{ 128.0.0.0/1, 192.0.2.0/24 }`). `normalizeClosedIntervals`
+  sorts ascending, merges overlapping and immediately adjacent closed
+  intervals without top-of-range overflow, omits `IntervalEnd` when the
+  final merged interval reaches all-ones (#8597/#9005), and `addAnonSet`
+  validates canonical strictly-ascending half-open alternation on every
+  interval set (while still setting `AutoMerge` userdata for `nft` CLI
+  metadata compatibility).
 - ICMP type/code sets MUST use the 1-byte `icmp_type`/`icmp_code`
   datatype; a 2-byte `inet_service` key is a hard kernel EINVAL (lookup
   register width must equal the set key width).
@@ -207,9 +219,10 @@ those types into the self-contained spec structs in `netlink_spec.go`.
   end (#8597).** An anonymous interval set encodes each member as a start
   key plus an `IntervalEnd` key at the first address the prefix does NOT
   cover. For `0.0.0.0/0`, `::/0` or `128.0.0.0/1` there is no such
-  address, and `prefixNext` used to fall back to the UNSPECIFIED address
-  — the BOTTOM of the range. Verified by installing the set in a private
-  netns and reading it back (the kernel stores exactly what it is sent):
+  address, and the pre-#8597 prefix successor used to fall back to the
+  UNSPECIFIED address — the BOTTOM of the range. Verified by installing
+  the set in a private netns and reading it back (the kernel stores
+  exactly what it is sent):
 
   ```
   {0.0.0.0/0, 10.0.0.0/8}     00000000, 00000000!end, 0a000000, 0b000000!end
@@ -224,7 +237,8 @@ those types into the self-contained spec structs in `netlink_spec.go`.
   Two wrong encodings in opposite directions from one fallback. **The
   kernel ACCEPTS both** — `Flush` succeeds either way — so an install
   check cannot see this and the guard reads the elements BACK.
-  `prefixNext` now returns `(addr, ok)` and the builder omits the end
+  `incBigEndian` (used by `normalizeClosedIntervals` in
+  `interval_normalize.go`, #19362) returns `(next, ok)` and omits the end
   element when `ok` is false, which is the representation for an interval
   running to the end of the range. Dropping the end for prefixes that DO
   have a valid next address would turn every interval open-ended, a total
