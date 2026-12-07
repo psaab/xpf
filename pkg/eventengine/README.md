@@ -69,14 +69,21 @@ reads as a move:
   `pruneWindow`, `attributesMatch`, `classifyPlan` and their helpers. The
   `within`-clause semantics (#3751, #3756, #7223, #4423) read as one subject
   and were previously separated from themselves by the worker code.
+- **`deferred.go`** (#19382) — *deferred replay*: `deferredWorker`,
+  `drainDeferred`, `drainBudgetDeferred`, `budgetWakeLocked`, `deferBudget`,
+  `finishBudgetReplays`, and in-flight budget-replay accounting
+  (`pending.budgetInFlight`). Keeps `engine.go` below the 2000-LOC refactor
+  floor while keeping the deferral wake and lock-order invariants on one
+  screen.
 
 **The lock-order invariant is the thing the split makes easier to break**, and
-it is therefore stated in all three places rather than once: `e.mu` (evaluation
+it is therefore stated in all four files rather than once: `e.mu` (evaluation
 and runtime state) and `enqueueMu` (admission) are **never nested in either
-order**. `enqueue` runs after `evaluateEvent` has released `e.mu`, which is what
-lets `releaseEdgeLatch` take `e.mu` at all — #6810's latch rollback would
-deadlock against a held `enqueueMu`. Before the split the two locks were visible
-on one screen; now they are not.
+order**, and `enqueueMu` never acquires `pendingMu`. `enqueue` runs after
+`evaluateEvent` has released `e.mu`, which is what lets `releaseEdgeLatch` take
+`e.mu` at all — #6810's latch rollback would deadlock against a held
+`enqueueMu`. Before the split the locks were visible on one screen; now they
+are not.
 
 ## Callers
 
@@ -104,7 +111,7 @@ cycle would otherwise fire into a nil callback and be lost (#3755); registering
 first closes the gap, and `pkg/rpm` additionally buffers-and-replays any event
 fired before a callback exists as a belt against a future reorder.
 
-## Cross-policy global action budget (#10871, refund #14724, deferral #15021)
+## Cross-policy global action budget (#10871, refund #14724, deferral #15021, bounded drain #19382)
 
 Per-policy cooldowns do not constrain a storm across many distinct policies.
 The worker therefore admits at most **four promoted commits in any rolling
@@ -149,10 +156,25 @@ holds on every iteration and stores zero when both maps are empty
 nudge, so a drained deferral never leaves a stale past wake spinning
 zero-length timers for the rest of the daemon's life.
 
-If a budget hold remains parked but pruning finds no live slot expiry (the
-last slot expired after a no-progress drain), the worker schedules an
-immediate re-drain instead of waiting forever for a nudge that was already
-consumed (#17727).
+If a budget hold remains parked and at least one budget slot is free and
+unclaimed by an in-flight budget replay (`freeSlots > budgetInFlight`), the
+worker schedules an immediate re-drain instead of waiting forever for a nudge
+that was already consumed (#17727, #19382).
+
+Budget draining is strictly bounded to `availableSlots - budgetInFlight`
+(#19382): `drainBudgetDeferred` atomically pops at most that many parked
+entries under `pendingMu`, increments the atomic `pending.budgetInFlight`
+claim counter, and rotates candidate selection from `budgetCursor` (matching
+`HandleEvent` fairness). Remaining parked entries stay in `pending.budget`
+until later slots age out or an in-flight replay finishes without consuming a
+slot (stale, no-change skip, rejected, or evicted), at which point
+`finishBudgetReplays` decrements `budgetInFlight` and nudges `pendingWake` so
+the next parked policy claims the unspent slot immediately without spinning
+while in-flight commits run. If a racing action (such as a critical security
+mutation) consumes the freed slot before a released replay reaches
+`runAction`, the pre-commit budget denial re-parks the replay in
+`pending.budget` instead of permanently dropping it — preserving edge-only
+`ping_test_failed` remediations across multi-policy storms.
 
 Parked entries are reconciled on every `Apply` (#16650): the pending maps
 are keyed by policy name (cooldown also by event) with no generation, so

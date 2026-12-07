@@ -65,8 +65,11 @@ func (e *Engine) enqueue(a plannedAction) bool {
 		return false
 	default:
 	}
-	admitted, evicted, hasEvicted := e.supersede(a)
+	admitted, evicted, hasEvicted, droppedReplays := e.supersede(a)
 	e.enqueueMu.Unlock()
+	if droppedReplays > 0 {
+		e.finishBudgetReplays(droppedReplays)
+	}
 	if hasEvicted {
 		e.releaseEdgeLatch(evicted.policyName, evicted.event, evicted.semRev)
 		slog.Warn("event-options: critical remediation displaced queued action",
@@ -138,8 +141,11 @@ func criticalAction(a plannedAction) bool {
 
 // supersede rebuilds the bounded queue, replacing an existing same-policy
 // action and keeping critical actions before ordinary actions. It returns
-// whether the new action was placed and (if so) any ordinary action displaced
-// to make room for a critical one. It is the SOLE enqueue path (#5853).
+// whether the new action was placed, any ordinary action displaced to make
+// room for a critical one, and the number of in-flight budget-replay slot
+// claims discarded (evicted, double-superseded, or dropped on refill) so the
+// caller releases pending.budgetInFlight after dropping enqueueMu (#19382).
+// It is the SOLE enqueue path (#5853).
 //
 // #2869's tail-placement fairness rule still holds within each class: a newer
 // ordinary action cannot jump ahead of older ordinary work. #10877 deliberately
@@ -151,16 +157,38 @@ func criticalAction(a plannedAction) bool {
 // during drain->refill; the only concurrent actor is the consumer, which only
 // removes entries. A full queue may therefore reject a normal action, or reject
 // a critical action only when every queued action is already critical.
-func (e *Engine) supersede(a plannedAction) (bool, plannedAction, bool) {
+func (e *Engine) supersede(a plannedAction) (bool, plannedAction, bool, int64) {
 	drained := make([]plannedAction, 0, actionQueueDepth)
 	var evicted plannedAction
 	hasEvicted := false
+	var droppedReplays int64
+	inheritedReplay := false
+	keepOld := false
 	for {
 		select {
 		case old := <-e.actions:
 			e.counters.queueDepth.Add(-1)
 			if old.policyName == a.policyName {
 				e.counters.superseded.Add(1)
+				if a.budgetReplay && !old.budgetReplay && !keepOld {
+					// A delayed budget replay must not overwrite a fresher
+					// same-policy action (e.g. a newer event or redefined
+					// generation) already queued in e.actions (#19382).
+					// Keep old in place and transfer a's in-flight slot claim
+					// onto old so budgetInFlight stays conserved.
+					old.budgetReplay = true
+					keepOld = true
+					drained = append(drained, old)
+					continue
+				}
+				if old.budgetReplay {
+					if !a.budgetReplay && !keepOld {
+						a.budgetReplay = true
+						inheritedReplay = true
+					} else {
+						droppedReplays++
+					}
+				}
 				continue
 			}
 			drained = append(drained, old)
@@ -172,32 +200,37 @@ refill:
 	if e.afterDrainFn != nil {
 		e.afterDrainFn()
 	}
-	priority := criticalAction(a)
-	if len(drained) == actionQueueDepth && priority {
-		for i := len(drained) - 1; i >= 0; i-- {
-			if criticalAction(drained[i]) {
-				continue
+	if !keepOld {
+		priority := criticalAction(a)
+		if len(drained) == actionQueueDepth && priority {
+			for i := len(drained) - 1; i >= 0; i-- {
+				if criticalAction(drained[i]) {
+					continue
+				}
+				evicted = drained[i]
+				hasEvicted = true
+				if evicted.budgetReplay {
+					droppedReplays++
+				}
+				copy(drained[i:], drained[i+1:])
+				drained = drained[:len(drained)-1]
+				e.counters.droppedQueueFull.Add(1)
+				break
 			}
-			evicted = drained[i]
-			hasEvicted = true
-			copy(drained[i:], drained[i+1:])
-			drained = drained[:len(drained)-1]
-			e.counters.droppedQueueFull.Add(1)
-			break
 		}
-	}
-	placed := len(drained) < actionQueueDepth
-	if placed {
-		if priority {
-			i := 0
-			for i < len(drained) && criticalAction(drained[i]) {
-				i++
+		placed := len(drained) < actionQueueDepth
+		if placed {
+			if priority {
+				i := 0
+				for i < len(drained) && criticalAction(drained[i]) {
+					i++
+				}
+				drained = append(drained, plannedAction{})
+				copy(drained[i+1:], drained[i:])
+				drained[i] = a
+			} else {
+				drained = append(drained, a)
 			}
-			drained = append(drained, plannedAction{})
-			copy(drained[i+1:], drained[i:])
-			drained[i] = a
-		} else {
-			drained = append(drained, a)
 		}
 	}
 	replaced := false
@@ -211,8 +244,14 @@ refill:
 		default:
 			if item.policyName != a.policyName {
 				e.counters.droppedQueueFull.Add(1)
+				if item.budgetReplay {
+					droppedReplays++
+				}
 			}
 		}
 	}
-	return replaced, evicted, hasEvicted
+	if inheritedReplay && !replaced {
+		droppedReplays++
+	}
+	return replaced, evicted, hasEvicted, droppedReplays
 }

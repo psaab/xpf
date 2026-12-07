@@ -233,11 +233,11 @@ type plannedAction struct {
 	// checkTriggerUntilCeiling marks a cooldown replay that must recheck its
 	// trigger-until ceiling under staleReason immediately before commit (#17696).
 	checkTriggerUntilCeiling bool
-	// deferredBudgetUsed marks a replay that already consumed its one
-	// budget-deferral (#15021); a second pre-commit denial (e.g. an older slot
-	// pruned between wait-computation and pre-check) drops as global_budget
-	// instead of looping forever.
-	deferredBudgetUsed bool
+	// budgetReplay marks an action released from e.pending.budget whose
+	// in-flight slot claim is tracked in e.pending.budgetInFlight (#19382).
+	// Every terminal exit (runAction return, supersede/evict drop, enqueue
+	// failure, or Close drain) releases that claim via finishBudgetReplays.
+	budgetReplay bool
 	// deferredBudgetDelay is the timer duration to wait for this budget replay
 	// (0 means compute from the oldest budget slot). Tests shorten it.
 	deferredBudgetDelay time.Duration
@@ -285,6 +285,10 @@ type pendingDeferred struct {
 	budget   map[string]plannedAction
 	cooldown map[string]deferredEdge
 	wakeAt   time.Time
+	// budgetInFlight counts actions released from budget into e.actions that
+	// have not yet finished runAction or been dropped/evicted from e.actions
+	// (#19382). Atomic so queue.go can decrement it without taking pendingMu.
+	budgetInFlight atomic.Int64
 }
 
 type policyRuntime struct {
@@ -481,9 +485,12 @@ type Engine struct {
 	// remediations pending until RG0 promotion opens the gate.
 	publishEnabled atomic.Bool
 	publishWake    chan struct{}
-	// Deferred action parking (#15021). pendingMu guards pending; pendingWake
-	// is buffered(1) and nudged edge-triggered on every mutation. Hold order:
-	// enqueueMu -> pendingMu -> {e.mu,budgetMu}; never pendingMu -> enqueueMu.
+	// Deferred action parking (#15021, #19382). pendingMu guards pending;
+	// pendingWake is buffered(1) and nudged edge-triggered on every mutation.
+	// Lock order (matching deferred.go): deferredWorker / drainDeferred take
+	// pendingMu -> {e.mu, budgetMu}; budget drain unlocks pendingMu before
+	// calling enqueue (enqueueMu); enqueue / supersede (enqueueMu) never
+	// acquire pendingMu or e.mu.
 	pendingMu        sync.Mutex
 	pending          pendingDeferred
 	pendingWake      chan struct{}
@@ -638,8 +645,8 @@ func (e *Engine) refundGlobalCommit(ts time.Time) {
 	if ts.IsZero() {
 		return
 	}
+	refunded := false
 	e.budgetMu.Lock()
-	defer e.budgetMu.Unlock()
 	for i := e.budgetCount - 1; i >= 0; i-- {
 		idx := (e.budgetStart + i) % globalActionBudget
 		if !e.budgetTimes[idx].Equal(ts) {
@@ -653,7 +660,14 @@ func (e *Engine) refundGlobalCommit(ts time.Time) {
 		}
 		e.budgetTimes[(e.budgetStart+e.budgetCount-1)%globalActionBudget] = time.Time{}
 		e.budgetCount--
-		return
+		refunded = true
+		break
+	}
+	e.budgetMu.Unlock()
+	if refunded {
+		// Wake deferredWorker so a parked budget hold claims the refunded
+		// slot immediately instead of waiting for the next slot expiry (#19382).
+		e.nudgePending()
 	}
 }
 
@@ -1030,8 +1044,11 @@ func (e *Engine) Close() {
 drain:
 	for {
 		select {
-		case <-e.actions:
+		case a := <-e.actions:
 			e.counters.queueDepth.Add(-1)
+			if a.budgetReplay {
+				e.pending.budgetInFlight.Add(-1)
+			}
 			abandoned++
 		default:
 			break drain
@@ -1093,142 +1110,6 @@ func (e *Engine) actionWorker() {
 	}
 }
 
-func (e *Engine) startDeferredWorker() {
-	e.deferredOnce.Do(func() {
-		e.deferredWorkerWG.Add(1)
-		go e.deferredWorker()
-	})
-}
-
-// deferredWorker replays parked budget/cooldown actions (#15021).
-//
-// The wake time is recomputed from CURRENT parked state on every
-// iteration (#16658): the minimum over the cooldown anchors of the
-// cooldown holds actually in the map plus the oldest-slot expiry when
-// a budget hold is present. It is never seeded from the previous
-// iteration's stored wakeAt — that value survived a full drain, lay in
-// the past on the next iteration, clamped the timer delay to zero, and
-// spun the worker (taking pendingMu+e.mu on every pass via
-// drainDeferred) for the rest of the daemon's life. With both maps
-// empty, wake stays zero, pending.wakeAt is stored zero, and no timer
-// is armed at all: the worker blocks on pendingWake/stopCh until the
-// next park nudges it.
-func (e *Engine) deferredWorker() {
-	defer e.deferredWorkerWG.Done()
-	for {
-		e.pendingMu.Lock()
-		now := e.now()
-		var wake time.Time
-		for _, de := range e.pending.cooldown {
-			e.mu.Lock()
-			rt := e.runtime[de.action.policyName]
-			var anchor time.Time
-			if rt != nil {
-				anchor = rt.lastTrigger()
-			}
-			e.mu.Unlock()
-			if !anchor.IsZero() {
-				cand := anchor.Add(policyCooldown)
-				if wake.IsZero() || cand.Before(wake) {
-					wake = cand
-				}
-			}
-		}
-		if len(e.pending.budget) > 0 {
-			// Prefer the test override so a deferred budget hold wakes
-			// when the test asked it to, mirroring deferBudget's use
-			// of the same seam; production takes the oldest slot's
-			// expiry. The hold decides WHETHER to wake; this only
-			// decides WHEN. Note the override is one-shot by nature:
-			// budgetWakeAtFn(now) is recomputed every iteration, so a
-			// test fn returning a fixed offset from now re-arms that
-			// offset after every wake while the hold stays parked
-			// (e.g. waiting out the real slot expiry) — bounded by
-			// the offset, never a zero-length spin.
-			if e.budgetWakeAtFn != nil {
-				if cand := e.budgetWakeAtFn(now); wake.IsZero() || cand.Before(wake) {
-					wake = cand
-				}
-			} else {
-				exp, ok := e.oldestBudgetExpiryLocked(now)
-				if ok {
-					if wake.IsZero() || exp.Before(wake) {
-						wake = exp
-					}
-				} else if wake.IsZero() || now.Before(wake) {
-					// The last budget slot may expire after a
-					// no-progress drain but before this recomputation.
-					// Pruning then returns no expiry even though the
-					// parked action is now ready; ensure another drain
-					// runs without requiring a new external nudge.
-					wake = now
-				}
-			}
-		}
-		e.pending.wakeAt = wake
-		e.pendingMu.Unlock()
-		var timerC <-chan time.Time
-		var stopTimer func() bool
-		if !wake.IsZero() {
-			// Real-time timer: with an injected fake clock, still wake
-			// periodically (bounded) so tests advancing the fake clock see
-			// the replay; production clocks coincide.
-			d := wake.Sub(now)
-			if d < 0 {
-				d = 0
-			}
-			if e.nowFn != nil {
-				if d > 20*time.Millisecond {
-					d = 20 * time.Millisecond
-				}
-			} else if d > globalActionBudgetWindow {
-				d = globalActionBudgetWindow
-			}
-			timerC, stopTimer = e.newRetryTimer(d)
-		}
-		select {
-		case <-e.stopCh:
-			if stopTimer != nil {
-				stopTimer()
-			}
-			return
-		case <-e.pendingWake:
-			if stopTimer != nil {
-				stopTimer()
-			}
-			e.drainDeferred()
-		case <-timerC:
-			e.drainDeferred()
-		}
-		if stopTimer != nil {
-			stopTimer()
-		}
-	}
-}
-
-func (e *Engine) oldestBudgetExpiryLocked(now time.Time) (time.Time, bool) {
-	e.budgetMu.Lock()
-	defer e.budgetMu.Unlock()
-	e.pruneGlobalBudgetLocked(now)
-	if e.budgetCount == 0 {
-		return time.Time{}, false
-	}
-	return e.budgetTimes[e.budgetStart].Add(globalActionBudgetWindow), true
-}
-
-func (e *Engine) wakeAtLocked() time.Time {
-	e.pendingMu.Lock()
-	defer e.pendingMu.Unlock()
-	return e.pending.wakeAt
-}
-
-func (e *Engine) nudgePending() {
-	select {
-	case e.pendingWake <- struct{}{}:
-	default:
-	}
-}
-
 // policyByNameLocked returns the live policy with the given name, or nil.
 // Caller holds e.mu.
 func (e *Engine) policyByNameLocked(name string) *config.EventPolicy {
@@ -1240,114 +1121,14 @@ func (e *Engine) policyByNameLocked(name string) *config.EventPolicy {
 	return nil
 }
 
-func (e *Engine) drainDeferred() {
-	for {
-		drained := false
-		e.pendingMu.Lock()
-		e.mu.Lock()
-		now := e.now()
-		// Cooldown first.
-		for key, de := range e.pending.cooldown {
-			rt := e.runtime[de.action.policyName]
-			var anchor time.Time
-			if rt != nil {
-				anchor = rt.lastTrigger()
-			}
-			if anchor.IsZero() || now.Sub(anchor) >= policyCooldown {
-				delete(e.pending.cooldown, key)
-				if rt != nil {
-					delete(rt.suppressedDirection, de.evName)
-				}
-				e.counters.pendingDeferred.Add(-1)
-				// #16848 (R3-F16-01): replay the crossing verdict
-				// recorded at park time; do NOT re-decide it with
-				// withinMatches at drain time. A genuine crossing
-				// parked early in the cooldown with a `within`
-				// window shorter than the 30 s cooldown decayed
-				// below its trigger-on threshold before the drain
-				// and was silently discarded (#16848). But while
-				// events windowed during parking preserve a trigger-until
-				// ceiling (#16641), a recorded crossing cannot replay
-				// once the live window has crossed that ceiling (#17708).
-				// The drain preserves the recorded verdict except for
-				// that upper-bound check; synthetic edges with no
-				// recorded verdict (hasMatched=false, test-only) keep the
-				// full #15945 live-window re-check.
-				replay := false
-				if rt != nil && e.semRev[de.action.policyName] == de.action.semRev {
-					if pol := e.policyByNameLocked(de.action.policyName); pol != nil {
-						if de.hasMatched {
-							replay = de.matched && e.withinUntilCeilingsMatch(pol, rt, de.evName, now)
-						} else {
-							replay = e.withinMatches(pol, rt, de.evName, now)
-						}
-					}
-				}
-				e.mu.Unlock()
-				drained = true
-				if replay {
-					if !e.enqueue(de.action) {
-						e.releaseEdgeLatch(de.action.policyName, de.action.event, de.action.semRev)
-					} else if de.triggers {
-						e.mu.Lock()
-						// Only latch the generation that authorized the
-						// action; a redefined successor owns its own latch.
-						if e.semRev[de.action.policyName] == de.action.semRev {
-							if rt2 := e.runtime[de.action.policyName]; rt2 != nil {
-								if rt2.onLatched == nil {
-									rt2.onLatched = make(map[string]bool)
-								}
-								rt2.onLatched[de.evName] = true
-							}
-						}
-						e.mu.Unlock()
-					}
-				}
-				e.mu.Lock()
-			}
-		}
-		e.mu.Unlock()
-		// Budget replay with pre-check.
-		type cand struct {
-			key string
-			a   plannedAction
-		}
-		var cands []cand
-		for key, a := range e.pending.budget {
-			cands = append(cands, cand{key, a})
-		}
-		sort.Slice(cands, func(i, j int) bool { return cands[i].a.policyOrder < cands[j].a.policyOrder })
-		e.pendingMu.Unlock()
-		for _, c := range cands {
-			if !e.globalBudgetAvailable() {
-				break
-			}
-			e.pendingMu.Lock()
-			cur, ok := e.pending.budget[c.key]
-			if !ok {
-				e.pendingMu.Unlock()
-				continue
-			}
-			delete(e.pending.budget, c.key)
-			e.counters.pendingDeferred.Add(-1)
-			e.pendingMu.Unlock()
-			drained = true
-			cur.deferredBudgetUsed = true
-			if !e.enqueue(cur) {
-				e.releaseEdgeLatch(cur.policyName, cur.event, cur.semRev)
-			}
-		}
-		if !drained {
-			break
-		}
-	}
-}
-
 // runAction applies one pre-classified action transactionally (#2139) with
 // bounded lock-held retry (#2157). On a successful commit it arms the policy's
 // cooldown (#2140 SMR finding 3 — arm on commit, not at evaluate, so a
 // dropped/rejected action never consumes the cooldown).
 func (e *Engine) runAction(a plannedAction) {
+	if a.budgetReplay {
+		defer e.finishBudgetReplays(1)
+	}
 	deadline := time.Time{}
 	budgetChecked := false
 	backoff := e.lockRetryInitial()
@@ -1361,9 +1142,7 @@ func (e *Engine) runAction(a plannedAction) {
 		}
 		if !budgetChecked {
 			if !e.globalBudgetAvailable() {
-				if a.deferredBudgetUsed {
-					e.dropGlobalBudget(a)
-				} else if !e.deferBudget(a) {
+				if !e.deferBudget(a) {
 					e.dropGlobalBudget(a)
 				}
 				return
@@ -1796,38 +1575,6 @@ func (e *commitDebtError) Unwrap() error { return e.err }
 // terminal for that action).
 var errStaleAction = errors.New("stale queued remediation")
 var errGlobalActionBudget = errors.New("global event action budget exhausted")
-
-func (e *Engine) dropGlobalBudget(a plannedAction) {
-	e.counters.droppedGlobalBudget.Add(1)
-	e.releaseEdgeLatch(a.policyName, a.event, a.semRev)
-}
-
-// deferBudget parks a pre-commit budget-denied action until the oldest slot
-// expires (#15021). Returns false if already parked for this policy.
-// The stored wakeAt is only a hint of this hold's expiry for
-// wakeAtLocked observers; deferredWorker recomputes the real wake from
-// current parked state each iteration and overwrites it (#16658), so a
-// stale hint can never seed a zero-length timer after the hold drains.
-func (e *Engine) deferBudget(a plannedAction) bool {
-	e.pendingMu.Lock()
-	if _, ok := e.pending.budget[a.policyName]; ok {
-		e.pendingMu.Unlock()
-		return false
-	}
-	if e.budgetWakeAtFn != nil {
-		e.pending.wakeAt = e.budgetWakeAtFn(e.now())
-	} else if exp, ok := e.oldestBudgetExpiryLocked(e.now()); ok {
-		e.pending.wakeAt = exp
-	}
-	e.pending.budget[a.policyName] = a
-	e.counters.pendingDeferred.Add(1)
-	e.counters.deferredBudget.Add(1)
-	e.pendingMu.Unlock()
-	e.startDeferredWorker()
-	e.nudgePending()
-	slog.Info("event-options: remediation deferred (global budget)", "policy", a.policyName)
-	return true
-}
 
 // staleErr wraps errStaleAction with a human-readable reason for logging.
 func staleErr(reason string) error {
