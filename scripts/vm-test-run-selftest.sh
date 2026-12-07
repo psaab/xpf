@@ -94,7 +94,9 @@ fail=0
 ok() { pass=$((pass + 1)); echo "PASS: $*"; }
 bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
 
-mkdir -p "$tmp/bin" "$tmp/work/lane/src" "$tmp/work/lane/tmp" "$tmp/work/lane/target"
+mkdir -p "$tmp/bin" "$tmp/locks" "$tmp/work/lane/src" "$tmp/work/lane/tmp" "$tmp/work/lane/target" \
+	"$tmp/work/lane-b/src" "$tmp/work/lane-b/tmp" "$tmp/work/lane-b/target"
+export XPF_VMTR_LOCK_DIR="$tmp/locks"
 # vm-test-run.sh insists on running inside a git worktree; a runner's synced
 # tree has no .git, so give it a scratch one.
 git init -q "$tmp/repo"
@@ -130,7 +132,13 @@ cat)
 	c=${2//\/work\//$MOCK_ROOT/work/}
 	exec cat "${c//\/run\//$MOCK_ROOT/run/}" ;;
 systemd-detect-virt) echo kvm; exit 0 ;;
-su) [[ "${2:-}" == - && "${3:-}" == runner && "${4:-}" == -c ]] || exit 91; body=$5 ;;
+su)
+	[[ "${2:-}" == - && "${3:-}" == runner ]] || exit 91
+	case "${4:-}" in
+	--session-command) su_new_session=0; body=$5 ;;
+	-c) su_new_session=1; body=$5 ;;
+	*) exit 91 ;;
+	esac ;;
 bash)
 	if [[ "${2:-}" == -s ]]; then
 		# --cleanup-on-success: the lane sweep, fed on stdin, with /work and
@@ -203,7 +211,14 @@ else
 	# A TERM to this client ends the remote command at once, the whole
 	# process group with SIGKILL, as a dropped `incus exec` connection does
 	# (#19162): the remote side gets no chance to clean up or report.
-	setsid bash -c "$body" >"$held" &
+	# #19411: real util-linux `su -c` calls setsid(2) for the child shell,
+	# insulating it from killing su's pgrp; `--session-command` keeps it in
+	# su's session/pgrp so PR_SET_PDEATHSIG fires on disconnect.
+	if [[ "${su_new_session:-0}" -eq 1 ]]; then
+		setsid bash -c 'setsid --wait bash -c "$1"' _ "$body" >"$held" &
+	else
+		setsid bash -c "$body" >"$held" &
+	fi
 	child=$!
 	trap 'kill -KILL -- "-$child" 2>/dev/null; wait "$child" 2>/dev/null; cat "$held"; rm -f "$held"; exit 143' TERM
 	wait "$child" || rc=$?
@@ -547,33 +562,36 @@ else
 fi
 rm -f "$tmp/probe-count"
 
-# Two overlapping --root lanes. A sleeps, then writes; B starts while A holds
-# the runner's lock, writes too, and marks that it ran.
+# Two overlapping --root lanes (distinct lanes on the same runner, so they do
+# not serialize on the #19411 per-lane lock and instead contend on the
+# runner-wide /run/xpf-root-lane.lock). A sleeps, then writes; B starts while A
+# holds the runner's root lock, writes too, and marks that it ran.
 # two_lanes <script> <tag>: true when B waited, was refused over A's entry
 # without running, and A's report names exactly A's entry.
 two_lanes() {
 	local a_rc b_rc
 	reset_state
-	rm -f "$tmp/work/lane/tmp/b-ran"
+	rm -f "$tmp/work/lane-b/tmp/b-ran"
 	(pause_run "$1" "$2-a" 'sleep 4; touch /var/lib/xpf/a-wrote' --root >/dev/null) &
 	local a_pid=$!
 	sleep 1
-	b_rc=$(pause_run "$1" "$2-b" 'touch /var/lib/xpf/b-wrote; touch /work/lane/tmp/b-ran' --root)
+	b_rc=$(pause_run "$1" "$2-b" 'touch /var/lib/xpf/b-wrote; touch /work/lane-b/tmp/b-ran' --name lane-b --root)
 	wait "$a_pid" || true
 	a_rc=$(cat "$tmp/$2-a.rc")
-	[[ "$a_rc" == 0 && "$b_rc" == 2 && ! -e "$tmp/work/lane/tmp/b-ran" ]] &&
+	[[ "$a_rc" == 0 && "$b_rc" == 2 && ! -e "$tmp/work/lane-b/tmp/b-ran" ]] &&
 		grep -q '^vm-test-run: waiting for another --root run on mock:runner' <(cat "$tmp/$2-b.out" "$tmp/$2-b.err") &&
 		grep -qE "$(wrote_re a-wrote)\)$" <(cat "$tmp/$2-a.out" "$tmp/$2-a.err")
 }
-# lock_wait_not_a_pause <script> <tag>: B waits for A's lock, then runs; its
-# wait is disclosed and NOT counted as a pause (it reports paused-for=0s).
+# lock_wait_not_a_pause <script> <tag>: B (on lane-b) waits for A's (lane)
+# root lock, then runs; its wait is disclosed and NOT counted as a pause (it
+# reports paused-for=0s).
 lock_wait_not_a_pause() {
 	reset_state
 	(pause_run "$1" "$2-a" 'sleep 4' --root >/dev/null) &
 	local a_pid=$!
 	sleep 1
 	local b_rc
-	b_rc=$(pause_run "$1" "$2-b" 'true' --root)
+	b_rc=$(pause_run "$1" "$2-b" 'true' --name lane-b --root)
 	wait "$a_pid" || true
 	[[ "$b_rc" == 0 ]] &&
 		grep -q "^vm-test-run: waited [0-9.]*s for mock:runner's root-lane lock; not counted as a pause" "$tmp/$2-b.err" &&
@@ -775,7 +793,7 @@ fi
 
 # The user leg merging unconditionally: the user separation cell must fail.
 # shellcheck disable=SC2016 # a sed program: the $ is literal
-if mutant user-always-merges 's/su - runner -c "${stream_prefix}${env_prefix}/su - runner -c "exec 2>\&1; ${env_prefix}/'; then
+if mutant user-always-merges 's/su - runner --session-command "${stream_prefix}${env_prefix}/su - runner --session-command "exec 2>\&1; ${env_prefix}/'; then
 	if ! separation_holds "$tmp/user-always-merges.sh" user m3 && [[ "$sep_rc" == 3 ]]; then
 		ok "mutation user-always-merges: the user separation cell fails, with the status still 3"
 	else
@@ -1113,6 +1131,195 @@ if mutant no-short-tmpdir 's|if \[ -d /wtgt \] && \[ -w /wtgt \]; then export TM
 	fi
 fi
 chmod 0755 "$tmp/wtgt-ro" 2>/dev/null || true
+
+# ── #19411: --root & non-root pgrp teardown, lock ordering & guards ───────
+# 1. --root command that spawns a SIGTERM-ignoring grandchild (which installs
+#    trap "" TERM, atomically publishes its PID, and execs sleep 60) and waits
+#    for the PID file before exiting 0: supervisor must kill it via SIGKILL.
+reset_state
+rm -f "$tmp/work/lane/tmp/root-gc.pid" "$tmp/work/lane/tmp/root-gc.pid.tmp"
+# shellcheck disable=SC2016 # inner shell expands $$ on the runner
+rgc_rc=$(pause_run "$script" pgrp-root-exit \
+	'bash -c "trap \"\" TERM; printf \"%s\n\" \"\$\$\" >/work/lane/tmp/root-gc.pid.tmp && mv /work/lane/tmp/root-gc.pid.tmp /work/lane/tmp/root-gc.pid; exec sleep 60" </dev/null >/dev/null 2>&1 & n=0; while [ ! -s /work/lane/tmp/root-gc.pid ] && [ $n -lt 100 ]; do sleep 0.05; n=$((n + 1)); done; [ -s /work/lane/tmp/root-gc.pid ] || exit 9; exit 0' \
+	--root)
+rgc_pid=$(cat "$tmp/work/lane/tmp/root-gc.pid" 2>/dev/null || true)
+if [[ "$rgc_rc" == 0 && "$rgc_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$rgc_pid" 2>/dev/null; then
+	ok "#19411: --root normal exit tears down SIGTERM-ignoring grandchild (pid $rgc_pid)"
+else
+	[[ "$rgc_pid" =~ ^[0-9]+$ ]] && kill -KILL "$rgc_pid" 2>/dev/null || true
+	bad "#19411: --root normal exit left grandchild alive (rc=$rgc_rc pid=${rgc_pid:-none}): $(tr '\n' '|' <"$tmp/pgrp-root-exit.err")"
+fi
+
+# term_pgrp_cell <script> <tag> <root|user>: launches a run whose grandchild
+# installs trap "" TERM, atomically writes its PID, and execs sleep 60; sends
+# TERM to vm-test-run.sh (mock incus SIGKILLs -$child, simulating disconnect).
+# Sets term_rc, term_gc, term_dead (1 if grandchild died, 0 if leaked).
+term_pgrp_cell() {
+	local sc=$1 tag=$2 mode=$3 pidf="$tmp/work/lane/tmp/${2}-gc.pid"
+	local extra=()
+	[[ "$mode" == root ]] && extra=(--root)
+	reset_state
+	rm -f "$pidf" "${pidf}.tmp"
+	local inner_cmd
+	inner_cmd="bash -c 'trap \"\" TERM; printf \"%s\n\" \"\$\$\" >\"/work/lane/tmp/${tag}-gc.pid.tmp\" && mv \"/work/lane/tmp/${tag}-gc.pid.tmp\" \"/work/lane/tmp/${tag}-gc.pid\"; exec sleep 60' </dev/null >/dev/null 2>&1 & sleep 60"
+	(cd "$tmp/repo" && exec env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" \
+		bash "$sc" --runner mock:runner --name lane --no-sync "${extra[@]}" -- "$inner_cmd") \
+		>"$tmp/$tag.out" 2>"$tmp/$tag.err" &
+	local vmtr_pid=$!
+	for _ in $(seq 100); do [[ -s "$pidf" ]] && break; sleep 0.05; done
+	term_gc=$(cat "$pidf" 2>/dev/null || true)
+	kill -TERM "$vmtr_pid" 2>/dev/null || true
+	term_rc=0
+	wait "$vmtr_pid" || term_rc=$?
+	term_dead=0
+	if [[ "$term_gc" =~ ^[0-9]+$ ]]; then
+		for _ in $(seq 30); do
+			if ! kill -0 "$term_gc" 2>/dev/null; then
+				term_dead=1
+				break
+			fi
+			sleep 0.1
+		done
+	fi
+}
+
+cleanup_leaked_pgrp() {
+	local pid=$1 pg=
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 0
+	pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+	[[ "$pg" =~ ^[0-9]+$ ]] && kill -KILL -- "-$pg" 2>/dev/null || true
+	kill -KILL "$pid" 2>/dev/null || true
+}
+
+# 2. --root TERM/disconnect: PR_SET_PDEATHSIG in pgrp_run_py tears down the
+#    SIGTERM-ignoring grandchild.
+term_pgrp_cell "$script" pgrp-root-term root
+if [[ "$term_rc" == 143 && "$term_gc" =~ ^[0-9]+$ && "$term_dead" == 1 ]]; then
+	ok "#19411: --root TERM/disconnect tears down SIGTERM-ignoring grandchild via PR_SET_PDEATHSIG (pid $term_gc)"
+else
+	cleanup_leaked_pgrp "$term_gc"
+	bad "#19411: --root TERM/disconnect left grandchild alive (rc=$term_rc pid=${term_gc:-none}): $(tr '\n' '|' <"$tmp/pgrp-root-term.err")"
+fi
+
+# 2b. RED-on-revert mutant: removing PR_SET_PDEATHSIG leaks the grandchild.
+if mutant no-pdeathsig 's/libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)/pass/'; then
+	term_pgrp_cell "$tmp/no-pdeathsig.sh" pgrp-root-nopd root
+	if [[ "$term_rc" == 143 && "$term_gc" =~ ^[0-9]+$ && "$term_dead" == 0 ]]; then
+		cleanup_leaked_pgrp "$term_gc"
+		ok "mutation no-pdeathsig: --root TERM/disconnect leaked grandchild (pid $term_gc)"
+	else
+		cleanup_leaked_pgrp "$term_gc"
+		bad "mutation no-pdeathsig: defect did not show (rc=$term_rc pid=${term_gc:-none} dead=$term_dead)"
+	fi
+fi
+
+# 3. Non-root TERM/disconnect with su --session-command: killing su's pgrp
+#    kills -bash and triggers PR_SET_PDEATHSIG in pgrp_run_py.
+term_pgrp_cell "$script" pgrp-user-term user
+if [[ "$term_rc" == 143 && "$term_gc" =~ ^[0-9]+$ && "$term_dead" == 1 ]]; then
+	ok "#19411: non-root TERM/disconnect (su --session-command) tears down SIGTERM-ignoring grandchild (pid $term_gc)"
+else
+	cleanup_leaked_pgrp "$term_gc"
+	bad "#19411: non-root TERM/disconnect left grandchild alive (rc=$term_rc pid=${term_gc:-none}): $(tr '\n' '|' <"$tmp/pgrp-user-term.err")"
+fi
+
+# 3b. RED-on-revert mutant: reverting su --session-command to su -c (which
+#     calls setsid(2) in util-linux su) insulates -bash and leaks grandchild.
+# shellcheck disable=SC2016 # a sed program: the $ is literal
+if mutant no-session-command 's/su - runner --session-command "${stream_prefix}/su - runner -c "${stream_prefix}/'; then
+	term_pgrp_cell "$tmp/no-session-command.sh" pgrp-user-suc user
+	if [[ "$term_rc" == 143 && "$term_gc" =~ ^[0-9]+$ && "$term_dead" == 0 ]]; then
+		cleanup_leaked_pgrp "$term_gc"
+		ok "mutation no-session-command: su -c insulated child session and leaked grandchild (pid $term_gc)"
+	else
+		cleanup_leaked_pgrp "$term_gc"
+		bad "mutation no-session-command: defect did not show (rc=$term_rc pid=${term_gc:-none} dead=$term_dead)"
+	fi
+fi
+
+# 4. Same-lane --root overlap (barrier-driven, zero fixed sleeps): two
+#    overlapping --root runs on the SAME lane serialize on the per-lane lock
+#    BEFORE /run/xpf-root-lane.lock without ABBA deadlock.
+reset_state
+sr_ready="$tmp/sr-ready"
+sr_go="$tmp/sr-go"
+rm -f "$sr_ready" "$sr_go"
+(pause_run "$script" same-root-a \
+	"touch '${sr_ready}'; n=0; while [ ! -e '${sr_go}' ] && [ \$n -lt 150 ]; do sleep 0.05; n=\$((n + 1)); done; echo a-done" \
+	--root >/dev/null) &
+sr_a=$!
+for _ in $(seq 100); do [[ -e "$sr_ready" ]] && break; sleep 0.05; done
+(pause_run "$script" same-root-b 'echo b-done' --root >/dev/null) &
+sr_b=$!
+for _ in $(seq 100); do
+	grep -q '^vm-test-run: waiting for per-lane lock on mock:runner:lane ' "$tmp/same-root-b.err" 2>/dev/null && break
+	! kill -0 "$sr_b" 2>/dev/null && break
+	sleep 0.05
+done
+touch "$sr_go"
+wait "$sr_a" || true
+wait "$sr_b" || true
+sr_a_rc=$(cat "$tmp/same-root-a.rc" 2>/dev/null || echo missing)
+sr_b_rc=$(cat "$tmp/same-root-b.rc" 2>/dev/null || echo missing)
+if [[ -e "$sr_ready" && "$sr_a_rc" == 0 && "$sr_b_rc" == 0 ]] &&
+	grep -q '^vm-test-run: waiting for per-lane lock on mock:runner:lane ' "$tmp/same-root-b.err" &&
+	grep -qx 'a-done' "$tmp/same-root-a.out" && grep -qx 'b-done' "$tmp/same-root-b.out"; then
+	ok "#19411: same-lane --root overlap serializes on per-lane lock without deadlock"
+else
+	bad "#19411: same-lane --root overlap (ready=$([[ -e "$sr_ready" ]] && echo yes || echo no) a_rc=$sr_a_rc b_rc=$sr_b_rc): B=[$(tr '\n' '|' <"$tmp/same-root-b.err")]"
+fi
+
+# 5. Nested same-lane refusal (XPF_VMTR_LANE_LOCKS), symlink lock/owner
+#    refusal, and XPF_TEST_RUNNER_WAIT_S exit 75 timeout.
+rm -f "$marker"
+lane_key=$(printf '%s\0%s' 'mock:runner' 'lane' | sha256sum | cut -c1-16)
+nest_lane_rc=$(pause_run "$script" lane-nested 'touch /work/lane/tmp/ran-19142' -- XPF_VMTR_LANE_LOCKS="$lane_key")
+if [[ "$nest_lane_rc" == 2 && ! -e "$marker" ]] && grep -q '^vm-test-run: refusing a nested run on mock:runner:lane' "$tmp/lane-nested.err"; then
+	ok "#19411: nested same-lane run (XPF_VMTR_LANE_LOCKS) is refused (status 2), command never runs"
+else
+	bad "#19411: nested same-lane run (rc=$nest_lane_rc): $(tr '\n' '|' <"$tmp/lane-nested.err")"
+fi
+
+sym_dir="$tmp/locks-sym"
+mkdir -p "$sym_dir"
+expected_lock="$sym_dir/lane-mock_runner-lane-${lane_key}.lock"
+ln -s "$tmp/symlink-target-lock" "$expected_lock"
+rm -f "$marker"
+sym_rc=$(pause_run "$script" lane-symlock 'touch /work/lane/tmp/ran-19142' -- XPF_VMTR_LOCK_DIR="$sym_dir")
+if [[ "$sym_rc" == 2 && ! -e "$marker" ]] && grep -q '^vm-test-run: refusing symlink per-lane lock' "$tmp/lane-symlock.err"; then
+	ok "#19411: symlink per-lane lock file is refused (status 2), command never runs"
+else
+	bad "#19411: symlink lock file (rc=$sym_rc): $(tr '\n' '|' <"$tmp/lane-symlock.err")"
+fi
+rm -f "$expected_lock"
+ln -s "$tmp/symlink-target-owner" "${expected_lock}.owner"
+rm -f "$marker"
+symo_rc=$(pause_run "$script" lane-symowner 'touch /work/lane/tmp/ran-19142' -- XPF_VMTR_LOCK_DIR="$sym_dir")
+if [[ "$symo_rc" == 2 && ! -e "$marker" ]] && grep -q '^vm-test-run: refusing symlink per-lane lock or owner file' "$tmp/lane-symowner.err"; then
+	ok "#19411: symlink per-lane owner file is refused (status 2), command never runs"
+else
+	bad "#19411: symlink owner file (rc=$symo_rc): $(tr '\n' '|' <"$tmp/lane-symowner.err")"
+fi
+rm -f "${expected_lock}.owner"
+
+to_dir="$tmp/locks-timeout"
+mkdir -p "$to_dir"
+to_lock="$to_dir/lane-mock_runner-lane-${lane_key}.lock"
+to_ready="$tmp/to-lock-ready"
+to_go="$tmp/to-lock-go"
+rm -f "$to_ready" "$to_go" "$marker"
+(exec 8>>"$to_lock" && flock 8 && touch "$to_ready" && while [[ ! -e "$to_go" ]]; do sleep 0.05; done) &
+to_holder=$!
+for _ in $(seq 100); do [[ -e "$to_ready" ]] && break; sleep 0.05; done
+to_rc=$(pause_run "$script" lane-timeout 'touch /work/lane/tmp/ran-19142' -- XPF_VMTR_LOCK_DIR="$to_dir" XPF_TEST_RUNNER_WAIT_S=1)
+touch "$to_go"
+wait "$to_holder" || true
+if [[ "$to_rc" == 75 && ! -e "$marker" ]] && grep -q '^vm-test-run: timed out after 1s waiting for per-lane lock' "$tmp/lane-timeout.err"; then
+	ok "#19411: per-lane lock timeout honors XPF_TEST_RUNNER_WAIT_S and exits 75 without running command"
+else
+	bad "#19411: per-lane lock timeout (rc=$to_rc): $(tr '\n' '|' <"$tmp/lane-timeout.err")"
+fi
+reset_state
 
 echo "vm-test-run selftest: ${pass} passed, ${fail} failed, ${skip} skipped"
 [[ "$fail" -eq 0 ]]

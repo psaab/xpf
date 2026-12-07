@@ -195,6 +195,35 @@ The script also prepares the runner environment:
   On any doubt about the path the sync refuses (exit 2) and deletes nothing.
   `make test-vm-test-run-sync-lib` drives every case found in review with
   real cargo under a mock incus.
+- Overlapping runs on the same `(runner, lane)` are serialized and remote
+  process groups are torn down (#19411):
+  - `vm-test-run.sh` acquires an exclusive workstation-side per-lane `flock`
+    keyed on `(runner, lane)` (under `XPF_VMTR_LOCK_DIR`, defaulting to
+    `/var/worktrees/.cache/vm-test-run-locks`) spanning sync, `go mod download`,
+    command execution, root handback, clock read, and `--cleanup-on-success`.
+    An overlapping invocation on the same `(runner, lane)` waits and names the
+    holder rather than replacing `src/` or purging `target/` underneath the
+    active command; disjoint lanes run concurrently. Lock order is strictly
+    per-lane lock FIRST, `--root`'s `/run/xpf-root-lane.lock` SECOND (no ABBA
+    deadlock), and a nested invocation on an already-held `(runner, lane)` is
+    refused (exit 2).
+  - On the runner, `lane_py sync` takes a non-blocking exclusive `flock` on
+    `/work/<lane>` and scans `/proc` for active users (`cwd`, `root`, `exe`,
+    open `fd`, `map_files`, `task/*/cwd`) before touching `src/` or `target/`,
+    failing closed (exit 2) if an orphan process or another host holds the lane.
+  - Every command (both unprivileged via `su - runner --session-command` so
+    `-bash` stays in `su`'s session/pgrp, and `--root`) runs inside a dedicated
+    `setsid` session under a runner-side supervisor with
+    `PR_SET_PDEATHSIG(SIGTERM)` and an exclusive `flock` on `/work/<lane>`. On
+    normal exit, signal (`TERM`/`INT`/`HUP`), or abrupt parent/client death, it
+    tears down the full `-pgid` process group (`SIGTERM`, 1 s grace,
+    `SIGKILL`) before exiting; on `INT`/`TERM`, the workstation drains the
+    runner-side `/work/<lane>` flock boundedly before handback or releasing the
+    per-lane lock.
+  - `make test-vm-test-run-sync-lib` and `make test-vm-test-run-lib` pin
+    same-lane overlap serialization, disjoint-lane concurrency, `/proc` orphan
+    refusal, non-root and `--root` process-group teardown, and RED-on-revert
+    mutants.
 - Every run discloses pauses, and every root run its VM proof (#19142). A
   gate cell pauses the runners of the host it measures (`incus pause`), and a
   run inside a paused runner freezes with it, silently: a timeout from such a

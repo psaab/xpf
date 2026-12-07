@@ -67,7 +67,8 @@ skip=0
 ok() { pass=$((pass + 1)); echo "PASS: $*"; }
 bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
 
-mkdir -p "$tmp/bin" "$tmp/work"
+mkdir -p "$tmp/bin" "$tmp/work" "$tmp/locks"
+export XPF_VMTR_LOCK_DIR="$tmp/locks"
 cat >"$tmp/bin/incus" <<'MOCK'
 #!/usr/bin/env bash
 # Mock incus (#19134 selftest): the runner side runs locally, /work/ rewritten
@@ -98,9 +99,11 @@ python3)
 bash) [[ "${2:-}" == -c || "${2:-}" == -lc ]] || exit 92; exec bash -c "$(rewrite "$3")" ;;
 su)
 	if [[ "${2:-}" == - ]]; then
-		[[ "${3:-}" == runner && "${4:-}" == -c ]] || exit 91; exec bash -c "$(rewrite "$5")"
+		[[ "${3:-}" == runner && ( "${4:-}" == -c || "${4:-}" == --session-command ) ]] || exit 91
+		exec bash -c "$(rewrite "$5")"
 	fi
-	[[ "${2:-}" == runner && "${3:-}" == -c ]] || exit 94; exec bash -c "$(rewrite "$4")" ;;
+	[[ "${2:-}" == runner && ( "${3:-}" == -c || "${3:-}" == --session-command ) ]] || exit 94
+	exec bash -c "$(rewrite "$4")" ;;
 *) exit 93 ;;
 esac
 MOCK
@@ -388,7 +391,7 @@ mutate() {
 	fi
 	"$3" "$tmp/$1.sh" "$4" "$tmp/$1.out"
 	if eval "$5"; then
-		ok "mutation $1: its cell showed the defect ($(grep -E '^(value|flag)=|^sentinel-' "$tmp/$1.out" | tr '\n' ' '))"
+		ok "mutation $1: its cell showed the defect ($(grep -E '^(value|flag|pgrp-clean)=|^sentinel-' "$tmp/$1.out" | tr '\n' ' '))"
 	else
 		bad "mutation $1: the defect did not show ($(show "$tmp/$1.out")); the cell cannot catch it"
 	fi
@@ -401,6 +404,300 @@ mutate no-pycache-exemption 's/ and not (rel not in ledger_files and runner_cach
 if [[ "$have_userns" -eq 1 ]]; then
 	mutate no-mount-check 's/^    return found$/    return []/' bind_lane m4 'grep -qx sentinel-gone "$tmp/no-mount-check.out"'
 fi
+
+# ── #19411: per-lane exclusion, disjoint-lane concurrency, /proc orphan
+#    guard, and non-root process-group teardown ─────────────────────────────
+
+# overlap_same_lane <script> <lane> <out_prefix>:
+# Launch A (tree A, value=1) holding its command open on a barrier while B
+# (tree B, value=2) starts concurrently on the SAME (mock:runner, lane).
+# Records A's output in <out_prefix>.a, B's output in <out_prefix>.b, and
+# mid-flight observations in <out_prefix>.mid.
+overlap_same_lane() {
+	local sc=$1 ln=$2 pref=$3
+	local ready="$tmp/ov-${ln}-ready" go="$tmp/ov-${ln}-go"
+	local sentinel="/work/${ln}/target/sentinel-a-19411"
+	local real_sentinel="$tmp/work/${ln}/target/sentinel-a-19411"
+	local real_main="$tmp/work/${ln}/src/src/main.rs"
+	rm -f "$ready" "$go" "$pref.a" "$pref.a.rc" "$pref.b" "$pref.b.rc" "$pref.mid"
+
+	local cmd_a
+	cmd_a="echo alive >'${sentinel}' && grep -q 'VALUE: u32 = 1;' src/main.rs && touch '${ready}'; "
+	cmd_a+="n=0; while [ ! -e '${go}' ] && [ \$n -lt 150 ]; do sleep 0.1; n=\$((n + 1)); done; "
+	cmd_a+="if [ -f '${sentinel}' ] && grep -q 'VALUE: u32 = 1;' src/main.rs; then echo a-intact=yes; else echo a-intact=no; fi; "
+	cmd_a+="$run_cmd"
+
+	lane "$sc" "$tmp/A" "$ln" "$pref.a" "$cmd_a" &
+	local pid_a=$!
+	for _ in $(seq 100); do [[ -e "$ready" ]] && break; sleep 0.05; done
+	if [[ ! -e "$ready" ]]; then
+		echo "mid-intact=no-ready" >"$pref.mid"
+		touch "$go"
+		wait "$pid_a" || true
+		return 0
+	fi
+
+	lane "$sc" "$tmp/B" "$ln" "$pref.b" "$run_cmd" &
+	local pid_b=$!
+	# Bounded poll on observable state (zero fixed sleep): stop as soon as B
+	# either logs waiting on the per-lane lock, clobbers src/target (under a
+	# broken mutant), or exits.
+	for _ in $(seq 100); do
+		if grep -q '^vm-test-run: waiting for per-lane lock' "$pref.b" 2>/dev/null; then
+			break
+		fi
+		if [[ ! -f "$real_sentinel" ]] || ! grep -q 'VALUE: u32 = 1;' "$real_main" 2>/dev/null; then
+			break
+		fi
+		if ! kill -0 "$pid_b" 2>/dev/null; then
+			break
+		fi
+		sleep 0.05
+	done
+	if [[ -f "$real_sentinel" ]] && grep -q 'VALUE: u32 = 1;' "$real_main" 2>/dev/null; then
+		echo "mid-intact=yes" >"$pref.mid"
+	else
+		echo "mid-intact=no" >"$pref.mid"
+	fi
+	touch "$go"
+	wait "$pid_a" || true
+	wait "$pid_b" || true
+}
+
+overlap_same_lane "$script" ov1 "$tmp/ov1"
+if [[ "$(cat "$tmp/ov1.a.rc")" == 0 && "$(cat "$tmp/ov1.b.rc")" == 0 ]] &&
+	grep -qx 'mid-intact=yes' "$tmp/ov1.mid" &&
+	grep -qx 'a-intact=yes' "$tmp/ov1.a" && printed "$tmp/ov1.a" 1 &&
+	grep -q '^vm-test-run: waiting for per-lane lock on mock:runner:ov1 ' "$tmp/ov1.b" &&
+	cleaned "$tmp/ov1.b" "the synced tree changed" && printed "$tmp/ov1.b" 2; then
+	ok "#19411 overlap: B waits on per-lane lock, A sees strictly T1 (value=1, sentinel intact), then B builds T2 (value=2)"
+else
+	bad "#19411 overlap: a_rc=$(cat "$tmp/ov1.a.rc" 2>/dev/null) b_rc=$(cat "$tmp/ov1.b.rc" 2>/dev/null) mid=$(cat "$tmp/ov1.mid" 2>/dev/null) A=[$(show "$tmp/ov1.a")] B=[$(show "$tmp/ov1.b")]"
+fi
+
+# Post-interrupt lock handoff: A runs with a SIGTERM-ignoring grandchild (so
+# pgrp_run_py takes ~1s GRACE_S + SIGKILL); queued B waits on the per-lane
+# lock; A is terminated with SIGTERM. A must drain runner-side teardown before
+# releasing fd 9 so B syncs and builds T2 cleanly (rc=0, value=2) instead of
+# hitting a spurious runner-side flock refusal.
+rm -f "$tmp/ho-gc.pid" "$tmp/ho-gc.pid.tmp" "$tmp/ho-a.out" "$tmp/ho-b.out" "$tmp/ho-b.out.rc"
+(cd "$tmp/A" && exec env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" CARGO_NET_OFFLINE=true \
+	bash "$script" --runner mock:runner --name handoff1 -- \
+	"bash -c 'trap \"\" TERM; printf \"%s\n\" \"\$\$\" >\"$tmp/ho-gc.pid.tmp\" && mv \"$tmp/ho-gc.pid.tmp\" \"$tmp/ho-gc.pid\"; exec sleep 60' </dev/null >/dev/null 2>&1 & sleep 60") \
+	>"$tmp/ho-a.out" 2>&1 &
+ho_a=$!
+for _ in $(seq 100); do [[ -s "$tmp/ho-gc.pid" ]] && break; sleep 0.05; done
+ho_gc=$(cat "$tmp/ho-gc.pid" 2>/dev/null || true)
+lane "$script" "$tmp/B" handoff1 "$tmp/ho-b.out" "$run_cmd" &
+ho_b=$!
+for _ in $(seq 100); do
+	grep -q '^vm-test-run: waiting for per-lane lock on mock:runner:handoff1 ' "$tmp/ho-b.out" 2>/dev/null && break
+	! kill -0 "$ho_b" 2>/dev/null && break
+	sleep 0.05
+done
+kill -TERM "$ho_a" 2>/dev/null || true
+ho_a_rc=0
+wait "$ho_a" || ho_a_rc=$?
+wait "$ho_b" || true
+ho_b_rc=$(cat "$tmp/ho-b.out.rc" 2>/dev/null || echo missing)
+if [[ "$ho_a_rc" == 143 && "$ho_b_rc" == 0 && "$ho_gc" =~ ^[0-9]+$ ]] &&
+	! kill -0 "$ho_gc" 2>/dev/null &&
+	grep -q '^vm-test-run: waiting for per-lane lock on mock:runner:handoff1 ' "$tmp/ho-b.out" &&
+	printed "$tmp/ho-b.out" 2; then
+	ok "#19411 post-interrupt handoff: A exits 143 tearing down grandchild (pid $ho_gc), queued B cleanly builds T2 (value=2)"
+else
+	[[ "$ho_gc" =~ ^[0-9]+$ ]] && kill -KILL "$ho_gc" 2>/dev/null || true
+	bad "#19411 post-interrupt handoff: a_rc=$ho_a_rc b_rc=$ho_b_rc gc=${ho_gc:-none} B=[$(show "$tmp/ho-b.out")]"
+fi
+
+# Disjoint lanes on the SAME runner MUST run concurrently (mutual rendezvous
+# barrier: if serialized, both time out and exit 9).
+dj_a="$tmp/dj-a-in"
+dj_b="$tmp/dj-b-in"
+rm -f "$dj_a" "$dj_b"
+lane "$script" "$tmp/A" par-a "$tmp/par-a.out" \
+	"touch '${dj_a}'; n=0; while [ ! -e '${dj_b}' ] && [ \$n -lt 80 ]; do sleep 0.1; n=\$((n + 1)); done; [ -e '${dj_b}' ] || exit 9; $run_cmd" &
+dj_pid_a=$!
+lane "$script" "$tmp/B" par-b "$tmp/par-b.out" \
+	"touch '${dj_b}'; n=0; while [ ! -e '${dj_a}' ] && [ \$n -lt 80 ]; do sleep 0.1; n=\$((n + 1)); done; [ -e '${dj_a}' ] || exit 9; $run_cmd" &
+dj_pid_b=$!
+wait "$dj_pid_a" || true
+wait "$dj_pid_b" || true
+if [[ "$(cat "$tmp/par-a.out.rc")" == 0 && "$(cat "$tmp/par-b.out.rc")" == 0 ]] &&
+	printed "$tmp/par-a.out" 1 && printed "$tmp/par-b.out" 2; then
+	ok "#19411 disjoint lanes: par-a (value=1) and par-b (value=2) execute concurrently on the same runner"
+else
+	bad "#19411 disjoint lanes: a_rc=$(cat "$tmp/par-a.out.rc" 2>/dev/null) b_rc=$(cat "$tmp/par-b.out.rc" 2>/dev/null) A=[$(show "$tmp/par-a.out")] B=[$(show "$tmp/par-b.out")]"
+fi
+
+# Runner-side /proc orphan guard: even with no workstation lock held (e.g.
+# surviving orphan after SIGKILL or another host), lane_py sync refuses while
+# an active process has cwd under /work/<lane>, preserving src/ and target/.
+orphan_guard() {
+	local sc=$1 ln=$2 out=$3 holder_pid="" hold_ready="$tmp/orph-${2}-ready"
+	rm -f "$hold_ready"
+	lane "$sc" "$tmp/A" "$ln" "$out.prep" "$run_cmd"
+	echo keep >"$tmp/work/$ln/target/sentinel-orphan-19411"
+	(cd "$tmp/work/$ln/src" && touch "$hold_ready" && exec sleep 60) </dev/null >/dev/null 2>&1 &
+	holder_pid=$!
+	for _ in $(seq 100); do [[ -e "$hold_ready" ]] && break; sleep 0.05; done
+	local rc=0
+	(cd "$tmp/B" && PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" CARGO_NET_OFFLINE=true \
+		XPF_VMTR_LOCK_DIR="$tmp/locks-other-$ln" \
+		bash "$sc" --runner mock:runner --name "$ln" -- "$run_cmd") >"$out" 2>&1 || rc=$?
+	echo "$rc" >"$out.rc"
+	kill "$holder_pid" 2>/dev/null || true
+	wait "$holder_pid" 2>/dev/null || true
+	if [[ -f "$tmp/work/$ln/target/sentinel-orphan-19411" ]] &&
+		grep -q 'VALUE: u32 = 1;' "$tmp/work/$ln/src/src/main.rs" 2>/dev/null; then
+		echo sentinel-present >>"$out"
+	else
+		echo sentinel-gone >>"$out"
+	fi
+}
+orphan_guard "$script" orph1 "$tmp/orph1.out"
+if refused "$tmp/orph1.out" && grep -q 'in use by active process' "$tmp/orph1.out" &&
+	grep -qx 'sentinel-present' "$tmp/orph1.out"; then
+	ok "#19411 orphan guard: sync refuses when an active process holds /work/<lane>, preserving T1 and target sentinel"
+else
+	bad "#19411 orphan guard: rc=$(cat "$tmp/orph1.out.rc" 2>/dev/null) $(show "$tmp/orph1.out")"
+fi
+
+# Runner-side directory flock guard (lane_py): external holder takes flock on
+# /work/<lane> while another host (distinct XPF_VMTR_LOCK_DIR) runs sync;
+# lane_py must refuse specifically on the runner-side flock before touching
+# src/ or target/.
+runner_flock_guard() {
+	local sc=$1 ln=$2 out=$3 rf_ready="$tmp/rf-${2}-ready" rf_go="$tmp/rf-${2}-go"
+	rm -f "$rf_ready" "$rf_go"
+	lane "$sc" "$tmp/A" "$ln" "$out.prep" "$run_cmd"
+	echo keep >"$tmp/work/$ln/target/sentinel-rflock-19411"
+	python3 -I - "$tmp/work/$ln" "$rf_ready" "$rf_go" <<'PY' &
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+with open(sys.argv[2], "w") as h:
+    h.write("ready\n")
+while not os.path.exists(sys.argv[3]):
+    time.sleep(0.05)
+os.close(fd)
+PY
+	local rf_pid=$!
+	for _ in $(seq 100); do [[ -e "$rf_ready" ]] && break; sleep 0.05; done
+	local rc=0
+	(cd "$tmp/B" && PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" CARGO_NET_OFFLINE=true \
+		XPF_VMTR_LOCK_DIR="$tmp/locks-rf-$ln" \
+		bash "$sc" --runner mock:runner --name "$ln" -- "$run_cmd") >"$out" 2>&1 || rc=$?
+	echo "$rc" >"$out.rc"
+	touch "$rf_go"
+	wait "$rf_pid" || true
+	if [[ -f "$tmp/work/$ln/target/sentinel-rflock-19411" ]] &&
+		grep -q 'VALUE: u32 = 1;' "$tmp/work/$ln/src/src/main.rs" 2>/dev/null; then
+		echo sentinel-present >>"$out"
+	else
+		echo sentinel-gone >>"$out"
+	fi
+}
+runner_flock_guard "$script" rflock1 "$tmp/rflock1.out"
+if refused "$tmp/rflock1.out" && grep -q 'is locked by another active run' "$tmp/rflock1.out" &&
+	grep -qx 'sentinel-present' "$tmp/rflock1.out"; then
+	ok "#19411 runner-side flock: sync refuses when /work/<lane> flock is held, preserving T1 and target sentinel"
+else
+	bad "#19411 runner-side flock: rc=$(cat "$tmp/rflock1.out.rc" 2>/dev/null) $(show "$tmp/rflock1.out")"
+fi
+
+# Process-group teardown (non-root):
+# (a) normal exit must kill both a normal grandchild and a SIGTERM-ignoring
+#     grandchild (which installs trap "" TERM, atomically publishes its PID,
+#     and execs sleep 60 so no stray shell/sleep leaks).
+pgrp_normal_exit() {
+	local sc=$1 ln=$2 out=$3
+	local f1="$tmp/pg-${ln}-1.pid" f2="$tmp/pg-${ln}-2.pid"
+	rm -f "$f1" "$f1.tmp" "$f2" "$f2.tmp"
+	local pcmd
+	pcmd="bash -c 'printf \"%s\n\" \"\$\$\" >\"${f1}.tmp\" && mv \"${f1}.tmp\" \"${f1}\"; exec sleep 60' </dev/null >/dev/null 2>&1 & "
+	pcmd+="bash -c 'trap \"\" TERM; printf \"%s\n\" \"\$\$\" >\"${f2}.tmp\" && mv \"${f2}.tmp\" \"${f2}\"; exec sleep 60' </dev/null >/dev/null 2>&1 & "
+	pcmd+="n=0; while { [ ! -s '${f1}' ] || [ ! -s '${f2}' ]; } && [ \$n -lt 100 ]; do sleep 0.05; n=\$((n + 1)); done; "
+	pcmd+="[ -s '${f1}' ] && [ -s '${f2}' ] || exit 9; exit 0"
+	lane "$sc" "$tmp/A" "$ln" "$out" "$pcmd"
+	local p1 p2
+	p1=$(cat "$f1" 2>/dev/null || true)
+	p2=$(cat "$f2" 2>/dev/null || true)
+	echo "p1=${p1:-none} p2=${p2:-none}" >>"$out"
+	if [[ "$p1" =~ ^[0-9]+$ && "$p2" =~ ^[0-9]+$ ]] &&
+		! kill -0 "$p1" 2>/dev/null && ! kill -0 "$p2" 2>/dev/null; then
+		echo "pgrp-clean=yes" >>"$out"
+	else
+		echo "pgrp-clean=no" >>"$out"
+		[[ "$p1" =~ ^[0-9]+$ ]] && kill -KILL "$p1" 2>/dev/null || true
+		[[ "$p2" =~ ^[0-9]+$ ]] && kill -KILL "$p2" 2>/dev/null || true
+	fi
+}
+pgrp_normal_exit "$script" pg1 "$tmp/pg1.out"
+if [[ "$(cat "$tmp/pg1.out.rc")" == 0 ]] && grep -qx 'pgrp-clean=yes' "$tmp/pg1.out"; then
+	ok "#19411 pgrp teardown (non-root normal exit): normal and SIGTERM-ignoring grandchildren are killed"
+else
+	bad "#19411 pgrp teardown (non-root normal exit): rc=$(cat "$tmp/pg1.out.rc" 2>/dev/null) $(tail -n 4 "$tmp/pg1.out" | tr '\n' '|')"
+fi
+
+# (b) TERM to vm-test-run.sh mid-command (non-root): exits 143 and kills the
+#     entire remote process group including a SIGTERM-ignoring grandchild.
+rm -f "$tmp/pg2-gc.pid" "$tmp/pg2-gc.pid.tmp"
+(cd "$tmp/A" && exec env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" CARGO_NET_OFFLINE=true \
+	bash "$script" --runner mock:runner --name pg2 -- \
+	"bash -c 'trap \"\" TERM; printf \"%s\n\" \"\$\$\" >\"$tmp/pg2-gc.pid.tmp\" && mv \"$tmp/pg2-gc.pid.tmp\" \"$tmp/pg2-gc.pid\"; exec sleep 60' </dev/null >/dev/null 2>&1 & sleep 60") \
+	>"$tmp/pg2.out" 2>&1 &
+pg2_vmtr=$!
+for _ in $(seq 100); do [[ -s "$tmp/pg2-gc.pid" ]] && break; sleep 0.05; done
+pg2_gc=$(cat "$tmp/pg2-gc.pid" 2>/dev/null || true)
+kill -TERM "$pg2_vmtr" 2>/dev/null || true
+pg2_rc=0
+wait "$pg2_vmtr" || pg2_rc=$?
+for _ in $(seq 30); do
+	[[ "$pg2_gc" =~ ^[0-9]+$ ]] && ! kill -0 "$pg2_gc" 2>/dev/null && break
+	sleep 0.1
+done
+if [[ "$pg2_rc" == 143 && "$pg2_gc" =~ ^[0-9]+$ ]] && ! kill -0 "$pg2_gc" 2>/dev/null; then
+	ok "#19411 pgrp teardown (non-root TERM): exits 143 and kills SIGTERM-ignoring grandchild (pid $pg2_gc)"
+else
+	[[ "$pg2_gc" =~ ^[0-9]+$ ]] && kill -KILL "$pg2_gc" 2>/dev/null || true
+	bad "#19411 pgrp teardown (non-root TERM): rc=$pg2_rc gc=${pg2_gc:-none} $(tail -n 4 "$tmp/pg2.out" | tr '\n' '|')"
+fi
+
+# #19411 RED-on-revert mutations:
+# 1. no-exclusion: verify EACH sed substitution individually, then prove B
+#    runs to completion (rc=0) AND clobbers src/target underneath live A!
+sed 's#lane_lock_file="${lane_lock_dir}/lane-${safe_runner:0:40}-${name:0:60}-${lane_lock_key}.lock"#lane_lock_file="${lane_lock_dir}/lane-nolock.$$.lock"#' \
+	"$script" >"$tmp/no-excl-1.sh"
+sed 's#fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)#pass#' \
+	"$tmp/no-excl-1.sh" >"$tmp/no-excl-2.sh"
+sed 's#^    return hits$#    return []#' \
+	"$tmp/no-excl-2.sh" >"$tmp/no-exclusion.sh"
+if cmp -s "$script" "$tmp/no-excl-1.sh" || cmp -s "$tmp/no-excl-1.sh" "$tmp/no-excl-2.sh" || cmp -s "$tmp/no-excl-2.sh" "$tmp/no-exclusion.sh"; then
+	bad "mutation no-exclusion: one or more anchors were not found"
+else
+	overlap_same_lane "$tmp/no-exclusion.sh" m-ov1 "$tmp/m-ov1"
+	if [[ "$(cat "$tmp/m-ov1.b.rc" 2>/dev/null)" == 0 ]] &&
+		{ grep -qx 'mid-intact=no' "$tmp/m-ov1.mid" || grep -qx 'a-intact=no' "$tmp/m-ov1.a" || printed "$tmp/m-ov1.a" 2; }; then
+		ok "mutation no-exclusion: overlap cell caught the defect (b_rc=0, mid=$(cat "$tmp/m-ov1.mid"), A=$(grep -E '^(a-intact|value)=' "$tmp/m-ov1.a" | tr '\n' ' '))"
+	else
+		bad "mutation no-exclusion: overlap cell did not catch unexcluded overlap (b_rc=$(cat "$tmp/m-ov1.b.rc" 2>/dev/null), mid=$(cat "$tmp/m-ov1.mid" 2>/dev/null))"
+	fi
+fi
+
+# 2. no-runner-flock: disable lane_py flock -> runner_flock_guard no longer
+#    refuses with "is locked by another active run".
+mutate no-runner-flock 's#fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)#pass#' runner_flock_guard m-rf '! grep -q "is locked by another active run" "$tmp/no-runner-flock.out"'
+
+# 3. no-proc-guard: disable active_users in lane_py -> orphan_guard loses sentinel.
+mutate no-proc-guard 's/^    return hits$/    return []/' orphan_guard m-orph 'grep -qx sentinel-gone "$tmp/no-proc-guard.out"'
+
+# 4. no-pgrp-teardown: disable teardown in pgrp_run_py -> grandchild survives.
+mutate no-pgrp-teardown 's/^    if pgid <= 0:$/    return\n&/' pgrp_normal_exit m-pg 'grep -qx pgrp-clean=no "$tmp/no-pgrp-teardown.out"'
+
+# 5. no-sigkill-escalation: disable SIGKILL escalation in pgrp_run_py ->
+#    SIGTERM-ignoring grandchild survives normal exit.
+mutate no-sigkill-escalation 's/os.killpg(pgid, signal.SIGKILL)/pass/' pgrp_normal_exit m-sk 'grep -qx pgrp-clean=no "$tmp/no-sigkill-escalation.out"'
 
 echo "vm-test-run sync selftest: ${pass} passed, ${fail} failed, ${skip} skipped"
 [[ "$fail" -eq 0 ]]

@@ -186,6 +186,30 @@
 # directory through an O_PATH handle on that same object. On any doubt about
 # the path the sync refuses (exit 2) instead.
 #
+# Per-lane exclusion and process-group teardown (#19411): overlapping runs on
+# the same (runner, lane) once raced sync() against a live command, replacing
+# src/ and purging target/ underneath it (concurrent twin of #19134), and
+# signals/disconnects only killed the direct subshell PID rather than the
+# command's process group. To close both:
+#   - Workstation-side per-lane exclusive flock keyed on (runner, lane)
+#     (under XPF_VMTR_LOCK_DIR, defaulting to
+#     /var/worktrees/.cache/vm-test-run-locks) spans sync, go mod download,
+#     command execution, root handback, clock read, and --cleanup-on-success.
+#     Overlapping runs on the same (runner, lane) wait and name the holder;
+#     disjoint lanes run concurrently. Lock order is strictly per-lane lock
+#     FIRST, --root's /run/xpf-root-lane.lock SECOND (no ABBA deadlock). A
+#     nested run on an already-held (runner, lane) is refused (exit 2).
+#   - Runner-side defense: lane_py sync acquires a non-blocking exclusive flock
+#     on the lane directory fd and scans /proc for any live process referencing
+#     /work/<name> (cwd, root, exe, fd, map_files, task/*/cwd) before touching
+#     src/ or target/, refusing (exit 2) if an orphan or another host holds it.
+#   - Process-group teardown: both unprivileged and --root commands run inside
+#     a dedicated setsid session under a runner-side supervisor with
+#     PR_SET_PDEATHSIG(SIGTERM) and an exclusive flock on /work/<name>. On
+#     normal exit, signal (TERM/INT/HUP), or abrupt parent/client death, the
+#     supervisor tears down the entire command process group (-pgid: SIGTERM,
+#     brief grace, SIGKILL) before returning or releasing any lock.
+#
 # The command runs via `bash -lc` in /work/<name>/src with
 # CARGO_TARGET_DIR=/work/<name>/target, and TMPDIR=/wtgt GOTMPDIR=/wtgt when
 # /wtgt is a writable directory (else both fall back to /work/<name>/tmp so
@@ -251,6 +275,55 @@ if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ || "$name" =~ ^\.+$ ]]; then
 fi
 base="/work/${name}"
 
+# #19411: workstation-side per-lane exclusive flock spanning sync through
+# --cleanup-on-success. Acquired before any runner-side work or --root lock
+# (strict order: per-lane lock FIRST, /run/xpf-root-lane.lock SECOND).
+lane_lock_key=$(printf '%s\0%s' "$runner" "$name" | sha256sum | cut -c1-16)
+if [[ ":${XPF_VMTR_LANE_LOCKS:-}:" == *":${lane_lock_key}:"* ]]; then
+	echo "vm-test-run: refusing a nested run on ${runner}:${name}: an ancestor already holds this lane's lock (#19411)" >&2
+	exit 2
+fi
+if [[ -n "${XPF_VMTR_LOCK_DIR:-}" ]]; then
+	lane_lock_dir="$XPF_VMTR_LOCK_DIR"
+elif [[ -d /var/worktrees/.cache && -w /var/worktrees/.cache ]]; then
+	lane_lock_dir="/var/worktrees/.cache/vm-test-run-locks"
+elif [[ -n "${HOME:-}" && -w "${HOME}" ]]; then
+	lane_lock_dir="${HOME}/.cache/xpf-vm-test-run-locks"
+else
+	lane_lock_dir="${TMPDIR:-/var/worktrees/.cache/tmpdir}/vm-test-run-locks"
+fi
+mkdir -p "$lane_lock_dir" || {
+	echo "vm-test-run: cannot create per-lane lock dir: $lane_lock_dir (#19411)" >&2
+	exit 2
+}
+safe_runner=$(printf '%s' "$runner" | tr -c 'A-Za-z0-9._-' '_')
+lane_lock_file="${lane_lock_dir}/lane-${safe_runner:0:40}-${name:0:60}-${lane_lock_key}.lock"
+lane_lock_owner="${lane_lock_file}.owner"
+if [[ -L "$lane_lock_file" || -L "$lane_lock_owner" ]]; then
+	echo "vm-test-run: refusing symlink per-lane lock or owner file: $lane_lock_file (#19411)" >&2
+	exit 2
+fi
+exec 9>>"$lane_lock_file" || {
+	echo "vm-test-run: cannot open per-lane lock file: $lane_lock_file (#19411)" >&2
+	exit 2
+}
+lane_lock_wait=${XPF_TEST_RUNNER_WAIT_S:-7200}
+if ! flock -n 9; then
+	lane_holder=$(cat "$lane_lock_owner" 2>/dev/null || echo unknown)
+	echo "vm-test-run: waiting for per-lane lock on ${runner}:${name} (holder: ${lane_holder}) (#19411)" >&2
+	if ! flock -w "$lane_lock_wait" 9; then
+		echo "vm-test-run: timed out after ${lane_lock_wait}s waiting for per-lane lock on ${runner}:${name} (#19411)" >&2
+		exit 75
+	fi
+fi
+if [[ -L "$lane_lock_owner" ]]; then
+	echo "vm-test-run: refusing symlink per-lane owner file: $lane_lock_owner (#19411)" >&2
+	exit 2
+fi
+printf 'lane=%s runner=%s pid=%s tree=%s since=%s\n' \
+	"$name" "$runner" "$$" "$top" "$(date -u +%FT%TZ)" >"$lane_lock_owner" 2>/dev/null || true
+export XPF_VMTR_LANE_LOCKS="${XPF_VMTR_LANE_LOCKS:+${XPF_VMTR_LANE_LOCKS}:}${lane_lock_key}"
+
 # A gate measurement cell pauses the same-host runner while it measures
 # (plan section 8). Wait for it to resume rather than fail with "Instance is
 # frozen". A job already running inside the VM just stalls and resumes.
@@ -259,7 +332,7 @@ base="/work/${name}"
 # a filter it never matches and prints nothing, so the first version of this
 # loop (61e3e483e4) never saw FROZEN and never waited.
 runner_status() {
-	incus info "$runner" 2>/dev/null | awk 'tolower($1) == "status:" {print toupper($2); exit}'
+	{ incus info "$runner" 2>/dev/null | awk 'tolower($1) == "status:" {print toupper($2); exit}'; } 9>&-
 }
 # wait_unfrozen [soft]: wait (up to XPF_TEST_RUNNER_WAIT_S) while the runner
 # is FROZEN; exits 75 when it never resumes, or with "soft" returns 1 instead
@@ -275,7 +348,7 @@ wait_unfrozen() {
 			[[ "${1:-}" == soft ]] && return 1
 			exit 75
 		fi
-		sleep 15
+		sleep 15 9>&-
 		waited=$((waited + 15))
 	done
 	if [[ "$waited" -gt 0 ]]; then
@@ -285,11 +358,11 @@ wait_unfrozen() {
 wait_unfrozen
 
 # The runner must be a VM that was provisioned as a test runner.
-if ! incus exec "$runner" -- test -f /etc/xpf-testrunner 2>/dev/null; then
+if ! incus exec "$runner" -- test -f /etc/xpf-testrunner 9>&- 2>/dev/null; then
 	echo "vm-test-run: ${runner} is not a provisioned xpf test runner (/etc/xpf-testrunner missing)" >&2
 	exit 2
 fi
-if [[ "$(incus exec "$runner" -- systemd-detect-virt --vm 2>/dev/null || true)" == "none" ]]; then
+if [[ "$(incus exec "$runner" -- systemd-detect-virt --vm 9>&- 2>/dev/null || true)" == "none" ]]; then
 	echo "vm-test-run: ${runner} is not a virtual machine; refusing" >&2
 	exit 2
 fi
@@ -302,7 +375,7 @@ fi
 # Exit 3 is a refusal it explains on stderr.
 lane_py=$(
 	cat <<'PY'
-import hashlib, json, os, pwd, re, stat, subprocess, sys
+import errno, fcntl, hashlib, json, os, pwd, re, stat, subprocess, sys, time
 
 mode, parent_arg, name = sys.argv[1], sys.argv[2], sys.argv[3]
 LEDGER, FORMAT = ".xpf-src-ledger.json", 4
@@ -346,15 +419,22 @@ def real_root():
 def lane():
     """The lane's fd. Creates the lane if it does not exist; refuses unless it
     is a plain directory on the parent's filesystem with no mount point at or
-    under it."""
+    under it, and acquires an exclusive non-blocking flock plus a /proc
+    in-use check before any destructive sync step (#19411)."""
     parent = os.path.realpath(parent_arg)
     pfd = os.open(parent, DIR_FLAGS)
     path = os.path.join(parent, name)
     try:
         lfd = open_lane(pfd)
     except FileNotFoundError:
-        os.mkdir(name, 0o755, dir_fd=pfd)
-        lfd = open_lane(pfd)
+        try:
+            os.mkdir(name, 0o755, dir_fd=pfd)
+        except FileExistsError:
+            pass
+        try:
+            lfd = open_lane(pfd)
+        except OSError as exc:
+            raise Refuse(f"{path} is not a plain directory ({exc.strerror})") from exc
     except OSError as exc:
         raise Refuse(f"{path} is not a plain directory ({exc.strerror})") from exc
     if os.fstat(lfd).st_dev != os.fstat(pfd).st_dev:
@@ -363,7 +443,165 @@ def lane():
     if mounts:
         raise Refuse(f"mount point(s) under the lane: {', '.join(mounts[:3])}")
     os.close(pfd)
+    # #19411: exclusive runner-side flock on the lane directory fd. Deadline
+    # exceeds pgrp_run_py's GRACE_S (1s) + SIGKILL wait (1s) so post-interrupt
+    # handoff drains cleanly instead of spuriously failing closed.
+    lock_deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError as exc:
+            if time.monotonic() >= lock_deadline:
+                raise Refuse(f"lane {path} is locked by another active run (#19411)") from exc
+            time.sleep(0.05)
+    # #19411: refuse if any orphan or foreign-host process still references the lane.
+    who = []
+    for attempt in range(11):
+        who = active_users(path)
+        if not who:
+            break
+        if attempt < 10:
+            time.sleep(0.05)
+    if who:
+        raise Refuse(f"lane {path} is in use by active process(es): {' '.join(who[:5])} (#19411)")
     return lfd
+
+
+def active_users(target):
+    """Processes referencing target via cwd, root, exe, open fd, map_files, or
+    thread cwd (mirrors scripts/runner-lane-sweep.sh). Fails closed on EACCES
+    when running as real root."""
+    norm_target = os.path.normpath(target)
+    is_root = real_root()
+    my_pid = str(os.getpid())
+
+    def under(cand_path):
+        if not cand_path:
+            return False
+        for cand in (cand_path, cand_path[:-10] if cand_path.endswith(" (deleted)") else None):
+            if cand is None:
+                continue
+            norm = os.path.normpath(cand)
+            if norm == norm_target or norm.startswith(norm_target + "/"):
+                return True
+        return False
+
+    def handle_perm(pid_name, map_files=False):
+        if is_root:
+            raise Refuse(f"could not inspect /proc/{pid_name} (permission denied; fail-closed) (#19411)")
+        if map_files:
+            return
+        return
+
+    try:
+        entries = os.listdir("/proc")
+    except OSError as exc:
+        raise Refuse(f"could not scan /proc ({exc.strerror}; fail-closed) (#19411)") from exc
+
+    hits = []
+    for pid in entries:
+        if not pid.isdigit() or pid == my_pid:
+            continue
+        pdir = os.path.join("/proc", pid)
+        hit = None
+        for label, link_name in (("cwd", "cwd"), ("root", "root"), ("exe", "exe")):
+            if hit is not None:
+                break
+            try:
+                if under(os.readlink(os.path.join(pdir, link_name))):
+                    hit = f"{pid}({label})"
+            except (FileNotFoundError, ProcessLookupError):
+                if label != "exe":
+                    hit = ""
+                    break
+            except PermissionError:
+                handle_perm(pid)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                    raise Refuse(f"could not inspect /proc/{pid}/{link_name} ({exc.strerror}) (#19411)") from exc
+        if hit == "":
+            continue
+        if hit is None:
+            fd_dir = os.path.join(pdir, "fd")
+            try:
+                fds = os.listdir(fd_dir)
+            except (FileNotFoundError, ProcessLookupError):
+                fds = []
+            except PermissionError:
+                handle_perm(pid)
+                fds = []
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                    raise Refuse(f"could not inspect /proc/{pid}/fd ({exc.strerror}) (#19411)") from exc
+                fds = []
+            for fd_name in fds:
+                try:
+                    if under(os.readlink(os.path.join(fd_dir, fd_name))):
+                        hit = f"{pid}(fd)"
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    handle_perm(pid)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                        raise Refuse(f"could not inspect /proc/{pid}/fd ({exc.strerror}) (#19411)") from exc
+        if hit is None:
+            mf_dir = os.path.join(pdir, "map_files")
+            try:
+                mfs = os.listdir(mf_dir)
+            except (FileNotFoundError, ProcessLookupError):
+                mfs = []
+            except PermissionError:
+                handle_perm(pid, map_files=True)
+                mfs = []
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                    raise Refuse(f"could not inspect /proc/{pid}/map_files ({exc.strerror}) (#19411)") from exc
+                mfs = []
+            for mf_name in mfs:
+                try:
+                    if under(os.readlink(os.path.join(mf_dir, mf_name))):
+                        hit = f"{pid}(map)"
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    handle_perm(pid, map_files=True)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                        raise Refuse(f"could not inspect /proc/{pid}/map_files ({exc.strerror}) (#19411)") from exc
+        if hit is None:
+            task_dir = os.path.join(pdir, "task")
+            try:
+                tids = os.listdir(task_dir)
+            except (FileNotFoundError, ProcessLookupError):
+                tids = []
+            except PermissionError:
+                handle_perm(pid)
+                tids = []
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                    raise Refuse(f"could not inspect /proc/{pid}/task ({exc.strerror}) (#19411)") from exc
+                tids = []
+            for tid in tids:
+                if tid == pid:
+                    continue
+                try:
+                    if under(os.readlink(os.path.join(task_dir, tid, "cwd"))):
+                        hit = f"{pid}(cwd)"
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    handle_perm(pid)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                        raise Refuse(f"could not inspect /proc/{pid}/task ({exc.strerror}) (#19411)") from exc
+        if hit:
+            hits.append(hit)
+    return hits
 
 
 def open_dir(dfd, entry_name, st):
@@ -670,7 +908,7 @@ if [[ "$with_git" -eq 1 ]]; then
 	trap 'cleanup_git_root; exit 143' TERM
 	mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" &&
 		git_root=$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/vmtr-git.XXXXXX") || exit 2
-	if ! build_shallow_git "$git_root"; then
+	if ! build_shallow_git "$git_root" 9>&-; then
 		cleanup_git_root
 		exit 2
 	fi
@@ -678,8 +916,8 @@ fi
 if [[ "$sync" -eq 1 ]]; then
 	sync_rc=0
 	(cd "$top" && git ls-files -z -co --exclude-standard |
-		tar --null -cf - -T - ${git_root:+-C "$git_root" .git}) |
-		incus exec "$runner" -- python3 -I -c "$lane_py" sync /work/ "${name}" || sync_rc=$?
+		tar --null -cf - -T - ${git_root:+-C "$git_root" .git}) 9>&- |
+		incus exec "$runner" -- python3 -I -c "$lane_py" sync /work/ "${name}" 9>&- || sync_rc=$?
 	cleanup_git_root
 	trap - EXIT INT TERM
 	if [[ "$sync_rc" -ne 0 ]]; then
@@ -698,9 +936,9 @@ if [[ "$sync" -eq 1 ]]; then
 	# on an explicit UNCHANGED line: a CHANGED line, or no verdict at all (the
 	# remote shell was killed between the download and the comparison), is
 	# refused. Fail closed, never open.
-	if incus exec "$runner" -- test -f "${base}/src/go.mod"; then
+	if incus exec "$runner" -- test -f "${base}/src/go.mod" 9>&-; then
 		mod_rc=0
-		mod_out=$(incus exec "$runner" -- su - runner -c "cd '${base}/src' || exit 2; h() { cat go.mod go.sum go.work go.work.sum 2>/dev/null | sha256sum; }; before=\$(h); GOFLAGS=-buildvcs=false go mod download >&2; rc=\$?; echo; if [ \"\$before\" = \"\$(h)\" ]; then echo VMTR_MODULE_FILES_UNCHANGED; else echo VMTR_MODULE_FILES_CHANGED; fi; exit \$rc") || mod_rc=$?
+		mod_out=$(incus exec "$runner" -- su - runner --session-command "cd '${base}/src' || exit 2; h() { cat go.mod go.sum go.work go.work.sum 2>/dev/null | sha256sum; }; before=\$(h); GOFLAGS=-buildvcs=false go mod download >&2; rc=\$?; echo; if [ \"\$before\" = \"\$(h)\" ]; then echo VMTR_MODULE_FILES_UNCHANGED; else echo VMTR_MODULE_FILES_CHANGED; fi; exit \$rc" 9>&-) || mod_rc=$?
 		mod_verdict=$(printf '%s\n' "$mod_out" | grep -xE 'VMTR_MODULE_FILES_(UN)?CHANGED' | tail -n 1 || true)
 		if [[ "$mod_verdict" == VMTR_MODULE_FILES_CHANGED ]]; then
 			echo "vm-test-run: go mod download changed go.mod/go.sum/go.work; the tree under test is not tidy (run 'go mod tidy' and commit); refusing" >&2
@@ -752,7 +990,7 @@ fi
 SH
 )
 if [[ "$as_root" -eq 1 ]]; then
-	vm_proof=$(incus exec "$runner" -- bash -c "$vm_proof_sh" 2>/dev/null) || vm_proof=
+	vm_proof=$(incus exec "$runner" -- bash -c "$vm_proof_sh" 9>&- 2>/dev/null) || vm_proof=
 	[[ "$vm_proof" == present || "$vm_proof" == absent ]] || vm_proof=unknown
 	echo "vm-test-run: vm-proof=${vm_proof} on ${runner} (#19142)" >&2
 	if [[ "$vm_proof" != present && "$allow_unproven_root" -ne 1 ]]; then
@@ -779,7 +1017,7 @@ if [ -z "$l" ]; then echo XPF_STATE=empty; else echo XPF_STATE=nonempty; printf 
 before_status='' before_entries='' after_status='' after_entries=''
 xpf_state_probe() {
 	local out first
-	out=$(incus exec "$runner" -- bash -c "$xpf_state_sh" 2>&1) || out="XPF_STATE=error incus exec failed: ${out//$'\n'/ }"
+	out=$(incus exec "$runner" -- bash -c "$xpf_state_sh" 9>&- 2>&1) || out="XPF_STATE=error incus exec failed: ${out//$'\n'/ }"
 	first=${out%%$'\n'*}
 	case "$first" in
 	XPF_STATE=absent | XPF_STATE=empty) printf -v "$1_status" '%s' "${first#XPF_STATE=}"; printf -v "$1_entries" '' ;;
@@ -951,20 +1189,207 @@ if [[ "$heartbeat_py" == *"'"* ]]; then
 	echo "vm-test-run: internal error: the heartbeat program contains a single quote" >&2
 	exit 2
 fi
+# #19411: runner-side process-group supervisor. Runs the command read from fd 7
+# in its own setsid session (PGID = child PID) while holding an exclusive
+# runner-side flock on /work/<name>. Registers PR_SET_PDEATHSIG(SIGTERM) so on
+# normal exit, signal (TERM/INT/HUP), or abrupt parent/client death, the ENTIRE
+# command process group (-pgid) is torn down (SIGTERM, brief grace, SIGKILL)
+# before exit. Passed inside single quotes, so it must contain none.
+pgrp_run_py=$(
+	cat <<'PY'
+import ctypes, errno, fcntl, os, signal, subprocess, sys, time
+
+PR_SET_PDEATHSIG = 1
+GRACE_S = 1.0
+
+lane_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+expected_ppid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else os.getppid()
+try:
+    os.setsid()
+except OSError:
+    pass
+try:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+except OSError:
+    pass
+
+class SignalStop(BaseException):
+    def __init__(self, sig):
+        self.sig = sig
+
+stop_sig = 0
+in_wait = False
+
+def on_signal(signum, _frame):
+    global stop_sig
+    if stop_sig == 0:
+        stop_sig = signum
+    if in_wait:
+        raise SignalStop(signum)
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+signal.signal(signal.SIGHUP, on_signal)
+
+if os.getppid() != expected_ppid:
+    sys.exit(143)
+if stop_sig:
+    sys.exit(128 + stop_sig)
+
+chunks = []
+while True:
+    if stop_sig:
+        sys.exit(128 + stop_sig)
+    data = os.read(7, 65536)
+    if not data:
+        break
+    chunks.append(data)
+os.close(7)
+cmd_str = b"".join(chunks).decode("utf-8", "surrogateescape")
+
+lfd = -1
+if lane_dir:
+    try:
+        lfd = os.open(lane_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        deadline = time.monotonic() + 3.0
+        while True:
+            if stop_sig:
+                os.close(lfd)
+                sys.exit(128 + stop_sig)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(lfd)
+                    sys.stderr.write(f"vm-test-run: refusing: lane {lane_dir} is locked on the runner by another active run (#19411)\n")
+                    sys.exit(2)
+                time.sleep(0.05)
+    except OSError as exc:
+        if lfd >= 0:
+            os.close(lfd)
+            lfd = -1
+        if exc.errno != errno.ENOENT:
+            sys.stderr.write(f"vm-test-run: refusing: cannot lock lane {lane_dir} ({exc.strerror}) (#19411)\n")
+            sys.exit(2)
+
+def pgrp_alive(pgid, child_proc):
+    if child_proc is not None and child_proc.returncode is None:
+        child_proc.poll()
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def teardown(pgid, child_proc):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if pgid <= 0:
+        return
+    if not pgrp_alive(pgid, child_proc):
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        if child_proc is not None and child_proc.returncode is None:
+            child_proc.poll()
+        return
+    except PermissionError:
+        pass
+    deadline = time.monotonic() + GRACE_S
+    while time.monotonic() < deadline:
+        if not pgrp_alive(pgid, child_proc):
+            return
+        time.sleep(0.05)
+    if pgrp_alive(pgid, child_proc):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        kill_deadline = time.monotonic() + 1.0
+        while time.monotonic() < kill_deadline:
+            if not pgrp_alive(pgid, child_proc):
+                return
+            time.sleep(0.02)
+
+proc = None
+rc = 0
+try:
+    if stop_sig:
+        rc = 128 + stop_sig
+    else:
+        proc = subprocess.Popen(["bash", "-c", "--", cmd_str], start_new_session=True, close_fds=True)
+        if stop_sig:
+            rc = 128 + stop_sig
+        else:
+            in_wait = True
+            if stop_sig:
+                rc = 128 + stop_sig
+            else:
+                rc = proc.wait()
+except SignalStop as exc:
+    rc = 128 + exc.sig
+finally:
+    in_wait = False
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if proc is not None:
+        teardown(proc.pid, proc)
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    if lfd >= 0:
+        os.close(lfd)
+
+if rc < 0:
+    rc = 128 + (-rc)
+sys.exit(rc)
+PY
+)
+if [[ "$pgrp_run_py" == *"'"* ]]; then
+	echo "vm-test-run: internal error: the pgrp runner contains a single quote" >&2
+	exit 2
+fi
 clock_file="${base}/tmp/.vmtr-clock.$$.${RANDOM}"
+cmd_eof="__VMTR_CMD_${$}_${RANDOM}_EOF__"
+while [[ "$cmd" == *"$cmd_eof"* ]]; do
+	cmd_eof="${cmd_eof}_X"
+done
 # The command starts only once the heartbeat has written its first record (or
 # after 3 s), so a short command still leaves one.
 clock_start="mkdir -p '${base}/tmp'; python3 -I -c '${heartbeat_py}' '${clock_file}' </dev/null >/dev/null 2>&1 & vmtr_hb=\$!; disown \$vmtr_hb 2>/dev/null; vmtr_n=0; while [ ! -s '${clock_file}' ] && [ \$vmtr_n -lt 60 ]; do sleep 0.05; vmtr_n=\$((vmtr_n + 1)); done; "
-# The command runs in a subshell between newlines, so its own `exit` and a
-# trailing `# comment` behave as before; its status is the run's.
-clock_stop="vmtr_rc=\$?; kill \$vmtr_hb 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 \$vmtr_hb 2>/dev/null || break; sleep 0.1; done; exit \$vmtr_rc"
-wrapped="${clock_start}(
+# Run the command under pgrp_run_py in the background with wait so TERM/INT/HUP
+# traps (and root_lane_sh's finalize) synchronously tear down the entire command
+# process group before reporting/exiting, while heartbeat_py stays in this shell's
+# process group for pause/stall detection (#19142, #19411). Pass $BASHPID so
+# pgrp_run_py detects parent death even if parent died before prctl().
+pgrp_exec="vmtr_pg_pid=; vmtr_pg_stop() { trap '' TERM INT HUP; if [ -n \"\${vmtr_pg_pid:-}\" ]; then kill -TERM \"\$vmtr_pg_pid\" 2>/dev/null || true; wait \"\$vmtr_pg_pid\" 2>/dev/null || true; fi; kill \"\${vmtr_hb:-}\" 2>/dev/null || true; exit \"\$1\"; }; trap 'vmtr_pg_stop 143' TERM; trap 'vmtr_pg_stop 130' INT; trap 'vmtr_pg_stop 129' HUP; vmtr_ppid=\$BASHPID; python3 -I -c '${pgrp_run_py}' '${base}' \"\$vmtr_ppid\" 7<<'${cmd_eof}' &
 ${cmd}
-); ${clock_stop}"
+${cmd_eof}
+vmtr_pg_pid=\$!; vmtr_rc=0; wait \"\$vmtr_pg_pid\" || vmtr_rc=\$?; trap - TERM INT HUP"
+clock_stop="kill \$vmtr_hb 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 \$vmtr_hb 2>/dev/null || break; sleep 0.1; done; exit \$vmtr_rc"
+wrapped="${clock_start}${pgrp_exec}; ${clock_stop}"
 # ws_now: the workstation's own uptime clock, which no NTP step moves.
-ws_now() { awk '{print $1}' /proc/uptime; }
+ws_now() { awk '{print $1}' /proc/uptime 9>&-; }
 
 rc=0
+# drain_remote_lane_lock: wait boundedly for runner-side pgrp_run_py teardown
+# to finish and release its /work/<lane> flock after an abrupt INT/TERM
+# interrupt, before root_handback or releasing workstation fd 9 (#19411).
+# shellcheck disable=SC2329 # invoked via INT/TERM traps
+drain_remote_lane_lock() {
+	incus exec "$runner" -- bash -c "if [ -d '${base}' ]; then flock -w 3 '${base}' true; fi" 9>&- >/dev/null 2>&1 || true
+}
 # A root leg keeps HOME=/home/runner (for the toolchains), so whatever it
 # wrote under runner's lane dir, module cache, cargo dir or cache is
 # root-owned and breaks later unprivileged runs. Hand it back in a SEPARATE
@@ -977,19 +1402,35 @@ root_handback() {
 	# repair half-done. It does not touch the traps itself (F9: resetting them
 	# here re-armed the default action mid-finalization).
 	incus exec "$runner" -- find "${base}" /home/runner/go /home/runner/.cargo /home/runner/.cache \
-		-xdev ! -user runner -exec chown -h runner:runner {} + >/dev/null 2>&1 || true
+		-xdev ! -user runner -exec chown -h runner:runner {} + 9>&- >/dev/null 2>&1 || true
 }
 # root_interrupted <status>: INT/TERM during a --root command. End the
-# command (closing the client ends the remote lane, and its lock), report
-# best effort, hand files back, exit with the signal's status.
+# command (closing the client ends the remote lane, and its lock), drain
+# runner-side pgrp teardown, report best effort, hand files back, exit with
+# the signal's status.
+# shellcheck disable=SC2329 # invoked via INT/TERM trap
 root_interrupted() {
 	trap '' INT TERM
 	if [[ -n "${root_cmd_pid:-}" ]]; then
 		kill "$root_cmd_pid" 2>/dev/null || true
 		wait "$root_cmd_pid" 2>/dev/null || true
 	fi
+	if wait_unfrozen soft; then drain_remote_lane_lock; fi
 	if wait_unfrozen soft; then interrupted_report || true; fi
 	root_handback
+	exit "$1"
+}
+# user_interrupted <status>: INT/TERM during a non-root command (#19411). End
+# the client and wait boundedly for runner-side pgrp teardown to release the
+# lane flock before this script releases fd 9 and exits.
+# shellcheck disable=SC2329 # invoked via INT/TERM trap
+user_interrupted() {
+	trap '' INT TERM
+	if [[ -n "${user_cmd_pid:-}" ]]; then
+		kill "$user_cmd_pid" 2>/dev/null || true
+		wait "$user_cmd_pid" 2>/dev/null || true
+	fi
+	if wait_unfrozen soft; then drain_remote_lane_lock; fi
 	exit "$1"
 }
 if [[ "$as_root" -eq 1 ]]; then
@@ -1001,8 +1442,8 @@ if [[ "$as_root" -eq 1 ]]; then
 	lane_lockwait="${base}/tmp/.vmtr-lockwait.$$"
 	# The replacement is QUOTED: bash 5.2's patsub_replacement would otherwise
 	# turn every `&` in the command (`2>&1`, `&&`) into the matched pattern.
-	printf '%s\n' "${root_lane_sh/@WRAPPED@/"$wrapped"}" |
-		incus exec "$runner" -- bash -c "mkdir -p '${base}/tmp' && cat >'${lane_script}'"
+	{ printf '%s\n' "${root_lane_sh/@WRAPPED@/"$wrapped"}" |
+		incus exec "$runner" -- bash -c "mkdir -p '${base}/tmp' && cat >'${lane_script}'"; } 9>&-
 	owner="lane=${name} pid=$$ host=$(hostname -s 2>/dev/null || echo unknown) since=$(date -u +%FT%TZ)"
 	lock_wait=${XPF_TEST_RUNNER_WAIT_S:-7200}
 	lane_env="export XPF_STATE_DIR=/var/lib/xpf VMTR_ROOT_OWNER=/run/xpf-root-lane.owner VMTR_LOCKWAIT_FILE='${lane_lockwait}' VMTR_ALLOW_XPF_STATE=${allow_xpf_state} VMTR_RUNNER='${runner}' VMTR_OWNER='${owner}'"
@@ -1011,7 +1452,7 @@ if [[ "$as_root" -eq 1 ]]; then
 	# In the background, so a TERM to this script runs root_interrupted now
 	# rather than after the command ends (bash defers traps for a foreground
 	# child). A non-interactive shell gives it /dev/null as stdin.
-	incus exec "$runner" -- bash -lc "${stream_prefix}export HOME=/home/runner PATH=/home/runner/.cargo/bin:\$PATH; ${env_prefix}; ${lane_env}; ${lock_wait_note}; export VMTR_PRELOCK_UPTIME=\$(cut -d' ' -f1 /proc/uptime); exec flock -w ${lock_wait} -E 75 /run/xpf-root-lane.lock bash '${lane_script}'" &
+	incus exec "$runner" -- bash -lc "${stream_prefix}export HOME=/home/runner PATH=/home/runner/.cargo/bin:\$PATH; ${env_prefix}; ${lane_env}; ${lock_wait_note}; export VMTR_PRELOCK_UPTIME=\$(cut -d' ' -f1 /proc/uptime); exec flock -w ${lock_wait} -E 75 /run/xpf-root-lane.lock bash '${lane_script}'" 9>&- &
 	root_cmd_pid=$!
 	wait "$root_cmd_pid" || rc=$?
 	root_cmd_pid=
@@ -1023,8 +1464,17 @@ if [[ "$as_root" -eq 1 ]]; then
 	root_handback
 	trap - INT TERM
 else
+	trap 'user_interrupted 130' INT
+	trap 'user_interrupted 143' TERM
 	ws_t0=$(ws_now)
-	incus exec "$runner" -- su - runner -c "${stream_prefix}${env_prefix}; ${wrapped}" || rc=$?
+	# --session-command keeps -bash in su's session/pgrp (unlike -c, which
+	# calls setsid(2) in util-linux su), so killing su on disconnect kills
+	# -bash and triggers pgrp_run_py's PR_SET_PDEATHSIG(SIGTERM) (#19411).
+	incus exec "$runner" -- su - runner --session-command "${stream_prefix}${env_prefix}; ${wrapped}" 9>&- &
+	user_cmd_pid=$!
+	wait "$user_cmd_pid" || rc=$?
+	user_cmd_pid=
+	trap - INT TERM
 	ws_t1=$(ws_now)
 fi
 
@@ -1032,10 +1482,10 @@ fi
 clock=
 lock_waited=0
 if wait_unfrozen soft; then
-	clock=$(incus exec "$runner" -- bash -c "cat '${clock_file}' 2>/dev/null; rm -f '${clock_file}' '${clock_file}.tmp'" 2>/dev/null) || clock=
+	clock=$(incus exec "$runner" -- bash -c "cat '${clock_file}' 2>/dev/null; rm -f '${clock_file}' '${clock_file}.tmp'" 9>&- 2>/dev/null) || clock=
 	# #19162: a --root lane's wait for the root-lane lock is not a pause.
 	if [[ "$as_root" -eq 1 ]]; then
-		lock_waited=$(incus exec "$runner" -- bash -c "cat '${lane_lockwait}' 2>/dev/null; rm -f '${lane_lockwait}'" 2>/dev/null) || lock_waited=0
+		lock_waited=$(incus exec "$runner" -- bash -c "cat '${lane_lockwait}' 2>/dev/null; rm -f '${lane_lockwait}'" 9>&- 2>/dev/null) || lock_waited=0
 		[[ "$lock_waited" =~ ^[0-9]+(\.[0-9]+)?$ ]] || lock_waited=0
 		if awk -v w="$lock_waited" 'BEGIN { exit !(w >= 1) }'; then
 			echo "vm-test-run: waited ${lock_waited}s for ${runner}'s root-lane lock; not counted as a pause (#19162)" >&2
@@ -1069,7 +1519,7 @@ fi
 if [[ "$cleanup_on_success" -eq 1 ]]; then
 	if [[ "$rc" -eq 0 ]]; then
 		if ! incus exec "$runner" -- bash -s -- --root /work --lane "$name" --idle-s 0 \
-			--log /var/log/xpf-lane-sweep.log <"$(dirname "$0")/runner-lane-sweep.sh" >&2; then
+			--log /var/log/xpf-lane-sweep.log <"$(dirname "$0")/runner-lane-sweep.sh" 9>&- >&2; then
 			echo "vm-test-run: warning: could not clean up ${base} on ${runner}" >&2
 		fi
 	else
