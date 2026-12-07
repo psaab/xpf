@@ -297,54 +297,7 @@ pub(super) fn check_and_dump_stall(
             worker_id, stall_prev_fwd, prev_fwd_total, prev_rx_total, session_count
         );
         // Dump comprehensive per-binding state at stall moment
-        for (si, sb) in bindings.iter().enumerate() {
-            use std::fmt::Write;
-            let fill_p = sb.xsk.device.pending();
-            let rx_a = sb.xsk.rx.available_relaxed();
-            let ifl = sb.tx_pipeline.in_flight_prepared_recycles.len() as u32;
-            let ptxp = sb.tx_pipeline.pending_tx_prepared.len() as u32;
-            let ptxl = sb.tx_pipeline.pending_tx_local.len() as u32;
-            let total = sb.tx_pipeline.pending_fill_frames.len() as u32
-                + fill_p
-                + rx_a
-                + sb.tx_pipeline.free_tx_frames.len() as u32
-                + sb.tx_pipeline.outstanding_tx
-                + ifl
-                + sb.scratch.scratch_recycle.len() as u32
-                + ptxp;
-            let raw = diagnose_raw_ring_state(sb.xsk.rx.as_raw_fd());
-            let mut stall_line = format!(
-                "DBG STALL_BINDING[{}]: if={} q={} pfill={} fring={} rxring={} free_tx={} otx={} ifl={} ptxp={} ptxl={} total={}/{}",
-                si,
-                sb.ifindex,
-                sb.queue_id,
-                sb.tx_pipeline.pending_fill_frames.len(),
-                fill_p,
-                rx_a,
-                sb.tx_pipeline.free_tx_frames.len(),
-                sb.tx_pipeline.outstanding_tx,
-                ifl,
-                ptxp,
-                ptxl,
-                total,
-                sb.umem.total_frames(),
-            );
-            if let Some((rxp, rxc, frp, frc, txp, txc, crp, crc)) = raw {
-                let _ = write!(
-                    stall_line,
-                    " RAW:rxP={rxp}/rxC={rxc}/frP={frp}/frC={frc}/txP={txp}/txC={txc}/crP={crp}/crC={crc}"
-                );
-            }
-            if let Ok(Some(stats)) = sb.xsk.device.statistics_v2().map(Some) {
-                let _ = write!(
-                    stall_line,
-                    " xsk:drop={}/rfull={}/fempty={}/tempty={}",
-                    stats.rx_dropped,
-                    stats.rx_ring_full,
-                    stats.rx_fill_ring_empty_descs,
-                    stats.tx_ring_empty_descs
-                );
-            }
+        for stall_line in build_stall_binding_lines(bindings) {
             eprintln!("{stall_line}");
         }
         // Dump all session keys for this worker
@@ -392,6 +345,69 @@ pub(super) fn check_and_dump_stall(
     *stall_prev_fwd = prev_fwd_total;
 }
 
+/// Format per-binding stall-dump lines using shared-UMEM-aware frame
+/// accounting (#19419). Extracted from [`check_and_dump_stall`] so unit tests
+/// can verify private and shared-UMEM `total=.../...` / `umem_grp=.../...`
+/// output directly. Ring occupancy (`fring`, `rxring`) and `total` come from
+/// the single pre-syscall snapshot captured by
+/// [`umem_accounting::debug_frame_verdicts_for_bindings`].
+pub(super) fn build_stall_binding_lines(bindings: &[BindingWorker]) -> Vec<String> {
+    let verdicts = umem_accounting::debug_frame_verdicts_for_bindings(bindings);
+    let mut lines = Vec::with_capacity(bindings.len());
+    for (si, sb) in bindings.iter().enumerate() {
+        use std::fmt::Write;
+        let verdict = verdicts[si];
+        let ifl = sb.tx_pipeline.in_flight_prepared_recycles.len() as u32;
+        let ptxp = sb.tx_pipeline.pending_tx_prepared.len() as u32;
+        let ptxl = sb.tx_pipeline.pending_tx_local.len() as u32;
+        let raw = diagnose_raw_ring_state(sb.xsk.rx.as_raw_fd());
+        let mut stall_line = format!(
+            "DBG STALL_BINDING[{}]: if={} q={} pfill={} fring={} rxring={} free_tx={} otx={} ifl={} ptxp={} ptxl={} total={}/{}",
+            si,
+            sb.ifindex,
+            sb.queue_id,
+            sb.tx_pipeline.pending_fill_frames.len(),
+            verdict.fill_pending,
+            verdict.rx_avail,
+            sb.tx_pipeline.free_tx_frames.len(),
+            sb.tx_pipeline.outstanding_tx,
+            ifl,
+            ptxp,
+            ptxl,
+            verdict.binding_accounted,
+            verdict.binding_expected,
+        );
+        if verdict.group_members > 1 {
+            let _ = write!(
+                stall_line,
+                " umem_grp={}/{}",
+                verdict.group_accounted, verdict.group_expected,
+            );
+        }
+        if verdict.group_leak != 0 {
+            let _ = write!(stall_line, " FRAME_LEAK:{}", verdict.group_leak);
+        }
+        if let Some((rxp, rxc, frp, frc, txp, txc, crp, crc)) = raw {
+            let _ = write!(
+                stall_line,
+                " RAW:rxP={rxp}/rxC={rxc}/frP={frp}/frC={frc}/txP={txp}/txC={txc}/crP={crp}/crC={crc}"
+            );
+        }
+        if let Ok(Some(stats)) = sb.xsk.device.statistics_v2().map(Some) {
+            let _ = write!(
+                stall_line,
+                " xsk:drop={}/rfull={}/fempty={}/tempty={}",
+                stats.rx_dropped,
+                stats.rx_ring_full,
+                stats.rx_fill_ring_empty_descs,
+                stats.tx_ring_empty_descs
+            );
+        }
+        lines.push(stall_line);
+    }
+    lines
+}
+
 /// #5189 (A1-b8-F5): the per-report-tick per-binding diagnostics string.
 ///
 /// #1776 moved only the `eprintln!` half of the ~1 s report tick into this
@@ -416,42 +432,44 @@ pub(super) fn check_and_dump_stall(
 /// `WorkerTelemetry`, not from `DebugPollCounters`), so the caller passes
 /// `&mut DbgCounters`. Otherwise this is verbatim the block that was inline.
 pub(super) fn build_binding_summary(bindings: &[BindingWorker], dbg: &mut DbgCounters) -> String {
+    let verdicts = umem_accounting::debug_frame_verdicts_for_bindings(bindings);
     let mut binding_summary = String::new();
     for (i, b) in bindings.iter().enumerate() {
         use std::fmt::Write;
-        let fill_pending = b.xsk.device.pending();
-        let rx_avail = b.xsk.rx.available_relaxed();
+        let verdict = verdicts[i];
         let xsk_stats = b.xsk.device.statistics_v2().ok();
         let inflight_recycles = b.tx_pipeline.in_flight_prepared_recycles.len() as u32;
         let scratch_recycle_len = b.scratch.scratch_recycle.len() as u32;
         let ptx_prepared = b.tx_pipeline.pending_tx_prepared.len() as u32;
         let ptx_local = b.tx_pipeline.pending_tx_local.len() as u32;
-        let total_accounted = b.tx_pipeline.pending_fill_frames.len() as u32
-            + fill_pending
-            + rx_avail
-            + b.tx_pipeline.free_tx_frames.len() as u32
-            + b.tx_pipeline.outstanding_tx
-            + inflight_recycles
-            + scratch_recycle_len
-            + ptx_prepared; // prepared TX holds UMEM frames
-        let expected_total = b.umem.total_frames();
         let _ = write!(
             binding_summary,
-            " [{}:if{}q{} pfill={} fring={} rxring={} free_tx={} otx={} ifl={} scr={} ptxp={} ptxl={} total={}/{} fill_ok={} polls={} bp={} rx_empty={} wake={}",
+            " [{}:if{}q{} pfill={} fring={} rxring={} free_tx={} otx={} ifl={} scr={} ptxp={} ptxl={} total={}/{}",
             i,
             b.ifindex,
             b.queue_id,
             b.tx_pipeline.pending_fill_frames.len(),
-            fill_pending,
-            rx_avail,
+            verdict.fill_pending,
+            verdict.rx_avail,
             b.tx_pipeline.free_tx_frames.len(),
             b.tx_pipeline.outstanding_tx,
             inflight_recycles,
             scratch_recycle_len,
             ptx_prepared,
             ptx_local,
-            total_accounted,
-            expected_total,
+            verdict.binding_accounted,
+            verdict.binding_expected,
+        );
+        if verdict.group_members > 1 {
+            let _ = write!(
+                binding_summary,
+                " umem_grp={}/{}",
+                verdict.group_accounted, verdict.group_expected,
+            );
+        }
+        let _ = write!(
+            binding_summary,
+            " fill_ok={} polls={} bp={} rx_empty={} wake={}",
             b.telemetry.dbg_fill_submitted,
             b.telemetry.dbg_poll_cycles,
             b.telemetry.dbg_backpressure,
@@ -531,13 +549,11 @@ pub(super) fn build_binding_summary(bindings: &[BindingWorker], dbg: &mut DbgCou
                 );
             }
         }
-        // Frame leak detection
-        if total_accounted != expected_total {
-            let _ = write!(
-                binding_summary,
-                " FRAME_LEAK:{}",
-                expected_total as i64 - total_accounted as i64,
-            );
+        // Frame leak detection (#19419: evaluated over the backing UMEM
+        // allocation so shared-UMEM groups do not false-positive against the
+        // group-wide region total or cross-NIC in-flight frames).
+        if verdict.group_leak != 0 {
+            let _ = write!(binding_summary, " FRAME_LEAK:{}", verdict.group_leak);
         }
         binding_summary.push(']');
     }
@@ -593,6 +609,139 @@ mod snat_revoked_sessions_fold_tests {
         assert_eq!(
             interval.policy_revoked_sessions, 7,
             "control: the sibling fold still carries policy revocations"
+        );
+    }
+}
+
+/// #19419: `build_binding_summary` and `build_stall_binding_lines` must use
+/// per-binding carve-outs for `total=.../...` and group-wide conservation for
+/// `FRAME_LEAK` so idle and active cross-NIC shared-UMEM groups do not emit
+/// false frame-leak diagnostics while genuine leaks still fire.
+#[cfg(test)]
+mod shared_umem_debug_report_19419_tests {
+    use super::*;
+
+    fn make_shared_test_bindings(per_binding: &[(u32, i32, u32, u32)]) -> Vec<BindingWorker> {
+        let group_total: u32 = per_binding.iter().map(|t| t.2).sum();
+        let shared_umem = WorkerUmem::new_for_test(group_total).expect("shared group test umem");
+        let mut next_idx = 0u32;
+        per_binding
+            .iter()
+            .map(|&(slot, ifindex, carve_out, free_count)| {
+                let mut b = BindingWorker::new_for_mirror_test(slot, 0, ifindex, 0);
+                b.umem = shared_umem.clone();
+                b.live
+                    .umem_total_frames
+                    .store(carve_out, Ordering::Relaxed);
+                b.tx_pipeline.free_tx_frames = (next_idx..next_idx + free_count)
+                    .map(|idx| (idx as u64) << UMEM_FRAME_SHIFT)
+                    .collect();
+                b.tx_pipeline.pending_fill_frames.clear();
+                next_idx += carve_out;
+                b
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shared_umem_idle_and_cross_nic_emit_no_false_frame_leak_19419() {
+        // 2-NIC shared-UMEM (64 each = 128 total): 4 frames from binding 0 are
+        // in flight on binding 1 (2 in pending_tx_prepared, 2 in TX ring with
+        // matching in_flight_prepared_recycles).
+        let mut bindings = make_shared_test_bindings(&[(0, 5, 64, 60), (1, 6, 64, 64)]);
+        for i in 0..2u64 {
+            bindings[1]
+                .tx_pipeline
+                .pending_tx_prepared
+                .push_back(PreparedTxRequest {
+                    offset: (60 + i) << UMEM_FRAME_SHIFT,
+                    len: 64,
+                    recycle: PreparedTxRecycle::FillOnSlot(0),
+                    expected_ports: None,
+                    expected_addr_family: libc::AF_INET as u8,
+                    expected_protocol: PROTO_TCP,
+                    flow_key: None,
+                    egress_ifindex: 6,
+                    cos_queue_id: None,
+                    dscp_rewrite: None,
+                    mirror_clone: false,
+                    overlap_admissions: None,
+                    enqueue_ns: 0,
+                });
+        }
+        bindings[1].tx_pipeline.outstanding_tx = 2;
+        for i in 2..4u64 {
+            bindings[1].tx_pipeline.in_flight_prepared_recycles.insert(
+                (60 + i) << UMEM_FRAME_SHIFT,
+                PreparedTxRecycle::FillOnSlot(0),
+            );
+        }
+
+        let mut dbg = DbgCounters::default();
+        let summary = build_binding_summary(&bindings, &mut dbg);
+        assert!(
+            !summary.contains("FRAME_LEAK"),
+            "balanced shared-UMEM group with cross-NIC in-flight frames must not emit FRAME_LEAK: {summary}"
+        );
+        assert!(
+            summary.contains("total=60/64 umem_grp=128/128"),
+            "binding 0 summary must show carve-out 60/64 and shared group 128/128: {summary}"
+        );
+        assert!(
+            summary.contains("total=68/64 umem_grp=128/128"),
+            "binding 1 summary must show 68/64 and shared group 128/128: {summary}"
+        );
+
+        let stall_lines = build_stall_binding_lines(&bindings);
+        assert_eq!(stall_lines.len(), 2);
+        assert!(
+            stall_lines[0].contains("total=60/64 umem_grp=128/128")
+                && !stall_lines[0].contains("FRAME_LEAK"),
+            "stall line 0 mismatch: {}",
+            stall_lines[0]
+        );
+        assert!(
+            stall_lines[1].contains("total=68/64 umem_grp=128/128")
+                && !stall_lines[1].contains("FRAME_LEAK"),
+            "stall line 1 mismatch: {}",
+            stall_lines[1]
+        );
+    }
+
+    #[test]
+    fn shared_umem_and_private_real_leak_emit_exact_frame_leak_19419() {
+        let mut bindings = make_shared_test_bindings(&[(0, 5, 64, 59), (1, 6, 64, 62)]);
+        // Add a private binding with 3 leaked frames (253/256).
+        let mut priv_b = BindingWorker::new_for_mirror_test(2, 0, 4, 0);
+        for _ in 0..3 {
+            priv_b.tx_pipeline.free_tx_frames.pop_back();
+        }
+        bindings.push(priv_b);
+
+        let mut dbg = DbgCounters::default();
+        let summary = build_binding_summary(&bindings, &mut dbg);
+        assert!(
+            summary.contains("total=59/64 umem_grp=121/128")
+                && summary.contains("FRAME_LEAK:7"),
+            "shared group leak of 7 frames must be reported accurately: {summary}"
+        );
+        assert!(
+            summary.contains("total=253/256") && summary.contains("FRAME_LEAK:3"),
+            "private binding leak of 3 frames must be reported accurately: {summary}"
+        );
+
+        let stall_lines = build_stall_binding_lines(&bindings);
+        assert_eq!(stall_lines.len(), 3);
+        assert!(
+            stall_lines[0].contains("total=59/64 umem_grp=121/128 FRAME_LEAK:7"),
+            "shared stall line must report group leak: {}",
+            stall_lines[0]
+        );
+        assert!(
+            stall_lines[2].contains("total=253/256 FRAME_LEAK:3")
+                && !stall_lines[2].contains("umem_grp="),
+            "private stall line must omit umem_grp and report leak: {}",
+            stall_lines[2]
         );
     }
 }

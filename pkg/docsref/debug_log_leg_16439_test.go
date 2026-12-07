@@ -35,6 +35,8 @@ var debugLogCells16439 = []string{
 	"afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_tuple_mismatch_recycles_frame_exactly_once",
 	"afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_pat_translation_is_not_a_tuple_mismatch_9782",
 	"afxdp::tx::dispatch::tests::segmentation::segmentation_pat_translation_survives_expected_ports_9782",
+	"afxdp::worker::loop_body::debug_report::shared_umem_debug_report_19419_tests::shared_umem_idle_and_cross_nic_emit_no_false_frame_leak_19419",
+	"afxdp::worker::loop_body::debug_report::shared_umem_debug_report_19419_tests::shared_umem_and_private_real_leak_emit_exact_frame_leak_19419",
 }
 
 // rustCellFiles maps each cell to the source file that must still
@@ -45,9 +47,23 @@ var rustCellFiles16439 = map[string]string{
 	debugLogCells16439[1]: "userspace-dp/src/afxdp/tx/dispatch/tests/enqueue_failure.rs",
 	debugLogCells16439[2]: "userspace-dp/src/afxdp/tx/dispatch/tests/enqueue_failure.rs",
 	debugLogCells16439[3]: "userspace-dp/src/afxdp/tx/dispatch/tests/segmentation.rs",
+	debugLogCells16439[4]: "userspace-dp/src/afxdp/worker/loop_body/debug_report.rs",
+	debugLogCells16439[5]: "userspace-dp/src/afxdp/worker/loop_body/debug_report.rs",
 }
 
-func validateDebugLogLeg16439(makefile, contract, log string, rustFnDefined func(cell string) bool) error {
+// logFilesForCell16439 records the issue log that owns each Leg 3 cell so
+// historical logs (docs/log/16439.md) stay untouched when later issues add
+// debug-log-only cells (#19419).
+var logFilesForCell16439 = map[string]string{
+	debugLogCells16439[0]: "docs/log/16439.md",
+	debugLogCells16439[1]: "docs/log/16439.md",
+	debugLogCells16439[2]: "docs/log/16439.md",
+	debugLogCells16439[3]: "docs/log/16439.md",
+	debugLogCells16439[4]: "docs/log/19419.md",
+	debugLogCells16439[5]: "docs/log/19419.md",
+}
+
+func validateDebugLogLeg16439(makefile, contract string, logs map[string]string, rustFnDefined func(cell string) bool) error {
 	// 1. The leg variable holds exactly the registry, in order.
 	varLine := ""
 	for _, line := range strings.Split(makefile, "\n") {
@@ -103,15 +119,12 @@ func validateDebugLogLeg16439(makefile, contract, log string, rustFnDefined func
 		return fmt.Errorf("docs/ci-gate-contract.md does not document Leg 3 (debug-log, #16439)")
 	}
 
-	// 5. The issue log names exactly this roster.
-	var logged []string
+	// 5. Each cell's owning issue log names that cell.
 	for _, cell := range debugLogCells16439 {
-		if strings.Contains(log, cell) {
-			logged = append(logged, cell)
+		logRel := logFilesForCell16439[cell]
+		if !strings.Contains(logs[logRel], cell) {
+			return fmt.Errorf("%s does not name Leg 3 cell %s", logRel, cell)
 		}
-	}
-	if len(logged) != len(debugLogCells16439) {
-		return fmt.Errorf("docs/log/16439.md names %d of %d Leg 3 cells", len(logged), len(debugLogCells16439))
 	}
 	return nil
 }
@@ -142,11 +155,18 @@ func TestDebugLogLeg16439(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read docs/ci-gate-contract.md: %v", err)
 	}
-	log, err := os.ReadFile(filepath.Join(root, "docs/log/16439.md"))
-	if err != nil {
-		t.Fatalf("read docs/log/16439.md: %v", err)
+	logs := make(map[string]string)
+	for _, logRel := range logFilesForCell16439 {
+		if _, ok := logs[logRel]; ok {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(root, logRel))
+		if err != nil {
+			t.Fatalf("read %s: %v", logRel, err)
+		}
+		logs[logRel] = string(b)
 	}
-	if err := validateDebugLogLeg16439(string(mk), string(contract), string(log), rustFnDefined16439(root)); err != nil {
+	if err := validateDebugLogLeg16439(string(mk), string(contract), logs, rustFnDefined16439(root)); err != nil {
 		t.Fatalf("debug-log Leg 3 contract: %v", err)
 	}
 
@@ -164,15 +184,15 @@ func TestDebugLogLeg16439(t *testing.T) {
 		if variant == good {
 			t.Fatalf("mutation %q did not change the Makefile fixture", name)
 		}
-		if err := validateDebugLogLeg16439(variant, string(contract), string(log), rustFnDefined16439(root)); err == nil {
+		if err := validateDebugLogLeg16439(variant, string(contract), logs, rustFnDefined16439(root)); err == nil {
 			t.Fatalf("mutation %q still validates; the census would not catch it", name)
 		}
 	}
-	if err := validateDebugLogLeg16439(good, "no leg here", string(log), rustFnDefined16439(root)); err == nil {
+	if err := validateDebugLogLeg16439(good, "no leg here", logs, rustFnDefined16439(root)); err == nil {
 		t.Fatalf("contract without Leg 3 still validates")
 	}
 	missing := func(string) bool { return false }
-	if err := validateDebugLogLeg16439(good, string(contract), string(log), missing); err == nil {
+	if err := validateDebugLogLeg16439(good, string(contract), logs, missing); err == nil {
 		t.Fatalf("renamed-away Rust cells still validate")
 	}
 }

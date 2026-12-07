@@ -702,7 +702,7 @@ test-race-dp:
 # (matching Leg 2), not `--release`: the feature, not the profile,
 # is what gates these cells, and a second release-feature build
 # would double the cold cost for no additional oracle.
-DEBUG_LOG_CELLS_16439 := afxdp::worker::loop_body::debug_report::policy_revoked_sessions_fold_tests::accumulate_carries_policy_revoked_sessions_10021 afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_tuple_mismatch_recycles_frame_exactly_once afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_pat_translation_is_not_a_tuple_mismatch_9782 afxdp::tx::dispatch::tests::segmentation::segmentation_pat_translation_survives_expected_ports_9782
+DEBUG_LOG_CELLS_16439 := afxdp::worker::loop_body::debug_report::policy_revoked_sessions_fold_tests::accumulate_carries_policy_revoked_sessions_10021 afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_tuple_mismatch_recycles_frame_exactly_once afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_pat_translation_is_not_a_tuple_mismatch_9782 afxdp::tx::dispatch::tests::segmentation::segmentation_pat_translation_survives_expected_ports_9782 afxdp::worker::loop_body::debug_report::shared_umem_debug_report_19419_tests::shared_umem_idle_and_cross_nic_emit_no_false_frame_leak_19419 afxdp::worker::loop_body::debug_report::shared_umem_debug_report_19419_tests::shared_umem_and_private_real_leak_emit_exact_frame_leak_19419
 # #19133: one file per `make` run (each recipe line is its own `sh -c` whose
 # parent is make, so $PPID names the run) where each failed leg records itself.
 TEST_RUST_LEGS_FAILED = "$${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-test-rust-failed-legs.$$PPID"

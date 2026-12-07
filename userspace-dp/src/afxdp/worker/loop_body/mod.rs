@@ -40,6 +40,7 @@ use crate::slowpath_reinject_9506::SUBMIT_FLAG_FORWARD;
 // cache, initial cos_status publish) lives in loop_body/setup.rs.
 mod screen_status;
 mod setup;
+mod umem_accounting;
 
 // #1776: the cfg(debug-log) verbose per-second report + stall dump +
 // per-interval DbgCounters live in loop_body/debug_report.rs. The
@@ -111,6 +112,10 @@ mod rx_poll_epoch_19032_tests;
 #[cfg(test)]
 #[path = "parked_close_remat_19047_tests.rs"]
 mod parked_close_remat_19047_tests;
+
+#[cfg(test)]
+#[path = "umem_accounting_19419_tests.rs"]
+mod umem_accounting_19419_tests;
 
 // #13075 (D4-12): cold snapshot-rotation reconciliation (discriminator,
 // ancestry matchers, rematch/rebind walkers, the #6291/#6592 refresh seam,
@@ -1751,6 +1756,11 @@ pub(crate) fn worker_loop(
                     &sessions,
                 );
                 screen_status::publish_screen_state_status(&screen_state, &bindings);
+                // #878/#19419: publish per-binding `umem_inflight_frames` once
+                // per 1 Hz report tick using shared-UMEM group conservation so
+                // cross-NIC shared-UMEM bindings do not subtract only their own
+                // idle frames from the group-wide region total.
+                umem_accounting::publish_umem_inflight_frames(&bindings);
                 for b in bindings.iter_mut() {
                     // #802: publish ring-pressure counters into BindingLiveState
                     // BEFORE resetting the worker-local window. The worker-local
@@ -1810,31 +1820,8 @@ pub(crate) fn worker_loop(
                         .debug_outstanding_tx
                         .store(b.tx_pipeline.outstanding_tx, Ordering::Relaxed);
                     publish_tx_completion_ring_telemetry(&b.live, &mut b.telemetry);
-                    // #878: publish UMEM in-flight gauge as a single atomic
-                    // so the daemon's `show chassis forwarding` Buffer% can
-                    // divide by `umem_total_frames` without torn-load risk.
-                    // Computed in this thread from worker-local state, so
-                    // the inputs are mutually consistent at sample time.
-                    //
-                    // "Idle" frames are: free_tx_frames (worker's TX-available
-                    // pool), pending_fill_frames (worker's queue waiting to
-                    // push to the kernel's fill ring), AND fill_pending (the
-                    // kernel's fill ring itself, which holds frames the
-                    // kernel can place RX data into — those are NOT in
-                    // flight). Without subtracting fill_pending the gauge
-                    // reads ~70-80% at idle because AF_XDP keeps the fill
-                    // ring pre-populated by design.
-                    let total = b.umem.total_frames();
-                    let free_tx = b.tx_pipeline.free_tx_frames.len() as u32;
-                    let pending_fill = b.tx_pipeline.pending_fill_frames.len() as u32;
-                    let kernel_fill = b.xsk.device.pending();
-                    let inflight = total
-                        .saturating_sub(free_tx)
-                        .saturating_sub(pending_fill)
-                        .saturating_sub(kernel_fill);
-                    b.live
-                        .umem_inflight_frames
-                        .store(inflight, Ordering::Relaxed);
+                    // #878/#19419: `umem_inflight_frames` is published across
+                    // all bindings above via `umem_accounting::publish_umem_inflight_frames`.
 
                     b.telemetry.dbg_fill_submitted = 0;
                     b.telemetry.dbg_fill_failed = 0;
