@@ -211,6 +211,21 @@ canonical_set_snapshot() {
         }
     ' "$1"
 }
+CAP_ACTIVE=""
+routing_capture_stop() { # <log> — verified stop + fetch; rc1 = unverified
+    wire_capture_stop "$1" || return 1
+    # #19430: wire_routing_probe.py encodes leg identity solely in UDP payloads
+    # on ephemeral ports (including GRE-encapsulated Phase-2 frames), so the
+    # pulled pcap must be rendered with -A for payload-tag greps to match.
+    wire_capture_fetch "$1" -A || return 1
+    [[ "$CAP_ACTIVE" == "$1" ]] && CAP_ACTIVE=""
+    return 0
+}
+routing_count_tag() {
+    local tag="$1" file="$2" count
+    count="$(grep -cE "${tag}10136:[0-9]+:" "$file" 2>/dev/null || true)"
+    [[ "$count" =~ ^[0-9]+$ ]] && printf '%s\n' "$count" || printf '0\n'
+}
 
 
 
@@ -613,6 +628,120 @@ PY
         echo "  FAIL  late outage fixture did not VOID (rc=$rc out=$out)"
         fail=$((fail + 1))
     fi
+
+    # #19430 RED-on-revert capture-render proof: construct a minimal real pcap
+    # containing a plain wire_routing_probe.py UDP datagram (P10136:0:) and a
+    # GRE-encapsulated UDP datagram (R10136:0:) on ephemeral ports, then drive
+    # BOTH routing_capture_stop (passing -A through wire_capture_fetch) AND
+    # default 1-arg wire_capture_fetch (no -A). Reverting -A turns P/R counts
+    # to 0; forcing -A unconditionally breaks the 1-arg negative guard.
+    if ! command -v tcpdump >/dev/null 2>&1; then
+        echo "  FAIL  tcpdump missing for #19430 payload-render selftest"
+        fail=$((fail + 1))
+    else
+        cap_base="$SELFTEST_DIR/cap-payload"
+        cap_pcap="${cap_base}.remote.pcap"
+        cap_with_a="$SELFTEST_DIR/cap-with-a.log"
+        cap_no_a="$SELFTEST_DIR/cap-no-a.log"
+        if ! python3 - "$cap_pcap" <<'PY'
+import socket, struct, sys
+
+def cksum16(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\x00"
+    s = sum((data[i] << 8) | data[i + 1] for i in range(0, len(data), 2))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+def eth(etype: int) -> bytes:
+    return b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01" + struct.pack("!H", etype)
+
+def ipv4_pkt(src: str, dst: str, proto: int, payload: bytes) -> bytes:
+    sb, db = socket.inet_aton(src), socket.inet_aton(dst)
+    h0 = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0x1234, 0x4000, 64, proto, 0, sb, db)
+    c = cksum16(h0)
+    return struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0x1234, 0x4000, 64, proto, c, sb, db) + payload
+
+def udp_pkt(src: str, dst: str, sp: int, dp: int, data: bytes) -> bytes:
+    ulen = 8 + len(data)
+    h0 = struct.pack("!HHHH", sp, dp, ulen, 0)
+    pseudo = socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack("!BBH", 0, 17, ulen)
+    c = cksum16(pseudo + h0 + data) or 0xFFFF
+    return struct.pack("!HHHH", sp, dp, ulen, c) + data
+
+plain_frame = eth(0x0800) + ipv4_pkt(
+    "10.0.61.102", "172.16.80.201", 17,
+    udp_pkt("10.0.61.102", "172.16.80.201", 41234, 42345, b"P10136:0:" + b"x" * 32),
+)
+gre_inner = ipv4_pkt(
+    "198.18.117.1", "172.16.80.201", 17,
+    udp_pkt("198.18.117.1", "172.16.80.201", 41235, 42345, b"R10136:0:" + b"x" * 32),
+)
+gre_frame = eth(0x0800) + ipv4_pkt(
+    "172.16.80.8", "172.16.80.201", 47,
+    struct.pack("!HH", 0x0000, 0x0800) + gre_inner,
+)
+with open(sys.argv[1], "wb") as f:
+    f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+    for i, fr in enumerate((plain_frame, gre_frame)):
+        f.write(struct.pack("<IIII", 1792011157, i * 1000, len(fr), len(fr)))
+        f.write(fr)
+PY
+        then
+            echo "  FAIL  failed to generate synthetic pcap fixture for #19430"
+            fail=$((fail + 1))
+        else
+            save_exec="${WIRE_CAPTURE_EXEC:-}"
+            save_pull="${WIRE_CAPTURE_PULL:-}"
+            save_base="${WIRE_CAPTURE_REMOTE_BASE:-}"
+            # shellcheck disable=SC2329
+            st_cap_exec() { "$@"; }
+            # shellcheck disable=SC2329
+            st_cap_pull() { cp "$1" "$2"; }
+            WIRE_CAPTURE_EXEC=st_cap_exec
+            WIRE_CAPTURE_PULL=st_cap_pull
+            wire_capture_set_remote_base "$cap_base"
+
+            CAP_ACTIVE="$cap_with_a"
+            if routing_capture_stop "$cap_with_a" && [[ -z "$CAP_ACTIVE" ]]; then
+                p_with_a="$(routing_count_tag P "$cap_with_a")"
+                r_with_a="$(routing_count_tag R "$cap_with_a")"
+                ck_with_a="$(wire_count_bad_cksum "$cap_with_a" 'udp|ip')"
+                if [[ "$p_with_a" == 1 && "$r_with_a" == 1 && "$ck_with_a" == 0 ]]; then
+                    echo "  PASS  routing_capture_stop renders -A payloads for UDP (P10136) and GRE (R10136)"
+                    pass=$((pass + 1))
+                else
+                    echo "  FAIL  routing_capture_stop payload counts mismatch (P=$p_with_a R=$r_with_a cksum=$ck_with_a)"
+                    fail=$((fail + 1))
+                fi
+            else
+                echo "  FAIL  routing_capture_stop failed on synthetic pcap fixture"
+                fail=$((fail + 1))
+            fi
+
+            if wire_capture_fetch "$cap_no_a" && [[ -s "$cap_no_a" ]]; then
+                p_no_a="$(routing_count_tag P "$cap_no_a")"
+                r_no_a="$(routing_count_tag R "$cap_no_a")"
+                dst_no_a="$(wire_count_dst_frames "$cap_no_a" 42345)"
+                ck_no_a="$(wire_count_bad_cksum "$cap_no_a" 'udp|ip')"
+                if [[ "$p_no_a" == 0 && "$r_no_a" == 0 && "$dst_no_a" == 2 && "$ck_no_a" == 0 ]]; then
+                    echo "  PASS  1-arg wire_capture_fetch stays header-only (P=0 R=0, dst=$dst_no_a)"
+                    pass=$((pass + 1))
+                else
+                    echo "  FAIL  1-arg wire_capture_fetch unexpected render (P=$p_no_a R=$r_no_a dst=$dst_no_a cksum=$ck_no_a)"
+                    fail=$((fail + 1))
+                fi
+            else
+                echo "  FAIL  1-arg wire_capture_fetch failed on synthetic pcap fixture"
+                fail=$((fail + 1))
+            fi
+
+            WIRE_CAPTURE_EXEC="$save_exec"
+            WIRE_CAPTURE_PULL="$save_pull"
+            wire_capture_set_remote_base "$save_base"
+        fi
+    fi
     selftest_cleanup
     echo "  wire-routing-separation selftest: $pass passed, $fail failed"
     [[ "$fail" -eq 0 && "$pass" -gt 0 ]] || exit 1
@@ -701,7 +830,6 @@ SG="sg incus-admin -c"
 CAPLOG=""
 CAPLOG2=""
 CAPLOG3=""
-CAP_ACTIVE=""
 # #16329: detached captures (wire-gate-lib.sh) on the target. One
 # remote base per phase so the three windows never share a pidfile.
 wire_routing_capture_exec() { $SG "incus exec ${TARGET} -- $(printf '%q ' "$@")" ; }
@@ -716,12 +844,6 @@ routing_capture_start() { # <log> <base> <filter>
     CAP_ACTIVE="$log"
     sleep 2
     wire_capture_ready "$log"
-}
-routing_capture_stop() { # <log> — verified stop + fetch; rc1 = unverified
-    wire_capture_stop "$1" || return 1
-    wire_capture_fetch "$1" || return 1
-    [[ "$CAP_ACTIVE" == "$1" ]] && CAP_ACTIVE=""
-    return 0
 }
 RI_OWNED=0
 FILTER_OWNED=0
@@ -1183,17 +1305,17 @@ POPULATED_OFFERED="$(extract_sent R "$SENT_POPULATED")"
 POPULATED_CONTROL_OFFERED="$(extract_sent B "$SENT_POPULATED")"
 REMOVED_OFFERED="$(extract_sent D "$SENT_REMOVED")"
 REMOVED_CONTROL_OFFERED="$(extract_sent E "$SENT_REMOVED")"
-PLEAKED="$(grep -cE 'P10136:[0-9]+:' "$CAPLOG" 2>/dev/null || true)"
-COBSERVED="$(grep -cE 'C10136:[0-9]+:' "$CAPLOG" 2>/dev/null || true)"
-NEAR_MISS_OBSERVED="$(grep -cE 'N10136:[0-9]+:' "$CAPLOG" 2>/dev/null || true)"
+PLEAKED="$(routing_count_tag P "$CAPLOG")"
+COBSERVED="$(routing_count_tag C "$CAPLOG")"
+NEAR_MISS_OBSERVED="$(routing_count_tag N "$CAPLOG")"
 NEAR_MISS_TAIL_OBSERVED="$(grep -oE 'N10136:[0-9]+:' "$CAPLOG" 2>/dev/null |
     sed 's/^N10136:\([0-9][0-9]*\):$/\1/' |
     awk -v first="$NEAR_MISS_TAIL_START_SEQ" -v last="$NEAR_MISS_TAIL_END_SEQ" \
         '$1 >= first && $1 <= last { count++ } END { print count + 0 }')"
-POPULATED_OBSERVED="$(grep -cE 'R10136:[0-9]+:' "$CAPLOG2" 2>/dev/null || true)"
-POPULATED_CONTROL_OBSERVED="$(grep -cE 'B10136:[0-9]+:' "$CAPLOG2" 2>/dev/null || true)"
-REMOVED_OBSERVED="$(grep -cE 'D10136:[0-9]+:' "$CAPLOG3" 2>/dev/null || true)"
-REMOVED_CONTROL_OBSERVED="$(grep -cE 'E10136:[0-9]+:' "$CAPLOG3" 2>/dev/null || true)"
+POPULATED_OBSERVED="$(routing_count_tag R "$CAPLOG2")"
+POPULATED_CONTROL_OBSERVED="$(routing_count_tag B "$CAPLOG2")"
+REMOVED_OBSERVED="$(routing_count_tag D "$CAPLOG3")"
+REMOVED_CONTROL_OBSERVED="$(routing_count_tag E "$CAPLOG3")"
 CKSUM="$(wire_count_bad_cksum "$CAPLOG" 'udp|ip')"
 CKSUM2="$(wire_count_bad_cksum "$CAPLOG2" 'udp|ip')"
 CKSUM3="$(wire_count_bad_cksum "$CAPLOG3" 'udp|ip')"

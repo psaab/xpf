@@ -477,18 +477,26 @@ wire_capture_ready() {
 	"$WIRE_CAPTURE_EXEC" grep -q 'listening on ' "${base}.remote.log" >/dev/null 2>&1
 }
 
-# wire_capture_fetch <local-text-log> — pull + render remote pcap to the
-# local text log the reductions consume. WIRE_CAPTURE_PULL must expand
-# to a command taking <remote-path> <local-path> (file pull). Default
-# assumes WIRE_CAPTURE_EXEC's incus remote: gates override it.
+# wire_capture_fetch <local-text-log> [tcpdump-render-flag...] — pull +
+# render remote pcap to the local text log the reductions consume.
+# Optional extra flags (e.g. `-A` for ASCII payload tags in
+# wire-routing-separation.sh) are forwarded to `tcpdump -r`; single-arg
+# callers keep the default header-only `-nn -tt -vv -s 0` render.
+# WIRE_CAPTURE_PULL must expand to a command taking <remote-path>
+# <local-path> (file pull). Default assumes WIRE_CAPTURE_EXEC's incus
+# remote: gates override it.
 wire_capture_fetch() {
-	local local_log="$1" base remote tmp_pcap
+	local local_log="${1:-}" base remote tmp_pcap
+	if [[ -z "$local_log" ]]; then
+		echo "wire-capture: missing local log path" >&2; return 1
+	fi
+	shift
 	base="$(wire_capture_remote_base "$local_log")"
 	remote="${base}.remote.pcap"; tmp_pcap="${local_log}.pulled.pcap"
 	if [[ -z "${WIRE_CAPTURE_PULL:-}" ]] || ! "$WIRE_CAPTURE_PULL" "$remote" "$tmp_pcap" >/dev/null 2>&1; then
 		echo "wire-capture: failed to pull $remote" >&2; return 1
 	fi
-	if ! tcpdump -nn -tt -vv -s 0 -r "$tmp_pcap" >"$local_log" 2>/dev/null; then
+	if ! tcpdump -nn -tt -vv -s 0 "$@" -r "$tmp_pcap" >"$local_log" 2>/dev/null; then
 		echo "wire-capture: failed to render pulled capture $tmp_pcap" >&2
 		rm -f "$tmp_pcap"; return 1
 	fi
