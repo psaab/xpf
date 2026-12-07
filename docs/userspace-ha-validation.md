@@ -145,7 +145,12 @@ The validator does this in order:
 5. forces `cluster-userspace-host` to keep accepting IPv6 RAs (`accept_ra=2`)
 6. verifies an IPv6 default route on `cluster-userspace-host`
 7. if needed, runs repeated `rdisc6 -1 eth0` to force fresh RA convergence
-8. derives the active WAN test interface from the current primary node's route table
+8. derives the active IPv4/IPv6 WAN test interface(s) from the current primary
+   node's route table and warms IPv4/IPv6 WAN neighbor resolution
+   non-destructively via read-only pings and `ip neigh show` (never installing
+   `nud permanent` entries or cross-family MAC pins, rejecting pre-existing
+   `NUD_PERMANENT` entries, and enforcing `IPERF_TARGET_V4_V6_SAME_HOST` for
+   on-link targets)
 9. runs deterministic TTL-expired probes to:
    - IPv4 `1.1.1.1`
    - IPv6 `2607:f8b0:4005:814::200e`

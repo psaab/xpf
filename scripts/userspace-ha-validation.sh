@@ -496,28 +496,136 @@ wait_for_ipv6_default_route() {
 	return 1
 }
 
+neigh_has_permanent() {
+	LC_ALL=C awk '
+		{ for (i = 1; i <= NF; i++) if (toupper($i) == "PERMANENT") found = 1 }
+		END { exit(found ? 0 : 1) }
+	' <<<"$1"
+}
+
+parse_dynamic_neigh_mac() {
+	LC_ALL=C awk '
+		NF == 0 { next }
+		{
+			lines++
+			if (lines > 1) { bad = 1; next }
+			mac = ""
+			lladdr_count = 0
+			state_count = 0
+			usable = 0
+			for (i = 1; i <= NF; i++) {
+				t = toupper($i)
+				if (t == "LLADDR") {
+					lladdr_count++
+					if (i < NF) {
+						cand = tolower($(i + 1))
+						if (cand ~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/) {
+							mac = cand
+						} else {
+							bad = 1
+						}
+					} else {
+						bad = 1
+					}
+				} else if (t == "REACHABLE" || t == "STALE" || t == "DELAY" || t == "PROBE") {
+					state_count++
+					usable = 1
+				} else if (t == "PERMANENT" || t == "FAILED" || t == "INCOMPLETE" || t == "NOARP" || t == "NONE") {
+					state_count++
+					bad = 1
+				}
+			}
+		}
+		END {
+			if (lines == 1 && !bad && lladdr_count == 1 && state_count == 1 && usable == 1 && mac != "") {
+				print mac
+			}
+		}
+	' <<<"$1"
+}
+
 ensure_dualstack_wan_neighbors() {
 	local vm="$1"
-	local mac=""
-	local wan_iface=""
+	local route_v4="" route_v6=""
+	local wan_iface_v4="" wan_iface_v6=""
+	local nh_v4="" nh_v6=""
+	local neigh_v4="" neigh_v6=""
+	local mac_v4="" mac_v6=""
+	local same_host="${IPERF_TARGET_V4_V6_SAME_HOST:-yes}"
+	local v4_arg v6_arg nh_v4_arg nh_v6_arg iface_v4_arg iface_v6_arg
+
+	if [[ "$same_host" != "yes" && "$same_host" != "no" ]]; then
+		die "IPERF_TARGET_V4_V6_SAME_HOST must be yes or no, got: ${same_host}"
+	fi
+
+	printf -v v4_arg '%q' "${V4_TEST_TARGET}"
+	printf -v v6_arg '%q' "${V6_TEST_TARGET}"
+
+	route_v4="$(run_vm "$vm" "LC_ALL=C ip -4 route get ${v4_arg} 2>/dev/null || true")"
+	route_v6="$(run_vm "$vm" "LC_ALL=C ip -6 route get ${v6_arg} 2>/dev/null || true")"
+
 	if [[ -n "${WAN_TEST_IFACE}" ]]; then
-		wan_iface="${WAN_TEST_IFACE}"
+		wan_iface_v4="${WAN_TEST_IFACE}"
+		wan_iface_v6="${WAN_TEST_IFACE}"
 	else
-		wan_iface="$(run_vm "$vm" "ip -6 route get ${V6_TEST_TARGET} 2>/dev/null | sed -n 's/.* dev \\([^ ]*\\) .*/\\1/p' | head -n 1")"
-		if [[ -z "${wan_iface}" ]]; then
-			wan_iface="$(run_vm "$vm" "ip route get ${V4_TEST_TARGET} 2>/dev/null | sed -n 's/.* dev \\([^ ]*\\) .*/\\1/p' | head -n 1")"
+		wan_iface_v4="$(LC_ALL=C awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}' <<<"$route_v4")"
+		wan_iface_v6="$(LC_ALL=C awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}' <<<"$route_v6")"
+	fi
+	if [[ -z "${wan_iface_v4}" || -z "${wan_iface_v6}" ]]; then
+		die "unable to detect WAN test interface for ${vm} (v4='${wan_iface_v4}' v6='${wan_iface_v6}')"
+	fi
+
+	nh_v4="$(LC_ALL=C awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit }}' <<<"$route_v4")"
+	nh_v6="$(LC_ALL=C awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit }}' <<<"$route_v6")"
+	nh_v4="${nh_v4:-${V4_TEST_TARGET}}"
+	nh_v6="${nh_v6:-${V6_TEST_TARGET}}"
+	printf -v nh_v4_arg '%q' "${nh_v4}"
+	printf -v nh_v6_arg '%q' "${nh_v6}"
+	printf -v iface_v4_arg '%q' "${wan_iface_v4}"
+	printf -v iface_v6_arg '%q' "${wan_iface_v6}"
+
+	# #19433: warm IPv4 and IPv6 WAN neighbor resolution non-destructively.
+	# Never mutate `ip neigh` or install NUD_PERMANENT / cross-family MAC pins:
+	# on loss, IPERF_TARGET_V4_V6_SAME_HOST=no because v4 (.202) and v6 (::200)
+	# are distinct hosts, and NUD_PERMANENT entries persist indefinitely.
+	info "warming IPv4/IPv6 WAN neighbor state on ${vm} (read-only)"
+	run_vm "$vm" "ping -4 -c 1 -W 1 ${v4_arg} >/dev/null 2>&1 || true"
+	run_vm "$vm" "ping -6 -c 1 -W 1 ${v6_arg} >/dev/null 2>&1 || true"
+
+	neigh_v4="$(run_vm "$vm" "LC_ALL=C ip -4 neigh show dev ${iface_v4_arg} ${nh_v4_arg} 2>/dev/null || true")"
+	neigh_v6="$(run_vm "$vm" "LC_ALL=C ip -6 neigh show dev ${iface_v6_arg} ${nh_v6_arg} 2>/dev/null || true")"
+
+	if neigh_has_permanent "$neigh_v4"; then
+		die "IPv4 neighbor ${nh_v4} on ${vm}:${wan_iface_v4} is NUD_PERMANENT (${neigh_v4}); remove the permanent entry on ${vm} (dev ${wan_iface_v4} ${nh_v4}) before running validation"
+	fi
+	if neigh_has_permanent "$neigh_v6"; then
+		die "IPv6 neighbor ${nh_v6} on ${vm}:${wan_iface_v6} is NUD_PERMANENT (${neigh_v6}); remove the permanent entry on ${vm} (dev ${wan_iface_v6} ${nh_v6}) before running validation"
+	fi
+
+	mac_v4="$(parse_dynamic_neigh_mac "$neigh_v4")"
+	mac_v6="$(parse_dynamic_neigh_mac "$neigh_v6")"
+
+	if [[ -z "${mac_v4}" ]]; then
+		die "unable to learn dynamic IPv4 neighbor MAC for ${nh_v4} on ${vm}:${wan_iface_v4} (got: ${neigh_v4:-<empty>})"
+	fi
+	if [[ -z "${mac_v6}" ]]; then
+		die "unable to learn dynamic IPv6 neighbor MAC for ${nh_v6} on ${vm}:${wan_iface_v6} (got: ${neigh_v6:-<empty>})"
+	fi
+
+	if [[ "$nh_v4" == "${V4_TEST_TARGET}" && "$nh_v6" == "${V6_TEST_TARGET}" ]]; then
+		if [[ "$same_host" == "no" ]]; then
+			if [[ "$mac_v4" == "$mac_v6" ]]; then
+				die "IPv4 target ${V4_TEST_TARGET} and IPv6 target ${V6_TEST_TARGET} resolved to the same MAC (${mac_v4}) on ${vm} despite IPERF_TARGET_V4_V6_SAME_HOST=no"
+			fi
+		else
+			if [[ "$wan_iface_v4" != "$wan_iface_v6" ]]; then
+				die "IPv4 target ${V4_TEST_TARGET} (${wan_iface_v4}) and IPv6 target ${V6_TEST_TARGET} (${wan_iface_v6}) resolved on different interfaces on ${vm} despite IPERF_TARGET_V4_V6_SAME_HOST=yes"
+			fi
+			if [[ "$mac_v4" != "$mac_v6" ]]; then
+				die "IPv4 target ${V4_TEST_TARGET} (${mac_v4}) and IPv6 target ${V6_TEST_TARGET} (${mac_v6}) resolved to different MACs on ${vm}:${wan_iface_v4} despite IPERF_TARGET_V4_V6_SAME_HOST=yes"
+			fi
 		fi
 	fi
-	if [[ -z "${wan_iface}" ]]; then
-		die "unable to detect WAN test interface for ${vm}"
-	fi
-	info "ensuring IPv4/IPv6 WAN neighbor state on ${vm}"
-	run_vm "$vm" "ping -6 -c 1 -W 1 ${V6_TEST_TARGET} >/dev/null 2>&1 || true"
-	mac="$(run_vm "$vm" "ip -6 neigh show dev ${wan_iface} ${V6_TEST_TARGET} 2>/dev/null | sed -n 's/.* lladdr \\([^ ]*\\) .*/\\1/p' | head -n 1")"
-	if [[ -z "${mac}" ]]; then
-		die "unable to learn IPv6 neighbor MAC for ${V6_TEST_TARGET} on ${vm}:${wan_iface}"
-	fi
-	run_vm "$vm" "ip neigh replace ${V4_TEST_TARGET} lladdr ${mac} nud permanent dev ${wan_iface}"
 }
 
 run_ttl_probe() {
