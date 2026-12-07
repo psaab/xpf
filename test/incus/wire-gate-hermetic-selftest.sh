@@ -169,12 +169,19 @@ PYEOF
 	if ! grep -q '^LISTENING' "$A0_DIR/acc.out" 2>/dev/null; then
 		skip_cell "tcp-leg accounting: loopback port $TP unavailable"
 	else
-		tsent=$(python3 "$PROBE" --dst 127.0.0.1 --tcp-timeout 1 --tcp-leg "$TP:5" --tcp-leg "$((TP + 1)):5" 2>/dev/null | grep '^SENT')
+		tsent_full=$(python3 "$PROBE" --dst 127.0.0.1 --tcp-timeout 1 --tcp-leg "$TP:5" --tcp-leg "$((TP + 1)):5" 2>&1 || true)
+		tsent=$(grep '^SENT' <<<"$tsent_full" || true)
 		wait "$A0_ACC" 2>/dev/null || true
 		acc=$(grep -E '^ACCEPTED [0-9]+$' "$A0_DIR/acc.out" | tail -1)
 		accn=$(awk '{print $2}' <<<"$acc")
 		cell "SENT tcplegs=$TP=5,$((TP + 1))=5" "established AND refused connects both count as offered" "$tsent"
 		cell 5 "the acceptor completed every offered handshake" "${accn:-none}"
+		cell 5 "wire_parse_tcpleg extracts first live --tcp-leg port ($TP) from combined stdout/stderr (#19431)" \
+			"$(wire_parse_tcpleg "$tsent_full" "$TP")"
+		cell 5 "wire_parse_tcpleg extracts second live --tcp-leg port ($((TP + 1))) (#19431)" \
+			"$(wire_parse_tcpleg "$tsent_full" "$((TP + 1))")"
+		cell 0 "wire_parse_tcpleg rejects port prefix (${TP%?}) on live output (#19431)" \
+			"$(wire_parse_tcpleg "$tsent_full" "${TP%?}")"
 	fi
 	rm -rf "$A0_DIR"; A0_DIR=""
 fi
@@ -630,6 +637,21 @@ PY
 	cell 0 "wire-routing-separation.sh --selftest ignores polluted ambient burst env vars" "$a5_env_rc"
 	rm -rf "$A5_DIR"; A5_DIR=""
 fi
+
+# ── Part A6: tcplegs offer parser & wire-conntrack-lifecycle selftest (#19431) ──
+echo "=== A6: shared wire_parse_tcpleg and conntrack-lifecycle / hostinbound selftests ==="
+cell 0 "wire_parse_tcpleg rejects port 80 against 8080 only (#19431)" \
+	"$(wire_parse_tcpleg "SENT tcplegs=8080=1000" 80)"
+cell 1500 "wire_parse_tcpleg extracts exact port 80 beside 8080 (#19431)" \
+	"$(wire_parse_tcpleg "SENT tcplegs=8080=1000,80=1500" 80)"
+cell 0 "wire_parse_tcpleg returns 0 on missing/malformed input (#19431)" \
+	"$(wire_parse_tcpleg "SENT tcplegs=80=abc" 80)"
+a6_ct_rc=0
+bash "$SCRIPT_DIR/wire-conntrack-lifecycle.sh" --selftest >/dev/null 2>&1 || a6_ct_rc=$?
+cell 0 "wire-conntrack-lifecycle.sh --selftest passes (#19431)" "$a6_ct_rc"
+a6_hi_rc=0
+bash "$SCRIPT_DIR/wire-hostinbound-deny.sh" --selftest >/dev/null 2>&1 || a6_hi_rc=$?
+cell 0 "wire-hostinbound-deny.sh --selftest passes (#19431)" "$a6_hi_rc"
 
 echo "  wire-gate-hermetic selftest part A: $PASS passed, $FAIL failed, $SKIP skipped"
 

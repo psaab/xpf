@@ -323,6 +323,44 @@ wire_parse_transcript() {
 	done
 	return 0
 }
+
+# wire_parse_tcpleg <prober-output> <port> — extract the offered TCP count
+# for exact <port> from wire_probe_burst.py's `SENT tcplegs=<p>=<n>,...` line.
+# Prints a non-negative integer literal (0 when absent, malformed, or
+# non-matching; exact port boundary so port 80 never matches 8080). Shared by
+# wire-conntrack-lifecycle.sh and wire-hostinbound-deny.sh (#19431).
+wire_parse_tcpleg() {
+	local raw="${1:-}" port="${2:-}" line legpart="" item val=""
+	local -a legs=()
+	if ! wire_num "$port"; then
+		printf '0'
+		return 0
+	fi
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		line="${line%$'\r'}"
+		if [[ "$line" == "SENT tcplegs="* ]]; then
+			legpart="${line#SENT tcplegs=}"
+		fi
+	done <<<"$raw"
+	if [[ -z "$legpart" ]]; then
+		printf '0'
+		return 0
+	fi
+	IFS=',' read -r -a legs <<<"$legpart"
+	for item in "${legs[@]}"; do
+		if [[ "$item" == *=* && "${item%%=*}" == "$port" ]]; then
+			val="${item#*=}"
+			if wire_num "$val"; then
+				printf '%s' "$val"
+				return 0
+			fi
+			printf '0'
+			return 0
+		fi
+	done
+	printf '0'
+	return 0
+}
 # ── Capture lifecycle (#16329) ───────────────────────────────────────
 #
 # A capture MUST NOT be a backgrounded `incus exec ... timeout N tcpdump`

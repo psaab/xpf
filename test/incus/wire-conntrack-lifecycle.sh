@@ -24,6 +24,7 @@ if [[ -n "${WIRE_BROKEN_FIXTURE:-}" ]]; then
 fi
 BROKEN_FIXTURE="${XPF_WIRE_BROKEN_FIXTURE:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=test/incus/wire-gate-lib.sh
 source "${SCRIPT_DIR}/wire-gate-lib.sh"
 
 # Emit the parent-container delete only when the pre-run applications subtree
@@ -40,6 +41,12 @@ wire_conntrack_stale_present() {
     local expired_wire_leak="${1:-}"
     wire_num "$expired_wire_leak" || return 2
     ((10#$expired_wire_leak > 0)) && printf '1' || printf '0'
+}
+# Extract the offered count for the permitted SYN control burst from
+# wire_probe_burst.py `--tcp-leg` output (`SENT tcplegs=<port>=<n>,...`).
+# Shared by the live measurement tail and --selftest (#19431).
+wire_conntrack_syn_offered() {
+    wire_parse_tcpleg "${1:-}" "${2:-}"
 }
 
 
@@ -173,6 +180,63 @@ Total sessions: 1'
     fi
     read -r subject_sid control_sid subject_absent control_present <<<"$transition"
     check "zero-session witness is void" VOID 2 1 1 0 "$subject_absent" 1000 0 1000 0 1500 1500 "$control_present" 0
+
+    # #19431: verify wire_probe_burst.py `--tcp-leg` offer extraction (both
+    # helper edge cases and the live SYN_OFFER= assignment line) and prove
+    # PASS, creation FAIL, witness FAIL, eviction FAIL, and checksum FAIL are
+    # all reachable with the extracted SYN_OFFER (all go RED/under-sampled if
+    # extract_leg is missing or returns 0).
+    check_syn_parse() {
+        local label="$1" want="$2" raw="$3" port="$4" got
+        got="$(wire_conntrack_syn_offered "$raw" "$port")"
+        if [[ "$got" == "$want" ]]; then
+            echo "  PASS  $label"; pass=$((pass + 1))
+        else
+            echo "  FAIL  $label (want '$want', got '$got')"; fail=$((fail + 1))
+        fi
+    }
+    MULTI_TCP_SENT=$'tcp-leg 40001: offered 1500/1500 (ok=1500)\ntcp-leg 40002: offered 200/200 (refused=200)\nSENT tcplegs=40001=1500,40002=200\nwarning: trailing diagnostic'
+    SINGLE_TCP_SENT=$'tcp-leg 40001: offered 1500/1500 (ok=1500)\nSENT tcplegs=40001=1500'
+    check_syn_parse "multi-leg tcplegs extracts primary port (#19431)" 1500 "$MULTI_TCP_SENT" 40001
+    check_syn_parse "multi-leg tcplegs extracts secondary port (#19431)" 200 "$MULTI_TCP_SENT" 40002
+    check_syn_parse "single-leg tcplegs extracts port (#19431)" 1500 "$SINGLE_TCP_SENT" 40001
+    check_syn_parse "tcplegs rejects prefix port boundary 4000 vs 40001 (#19431)" 0 "$MULTI_TCP_SENT" 4000
+    check_syn_parse "tcplegs rejects suffix port boundary 0001 vs 40001 (#19431)" 0 "$MULTI_TCP_SENT" 0001
+    check_syn_parse "tcplegs rejects port 80 against 8080 only (#19431)" 0 "SENT tcplegs=8080=1000" 80
+    check_syn_parse "tcplegs matches exact port 80 beside 8080 (#19431)" 1500 "SENT tcplegs=8080=1000,80=1500" 80
+    check_syn_parse "tcplegs strips trailing CR (#19431)" 1500 $'SENT tcplegs=40001=1500\r' 40001
+    check_syn_parse "tcplegs returns 0 for missing port (#19431)" 0 "$MULTI_TCP_SENT" 40003
+    check_syn_parse "tcplegs returns 0 for empty input (#19431)" 0 "" 40001
+    check_syn_parse "tcplegs returns 0 for UDP SENT legs= line (#19431)" 0 "SENT legs=40001=1500" 40001
+    check_syn_parse "tcplegs returns 0 for non-numeric count (#19431)" 0 "SENT tcplegs=40001=abc" 40001
+    check_syn_parse "tcplegs returns 0 for extra equals in count (#19431)" 0 "SENT tcplegs=40001=1500=2" 40001
+    check_syn_parse "tcplegs returns 0 for wildcard port (#19431)" 0 "$SINGLE_TCP_SENT" '*'
+    live_syn_line="$(grep -E '^SYN_OFFER=' "${BASH_SOURCE[0]}")"
+    live_syn_count="$(wc -l <<<"$live_syn_line" | tr -d '[:space:]')"
+    live_syn_offer=""
+    if [[ -n "$live_syn_line" && "$live_syn_count" == 1 ]]; then
+        run_live_syn_line() {
+            # shellcheck disable=SC2034  # consumed by eval of live SYN_OFFER= line
+            local SENT="$1" LIFECYCLE_PORT="$2" SYN_OFFER=""
+            eval "$3" 2>/dev/null
+            [[ "$SYN_OFFER" =~ ^[0-9]+$ ]] || SYN_OFFER=0
+            printf '%s' "$SYN_OFFER"
+        }
+        live_syn_offer="$(run_live_syn_line "$SINGLE_TCP_SENT" 40001 "$live_syn_line")"
+        unset -f run_live_syn_line
+    fi
+    if [[ "$live_syn_offer" == 1500 ]]; then
+        echo "  PASS  live SYN_OFFER assignment parses SENT tcplegs=40001=1500 (#19431)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  live SYN_OFFER assignment (line='$live_syn_line' got '$live_syn_offer')"; fail=$((fail + 1))
+    fi
+    check "extracted SYN_OFFER reaches PASS (#19431)" PASS 0 1 1 0 1 1000 0 1000 0 "${live_syn_offer:-0}" 1500 1 0
+    check "extracted SYN_OFFER reaches creation FAIL (#19431)" FAIL 1 0 0 0 0 1000 0 1000 0 "${live_syn_offer:-0}" 1500 1 0
+    check "extracted SYN_OFFER reaches witness FAIL (#19431)" FAIL 1 1 0 0 0 1000 0 1000 0 "${live_syn_offer:-0}" 1500 1 0
+    check "extracted SYN_OFFER reaches retained-SID eviction FAIL (#19431)" FAIL 1 1 1 0 0 1000 0 1000 0 "${live_syn_offer:-0}" 1500 1 0
+    check "extracted SYN_OFFER reaches checksum FAIL (#19431)" FAIL 1 1 1 0 1 1000 0 1000 0 "${live_syn_offer:-0}" 1500 1 1
+    bad_syn_offer="$(wire_conntrack_syn_offered "error: probe failed" 40001)"
+    check "missing SENT tcplegs stays under-sampled VOID (#19431)" VOID 2 1 1 0 1 1000 0 1000 0 "$bad_syn_offer" 1500 1 0
     echo "  wire-conntrack-lifecycle selftest: $pass passed, $fail failed"
     [[ "$fail" -eq 0 && "$pass" -gt 0 ]] || exit 1
     exit 0
@@ -442,7 +506,7 @@ sleep 8
 # Verified stop BEFORE counting (#16329): unverified window = VOID.
 wire_capture_stop "$CAPLOG" || fail_void harness-void
 wire_capture_fetch "$CAPLOG" || fail_void harness-void
-SYN_OFFER="$(extract_leg "$LIFECYCLE_PORT")"
+SYN_OFFER="$(wire_conntrack_syn_offered "$SENT" "$LIFECYCLE_PORT")"
 EXP_OFFER="${EXP_RAW##*SENT raw=}"; FRESH_OFFER="${FRESH_RAW##*SENT raw=}"
 for v in EXP_OFFER FRESH_OFFER SYN_OFFER; do [[ "${!v}" =~ ^[0-9]+$ ]] || printf -v "$v" '0'; done
 EXP_LEAK="$(grep -cE "\\.${LIFECYCLE_SRC_PORT} > .*\\.${LIFECYCLE_PORT}:" "$CAPLOG" 2>/dev/null || true)"

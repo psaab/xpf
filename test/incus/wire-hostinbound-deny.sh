@@ -32,6 +32,7 @@ while (($#)); do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=test/incus/wire-gate-lib.sh
 source "${SCRIPT_DIR}/wire-gate-lib.sh"
 
 # wire_hostinbound_socket_listening <ss-ltnH-output> <port>
@@ -133,6 +134,19 @@ if [[ "$MODE" == selftest ]]; then
     check "duplicate control reply fails" FAIL 1 0 1500 1501 0 2 "${GOOD[@]}"
     check "bad checksum fails" FAIL 1 0 1500 1500 1 2 "${GOOD[@]}"
     check "malformed input is harness VOID" VOID 2 0 1500 1500 0 2 1000 x 0 1000 0 0
+    # #19431: shared wire_parse_tcpleg extracts exact port counts from multi-leg
+    # wire_probe_burst.py output without prefix collisions or trailing-line drift.
+    HI_SENT=$'tcp-leg 22: offered 1000/1000 (timeout=1000)\ntcp-leg 443: offered 1000/1000 (timeout=1000)\ntcp-leg 830: offered 1500/1500 (ok=1500)\nSENT tcplegs=22=1000,443=1000,830=1500\nwarning: trailing diagnostic'
+    hi_oa="$(wire_parse_tcpleg "$HI_SENT" 22)"
+    hi_ob="$(wire_parse_tcpleg "$HI_SENT" 443)"
+    hi_ctrl="$(wire_parse_tcpleg "$HI_SENT" 830)"
+    hi_prefix="$(wire_parse_tcpleg "$HI_SENT" 83)"
+    if [[ "$hi_oa" == 1000 && "$hi_ob" == 1000 && "$hi_ctrl" == 1500 && "$hi_prefix" == 0 ]]; then
+        echo "  PASS  wire_parse_tcpleg parses 22/443/830 and rejects prefix 83 (#19431)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  wire_parse_tcpleg (got 22=$hi_oa 443=$hi_ob 830=$hi_ctrl 83=$hi_prefix)"; fail=$((fail + 1))
+    fi
+    check "parsed multi-leg host-inbound offers pass verdict (#19431)" PASS 0 0 "$hi_ctrl" 1500 0 2 "$hi_oa" 0 0 "$hi_ob" 0 0
     echo "  wire-hostinbound-deny selftest: $pass passed, $fail failed"
     [[ "$fail" -eq 0 && "$pass" -gt 0 ]] || exit 1
     exit 0
@@ -285,14 +299,9 @@ sleep 2
 # Verified stop BEFORE counting (#16329): unverified window = VOID.
 wire_capture_stop "$CAPLOG" || fail_void harness-void
 wire_capture_fetch "$CAPLOG" || fail_void harness-void
-legpart="${SENT##*$'\n'}"; legpart="${legpart#SENT tcplegs=}"
-extract_leg() {
-    local p="$1" item; IFS=',' read -ra legs <<<"$legpart"
-    for item in "${legs[@]}"; do [[ "${item%%=*}" == "$p" ]] && { printf '%s' "${item#*=}"; return; }; done
-    printf '0'
-}
-OFFER_A="$(extract_leg "$PROBE_PORT_A")"; OFFER_B="$(extract_leg "$PROBE_PORT_B")"; CONTROL_OFFERED="$(extract_leg "$CONTROL_PORT")"
-for v in OFFER_A OFFER_B CONTROL_OFFERED; do [[ "${!v}" =~ ^[0-9]+$ ]] || printf -v "$v" '0'; done
+OFFER_A="$(wire_parse_tcpleg "$SENT" "$PROBE_PORT_A")"
+OFFER_B="$(wire_parse_tcpleg "$SENT" "$PROBE_PORT_B")"
+CONTROL_OFFERED="$(wire_parse_tcpleg "$SENT" "$CONTROL_PORT")"
 echo "── #11056 wire-hostinbound-deny evidence (dut=${DUT_ADDR} prober=${UNTRUST_REF}) ──"
 printf '%s\n' "$SENT" | grep -v '^SENT ' || true
 echo "capture_dst_frames: port_${PROBE_PORT_A}=$(wire_count_dst_frames "$CAPLOG" "$PROBE_PORT_A") port_${PROBE_PORT_B}=$(wire_count_dst_frames "$CAPLOG" "$PROBE_PORT_B") port_${CONTROL_PORT}=$(wire_count_dst_frames "$CAPLOG" "$CONTROL_PORT")"
