@@ -251,16 +251,22 @@ func TestRethMemberLinkTailRenewsTheLease_6871(t *testing.T) {
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			stubRethTailEthtool(t, tc.kOut, tc.ethtoolErr)
+			origByName, origList := rethParentLinkByName, rethLinkLister
+			rethParentLinkByName = func(name string) (netlink.Link, error) {
+				return &netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: 6871, Name: name}}, nil
+			}
+			rethLinkLister = func() ([]netlink.Link, error) { return nil, nil }
+			t.Cleanup(func() { rethParentLinkByName, rethLinkLister = origByName, origList })
 			d, lc := newAbortRecoveryDaemon(nil)
 
-			// A deliberately absent interface: every netlink helper in the tail
-			// returns early on a failed lookup, so the cell exercises the tail's
-			// control flow without needing a real netdev or privileges.
+			// rethParentLinkByName is stubbed present (Index: 6871) with an
+			// empty child list so the cell drives the full ethtool lease-
+			// renewal sequence without needing a real netdev or privileges.
 			//
-			// The empty InterfaceConfig also means NO configured VLAN units, so
-			// #9946's fail-closed verdict is not in play here and this cell stays
-			// about the LEASE. Its own cells cover the verdict.
-			d.finishRethMemberLinkTail("xpf6871-absent0", virtMAC5103, &config.InterfaceConfig{})
+			// The return error is ignored here so this cell stays focused on
+			// lease-renewal cadence; #9946/#10915/#19474 cells cover the
+			// fail-closed verdicts.
+			_ = d.finishRethMemberLinkTail("xpf6871-absent0", virtMAC5103, &config.InterfaceConfig{})
 
 			if lc.renewCalls != tc.wantRenews {
 				t.Errorf("RenewLinkCycle calls = %d, want %d — %s.\n"+

@@ -32,7 +32,7 @@ const (
 	// This case is why a caller cannot simply run `-K` and interpret its error.
 	// On a NIC without the knob (virtio) `-K` fails "not supported", which is
 	// indistinguishable from a real refusal — so probing it would make a
-	// fail-closed gate red a VLAN parent that is not capable of the hazard.
+	// fail-closed gate red an XDP parent that is not capable of the hazard.
 	RxVlanOffloadAbsent RxVlanOffloadState = iota
 
 	// RxVlanOffloadOff: reported "off", including "off [fixed]". No tags are

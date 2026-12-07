@@ -423,10 +423,10 @@ func (m *Manager) refreshRxVlanAttachAdmissionLocked(
 		check = dataplane.EnsureRxVlanParsePreconditions
 	}
 	rxvlanErr, stagErr := check(name)
-	if stagErr != nil {
-		return false
-	}
-	return rxvlanErr == nil || !snapshotHasRxVlanChild(snap, ifindex, name)
+	// #19474: both C-tag (#5268/#10656) and S-tag (#10915) offloads fail
+	// attach closed on every XDP-adjudicated Ethernet parent, including plain
+	// ports without configured VLAN subinterfaces.
+	return rxvlanErr == nil && stagErr == nil
 }
 
 func (m *Manager) refreshAttachAdmission(snap *ConfigSnapshot, ifindex uint32, row, owner *InterfaceSnapshot) bool {
@@ -449,52 +449,6 @@ func refreshAttachParentLinuxName(ifindex uint32, row, owner *InterfaceSnapshot)
 		}
 	}
 	return ""
-}
-
-func snapshotHasRxVlanChild(snap *ConfigSnapshot, parentIfindex uint32, parentLinuxName string) bool {
-	if snap == nil {
-		return false
-	}
-	// The fresh snapshot may have had its configured VLAN child dropped by
-	// revalidation because the child netdev is absent. Compile scopes the
-	// C-tag failure from config, not from surviving rows; preserve that same
-	// authority here, including a RETH member whose VLAN units live on the
-	// logical parent.
-	if configHasRxVlanChildForParent(snap.Config, parentLinuxName) {
-		return true
-	}
-	for i := range snap.Interfaces {
-		row := &snap.Interfaces[i]
-		if row.VLANID <= 0 || row.ParentIfindex <= 0 {
-			continue
-		}
-		if uint32(row.ParentIfindex) == parentIfindex || row.ParentLinuxName == parentLinuxName {
-			return true
-		}
-	}
-	return false
-}
-
-func configHasRxVlanChildForParent(cfg *config.Config, parentLinuxName string) bool {
-	if cfg == nil || cfg.Interfaces.Interfaces == nil {
-		return false
-	}
-	for name, iface := range cfg.Interfaces.Interfaces {
-		if iface == nil || config.LinuxIfName(name) != parentLinuxName {
-			continue
-		}
-		if config.InterfaceHasVlanSubinterface(iface) ||
-			config.InterfaceHasVlanSubinterface(cfg.Interfaces.Interfaces[iface.RedundantParent]) {
-			return true
-		}
-	}
-	for reth, physical := range cfg.RethToPhysical() {
-		if config.LinuxIfName(physical) == parentLinuxName &&
-			config.InterfaceHasVlanSubinterface(cfg.Interfaces.Interfaces[reth]) {
-			return true
-		}
-	}
-	return false
 }
 
 // refreshStructuralAttachAdmission is the structural portion shared by the

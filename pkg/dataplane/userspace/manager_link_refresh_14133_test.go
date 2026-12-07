@@ -502,3 +502,48 @@ func TestRefreshAttachAdmissionUsesConfiguredVlanAfterChildDrop17736(t *testing.
 		})
 	}
 }
+
+// TestRefreshAttachAdmissionRefusesPlainParentCTagFailure19474 pins #19474:
+// a plain Ethernet parent (no VLAN units anywhere in config or snapshot) MUST
+// be refused attach admission when its C-tag rx-vlan-offload precondition
+// fails, while a plain parent whose precondition succeeds (e.g. virtio/absent
+// or off) is admitted.
+//
+// FAIL-ON-REVERT: gating C-tag refusal on snapshotHasRxVlanChild admits
+// ifindex 17 when no VLAN units exist.
+func TestRefreshAttachAdmissionRefusesPlainParentCTagFailure19474(t *testing.T) {
+	oldLookup := linkByNameFn
+	t.Cleanup(func() { linkByNameFn = oldLookup })
+	linkByNameFn = func(name string) (netlink.Link, error) {
+		return &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: name, EncapType: "ether"}}, nil
+	}
+
+	plainCfg := &config.Config{Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
+		"ge-0/0/0": {Name: "ge-0/0/0", Units: map[int]*config.InterfaceUnit{0: {Number: 0, VlanID: 0}}},
+		"ge-0/0/1": {Name: "ge-0/0/1", Units: map[int]*config.InterfaceUnit{0: {Number: 0, VlanID: 0}}},
+	}}}
+	snap := &ConfigSnapshot{
+		Config: plainCfg,
+		Interfaces: []InterfaceSnapshot{
+			{Name: "ge-0/0/0", LinuxName: "ge-0-0-0", Ifindex: 17, Zone: "trust"},
+			{Name: "ge-0/0/1", LinuxName: "ge-0-0-1", Ifindex: 29, Zone: "trust"},
+		},
+	}
+
+	m := New()
+	m.rxVlanPreconditionCheck = func(name string) (error, error) {
+		if name == "ge-0-0-0" {
+			return errors.New("C-tag offload cannot be disabled"), nil
+		}
+		return nil, nil
+	}
+	var attaches []int
+	m.attachInterfaceXDPHook = func(ifindex int, _ bool) error {
+		attaches = append(attaches, ifindex)
+		return nil
+	}
+	m.reconcileInterfaceAttachmentsForRefreshLocked(snap)
+	if len(attaches) != 1 || attaches[0] != 29 {
+		t.Fatalf("#19474: attaches = %v, want only healthy plain parent ifindex 29 (ifindex 17 must be refused on C-tag failure)", attaches)
+	}
+}

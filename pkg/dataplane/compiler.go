@@ -2047,66 +2047,35 @@ func parsePortRange(spec string) (uint16, uint16, error) {
 	return uint16(port), uint16(port), nil
 }
 
-// parentHasVlanSubinterface resolves cfgName in cfg and checks its configured
-// VLAN units. For physical RETH members it also checks the logical RETH parent,
-// where the VLAN units are configured. #5268 gates the fail-closed RX-VLAN
-// offload activation check on this.
+// rxVlanOffloadActivationError decides whether a failure to disable 802.1Q
+// C-tag RX-VLAN hardware offload on physName must FAIL ACTIVATION CLOSED
+// (#5268, #19474). Its scope is EVERY XDP-adjudicated Ethernet parent (matching
+// the S-tag twin rxVlanStagHwParseActivationError, #10915): there is no
+// VLAN-subinterface exemption.
 //
-// The predicate itself moved to pkg/config in #9946 because the post-link-cycle
-// re-disable in pkg/daemon must use the SAME scope — it holds an
-// *config.InterfaceConfig directly (the RETH's) and has no cfg/cfgName pair to
-// look up, so the shared half is the one that takes the interface.
-func parentHasVlanSubinterface(cfg *config.Config, cfgName string) bool {
-	if cfg == nil {
-		return false
-	}
-	ifCfg := cfg.Interfaces.Interfaces[cfgName]
-	if ifCfg == nil {
-		return false
-	}
-	if config.InterfaceHasVlanSubinterface(ifCfg) {
-		return true
-	}
-	// RETH VLAN units are configured on the logical parent, while the
-	// RX-VLAN offload is disabled on each physical member. Apply the same
-	// fail-closed check to the member's physical NIC.
-	if ifCfg.RedundantParent == "" {
-		return false
-	}
-	return config.InterfaceHasVlanSubinterface(
-		cfg.Interfaces.Interfaces[ifCfg.RedundantParent])
-}
-
-// rxVlanOffloadActivationError decides whether a failure to disable RX-VLAN
-// hardware offload on physName must FAIL ACTIVATION CLOSED (#5268). It returns
-// a non-nil error ONLY when `ensureErr != nil` AND the parent config interface
-// cfgName carries ≥1 configured 802.1Q VLAN subinterface.
+// Security rationale: the XDP dataplane derives 802.1Q tag identity SOLELY
+// from the in-frame tag. If a NIC's RX-VLAN offload strips the tag into
+// skb->vlan_tci (which XDP cannot read) and xpf cannot disable it, every
+// tagged frame parses as vlan_id=0 and:
+//   - on a VLAN-bearing parent, falls back to the physical parent ifindex and
+//     its untagged zone (cross-zone screen/policy bypass, #5268);
+//   - on a plain parent with no VLAN units, bypasses the #10656 unknown-VID
+//     drop (`unknown_ingress_vlan` only sees `vlan_id == 0`) and adjudicates
+//     as the port's untagged unit/zone (#19474).
 //
-// Security rationale: the XDP dataplane derives VLAN (security-domain) identity
-// SOLELY from the in-frame 802.1Q tag. If a NIC's RX-VLAN offload strips the tag
-// into skb->vlan_tci (which XDP cannot read) and xpf cannot disable it, every
-// tagged frame parses as vlan_id=0 and `resolve_ingress_logical_ifindex` falls
-// back to the PHYSICAL parent ifindex, which maps to the parent's / first
-// subinterface's zone — so untrusted VLAN traffic is classified into a TRUSTED
-// zone (a screen/policy bypass). Pre-#5268 this degraded to a single warning and
-// activation continued into shim attachment. Now it is an activation
-// precondition. A parent with no VLAN subinterfaces does not classify by tag, so
-// the offload state is irrelevant and the failure is tolerated (nil) — plain-
-// interface deploys and NICs that legitimately lack the offload knob are
+// NICs that legitimately lack the knob (absent/off/off-[fixed], e.g. virtio)
+// return nil from ensureRxVlanParsePreconditions without issuing `-K` and are
 // unaffected.
-func rxVlanOffloadActivationError(cfg *config.Config, cfgName, physName string, ensureErr error) error {
+func rxVlanOffloadActivationError(physName string, ensureErr error) error {
 	if ensureErr == nil {
 		return nil
 	}
-	if !parentHasVlanSubinterface(cfg, cfgName) {
-		return nil
-	}
 	return fmt.Errorf(
-		"interface %s carries configured VLAN subinterface(s) but RX-VLAN hardware "+
-			"offload could not be disabled (%w): XDP reads 802.1Q identity only from "+
-			"in-frame tags, so HW-stripped tagged traffic would fall back to the parent "+
-			"ifindex and be classified into the parent's zone (cross-zone security "+
-			"bypass) — failing activation closed",
+		"interface %s: RX-VLAN hardware offload could not be disabled (%w): XDP reads "+
+			"802.1Q identity only from in-frame tags, so HW-stripped tagged frames parse as "+
+			"vlan_id=0 and bypass both VLAN subinterface zone steering and the unknown-VID "+
+			"drop on plain ports (#10656), adjudicating as untagged traffic in the parent's "+
+			"zone — failing activation closed",
 		physName, ensureErr)
 }
 

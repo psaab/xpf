@@ -105,15 +105,40 @@ func (d *Daemon) runRxVlanAuditLinkSubscription(ctx context.Context, state *rxVl
 	return watch.runOne(ctx)
 }
 
-// rxVlanParentNames mirrors the compiler's physical-parent selection: a
-// VLAN-bearing RETH maps to this node's selected physical member, and a
-// physical member uses the RETH's effective VLAN units. Standalone VLAN trunks
-// remain their own parents.
+// rxVlanParentNames mirrors the compiler's physical-parent selection across
+// every XDP-adjudicated Ethernet parent on this node (#11446, #19474):
+//   - when security zones are configured, standalone and RETH parents are
+//     scoped to zoned surfaces (excluding DroppedEnforcementChild zones),
+//     plus active local cluster fabric members (LocalFabricMember);
+//   - when no security zones are configured (minimal/unit configs), enabled
+//     local RETHs, local fabric members, and standalone interfaces with an
+//     active unit are audited.
+//
+// Control-plane netdevs (fxp*, em*), non-zoned cluster ControlInterface,
+// loopbacks (lo/lo0 and dotted units), virtuals (irb, vlan, fab* overlays),
+// unimplemented 802.3ad LAGs (ae*, LAGParent), tunnels (interface/unit
+// tunnels and bound IPsec st* interfaces), administratively disabled parents,
+// and remote cluster node slots are excluded because they are never
+// XDP-adjudicated Ethernet parents on this node.
 func rxVlanParentNames(cfg *config.Config) []string {
-	if cfg == nil || cfg.Interfaces.Interfaces == nil {
+	if cfg == nil {
 		return nil
 	}
 	rethToPhysical := cfg.RethToPhysical()
+	hasZones := len(cfg.Security.Zones) > 0
+	zonedBases := zonedRxVlanParentBaseNames(cfg)
+	zonedLinux := make(map[string]bool, len(zonedBases))
+	for base := range zonedBases {
+		zonedLinux[config.LinuxIfName(base)] = true
+	}
+	declaredLinux := make(map[string]bool, len(cfg.Interfaces.Interfaces))
+	for name := range cfg.Interfaces.Interfaces {
+		declaredLinux[config.LinuxIfName(name)] = true
+	}
+	isZoned := func(n string) bool {
+		return zonedBases[n] || zonedLinux[config.LinuxIfName(n)]
+	}
+	controlParents := clusterControlParentNames(cfg)
 	parents := make(map[string]struct{})
 	add := func(name string) {
 		if name != "" {
@@ -125,7 +150,14 @@ func rxVlanParentNames(cfg *config.Config) []string {
 			continue
 		}
 		if physical, isReth := rethToPhysical[name]; isReth {
-			if config.InterfaceHasVlanSubinterface(iface) {
+			if iface.Disable {
+				continue
+			}
+			if hasZones && !isZoned(name) && !isZoned(physical) {
+				continue
+			}
+			memberCfg := cfg.Interfaces.Interfaces[physical]
+			if isAuditableRxVlanParent(cfg, physical, memberCfg, controlParents, zonedLinux) {
 				add(physical)
 			}
 			continue
@@ -135,8 +167,14 @@ func rxVlanParentNames(cfg *config.Config) []string {
 			if !local || physical != name {
 				continue
 			}
+			if hasZones && !isZoned(iface.RedundantParent) && !isZoned(name) {
+				continue
+			}
 			reth := cfg.Interfaces.Interfaces[iface.RedundantParent]
-			if config.InterfaceHasVlanSubinterface(reth) {
+			if reth != nil && reth.Disable {
+				continue
+			}
+			if isAuditableRxVlanParent(cfg, name, iface, controlParents, zonedLinux) {
 				add(name)
 			}
 			continue
@@ -144,8 +182,36 @@ func rxVlanParentNames(cfg *config.Config) []string {
 		if iface.RedundancyGroup != 0 || strings.HasPrefix(name, "reth") {
 			continue
 		}
-		if config.InterfaceHasVlanSubinterface(iface) {
-			add(name)
+		if strings.HasPrefix(name, "fab") || iface.LocalFabricMember != "" {
+			if !iface.Disable && iface.LocalFabricMember != "" {
+				memberCfg := cfg.Interfaces.Interfaces[iface.LocalFabricMember]
+				if isAuditableRxVlanParent(cfg, iface.LocalFabricMember, memberCfg, controlParents, zonedLinux) {
+					add(iface.LocalFabricMember)
+				}
+			}
+			continue
+		}
+		if !isAuditableRxVlanParent(cfg, name, iface, controlParents, zonedLinux) {
+			continue
+		}
+		if hasZones {
+			if !isZoned(name) {
+				continue
+			}
+		} else if !interfaceHasActiveAuditUnit(iface) {
+			continue
+		}
+		add(name)
+	}
+	for base := range zonedBases {
+		if _, declared := cfg.Interfaces.Interfaces[base]; declared || declaredLinux[config.LinuxIfName(base)] {
+			continue
+		}
+		if strings.HasPrefix(base, "reth") || strings.HasPrefix(base, "fab") {
+			continue
+		}
+		if isAuditableRxVlanParent(cfg, base, nil, controlParents, zonedLinux) {
+			add(base)
 		}
 	}
 	out := make([]string, 0, len(parents))
@@ -154,6 +220,176 @@ func rxVlanParentNames(cfg *config.Config) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func zonedRxVlanParentBaseNames(cfg *config.Config) map[string]bool {
+	if cfg == nil || len(cfg.Security.Zones) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, zone := range cfg.Security.Zones {
+		if zone == nil || zone.DroppedEnforcementChild {
+			continue
+		}
+		for _, ref := range zone.Interfaces {
+			if ref == "" {
+				continue
+			}
+			if _, isSecureTunnel := cfg.SecureTunnelNetdevForRef(ref); isSecureTunnel {
+				continue
+			}
+			if cfg.Interfaces.Interfaces != nil {
+				if _, exact := cfg.Interfaces.Interfaces[ref]; exact {
+					out[ref] = true
+					continue
+				}
+			}
+			base, _, _ := config.SplitIfaceRef(ref)
+			if base != "" {
+				out[base] = true
+			}
+		}
+	}
+	return out
+}
+
+func clusterControlParentNames(cfg *config.Config) map[string]bool {
+	if cfg == nil || cfg.Chassis.Cluster == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(cfg.Chassis.Cluster.ControlInterface)
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		out[s] = true
+		out[config.LinuxIfName(s)] = true
+	}
+	add(raw)
+	if base, _, hasSuffix := config.SplitIfaceRef(raw); hasSuffix && base != "" {
+		add(base)
+	}
+	if resolved := cfg.ResolveKernelIfName(raw); resolved != "" {
+		add(resolved)
+		if base, _, hasSuffix := config.SplitIfaceRef(resolved); hasSuffix && base != "" {
+			add(base)
+		}
+	}
+	return out
+}
+
+func isUnimplementedAEName(name string) bool {
+	base, _, _ := config.SplitIfaceRef(name)
+	if !strings.HasPrefix(base, "ae") || len(base) <= 2 {
+		return false
+	}
+	for i := 2; i < len(base); i++ {
+		if base[i] < '0' || base[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func interfaceHasActiveAuditUnit(iface *config.InterfaceConfig) bool {
+	if iface == nil {
+		return false
+	}
+	for _, unit := range iface.Units {
+		if unit != nil && !unit.Disable {
+			return true
+		}
+	}
+	return false
+}
+
+func interfaceAllUnitsAreTunnels(iface *config.InterfaceConfig) bool {
+	if iface == nil || len(iface.Units) == 0 {
+		return false
+	}
+	seenEnabled := false
+	for _, unit := range iface.Units {
+		if unit == nil || unit.Disable {
+			continue
+		}
+		seenEnabled = true
+		if unit.Tunnel == nil {
+			return false
+		}
+	}
+	return seenEnabled
+}
+
+func interfaceAllUnitsAreBoundSecureTunnels(cfg *config.Config, name string, iface *config.InterfaceConfig) bool {
+	if cfg == nil || iface == nil || len(iface.Units) == 0 {
+		return false
+	}
+	seenEnabled := false
+	for _, unit := range iface.Units {
+		if unit == nil || unit.Disable {
+			continue
+		}
+		seenEnabled = true
+		if _, bound := cfg.SecureTunnelNetdevForRef(fmt.Sprintf("%s.%d", name, unit.Number)); !bound {
+			return false
+		}
+	}
+	return seenEnabled
+}
+
+func isAuditableRxVlanParent(
+	cfg *config.Config,
+	name string,
+	iface *config.InterfaceConfig,
+	controlParents map[string]bool,
+	zonedLinux map[string]bool,
+) bool {
+	if name == "" {
+		return false
+	}
+	if iface != nil && iface.Disable {
+		return false
+	}
+	if _, isControlPlane := config.ControlPlaneNetdevNameClass(name); isControlPlane {
+		return false
+	}
+	if controlParents[name] || controlParents[config.LinuxIfName(name)] {
+		if !zonedLinux[config.LinuxIfName(name)] {
+			return false
+		}
+	}
+	if name == "lo0" || name == "lo" || strings.HasPrefix(name, "lo0.") || strings.HasPrefix(name, "lo.") ||
+		name == "irb" || strings.HasPrefix(name, "irb.") ||
+		name == "vlan" || strings.HasPrefix(name, "vlan.") ||
+		strings.HasPrefix(name, "fab") || isUnimplementedAEName(name) {
+		return false
+	}
+	if cfg != nil {
+		if cfg.Chassis.Cluster != nil {
+			if slot := config.InterfaceSlot(name); slot >= 0 && config.SlotToNodeID(slot) != cfg.Chassis.Cluster.NodeID {
+				return false
+			}
+		}
+		if _, isSecureTunnel := cfg.SecureTunnelNetdevForRef(name); isSecureTunnel {
+			return false
+		}
+		if interfaceAllUnitsAreBoundSecureTunnels(cfg, name, iface) {
+			return false
+		}
+	}
+	if iface != nil {
+		if iface.LAGParent != "" || iface.AggregatedEtherOpts != nil {
+			return false
+		}
+		if iface.Tunnel != nil || interfaceAllUnitsAreTunnels(iface) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *Daemon) rxVlanAuditParents(ctx context.Context) ([]string, error) {
@@ -199,7 +435,7 @@ func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rx
 		}
 		link, err := rxVlanAuditLinkByName(parent)
 		if err != nil {
-			slog.Warn("rxvlan audit: configured VLAN parent is not present", "iface", parent, "err", err)
+			slog.Warn("rxvlan audit: configured XDP parent is not present", "iface", parent, "err", err)
 			if state.transitSuppressed {
 				allSafe = false
 			}
@@ -210,6 +446,11 @@ func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rx
 			auditErr = errors.Join(auditErr,
 				fmt.Errorf("rxvlan audit: %s has no valid link index", parent))
 			allSafe = false
+			continue
+		}
+		// Skip netdevs affirmatively known to use non-Ethernet framing
+		// (loopback, TUN/xfrm, GRE, IPIP, SIT): they never receive the XDP shim.
+		if attrs.EncapType != "" && attrs.EncapType != "ether" {
 			continue
 		}
 		if state.transitSuppressed && attrs.Flags&net.FlagUp == 0 {
@@ -254,7 +495,7 @@ func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rx
 
 		if alreadyQuarantined {
 			allSafe = false
-			slog.Error("rxvlan offload remains enabled on an already quarantined VLAN parent",
+			slog.Error("rxvlan offload remains enabled on an already quarantined XDP parent",
 				"iface", parent, "query_err", queryErr, "disable_err", disableErr)
 			auditErr = errors.Join(auditErr,
 				fmt.Errorf("rxvlan parent %s: disable failed: %w", parent, disableErr))
@@ -270,12 +511,12 @@ func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rx
 			if state.transitSuppressed {
 				allSafe = false
 			}
-			slog.Error("rxvlan offload could not be disabled; VLAN parent bind quarantined",
+			slog.Error("rxvlan offload could not be disabled; XDP parent bind quarantined",
 				"iface", parent, "query_err", queryErr, "disable_err", disableErr,
 				"quarantine_err", quarantineErr)
 		} else {
 			allSafe = false
-			slog.Error("rxvlan offload could not be disabled and VLAN parent bind is not quarantined",
+			slog.Error("rxvlan offload could not be disabled and XDP parent bind is not quarantined",
 				"iface", parent, "query_err", queryErr, "disable_err", disableErr,
 				"quarantine_err", quarantineErr)
 		}
@@ -329,6 +570,9 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 	attrs := link.Attrs()
 	if attrs == nil || attrs.Index <= 0 {
 		return false, fmt.Errorf("rxvlan quarantine: %s has no valid link index", parent)
+	}
+	if attrs.EncapType != "" && attrs.EncapType != "ether" {
+		return false, nil
 	}
 	if !d.shouldManageTransitGate() {
 		return false, errors.New("rxvlan quarantine: daemon does not own the transit gate")
@@ -473,7 +717,7 @@ func rxVlanXDPAttached(provider any, ifindex int) (bool, bool) {
 	return false, true
 }
 
-// retainRxVlanAppliedParents records which physical VLAN parents can still be
+// retainRxVlanAppliedParents records which physical XDP parents can still be
 // governed by the dataplane. Failed/deferred replacements retain both sides;
 // only a complete apply drops parents from the previous accepted snapshot.
 func (d *Daemon) retainRxVlanAppliedParents(cfg *config.Config, complete bool) {

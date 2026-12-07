@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -83,8 +84,9 @@ func vlanCarryingReth9946() *config.InterfaceConfig {
 	}
 }
 
-// plainReth9946 carries no 802.1Q units, so it does not classify by tag and the
-// offload state is irrelevant to it.
+// plainReth9946 carries no 802.1Q units; since #10656/#19474 it still enforces
+// unknown-VID drops via in-frame C-tags, so an undisableable rx-vlan-offload
+// fails closed here too.
 func plainReth9946() *config.InterfaceConfig {
 	return &config.InterfaceConfig{
 		Units: map[int]*config.InterfaceUnit{0: {}},
@@ -120,24 +122,149 @@ func TestPostCycleRxVlanFailureFailsTheApply_9946(t *testing.T) {
 	}
 }
 
-// POSITIVE CONTROL, same run, same failure: a RETH with no 802.1Q units does not
-// classify by tag, so the identical ethtool failure must stay tolerated.
+// #19474 FAIL-ON-REVERT: a PLAIN RETH (no configured 802.1Q units) whose
+// member NIC reports rx-vlan-offload ON and whose post-cycle re-disable fails
+// MUST ALSO fail the apply — otherwise HW tag stripping defeats the #10656
+// unknown-VID drop on plain ports.
 //
-// Without this cell the fix is indistinguishable from "fail every commit whose
-// ethtool call errors", which would red plain-parent deploys and every NIC that
-// legitimately lacks the knob. This is the scope #5268's own gate uses
-// (rxVlanOffloadActivationError returns nil unless the parent carries VLAN
-// subinterfaces) and the post-cycle fault must not exceed it.
-func TestPostCycleRxVlanFailureIsToleratedOnAPlainParent_9946(t *testing.T) {
-	const iface = "xpf9946-plain"
-	d := &Daemon{}
-	stubRxVlanSeams9946(t, iface, []byte("rx-vlan-offload: on\n"), nil, errRxVlan9946)
+// POSITIVE CONTROLS in the same test verify that a plain RETH on a NIC without
+// the knob (absent/virtio), already off / off-[fixed], or whose `-K` succeeds
+// still passes without error.
+func TestPostCycleRxVlanFailureFailsPlainParent_19474(t *testing.T) {
+	t.Run("on and disable fails on plain RETH fails apply", func(t *testing.T) {
+		const iface = "xpf19474-plain"
+		d, lc := newAbortRecoveryDaemon(nil)
+		stubRxVlanSeams9946(t, iface, []byte("rx-vlan-offload: on\n"), nil, errRxVlan9946)
 
-	if err := d.finishRethMemberLinkTail(iface, net.HardwareAddr{2, 0xbf, 0x72, 1, 2, 3}, plainReth9946()); err != nil {
-		t.Fatalf("#9946: a RETH with no configured VLAN units must tolerate the same "+
-			"ethtool failure — it does not classify by in-frame tag, so the offload "+
-			"state cannot misroute anything. Got: %v", err)
-	}
+		err := d.finishRethMemberLinkTail(iface, net.HardwareAddr{2, 0xbf, 0x72, 1, 2, 3}, plainReth9946())
+		if err == nil {
+			t.Fatal("#19474: a plain RETH whose post-cycle `ethtool -K rxvlan off` fails MUST fail the apply closed")
+		}
+		if !errors.Is(err, errRxVlan9946) || !strings.Contains(err.Error(), iface) {
+			t.Fatalf("returned error must wrap cause and name %s; got: %v", iface, err)
+		}
+		if lc.renewCalls != 2 {
+			t.Fatalf("plain RETH rxvlan failure must not skip the rest of the tail; RenewLinkCycle calls = %d, want 2", lc.renewCalls)
+		}
+	})
+
+	t.Run("absent, off, off-fixed, and successful disable on plain RETH pass", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			kOut      string
+			wantDashK bool
+		}{
+			{name: "absent virtio", kOut: "Features for xpf19474:\nrx-checksumming: on\n", wantDashK: false},
+			{name: "already off", kOut: "rx-vlan-offload: off\n", wantDashK: false},
+			{name: "off fixed", kOut: "rx-vlan-offload: off [fixed]\n", wantDashK: false},
+			{name: "on disabled ok", kOut: "rx-vlan-offload: on\n", wantDashK: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const iface = "xpf19474-plain-ok"
+				d := &Daemon{}
+				calls := stubRxVlanSeams9946(t, iface, []byte(tc.kOut), nil, nil)
+				if err := d.finishRethMemberLinkTail(iface, net.HardwareAddr{2, 0xbf, 0x72, 1, 2, 3}, plainReth9946()); err != nil {
+					t.Fatalf("plain RETH %s must succeed, got: %v", tc.name, err)
+				}
+				sawDashK := false
+				for _, c := range *calls {
+					if c.name == "ethtool" && len(c.args) > 0 && c.args[0] == "-K" {
+						sawDashK = true
+					}
+				}
+				if sawDashK != tc.wantDashK {
+					t.Fatalf("sawDashK = %v, want %v (calls=%v)", sawDashK, tc.wantDashK, *calls)
+				}
+			})
+		}
+	})
+
+	t.Run("disabled RETH, disabled member, and control-plane member skip ethtool and renew lease", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			iface   string
+			cfg     *config.Config
+			rethCfg *config.InterfaceConfig
+		}{
+			{
+				name:    "disabled logical RETH",
+				iface:   "ge-0-0-1",
+				rethCfg: &config.InterfaceConfig{Disable: true, Units: map[int]*config.InterfaceUnit{0: {}}},
+			},
+			{
+				name:  "disabled physical member",
+				iface: "ge-0-0-1",
+				cfg: &config.Config{Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
+					"ge-0/0/1": {Name: "ge-0/0/1", Disable: true, RedundantParent: "reth0"},
+				}}},
+				rethCfg: plainReth9946(),
+			},
+			{
+				name:    "control-plane em0 member",
+				iface:   "em0",
+				rethCfg: plainReth9946(),
+			},
+			{
+				name:    "control-plane fxp0 member",
+				iface:   "fxp0",
+				rethCfg: plainReth9946(),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, lc := newAbortRecoveryDaemon(nil)
+				calls := stubRxVlanSeams9946(t, tc.iface, []byte("rx-vlan-offload: on\n"), nil, errRxVlan9946)
+				if err := d.finishRethMemberLinkTailWithConfig(tc.cfg, tc.iface, net.HardwareAddr{2, 0xbf, 0x72, 1, 2, 3}, tc.rethCfg); err != nil {
+					t.Fatalf("%s must not fail apply, got %v", tc.name, err)
+				}
+				for _, c := range *calls {
+					if c.name == "ethtool" {
+						t.Fatalf("%s must not invoke ethtool, got calls %v", tc.name, *calls)
+					}
+				}
+				if lc.renewCalls != 1 {
+					t.Fatalf("%s must preserve final tail lease renewal; renewCalls = %d, want 1", tc.name, lc.renewCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("absent RETH member skips fail-closed without ethtool while non-absence lookup error still fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			linkErr  error
+			wantFail bool
+		}{
+			{name: "LinkNotFoundError", linkErr: netlink.LinkNotFoundError{}, wantFail: false},
+			{name: "ENODEV", linkErr: unix.ENODEV, wantFail: false},
+			{name: "transient EPERM lookup failure", linkErr: unix.EPERM, wantFail: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const iface = "xpf19474-absent"
+				d, lc := newAbortRecoveryDaemon(nil)
+				calls := stubRxVlanSeams9946(t, iface, nil, errors.New("ethtool -k failed"), errRxVlan9946)
+				rethParentLinkByName = func(string) (netlink.Link, error) { return nil, tc.linkErr }
+				err := d.finishRethMemberLinkTail(iface, net.HardwareAddr{2, 0xbf, 0x72, 1, 2, 3}, plainReth9946())
+				if tc.wantFail {
+					if err == nil {
+						t.Fatalf("%s: expected fail-closed error, got nil", tc.name)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("%s: absent RETH member must not fail apply closed, got %v", tc.name, err)
+				}
+				for _, c := range *calls {
+					if c.name == "ethtool" {
+						t.Fatalf("%s: absent member must skip ethtool, got %v", tc.name, *calls)
+					}
+				}
+				if lc.renewCalls != 1 {
+					t.Fatalf("%s: final tail lease renewal must still run; renewCalls = %d, want 1", tc.name, lc.renewCalls)
+				}
+			})
+		}
+	})
 }
 
 // A NIC that does not have the feature at all (virtio) must not be probed with

@@ -1,15 +1,17 @@
 package dataplane
 
-// #5268 (High, security): a non-fatal ensureRxVlanOff failure let HW-stripped
-// 802.1Q traffic bypass zone classification. The XDP dataplane derives VLAN
-// (security-domain) identity SOLELY from the in-frame tag; if a NIC's RX-VLAN
-// offload strips the tag into skb->vlan_tci (unreadable by XDP) and xpf cannot
-// disable it, tagged frames parse as vlan_id=0 and fall back to the parent
-// ifindex → the parent's / first-subinterface's zone → untrusted VLAN traffic
-// classified into a TRUSTED zone. The fix makes RX-VLAN-offload-disable an
-// activation precondition — but ONLY for a parent that carries configured VLAN
-// subinterfaces (a plain parent, or a NIC that legitimately lacks the offload
-// knob when no VLANs are present, is unaffected).
+// #5268 (High, security) / #19474: a non-fatal ensureRxVlanOff failure let
+// HW-stripped 802.1Q traffic bypass both VLAN subinterface zone classification
+// (#5268) and the #10656 unknown-VID drop on plain unit-less ports (#19474).
+// The XDP dataplane derives VLAN (security-domain) identity SOLELY from the
+// in-frame tag; if a NIC's RX-VLAN offload strips the tag into skb->vlan_tci
+// (unreadable by XDP) and xpf cannot disable it, tagged frames parse as
+// vlan_id=0 and fall back to the parent ifindex → the parent's untagged zone.
+// RX-VLAN-offload-disable is therefore an activation precondition on EVERY
+// XDP-adjudicated Ethernet parent (plain or VLAN-bearing), while NICs that
+// legitimately lack the knob (absent/off/off-[fixed], e.g. virtio) and
+// non-XDP surfaces (disabled, control-plane fxp*/em*, tunnels, loopback) are
+// unaffected.
 
 import (
 	"errors"
@@ -18,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/vishvananda/netlink"
 )
 
 // mockEthtool substitutes the package `runEthtool` for the duration of the test.
@@ -37,22 +40,6 @@ func newRxVlanResult() *CompileResult {
 func ensureRxVlanForTest(r *CompileResult, iface string) error {
 	rxvlanErr, _ := r.ensureRxVlanParsePreconditions(iface)
 	return rxvlanErr
-}
-
-func cfgWithVlanSubif() *config.Config {
-	return &config.Config{
-		Interfaces: config.InterfacesConfig{
-			Interfaces: map[string]*config.InterfaceConfig{
-				"ge-0-0-0": {
-					Name: "ge-0-0-0",
-					Units: map[int]*config.InterfaceUnit{
-						0:  {Number: 0, VlanID: 0},
-						50: {Number: 50, VlanID: 50},
-					},
-				},
-			},
-		},
-	}
 }
 
 func cfgPlainParent() *config.Config {
@@ -164,69 +151,33 @@ func TestEnsureRxVlanOffCachedShortCircuits_5268(t *testing.T) {
 	}
 }
 
-// ---- parentHasVlanSubinterface (#5268 gate input) -------------------------
+// ---- #19474: activation gate covers every XDP-adjudicated Ethernet parent --
 
-func TestParentHasVlanSubinterface_5268(t *testing.T) {
-	if !parentHasVlanSubinterface(cfgWithVlanSubif(), "ge-0-0-0") {
-		t.Fatal("a config with a VlanID>0 unit must report a VLAN subinterface")
+func TestRxVlanActivationErrorAppliesToEveryParent_19474(t *testing.T) {
+	if err := rxVlanOffloadActivationError("ge-0-0-0", nil); err != nil {
+		t.Fatalf("nil ensure error must not fail activation, got %v", err)
 	}
-	if parentHasVlanSubinterface(cfgPlainParent(), "ge-0-0-0") {
-		t.Fatal("a config with only VlanID==0 units must NOT report a VLAN subinterface")
+	cause := errors.New("ethtool failed")
+	err := rxVlanOffloadActivationError("ge-0-0-0", cause)
+	if err == nil {
+		t.Fatal("#19474: undisableable rx-vlan-offload MUST fail activation closed regardless of VLAN subinterfaces")
 	}
-	if parentHasVlanSubinterface(cfgWithVlanSubif(), "ge-0-0-9") {
-		t.Fatal("an unknown interface name must report no VLAN subinterface")
+	if !errors.Is(err, cause) {
+		t.Fatalf("activation error %v must wrap cause %v", err, cause)
 	}
-	if parentHasVlanSubinterface(nil, "ge-0-0-0") {
-		t.Fatal("nil config must report no VLAN subinterface")
+	if !strings.Contains(err.Error(), "RX-VLAN hardware offload could not be disabled") {
+		t.Fatalf("activation error missing expected diagnostic substring: %v", err)
 	}
 }
 
-// ---- #13166 (D4-08): RETH member must follow RedundantParent ---------------
+// ---- THE FAIL-ON-REVERT: activation gate (#5268 / #19474) -----------------
 
-func cfgRethMemberVlanSubif(memberVlan, rethVlan bool) *config.Config {
-	memberUnits := map[int]*config.InterfaceUnit{0: {Number: 0, VlanID: 0}}
-	if memberVlan {
-		memberUnits[50] = &config.InterfaceUnit{Number: 50, VlanID: 50}
-	}
-	rethUnits := map[int]*config.InterfaceUnit{0: {Number: 0, VlanID: 0}}
-	if rethVlan {
-		rethUnits[100] = &config.InterfaceUnit{Number: 100, VlanID: 100}
-	}
-	return &config.Config{Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
-		"ge-0/0/0": {Name: "ge-0/0/0", RedundantParent: "reth0", Units: memberUnits},
-		"reth0":    {Name: "reth0", VlanTagging: true, RedundancyGroup: 1, Units: rethUnits},
-	}}}
-}
-
-func TestParentHasVlanSubinterfaceRethMember_13166(t *testing.T) {
-	cfg := cfgRethMemberVlanSubif(false, true)
-	if !parentHasVlanSubinterface(cfg, "ge-0/0/0") {
-		t.Fatal("#13166: RETH member must inherit reth0 VLAN subinterfaces via RedundantParent")
-	}
-	if !parentHasVlanSubinterface(cfg, "reth0") {
-		t.Fatal("positive control: reth0 itself carries a VLAN subinterface")
-	}
-	if err := rxVlanOffloadActivationError(cfg, "ge-0/0/0", "ge-0-0-0", errors.New("ethtool failed")); err == nil {
-		t.Fatal("#13166: RETH member with reth VLAN subinterface and undisableable rxvlan MUST fail activation closed")
-	}
-	plain := cfgRethMemberVlanSubif(false, false)
-	if parentHasVlanSubinterface(plain, "ge-0/0/0") {
-		t.Fatal("#13166: plain RETH member with no VLAN units anywhere must NOT report a VLAN subinterface")
-	}
-	if err := rxVlanOffloadActivationError(plain, "ge-0/0/0", "ge-0-0-0", errors.New("ethtool failed")); err != nil {
-		t.Fatalf("#13166: plain RETH member must NOT fail activation, got %v", err)
-	}
-}
-
-// ---- THE FAIL-ON-REVERT: activation gate (#5268) --------------------------
-
-// FAIL-ON-REVERT: a parent that carries a configured VLAN subinterface whose
-// RX-VLAN offload could NOT be disabled MUST fail activation closed
-// (rxVlanOffloadActivationError returns a non-nil error, which the compile path
-// at compiler_iface.go returns). The `ensureErr` is produced by the REAL
-// ensureRxVlanOff over a mocked ethtool that reports the offload ON and fails
-// the disable. Reverting the fix (gate returns nil / warn-and-continue) makes
-// the assertion RED.
+// FAIL-ON-REVERT: a parent whose RX-VLAN offload could NOT be disabled MUST
+// fail activation closed (rxVlanOffloadActivationError returns a non-nil error,
+// which the compile path at compiler_iface.go returns). The `ensureErr` is
+// produced by the REAL ensureRxVlanParsePreconditions over a mocked ethtool
+// that reports the offload ON and fails the disable. Reverting the fix (gate
+// returns nil / warn-and-continue) makes the assertion RED.
 func TestRxVlanFailClosedOnVlanParent_5268(t *testing.T) {
 	mockEthtool(t, func(args ...string) ([]byte, error) {
 		switch args[0] {
@@ -241,31 +192,217 @@ func TestRxVlanFailClosedOnVlanParent_5268(t *testing.T) {
 	if ensureErr == nil {
 		t.Fatal("precondition: combined check must return a C-tag error for an ON-and-undisable-able offload")
 	}
-	if err := rxVlanOffloadActivationError(cfgWithVlanSubif(), "ge-0-0-0", "ge-0-0-0", ensureErr); err == nil {
-		t.Fatal("#5268: a VLAN-subinterface parent whose rxvlan offload cannot be disabled MUST fail activation closed")
+	if err := rxVlanOffloadActivationError("ge-0-0-0", ensureErr); err == nil {
+		t.Fatal("#5268: a parent whose rxvlan offload cannot be disabled MUST fail activation closed")
 	}
 }
 
-// NEGATIVE SCOPE: a PLAIN parent (no configured VLAN subinterfaces) whose
-// rxvlan disable fails must STILL succeed — the offload state is irrelevant when
-// no tag-based zone classification is in use. Stays GREEN on revert.
-func TestRxVlanTolerantOnPlainParent_5268(t *testing.T) {
+// #19474 FAIL-ON-REVERT: a PLAIN parent (no configured VLAN subinterfaces)
+// whose rxvlan disable fails MUST ALSO fail activation closed — otherwise HW
+// tag stripping defeats the #10656 unknown-VID drop on unit-less ports.
+func TestRxVlanFailClosedWiredIntoCompileOnPlainParent_19474(t *testing.T) {
 	mockEthtool(t, func(args ...string) ([]byte, error) {
 		switch args[0] {
 		case "-k":
-			return []byte("rx-vlan-offload: on\n"), nil
+			return []byte("rx-vlan-offload: on\nrx-vlan-stag-hw-parse: off\n"), nil
 		case "-K":
-			return []byte("not supported"), errors.New("exit status 1")
+			if len(args) == 4 && args[2] == "rxvlan" {
+				return []byte("not supported"), errors.New("ethtool refused C-tag disable")
+			}
 		}
-		return nil, errors.New("unexpected")
+		return nil, errors.New("unexpected ethtool " + args[0])
 	})
-	ensureErr := ensureRxVlanForTest(newRxVlanResult(), "ge-0-0-0")
-	if ensureErr == nil {
-		t.Fatal("precondition: combined check must return a C-tag error here too")
+
+	cfg := cfgPlainParent()
+	cfg.Interfaces.Interfaces["ge-0-0-1"] = &config.InterfaceConfig{
+		Name:  "ge-0-0-1",
+		Units: map[int]*config.InterfaceUnit{0: {Number: 0, VlanID: 0}},
 	}
-	if err := rxVlanOffloadActivationError(cfgPlainParent(), "ge-0-0-0", "ge-0-0-0", ensureErr); err != nil {
-		t.Fatalf("#5268 negative scope: a plain parent must NOT fail activation on a rxvlan disable failure, got %v", err)
+	cfg.Security.Zones = map[string]*config.ZoneConfig{
+		"trust": {Interfaces: []string{"ge-0-0-0.0", "ge-0-0-1.0"}},
 	}
+
+	result := &CompileResult{
+		ZoneIDs:             map[string]uint32{"trust": 1},
+		screenIDs:           make(map[string]uint16),
+		rxTagStripOffCache:  make(map[string]bool),
+		ifCache:             make(map[string]*net.Interface),
+		ethtoolApplied:      make(map[string]bool),
+		genericXDPIfindexes: make(map[int]bool),
+	}
+	result.ifCache["ge-0-0-0"] = &net.Interface{Index: 4242, Name: "ge-0-0-0"}
+	result.ifCache["ge-0-0-1"] = &net.Interface{Index: 4243, Name: "ge-0-0-1"}
+
+	err := compileZones(compileRxVlanTestDP{stopIfindex: 4243}, cfg, result)
+	if err == nil || !strings.Contains(err.Error(), "RX-VLAN hardware offload could not be disabled") {
+		t.Fatalf("#19474: compileZones MUST fail closed on C-tag disable failure for a plain parent; got %v", err)
+	}
+}
+
+// #19474 POSITIVE CONTROLS:
+//   - a plain parent on a virtio/absent, plain off, or off-[fixed] NIC does
+//     NOT trigger -K and does NOT fail activation;
+//   - non-XDP surfaces (administratively disabled, control-plane fxp*/em*,
+//     tunnel, loopback, IPsec-bound st0, and affirmatively non-Ethernet
+//     netdevs) skip ethtool entirely (0 invocations) and do NOT fail
+//     activation.
+func TestRxVlanPlainParentPositiveControlsAndExemptions_19474(t *testing.T) {
+	t.Run("virtio absent, plain off, and off-fixed plain parent pass without -K", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			out  string
+		}{
+			{name: "absent", out: "Features for ge-0-0-0:\ntx-checksumming: on\n"},
+			{name: "plain off", out: "Features for ge-0-0-0:\nrx-vlan-offload: off\n"},
+			{name: "off fixed", out: "Features for ge-0-0-0:\nrx-vlan-offload: off [fixed]\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mockEthtool(t, func(args ...string) ([]byte, error) {
+					if args[0] == "-k" {
+						return []byte(tc.out), nil
+					}
+					t.Fatalf("must not call ethtool %v for %s", args, tc.name)
+					return nil, nil
+				})
+				cfg := cfgPlainParent()
+				cfg.Interfaces.Interfaces["ge-0-0-1"] = &config.InterfaceConfig{
+					Name:  "ge-0-0-1",
+					Units: map[int]*config.InterfaceUnit{0: {Number: 0, VlanID: 0}},
+				}
+				cfg.Security.Zones = map[string]*config.ZoneConfig{
+					"trust": {Interfaces: []string{"ge-0-0-0.0", "ge-0-0-1.0"}},
+				}
+				result := &CompileResult{
+					ZoneIDs:             map[string]uint32{"trust": 1},
+					screenIDs:           make(map[string]uint16),
+					rxTagStripOffCache:  make(map[string]bool),
+					ifCache:             make(map[string]*net.Interface),
+					ethtoolApplied:      make(map[string]bool),
+					genericXDPIfindexes: make(map[int]bool),
+				}
+				result.ifCache["ge-0-0-0"] = &net.Interface{Index: 4242, Name: "ge-0-0-0"}
+				result.ifCache["ge-0-0-1"] = &net.Interface{Index: 4243, Name: "ge-0-0-1"}
+				err := compileZones(compileRxVlanTestDP{stopIfindex: 4243}, cfg, result)
+				if !errors.Is(err, errCompileStopBeforeReconcile) {
+					t.Fatalf("virtio/%s plain parent must pass the C-tag gate and reach guard; got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("disabled, control-plane, tunnel, loopback, bound st0, and non-Ethernet surfaces skip ethtool", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			cfgName string
+			phys    string
+			encap   string
+			bindVPN string
+			iface   *config.InterfaceConfig
+		}{
+			{
+				name:    "admin disabled",
+				cfgName: "ge-0-0-0",
+				phys:    "ge-0-0-0",
+				encap:   "ether",
+				iface:   &config.InterfaceConfig{Name: "ge-0-0-0", Disable: true, Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			},
+			{
+				name:    "control-plane em0",
+				cfgName: "em0",
+				phys:    "em0",
+				encap:   "ether",
+				iface:   &config.InterfaceConfig{Name: "em0", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			},
+			{
+				name:    "control-plane fxp0",
+				cfgName: "fxp0",
+				phys:    "fxp0",
+				encap:   "ether",
+				iface:   &config.InterfaceConfig{Name: "fxp0", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			},
+			{
+				name:    "tunnel",
+				cfgName: "gr-0-0-0",
+				phys:    "gr-0-0-0",
+				encap:   "gre",
+				iface:   &config.InterfaceConfig{Name: "gr-0-0-0", Tunnel: &config.TunnelConfig{Mode: "gre"}, Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			},
+			{
+				name:    "loopback",
+				cfgName: "lo0",
+				phys:    "lo",
+				encap:   "loopback",
+				iface:   &config.InterfaceConfig{Name: "lo0", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			},
+			{
+				name:    "bound IPsec st0",
+				cfgName: "st0",
+				phys:    "st0",
+				encap:   "ether",
+				bindVPN: "st0.0",
+				iface:   &config.InterfaceConfig{Name: "st0", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			},
+			{
+				name:    "non-Ethernet netdev",
+				cfgName: "ge-0-0-0",
+				phys:    "ge-0-0-0",
+				encap:   "none",
+				iface:   &config.InterfaceConfig{Name: "ge-0-0-0", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ethtoolCalls := 0
+				mockEthtool(t, func(args ...string) ([]byte, error) {
+					ethtoolCalls++
+					t.Fatalf("exempt surface %s must not invoke ethtool %v", tc.name, args)
+					return nil, nil
+				})
+				origUp, origDown := zoneLinkSetUpSeam, zoneLinkSetDownSeam
+				zoneLinkSetUpSeam = func(netlink.Link) error { return nil }
+				zoneLinkSetDownSeam = func(netlink.Link) error { return nil }
+				t.Cleanup(func() {
+					zoneLinkSetUpSeam = origUp
+					zoneLinkSetDownSeam = origDown
+				})
+				cfg := &config.Config{
+					Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
+						tc.cfgName: tc.iface,
+						"ge-0-0-1": {Name: "ge-0-0-1", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+					}},
+					Security: config.SecurityConfig{Zones: map[string]*config.ZoneConfig{
+						"trust": {Interfaces: []string{tc.cfgName + ".0", "ge-0-0-1.0"}},
+					}},
+				}
+				if tc.bindVPN != "" {
+					cfg.Security.IPsec.VPNs = map[string]*config.IPsecVPN{
+						"vpn1": {Name: "vpn1", BindInterface: tc.bindVPN},
+					}
+				}
+				result := &CompileResult{
+					ZoneIDs:             map[string]uint32{"trust": 1},
+					screenIDs:           make(map[string]uint16),
+					rxTagStripOffCache:  make(map[string]bool),
+					ifCache:             make(map[string]*net.Interface),
+					linkCache:           make(map[string]netlink.Link),
+					linkIdxMap:          make(map[int]netlink.Link),
+					ethtoolApplied:      map[string]bool{"buffers:" + tc.phys: true},
+					genericXDPIfindexes: make(map[int]bool),
+				}
+				link := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: 4242, Name: tc.phys, EncapType: tc.encap}}
+				result.ifCache[tc.phys] = &net.Interface{Index: 4242, Name: tc.phys}
+				result.linkCache[tc.phys] = link
+				result.linkIdxMap[4242] = link
+				result.ifCache["ge-0-0-1"] = &net.Interface{Index: 4243, Name: "ge-0-0-1"}
+				err := compileZones(compileRxVlanTestDP{stopIfindex: 4243}, cfg, result)
+				if !errors.Is(err, errCompileStopBeforeReconcile) {
+					t.Fatalf("exempt surface %s must not abort at rxvlan gate; got %v", tc.name, err)
+				}
+				if ethtoolCalls != 0 {
+					t.Fatalf("exempt surface %s invoked ethtool %d times, want 0", tc.name, ethtoolCalls)
+				}
+			})
+		}
+	})
 }
 
 // ---- COMPILE-LEVEL FAIL-ON-REVERT: call-site wiring (#5268 / #6124) --------
@@ -276,7 +413,7 @@ func TestRxVlanTolerantOnPlainParent_5268(t *testing.T) {
 // fail-closed compile abort:
 //
 //	rxvlanErr, stagErr := result.ensureRxVlanParsePreconditions(physName)
-//	if err := rxVlanOffloadActivationError(cfg, cfgName, physName, rxvlanErr); err != nil {
+//	if err := rxVlanOffloadActivationError(physName, rxvlanErr); err != nil {
 //		return err
 //	}
 //	if err := rxVlanStagHwParseActivationError(physName, stagErr); err != nil {
@@ -324,13 +461,11 @@ func (d compileRxVlanTestDP) AddTxPort(ifindex int) error {
 
 // cfgVlanParentInZone builds a two-interface config:
 //   - ge-0-0-0 (ifindex 4242): a physical parent placed directly in a zone via
-//     its unit-0 ref AND carrying a configured 802.1Q subinterface (unit 50).
-//     parentHasVlanSubinterface(ge-0-0-0) is therefore true, so compileZones
-//     reaches the #5268 gate while processing the unit-0 (vlanID==0) ref.
-//     Referencing the VLAN subinterface (ge-0-0-0.50) instead would divert into
-//     ensureVLANSubInterface (a real netlink create) and `continue` before ever
-//     reaching line 489, so the parent's unit-0 ref is the ref that exercises
-//     the call site.
+//     its unit-0 ref AND carrying a configured 802.1Q subinterface (unit 50),
+//     so compileZones reaches the #5268/#19474 gate while processing the unit-0
+//     (vlanID==0) ref. Referencing the VLAN subinterface (ge-0-0-0.50) instead
+//     would divert into ensureVLANSubInterface (a real netlink create) before
+//     reaching the gate, so the parent's unit-0 ref exercises the call site.
 //   - ge-0-0-1 (ifindex 4243): a plain guard interface listed SECOND in the same
 //     zone's ordered Interfaces slice. It is only reached on the revert path
 //     (the gate no longer short-circuits the first interface); its AddTxPort
@@ -428,7 +563,7 @@ func TestRxVlanNoErrorOnVlanParentWhenDisableOk_5268(t *testing.T) {
 	if ensureErr != nil {
 		t.Fatalf("disable succeeded, the C-tag precondition must return nil, got %v", ensureErr)
 	}
-	if err := rxVlanOffloadActivationError(cfgWithVlanSubif(), "ge-0-0-0", "ge-0-0-0", ensureErr); err != nil {
+	if err := rxVlanOffloadActivationError("ge-0-0-0", ensureErr); err != nil {
 		t.Fatalf("a successful disable must not fail activation, got %v", err)
 	}
 }

@@ -161,9 +161,8 @@ func TestRxVlanStagHwParseActivationError_10915(t *testing.T) {
 }
 
 // This binds the real compileZones call-site on a parent with NO configured
-// 802.1Q VLAN subinterfaces. The separate #5268 C-tag gate tolerates a plain
-// parent; #10915 must still fail closed because its in-frame S-tag drop is
-// load-bearing on every XDP-adjudicated parent.
+// 802.1Q VLAN subinterfaces: both S-tag (#10915) and C-tag (#19474) gates fail
+// closed on every XDP-adjudicated Ethernet parent.
 func TestRxVlanStagHwParseFailClosedWiredIntoCompile_10915(t *testing.T) {
 	mockEthtool(t, func(args ...string) ([]byte, error) {
 		switch args[0] {

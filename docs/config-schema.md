@@ -12875,9 +12875,10 @@ reserved for whole-dataplane selection where a rewrite shim
   and worker identity carry only physical ifindex + VID, not TPID, so S-tag
   identity cannot safely alias a C-tag unit. Double-tagged frames retain the
   separate `qinq_drop` disposition (#9888). This disposition applies only
-  when the S-tag reaches XDP: a separate S-tag RX-strip offload can remove
-  the 0x88a8 header before XDP and remains a hardening follow-up (#10915).
-  The existing C-tag RX stripping fence remains in force (#5268/#9946).
+  when the S-tag reaches XDP: the separate S-tag RX-strip offload
+  (`rx-vlan-stag-hw-parse`) is disabled fail-closed on every XDP parent
+  (#10915), matching the C-tag RX stripping fence widened to all XDP-adjudicated
+  Ethernet parents including plain ports (#5268/#9946/#11446/#17736/#19474).
 - **#6178 (input-vlan-map / output-vlan-map reject):** Junos
   `input-vlan-map` / `output-vlan-map` under a logical unit request a VLAN
   tag rewrite on ingress / egress — push a tag, pop a tag, or swap the tag

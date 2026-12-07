@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/vishvananda/netlink"
 )
 
 // #10915: the S-tag (802.1ad) RX-strip offload, `rx-vlan-stag-hw-parse`.
@@ -16,11 +19,12 @@ import (
 // maps it to `rx-vlan-stag-hw-parse` (net/ethtool/common.c). A stripped frame
 // bypasses the in-frame drop and adjudicates as untagged/unit-0.
 //
-// This file mirrors the 802.1Q RX-VLAN path (#5268, #9946) for that offload:
-// a shared classifier with absent/off/[fixed] handling, a disable path, and a
-// fail-closed activation gate. The existing 802.1Q-only `rxvlan` control is
-// unchanged; compile setup now checks both independent features, while the
-// VLAN-scoped C-tag gate retains its established predicate.
+// This file mirrors the 802.1Q RX-VLAN path (#5268, #9946, #19474) for that
+// offload: a shared classifier with absent/off/[fixed] handling, a disable
+// path, and a fail-closed activation gate. Compile setup checks both
+// independent features and fails closed on every XDP-adjudicated Ethernet
+// parent (including plain ports without VLAN units, since #10656 drops unknown
+// C-tag VIDs and #10655 drops single outer S-tags from in-frame bytes).
 
 // RxVlanStagHwParseState is what an `ethtool -k <iface>` query says about
 // `rx-vlan-stag-hw-parse`, reduced to the three cases a caller acts on. It
@@ -97,14 +101,13 @@ func ClassifyRxVlanStagHwParse(out []byte, queryErr error) RxVlanStagHwParseStat
 // seeded-cache tests honest, and a future reorder would silently skip one
 // offload. One query, one cache, two per-feature errors.
 //
-// Error contract (per feature, mirroring #5268): a non-nil error means the
-// offload is ACTIVE and could NOT be turned off (or the state cannot be
+// Error contract (per feature, mirroring #5268/#19474): a non-nil error means
+// the offload is ACTIVE and could NOT be turned off (or the state cannot be
 // determined and disabling failed). Absent/off/off-[fixed] returns nil for
-// that feature without touching `-K`. The two errors are returned
-// separately because their gates have DIFFERENT scopes: the 802.1Q failure
-// fails closed only on a parent carrying configured VLAN subinterfaces
-// (rxVlanOffloadActivationError), while the S-tag failure fails closed on
-// EVERY XDP-adjudicated parent (rxVlanStagHwParseActivationError below).
+// that feature without touching `-K`. Both C-tag
+// (rxVlanOffloadActivationError) and S-tag (rxVlanStagHwParseActivationError)
+// fail closed on EVERY XDP-adjudicated Ethernet parent; the two errors are
+// returned separately so diagnostics identify the exact failing offload.
 //
 // The cache is written only when BOTH features are confirmed: a partial
 // failure retries the query next compile (query-first, so an already-off
@@ -156,8 +159,8 @@ func (r *CompileResult) ensureRxVlanParsePreconditions(iface string) (rxvlanErr,
 // EnsureRxVlanParsePreconditions confirms the same RX tag-strip preconditions
 // Compile uses before activating XDP. It is used when a recreated netdev is
 // attached by the userspace link-refresh path, which has no CompileResult to
-// carry the compile-time cache. The C-tag and S-tag errors retain their
-// separate activation scopes at the caller.
+// carry the compile-time cache. Both C-tag and S-tag errors fail attach closed
+// on every XDP-adjudicated Ethernet parent (#10915, #19474).
 func EnsureRxVlanParsePreconditions(iface string) (rxvlanErr, stagErr error) {
 	r := &CompileResult{rxTagStripOffCache: make(map[string]bool)}
 	return r.ensureRxVlanParsePreconditions(iface)
@@ -180,16 +183,15 @@ func EnsureRxVlanParsePreconditions(iface string) (rxvlanErr, stagErr error) {
 // 802.1Q-only and #5879 refuses QinQ configs, so there is no S-tag unit
 // for it to land on).
 //
-// Unlike the 802.1Q offload — which only matters where tag-based zone
-// classification is configured (hence the VLAN-subinterface predicate) —
-// the S-tag drop is load-bearing on EVERY XDP-adjudicated parent: any wire
-// can carry a 0x88a8 frame, and the stripping happens below XDP before any
-// parent's configuration is consulted. A plain parent (no 802.1Q units)
-// with an undisableable S-tag strip is therefore just as exposed as a VLAN
-// parent, and its activation fails here too. NICs that legitimately lack
-// the knob (absent/off/[fixed]) return nil from the ensure and are
-// unaffected — the fail-closed verdict fires only when the offload is
-// present and could not be confirmed off.
+// Both the 802.1Q (#10656, #19474) and 802.1ad (#10655, #10915) drops are
+// load-bearing on EVERY XDP-adjudicated Ethernet parent: any wire can carry a
+// 0x8100 or 0x88a8 frame, and the stripping happens below XDP before any
+// parent's configuration is consulted. A plain parent (no 802.1Q units) with
+// an undisableable strip is therefore just as exposed as a VLAN parent, and
+// its activation fails closed too. NICs that legitimately lack the knob
+// (absent/off/off-[fixed]) return nil from the ensure and are unaffected — the
+// fail-closed verdict fires only when the offload is present and could not be
+// confirmed off.
 func rxVlanStagHwParseActivationError(physName string, ensureErr error) error {
 	if ensureErr == nil {
 		return nil
@@ -201,4 +203,51 @@ func rxVlanStagHwParseActivationError(physName string, ensureErr error) error {
 			"parent's zone on a stack with no S-tag identity (zone confusion) — "+
 			"failing activation closed",
 		physName, ensureErr)
+}
+
+// rxVlanCompileExempt reports whether a zoned interface surface never receives
+// the XDP shim and must therefore skip BOTH ethtool RX-VLAN offload probes and
+// the C-tag/S-tag fail-closed activation gates (#14680, #18740, #19474).
+//
+// Exempt surfaces:
+//   - administratively disabled config interfaces (never brought up/shimmed);
+//   - control-plane netdevs (fxp*/em*, #18740: must never be disturbed by
+//     ethtool toggles or fail activation on the HA control link);
+//   - configured tunnels (st.tunnelIfindexes) and IPsec-bound secure tunnels
+//     (cfg.SecureTunnelNetdevForRef on ifaceRef or cfgName);
+//   - loopback interfaces (lo/lo0);
+//   - netdevs affirmatively known to carry non-Ethernet framing
+//     (non-empty EncapType != "ether", matching #8279). When link lookup
+//     failed (nlErr != nil) or EncapType is empty/unknown, the gate retains
+//     fail-closed polarity.
+func rxVlanCompileExempt(
+	cfg *config.Config,
+	cfgName, ifaceRef, physName string,
+	isTunnel bool,
+	nl netlink.Link,
+	nlErr error,
+) bool {
+	if cfg != nil && cfg.Interfaces.Interfaces != nil {
+		if dc := cfg.Interfaces.Interfaces[cfgName]; dc != nil && dc.Disable {
+			return true
+		}
+	}
+	if _, isControlPlane := ControlPlaneNetdevNameClass(physName); isControlPlane {
+		return true
+	}
+	if isTunnel || physName == "lo" || physName == "lo0" {
+		return true
+	}
+	if cfg != nil {
+		if _, isSecureTunnel := cfg.SecureTunnelNetdevForRef(ifaceRef); isSecureTunnel {
+			return true
+		}
+		if _, isSecureTunnel := cfg.SecureTunnelNetdevForRef(cfgName); isSecureTunnel {
+			return true
+		}
+	}
+	if nlErr == nil && nl != nil && nl.Attrs() != nil && nl.Attrs().EncapType != "" && !netdevCarriesEthernetFraming(nl.Attrs().EncapType) {
+		return true
+	}
+	return false
 }

@@ -191,10 +191,22 @@ func applyWithKernelMTU9845(t *testing.T, cfg *config.Config, initialMTU map[str
 	// Host-safety tripwires (see HOST SAFETY above): tuneInterfaceBuffers
 	// is the only ethtool "-g" caller, and only the compileZones-only model
 	// builders and the unmanaged strip append ManagedInterfaces. The
-	// liveness premise keeps the "-g" tripwire from going vacuous: every
-	// cell drives at least one per-phys setup, which always queries
-	// rx-vlan state via ethtool "-k" first.
-	if len(ethtoolCalls) == 0 {
+	// liveness premise keeps the "-g" tripwire from going vacuous whenever
+	// at least one zoned interface is enabled (administratively disabled
+	// interfaces skip ethtool cleanly under #19474).
+	hasEnabledZoneIface := false
+	for _, zone := range cfg.Security.Zones {
+		if zone == nil {
+			continue
+		}
+		for _, ref := range zone.Interfaces {
+			_, cfgName, _, _ := resolveInterfaceRef(ref, cfg)
+			if ifc := cfg.Interfaces.Interfaces[cfgName]; ifc == nil || !ifc.Disable {
+				hasEnabledZoneIface = true
+			}
+		}
+	}
+	if hasEnabledZoneIface && len(ethtoolCalls) == 0 {
 		t.Fatalf("premise: no ethtool calls recorded — the recorder is dead and the -g tripwire proves nothing")
 	}
 	for _, call := range ethtoolCalls {

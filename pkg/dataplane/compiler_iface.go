@@ -1425,48 +1425,12 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 			return fmt.Errorf("add tx port %s: %w", physName, err)
 		}
 
-		// Disable both RX offloads that can remove tag bytes before XDP:
-		// the 802.1Q rxvlan control and the S-tag rx-vlan-stag-hw-parse
-		// feature. The NIC puts stripped tags in skb->vlan_tci, which XDP
-		// cannot read. Query each feature first; toggling iavf offloads
-		// drives a driver reset that drops in-flight packets.
-		//
-		// #5268: a C-tag offload that cannot be disabled is activation-fatal
-		// only when this parent carries configured VLAN subinterfaces, the
-		// surfaces whose zone identity depends on in-frame 802.1Q tags.
-		// #10915: an S-tag offload that cannot be disabled is activation-fatal
-		// on EVERY XDP-adjudicated parent: the in-frame S-tag drop is the
-		// security boundary, and a HW-stripped S-tag bypasses it even on a
-		// parent with no configured VLAN subinterfaces.
-		rxvlanErr, stagErr := result.ensureRxVlanParsePreconditions(physName)
-		if err := rxVlanOffloadActivationError(cfg, cfgName, physName, rxvlanErr); err != nil {
-			return err
-		}
-		// #14680: the S-tag gate must fire BEFORE any further host
-		// mutation for this parent (MTU, ethtool, buffers, LinkSetUp).
-		// #10915's gate was deferred to the attach branch below, after
-		// LinkSetUp, so a stuck S-tag NIC was brought UP and addressed
-		// before the abort. Checking here fails closed before the host
-		// moves for this interface. Administratively disabled interfaces
-		// never receive the shim, so they are exempt (matching the
-		// disabled branch below); non-Ethernet framing is only known
-		// after the link lookup, and failing closed for that rare shape
-		// here matches the pre-fix direction (it was already gated,
-		// just later).
-		if dc, ok := cfg.Interfaces.Interfaces[cfgName]; !ok || dc == nil || !dc.Disable {
-			if err := rxVlanStagHwParseActivationError(physName, stagErr); err != nil {
-				return err
-			}
-		}
-
-		// Single cached netlink lookup for MTU, speed/duplex, and UP/DOWN.
+		// Single cached netlink lookup for framing check, MTU, speed/duplex,
+		// and UP/DOWN. Read-only (no host mutation), so running it ahead of
+		// the RX-VLAN gates preserves #14680 ordering before MTU/LinkSetUp
+		// while letting non-Ethernet netdevs (#8279) skip ethtool cleanly.
 		nl, nlErr := result.cachedLinkByIndex(physIface.Index)
-		// #9841: one uncached retry, shared by every consumer below. A
-		// transient RTM failure must not skip the setup the configured
-		// state asks for; a persistent failure keeps nlErr set and every
-		// guard below holds exactly as before. mtuLookupErr carries BOTH
-		// errors to the MTU record, while nlErr itself keeps its original
-		// value so the arm-proof record text downstream is unchanged.
+		// #9841: one uncached retry, shared by every consumer below.
 		mtuLookupErr := nlErr
 		if nlErr != nil {
 			if retry, rerr := result.retryLinkByIndex9841(physIface.Index, physName); rerr == nil {
@@ -1474,6 +1438,20 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 				nl, nlErr, mtuLookupErr = retry, nil, nil
 			} else {
 				mtuLookupErr = fmt.Errorf("link lookup failed after one retry (first: %v; retry: %v)", nlErr, rerr)
+			}
+		}
+
+		// Disable both RX offloads that strip tags into skb->vlan_tci before
+		// XDP (#5268/#19474 C-tag, #10915 S-tag). Both fail closed on every
+		// XDP-adjudicated Ethernet parent ahead of host mutation (#14680);
+		// non-XDP surfaces skip ethtool entirely (#18740, #8279, #19474).
+		if !rxVlanCompileExempt(cfg, cfgName, ifaceRef, physName, st.tunnelIfindexes[physIface.Index], nl, nlErr) {
+			rxvlanErr, stagErr := result.ensureRxVlanParsePreconditions(physName)
+			if err := rxVlanOffloadActivationError(physName, rxvlanErr); err != nil {
+				return err
+			}
+			if err := rxVlanStagHwParseActivationError(physName, stagErr); err != nil {
+				return err
 			}
 		}
 

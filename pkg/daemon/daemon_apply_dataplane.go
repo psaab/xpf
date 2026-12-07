@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
@@ -976,12 +977,16 @@ func (d *Daemon) finishRethMemberLinkTailWithConfig(cfg *config.Config, linuxNam
 	// Re-disable the RX tag-strip offloads after MAC programming. The iavf
 	// VF driver resets ethtool features during the link down/up cycle:
 	// rx-vlan-offload can strip C-tags and rx-vlan-stag-hw-parse can strip
-	// S-tags, both into skb->vlan_tci which XDP cannot read. #5268 makes a
-	// failed C-tag re-disable fatal for VLAN-carrying parents; #10915 makes a
-	// failed S-tag re-disable fatal on every XDP-adjudicated parent. Either
-	// failure must not skip the MAC propagation below, so it joins the same
-	// fail-closed-but-complete accumulator.
-	tagStripErr := d.reDisableRxVlanAfterLinkCycle(linuxName, rethCfg)
+	// S-tags, both into skb->vlan_tci which XDP cannot read. Both C-tag
+	// (#5268/#9946/#19474) and S-tag (#10915) failures are fatal on every
+	// XDP-adjudicated Ethernet parent (including plain RETHs with no VLAN
+	// units, whose #10656 unknown-VID drop relies on in-frame C-tags). Skip
+	// disabled RETHs/members and control-plane netdevs (fxp*/em*), while
+	// still completing the tail and renewing the link-cycle lease (#6871).
+	var tagStripErr error
+	if !rethMemberRxVlanExempt(cfg, linuxName, rethCfg) {
+		tagStripErr = d.reDisableRxVlanAfterLinkCycle(linuxName)
+	}
 
 	// Propagate MAC change to VLAN sub-interfaces.
 	// Linux VLAN sub-interfaces don't always inherit the
@@ -1036,32 +1041,63 @@ func (d *Daemon) finishRethMemberLinkTailWithConfig(cfg *config.Config, linuxNam
 	return tagStripErr
 }
 
+func rethMemberRxVlanExempt(cfg *config.Config, linuxName string, rethCfg *config.InterfaceConfig) bool {
+	if rethCfg != nil && rethCfg.Disable {
+		return true
+	}
+	if _, isControlPlane := config.ControlPlaneNetdevNameClass(linuxName); isControlPlane {
+		return true
+	}
+	if cfg != nil && cfg.Interfaces.Interfaces != nil {
+		for name, iface := range cfg.Interfaces.Interfaces {
+			if iface != nil && config.LinuxIfName(name) == linuxName && iface.Disable {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isConfirmedAbsentLinkErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notFound netlink.LinkNotFoundError
+	return errors.As(err, &notFound) || errors.Is(err, unix.ENODEV)
+}
+
 // reDisableRxVlanAfterLinkCycle re-asserts the 802.1Q and S-tag RX offloads
 // after programRethMAC's link down/up cycle, and reports whether failing to do
-// so must fail the apply (#9946, #10915).
+// so must fail the apply (#9946, #10915, #19474).
 //
-// The C-tag path preserves #5268/#9946's existing scope: 802.1Q identity comes
-// solely from the in-frame tag, so a NIC that strips it into skb->vlan_tci
-// makes tagged traffic fall back to the parent ifindex and zone. It is fatal
-// only when that parent carries configured VLAN units; without tag-based zone
-// classification, a C-tag offload failure is irrelevant.
+// Both C-tag and S-tag paths fail closed on EVERY XDP-adjudicated Ethernet
+// parent, including plain RETHs with no configured VLAN units:
+//   - 802.1Q identity comes solely from the in-frame C-tag, so a NIC that
+//     strips C-tags into skb->vlan_tci makes tagged frames parse as vlan_id=0,
+//     bypassing both VLAN-subinterface zone steering (#5268/#9946) and the
+//     #10656 unknown-VID drop on plain ports (#19474).
+//   - The #10655 XDP guard drops a single outer S-tag only while 0x88a8 is
+//     visible in-frame, so rx-vlan-stag-hw-parse stripping bypasses that drop
+//     and adjudicates the frame as untagged/unit-0 (#10915).
 //
-// The S-tag path has a different and broader scope. The #10655 XDP guard drops
-// a single outer S-tag only while 0x88a8 is visible in-frame. If
-// rx-vlan-stag-hw-parse strips the S-tag into skb->vlan_tci, the frame bypasses
-// that drop and adjudicates as untagged/unit-0 into the physical parent's zone
-// on a dataplane with no S-tag identity to steer by. Every XDP-adjudicated
-// parent is exposed, including one with no 802.1Q VLAN units, so a failed
-// S-tag re-disable is always fail-closed. A NIC whose query lists no such
-// feature, or reports it `off`/`off [fixed]`, is not exposed and is not probed
-// with `-K`.
+// A NIC whose query lists no such feature, or reports it `off`/`off [fixed]`,
+// is not exposed and is not probed with `-K` (preserving virtio/veth safety).
 //
 // The query and each needed disable are distinct 20s-ceiling external commands
 // (15s timeout plus 5s WaitDelay). Renew the link-cycle lease between them:
 // when both features need disabling, each command gets its own interval, so
 // the 60s lease never holds multiple ethtool ceilings before the unbounded
 // per-VLAN-child netlink loop.
-func (d *Daemon) reDisableRxVlanAfterLinkCycle(linuxName string, rethCfg *config.InterfaceConfig) error {
+func (d *Daemon) reDisableRxVlanAfterLinkCycle(linuxName string) error {
+	// An absent/unplugged RETH member netdev cannot carry traffic or be
+	// configured with ethtool; avoid failing the apply closed via ENODEV
+	// while keeping non-absence lookup errors and present-link failures
+	// fail-closed (#9946, #19474).
+	if _, err := rethParentLinkByName(linuxName); isConfirmedAbsentLinkErr(err) {
+		slog.Warn("skipping post-cycle rxvlan check: RETH member netdev is absent",
+			"interface", linuxName, "err", err)
+		return nil
+	}
 	out, queryErr := runCommandTimeout("ethtool", "-k", linuxName)
 	rxvlanState := dataplane.ClassifyRxVlanOffload(out, queryErr)
 	stagState := dataplane.ClassifyRxVlanStagHwParse(out, queryErr)
@@ -1088,20 +1124,13 @@ func (d *Daemon) reDisableRxVlanAfterLinkCycle(linuxName string, rethCfg *config
 		d.renewLinkCycleLease()
 		out, err := runCommandTimeout("ethtool", "-K", linuxName, "rxvlan", "off")
 		if err != nil {
-			if !config.InterfaceHasVlanSubinterface(rethCfg) {
-				// This parent has no 802.1Q units, so it does not classify by
-				// C-tag and the offload state cannot misroute traffic on it.
-				slog.Warn("failed to re-disable rxvlan after RETH MAC (tolerated: no VLAN units configured)",
-					"interface", linuxName, "err", err, "output", strings.TrimSpace(string(out)))
-			} else {
-				slog.Error("failed to re-disable rxvlan after RETH MAC on a parent carrying configured "+
-					"VLAN units; the NIC keeps stripping 802.1Q tags, so tagged frames parse as vlan_id=0 "+
-					"and fall back to the parent ifindex — untrusted VLAN traffic classified into the "+
-					"parent's zone. Nothing re-asserts this knob until the next commit, so the apply fails",
-					"interface", linuxName, "err", err, "output", strings.TrimSpace(string(out)))
-				rxvlanErr = fmt.Errorf("re-disable rx-vlan-offload on RETH member %s after MAC link cycle: %w (output: %s)",
-					linuxName, err, strings.TrimSpace(string(out)))
-			}
+			slog.Error("failed to re-disable rxvlan after RETH MAC; the NIC may strip 802.1Q "+
+				"tags into skb->vlan_tci before XDP, so tagged frames parse as vlan_id=0 and "+
+				"bypass both VLAN subinterface steering and the #10656 unknown-VID drop on plain "+
+				"ports, adjudicating as untagged traffic in the parent's zone; failing apply closed",
+				"interface", linuxName, "err", err, "output", strings.TrimSpace(string(out)))
+			rxvlanErr = fmt.Errorf("re-disable rx-vlan-offload on RETH member %s after MAC link cycle: %w (output: %s)",
+				linuxName, err, strings.TrimSpace(string(out)))
 		} else {
 			slog.Info("re-disabled VLAN RX offload after RETH MAC", "interface", linuxName)
 		}
