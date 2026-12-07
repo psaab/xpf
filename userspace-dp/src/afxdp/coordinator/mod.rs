@@ -1669,6 +1669,7 @@ impl Coordinator {
         // identical to the seven field assignments it replaces.
         self.bpf_maps.store(Arc::new(BpfMaps::default()));
         self.lease_export_captures.clear();
+        self.session_domain.clear_policy_captures();
         self.forwarding = ForwardingState::default();
         // Re-attach the shared SA store: the default above drops it.
         self.forwarding.ipsec_sa = self.neighbors.ipsec_sa_monitor.store.clone();

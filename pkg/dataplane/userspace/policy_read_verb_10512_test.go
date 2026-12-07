@@ -3,10 +3,12 @@ package userspace
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -371,4 +373,147 @@ func TestManagerReadRepeatedTokenErrors10512(t *testing.T) {
 	if got := len(fake.requests()); got != 2 {
 		t.Fatalf("helper got %d requests, want 2 (detect on first repeat)", got)
 	}
+}
+
+// #19420: multi-page READ across 3+ pages (and the full 64-page ceiling),
+// per-worker error deduplication across pages, page-loop ceiling,
+// complete-with-continuation refusal, and late repeated-token refusal.
+func TestManagerReadMultiPage3PlusAndBounds19420(t *testing.T) {
+	t.Run("4_pages_distinct_rotated_tokens", func(t *testing.T) {
+		m, controlSock := newReadOnlyManager10512(t)
+		expectedCfg := &config.Config{}
+		m.appliedSnapshot.Config = expectedCfg
+		fake := startScriptedReadFake10512(t, controlSock, []ControlResponse{
+			{
+				OK:                        true,
+				SessionPolicyMatches:      []SessionPolicyMatch{readMatch10512(1, 0, 0x101), readMatch10512(1, 0, 0x102)},
+				SessionPolicyContinuation: "policy-0000000000000000",
+			},
+			{
+				OK:                        true,
+				SessionPolicyMatches:      []SessionPolicyMatch{readMatch10512(1, 0, 0x103), readMatch10512(1, 0, 0x104)},
+				SessionPolicyContinuation: "policy-0000000000000001",
+			},
+			{
+				OK:                        true,
+				SessionPolicyMatches:      []SessionPolicyMatch{readMatch10512(1, 0, 0x105), readMatch10512(1, 0, 0x106)},
+				SessionPolicyContinuation: "policy-0000000000000002",
+			},
+			{
+				OK:                    true,
+				SessionPolicyMatches:  []SessionPolicyMatch{readMatch10512(1, 0, 0x107)},
+				SessionPolicyComplete: true,
+			},
+		})
+		resp, err := m.ListSessionsByPolicy(SessionPolicyListRequest{
+			PolicyIDs: []uint32{1}, Mode: "prepublish", ExpectedConfig: expectedCfg,
+		})
+		if err != nil {
+			t.Fatalf("4-page READ failed: %v", err)
+		}
+		if !resp.SessionPolicyComplete {
+			t.Fatal("4-page READ must report complete")
+		}
+		if len(resp.SessionPolicyMatches) != 7 {
+			t.Fatalf("got %d matches, want 7", len(resp.SessionPolicyMatches))
+		}
+		reqs := fake.requests()
+		wantTokens := []string{"", "policy-0000000000000000", "policy-0000000000000001", "policy-0000000000000002"}
+		if len(reqs) != len(wantTokens) {
+			t.Fatalf("got %d requests, want %d", len(reqs), len(wantTokens))
+		}
+		for i, want := range wantTokens {
+			if reqs[i].Continuation != want {
+				t.Errorf("req %d continuation = %q, want %q", i, reqs[i].Continuation, want)
+			}
+		}
+	})
+
+	t.Run("64_pages_ceiling_and_error_dedup", func(t *testing.T) {
+		m, controlSock := newReadOnlyManager10512(t)
+		const pages = 64
+		script := make([]ControlResponse, pages)
+		for i := 0; i < pages; i++ {
+			resp := ControlResponse{
+				OK:                           true,
+				SessionPolicyMatches:         []SessionPolicyMatch{readMatch10512(1, 0, uint64(i+1))},
+				SessionPolicyPerWorkerErrors: []string{"worker-0:dead", "capture-limit"},
+			}
+			if i+1 < pages {
+				resp.SessionPolicyContinuation = fmt.Sprintf("policy-%016x", i)
+			}
+			script[i] = resp
+		}
+		fake := startScriptedReadFake10512(t, controlSock, script)
+		resp, err := m.ListSessionsByPolicy(SessionPolicyListRequest{PolicyIDs: []uint32{1}})
+		if err != nil {
+			t.Fatalf("64-page READ failed: %v", err)
+		}
+		if resp.SessionPolicyComplete {
+			t.Fatal("overflowed 64-page READ must stay incomplete")
+		}
+		if len(resp.SessionPolicyMatches) != pages {
+			t.Fatalf("got %d matches, want %d", len(resp.SessionPolicyMatches), pages)
+		}
+		wantErrs := []string{"worker-0:dead", "capture-limit"}
+		if len(resp.SessionPolicyPerWorkerErrors) != len(wantErrs) ||
+			resp.SessionPolicyPerWorkerErrors[0] != wantErrs[0] ||
+			resp.SessionPolicyPerWorkerErrors[1] != wantErrs[1] {
+			t.Fatalf("per-worker errors = %v, want deduplicated ordered %v", resp.SessionPolicyPerWorkerErrors, wantErrs)
+		}
+		if got := len(fake.requests()); got != pages {
+			t.Fatalf("helper got %d requests, want %d", got, pages)
+		}
+	})
+
+	t.Run("max_pages_bound_stops_wedged_fresh_token_loop", func(t *testing.T) {
+		m, controlSock := newReadOnlyManager10512(t)
+		script := make([]ControlResponse, policyReadMaxPages+2)
+		for i := range script {
+			script[i] = ControlResponse{
+				OK:                        true,
+				SessionPolicyContinuation: fmt.Sprintf("policy-%016x", i),
+			}
+		}
+		fake := startScriptedReadFake10512(t, controlSock, script)
+		_, err := m.ListSessionsByPolicy(SessionPolicyListRequest{PolicyIDs: []uint32{1}})
+		if err == nil || !strings.Contains(err.Error(), "exceeded") {
+			t.Fatalf("unbounded fresh-token loop error = %v, want exceeded pages error", err)
+		}
+		if got := len(fake.requests()); got != policyReadMaxPages {
+			t.Fatalf("helper got %d requests, want %d", got, policyReadMaxPages)
+		}
+	})
+
+	t.Run("complete_with_continuation_refused", func(t *testing.T) {
+		m, controlSock := newReadOnlyManager10512(t)
+		startScriptedReadFake10512(t, controlSock, []ControlResponse{
+			{
+				OK:                        true,
+				SessionPolicyMatches:      []SessionPolicyMatch{readMatch10512(1, 0, 1)},
+				SessionPolicyComplete:     true,
+				SessionPolicyContinuation: "policy-0000000000000000",
+			},
+		})
+		_, err := m.ListSessionsByPolicy(SessionPolicyListRequest{PolicyIDs: []uint32{1}})
+		if err == nil || !strings.Contains(err.Error(), "complete with continuation") {
+			t.Fatalf("complete-with-continuation error = %v, want protocol error", err)
+		}
+	})
+
+	t.Run("repeated_token_on_page_3_still_hard_errors", func(t *testing.T) {
+		m, controlSock := newReadOnlyManager10512(t)
+		fake := startScriptedReadFake10512(t, controlSock, []ControlResponse{
+			{OK: true, SessionPolicyMatches: []SessionPolicyMatch{readMatch10512(1, 0, 1)}, SessionPolicyContinuation: "policy-0000000000000000"},
+			{OK: true, SessionPolicyMatches: []SessionPolicyMatch{readMatch10512(1, 0, 2)}, SessionPolicyContinuation: "policy-0000000000000001"},
+			{OK: true, SessionPolicyMatches: []SessionPolicyMatch{readMatch10512(1, 0, 3)}, SessionPolicyContinuation: "policy-0000000000000001"},
+		})
+		_, err := m.ListSessionsByPolicy(SessionPolicyListRequest{PolicyIDs: []uint32{1}})
+		if err == nil || !strings.Contains(err.Error(), "repeated continuation token") {
+			t.Fatalf("late repeat error = %v, want repeated continuation token", err)
+		}
+		if got := len(fake.requests()); got != 3 {
+			t.Fatalf("helper got %d requests, want 3", got)
+		}
+	})
 }

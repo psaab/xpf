@@ -23,13 +23,16 @@ import (
 )
 
 const (
-	// Helper pages stay below the control-response cap, while Go retains at
-	// most four pages for one commit-time invalidation capture.
+	// Helper pages stay below the control-response cap (4096 rows per page
+	// in userspace-dp, so a full 262,144-match capture spans 64 pages).
 	policyReadPageMatchCap = 65536
 	policyReadMatchCap     = 262144
 	policyReadByteCap      = 48 * 1024 * 1024
-	policyReadDeadline     = 30 * time.Second
-	policyDeleteDeadline   = 30 * time.Second
+	// #19420: hard page ceiling (4x the 64 pages needed at 4096 rows/page
+	// up to policyReadMatchCap) bounding a wedged fresh-token loop.
+	policyReadMaxPages   = 256
+	policyReadDeadline   = 30 * time.Second
+	policyDeleteDeadline = 30 * time.Second
 	// Plan §2.4 micro-batch caps: the helper acquires all of one batch's
 	// gate keys together, so Go packs forward matches and their captured
 	// companions under both ceilings.
@@ -100,14 +103,20 @@ func (m *Manager) PolicyReadNeverPublished() bool {
 // terminal incomplete page (#15162) returns the gathered aggregate with
 // SessionPolicyComplete=false and a nil error so the daemon can revoke the
 // partial capture instead of losing it. Only a stranded READ with zero rows,
-// a repeated token, or a deadline stays a hard error.
+// a repeated token, complete-with-continuation, policyReadMaxPages, or a
+// deadline stays a hard error.
 func (m *Manager) ListSessionsByPolicy(req SessionPolicyListRequest) (ControlResponse, error) {
 	deadline := time.Now().Add(policyReadDeadline)
 	pageReq := req
 	seenContinuations := map[string]struct{}{}
+	seenErrors := map[string]struct{}{}
 	var aggregate ControlResponse
 	aggregate.OK = true
-	for {
+	for pageNum := 0; ; pageNum++ {
+		if pageNum >= policyReadMaxPages {
+			return ControlResponse{}, fmt.Errorf(
+				"policy session READ exceeded %d pages", policyReadMaxPages)
+		}
 		if time.Now().After(deadline) {
 			return ControlResponse{}, fmt.Errorf("policy session READ deadline exceeded after %s", policyReadDeadline)
 		}
@@ -155,8 +164,14 @@ func (m *Manager) ListSessionsByPolicy(req SessionPolicyListRequest) (ControlRes
 		}
 		aggregate.SessionPolicyMatches = append(
 			aggregate.SessionPolicyMatches, page.SessionPolicyMatches...)
-		aggregate.SessionPolicyPerWorkerErrors = append(
-			aggregate.SessionPolicyPerWorkerErrors, page.SessionPolicyPerWorkerErrors...)
+		for _, workerErr := range page.SessionPolicyPerWorkerErrors {
+			if _, dup := seenErrors[workerErr]; dup {
+				continue
+			}
+			seenErrors[workerErr] = struct{}{}
+			aggregate.SessionPolicyPerWorkerErrors = append(
+				aggregate.SessionPolicyPerWorkerErrors, workerErr)
+		}
 		if page.SessionPolicyContinuation == "" {
 			if !page.SessionPolicyComplete {
 				if len(aggregate.SessionPolicyMatches) == 0 {
@@ -168,6 +183,10 @@ func (m *Manager) ListSessionsByPolicy(req SessionPolicyListRequest) (ControlRes
 			}
 			aggregate.SessionPolicyComplete = true
 			return aggregate, nil
+		}
+		if page.SessionPolicyComplete {
+			return ControlResponse{}, fmt.Errorf(
+				"policy session READ complete with continuation")
 		}
 		if _, duplicate := seenContinuations[page.SessionPolicyContinuation]; duplicate {
 			return ControlResponse{}, fmt.Errorf(

@@ -12134,6 +12134,396 @@ fn coord_list_pages_beyond_4096_10512() {
     assert_eq!(ids.len(), 4100, "all rows distinct across pages");
 }
 
+/// #19420: >8192 matching rows (3+ pages) must rotate to a strictly distinct,
+/// monotonic single-use continuation token on EVERY intermediate page,
+/// reconstruct all rows without loss or duplication, drop the capture on the
+/// final page, and reject replay of every consumed token.
+#[test]
+fn coord_list_rotates_continuation_tokens_across_3plus_pages_19420() {
+    let now_ns = 1_000_000_000u64;
+    let total_rows = 12_500u32; // 4 pages: 4096 + 4096 + 4096 + 212
+    let mut coordinator = Coordinator::new();
+    let q0 = Arc::new(Mutex::new(VecDeque::new()));
+    coordinator.workers.register(
+        0,
+        WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
+        None,
+    );
+    let mut table = SessionTable::new();
+    for i in 0..total_rows {
+        let mut key = test_key();
+        key.src_port = 10000u16.wrapping_add(i as u16);
+        install_list_row10512(&mut table, &key, 5, now_ns);
+    }
+    let domain = coordinator.session_domain();
+
+    let (page1, complete1, errs1, cont1) = call_list_with_pump10512(
+        &domain,
+        &list_req_ha10512(vec![5]),
+        std::slice::from_ref(&q0),
+        std::slice::from_mut(&mut table),
+    );
+    assert!(errs1.is_empty(), "page 1 errs: {errs1:?}");
+    assert_eq!(page1.len(), 4096);
+    assert!(!complete1);
+    assert!(!cont1.is_empty());
+    assert_eq!(domain.policy_capture_count(), 1);
+
+    let mut page_lens = vec![page1.len()];
+    let mut all_ids: std::collections::HashSet<u64> =
+        page1.iter().map(|r| r.expected_rt_flow_session_id).collect();
+    let mut issued_tokens = vec![cont1.clone()];
+    let mut seen_tokens: std::collections::HashSet<String> =
+        std::iter::once(cont1.clone()).collect();
+    let mut cur_token = cont1;
+
+    while !cur_token.is_empty() {
+        let mut req = list_req_ha10512(vec![5]);
+        req.continuation = cur_token.clone();
+        let (page, complete, errs, next) = domain.list_sessions_by_policy(&req);
+        assert!(errs.is_empty(), "continuation errs: {errs:?}");
+        page_lens.push(page.len());
+        for row in &page {
+            assert!(
+                all_ids.insert(row.expected_rt_flow_session_id),
+                "duplicate id {} across pages",
+                row.expected_rt_flow_session_id
+            );
+        }
+        if next.is_empty() {
+            assert!(complete, "terminal page must report complete");
+            assert_eq!(domain.policy_capture_count(), 0, "capture dropped on final page");
+        } else {
+            assert!(!complete, "intermediate page must not report complete");
+            assert!(
+                seen_tokens.insert(next.clone()),
+                "intermediate page reused continuation token {next:?}"
+            );
+            assert!(
+                next > cur_token,
+                "rotated token {next:?} must be strictly monotonic after {cur_token:?}"
+            );
+            issued_tokens.push(next.clone());
+            assert_eq!(domain.policy_capture_count(), 1);
+        }
+        cur_token = next;
+    }
+
+    assert_eq!(page_lens, vec![4096, 4096, 4096, 212]);
+    assert_eq!(issued_tokens.len(), 3, "4 pages require 3 distinct tokens");
+    assert_eq!(all_ids.len(), total_rows as usize);
+
+    // Every consumed token (including intermediate and final) must reject replay.
+    for stale in &issued_tokens {
+        let mut replay = list_req_ha10512(vec![5]);
+        replay.continuation = stale.clone();
+        let (rows, complete, errs, next) = domain.list_sessions_by_policy(&replay);
+        assert!(rows.is_empty(), "replay of {stale} must return zero rows");
+        assert!(!complete, "replay of {stale} must not complete");
+        assert_eq!(errs, vec!["stale-capture".to_string()]);
+        assert!(next.is_empty(), "replay of {stale} must not continue");
+    }
+}
+
+/// #19420: exact page-size boundaries (PAGE_ROWS, PAGE_ROWS+1, 2*PAGE_ROWS,
+/// 2*PAGE_ROWS+1, 3*PAGE_ROWS) reconstruct exact row counts with distinct
+/// single-use tokens.
+#[test]
+fn coord_list_exact_page_boundaries_19420() {
+    let now_ns = 1_000_000_000u64;
+    for (total, want_lens) in [
+        (4096u32, vec![4096usize]),
+        (4097u32, vec![4096, 1]),
+        (8192u32, vec![4096, 4096]),
+        (8193u32, vec![4096, 4096, 1]),
+        (12288u32, vec![4096, 4096, 4096]),
+    ] {
+        let mut coordinator = Coordinator::new();
+        let q0 = Arc::new(Mutex::new(VecDeque::new()));
+        coordinator.workers.register(
+            0,
+            WorkerRuntimeRecord::for_test(test_worker_handle(q0.clone())),
+            None,
+        );
+        let mut table = SessionTable::new();
+        for i in 0..total {
+            let mut key = test_key();
+            key.src_port = 10000u16.wrapping_add(i as u16);
+            install_list_row10512(&mut table, &key, 5, now_ns);
+        }
+        let domain = coordinator.session_domain();
+        let (page1, mut complete, errs1, mut token) = call_list_with_pump10512(
+            &domain,
+            &list_req_ha10512(vec![5]),
+            std::slice::from_ref(&q0),
+            std::slice::from_mut(&mut table),
+        );
+        assert!(errs1.is_empty(), "total={total} page 1 errs: {errs1:?}");
+        let mut got_lens = vec![page1.len()];
+        let mut ids: std::collections::HashSet<u64> =
+            page1.iter().map(|r| r.expected_rt_flow_session_id).collect();
+        let mut tokens = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if !token.is_empty() {
+            assert!(!complete, "total={total} page 1 with token must be incomplete");
+            seen.insert(token.clone());
+            tokens.push(token.clone());
+        } else {
+            assert!(complete, "total={total} single-page capture must complete");
+            assert_eq!(domain.policy_capture_count(), 0);
+        }
+
+        while !token.is_empty() {
+            let mut req = list_req_ha10512(vec![5]);
+            req.continuation = token.clone();
+            let (page, done_complete, errs, next) = domain.list_sessions_by_policy(&req);
+            assert!(errs.is_empty(), "total={total} continuation errs: {errs:?}");
+            got_lens.push(page.len());
+            for row in &page {
+                assert!(ids.insert(row.expected_rt_flow_session_id));
+            }
+            if !next.is_empty() {
+                assert!(!done_complete);
+                assert!(
+                    seen.insert(next.clone()),
+                    "total={total} repeated token {next:?}"
+                );
+                tokens.push(next.clone());
+            }
+            complete = done_complete;
+            token = next;
+        }
+        assert!(complete, "total={total} final page must complete");
+        assert_eq!(got_lens, want_lens, "total={total} page lengths");
+        assert_eq!(ids.len(), total as usize, "total={total} unique rows");
+        assert_eq!(domain.policy_capture_count(), 0, "total={total} capture cleared");
+
+        // Replaying any consumed token must fail closed.
+        for stale in &tokens {
+            let mut replay = list_req_ha10512(vec![5]);
+            replay.continuation = stale.clone();
+            let (rows, done_complete, errs, next) = domain.list_sessions_by_policy(&replay);
+            assert!(rows.is_empty() && !done_complete && next.is_empty());
+            assert_eq!(errs, vec!["stale-capture".to_string()]);
+        }
+    }
+}
+
+/// #19420: walking the full POLICY_READ_CAPTURE_LIMIT (262,144 rows = 64 pages)
+/// rotates 63 strictly distinct monotonic tokens and preserves incomplete
+/// `capture-limit` error metadata cleanly through the terminal page.
+#[test]
+fn coord_list_full_64_page_capture_ceiling_19420() {
+    let coordinator = Coordinator::new();
+    let domain = coordinator.session_domain();
+    let total = crate::afxdp::POLICY_READ_CAPTURE_LIMIT;
+    let rows: Vec<crate::protocol::SessionPolicyMatch> = (0..total)
+        .map(|i| crate::protocol::SessionPolicyMatch {
+            addr_family: 4,
+            routing_domain: 0,
+            policy_id: 5,
+            expected_rt_flow_session_id: (i as u64) + 1,
+            created_ns: 1_000_000_000,
+            tuple: crate::protocol::SessionPolicyTuple {
+                addr_family: 4,
+                protocol: 6,
+                src_ip: "10.0.0.1".to_string(),
+                dst_ip: "10.0.0.2".to_string(),
+                src_port: (i & 0xFFFF) as u16,
+                dst_port: 80u16.wrapping_add((i >> 16) as u16),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+
+    let t0 = 1_000_000_000u64;
+    let (page1, complete1, errs1, mut token) =
+        domain.test_finish_policy_page1_at(rows, vec!["capture-limit".to_string()], false, t0);
+    assert_eq!(page1.len(), 4096);
+    assert!(!complete1);
+    assert_eq!(errs1, vec!["capture-limit".to_string()]);
+    assert!(!token.is_empty());
+
+    let mut pages = 1usize;
+    let mut collected = page1.len();
+    let mut expected_next_id = 4097u64;
+    let mut seen_tokens: std::collections::HashSet<String> =
+        std::iter::once(token.clone()).collect();
+    let mut last_complete = complete1;
+    let mut last_errs = errs1;
+
+    while !token.is_empty() {
+        let (page, complete, errs, next) =
+            domain.test_continue_policy_page_at(&token, t0 + (pages as u64) * 1_000_000);
+        pages += 1;
+        assert_eq!(page.len(), 4096, "page {pages} must hold 4096 rows");
+        assert_eq!(page[0].expected_rt_flow_session_id, expected_next_id);
+        expected_next_id += page.len() as u64;
+        collected += page.len();
+        if !next.is_empty() {
+            assert!(!complete);
+            assert!(
+                seen_tokens.insert(next.clone()),
+                "page {pages} repeated token {next:?}"
+            );
+            assert!(next > token);
+        }
+        last_complete = complete;
+        last_errs = errs;
+        token = next;
+    }
+
+    assert_eq!(pages, 64, "262,144 / 4096 = 64 pages");
+    assert_eq!(seen_tokens.len(), 63, "64 pages mint 63 distinct tokens");
+    assert_eq!(collected, total);
+    assert!(!last_complete, "overflowed capture must remain incomplete");
+    assert_eq!(last_errs, vec!["capture-limit".to_string()]);
+    assert_eq!(domain.policy_capture_count(), 0);
+}
+
+/// #19420: policy capture TTL refresh across active walks (genuinely
+/// RED-on-revert if `last_used_ns` refresh is removed), idle TTL expiry +
+/// prune, absolute max-age expiry across slow-dribble walks, bounded LRU
+/// eviction (cap = 4), and direct `Coordinator::stop_inner(false)` teardown
+/// clear with strictly monotonic post-stop tokens. Uses explicit monotonic
+/// nanosecond timestamps so results are immune to fresh-VM uptime < 121 s.
+#[test]
+fn coord_list_capture_ttl_lru_and_clear_19420() {
+    const SEC: u64 = 1_000_000_000;
+
+    let make_rows = |n: usize, base_id: u64| -> Vec<crate::protocol::SessionPolicyMatch> {
+        (0..n)
+            .map(|i| crate::protocol::SessionPolicyMatch {
+                addr_family: 4,
+                routing_domain: 0,
+                policy_id: 5,
+                expected_rt_flow_session_id: base_id + i as u64,
+                created_ns: 1_000_000_000,
+                tuple: crate::protocol::SessionPolicyTuple {
+                    addr_family: 4,
+                    protocol: 6,
+                    src_ip: "10.0.0.1".to_string(),
+                    dst_ip: "10.0.0.2".to_string(),
+                    src_port: (i & 0xFFFF) as u16,
+                    dst_port: 80,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect()
+    };
+
+    let mut coordinator = Coordinator::new();
+    let domain = coordinator.session_domain().clone();
+
+    // 1. Active walk refreshes idle TTL: page 1 at t0, page 2 at t0+25s
+    //    (<=30s idle; refreshes last_used_ns = t0+25s), page 3 at t0+50s
+    //    (25s since page 2 <= 30s idle, 50s total <= 120s max age). If
+    //    `capture.last_used_ns = now_ns` is deleted, page 3 sees 50s > 30s
+    //    and fails RED with stale-capture.
+    let t0 = 1_000 * SEC;
+    let (_, _, _, tok1) =
+        domain.test_finish_policy_page1_at(make_rows(8193, 1), Vec::new(), true, t0);
+    let (p2, complete2, errs2, tok2) = domain.test_continue_policy_page_at(&tok1, t0 + 25 * SEC);
+    assert_eq!(p2.len(), 4096);
+    assert!(!complete2 && errs2.is_empty() && !tok2.is_empty() && tok2 != tok1);
+    let (p3, complete3, errs3, tok3) = domain.test_continue_policy_page_at(&tok2, t0 + 50 * SEC);
+    assert_eq!(p3.len(), 1);
+    assert!(complete3 && errs3.is_empty() && tok3.is_empty());
+    assert_eq!(domain.policy_capture_count(), 0);
+
+    // 2. Idle expiry (>30s) reclaimed by periodic prune helper.
+    let t1 = 2_000 * SEC;
+    let (_, _, _, idle_tok) =
+        domain.test_finish_policy_page1_at(make_rows(4097, 100_000), Vec::new(), true, t1);
+    assert_eq!(domain.policy_capture_count(), 1);
+    domain.test_prune_policy_captures_at(t1 + 31 * SEC);
+    assert_eq!(domain.policy_capture_count(), 0);
+    let (rows, complete, errs, next) =
+        domain.test_continue_policy_page_at(&idle_tok, t1 + 31 * SEC);
+    assert!(rows.is_empty() && !complete && next.is_empty());
+    assert_eq!(errs, vec!["stale-capture".to_string()]);
+
+    // 3. Absolute max-age expiry (>120s) rejects a slow-dribble walk even when
+    //    every inter-page gap stays <= 25s (inside the 30s idle window).
+    let t2 = 3_000 * SEC;
+    let (_, _, _, mut dribble_tok) =
+        domain.test_finish_policy_page1_at(make_rows(5 * 4096 + 1, 200_000), Vec::new(), true, t2);
+    for step in 1..=4u64 {
+        let (rows, complete, errs, next) =
+            domain.test_continue_policy_page_at(&dribble_tok, t2 + step * 25 * SEC);
+        assert_eq!(rows.len(), 4096, "step {step} at {}s must succeed", step * 25);
+        assert!(!complete && errs.is_empty() && !next.is_empty());
+        dribble_tok = next;
+    }
+    // Step 5 at t2+125s: idle gap is 25s <= 30s, but total age 125s > 120s.
+    let (rows, complete, errs, next) =
+        domain.test_continue_policy_page_at(&dribble_tok, t2 + 125 * SEC);
+    assert!(rows.is_empty() && !complete && next.is_empty());
+    assert_eq!(errs, vec!["stale-capture".to_string()]);
+    assert_eq!(domain.policy_capture_count(), 0);
+
+    // 4. Bounded capacity (cap = 4) with true LRU eviction: create c1..c4 at
+    //    t3+1s..+4s, touch c1 at t3+5s so c2 becomes strictly LRU, then insert
+    //    c5 at t3+6s -> c2 is evicted while c1_next/c3/c4/c5 survive.
+    let t3 = 4_000 * SEC;
+    let (_, _, _, c1) =
+        domain.test_finish_policy_page1_at(make_rows(8193, 300_000), Vec::new(), true, t3 + SEC);
+    let (_, _, _, c2) = domain.test_finish_policy_page1_at(
+        make_rows(4097, 400_000),
+        Vec::new(),
+        true,
+        t3 + 2 * SEC,
+    );
+    let (_, _, _, c3) = domain.test_finish_policy_page1_at(
+        make_rows(4097, 500_000),
+        Vec::new(),
+        true,
+        t3 + 3 * SEC,
+    );
+    let (_, _, _, c4) = domain.test_finish_policy_page1_at(
+        make_rows(4097, 600_000),
+        Vec::new(),
+        true,
+        t3 + 4 * SEC,
+    );
+    assert_eq!(domain.policy_capture_count(), 4);
+    let (_, _, _, c1_next) = domain.test_continue_policy_page_at(&c1, t3 + 5 * SEC);
+    assert!(!c1_next.is_empty());
+    let (_, _, _, c5) = domain.test_finish_policy_page1_at(
+        make_rows(4097, 700_000),
+        Vec::new(),
+        true,
+        t3 + 6 * SEC,
+    );
+    assert_eq!(domain.policy_capture_count(), 4);
+    let (_, _, errs_c2, _) = domain.test_continue_policy_page_at(&c2, t3 + 7 * SEC);
+    assert_eq!(errs_c2, vec!["stale-capture".to_string()], "c2 must be LRU-evicted");
+    for live in [c1_next, c3, c4, c5] {
+        let (rows, complete, errs, next) = domain.test_continue_policy_page_at(&live, t3 + 8 * SEC);
+        assert!(complete && errs.is_empty() && next.is_empty() && !rows.is_empty());
+    }
+    assert_eq!(domain.policy_capture_count(), 0);
+
+    // 5. Direct `Coordinator::stop_inner(false)` teardown clears retained
+    //    captures while keeping post-stop token allocation strictly monotonic.
+    let t4 = 5_000 * SEC;
+    let (_, _, _, pre_stop) =
+        domain.test_finish_policy_page1_at(make_rows(4097, 800_000), Vec::new(), true, t4);
+    assert_eq!(domain.policy_capture_count(), 1);
+    coordinator.stop_inner(false);
+    assert_eq!(domain.policy_capture_count(), 0, "stop_inner must clear policy captures");
+    let (rows, complete, errs, next) = domain.test_continue_policy_page_at(&pre_stop, t4 + SEC);
+    assert!(rows.is_empty() && !complete && next.is_empty());
+    assert_eq!(errs, vec!["stale-capture".to_string()]);
+    let (_, _, _, post_stop) =
+        domain.test_finish_policy_page1_at(make_rows(4097, 900_000), Vec::new(), true, t4 + 2 * SEC);
+    assert!(post_stop > pre_stop, "tokens must stay monotonic across stop_inner");
+    coordinator.stop_inner(false);
+    assert_eq!(domain.policy_capture_count(), 0);
+}
+
 /// An unpumped (stalled) worker reaches the bounded one-second ack deadline:
 /// the READ is incomplete with a worker-ack-timeout error, never a hang.
 #[test]

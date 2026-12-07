@@ -103,10 +103,9 @@ pub(crate) struct SessionDomain {
     /// workers are reaped and shutdown joins any in-flight clear before
     /// `stop_with_event_stream()` and the `#9900` quarantine check.
     async_clear_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
-    /// #10512: helper-owned READ captures survive page-to-page control
-    /// requests. Tokens are opaque to Go; entries expire when idle.
-    policy_captures: Arc<Mutex<std::collections::HashMap<String, PolicyCapture>>>,
-    policy_capture_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// #10512 / #19420: helper-owned bounded READ capture store surviving
+    /// page-to-page control requests with single-use monotonic token rotation.
+    policy_captures: Arc<super::policy_capture::PolicyCaptureStore>,
     /// #6819 §7 test seam, SHARED rather than copied. The six tests that set it
     /// do so on the `Coordinator` after construction; a copied `usize` would
     /// leave the handle reading 0 and every cap assertion would pass against
@@ -140,14 +139,6 @@ pub(crate) struct SessionDomain {
     pub(in crate::afxdp) clear_mirror_proceed: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
 }
 
-/// Buffered helper-owned policy READ page state. The buffer is bounded by
-/// `POLICY_CAPTURE_LIMIT`; the opaque token is only a map key.
-struct PolicyCapture {
-    rows: Vec<crate::protocol::SessionPolicyMatch>,
-    errors: Vec<String>,
-    offset: usize,
-    last_used: std::time::Instant,
-}
 /// #10512: recorded outcome summary of one epoch-scoped helper mutation.
 ///
 /// Replayed verbatim when the exact `(epoch, operation_id, mutation_id)`
@@ -592,8 +583,7 @@ impl SessionDomain {
             helper_mutations: Arc::new(Mutex::new(HelperMutationStore::default())),
             async_clear_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             async_clear_threads: Arc::new(Mutex::new(Vec::new())),
-            policy_captures: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            policy_capture_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            policy_captures: Arc::new(super::policy_capture::PolicyCaptureStore::default()),
             #[cfg(test)]
             synced_import_cap_override: Arc::clone(synced_import_cap_override),
             #[cfg(test)]
@@ -1451,6 +1441,61 @@ impl SessionDomain {
         mirror_ok
     }
 
+    /// #19420: O(MAX_POLICY_CAPTURES) TTL prune called from the 1 Hz status
+    /// heartbeat so abandoned multi-page policy captures are reclaimed even if
+    /// no further policy commits run.
+    pub(crate) fn prune_expired_policy_captures(&self) {
+        self.policy_captures
+            .prune_expired_at(self.policy_captures.now_ns());
+    }
+
+    /// #19420: drop retained policy captures on coordinator teardown while
+    /// keeping the token sequence strictly monotonic so pre-stop tokens can
+    /// never alias later captures.
+    pub(crate) fn clear_policy_captures(&self) {
+        self.policy_captures.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) const POLICY_CAPTURE_IDLE_TTL_NS: u64 =
+        super::policy_capture::POLICY_CAPTURE_IDLE_TTL_NS;
+
+    #[cfg(test)]
+    pub(crate) fn policy_capture_count(&self) -> usize {
+        self.policy_captures.active_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_advance_policy_clock_ns(&self, delta_ns: u64) {
+        self.policy_captures.advance_clock_ns(delta_ns);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_finish_policy_page1_at(
+        &self,
+        rows: Vec<crate::protocol::SessionPolicyMatch>,
+        errors: Vec<String>,
+        complete: bool,
+        now_ns: u64,
+    ) -> (Vec<crate::protocol::SessionPolicyMatch>, bool, Vec<String>, String) {
+        self.policy_captures
+            .finish_initial_page_at(rows, errors, complete, now_ns)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_continue_policy_page_at(
+        &self,
+        token: &str,
+        now_ns: u64,
+    ) -> (Vec<crate::protocol::SessionPolicyMatch>, bool, Vec<String>, String) {
+        self.policy_captures.continue_page_at(token, now_ns)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_prune_policy_captures_at(&self, now_ns: u64) {
+        self.policy_captures.prune_expired_at(now_ns);
+    }
+
     /// #10512: enumerate policy-tagged sessions from the helper-owned authority.
     /// The request is fanned out to every live worker because worker tables
     /// provide the creation/identity pair needed for conditional deletes. A
@@ -1469,42 +1514,15 @@ impl SessionDomain {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
         use crate::afxdp::POLICY_READ_CAPTURE_LIMIT as CAPTURE_LIMIT;
-        const PAGE_ROWS: usize = 4096;
-        const CAPTURE_IDLE: Duration = Duration::from_secs(30);
 
         const WORKER_ACK_WAIT: Duration = Duration::from_secs(1);
-        let now = Instant::now();
-        {
-            let mut captures = self
+        let now_ns = self.policy_captures.now_ns();
+        if !request.continuation.is_empty() {
+            return self
                 .policy_captures
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            captures.retain(|_, capture| now.duration_since(capture.last_used) <= CAPTURE_IDLE);
-            if !request.continuation.is_empty() {
-                let Some(mut capture) = captures.remove(&request.continuation) else {
-                    return (
-                        Vec::new(),
-                        false,
-                        vec!["stale-capture".to_string()],
-                        String::new(),
-                    );
-                };
-                let start = capture.offset.min(capture.rows.len());
-                let end = start.saturating_add(PAGE_ROWS).min(capture.rows.len());
-                let page = capture.rows[start..end].to_vec();
-                capture.offset = end;
-                capture.last_used = now;
-                let complete = end >= capture.rows.len() && capture.errors.is_empty();
-                let errors = capture.errors.clone();
-                let continuation = if end < capture.rows.len() {
-                    captures.insert(request.continuation.clone(), capture);
-                    request.continuation.clone()
-                } else {
-                    String::new()
-                };
-                return (page, complete, errors, continuation);
-            }
+                .continue_page_at(&request.continuation, now_ns);
         }
+        self.policy_captures.prune_expired_at(now_ns);
 
         let wanted: HashSet<u32> =
             request.policy_ids.iter().copied().filter(|id| *id != 0).collect();
@@ -1645,33 +1663,9 @@ impl SessionDomain {
             all_errors.push("capture-limit".to_string());
             complete = false;
         }
-        let token = format!(
-            "policy-{:016x}",
-            self.policy_capture_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let row_count = rows.len();
-        let end = row_count.min(PAGE_ROWS);
-        let page = rows[..end].to_vec();
-        let continuation = if end < row_count {
-            self.policy_captures
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(
-                    token.clone(),
-                    PolicyCapture {
-                        rows,
-                        errors: all_errors.clone(),
-                        offset: end,
-                        last_used: now,
-                    },
-                );
-            token
-        } else {
-            String::new()
-        };
-        let page_complete = end >= row_count && complete && all_errors.is_empty();
-        (page, page_complete, all_errors, continuation)
+        let insert_now_ns = self.policy_captures.now_ns();
+        self.policy_captures
+            .finish_initial_page_at(rows, all_errors, complete, insert_now_ns)
     }
 
     /// #9629: the operator-facing HA status for one RG, read lock-free.

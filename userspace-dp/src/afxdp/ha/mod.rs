@@ -12,6 +12,7 @@ mod state;
 pub(in crate::afxdp) use deferred_prewarm::{DeferredPrewarmExecutor, DeferredPrewarmJob};
 mod counter_query;
 mod export;
+mod policy_capture;
 mod session_domain;
 mod session_import;
 // #6785/#11360: typed import outcomes and their distinct refusal/repair wire

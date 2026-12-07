@@ -137,6 +137,130 @@ func TestDaemonCaptureIncompleteReadDeletesPartial15162(t *testing.T) {
 	}
 }
 
+// #19420: daemon prepublish capture + invalidation over the REAL Manager must
+// reconstruct and delete >8192 matching sessions across 3+ rotated-token pages
+// (4096 + 4096 + 808 = 9000) with zero error.
+func TestDaemonCaptureMultiPage3PlusDeletesAll19420(t *testing.T) {
+	dir, err := os.MkdirTemp("", "x19420")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "control.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	oldCfg := twoPolicyConfig([]string{"p-first", "tmp", "web"}, nil)
+	newCfg := twoPolicyConfig([]string{"p-first", "web"}, nil)
+	tmpID := dpuserspace.PolicyIDsByStableKey(oldCfg)["trust->untrust/tmp"]
+	if tmpID == 0 {
+		t.Fatal("precondition: tmp policy id must be non-zero")
+	}
+	const totalRows = 9000
+	const pageRows = 4096
+	all := make([]dpuserspace.SessionPolicyMatch, totalRows)
+	for i := 0; i < totalRows; i++ {
+		all[i] = dpuserspace.SessionPolicyMatch{
+			AddrFamily: 4, PolicyID: tmpID, ExpectedRTFlowSessionID: uint64(i + 1),
+			Tuple: dpuserspace.SessionPolicyTuple{
+				AddrFamily: 4, Protocol: 6, SrcIP: "10.0.0.1", DstIP: "10.0.0.2",
+				SrcPort: uint16(10000 + i), DstPort: 80,
+			},
+		}
+	}
+
+	var pagesServed atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				var req dpuserspace.ControlRequest
+				if json.NewDecoder(conn).Decode(&req) != nil {
+					return
+				}
+				resp := dpuserspace.ControlResponse{OK: true, SessionPolicyComplete: true}
+				if req.SessionPolicyList != nil {
+					pagesServed.Add(1)
+					switch req.SessionPolicyList.Continuation {
+					case "":
+						resp = dpuserspace.ControlResponse{
+							OK:                        true,
+							SessionPolicyMatches:      all[:pageRows],
+							SessionPolicyContinuation: "policy-0000000000000000",
+						}
+					case "policy-0000000000000000":
+						resp = dpuserspace.ControlResponse{
+							OK:                        true,
+							SessionPolicyMatches:      all[pageRows : 2*pageRows],
+							SessionPolicyContinuation: "policy-0000000000000001",
+						}
+					case "policy-0000000000000001":
+						resp = dpuserspace.ControlResponse{
+							OK:                    true,
+							SessionPolicyMatches:  all[2*pageRows:],
+							SessionPolicyComplete: true,
+						}
+					default:
+						resp = dpuserspace.ControlResponse{
+							OK:                           true,
+							SessionPolicyComplete:        false,
+							SessionPolicyPerWorkerErrors: []string{"stale-capture"},
+						}
+					}
+				}
+				_ = json.NewEncoder(conn).Encode(resp)
+			}()
+		}
+	}()
+
+	fixture := dpuserspace.NewPolicySnapshotRecoveryFixtureForTest(oldCfg, newCfg, socket)
+	base := &policySnapshotRecoveryDP12072{
+		policyInvalTestDP: &policyInvalTestDP{appliedConfig: oldCfg},
+		manager:           fixture.ManagerForTest(),
+	}
+	dp := &policyIncompleteRealDP15162{policySnapshotRecoveryDP12072: base}
+	d := &Daemon{applySem: semaphore.NewWeighted(1)}
+	d.setDataplane(dp)
+	if err := d.applySem.Acquire(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	defer d.applySem.Release(1)
+	d.armPolicyInvalidationPlan(oldCfg, newCfg)
+	d.capturePolicyInvalidationLocked(newCfg)
+	capture := d.policyInvalidationCapture
+	if capture == nil {
+		t.Fatal("capture missing")
+	}
+	if capture.readErr != nil {
+		t.Fatalf("multi-page READ must succeed, got readErr=%v", capture.readErr)
+	}
+	if capture.deleted.enumFailed {
+		t.Fatal("multi-page READ must not mark enumFailed")
+	}
+	if len(capture.deleted.policy) != totalRows {
+		t.Fatalf("captured %d matches, want %d", len(capture.deleted.policy), totalRows)
+	}
+	if err := d.deleteInvalidatedSessions(capture.deleted, dataplane.DeleteReasonPolicyDeleted, "deleted"); err != nil {
+		t.Fatalf("delete captured sessions: %v", err)
+	}
+	if len(dp.deleteCalls) != 1 {
+		t.Fatalf("DeletePolicySessions got %d calls, want 1", len(dp.deleteCalls))
+	}
+	if len(dp.deleteCalls[0]) != totalRows {
+		t.Fatalf("DeletePolicySessions deleted %d rows, want %d", len(dp.deleteCalls[0]), totalRows)
+	}
+	if got := pagesServed.Load(); got != 3 {
+		t.Fatalf("helper served %d pages, want 3", got)
+	}
+}
+
 func TestDeferredLostACKNeighborInterleavingFourCells12072(t *testing.T) {
 	for _, debtGeneration := range []uint64{0, 7} {
 		for _, neighborChange := range []bool{false, true} {

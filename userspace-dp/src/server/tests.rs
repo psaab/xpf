@@ -10571,6 +10571,68 @@ mod routing_domain_delete_7160 {
         );
     }
 
+    /// #19420: dispatching the 1 Hz `"status"` control verb prunes expired
+    /// policy-READ captures even when no further policy commits run.
+    #[test]
+    fn policy_list_status_heartbeat_prunes_expired_capture_19420() {
+        let state = Arc::new(Mutex::new(ServerState {
+            status: ProcessStatus::default(),
+            snapshot: None,
+            afxdp: afxdp::Coordinator::new(),
+            state_writer: Arc::new(StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        }));
+        let rows: Vec<crate::protocol::SessionPolicyMatch> = (0..4097)
+            .map(|i| crate::protocol::SessionPolicyMatch {
+                addr_family: 4,
+                policy_id: 5,
+                expected_rt_flow_session_id: (i as u64) + 1,
+                ..Default::default()
+            })
+            .collect();
+        let (domain, token) = {
+            let guard = state.lock().expect("state lock");
+            let domain = guard.afxdp.session_domain().clone();
+            let now_ns = crate::afxdp::monotonic_nanos();
+            let (_, _, _, token) = domain.test_finish_policy_page1_at(rows, Vec::new(), true, now_ns);
+            assert_eq!(domain.policy_capture_count(), 1);
+            (domain, token)
+        };
+        assert!(!token.is_empty());
+
+        // Advance the store's monotonic test clock past the 30 s idle TTL
+        // (immune to freshly booted VMs with uptime < 30 s).
+        domain.test_advance_policy_clock_ns(
+            crate::afxdp::SessionDomain::POLICY_CAPTURE_IDLE_TTL_NS + 1,
+        );
+
+        let status_resp = run_request(state.clone(), req("status"));
+        assert!(status_resp.ok, "status verb must succeed: {:?}", status_resp.error);
+        assert_eq!(
+            domain.policy_capture_count(),
+            0,
+            "status heartbeat must prune expired policy capture"
+        );
+
+        // Continuing with the pruned token through the real handler fails closed.
+        let mut cont = req("list_sessions_by_policy");
+        cont.session_policy_list = Some(crate::protocol::SessionPolicyListRequest {
+            policy_ids: vec![5],
+            mode: "prepublish".to_string(),
+            continuation: token,
+            ..Default::default()
+        });
+        let cont_resp = run_request(state, cont);
+        assert!(cont_resp.ok);
+        assert!(!cont_resp.session_policy_complete);
+        assert!(cont_resp.session_policy_matches.is_empty());
+        assert_eq!(
+            cont_resp.session_policy_per_worker_errors,
+            vec!["stale-capture".to_string()]
+        );
+    }
+
     /// Default-domain scoped delete amid a tenant collision: only the
     /// default row goes (stated domain 1 selects it exactly).
     #[test]

@@ -1690,8 +1690,9 @@ sync.
   alias retirement (`retire.rs`), lookup, restamp, owner-RG indexes, reverse
   synthesis, and their counters.
 - `ha/` — HA session state on the helper side: export to and import from the
-  peer (`ha/export.rs`, `ha/session_import.rs`), HA group state, session domains,
-  counter queries and tunnel purge.
+  peer (`ha/export.rs`, `ha/session_import.rs`), HA group state, session domains
+  (`ha/session_domain.rs`), bounded multi-page policy-READ captures
+  (`ha/policy_capture.rs`), counter queries and tunnel purge.
 - `bpf_map/` — the BPF maps shared with the XDP shim: pinning (`pin.rs`),
   conntrack-map I/O and value builders (`conntrack_io.rs`,
   `publish_conntrack.rs`), the control row, steering owners, the tuple gate,
