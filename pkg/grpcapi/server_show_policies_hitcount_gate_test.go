@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -65,7 +66,7 @@ func allowWebPolicyID(t *testing.T, store *configstore.Store) uint32 {
 	for setID, zpp := range cfg.Security.Policies {
 		for ruleIndex, pol := range zpp.Policies {
 			if pol.Name == "allow-web" {
-				return uint32(setID)*dataplane.MaxRulesPerPolicy + uint32(ruleIndex)
+				return dpuserspace.PolicyCounterID(uint32(setID), uint32(ruleIndex))
 			}
 		}
 	}

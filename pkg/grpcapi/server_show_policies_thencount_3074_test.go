@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -58,7 +59,7 @@ func thenCountSlots(t *testing.T, store *configstore.Store) (counted, plain uint
 	cfg := store.ActiveConfig()
 	for setID, zpp := range cfg.Security.Policies {
 		for i, pol := range zpp.Policies {
-			id := uint32(setID)*dataplane.MaxRulesPerPolicy + uint32(i)
+			id := dpuserspace.PolicyCounterID(uint32(setID), uint32(i))
 			switch pol.Name {
 			case "counted-web":
 				counted = id

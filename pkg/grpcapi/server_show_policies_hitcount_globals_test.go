@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -77,7 +78,7 @@ security {
 // the same alignment the dataplane and #3045/#3050 use.
 func globalDenyPolicyID(store *configstore.Store) uint32 {
 	cfg := store.ActiveConfig()
-	return uint32(len(cfg.Security.Policies))*dataplane.MaxRulesPerPolicy + 0
+	return dpuserspace.PolicyCounterID(uint32(len(cfg.Security.Policies)), 0)
 }
 
 // TestShowPoliciesHitCountIncludesGlobalPolicies is the #3059 fail-on-revert

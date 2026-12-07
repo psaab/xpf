@@ -54,17 +54,84 @@ const lenientDroppedConstraintToken = "lenient-dropped-policy-enforcement-constr
 // Must stay in lock-step with userspace-dp policy.rs UNREPRESENTABLE_ADDRESS_SENTINEL.
 const unsupportedAddressSentinel = "__unsupported_address__"
 
-// PolicyCounterID returns the slice-index COUNTER handle for the policy at
-// (policySetID, sliceIndex): policySetID*MaxRulesPerPolicy + sliceIndex.
+const (
+	// PolicyCounterSliceBits is the bit width reserved for the per-set slice
+	// index in PolicyCounterID handles. 16 bits represent slice indices
+	// 0..65535 (65536 rules per set == MaxTotalPolicyRuleExpansion), so no
+	// committable policy set can overflow its slice-index field into the next
+	// policy set's handle range (#19413).
+	PolicyCounterSliceBits = 16
+
+	// PolicyCounterRuleStride is the number of distinct slice indices per
+	// policy set in PolicyCounterID (1 << 16 = 65536).
+	PolicyCounterRuleStride uint32 = 1 << PolicyCounterSliceBits
+
+	policyCounterSliceMask uint32 = PolicyCounterRuleStride - 1
+
+	// policyCounterMaxSetID is the exclusive upper bound on policySetID in
+	// PolicyCounterID (0..65534, >15x MaxPolicySets = 4096). Reserving
+	// policySetID == 0xFFFF guarantees no valid counter handle can ever equal
+	// dataplane.DefaultPolicySentinelID (0xFFFFFFFF) or invalidPolicyCounterID.
+	policyCounterMaxSetID uint32 = 0xFFFF
+
+	// invalidPolicyCounterID is returned by PolicyCounterID when policySetID
+	// or sliceIndex exceeds the representable handle domain. It lives in the
+	// reserved 0xFFFFxxxx block (distinct from DefaultPolicySentinelID
+	// 0xFFFFFFFF) so an out-of-range handle never aliases a valid policy or
+	// the implicit default-policy counter.
+	invalidPolicyCounterID uint32 = 0xFFFFFFFE
+)
+
+// Compile-time invariants pinning PolicyCounterID injectivity across the full
+// committable config domain (#19413):
+//   - every slice index in a MaxTotalPolicyRuleExpansion (65536) set fits in
+//     PolicyCounterSliceBits (0..65535);
+//   - every committable set ordinal (0..MaxPolicySets, including the global
+//     set at ordinal == len(zonePairs)) fits strictly below policyCounterMaxSetID;
+//   - invalidPolicyCounterID never equals dataplane.DefaultPolicySentinelID.
+const (
+	_ uint32 = PolicyCounterRuleStride - MaxTotalPolicyRuleExpansion
+	_ uint32 = policyCounterMaxSetID - dataplane.MaxPolicySets - 1
+	_ uint32 = dataplane.DefaultPolicySentinelID - invalidPolicyCounterID - 1
+)
+
+// encodePolicyCounterID packs (policySetID, sliceIndex) into the injective
+// uint32 counter handle shared by all per-policy counter readers and the
+// resolver. Returns (invalidPolicyCounterID, false) if either coordinate
+// exceeds the representable domain.
+func encodePolicyCounterID(policySetID, sliceIndex uint32) (uint32, bool) {
+	if policySetID >= policyCounterMaxSetID || sliceIndex >= PolicyCounterRuleStride {
+		return invalidPolicyCounterID, false
+	}
+	return (policySetID << PolicyCounterSliceBits) | sliceIndex, true
+}
+
+// PolicyCounterID returns the injective slice-index COUNTER handle for the
+// policy at (policySetID, sliceIndex): (policySetID << 16) | sliceIndex.
 // This is the ONLY positional encoding left after #16560 and it is a
 // handle, not an identity: the counter store is name-keyed, so the handle
-// only needs caller/resolver agreement. It stays in the legacy 256-wide
-// block geometry so the retired eBPF policy_counters map (MAX_POLICIES
-// entries) keeps working; MaxPolicySets bounds policySetID. Runtime
-// PolicyIDs (policyID below) are a different namespace: contiguous
-// per-set ranges, span-accumulated.
+// only needs injective caller/resolver agreement. Using a 16-bit slice
+// field (65536 indices per set == MaxTotalPolicyRuleExpansion) and a
+// 16-bit set field (0..65534, reserving 0xFFFF for DefaultPolicySentinelID
+// and invalidPolicyCounterID) ensures sets with >256 rules never collide
+// with subsequent sets or globals (#19413). Runtime PolicyIDs (policyID
+// below) are a different namespace: contiguous per-set ranges,
+// span-accumulated.
 func PolicyCounterID(policySetID uint32, sliceIndex uint32) uint32 {
-	return policySetID*dataplane.MaxRulesPerPolicy + sliceIndex
+	id, _ := encodePolicyCounterID(policySetID, sliceIndex)
+	return id
+}
+
+// DecodePolicyCounterID is the exact inverse of PolicyCounterID for every
+// valid (policySetID, sliceIndex) pair. It returns ok=false for the reserved
+// 0xFFFFxxxx block (including dataplane.DefaultPolicySentinelID and
+// invalidPolicyCounterID).
+func DecodePolicyCounterID(policyID uint32) (policySetID uint32, sliceIndex uint32, ok bool) {
+	policySetID = policyID >> PolicyCounterSliceBits
+	if policySetID >= policyCounterMaxSetID {
+		return 0, 0, false
+	}
+	return policySetID, policyID & policyCounterSliceMask, true
 }
 
 // policyRuleSlot describes a single configured policy's assignment within
@@ -106,7 +173,7 @@ func (s policyRuleSlot) policyID() uint32 {
 // advances its set-local rule index by config.PolicyRuleExpansionSpan.
 // A set may therefore hold far more than the legacy 256-ID block; the only
 // expansion bound is MaxTotalPolicyRuleExpansion across all sets, plus
-// MaxPolicySets on the number of sets (the legacy counter-handle geometry).
+// MaxPolicySets on the number of sets.
 // MaxTotalPolicyRuleExpansion aliases config.MaxTotalPolicyRuleExpansion
 // (#11081/#17328): the Rust evaluator scans pair + wildcard + global tiers
 // linearly per new flow — an unbounded set list is per-packet CPU

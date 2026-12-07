@@ -7,6 +7,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -70,13 +71,13 @@ func quarantine14361Server(t *testing.T, seedDead bool) *Server {
 	}
 	// Seed stale counters for the wholly-quarantined rules: if GetPolicies
 	// reads them (no !Quarantined gate) the stale hits surface.
-	base := uint32(len(cfg.Security.Policies)) * dataplane.MaxRulesPerPolicy
+	globalSetID := uint32(len(cfg.Security.Policies))
 	counters := map[uint32]dataplane.CounterValue{}
 	if seedDead {
 		// dead-pair is the last zone-pair set, rule 0.
-		pairBase := uint32(len(cfg.Security.Policies)-1) * dataplane.MaxRulesPerPolicy
-		counters[pairBase] = dataplane.CounterValue{Packets: 99, Bytes: 9900}
-		counters[base+1] = dataplane.CounterValue{Packets: 23, Bytes: 2300}
+		pairSetID := uint32(len(cfg.Security.Policies) - 1)
+		counters[dpuserspace.PolicyCounterID(pairSetID, 0)] = dataplane.CounterValue{Packets: 99, Bytes: 9900}
+		counters[dpuserspace.PolicyCounterID(globalSetID, 1)] = dataplane.CounterValue{Packets: 23, Bytes: 2300}
 	}
 	return &Server{store: store, dp: &schedulerCounterGRPCDP{
 		Manager:  dataplane.New(),

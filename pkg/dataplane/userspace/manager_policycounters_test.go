@@ -44,7 +44,7 @@ func TestReadPolicyCountersUsesHelperPolicyRuleCounters(t *testing.T) {
 		t.Fatalf("lan/wan allow-dns counter = %+v, want packets=7 bytes=700", got)
 	}
 
-	got, err = m.ReadPolicyCounters(dataplane.MaxRulesPerPolicy)
+	got, err = m.ReadPolicyCounters(PolicyCounterID(1, 0))
 	if err != nil {
 		t.Fatalf("ReadPolicyCounters global: %v", err)
 	}

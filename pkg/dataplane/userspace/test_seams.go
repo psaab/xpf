@@ -391,3 +391,20 @@ func (m *Manager) SeedInterfaceCountersStateForTest(status *ProcessStatus, snaps
 	cp := *status
 	m.helperStatusView.Store(&cp)
 }
+
+// SeedPolicyCountersStateForTest seeds a Manager's retained config snapshot
+// and helper-published per-rule policy counters (with bpfShim cleared) so
+// cross-package tests (CLI, gRPC, REST, Prometheus) can exercise the real
+// ReadAllPolicyCounters and ReadPolicyCounters paths without spawning a
+// helper process (#19413).
+func (m *Manager) SeedPolicyCountersStateForTest(cfg *config.Config, counters []PolicyRuleCounterStatus) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.bpfShim = nil
+	if cfg != nil {
+		m.lastSnapshot = &ConfigSnapshot{Config: cfg}
+	} else {
+		m.lastSnapshot = nil
+	}
+	m.lastStatus.PolicyRuleCounters = append([]PolicyRuleCounterStatus(nil), counters...)
+}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 func wildcardPolicyConfig12094(t *testing.T) (*config.Config, *CLI) {
@@ -23,12 +24,12 @@ func wildcardPolicyConfig12094(t *testing.T) (*config.Config, *CLI) {
 	counters := make(map[uint32]dataplane.CounterValue)
 	for setIdx, zpp := range cfg.Security.Policies {
 		for ruleIdx := range zpp.Policies {
-			id := uint32(setIdx)*dataplane.MaxRulesPerPolicy + uint32(ruleIdx)
+			id := dpuserspace.PolicyCounterID(uint32(setIdx), uint32(ruleIdx))
 			packets := uint64(id) + 1000
 			counters[id] = dataplane.CounterValue{Packets: packets, Bytes: packets * 10}
 		}
 	}
-	globalID := uint32(len(cfg.Security.Policies)) * dataplane.MaxRulesPerPolicy
+	globalID := dpuserspace.PolicyCounterID(uint32(len(cfg.Security.Policies)), 0)
 	counters[globalID] = dataplane.CounterValue{Packets: uint64(globalID) + 1000, Bytes: (uint64(globalID) + 1000) * 10}
 	counters[dataplane.DefaultPolicySentinelID] = dataplane.CounterValue{Packets: 9000, Bytes: 90000}
 	c := &CLI{

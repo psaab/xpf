@@ -9,9 +9,8 @@ import (
 )
 
 // buildManyPolicyConfig returns a config with `sets` zone-pair sets each holding
-// `perSet` rules (perSet must stay below MaxRulesPerPolicy so the
-// policySetID*MaxRulesPerPolicy+sliceIndex handle encoding is valid), the
-// matching helper-published per-rule counters, and every valid policy handle.
+// `perSet` rules, the matching helper-published per-rule counters, and every
+// valid policy handle via PolicyCounterID.
 // The k-th rule of set s gets packets = s*perSet+k+1, bytes = (s*perSet+k+1)*10.
 func buildManyPolicyConfig(sets, perSet int) (*config.Config, []PolicyRuleCounterStatus, []uint32) {
 	var zpps []*config.ZonePairPolicies
@@ -29,7 +28,7 @@ func buildManyPolicyConfig(sets, perSet int) (*config.Config, []PolicyRuleCounte
 				Packets: v,
 				Bytes:   v * 10,
 			})
-			ids = append(ids, uint32(s)*dataplane.MaxRulesPerPolicy+uint32(k))
+			ids = append(ids, PolicyCounterID(uint32(s), uint32(k)))
 		}
 		zpps = append(zpps, &config.ZonePairPolicies{FromZone: from, ToZone: "wan", Policies: rules})
 	}
@@ -66,7 +65,7 @@ func TestReadAllPolicyCountersMatchesPerPolicy(t *testing.T) {
 		t.Fatalf("ReadAllPolicyCounters: %v", err)
 	}
 
-	for _, id := range []uint32{1, dataplane.MaxRulesPerPolicy, dataplane.DefaultPolicySentinelID} {
+	for _, id := range []uint32{PolicyCounterID(0, 1), PolicyCounterID(1, 0), dataplane.DefaultPolicySentinelID} {
 		want, werr := m.ReadPolicyCounters(id)
 		if werr != nil {
 			t.Fatalf("ReadPolicyCounters(%d): %v", id, werr)
@@ -118,7 +117,7 @@ func TestReadAllPolicyCountersBuildsIndexOnce(t *testing.T) {
 		t.Fatalf("ReadAllPolicyCounters returned %d counters; want %d", len(result), n)
 	}
 	// Spot-check: set 4, rule 10 -> value 4*64+10+1 = 267.
-	if got := result[uint32(4)*dataplane.MaxRulesPerPolicy+10]; got != (dataplane.CounterValue{Packets: 267, Bytes: 2670}) {
+	if got := result[PolicyCounterID(4, 10)]; got != (dataplane.CounterValue{Packets: 267, Bytes: 2670}) {
 		t.Fatalf("set4/rule10 counter = %+v, want {Packets:267 Bytes:2670}", got)
 	}
 

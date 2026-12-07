@@ -6,6 +6,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 // TestPoliciesHandlerMixedScopeGlobalKeepsLiveCounters12897 is the #12897
@@ -46,12 +47,12 @@ func TestPoliciesHandlerMixedScopeGlobalKeepsLiveCounters12897(t *testing.T) {
 	// The store carries one zone-pair set (trust->untrust), so the global
 	// counter ids continue at policy set 1. Seed BOTH so a pass cannot come
 	// from an unread zero.
-	base := uint32(len(cfg.Security.Policies)) * dataplane.MaxRulesPerPolicy
+	globalSetID := uint32(len(cfg.Security.Policies))
 	s := &Server{store: store, dp: &schedulerCounterAPIDP{
 		Manager: dataplane.New(),
 		counters: map[uint32]dataplane.CounterValue{
-			base:     {Packets: 17, Bytes: 1700},
-			base + 1: {Packets: 23, Bytes: 2300},
+			dpuserspace.PolicyCounterID(globalSetID, 0): {Packets: 17, Bytes: 1700},
+			dpuserspace.PolicyCounterID(globalSetID, 1): {Packets: 23, Bytes: 2300},
 		},
 	}}
 

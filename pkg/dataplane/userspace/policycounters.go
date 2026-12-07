@@ -60,18 +60,19 @@ func buildPolicyRuleCounterIndex(status *ProcessStatus) map[string]PolicyRuleCou
 //     buildPolicyRuleCounterIndex). The numeric policyID passed to
 //     ReadPolicyCounters is ONLY a handle the callers use to identify which
 //     policy they want a name for. EVERY production caller computes that
-//     handle via PolicyCounterID (policySetID*MaxRulesPerPolicy +
-//     sliceIndex), where sliceIndex is the raw position in zpp.Policies —
-//     NOT the expanded ruleIndex.
+//     handle via PolicyCounterID ((policySetID << 16) | sliceIndex, #19413),
+//     where sliceIndex is the raw position in zpp.Policies — NOT the
+//     expanded ruleIndex.
 //
-// Therefore this resolver MUST decode the remainder as a direct slice index to
-// agree with the callers. Decoding it as a span-accumulated index (mapping the
-// handle into the preceding policy's expansion span) would mis-resolve the
-// counter of every policy that follows a multi-application policy to the
-// preceding policy. The counter store never indexes by the runtime id
-// (the helper is name-keyed; the legacy bpfShim policy_counters array is not
-// incremented in userspace mode), so there is nothing to "round-trip" against —
-// the only requirement is caller/resolver agreement, and both use slice index.
+// Therefore this resolver MUST decode via DecodePolicyCounterID and treat the
+// slice component as a direct slice index to agree with the callers. Decoding
+// it as a span-accumulated index (mapping the handle into the preceding
+// policy's expansion span) would mis-resolve the counter of every policy that
+// follows a multi-application policy to the preceding policy. The counter store
+// never indexes by the runtime id (the helper is name-keyed; the legacy bpfShim
+// policy_counters array is not incremented in userspace mode), so there is
+// nothing to "round-trip" against — the only requirement is injective
+// caller/resolver agreement, and both use PolicyCounterID/DecodePolicyCounterID.
 func policyRuleIDForCounter(cfg *config.Config, policyID uint32) string {
 	// #3363: the reserved sentinel doubles as the read handle for the IMPLICIT
 	// default-policy hit counter. The userspace helper reports that counter
@@ -87,8 +88,10 @@ func policyRuleIDForCounter(cfg *config.Config, policyID uint32) string {
 	if cfg == nil {
 		return ""
 	}
-	policySetID := policyID / dataplane.MaxRulesPerPolicy
-	ruleIndex := policyID % dataplane.MaxRulesPerPolicy
+	policySetID, ruleIndex, ok := DecodePolicyCounterID(policyID)
+	if !ok {
+		return ""
+	}
 	var currentSet uint32
 	for _, zpp := range cfg.Security.Policies {
 		if zpp == nil {
@@ -238,8 +241,9 @@ func (m *Manager) ReadAllPolicyCounters(cfg *config.Config) (map[uint32]dataplan
 			if rule == nil {
 				continue
 			}
-			put(PolicyCounterID(policySetID, uint32(i)),
-				stablePolicyRuleID(zpp.FromZone, zpp.ToZone, rule.Name))
+			if id, ok := encodePolicyCounterID(policySetID, uint32(i)); ok {
+				put(id, stablePolicyRuleID(zpp.FromZone, zpp.ToZone, rule.Name))
+			}
 		}
 		policySetID++
 	}
@@ -247,8 +251,9 @@ func (m *Manager) ReadAllPolicyCounters(cfg *config.Config) (map[uint32]dataplan
 		if rule == nil {
 			continue
 		}
-		put(PolicyCounterID(policySetID, uint32(i)),
-			stablePolicyRuleID("junos-global", "junos-global", rule.Name))
+		if id, ok := encodePolicyCounterID(policySetID, uint32(i)); ok {
+			put(id, stablePolicyRuleID("junos-global", "junos-global", rule.Name))
+		}
 	}
 	// #3363: the implicit default-policy hit counter is published under the
 	// stable rule id dataplane.DefaultPolicyName and read via the reserved

@@ -24,6 +24,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 // countingBulkCLIDP is a loaded cliRuntime whose bulk snapshot counts how
@@ -118,9 +119,8 @@ func TestCLIShowPoliciesDetailSingleSnapshot16693(t *testing.T) {
 	for i := range p {
 		bulk[uint32(i)] = dataplane.CounterValue{Packets: uint64(1000 + i), Bytes: uint64(2000 + i)}
 	}
-	// Global policies live in the set after the single zone-pair set:
-	// PolicyCounterID(1, 0) = 1*MaxRulesPerPolicy (256).
-	bulk[256] = dataplane.CounterValue{Packets: 9001, Bytes: 9002}
+	// Global policies live in the set after the single zone-pair set.
+	bulk[dpuserspace.PolicyCounterID(1, 0)] = dataplane.CounterValue{Packets: 9001, Bytes: 9002}
 	bulkCalls, perCalls := 0, 0
 	c := &CLI{dp: &countingBulkCLIDP{
 		Manager:   dataplane.New(),

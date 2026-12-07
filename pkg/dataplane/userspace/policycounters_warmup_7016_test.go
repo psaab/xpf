@@ -64,7 +64,7 @@ func TestWarmUpBulkSnapshotIsEmptyAndReadsUnpublished(t *testing.T) {
 		handle uint32
 	}{
 		{"zone-pair rule", 0},
-		{"global rule", dataplane.MaxRulesPerPolicy},
+		{"global rule", PolicyCounterID(1, 0)},
 		{"implicit default policy", dataplane.DefaultPolicySentinelID},
 	} {
 		v, err := read(tc.handle)

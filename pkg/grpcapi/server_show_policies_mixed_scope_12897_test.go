@@ -6,6 +6,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 // mixedScopeGlobalsGRPC12897 builds the #12897 decisive shape on the gRPC
@@ -41,12 +42,12 @@ func mixedScopeGlobalsGRPC12897(t *testing.T, seedDead bool) *Server {
 	}
 	// The store carries two zone-pair sets, so the global counter ids
 	// continue at policy set 2.
-	base := uint32(len(cfg.Security.Policies)) * dataplane.MaxRulesPerPolicy
+	globalSetID := uint32(len(cfg.Security.Policies))
 	counters := map[uint32]dataplane.CounterValue{
-		base: {Packets: 17, Bytes: 1700},
+		dpuserspace.PolicyCounterID(globalSetID, 0): {Packets: 17, Bytes: 1700},
 	}
 	if seedDead {
-		counters[base+1] = dataplane.CounterValue{Packets: 23, Bytes: 2300}
+		counters[dpuserspace.PolicyCounterID(globalSetID, 1)] = dataplane.CounterValue{Packets: 23, Bytes: 2300}
 	}
 	return &Server{store: store, dp: &schedulerCounterGRPCDP{
 		Manager:  dataplane.New(),

@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 type schedulerCounterAPIDP struct {
@@ -80,7 +81,7 @@ func scheduledCounterPolicyID(t *testing.T, store *configstore.Store) uint32 {
 				if setID == 0 {
 					t.Fatalf("scheduled policy compiled in policy set 0; test needs a nonzero policy set")
 				}
-				return uint32(setID)*dataplane.MaxRulesPerPolicy + uint32(ruleIndex)
+				return dpuserspace.PolicyCounterID(uint32(setID), uint32(ruleIndex))
 			}
 		}
 	}

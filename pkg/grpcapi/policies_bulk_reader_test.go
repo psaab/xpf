@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -75,7 +76,7 @@ func fullPolicyBulk(cfg *config.Config, scheduledID uint32) map[uint32]dataplane
 			if rule == nil {
 				continue
 			}
-			bulk[setID*dataplane.MaxRulesPerPolicy+uint32(i)] = dataplane.CounterValue{Packets: 1, Bytes: 10}
+			bulk[dpuserspace.PolicyCounterID(setID, uint32(i))] = dataplane.CounterValue{Packets: 1, Bytes: 10}
 		}
 		setID++
 	}
@@ -83,7 +84,7 @@ func fullPolicyBulk(cfg *config.Config, scheduledID uint32) map[uint32]dataplane
 		if rule == nil {
 			continue
 		}
-		bulk[setID*dataplane.MaxRulesPerPolicy+uint32(i)] = dataplane.CounterValue{Packets: 1, Bytes: 10}
+		bulk[dpuserspace.PolicyCounterID(setID, uint32(i))] = dataplane.CounterValue{Packets: 1, Bytes: 10}
 	}
 	bulk[dataplane.DefaultPolicySentinelID] = dataplane.CounterValue{Packets: 5, Bytes: 50}
 	bulk[scheduledID] = dataplane.CounterValue{Packets: 23, Bytes: 2300}

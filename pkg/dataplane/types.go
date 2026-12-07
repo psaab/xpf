@@ -1221,10 +1221,11 @@ const (
 const MaxZones = 64
 
 // MaxRulesPerPolicy is the legacy eBPF per-set block width
-// (MAX_RULES_PER_POLICY). Since #16560 it bounds only the slice-index
-// COUNTER handle geometry (see userspace.PolicyCounterID), not how many
-// expanded rules one policy set may contain: runtime PolicyIDs are
-// allocated as contiguous per-set ranges.
+// (MAX_RULES_PER_POLICY). Since #16560 it no longer limits how many
+// expanded rules one policy set may contain (runtime PolicyIDs are
+// contiguous per-set ranges), and since #19413 per-policy counter handles
+// use the injective 16-bit slice stride (userspace.PolicyCounterID).
+// Retained only as a compatibility alias for legacy eBPF geometry.
 const MaxRulesPerPolicy = config.MaxPolicyRulesPerSet
 
 // MaxPolicySets mirrors config.MaxPolicySets (MAX_POLICIES): the number

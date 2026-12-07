@@ -17,10 +17,11 @@ const MaxPolicyRulesPerSet = 256
 // pairs plus the global set) whose contiguous ID ranges fit the legacy
 // policy maps: policy_counters has MAX_POLICIES (4096) entries and
 // policy_rules has MAX_POLICIES*MAX_RULES_PER_POLICY entries, so the
-// slice-index counter handle (setOrdinal*256+sliceIndex, setOrdinal <
-// MaxPolicySets) and the span-accumulated runtime ID (bounded by
-// MaxTotalPolicyRuleExpansion) both stay in range. dataplane.MaxPolicySets
-// aliases this constant so commit and apply cannot diverge (#8317/#17328).
+// injective slice-index counter handle (userspace.PolicyCounterID,
+// (setOrdinal<<16)|sliceIndex, setOrdinal < 0xFFFF) and the
+// span-accumulated runtime ID (bounded by MaxTotalPolicyRuleExpansion)
+// both stay in range. dataplane.MaxPolicySets aliases this constant so
+// commit and apply cannot diverge (#8317/#17328).
 const MaxPolicySets = 4096
 
 // MaxTotalPolicyRuleExpansion is the canonical cap on the TOTAL expanded

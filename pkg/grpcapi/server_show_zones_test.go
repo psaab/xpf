@@ -7,6 +7,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -90,7 +91,7 @@ func scheduledCounterGRPCPolicyID(t *testing.T, store *configstore.Store) uint32
 				if setID == 0 {
 					t.Fatalf("scheduled policy compiled in policy set 0; test needs a nonzero policy set")
 				}
-				return uint32(setID)*dataplane.MaxRulesPerPolicy + uint32(ruleIndex)
+				return dpuserspace.PolicyCounterID(uint32(setID), uint32(ruleIndex))
 			}
 		}
 	}
@@ -106,9 +107,9 @@ func TestGetPoliciesExposesScheduledRuleCounters(t *testing.T) {
 		dp: &schedulerCounterGRPCDP{
 			Manager: dataplane.New(),
 			counters: map[uint32]dataplane.CounterValue{
-				1:                               {Packets: 99, Bytes: 9900},
-				policyID:                        {Packets: 23, Bytes: 2300},
-				dataplane.MaxRulesPerPolicy * 2: {Packets: 31, Bytes: 3100},
+				1:                                 {Packets: 99, Bytes: 9900},
+				policyID:                          {Packets: 23, Bytes: 2300},
+				dpuserspace.PolicyCounterID(2, 0): {Packets: 31, Bytes: 3100},
 			},
 		},
 	}
@@ -212,9 +213,9 @@ func TestGetPoliciesGatesCountersOnPolicyStats(t *testing.T) {
 			Manager: dataplane.New(),
 			counters: map[uint32]dataplane.CounterValue{
 				// plain-allow (no then count) occupies slot 0.
-				0:                               {Packets: 99, Bytes: 9900},
-				policyID:                        {Packets: 23, Bytes: 2300},
-				dataplane.MaxRulesPerPolicy * 2: {Packets: 31, Bytes: 3100},
+				0:                                 {Packets: 99, Bytes: 9900},
+				policyID:                          {Packets: 23, Bytes: 2300},
+				dpuserspace.PolicyCounterID(2, 0): {Packets: 31, Bytes: 3100},
 			},
 		},
 	}
@@ -257,7 +258,7 @@ func TestGetPoliciesExposesGlobalScheduledRuleCounters(t *testing.T) {
 		dp: &schedulerCounterGRPCDP{
 			Manager: dataplane.New(),
 			counters: map[uint32]dataplane.CounterValue{
-				dataplane.MaxRulesPerPolicy * 2: {Packets: 31, Bytes: 3100},
+				dpuserspace.PolicyCounterID(2, 0): {Packets: 31, Bytes: 3100},
 			},
 		},
 	}

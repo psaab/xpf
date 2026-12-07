@@ -6,6 +6,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 // mixedScopeGlobalsCLI12897 builds the #12897 decisive shape on the CLI store:
@@ -41,12 +42,12 @@ func mixedScopeGlobalsCLI12897(t *testing.T) (*CLI, *config.Config) {
 	}
 	// The store carries one zone-pair set (trust->untrust), so the global
 	// counter ids continue at policy set 1.
-	base := uint32(len(cfg.Security.Policies)) * dataplane.MaxRulesPerPolicy
+	globalSetID := uint32(len(cfg.Security.Policies))
 	c := &CLI{store: store, dp: &policyCounterCLIDP{
 		Manager: dataplane.New(),
 		counters: map[uint32]dataplane.CounterValue{
-			base:     {Packets: 17, Bytes: 1700},
-			base + 1: {Packets: 23, Bytes: 2300},
+			dpuserspace.PolicyCounterID(globalSetID, 0): {Packets: 17, Bytes: 1700},
+			dpuserspace.PolicyCounterID(globalSetID, 1): {Packets: 23, Bytes: 2300},
 		},
 	}}
 	return c, cfg

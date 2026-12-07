@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 // #3474: the REST zone-pair per-policy counter read handle must use the RAW
@@ -72,12 +73,11 @@ security {
 	}
 	cfg.Security.Policies[0].Policies = append([]*config.Policy{nil}, cfg.Security.Policies[0].Policies...)
 
-	const max = dataplane.MaxRulesPerPolicy
 	dp := &schedulerCounterAPIDP{
 		Manager: dataplane.New(),
 		counters: map[uint32]dataplane.CounterValue{
-			0*max + 1: {Packets: 42, Bytes: 4200}, // raw slice index of p1 (correct)
-			0*max + 0: {Packets: 88, Bytes: 8800}, // compacted index (the bug)
+			dpuserspace.PolicyCounterID(0, 1): {Packets: 42, Bytes: 4200}, // raw slice index of p1 (correct)
+			dpuserspace.PolicyCounterID(0, 0): {Packets: 88, Bytes: 8800}, // compacted index (the bug)
 		},
 	}
 	s := &Server{store: store, dp: dp}

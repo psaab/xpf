@@ -9,6 +9,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
 // #12094: the gRPC text hit-count and detail surfaces skipped any zone-pair
@@ -123,14 +124,14 @@ func wildcardPairCounters12094(cfg *config.Config) map[uint32]dataplane.CounterV
 	counters := make(map[uint32]dataplane.CounterValue)
 	for setIdx, zpp := range cfg.Security.Policies {
 		for ruleIdx := range zpp.Policies {
-			id := uint32(setIdx)*dataplane.MaxRulesPerPolicy + uint32(ruleIdx)
+			id := dpuserspace.PolicyCounterID(uint32(setIdx), uint32(ruleIdx))
 			packets := uint64(id) + 1000
 			counters[id] = dataplane.CounterValue{Packets: packets, Bytes: packets * 10}
 		}
 	}
 	globalSetID := uint32(len(cfg.Security.Policies))
 	for ruleIdx := range cfg.Security.GlobalPolicies {
-		id := globalSetID*dataplane.MaxRulesPerPolicy + uint32(ruleIdx)
+		id := dpuserspace.PolicyCounterID(globalSetID, uint32(ruleIdx))
 		packets := uint64(id) + 1000
 		counters[id] = dataplane.CounterValue{Packets: packets, Bytes: packets * 10}
 	}
@@ -263,12 +264,12 @@ func TestGRPCHostFilterExcludesTransitWildcards12094(t *testing.T) {
 	}
 	hostSetID := uint32(5)
 	globalSetID := uint32(len(cfg.Security.Policies))
-	wantPackets := counters[hostSetID*dataplane.MaxRulesPerPolicy].Packets +
-		counters[(hostSetID+1)*dataplane.MaxRulesPerPolicy].Packets +
-		counters[globalSetID*dataplane.MaxRulesPerPolicy+1].Packets
-	wantBytes := counters[hostSetID*dataplane.MaxRulesPerPolicy].Bytes +
-		counters[(hostSetID+1)*dataplane.MaxRulesPerPolicy].Bytes +
-		counters[globalSetID*dataplane.MaxRulesPerPolicy+1].Bytes
+	wantPackets := counters[dpuserspace.PolicyCounterID(hostSetID, 0)].Packets +
+		counters[dpuserspace.PolicyCounterID(hostSetID+1, 0)].Packets +
+		counters[dpuserspace.PolicyCounterID(globalSetID, 1)].Packets
+	wantBytes := counters[dpuserspace.PolicyCounterID(hostSetID, 0)].Bytes +
+		counters[dpuserspace.PolicyCounterID(hostSetID+1, 0)].Bytes +
+		counters[dpuserspace.PolicyCounterID(globalSetID, 1)].Bytes
 	fields := strings.Fields(totalLine)
 	if len(fields) < 2 || fields[len(fields)-2] != strconv.FormatUint(wantPackets, 10) ||
 		fields[len(fields)-1] != strconv.FormatUint(wantBytes, 10) {
