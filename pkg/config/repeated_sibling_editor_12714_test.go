@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -267,7 +268,10 @@ func TestEditorDeepSamplingElidedChildren12714(t *testing.T) {
 			input: `forwarding-options {
 				sampling { instance i2 { input rate 100; input { rate 200; } } }
 			}`,
-			wantRate: 100,
+			// #19484: compileSampling now reads all `input` children in author
+			// order rather than only FindChild("input"), so the later braced
+			// rate 200 wins before delete/deactivate clears both leaves.
+			wantRate: 200,
 		},
 	}
 	path := []string{"forwarding-options", "sampling", "instance", "i2", "input", "rate"}
@@ -402,12 +406,16 @@ func TestEditorDeepSamplingFlowServer12761(t *testing.T) {
 			af:    "inet", ip: "3.3.3.3",
 		},
 		{
-			name: "distinct IP across repeated containers, later wins",
+			// #19484: repeated sampling containers merge per-instance family
+			// outputs rather than overwriting earlier containers, so both
+			// collectors compile before delete/deactivate removes 1.1.1.1 and
+			// leaves 9.9.9.9 intact.
+			name: "distinct IP across repeated containers, merged",
 			input: `forwarding-options {
 				sampling { instance i2 { family inet { output { flow-server 9.9.9.9 { version 9; } } } } }
 				sampling { instance i2 { family inet { output { flow-server 1.1.1.1; } } } }
 			}`,
-			af: "inet", ip: "1.1.1.1",
+			af: "inet", ip: "1.1.1.1", otherAddrs: []string{"9.9.9.9"},
 		},
 		{
 			name: "earlier braced later elided same IP repeated sampling",
@@ -423,8 +431,9 @@ func TestEditorDeepSamplingFlowServer12761(t *testing.T) {
 			for _, operation := range []string{"delete", "deactivate"} {
 				t.Run(operation, func(t *testing.T) {
 					tree := parseHierText(t, tc.input)
-					if got := flowServerAddrs12714(t, tree, tc.v6); len(got) != 1+len(tc.otherAddrs) {
-						t.Fatalf("precondition flow-servers = %v, want %v plus target", got, tc.otherAddrs)
+					wantBefore := append(slices.Clone(tc.otherAddrs), tc.ip)
+					if got := flowServerAddrs12714(t, tree, tc.v6); !slices.Equal(got, wantBefore) {
+						t.Fatalf("precondition flow-servers = %v, want %v", got, wantBefore)
 					}
 					before := tree.Format()
 					path := []string{"forwarding-options", "sampling", "instance", "i2", "family", tc.af, "output", "flow-server", tc.ip}
@@ -441,7 +450,7 @@ func TestEditorDeepSamplingFlowServer12761(t *testing.T) {
 						t.Errorf("%s reported success without changing the tree", operation)
 					}
 					got := flowServerAddrs12714(t, tree, tc.v6)
-					if len(got) != len(tc.otherAddrs) {
+					if !slices.Equal(got, tc.otherAddrs) {
 						t.Errorf("after %s flow-servers = %v, want %v (winning sibling must not survive)", operation, got, tc.otherAddrs)
 					}
 				})

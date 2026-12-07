@@ -3,38 +3,20 @@ package config
 import (
 	"fmt"
 	"net"
+	"sort"
 )
 
 // compileDHCPRelayV6 compiles the Junos DHCPv6 relay subtree into the shared
-// DHCPRelayConfig. The v4 and v6 families deliberately have separate typed
-// maps: both use the Junos names `server-group` and `group`, but their address
-// families and runtime agents are different (#9553).
-func compileDHCPRelayV6(node *Node, fo *ForwardingOptionsConfig, lenient bool, warnings *[]string) error {
+// DHCPRelayConfig, merging across repeated dhcp-relay/dhcpv6 sibling blocks
+// and repeated forwarding-options roots (#9553, #19484). The v4 and v6
+// families deliberately have separate typed maps: both use the Junos names
+// `server-group` and `group`, but their address families and runtime agents
+// are different. Semantic validation runs in finalizeForwardingOptions19484
+// once all forwarding-options roots have merged.
+func compileDHCPRelayV6(node *Node, fo *ForwardingOptionsConfig) {
 	nodes := dhcpRelayV6Nodes9553(node)
 	if len(nodes) == 0 {
-		return nil
-	}
-	v6 := &DHCPRelayV6Config{
-		ServerGroups: make(map[string]*DHCPRelayV6ServerGroup),
-		Groups:       make(map[string]*DHCPRelayV6Group),
-	}
-	for _, family := range nodes {
-		if family == nil {
-			continue
-		}
-		compileDHCPRelayV6Family9553(family, v6)
-	}
-	if err := validateDHCPRelayV6Config9553(v6); err != nil {
-		if lenient {
-			// The tolerant path must not brick a persisted configuration. The
-			// pre-walk catches token remainders; this records semantic remainders
-			// that only the typed compiler can validate (#1960).
-			if warnings != nil {
-				*warnings = append(*warnings, err.Error())
-			}
-			return nil
-		}
-		return err
+		return
 	}
 	if fo.DHCPRelay == nil {
 		fo.DHCPRelay = &DHCPRelayConfig{
@@ -42,8 +24,26 @@ func compileDHCPRelayV6(node *Node, fo *ForwardingOptionsConfig, lenient bool, w
 			Groups:       make(map[string]*DHCPRelayGroup),
 		}
 	}
-	fo.DHCPRelay.V6 = v6
-	return nil
+	v6 := fo.DHCPRelay.V6
+	if v6 == nil {
+		v6 = &DHCPRelayV6Config{
+			ServerGroups: make(map[string]*DHCPRelayV6ServerGroup),
+			Groups:       make(map[string]*DHCPRelayV6Group),
+		}
+		fo.DHCPRelay.V6 = v6
+	}
+	if v6.ServerGroups == nil {
+		v6.ServerGroups = make(map[string]*DHCPRelayV6ServerGroup)
+	}
+	if v6.Groups == nil {
+		v6.Groups = make(map[string]*DHCPRelayV6Group)
+	}
+	for _, family := range nodes {
+		if family == nil {
+			continue
+		}
+		compileDHCPRelayV6Family9553(family, v6)
+	}
 }
 
 // dhcpRelayGroupInterfaces returns every interface an `interface` statement
@@ -280,12 +280,10 @@ func compileDHCPRelayV6Family9553(family *Node, v6 *DHCPRelayV6Config) {
 					sg = &DHCPRelayV6ServerGroup{Name: inst.name}
 					v6.ServerGroups[inst.name] = sg
 				}
-				for i := 2; i < len(inst.node.Keys); i++ {
-					sg.Servers = append(sg.Servers, inst.node.Keys[i])
-				}
+				sg.Servers = appendUniqueNonEmpty19484(sg.Servers, instanceValueTail(inst.node, inst.name)...)
 				for _, child := range inst.node.Children {
 					if child != nil {
-						sg.Servers = append(sg.Servers, child.Keys...)
+						sg.Servers = appendUniqueNonEmpty19484(sg.Servers, child.Keys...)
 					}
 				}
 			}
@@ -304,39 +302,51 @@ func compileDHCPRelayV6Family9553(family *Node, v6 *DHCPRelayV6Config) {
 				v6.ActiveServerGroup = v
 			}
 		case "relay-agent-interface-id":
-			if v := dhcpRelayV6InterfaceIDValue9553(prop); v != "" {
+			if dhcpRelayV6InterfaceIDIsBare9553(prop) {
+				v6.InterfaceIDOverride = ""
+			} else if v := dhcpRelayV6InterfaceIDValue9553(prop); v != "" {
 				v6.InterfaceIDOverride = v
 			}
 		}
 	}
 	// A packed family can carry its own properties in Keys after `dhcpv6`.
 	for i := 1; i < len(family.Keys); i++ {
-		if (family.Keys[i] == "active-server-group" || family.Keys[i] == "relay-agent-interface-id") && i+1 < len(family.Keys) {
-			switch family.Keys[i] {
-			case "active-server-group":
-				v6.ActiveServerGroup = family.Keys[i+1]
-			case "relay-agent-interface-id":
+		switch family.Keys[i] {
+		case "active-server-group":
+			if i+1 < len(family.Keys) && !dhcpRelayV6TopKeyword9553(family.Keys[i+1]) {
+				if v := family.Keys[i+1]; v != "" {
+					v6.ActiveServerGroup = v
+				}
+				i++
+			}
+		case "relay-agent-interface-id":
+			if i+1 < len(family.Keys) && !dhcpRelayV6TopKeyword9553(family.Keys[i+1]) {
 				if !isUnsupportedDHCPRelayV6InterfaceIDSubOption9553(family.Keys[i+1]) {
 					v6.InterfaceIDOverride = family.Keys[i+1]
 				}
+				i++
+			} else {
+				v6.InterfaceIDOverride = ""
 			}
-			i++
 		}
 	}
 }
 
 func compileDHCPRelayV6Group9553(node *Node, g *DHCPRelayV6Group) {
-	for i := 2; i < len(node.Keys); i++ {
-		switch node.Keys[i] {
+	tail := instanceValueTail(node, g.Name)
+	for i := 0; i < len(tail); i++ {
+		switch tail[i] {
 		case "active-server-group":
-			if i+1 < len(node.Keys) {
-				g.ActiveServerGroup = node.Keys[i+1]
+			if i+1 < len(tail) && !dhcpRelayV6GroupKeyword9553(tail[i+1]) {
+				if v := tail[i+1]; v != "" {
+					g.ActiveServerGroup = v
+				}
 				i++
 			}
 		case "relay-agent-interface-id":
-			if i+1 < len(node.Keys) && !dhcpRelayV6GroupKeyword9553(node.Keys[i+1]) {
-				if !isUnsupportedDHCPRelayV6InterfaceIDSubOption9553(node.Keys[i+1]) {
-					g.InterfaceIDOverride = node.Keys[i+1]
+			if i+1 < len(tail) && !dhcpRelayV6GroupKeyword9553(tail[i+1]) {
+				if !isUnsupportedDHCPRelayV6InterfaceIDSubOption9553(tail[i+1]) {
+					g.InterfaceIDOverride = tail[i+1]
 					g.InterfaceIDOverrideSet = true
 				}
 				i++
@@ -345,9 +355,9 @@ func compileDHCPRelayV6Group9553(node *Node, g *DHCPRelayV6Group) {
 				g.InterfaceIDOverrideSet = true
 			}
 		case "interface":
-			for i+1 < len(node.Keys) && !dhcpRelayV6GroupKeyword9553(node.Keys[i+1]) {
+			for i+1 < len(tail) && !dhcpRelayV6GroupKeyword9553(tail[i+1]) {
 				i++
-				g.Interfaces = append(g.Interfaces, node.Keys[i])
+				g.Interfaces = appendUniqueNonEmpty19484(g.Interfaces, tail[i])
 			}
 		}
 	}
@@ -357,9 +367,11 @@ func compileDHCPRelayV6Group9553(node *Node, g *DHCPRelayV6Group) {
 		}
 		switch prop.Name() {
 		case "interface":
-			g.Interfaces = append(g.Interfaces, dhcpRelayGroupInterfaces(prop)...)
+			g.Interfaces = appendUniqueNonEmpty19484(g.Interfaces, dhcpRelayGroupInterfaces(prop)...)
 		case "active-server-group":
-			g.ActiveServerGroup = nodeVal(prop)
+			if v := nodeVal(prop); v != "" {
+				g.ActiveServerGroup = v
+			}
 		case "relay-agent-interface-id":
 			if dhcpRelayV6InterfaceIDIsBare9553(prop) {
 				g.InterfaceIDOverride = ""
@@ -376,8 +388,14 @@ func validateDHCPRelayV6Config9553(v6 *DHCPRelayV6Config) error {
 	if v6 == nil || len(v6.Groups) == 0 {
 		return fmt.Errorf("forwarding-options dhcp-relay dhcpv6: at least one group is required (#9553)")
 	}
-	for name, sg := range v6.ServerGroups {
-		if len(sg.Servers) == 0 {
+	sgNames := make([]string, 0, len(v6.ServerGroups))
+	for name := range v6.ServerGroups {
+		sgNames = append(sgNames, name)
+	}
+	sort.Strings(sgNames)
+	for _, name := range sgNames {
+		sg := v6.ServerGroups[name]
+		if sg == nil || len(sg.Servers) == 0 {
 			return fmt.Errorf("forwarding-options dhcp-relay dhcpv6 server-group %q: at least one IPv6 server is required (#9553)", name)
 		}
 		for _, raw := range sg.Servers {
@@ -387,8 +405,14 @@ func validateDHCPRelayV6Config9553(v6 *DHCPRelayV6Config) error {
 			}
 		}
 	}
-	for name, g := range v6.Groups {
-		if len(g.Interfaces) == 0 {
+	groupNames := make([]string, 0, len(v6.Groups))
+	for name := range v6.Groups {
+		groupNames = append(groupNames, name)
+	}
+	sort.Strings(groupNames)
+	for _, name := range groupNames {
+		g := v6.Groups[name]
+		if g == nil || len(g.Interfaces) == 0 {
 			return fmt.Errorf("forwarding-options dhcp-relay dhcpv6 group %q: at least one interface is required (#9553)", name)
 		}
 		sgName := g.ActiveServerGroup

@@ -1182,6 +1182,11 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 	if err := validatePortMirroringOutputRequired19485(&cfg.ForwardingOptions, opts.lenientPortMirroringOutputRequired19485, &cfg.Warnings); err != nil {
 		return nil, fmt.Errorf("forwarding-options: %w", err)
 	}
+	// #19484: finalize and validate forwarding-options sampling/dhcp-relay
+	// once every forwarding-options root has merged (#15650 residual).
+	if err := finalizeForwardingOptions19484(&cfg.ForwardingOptions, opts, &cfg.Warnings); err != nil {
+		return nil, fmt.Errorf("forwarding-options: %w", err)
+	}
 	// #15672: named books are now compiled (compileAddressBook), so the
 	// pre-#15672 dropped-named-book collision quarantine is gone; booked
 	// entries resolve through the attached-zone fold instead.

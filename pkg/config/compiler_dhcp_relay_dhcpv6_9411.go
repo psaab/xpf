@@ -306,13 +306,23 @@ func validateDHCPRelayDHCPv6AST(nodes []*Node, lenient bool) ([]string, error) {
 	return warnings, nil
 }
 
-// dhcpRelayV4Node9411 returns the first `dhcp-relay` node that is not the
-// `dhcp-relay dhcpv6 { … }` spelling. DHCPv6 is compiled separately, but this
-// guard remains necessary to prevent its identically-named `group` children
-// from being installed as DHCPv4 relays (#9411, #9553).
-func dhcpRelayV4Node9411(fo *Node) *Node {
+// dhcpRelayV4Nodes9411 returns every `dhcp-relay` node under fo that is not
+// the `dhcp-relay dhcpv6 { … }` spelling, including a fully packed
+// `forwarding-options dhcp-relay …;` tail (#9411, #9553, #16580, #19484).
+// DHCPv6 is compiled separately, and this guard prevents its identically-named
+// `group` children from being installed as DHCPv4 relays while preserving all
+// sibling DHCPv4 relay blocks within one forwarding-options stanza.
+func dhcpRelayV4Nodes9411(fo *Node) []*Node {
 	if fo == nil {
 		return nil
+	}
+	var out []*Node
+	if len(fo.Keys) >= 3 && fo.Keys[1] == "dhcp-relay" && fo.Keys[2] != "dhcpv6" {
+		// #16580: fully packed `forwarding-options dhcp-relay …;`
+		// keeps the whole relay on the forwarding-options Keys when
+		// no admission folds it (defensive, mirrors the v6 packed
+		// path for persisted trees). Synthesize the braced shape.
+		out = append(out, dhcpRelayV4PackedNode16580(fo, 2))
 	}
 	for _, n := range fo.FindChildren("dhcp-relay") {
 		if n == nil {
@@ -321,7 +331,7 @@ func dhcpRelayV4Node9411(fo *Node) *Node {
 		if len(n.Keys) >= 2 && n.Keys[1] == "dhcpv6" {
 			continue
 		}
-		return n
+		out = append(out, n)
 	}
-	return nil
+	return out
 }

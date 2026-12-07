@@ -2065,7 +2065,10 @@ func compileFlowMonitoring(node *Node, svc *ServicesConfig) error {
 // #8797 family-mode cells; production dispatch goes through
 // compileForwardingOptionsWithOpts with the caller's opts.
 func compileForwardingOptions(node *Node, fo *ForwardingOptionsConfig) error {
-	return compileForwardingOptionsWithOpts(node, fo, strictCompileOpts(), nil)
+	if err := compileForwardingOptionsWithOpts(node, fo, strictCompileOpts(), nil); err != nil {
+		return err
+	}
+	return finalizeForwardingOptions19484(fo, strictCompileOpts(), nil)
 }
 
 // forwardingFamilyKnown17196 / samplingFamilyKnown17196 are the declared
@@ -2099,44 +2102,21 @@ func compileForwardingOptionsWithOpts(node *Node, fo *ForwardingOptionsConfig, o
 		}
 	}
 
-	// #9411: never compile the `dhcp-relay dhcpv6 { … }` spelling as the DHCPv4
-	// relay. That elided spelling puts `dhcpv6` on the relay node's OWN Keys, so
-	// its `group` children are direct children of a node named `dhcp-relay` and
-	// FindChild returned it: measured at the base, a DHCPv6 relay group compiled
-	// as a DHCPv4 relay group on every channel, and when that block came first the
-	// operator's real DHCPv4 relay block after it was never compiled. Select the
-	// first dhcp-relay node that is NOT the dhcpv6 spelling;
-	// validateDHCPRelayDHCPv6AST now permits the implemented #9553 subset.
-	relayNode := dhcpRelayV4Node9411(node)
-	if relayNode == nil && len(node.Keys) >= 3 && node.Keys[1] == "dhcp-relay" && node.Keys[2] != "dhcpv6" {
-		// #16580: fully packed `forwarding-options dhcp-relay …;`
-		// keeps the whole relay on the forwarding-options Keys when
-		// no admission folds it (defensive, mirrors the v6 packed
-		// path for persisted trees). Synthesize the braced shape.
-		relayNode = dhcpRelayV4PackedNode16580(node, 2)
-	}
-	if relayNode != nil {
+	// #9411/#19484: compile every sibling `dhcp-relay` node that is NOT the
+	// `dhcp-relay dhcpv6 { … }` spelling, merging into fo.DHCPRelay across
+	// sibling blocks and repeated forwarding-options roots without wiping
+	// fo.DHCPRelay.V6. Post-merge relay-level active-server-group inheritance
+	// (#16580) and v4/v6 semantic validation (#11693, #9553) run once in
+	// finalizeForwardingOptions19484 after all forwarding-options roots finish.
+	for _, relayNode := range dhcpRelayV4Nodes9411(node) {
 		if err := compileDHCPRelay(relayNode, fo); err != nil {
 			return err
 		}
-		if err := validateDHCPRelayV4Config11693(fo.DHCPRelay); err != nil {
-			if opts.lenientDHCPRelayV4Config {
-				if warnings != nil {
-					*warnings = append(*warnings,
-						fmt.Sprintf("DHCPRelay v4 validation (downgraded to warning on tolerant path): %v", err))
-				}
-			} else {
-				return err
-			}
-		}
 	}
 
-	// #9553: compile the DHCPv6 family separately from the DHCPv4 relay. The
-	// family container owns identically-named `server-group`/`group` children,
-	// so handing it to compileDHCPRelay would install IPv6 groups as DHCPv4
-	if err := compileDHCPRelayV6(node, fo, opts.lenientDHCPRelayDHCPv6, warnings); err != nil {
-		return err
-	}
+	// #9553/#19484: compile every DHCPv6 family subtree separately into
+	// fo.DHCPRelay.V6, merging across sibling blocks and repeated roots.
+	compileDHCPRelayV6(node, fo)
 
 	// Parse `family inet6 { mode <flow-based|packet-based> }` (#8797).
 	//
@@ -2223,8 +2203,10 @@ func compileForwardingOptionsWithOpts(node *Node, fo *ForwardingOptionsConfig, o
 				}
 				continue
 			}
-			if modeNode := afNode.FindChild("mode"); modeNode != nil {
-				fo.FamilyInet6Mode = nodeVal(modeNode)
+			for _, modeNode := range afNode.FindChildren("mode") {
+				if v := nodeVal(modeNode); v != "" {
+					fo.FamilyInet6Mode = v
+				}
 			}
 		}
 	}
@@ -2573,12 +2555,26 @@ func compileSampling(node *Node, fo *ForwardingOptionsConfig, opts compileOpts, 
 		}
 	}
 	sc := fo.Sampling
+	if sc.Instances == nil {
+		sc.Instances = make(map[string]*SamplingInstance)
+	}
 
 	for _, sampInst := range namedInstances(node.FindChildren("instance")) {
-		inst := &SamplingInstance{Name: sampInst.name}
+		// #19484: reuse/merge existing sampling instance across repeated
+		// sampling blocks and repeated forwarding-options roots instead of
+		// overwriting earlier InputRate or family outputs.
+		inst := sc.Instances[sampInst.name]
+		if inst == nil {
+			inst = &SamplingInstance{Name: sampInst.name}
+			sc.Instances[inst.Name] = inst
+		}
 
-		inputNode := sampInst.node.FindChild("input")
-		if inputNode != nil {
+		for _, inputNode := range sampInst.node.FindChildren("input") {
+			if len(inputNode.Keys) >= 3 && inputNode.Keys[1] == "rate" {
+				if n, err := strconv.Atoi(inputNode.Keys[2]); err == nil {
+					inst.InputRate = n
+				}
+			}
 			for _, prop := range inputNode.Children {
 				if prop.Name() == "rate" {
 					if v := nodeVal(prop); v != "" {
@@ -2615,153 +2611,148 @@ func compileSampling(node *Node, fo *ForwardingOptionsConfig, opts compileOpts, 
 					}
 					return fmt.Errorf("%s", msg)
 				}
-				sf := compileSamplingFamily(afNode)
 				switch afName {
 				case "inet":
-					inst.FamilyInet = sf
+					inst.FamilyInet = compileSamplingFamily(afNode, inst.FamilyInet)
 				case "inet6":
-					inst.FamilyInet6 = sf
+					inst.FamilyInet6 = compileSamplingFamily(afNode, inst.FamilyInet6)
 				}
 			}
 		}
-
-		sc.Instances[inst.Name] = inst
 	}
 
 	fo.Sampling = sc
 	return nil
 }
 
-func compileSamplingFamily(node *Node) *SamplingFamily {
-	sf := &SamplingFamily{}
-
-	outputNode := node.FindChild("output")
-	if outputNode == nil {
-		return sf
+func compileSamplingFamily(node *Node, sf *SamplingFamily) *SamplingFamily {
+	if sf == nil {
+		sf = &SamplingFamily{}
 	}
 
 	// Junos accepts `source-address` at TWO hierarchies under `output`:
 	// directly under `output` (the per-output default that every
 	// flow-server inherits) and nested inside an individual flow-server
-	// (the per-collector override). The output-level default is tracked
-	// here and stored as the family-wide SamplingFamily.SourceAddress
-	// (#2605); each flow-server-nested value is tracked PER COLLECTOR on
-	// FlowServer.SourceAddress (#3745) so multiple collectors of the same
-	// family each keep their own source. The effective per-collector bind
-	// (nested override else family default) is resolved in the flowexport
-	// manager, not collapsed to one family-wide value here. Before #3745
-	// the nested value overwrote a single family-wide string
-	// (last-writer-wins across servers), so two collectors with distinct
-	// nested sources both bound the last one in AST order.
-	var outputLevelSrc string
-
-	// #8939: split a packed run. `output inline-jflow source-address 10.0.0.1`
-	// is ONE child node, so this switch read `inline-jflow` and dropped the
-	// export source-address with it — flow records then leave with whatever
-	// source the stack picks, which is what a collector keys its device
-	// identity on.
-	for _, child := range hoistAndSplitRun8939(outputNode.Children, samplingOutputSchema8939()) {
-		switch child.Name() {
-		case "source-address":
-			// Output-level default: the source-address sibling of
-			// flow-server under `output { ... }`. Standard Junos
-			// hierarchy — previously dropped silently (#2605).
-			outputLevelSrc = nodeVal(child)
-		case "flow-server":
-			fsAddr := nodeVal(child)
-			if fsAddr != "" {
-				fs := &FlowServer{Address: fsAddr}
-				fsChildren := child.Children
-				if len(child.Keys) < 2 && len(child.Children) > 0 {
-					fsChildren = child.Children[0].Children
+	// (the per-collector override). The output-level default is stored on
+	// SamplingFamily.SourceAddress (#2605); each flow-server-nested value
+	// is tracked PER COLLECTOR on FlowServer.SourceAddress (#3745) so
+	// multiple collectors of the same family each keep their own source.
+	// The inline-jflow fallback to SamplingFamily.SourceAddress runs once
+	// in finalizeForwardingOptions19484 after all blocks merge (#19484).
+	for _, outputNode := range node.FindChildren("output") {
+		// #8939: split a packed run. `output inline-jflow source-address 10.0.0.1`
+		// is ONE child node, so this switch read `inline-jflow` and dropped the
+		// export source-address with it — flow records then leave with whatever
+		// source the stack picks, which is what a collector keys its device
+		// identity on.
+		for _, child := range hoistAndSplitRun8939(outputNode.Children, samplingOutputSchema8939()) {
+			switch child.Name() {
+			case "source-address":
+				// Output-level default: the source-address sibling of
+				// flow-server under `output { ... }`. Standard Junos
+				// hierarchy — previously dropped silently (#2605).
+				if v := nodeVal(child); v != "" {
+					sf.SourceAddress = v
 				}
-				for _, prop := range expandResolvingRuns9792(fsChildren, samplingFlowServerSchema9792()) { // #9792: expand a lenient-path packed run (#9235).
-					switch prop.Name() {
-					case "port":
-						if v := nodeVal(prop); v != "" {
-							if n, err := strconv.Atoi(v); err == nil {
-								fs.Port = n
+			case "flow-server":
+				for _, fsInst := range namedInstances([]*Node{child}) {
+					if fsInst.name == "" {
+						continue
+					}
+					fs := findOrCreateFlowServer19484(sf, fsInst.name)
+					for _, prop := range expandResolvingRuns9792(fsInst.node.Children, samplingFlowServerSchema9792()) { // #9792: expand a lenient-path packed run (#9235).
+						switch prop.Name() {
+						case "port":
+							if v := nodeVal(prop); v != "" {
+								if n, err := strconv.Atoi(v); err == nil {
+									fs.Port = n
+								}
 							}
-						}
-					case "version9-template":
-						fs.Version9Template = nodeVal(prop)
-						fs.Version = FlowServerVersion9
-					case "version9":
-						// Hierarchical: version9 { template { <name>; } }
-						fs.Version = FlowServerVersion9
-						if tmplNode := prop.FindChild("template"); tmplNode != nil {
-							// Template name is either nodeVal or first child's name
-							if v := nodeVal(tmplNode); v != "" {
+						case "version9-template":
+							if v := nodeVal(prop); v != "" {
 								fs.Version9Template = v
-							} else if len(tmplNode.Children) > 0 {
-								fs.Version9Template = tmplNode.Children[0].Name()
 							}
-						}
-					case "version-ipfix-template":
-						fs.VersionIPFIXTemplate = nodeVal(prop)
-						fs.Version = FlowServerVersionIPFIX
-					case "version-ipfix":
-						// Hierarchical: version-ipfix { template { <name>; } }
-						// Junos binds each flow-server to exactly one export
-						// version; the per-server version-ipfix selector routes
-						// THIS collector to the IPFIX exporter only (#2136).
-						fs.Version = FlowServerVersionIPFIX
-						if tmplNode := prop.FindChild("template"); tmplNode != nil {
-							if v := nodeVal(tmplNode); v != "" {
+							fs.VersionIPFIXTemplate = ""
+							fs.Version = FlowServerVersion9
+						case "version9":
+							// Hierarchical: version9 { template { <name>; } }
+							fs.Version = FlowServerVersion9
+							fs.VersionIPFIXTemplate = ""
+							for _, tmplNode := range prop.FindChildren("template") {
+								if v := nodeVal(tmplNode); v != "" {
+									fs.Version9Template = v
+								} else if len(tmplNode.Children) > 0 {
+									fs.Version9Template = tmplNode.Children[0].Name()
+								}
+							}
+						case "version-ipfix-template":
+							if v := nodeVal(prop); v != "" {
 								fs.VersionIPFIXTemplate = v
-							} else if len(tmplNode.Children) > 0 {
-								fs.VersionIPFIXTemplate = tmplNode.Children[0].Name()
+							}
+							fs.Version9Template = ""
+							fs.Version = FlowServerVersionIPFIX
+						case "version-ipfix":
+							// Hierarchical: version-ipfix { template { <name>; } }
+							// Junos binds each flow-server to exactly one export
+							// version; the per-server version-ipfix selector routes
+							// THIS collector to the IPFIX exporter only (#2136).
+							fs.Version = FlowServerVersionIPFIX
+							fs.Version9Template = ""
+							for _, tmplNode := range prop.FindChildren("template") {
+								if v := nodeVal(tmplNode); v != "" {
+									fs.VersionIPFIXTemplate = v
+								} else if len(tmplNode.Children) > 0 {
+									fs.VersionIPFIXTemplate = tmplNode.Children[0].Name()
+								}
+							}
+						case "source-address":
+							// Per-collector override (flow-server-nested).
+							// Stored PER COLLECTOR (#3745) so multiple
+							// flow-servers of the same family each keep their
+							// own source; the manager resolves the effective
+							// bind (this override else the family default).
+							if v := nodeVal(prop); v != "" {
+								fs.SourceAddress = v
 							}
 						}
-					case "source-address":
-						// Per-collector override (flow-server-nested).
-						// Stored PER COLLECTOR (#3745) so multiple
-						// flow-servers of the same family each keep their
-						// own source; the manager resolves the effective
-						// bind (this override else the family default).
-						fs.SourceAddress = nodeVal(prop)
 					}
 				}
-				sf.FlowServers = append(sf.FlowServers, fs)
-			}
-		case "inline-jflow":
-			sf.InlineJflow = true
-			if saNode := child.FindChild("source-address"); saNode != nil {
-				sf.InlineJflowSourceAddress = nodeVal(saNode)
-			}
-			// Also handle inline keys: "inline-jflow source-address X"
-			for i := 1; i < len(child.Keys)-1; i++ {
-				if child.Keys[i] == "source-address" {
-					sf.InlineJflowSourceAddress = child.Keys[i+1]
+			case "inline-jflow":
+				sf.InlineJflow = true
+				for _, saNode := range child.FindChildren("source-address") {
+					if v := nodeVal(saNode); v != "" {
+						sf.InlineJflowSourceAddress = v
+					}
+				}
+				// Also handle inline keys: "inline-jflow source-address X"
+				for i := 1; i < len(child.Keys)-1; i++ {
+					if child.Keys[i] == "source-address" && child.Keys[i+1] != "" {
+						sf.InlineJflowSourceAddress = child.Keys[i+1]
+					}
 				}
 			}
 		}
-	}
-
-	// The output-level source-address is the family-wide default bind
-	// (the per-output default every flow-server inherits). Per-collector
-	// nested overrides live on FlowServer.SourceAddress; the flowexport
-	// manager computes the effective bind per collector (nested override
-	// else this default). #2605 (output-level) + #3745 (per-collector).
-	if outputLevelSrc != "" {
-		sf.SourceAddress = outputLevelSrc
-	}
-
-	// The output-level source-address is also the default bind for
-	// inline-jflow exports when the inline-jflow block did not set its
-	// own (manager.go falls back to InlineJflowSourceAddress when
-	// SourceAddress is empty, but inline-jflow uses a distinct field).
-	if sf.InlineJflow && sf.InlineJflowSourceAddress == "" && outputLevelSrc != "" {
-		sf.InlineJflowSourceAddress = outputLevelSrc
 	}
 
 	return sf
 }
 
 func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
-	relay := &DHCPRelayConfig{
-		ServerGroups: make(map[string]*DHCPRelayServerGroup),
-		Groups:       make(map[string]*DHCPRelayGroup),
+	// #19484: reuse/merge fo.DHCPRelay across repeated dhcp-relay sibling
+	// blocks and repeated forwarding-options roots so earlier v4 relay
+	// definitions and fo.DHCPRelay.V6 are never overwritten.
+	relay := fo.DHCPRelay
+	if relay == nil {
+		relay = &DHCPRelayConfig{
+			ServerGroups: make(map[string]*DHCPRelayServerGroup),
+			Groups:       make(map[string]*DHCPRelayGroup),
+		}
+	}
+	if relay.ServerGroups == nil {
+		relay.ServerGroups = make(map[string]*DHCPRelayServerGroup)
+	}
+	if relay.Groups == nil {
+		relay.Groups = make(map[string]*DHCPRelayGroup)
 	}
 
 	// #16580: Junos relay-level `active-server-group` is the default
@@ -2788,8 +2779,10 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 		}
 	}
 	for i := 1; i < len(node.Keys); i++ {
-		if node.Keys[i] == "active-server-group" && i+1 < len(node.Keys) {
-			relay.ActiveServerGroup = node.Keys[i+1]
+		if node.Keys[i] == "active-server-group" && i+1 < len(node.Keys) && !dhcpRelayKnownStmt19200(node.Keys[i+1]) {
+			if v := node.Keys[i+1]; v != "" {
+				relay.ActiveServerGroup = v
+			}
 			i++
 		}
 	}
@@ -2800,15 +2793,16 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 			sg = &DHCPRelayServerGroup{Name: sgInst.name}
 			relay.ServerGroups[sg.Name] = sg
 		}
-		// Inline keys (#1797 dual-AST): "server-group sg1 10.1.1.1;" packs
-		// the server addresses into Keys[2:].
-		for i := 2; i < len(sgInst.node.Keys); i++ {
-			sg.Servers = append(sg.Servers, sgInst.node.Keys[i])
-		}
+		// Inline keys (#1797 dual-AST): "server-group sg1 10.1.1.1;" or
+		// container-packed "server-group { sg1 10.1.1.1; }" packs the server
+		// addresses in the instance tail.
+		sg.Servers = appendUniqueNonEmpty19484(sg.Servers, instanceValueTail(sgInst.node, sgInst.name)...)
 		// Block form: every child is a server address; a child line may
 		// itself carry several addresses in its Keys (#1813).
 		for _, child := range sgInst.node.Children {
-			sg.Servers = append(sg.Servers, child.Keys...)
+			if child != nil {
+				sg.Servers = appendUniqueNonEmpty19484(sg.Servers, child.Keys...)
+			}
 		}
 	}
 
@@ -2819,9 +2813,9 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 			relay.Groups[g.Name] = g
 		}
 		// Inline keys (#1797 dual-AST): "group lan interface ge-0/0/0.0;"
-		// packs the properties into Keys[2:].
-		keys := gInst.node.Keys
-		for i := 2; i < len(keys); i++ {
+		// packs the properties in the instance tail.
+		keys := instanceValueTail(gInst.node, gInst.name)
+		for i := 0; i < len(keys); i++ {
 			switch keys[i] {
 			case "interface":
 				// Multi-value (#1813): consume every following token up
@@ -2836,12 +2830,16 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 					keys[i+1] != "active-server-group" &&
 					keys[i+1] != "overrides" {
 					i++
-					g.Interfaces = append(g.Interfaces, keys[i])
+					g.Interfaces = appendUniqueNonEmpty19484(g.Interfaces, keys[i])
 				}
 			case "active-server-group":
-				if i+1 < len(keys) {
+				if i+1 < len(keys) && keys[i+1] != "interface" &&
+					keys[i+1] != "active-server-group" &&
+					keys[i+1] != "overrides" {
 					i++
-					g.ActiveServerGroup = keys[i]
+					if keys[i] != "" {
+						g.ActiveServerGroup = keys[i]
+					}
 				}
 			case "overrides":
 				// Inline flat-set spelling (#2076):
@@ -2892,9 +2890,11 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 				// shared dhcpRelayGroupInterfaces (#17205) so the v4
 				// compiler, the v6 compiler and the v6 gate judge the
 				// same tokens.
-				g.Interfaces = append(g.Interfaces, dhcpRelayGroupInterfaces(prop)...)
+				g.Interfaces = appendUniqueNonEmpty19484(g.Interfaces, dhcpRelayGroupInterfaces(prop)...)
 			case "active-server-group":
-				g.ActiveServerGroup = nodeVal(prop)
+				if v := nodeVal(prop); v != "" {
+					g.ActiveServerGroup = v
+				}
 			case "overrides":
 				// Block form (#2076): `overrides { always-broadcast; }`.
 				// #4309 adds forward-only / relay-agent-option (flags) and
@@ -2956,19 +2956,6 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 						}
 					}
 				}
-			}
-		}
-	}
-
-	// #16580: inherit the relay-level default into groups lacking
-	// their own, mirroring validateDHCPRelayV6Config9553's fallback.
-	// The compiled group carries the effective value so the runtime
-	// (pkg/dhcprelay computeDesired) and `show` need no second lookup;
-	// validateDHCPRelayV4Config11693 then judges the effective value.
-	if relay.ActiveServerGroup != "" {
-		for _, g := range relay.Groups {
-			if g != nil && g.ActiveServerGroup == "" {
-				g.ActiveServerGroup = relay.ActiveServerGroup
 			}
 		}
 	}

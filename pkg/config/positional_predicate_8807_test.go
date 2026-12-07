@@ -581,6 +581,14 @@ var converseAdjudicated8807 = map[string]converseVerdict8807{
 	"tcp-session / time-wait-state": {"benign", "Read via tcpNode.FindChildren(\"time-wait-state\") in compiler_security_flow.go (#15753/#16662/#18762); populates TimeWaitStateSessionTimeout, TimeWaitStateSessionAgeout, and TimeWaitStateApplyToHalfClosed."},
 	"vpn / traffic-selector":        {"unmeasured", "IPsec VPN; the compiler may read it through a helper rather than a .Name() clause. NOT MEASURED."},
 	"route / rib-group":             {"benign", "#11314's TestStaticRouteRibGroupHasSpecificWarning11314 measures both accepted spellings: the unsupported rib-group is named in a warning and the configured local static route remains. StaticRoute has no RibGroup field, so this raw positional candidate is deliberately not a typed compiler read."},
+	// #19484: `output` pools sampling's `output` ({flow-server, source-address,
+	// inline-jflow}) and port-mirroring's `output` ({interface}). Once
+	// compileSamplingFamily iterated FindChildren("output") instead of
+	// FindChild("output"), sampling's 3/4 switch cases crossed the 0.7 coverage
+	// gate; port-mirroring's `interface` IS read via
+	// outputNode.FindChildren("interface") in compilePortMirroring
+	// (port_mirroring_merge_15650_test.go, port_mirroring_output_rate_19485_test.go).
+	"output / interface": {"benign", "Pooled under container name `output` with sampling's output switch; read via outputNode.FindChildren(\"interface\") in compilePortMirroring (compiler_services.go) and pinned by port_mirroring_merge_15650_test.go and port_mirroring_output_rate_19485_test.go (#19484)."},
 }
 
 // converseHits8807 returns "container / head" for every head declared at a

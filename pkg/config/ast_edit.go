@@ -1855,9 +1855,9 @@ func isInterfaceFamilyMutationRefusal12661(err error) bool {
 // binding (#10293).
 //
 // DHCP/DHCPv6-client/forwarding-options sampling summary: later active
-// siblings determine DHCP/client scalar values and replace duplicate
-// forwarding-options sampling instances. Apply-groups expansion keeps the
-// first group sibling instead (firstWins). With no active sibling, the edit
+// siblings determine DHCP/client scalar values and merge duplicate
+// forwarding-options sampling instances in author order (#19484). Apply-groups
+// expansion keeps the first group sibling instead (firstWins). With no active
 // stays in the inactive statement that activation makes effective (the last
 // one, or the first under groups), so set never activates a deactivated
 // binding.
