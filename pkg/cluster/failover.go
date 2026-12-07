@@ -989,31 +989,44 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 
 // ForceSecondary sets weight to 0 for all redundancy groups, forcing this node
 // to become secondary. Used by ISSU to drain traffic to the peer before upgrade.
-// Returns an error if the peer is not alive (no peer to take over), or if the
+// Returns an error if the peer is not alive (no peer to take over), if no
+// enabled redundancy groups exist, if the peer is not takeover-ready with fresh
+// heartbeat and positive weight for every active RG (#19451), or if the
 // pre-manual-failover hook cannot prove that the peer has received the current
 // session state. The hook is the userspace session-sync demotion barrier; it
 // MUST run before any RG is demoted so a failed barrier leaves the node fully
-// forwarding (#10261).
+// forwarding (#10261). Peer readiness is checked both before the pre-hook and
+// again after re-acquiring m.mu so a peer that loses readiness during the
+// barrier cannot be drained into (#19451).
 func (m *Manager) ForceSecondary() error {
+	_, err := m.ForceSecondaryWithGen()
+	return err
+}
+
+// ForceSecondaryWithGen is ForceSecondary returning a monotonic non-zero drain
+// generation token tagged onto every drained RG (#19451). Callers that wait on
+// WaitForUpgradeHandoff pass this token to RollbackForcedSecondaryGen on
+// timeout/cancel so a delayed rollback can never clear a newer drain's pin.
+func (m *Manager) ForceSecondaryWithGen() (uint64, error) {
 	m.mu.Lock()
 	staleFn := m.peerConfigStaleFn
 	m.mu.Unlock()
 	if err := peerConfigStaleRefusal(staleFn, "to force secondary"); err != nil {
-		return err
+		return 0, err
 	}
 
 	m.mu.Lock()
 	if !m.peerAlive {
 		m.mu.Unlock()
-		return fmt.Errorf("peer not alive — cannot force secondary without active peer")
+		return 0, fmt.Errorf("peer not alive — cannot force secondary without active peer")
 	}
 	if m.kernelUpgradeHold {
 		reason := m.kernelUpgradeHoldReason
 		m.mu.Unlock()
 		if reason != "" {
-			return fmt.Errorf("kernel-upgrade election hold active (%s) — refusing ISSU force-secondary", reason)
+			return 0, fmt.Errorf("kernel-upgrade election hold active (%s) — refusing ISSU force-secondary", reason)
 		}
-		return fmt.Errorf("kernel-upgrade election hold active — refusing ISSU force-secondary")
+		return 0, fmt.Errorf("kernel-upgrade election hold active — refusing ISSU force-secondary")
 	}
 	// Snapshot EVERY configured RG (including disabled) so membership/active
 	// revalidation covers the whole config, but RESERVE only active RGs —
@@ -1031,17 +1044,25 @@ func (m *Manager) ForceSecondary() error {
 		if rg.State != StateDisabled {
 			if rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(nowForce) {
 				m.mu.Unlock()
-				return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+				return 0, fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
 			}
 			activeIDs = append(activeIDs, rgID)
 		} else {
 			disabledIDs = append(disabledIDs, rgID)
 		}
 	}
+	if len(activeIDs) == 0 {
+		m.mu.Unlock()
+		return 0, fmt.Errorf("no enabled redundancy groups to drain — refusing ISSU force-secondary")
+	}
+	if err := m.peerReadyForForceSecondaryLocked(activeIDs); err != nil {
+		m.mu.Unlock()
+		return 0, err
+	}
 	resv, rerr := m.reserveLocked(activeIDs, disabledIDs, true, true)
 	if rerr != nil {
 		m.mu.Unlock()
-		return rerr
+		return 0, rerr
 	}
 	// #18715: admitted, so the operator epoch of every RG moves.
 	for rgID := range m.groups {
@@ -1056,53 +1077,85 @@ func (m *Manager) ForceSecondary() error {
 	}()
 
 	if err := m.runPreHook(ids, "manual failover", nil); err != nil {
-		return err
+		return 0, err
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if !m.peerAlive {
-		return fmt.Errorf("peer not alive — cannot force secondary without active peer")
+		return 0, fmt.Errorf("peer not alive — cannot force secondary without active peer")
 	}
 	if m.kernelUpgradeHold {
 		if m.kernelUpgradeHoldReason != "" {
-			return fmt.Errorf("kernel-upgrade election hold active (%s) — refusing ISSU force-secondary", m.kernelUpgradeHoldReason)
+			return 0, fmt.Errorf("kernel-upgrade election hold active (%s) — refusing ISSU force-secondary", m.kernelUpgradeHoldReason)
 		}
-		return fmt.Errorf("kernel-upgrade election hold active — refusing ISSU force-secondary")
+		return 0, fmt.Errorf("kernel-upgrade election hold active — refusing ISSU force-secondary")
 	}
 	missing, superseded, _, changedSet := m.revalidateLocked(resv)
 	if len(missing) > 0 || changedSet {
-		return fmt.Errorf("redundancy-group membership changed while preparing force-secondary; aborting without demotion")
+		return 0, fmt.Errorf("redundancy-group membership changed while preparing force-secondary; aborting without demotion")
 	}
 	if len(superseded) > 0 {
-		return fmt.Errorf("redundancy-group %d changed while preparing force-secondary; aborting without demotion", superseded[0])
+		return 0, fmt.Errorf("redundancy-group %d changed while preparing force-secondary; aborting without demotion", superseded[0])
 	}
 	nowCommit := time.Now()
 	for _, rgID := range ids {
 		if rg := m.groups[rgID]; rg != nil && rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(nowCommit) {
-			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+			return 0, fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
 		}
 	}
+	if err := m.peerReadyForForceSecondaryLocked(ids); err != nil {
+		return 0, err
+	}
+	m.forceSecondaryGen++
+	if m.forceSecondaryGen == 0 {
+		m.forceSecondaryGen++
+	}
+	drainGen := m.forceSecondaryGen
 	for _, rgID := range ids {
 		rg := m.groups[rgID]
 		oldState := rg.State
+		var prior *forcedSecondaryPriorPin
+		if rg.forcedSecondary {
+			prior = rg.forcedSecondaryPrior
+		} else if rg.ManualFailover || rg.transferCommitRolePinned {
+			prior = &forcedSecondaryPriorPin{
+				manualFailover:           rg.ManualFailover,
+				manualFailoverAt:         rg.ManualFailoverAt,
+				state:                    rg.State,
+				transferCommitRolePinned: rg.transferCommitRolePinned,
+				transferCommitRole:       rg.transferCommitRole,
+			}
+		}
 		m.clearRemoteTransferOutLeaseLocked(rg.GroupID)
+		m.clearPeerTransferOutOverrideLocked(rg.GroupID)
+		m.clearAbortedPeerTransferLocked(rg.GroupID)
+		delete(m.peerTransferCommitGraceUntil, rg.GroupID)
+		delete(m.localTransferOutHoldUntil, rg.GroupID)
 		delete(m.ownerlessPriorHolds, rg.GroupID) // #18715: the drain supersedes it
+		if pg, ok := m.peerGroups[rg.GroupID]; ok && pg.StateOverriddenLocally {
+			pg.State = pg.wireState
+			pg.StateOverriddenLocally = false
+			pg.OverrideReason = ""
+			m.peerGroups[rg.GroupID] = pg
+		}
 		rg.transferCommitRolePinned = false
 		rg.Weight = 0
 		rg.forcedSecondary = true
+		rg.forcedSecondaryGen = drainGen
+		rg.forcedSecondaryPrior = prior
 		rg.ManualFailover = true
 		rg.manualFailoverDemotedFromPrimary = false
-		rg.ManualFailoverAt = time.Now()
+		rg.ManualFailoverAt = nowCommit
 		m.setLocalRGStateLocked(rg, StateSecondary)
 		if oldState != rg.State {
 			rg.FailoverCount++
 			m.sendEvent(rg.GroupID, oldState, rg.State, "Forced secondary (ISSU)")
 		}
 	}
-	slog.Info("cluster: forced secondary for all RGs (ISSU)")
-	return nil
+	slog.Info("cluster: forced secondary for all RGs (ISSU)", "gen", drainGen)
+	return drainGen, nil
 }
 
 // ForcePrimaryRecovery is the explicit local break-glass for a keyed node
@@ -1204,7 +1257,7 @@ func (m *Manager) ResetFailover(rgID int) error {
 		slog.Info("cluster: failover reset leaves kernel-upgrade hold in place (single-RG reset is not a node rejoin)", "rg", rgID)
 	}
 	rg.ManualFailover = false
-	rg.forcedSecondary = false
+	rg.clearForcedSecondary()
 	rg.manualFailoverDemotedFromPrimary = false
 	rg.forcedPrimary = false
 	rg.transferCommitRolePinned = false
@@ -1315,14 +1368,16 @@ type operatorHoldSnapshot struct {
 	restoreWeight bool
 	// forcedSecondary records whether the snapshotted hold was an ISSU
 	// drain pin (#16743), so the abort restores the pin with the hold.
-	forcedSecondary bool
-	override        transferOverride
-	hasOverride     bool
-	abortedReqID    uint64
-	hasAborted      bool
-	abortedFence    abortedPeerTransferFence
-	hasAbortedFence bool
-	generation      uint64
+	forcedSecondary      bool
+	forcedSecondaryGen   uint64
+	forcedSecondaryPrior *forcedSecondaryPriorPin
+	override             transferOverride
+	hasOverride          bool
+	abortedReqID         uint64
+	hasAborted           bool
+	abortedFence         abortedPeerTransferFence
+	hasAbortedFence      bool
+	generation           uint64
 }
 
 // snapshotOperatorHoldLocked captures the operator intent for rgID. The
@@ -1341,6 +1396,8 @@ func (m *Manager) snapshotOperatorHoldLocked(rgID int) operatorHoldSnapshot {
 			snap.state = rg.State
 			snap.weight = rg.Weight
 			snap.forcedSecondary = rg.forcedSecondary
+			snap.forcedSecondaryGen = rg.forcedSecondaryGen
+			snap.forcedSecondaryPrior = rg.forcedSecondaryPrior
 			// #10245/#16743: capture restoreWeight BEFORE the caller
 			// clears the pin — debtDerivedWeightLocked honours
 			// forcedSecondary (returns 0), so computing it after the
@@ -1443,6 +1500,8 @@ func (m *Manager) restoreOperatorHoldLocked(rgID int, snapshot operatorHoldSnaps
 	oldState := rg.State
 	rg.ManualFailover = true
 	rg.forcedSecondary = snapshot.forcedSecondary
+	rg.forcedSecondaryGen = snapshot.forcedSecondaryGen
+	rg.forcedSecondaryPrior = snapshot.forcedSecondaryPrior
 	rg.manualFailoverDemotedFromPrimary = false
 	// #16743: a forced hold's weight is pinned 0 regardless of the debt
 	// comparison captured at snapshot time.
@@ -1683,7 +1742,7 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 		hold.abortedReqID, hold.hasAborted = 0, false
 		hold.abortedFence, hold.hasAbortedFence = abortedPeerTransferFence{}, false
 		rg.ManualFailover = false
-		rg.forcedSecondary = false
+		rg.clearForcedSecondary()
 		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Time{}
 		m.recalcWeight(rg)
@@ -1894,6 +1953,8 @@ func (m *Manager) notePeerTransferCommitted(rgID int) {
 		return
 	}
 	peerGroup.State = StateSecondaryHold
+	peerGroup.StateOverriddenLocally = true
+	peerGroup.OverrideReason = "transfer-commit grace"
 	m.peerGroups[rgID] = peerGroup
 }
 
@@ -2164,7 +2225,7 @@ func (m *Manager) abortRemoteTransferOutLocked(rgID int, reqID uint64, now time.
 			m.clearRemoteTransferOutLeaseLocked(rgID)
 			wasIncumbentPrimary := rg.manualFailoverDemotedFromPrimary
 			rg.ManualFailover = false
-			rg.forcedSecondary = false
+			rg.clearForcedSecondary()
 			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.manualFailoverRestoreWeightLocked(rg)
@@ -2293,6 +2354,8 @@ func (m *Manager) FinalizePeerTransferOut(rgID int) error {
 	if keepDrain {
 		rg.ManualFailover = true
 		rg.forcedSecondary = true
+		rg.forcedSecondaryGen = prior.forcedSecondaryGen
+		rg.forcedSecondaryPrior = prior.forcedSecondaryPrior
 		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = prior.at
 		rg.Weight = prior.weight
@@ -2303,7 +2366,7 @@ func (m *Manager) FinalizePeerTransferOut(rgID int) error {
 		rg.transferCommitRolePinned = false
 	} else {
 		rg.ManualFailover = false
-		rg.forcedSecondary = false
+		rg.clearForcedSecondary()
 		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Time{}
 		m.setLocalRGStateLocked(rg, StateSecondary)
@@ -2701,7 +2764,7 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 			snap.abortedFence, snap.hasAbortedFence = abortedPeerTransferFence{}, false
 			holdSnapshots[rgID] = snap
 			rg.ManualFailover = false
-			rg.forcedSecondary = false
+			rg.clearForcedSecondary()
 			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.recalcWeight(rg)
@@ -2836,6 +2899,8 @@ func (m *Manager) notePeerTransferCommittedBatch(rgIDs []int) {
 			continue
 		}
 		peerGroup.State = StateSecondaryHold
+		peerGroup.StateOverriddenLocally = true
+		peerGroup.OverrideReason = "transfer-commit grace"
 		m.peerGroups[rgID] = peerGroup
 	}
 }
@@ -2868,7 +2933,7 @@ func (m *Manager) FinalizePeerTransferOutBatch(rgIDs []int) error {
 		rg := m.groups[rgID]
 		oldState := rg.State
 		rg.ManualFailover = false
-		rg.forcedSecondary = false
+		rg.clearForcedSecondary()
 		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Time{}
 		m.setLocalRGStateLocked(rg, StateSecondary)

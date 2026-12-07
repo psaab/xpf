@@ -646,7 +646,10 @@ func (m *Manager) buildHeartbeat() *HeartbeatPacket {
 		// readiness gate is active so an arm-debt owner (or preempt incumbent)
 		// does not yield to a healthy-weight peer whose readiness gate is
 		// closed (sync hold, takeover-hold-time, fabric convergence, etc.).
-		if m.controlInterface != "" && !rg.IsReadyForTakeover(m.takeoverHoldTime) {
+		// #19451: also flag non-primary RGs when a node-wide #16016 election
+		// hold suppresses promotion so ForceSecondary refuses before demoting.
+		if (m.controlInterface != "" && !rg.IsReadyForTakeover(m.takeoverHoldTime)) ||
+			(rg.State != StatePrimary && m.electionHoldActiveLocked()) {
 			notTakeoverReady = append(notTakeoverReady, wireID)
 		}
 	}
@@ -917,6 +920,7 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 			Priority:                  int(g.Priority),
 			Weight:                    int(g.Weight),
 			State:                     NodeState(g.State),
+			wireState:                 NodeState(g.State),
 			heartbeatSession:          peerSession,
 			heartbeatSequence:         peerSequence,
 			heartbeatEchoSession:      peerEchoSession,
@@ -1605,7 +1609,7 @@ func (m *Manager) clearPeerIncarnationAuthorityLocked(reason string) {
 			// #16743: peer loss also ends the ISSU drain pin — the survivor
 			// must be able to take over (cleared BEFORE the weight restore
 			// so debtDerivedWeightLocked recomputes the real weight).
-			rg.forcedSecondary = false
+			rg.clearForcedSecondary()
 			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.manualFailoverRestoreWeightLocked(rg)

@@ -113,6 +113,7 @@ func DrainAndConfirm(cl RollingCluster, deadline time.Duration, allowMixedHA boo
 		return fmt.Errorf("peer is not takeover-ready — refusing to drain (would strand VIPs)")
 	}
 
+	setClusterDrainDeadline(cl, deadline)
 	if err := cl.ForceSecondary(); err != nil {
 		return fmt.Errorf("force secondary: %w", err)
 	}

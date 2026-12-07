@@ -584,6 +584,7 @@ func runRollingRollbackWith(r *Runner, cl RollingCluster, rc RollingConfig, targ
 		}
 
 		r.logf("rolling: peer ready; forcing local secondary (rollback drain start)")
+		setClusterDrainDeadline(cl, rc.DrainDeadline)
 		if err := cl.ForceSecondary(); err != nil {
 			return fmt.Errorf("rolling rollback: force secondary: %w", err)
 		}
@@ -831,6 +832,7 @@ func runRollingWith(r *Runner, cl RollingCluster, rc RollingConfig) (err error) 
 	}
 	// 3. Start the drain.
 	logf("rolling: peer ready; forcing local secondary (drain start)")
+	setClusterDrainDeadline(cl, rc.DrainDeadline)
 	if err := cl.ForceSecondary(); err != nil {
 		return fmt.Errorf("rolling: force secondary: %w", err)
 	}

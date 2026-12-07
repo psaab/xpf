@@ -25,7 +25,30 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const maxDynamicAddressShrinkAckReasonBytes = 512
+const (
+	maxDynamicAddressShrinkAckReasonBytes = 512
+	maxUpgradeHandoffTimeout              = 10 * time.Minute
+)
+
+// parseUpgradeHandoffTimeout parses the optional in-service-upgrade
+// SystemAction Target ("handoff-timeout=<duration>"). Empty Target uses
+// cluster.DefaultUpgradeHandoffTimeout (10s). Scripted upgrade callers pass
+// their configured --drain-deadline so slow peer handoffs are not prematurely
+// rolled back at 10s while pre-#19451 daemons ignore req.Target (#19451).
+func parseUpgradeHandoffTimeout(target string) (time.Duration, error) {
+	if target == "" {
+		return cluster.DefaultUpgradeHandoffTimeout, nil
+	}
+	raw, ok := strings.CutPrefix(target, "handoff-timeout=")
+	if !ok || raw == "" {
+		return 0, fmt.Errorf("invalid in-service-upgrade target %q (want handoff-timeout=<duration>)", target)
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 || d > maxUpgradeHandoffTimeout {
+		return 0, fmt.Errorf("invalid in-service-upgrade handoff-timeout %q (must be > 0 and <= %s)", raw, maxUpgradeHandoffTimeout)
+	}
+	return d, nil
+}
 
 // proxyPeerTimeout sizes the deadline for a forwarded SystemAction via
 // the shared peerclient table (#16154): ordinary actions keep the
@@ -1043,18 +1066,42 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		if s.cluster == nil {
 			return nil, status.Error(codes.Unavailable, "cluster not configured")
 		}
-		if err := s.cluster.ForceSecondary(); err != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		handoffTimeout, err := parseUpgradeHandoffTimeout(req.GetTarget())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		drainGen, err := s.cluster.ForceSecondaryWithGen()
+		if err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "ISSU: %v", err)
 		}
 		// Fence the drain-complete message on an OBSERVED peer takeover rather
 		// than on ForceSecondary's return, which only sets desired state
-		// (#5039). Bounded by the RPC ctx so an operator Ctrl-C returns the
-		// honest (unconfirmed) report instead of hanging.
-		waitCtx, cancel := context.WithTimeout(ctx, cluster.DefaultUpgradeHandoffTimeout)
+		// (#5039). Bounded by the RPC ctx so an operator Ctrl-C does not hang.
+		// If peer takeover is not confirmed before handoffTimeout (or cancel),
+		// roll back THIS drain generation's local weight-0 pin atomically
+		// (preserving pre-drain operator/transfer pins and any kernel-upgrade
+		// hold, #15239/#19519) and return an error carrying the recovery
+		// report so neither human nor scripted callers leave the node stranded
+		// at weight 0 (#19451).
+		waitCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
 		confirmed := s.cluster.WaitForUpgradeHandoff(waitCtx, cluster.DefaultUpgradeHandoffPoll)
 		cancel()
+		if !confirmed {
+			rbErr := s.cluster.RollbackForcedSecondaryGen(drainGen)
+			msg := strings.Join(cluster.UpgradeDrainReportWithRollback(false, rbErr), "\n")
+			code := codes.DeadlineExceeded
+			if rbErr != nil {
+				code = codes.Internal
+			} else if errors.Is(ctx.Err(), context.Canceled) {
+				code = codes.Canceled
+			}
+			return nil, status.Error(code, msg)
+		}
 		return &pb.SystemActionResponse{
-			Message: strings.Join(cluster.UpgradeDrainReport(confirmed), "\n"),
+			Message: strings.Join(cluster.UpgradeDrainReport(true), "\n"),
 		}, nil
 
 	case "dynamic-dns-update", "dynamic-dns-check":

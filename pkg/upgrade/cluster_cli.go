@@ -37,12 +37,43 @@ import (
 // A typed response is never re-judged through the text parsers, and a
 // non-Unimplemented RPC error is never masked by falling back.
 type grpcCluster struct {
-	addr        string
-	dialTimeout time.Duration
+	addr          string
+	dialTimeout   time.Duration
+	drainDeadline time.Duration
 	// dialFn is a test seam allowing direct injection of a clusterActionClient
 	// (e.g. backed by a real cluster.Manager + grpcapi handler) without needing
 	// a UID-0 loopback socket (#19519). Nil in production -> g.dial().
 	dialFn func() (clusterActionClient, func(), error)
+}
+
+// drainDeadlineSetter lets rolling/kernel-drain drivers forward their
+// configured drain deadline to grpcCluster without breaking external
+// RollingCluster fakes (#19451).
+type drainDeadlineSetter interface {
+	SetDrainDeadline(d time.Duration)
+}
+
+func setClusterDrainDeadline(cl RollingCluster, d time.Duration) {
+	if s, ok := cl.(drainDeadlineSetter); ok && d > 0 {
+		s.SetDrainDeadline(d)
+	}
+}
+
+func (g *grpcCluster) SetDrainDeadline(d time.Duration) {
+	if d > maxRollingUpgradeHandoffTimeout {
+		d = maxRollingUpgradeHandoffTimeout
+	}
+	g.drainDeadline = d
+}
+
+func (g *grpcCluster) handoffTimeout() time.Duration {
+	if g.drainDeadline > 0 {
+		if g.drainDeadline > maxRollingUpgradeHandoffTimeout {
+			return maxRollingUpgradeHandoffTimeout
+		}
+		return g.drainDeadline
+	}
+	return rollingForceSecondaryHandoffTimeout
 }
 
 // NewCLICluster returns a RollingCluster driving the SELECTED systemd unit's
@@ -91,6 +122,7 @@ const (
 	rollingForceSecondaryBarrierTimeout = 60 * time.Second
 	rollingForceSecondaryRetrySlack     = 5 * time.Second
 	rollingForceSecondaryHandoffTimeout = 10 * time.Second
+	maxRollingUpgradeHandoffTimeout     = 10 * time.Minute
 	rollingForceSecondaryDeadlineMargin = 15 * time.Second
 )
 
@@ -101,18 +133,25 @@ const (
 // RPC begins, so a conservative bound here prevents a status read/ForceSecondary
 // race from under-deadlining the action.
 func rollingForceSecondaryActionTimeoutForRGs(activeRGCount int) time.Duration {
+	return rollingForceSecondaryActionTimeoutForRGsWithHandoff(activeRGCount, rollingForceSecondaryHandoffTimeout)
+}
+
+func rollingForceSecondaryActionTimeoutForRGsWithHandoff(activeRGCount int, handoffTimeout time.Duration) time.Duration {
 	if activeRGCount < 1 {
 		activeRGCount = 1
 	}
+	if handoffTimeout <= 0 {
+		handoffTimeout = rollingForceSecondaryHandoffTimeout
+	}
 	return time.Duration(activeRGCount)*
 		(rollingForceSecondaryBarrierTimeout+rollingForceSecondaryRetrySlack) +
-		rollingForceSecondaryHandoffTimeout + rollingForceSecondaryDeadlineMargin
+		handoffTimeout + rollingForceSecondaryDeadlineMargin
 }
 
 func (g *grpcCluster) actionCtx(action string, activeRGCount int) (context.Context, context.CancelFunc) {
 	timeout := g.dialTimeout
 	if action == "in-service-upgrade" {
-		timeout = rollingForceSecondaryActionTimeoutForRGs(activeRGCount)
+		timeout = rollingForceSecondaryActionTimeoutForRGsWithHandoff(activeRGCount, g.handoffTimeout())
 	}
 	return context.WithTimeout(context.Background(), timeout)
 }
@@ -125,6 +164,10 @@ func (g *grpcCluster) client() (clusterActionClient, func(), error) {
 }
 
 func (g *grpcCluster) systemAction(action string) error {
+	return g.systemActionWithTarget(action, "")
+}
+
+func (g *grpcCluster) systemActionWithTarget(action, target string) error {
 	cli, closeFn, err := g.client()
 	if err != nil {
 		return err
@@ -132,7 +175,7 @@ func (g *grpcCluster) systemAction(action string) error {
 	defer closeFn()
 	ctx, cancel := g.actionCtx(action, config.MaxRedundancyGroups)
 	defer cancel()
-	_, err = cli.SystemAction(ctx, &pb.SystemActionRequest{Action: action})
+	_, err = cli.SystemAction(ctx, &pb.SystemActionRequest{Action: action, Target: target})
 	return err
 }
 
@@ -405,8 +448,20 @@ func (g *grpcCluster) KernelUpgradeHeld() (bool, string, error) {
 }
 
 func (g *grpcCluster) ForceSecondary() error {
-	// Non-interactive demote via the documented automation path.
-	return g.systemAction("in-service-upgrade")
+	// Non-interactive demote via the documented automation path. Pass the
+	// driver's drain deadline as an optional Target so the server's
+	// WaitForUpgradeHandoff does not prematurely roll back at 10s when the
+	// operator configured a longer --drain-deadline (pre-#19451 daemons
+	// ignore Target cleanly) (#19451).
+	target := ""
+	if g.drainDeadline > 0 {
+		d := g.drainDeadline
+		if d > maxRollingUpgradeHandoffTimeout {
+			d = maxRollingUpgradeHandoffTimeout
+		}
+		target = "handoff-timeout=" + d.String()
+	}
+	return g.systemActionWithTarget("in-service-upgrade", target)
 }
 
 func (g *grpcCluster) ResetFailover() error {

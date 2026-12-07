@@ -758,7 +758,13 @@ func (m *Manager) SetPeerGroupStateForTesting(rgID int, st NodeState) {
 	if m.peerGroups == nil {
 		m.peerGroups = make(map[int]PeerGroupState)
 	}
-	m.peerGroups[rgID] = PeerGroupState{GroupID: rgID, State: st}
+	pg := PeerGroupState{GroupID: rgID, State: st, wireState: st}
+	if st != StateDisabled && st != StateLost {
+		pg.Weight = maxRedundancyGroupWeight
+		pg.takeoverReady = true
+		pg.takeoverReadyKnown = true
+	}
+	m.peerGroups[rgID] = pg
 	m.peerAlive = true
 	m.lastPeerHeartbeatAt = time.Now()
 }

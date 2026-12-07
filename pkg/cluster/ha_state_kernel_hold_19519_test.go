@@ -66,10 +66,14 @@ func TestForceSecondaryRefusesKernelUpgradeHold19519(t *testing.T) {
 			{ID: 1, Preempt: true, NodePriorities: map[int]int{0: 200, 1: 100}},
 		},
 	})
-	m.mu.Lock()
-	m.peerAlive = true
-	m.peerNodeID = 1
-	m.mu.Unlock()
+	m.handlePeerHeartbeat(&HeartbeatPacket{
+		NodeID:    1,
+		ClusterID: 1,
+		Groups: []HeartbeatGroup{
+			{GroupID: 0, Priority: 100, Weight: 255, State: uint8(StateSecondary)},
+			{GroupID: 1, Priority: 100, Weight: 255, State: uint8(StateSecondary)},
+		},
+	})
 
 	for _, reason := range []string{KernelUpgradeHoldCandidate, KernelUpgradeHoldUnreadableJournal} {
 		m.SetKernelUpgradeHold(reason)
@@ -119,10 +123,14 @@ func TestForceSecondaryRefusesKernelUpgradeHoldArmedDuringPreHook19519(t *testin
 			{ID: 1, Preempt: true, NodePriorities: map[int]int{0: 200, 1: 100}},
 		},
 	})
-	m.mu.Lock()
-	m.peerAlive = true
-	m.peerNodeID = 1
-	m.mu.Unlock()
+	m.handlePeerHeartbeat(&HeartbeatPacket{
+		NodeID:    1,
+		ClusterID: 1,
+		Groups: []HeartbeatGroup{
+			{GroupID: 0, Priority: 100, Weight: 255, State: uint8(StateSecondary)},
+			{GroupID: 1, Priority: 100, Weight: 255, State: uint8(StateSecondary)},
+		},
+	})
 
 	hookRan := false
 	m.SetPreManualFailoverHook(func(rgID int) error {

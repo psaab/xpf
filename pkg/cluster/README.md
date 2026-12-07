@@ -4960,11 +4960,36 @@ group"); the text says "the peer's" instead. It ends with a `Next:` chosen by
 - Fix what the peer's reasons name (sync not primed, startup promotion hold,
   config not applied, a monitor failure, clock skew), then retry. The
   targeted `... node <peer>` form gets the same answer.
-- `request system software in-service-upgrade` (`ForceSecondary`) drains
-  this whole node. It demotes EVERY redundancy group here, RG0 included. It is
-  safe only once the peer shows Takeover ready: yes. With a peer that is not
-  ready, it leaves the groups owned by neither node; it does refuse a
-  config-stale standby (#9569).
+- `request system software in-service-upgrade` (`ForceSecondary` /
+  `ForceSecondaryWithGen`) drains this whole node. It demotes EVERY active
+  redundancy group here, RG0 included, and fails fast if no enabled RGs exist.
+  It enforces peer-takeover-ready admission under `m.mu` both BEFORE and AFTER
+  its unlocked session-sync barrier pre-hook (#19451): it refuses with
+  `ErrPeerNotTakeoverReady` (demoting nothing) if the peer heartbeat is stale
+  (older than `liveHeartbeatTimingLocked()` `interval*threshold`), if any
+  active RG is missing from `m.peerGroups`, has `Weight <= 0` (monitor debt,
+  peer drain, or peer kernel-upgrade hold), has an ineligible real wire state
+  (`wireState` when `StateOverriddenLocally` is set, refusing genuinely
+  `StateSecondaryHold`/`StateDisabled`/`StateLost` peers even during an active
+  transfer-commit grace window), or is non-primary with `takeoverReady ==
+  false` (arm floor, startup sync hold, closed readiness gate, or `#16016`
+  election hold) or an expired `heartbeatEchoLeaseUntil`, while permitting RGs
+  the peer already owns as `StatePrimary` with positive weight (and
+  `takeoverReady == true` in dual-active). On commit it clears stale inbound
+  transfer-commit overrides/grace windows so peer `StatePrimary` heartbeats
+  are never masked back to `StateSecondaryHold`. It also refuses a
+  config-stale standby (#9569) and an active local kernel-upgrade hold
+  (#19519). If `WaitForUpgradeHandoff` does not confirm peer takeover for
+  every active RG within `DefaultUpgradeHandoffTimeout` (or the scripted
+  caller's `--drain-deadline` passed via `handoff-timeout=<duration>`), both
+  operator entry points (local CLI `request system software
+  in-service-upgrade` and gRPC `SystemAction("in-service-upgrade")`) roll back
+  only that drain generation's local weight-0 pin atomically via
+  `RollbackForcedSecondaryGen(gen)` (restoring any pre-drain operator
+  `ManualFailover` or `transferCommitRolePinned` pin and preserving any
+  node-global kernel-upgrade hold, #15239/#19519), return an error, and print
+  the recovery command (`request chassis cluster failover reset
+  redundancy-group <id>`).
 - No per-RG break-before-make escape hatch is left on an owner with a
   reachable peer. That is deliberate: a held RG is preferred to an ownerless
   one (#5640, #16592).

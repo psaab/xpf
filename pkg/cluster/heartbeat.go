@@ -803,6 +803,13 @@ type PeerGroupState struct {
 	heartbeatEchoSession    uint64
 	heartbeatEchoSequence   uint64
 	heartbeatEchoLeaseUntil time.Time
+	// wireState records the un-overridden state last advertised by the peer
+	// before applyTransferCommitOverridesOnPeerStateLocked substituted
+	// StateSecondaryHold (#19451). Admission gates inspect wireState when
+	// StateOverriddenLocally is true so a local transfer-commit grace window
+	// never masks a peer that genuinely advertised StateDisabled, StateLost,
+	// or StateSecondaryHold.
+	wireState NodeState
 	// StateOverriddenLocally records that `State` above is NOT what the peer
 	// reported — this node substituted it (#7367).
 	//

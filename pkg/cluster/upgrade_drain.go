@@ -14,8 +14,176 @@ package cluster
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
 	"time"
 )
+
+// ErrPeerNotTakeoverReady is returned by ForceSecondary when the peer cannot
+// safely hold or take over at least one active redundancy group (missing from
+// the peer's heartbeat, stale peer heartbeat or expired echo lease, peer weight
+// <= 0, non-eligible peer wire state such as disabled/lost/secondary-hold, or
+// peer takeoverReady == false) (#19451).
+var ErrPeerNotTakeoverReady = errors.New("peer is not ready to take over redundancy group")
+
+// forcedSecondaryPriorPin snapshots any pre-drain operator ManualFailover or
+// committed-transfer role pin on an RG right before ForceSecondary installs
+// the weight-0 drain pin (#19451). RollbackForcedSecondaryGen restores it when
+// rolling back an unconfirmed drain so a pre-existing operator decision is
+// never wiped (which under Preempt: true would yank an already-moved RG back
+// to this node).
+type forcedSecondaryPriorPin struct {
+	manualFailover           bool
+	manualFailoverAt         time.Time
+	state                    NodeState
+	transferCommitRolePinned bool
+	transferCommitRole       NodeState
+}
+
+// peerReadyForForceSecondaryLocked verifies under m.mu that the peer is fresh
+// and can safely hold or take over every active redundancy group in ids before
+// ForceSecondary pins this node to weight 0 / secondary (#19451).
+//
+// Freshness: if a peer heartbeat was admitted (or a heartbeat receiver is
+// running), lastPeerHeartbeatAt must be within liveHeartbeatTimingLocked()
+// interval*threshold. For every active RG, when StateOverriddenLocally is true
+// (an active transfer-out override or transfer-commit grace window), the real
+// un-overridden wireState is evaluated instead of the synthetic
+// StateSecondaryHold so a local override never masks a peer that genuinely
+// advertised StateDisabled, StateLost, or StateSecondaryHold. An RG the peer
+// already owns as StatePrimary with positive weight is permitted when this
+// node is already non-primary (or when the peer is also takeoverReady in
+// dual-active). For every non-primary peer RG, the peer must advertise
+// StateSecondary with positive weight, takeoverReady == true, and an unexpired
+// heartbeatEchoLeaseUntil (when echo leases are active).
+func (m *Manager) peerReadyForForceSecondaryLocked(ids []int) error {
+	now := time.Now()
+	interval, threshold := m.liveHeartbeatTimingLocked()
+	limit := interval * time.Duration(threshold)
+	if limit <= 0 {
+		limit = DefaultHeartbeatInterval * DefaultHeartbeatThreshold
+	}
+	if m.hbReceiver != nil && m.lastPeerHeartbeatAt.IsZero() {
+		return fmt.Errorf("%w: no peer heartbeat received yet", ErrPeerNotTakeoverReady)
+	}
+	if !m.lastPeerHeartbeatAt.IsZero() {
+		if age := now.Sub(m.lastPeerHeartbeatAt); age > limit {
+			return fmt.Errorf("%w: peer heartbeat is stale (age=%s, limit=%s)",
+				ErrPeerNotTakeoverReady, age.Round(time.Millisecond), limit)
+		}
+	}
+	for _, rgID := range ids {
+		pg, ok := m.peerGroups[rgID]
+		if !ok {
+			return fmt.Errorf("%w %d: group not reported in peer heartbeat", ErrPeerNotTakeoverReady, rgID)
+		}
+		if pg.Weight <= 0 {
+			return fmt.Errorf("%w %d: peer weight is %d", ErrPeerNotTakeoverReady, rgID, pg.Weight)
+		}
+		effectiveState := pg.State
+		if pg.StateOverriddenLocally {
+			effectiveState = pg.wireState
+		}
+		if effectiveState == StatePrimary {
+			if rg := m.groups[rgID]; rg != nil && rg.State == StatePrimary && !pg.takeoverReady {
+				return fmt.Errorf("%w %d: peer is primary but not takeover-ready (weight=%d)", ErrPeerNotTakeoverReady, rgID, pg.Weight)
+			}
+			continue
+		}
+		if effectiveState != StateSecondary {
+			return fmt.Errorf("%w %d: peer state is %s", ErrPeerNotTakeoverReady, rgID, effectiveState)
+		}
+		if !pg.takeoverReady {
+			return fmt.Errorf("%w %d: peer takeover-ready is false (weight=%d)", ErrPeerNotTakeoverReady, rgID, pg.Weight)
+		}
+		if !pg.heartbeatEchoLeaseUntil.IsZero() && !now.Before(pg.heartbeatEchoLeaseUntil) {
+			return fmt.Errorf("%w %d: peer heartbeat echo lease expired", ErrPeerNotTakeoverReady, rgID)
+		}
+	}
+	return nil
+}
+
+// RollbackForcedSecondary clears any active ISSU ForceSecondary drain pin
+// regardless of generation (#19451). Callers that initiated the drain should
+// prefer RollbackForcedSecondaryGen with the token returned by
+// ForceSecondaryWithGen so a delayed timeout can never clear a newer drain.
+func (m *Manager) RollbackForcedSecondary() error {
+	return m.RollbackForcedSecondaryGen(0)
+}
+
+// RollbackForcedSecondaryGen atomically rolls back an active ISSU
+// ForceSecondary drain pin under a single m.mu hold (#19451). When gen != 0,
+// only RGs still pinned by that exact ForceSecondaryWithGen generation are
+// touched, preventing a stale timeout/cancel from rolling back a newer drain.
+// Unlike ResetAllFailover, it NEVER clears a node-global kernel-upgrade
+// election hold (#15239/#19519). Any pre-drain operator ManualFailover hold
+// or transferCommitRolePinned pin captured before the drain is restored
+// (preserving already-pinned peer ownership even under Preempt: true) before
+// running a single election pass across all RGs.
+func (m *Manager) RollbackForcedSecondaryGen(gen uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := make([]int, 0, len(m.groups))
+	for id, rg := range m.groups {
+		if !rg.forcedSecondary {
+			continue
+		}
+		if gen != 0 && rg.forcedSecondaryGen != gen {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Ints(ids)
+	var lastRG *RedundancyGroupState
+	for _, id := range ids {
+		rg := m.groups[id]
+		prior := rg.forcedSecondaryPrior
+		m.noteOperatorFailoverLocked(id)
+		rg.clearForcedSecondary()
+		rg.manualFailoverDemotedFromPrimary = false
+		rg.clearDualActiveHold()
+		m.clearRemoteTransferOutLeaseLocked(id)
+		delete(m.ownerlessPriorHolds, id)
+		m.failoverGen[id]++
+		if prior != nil && prior.manualFailover {
+			oldState := rg.State
+			rg.ManualFailover = true
+			rg.ManualFailoverAt = prior.manualFailoverAt
+			rg.transferCommitRolePinned = prior.transferCommitRolePinned
+			rg.transferCommitRole = prior.transferCommitRole
+			if prior.state == StateSecondaryHold {
+				m.setLocalRGStateLocked(rg, StateSecondaryHold)
+				if oldState != rg.State {
+					m.sendEvent(rg.GroupID, oldState, rg.State, "ISSU drain rolled back; prior manual hold restored")
+				}
+			}
+		} else {
+			rg.ManualFailover = false
+			rg.ManualFailoverAt = time.Time{}
+			if prior != nil && prior.transferCommitRolePinned {
+				rg.transferCommitRolePinned = true
+				rg.transferCommitRole = prior.transferCommitRole
+			} else {
+				rg.transferCommitRolePinned = false
+			}
+			m.releaseHeldUnmeasurableIPDebtsLocked(rg)
+		}
+		m.manualFailoverRestoreWeightLocked(rg)
+		lastRG = rg
+	}
+	if lastRG != nil {
+		// Single election pass after all matching RGs have had their pins
+		// and debt-derived weights restored atomically under m.mu.
+		m.recalcWeight(lastRG)
+	}
+	slog.Info("cluster: rolled back ISSU force-secondary drain pin", "gen", gen, "rgs", ids)
+	return nil
+}
 
 // DefaultUpgradeHandoffTimeout bounds how long the ISSU command waits to
 // observe that the peer has actually taken over primary ownership after
@@ -104,15 +272,21 @@ func (m *Manager) WaitForUpgradeHandoff(ctx context.Context, poll time.Duration)
 //
 //   - confirmed:     report the drain complete and that it is safe to stop this
 //     node and swap the binary.
-//   - NOT confirmed: WARN that the drain did not complete and DO NOT instruct
-//     the operator to stop the only forwarding owner; direct them to verify the
-//     handoff with `show chassis cluster status` first.
-//
-// #5039: the pre-fix command unconditionally printed "Traffic has been drained
-// to peer" + stop instructions straight off ForceSecondary's return — desired
-// state only, no handoff ack — certifying a drain that may not have happened
-// and telling the operator to blackhole traffic.
+//   - NOT confirmed: WARN that the drain did not complete, report that the
+//     local weight-0 drain pin was rolled back, DO NOT instruct the operator to
+//     stop the only forwarding owner, direct them to verify with
+//     `show chassis cluster status`, and name the per-RG failover reset command
+//     for manual recovery (#5039, #19451).
 func UpgradeDrainReport(handoffConfirmed bool) []string {
+	return UpgradeDrainReportWithRollback(handoffConfirmed, nil)
+}
+
+// UpgradeDrainReportWithRollback returns the operator-facing ISSU drain report
+// when the caller attempted RollbackForcedSecondary after an unconfirmed
+// handoff (#19451). When rollbackErr is non-nil, the report warns explicitly
+// that automatic rollback failed and directs the operator to clear the pin
+// manually with per-RG failover reset.
+func UpgradeDrainReportWithRollback(handoffConfirmed bool, rollbackErr error) []string {
 	if handoffConfirmed {
 		return []string{
 			"Node is now secondary for all redundancy groups.",
@@ -124,12 +298,25 @@ func UpgradeDrainReport(handoffConfirmed bool) []string {
 	// Deliberately NO copy-pasteable `systemctl stop` command here: a hurried
 	// operator could paste it despite the warning and blackhole traffic. The
 	// stop/swap instruction is printed ONLY on the confirmed path above.
-	return []string{
-		"Node has been requested secondary for all redundancy groups.",
+	lines := []string{
 		"WARNING: peer takeover was NOT confirmed — traffic may NOT be drained.",
+	}
+	if rollbackErr != nil {
+		lines = append(lines,
+			fmt.Sprintf("WARNING: automatic rollback of the local ISSU force-secondary pin FAILED (%v).", rollbackErr),
+			"Do NOT stop xpfd yet: this node may be pinned secondary with no confirmed primary.",
+			"Inspect 'show chassis cluster status' and clear any remaining hold with:",
+			"  request chassis cluster failover reset redundancy-group <id>",
+		)
+		return lines
+	}
+	lines = append(lines,
+		"The local ISSU force-secondary drain pin has been rolled back (normal election restored).",
 		"Do NOT stop xpfd yet: this node may still be the only forwarding owner.",
 		"Verify with 'show chassis cluster status' that the peer is primary and",
 		"this node is secondary for ALL redundancy groups before replacing the",
-		"binary and restarting the service.",
-	}
+		"binary and restarting the service. If any redundancy group remains held",
+		"secondary, run 'request chassis cluster failover reset redundancy-group <id>'.",
+	)
+	return lines
 }

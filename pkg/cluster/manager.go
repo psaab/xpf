@@ -67,6 +67,15 @@ type RedundancyGroupState struct {
 	// ForceSecondary inherits the pin (State becomes SecondaryHold, weight
 	// stays 0) until one of the clears above.
 	forcedSecondary bool
+	// forcedSecondaryGen tags which ForceSecondaryWithGen invocation installed
+	// the active forcedSecondary pin so a delayed RollbackForcedSecondaryGen
+	// from an earlier timed-out call can never clear a newer drain (#19451).
+	forcedSecondaryGen uint64
+	// forcedSecondaryPrior snapshots any pre-drain operator ManualFailover or
+	// transferCommitRolePinned pin overwritten by ForceSecondary so an
+	// unconfirmed-handoff rollback restores it instead of yanking an already
+	// moved RG back under preempt (#19451).
+	forcedSecondaryPrior *forcedSecondaryPriorPin
 	// manualFailoverDemotedFromPrimary records that the current ManualFailover
 	// hold demoted an incumbent StatePrimary RG (via ManualFailover or
 	// ManualFailoverBatch). Used exclusively when an outbound remote transfer
@@ -154,6 +163,12 @@ func (rg *RedundancyGroupState) clearDualActiveHold() {
 	rg.dualActiveHoldMastershipGen = 0
 	rg.dualActiveHoldUntil = time.Time{}
 	rg.dualActiveHoldConfirmed = false
+}
+
+func (rg *RedundancyGroupState) clearForcedSecondary() {
+	rg.forcedSecondary = false
+	rg.forcedSecondaryGen = 0
+	rg.forcedSecondaryPrior = nil
 }
 
 func (rg *RedundancyGroupState) hasActiveDualActiveHold(now time.Time) bool {
@@ -996,6 +1011,7 @@ type Manager struct {
 	// freshness the owner-side ownerless accept needs). All under m.mu.
 	abortedTransferRetries map[int]*abortedTransferRetry
 	operatorEpoch          map[int]uint64
+	forceSecondaryGen      uint64
 	lastPeerHeartbeatAt    time.Time
 	// ownerlessPriorHolds is the hold (operator Manual, or the ISSU drain
 	// pin) an ownerless accept found in place, given back when that transfer

@@ -315,6 +315,14 @@ func (c *CLI) handleRequestSystemDynamicDNS(args []string) error {
 	}
 }
 
+// issuHandoffTimeout and issuHandoffPoll bound the local CLI ISSU handoff
+// observation wait; package-private vars so unit tests can exercise the
+// timeout+rollback path without sleeping DefaultUpgradeHandoffTimeout (#19451).
+var (
+	issuHandoffTimeout = cluster.DefaultUpgradeHandoffTimeout
+	issuHandoffPoll    = cluster.DefaultUpgradeHandoffPoll
+)
+
 func (c *CLI) handleRequestSystemSoftware(args []string) error {
 	if len(args) == 0 {
 		fmt.Println("request system software:")
@@ -342,27 +350,40 @@ func (c *CLI) handleRequestSystemSoftware(args []string) error {
 		return nil
 	}
 
-	if err := c.cluster.ForceSecondary(); err != nil {
-		return fmt.Errorf("ISSU: %v", err)
+	drainGen, err := c.cluster.ForceSecondaryWithGen()
+	if err != nil {
+		return fmt.Errorf("ISSU: %w", err)
 	}
 
-	c.reportInServiceUpgradeDrain()
-	return nil
+	return c.reportInServiceUpgradeDrain(drainGen)
 }
 
 // reportInServiceUpgradeDrain fences the drain-complete message on an OBSERVED
 // peer takeover before telling the operator it is safe to stop this node
-// (#5039). ForceSecondary only sets desired state and enqueues a droppable
-// election event; the actual handoff happens asynchronously and can lag, so
-// the command waits (bounded) to see the peer own primary before printing stop
-// instructions, and otherwise warns and withholds them. Split out so the
-// rendering is unit-testable without driving the interactive confirmation
-// prompt.
-func (c *CLI) reportInServiceUpgradeDrain() {
-	ctx, cancel := context.WithTimeout(context.Background(), cluster.DefaultUpgradeHandoffTimeout)
+// (#5039). ForceSecondaryWithGen only sets desired state and enqueues a
+// droppable election event; the actual handoff happens asynchronously and can
+// lag, so the command waits (bounded) to see the peer own primary before
+// printing stop instructions. If peer takeover is not confirmed before the
+// deadline, it rolls back this drain generation's local weight-0 pin via
+// RollbackForcedSecondaryGen (preserving any pre-drain operator/transfer pins
+// and any node-global kernel-upgrade hold, #15239/#19519), prints the honest
+// rollback/recovery report, and returns an error (#19451).
+func (c *CLI) reportInServiceUpgradeDrain(drainGen uint64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), issuHandoffTimeout)
 	defer cancel()
-	confirmed := c.cluster.WaitForUpgradeHandoff(ctx, cluster.DefaultUpgradeHandoffPoll)
-	printISSUDrainReport(confirmed)
+	confirmed := c.cluster.WaitForUpgradeHandoff(ctx, issuHandoffPoll)
+	if confirmed {
+		printISSUDrainReport(true)
+		return nil
+	}
+	rbErr := c.cluster.RollbackForcedSecondaryGen(drainGen)
+	for _, line := range cluster.UpgradeDrainReportWithRollback(false, rbErr) {
+		fmt.Println(line)
+	}
+	if rbErr != nil {
+		return fmt.Errorf("ISSU: peer takeover was not confirmed and drain rollback failed: %w", rbErr)
+	}
+	return fmt.Errorf("ISSU: peer takeover was not confirmed; force-secondary drain rolled back")
 }
 
 // printISSUDrainReport writes the honest ISSU drain report to stdout.

@@ -155,7 +155,7 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 			wasIncumbentPrimary := rg.manualFailoverDemotedFromPrimary
 			m.clearRemoteTransferOutLeaseLocked(rg.GroupID)
 			rg.ManualFailover = false
-			rg.forcedSecondary = false
+			rg.clearForcedSecondary()
 			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.manualFailoverRestoreWeightLocked(rg)
@@ -269,7 +269,7 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 				"peer_state", peerGroup.State.String(),
 				"peer_weight", peerGroup.Weight)
 			rg.ManualFailover = false
-			rg.forcedSecondary = false
+			rg.clearForcedSecondary()
 			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			// Recalculate weight (recalcWeight calls runElection which would
