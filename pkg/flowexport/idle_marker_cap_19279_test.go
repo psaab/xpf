@@ -109,15 +109,15 @@ func TestIdleMarkerExceeding8192NoWholesaleClear19279(t *testing.T) {
 		t.Fatal("flow 0 lost state after 10000 idle expiries")
 	}
 	fallbackCalls := 0
-	sampled, bp, bb, brp, brb := ie.CloseFlowOrSample(first, func() bool {
+	sampled, base := ie.CloseFlowOrSample(first, func() bool {
 		fallbackCalls++
 		return true
 	})
 	if !sampled || fallbackCalls != 0 {
 		t.Fatalf("flow 0 close: sampled=%v fallbackCalls=%d, want true/0", sampled, fallbackCalls)
 	}
-	if bp != 100 || bb != 10000 || brp != 40 || brb != 4000 {
-		t.Fatalf("flow 0 baselines = %d/%d/%d/%d, want 100/10000/40/4000", bp, bb, brp, brb)
+	if base.Packets != 100 || base.Bytes != 10000 || base.RevPackets != 40 || base.RevBytes != 4000 || !base.PriorExport {
+		t.Fatalf("flow 0 baseline = %+v, want 100/10000/40/4000 prior=true", base)
 	}
 	ie.ExportSessionCloseRemainder(logging.EventRecord{
 		Type:            "SESSION_CLOSE",
@@ -133,10 +133,10 @@ func TestIdleMarkerExceeding8192NoWholesaleClear19279(t *testing.T) {
 		SrcPort:  first.SrcPort,
 		DstPort:  first.DstPort,
 		Protocol: 6,
-	}, bp, bb, brp, brb)
+	}, base)
 	v4, _ := ie.batch.drain()
-	if len(v4) != 1 || v4[0].Packets != 0 || v4[0].Bytes != 0 || v4[0].RevPackets != 0 || v4[0].RevBytes != 0 {
-		t.Fatalf("flow 0 close remainder = %+v, want single zero remainder (no double-count)", v4)
+	if len(v4) != 0 {
+		t.Fatalf("flow 0 close remainder = %+v, want empty batch (zero remainder suppressed, #19377)", v4)
 	}
 
 	// Flow 1 resumes traffic after 10,000 idle expiries: must re-arm and
@@ -146,12 +146,12 @@ func TestIdleMarkerExceeding8192NoWholesaleClear19279(t *testing.T) {
 	if ie.tracker.Len() != 1 {
 		t.Fatalf("resumed flow 1 did not re-arm, live len = %d", ie.tracker.Len())
 	}
-	sampled, bp, bb, brp, brb = ie.CloseFlowOrSample(resumed, func() bool {
+	sampled, base = ie.CloseFlowOrSample(resumed, func() bool {
 		fallbackCalls++
 		return true
 	})
-	if !sampled || fallbackCalls != 0 || bp != 100 || bb != 10000 || brp != 40 || brb != 4000 {
-		t.Fatalf("resumed flow 1 close = sampled=%v fallback=%d %d/%d/%d/%d", sampled, fallbackCalls, bp, bb, brp, brb)
+	if !sampled || fallbackCalls != 0 || base.Packets != 100 || base.Bytes != 10000 || base.RevPackets != 40 || base.RevBytes != 4000 {
+		t.Fatalf("resumed flow 1 close = sampled=%v fallback=%d %+v", sampled, fallbackCalls, base)
 	}
 }
 
@@ -211,10 +211,10 @@ func TestIdleMarkerCapEvictsOldestFirstAndWarns19279(t *testing.T) {
 		if !e.HasFlowState(keys[i]) {
 			t.Fatalf("surviving flow %d was unexpectedly lost", i)
 		}
-		sampled, bp, bb, _, _ := e.CloseFlow(keys[i])
+		sampled, base := e.CloseFlow(keys[i])
 		wantPkts := uint64(i + 1)
-		if !sampled || bp != wantPkts || bb != wantPkts*100 {
-			t.Fatalf("flow %d close = sampled=%v %d/%d, want true %d/%d", i, sampled, bp, bb, wantPkts, wantPkts*100)
+		if !sampled || base.Packets != wantPkts || base.Bytes != wantPkts*100 {
+			t.Fatalf("flow %d close = sampled=%v %+v, want true %d/%d", i, sampled, base, wantPkts, wantPkts*100)
 		}
 	}
 	if got := e.tracker.IdleLen(); got != 0 {
@@ -327,7 +327,7 @@ func TestRejectedFlowsExceeding8192NoWholesaleClearOrResample19279(t *testing.T)
 	// Closing every rejected flow must NOT invoke the close-time fallback draw.
 	fallbackCalls := 0
 	for _, k := range rejectedKeys {
-		sampled, _, _, _, _ := e.CloseFlowOrSample(k, func() bool {
+		sampled, _ := e.CloseFlowOrSample(k, func() bool {
 			fallbackCalls++
 			return cfg.SampledForClose(1, 2, false, "", "")
 		})

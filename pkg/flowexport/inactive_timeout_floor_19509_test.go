@@ -167,7 +167,8 @@ func TestInactiveTimeoutMirrorCadenceNonVacuity_19509(t *testing.T) {
 		}
 		res.lastMirroredPkts = mirrorPkts
 		res.lastMirroredBytes = mirrorBytes
-		res.closeBasePkts, res.closeBaseBytes, _, _, res.closeTracked = tr.CloseWithBaseline(key)
+		base, tracked := tr.CloseWithBaseline(key)
+		res.closeBasePkts, res.closeBaseBytes, res.closeTracked = base.Packets, base.Bytes, tracked
 		return res
 	}
 

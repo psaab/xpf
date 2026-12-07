@@ -216,8 +216,8 @@ type flowExporter interface {
 	Close()
 	Retire()
 	SetHandoffCounter(*atomic.Uint64)
-	CloseFlowOrSample(key flowexport.FlowKey, decide func() bool) (bool, uint64, uint64, uint64, uint64)
-	ExportSessionCloseRemainder(rec logging.EventRecord, evt flowexport.SessionCloseData, basePkts, baseBytes, baseRevPkts, baseRevBytes uint64)
+	CloseFlowOrSample(key flowexport.FlowKey, decide func() bool) (bool, flowexport.CloseBaseline)
+	ExportSessionCloseRemainder(rec logging.EventRecord, evt flowexport.SessionCloseData, base flowexport.CloseBaseline)
 	MarkFlowSampledAtOpen(key flowexport.FlowKey)
 	MarkFlowRejectedAtOpen(key flowexport.FlowKey)
 	TrackFlowOpenRecord(key flowexport.FlowKey, start time.Time, template flowexport.FlowRecord)
@@ -254,11 +254,11 @@ func (w v9Exporter) Retire()                 { w.e.Retire() }
 func (w v9Exporter) SetHandoffCounter(c *atomic.Uint64) {
 	w.e.SetHandoffCounter(c)
 }
-func (w v9Exporter) CloseFlowOrSample(key flowexport.FlowKey, decide func() bool) (bool, uint64, uint64, uint64, uint64) {
+func (w v9Exporter) CloseFlowOrSample(key flowexport.FlowKey, decide func() bool) (bool, flowexport.CloseBaseline) {
 	return w.e.CloseFlowOrSample(key, decide)
 }
-func (w v9Exporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt flowexport.SessionCloseData, a, b, c, e uint64) {
-	w.e.ExportSessionCloseRemainder(rec, evt, a, b, c, e)
+func (w v9Exporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt flowexport.SessionCloseData, base flowexport.CloseBaseline) {
+	w.e.ExportSessionCloseRemainder(rec, evt, base)
 }
 func (w v9Exporter) ExportSessionClose(rec logging.EventRecord, evt flowexport.SessionCloseData) {
 	w.e.ExportSessionClose(rec, evt)
@@ -315,11 +315,11 @@ func (w ipfixExporter) Retire()                 { w.e.Retire() }
 func (w ipfixExporter) SetHandoffCounter(c *atomic.Uint64) {
 	w.e.SetHandoffCounter(c)
 }
-func (w ipfixExporter) CloseFlowOrSample(key flowexport.FlowKey, decide func() bool) (bool, uint64, uint64, uint64, uint64) {
+func (w ipfixExporter) CloseFlowOrSample(key flowexport.FlowKey, decide func() bool) (bool, flowexport.CloseBaseline) {
 	return w.e.CloseFlowOrSample(key, decide)
 }
-func (w ipfixExporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt flowexport.SessionCloseData, a, b, c, e uint64) {
-	w.e.ExportSessionCloseRemainder(rec, evt, a, b, c, e)
+func (w ipfixExporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt flowexport.SessionCloseData, base flowexport.CloseBaseline) {
+	w.e.ExportSessionCloseRemainder(rec, evt, base)
 }
 func (w ipfixExporter) ExportSessionClose(rec logging.EventRecord, evt flowexport.SessionCloseData) {
 	w.e.ExportSessionClose(rec, evt)
@@ -999,7 +999,7 @@ func (ff *flowFamily) closeCallback(rec logging.EventRecord, raw []byte) {
 				if b.groups[k].ec.GroupIsV6 != sd.IsIPv6 {
 					continue
 				}
-				s, p, by, rp, rb := b.groups[k].exp.CloseFlowOrSample(key, decide)
+				s, base := b.groups[k].exp.CloseFlowOrSample(key, decide)
 				if !s {
 					continue
 				}
@@ -1009,7 +1009,7 @@ func (ff *flowFamily) closeCallback(rec logging.EventRecord, raw []byte) {
 				}
 				// Entry already forgotten by this group's CloseFlow;
 				// export this group's own unexported remainder only.
-				b.groups[k].exp.ExportSessionCloseRemainder(rec, sd, p, by, rp, rb)
+				b.groups[k].exp.ExportSessionCloseRemainder(rec, sd, base)
 			}
 		}
 		i = j

@@ -17,15 +17,15 @@ func TestCloseWithoutOpenAtRateOneExports16742(t *testing.T) {
 		t.Fatalf("NewExporter: %v", err)
 	}
 	calls := 0
-	sampled, bp, bb, rp, rb := e.CloseFlowOrSample(key, func() bool { calls++; return true })
-	if !sampled || bp != 0 || bb != 0 || rp != 0 || rb != 0 {
-		t.Fatalf("v9 fallback close = %v baselines %d/%d/%d/%d, want true zeros", sampled, bp, bb, rp, rb)
+	sampled, base := e.CloseFlowOrSample(key, func() bool { calls++; return true })
+	if !sampled || base != (CloseBaseline{}) {
+		t.Fatalf("v9 fallback close = %v baseline %+v, want true zeros", sampled, base)
 	}
 	if calls != 1 {
 		t.Fatalf("decide calls = %d, want 1", calls)
 	}
 	// Exporting the decided-in close queues exactly one record.
-	e.ExportSessionCloseRemainder(closeEventFor16303(10, 1000, 4, 400), SessionCloseData{SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}, SrcPort: 12345, DstPort: 80, Protocol: 6}, bp, bb, rp, rb)
+	e.ExportSessionCloseRemainder(closeEventFor16303(10, 1000, 4, 400), SessionCloseData{SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}, SrcPort: 12345, DstPort: 80, Protocol: 6}, base)
 	v4, _ := e.batch.drain()
 	if len(v4) != 1 || v4[0].Packets != 10 {
 		t.Fatalf("v9 fallback records = %+v, want 1 record pkts=10", v4)
@@ -37,14 +37,14 @@ func TestCloseWithoutOpenAtRateOneExports16742(t *testing.T) {
 		t.Fatalf("NewIPFIXExporter: %v", err)
 	}
 	calls = 0
-	sampled, _, _, _, _ = ie.CloseFlowOrSample(key, func() bool { calls++; return true })
+	sampled, _ = ie.CloseFlowOrSample(key, func() bool { calls++; return true })
 	if !sampled || calls != 1 {
 		t.Fatalf("ipfix fallback = %v calls=%d, want true/1", sampled, calls)
 	}
 
 	// Fallback decides out: no export.
 	e2, _ := NewExporter(&ExportConfig{})
-	if s, _, _, _, _ := e2.CloseFlowOrSample(key, func() bool { return false }); s {
+	if s, _ := e2.CloseFlowOrSample(key, func() bool { return false }); s {
 		t.Fatal("fallback decided-out close must not export")
 	}
 }
@@ -65,9 +65,9 @@ func TestCloseWithRecordedOpenConsumesNoSecondSlot16742(t *testing.T) {
 		t.Fatalf("interim = %+v, want 1", due)
 	}
 	calls := 0
-	sampled, bp, bb, _, _ := e.CloseFlowOrSample(key, func() bool { calls++; return false })
-	if !sampled || bp != 200 || bb != 20000 {
-		t.Fatalf("tracked close = %v baselines %d/%d, want true 200/20000", sampled, bp, bb)
+	sampled, base := e.CloseFlowOrSample(key, func() bool { calls++; return false })
+	if !sampled || base.Packets != 200 || base.Bytes != 20000 {
+		t.Fatalf("tracked close = %v baseline %+v, want true 200/20000", sampled, base)
 	}
 	if calls != 0 {
 		t.Fatalf("tracked close consumed fallback decision (%d calls), want 0", calls)
@@ -77,7 +77,7 @@ func TestCloseWithRecordedOpenConsumesNoSecondSlot16742(t *testing.T) {
 	plain, _ := NewExporter(&ExportConfig{})
 	plain.MarkFlowSampledAtOpen(key)
 	calls = 0
-	if s, _, _, _, _ := plain.CloseFlowOrSample(key, func() bool { calls++; return false }); !s || calls != 0 {
+	if s, _ := plain.CloseFlowOrSample(key, func() bool { calls++; return false }); !s || calls != 0 {
 		t.Fatalf("sampled-mark close = %v calls=%d, want true/0", s, calls)
 	}
 }
@@ -99,9 +99,9 @@ func TestTransferFlowStateToReplacement16742(t *testing.T) {
 	if !newE.Tracked(key) {
 		t.Fatal("replacement must hold transferred tracked flow")
 	}
-	sampled, bp, bb, _, _ := newE.CloseFlow(key)
-	if !sampled || bp != 200 || bb != 20000 {
-		t.Fatalf("transferred close = %v baselines %d/%d, want true 200/20000", sampled, bp, bb)
+	sampled, base := newE.CloseFlow(key)
+	if !sampled || base.Packets != 200 || base.Bytes != 20000 || !base.PriorExport || !base.LastExport.Equal(start.Add(61*time.Second)) {
+		t.Fatalf("transferred close = %v baseline %+v, want true 200/20000 prior=true lastExport=%v", sampled, base, start.Add(61*time.Second))
 	}
 
 	// Close-only sampled mark -> close-only replacement.
@@ -112,7 +112,7 @@ func TestTransferFlowStateToReplacement16742(t *testing.T) {
 	if !newP.Tracked(key) {
 		t.Fatal("replacement must hold transferred sampled mark")
 	}
-	if s, _, _, _, _ := newP.CloseFlow(key); !s {
+	if s, _ := newP.CloseFlow(key); !s {
 		t.Fatal("transferred sampled close must export")
 	}
 
@@ -122,7 +122,7 @@ func TestTransferFlowStateToReplacement16742(t *testing.T) {
 	if !e.HasFlowState(key) || !e.HasFlowState(key) {
 		t.Fatal("HasFlowState must be repeatable/non-consuming")
 	}
-	if s, _, _, _, _ := e.CloseFlow(key); !s {
+	if s, _ := e.CloseFlow(key); !s {
 		t.Fatal("close after HasFlowState must still export")
 	}
 }

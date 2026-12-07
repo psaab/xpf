@@ -608,10 +608,17 @@ close-only export. With a tracker:
   rate-limited warning, never a wholesale clear). Only an individually
   evicted marker falls back to #16742 without inactive-final baselines.
 - *Real close*: `CloseFlow` atomically forgets a tracked flow or retained
-  idle marker and returns its last-export baselines; `ExportSessionCloseRemainder`
+  idle marker and returns its last-export baselines (`CloseBaseline`,
+  including `LastExport` and `PriorExport`); `ExportSessionCloseRemainder`
   queues only the unexported remainder (lifetime counters minus baselines,
   saturated at zero), so a flow with retained state does not re-export
-  interim/final coverage (#16303 fold 2, per-exporter baselines). A close
+  interim/final coverage (#16303 fold 2, per-exporter baselines). When a
+  prior interim or inactive-final export already occurred and all
+  protocol-relevant remainder counters saturate to zero, the close record
+  is suppressed rather than emitting a duplicate 0-packet/0-octet record
+  (#19377); non-zero post-export remainders advance `StartTime` to the
+  post-export window (`>= LastExport`, clamped to `EndTime` on clock skew)
+  instead of spanning back to session creation. A close
   after inactive expiry with its marker retained does not re-decide. If
   the marker was evicted at the cap, the close has no baselines and may be
   selected by #16742, potentially re-exporting inactive-final counters.
@@ -1473,10 +1480,13 @@ progress (any one counter advancing, #17804 — not the forward+reverse
 sums, which a backwards-racing mirror field can hold flat) re-arms a live
 entry whose export baselines are the marker's (the final
 span is never recounted), and the real `SESSION_CLOSE` — via
-`CloseWithBaseline` — reports sampled with those baselines whether or
-not a resumed poll landed first, so `ExportSessionCloseRemainder`
-exports exactly the post-expiry remainder (lifetime minus final
-baselines, saturating to zero when nothing resumed) exactly once.
+`CloseWithBaseline` — reports sampled with those baselines and the
+post-export window timestamp (inactive-final export time, or the re-arm /
+subsequent interim timestamp if a resumed poll landed first), so
+`ExportSessionCloseRemainder` suppresses the close record when
+nothing resumed (no duplicate 0-packet/0-octet record, #19377) and
+exports only the post-expiry remainder with `StartTime >= LastExport`
+when post-expiry traffic occurred.
 Markers are created only for flows that were tracked at expiry (never
 for unsampled or never-opened flows), are dropped on re-open or close,
 and are the only post-expiry state: no second sampling decision is made.

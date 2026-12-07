@@ -339,22 +339,22 @@ services {
 						SrcPort: 54321, DstPort: 443, Protocol: 6, IsIPv6: true,
 					}
 				}
-				sampled, bp, bb, brp, brb := g.exp.CloseFlowOrSample(fk, nil)
+				sampled, base := g.exp.CloseFlowOrSample(fk, nil)
 				if !sampled {
 					t.Fatalf("group %d (v6=%v): idle marker lost before close", idx, g.ec.GroupIsV6)
 				}
-				if bp != tc.wantMirrorFwdPkts || bb != tc.wantMirrorFwdPkts*100 ||
-					brp != tc.wantMirrorRevPkts || brb != tc.wantMirrorRevPkts*100 {
-					t.Fatalf("group %d (v6=%v): close baselines = (%d/%d, rev %d/%d), want (%d/%d, rev %d/%d)",
-						idx, g.ec.GroupIsV6, bp, bb, brp, brb,
+				if base.Packets != tc.wantMirrorFwdPkts || base.Bytes != tc.wantMirrorFwdPkts*100 ||
+					base.RevPackets != tc.wantMirrorRevPkts || base.RevBytes != tc.wantMirrorRevPkts*100 || !base.PriorExport {
+					t.Fatalf("group %d (v6=%v): close baseline = %+v, want (%d/%d, rev %d/%d) prior=true",
+						idx, g.ec.GroupIsV6, base,
 						tc.wantMirrorFwdPkts, tc.wantMirrorFwdPkts*100, tc.wantMirrorRevPkts, tc.wantMirrorRevPkts*100)
 				}
-				if bp >= finalFwdPkts || bb >= finalFwdBytes || brp >= finalRevPkts || brb >= finalRevBytes {
+				if base.Packets >= finalFwdPkts || base.Bytes >= finalFwdBytes || base.RevPackets >= finalRevPkts || base.RevBytes >= finalRevBytes {
 					t.Fatalf("group %d (v6=%v): expected non-zero unmirrored close tail (baseline %d/%d vs lifetime %d/%d)",
-						idx, g.ec.GroupIsV6, bp, brp, finalFwdPkts, finalRevPkts)
+						idx, g.ec.GroupIsV6, base.Packets, base.RevPackets, finalFwdPkts, finalRevPkts)
 				}
-				if finalFwdPkts-bp != wantRemFwdPkts || finalFwdBytes-bb != wantRemFwdBytes ||
-					finalRevPkts-brp != wantRemRevPkts || finalRevBytes-brb != wantRemRevBytes {
+				if finalFwdPkts-base.Packets != wantRemFwdPkts || finalFwdBytes-base.Bytes != wantRemFwdBytes ||
+					finalRevPkts-base.RevPackets != wantRemRevPkts || finalRevBytes-base.RevBytes != wantRemRevBytes {
 					t.Fatalf("group %d (v6=%v): unexpected close remainder", idx, g.ec.GroupIsV6)
 				}
 				if g.exp.HasFlowState(fk) {
@@ -371,7 +371,7 @@ services {
 					RevSessionPkts:  finalRevPkts,
 					RevSessionBytes: finalRevBytes,
 				}
-				g.exp.ExportSessionCloseRemainder(closeRec, sd, bp, bb, brp, brb)
+				g.exp.ExportSessionCloseRemainder(closeRec, sd, base)
 				if postClose := g.exp.CollectDueExports(t0.Add(200 * time.Second)); len(postClose) != 0 {
 					t.Fatalf("group %d (v6=%v): post-close CollectDueExports emitted %d duplicate record(s)", idx, g.ec.GroupIsV6, len(postClose))
 				}

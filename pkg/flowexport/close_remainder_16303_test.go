@@ -38,11 +38,11 @@ func TestCloseExportsOnlyRemainderAfterInterim16303(t *testing.T) {
 	if len(interim) != 1 || interim[0].Packets != 200 {
 		t.Fatalf("v9 interim = %+v, want 1 record fwd=200", interim)
 	}
-	sampled, bp, bb, brp, brb := e.CloseFlow(key)
-	if !sampled || bp != 200 || bb != 20000 || brp != 90 || brb != 9000 {
-		t.Fatalf("v9 CloseFlow = sampled=%v baselines %d/%d/%d/%d, want true 200/20000/90/9000", sampled, bp, bb, brp, brb)
+	sampled, base := e.CloseFlow(key)
+	if !sampled || base.Packets != 200 || base.Bytes != 20000 || base.RevPackets != 90 || base.RevBytes != 9000 || !base.PriorExport {
+		t.Fatalf("v9 CloseFlow = sampled=%v baseline %+v, want true 200/20000/90/9000 prior=true", sampled, base)
 	}
-	e.ExportSessionCloseRemainder(closeEventFor16303(280, 28000, 130, 13000), sd, bp, bb, brp, brb)
+	e.ExportSessionCloseRemainder(closeEventFor16303(280, 28000, 130, 13000), sd, base)
 	v4, _ := e.batch.drain()
 	// Batch holds interim (200) + remainder (80): collector sum 280.
 	var sumPkts, sumBytes uint64
@@ -64,11 +64,11 @@ func TestCloseExportsOnlyRemainderAfterInterim16303(t *testing.T) {
 	if due := ie.CollectDueExports(start.Add(61 * time.Second)); len(due) != 1 {
 		t.Fatalf("ipfix interim = %+v, want 1", due)
 	}
-	sampled, bp, bb, brp, brb = ie.CloseFlow(key)
+	sampled, base = ie.CloseFlow(key)
 	if !sampled {
 		t.Fatal("ipfix close must be sampled")
 	}
-	ie.ExportSessionCloseRemainder(closeEventFor16303(280, 28000, 130, 13000), sd, bp, bb, brp, brb)
+	ie.ExportSessionCloseRemainder(closeEventFor16303(280, 28000, 130, 13000), sd, base)
 	v4, _ = ie.batch.drain()
 	var sumRev uint64
 	sumPkts = 0
@@ -85,7 +85,7 @@ func TestCloseExportsOnlyRemainderAfterInterim16303(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewExporter plain: %v", err)
 	}
-	plain.ExportSessionCloseRemainder(closeEventFor16303(50, 5000, 0, 0), sd, 0, 0, 0, 0)
+	plain.ExportSessionCloseRemainder(closeEventFor16303(50, 5000, 0, 0), sd, CloseBaseline{})
 	v4, _ = plain.batch.drain()
 	if len(v4) != 1 || v4[0].Packets != 50 {
 		t.Fatalf("close-only remainder = %+v, want full lifetime 50", v4)

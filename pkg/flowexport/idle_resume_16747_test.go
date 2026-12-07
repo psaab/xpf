@@ -56,19 +56,21 @@ func TestIdleResumeExportsRemainderAtClose16747(t *testing.T) {
 
 	// Real close at the same cumulative counters: CloseFlow must report
 	// sampled with the final-record baselines, and the remainder must be
-	// exactly the post-expiry N packets, exported once.
-	sampled, bp, bb, brp, brb := e.CloseFlow(key)
+	// exactly the post-expiry N packets, exported once, with StartTime
+	// anchored to the post-expiry segment rather than session creation.
+	sampled, base := e.CloseFlow(key)
 	if !sampled {
 		t.Fatal("close after idle+resume must report sampled")
 	}
-	if bp != 100 || bb != 10000 || brp != 40 || brb != 4000 {
-		t.Fatalf("CloseFlow baselines = %d/%d/%d/%d, want final-record 100/10000/40/4000", bp, bb, brp, brb)
+	if base.Packets != 100 || base.Bytes != 10000 || base.RevPackets != 40 || base.RevBytes != 4000 || !base.PriorExport {
+		t.Fatalf("CloseFlow baseline = %+v, want final-record 100/10000/40/4000 prior=true", base)
 	}
 	e.ExportSessionCloseRemainder(logging.EventRecord{
 		Type: "SESSION_CLOSE", ProtocolNum: 6, Time: start.Add(40 * time.Second),
+		Created:     uint32(start.Unix()),
 		SessionPkts: 100 + nPkts, SessionBytes: 10000 + nBytes,
 		RevSessionPkts: 40 + nRevPkts, RevSessionBytes: 4000 + nRevBytes,
-	}, sd, bp, bb, brp, brb)
+	}, sd, base)
 	v4, _ := e.batch.drain()
 	// The batch holds the inactive final (100 fwd) plus the close
 	// remainder. NetFlow v9 enrichment leaves reverse counters zero on
@@ -90,8 +92,12 @@ func TestIdleResumeExportsRemainderAtClose16747(t *testing.T) {
 	if remainder == nil || remainder.Bytes != nBytes {
 		t.Fatalf("close remainder record = %+v, want exactly N=%d packets / %d bytes", remainder, nPkts, nBytes)
 	}
+	if remainder.StartTime.Before(start.Add(21*time.Second)) || remainder.StartTime.After(remainder.EndTime) {
+		t.Fatalf("close remainder StartTime = %v (EndTime=%v), want >= inactive export %v and <= EndTime",
+			remainder.StartTime, remainder.EndTime, start.Add(21*time.Second))
+	}
 	// Exactly once: the marker/entry is consumed.
-	if got, _, _, _, _ := e.CloseFlow(key); got {
+	if got, _ := e.CloseFlow(key); got {
 		t.Fatal("second CloseFlow must report not-sampled (remainder exported once)")
 	}
 	if e.Tracked(key) {
@@ -123,18 +129,23 @@ func TestIdleCloseWithoutResumePollExportsRemainder16747(t *testing.T) {
 		t.Fatalf("drained final = %+v, want 50", v4)
 	}
 	// No feed poll after expiry; the close arrives with 59 lifetime
-	// packets (9 post-expiry). It must export those 9, not drop.
-	sampled, bp, bb, brp, brb := ie.CloseFlow(key)
-	if !sampled || bp != 50 || bb != 5000 || brp != 20 || brb != 2000 {
-		t.Fatalf("CloseFlow = sampled=%v %d/%d/%d/%d, want true 50/5000/20/2000", sampled, bp, bb, brp, brb)
+	// packets (9 post-expiry). It must export those 9, not drop, with
+	// StartTime at the inactive-final export instant.
+	sampled, base := ie.CloseFlow(key)
+	if !sampled || base.Packets != 50 || base.Bytes != 5000 || base.RevPackets != 20 || base.RevBytes != 2000 || !base.PriorExport {
+		t.Fatalf("CloseFlow = sampled=%v %+v, want true 50/5000/20/2000 prior=true", sampled, base)
 	}
 	ie.ExportSessionCloseRemainder(logging.EventRecord{
 		Type: "SESSION_CLOSE", ProtocolNum: 6, Time: start.Add(40 * time.Second),
+		Created:     uint32(start.Unix()),
 		SessionPkts: 59, SessionBytes: 5900, RevSessionPkts: 24, RevSessionBytes: 2400,
-	}, sd, bp, bb, brp, brb)
+	}, sd, base)
 	v4, _ = ie.batch.drain()
 	if len(v4) != 1 || v4[0].Packets != 9 || v4[0].Bytes != 900 || v4[0].RevPackets != 4 || v4[0].RevBytes != 400 {
 		t.Fatalf("close remainder = %+v, want exactly 9/900 fwd + 4/400 rev", v4)
+	}
+	if !v4[0].StartTime.Equal(start.Add(21 * time.Second)) {
+		t.Fatalf("close remainder StartTime = %v, want inactive export %v", v4[0].StartTime, start.Add(21*time.Second))
 	}
 }
 
@@ -155,7 +166,7 @@ func TestIdleCloseNoProgressNoRemainder16747(t *testing.T) {
 	if e.Tracked(key) {
 		t.Fatal("never-opened flow must not be tracked")
 	}
-	if got, _, _, _, _ := e.CloseFlow(key); got {
+	if got, _ := e.CloseFlow(key); got {
 		t.Fatal("never-opened close must report not-sampled")
 	}
 
@@ -174,20 +185,22 @@ func TestIdleCloseNoProgressNoRemainder16747(t *testing.T) {
 	if !e.Tracked(key) {
 		t.Fatal("marker must survive a no-progress poll touch")
 	}
-	// Close at the baseline: sampled (so the daemon calls the remainder
-	// export) but the remainder saturates to zero — no phantom volume.
-	sampled, bp, bb, brp, brb := e.CloseFlow(key)
-	if !sampled || bp != 50 || bb != 5000 || brp != 20 || brb != 2000 {
-		t.Fatalf("CloseFlow = sampled=%v %d/%d/%d/%d, want true 50/5000/20/2000", sampled, bp, bb, brp, brb)
+	// Close at the baseline: sampled (so the daemon consumes the marker
+	// without re-sampling) and the zero remainder is suppressed (#19377) —
+	// no second 0-packet/0-octet record is queued.
+	sampled, base := e.CloseFlow(key)
+	if !sampled || base.Packets != 50 || base.Bytes != 5000 || base.RevPackets != 20 || base.RevBytes != 2000 || !base.PriorExport {
+		t.Fatalf("CloseFlow = sampled=%v %+v, want true 50/5000/20/2000 prior=true", sampled, base)
 	}
 	sd := SessionCloseData{SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}, SrcPort: 12345, DstPort: 80, Protocol: 6}
 	e.ExportSessionCloseRemainder(logging.EventRecord{
 		Type: "SESSION_CLOSE", ProtocolNum: 6, Time: start.Add(40 * time.Second),
+		Created:     uint32(start.Unix()),
 		SessionPkts: 50, SessionBytes: 5000, RevSessionPkts: 20, RevSessionBytes: 2000,
-	}, sd, bp, bb, brp, brb)
-	v4, _ := e.batch.drain()
-	if len(v4) != 1 || v4[0].Packets != 0 || v4[0].Bytes != 0 {
-		t.Fatalf("no-progress close record = %+v, want one zero remainder", v4)
+	}, sd, base)
+	v4, v6 := e.batch.drain()
+	if len(v4) != 0 || len(v6) != 0 {
+		t.Fatalf("no-progress close queued phantom remainder = v4:%+v v6:%+v, want empty batch", v4, v6)
 	}
 }
 

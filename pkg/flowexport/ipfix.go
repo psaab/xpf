@@ -840,15 +840,16 @@ func (e *IPFIXExporter) ExportSessionClose(rec logging.EventRecord, evt SessionC
 }
 
 // ExportSessionCloseRemainder queues the close's unexported remainder
-// (lifetime minus active-interim baselines, biflow included; #16303 fold 2).
-func (e *IPFIXExporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, basePkts, baseBytes, baseRevPkts, baseRevBytes uint64) {
-	e.exportSessionCloseRemainder(rec, evt, true, basePkts, baseBytes, baseRevPkts, baseRevBytes)
+// (lifetime minus prior interim/inactive baselines, biflow included;
+// #16303 fold 2, #19377).
+func (e *IPFIXExporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, base CloseBaseline) {
+	e.exportSessionCloseRemainder(rec, evt, true, base)
 }
 
 // CloseFlowOrSample is the #16742 close path: recorded open state
 // exports without a second slot; absent state makes one close-time
 // decision via decide.
-func (e *IPFIXExporter) CloseFlowOrSample(key FlowKey, decide func() bool) (bool, uint64, uint64, uint64, uint64) {
+func (e *IPFIXExporter) CloseFlowOrSample(key FlowKey, decide func() bool) (bool, CloseBaseline) {
 	return e.exporterCore.CloseFlowOrSample(key, decide)
 }
 

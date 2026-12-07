@@ -192,21 +192,49 @@ func (c *exporterCore) buildFlowRecord(rec logging.EventRecord, evt SessionClose
 // and queue the record. includeReverse selects the IPFIX-only biflow
 // counters (see buildFlowRecord).
 func (c *exporterCore) exportSessionClose(rec logging.EventRecord, evt SessionCloseData, includeReverse bool) {
-	c.exportSessionCloseRemainder(rec, evt, includeReverse, 0, 0, 0, 0)
+	c.exportSessionCloseRemainder(rec, evt, includeReverse, CloseBaseline{})
 }
 
 // exportSessionCloseRemainder queues a real-close record carrying only
-// the counters not already emitted by active interims (#16303 fold 2):
-// the close event's lifetime counters minus the tracker's last-export
-// baselines. Close-only exporters pass zero baselines and keep the
-// full lifetime record. Saturating at zero guards a close whose
-// counters raced backwards (helper restart) from wrapping.
-func (c *exporterCore) exportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, includeReverse bool, basePkts, baseBytes, baseRevPkts, baseRevBytes uint64) {
+// the counters not already emitted by prior interim/inactive exports
+// (#16303 fold 2, #19377): the close event's lifetime counters minus the
+// tracker's last-export baselines. Close-only exporters and flows with no
+// prior export pass a zero CloseBaseline and keep the full lifetime
+// record. Saturating at zero guards a close whose counters raced backwards
+// (helper restart) from wrapping. When a prior interim or inactive-final
+// export already occurred and all protocol-relevant remainder counters
+// saturate to zero, the close record is suppressed rather than emitting a
+// duplicate 0-packet/0-octet record. For non-zero post-export remainders,
+// StartTime reflects the post-export window (>= base.LastExport, clamped
+// to EndTime on clock skew) rather than session creation.
+func (c *exporterCore) exportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, includeReverse bool, base CloseBaseline) {
+	remPkts := satSub(rec.SessionPkts, base.Packets)
+	remBytes := satSub(rec.SessionBytes, base.Bytes)
+	var remRevPkts, remRevBytes uint64
+	if includeReverse {
+		remRevPkts = satSub(rec.RevSessionPkts, base.RevPackets)
+		remRevBytes = satSub(rec.RevSessionBytes, base.RevBytes)
+	}
+	if base.hasPriorExport() && remPkts == 0 && remBytes == 0 && remRevPkts == 0 && remRevBytes == 0 {
+		return
+	}
 	fr, stats := c.buildFlowRecord(rec, evt, includeReverse)
-	fr.Packets = satSub(fr.Packets, basePkts)
-	fr.Bytes = satSub(fr.Bytes, baseBytes)
-	fr.RevPackets = satSub(fr.RevPackets, baseRevPkts)
-	fr.RevBytes = satSub(fr.RevBytes, baseRevBytes)
+	fr.Packets = remPkts
+	fr.Bytes = remBytes
+	fr.RevPackets = remRevPkts
+	fr.RevBytes = remRevBytes
+	if !base.LastExport.IsZero() {
+		winStart := base.LastExport.Round(0)
+		if stats.estimatedDurations > 0 || stats.clockSkewClamped > 0 || !fr.StartTime.After(winStart) {
+			stats.estimatedDurations = 0
+			stats.clockSkewClamped = 0
+			if winStart.After(fr.EndTime) {
+				winStart = fr.EndTime
+				stats.clockSkewClamped = 1
+			}
+			fr.StartTime = winStart
+		}
+	}
 	if stats.estimatedDurations > 0 {
 		c.estimatedDurations.Add(stats.estimatedDurations)
 	}
@@ -372,43 +400,43 @@ func (c *exporterCore) HasFlowState(key FlowKey) bool {
 
 // CloseFlow forgets a flow on real session close (#15655) and reports
 // whether it had been selected at open, together with the tracker's
-// last-export baselines. The booleans/baselines are the close-side
-// sampling + accounting decision: callers must not consume another
-// 1-in-N slot for a flow whose open already made the instance's one
-// decision, and a tracked close must subtract the baselines from the
-// event's lifetime counters so an already-emitted active interim is
-// not counted again (#16303 fold 2).
-func (c *exporterCore) CloseFlow(key FlowKey) (sampled bool, basePkts, baseBytes, baseRevPkts, baseRevBytes uint64) {
+// last-export baselines and export window metadata (#16303 fold 2, #19377).
+// The boolean/baseline pair is the close-side sampling + accounting
+// decision: callers must not consume another 1-in-N slot for a flow whose
+// open already made the instance's one decision, and a tracked close must
+// subtract the baselines from the event's lifetime counters so an already-
+// emitted active interim or inactive final is not counted again.
+func (c *exporterCore) CloseFlow(key FlowKey) (sampled bool, base CloseBaseline) {
 	tracked := false
 	if c.tracker != nil {
-		basePkts, baseBytes, baseRevPkts, baseRevBytes, tracked = c.tracker.CloseWithBaseline(key)
+		base, tracked = c.tracker.CloseWithBaseline(key)
 	}
 	c.sampledMu.Lock()
 	_, inSampledSet := c.sampledFlows[key]
 	delete(c.sampledFlows, key)
 	c.removeRejectedLocked(key)
 	c.sampledMu.Unlock()
-	return tracked || inSampledSet, basePkts, baseBytes, baseRevPkts, baseRevBytes
+	return tracked || inSampledSet, base
 }
 
 // CloseFlowOrSample is CloseFlow with the #16742 close-time fallback:
 // when this exporter holds no open state for key, make one 1-in-N
 // decision via decide (the instance's single close-time decision,
 // shared across its groups so it runs at most once). A decided-in
-// close exports with zero baselines (no interim was emitted for it
+// close exports with a zero CloseBaseline (no interim was emitted for it
 // by this exporter). State that was present keeps the #16303 rule:
 // no second slot is consumed.
-func (c *exporterCore) CloseFlowOrSample(key FlowKey, decide func() bool) (sampled bool, basePkts, baseBytes, baseRevPkts, baseRevBytes uint64) {
+func (c *exporterCore) CloseFlowOrSample(key FlowKey, decide func() bool) (sampled bool, base CloseBaseline) {
 	if c.HasFlowState(key) {
 		return c.CloseFlow(key)
 	}
 	if decide != nil && decide() {
-		return true, 0, 0, 0, 0
+		return true, CloseBaseline{}
 	}
 	// Absorb any state a concurrent open landed after the check so
 	// it does not leak past the close.
-	_, _, _, _, _ = c.CloseFlow(key)
-	return false, 0, 0, 0, 0
+	_, _ = c.CloseFlow(key)
+	return false, CloseBaseline{}
 }
 
 // TransferFlowStateTo carries this exporter's open state for key to

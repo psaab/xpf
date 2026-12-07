@@ -59,6 +59,7 @@ type trackedFlow struct {
 	lastBytes      uint64
 	lastRevPackets uint64
 	lastRevBytes   uint64
+	priorExport    bool
 	// template fields copied onto emitted records
 	record FlowRecord
 }
@@ -99,10 +100,14 @@ const maxIdleSweepPerCall = 1024
 // later interim records and the cumulative counters emitted by the
 // inactive final (baseline for re-arming/close remainder and progress
 // comparison for Touch). lastSeen records the monotonic-safe time.Time
-// of expiry or the latest live-feed confirmation.
+// of expiry or the latest live-feed confirmation (for LRU freshness);
+// lastExport records the immutable timestamp when the inactive final was
+// emitted (#19377), so a later non-zero close remainder starts at or
+// after the prior export rather than session creation.
 type idleMarker struct {
-	record   FlowRecord
-	lastSeen time.Time
+	record     FlowRecord
+	lastSeen   time.Time
+	lastExport time.Time
 }
 
 // idleMarkerEntry pairs a FlowKey with its idleMarker for bulk snapshot
@@ -237,7 +242,8 @@ func (t *FlowTracker) Touch(key FlowKey, now time.Time, packets, bytes uint64) {
 		nf := &trackedFlow{key: key, start: now, lastExport: now, lastActivity: now,
 			lastPackets: m.record.Packets, lastBytes: m.record.Bytes,
 			lastRevPackets: m.record.RevPackets, lastRevBytes: m.record.RevBytes,
-			record: m.record}
+			priorExport: true,
+			record:      m.record}
 		// #17851: keep the per-field maxima (#16750), exactly as the
 		// live-flow branch below does. Assigning the incoming snapshot
 		// directly let a backwards-racing snapshot lower the stored
@@ -311,7 +317,8 @@ func (t *FlowTracker) TouchBidirectional(key FlowKey, now time.Time, fwdPackets,
 		nf := &trackedFlow{key: key, start: now, lastExport: now, lastActivity: now,
 			lastPackets: m.record.Packets, lastBytes: m.record.Bytes,
 			lastRevPackets: m.record.RevPackets, lastRevBytes: m.record.RevBytes,
-			record: m.record}
+			priorExport: true,
+			record:      m.record}
 		// #17851: per-field maxima, as in Touch above and the live
 		// branch below.
 		if fwdPackets > nf.record.Packets {
@@ -382,8 +389,9 @@ func (t *FlowTracker) CollectDueExports(now time.Time) []FlowRecord {
 				// as a bounded marker so resumed traffic is re-polled and
 				// the real close can export the post-expiry remainder.
 				ev, ex := t.storeIdleMarkerLocked(key, idleMarker{
-					record:   f.record,
-					lastSeen: now,
+					record:     f.record,
+					lastSeen:   now,
+					lastExport: now,
 				}, now)
 				evictedBatch += ev
 				expiredBatch += ex
@@ -397,6 +405,7 @@ func (t *FlowTracker) CollectDueExports(now time.Time) []FlowRecord {
 				f.lastBytes = f.record.Bytes
 				f.lastRevPackets = f.record.RevPackets
 				f.lastRevBytes = f.record.RevBytes
+				f.priorExport = true
 				// Window start for the next record is this export instant.
 				f.start = now
 			}
@@ -454,23 +463,50 @@ func (f *trackedFlow) deltaRecord(now time.Time) FlowRecord {
 	return r
 }
 
+// CloseBaseline carries a flow's last-export accounting state returned
+// atomically when the tracker/exporter forgets the flow on session close
+// (#16303 fold 2, #19377).
+type CloseBaseline struct {
+	Packets    uint64
+	Bytes      uint64
+	RevPackets uint64
+	RevBytes   uint64
+	// LastExport is the wall-clock timestamp of the most recent interim or
+	// inactive-final export (or post-idle re-arm window start) emitted for
+	// this flow; zero when no prior interim/final export has occurred.
+	LastExport time.Time
+	// PriorExport reports whether at least one interim or inactive-final
+	// record was already emitted for this flow. When true and all
+	// protocol-relevant close remainders saturate to zero, the close
+	// record is suppressed instead of emitting a duplicate 0-pkt/0-octet
+	// record (#19377).
+	PriorExport bool
+}
+
+func (b CloseBaseline) hasPriorExport() bool {
+	return b.PriorExport || !b.LastExport.IsZero() ||
+		b.Packets > 0 || b.Bytes > 0 || b.RevPackets > 0 || b.RevBytes > 0
+}
+
 // Close removes a flow on real session close and reports whether it was
 // tracked.
 func (t *FlowTracker) Close(key FlowKey) bool {
-	_, _, _, _, tracked := t.CloseWithBaseline(key)
+	_, tracked := t.CloseWithBaseline(key)
 	return tracked
 }
 
 // CloseWithBaseline atomically forgets a tracked flow AND returns its
-// last-export counter baselines (#16303 fold 2). The real-close export
-// must subtract these from the close event's lifetime counters: an
-// active interim already emitted [0, baseline], so queueing the full
-// lifetime at close would count that span twice. Returning the
-// baseline with the removal keeps the extraction atomic — no window
+// last-export counter baselines and prior-export window metadata
+// (#16303 fold 2, #19377). The real-close export subtracts these from
+// the close event's lifetime counters: an active interim or inactive
+// final already emitted [0, baseline], so queueing the full lifetime at
+// close would count that span twice, and queueing a zero remainder after
+// a prior export would emit a duplicate 0-pkt/0-octet record. Returning
+// the baseline with the removal keeps the extraction atomic — no window
 // where a concurrent collect could emit the same span again.
-func (t *FlowTracker) CloseWithBaseline(key FlowKey) (lastPackets, lastBytes, lastRevPackets, lastRevBytes uint64, tracked bool) {
+func (t *FlowTracker) CloseWithBaseline(key FlowKey) (base CloseBaseline, tracked bool) {
 	if !t.enabled() {
-		return 0, 0, 0, 0, false
+		return CloseBaseline{}, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -478,18 +514,35 @@ func (t *FlowTracker) CloseWithBaseline(key FlowKey) (lastPackets, lastBytes, la
 	if ok {
 		delete(t.flows, key)
 		t.removeIdleLocked(key)
-		return f.lastPackets, f.lastBytes, f.lastRevPackets, f.lastRevBytes, true
+		b := CloseBaseline{
+			Packets:     f.lastPackets,
+			Bytes:       f.lastBytes,
+			RevPackets:  f.lastRevPackets,
+			RevBytes:    f.lastRevBytes,
+			PriorExport: f.priorExport,
+		}
+		if f.priorExport && !f.lastExport.IsZero() {
+			b.LastExport = f.lastExport.Round(0)
+		}
+		return b, true
 	}
-	// #16747: the flow idle-expired earlier; its marker proves the open
-	// was sampled and carries the final-record baselines, so the close
-	// exports lifetime-minus-baseline (the post-expiry remainder, zero
-	// when nothing resumed) exactly once. Consuming the marker here
-	// keeps a duplicate close reporting not-sampled.
+	// #16747/#19377: the flow idle-expired earlier; its marker proves the
+	// open was sampled and carries the final-record baselines and export
+	// timestamp. Consuming the marker here keeps a duplicate close
+	// reporting not-sampled, while PriorExport lets ExportSessionCloseRemainder
+	// suppress zero-volume close remainders and bound resumed StartTime.
 	if node, idle := t.removeIdleLocked(key); idle {
 		m := node.marker
-		return m.record.Packets, m.record.Bytes, m.record.RevPackets, m.record.RevBytes, true
+		return CloseBaseline{
+			Packets:     m.record.Packets,
+			Bytes:       m.record.Bytes,
+			RevPackets:  m.record.RevPackets,
+			RevBytes:    m.record.RevBytes,
+			LastExport:  m.lastExport.Round(0),
+			PriorExport: true,
+		}, true
 	}
-	return 0, 0, 0, 0, false
+	return CloseBaseline{}, false
 }
 
 // Clone returns an independent copy of the tracked flow, or nil.

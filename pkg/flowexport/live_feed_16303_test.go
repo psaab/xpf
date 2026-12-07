@@ -73,11 +73,11 @@ func TestLiveFeedActiveInactiveNoDoubleCount16303(t *testing.T) {
 	if !e.Tracked(key) {
 		t.Fatal("inactive-expired flow must remain Tracked via its idle marker")
 	}
-	got, bp, bb, brp, brb := e.CloseFlow(key)
-	if !got || bp != 280 || bb != 28000 || brp != 130 || brb != 13000 {
-		t.Fatalf("close after inactive expiry = sampled=%v baselines %d/%d/%d/%d, want true 280/28000/130/13000 (post-expiry remainder is zero)", got, bp, bb, brp, brb)
+	got, base := e.CloseFlow(key)
+	if !got || base.Packets != 280 || base.Bytes != 28000 || base.RevPackets != 130 || base.RevBytes != 13000 || !base.PriorExport {
+		t.Fatalf("close after inactive expiry = sampled=%v baseline %+v, want true 280/28000/130/13000 prior=true (post-expiry remainder is zero)", got, base)
 	}
-	if got2, _, _, _, _ := e.CloseFlow(key); got2 {
+	if got2, _ := e.CloseFlow(key); got2 {
 		t.Fatal("duplicate close after inactive expiry must report not-sampled (no duplicate final)")
 	}
 }

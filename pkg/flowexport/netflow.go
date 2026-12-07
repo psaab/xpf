@@ -696,15 +696,15 @@ func (e *Exporter) ExportSessionClose(rec logging.EventRecord, evt SessionCloseD
 }
 
 // ExportSessionCloseRemainder queues the close's unexported remainder
-// (lifetime minus active-interim baselines; #16303 fold 2).
-func (e *Exporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, basePkts, baseBytes, baseRevPkts, baseRevBytes uint64) {
-	e.exportSessionCloseRemainder(rec, evt, false, basePkts, baseBytes, baseRevPkts, baseRevBytes)
+// (lifetime minus prior interim/inactive baselines; #16303 fold 2, #19377).
+func (e *Exporter) ExportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, base CloseBaseline) {
+	e.exportSessionCloseRemainder(rec, evt, false, base)
 }
 
 // CloseFlowOrSample is the #16742 close path: recorded open state
 // exports without a second slot; absent state makes one close-time
 // decision via decide.
-func (e *Exporter) CloseFlowOrSample(key FlowKey, decide func() bool) (bool, uint64, uint64, uint64, uint64) {
+func (e *Exporter) CloseFlowOrSample(key FlowKey, decide func() bool) (bool, CloseBaseline) {
 	return e.exporterCore.CloseFlowOrSample(key, decide)
 }
 

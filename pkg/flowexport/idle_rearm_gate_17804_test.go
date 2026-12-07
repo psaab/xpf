@@ -77,9 +77,9 @@ func TestIdleRearmGatePerFieldNetFlat17804(t *testing.T) {
 
 	// Exactly-once accounting: a close at the lifetime maxima finds the
 	// advanced baselines and exports a zero remainder.
-	bp, bb, brp, brb, tracked := tr.CloseWithBaseline(key)
-	if !tracked || bp != 110 || bb != 1100 || brp != 50 || brb != 500 {
-		t.Fatalf("CloseWithBaseline = %v %d/%d/%d/%d, want true 110/1100/50/500", tracked, bp, bb, brp, brb)
+	base, tracked := tr.CloseWithBaseline(key)
+	if !tracked || base.Packets != 110 || base.Bytes != 1100 || base.RevPackets != 50 || base.RevBytes != 500 || !base.PriorExport {
+		t.Fatalf("CloseWithBaseline = %v %+v, want true 110/1100/50/500 prior=true", tracked, base)
 	}
 }
 
@@ -122,9 +122,9 @@ func TestIdleRearmGatePerFieldWrap17804(t *testing.T) {
 	if len(due) != 1 || due[0].Packets != 0 || due[0].Bytes != 0 || due[0].RevPackets != 10 || due[0].RevBytes != 1000 {
 		t.Fatalf("post-rearm export = %+v, want 1 record 0/0/10/1000 (reverse progress, no wrap)", due)
 	}
-	bp, bb, brp, brb, tracked := tr.CloseWithBaseline(key)
-	if !tracked || brp != 10 || brb != 1000 {
-		t.Fatalf("CloseWithBaseline = %v %d/%d/%d/%d, want reverse baselines 10/1000", tracked, bp, bb, brp, brb)
+	base, tracked := tr.CloseWithBaseline(key)
+	if !tracked || base.RevPackets != 10 || base.RevBytes != 1000 || !base.PriorExport {
+		t.Fatalf("CloseWithBaseline = %v %+v, want reverse baselines 10/1000 prior=true", tracked, base)
 	}
 }
 

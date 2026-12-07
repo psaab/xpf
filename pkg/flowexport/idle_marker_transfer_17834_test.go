@@ -36,9 +36,9 @@ type trackerFamily17834 interface {
 	CollectDueExports(now time.Time) []FlowRecord
 	TrackedKeys() []FlowKey
 	Tracked(key FlowKey) bool
-	CloseFlow(key FlowKey) (bool, uint64, uint64, uint64, uint64)
-	CloseFlowOrSample(key FlowKey, decide func() bool) (bool, uint64, uint64, uint64, uint64)
-	ExportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, basePkts, baseBytes, baseRevPkts, baseRevBytes uint64)
+	CloseFlow(key FlowKey) (bool, CloseBaseline)
+	CloseFlowOrSample(key FlowKey, decide func() bool) (bool, CloseBaseline)
+	ExportSessionCloseRemainder(rec logging.EventRecord, evt SessionCloseData, base CloseBaseline)
 }
 
 // The full rebuild-then-resume path on the replacement exporter: the
@@ -90,17 +90,17 @@ func TestIdleMarkerTransfersToReplacement17834(t *testing.T) {
 	}
 
 	calls := 0
-	sampled, bp, bb, brp, brb := newE.CloseFlowOrSample(key, func() bool { calls++; return true })
+	sampled, base := newE.CloseFlowOrSample(key, func() bool { calls++; return true })
 	if !sampled || calls != 0 {
 		t.Fatalf("close = sampled=%v fallback calls=%d, want true/0 (transferred marker is the open state)", sampled, calls)
 	}
-	if bp != 100 || bb != 10000 || brp != 40 || brb != 4000 {
-		t.Fatalf("close baselines = %d/%d/%d/%d, want final-record 100/10000/40/4000", bp, bb, brp, brb)
+	if base.Packets != 100 || base.Bytes != 10000 || base.RevPackets != 40 || base.RevBytes != 4000 || !base.PriorExport {
+		t.Fatalf("close baseline = %+v, want final-record 100/10000/40/4000 prior=true", base)
 	}
 	newE.ExportSessionCloseRemainder(logging.EventRecord{
 		Type: "SESSION_CLOSE", ProtocolNum: 6, Time: start.Add(40 * time.Second),
 		SessionPkts: 107, SessionBytes: 10700, RevSessionPkts: 43, RevSessionBytes: 4300,
-	}, sd, bp, bb, brp, brb)
+	}, sd, base)
 	v4, _ := newE.batch.drain()
 	if len(v4) != 1 || v4[0].Packets != 7 || v4[0].Bytes != 700 || v4[0].RevPackets != 3 || v4[0].RevBytes != 300 {
 		t.Fatalf("close remainder = %+v, want exactly the post-expiry 7/700 fwd + 3/300 rev", v4)
@@ -139,19 +139,19 @@ func TestIdleMarkerRebuildCloseWithoutPoll17834(t *testing.T) {
 	}
 
 	calls := 0
-	sampled, bp, bb, _, _ := newE.CloseFlowOrSample(key, func() bool { calls++; return true })
+	sampled, base := newE.CloseFlowOrSample(key, func() bool { calls++; return true })
 	if !sampled || calls != 0 {
 		t.Fatalf("close = sampled=%v fallback calls=%d, want true/0 (no second sampling slot)", sampled, calls)
 	}
-	if bp != 50 || bb != 5000 {
-		t.Fatalf("close baselines = %d/%d, want final-record 50/5000", bp, bb)
+	if base.Packets != 50 || base.Bytes != 5000 || !base.PriorExport {
+		t.Fatalf("close baseline = %+v, want final-record 50/5000 prior=true", base)
 	}
 	// Lifetime 59 = 50 already emitted by the inactive final + 9 quiet
 	// post-expiry packets. Only the 9 may be exported at close.
 	newE.ExportSessionCloseRemainder(logging.EventRecord{
 		Type: "SESSION_CLOSE", ProtocolNum: 6, Time: start.Add(40 * time.Second),
 		SessionPkts: 59, SessionBytes: 5900,
-	}, SessionCloseData{SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}, SrcPort: 12345, DstPort: 80, Protocol: 6}, bp, bb, 0, 0)
+	}, SessionCloseData{SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}, SrcPort: 12345, DstPort: 80, Protocol: 6}, base)
 	v4, _ := newE.batch.drain()
 	if len(v4) != 1 || v4[0].Packets != 9 || v4[0].Bytes != 900 {
 		t.Fatalf("close remainder = %+v, want exactly the post-expiry 9/900 (no lifetime double-count)", v4)
@@ -186,8 +186,8 @@ func TestIdleMarkerTransferDestinationWins17834(t *testing.T) {
 	if got := newE.tracker.IdleLen(); got != 0 {
 		t.Fatalf("marker must not shadow the destination's live entry, markers=%d", got)
 	}
-	if _, bp, _, _, _ := newE.CloseFlow(key); bp != 0 {
-		t.Fatalf("destination live entry must win (close baselines %d, want its own 0)", bp)
+	if _, base := newE.CloseFlow(key); base.Packets != 0 {
+		t.Fatalf("destination live entry must win (close baseline %+v, want its own 0)", base)
 	}
 
 	// Destination already holds its own marker with different
@@ -202,7 +202,7 @@ func TestIdleMarkerTransferDestinationWins17834(t *testing.T) {
 	if got := newE2.tracker.IdleLen(); got != 1 {
 		t.Fatalf("destination markers = %d, want 1", got)
 	}
-	if _, bp, bb, _, _ := newE2.CloseFlow(key); bp != 20 || bb != 2000 {
-		t.Fatalf("destination marker must win (close baselines %d/%d, want its own 20/2000)", bp, bb)
+	if _, base := newE2.CloseFlow(key); base.Packets != 20 || base.Bytes != 2000 {
+		t.Fatalf("destination marker must win (close baseline %+v, want its own 20/2000)", base)
 	}
 }
