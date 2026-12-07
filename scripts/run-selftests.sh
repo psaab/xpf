@@ -241,6 +241,7 @@ scripts/docs/check-upgrade-docs.sh
 scripts/docs/check-upgrade-docs-selftest.sh
 test/incus/fbf-steering-lib.sh
 test/incus/fbf-steering-selftest.sh
+test/incus/fbf-steering-harness-selftest.sh
 test/incus/test-fbf-steering.sh
 test/incus/newflow-ceiling-lib.sh
 test/incus/newflow-ceiling-selftest.sh

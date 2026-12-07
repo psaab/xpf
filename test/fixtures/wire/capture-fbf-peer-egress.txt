@@ -1,0 +1,21 @@
+# FBF steering healthy-leg peer capture (IPv4 + IPv6 marked AF31 and unmarked CS0 ICMP echo requests).
+# Real unmodified tcpdump 4.99.6 output rendered with `TZ=UTC tcpdump -e -nn -vv -l -r <pcap>` on tcp:xpf-testrunner (libpcap 1.11.0); see docs/log/19428.md.
+# Contains 3 marked IPv4 (tos 0x68/0x69/0x6b, src MAC 02:00:00:00:80:01), 3 unmarked IPv4 (tos 0x0/0x1/0x2, src MAC 02:00:00:00:80:08), 3 marked IPv6 (class 0x68/0x6a/0x6b, src MAC 02:00:00:00:80:01), and 3 unmarked IPv6 (TC=0 omitted class with/without flowlabel, plus class 0x02, src MAC 02:00:00:00:80:08).
+22:13:20.000001 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x68, ttl 64, id 1, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 1001, seq 1, length 64
+22:13:20.000002 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x69,ECT(1), ttl 64, id 2, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 1001, seq 2, length 64
+22:13:20.000003 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x6b,CE, ttl 64, id 3, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 1001, seq 3, length 64
+22:13:20.000004 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x0, ttl 64, id 4, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 1002, seq 1, length 64
+22:13:20.000005 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x1,ECT(1), ttl 64, id 5, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 1002, seq 2, length 64
+22:13:20.000006 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x2,ECT(0), ttl 64, id 6, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 1002, seq 3, length 64
+22:13:20.000007 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv6 (0x86dd), length 118: (class 0x68, hlim 64, next-header ICMPv6 (58), payload length 64) 2001:559:8585:80::8 > 2001:559:8585:80::201: [icmp6 sum ok] ICMP6, echo request, id 1003, seq 1
+22:13:20.000008 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv6 (0x86dd), length 118: (class 0x6a, flowlabel 0x12345, hlim 64, next-header ICMPv6 (58), payload length 64) 2001:559:8585:80::8 > 2001:559:8585:80::201: [icmp6 sum ok] ICMP6, echo request, id 1003, seq 2
+22:13:20.000009 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv6 (0x86dd), length 118: (class 0x6b, hlim 64, next-header ICMPv6 (58), payload length 64) 2001:559:8585:80::8 > 2001:559:8585:80::201: [icmp6 sum ok] ICMP6, echo request, id 1003, seq 3
+22:13:20.000010 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv6 (0x86dd), length 118: (hlim 64, next-header ICMPv6 (58), payload length 64) 2001:559:8585:80::8 > 2001:559:8585:80::201: [icmp6 sum ok] ICMP6, echo request, id 1004, seq 1
+22:13:20.000011 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv6 (0x86dd), length 118: (flowlabel 0x54321, hlim 64, next-header ICMPv6 (58), payload length 64) 2001:559:8585:80::8 > 2001:559:8585:80::201: [icmp6 sum ok] ICMP6, echo request, id 1004, seq 2
+22:13:20.000012 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv6 (0x86dd), length 118: (class 0x02, hlim 64, next-header ICMPv6 (58), payload length 64) 2001:559:8585:80::8 > 2001:559:8585:80::201: [icmp6 sum ok] ICMP6, echo request, id 1004, seq 3

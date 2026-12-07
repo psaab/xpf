@@ -1,0 +1,15 @@
+# FBF steering IPv4 fallback peer capture (marked AF31 via ISP-A SNAT 172.16.50.8 and unmarked CS0 via ISP-B SNAT 172.16.80.8).
+# Real unmodified tcpdump 4.99.6 output rendered with `TZ=UTC tcpdump -e -nn -vv -l -r <pcap>` on tcp:xpf-testrunner (libpcap 1.11.0); see docs/log/19428.md.
+# Contains 3 marked IPv4 requests (id 44001, tos 0x68/0x69/0x6b, src 172.16.50.8) and 3 unmarked IPv4 controls (id 44002, tos 0x0/0x2/0x3, src 172.16.80.8).
+22:13:20.000001 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x68, ttl 64, id 11, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.50.8 > 172.16.80.201: ICMP echo request, id 44001, seq 1, length 64
+22:13:20.000002 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x69,ECT(1), ttl 64, id 12, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.50.8 > 172.16.80.201: ICMP echo request, id 44001, seq 2, length 64
+22:13:20.000003 02:00:00:00:80:01 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x6b,CE, ttl 64, id 13, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.50.8 > 172.16.80.201: ICMP echo request, id 44001, seq 3, length 64
+22:13:20.000004 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x0, ttl 64, id 14, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 44002, seq 1, length 64
+22:13:20.000005 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x2,ECT(0), ttl 64, id 15, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 44002, seq 2, length 64
+22:13:20.000006 02:00:00:00:80:08 > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: (tos 0x3,CE, ttl 64, id 16, offset 0, flags [DF], proto ICMP (1), length 84)
+    172.16.80.8 > 172.16.80.201: ICMP echo request, id 44002, seq 3, length 64

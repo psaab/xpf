@@ -417,33 +417,72 @@ fbf_peer_fallback_verdict() {
 	if [[ ! "$destination" =~ $ipv4_re || ! "$expected_marked_source" =~ $ipv4_re ||
 	    ! "$expected_control_source" =~ $ipv4_re ||
 	    ! "$minimum" =~ $numeric_id_re || ! "$marked_id" =~ $numeric_id_re ||
-	    ! "$control_id" =~ $numeric_id_re || "$marked_id" == "$control_id" ]] ||
+	    ! "$control_id" =~ $numeric_id_re ]] ||
 	    (( 10#$minimum == 0 || 10#$marked_id == 0 || 10#$marked_id > 65535 ||
-	       10#$control_id == 0 || 10#$control_id > 65535 )); then
+	       10#$control_id == 0 || 10#$control_id > 65535 ||
+	       10#$marked_id == 10#$control_id )); then
 		printf 'FAIL %s\n' "fallback peer capture: invalid destination, sources, minimum or ICMP identifier"
 		return 0
 	fi
 	minimum_num=$((10#$minimum))
+	marked_id=$((10#$marked_id))
+	control_id=$((10#$control_id))
 	stats="$(awk -v destination="$destination" -v marked_id="$marked_id" \
 	    -v control_id="$control_id" -v expected_marked_source="$expected_marked_source" \
 	    -v expected_control_source="$expected_control_source" '
-		/ICMP echo request/ && index($0, " > " destination ":") {
-			source = substr($0, 1, index($0, " > " destination ":") - 1)
-			sub(/^.*[[:space:]]/, "", source)
-			is_marked_dscp = /IP \(tos 0x6[89ab][,)]/
-			is_control_dscp = /IP \(tos 0x0[,)]/ || /IP \(tos 0x0[0-3][,)]/
-			if (index($0, "ICMP echo request, id " marked_id ",") > 0) {
-				marked++
-				if (!is_marked_dscp) wrong_marked_dscp = 1
-				if (source != expected_marked_source) wrong_marked_source = 1
+		function flush_record(    rec, pos, before, after, source, is_ipv4, is_marked_dscp, is_control_dscp) {
+			if (hdr == "") return
+			rec = (cont1 != "" ? hdr " " cont1 : hdr)
+			is_ipv4 = (hdr ~ /ethertype IPv4 \(0x0800\)/ || hdr ~ /(^|[[:space:]])IP \(/)
+			pos = index(rec, " > " destination ":")
+			if (is_ipv4 && pos > 0) {
+				before = substr(rec, 1, pos - 1)
+				after = substr(rec, pos + length(" > " destination ":"))
+				if (after ~ /^[[:space:]]*(\[[^]]+\][[:space:]]+)?ICMP echo request([,[:space:]]|$)/) {
+					source = before
+					sub(/^.*[[:space:]]/, "", source)
+					is_marked_dscp = (hdr ~ /\(tos 0x6[89abAB][,)]/)
+					is_control_dscp = (hdr ~ /\(tos 0x0?[0-3][,)]/)
+					if (after ~ ("ICMP echo request, id " marked_id "([,[:space:]]|$)")) {
+						marked++
+						if (!is_marked_dscp) wrong_marked_dscp = 1
+						if (source != expected_marked_source) wrong_marked_source = 1
+					}
+					if (after ~ ("ICMP echo request, id " control_id "([,[:space:]]|$)")) {
+						controls++
+						if (!is_control_dscp) wrong_control_dscp = 1
+						if (source != expected_control_source) wrong_control_source = 1
+					}
+				}
 			}
-			if (index($0, "ICMP echo request, id " control_id ",") > 0) {
-				controls++
-				if (!is_control_dscp) wrong_control_dscp = 1
-				if (source != expected_control_source) wrong_control_source = 1
+			hdr = ""
+			cont1 = ""
+			cont_count = 0
+		}
+		{
+			sub(/\r$/, "")
+			if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^#/) {
+				flush_record()
+				next
 			}
+			if ($0 ~ /^[[:space:]]+/) {
+				if (hdr != "") {
+					cont_count++
+					if (cont_count == 1) {
+						line = $0
+						sub(/^[[:space:]]+/, "", line)
+						cont1 = line
+					}
+				}
+				next
+			}
+			flush_record()
+			hdr = $0
+			cont1 = ""
+			cont_count = 0
 		}
 		END {
+			flush_record()
 			print marked+0, controls+0, wrong_marked_dscp+0, wrong_control_dscp+0,
 			    wrong_marked_source+0, wrong_control_source+0
 		}
@@ -522,10 +561,11 @@ fbf_peer_egress_verdict() {
 		function valid_mac(mac) {
 			return mac ~ /^[[:xdigit:]][[:xdigit:]]:[[:xdigit:]][[:xdigit:]]:[[:xdigit:]][[:xdigit:]]:[[:xdigit:]][[:xdigit:]]:[[:xdigit:]][[:xdigit:]]:[[:xdigit:]][[:xdigit:]]$/
 		}
-		function record_packet(kind,    mac) {
-			mac = $2
+		function record_packet(kind, header_line,    fields, mac) {
+			split(header_line, fields)
+			mac = fields[2]
 			sub(/,$/, "", mac)
-			if (!valid_mac(mac)) { bad_mac = 1; return }
+			if (!valid_mac(mac) || fields[3] != ">") { bad_mac = 1; return }
 			mac = tolower(mac)
 			if (kind == "marked") {
 				marked++
@@ -535,15 +575,61 @@ fbf_peer_egress_verdict() {
 				if (mac == gateway_mac) controls_via_gateway = 1
 			}
 		}
-		family == "4" && /IP \(tos 0x6[89ab][,)]/ && /ICMP echo request/ &&
-		    index($0, " > " destination ":") { record_packet("marked") }
-		family == "4" && (/IP \(tos 0x0[,)]/ || /IP \(tos 0x00[,)]/) &&
-		    /ICMP echo request/ && index($0, " > " destination ":") { record_packet("unmarked") }
-		family == "6" && /IP6 \(class 0x6[89ab][,)]/ && /ICMP6, echo request/ &&
-		    index($0, " > " destination ":") { record_packet("marked") }
-		family == "6" && (/IP6 \(class 0x0[,)]/ || /IP6 \(class 0x00[,)]/) &&
-		    /ICMP6, echo request/ && index($0, " > " destination ":") { record_packet("unmarked") }
+		function flush_record(    rec, pos, after, is_ipv4, is_ipv6) {
+			if (hdr == "") return
+			rec = (cont1 != "" ? hdr " " cont1 : hdr)
+			pos = index(rec, " > " destination ":")
+			if (pos > 0) {
+				after = substr(rec, pos + length(" > " destination ":"))
+				if (family == "4") {
+					is_ipv4 = (hdr ~ /ethertype IPv4 \(0x0800\)/ || hdr ~ /(^|[[:space:]])IP \(/)
+					if (is_ipv4 && after ~ /^[[:space:]]*(\[[^]]+\][[:space:]]+)?ICMP echo request([,[:space:]]|$)/) {
+						if (hdr ~ /\(tos 0x6[89abAB][,)]/) {
+							record_packet("marked", hdr)
+						} else if (hdr ~ /\(tos 0x0?[0-3][,)]/) {
+							record_packet("unmarked", hdr)
+						}
+					}
+				} else if (family == "6") {
+					is_ipv6 = (hdr ~ /ethertype IPv6 \(0x86dd\)/ || hdr ~ /(^|[[:space:]])IP6 \(/)
+					if (is_ipv6 && after ~ /^[[:space:]]*(\[[^]]+\][[:space:]]+)?ICMP6, echo request([,[:space:]]|$)/) {
+						if (hdr ~ /\(class 0x6[89abAB][,)]/) {
+							record_packet("marked", hdr)
+						} else if (hdr ~ /\(class 0x0?[0-3][,)]/ ||
+						           hdr ~ /\((flowlabel [0-9a-fA-Fx]+, )?hlim [0-9]+[,)]/) {
+							record_packet("unmarked", hdr)
+						}
+					}
+				}
+			}
+			hdr = ""
+			cont1 = ""
+			cont_count = 0
+		}
+		{
+			sub(/\r$/, "")
+			if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^#/) {
+				flush_record()
+				next
+			}
+			if ($0 ~ /^[[:space:]]+/) {
+				if (hdr != "") {
+					cont_count++
+					if (cont_count == 1) {
+						line = $0
+						sub(/^[[:space:]]+/, "", line)
+						cont1 = line
+					}
+				}
+				next
+			}
+			flush_record()
+			hdr = $0
+			cont1 = ""
+			cont_count = 0
+		}
 		END {
+			flush_record()
 			print marked+0, unmarked+0, wrong_gateway+0, controls_via_gateway+0, bad_mac+0
 		}
 	' <<<"$output")"

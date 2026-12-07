@@ -11,6 +11,16 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARNESS="${SCRIPT_DIR}/test-fbf-steering.sh"
+TCPDUMP_BIN="$(command -v tcpdump 2>/dev/null || true)"
+if [[ -z "$TCPDUMP_BIN" ]]; then
+	for cand in /usr/sbin/tcpdump /sbin/tcpdump; do
+		if [[ -x "$cand" ]]; then TCPDUMP_BIN="$cand"; break; fi
+	done
+fi
+if ! command -v python3 >/dev/null 2>&1 || [[ -z "$TCPDUMP_BIN" ]]; then
+	printf 'SKIP: fbf-steering-harness-selftest requires python3 and tcpdump\n'
+	exit 77
+fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 mkdir -p "$TMP_DIR/bin"
@@ -83,6 +93,117 @@ base_routes6() {
 	printf 'default via 2001:559:8585:50::1 dev wan50 proto static\n'
 	printf '2001:559:8585:50::/64 dev wan50 proto kernel scope link\n'
 	printf '2001:559:8585:80::/64 dev wan80 proto kernel scope link\n'
+}
+
+render_peer_capture() {
+	local cmd_text="${1:-}"
+	local probes_file="${FBF_FAKE_STATE_DIR}/probes.tsv"
+	local pcap_file="${FBF_FAKE_STATE_DIR}/capture.pcap"
+	local snapshot_pcap="${FBF_FAKE_STATE_DIR}/last-rendered.pcap"
+	local log_file="${FBF_FAKE_STATE_DIR}/capture.log"
+	local renders_log="${FBF_FAKE_STATE_DIR}/tcpdump-renders.log"
+	local -a raw_tokens=() tcpdump_flags=()
+	local tok saw_tcpdump=0 saw_r=0
+	: >"$log_file"
+	[[ -f "$probes_file" ]] || return 0
+	[[ -n "${FBF_REAL_TCPDUMP_BIN:-}" && -x "$FBF_REAL_TCPDUMP_BIN" ]] || {
+		echo "FBF_REAL_TCPDUMP_BIN is missing or not executable" >&2
+		return 1
+	}
+	read -r -a raw_tokens <<<"$cmd_text"
+	for tok in "${raw_tokens[@]}"; do
+		if (( ! saw_tcpdump )); then
+			[[ "$tok" == tcpdump || "$tok" == */tcpdump ]] && saw_tcpdump=1
+			continue
+		fi
+		if [[ "$tok" == -r ]]; then
+			saw_r=1
+			break
+		fi
+		tcpdump_flags+=("$tok")
+	done
+	(( saw_tcpdump && saw_r )) || {
+		echo "could not parse tcpdump -r flags from: $cmd_text" >&2
+		return 1
+	}
+	python3 - "$probes_file" "$pcap_file" "${FBF_FAKE_SCENARIO}" <<'PYEOF'
+import socket, struct, sys
+
+probes_file, pcap_file, scenario = sys.argv[1:4]
+
+def checksum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\x00"
+    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+def mac_bytes(addr: str) -> bytes:
+    return bytes(int(o, 16) for o in addr.split(":"))
+
+def eth_hdr(src_mac: str, dst_mac: str, etype: int) -> bytes:
+    return mac_bytes(dst_mac) + mac_bytes(src_mac) + struct.pack("!H", etype)
+
+def ipv4_echo(src_mac: str, src_ip: str, tos: int, ip_id: int, icmp_id: int, seq: int) -> bytes:
+    payload = b"\x00" * 56
+    icmp0 = struct.pack("!BBHHH", 8, 0, 0, icmp_id, seq) + payload
+    icmp = struct.pack("!BBHHH", 8, 0, checksum(icmp0), icmp_id, seq) + payload
+    total = 20 + len(icmp)
+    ip0 = struct.pack("!BBHHHBBH4s4s", 0x45, tos, total, ip_id, 0x4000, 64, 1, 0,
+                      socket.inet_aton(src_ip), socket.inet_aton("172.16.80.201"))
+    ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, tos, total, ip_id, 0x4000, 64, 1, checksum(ip0),
+                         socket.inet_aton(src_ip), socket.inet_aton("172.16.80.201"))
+    return eth_hdr(src_mac, "02:00:00:00:80:ee", 0x0800) + ip_hdr + icmp
+
+def ipv6_echo(src_mac: str, src_ip: str, tc: int, icmp_id: int, seq: int) -> bytes:
+    payload = b"\x00" * 56
+    icmp0 = struct.pack("!BBHHH", 128, 0, 0, icmp_id, seq) + payload
+    sb = socket.inet_pton(socket.AF_INET6, src_ip)
+    db = socket.inet_pton(socket.AF_INET6, "2001:559:8585:80::201")
+    pseudo = sb + db + struct.pack("!IHBB", len(icmp0), 0, 0, 58)
+    icmp = struct.pack("!BBHHH", 128, 0, checksum(pseudo + icmp0), icmp_id, seq) + payload
+    vtf = (6 << 28) | ((tc & 0xFF) << 20)
+    ip6_hdr = struct.pack("!IHBB16s16s", vtf, len(icmp), 58, 64, sb, db)
+    return eth_hdr(src_mac, "02:00:00:00:80:ee", 0x86DD) + ip6_hdr + icmp
+
+frames = []
+with open(probes_file, "r", encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) != 4 or not parts[3]:
+            continue
+        phase, family, pclass, ident_s = parts
+        ident = int(ident_s)
+        if phase == "baseline":
+            if pclass == "marked":
+                mac = "02:00:00:00:80:02" if scenario == "wrong-egress" else "02:00:00:00:80:01"
+                src4, src6, tos = "172.16.80.8", "2001:559:8585:80::8", 0x68
+            else:
+                mac, src4, src6, tos = "02:00:00:00:80:08", "172.16.80.8", "2001:559:8585:80::8", 0x00
+        elif pclass == "marked":
+            if scenario == "fallback-drop":
+                continue
+            mac = "02:00:00:00:80:01"
+            src4 = "172.16.80.8" if scenario == "fallback-wrong-egress" else "172.16.50.8"
+            src6, tos = "2001:559:8585:80::8", 0x68
+        else:
+            mac, src4, src6, tos = "02:00:00:00:80:08", "172.16.80.8", "2001:559:8585:80::8", 0x00
+        for seq in range(1, 6):
+            if family == "4":
+                frames.append(ipv4_echo(mac, src4, tos, seq, ident, seq))
+            else:
+                frames.append(ipv6_echo(mac, src6, tos, ident, seq))
+
+with open(pcap_file, "wb") as out:
+    out.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+    for idx, frame in enumerate(frames, 1):
+        out.write(struct.pack("<IIII", 1700000000, idx, len(frame), len(frame)))
+        out.write(frame)
+PYEOF
+	cp "$pcap_file" "$snapshot_pcap"
+	"$FBF_REAL_TCPDUMP_BIN" "${tcpdump_flags[@]}" -r "$pcap_file" >"$log_file" 2>/dev/null
+	printf '%s\n' "${tcpdump_flags[*]}" >>"$renders_log"
 }
 
 case "$command" in
@@ -163,10 +284,12 @@ case "$command" in
 		elif [[ $text == *'nohup tcpdump'* ]]; then
 			touch "${FBF_FAKE_STATE_DIR}/capture-active"
 			printf '9001\n' >"${FBF_FAKE_STATE_DIR}/capture.pid"
+			: >"${FBF_FAKE_STATE_DIR}/probes.tsv"
+			rm -f "${FBF_FAKE_STATE_DIR}/capture.pcap" "${FBF_FAKE_STATE_DIR}/capture.log"
 		elif [[ $text == *'kill -TERM'* ]]; then
 			rm -f "${FBF_FAKE_STATE_DIR}/capture-active"
 		elif [[ $text == *'tcpdump '*' -r '* ]]; then
-			:
+			render_peer_capture "$text"
 		elif [[ $text == *'ip -6 rule show'* ]]; then
 			printf '200\n'
 		elif [[ $text == *'ip -4 rule show'* || $text == *'ip rule show'* ]]; then
@@ -318,7 +441,8 @@ case "$command" in
 		;;
 	rm)
 		if [[ "$target" == *xpf-mouse-target ]]; then
-			rm -f "${FBF_FAKE_STATE_DIR}/capture-active" "${FBF_FAKE_STATE_DIR}/capture.pid"
+			rm -f "${FBF_FAKE_STATE_DIR}/capture-active" "${FBF_FAKE_STATE_DIR}/capture.pid" \
+				"${FBF_FAKE_STATE_DIR}/capture.pcap" "${FBF_FAKE_STATE_DIR}/capture.log"
 		fi
 		;;
 	tcpdump)
@@ -329,50 +453,8 @@ case "$command" in
 			echo "unexpected remote cat target: $target $*" >&2
 			exit 2
 		fi
-		[[ -f "${FBF_FAKE_STATE_DIR}/probes.tsv" ]] || exit 0
-		while IFS=$'\t' read -r phase family class identifier; do
-			[[ -n "$identifier" ]] || continue
-			if [[ $phase == baseline ]]; then
-				if [[ $class == marked ]]; then
-					mac4=02:00:00:00:80:01
-					mac6=02:00:00:00:80:01
-					[[ ${FBF_FAKE_SCENARIO} == wrong-egress ]] && {
-						mac4=02:00:00:00:80:02
-						mac6=02:00:00:00:80:02
-					}
-					src4=172.16.80.8
-					src6=2001:559:8585:80::8
-					tos4=0x68
-					tos6=0x68
-				else
-					mac4=02:00:00:00:80:08
-					mac6=02:00:00:00:80:08
-					src4=172.16.80.8
-					src6=2001:559:8585:80::8
-					tos4=0x0
-					tos6=0x0
-				fi
-			elif [[ $class == marked ]]; then
-				[[ ${FBF_FAKE_SCENARIO} == fallback-drop ]] && continue
-				mac4=02:00:00:00:80:01
-				src4=172.16.50.8
-				[[ ${FBF_FAKE_SCENARIO} == fallback-wrong-egress ]] && src4=172.16.80.8
-				tos4=0x68
-			else
-				mac4=02:00:00:00:80:08
-				src4=172.16.80.8
-				tos4=0x0
-			fi
-			for seq in 1 2 3 4 5; do
-				if [[ $family == 4 ]]; then
-					printf '12:00:00.00000%s %s > 02:00:00:00:80:ee, ethertype IPv4 (0x0800), length 98: IP (tos %s, ttl 64, id %s, offset 0, flags [DF], proto ICMP (1), length 84) %s > 172.16.80.201: ICMP echo request, id %s, seq %s, length 64\n' \
-						"$seq" "$mac4" "$tos4" "$seq" "$src4" "$identifier" "$seq"
-				else
-					printf '12:00:00.00000%s %s > 02:00:00:00:80:ee, ethertype IPv6 (0x86dd), length 98: IP6 (class %s, flowlabel 0, hlim 64, next-header ICMPv6 (58), payload length: 64) %s > 2001:559:8585:80::201: ICMP6, echo request, id %s, seq %s, length 64\n' \
-						"$seq" "$mac6" "$tos6" "$src6" "$identifier" "$seq"
-				fi
-			done
-		done <"${FBF_FAKE_STATE_DIR}/probes.tsv"
+		[[ -f "${FBF_FAKE_STATE_DIR}/capture.log" ]] || exit 0
+		cat "${FBF_FAKE_STATE_DIR}/capture.log"
 		;;
 	*)
 		echo "unexpected remote command: $command $*" >&2
@@ -401,6 +483,7 @@ run_case() {
 		touch "${state}/neighbor-absent"
 	fi
 	if FBF_FAKE_SCENARIO="$scenario" FBF_FAKE_STATE_DIR="$state" \
+		FBF_REAL_TCPDUMP_BIN="$TCPDUMP_BIN" \
 		XPF_CLUSTER_LOCK="${state}/cluster.lock" XPF_CLUSTER_OWNER="${state}/cluster.owner" \
 		XPF_CLUSTER_EPOCH="${state}/cluster.epoch" XPF_CLUSTER_EPOCH_STATE_DIR="$state" \
 		XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 FBF_FAILOVER_DEADLINE=1 \
@@ -501,6 +584,20 @@ run_case() {
 		}
 	elif ! grep -Fq '"dst":"172.16.80.1","dev":"wan80","lladdr":"02:00:00:00:80:99","state":"STALE","flags":["router"]' "${state}/neighbor.json"; then
 		fail=$((fail + 1)); printf 'FAIL %-26s -> exact prior neighbor target/device/MAC/NUD/flags were not restored\n' "$scenario"
+	fi
+	local expected_renders=0 actual_renders=0
+	case "$scenario" in
+		healthy|healthy-absent|fallback-drop|fallback-wrong-egress|foreign-latest) expected_renders=2 ;;
+		wrong-egress|disabled-transition) expected_renders=1 ;;
+		steer-and-drop|missing-return) expected_renders=0 ;;
+	esac
+	if [[ -f "${state}/tcpdump-renders.log" ]]; then
+		actual_renders="$(wc -l <"${state}/tcpdump-renders.log")"
+	fi
+	if (( actual_renders != expected_renders )); then
+		fail=$((fail + 1)); printf 'FAIL %-26s -> expected %d real tcpdump -r render(s), got %d\n' "$scenario" "$expected_renders" "$actual_renders"
+	elif (( expected_renders > 0 )) && [[ ! -s "${state}/last-rendered.pcap" ]]; then
+		fail=$((fail + 1)); printf 'FAIL %-26s -> real capture.pcap was not generated before tcpdump -r\n' "$scenario"
 	fi
 }
 
