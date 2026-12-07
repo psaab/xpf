@@ -65,6 +65,8 @@ mod retire;
 mod reverse_synth;
 mod store;
 #[cfg(test)]
+pub(crate) mod restamp_wire_alias_19473_tests;
+#[cfg(test)]
 pub(crate) mod shared_session_wire_alias_19179_tests;
 #[cfg(test)]
 pub(crate) mod stage_counts_18655_tests;

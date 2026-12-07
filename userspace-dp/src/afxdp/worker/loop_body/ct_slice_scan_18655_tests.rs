@@ -304,6 +304,8 @@ fn ct_slice_batches_pending_shared_evidence_lock_pair_18662() {
     let mut sessions = crate::session::SessionTable::new();
     let shared: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
         Arc::new(Mutex::new(FastMap::default()));
+    let nat_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
+        Arc::new(Mutex::new(FastMap::default()));
     let wire_map: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
         Arc::new(Mutex::new(FastMap::default()));
     let indexes = SharedSessionOwnerRgIndexes::default();
@@ -346,8 +348,13 @@ fn ct_slice_batches_pending_shared_evidence_lock_pair_18662() {
             },
             false,
         ));
-        crate::afxdp::shared_ops::lock_shared_recover(&shared)
-            .insert(forward, entry);
+        crate::afxdp::shared_ops::publish_shared_session(
+            &shared,
+            &nat_map,
+            &wire_map,
+            &indexes,
+            &entry,
+        );
     }
     // A row just beyond the first 2,048-slot chunk keeps the next cursor
     // nonzero, so this test can prove it is committed only after stage output.

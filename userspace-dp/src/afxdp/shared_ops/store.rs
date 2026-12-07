@@ -1338,9 +1338,7 @@ mod handshake_monotonic_16223_tests {
             &[(forward.clone(), nat)],
         );
         crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-            &shared,
             &wire_map,
-            &indexes,
             &[(forward.clone(), nat)],
         );
         assert_eq!(wire(&shared, &forward), established, "canonical advanced");
@@ -1480,9 +1478,7 @@ mod handshake_monotonic_16223_tests {
         for _ in 0..200 {
             for f in &forwards {
                 crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-                    &shared,
                     &wire_map,
-                    &indexes,
                     &[(f.clone(), nat)],
                 );
             }
@@ -1591,9 +1587,7 @@ mod handshake_monotonic_16223_tests {
             &shared, &wire_map, &forward, nat_decision(), 0, 0, 0, 12, 5,
         );
         crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-            &shared,
             &wire_map,
-            &indexes,
             &[(forward.clone(), nat_decision())],
         );
         assert_eq!(wire(&shared, &forward), established, "canonical stage must advance");
@@ -1674,9 +1668,7 @@ mod handshake_monotonic_16223_tests {
             &[(forward.clone(), nat)],
         );
         crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-            &shared,
             &wire_map,
-            &indexes,
             &[(forward.clone(), nat)],
         );
         crate::afxdp::shared_ops::restamp_shared_packet_counts(

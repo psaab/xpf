@@ -2868,15 +2868,13 @@ own view's flow-cache entry:
     have written: same session, same per-flow order (the ring is FIFO and the
     queued packets precede every new one).
   - The cached translation is replayed, so nothing is allocated.
-  - "No install" is literal for this worker's session table and flow
-    cache, but not for the node's shared alias rows. A held hit whose packet
-    completes a TCP handshake (`take_probe_stage_transition_forward`) runs
-    the same #16217 shared restamps an ordinary hit runs, in
-    `poll_descriptor/flow_cache_hit.rs`.
-    `restamp_shared_forward_wire_established` among them can INSERT a
-    forward-wire alias row when none exists. That row is cloned from the
-    CURRENT shared canonical row (`shared_ops/restamp.rs`), as an ordinary
-    pass would do, never from the held view's tables.
+  - "No install" is literal for this worker's session table, flow cache, and
+    the node's shared maps: a held hit whose packet completes a TCP handshake
+    (`take_probe_stage_transition_forward`) runs the same #16217 shared
+    restamps an ordinary hit runs, in `poll_descriptor/flow_cache_hit.rs`,
+    and every restamp (including `restamp_shared_forward_wire_established`,
+    #19473) mutates existing rows in place only and never inserts a new
+    forward-wire alias row.
   - The hit path judges the entry against the LIVE state: the RG epochs, the
     HA lease in the batch's live HA snapshot, and the session's presence in
     THIS worker's session table. A session the current state has demoted or

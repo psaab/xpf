@@ -31,7 +31,8 @@ use super::*;
 /// Lock order: `shared_sessions` THEN `shared_forward_wire_sessions`
 /// — the single node-wide order for the shared maps. Every function
 /// that needs both maps takes them in this order and never holds
-/// them in reverse; see `restamp_shared_forward_wire_established`.
+/// them in reverse (`restamp_shared_forward_wire_established` takes
+/// only `shared_forward_wire_sessions` for in-place updates, #19473).
 fn shared_completion_evidence_for_maps(
     holders: &FastMap<SessionKey, SyncedSessionEntry>,
     wires: &FastMap<SessionKey, SyncedSessionEntry>,
@@ -1110,57 +1111,45 @@ pub(in crate::afxdp) fn restamp_shared_handshakes_established(
     transitioned
 }
 
-/// #16217: advance the forward-wire KEY ALIAS slot
+/// #16217 / #19473: advance the existing forward-wire KEY ALIAS slot
 /// (`forward_wire_key(key, decision.nat)`) in
 /// `shared_forward_wire_sessions` to Established for a completed
 /// forward pair. The canonical restamp lives in
 /// `restamp_shared_handshakes_established`; this wrapper owns ONLY
-/// the alias slot, which that restamp never writes, so a
-/// fabric-ingress adopter looking the NAT'd tuple up directly sees
+/// in-place updates on the alias slot, which that restamp never writes,
+/// so a fabric-ingress adopter looking the NAT'd tuple up directly sees
 /// an Established forward entry. Only for wire != key (no-NAT:
-/// wire == key: no-op). Never regresses a wire already Established;
-/// does not publish deltas. One bounded lock acquisition per call.
-/// When the alias slot is absent the canonical row is cloned in
-/// WITHOUT rewriting `entry.key` — every legitimate occupant of the
-/// wire map retains the canonical key, and
-/// `lookup_shared_forward_wire_match` fail-closes unless the
-/// ambiguity index records that canonical key as the wire key's
-/// owner, so a row keyed by the wire tuple itself could never be
-/// adopted.
+/// wire == key: no-op, taking no map lock when the whole batch is
+/// untranslated). Never regresses a wire already Established; does not
+/// publish deltas; and NEVER inserts a missing alias (#19473).
+///
+/// Why in-place only (#19473): every legitimate forward-wire alias is
+/// created by `publish_shared_session` (or sole-survivor restore in
+/// `retire_forward_wire_alias_locked`) together with its
+/// `wire_ambiguities`, `owner_rg_indexes.forward_wire_sessions`, and
+/// `stage_counts_forward_wire_sessions` registrations. Cloning from an
+/// earlier `shared_sessions` snapshot after releasing that lock could
+/// resurrect a deleted or re-NAT'd session as an ownerless orphan alias
+/// that nothing retires and that falsely marks the next session reusing
+/// the SNAT tuple ambiguous (#14383/#19179). The update arm also checks
+/// `entry.key == *forward_key && !entry.metadata.is_reverse &&
+/// entry.decision.nat == *nat` so a colliding or reused SNAT tuple's
+/// replacement session is never stamped Established by a stale caller.
+/// One single-lock acquisition (`shared_forward_wire_sessions` only)
+/// per NAT'd batch; zero `shared_sessions` contention and zero heap
+/// allocations on steady-state calls.
 pub(in crate::afxdp) fn restamp_shared_forward_wire_established(
-    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     established_keys: &[(SessionKey, crate::nat::NatDecision)],
 ) -> Vec<(SessionKey, crate::nat::NatDecision)> {
-    if established_keys.is_empty() {
+    if !established_keys.iter().any(|(forward_key, nat)| {
+        crate::session::forward_wire_key(forward_key, *nat) != *forward_key
+    }) {
         return Vec::new();
     }
+    #[cfg(test)]
+    super::restamp_wire_alias_19473_tests::before_wire_lock(established_keys);
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    // Lock order: `shared_sessions` THEN `shared_forward_wire_sessions`
-    // — the single node-wide order (see `shared_completion_evidence`).
-    // Phase 1 (shared_sessions only): snapshot the canonical rows the
-    // alias slots may need to clone, then release the guard. Phase 2
-    // (forward_wire only): advance or insert. The pre-fix code held
-    // the wire guard while locking sessions inside the loop (AB-BA
-    // against `shared_completion_evidence`'s sessions-then-wire).
-    // #18655: keyed by wire key and first-wins (`or_insert`), the same
-    // answer the former `Vec` + `iter().find` gave, but O(1) per key. The
-    // linear find ran once per missing alias with the WIRE mutex held,
-    // which is O(n^2) under a global lock for a slice of NAT'd keys.
-    let mut canonicals: FastMap<SessionKey, SyncedSessionEntry> = FastMap::default();
-    {
-        let sessions = lock_shared_recover(shared_sessions);
-        for (forward_key, nat) in established_keys {
-            let wire_key = crate::session::forward_wire_key(forward_key, *nat);
-            if wire_key == *forward_key {
-                continue;
-            }
-            if let Some(canonical) = sessions.get(forward_key) {
-                canonicals.entry(wire_key).or_insert_with(|| canonical.clone());
-            }
-        }
-    }
     let mut wire_sessions = lock_shared_recover(shared_forward_wire_sessions);
     let mut transitioned = Vec::new();
     for (forward_key, nat) in established_keys {
@@ -1168,26 +1157,13 @@ pub(in crate::afxdp) fn restamp_shared_forward_wire_established(
         if wire_key == *forward_key {
             continue;
         }
-        if let Some(entry) = wire_sessions.get_mut(&wire_key) {
-            if entry.tcp_handshake_state != established {
-                entry.tcp_handshake_state = established;
-                transitioned.push((forward_key.clone(), *nat));
-            }
-        } else if let Some(canonical) = canonicals.get(&wire_key) {
-            let mut aliased = canonical.clone();
-            aliased.tcp_handshake_state = established;
-            let map_key = wire_key.clone();
-            wire_sessions.insert(wire_key, aliased);
-            // `nat` is captured from this session's installed decision;
-            // publish indexed that same wire key. If displaced, its stable
-            // tombstone remains, so a completing packet revives the old slot
-            // instead of growing the side index on the hot path.
-            update_stage_counts_entry_key_index(
-                &shared_owner_rg_indexes.stage_counts_forward_wire_sessions,
-                &map_key,
-                None,
-                wire_sessions.get(&map_key),
-            );
+        if let Some(entry) = wire_sessions.get_mut(&wire_key)
+            && entry.key == *forward_key
+            && !entry.metadata.is_reverse
+            && entry.decision.nat == *nat
+            && entry.tcp_handshake_state != established
+        {
+            entry.tcp_handshake_state = established;
             transitioned.push((forward_key.clone(), *nat));
         }
     }

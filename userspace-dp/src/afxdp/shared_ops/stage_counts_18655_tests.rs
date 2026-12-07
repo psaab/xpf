@@ -232,9 +232,10 @@ fn mixed_state() -> (Map, Map, SharedSessionOwnerRgIndexes, Vec<(SessionKey, cra
             queries.push((forward.clone(), snat(Some(41000 + i))));
         }
     }
-    // A completed pair whose wire alias is (re)inserted by the ct-slice
-    // alias restamp under the CALLER's NAT (census site restamp.rs:546, the
-    // `wire_sessions.insert(wire_key, aliased)` arm).
+    // A completed pair whose wire alias sits under a DIFFERENT map key while
+    // retaining `entry.key == restamped` (synthetic foreign-NAT alias fixture
+    // so stage-count traversal still exercises the entry-key directory after
+    // #19473 removed the insert arm from `restamp_shared_forward_wire_established`).
     let restamped = key(client, 30001, server, 443, crate::ip_proto::PROTO_TCP);
     publish_shared_session(
         &shared,
@@ -245,6 +246,7 @@ fn mixed_state() -> (Map, Map, SharedSessionOwnerRgIndexes, Vec<(SessionKey, cra
     );
     {
         let wire_key = crate::session::forward_wire_key(&restamped, snat(Some(45001)));
+        let foreign_wire_key = crate::session::forward_wire_key(&restamped, snat(Some(45999)));
         let mut wires = lock_shared_recover(&wire_map);
         let removed = wires.remove(&wire_key).expect("published alias present");
         update_stage_counts_entry_key_index(
@@ -253,13 +255,21 @@ fn mixed_state() -> (Map, Map, SharedSessionOwnerRgIndexes, Vec<(SessionKey, cra
             Some(&removed),
             None,
         );
+        let mut aliased = removed;
+        aliased.tcp_handshake_state = stages[3];
+        wires.insert(foreign_wire_key.clone(), aliased);
+        update_stage_counts_entry_key_index(
+            &indexes.stage_counts_forward_wire_sessions,
+            &foreign_wire_key,
+            None,
+            wires.get(&foreign_wire_key),
+        );
     }
-    restamp_shared_forward_wire_established(&shared, &wire_map, &indexes, &[(restamped.clone(), snat(Some(45999)))]);
     {
         let wire_index = lock_shared_recover(&indexes.stage_counts_forward_wire_sessions);
         let aliases = wire_index
             .get(&restamped)
-            .expect("#18662: restamp keeps a reserved entry-key bucket");
+            .expect("#18662: foreign alias keeps a reserved entry-key bucket");
         assert_eq!(aliases.iter().filter(|slot| slot.live).count(), 1);
         assert!(
             !aliases.spilled(),
@@ -1034,12 +1044,35 @@ fn packet_completion_restamp_reactivates_published_alias_slot_18662() {
         assert!(!aliases.spilled());
     }
 
+    // #19473: restamp is strictly in-place and must NOT re-insert an absent
+    // alias or revive its tombstone.
+    let transitioned_absent =
+        restamp_shared_forward_wire_established(&wire_map, &[(forward.clone(), nat)]);
+    assert!(
+        transitioned_absent.is_empty(),
+        "#19473: restamp must not report a transition for an absent alias"
+    );
+    assert!(
+        !lock_shared_recover(&wire_map).contains_key(&wire_key),
+        "#19473: restamp must never insert an absent forward-wire alias"
+    );
+    {
+        let wire_index = lock_shared_recover(&indexes.stage_counts_forward_wire_sessions);
+        let aliases = wire_index.get(&forward).expect("tombstone stays reserved");
+        assert_eq!(aliases.len(), 1);
+        assert!(!aliases[0].live, "#19473: absent restamp leaves tombstone dead");
+        assert!(!aliases.spilled());
+    }
+
+    // Re-publishing the same session revives the reserved slot inline (#18662),
+    // after which the in-place restamp advances it to Established.
+    publish_shared_session(&shared, &nat_map, &wire_map, &indexes, &entry);
     let transitioned =
-        restamp_shared_forward_wire_established(&shared, &wire_map, &indexes, &[(forward.clone(), nat)]);
+        restamp_shared_forward_wire_established(&wire_map, &[(forward.clone(), nat)]);
     assert_eq!(transitioned, vec![(forward.clone(), nat)]);
     {
         let wire_index = lock_shared_recover(&indexes.stage_counts_forward_wire_sessions);
-        let aliases = wire_index.get(&forward).expect("restamp reuses published slot");
+        let aliases = wire_index.get(&forward).expect("republish reuses published slot");
         assert_eq!(aliases.len(), 1, "no third distinct key is appended");
         assert!(aliases[0].live);
         assert_eq!(aliases[0].map_key, wire_key);
@@ -1093,11 +1126,12 @@ fn batched_count_restamp_equals_per_pair_restamp_18655() {
     assert_ne!(snapshot(&shared_a), snapshot(&mixed_state().0), "fixture: the restamp must change something");
 }
 
-/// `restamp_shared_forward_wire_established` now finds the canonical row
-/// for a missing alias through a first-wins map instead of `iter().find`.
-/// Two completed keys that share one wire key (colliding translations)
-/// must still clone the FIRST key's canonical row into the alias, as the
-/// linear find did.
+/// #18655 / #19473: `restamp_shared_forward_wire_established` mutates existing
+/// aliases in place ONLY when `entry.key == *forward_key` and never inserts an
+/// absent alias. Under colliding translations (`second` displaced `first` at
+/// `wire_key`), restamping `first` alone must leave `second`'s stage untouched,
+/// restamping `[first, second]` advances ONLY `second`, and when `wire_key` is
+/// absent no orphan row is inserted.
 #[test]
 fn wire_alias_restamp_keeps_first_canonical_on_collision_18655() {
     let (shared, nat_map, wire_map, indexes) = maps();
@@ -1110,8 +1144,24 @@ fn wire_alias_restamp_keeps_first_canonical_on_collision_18655() {
     let wire_key = crate::session::forward_wire_key(&first, nat);
     assert_eq!(wire_key, crate::session::forward_wire_key(&second, nat), "fixture: colliding wire keys");
     let pending = TcpHandshakeState::HandshakePending.to_wire();
+    let established = TcpHandshakeState::Established.to_wire();
     publish_shared_session(&shared, &nat_map, &wire_map, &indexes, &row(&first, nat, pending, 1, 1, false, 5001));
     publish_shared_session(&shared, &nat_map, &wire_map, &indexes, &row(&second, nat, pending, 2, 2, false, 5002));
+    // `second` currently occupies `wire_key`; restamping `first` must not stamp `second`.
+    let first_only = restamp_shared_forward_wire_established(&wire_map, &[(first.clone(), nat)]);
+    assert!(first_only.is_empty(), "#19473: displaced owner must not stamp occupant Established");
+    assert_eq!(
+        lock_shared_recover(&wire_map).get(&wire_key).map(|e| (e.key.clone(), e.tcp_handshake_state)),
+        Some((second.clone(), pending)),
+    );
+    // Restamping both advances ONLY the occupant (`second`).
+    let both = restamp_shared_forward_wire_established(&wire_map, &[(first.clone(), nat), (second.clone(), nat)]);
+    assert_eq!(both, vec![(second.clone(), nat)]);
+    let alias = lock_shared_recover(&wire_map).get(&wire_key).cloned().expect("occupant alias present");
+    assert_eq!(alias.key, second);
+    assert_eq!(alias.session_id, 5002);
+    assert_eq!(alias.tcp_handshake_state, established);
+    // Once the alias slot is absent, restamping neither inserts nor reports a transition.
     let mut wires = lock_shared_recover(&wire_map);
     let removed = wires.remove(&wire_key).expect("published alias present");
     update_stage_counts_entry_key_index(
@@ -1121,10 +1171,13 @@ fn wire_alias_restamp_keeps_first_canonical_on_collision_18655() {
         None,
     );
     drop(wires);
-    restamp_shared_forward_wire_established(&shared, &wire_map, &indexes, &[(first.clone(), nat), (second.clone(), nat)]);
-    let alias = lock_shared_recover(&wire_map).get(&wire_key).cloned().expect("alias reinserted");
-    assert_eq!(alias.key, first, "#18655: the alias must clone the FIRST completed key's canonical row");
-    assert_eq!(alias.session_id, 5001);
+    let after_drop =
+        restamp_shared_forward_wire_established(&wire_map, &[(first.clone(), nat), (second.clone(), nat)]);
+    assert!(after_drop.is_empty());
+    assert!(
+        !lock_shared_recover(&wire_map).contains_key(&wire_key),
+        "#19473: absent alias slot must not be resurrected by restamp"
+    );
 }
 
 #[test]

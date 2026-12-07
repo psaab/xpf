@@ -1069,16 +1069,14 @@ pub(super) fn stage_flow_cache_hit(
                 &stage_forward_key,
                 stage_forward_nat,
             );
-            // #16217 (wire-cadence residual): the ct-slice restamp only
-            // runs on the 10 s conntrack-refresh cadence, so advance
-            // the forward-wire KEY ALIAS slot on the completing packet
-            // too — same bounded work — so the fabric-ingress adoption
-            // gate sees Established under the NAT'd tuple without
-            // waiting for the ct-slice backstop.
+            // #16217 / #19473 (wire-cadence residual): the ct-slice restamp
+            // only runs on the 10 s conntrack-refresh cadence, so advance
+            // the existing forward-wire KEY ALIAS slot in place on the
+            // completing packet too — same bounded work — so the
+            // fabric-ingress adoption gate sees Established under the NAT'd
+            // tuple without waiting for the ct-slice backstop.
             crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-                worker_ctx.shared_sessions,
                 worker_ctx.shared_forward_wire_sessions,
-                worker_ctx.shared_owner_rg_indexes,
                 &[(stage_forward_key.clone(), stage_forward_nat)],
             );
             // #18530: refresh the forward conntrack timeout only at this

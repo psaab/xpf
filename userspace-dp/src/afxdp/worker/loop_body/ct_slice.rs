@@ -334,13 +334,11 @@ fn run_shared_evidence_leg(
         source_namespace,
         &counted,
     );
-    // #16217: advance the forward-wire KEY ALIAS slot beside the
-    // canonical restamp so a completed fabric pair reads
-    // Established under the NAT'd tuple too.
+    // #16217 / #19473: advance existing forward-wire KEY ALIAS slots
+    // beside the canonical restamp so a completed fabric pair reads
+    // Established under the NAT'd tuple too (in-place only).
     let alias_transitioned = crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-        shared_sessions,
         shared_forward_wire_sessions,
-        shared_owner_rg_indexes,
         &collected,
     );
     // #16217 (ct-slice HA emit): the restamps above advanced
