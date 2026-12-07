@@ -332,7 +332,7 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 	return policyMatchAddressBookResolutionWithOptions(ab, name, false)
 }
 
-func policyMatchAddressBookResolutionWithOptions(ab *AddressBook, name string, tolerateFamilyEmpty bool) (error, bool) {
+func policyMatchAddressBookResolutionWithOptions(ab *AddressBook, name string, tolerateSuccessfulEmpty bool) (error, bool) {
 	show := displayPolicyAddressBookName
 	seen := make(map[string]bool)
 	count := 0 // literal addresses accumulated (mirrors expanded slice length)
@@ -370,7 +370,7 @@ func policyMatchAddressBookResolutionWithOptions(ab *AddressBook, name string, t
 			// expand to many); an empty expansion still fails closed.
 			values := addr.UsableValues()
 			if len(values) == 0 {
-				if tolerateFamilyEmpty && addr.HasSuccessfulFamilyEmptyDNS() {
+				if tolerateSuccessfulEmpty && addr.HasSuccessfulEmptyDNS() {
 					return true
 				}
 				dnsUnavailable := addr.isUntaintedDNSOnly() &&

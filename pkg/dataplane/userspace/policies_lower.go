@@ -171,8 +171,8 @@ func buildOneRuleSnapshot(
 	// For a DENY / REJECT rule, or an excluded side, match-none would fall
 	// through to a later permit or invert to match-all, so just this rule is
 	// poisoned below via its application terms (dnsFailClosed).
-	srcDNSMatchNone := sideDNSMatchNone(cfg, addrRepresentable, ruleSideAddressTokens(pol, false))
-	dstDNSMatchNone := sideDNSMatchNone(cfg, addrRepresentable, ruleSideAddressTokens(pol, true))
+	srcDNSMatchNone := sideDNSMatchNone(cfg, feedOverlay, addrRepresentable, ruleSideAddressTokens(pol, false))
+	dstDNSMatchNone := sideDNSMatchNone(cfg, feedOverlay, addrRepresentable, ruleSideAddressTokens(pol, true))
 	denyClass := pol.Action == config.PolicyDeny || pol.Action == config.PolicyReject
 	srcDNSFailClosed := srcDNSMatchNone && (denyClass || pol.Match.SourceAddressExcluded)
 	dstDNSFailClosed := dstDNSMatchNone && (denyClass || pol.Match.DestinationAddressExcluded)
@@ -287,8 +287,9 @@ func buildOneRuleSnapshot(
 	}
 	srcExcluded := pol.Match.SourceAddressExcluded
 	dstExcluded := pol.Match.DestinationAddressExcluded
-	// #19252: for a DENY/REJECT rule whose excluded side contains ONLY
-	// successful family-empty dns-name entries (zero concrete prefixes in both
+	// #19252/#19445: for a DENY/REJECT rule whose excluded side contains ONLY
+	// authoritative successful-empty dns-name entries (NXDOMAIN, NODATA, or
+	// family-scoped opposite-family filtering — zero concrete prefixes in both
 	// families), mathematically `addr ∉ ∅` is always true. Leaving the empty
 	// book row with `*_excluded = true` would trip Rust's #2008 empty-excluded
 	// fail-closed guard (`!(v4_empty && v6_empty)`), turning the DENY into
@@ -298,13 +299,13 @@ func buildOneRuleSnapshot(
 	// book row with `*_excluded = true` so Rust fails closed (matches nothing).
 	if denyClass && !srcUnrepresentable && !srcDNSMatchNone && srcExcluded &&
 		!policyAddressSideHasConcretePrefix(cfg, feedOverlay, nameToID, pol.Match.SourceAddresses) &&
-		cfg.Security.AddressBook.SideIsPureSuccessfulFamilyEmptyDNS(pol.Match.SourceAddresses, feedOverlay, cfg.Security.DynamicAddress.AddressBindings) {
+		cfg.Security.AddressBook.SideIsPureSuccessfulEmptyDNS(pol.Match.SourceAddresses, feedOverlay, cfg.Security.DynamicAddress.AddressBindings) {
 		srcBookIDs, srcLiterals = nil, []string{"any"}
 		srcExcluded = false
 	}
 	if denyClass && !dstUnrepresentable && !dstDNSMatchNone && dstExcluded &&
 		!policyAddressSideHasConcretePrefix(cfg, feedOverlay, nameToID, pol.Match.DestinationAddresses) &&
-		cfg.Security.AddressBook.SideIsPureSuccessfulFamilyEmptyDNS(pol.Match.DestinationAddresses, feedOverlay, cfg.Security.DynamicAddress.AddressBindings) {
+		cfg.Security.AddressBook.SideIsPureSuccessfulEmptyDNS(pol.Match.DestinationAddresses, feedOverlay, cfg.Security.DynamicAddress.AddressBindings) {
 		dstBookIDs, dstLiterals = nil, []string{"any"}
 		dstExcluded = false
 	}

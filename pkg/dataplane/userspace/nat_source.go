@@ -87,27 +87,47 @@ func buildSourceNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map[stri
 			// #2416/#3431: resolve every source-address-name for SNAT. A
 			// poisoned closure clears this side and sets the existing
 			// LenientMatchDropped marker so the rule drops instead of matching a
-			// surviving subset.
+			// surviving subset. #19445: for a translate rule (!rule.Then.Off),
+			// a closure failing SOLELY because a dns-name is unavailable
+			// (cold/failed/stale-expired) uses the constrained never-match
+			// fallback instead of clearing sourceAddrs to nil + drop, so one
+			// expired DNS entry cannot blackhole unrelated subsequent SNAT rules.
 			sourceAddrs, poisonedSourceName := appendNATAddressNamesPoisoned(
 				cfg, feedOverlay, sourceAddrs, rule.Match.SourceAddressNameList())
 			if poisonedSourceName != "" {
-				slog.Warn("userspace snapshot: source NAT rule has poisoned source address-name closure; shipping fail-closed",
-					"ruleset", rs.Name, "rule", rule.Name, "address_name", poisonedSourceName)
-				sourceAddrs = nil
-				lenientMatchDropped = true
+				if !rule.Then.Off && cfg.Security.AddressBook != nil &&
+					cfg.Security.AddressBook.DNSResolutionUnavailableOnly(poisonedSourceName) {
+					slog.Warn("userspace snapshot: source NAT rule has unavailable DNS source address-name; shipping match-none fallback (#19445)",
+						"ruleset", rs.Name, "rule", rule.Name, "address_name", poisonedSourceName)
+					sourceAddrs = []string{natUnresolvedAddressNamePrefix + poisonedSourceName}
+				} else {
+					slog.Warn("userspace snapshot: source NAT rule has poisoned source address-name closure; shipping fail-closed",
+						"ruleset", rs.Name, "rule", rule.Name, "address_name", poisonedSourceName)
+					sourceAddrs = nil
+					lenientMatchDropped = true
+				}
 			}
 			destAddrs := append([]string(nil), rule.Match.DestinationAddressList()...)
 			// #3229/#3431: resolve every destination-address-name. Like a
 			// poisoned source side, a poisoned destination side clears its
-			// addresses and marks the whole SNAT rule fail-closed.
+			// addresses and marks the whole SNAT rule fail-closed; translate
+			// rules with unavailable-only DNS keep the constrained never-match
+			// fallback so sibling SNAT rules stay reachable (#19445).
 			var poisonedDestinationName string
 			destAddrs, poisonedDestinationName = appendNATAddressNamesPoisoned(
 				cfg, feedOverlay, destAddrs, rule.Match.DestinationAddressNameList())
 			if poisonedDestinationName != "" {
-				slog.Warn("userspace snapshot: source NAT rule has poisoned destination address-name closure; shipping fail-closed",
-					"ruleset", rs.Name, "rule", rule.Name, "address_name", poisonedDestinationName)
-				destAddrs = nil
-				lenientMatchDropped = true
+				if !rule.Then.Off && cfg.Security.AddressBook != nil &&
+					cfg.Security.AddressBook.DNSResolutionUnavailableOnly(poisonedDestinationName) {
+					slog.Warn("userspace snapshot: source NAT rule has unavailable DNS destination address-name; shipping match-none fallback (#19445)",
+						"ruleset", rs.Name, "rule", rule.Name, "address_name", poisonedDestinationName)
+					destAddrs = []string{natUnresolvedAddressNamePrefix + poisonedDestinationName}
+				} else {
+					slog.Warn("userspace snapshot: source NAT rule has poisoned destination address-name closure; shipping fail-closed",
+						"ruleset", rs.Name, "rule", rule.Name, "address_name", poisonedDestinationName)
+					destAddrs = nil
+					lenientMatchDropped = true
+				}
 			}
 			// #14947: a present-but-empty (unready) dynamic feed referenced by
 			// an `off` exemption poisons it — the exemption must drop rather

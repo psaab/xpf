@@ -252,6 +252,11 @@ type junosHostTerm struct {
 	// referenced application carries dropped match constraints. Such a permit
 	// must not carve later denies in the kernel projection.
 	skipPermit bool
+	// dnsQuarantined marks a DENY/REJECT term whose unavailable DNS side was
+	// neutralized to match-any (#17722/#19445 fail-closed parity with userspace
+	// quarantine). The drop rule is still emitted into xpf_hostinbound, while
+	// RenderedPolicyKeys keeps the #4168 diagnostic visible.
+	dnsQuarantined bool
 }
 
 // BuildJunosHostDenyProjection projects every configured ingress zone's
@@ -647,6 +652,44 @@ func junosHostProjectTerm(cfg *Config, key string, p *Policy, feedBound map[stri
 	}
 	t.dstV4, t.dstV6, t.dstAnyV4, t.dstAnyV6 = dv4, dv6, dAnyV4, dAnyV6
 	t.dstExcluded = p.Match.DestinationAddressExcluded
+	// #19445: mirror userspace policies_lower.go (#17722/#19252/#19445) so
+	// kernel xpf_hostinbound stays fail-closed for authoritative-empty excluded
+	// denies and unavailable (failed/cold/stale-expired) DNS sides:
+	//   - DENY/REJECT with an unavailable empty DNS member neutralizes that
+	//     side to non-excluded `any` and forces PolicyDeny (preventing fail-open
+	//     omission or narrowing when DNS fails or expires past DNSMaxStaleAge).
+	//   - DENY/REJECT with an excluded pure authoritative-empty DNS side lowers
+	//     that side to non-excluded `any` (enforcing `addr ∉ ∅`).
+	//   - PERMIT with an excluded side referencing unavailable empty DNS skips
+	//     the permit so it cannot widen to admit the unknown DNS hosts.
+	if t.representable && cfg.Security.AddressBook != nil {
+		ab := cfg.Security.AddressBook
+		bindings := cfg.Security.DynamicAddress.AddressBindings
+		srcUnavail := junosHostSideHasUnavailableEmptyDNS(ab, p.Match.SourceAddresses)
+		dstUnavail := junosHostSideHasUnavailableEmptyDNS(ab, p.Match.DestinationAddresses)
+		if p.Action == PolicyDeny || p.Action == PolicyReject {
+			if srcUnavail {
+				t.srcV4, t.srcV6, t.srcAnyV4, t.srcAnyV6, t.srcExcluded = nil, nil, true, true, false
+				t.action = PolicyDeny
+				t.dnsQuarantined = true
+			} else if t.srcExcluded && !t.srcAnyV4 && !t.srcAnyV6 && len(t.srcV4) == 0 && len(t.srcV6) == 0 &&
+				ab.SideIsPureSuccessfulEmptyDNS(p.Match.SourceAddresses, nil, bindings) {
+				t.srcV4, t.srcV6, t.srcAnyV4, t.srcAnyV6, t.srcExcluded = nil, nil, true, true, false
+			}
+			if dstUnavail {
+				t.dstV4, t.dstV6, t.dstAnyV4, t.dstAnyV6, t.dstExcluded = nil, nil, true, true, false
+				t.action = PolicyDeny
+				t.dnsQuarantined = true
+			} else if t.dstExcluded && !t.dstAnyV4 && !t.dstAnyV6 && len(t.dstV4) == 0 && len(t.dstV6) == 0 &&
+				ab.SideIsPureSuccessfulEmptyDNS(p.Match.DestinationAddresses, nil, bindings) {
+				t.dstV4, t.dstV6, t.dstAnyV4, t.dstAnyV6, t.dstExcluded = nil, nil, true, true, false
+			}
+		} else if p.Action == PolicyPermit {
+			if (t.srcExcluded && srcUnavail) || (t.dstExcluded && dstUnavail) {
+				t.skipPermit = true
+			}
+		}
+	}
 	// Application resolution.
 	l4, appAny, appOK := junosHostResolveApplications(cfg, p.Match.Applications)
 	if !appOK {
@@ -712,7 +755,9 @@ func junosHostProjectProgram(zone string, ifaceRefs []string, terms []junosHostT
 				return
 			}
 			*rules = append(*rules, r)
-			emitted[t.key] = true
+			if !t.dnsQuarantined {
+				emitted[t.key] = true
+			}
 			if verdict == JunosHostReturn {
 				*done = junosHostRuleMatchesFamily(r)
 			} else if t.appAny {

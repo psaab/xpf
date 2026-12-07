@@ -519,6 +519,12 @@ func expandBookNameRecursive(ab *config.AddressBook, feedOverlay map[string][]st
 			out = append(out, values...)
 			return out, false
 		}
+		// #19445: authoritative successful-empty dns-name (NXDOMAIN, NODATA,
+		// or opposite-family filtering) is intentional match-none, not a
+		// poisoned closure (mirrors #12965 fail-mode-drop present-empty feeds).
+		if addr != nil && addr.HasSuccessfulEmptyDNS() {
+			return out, false
+		}
 		if feedBound {
 			return out, false
 		}

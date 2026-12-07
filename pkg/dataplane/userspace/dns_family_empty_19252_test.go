@@ -561,16 +561,14 @@ func TestFamilyEmptyDNSNegativeControls19252(t *testing.T) {
 		}
 	})
 
-	t.Run("unscoped empty and tainted or dangling sets still emit unsupportedAddressSentinel", func(t *testing.T) {
+	t.Run("tainted or dangling sets still emit unsupportedAddressSentinel", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			target string
 		}{
-			{"unscoped successful-empty", "unscoped-empty"},
 			{"tainted mixed ipv6-only", "tainted-v6"},
 			{"set family-empty + undefined", "set-dangler"},
 			{"set family-empty + tainted", "set-tainted"},
-			{"set family-empty + unscoped-empty", "set-unscoped"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cfg := dnsCfg16595(&config.Address{
@@ -579,10 +577,6 @@ func TestFamilyEmptyDNSNegativeControls19252(t *testing.T) {
 					DNSFamily: "ipv6-only",
 				})
 				ab := cfg.Security.AddressBook
-				ab.Addresses["unscoped-empty"] = &config.Address{
-					Name:    "unscoped-empty",
-					DNSName: "unscoped-19252.example",
-				}
 				ab.Addresses["tainted-v6"] = &config.Address{
 					Name:               "tainted-v6",
 					Value:              "10.10.0.0/24",
@@ -591,9 +585,8 @@ func TestFamilyEmptyDNSNegativeControls19252(t *testing.T) {
 					UnimplementedForms: []string{"dns-name"},
 				}
 				ab.AddressSets = map[string]*config.AddressSet{
-					"set-dangler":  {Name: "set-dangler", Addresses: []string{"bad", "no-such-addr"}},
-					"set-tainted":  {Name: "set-tainted", Addresses: []string{"bad", "tainted-v6"}},
-					"set-unscoped": {Name: "set-unscoped", Addresses: []string{"bad", "unscoped-empty"}},
+					"set-dangler": {Name: "set-dangler", Addresses: []string{"bad", "no-such-addr"}},
+					"set-tainted": {Name: "set-tainted", Addresses: []string{"bad", "tainted-v6"}},
 				}
 				cfg.Security.Policies[0].Policies[0].Match.DestinationAddresses = []string{tc.target}
 
@@ -607,6 +600,47 @@ func TestFamilyEmptyDNSNegativeControls19252(t *testing.T) {
 				reasons := PolicyContentRejectionReasons(cfg, nil)
 				if len(reasons) == 0 || !strings.Contains(reasons[0], tc.target) {
 					t.Fatalf("expected PolicyContentRejectionReasons naming %q, got %v", tc.target, reasons)
+				}
+			})
+		}
+	})
+
+	// #19445: authoritative unscoped-empty DNS (NXDOMAIN / NODATA) and sets
+	// combining it with family-empty DNS lower cleanly to empty match-none
+	// rows instead of whole-snapshot __unsupported_address__ refusal.
+	t.Run("authoritative unscoped-empty lowers cleanly without unsupportedAddressSentinel", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			target string
+		}{
+			{"unscoped authoritative-empty", "unscoped-empty"},
+			{"set family-empty + unscoped-empty", "set-unscoped"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := dnsCfg16595(&config.Address{
+					Name:      "bad",
+					DNSName:   "empty-19252.example",
+					DNSFamily: "ipv6-only",
+				})
+				ab := cfg.Security.AddressBook
+				ab.Addresses["unscoped-empty"] = &config.Address{
+					Name:    "unscoped-empty",
+					DNSName: "unscoped-19252.example",
+				}
+				ab.AddressSets = map[string]*config.AddressSet{
+					"set-unscoped": {Name: "set-unscoped", Addresses: []string{"bad", "unscoped-empty"}},
+				}
+				cfg.Security.Policies[0].Policies[0].Match.DestinationAddresses = []string{tc.target}
+
+				rules, err := buildPolicySnapshots(cfg)
+				if err != nil {
+					t.Fatalf("buildPolicySnapshots: %v", err)
+				}
+				if addressListHasSentinel(rules[0].DestinationLiterals) || addressListHasSentinel(rules[0].DestinationAddresses) {
+					t.Fatalf("unexpected unsupportedAddressSentinel for %s: %+v", tc.name, rules[0])
+				}
+				if reasons := PolicyContentRejectionReasons(cfg, nil); len(reasons) != 0 {
+					t.Fatalf("unexpected PolicyContentRejectionReasons for %s: %v", tc.name, reasons)
 				}
 			})
 		}

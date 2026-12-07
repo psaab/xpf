@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -31,9 +32,12 @@ import (
 //     DNSFamily; the current resolution lives in Address.DNSAddresses and is
 //     refreshed by the daemon (RefreshDNSAddressBooks). A cold-cache compile
 //     marks DNSUnresolved without claiming a lookup failure (#17782). A
-//     lookup FAILURE keeps the last good answer (stale-while-error, #16595,
-//     flagged by DNSLookupFailed); a successful lookup with no usable address
-//     is match-none (fail-closed). Neither is an error.
+//     transient lookup FAILURE keeps the last good answer (stale-while-error,
+//     #16595, flagged by DNSLookupFailed) up to DNSMaxStaleAge (#19445), after
+//     which retained prefixes expire fail-closed. An authoritative not-found
+//     (NXDOMAIN / NODATA, *net.DNSError{IsNotFound: true}) or a successful
+//     lookup with no usable address clears prior prefixes and is match-none
+//     (fail-closed). Neither is an error.
 //
 // Unknown/future forms and any entry mixing a prefix with another form stay
 // in UnimplementedForms (#9524) and are unusable.
@@ -42,9 +46,27 @@ import (
 const dnsResolveWorkers = 8
 
 // dnsResolveAggregateTimeout bounds one whole refresh batch (#16601).
-const dnsResolveAggregateTimeout = 10 * time.Second
+// Package var so tests can shrink it to verify post-timeout consistency
+// without waiting 10s (#19445).
+var dnsResolveAggregateTimeout = 10 * time.Second
 
 const dnsPerNameTimeout = 5 * time.Second
+
+// DNSMaxStaleAge bounds how long last-good DNS prefixes may be retained across
+// transient resolver failures (#19445). Once a failed entry's last confirmed
+// answer reaches this age, retained prefixes expire fail-closed (DNSAddresses
+// cleared, DNSLookupFailed kept true) so stale IPs cannot remain enforced
+// indefinitely.
+const DNSMaxStaleAge = time.Hour
+
+// dnsNow is the clock used to enforce DNSMaxStaleAge; guarded by
+// dnsAnswerCache's mutex so test overrides remain race-free (#19445).
+var dnsNow = time.Now
+
+// dnsAddressResolver is the net.Resolver used by lookupAddressDNSName;
+// package-private seam so in-package tests can route real net.Resolver lookups
+// to a local UDP stub DNS server without network access (#19445).
+var dnsAddressResolver = net.DefaultResolver
 
 // dnsAnswerCache is the daemon-owned answer cache compile reads
 // (#16601). Compile performs NO network I/O: applyDNSName populates
@@ -56,31 +78,73 @@ var dnsAnswerCache = struct {
 	sync.RWMutex
 	m map[string][]string
 	// ok marks keys resolved successfully (even to empty); a success
-	// that found no family-matching IPs must NOT be re-looked-up by
-	// Peek. A failed/timed-out lookup leaves ok false so Peek retries.
+	// that found no family-matching IPs or an authoritative not-found
+	// (NXDOMAIN/NODATA) must NOT be re-looked-up by Peek. A failed/
+	// timed-out lookup leaves ok false so Peek retries.
 	ok map[string]bool
-}{m: make(map[string][]string), ok: make(map[string]bool)}
+	// lastGood records when cached non-empty prefixes were last confirmed
+	// (or first seeded from prior prefixes on a cold-cache failure),
+	// enforcing DNSMaxStaleAge (#19445).
+	lastGood map[string]time.Time
+}{
+	m:        make(map[string][]string),
+	ok:       make(map[string]bool),
+	lastGood: make(map[string]time.Time),
+}
+
+func dnsCurrentTime() time.Time {
+	dnsAnswerCache.RLock()
+	fn := dnsNow
+	dnsAnswerCache.RUnlock()
+	return fn()
+}
+
+// SetDNSClockForTest overrides the clock used for DNS max-stale expiry and
+// returns a restore func. Exported for cross-package tests in pkg/daemon
+// (#19445).
+func SetDNSClockForTest(fn func() time.Time) func() {
+	dnsAnswerCache.Lock()
+	orig := dnsNow
+	if fn == nil {
+		dnsNow = time.Now
+	} else {
+		dnsNow = fn
+	}
+	dnsAnswerCache.Unlock()
+	return func() {
+		dnsAnswerCache.Lock()
+		dnsNow = orig
+		dnsAnswerCache.Unlock()
+	}
+}
 
 func dnsCacheKey(fqdn, family string) string { return fqdn + "\x00" + family }
 
-func dnsCacheGet(fqdn, family string) ([]string, bool) {
+// dnsCacheGetState atomically reads a cached entry's prefixes, presence, and
+// failure flag, expiring failed stale prefixes past DNSMaxStaleAge (#19445).
+func dnsCacheGetState(fqdn, family string) (prefixes []string, present, failed bool) {
+	now := dnsCurrentTime()
 	dnsAnswerCache.RLock()
 	defer dnsAnswerCache.RUnlock()
-	v, ok := dnsAnswerCache.m[dnsCacheKey(fqdn, family)]
+	k := dnsCacheKey(fqdn, family)
+	v, ok := dnsAnswerCache.m[k]
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
-	return append([]string(nil), v...), true
-}
-
-func dnsCachePut(fqdn, family string, prefixes []string) {
-	dnsCachePutOK(fqdn, family, prefixes, true)
+	failed = !dnsAnswerCache.ok[k]
+	if failed && len(v) > 0 {
+		if ts := dnsAnswerCache.lastGood[k]; !ts.IsZero() && now.Sub(ts) >= DNSMaxStaleAge {
+			return nil, true, true
+		}
+	}
+	return append([]string(nil), v...), true, failed
 }
 
 // dnsCachePutOK stores prefixes; success=false records the values
 // (fail-closed for compile) without marking the key resolved, so a
 // Peek in the daemon re-resolves instead of trusting a failure.
 func dnsCachePutOK(fqdn, family string, prefixes []string, success bool) {
+	now := dnsCurrentTime()
 	dnsAnswerCache.Lock()
 	defer dnsAnswerCache.Unlock()
 	k := dnsCacheKey(fqdn, family)
@@ -90,45 +154,69 @@ func dnsCachePutOK(fqdn, family string, prefixes []string, success bool) {
 	} else {
 		delete(dnsAnswerCache.ok, k)
 	}
+	if len(prefixes) > 0 {
+		dnsAnswerCache.lastGood[k] = now
+	} else {
+		delete(dnsAnswerCache.lastGood, k)
+	}
 }
 
-// dnsCacheFailed reports whether the cached entry's last resolution
-// failed (#16595 stale-while-error flag for compile-time populate).
-func dnsCacheFailed(fqdn, family string) bool {
-	dnsAnswerCache.RLock()
-	defer dnsAnswerCache.RUnlock()
-	k := dnsCacheKey(fqdn, family)
-	_, present := dnsAnswerCache.m[k]
-	return present && !dnsAnswerCache.ok[k]
-}
-
-// dnsCachePutFailed stores a failed resolution retaining prefixes
-// (last-good, #16595) and marks the key not-ok so Peek retries it.
-func dnsCachePutFailed(fqdn, family string, prefixes []string) {
+// dnsCacheRecordFailure records a transient lookup failure for (fqdn, family),
+// retaining cached last-good prefixes while within DNSMaxStaleAge and expiring
+// them fail-closed once DNSMaxStaleAge elapses (#16595, #19445). For a
+// cache-cold entry carrying prior prefixes in fallback, it seeds the cache and
+// starts the stale clock at now; once a cached entry is empty or expired,
+// fallback is never resurrected.
+func dnsCacheRecordFailure(fqdn, family string, fallback []string, now time.Time) []string {
 	dnsAnswerCache.Lock()
 	defer dnsAnswerCache.Unlock()
 	k := dnsCacheKey(fqdn, family)
-	dnsAnswerCache.m[k] = append([]string(nil), prefixes...)
+	cur, existed := dnsAnswerCache.m[k]
 	delete(dnsAnswerCache.ok, k)
-}
-
-// dnsCacheMarkFailed flags an existing cached answer as stale-failed
-// without discarding its prefixes (#16595).
-func dnsCacheMarkFailed(fqdn, family string) {
-	dnsAnswerCache.Lock()
-	defer dnsAnswerCache.Unlock()
-	delete(dnsAnswerCache.ok, dnsCacheKey(fqdn, family))
+	if !existed {
+		if len(fallback) > 0 {
+			cp := append([]string(nil), fallback...)
+			dnsAnswerCache.m[k] = cp
+			dnsAnswerCache.lastGood[k] = now
+			return append([]string(nil), cp...)
+		}
+		dnsAnswerCache.m[k] = nil
+		delete(dnsAnswerCache.lastGood, k)
+		return nil
+	}
+	if len(cur) == 0 {
+		dnsAnswerCache.m[k] = nil
+		delete(dnsAnswerCache.lastGood, k)
+		return nil
+	}
+	ts := dnsAnswerCache.lastGood[k]
+	if !ts.IsZero() && now.Sub(ts) >= DNSMaxStaleAge {
+		dnsAnswerCache.m[k] = nil
+		delete(dnsAnswerCache.lastGood, k)
+		return nil
+	}
+	if ts.IsZero() {
+		dnsAnswerCache.lastGood[k] = now
+	}
+	return append([]string(nil), cur...)
 }
 
 // SeedDNSAnswerCacheForTest pre-populates the answer cache so tests in
 // other packages can drive compile/apply without network (#16601).
 func SeedDNSAnswerCacheForTest(fqdn, family string, prefixes []string) func() {
 	key := dnsCacheKey(fqdn, family)
+	now := dnsCurrentTime()
 	dnsAnswerCache.Lock()
 	old, existed := dnsAnswerCache.m[key]
 	oldOk := dnsAnswerCache.ok[key]
+	oldLastGood, existedLastGood := dnsAnswerCache.lastGood[key]
 	dnsAnswerCache.m[key] = append([]string(nil), prefixes...)
 	dnsAnswerCache.ok[key] = true
+	if len(prefixes) > 0 {
+		dnsAnswerCache.lastGood[key] = now
+	} else {
+		delete(dnsAnswerCache.lastGood, key)
+	}
 	dnsAnswerCache.Unlock()
 	return func() {
 		dnsAnswerCache.Lock()
@@ -141,6 +229,11 @@ func SeedDNSAnswerCacheForTest(fqdn, family string, prefixes []string) func() {
 			dnsAnswerCache.ok[key] = true
 		} else {
 			delete(dnsAnswerCache.ok, key)
+		}
+		if existedLastGood {
+			dnsAnswerCache.lastGood[key] = oldLastGood
+		} else {
+			delete(dnsAnswerCache.lastGood, key)
 		}
 		dnsAnswerCache.Unlock()
 	}
@@ -191,24 +284,57 @@ func PeekDNSNames(cfg *Config) [][2]string {
 	return out
 }
 
-// lookupAddressDNSName resolves fqdn to IP strings. Package var so tests
-// can substitute a deterministic resolver. Only
-// RefreshDNSAddressBooks (outside all locks) may call it via
-// resolveDNSEntriesParallel; compile never reaches it (#16601).
-var lookupAddressDNSName = func(fqdn string) ([]string, error) {
+// lookupAddressDNSName is an optional test override for resolving fqdn to IP
+// strings (#16601). When nil (production), resolveDNSEntriesParallel queries
+// dnsAddressResolver per address family via LookupIP("ip4"/"ip6", fqdn) so a
+// transient SERVFAIL on one family cannot be masked by NODATA or success on
+// the other family (#19445). Only RefreshDNSAddressBooks (outside all locks)
+// may invoke resolution; compile never reaches it.
+var lookupAddressDNSName func(fqdn string) ([]string, error)
+
+// isDNSAuthoritativeNotFound reports whether err is a definitive DNS not-found
+// answer (NXDOMAIN or NODATA, which Go's net.Resolver surfaces as
+// *net.DNSError{IsNotFound: true}, or *net.AddrError{"no suitable address
+// found"} from single-family /etc/hosts lookup). Temporary/timeout errors are
+// excluded so transient resolver failures keep stale-while-error retention
+// (#19445).
+func isDNSAuthoritativeNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsNotFound && !dnsErr.IsTemporary && !dnsErr.IsTimeout
+	}
+	var addrErr *net.AddrError
+	return errors.As(err, &addrErr) && addrErr.Err == "no suitable address found"
+}
+
+// lookupDNSNetwork queries a single address family ("ip4" or "ip6") via
+// net.Resolver.LookupIP (#19445). Returns (ips, true) on success or
+// authoritative not-found/NODATA, and (nil, false) on any transient/resolver
+// error so one family's SERVFAIL cannot be masked by the other family's NODATA
+// or success.
+func lookupDNSNetwork(r *net.Resolver, fqdn, network string) ([]string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), dnsPerNameTimeout)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, fqdn)
+	if r == nil {
+		r = net.DefaultResolver
+	}
+	addrs, err := r.LookupIP(ctx, network, fqdn)
 	if err != nil {
-		return nil, err
+		if isDNSAuthoritativeNotFound(err) {
+			return nil, true
+		}
+		return nil, false
 	}
 	out := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		if a.IP != nil {
-			out = append(out, a.IP.String())
+	for _, ip := range addrs {
+		if ip != nil {
+			out = append(out, ip.String())
 		}
 	}
-	return out, nil
+	return out, true
 }
 
 // SetLookupAddressDNSNameForTest substitutes the dns-name resolver and
@@ -270,12 +396,35 @@ func (a *Address) isUntaintedDNSOnly() bool {
 		len(a.TrailingTokens) == 0 && a.OversizedRange == ""
 }
 
-// HasSuccessfulFamilyEmptyDNS reports an untainted, family-scoped DNS entry
-// whose successful resolution currently has no usable prefixes.
-func (a *Address) HasSuccessfulFamilyEmptyDNS() bool {
+// HasSuccessfulEmptyDNS reports an untainted dns-name entry (unscoped or
+// family-scoped) whose authoritative resolution succeeded with no usable
+// prefixes — including NXDOMAIN, NODATA, and opposite-family filtering
+// (#19252, #19445).
+func (a *Address) HasSuccessfulEmptyDNS() bool {
 	return a.isUntaintedDNSOnly() &&
-		(a.DNSFamily == "ipv4-only" || a.DNSFamily == "ipv6-only") &&
 		!a.DNSLookupFailed && !a.DNSUnresolved && len(a.DNSAddresses) == 0
+}
+
+// HasSuccessfulFamilyEmptyDNS reports an untainted, family-scoped DNS entry
+// whose successful resolution currently has no usable prefixes (#17721, #19252).
+func (a *Address) HasSuccessfulFamilyEmptyDNS() bool {
+	return a.HasSuccessfulEmptyDNS() &&
+		(a.DNSFamily == "ipv4-only" || a.DNSFamily == "ipv6-only")
+}
+
+// SideIsPureSuccessfulEmptyDNS reports whether addrs resolves in O(V+E) time
+// solely to one or more untainted, authoritative successful-empty dns-name
+// entries (HasSuccessfulEmptyDNS — NXDOMAIN, NODATA, or opposite-family
+// filtering), with NO concrete prefixes (from UsableValues, wildcards,
+// literals, or feed overlays), NO declared dynamic bindings, NO unavailable
+// DNS entries (DNSLookupFailed / DNSUnresolved), and NO tainted, colliding,
+// empty-set, unknown-member, or undefined members (#19252, #19445).
+func (ab *AddressBook) SideIsPureSuccessfulEmptyDNS(
+	addrs []string,
+	feedOverlay map[string][]string,
+	bindings map[string]*AddressBinding,
+) bool {
+	return ab.sideIsPureSuccessfulEmptyDNS(addrs, feedOverlay, bindings, false)
 }
 
 // SideIsPureSuccessfulFamilyEmptyDNS reports whether addrs resolves in O(V+E)
@@ -291,11 +440,20 @@ func (ab *AddressBook) SideIsPureSuccessfulFamilyEmptyDNS(
 	feedOverlay map[string][]string,
 	bindings map[string]*AddressBinding,
 ) bool {
+	return ab.sideIsPureSuccessfulEmptyDNS(addrs, feedOverlay, bindings, true)
+}
+
+func (ab *AddressBook) sideIsPureSuccessfulEmptyDNS(
+	addrs []string,
+	feedOverlay map[string][]string,
+	bindings map[string]*AddressBinding,
+	familyOnly bool,
+) bool {
 	if ab == nil || len(addrs) == 0 {
 		return false
 	}
 	visited := make(map[string]bool)
-	hasFamilyEmpty := false
+	hasEmpty := false
 	invalid := false
 	var walk func(name string)
 	walk = func(name string) {
@@ -323,11 +481,17 @@ func (ab *AddressBook) SideIsPureSuccessfulFamilyEmptyDNS(
 			return
 		}
 		if addr, ok := ab.Addresses[name]; ok {
-			if addr == nil || len(addr.UsableValues()) > 0 || !addr.HasSuccessfulFamilyEmptyDNS() {
+			matchesEmpty := addr != nil && len(addr.UsableValues()) == 0
+			if familyOnly {
+				matchesEmpty = matchesEmpty && addr.HasSuccessfulFamilyEmptyDNS()
+			} else {
+				matchesEmpty = matchesEmpty && addr.HasSuccessfulEmptyDNS()
+			}
+			if !matchesEmpty {
 				invalid = true
 				return
 			}
-			hasFamilyEmpty = true
+			hasEmpty = true
 			return
 		}
 		set, ok := ab.AddressSets[name]
@@ -354,15 +518,15 @@ func (ab *AddressBook) SideIsPureSuccessfulFamilyEmptyDNS(
 			return false
 		}
 	}
-	return hasFamilyEmpty && !invalid
+	return hasEmpty && !invalid
 }
 
 // resolveDNSAddressEntry populates one entry FROM THE CACHE ONLY
 // (#16601): no network I/O, safe under any lock. Cache hit (key present,
-// even with a failed-flag) stamps the cached prefixes and the cached
-// DNSLookupFailed state (#16595 stale-while-error is preserved because
-// the cache retains the last good answer on failure) and clears
-// DNSUnresolved. Cache miss leaves no usable prefixes and marks only
+// even with a failed-flag) stamps the cached prefixes (expiring stale failed
+// entries past DNSMaxStaleAge, #19445) and the cached DNSLookupFailed state
+// (#16595 stale-while-error is preserved while within DNSMaxStaleAge) and
+// clears DNSUnresolved. Cache miss leaves no usable prefixes and marks only
 // DNSUnresolved (#17782): "not yet resolved" must not read as a successful
 // resolution to zero addresses. RefreshDNSAddressBooks clears the unresolved
 // marker after the live attempt, preserving resolver failure separately.
@@ -370,9 +534,9 @@ func resolveDNSAddressEntry(a *Address) {
 	if a == nil || a.DNSName == "" {
 		return
 	}
-	if prefixes, ok := dnsCacheGet(a.DNSName, a.DNSFamily); ok {
+	if prefixes, present, failed := dnsCacheGetState(a.DNSName, a.DNSFamily); present {
 		a.DNSAddresses = prefixes
-		a.DNSLookupFailed = dnsCacheFailed(a.DNSName, a.DNSFamily)
+		a.DNSLookupFailed = failed
 		a.DNSUnresolved = false
 		return
 	}
@@ -387,42 +551,114 @@ type dnsEntryRef struct {
 	family string
 }
 
+type dnsWireQuery struct {
+	fqdn    string
+	network string // "", "ip4", or "ip6"
+}
+
+func assembleDNSJobResult(fqdn, family string, useStub bool, wireIPs map[dnsWireQuery][]string, wireOK map[dnsWireQuery]bool) ([]string, bool) {
+	if useStub {
+		wq := dnsWireQuery{fqdn: fqdn}
+		if !wireOK[wq] {
+			return nil, false
+		}
+		return dnsIPsToPrefixes(wireIPs[wq], family), true
+	}
+	switch family {
+	case "ipv4-only":
+		wq := dnsWireQuery{fqdn: fqdn, network: "ip4"}
+		if !wireOK[wq] {
+			return nil, false
+		}
+		return dnsIPsToPrefixes(wireIPs[wq], "ipv4-only"), true
+	case "ipv6-only":
+		wq := dnsWireQuery{fqdn: fqdn, network: "ip6"}
+		if !wireOK[wq] {
+			return nil, false
+		}
+		return dnsIPsToPrefixes(wireIPs[wq], "ipv6-only"), true
+	default:
+		wq4 := dnsWireQuery{fqdn: fqdn, network: "ip4"}
+		wq6 := dnsWireQuery{fqdn: fqdn, network: "ip6"}
+		if !wireOK[wq4] || !wireOK[wq6] {
+			return nil, false
+		}
+		combined := make([]string, 0, len(wireIPs[wq4])+len(wireIPs[wq6]))
+		combined = append(combined, wireIPs[wq4]...)
+		combined = append(combined, wireIPs[wq6]...)
+		return dnsIPsToPrefixes(combined, ""), true
+	}
+}
+
 // resolveDNSEntriesParallel resolves distinct (fqdn,family) pairs with
 // a bounded worker pool and aggregate deadline, writes results into
-// the cache, then populates entries from the cache (#16601/#16595).
-// On lookup error the cache KEEPS the last good prefixes and marks the
-// key failed (stale-while-error); entries sharing a name resolve once.
+// the cache, then populates entries from the cache (#16601/#16595/#19445).
+// Production lookups query per family ("ip4"/"ip6") deduplicated by
+// (fqdn,network) so sibling entries sharing an FQDN issue one wire query per
+// family and a transient SERVFAIL on one family cannot be masked by NODATA or
+// success on the other. Authoritative not-found clears prior prefixes and
+// clears DNSLookupFailed (fail-closed match-none); transient lookup errors
+// retain last-good prefixes in the cache up to DNSMaxStaleAge and mark the key
+// failed (stale-while-error).
 func resolveDNSEntriesParallel(entries []dnsEntryRef) {
 	if len(entries) == 0 {
 		return
 	}
-	// Capture prior cache state per entry for stale retention: on
-	// failure an entry with no cache history keeps its own current
-	// DNSAddresses (the clone's seed, #16595).
-	prior := make(map[*Address][]string, len(entries))
-	for _, e := range entries {
-		prior[e.addr] = append([]string(nil), e.addr.DNSAddresses...)
-	}
+	stub := lookupAddressDNSName
+	resolver := dnsAddressResolver
+	aggTimeout := dnsResolveAggregateTimeout
+	useStub := stub != nil
+
+	// Capture first non-empty prior prefixes per distinct (fqdn,family) so a
+	// first-ever failure on a cache-cold entry keeps its own seed prefixes
+	// within DNSMaxStaleAge (#16595, #19445).
 	type job struct{ fqdn, family string }
-	seen := make(map[string]struct{})
+	seenJobs := make(map[string]struct{})
+	jobFallback := make(map[string][]string)
 	var jobs []job
+	seenWire := make(map[dnsWireQuery]struct{})
+	var wireJobs []dnsWireQuery
+	addWire := func(fqdn, network string) {
+		wq := dnsWireQuery{fqdn: fqdn, network: network}
+		if _, dup := seenWire[wq]; dup {
+			return
+		}
+		seenWire[wq] = struct{}{}
+		wireJobs = append(wireJobs, wq)
+	}
 	for _, e := range entries {
 		k := dnsCacheKey(e.fqdn, e.family)
-		if _, dup := seen[k]; dup {
+		if len(jobFallback[k]) == 0 && len(e.addr.DNSAddresses) > 0 {
+			jobFallback[k] = append([]string(nil), e.addr.DNSAddresses...)
+		}
+		if _, dup := seenJobs[k]; dup {
 			continue
 		}
-		seen[k] = struct{}{}
+		seenJobs[k] = struct{}{}
 		jobs = append(jobs, job{e.fqdn, e.family})
+		if useStub {
+			addWire(e.fqdn, "")
+			continue
+		}
+		switch e.family {
+		case "ipv4-only":
+			addWire(e.fqdn, "ip4")
+		case "ipv6-only":
+			addWire(e.fqdn, "ip6")
+		default:
+			addWire(e.fqdn, "ip4")
+			addWire(e.fqdn, "ip6")
+		}
 	}
-	results := make(map[string][]string, len(jobs))
-	succeeded := make(map[string]bool, len(jobs))
+	wireIPs := make(map[dnsWireQuery][]string, len(wireJobs))
+	wireOK := make(map[dnsWireQuery]bool, len(wireJobs))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, dnsResolveWorkers)
-	deadline := time.Now().Add(dnsResolveAggregateTimeout)
-	for _, j := range jobs {
+	deadline := time.Now().Add(aggTimeout)
+	for _, wq := range wireJobs {
 		wg.Add(1)
-		go func(j job) {
+		go func(wq dnsWireQuery) {
 			defer wg.Done()
 			if time.Now().After(deadline) {
 				return
@@ -437,70 +673,62 @@ func resolveDNSEntriesParallel(entries []dnsEntryRef) {
 			if time.Now().After(deadline) {
 				return
 			}
-			ips, err := lookupAddressDNSName(j.fqdn)
-			var prefixes []string
-			ok := err == nil
-			if ok {
-				prefixes = dnsIPsToPrefixes(ips, j.family)
+			var ips []string
+			var ok bool
+			if useStub {
+				res, err := stub(wq.fqdn)
+				ok = err == nil || isDNSAuthoritativeNotFound(err)
+				if err == nil {
+					ips = res
+				}
+			} else {
+				ips, ok = lookupDNSNetwork(resolver, wq.fqdn, wq.network)
 			}
 			mu.Lock()
-			results[dnsCacheKey(j.fqdn, j.family)] = prefixes
-			succeeded[dnsCacheKey(j.fqdn, j.family)] = ok
+			wireIPs[wq] = ips
+			wireOK[wq] = ok
 			mu.Unlock()
-		}(j)
+		}(wq)
 	}
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(dnsResolveAggregateTimeout):
+	case <-time.After(aggTimeout):
 	}
+	now := dnsCurrentTime()
+	// Snapshot worker results once under mu so Loop 1 (cache write) and Loop 2
+	// (entry population) observe identical outcomes even if a late worker
+	// finishes after aggTimeout (#19445).
+	mu.Lock()
+	snapIPs := make(map[dnsWireQuery][]string, len(wireIPs))
+	for wq, ips := range wireIPs {
+		snapIPs[wq] = append([]string(nil), ips...)
+	}
+	snapOK := make(map[dnsWireQuery]bool, len(wireOK))
+	for wq, ok := range wireOK {
+		snapOK[wq] = ok
+	}
+	mu.Unlock()
+
+	finalPrefixes := make(map[string][]string, len(jobs))
+	finalOK := make(map[string]bool, len(jobs))
 	for _, j := range jobs {
 		k := dnsCacheKey(j.fqdn, j.family)
-		mu.Lock()
-		prefixes := results[k]
-		ok := succeeded[k]
-		mu.Unlock()
+		prefixes, ok := assembleDNSJobResult(j.fqdn, j.family, useStub, snapIPs, snapOK)
+		finalOK[k] = ok
 		if ok {
 			dnsCachePutOK(j.fqdn, j.family, prefixes, true)
+			finalPrefixes[k] = append([]string(nil), prefixes...)
 		} else {
-			// Stale-while-error (#16595): keep last good cache answer
-			// if any; otherwise leave the key present-failed with the
-			// first entry's prior value handled per-entry below.
-			if _, has := dnsCacheGet(j.fqdn, j.family); !has {
-				dnsCachePutFailed(j.fqdn, j.family, nil)
-			} else {
-				dnsCacheMarkFailed(j.fqdn, j.family)
-			}
+			finalPrefixes[k] = dnsCacheRecordFailure(j.fqdn, j.family, jobFallback[k], now)
 		}
 	}
 	for _, e := range entries {
 		k := dnsCacheKey(e.fqdn, e.family)
-		mu.Lock()
-		ok := succeeded[k]
-		mu.Unlock()
-		if ok {
-			if prefixes, has := dnsCacheGet(e.fqdn, e.family); has {
-				e.addr.DNSAddresses = prefixes
-			} else {
-				e.addr.DNSAddresses = nil
-			}
-			e.addr.DNSLookupFailed = false
-			e.addr.DNSUnresolved = false
-		} else {
-			e.addr.DNSLookupFailed = true
-			e.addr.DNSUnresolved = false
-			if prefixes, has := dnsCacheGet(e.fqdn, e.family); has && len(prefixes) > 0 {
-				e.addr.DNSAddresses = prefixes
-			} else if len(prior[e.addr]) > 0 {
-				e.addr.DNSAddresses = prior[e.addr]
-				// Seed the cache with this stale answer so compile
-				// (cache-only) sees the same retained value.
-				dnsCachePutFailed(e.fqdn, e.family, prior[e.addr])
-			} else {
-				e.addr.DNSAddresses = nil
-			}
-		}
+		e.addr.DNSAddresses = append([]string(nil), finalPrefixes[k]...)
+		e.addr.DNSLookupFailed = !finalOK[k]
+		e.addr.DNSUnresolved = false
 	}
 }
 
@@ -522,10 +750,10 @@ func (ab *AddressBook) DNSEntryResolutionUnavailable(name string) bool {
 // DNSResolutionUnavailableOnly reports whether name's address-book closure
 // fails to resolve SOLELY because at least one untainted dns-name member has
 // unavailable resolution (lookup failed or cold-cache unresolved), with no
-// tainted, colliding, undefined, empty-set, unknown-member, or unscoped
-// successful-empty DNS failure anywhere in the closure (#18842). A valid
-// successful family-empty sibling (ipv4-only / ipv6-only with zero matching
-// records, #19252) is runtime match-none rather than a static failure, so it
+// tainted, colliding, undefined, empty-set, or unknown-member failure anywhere
+// in the closure (#18842). A valid authoritative successful-empty DNS sibling
+// (NXDOMAIN, NODATA, or ipv4-only/ipv6-only with zero matching records,
+// #19252/#19445) is runtime match-none rather than a static failure, so it
 // neither triggers this predicate on its own nor masks a genuinely unavailable
 // DNS sibling inside the same address-set.
 func (ab *AddressBook) DNSResolutionUnavailableOnly(name string) bool {

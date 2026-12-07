@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"log/slog"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -232,7 +234,9 @@ func (d *Daemon) refreshDNSOnce() {
 
 	config.RefreshDNSAddressBooks(refreshed)
 	d.markDNSResolved(refreshed, cfg)
-	if dnsAnswersEqual(before, snapshotDNSAnswers(refreshed)) {
+	after := snapshotDNSAnswers(refreshed)
+	logDNSStaleRefreshStatus(before, after)
+	if dnsAnswersEqual(before, after) {
 		// No change: drop the marker; the clone is discarded.
 		d.consumeDNSResolved(refreshed)
 		return
@@ -245,6 +249,59 @@ func (d *Daemon) refreshDNSOnce() {
 	// NO baseline write after the semaphore is released.
 	if _, err := d.applyDNSRefreshedConfig(cfg, refreshed, baseGeneration); err != nil {
 		slog.Warn("dns-name refresh re-apply failed", "err", err)
+	}
+}
+
+// formatDNSIdentityForLog strips the internal length prefix from a
+// config.DNSAnswersSnapshot identity key ("7:global/partner" -> "global/partner")
+// so operator warnings print clean scoped names (#19445).
+func formatDNSIdentityForLog(key string) string {
+	if _, rest, ok := strings.Cut(key, ":"); ok && rest != "" {
+		return rest
+	}
+	return key
+}
+
+// logDNSStaleRefreshStatus emits edge-triggered structured operator warnings
+// when a refresh tick transitions an entry into stale-while-error retention,
+// expires stale prefixes past config.DNSMaxStaleAge, or clears prior prefixes
+// on authoritative NXDOMAIN/NODATA (#19445). Unchanged ticks stay silent.
+func logDNSStaleRefreshStatus(before, after map[string]config.DNSAnswerState) {
+	var staleRetained, staleExpired, authoritativeCleared []string
+	for k, cur := range after {
+		prev, hasPrev := before[k]
+		label := formatDNSIdentityForLog(k)
+		switch {
+		case cur.DNSLookupFailed && len(cur.Prefixes) > 0:
+			if !hasPrev || !prev.DNSLookupFailed || len(prev.Prefixes) == 0 {
+				staleRetained = append(staleRetained, label)
+			}
+		case cur.DNSLookupFailed && len(cur.Prefixes) == 0:
+			if hasPrev && len(prev.Prefixes) > 0 {
+				staleExpired = append(staleExpired, label)
+			}
+		case !cur.DNSLookupFailed && !cur.DNSUnresolved && len(cur.Prefixes) == 0:
+			if hasPrev && len(prev.Prefixes) > 0 {
+				authoritativeCleared = append(authoritativeCleared, label)
+			}
+		}
+	}
+	if len(staleRetained) > 0 {
+		sort.Strings(staleRetained)
+		slog.Warn("dns-name address-book lookup failed, retaining stale last-good addresses",
+			"entries", staleRetained,
+			"max_stale_age", config.DNSMaxStaleAge)
+	}
+	if len(staleExpired) > 0 {
+		sort.Strings(staleExpired)
+		slog.Warn("dns-name address-book stale last-good addresses expired, failing closed",
+			"entries", staleExpired,
+			"max_stale_age", config.DNSMaxStaleAge)
+	}
+	if len(authoritativeCleared) > 0 {
+		sort.Strings(authoritativeCleared)
+		slog.Warn("dns-name address-book resolved authoritatively empty (NXDOMAIN/NODATA), clearing prior addresses",
+			"entries", authoritativeCleared)
 	}
 }
 

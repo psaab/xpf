@@ -10,12 +10,13 @@ import (
 // #16687: the policymatch query-snapshot cache was keyed only on the
 // config pointer (+ feed digest). An in-place DNS answer change on the
 // same published pointer — the apply-path write this issue removes —
-// left the cached ContentRejected verdict stale: REFUSED after the
-// helper would accept, or ACCEPTED after it began refusing.
+// left the cached query snapshot stale (serving stale token expansions or
+// rejection verdicts across DNS transitions).
 //
 // FAIL-ON-REVERT: dropping the dnsDigest term from querySnapshotFor
-// makes the after-recovery query below hit the pointer-keyed entry and
-// stay ContentRejected=true.
+// makes the after-recovery query below hit the pointer-keyed empty-DNS
+// snapshot (snapAfter == snapBefore) and keep returning default-deny
+// instead of allow-svc permit.
 
 func dnsCacheConfig16687() *config.Config {
 	return cfgWith(config.SecurityConfig{
@@ -45,14 +46,15 @@ func TestPolicymatchCacheKeysOnDNSAnswers16687(t *testing.T) {
 		SrcIP: net.ParseIP("10.0.1.5"), DstIP: net.ParseIP("198.51.100.20"), DstPort: PortPtr(443),
 	}
 
-	// Unresolved dns-name: no usable prefixes and no lookup-failure
-	// flag — a successful-but-empty answer shape the builder cannot
-	// represent, so the whole snapshot is content-rejected.
+	// #19445: authoritative-empty dns-name (no usable prefixes, not failed,
+	// not unresolved) lowers cleanly to match-none (not ContentRejected), so
+	// allow-svc matches nothing and traffic falls through to default-deny.
 	before := Match(cfg, q)
-	if !before.ContentRejected {
-		t.Fatalf("premise: unresolved dns config must be ContentRejected, got %+v", before)
+	if before.ContentRejected || before.Matched || !before.DefaultUsed || before.Action != config.PolicyDeny {
+		t.Fatalf("premise: authoritative-empty dns config must match nothing (default-deny), got %+v", before)
 	}
-	if _, hit := querySnapshotFor(cfg, nil); !hit {
+	snapBefore, hit := querySnapshotFor(cfg, nil)
+	if !hit {
 		t.Fatal("premise: first Match must populate the query snapshot cache")
 	}
 
@@ -60,6 +62,13 @@ func TestPolicymatchCacheKeysOnDNSAnswers16687(t *testing.T) {
 	// write shape): the answer arrives without a new generation.
 	svc := cfg.Security.AddressBook.Addresses["svc"]
 	svc.DNSAddresses = []string{"198.51.100.20/32"}
+	snapAfter, hit := querySnapshotFor(cfg, nil)
+	if hit {
+		t.Fatal("stale cache: querySnapshotFor hit after in-place DNS recovery on the same pointer (#16687)")
+	}
+	if snapAfter == snapBefore {
+		t.Fatal("stale cache: querySnapshotFor returned prior empty-DNS snapshot after in-place recovery (#16687)")
+	}
 
 	after := Match(cfg, q)
 	if after.ContentRejected {
@@ -80,12 +89,16 @@ func TestPolicymatchCacheKeysOnDNSAnswers16687(t *testing.T) {
 		t.Fatalf("fresh-pointer control diverged: %+v", got)
 	}
 
-	// Reverse direction: withdrawing the answer on the same pointer
-	// must re-reject rather than serve the cached permit verdict.
+	// Reverse direction: withdrawing the answer on the same pointer must
+	// select the empty-DNS snapshot (not after's cached permit snapshot) and
+	// fall back to match-none default-deny.
 	svc.DNSAddresses = nil
+	if snapWithdrawn, _ := querySnapshotFor(cfg, nil); snapWithdrawn == snapAfter {
+		t.Fatal("stale cache: querySnapshotFor reused recovered permit snapshot after in-place DNS withdrawal (#16687)")
+	}
 	withdrawn := Match(cfg, q)
-	if !withdrawn.ContentRejected {
-		t.Fatalf("stale cache: ContentRejected=false after in-place DNS withdrawal on the same pointer; got %+v (#16687)", withdrawn)
+	if withdrawn.ContentRejected || withdrawn.Matched || !withdrawn.DefaultUsed || withdrawn.Action != config.PolicyDeny {
+		t.Fatalf("stale cache: expected default-deny after in-place DNS withdrawal on the same pointer; got %+v (#16687/#19445)", withdrawn)
 	}
 }
 

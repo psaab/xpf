@@ -80,6 +80,7 @@ pkg/cluster.StateDirPathsForTesting	cross-package seam: called by tests in pkg/d
 pkg/cluster.UnkeyedGraceRecordLeakForTesting	cross-package seam: called by tests in pkg/daemon (#19161)
 pkg/config.FRRNameAlias16867ForTest	cross-package seam: called by tests in pkg/frr
 pkg/config.SeedDNSAnswerCacheForTest	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon
+pkg/config.SetDNSClockForTest	cross-package seam: called by tests in pkg/daemon (#19445)
 pkg/config.SetLookupAddressDNSNameForTest	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/configstore and 1 more
 pkg/config.ValidateClusterAuthKeyOverlapForTest	cross-package seam: called by tests in pkg/cluster
 pkg/configstore.(Store).BackdateConfigLockForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi (#19488)

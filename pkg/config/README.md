@@ -938,20 +938,38 @@ unimplemented), and `dns-name <fqdn> [ipv4-only|ipv6-only]` is modelled in
 reads the daemon-owned answer cache. A cold-cache miss is fail-closed
 empty but marked unresolved (`DNSUnresolved`, #17782), distinct from a
 resolver failure (`DNSLookupFailed`, #16595) or a successful zero-address
-answer. A lookup FAILURE keeps the last good answer (stale-while-error,
-`DNSLookupFailed`, #16595, retained in the cache), while a successful lookup
-with no usable address matches nothing (fail-closed). A successful
-family-scoped answer with only opposite-family addresses is also runtime-empty:
-it remains a successful answer and matches nothing, junos-host projection
-omits only that term and preserves sibling static denies (#17721), and
-userspace transit policy lowering emits an empty match-none address-book row
-instead of the whole-snapshot `__unsupported_address__` sentinel (#19252; an
-excluded `deny`/`reject` side containing only family-empty DNS entries lowers
-to non-excluded `any` so it fails closed rather than falling through, while an
-excluded `permit` stays match-none). The
-family-specific warning identifies the successful family-empty result
-separately from a resolver failure. This does not exempt the successful-empty
-answer from strict validation. Resolution
+answer. A transient lookup FAILURE (`SERVFAIL`/timeout) keeps the last good answer
+(stale-while-error, `DNSLookupFailed`, #16595, retained in the cache) up to
+`DNSMaxStaleAge` (1h, #19445), after which retained prefixes expire
+fail-closed (`DNSAddresses = nil`, `DNSLookupFailed = true`); while stale
+prefixes are retained, commit warnings (`ValidateConfig`) and
+`AddressDisplayValue` (`[stale: lookup failed]`) surface the degraded state.
+Production lookups query per address family via `net.Resolver.LookupIP`
+(`"ip4"`/`"ip6"`, deduplicated by `(fqdn, network)` across sibling entries)
+so a transient `SERVFAIL` on one family cannot be masked by `NODATA` or
+success on the opposite family (#19445). An authoritative not-found
+(NXDOMAIN / NODATA, surfaced as `*net.DNSError{IsNotFound: true}` with
+`!IsTemporary && !IsTimeout`, or `*net.AddrError{"no suitable address found"}`
+on single-family lookup, #19445) or a successful family-scoped answer with
+only opposite-family addresses clears prior prefixes and clears
+`DNSLookupFailed` (`HasSuccessfulEmptyDNS`, match-none fail-closed):
+`junos-host` projection omits positive authoritative-empty terms while
+preserving sibling static denies (#17721, #19445), lowers excluded
+authoritative-empty `deny`/`reject` sides to `any` (`addr ∉ ∅`), and
+neutralizes unavailable/stale-expired DNS sides on `deny`/`reject` to
+fail-closed `DROP` (and skips excluded unavailable `permit`s, #19445).
+Userspace transit policy lowering emits an empty match-none address-book row
+instead of the whole-snapshot `__unsupported_address__` sentinel (#19252,
+#19445; an excluded `deny`/`reject` side containing only successful-empty DNS
+entries lowers to non-excluded `any` so it fails closed rather than falling
+through, while an excluded `permit` stays match-none; mixed static +
+unavailable-DNS sets apply `#17722` per-rule quarantine). NAT lowering treats
+authoritative-empty DNS as non-poisoned match-none (keeping surviving static
+siblings active) and emits a constrained match-none fallback on translate SNAT
+rules with unavailable DNS so sibling SNAT rules stay reachable (#19445).
+Separate warnings identify family-empty and authoritative not-found results
+distinctly from resolver failure. This does not exempt successful-empty
+answers from strict commit validation. Resolution
 (`RefreshDNSAddressBooks`: bounded 8-worker pool, 10s aggregate deadline,
 per-name 5s cap) runs outside `configstore` `s.mu` and `applySem` for commit,
 commits warm the sampled candidate before strict promotion compile (a

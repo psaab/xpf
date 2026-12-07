@@ -74,9 +74,22 @@ func AddressDisplayValue(a *Address) string {
 	usable := a.UsableValues()
 	if form != "" {
 		if len(usable) == 0 {
-			// Unresolved dns-name (or a range/wildcard whose
+			if a.DNSName != "" {
+				switch {
+				case a.DNSLookupFailed:
+					return form + " (unresolved: lookup failed — matches nothing)"
+				case a.HasSuccessfulFamilyEmptyDNS():
+					return form + " (unresolved: no matching " + a.DNSFamily + " records — matches nothing)"
+				case a.HasSuccessfulEmptyDNS():
+					return form + " (unresolved: not found / no records — matches nothing)"
+				}
+			}
+			// Cold-cache unresolved dns-name (or a range/wildcard whose
 			// expansion was lost): fail-closed, matches nothing.
 			return form + " (unresolved — matches nothing)"
+		}
+		if a.DNSName != "" && a.DNSLookupFailed {
+			return form + " => " + strings.Join(usable, ", ") + " [stale: lookup failed]"
 		}
 		return form + " => " + strings.Join(usable, ", ")
 	}

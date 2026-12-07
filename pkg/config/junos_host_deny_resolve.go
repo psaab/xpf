@@ -169,16 +169,16 @@ func junosHostNameUnrepresentable(ab *AddressBook, feedBound map[string]bool, na
 		}
 		// #15673: an address with no usable prefixes (tainted mixed form,
 		// unresolved dns-name, oversized range) cannot be projected.
-		// #16595/#17782: a failed or cold-cache dns-name is runtime-empty,
-		// not statically unresolvable — it must not withdraw the zone's
-		// whole program. A successful family-scoped DNS answer can also be
-		// runtime-empty after family filtering (#17721). These states
-		// contribute no prefixes for that entry, while sibling static terms
-		// keep rendering. Successful unscoped empty answers remain
-		// unrepresentable; their strict/diagnostic semantics are unchanged.
+		// #16595/#17782/#17721/#19445: an untainted dns-name with no current
+		// prefixes — whether lookup-failed, cold-cache unresolved,
+		// family-empty, or authoritative not-found (NXDOMAIN/NODATA) — is
+		// runtime-empty, not statically unresolvable, so it must not withdraw
+		// the zone's whole program. That entry contributes no prefixes while
+		// sibling static terms keep rendering. Tainted DNS entries keep
+		// failing closed (#18842).
 		if a, ok := ab.Addresses[name]; ok && a != nil && len(a.UsableValues()) == 0 {
 			runtimeEmptyDNS := a.isUntaintedDNSOnly() && (a.DNSLookupFailed || a.DNSUnresolved)
-			if !runtimeEmptyDNS && !a.HasSuccessfulFamilyEmptyDNS() {
+			if !runtimeEmptyDNS && !a.HasSuccessfulEmptyDNS() {
 				return true
 			}
 		}
@@ -202,6 +202,49 @@ func junosHostNameUnrepresentable(ab *AddressBook, feedBound map[string]bool, na
 	}
 	for _, s := range set.AddressSets {
 		if junosHostNameUnrepresentable(ab, feedBound, s, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+// junosHostSideHasUnavailableEmptyDNS reports whether any token on a
+// junos-host address side reaches an untainted dns-name whose resolution is
+// currently unavailable with no usable prefixes (DNSLookupFailed or
+// DNSUnresolved, including stale-expired entries, #19445).
+func junosHostSideHasUnavailableEmptyDNS(ab *AddressBook, tokens []string) bool {
+	if ab == nil || len(tokens) == 0 {
+		return false
+	}
+	visited := make(map[string]bool)
+	var walk func(name string) bool
+	walk = func(name string) bool {
+		if name == "" || IsPolicyAddressWildcardKeyword(name) || visited[name] {
+			return false
+		}
+		visited[name] = true
+		if _, collision := ab.CollidingNames[name]; collision {
+			return false
+		}
+		if a, ok := ab.Addresses[name]; ok && a != nil {
+			return a.isUntaintedDNSOnly() && len(a.UsableValues()) == 0 && (a.DNSLookupFailed || a.DNSUnresolved)
+		}
+		if set, ok := ab.AddressSets[name]; ok && set != nil {
+			for _, m := range set.Addresses {
+				if walk(m) {
+					return true
+				}
+			}
+			for _, s := range set.AddressSets {
+				if walk(s) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, tok := range tokens {
+		if walk(tok) {
 			return true
 		}
 	}

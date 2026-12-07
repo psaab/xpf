@@ -239,21 +239,32 @@ func TestJunosHostProgramSurvivesDNSFailure16595(t *testing.T) {
 	a := cfg.Security.AddressBook.Addresses["bad-dns"]
 	a.Value = ""
 	a.DNSName = "bad.example.com"
-	// Simulate SERVFAIL with no current answer.
+	// Simulate SERVFAIL with no current answer (#16595/#19445): the static
+	// bad-host deny survives AND deny-dns is quarantined fail-closed (SrcAny
+	// DROP on both IPv4 and IPv6, mirroring #17722 userspace quarantine) rather
+	// than silently omitted fail-open.
 	a.DNSAddresses = nil
 	a.DNSLookupFailed = true
-	if got := residualRuleCount(cfg); got != 1 {
-		t.Fatalf("junos-host rules after SERVFAIL = %d, want 1 (static retained; dns entry match-none projects no rule)", got)
-	}
 	progs := BuildJunosHostPrograms(cfg)
 	if len(progs) != 1 {
 		t.Fatalf("programs = %d, want 1", len(progs))
 	}
-	// Successful-empty control: program is withdrawn (static gate unchanged).
-	a.DNSLookupFailed = false
-	if got := residualRuleCount(cfg); got != 0 {
-		t.Fatalf("successful-empty dns-name must keep the pre-#16595 gate (program withdrawn), got %d rules", got)
+	if got := residualRuleCount(cfg); got != 3 {
+		t.Fatalf("junos-host rules after SERVFAIL = %d, want 3 (1 static v4 + 2 quarantined fail-closed v4/v6 drops)", got)
 	}
+	// #19445: authoritative empty (NXDOMAIN / NODATA) omits only the empty DNS
+	// rule and preserves the sibling static junos-host deny.
+	a.DNSLookupFailed = false
+	if got := residualRuleCount(cfg); got != 1 {
+		t.Fatalf("authoritative-empty dns-name must preserve sibling static junos-host deny (#19445), got %d rules", got)
+	}
+	// Tainted-entry negative control: a tainted mixed form still withdraws the
+	// zone program (#18842).
+	a.UnimplementedForms = []string{"dns-name"}
+	if got := residualRuleCount(cfg); got != 0 {
+		t.Fatalf("tainted dns-name must withdraw the junos-host program, got %d rules", got)
+	}
+	a.UnimplementedForms = nil
 	// Stale-retained control: the dns rule renders alongside the static rule.
 	a.DNSLookupFailed = true
 	a.DNSAddresses = []string{"10.0.0.9/32"}

@@ -276,12 +276,19 @@ func TestJunosHostSiblingStaticSurvivesRuntimeEmptyDNS17721(t *testing.T) {
 			jhDeny("block-static", []string{"bad-net"}, []string{"any"}),
 		}},
 	}
-	// Successful empty answers without a family filter retain the existing
-	// fail-closed whole-program representability gate.
+	// #19445: authoritative empty answers without a family filter
+	// (NXDOMAIN / NODATA) must likewise preserve sibling static denies
+	// rather than withdrawing the zone's entire junos-host DENY program.
 	a.DNSFamily = ""
 	unfiltered := BuildJunosHostDenyProjection(cfg)
-	if len(unfiltered.Programs) != 1 || unfiltered.Programs[0].Representable {
-		t.Fatalf("unfiltered successful-empty DNS must remain unrepresentable: %+v", unfiltered.Programs)
+	if len(unfiltered.Programs) != 1 || !unfiltered.Programs[0].Representable {
+		t.Fatalf("authoritative unscoped-empty DNS must not withdraw the zone program (#19445): %+v", unfiltered.Programs)
+	}
+	if unfiltered.RenderedPolicyKeys[JunosHostZonePairPolicyKey("untrust", "block-dns")] {
+		t.Fatal("authoritative unscoped-empty DNS deny must not be marked rendered")
+	}
+	if !unfiltered.RenderedPolicyKeys[JunosHostZonePairPolicyKey("untrust", "block-static")] {
+		t.Fatal("sibling static deny must survive authoritative unscoped-empty DNS (#19445)")
 	}
 	a.DNSFamily = "ipv4-only"
 	proj := BuildJunosHostDenyProjection(cfg)

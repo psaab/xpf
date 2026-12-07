@@ -25,30 +25,74 @@ func allAddressTokensRepresentable(addrRepresentable func(tok string) bool, addr
 }
 
 // tokenResolvesViaDNSResolutionUnavailable reports whether a policy address
-// token is runtime-empty ONLY because a dns-name resolution is unavailable:
-// the name (or a member of its set closure) is a dns-name entry flagged
-// DNSLookupFailed or DNSUnresolved with no usable prefixes. A successful
-// lookup returning zero addresses, a tainted form, and an undefined name are
-// NOT this. A deny/reject or excluded-side rule uses the dedicated quarantine
-// marker so Rust can fail closed on that rule without refusing its siblings;
-// a positive permit still keeps the address match-none.
-func tokenResolvesViaDNSResolutionUnavailable(cfg *config.Config, tok string) bool {
+// token fails representability ONLY because at least one untainted dns-name
+// member in its closure has unavailable resolution (DNSLookupFailed or
+// DNSUnresolved with no usable prefixes), with no static failure and no
+// unready dynamic-feed binding in the closure. A stale answer retained by
+// stale-while-error already has usable prefixes (so addrRepresentable returns
+// true and DNSResolutionUnavailableOnly returns false). An authoritative
+// empty lookup, a tainted form, and an undefined name are NOT this. A
+// mixed static + unavailable-DNS address-set IS this (#19445), so expiring
+// one dns-name member triggers #17722 per-rule quarantine rather than
+// whole-snapshot __unsupported_address__ refusal.
+func tokenResolvesViaDNSResolutionUnavailable(cfg *config.Config, feedOverlay map[string][]string, tok string) bool {
 	if cfg == nil || cfg.Security.AddressBook == nil {
 		return false
 	}
-	if !cfg.Security.AddressBook.DNSResolutionUnavailableOnly(tok) {
-		return false
-	}
-	// The entry must currently contribute nothing; a stale answer retained
-	// by stale-while-error is concrete and takes the normal path.
 	ab := cfg.Security.AddressBook
 	if _, known := ab.Addresses[tok]; !known {
 		if _, isSet := ab.AddressSets[tok]; !isSet {
 			return false
 		}
 	}
-	v4, v6 := expandBookNameToCIDRs(cfg, nil, tok)
-	return len(v4) == 0 && len(v6) == 0
+	if !ab.DNSResolutionUnavailableOnly(tok) {
+		return false
+	}
+	if closureHasUnreadyFeedBinding(ab, feedOverlay, cfg.Security.DynamicAddress.AddressBindings, tok) {
+		return false
+	}
+	return true
+}
+
+// closureHasUnreadyFeedBinding reports whether tok's address-book closure
+// reaches any declared dynamic-address binding that is absent from feedOverlay
+// (unready feed, #5753). Such a closure must stay whole-snapshot fail-closed
+// rather than downgrading to per-rule DNS quarantine.
+func closureHasUnreadyFeedBinding(ab *config.AddressBook, feedOverlay map[string][]string, bindings map[string]*config.AddressBinding, tok string) bool {
+	if len(bindings) == 0 {
+		return false
+	}
+	visited := make(map[string]bool)
+	var walk func(name string) bool
+	walk = func(name string) bool {
+		if name == "" || visited[name] {
+			return false
+		}
+		visited[name] = true
+		feedName := dynamicAddressLookupName(name)
+		if bindings[feedName] != nil {
+			if _, ready := feedOverlay[feedName]; !ready {
+				return true
+			}
+		}
+		if ab == nil {
+			return false
+		}
+		if set := ab.AddressSets[name]; set != nil {
+			for _, m := range set.Addresses {
+				if walk(m) {
+					return true
+				}
+			}
+			for _, nested := range set.AddressSets {
+				if walk(nested) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(tok)
 }
 
 // ruleSideAddressTokens returns the tokens of one policy address side.
@@ -125,13 +169,13 @@ func nameRepresentable(ab *config.AddressBook, feedOverlay map[string][]string, 
 // unavailable (lookup failed or has not run yet), and at least one token does.
 // A side that is fully representable, or that fails for any static reason,
 // is not this.
-func sideDNSMatchNone(cfg *config.Config, addrRepresentable func(string) bool, addrs []string) bool {
+func sideDNSMatchNone(cfg *config.Config, feedOverlay map[string][]string, addrRepresentable func(string) bool, addrs []string) bool {
 	unavailable := false
 	for _, tok := range addrs {
 		if addrRepresentable(tok) {
 			continue
 		}
-		if !tokenResolvesViaDNSResolutionUnavailable(cfg, tok) {
+		if !tokenResolvesViaDNSResolutionUnavailable(cfg, feedOverlay, tok) {
 			return false
 		}
 		unavailable = true
@@ -275,17 +319,17 @@ func nameRepresentability(ab *config.AddressBook, feedOverlay map[string][]strin
 				return true, true, false
 			}
 		}
-		// #19252: a successful family-scoped DNS resolution with zero matching
-		// prefixes (e.g. ipv4-only against an AAAA-only answer, or ipv6-only
-		// against an A-only answer) is an authoritative match-none, NOT an
-		// unrepresentable address form. Its book row is intentionally empty
-		// (MatchNone in both families) and counts as concrete here, mirroring
-		// the #10014 fail-mode drop empty row above. Lookup failures and
-		// cold-cache unresolved entries stay (false, false) so #16595/#17722
+		// #19252/#19445: a successful DNS resolution with zero usable prefixes
+		// (authoritative NXDOMAIN/NODATA or family-scoped opposite-family
+		// filtering) is an authoritative match-none, NOT an unrepresentable
+		// address form. Its book row is intentionally empty (MatchNone in both
+		// families) and counts as concrete here, mirroring the #10014
+		// fail-mode drop empty row above. Lookup failures and cold-cache
+		// unresolved entries stay (false, false) so #16595/#17722
 		// DNS-unavailable handling and quarantine continue to own them, and
-		// unscoped successful-empty or tainted entries stay (false, false) so
-		// they still fail closed via __unsupported_address__.
-		if addr.HasSuccessfulFamilyEmptyDNS() {
+		// tainted entries stay (false, false) so they still fail closed via
+		// __unsupported_address__.
+		if addr.HasSuccessfulEmptyDNS() {
 			memo[name] = [2]bool{true, true}
 			return true, true, false
 		}

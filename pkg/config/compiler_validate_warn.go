@@ -386,21 +386,34 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 					"address-book %q: range-address %s, so this entry resolves to no usable address", name, entry.OversizedRange))
 				continue
 			}
-			if entry.isUntaintedDNSOnly() && len(entry.UsableValues()) == 0 {
-				switch {
-				case entry.DNSLookupFailed:
-					warnings = append(warnings, fmt.Sprintf(
-						"address-book %q: dns-name %q lookup failed and no last-good address is available; it will match nothing until DNS resolves",
-						name, entry.DNSName))
-				case entry.HasSuccessfulFamilyEmptyDNS():
-					warnings = append(warnings, fmt.Sprintf(
-						"address-book %q: dns-name %q resolved successfully but returned no usable addresses for %q; it will match nothing until DNS returns a usable address",
-						name, entry.DNSName, entry.DNSFamily))
-				default:
-					warnings = append(warnings, fmt.Sprintf(
-						"address-book %q: dns-name %q currently resolves to no addresses; it will match nothing until DNS resolves", name, entry.DNSName))
+			if entry.isUntaintedDNSOnly() {
+				usable := entry.UsableValues()
+				if len(usable) == 0 {
+					switch {
+					case entry.DNSLookupFailed:
+						warnings = append(warnings, fmt.Sprintf(
+							"address-book %q: dns-name %q lookup failed and no last-good address is available (never resolved or max-stale age expired); it will match nothing until DNS resolves",
+							name, entry.DNSName))
+					case entry.HasSuccessfulFamilyEmptyDNS():
+						warnings = append(warnings, fmt.Sprintf(
+							"address-book %q: dns-name %q resolved successfully but returned no usable addresses for %q; it will match nothing until DNS returns a usable address",
+							name, entry.DNSName, entry.DNSFamily))
+					case entry.HasSuccessfulEmptyDNS():
+						warnings = append(warnings, fmt.Sprintf(
+							"address-book %q: dns-name %q resolved authoritatively to no addresses (NXDOMAIN/NODATA); it will match nothing until DNS returns an address",
+							name, entry.DNSName))
+					default:
+						warnings = append(warnings, fmt.Sprintf(
+							"address-book %q: dns-name %q currently resolves to no addresses; it will match nothing until DNS resolves", name, entry.DNSName))
+					}
+					continue
 				}
-				continue
+				if entry.DNSLookupFailed {
+					warnings = append(warnings, fmt.Sprintf(
+						"address-book %q: dns-name %q lookup failed; retaining stale last-good addresses (%s) until DNS resolves or max-stale age (%s) expires",
+						name, entry.DNSName, strings.Join(usable, ", "), DNSMaxStaleAge))
+					continue
+				}
 			}
 			if entry.Value == "" && len(entry.ExpandedPrefixes) == 0 && entry.DNSName == "" {
 				warnings = append(warnings, fmt.Sprintf(
