@@ -70,6 +70,9 @@ pub(crate) use policy_revalidation::{
 #[path = "interface_nat_host_reply_19214_tests.rs"]
 mod interface_nat_host_reply_19214_tests;
 #[cfg(test)]
+#[path = "no_syn_check_in_tunnel_19462_tests.rs"]
+mod no_syn_check_in_tunnel_19462_tests;
+#[cfg(test)]
 #[path = "persistent_inbound_hold_16619_tests.rs"]
 mod persistent_inbound_hold_16619_tests;
 mod pmech_replay;
@@ -118,7 +121,7 @@ use transit_policy::{
 };
 use rx_telemetry::record_rx_descriptor_telemetry;
 use session_admission::{
-    AdmissionInput, TransitClassDrop, new_flow_session_limit_drop,
+    AdmissionInput, TransitClassDrop, new_flow_session_limit_drop, session_miss_is_tunnel,
     strict_syn_check_drops_new_flow_tunnel_with_payload, strict_syn_check_drops_pre_handshake_data,
     transit_admission_verdict, transit_class_verdict,
 };
@@ -6365,6 +6368,22 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // for every packet whose flags were actually read.
                         let tcp_flags_unknown =
                             crate::afxdp::icmp::meta_l4_flags_unknown(packet_frame, meta);
+                        // #19462: `no-syn-check-in-tunnel` applies to both
+                        // tunnel-decapped arrivals and mid-stream TCP misses
+                        // egressing into a tunnel (native GRE/WG, IPsec xfrmi,
+                        // or kernel-routed tunnel). Gate the predicate on the
+                        // knob and a non-SYN, non-closing TCP miss so the
+                        // default path pays zero extra checks or set lookups.
+                        let is_tunnel = worker_ctx.forwarding.tcp_no_syn_check_in_tunnel
+                            && syn_protocol == crate::ip_proto::PROTO_TCP
+                            && !tcp_flags_unknown
+                            && !crate::tcp_flags::is_closing(meta.tcp_flags)
+                            && !crate::tcp_flags::has_syn(meta.tcp_flags)
+                            && session_miss_is_tunnel(
+                                worker_ctx.forwarding,
+                                meta.meta_flags,
+                                &decision.resolution,
+                            );
                         if (matches!(
                             decision.resolution.disposition,
                             ForwardingDisposition::ForwardCandidate
@@ -6379,8 +6398,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             worker_ctx.forwarding.tcp_no_syn_check,
                             worker_ctx.forwarding.tcp_strict_syn_check,
                             worker_ctx.forwarding.tcp_no_syn_check_in_tunnel,
-                                    meta.meta_flags & crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG
-                                        != 0,
+                            is_tunnel,
                             tcp_payload_len(packet_frame, meta),
                                 )
                             {

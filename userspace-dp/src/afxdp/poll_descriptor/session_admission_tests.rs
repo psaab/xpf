@@ -563,6 +563,70 @@ mod tcp_syn_check_tests {
     }
 
     #[test]
+    fn session_miss_is_tunnel_covers_decap_and_all_tunnel_egresses_19462() {
+        let mut forwarding = ForwardingState::default();
+        forwarding.lladdrless_egress.insert(42);
+        forwarding.tunnel_interfaces.insert(55);
+
+        let plain_res = ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 24,
+            tx_ifindex: 24,
+            tunnel_endpoint_id: 0,
+            next_hop: None,
+            neighbor_mac: None,
+            src_mac: None,
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        };
+        assert!(
+            !session_miss_is_tunnel(&forwarding, 0, &plain_res),
+            "plain ingress -> plain egress must not be classified as tunnel"
+        );
+        assert!(
+            session_miss_is_tunnel(
+                &forwarding,
+                crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG,
+                &plain_res,
+            ),
+            "tunnel-decapped arrival -> plain egress must be classified as tunnel"
+        );
+
+        let mut native_tunnel_res = plain_res;
+        native_tunnel_res.tunnel_endpoint_id = 7;
+        assert!(
+            session_miss_is_tunnel(&forwarding, 0, &native_tunnel_res),
+            "plain ingress -> native GRE/WG tunnel egress (tunnel_endpoint_id != 0) must be classified as tunnel"
+        );
+
+        let mut ipsec_xfrmi_res = plain_res;
+        ipsec_xfrmi_res.disposition = ForwardingDisposition::MissingNeighbor;
+        ipsec_xfrmi_res.egress_ifindex = 42;
+        assert!(
+            session_miss_is_tunnel(&forwarding, 0, &ipsec_xfrmi_res),
+            "plain ingress -> IPsec xfrmi egress (lladdrless_egress) must be classified as tunnel"
+        );
+
+        let mut kernel_tunnel_res = plain_res;
+        kernel_tunnel_res.egress_ifindex = 55;
+        assert!(
+            session_miss_is_tunnel(&forwarding, 0, &kernel_tunnel_res),
+            "plain ingress -> kernel-routed tunnel egress (tunnel_interfaces) must be classified as tunnel"
+        );
+
+        let mut zero_egress_res = plain_res;
+        zero_egress_res.egress_ifindex = 0;
+        assert!(
+            !session_miss_is_tunnel(&forwarding, 0, &zero_egress_res),
+            "zero egress_ifindex without decap flag or endpoint id must fail closed"
+        );
+    }
+
+    #[test]
     fn rst_seq_validation_in_window_vs_blind_15753() {
         use crate::session::SeqVerdict;
         let mut table = SessionTable::new();

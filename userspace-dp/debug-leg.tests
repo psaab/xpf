@@ -1364,6 +1364,7 @@ xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::predicate_drops_every_non_syn_tcp_miss_by_default
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::rst_for_existing_session_is_unaffected
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::rst_seq_validation_in_window_vs_blind_15753
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::session_miss_is_tunnel_covers_decap_and_all_tunnel_egresses_19462
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::tunnel_no_syn_check_admits_only_tunnel_midstream_15753
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tiny_frag_flags_unknown_tests_16007::unknown_flags_drop_in_all_modes_16007
 xpf-userspace-dp	afxdp::poll_descriptor::session_hit_authority::tests::a_packet_from_another_zone_is_foreign_9519

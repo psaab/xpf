@@ -237,6 +237,41 @@ pub(super) fn strict_syn_check_drops_new_flow_with_payload(
     )
 }
 
+/// #19462: whether a transit session-MISS belongs to tunneled traffic for
+/// `security flow tcp-session no-syn-check-in-tunnel`:
+/// - tunnel-decapped ingress (`TUNNEL_DECAP_INGRESS_FLAG`: native GRE/WG decap),
+/// - native tunnel egress (`resolution.tunnel_endpoint_id != 0`: native GRE/WG),
+/// - IPsec XFRM (`lladdrless_egress`, `secure_tunnel == true`) or kernel-routed
+///   tunnel (`tunnel_interfaces`, `iface.tunnel == true`) egress.
+///
+/// The fast path (`TUNNEL_DECAP_INGRESS_FLAG` / `tunnel_endpoint_id != 0`) uses
+/// only register/L1 fields already loaded at the call site; the set lookups run
+/// only when those are clear and the caller has already gated on
+/// `tcp_no_syn_check_in_tunnel` and a non-SYN, non-closing TCP miss.
+#[inline]
+pub(super) fn session_miss_is_tunnel(
+    forwarding: &ForwardingState,
+    meta_flags: u8,
+    resolution: &ForwardingResolution,
+) -> bool {
+    if (meta_flags & crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG) != 0
+        || resolution.tunnel_endpoint_id != 0
+    {
+        return true;
+    }
+    if resolution.egress_ifindex <= 0 {
+        return false;
+    }
+    (!forwarding.lladdrless_egress.is_empty()
+        && forwarding
+            .lladdrless_egress
+            .contains(&resolution.egress_ifindex))
+        || (!forwarding.tunnel_interfaces.is_empty()
+            && forwarding
+                .tunnel_interfaces
+                .contains(&resolution.egress_ifindex))
+}
+
 /// #16479: payload-aware tunnel variant — the production MISS gate.
 #[inline]
 pub(super) fn strict_syn_check_drops_new_flow_tunnel_with_payload(

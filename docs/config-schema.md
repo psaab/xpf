@@ -15828,7 +15828,12 @@ the value sits in a single typed slot:
     keys decode false, and
     the protocol-v34 exact-version gate rejects a v33 helper that would ignore
     an explicitly configured selector. #15753 enforces the remaining
-    knobs: `no-syn-check-in-tunnel` admits tunnel-decapped mid-stream TCP,
+    knobs: `no-syn-check-in-tunnel` admits mid-stream TCP misses for tunneled
+    traffic in both directions — tunnel-decapped arrivals
+    (`TUNNEL_DECAP_INGRESS_FLAG`) and plain-ingress flows egressing into a
+    tunnel (#19462: native GRE/WireGuard endpoints, IPsec `st0.*` xfrmi, and
+    kernel-routed tunnel interfaces; non-tunnel traffic stays SYN-first and
+    still triggers ingress zone `tcp-rst` on drop),
     `rst-invalidate-session` drives immediate RST teardown (opt-in;
     default off per the HA stray-RST rationale in tx_cancel.rs), and
     sequence tracking validates closing seq by default — RST requires
