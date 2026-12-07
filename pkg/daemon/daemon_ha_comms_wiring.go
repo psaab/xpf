@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -298,15 +299,36 @@ func (d *Daemon) handleConfigSyncWithProvenance(
 		}
 	}
 
+	quarantined := false
 	if !peerAuthenticated {
 		tree, errs := config.NewParser(configText).Parse()
 		if len(errs) != 0 {
 			return fmt.Errorf("sync config parse error: %v", errs[0])
 		}
-		config.QuarantineUntrustedEventPlantClasses(tree)
+		quarantined = config.QuarantineUntrustedEventPlantClasses(tree)
 		configText = tree.Format()
 	}
-	return d.handleConfigSyncWithAncestry(configText, ancestry, peerAuthenticated)
+	err := d.handleConfigSyncWithAncestry(configText, ancestry, peerAuthenticated)
+	if !quarantined {
+		return err
+	}
+	// #19452: super-user event-policy plant-class markers were stripped from
+	// this unauthenticated push. Keep the stripped config active locally so
+	// firewall policy and any introduced control-link key take effect, but
+	// signal quarantine so configApplyLoop withholds syncMsgConfigApplyAck and
+	// pins lastAppliedConfigGen until an authenticated push restores the full
+	// authentic tree.
+	var pending *cluster.ConfigApplyPendingError
+	if errors.As(err, &pending) {
+		return &cluster.ConfigApplyPendingError{
+			Completion:   pending.Completion,
+			PostApplyErr: cluster.ErrConfigSyncQuarantined,
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return cluster.ErrConfigSyncQuarantined
 }
 
 // wireSessionSyncConfigCallbacks wires the config-sync receive and
@@ -347,6 +369,16 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	ss.OnPeerCapabilitiesChanged = func() {
 		d.invalidateConfigSyncPushedKeepWireGen()
 		d.reconcileConfigSyncToPeer("peer capabilities learned")
+	}
+	// #19452: when an established unauthenticated stream promotes in place to
+	// authenticated (#6628), re-push any unacknowledged config generation over
+	// the now-authenticated connection so a standby that quarantined super-user
+	// event-policy plant-class markers restores full authority and ACKs promptly.
+	ss.OnConnectionAuthUpgraded = func() {
+		if d.getSessionSync() != ss {
+			return
+		}
+		d.repushAfterConnectionAuthUpgrade(ss)
 	}
 
 	// #6387: surface a persistent config-sync APPLY failure as a

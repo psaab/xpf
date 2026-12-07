@@ -392,12 +392,24 @@ func (s *SessionSync) handleConfigKeyExchange(conn net.Conn, payload []byte) boo
 // no handshake secret exists). The frame keys themselves are never used
 // directly as an AEAD key; HKDF with a purpose-bound info string keeps
 // the config key cryptographically separate from the frame MAC keys.
-func configKeyFromHandshake(conn net.Conn) []byte {
+func (s *SessionSync) configKeyFromHandshake(conn net.Conn) []byte {
 	ac, ok := conn.(*authConn)
-	if !ok || !ac.authed() {
+	if !ok || ac == nil {
 		return nil
 	}
-	lo, hi := ac.writeKey, ac.readKey
+	// Snapshot directional keys under writeMu, the lock serializing every
+	// in-place #6628 upgrade/rotation write to ac.writeKey and ac.readKey.
+	s.writeMu.Lock()
+	var writeKey, readKey []byte
+	if ac.authed() {
+		writeKey = append([]byte(nil), ac.writeKey...)
+		readKey = append([]byte(nil), ac.readKey...)
+	}
+	s.writeMu.Unlock()
+	if len(writeKey) == 0 || len(readKey) == 0 {
+		return nil
+	}
+	lo, hi := writeKey, readKey
 	if string(lo) > string(hi) {
 		lo, hi = hi, lo
 	}
@@ -426,7 +438,7 @@ func configKeyFromHandshake(conn net.Conn) []byte {
 // frames). Only unauthenticated (legacy/unkeyed) connections take the
 // exchange-plus-timeout path below.
 func (s *SessionSync) awaitConfigKey(conn net.Conn) []byte {
-	if key := configKeyFromHandshake(conn); key != nil {
+	if key := s.configKeyFromHandshake(conn); key != nil {
 		return key
 	}
 	c := s.configCryptoForConn(conn)

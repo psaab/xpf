@@ -834,9 +834,26 @@ func (s *SessionSync) handleAuthUpgradeProof(conn net.Conn, payload []byte) bool
 
 	var desyncReason string
 	var desyncErr error
+	// #19452: registered before writeMu.Unlock so post-lock teardown (#19450)
+	// and unauthenticated -> authenticated upgrade notifications run only
+	// after writeMu is released. Disconnect runs first so a desynced conn is
+	// no longer writableConnLocked() and never triggers OnConnectionAuthUpgraded.
+	var upgraded bool
 	defer func() {
 		if desyncErr != nil {
 			s.disconnectIfWriteDesynced(ac, desyncReason, desyncErr)
+		}
+		if !upgraded {
+			return
+		}
+		s.mu.Lock()
+		isActive := s.writableConnLocked() == conn
+		s.mu.Unlock()
+		if !isActive {
+			return
+		}
+		if cb := s.OnConnectionAuthUpgraded; cb != nil {
+			go cb()
 		}
 	}()
 	s.writeMu.Lock()
@@ -908,6 +925,7 @@ func (s *SessionSync) handleAuthUpgradeProof(conn net.Conn, payload []byte) bool
 	// they differ, the connection really is authenticated under a retired key
 	// and the level-triggered reconciler must be able to see that and start a
 	// fresh round; stamping the live key here would make it look current.
+	upgraded = len(ac.authPSK) == 0 && len(st.forPSK) > 0
 	accepted := s.authAcceptedKeys()
 	s.recordAuthUpgradeCompleteLocked(ac, st.forPSK, accepted)
 	slog.Info("cluster sync: in-place auth upgrade complete — this connection is now "+
@@ -955,9 +973,26 @@ func (s *SessionSync) handleAuthUpgradeConfirm(conn net.Conn, payload []byte) bo
 		return false
 	}
 	var desyncErr error
+	// #19452: registered before writeMu.Unlock so post-lock teardown (#19450)
+	// and unauthenticated -> authenticated upgrade notifications run only
+	// after writeMu is released. Disconnect runs first so a desynced conn is
+	// no longer writableConnLocked() and never triggers OnConnectionAuthUpgraded.
+	var upgraded bool
 	defer func() {
 		if desyncErr != nil {
 			s.disconnectIfWriteDesynced(ac, "auth upgrade deferred request write failed", desyncErr)
+		}
+		if !upgraded {
+			return
+		}
+		s.mu.Lock()
+		isActive := s.writableConnLocked() == conn
+		s.mu.Unlock()
+		if !isActive {
+			return
+		}
+		if cb := s.OnConnectionAuthUpgraded; cb != nil {
+			go cb()
 		}
 	}()
 	s.writeMu.Lock()
@@ -985,6 +1020,7 @@ func (s *SessionSync) handleAuthUpgradeConfirm(conn net.Conn, payload []byte) bo
 	ac.readKey = st.keys.readKey
 	st.readDone = true
 	if st.writeDone {
+		upgraded = len(ac.authPSK) == 0 && len(st.forPSK) > 0
 		accepted := s.authAcceptedKeys()
 		s.recordAuthUpgradeCompleteLocked(ac, st.forPSK, accepted)
 	}

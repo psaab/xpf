@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -389,5 +390,139 @@ func TestNestedPolicyIsStamped14142(t *testing.T) {
 	StampChangedEventPlantClasses(before, after, "mallory")
 	if pol := compiledPlantClass9984(t, after); pol.PlantClass != "" {
 		t.Fatalf("nested legacy laundering persisted PlantClass=%q, want empty quarantine marker", pol.PlantClass)
+	}
+}
+
+func TestQuarantineUntrustedEventPlantClassesReturnValue19452(t *testing.T) {
+	cases := []struct {
+		name            string
+		source          string
+		wantQuarantined bool
+		wantClasses     map[string]string
+		wantNoPlantText bool
+	}{
+		{
+			name:            "no event-options",
+			source:          `system { host-name plain; }`,
+			wantQuarantined: false,
+		},
+		{
+			name: "non-superuser plant-class untouched",
+			source: `event-options {
+    policy p {
+        plant-class operator;
+        then { change-configuration { commands "set system host-name x"; } }
+    }
+}`,
+			wantQuarantined: false,
+			wantClasses:     map[string]string{"p": "operator"},
+		},
+		{
+			name: "unmarked legacy policy untouched",
+			source: `event-options {
+    policy p {
+        then { change-configuration { commands "set system host-name x"; } }
+    }
+}`,
+			wantQuarantined: false,
+			wantClasses:     map[string]string{"p": ""},
+		},
+		{
+			name: "superuser policy stripped",
+			source: `event-options {
+    policy p {
+        plant-class super-user;
+        then { change-configuration { commands "set system host-name x"; } }
+    }
+}`,
+			wantQuarantined: true,
+			wantClasses:     map[string]string{"p": ""},
+		},
+		{
+			name: "nested superuser policy stripped",
+			source: `event-options {
+    policy {
+        p {
+            plant-class super-user;
+            then { change-configuration { commands "set system host-name x"; } }
+        }
+    }
+}`,
+			wantQuarantined: true,
+			wantClasses:     map[string]string{"p": ""},
+		},
+		{
+			name: "apply-groups superuser policy stripped",
+			source: `groups {
+    g {
+        event-options {
+            policy p {
+                plant-class super-user;
+                then { change-configuration { commands "set system host-name x"; } }
+            }
+        }
+    }
+}
+apply-groups g;`,
+			wantQuarantined: true,
+			wantClasses:     map[string]string{"p": ""},
+		},
+		{
+			name: "inactive superuser policy stripped",
+			source: `event-options {
+    inactive: policy p {
+        plant-class super-user;
+        then { change-configuration { commands "set system host-name x"; } }
+    }
+}`,
+			wantQuarantined: true,
+			wantNoPlantText: true,
+		},
+		{
+			name: "mixed two-policy tree strips superuser and keeps operator",
+			source: `event-options {
+    policy p1 {
+        plant-class super-user;
+        then { change-configuration { commands "set system host-name a"; } }
+    }
+    policy p2 {
+        plant-class operator;
+        then { change-configuration { commands "set system host-name b"; } }
+    }
+}`,
+			wantQuarantined: true,
+			wantClasses:     map[string]string{"p1": "", "p2": "operator"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree, errs := NewParser(tc.source).Parse()
+			if len(errs) != 0 {
+				t.Fatalf("parse: %v", errs)
+			}
+			got := QuarantineUntrustedEventPlantClasses(tree)
+			if got != tc.wantQuarantined {
+				t.Fatalf("QuarantineUntrustedEventPlantClasses() = %v, want %v", got, tc.wantQuarantined)
+			}
+			if tc.wantNoPlantText && strings.Contains(tree.Format(), "plant-class") {
+				t.Fatalf("quarantined tree still contains plant-class:\n%s", tree.Format())
+			}
+			if len(tc.wantClasses) > 0 {
+				compiled, err := CompileConfigLenient(tree)
+				if err != nil {
+					t.Fatalf("CompileConfigLenient: %v", err)
+				}
+				gotMap := make(map[string]string, len(compiled.EventOptions))
+				for _, pol := range compiled.EventOptions {
+					gotMap[pol.Name] = pol.PlantClass
+				}
+				for name, want := range tc.wantClasses {
+					if gotClass, ok := gotMap[name]; !ok || gotClass != want {
+						t.Fatalf("policy %q PlantClass = (%q, ok=%v), want %q", name, gotClass, ok, want)
+					}
+				}
+			}
+		})
 	}
 }

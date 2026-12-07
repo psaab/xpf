@@ -490,9 +490,11 @@ func setEventPlantClass9984(tree *ConfigTree, name, class string) {
 }
 
 // QuarantineUntrustedEventPlantClasses clears super-user attribution from
-// untrusted synchronized event policies. It leaves commands intact but removes
-// their fire-time authority; the engine then quarantines the empty marker.
-func QuarantineUntrustedEventPlantClasses(tree *ConfigTree) {
+// untrusted synchronized event policies and reports whether any marker was
+// stripped. It leaves commands intact but removes their fire-time authority;
+// the engine then quarantines the empty marker.
+func QuarantineUntrustedEventPlantClasses(tree *ConfigTree) bool {
+	quarantined := false
 	for _, policies := range eventPolicyNodes9984(tree) {
 		hasSuperuserMarker := false
 		for _, policy := range policies {
@@ -512,6 +514,8 @@ func QuarantineUntrustedEventPlantClasses(tree *ConfigTree) {
 		}
 		if hasSuperuserMarker {
 			clearEventPlantClassNodes9984(policies)
+			quarantined = true
 		}
 	}
+	return quarantined
 }

@@ -18,6 +18,11 @@ import (
 // The wait is bounded by the config-apply grace; expiry follows the NACK path.
 type ConfigApplyPendingError struct {
 	Completion <-chan error
+	// PostApplyErr, when non-nil, replaces a nil Completion outcome (for
+	// example ErrConfigSyncQuarantined when deferred userspace publication
+	// succeeds for a quarantined unauthenticated config, #19452). A real
+	// Completion error or wait timeout still takes precedence.
+	PostApplyErr error
 }
 
 func (e *ConfigApplyPendingError) Error() string {
@@ -735,6 +740,16 @@ func (s *SessionSync) recordAppliedConfigGen(gen uint64) {
 // authority (#18610).
 var ErrConfigSyncRejectedAuthority = errors.New("config sync rejected: this node is RG0 primary")
 
+// ErrConfigSyncQuarantined is the error a config-received callback returns
+// when an unauthenticated peer config was applied locally after stripping
+// untrusted super-user event-policy plant-class markers (#10870, #19452).
+// The stripped config is active on the standby so firewall policy and any
+// introduced control-link authentication-key take effect, but configApplyLoop
+// withholds syncMsgConfigApplyAck, keeps lastAppliedConfigGen pinned, and
+// does not supersede local send debt until an authenticated push applies the
+// full authentic tree.
+var ErrConfigSyncQuarantined = errors.New("config sync quarantined: unauthenticated super-user event-policy plant-class stripped")
+
 // localConfigAuthority reports whether this node is the RG0 config authority
 // now (IsPrimaryFn; false when unwired). Sampled at config receive onto the
 // apply item and at readiness snapshot (#18610).
@@ -943,6 +958,9 @@ func (s *SessionSync) configApplyLoop(ctx context.Context) {
 						s.endConfigApply()
 						return
 					case applyErr = <-pending.Completion:
+						if applyErr == nil && pending.PostApplyErr != nil {
+							applyErr = pending.PostApplyErr
+						}
 					case <-waitTimer.C:
 						applyErr = errors.New("timed out waiting for deferred config publication")
 					}
@@ -956,6 +974,28 @@ func (s *SessionSync) configApplyLoop(ctx context.Context) {
 				s.stats.ConfigsDeadIncarnationDropped.Add(1)
 				slog.Warn("cluster sync: dropping config from a replaced peer boot incarnation after deferred publication wait",
 					"incoming_gen", item.gen, "size", len(item.text))
+				s.endConfigApply()
+				continue
+			}
+			if errors.Is(applyErr, ErrConfigSyncQuarantined) {
+				// #19452: the unauthenticated config applied locally with
+				// super-user event-policy plant-class markers stripped (#10870).
+				// Withhold the apply ACK, keep lastAppliedConfigGen pinned, and
+				// leave local send debt untouched so:
+				//   - the primary retains its #9530/#15212 unshared-commit mark
+				//     and PeerConfigStale gate (a role flip cannot silently
+				//     back-propagate the stripped tree over the authentic one);
+				//   - this standby stays ConfigStale (refusing manual promotion)
+				//     and remains eligible to re-apply the same wire generation
+				//     once the link authenticates (#6628) instead of taking the
+				//     #18521 duplicate re-ACK fast path;
+				//   - no NACK is emitted so unkeyed grace does not churn fresh
+				//     wire generations every 30s; the sender's #18521 overdue-ACK
+				//     re-push and #6628 OnConnectionAuthUpgraded hook re-deliver
+				//     the config once authenticated.
+				slog.Debug("cluster sync: config applied in quarantined posture — withholding ACK and retaining prior high-water until authenticated re-push (#19452)",
+					"incoming_gen", item.gen, "last_applied_gen", s.lastAppliedConfigGen.Load(), "size", len(item.text))
+				s.noteConfigApplyFailure(applyErr)
 				s.endConfigApply()
 				continue
 			}

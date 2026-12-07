@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -33,8 +34,8 @@ func TestConfigSyncBindsSuperuserPlantClassToPeerAuthentication10870(t *testing.
 	)
 	peerConfig := renderSyncedConfigText(t, lines...)
 
-	if err := ss.OnConfigReceivedWithProvenance(peerConfig, nil, false); err != nil {
-		t.Fatalf("unauthenticated peer config sync: %v", err)
+	if err := ss.OnConfigReceivedWithProvenance(peerConfig, nil, false); !errors.Is(err, cluster.ErrConfigSyncQuarantined) {
+		t.Fatalf("unauthenticated peer config sync = %v, want %v", err, cluster.ErrConfigSyncQuarantined)
 	}
 	cfg := store.ActiveConfig()
 	if cfg == nil || len(cfg.EventOptions) != 1 {

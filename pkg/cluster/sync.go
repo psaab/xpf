@@ -1204,6 +1204,13 @@ type SessionSync struct {
 	// decoded. Callers use it to re-arm capability-gated sidecars that may have
 	// been queued before discovery.
 	OnPeerCapabilitiesChanged func()
+	// OnConnectionAuthUpgraded fires when an established unauthenticated
+	// session-sync connection completes an in-place #6628 authentication
+	// upgrade into an authenticated posture. Key rotations on connections that
+	// were already authenticated do not fire it. Callers use it to re-push any
+	// unacknowledged config generation over the newly authenticated stream
+	// (#19452).
+	OnConnectionAuthUpgraded func()
 	// OnConfigReceivedWithAncestry is the additive callback for config payloads
 	// carrying rename provenance. It is preferred over the legacy text-only
 	// callback; OnConfigReceivedWithProvenance takes precedence when wired.

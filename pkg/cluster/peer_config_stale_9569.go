@@ -182,6 +182,23 @@ func (s *SessionSync) PeerAppliedConfigGen() uint64 {
 	return s.peerAppliedConfigGen.Load()
 }
 
+// PendingPeerConfigAckGen returns the newest config generation this node sent
+// that the peer has not yet positively acknowledged (and has not been
+// superseded by applying a peer config), or 0 when no ACK is owed (#19452).
+func (s *SessionSync) PendingPeerConfigAckGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	debt := s.configApplyDebtSnapshot16756()
+	if debt.generation == 0 || debt.supersededByPeer {
+		return 0
+	}
+	if s.peerAppliedConfigGen.Load() >= debt.generation {
+		return 0
+	}
+	return debt.generation
+}
+
 // PeerConfigAckOverdue reports whether a CONNECTED, ACK-capable peer has gone
 // longer than after without positively acknowledging the newest config
 // generation this node sent (#18521). The stale-config gate is otherwise

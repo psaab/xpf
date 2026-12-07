@@ -1176,6 +1176,33 @@ func (d *Daemon) resendPushedConfig(ss *cluster.SessionSync, debtGen uint64) boo
 	return ss.QueueConfigWithAncestryAtGeneration(text, ancestry, wireGen)
 }
 
+// repushAfterConnectionAuthUpgrade re-pushes an unacknowledged config
+// generation immediately after an unauthenticated session-sync stream promotes
+// in place to authenticated (#6628, #19452). A standby that received the
+// key-introducing push while unauthenticated had to strip super-user
+// event-policy plant-class markers and withhold its apply ACK; re-sending over
+// the newly authenticated stream restores full authority and converges without
+// waiting for the periodic reconcile tick or a reconnect.
+func (d *Daemon) repushAfterConnectionAuthUpgrade(ss *cluster.SessionSync) {
+	if ss == nil || !rg0ConfigSyncAuthority(d.cluster) {
+		return
+	}
+	stale, _ := ss.PeerConfigStale()
+	if !stale {
+		return
+	}
+	if debtGen := ss.PendingPeerConfigAckGen(); debtGen != 0 && d.resendPushedConfig(ss, debtGen) {
+		slog.Info("cluster: re-sent unacknowledged config generation after in-place connection auth upgrade (#19452)",
+			"gen", debtGen)
+		return
+	}
+	if d.getSessionSync() != ss {
+		return
+	}
+	d.invalidateConfigSyncPushedKeepWireGen()
+	d.reconcileConfigSyncToPeer("connection auth upgraded")
+}
+
 // errConfigSyncRejectedPrimary is returned by handleConfigSync when this node
 // believes it is the RG0 primary (config authority) and therefore refuses the
 // peer's config. It is NOT an apply failure per se, but the config was not

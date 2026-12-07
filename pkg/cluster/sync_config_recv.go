@@ -147,7 +147,7 @@ func (s *SessionSync) handleConfigEncrypted(conn net.Conn, payload []byte) bool 
 	// one implementation rather than two kept in agreement.
 	// #15041: authenticated connections derive the key from the
 	// handshake secret; unauthenticated ones use the ephemeral key.
-	key := configKeyFromHandshake(conn)
+	key := s.configKeyFromHandshake(conn)
 	if key == nil {
 		key = s.configKeyForConn(conn)
 	}
