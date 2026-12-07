@@ -429,20 +429,28 @@ func (d *Daemon) wireSessionSyncPeerCallbacks(ss *cluster.SessionSync) {
 		}
 		// Revalidate under the publication lock and retain it through the
 		// daemon-wide mutations; the optimistic check above can race replacement.
-		d.clusterCommsMu.Lock()
-		if d.sessionSync != ss {
-			d.clusterCommsMu.Unlock()
-			slog.Info("cluster: ignoring a peer callback from a replaced session-sync instance (#18521)",
-				"callback", "OnBulkSyncReceived")
-			return
+		observeIncarnation := false
+		func() {
+			d.clusterCommsMu.Lock()
+			defer d.clusterCommsMu.Unlock()
+			if d.sessionSync != ss {
+				slog.Info("cluster: ignoring a peer callback from a replaced session-sync instance (#18521)",
+					"callback", "OnBulkSyncReceived")
+				return
+			}
+			if hook := d.peerCallbackAfterSupersededForTest; hook != nil {
+				hook("OnBulkSyncReceivedLocked")
+			}
+			d.cluster.RecordEvent(cluster.EventColdSync, -1, "Bulk sync completed")
+			slog.Info("cluster: session sync complete, releasing VRRP hold")
+			d.onSessionSyncBulkReceived()
+			observeIncarnation = true
+		}()
+		if observeIncarnation {
+			// #19489: observe peer boot incarnation outside clusterCommsMu so a
+			// rebooted peer can rotate its pinned fabric peer MAC promptly.
+			d.observeFabricPeerIncarnation()
 		}
-		defer d.clusterCommsMu.Unlock()
-		if hook := d.peerCallbackAfterSupersededForTest; hook != nil {
-			hook("OnBulkSyncReceivedLocked")
-		}
-		d.cluster.RecordEvent(cluster.EventColdSync, -1, "Bulk sync completed")
-		slog.Info("cluster: session sync complete, releasing VRRP hold")
-		d.onSessionSyncBulkReceived()
 	}
 	ss.OnSessionInventoryBulkReceived = func(generation, requestToken uint64) {
 		if d.getSessionSync() != ss {
@@ -935,6 +943,7 @@ func (d *Daemon) startFabricForwardingLoops(
 	if epoch == nil {
 		return
 	}
+	d.seedFabricMemberSigs(commsGen, cc)
 	go d.populateFabricFwdSlot(commsCtx, epoch, 0,
 		fabParent, fabOverlay, cc.FabricPeerAddress, fabRefreshChans[0])
 	if hasFab1 {

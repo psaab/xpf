@@ -1144,8 +1144,11 @@ func TestRefreshFabricFwdWakesRealPopulateLoopProbesOnce17060(t *testing.T) {
 	mu.Lock()
 	initialScans := neighScans
 	mu.Unlock()
-	if initialScans != 2 {
-		t.Fatalf("initial probe + refresh neighbor scans=%d, want 2", initialScans)
+	// #19489: refreshFabricFwdSlot scans both overlay and parent interfaces so
+	// competing MACs or a reachable pinned MAC on parent cannot hide behind the
+	// overlay entry (1 probe check + 2 refresh scans = 3 per cycle).
+	if initialScans != 3 {
+		t.Fatalf("initial probe + refresh neighbor scans=%d, want 3", initialScans)
 	}
 
 	d.RefreshFabricFwd()
@@ -1153,8 +1156,8 @@ func TestRefreshFabricFwdWakesRealPopulateLoopProbesOnce17060(t *testing.T) {
 	mu.Lock()
 	totalScans := neighScans
 	mu.Unlock()
-	if totalScans != 4 {
-		t.Fatalf("initial + event probe/refresh neighbor scans=%d, want 4 (one probe consumed once)",
+	if totalScans != 6 {
+		t.Fatalf("initial + event probe/refresh neighbor scans=%d, want 6 (one probe consumed once)",
 			totalScans)
 	}
 	d.fabricMu.RLock()

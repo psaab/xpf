@@ -684,3 +684,7 @@ mod tests_doc_attachment_17234;
 #[cfg(test)]
 #[path = "tests_linkdown_static_fallback_19229.rs"]
 mod tests_linkdown_static_fallback_19229;
+// #19489: pinned fabric peer fail-closed guard against unpinned neighbor fallback.
+#[cfg(test)]
+#[path = "tests_fabric_pin_19489.rs"]
+mod tests_fabric_pin_19489;

@@ -1788,6 +1788,7 @@ fn build_forwarding_state_uses_fabric_snapshot_macs_without_parent_interface() {
         peer_address: "10.99.13.2".to_string(),
         local_mac: "02:bf:72:ff:00:01".to_string(),
         peer_mac: "00:aa:bb:cc:dd:ee".to_string(),
+        peer_mac_pinned: false,
         up: true,
         link_authenticated: false,
     }];
@@ -9542,6 +9543,7 @@ fn fabric_snapshot_template() -> FabricSnapshot {
         peer_address: "10.99.13.2".into(),
         local_mac: "02:bf:72:ff:00:01".into(),
         peer_mac: "00:aa:bb:cc:dd:ee".into(),
+        peer_mac_pinned: false,
         up: true,
         link_authenticated: false,
     }

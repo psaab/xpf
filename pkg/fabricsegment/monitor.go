@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -38,9 +39,20 @@ type Monitor struct {
 	transition func(Link, bool, string) // alarm edges; logTransition in production
 	// wait sleeps out a restart delay, ticking the tracker; false if ctx
 	// ended first. waitTicking in production; tests use a fake clock.
-	wait    func(ctx context.Context, tracker *Tracker, d time.Duration) bool
-	running map[string]*monitored   // by Link.key()
-	unarmed map[string]*unarmedLink // configured links not armed, by Link.Name (#19554)
+	wait             func(ctx context.Context, tracker *Tracker, d time.Duration) bool
+	running          map[string]*monitored       // by Link.key()
+	unarmed          map[string]*unarmedLink     // configured links not armed, by Link.Name (#19554)
+	pendingConflicts map[string]*pendingConflict // conflicts observed before link armed, by Parent (#19489)
+}
+
+type pendingConflict struct {
+	parent       string
+	peerIP       string
+	pinnedMAC    net.HardwareAddr
+	sources      map[string]*sourceRecord
+	overflow     uint64
+	overflowLast time.Time
+	loggedRaise  bool
 }
 
 type monitored struct {
@@ -66,14 +78,15 @@ type unarmedLink struct {
 // NewMonitor returns a monitor that starts samplers with sample.
 func NewMonitor(sample sampleFunc) *Monitor {
 	return &Monitor{
-		sample:     sample,
-		now:        time.Now,
-		backoffMin: restartBackoffMin,
-		backoffMax: restartBackoffMax,
-		transition: logTransition,
-		wait:       waitTicking,
-		running:    map[string]*monitored{},
-		unarmed:    map[string]*unarmedLink{},
+		sample:           sample,
+		now:              time.Now,
+		backoffMin:       restartBackoffMin,
+		backoffMax:       restartBackoffMax,
+		transition:       logTransition,
+		wait:             waitTicking,
+		running:          map[string]*monitored{},
+		unarmed:          map[string]*unarmedLink{},
+		pendingConflicts: map[string]*pendingConflict{},
 	}
 }
 
@@ -227,7 +240,14 @@ func (m *Monitor) Update(links []Link) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		mon := &monitored{link: link, tracker: NewTracker(link, m.transition), cancel: cancel}
+		tr := NewTracker(link, m.transition)
+		if pc, ok := m.pendingConflicts[link.Parent]; ok {
+			delete(m.pendingConflicts, link.Parent)
+			if !validMAC(pc.pinnedMAC) || macEqual(pc.pinnedMAC, link.PeerMAC) {
+				tr.mergePendingConflict(pc.peerIP, pc.sources, pc.overflow, pc.overflowLast, now)
+			}
+		}
+		mon := &monitored{link: link, tracker: tr, cancel: cancel}
 		m.running[key] = mon
 		if m.sample != nil {
 			go m.supervise(ctx, mon)
@@ -246,6 +266,28 @@ func (m *Monitor) Update(links []Link) {
 		nextUnarmed[name] = &unarmedLink{link: link, since: since, why: why}
 	}
 	m.unarmed = nextUnarmed
+	// #19489: clear pending conflicts on full stop/removal or when a parent is
+	// no longer configured/unarmed.
+	if len(links) == 0 {
+		m.pendingConflicts = map[string]*pendingConflict{}
+	} else if len(m.pendingConflicts) > 0 {
+		configuredParents := map[string]struct{}{}
+		for _, mon := range m.running {
+			if mon.link.Parent != "" {
+				configuredParents[mon.link.Parent] = struct{}{}
+			}
+		}
+		for _, u := range m.unarmed {
+			if u.link.Parent != "" {
+				configuredParents[u.link.Parent] = struct{}{}
+			}
+		}
+		for parent := range m.pendingConflicts {
+			if _, ok := configuredParents[parent]; !ok {
+				delete(m.pendingConflicts, parent)
+			}
+		}
+	}
 	m.mu.Unlock()
 
 	for _, e := range edges {
@@ -378,6 +420,101 @@ func (m *Monitor) ObserveUnstampedIngressDrops(dropsByParent map[string]uint64) 
 	}
 }
 
+// ObservePeerMACConflict records that competingMAC claimed peerIP in the
+// kernel neighbor table while the fabric link on parent was pinned to
+// pinnedMAC (#19489). Armed links matching parent (and pinnedMAC when valid)
+// record directly on their Tracker; if parent is not yet armed in m.running,
+// the conflict is held in pendingConflicts (bounded, 15m AlarmHold) so it
+// surfaces in Alarms immediately and merges into the Tracker once Update arms
+// the link.
+func (m *Monitor) ObservePeerMACConflict(parent, peerIP string, pinnedMAC, competingMAC net.HardwareAddr) {
+	if m == nil || parent == "" || !validMAC(competingMAC) || competingMAC[0]&1 != 0 {
+		return
+	}
+	if validMAC(pinnedMAC) && macEqual(competingMAC, pinnedMAC) {
+		return
+	}
+	m.mu.Lock()
+	now := m.now()
+	var targets []*Tracker
+	parentArmed := false
+	for _, mon := range m.running {
+		if mon.link.Parent != parent {
+			continue
+		}
+		parentArmed = true
+		if validMAC(pinnedMAC) && !macEqual(mon.link.PeerMAC, pinnedMAC) {
+			continue
+		}
+		targets = append(targets, mon.tracker)
+	}
+	if len(targets) > 0 {
+		m.mu.Unlock()
+		for _, tr := range targets {
+			tr.ObservePeerMACConflict(peerIP, competingMAC, now)
+		}
+		return
+	}
+	if parentArmed {
+		// Parent is already armed with a different PeerMAC (stale pin mismatch).
+		m.mu.Unlock()
+		return
+	}
+	if m.pendingConflicts == nil {
+		m.pendingConflicts = map[string]*pendingConflict{}
+	}
+	pc, ok := m.pendingConflicts[parent]
+	if !ok {
+		if len(m.pendingConflicts) >= maxTrackedMACs {
+			m.mu.Unlock()
+			return
+		}
+		pc = &pendingConflict{
+			parent:  parent,
+			sources: map[string]*sourceRecord{},
+		}
+		m.pendingConflicts[parent] = pc
+	}
+	if peerIP != "" {
+		pc.peerIP = peerIP
+	}
+	if validMAC(pinnedMAC) {
+		cp := make(net.HardwareAddr, 6)
+		copy(cp, pinnedMAC)
+		pc.pinnedMAC = cp
+	}
+	key := competingMAC.String()
+	if rec, exists := pc.sources[key]; exists {
+		rec.lastSeen = now
+		rec.frames++
+	} else if len(pc.sources) < maxTrackedMACs {
+		pc.sources[key] = &sourceRecord{firstSeen: now, lastSeen: now, frames: 1}
+	} else {
+		pc.overflow++
+		pc.overflowLast = now
+	}
+	fire := !pc.loggedRaise
+	var fireLink Link
+	var summary string
+	if fire {
+		pc.loggedRaise = true
+		linkName := ""
+		for _, u := range m.unarmed {
+			if u.link.Parent == parent {
+				linkName = u.link.Name
+				break
+			}
+		}
+		fireLink = Link{Name: linkName, Parent: parent, PeerMAC: pc.pinnedMAC}
+		summary = formatConflictSummary(linkName, parent, pc.peerIP, pc.pinnedMAC, pc.sources, pc.overflow, pc.overflowLast, now)
+	}
+	cb := m.transition
+	m.mu.Unlock()
+	if fire && cb != nil {
+		cb(fireLink, true, summary)
+	}
+}
+
 // Alarms returns the operator-facing lines, ordered by link name: a raised
 // alarm, a "watcher not running" line for a link whose sampler is down or not
 // yet armed, and an unresolved-peer warning for an armed link holding its last
@@ -400,9 +537,11 @@ func (m *Monitor) Alarms() []string {
 		unarmed         bool
 		unarmedSince    time.Time
 		unarmedWhy      string
+		pendingConflict string
 	}
 	m.mu.Lock()
-	rows := make([]row, 0, len(m.running)+len(m.unarmed))
+	now := m.now()
+	rows := make([]row, 0, len(m.running)+len(m.unarmed)+len(m.pendingConflicts))
 	for _, mon := range m.running {
 		rows = append(rows, row{
 			name:            mon.link.Name,
@@ -416,7 +555,11 @@ func (m *Monitor) Alarms() []string {
 			unresolvedWhy:   mon.unresolvedWhy,
 		})
 	}
+	unarmedByParent := make(map[string]string, len(m.unarmed))
 	for _, u := range m.unarmed {
+		if u.link.Parent != "" {
+			unarmedByParent[u.link.Parent] = u.link.Name
+		}
 		rows = append(rows, row{
 			name:         u.link.Name,
 			parent:       u.link.Parent,
@@ -425,7 +568,23 @@ func (m *Monitor) Alarms() []string {
 			unarmedWhy:   u.why,
 		})
 	}
-	now := m.now()
+	for parent, pc := range m.pendingConflicts {
+		for key, rec := range pc.sources {
+			if now.Sub(rec.lastSeen) > AlarmHold {
+				delete(pc.sources, key)
+			}
+		}
+		if len(pc.sources) == 0 && (pc.overflow == 0 || now.Sub(pc.overflowLast) > AlarmHold) {
+			delete(m.pendingConflicts, parent)
+			continue
+		}
+		linkName := unarmedByParent[parent]
+		rows = append(rows, row{
+			name:            linkName,
+			parent:          parent,
+			pendingConflict: formatConflictSummary(linkName, parent, pc.peerIP, pc.pinnedMAC, pc.sources, pc.overflow, pc.overflowLast, now),
+		})
+	}
 	m.mu.Unlock()
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].name != rows[j].name {
@@ -434,10 +593,17 @@ func (m *Monitor) Alarms() []string {
 		if rows[i].parent != rows[j].parent {
 			return rows[i].parent < rows[j].parent
 		}
-		return !rows[i].unarmed && rows[j].unarmed
+		if rows[i].unarmed != rows[j].unarmed {
+			return !rows[i].unarmed && rows[j].unarmed
+		}
+		return rows[i].pendingConflict < rows[j].pendingConflict
 	})
 	var out []string
 	for _, r := range rows {
+		if r.pendingConflict != "" {
+			out = append(out, r.pendingConflict)
+			continue
+		}
 		if r.unarmed {
 			ago := nonNegDuration(now.Sub(r.unarmedSince)).Round(time.Second)
 			out = append(out, fmt.Sprintf("fabric link %s: the fabric-segment watcher is not running (%s for %s); non-peer source MACs on this link are not being watched until peer resolves (#19554)",
@@ -456,6 +622,9 @@ func (m *Monitor) Alarms() []string {
 			out = append(out, line)
 		}
 		if line := r.mon.tracker.UnstampedAlarm(now); line != "" {
+			out = append(out, line)
+		}
+		if line := r.mon.tracker.ConflictAlarm(now); line != "" {
 			out = append(out, line)
 		}
 	}
@@ -511,6 +680,11 @@ func (m *Monitor) trackerFor(link Link) *Tracker {
 // when the segment stopped (or resumed) looking private.
 func logTransition(link Link, raised bool, detail string) {
 	if raised {
+		if strings.Contains(detail, "claimed pinned fabric peer") {
+			slog.Warn("fabric segment: competing MAC claimed pinned fabric peer address (#19489)",
+				"fabric", link.Name, "parent", link.Parent, "detail", detail)
+			return
+		}
 		if strings.Contains(detail, "unstamped fabric ingress") {
 			slog.Warn("fabric segment: unstamped fabric-ingress drops on the fabric link (#18775)",
 				"fabric", link.Name, "parent", link.Parent, "detail", detail)
@@ -518,6 +692,16 @@ func logTransition(link Link, raised bool, detail string) {
 		}
 		slog.Warn("fabric segment: non-peer source MAC on the fabric link (#18719)",
 			"fabric", link.Name, "parent", link.Parent, "detail", detail)
+		return
+	}
+	if detail == ClearConflictHoldExpired {
+		slog.Info("fabric segment: peer MAC conflict alarm cleared (#19489)",
+			"fabric", link.Name, "parent", link.Parent, "reason", detail, "hold", AlarmHold.String())
+		return
+	}
+	if reason, ok := strings.CutPrefix(detail, ClearConflictRetiredPrefix); ok {
+		slog.Info("fabric segment: peer MAC conflict alarm cleared (#19489)",
+			"fabric", link.Name, "parent", link.Parent, "reason", reason, "hold", AlarmHold.String())
 		return
 	}
 	if detail == ClearUnstampedHoldExpired {

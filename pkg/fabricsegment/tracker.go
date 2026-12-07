@@ -86,7 +86,16 @@ type Tracker struct {
 	unstampedDrops  uint64    // drops accumulated in the current active alarm episode
 	unstampedLast   time.Time // time of the last observed counter increase
 	unstampedRaised bool
-	retired         bool // sealed by Retire; a canceled sampler may still deliver one final packet
+	// #19489: per-link competing-MAC takeover attempts claiming this link's
+	// pinned fabric peer IP in the kernel neighbor table. Independent hold
+	// window and raise-once/clear-once edges from tap (#18719) and unstamped
+	// (#18775) evidence so clearing one never prematurely clears another.
+	conflictPeerIP       string
+	conflictSources      map[string]*sourceRecord
+	conflictOverflow     uint64
+	conflictOverflowLast time.Time
+	conflictRaised       bool
+	retired              bool // sealed by Retire; a canceled sampler may still deliver one final packet
 	// onTransition runs outside mu but while transitionMu serializes callbacks.
 	// detail is the alarm summary on a raise, and the reason on a clear.
 	// Nil means no callback.
@@ -106,6 +115,15 @@ const ClearUnstampedHoldExpired = "no unstamped fabric-ingress drop seen within 
 // the #18775 clear message rather than the #18719 tap clear message (#18775).
 const ClearUnstampedRetiredPrefix = "unstamped fabric ingress: "
 
+// ClearConflictHoldExpired is the clear reason when no competing MAC claiming
+// the pinned fabric peer address was observed for AlarmHold (#19489).
+const ClearConflictHoldExpired = "no competing MAC for the pinned fabric peer address seen within the hold window"
+
+// ClearConflictRetiredPrefix prefixes the clear detail emitted when an active
+// peer-MAC conflict alarm is retired, so logTransition pairs it with the #19489
+// clear message (#19489).
+const ClearConflictRetiredPrefix = "fabric peer MAC conflict: "
+
 // ClearWatcherDown is the clear reason when the hold window ran out while the
 // sampler was not running: nothing was observed, which is not the same as a
 // clean segment (#18751 review).
@@ -113,7 +131,12 @@ const ClearWatcherDown = "the hold window passed while the fabric-segment watche
 
 // NewTracker returns a tracker for link.
 func NewTracker(link Link, onTransition func(Link, bool, string)) *Tracker {
-	return &Tracker{link: link, sources: map[string]*sourceRecord{}, onTransition: onTransition}
+	return &Tracker{
+		link:            link,
+		sources:         map[string]*sourceRecord{},
+		conflictSources: map[string]*sourceRecord{},
+		onTransition:    onTransition,
+	}
 }
 
 // isXPFSyntheticSource reports whether src is in xpf's own synthetic MAC
@@ -269,6 +292,113 @@ func (t *Tracker) ObserveUnstampedIngressDrops(total uint64, now time.Time) {
 	}
 }
 
+// ObservePeerMACConflict records that competingMAC claimed peerIP in the
+// kernel neighbor table while this link was pinned to t.link.PeerMAC (#19489).
+// Invalid, zero, multicast, or equal-to-pinned MACs are ignored. Like tap and
+// unstamped evidence, a conflict raises once, holds for AlarmHold after the
+// last observation, and clears once on expiry or retirement.
+func (t *Tracker) ObservePeerMACConflict(peerIP string, competingMAC net.HardwareAddr, now time.Time) {
+	if len(competingMAC) != 6 || competingMAC[0]&1 != 0 || isZeroMAC(competingMAC) {
+		return
+	}
+	if macEqual(competingMAC, t.link.PeerMAC) {
+		return
+	}
+	t.transitionMu.Lock()
+	defer t.transitionMu.Unlock()
+
+	key := competingMAC.String()
+	t.mu.Lock()
+	if t.retired {
+		t.mu.Unlock()
+		return
+	}
+	if t.conflictSources == nil {
+		t.conflictSources = map[string]*sourceRecord{}
+	}
+	if peerIP != "" {
+		t.conflictPeerIP = peerIP
+	}
+	rec, ok := t.conflictSources[key]
+	switch {
+	case ok:
+		rec.lastSeen = now
+		rec.frames++
+	case len(t.conflictSources) < maxTrackedMACs:
+		t.conflictSources[key] = &sourceRecord{firstSeen: now, lastSeen: now, frames: 1}
+	default:
+		t.conflictOverflow++
+		t.conflictOverflowLast = now
+	}
+	fire := !t.conflictRaised
+	t.conflictRaised = true
+	summary := t.conflictSummaryLocked(now)
+	t.mu.Unlock()
+	if fire && t.onTransition != nil {
+		t.onTransition(t.link, true, summary)
+	}
+}
+
+// mergePendingConflict transfers unexpired conflict observations recorded on
+// Monitor before this link armed into this Tracker (#19489). Does not emit a
+// duplicate raise transition because Monitor already logged the initial raise.
+func (t *Tracker) mergePendingConflict(
+	peerIP string,
+	sources map[string]*sourceRecord,
+	overflow uint64,
+	overflowLast time.Time,
+	now time.Time,
+) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.retired {
+		return
+	}
+	if t.conflictSources == nil {
+		t.conflictSources = map[string]*sourceRecord{}
+	}
+	if peerIP != "" {
+		t.conflictPeerIP = peerIP
+	}
+	mergedAny := false
+	for key, rec := range sources {
+		if now.Sub(rec.lastSeen) > AlarmHold {
+			continue
+		}
+		if parsed, err := net.ParseMAC(key); err == nil && macEqual(parsed, t.link.PeerMAC) {
+			continue
+		}
+		mergedAny = true
+		if cur, ok := t.conflictSources[key]; ok {
+			if rec.firstSeen.Before(cur.firstSeen) {
+				cur.firstSeen = rec.firstSeen
+			}
+			if rec.lastSeen.After(cur.lastSeen) {
+				cur.lastSeen = rec.lastSeen
+			}
+			cur.frames += rec.frames
+		} else if len(t.conflictSources) < maxTrackedMACs {
+			cp := *rec
+			t.conflictSources[key] = &cp
+		} else {
+			t.conflictOverflow += rec.frames
+			if rec.lastSeen.After(t.conflictOverflowLast) {
+				t.conflictOverflowLast = rec.lastSeen
+			}
+		}
+	}
+	if overflow > 0 && now.Sub(overflowLast) <= AlarmHold {
+		mergedAny = true
+		t.conflictOverflow += overflow
+		if overflowLast.After(t.conflictOverflowLast) {
+			t.conflictOverflowLast = overflowLast
+		}
+	}
+	if mergedAny {
+		t.conflictRaised = true
+	}
+}
+
 // Tick expires sources older than AlarmHold and clears the alarm when none
 // remain. The sampler calls it on every receive timeout.
 func (t *Tracker) Tick(now time.Time) { t.tick(now, ClearHoldExpired) }
@@ -301,6 +431,19 @@ func (t *Tracker) tick(now time.Time, reason string) {
 		t.unstampedRaised = false
 		t.unstampedDrops = 0
 	}
+	for key, rec := range t.conflictSources {
+		if now.Sub(rec.lastSeen) > AlarmHold {
+			delete(t.conflictSources, key)
+		}
+	}
+	conflictQuiet := len(t.conflictSources) == 0 && (t.conflictOverflow == 0 || now.Sub(t.conflictOverflowLast) > AlarmHold)
+	if conflictQuiet {
+		t.conflictOverflow = 0
+	}
+	fireConflict := t.conflictRaised && conflictQuiet
+	if fireConflict {
+		t.conflictRaised = false
+	}
 	t.mu.Unlock()
 	if t.onTransition != nil {
 		if fireTap {
@@ -308,6 +451,9 @@ func (t *Tracker) tick(now time.Time, reason string) {
 		}
 		if fireUnstamped {
 			t.onTransition(t.link, false, ClearUnstampedHoldExpired)
+		}
+		if fireConflict {
+			t.onTransition(t.link, false, ClearConflictHoldExpired)
 		}
 	}
 }
@@ -326,6 +472,8 @@ func (t *Tracker) Retire(reason string) {
 	fireUnstamped := t.unstampedRaised
 	t.unstampedRaised = false
 	t.unstampedDrops = 0
+	fireConflict := t.conflictRaised
+	t.conflictRaised = false
 	t.mu.Unlock()
 	if t.onTransition != nil {
 		if fireTap {
@@ -333,6 +481,9 @@ func (t *Tracker) Retire(reason string) {
 		}
 		if fireUnstamped {
 			t.onTransition(t.link, false, ClearUnstampedRetiredPrefix+reason)
+		}
+		if fireConflict {
+			t.onTransition(t.link, false, ClearConflictRetiredPrefix+reason)
 		}
 	}
 }
@@ -356,6 +507,85 @@ func (t *Tracker) UnstampedAlarm(now time.Time) string {
 		return ""
 	}
 	return t.unstampedSummaryLocked(now)
+}
+
+// ConflictAlarm returns the operator-facing pinned peer-MAC conflict alarm
+// line, or "" when not raised (#19489).
+func (t *Tracker) ConflictAlarm(now time.Time) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.conflictRaised {
+		return ""
+	}
+	return t.conflictSummaryLocked(now)
+}
+
+func formatConflictSummary(
+	linkName, parent, peerIP string,
+	pinnedMAC net.HardwareAddr,
+	sources map[string]*sourceRecord,
+	overflow uint64,
+	overflowLast time.Time,
+	now time.Time,
+) string {
+	keys := make([]string, 0, len(sources))
+	var last time.Time
+	var events uint64
+	for key, rec := range sources {
+		keys = append(keys, key)
+		if rec.lastSeen.After(last) {
+			last = rec.lastSeen
+		}
+		events += rec.frames
+	}
+	if overflowLast.After(last) {
+		last = overflowLast
+	}
+	sort.Strings(keys)
+	events += overflow
+	var macDesc string
+	switch {
+	case len(keys) > 0 && overflow > 0:
+		macDesc = strings.Join(keys, ", ") + ", and more"
+	case len(keys) > 0:
+		macDesc = strings.Join(keys, ", ")
+	default:
+		macDesc = "overflow sources"
+	}
+	ago := now.Sub(last).Round(time.Second)
+	if ago < 0 {
+		ago = 0
+	}
+	peerLabel := "pinned fabric peer"
+	if peerIP != "" {
+		peerLabel = "pinned fabric peer " + peerIP
+	}
+	pinnedLabel := "unknown"
+	if validMAC(pinnedMAC) {
+		pinnedLabel = pinnedMAC.String()
+	}
+	label := parent
+	if linkName != "" && parent != "" {
+		label = fmt.Sprintf("%s (%s)", linkName, parent)
+	} else if linkName != "" {
+		label = linkName
+	}
+	return fmt.Sprintf("fabric link %s: competing MAC(s) (%s) claimed %s (pinned %s), %d event(s), last %s ago; "+
+		"retaining pinned peer identity (#19489)",
+		label, macDesc, peerLabel, pinnedLabel, events, ago)
+}
+
+func (t *Tracker) conflictSummaryLocked(now time.Time) string {
+	return formatConflictSummary(
+		t.link.Name,
+		t.link.Parent,
+		t.conflictPeerIP,
+		t.link.PeerMAC,
+		t.conflictSources,
+		t.conflictOverflow,
+		t.conflictOverflowLast,
+		now,
+	)
 }
 
 func (t *Tracker) unstampedSummaryLocked(now time.Time) string {

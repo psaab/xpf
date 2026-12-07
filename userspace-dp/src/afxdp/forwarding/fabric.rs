@@ -614,6 +614,12 @@ pub(in crate::afxdp) fn resolve_fabric_links_from_snapshots(
             .or_else(|| egress.get(&fabric.parent_ifindex).map(|e| e.src_mac));
         let peer_mac = peer_addr.and_then(|addr| {
             parse_mac(&fabric.peer_mac).or_else(|| {
+                // #19489: when the Go daemon pinned this peer's MAC and sent
+                // an empty peer_mac (fail-closed because the pinned MAC was
+                // not resolved), never fall back to unpinned dynamic_neighbors.
+                if fabric.peer_mac_pinned {
+                    return None;
+                }
                 dynamic_neighbors
                     .get(&(fabric.overlay_ifindex, addr))
                     .or_else(|| dynamic_neighbors.get(&(fabric.parent_ifindex, addr)))

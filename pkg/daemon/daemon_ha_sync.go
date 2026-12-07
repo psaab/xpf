@@ -96,6 +96,10 @@ func (d *Daemon) onSessionSyncPeerConnected() {
 		"peer_bulk_primed", d.syncPeerBulkPrimed.Load(),
 		"cluster_sync_ready", d.cluster != nil && d.cluster.IsSyncReady())
 
+	// #19489: latch any newly learned peer incarnation onto pinned fabric slots
+	// and trigger a refresh if the reconnected peer proves a new incarnation.
+	d.observeFabricPeerIncarnation()
+
 	if coldStart {
 		if d.cluster != nil {
 			d.cluster.SetSyncReady(false)

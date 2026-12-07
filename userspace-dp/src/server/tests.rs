@@ -7071,6 +7071,7 @@ fn update_fabrics_persists_resolved_fabric_set() {
         peer_address: "10.99.13.2".into(),
         local_mac: "02:bf:72:ff:00:01".into(),
         peer_mac: "00:aa:bb:cc:dd:ee".into(),
+        peer_mac_pinned: false,
         up: true,
         link_authenticated: false,
     };
@@ -7123,6 +7124,7 @@ fn update_fabrics_unchanged_set_does_not_rewrite_state_file() {
         peer_address: "10.99.13.2".into(),
         local_mac: "02:bf:72:ff:00:01".into(),
         peer_mac: "00:aa:bb:cc:dd:ee".into(),
+        peer_mac_pinned: false,
         up: true,
         link_authenticated: false,
     };

@@ -683,6 +683,8 @@ func (d *Daemon) reconcileClusterTransportBinding(cfg *config.Config, restartOwe
 			} else {
 				d.clearFabricSegmentWatcherForGeneration(generation)
 			}
+		} else {
+			d.reconcileFabricMemberPins(cfg)
 		}
 		return
 	}
@@ -696,12 +698,14 @@ func (d *Daemon) reconcileClusterTransportBinding(cfg *config.Config, restartOwe
 		if removingFabric {
 			d.clearFabricSegmentWatcherForGeneration(generation)
 		}
+		d.reconcileFabricMemberPins(cfg)
 		return
 	}
 	if newTransport == active && !restartOwed {
 		if removingFabric {
 			d.clearFabricSegmentWatcherForGeneration(generation)
 		}
+		d.reconcileFabricMemberPins(cfg)
 		return
 	}
 	fab1Upgrade := fab1DebtShape && fab1Ready

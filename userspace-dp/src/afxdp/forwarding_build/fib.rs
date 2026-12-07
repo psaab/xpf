@@ -1329,6 +1329,12 @@ pub(super) fn populate_fabrics(
         });
         let peer_mac = peer_addr.and_then(|addr| {
             parse_mac(&fabric.peer_mac).or_else(|| {
+                // #19489: when the Go daemon pinned this peer's MAC and sent
+                // an empty peer_mac (fail-closed), never fall back to unpinned
+                // state.neighbors.
+                if fabric.peer_mac_pinned {
+                    return None;
+                }
                 state
                     .neighbors
                     .get(&(fabric.overlay_ifindex, addr))

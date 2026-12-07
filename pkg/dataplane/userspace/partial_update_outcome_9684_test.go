@@ -850,7 +850,7 @@ func TestEveryFabricFieldIsClassifiedForTheResample9684(t *testing.T) {
 	plan := map[string]bool{"Name": true, "ParentInterface": true, "ParentLinuxName": true,
 		"ParentIfindex": true, "RXQueues": true, "ParentUnbindable": true}
 	resampled := map[string]bool{"OverlayLinux": true, "OverlayIfindex": true, "PeerAddress": true,
-		"LocalMAC": true, "PeerMAC": true, "Up": true, "LinkAuthenticated": true}
+		"LocalMAC": true, "PeerMAC": true, "PeerMACPinned": true, "Up": true, "LinkAuthenticated": true}
 	typ := reflect.TypeOf(FabricSnapshot{})
 	for i := 0; i < typ.NumField(); i++ {
 		if name := typ.Field(i).Name; plan[name] == resampled[name] {
@@ -863,7 +863,7 @@ func TestEveryFabricFieldIsClassifiedForTheResample9684(t *testing.T) {
 		LinkAuthenticated: true}
 	fresh := FabricSnapshot{Name: "fab0", ParentInterface: "b", ParentLinuxName: "b", ParentIfindex: 2,
 		RXQueues: 2, ParentUnbindable: true, OverlayLinux: "b", OverlayIfindex: 2, PeerAddress: "b",
-		LocalMAC: "b", PeerMAC: "b", Up: true, LinkAuthenticated: false}
+		LocalMAC: "b", PeerMAC: "b", PeerMACPinned: true, Up: true, LinkAuthenticated: false}
 	got := reflect.ValueOf(refreshFabricRowsKeepingPlan([]FabricSnapshot{published}, []FabricSnapshot{fresh})[0])
 	pub, frs := reflect.ValueOf(published), reflect.ValueOf(fresh)
 	for i := 0; i < typ.NumField(); i++ {

@@ -1844,6 +1844,10 @@ func (d *Daemon) reconcileRGState() {
 	// Evaluate per-RG readiness for the takeover gate.
 	noRethVRRP := d.isNoRethVRRP()
 
+	// #19489: latch peer incarnation onto pinned fabric slots and wake fabric
+	// refresh if PeerBootEpoch / PeerBootIncarnation proves a peer restart.
+	d.observeFabricPeerIncarnation()
+
 	// Check fabric readiness — only relevant when peer is alive. Either
 	// populated fabric suffices: fab1 is a fully forwarding-capable
 	// secondary, so fab0-down/fab1-up must not block takeover (#15683).

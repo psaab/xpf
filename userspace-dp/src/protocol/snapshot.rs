@@ -1140,6 +1140,13 @@ pub(crate) struct FabricSnapshot {
     pub local_mac: String,
     #[serde(rename = "peer_mac", default)]
     pub peer_mac: String,
+    /// #19489: true when the Go daemon has pinned this fabric peer's MAC.
+    /// When true and `peer_mac` is empty (the pinned MAC could not be
+    /// resolved, e.g. because a competing speaker poisoned the kernel neighbor
+    /// table), Rust must NOT fall back to unpinned neighbor maps and must fail
+    /// closed as `UnresolvedPeerMac`.
+    #[serde(rename = "peer_mac_pinned", default)]
+    pub peer_mac_pinned: bool,
     /// #4082: the local fabric parent link's carrier/oper state. The Go daemon
     /// stamps this from the parent netdev's live oper-state so a dual-fabric
     /// cluster can fail the cross-chassis redirect over to a secondary fabric

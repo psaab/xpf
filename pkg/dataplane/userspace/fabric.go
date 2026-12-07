@@ -126,7 +126,8 @@ func buildFabricSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) []Fa
 		if parentLinux != "" {
 			rxQueues = userspaceRXQueueCountFn(parentLinux)
 		}
-		peerMAC := buildFabricPeerMAC(overlayIfindex, parentIfindex, in.peer, parseMACOrNil(parentMAC), fabricPeerMACConstraint(in.peer))
+		expected := fabricPeerMACConstraint(in.peer)
+		peerMAC := buildFabricPeerMAC(overlayIfindex, parentIfindex, in.peer, parseMACOrNil(parentMAC), expected)
 		out = append(out, FabricSnapshot{
 			Name:              in.name,
 			ParentInterface:   parentName,
@@ -139,6 +140,7 @@ func buildFabricSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) []Fa
 			PeerAddress:       in.peer,
 			LocalMAC:          parentMAC,
 			PeerMAC:           peerMAC,
+			PeerMACPinned:     len(expected) == 6,
 			Up:                fabricParentUp(parentLinux),
 			LinkAuthenticated: in.linkAuthenticated,
 		})
@@ -366,6 +368,14 @@ func FabricNeighUsable(n netlink.Neigh) bool {
 	return len(n.HardwareAddr) == 6 && n.State&FabricNeighValidStates != 0
 }
 
+// FabricNeighReachable reports whether a usable neighbour entry's NUD state
+// proves active reachability (NUD_REACHABLE or NUD_PERMANENT) rather than
+// cached staleness (NUD_STALE/DELAY/PROBE) (#19489). Kept beside
+// FabricNeighUsable so pkg/daemon never duplicates NUD constants (#6598).
+func FabricNeighReachable(n netlink.Neigh) bool {
+	return FabricNeighUsable(n) && n.State&(netlink.NUD_REACHABLE|netlink.NUD_PERMANENT) != 0
+}
+
 func parseMACOrNil(s string) net.HardwareAddr {
 	if s == "" {
 		return nil
@@ -384,11 +394,25 @@ func parseMACOrNil(s string) net.HardwareAddr {
 // netlink socket or root: the defect this guards is entirely in which entries
 // are ACCEPTED, and that decision should not require the kernel to reproduce.
 func selectFabricPeerMAC(neighs []netlink.Neigh, ip net.IP) net.HardwareAddr {
+	return selectFabricPeerMACConstrained(neighs, ip, nil)
+}
+
+// selectFabricPeerMACConstrained returns the link-layer address of the first
+// usable entry in neighs answering for ip that also matches expected when a
+// 6-byte peer MAC identity is pinned (#19489). With len(expected) != 6 (initial
+// learning or after an authorized unpin/rotation), the first usable entry is
+// accepted. Enforcing the pin here prevents a third speaker that overwrites the
+// kernel neighbour entry for peerIP from hijacking FabricSnapshot.PeerMAC,
+// L2 redirects, or the #18719/#18775 fabric-segment watcher identity.
+func selectFabricPeerMACConstrained(neighs []netlink.Neigh, ip net.IP, expected net.HardwareAddr) net.HardwareAddr {
 	for _, neigh := range neighs {
 		if neigh.IP == nil || !neigh.IP.Equal(ip) {
 			continue
 		}
 		if !FabricNeighUsable(neigh) {
+			continue
+		}
+		if len(expected) == 6 && !bytes.Equal(neigh.HardwareAddr, expected) {
 			continue
 		}
 		return neigh.HardwareAddr
@@ -469,18 +493,19 @@ func SelectFabricPeerLinkLocalMAC(
 	}
 }
 
-// fabricPeerMACOverrides holds daemon-supplied identity constraints for the
-// link-local fallback, keyed by CANONICAL configured peer address (#15918,
-// review fold). The daemon owns the address-matched identity hint (it
-// observes ARP/NDP for the configured peer and clears it on peer
-// replacement); it registers the hint here so buildFabricSnapshots — also
-// called from full snapshot builds without a daemon round-trip — constrains
-// its fallback identically. All register/lookup/clear paths go through
-// fabricPeerKey so equivalent spellings (e.g. expanded vs compressed IPv6)
-// cannot miss: registration used peerIP.String() (canonical) while lookup
-// used raw config text, which dropped the known-peer constraint and let a
-// sole decoy link-local neighbour be accepted. Guarded by
-// fabricPeerMACOverridesMu.
+// fabricPeerMACOverrides holds daemon-supplied identity pins for both
+// address-matched resolution (#19489) and the link-local fallback (#15918,
+// review fold), keyed by CANONICAL configured peer address. The daemon owns
+// the address-matched identity pin (it learns the initial peer MAC, refuses
+// competing MACs from third speakers while the peer incarnation is unchanged,
+// and rotates/clears the pin on peer restart or fabric reconfiguration); it
+// registers the pin here so buildFabricSnapshots — also called from full
+// snapshot builds without a daemon round-trip — enforces the pin identically.
+// All register/lookup/clear paths go through fabricPeerKey so equivalent
+// spellings (e.g. expanded vs compressed IPv6) cannot miss: registration used
+// peerIP.String() (canonical) while lookup used raw config text, which dropped
+// the known-peer constraint and let a sole decoy link-local neighbour be
+// accepted. Guarded by fabricPeerMACOverridesMu.
 var (
 	fabricPeerMACOverridesMu sync.RWMutex
 	fabricPeerMACOverrides   = map[string]net.HardwareAddr{}
@@ -548,16 +573,18 @@ func fabricPeerMACConstraint(peer string) net.HardwareAddr {
 // This is the LIVE resolver: its result becomes FabricSnapshot.PeerMAC and
 // reaches the dataplane as the cross-chassis redirect destination.
 //
-// Resolution order (#6554/#15683/#15918/#17044 — this is now the ONLY resolver; the daemon latches readiness on it):
+// Resolution order (#6554/#15683/#15918/#17044/#19489 — this is now the ONLY resolver; the daemon latches readiness on it):
 //  1. address-matched neighbour for the configured peer IP on overlay, then
-//     parent (existing #6598/#7443 behaviour, NUD/length-gated);
+//     parent (#6598/#7443 NUD/length-gated, and constrained to expected when a
+//     peer MAC identity is pinned so a competing speaker overwriting peerIP in
+//     the kernel neighbour table cannot hijack redirects or re-key #18719);
 //  2. if that fails, the identity-constrained parent IPv6 link-local fallback
 //     (SelectFabricPeerLinkLocalMAC) — the sole/known-peer neighbour the
 //     ff02::1 probe seeds. This makes the daemon's link-local acceptance
 //     usable by the helper instead of readiness-only.
 //
 // localMAC is the fabric parent's own MAC (excluded from fallback
-// candidates); expected is the last address-matched peer MAC, or nil.
+// candidates); expected is the pinned address-matched peer MAC, or nil.
 //
 // Returning "" is a deliberate degrade: Rust treats empty peer_mac as
 // UNRESOLVED (FabricSkipReason::UnresolvedPeerMac) rather than forwarding
@@ -583,7 +610,7 @@ func buildFabricPeerMACWithNeighbours(overlayIfindex, parentIfindex int, peer st
 		if err != nil {
 			continue
 		}
-		if mac := selectFabricPeerMAC(neighs, ip); mac != nil {
+		if mac := selectFabricPeerMACConstrained(neighs, ip, expected); mac != nil {
 			return mac.String()
 		}
 	}

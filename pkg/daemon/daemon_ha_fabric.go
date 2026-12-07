@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -352,19 +353,36 @@ type fabricSlot struct {
 	overlay   string // IPVLAN overlay for neighbor resolution (#129)
 	peerIP    net.IP
 	populated bool // true after first successful slot resolution
-	// peerMAC caches the last peer MAC learned from an ADDRESS-MATCHED
-	// neighbour entry for the configured fabric peer (#6554). It is the
-	// identity the IPv6-NDP link-local fallback is constrained to: only a
-	// neighbour bearing this MAC may be accepted when the peer's fabric
-	// address itself does not resolve. Written only by an address-matched
-	// resolution (never by the fallback itself, which would let a bad
-	// guess self-confirm) and cleared when the configured peer address
-	// changes, so a re-pointed fabric cannot be pinned to the old peer.
-	peerMAC      net.HardwareAddr
-	refreshCh    chan struct{} // wakes this slot's populate loop (#4038); clusterCommsMu-guarded
-	lastProbe    time.Time     // rate-limit active neighbor probes
-	lastLog      time.Time     // rate-limit refresh failure logs
-	probePending bool          // active neighbor probe queued for the epoch loop (#17060)
+	// peerMAC pins the peer MAC learned from an ADDRESS-MATCHED neighbour
+	// entry for the configured fabric peer (#6554, #19489). It constrains
+	// both address-matched resolution (so a third speaker claiming peerIP
+	// cannot silently overwrite the peer identity, hijack L2 redirects, or
+	// retire the #18719/#18775 fabric-segment alarm) and the IPv6-NDP
+	// link-local fallback. Written only by an address-matched resolution
+	// (never by the fallback itself) and rotated or cleared only when the
+	// control plane proves a peer incarnation change (PeerBootEpoch advance
+	// or PeerBootIncarnation switch) or when the fabric config/epoch changes.
+	peerMAC                    net.HardwareAddr
+	pinGen                     uint64 // bumped on every unpin/clear/reconfigure (#19489)
+	pinnedBootEpoch            uint64
+	pinnedBootEpochLatched     bool
+	pinnedBootInc              string // hex boot_id from SessionSync.PeerBootIncarnation(), "" when unknown
+	awaitingBootIncFrom        string // stale pre-reboot bootInc ignored until BulkStart advances (#19489)
+	awaitingBootEpochFloor     uint64 // stale pre-reboot bootEpoch floor ignored until heartbeat advances (#19489)
+	awaitingBootEpochPending   bool
+	memberSig                  string           // canonical fabric member-interfaces signature (#19489)
+	memberSwapOldMAC           net.HardwareAddr // non-nil while live member swap awaits new peer MAC (#19489)
+	memberSwapSince            time.Time
+	lastIncarnationProbeKey    string // dedupes incarnation-edge probe/refresh triggers (#19489)
+	lastIncarnationProbeAt     time.Time
+	incarnationProbeBackoff    time.Duration
+	lastConflictLog            time.Time
+	conflictLogByMAC           map[string]time.Time
+	refreshCh                  chan struct{} // wakes this slot's populate loop (#4038); clusterCommsMu-guarded
+	lastProbe                  time.Time     // rate-limit active neighbor probes
+	lastLog                    time.Time     // rate-limit refresh failure logs
+	probePending               bool          // active neighbor probe queued for the epoch loop (#17060)
+	forceReachableProbePending bool          // probe even when NUD_STALE exists (#19489)
 }
 
 // fabricSlotLabel returns the operator-facing fabric name stored on the
@@ -434,15 +452,20 @@ func (d *Daemon) populateFabricFwdSlot(
 	}
 	d.fabricMu.Lock()
 	s := &d.fabricSlots[slot]
+	oldPeerIP := s.peerIP
+	peerChanged := !s.peerIP.Equal(peerIP)
+	ifaceChanged := s.iface != "" && (s.iface != fabIface || s.overlay != overlay)
 	s.iface = fabIface
 	s.overlay = overlay
-	peerChanged := !s.peerIP.Equal(peerIP)
-	if peerChanged {
-		s.peerMAC = nil
-		s.populated = false
-		dpuserspace.RegisterFabricPeerMACConstraint(peerAddr, nil)
-	}
 	s.peerIP = peerIP
+	if peerChanged || ifaceChanged {
+		s.clearPinStateLocked()
+		s.populated = false
+		if peerChanged && oldPeerIP != nil {
+			d.syncClearedPeerConstraintLocked(oldPeerIP, slot)
+		}
+		d.syncClearedPeerConstraintLocked(peerIP, slot)
+	}
 	d.fabricMu.Unlock()
 	d.clusterCommsMu.Unlock()
 
@@ -476,7 +499,7 @@ func (d *Daemon) populateFabricFwdSlot(
 		}
 
 		// Actively probe for neighbor entry on the overlay (#129).
-		d.probeFabricNeighbor(ctx, overlay, peerIP)
+		d.probeFabricNeighborForSlot(ctx, overlay, peerIP, slot, false)
 
 		if d.refreshFabricFwdSlot(ctx, epoch.generation, slot, fabIface, overlay, peerIP, i == 0) {
 			break
@@ -510,8 +533,8 @@ func (d *Daemon) populateFabricFwdSlot(
 			if ctx.Err() != nil || !d.fabricGenerationCurrent(epoch.generation) {
 				return
 			}
-			if d.takeFabricProbePending(slot) {
-				d.probeFabricNeighbor(ctx, overlayOrParent(overlay, fabIface), peerIP)
+			if probePending, forceReachable := d.takeFabricProbePendingWithForce(slot); probePending {
+				d.probeFabricNeighborForSlot(ctx, overlayOrParent(overlay, fabIface), peerIP, slot, forceReachable)
 			}
 			d.refreshFabricFwdSlot(ctx, epoch.generation, slot, fabIface, overlay, peerIP, false)
 		}
@@ -522,6 +545,15 @@ func (d *Daemon) populateFabricFwdSlot(
 // if no neighbor entry exists. Uses ping (not arping) because arping's
 // PF_PACKET raw sockets don't populate the kernel ARP table with XDP attached.
 func (d *Daemon) probeFabricNeighbor(ctx context.Context, fabIface string, peerIP net.IP) {
+	d.probeFabricNeighborForSlot(ctx, fabIface, peerIP, -1, false)
+}
+
+// probeFabricNeighborForSlot is probeFabricNeighbor with slot-aware pin and
+// force-reachability checks (#19489): when a peer MAC is pinned, a competing
+// MAC does not suppress probing; when forceReachable is true (incarnation-edge
+// re-confirmation), a NUD_STALE entry also triggers probing so Linux drives
+// NUD_STALE -> NUD_REACHABLE.
+func (d *Daemon) probeFabricNeighborForSlot(ctx context.Context, fabIface string, peerIP net.IP, slot int, forceReachable bool) {
 	// This probe belongs to the populate loop's comms epoch. A stop can land
 	// after the caller selects the wake arm but before netlink access begins.
 	if ctx.Err() != nil {
@@ -545,15 +577,26 @@ func (d *Daemon) probeFabricNeighbor(ctx context.Context, fabIface string, peerI
 		return
 	}
 
+	var pinnedMAC net.HardwareAddr
+	if slot >= 0 && slot < len(d.fabricSlots) {
+		pinnedMAC = d.fabricPeerMACHint(slot)
+	}
 	neighFamily := netlink.FAMILY_V4
 	if peerIP.To4() == nil {
 		neighFamily = netlink.FAMILY_V6
 	}
 	neighs, _ := d.fabricNeighList(link.Attrs().Index, neighFamily)
 	for _, n := range neighs {
-		if n.IP.Equal(peerIP) && dpuserspace.FabricNeighUsable(n) {
-			return // Entry exists, no probe needed.
+		if !n.IP.Equal(peerIP) || !dpuserspace.FabricNeighUsable(n) {
+			continue
 		}
+		if len(pinnedMAC) == 6 && !bytes.Equal(n.HardwareAddr, pinnedMAC) {
+			continue
+		}
+		if forceReachable && !dpuserspace.FabricNeighReachable(n) {
+			continue
+		}
+		return // Entry exists (and satisfies pin/reachability), no probe needed.
 	}
 
 	// No neighbor entry — trigger ARP/NDP resolution via raw ICMP probe.
@@ -691,39 +734,12 @@ func (d *Daemon) fabricNeighList(ifindex, family int) ([]netlink.Neigh, error) {
 func (d *Daemon) fabricPeerMACHint(slot int) net.HardwareAddr {
 	d.fabricMu.RLock()
 	defer d.fabricMu.RUnlock()
-	return d.fabricSlots[slot].peerMAC
-}
-
-// rememberFabricPeerMAC records a peer MAC learned from an ADDRESS-MATCHED
-// neighbour entry — i.e. the MAC that actually answered for the configured
-// fabric peer address. This is the identity the NDP link-local fallback is
-// later constrained to (#6554). It is deliberately NOT called from the
-// fallback: a fallback result must never promote itself into the identity it
-// is checked against, or one bad selection would pin every later refresh.
-// An address-matched observation always overwrites, so a legitimately changed
-// peer MAC (NIC replacement, RETH member swap) self-heals on the next
-// successful ARP/NDP resolution rather than being locked out.
-func (d *Daemon) rememberFabricPeerMAC(ctx context.Context, generation uint64, slot int, peerIP net.IP, mac net.HardwareAddr) bool {
-	if len(mac) != 6 || peerIP == nil || !d.lockCurrentFabricGeneration(ctx, generation) {
-		return false
+	if len(d.fabricSlots[slot].peerMAC) != 6 {
+		return nil
 	}
-	stored := make(net.HardwareAddr, 6)
-	copy(stored, mac)
-	d.fabricMu.Lock()
-	s := &d.fabricSlots[slot]
-	if s.peerIP == nil || !s.peerIP.Equal(peerIP) {
-		d.fabricMu.Unlock()
-		d.clusterCommsMu.Unlock()
-		return false
-	}
-	s.peerMAC = stored
-	// The generation lock nests before fabricMu. Registration and every
-	// clear use the same order, so an old refresh cannot bind its MAC to a
-	// successor's peer address.
-	dpuserspace.RegisterFabricPeerMACConstraint(s.peerIP.String(), stored)
-	d.fabricMu.Unlock()
-	d.clusterCommsMu.Unlock()
-	return true
+	cp := make(net.HardwareAddr, 6)
+	copy(cp, d.fabricSlots[slot].peerMAC)
+	return cp
 }
 
 // selectFabricPeerLinkLocalMAC is retained as a thin delegate to the single
@@ -814,22 +830,32 @@ func (d *Daemon) refreshFabricFwdSlot(ctx context.Context, generation uint64, sl
 	if parentIdx == 0 {
 		parentIdx = link.Attrs().Index
 	}
-	// Identity hint: an address-matched neighbour is a real binding.
-	// Scan overlay then parent so rememberFabricPeerMAC arms the
-	// constraint the live resolver's link-local fallback checks. The
-	// resolver re-reads the same tables; this scan only records identity.
-scan:
-	for _, idx := range []int{overlayIdx, parentIdx} {
+	// Identity pin (#6554, #19489): scan BOTH overlay and parent so a
+	// competing MAC on either table is surfaced, a parent NUD_REACHABLE pinned
+	// entry is not hidden behind a poisoned/stale overlay entry, and stale
+	// observations raced by an unpin/reconfigure are rejected via pinGenBefore.
+	pinGenBefore := d.fabricSlotPinGen(slot)
+	indices := []int{overlayIdx}
+	if parentIdx != overlayIdx {
+		indices = append(indices, parentIdx)
+	}
+	var candidates []fabricNeighCandidate
+	for _, idx := range indices {
 		neighs, err := d.fabricNeighList(idx, neighFamily)
 		if err != nil {
 			continue
 		}
 		for _, n := range neighs {
 			if n.IP.Equal(peerIP) && dpuserspace.FabricNeighUsable(n) {
-				d.rememberFabricPeerMAC(ctx, generation, slot, peerIP, n.HardwareAddr)
-				break scan // overlay priority, matching the resolver's order (#17044 fold)
+				candidates = append(candidates, fabricNeighCandidate{
+					mac:       n.HardwareAddr,
+					reachable: dpuserspace.FabricNeighReachable(n),
+				})
 			}
 		}
+	}
+	if len(candidates) > 0 {
+		d.reconcileFabricPeerMACObservations(ctx, generation, slot, fabIface, localMAC, peerIP, pinGenBefore, candidates)
 	}
 	resolver := d.fabricPeerResolver()
 	var res dpuserspace.FabricPeerResolution
@@ -956,7 +982,8 @@ func (d *Daemon) clearFabricSlots() {
 		s.iface = ""
 		s.overlay = ""
 		s.peerIP = nil
-		s.peerMAC = nil
+		s.clearPinStateLocked()
+		s.memberSig = ""
 		s.populated = false
 		s.lastProbe = time.Time{}
 		s.lastLog = time.Time{}
@@ -996,11 +1023,20 @@ func (d *Daemon) queueFabricProbe() {
 
 // takeFabricProbePending consumes one slot's queued probe flag.
 func (d *Daemon) takeFabricProbePending(slot int) bool {
+	pending, _ := d.takeFabricProbePendingWithForce(slot)
+	return pending
+}
+
+// takeFabricProbePendingWithForce consumes one slot's queued probe and
+// force-reachability flags (#19489).
+func (d *Daemon) takeFabricProbePendingWithForce(slot int) (probePending, forceReachable bool) {
 	d.fabricMu.Lock()
 	defer d.fabricMu.Unlock()
-	pending := d.fabricSlots[slot].probePending
+	probePending = d.fabricSlots[slot].probePending
+	forceReachable = d.fabricSlots[slot].forceReachableProbePending
 	d.fabricSlots[slot].probePending = false
-	return pending
+	d.fabricSlots[slot].forceReachableProbePending = false
+	return probePending, forceReachable
 }
 
 func overlayOrParent(overlay, parent string) string {

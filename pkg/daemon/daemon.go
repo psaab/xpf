@@ -2161,6 +2161,11 @@ type Daemon struct {
 	// time.After; tests can synchronize cancellation with the timer arm.
 	fabricRetryAfterFn func(time.Duration) <-chan time.Time
 
+	// fabricPeerIncarnationFn supplies the current peer incarnation for fabric
+	// peer MAC rotation checks (#19489). Production reads d.cluster.PeerBootEpoch
+	// and d.sessionSync.PeerBootIncarnation; tests may override it.
+	fabricPeerIncarnationFn func() fabricPeerIncarnation
+
 	// eventStreamConnected is set when the helper's binary event stream
 	// is live. The polling fallback loop uses this to decide its cadence:
 	// 5s reconciliation when connected, 100ms fast-poll when disconnected.

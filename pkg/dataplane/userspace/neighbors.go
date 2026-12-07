@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"sort"
@@ -149,10 +150,35 @@ func MonitoredInterfaceLinkIndexes(cfg *config.Config) map[int]struct{} {
 	return out
 }
 
+// fabricInterfaceLinuxNames returns the Linux names of configured cluster
+// fabric overlays and their physical parents so buildNeighborSnapshots can
+// enforce pinned fabric peer MAC constraints on fabric links (#19489).
+func fabricInterfaceLinuxNames(cfg *config.Config) map[string]struct{} {
+	if cfg == nil || cfg.Chassis.Cluster == nil {
+		return nil
+	}
+	cc := cfg.Chassis.Cluster
+	out := make(map[string]struct{}, 4)
+	for _, fabName := range []string{cc.FabricInterface, cc.Fabric1Interface} {
+		if fabName == "" {
+			continue
+		}
+		out[config.LinuxIfName(fabName)] = struct{}{}
+		if ifCfg := cfg.Interfaces.Interfaces[fabName]; ifCfg != nil && ifCfg.LocalFabricMember != "" {
+			out[config.LinuxIfName(ifCfg.LocalFabricMember)] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func buildNeighborSnapshots(cfg *config.Config) []NeighborSnapshot {
 	if cfg == nil || len(cfg.Interfaces.Interfaces) == 0 {
 		return nil
 	}
+	fabricIfaces := fabricInterfaceLinuxNames(cfg)
 	seen := map[string]bool{}
 	out := make([]NeighborSnapshot, 0)
 	names := make([]string, 0, len(cfg.Interfaces.Interfaces))
@@ -193,6 +219,16 @@ func buildNeighborSnapshots(cfg *config.Config) []NeighborSnapshot {
 				for _, neigh := range neighs {
 					if neigh.IP == nil {
 						continue
+					}
+					// #19489: never export a competing MAC for a pinned fabric
+					// peer IP on a fabric overlay/parent into NeighborSnapshot,
+					// preventing poisoned kernel neighbors from reaching Rust's
+					// state.neighbors or dynamic_neighbors maps.
+					if _, isFabric := fabricIfaces[linuxName]; isFabric {
+						if expected := fabricPeerMACConstraint(neigh.IP.String()); len(expected) == 6 &&
+							!bytes.Equal(neigh.HardwareAddr, expected) {
+							continue
+						}
 					}
 					key := fmt.Sprintf("%d/%s", link.Attrs().Index, neigh.IP.String())
 					if seen[key] {

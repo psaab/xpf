@@ -1613,6 +1613,34 @@ constraint reminder in the #18719 sense (`docs/config-schema.md`,
   - **Re-key.** A link whose identity (parent ifindex, either MAC) changes,
     or that is removed, retires its tracker, and a raised alarm logs its
     clear.
+  - **Pinned peer identity and takeover rejection (#19489).** Once a fabric
+    slot learns its peer MAC from an address-matched neighbor entry, both
+    `pkg/daemon` (`reconcileFabricPeerMACObservations` in
+    `pkg/daemon/daemon_ha_fabric_pin.go`) and the live resolver in
+    `pkg/dataplane/userspace` (`selectFabricPeerMACConstrained` and
+    `buildNeighborSnapshots`, alongside the `#6554` link-local fallback)
+    enforce that pinned MAC. `FabricSnapshot` carries `peer_mac_pinned` so
+    Rust's `resolve_fabric_links_from_snapshots` and `populate_fabrics` never
+    fall back to unpinned `dynamic_neighbors`/`state.neighbors` when Go fails
+    closed with an empty `peer_mac`. A third speaker claiming `peerIP` in the
+    kernel neighbor table while the peer's control-plane incarnation is
+    unchanged cannot overwrite the pin, hijack L2 fabric redirects, retire an
+    active `#18719`/`#18775` alarm, or replace the cBPF known-source filter to
+    ignore itself: the competing MAC is refused across both overlay and parent
+    tables (even when the other table is healthy), a rate-limited daemon `WARN`
+    is logged, and `fabricsegment.Monitor.ObservePeerMACConflict` raises an
+    independent 15-minute `AlarmHold` conflict warning in `show chassis cluster
+    status` (held in `pendingConflicts` even before the watcher arms and merged
+    on arm). Legitimate peer MAC rotation remains automatic when the control
+    plane proves a new peer incarnation (authenticated `PeerBootEpoch` advance
+    or `SessionSync.PeerBootIncarnation` change — queuing a bounded active
+    reachability probe on the incarnation edge so `NUD_STALE` closes promptly
+    without a 2s storm, requiring `FabricNeighReachable` to rotate so a
+    pre-poisoned `NUD_STALE` entry cannot hijack a restart, and clearing the
+    trailing sibling signal across an OS reboot so one reboot never opens two
+    windows) or when fabric configuration changes (peer IP, fabric
+    interface/overlay, live `member-interfaces` swap preserving forwarding on
+    the old MAC until the peer switches, or cluster comms restart).
   - **No shutdown goroutine.** The reader starts no goroutine and never
     touches the fd after it returns. An earlier shutdown-on-cancel
     goroutine could hit an unrelated socket that had reused the fd number.
@@ -1622,7 +1650,10 @@ constraint reminder in the #18719 sense (`docs/config-schema.md`,
   above the redundancy-group blocks; monotonic per-link unstamped
   fabric-ingress drops (#18775) render alongside it as `Warning: fabric link
   <fab> (<parent>): N frame(s) from non-peer sources dropped as unstamped
-  fabric ingress, last ... (#18775)`.
+  fabric ingress, last ... (#18775)`, and rejected competing-MAC takeover
+  attempts (#19489) render as `Warning: fabric link <fab> (<parent>):
+  competing MAC(s) (...) claimed pinned fabric peer <ip> (pinned <mac>), N
+  event(s), last ...; retaining pinned peer identity (#19489)`.
   - Each evidence channel is logged once at the raise (WARN) and once at the
     clear (INFO, with the reason) and holds independently for `AlarmHold`
     (15 min) after its last observation (including tap frames from sources
