@@ -104,6 +104,7 @@ func TestChassisInterfaceMonitorDefinedNameCommits_15037(t *testing.T) {
 			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30",
 		}},
 		{"peer-only member via fabric", "ge-7/0/0", []string{
+			"set interfaces fab0 fabric-options member-interfaces ge-0/0/0",
 			"set interfaces fab1 fabric-options member-interfaces ge-7/0/0",
 		}},
 		{"local member via fabric", "ge-0/0/0", []string{
@@ -164,6 +165,7 @@ func TestChassisInterfaceMonitorFabricMemberWithOtherPhysical_16574(t *testing.T
 			unrelated,
 		}},
 		{"flat-set peer fabric member beside unrelated physical", "ge-7/0/0", []string{
+			"set interfaces fab0 fabric-options member-interfaces ge-0/0/0",
 			"set interfaces fab1 fabric-options member-interfaces ge-7/0/0",
 			unrelated,
 		}},

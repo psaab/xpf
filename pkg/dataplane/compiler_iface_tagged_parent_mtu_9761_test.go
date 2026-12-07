@@ -227,16 +227,18 @@ func TestATaggedBondFabricReferencePlansNoMTU_9872(t *testing.T) {
 	assertBondFabricPlansNoMTU9872(t, cfg, []string{"ge-0/0/0", "ge-0/0/1"})
 }
 
-// Node-1 box with members whose slots map to node 0 only: remote-only.
+// Node-1 box with fab0 members whose slots map to node 0 only: remote-only fab0
+// alongside node 1's local fab1 (#19423 requires node 1 to resolve a local fabric).
 func TestATaggedRemoteOnlyFabricReferencePlansNoMTU_9872(t *testing.T) {
 	tree := compileSetTree9872(t,
 		"set chassis cluster node 1",
 		"set chassis cluster authentication-key test-cluster-psk-9872",
 		"set interfaces fab0 mtu 1400",
 		"set interfaces fab0 vlan-tagging",
-		"set interfaces fab0 fabric-options member-interfaces ge-1/0/0",
-		"set interfaces fab0 fabric-options member-interfaces ge-2/0/0",
+		"set interfaces fab0 fabric-options member-interfaces ge-0/0/0",
+		"set interfaces fab0 fabric-options member-interfaces ge-0/0/1",
 		"set interfaces fab0 unit 10 vlan-id 10",
+		"set interfaces fab1 fabric-options member-interfaces ge-7/0/0",
 		"set security zones security-zone fabric interfaces fab0.10",
 	)
 	cfg, err := config.CompileConfigForNode(tree, 1)
@@ -246,20 +248,20 @@ func TestATaggedRemoteOnlyFabricReferencePlansNoMTU_9872(t *testing.T) {
 	if cfg.Chassis.Cluster == nil || cfg.Chassis.Cluster.NodeID != 1 {
 		t.Fatalf("premise: compiled for node %v, want node 1", cfg.Chassis.Cluster)
 	}
-	assertBondFabricPlansNoMTU9872(t, cfg, []string{"ge-1/0/0", "ge-2/0/0"})
+	assertBondFabricPlansNoMTU9872(t, cfg, []string{"ge-0/0/0", "ge-0/0/1"})
 }
 
-// The caveat lock: SlotToNodeID maps every non-7 slot to node 0, so the same
-// members on a node-0 box DO derive local. If that mapping ever changes, this
-// fails loudly instead of letting the remote-only cell above pass vacuously.
+// The caveat lock: SlotToNodeID maps slot 0 to node 0, so the same fab0 members
+// on a node-0 box DO derive local. If that mapping ever changes, this fails
+// loudly instead of letting the remote-only cell above pass vacuously.
 func TestFabricMembersDeriveLocalOnNode0_9872(t *testing.T) {
 	tree := compileSetTree9872(t,
 		"set chassis cluster node 0",
 		"set chassis cluster authentication-key test-cluster-psk-9872",
 		"set interfaces fab0 mtu 1400",
 		"set interfaces fab0 vlan-tagging",
-		"set interfaces fab0 fabric-options member-interfaces ge-1/0/0",
-		"set interfaces fab0 fabric-options member-interfaces ge-2/0/0",
+		"set interfaces fab0 fabric-options member-interfaces ge-0/0/0",
+		"set interfaces fab0 fabric-options member-interfaces ge-0/0/1",
 		"set interfaces fab0 unit 10 vlan-id 10",
 		"set security zones security-zone fabric interfaces fab0.10",
 	)
@@ -268,8 +270,8 @@ func TestFabricMembersDeriveLocalOnNode0_9872(t *testing.T) {
 		t.Fatalf("CompileConfigForNode: %v", err)
 	}
 	fab0 := cfg.Interfaces.Interfaces["fab0"]
-	if fab0 == nil || fab0.LocalFabricMember != "ge-1/0/0" {
-		t.Fatalf("premise: node-0 fab0 LocalFabricMember = %q, want ge-1/0/0 (first slot-1 member derives local)", fab0.LocalFabricMember)
+	if fab0 == nil || fab0.LocalFabricMember != "ge-0/0/0" {
+		t.Fatalf("premise: node-0 fab0 LocalFabricMember = %q, want ge-0/0/0 (first slot-0 member derives local)", fab0.LocalFabricMember)
 	}
 }
 
