@@ -484,6 +484,8 @@ func buildV6RenewMessage(hwaddr net.HardwareAddr, prev *Lease, prevPDs []Delegat
 	for _, mod := range mods {
 		mod(msg)
 	}
+	// Initial RFC 8415 §21.9 Elapsed Time is 0; v6SendAndRead updates it in
+	// place across retransmissions while preserving TransactionID (#19383).
 	msg.AddOption(dhcpv6.OptElapsedTime(0))
 
 	// RENEW targets the original server; REBIND omits the server DUID.
@@ -553,6 +555,8 @@ func buildV6RequestMessage(hwaddr net.HardwareAddr, prev *Lease, requestNA, requ
 	for _, mod := range mods {
 		mod(msg)
 	}
+	// Initial RFC 8415 §21.9 Elapsed Time is 0; v6SendAndRead updates it in
+	// place across retransmissions while preserving TransactionID (#19383).
 	msg.AddOption(dhcpv6.OptElapsedTime(0))
 	dhcpv6.WithServerID(prev.v6ServerDUID)(msg)
 	if requestNA {

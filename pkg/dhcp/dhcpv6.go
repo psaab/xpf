@@ -781,7 +781,10 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 		return nil, fmt.Errorf("DHCPv6 %s lease belongs to interface %q, not %q",
 			mode, prev.Interface, ifaceName)
 	}
-	client, err := nclient6.New(ifaceName)
+	client, err := nclient6.New(ifaceName,
+		nclient6.WithRetry(1),
+		nclient6.WithTimeout(v6ClientStepTimeout),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("create DHCPv6 client: %w", err)
 	}
@@ -824,7 +827,8 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 			dhcpv6.WithRequestedOptions(dhcpv6.OptionDNSRecursiveNameServer)(msg)
 		}
 
-		resp, err := client.SendAndRead(exCtx, nclient6.AllDHCPRelayAgentsAndServers, msg, v6StatelessMatcher(msg))
+		resp, err := v6SendAndRead(exCtx, client, nclient6.AllDHCPRelayAgentsAndServers, msg,
+			v6StatelessMatcher(msg), v6InfoRequestRetransmitPolicy())
 		if err != nil {
 			return nil, fmt.Errorf("DHCPv6 information-request: %w", err)
 		}
@@ -880,8 +884,8 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 			if err != nil {
 				return nil, fmt.Errorf("DHCPv6 build request: %w", err)
 			}
-			adv, err = client.SendAndRead(exCtx, nclient6.AllDHCPRelayAgentsAndServers, msg,
-				v6RequestMatcher(msg, prev.v6ServerDUID))
+			adv, err = v6SendAndRead(exCtx, client, nclient6.AllDHCPRelayAgentsAndServers, msg,
+				v6RequestMatcher(msg, prev.v6ServerDUID), v6RequestRetransmitPolicy())
 			if err != nil {
 				return nil, fmt.Errorf("DHCPv6 request: %w", err)
 			}
@@ -893,8 +897,8 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 			if err != nil {
 				return nil, fmt.Errorf("DHCPv6 build %s: %w", mode, err)
 			}
-			adv, err = client.SendAndRead(exCtx, nclient6.AllDHCPRelayAgentsAndServers, msg,
-				v6RenewMatcher(m, msg, prev, rebind))
+			adv, err = v6SendAndRead(exCtx, client, nclient6.AllDHCPRelayAgentsAndServers, msg,
+				v6RenewMatcher(m, msg, prev, rebind), v6RenewRetransmitPolicy(rebind))
 			if err != nil {
 				return nil, fmt.Errorf("DHCPv6 %s: %w", mode, err)
 			}
@@ -917,8 +921,6 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 	result.raSampled = true
 	return result, nil
 }
-
-const v6AdvertiseCollectionTime = time.Second
 
 var v6IAPDIAID = [4]byte{0, 0, 0, 1}
 
@@ -1161,52 +1163,6 @@ func v6SelectAdvertise(advertises []*dhcpv6.Message) *dhcpv6.Message {
 		}
 	}
 	return best
-}
-
-// v6Acquire attempts rapid commit first, then collects ordinary Advertises
-// for RFC 8415 Preference selection. Preference 255 is an immediate choice;
-// otherwise the one-second collection window lets slower servers compete.
-func v6Acquire(ctx context.Context, client *nclient6.Client, modifiers []dhcpv6.Modifier) (*dhcpv6.Message, error) {
-	solicit, err := dhcpv6.NewSolicit(client.InterfaceAddr(), modifiers...)
-	if err != nil {
-		return nil, fmt.Errorf("build SOLICIT: %w", err)
-	}
-	dhcpv6.WithRapidCommit(solicit)
-	var advertises []*dhcpv6.Message
-	matcher := func(resp *dhcpv6.Message) bool {
-		if v6ReplyMatches(solicit, resp, nil) {
-			return true
-		}
-		if !v6AdvertiseMatches(solicit, resp) {
-			return false
-		}
-		advertises = append(advertises, resp)
-		return v6AdvertisePreference(resp) == 255
-	}
-	collectCtx, cancel := context.WithTimeout(ctx, v6AdvertiseCollectionTime)
-	adv, err := client.SendAndRead(collectCtx, nclient6.AllDHCPRelayAgentsAndServers, solicit, matcher)
-	cancel()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err == nil && adv.MessageType == dhcpv6.MessageTypeReply {
-		return adv, nil
-	}
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return nil, err
-	}
-	best := v6SelectAdvertise(advertises)
-	if best == nil {
-		return nil, nclient6.ErrNoResponse
-	}
-	request, err := dhcpv6.NewRequestFromAdvertise(best, modifiers...)
-	if err != nil {
-		return nil, fmt.Errorf("build REQUEST from selected ADVERTISE: %w", err)
-	}
-	return client.SendAndRead(ctx, nclient6.AllDHCPRelayAgentsAndServers, request,
-		func(resp *dhcpv6.Message) bool {
-			return v6ReplyMatches(request, resp, best.Options.ServerID())
-		})
 }
 
 // selectIANAAddress chooses a single, deterministic IA_NA address from a

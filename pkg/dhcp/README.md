@@ -155,10 +155,30 @@ the debounced `onAddressChange` callback when content changed.
 - **DHCPv6 acquisition validation (#10858)**: acquisition and stateless replies
   must match the client DUID and successful message status; IA_NA / IA_PD
   contents are accepted only for the requested IAID and successful IA status.
-  A non-rapid-commit acquisition collects Advertises for one second and
-  Requests the highest-Preference offer (Preference 255 is immediate), then
-  accepts the Reply only from that selected server. Stateless Information
-  Replies require a server DUID and cannot commit DNS on an error status.
+  A non-rapid-commit acquisition collects Advertises during the first RT
+  (`SOL_TIMEOUT` = 1s) and Requests the highest-Preference offer (Preference
+  255 and rapid-commit Replies are immediate), then accepts the Reply only from
+  that selected server. Stateless Information Replies require a server DUID and
+  cannot commit DNS on an error status.
+- **DHCPv6 RFC 8415 retransmission and Elapsed Time (#19383, RFC 8415
+  §15/§16.1/§18.2.1/§18.2.2/§18.2.4-6/§21.9)**: `dhcpv6_retransmit.go` drives
+  per-step RFC 8415 exponential backoff (`v6Acquire` / `v6SendAndRead`) on a
+  single-attempt `nclient6.Client` (`WithRetry(1)`, `WithTimeout(2h)`) so
+  `nclient6` never resends frozen `OptElapsedTime(0)` bytes. If no valid
+  Advertise or rapid-commit Reply arrives within the first SOLICIT RT
+  (`v6AdvertiseCollectionTime` = 1s, `RT_0 > IRT`), `v6Acquire` keeps the same
+  socket and **same `TransactionID`**, retransmits `SOLICIT` with exponential
+  backoff (`SOL_TIMEOUT` = 1s, `SOL_MAX_RT` = 3600s, bounded by `exCtx`) and
+  monotonically updated `OptElapsedTime` (0 on attempt 0, centiseconds
+  saturated at `0xffff` = 655.35s so `insomniacslk/dhcp`'s `uint16` encoder
+  cannot wrap to 0), and accepts the **first** valid Advertise or rapid-commit
+  Reply after the first RT immediately without waiting out the full RT.
+  `REQUEST` (`REQ_TIMEOUT` = 1s, `REQ_MAX_RT` = 30s, `REQ_MAX_RC` = 10),
+  `RENEW` (`REN_TIMEOUT` = 10s, `REN_MAX_RT` = 600s), `REBIND` (`REB_TIMEOUT`
+  = 10s, `REB_MAX_RT` = 600s), and stateless `INFORMATION-REQUEST`
+  (`INF_TIMEOUT` = 1s, `INF_MAX_RT` = 3600s) share `v6SendAndRead` with
+  constant `TransactionID`, monotonic `OptElapsedTime` saturation, and prompt
+  `ctx.Done()` cancellation. Pinned by `dhcpv6_retransmit_19383_test.go`.
 - **DHCPv6 explicit valid-lifetime-0 invalidation (RFC 8415 §18.2.10.1,
   #5927)**: a Reply that carries an IA_NA whose IAADDR(s) are **all
   valid-lifetime 0** is the server's directive to STOP using the held
