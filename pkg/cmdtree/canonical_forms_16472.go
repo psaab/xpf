@@ -149,27 +149,33 @@ func CanonicalForms(canon []string) (string, string, []string, string) {
 					break
 				}
 				if node.HasDynamic() {
-					pendingChildren = node.Children
-					pendingSelector = selectorOpen
-					pendingOptions = node.Options
-					awaitValue = true
-					slotChain = append([]string(nil), full...)
-					slotVocab = hasPlainSubcommand16472(node.Children)
-					slotOptions = node.Options
-					slotCompleted = false
+					// #19421: an optional dynamic node (RequiresValue
+					// was handled above) consumes the next token as a
+					// dynamic value ONLY if it is not a declared
+					// keyword child in node.Children (matching
+					// Canonicalize). Otherwise leave pendingChildren
+					// nil and awaitValue false so the keyword resolves
+					// normally on the next iteration.
+					if i+1 < len(canon) && !isKeywordChild16472(node.Children, canon[i+1]) {
+						pendingChildren = node.Children
+						pendingSelector = selectorOpen
+						pendingOptions = node.Options
+						awaitValue = true
+						slotChain = append([]string(nil), full...)
+						slotVocab = hasPlainSubcommand16472(node.Children)
+						slotOptions = node.Options
+						slotCompleted = false
+					}
 				} else if hasPlaceholderChild16472(node) {
 					// #16469: same keyword-peek as the top-level
 					// placeholder arm — a keyword child of this
 					// node must not be eaten as the placeholder's
-					// value; it resolves in the pending arm on
-					// the next iteration.
-					pendingChildren = node.Children
-					pendingSelector = selectorOpen
-					pendingOptions = node.Options
-					if i+1 < len(canon) {
-						if _, isKeyword := node.Children[canon[i+1]]; !isKeyword {
-							awaitValue = true
-						}
+					// value; it resolves on the next iteration.
+					if i+1 < len(canon) && !isKeywordChild16472(node.Children, canon[i+1]) {
+						pendingChildren = node.Children
+						pendingSelector = selectorOpen
+						pendingOptions = node.Options
+						awaitValue = true
 					}
 				}
 				current = node.Children
@@ -219,19 +225,29 @@ func CanonicalForms(canon []string) (string, string, []string, string) {
 			break
 		}
 		if node.HasDynamic() {
-			// A dynamic value slot: the next token is data. A PLACEHOLDER
-			// child (`<destination>` under `show route`) is only a
-			// value slot, never a keyword: a following keyword such
-			// as `table` resolves in the pending arm above as a real
-			// subcommand, it is not swallowed as the value.
-			pendingChildren = node.Children
-			pendingSelector = selectorOpen
-			pendingOptions = node.Options
-			awaitValue = true
-			slotChain = append([]string(nil), full...)
-			slotVocab = hasPlainSubcommand16472(node.Children)
-			slotOptions = node.Options
-			slotCompleted = false
+			// Optional dynamic value slot (#19421): the next token
+			// fills the dynamic slot ONLY if it is not a declared
+			// keyword child of this node. Canonicalize resolves child
+			// keywords of optional dynamic nodes (`show interfaces
+			// queue|terse|detail|extensive|statistics|tunnel`, `show
+			// security zones detail|terse`, `show security nat
+			// source|destination rule detail|all`, `show
+			// class-of-service classifier|rewrite-rule name|type`,
+			// `monitor interface traffic`) as bare-form vocabulary
+			// rather than dynamic values. Leaving pendingChildren nil
+			// and awaitValue false lets a keyword child fall through
+			// to the normal arms on the next iteration without
+			// collapsing base/full or minting a spurious chainForm.
+			if i+1 < len(canon) && !isKeywordChild16472(node.Children, canon[i+1]) {
+				pendingChildren = node.Children
+				pendingSelector = selectorOpen
+				pendingOptions = node.Options
+				awaitValue = true
+				slotChain = append([]string(nil), full...)
+				slotVocab = hasPlainSubcommand16472(node.Children)
+				slotOptions = node.Options
+				slotCompleted = false
+			}
 			if node.Children == nil {
 				break
 			}
@@ -253,10 +269,8 @@ func CanonicalForms(canon []string) (string, string, []string, string) {
 			// non-keyword token (or end of line) fills the slot.
 			// Consumers: canonicalForms and canonicalPrefix
 			// (audit, via canonicalForms) — both fixed here.
-			if i+1 < len(canon) {
-				if _, isKeyword := node.Children[canon[i+1]]; !isKeyword {
-					awaitValue = true
-				}
+			if i+1 < len(canon) && !isKeywordChild16472(node.Children, canon[i+1]) {
+				awaitValue = true
 			}
 			if node.Children == nil {
 				break
@@ -319,6 +333,17 @@ func hasPlaceholderChild16472(node *Node) bool {
 		}
 	}
 	return false
+}
+
+// isKeywordChild16472 reports whether word is a declared keyword child
+// in children, excluding `<...>` placeholder entries which name value
+// slots rather than operator-typed keywords (#14196, #19421).
+func isKeywordChild16472(children map[string]*Node, word string) bool {
+	if strings.HasPrefix(word, "<") {
+		return false
+	}
+	_, ok := children[word]
+	return ok
 }
 
 // canonicalPrefix is the base (selector-free) form of canon, for audit.
@@ -394,23 +419,19 @@ func chargeTokens16472(words []string) []string {
 	// pendingComplete reports whether the word just consumed opened a
 	// value slot (CanonicalForms' awaitValue state at that point). The
 	// FIRST charge word after it is routing information, not a value:
-	// a plain child keyword of the slot's node is a completed
-	// subcommand under the value (`detail` under `zones <name>`), a
-	// ModifierOnly child is a pre-value charge keyword (`queue` under
-	// `interfaces`, judged before any name), anything else means the
+	// a plain child keyword of a mandatory slot's node is a completed
+	// subcommand under the already-filled placeholder (`detail` under
+	// `ids-option <name>`), a keyword child of an optional dynamic node
+	// (`detail` under `zones`, `queue` under `interfaces`) resolves
+	// directly without filling the slot, and anything else means the
 	// charge ends inside the slot or names a sibling of it.
 	pendingComplete := false
-	pendingPlaceholderOnly := false
 	var pendingNode *Node
 	for _, w := range words {
 		if pendingComplete {
 			if child, ok := pendingNode.Children[w]; ok && isPlainSubcommand16472(child) {
-				if !pendingPlaceholderOnly {
-					tokens = append(tokens, placeholderValue16472)
-				}
 				tokens = append(tokens, w)
 				pendingComplete = false
-				pendingPlaceholderOnly = false
 				pendingNode = nil
 				current = child.Children
 				if child.HasDynamic() && !child.ModifierOnly {
@@ -420,7 +441,6 @@ func chargeTokens16472(words []string) []string {
 					current = child.Children
 				} else if child.HasDynamic() {
 					pendingComplete = true
-					pendingPlaceholderOnly = false
 					pendingNode = child
 					current = child.Children
 				}
@@ -483,7 +503,6 @@ func chargeTokens16472(words []string) []string {
 			// following keyword proves it is a sibling (`table`
 			// beside `show route`'s <destination>).
 			pendingComplete = true
-			pendingPlaceholderOnly = true
 			pendingNode = node
 			current = node.Children
 		default:
@@ -539,13 +558,12 @@ func DistinctNarrowerAllowed(rules config.CompiledLoginRegexes, matched, command
 	// vacuous `Allowed` boolean). But the requirement must not demand
 	// affirmation for classes with NO allow rule at all (R09's
 	// deny-only rescue): detect an allow rule by its participation —
-	// the base form's verdict carries DecidedBy==Allow exactly when an
-	// allow rule matched or an allowlist refused it.
+	// because cmdVerdict was already proven != LoginRegexDeny above,
+	// evaluateForm sets cmdVerdict.DecidedBy==LoginRegexAllow iff an
+	// allow rule is configured (whether it matched or missed the
+	// allowlist, #19421).
 	affirmed := cmdVerdict.DecidedBy == config.LoginRegexAllow && cmdVerdict.Allowed
-	allowParticipates := false
-	if d := rules.Evaluate(baseForm); d.DecidedBy == config.LoginRegexAllow {
-		allowParticipates = true
-	}
+	allowParticipates := cmdVerdict.DecidedBy == config.LoginRegexAllow
 	for _, form := range append([]string{fullForm}, selectorForms...) {
 		if form == baseForm {
 			continue
@@ -568,16 +586,10 @@ func DistinctNarrowerAllowed(rules config.CompiledLoginRegexes, matched, command
 	if allowParticipates && !affirmed {
 		return false
 	}
-	// R07 (B4): when a pipe is present AND an allow rule participates,
-	// the affirmation must hold on a PIPE-LESS spelling. A decision
-	// rescued only because `matched` (with pipe text) affirmed would
-	// let `| match interfaces` smuggle an allow written for an
-	// unrelated word past a base deny. R12's deny-only class has no
-	// allow rule to smuggle, so its benign pipe must not block the
-	// rescue.
-	if matched != command && allowParticipates && !affirmed {
-		return false
-	}
+	// R07 (B4): affirmation was measured solely on pipe-less spellings
+	// above, so `matched` (carrying pipe text) can never smuggle an
+	// allow past a base deny, while R12's deny-only benign pipe still
+	// passes unless `matched` itself is tier-denied.
 	if matched != command && rules.Evaluate(matched).DecidedBy == config.LoginRegexDeny {
 		return false
 	}

@@ -366,7 +366,13 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 		if full == base {
 			return ChargeForms(base), true
 		}
-		return CanonicalForms(full, base)
+		// #19421: `name`/`type` are declared keyword children of the
+		// optional dynamic parent (`classifier`/`rewrite-rule`). Do not
+		// inject the bare parent charge alongside `full`, or anchored
+		// rules on the bare parent (`allow ^show class-of-service
+		// classifier$` / `deny ^show class-of-service classifier$`)
+		// would widen/diverge from the console's CanonicalForms.
+		return CanonicalForms(full, "")
 	case "cos-scheduler-map":
 		name := strings.TrimPrefix(topic, "cos-scheduler-map:")
 		if name == "" {
