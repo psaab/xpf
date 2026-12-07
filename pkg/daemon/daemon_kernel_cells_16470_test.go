@@ -31,6 +31,7 @@ var daemonKernelCells16470 = []string{
 	// overlay in place (same kernel ifindex, zero delete-then-recreate flap).
 	"TestApplyFabricIPVLANNoPreBindDeleteInKernel_19150",
 	"TestBackupRouterFollowsGatewayMoveOnKernel12583",
+	"TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438",
 	"TestBackupRouterLeavesNonManagementLinkOnKernel12583",
 	"TestBackupRouterRemovedOnKernel14972",
 	"TestBackupRouterSteadyStateOnKernel12583",

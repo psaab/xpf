@@ -71,7 +71,12 @@ func mgmtStaticKernelIfNameResolver(cfg *config.Config) mgmtStaticIfNameResolver
 // entries (see mgmtStaticRouteRealm). Table 999 is dedicated to management
 // interfaces; a global static is copied here only when every next-hop resolves
 // to a management interface (explicitly, or through a connected table-999
-// route).
+// route). A configured system backup-router must likewise resolve to a
+// management interface; when none carries its gateway yet, installation is
+// refused (never sent with LinkIndex 0), any stale table-999 backup-router
+// route is reaped, and an error wrapping ENETUNREACH is returned so the
+// management-route debt loop retries until a management interface carries the
+// gateway subnet (#19438).
 func (d *Daemon) applyMgmtVRFStaticRoutesTo(
 	nlh mgmtRouteProgrammer,
 	cfg *config.Config,
@@ -88,7 +93,7 @@ func (d *Daemon) applyMgmtVRFStaticRoutesTo(
 		current[i] = routes
 	}
 
-	desired := mgmtStaticRoutesDesired(nlh, cfg, mgmtSet, current)
+	desired, errs := mgmtStaticRoutesPlan(nlh, cfg, mgmtSet, current)
 	present := make(map[string]struct{}, len(desired))
 	applied := make(map[string]struct{}, len(desired))
 	overwritten := make(map[string]struct{}, len(desired))
@@ -113,12 +118,19 @@ func (d *Daemon) applyMgmtVRFStaticRoutesTo(
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	var errs []error
 	for _, key := range keys {
 		if _, exists := present[key]; exists {
 			continue
 		}
 		target := desired[key]
+		if !mgmtStaticRouteHasPinnedLinks(target.route) {
+			slog.Warn("mgmt VRF static route: refusing unpinned table-999 route",
+				"destination", mgmtRouteDstKey(target.route.Dst, target.family),
+				"table", mgmtVRFTableID)
+			errs = append(errs, fmt.Errorf("mgmt VRF static route %s: output link unresolved: %w",
+				mgmtRouteDstKey(target.route.Dst, target.family), unix.ENETUNREACH))
+			continue
+		}
 		if err := nlh.RouteReplace(&target.route); err != nil {
 			slog.Warn("mgmt VRF static route: replace failed",
 				"destination", mgmtRouteDstKey(target.route.Dst, target.family),
@@ -168,9 +180,19 @@ func mgmtStaticRoutesDesired(
 	mgmtSet map[string]bool,
 	current [2][]netlink.Route,
 ) map[string]mgmtStaticRouteTarget {
+	desired, _ := mgmtStaticRoutesPlan(nlh, cfg, mgmtSet, current)
+	return desired
+}
+
+func mgmtStaticRoutesPlan(
+	nlh mgmtRouteProgrammer,
+	cfg *config.Config,
+	mgmtSet map[string]bool,
+	current [2][]netlink.Route,
+) (map[string]mgmtStaticRouteTarget, []error) {
 	desired := make(map[string]mgmtStaticRouteTarget)
 	if cfg == nil || len(mgmtSet) == 0 {
-		return desired
+		return desired, nil
 	}
 	resolveIfName := mgmtStaticKernelIfNameResolver(cfg)
 
@@ -209,21 +231,30 @@ func mgmtStaticRoutesDesired(
 	}
 	connected := [2][]netlink.Route{current[0], current[1]}
 	inferredV6 := inferIPv6StaticNextHopInterfaces(cfg, inferenceOverlay)[""]
+	var planErrs []error
 	for _, b := range backups {
 		backup := b.route
-		// #12583: the kernel lists a gateway route with the output link it
-		// chose, so the backup-router takes its gateway's management link
-		// like an interface-less static next-hop. The listed route then
-		// matches the desired one, and a gateway that moves to another link
-		// moves the route. A gateway that resolves to no management link
-		// keeps LinkIndex 0, which never matches the listed route: every
-		// reconcile replaces it, so the kernel re-checks the gateway, and an
-		// unreachable one fails the apply and has its stale route deleted
-		// (#5867).
-		if linkIndex, ok := mgmtStaticImplicitLinkIndex(nlh, mgmtSet, backup.Gw, b.family,
-			connected[mgmtStaticFamilyIndex(b.family)], inferredV6[backupV6Gateway], resolveIfName); ok {
-			backup.LinkIndex = linkIndex
+		// #12583, #19438: the kernel lists a gateway route with the output link
+		// it chose, so the backup-router takes its gateway's management link
+		// like an interface-less static next-hop. When no management interface
+		// carries the gateway yet, NEVER install with LinkIndex 0: Linux's
+		// fib_check_nh_v4_gw / ip6_route_check_nh falls back to a full lookup
+		// and would install the table-999 route egressing a non-management
+		// main-table port while returning nil error. Fail closed instead so
+		// stale table-999 backup-router routes are reaped and management-route
+		// debt retries until a management interface carries the gateway subnet.
+		linkIndex, ok := mgmtStaticImplicitLinkIndex(nlh, mgmtSet, backup.Gw, b.family,
+			connected[mgmtStaticFamilyIndex(b.family)], inferredV6[backupV6Gateway], resolveIfName)
+		if !ok || linkIndex <= 0 {
+			slog.Warn("mgmt VRF backup-router: gateway resolves to no management interface; refusing table-999 install",
+				"destination", mgmtRouteDstKey(backup.Dst, b.family),
+				"gateway", backup.Gw.String(), "table", mgmtVRFTableID)
+			planErrs = append(planErrs, fmt.Errorf(
+				"mgmt VRF backup-router %s via %s: no management interface carries gateway: %w",
+				mgmtRouteDstKey(backup.Dst, b.family), backup.Gw, unix.ENETUNREACH))
+			continue
 		}
+		backup.LinkIndex = linkIndex
 		mgmtAddStaticRoute(desired, backup, b.family)
 	}
 
@@ -349,7 +380,7 @@ func mgmtStaticRoutesDesired(
 			}
 		}
 	}
-	return desired
+	return desired, planErrs
 }
 
 // mgmtStaticRouteConnectedInventory snapshots table 999 for FRR's static-route
@@ -591,28 +622,78 @@ func mgmtStaticFamilyIndex(family int) int {
 	return 0
 }
 
+// mgmtStaticConnectedLinkIndex resolves the most-specific (LPM) live table-999
+// connected route covering gateway. A strictly longer prefix wins regardless of
+// slice order; equal-length matches on distinct links are ambiguous and refused
+// (#19438).
 func mgmtStaticConnectedLinkIndex(gateway net.IP, routes []netlink.Route) (int, bool) {
-	linkIndex, found := 0, false
 	family := mgmtStaticIPFamily(gateway)
+	wantBits := 32
+	if family == netlink.FAMILY_V6 {
+		wantBits = 128
+	}
+	bestBits, bestLinkIndex, ambiguous := -1, 0, false
 	for _, route := range routes {
-		if !mgmtRouteIsConnected(route, family) || !route.Dst.Contains(gateway) {
+		if route.LinkIndex <= 0 || !mgmtRouteIsConnected(route, family) || !route.Dst.Contains(gateway) {
 			continue
 		}
-		if !found {
-			linkIndex, found = route.LinkIndex, true
+		ones, bits := route.Dst.Mask.Size()
+		if bits != wantBits || ones <= 0 {
 			continue
 		}
-		if route.LinkIndex != linkIndex {
-			return 0, false
+		if ones > bestBits {
+			bestBits, bestLinkIndex, ambiguous = ones, route.LinkIndex, false
+		} else if ones == bestBits && route.LinkIndex != bestLinkIndex {
+			ambiguous = true
 		}
 	}
-	return linkIndex, found
+	if bestBits < 0 || ambiguous {
+		return 0, false
+	}
+	return bestLinkIndex, true
+}
+
+// mgmtLinkIndexInSet verifies that a resolved output LinkIndex belongs to one
+// of the management interfaces in mgmtSet so a non-management link can never be
+// adopted.
+func mgmtLinkIndexInSet(nlh mgmtRouteProgrammer, mgmtSet map[string]bool, linkIndex int) bool {
+	if linkIndex <= 0 {
+		return false
+	}
+	for name, ok := range mgmtSet {
+		if !ok || !config.IsManagementIfName(name) {
+			continue
+		}
+		link, err := nlh.LinkByName(name)
+		if err != nil || link == nil || link.Attrs() == nil {
+			continue
+		}
+		if link.Attrs().Index == linkIndex {
+			return true
+		}
+	}
+	return false
+}
+
+// mgmtStaticRouteHasPinnedLinks checks that a table-999 route pins an explicit
+// positive LinkIndex on its single-path target or on every multipath leg.
+func mgmtStaticRouteHasPinnedLinks(route netlink.Route) bool {
+	if len(route.MultiPath) == 0 {
+		return route.LinkIndex > 0
+	}
+	for _, hop := range route.MultiPath {
+		if hop == nil || hop.LinkIndex <= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // mgmtStaticImplicitLinkIndex resolves the management output link of a gateway
 // configured without an interface: the live table-999 connected route that
-// contains it or, for IPv6, the management link that the static next-hop
-// inference assigns from the configured prefixes (inferredIf).
+// contains it (verified against mgmtSet) or, for IPv6, the management link
+// that the static next-hop inference assigns from the configured prefixes
+// (inferredIf).
 func mgmtStaticImplicitLinkIndex(
 	nlh mgmtRouteProgrammer,
 	mgmtSet map[string]bool,
@@ -622,7 +703,8 @@ func mgmtStaticImplicitLinkIndex(
 	inferredIf string,
 	resolveIfName mgmtStaticIfNameResolver,
 ) (int, bool) {
-	if linkIndex, ok := mgmtStaticConnectedLinkIndex(gateway, connected); ok {
+	if linkIndex, ok := mgmtStaticConnectedLinkIndex(gateway, connected); ok &&
+		mgmtLinkIndexInSet(nlh, mgmtSet, linkIndex) {
 		return linkIndex, true
 	}
 	if family != netlink.FAMILY_V6 || inferredIf == "" {

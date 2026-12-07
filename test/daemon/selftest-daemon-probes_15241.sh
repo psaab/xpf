@@ -264,6 +264,8 @@ cat > "$d/canned.txt" <<'EOF'
 --- PASS: TestBackupRouterUnreachableGatewayFailsClosedOnKernel12583 (0.01s)
 === RUN   TestBackupRouterLeavesNonManagementLinkOnKernel12583
 --- PASS: TestBackupRouterLeavesNonManagementLinkOnKernel12583 (0.01s)
+=== RUN   TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438
+--- PASS: TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438 (0.01s)
 === RUN   TestBackupRouterRemovedOnKernel14972
 --- PASS: TestBackupRouterRemovedOnKernel14972 (0.01s)
 === RUN   TestMgmtStaticECMPLifecycleInKernel12539
@@ -322,7 +324,7 @@ EOF
 chmod +x "$d/go"
 : > "$d/argv.log"
 out=$(RUNNER_RAN_MARKER="$d/runner.ran" GO_RAN_MARKER="$d/go.ran" CANNED_GO_OUTPUT="$d/canned.txt" GO_ARGV_LOG="$d/argv.log" GOFLAGS=-json PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all 39 daemon kernel cells ran and passed" && grep -q "go json=false argv: <test> <-json=false>" "$d/argv.log"; then
+if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all 40 daemon kernel cells ran and passed" && grep -q "go json=false argv: <test> <-json=false>" "$d/argv.log"; then
 	ok "-json=false pinned: fake go argv carries <-json=false> and the run passes the by-name guard"
 else
 	bad "-json=false pin: rc=$rc (want argv line with <test> <-json=false> and leg PASS): out=$out argv=$(cat "$d/argv.log" 2>/dev/null)"
@@ -366,6 +368,8 @@ cat > "$d/canned.txt" <<'EOF'
 --- PASS: TestBackupRouterUnreachableGatewayFailsClosedOnKernel12583 (0.01s)
 === RUN   TestBackupRouterLeavesNonManagementLinkOnKernel12583
 --- PASS: TestBackupRouterLeavesNonManagementLinkOnKernel12583 (0.01s)
+=== RUN   TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438
+--- PASS: TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438 (0.01s)
 === RUN   TestBackupRouterRemovedOnKernel14972
 --- PASS: TestBackupRouterRemovedOnKernel14972 (0.01s)
 === RUN   TestMgmtStaticECMPLifecycleInKernel12539
@@ -413,7 +417,7 @@ cat > "$d/canned.txt" <<'EOF'
 EOF
 write_fake_go "$d/go" "$d/canned.txt"
 out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all 39 daemon kernel cells ran and passed"; then
+if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all 40 daemon kernel cells ran and passed"; then
 	ok "positive control: good run passes"
 else
 	bad "positive control: rc=$rc: $out"
@@ -463,6 +467,8 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 --- PASS: TestBackupRouterUnreachableGatewayFailsClosedOnKernel12583 (0.01s)
 === RUN   TestBackupRouterLeavesNonManagementLinkOnKernel12583
 --- PASS: TestBackupRouterLeavesNonManagementLinkOnKernel12583 (0.01s)
+=== RUN   TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438
+--- PASS: TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438 (0.01s)
 === RUN   TestBackupRouterRemovedOnKernel14972
 --- PASS: TestBackupRouterRemovedOnKernel14972 (0.01s)
 === RUN   TestMgmtStaticECMPLifecycleInKernel12539
@@ -556,6 +562,8 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 --- PASS: TestBackupRouterUnreachableGatewayFailsClosedOnKernel12583 (0.01s)
 === RUN   TestBackupRouterLeavesNonManagementLinkOnKernel12583
 --- PASS: TestBackupRouterLeavesNonManagementLinkOnKernel12583 (0.01s)
+=== RUN   TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438
+--- PASS: TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438 (0.01s)
 === RUN   TestBackupRouterRemovedOnKernel14972
 --- PASS: TestBackupRouterRemovedOnKernel14972 (0.01s)
 === RUN   TestMgmtStaticECMPLifecycleInKernel12539
@@ -668,6 +676,8 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 --- PASS: TestBackupRouterUnreachableGatewayFailsClosedOnKernel12583 (0.01s)
 === RUN   TestBackupRouterLeavesNonManagementLinkOnKernel12583
 --- PASS: TestBackupRouterLeavesNonManagementLinkOnKernel12583 (0.01s)
+=== RUN   TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438
+--- PASS: TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438 (0.01s)
 === RUN   TestBackupRouterRemovedOnKernel14972
 --- PASS: TestBackupRouterRemovedOnKernel14972 (0.01s)
 === RUN   TestMgmtStaticECMPLifecycleInKernel12539
@@ -763,6 +773,8 @@ cat > "$d/canned.txt" <<'CANNED_EOF'
 --- PASS: TestBackupRouterUnreachableGatewayFailsClosedOnKernel12583 (0.01s)
 === RUN   TestBackupRouterLeavesNonManagementLinkOnKernel12583
 --- PASS: TestBackupRouterLeavesNonManagementLinkOnKernel12583 (0.01s)
+=== RUN   TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438
+--- PASS: TestBackupRouterIPv6LeavesNonManagementLinkOnKernel19438 (0.01s)
 === RUN   TestBackupRouterRemovedOnKernel14972
 --- PASS: TestBackupRouterRemovedOnKernel14972 (0.01s)
 === RUN   TestMgmtStaticECMPLifecycleInKernel12539

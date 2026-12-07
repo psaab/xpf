@@ -23,7 +23,18 @@ func backupDsts15780(t *testing.T, cmds []string) []string {
 		t.Fatal("no active config")
 	}
 	fake := &mgmtStaticRouteFake11449{links: map[string]int{"fxp0": 7}}
-	current := [2][]netlink.Route{}
+	current := [2][]netlink.Route{
+		{{
+			Family:    netlink.FAMILY_V4,
+			Dst:       mustRoute11449(t, "192.0.2.0/24"),
+			LinkIndex: 7,
+			Table:     mgmtVRFTableID,
+			Type:      unix.RTN_UNICAST,
+			Protocol:  unix.RTPROT_KERNEL,
+			Scope:     netlink.SCOPE_LINK,
+		}},
+		nil,
+	}
 	desired := mgmtStaticRoutesDesired(fake, cfg, map[string]bool{"fxp0": true}, current)
 	var dsts []string
 	for _, target := range desired {

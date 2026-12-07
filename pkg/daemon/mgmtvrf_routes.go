@@ -144,11 +144,16 @@ func mgmtVRFRouteInventory(
 	return operators, dynamic, controlFabricConnected, connectedPrefixes, nil
 }
 
-// mgmtRouteIsConnected recognizes the kernel's directly-connected route shape.
-// IPv4 connected routes use link scope; Linux lists IPv6 connected routes with
-// universe scope, so accepting only SCOPE_LINK silently misses the live v6 RIB.
+// mgmtRouteIsConnected recognizes the kernel's directly-connected unicast route
+// shape. IPv4 connected routes use link scope; Linux lists IPv6 connected
+// routes with universe scope, so accepting only SCOPE_LINK silently misses the
+// live v6 RIB. Non-unicast kernel routes (local, broadcast, anycast, multicast,
+// unreachable, blackhole) are excluded (#19438).
 func mgmtRouteIsConnected(route netlink.Route, family int) bool {
 	if route.Protocol != unix.RTPROT_KERNEL || route.Dst == nil || route.Gw != nil {
+		return false
+	}
+	if route.Type != 0 && route.Type != unix.RTN_UNICAST {
 		return false
 	}
 	if route.Scope == netlink.SCOPE_LINK {

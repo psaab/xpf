@@ -4565,10 +4565,12 @@ never lock an operator out of a remote box it manages.
   DHCP-only management addresses. The backup-router's gateway resolves to its
   management output link the same way, so the kernel's listed route (which
   carries the output link the kernel chose) matches the desired route and an
-  unchanged reconcile replaces nothing. A gateway on no management link keeps
-  no output link and is replaced on every reconcile, so the kernel re-checks
-  it; an unreachable gateway fails the apply and its stale route is deleted
-  (#12583).
+  unchanged reconcile replaces nothing. A gateway that resolves to no
+  management link is refused (never sent with `LinkIndex == 0` so the kernel
+  cannot bind table 999 onto a non-management data-plane port): any stale
+  table-999 backup-router route is deleted and the apply fails closed with
+  `ENETUNREACH`, latching management-route debt until a management interface
+  carries the gateway subnet (#12583, #19438).
   DHCP-learned management-VRF routes are reconciled alongside them before
   networkd; their error is latched into a separate management-route leg of the
   same routing debt, including errors from management-only DHCP callbacks.

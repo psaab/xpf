@@ -229,6 +229,7 @@ func TestMgmtStaticNoDirectResolveKernelIfNameCensus18985(t *testing.T) {
 	}
 	hoisted := map[string]bool{
 		"mgmtStaticRoutesDesired":            true,
+		"mgmtStaticRoutesPlan":               true,
 		"mgmtStaticRouteIsManagementScoped":  true,
 		"mgmtStaticConfigConnectedInterface": true,
 		"mgmtStaticImplicitLinkIndex":        true,
