@@ -45,7 +45,6 @@ fn mqfq_pop_snapshot_stack_bounded_to_tx_batch_size() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 8 * 1024 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -150,7 +149,6 @@ fn mqfq_drain_all_teardown_clears_stack() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 8 * 1024 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -227,7 +225,6 @@ fn mqfq_brief_idle_reentry_exercises_both_max_arms() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );

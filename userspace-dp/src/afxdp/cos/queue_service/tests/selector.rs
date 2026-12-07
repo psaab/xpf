@@ -43,7 +43,6 @@ fn nonexact_guarantee_skips_residual_only_scheduler_map_queue() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -91,7 +90,6 @@ fn exact_demand_mask_excludes_starved_exact_queue() {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: COS_MIN_BURST_BYTES,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
     let mut root = test_cos_runtime_with_queues(
@@ -135,7 +133,6 @@ fn residual_and_exact_test_root(exact_surplus_sharing: bool) -> CoSInterfaceRunt
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -150,7 +147,6 @@ fn residual_and_exact_test_root(exact_surplus_sharing: bool) -> CoSInterfaceRunt
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 16,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
         ],
@@ -361,7 +357,6 @@ fn nonexact_guarantee_selects_explicit_transmit_rate_queue() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -398,7 +393,6 @@ fn fallback_root_shaped_default_queue_has_guarantee_service() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -711,7 +705,6 @@ fn guarantee_phase_visit_cap_drains_banked_frames() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -750,7 +743,6 @@ fn guarantee_phase_allows_larger_high_rate_visit_quantum() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 256 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -801,7 +793,6 @@ fn guarantee_phase_quantum_scales_with_rate() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 256 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -819,7 +810,6 @@ fn guarantee_phase_quantum_scales_with_rate() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 256 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -848,7 +838,6 @@ fn guarantee_phase_rotates_between_backlogged_queues() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -863,7 +852,6 @@ fn guarantee_phase_rotates_between_backlogged_queues() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
         ],
@@ -1042,7 +1030,6 @@ fn guarantee_rr_cursors_start_at_zero_after_runtime_build() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1068,7 +1055,6 @@ fn surplus_phase_prefers_higher_priority_queue() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -1083,7 +1069,6 @@ fn surplus_phase_prefers_higher_priority_queue() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
         ],
@@ -1124,7 +1109,6 @@ fn surplus_phase_applies_weighted_same_priority_sharing() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -1139,7 +1123,6 @@ fn surplus_phase_applies_weighted_same_priority_sharing() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 4,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
         ],
@@ -1208,7 +1191,6 @@ fn apply_promotion_pairs_queues_with_their_fast_path_entries() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 128 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -1223,7 +1205,6 @@ fn apply_promotion_pairs_queues_with_their_fast_path_entries() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 128 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
         ],
@@ -1283,7 +1264,6 @@ fn residual_synthetic_be_does_not_starve_rateless_strict_high_14637() {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: COS_MIN_BURST_BYTES,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
     let ef = CoSQueueConfig {
@@ -1298,7 +1278,6 @@ fn residual_synthetic_be_does_not_starve_rateless_strict_high_14637() {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: COS_MIN_BURST_BYTES,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
     let mut root = test_cos_runtime_with_queues(10_000_000, vec![be.clone(), ef]);
@@ -1349,7 +1328,6 @@ fn residual_synthetic_be_does_not_starve_rateless_strict_high_14637() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
                 codel_target_ns: 0,
             },
         ],

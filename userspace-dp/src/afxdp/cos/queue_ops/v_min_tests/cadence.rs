@@ -26,7 +26,6 @@ fn vmin_cadence_persists_across_small_drain_calls() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -61,7 +60,6 @@ fn vmin_cadence_persists_across_small_drain_calls() {
             &umem,
             PKT as u64,
             PKT as u64,
-            None,
         );
         assert_eq!(
             scratch.len(),
@@ -116,7 +114,6 @@ fn vmin_local_drain_budget_miss_does_not_advance_cadence() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -146,7 +143,6 @@ fn vmin_local_drain_budget_miss_does_not_advance_cadence() {
         &umem,
         (PKT as u64) - 1, // root budget one byte short
         u64::MAX,
-        None,
     );
     assert!(scratch.is_empty(), "budget miss must not pop");
     assert_eq!(
@@ -165,7 +161,6 @@ fn vmin_local_drain_budget_miss_does_not_advance_cadence() {
         &umem,
         PKT as u64,
         u64::MAX,
-        None,
     );
     assert_eq!(scratch.len(), 1, "adequate budget must pop the head");
     assert_eq!(
@@ -199,7 +194,6 @@ fn vmin_prepared_drain_budget_miss_does_not_advance_cadence() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -229,7 +223,6 @@ fn vmin_prepared_drain_budget_miss_does_not_advance_cadence() {
         &mut Vec::new(),
         (PKT as u64) - 1,
         u64::MAX,
-        None,
     );
     assert!(scratch.is_empty(), "budget miss must not pop");
     assert_eq!(
@@ -248,7 +241,6 @@ fn vmin_prepared_drain_budget_miss_does_not_advance_cadence() {
         &mut Vec::new(),
         PKT as u64,
         u64::MAX,
-        None,
     );
     assert_eq!(scratch.len(), 1, "adequate budget must pop the head (Prepared)");
     assert_eq!(
@@ -285,7 +277,6 @@ fn vmin_unshaped_queue_not_throttled() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -339,7 +330,6 @@ fn vmin_shaped_queue_still_throttles() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

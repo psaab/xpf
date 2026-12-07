@@ -41,7 +41,6 @@ fn submit_local_bumps_owner_tx_packets_and_bytes() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -133,7 +132,6 @@ fn submit_prepared_bumps_owner_tx_packets_and_bytes() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -297,7 +295,6 @@ fn mirror_interior_drop_preserves_sidecar_attribution_5157() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -469,7 +466,6 @@ fn mirror_orphan_fixture_15172() -> (BindingWorker, u64, usize, usize) {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -744,7 +740,6 @@ fn orphan_removal_fifo_queue_noop_15172_control() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 8 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -776,7 +771,6 @@ fn prepared_drop_fixture_15786() -> (BindingWorker, u64, usize) {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1102,7 +1096,6 @@ fn submit_local_records_tx_batch_histogram() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1179,7 +1172,6 @@ fn remove_dropped_prepared_snapshots_sorts_phase_order_15949() {
             equal_flow_target_policy: crate::afxdp::types::EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1367,7 +1359,6 @@ fn stall_test_root() -> CoSInterfaceRuntime {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

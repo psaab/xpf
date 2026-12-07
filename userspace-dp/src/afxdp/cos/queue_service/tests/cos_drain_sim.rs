@@ -75,7 +75,6 @@ pub(super) fn queue_config(queue_id: u8, transmit_rate_bytes: u64, exact: bool) 
         surplus_weight: 1,
         // The production default buffer: 1% of the queue's rate.
         buffer_bytes: transmit_rate_bytes / 100,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     }
 }

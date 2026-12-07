@@ -16,7 +16,6 @@ fn cos_queue_rejects_prepared_once_local_items_enter_queue() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -78,7 +77,6 @@ fn exact_local_fifo_boundary_survives_partial_commit() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -143,7 +141,6 @@ fn exact_local_fifo_boundary_survives_partial_commit() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_local_tx.len(), 2);
@@ -175,7 +172,6 @@ fn exact_local_fifo_boundary_survives_partial_commit() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_local_tx.len(), 1);
@@ -208,7 +204,6 @@ fn drain_exact_prepared_items_to_scratch_recycles_dropped_prepared_frame() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -245,7 +240,6 @@ fn drain_exact_prepared_items_to_scratch_recycles_dropped_prepared_frame() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
 
     match build {
@@ -290,7 +284,6 @@ fn exact_prepared_fifo_boundary_survives_partial_commit() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -361,7 +354,6 @@ fn exact_prepared_fifo_boundary_survives_partial_commit() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_prepared_tx.len(), 2);
@@ -396,7 +388,6 @@ fn exact_prepared_fifo_boundary_survives_partial_commit() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_prepared_tx.len(), 1);

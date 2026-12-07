@@ -99,6 +99,7 @@ fn waterfill_guarantee_rate_root(frac: f64) -> CoSInterfaceRuntime {
 
 mod selector;
 mod drain;
+mod dscp_rewrite_19468;
 mod wakeup;
 mod waterfill;
 mod sojourn;

@@ -16,7 +16,6 @@ fn flow_fair_exact_queue_limits_dominant_flow_share() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -105,7 +104,6 @@ fn flow_fair_queue_pops_in_virtual_finish_order_local() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -190,7 +188,6 @@ fn flow_fair_queue_mqfq_bytes_rate_fair_on_mixed_packet_sizes() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -308,7 +305,6 @@ fn mqfq_golden_vector_pop_order_vs_drr() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 128 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             }],
         );
@@ -380,7 +376,6 @@ fn mqfq_idle_flow_reanchors_at_frontier_not_zero() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -441,7 +436,6 @@ fn flow_fair_queue_pops_in_virtual_finish_order_prepared() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -492,7 +486,6 @@ fn mqfq_enqueue_bumps_finish_time_by_byte_count() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -558,7 +551,6 @@ fn mqfq_bucket_drain_resets_finish_time() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -621,7 +613,6 @@ fn mqfq_queue_vtime_tracks_served_finish_time() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -691,7 +682,6 @@ fn mqfq_vtime_does_not_accumulate_across_flows() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );

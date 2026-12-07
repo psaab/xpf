@@ -16,7 +16,6 @@ fn cos_queue_push_and_pop_track_flow_bucket_bytes() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -163,7 +162,6 @@ fn mqfq_finish_time_u64_has_decades_of_headroom() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );

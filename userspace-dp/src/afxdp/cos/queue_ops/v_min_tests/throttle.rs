@@ -23,7 +23,6 @@ fn vmin_throttle_function_fires_on_lag_breach() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -71,7 +70,6 @@ fn vmin_throttle_increments_v_min_throttles_scratch() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -132,7 +130,6 @@ fn vmin_hard_cap_override_does_not_double_count_throttle() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -187,7 +184,6 @@ fn vmin_pop_rollback_repop_postsettle_compose() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );

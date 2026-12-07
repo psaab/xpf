@@ -25,16 +25,10 @@ pub(super) fn submit_local(
     now_ns: u64,
     shared_recycles: &mut Vec<(u32, u64)>,
 ) -> bool {
-    assign_local_dscp_rewrite(
-        &mut items,
-        cos_queue_dscp_rewrite(
-            binding
-                .cos
-                .cos_interfaces
-                .get(&root_ifindex)
-                .and_then(|root| root.queues.get(queue_idx)),
-        ),
-    );
+    // #19468: per-packet DSCP rewrites are resolved at classification time
+    // (`req.dscp_rewrite`) with no per-queue uniform fallback here, so an
+    // unmarked class clamped/pinned onto a queue carrying another class's
+    // uniform rewrite rule is never re-marked on egress.
     // #1229 v7: pre-transmit sidecar — record (bucket, bytes) for each
     // item in submit (== original input) order. #5157: transmit_batch
     // reports which ORIGINAL positions it actually committed (in

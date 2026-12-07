@@ -361,16 +361,6 @@ pub(in crate::afxdp) struct CoSQueueConfig {
     pub(in crate::afxdp) equal_flow_target_policy: EqualFlowTargetPolicy,
     pub(in crate::afxdp) surplus_weight: u32,
     pub(in crate::afxdp) buffer_bytes: u64,
-    /// #3995: loss-priority-INDEPENDENT egress DSCP rewrite applied at drain as
-    /// a fallback. `Some` ONLY when the forwarding-class rewrites EVERY
-    /// loss-priority to the SAME code-point (a single-value / wildcard rule),
-    /// so applying it regardless of a packet's loss-priority is always correct.
-    /// Loss-priority-DIFFERENTIATED rewrites resolve per-flow at CoS TX
-    /// classification via `CoSLossPriorityRewrite.dscp_rewrite_by_queue_lp` and
-    /// are cached in the flow's `dscp_rewrite`; this stays `None` for them so
-    /// the drain fallback never misapplies one loss-priority's code-point to a
-    /// packet of another (the #3995 collapse bug).
-    pub(in crate::afxdp) dscp_rewrite: Option<u8>,
     /// #1614 A3: per-queue CoDel target in nanoseconds. WIRE
     /// SURFACE ONLY in PR #1618 — dequeue-time sojourn check
     /// deferred to a focused follow-up. 0 disables CoDel for the
@@ -1037,7 +1027,6 @@ pub(in crate::afxdp) struct CoSQueueConfigState {
     pub(in crate::afxdp) shared_exact: bool,
     pub(in crate::afxdp) surplus_weight: u32,
     pub(in crate::afxdp) buffer_bytes: u64,
-    pub(in crate::afxdp) dscp_rewrite: Option<u8>,
     /// #1614 A3: per-queue CoDel target in nanoseconds. WIRE
     /// SURFACE ONLY in PR #1618 — the dequeue-time sojourn check
     /// (intended to drop or CE-mark when packet sojourn > target)

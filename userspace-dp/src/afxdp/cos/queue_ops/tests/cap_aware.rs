@@ -23,7 +23,6 @@ fn cap_aware_selector_defers_over_cap_bucket() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -120,7 +119,6 @@ fn bucket_recycle_zeros_stale_observed_rate() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

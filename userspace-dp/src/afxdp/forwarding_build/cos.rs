@@ -297,27 +297,6 @@ fn build_cos_ieee8021_lp_table(
     )
 }
 
-/// #3995: the loss-priority-INDEPENDENT rewrite for a forwarding-class, or
-/// `None`. `Some(v)` only when EVERY loss-priority maps to the same code-point
-/// `v` (a single-value / wildcard rule), so the per-queue drain fallback can
-/// apply it regardless of a packet's loss-priority without misapplying it.
-/// Loss-priority-differentiated (or partial) rules return `None` and are
-/// resolved per-flow at classification time.
-fn uniform_fc_rewrite(rule: &CoSDSCPRewriteRuleConfig, forwarding_class: &str) -> Option<u8> {
-    let first = rule
-        .dscp_by_fc_lp
-        .get(&(forwarding_class.to_string(), 0))
-        .copied()?;
-    (1..COS_LOSS_PRIORITY_LEVELS)
-        .all(|lp| {
-            rule.dscp_by_fc_lp
-                .get(&(forwarding_class.to_string(), lp))
-                .copied()
-                == Some(first)
-        })
-        .then_some(first)
-}
-
 /// #3995: build the per-egress-interface loss-priority classification + rewrite
 /// tables. Flattens the interface's classifiers into DSCP/PCP → loss-priority
 /// tables and builds the `(queue_id, loss_priority)` → code-point matrix from
@@ -1076,12 +1055,6 @@ pub(super) fn build_cos_iface_config(
                     burst_bytes,
                     transmit_rate_bytes,
                 ),
-                // #3995: only the loss-priority-UNIFORM rewrite is baked into
-                // the per-queue drain fallback; differentiated rewrites are
-                // resolved per-flow at classification (see `uniform_fc_rewrite`).
-                dscp_rewrite: dscp_rewrite_rule.and_then(|rewrite_rule| {
-                    uniform_fc_rewrite(rewrite_rule, &entry.forwarding_class)
-                }),
                 // #1614 A3: per-queue CoDel target from scheduler. 0
                 // disables CoDel for the queue (current default).
                 codel_target_ns: scheduler.map(|sched| sched.codel_target_ns).unwrap_or(0),
@@ -1212,8 +1185,6 @@ pub(super) fn build_cos_iface_config(
                 equal_flow_target_policy: EqualFlowTargetPolicy::default(),
                 surplus_weight: 1,
                 buffer_bytes: burst_bytes,
-                dscp_rewrite: dscp_rewrite_rule
-                    .and_then(|rewrite_rule| uniform_fc_rewrite(rewrite_rule, "best-effort")),
                 codel_target_ns: 0,
             });
         } else {

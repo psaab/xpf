@@ -17,7 +17,6 @@ fn r7_exact_queue(queue_id: u8) -> CoSQueueConfig {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 4 * 1024 * 1024,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     }
 }

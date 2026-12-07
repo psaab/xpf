@@ -130,7 +130,6 @@ fn exact_queue_without_shared_lease_does_not_locally_refill() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 125_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -186,7 +185,6 @@ fn maybe_top_up_cos_root_lease_unblocks_large_frame_exceeding_lease_bytes() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -229,7 +227,6 @@ fn maybe_top_up_cos_queue_lease_unblocks_local_exact_queue_without_tokens() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -284,7 +281,6 @@ fn maybe_top_up_cos_queue_lease_reports_v8_acquire_calls_and_grants() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -324,7 +320,6 @@ fn maybe_top_up_cos_queue_lease_enforces_equal_flow_cap() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -394,7 +389,6 @@ fn maybe_top_up_cos_root_lease_transparent_when_shaping_rate_zero() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -435,7 +429,6 @@ fn maybe_top_up_cos_queue_lease_transparent_when_queue_rate_zero_exact_no_lease(
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -482,7 +475,6 @@ fn maybe_top_up_cos_queue_lease_transparent_non_exact_with_nonzero_last_refill()
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -531,7 +523,6 @@ fn transparent_root_preserves_per_queue_exact_cap() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -732,7 +723,6 @@ fn nonexact_queue_lease_conserved_across_teardown_5156() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: BUFFER_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
         oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -881,7 +871,6 @@ fn unleased_nonexact_burst_survives_lease_swap_6272() {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: BUFFER_BYTES,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
     let cfg = CoSInterfaceConfig {

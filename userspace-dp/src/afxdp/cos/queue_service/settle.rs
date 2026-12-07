@@ -733,29 +733,3 @@ pub(in crate::afxdp) fn estimate_cos_queue_wakeup_tick(
     let wake_ns = now_ns.saturating_add(root_refill_ns.max(queue_refill_ns));
     Some(cos_tick_for_ns(wake_ns).max(cos_tick_for_ns(now_ns).saturating_add(1)))
 }
-
-#[inline]
-pub(in crate::afxdp) fn assign_local_dscp_rewrite(
-    items: &mut VecDeque<TxRequest>,
-    queue_dscp_rewrite: Option<u8>,
-) {
-    if queue_dscp_rewrite.is_none() {
-        return;
-    }
-    for req in items.iter_mut() {
-        req.dscp_rewrite = req.dscp_rewrite.or(queue_dscp_rewrite);
-    }
-}
-
-#[inline]
-pub(super) fn assign_prepared_dscp_rewrite(
-    items: &mut VecDeque<PreparedTxRequest>,
-    queue_dscp_rewrite: Option<u8>,
-) {
-    if queue_dscp_rewrite.is_none() {
-        return;
-    }
-    for req in items.iter_mut() {
-        req.dscp_rewrite = req.dscp_rewrite.or(queue_dscp_rewrite);
-    }
-}

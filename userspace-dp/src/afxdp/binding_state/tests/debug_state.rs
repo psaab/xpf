@@ -40,7 +40,6 @@ fn flush_v_min_scratches_sums_and_zeros_per_queue_counters() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 64 * 1024,
-                dscp_rewrite: None,
                 codel_target_ns: 0,
             },
             crate::afxdp::types::CoSQueueConfig {
@@ -55,7 +54,6 @@ fn flush_v_min_scratches_sums_and_zeros_per_queue_counters() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 64 * 1024,
-                dscp_rewrite: None,
                 codel_target_ns: 0,
             },
         ],
@@ -148,7 +146,6 @@ fn flush_v_min_scratches_no_op_when_all_zero() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 64 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
         oversubscription_policy: crate::afxdp::types::CoSOversubscriptionPolicy::Proportional,
@@ -203,7 +200,6 @@ fn active_flow_debug_test_queue_config(queue_id: u8) -> crate::afxdp::types::CoS
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 64 * 1024,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     }
 }

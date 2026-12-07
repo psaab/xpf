@@ -41,7 +41,6 @@ fn resolve_cos_queue_idx_falls_back_to_default_on_explicit_queue_miss() {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: COS_MIN_BURST_BYTES,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
     // Materializes queue 0 (best-effort, the default) at index 0 and queue 5 at
@@ -73,7 +72,6 @@ fn enqueue_exact_queue_publishes_shared_backlog_slot() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4_000_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -154,7 +152,6 @@ fn shared_exact_enqueue_partitions_configured_buffer_across_workers() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: BUFFER_BYTES,
-                    dscp_rewrite: None,
                     codel_target_ns: 0,
                 }],
             );
@@ -282,7 +279,6 @@ fn shared_exact_enqueue_reads_shard_count_from_runtime_lease_snapshot() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: BUFFER_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -382,7 +378,6 @@ fn fast_map_lease_swap_refreshes_runtime_shard_snapshot() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: BUFFER_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -487,7 +482,6 @@ fn shared_exact_non_guaranteed_enqueue_keeps_frame_liveness_at_65_shards() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: BUFFER_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -568,7 +562,6 @@ fn shared_exact_enqueue_restores_flow_headroom_over_partitioned_base() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: BUFFER_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -665,7 +658,6 @@ fn cos_admission_drop_counts_dedicated_counter_not_tx_errors() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -734,7 +726,6 @@ fn enqueue_cos_item_enforces_explicit_sub_floor_buffer_16545() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 5_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -956,7 +947,6 @@ fn cos_queue_accepts_prepared_when_queue_is_prepared_only() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1006,7 +996,6 @@ fn demote_prepared_cos_queue_to_local_recycles_frames_and_blocks_prepared_append
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1109,7 +1098,6 @@ fn demote_prepared_cos_queue_to_local_preserves_mqfq_frontier() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1281,7 +1269,6 @@ fn demote_failure_preserves_mqfq_frontier_across_buckets_9066() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1423,7 +1410,6 @@ fn demote_prepared_cos_queue_to_local_skips_non_exact_queue() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -5327,25 +5313,24 @@ fn cos_dscp_rewrite_keys_on_forwarding_class_and_loss_priority() {
     assert_eq!(rewrite_for(18), Some(40), "data low → wildcard rewrite");
     assert_eq!(rewrite_for(20), Some(40), "data high → wildcard rewrite");
 
-    // The uniform-only per-queue drain fallback must be None for the
-    // differentiated voice class and Some(40) for the wildcard data class.
-    let iface = forwarding
+    // #19468: egress DSCP rewrites resolve exclusively through `lp_rewrite`
+    // at classification time (no per-queue drain fallback). Verify the
+    // differentiated voice (q1) entries and uniform wildcard data (q2) entries.
+    let lp_rewrite = forwarding
         .cos
-        .interfaces
+        .lp_rewrite
         .get(&202)
-        .expect("missing CoS interface");
-    let voice_queue = iface
-        .queues
-        .iter()
-        .find(|q| q.forwarding_class == "voice")
-        .expect("missing voice queue");
-    assert_eq!(voice_queue.dscp_rewrite, None);
-    let data_queue = iface
-        .queues
-        .iter()
-        .find(|q| q.forwarding_class == "data")
-        .expect("missing data queue");
-    assert_eq!(data_queue.dscp_rewrite, Some(40));
+        .expect("missing lp_rewrite for CoS interface");
+    assert_eq!(lp_rewrite.dscp_rewrite_by_queue_lp.get(&(1, 0)), Some(&21));
+    assert_eq!(lp_rewrite.dscp_rewrite_by_queue_lp.get(&(1, 3)), Some(&31));
+    assert_eq!(lp_rewrite.dscp_rewrite_by_queue_lp.get(&(1, 1)), None);
+    for lp in 0..COS_LOSS_PRIORITY_LEVELS {
+        assert_eq!(
+            lp_rewrite.dscp_rewrite_by_queue_lp.get(&(2, lp)),
+            Some(&40),
+            "wildcard data rewrite must populate all 4 LP slots"
+        );
+    }
 }
 
 // #1829 Phase 1: `enqueue_cos_item` is the single CoS admission choke
@@ -5368,7 +5353,6 @@ fn enqueue_cos_item_stamps_enqueue_ns_at_admission() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4_000_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -8961,7 +8945,23 @@ fn fast_map_swap_refreshes_materialized_queue_vtime_floor_15949() {
     fast_old.vtime_floor = Some(floor_old.clone());
     let fast_interfaces = test_cos_fast_interfaces(IFINDEX, IFINDEX, QUEUE_ID, vec![(QUEUE_ID, fast_old)], None, None);
     let fast_path = fast_interfaces.get(&IFINDEX).expect("fast").clone();
-    let mut root = test_cos_runtime_with_queues(1_250_000_000, vec![CoSQueueConfig { queue_id: QUEUE_ID, forwarding_class: "shared".into(), priority: 5, transmit_rate_bytes: 1_250_000_000, guarantee_enabled: true, exact: true, surplus_sharing: false, equal_flow_enforcement: false, equal_flow_target_policy: EqualFlowTargetPolicy::Slowest, surplus_weight: 1, buffer_bytes: 96_000, dscp_rewrite: None, codel_target_ns: 0 }]);
+    let mut root = test_cos_runtime_with_queues(
+        1_250_000_000,
+        vec![CoSQueueConfig {
+            queue_id: QUEUE_ID,
+            forwarding_class: "shared".into(),
+            priority: 5,
+            transmit_rate_bytes: 1_250_000_000,
+            guarantee_enabled: true,
+            exact: true,
+            surplus_sharing: false,
+            equal_flow_enforcement: false,
+            equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+            surplus_weight: 1,
+            buffer_bytes: 96_000,
+            codel_target_ns: 0,
+        }],
+    );
     enable_test_flow_fair(&mut root.queues[0]);
     root.queues[0].config.shared_exact = true;
     root.queues[0].v_min.vtime_floor = Some(floor_old.clone());
@@ -9009,7 +9009,6 @@ fn enqueue_local_oversize_drops_without_demoting_prepared_queue_19096() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 96_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -9145,7 +9144,6 @@ fn enqueue_prepared_oversize_recycles_and_drops_without_queuing_19096() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 96_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -9303,7 +9301,6 @@ fn enqueue_oversize_leaves_flow_fair_occupancy_and_backlog_clean_19096() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4_000_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

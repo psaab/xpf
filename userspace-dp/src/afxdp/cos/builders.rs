@@ -210,7 +210,6 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
                     shared_exact: false,
                     surplus_weight: queue.surplus_weight,
                     buffer_bytes: cos_effective_burst_bytes(queue.buffer_bytes),
-                    dscp_rewrite: queue.dscp_rewrite,
                     // #1614 A3: copy CoDel target from intermediate
                     // CoSQueueConfig (populated in forwarding_build
                     // /cos.rs from CoSSchedulerSnapshot.codel_target_ns).

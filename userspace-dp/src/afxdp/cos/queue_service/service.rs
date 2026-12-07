@@ -53,13 +53,6 @@ pub(super) fn service_exact_local_queue_direct(
             &mut binding.cos.cos_interfaces,
         );
     }
-    let queue_dscp_rewrite = cos_queue_dscp_rewrite(
-        binding
-            .cos
-            .cos_interfaces
-            .get(&root_ifindex)
-            .and_then(|root| root.queues.get(queue_idx)),
-    );
     binding.scratch.scratch_exact_local_tx.clear();
     let root_budget = binding
         .cos
@@ -83,7 +76,6 @@ pub(super) fn service_exact_local_queue_direct(
             binding.umem.area(),
             root_budget,
             secondary_budget,
-            queue_dscp_rewrite,
         )
     };
     match build {
@@ -318,13 +310,6 @@ fn service_exact_local_queue_direct_flow_fair(
             &mut binding.cos.cos_interfaces,
         );
     }
-    let queue_dscp_rewrite = cos_queue_dscp_rewrite(
-        binding
-            .cos
-            .cos_interfaces
-            .get(&root_ifindex)
-            .and_then(|root| root.queues.get(queue_idx)),
-    );
     binding.scratch.scratch_local_tx.clear();
     let root_budget = binding
         .cos
@@ -348,7 +333,6 @@ fn service_exact_local_queue_direct_flow_fair(
             binding.umem.area(),
             root_budget,
             secondary_budget,
-            queue_dscp_rewrite,
         )
     };
     match build {

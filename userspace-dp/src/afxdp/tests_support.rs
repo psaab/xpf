@@ -219,7 +219,6 @@ pub(super) fn test_reply_cos_interface(default_queue: u8) -> CoSInterfaceConfig 
             equal_flow_target_policy: EqualFlowTargetPolicy::default(),
             surplus_weight: 0,
             buffer_bytes: 64 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
         oversubscription_policy: CoSOversubscriptionPolicy::default(),

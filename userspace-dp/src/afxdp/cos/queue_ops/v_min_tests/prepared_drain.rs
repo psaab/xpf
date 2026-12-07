@@ -23,7 +23,6 @@ fn vmin_prepared_flow_fair_throttle_and_suspension() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -50,7 +49,6 @@ fn vmin_prepared_flow_fair_throttle_and_suspension() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(
         scratch.is_empty(),
@@ -72,7 +70,6 @@ fn vmin_prepared_flow_fair_throttle_and_suspension() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert_eq!(
         queue.v_min.v_min_suspended_remaining, 4,
@@ -104,7 +101,6 @@ fn vmin_prepared_no_suspension_burn_when_head_is_local() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -129,7 +125,6 @@ fn vmin_prepared_no_suspension_burn_when_head_is_local() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert_eq!(
         queue.v_min.v_min_suspended_remaining, initial,
@@ -159,7 +154,6 @@ fn vmin_prepared_drain_arms_hard_cap_after_repeated_throttle() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -190,7 +184,6 @@ fn vmin_prepared_drain_arms_hard_cap_after_repeated_throttle() {
             &mut Vec::new(),
             u64::MAX,
             u64::MAX,
-            None,
         );
         assert!(
             scratch.is_empty(),
@@ -223,7 +216,6 @@ fn vmin_prepared_drain_arms_hard_cap_after_repeated_throttle() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(
         !scratch.is_empty(),
@@ -265,7 +257,6 @@ fn vmin_prepared_drain_unblocks_when_peer_slot_vacates() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -293,7 +284,6 @@ fn vmin_prepared_drain_unblocks_when_peer_slot_vacates() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(
         scratch.is_empty(),
@@ -317,7 +307,6 @@ fn vmin_prepared_drain_unblocks_when_peer_slot_vacates() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(
         !scratch2.is_empty(),
@@ -352,7 +341,6 @@ fn vmin_local_hard_cap_suspension_carries_into_prepared_drain() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -392,7 +380,6 @@ fn vmin_local_hard_cap_suspension_carries_into_prepared_drain() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(
         !scratch.is_empty(),

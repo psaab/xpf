@@ -44,7 +44,6 @@ fn build_cos_batch_clears_pop_snapshot_stack_across_batches() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 8 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -172,7 +171,6 @@ fn build_cos_batch_local_clears_reused_scratch_between_batches() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 8 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -247,7 +245,6 @@ fn build_cos_batch_prepared_clears_reused_scratch_between_batches() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 8 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -444,7 +441,6 @@ fn nonexact_guarantee_queue(rate_bytes: u64) -> CoSQueueConfig {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 512 * 1024,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     }
 }

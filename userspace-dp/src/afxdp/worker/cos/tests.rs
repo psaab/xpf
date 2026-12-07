@@ -55,7 +55,6 @@ fn reset_binding_cos_runtime_mirrors_drops_to_binding_cos_counter() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4_000_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -106,7 +105,6 @@ fn reset_binding_cos_runtime_clears_shared_exact_backlog_slot() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4_000_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -170,7 +168,6 @@ fn build_worker_cos_statuses_aggregates_runtime_by_interface_and_queue() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 32 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             }],
             oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -241,7 +238,6 @@ fn build_worker_cos_statuses_aggregates_runtime_by_interface_and_queue() {
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 32 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -382,7 +378,6 @@ fn build_worker_cos_statuses_sums_owner_profile_without_breaking_hist_invariant(
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 32 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             }],
             oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -452,7 +447,6 @@ fn build_worker_cos_statuses_sums_owner_profile_without_breaking_hist_invariant(
                 shared_exact: false,
                 surplus_weight: 1,
                 buffer_bytes: 32 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             hot: crate::afxdp::types::CoSQueueHotState {
@@ -621,7 +615,6 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 32 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -636,7 +629,6 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -651,7 +643,6 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 128 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
             ],
@@ -723,7 +714,6 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 32 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -773,7 +763,6 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -823,7 +812,6 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 128 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -963,7 +951,6 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -980,7 +967,6 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
             ],
@@ -1052,7 +1038,6 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -1102,7 +1087,6 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -1219,7 +1203,6 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_interf
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 64 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
         oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -1290,7 +1273,6 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_interf
                 shared_exact: false,
                 surplus_weight: 1,
                 buffer_bytes: 64 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             hot: crate::afxdp::types::CoSQueueHotState {
@@ -1439,7 +1421,6 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -1456,7 +1437,6 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
             ],
@@ -1528,7 +1508,6 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -1578,7 +1557,6 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -1735,7 +1713,6 @@ fn build_worker_cos_fast_interfaces_flattens_owner_and_lease_state() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -1750,7 +1727,6 @@ fn build_worker_cos_fast_interfaces_flattens_owner_and_lease_state() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 128 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
             ],
@@ -1864,7 +1840,6 @@ fn build_worker_cos_fast_interfaces_keeps_low_rate_exact_queue_owner_local() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 128 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -1879,7 +1854,6 @@ fn build_worker_cos_fast_interfaces_keeps_low_rate_exact_queue_owner_local() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 128 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
             ],
@@ -1994,7 +1968,6 @@ fn build_worker_cos_fast_interfaces_high_iface_rate_shards_mid_rate_exact_queue(
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 256 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             }],
             oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -2119,7 +2092,6 @@ fn build_worker_cos_fast_interfaces_matches_live_loss_ha_3_queue_shape() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 64 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -2134,7 +2106,6 @@ fn build_worker_cos_fast_interfaces_matches_live_loss_ha_3_queue_shape() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 128 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 CoSQueueConfig {
@@ -2149,7 +2120,6 @@ fn build_worker_cos_fast_interfaces_matches_live_loss_ha_3_queue_shape() {
                     equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                     surplus_weight: 1,
                     buffer_bytes: 256 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
             ],
@@ -2308,7 +2278,6 @@ fn test_exact_queue_at_rate(queue_id: u8, rate_bits: u64) -> CoSQueueConfig {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 64 * 1024,
-        dscp_rewrite: None,
     codel_target_ns: 0,
     }
 }
@@ -2540,7 +2509,6 @@ fn cos_runtime_config_changed_detects_queue_rate_change() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 1_000_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
         oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -2600,7 +2568,6 @@ fn active_flow_buckets_peak_is_max_not_sum_across_workers() {
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 32 * 1024,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             }],
             oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -2673,7 +2640,6 @@ fn active_flow_buckets_peak_is_max_not_sum_across_workers() {
                     shared_exact: false,
                     surplus_weight: 1,
                     buffer_bytes: 32 * 1024,
-                    dscp_rewrite: None,
                 codel_target_ns: 0,
                 },
                 hot: crate::afxdp::types::CoSQueueHotState {
@@ -2774,7 +2740,6 @@ fn build_worker_cos_statuses_min_epochs_is_per_binding_not_sum() {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 4_000_000,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
 
@@ -2851,7 +2816,6 @@ fn build_worker_cos_statuses_max_merges_sojourn_with_staleness() {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 4_000_000,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
 
@@ -2984,7 +2948,6 @@ fn publish_worker_cos_statuses_retains_window_peak_across_unread_publishes_19470
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 4_000_000,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     };
 

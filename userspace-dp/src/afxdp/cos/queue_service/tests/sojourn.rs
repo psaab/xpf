@@ -44,7 +44,6 @@ fn sojourn_test_exact_root() -> CoSInterfaceRuntime {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -114,7 +113,6 @@ fn sojourn_local_settle_samples_committed_prefix_exactly_once() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_local_tx.len(), 2);
@@ -156,7 +154,6 @@ fn sojourn_local_settle_samples_committed_prefix_exactly_once() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_local_tx.len(), 1);
@@ -214,7 +211,6 @@ fn sojourn_prepared_settle_samples_committed_prefix_exactly_once() {
         &mut shared_recycles,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_prepared_tx.len(), 2);
@@ -253,7 +249,6 @@ fn sojourn_prepared_settle_samples_committed_prefix_exactly_once() {
         &mut shared_recycles,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     assert_eq!(scratch_prepared_tx.len(), 1);
@@ -368,7 +363,6 @@ fn submit_local_publishes_committed_vtime_on_settle() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -454,7 +448,6 @@ fn sojourn_zero_stamp_items_record_nothing_end_to_end() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
     let mut in_flight_untracked_tx = crate::afxdp::FastSet::default();

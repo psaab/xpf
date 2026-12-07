@@ -20,7 +20,6 @@ fn vmin_pop_snapshot_does_not_publish() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -84,7 +83,6 @@ fn vmin_post_settle_publish_writes_committed_vtime() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -132,7 +130,6 @@ fn vmin_publish_helper_noop_when_floor_none() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

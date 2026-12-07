@@ -112,7 +112,6 @@ fn cos_exact_drain_throughput_micro_bench() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -164,7 +163,6 @@ fn cos_exact_drain_throughput_micro_bench() {
             &area,
             u64::MAX,
             u64::MAX,
-            None,
         );
         assert!(matches!(build, ExactCoSScratchBuild::Ready));
         let inserted = scratch.len();
@@ -202,7 +200,6 @@ fn cos_exact_drain_throughput_micro_bench() {
             &area,
             u64::MAX,
             u64::MAX,
-            None,
         );
         let inserted = scratch.len();
         let (sent_pkts, sent_bytes) = settle_exact_local_fifo_submission(
@@ -306,7 +303,6 @@ fn bench_pop_commit_settle_publish() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -371,7 +367,6 @@ fn bench_pop_commit_settle_publish() {
             &area,
             u64::MAX,
             u64::MAX,
-            None,
         );
         let inserted = scratch.len();
         settle_exact_local_scratch_submission_flow_fair(
@@ -401,7 +396,6 @@ fn bench_pop_commit_settle_publish() {
             &area,
             u64::MAX,
             u64::MAX,
-            None,
         );
         let inserted = scratch.len();
         settle_exact_local_scratch_submission_flow_fair(

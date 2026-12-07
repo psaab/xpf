@@ -33,7 +33,6 @@ fn flow_share_limit_shared_exact_scales_with_rate() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 0,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -112,7 +111,6 @@ fn flow_share_limit_shared_exact_caps_at_aggregate_for_single_flow() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 0,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -153,7 +151,6 @@ fn flow_share_limit_shared_exact_clamps_to_buffer_at_low_n() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 0,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -199,7 +196,6 @@ fn flow_share_limit_shared_exact_protects_against_dominant_flow() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 0,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -246,7 +242,6 @@ fn flow_share_limit_owner_local_exact_unchanged() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 125_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1089,7 +1084,6 @@ fn cos_flow_aware_buffer_limit_scales_with_prospective_active_flow_count() {
             // config, not KiB — the admission-boundary math must
             // use the same units as the live system.
             buffer_bytes: 125_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1156,7 +1150,6 @@ fn cos_flow_aware_buffer_limit_expands_for_unshaped_rate0_queue() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 125_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1235,7 +1228,6 @@ fn cos_flow_aware_buffer_limit_matches_share_limit_at_new_flow_boundary() {
             // config, not KiB — the admission-boundary math must
             // use the same units as the live system.
             buffer_bytes: 125_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1321,7 +1313,6 @@ fn cos_flow_aware_buffer_limit_respects_non_flow_fair_queues() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1359,7 +1350,6 @@ fn cos_queue_flow_share_limit_never_drops_below_fast_retransmit_floor() {
             // config, not KiB — the admission-boundary math must
             // use the same units as the live system.
             buffer_bytes: 125_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1418,7 +1408,6 @@ fn cos_flow_aware_buffer_limit_clamps_high_flow_count_to_max_delay() {
             // Decimal KB to match the operator `buffer-size 125k`
             // config, not KiB.
             buffer_bytes: 125_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1483,7 +1472,6 @@ fn cos_flow_aware_buffer_limit_honours_operator_base_above_delay_cap() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: operator_base,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1536,7 +1524,6 @@ fn cos_flow_aware_buffer_limit_honours_q4_fixture_override_above_delay_cap() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: operator_base,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1589,7 +1576,6 @@ fn cos_flow_aware_buffer_limit_preserves_non_flow_fair_path_after_clamp() {
             // If the clamp leaks into this path, the returned cap
             // would be 625 KB, not 10 MB.
             buffer_bytes: 10 * 1_000_000,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -1627,7 +1613,6 @@ fn cos_flow_aware_buffer_limit_delay_cap_scales_linearly_with_rate() {
                 surplus_weight: 1,
                 // Small operator base so the delay cap dominates.
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             }],
         );
@@ -1737,7 +1722,6 @@ fn shared_exact_buffer_limit_restores_prospective_flow_headroom() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 96_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -1787,7 +1771,6 @@ fn shared_exact_per_flow_cap_scales_with_active_shards() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 12_500_000,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

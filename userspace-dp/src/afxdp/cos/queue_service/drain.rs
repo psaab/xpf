@@ -20,7 +20,6 @@ pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch(
     area: &MmapArea,
     root_budget: u64,
     secondary_budget: u64,
-    queue_dscp_rewrite: Option<u8>,
 ) -> ExactCoSScratchBuild {
     debug_assert!(!queue.flow_fair());
     // #942: no V_min wiring needed here. This FIFO Local variant
@@ -76,7 +75,12 @@ pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch(
                     unsafe { area.slice_mut_unchecked(offset as usize, req.bytes.len()) }
                 {
                     frame.copy_from_slice(&req.bytes);
-                    if let Some(dscp_rewrite) = req.dscp_rewrite.or(queue_dscp_rewrite) {
+                    // #19468: honour the per-packet DSCP rewrite resolved by
+                    // the classifier (`req.dscp_rewrite`) verbatim with no
+                    // per-queue fallback, so an unmarked class clamped or
+                    // pinned onto a queue carrying another class's uniform
+                    // rewrite rule is never re-marked on egress.
+                    if let Some(dscp_rewrite) = req.dscp_rewrite {
                         let _ = apply_dscp_rewrite_to_frame(frame, dscp_rewrite);
                     }
                     scratch_local_tx.push(ExactLocalScratchTxRequest {
@@ -127,7 +131,6 @@ pub(in crate::afxdp) fn drain_exact_local_items_to_scratch_flow_fair(
     area: &MmapArea,
     root_budget: u64,
     secondary_budget: u64,
-    queue_dscp_rewrite: Option<u8>,
 ) -> ExactCoSScratchBuild {
     // #785 Phase 3 — Codex round-3 NEW-2 / Rust reviewer LOW:
     // clear the pop-snapshot stack at batch start. The bound
@@ -263,9 +266,6 @@ pub(in crate::afxdp) fn drain_exact_local_items_to_scratch_flow_fair(
         remaining_root = remaining_root.saturating_sub(len);
         remaining_secondary = remaining_secondary.saturating_sub(len);
 
-        if let Some(dscp_rewrite) = queue_dscp_rewrite {
-            req.dscp_rewrite = req.dscp_rewrite.or(Some(dscp_rewrite));
-        }
         if let Some(dscp_rewrite) = req.dscp_rewrite {
             let _ = apply_dscp_rewrite_to_frame(&mut req.bytes, dscp_rewrite);
         }
@@ -325,7 +325,6 @@ pub(in crate::afxdp) fn drain_exact_prepared_fifo_items_to_scratch(
     shared_recycles: &mut Vec<(u32, u64)>,
     root_budget: u64,
     secondary_budget: u64,
-    queue_dscp_rewrite: Option<u8>,
 ) -> ExactCoSScratchBuild {
     debug_assert!(!queue.flow_fair());
     // #942: no V_min wiring needed here. This FIFO Prepared variant
@@ -362,7 +361,7 @@ pub(in crate::afxdp) fn drain_exact_prepared_fifo_items_to_scratch(
                     len,
                 ));
             } else {
-                let valid = if let Some(dscp_rewrite) = req.dscp_rewrite.or(queue_dscp_rewrite) {
+                let valid = if let Some(dscp_rewrite) = req.dscp_rewrite {
                     match unsafe { area.slice_mut_unchecked(req.offset as usize, req.len as usize) }
                     {
                         Some(frame) => {
@@ -432,7 +431,6 @@ pub(in crate::afxdp) fn drain_exact_prepared_items_to_scratch_flow_fair(
     shared_recycles: &mut Vec<(u32, u64)>,
     root_budget: u64,
     secondary_budget: u64,
-    queue_dscp_rewrite: Option<u8>,
 ) -> ExactCoSScratchBuild {
     // #785 Phase 3 — Codex round-3 NEW-2 / Rust reviewer LOW:
     // clear the pop-snapshot stack at batch start. See the
@@ -517,7 +515,7 @@ pub(in crate::afxdp) fn drain_exact_prepared_items_to_scratch_flow_fair(
         if remaining_root < len || remaining_secondary < len {
             break;
         }
-        let Some(CoSPendingTxItem::Prepared(mut req)) =
+        let Some(CoSPendingTxItem::Prepared(req)) =
             cos_queue_pop_known_bucket(queue, bucket, target_bps)
         else {
             break;
@@ -530,9 +528,6 @@ pub(in crate::afxdp) fn drain_exact_prepared_items_to_scratch_flow_fair(
         remaining_root = remaining_root.saturating_sub(len);
         remaining_secondary = remaining_secondary.saturating_sub(len);
 
-        if let Some(dscp_rewrite) = queue_dscp_rewrite {
-            req.dscp_rewrite = req.dscp_rewrite.or(Some(dscp_rewrite));
-        }
         if req.len as usize > tx_frame_capacity() {
             recycle_cancelled_prepared_offset_with_shared(
                 free_tx_frames,

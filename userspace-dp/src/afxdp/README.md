@@ -1634,10 +1634,10 @@ sync.
   or one too short to hold its L3 header. The TX-path callers
   (`tx/transmit/rewrite.rs` prepared-TX, `tx/transmit/mod.rs` local-TX, the
   `cos/queue_service/drain.rs` CoS drains) `let _` the result deliberately:
-  `assign_local_dscp_rewrite` / `assign_prepared_dscp_rewrite` stamp the
-  per-CoS-queue rewrite onto ALL queued items, including any non-IP frame that
-  co-resides in a DSCP-rewrite queue, so `None` there is the correct
-  "not applicable" outcome — not a dropped/mis-marked IP packet. A blanket
+  classification-resolved `req.dscp_rewrite` values (filter/policer or
+  final-class CoS rewrite-rules; #19468 removed the drain-time per-queue
+  uniform fallback) can still accompany non-IP frames, so `None` there is the
+  correct "not applicable" outcome — not a dropped/mis-marked IP packet. A blanket
   failure counter would false-positive on every legitimate non-IP frame; the
   only genuine-error subset (an IP frame too short for its own header) is
   unreachable on this path because TX frames are already-parsed forwarded IP

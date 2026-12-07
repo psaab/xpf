@@ -37,7 +37,6 @@ fn queue_flow_fair_enabled_on_shared_exact() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -106,7 +105,6 @@ fn queue_flow_fair_enabled_on_owner_local_exact() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -157,7 +155,6 @@ fn queue_flow_fair_disabled_on_non_exact() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );

@@ -1755,10 +1755,10 @@ fn resolve_cos_tx_selection_internal(
             )
         })
         .unwrap_or(iface.default_queue);
-    // #3995: fold the loss-priority-aware CoS rewrite-rule DSCP for the chosen
-    // queue. A filter DSCP rewrite (`effective_dscp_rewrite`) still takes
-    // precedence; the CoS rewrite-rule only fills the gap, matching the drain
-    // ordering `req.dscp_rewrite.or(queue_dscp_rewrite)` this replaces.
+    // #3995/#19468: fold the loss-priority-aware CoS rewrite-rule DSCP for the
+    // chosen class/queue. A filter DSCP rewrite (`effective_dscp_rewrite`)
+    // still takes precedence; the CoS rewrite-rule only fills the gap. There
+    // is no drain-time per-queue uniform fallback.
     // #13968/#14636/#16506: keyed ONLY by the packet's final forwarding-class
     // — a BA class with no materialized egress queue (or a filter class
     // pinned to the default queue) must not be re-marked with the default
@@ -2302,12 +2302,6 @@ pub(in crate::afxdp) fn cos_queue_accepts_prepared(
         return false;
     };
     queue.hot.local_item_count == 0
-}
-
-pub(in crate::afxdp) fn cos_queue_dscp_rewrite(
-    queue: Option<&crate::afxdp::types::CoSQueueRuntime>,
-) -> Option<u8> {
-    queue.and_then(|queue| queue.config.dscp_rewrite)
 }
 
 /// Test seam (#18748 review R4 F4): the production enqueue, admission gates

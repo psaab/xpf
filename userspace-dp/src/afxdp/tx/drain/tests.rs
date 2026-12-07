@@ -348,7 +348,6 @@ fn ingest_cos_pending_tx_step1_refusal_falls_through_to_step2_10310() {
                     crate::afxdp::types::EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 64 * 1024,
-                dscp_rewrite: None,
                 codel_target_ns: 0,
             }],
             oversubscription_policy:
@@ -488,7 +487,6 @@ fn forwarding_with_cos_17151() -> ForwardingState {
                     crate::afxdp::types::EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: 64 * 1024,
-                dscp_rewrite: None,
                 codel_target_ns: 0,
             }],
             oversubscription_policy:

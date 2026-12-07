@@ -54,7 +54,6 @@ fn a_shared_exact_queue_without_a_floor_is_unthrottled_not_a_panic_8428() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -113,7 +112,6 @@ fn a_shared_exact_queue_with_a_floor_still_throttles_8428() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -163,7 +161,6 @@ fn a_shared_exact_queue_without_flow_fair_state_is_unthrottled_not_a_panic_8428(
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

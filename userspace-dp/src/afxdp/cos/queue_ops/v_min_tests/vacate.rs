@@ -40,7 +40,6 @@ fn vmin_demote_no_drain_all_leak() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 4 * 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -125,7 +124,6 @@ fn vmin_vacate_on_bucket_empty() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -187,7 +185,6 @@ fn vmin_vacate_only_when_last_bucket_empties() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -254,7 +251,6 @@ fn vmin_publish_after_settle_keeps_vacated_slot_empty() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -302,7 +298,6 @@ fn b14_exact_queue() -> CoSQueueConfig {
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: 4 * 1024 * 1024,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     }
 }

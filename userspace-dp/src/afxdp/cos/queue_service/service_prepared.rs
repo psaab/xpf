@@ -34,13 +34,6 @@ pub(super) fn service_exact_prepared_queue_direct(
             shared_recycles,
         );
     }
-    let queue_dscp_rewrite = cos_queue_dscp_rewrite(
-        binding
-            .cos
-            .cos_interfaces
-            .get(&root_ifindex)
-            .and_then(|root| root.queues.get(queue_idx)),
-    );
     binding.scratch.scratch_exact_prepared_tx.clear();
     let root_budget = binding
         .cos
@@ -67,7 +60,6 @@ pub(super) fn service_exact_prepared_queue_direct(
             shared_recycles,
             root_budget,
             secondary_budget,
-            queue_dscp_rewrite,
         )
     };
     match build {
@@ -251,13 +243,6 @@ fn service_exact_prepared_queue_direct_flow_fair(
     now_ns: u64,
     shared_recycles: &mut Vec<(u32, u64)>,
 ) -> ExactServiceOutcome {
-    let queue_dscp_rewrite = cos_queue_dscp_rewrite(
-        binding
-            .cos
-            .cos_interfaces
-            .get(&root_ifindex)
-            .and_then(|root| root.queues.get(queue_idx)),
-    );
     binding.scratch.scratch_prepared_tx.clear();
     let root_budget = binding
         .cos
@@ -284,7 +269,6 @@ fn service_exact_prepared_queue_direct_flow_fair(
             shared_recycles,
             root_budget,
             secondary_budget,
-            queue_dscp_rewrite,
         )
     };
     match build {

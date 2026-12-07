@@ -33,7 +33,6 @@ fn demand_queue(queue_id: u8, transmit_rate_bytes: u64, exact: bool) -> CoSQueue
         equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
         surplus_weight: 1,
         buffer_bytes: COS_MIN_BURST_BYTES,
-        dscp_rewrite: None,
         codel_target_ns: 0,
     }
 }

@@ -24,7 +24,6 @@ fn drain_counts_v8_undergrant_cause_and_wheel_ticks() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -105,7 +104,6 @@ fn equal_flow_cap_reaches_drain_shaped_tx_entry_path() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -350,7 +348,6 @@ fn tx_retry_status_lock_free_4971() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -430,7 +427,6 @@ fn drain_exact_local_fifo_items_to_scratch_keeps_queue_until_commit() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -495,7 +491,6 @@ fn drain_exact_local_fifo_items_to_scratch_keeps_queue_until_commit() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
 
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
@@ -530,7 +525,6 @@ fn drain_exact_local_fifo_drops_mirror_clone_before_tx_reserve() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -563,7 +557,6 @@ fn drain_exact_local_fifo_drops_mirror_clone_before_tx_reserve() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
 
     assert!(matches!(
@@ -592,7 +585,6 @@ fn release_exact_local_scratch_frames_preserves_queue_after_failed_submit() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -638,7 +630,6 @@ fn release_exact_local_scratch_frames_preserves_queue_after_failed_submit() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
 
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
@@ -672,7 +663,6 @@ fn settle_exact_local_fifo_submission_pops_only_committed_prefix() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -794,7 +784,6 @@ fn release_exact_prepared_scratch_preserves_queue_after_failed_submit() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -832,7 +821,6 @@ fn release_exact_prepared_scratch_preserves_queue_after_failed_submit() {
         &mut Vec::new(),
         u64::MAX,
         u64::MAX,
-        None,
     );
 
     assert!(matches!(build, ExactCoSScratchBuild::Ready));
@@ -861,7 +849,6 @@ fn settle_exact_prepared_fifo_submission_pops_only_committed_prefix() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

@@ -107,7 +107,6 @@ pub(in crate::afxdp) fn test_cos_interface_runtime(now_ns: u64) -> CoSInterfaceR
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             }],
                     oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
@@ -133,7 +132,6 @@ pub(in crate::afxdp) fn test_cos_runtime_with_exact(exact: bool) -> CoSInterface
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     )
@@ -268,7 +266,6 @@ pub(in crate::afxdp) fn test_mixed_class_root_with_primed_queues() -> CoSInterfa
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -283,7 +280,6 @@ pub(in crate::afxdp) fn test_mixed_class_root_with_primed_queues() -> CoSInterfa
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -298,7 +294,6 @@ pub(in crate::afxdp) fn test_mixed_class_root_with_primed_queues() -> CoSInterfa
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
             CoSQueueConfig {
@@ -313,7 +308,6 @@ pub(in crate::afxdp) fn test_mixed_class_root_with_primed_queues() -> CoSInterfa
                 equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
                 surplus_weight: 1,
                 buffer_bytes: COS_MIN_BURST_BYTES,
-                dscp_rewrite: None,
             codel_target_ns: 0,
             },
         ],
@@ -485,7 +479,6 @@ pub(in crate::afxdp) fn test_flow_fair_exact_queue_16_flows() -> CoSInterfaceRun
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 128 * 1024,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );

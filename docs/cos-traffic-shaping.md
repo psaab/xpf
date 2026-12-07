@@ -1291,7 +1291,11 @@ Important current behavior:
   keying applies without a filter: an unmaterialized BA class absent from
   the rule is not rewritten either (it does not inherit the default
   queue's class entry); only a packet no classifier assigned any class to
-  still keys the rewrite by its selected egress queue. On V2 fabric
+  still keys the rewrite by its selected egress queue. Drain/submit paths
+  honour the classification-resolved `req.dscp_rewrite` verbatim with no
+  per-queue uniform fallback (#19468), so an unmarked class clamped or
+  pinned onto a queue carrying another class's uniform rewrite rule (e.g.
+  best-effort bleach to DSCP 0) retains its original wire DSCP. On V2 fabric
   arrivals the customer input filter is looked up on the validated
   fabric-scoped logical ingress unit, not the fabric link; a fabric stamp
   whose owner-RG gate rejects it does not steer BA classification at all.
@@ -1574,10 +1578,11 @@ Notes for this specific test:
   flow-cache hit the LP rewrite is re-resolved for each packet from
   that packet's DSCP / 802.1p, and the BA queue is re-resolved too
   unless a firewall filter pinned it — a filter-pinned queue stays
-  pinned, but its LP rewrite is still re-resolved per packet. A
-  single, loss-priority-uniform rewrite (or a wildcard) is additionally
-  baked into the per-queue drain fallback; differentiated rules resolve
-  per packet at classification time and on cache hits.
+  pinned, but its LP rewrite is still re-resolved per packet. All CoS
+  egress DSCP rewrites — both uniform/wildcard and
+  loss-priority-differentiated — resolve per packet at classification
+  time and on cache hits via `lp_rewrite`, with no per-queue drain
+  fallback (#19468).
 - `loss-priority` on CoS DSCP / 802.1p classifiers now drives the egress
   rewrite-rule selection above, but is still **not** enforced for
   drop-precedence / WRED buffer management (a commit warning names the

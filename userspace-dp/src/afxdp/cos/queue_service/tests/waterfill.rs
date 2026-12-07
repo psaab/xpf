@@ -178,7 +178,6 @@ fn waterfill_three_unequal_exact_root(frac: f64) -> CoSInterfaceRuntime {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }
     }
@@ -1087,7 +1086,6 @@ fn waterfill_sixty_five_exact_queues_honor_each_ordinal_once_per_epoch() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         })
         .collect();

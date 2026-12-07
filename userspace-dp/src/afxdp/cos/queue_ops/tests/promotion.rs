@@ -19,7 +19,6 @@ fn test_nonexact_eligible_root() -> CoSInterfaceRuntime {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -278,7 +277,6 @@ fn exact_queue_never_demotes() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: 1024 * 1024,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );

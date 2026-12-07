@@ -1,44 +1,7 @@
-//! queue_service wakeup tests: wakeup-tick estimation, runnable restore
-//! after retry, and local DSCP-rewrite preservation.
+//! queue_service wakeup tests: wakeup-tick estimation and runnable restore
+//! after retry.
 
 use super::*;
-
-#[test]
-fn assign_local_dscp_rewrite_preserves_existing_filter_rewrite() {
-    let mut items = VecDeque::from([
-        TxRequest {
-            bytes: vec![0; 64].into(),
-            expected_ports: None,
-            expected_addr_family: libc::AF_INET as u8,
-            expected_protocol: PROTO_TCP,
-            flow_key: None,
-            egress_ifindex: 42,
-            cos_queue_id: Some(0),
-            dscp_rewrite: None,
-            mirror_clone: false,
-            overlap_admissions: None,
-            enqueue_ns: 0,
-        },
-        TxRequest {
-            bytes: vec![0; 64].into(),
-            expected_ports: None,
-            expected_addr_family: libc::AF_INET as u8,
-            expected_protocol: PROTO_TCP,
-            flow_key: None,
-            egress_ifindex: 42,
-            cos_queue_id: Some(0),
-            dscp_rewrite: Some(0),
-            mirror_clone: false,
-            overlap_admissions: None,
-            enqueue_ns: 0,
-        },
-    ]);
-
-    assign_local_dscp_rewrite(&mut items, Some(46));
-
-    assert_eq!(items[0].dscp_rewrite, Some(46));
-    assert_eq!(items[1].dscp_rewrite, Some(0));
-}
 
 #[test]
 fn estimate_cos_queue_wakeup_tick_uses_token_deficits() {
@@ -95,7 +58,6 @@ fn restore_cos_local_items_marks_queue_runnable_after_retry() {
             shared_exact: false,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         },
         hot: crate::afxdp::types::CoSQueueHotState {
@@ -169,7 +131,6 @@ fn restore_cos_prepared_items_marks_queue_runnable_after_retry() {
             shared_exact: false,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         },
         hot: crate::afxdp::types::CoSQueueHotState {

@@ -29,9 +29,7 @@ pub(super) use drain::{
 pub(super) mod cos_classify;
 pub(super) mod dispatch;
 pub(super) mod tcp_segmentation;
-pub(in crate::afxdp) use cos_classify::{
-    cos_queue_dscp_rewrite, FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL,
-};
+pub(in crate::afxdp) use cos_classify::FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL;
 pub(super) use cos_classify::{
     CoSTxSelection, classify_generated_reply_deferred, enqueue_local_into_cos,
     reclassify_cached_ba_queue_and_lp_rewrite, reclassify_cached_cos_lp_rewrite,

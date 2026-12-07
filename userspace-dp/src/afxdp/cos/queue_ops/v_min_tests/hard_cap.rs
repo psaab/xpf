@@ -19,7 +19,6 @@ fn vmin_hard_cap_force_continue_activates_suspension() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -82,7 +81,6 @@ fn vmin_hard_cap_rearm_decays_suspension_window() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -155,7 +153,6 @@ fn vmin_consume_suspension_counts_suspended_batches() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
             codel_target_ns: 0,
         }],
     );
@@ -191,7 +188,6 @@ fn vmin_consume_suspension_decrements_once() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -232,7 +228,6 @@ fn vmin_suspension_not_decremented_on_empty_tx_frames() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -253,7 +248,6 @@ fn vmin_suspension_not_decremented_on_empty_tx_frames() {
         &area,
         u64::MAX,
         u64::MAX,
-        None,
     );
     assert_eq!(
         queue.v_min.v_min_suspended_remaining, initial,
@@ -279,7 +273,6 @@ fn vmin_hard_cap_counter_resets_on_success() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
@@ -320,7 +313,6 @@ fn vmin_no_first_enqueue_publish() {
             equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
             surplus_weight: 1,
             buffer_bytes: COS_MIN_BURST_BYTES,
-            dscp_rewrite: None,
         codel_target_ns: 0,
         }],
     );
