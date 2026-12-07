@@ -196,13 +196,24 @@ func ConnectionKeys(resolvedGateways map[string]string) map[string]string {
 	return keys
 }
 
-// SectionSafe reports whether name may be committed as an IPsec VPN name (#9495). It is an
-// ALLOWLIST: non-empty, ASCII letters, digits, '-' and '_' only. The VPN name is written raw
-// into swanctl section headers (the connection, the child of a selector-less VPN, the prefix
-// of every other child, and the `ike-<name>` secret), and a denylist would have to anticipate
-// every character strongSwan's parser or a later consumer treats specially.
+// SectionReservedKeyword reports whether name is a reserved strongSwan settings lexer keyword
+// (#19435). In strongSwan's libstrongswan/settings/settings_lexer.l (case-sensitive; no
+// case-insensitive option), `"include"[\t ]+/[^=]` matches lowercase `include` followed by
+// whitespace ahead of `{NAME}+`, consuming `{` as the include pattern and leaving an unmatched
+// `}` that fails whole-file parsing (on pinned strongSwan 6.0.5, `swanctl --load-all` then
+// unloads every connection and exits 0). Only exact lowercase `include` is reserved.
+func SectionReservedKeyword(name string) bool {
+	return name == "include"
+}
+
+// SectionSafe reports whether name may be committed as an IPsec VPN or IKE gateway name (#9495,
+// #19435). It is an ALLOWLIST: non-empty, ASCII letters, digits, '-' and '_' only, excluding
+// strongSwan reserved lexer keywords (SectionReservedKeyword). The name is written raw into
+// swanctl section headers (the connection, the child of a selector-less VPN, the prefix of every
+// other child, and the `ike-<name>` secret), and a denylist would have to anticipate every
+// character strongSwan's parser or a later consumer treats specially.
 func SectionSafe(name string) bool {
-	if name == "" {
+	if name == "" || SectionReservedKeyword(name) {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -217,11 +228,13 @@ func SectionSafe(name string) bool {
 }
 
 // SectionBreaking reports whether name, written as a swanctl section header, breaks the file or
-// what it means (#9495). It is deliberately NARROWER than SectionSafe: it is the render belt for
-// names that reach the renderer anyway (a persisted or peer-synced config), and it must not drop
-// a tunnel that loads today. Measured on the pinned strongSwan (docs/log/9495.md):
+// what it means (#9495, #19435). It is deliberately NARROWER than SectionSafe: it is the render
+// belt for names that reach the renderer anyway (a persisted or peer-synced config), and it must
+// not drop a tunnel that loads today. Measured on the pinned strongSwan (docs/log/9495.md) and
+// verified against strongSwan's settings_lexer.l (#19435):
 //   - the whole file becomes unparsable, so every tunnel is lost: whitespace, '{', '}', '#', '=',
-//     ',', '"', '.';
+//     ',', '"', '.', and the reserved lexer keyword 'include' (parsed as an include directive
+//     before '{');
 //   - the tunnel is refused: '%' and any non-ASCII byte;
 //   - the tunnel loads under a DIFFERENT name: ':' (section inheritance);
 //   - control bytes and DEL: sanitizeSwanctlValue already maps them to a space, which breaks the
@@ -230,7 +243,7 @@ func SectionSafe(name string) bool {
 // Characters that loaded verbatim in the same measurement ('/', '@', '+' and similar) are not
 // breaking. SectionSafe refuses them at commit, and this belt leaves an existing one rendering.
 func SectionBreaking(name string) bool {
-	if name == "" {
+	if name == "" || SectionReservedKeyword(name) {
 		return true
 	}
 	for i := 0; i < len(name); i++ {

@@ -346,21 +346,32 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 			continue
 		}
 
-		// #9495: a VPN name written raw as a section header must not break the
-		// swanctl file. Commit refuses such a name (validateIPsecSectionNamesStrict);
-		// this belt covers a persisted or peer-synced one. One such name would
-		// otherwise make strongSwan discard EVERY tunnel in the file, or inject
-		// settings. SKIP it (the secrets block honours skipped too) and keep the rest.
-		// Since #15024 the connection/secret headers carry the gateway name
-		// for a named group, so that name is checked too; a solo VPN's child
-		// is named after the VPN, so its own name is checked regardless.
+		// #9495/#19435: a VPN or IKE gateway name written raw as a section header
+		// must not break the swanctl file (punctuation/whitespace/non-ASCII or
+		// reserved strongSwan lexer keyword 'include'). Commit refuses such a name
+		// (validateIPsecSectionNamesStrict); this belt covers a persisted or
+		// peer-synced one. One such name would otherwise make strongSwan discard
+		// EVERY tunnel in the file, or inject settings. SKIP it (the secrets block
+		// honours skipped too) and keep the rest. Since #15024 the connection/secret
+		// headers carry the gateway name for a named group, so that name is checked
+		// too; a solo VPN's child is named after the VPN, so its own name is checked
+		// regardless.
 		connKey := connectionKeys[name]
-		if ipsecname.SectionBreaking(sanitizeSwanctlValue(name)) || ipsecname.SectionBreaking(connKey) {
+		sanitizedName := sanitizeSwanctlValue(name)
+		if ipsecname.SectionBreaking(sanitizedName) || ipsecname.SectionBreaking(connKey) {
 			skipped[name] = true
-			slog.Warn("skipping IPsec VPN: its name would break the swanctl section it is "+
-				"written into (whitespace, a brace, '#', '=', ',', a quote, '.', '%', ':' "+
-				"or non-ASCII); rename the VPN to letters, digits, '-' and '_' (#9495)",
-				"vpn", name)
+			if ipsecname.SectionReservedKeyword(sanitizedName) || ipsecname.SectionReservedKeyword(connKey) {
+				slog.Warn("skipping IPsec VPN: its VPN or gateway name is a reserved strongSwan "+
+					"settings lexer keyword ('include') that would be parsed as an include "+
+					"directive and discard every tunnel in the file; rename the VPN or gateway (#19435)",
+					"vpn", name, "connection", connKey)
+			} else {
+				slog.Warn("skipping IPsec VPN: its VPN or gateway name would break the swanctl "+
+					"section it is written into (whitespace, a brace, '#', '=', ',', a quote, "+
+					"'.', '%', ':' or non-ASCII); rename the VPN or gateway to letters, digits, "+
+					"'-' and '_' (#9495)",
+					"vpn", name, "connection", connKey)
+			}
 			continue
 		}
 

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/psaab/xpf/pkg/ipsecname"
 )
 
 // swanctl_doc_6824_test.go -- #6824.
@@ -135,6 +137,12 @@ func parseSwanctlDoc(t swanctlTB, doc string) *swanctlNode {
 			if name == "" {
 				t.Fatalf("line %d: section opened with no name:\n%s", i+1, doc)
 			}
+			if ipsecname.SectionReservedKeyword(name) ||
+				strings.HasPrefix(line, "include ") || strings.HasPrefix(line, "include\t") {
+				t.Fatalf("line %d: section header %q starts with reserved strongSwan lexer "+
+					"keyword 'include' (parsed as an include directive rather than a section, "+
+					"discarding the whole file; #19435):\n%s", i+1, line, doc)
+			}
 			if _, dup := cur.children[name]; dup {
 				t.Errorf("line %d: section %q declared twice under %q -- one of them "+
 					"wins and the other's settings are silently lost", i+1, name, cur.name)
@@ -149,6 +157,11 @@ func parseSwanctlDoc(t swanctlTB, doc string) *swanctlNode {
 			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
 			if k == "" {
 				t.Fatalf("line %d: setting with an empty key:\n%s", i+1, doc)
+			}
+			if strings.HasPrefix(k, "include ") || strings.HasPrefix(k, "include\t") {
+				t.Fatalf("line %d: %q starts with reserved strongSwan lexer keyword 'include' "+
+					"followed by a non-'=' token (parsed as an include directive rather than a "+
+					"setting; #19435):\n%s", i+1, line, doc)
 			}
 			if _, dup := cur.settings[k]; dup {
 				// Stated as a parse invariant in this file's doc comment, so it

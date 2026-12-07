@@ -25,12 +25,40 @@ func TestSectionNamePredicates9495(t *testing.T) {
 		{"x { children { p { mode = transport } } } y", false, true},
 		{"a/b", false, false}, // loaded verbatim: refused at commit, still rendered if persisted
 		{"a@b", false, false},
+		{"include", false, true}, // #19435: strongSwan lexer keyword ("include"[\t ]+/[^=])
+		{"INCLUDE", true, false}, // lexer is case-sensitive
+		{"Include", true, false},
+		{"include-vpn", true, false},
+		{"my_include", true, false},
+		{"includes", true, false},
 	} {
 		if got := SectionSafe(tc.name); got != tc.safe {
 			t.Errorf("SectionSafe(%q) = %v, want %v", tc.name, got, tc.safe)
 		}
 		if got := SectionBreaking(tc.name); got != tc.breaking {
 			t.Errorf("SectionBreaking(%q) = %v, want %v", tc.name, got, tc.breaking)
+		}
+	}
+}
+
+// TestSectionReservedKeyword19435 pins exact lowercase "include" as the reserved strongSwan
+// settings lexer keyword while leaving case variants and longer names unreserved.
+func TestSectionReservedKeyword19435(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reserved bool
+	}{
+		{"include", true},
+		{"INCLUDE", false},
+		{"Include", false},
+		{"include1", false},
+		{"include-gw", false},
+		{"my_include", false},
+		{"includes", false},
+		{"", false},
+	} {
+		if got := SectionReservedKeyword(tc.name); got != tc.reserved {
+			t.Errorf("SectionReservedKeyword(%q) = %v, want %v", tc.name, got, tc.reserved)
 		}
 	}
 }

@@ -148,7 +148,7 @@ func TestIPsecVPNGatewayRefVsInlineEndpoints17252(t *testing.T) {
 	})
 
 	t.Run("gateway literally named like an IP or FQDN takes precedence over inline parsing", func(t *testing.T) {
-		cfg := compileSetStrict(t,
+		lines := []string{
 			"set security ike proposal p1 authentication-method pre-shared-keys",
 			"set security ike proposal p1 encryption-algorithm aes-256-cbc",
 			"set security ike proposal p1 authentication-algorithm sha-256",
@@ -160,7 +160,19 @@ func TestIPsecVPNGatewayRefVsInlineEndpoints17252(t *testing.T) {
 			"set security ike gateway peer.example.com local-address 198.51.100.10",
 			"set security ipsec vpn v1 bind-interface st0.0",
 			"set security ipsec vpn v1 ike gateway peer.example.com",
-		)
+		}
+		// Since #19435 validateIPsecSectionNamesStrict gates gateway names too
+		// ('.' breaks strongSwan section parsing, docs/log/9495.md), so strict
+		// commit refuses a dotted gateway name while tolerant load / peer-sync
+		// keeps the persisted object and still gives it precedence over inline.
+		tree := parseSetCommands(t, lines...)
+		if _, err := CompileConfig(tree); err == nil || !strings.Contains(err.Error(), "security ike gateway") {
+			t.Fatalf("strict commit must refuse dotted gateway name peer.example.com (#19435), got %v", err)
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient: %v", err)
+		}
 		vpn := cfg.Security.IPsec.VPNs["v1"]
 		if vpn == nil {
 			t.Fatal("v1 missing")

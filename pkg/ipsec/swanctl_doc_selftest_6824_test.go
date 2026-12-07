@@ -242,3 +242,60 @@ func TestStructuralCheckerRefusesAmbiguousShapes_6824(t *testing.T) {
 			"not turn an ordinary comment into a section", names)
 	}
 }
+
+// TestStructuralCheckerRejectsReservedIncludeSectionHeader19435 pins that parseSwanctlDoc fails
+// on section headers starting with strongSwan's case-sensitive reserved lexer keyword `include`
+// (`"include"[\t ]+/[^=]` in settings_lexer.l), while still accepting uppercase/prefixed names
+// and `include = value` settings as paired positive controls.
+func TestStructuralCheckerRejectsReservedIncludeSectionHeader19435(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		doc  string
+	}{
+		{
+			name: "connection named include",
+			doc:  "connections {\n  include {\n    remote_addrs = 192.0.2.1\n  }\n}\n",
+		},
+		{
+			name: "child named include",
+			doc:  "connections {\n  gw {\n    children {\n      include {\n        local_ts = 10.0.0.0/24\n      }\n    }\n  }\n}\n",
+		},
+		{
+			name: "include followed by tab before brace",
+			doc:  "connections {\n  include\t{\n  }\n}\n",
+		},
+		{
+			name: "include immediately before brace",
+			doc:  "connections {\n  include{\n  }\n}\n",
+		},
+		{
+			name: "include directive-like prefix before brace",
+			doc:  "connections {\n  include /etc/foo {\n  }\n}\n",
+		},
+		{
+			name: "include directive containing equals",
+			doc:  "connections {\n  tun {\n    include /etc/foo=bar\n  }\n}\n",
+		},
+		{
+			name: "include directive with tab containing equals",
+			doc:  "connections {\n  tun {\n    include\t/etc/foo=bar\n  }\n}\n",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rejected, why := checkerRejects(c.doc, nil)
+			if !rejected {
+				t.Errorf("parseSwanctlDoc ACCEPTED reserved keyword section header (%s)", c.name)
+			} else {
+				t.Logf("rejected as expected: %s", why)
+			}
+		})
+	}
+
+	// Paired positive controls: strongSwan's lexer is case-sensitive and looks ahead for [^=],
+	// so INCLUDE, include-vpn, and `include = val` are NOT include directives.
+	okDoc := "connections {\n  INCLUDE {\n    remote_addrs = 192.0.2.1\n  }\n" +
+		"  include-vpn {\n    remote_addrs = 192.0.2.2\n    include = ok\n  }\n}\n"
+	root := parseSwanctlDoc(t, okDoc)
+	root.at(t, "connections", "INCLUDE").requireSetting(t, "remote_addrs", "192.0.2.1")
+	root.at(t, "connections", "include-vpn").requireSetting(t, "include", "ok")
+}
