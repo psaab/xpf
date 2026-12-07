@@ -216,12 +216,29 @@ func (t *tunnelManager) applyWireguardTunLocked(tc *config.TunnelConfig) error {
 		slog.Debug("wireguard tun reused", "name", tc.Name)
 	}
 
+	// #19367: enable keep_addr_on_down and reconcile VRF binding BEFORE
+	// LinkSetUp and address reconciliation so VRF enslavement never flushes
+	// newly added IPv6 addresses or leaves appliedAddrs stale.
+	t.ensureKeepAddrOnDown(tc.Name, "wireguard tun")
+
+	// VRF binding via the shared identity-gated claim machinery (#5120).
+	// Previously WG bound directly with no else/unbind branch, so removing
+	// the `routing-instance` stanza from a still-configured tunnel left wgN
+	// mastered to the old VRF indefinitely. reconcileVRFClaimLocked records
+	// appliedRI on a successful bind and, when the desired RI is now empty,
+	// identity-checks the current master and unbinds (unbindVRFClaimLocked).
+	// The whole-tunnel-removal case is handled by the persistent-link prune
+	// in Apply, which shares unbindVRFClaimLocked. The wgN link is kept
+	// (S2a) but is no longer left enslaved to a stale VRF.
+	t.reconcileVRFClaimLocked(tc, link)
+
 	// #5355: a genuine bring-up failure on the persistent wgN device
 	// leaves it admin-DOWN, so surface it (fail closed) — but still run
-	// the address/VRF reconcile best-effort below and return the error at
-	// the tail. A plain LinkSetUp error is NOT the incompatible-link
-	// sentinel, so Apply's errWGIncompatibleLinkRetained branch stays a
-	// no-op and the healthy persistent link is not re-tracked.
+	// the address reconcile best-effort below (VRF binding already ran
+	// above) and return the error at the tail. A plain LinkSetUp error
+	// is NOT the incompatible-link sentinel, so Apply's
+	// errWGIncompatibleLinkRetained branch stays a no-op and the healthy
+	// persistent link is not re-tracked.
 	var upErr error
 	if err := t.ops.LinkSetUp(link); err != nil {
 		slog.Warn("failed to bring up wireguard tun", "name", tc.Name, "err", err)
@@ -243,17 +260,6 @@ func (t *tunnelManager) applyWireguardTunLocked(tc *config.TunnelConfig) error {
 	// clean, so a later re-add starts tracking fresh.
 	t.appliedAddrs[tc.Name] = t.reconcileLinkAddrsLocked(
 		link, tc.Name, tc.Addresses, t.appliedAddrs[tc.Name], "wireguard tun")
-
-	// VRF binding via the shared identity-gated claim machinery (#5120).
-	// Previously WG bound directly with no else/unbind branch, so removing
-	// the `routing-instance` stanza from a still-configured tunnel left wgN
-	// mastered to the old VRF indefinitely. reconcileVRFClaimLocked records
-	// appliedRI on a successful bind and, when the desired RI is now empty,
-	// identity-checks the current master and unbinds (unbindVRFClaimLocked).
-	// The whole-tunnel-removal case is handled by the persistent-link prune
-	// in Apply, which shares unbindVRFClaimLocked. The wgN link is kept
-	// (S2a) but is no longer left enslaved to a stale VRF.
-	t.reconcileVRFClaimLocked(tc, link)
 	return upErr
 }
 

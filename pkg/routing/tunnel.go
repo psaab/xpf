@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -75,6 +76,11 @@ type tunnelManager struct {
 	// icmpProber (lazily resolved by keepaliveProber). Tests inject a
 	// deterministic fake (#1918).
 	prober tunnelProber
+
+	// writeSysctl writes a procfs sysctl path for managed tunnel devices.
+	// nil → writeProcSysctl. Immutable after construction so keepaliveTick
+	// can invoke ensureKeepAddrOnDown without taking mu (#19367).
+	writeSysctl func(path, value string) error
 
 	mu         sync.Mutex
 	tunnels    []string                    // tunnels successfully applied this round (GetStatus source)
@@ -209,24 +215,30 @@ func (t *tunnelManager) reconcileKeepaliveLocked(tc *config.TunnelConfig, link n
 	runner, hasRunner := t.keepalives[tc.Name]
 	restartKA := tc.Keepalive > 0 && (!hasRunner || created || !runner.matches(tc))
 	skipUp := false
-	if tc.Keepalive > 0 && hasRunner && !restartKA {
+	switch {
+	case hasRunner && (tc.Keepalive <= 0 || restartKA):
+		// Stop and drain any doomed runner BEFORE finishTunnelLocked mutates
+		// VRF membership, admin state, or addresses so the retiring goroutine
+		// cannot concurrently recover and restore stale/removed addresses onto
+		// the updated link (#19367).
+		t.stopKeepaliveLocked(tc.Name)
+	case tc.Keepalive > 0 && hasRunner:
 		runner.state.mu.Lock()
 		skipUp = !runner.state.Up
 		runner.state.mu.Unlock()
+		// Sync configured addresses BEFORE finishTunnelLocked reconciles
+		// them so a concurrent recovery tick never restores an address this
+		// commit is removing (#19367).
+		runner.state.setConfiguredAddrs(tc.Addresses)
 	}
 
 	finishErr := t.finishTunnelLocked(tc, link, skipUp, kind)
 
-	if tc.Keepalive > 0 {
-		if restartKA {
-			// startKeepalive stops+drains any predecessor itself;
-			// runs AFTER a recreate so the fresh runner probes the
-			// new device. tc.Source is the probe bind endpoint
-			// (#1918 §5c).
-			t.startKeepalive(tc.Name, keepaliveTransportInstance(tc), tc.Source, tc.Destination, tc.Keepalive, tc.KeepaliveRetry)
-		}
-	} else if hasRunner {
-		t.stopKeepaliveLocked(tc.Name)
+	if tc.Keepalive > 0 && restartKA {
+		// Runs AFTER finishTunnelLocked so the fresh runner probes the
+		// updated device with its converged addresses and VRF binding.
+		// tc.Source is the probe bind endpoint (#1918 §5c).
+		t.startKeepalive(tc.Name, keepaliveTransportInstance(tc), tc.Source, tc.Destination, tc.Keepalive, tc.KeepaliveRetry, tc.Addresses)
 	}
 	return finishErr
 }
@@ -1025,7 +1037,7 @@ func (t *tunnelManager) applyKernelTunnelLocked(tc *config.TunnelConfig) error {
 				// recreated — the restarted runner captures the just-bumped
 				// generation and probes the same device.
 				if tc.Keepalive > 0 {
-					t.startKeepalive(tc.Name, keepaliveTransportInstance(tc), tc.Source, tc.Destination, tc.Keepalive, tc.KeepaliveRetry)
+					t.startKeepalive(tc.Name, keepaliveTransportInstance(tc), tc.Source, tc.Destination, tc.Keepalive, tc.KeepaliveRetry, tc.Addresses)
 				}
 				return fmt.Errorf("replace tunnel %s: %w", tc.Name, delErr)
 			}
@@ -1087,10 +1099,60 @@ func (t *tunnelManager) applyKernelTunnelLocked(tc *config.TunnelConfig) error {
 	return t.reconcileKeepaliveLocked(tc, link, created, "tunnel")
 }
 
-// finishTunnelLocked is the shared apply tail: admin-up (unless a
-// retained keepalive runner holds the tunnel down), symmetric address
-// reconciliation, VRF claim reconcile, and success tracking. Caller
+// validSysctlDevName reports whether name is safe to interpolate into
+// /proc/sys/net/ipv6/conf/<name>/keep_addr_on_down (#19367). Rejects
+// path-traversal components, separators, NUL bytes, and the pseudo-directories
+// "all" and "default".
+func validSysctlDevName(name string) bool {
+	if name == "" || name == "." || name == ".." || name == "all" || name == "default" {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\\x00")
+}
+
+// writeProcSysctl writes a procfs sysctl via fsatomic.WriteKernelKnob
+// (read-compare-write, #17068 / #1916).
+func writeProcSysctl(path, value string) error {
+	_, err := fsatomic.WriteKernelKnob(path, value)
+	return err
+}
+
+// ensureKeepAddrOnDown sets net.ipv6.conf.<name>.keep_addr_on_down = 1 so
+// Linux's addrconf_ifdown does not flush static IPv6 addresses and connected
+// routes when keepalive (or VRF enslavement) brings the tunnel device down
+// (#19367). Safe to call without holding t.mu: t.writeSysctl is immutable
+// after construction. When t.writeSysctl is nil, real procfs is only touched
+// if t.ops is a live *netlink.Handle so fake-linkOps unit tests never attempt
+// writes to host /proc/sys.
+func (t *tunnelManager) ensureKeepAddrOnDown(name, kind string) {
+	write := t.writeSysctl
+	if write == nil {
+		if _, isReal := t.ops.(*netlink.Handle); !isReal {
+			return
+		}
+		write = writeProcSysctl
+	}
+	if !validSysctlDevName(name) {
+		slog.Warn("skipping keep_addr_on_down sysctl for unsafe interface name",
+			"name", name, "kind", kind)
+		return
+	}
+	path := fmt.Sprintf("/proc/sys/net/ipv6/conf/%s/keep_addr_on_down", name)
+	if err := write(path, "1"); err != nil {
+		slog.Warn("failed to set keep_addr_on_down on "+kind,
+			"name", name, "path", path, "err", err)
+	}
+}
+
+// finishTunnelLocked is the shared apply tail: per-device keep_addr_on_down,
+// VRF claim reconcile, admin-up (unless a retained keepalive runner holds the
+// tunnel down), symmetric address reconciliation, and success tracking. Caller
 // MUST hold mu; link is the kernel-fetched (or just-created) device.
+//
+// Ordering (#19367): keep_addr_on_down=1 and VRF enslavement precede LinkSetUp
+// and reconcileLinkAddrsLocked so Linux addrconf_ifdown / vrf_add_slave never
+// flush newly added IPv6 addresses, routes never transiently land in main
+// before VRF bind, and appliedAddrs[tc.Name] reflects the kernel state.
 //
 // It returns a non-nil error only on a GENUINE bring-up failure (#5355):
 // a LinkSetUp that fails leaves the tunnel device present but admin-DOWN,
@@ -1101,6 +1163,8 @@ func (t *tunnelManager) applyKernelTunnelLocked(tc *config.TunnelConfig) error {
 // scope (#5310), which surfaces only create/find/up/delete link
 // failures.
 func (t *tunnelManager) finishTunnelLocked(tc *config.TunnelConfig, link netlink.Link, skipUp bool, kind string) error {
+	t.ensureKeepAddrOnDown(tc.Name, kind)
+	t.reconcileVRFClaimLocked(tc, link)
 	var upErr error
 	if skipUp {
 		slog.Debug("skipping link up: keepalive holds tunnel down",
@@ -1111,7 +1175,6 @@ func (t *tunnelManager) finishTunnelLocked(tc *config.TunnelConfig, link netlink
 	}
 	t.appliedAddrs[tc.Name] = t.reconcileLinkAddrsLocked(
 		link, tc.Name, tc.Addresses, t.appliedAddrs[tc.Name], kind)
-	t.reconcileVRFClaimLocked(tc, link)
 	t.tunnels = append(t.tunnels, tc.Name)
 	return upErr
 }

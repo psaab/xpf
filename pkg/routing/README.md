@@ -1025,6 +1025,29 @@ when the existing kernel link is genuinely incompatible:
   reconverge — the Junos gr-/st0 interface-down semantic). Before #4071
   the anchor path unconditionally stopped the runner, so a configured
   keepalive was accepted-but-inert on the only production dataplane.
+- **IPv6 address persistence across down/up and VRF bind (#19367)**: Linux's
+  `addrconf_ifdown` flushes static IPv6 addresses and their connected routes
+  on `LinkSetDown` (and `vrf_add_slave` `NETDEV_CHANGEUPPER`) whenever
+  `net.ipv6.conf.<dev>.keep_addr_on_down` is `0`. Two independent belts
+  prevent permanent IPv6 loss on keepalive recovery without an operator
+  commit:
+  1. `finishTunnelLocked` and `applyWireguardTunLocked` write
+     `/proc/sys/net/ipv6/conf/<dev>/keep_addr_on_down = 1` via
+     `fsatomic.WriteKernelKnob` (device-name validated; skipped for
+     fake-`linkOps` without an injected sysctl hook) and run
+     `reconcileVRFClaimLocked` BEFORE `LinkSetUp` and
+     `reconcileLinkAddrsLocked`, so neither VRF enslavement nor `LinkSetDown`
+     strips newly added IPv6 addresses or drifts `appliedAddrs`.
+     `reconcileKeepaliveLocked` also stops and drains any doomed runner
+     (disabled or restarted) BEFORE `finishTunnelLocked` mutates VRF/addrs.
+  2. On keepalive recovery (`keepaliveTick` after `LinkSetUp` succeeds,
+     BEFORE firing `livenessChange`), `restoreKeepaliveAddrs` additively
+     restores any missing configured tunnel addresses (`KeepaliveState`
+     carries the latest configured CIDRs synced by `reconcileKeepaliveLocked`,
+     guarded by `linkGen` + `addrGen` without taking `t.mu`), re-asserts
+     `keep_addr_on_down = 1` if anything had to be restored, and retries
+     transient `AddrAdd` errors on subsequent alive ticks without re-flapping
+     `LinkSetUp`.
 
 **Fail-closed on genuine create/up/delete failure (#5355).** Like
 `xfrmManager.Apply` before #5310, `tunnelManager.Apply` used to log every

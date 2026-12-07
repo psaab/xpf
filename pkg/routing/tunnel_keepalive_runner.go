@@ -2,13 +2,17 @@ package routing
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // KeepaliveState tracks the status of a GRE tunnel keepalive probe.
@@ -44,6 +48,46 @@ type KeepaliveState struct {
 	// probe increments it; the reply must match Seq AND the per-probe
 	// Data-nonce.
 	seq int
+
+	// #19367 post-recovery address reconciliation belt. Protected by mu so
+	// keepaliveTick never takes t.mu (AGY r5 deadlock invariant):
+	//   configuredAddrs  — latest configured tunnel CIDRs from Apply.
+	//   addrGen          — bumped whenever configuredAddrs changes so an
+	//                      in-flight recovery restore drops stale CIDRs.
+	//   addrsNeedRestore — armed if a recovery AddrAdd failed transiently
+	//                      so the next alive tick retries without re-flapping
+	//                      LinkSetUp.
+	configuredAddrs  []string
+	addrGen          uint64
+	addrsNeedRestore bool
+}
+
+// setConfiguredAddrs updates the tunnel's configured addresses on a retained
+// keepalive runner (#19367). It bumps addrGen only when the slice actually
+// changed so an unrelated commit with identical tunnel addresses does not
+// spuriously abort an in-flight recovery restore. A pending addrsNeedRestore
+// is cleared only when the new address set is empty so a queued recovery
+// retry is not lost across an address update.
+func (s *KeepaliveState) setConfiguredAddrs(addrs []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slices.Equal(s.configuredAddrs, addrs) {
+		return
+	}
+	s.configuredAddrs = append([]string(nil), addrs...)
+	s.addrGen++
+	if len(addrs) == 0 {
+		s.addrsNeedRestore = false
+	}
+}
+
+// addrGenChanged reports whether configuredAddrs changed since snap was
+// captured under s.mu.
+func (s *KeepaliveState) addrGenChanged(snap uint64) bool {
+	s.mu.Lock()
+	changed := s.addrGen != snap
+	s.mu.Unlock()
+	return changed
 }
 
 // keepaliveRunner manages the goroutine for a single tunnel's keepalive.
@@ -152,8 +196,9 @@ func (t *tunnelManager) stopKeepaliveLocked(name string) {
 // startKeepalive starts a keepalive probe goroutine for a tunnel.
 // source is the tunnel local endpoint IP the probe binds to (#1918
 // §5c); transportInstance is the routing-instance carrying the outer
-// tunnel traffic. Caller MUST hold mu.
-func (t *tunnelManager) startKeepalive(tunnelName, transportInstance, source, remoteAddr string, interval, maxRetries int) {
+// tunnel traffic; addrs are the tunnel's configured CIDRs for post-recovery
+// address reconciliation (#19367). Caller MUST hold mu.
+func (t *tunnelManager) startKeepalive(tunnelName, transportInstance, source, remoteAddr string, interval, maxRetries int, addrs []string) {
 	// Stop existing keepalive for this tunnel if any. Drain on done
 	// so the replacement doesn't race the old goroutine on the handle.
 	t.stopKeepaliveLocked(tunnelName)
@@ -169,6 +214,7 @@ func (t *tunnelManager) startKeepalive(tunnelName, transportInstance, source, re
 		transportInstance: transportInstance,
 		Interval:          interval,
 		MaxRetries:        maxRetries,
+		configuredAddrs:   append([]string(nil), addrs...),
 	}
 
 	// Capture the current generation token (#1918 §6 Axis D
@@ -301,13 +347,21 @@ func (t *tunnelManager) keepaliveTick(tunnelName string, state *KeepaliveState, 
 
 	// ---- Step 1: classify + commit counters, compute intent ----
 	state.mu.Lock()
-	var wantUp, wantDown bool
+	var wantUp, wantDown, wantRestoreAddrs bool
+	var restoreAddrs []string
+	var snapAddrGen uint64
 	switch result {
 	case ProbeAlive:
 		state.LastSuccess = time.Now()
 		state.clearUnknownLocked()
 		if !state.Up {
 			wantUp = true // recovery edge
+		} else if state.addrsNeedRestore {
+			wantRestoreAddrs = true // retry transient post-recovery AddrAdd failure (#19367)
+		}
+		if wantUp || wantRestoreAddrs {
+			restoreAddrs = append([]string(nil), state.configuredAddrs...)
+			snapAddrGen = state.addrGen
 		}
 		state.Failures = 0
 	case ProbeDead:
@@ -338,7 +392,7 @@ func (t *tunnelManager) keepaliveTick(tunnelName string, state *KeepaliveState, 
 	state.mu.Unlock()
 
 	// ---- Step 2: no transition intent → nothing to do ----
-	if !wantUp && !wantDown {
+	if !wantUp && !wantDown && !wantRestoreAddrs {
 		return
 	}
 
@@ -381,7 +435,7 @@ func (t *tunnelManager) keepaliveTick(tunnelName string, state *KeepaliveState, 
 	var nlErr error
 	if wantUp {
 		nlErr = t.ops.LinkSetUp(link)
-	} else {
+	} else if wantDown {
 		nlErr = t.ops.LinkSetDown(link)
 	}
 
@@ -396,15 +450,36 @@ func (t *tunnelManager) keepaliveTick(tunnelName string, state *KeepaliveState, 
 			"tunnel", tunnelName, "want_up", wantUp, "err", nlErr)
 		return
 	}
+
+	// ---- Step 6b (#19367): post-recovery address belt -----------
+	// Re-ensure configured addresses AFTER LinkSetUp and BEFORE firing
+	// livenessChange so IPv6 addresses and connected routes are present
+	// even if keep_addr_on_down could not be written or was externally
+	// reset to 0. Runs outside state.mu and never takes t.mu.
+	var restored int
+	var restoreErr error
+	if (wantUp || wantRestoreAddrs) && len(restoreAddrs) > 0 {
+		restored, restoreErr = t.restoreKeepaliveAddrs(link, tunnelName, restoreAddrs, state, snapAddrGen, gen, startGen)
+	}
+
 	state.mu.Lock()
 	wasUp := state.Up
-	if wantUp {
+	switch {
+	case wantUp:
 		state.Up = true
 		state.Failures = 0
+		if state.addrGen == snapAddrGen {
+			state.addrsNeedRestore = restoreErr != nil
+		}
 		slog.Info("tunnel keepalive recovered", "tunnel", tunnelName,
 			"remote", state.RemoteAddr)
-	} else {
+	case wantRestoreAddrs:
+		if state.addrGen == snapAddrGen {
+			state.addrsNeedRestore = restoreErr != nil
+		}
+	default:
 		state.Up = false
+		state.addrsNeedRestore = false
 		slog.Warn("tunnel keepalive failed, marking down",
 			"tunnel", tunnelName, "remote", state.RemoteAddr,
 			"failures", state.Failures)
@@ -414,12 +489,82 @@ func (t *tunnelManager) keepaliveTick(tunnelName string, state *KeepaliveState, 
 	// liveness transition (Up was already false; the snapshot already
 	// reports the endpoint down), so it must not re-fire the
 	// liveness-change callback — that would spuriously nudge the
-	// route listener on every re-down.
-	if wantUp || wasUp {
+	// route listener on every re-down. On a delayed #19367 address
+	// retry, notify only if at least one address was actually restored.
+	var shouldNotify, notifyUp bool
+	switch {
+	case wantUp:
+		shouldNotify = true
+		notifyUp = true
+	case wantDown && wasUp:
+		shouldNotify = true
+		notifyUp = false
+	case wantRestoreAddrs && restored > 0:
+		shouldNotify = true
+		notifyUp = true
+	}
+	if shouldNotify {
 		if callback := t.livenessChange.Load(); callback != nil {
-			(*callback)(tunnelName, wantUp)
+			(*callback)(tunnelName, notifyUp)
 		}
 	}
+}
+
+// restoreKeepaliveAddrs ensures every configured tunnel address is present on
+// link after a keepalive recovery LinkSetUp (#19367). It is strictly additive
+// (never deletes addresses, so it cannot race Apply's appliedAddrs link-local
+// ownership gate) and NEVER takes t.mu (AGY r5 deadlock invariant). Before
+// each AddrAdd it checks both linkGen and state.addrGen so a recreated link or
+// concurrent config address change drops any stale restore.
+func (t *tunnelManager) restoreKeepaliveAddrs(link netlink.Link, tunnelName string, addrs []string, state *KeepaliveState, snapAddrGen uint64, gen *atomic.Uint64, startGen uint64) (int, error) {
+	if gen.Load() != startGen || state.addrGenChanged(snapAddrGen) {
+		return 0, nil
+	}
+	existing := map[string]bool{}
+	list, listErr := t.ops.AddrList(link, netlink.FAMILY_ALL)
+	if listErr != nil {
+		slog.Warn("keepalive recovery: failed to list tunnel addresses; attempting idempotent restore",
+			"tunnel", tunnelName, "err", listErr)
+	} else {
+		for i := range list {
+			if list[i].IPNet != nil {
+				existing[list[i].IPNet.String()] = true
+			}
+		}
+	}
+
+	var restored int
+	var errs []error
+	for _, addrStr := range addrs {
+		addr, parseErr := netlink.ParseAddr(addrStr)
+		if parseErr != nil {
+			continue
+		}
+		if existing[addr.IPNet.String()] {
+			continue
+		}
+		if gen.Load() != startGen || state.addrGenChanged(snapAddrGen) {
+			return restored, nil
+		}
+		if addErr := t.ops.AddrAdd(link, addr); addErr != nil {
+			if errors.Is(addErr, unix.EEXIST) {
+				continue
+			}
+			slog.Warn("keepalive recovery: failed to restore tunnel address; will retry",
+				"tunnel", tunnelName, "addr", addrStr, "err", addErr)
+			errs = append(errs, addErr)
+			continue
+		}
+		restored++
+	}
+	if restored > 0 {
+		// Re-assert keep_addr_on_down=1 in case an external reset to 0 caused
+		// the flush, preventing address loss on the next down/up cycle.
+		t.ensureKeepAddrOnDown(tunnelName, "tunnel")
+		slog.Info("restored tunnel addresses after keepalive recovery",
+			"tunnel", tunnelName, "restored", restored)
+	}
+	return restored, errors.Join(errs...)
 }
 
 // nextSeq returns a fresh monotonic 16-bit sequence number for a probe
