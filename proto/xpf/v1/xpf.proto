@@ -1787,6 +1787,13 @@ message ClusterRGState {
   int32 local_priority = 10;
   int32 peer_priority = 11;
   repeated string monitor_failures = 12;
+  // Peer per-RG takeover readiness, advertised weight, and failed monitors
+  // from the peer's heartbeat (#19396). optional so a new CLI talking to a
+  // pre-#19396 daemon distinguishes "field absent" (rolling skew window)
+  // from "explicitly false / zero".
+  optional bool peer_takeover_ready = 13;
+  optional int32 peer_weight = 14;
+  repeated string peer_monitor_failures = 15;
 }
 
 message GetClusterHAStateResponse {

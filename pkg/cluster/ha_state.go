@@ -1,6 +1,9 @@
 package cluster
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // HAState is the typed cluster HA state behind GetClusterHAState and the
 // rolling / kernel-drain safety predicates (#17095).
@@ -58,19 +61,23 @@ type HAState struct {
 // the cluster NodeState values; an absent peer group is represented by
 // PeerStateKnown=false rather than a fabricated state.
 type HARGState struct {
-	ID              int
-	LocalState      NodeState
-	PeerState       NodeState
-	PeerStateKnown  bool // false when peer not alive / group unadvertised
-	TakeoverReady   bool // folds the takeover-hold window, like the text render
-	TakeoverReasons []string
-	TransferReady   bool
-	TransferReasons []string
-	Weight          int // local effective weight (0 = ForceSecondary drain)
-	FailoverCount   int
-	LocalPriority   int
-	PeerPriority    int
-	MonitorFailures []string
+	ID                     int
+	LocalState             NodeState
+	PeerState              NodeState
+	PeerStateKnown         bool // false when peer not alive / group unadvertised
+	PeerWeight             int
+	PeerTakeoverReady      bool
+	PeerTakeoverReadyKnown bool
+	PeerMonitorFailures    []string
+	TakeoverReady          bool // folds the takeover-hold window, like the text render
+	TakeoverReasons        []string
+	TransferReady          bool
+	TransferReasons        []string
+	Weight                 int // local effective weight (0 = ForceSecondary drain)
+	FailoverCount          int
+	LocalPriority          int
+	PeerPriority           int
+	MonitorFailures        []string
 }
 
 // HAState snapshots the typed HA state from the manager. It is the
@@ -94,6 +101,20 @@ func (m *Manager) HAState() HAState {
 	peerGroups := make(map[int]PeerGroupState, len(m.peerGroups))
 	for k, v := range m.peerGroups {
 		peerGroups[k] = v
+	}
+	now := time.Now()
+	peerHeartbeatFresh, _, _ := m.peerHeartbeatFreshForDrainLocked(now)
+	var peerMonitorFails map[int][]string
+	if peerAlive && len(m.peerMonitors) > 0 {
+		peerMonitorFails = make(map[int][]string)
+		for _, mon := range m.peerMonitors {
+			if !mon.Up {
+				peerMonitorFails[mon.RedundancyGroup] = append(peerMonitorFails[mon.RedundancyGroup], mon.Interface)
+			}
+		}
+		for gid := range peerMonitorFails {
+			sort.Strings(peerMonitorFails[gid])
+		}
 	}
 	hold := m.takeoverHoldTime
 	kernelUpgradeHeld := m.kernelUpgradeHold
@@ -147,9 +168,28 @@ func (m *Manager) HAState() HAState {
 		} else {
 			g.TakeoverReady = true
 		}
-		if pg, ok := peerGroups[rg.GroupID]; peerAlive && ok {
-			g.PeerState = pg.State
-			g.PeerStateKnown = true
+		if peerAlive {
+			if pg, ok := peerGroups[rg.GroupID]; ok {
+				g.PeerState = pg.State
+				g.PeerStateKnown = true
+				g.PeerWeight = pg.Weight
+				g.PeerMonitorFailures = append([]string(nil), peerMonitorFails[rg.GroupID]...)
+				if pg.takeoverReadyKnown {
+					g.PeerTakeoverReadyKnown = true
+					g.PeerTakeoverReady = peerGroupTakeoverReadyAt(pg, peerHeartbeatFresh, len(g.PeerMonitorFailures) == 0, now)
+				} else if !peerHeartbeatFresh || len(g.PeerMonitorFailures) > 0 || g.PeerWeight <= ArmFloorWeight {
+					// Even when pg.takeoverReadyKnown is false, stale
+					// heartbeat, failed peer monitors, or weight at/below the
+					// arm floor positively prove the peer is NOT ready (#19396).
+					g.PeerTakeoverReadyKnown = true
+					g.PeerTakeoverReady = false
+				}
+			} else {
+				// Peer is alive and sending heartbeats but did not advertise
+				// this RG — it is known NOT takeover-ready for this group (#19396).
+				g.PeerTakeoverReadyKnown = true
+				g.PeerTakeoverReady = false
+			}
 		}
 		st.Groups = append(st.Groups, g)
 	}

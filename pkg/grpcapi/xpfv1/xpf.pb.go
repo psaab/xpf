@@ -10513,8 +10513,15 @@ type ClusterRGState struct {
 	LocalPriority   int32                  `protobuf:"varint,10,opt,name=local_priority,json=localPriority,proto3" json:"local_priority,omitempty"`
 	PeerPriority    int32                  `protobuf:"varint,11,opt,name=peer_priority,json=peerPriority,proto3" json:"peer_priority,omitempty"`
 	MonitorFailures []string               `protobuf:"bytes,12,rep,name=monitor_failures,json=monitorFailures,proto3" json:"monitor_failures,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Peer per-RG takeover readiness, advertised weight, and failed monitors
+	// from the peer's heartbeat (#19396). optional so a new CLI talking to a
+	// pre-#19396 daemon distinguishes "field absent" (rolling skew window)
+	// from "explicitly false / zero".
+	PeerTakeoverReady   *bool    `protobuf:"varint,13,opt,name=peer_takeover_ready,json=peerTakeoverReady,proto3,oneof" json:"peer_takeover_ready,omitempty"`
+	PeerWeight          *int32   `protobuf:"varint,14,opt,name=peer_weight,json=peerWeight,proto3,oneof" json:"peer_weight,omitempty"`
+	PeerMonitorFailures []string `protobuf:"bytes,15,rep,name=peer_monitor_failures,json=peerMonitorFailures,proto3" json:"peer_monitor_failures,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ClusterRGState) Reset() {
@@ -10627,6 +10634,27 @@ func (x *ClusterRGState) GetPeerPriority() int32 {
 func (x *ClusterRGState) GetMonitorFailures() []string {
 	if x != nil {
 		return x.MonitorFailures
+	}
+	return nil
+}
+
+func (x *ClusterRGState) GetPeerTakeoverReady() bool {
+	if x != nil && x.PeerTakeoverReady != nil {
+		return *x.PeerTakeoverReady
+	}
+	return false
+}
+
+func (x *ClusterRGState) GetPeerWeight() int32 {
+	if x != nil && x.PeerWeight != nil {
+		return *x.PeerWeight
+	}
+	return 0
+}
+
+func (x *ClusterRGState) GetPeerMonitorFailures() []string {
+	if x != nil {
+		return x.PeerMonitorFailures
 	}
 	return nil
 }
@@ -11586,7 +11614,7 @@ const file_xpf_proto_rawDesc = "" +
 	"peerStatus\x12\x1d\n" +
 	"\n" +
 	"peer_error\x18\x05 \x01(\tR\tpeerError\"\x1a\n" +
-	"\x18GetClusterHAStateRequest\"\xe4\x03\n" +
+	"\x18GetClusterHAStateRequest\"\x9b\x05\n" +
 	"\x0eClusterRGState\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x05R\x02id\x124\n" +
 	"\vlocal_state\x18\x02 \x01(\x0e2\x13.xpf.v1.RGNodeStateR\n" +
@@ -11602,7 +11630,13 @@ const file_xpf_proto_rawDesc = "" +
 	"\x0elocal_priority\x18\n" +
 	" \x01(\x05R\rlocalPriority\x12#\n" +
 	"\rpeer_priority\x18\v \x01(\x05R\fpeerPriority\x12)\n" +
-	"\x10monitor_failures\x18\f \x03(\tR\x0fmonitorFailures\"\x8c\x06\n" +
+	"\x10monitor_failures\x18\f \x03(\tR\x0fmonitorFailures\x123\n" +
+	"\x13peer_takeover_ready\x18\r \x01(\bH\x00R\x11peerTakeoverReady\x88\x01\x01\x12$\n" +
+	"\vpeer_weight\x18\x0e \x01(\x05H\x01R\n" +
+	"peerWeight\x88\x01\x01\x122\n" +
+	"\x15peer_monitor_failures\x18\x0f \x03(\tR\x13peerMonitorFailuresB\x16\n" +
+	"\x14_peer_takeover_readyB\x0e\n" +
+	"\f_peer_weight\"\x8c\x06\n" +
 	"\x19GetClusterHAStateResponse\x12\"\n" +
 	"\rlocal_node_id\x18\x01 \x01(\x05R\vlocalNodeId\x12\x1d\n" +
 	"\n" +
@@ -12079,6 +12113,7 @@ func file_xpf_proto_init() {
 	file_xpf_proto_msgTypes[108].OneofWrappers = []any{}
 	file_xpf_proto_msgTypes[109].OneofWrappers = []any{}
 	file_xpf_proto_msgTypes[119].OneofWrappers = []any{}
+	file_xpf_proto_msgTypes[132].OneofWrappers = []any{}
 	file_xpf_proto_msgTypes[133].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

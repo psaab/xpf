@@ -42,63 +42,108 @@ type forcedSecondaryPriorPin struct {
 	transferCommitRole       NodeState
 }
 
-// peerReadyForForceSecondaryLocked verifies under m.mu that the peer is fresh
-// and can safely hold or take over every active redundancy group in ids before
-// ForceSecondary pins this node to weight 0 / secondary (#19451).
-//
-// Freshness: if a peer heartbeat was admitted (or a heartbeat receiver is
-// running), lastPeerHeartbeatAt must be within liveHeartbeatTimingLocked()
-// interval*threshold. For every active RG, when StateOverriddenLocally is true
-// (an active transfer-out override or transfer-commit grace window), the real
-// un-overridden wireState is evaluated instead of the synthetic
-// StateSecondaryHold so a local override never masks a peer that genuinely
-// advertised StateDisabled, StateLost, or StateSecondaryHold. An RG the peer
-// already owns as StatePrimary with positive weight is permitted when this
-// node is already non-primary (or when the peer is also takeoverReady in
-// dual-active). For every non-primary peer RG, the peer must advertise
-// StateSecondary with positive weight, takeoverReady == true, and an unexpired
-// heartbeatEchoLeaseUntil (when echo leases are active).
-func (m *Manager) peerReadyForForceSecondaryLocked(ids []int) error {
-	now := time.Now()
+// peerHeartbeatFreshForDrainLocked reports under m.mu (read or write) whether
+// the latest peer heartbeat is within liveHeartbeatTimingLocked()
+// interval*threshold. Shared by peerReadyForForceSecondaryLocked and HAState
+// so pre-demotion admission and typed status agree on peer freshness (#19451,
+// #19396).
+func (m *Manager) peerHeartbeatFreshForDrainLocked(now time.Time) (bool, time.Duration, time.Duration) {
 	interval, threshold := m.liveHeartbeatTimingLocked()
 	limit := interval * time.Duration(threshold)
 	if limit <= 0 {
 		limit = DefaultHeartbeatInterval * DefaultHeartbeatThreshold
 	}
 	if m.hbReceiver != nil && m.lastPeerHeartbeatAt.IsZero() {
-		return fmt.Errorf("%w: no peer heartbeat received yet", ErrPeerNotTakeoverReady)
+		return false, 0, limit
 	}
 	if !m.lastPeerHeartbeatAt.IsZero() {
 		if age := now.Sub(m.lastPeerHeartbeatAt); age > limit {
-			return fmt.Errorf("%w: peer heartbeat is stale (age=%s, limit=%s)",
-				ErrPeerNotTakeoverReady, age.Round(time.Millisecond), limit)
+			return false, age, limit
 		}
+	}
+	return true, 0, limit
+}
+
+// peerHasFailedMonitorLocked reports under m.mu (read or write) whether the
+// peer's latest heartbeat reported any failed monitor (interface down,
+// member-shim debt, or planned-shutdown resign) for rgID (#19396).
+func (m *Manager) peerHasFailedMonitorLocked(rgID int) bool {
+	for _, mon := range m.peerMonitors {
+		if !mon.Up && mon.RedundancyGroup == rgID {
+			return true
+		}
+	}
+	return false
+}
+
+// peerGroupTakeoverReadyAt computes whether a received PeerGroupState is ready
+// to take over or serve cleanly at now, given heartbeat freshness and whether
+// the peer has any failed monitors for the RG (#19396).
+func peerGroupTakeoverReadyAt(pg PeerGroupState, hbFresh, monitorsClean bool, now time.Time) bool {
+	if !hbFresh || !monitorsClean || !pg.takeoverReady || pg.Weight <= ArmFloorWeight {
+		return false
+	}
+	effectiveState := pg.State
+	if pg.StateOverriddenLocally {
+		effectiveState = pg.wireState
+	}
+	if effectiveState != StateSecondary && effectiveState != StatePrimary {
+		return false
+	}
+	if effectiveState != StatePrimary && !pg.heartbeatEchoLeaseUntil.IsZero() && !now.Before(pg.heartbeatEchoLeaseUntil) {
+		return false
+	}
+	return true
+}
+
+// peerReadyForForceSecondaryLocked verifies under m.mu that the peer is fresh
+// and can safely hold or take over every active redundancy group in ids before
+// ForceSecondary pins this node to weight 0 / secondary (#19451, #19396).
+//
+// Admission and confirmation (upgradeHandoffComplete / HAState) share ONE
+// unified policy so ForceSecondary never demotes local RGs into a peer state
+// that WaitForUpgradeHandoff / DrainComplete would immediately reject:
+//   - Freshness: peerHeartbeatFreshForDrainLocked(now) must hold.
+//   - For every active RG, the peer must report the group with Weight above
+//     ArmFloorWeight (rejecting weight 0 and the weight-1 arm-debt floor),
+//     takeoverReady == true (rejecting unready/election-held secondaries and
+//     #9452 DEGRADED primaries while permitting cleanly promoted healthy
+//     primaries), and no failed peer monitors.
+//   - Effective wire state (pg.wireState when StateOverriddenLocally is true,
+//     else pg.State) must be StatePrimary or StateSecondary.
+//   - For non-primary peer RGs, heartbeatEchoLeaseUntil must be unexpired when
+//     echo leases are active.
+func (m *Manager) peerReadyForForceSecondaryLocked(ids []int) error {
+	now := time.Now()
+	if fresh, age, limit := m.peerHeartbeatFreshForDrainLocked(now); !fresh {
+		if age == 0 {
+			return fmt.Errorf("%w: no peer heartbeat received yet", ErrPeerNotTakeoverReady)
+		}
+		return fmt.Errorf("%w: peer heartbeat is stale (age=%s, limit=%s)",
+			ErrPeerNotTakeoverReady, age.Round(time.Millisecond), limit)
 	}
 	for _, rgID := range ids {
 		pg, ok := m.peerGroups[rgID]
 		if !ok {
 			return fmt.Errorf("%w %d: group not reported in peer heartbeat", ErrPeerNotTakeoverReady, rgID)
 		}
-		if pg.Weight <= 0 {
-			return fmt.Errorf("%w %d: peer weight is %d", ErrPeerNotTakeoverReady, rgID, pg.Weight)
+		if pg.Weight <= ArmFloorWeight {
+			return fmt.Errorf("%w %d: peer weight is %d (<= arm floor %d)", ErrPeerNotTakeoverReady, rgID, pg.Weight, ArmFloorWeight)
 		}
 		effectiveState := pg.State
 		if pg.StateOverriddenLocally {
 			effectiveState = pg.wireState
 		}
-		if effectiveState == StatePrimary {
-			if rg := m.groups[rgID]; rg != nil && rg.State == StatePrimary && !pg.takeoverReady {
-				return fmt.Errorf("%w %d: peer is primary but not takeover-ready (weight=%d)", ErrPeerNotTakeoverReady, rgID, pg.Weight)
-			}
-			continue
-		}
-		if effectiveState != StateSecondary {
+		if effectiveState != StatePrimary && effectiveState != StateSecondary {
 			return fmt.Errorf("%w %d: peer state is %s", ErrPeerNotTakeoverReady, rgID, effectiveState)
 		}
 		if !pg.takeoverReady {
-			return fmt.Errorf("%w %d: peer takeover-ready is false (weight=%d)", ErrPeerNotTakeoverReady, rgID, pg.Weight)
+			return fmt.Errorf("%w %d: peer takeover-ready is false (state=%s weight=%d)", ErrPeerNotTakeoverReady, rgID, effectiveState, pg.Weight)
 		}
-		if !pg.heartbeatEchoLeaseUntil.IsZero() && !now.Before(pg.heartbeatEchoLeaseUntil) {
+		if m.peerHasFailedMonitorLocked(rgID) {
+			return fmt.Errorf("%w %d: peer has failed monitor(s)", ErrPeerNotTakeoverReady, rgID)
+		}
+		if effectiveState != StatePrimary && !pg.heartbeatEchoLeaseUntil.IsZero() && !now.Before(pg.heartbeatEchoLeaseUntil) {
 			return fmt.Errorf("%w %d: peer heartbeat echo lease expired", ErrPeerNotTakeoverReady, rgID)
 		}
 	}
@@ -217,6 +262,9 @@ func (m *Manager) upgradeHandoffComplete() bool {
 	if !m.peerAlive {
 		return false
 	}
+	if fresh, _, _ := m.peerHeartbeatFreshForDrainLocked(time.Now()); !fresh {
+		return false
+	}
 	relinquished := 0
 	for gid, rg := range m.groups {
 		if rg.State == StateDisabled {
@@ -229,6 +277,15 @@ func (m *Manager) upgradeHandoffComplete() bool {
 		pg, ok := m.peerGroups[gid]
 		if !ok || pg.State != StatePrimary {
 			return false // peer has not (yet) taken this RG as primary
+		}
+		// #19396: reject a #9452 fail-open DEGRADED peer promotion where the
+		// peer claimed PRIMARY while its readiness gate was closed, weight was
+		// at/below the arm floor, or a peer monitor was failed.
+		if pg.takeoverReadyKnown && (!pg.takeoverReady || pg.Weight <= ArmFloorWeight) {
+			return false
+		}
+		if m.peerHasFailedMonitorLocked(gid) {
+			return false
 		}
 	}
 	// Confirm only once every non-disabled RG we relinquished is peer-primary.

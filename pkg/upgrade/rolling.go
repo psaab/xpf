@@ -154,8 +154,10 @@ type RollingCluster interface {
 	// every roll from a pre-#7990 release and on no real skew.
 	SessionSyncWireCompatible() (bool, string, error)
 	// PeerTakeoverReady reports whether the PEER is ready to take over
-	// (peer healthy, interface monitors green, not blocked by a hold) —
-	// checked BEFORE demoting the local node so VIPs are never stranded.
+	// (peer healthy, peer per-RG takeover-ready and above arm-debt floor,
+	// no local or peer monitor failures, local transfer ready) — checked
+	// BEFORE demoting the local node so VIPs are never stranded and an
+	// unready peer is never pushed into a #9452 DEGRADED promotion (#19396).
 	PeerTakeoverReady() (bool, error)
 	// KernelUpgradeHeld reports whether the local node is currently held
 	// SECONDARY by the node-global kernel-upgrade election hold (#1930 INC-2 /
@@ -164,8 +166,9 @@ type RollingCluster interface {
 	// ForceSecondary demotes the local node (ISSU drain start).
 	ForceSecondary() error
 	// DrainComplete reports whether the STRONG drain predicate holds:
-	// (a) peer owns the RGs (peer PRIMARY), (b) local VRRP is BACKUP with
-	// no VIPs, (c) local rg_active is false, (d) sync clean.
+	// (a) peer owns every enabled RG as PRIMARY and is NOT a #9452 DEGRADED
+	// unready promotion (#19396), (b) local is SECONDARY with no VIPs,
+	// (c) local rg_active is false, (d) sync clean.
 	DrainComplete() (bool, error)
 	// ResetFailover clears manual failover on every configured redundancy
 	// group WITHOUT clearing any node-global kernel-upgrade election hold
@@ -188,16 +191,16 @@ type RollingCluster interface {
 	// without requiring SyncEstablished (#19289).
 	LocalAllSecondary() (bool, error)
 	// LocalRejoinComplete reports whether the local node has actually
-	// resumed election eligibility for EVERY configured redundancy group
-	// after ResetFailover — i.e. no configured RG is still held in the
-	// ForceSecondary drain (weight 0). ResetFailover only REQUESTS the reset
-	// per RG; a request that returned nil is not proof the RG left the drain,
-	// and a client that could not enumerate an RG never issued its reset at
-	// all. RejoinAndConfirm gates the "never both down" advance on this
-	// per-RG check so a rejoin can never confirm while some configured RG
-	// (e.g. RG>=3 the pre-#5044 {0,1,2} guess dropped) stays demoted with no
-	// primary on either node (#5138). FAILS CLOSED: an enumeration error or a
-	// configured RG missing from the local status reads as not-yet-rejoined.
+	// resumed takeover-ready election eligibility for EVERY enabled redundancy
+	// group after ResetFailover — i.e. every enabled RG is in PRIMARY or
+	// SECONDARY local state (rejecting SECONDARY_HOLD, LOST, UNKNOWN, and
+	// unknown future enum values), is above the ForceSecondary drain (weight 0)
+	// and DataplaneArmMonitorCost floor (weight 1), has TakeoverReady == true
+	// with no local monitor failures, and no node-global kernel-upgrade hold
+	// is active (#5138, #19519, #19396). RejoinAndConfirm gates the "never
+	// both down" advance on this per-RG check so a rejoin can never confirm
+	// while some RG stays held, demoted, or unready. FAILS CLOSED: an
+	// enumeration error or empty/all-disabled RG set reads as not-yet-rejoined.
 	LocalRejoinComplete() (bool, error)
 }
 

@@ -297,11 +297,16 @@ func (g *grpcCluster) DrainComplete() (bool, error) {
 	return drainCompleteFromState(st), nil
 }
 
-// drainCompleteFromState is the typed STRONG drain predicate (#17095):
-// peer alive + sync established, and for EVERY redundancy group the
-// local row is secondary AND the peer row is primary. An RG with no
-// peer row (UNKNOWN) or an empty RG set fails closed — the same
-// per-RG pairing the text parser enforced (Codex r3 High).
+// drainCompleteFromState is the typed STRONG drain predicate (#17095, #19396):
+// peer alive + sync established, at least one enabled redundancy group, and
+// for EVERY enabled redundancy group the local row is secondary, the peer row
+// is primary, and the peer is NOT a #9452 fail-open DEGRADED promotion
+// (peer_takeover_ready is not false, peer_weight is above the arm-debt floor,
+// and peer_monitor_failures is empty). An RG with no peer row (UNKNOWN) or an
+// empty/all-disabled RG set fails closed — the same per-RG pairing the text
+// parser enforced (Codex r3 High). When talking to a pre-#19396 daemon
+// (optional peer_takeover_ready / peer_weight absent), falls back to the
+// local-secondary + peer-primary check for rolling-skew compatibility.
 func drainCompleteFromState(st *pb.GetClusterHAStateResponse) bool {
 	if st == nil || !st.GetPeerAlive() || !st.GetSyncEstablished() {
 		return false
@@ -310,13 +315,27 @@ func drainCompleteFromState(st *pb.GetClusterHAStateResponse) bool {
 	if len(groups) == 0 {
 		return false
 	}
+	enabled := 0
 	for _, rg := range groups {
+		if rg.GetLocalState() == pb.RGNodeState_RG_NODE_STATE_DISABLED {
+			continue
+		}
+		enabled++
 		if rg.GetLocalState() != pb.RGNodeState_RG_NODE_STATE_SECONDARY ||
 			rg.GetPeerState() != pb.RGNodeState_RG_NODE_STATE_PRIMARY {
 			return false
 		}
+		if rg.PeerTakeoverReady != nil && !*rg.PeerTakeoverReady {
+			return false
+		}
+		if rg.PeerWeight != nil && *rg.PeerWeight <= int32(cluster.ArmFloorWeight) {
+			return false
+		}
+		if len(rg.GetPeerMonitorFailures()) > 0 {
+			return false
+		}
 	}
-	return true
+	return enabled > 0
 }
 
 func (g *grpcCluster) HAProtocolCompatible() (bool, error) {
@@ -421,22 +440,58 @@ func (g *grpcCluster) PeerTakeoverReady() (bool, error) {
 	return peerTakeoverReadyFromState(st), nil
 }
 
-// peerTakeoverReadyFromState is the typed best-effort pre-demotion gate
-// (#17095): peer alive, and no LOCAL RG carries a takeover blocker
-// (takeover not ready incl. the hold window, transfer not ready, or a
-// monitor failure). The AUTHORITATIVE guard remains DrainComplete,
-// which after demotion confirms the peer actually holds primary for
-// every RG (rolling.go).
+// peerTakeoverReadyFromState is the typed pre-demotion gate (#17095, #19396):
+// peer alive, at least one enabled RG, and for every enabled RG:
+//   - no LOCAL transfer/takeover/monitor blocker (so session transfer can run);
+//   - the PEER is takeover-ready for that RG: no peer monitor failures,
+//     peer_weight above cluster.ArmFloorWeight (rejecting weight 0 and the
+//     DataplaneArmMonitorCost floor of 1), and peer_takeover_ready == true
+//     (rejecting closed peer readiness gates, takeover holds, #16016 election
+//     holds, stale heartbeats/expired echo leases, unadvertised RGs, and
+//     non-eligible wire states).
+//
+// Rolling skew compatibility: against a pre-#19396 daemon or pre-#17095 text
+// fallback where optional peer_takeover_ready is absent (nil), peer_state must
+// still be PRIMARY or SECONDARY (failing closed on UNKNOWN/DISABLED/LOST/
+// SECONDARY_HOLD). ForceSecondary enforces peer readiness server-side under
+// m.mu before and after its pre-hook barrier, and DrainComplete /
+// WaitForUpgradeHandoff reject #9452 DEGRADED peer promotions after demotion.
 func peerTakeoverReadyFromState(st *pb.GetClusterHAStateResponse) bool {
 	if st == nil || !st.GetPeerAlive() {
 		return false
 	}
-	for _, rg := range st.GetRedundancyGroups() {
+	groups := st.GetRedundancyGroups()
+	if len(groups) == 0 {
+		return false
+	}
+	enabled := 0
+	for _, rg := range groups {
+		if rg.GetLocalState() == pb.RGNodeState_RG_NODE_STATE_DISABLED {
+			continue
+		}
+		enabled++
 		if !rg.GetTakeoverReady() || !rg.GetTransferReady() || len(rg.GetMonitorFailures()) > 0 {
 			return false
 		}
+		if len(rg.GetPeerMonitorFailures()) > 0 {
+			return false
+		}
+		if rg.PeerWeight != nil && *rg.PeerWeight <= int32(cluster.ArmFloorWeight) {
+			return false
+		}
+		if rg.PeerTakeoverReady != nil {
+			if !*rg.PeerTakeoverReady {
+				return false
+			}
+		} else {
+			switch rg.GetPeerState() {
+			case pb.RGNodeState_RG_NODE_STATE_PRIMARY, pb.RGNodeState_RG_NODE_STATE_SECONDARY:
+			default:
+				return false
+			}
+		}
 	}
-	return true
+	return enabled > 0
 }
 
 func (g *grpcCluster) KernelUpgradeHeld() (bool, string, error) {
@@ -529,11 +584,15 @@ func (g *grpcCluster) KernelRejoin() error {
 }
 
 // LocalRejoinComplete reports whether the local node has left the
-// ForceSecondary drain for EVERY configured redundancy group (#5138) AND is
-// not held secondary by a node-global kernel-upgrade election hold (#19519):
-// every RG in the typed state has weight > 0 and kernel_upgrade_held is false.
-// ForceSecondary pins weight 0; kernelUpgradeHold keeps local rg.Weight
-// untouched while holding the node secondary, so a held node is NOT rejoined.
+// ForceSecondary drain AND is actually takeover-ready for EVERY enabled
+// redundancy group (#5138, #19396) AND is not held secondary by a node-global
+// kernel-upgrade election hold (#19519): every enabled RG in the typed state
+// is in PRIMARY or SECONDARY local state (rejecting SECONDARY_HOLD, LOST,
+// UNKNOWN, and unknown future enum values), has weight above
+// cluster.ArmFloorWeight (rejecting both weight-0 drain and the weight-1
+// DataplaneArmMonitorCost arm-debt floor), TakeoverReady == true (requiring
+// rg.Ready == true and elapsed takeover-hold window), no local monitor
+// failures, and kernel_upgrade_held is false.
 func (g *grpcCluster) LocalRejoinComplete() (bool, error) {
 	st, err := g.haStateWithHold()
 	return localRejoinCompleteFromState(st, err)
@@ -550,12 +609,21 @@ func localRejoinCompleteFromState(st *pb.GetClusterHAStateResponse, stateErr err
 	if len(groups) == 0 {
 		return false, nil
 	}
+	enabled := 0
 	for _, rg := range groups {
-		if rg.GetWeight() <= 0 {
+		switch rg.GetLocalState() {
+		case pb.RGNodeState_RG_NODE_STATE_DISABLED:
+			continue
+		case pb.RGNodeState_RG_NODE_STATE_PRIMARY, pb.RGNodeState_RG_NODE_STATE_SECONDARY:
+		default:
+			return false, nil
+		}
+		enabled++
+		if rg.GetWeight() <= int32(cluster.ArmFloorWeight) || !rg.GetTakeoverReady() || len(rg.GetMonitorFailures()) > 0 {
 			return false, nil
 		}
 	}
-	return true, nil
+	return enabled > 0, nil
 }
 
 func (g *grpcCluster) LocalPrimary() (bool, error) {

@@ -942,6 +942,17 @@ VRRP/session-sync state machines are untouched.
    `kernel_upgrade_held` is true, so a held node (e.g. re-armed on restart) is
    never misreported as rejoined.
 
+   **#19396**: `LocalRejoinComplete()` additionally requires every enabled RG to
+   be in `PRIMARY` or `SECONDARY` local state (rejecting `SECONDARY_HOLD`,
+   `LOST`, `UNKNOWN`, and unknown future enum values), report `Weight >
+   ArmFloorWeight` (above the weight-1 `DataplaneArmMonitorCost` floor as well
+   as weight 0), report local `TakeoverReady == true` (requiring `rg.Ready ==
+   true` and elapsed `takeover-hold-time`), and carry no local
+   `MonitorFailures`. Previously `rg.GetWeight() > 0` passed while the
+   restarted node was still held secondary, unarmed at weight 1, or had
+   `rg.Ready == false` at weight 255, letting the orchestrator advance to drain
+   the healthy primary into an unready upgraded peer.
+
 ### Rejoin deadline (`--rejoin-deadline`, #18415)
 
 `RejoinDeadline` bounds EACH of the two post-cut waits separately: step 6
@@ -1377,16 +1388,58 @@ window for ALL FOUR managed binaries:
   bounded, one-time exposure, NOT a residual hole in the steady-state
   guarantee.
 
-## Peer-takeover-readiness is best-effort; DrainComplete is authoritative
+## Peer-takeover-readiness and DEGRADED-promotion guards (#19396)
 
-The local control socket renders the LOCAL node's view, so the
-pre-demotion `PeerTakeoverReady` check cannot directly read the PEER's
-takeover-readiness — it requires the peer alive and no LOCAL takeover
-blocker. The AUTHORITATIVE guard is `DrainComplete`, which AFTER demotion
-confirms the peer ACTUALLY holds primary for EVERY RG; if it does not
-within the deadline, the rolling driver fails back and ABORTS WITHOUT
-cutting. A peer that cannot take over therefore never leads to a cut — at
-worst the drain times out and the local node is restored to forwarding.
+Before #19396, `PeerTakeoverReady` inspected only local RG readiness fields and
+rested safety on `DrainComplete` after demotion. Because `#9452` fails open and
+promotes an unready peer `DEGRADED` to `StatePrimary` when it sees the draining
+node advertise weight 0, a peer whose readiness gate was closed (`rg.Ready ==
+false`, inside `takeover-hold-time`, or at the `DataplaneArmMonitorCost` floor
+weight 1) could immediately satisfy `LocalState == SECONDARY && PeerState ==
+PRIMARY`, causing the driver to stop or reboot the only ready forwarder.
+
+Every gate in the rolling, rollback, and kernel-drain chain now enforces
+end-to-end peer takeover readiness (#19396, building on #18731/#19451):
+
+- **Typed state export (`HAState` / `GetClusterHAState`).** `cluster.HARGState`
+  and proto `ClusterRGState` carry per-RG `peer_takeover_ready` (`optional
+  bool`), `peer_weight` (`optional int32`), and `peer_monitor_failures`
+  (`repeated string`), derived from the peer's heartbeat (`PeerGroupState` +
+  `NotTakeoverReadyGroups` + `m.peerMonitors` + heartbeat/echo freshness). On
+  the wire, `buildHeartbeat` flags `NotTakeoverReadyGroups` for non-primary RGs
+  whenever the cluster readiness gate is closed or an election hold is active,
+  and for `StatePrimary` RGs only when `rg.DegradedPromoted` is set and the
+  readiness gate is still closed (so a cleanly promoted idle userspace primary
+  waiting for transit RX to prove XSK liveness is not falsely flagged as
+  degraded, while `#9452` DEGRADED, unarmed, or monitor-failed primaries are
+  rejected).
+- **Pre-demotion gate (`PeerTakeoverReady`).** Checks local transfer/takeover
+  readiness AND verifies that for every enabled RG the peer is takeover-ready
+  (`peer_takeover_ready == true`, `peer_weight > ArmFloorWeight`, no
+  `peer_monitor_failures`). During the one-release rolling skew window against
+  a pre-#19396 local daemon (where `optional peer_takeover_ready` is absent),
+  it still fails closed on `UNKNOWN`/`DISABLED`/`LOST`/`SECONDARY_HOLD` peer
+  states while permitting `PRIMARY`/`SECONDARY` so upgrades from older daemons
+  never hang.
+- **Server-side admission (`ForceSecondary`).** Enforces the same unified
+  policy under `m.mu` both before and after its unlocked session-sync barrier
+  pre-hook: refuses if the peer heartbeat is stale, any active RG is missing,
+  has `Weight <= ArmFloorWeight`, `takeoverReady == false` (unready/held
+  secondary or `#9452` DEGRADED primary), failed `m.peerMonitors`, ineligible
+  wire state, or (for non-primary peer RGs) an expired echo lease (#19451,
+  #19396).
+- **Post-demotion confirmation (`DrainComplete` and `WaitForUpgradeHandoff`).**
+  Rejects a `#9452` fail-open `DEGRADED` peer promotion, arm-floor weight,
+  failed peer monitors, or stale peer heartbeat: a peer reporting
+  `StatePrimary` while `peer_takeover_ready == false`, `peer_weight <=
+  ArmFloorWeight`, or `peer_monitor_failures` non-empty does NOT satisfy
+  `DrainComplete` or `WaitForUpgradeHandoff`; the drain rolls back and aborts
+  without stopping/rebooting the local node.
+- **Between-nodes rejoin gate (`LocalRejoinComplete`).** Requires every enabled
+  RG to be in `PRIMARY` or `SECONDARY` local state (rejecting `SECONDARY_HOLD`,
+  `LOST`, `UNKNOWN`, and unknown future enum values), report `Weight >
+  ArmFloorWeight`, local `TakeoverReady == true`, no local `MonitorFailures`,
+  and `!KernelUpgradeHeld` before confirming rejoin and advancing to the peer.
 
 **An RG0 primary that refused a peer push (#18610).** After a dual-active
 window the RG0 primary may have refused the peer's config push as the

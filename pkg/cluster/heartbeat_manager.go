@@ -648,8 +648,20 @@ func (m *Manager) buildHeartbeat() *HeartbeatPacket {
 		// closed (sync hold, takeover-hold-time, fabric convergence, etc.).
 		// #19451: also flag non-primary RGs when a node-wide #16016 election
 		// hold suppresses promotion so ForceSecondary refuses before demoting.
-		if (m.controlInterface != "" && !rg.IsReadyForTakeover(m.takeoverHoldTime)) ||
-			(rg.State != StatePrimary && m.electionHoldActiveLocked()) {
+		// #19396: on StatePrimary, flag NotTakeoverReadyGroups ONLY when the
+		// RG was promoted DEGRADED (rg.DegradedPromoted, e.g. #9452 fail-open
+		// promotion) and is still not ready. A cleanly promoted primary on an
+		// idle userspace cluster legitimately sets Ready=false ("userspace XSK
+		// liveness not proven") until transit RX arrives; flagging it here
+		// would falsely reject healthy handoffs and block standby upgrades
+		// while the primary is healthy (weight 255, monitors up). Unarmed,
+		// crashed, or monitor-failed primaries remain caught by weight <=
+		// ArmFloorWeight and pkt.Monitors.
+		if (rg.State != StatePrimary &&
+			((m.controlInterface != "" && !rg.IsReadyForTakeover(m.takeoverHoldTime)) ||
+				m.electionHoldActiveLocked())) ||
+			(rg.State == StatePrimary && rg.DegradedPromoted &&
+				(m.controlInterface == "" || !rg.IsReadyForTakeover(m.takeoverHoldTime))) {
 			notTakeoverReady = append(notTakeoverReady, wireID)
 		}
 	}
@@ -927,7 +939,7 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 			heartbeatEchoSequence:     peerEchoSequence,
 			heartbeatEchoLeaseUntil:   leaseUntil,
 			peerWasPrimaryThisSession: wasPrimary || NodeState(g.State) == StatePrimary,
-			takeoverReady:             int(g.Weight) > maxRedundancyGroupWeight-DataplaneArmMonitorCost && !notTakeoverReady[localID],
+			takeoverReady:             int(g.Weight) > ArmFloorWeight && !notTakeoverReady[localID],
 			takeoverReadyKnown:        true,
 		}
 	}

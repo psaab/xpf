@@ -105,9 +105,11 @@ func TestDrainCompleteFromState17095(t *testing.T) {
 // RG or dead peer refuses) predicates.
 func TestRejoinAndTakeoverFromState17095(t *testing.T) {
 	t.Parallel()
+	boolP := func(v bool) *bool { return &v }
+	i32P := func(v int32) *int32 { return &v }
 	joined := &pb.GetClusterHAStateResponse{PeerAlive: true, RedundancyGroups: []*pb.ClusterRGState{
-		{Id: 0, Weight: 255, TakeoverReady: true, TransferReady: true},
-		{Id: 1, Weight: 100, TakeoverReady: true, TransferReady: true},
+		{Id: 0, LocalState: pb.RGNodeState_RG_NODE_STATE_PRIMARY, PeerState: pb.RGNodeState_RG_NODE_STATE_SECONDARY, Weight: 255, TakeoverReady: true, TransferReady: true, PeerTakeoverReady: boolP(true), PeerWeight: i32P(255)},
+		{Id: 1, LocalState: pb.RGNodeState_RG_NODE_STATE_PRIMARY, PeerState: pb.RGNodeState_RG_NODE_STATE_SECONDARY, Weight: 100, TakeoverReady: true, TransferReady: true, PeerTakeoverReady: boolP(true), PeerWeight: i32P(255)},
 	}}
 	if ok, err := localRejoinCompleteFromState(joined, nil); !ok || err != nil {
 		t.Errorf("rejoined state: ok=%v err=%v, want (true,nil)", ok, err)
@@ -116,8 +118,8 @@ func TestRejoinAndTakeoverFromState17095(t *testing.T) {
 		t.Error("all-ready state should be takeover-ready")
 	}
 	held := &pb.GetClusterHAStateResponse{PeerAlive: true, RedundancyGroups: []*pb.ClusterRGState{
-		{Id: 0, Weight: 255, TakeoverReady: true, TransferReady: true},
-		{Id: 1, Weight: 0, TakeoverReady: true, TransferReady: true},
+		{Id: 0, LocalState: pb.RGNodeState_RG_NODE_STATE_SECONDARY, PeerState: pb.RGNodeState_RG_NODE_STATE_PRIMARY, Weight: 255, TakeoverReady: true, TransferReady: true, PeerTakeoverReady: boolP(true), PeerWeight: i32P(255)},
+		{Id: 1, LocalState: pb.RGNodeState_RG_NODE_STATE_SECONDARY, PeerState: pb.RGNodeState_RG_NODE_STATE_PRIMARY, Weight: 0, TakeoverReady: true, TransferReady: true, PeerTakeoverReady: boolP(true), PeerWeight: i32P(255)},
 	}}
 	if ok, _ := localRejoinCompleteFromState(held, nil); ok {
 		t.Error("RG at weight 0 (ForceSecondary drain) read as rejoined")
@@ -129,13 +131,13 @@ func TestRejoinAndTakeoverFromState17095(t *testing.T) {
 		t.Error("fetch error swallowed by rejoin predicate")
 	}
 	blocked := &pb.GetClusterHAStateResponse{PeerAlive: true, RedundancyGroups: []*pb.ClusterRGState{
-		{Id: 0, Weight: 255, TakeoverReady: false, TakeoverReasons: []string{"interface down"}, TransferReady: true},
+		{Id: 0, LocalState: pb.RGNodeState_RG_NODE_STATE_PRIMARY, PeerState: pb.RGNodeState_RG_NODE_STATE_SECONDARY, Weight: 255, TakeoverReady: false, TakeoverReasons: []string{"interface down"}, TransferReady: true, PeerTakeoverReady: boolP(true), PeerWeight: i32P(255)},
 	}}
 	if peerTakeoverReadyFromState(blocked) {
 		t.Error("takeover-blocked RG read as takeover-ready")
 	}
 	monFail := &pb.GetClusterHAStateResponse{PeerAlive: true, RedundancyGroups: []*pb.ClusterRGState{
-		{Id: 0, Weight: 255, TakeoverReady: true, TransferReady: true, MonitorFailures: []string{"IF"}},
+		{Id: 0, LocalState: pb.RGNodeState_RG_NODE_STATE_PRIMARY, PeerState: pb.RGNodeState_RG_NODE_STATE_SECONDARY, Weight: 255, TakeoverReady: true, TransferReady: true, MonitorFailures: []string{"IF"}, PeerTakeoverReady: boolP(true), PeerWeight: i32P(255)},
 	}}
 	if peerTakeoverReadyFromState(monFail) {
 		t.Error("monitor-failed RG read as takeover-ready")

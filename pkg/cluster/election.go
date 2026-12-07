@@ -1432,6 +1432,12 @@ const DataplaneArmMonitorIface = "__dataplane-arm__"
 // the range, never out of it.
 const DataplaneArmMonitorCost = maxRedundancyGroupWeight - 1
 
+// ArmFloorWeight is the effective RG weight of a node carrying a floor debt
+// (dataplane-arm or startup-sync hold). Any weight at or below this floor
+// indicates the node is unarmed, drained, or monitor-failed and is NOT
+// takeover-ready (#16741, #19396).
+const ArmFloorWeight = maxRedundancyGroupWeight - DataplaneArmMonitorCost
+
 // startupSyncHoldMonitorIface is the election-debt key for the startup
 // session-sync hold (#16741). It carries the same floor-1 cost as the
 // dataplane-arm debt: they compose to weight 1 rather than stacking to

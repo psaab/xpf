@@ -4970,18 +4970,27 @@ group"); the text says "the peer's" instead. It ends with a `Next:` chosen by
   `ForceSecondaryWithGen`) drains this whole node. It demotes EVERY active
   redundancy group here, RG0 included, and fails fast if no enabled RGs exist.
   It enforces peer-takeover-ready admission under `m.mu` both BEFORE and AFTER
-  its unlocked session-sync barrier pre-hook (#19451): it refuses with
-  `ErrPeerNotTakeoverReady` (demoting nothing) if the peer heartbeat is stale
-  (older than `liveHeartbeatTimingLocked()` `interval*threshold`), if any
-  active RG is missing from `m.peerGroups`, has `Weight <= 0` (monitor debt,
-  peer drain, or peer kernel-upgrade hold), has an ineligible real wire state
-  (`wireState` when `StateOverriddenLocally` is set, refusing genuinely
+  its unlocked session-sync barrier pre-hook (#19451, #19396): it enforces one
+  unified peer-readiness policy across `ForceSecondary`, `HAState`, and
+  `WaitForUpgradeHandoff`, refusing with `ErrPeerNotTakeoverReady` (demoting
+  nothing) if the peer heartbeat is stale (older than
+  `liveHeartbeatTimingLocked()` `interval*threshold`), if any active RG is
+  missing from `m.peerGroups`, has `Weight <= ArmFloorWeight` (arm floor,
+  monitor debt, peer drain, or peer kernel-upgrade hold), has failed
+  `m.peerMonitors` for that RG, has an ineligible real wire state (`wireState`
+  when `StateOverriddenLocally` is set, refusing genuinely
   `StateSecondaryHold`/`StateDisabled`/`StateLost` peers even during an active
-  transfer-commit grace window), or is non-primary with `takeoverReady ==
-  false` (arm floor, startup sync hold, closed readiness gate, or `#16016`
-  election hold) or an expired `heartbeatEchoLeaseUntil`, while permitting RGs
-  the peer already owns as `StatePrimary` with positive weight (and
-  `takeoverReady == true` in dual-active). On commit it clears stale inbound
+  transfer-commit grace window), has `takeoverReady == false` (closed readiness
+  gate or `#16016` election hold on a secondary, or `#9452` `DegradedPromoted`
+  primary — cleanly promoted idle userspace primaries do not set
+  `NotTakeoverReadyGroups`), or (for non-primary peer RGs) has an expired
+  `heartbeatEchoLeaseUntil`. `HAState` / `GetClusterHAState` export
+  `PeerTakeoverReady`, `PeerTakeoverReadyKnown`, `PeerWeight`, and
+  `PeerMonitorFailures` per RG so rolling/rollback/kernel-drain drivers enforce
+  peer readiness before `ForceSecondary`, and both `WaitForUpgradeHandoff` and
+  `DrainComplete` reject a `#9452` fail-open `DEGRADED` peer primary, arm-floor
+  weight, failed peer monitors, or stale peer heartbeat (#19396). On commit it
+  clears stale inbound
   transfer-commit overrides/grace windows so peer `StatePrimary` heartbeats
   are never masked back to `StateSecondaryHold`. It also refuses a
   config-stale standby (#9569) and an active local kernel-upgrade hold

@@ -93,6 +93,17 @@ func (c *realManagerActionClient19519) GetClusterHAState(_ context.Context, _ *p
 		if g.PeerStateKnown {
 			rg.PeerState = clusterNodeStateToProto19519(g.PeerState)
 		}
+		if !c.simulatePre19519Daemon {
+			rg.PeerMonitorFailures = g.PeerMonitorFailures
+			if g.PeerStateKnown {
+				pw := int32(g.PeerWeight)
+				rg.PeerWeight = &pw
+			}
+			if g.PeerTakeoverReadyKnown {
+				ptr := g.PeerTakeoverReady
+				rg.PeerTakeoverReady = &ptr
+			}
+		}
 		resp.RedundancyGroups = append(resp.RedundancyGroups, rg)
 	}
 	return resp, nil

@@ -236,7 +236,9 @@ func TestForceSecondaryPermitsAlreadyPrimaryPeerAndSkipsDisabledLocalRG19451(t *
 	m.mu.Unlock()
 
 	// RG0: peer secondary + takeover-ready.
-	// RG1: peer already primary with positive weight (local already secondary).
+	// RG1: peer already primary but flagged NotTakeoverReady (#9452 DEGRADED
+	// primary) — unified #19396 admission refuses rather than draining into a
+	// peer state that WaitForUpgradeHandoff / DrainComplete would reject.
 	// RG2: local disabled — peer missing RG2 must not block ForceSecondary.
 	m.handlePeerHeartbeat(&HeartbeatPacket{
 		NodeID: 1, ClusterID: 1,
@@ -248,8 +250,22 @@ func TestForceSecondaryPermitsAlreadyPrimaryPeerAndSkipsDisabledLocalRG19451(t *
 	})
 	drainEvents(m, 6)
 
+	if err := m.ForceSecondary(); !errors.Is(err, ErrPeerNotTakeoverReady) {
+		t.Fatalf("ForceSecondary with degraded already-primary peer RG1 err = %v, want ErrPeerNotTakeoverReady (#19396)", err)
+	}
+
+	// Healthy non-degraded already-primary peer RG1 + disabled local RG2: permitted.
+	m.handlePeerHeartbeat(&HeartbeatPacket{
+		NodeID: 1, ClusterID: 1,
+		Groups: []HeartbeatGroup{
+			{GroupID: 0, Priority: 100, Weight: 255, State: uint8(StateSecondary)},
+			{GroupID: 1, Priority: 200, Weight: 255, State: uint8(StatePrimary)},
+		},
+	})
+	drainEvents(m, 6)
+
 	if err := m.ForceSecondary(); err != nil {
-		t.Fatalf("ForceSecondary failed with already-primary peer RG1 and disabled RG2: %v", err)
+		t.Fatalf("ForceSecondary failed with healthy already-primary peer RG1 and disabled RG2: %v", err)
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()

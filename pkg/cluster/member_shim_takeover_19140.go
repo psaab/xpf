@@ -84,10 +84,8 @@ type memberShimTakeover struct {
 	lastErr  string
 }
 
-// armFloorWeight is the weight of a node carrying a floor debt (arm,
-// startup-sync hold). Monitor debt only lowers weight, so a node at or below it
-// either has a floor debt or something worse.
-const armFloorWeight = maxRedundancyGroupWeight - DataplaneArmMonitorCost
+// armFloorWeight aliases the exported ArmFloorWeight constant (election.go).
+const armFloorWeight = ArmFloorWeight
 
 // memberShimWireMonitorsLocked is the owner's marker: one reserved monitor
 // entry per RG charged with member-shim debt. Caller holds m.mu.

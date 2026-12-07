@@ -56,21 +56,28 @@ func HAStateToProto(st cluster.HAState) *pb.GetClusterHAStateResponse {
 	}
 	for _, g := range st.Groups {
 		rg := &pb.ClusterRGState{
-			Id:              int32(g.ID),
-			LocalState:      nodeStateToProto(g.LocalState),
-			PeerState:       pb.RGNodeState_RG_NODE_STATE_UNKNOWN,
-			TakeoverReady:   g.TakeoverReady,
-			TakeoverReasons: g.TakeoverReasons,
-			TransferReady:   g.TransferReady,
-			TransferReasons: g.TransferReasons,
-			Weight:          int32(g.Weight),
-			FailoverCount:   int32(g.FailoverCount),
-			LocalPriority:   int32(g.LocalPriority),
-			PeerPriority:    int32(g.PeerPriority),
-			MonitorFailures: g.MonitorFailures,
+			Id:                  int32(g.ID),
+			LocalState:          nodeStateToProto(g.LocalState),
+			PeerState:           pb.RGNodeState_RG_NODE_STATE_UNKNOWN,
+			TakeoverReady:       g.TakeoverReady,
+			TakeoverReasons:     g.TakeoverReasons,
+			TransferReady:       g.TransferReady,
+			TransferReasons:     g.TransferReasons,
+			Weight:              int32(g.Weight),
+			FailoverCount:       int32(g.FailoverCount),
+			LocalPriority:       int32(g.LocalPriority),
+			PeerPriority:        int32(g.PeerPriority),
+			MonitorFailures:     g.MonitorFailures,
+			PeerMonitorFailures: g.PeerMonitorFailures,
 		}
 		if g.PeerStateKnown {
 			rg.PeerState = nodeStateToProto(g.PeerState)
+			pw := int32(g.PeerWeight)
+			rg.PeerWeight = &pw
+		}
+		if g.PeerTakeoverReadyKnown {
+			ptr := g.PeerTakeoverReady
+			rg.PeerTakeoverReady = &ptr
 		}
 		resp.RedundancyGroups = append(resp.RedundancyGroups, rg)
 	}
