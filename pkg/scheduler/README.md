@@ -68,16 +68,25 @@ grouped by the `schedulers` entry in `setSchema`
 validated at commit: times accept `HH:MM` or `HH:MM:SS`, and date bounds
 accept `YYYY-MM-DD` or `YYYY-MM-DD.HH:MM`.
 
-**Time zone — committed system local (#3988, #10949).** Scheduler dates and
-times are Junos local wall-clock. The daemon resolves a configured
-`system time-zone` with `time.LoadLocation` and includes that value in the
-scheduler generation hash, so a committed zone change rebuilds and publishes
-the scheduler state in the new zone during apply. Each subsequent tick
-converts its instant into the generation's cached location before evaluating
-date and time windows; peers with the same committed zone therefore agree
-regardless of restart history. If no zone is configured, the caller's time
-location is retained. If a configured zone cannot be loaded, scheduled
-policies fail closed.
+**Time zone — committed system local (#3988, #10949, #19483).** Scheduler dates
+and times are Junos local wall-clock. Strict commit validation
+(`ValidateTimeZone` / `ValidateTimeZoneInRoot` and strict `CompileConfig`)
+verifies that a configured `system time-zone` resolves via in-root symlinks to
+a regular TZif file inside `/usr/share/zoneinfo` and loads via
+`time.LoadLocationFromTZData` and `time.LoadLocation` (explicitly refusing bare
+Junos `GMT±N`/`GMT0` fixed-offset forms in favor of `Etc/GMT±N`, directories,
+`Local`/`localtime`, and tzcode internals `posixrules`/`Factory`/`posix/*`/
+`right/*`). On tolerant load / peer-sync (`#1960`), an invalid legacy zone
+warns instead of bricking, names the scheduler fail-closed impact when
+`schedulers` is non-empty, and deduplicates `show system alarms`. The daemon
+resolves a configured `system time-zone` with `config.ValidateTimeZone` plus
+`time.LoadLocation` and includes that value in the scheduler generation hash,
+so a committed zone change rebuilds and publishes the scheduler state in the
+new zone during apply. Each subsequent tick converts its instant into the
+generation's cached location before evaluating date and time windows; peers
+with the same committed zone therefore agree regardless of restart history. If
+no zone is configured, the caller's time location is retained. If a configured
+zone cannot be loaded, scheduled policies fail closed.
 
 `withinDateRange` parses date-only bounds with
 `time.ParseInLocation("2006-01-02", …, now.Location())` and date-time bounds

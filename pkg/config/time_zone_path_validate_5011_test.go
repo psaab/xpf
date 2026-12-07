@@ -27,7 +27,7 @@ func TestValidateTimeZone_Table(t *testing.T) {
 		"Etc/GMT-14",
 		"America/Argentina/Buenos_Aires",
 		"America/Port-au-Prince",
-		"GMT0",
+		"Etc/GMT0",
 	}
 	for _, v := range valid {
 		if err := config.ValidateTimeZone(v); err != nil {

@@ -96,11 +96,20 @@ func ToleratedTypedLeafWarnings(cfg *Config) []string {
 		return nil
 	}
 	prefix := ToleratedTypedLeafWarningPrefix + " "
+	// #19483: when ValidateConfig(cfg) already surfaces the richer system
+	// time-zone diagnostic (including scheduler fail-closed impact), suppress
+	// the duplicate `[typed-leaf-tolerated] system time-zone:` alarm row so
+	// `show system alarms` / `show security alarms` emit one alarm, not two.
+	tzCoveredByValidateConfig := systemTimeZoneDiagnostic(cfg) != ""
 	var warnings []string
 	for _, warning := range cfg.Warnings {
-		if strings.HasPrefix(warning, prefix) {
-			warnings = append(warnings, warning)
+		if !strings.HasPrefix(warning, prefix) {
+			continue
 		}
+		if tzCoveredByValidateConfig && strings.HasPrefix(warning, prefix+"system time-zone:") {
+			continue
+		}
+		warnings = append(warnings, warning)
 	}
 	return warnings
 }
@@ -109,7 +118,11 @@ func ToleratedTypedLeafWarnings(cfg *Config) []string {
 // Returns warnings for unresolved references and operator-visible
 // compatibility/deprecation conditions.
 func ValidateConfig(cfg *Config) []string {
-	return validateConfig(cfg, true)
+	warnings := validateConfig(cfg, true)
+	if diag := systemTimeZoneDiagnostic(cfg); diag != "" {
+		warnings = append(warnings, diag)
+	}
+	return warnings
 }
 
 // validateConfig optionally defers junos-host direct-delivery coverage

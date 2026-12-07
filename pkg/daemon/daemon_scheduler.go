@@ -122,6 +122,14 @@ func policySchedulerLocation(cfg *config.Config, now time.Time) *time.Location {
 	if cfg == nil || cfg.System.TimeZone == "" {
 		return now.Location()
 	}
+	// #19483: enforce the same IANA zoneinfo contract as commit validation so
+	// a tolerant-loaded sentinel ("Local") or host alias ("localtime") cannot
+	// bypass fail-closed scheduler behavior via time.LoadLocation's special cases.
+	if err := config.ValidateTimeZone(cfg.System.TimeZone); err != nil {
+		slog.Warn("scheduler: configured system time zone unavailable; scheduled policies will stay inactive",
+			"timezone", cfg.System.TimeZone, "err", err)
+		return nil
+	}
 	loc, err := time.LoadLocation(cfg.System.TimeZone)
 	if err != nil {
 		slog.Warn("scheduler: configured system time zone unavailable; scheduled policies will stay inactive",

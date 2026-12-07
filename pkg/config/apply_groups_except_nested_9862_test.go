@@ -239,14 +239,14 @@ func TestApplyGroupsExceptNestedAcrossDuplicateBlocks9862(t *testing.T) {
 	const control = `system { host-name p; }
 groups {
   H { system { domain-name FROM-H; } }
-  G { system { time-zone FROM-G; } apply-groups H; }
+  G { system { time-zone America/New_York; } apply-groups H; }
 }
 apply-groups G;
 system { time-zone UTC; }`
 	const excepted = `system { host-name p; }
 groups {
   H { system { domain-name FROM-H; } }
-  G { system { time-zone FROM-G; } apply-groups H; }
+  G { system { time-zone America/New_York; } apply-groups H; }
 }
 apply-groups G;
 system { apply-groups-except H; }`
@@ -258,7 +258,7 @@ system { apply-groups-except H; }`
 	if cfg.System.DomainName != "" {
 		t.Fatalf("except-H ignored across duplicate blocks: DomainName=%q", cfg.System.DomainName)
 	}
-	if cfg.System.TimeZone != "FROM-G" {
+	if cfg.System.TimeZone != "America/New_York" {
 		t.Fatalf("G's own content lost across duplicate blocks: TimeZone=%q", cfg.System.TimeZone)
 	}
 	if cfg.System.HostName != "p" {

@@ -38,6 +38,17 @@ func runTailGates(cfg *Config, opts compileOpts) error {
 		cfg.Warnings = append(cfg.Warnings, warning)
 	}
 
+	// #19483: configured system time-zone must resolve to a regular TZif file
+	// under /usr/share/zoneinfo and load via time.LoadLocation. Strict compile
+	// rejects; tolerant load / peer-sync (#1960) warns and continues, naming
+	// the scheduler fail-closed impact when cfg.Schedulers is non-empty.
+	if diag := systemTimeZoneDiagnostic(cfg); diag != "" {
+		if !opts.lenientSystemTimeZone {
+			return fmt.Errorf("%s", diag)
+		}
+		cfg.Warnings = append(cfg.Warnings, diag)
+	}
+
 	// #11571: managed routing protocols enabled on a zone interface must be
 	// explicitly admitted by that interface's effective host-inbound protocol
 	// set. Strict commits reject a mismatch; tolerant loads preserve bootability

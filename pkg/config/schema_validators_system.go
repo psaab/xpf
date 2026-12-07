@@ -871,35 +871,14 @@ func ValidateStateFilePath(raw string) error {
 	return nil
 }
 
-// ValidateTimeZone accepts a `system time-zone` value: an IANA tz-database /
-// zoneinfo name such as `UTC`, `America/Los_Angeles`, or `Etc/GMT+5`. The value
-// is rendered into the /etc/localtime symlink target
-// (/usr/share/zoneinfo/<value>), so it must be a relative, traversal-free
-// path: one or more `/`-separated segments, each matching zoneNameSegmentRE. An
-// empty value, an absolute path (leading `/`), a `..` component, a trailing /
-// doubled slash, or any segment with a space / control character / other
-// metacharacter is rejected so the value cannot escape the zoneinfo root
-// (#5011).
-//
-// Strict at commit-check (SchemaValidate); the tolerant load / peer-sync path
-// keeps booting (#1960) and the render belt (zoneinfoTarget in
-// pkg/daemon/daemon_system.go) refuses an out-of-root symlink target for a
-// value that slips through.
+// ValidateTimeZone accepts a `system time-zone` value: a resolvable IANA
+// tz-database / zoneinfo name such as `UTC`, `America/Los_Angeles`, or
+// `Etc/GMT+5`. Delegates to ValidateTimeZoneInRoot(defaultZoneinfoRoot, raw),
+// which is the single canonical gate shared by SchemaValidate, strict
+// CompileConfig, daemon applyTimezonePaths, and policySchedulerLocation
+// (#5011, #19483).
 func ValidateTimeZone(raw string) error {
-	if raw == "" {
-		return fmt.Errorf("missing value (expected a time zone, e.g. UTC or America/Los_Angeles)")
-	}
-	if len(raw) > maxTimeZoneLen {
-		return fmt.Errorf("time-zone %q exceeds %d octets", raw, maxTimeZoneLen)
-	}
-	for _, seg := range strings.Split(raw, "/") {
-		if !zoneNameSegmentRE.MatchString(seg) {
-			return fmt.Errorf("invalid time-zone %q: segment %q must be a zoneinfo name "+
-				"component (a letter or digit followed by letters, digits, or _ + - ; no "+
-				"'.', '..', '/', whitespace, or control characters)", raw, seg)
-		}
-	}
-	return nil
+	return ValidateTimeZoneInRoot(defaultZoneinfoRoot, raw)
 }
 
 // ValidateDDNSInstallID validates a `system services dynamic-dns provider

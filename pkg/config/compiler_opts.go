@@ -3914,6 +3914,13 @@ type compileOpts struct {
 	// authentication limitation as a warning. New strict compiles reject it.
 	lenientSystemAAA10831 bool
 
+	// lenientSystemTimeZone (#19483) downgrades an unresolvable configured
+	// `system time-zone` (nonexistent zone, Junos `GMT±N` offset form,
+	// zoneinfo directory, `Local`/`localtime`) from a strict compile error to
+	// a cfg.Warnings entry on tolerant Load / SyncApply paths (#1960 no-brick),
+	// naming the scheduler fail-closed impact when cfg.Schedulers is non-empty.
+	lenientSystemTimeZone bool
+
 	// nodeID (#4329, #17157) carries the runtime cluster node identity (from
 	// /etc/xpf/node-id, or `-node-id` on `xpfd check-config`) into
 	// compileExpanded so it can be stamped onto the compiled
@@ -4380,5 +4387,6 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientSystemHostname = true
 	o.lenientSystemLoginUID11826 = true
 	o.lenientSystemAAA10831 = true
+	o.lenientSystemTimeZone = true
 	return o
 }

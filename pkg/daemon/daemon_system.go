@@ -1820,106 +1820,13 @@ func reconcileICMPv6Ratelimit() {
 // in daemon_trust_syslog_reconcile.go (#19524).
 
 // zoneinfoRoot is the directory tree a `system time-zone` value may reference.
-// The /etc/localtime symlink target MUST resolve to a path within this root.
+// The /etc/localtime symlink target MUST resolve to a regular TZif file within
+// this root (#5011, #19483).
 const zoneinfoRoot = "/usr/share/zoneinfo"
-
-// zoneinfoTarget builds the /etc/localtime symlink target for the given
-// time-zone value and reports whether it stays within zoneinfoRoot. It is the
-// #5011 render belt: even if a traversal value ("../../etc/shadow") slips past
-// the commit-time config.ValidateTimeZone gate on the tolerant load /
-// peer-sync path (#1960), the daemon refuses to point /etc/localtime outside
-// the zoneinfo tree. filepath.Join cleans the joined path (collapsing any ".."
-// segments), so the containment test runs on the resolved target rather than
-// the raw string; for a legitimate zone (America/Los_Angeles, UTC, Etc/GMT+5)
-// the result is byte-identical to the old "/usr/share/zoneinfo/" + tz concat,
-// so the symlink idempotence compare is unaffected.
-func zoneinfoTarget(tz string) (string, bool) {
-	// An empty or absolute value is never a legitimate zone. filepath.Join
-	// would otherwise re-root an absolute value into the tree ("/etc/passwd"
-	// -> "/usr/share/zoneinfo/etc/passwd"), silently reinterpreting it; refuse
-	// it outright so the belt's rejection set matches ValidateTimeZone.
-	if tz == "" || filepath.IsAbs(tz) {
-		return "", false
-	}
-	target := filepath.Join(zoneinfoRoot, tz)
-	rel, err := filepath.Rel(zoneinfoRoot, target)
-	if err != nil {
-		return "", false
-	}
-	// rel == "." means tz resolved to the root itself ("."), which is a
-	// directory, not a zone file; a ".." or "../" prefix means it escaped.
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", false
-	}
-	return target, true
-}
 
 // applyTimezone sets the system timezone from system { time-zone } config.
 func (d *Daemon) applyTimezone(cfg *config.Config) {
-	if cfg.System.TimeZone == "" {
-		return
-	}
-
-	// #1916 Step 2b r4 case-split. The /etc/localtime symlink and the
-	// /etc/timezone file are two pieces of the same setting; a prior crash
-	// between the symlink write and the file write could leave them
-	// inconsistent. The old code returned early whenever the symlink alone
-	// matched, so a stale /etc/timezone would never be repaired (AGY r2 #3).
-	// The naive fix (require BOTH to match before skipping, else fall
-	// through) re-ran os.Remove("/etc/localtime")+Symlink even when the
-	// symlink was already correct — a crash after the Remove would break a
-	// correct symlink (Codex r3). So split the cases explicitly: only touch
-	// the symlink when it is wrong; always (re)write /etc/timezone when its
-	// content differs, including when the symlink was already correct.
-	current, _ := os.Readlink("/etc/localtime")
-	// #5011 render belt: resolve the symlink target and refuse to create
-	// /etc/localtime if it escapes the zoneinfo root. The commit-time
-	// ValidateTimeZone gate rejects a `..`/absolute value, but #1960
-	// downgrades that to a warning on the tolerant load / peer-sync path, so
-	// this fail-closed check is the real boundary against a traversal target.
-	target, ok := zoneinfoTarget(cfg.System.TimeZone)
-	if !ok {
-		slog.Warn("refusing time-zone: symlink target escapes zoneinfo root",
-			"timezone", cfg.System.TimeZone)
-		return
-	}
-
-	tzContent := cfg.System.TimeZone + "\n"
-	tzCurrent, _ := os.ReadFile("/etc/timezone")
-	tzMatches := string(tzCurrent) == tzContent
-
-	// Case 1: both pieces already correct → nothing to do.
-	if current == target && tzMatches {
-		return
-	}
-
-	// Verify the zoneinfo file exists before mutating anything.
-	if _, err := os.Stat(target); err != nil {
-		slog.Warn("invalid timezone", "timezone", cfg.System.TimeZone, "err", err)
-		return
-	}
-
-	// Case 2: only re-run the symlink mutation when localtime is wrong; do
-	// NOT remove an already-correct symlink (that opens a crash window).
-	if current != target {
-		os.Remove("/etc/localtime")
-		if err := os.Symlink(target, "/etc/localtime"); err != nil {
-			slog.Warn("failed to set timezone", "err", err)
-			return
-		}
-	}
-
-	// Case 3: always write /etc/timezone (AtomicGeneratedConfig) whenever
-	// its content differs — including the symlink-already-correct branch,
-	// which is how a "timezone-only stale" state gets repaired without
-	// touching the good symlink.
-	if !tzMatches {
-		if err := fsatomic.WriteFileAtomic("/etc/timezone", []byte(tzContent), 0644); err != nil {
-			slog.Warn("failed to write /etc/timezone", "err", err)
-			return
-		}
-	}
-	slog.Info("timezone set", "timezone", cfg.System.TimeZone)
+	applyTimezonePaths(cfg.System.TimeZone, zoneinfoRoot, "/etc/localtime", "/etc/timezone")
 }
 
 // syslogHostMinSeverity computes the SyslogClient.MinSeverity threshold for
