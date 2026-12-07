@@ -4,7 +4,7 @@ Event-driven automation engine implementing Junos-style `event-options`
 policies. Matches RPM probe events against policy clauses (with optional
 temporal `within` windows) and triggers commit-and-apply actions.
 
-## Closed-world commit gate (#14660, #15134, #16654)
+## Closed-world commit gate (#14660, #15134, #16654, #19459)
 
 The only producer wired to `HandleEvent` is `pkg/rpm` (`fireEvent` in
 `pkg/daemon/daemon_apply_tail.go`), which fires exactly
@@ -26,10 +26,20 @@ rejects any `within` child other than `trigger` — Junos correlation
 `events` / `not events` or any bogus token, which `compileEventOptions`
 drops (`FindChildren("trigger")` only), so a "fire only if X did NOT
 happen" policy would otherwise fire unconditionally. The policy-level
-control `within 60 { trigger on 3; }` stays clean. On the tolerant
-load / peer-sync paths the same gates downgrade to a `cfg.Warnings`
-entry so a persisted config still boots (#1960); the inert policy then
-simply never fires, now surfaced.
+control `within 60 { trigger on 3; }` stays clean. (#19459)
+`config.ParseEventChangeConfigCommands` and `config.MaxEventThenCommands`
+(8) are the single source of truth shared by the commit-time uniform gate
+(`runUniformGatesIPsecEvent`) and `classifyPlan`: strict commit /
+commit-check hard-rejects any `change-configuration commands` payload
+with more than 8 commands, any non-`set `/`delete ` verb (including
+`deactivate`/`activate`/`rename`/`insert`/`copy`/`annotate`), or
+unparseable `set`/`delete` syntax (redacting any embedded credentials via
+`RedactEventChangeConfigCommandForDiag`, which fails closed on
+control-char or non-clean-lex inputs), with bidirectional parity pinned by
+`TestEventChangeConfigDriftGuard19459`. On the tolerant load / peer-sync
+paths the same gates downgrade to a `cfg.Warnings` entry so a persisted
+config still boots (#1960); the inert policy then simply never fires or
+executes, now surfaced in both boot warnings and `show event-options`.
 
 ## Entry points
 

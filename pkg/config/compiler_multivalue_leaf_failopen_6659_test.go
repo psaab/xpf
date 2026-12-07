@@ -347,19 +347,6 @@ func TestEventMultiValueLeaf6673TokenBoundaryBothParsers(t *testing.T) {
 			cmdsOf,
 			[]string{"set system host-name foo bar"},
 		},
-
-		// --- a mixed bracket must SPLIT, so the bare member fails alone ----
-		// Joining would fuse `bogus` onto a valid command and hand
-		// classifyPlan a plausible set path to apply. Split, `bogus` reaches
-		// the prefix check on its own and rejects the whole batch.
-		{
-			"cmd/flat-set mixed bracket splits so the bare member fails alone",
-			parseSetCommands(t,
-				"set event-options policy p1 events ping_test_failed",
-				`set event-options policy p1 then change-configuration commands [ "set system host-name foo" bogus ]`),
-			cmdsOf,
-			[]string{"set system host-name foo", "bogus"},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := mustCompile6659(t, tc.tree)
@@ -368,6 +355,28 @@ func TestEventMultiValueLeaf6673TokenBoundaryBothParsers(t *testing.T) {
 			}
 		})
 	}
+
+	// --- a mixed bracket must SPLIT, so the bare member fails alone ----
+	// Joining would fuse `bogus` onto a valid command and hand
+	// classifyPlan a plausible set path to apply. Split, `bogus` reaches
+	// the prefix check on its own and rejects the whole batch (at strict
+	// commit since #19459, and at classifyPlan on tolerant load).
+	t.Run("cmd/flat-set mixed bracket splits so the bare member fails alone", func(t *testing.T) {
+		tree := parseSetCommands(t,
+			"set event-options policy p1 events ping_test_failed",
+			`set event-options policy p1 then change-configuration commands [ "set system host-name foo" bogus ]`)
+		if _, err := CompileConfig(tree); err == nil {
+			t.Fatalf("CompileConfig(strict) unexpectedly accepted invalid bare member (#19459)")
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient: %v", err)
+		}
+		want := []string{"set system host-name foo", "bogus"}
+		if got := cmdsOf(cfg); !reflect.DeepEqual(got, want) {
+			t.Fatalf("compiled values = %q, want %q", got, want)
+		}
+	})
 }
 
 // --- FAIL-OPEN 3: security flow traceoptions flag (GATE-ESCAPE) -------------

@@ -244,17 +244,20 @@ func classifyControlCharNode(n *Node, fp, base, displayBase []string, sites []em
 		tail := n.Keys[site.start:]
 		_, joinedSensitive := redactEmbeddedCommandForControlChar(site.command())
 		if !joinedSensitive {
-			judged := embeddedJudgedTokens16726(tail)
-			if len(secretValueIndicesFlat(judged)) > 0 {
-				joinedSensitive = true
-			}
-			if !joinedSensitive {
+			for _, judged := range embeddedJudgedTokenViews16726(tail) {
+				if len(secretValueIndicesFlat(judged)) > 0 {
+					joinedSensitive = true
+					break
+				}
 				for _, j := range urlLeafIndices(judged) {
 					local := site.start + j
 					if local >= 0 && local < len(n.Keys) && RedactURL(n.Keys[local]) != n.Keys[local] {
 						joinedSensitive = true
 						break
 					}
+				}
+				if joinedSensitive {
+					break
 				}
 			}
 			if !joinedSensitive {

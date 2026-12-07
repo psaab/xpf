@@ -55,9 +55,15 @@ func assertTwoAuthoredCommands6673(t *testing.T, entry string, tree *config.Conf
 	if tree == nil {
 		t.Fatalf("%s: candidate tree is nil", entry)
 	}
-	cfg, err := config.CompileConfig(tree)
+	// Strict compile rejects the split invalid members (#19459), proving they
+	// did not fuse into one valid `set ...` command; tolerant compile keeps
+	// both authored members for inspection.
+	if _, err := config.CompileConfig(tree); err == nil {
+		t.Fatalf("%s: strict compile unexpectedly accepted split members [set, system host-name pwned] (#19459)", entry)
+	}
+	cfg, err := config.CompileConfigLenient(tree)
 	if err != nil {
-		t.Fatalf("%s: compile: %v", entry, err)
+		t.Fatalf("%s: lenient compile: %v", entry, err)
 	}
 	if len(cfg.EventOptions) != 1 {
 		t.Fatalf("%s: compiled %d event policies, want 1", entry, len(cfg.EventOptions))

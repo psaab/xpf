@@ -437,9 +437,15 @@ event-options {
 			n.Keys, n.KeysQuoted)
 	}
 
-	cfg, err := CompileConfig(tree)
+	// Strict compile now rejects the split invalid members (#19459), proving
+	// they did not fuse into one valid `set ...` command; tolerant compile
+	// preserves both authored members for inspection.
+	if _, err := CompileConfig(tree); err == nil {
+		t.Fatal("CompileConfig(strict) unexpectedly accepted split members [set, system host-name pwned] (#19459)")
+	}
+	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
-		t.Fatalf("compile: %v", err)
+		t.Fatalf("compile (lenient): %v", err)
 	}
 	if len(cfg.EventOptions) != 1 {
 		t.Fatalf("compiled %d event policies, want 1", len(cfg.EventOptions))

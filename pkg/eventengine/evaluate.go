@@ -1,9 +1,9 @@
 package eventengine
 
 import (
+	"errors"
 	"log/slog"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -25,58 +25,62 @@ import (
 // (insertDeferredCooldownParks), so pendingMu is never taken under e.mu here.
 
 // maxThenCommands bounds clone-and-stamp work for each remediation batch.
-const maxThenCommands = 8
+// Aliased to config.MaxEventThenCommands (#10877, #19459) so commit-time
+// validation and runtime classification share one source of truth.
+const maxThenCommands = config.MaxEventThenCommands
 
 // classifyPlan pre-parses a policy's ThenCommands into a typed plan WITHOUT
-// touching the candidate (#2139 step 1). An unknown command prefix, an
-// unparseable set, or an unparseable delete makes the WHOLE plan invalid
-// (ok=false) — the cheapest place to reject (no lock taken, no queue slot).
+// touching the candidate (#2139 step 1). Uses the shared
+// config.ParseEventChangeConfigCommands validator (#19459) so commit-time
+// checks and runtime classification enforce identical count, verb, and parse
+// rules. An unknown command prefix, an unparseable set/delete, or more than
+// maxThenCommands entries makes the WHOLE plan invalid (ok=false) — the
+// cheapest place to reject (no lock taken, no queue slot).
 func (e *Engine) classifyPlan(pol *config.EventPolicy) ([]plannedOp, bool) {
-	if len(pol.ThenCommands) > maxThenCommands {
-		slog.Warn("event-options: remediation batch exceeds command limit",
-			"policy", pol.Name, "commands", len(pol.ThenCommands), "limit", maxThenCommands)
+	if pol == nil {
 		return nil, false
 	}
-	ops := make([]plannedOp, 0, len(pol.ThenCommands))
-	for _, cmd := range pol.ThenCommands {
-		cmd = strings.TrimSpace(cmd)
-		if cmd == "" {
+	parsed, err := config.ParseEventChangeConfigCommands(pol.Name, pol.ThenCommands)
+	if err != nil {
+		var cerr *config.EventChangeConfigError
+		if errors.As(err, &cerr) {
+			switch cerr.Kind {
+			case config.EventChangeConfigErrTooMany:
+				slog.Warn("event-options: remediation batch exceeds command limit",
+					"policy", pol.Name, "commands", cerr.Count, "limit", cerr.Limit)
+			case config.EventChangeConfigErrSetParse:
+				slog.Warn("event-options: set parse failed (batch rejected)",
+					"policy", pol.Name, "cmd", cerr.RedactedCmd, "err", cerr.Err)
+			case config.EventChangeConfigErrDeleteParse:
+				slog.Warn("event-options: delete parse failed (batch rejected)",
+					"policy", pol.Name, "cmd", cerr.RedactedCmd, "err", cerr.Err)
+			default:
+				slog.Warn("event-options: unsupported command type (batch rejected)",
+					"policy", pol.Name, "cmd", cerr.RedactedCmd)
+			}
+		} else {
+			slog.Warn("event-options: remediation batch rejected",
+				"policy", pol.Name, "err", err)
+		}
+		return nil, false
+	}
+	ops := make([]plannedOp, 0, len(parsed))
+	for _, op := range parsed {
+		if op.IsDelete {
+			ops = append(ops, plannedOp{
+				isDelete:   true,
+				delPath:    op.Path,
+				delGrouped: op.Grouped,
+				critical:   criticalConfigPath(op.Path),
+				raw:        op.Raw,
+			})
 			continue
 		}
-		switch {
-		case strings.HasPrefix(cmd, "set "):
-			input := strings.TrimPrefix(cmd, "set ")
-			// Validate it parses now so a typo rejects the batch before any
-			// candidate mutation. The parsed path also labels security changes
-			// for the worker's critical queue lane.
-			path, err := config.ParseSetCommand("set " + input)
-			if err != nil {
-				slog.Warn("event-options: set parse failed (batch rejected)",
-					"policy", pol.Name, "cmd", config.RedactEmbeddedChangeConfigCommand(cmd), "err", err)
-				return nil, false
-			}
-			ops = append(ops, plannedOp{setInput: input, critical: criticalConfigPath(path), raw: cmd})
-		case strings.HasPrefix(cmd, "delete "):
-			input := strings.TrimPrefix(cmd, "delete ")
-			// #14174: parse with the grouped pair, as the interactive
-			// delete (DeleteFromInputAsPlantClass) does. ParseSetCommand
-			// discards bracket grouping, so a delete naming a bracketed
-			// container group re-split the wide node at schema arity,
-			// missed the configured node, and was swallowed by the
-			// tolerated-missing-delete carve-out — the batch committed
-			// with no deletion.
-			path, _, grouped, err := config.ParseSetCommandGrouped("set " + input)
-			if err != nil {
-				slog.Warn("event-options: delete parse failed (batch rejected)",
-					"policy", pol.Name, "cmd", config.RedactEmbeddedChangeConfigCommand(cmd), "err", err)
-				return nil, false
-			}
-			ops = append(ops, plannedOp{isDelete: true, delPath: path, delGrouped: grouped, critical: criticalConfigPath(path), raw: cmd})
-		default:
-			slog.Warn("event-options: unsupported command type (batch rejected)",
-				"policy", pol.Name, "cmd", config.RedactEmbeddedChangeConfigCommand(cmd))
-			return nil, false
-		}
+		ops = append(ops, plannedOp{
+			setInput: op.Input,
+			critical: criticalConfigPath(op.Path),
+			raw:      op.Raw,
+		})
 	}
 	return ops, true
 }

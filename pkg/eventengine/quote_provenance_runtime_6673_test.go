@@ -69,7 +69,7 @@ func TestClassifyPlan6673FusedMemberBatchIsDeclined(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pol := compileCommandsPolicy6673(t, tc.cfg)
+			pol := compileCommandsPolicy6673(t, tc.cfg, tc.wantOK)
 			ops, ok := e.classifyPlan(pol)
 			if ok != tc.wantOK {
 				t.Fatalf("classifyPlan(%s) ok = %v, want %v — compiled commands were %q; "+
@@ -106,9 +106,15 @@ func TestClassifyPlan6673FusedMemberDeclinedViaFlatSet(t *testing.T) {
 	if err := tree.SetPathQuotedGrouped(path, quoted, grouped); err != nil {
 		t.Fatalf("SetPathQuotedGrouped: %v", err)
 	}
-	cfg, err := config.CompileConfig(tree)
+	// Strict commit rejects the split invalid members (#19459); tolerant load
+	// still preserves both authored members so classifyPlan's runtime belt can
+	// decline them fail-closed.
+	if _, err := config.CompileConfig(tree); err == nil {
+		t.Fatal("CompileConfig(strict) unexpectedly accepted split members [set, system host-name pwned] (#19459)")
+	}
+	cfg, err := config.CompileConfigLenient(tree)
 	if err != nil {
-		t.Fatalf("compile: %v", err)
+		t.Fatalf("compile (lenient): %v", err)
 	}
 	if len(cfg.EventOptions) != 1 {
 		t.Fatalf("compiled %d policies, want 1", len(cfg.EventOptions))
@@ -124,7 +130,7 @@ func TestClassifyPlan6673FusedMemberDeclinedViaFlatSet(t *testing.T) {
 	}
 }
 
-func compileCommandsPolicy6673(t *testing.T, commandsStanza string) *config.EventPolicy {
+func compileCommandsPolicy6673(t *testing.T, commandsStanza string, wantStrictOK bool) *config.EventPolicy {
 	t.Helper()
 	src := "event-options { policy p { then { change-configuration { " +
 		commandsStanza + "; } } } }"
@@ -132,9 +138,23 @@ func compileCommandsPolicy6673(t *testing.T, commandsStanza string) *config.Even
 	if len(perrs) != 0 {
 		t.Fatalf("parse %q: %v", src, perrs)
 	}
-	cfg, err := config.CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile %q: %v", src, err)
+	var (
+		cfg *config.Config
+		err error
+	)
+	if wantStrictOK {
+		cfg, err = config.CompileConfig(tree)
+		if err != nil {
+			t.Fatalf("compile %q: %v", src, err)
+		}
+	} else {
+		if _, serr := config.CompileConfig(tree); serr == nil {
+			t.Fatalf("strict compile %q unexpectedly accepted invalid batch (#19459)", src)
+		}
+		cfg, err = config.CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("lenient compile %q: %v", src, err)
+		}
 	}
 	if len(cfg.EventOptions) != 1 {
 		t.Fatalf("compiled %d policies, want 1", len(cfg.EventOptions))

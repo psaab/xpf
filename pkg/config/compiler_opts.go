@@ -3694,6 +3694,20 @@ type compileOpts struct {
 	// lenientEventWithinTrigger.
 	lenientEventInert14660 bool
 
+	// lenientEventChangeConfigCommands (#19459) downgrades the event-options
+	// `then change-configuration commands` payload gate
+	// (ValidateEventChangeConfigCommandsStrict /
+	// validateEventChangeConfigCommandsLenient: >MaxEventThenCommands commands,
+	// non-set/delete verbs such as deactivate/activate, or unparseable
+	// set/delete syntax) from a hard compile error to a cfg.Warnings entry.
+	// Strict commit / commit-check hard-rejects payloads that
+	// eventengine.classifyPlan deterministically rejects at fire time;
+	// tolerant load / peer-sync warns so an already-persisted or peer-synced
+	// config still BOOTS (#1960), while classifyPlan continues to reject
+	// those batches fail-closed at runtime. Same doctrine as
+	// lenientEventInert14660.
+	lenientEventChangeConfigCommands bool
+
 	// lenientFirewallTCPFlags (#4953) downgrades the firewall-filter
 	// `from tcp-flags` enforceability reject (validateFirewallTCPFlagsStrict:
 	// disjunction, negated group, unknown flag, dangling negation, or a
@@ -4387,6 +4401,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientInterfaceUnitAliasCollisions = true
 	o.lenientEventWithinTrigger = true
 	o.lenientEventInert14660 = true
+	o.lenientEventChangeConfigCommands = true
 	o.lenientFirewallTCPFlags = true
 	o.lenientCoSNumericCodePoint = true
 	o.lenientNonNumericUnit = true

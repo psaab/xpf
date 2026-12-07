@@ -3640,7 +3640,12 @@ func compileEventOptions(node *Node, policies *[]*EventPolicy) error {
 	// clobbers the first's revision and the first policy's remediation is then
 	// silently dropped as "policy redefined" at commit. Accumulate by name so
 	// both AST shapes behave identically and match Junos merge semantics.
-	byName := make(map[string]*EventPolicy)
+	byName := make(map[string]*EventPolicy, len(*policies))
+	for _, existing := range *policies {
+		if existing != nil && existing.Name != "" {
+			byName[existing.Name] = existing
+		}
+	}
 	for _, pInst := range namedInstances(node.FindChildren("policy")) {
 		ep := byName[pInst.name]
 		if ep == nil {

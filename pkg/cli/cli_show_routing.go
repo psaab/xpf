@@ -971,7 +971,10 @@ func (c *CLI) showEventOptions() error {
 		if len(ep.ThenCommands) > 0 {
 			fmt.Println("  Then commands:")
 			for _, cmd := range ep.ThenCommands {
-				fmt.Printf("    %s\n", config.RedactEmbeddedChangeConfigCommand(cmd))
+				fmt.Printf("    %s\n", config.RedactEventChangeConfigCommandForDiag(cmd))
+			}
+			if _, err := config.ParseEventChangeConfigCommands(ep.Name, ep.ThenCommands); err != nil {
+				fmt.Printf("  Warning: remediation non-executable (%v)\n", err)
 			}
 		}
 		fmt.Println()

@@ -46,9 +46,17 @@ func TestFormatCompareQuotedGrouping16527(t *testing.T) {
 	newTree := parseHierText(t, compare16527Bare)
 
 	// Non-vacuity: the two trees really do compile to different command
-	// batches — the quoted form splits into two members, the bare form
+	// batches — the quoted form splits into two members (rejected on strict
+	// commit since #19459, preserved on tolerant load), while the bare form
 	// joins into one applicable command.
-	oldCmds := compileTreeStrictKit(t, oldTree).EventOptions[0].ThenCommands
+	if _, err := CompileConfig(oldTree); err == nil {
+		t.Fatal("strict CompileConfig unexpectedly accepted split quoted members [set, system host-name pwned] (#19459)")
+	}
+	oldCompiled, err := CompileConfigLenient(oldTree)
+	if err != nil {
+		t.Fatalf("CompileConfigLenient(oldTree): %v", err)
+	}
+	oldCmds := oldCompiled.EventOptions[0].ThenCommands
 	newCmds := compileTreeStrictKit(t, newTree).EventOptions[0].ThenCommands
 	if len(oldCmds) != 2 || oldCmds[0] != "set" || oldCmds[1] != "system host-name pwned" {
 		t.Fatalf("quoted fixture ThenCommands = %q, want [set, system host-name pwned] split members", oldCmds)

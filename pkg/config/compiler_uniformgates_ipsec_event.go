@@ -66,6 +66,23 @@ func runUniformGatesIPsecEvent(tree *ConfigTree, cfg *Config, opts compileOpts) 
 	}
 	cfg.Warnings = append(cfg.Warnings, withinWarnings...)
 
+	// #19459: event-options `then change-configuration commands` payload gate.
+	// Shares MaxEventThenCommands and ParseEventChangeConfigCommands with
+	// eventengine.classifyPlan so a remediation exceeding 8 commands, using a
+	// non-set/delete verb (such as deactivate/activate), or carrying
+	// unparseable set/delete syntax is hard-rejected on strict commit /
+	// commit-check rather than failing deterministically at fire time. On the
+	// tolerant load / peer-sync path, downgrade to a warning (#1960 no-brick)
+	// while classifyPlan continues to reject the batch fail-closed at runtime.
+	// Runs on the fully-compiled cfg.EventOptions so group-expanded and
+	// multi-stanza merged policies are validated together and inactive nodes
+	// are already pruned.
+	if opts.lenientEventChangeConfigCommands {
+		cfg.Warnings = append(cfg.Warnings, validateEventChangeConfigCommandsLenient(cfg)...)
+	} else if err := ValidateEventChangeConfigCommandsStrict(cfg); err != nil {
+		return err
+	}
+
 	// #2074 IPsec VPN -> IKE gateway cross-reference. A VPN that
 	// references a gateway which is neither a defined gateway object nor a
 	// usable inline IP/hostname would render `remote_addrs = <gateway-name>`

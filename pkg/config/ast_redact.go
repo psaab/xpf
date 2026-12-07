@@ -309,16 +309,20 @@ func redactEmbeddedTokens(tokens []string, fingerprint bool) bool {
 	if len(tokens) == 0 {
 		return false
 	}
-	judged := embeddedJudgedTokens16726(tokens)
 	idxs := make(map[int]bool)
-	for _, idx := range secretIndices(judged) {
-		idxs[idx] = true
-	}
 	urls := make(map[int]bool)
-	for _, idx := range urlLeafIndices(judged) {
-		if !idxs[idx] {
-			urls[idx] = true
+	for _, judged := range embeddedJudgedTokenViews16726(tokens) {
+		for _, idx := range secretIndices(judged) {
+			idxs[idx] = true
 		}
+		for _, idx := range urlLeafIndices(judged) {
+			if !idxs[idx] {
+				urls[idx] = true
+			}
+		}
+	}
+	for idx := range idxs {
+		delete(urls, idx)
 	}
 	// A secret keyword in the FINAL position has no following value token
 	// (its credential is a child in the hierarchical shape); secretIndices
@@ -354,24 +358,35 @@ func redactEmbeddedTokens(tokens []string, fingerprint bool) bool {
 	return changed
 }
 
-// embeddedJudgedTokens16726 returns the token slice secretIndices /
-// urlLeafIndices must judge for an embedded command (#16726):
+// embeddedJudgedTokenViews16726 returns the token view(s) secretIndices /
+// urlLeafIndices must judge for an embedded command (#16726, #19459):
 //
-//   - A command whose first token IS a secret keyword (`pre-shared-key
-//     ascii-text <v>`, no verb at all) is judged as-is: prepending a verb
-//     would shift the keyword off its value.
-//   - Otherwise the first token is a verb slot: an exact `set` is judged
-//     as-is (isADUserPasswordLeaf15996 skips it), and any other verb is
-//     rewritten to `set` in a COPY so that gate aligns for delete/Set/any
-//     verb. The rendered tokens keep the authored verb.
-//   - A single-token command has no verb+path structure; judged as-is.
-func embeddedJudgedTokens16726(tokens []string) []string {
+//   - A single-token command, a command already starting with exact `set`,
+//     or a command whose first token IS a secret keyword (`pre-shared-key
+//     ascii-text <v>`) is judged as-is.
+//   - A command starting with any config mutation verb (case-insensitive:
+//     set/delete/deactivate/activate/rename/insert/copy/annotate) is judged
+//     only on a copy with tokens[0] rewritten to `set`, preserving schema
+//     value-slot exemptions such as `delete system login user password`
+//     (#17806) while aligning verb-skipping context gates (#15996/#16728).
+//   - Any other leading token may be EITHER a verb-omitted root stanza
+//     (`snmp community <v>`, `snmp trap-group <v>`, `groups <g> snmp
+//     trap-group <v>`, `services user-identification active-directory-access
+//     ... user-password <v>`, `rpm probe ... target <url>`, `dynamic-dns ...`,
+//     `feed-server ...`, `wireguard ...`) OR an unknown verb (`frobnicate ...`).
+//     Rewriting tokens[0] unconditionally erased the root context gate;
+//     returning BOTH tokens as-is and the `set`-substituted copy lets callers
+//     take the union so neither shape leaks.
+func embeddedJudgedTokenViews16726(tokens []string) [][]string {
 	if len(tokens) < 2 || tokens[0] == "set" || isSecretKeywordToken16726(tokens[0]) {
-		return tokens
+		return [][]string{tokens}
 	}
 	judged := append([]string(nil), tokens...)
 	judged[0] = "set"
-	return judged
+	if IsConfigMutationVerb(strings.ToLower(tokens[0])) {
+		return [][]string{judged}
+	}
+	return [][]string{tokens, judged}
 }
 
 // embeddedPayloadSite identifies one command stored in the AST. Quoted
@@ -841,9 +856,11 @@ func embeddedCommandSecretHit15209(cmd, path string) string {
 	if !lexOK {
 		return ""
 	}
-	for _, idx := range secretIndices(embeddedJudgedTokens16726(tokens)) {
-		if idx >= 0 && idx < len(tokens) && tokens[idx] == SecretDataPlaceholder {
-			return path
+	for _, judged := range embeddedJudgedTokenViews16726(tokens) {
+		for _, idx := range secretIndices(judged) {
+			if idx >= 0 && idx < len(tokens) && tokens[idx] == SecretDataPlaceholder {
+				return path
+			}
 		}
 	}
 	// The placeholder starts with `#`: inside an authored command the
@@ -860,11 +877,12 @@ func embeddedCommandSecretHit15209(cmd, path string) string {
 		if len(ptoks) == 0 {
 			return ""
 		}
-		judged := embeddedJudgedTokens16726(ptoks)
-		probe := append(append([]string(nil), judged...), "x")
-		for _, idx := range secretIndices(probe) {
-			if idx == len(judged) {
-				return path
+		for _, judged := range embeddedJudgedTokenViews16726(ptoks) {
+			probe := append(append([]string(nil), judged...), "x")
+			for _, idx := range secretIndices(probe) {
+				if idx == len(judged) {
+					return path
+				}
 			}
 		}
 	}
@@ -873,15 +891,17 @@ func embeddedCommandSecretHit15209(cmd, path string) string {
 
 // embeddedCommandURLHit15209 reports path when a urlLeafIndices token
 // contains SecretRedacted (#15209, #16726): no verb gate, judged on the
-// same verb-normalised copy and the lenient lexer's prefix tokens (a bare
+// same verb-normalised views and the lenient lexer's prefix tokens (a bare
 // URL truncates at `@`, and the sentinel sits before it in every RedactURL
 // output). A cleartext credential URL contains no sentinel, so it is not
 // a hit — only an already-redacted export is refused.
 func embeddedCommandURLHit15209(cmd, path string) string {
 	tokens, _ := lexConfigMutationLine9938(cmd)
-	for _, idx := range urlLeafIndices(embeddedJudgedTokens16726(tokens)) {
-		if idx >= 0 && idx < len(tokens) && strings.Contains(tokens[idx], SecretRedacted) {
-			return path
+	for _, judged := range embeddedJudgedTokenViews16726(tokens) {
+		for _, idx := range urlLeafIndices(judged) {
+			if idx >= 0 && idx < len(tokens) && strings.Contains(tokens[idx], SecretRedacted) {
+				return path
+			}
 		}
 	}
 	return ""

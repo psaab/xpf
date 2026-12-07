@@ -166,7 +166,10 @@ func (s *Server) showEventOptions(cfg *config.Config, buf *strings.Builder) {
 			if len(ep.ThenCommands) > 0 {
 				buf.WriteString("  Then commands:\n")
 				for _, cmd := range ep.ThenCommands {
-					fmt.Fprintf(buf, "    %s\n", config.RedactEmbeddedChangeConfigCommand(cmd))
+					fmt.Fprintf(buf, "    %s\n", config.RedactEventChangeConfigCommandForDiag(cmd))
+				}
+				if _, err := config.ParseEventChangeConfigCommands(ep.Name, ep.ThenCommands); err != nil {
+					fmt.Fprintf(buf, "  Warning: remediation non-executable (%v)\n", err)
 				}
 			}
 			buf.WriteString("\n")
