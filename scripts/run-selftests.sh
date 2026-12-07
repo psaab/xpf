@@ -480,16 +480,18 @@ run_shell test/routing/selftest-rule-dscp_7796.sh
 # Nine hermetic fixtures pin the leg's post-run ip, by-name RUN/SKIP,
 # `-json=false`, and testguard-runner guards; no Go build or netns.
 run_shell test/routing/selftest-rule-dscp-probes_7796.sh
-# #9812 (VAL-03/VAL-04): the routing real-kernel cells. The #9420 next-table
-# ingress-scope cell and the #9819 VRF-miss terminator cell are the kernel
-# halves of their fixes — both SKIP under a plain `go test` without a usable
-# netns, and a skipped cell reads identically to a passing one. This leg runs
-# them under `unshare -rn` with XPF_REQUIRE_NETNS=1, where a missing tool or a
-# failed namespace is a failure. SKIPs without go/unshare/ip or where
-# unprivileged user namespaces are unavailable.
+# #9812 (VAL-03/VAL-04): the eight routing real-kernel cells (#9420 next-table
+# ingress-scope, #9819 VRF-miss terminator, #11319 PBR-before-leak, #12083
+# VRF-held-source keepalive, and #16614/#17970/#17971 next-table shadow and
+# carve-out cells) are the kernel halves of their fixes — they SKIP under a
+# plain `go test` without a usable netns, and a skipped cell reads identically
+# to a passing one. This leg runs them under `unshare -rn` with
+# XPF_REQUIRE_NETNS=1, where a missing tool or a failed namespace is a failure.
+# SKIPs without go/unshare/ip/bash or where unprivileged user namespaces are
+# unavailable.
 run_shell test/routing/selftest-routing-kernel_9812.sh
-# The probes pin missing-tool behavior and the -json=false argv contract.
-# Nine hermetic fixture cells: no Go build or netns.
+# The probes pin missing-tool, subtest-run/skip, and -json=false/-skip '' argv
+# contracts. Eleven hermetic fixture cells: no Go build or netns.
 run_shell test/routing/selftest-routing-probes_9812.sh
 # #15241 (A58-06) + #16470: the daemon real-kernel cells. The #9637 ingress,
 # #11409 unzoned-ingress, #9637 reinject-TUN, #12034 shared-VRF, #12229

@@ -1,10 +1,12 @@
 package routing
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testguard"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -33,8 +35,12 @@ func TestNextTableDynamicCarveoutKernel17971(t *testing.T) {
 func runNextTableDynamicCarveoutKernelCell17971(t *testing.T, ipv6 bool) {
 	t.Helper()
 	_ = enterPrivateNetns7796(t)
+	enableForwardingInPrivateNetns(t)
 	h, err := netlink.NewHandle()
 	if err != nil {
+		if os.Getenv(testguard.RequireNetnsEnv) != "" {
+			t.Fatalf("netlink handle (%s is set): %v", testguard.RequireNetnsEnv, err)
+		}
 		t.Skipf("netlink handle: %v", err)
 	}
 	defer h.Close()
@@ -99,6 +105,12 @@ func runNextTableDynamicCarveoutKernelCell17971(t *testing.T, ipv6 bool) {
 	get := func(destination string) string {
 		out, _ := run("route", "get", destination, "from", source, "iif", "xwan")
 		return out
+	}
+	// Positive-control fatal check: prove forwarded ingress lookups resolve
+	// before scoring the leak, carve-out, and unreachable shadow below (#19439).
+	if got := get(controlDst); !strings.Contains(got, "dev xwan") {
+		t.Fatalf("%s forwarding positive control (%s) = %q, want main route via xwan (is forwarding enabled in the private netns?)",
+			familyName17970(ipv6), controlDst, got)
 	}
 	// (a) Broad terminal main default + target hit outside the learned
 	// prefix: the target still wins.

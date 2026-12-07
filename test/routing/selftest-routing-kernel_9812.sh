@@ -1,13 +1,15 @@
 #!/bin/sh
-# selftest-routing-kernel_9812.sh — run the routing real-kernel cells (#9420, #9819, #11319, #12083).
+# selftest-routing-kernel_9812.sh — run the routing real-kernel cells (#9420, #9819, #11319, #12083, #16614, #17970, #17971).
 #
 # Why this leg exists at all: the #9420 next-table ingress-scope, #9819 VRF-miss
-# terminator, #11319 PBR-before-leak and #12083 VRF-held-source keepalive are
-# kernel halves of their fixes. The pre-fix code passed compile-side tests;
+# terminator, #11319 PBR-before-leak, #12083 VRF-held-source keepalive, and
+# #16614/#17970/#17971 next-table shadow/carve-out cells are kernel halves of
+# their fixes. The pre-fix code passed compile-side tests;
 # the failures were entirely in what the KERNEL resolved (an unscoped ip rule
 # diverting VRF ingress into another table; a VRF miss falling through to main;
-# and a leak rule outranking an explicit PBR selector). The only instrument
-# that can see these is one that talks to a real kernel.
+# a leak rule outranking an explicit PBR selector; or default-ingress next-table
+# shadows and carve-outs mis-evaluating under real RPDB lookup). The only
+# instrument that can see these is one that talks to a real kernel.
 #
 # Why it is not simply part of `make test-go`: the cells need to create a
 # private netns, so under a plain `go test` they SKIP — and a skipped cell is
@@ -17,7 +19,7 @@
 # failed namespace is a failure, not a skip.
 #
 # The predicate runs the issue-numbered cells in pkg/routing. The fake-ops
-# cells are hermetic and harmless under unshare; the guard below pins all four
+# cells are hermetic and harmless under unshare; the guard below pins all eight
 # kernel cells BY NAME, because a `-run` predicate that rots matches nothing
 # and reports a clean pass over an empty set.
 #
@@ -61,7 +63,9 @@ fi
 # -json=false pins text output: the guard below scans anchored `=== RUN`
 # records, and an inherited GOFLAGS=-json would embed them in JSON Output
 # records and false-red every cell as "did not run".
-# XPF_REQUIRE_NETNS=1 turns every tool/netns skip arm in the four kernel cells
+# -skip '' overrides any inherited GOFLAGS=-skip=... so subtests (e.g. ipv4/
+# IPv4 halves) cannot be silently dropped while their parent reports PASS.
+# XPF_REQUIRE_NETNS=1 turns every tool/netns skip arm in the eight kernel cells
 # into a failure; without it an environment that silently degrades would read
 # green. unshare propagates the environment into the namespace.
 # The scoped loopback round trip is capability-gated independently and skips
@@ -86,17 +90,41 @@ if [ ! -f "$runner" ] || [ ! -x "$runner" ]; then
 	echo "FAIL: testguard runner not found or not executable: $runner" >&2
 	exit 1
 fi
-out=$(XPF_REQUIRE_NETNS=1 "$runner" "$GO" test -json=false -count=1 -v -run '9420|9819|11319|12083' ./pkg/routing/ 2>&1)
+out=$(XPF_REQUIRE_NETNS=1 "$runner" "$GO" test -json=false -count=1 -v -run '9420|9819|11319|12083|16614|17970|17971' -skip '' ./pkg/routing/ 2>&1)
 rc=$?
 
 fail=0
-for cell in TestNextTableIngressScopeOnRealKernel_9420 TestVRFMissTerminatorOnRealKernel9819 TestPBRPrecedesLeakBandsOnRealKernel11319 TestTunnelKeepaliveVRFHeldSourcePeerAlive12083; do
+for cell in \
+	TestNextTableIngressScopeOnRealKernel_9420 \
+	TestVRFMissTerminatorOnRealKernel9819 \
+	TestPBRPrecedesLeakBandsOnRealKernel11319 \
+	TestTunnelKeepaliveVRFHeldSourcePeerAlive12083 \
+	TestNextTableKernelProbe16614 \
+	TestNextTableTerminalDefaultsAndCarveouts17970 \
+	TestNextTableFRROmittedStaticDoesNotCreateCarveout17970 \
+	TestNextTableDynamicCarveoutKernel17971
+do
 	if ! printf '%s\n' "$out" | grep -q "^=== RUN   $cell\$"; then
 		echo "FAIL: $cell did not run — the -run predicate has rotted"
 		fail=1
 	fi
-	if printf '%s\n' "$out" | grep -q "^--- SKIP: $cell "; then
+	if printf '%s\n' "$out" | grep -qE "^[[:space:]]*--- SKIP: ${cell}[ /]|^[[:space:]]*--- SKIP: ${cell}\$"; then
 		echo "FAIL: $cell SKIPPED under XPF_REQUIRE_NETNS=1 — the forcing broke"
+		fail=1
+	fi
+done
+for sub in \
+	TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/blackhole \
+	TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/unreachable \
+	TestNextTableTerminalDefaultsAndCarveouts17970/ipv6/blackhole \
+	TestNextTableTerminalDefaultsAndCarveouts17970/ipv6/unreachable \
+	TestNextTableFRROmittedStaticDoesNotCreateCarveout17970/IPv4 \
+	TestNextTableFRROmittedStaticDoesNotCreateCarveout17970/IPv6 \
+	TestNextTableDynamicCarveoutKernel17971/ipv4 \
+	TestNextTableDynamicCarveoutKernel17971/ipv6
+do
+	if ! printf '%s\n' "$out" | grep -qE "^[[:space:]]*=== RUN   $sub\$"; then
+		echo "FAIL: $sub did not run — required subtest was omitted or skipped"
 		fail=1
 	fi
 done
@@ -108,5 +136,5 @@ if [ "$fail" -ne 0 ]; then
 	printf '%s\n' "$out" | sed 's/^/      /'
 	exit 1
 fi
-echo "PASS: all four routing kernel cells ran and passed"
+echo "PASS: all eight routing kernel cells ran and passed"
 exit 0

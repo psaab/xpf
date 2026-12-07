@@ -1,14 +1,34 @@
 package routing
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testguard"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
+
+// enableForwardingInPrivateNetns turns on IPv4 and IPv6 forwarding inside a
+// freshly entered private netns. Under Linux's default
+// devconf_inherit_init_net=0, a fresh netns inherits init_net's
+// net.ipv4.ip_forward (0 on stock test runners), which makes every non-local
+// `ip route get ... iif` query fail with EHOSTUNREACH ("No route to host")
+// regardless of RPDB rules (#19439).
+func enableForwardingInPrivateNetns(t *testing.T) {
+	t.Helper()
+	for _, p := range []string{
+		"/proc/sys/net/ipv4/ip_forward",
+		"/proc/sys/net/ipv6/conf/all/forwarding",
+	} {
+		if err := os.WriteFile(p, []byte("1"), 0o644); err != nil {
+			t.Fatalf("enable forwarding in private netns (%s): %v", p, err)
+		}
+	}
+}
 
 // TestNextTableKernelProbe16614 uses the real RPDB in a private netns. A
 // narrower target-table miss must stop before a broad next-table rule, while
@@ -17,8 +37,12 @@ import (
 func TestNextTableKernelProbe16614(t *testing.T) {
 	ns := enterPrivateNetns7796(t)
 	_ = ns
+	enableForwardingInPrivateNetns(t)
 	h, err := netlink.NewHandle()
 	if err != nil {
+		if os.Getenv(testguard.RequireNetnsEnv) != "" {
+			t.Fatalf("netlink handle (%s is set): %v", testguard.RequireNetnsEnv, err)
+		}
 		t.Skipf("netlink handle: %v", err)
 	}
 	defer h.Close()
@@ -64,6 +88,11 @@ func TestNextTableKernelProbe16614(t *testing.T) {
 	get := func(dst string) string {
 		return run("route", "get", dst, "from", "203.0.113.99", "iif", "xwan")
 	}
+	// Positive-control fatal check: prove forwarded IPv4 ingress lookups resolve
+	// before scoring any negative/unreachable assertion below (#19439).
+	if got := get("172.16.5.9"); !strings.Contains(got, "203.0.113.253") {
+		t.Fatalf("forwarding positive control (172.16.5.9) = %q, want via 203.0.113.253 (is ip_forward enabled in the private netns?)", got)
+	}
 	// A /24 main route beats the /16 config target both when that target
 	// contains a covering route and when it misses.
 	if got := get("10.99.0.1"); !strings.Contains(got, "203.0.113.253") {
@@ -105,8 +134,12 @@ func TestNextTableTerminalDefaultsAndCarveouts17970(t *testing.T) {
 func runNextTableTerminalDefaultCell17970(t *testing.T, ipv6 bool, terminal string) {
 	t.Helper()
 	_ = enterPrivateNetns7796(t)
+	enableForwardingInPrivateNetns(t)
 	h, err := netlink.NewHandle()
 	if err != nil {
+		if os.Getenv(testguard.RequireNetnsEnv) != "" {
+			t.Fatalf("netlink handle (%s is set): %v", testguard.RequireNetnsEnv, err)
+		}
 		t.Skipf("netlink handle: %v", err)
 	}
 	defer h.Close()
@@ -199,6 +232,15 @@ func runNextTableTerminalDefaultCell17970(t *testing.T, ipv6 bool, terminal stri
 		targetHit = "2001:db8:16:1::1"
 		carveoutHit = "2001:db8:16::1"
 	}
+	// Positive-control fatal check: prove forwarded ingress lookups resolve
+	// before scoring any negative/terminal error below. With forwarding off,
+	// every non-local iif route lookup returns EHOSTUNREACH ("No route to
+	// host"), which would otherwise satisfy the unreachable terminal check
+	// vacuously (#19439).
+	if got := get(controlDst); !strings.Contains(got, "dev xwan") {
+		t.Fatalf("%s forwarding positive control (%s) = %q, want main route via xwan (is forwarding enabled in the private netns?)",
+			familyName17970(ipv6), controlDst, got)
+	}
 	if got := get(targetHit); !strings.Contains(got, "dev xred") {
 		t.Errorf("%s broad-terminal target hit = %q, want target table via xred", familyName17970(ipv6), got)
 	}
@@ -211,9 +253,17 @@ func runNextTableTerminalDefaultCell17970(t *testing.T, ipv6 bool, terminal stri
 	// The config exception remains while an external runtime withdrawal
 	// removes its main route. The main lookup then returns the broad terminal
 	// default; fail closed instead of letting the leak resurrect that dst.
-	if got := get(carveoutHit); !strings.Contains(got, "RTNETLINK answers:") || strings.Contains(got, "dev xred") {
-		t.Errorf("%s withdrawn main carve-out = %q, want the main-table terminal error (no target rescue)",
-			familyName17970(ipv6), got)
+	// Match the exact kernel errno for the installed terminal route type so an
+	// unrelated RTNETLINK error cannot satisfy this check vacuously:
+	//   blackhole   -> EINVAL       ("RTNETLINK answers: Invalid argument")
+	//   unreachable -> EHOSTUNREACH ("RTNETLINK answers: No route to host")
+	wantTerminalErr := "RTNETLINK answers: No route to host"
+	if terminal == "blackhole" {
+		wantTerminalErr = "RTNETLINK answers: Invalid argument"
+	}
+	if got := get(carveoutHit); !strings.Contains(got, wantTerminalErr) || strings.Contains(got, "dev xred") {
+		t.Errorf("%s withdrawn main carve-out (%s) = %q, want %q (no target rescue)",
+			familyName17970(ipv6), terminal, got, wantTerminalErr)
 	}
 	if out, err := runFamily("route", "add", carveoutPrefix, "dev", "xwan"); err != nil {
 		t.Fatalf("restore main carve-out route: %s: %v", out, err)
@@ -250,8 +300,12 @@ func TestNextTableFRROmittedStaticDoesNotCreateCarveout17970(t *testing.T) {
 func runNextTableExcludedStaticCell17970(t *testing.T, ipv6 bool) {
 	t.Helper()
 	_ = enterPrivateNetns7796(t)
+	enableForwardingInPrivateNetns(t)
 	h, err := netlink.NewHandle()
 	if err != nil {
+		if os.Getenv(testguard.RequireNetnsEnv) != "" {
+			t.Fatalf("netlink handle (%s is set): %v", testguard.RequireNetnsEnv, err)
+		}
 		t.Skipf("netlink handle: %v", err)
 	}
 	defer h.Close()
@@ -338,11 +392,14 @@ func runNextTableExcludedStaticCell17970(t *testing.T, ipv6 bool) {
 		out, _ := run("route", "get", destination, "from", source, "iif", "xwan")
 		return out
 	}
+	// Positive-control fatal check: prove forwarded ingress lookups resolve
+	// before scoring the unreachable shadow below (#19439).
+	if got := get(validDestination); !strings.Contains(got, "dev xwan") {
+		t.Fatalf("%s forwarding positive control (valid ECMP static %s) = %q, want main route via xwan (is forwarding enabled in the private netns?)",
+			familyName17970(ipv6), validDestination, got)
+	}
 	if got := get(malformedDestination); !strings.Contains(got, "dev xred") {
 		t.Errorf("FRR-omitted static with target hit = %q, want target table via xred", got)
-	}
-	if got := get(validDestination); !strings.Contains(got, "dev xwan") {
-		t.Errorf("valid ECMP static with target hit = %q, want main route via xwan", got)
 	}
 	if out, err := run("route", "del", leakPrefix, "dev", "xred", "table", "100"); err != nil {
 		t.Fatalf("remove target-table route: %s: %v", out, err)

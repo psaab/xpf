@@ -38,7 +38,7 @@ func enterPrivateNetns7796(t *testing.T) netns.NsHandle {
 	// #19088: EnterNewNetns restores the thread before it unlocks it.
 	ns, err := testguard.EnterNewNetns(t)
 	if err != nil {
-		t.Skipf("cannot create private netns — needs CAP_NET_ADMIN (run under `unshare -rn` or as root): %v", err)
+		testguard.NetnsUnavailable(t, "cannot create private netns — needs CAP_NET_ADMIN (run under `unshare -rn` or as root): %v", err)
 	}
 	return ns
 }

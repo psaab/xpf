@@ -6,10 +6,10 @@
 # (go, unshare, ip, bash) must be preflighted by the leg: a deleted probe (or
 # a newly consumed tool without one) turns a minimal host from SKIP into a
 # false FAIL. This probe runs the REAL 9812 forcing leg against fixture PATHs
-# and asserts its contracts. The final five cells pin its output flag,
-# exercise the by-name and exit-code guards with canned output, and verify
-# fail-closed testguard runner resolution: nothing here builds Go or creates
-# a netns.
+# and asserts its contracts. The final seven cells pin its output and -skip
+# flags, exercise the by-name, subtest-run/skip, and exit-code guards with
+# canned output, and verify fail-closed testguard runner resolution: nothing
+# here builds Go or creates a netns.
 #
 # Hermetic and fast: fixture dirs under mktemp, absolute-path symlinks (a
 # `command -v` hit on a shell function is a bare name, and a symlink to a bare
@@ -165,10 +165,10 @@ else
 	bad "denied netns: rc=$rc out=$out"
 fi
 
-# ── 5. -json=false stays pinned against inherited GOFLAGS=-json ──
-d=$(mkfix jsonflag); rm -f "$d/unshare" "$d/go"
-write_fake_unshare "$d/unshare"
-cat > "$d/canned.txt" <<'EOF'
+# write_full_canned_run <path>: writes a complete passing `go test -v` log
+# covering all eight top-level cells and all eight required subtests.
+write_full_canned_run() {
+	cat > "$1" <<'EOF'
 === RUN   TestNextTableIngressScopeOnRealKernel_9420
 --- PASS: TestNextTableIngressScopeOnRealKernel_9420 (0.06s)
 === RUN   TestVRFMissTerminatorOnRealKernel9819
@@ -177,48 +177,82 @@ cat > "$d/canned.txt" <<'EOF'
 --- PASS: TestPBRPrecedesLeakBandsOnRealKernel11319 (0.13s)
 === RUN   TestTunnelKeepaliveVRFHeldSourcePeerAlive12083
 --- PASS: TestTunnelKeepaliveVRFHeldSourcePeerAlive12083 (0.18s)
+=== RUN   TestNextTableKernelProbe16614
+--- PASS: TestNextTableKernelProbe16614 (0.02s)
+=== RUN   TestNextTableTerminalDefaultsAndCarveouts17970
+=== RUN   TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/blackhole
+=== RUN   TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/unreachable
+=== RUN   TestNextTableTerminalDefaultsAndCarveouts17970/ipv6/blackhole
+=== RUN   TestNextTableTerminalDefaultsAndCarveouts17970/ipv6/unreachable
+--- PASS: TestNextTableTerminalDefaultsAndCarveouts17970 (0.04s)
+    --- PASS: TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/blackhole (0.01s)
+    --- PASS: TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/unreachable (0.01s)
+    --- PASS: TestNextTableTerminalDefaultsAndCarveouts17970/ipv6/blackhole (0.01s)
+    --- PASS: TestNextTableTerminalDefaultsAndCarveouts17970/ipv6/unreachable (0.01s)
+=== RUN   TestNextTableFRROmittedStaticDoesNotCreateCarveout17970
+=== RUN   TestNextTableFRROmittedStaticDoesNotCreateCarveout17970/IPv4
+=== RUN   TestNextTableFRROmittedStaticDoesNotCreateCarveout17970/IPv6
+--- PASS: TestNextTableFRROmittedStaticDoesNotCreateCarveout17970 (0.02s)
+    --- PASS: TestNextTableFRROmittedStaticDoesNotCreateCarveout17970/IPv4 (0.01s)
+    --- PASS: TestNextTableFRROmittedStaticDoesNotCreateCarveout17970/IPv6 (0.01s)
+=== RUN   TestNextTableDynamicCarveoutKernel17971
+=== RUN   TestNextTableDynamicCarveoutKernel17971/ipv4
+=== RUN   TestNextTableDynamicCarveoutKernel17971/ipv6
+--- PASS: TestNextTableDynamicCarveoutKernel17971 (0.02s)
+    --- PASS: TestNextTableDynamicCarveoutKernel17971/ipv4 (0.01s)
+    --- PASS: TestNextTableDynamicCarveoutKernel17971/ipv6 (0.01s)
 PASS
 ok  	github.com/psaab/xpf/pkg/routing	0.646s
 EOF
+}
+
+# ── 5. -json=false and -skip '' stay pinned against inherited GOFLAGS ──
+d=$(mkfix jsonflag); rm -f "$d/unshare" "$d/go"
+write_fake_unshare "$d/unshare"
+write_full_canned_run "$d/canned.txt"
 cat > "$d/go" <<'EOF'
 #!/bin/sh
 : > "$GO_RAN_MARKER"
-found=0
-for arg do
-	[ "$arg" = "-json=false" ] && found=1
+found_json=0
+found_skip=0
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	-json=false) found_json=1 ;;
+	-skip=) found_skip=1 ;;
+	-skip)
+		if [ "$#" -ge 2 ] && [ -z "$2" ]; then
+			found_skip=1
+			shift
+		fi
+		;;
+	esac
+	shift
 done
-if [ "$found" -ne 1 ]; then
+if [ "$found_json" -ne 1 ]; then
 	echo "FAIL: -json=false missing from go argv"
 	exit 23
+fi
+if [ "$found_skip" -ne 1 ]; then
+	echo "FAIL: -skip '' missing from go argv"
+	exit 24
 fi
 exec cat "$CANNED_GO_OUTPUT"
 EOF
 chmod +x "$d/go"
-out=$(RUNNER_RAN_MARKER="$d/runner.ran" GO_RAN_MARKER="$d/go.ran" CANNED_GO_OUTPUT="$d/canned.txt" GOFLAGS=-json PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all four routing kernel cells ran and passed"; then
-	ok "-json=false is passed explicitly under GOFLAGS=-json"
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" GO_RAN_MARKER="$d/go.ran" CANNED_GO_OUTPUT="$d/canned.txt" GOFLAGS='-json -skip=ipv4' PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all eight routing kernel cells ran and passed"; then
+	ok "-json=false and -skip '' are passed explicitly under GOFLAGS='-json -skip=ipv4'"
 else
-	bad "-json=false argv guard expected pass, got $rc: $out"
+	bad "-json=false/-skip '' argv guard expected pass, got $rc: $out"
 fi
 
 # ── 6. positive control: probes pass and the guard parses a good run ──
 d=$(mkfix ok); rm -f "$d/unshare" "$d/go"
 write_fake_unshare "$d/unshare"
-cat > "$d/canned.txt" <<'EOF'
-=== RUN   TestNextTableIngressScopeOnRealKernel_9420
---- PASS: TestNextTableIngressScopeOnRealKernel_9420 (0.06s)
-=== RUN   TestVRFMissTerminatorOnRealKernel9819
---- PASS: TestVRFMissTerminatorOnRealKernel9819 (0.45s)
-=== RUN   TestPBRPrecedesLeakBandsOnRealKernel11319
---- PASS: TestPBRPrecedesLeakBandsOnRealKernel11319 (0.13s)
-=== RUN   TestTunnelKeepaliveVRFHeldSourcePeerAlive12083
---- PASS: TestTunnelKeepaliveVRFHeldSourcePeerAlive12083 (0.18s)
-PASS
-ok  	github.com/psaab/xpf/pkg/routing	0.646s
-EOF
+write_full_canned_run "$d/canned.txt"
 write_fake_go "$d/go" "$d/canned.txt"
 out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all four routing kernel cells ran and passed"; then
+if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all eight routing kernel cells ran and passed"; then
 	ok "positive control: good canned run passes the guard"
 else
 	bad "positive control: rc=$rc out=$out"
@@ -244,16 +278,7 @@ fi
 # ── 8. exit-code guard: nonzero go exit over a full PASS list must FAIL ──
 d=$(mkfix gofail); rm -f "$d/unshare" "$d/go"
 write_fake_unshare "$d/unshare"
-cat > "$d/canned.txt" <<'EOF'
-=== RUN   TestNextTableIngressScopeOnRealKernel_9420
---- PASS: TestNextTableIngressScopeOnRealKernel_9420 (0.06s)
-=== RUN   TestVRFMissTerminatorOnRealKernel9819
---- PASS: TestVRFMissTerminatorOnRealKernel9819 (0.45s)
-=== RUN   TestPBRPrecedesLeakBandsOnRealKernel11319
---- PASS: TestPBRPrecedesLeakBandsOnRealKernel11319 (0.13s)
-=== RUN   TestTunnelKeepaliveVRFHeldSourcePeerAlive12083
---- PASS: TestTunnelKeepaliveVRFHeldSourcePeerAlive12083 (0.18s)
-EOF
+write_full_canned_run "$d/canned.txt"
 write_fake_go "$d/go" "$d/canned.txt" 1
 out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
 if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q '^FAIL: go test exited 1$' && ! printf '%s\n' "$out" | grep -q "did not run" && ! printf '%s\n' "$out" | grep -q "SKIPPED"; then
@@ -284,6 +309,38 @@ if [ "$rc_missing" -eq 1 ] && [ "$rc_noexec" -eq 1 ] && [ ! -f "$d/go.ran" ] &&
 	ok "missing or non-executable testguard runner fails closed with explicit diagnostic before running go"
 else
 	bad "missing/non-executable testguard runner: rc_missing=$rc_missing rc_noexec=$rc_noexec (want 1/1 naming '$want_diag' without running go): missing=$out_missing noexec=$out_noexec"
+fi
+
+# ── 10. (#19439) subtest SKIP under passing parent must still FAIL ──
+d=$(mkfix subskip); rm -f "$d/unshare" "$d/go"
+write_fake_unshare "$d/unshare"
+write_full_canned_run "$d/canned.txt"
+sed 's|--- PASS: TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/blackhole (0.01s)|--- SKIP: TestNextTableTerminalDefaultsAndCarveouts17970/ipv4/blackhole (0.00s)|' "$d/canned.txt" > "$d/canned-skip.txt"
+write_fake_go "$d/go" "$d/canned-skip.txt"
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] &&
+	printf '%s\n' "$out" | grep -q "FAIL: TestNextTableTerminalDefaultsAndCarveouts17970 SKIPPED under XPF_REQUIRE_NETNS=1" &&
+	! printf '%s\n' "$out" | grep -q "did not run" &&
+	! printf '%s\n' "$out" | grep -q "FAIL: go test exited"; then
+	ok "subtest-skip guard: indented subtest SKIP fails even when parent reports PASS"
+else
+	bad "subtest-skip guard: rc=$rc out=$out"
+fi
+
+# ── 11. (#19439) missing required IPv4 subtest must FAIL despite passing parent ──
+d=$(mkfix submissing); rm -f "$d/unshare" "$d/go"
+write_fake_unshare "$d/unshare"
+write_full_canned_run "$d/canned.txt"
+grep -v 'TestNextTableDynamicCarveoutKernel17971/ipv4' "$d/canned.txt" > "$d/canned-missing.txt"
+write_fake_go "$d/go" "$d/canned-missing.txt"
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] &&
+	printf '%s\n' "$out" | grep -q "FAIL: TestNextTableDynamicCarveoutKernel17971/ipv4 did not run" &&
+	! printf '%s\n' "$out" | grep -q "SKIPPED" &&
+	! printf '%s\n' "$out" | grep -q "FAIL: go test exited"; then
+	ok "subtest-run guard: omitted IPv4 subtest fails even when parent reports PASS"
+else
+	bad "subtest-run guard: rc=$rc out=$out"
 fi
 
 echo
