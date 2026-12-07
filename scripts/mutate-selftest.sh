@@ -1079,6 +1079,470 @@ ck "e2e stdout reports MESSAGE attribution on 6-col deletion cell (#19572)" "0" 
 grep -q '\[D6-empty-target\] note: the expect column needs a target column' "$e2e_stdout" && r=0 || r=1
 ck "e2e empty-target+expect cell keeps expect separate and logs note (#19572)" "0" "$r"
 
+echo "== path-aware compile-unit refusal gate (#19573) =="
+# Pre-#19573 defect: mutation_lang_of classified solely by bare `*.rs` extension,
+# so mutations to `userspace-xdp/src/lib.rs` (Aya eBPF shim crate, never compiled
+# by `make test-rust`) and standalone Rust crates (`test/xsk-repro/main.rs`,
+# `test/incus/*/src/main.rs`) passed mutation_can_score, ran an unchanged
+# `userspace-dp` test suite, and scored ESCAPED instead of REFUSED.
+ck "userspace-dp src path -> rust (#19573)" "rust" \
+	"$(mutation_lang_of userspace-dp/src/afxdp/frame.rs)"
+ck "./userspace-dp src path -> rust (#19573)" "rust" \
+	"$(mutation_lang_of ./userspace-dp/src/afxdp/frame.rs)"
+ck "././userspace-dp//src/./main.rs -> rust (#19573)" "rust" \
+	"$(mutation_lang_of ././userspace-dp//src/./main.rs)"
+ck "userspace-dp/src/../src/main.rs -> rust (#19573)" "rust" \
+	"$(mutation_lang_of userspace-dp/src/../src/main.rs)"
+ck "userspace-dp tests path -> rust (#19573)" "rust" \
+	"$(mutation_lang_of userspace-dp/tests/heartbeat_failclosed_doc_guard.rs)"
+ck "userspace-dp build.rs -> rust (#19573)" "rust" \
+	"$(mutation_lang_of userspace-dp/build.rs)"
+ck "userspace-dp build_support helper -> rust (#19573)" "rust" \
+	"$(mutation_lang_of userspace-dp/build_support/libversions.rs)"
+
+# `userspace-dp/benches/*.rs` is only `cargo check --benches` in Leg 0 (never
+# executed), so runtime mutations cannot be killed and must fail closed as
+# `rust-bench` -> REFUSED.
+ck "userspace-dp benches path -> rust-bench (#19573)" "rust-bench" \
+	"$(mutation_lang_of userspace-dp/benches/snat_allocator.rs)"
+ck "./userspace-dp/benches/snat_allocator.rs -> rust-bench (#19573)" "rust-bench" \
+	"$(mutation_lang_of ./userspace-dp/benches/snat_allocator.rs)"
+
+# Separate Aya eBPF crate `userspace-xdp/` fails closed as `rust-xdp` (both
+# `lib.rs` and helper modules like `wg_classify.rs` / `ipv6_ext_walk.rs`, since
+# `make test-rust` never compiles the BPF crate or verifies userspace_xdp_bpfel.o).
+ck "userspace-xdp/src/lib.rs -> rust-xdp (#19573)" "rust-xdp" \
+	"$(mutation_lang_of userspace-xdp/src/lib.rs)"
+ck "./userspace-xdp/src/lib.rs -> rust-xdp (#19573)" "rust-xdp" \
+	"$(mutation_lang_of ./userspace-xdp/src/lib.rs)"
+ck "userspace-xdp//src/./lib.rs -> rust-xdp (#19573)" "rust-xdp" \
+	"$(mutation_lang_of userspace-xdp//src/./lib.rs)"
+ck "userspace-dp/../userspace-xdp/src/lib.rs cannot bypass into rust (#19573)" "rust-xdp" \
+	"$(mutation_lang_of userspace-dp/../userspace-xdp/src/lib.rs)"
+ck "userspace-xdp/src/wg_classify.rs helper fails closed as rust-xdp (#19573)" "rust-xdp" \
+	"$(mutation_lang_of userspace-xdp/src/wg_classify.rs)"
+ck "userspace-xdp/src/ipv6_ext_walk.rs helper fails closed as rust-xdp (#19573)" "rust-xdp" \
+	"$(mutation_lang_of userspace-xdp/src/ipv6_ext_walk.rs)"
+
+# Standalone `.rs` crates and non-compiled targets outside `userspace-dp`.
+ck "test/xsk-repro/main.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of test/xsk-repro/main.rs)"
+ck "./test/xsk-repro/main.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of ./test/xsk-repro/main.rs)"
+ck "test/incus/newflow-gen/src/main.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of test/incus/newflow-gen/src/main.rs)"
+ck "test/incus/cold-path-flooder/src/main.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of test/incus/cold-path-flooder/src/main.rs)"
+ck "docs/log/*.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of docs/log/9629-red-2026-09-17/red-input-coordinator-tests.rs)"
+ck "userspace-dp/target/*.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of userspace-dp/target/debug/build/x/out/gen.rs)"
+ck "userspace-dp/examples/*.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of userspace-dp/examples/demo.rs)"
+ck "userspace-dp/../test/xsk-repro/main.rs -> rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_lang_of userspace-dp/../test/xsk-repro/main.rs)"
+
+# Path escapes, absolute paths, directory-form paths (/, /., /..), empty paths
+# fail closed as unknown.
+ck "../userspace-dp/src/main.rs escapes repo root -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of ../userspace-dp/src/main.rs)"
+ck "userspace-dp/../../userspace-dp/src/main.rs escapes repo root -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of userspace-dp/../../userspace-dp/src/main.rs)"
+ck "/userspace-dp/src/main.rs absolute path -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of /userspace-dp/src/main.rs)"
+ck "userspace-dp/src/main.rs/ trailing slash -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of userspace-dp/src/main.rs/)"
+ck "userspace-dp/src/main.rs/. trailing dot -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of userspace-dp/src/main.rs/.)"
+ck "userspace-dp/src/main.rs/x/.. trailing dotdot -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of userspace-dp/src/main.rs/x/..)"
+ck "bare . -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of .)"
+ck "bare .. -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of ..)"
+ck "empty path -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of "")"
+ck "../outside.go escapes repo root -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of ../outside.go)"
+ck "/etc/outside.go absolute path -> unknown (#19573)" "unknown" \
+	"$(mutation_lang_of /etc/outside.go)"
+
+# Go path normalization and Go-ignored directories/files.
+ck "./pkg/natshow/source.go -> go (#19573)" "go" \
+	"$(mutation_lang_of ./pkg/natshow/source.go)"
+ck "pkg/demo/testdata/fixture.go -> go-ignored (#19573)" "go-ignored" \
+	"$(mutation_lang_of pkg/demo/testdata/fixture.go)"
+ck "pkg/demo/_ignored.go -> go-ignored (#19573)" "go-ignored" \
+	"$(mutation_lang_of pkg/demo/_ignored.go)"
+ck "pkg/demo/.hidden.go -> go-ignored (#19573)" "go-ignored" \
+	"$(mutation_lang_of pkg/demo/.hidden.go)"
+ck "vendor/example.com/a/a.go -> go-ignored (#19573)" "go-ignored" \
+	"$(mutation_lang_of vendor/example.com/a/a.go)"
+
+# Refusal gate predicates on the new compile-unit classes.
+mutation_can_score "$(mutation_langs_of userspace-dp/src/afxdp/frame.rs)" "go rust" && r=0 || r=1
+ck "userspace-dp/src/afxdp/frame.rs is scorable by go+rust (#19573)" "0" "$r"
+mutation_can_score "$(mutation_langs_of userspace-dp/benches/snat_allocator.rs)" "go rust" && r=0 || r=1
+ck "userspace-dp/benches/snat_allocator.rs is NOT scorable by go+rust (#19573)" "1" "$r"
+ck "userspace-dp/benches/snat_allocator.rs uncovered gate is rust-bench (#19573)" "rust-bench" \
+	"$(mutation_uncovered "$(mutation_langs_of userspace-dp/benches/snat_allocator.rs)" "go rust")"
+mutation_can_score "$(mutation_langs_of userspace-xdp/src/lib.rs)" "go rust" && r=0 || r=1
+ck "userspace-xdp/src/lib.rs is NOT scorable by go+rust (#19573)" "1" "$r"
+ck "userspace-xdp/src/lib.rs uncovered gate is rust-xdp (#19573)" "rust-xdp" \
+	"$(mutation_uncovered "$(mutation_langs_of userspace-xdp/src/lib.rs)" "go rust")"
+mutation_can_score "$(mutation_langs_of test/xsk-repro/main.rs)" "go rust" && r=0 || r=1
+ck "test/xsk-repro/main.rs is NOT scorable by go+rust (#19573)" "1" "$r"
+ck "test/xsk-repro/main.rs uncovered gate is rust-standalone (#19573)" "rust-standalone" \
+	"$(mutation_uncovered "$(mutation_langs_of test/xsk-repro/main.rs)" "go rust")"
+mixed_langs="$(mutation_langs_of userspace-dp/src/main.rs userspace-xdp/src/lib.rs | tr '\n' ' ')"
+mutation_can_score "$mixed_langs" "go rust" && r=0 || r=1
+ck "mixed userspace-dp + userspace-xdp cell is NOT scorable (#19573)" "1" "$r"
+ck "mixed cell names rust-xdp as uncovered (#19573)" "rust-xdp" \
+	"$(mutation_uncovered "$mixed_langs" "go rust")"
+mutation_can_score "" "go rust" && r=0 || r=1
+ck "empty lang set fails closed in mutation_can_score (#19573)" "1" "$r"
+ck "mutation_score_log refuses rust-bench directly (#19573)" \
+	"no 0 0 REFUSED(no gate covers this language)" \
+	"$(mutation_score_log rust-bench /dev/null yes)"
+ck "mutation_score_log refuses rust-xdp directly (#19573)" \
+	"no 0 0 REFUSED(no gate covers this language)" \
+	"$(mutation_score_log rust-xdp /dev/null yes)"
+ck "mutation_score_log refuses rust-standalone directly (#19573)" \
+	"no 0 0 REFUSED(no gate covers this language)" \
+	"$(mutation_score_log rust-standalone /dev/null yes)"
+
+echo "== end-to-end hermetic mutate.sh Rust path refusal (#19573) =="
+# Full end-to-end mock run of scripts/mutate.sh proving:
+#   1. userspace-xdp/src/lib.rs (bare, ./, and userspace-dp/../ bypass),
+#      userspace-xdp/src/wg_classify.rs, and standalone crates
+#      (test/xsk-repro/main.rs, test/incus/newflow-gen/src/main.rs,
+#      test/incus/cold-path-flooder/src/main.rs) all score REFUSED with ZERO
+#      `make test-rust` invocations and zero file modifications;
+#   2. userspace-dp/src/afxdp/frame.rs (bare and ./) still runs `make test-rust`,
+#      mutates cleanly, scores KILLED, and restores byte-identically;
+#   3. an unsupported MUTATE_GATES value (e.g. `go rust rust-xdp`) fails closed
+#      at startup with exit 2.
+r19573_dir="$W/e2e-19573"
+r19573_repo="$r19573_dir/repo"
+r19573_orig="$r19573_dir/orig"
+r19573_bin="$r19573_dir/bin"
+mkdir -p \
+	"$r19573_repo/userspace-dp/src/afxdp" \
+	"$r19573_repo/userspace-dp/benches" \
+	"$r19573_repo/userspace-xdp/src" \
+	"$r19573_repo/test/xsk-repro" \
+	"$r19573_repo/test/incus/newflow-gen/src" \
+	"$r19573_repo/test/incus/cold-path-flooder/src" \
+	"$r19573_orig/userspace-dp/src/afxdp" \
+	"$r19573_orig/userspace-dp/benches" \
+	"$r19573_orig/userspace-xdp/src" \
+	"$r19573_orig/test/xsk-repro" \
+	"$r19573_orig/test/incus/newflow-gen/src" \
+	"$r19573_orig/test/incus/cold-path-flooder/src" \
+	"$r19573_bin" "$r19573_dir/work"
+
+cat > "$r19573_repo/userspace-dp/src/afxdp/frame.rs" <<'EOF'
+pub fn drop_invalid() -> bool {
+    true
+}
+EOF
+cat > "$r19573_repo/userspace-dp/benches/snat_allocator.rs" <<'EOF'
+fn main() { let _x = 1; }
+EOF
+cat > "$r19573_repo/userspace-xdp/src/lib.rs" <<'EOF'
+pub fn drop_degraded_transit() -> u32 {
+    1 // XDP_DROP
+}
+EOF
+cat > "$r19573_repo/userspace-xdp/src/wg_classify.rs" <<'EOF'
+pub fn is_wg_data() -> bool {
+    true
+}
+EOF
+cat > "$r19573_repo/test/xsk-repro/main.rs" <<'EOF'
+fn main() { let _x = 1; }
+EOF
+cat > "$r19573_repo/test/incus/newflow-gen/src/main.rs" <<'EOF'
+fn main() { let _x = 1; }
+EOF
+cat > "$r19573_repo/test/incus/cold-path-flooder/src/main.rs" <<'EOF'
+fn main() { let _x = 1; }
+EOF
+
+for f in \
+	userspace-dp/src/afxdp/frame.rs \
+	userspace-dp/benches/snat_allocator.rs \
+	userspace-xdp/src/lib.rs \
+	userspace-xdp/src/wg_classify.rs \
+	test/xsk-repro/main.rs \
+	test/incus/newflow-gen/src/main.rs \
+	test/incus/cold-path-flooder/src/main.rs; do
+	cp "$r19573_repo/$f" "$r19573_orig/$f"
+done
+
+cat > "$r19573_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-C" ]; then
+	repo="$2"
+	shift 2
+else
+	repo="."
+fi
+case "${1:-}" in
+status)
+	exit 0
+	;;
+diff)
+	file="${*: -1}"
+	cmp -s "$repo/$file" "$E2E_ORIG_DIR/$file"
+	exit $?
+	;;
+*)
+	exit 1
+	;;
+esac
+EOF
+chmod +x "$r19573_bin/git"
+
+# Mock `make`: records every call; models real `make test-rust` by compiling
+# ONLY `userspace-dp/src/afxdp/frame.rs` (passing cleanly whenever that file is
+# unchanged, which is why unrefused `userspace-xdp` cells used to score ESCAPED).
+cat > "$r19573_bin/make" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> "$E2E_DIR/make.calls"
+if cmp -s "userspace-dp/src/afxdp/frame.rs" "$E2E_ORIG_DIR/userspace-dp/src/afxdp/frame.rs"; then
+	echo "running 2 tests"
+	echo "test afxdp::frame::tests::drop_invalid_true ... ok"
+	echo "test afxdp::frame::tests::other ... ok"
+	echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+	exit 0
+fi
+echo "running 2 tests"
+echo "test afxdp::frame::tests::drop_invalid_true ... FAILED"
+echo "test afxdp::frame::tests::other ... ok"
+echo "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+echo "error: test failed, to rerun pass \`--bin xpf-userspace-dp\`"
+exit 1
+EOF
+chmod +x "$r19573_bin/make"
+
+# First, an XDP-only spec must invoke `make` ZERO times and score REFUSED.
+printf 'XDP-only\tuserspace-xdp/src/lib.rs\t1 // XDP_DROP\t2 // XDP_PASS\n' \
+	> "$r19573_dir/xdp-only.tsv"
+rm -f "$r19573_dir/make.calls"
+PATH="$r19573_bin:$PATH" \
+	REPO="$r19573_repo" \
+	MUTATE_WORKDIR="$r19573_dir/work" \
+	GOTESTJSON_LOG="$r19573_dir/gotest.json" \
+	E2E_DIR="$r19573_dir" \
+	E2E_ORIG_DIR="$r19573_orig" \
+	bash "$here/mutate.sh" "$r19573_dir/xdp-only.tsv" "$r19573_dir/xdp-only-out.tsv" \
+	> "$r19573_dir/xdp-only.stdout" 2>&1
+r19573_rc=$?
+ck "e2e XDP-only mutate.sh exits 0 (#19573)" "0" "$r19573_rc"
+ck "e2e XDP-only spec invokes make ZERO times (#19573)" "0" \
+	"$([ -f "$r19573_dir/make.calls" ] && wc -l < "$r19573_dir/make.calls" | tr -d ' ' || echo 0)"
+ck "e2e XDP-only spec scores REFUSED(no gate covers: rust-xdp) (#19573)" \
+	"XDP-only=REFUSED(no gate covers: rust-xdp)" \
+	"$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$r19573_dir/xdp-only-out.tsv")"
+
+# Second, mixed batch covering all refused Rust classes + two scorable dp cells.
+{
+	printf '# rust path refusal e2e spec (#19573)\n'
+	printf 'DP-bench\tuserspace-dp/benches/snat_allocator.rs\t1\t2\n'
+	printf 'XDP-lib\tuserspace-xdp/src/lib.rs\t1 // XDP_DROP\t2 // XDP_PASS\n'
+	printf 'XDP-lib-dot\t./userspace-xdp/src/lib.rs\t1 // XDP_DROP\t2 // XDP_PASS\n'
+	printf 'XDP-lib-dotdot\tuserspace-dp/../userspace-xdp/src/lib.rs\t1 // XDP_DROP\t2 // XDP_PASS\n'
+	printf 'XDP-helper\tuserspace-xdp/src/wg_classify.rs\ttrue\tfalse\n'
+	printf 'Standalone-xsk\ttest/xsk-repro/main.rs\t1\t2\n'
+	printf 'Standalone-newflow\ttest/incus/newflow-gen/src/main.rs\t1\t2\n'
+	printf 'Standalone-flooder\ttest/incus/cold-path-flooder/src/main.rs\t1\t2\n'
+	printf 'DP-frame\tuserspace-dp/src/afxdp/frame.rs\ttrue\tfalse\n'
+	printf 'DP-frame-dot\t./userspace-dp/src/afxdp/frame.rs\ttrue\tfalse\n'
+} > "$r19573_dir/mixed.tsv"
+rm -f "$r19573_dir/make.calls"
+PATH="$r19573_bin:$PATH" \
+	REPO="$r19573_repo" \
+	MUTATE_WORKDIR="$r19573_dir/work" \
+	GOTESTJSON_LOG="$r19573_dir/gotest.json" \
+	E2E_DIR="$r19573_dir" \
+	E2E_ORIG_DIR="$r19573_orig" \
+	bash "$here/mutate.sh" "$r19573_dir/mixed.tsv" "$r19573_dir/mixed-out.tsv" \
+	> "$r19573_dir/mixed.stdout" 2>&1
+r19573_rc=$?
+ck "e2e mixed Rust refusal mutate.sh exits 0 (#19573)" "0" "$r19573_rc"
+ck "e2e mixed batch invokes make test-rust ONLY for the 2 userspace-dp cells (#19573)" "2" \
+	"$([ -f "$r19573_dir/make.calls" ] && wc -l < "$r19573_dir/make.calls" | tr -d ' ' || echo 0)"
+r19573_verdicts="$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$r19573_dir/mixed-out.tsv")"
+want_r19573_verdicts="$(cat <<'EOF'
+DP-bench=REFUSED(no gate covers: rust-bench)
+XDP-lib=REFUSED(no gate covers: rust-xdp)
+XDP-lib-dot=REFUSED(no gate covers: rust-xdp)
+XDP-lib-dotdot=REFUSED(no gate covers: rust-xdp)
+XDP-helper=REFUSED(no gate covers: rust-xdp)
+Standalone-xsk=REFUSED(no gate covers: rust-standalone)
+Standalone-newflow=REFUSED(no gate covers: rust-standalone)
+Standalone-flooder=REFUSED(no gate covers: rust-standalone)
+DP-frame=KILLED
+DP-frame-dot=KILLED
+EOF
+)"
+ck "e2e mixed Rust batch scores REFUSED on non-dp/bench crates and KILLED on userspace-dp (#19573)" \
+	"$want_r19573_verdicts" "$r19573_verdicts"
+grep -q 'escaped=0 void_or_refused=8 killed_wrong_msg=0' "$r19573_dir/mixed.stdout" && r=0 || r=1
+ck "e2e mixed Rust batch summary reports 0 escapes and 8 refused (#19573)" "0" "$r"
+for f in userspace-dp/src/afxdp/frame.rs userspace-dp/benches/snat_allocator.rs userspace-xdp/src/lib.rs; do
+	cmp -s "$r19573_repo/$f" "$r19573_orig/$f" && r=0 || r=1
+	ck "e2e $f remains byte-identical after batch (#19573)" "0" "$r"
+done
+
+# Third, MUTATE_GATES validation: valid subsets/ordering/whitespace work;
+# empty, whitespace-only, glob-bearing, and unimplemented gates fail closed (exit 2).
+printf 'DP-frame\tuserspace-dp/src/afxdp/frame.rs\ttrue\tfalse\n' > "$r19573_dir/dp-only.tsv"
+for valid_gates in "go" "rust" "rust go" "  rust   go  "; do
+	rm -f "$r19573_dir/make.calls"
+	PATH="$r19573_bin:$PATH" \
+		REPO="$r19573_repo" \
+		MUTATE_GATES="$valid_gates" \
+		MUTATE_WORKDIR="$r19573_dir/work" \
+		GOTESTJSON_LOG="$r19573_dir/gotest.json" \
+		E2E_DIR="$r19573_dir" \
+		E2E_ORIG_DIR="$r19573_orig" \
+		bash "$here/mutate.sh" "$r19573_dir/dp-only.tsv" "$r19573_dir/valid-gate-out.tsv" \
+		> "$r19573_dir/valid-gate.stdout" 2>&1
+	vg_rc=$?
+	ck "e2e valid MUTATE_GATES='$valid_gates' exits 0 (#19573)" "0" "$vg_rc"
+	if [ "$valid_gates" = "go" ]; then
+		ck "e2e MUTATE_GATES='go' refuses rust cell (#19573)" \
+			"DP-frame=REFUSED(no gate covers: rust)" \
+			"$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$r19573_dir/valid-gate-out.tsv")"
+	else
+		ck "e2e MUTATE_GATES='$valid_gates' runs and kills dp cell (#19573)" \
+			"DP-frame=KILLED" \
+			"$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$r19573_dir/valid-gate-out.tsv")"
+	fi
+done
+
+for bad_spec in \
+	"|MUTATE_GATES must name at least one gate" \
+	"   |MUTATE_GATES must name at least one gate" \
+	"*|unsupported gate in MUTATE_GATES: \*" \
+	"go rust rust-xdp|unsupported gate in MUTATE_GATES: rust-xdp"; do
+	bad_gates="${bad_spec%%|*}"
+	bad_pat="${bad_spec#*|}"
+	rm -f "$r19573_dir/make.calls"
+	PATH="$r19573_bin:$PATH" \
+		REPO="$r19573_repo" \
+		MUTATE_GATES="$bad_gates" \
+		MUTATE_WORKDIR="$r19573_dir/work" \
+		GOTESTJSON_LOG="$r19573_dir/gotest.json" \
+		E2E_DIR="$r19573_dir" \
+		E2E_ORIG_DIR="$r19573_orig" \
+		bash "$here/mutate.sh" "$r19573_dir/dp-only.tsv" "$r19573_dir/bad-gate-out.tsv" \
+		> "$r19573_dir/bad-gate.stdout" 2>&1
+	r19573_bad_rc=$?
+	ck "e2e invalid MUTATE_GATES='$bad_gates' fails closed with exit 2 (#19573)" "2" "$r19573_bad_rc"
+	grep -qE "$bad_pat" "$r19573_dir/bad-gate.stdout" && r=0 || r=1
+	ck "e2e invalid MUTATE_GATES='$bad_gates' emits diagnostic (#19573)" "0" "$r"
+	ck "e2e invalid MUTATE_GATES='$bad_gates' invokes make ZERO times (#19573)" "0" \
+		"$([ -f "$r19573_dir/make.calls" ] && wc -l < "$r19573_dir/make.calls" | tr -d ' ' || echo 0)"
+done
+
+# Fourth, real-git pre-flight #9158 checks:
+#   (a) a dirty refused target (`userspace-xdp/src/lib.rs`) in a mixed spec must
+#       NOT abort clean scorable `userspace-dp` cells;
+#   (b) an out-of-repo refused path (`../outside.go`) in a mixed spec must NOT
+#       cause `git status` to exit 128 and silently disable #9158 on a dirty
+#       scorable target;
+#   (c) a non-git REPO where `git status` fails must fail closed with exit 2.
+pf_dir="$W/e2e-19573-preflight"
+pf_repo="$pf_dir/repo"
+pf_bin="$pf_dir/bin"
+pf_nongit="$pf_dir/nongit"
+mkdir -p \
+	"$pf_repo/userspace-dp/src/afxdp" \
+	"$pf_repo/userspace-xdp/src" \
+	"$pf_nongit/userspace-dp/src/afxdp" \
+	"$pf_bin" "$pf_dir/work"
+
+cp "$r19573_orig/userspace-dp/src/afxdp/frame.rs" "$pf_repo/userspace-dp/src/afxdp/frame.rs"
+cp "$r19573_orig/userspace-xdp/src/lib.rs" "$pf_repo/userspace-xdp/src/lib.rs"
+cp "$r19573_orig/userspace-dp/src/afxdp/frame.rs" "$pf_nongit/userspace-dp/src/afxdp/frame.rs"
+cp "$r19573_bin/make" "$pf_bin/make"
+
+git -C "$pf_repo" init -q
+git -C "$pf_repo" config user.name "mutate-selftest"
+git -C "$pf_repo" config user.email "mutate-selftest@example.invalid"
+git -C "$pf_repo" add userspace-dp/src/afxdp/frame.rs userspace-xdp/src/lib.rs
+git -C "$pf_repo" commit -q -m "base"
+
+# (a) Dirty uncovered userspace-xdp/src/lib.rs + clean scorable userspace-dp cell.
+printf '// uncommitted xdp edit\n' >> "$pf_repo/userspace-xdp/src/lib.rs"
+cp "$pf_repo/userspace-xdp/src/lib.rs" "$pf_dir/xdp-dirty.expected"
+{
+	printf 'XDP-dirty\tuserspace-xdp/src/lib.rs\t1 // XDP_DROP\t2 // XDP_PASS\n'
+	printf 'DP-clean\tuserspace-dp/src/afxdp/frame.rs\ttrue\tfalse\n'
+} > "$pf_dir/dirty-xdp-mixed.tsv"
+rm -f "$pf_dir/make.calls"
+PATH="$pf_bin:$PATH" \
+	REPO="$pf_repo" \
+	MUTATE_WORKDIR="$pf_dir/work" \
+	GOTESTJSON_LOG="$pf_dir/gotest.json" \
+	E2E_DIR="$pf_dir" \
+	E2E_ORIG_DIR="$r19573_orig" \
+	bash "$here/mutate.sh" "$pf_dir/dirty-xdp-mixed.tsv" "$pf_dir/dirty-xdp-out.tsv" \
+	> "$pf_dir/dirty-xdp.stdout" 2>&1
+pf_a_rc=$?
+ck "e2e preflight ignores dirty refused userspace-xdp target and exits 0 (#19573)" "0" "$pf_a_rc"
+ck "e2e preflight runs make once for clean userspace-dp cell despite dirty xdp file (#19573)" "1" \
+	"$([ -f "$pf_dir/make.calls" ] && wc -l < "$pf_dir/make.calls" | tr -d ' ' || echo 0)"
+ck "e2e preflight dirty-xdp mixed verdicts (#19573)" \
+	$'XDP-dirty=REFUSED(no gate covers: rust-xdp)\nDP-clean=KILLED' \
+	"$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$pf_dir/dirty-xdp-out.tsv")"
+cmp -s "$pf_repo/userspace-xdp/src/lib.rs" "$pf_dir/xdp-dirty.expected" && r=0 || r=1
+ck "e2e dirty refused userspace-xdp file is never overwritten (#19573)" "0" "$r"
+
+# (b) Out-of-repo ../outside.go + dirty scorable userspace-dp/src/afxdp/frame.rs.
+printf '// uncommitted dp edit\n' >> "$pf_repo/userspace-dp/src/afxdp/frame.rs"
+{
+	printf 'Out-of-repo\t../outside.go\told\tnew\n'
+	printf 'DP-dirty\tuserspace-dp/src/afxdp/frame.rs\ttrue\tfalse\n'
+} > "$pf_dir/outside-plus-dirty-dp.tsv"
+rm -f "$pf_dir/make.calls"
+PATH="$pf_bin:$PATH" \
+	REPO="$pf_repo" \
+	MUTATE_WORKDIR="$pf_dir/work" \
+	GOTESTJSON_LOG="$pf_dir/gotest.json" \
+	E2E_DIR="$pf_dir" \
+	E2E_ORIG_DIR="$r19573_orig" \
+	bash "$here/mutate.sh" "$pf_dir/outside-plus-dirty-dp.tsv" "$pf_dir/outside-dirty-out.tsv" \
+	> "$pf_dir/outside-dirty.stdout" 2>&1
+pf_b_rc=$?
+ck "e2e out-of-repo row does NOT disable #9158 dirty check on scorable dp target (#19573)" "2" "$pf_b_rc"
+grep -q 'REFUSING - these mutation targets have uncommitted changes' "$pf_dir/outside-dirty.stdout" && r=0 || r=1
+ck "e2e out-of-repo + dirty dp reports #9158 dirty-target refusal (#19573)" "0" "$r"
+ck "e2e out-of-repo + dirty dp invokes make ZERO times (#19573)" "0" \
+	"$([ -f "$pf_dir/make.calls" ] && wc -l < "$pf_dir/make.calls" | tr -d ' ' || echo 0)"
+
+# (c) Non-git REPO with scorable cell fails closed when git status errors.
+rm -f "$pf_dir/make.calls"
+GIT_CEILING_DIRECTORIES="$pf_dir" \
+	PATH="$pf_bin:$PATH" \
+	REPO="$pf_nongit" \
+	MUTATE_WORKDIR="$pf_dir/work" \
+	GOTESTJSON_LOG="$pf_dir/gotest.json" \
+	E2E_DIR="$pf_dir" \
+	E2E_ORIG_DIR="$r19573_orig" \
+	bash "$here/mutate.sh" "$r19573_dir/dp-only.tsv" "$pf_dir/nongit-out.tsv" \
+	> "$pf_dir/nongit.stdout" 2>&1
+pf_c_rc=$?
+ck "e2e preflight fails closed (exit 2) when git status fails (#19573)" "2" "$pf_c_rc"
+grep -q 'FATAL - pre-flight git status failed' "$pf_dir/nongit.stdout" && r=0 || r=1
+ck "e2e preflight git-status failure emits FATAL diagnostic (#19573)" "0" "$r"
+ck "e2e preflight git-status failure invokes make ZERO times (#19573)" "0" \
+	"$([ -f "$pf_dir/make.calls" ] && wc -l < "$pf_dir/make.calls" | tr -d ' ' || echo 0)"
+
 echo
 if [ "$fails" -eq 0 ]; then
 	echo "mutate-selftest: all checks passed"

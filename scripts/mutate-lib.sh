@@ -49,7 +49,6 @@
 #          "something failed" -- see mutation_go_failed_names_json and
 #          mutation_verdict_for_target.
 
-# mutation_lang_of FILE -> go|rust|unknown
 # #9158: REFUSE to mutate a file that has uncommitted changes.
 #
 # THE FAILURE THIS PREVENTS, measured. A mutation driver rewrites the file under
@@ -167,11 +166,122 @@ mutation_spec_files() {
 	: "$label" "$old" "$new" "$target" "$expect"
 }
 
+# mutation_norm_path PATH -> normalized repo-relative path (rc=0), or rc=1 if
+# empty, absolute, directory-form (trailing `/`, `/.`, `/..`), or escaping the
+# repository root via `..`.
+mutation_norm_path() {
+	local rest="${1-}" seg depth=0 out="" i
+	local -a stack=()
+
+	case "$rest" in
+	""|/*|*/|.|..|*/.|*/..) return 1 ;;
+	esac
+
+	while [ -n "$rest" ]; do
+		if [[ "$rest" == */* ]]; then
+			seg="${rest%%/*}"
+			rest="${rest#*/}"
+		else
+			seg="$rest"
+			rest=""
+		fi
+		case "$seg" in
+		""|.)
+			continue
+			;;
+		..)
+			if [ "$depth" -eq 0 ]; then
+				return 1
+			fi
+			depth=$((depth - 1))
+			unset 'stack[depth]'
+			;;
+		*)
+			stack[depth]="$seg"
+			depth=$((depth + 1))
+			;;
+		esac
+	done
+
+	[ "$depth" -eq 0 ] && return 1
+	out="${stack[0]}"
+	for ((i = 1; i < depth; i++)); do
+		out="$out/${stack[i]}"
+	done
+	printf '%s\n' "$out"
+}
+
+# mutation_lang_of FILE -> go|go-ignored|rust|rust-bench|rust-xdp|rust-standalone|unknown
+#
+# #19573: Classify files by normalized repo-relative path and build-gate
+# compile-unit membership, NOT bare file extension.
+#
+# `gate_rust` runs `make test-rust`, whose prerequisites (`lint-rust-baseline`,
+# `check-userspace-dt-needed`) and test legs (`--release --bins --tests`,
+# debug-leg, `debug-log`) compile and execute `--manifest-path
+# userspace-dp/Cargo.toml` exclusively (Leg 0 only runs `cargo check --benches`
+# and never executes bench bodies). Keying on bare `*.rs` let mutations to
+# uncompiled crates (`userspace-xdp/src/lib.rs`, `test/xsk-repro/main.rs`,
+# `test/incus/newflow-gen/src/main.rs`,
+# `test/incus/cold-path-flooder/src/main.rs`) pass the refusal gate, execute an
+# unchanged `userspace-dp` test suite, and score `ESCAPED` instead of `REFUSED`.
+#
+# Compile-unit classes after lexical repo-relative path normalization:
+#   - `rust`: `.rs` sources compiled and tested by `userspace-dp/Cargo.toml`
+#     (`userspace-dp/build.rs`, `userspace-dp/build_support/*.rs`,
+#     `userspace-dp/src/*.rs`, `userspace-dp/tests/*.rs`).
+#   - `rust-bench` (uncovered -> REFUSED): `userspace-dp/benches/*.rs`.
+#     `make test-rust` Leg 0 only runs `cargo check --benches` (benches are
+#     never executed), so any compiling runtime mutation in a bench cannot be
+#     killed and would falsely score `ESCAPED`.
+#   - `rust-xdp` (uncovered -> REFUSED): every `.rs` file under `userspace-xdp/`
+#     (both `userspace-xdp/src/lib.rs` and `userspace-xdp/src/<helper>.rs`).
+#     `userspace-xdp` is a separate `bpfel-unknown-none` Aya eBPF crate built
+#     only via `make generate` (`pkg/dataplane/build-userspace-xdp.sh`) and
+#     verified by `make test-shim-run`; even helper modules `#[path]`-included
+#     into host-side `userspace-dp` unit tests are never compiled as BPF or
+#     verified by `make test-rust`, and failing closed for the whole crate
+#     avoids static-list drift or failing open on unincluded `userspace-xdp/`
+#     files.
+#   - `rust-standalone` (uncovered -> REFUSED): any other `.rs` file outside
+#     `userspace-dp`'s tested targets (`test/xsk-repro/main.rs`,
+#     `test/incus/*/src/main.rs`, `userspace-dp/target/*`,
+#     `userspace-dp/examples/*`, `docs/log/*.rs`, etc.).
+#   - `go`: root-module `.go` files covered by `make test-go` (`go test ./...`),
+#     excluding Go-ignored path segments (`testdata/`, `vendor/`, leading `_`
+#     or `.`, which map to `go-ignored` -> REFUSED).
+#   - `unknown` (uncovered -> REFUSED): non-Go/Rust files, empty paths,
+#     absolute paths, directory-form paths (trailing `/`, `/.`, `/..`), or
+#     `..` escapes above repo root.
 mutation_lang_of() {
-	case "$1" in
-	*.go) printf 'go\n' ;;
-	*.rs) printf 'rust\n' ;;
-	*) printf 'unknown\n' ;;
+	local norm
+	norm="$(mutation_norm_path "${1-}")" || { printf 'unknown\n'; return; }
+	case "$norm" in
+	*.go)
+		case "$norm" in
+		testdata/*|*/testdata/*|vendor/*|*/vendor/*|_*|*/_*|.*|*/.*)
+			printf 'go-ignored\n'
+			;;
+		*)
+			printf 'go\n'
+			;;
+		esac
+		;;
+	userspace-dp/build.rs|userspace-dp/build_support/*.rs|userspace-dp/src/*.rs|userspace-dp/tests/*.rs)
+		printf 'rust\n'
+		;;
+	userspace-dp/benches/*.rs)
+		printf 'rust-bench\n'
+		;;
+	userspace-xdp/*.rs)
+		printf 'rust-xdp\n'
+		;;
+	*.rs)
+		printf 'rust-standalone\n'
+		;;
+	*)
+		printf 'unknown\n'
+		;;
 	esac
 }
 
@@ -183,19 +293,22 @@ mutation_langs_of() {
 
 # mutation_can_score "LANGS" "CONFIGURED" -> 0 if every language in LANGS has a
 # configured gate, 1 otherwise. Both arguments are whitespace-separated sets.
+# An empty LANGS set fails closed (returns 1).
 #
 # This is the refusal gate. It answers "could the gates I am about to run have
 # observed this mutation at all", which is a different question from "did any
 # test fail".
 mutation_can_score() {
-	local langs="$1" configured="$2" l c found
+	local langs="$1" configured="$2" l c found seen=0
 	for l in $langs; do
+		seen=1
 		found=0
 		for c in $configured; do
 			[ "$l" = "$c" ] && found=1 && break
 		done
 		[ "$found" = 0 ] && return 1
 	done
+	[ "$seen" -eq 0 ] && return 1
 	return 0
 }
 

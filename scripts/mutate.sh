@@ -39,9 +39,27 @@ WORK="${MUTATE_WORKDIR:-${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-mutate-$$}"
 # FAIL-count scores as an escape.
 mkdir -p "$WORK" || { echo "FATAL: cannot create WORK dir $WORK" >&2; exit 1; }
 
-# The gates this harness can run. A cell touching a language absent from this
-# list is REFUSED rather than scored -- the property the whole design exists for.
-CONFIGURED_GATES="${MUTATE_GATES:-go rust}"
+# The gates this harness can run. A cell touching a compile-unit/language
+# absent from this list is REFUSED rather than scored -- the property the whole
+# design exists for. Fail closed if MUTATE_GATES is empty, whitespace-only,
+# contains globs, or names a gate this driver does not implement (#19573).
+CONFIGURED_GATES="${MUTATE_GATES-go rust}"
+_mutate_gates=()
+IFS=$' \t\n' read -r -d '' -a _mutate_gates < <(printf '%s\0' "$CONFIGURED_GATES") || true
+if [ "${#_mutate_gates[@]}" -eq 0 ]; then
+	echo "mutate.sh: FATAL - MUTATE_GATES must name at least one gate (implemented: go rust)" >&2
+	exit 2
+fi
+for _mutate_gate in "${_mutate_gates[@]}"; do
+	case "$_mutate_gate" in
+	go|rust) ;;
+	*)
+		echo "mutate.sh: FATAL - unsupported gate in MUTATE_GATES: $_mutate_gate (implemented: go rust)" >&2
+		exit 2
+		;;
+	esac
+done
+CONFIGURED_GATES="${_mutate_gates[*]}"
 
 # #9158 PRE-FLIGHT: refuse to start when a file this spec mutates already has
 # uncommitted changes.
@@ -67,10 +85,30 @@ CONFIGURED_GATES="${MUTATE_GATES:-go rust}"
 #
 # Refusal, not a warning: the failure it prevents is a whole matrix of
 # indistinguishable results, and a warning scrolls past.
-preflight_files="$(mutation_spec_files "$SPEC")"
-if [ -n "$preflight_files" ]; then
-	# shellcheck disable=SC2086
-	preflight_status="$(git -C "$REPO" status --porcelain -- $preflight_files 2>/dev/null)"
+# #19573: check only normalized scorable targets (files the cell loop will
+# actually edit under $CONFIGURED_GATES), passed as a quoted array without word
+# splitting or globbing, and fail closed if `git status` itself fails. Passing
+# uncovered or out-of-repo refused paths to `git status` either aborts clean
+# scorable cells on an unrelated dirty refused file or makes git exit 128 with
+# empty stdout, silently disabling the #9158 dirty-target guard.
+preflight_paths=()
+while IFS= read -r _pf_raw || [ -n "$_pf_raw" ]; do
+	[ -n "$_pf_raw" ] || continue
+	_pf_langs="$(mutation_langs_of "$_pf_raw" | tr '\n' ' ')"
+	mutation_can_score "$_pf_langs" "$CONFIGURED_GATES" || continue
+	_pf_norm="$(mutation_norm_path "$_pf_raw")" || continue
+	preflight_paths+=("$_pf_norm")
+done < <(mutation_spec_files "$SPEC")
+if [ "${#preflight_paths[@]}" -gt 0 ]; then
+	_pf_dedup=()
+	while IFS= read -r _pf_item || [ -n "$_pf_item" ]; do
+		[ -n "$_pf_item" ] && _pf_dedup+=("$_pf_item")
+	done < <(printf '%s\n' "${preflight_paths[@]}" | sort -u)
+	preflight_paths=("${_pf_dedup[@]}")
+	if ! preflight_status="$(git -C "$REPO" status --porcelain -- "${preflight_paths[@]}")"; then
+		echo "mutate.sh: FATAL - pre-flight git status failed for target(s) in $REPO" >&2
+		exit 2
+	fi
 	if ! preflight_dirty="$(mutation_dirty_targets "$preflight_status")"; then
 		echo "mutate.sh: REFUSING - these mutation targets have uncommitted changes:" >&2
 		printf '%s\n' "$preflight_dirty" | sed 's/^/    /' >&2
@@ -81,7 +119,7 @@ if [ -n "$preflight_files" ]; then
 		[ "${MUTATE_ALLOW_DIRTY:-0}" = "1" ] || exit 2
 		echo "mutate.sh: MUTATE_ALLOW_DIRTY=1 set - continuing against a dirty tree" >&2
 	else
-		echo "mutate.sh: pre-flight ok - $(printf '%s\n' "$preflight_files" | wc -l) target(s) clean at HEAD"
+		echo "mutate.sh: pre-flight ok - ${#preflight_paths[@]} target(s) clean at HEAD"
 	fi
 fi
 
