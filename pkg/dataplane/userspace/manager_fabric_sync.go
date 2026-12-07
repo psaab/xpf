@@ -93,6 +93,7 @@ func (m *Manager) persistResolvedFabricsLocked(fabrics []FabricSnapshot) {
 		return
 	}
 	m.lastSnapshot.Fabrics = fabrics
+	m.publishBindingIfindexViewIfActiveLocked()
 	// #6986: shared with RegenerateNeighborSnapshot rather than duplicated.
 	// These two are the only writebacks that advance publishedSnapshot after a
 	// PARTIAL update, so any divergence between them is a bug by construction —

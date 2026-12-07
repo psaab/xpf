@@ -700,6 +700,7 @@ func (m *Manager) applyCompiledSnapshot(
 		}
 		m.pendingFullSnapshotMetadata = true
 		m.lastSnapshot = snap
+		m.publishBindingIfindexViewLocked()
 		// #9637-D1/F1-B: this success did NOT publish (pendingXSKStartup) — mark
 		// it so freshness gates (daemon hostInboundDataplaneFresh, fed via
 		// ApplyResultFromCompileResult below and through ApplyResult) treat this
@@ -799,6 +800,7 @@ func (m *Manager) applyCompiledSnapshot(
 	// #9520: a content-conflict republish moves the snapshot to a fresh generation.
 	m.adoptPublishedGenerationLocked(snap, publishSnap.Generation)
 	m.lastSnapshot = snap
+	m.publishBindingIfindexViewLocked()
 	// #5485: apply_snapshot landed and the retained authority has advanced, so
 	// the obsolete XDP/TC attachments may now be reconciled away. Placed
 	// immediately after the acceptance rather than at the tail of this function
@@ -1048,6 +1050,7 @@ func (m *Manager) publishPreparedSnapshotInternalLocked(
 				}
 				m.adoptPublishedGenerationLocked(&adopted, adopted.Generation)
 				m.lastSnapshot = &adopted
+				m.publishBindingIfindexViewLocked()
 				// The helper outcome is unknown: this retained full snapshot
 				// may already have been consumed, but it may also be unsent.
 				// Keep one-shot commit metadata available until a later
@@ -1343,6 +1346,7 @@ func (m *Manager) UpdatePolicyScheduleStateWithLatch(cfg *config.Config, activeS
 		m.bumpRetainedGenerationLocked(&next)
 		m.adoptPublishedGenerationLocked(&next, next.Generation)
 		m.lastSnapshot = &next
+		m.publishBindingIfindexViewIfActiveLocked()
 		m.rebuildNeighborIndex()
 		m.rebuildMonitoredIfindexes()
 		return nil

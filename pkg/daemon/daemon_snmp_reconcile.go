@@ -15,6 +15,7 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"github.com/psaab/xpf/pkg/config"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/snmp"
 )
 
@@ -551,10 +552,85 @@ func synthesizeRethRows(kernelRows []snmp.IfData, reths []snmpRethInfo, now time
 	return out
 }
 
+// snmpUserspaceBindingScopeSource is the lock-free userspace dataplane
+// capability queried by Daemon.buildSNMPIfData to identify AF_XDP-bound
+// physical parents and their logical children (#19458).
+type snmpUserspaceBindingScopeSource interface {
+	BindingIfindexScope() dpuserspace.BindingIfindexScope
+}
+
+var (
+	_ snmpUserspaceBindingScopeSource = (*dpuserspace.LegacyDataPlaneAdapter)(nil)
+	_ snmpUserspaceBindingScopeSource = (*dpuserspace.Manager)(nil)
+)
+
+func (d *Daemon) daemonSNMPBindingScope() dpuserspace.BindingIfindexScope {
+	if d == nil {
+		return dpuserspace.BindingIfindexScope{}
+	}
+	src, ok := d.dataplane().(snmpUserspaceBindingScopeSource)
+	if !ok {
+		return dpuserspace.BindingIfindexScope{}
+	}
+	return src.BindingIfindexScope()
+}
+
+// snmpLinkCountersUnavailable reports whether link's kernel rtnl_link_stats
+// must be suppressed in SNMP ifTable/ifXTable because link is a logical child
+// of a userspace AF_XDP-bound physical netdev (#19458).
+//
+// Under userspace AF_XDP, the native XDP shim attaches only to the parent
+// physical netdev and intercepts transit frames before Linux L2 child demux
+// (e.g., 8021q vlan_do_rcv / ipvlan / macvlan) while egress transmits directly
+// on the parent's XSK TX ring (bypassing vlan_dev_hard_start_xmit). Kernel
+// rtnl_link_stats on the child therefore see only host/slow-path traffic and
+// would falsely present an active logical unit as near-zero idle. Aligning
+// with #15656/#16646, SNMP suppresses traffic counters on those child rows
+// while keeping identity/status/speed columns alive and leaving parent
+// physical NICs, synthesized reth rows, non-AF_XDP children (e.g. fxp0
+// VLANs), and eBPF deployments untouched.
+func snmpLinkCountersUnavailable(link netlink.Link, byIndex map[int]netlink.Link, scope dpuserspace.BindingIfindexScope) bool {
+	if link == nil || len(scope.BoundParents) == 0 {
+		return false
+	}
+	attrs := link.Attrs()
+	if attrs == nil || attrs.Index <= 0 {
+		return false
+	}
+	if parentIdx, ok := scope.ChildParentByIfindex[attrs.Index]; ok && parentIdx > 0 && parentIdx != attrs.Index {
+		if _, bound := scope.BoundParents[parentIdx]; bound {
+			return true
+		}
+	}
+	if !snmpLinkInheritsParentSpeed(link) || attrs.ParentIndex <= 0 || attrs.ParentIndex == attrs.Index {
+		return false
+	}
+	const maxDepth = 8
+	cur := attrs.ParentIndex
+	for depth := 0; depth < maxDepth; depth++ {
+		if cur <= 0 || cur == attrs.Index {
+			return false
+		}
+		if _, bound := scope.BoundParents[cur]; bound {
+			return true
+		}
+		parent, ok := byIndex[cur]
+		if !ok || parent == nil || parent.Attrs() == nil || !snmpLinkInheritsParentSpeed(parent) {
+			return false
+		}
+		next := parent.Attrs().ParentIndex
+		if next <= 0 || next == cur {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
+
 // buildSNMPKernelIfData returns only kernel (netlink) rows, without
 // reth synthesis. It is the member-row source for synthesizeRethRows.
 func buildSNMPKernelIfData() []snmp.IfData {
-	return buildSNMPIfDataWith(false, snmpLastChangeTracker, nil, nil)
+	return buildSNMPIfDataWith(false, snmpLastChangeTracker, nil, nil, dpuserspace.BindingIfindexScope{})
 }
 
 // buildSNMPIfData returns the live interface table for the SNMP ifTable /
@@ -564,7 +640,7 @@ func buildSNMPKernelIfData() []snmp.IfData {
 // its own startTime-anchored tracker, bounded ethtool speed cache, and
 // daemon-scoped reth resolver (#19513, #19512).
 func buildSNMPIfData() []snmp.IfData {
-	return buildSNMPIfDataWith(true, snmpLastChangeTracker, nil, nil)
+	return buildSNMPIfDataWith(true, snmpLastChangeTracker, nil, nil, dpuserspace.BindingIfindexScope{})
 }
 
 // buildSNMPIfData returns the live interface table for this daemon's SNMP
@@ -577,10 +653,10 @@ func (d *Daemon) buildSNMPIfData(tracker *lastChangeTracker) []snmp.IfData {
 	if d != nil {
 		speedCache = d.snmpSpeedCache.Load()
 	}
-	return buildSNMPIfDataWith(true, tracker, speedCache, d.daemonSNMPRethInfos)
+	return buildSNMPIfDataWith(true, tracker, speedCache, d.daemonSNMPRethInfos, d.daemonSNMPBindingScope())
 }
 
-func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *snmpLinkSpeedCache, rethFn func() []snmpRethInfo) []snmp.IfData {
+func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *snmpLinkSpeedCache, rethFn func() []snmpRethInfo, bindingScope dpuserspace.BindingIfindexScope) []snmp.IfData {
 	if tracker == nil {
 		tracker = snmpLastChangeTracker
 	}
@@ -623,6 +699,16 @@ func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *
 			speedMbpsByIndex = readSNMPLinkSpeeds(links)
 		}
 	}
+	var linksByIndex map[int]netlink.Link
+	if len(bindingScope.BoundParents) > 0 && len(links) > 0 {
+		linksByIndex = make(map[int]netlink.Link, len(links))
+		for _, link := range links {
+			if link == nil || link.Attrs() == nil || link.Attrs().Index <= 0 {
+				continue
+			}
+			linksByIndex[link.Attrs().Index] = link
+		}
+	}
 	var result []snmp.IfData
 	for _, link := range links {
 		attrs := link.Attrs()
@@ -662,7 +748,9 @@ func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *
 			IfName:      attrs.Name,
 			IfHighSpeed: ifHighSpeed,
 		}
-		if stats != nil {
+		if snmpLinkCountersUnavailable(link, linksByIndex, bindingScope) {
+			entry.CountersUnavailable = true
+		} else if stats != nil {
 			deriveIfCounters(&entry, stats)
 		}
 		entry.LastChange = tracker.observe(attrs.Index, oper, now)

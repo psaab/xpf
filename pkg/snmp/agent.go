@@ -210,6 +210,40 @@ type IfData struct {
 	HCOutUcastPkts   uint64 // Counter64 (ifXTable.11)
 	IfHighSpeed      uint32 // Gauge32 Mbps (ifXTable.15)
 	IfAlias          string // description (ifXTable.18)
+
+	// CountersUnavailable marks rows whose kernel rtnl_link_stats do not
+	// account for dataplane-forwarded traffic and for which no per-unit
+	// counter source exists (for example, logical VLAN/IPVLAN/MACVLAN
+	// sub-interfaces of userspace AF_XDP-bound physical parents, #19458).
+	// When true, identity/status/speed columns remain served and walkable,
+	// while traffic/error/discard counter columns in ifTable and ifXTable
+	// are omitted from the MIB view (GET returns noSuchInstance in v2c/v3
+	// and noSuchName in v1; GETNEXT/GETBULK skip cleanly to the next valid
+	// instance).
+	CountersUnavailable bool
+}
+
+// isIfTableCounterColumn reports whether col is a traffic/error/discard
+// counter column in ifTable (1.3.6.1.2.1.2.2.1.<col>). Identity, type, MTU,
+// speed, admin/oper status, and ifLastChange columns return false.
+func isIfTableCounterColumn(col int) bool {
+	switch col {
+	case 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20:
+		return true
+	}
+	return false
+}
+
+// isIfXTableCounterColumn reports whether col is a traffic counter column in
+// ifXTable (1.3.6.1.2.1.31.1.1.1.<col>), including RFC 2863 HC multicast and
+// broadcast columns (8, 9, 12, 13) for future-drift safety. Identity/config
+// columns (ifName, ifHighSpeed, ifAlias) return false.
+func isIfXTableCounterColumn(col int) bool {
+	switch col {
+	case 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13:
+		return true
+	}
+	return false
 }
 
 // Agent is an SNMP v2c/v3 agent that serves the system MIB and ifTable.
@@ -903,14 +937,19 @@ func (s *ifSnapshot) mibOIDs() [][]int {
 		len(sorted)*(len(ifTableColumns)+len(ifXTableColumns)))
 	out = append(out, staticOIDs...)
 	for _, tbl := range []struct {
-		prefix []int
-		cols   []int
+		prefix       []int
+		cols         []int
+		isCounterCol func(int) bool
 	}{
-		{oidIfTablePrefix, ifTableColumns},
-		{oidIfXTablePrefix, ifXTableColumns},
+		{oidIfTablePrefix, ifTableColumns, isIfTableCounterColumn},
+		{oidIfXTablePrefix, ifXTableColumns, isIfXTableCounterColumn},
 	} {
 		for _, col := range tbl.cols {
+			counterCol := tbl.isCounterCol(col)
 			for _, iface := range sorted {
+				if counterCol && iface.CountersUnavailable {
+					continue
+				}
 				candidate := make([]int, len(tbl.prefix)+2)
 				copy(candidate, tbl.prefix)
 				candidate[len(tbl.prefix)] = col
@@ -2077,6 +2116,9 @@ func getIfTableValue(col, ifIdx int, ifaces []IfData) ([]byte, byte) {
 	if iface == nil {
 		return nil, 0
 	}
+	if iface.CountersUnavailable && isIfTableCounterColumn(col) {
+		return nil, 0
+	}
 
 	switch col {
 	case 1: // ifIndex
@@ -2133,6 +2175,9 @@ func getIfXTableValue(col, ifIdx int, ifaces []IfData) ([]byte, byte) {
 		}
 	}
 	if iface == nil {
+		return nil, 0
+	}
+	if iface.CountersUnavailable && isIfXTableCounterColumn(col) {
 		return nil, 0
 	}
 

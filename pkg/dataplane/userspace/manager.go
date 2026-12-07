@@ -410,6 +410,15 @@ type Manager struct {
 	// nowFn optionally overrides time.Now in package tests. Guarded by m.mu.
 	nowFn        func() time.Time
 	lastSnapshot *ConfigSnapshot
+	// bindingIfindexView is the immutable, atomically published projection of
+	// lastSnapshot's AF_XDP-bound physical parents and logical child -> parent
+	// mappings (#19458). SNMP ifTable/ifXTable reads this lock-free so helper
+	// control-socket round trips holding m.mu never stall SNMP polls.
+	// bindingViewCleared (guarded by m.mu) latches in Close/Teardown and clears
+	// on full apply/publish so retained-only folds (m.proc == nil) cannot
+	// resurrect torn-down AF_XDP parent bindings.
+	bindingIfindexView atomic.Pointer[BindingIfindexScope]
+	bindingViewCleared bool
 	// policySchedulerVersion identifies successful scheduled-policy snapshot
 	// publications; unchanged scheduler ticks refresh its dataplane lease.
 	policySchedulerVersion     uint64
@@ -1493,6 +1502,10 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopLocked()
+	m.clearBindingIfindexViewLocked()
+	if m.bpfShim == nil {
+		return nil
+	}
 	return m.bpfShim.Close()
 }
 func (m *Manager) Teardown() error {
@@ -1500,6 +1513,10 @@ func (m *Manager) Teardown() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopLocked()
+	m.clearBindingIfindexViewLocked()
+	if m.bpfShim == nil {
+		return nil
+	}
 	return m.bpfShim.Teardown()
 }
 

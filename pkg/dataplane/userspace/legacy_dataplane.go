@@ -75,6 +75,16 @@ func (a *LegacyDataPlaneAdapter) Manager() *Manager {
 	return a.manager
 }
 
+// BindingIfindexScope forwards the lock-free userspace AF_XDP bound-parent
+// and logical-child ifindex scope (#19458) so SNMP ifTable/ifXTable fails
+// closed on logical children whose kernel stats are bypassed by AF_XDP.
+func (a *LegacyDataPlaneAdapter) BindingIfindexScope() BindingIfindexScope {
+	if m := a.Manager(); m != nil {
+		return m.BindingIfindexScope()
+	}
+	return BindingIfindexScope{}
+}
+
 // ResolveFabricPeer forwards to the Manager's live resolver (#17044) so
 // the daemon reaches it through the published RuntimeDataPlane directly.
 func (a *LegacyDataPlaneAdapter) ResolveFabricPeer(slot int, overlayIfindex, parentIfindex int, peer string, localMAC net.HardwareAddr) FabricPeerResolution {

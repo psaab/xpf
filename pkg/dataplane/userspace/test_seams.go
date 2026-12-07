@@ -383,6 +383,7 @@ func (m *Manager) SeedInterfaceCountersStateForTest(status *ProcessStatus, snaps
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastSnapshot = snapshot
+	m.publishBindingIfindexViewLocked()
 	if status == nil {
 		m.helperStatusView.Store(nil)
 		return

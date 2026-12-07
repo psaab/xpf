@@ -109,6 +109,7 @@ func (m *Manager) adoptPublishedSnapshotLocked(next *ConfigSnapshot, pub prehash
 	m.logWgEndpointSetTransitionLocked(&pub.snap, path)
 	m.adoptPublishedGenerationLocked(next, pub.snap.Generation)
 	m.lastSnapshot = next
+	m.publishBindingIfindexViewLocked()
 	m.rebuildNeighborIndex()
 	m.rebuildMonitoredIfindexes()
 	m.publishedSnapshot = next.Generation

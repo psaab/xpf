@@ -311,6 +311,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	// the resampled-only write-back below: publishSnap.Neighbors is the
 	// publishable-only filter, not the retained set.
 	*m.lastSnapshot = retained
+	m.publishBindingIfindexViewLocked()
 	// The deferred snapshot has now landed in the helper. Commit its scheduler
 	// state only after the successful request; all failure returns above retain
 	// the prior applied/show cache.

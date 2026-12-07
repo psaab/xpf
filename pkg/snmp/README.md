@@ -628,6 +628,47 @@ Before #5050 the unicast counters were `RxPackets` / `TxPackets` verbatim,
 which folded multicast/broadcast into unicast and made a manager
 double-count when summing the class columns.
 
+### Userspace AF_XDP logical sub-interface counters (#19458)
+
+Under the userspace AF_XDP dataplane, the native XDP shim attaches only to the
+parent physical netdev and redirects transit frames to XSK RX before Linux L2
+sub-device demux (`vlan_do_rcv`, `ipvlan`, `macvlan`), while egress transmits
+directly on the parent's XSK TX ring (bypassing `vlan_dev_hard_start_xmit`).
+Because `userspace-dp` exports per-physical-queue counters rather than
+per-`(ifindex, vlan)` breakdowns, kernel `rtnl_link_stats` on logical children
+of AF_XDP-bound physical parents count only slow-path/host traffic and would
+falsely read as near-zero idle during heavy forwarding.
+
+Aligned with the `#15656`/`#16646` fail-closed doctrine
+(`userspace.Manager.ReadInterfaceCounters`), `Daemon.buildSNMPIfData` queries
+the userspace manager's lock-free `BindingIfindexScope()` and marks logical
+child rows of AF_XDP-bound parents — 802.1Q/802.1ad VLAN sub-interfaces (e.g.
+`ge-0-0-2.80` / `reth0.80`, including QinQ chains and disabled/unzoned units),
+IPVLAN overlays (e.g. `fab0`/`fab1`), MACVLAN/MACVTAP children, and any
+snapshot-recorded logical child with a distinct AF_XDP-bound parent — with
+`IfData.CountersUnavailable = true`:
+
+- **Suppressed columns:** traffic, error, and discard counter columns in
+  `ifTable` (cols 10–20: `ifInOctets`, `ifInUcastPkts`, `ifInNUcastPkts`,
+  `ifInErrors`, `ifInDiscards`, `ifInUnknownProtos`, `ifOutOctets`,
+  `ifOutUcastPkts`, `ifOutNUcastPkts`, `ifOutErrors`, `ifOutDiscards`) and
+  `ifXTable` (cols 2–7, 10–11: `ifInMulticastPkts`, `ifInBroadcastPkts`,
+  `ifOutMulticastPkts`, `ifOutBroadcastPkts`, `ifHCInOctets`,
+  `ifHCInUcastPkts`, `ifHCOutOctets`, `ifHCOutUcastPkts`) are omitted from the
+  MIB view for those rows. Direct `GET` returns `noSuchInstance` in v2c/v3
+  (`noSuchName` in v1); `GETNEXT` and `GETBULK` skip cleanly to the next
+  available instance in lexicographic order with no walk loops.
+- **Preserved columns:** identity, configuration, and status columns
+  (`ifIndex`, `ifDescr`, `ifType`, `ifMtu`, `ifSpeed`, `ifAdminStatus`,
+  `ifOperStatus`, `ifLastChange`, `ifName`, `ifHighSpeed`, `ifAlias`) remain
+  served and walkable, and `ifNumber.0` continues to count the row.
+- **Unaffected rows:** physical parent NICs (whose driver `rtnl_link_stats`
+  include XSK queues), unit-0 rows collapsed onto their physical parent,
+  bondless synthesized `reth` rows (which copy their owning physical member's
+  counters), logical children on non-AF_XDP parents (such as `fxp0` management
+  VLANs), loopback/VRF/tunnel interfaces, and eBPF deployments continue serving
+  counters normally.
+
 ### ifTable error/discard/unicast columns, ifLastChange, trap-only enable, reth rows (#15232)
 
 - ifTable now also serves cols 9 (`ifLastChange`, TimeTicks), 11/12

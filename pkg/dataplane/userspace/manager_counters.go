@@ -141,19 +141,38 @@ func (m *Manager) childBindingRow(ifindex int) *InterfaceSnapshot {
 	return nil
 }
 
-// snapshotExpectsBindingForIfindex reports whether snap plans an AF_XDP
-// binding whose BindingStatus.Ifindex equals ifindex, mirroring the Rust
+// BindingIfindexScope is an immutable lock-free snapshot of the physical
+// netdev ifindexes bound (or planned to be bound) to userspace AF_XDP and the
+// snapshot-recorded logical child -> parent ifindex mapping (#19458). Callers
+// must treat the returned maps as read-only.
+type BindingIfindexScope struct {
+	BoundParents         map[int]struct{}
+	ChildParentByIfindex map[int]int
+}
+
+// snapshotExpectedBindingIfindexes returns the set of physical netdev
+// ifindexes for which snap plans an AF_XDP binding, mirroring the Rust
 // planner (replan_queues) and Go's buildUserspaceIngressIfindexes /
 // UserspaceBoundLinuxInterfaces allowlist.
 //
 // Logical children (ParentIfindex > 0 && ParentIfindex != Ifindex) are
 // classified earlier by childBindingRow: their AF_XDP bind target is their
 // physical parent, never their own ifindex.
-func snapshotExpectsBindingForIfindex(snap *ConfigSnapshot, ifindex int) bool {
-	if snap == nil || ifindex <= 0 {
-		return false
+func snapshotExpectedBindingIfindexes(snap *ConfigSnapshot) map[int]struct{} {
+	if snap == nil {
+		return nil
 	}
 	refused := buildUserspaceRefusedNetdevs(snap)
+	var out map[int]struct{}
+	add := func(idx int) {
+		if idx <= 0 {
+			return
+		}
+		if out == nil {
+			out = make(map[int]struct{})
+		}
+		out[idx] = struct{}{}
+	}
 	for i := range snap.Interfaces {
 		iface := snap.Interfaces[i]
 		if iface.Zone == "" || userspaceSkipsIngressInterface(iface) {
@@ -169,16 +188,14 @@ func snapshotExpectsBindingForIfindex(snap *ConfigSnapshot, ifindex int) bool {
 			if target <= 0 && !iface.LogicalOnly {
 				target = iface.Ifindex
 			}
-			if target == ifindex {
-				return true
-			}
+			add(target)
 			continue
 		}
 		if refused.refusesNetdev(iface.LinuxName, iface.Ifindex) {
 			continue
 		}
-		if iface.Ifindex == ifindex && !iface.LogicalOnly {
-			return true
+		if !iface.LogicalOnly {
+			add(iface.Ifindex)
 		}
 	}
 	for i := range snap.Fabrics {
@@ -189,11 +206,130 @@ func snapshotExpectsBindingForIfindex(snap *ConfigSnapshot, ifindex int) bool {
 		if refused.refusesNetdev(fab.ParentLinuxName, fab.ParentIfindex) {
 			continue
 		}
-		if fab.ParentIfindex == ifindex {
-			return true
+		add(fab.ParentIfindex)
+	}
+	return out
+}
+
+// snapshotExpectsBindingForIfindex reports whether snap plans an AF_XDP
+// binding whose BindingStatus.Ifindex equals ifindex.
+func snapshotExpectsBindingForIfindex(snap *ConfigSnapshot, ifindex int) bool {
+	if snap == nil || ifindex <= 0 {
+		return false
+	}
+	_, ok := snapshotExpectedBindingIfindexes(snap)[ifindex]
+	return ok
+}
+
+func buildBindingIfindexScope(snap *ConfigSnapshot) *BindingIfindexScope {
+	if snap == nil {
+		return nil
+	}
+	parents := snapshotExpectedBindingIfindexes(snap)
+	var children map[int]int
+	addChild := func(childIdx, parentIdx int) {
+		if childIdx <= 0 || parentIdx <= 0 || childIdx == parentIdx {
+			return
+		}
+		if children == nil {
+			children = make(map[int]int)
+		}
+		children[childIdx] = parentIdx
+	}
+	for i := range snap.Interfaces {
+		row := &snap.Interfaces[i]
+		if !row.LogicalOnly && row.Ifindex > 0 && row.ParentIfindex > 0 && row.ParentIfindex != row.Ifindex {
+			addChild(row.Ifindex, row.ParentIfindex)
 		}
 	}
-	return false
+	for i := range snap.Fabrics {
+		fab := &snap.Fabrics[i]
+		if fab.OverlayIfindex > 0 && fab.ParentIfindex > 0 && fab.OverlayIfindex != fab.ParentIfindex {
+			addChild(fab.OverlayIfindex, fab.ParentIfindex)
+		}
+	}
+	if len(parents) == 0 && len(children) == 0 {
+		return nil
+	}
+	return &BindingIfindexScope{
+		BoundParents:         parents,
+		ChildParentByIfindex: children,
+	}
+}
+
+// publishBindingIfindexViewLocked atomically publishes the immutable AF_XDP
+// parent/child ifindex view derived from m.lastSnapshot and clears any prior
+// Close/Teardown latch. Caller holds m.mu.
+func (m *Manager) publishBindingIfindexViewLocked() {
+	if m == nil {
+		return
+	}
+	m.bindingViewCleared = false
+	m.bindingIfindexView.Store(buildBindingIfindexScope(m.lastSnapshot))
+}
+
+// publishBindingIfindexViewIfActiveLocked refreshes bindingIfindexView from
+// m.lastSnapshot only while the manager is not latched cleared by Close or
+// Teardown, preventing retained-only folds (m.proc == nil) from resurrecting
+// torn-down AF_XDP bindings (#19458). Caller holds m.mu.
+func (m *Manager) publishBindingIfindexViewIfActiveLocked() {
+	if m == nil || m.bindingViewCleared {
+		return
+	}
+	m.bindingIfindexView.Store(buildBindingIfindexScope(m.lastSnapshot))
+}
+
+// clearBindingIfindexViewLocked clears bindingIfindexView and latches it off
+// across Close/Teardown until a live apply/publish re-arms it. Caller holds m.mu.
+func (m *Manager) clearBindingIfindexViewLocked() {
+	if m == nil {
+		return
+	}
+	m.bindingViewCleared = true
+	m.bindingIfindexView.Store(nil)
+}
+
+// BindingIfindexScope returns the current lock-free view of userspace
+// AF_XDP-bound physical parent ifindexes (union of the retained ConfigSnapshot
+// plan and live cached helper BindingStatus entries) plus snapshot-recorded
+// logical child -> parent ifindex mappings (#19458). Callers must treat the
+// returned maps as read-only.
+func (m *Manager) BindingIfindexScope() BindingIfindexScope {
+	if m == nil {
+		return BindingIfindexScope{}
+	}
+	snapView := m.bindingIfindexView.Load()
+	statusView := m.helperStatusView.Load()
+
+	var out BindingIfindexScope
+	if snapView != nil {
+		out.ChildParentByIfindex = snapView.ChildParentByIfindex
+		if len(snapView.BoundParents) > 0 {
+			out.BoundParents = snapView.BoundParents
+		}
+	}
+	if statusView != nil && len(statusView.Bindings) > 0 {
+		copied := false
+		for i := range statusView.Bindings {
+			idx := statusView.Bindings[i].Ifindex
+			if idx <= 0 {
+				continue
+			}
+			if _, ok := out.BoundParents[idx]; ok {
+				continue
+			}
+			if !copied {
+				merged := make(map[int]struct{}, len(out.BoundParents)+len(statusView.Bindings))
+				for k := range out.BoundParents {
+					merged[k] = struct{}{}
+				}
+				out.BoundParents = merged
+				copied = true
+			}
+			out.BoundParents[idx] = struct{}{}
+		}
+	}
+	return out
 }
 
 // unboundIfindexBindingExpectation reports whether m has a retained config

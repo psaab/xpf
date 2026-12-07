@@ -266,6 +266,7 @@ func (m *Manager) PublishRouteOverlaySnapshotOutcome(cfg *config.Config, overlay
 		m.bumpRetainedGenerationLocked(&next)
 		m.adoptPublishedGenerationLocked(&next, next.Generation)
 		m.lastSnapshot = &next
+		m.publishBindingIfindexViewIfActiveLocked()
 		m.rebuildNeighborIndex()
 		m.rebuildMonitoredIfindexes()
 		return RouteOverlayRetained, nil
