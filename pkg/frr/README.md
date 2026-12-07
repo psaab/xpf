@@ -1343,13 +1343,21 @@ R22 #5).
   the helper snapshot, while the shared static-route exclusion map gives the
   show surfaces the same `NOT INSTALLED` reason. The Rust snapshot builder also
   fails closed on a mismatched literal before its family-specific parser runs.
-- **Protocol distances on the Junos scale (#16620/#17735).** Static
+- **Protocol distances on the Junos scale (#16620/#17735/#19363).** Static
   `preference` values are Junos preferences and render VERBATIM as the
   FRR static distance (see the #12060 range note below), so protocols with
   FRR distance knobs are pinned to their Junos preferences in every stanza
   (global and per-VRF): OSPF/OSPFv3 `distance ospf|ospf6 intra-area 10
   inter-area 10 external 150`, BGP `distance bgp 170 170 170` (external,
   internal, local — Junos has one BGP preference), and RIP `distance 100`.
+  In FRR `bgpd`, `distance bgp` stores into per-`(afi,safi)` fields, so a
+  router-level `distance bgp 170 170 170` pins IPv4 unicast only and leaves
+  IPv6 unicast at FRR's 20 (eBGP) / 200 (iBGP) defaults (#19363).
+  `renderBGP16125` therefore also emits `  distance bgp 170 170 170` inside
+  `address-family ipv6 unicast` (both global and per-VRF) whenever that AF
+  block is opened (IPv6 peers, IPv4-peered `family inet6 unicast`, IPv6
+  redistribution, multipath, or dampening), keeping IPv6 static, OSPFv3,
+  and BGP arbitration on the Junos scale.
   FRR stable/10.6 has NO IS-IS distance knob (no CLI/YANG leaf; isisd sends
   no ZAPI distance), so zebra fixes IS-IS at 115 rather than Junos 15 (L1) /
   18 (L2). Consequently, same-table active RIP+IS-IS is rejected at strict

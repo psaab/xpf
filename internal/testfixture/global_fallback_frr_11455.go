@@ -118,6 +118,7 @@ router bgp 65001
  exit-address-family
  !
  address-family ipv6 unicast
+  distance bgp 170 170 170
   redistribute connected route-map GLOBAL-EXPORT-connected-xpf-redist
   redistribute isis route-map GLOBAL-EXPORT-isis-xpf-redist
   redistribute kernel route-map GLOBAL-EXPORT-kernel-xpf-redist

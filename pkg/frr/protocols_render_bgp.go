@@ -76,10 +76,12 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		// as Junos does. Neighbors WITH policies are unaffected: their
 		// route-maps still filter exactly as before.
 		b.WriteString(" no bgp ebgp-requires-policy\n")
-		// #16620: pin BGP (external, internal, local) to the single
-		// Junos BGP preference 170 so a verbatim Junos static
-		// preference arbitrates as on Junos; see
-		// protocol_distance_16620.go.
+		// #16620/#19363: pin IPv4 unicast BGP (external, internal, local) to
+		// the single Junos BGP preference 170 so a verbatim Junos static
+		// preference arbitrates as on Junos; see protocol_distance_16620.go.
+		// bgpd scopes router-level `distance bgp` to [AFI_IP][SAFI_UNICAST]
+		// only, so `address-family ipv6 unicast` below emits its own
+		// junosBGPAFDistanceLine for IPv6 unicast.
 		b.WriteString(junosBGPDistanceLine)
 		if validRouterID(bgp.RouterID) {
 			fmt.Fprintf(b, " bgp router-id %s\n", bgp.RouterID)
@@ -588,6 +590,11 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 		// sees the routes.
 		if len(inet6Neighbors) > 0 || bgpMaxPaths > 1 || bgpIPv6Redist.Len() > 0 || dampeningLine != "" {
 			b.WriteString(" !\n address-family ipv6 unicast\n")
+			// #19363: router-level `distance bgp` above applies only to
+			// IPv4 unicast in FRR bgpd. Pin IPv6 unicast to Junos BGP
+			// preference 170 inside the IPv6 AF block (global and per-VRF)
+			// so IPv6 eBGP/iBGP routes do not fall back to FRR's 20/200.
+			b.WriteString(junosBGPAFDistanceLine)
 			b.WriteString(dampeningLine)
 			if bgpMaxPaths > 1 {
 				fmt.Fprintf(b, "  maximum-paths %d\n", bgpMaxPaths)

@@ -48,6 +48,7 @@ router bgp 65000
  redistribute static route-map xpf-cluster-null0-xpf-redist
  !
  address-family ipv6 unicast
+  distance bgp 170 170 170
   redistribute static route-map xpf-cluster-null0-xpf-redist
  exit-address-family
 exit

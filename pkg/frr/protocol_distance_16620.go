@@ -17,7 +17,9 @@ package frr
 //     exactly what ospfd's own config writer emits.
 //   - OSPFv3: `distance ospf6 {intra-area|inter-area|external} (1-255)`
 //     under `router ospf6`, same brace grammar.
-//   - BGP: `distance bgp (1-255) (1-255) (1-255)` under `router bgp`,
+//   - BGP: `distance bgp (1-255) (1-255) (1-255)` under `router bgp`
+//     (which bgpd scopes to `[AFI_IP][SAFI_UNICAST]`) AND inside
+//     `address-family ipv6 unicast` (`[AFI_IP6][SAFI_UNICAST]`, #19363),
 //     arguments external, internal, local.
 //   - RIP: `distance (1-255)` under `router rip`.
 //
@@ -57,7 +59,17 @@ const junosOSPF6DistanceLine = " distance ospf6 intra-area 10 inter-area 10 exte
 // regardless of peer type, so all three FRR arguments are 170 — in
 // particular iBGP must NOT keep FRR's 200, which is what let a
 // preference-180 floating static beat the iBGP route it backed up.
-const junosBGPDistanceLine = " distance bgp 170 170 170\n"
+//
+// In FRR bgpd, `distance bgp` writes per-(afi,safi) fields
+// (`distance_ebgp/ibgp/local[afi][safi]`). Emitted at router-bgp level
+// (`BGP_NODE`), bgpd scopes it to IPv4 unicast only; IPv6 unicast keeps
+// FRR's defaults (20 eBGP / 200 iBGP) unless pinned inside
+// `address-family ipv6 unicast` (`BGP_IPV6_NODE`) via
+// junosBGPAFDistanceLine (#19363).
+const (
+	junosBGPDistanceLine   = " distance bgp 170 170 170\n"
+	junosBGPAFDistanceLine = "  distance bgp 170 170 170\n"
+)
 
 // junosRIPDistanceLine pins RIP to the Junos RIP preference 100.
 const junosRIPDistanceLine = " distance 100\n"

@@ -22,6 +22,7 @@ router bgp 65000
  exit-address-family
  !
  address-family ipv6 unicast
+  distance bgp 170 170 170
   redistribute connected
   redistribute static
   neighbor 2001:db8::1 activate
