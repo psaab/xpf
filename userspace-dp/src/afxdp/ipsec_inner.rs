@@ -553,23 +553,97 @@ pub(crate) fn adjudicate_descriptor(
     adjudicate_ipsec_inner(view, input)
 }
 
-/// #9506 S9.5 / #19467: forward a worker-adjudicated `WouldPermit`
+/// #19440: compensate for the Linux `ip_forward()` / `ip6_forward()` TTL /
+/// hop-limit decrement that already ran before `NF_INET_FORWARD` captured an
+/// inbound decrypted IPsec-inner packet into NFQUEUE.
+///
+/// Re-injecting a `WouldPermit` + `SUBMIT_FLAG_FORWARD` packet through
+/// `xpf-usp1` (L3 TUN) runs `ip_rcv`/`ipv6_rcv` -> `ip_forward`/`ip6_forward`
+/// a second time. Restoring +1 here ensures original TTL=2 packets (captured
+/// as TTL=1) survive the second forward check and egress with TTL=1, and all
+/// higher-TTL transit egresses with `n - 1` instead of `n - 2` (RFC 1812
+/// §5.3.1 / RFC 8200 §3).
+///
+/// Only valid post-`ip_forward`/`ip6_forward` values (`1..=254`) are
+/// incremented: `0` cannot originate from `ip_forward()` and is left untouched,
+/// and `255` is never wrapped to `0`. IPv4 header checksum is updated
+/// incrementally via RFC 1624 (`checksum16_adjust`) over the `[ttl, proto]`
+/// word (O(1), valid for any `IHL >= 5`). Returns `true` iff the header was
+/// modified.
+pub(in crate::afxdp) fn restore_ipsec_inner_forward_ttl(packet: &mut [u8]) -> bool {
+    let Some(&first) = packet.first() else {
+        return false;
+    };
+    match first >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                return false;
+            }
+            let ihl = ((first & 0x0f) as usize) * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return false;
+            }
+            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total_len < ihl || packet.len() < total_len {
+                return false;
+            }
+            let old_ttl = packet[8];
+            if old_ttl == 0 || old_ttl == u8::MAX {
+                return false;
+            }
+            let new_ttl = old_ttl + 1;
+            let proto = packet[9];
+            let old_csum = u16::from_be_bytes([packet[10], packet[11]]);
+            let old_word = u16::from_be_bytes([old_ttl, proto]);
+            let new_word = u16::from_be_bytes([new_ttl, proto]);
+            let new_csum =
+                crate::afxdp::frame::checksum16_adjust(old_csum, &[old_word], &[new_word]);
+            packet[8] = new_ttl;
+            packet[10..12].copy_from_slice(&new_csum.to_be_bytes());
+            true
+        }
+        6 => {
+            if packet.len() < 40 {
+                return false;
+            }
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            if packet.len() < 40usize.saturating_add(payload_len) {
+                return false;
+            }
+            let old_hl = packet[7];
+            if old_hl == 0 || old_hl == u8::MAX {
+                return false;
+            }
+            packet[7] = old_hl + 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// #9506 S9.5 / #19440 / #19467: forward a worker-adjudicated `WouldPermit`
 /// `SUBMIT_FLAG_FORWARD` descriptor into the adjudicated slow-path TUN (`xpf-usp1`
-/// q0), applying `security flow tcp-mss all-tcp` clamping to TCP SYN / SYN+ACK
-/// packets when configured.
+/// q0), restoring +1 to IPv4 TTL (with incremental RFC 1624 IPv4 header
+/// checksum adjustment) / IPv6 Hop Limit to compensate for the pre-capture
+/// `ip_forward()` / `ip6_forward()` decrement, and applying
+/// `security flow tcp-mss all-tcp` clamping to TCP SYN / SYN+ACK packets when
+/// configured.
 ///
 /// Every packet reaching this helper has already passed `d14_zone_gate` with
-/// `ForwardingDisposition::ForwardCandidate` (never host-local `LocalDelivery`).
-/// Reads `tcp_mss_all_tcp` from the caller's already-loaded `RuntimeView` (zero
-/// extra `RuntimeView` loads, preserving the D13 single-load contract) and
-/// clamps in place on the owned L3 buffer before enqueueing (zero extra heap
-/// allocations).
+/// `ForwardingDisposition::ForwardCandidate` (never host-local `LocalDelivery`)
+/// and carries `SUBMIT_FLAG_FORWARD`. Reads `tcp_mss_all_tcp` from the
+/// caller's already-loaded `RuntimeView` (zero extra `RuntimeView` loads,
+/// preserving the D13 single-load contract) and mutates in place on the owned
+/// L3 buffer before enqueueing (zero extra heap allocations).
 pub(in crate::afxdp) fn forward_ipsec_inner_permit_descriptor(
     view: &RuntimeView,
     pool: &IpsecInnerSlabPool,
     descriptor: &IpsecInnerDescriptor,
     slow_path: &crate::slowpath::SlowPathReinjector,
 ) -> bool {
+    if descriptor.flags & crate::slowpath_reinject_9506::SUBMIT_FLAG_FORWARD == 0 {
+        return false;
+    }
     let Some(buffer) = pool.buffer(descriptor.slab_id) else {
         return false;
     };
@@ -577,6 +651,7 @@ pub(in crate::afxdp) fn forward_ipsec_inner_permit_descriptor(
         return false;
     };
     let mut packet = bytes.to_vec();
+    let _ = restore_ipsec_inner_forward_ttl(&mut packet);
     let max_mss = crate::afxdp::forwarding::effective_tcp_mss(view.forwarding().as_ref());
     if max_mss > 0 {
         let _ = crate::afxdp::frame::clamp_tcp_mss(&mut packet, max_mss);

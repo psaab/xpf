@@ -818,24 +818,30 @@ fn ipsec_inner_permit_clamps_v4_tcp_syn_mss_19467() {
         assert_v4_tcp_valid_and_mss(&out, Some(1360), "IPsec-inner v4 clamp");
     }
 
-    // 2. Unclamped when existing MSS <= tcp_mss_all_tcp.
+    // 2. Unclamped when existing MSS <= tcp_mss_all_tcp (only #19440 TTL+checksum restored).
     let small_syn = build_l3_tcp_v4(src, dst, crate::tcp_flags::TCP_SYN, Some(1200));
     let out_small = run_ipsec_inner_permit_case(&view_clamp, 103, small_syn.clone());
     assert_v4_tcp_valid_and_mss(&out_small, Some(1200), "IPsec-inner v4 smaller MSS");
-    assert_eq!(out_small, small_syn);
+    assert_eq!(out_small[8], 65);
+    assert_eq!(crate::afxdp::frame::checksum16(&out_small[..20]), 0);
+    assert_eq!(&out_small[20..], &small_syn[20..]);
 
-    // 3. Unclamped for non-SYN ACK even when tcp_mss_all_tcp > 0.
+    // 3. Unclamped for non-SYN ACK even when tcp_mss_all_tcp > 0 (only #19440 TTL+checksum restored).
     let ack = build_l3_tcp_v4(src, dst, crate::tcp_flags::TCP_ACK, None);
     let out_ack = run_ipsec_inner_permit_case(&view_clamp, 104, ack.clone());
     assert_v4_tcp_valid_and_mss(&out_ack, None, "IPsec-inner v4 non-SYN");
-    assert_eq!(out_ack, ack);
+    assert_eq!(out_ack[8], 65);
+    assert_eq!(crate::afxdp::frame::checksum16(&out_ack[..20]), 0);
+    assert_eq!(&out_ack[20..], &ack[20..]);
 
-    // 4. Unclamped when tcp_mss_all_tcp == 0.
+    // 4. Unclamped when tcp_mss_all_tcp == 0 (only #19440 TTL+checksum restored).
     let view_zero = build_ipsec_inner_dual_stack_view(0);
     let syn_zero = build_l3_tcp_v4(src, dst, crate::tcp_flags::TCP_SYN, Some(1460));
     let out_zero = run_ipsec_inner_permit_case(&view_zero, 105, syn_zero.clone());
     assert_v4_tcp_valid_and_mss(&out_zero, Some(1460), "IPsec-inner v4 clamp disabled");
-    assert_eq!(out_zero, syn_zero);
+    assert_eq!(out_zero[8], 65);
+    assert_eq!(crate::afxdp::frame::checksum16(&out_zero[..20]), 0);
+    assert_eq!(&out_zero[20..], &syn_zero[20..]);
 }
 
 #[test]
@@ -852,24 +858,31 @@ fn ipsec_inner_permit_clamps_v6_tcp_syn_mss_19467() {
         let syn = build_l3_tcp_v6(src, dst, flags, Some(1440));
         let out = run_ipsec_inner_permit_case(&view_clamp, req_id, syn);
         assert_v6_tcp_valid_and_mss(&out, Some(1320), "IPsec-inner v6 clamp");
+        assert_eq!(out[7], 65);
     }
 
-    // 2. Unclamped when existing MSS <= tcp_mss_all_tcp.
+    // 2. Unclamped when existing MSS <= tcp_mss_all_tcp (only #19440 hop-limit restored).
     let small_syn = build_l3_tcp_v6(src, dst, crate::tcp_flags::TCP_SYN, Some(1220));
     let out_small = run_ipsec_inner_permit_case(&view_clamp, 203, small_syn.clone());
     assert_v6_tcp_valid_and_mss(&out_small, Some(1220), "IPsec-inner v6 smaller MSS");
-    assert_eq!(out_small, small_syn);
+    assert_eq!(out_small[7], 65);
+    assert_eq!(&out_small[..7], &small_syn[..7]);
+    assert_eq!(&out_small[8..], &small_syn[8..]);
 
-    // 3. Unclamped for non-SYN ACK even when tcp_mss_all_tcp > 0.
+    // 3. Unclamped for non-SYN ACK even when tcp_mss_all_tcp > 0 (only #19440 hop-limit restored).
     let ack = build_l3_tcp_v6(src, dst, crate::tcp_flags::TCP_ACK, None);
     let out_ack = run_ipsec_inner_permit_case(&view_clamp, 204, ack.clone());
     assert_v6_tcp_valid_and_mss(&out_ack, None, "IPsec-inner v6 non-SYN");
-    assert_eq!(out_ack, ack);
+    assert_eq!(out_ack[7], 65);
+    assert_eq!(&out_ack[..7], &ack[..7]);
+    assert_eq!(&out_ack[8..], &ack[8..]);
 
-    // 4. Unclamped when tcp_mss_all_tcp == 0.
+    // 4. Unclamped when tcp_mss_all_tcp == 0 (only #19440 hop-limit restored).
     let view_zero = build_ipsec_inner_dual_stack_view(0);
     let syn_zero = build_l3_tcp_v6(src, dst, crate::tcp_flags::TCP_SYN, Some(1440));
     let out_zero = run_ipsec_inner_permit_case(&view_zero, 205, syn_zero.clone());
     assert_v6_tcp_valid_and_mss(&out_zero, Some(1440), "IPsec-inner v6 clamp disabled");
-    assert_eq!(out_zero, syn_zero);
+    assert_eq!(out_zero[7], 65);
+    assert_eq!(&out_zero[..7], &syn_zero[..7]);
+    assert_eq!(&out_zero[8..], &syn_zero[8..]);
 }

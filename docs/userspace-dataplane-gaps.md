@@ -641,7 +641,10 @@ before policy, the enforcing pipeline plus the Rust D13/D14 gate adjudicate
 every frame (zone, tunnel row, main-table route domain, and selector
 containment of source AND destination), a permitted FORWARD frame re-enters
 through the leased adjudicated-TUN write (kernel main table, D_usp1) with its
-original terminally dropped, and every other frame — INPUT, fragments, and
+original terminally dropped (restoring +1 to IPv4 TTL with incremental RFC 1624
+header checksum update, or +1 to IPv6 Hop Limit, before the TUN write to
+compensate for the pre-`NF_INET_FORWARD` decrement in `ip_forward()` /
+`ip6_forward()`, #19440), and every other frame — INPUT, fragments, and
 every refusal — is terminally dropped. The permit is STATELESS: no session,
 NAT, screen, or HA publication runs on the permitted path, INPUT permits
 (D12a Option A) remain denied, and the live SA-level denied+permitted
