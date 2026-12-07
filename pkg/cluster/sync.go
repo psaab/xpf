@@ -1195,6 +1195,18 @@ type SessionSync struct {
 	queuedFrameStarted  uint64
 	queuedFrameResolved uint64
 	queuedFrameFailures uint64
+	// queuedSupersededInstallSeq and queuedSupersededInstallGen record the
+	// monotonic pre-snapshot queue-sequence and sender-generation cuts
+	// established when an authoritative bulk window writes BulkStart (#19449).
+	// sendLoop drops any queued syncMsgSessionV4/V6 install at or before either
+	// cut before sealing or writing it to the wire, preventing stale
+	// pre-snapshot installs surviving in sendCh or sendLoop's retry slot from
+	// entering BulkStart..BulkEnd and poisoning the receiver's keep-set.
+	// Post-snapshot installs (seq > cutSeq && gen > cutGen) and all non-session
+	// frames (deletes, barriers, bulk requests) pass through untouched.
+	// Published under bulkStartMu; lock-free reads in sendLoop.
+	queuedSupersededInstallSeq atomic.Uint64
+	queuedSupersededInstallGen atomic.Uint64
 
 	// incrementalPauseDepth temporarily pauses background incremental producers
 	// during ordered handoff operations.

@@ -124,6 +124,13 @@ func (s *SessionSync) doBulkSyncWithBulkSend(bulkSendHeld bool) (retErr error) {
 			s.bulkSendMu.Lock()
 		}
 		s.bulkStartMu.Lock()
+		// #19449: capture the pre-snapshot queue-sequence and generation cuts
+		// BEFORE reading the table-truth source. Any install already queued or
+		// stamped before this point is superseded by the authoritative
+		// snapshot (still-live rows are in snap; already-closed rows must not
+		// enter BulkStart..BulkEnd). Post-cut gap opens (#10283) draw strictly
+		// higher seq and gen and continue to be delivered inside the window.
+		preSnapSeq, preSnapGen := s.capturePreBulkInstallCut()
 		// #9508: capture the fence BEFORE the snapshot is read; only a snapshot
 		// read after the capture holds every delta written before it.
 		fence := s.captureBarrierFenceForBulk()
@@ -151,6 +158,8 @@ func (s *SessionSync) doBulkSyncWithBulkSend(bulkSendHeld bool) (retErr error) {
 		walk.holdBulkStart = true
 		walk.holdBulkSend = true
 		walk.bulkSendHeldByCaller = bulkSendHeld
+		walk.supersededInstallSeq = preSnapSeq
+		walk.supersededInstallGen = preSnapGen
 		return s.bulkSyncWindow(walk)
 	}
 	if bulkSendHeld {
@@ -263,6 +272,13 @@ type bulkWalk struct {
 	// pre-marker queued frame to be delivered and aborts if one fails.
 	queuedFrameWatermark uint64
 	queuedFrameFailures  uint64
+	// supersededInstallSeq and supersededInstallGen are the pre-snapshot cuts
+	// captured under bulkStartMu before reading the session source (#19449).
+	// Published onto SessionSync once BulkStart crosses the wire so sendLoop
+	// drops superseded pre-snapshot session installs before writing them into
+	// BulkStart..BulkEnd.
+	supersededInstallSeq uint64
+	supersededInstallGen uint64
 	// stampsAuthoritative reports whether yielded values carry true stamps
 	// (#9752 round 5 item 1). A table-truth snapshot does (helper deltas);
 	// a store-mirror walk rebuilds sync-only fields as (0,0), so its
@@ -343,17 +359,6 @@ func snapshotBulkWalk(snap BulkSnapshot) *bulkWalk {
 // bulk-ack discipline (#3912), and the writeMu direct writes. Only the session
 // SOURCE differs.
 func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
-	releaseBulkStart := walk.holdBulkStart
-	if releaseBulkStart {
-		// The caller acquired this before reading its table-truth source.
-		// Keep a deferred release for every pre-marker return; the successful
-		// BulkStart path releases explicitly immediately after the marker write.
-		defer func() {
-			if releaseBulkStart {
-				s.bulkStartMu.Unlock()
-			}
-		}()
-	}
 	releaseBulkSend := walk.holdBulkSend
 	if !releaseBulkSend {
 		s.bulkSendMu.Lock()
@@ -362,6 +367,16 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	defer func() {
 		if releaseBulkSend && !walk.bulkSendHeldByCaller {
 			s.bulkSendMu.Unlock()
+		}
+	}()
+	releaseBulkStart := walk.holdBulkStart
+	// Keep a deferred release for every pre-marker return (both table-truth
+	// callers that entered holding bulkStartMu and readsDuringWindow walks that
+	// acquire it around BulkStart below); the successful BulkStart path
+	// releases explicitly immediately after advancing the stale-install cut.
+	defer func() {
+		if releaseBulkStart {
+			s.bulkStartMu.Unlock()
 		}
 	}()
 	// #9752 round 4: latched refusal — a previous window in this peer
@@ -431,6 +446,16 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	if err != nil {
 		return fmt.Errorf("encode bulk start owner claim: %w", err)
 	}
+	if !releaseBulkStart && walk.readsDuringWindow {
+		// #19449: store-mirror walks read s.sessions AFTER BulkStart. Take
+		// bulkStartMu around BulkStart (still under bulkSendMu — identical
+		// lock order to doBulkSyncWithBulkSend) and capture the pre-BulkStart
+		// cut so stale queued installs from before this walk cannot be written
+		// by sendLoop inside BulkStart..BulkEnd.
+		s.bulkStartMu.Lock()
+		releaseBulkStart = true
+		walk.supersededInstallSeq, walk.supersededInstallGen = s.capturePreBulkInstallCut()
+	}
 	if walk.holdBulkStart {
 		// Producers take queuedFrameMu for the channel send and sequence
 		// increment. Snapshot the accepted watermark while bulkStartMu is held;
@@ -458,6 +483,10 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 		return err
 	}
 	if releaseBulkStart {
+		// #19449: publish the pre-snapshot stale-install cut BEFORE unlocking
+		// bulkStartMu, so sendLoop cannot write any superseded pre-snapshot
+		// install after BulkStart.
+		s.advanceSupersededInstallCut(walk.supersededInstallSeq, walk.supersededInstallGen)
 		// BulkStart is now serialized ahead of every queued incremental. The
 		// remainder of this authoritative window may interleave queued frames;
 		// the receiver is in bulkInProgress and records them normally.

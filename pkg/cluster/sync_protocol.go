@@ -160,6 +160,40 @@ func encodeSessionV4(key dataplane.SessionKey, val dataplane.SessionValue) []byt
 	payload := encodeSessionV4Payload(key, val)
 	return encodeRawMessage(syncMsgSessionV4, payload)
 }
+
+// sessionV4GenPayloadOffset and sessionV6GenPayloadOffset are the fixed wire
+// payload byte offsets of the #2170 uint64 install Generation in
+// syncMsgSessionV4 and syncMsgSessionV6 frames (immediately after the fixed
+// key + session value + FIB block, before AppTimeout/PolicyCounterIdx).
+const (
+	sessionV4GenPayloadOffset = 144
+	sessionV6GenPayloadOffset = 216
+)
+
+// sessionInstallFrameGeneration inspects a framed sendCh message without
+// allocating and reports whether it is a session-install frame
+// (syncMsgSessionV4 or syncMsgSessionV6) along with its stamped #2170
+// Generation (0 when absent/truncated). Non-session frames (deletes, barriers,
+// bulk requests, etc.) return (0, false).
+func sessionInstallFrameGeneration(msg []byte) (gen uint64, isSessionInstall bool) {
+	if len(msg) < syncHeaderSize {
+		return 0, false
+	}
+	var genOff int
+	switch msg[4] {
+	case syncMsgSessionV4:
+		genOff = syncHeaderSize + sessionV4GenPayloadOffset
+	case syncMsgSessionV6:
+		genOff = syncHeaderSize + sessionV6GenPayloadOffset
+	default:
+		return 0, false
+	}
+	if len(msg) < genOff+8 {
+		return 0, true
+	}
+	return binary.LittleEndian.Uint64(msg[genOff : genOff+8]), true
+}
+
 func encodeRawMessage(msgType uint8, payload []byte) []byte {
 	hdr := make([]byte, syncHeaderSize)
 	copy(hdr[:4], syncMagic[:])

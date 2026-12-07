@@ -78,6 +78,75 @@ func (s *SessionSync) queuedFrameFailed() {
 	s.queuedFrameMu.Unlock()
 }
 
+// currentQueuedFrameSeq returns the 1-based FIFO sequence number of the frame
+// sendLoop just dequeued from sendCh. sendLoop is the single consumer of sendCh
+// and resolves every dequeued frame exactly once in sendOne's defer, so
+// queuedFrameResolved+1 equals the queuedFrameSeq assigned at enqueue time.
+func (s *SessionSync) currentQueuedFrameSeq() uint64 {
+	s.queuedFrameMu.Lock()
+	seq := s.queuedFrameResolved + 1
+	s.queuedFrameMu.Unlock()
+	return seq
+}
+
+func atomicMaxUint64(dst *atomic.Uint64, val uint64) {
+	for {
+		cur := dst.Load()
+		if val <= cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
+// capturePreBulkInstallCut snapshots the accepted queue sequence and sender
+// generation counter BEFORE an authoritative bulk reads its source (#19449).
+// Any session install already queued (seq <= cutSeq) or already stamped
+// (gen <= cutGen) predates the authoritative snapshot: live sessions are
+// carried by the snapshot itself, while already-closed sessions must not be
+// written inside BulkStart..BulkEnd. Caller holds bulkStartMu.
+func (s *SessionSync) capturePreBulkInstallCut() (seq, gen uint64) {
+	s.queuedFrameMu.Lock()
+	seq = s.queuedFrameSeq
+	s.queuedFrameMu.Unlock()
+	gen = s.genState.genCounter.Load()
+	return seq, gen
+}
+
+// advanceSupersededInstallCut publishes a pre-snapshot stale-install cut once
+// BulkStart has been written to the wire (while bulkStartMu is still held,
+// strictly before sendLoop can write any queued frame into the new bulk
+// window). Never called when snapshot capture or BulkStart fails, so a failed
+// bulk never discards queued installs.
+func (s *SessionSync) advanceSupersededInstallCut(seq, gen uint64) {
+	if seq != 0 {
+		atomicMaxUint64(&s.queuedSupersededInstallSeq, seq)
+	}
+	if gen != 0 {
+		atomicMaxUint64(&s.queuedSupersededInstallGen, gen)
+	}
+}
+
+// shouldDropSupersededQueuedInstall reports whether a queued frame popped by
+// sendLoop is a session install (V4 or V6) superseded by an authoritative bulk
+// snapshot whose BulkStart has already crossed the wire (#19449). Non-session
+// frames (deletes, barriers, bulk requests) are never dropped.
+func (s *SessionSync) shouldDropSupersededQueuedInstall(msg []byte, frameSeq uint64) bool {
+	gen, isSessionInstall := sessionInstallFrameGeneration(msg)
+	if !isSessionInstall {
+		return false
+	}
+	if cutSeq := s.queuedSupersededInstallSeq.Load(); cutSeq != 0 && frameSeq <= cutSeq {
+		return true
+	}
+	if cutGen := s.queuedSupersededInstallGen.Load(); cutGen != 0 && gen != 0 && gen <= cutGen {
+		return true
+	}
+	return false
+}
+
 func (s *SessionSync) queueMessage(msg []byte, sentCounter *atomic.Uint64, source string) bool {
 	if !s.stats.Connected.Load() {
 		return false
@@ -1140,6 +1209,7 @@ func (s *SessionSync) writeQueuedFrameForPeer(conn net.Conn, msg []byte) error {
 
 func (s *SessionSync) sendLoop(ctx context.Context) {
 	sendOne := func(msg []byte) {
+		frameSeq := s.currentQueuedFrameSeq()
 		delivered := false
 		writeStarted := false
 		defer func() {
@@ -1164,6 +1234,23 @@ func (s *SessionSync) sendLoop(ctx context.Context) {
 			// could leave this frame bound to a connection that moved while
 			// the sender waited.
 			s.bulkStartMu.Lock()
+			// #19449: drop pre-snapshot queued session installs (including a
+			// frame retried in sendLoop across a disconnect/backpressure stall)
+			// once an authoritative bulk's BulkStart has crossed the wire.
+			// Dropping BEFORE writeMu/writeFrameLocked consumes zero wire
+			// auth sequence numbers (#19450) and avoids writeMu contention.
+			// Advance queuedFrameStarted (once) and mark delivered so neither
+			// waitQueuedFrameWriteStartedFor nor waitQueuedFrameWatermark can
+			// hang behind a superseded frame.
+			if s.shouldDropSupersededQueuedInstall(msg, frameSeq) {
+				if !writeStarted {
+					s.queuedFrameWriteStarted()
+					writeStarted = true
+				}
+				s.bulkStartMu.Unlock()
+				delivered = true
+				return
+			}
 			conn := s.getActiveConn()
 			if conn == nil {
 				s.bulkStartMu.Unlock()
