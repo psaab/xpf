@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"sort"
@@ -2344,18 +2345,33 @@ func compilePortMirroring(node *Node, fo *ForwardingOptionsConfig, lenient bool,
 			}
 		}
 		for _, inputNode := range inst.node.FindChildren("input") {
-			if rateNode := inputNode.FindChild("rate"); rateNode != nil {
-				if v := nodeVal(rateNode); v != "" {
-					n, err := strconv.Atoi(v)
-					if err != nil {
-						return fmt.Errorf("port-mirroring instance %q: invalid input rate %q: must be a non-negative integer (0 mirrors every packet)", inst.name, v)
-					}
-					if n < 0 {
-						// uint32(InputRate) in the snapshot builder would wrap a
-						// negative rate into a huge 1-in-N sampling divisor.
-						return fmt.Errorf("port-mirroring instance %q: input rate must not be negative, got %d", inst.name, n)
-					}
-					mi.InputRate = n
+			for _, rateNode := range inputNode.FindChildren("rate") {
+				v, empty, ok := portMirroringScalarLeafValue(rateNode)
+				if empty {
+					shapeErr("port-mirroring instance %q: `input rate` requires an integer value (0..%d; 0 mirrors every packet) (#19485)", inst.name, math.MaxUint32)
+					continue
+				}
+				if !ok {
+					shapeErr("port-mirroring instance %q: `input rate` expects a single integer value without extra tokens or nested blocks (0..%d; 0 mirrors every packet) (#19485)", inst.name, math.MaxUint32)
+					continue
+				}
+				n, err := strconv.ParseInt(v, 10, 64)
+				if err != nil {
+					return fmt.Errorf("port-mirroring instance %q: invalid input rate %q: must be a non-negative integer (0..%d; 0 mirrors every packet)", inst.name, v, math.MaxUint32)
+				}
+				if n < 0 {
+					// uint32(InputRate) in the snapshot builder would wrap a
+					// negative rate into a huge 1-in-N sampling divisor.
+					return fmt.Errorf("port-mirroring instance %q: input rate must not be negative, got %d", inst.name, n)
+				}
+				mi.InputRate = int(n)
+				if n > math.MaxUint32 {
+					// #19485 (#8597): uint32(InputRate) wraps above math.MaxUint32
+					// (4294967296 wraps to 0 = mirror every packet). Strict rejects;
+					// lenient warns and preserves InputRate so
+					// PortMirroringInstanceExcludedReason drops it fail-closed and
+					// show surfaces annotate it.
+					shapeErr("port-mirroring instance %q: input rate %d exceeds 32-bit wire maximum %d (0..%d; 0 mirrors every packet) (#19485)", inst.name, n, math.MaxUint32, math.MaxUint32)
 				}
 			}
 			for _, ingressNode := range inputNode.FindChildren("ingress") {
@@ -2420,14 +2436,27 @@ func compilePortMirroring(node *Node, fo *ForwardingOptionsConfig, lenient bool,
 		}
 
 		for _, outputNode := range inst.node.FindChildren("output") {
-			if ifNode := outputNode.FindChild("interface"); ifNode != nil {
-				mi.Output = nodeVal(ifNode)
+			for _, ifNode := range outputNode.FindChildren("interface") {
+				v, empty, ok := portMirroringScalarLeafValue(ifNode)
+				if empty {
+					shapeErr("port-mirroring instance %q: `output interface` requires an interface name — add an interface or remove the empty statement (#19485)", inst.name)
+					continue
+				}
+				if !ok {
+					shapeErr("port-mirroring instance %q: `output interface` expects a single interface name without extra tokens or nested blocks (#19485)", inst.name)
+					continue
+				}
+				if mi.Output != "" && LinuxIfName(mi.Output) != LinuxIfName(v) {
+					shapeErr("port-mirroring instance %q: conflicting output interfaces %q and %q (an instance supports only one output interface) (#19485)", inst.name, mi.Output, v)
+				}
+				mi.Output = v
 			}
 		}
 
-		// Zero-ingress is NOT reported here: a later repeated block or
-		// forwarding-options root may still supply the ingress (#15650 split
-		// input/output). validatePortMirroringZeroIngress15650 runs after
+		// Zero-ingress and missing-output are NOT reported here: a later
+		// repeated block or forwarding-options root may still supply them
+		// (#15650 split input/output). validatePortMirroringZeroIngress15650
+		// and validatePortMirroringOutputRequired19485 run after
 		// compileSections on the fully merged table.
 	}
 	if len(shapeErrs) > 0 {
@@ -2440,6 +2469,39 @@ func compilePortMirroring(node *Node, fo *ForwardingOptionsConfig, lenient bool,
 	}
 	fo.PortMirroring = pm
 	return nil
+}
+
+// portMirroringScalarLeafValue extracts the single authored value from a
+// scalar port-mirroring leaf (`input rate` or `output interface`), enforcing
+// scalar arity (#19485):
+//   - empty leaf / empty block (`leaf;` / `leaf "";` / `leaf { }` / `leaf { ""; }`): empty=true
+//   - valid inline scalar (`leaf <v>;`, len(Keys)==2 && len(Children)==0): ok=true
+//   - valid single-entry block (`leaf { <v>; }`, len(Keys)==1 && len(Children)==1,
+//     single leaf child with 1 non-empty key and 0 children): ok=true
+//   - any extra token, extra block child, mixed Keys+Children, or nested block: ok=false
+func portMirroringScalarLeafValue(n *Node) (val string, empty bool, ok bool) {
+	if n == nil {
+		return "", true, false
+	}
+	if len(n.Keys) <= 1 && len(n.Children) == 0 {
+		return "", true, false
+	}
+	if len(n.Keys) == 2 && len(n.Children) == 0 {
+		if n.Keys[1] == "" {
+			return "", true, false
+		}
+		return n.Keys[1], false, true
+	}
+	if len(n.Keys) == 1 && len(n.Children) == 1 {
+		ch := n.Children[0]
+		if ch != nil && ch.IsLeaf && len(ch.Children) == 0 && len(ch.Keys) == 1 {
+			if ch.Keys[0] == "" {
+				return "", true, false
+			}
+			return ch.Keys[0], false, true
+		}
+	}
+	return "", false, false
 }
 
 // validatePortMirroringZeroIngress15650 is the #15256 zero-ingress shape
@@ -2462,6 +2524,38 @@ func validatePortMirroringZeroIngress15650(fo *ForwardingOptionsConfig, lenient 
 	var errs []string
 	for _, name := range names {
 		errs = append(errs, fmt.Sprintf("port-mirroring instance %q: no ingress interfaces configured (an instance with zero ingress interfaces mirrors nothing) — add `input ingress interface <if>` or remove the instance", name))
+	}
+	if !lenient {
+		return fmt.Errorf("%s", errs[0])
+	}
+	if warnings != nil {
+		*warnings = append(*warnings, errs...)
+	}
+	return nil
+}
+
+// validatePortMirroringOutputRequired19485 is the #19485 missing-output
+// commit gate, deferred to after all forwarding-options roots have merged
+// (#15650 split input/output). Strict rejects; lenient warns (#1960) and
+// PortMirroringInstanceExcludedReason drops the instance fail-closed at
+// runtime while show surfaces annotate it.
+func validatePortMirroringOutputRequired19485(fo *ForwardingOptionsConfig, lenient bool, warnings *[]string) error {
+	if fo == nil || fo.PortMirroring == nil {
+		return nil
+	}
+	var names []string
+	for name, inst := range fo.PortMirroring.Instances {
+		if inst == nil || inst.Output == "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	var errs []string
+	for _, name := range names {
+		errs = append(errs, fmt.Sprintf("port-mirroring instance %q: no output interface configured (an instance without an output interface mirrors nothing) — add `output interface <if>` or remove the instance (#19485)", name))
 	}
 	if !lenient {
 		return fmt.Errorf("%s", errs[0])

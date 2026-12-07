@@ -75,6 +75,7 @@ func TestScreen15256_UnknownStillRejected(t *testing.T) {
 func TestPortMirroring15256_ProbeCasesRefusedOrWarn(t *testing.T) {
 	valid := []string{
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
 		"set forwarding-options port-mirroring instance pm1 input ingress interface ge-0/0/0.0",
 		"set forwarding-options port-mirroring instance pm1 output interface ge-0/0/1.0",
 	}
@@ -97,7 +98,10 @@ func TestPortMirroring15256_ProbeCasesRefusedOrWarn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := valid
 			if tc.name == "zero ingress" {
-				lines = []string{"set forwarding-options port-mirroring instance pm1 output interface ge-0/0/1.0"}
+				lines = []string{
+					"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+					"set forwarding-options port-mirroring instance pm1 output interface ge-0/0/1.0",
+				}
 			} else if tc.name == "global form" {
 				lines = []string{tc.extra}
 			} else {

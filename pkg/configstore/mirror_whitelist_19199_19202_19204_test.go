@@ -13,6 +13,7 @@ func TestCheckTextMirrorAndWhiteList19199_19202_19204(t *testing.T) {
 interfaces {
     ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
     ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
+    ge-0/0/9 { unit 0 { family inet { address 10.0.9.1/24; } } }
 }
 forwarding-options {
     port-mirroring {
@@ -113,17 +114,17 @@ security {
 		}{
 			{
 				name: "mirror_nested_option",
-				text: `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }
+				text: `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } ge-0/0/9 { unit 0 { family inet { address 10.0.9.1/24; } } } }
 forwarding-options { port-mirroring { instance pm1 { input { ingress { interface { ge-0/0/1.0 { bogus-option; } } } } output { interface ge-0/0/9.0; } } } }`,
 			},
 			{
 				name: "mirror_nested_empty_block",
-				text: `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } }
+				text: `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } ge-0/0/9 { unit 0 { family inet { address 10.0.9.1/24; } } } }
 forwarding-options { port-mirroring { instance pm1 { input { ingress { interface { ge-0/0/1.0 { } } } } output { interface ge-0/0/9.0; } } } }`,
 			},
 			{
 				name: "mirror_multi_token_block_child",
-				text: `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } } }
+				text: `interfaces { ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } } ge-0/0/9 { unit 0 { family inet { address 10.0.9.1/24; } } } }
 forwarding-options { port-mirroring { instance pm1 { input { ingress { interface { ge-0/0/1.0 ge-0/0/2.0; } } } } output { interface ge-0/0/9.0; } } } }`,
 			},
 			{
@@ -139,8 +140,12 @@ security { address-book { global { address w1 192.0.2.10/32; address w2 192.0.2.
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if _, err := CheckText(tc.text, -1); err == nil {
+				_, err := CheckText(tc.text, -1)
+				if err == nil {
 					t.Fatalf("CheckText accepted malformed %s", tc.name)
+				}
+				if strings.Contains(err.Error(), "output interface") {
+					t.Fatalf("CheckText(%s) failed on output interface instead of #19199 malformed block: %v", tc.name, err)
 				}
 			})
 		}
@@ -169,6 +174,7 @@ forwarding-options {
 		cfg, err := CheckText(`
 interfaces {
     ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+    ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
 }
 forwarding-options {
     port-mirroring instance V input ingress interface ge-0/0/0.0;

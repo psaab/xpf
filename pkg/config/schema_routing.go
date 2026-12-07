@@ -990,7 +990,12 @@ var schemaForwardingOptions = &schemaNode{desc: "Packet forwarding options", chi
 	"port-mirroring": {desc: "Port mirroring", closedWorld: true, children: map[string]*schemaNode{
 		"instance": {desc: "Port mirroring instance", args: 1, placeholder: "<instance-name>", children: map[string]*schemaNode{
 			"input": {desc: "Mirrored input traffic (rate, ingress interfaces)", children: map[string]*schemaNode{
-				"rate": {desc: "Sample 1-in-N packets (0 mirrors every packet)", args: 1, placeholder: "<rate>", children: nil},
+				// #19485: `input rate <n>` feeds the 32-bit wire field
+				// `Rate: uint32(inst.InputRate)` (mirror_exclusion_reason.go #8597);
+				// enforce [0, maxWireU32] matching the sampling sibling above.
+				"rate": {desc: "Sample 1-in-N packets (0 mirrors every packet)", args: 1, placeholder: "<rate>",
+					valueType: ValueInteger, valueDesc: "Port-mirroring sampling rate 1-in-N (0..4294967295; 0 mirrors every packet)",
+					valueExamples: []string{"0", "1", "1000"}, validator: ValidateInteger(0, maxWireU32), children: nil},
 				"ingress": {desc: "Interfaces to mirror at ingress", children: map[string]*schemaNode{
 					"interface": {desc: "Ingress interface to mirror", args: 1, multi: true, placeholder: "<interface>", children: nil, refuseNonLeafBlockChildren: true},
 				}},

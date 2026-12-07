@@ -33,6 +33,8 @@ func TestPortMirroringAliasedControlCompiles15651(t *testing.T) {
 	cfg, err := compilePortMirroringSet(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+		"set interfaces mon0 unit 0 family inet address 10.0.10.1/24",
+		"set interfaces mon1 unit 0 family inet address 10.0.11.1/24",
 		"set forwarding-options port-mirroring instance span1 input ingress interface ge-0/0/0.0",
 		"set forwarding-options port-mirroring instance span1 output interface mon0",
 		"set forwarding-options port-mirroring instance span2 input ingress interface ge-0/0/1.0",

@@ -15,6 +15,7 @@ func TestPortMirroringIngressAllSixSpellings19199(t *testing.T) {
 	baseIfaces := `interfaces {
     ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
     ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
+    ge-0/0/9 { unit 0 { family inet { address 10.0.9.1/24; } } }
 }
 `
 	cases := []struct {
@@ -517,6 +518,7 @@ func TestPortMirroringIngressUndefinedRefRejected19202(t *testing.T) {
 		t.Run("defined_twin_"+tc.name, func(t *testing.T) {
 			tree := buildTree(t, []string{
 				"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+				"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
 				"set forwarding-options port-mirroring instance pm1 input ingress interface " + tc.ref,
 				"set forwarding-options port-mirroring instance pm1 output interface ge-0/0/1.0",
 			})
@@ -542,6 +544,7 @@ func TestPortMirroringIngressUndefinedRefRejected19202(t *testing.T) {
 func TestPortMirroringElidedChainFoldsToBraced19204(t *testing.T) {
 	ifaces := `interfaces {
     ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+    ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
     ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
 }
 `

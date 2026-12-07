@@ -97,10 +97,10 @@ func TestCompactNormalizeScopePreservesCompiledResult8690(t *testing.T) {
 		pre := ""
 		switch siteKeyEarly {
 		case "forwarding-options port-mirroring instance":
-			pre = `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } } } `
+			pre = `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } } ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } } `
 		case "forwarding-options port-mirroring instance xpfarg input rate":
 			v1, v2 = "1", "2"
-			pre = `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } } } `
+			pre = `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } } ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } } } `
 			ctx = "input { ingress { interface ge-0/0/0.0; } } output { interface ge-0/0/1.0; } "
 		case "system archival configuration archive-sites":
 			v1, v2 = "scp://backup@10.0.0.1:/configs", "scp://backup@10.0.0.2:/configs"

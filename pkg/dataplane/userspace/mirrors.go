@@ -7,20 +7,6 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// buildMirrorConfigSnapshots resolves forwarding-options port-mirroring into
-// the per-ingress mirror table. The table contract is one output per ingress
-// ifindex, so a duplicate ingress ifindex (the same physical interface used as
-// an ingress source by more than one instance) or a negative sampling rate is
-// a SCOPE-DROP: the offending entry is skipped with a specific warning and the
-// remaining valid entries are still published (#3972). One typo must never
-// silently disable ALL mirroring.
-//
-// config.compilePortMirroring already HARD-REJECTS these cases at commit time,
-// so this scope-drop is defense-in-depth for a config that reaches the
-// snapshot builder without passing the commit gate (e.g. a stale on-disk
-// config written by an older build). It replaces the pre-#3972
-// whole-table-fail-closed-on-warn behavior that dropped every valid mirror
-// session on a single bad entry.
 // MirrorExclusion records ONE port-mirroring entry the builder refused to
 // install, and why (#7357 §2).
 //
@@ -53,6 +39,22 @@ type MirrorExclusion struct {
 	Reason   string `json:"reason"`
 }
 
+// buildMirrorConfigSnapshots resolves forwarding-options port-mirroring into
+// the per-ingress mirror table. The table contract is one output per ingress
+// ifindex, so a duplicate ingress ifindex (the same physical interface used as
+// an ingress source by more than one instance) or an out-of-range sampling
+// rate is a SCOPE-DROP: the offending entry is skipped with a specific warning
+// and the remaining valid entries are still published (#3972). One typo must
+// never silently disable ALL mirroring.
+//
+// config.compilePortMirroring and the post-section port-mirroring commit gates
+// already HARD-REJECT duplicate ingress, out-of-range rates, missing output,
+// and undefined ingress/output interfaces at commit time (#3972, #15256,
+// #15651, #19202, #19485), so this scope-drop is defense-in-depth for a config
+// that reaches the snapshot builder without passing the commit gate (e.g. a
+// stale on-disk config written by an older build). It replaces the pre-#3972
+// whole-table-fail-closed-on-warn behavior that dropped every valid mirror
+// session on a single bad entry.
 func buildMirrorConfigSnapshots(cfg *config.Config, interfaces []InterfaceSnapshot) ([]MirrorConfigSnapshot, []MirrorExclusion) {
 	if cfg == nil || cfg.ForwardingOptions.PortMirroring == nil || len(cfg.ForwardingOptions.PortMirroring.Instances) == 0 {
 		return nil, nil
@@ -174,16 +176,19 @@ func buildMirrorConfigSnapshots(cfg *config.Config, interfaces []InterfaceSnapsh
 		if inst == nil {
 			continue
 		}
-		// Config-decidable drops: no output interface, or a negative rate that
-		// would wrap in uint32(inst.InputRate) below. Drop only this instance;
-		// the commit gate (validateSamplingInputRateStrict) rejects it up
-		// front, so this is the lenient load / peer-sync backstop.
+		// Config-decidable drops: no output interface, or an out-of-range rate
+		// (negative or > math.MaxUint32) that would wrap in uint32(inst.InputRate)
+		// below. Drop only this instance; the strict commit gates
+		// (compilePortMirroring and validatePortMirroringOutputRequired19485)
+		// reject these up front, while validatePortMirroringOutputInterfaceDefinedStrict
+		// gates undefined output interfaces handled below, so this is the lenient
+		// load / peer-sync backstop (#19485).
 		//
 		// #6534: the verdict is config.PortMirroringInstanceExcludedReason so
-		// this builder and BOTH port-mirroring show surfaces cannot disagree
-		// about which instances are armed. The two interface-resolution drops
-		// below are NOT in that predicate — they depend on the runtime ifindex
-		// table, which a config-only renderer cannot reach.
+		// this builder and all three port-mirroring show surfaces cannot disagree
+		// about which instances are armed. The interface-resolution drops below
+		// are NOT in that predicate — they depend on the runtime ifindex table,
+		// which a config-only renderer cannot reach.
 		if reason := config.PortMirroringInstanceExcludedReason(inst); reason != "" {
 			slog.Warn("port-mirroring: skipping instance (fail-closed)",
 				"name", name, "reason", reason, "rate", inst.InputRate, "output", inst.Output)

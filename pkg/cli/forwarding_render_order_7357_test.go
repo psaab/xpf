@@ -50,6 +50,10 @@ func mirrorOrderStore(t *testing.T) *configstore.Store {
 			}
 		}
 	}
+	// #19485: port-mirroring output interfaces must be defined under `interfaces`.
+	if _, err := store.LoadSet("set interfaces ge-0/0/9 unit 0 family inet address 10.0.9.1/24"); err != nil {
+		t.Fatalf("LoadSet(ge-0/0/9) error = %v", err)
+	}
 	if _, err := store.Commit(); err != nil {
 		t.Fatalf("Commit() error = %v", err)
 	}

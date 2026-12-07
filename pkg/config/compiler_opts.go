@@ -1502,8 +1502,11 @@ type compileOpts struct {
 	// (#1960 no-brick); the 0-limit policer behaves exactly as before.
 	// Same doctrine as lenientPolicerUnknownActions.
 	lenientPolicerMissingLimits bool
-	// lenientPortMirroring15256 (#15256 A85-04) downgrades the port-mirroring
-	// shape gate to a cfg.Warnings entry on tolerant load / peer-sync.
+	// lenientPortMirroring15256 (#15256 A85-04, #19199, #19485) downgrades the
+	// port-mirroring inline shape gates (unmodelled/unknown statements, zero
+	// ingress, empty/malformed ingress/output/rate leaves, conflicting output
+	// interfaces, and input rate above math.MaxUint32) to cfg.Warnings entries
+	// on tolerant load / peer-sync (#1960).
 	lenientPortMirroring15256 bool
 	// lenientFilterDSCP (#3309) downgrades the firewall-filter DSCP /
 	// traffic-class range gate (validateFilterDSCPStrict) from a hard compile
@@ -1675,6 +1678,20 @@ type compileOpts struct {
 	// peer-synced config still boots and the mirror builder skips the
 	// unresolved input interface at runtime.
 	lenientPortMirroringIngressDefined19202 bool
+	// lenientPortMirroringOutputRequired19485 (#19485) downgrades the
+	// post-merge port-mirroring missing-output gate
+	// (validatePortMirroringOutputRequired19485) to a cfg.Warnings entry on
+	// tolerant load / peer-sync (#1960); an already-persisted or peer-synced
+	// config still boots while PortMirroringInstanceExcludedReason drops the
+	// instance fail-closed and show surfaces annotate it.
+	lenientPortMirroringOutputRequired19485 bool
+	// lenientPortMirroringOutputDefined19485 (#19485) downgrades the
+	// post-section port-mirroring output-interface definedness gate
+	// (validatePortMirroringOutputInterfaceDefinedStrict) to a cfg.Warnings
+	// entry on tolerant load / peer-sync (#1960); an already-persisted or
+	// peer-synced config still boots while buildMirrorConfigSnapshots drops
+	// the instance with a MirrorExclusion when the output has no ifindex.
+	lenientPortMirroringOutputDefined19485 bool
 	// lenientSamplingSourceAddress (#11445) downgrades invalid sampling flow
 	// export source-address literals or family mismatches to warnings during
 	// tolerant load / peer-sync. Strict commit rejects them because the
@@ -4184,6 +4201,8 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientSamplingInputRate = true
 	o.lenientPortMirroringIngressAlias15651 = true
 	o.lenientPortMirroringIngressDefined19202 = true
+	o.lenientPortMirroringOutputRequired19485 = true
+	o.lenientPortMirroringOutputDefined19485 = true
 	o.lenientSamplingSourceAddress = true
 	o.lenientFamilyMembers17196 = true
 	o.lenientSSHKnownHosts16770 = true

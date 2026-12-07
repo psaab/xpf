@@ -1107,6 +1107,107 @@ func validatePortMirroringIngressInterfaceDefinedStrict(cfg *Config) error {
 	return nil
 }
 
+// validatePortMirroringOutputInterfaceDefinedStrict (#19485) hard-rejects, at
+// commit / commit-check, a `forwarding-options port-mirroring instance <I>
+// output interface <if>` naming an interface or logical unit that is not
+// materialized in the dataplane interface snapshot (undeclared interface or
+// unit, loopback `lo0`/`lo0.0`, IRB `irb`/`irb.<n>`, unitless tunnel implicit
+// `.0`, or unzoned bind-interface-only `st*`). Output counterpart of
+// validatePortMirroringIngressInterfaceDefinedStrict (#19202): without this
+// gate, unresolvable output interfaces committed cleanly and silently dropped
+// the entire mirror instance at runtime in buildMirrorConfigSnapshots
+// (`output interface ... has no ifindex`).
+func validatePortMirroringOutputInterfaceDefinedStrict(cfg *Config) error {
+	if cfg == nil || cfg.ForwardingOptions.PortMirroring == nil {
+		return nil
+	}
+	insts := cfg.ForwardingOptions.PortMirroring.Instances
+	if len(insts) == 0 {
+		return nil
+	}
+	declared := declaredInterfaceIndex(cfg)
+	names := make([]string, 0, len(insts))
+	for name := range insts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		inst := insts[name]
+		if inst == nil || inst.Output == "" {
+			continue
+		}
+		if ok, reason := portMirroringOutputRefDefined(cfg, declared, inst.Output); !ok {
+			return fmt.Errorf("forwarding-options port-mirroring instance %q: output interface %q is not defined (%s); define it under `interfaces` in the same commit (#19485)",
+				name, inst.Output, reason)
+		}
+	}
+	return nil
+}
+
+// portMirroringOutputRefDefined (#19485) reports whether `ref` names an
+// interface or logical unit that buildInterfaceSnapshotsFrom +
+// buildMirrorConfigSnapshots can resolve to a live kernel ifindex:
+//   - rejects loopback (`lo0`/`lo0.0`/`lo`) and IRB (`irb`/`irb.<n>`), which
+//     snapshotLinuxName does not materialize as mirror-capable kernel netdevs;
+//   - rejects unitless tunnel implicit `.0` (`gr-0/0/0.0` without authored
+//     `unit 0`), since buildInterfaceSnapshotsFrom emits only the bare row;
+//   - admits stanza-less bind-interface-only secure tunnels (`st0.0`/`st0`)
+//     ONLY when authored in a non-quarantined security zone and matching the
+//     synthesized row's Name or LinuxName (#7949 / #13100).
+func portMirroringOutputRefDefined(cfg *Config, declared map[string]*InterfaceConfig, ref string) (bool, string) {
+	s := splitInterfaceRefWithDeclared(func(n string) bool {
+		_, ok := declared[n]
+		return ok
+	}, ref)
+	base := s.Base
+	if IsLoopbackIfName(base) || base == "lo" {
+		return false, "loopback interface is not a valid port-mirroring output interface"
+	}
+	if base == "irb" {
+		return false, "IRB interface is not materialized as a kernel netdev for port-mirroring output"
+	}
+	reason := unresolvedInterfaceRef(declared, ref)
+	if reason == "" {
+		return true, ""
+	}
+	if portMirroringZonedBindOnlySecureTunnel(cfg, ref, s) {
+		return true, ""
+	}
+	return false, reason
+}
+
+func portMirroringZonedBindOnlySecureTunnel(cfg *Config, ref string, s InterfaceRefSplit) bool {
+	if cfg == nil || len(cfg.Security.Zones) == 0 {
+		return false
+	}
+	unitRef := ref
+	if !s.HasUnit {
+		unitRef = ref + ".0"
+	}
+	dev, ok := cfg.SecureTunnelNetdevForRef(unitRef)
+	if !ok || dev == "" {
+		return false
+	}
+	if !s.HasUnit && dev != LinuxIfName(ref) {
+		return false
+	}
+	droppedZones := ZoneQuarantineExclusionsForConfig(cfg)
+	for zoneName, zone := range cfg.Security.Zones {
+		if zone == nil {
+			continue
+		}
+		if _, drop := droppedZones[zoneName]; drop {
+			continue
+		}
+		for _, zif := range zone.Interfaces {
+			if zif == unitRef || (!s.HasUnit && zif == ref) || (s.HasUnit && zif == s.Base && unitRef == s.Base+".0") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func portMirroringIngressRefDefined19202(cfg *Config, declared map[string]*InterfaceConfig, ref string) (bool, string) {
 	reason := unresolvedInterfaceRef(declared, ref)
 	if reason == "" {

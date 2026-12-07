@@ -2443,6 +2443,7 @@ func TestPortMirroringHierarchical(t *testing.T) {
 	input := `interfaces {
     trust0 { unit 0 { family inet { address 10.0.0.1/24; } } }
     dmz0 { unit 0 { family inet { address 10.0.1.1/24; } } }
+    monitor0 { unit 0 { family inet { address 10.0.9.1/24; } } }
 }
 forwarding-options {
     port-mirroring {
@@ -2493,7 +2494,7 @@ forwarding-options {
 
 func TestPortMirroringFlatSet(t *testing.T) {
 	tree := &ConfigTree{}
-	cmds := []string{"set interfaces wan0 unit 0 family inet address 10.0.0.1/24", "set forwarding-options port-mirroring instance span1 input rate 50", "set forwarding-options port-mirroring instance span1 input ingress interface wan0", "set forwarding-options port-mirroring instance span1 output interface monitor0"}
+	cmds := []string{"set interfaces wan0 unit 0 family inet address 10.0.0.1/24", "set interfaces monitor0 unit 0 family inet address 10.0.9.1/24", "set forwarding-options port-mirroring instance span1 input rate 50", "set forwarding-options port-mirroring instance span1 input ingress interface wan0", "set forwarding-options port-mirroring instance span1 output interface monitor0"}
 	for _, cmd := range cmds {
 		path, err := ParseSetCommand(cmd)
 		if err != nil {
@@ -2527,7 +2528,7 @@ func TestPortMirroringFlatSet(t *testing.T) {
 }
 
 func TestPortMirroringSetSyntaxMultiInput(t *testing.T) {
-	cmds := []string{"set interfaces trust0 unit 0 family inet address 10.0.0.1/24", "set interfaces untrust0 unit 0 family inet address 10.0.1.1/24", "set forwarding-options port-mirroring instance span1 input ingress interface trust0", "set forwarding-options port-mirroring instance span1 input ingress interface untrust0", "set forwarding-options port-mirroring instance span1 input rate 10", "set forwarding-options port-mirroring instance span1 output interface monitor0"}
+	cmds := []string{"set interfaces trust0 unit 0 family inet address 10.0.0.1/24", "set interfaces untrust0 unit 0 family inet address 10.0.1.1/24", "set interfaces monitor0 unit 0 family inet address 10.0.9.1/24", "set forwarding-options port-mirroring instance span1 input ingress interface trust0", "set forwarding-options port-mirroring instance span1 input ingress interface untrust0", "set forwarding-options port-mirroring instance span1 input rate 10", "set forwarding-options port-mirroring instance span1 output interface monitor0"}
 	tree := &ConfigTree{}
 	for _, cmd := range cmds {
 		tokens, err := ParseSetCommand(cmd)
@@ -2644,6 +2645,8 @@ func TestPortMirroringAllValidFlatSetCompilesAllEntries(t *testing.T) {
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
 		"set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/24",
+		"set interfaces mon0 unit 0 family inet address 10.0.10.1/24",
+		"set interfaces mon1 unit 0 family inet address 10.0.11.1/24",
 		"set forwarding-options port-mirroring instance span1 input rate 10",
 		"set forwarding-options port-mirroring instance span1 input ingress interface ge-0/0/0.0",
 		"set forwarding-options port-mirroring instance span1 output interface mon0",
@@ -2674,6 +2677,7 @@ func TestPortMirroringAllValidFlatSetCompilesAllEntries(t *testing.T) {
 func TestPortMirroringHierarchicalSimple(t *testing.T) {
 	input := `interfaces {
     trust0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+    monitor0 { unit 0 { family inet { address 10.0.9.1/24; } } }
 }
 forwarding-options {
     port-mirroring {

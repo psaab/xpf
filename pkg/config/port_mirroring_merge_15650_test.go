@@ -30,7 +30,9 @@ func TestPortMirroringSplitHierarchicalMerges15650(t *testing.T) {
 	// instance. All must survive merged.
 	text := `interfaces {
     ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+    ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
     ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
+    ge-0/0/3 { unit 0 { family inet { address 10.0.3.1/24; } } }
     ge-0/0/4 { unit 0 { family inet { address 10.0.4.1/24; } } }
 }
 forwarding-options {
@@ -102,6 +104,7 @@ func TestPortMirroringSplitInputOutputChildren15650(t *testing.T) {
 	text := `interfaces {
     ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
     ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
+    ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
 }
 forwarding-options {
     port-mirroring {
@@ -154,6 +157,7 @@ func TestPortMirroringOutputFirstAcrossRoots15650(t *testing.T) {
 	// zero-ingress gate must fire only on the final merged instance.
 	text := `interfaces {
     ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+    ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
 }
 forwarding-options {
     port-mirroring {

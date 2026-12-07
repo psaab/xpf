@@ -25,15 +25,16 @@ import (
 // instance's rate and interfaces; the local CLI's version of the same command
 // shows all of them.
 //
-// Reachability is worse than the lenient-load backstop the NAT family needs.
-// Nothing in the strict commit gates rejects an instance with no `output
-// interface` — compilePortMirroring rejects only a negative or non-integer
-// rate, and there is no strict validator for a missing output — so
-// `no output interface configured` is reachable through an ORDINARY commit,
-// which is what the fixture below performs.
+// Post-#19485, strict Commit hard-rejects a missing `output interface` (as
+// well as undefined output interfaces and input rates above math.MaxUint32),
+// so `no output interface configured` is now a lenient-load / peer-sync
+// backstop (#1960) for already-persisted pre-#19485 configs — which is what
+// the fixture below loads via SyncApply.
 
-// mirrorSurfaceCLIStore commits one healthy and one dropped instance through
-// the ordinary commit path.
+// mirrorSurfaceCLIStore loads one healthy and one dropped (missing-output)
+// instance through the lenient SyncApply path (simulating a peer-synced or
+// persisted pre-#19485 config, #1960; strict Commit now rejects missing output
+// per #19485).
 //
 // Two instances, not one, on purpose: with a single dropped instance a
 // renderer that unconditionally printed the annotation would pass every cell.
@@ -42,13 +43,11 @@ import (
 func mirrorSurfaceCLIStore(t *testing.T) *configstore.Store {
 	t.Helper()
 	store := newConfigStore(t, filepath.Join(t.TempDir(), "xpf.conf"))
-	if err := store.EnterConfigure(); err != nil {
-		t.Fatalf("EnterConfigure() error = %v", err)
-	}
-	if err := store.LoadOverride(`
+	if _, err := store.SyncApply(`
 interfaces {
     ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
     ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
+    ge-0/0/9 { unit 0 { family inet { address 10.0.9.1/24; } } }
 }
 forwarding-options {
     port-mirroring {
@@ -73,15 +72,8 @@ forwarding-options {
         }
     }
 }
-`); err != nil {
-		t.Fatalf("LoadOverride() error = %v", err)
-	}
-	if _, err := store.Commit(); err != nil {
-		t.Fatalf("Commit() error = %v — the fixture's premise is that a "+
-			"port-mirroring instance with no output interface commits cleanly; "+
-			"if a strict gate now rejects it, this test is exercising a state "+
-			"the operator can no longer reach and must be rewritten against the "+
-			"lenient Load/SyncApply path instead", err)
+`, nil); err != nil {
+		t.Fatalf("SyncApply() error = %v — lenient peer-sync/load must boot a persisted missing-output instance (#1960)", err)
 	}
 	cfg := store.ActiveConfig()
 	if cfg == nil {

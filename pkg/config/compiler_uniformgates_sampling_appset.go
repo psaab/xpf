@@ -121,6 +121,19 @@ func runUniformGatesSamplingAppSet(tree *ConfigTree, cfg *Config, opts compileOp
 		}
 	}
 
+	// #19485: port-mirroring output-interface definedness gate. Strict commit
+	// rejects an output interface naming no configured interface or logical
+	// unit; tolerant load / peer-sync downgrades to a warning (#1960) and the
+	// mirror builder drops the instance fail-closed at runtime.
+	if err := validatePortMirroringOutputInterfaceDefinedStrict(cfg); err != nil {
+		if opts.lenientPortMirroringOutputDefined19485 {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("port-mirroring output interface defined (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #2217 Finding B: application-set member cross-reference. An
 	// `applications application-set <set>` member referencing neither a defined
 	// application (user / junos-* predefined) nor a defined nested

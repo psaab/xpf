@@ -15,9 +15,9 @@ import (
 // renderer into an exact duplicate reds here rather than passing because the
 // two copies happen to agree on the day.
 func TestCLIPortMirroringRoutesThroughTheSharedFormatter_7357(t *testing.T) {
-	// Reuse the #6534 fixture: one armed and one DROPPED instance, committed
-	// through the ordinary path, so the compared text carries the annotation
-	// rather than only the happy path.
+	// Reuse the #6534 fixture: one armed and one DROPPED instance, loaded
+	// through the lenient SyncApply path (#19485), so the compared text
+	// carries the annotation rather than only the happy path.
 	c := &CLI{store: mirrorSurfaceCLIStore(t)}
 	got := captureStdout(t, func() {
 		if err := c.showPortMirroring(); err != nil {
