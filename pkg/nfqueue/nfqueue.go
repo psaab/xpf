@@ -149,20 +149,31 @@ type QueueStats struct {
 }
 
 // Queue is one bound NFQUEUE. A Queue is safe for concurrent Verdict calls;
-// Close must not race with Recv (the caller ensures Recv has returned).
-// Verdict after Close returns ErrClosed.
+// Close wakes any Recv parked in ppoll and waits for it to exit before tearing
+// down the underlying file descriptors. Verdict and Recv after Close return
+// ErrClosed.
 type Queue struct {
-	id int
-	fd int
+	id        int
+	fd        int
+	wakeFD    int
+	hasWakeFD bool
 
-	mu         sync.Mutex  // serializes verdict sends and Close against fd teardown
-	closing    atomic.Bool // fast-path close flag so Verdict aborts EAGAIN waits promptly
-	closed     bool
-	verdictBuf [32]byte // reusable NFQNL_MSG_VERDICT buffer; protected by mu
+	mu          sync.Mutex  // serializes verdict sends and Close against fd teardown
+	recvMu      sync.Mutex  // serializes Recv against Close's fd teardown; never held while taking mu
+	wakeOnce    sync.Once   // ensures wakeFD is written at most once
+	closing     atomic.Bool // fast-path close flag so Verdict and Recv abort promptly
+	closed      bool
+	verdictBuf  [32]byte       // reusable NFQNL_MSG_VERDICT buffer; protected by mu
+	recvPollFds [2]unix.PollFd // reusable ppoll fd set; protected by recvMu
+	recvPollTS  unix.Timespec  // reusable ppoll timeout; protected by recvMu
 
 	seq     atomic.Uint32
 	pending []*Packet
 	recvBuf []byte
+
+	// Optional unexported hooks for deterministic in-package tests; nil in production.
+	pollFn func(fds []unix.PollFd, ts *unix.Timespec, sigmask *unix.Sigset_t) (int, error)
+	nowFn  func() time.Time
 
 	held              atomic.Uint64
 	accepted          atomic.Uint64
@@ -211,7 +222,15 @@ func openWithFamilies(queueID uint16, protocolFamilies []int) (*Queue, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nfqueue: socket NETLINK_NETFILTER: %w", err)
 	}
-	closeOnErr := func() { _ = unix.Close(fd) }
+	wakeFD, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("nfqueue: eventfd: %w", err)
+	}
+	closeOnErr := func() {
+		_ = unix.Close(fd)
+		_ = unix.Close(wakeFD)
+	}
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		closeOnErr()
 		return nil, fmt.Errorf("nfqueue: bind netlink: %w", err)
@@ -226,7 +245,13 @@ func openWithFamilies(queueID uint16, protocolFamilies []int) (*Queue, error) {
 	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<22)
 	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 1<<22)
 
-	q := &Queue{id: int(queueID), fd: fd, recvBuf: make([]byte, recvBufSize)}
+	q := &Queue{
+		id:        int(queueID),
+		fd:        fd,
+		wakeFD:    wakeFD,
+		hasWakeFD: true,
+		recvBuf:   make([]byte, recvBufSize),
+	}
 	q.seq.Store(uint32(time.Now().UnixNano() & 0xffffff))
 	// Protocol-family binds. Another socket may already hold a family in this
 	// netns; that is not our queue, so EBUSY is tolerated here.
@@ -282,12 +307,41 @@ func (q *Queue) Stats() QueueStats {
 	}
 }
 
+func (q *Queue) now() time.Time {
+	if q.nowFn != nil {
+		return q.nowFn()
+	}
+	return time.Now()
+}
+
+func (q *Queue) ppoll(pfds []unix.PollFd, ts *unix.Timespec) (int, error) {
+	if q.pollFn != nil {
+		return q.pollFn(pfds, ts, nil)
+	}
+	return unix.Ppoll(pfds, ts, nil)
+}
+
+func (q *Queue) signalWake() {
+	if !q.hasWakeFD {
+		return
+	}
+	q.wakeOnce.Do(func() {
+		var one [8]byte
+		binary.LittleEndian.PutUint64(one[:], 1)
+		_, _ = unix.Write(q.wakeFD, one[:])
+	})
+}
+
 // Close unbinds the queue and closes the socket. It is idempotent: a second
-// Close returns nil. Close must not race with Recv; Verdict after Close returns
-// ErrClosed. Packets still held when the socket is destroyed die by the
-// kernel's default queue teardown behavior.
+// Close returns nil. Close wakes any Recv parked in ppoll and waits for it to
+// exit before closing the underlying file descriptors; Verdict and Recv after
+// Close return ErrClosed. Packets still held when the socket is destroyed die
+// by the kernel's default queue teardown behavior.
 func (q *Queue) Close() error {
 	q.closing.Store(true)
+	q.signalWake()
+	q.recvMu.Lock()
+	defer q.recvMu.Unlock()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -300,37 +354,73 @@ func (q *Queue) Close() error {
 	// releases any PF bind that this socket itself acquired without touching
 	// another queue's family registration.
 	_ = q.sendConfig(q.ID(), nfqnlCfgCmdUnbind, 0, nil, false)
-	return unix.Close(q.fd)
+	err := unix.Close(q.fd)
+	if q.hasWakeFD && q.wakeFD != q.fd {
+		if werr := unix.Close(q.wakeFD); err == nil {
+			err = werr
+		}
+	}
+	return err
 }
+
+// Recv waits until a held packet arrives, deadline expires (returning
+// ErrTimeout), or the queue is closed (returning ErrClosed). Uses ppoll with
+// nanosecond remaining duration so sub-millisecond deadline tails never
+// busy-spin poll(fd, 0).
 func (q *Queue) Recv(deadline time.Time) (*Packet, error) {
+	if q.closing.Load() {
+		return nil, ErrClosed
+	}
+	q.recvMu.Lock()
+	defer q.recvMu.Unlock()
+	if q.closing.Load() || q.closed {
+		return nil, ErrClosed
+	}
 	if len(q.pending) > 0 {
 		pkt := q.pending[0]
 		q.pending[0] = nil
 		q.pending = q.pending[1:]
 		return pkt, nil
 	}
+	q.recvPollFds[0] = unix.PollFd{Fd: int32(q.fd), Events: unix.POLLIN}
+	pfdCount := 1
+	if q.hasWakeFD {
+		q.recvPollFds[1] = unix.PollFd{Fd: int32(q.wakeFD), Events: unix.POLLIN}
+		pfdCount = 2
+	}
 	for {
-		timeoutMs := int(time.Until(deadline).Milliseconds())
-		if timeoutMs < 0 {
-			timeoutMs = 0
+		if q.closing.Load() {
+			return nil, ErrClosed
 		}
-		pfds := []unix.PollFd{{Fd: int32(q.fd), Events: unix.POLLIN}}
-		n, err := unix.Poll(pfds, timeoutMs)
+		rem := deadline.Sub(q.now())
+		if rem <= 0 {
+			return nil, ErrTimeout
+		}
+		q.recvPollFds[0].Revents = 0
+		q.recvPollFds[1].Revents = 0
+		q.recvPollTS = unix.NsecToTimespec(rem.Nanoseconds())
+		n, err := q.ppoll(q.recvPollFds[:pfdCount], &q.recvPollTS)
+		if q.closing.Load() {
+			return nil, ErrClosed
+		}
 		if err != nil {
 			if err == unix.EINTR {
 				continue
 			}
 			return nil, fmt.Errorf("nfqueue: poll: %w", err)
 		}
+		if pfdCount == 2 && q.recvPollFds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+			return nil, ErrClosed
+		}
 		if n == 0 {
-			if !time.Now().Before(deadline) {
+			if !q.now().Before(deadline) {
 				return nil, ErrTimeout
 			}
 			continue
 		}
 		nr, _, err := unix.Recvfrom(q.fd, q.recvBuf, 0)
 		if err != nil {
-			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+			if err == unix.EINTR || err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 				continue
 			}
 			if err == unix.ENOBUFS {
@@ -672,14 +762,17 @@ func (q *Queue) sendConfig(resID uint16, cmd int, pf int, attrs []nlAttr, wantSe
 // waitAck reads until the ACK (NLMSG_ERROR with code 0) or failure for seq.
 func (q *Queue) waitAck(seq uint32) error {
 	buf := make([]byte, recvBufSize)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := q.now().Add(5 * time.Second)
+	var pfds [1]unix.PollFd
+	pfds[0] = unix.PollFd{Fd: int32(q.fd), Events: unix.POLLIN}
 	for {
-		timeoutMs := int(time.Until(deadline).Milliseconds())
-		if timeoutMs < 0 {
+		rem := deadline.Sub(q.now())
+		if rem <= 0 {
 			return fmt.Errorf("nfqueue: config ack seq=%d: timeout", seq)
 		}
-		pfds := []unix.PollFd{{Fd: int32(q.fd), Events: unix.POLLIN}}
-		n, err := unix.Poll(pfds, timeoutMs)
+		pfds[0].Revents = 0
+		ts := unix.NsecToTimespec(rem.Nanoseconds())
+		n, err := q.ppoll(pfds[:], &ts)
 		if err != nil {
 			if err == unix.EINTR {
 				continue
@@ -687,11 +780,14 @@ func (q *Queue) waitAck(seq uint32) error {
 			return fmt.Errorf("nfqueue: config ack poll: %w", err)
 		}
 		if n == 0 {
-			return fmt.Errorf("nfqueue: config ack seq=%d: timeout", seq)
+			if !q.now().Before(deadline) {
+				return fmt.Errorf("nfqueue: config ack seq=%d: timeout", seq)
+			}
+			continue
 		}
 		nr, _, err := unix.Recvfrom(q.fd, buf, 0)
 		if err != nil {
-			if err == unix.ENOBUFS {
+			if err == unix.EINTR || err == unix.ENOBUFS {
 				continue
 			}
 			return fmt.Errorf("nfqueue: config ack recv: %w", err)
