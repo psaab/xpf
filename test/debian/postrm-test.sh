@@ -50,7 +50,7 @@ patched_postrm() {
       -e "s#^TRANSIT_OWNED_FILE=.*#TRANSIT_OWNED_FILE=$ROOT/var/lib/xpf/transit-gate-owned#" \
       -e "s#^XPF_APT_SRC=/etc/apt/sources.list.d/xpf.sources#XPF_APT_SRC=$ROOT/etc/apt/sources.list.d/xpf.sources#" \
       -e "s#^XPF_APT_PREF=/etc/apt/preferences.d/xpf-channel.pref#XPF_APT_PREF=$ROOT/etc/apt/preferences.d/xpf-channel.pref#" \
-      -e "s#\\[ -d /run/systemd/system \\]#false#" \
+      -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
       "$POSTRM" > "$ROOT/postrm"
     chmod +x "$ROOT/postrm"
 }
@@ -1167,19 +1167,19 @@ scenario_dsh_admin_masked_unit_not_restored() {
 }
 
 # (c) Full normal apt upgrade (prerm upgrade -> postrm upgrade -> postinst
-# configure) preserves all three .requires links and enabled state without
-# starting either fence live.
+# configure) at >= INPUT_FENCE_FLOOR preserves all three .requires links and
+# enabled state without starting either fence live.
 scenario_dsh_normal_upgrade_preserves_requires_without_start() {
     build_dsh_lifecycle_env
     PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
     dsh_assert_all_enabled "fresh"
 
     : > "$DSH_CALL_LOG"
-    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" upgrade "0.0.5001+gbbbb"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" upgrade "0.0.20001+gbbbb"
     dsh_assert_all_enabled "normal-upgrade-after-prerm"
-    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" upgrade "0.0.5001+gbbbb"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" upgrade "0.0.20001+gbbbb"
     dsh_assert_all_enabled "normal-upgrade-after-postrm"
-    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.20000+gaaaa"
     dsh_assert_all_enabled "normal-upgrade"
     dsh_assert_no_live_fence_start "normal-upgrade"
 }
@@ -1260,6 +1260,305 @@ scenario_dsh_oldbug_drops_requires_proves_nontautology() {
 }
 
 
+# === #19407: downgrade boot-fence floors (INPUT_FENCE_FLOOR / TRANSIT_FENCE_FLOOR) ===
+
+seed_fence_links_and_dsh_state() {
+    FENCE_ETC="$ROOT/etc/systemd/system"
+    FENCE_DSH="$ROOT/var/lib/systemd/deb-systemd-helper-enabled"
+    FENCE_TRANSIT_WANTS="$FENCE_ETC/sysinit.target.wants/xpf-transit-closed.service"
+    FENCE_TRANSIT_REQ="$FENCE_ETC/systemd-networkd.service.requires/xpf-transit-closed.service"
+    FENCE_INPUT_WANTS="$FENCE_ETC/sysinit.target.wants/xpf-input-closed.service"
+    FENCE_INPUT_NET_REQ="$FENCE_ETC/systemd-networkd.service.requires/xpf-input-closed.service"
+    FENCE_INPUT_XPFD_REQ="$FENCE_ETC/xpfd.service.requires/xpf-input-closed.service"
+    FENCE_SYSCTL_LOG="$ROOT/fence-systemctl.log"
+
+    mkdir -p \
+        "$FENCE_ETC/sysinit.target.wants" \
+        "$FENCE_ETC/systemd-networkd.service.requires" \
+        "$FENCE_ETC/xpfd.service.requires" \
+        "$FENCE_DSH/sysinit.target.wants" \
+        "$FENCE_DSH/systemd-networkd.service.requires" \
+        "$FENCE_DSH/xpfd.service.requires" \
+        "$ROOT/bin"
+
+    ln -sf "/lib/systemd/system/xpf-transit-closed.service" "$FENCE_TRANSIT_WANTS"
+    ln -sf "/lib/systemd/system/xpf-transit-closed.service" "$FENCE_TRANSIT_REQ"
+    ln -sf "/lib/systemd/system/xpf-input-closed.service" "$FENCE_INPUT_WANTS"
+    ln -sf "/lib/systemd/system/xpf-input-closed.service" "$FENCE_INPUT_NET_REQ"
+    ln -sf "/lib/systemd/system/xpf-input-closed.service" "$FENCE_INPUT_XPFD_REQ"
+
+    printf '%s\n' \
+        "/etc/systemd/system/sysinit.target.wants/xpf-transit-closed.service" \
+        "/etc/systemd/system/systemd-networkd.service.requires/xpf-transit-closed.service" \
+        > "$FENCE_DSH/xpf-transit-closed.service.dsh-also"
+    printf '%s\n' \
+        "/etc/systemd/system/sysinit.target.wants/xpf-input-closed.service" \
+        "/etc/systemd/system/systemd-networkd.service.requires/xpf-input-closed.service" \
+        "/etc/systemd/system/xpfd.service.requires/xpf-input-closed.service" \
+        > "$FENCE_DSH/xpf-input-closed.service.dsh-also"
+
+    : > "$FENCE_DSH/xpf-transit-closed.service.dsh-also.xpf-tmp.4242"
+    : > "$FENCE_DSH/xpf-input-closed.service.dsh-also.xpf-tmp.4242"
+    : > "$FENCE_DSH/sysinit.target.wants/xpf-transit-closed.service"
+    : > "$FENCE_DSH/systemd-networkd.service.requires/xpf-transit-closed.service"
+    : > "$FENCE_DSH/sysinit.target.wants/xpf-input-closed.service"
+    : > "$FENCE_DSH/systemd-networkd.service.requires/xpf-input-closed.service"
+    : > "$FENCE_DSH/xpfd.service.requires/xpf-input-closed.service"
+
+    : > "$FENCE_SYSCTL_LOG"
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$FENCE_SYSCTL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+}
+
+assert_input_fence_present() {
+    _ctx="$1"
+    for _p in \
+        "$FENCE_INPUT_WANTS" \
+        "$FENCE_INPUT_NET_REQ" \
+        "$FENCE_INPUT_XPFD_REQ"; do
+        [ -L "$_p" ] || { echo "FAIL($_ctx): missing input fence symlink $_p"; exit 1; }
+    done
+    for _p in \
+        "$FENCE_DSH/xpf-input-closed.service.dsh-also" \
+        "$FENCE_DSH/sysinit.target.wants/xpf-input-closed.service" \
+        "$FENCE_DSH/systemd-networkd.service.requires/xpf-input-closed.service" \
+        "$FENCE_DSH/xpfd.service.requires/xpf-input-closed.service"; do
+        [ -f "$_p" ] || { echo "FAIL($_ctx): missing input fence DSH state $_p"; exit 1; }
+    done
+}
+
+assert_input_fence_absent() {
+    _ctx="$1"
+    for _p in \
+        "$FENCE_INPUT_WANTS" \
+        "$FENCE_INPUT_NET_REQ" \
+        "$FENCE_INPUT_XPFD_REQ" \
+        "$FENCE_DSH/xpf-input-closed.service.dsh-also" \
+        "$FENCE_DSH/xpf-input-closed.service.dsh-also.xpf-tmp.4242" \
+        "$FENCE_DSH/sysinit.target.wants/xpf-input-closed.service" \
+        "$FENCE_DSH/systemd-networkd.service.requires/xpf-input-closed.service" \
+        "$FENCE_DSH/xpfd.service.requires/xpf-input-closed.service"; do
+        [ ! -L "$_p" ] && [ ! -e "$_p" ] || { echo "FAIL($_ctx): input fence artifact survived downgrade: $_p"; exit 1; }
+    done
+    [ ! -d "$FENCE_ETC/xpfd.service.requires" ] || {
+        echo "FAIL($_ctx): empty xpfd.service.requires dir not rmdir'd"; exit 1; }
+}
+
+assert_transit_fence_present() {
+    _ctx="$1"
+    for _p in \
+        "$FENCE_TRANSIT_WANTS" \
+        "$FENCE_TRANSIT_REQ"; do
+        [ -L "$_p" ] || { echo "FAIL($_ctx): missing transit fence symlink $_p"; exit 1; }
+    done
+    for _p in \
+        "$FENCE_DSH/xpf-transit-closed.service.dsh-also" \
+        "$FENCE_DSH/sysinit.target.wants/xpf-transit-closed.service" \
+        "$FENCE_DSH/systemd-networkd.service.requires/xpf-transit-closed.service"; do
+        [ -f "$_p" ] || { echo "FAIL($_ctx): missing transit fence DSH state $_p"; exit 1; }
+    done
+}
+
+assert_transit_fence_absent() {
+    _ctx="$1"
+    for _p in \
+        "$FENCE_TRANSIT_WANTS" \
+        "$FENCE_TRANSIT_REQ" \
+        "$FENCE_DSH/xpf-transit-closed.service.dsh-also" \
+        "$FENCE_DSH/xpf-transit-closed.service.dsh-also.xpf-tmp.4242" \
+        "$FENCE_DSH/sysinit.target.wants/xpf-transit-closed.service" \
+        "$FENCE_DSH/systemd-networkd.service.requires/xpf-transit-closed.service"; do
+        [ ! -L "$_p" ] && [ ! -e "$_p" ] || { echo "FAIL($_ctx): transit fence artifact survived downgrade: $_p"; exit 1; }
+    done
+}
+
+# Normal upgrade ($2 >= 0.0.18999, exact boundary 0.0.18999, plus empty and
+# unparsable $2) preserves BOTH boot-fence units' symlinks and DSH state and
+# does not run daemon-reload.
+scenario_downgrade_fence_normal_upgrade_preserves_both() {
+    seed_fence_links_and_dsh_state
+    mkdir -p "$ROOT/run/systemd/system"
+    for _ver in "0.0.18999" "0.0.18999+g0ab1c7d877" "0.0.20000+gbbbb" "" "not a version!!"; do
+        : > "$FENCE_SYSCTL_LOG"
+        PATH="$ROOT/bin:$PATH" "$ROOT/postrm" upgrade "$_ver"
+        assert_input_fence_present "upgrade-$_ver"
+        assert_transit_fence_present "upgrade-$_ver"
+        [ ! -s "$FENCE_SYSCTL_LOG" ] || {
+            echo "FAIL(upgrade-$_ver): unexpected systemctl call: $(cat "$FENCE_SYSCTL_LOG")"; exit 1; }
+    done
+}
+
+# Downgrade across INPUT_FENCE_FLOOR (0.0.17651 <= $2 < 0.0.18999, including
+# exact lower boundary 0.0.17651 and 0.0.17651+g4616fbd05e) removes ONLY
+# xpf-input-closed.service links/state, preserves xpf-transit-closed.service,
+# and invokes boot-guarded `systemctl daemon-reload`.
+scenario_downgrade_below_input_fence_floor_cleans_only_input_and_reloads() {
+    for _ver in "0.0.18998" "0.0.18998+gdeadbeef" "0.0.17651" "0.0.17651+g4616fbd05e"; do
+        rm -rf "$ROOT/etc/systemd" "$ROOT/var/lib/systemd" "$ROOT/run/systemd"
+        seed_fence_links_and_dsh_state
+        mkdir -p "$ROOT/run/systemd/system"
+        PATH="$ROOT/bin:$PATH" "$ROOT/postrm" upgrade "$_ver"
+        assert_input_fence_absent "input-downgrade-$_ver"
+        assert_transit_fence_present "input-downgrade-$_ver"
+        grep -qxF "systemctl daemon-reload" "$FENCE_SYSCTL_LOG" || {
+            echo "FAIL(input-downgrade-$_ver): expected systemctl daemon-reload, got: $(cat "$FENCE_SYSCTL_LOG")"; exit 1; }
+    done
+}
+
+# Downgrade across TRANSIT_FENCE_FLOOR ($2 < 0.0.17651) removes BOTH
+# xpf-input-closed.service and xpf-transit-closed.service links/state, cleans
+# empty systemd/DSH dirs, and invokes boot-guarded `systemctl daemon-reload`.
+scenario_downgrade_below_transit_fence_floor_cleans_both_and_reloads() {
+    for _ver in "0.0.17650" "0.0.17650+gdeadbeef"; do
+        rm -rf "$ROOT/etc/systemd" "$ROOT/var/lib/systemd" "$ROOT/run/systemd"
+        seed_fence_links_and_dsh_state
+        mkdir -p "$ROOT/run/systemd/system"
+        PATH="$ROOT/bin:$PATH" "$ROOT/postrm" upgrade "$_ver"
+        assert_input_fence_absent "transit-downgrade-$_ver"
+        assert_transit_fence_absent "transit-downgrade-$_ver"
+        [ ! -d "$FENCE_ETC/systemd-networkd.service.requires" ] || {
+            echo "FAIL(transit-downgrade-$_ver): empty networkd.service.requires dir not rmdir'd"; exit 1; }
+        [ ! -d "$FENCE_ETC/sysinit.target.wants" ] || {
+            echo "FAIL(transit-downgrade-$_ver): empty sysinit.target.wants dir not rmdir'd"; exit 1; }
+        [ ! -d "$FENCE_DSH" ] || {
+            echo "FAIL(transit-downgrade-$_ver): empty deb-systemd-helper-enabled dir not rmdir'd"; exit 1; }
+        grep -qxF "systemctl daemon-reload" "$FENCE_SYSCTL_LOG" || {
+            echo "FAIL(transit-downgrade-$_ver): expected systemctl daemon-reload, got: $(cat "$FENCE_SYSCTL_LOG")"; exit 1; }
+    done
+}
+
+# Non-systemd / container root (! -d /run/systemd/system): downgrade still
+# cleans both fences' links and DSH state, but does NOT invoke systemctl.
+scenario_downgrade_fences_non_systemd_skips_daemon_reload() {
+    seed_fence_links_and_dsh_state
+    [ ! -d "$ROOT/run/systemd/system" ] || { echo "FAIL: precondition: /run/systemd/system should be absent"; exit 1; }
+    PATH="$ROOT/bin:$PATH" "$ROOT/postrm" upgrade "0.0.17650"
+    assert_input_fence_absent "non-systemd"
+    assert_transit_fence_absent "non-systemd"
+    [ ! -s "$FENCE_SYSCTL_LOG" ] || {
+        echo "FAIL(non-systemd): systemctl unexpectedly invoked without /run/systemd/system: $(cat "$FENCE_SYSCTL_LOG")"; exit 1; }
+}
+
+# Operator regular files and admin /dev/null masks must never be deleted when
+# downgrading across boot-fence floors.
+scenario_downgrade_fences_preserves_operator_files_and_admin_masks() {
+    seed_fence_links_and_dsh_state
+    rm -f "$FENCE_INPUT_XPFD_REQ"
+    printf '# operator regular file\n' > "$FENCE_INPUT_XPFD_REQ"
+    ln -sf /dev/null "$FENCE_ETC/xpf-transit-closed.service"
+
+    PATH="$ROOT/bin:$PATH" "$ROOT/postrm" upgrade "0.0.17650"
+    [ -f "$FENCE_INPUT_XPFD_REQ" ] && [ ! -L "$FENCE_INPUT_XPFD_REQ" ] || {
+        echo "FAIL(operator-guard): operator regular file was removed"; exit 1; }
+    [ "$(readlink "$FENCE_ETC/xpf-transit-closed.service")" = "/dev/null" ] || {
+        echo "FAIL(operator-guard): admin /dev/null mask was disturbed"; exit 1; }
+    [ ! -L "$FENCE_INPUT_NET_REQ" ] && [ ! -L "$FENCE_INPUT_WANTS" ] || {
+        echo "FAIL(operator-guard): input fence symlinks were not removed"; exit 1; }
+    [ ! -L "$FENCE_TRANSIT_REQ" ] && [ ! -L "$FENCE_TRANSIT_WANTS" ] || {
+        echo "FAIL(operator-guard): transit fence symlinks were not removed"; exit 1; }
+}
+
+# Real deb-systemd-helper + DPKG_ROOT end-to-end downgrade across both floors
+# and clean re-upgrade / abort-upgrade restoration without live fence starts.
+scenario_dsh_downgrade_below_input_and_transit_floors_real_dsh() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "dsh-downgrade-fresh"
+
+    # 1. Downgrade across INPUT_FENCE_FLOOR only (0.0.18998): input fence
+    # purged, transit fence preserved, host systemctl daemon-reload skipped
+    # under DPKG_ROOT EVEN when /run/systemd/system exists (non-vacuous guard).
+    mkdir -p "$ROOT/run/systemd/system"
+    : > "$DSH_CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" upgrade "0.0.18998+gdeadbeef"
+    rm -rf "$ROOT/run/systemd"
+    rm -f "$DSH_UNITS_DIR/xpf-input-closed.service"
+    for _l in "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ ! -L "$_l" ] && [ ! -e "$_l" ] || { echo "FAIL(dsh-input-downgrade): symlink survived: $_l"; exit 1; }
+    done
+    [ ! -e "$DSH_STATE/xpf-input-closed.service.dsh-also" ] || {
+        echo "FAIL(dsh-input-downgrade): input .dsh-also survived"; exit 1; }
+    [ -L "$DSH_TRANSIT_WANTS" ] && [ -L "$DSH_TRANSIT_REQ" ] || {
+        echo "FAIL(dsh-input-downgrade): transit symlinks wrongly removed"; exit 1; }
+    deb-systemd-helper --quiet was-enabled xpf-transit-closed.service || {
+        echo "FAIL(dsh-input-downgrade): transit lost was-enabled state"; exit 1; }
+    deb-systemd-helper --quiet is-enabled xpf-transit-closed.service || {
+        echo "FAIL(dsh-input-downgrade): transit lost is-enabled state"; exit 1; }
+    [ ! -s "$DSH_CALL_LOG" ] || {
+        echo "FAIL(dsh-input-downgrade): unexpected host systemctl call under DPKG_ROOT: $(cat "$DSH_CALL_LOG")"; exit 1; }
+
+    # 2. Re-upgrading back to >= 0.0.18999 cleanly re-enables xpf-input-closed
+    # (because .dsh-also and per-link state files were purged, not left stale).
+    : > "$DSH_CALL_LOG"
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.18998+gdeadbeef"
+    dsh_assert_all_enabled "dsh-reupgrade-after-input-downgrade"
+    dsh_assert_no_live_fence_start "dsh-reupgrade-after-input-downgrade"
+
+    # 3. Downgrade across TRANSIT_FENCE_FLOOR (0.0.17650): BOTH fences purged
+    # and host systemctl daemon-reload suppressed under DPKG_ROOT even with
+    # /run/systemd/system present.
+    mkdir -p "$ROOT/run/systemd/system"
+    : > "$DSH_CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" upgrade "0.0.17650+gdeadbeef"
+    rm -rf "$ROOT/run/systemd"
+    dsh_delete_units
+    for _l in "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ" "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ ! -L "$_l" ] && [ ! -e "$_l" ] || { echo "FAIL(dsh-transit-downgrade): symlink survived: $_l"; exit 1; }
+    done
+    [ ! -e "$DSH_STATE/xpf-transit-closed.service.dsh-also" ] || {
+        echo "FAIL(dsh-transit-downgrade): transit .dsh-also survived"; exit 1; }
+    [ ! -e "$DSH_STATE/xpf-input-closed.service.dsh-also" ] || {
+        echo "FAIL(dsh-transit-downgrade): input .dsh-also survived"; exit 1; }
+    [ ! -d "$DSH_STATE" ] || {
+        echo "FAIL(dsh-transit-downgrade): empty DSH state dir survived"; exit 1; }
+    [ ! -s "$DSH_CALL_LOG" ] || {
+        echo "FAIL(dsh-transit-downgrade): unexpected host systemctl call under DPKG_ROOT: $(cat "$DSH_CALL_LOG")"; exit 1; }
+
+    # 4. abort-upgrade unwind restores BOTH fences cleanly without live starts.
+    : > "$DSH_CALL_LOG"
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" abort-upgrade "0.0.17650+gdeadbeef"
+    dsh_assert_all_enabled "dsh-abort-upgrade-after-transit-downgrade"
+    dsh_assert_no_live_fence_start "dsh-abort-upgrade-after-transit-downgrade"
+
+    # 5. Baked-image untracked symlinks (no .dsh-also, targets under
+    # /usr/lib/systemd/system) with real deb-systemd-helper + DPKG_MAINTSCRIPT_PACKAGE=xpf:
+    # deb-systemd-helper purge sees no .dsh-also, and the explicit shell sweep
+    # still removes all 5 links and empty dirs while keeping daemon-reload
+    # suppressed under DPKG_ROOT.
+    rm -rf "$DSH_STATE"
+    mkdir -p \
+        "$DSH_ETC/sysinit.target.wants" \
+        "$DSH_ETC/systemd-networkd.service.requires" \
+        "$DSH_ETC/xpfd.service.requires" \
+        "$ROOT/run/systemd/system"
+    ln -sf "/usr/lib/systemd/system/xpf-transit-closed.service" "$DSH_TRANSIT_WANTS"
+    ln -sf "/usr/lib/systemd/system/xpf-transit-closed.service" "$DSH_TRANSIT_REQ"
+    ln -sf "/usr/lib/systemd/system/xpf-input-closed.service" "$DSH_INPUT_WANTS"
+    ln -sf "/usr/lib/systemd/system/xpf-input-closed.service" "$DSH_INPUT_NET_REQ"
+    ln -sf "/usr/lib/systemd/system/xpf-input-closed.service" "$DSH_INPUT_XPFD_REQ"
+    : > "$DSH_CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" upgrade "0.0.17650+gdeadbeef"
+    rm -rf "$ROOT/run/systemd"
+    for _l in "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ" "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ ! -L "$_l" ] && [ ! -e "$_l" ] || { echo "FAIL(dsh-baked-untracked): symlink survived: $_l"; exit 1; }
+    done
+    [ ! -d "$DSH_ETC/systemd-networkd.service.requires" ] || {
+        echo "FAIL(dsh-baked-untracked): empty networkd.service.requires dir survived"; exit 1; }
+    [ ! -d "$DSH_ETC/xpfd.service.requires" ] || {
+        echo "FAIL(dsh-baked-untracked): empty xpfd.service.requires dir survived"; exit 1; }
+    [ ! -d "$DSH_ETC/sysinit.target.wants" ] || {
+        echo "FAIL(dsh-baked-untracked): empty sysinit.target.wants dir survived"; exit 1; }
+    [ ! -s "$DSH_CALL_LOG" ] || {
+        echo "FAIL(dsh-baked-untracked): unexpected host systemctl call under DPKG_ROOT: $(cat "$DSH_CALL_LOG")"; exit 1; }
+}
+
+
 run_scenario remove_keeps_versions
 run_scenario remove_barrier_failure_keeps_sysctls_closed
 run_scenario transit_failure_still_removes_input_barrier
@@ -1305,4 +1604,10 @@ run_scenario dsh_normal_upgrade_preserves_requires_without_start
 run_scenario dsh_abort_remove_restores_requires_without_start
 run_scenario dsh_purge_cleans_up_requires_and_state
 run_scenario dsh_oldbug_drops_requires_proves_nontautology
+run_scenario downgrade_fence_normal_upgrade_preserves_both
+run_scenario downgrade_below_input_fence_floor_cleans_only_input_and_reloads
+run_scenario downgrade_below_transit_fence_floor_cleans_both_and_reloads
+run_scenario downgrade_fences_non_systemd_skips_daemon_reload
+run_scenario downgrade_fences_preserves_operator_files_and_admin_masks
+run_scenario dsh_downgrade_below_input_and_transit_floors_real_dsh
 echo "ALL POSTRM SCENARIOS PASSED"

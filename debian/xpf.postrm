@@ -136,6 +136,24 @@ HARDENED_LAYOUT_FLOOR="0.0.4104"
 # floor while the first #1981 package (commit count well above 4200) sorts at
 # or above it. HISTORICAL fixed point — do not bump per build.
 STAGED_GEN_FLOOR="0.0.4200"
+# #19407 boot-fence introduction floors (#9852 transit fence, #10751 input
+# fence). Both units install RequiredBy= symlinks under /etc/systemd/system/
+# via dh_installsystemd:
+#   - xpf-transit-closed.service (commit 4616fbd05e, rev-list count 17651):
+#       sysinit.target.wants/xpf-transit-closed.service
+#       systemd-networkd.service.requires/xpf-transit-closed.service
+#   - xpf-input-closed.service (commit 0ab1c7d877, rev-list count 18999):
+#       sysinit.target.wants/xpf-input-closed.service
+#       systemd-networkd.service.requires/xpf-input-closed.service
+#       xpfd.service.requires/xpf-input-closed.service
+# On a downgrade below a fence's floor, dpkg deletes the unit file absent from
+# the incoming package while leaving the non-payload .requires/ symlinks
+# dangling. Under systemd Requires= semantics a not-found unit is a hard
+# dependency failure for systemd-networkd.service and xpfd.service on next
+# boot (or after daemon-reload once inactive). HISTORICAL fixed points — do
+# not bump per build.
+TRANSIT_FENCE_FLOOR="0.0.17651"
+INPUT_FENCE_FLOOR="0.0.18999"
 # Managed-binary set (#1982). The single source of truth is the Go manifest
 # pkg/upgrade/manifest; this literal is kept self-contained on purpose (no
 # build-time sed into the tracked checkout). The drift canary
@@ -408,6 +426,85 @@ incoming_predates_staged_gen() {
     dpkg --compare-versions "$_v" lt "$STAGED_GEN_FLOOR" 2>/dev/null || return 1
 }
 
+# incoming_predates_version VERSION FLOOR reports (exit 0) whether the INCOMING
+# package version VERSION ($2 on `postrm upgrade`) is strictly less than FLOOR.
+# Exec-free (#1985) and staleness-free (uses dpkg's incoming version arg, never
+# an on-disk marker). Empty or unparsable VERSION returns non-zero (false) so
+# callers take the safe branch (leave state intact) on ambiguity.
+incoming_predates_version() {
+    _v="$1"
+    _floor="$2"
+    [ -n "$_v" ] || return 1
+    dpkg --compare-versions "$_v" lt "$_floor" 2>/dev/null || return 1
+}
+
+incoming_predates_input_fence() {
+    incoming_predates_version "$1" "$INPUT_FENCE_FLOOR"
+}
+
+incoming_predates_transit_fence() {
+    incoming_predates_version "$1" "$TRANSIT_FENCE_FLOOR"
+}
+
+# #19407: purge one boot-fence unit's systemd enablement symlinks and
+# deb-systemd-helper state when downgrading below its introduction floor.
+# Arguments:
+#   $1: unit name (e.g. xpf-input-closed.service)
+#   $2..: relative link paths under /etc/systemd/system (e.g.
+#         systemd-networkd.service.requires/<unit>, sysinit.target.wants/<unit>)
+# Sets downgraded_fence_changed=yes whenever any enablement symlink was present
+# so the caller runs one boot-guarded `systemctl daemon-reload`. Only symlinks
+# are removed; operator regular files and admin /dev/null masks are untouched.
+purge_downgraded_fence_unit() {
+    _unit="$1"
+    shift
+
+    _had_link=no
+    for _rel in "$@"; do
+        if [ -L "$SYSTEMD_ETC_DIR/$_rel" ]; then
+            _had_link=yes
+            break
+        fi
+    done
+
+    if [ "$_had_link" = yes ] || [ -e "$DSH_ENABLED_DIR/$_unit.dsh-also" ]; then
+        echo "xpf: #19407 downgrade below $_unit floor — removing $_unit" \
+             "enablement links and deb-systemd-helper state" >&2
+    fi
+
+    # Sweep orphan temp files from any interrupted #19525 .dsh-also rewrite
+    # before deb-systemd-helper purge runs rmdir_if_empty on DSH_ENABLED_DIR.
+    rm -f "$DSH_ENABLED_DIR/$_unit.dsh-also.xpf-tmp".* 2>/dev/null || true
+
+    # Prefer deb-systemd-helper purge when invoked under dpkg so canonical
+    # Debian state and any extra links recorded in .dsh-also are cleaned.
+    if [ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" ] && \
+       command -v deb-systemd-helper >/dev/null 2>&1; then
+        deb-systemd-helper purge "$_unit" >/dev/null 2>&1 || true
+    fi
+
+    # Explicit shell sweep: catches symlinks not tracked in .dsh-also (such as
+    # baked-image or `systemctl enable --now` links) and environments where
+    # deb-systemd-helper is absent or skipped. Only symlinks are removed.
+    for _rel in "$@"; do
+        _link="$SYSTEMD_ETC_DIR/$_rel"
+        if [ -L "$_link" ]; then
+            rm -f "$_link"
+            rmdir "$(dirname "$_link")" 2>/dev/null || true
+            _had_link=yes
+        fi
+        _link_state="$DSH_ENABLED_DIR/$_rel"
+        rm -f "$_link_state" 2>/dev/null || true
+        rmdir "$(dirname "$_link_state")" 2>/dev/null || true
+    done
+    rm -f "$DSH_ENABLED_DIR/$_unit.dsh-also" 2>/dev/null || true
+    rmdir "$DSH_ENABLED_DIR" 2>/dev/null || true
+
+    if [ "$_had_link" = yes ]; then
+        downgraded_fence_changed=yes
+    fi
+}
+
 case "$1" in
     remove|purge)
         cleanup_transit_state
@@ -518,6 +615,27 @@ case "$1" in
         # removing staged-gen/ strips nothing the downgraded package uses.
         if incoming_predates_staged_gen "$2"; then
             rm -rf "$STAGED_GEN"
+        fi
+        # #19407 boot-fence downgrade floors: remove .requires/.wants symlinks
+        # and deb-systemd-helper state for any boot-fence unit the incoming
+        # older package does not ship so dpkg deleting the unit file never
+        # leaves a dangling Requires= edge that fails networkd/xpfd at boot.
+        downgraded_fence_changed=no
+        if incoming_predates_input_fence "$2"; then
+            purge_downgraded_fence_unit \
+                "xpf-input-closed.service" \
+                "systemd-networkd.service.requires/xpf-input-closed.service" \
+                "xpfd.service.requires/xpf-input-closed.service" \
+                "sysinit.target.wants/xpf-input-closed.service"
+        fi
+        if incoming_predates_transit_fence "$2"; then
+            purge_downgraded_fence_unit \
+                "xpf-transit-closed.service" \
+                "systemd-networkd.service.requires/xpf-transit-closed.service" \
+                "sysinit.target.wants/xpf-transit-closed.service"
+        fi
+        if [ "$downgraded_fence_changed" = yes ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload 2>/dev/null || true
         fi
         ;;
     failed-upgrade|abort-install|abort-upgrade|disappear)
