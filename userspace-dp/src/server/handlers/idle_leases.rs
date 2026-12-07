@@ -19,8 +19,9 @@ use crate::nat::{
 };
 use crate::protocol::{
     DisplayLeaseWire, IdleLeaseWire, LeaseExportRequest, MAX_CONTROL_RESPONSE_BYTES,
-    MAX_LEASE_EXPORT_PAGE, PermittedRemoteWire,
+    PermittedRemoteWire,
 };
+use std::cmp::Ordering;
 use std::net::IpAddr;
 
 /// #16589: byte budget for ONE lease-export page's serialized response.
@@ -28,6 +29,9 @@ use std::net::IpAddr;
 /// additive fields ample room while keeping every page far under the
 /// Go bounded reader's refusal point.
 const LEASE_EXPORT_PAGE_BUDGET: usize = MAX_CONTROL_RESPONSE_BYTES / 2;
+
+const CURSOR_KIND_IDLE: &str = "idle";
+const CURSOR_KIND_DISPLAY: &str = "display";
 
 /// Whether an idle-lease import batch is worth a journald line.
 ///
@@ -260,124 +264,114 @@ pub(super) fn from_wire(w: &IdleLeaseWire) -> Option<PoolIdleLease> {
     })
 }
 
-/// #16589: stable sort key for one exported lease. The allocator's
-/// map iteration order is nondeterministic, so paging over the raw
-/// order would skip/duplicate across pages. The key covers the full
-/// wire identity (pool, protocol, source, scopes, translated,
-/// remotes) so distinct wire rows never compare equal.
-fn idle_lease_sort_key(
-    w: &IdleLeaseWire,
-) -> (
-    String,
-    u8,
-    String,
-    u16,
-    u32,
-    u32,
-    String,
-    u16,
-    Vec<(String, u16)>,
-    bool,
-) {
-    (
-        w.pool_name.clone(),
-        w.protocol,
-        w.src_ip.clone(),
-        w.src_port,
-        w.routing_scope.unwrap_or(0),
-        w.egress_scope.unwrap_or(0),
-        w.translated_ip.clone(),
-        w.translated_port,
-        w.permitted_remotes
-            .iter()
-            .map(|r| (r.ip.clone(), r.port))
-            .collect(),
-        w.permit_any_remote,
-    )
+/// #19442: zero-allocation total order on typed pool identity (#17099).
+fn cmp_lease_pool_id(a: &LeasePoolId, b: &LeasePoolId) -> Ordering {
+    a.wire_kind().cmp(&b.wire_kind()).then_with(|| match (a, b) {
+        (LeasePoolId::Source(na), LeasePoolId::Source(nb))
+        | (LeasePoolId::Legacy(na), LeasePoolId::Legacy(nb)) => na.cmp(nb),
+        (
+            LeasePoolId::Nat64 {
+                prefix: pa,
+                scope: sa,
+                ..
+            },
+            LeasePoolId::Nat64 {
+                prefix: pb,
+                scope: sb,
+                ..
+            },
+        ) => pa.cmp(pb).then_with(|| sa.cmp(sb)),
+        _ => Ordering::Equal,
+    })
 }
 
-fn display_lease_sort_key(
-    w: &DisplayLeaseWire,
-) -> (
-    String,
-    u8,
-    String,
-    u16,
-    u32,
-    u32,
-    String,
-    u16,
-    Vec<(String, u16)>,
-    bool,
-) {
-    (
-        w.pool_name.clone(),
-        w.protocol,
-        w.src_ip.clone(),
-        w.src_port,
-        w.routing_scope.unwrap_or(0),
-        w.egress_scope.unwrap_or(0),
-        w.translated_ip.clone(),
-        w.translated_port,
-        w.permitted_remotes
-            .iter()
-            .map(|r| (r.ip.clone(), r.port))
-            .collect(),
-        w.permit_any_remote,
-    )
+/// #19442: zero-allocation comparator for captured idle leases.
+/// Replaces the pre-fix `idle_lease_sort_key` tuple builder that cloned three
+/// `String`s and allocated a `Vec<(String, u16)>` on every comparison. Compares
+/// binary `IpAddr`, typed `LeasePoolId`, and slice remotes directly in place.
+fn cmp_pool_idle_lease(a: &PoolIdleLease, b: &PoolIdleLease) -> Ordering {
+    a.pool_name
+        .cmp(&b.pool_name)
+        .then_with(|| cmp_lease_pool_id(&a.pool, &b.pool))
+        .then_with(|| a.lease.protocol.cmp(&b.lease.protocol))
+        .then_with(|| a.lease.src_ip.cmp(&b.lease.src_ip))
+        .then_with(|| a.lease.src_port.cmp(&b.lease.src_port))
+        .then_with(|| a.lease.routing_scope.cmp(&b.lease.routing_scope))
+        .then_with(|| a.lease.egress_scope.cmp(&b.lease.egress_scope))
+        .then_with(|| a.lease.translated_ip.cmp(&b.lease.translated_ip))
+        .then_with(|| a.lease.translated_port.cmp(&b.lease.translated_port))
+        .then_with(|| a.lease.permitted_remotes.cmp(&b.lease.permitted_remotes))
+        .then_with(|| a.lease.permit_any_remote.cmp(&b.lease.permit_any_remote))
 }
 
-/// #16589: cut one sub-cap page out of a fully sorted wire population.
-///
-/// Returns `(page, more, next_cursor)`. The byte budget is enforced by
-/// measuring each candidate row's JSON and always emitting at least
-/// one row, so a single oversized row cannot wedge the pager (it is
-/// still far under the cap: a row's remotes are bounded by the
-/// allocator's 1024-remote ceiling).
-fn page_wire<T: serde::Serialize + Clone>(
-    all: &[T],
+/// #19442: zero-allocation comparator for captured display leases.
+fn cmp_pool_display_lease(a: &PoolDisplayLease, b: &PoolDisplayLease) -> Ordering {
+    a.pool_name
+        .cmp(&b.pool_name)
+        .then_with(|| cmp_lease_pool_id(&a.pool, &b.pool))
+        .then_with(|| a.lease.protocol.cmp(&b.lease.protocol))
+        .then_with(|| a.lease.src_ip.cmp(&b.lease.src_ip))
+        .then_with(|| a.lease.src_port.cmp(&b.lease.src_port))
+        .then_with(|| a.lease.routing_scope.cmp(&b.lease.routing_scope))
+        .then_with(|| a.lease.egress_scope.cmp(&b.lease.egress_scope))
+        .then_with(|| a.lease.translated_ip.cmp(&b.lease.translated_ip))
+        .then_with(|| a.lease.translated_port.cmp(&b.lease.translated_port))
+        .then_with(|| a.lease.permitted_remotes.cmp(&b.lease.permitted_remotes))
+        .then_with(|| a.lease.permit_any_remote.cmp(&b.lease.permit_any_remote))
+}
+
+fn export_at(
+    guard: &mut ServerState,
     request: Option<&LeaseExportRequest>,
-) -> Result<(Vec<T>, bool, String), String> {
-    let Some(req) = request.filter(|r| r.paged) else {
-        // Pre-#16589 caller: single-shot, exactly as before.
-        return Ok((all.to_vec(), false, String::new()));
-    };
-    let offset: usize = if req.cursor.is_empty() {
-        0
-    } else {
-        req.cursor
-            .parse()
-            .map_err(|_| "invalid lease export cursor".to_string())?
-    };
-    if offset > all.len() {
-        return Err(format!(
-            "lease export cursor {offset} beyond population {}",
-            all.len()
-        ));
-    }
-    let count_cap = if req.max == 0 {
-        MAX_LEASE_EXPORT_PAGE
-    } else {
-        (req.max as usize).min(MAX_LEASE_EXPORT_PAGE)
-    };
-    let mut page: Vec<T> = Vec::new();
-    let mut bytes = 64usize; // response envelope slack
-    let mut idx = offset;
-    while idx < all.len() && page.len() < count_cap {
-        let row_len = serde_json::to_vec(&all[idx])
-            .map_err(|e| format!("encode lease row: {e}"))?
-            .len()
-            + 1;
-        if !page.is_empty() && bytes.saturating_add(row_len) > LEASE_EXPORT_PAGE_BUDGET {
-            break;
+    now_ns: u64,
+    response: &mut ControlResponse,
+) {
+    let result = match request.filter(|r| r.paged) {
+        None => {
+            // Reclaim expired captures before allocating a fresh full export.
+            guard.afxdp.lease_export_captures.idle.prune_expired(now_ns);
+            let mut all = guard.afxdp.export_idle_persistent_leases(now_ns);
+            all.sort_unstable_by(cmp_pool_idle_lease);
+            Ok((all.iter().map(to_wire).collect(), false, String::new()))
         }
-        bytes = bytes.saturating_add(row_len);
-        page.push(all[idx].clone());
-        idx += 1;
+        Some(req) if req.cursor.is_empty() => {
+            // Reclaim expired captures before materializing the new snapshot
+            // so a timeout-retry does not double peak RSS.
+            guard.afxdp.lease_export_captures.idle.prune_expired(now_ns);
+            let mut all = guard.afxdp.export_idle_persistent_leases(now_ns);
+            all.sort_unstable_by(cmp_pool_idle_lease);
+            guard.afxdp.lease_export_captures.idle.start_page(
+                CURSOR_KIND_IDLE,
+                all,
+                req.max,
+                LEASE_EXPORT_PAGE_BUDGET,
+                now_ns,
+                to_wire,
+            )
+        }
+        Some(req) => guard.afxdp.lease_export_captures.idle.continue_page(
+            CURSOR_KIND_IDLE,
+            &req.cursor,
+            req.max,
+            LEASE_EXPORT_PAGE_BUDGET,
+            now_ns,
+            to_wire,
+        ),
+    };
+    match result {
+        Ok((page, more, next)) => {
+            response.idle_leases = page;
+            response.lease_export_more = more;
+            response.lease_export_continuation = next;
+            response.ok = true;
+        }
+        Err(e) => {
+            response.ok = false;
+            response.error = e;
+            response.lease_export_more = false;
+            response.lease_export_continuation.clear();
+        }
     }
-    let more = idx < all.len();
-    let next = if more { idx.to_string() } else { String::new() };
-    Ok((page, more, next))
 }
 
 pub(super) fn export(
@@ -385,24 +379,7 @@ pub(super) fn export(
     request: Option<&LeaseExportRequest>,
     response: &mut ControlResponse,
 ) {
-    let mut all: Vec<IdleLeaseWire> = guard
-        .afxdp
-        .export_idle_persistent_leases_now()
-        .iter()
-        .map(to_wire)
-        .collect();
-    all.sort_by(|a, b| idle_lease_sort_key(a).cmp(&idle_lease_sort_key(b)));
-    match page_wire(&all, request) {
-        Ok((page, more, next)) => {
-            response.idle_leases = page;
-            response.lease_export_more = more;
-            response.lease_export_continuation = next;
-        }
-        Err(e) => {
-            response.ok = false;
-            response.error = e;
-        }
-    }
+    export_at(guard, request, crate::afxdp::monotonic_nanos(), response);
 }
 
 pub(super) fn import(
@@ -451,6 +428,7 @@ pub(super) fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::afxdp::{LeaseExportCaptureCache, serialized_json_len};
 
     fn wire() -> IdleLeaseWire {
         IdleLeaseWire {
@@ -755,6 +733,28 @@ mod tests {
         );
     }
 
+    fn cmp_idle_lease_wire(a: &IdleLeaseWire, b: &IdleLeaseWire) -> Ordering {
+        a.pool_name
+            .cmp(&b.pool_name)
+            .then_with(|| a.pool_kind.cmp(&b.pool_kind))
+            .then_with(|| a.nat64_prefix.cmp(&b.nat64_prefix))
+            .then_with(|| a.nat64_scope.cmp(&b.nat64_scope))
+            .then_with(|| a.protocol.cmp(&b.protocol))
+            .then_with(|| a.src_ip.cmp(&b.src_ip))
+            .then_with(|| a.src_port.cmp(&b.src_port))
+            .then_with(|| a.routing_scope.unwrap_or(0).cmp(&b.routing_scope.unwrap_or(0)))
+            .then_with(|| a.egress_scope.unwrap_or(0).cmp(&b.egress_scope.unwrap_or(0)))
+            .then_with(|| a.translated_ip.cmp(&b.translated_ip))
+            .then_with(|| a.translated_port.cmp(&b.translated_port))
+            .then_with(|| {
+                a.permitted_remotes
+                    .iter()
+                    .map(|r| (r.ip.as_str(), r.port))
+                    .cmp(b.permitted_remotes.iter().map(|r| (r.ip.as_str(), r.port)))
+            })
+            .then_with(|| a.permit_any_remote.cmp(&b.permit_any_remote))
+    }
+
     fn numbered_wire(i: u32, remotes: usize) -> IdleLeaseWire {
         let mut w = wire();
         w.src_ip = format!("10.{}.{}.{}", (i >> 16) & 0xff, (i >> 8) & 0xff, i & 0xff);
@@ -771,43 +771,65 @@ mod tests {
         w
     }
 
-    /// #16589 acceptance (helper half): 300k remote-less leases page
-    /// completely, every page at/under the control cap, small
-    /// population stays single-page. RED on the pre-fix handler, which
-    /// ignored lease_export and returned all 300k in one response.
-    /// The remote-less control measures 62,040,918 B — just UNDER the
-    /// cap solo, so the control pairs one pool with 150k x 4-remotes
-    /// leases (the production shape: per-pool caps never bound the
-    /// SUM across pools) and crosses it.
+    /// #16589 acceptance (helper half), updated for #19442 token-captured
+    /// snapshot paging: 300k remote-less leases page completely, every page
+    /// at/under the control cap, small population stays single-page with zero
+    /// retained captures.
     #[test]
     fn paged_export_300k_leases_each_page_under_cap_16589() {
         let mut all: Vec<IdleLeaseWire> = (0..300_000).map(|i| numbered_wire(i, 0)).collect();
-        all.sort_by(|a, b| idle_lease_sort_key(a).cmp(&idle_lease_sort_key(b)));
+        all.sort_unstable_by(cmp_idle_lease_wire);
         // Control: 300k remote-less + 150k x 4 remotes unpaged crosses the cap.
         let mut ctrl = ControlResponse::default();
         ctrl.idle_leases = all.clone();
         ctrl.idle_leases
             .extend((0..150_000).map(|i| numbered_wire(300_000 + i, 4)));
-        let ctrl_bytes = serde_json::to_vec(&ctrl).expect("serialize control").len() + 1;
+        let ctrl_bytes = serialized_json_len(&ctrl).expect("serialize control") + 1;
         assert!(
             ctrl_bytes > MAX_CONTROL_RESPONSE_BYTES,
             "control: combined unpaged population must cross the cap, got {ctrl_bytes}"
         );
-        let mut seen = Vec::new();
+        let mut cache = LeaseExportCaptureCache::<IdleLeaseWire>::default();
+        let mut seen = Vec::with_capacity(all.len());
         let mut cursor = String::new();
         let mut pages = 0usize;
+        let now_ns = 1_000_000_000u64;
         loop {
-            let req = LeaseExportRequest {
-                paged: true,
-                cursor: cursor.clone(),
-                max: 0,
+            let (page, more, next) = if cursor.is_empty() {
+                cache
+                    .start_page(
+                        CURSOR_KIND_IDLE,
+                        all.clone(),
+                        0,
+                        LEASE_EXPORT_PAGE_BUDGET,
+                        now_ns,
+                        |w| w.clone(),
+                    )
+                    .expect("start page")
+            } else {
+                cache
+                    .continue_page(
+                        CURSOR_KIND_IDLE,
+                        &cursor,
+                        0,
+                        LEASE_EXPORT_PAGE_BUDGET,
+                        now_ns,
+                        |w| w.clone(),
+                    )
+                    .expect("continue page")
             };
-            let (page, more, next) = page_wire(&all, Some(&req)).expect("page");
             let mut resp = ControlResponse::default();
             resp.idle_leases = page.clone();
             resp.lease_export_more = more;
             resp.lease_export_continuation = next.clone();
-            let bytes = serde_json::to_vec(&resp).expect("serialize page").len() + 1;
+            let bytes = serialized_json_len(&resp).expect("serialize page") + 1;
+            if pages == 0 || !more {
+                assert_eq!(
+                    bytes,
+                    serde_json::to_vec(&resp).expect("serde_json::to_vec").len() + 1,
+                    "JsonByteCounter must match serde_json::to_vec byte-for-byte"
+                );
+            }
             assert!(
                 bytes <= MAX_CONTROL_RESPONSE_BYTES,
                 "page {pages} is {bytes} bytes, over cap"
@@ -830,47 +852,80 @@ mod tests {
             seen, all,
             "pages must reassemble the sorted population exactly"
         );
-        // Small-population control stays single-page.
-        let small = &all[..3];
-        let req = LeaseExportRequest {
-            paged: true,
-            cursor: String::new(),
-            max: 0,
-        };
-        let (page, more, next) = page_wire(small, Some(&req)).expect("small page");
+        assert_eq!(
+            cache.active_len(),
+            0,
+            "completed export must drop its capture immediately"
+        );
+        // Small-population control stays single-page with zero retained capture.
+        let (page, more, next) = cache
+            .start_page(
+                CURSOR_KIND_IDLE,
+                all[..3].to_vec(),
+                0,
+                LEASE_EXPORT_PAGE_BUDGET,
+                now_ns,
+                |w| w.clone(),
+            )
+            .expect("small page");
         assert_eq!(page.len(), 3);
         assert!(
             !more && next.is_empty(),
             "small population must be single-page"
         );
-        // Unpaged (pre-#16589) request stays single-shot.
-        let (page, more, _) = page_wire(small, None).expect("unpaged");
-        assert_eq!(page.len(), 3);
-        assert!(!more);
+        assert_eq!(
+            cache.active_len(),
+            0,
+            "single-page export must not retain a capture"
+        );
     }
 
-    /// #16589 acceptance: 150k leases x 4 remotes (~54 MiB unpaged by
-    /// the ledger's 361 B/lease measure, and over the cap once the
-    /// response envelope and wider fields count) — asserted here by
-    /// the stronger property that every paged response is under the
-    /// cap and the reassembly is exact; plus cursor refusal.
+    /// #16589 acceptance (150k x 4 remotes) + #19442 cursor refusal & max cap.
     #[test]
     fn paged_export_150k_by_4_remotes_and_cursor_refusal_16589() {
         let mut all: Vec<IdleLeaseWire> = (0..150_000).map(|i| numbered_wire(i, 4)).collect();
-        all.sort_by(|a, b| idle_lease_sort_key(a).cmp(&idle_lease_sort_key(b)));
+        all.sort_unstable_by(cmp_idle_lease_wire);
+        let mut cache = LeaseExportCaptureCache::<IdleLeaseWire>::default();
         let mut seen = 0usize;
         let mut cursor = String::new();
         let mut pages = 0usize;
+        let now_ns = 1_000_000_000u64;
         loop {
-            let req = LeaseExportRequest {
-                paged: true,
-                cursor: cursor.clone(),
-                max: 0,
+            let (page, more, next) = if cursor.is_empty() {
+                cache
+                    .start_page(
+                        CURSOR_KIND_IDLE,
+                        all.clone(),
+                        0,
+                        LEASE_EXPORT_PAGE_BUDGET,
+                        now_ns,
+                        |w| w.clone(),
+                    )
+                    .expect("start page")
+            } else {
+                cache
+                    .continue_page(
+                        CURSOR_KIND_IDLE,
+                        &cursor,
+                        0,
+                        LEASE_EXPORT_PAGE_BUDGET,
+                        now_ns,
+                        |w| w.clone(),
+                    )
+                    .expect("continue page")
             };
-            let (page, more, next) = page_wire(&all, Some(&req)).expect("page");
             let mut resp = ControlResponse::default();
             resp.idle_leases = page;
-            let bytes = serde_json::to_vec(&resp).expect("serialize page").len() + 1;
+            resp.lease_export_more = more;
+            resp.lease_export_continuation = next.clone();
+            let bytes = serialized_json_len(&resp).expect("serialize page") + 1;
+            if pages == 0 || !more {
+                assert_eq!(
+                    bytes,
+                    serde_json::to_vec(&resp).expect("serde_json::to_vec").len() + 1,
+                    "JsonByteCounter must match serde_json::to_vec byte-for-byte"
+                );
+            }
             assert!(
                 bytes <= MAX_CONTROL_RESPONSE_BYTES,
                 "page {pages} over cap: {bytes}"
@@ -885,36 +940,55 @@ mod tests {
         }
         assert_eq!(seen, 150_000);
         assert!(pages > 1, "150k x 4 remotes must page, got {pages}");
-        // A cursor past the population and a non-numeric cursor refuse.
-        let bad = LeaseExportRequest {
-            paged: true,
-            cursor: "150001".into(),
-            max: 0,
-        };
-        assert!(
-            page_wire(&all, Some(&bad)).is_err(),
-            "out-of-range cursor must refuse"
-        );
-        let bad = LeaseExportRequest {
-            paged: true,
-            cursor: "x".into(),
-            max: 0,
-        };
-        assert!(
-            page_wire(&all, Some(&bad)).is_err(),
-            "non-numeric cursor must refuse"
-        );
-        // max is honoured and clamped by the helper ceiling.
-        let req = LeaseExportRequest {
-            paged: true,
-            cursor: String::new(),
-            max: 7,
-        };
-        let (page, more, next) = page_wire(&all, Some(&req)).expect("max page");
+        assert_eq!(cache.active_len(), 0);
+        // Bogus / numeric / malformed cursors refuse fail-closed.
+        for bad in ["150001", "x", "idle:999:7"] {
+            assert!(
+                cache
+                    .continue_page(
+                        CURSOR_KIND_IDLE,
+                        bad,
+                        0,
+                        LEASE_EXPORT_PAGE_BUDGET,
+                        now_ns,
+                        |w| w.clone(),
+                    )
+                    .is_err(),
+                "cursor {bad:?} must refuse"
+            );
+        }
+        // max is honoured and continuation advances cleanly.
+        let (page, more, next) = cache
+            .start_page(
+                CURSOR_KIND_IDLE,
+                all[..20].to_vec(),
+                7,
+                LEASE_EXPORT_PAGE_BUDGET,
+                now_ns,
+                |w| w.clone(),
+            )
+            .expect("max page");
         assert_eq!(page.len(), 7);
-        assert!(more && next == "7");
+        assert!(more && !next.is_empty());
+        let (page2, more2, _) = cache
+            .continue_page(
+                CURSOR_KIND_IDLE,
+                &next,
+                7,
+                LEASE_EXPORT_PAGE_BUDGET,
+                now_ns,
+                |w| w.clone(),
+            )
+            .expect("max page 2");
+        assert_eq!(page2.len(), 7);
+        assert!(more2);
+        assert_eq!(page2, all[7..14]);
     }
 }
+
+#[cfg(test)]
+#[path = "idle_leases_19442_tests.rs"]
+mod tests_19442;
 
 /// #8615: the DISPLAY export. One-way by construction — there is no
 /// `from_wire` for this type and no import verb that accepts it, because the
@@ -990,29 +1064,75 @@ fn to_display_wire(rec: &PoolDisplayLease) -> DisplayLeaseWire {
     }
 }
 
+fn export_display_at(
+    guard: &mut ServerState,
+    request: Option<&LeaseExportRequest>,
+    now_ns: u64,
+    response: &mut ControlResponse,
+) {
+    let result = match request.filter(|r| r.paged) {
+        None => {
+            guard
+                .afxdp
+                .lease_export_captures
+                .display
+                .prune_expired(now_ns);
+            let mut all = guard.afxdp.export_display_persistent_leases(now_ns);
+            all.sort_unstable_by(cmp_pool_display_lease);
+            Ok((
+                all.iter().map(to_display_wire).collect(),
+                false,
+                String::new(),
+            ))
+        }
+        Some(req) if req.cursor.is_empty() => {
+            guard
+                .afxdp
+                .lease_export_captures
+                .display
+                .prune_expired(now_ns);
+            let mut all = guard.afxdp.export_display_persistent_leases(now_ns);
+            all.sort_unstable_by(cmp_pool_display_lease);
+            guard.afxdp.lease_export_captures.display.start_page(
+                CURSOR_KIND_DISPLAY,
+                all,
+                req.max,
+                LEASE_EXPORT_PAGE_BUDGET,
+                now_ns,
+                to_display_wire,
+            )
+        }
+        Some(req) => guard.afxdp.lease_export_captures.display.continue_page(
+            CURSOR_KIND_DISPLAY,
+            &req.cursor,
+            req.max,
+            LEASE_EXPORT_PAGE_BUDGET,
+            now_ns,
+            to_display_wire,
+        ),
+    };
+    match result {
+        Ok((page, more, next)) => {
+            response.display_leases = page;
+            response.lease_export_more = more;
+            response.lease_export_continuation = next;
+            response.ok = true;
+        }
+        Err(e) => {
+            response.ok = false;
+            response.error = e;
+            response.lease_export_more = false;
+            response.lease_export_continuation.clear();
+        }
+    }
+}
+
 pub(super) fn export_display(
     guard: &mut ServerState,
     request: Option<&LeaseExportRequest>,
     response: &mut ControlResponse,
 ) {
-    let mut all: Vec<DisplayLeaseWire> = guard
-        .afxdp
-        .export_display_persistent_leases_now()
-        .iter()
-        .map(to_display_wire)
-        .collect();
-    all.sort_by(|a, b| display_lease_sort_key(a).cmp(&display_lease_sort_key(b)));
-    match page_wire(&all, request) {
-        Ok((page, more, next)) => {
-            response.display_leases = page;
-            response.lease_export_more = more;
-            response.lease_export_continuation = next;
-        }
-        Err(e) => {
-            response.ok = false;
-            response.error = e;
-        }
-    }
+    export_display_at(guard, request, crate::afxdp::monotonic_nanos(), response);
 }
 
 /// #10784: revoke the authoritative allocator leases. Active flows retain

@@ -517,6 +517,7 @@ impl super::Coordinator {
         // from, judged against the final set after the preserved-link merge.
         let old_fabrics = self.forwarding.fabrics.clone();
         self.forwarding = new_forwarding;
+        self.lease_export_captures.clear();
         self.set_ipsec_tunnel_rows_from_snapshot(snapshot);
         // #6832 fold r5: the refresh's commit point for the #3651 per-zone
         // counters. Unlike the full reconcile there is no worker bring-up after

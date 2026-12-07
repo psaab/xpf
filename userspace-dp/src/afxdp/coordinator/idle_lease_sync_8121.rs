@@ -170,6 +170,269 @@ pub(crate) struct PoolDisplayLease {
     pub(crate) lease: DisplayLeaseRecord,
 }
 
+/// #19442: idle TTL for an in-flight paged lease-export capture.
+/// Matches `list_sessions_by_policy` (`CAPTURE_IDLE = 30s`), giving ample
+/// headroom above Go's worst-case single-page work deadline (~19s) while
+/// reclaiming abandoned captures before the next 30s sync tick.
+pub(crate) const LEASE_EXPORT_CAPTURE_IDLE_TTL_NS: u64 = 30 * 1_000_000_000;
+
+/// #19442: bounded capture slots per export kind (`idle`, `display`).
+/// Production exports are serialized by Go's `Manager.mu` (0 or 1 active);
+/// 2 allows an interleaved caller while strictly bounding retained memory.
+pub(crate) const MAX_LEASE_EXPORT_CAPTURES_PER_KIND: usize = 2;
+
+/// #19442: zero-allocation JSON byte counter for page-budget enforcement.
+/// Avoids allocating and freeing a throwaway `Vec<u8>` on every row while
+/// matching `serde_json::to_vec(&value)?.len()` byte-for-byte.
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialized_json_len<T: serde::Serialize>(value: &T) -> Result<usize, String> {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|e| format!("encode lease row: {e}"))?;
+    Ok(counter.0)
+}
+
+/// #19442: parse a canonical opaque continuation cursor `"<kind>:<token>:<offset>"`.
+/// Fails closed on wrong verb kind, non-canonical leading zeros, non-digits,
+/// zero token/offset, overflow, or trailing segments.
+fn parse_lease_export_cursor(cursor: &str, expected_kind: &str) -> Result<(u64, usize), String> {
+    let mut parts = cursor.split(':');
+    let (Some(kind), Some(token_str), Some(offset_str)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Err("invalid lease export cursor".to_string());
+    };
+    if parts.next().is_some() || kind != expected_kind {
+        return Err("invalid lease export cursor".to_string());
+    }
+    if token_str.is_empty()
+        || offset_str.is_empty()
+        || token_str.starts_with('0')
+        || offset_str.starts_with('0')
+        || !token_str.bytes().all(|b| b.is_ascii_digit())
+        || !offset_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid lease export cursor".to_string());
+    }
+    let token: u64 = token_str
+        .parse()
+        .map_err(|_| "invalid lease export cursor".to_string())?;
+    let offset: usize = offset_str
+        .parse()
+        .map_err(|_| "invalid lease export cursor".to_string())?;
+    if token == 0 || offset == 0 {
+        return Err("invalid lease export cursor".to_string());
+    }
+    Ok((token, offset))
+}
+
+/// #19442: drain one sub-cap page from the front of a captured snapshot tail.
+/// Always emits at least one row when `remaining` is non-empty so a single
+/// large row cannot wedge pagination, and leaves any row that would cross
+/// `page_budget` at the front for the next page.
+fn drain_capture_page<R, W: serde::Serialize>(
+    remaining: &mut std::collections::VecDeque<R>,
+    max: u32,
+    page_budget: usize,
+    to_wire: impl Fn(&R) -> W,
+) -> Result<Vec<W>, String> {
+    let count_cap = if max == 0 {
+        crate::protocol::MAX_LEASE_EXPORT_PAGE
+    } else {
+        (max as usize).min(crate::protocol::MAX_LEASE_EXPORT_PAGE)
+    };
+    let mut page = Vec::with_capacity(count_cap.min(remaining.len()));
+    let mut bytes = 1024usize; // ControlResponse envelope + continuation cursor slack
+    while page.len() < count_cap {
+        let Some(front) = remaining.front() else {
+            break;
+        };
+        let wire = to_wire(front);
+        let row_len = serialized_json_len(&wire)? + 1;
+        if !page.is_empty() && bytes.saturating_add(row_len) > page_budget {
+            break;
+        }
+        let _ = remaining.pop_front();
+        bytes = bytes.saturating_add(row_len);
+        page.push(wire);
+    }
+    Ok(page)
+}
+
+/// #19442: one in-flight paged lease-export snapshot captured on page 1.
+/// Retains only the un-emitted tail in `remaining` so emitted rows drop
+/// immediately and continuation pages never re-lock `PortAllocator::lock_live()`
+/// or re-sort the live population.
+#[derive(Debug)]
+struct LeaseExportCapture<R> {
+    token: u64,
+    remaining: std::collections::VecDeque<R>,
+    emitted: usize,
+    last_used_ns: u64,
+}
+
+/// #19442: bounded capture table for one lease-export verb (`idle` or
+/// `display`). `next_token` is strictly monotonic across clears so a stale
+/// cursor can never alias a later capture.
+#[derive(Debug)]
+pub(crate) struct LeaseExportCaptureCache<R> {
+    next_token: u64,
+    captures: Vec<LeaseExportCapture<R>>,
+}
+
+impl<R> Default for LeaseExportCaptureCache<R> {
+    fn default() -> Self {
+        Self {
+            next_token: 0,
+            captures: Vec::new(),
+        }
+    }
+}
+
+impl<R> LeaseExportCaptureCache<R> {
+    fn allocate_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        self.next_token
+    }
+
+    pub(crate) fn prune_expired(&mut self, now_ns: u64) {
+        self.captures
+            .retain(|c| now_ns.saturating_sub(c.last_used_ns) <= LEASE_EXPORT_CAPTURE_IDLE_TTL_NS);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.captures.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_len(&self) -> usize {
+        self.captures.len()
+    }
+
+    /// Cut page 1 from a sorted point-in-time snapshot. Single-page
+    /// populations return immediately with zero retained capture state;
+    /// multi-page populations retain only the un-emitted tail in a bounded
+    /// TTL/LRU slot.
+    pub(crate) fn start_page<W: serde::Serialize>(
+        &mut self,
+        kind: &str,
+        all: Vec<R>,
+        max: u32,
+        page_budget: usize,
+        now_ns: u64,
+        to_wire: impl Fn(&R) -> W,
+    ) -> Result<(Vec<W>, bool, String), String> {
+        self.prune_expired(now_ns);
+        let mut remaining = std::collections::VecDeque::from(all);
+        let page = drain_capture_page(&mut remaining, max, page_budget, to_wire)?;
+        if remaining.is_empty() {
+            return Ok((page, false, String::new()));
+        }
+        if self.captures.len() >= MAX_LEASE_EXPORT_CAPTURES_PER_KIND {
+            if let Some((oldest_idx, _)) = self
+                .captures
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| (c.last_used_ns, c.token))
+            {
+                self.captures.remove(oldest_idx);
+            }
+        }
+        let token = self.allocate_token();
+        let emitted = page.len();
+        self.captures.push(LeaseExportCapture {
+            token,
+            remaining,
+            emitted,
+            last_used_ns: now_ns,
+        });
+        Ok((page, true, format!("{kind}:{token}:{emitted}")))
+    }
+
+    /// Serve page 2+ strictly from the captured snapshot identified by
+    /// `cursor`, never re-locking `PortAllocator::lock_live()` or re-sorting.
+    /// Drops the capture immediately once its final page is emitted.
+    pub(crate) fn continue_page<W: serde::Serialize>(
+        &mut self,
+        kind: &str,
+        cursor: &str,
+        max: u32,
+        page_budget: usize,
+        now_ns: u64,
+        to_wire: impl Fn(&R) -> W,
+    ) -> Result<(Vec<W>, bool, String), String> {
+        self.prune_expired(now_ns);
+        let (token, expected_offset) = parse_lease_export_cursor(cursor, kind)?;
+        let Some(pos) = self.captures.iter().position(|c| c.token == token) else {
+            return Err("invalid or expired lease export cursor".to_string());
+        };
+        if self.captures[pos].emitted != expected_offset {
+            return Err("lease export cursor offset mismatch".to_string());
+        }
+        let page = match drain_capture_page(
+            &mut self.captures[pos].remaining,
+            max,
+            page_budget,
+            to_wire,
+        ) {
+            Ok(page) => page,
+            Err(err) => {
+                // Fail-closed: drop a capture whose serialization errored so
+                // it cannot linger or serve a torn tail on a later retry.
+                self.captures.remove(pos);
+                return Err(err);
+            }
+        };
+        self.captures[pos].emitted = self.captures[pos].emitted.saturating_add(page.len());
+        self.captures[pos].last_used_ns = now_ns;
+        if self.captures[pos].remaining.is_empty() {
+            self.captures.remove(pos);
+            Ok((page, false, String::new()))
+        } else {
+            let emitted = self.captures[pos].emitted;
+            Ok((page, true, format!("{kind}:{token}:{emitted}")))
+        }
+    }
+}
+
+/// #19442: per-verb bounded capture caches owned by `Coordinator`.
+#[derive(Debug, Default)]
+pub(crate) struct LeaseExportCaptures {
+    pub(crate) idle: LeaseExportCaptureCache<PoolIdleLease>,
+    pub(crate) display: LeaseExportCaptureCache<PoolDisplayLease>,
+}
+
+impl LeaseExportCaptures {
+    pub(crate) fn clear(&mut self) {
+        self.idle.clear();
+        self.display.clear();
+    }
+
+    /// #19442: prune idle captures across both verbs on the 1 Hz status
+    /// heartbeat so an abandoned export cannot pin memory indefinitely after
+    /// HA failover to standby when exports stop firing.
+    pub(crate) fn prune_expired(&mut self, now_ns: u64) {
+        self.idle.prune_expired(now_ns);
+        self.display.prune_expired(now_ns);
+    }
+}
+
 /// What one import batch did. Counted rather than logged per record: a batch
 /// runs on every sync push, and a per-record log on a bulk window is the
 /// control-socket noise CLAUDE.md's logging rules exist to prevent.
@@ -306,17 +569,8 @@ impl Coordinator {
         })
     }
 
-    /// Export using THIS node's clock.
-    ///
-    /// The clock is taken here rather than passed in, so no caller can hand the
-    /// lease path a peer's `CLOCK_MONOTONIC` value by accident — the property
-    /// part 1 depends on becomes structural rather than a convention. The
-    /// `now_ns` forms below stay for tests, which need to drive time.
-    pub(crate) fn export_idle_persistent_leases_now(&self) -> Vec<PoolIdleLease> {
-        self.export_idle_persistent_leases(monotonic_nanos())
-    }
-
-    /// Import using THIS node's clock. See `export_idle_persistent_leases_now`.
+    /// Import using THIS node's clock so no caller can hand the lease path a
+    /// peer's `CLOCK_MONOTONIC` value by accident.
     pub(crate) fn import_idle_persistent_leases_now(
         &self,
         records: &[PoolIdleLease],
@@ -388,16 +642,17 @@ impl Coordinator {
         out
     }
 
-    /// Export using THIS node's clock — see `export_idle_persistent_leases_now`
-    /// for why the clock is taken here rather than accepted from a caller.
-    pub(crate) fn export_display_persistent_leases_now(&self) -> Vec<PoolDisplayLease> {
-        self.export_display_persistent_leases(monotonic_nanos())
+    #[cfg(test)]
+    pub(crate) fn test_set_source_nat_rules(&mut self, rules: &[crate::SourceNATRuleSnapshot]) {
+        self.forwarding.source_nat_rules = crate::nat::parse_source_nat_rules(rules);
     }
 
     /// Revoke every persistent source-NAT lease owned by the current
-    /// forwarding snapshot. Shared pool allocators are cleared exactly once
-    /// (the population deduplicates them, #17099).
-    pub(crate) fn clear_persistent_nat_leases(&self) -> usize {
+    /// forwarding snapshot and invalidate any in-flight paged export captures
+    /// so no pre-clear cursor can serve revoked leases (#19442). Shared pool
+    /// allocators are cleared exactly once (#17099).
+    pub(crate) fn clear_persistent_nat_leases(&mut self) -> usize {
+        self.lease_export_captures.clear();
         let now_ns = monotonic_nanos();
         let mut cleared = 0;
         for pool in self.persistent_lease_pools() {

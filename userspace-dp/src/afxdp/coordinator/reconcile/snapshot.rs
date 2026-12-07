@@ -628,6 +628,7 @@ pub(super) fn apply_snapshot(
     // reconcile) and is exactly what #7209 makes reachable, which is why the
     // filter must move rather than be dropped as dead.
     coord.forwarding = new_forwarding;
+    coord.lease_export_captures.clear();
     coord.set_ipsec_tunnel_rows_from_snapshot(snapshot);
     // #19233: populate `manager_keys` from the installed static neighbor table
     // (`coord.forwarding.neighbors`, built by `populate_neighbors`), mirroring

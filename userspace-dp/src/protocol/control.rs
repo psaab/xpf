@@ -1158,10 +1158,10 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub display_leases: Vec<DisplayLeaseWire>,
-    /// #16589: paging metadata for the two lease exports. `more=true`
-    /// means at least one lease remains past this page; `continuation`
-    /// is the opaque cursor (decimal offset) the caller echoes in the
-    /// next request's `lease_export.cursor`. An old helper omits both;
+    /// #16589 / #19442: paging metadata for the two lease exports. `more=true`
+    /// means at least one lease remains past this page; `continuation` is the
+    /// opaque cursor (`"<kind>:<token>:<offset>"`) the caller echoes verbatim
+    /// in the next request's `lease_export.cursor`. An old helper omits both;
     /// a v71 caller never sees that because the Go pager's
     /// MinProtocolPersistentNatLeasePaging gate refuses a pre-v71
     /// helper before the first lease request.

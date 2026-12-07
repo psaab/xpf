@@ -27,7 +27,13 @@ mod wg_control;
 mod worker_manager;
 pub(crate) use bpf_maps::BpfMaps;
 pub(crate) use idle_lease_sync_8121::{
-    IdleLeaseImportCounts, LeasePoolId, LeasePoolMode, PoolDisplayLease, PoolIdleLease,
+    IdleLeaseImportCounts, LeaseExportCaptures, LeasePoolId, LeasePoolMode, PoolDisplayLease,
+    PoolIdleLease,
+};
+#[cfg(test)]
+pub(crate) use idle_lease_sync_8121::{
+    LEASE_EXPORT_CAPTURE_IDLE_TTL_NS, LeaseExportCaptureCache, MAX_LEASE_EXPORT_CAPTURES_PER_KIND,
+    serialized_json_len,
 };
 // #3789: the full-`reconcile` abort outcome, so `server/helpers.rs`
 // (`reconcile_status_bindings`) and the control-socket handler can name
@@ -544,6 +550,10 @@ pub struct Coordinator {
     /// it only on the branch where a slot has NO `live` entry, and a bound slot
     /// always has one.
     pub(crate) last_bind_failures: BTreeMap<u32, String>,
+    /// #19442: bounded point-in-time snapshot captures for paged idle/display
+    /// persistent-NAT lease exports so continuation pages never re-lock
+    /// `PortAllocator::lock_live()`, re-sort, or drift under live churn.
+    pub(crate) lease_export_captures: LeaseExportCaptures,
     /// #2522 test seam (per-instance, NOT a process-global): under
     /// `cfg(test)` `tear_down`'s quiesce records its requested duration
     /// here and skips the real `thread::sleep`, so each test asserts
@@ -780,6 +790,7 @@ impl Coordinator {
             reconcile_calls: 0,
             reconcile_quiesce_count: 0,
             last_bind_failures: BTreeMap::new(),
+            lease_export_captures: LeaseExportCaptures::default(),
             #[cfg(test)]
             last_quiesce_ms: 0,
             #[cfg(test)]
@@ -1657,6 +1668,7 @@ impl Coordinator {
         // the last holder releases (see `BpfMaps`). With no readers this is
         // identical to the seven field assignments it replaces.
         self.bpf_maps.store(Arc::new(BpfMaps::default()));
+        self.lease_export_captures.clear();
         self.forwarding = ForwardingState::default();
         // Re-attach the shared SA store: the default above drops it.
         self.forwarding.ipsec_sa = self.neighbors.ipsec_sa_monitor.store.clone();

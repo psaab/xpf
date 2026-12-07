@@ -731,6 +731,11 @@ pub(crate) use coordinator::register_list_test_worker;
 pub(crate) use coordinator::{
     IdleLeaseImportCounts, LeasePoolId, LeasePoolMode, PoolDisplayLease, PoolIdleLease,
 };
+#[cfg(test)]
+pub(crate) use coordinator::{
+    LEASE_EXPORT_CAPTURE_IDLE_TTL_NS, LeaseExportCaptureCache, MAX_LEASE_EXPORT_CAPTURES_PER_KIND,
+    serialized_json_len,
+};
 // afxdp/tests.rs (14k-LOC catch-all) was split into cohesive per-subsystem
 // sibling test modules plus a shared support module in #4840. Pure test
 // code-motion; each file carries the union use-block and reaches production

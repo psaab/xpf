@@ -569,6 +569,12 @@ pub(crate) fn handle_stream(
                 // Session status is refused above, so this remains on the
                 // control path and does not reintroduce the session-thread
                 // mutex wedge.
+                // #19442: O(4) timestamp check reclaims abandoned lease-export
+                // snapshots after TTL even on standby where exports stop.
+                guard
+                    .afxdp
+                    .lease_export_captures
+                    .prune_expired(crate::afxdp::monotonic_nanos());
                 persist_state = true;
                 if let Some(probe_request) = request.session_delta_loss_probe.as_ref() {
                     // The wait-window answer is computed from counters read by
