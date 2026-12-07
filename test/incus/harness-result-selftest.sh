@@ -3082,9 +3082,31 @@ ha_crash_work="$WORK/ha-crash-19521"
 mkdir -p "$ha_crash_work/bin"
 cat >"$ha_crash_work/bin/sleep" <<'STUB_SLEEP'
 #!/usr/bin/env bash
+state="${HA_CRASH_STATE:-}"
+if [[ -n "$state" && -f "$state/clock" ]]; then
+	sec="${1:-1}"
+	sec="${sec%%.*}"
+	case "$sec" in ''|*[!0-9]*) sec=1 ;; esac
+	cur=$(cat "$state/clock")
+	echo $((cur + sec)) >"$state/clock"
+fi
 exit 0
 STUB_SLEEP
 chmod +x "$ha_crash_work/bin/sleep"
+
+cat >"$ha_crash_work/bin/date" <<'STUB_DATE'
+#!/usr/bin/env bash
+state="${HA_CRASH_STATE:-}"
+if [[ -n "$state" && -f "$state/clock" ]]; then
+	cur=$(cat "$state/clock")
+	case "${1:-}" in
+	+%s) printf '%s\n' "$cur"; exit 0 ;;
+	+%s.%N) printf '%s.000000000\n' "$cur"; exit 0 ;;
+	esac
+fi
+exec /bin/date "$@"
+STUB_DATE
+chmod +x "$ha_crash_work/bin/date"
 
 cat >"$ha_crash_work/bin/incus" <<'STUB_INCUS'
 #!/usr/bin/env bash
@@ -3132,7 +3154,8 @@ exec)
 		exit 0
 		;;
 	date)
-		printf '1700000000.000000000\n'
+		cur=$(cat "$state/clock" 2>/dev/null || echo 1700000000)
+		printf '%s.000000000\n' "$cur"
 		exit 0
 		;;
 	timeout)
@@ -3148,6 +3171,19 @@ exec)
 	cat)
 		if [[ "${2:-}" == "/proc/uptime" ]]; then
 			printf '100.0 100.0\n'
+		elif [[ "${2:-}" == "/tmp/iperf3-ha-crash.log" ]]; then
+			for sec in $(seq 0 29); do
+				nxt=$((sec + 1))
+				if (( sec == 14 )); then
+					bps=0
+					sum_bps=0
+				else
+					bps=4000000000
+					sum_bps=16000000000
+				fi
+				printf '{"event":"interval","data":{"streams":[{"socket":5,"start":%d,"end":%d,"bits_per_second":%d},{"socket":7,"start":%d,"end":%d,"bits_per_second":%d},{"socket":9,"start":%d,"end":%d,"bits_per_second":%d},{"socket":11,"start":%d,"end":%d,"bits_per_second":%d}],"sum":{"start":%d,"end":%d,"bits_per_second":%d}}}\n' \
+					"$sec" "$nxt" "$bps" "$sec" "$nxt" "$bps" "$sec" "$nxt" "$bps" "$sec" "$nxt" "$bps" "$sec" "$nxt" "$sum_bps"
+			done
 		fi
 		exit 0
 		;;
@@ -3190,19 +3226,25 @@ exec)
 		exit 0
 		;;
 	bash)
-		if [[ "$scenario" == "phase1-tcp-set-e-fail" && -f "$state/fw0.stopped" && "${3:-}" == *"/dev/tcp/"* ]]; then
+		body="${3:-}"
+		if [[ "$scenario" == "phase1-tcp-set-e-fail" && -f "$state/fw0.stopped" && "$body" == *"/dev/tcp/"* ]]; then
 			exit 1
 		fi
-		exit 0
-		;;
-	pgrep)
-		if [[ ( "$scenario" == "phase2-iperf-fail-clean" || "$scenario" == "phase2-iperf-fail-after-phase1-fail" ) && -f "$state/phase1.restored" ]]; then
+		if [[ "$body" == *"--json-stream"* ]]; then
+			: >"$state/iperf.running"
+			exit 0
+		fi
+		if [[ "$body" == *"kill -0"* && "$body" == *"/proc/"* ]]; then
+			if [[ ( "$scenario" == "phase2-iperf-fail-clean" || "$scenario" == "phase2-iperf-fail-after-phase1-fail" ) && -f "$state/phase1.restored" ]]; then
+				exit 1
+			fi
+			[[ -f "$state/iperf.running" ]] && exit 0
 			exit 1
 		fi
-		exit 0
-		;;
-	grep)
-		printf '[SUM]   0.00-1.00   sec  1.25 GBytes  10.7 Gbits/sec\n'
+		if [[ "$body" == *"pkill -TERM"* ]]; then
+			rm -f "$state/iperf.running"
+			exit 0
+		fi
 		exit 0
 		;;
 	*)
@@ -3228,6 +3270,7 @@ run_real_ha_crash_scenario() {
 	rm -rf "$st"
 	mkdir -p "$st"
 	echo "fw0" >"$st/owner"
+	echo "1700000000" >"$st/clock"
 	local lock="$ha_crash_work/lock-$1"
 	: >"$lock"
 	(

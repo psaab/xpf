@@ -13,8 +13,8 @@
 #     - Force-stop fw0
 #     - Verify fw1 takes over (VRRP master) within 2s
 #     - Verify new TCP connections work through fw1
-#     - Verify the ESTABLISHED iperf3 streams survive the takeover and keep
-#       forwarding (#9692)
+#     - Verify all ESTABLISHED iperf3 streams survive the takeover and keep
+#       forwarding per-stream (#9692/#19400)
 #     - Restart fw0, verify it rejoins as secondary
 #     - Manual failover back to fw0
 #
@@ -23,8 +23,8 @@
 #     - Stop xpfd on fw0 (should clear rg_active + teardown BPF)
 #     - Verify fw1 takes over within 2s
 #     - Verify new TCP connections work through fw1
-#     - Verify the ESTABLISHED iperf3 streams survive the takeover and keep
-#       forwarding (#9692)
+#     - Verify all ESTABLISHED iperf3 streams survive the takeover and keep
+#       forwarding per-stream (#9692/#19400)
 #     - Restart xpfd, verify recovery
 #
 #   Phase 3: Multi-cycle crash (3 cycles force-stop/restart)
@@ -55,8 +55,8 @@ source "${SCRIPT_DIR}/failover-clock-lib.sh"
 # #12203: shared scoped per-(node, RG) role reader for dual-active checks.
 # shellcheck source=test/incus/deploy-lib.sh
 source "${SCRIPT_DIR}/deploy-lib.sh"
-# shellcheck source=test/incus/iperf-throughput-lib.sh
-source "${SCRIPT_DIR}/iperf-throughput-lib.sh"
+# shellcheck source=test/incus/ha-smoke-iperf-lib.sh
+source "${SCRIPT_DIR}/ha-smoke-iperf-lib.sh"
 # shellcheck source=test/incus/ha-assurance-lib.sh
 source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 
@@ -64,6 +64,7 @@ IPERF_TARGET="${IPERF_TARGET:-$IPERF_TARGET4}"
 # #9692: the recovery cell below measures throughput, so measure the UNSHAPED
 # class. Port 5201 is iperf-100m in cos-iperf-config.set (#7673/#9691).
 IPERF_PORT="${IPERF_PORT:-5211}"
+IPERF_DURATION="${IPERF_DURATION:-120}"
 IPERF_STREAMS=4
 CRASH_CYCLES="${CRASH_CYCLES:-3}"          # multi-cycle crash iterations
 TAKEOVER_TIMEOUT=5                          # max seconds for fw1 to take over
@@ -80,10 +81,16 @@ VOID=0
 ERRORS=()
 SUMMARY_PRINTED=0
 LOG="/tmp/iperf3-ha-crash.log"
-# #9692: how long to let the established streams settle after a takeover, and
-# the rate their most recent [SUM] interval must reach to count as recovered.
+PIDFILE="/tmp/iperf3-ha-crash.pid"
+IPERF_START_WALL=0
+# #9692/#19400: how long to let the established streams settle after a takeover,
+# the aggregate floor for the latest post-recovery interval, and the transition
+# window + zero-interval budget enforced per stream.
 RECOVERY_WAIT="${RECOVERY_WAIT:-10}"
 RECOVERY_MIN_GBPS="${RECOVERY_MIN_GBPS:-0.5}"
+RECOVERY_WINDOW_SEC="${RECOVERY_WINDOW_SEC:-3}"
+HA_CRASH_MAX_STREAM_ZERO_INTERVALS="${HA_CRASH_MAX_STREAM_ZERO_INTERVALS:-0}"
+HA_CRASH_MAX_CONSECUTIVE_LOW_SEC="${HA_CRASH_MAX_CONSECUTIVE_LOW_SEC:-2}"
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
@@ -139,26 +146,54 @@ die() {
 	exit 2
 }
 
-# established_streams_recovered <phase> — #9692. The iperf3 client started
-# before the failure must still be running and forwarding after the takeover.
-# Without this the phase asserted only the takeover, a NEW connection and a ping,
-# then killed the client, so a survivor that lost or refused the synced sessions,
-# or a stopping node whose teardown broke established flows, still passed the
-# mandated HA crash gate.
-established_streams_recovered() {
-	local phase="$1" last gbps
-	sleep "$RECOVERY_WAIT"
-	if ! incus exec "$CLUSTER_LAN_HOST" -- pgrep -x iperf3 &>/dev/null; then
-		fail "${phase}: the established iperf3 streams DIED across the takeover"
-		return
+main_iperf_running() {
+	failover_main_iperf_running "$PIDFILE" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS"
+}
+
+stop_main_iperf() {
+	failover_stop_main_iperf "$PIDFILE" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" || true
+}
+
+ha_crash_wall_now() {
+	local now
+	# Sample on CLUSTER_LAN_HOST so event brackets share iperf3's own clock
+	# (start.timestamp.timemillisecs) with zero cross-host skew (#19400).
+	now=$(incus exec "$CLUSTER_LAN_HOST" -- date +%s.%N 2>/dev/null || true)
+	if [[ "$now" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+		printf '%s\n' "$now"
+		return 0
 	fi
-	last=$(incus exec "$CLUSTER_LAN_HOST" -- grep '\[SUM\]' "$LOG" 2>/dev/null | grep -v 'sender\|receiver' | tail -1 || true)
-	gbps=$(iperf_sum_rate_gbps "$last")
-	if [[ -n "$gbps" ]] && awk "BEGIN{exit !($gbps >= $RECOVERY_MIN_GBPS)}"; then
-		pass "${phase}: established streams kept forwarding after the takeover (last interval ${gbps} Gbps)"
+	now=$(date +%s.%N 2>/dev/null || true)
+	if [[ "$now" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+		printf '%s\n' "$now"
 	else
-		fail "${phase}: established streams did not recover after the takeover (last interval '${gbps:-unparseable}' Gbps, want >= ${RECOVERY_MIN_GBPS}) -- [SUM] line: ${last:-none}"
+		date +%s
 	fi
+}
+
+ha_crash_elapsed_sec() {
+	awk -v a="$1" -v b="$2" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.3f\n", d }'
+}
+
+# established_streams_recovered <phase> <event-sec> [epoch-before] [epoch-after] — #9692/#19400.
+# The tracked iperf3 client started before the failure must still be running
+# after RECOVERY_WAIT, and its per-stream JSON-stream intervals anchored via
+# wall-clock brackets + start.timestamp/data-stop must prove ALL IPERF_STREAMS
+# streams survived the takeover with bounded outage, zero post-window stream
+# stalls, and latest aggregate >= RECOVERY_MIN_GBPS.
+established_streams_recovered() {
+	local phase="$1" event_sec="$2" epoch_before="${3:-}" epoch_after="${4:-}" verdict
+	sleep "$RECOVERY_WAIT"
+	verdict=$(ha_crash_established_streams_verdict \
+		"$PIDFILE" "$LOG" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" \
+		"$RECOVERY_MIN_GBPS" "$event_sec" "$RECOVERY_WINDOW_SEC" \
+		"$HA_CRASH_MAX_STREAM_ZERO_INTERVALS" "$HA_CRASH_MAX_CONSECUTIVE_LOW_SEC" \
+		"$epoch_before" "$epoch_after" || true)
+	case "$verdict" in
+	PASS\ *) pass "${phase}: ${verdict#PASS }" ;;
+	FAIL\ *) fail "${phase}: ${verdict#FAIL }" ;;
+	*)       fail "${phase}: established streams oracle returned unexpected verdict '${verdict:-<empty>}'" ;;
+	esac
 }
 
 instance_running() {
@@ -313,8 +348,8 @@ cleanup() {
 	local rc=$?
 	trap - EXIT INT TERM
 	set +e
-	info "Cleanup: killing iperf3, resetting cluster state" || true
-	incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
+	info "Cleanup: stopping tracked iperf3 client, resetting cluster state" || true
+	stop_main_iperf
 	# Ensure fw0 is running
 	if ! instance_running "$FW0"; then
 		incus start "$FW0" 2>/dev/null || true
@@ -382,8 +417,8 @@ else
 	fi
 fi
 
-# Kill any stale iperf3 and clear stale sessions from previous test runs
-incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
+# Stop any stale tracked iperf3 client and clear stale sessions from previous test runs
+stop_main_iperf
 incus exec "$FW0" -- cli -c "clear security flow session all" 2>/dev/null || true
 incus exec "$FW1" -- cli -c "clear security flow session all" 2>/dev/null || true
 sleep 3
@@ -420,15 +455,19 @@ failover_clock_baseline "$FW0" "$FW1"
 
 info "Phase 1: Hard VM stop — simulating kernel panic / power loss"
 
-# Start iperf3
+# Start iperf3 (tracked PID, JSON-stream per-second intervals, #19400)
 info "Phase 1: Starting iperf3 -P${IPERF_STREAMS} → ${IPERF_TARGET}"
-incus exec "$CLUSTER_LAN_HOST" -- bash -c \
-	"iperf3 --forceflush --connect-timeout 5000 -t 120 -c ${IPERF_TARGET} -p ${IPERF_PORT} -P ${IPERF_STREAMS} > ${LOG} 2>&1 &"
+stop_main_iperf
+incus exec "$CLUSTER_LAN_HOST" -- rm -f -- "$LOG" "$PIDFILE" 2>/dev/null || true
+failover_start_main_iperf "$IPERF_DURATION" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" \
+	"$LOG" "$PIDFILE" 1
+IPERF_START_WALL=$(ha_crash_wall_now)
 sleep 8
 
-if incus exec "$CLUSTER_LAN_HOST" -- pgrep -x iperf3 &>/dev/null; then
+if main_iperf_running; then
 	pass "phase1: iperf3 running"
 else
+	incus exec "$CLUSTER_LAN_HOST" -- cat "${LOG}" 2>/dev/null || true
 	die "phase1: iperf3 failed to start"
 fi
 
@@ -446,7 +485,10 @@ sleep 5
 
 # Force-stop fw0 — this is a hard kill, no graceful shutdown
 info "Phase 1: Force-stopping fw0 (incus stop --force)"
+phase1_epoch_before=$(ha_crash_wall_now)
 incus stop --force "$FW0" 2>/dev/null || true
+phase1_epoch_after=$(ha_crash_wall_now)
+phase1_event_sec=$(ha_crash_elapsed_sec "$IPERF_START_WALL" "$phase1_epoch_before")
 
 # Wait for fw1 to take over
 takeover_time=$(wait_for_takeover "$TAKEOVER_TIMEOUT" || true)
@@ -466,11 +508,12 @@ else
 	fail "phase1: ping through fw1 failed"
 fi
 
-established_streams_recovered "phase1"
+established_streams_recovered "phase1" "$phase1_event_sec" \
+	"$phase1_epoch_before" "$phase1_epoch_after"
 
-# Stop phase 1's client now that its survival across the takeover was measured
-# (#9692; the synced sessions are expected to survive a hard stop of fw0).
-incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
+# Stop phase 1's tracked client now that its per-stream survival was measured
+# (#9692/#19400; the synced sessions are expected to survive a hard stop of fw0).
+stop_main_iperf
 sleep 1
 
 # Restart fw0
@@ -524,7 +567,7 @@ sleep 5
 # server may hold the stale connection for up to 120s (TCP keepalive).
 # We must wait for it to become available.
 info "Phase 1→2 transition: clearing sessions, waiting for iperf3 server to be ready"
-incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
+stop_main_iperf
 incus exec "$FW0" -- cli -c "clear security flow session all" 2>/dev/null || true
 incus exec "$FW1" -- cli -c "clear security flow session all" 2>/dev/null || true
 sleep 3
@@ -558,23 +601,29 @@ if ! fw0_is_primary; then
 	abort_phase "phase2: fw0 is not primary — cannot proceed"
 fi
 
-# Start iperf3
+# Start iperf3 (tracked PID, JSON-stream per-second intervals, #19400)
 info "Phase 2: Starting iperf3 -P${IPERF_STREAMS} → ${IPERF_TARGET}"
-incus exec "$CLUSTER_LAN_HOST" -- bash -c \
-	"iperf3 --forceflush --connect-timeout 5000 -t 120 -c ${IPERF_TARGET} -p ${IPERF_PORT} -P ${IPERF_STREAMS} > ${LOG} 2>&1 &"
+stop_main_iperf
+incus exec "$CLUSTER_LAN_HOST" -- rm -f -- "$LOG" "$PIDFILE" 2>/dev/null || true
+failover_start_main_iperf "$IPERF_DURATION" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" \
+	"$LOG" "$PIDFILE" 1
+IPERF_START_WALL=$(ha_crash_wall_now)
 sleep 8
 
-if incus exec "$CLUSTER_LAN_HOST" -- pgrep -x iperf3 &>/dev/null; then
+if main_iperf_running; then
 	pass "phase2: iperf3 running"
 else
 	# Show the log to diagnose
-	incus exec "$CLUSTER_LAN_HOST" -- cat ${LOG} 2>/dev/null || true
+	incus exec "$CLUSTER_LAN_HOST" -- cat "${LOG}" 2>/dev/null || true
 	die "phase2: iperf3 failed to start"
 fi
 
 # Stop xpfd on fw0 (fail-closed: clears rg_active, tears down BPF)
 info "Phase 2: Stopping xpfd on fw0 (systemctl stop)"
+phase2_epoch_before=$(ha_crash_wall_now)
 incus exec "$FW0" -- systemctl stop xpfd 2>/dev/null || true
+phase2_epoch_after=$(ha_crash_wall_now)
+phase2_event_sec=$(ha_crash_elapsed_sec "$IPERF_START_WALL" "$phase2_epoch_before")
 
 # Wait for fw1 to take over
 takeover_time=$(wait_for_takeover "$TAKEOVER_TIMEOUT" || true)
@@ -594,10 +643,11 @@ else
 	fail "phase2: ping through fw1 failed"
 fi
 
-established_streams_recovered "phase2"
+established_streams_recovered "phase2" "$phase2_event_sec" \
+	"$phase2_epoch_before" "$phase2_epoch_after"
 
-# Stop phase 2's client now that its survival across the takeover was measured (#9692).
-incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
+# Stop phase 2's tracked client now that its per-stream survival was measured (#9692/#19400).
+stop_main_iperf
 sleep 1
 
 # Restart xpfd on fw0
@@ -633,7 +683,7 @@ sleep 5
 
 # Wait for connectivity to stabilize after phase 2
 info "Phase 2→3 transition: clearing sessions and waiting for connectivity"
-incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
+stop_main_iperf
 incus exec "$FW0" -- cli -c "clear security flow session all" 2>/dev/null || true
 incus exec "$FW1" -- cli -c "clear security flow session all" 2>/dev/null || true
 sleep 3

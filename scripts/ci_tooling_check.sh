@@ -183,6 +183,8 @@ scripts/tracked-artefact-census.sh
 scripts/tracked-artefact-census-selftest.sh
 test/incus/test-wire-properties.sh
 test/incus/test-wire-properties-selftest.sh
+test/incus/test-ha-crash.sh
+test/incus/test-ha-crash-selftest.sh
 "
 
 sh_ran=0

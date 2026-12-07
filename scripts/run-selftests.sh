@@ -292,6 +292,8 @@ scripts/tracked-artefact-census.sh
 scripts/tracked-artefact-census-selftest.sh
 test/incus/test-wire-properties.sh
 test/incus/test-wire-properties-selftest.sh
+test/incus/test-ha-crash.sh
+test/incus/test-ha-crash-selftest.sh
 "
 shn_err="${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-selftest-shn.$$"
 for s in $SH_SCRIPTS; do
@@ -651,6 +653,9 @@ run_bash test/incus/t12-g2-9506.sh --selftest
 # #19549: standalone on-wire properties gate (PMTUD reflection oracle, egress
 # MTU restore trap, and dual-stack IPv6 checksum check) under a fake incus.
 run_bash test/incus/test-wire-properties-selftest.sh
+# #19400: per-stream established-flow survival oracle and tracked-PID lifecycle
+# for test-ha-crash.sh across Phase 1 (hard-stop) and Phase 2 (daemon-stop).
+run_bash test/incus/test-ha-crash-selftest.sh
 # #11056: the hermetic wire-gate legs — capture reduction over real tcpdump
 # transcripts, the gates' --fixture modes over measured transcripts, floor
 # binding, and near-miss rejection. --no-live keeps this aggregate
