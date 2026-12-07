@@ -35,14 +35,31 @@ BPF target; the arch include dir supplies `<asm/types.h>`).
 ## Run (root, against a live interface)
 
 ```bash
-sudo ./libbpf-xsk-test <iface> <queue> [copy|zerocopy]
+# Default mode: external peer injects UDP/L2 frames containing "xsk-test-probe"
+sudo ./libbpf-xsk-test <iface> <queue> [copy|zerocopy] [--duration-secs <secs>]
 sudo ./libbpf-xsk-shared-test <owner-iface> <owner-queue> \
-        [<secondary-iface> <secondary-queue>] [copy|zerocopy]
-sudo ./xsk-rebind-test <iface> <queue> [--copy]
+        [<secondary-iface> <secondary-queue>] [copy|zerocopy] [--duration-secs <secs>]
+sudo ./xsk-rebind-test <iface> <queue> [--copy] [--duration-secs <secs>]
+
+# Peer-netns mode (e.g. veth pair across two namespaces):
+sudo ./xsk-rebind-test <iface> <queue> --copy \
+        --peer-netns <peer-ns> --probe-target <dut-ipv4> [--probe-port 9999]
+sudo ./libbpf-xsk-test <iface> <queue> copy \
+        --peer-netns <peer-ns> --probe-target <dut-ipv4> [--probe-port 9999]
+sudo ./libbpf-xsk-shared-test <owner-iface> <owner-queue> copy \
+        --peer-netns <peer-ns> --probe-target <dut-ipv4> [--probe-port 9999]
 ```
 
 Exit codes: `0` PASS, `1` FAIL, `2` INCONCLUSIVE (the link DOWN/UP cycle did not
 run, so the rebind phase was skipped).
+
+> **Probe injection requirement (#6898 / #19574):** none of the tools generate
+> self-addressed local traffic — Linux routes local-owned IPv4 destinations via
+> `RTN_LOCAL` onto loopback, so local sends never traverse NIC RX or XDP. Probes
+> carrying `"xsk-test-probe"` must arrive from an external peer or via
+> `--peer-netns <ns> --probe-target <ipv4>` (distinct netns, non-local target).
+> Ambient frames without `"xsk-test-probe"` are counted separately as
+> `foreign_rx` and never satisfy PASS.
 
 > **These tools attach XDP to and cycle the link of a live interface.** They now
 > refuse to replace an XDP program already on the interface (`UPDATE_IF_NOEXIST`)
@@ -144,3 +161,40 @@ hold):
   toolchain) and asserts the script reaches PASS (exit 0); re-quoting either
   probe as `"$CC"` makes the wrapper unfindable/unexecutable → the script SKIPs
   (exit 77) → the gate goes RED. Registered under `make selftest`.
+
+### XSK bind & non-loopback probe fixes (#19574)
+
+- **E17-R7-F1 — `main.rs` never bound its AF_XDP socket.** In `xdpilone` 1.2,
+  `Umem::rx_tx()` only configures RX/TX ring sizes and mmap offsets — it never
+  calls `libc::bind(2)`. The previous `main.rs` inserted the unbound `user_fd`
+  directly into `xsk_map`, causing `xdp_pass_redirect` to redirect every frame
+  on the queue into an unbound XSK (`xsk_rcv_check` → `-ENXIO` drop), keeping
+  `rx=0` in both phases and blackholing the queue. Historical `rx=0` output from
+  that binary was therefore an unbound-socket artifact rather than proof that
+  `xdpilone` cannot receive on `mlx5` (see `testing-docs/ha-failover-validation.md`
+  §3.2; production remains on the `libxdp` C FFI bridge from `375be885`).
+  `main.rs` now calls `umem.bind(&user)` (with transient-`EBUSY` retry) strictly
+  before `xskmap_update`, queries `XDP_OPTIONS_ZEROCOPY`, and fails cleanly
+  without inserting an unbound fd into `xsk_map` if bind fails.
+- **E17-R7-F2 — self-addressed loopback probe generators & C probe-filter
+  parity (#6898 residual).** `main.rs` previously sent UDP probes to
+  `get_interface_ip(iface)` and both C tools forked `ping -I<iface> 10.0.61.1`;
+  Linux routes local-owned IPv4 addresses via `RTN_LOCAL` onto loopback so they
+  never cross NIC RX/XDP. Meanwhile neither C tool filtered received frames by
+  probe marker, so ambient ARP/IPv6 RA traffic produced false PASS. All three
+  tools now remove local loopback generators, require either an external peer or
+  a validated distinct `--peer-netns <ns> --probe-target <ipv4>` (rejecting
+  local-owned, `127.0.0.0/8`, `0.0.0.0`, and same-netns targets), and filter RX
+  descriptors consistently through the shared `"xsk-test-probe"` marker
+  (`PROBE_MARKER` in `main.rs`, `XSK_PROBE_MARKER` / `xsk_umem_desc_is_probe` in
+  `xsk_probe.h`).
+- **Gates:**
+  - `selftest-probe-filter_6898.sh` (plus `--selftest` fixture negatives): runs
+    Rust unit tests (probe filter, local-target/same-netns/CLI rejection,
+    bind-before-register ordering), pure-libc C unit tests against `xsk_probe.h`,
+    and Rust/C source-wiring + marker-parity assertions.
+  - `selftest-veth-netns_19574.sh` (root-only; SKIPs 77 non-root): live-kernel
+    veth pair across two namespaces proving local-targeted sends yield `rx=0`,
+    foreign peer traffic yields `rx=0` (`foreign_rx>0`), and peer-injected
+    `"xsk-test-probe"` traffic yields `PASS` (`rx>0`) across Rust link-cycle
+    rebind and both C reproducers. Registered in `scripts/run-selftests.sh`.

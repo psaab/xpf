@@ -7,7 +7,9 @@
  *   make libbpf-xsk-test
  *
  * Usage:
- *   ./libbpf-xsk-test <interface> <queue> [copy|zerocopy]
+ *   ./libbpf-xsk-test <interface> <queue> [copy|zerocopy] \
+ *       [--peer-netns <ns> --probe-target <ipv4> [--probe-port <port>]] \
+ *       [--duration-secs <secs>]
  *
  * Must run as root. The XDP program (xdp_pass_redirect.o) is compiled into the
  * binary and loaded from memory (bpf_object__open_mem) — it is NOT read from a
@@ -15,6 +17,12 @@
  * XDP_FLAGS_UPDATE_IF_NOEXIST so it never clobbers an XDP program already on
  * the interface (e.g. the firewall dataplane), and detached only if it is still
  * ours (#4906 HC-101).
+ *
+ * Probe traffic (#6898 / #19574 E17-R7-F2): this tool does NOT generate self-
+ * addressed local traffic (which Linux routes via RTN_LOCAL onto loopback,
+ * bypassing NIC RX/XDP). Probes carrying "xsk-test-probe" must arrive from an
+ * external peer or via --peer-netns <ns> --probe-target <ipv4>; ambient frames
+ * without the marker are counted separately as foreign_rx and never satisfy PASS.
  */
 
 #define _GNU_SOURCE
@@ -37,10 +45,30 @@
 /* Embedded xdp_pass_redirect.o (generated from the tracked object by the
  * Makefile via `xxd -i`). Provides xdp_pass_redirect_o[] + _len. */
 #include "xdp_pass_redirect_obj.h"
+#include "xsk_probe.h"
 
 #define FRAME_SIZE     4096
 #define NUM_FRAMES     4096
 #define BATCH_SIZE     64
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void handle_stop_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+static void install_signal_handlers(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART so poll() wakes promptly on SIGINT/SIGTERM */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
 
 struct xsk_info {
     struct xsk_ring_prod fq;
@@ -190,9 +218,11 @@ static unsigned long receive_loop(struct xsk_info *info, int seconds)
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     unsigned long total = 0;
+    unsigned long foreign = 0;
     unsigned long polls = 0;
+    const size_t umem_size = (size_t)NUM_FRAMES * FRAME_SIZE;
 
-    while (1) {
+    while (!g_stop) {
         clock_gettime(CLOCK_MONOTONIC, &now);
         double elapsed = (now.tv_sec - start.tv_sec) +
                          (now.tv_nsec - start.tv_nsec) / 1e9;
@@ -201,16 +231,21 @@ static unsigned long receive_loop(struct xsk_info *info, int seconds)
         __u32 idx_rx = 0;
         unsigned int rcvd = xsk_ring_cons__peek(&info->rx, BATCH_SIZE, &idx_rx);
         if (rcvd > 0) {
-            /* #4906 HC-069: read the RX descriptor addresses BEFORE releasing
-             * them, and use the RX-descriptor accessor (not comp_addr, which is
-             * the completion-ring layout). The previous code released first and
-             * then read a completion address off the RX ring — recycling stale
-             * or wrong offsets into the fill ring (fill-ring starvation /
-             * duplicate ownership). rcvd is bounded by BATCH_SIZE. */
+            /* #4906 HC-069: read the RX descriptors BEFORE releasing them, and
+             * use the RX-descriptor accessor (not comp_addr). #6898 / #19574:
+             * match XSK_PROBE_MARKER in each frame before releasing so ambient
+             * traffic (ARP, IPv6 RA) never produces a false PASS. */
             __u64 addrs[BATCH_SIZE];
-            for (unsigned int i = 0; i < rcvd; i++)
-                addrs[i] = xsk_ring_cons__rx_desc(&info->rx, idx_rx + i)->addr;
-            total += rcvd;
+            for (unsigned int i = 0; i < rcvd; i++) {
+                const struct xdp_desc *desc =
+                    xsk_ring_cons__rx_desc(&info->rx, idx_rx + i);
+                addrs[i] = desc->addr;
+                if (xsk_umem_desc_is_probe(info->umem_area, umem_size,
+                                           desc->addr, desc->len))
+                    total++;
+                else
+                    foreign++;
+            }
             xsk_ring_cons__release(&info->rx, rcvd);
             /* Return the chunk-aligned frame bases to the fill ring. */
             __u32 idx_fq;
@@ -228,7 +263,8 @@ static unsigned long receive_loop(struct xsk_info *info, int seconds)
             poll(&pfd, 1, 10);
         }
     }
-    printf("  rx=%lu empty_polls=%lu\n", total, polls);
+    printf("  rx=%lu (probe frames)  foreign_rx=%lu (other traffic on this queue)  empty_polls=%lu\n",
+           total, foreign, polls);
     return total;
 }
 
@@ -274,15 +310,79 @@ static int run_ip_link(const char *iface, const char *state)
     return 0;
 }
 
+static void print_usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage: %s <interface> <queue> [copy|zerocopy] "
+            "[--peer-netns <ns> --probe-target <ipv4>] "
+            "[--probe-port <port>] [--duration-secs <secs>]\n",
+            prog);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <interface> <queue> [copy|zerocopy]\n", argv[0]);
+        print_usage(argv[0]);
         return 1;
     }
     const char *iface = argv[1];
-    int queue = atoi(argv[2]);
-    int use_copy = (argc > 3 && strcmp(argv[3], "copy") == 0);
+    unsigned long parsed_queue = 0;
+    if (xsk_parse_ulong_range(argv[2], 0, (unsigned long)INT_MAX, &parsed_queue) != 0) {
+        fprintf(stderr, "invalid queue '%s'\n", argv[2]);
+        return 1;
+    }
+    int queue = (int)parsed_queue;
+    int use_copy = 0;
+    int argi = 3;
+    if (argi < argc && (strcmp(argv[argi], "copy") == 0 ||
+                        strcmp(argv[argi], "zerocopy") == 0)) {
+        use_copy = (strcmp(argv[argi], "copy") == 0);
+        argi++;
+    }
+    struct xsk_probe_cfg probe_cfg;
+    xsk_probe_cfg_init(&probe_cfg);
+    for (; argi < argc; argi++) {
+        if (strcmp(argv[argi], "--copy") == 0) {
+            use_copy = 1;
+        } else if (strcmp(argv[argi], "--peer-netns") == 0 && argi + 1 < argc) {
+            const char *val = argv[++argi];
+            if (!val[0] || strncmp(val, "--", 2) == 0) {
+                fprintf(stderr, "invalid --peer-netns value '%s'\n", val);
+                return 1;
+            }
+            probe_cfg.peer_netns = val;
+        } else if (strcmp(argv[argi], "--probe-target") == 0 && argi + 1 < argc) {
+            probe_cfg.probe_target = argv[++argi];
+        } else if (strcmp(argv[argi], "--probe-port") == 0 && argi + 1 < argc) {
+            unsigned long port = 0;
+            const char *val = argv[++argi];
+            if (xsk_parse_ulong_range(val, 1, 65535, &port) != 0) {
+                fprintf(stderr, "invalid --probe-port '%s'\n", val);
+                return 1;
+            }
+            probe_cfg.probe_port = (uint16_t)port;
+        } else if (strcmp(argv[argi], "--duration-secs") == 0 && argi + 1 < argc) {
+            unsigned long secs = 0;
+            const char *val = argv[++argi];
+            if (xsk_parse_ulong_range(val, 1, 300, &secs) != 0) {
+                fprintf(stderr, "invalid --duration-secs '%s'\n", val);
+                return 1;
+            }
+            probe_cfg.duration_secs = (int)secs;
+        } else {
+            fprintf(stderr, "unknown or incomplete argument: %s\n", argv[argi]);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+    char probe_err[256] = "";
+    if (xsk_probe_cfg_finalize(&probe_cfg, probe_err, sizeof(probe_err)) != 0) {
+        fprintf(stderr, "probe configuration error: %s\n", probe_err);
+        return 1;
+    }
+
+    install_signal_handlers();
+
     const char *mode = use_copy ? "COPY" : "ZERO-COPY";
     int ifindex = if_nametoindex(iface);
     if (!ifindex) {
@@ -290,28 +390,30 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* #19574 E17-R7-F2: never fork a self-addressed ping to 10.0.61.1 (local
+     * traffic routes via RTN_LOCAL onto loopback and never hits NIC RX/XDP).
+     * Either inject from a distinct --peer-netns or rely on an external peer. */
+    pid_t child = xsk_start_peer_probe_generator(&probe_cfg, probe_err,
+                                                 sizeof(probe_err));
+    if (child < 0) {
+        fprintf(stderr, "peer probe generator error: %s\n", probe_err);
+        return 1;
+    }
+    if (probe_cfg.has_peer_generator) {
+        printf("=== Probe source: peer netns %s -> %s:%u (marker \"%s\") ===\n",
+               probe_cfg.peer_netns, probe_cfg.probe_target,
+               (unsigned)probe_cfg.probe_port, XSK_PROBE_MARKER);
+    } else {
+        printf("=== Probe source: external peer (no local loopback generator; "
+               "expecting marker \"%s\") ===\n", XSK_PROBE_MARKER);
+    }
+
     printf("=== Loading XDP on %s (ifindex %d) ===\n", iface, ifindex);
     int map_fd;
     int prog_fd = load_xdp_prog(iface, ifindex, &map_fd);
-    if (prog_fd < 0) return 1;
-
-    /* Start background traffic: ping own IP */
-    pid_t child = fork();
-    if (child < 0) {
-        /* #4906 HC-001: fork() failed (RLIMIT_NPROC / PID exhaustion / memory
-         * pressure). Do NOT fall into the unguarded kill(child, 9) at cleanup
-         * below — with child == -1 that is kill(-1, SIGKILL), which as root
-         * signals every process the caller may signal (the firewall daemon and
-         * the host). Warn and run without background traffic; the guarded
-         * cleanup skips the kill for child <= 0. */
-        perror("fork (background traffic)");
-    } else if (child == 0) {
-        /* Child: send pings to self */
-        char ifarg[64];
-        snprintf(ifarg, sizeof(ifarg), "-I%s", iface);
-        char *ip = "10.0.61.1"; /* adjust if needed */
-        execlp("ping", "ping", ifarg, "-i", "0.1", "-c", "50", "-q", ip, NULL);
-        _exit(1);
+    if (prog_fd < 0) {
+        xsk_stop_peer_probe_generator(child);
+        return 1;
     }
 
     struct xsk_info info = {};
@@ -327,9 +429,11 @@ int main(int argc, char **argv)
         printf("RESULT: FAIL (cannot create XSK)\n");
         goto cleanup;
     }
-    rx1 = receive_loop(&info, 3);
+    rx1 = receive_loop(&info, probe_cfg.duration_secs);
     printf("Phase 1 rx: %lu\n", rx1);
     destroy_xsk(&info, map_fd, queue);
+    if (g_stop)
+        goto cleanup;
 
     printf("\n=== Link DOWN/UP on %s ===\n", iface);
     /* #4906 HC-090: only proceed to the rebind phase if the link actually
@@ -349,24 +453,21 @@ int main(int argc, char **argv)
     }
     printf("  waiting 500ms for NIC reinit...\n");
     usleep(500000);
+    if (g_stop)
+        goto cleanup;
 
     printf("\n=== Phase 2: Rebind (%s) on %s queue %d ===\n", mode, iface, queue);
     if (create_xsk(iface, queue, map_fd, use_copy, &info) < 0) {
         printf("RESULT: FAIL (cannot rebind XSK)\n");
         goto cleanup;
     }
-    rx2 = receive_loop(&info, 3);
+    rx2 = receive_loop(&info, probe_cfg.duration_secs);
     printf("Phase 2 rx: %lu\n", rx2);
     destroy_xsk(&info, map_fd, queue);
 
 cleanup:
-    /* #4906 HC-001: only signal a real child. On fork() failure child < 0 and
-     * an unguarded kill(child, 9) becomes kill(-1, SIGKILL) — a host-wide
-     * SIGKILL when run as root. Guard on child > 0. */
-    if (child > 0) {
-        kill(child, 9);
-        waitpid(child, NULL, 0);
-    }
+    /* #4906 HC-001: only signal a real child (guarded inside helper on child > 0). */
+    xsk_stop_peer_probe_generator(child);
     /* #4906 HC-101: detach only the program we attached, and only if it is
      * still the one on the interface. XDP_FLAGS_REPLACE + old_prog_fd makes the
      * kernel refuse the detach if something else now owns the hook — so we can

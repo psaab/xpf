@@ -294,6 +294,8 @@ test/incus/test-wire-properties.sh
 test/incus/test-wire-properties-selftest.sh
 test/incus/test-ha-crash.sh
 test/incus/test-ha-crash-selftest.sh
+test/xsk-repro/selftest-probe-filter_6898.sh
+test/xsk-repro/selftest-veth-netns_19574.sh
 "
 shn_err="${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-selftest-shn.$$"
 for s in $SH_SCRIPTS; do
@@ -474,6 +476,12 @@ run_shell test/incus/make-guard-probes-selftest.sh
 # FAILs. Same file, so no discovery churn (already in the odd-set math as
 # discovered, not odd).
 run_shell test/xsk-repro/selftest-probe-filter_6898.sh --selftest
+# #19574 (E17-R7-F1 + E17-R7-F2): live-kernel AF_XDP veth netns gate proving
+# local-targeted sends loop back (rx=0), foreign peer traffic is filtered out
+# (rx=0, foreign_rx>0), and peer-injected probes yield rx>0 across link DOWN/UP
+# rebind for Rust xsk-rebind-test (with umem.bind) and both C reproducers.
+# Root only; SKIPs (77) non-root or without tools/offline deps.
+run_shell test/xsk-repro/selftest-veth-netns_19574.sh
 # #7796: the FBF DSCP ip-rule APPLY LEG. The defect was invisible to every
 # compile-side test — the pre-fix code built a well-formed netlink.Rule and the
 # kernel rejected it (FRA_TOS masks to IPTOS_TOS_MASK, so DSCP<<2 is refused from

@@ -42,10 +42,10 @@ xdp_pass_redirect.o: ;
 $(GEN_HDR): xdp_pass_redirect.o
 	xxd -i $< > $@
 
-libbpf-xsk-test: libbpf_xsk_test.c $(GEN_HDR)
+libbpf-xsk-test: libbpf_xsk_test.c xsk_probe.h $(GEN_HDR)
 	$(CC) $(CFLAGS) $(WARNFLAGS) -o $@ $< $(LIBS_XSK)
 
-libbpf-xsk-shared-test: libbpf_xsk_shared_test.c $(GEN_HDR)
+libbpf-xsk-shared-test: libbpf_xsk_shared_test.c xsk_probe.h $(GEN_HDR)
 	$(CC) $(CFLAGS) $(WARNFLAGS) -o $@ $< $(LIBS_SHARED)
 
 # Fail-on-revert gate: a strict-warning build. Reverting the #4906 HC-081 fix

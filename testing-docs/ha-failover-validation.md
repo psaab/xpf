@@ -63,7 +63,7 @@ failure mode discovered during HA failover testing on the loss cluster.
 | `58e7dd86` | Router flag in NA, ctrl enable timeout, new-flow fabric redirect | `garp.go`, `manager.go`, `afxdp.rs`, `lib.rs` |
 | `18068903` | Stale BPF session flush on ctrl enable | `manager.go` |
 | `00dc648d` | NAPI bootstrap with varying probes (multi-queue coverage) | `manager.go` |
-| `8d4bb7ce` | Standalone AF_XDP XSK rebind test proving two bugs | `test/xsk-repro/` |
+| `8d4bb7ce` | Standalone AF_XDP XSK rebind test (isolated mlx5 link-cycle bug; see §3.2 for #19574 note) | `test/xsk-repro/` |
 | `b95a8dd8` | Avoid link DOWN/UP on RETH MAC change | `linksetup.go`, `garp.go` |
 | `e83d4d3a` | Historical XSK liveness gate + legacy eBPF fallback | `manager.go` |
 | `2e237a7e` | Suppress stable link-local EADDRNOTAVAIL log spam | `reconcile.go` |
@@ -120,8 +120,10 @@ varying echo IDs, giving statistical coverage of all RX queues.
 
 Added `test/xsk-repro/` with both xdpilone (Rust) and libbpf (C) minimal
 AF_XDP tests. Each loads its own XDP program, creates XSK sockets,
-receives packets, does link DOWN/UP, rebinds, and checks receive. This
-standalone test proved two bugs in isolation (see section 3).
+receives packets, does link DOWN/UP, rebinds, and checks receive. The
+libbpf tool isolated the mlx5 link-cycle UMR reinit bug (section 3.3);
+note that the original Rust `xdpilone` reproducer omitted `umem.bind(&user)`
+and was later corrected in `#19574` (see section 3.2).
 
 ### 1.5 `b95a8dd8` -- Avoid link DOWN/UP on RETH MAC change
 
@@ -157,12 +159,20 @@ and `ESRCH`).
 
 ### 1.8 `375be885` -- Replace xdpilone with libxdp C bridge
 
-xdpilone 1.2.1 is proven broken on mlx5 ConnectX SR-IOV VFs (standalone
-test: libbpf Phase 1 rx=3, xdpilone Phase 1 rx=0). Replaced with a C
-FFI bridge to libxdp's xsk helpers (`csrc/xsk_bridge.c`), which use the
-same code path the kernel developers test against. New Rust module
-`src/xsk_ffi.rs` provides the same type API surface as xdpilone. All
-356 Rust tests pass.
+Replaced `xdpilone` 1.2.1 in production with a C FFI bridge to libxdp's xsk
+helpers (`csrc/xsk_bridge.c`), which use the same code path the kernel
+developers test against. New Rust module `src/xsk_ffi.rs` provides the same
+type API surface as `xdpilone`. All 356 Rust tests pass.
+
+> **Correction (#19574):** At the time `375be885` landed, the standalone
+> `test/xsk-repro/main.rs` run (`libbpf` Phase 1 `rx=3`, `xdpilone` Phase 1
+> `rx=0`) was cited as proof that `xdpilone` 1.2.1 cannot receive on mlx5.
+> Audit `#19574` showed that `test/xsk-repro/main.rs` stopped after
+> `umem.rx_tx()` / `user.map_rx()` without ever calling `umem.bind(&user)` —
+> inserting an unbound XSK into `xsk_map` (`-ENXIO` drops) — and also sent
+> self-addressed local UDP probes (`RTN_LOCAL` loopback). That standalone
+> `rx=0` run is therefore NOT valid proof that `xdpilone` cannot receive on
+> mlx5. Production remains on the `libxdp` C FFI bridge (`375be885`).
 
 ### 1.9 `807ae01a` -- eBPF fabric redirect re-FIB for split-RG failover
 
@@ -287,29 +297,34 @@ The default route survives failover.
 **Fix.** `pkg/cluster/garp.go`: changed NA flags byte from `0x20` to
 `0xA0`.
 
-### 3.2 xdpilone Broken on mlx5
+### 3.2 xdpilone Replacement with libxdp (Historical Reproducer Correction — #19574)
 
 **Symptom.** AF_XDP userspace helper reported `rx_packets=0` on all
-interfaces. All transit traffic fell through to `XDP_PASS` (kernel
-forwarding) at ~129 Mbps with no SNAT.
+interfaces during the March 2026 investigation. All transit traffic fell
+through to `XDP_PASS` (kernel forwarding) at ~129 Mbps with no SNAT.
 
-**Root cause.** xdpilone 1.2.1 cannot receive packets on mlx5 ConnectX
-SR-IOV VFs. The standalone test (`test/xsk-repro/`) proved this in
-isolation:
+**Historical standalone run (invalidated as `xdpilone` proof by #19574).**
+The March 2026 standalone `test/xsk-repro/` runs recorded:
 
-| Mode | Library | Initial Bind | After Link DOWN/UP |
-|------|---------|-------------|-------------------|
-| zero-copy | **libbpf** | **rx=3 PASS** | **rx=0 FAIL** |
-| zero-copy | xdpilone | rx=0 FAIL | rx=0 FAIL |
-| copy | libbpf | rx=0 FAIL | rx=0 FAIL |
-| copy | xdpilone | rx=0 FAIL | rx=0 FAIL |
+| Mode | Library | Initial Bind | After Link DOWN/UP | Validity Note |
+|------|---------|-------------|-------------------|---------------|
+| zero-copy | **libbpf** | **rx=3 PASS** | **rx=0 FAIL** | Validated mlx5 link-cycle UMR bug (§3.3); pre-`#19574` C tool counted all RX frames without probe filtering |
+| zero-copy | xdpilone | rx=0 (invalid) | rx=0 (invalid) | **Invalidated (#19574):** `main.rs` omitted `umem.bind(&user)` and placed an unbound XSK in `xsk_map` (`-ENXIO`) |
+| copy | libbpf | rx=0 | rx=0 | Pre-`#19574` generator sent self-addressed `ping 10.0.61.1` (`RTN_LOCAL` loopback) |
+| copy | xdpilone | rx=0 (invalid) | rx=0 (invalid) | **Invalidated (#19574):** unbound XSK + self-addressed loopback probe generator |
 
-Same NIC, same kernel, same XDP program -- the only variable is the
-XSK socket creation library. xdpilone's internal socket setup sequence
-is incompatible with the mlx5 driver.
+Because `test/xsk-repro/main.rs` never called `umem.bind(&user)` before
+`xskmap_update` (fixed in `#19574`), its `rx=0` output only proved that an
+unbound XSK drops redirected frames (`-ENXIO`) — NOT that `xdpilone` 1.2.1
+is incapable of receiving on mlx5. Do not cite those `rx=0` rows as proof
+against `xdpilone`.
 
-**Fix.** Commit `375be885`: replaced xdpilone with a C FFI bridge to
-libxdp's xsk helpers.
+**Resolution.** Commit `375be885` migrated the production userspace dataplane
+to a C FFI bridge over `libxdp`'s xsk helpers (matching the upstream kernel
+reference path). `test/xsk-repro/` was subsequently fixed in `#19574` to call
+`umem.bind(&user)` before `xskmap_update`, remove self-addressed loopback
+generators, require external/peer-netns probes carrying `"xsk-test-probe"`,
+and enforce probe-marker filtering across both C tools and the Rust tool.
 
 ### 3.3 mlx5 Zero-Copy Does Not Survive Link DOWN/UP
 
@@ -565,17 +580,22 @@ active HA acceptance gate. Run directly on one of the firewall VMs.
 # SSH into a firewall node
 sg incus-admin -c "incus exec loss:xpf-userspace-fw1 -- bash"
 
-# In test/xsk-repro/ (must be pre-built and pushed)
+# In test/xsk-repro/ (must be pre-built and pushed).
+# IMPORTANT (#19574): inject UDP/L2 probes carrying "xsk-test-probe" from an
+# external peer (e.g. cluster-userspace-host) onto ge-7-0-1, or pass
+# --peer-netns <ns> --probe-target <ipv4> on a veth pair. None of the tools
+# generate self-addressed local traffic (RTN_LOCAL loopback never hits NIC RX).
 
-# libbpf zero-copy (reference: PASS on initial bind, FAIL after cycle)
+# libbpf zero-copy (reference: PASS on initial bind, FAIL after cycle on mlx5)
 ./libbpf-xsk-test ge-7-0-1 0 zerocopy
 
 # libbpf copy mode
 ./libbpf-xsk-test ge-7-0-1 0 copy
 
-# xdpilone (expected to fail on both phases)
-./xsk-rebind-test ge-7-0-1 0 \
-  --xsk-map-pin /sys/fs/bpf/xpf/userspace_xsk_map
+# xdpilone standalone reproducer (now calls umem.bind(&user) per #19574;
+# loads its own XDP program and does not take --xsk-map-pin)
+./xsk-rebind-test ge-7-0-1 0
+./xsk-rebind-test ge-7-0-1 0 --copy
 ```
 
 **How to use for bisection.** If a future kernel update or driver change
@@ -771,45 +791,52 @@ journalctl -u xpfd --no-pager | grep -i "garp\|unsolicited.*na"
 ### 8.1 Purpose
 
 `test/xsk-repro/` contains minimal standalone programs that isolate
-AF_XDP behavior from the rest of xpfd. They prove that XSK bugs are
-in the library (xdpilone) or kernel driver (mlx5), not in xpf
-application code.
+AF_XDP behavior from the rest of xpfd so driver (`mlx5`) or AF_XDP library
+regressions can be reproduced independently of xpf application code.
+(See §3.2 for the `#19574` correction regarding the historical unbound
+`xdpilone` run.)
 
 ### 8.2 Contents
 
 | File | Description |
 |------|-------------|
-| `libbpf-xsk-test.c` | C program using libbpf xsk helpers directly |
-| `xsk-rebind-test.rs` | Rust program using xdpilone |
-| `xdp_pass.c` | Minimal XDP program (just returns `XDP_REDIRECT` to XSK map) |
-| `Makefile` | Build rules for both tests |
+| `libbpf_xsk_test.c` | C program using libbpf `xsk_socket__create` directly |
+| `libbpf_xsk_shared_test.c` | C program using libbpf `xsk_socket__create_shared` |
+| `main.rs` | Rust program (`xsk-rebind-test`) using `xdpilone` |
+| `xsk_probe.h` | Shared C probe marker (`"xsk-test-probe"`), RX frame filter, and `--peer-netns` helpers |
+| `xdp_pass_redirect.c` | Minimal XDP program (returns `XDP_REDIRECT` to `xsk_map`) |
+| `Makefile` | Build + strict-warning gate for the C tools |
 
 ### 8.3 Test Protocol
 
-Each test performs two phases:
+`libbpf_xsk_test.c` and `main.rs` perform two phases (requiring external peer
+or `--peer-netns` probes carrying `"xsk-test-probe"`; local self-addressed
+sends loop back via `RTN_LOCAL` and are refused). `libbpf_xsk_shared_test.c`
+runs Phase 1 only (`xsk_socket__create_shared` owner + optional secondary):
 
-1. **Phase 1 (initial bind):** Load XDP program, create UMEM, create
-   XSK socket, fill the fill ring, send ICMP probes from outside,
-   check `rx_packets` after 3 seconds.
+1. **Phase 1 (initial bind):** Load XDP program, create UMEM, create and bind
+   XSK socket, prime the fill ring, receive peer-injected `"xsk-test-probe"`
+   frames for 3 seconds (filtering out ambient foreign traffic).
 
-2. **Phase 2 (after link cycle):** Bring interface DOWN, bring UP,
-   destroy and recreate XSK socket (re-bind), fill the fill ring,
-   send probes again, check `rx_packets` after 3 seconds.
+2. **Phase 2 (after link cycle; `libbpf_xsk_test.c` and `main.rs`):** Bring
+   interface DOWN, bring UP, destroy and recreate/rebind XSK socket, prime the
+   fill ring, receive peer-injected probes again for 3 seconds.
 
 ### 8.4 Expected Results by NIC/Driver
 
 | Driver | Zero-Copy Phase 1 | Zero-Copy Phase 2 | Copy Phase 1 | Copy Phase 2 |
 |--------|-------------------|-------------------|-------------|-------------|
-| mlx5 (ConnectX VF) | PASS (libbpf) | FAIL | FAIL | FAIL |
+| mlx5 (ConnectX VF) | PASS (libbpf; see §3.2 for `#19574` xdpilone note) | FAIL (mlx5 UMR reinit bug, §3.3) | Re-test with external probes (pre-`#19574` copy rows invalidated by loopback generator, §3.2) | Re-test with external probes (§3.2) |
 | i40e (X710 PF) | PASS | PASS | PASS | PASS |
 | virtio-net | N/A (no zero-copy) | N/A | PASS | PASS |
+| veth (netns, `#19574`) | N/A (no zero-copy) | N/A | PASS (`libbpf` + `xdpilone`) | PASS (`libbpf` + `xdpilone`) |
 
 ### 8.5 Future Use
 
 When a kernel update claims to fix mlx5 XSK zero-copy reinit:
 
 1. Update kernel on a firewall VM.
-2. Run `./libbpf-xsk-test ge-7-0-1 0 zerocopy`.
+2. Inject UDP probes carrying `"xsk-test-probe"` from an external peer onto `ge-7-0-1` and run `./libbpf-xsk-test ge-7-0-1 0 zerocopy`.
 3. If both phases pass, the `IFF_LIVE_ADDR_CHANGE` workaround and XSK
    liveness gate can be made optional.
 4. If Phase 2 still fails, the workarounds remain necessary.
