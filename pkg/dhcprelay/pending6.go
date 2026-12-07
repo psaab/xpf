@@ -22,24 +22,55 @@ type pending6Key struct {
 	iaid    [4]byte
 }
 
-// pending6Entry is the payload bound to a pending6Key (#14181): the address
-// of the client (or downstream relay) whose packet the relay forwarded
-// upstream. A Relay-Reply is forwarded only when its outer peer-address
-// equals this recorded address, so a forged reply cannot redirect a pending
-// transaction to loopback or a third party. Stored as a fixed 16-byte array
-// (plus a presence flag) so the pending ring stays allocation-free; the
-// empty payload (unknown client — entries adopted from a pre-#14181 table
-// shape in tests, which never happens in production where insert always
-// carries the peer) fails closed on the reply path.
+// pending6Entry is the payload bound to a pending6Key (#14181, #19387): the
+// address of the client (or downstream relay) whose packet the relay forwarded
+// upstream, the recorded request message type, and whether a Solicit requested
+// RFC 8415 Rapid Commit (Option 14). A Relay-Reply is forwarded only when its
+// outer peer-address equals this recorded address, so a forged reply cannot
+// redirect a pending transaction to loopback or a third party. Stored as a
+// fixed 16-byte array plus scalar flags so the pending ring stays
+// allocation-free and carries cleanly across snapshot/adopt reloads; the empty
+// payload (unknown client — entries adopted from a pre-#14181 table shape in
+// tests, which never happens in production where insert always carries the
+// peer) fails closed on the reply path.
 type pending6Entry struct {
 	clientAddr     [16]byte
 	hasClientAddr  bool
 	requestType    dhcpv6.MessageType
 	hasRequestType bool
+	rapidCommit    bool
 }
 
-func pending6EntryFor(clientAddr net.IP, requestType dhcpv6.MessageType) pending6Entry {
-	entry := pending6Entry{requestType: requestType, hasRequestType: requestType != dhcpv6.MessageTypeNone}
+// dhcpv6HasRapidCommit reports whether packet carries a single zero-length
+// RFC 8415 §21.14 / Appendix B Rapid Commit option (Option 14). Duplicate or
+// non-empty Option 14 TLVs fail closed.
+func dhcpv6HasRapidCommit(packet dhcpv6.DHCPv6) bool {
+	if packet == nil {
+		return false
+	}
+	msg, err := packet.GetInnerMessage()
+	if err != nil || msg == nil {
+		return false
+	}
+	found := false
+	for _, opt := range msg.Options.Options {
+		if opt == nil || opt.Code() != dhcpv6.OptionRapidCommit {
+			continue
+		}
+		if found || len(opt.ToBytes()) != 0 {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func pending6EntryFor(clientAddr net.IP, requestType dhcpv6.MessageType, rapidCommit bool) pending6Entry {
+	entry := pending6Entry{
+		requestType:    requestType,
+		hasRequestType: requestType != dhcpv6.MessageTypeNone,
+		rapidCommit:    rapidCommit && requestType == dhcpv6.MessageTypeSolicit,
+	}
 	if clientAddr != nil {
 		if ip16 := clientAddr.To16(); ip16 != nil {
 			copy(entry.clientAddr[:], ip16)
@@ -58,16 +89,19 @@ func (e pending6Entry) clientIP() net.IP {
 	return net.IP(e.clientAddr[:])
 }
 
-// serverReplyTypeAllowed reports whether innerType is a legitimate
-// server-to-client answer to the recorded client request type. RFC 8415:
-// Solicit->Advertise; Request/Renew/Rebind/Confirm/Decline/Release/
-// Information-request->Reply. RECONFIGURE (type 10) is server-initiated,
-// is never an answer to a relayed request, and must carry its own
-// authentication (RFC 8415 sections 20-21); it is therefore never allowed
-// through the relay-reply path. A recorded request of any other type fails
-// closed. The zero payload (no recorded request type, only the #10198
+// serverReplyTypeAllowed reports whether innerType (and, for a Rapid-Commit
+// Solicit, innerRapidCommit) is a legitimate server-to-client answer to the
+// recorded client request type. RFC 8415: Solicit without Option 14 admits
+// only Advertise; Solicit carrying Option 14 (Rapid Commit, §18.2.1/§18.3.1)
+// admits Advertise (from a non-rapid-commit server) or a Reply that also
+// carries Option 14 (§18.2.10.1/§18.3.1); Request/Renew/Rebind/Confirm/
+// Decline/Release/Information-request admit Reply. RECONFIGURE (type 10) is
+// server-initiated, is never an answer to a relayed request, and must carry
+// its own authentication (RFC 8415 sections 20-21); it is therefore never
+// allowed through the relay-reply path. A recorded request of any other type
+// fails closed. The zero payload (no recorded request type, only the #10198
 // fixture shape) uses the transitional floor in dhcpv6ServerReplyTypeAllowed.
-func (e pending6Entry) serverReplyTypeAllowed(innerType dhcpv6.MessageType) bool {
+func (e pending6Entry) serverReplyTypeAllowed(innerType dhcpv6.MessageType, innerRapidCommit bool) bool {
 	if !e.hasRequestType {
 		return innerType == dhcpv6.MessageTypeSolicit ||
 			innerType == dhcpv6.MessageTypeAdvertise ||
@@ -75,7 +109,10 @@ func (e pending6Entry) serverReplyTypeAllowed(innerType dhcpv6.MessageType) bool
 	}
 	switch e.requestType {
 	case dhcpv6.MessageTypeSolicit:
-		return innerType == dhcpv6.MessageTypeAdvertise
+		if innerType == dhcpv6.MessageTypeAdvertise {
+			return true
+		}
+		return e.rapidCommit && innerType == dhcpv6.MessageTypeReply && innerRapidCommit
 	case dhcpv6.MessageTypeRequest, dhcpv6.MessageTypeConfirm,
 		dhcpv6.MessageTypeRenew, dhcpv6.MessageTypeRebind,
 		dhcpv6.MessageTypeRelease, dhcpv6.MessageTypeDecline,
@@ -150,9 +187,10 @@ func pending6KeyFor(packet dhcpv6.DHCPv6) (pending6Key, bool) {
 // Reply carries a top-level Success Status Code, with an IA present
 // only to carry NoBinding (§18.3.7); a Decline Reply has the same
 // shape (§18.3.8). Every other request type's Reply is required to
-// carry the IA it answers — Solicit draws Advertise, and Request,
-// Renew, and Rebind draw a Reply echoing the IA — so those requests
-// get no alias and an IA-less reply to them is still dropped. An
+// carry the IA it answers — Solicit draws Advertise or a Rapid-Commit
+// Reply echoing the IA, and Request, Renew, and Rebind draw a Reply
+// echoing the IA — so those requests get no alias and an IA-less reply
+// to them is still dropped. An
 // Information-request carries no IA in the first place, so its
 // primary key already is the IA-less key and needs no second entry.
 func pending6MayReplyWithoutIA(requestType dhcpv6.MessageType) bool {
@@ -242,15 +280,15 @@ func fairSenderKeyV6FromWire(buf []byte) (fairSenderKeyV6, bool) {
 // alias lets a conformant IA-less Reply (Confirm NotOnLink, Release
 // or Decline Success) match the transaction that carried an IA, which
 // the IA-bound key alone could never do (#14599). The alias entry
-// carries the same recorded client address and request type, so every
-// #14181 check on the reply path (outer peer-address equality and
-// legitimate server answer type) applies unchanged, and an IA-less
+// carries the same recorded client address, request type, and rapidCommit
+// flag, so every #14181/#19387 check on the reply path (outer peer-address
+// equality and legitimate server answer type) applies unchanged, and an IA-less
 // Advertise or RECONFIGURE answering a Confirm still fails the
 // per-request type check. The alias consumes one extra ring slot;
 // eviction can only cause a legitimate reply to be dropped, never an
 // unsolicited one to be accepted (see pending.go).
-func insertPending6(table *pendingTableOf[pending6Key, pending6Entry], key pending6Key, requestType dhcpv6.MessageType, peer net.IP) {
-	entry := pending6EntryFor(peer, requestType)
+func insertPending6(table *pendingTableOf[pending6Key, pending6Entry], key pending6Key, requestType dhcpv6.MessageType, rapidCommit bool, peer net.IP) {
+	entry := pending6EntryFor(peer, requestType, rapidCommit)
 	table.insertValue(key, entry)
 	if pending6MayReplyWithoutIA(requestType) {
 		if alias := pending6IALessKey(key); alias != key {

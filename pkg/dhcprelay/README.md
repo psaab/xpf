@@ -460,16 +460,30 @@ type gets an alias: an IA-less Reply to a recorded Solicit, Request,
 Renew, or Rebind is still dropped, and the #14181 peer-address and
 answer-type checks apply on the alias path unchanged.
 
-Client-identity binding (#14181): the pending entry also records the
-soliciting client's address and request type. A Relay-Reply is forwarded
-only when its outer peer-address equals the recorded client address (so a
-forged reply cannot redirect a pending transaction to loopback — loopback
-peer-addresses are rejected outright — or to a third party) and its inner
-type is a legitimate server answer to the recorded request
-(`Solicit`->`Advertise`; `Request`/`Renew`/`Rebind`/`Confirm`/`Decline`/
-`Release`/`Information-request`->`Reply`; `RECONFIGURE` and all other
-client-direction inners are dropped as `RepliesDroppedInvalid`). A
-Relay-Reply arriving on a client-facing socket may select only that
+Client-identity binding (#14181, #19387): the pending entry also records the
+soliciting client's address, request type, and — for `Solicit` — whether the
+client included a single zero-length RFC 8415 Option 14 (`OPTION_RAPID_COMMIT`,
+§21.14 / Appendix B; duplicate or non-empty Option 14 TLVs fail closed). A
+Relay-Reply is forwarded only when its outer peer-address equals the
+recorded client address (so a forged reply cannot redirect a pending
+transaction to loopback — loopback peer-addresses are rejected outright — or to
+a third party) and its inner type is a legitimate server answer to the recorded
+request:
+- `Solicit` **without** `OptionRapidCommit` -> `Advertise` only (an unsolicited
+  `Reply`, with or without Option 14, is dropped as `RepliesDroppedInvalid`);
+- `Solicit` **with** `OptionRapidCommit` -> `Advertise` (from a non-rapid-commit
+  server) or a Rapid-Commit `Reply` that also carries `OptionRapidCommit` (RFC
+  8415 §18.2.1/§18.2.10.1/§18.3.1; a `Reply` without Option 14 is dropped as
+  `RepliesDroppedInvalid`). The pending entry remains non-consuming so a
+  multi-server segment can still deliver fallback `Advertise` or alternate
+  `Reply` responses, and `pending6Entry.rapidCommit` is preserved across
+  `pendingTableOf` `snapshot`/`adopt` reloads;
+- `Request`/`Renew`/`Rebind`/`Confirm`/`Decline`/`Release`/
+  `Information-request` -> `Reply`;
+- `RECONFIGURE` and all other client-direction or mismatched inners are dropped
+  as `RepliesDroppedInvalid`.
+
+A Relay-Reply arriving on a client-facing socket may select only that
 receiving interface's own dispatcher target; cross-interface selection is
 dropped as `RepliesDroppedDispatcherLocal` on the synthetic dispatcher row.
 The legitimate link-local shared-socket return (outer peer = the soliciting

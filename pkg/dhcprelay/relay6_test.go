@@ -81,7 +81,7 @@ func armDHCPV6ReplyFrom(t *testing.T, relay *dhcpV6Relay, message dhcpv6.DHCPv6,
 	if !ok {
 		t.Fatal("failed to create DHCPv6 pending key")
 	}
-	insertPending6(relay.pending, key, message.Type(), clientAddr)
+	insertPending6(relay.pending, key, message.Type(), dhcpv6HasRapidCommit(message), clientAddr)
 }
 
 func TestBuildRelayForwardV6RFC8415(t *testing.T) {

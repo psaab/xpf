@@ -103,13 +103,17 @@ func TestRelayReplyReconfigureInnerDropped14181(t *testing.T) {
 		t.Fatalf("RepliesDroppedInvalid=%d want 1 for RECONFIGURE", got)
 	}
 
-	// A Reply inner answering a Solicit is also the wrong answer type.
+	// Without Rapid Commit, a Reply inner answering a Solicit is also the wrong
+	// answer type (#14181; Rapid-Commit Solicit+Reply is covered in #19387).
 	wrong := *solicit
 	wrong.MessageType = dhcpv6.MessageTypeReply
 	reply2 := relay14181Reply(t, &wrong, relay14181ClientA, "wan0")
 	processDHCPV6ServerPacket(relay, client, reply2, relay14181Server, []*net.UDPAddr{relay14181Server}, []byte("wan0"), false)
 	if client.writeCount() != 0 {
 		t.Fatalf("Reply-to-Solicit inner was forwarded: writes=%d", client.writeCount())
+	}
+	if got := relay.repliesDroppedInvalid.Load(); got != 2 {
+		t.Fatalf("RepliesDroppedInvalid=%d want 2 for RECONFIGURE + non-Rapid-Commit Reply-to-Solicit", got)
 	}
 }
 
@@ -199,7 +203,7 @@ func TestPending6EntrySurvivesAdopt14181(t *testing.T) {
 	clock := func() time.Time { return now }
 	src := newPendingTableOf[pending6Key, pending6Entry](8, time.Minute, clock)
 	key := pending6Key{xid: dhcpv6.TransactionID{9, 9, 9}}
-	src.insertValue(key, pending6EntryFor(relay14181ClientA, dhcpv6.MessageTypeSolicit))
+	src.insertValue(key, pending6EntryFor(relay14181ClientA, dhcpv6.MessageTypeSolicit, false))
 	dst := newPendingTableOf[pending6Key, pending6Entry](8, time.Minute, clock)
 	dst.adopt(src.snapshot())
 	entry, ok := dst.lookup(key)

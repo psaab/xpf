@@ -1403,8 +1403,10 @@ func (m *dhcpV6Manager) runDHCPV6ClientLoop(ctx context.Context, relay *dhcpV6Re
 		}
 		// Insert before sending; the server read loop can receive a fast reply
 		// concurrently with this client loop. Confirm/Release/Decline also
-		// record an IA-less alias binding (#14599, see insertPending6).
-		insertPending6(relay.pending, key, packet.Type(), peer)
+		// record an IA-less alias binding (#14599, see insertPending6). Record
+		// Option 14 (Rapid Commit) on Solicit so a Rapid-Commit Reply can be
+		// admitted (#19387).
+		insertPending6(relay.pending, key, packet.Type(), dhcpv6HasRapidCommit(packet), peer)
 		data := forward.ToBytes()
 		for _, destination := range servers {
 			if _, err := server.WriteTo(data, destination); err == nil {
@@ -1534,10 +1536,12 @@ func processDHCPV6ServerPacket(relay *dhcpV6Relay, client net.PacketConn, packet
 			"interface", relay.ifaceName, "src", source, "peer", destination.IP, "client", entry.clientIP())
 		return
 	}
-	if !entry.serverReplyTypeAllowed(inner.Type()) {
+	replyRapidCommit := dhcpv6HasRapidCommit(inner)
+	if !entry.serverReplyTypeAllowed(inner.Type(), replyRapidCommit) {
 		relay.repliesDroppedInvalid.Add(1)
 		slog.Debug("dhcpv6-relay: dropping server reply with inner type not answering the pending request",
-			"interface", relay.ifaceName, "src", source, "inner_type", inner.Type(), "request_type", entry.requestType)
+			"interface", relay.ifaceName, "src", source, "inner_type", inner.Type(), "request_type", entry.requestType,
+			"request_rapid_commit", entry.rapidCommit, "reply_rapid_commit", replyRapidCommit)
 		return
 	}
 	if destination.IP.IsLinkLocalUnicast() {
