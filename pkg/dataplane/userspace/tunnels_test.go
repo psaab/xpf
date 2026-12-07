@@ -357,6 +357,25 @@ func TestEmitTunnelEndpointNamesMatchesBuilder(t *testing.T) {
 			wantN: 1, // only wg0.0
 		},
 		{
+			name: "interface-level-wg-only-gre-override-unit3-caseA",
+			cfg: cfgWith(map[string]*config.InterfaceConfig{
+				"wg0": mkIface("wg0", &config.TunnelConfig{Name: "wg0", Mode: "wireguard", WgListenPort: 51820}, map[int]*config.InterfaceUnit{
+					3: {Number: 3, Tunnel: &config.TunnelConfig{Name: "wg0u3", Mode: "gre", Source: "10.0.0.1", Destination: "10.0.0.2"}},
+				}),
+			}),
+			wantN: 2, // wg0 (WG) + wg0.3 (GRE)
+		},
+		{
+			name: "interface-level-wg-unit0-gre-override-unit3-wg-caseC",
+			cfg: cfgWith(map[string]*config.InterfaceConfig{
+				"wg0": mkIface("wg0", &config.TunnelConfig{Name: "wg0", Mode: "wireguard", WgListenPort: 51820}, map[int]*config.InterfaceUnit{
+					0: {Number: 0, Tunnel: &config.TunnelConfig{Name: "wg0u0", Mode: "gre", Source: "10.0.0.1", Destination: "10.0.0.2"}},
+					3: {Number: 3},
+				}),
+			}),
+			wantN: 2, // wg0.0 (GRE) + wg0.3 (WG)
+		},
+		{
 			name: "interface-level-wg-no-units-bare",
 			cfg: cfgWith(map[string]*config.InterfaceConfig{
 				"wg5": mkIface("wg5", wg(), nil),

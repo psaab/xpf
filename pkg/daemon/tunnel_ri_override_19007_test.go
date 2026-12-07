@@ -446,10 +446,11 @@ func TestUnusableUnit0GREDoesNotSuppressParentWireguard19007(t *testing.T) {
 		}},
 	}
 
-	// Precondition: dataplane emitter still emits wg0.0 as WireGuard.
+	// Precondition: dataplane emitter emits bare "wg0" as WireGuard when the
+	// only unit overrides mode to non-WG (#19424).
 	emitted := config.EmitTunnelEndpointNames(cfg)
-	if len(emitted) != 1 || emitted[0].Name != "wg0.0" || emitted[0].Tunnel.Mode != config.TunnelModeWireGuard {
-		t.Fatalf("fixture precondition: EmitTunnelEndpointNames = %+v, want single wg0.0 wireguard", emitted)
+	if len(emitted) != 1 || emitted[0].Name != "wg0" || emitted[0].Tunnel.Mode != config.TunnelModeWireGuard {
+		t.Fatalf("fixture precondition: EmitTunnelEndpointNames = %+v, want single wg0 wireguard", emitted)
 	}
 
 	applied := collectAppliedTunnels(cfg)

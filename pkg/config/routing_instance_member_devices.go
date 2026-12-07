@@ -377,18 +377,45 @@ func routingInstanceTunnelDeviceClaims(cfg *Config) []routingInstanceTunnelDevic
 		}
 		sort.Ints(unitNums)
 		if tc := ifc.Tunnel; tc != nil && tc.RoutingInstance != "" {
-			// A unit tunnel overrides the interface tunnel on that row,
-			// including unit 0 where both share a Linux device. Keep the
+			// A unit tunnel overrides a non-WG interface tunnel on that row,
+			// including unit 0 where both share a Linux device. Keep a non-WG
 			// interface claim only when a row still inherits it (#13139).
-			inherited := len(ifc.Units) == 0
-			for _, unitNum := range unitNums {
-				unit := ifc.Units[unitNum]
-				if unit == nil || unit.Tunnel == nil {
-					inherited = true
-					break
+			//
+			// Under an interface-level WireGuard tunnel (#19424), the base
+			// device (`wgN`) stays active even when every configured unit
+			// overrides mode onto its own dedicated `uN` device (`wg0u3` /
+			// `wg0u0`), so keep the interface claim whenever no WG-sharing unit
+			// on `tc.Name` supersedes it (matching collectEffectiveInterfaceTunnels).
+			keepInterfaceClaim := false
+			if tc.Mode == TunnelModeWireGuard {
+				if !(len(ifc.Units) == 0 && ifc.AuthoredUnits) {
+					hasInheriting := len(ifc.Units) == 0
+					hasSharedWGRIClaim := false
+					for _, unitNum := range unitNums {
+						unit := ifc.Units[unitNum]
+						if unit == nil || unit.Tunnel == nil {
+							hasInheriting = true
+							break
+						}
+						if unit.Tunnel.Mode == TunnelModeWireGuard &&
+							unit.Tunnel.Name == tc.Name &&
+							unit.Tunnel.RoutingInstance != "" {
+							hasSharedWGRIClaim = true
+						}
+					}
+					keepInterfaceClaim = hasInheriting || !hasSharedWGRIClaim
+				}
+			} else {
+				keepInterfaceClaim = len(ifc.Units) == 0 && !ifc.AuthoredUnits
+				for _, unitNum := range unitNums {
+					unit := ifc.Units[unitNum]
+					if unit == nil || unit.Tunnel == nil {
+						keepInterfaceClaim = true
+						break
+					}
 				}
 			}
-			if inherited {
+			if keepInterfaceClaim {
 				out = append(out, routingInstanceTunnelDeviceClaim{
 					LinuxName: tc.Name, Instance: tc.RoutingInstance,
 					Member: fmt.Sprintf("%s tunnel routing-instance", ifName),
@@ -400,6 +427,11 @@ func routingInstanceTunnelDeviceClaims(cfg *Config) []routingInstanceTunnelDevic
 		for _, unitNum := range unitNums {
 			unit := ifc.Units[unitNum]
 			if unit == nil || unit.Tunnel == nil || unit.Tunnel.RoutingInstance == "" {
+				continue
+			}
+			if ifc.Tunnel != nil && ifc.Tunnel.Mode == TunnelModeWireGuard &&
+				unit.Tunnel.Mode != TunnelModeWireGuard &&
+				ifc.Tunnel.Name != "" && unit.Tunnel.Name == ifc.Tunnel.Name {
 				continue
 			}
 			out = append(out, routingInstanceTunnelDeviceClaim{

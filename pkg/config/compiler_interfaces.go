@@ -765,18 +765,18 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 					defaultMode = TunnelModeIPIP
 				}
 				// Per-unit tunnel: each unit with its own tunnel config gets
-				// a separate Linux interface. Unit 0 uses the base name,
-				// unit N>0 appends "uN".
-				//
-				// EXCEPT for a unit that stays on the interface's WireGuard
-				// mode, which shares the interface device
-				// (unitSharesInterfaceWireguardDevice, #6941).
+				// a separate Linux interface. Under non-WG / nil interface
+				// tunnels, unit 0 uses the base name and unit N>0 appends
+				// "uN". Under interface-level WireGuard, WG-sharing units
+				// stay on the base device (#6941) while every mode-overriding
+				// unit (including unit 0, #19424) appends "uN" so it never
+				// collides with the authoritative WireGuard device.
 				linuxName := LinuxIfName(ifName)
 				// #14450: the helper reads ONE node's mode; merged mode is
 				// last-wins across blocks, so supply the latest block that
 				// authors a mode (nil -> inherits, as the helper documents).
 				modeNode14450 := lastModeTunnelNode14450(unitTunnelNodes)
-				if unitNum > 0 && !unitSharesInterfaceWireguardDevice(ifc, modeNode14450) {
+				if unitUsesDedicatedTunnelDevice(ifc, unitNum, modeNode14450) {
 					linuxName = linuxName + "u" + strconv.Itoa(unitNum)
 				}
 				tc := &TunnelConfig{Name: linuxName, Mode: defaultMode}

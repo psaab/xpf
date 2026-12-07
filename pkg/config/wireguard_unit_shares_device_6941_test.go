@@ -109,21 +109,58 @@ func TestWireguardUnitAddressAndEndpointShareOneDevice6941(t *testing.T) {
 // its desired set by Name, so sharing the name would hand routing two records
 // for ONE device with DIFFERENT modes -- one taking the WireGuard path and one
 // the kernel-tunnel/anchor path. That is a conflict, not the benign
-// same-name/same-mode sharing that key already relies on.
+// same-name/same-mode sharing that key already relies on. Every mode-overriding
+// unit (including unit 0, #19424) keeps its own uN device.
 func TestWireguardModeOverridingUnitKeepsItsOwnDevice6941(t *testing.T) {
-	for _, mode := range []string{"gre", "ipip"} {
-		t.Run(mode, func(t *testing.T) {
-			cfg := wg6941Compile(t,
-				"set interfaces wg0 unit 3 tunnel mode "+mode,
-				"set interfaces wg0 unit 3 tunnel source 10.1.1.1",
-				"set interfaces wg0 unit 3 tunnel destination 10.1.1.2")
-			if got := cfg.TunnelNameMap()["wg0.3"]; got != "wg0u3" {
-				t.Errorf("a `mode %s` unit must keep its own device: TunnelNameMap[wg0.3] = "+
-					"%q, want %q. Sharing it would give routing two records for one device "+
-					"with different modes", mode, got, "wg0u3")
+	t.Run("gre", func(t *testing.T) {
+		cfg := wg6941Compile(t,
+			"set interfaces wg0 unit 3 tunnel mode gre",
+			"set interfaces wg0 unit 3 tunnel source 10.1.1.1",
+			"set interfaces wg0 unit 3 tunnel destination 10.1.1.2")
+		if got := cfg.TunnelNameMap()["wg0.3"]; got != "wg0u3" {
+			t.Errorf("a `mode gre` unit must keep its own device: TunnelNameMap[wg0.3] = "+
+				"%q, want %q", got, "wg0u3")
+		}
+	})
+	t.Run("ip6gre", func(t *testing.T) {
+		cfg := wg6941Compile(t,
+			"set interfaces wg0 unit 3 tunnel mode ip6gre",
+			"set interfaces wg0 unit 3 tunnel source 2001:db8::1",
+			"set interfaces wg0 unit 3 tunnel destination 2001:db8::2")
+		if got := cfg.TunnelNameMap()["wg0.3"]; got != "wg0u3" {
+			t.Errorf("a `mode ip6gre` unit must keep its own device: TunnelNameMap[wg0.3] = "+
+				"%q, want %q", got, "wg0u3")
+		}
+	})
+	t.Run("ipip", func(t *testing.T) {
+		// #19424: complete mode ipip units under interface-level WG now emit
+		// their own endpoint and are rejected at strict commit by #4785; on
+		// lenient load they still keep their own uN device.
+		tree := &ConfigTree{}
+		for _, c := range append(wg6941Base(),
+			"set interfaces wg0 unit 3 tunnel mode ipip",
+			"set interfaces wg0 unit 3 tunnel source 10.1.1.1",
+			"set interfaces wg0 unit 3 tunnel destination 10.1.1.2") {
+			p, err := ParseSetCommand(c)
+			if err != nil {
+				t.Fatalf("ParseSetCommand(%q): %v", c, err)
 			}
-		})
-	}
+			if err := tree.SetPath(p); err != nil {
+				t.Fatalf("SetPath(%q): %v", c, err)
+			}
+		}
+		if _, err := CompileConfig(tree); err == nil {
+			t.Fatalf("complete mode ipip unit under interface-level WG must be rejected by strict #4785 gate")
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient: %v", err)
+		}
+		if got := cfg.TunnelNameMap()["wg0.3"]; got != "wg0u3" {
+			t.Errorf("a `mode ipip` unit must keep its own device: TunnelNameMap[wg0.3] = "+
+				"%q, want %q", got, "wg0u3")
+		}
+	})
 }
 
 // TestPerUnitWireguardInterfaceUnaffected6941 pins that a WireGuard interface

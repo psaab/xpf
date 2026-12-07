@@ -197,6 +197,13 @@ func InterfaceZoneMap(cfg *Config) map[string]string {
 				if _, conflicted := conflictedInterfaces[s.Base]; conflicted {
 					continue
 				}
+				// #19424: a unit owning a dedicated tunnel netdev distinct
+				// from the base device (e.g. wg0.3 -> wg0u3 or wg0.0 -> wg0u0
+				// under interface-level WireGuard) is an independent L3 tunnel
+				// and must not bleed its security zone onto the unzoned base.
+				if unitOwnsDedicatedTunnelNetdev(cfg, s.Base, s.UnitTok) {
+					continue
+				}
 				if _, exists := out[s.Base]; !exists {
 					out[s.Base] = zoneName
 				}
@@ -204,6 +211,29 @@ func InterfaceZoneMap(cfg *Config) map[string]string {
 		}
 	}
 	return out
+}
+
+// unitOwnsDedicatedTunnelNetdev reports whether (base, unitTok) identifies a
+// unit with a compiled tunnel device distinct from the base interface's kernel
+// device (#19424). Dedicated tunnel netdevs (such as wg0u3 / wg0u0) are
+// independent L3 interfaces rather than logical subinterfaces of the base.
+func unitOwnsDedicatedTunnelNetdev(cfg *Config, base, unitTok string) bool {
+	if cfg == nil || base == "" || unitTok == "" {
+		return false
+	}
+	ifc := cfg.Interfaces.Interfaces[base]
+	if ifc == nil {
+		return false
+	}
+	unitNum, _, err := CanonicalLogicalUnit(unitTok)
+	if err != nil {
+		return false
+	}
+	unit := ifc.Units[unitNum]
+	if unit == nil || unit.Tunnel == nil || unit.Tunnel.Name == "" {
+		return false
+	}
+	return unit.Tunnel.Name != cfg.resolveBareKernelIfName(base)
 }
 
 // MergeHostInboundTraffic returns a NEW *HostInboundTraffic whose token

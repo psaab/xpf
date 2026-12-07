@@ -33,14 +33,15 @@ package config
 // so the orphan device referenced nothing.
 //
 // WHY A MODE-OVERRIDING UNIT KEEPS ITS OWN DEVICE. A unit that writes
-// `tunnel mode gre` (or ipip) under a WireGuard interface is a different kind
-// of tunnel, and collectAppliedTunnels emits a TunnelConfig per record while
-// pkg/routing/tunnel.go keys its desired set by Name. Sharing the name would
-// hand routing two records for ONE device with DIFFERENT modes — one taking
-// the applyWireguardTunLocked path and one the kernel-tunnel/anchor path —
-// which is a conflict rather than the benign same-name/same-mode sharing that
-// key already relies on. Those units keep "uN" and are unchanged, which is
-// also what keeps the #6861 anchor advisory's model intact.
+// `tunnel mode gre` (or ip6gre/ipip) under a WireGuard interface is a different
+// kind of tunnel, and collectAppliedTunnels emits a TunnelConfig per record
+// while pkg/routing/tunnel.go keys its desired set by Name. Sharing the name
+// would hand routing two records for ONE device with DIFFERENT modes — one
+// taking the applyWireguardTunLocked path and one the kernel-tunnel/anchor path
+// — which is a conflict rather than the benign same-name/same-mode sharing that
+// key already relies on. Every mode-overriding unit (including unit 0, #19424)
+// therefore gets its own "uN" device (`wg0u0`, `wg0u3`, ...) and emits its own
+// tunnel endpoint, while interface-level WireGuard keeps the base device.
 //
 // A per-unit WireGuard interface with NO interface-level stanza is likewise
 // untouched: each of its units emits its own endpoint through the per-unit
@@ -49,15 +50,42 @@ func unitSharesInterfaceWireguardDevice(ifc *InterfaceConfig, unitTunnelNode *No
 	if ifc == nil || ifc.Tunnel == nil || ifc.Tunnel.Mode != TunnelModeWireGuard {
 		return false
 	}
-	// Read the unit's authored mode directly. The unit's TunnelConfig does not
-	// exist yet at the call site (its Name is what is being decided), and an
-	// absent `mode` means it inherits the interface's WireGuard mode.
+	// Read the unit's authored mode directly (raw braced children and
+	// expanded flat-set runs, matching applyTunnelProps17236 / #14440 / #9156).
+	// An absent `mode` means the unit inherits the interface's WireGuard mode.
 	if unitTunnelNode == nil {
 		return true
 	}
-	modeNode := unitTunnelNode.FindChild("mode")
-	if modeNode == nil {
+	mode := ""
+	for _, prop := range unitTunnelNode.Children {
+		if prop.Name() == "mode" && nodeVal(prop) != "" {
+			mode = nodeVal(prop)
+		}
+	}
+	for _, prop := range tunnelRunChildren9156(unitTunnelNode) {
+		if prop.Name() == "mode" && nodeVal(prop) != "" {
+			mode = nodeVal(prop)
+		}
+	}
+	if mode == "" {
 		return true
 	}
-	return nodeVal(modeNode) == "wireguard"
+	return mode == string(TunnelModeWireGuard)
+}
+
+// unitUsesDedicatedTunnelDevice reports whether a unit with its own `tunnel`
+// stanza should resolve to a dedicated "<base>u<N>" Linux device (#6941, #19424).
+//
+//   - Under an interface-level `tunnel mode wireguard`, the base device belongs
+//     to the authoritative WireGuard TUN: WG-sharing units stay on the base
+//     device (#6941), while EVERY mode-overriding unit — including unit 0
+//     (#19424) — gets its own "<base>u<N>" device so it never collides on
+//     LinuxName/ifindex with the WireGuard device.
+//   - Under a non-WG or nil interface-level tunnel, unit 0 uses the base
+//     device and unit N>0 uses "<base>u<N>".
+func unitUsesDedicatedTunnelDevice(ifc *InterfaceConfig, unitNum int, unitTunnelNode *Node) bool {
+	if unitSharesInterfaceWireguardDevice(ifc, unitTunnelNode) {
+		return false
+	}
+	return unitNum > 0 || (ifc != nil && ifc.Tunnel != nil && ifc.Tunnel.Mode == TunnelModeWireGuard)
 }

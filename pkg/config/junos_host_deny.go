@@ -1085,15 +1085,18 @@ func junosHostZoneExemptNetdevs(cfg *Config, zoneName string, zone *ZoneConfig, 
 		unit0Name := fmt.Sprintf("%s.0", ifName)
 		unit0Distinct := unit0 != nil &&
 			junosHostLinuxNameWith(cfg, ifName, unit0, tunNames) != physicalNetdev
-		if unit0Distinct && zoneByIface[unit0Name] == zoneName &&
+		unit0DedicatedTunnel := unit0Distinct && unit0.Tunnel != nil && unit0.Tunnel.Name != ""
+		if unit0Distinct && !unit0DedicatedTunnel && zoneByIface[unit0Name] == zoneName &&
 			!HostInboundLifelineInterface(unit0Name, lifelines) {
 			// A distinct unit-0 netdev leaves the physical snapshot row
 			// as the physical ingress carrier. The zone owns that path
 			// through its unit-0 ref even though #12839 correctly stopped
 			// assigning the bare physical ref to the unit's zone. Resolve
 			// the effective policy at that unit, not its bare parent.
+			// Dedicated-device tunnel units (e.g. wg0u0, #19424) are
+			// independent L3 tunnels and do not ride physicalNetdev.
 			note(physicalNetdev, unit0Name)
-		} else if unit0 == nil || zoneByIface[unit0Name] != zoneName {
+		} else if unit0 == nil || unit0DedicatedTunnel || zoneByIface[unit0Name] != zoneName {
 			// On a same-netdev collapse unit 0 is authoritative; otherwise
 			// retain an explicitly owned bare row when it belongs elsewhere.
 			addRow(ifName, physicalNetdev, "", 0)

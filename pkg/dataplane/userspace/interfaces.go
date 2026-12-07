@@ -452,11 +452,14 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 		ifindex, mtu, hardwareAddr, addresses := buildLinkSnapshot(linuxName)
 		addresses = leftovers.filterLive(ifindex, linuxName, addresses)
 		ifaceDisabled := rethEffectiveDisabled(cfg, name, iface, rethToPhys)
-		// #14575: a unit-disabled unit 0 collapses onto this base netdev, so
-		// its disable suppresses the base row's addresses too (interface-level
-		// Disable already does). Other units keep their own rows below.
+		// #14575/#19424: a unit-disabled unit 0 collapses onto this base
+		// netdev only when it resolves to the same Linux netdev (matching
+		// baseRowAdminDisabledWithReth). A VLAN or dedicated-device tunnel
+		// unit 0 (e.g. wg0u0) owns its own netdev and must not wipe live
+		// addresses off the base netdev.
 		unit0Disabled := false
-		if u0, ok := iface.Units[0]; ok && u0 != nil && u0.Disable {
+		if u0, ok := iface.Units[0]; ok && u0 != nil && u0.Disable &&
+			snapshotLinuxName(cfg, name, iface, u0) == linuxName {
 			unit0Disabled = true
 		}
 		if ifaceDisabled || unit0Disabled {
@@ -647,6 +650,15 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 			if ifaceDisabled || unit.Disable {
 				addresses = nil
 			}
+			// #19424: a unit owning a dedicated tunnel netdev distinct from
+			// the base netdev (e.g. wg0u3 / wg0u0 under interface-level WG) is
+			// an independent L3 tunnel, not a VLAN child parented to the base.
+			rowParentLinux := parentLinux
+			rowParentIfindex := parentIfindex
+			if unit.Tunnel != nil && unit.Tunnel.Name != "" && linuxUnit != parentLinux {
+				rowParentLinux = ""
+				rowParentIfindex = 0
+			}
 			out = append(out, InterfaceSnapshot{
 				Name:                      unitName,
 				IsUnit:                    true,
@@ -654,10 +666,10 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				RoutingInstance:           ifaceRoutingInstance[unitName],
 				RoutingDomain:             routingDomainForInterfaceKey(unitName, ifaceRoutingInstance, quarantinedKeys),
 				LinuxName:                 linuxUnit,
-				ParentLinuxName:           parentLinux,
+				ParentLinuxName:           rowParentLinux,
 				Ifindex:                   ifindex,
 				AdminDisabled:             ifaceDisabled || unit.Disable,
-				ParentIfindex:             parentIfindex,
+				ParentIfindex:             rowParentIfindex,
 				LogicalOnly:               logicalOnly,
 				RXQueues:                  rxQueues,
 				VLANID:                    unit.VlanID,
@@ -1587,8 +1599,16 @@ func unanimousUnitZone(cfg *config.Config, identities map[string]string, authore
 		if ifc == nil {
 			continue
 		}
+		baseLinux := snapshotLinuxName(cfg, owner, ifc, nil)
 		for num, unit := range ifc.Units {
 			if unit == nil {
+				continue
+			}
+			// #19424: an independent L3 tunnel unit on its own dedicated
+			// netdev (e.g. wg0u3 / wg0u0) is not a VLAN child of the base
+			// netdev; its authored zone must not stamp the unzoned base.
+			if unit.Tunnel != nil && unit.Tunnel.Name != "" &&
+				snapshotLinuxName(cfg, owner, ifc, unit) != baseLinux {
 				continue
 			}
 			z := authored[fmt.Sprintf("%s.%d", owner, num)]

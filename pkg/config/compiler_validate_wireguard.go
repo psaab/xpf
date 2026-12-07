@@ -152,7 +152,7 @@ func validateMergedWireguardUnitPeers(ifName string, ifc *InterfaceConfig, unitN
 	owners := make(map[string]int)
 	for _, unitNum := range unitNums {
 		unit := ifc.Units[unitNum]
-		if unit == nil || unit.Tunnel == nil {
+		if unit == nil || unit.Tunnel == nil || unit.Tunnel.Mode != TunnelModeWireGuard {
 			continue
 		}
 		for _, p := range unit.Tunnel.WgPeers {
@@ -203,7 +203,7 @@ func validateMergedWireguardUnitPeers(ifName string, ifc *InterfaceConfig, unitN
 	}
 	for _, unitNum := range unitNums {
 		unit := ifc.Units[unitNum]
-		if unit == nil || unit.Tunnel == nil {
+		if unit == nil || unit.Tunnel == nil || unit.Tunnel.Mode != TunnelModeWireGuard {
 			continue
 		}
 		for _, p := range unit.Tunnel.WgPeers {

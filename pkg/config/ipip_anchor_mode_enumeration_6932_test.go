@@ -71,15 +71,16 @@ func unitIpipSuppressedUnder(t *testing.T, ifaceStanza []string, ifName string) 
 	return false
 }
 
-// TestOnlyWireguardSuppressesACompleteUnitIpip_6932 is the mechanical guard the
-// comment asked for.
+// TestNoModeSuppressesACompleteUnitIpip_6932 is the mechanical guard for the
+// unit-level suppression invariant (#6932, updated by #19424).
 //
-// RED-on-change: give any other interface-level mode a short-circuit and its row
-// flips to suppressed, the computed set stops equalling {wireguard}, and this
-// fails NAMING the new mode — so whoever adds it is told to revisit the advisory
-// wording instead of shipping a "cause not recognised" for a cause that is now
-// perfectly well known.
-func TestOnlyWireguardSuppressesACompleteUnitIpip_6932(t *testing.T) {
+// Since #19424, interface-level WireGuard no longer suppresses mode-overriding
+// units — every mode-overriding unit emits its own endpoint on its own uN
+// device, so NO interface-level mode suppresses a complete unit-level `ipip`
+// endpoint. If any mode ever gains a short-circuit that suppresses complete
+// unit endpoints, this test fails NAMING that mode so the advisory wording is
+// revisited alongside it.
+func TestNoModeSuppressesACompleteUnitIpip_6932(t *testing.T) {
 	modes := map[string][]string{
 		"wireguard": ipipWgIfaceStanza(),
 		"gre": {
@@ -87,25 +88,24 @@ func TestOnlyWireguardSuppressesACompleteUnitIpip_6932(t *testing.T) {
 			"set interfaces gr-0/0/0 tunnel source 10.0.0.1",
 			"set interfaces gr-0/0/0 tunnel destination 10.0.0.2",
 		},
-		// A mode outside the declared set. #6924 has since added
-		// `validator: ValidateEnum(TunnelModeNames)` to the `mode` leaf, so
-		// `mode banana` no longer COMMITS — but that validator runs in
-		// SchemaValidate at commit-check, and this row drives CompileConfig
-		// directly, which does not consult it.
-		//
-		// That is the row's justification now, and it is stronger than the
-		// original "this is a real input today": CompileConfig is reachable from
-		// paths that never pass schema validation — the tolerant/programmatic
-		// load and HA peer sync, the same paths compiler_iface.go names when it
-		// guards against a nil zone slot. So an undeclared mode remains a real
-		// input to THIS function, and it must not short-circuit.
+		"ip6gre": {
+			"set interfaces gr-0/0/2 tunnel mode ip6gre",
+			"set interfaces gr-0/0/2 tunnel source 2001:db8::1",
+			"set interfaces gr-0/0/2 tunnel destination 2001:db8::2",
+		},
+		// A mode outside the declared set (reachable on lenient/programmatic paths).
 		"unvalidated": {
 			"set interfaces gr-0/0/1 tunnel mode banana",
 			"set interfaces gr-0/0/1 tunnel source 10.0.0.1",
 			"set interfaces gr-0/0/1 tunnel destination 10.0.0.2",
 		},
 	}
-	ifNames := map[string]string{"wireguard": "wg0", "gre": "gr-0/0/0", "unvalidated": "gr-0/0/1"}
+	ifNames := map[string]string{
+		"wireguard":   "wg0",
+		"gre":         "gr-0/0/0",
+		"ip6gre":      "gr-0/0/2",
+		"unvalidated": "gr-0/0/1",
+	}
 
 	var suppressing []string
 	for mode, stanza := range modes {
@@ -115,14 +115,11 @@ func TestOnlyWireguardSuppressesACompleteUnitIpip_6932(t *testing.T) {
 	}
 	sort.Strings(suppressing)
 
-	got := strings.Join(suppressing, ",")
-	if got != "wireguard" {
+	if len(suppressing) != 0 {
 		t.Fatalf("the set of interface-level modes that suppress a complete unit-level "+
-			"ipip endpoint is {%s}, want exactly {wireguard}.\n"+
-			"ipipAnchorOnlyText names `tunnel mode wireguard` as THE cause for the unit "+
-			"branch. If another mode suppresses too, units under it now get "+
-			"\"the reason is not one this check recognises\" for a reason that is in fact "+
-			"known — update the advisory alongside the new short-circuit.", got)
+			"ipip endpoint is {%s}, want empty (#19424).\n"+
+			"If a mode gains a short-circuit that drops mode-overriding units, revisit "+
+			"ipipAnchorOnlyText alongside it.", strings.Join(suppressing, ","))
 	}
 }
 
@@ -138,7 +135,7 @@ func TestIpipAnchorUnrecognisedCauseArmIsHonest_6932(t *testing.T) {
 	// Both endpoint halves set, so ipipMissingEndpointHalves returns "" and the
 	// COMPLETE fallback renders rather than the missing-half wording.
 	tun := &TunnelConfig{Name: "x", Mode: "ipip", Source: "10.0.0.5", Destination: "10.0.0.6"}
-	got := ipipAnchorOnlyText(`interfaces "gr-0/0/0" unit 3`, tun, true, false)
+	got := ipipAnchorOnlyText(`interfaces "gr-0/0/0" unit 3`, tun, true)
 
 	if strings.Contains(got, "wireguard") {
 		t.Fatalf("the unrecognised-cause arm names WireGuard, which is the wrong cause by "+

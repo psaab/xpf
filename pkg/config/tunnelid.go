@@ -36,8 +36,9 @@ func StableTunnelEndpointID(name string) uint16 {
 //
 //   - interface-level tunnel, no COMPILABLE units -> "name"
 //   - interface-level WIREGUARD tunnel with units -> "name.N" of the
-//     lowest numeric unit only (one persistent TUN = one endpoint,
-//     #1910 r2/r3 Codex) — registering every unit would model ids the
+//     lowest WG-sharing unit (or bare "name" when every unit overrides
+//     mode, #1910/#19424) plus "name.M" for each mode-overriding non-WG
+//     unit — registering every WG-sharing unit would model ids the
 //     builder never publishes and could falsely reject a commit on a
 //     collision involving a never-emitted ref
 //   - interface-level non-WG tunnel with units    -> "name.N" per unit
@@ -87,6 +88,7 @@ func collectTunnelEndpointNamesAST(ifacesNode *Node, out map[string]struct{}) {
 		// overwritten earlier instance).
 		unitNums := make([]int, 0, len(units))
 		unitTunnel := make(map[int]bool, len(units))
+		unitTunnelNodes := make(map[int][]*Node, len(units))
 		for _, unit := range units {
 			n, err := strconv.Atoi(unit.name)
 			if err != nil {
@@ -95,7 +97,9 @@ func collectTunnelEndpointNamesAST(ifacesNode *Node, out map[string]struct{}) {
 			if _, seen := unitTunnel[n]; !seen {
 				unitNums = append(unitNums, n)
 			}
-			unitTunnel[n] = len(unit.node.FindChildren("tunnel")) > 0
+			tNodes := unit.node.FindChildren("tunnel")
+			unitTunnel[n] = len(tNodes) > 0
+			unitTunnelNodes[n] = tNodes
 		}
 		if hasIfaceTunnel {
 			if len(unitNums) == 0 {
@@ -106,13 +110,25 @@ func collectTunnelEndpointNamesAST(ifacesNode *Node, out map[string]struct{}) {
 				continue
 			}
 			if astTunnelModeWireguardMerged14450(tunnelNodes) {
-				lowest := unitNums[0]
-				for _, n := range unitNums[1:] {
-					if n < lowest {
-						lowest = n
+				sort.Ints(unitNums)
+				wgLowest := -1
+				for _, n := range unitNums {
+					tNodes := unitTunnelNodes[n]
+					modeNode := lastModeTunnelNode14450(tNodes)
+					if modeNode == nil || astTunnelModeWireguardMerged14450(tNodes) {
+						if wgLowest < 0 {
+							wgLowest = n
+						}
+						continue
 					}
+					// Mode-overriding non-WG unit emits its own endpoint (#19424).
+					out[fmt.Sprintf("%s.%d", name, n)] = struct{}{}
 				}
-				out[fmt.Sprintf("%s.%d", name, lowest)] = struct{}{}
+				if wgLowest >= 0 {
+					out[fmt.Sprintf("%s.%d", name, wgLowest)] = struct{}{}
+				} else {
+					out[name] = struct{}{}
+				}
 				continue
 			}
 			for _, n := range unitNums {

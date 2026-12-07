@@ -168,11 +168,14 @@ func resolveInterfaceRef(ref string, cfg *config.Config) (physName string, confi
 	}
 
 	// Per-unit tunnel interfaces have their own Linux interface name
-	// (e.g. gr-0/0/0 unit 1 → "gr-0-0-0u1")
+	// (e.g. gr-0/0/0 unit 1 → "gr-0-0-0u1", or mode-overriding wg0 unit 0 →
+	// "wg0u0", #19424). A bare interface ref (!s.HasUnit) must stay on its own
+	// base device when unit 0 owns a distinct dedicated tunnel netdev.
 	if ifCfg, ok := cfg.Interfaces.Interfaces[configName]; ok && ifCfg != nil {
 		if unit, ok := ifCfg.Units[unitNum]; ok {
 			vlanID = unit.VlanID
-			if unit.Tunnel != nil {
+			if unit.Tunnel != nil && unit.Tunnel.Name != "" &&
+				(s.HasUnit || unit.Tunnel.Name == physName) {
 				physName = unit.Tunnel.Name
 			}
 		}

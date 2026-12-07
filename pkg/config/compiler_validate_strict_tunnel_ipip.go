@@ -150,7 +150,8 @@ func emittedTunnelDeviceNames(cfg *Config) map[string]bool {
 			continue
 		}
 		// The bare interface row. EmitTunnelEndpointNames publishes this ref
-		// only for an interface-level tunnel on an interface with no units.
+		// for a unitless interface-level tunnel and for an interface-level WG
+		// tunnel whose configured units all override mode (#19424).
 		if emittedRefs[name] {
 			out[cfg.resolveBareKernelIfName(name)] = true
 		}
@@ -314,14 +315,14 @@ func validateIpipTunnelDeadWarning(cfg *Config) []string {
 // puts that very name in live[], so the device clause decides first and the
 // keying never matters — or two DIFFERENT interface keys canonicalizing to
 // one Linux name, since LinuxIfName only replaces '/' with '-' (`gr-0/0-0` and
-// `gr-0/0/0` both give `gr-0-0-0`). Pair that with interface-level WireGuard
-// whose lowest unit is > 0, where the emitter publishes the INTERFACE pointer at
-// ref `X.u` (#1910) while TunnelNameMap resolves `X.u` to the UNIT device
-// `X u<n>`, and the name is emitted while the device is not live. Name keying
+// `gr-0/0/0` both give `gr-0-0-0`). Pair that with a structural RETH owner
+// (`gr-0/0/0` backed by member `ge-0/0/0`, #19437), where the emitted record's
+// Name is `gr-0-0-0` while `resolveBareKernelIfName` puts `ge-0-0-0` in `live[]`
+// — so `gr-0-0-0` is emitted-by-name while absent from `live[]`. Name keying
 // then drops a real dead ipip anchor on the strength of an unrelated
 // interface's name. Bound by
 // TestIpipAnchorEmittedClauseIsPointerKeyedNotNameKeyed_6861, which reds on
-// exactly that re-keying.
+// exactly that re-keying (re-anchored from the pre-#19424 WG unit-1 fixture).
 //
 // SCOPE of that difference, because it bounds the claim: the LITERAL fixture is
 // rejected by a strict LOCAL commit — the duplicate Linux-device-name gate
@@ -358,20 +359,15 @@ func validateIpipTunnelDeadWarning(cfg *Config) []string {
 // Linux device — "an interface an operator can see that carries no traffic" —
 // and these records share one device with an emitted one:
 //
-//   - GRE/IPIP UNIT 0. compiler_interfaces.go gives unit 0's per-unit tunnel
-//     the BASE Linux name, identical to the interface-level record's, and
-//     routing keys its desired set by that name (pkg/routing/tunnel.go), so
-//     the two records are one device. With `ip-0/0/0 tunnel source/destination`
-//     plus `unit 0 tunnel mode gre`, the emitter publishes the unit's GRE
-//     pointer (#5635) and the interface pointer is unemitted — but the device
-//     it names is the one carrying the working GRE tunnel. The pointer test
-//     declared that live device dead.
-//   - A UNIT under an interface-level WireGuard stanza. The emitter publishes
-//     ONE endpoint keyed by the lowest unit carrying the INTERFACE-level
-//     pointer (#1910), while TunnelNameMap resolves that same unit ref to the
-//     UNIT's own device — which is what snapshotLinuxName, and therefore the
-//     tunnel-endpoint snapshot, binds the WireGuard TUN to. The unit's pointer
-//     is unemitted; its device is live WireGuard infrastructure.
+//   - UNIT 0 OVERRIDING INTERFACE-LEVEL IPIP. compiler_interfaces.go gives a
+//     non-WG interface's unit 0 per-unit tunnel the BASE Linux name, identical
+//     to the interface-level record's, and routing keys its desired set by that
+//     name (pkg/routing/tunnel.go), so the two records are one device. With
+//     `ip-0/0/0 tunnel source/destination` plus `unit 0 tunnel mode gre` (or
+//     `mode wireguard`), the emitter publishes the unit's pointer (#5635) and
+//     the interface ipip pointer is unemitted — but the device it names is the
+//     one carrying the live tunnel. The pointer test alone declared that live
+//     device dead.
 //
 // The name comes from cfg.TunnelNameMap() — the same map
 // pkg/dataplane/userspace/interfaces.go:snapshotLinuxName consults to fill
@@ -405,7 +401,7 @@ func ipipAnchorOnlyWarnings(cfg *Config) []string {
 			// about.
 			t.Source != "" {
 			out = append(out, ipipAnchorOnlyText(
-				fmt.Sprintf("interfaces %q", name), t, false, false))
+				fmt.Sprintf("interfaces %q", name), t, false))
 		}
 
 		unitNums := make([]int, 0, len(iface.Units))
@@ -443,8 +439,7 @@ func ipipAnchorOnlyWarnings(cfg *Config) []string {
 				continue
 			}
 			out = append(out, ipipAnchorOnlyText(
-				fmt.Sprintf("interfaces %q unit %d", name, u), unit.Tunnel, true,
-				iface.Tunnel != nil && iface.Tunnel.Mode == TunnelModeWireGuard))
+				fmt.Sprintf("interfaces %q unit %d", name, u), unit.Tunnel, true))
 		}
 	}
 	return out
@@ -472,29 +467,6 @@ const ipipInterfaceStanzaRemovalAdvice = "Removing the interface-level `tunnel` 
 	"would stop emitting an endpoint altogether — give those units explicit " +
 	"endpoints first, then remove it."
 
-// ipipWireguardSlotRemovalAdvice is the ONLY remediation offered for a unit
-// anchor sitting under an interface-level `tunnel mode wireguard` stanza,
-// whether that unit's endpoint is complete or incomplete (#6861 F1b/F4).
-//
-// Removing the unit's own stanza is the single action that both drops the dead
-// anchor and cannot cost traffic. The two alternatives an operator would
-// otherwise reach for are each unsafe, and both were offered before:
-//
-//   - Removing the interface-level WireGuard stanza deletes the working
-//     WireGuard tunnel AND exposes the unit's ipip endpoint, which the strict
-//     gate then rejects.
-//   - Completing the unit's endpoints is simply INEFFECTIVE. The emitter
-//     publishes one endpoint keyed by the LOWEST unit and continues past every
-//     other per-unit record (tunnelemit.go), so a completed — or GRE-converted
-//     — unit still emits nothing. Verified by compiling exactly that config.
-const ipipWireguardSlotRemovalAdvice = "Remove THIS UNIT's `tunnel` stanza to " +
-	"drop the dead anchor — it is the only action that helps. Completing this " +
-	"unit's endpoints, or switching it to `mode gre`, does NOT make it emit: " +
-	"the interface-level WireGuard stanza holds the interface's single endpoint " +
-	"slot. And do NOT remove that interface-level stanza to free the slot: it " +
-	"deletes the working WireGuard tunnel AND exposes this ipip endpoint, which " +
-	"the commit gate then rejects."
-
 // ipipAnchorOnlyText renders one anchor-only advisory, naming the ACTUAL reason
 // the endpoint was not emitted. isUnit selects the fallback wording, and is
 // passed explicitly by the caller rather than sniffed out of `where` — the
@@ -507,47 +479,28 @@ const ipipWireguardSlotRemovalAdvice = "Remove THIS UNIT's `tunnel` stanza to " 
 // by both kinds of record and takes precedence for either, because an endpoint
 // missing a half stays unemitted even once any other suppressor is gone.
 //
-// The two COMPLETE-but-unemitted fallbacks are genuinely different causes, and
-// collapsing them into the interface wording was wrong three ways for a unit —
-// it named a unit and then explained the interface-level stanza, inverted the
-// direction (the interface-level stanza suppressed the unit, not the units
-// overriding the interface), and pointed remediation at the wrong stanza
-// (#6861 F1). Enumerated against the emitter, a COMPLETE record reaches here
-// only via:
-//
-//   - INTERFACE, with units: EmitTunnelEndpointNames walks the units and emits
-//     each unit's own TunnelConfig (#5635), so the interface-level object is
-//     never published. "every unit overrides it" is exactly right.
-//   - UNIT, under an interface-level `tunnel mode wireguard` stanza: that mode
-//     short-circuits to ONE endpoint keyed by the lowest unit (#1910,
-//     tunnelemit.go) and the per-unit records are never visited. With
-//     iface.Tunnel nil, or non-WireGuard, a complete unit record IS emitted and
-//     never reaches here — so WireGuard is the whole of this branch. If another
-//     mode ever gains a short-circuit, this wording needs revisiting with it.
+// Since #19424, a mode-overriding non-WireGuard unit under an interface-level
+// WireGuard tunnel emits its own endpoint on its own uN device (so a complete
+// ipip unit is emitted and rejected by the #4785 strict gate, while an
+// incomplete one can be completed and switched to `mode gre` to emit). The
+// complete-unit fallback below is therefore kept as an honest defensive arm
+// rather than claiming WireGuard holds the interface's only slot.
 //
 // Every REMEDIATION here is constrained by one rule (#6861 F1b): it must never
 // instruct the operator to delete config that is carrying traffic. Removing an
 // interface-level stanza is only ever offered through
 // ipipInterfaceStanzaRemovalAdvice, which states the inheritance hazard and the
-// safe ordering; the unit branch offers removing the UNIT's stanza only, and
-// says explicitly why removing the interface-level WireGuard stanza is not the
-// alternative it was previously presented as (it deletes a working tunnel and
-// exposes a complete ipip endpoint the commit gate then rejects).
-func ipipAnchorOnlyText(where string, t *TunnelConfig, isUnit, underIfaceWireguard bool) string {
+// safe ordering; the unit branch offers removing the UNIT's stanza only.
+func ipipAnchorOnlyText(where string, t *TunnelConfig, isUnit bool) string {
 	var cause, fix string
 	switch {
-	case isUnit && underIfaceWireguard:
-		cause = "the interface-level `tunnel mode wireguard` stanza takes the " +
-			"interface's single tunnel endpoint, so this unit's own endpoint is " +
-			"never emitted even though it is fully configured"
-		fix = ipipWireguardSlotRemovalAdvice
 	case isUnit:
-		// Enumerated against the emitter, a COMPLETE unit record reaches here
-		// ONLY under an interface-level WireGuard short-circuit, so this arm is
-		// currently unreachable. It exists so that a future mode gaining its own
-		// short-circuit produces an honest "cause unknown" rather than silently
-		// inheriting WireGuard's — the failure this whole family of fixes is
-		// about is confident advice that is wrong.
+		// Enumerated against the emitter, every complete unit record emits
+		// its own endpoint (including mode-overriding units under an
+		// interface-level WireGuard tunnel since #19424), so this arm is
+		// currently unreachable. It exists so that any future short-circuit
+		// produces an honest "cause unknown" rather than confident advice
+		// that is wrong.
 		cause = "no tunnel endpoint is emitted for this unit, and the reason is " +
 			"not one this check recognises"
 		fix = "Inspect the interface-level `tunnel` stanza and this unit's own; " +
@@ -561,18 +514,6 @@ func ipipAnchorOnlyText(where string, t *TunnelConfig, isUnit, underIfaceWiregua
 	if missing := ipipMissingEndpointHalves(t); missing != "" {
 		cause = fmt.Sprintf("%s, so no tunnel endpoint is emitted", missing)
 		switch {
-		case isUnit && underIfaceWireguard:
-			// #6861 F4: the missing half is a TRUE cause, but "configure both
-			// endpoints" is an INEFFECTIVE remedy here and was offered as the
-			// first recommendation. Interface-level WireGuard emits only the
-			// LOWEST unit and never visits the others (tunnelemit.go), so
-			// completing this unit's endpoints — with or without switching it to
-			// `mode gre` — still emits nothing. Verified by compiling exactly
-			// that: the emitted set stays the single WireGuard endpoint.
-			cause += " — and completing it would not help, because the " +
-				"interface-level `tunnel mode wireguard` stanza already holds the " +
-				"interface's only tunnel endpoint"
-			fix = ipipWireguardSlotRemovalAdvice
 		case isUnit:
 			fix = "Configure both endpoints (and use `mode gre` or `mode " +
 				"wireguard` for a tunnel that carries traffic), or remove THIS " +

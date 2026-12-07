@@ -32,9 +32,11 @@ type TunnelEndpointName struct {
 //   - it applies the same non-WireGuard source/destination gate the
 //     builder's addEndpoint applies (drop a non-WG tunnel with empty
 //     Source or Destination);
-//   - it applies the same interface-level-WireGuard single-lowest-unit
-//     pick (#1910): one persistent TUN per interface-level WG tunnel, keyed
-//     by the lowest configured unit ref;
+//   - it applies the interface-level-WireGuard singleton-TUN rule
+//     (#1910/#19424): one persistent WG TUN per interface-level WG tunnel,
+//     keyed by the lowest WG-sharing unit ref (or the bare interface ref when
+//     every unit overrides mode), while mode-overriding non-WG units emit
+//     their own endpoints on their dedicated uN devices;
 //   - for a non-WireGuard interface that carries BOTH an interface-level
 //     tunnel and per-unit tunnel stanzas, it emits each unit's OWN
 //     TunnelConfig — key, source/destination endpoint, TTL, and
@@ -110,25 +112,43 @@ func EmitTunnelEndpointNames(cfg *Config) []TunnelEndpointName {
 			}
 			sort.Ints(unitNums)
 			if iface.Tunnel.Mode == TunnelModeWireGuard {
-				// Interface-level WireGuard is ONE persistent TUN; the
-				// builder emits exactly one endpoint keyed by the lowest
-				// configured unit ref (#1910). Mirror that here.
+				// Interface-level WireGuard is ONE persistent TUN; its single
+				// WG endpoint carries the merged peer set of the interface and
+				// all WG-sharing units (#1910, #7786), keyed to the lowest
+				// WG-sharing unit (or the bare interface name when every unit
+				// overrides the mode to a non-WG tunnel, #19424).
 				//
-				// #7786: that single endpoint carries the MERGED peer set,
-				// not the interface-level object's peers alone. A unit's own
-				// tunnel stanza under an interface-level WireGuard holds
-				// per-unit PEERS, and this branch used to discard every
-				// per-unit TunnelConfig — so a peer authored under a unit was
-				// compiled, deep-copied (#3898) and validated, and then never
-				// reached the dataplane, because tunnels.go builds WgPeers
-				// from the emitted endpoint's TunnelConfig and that is the
-				// only config->dataplane path for them. The non-WireGuard
-				// branch below already emits the unit's own TunnelConfig for
-				// exactly this reason (#5635); this is the same decision
-				// applied to the branch that skipped it, in the form the
-				// one-TUN model allows.
-				add(fmt.Sprintf("%s.%d", name, unitNums[0]),
-					mergeWireguardUnitPeers(iface, unitNums))
+				// Mode-overriding units (gre/ip6gre/ipip) carry their own
+				// distinct "uN" devices (compiler_interfaces.go, #6941/#19424)
+				// and are emitted as their own endpoints in ascending unit
+				// order, applying the same #5635/#9156 rules as the non-WG
+				// branch below. A hand-built non-WG unit sharing the exact
+				// same Linux device name as the authoritative WG interface is
+				// skipped (matching collectEffectiveInterfaceTunnels).
+				wgUnits := make([]int, 0, len(unitNums))
+				for _, unitNum := range unitNums {
+					unit := iface.Units[unitNum]
+					if unit == nil || unit.Tunnel == nil || unit.Tunnel.Mode == TunnelModeWireGuard {
+						wgUnits = append(wgUnits, unitNum)
+					}
+				}
+				if len(wgUnits) == 0 {
+					add(name, iface.Tunnel)
+				}
+				for _, unitNum := range unitNums {
+					unit := iface.Units[unitNum]
+					if unit == nil || unit.Tunnel == nil || unit.Tunnel.Mode == TunnelModeWireGuard {
+						if len(wgUnits) > 0 && unitNum == wgUnits[0] {
+							add(fmt.Sprintf("%s.%d", name, unitNum),
+								mergeWireguardUnitPeers(iface, wgUnits))
+						}
+						continue
+					}
+					if iface.Tunnel.Name != "" && unit.Tunnel.Name == iface.Tunnel.Name {
+						continue
+					}
+					add(fmt.Sprintf("%s.%d", name, unitNum), unit.Tunnel)
+				}
 				continue
 			}
 			for _, unitNum := range unitNums {
@@ -232,7 +252,7 @@ func mergeWireguardUnitPeers(iface *InterfaceConfig, unitNums []int) *TunnelConf
 	contributes := false
 	for _, unitNum := range unitNums {
 		unit := iface.Units[unitNum]
-		if unit == nil || unit.Tunnel == nil {
+		if unit == nil || unit.Tunnel == nil || unit.Tunnel.Mode != TunnelModeWireGuard {
 			continue
 		}
 		if unit.Tunnel.Name == iface.Tunnel.Name {
@@ -269,7 +289,7 @@ func mergeWireguardUnitPeers(iface *InterfaceConfig, unitNums []int) *TunnelConf
 	}
 	for _, unitNum := range unitNums {
 		unit := iface.Units[unitNum]
-		if unit == nil || unit.Tunnel == nil {
+		if unit == nil || unit.Tunnel == nil || unit.Tunnel.Mode != TunnelModeWireGuard {
 			continue
 		}
 		for _, p := range unit.Tunnel.WgPeers {

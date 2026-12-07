@@ -9,13 +9,12 @@ import (
 // TestTunnelEndpointDeviceIsCoSourced6941 binds the invariant that a tunnel
 // endpoint's LinuxName and Ifindex come from ONE interface row.
 //
-// WHY THIS NEEDS A GUARD (#6941). For an interface-level `tunnel mode
-// wireguard` whose LOWEST configured unit carries its own `tunnel` stanza, the
-// emitted endpoint is keyed by that unit ref (#1910) while carrying the
-// INTERFACE-level tunnel object. So routing materialises `wg0` from
-// `ifc.Tunnel` (pkg/daemon/daemon_run_routehelpers.go -> pkg/routing/tunnel.go)
-// while the dataplane binds the endpoint to `wg0u3`, the unit's device. The
-// obvious repair is to make one side "agree" with the other. BOTH obvious
+// WHY THIS NEEDS A GUARD (#6941, re-anchored #19424). Whenever an endpoint's
+// TunnelConfig.Name differs from the InterfaceSnapshot row's LinuxName (for
+// example a bare RETH tunnel whose TunnelConfig.Name is `reth0` while
+// snapshotLinuxName resolves the row to physical member `ge-0-0-0`, or the
+// pre-#19424 interface-level WG shape that originally exposed this hazard),
+// the obvious repair is to make one side "agree" with the other. BOTH obvious
 // repairs are outages, and neither is otherwise detectable:
 //
 //   - Setting the endpoint's LinuxName from the tunnel object while leaving
@@ -23,16 +22,15 @@ import (
 //     `endpoint.linux_name` against `ifindex_to_name[logical_ifindex]` in three
 //     coherence gates (afxdp/coordinator/tunnel_supervision.rs
 //     `wg_tombstone_respawn_coherent` :969-975, its GRE twin :502-507, and the
-//     deferred prune :397-402). Today both read `wg0u3` and the gate passes;
-//     after that edit they read `wg0` and `wg0u3`, so a tombstoned WireGuard
-//     control thread NEVER RESPAWNS — a silent permanent outage after any
-//     thread death.
-//   - Repointing Ifindex at the parent row is worse: `logical_ifindex` becomes
+//     deferred prune :397-402). With co-sourcing intact both read `ge-0-0-0`
+//     and the gate passes; after that edit they read `reth0` and `ge-0-0-0`,
+//     so a tombstoned tunnel control thread NEVER RESPAWNS — a silent permanent
+//     outage after any thread death.
+//   - Repointing Ifindex at a different row is worse: `logical_ifindex` becomes
 //     `egress_ifindex` (afxdp/forwarding/tunnel.rs:74) and therefore the to-zone
-//     every policy matches on, it keys `tunnel_endpoint_by_ifindex` (so a route
-//     `next-hop @wg0.3` would stamp tunnel_endpoint_id 0 and never encapsulate),
-//     and every live session stores the old value, so three re-ownership gates
-//     turn those sessions drop-only.
+//     every policy matches on, it keys `tunnel_endpoint_by_ifindex`, and every
+//     live session stores the old value, so three re-ownership gates turn those
+//     sessions drop-only.
 //
 // This test does NOT assert which device is correct — that is the open design
 // question in #6941, and the answer is not "make these two strings match".
@@ -70,26 +68,53 @@ func TestTunnelEndpointDeviceIsCoSourced6941(t *testing.T) {
 		wantDivergent bool
 	}{
 		{
-			name: "interface-level WG, lowest unit carries its own tunnel (#6941)",
+			// Re-anchored (#19424): after #19424 fixed Case A (interface-level WG
+			// + only unit 3 mode gre), WG binds wg0 and GRE binds wg0u3 so they
+			// no longer diverge. A bare RETH tunnel genuinely diverges
+			// TunnelConfig.Name ("reth0") from snapshotLinuxName ("ge-0-0-0"),
+			// preserving full mutation sensitivity for the co-sourcing guard.
+			name: "RETH bare tunnel diverges TunnelConfig.Name from member LinuxName (#6941/#19424)",
+			cmds: []string{
+				"set chassis cluster authentication-key test-cluster-auth-key-19424",
+				"set chassis cluster no-private-rg-election",
+				"set chassis cluster redundancy-group 1 node 0 priority 100",
+				"set interfaces ge-0/0/0 gigether-options redundant-parent reth0",
+				"set interfaces reth0 redundant-ether-options redundancy-group 1",
+				"set interfaces reth0 tunnel mode gre",
+				"set interfaces reth0 tunnel source 10.1.1.1",
+				"set interfaces reth0 tunnel destination 10.1.1.2",
+			},
+			wantDivergent: true,
+		},
+		{
+			name: "interface-level WG, only unit 3 overrides to gre (Case A, #19424)",
 			cmds: join(
 				"set interfaces wg0 unit 3 family inet address 10.66.3.1/24",
 				"set interfaces wg0 unit 3 tunnel mode gre",
 				"set interfaces wg0 unit 3 tunnel source 10.1.1.1",
 				"set interfaces wg0 unit 3 tunnel destination 10.1.1.2"),
-			wantDivergent: true,
 		},
 		{
 			name: "interface-level WG, plain unit",
 			cmds: join("set interfaces wg0 unit 0 family inet address 10.66.0.1/24"),
 		},
 		{
-			name: "interface-level WG, lower plain unit shadows the tunnel unit",
+			name: "interface-level WG, lower plain unit with mode-overriding unit 3 (Case B, #19424)",
 			cmds: join(
 				"set interfaces wg0 unit 1 family inet address 10.66.1.1/24",
 				"set interfaces wg0 unit 3 family inet address 10.66.3.1/24",
 				"set interfaces wg0 unit 3 tunnel mode gre",
 				"set interfaces wg0 unit 3 tunnel source 10.1.1.1",
 				"set interfaces wg0 unit 3 tunnel destination 10.1.1.2"),
+		},
+		{
+			name: "interface-level WG, unit 0 overrides to gre with higher WG unit 3 (Case C, #19424)",
+			cmds: join(
+				"set interfaces wg0 unit 0 family inet address 10.66.0.1/24",
+				"set interfaces wg0 unit 0 tunnel mode gre",
+				"set interfaces wg0 unit 0 tunnel source 10.1.1.1",
+				"set interfaces wg0 unit 0 tunnel destination 10.1.1.2",
+				"set interfaces wg0 unit 3 family inet address 10.66.3.1/24"),
 		},
 		{
 			name: "GRE per-unit tunnels",
