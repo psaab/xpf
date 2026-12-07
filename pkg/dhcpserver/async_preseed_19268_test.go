@@ -495,13 +495,12 @@ func TestWithQuiescedPreSeedFailsFastOnShutdownOrCancel19268(t *testing.T) {
 // TestSyncClusterCommitRacingInFlightPreApplyWaitsAndStartsInactiveKea19268
 // pins the R2 post-pop in-flight preApply race: when applyAsyncWorker has
 // already popped pendingAsync and is actively executing req.preApply on an
-// inactive Kea unit, a concurrent ApplyClusterCommitWithLeaseAuthority
-// (restartInactive=false) must:
+// inactive Kea unit, a concurrent ApplyClusterCommitWithLeaseAuthority must:
 //  1. Wait for the in-flight req.preApply to finish writing the memfile CSV
 //     before calling m.apply (cannot start Kea ahead of the CSV write).
-//  2. Promote restartInactive=true so Kea IS started even though the sync
-//     commit supersedes the in-flight async request, and advance
-//     AppliedGeneration(4) to the sync commit's generation.
+//  2. Start inactive Kea after the CSV write even though the sync commit
+//     supersedes the in-flight async request, and advance AppliedGeneration(4)
+//     to the sync commit's generation.
 func TestSyncClusterCommitRacingInFlightPreApplyWaitsAndStartsInactiveKea19268(t *testing.T) {
 	dir := t.TempDir()
 	conf4 := filepath.Join(dir, "kea4.conf")
@@ -592,8 +591,8 @@ func TestSyncClusterCommitRacingInFlightPreApplyWaitsAndStartsInactiveKea19268(t
 		t.Fatal("expected pendingAsync to be empty once preApply started")
 	}
 
-	// 2. Concurrent synchronous ApplyClusterCommitWithLeaseAuthority (gen 2,
-	// restartInactive=false) races the in-flight preApply.
+	// 2. Concurrent synchronous ApplyClusterCommitWithLeaseAuthority (gen 2)
+	// races the in-flight preApply.
 	commitDone := make(chan error, 1)
 	go func() {
 		commitDone <- m.ApplyClusterCommitWithLeaseAuthority(v4Config("ge-0-0-1"), LeaseApplyAuthority{Generation: 2})
@@ -611,9 +610,8 @@ func TestSyncClusterCommitRacingInFlightPreApplyWaitsAndStartsInactiveKea19268(t
 		t.Fatalf("Kea restarted %d times while in-flight preApply was still blocked", restartCount.Load())
 	}
 
-	// 3. Release in-flight preApply; sync commit must now proceed, promote
-	// restartInactive=true, start Kea AFTER the CSV was written, and advance
-	// AppliedGeneration(4) to 2.
+	// 3. Release in-flight preApply; sync commit must now proceed, start Kea
+	// AFTER the CSV was written, and advance AppliedGeneration(4) to 2.
 	releasePreApply()
 	select {
 	case err := <-commitDone:

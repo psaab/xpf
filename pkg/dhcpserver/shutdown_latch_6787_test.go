@@ -161,13 +161,8 @@ func TestShutdownLatchesAgainstALaterApply6787(t *testing.T) {
 			r := newRecorder6787()
 			m := newManager6787(t, r)
 
-			// BEFORE: the same call must genuinely serve. ApplyClusterCommit
-			// only restarts an ALREADY-ACTIVE unit, so start from a serving
-			// state via Apply first; that is its documented semantics, not a
-			// workaround.
-			if err := m.Apply(servingConfig6787()); err != nil {
-				t.Fatalf("precondition Apply: %v", err)
-			}
+			// BEFORE: the same call must genuinely serve before Shutdown so
+			// the post-shutdown assertion below cannot pass vacuously.
 			if err := tc.apply(m); err != nil {
 				t.Fatalf("precondition %s: %v", tc.name, err)
 			}

@@ -108,16 +108,15 @@ func (d *Daemon) applyServicesReconcile(cfg *config.Config) (error, error) {
 	// a previous daemon) stops the units; the pre-#1778 nil-config
 	// gate skipped Apply entirely and leaked the old server.
 	//
-	// Cluster (#1835 F3): VRRP MASTER/BACKUP transitions own
-	// start/stop (applyRethServicesForRG / clearRethServicesForRG via
-	// ApplyAsync), but a config COMMIT must still reach the running
-	// Kea — pre-F3 a dhcp-server change was invisible until the next
-	// VRRP transition. Every commit regenerates the config files,
-	// filtered to the RGs this node is currently MASTER for (the same
-	// shape the VRRP path writes; nil when none match → authoritative
-	// clear-if-active), and restarts only units that are currently
-	// active (active == this node is serving). Inactive units pick up
-	// the fresh config at the next VRRP MASTER transition.
+	// Cluster (#1835 F3, #19385): VRRP / direct-VIP ownership transitions
+	// drive async start/stop via ApplyAsync, and config commits reconcile the
+	// exact ownership-filtered desired config (mastered RG interfaces plus
+	// local node-local interfaces; nil for unowned families -> clear-if-active)
+	// through ApplyClusterCommitWithLeaseAuthority. Any surviving family must
+	// be running on this node now — starting an inactive/failed unit on first-
+	// time DHCP addition, post-crash recovery, or node-local groups on a
+	// never-master standby — while preserving the active + unchanged-bytes
+	// no-restart short-circuit (#10896) and takeover pre-seed ordering (#19268).
 	//
 	// Fail-closed on commit (#1778/#1835 F3): restart/stop failures
 	// are recorded into dhcpServerErr and returned at the tail of this

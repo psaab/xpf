@@ -31,12 +31,12 @@ func isActiveErr(errUnits ...string) func(unit string) (bool, error) {
 }
 
 // TestClusterCommitIsActiveErrorFailsClosed pins the restart branch. A cluster
-// commit (restartInactive=false) whose is-active query errors must restart the
-// configured unit to enforce the freshly generated config AND return an error,
-// instead of skipping the restart and reporting success.
+// commit whose is-active query errors must restart the configured unit to
+// enforce the freshly generated config AND return an error, instead of
+// reporting success on an unverified unit state (#4870).
 //
 // fail-on-revert: mapping the query error back to "inactive" (the old behavior)
-// skips the restart and returns nil, so both assertions below fail.
+// returns nil instead of surfacing the query error, so the err check fails.
 func TestClusterCommitIsActiveErrorFailsClosed(t *testing.T) {
 	m, calls := testManager(t, map[string]bool{}, "")
 	m.SetUnitActiveForTesting(isActiveErr(kea4Svc))
@@ -77,18 +77,46 @@ func TestRemovedFamilyIsActiveErrorFailsClosed(t *testing.T) {
 	}
 }
 
-// TestClusterCommitIsActiveDefinitiveInactiveStillSkips confirms the fix does
-// NOT over-restart: a DEFINITIVE inactive answer (nil query error) on a cluster
-// commit still skips the restart, exactly as before — only a query FAILURE
-// forces enforcement.
-func TestClusterCommitIsActiveDefinitiveInactiveStillSkips(t *testing.T) {
-	m, calls := testManager(t, map[string]bool{}, "")
-	// Default seam: every unit is definitively inactive (false, nil).
+// TestClusterCommitIsActiveDefinitiveAnswersDoNotOverAct confirms the #4870
+// fix does NOT over-act when `is-active` returns a definitive answer (qerr == nil):
+//   - a definitively-inactive removed/unowned family (nil config) skips stop
+//     and succeeds (contrasting with TestRemovedFamilyIsActiveErrorFailsClosed);
+//   - a definitively-active configured family with unchanged bytes skips
+//     restart and succeeds;
+//   - a definitively-inactive configured family starts the unit (#19385) and
+//     succeeds with nil error (contrasting with TestClusterCommitIsActiveErrorFailsClosed).
+func TestClusterCommitIsActiveDefinitiveAnswersDoNotOverAct(t *testing.T) {
+	t.Run("definitively inactive removed family skips stop", func(t *testing.T) {
+		m, calls := testManager(t, map[string]bool{}, "")
+		if err := m.ApplyClusterCommit(nil); err != nil {
+			t.Fatalf("ApplyClusterCommit(nil): %v", err)
+		}
+		if calledWith(*calls, "stop "+kea4Svc) || calledWith(*calls, "stop "+kea6Svc) {
+			t.Errorf("definitively-inactive removed families must not call stop, got %v", *calls)
+		}
+	})
 
-	if err := m.ApplyClusterCommit(v4Config("ge-0-0-0")); err != nil {
-		t.Fatalf("ApplyClusterCommit: %v", err)
-	}
-	if calledWith(*calls, "restart "+kea4Svc) {
-		t.Errorf("a definitively-inactive unit must not be restarted on a cluster commit, got %v", *calls)
-	}
+	t.Run("definitively active unchanged family skips restart", func(t *testing.T) {
+		m, calls := testManager(t, map[string]bool{kea4Svc: true}, "")
+		if err := m.ApplyClusterCommit(v4Config("ge-0-0-0")); err != nil {
+			t.Fatalf("initial ApplyClusterCommit: %v", err)
+		}
+		*calls = nil
+		if err := m.ApplyClusterCommit(v4Config("ge-0-0-0")); err != nil {
+			t.Fatalf("unchanged ApplyClusterCommit: %v", err)
+		}
+		if calledWith(*calls, "restart "+kea4Svc) {
+			t.Errorf("definitively-active unchanged family must not restart, got %v", *calls)
+		}
+	})
+
+	t.Run("definitively inactive configured family starts without query error", func(t *testing.T) {
+		m, calls := testManager(t, map[string]bool{}, "")
+		if err := m.ApplyClusterCommit(v4Config("ge-0-0-0")); err != nil {
+			t.Fatalf("ApplyClusterCommit: %v", err)
+		}
+		if !calledWith(*calls, "restart "+kea4Svc) {
+			t.Errorf("definitively-inactive configured family must start (#19385), got %v", *calls)
+		}
+	})
 }

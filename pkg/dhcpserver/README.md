@@ -114,10 +114,15 @@ cached owner resolution per render.
   reconcile pass, which must not block behind a restart still in flight.
   Lock order is `mu` -> `retryMu`; only the tail of `apply` takes both.
 - `ApplyClusterCommit(cfg) error` — `dhcpserver.go`. Cluster-commit
-  reconcile (#1835 F3): always regenerates configs for configured
-  families but restarts only active units whose exact config has not
-  already been loaded successfully; clears unconfigured families like
-  `Apply`. Fail-closed.
+  reconcile (#1835 F3, #19385): callers pass the ownership-filtered desired
+  config (mastered RG interfaces plus local node-local interfaces, or `nil`
+  when nothing survives for a family). Configured families always regenerate
+  configs and start/restart whenever the unit is inactive, failed, uncertain,
+  or active with different config bytes — preserving the active + unchanged-bytes
+  no-restart short-circuit (#10896) and coordinating with queued/in-flight
+  async takeover pre-seeds (#19268). Unconfigured/unowned families (`nil`)
+  are cleared via `clearFamilyLocked` so non-owner standby nodes stay
+  stopped. Fail-closed.
 - `ApplyWithLeaseAuthority` and `ApplyClusterCommitWithLeaseAuthority` — `dhcpserver.go`. Synchronous commit variants used by the daemon to bind each lease-authority generation to the exact family apply result. A family is marked `Applied` only after its config generation/reconcile branch succeeds; a failure publishes an unapplied proof (Served preserved, Applied=false) instead of leaving the prior generation authoritative.
 - `Clear()` — `dhcpserver.go`. Stops both Kea units if systemd
   reports them active and removes config files. Void signature for
@@ -1209,11 +1214,16 @@ adds `github.com/miekg/dns` (DNS UPDATE construction + TSIG signing).
   unconditionally on every config apply and surfaces its error
   through the commit (fail-closed); the boot path logs the error and
   continues, so an unavailable Kea binary cannot brick daemon boot.
-  In cluster mode the commit path calls `ApplyClusterCommit`
-  (#1835 F3) with the master-RG-filtered config: configs are always
-  regenerated, but an active unit restarts only when its config has
-  changed or has not been successfully loaded before — also fail-closed.
-  VRRP MASTER/BACKUP transitions own start/stop via `ApplyAsync`.
+  In cluster mode the commit path calls `ApplyClusterCommitWithLeaseAuthority`
+  (#1835 F3, #19385) with the ownership-filtered config
+  (`desiredClusterDHCPConfigWithMasters`): surviving families always
+  regenerate configs and start/restart when inactive, failed, uncertain, or
+  changed, while active units with identical already-loaded bytes skip
+  restart (#10896) and unowned (`nil`) families are cleared via
+  `clearFamilyLocked` so non-owner standby nodes stay stopped — also
+  fail-closed and ordered after any queued/in-flight async takeover pre-seed
+  (#19268). VRRP / direct-VIP ownership transitions still drive async
+  reconciles via `ApplyAsync`.
 - **Failed applies had no converger (#6535).** In cluster mode every
   Kea driver is an EDGE: `applyRethServicesForRG` /
   `clearRethServicesForRG` run only under `if tr.Changed`,
