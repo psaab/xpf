@@ -46,6 +46,7 @@ pub(super) struct WorkerLoopSetup {
     pub(super) conntrack_v4_fd: c_int,
     pub(super) conntrack_v6_fd: c_int,
     pub(super) last_cos_status_ns: u64,
+    pub(super) cos_sojourn_peaks: WorkerCoSSojournPeakState,
     // #6245: EXPLICIT per-slot terminal binding-setup failures (private
     // bind, or a shared-group bind whose private fallback also failed).
     // Pre-#6245 these were recorded ONLY by leaving the failed slot out of
@@ -78,7 +79,7 @@ pub(super) fn worker_loop_setup(
     shared_cos_queue_vtime_floors: &ArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>,
     shared_mirror_targets: &ArcSwap<MirrorTargetMap>,
     poll_mode: crate::PollMode,
-    cos_status: &ArcSwap<Vec<crate::protocol::CoSInterfaceStatus>>,
+    cos_status: &WorkerCoSStatusSlot,
     runtime_atomics: &crate::afxdp::worker_runtime::WorkerRuntimeAtomics,
     cold_path_atomics: &crate::afxdp::cold_path_hist::WorkerColdPathAtomics,
     // #18550: the coordinator's RG activation epochs, for the session table's
@@ -292,11 +293,14 @@ pub(super) fn worker_loop_setup(
         .map(|binding| binding.bpf_maps.conntrack_v6_fd)
         .unwrap_or(-1);
     let last_cos_status_ns = monotonic_nanos();
-    cos_status.store(Arc::new(build_worker_cos_statuses(
+    let mut cos_sojourn_peaks = WorkerCoSSojournPeakState::default();
+    publish_worker_cos_statuses(
         &mut bindings,
         forwarding.as_ref(),
         last_cos_status_ns,
-    )));
+        cos_status,
+        &mut cos_sojourn_peaks,
+    );
     runtime_atomics.set_tid(current_tid());
     // #6245: stable ordering for the startup report — failures by slot,
     // recovered fallbacks by group — so the surfaced diagnostic is
@@ -323,6 +327,7 @@ pub(super) fn worker_loop_setup(
         conntrack_v4_fd,
         conntrack_v6_fd,
         last_cos_status_ns,
+        cos_sojourn_peaks,
         binding_failures,
         recovered_fallbacks,
     }
@@ -393,7 +398,7 @@ mod worker_setup_harness {
             let queue_leases = ArcSwap::from_pointee(BTreeMap::new());
             let queue_vtime_floors = ArcSwap::from_pointee(BTreeMap::new());
             let mirror_targets = ArcSwap::from_pointee(MirrorTargetMap::default());
-            let cos_status = ArcSwap::from_pointee(Vec::new());
+            let cos_status = WorkerCoSStatusSlot::new();
             let runtime_atomics = crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new();
             let cold_path_atomics = crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new();
             let rg_epochs: Arc<[AtomicU32; MAX_RG_EPOCHS]> =

@@ -149,7 +149,7 @@ impl super::Coordinator {
             heartbeat: std::sync::Arc::new(AtomicU64::new(0)),
             commands: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             session_export_ack: std::sync::Arc::new(AtomicU64::new(0)),
-            cos_status: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: std::sync::Arc::new(
                 crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new(),
             ),

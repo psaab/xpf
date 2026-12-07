@@ -72,7 +72,9 @@ mod interface_row;
 mod queue_row;
 mod status;
 
-pub(in crate::afxdp::worker) use status::build_worker_cos_statuses;
+#[cfg(test)]
+pub(in crate::afxdp) use status::publish_built_worker_cos_statuses;
+pub(in crate::afxdp::worker) use status::publish_worker_cos_statuses;
 
 // Test-only re-export of the orchestrator entry. Tests live in the
 // sibling `tests.rs` submodule (post-#1349 layout) and use the
@@ -80,7 +82,7 @@ pub(in crate::afxdp::worker) use status::build_worker_cos_statuses;
 // require modifying every test call site. Keeping the re-export
 // preserves the test bodies as pure-code-motion.
 #[cfg(test)]
-pub(in crate::afxdp::worker) use status::build_worker_cos_statuses_from_maps;
+pub(in crate::afxdp) use status::build_worker_cos_statuses_from_maps;
 
 pub(super) fn build_worker_cos_owner_live_by_tx_ifindex<I>(
     bindings: I,

@@ -20,6 +20,7 @@ forwarding / tx / runtime sub-modules use `pub(in crate::afxdp)` globs.
 | File | Purpose |
 |------|---------|
 | `cos.rs` | CoS shaper / queue / flow-fair / runtime types (`CoSInterfaceRuntime`, `CoSQueueRuntime`, `CoSPendingTxItem`, `FlowFairState`, `WorkerCoSQueueFastPath`, etc.). Issue 68.1 split. |
+| `cos_status_slot.rs` | Lock-free consumer-acknowledged per-worker CoS status snapshot slot (`WorkerCoSStatusSlot`, `WorkerCoSStatusSnapshot`) and bounded worker-local sojourn window-peak tracker (`WorkerCoSSojournPeakState`) (#19470). |
 | `forwarding/binding.rs` | `BindingIdentity`, `WorkerBindingLookup`. |
 | `forwarding/disposition.rs` | `ForwardingDisposition`, `RouteIdentity`, `ForwardingLookupResult`, `ForwardingResolution`. |
 | `forwarding/fabric.rs` | `FabricLink`, `FabricSkipReason`, `FabricLinkSkip`. |

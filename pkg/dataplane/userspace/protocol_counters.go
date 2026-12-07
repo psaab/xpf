@@ -245,9 +245,11 @@ type CoSQueueStatus struct {
 	// metric: the minimum sojourn over the last 1-2 100 ms windows
 	// (CoDel's standing-queue estimator); it reads 0 when the queue
 	// has not popped for >= 2 windows at snapshot time. SojournPeakNS
-	// is the lifetime maximum; SojournWindowPeakNS (#19024) is the
-	// maximum since the previous status publish (reset at publish so a
-	// historical high-water mark cannot mask later smaller spikes);
+	// is the lifetime maximum; SojournWindowPeakNS (#19024, #19470) is
+	// the maximum since the previous coordinator status read (retained
+	// across unread 100 ms worker publishes until acknowledged, and held
+	// in a 60 s rolling window by Manager across 1 Hz status polls so
+	// slower Prometheus scrapes and CLI reads do not miss spikes);
 	// SojournEwmaNS is a shift-add EWMA (alpha = 1/8) over pops.
 	SojournEwmaNS        uint64 `json:"sojourn_ewma_ns,omitempty"`
 	SojournPeakNS        uint64 `json:"sojourn_peak_ns,omitempty"`

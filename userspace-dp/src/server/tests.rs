@@ -12639,3 +12639,124 @@ fn validate_socket_paths_19556_sun_len_and_collisions() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// #19470 R1 BLOCKER regression: internal `project_status()`, `write_state()`,
+// `SuppressStatus: true` probes (`SessionDeltaLossProbe`), non-status RPCs
+// (`ping`, `update_fabrics`), and `consume_cos_sojourn_window: false` status
+// RPCs MUST remain pure peek-only and NEVER advance worker `acked_publish_seq`.
+// Only a control response with `!suppress_status && consume_cos_sojourn_window`
+// consumes and acknowledges the spike once (and its post-flush `write_state()`
+// must not disturb the already-serialized response).
+#[test]
+fn control_request_cos_sojourn_window_consume_semantics_19470() {
+    use crate::protocol::{CoSInterfaceStatus, CoSQueueStatus, SessionDeltaLossProbeRequest};
+
+    let state = new_state(ProcessStatus {
+        pid: 19470,
+        ..Default::default()
+    });
+    let acked_seq = {
+        let mut guard = state.lock().expect("state");
+        guard.afxdp.register_cos_sojourn_worker_for_test(
+            0,
+            vec![CoSInterfaceStatus {
+                ifindex: 80,
+                interface_name: "reth0.80".into(),
+                worker_instances: 1,
+                queues: vec![CoSQueueStatus {
+                    queue_id: 4,
+                    worker_instances: 1,
+                    sojourn_peak_ns: 55_000_000,
+                    sojourn_window_peak_ns: 55_000_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        )
+    };
+
+    // 1. Repeated internal project_status() calls stay peek-only.
+    for step in 0..2 {
+        let mut guard = state.lock().expect("state");
+        project_status(&mut guard);
+        assert_eq!(
+            guard.status.cos_interfaces[0].queues[0].sojourn_window_peak_ns, 55_000_000,
+            "project_status call #{step} must see unacked peak",
+        );
+        assert_eq!(
+            acked_seq(),
+            0,
+            "project_status call #{step} must NOT advance acked_publish_seq",
+        );
+    }
+
+    // 2. write_state() persistence stays peek-only.
+    let tmp_state =
+        std::env::temp_dir().join(format!("xpf-19470-state-{}.json", std::process::id()));
+    let tmp_state_str = tmp_state.to_string_lossy().to_string();
+    write_state(&tmp_state_str, &state).expect("write_state");
+    let _ = std::fs::remove_file(&tmp_state);
+    assert_eq!(acked_seq(), 0, "write_state must NOT consume sojourn peak");
+
+    // 3. SuppressStatus=true SessionDeltaLossProbe stays peek-only.
+    let mut probe_req = req("status");
+    probe_req.suppress_status = true;
+    probe_req.consume_cos_sojourn_window = true;
+    probe_req.session_delta_loss_probe = Some(SessionDeltaLossProbeRequest::default());
+    let probe_resp = run_request(state.clone(), probe_req);
+    assert!(probe_resp.ok, "probe failed: {}", probe_resp.error);
+    assert!(probe_resp.status.is_none());
+    assert_eq!(
+        acked_seq(),
+        0,
+        "suppress_status=true probe must NOT advance acked_publish_seq",
+    );
+
+    // 4. Non-status RPCs (ping, update_fabrics) and non-consuming status RPC
+    // stay peek-only and still expose the unacked spike.
+    for verb in ["ping", "update_fabrics", "status"] {
+        let mut r = req(verb);
+        if verb == "update_fabrics" {
+            r.fabrics = Some(Vec::new());
+        }
+        let resp = run_request(state.clone(), r);
+        assert!(resp.ok, "{verb} failed: {}", resp.error);
+        let st = resp.status.expect("status attached");
+        assert_eq!(
+            st.cos_interfaces[0].queues[0].sojourn_window_peak_ns, 55_000_000,
+            "{verb} peek must still see 55 ms",
+        );
+        assert_eq!(
+            acked_seq(),
+            0,
+            "{verb} with consume_cos_sojourn_window=false must NOT consume peak",
+        );
+    }
+
+    // 5. Explicit consuming status RPC consumes ONCE and returns 55 ms in the
+    // serialized response (even though "status" runs write_state() after flush).
+    let mut consume_req = req("status");
+    consume_req.consume_cos_sojourn_window = true;
+    let resp1 = run_request(state.clone(), consume_req.clone());
+    assert!(resp1.ok, "consuming status #1 failed: {}", resp1.error);
+    let st1 = resp1.status.expect("status #1 attached");
+    assert_eq!(
+        st1.cos_interfaces[0].queues[0].sojourn_window_peak_ns, 55_000_000,
+        "first consuming status RPC must deliver the 55 ms spike",
+    );
+    assert_eq!(
+        acked_seq(),
+        1,
+        "first consuming status RPC must advance acked_publish_seq to 1",
+    );
+
+    // 6. Second consuming status RPC with no new worker publish returns 0.
+    let resp2 = run_request(state, consume_req);
+    assert!(resp2.ok, "consuming status #2 failed: {}", resp2.error);
+    let st2 = resp2.status.expect("status #2 attached");
+    assert_eq!(
+        st2.cos_interfaces[0].queues[0].sojourn_window_peak_ns, 0,
+        "second consuming status RPC without new spike must return 0",
+    );
+    assert_eq!(st2.cos_interfaces[0].queues[0].sojourn_peak_ns, 55_000_000);
+}

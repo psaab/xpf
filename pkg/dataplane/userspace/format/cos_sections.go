@@ -185,13 +185,13 @@ func writeCoSQueueDetail(b *strings.Builder, queue cosQueueView) {
 		queue.admissionBufferDrops,
 		queue.admissionEcnMarked,
 	)
-	// #1829 Phase 1 / #19024: dequeue-time sojourn line, shown once
-	// the queue has recorded at least one sample. win_min is
+	// #1829 Phase 1 / #19024 / #19470: dequeue-time sojourn line, shown
+	// once the queue has recorded at least one sample. win_min is
 	// the windowed (100 ms two-bucket) MINIMUM — the
 	// standing-queue gate metric; 0 means "no standing queue
 	// in the last ~2 windows". peak is the lifetime high-water
-	// mark; win_peak is the peak since the previous status
-	// publish (reset at publish).
+	// mark; win_peak is the rolling-window peak (retained across unread
+	// worker publishes and held over the 60 s daemon status window).
 	if queue.sojournPeakNS > 0 || queue.sojournWindowPeakNS > 0 {
 		fmt.Fprintf(b, "           Sojourn: win_min=%s  ewma=%s  peak=%s  win_peak=%s\n",
 			formatSojournNS(queue.sojournWindowedMinNS),

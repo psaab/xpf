@@ -142,7 +142,7 @@ fn a_materialize_after_a_policy_batch_worker_delete_does_not_outlive_the_batch()
             heartbeat: Arc::new(AtomicU64::new(0)),
             commands: Arc::clone(&commands),
             session_export_ack: Arc::new(AtomicU64::new(0)),
-            cos_status: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(
                 crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new(),
             ),

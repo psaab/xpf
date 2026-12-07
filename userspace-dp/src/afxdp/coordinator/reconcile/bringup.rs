@@ -947,7 +947,7 @@ fn spawn_workers(
         let heartbeat = Arc::new(AtomicU64::new(monotonic_nanos()));
         let session_export_ack = Arc::new(AtomicU64::new(0));
         let export_buffer = Arc::new(crate::afxdp::binding_state::ExportBufferState::new());
-        let cos_status = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let cos_status = Arc::new(WorkerCoSStatusSlot::new());
         // #12192: the queue map is built from the same `workers` map this
         // loop iterates (`replay_preserved_sessions` keys it by worker id),
         // so every spawned worker has a generation queue. A missing entry

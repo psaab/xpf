@@ -365,7 +365,7 @@ impl Coordinator {
                 heartbeat: Arc::new(AtomicU64::new(0)),
                 commands: commands.clone(),
                 session_export_ack: Arc::new(AtomicU64::new(0)),
-                cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+                cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
                 runtime_atomics: Arc::new(
                     crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new(),
                 ),
@@ -390,6 +390,37 @@ impl Coordinator {
                     .count()
             })
         })
+    }
+
+    /// #19470 test seam: register a synthetic worker holding one published
+    /// CoS status snapshot and return a reader of its `acked_publish_seq` so
+    /// server-handler tests can prove peek-only vs consuming RPC semantics.
+    pub(crate) fn register_cos_sojourn_worker_for_test(
+        &mut self,
+        worker_id: u32,
+        statuses: Vec<crate::protocol::CoSInterfaceStatus>,
+    ) -> Box<dyn Fn() -> u64> {
+        let slot = Arc::new(crate::afxdp::WorkerCoSStatusSlot::new());
+        let mut peaks = crate::afxdp::WorkerCoSSojournPeakState::default();
+        crate::afxdp::worker::publish_built_worker_cos_statuses(statuses, &slot, &mut peaks);
+        self.workers.register(
+            worker_id,
+            WorkerRuntimeRecord::for_test(WorkerHandle {
+                stop: Arc::new(AtomicBool::new(false)),
+                heartbeat: Arc::new(AtomicU64::new(0)),
+                commands: Arc::new(Mutex::new(VecDeque::new())),
+                session_export_ack: Arc::new(AtomicU64::new(0)),
+                cos_status: slot.clone(),
+                runtime_atomics: Arc::new(
+                    crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new(),
+                ),
+                cold_path_atomics: Arc::new(
+                    crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new(),
+                ),
+            }),
+            None,
+        );
+        Box::new(move || slot.acked_publish_seq())
     }
 
     /// #9629 test seam: store an HA lease for one RG with an explicit
@@ -4898,6 +4929,214 @@ fn aggregate_cos_statuses_max_merges_sojourn_across_worker_snapshots() {
     }
 }
 
+// #19470: end-to-end worker-publish <-> coordinator-read acceptance test for
+// consumer-acknowledged `sojourn_window_peak_ns`. Records a sojourn spike,
+// runs >=2 worker `build_worker_cos_statuses_from_maps` publishes into the
+// worker's `WorkerCoSStatusSlot` (`ArcSwap`), then performs real
+// `Coordinator::cos_statuses_and_active_flow_counts` reads and proves:
+//   1. the spike survives >=2 unread worker publishes until the first
+//      coordinator read;
+//   2. the next coordinator read without new spikes resets to 0 — BOTH on an
+//      immediate back-to-back read (before the next 100 ms worker publish) AND
+//      after a subsequent quiet worker publish;
+//   3. a later smaller spike survives >=2 unread publishes and surfaces beside
+//      the unchanged monotonic lifetime `sojourn_peak_ns`;
+//   4. across two workers, a stale already-consumed worker snapshot never
+//      masks or inflates a sibling worker's fresh smaller spike.
+#[test]
+fn cos_statuses_retains_sojourn_window_peak_across_worker_publishes_until_read_19470() {
+    use crate::afxdp::tx::test_support::test_cos_runtime_with_queues;
+    use crate::afxdp::types::{
+        COS_SOJOURN_WINDOW_NS, CoSQueueConfig, EqualFlowTargetPolicy, FastMap, ForwardingState,
+        WorkerCoSSojournPeakState, WorkerCoSStatusSlot,
+    };
+    use crate::afxdp::worker::{
+        build_worker_cos_statuses_from_maps, publish_built_worker_cos_statuses,
+    };
+
+    let mut forwarding = ForwardingState::default();
+    forwarding
+        .ifindex_to_config_name
+        .insert(80, "reth0.80".to_string());
+
+    let exact_queue = || CoSQueueConfig {
+        queue_id: 4,
+        forwarding_class: "iperf-a".into(),
+        priority: 5,
+        transmit_rate_bytes: 125_000_000,
+        guarantee_enabled: true,
+        exact: true,
+        surplus_sharing: false,
+        equal_flow_enforcement: false,
+        equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+        surplus_weight: 1,
+        buffer_bytes: 4_000_000,
+        dscp_rewrite: None,
+        codel_target_ns: 0,
+    };
+
+    let mut coord = Coordinator::new();
+    let slot_w0 = Arc::new(WorkerCoSStatusSlot::new());
+    let slot_w1 = Arc::new(WorkerCoSStatusSlot::new());
+    let rt_w0 = Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new());
+    let rt_w1 = Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new());
+    for (worker_id, slot, rt) in [
+        (0u32, slot_w0.clone(), rt_w0.clone()),
+        (1u32, slot_w1.clone(), rt_w1.clone()),
+    ] {
+        coord.workers.register(
+            worker_id,
+            WorkerRuntimeRecord::for_test(WorkerHandle {
+                stop: Arc::new(AtomicBool::new(false)),
+                heartbeat: Arc::new(AtomicU64::new(0)),
+                commands: Arc::new(Mutex::new(VecDeque::new())),
+                session_export_ack: Arc::new(AtomicU64::new(0)),
+                cos_status: slot,
+                runtime_atomics: rt,
+                cold_path_atomics: Arc::new(
+                    crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new(),
+                ),
+            }),
+            None,
+        );
+    }
+
+    let mut map_w0 = FastMap::default();
+    map_w0.insert(
+        80,
+        test_cos_runtime_with_queues(25_000_000_000 / 8, vec![exact_queue()]),
+    );
+    let mut map_w1 = FastMap::default();
+    map_w1.insert(
+        80,
+        test_cos_runtime_with_queues(25_000_000_000 / 8, vec![exact_queue()]),
+    );
+    let mut peaks_w0 = WorkerCoSSojournPeakState::default();
+    let mut peaks_w1 = WorkerCoSSojournPeakState::default();
+
+    let base = 200 * COS_SOJOURN_WINDOW_NS;
+    // Record a 42 ms spike on worker 0 and a smaller 18 ms spike on worker 1.
+    map_w0.get_mut(&80).unwrap().queues[0]
+        .telemetry
+        .sojourn
+        .record(base - 42_000_000, base);
+    map_w1.get_mut(&80).unwrap().queues[0]
+        .telemetry
+        .sojourn
+        .record(base - 18_000_000, base);
+
+    // Run 3 worker publishes (100 ms cadence) on both workers with NO
+    // coordinator read in between; publishes 2 and 3 have zero new spikes.
+    for step in 0..3u64 {
+        let now_ns = base + step * COS_SOJOURN_WINDOW_NS;
+        let built0 =
+            build_worker_cos_statuses_from_maps([(&mut map_w0, None)], &forwarding, now_ns);
+        publish_built_worker_cos_statuses(built0, &slot_w0, &mut peaks_w0);
+        let built1 =
+            build_worker_cos_statuses_from_maps([(&mut map_w1, None)], &forwarding, now_ns);
+        publish_built_worker_cos_statuses(built1, &slot_w1, &mut peaks_w1);
+    }
+
+    // Pure peek-only reads MUST observe 42 ms WITHOUT advancing acked_publish_seq.
+    for peek_idx in 0..2 {
+        let (peeked, _, _) = coord.cos_statuses_and_active_flow_counts();
+        assert_eq!(
+            peeked[0].queues[0].sojourn_window_peak_ns, 42_000_000,
+            "peek #{peek_idx} must observe unacked spike without consuming it",
+        );
+        assert_eq!(slot_w0.acked_publish_seq(), 0);
+        assert_eq!(slot_w1.acked_publish_seq(), 0);
+    }
+
+    // Coordinator Consuming Read #1: must observe the 42 ms spike retained
+    // across all 3 unread worker publishes and advance acked_publish_seq.
+    let (statuses1, _, _) = coord.cos_statuses_and_active_flow_counts_consuming();
+    assert_eq!(statuses1.len(), 1);
+    let q1 = &statuses1[0].queues[0];
+    assert_eq!(
+        q1.sojourn_window_peak_ns, 42_000_000,
+        "coordinator read #1 must observe spike retained across >=2 unread worker publishes",
+    );
+    assert_eq!(q1.sojourn_peak_ns, 42_000_000);
+
+    // Coordinator Consuming Read #2 immediately (before any new worker
+    // publish): must reset window peak to 0 while preserving lifetime peak.
+    let (statuses2, _, _) = coord.cos_statuses_and_active_flow_counts_consuming();
+    let q2 = &statuses2[0].queues[0];
+    assert_eq!(
+        q2.sojourn_window_peak_ns, 0,
+        "immediate back-to-back coordinator read without new spikes must read 0",
+    );
+    assert_eq!(q2.sojourn_peak_ns, 42_000_000);
+
+    // Claim #4 (non-tautological): WITHOUT publishing a quiet snapshot on
+    // worker 0 — so slot_w0 STILL holds its already-consumed 42 ms spike —
+    // record a fresh smaller 7 ms spike ONLY on worker 1 and publish twice on
+    // worker 1. Consuming Read #3 must mask worker 0's stale 42 ms and return
+    // worker 1's fresh 7 ms (preserving lifetime 42 ms).
+    assert_eq!(
+        slot_w0.load_snapshot_for_test().statuses[0].queues[0].sojourn_window_peak_ns,
+        42_000_000,
+        "vacuity guard: worker 0's slot must still carry stale 42 ms before read #3",
+    );
+    let t4 = base + 3 * COS_SOJOURN_WINDOW_NS;
+    map_w1.get_mut(&80).unwrap().queues[0]
+        .telemetry
+        .sojourn
+        .record(t4 - 7_000_000, t4);
+    for step in 0..2u64 {
+        let now_ns = t4 + step * COS_SOJOURN_WINDOW_NS;
+        let built1 =
+            build_worker_cos_statuses_from_maps([(&mut map_w1, None)], &forwarding, now_ns);
+        publish_built_worker_cos_statuses(built1, &slot_w1, &mut peaks_w1);
+    }
+    let (statuses3, _, _) = coord.cos_statuses_and_active_flow_counts_consuming();
+    let q3 = &statuses3[0].queues[0];
+    assert_eq!(
+        q3.sojourn_window_peak_ns, 7_000_000,
+        "stale already-consumed 42 ms on worker 0 must be masked so worker 1's fresh 7 ms surfaces",
+    );
+    assert_eq!(q3.sojourn_peak_ns, 42_000_000);
+
+    // Quiet worker publish on both workers, followed by Consuming Read #4:
+    // both workers acknowledge prior reads and publish 0; coordinator reads 0.
+    let t5 = base + 5 * COS_SOJOURN_WINDOW_NS;
+    let built0 = build_worker_cos_statuses_from_maps([(&mut map_w0, None)], &forwarding, t5);
+    publish_built_worker_cos_statuses(built0, &slot_w0, &mut peaks_w0);
+    let built1 = build_worker_cos_statuses_from_maps([(&mut map_w1, None)], &forwarding, t5);
+    publish_built_worker_cos_statuses(built1, &slot_w1, &mut peaks_w1);
+    let (statuses4, _, _) = coord.cos_statuses_and_active_flow_counts_consuming();
+    assert_eq!(
+        statuses4[0].queues[0].sojourn_window_peak_ns, 0,
+        "post-ack quiet publish followed by coordinator read must remain 0",
+    );
+    assert_eq!(statuses4[0].queues[0].sojourn_peak_ns, 42_000_000);
+
+    // #19025 dead-worker final-peak pin (Seat 3 MINOR #4): worker 0 records a
+    // final 29 ms spike, publishes its teardown snapshot, and marks dead (no
+    // further publishes). Consuming Read #5 observes the 29 ms final peak once
+    // and Consuming Read #6 masks it to 0.
+    let t6 = base + 6 * COS_SOJOURN_WINDOW_NS;
+    map_w0.get_mut(&80).unwrap().queues[0]
+        .telemetry
+        .sojourn
+        .record(t6 - 29_000_000, t6);
+    let built0_final = build_worker_cos_statuses_from_maps([(&mut map_w0, None)], &forwarding, t6);
+    publish_built_worker_cos_statuses(built0_final, &slot_w0, &mut peaks_w0);
+    rt_w0.dead.store(true, Ordering::Release);
+    let (statuses5, _, _) = coord.cos_statuses_and_active_flow_counts_consuming();
+    assert_eq!(
+        statuses5[0].queues[0].sojourn_window_peak_ns, 29_000_000,
+        "dead worker's final published sojourn spike must still surface on consuming read",
+    );
+    let (statuses6, _, _) = coord.cos_statuses_and_active_flow_counts_consuming();
+    assert_eq!(
+        statuses6[0].queues[0].sojourn_window_peak_ns, 0,
+        "subsequent consuming read after dead worker's final peak must reset to 0",
+    );
+    assert_eq!(statuses6[0].queues[0].sojourn_peak_ns, 42_000_000);
+}
+
 // ---------------------------------------------------------------------
 // #1866 — WG control-thread teardown / lifecycle regression suite.
 //
@@ -6404,7 +6643,7 @@ fn gre1881_fake_worker_handle() -> WorkerHandle {
         heartbeat: Arc::new(AtomicU64::new(0)),
         commands: Arc::new(Mutex::new(VecDeque::new())),
         session_export_ack: Arc::new(AtomicU64::new(0)),
-        cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+        cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
         cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
     }

@@ -153,7 +153,7 @@ fn seeded_worker(coord: &mut Coordinator, worker_id: u32) -> Arc<WorkerRuntimeAt
         heartbeat: Arc::new(AtomicU64::new(0)),
         commands: Arc::new(Mutex::new(VecDeque::new())),
         session_export_ack: Arc::new(AtomicU64::new(0)),
-        cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+        cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(WorkerRuntimeAtomics::new()),
         cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
     };
@@ -481,7 +481,7 @@ fn worker_runtime_status_binds_the_cold_path_scalars_6961() {
         heartbeat: Arc::new(AtomicU64::new(0)),
         commands: Arc::new(Mutex::new(VecDeque::new())),
         session_export_ack: Arc::new(AtomicU64::new(0)),
-        cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+        cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(WorkerRuntimeAtomics::new()),
         cold_path_atomics: Arc::new(WorkerColdPathAtomics::new()),
     };

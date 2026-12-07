@@ -285,14 +285,15 @@ pub(super) fn accumulate_queue_row(
                 .waterfill_counters
                 .phase1_selected_no_progress,
         );
-    // #1829 Phase 1 / #19024: sojourn telemetry, MAX-merged across worker
-    // instances (NOT summed — each instance measures its own queue
+    // #1829 Phase 1 / #19024 / #19470: sojourn telemetry, MAX-merged across
+    // worker instances (NOT summed — each instance measures its own queue
     // runtime's delay; the row reports the worst instance, matching
     // the gate semantics documented on `protocol::CoSQueueStatus`).
-    // `take_window_peak()` snapshots-and-resets the publish-window peak
-    // on the owner worker thread so each publish captures only spikes
-    // since the previous publish while `sojourn_peak_ns` retains the
-    // lifetime high-water mark.
+    // `take_window_peak()` extracts the worker-local delta since the previous
+    // snapshot build; `publish_worker_cos_statuses` folds that delta with any
+    // unacknowledged prior publishes in `WorkerCoSSojournPeakState` so 100 ms
+    // worker ticks never overwrite unread spikes before the coordinator reads.
+    // `sojourn_peak_ns` retains the lifetime high-water mark.
     // The windowed-min export is evaluated against the snapshot
     // pass's `now_ns` so a queue that stopped popping >= 2 windows
     // ago reads 0 here rather than freezing its last busy reading.

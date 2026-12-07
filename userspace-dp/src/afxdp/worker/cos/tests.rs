@@ -2953,3 +2953,313 @@ fn build_worker_cos_statuses_max_merges_sojourn_with_staleness() {
         "a queue idle for >= 2 windows must not report a standing queue",
     );
 }
+
+// #19470: consumer-acknowledged sojourn_window_peak_ns retention on the
+// worker publish path. Proves that multiple unread 100 ms worker publishes
+// retain the peak until the coordinator advances acked_publish_seq, that a
+// concurrent smaller spike in publish N+1 survives an ack of publish N, and
+// that per-queue tracking remains bounded under adversarial unacked streaks
+// and prunes vanished interfaces.
+#[test]
+fn publish_worker_cos_statuses_retains_window_peak_across_unread_publishes_19470() {
+    use crate::afxdp::types::{
+        COS_SOJOURN_WINDOW_NS, MAX_UNACKED_SOJOURN_PEAK_ENTRIES, WorkerCoSSojournPeakState,
+        WorkerCoSStatusSlot,
+    };
+
+    let mut forwarding = ForwardingState::default();
+    forwarding
+        .ifindex_to_config_name
+        .insert(80, "reth0.80".to_string());
+
+    let exact_queue = || CoSQueueConfig {
+        queue_id: 4,
+        forwarding_class: "iperf-a".into(),
+        priority: 5,
+        transmit_rate_bytes: 125_000_000,
+        guarantee_enabled: true,
+        exact: true,
+        surplus_sharing: false,
+        equal_flow_enforcement: false,
+        equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+        surplus_weight: 1,
+        buffer_bytes: 4_000_000,
+        dscp_rewrite: None,
+        codel_target_ns: 0,
+    };
+
+    let base = 200 * COS_SOJOURN_WINDOW_NS;
+    let mut map = FastMap::default();
+    map.insert(
+        80,
+        test_cos_runtime_with_queues(25_000_000_000 / 8, vec![exact_queue()]),
+    );
+
+    let slot = WorkerCoSStatusSlot::new();
+    let mut peak_state = WorkerCoSSojournPeakState::default();
+
+    // Publish 1: record 50 ms spike, publish into ArcSwap slot.
+    map.get_mut(&80).unwrap().queues[0]
+        .telemetry
+        .sojourn
+        .record(base - 50_000_000, base);
+    let built1 = build_worker_cos_statuses_from_maps([(&mut map, None)], &forwarding, base);
+    assert_eq!(
+        map.get(&80).unwrap().queues[0]
+            .telemetry
+            .sojourn
+            .window_peak_ns,
+        0,
+        "worker-local delta resets on snapshot build",
+    );
+    publish_built_worker_cos_statuses(built1, &slot, &mut peak_state);
+    assert_eq!(
+        slot.load_snapshot_for_test().statuses[0].queues[0].sojourn_window_peak_ns,
+        50_000_000,
+    );
+
+    // Publishes 2 & 3 with NO new spikes and NO coordinator read:
+    // snapshot MUST retain 50 ms across unread 100 ms publishes.
+    for step in 1..=2u64 {
+        let built = build_worker_cos_statuses_from_maps(
+            [(&mut map, None)],
+            &forwarding,
+            base + step * COS_SOJOURN_WINDOW_NS,
+        );
+        publish_built_worker_cos_statuses(built, &slot, &mut peak_state);
+        assert_eq!(
+            slot.load_snapshot_for_test().statuses[0].queues[0].sojourn_window_peak_ns,
+            50_000_000,
+            "unread publish {step} must retain 50 ms spike until coordinator reads",
+        );
+    }
+
+    // Publish 4: a larger 80 ms unread spike raises the retained peak to 80 ms.
+    let t4 = base + 3 * COS_SOJOURN_WINDOW_NS;
+    map.get_mut(&80).unwrap().queues[0]
+        .telemetry
+        .sojourn
+        .record(t4 - 80_000_000, t4);
+    let built4 = build_worker_cos_statuses_from_maps([(&mut map, None)], &forwarding, t4);
+    publish_built_worker_cos_statuses(built4, &slot, &mut peak_state);
+    assert_eq!(
+        slot.load_snapshot_for_test().statuses[0].queues[0].sojourn_window_peak_ns,
+        80_000_000,
+    );
+
+    // Coordinator consumes snapshot 4 -> observes 80 ms as fresh.
+    let (snap, fresh) = slot.consume_snapshot();
+    assert!(fresh, "first coordinator consume of seq 4 must be fresh");
+    assert_eq!(snap.publish_seq, 4);
+    assert_eq!(
+        snap.statuses[0].queues[0].sojourn_window_peak_ns,
+        80_000_000
+    );
+
+    // Immediate back-to-back consume before publish 5 -> NOT fresh.
+    let (snap_repeat, fresh_repeat) = slot.consume_snapshot();
+    assert!(
+        !fresh_repeat,
+        "back-to-back consume of already-acked seq 4 must report fresh=false",
+    );
+    assert_eq!(snap_repeat.publish_seq, 4);
+
+    // Publish 5 with no new spikes -> sees acked_seq == 4 and resets to 0
+    // (peak_seq == 0, so consume_snapshot reports fresh=false).
+    let t5 = base + 4 * COS_SOJOURN_WINDOW_NS;
+    let built5 = build_worker_cos_statuses_from_maps([(&mut map, None)], &forwarding, t5);
+    publish_built_worker_cos_statuses(built5, &slot, &mut peak_state);
+    let (snap5, fresh5) = slot.consume_snapshot();
+    assert!(
+        !fresh5,
+        "quiet post-ack publish has peak_seq=0 (fresh=false)"
+    );
+    assert_eq!(snap5.publish_seq, 5);
+    assert_eq!(snap5.peak_seq, 0);
+    assert_eq!(snap5.statuses[0].queues[0].sojourn_window_peak_ns, 0);
+    assert_eq!(snap5.statuses[0].queues[0].sojourn_peak_ns, 80_000_000);
+
+    // Concurrent-race refutation: publish A has 50 ms (seq A), publish B has a
+    // smaller 20 ms spike (seq B) BEFORE coordinator acks seq A. Simulate the
+    // coordinator reading seq A (acking seq A) right after publish B already
+    // loaded acked < A: publish C MUST prune seq A's 50 ms and surface seq B's
+    // 20 ms rather than dropping the smaller spike.
+    let mut race_state = WorkerCoSSojournPeakState::default();
+    let make_row = |peak_ns: u64| {
+        vec![crate::protocol::CoSInterfaceStatus {
+            ifindex: 80,
+            interface_name: "reth0.80".into(),
+            queues: vec![crate::protocol::CoSQueueStatus {
+                queue_id: 4,
+                sojourn_window_peak_ns: peak_ns,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]
+    };
+    let mut s_a = make_row(50_000_000);
+    let (seq_a, peak_seq_a) = race_state.apply_unacked_peaks(0, &mut s_a);
+    assert_eq!(s_a[0].queues[0].sojourn_window_peak_ns, 50_000_000);
+    assert_eq!(peak_seq_a, seq_a);
+    let mut s_b = make_row(20_000_000);
+    let (seq_b, peak_seq_b) = race_state.apply_unacked_peaks(0, &mut s_b);
+    assert_eq!(s_b[0].queues[0].sojourn_window_peak_ns, 50_000_000);
+    assert_eq!(peak_seq_b, seq_b);
+    // Coordinator acked seq_a (it saw 50 ms, NOT 20 ms).
+    let mut s_c = make_row(0);
+    let (seq_c, peak_seq_c) = race_state.apply_unacked_peaks(seq_a, &mut s_c);
+    assert_eq!(
+        s_c[0].queues[0].sojourn_window_peak_ns, 20_000_000,
+        "smaller concurrent spike from seq_b must survive ack of seq_a",
+    );
+    assert_eq!(peak_seq_c, seq_b);
+    // Once coordinator acks seq_c, next quiet publish resets to 0.
+    let mut s_d = make_row(0);
+    let (_seq_d, peak_seq_d) = race_state.apply_unacked_peaks(seq_c, &mut s_d);
+    assert_eq!(s_d[0].queues[0].sojourn_window_peak_ns, 0);
+    assert_eq!(peak_seq_d, 0);
+
+    // Concurrent quiet publish exact-once refutation (Seat 1 MINOR #2):
+    // Publish 1 stores (seq=1, peak_seq=1, 50 ms). Publish 2 is built
+    // concurrently BEFORE coordinator acks seq 1 (no new spike -> seq=2,
+    // peak_seq=1, 50 ms). Coordinator Read 1 consumes seq 1 (acks 1), then
+    // Publish 2 lands in the slot. Coordinator Read 2 sees peak_seq (1) <=
+    // prev_acked (1) -> fresh=false (no double-report!).
+    let race_slot = WorkerCoSStatusSlot::new();
+    let mut exact_once_state = WorkerCoSSojournPeakState::default();
+    let mut q1 = make_row(50_000_000);
+    let (r_seq1, r_peak1) = exact_once_state.apply_unacked_peaks(0, &mut q1);
+    race_slot.store(Arc::new(crate::afxdp::types::WorkerCoSStatusSnapshot {
+        publish_seq: r_seq1,
+        peak_seq: r_peak1,
+        statuses: q1,
+    }));
+    // Quiet Publish 2 built against pre-ack acked_seq == 0.
+    let mut q2 = make_row(0);
+    let (r_seq2, r_peak2) = exact_once_state.apply_unacked_peaks(0, &mut q2);
+    assert_eq!(
+        r_peak2, r_seq1,
+        "quiet re-publish must keep original peak_seq"
+    );
+    // Coordinator Read 1 consumes seq 1.
+    let (rc1, r_fresh1) = race_slot.consume_snapshot();
+    assert!(r_fresh1);
+    assert_eq!(rc1.statuses[0].queues[0].sojourn_window_peak_ns, 50_000_000);
+    // Quiet Publish 2 now stores into slot.
+    race_slot.store(Arc::new(crate::afxdp::types::WorkerCoSStatusSnapshot {
+        publish_seq: r_seq2,
+        peak_seq: r_peak2,
+        statuses: q2,
+    }));
+    // Coordinator Read 2 must suppress already-consumed peak (fresh=false).
+    let (_rc2, r_fresh2) = race_slot.consume_snapshot();
+    assert!(
+        !r_fresh2,
+        "concurrent quiet publish carrying already-acked peak_seq must not double-report",
+    );
+
+    // CoS reload (`cos_changed`) reset (Seat 1 MINOR #3): clear_unacked_peaks
+    // drops retained peaks while preserving monotonic next_publish_seq so
+    // `sojourn_window_peak_ns <= sojourn_peak_ns` holds after reload.
+    let mut reload_state = WorkerCoSSojournPeakState::default();
+    let mut before_reload = make_row(50_000_000);
+    let (seq_before, _) = reload_state.apply_unacked_peaks(0, &mut before_reload);
+    reload_state.clear_unacked_peaks();
+    let mut after_reload = make_row(0);
+    let (seq_after, peak_after) = reload_state.apply_unacked_peaks(0, &mut after_reload);
+    assert!(
+        seq_after > seq_before,
+        "clear_unacked_peaks must preserve monotonic publish_seq",
+    );
+    assert_eq!(after_reload[0].queues[0].sojourn_window_peak_ns, 0);
+    assert_eq!(peak_after, 0);
+
+    // Multi-queue / multi-interface key isolation & partial vanished-queue
+    // sweep (Seat 3 MINOR #4): (80,4), (80,5), (81,4) track independently, and
+    // dropping (80,5) while siblings remain prunes ONLY (80,5).
+    let mut multi = WorkerCoSSojournPeakState::default();
+    let mut multi_rows = vec![
+        crate::protocol::CoSInterfaceStatus {
+            ifindex: 80,
+            interface_name: "reth0.80".into(),
+            queues: vec![
+                crate::protocol::CoSQueueStatus {
+                    queue_id: 4,
+                    sojourn_window_peak_ns: 11_000_000,
+                    ..Default::default()
+                },
+                crate::protocol::CoSQueueStatus {
+                    queue_id: 5,
+                    sojourn_window_peak_ns: 22_000_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        crate::protocol::CoSInterfaceStatus {
+            ifindex: 81,
+            interface_name: "reth0.81".into(),
+            queues: vec![crate::protocol::CoSQueueStatus {
+                queue_id: 4,
+                sojourn_window_peak_ns: 33_000_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ];
+    multi.apply_unacked_peaks(0, &mut multi_rows);
+    assert_eq!(multi.tracked_queue_count(), 3);
+    // Drop (80, 5) while (80, 4) and (81, 4) stay present with quiet deltas.
+    let mut partial_rows = vec![
+        crate::protocol::CoSInterfaceStatus {
+            ifindex: 80,
+            interface_name: "reth0.80".into(),
+            queues: vec![crate::protocol::CoSQueueStatus {
+                queue_id: 4,
+                sojourn_window_peak_ns: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        crate::protocol::CoSInterfaceStatus {
+            ifindex: 81,
+            interface_name: "reth0.81".into(),
+            queues: vec![crate::protocol::CoSQueueStatus {
+                queue_id: 4,
+                sojourn_window_peak_ns: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ];
+    multi.apply_unacked_peaks(0, &mut partial_rows);
+    assert_eq!(partial_rows[0].queues[0].sojourn_window_peak_ns, 11_000_000);
+    assert_eq!(partial_rows[1].queues[0].sojourn_window_peak_ns, 33_000_000);
+    assert_eq!(
+        multi.tracked_queue_count(),
+        2,
+        "partial vanished-queue sweep must prune (80,5) while keeping (80,4) and (81,4)",
+    );
+    assert_eq!(multi.queue_entry_count(80, 5), 0);
+
+    // Bounded memory + vanished interface pruning: feed >40 strictly
+    // decreasing spikes with zero acks and confirm deque stays capped while
+    // retaining the true maximum, then drop the interface and confirm pruning.
+    let mut bounded = WorkerCoSSojournPeakState::default();
+    for i in 0..(MAX_UNACKED_SOJOURN_PEAK_ENTRIES as u64 + 12) {
+        let mut row = make_row(100_000_000 - i * 1_000_000);
+        bounded.apply_unacked_peaks(0, &mut row);
+        assert_eq!(row[0].queues[0].sojourn_window_peak_ns, 100_000_000);
+        assert!(
+            bounded.queue_entry_count(80, 4) <= MAX_UNACKED_SOJOURN_PEAK_ENTRIES,
+            "unacked peak deque must stay bounded at MAX_UNACKED_SOJOURN_PEAK_ENTRIES",
+        );
+    }
+    let mut empty: Vec<crate::protocol::CoSInterfaceStatus> = Vec::new();
+    bounded.apply_unacked_peaks(0, &mut empty);
+    assert_eq!(
+        bounded.tracked_queue_count(),
+        0,
+        "vanished interface/queue must be pruned from worker peak state",
+    );
+}

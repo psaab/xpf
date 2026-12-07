@@ -402,7 +402,14 @@ type Manager struct {
 	// repeated sequence means the sampler re-read the same cached sample.
 	// Guarded by m.mu, like lastStatus itself.
 	lastStatusSeq uint64
-	lastSnapshot  *ConfigSnapshot
+	// cosSojournWindow retains a bounded 60 s rolling max of per-queue
+	// SojournWindowPeakNS across 1 Hz helper status polls so slower Prometheus
+	// scrapes and CLI reads do not lose spikes to quiet intervening polls
+	// (#19470). Guarded by m.mu.
+	cosSojournWindow cosSojournWindowTracker
+	// nowFn optionally overrides time.Now in package tests. Guarded by m.mu.
+	nowFn        func() time.Time
+	lastSnapshot *ConfigSnapshot
 	// policySchedulerVersion identifies successful scheduled-policy snapshot
 	// publications; unchanged scheduler ticks refresh its dataplane lease.
 	policySchedulerVersion     uint64

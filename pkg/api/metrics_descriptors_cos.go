@@ -192,7 +192,7 @@ func (c *xpfCollector) initCoSDescriptors() {
 	)
 	c.cosSojournWindowPeakNS = prometheus.NewDesc(
 		"xpf_userspace_cos_sojourn_window_peak_ns",
-		"Maximum per-packet queue sojourn observed since the previous status publish on this CoS queue (reset at each worker status publish), ns, MAX-merged across workers (#19024).",
+		"Rolling-window (60 s) maximum per-packet queue sojourn on this CoS queue, consumer-acknowledged across 100 ms worker publishes and retained across 1 Hz status polls, ns, MAX-merged across workers (#19024, #19470).",
 		[]string{"ifindex", "queue_id"}, nil,
 	)
 	c.cosSojournWindowedMinNS = prometheus.NewDesc(

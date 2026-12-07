@@ -167,6 +167,7 @@ impl super::Coordinator {
 // it in isolation. `Coordinator::cos_statuses` reads per-worker
 // snapshots from `worker.cos_status` (built by
 // `build_worker_cos_statuses` on the worker side) and sums them here.
+#[cfg(test)]
 pub(super) fn aggregate_cos_statuses_across_workers<S>(
     worker_snapshots: &[S],
     owner_by_queue: &BTreeMap<(i32, u8), u32>,
@@ -174,6 +175,25 @@ pub(super) fn aggregate_cos_statuses_across_workers<S>(
 where
     S: std::borrow::Borrow<Vec<crate::protocol::CoSInterfaceStatus>>,
 {
+    let slices: Vec<(&[crate::protocol::CoSInterfaceStatus], bool)> = worker_snapshots
+        .iter()
+        .map(|snapshot| (snapshot.borrow().as_slice(), true))
+        .collect();
+    aggregate_cos_statuses_across_workers_with_freshness(&slices, owner_by_queue)
+}
+
+/// #19470: cross-worker CoS status aggregation with per-worker
+/// `sojourn_window_peak_ns` freshness gating. Each tuple carries the worker's
+/// latest snapshot and whether this coordinator read was the first to consume
+/// that snapshot's `publish_seq`. Lifetime/current fields always aggregate;
+/// `sojourn_window_peak_ns` only MAX-merges from snapshots with
+/// `window_peak_fresh == true` so back-to-back coordinator reads before the
+/// next 100 ms worker publish observe 0 instead of replaying an already-read
+/// spike.
+pub(super) fn aggregate_cos_statuses_across_workers_with_freshness(
+    worker_snapshots: &[(&[crate::protocol::CoSInterfaceStatus], bool)],
+    owner_by_queue: &BTreeMap<(i32, u8), u32>,
+) -> Vec<crate::protocol::CoSInterfaceStatus> {
     let mut interfaces = BTreeMap::<i32, crate::protocol::CoSInterfaceStatus>::new();
     let mut queue_maps = BTreeMap::<i32, BTreeMap<u8, crate::protocol::CoSQueueStatus>>::new();
     // #1628: tracks, per ifindex, whether the backlog-guarded
@@ -182,8 +202,8 @@ where
     // (counts idle workers too) nor `or_default()` (seeds 0, which would
     // pin a `.min()` to 0 forever — the r3 finding).
     let mut min_epochs_seeded = std::collections::HashSet::<i32>::new();
-    for snapshot in worker_snapshots {
-        for iface in snapshot.borrow().iter() {
+    for &(snapshot, window_peak_fresh) in worker_snapshots {
+        for iface in snapshot.iter() {
             let entry = interfaces.entry(iface.ifindex).or_default();
             entry.ifindex = iface.ifindex;
             if entry.interface_name.is_empty() {
@@ -337,8 +357,10 @@ where
                 // sustain a standing queue".
                 q.sojourn_ewma_ns = q.sojourn_ewma_ns.max(queue.sojourn_ewma_ns);
                 q.sojourn_peak_ns = q.sojourn_peak_ns.max(queue.sojourn_peak_ns);
-                q.sojourn_window_peak_ns =
-                    q.sojourn_window_peak_ns.max(queue.sojourn_window_peak_ns);
+                if window_peak_fresh {
+                    q.sojourn_window_peak_ns =
+                        q.sojourn_window_peak_ns.max(queue.sojourn_window_peak_ns);
+                }
                 q.sojourn_windowed_min_ns = q
                     .sojourn_windowed_min_ns
                     .max(queue.sojourn_windowed_min_ns);

@@ -282,7 +282,7 @@ pub(crate) struct WorkerPublishedTelemetry {
     pub(in crate::afxdp) recent_session_deltas: Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
     // #6242 LIFECYCLE CONTRACT — see `recent_exceptions` above.
     pub(in crate::afxdp) last_resolution: Arc<Mutex<Option<ResolutionEvent>>>,
-    pub(in crate::afxdp) cos_status: Arc<ArcSwap<Vec<crate::protocol::CoSInterfaceStatus>>>,
+    pub(in crate::afxdp) cos_status: Arc<WorkerCoSStatusSlot>,
     pub(in crate::afxdp) runtime_atomics: Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>,
     pub(in crate::afxdp) cold_path_atomics:
         Arc<crate::afxdp::cold_path_hist::WorkerColdPathAtomics>,
@@ -298,7 +298,7 @@ impl WorkerPublishedTelemetry {
         recent_exceptions: Arc<Mutex<ExceptionEventRing>>,
         recent_session_deltas: Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
         last_resolution: Arc<Mutex<Option<ResolutionEvent>>>,
-        cos_status: Arc<ArcSwap<Vec<crate::protocol::CoSInterfaceStatus>>>,
+        cos_status: Arc<WorkerCoSStatusSlot>,
         runtime_atomics: Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>,
         cold_path_atomics: Arc<crate::afxdp::cold_path_hist::WorkerColdPathAtomics>,
     ) -> Self {
@@ -459,7 +459,7 @@ mod tests {
         let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
         let recent_session_deltas = Arc::new(Mutex::new(VecDeque::new()));
         let last_resolution = Arc::new(Mutex::new(None));
-        let cos_status = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let cos_status = Arc::new(WorkerCoSStatusSlot::new());
         let runtime_atomics = Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new());
         let cold_path_atomics =
             Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new());

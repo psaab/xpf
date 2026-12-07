@@ -18,7 +18,7 @@ fn register_worker_9654(coord: &mut Coordinator, worker_id: u32) -> Arc<WorkerRu
         heartbeat: Arc::new(AtomicU64::new(0)),
         commands: Arc::new(Mutex::new(VecDeque::new())),
         session_export_ack: Arc::new(AtomicU64::new(0)),
-        cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+        cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::clone(&atomics),
         cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
     };

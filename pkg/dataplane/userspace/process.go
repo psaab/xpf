@@ -471,6 +471,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 		var status ProcessStatus
 		if err := m.requestLocked(ControlRequest{Type: "ping"}, &status); err == nil {
 			if status.PID != 0 || status.ConfigSnapshotProtocolVersion != 0 {
+				m.cosSojournWindow.observe(m.nowTime(), &status)
 				m.setLastStatusLocked(status)
 			}
 			return nil
@@ -594,6 +595,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 			var status ProcessStatus
 			if err := m.requestLocked(ControlRequest{Type: "ping"}, &status); err == nil {
 				if status.PID != 0 || status.ConfigSnapshotProtocolVersion != 0 {
+					m.cosSojournWindow.observe(m.nowTime(), &status)
 					m.setLastStatusLocked(status)
 				}
 				slog.Info("userspace dataplane helper started", "pid", cmd.Process.Pid, "socket", cfg.ControlSocket)

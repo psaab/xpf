@@ -91,7 +91,7 @@ fn run_idle_worker_advances_rx_poll_epoch(poll_mode: crate::PollMode) {
         Arc::new(Mutex::new(ExceptionEventRing::new())),
         Arc::new(Mutex::new(VecDeque::new())),
         Arc::new(Mutex::new(None)),
-        Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics.clone(),
         Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
     );
@@ -357,7 +357,7 @@ fn status_projection_and_wire_carry_worker_rx_poll_epochs_backcompat_19032() {
             heartbeat: Arc::new(AtomicU64::new(monotonic_nanos())),
             commands: Arc::new(Mutex::new(VecDeque::new())),
             session_export_ack: Arc::new(AtomicU64::new(0)),
-            cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: atomics,
             cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
         }
@@ -420,7 +420,7 @@ fn project_status_publishes_worker_rx_poll_epochs_19032() {
             heartbeat: Arc::new(AtomicU64::new(monotonic_nanos())),
             commands: Arc::new(Mutex::new(VecDeque::new())),
             session_export_ack: Arc::new(AtomicU64::new(0)),
-            cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: atomics,
             cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
         }

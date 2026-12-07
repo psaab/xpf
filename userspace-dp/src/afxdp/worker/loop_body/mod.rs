@@ -392,6 +392,7 @@ pub(crate) fn worker_loop(
         conntrack_v4_fd,
         conntrack_v6_fd,
         mut last_cos_status_ns,
+        mut cos_sojourn_peaks,
         binding_failures,
         recovered_fallbacks,
     } = setup::worker_loop_setup(
@@ -1041,6 +1042,7 @@ pub(crate) fn worker_loop(
                 &peer_worker_commands,
                 &worker_commands_by_id,
             ) {
+                cos_sojourn_peaks.clear_unacked_peaks();
                 rebuild_cos_fast_interfaces = true;
             }
         }
@@ -1615,11 +1617,13 @@ pub(crate) fn worker_loop(
             poll_start = (poll_start + 1) % bindings.len();
         }
         if loop_now_ns.saturating_sub(last_cos_status_ns) >= COS_STATUS_INTERVAL_NS {
-            cos_status.store(Arc::new(build_worker_cos_statuses(
+            publish_worker_cos_statuses(
                 &mut bindings,
                 forwarding.as_ref(),
                 loop_now_ns,
-            )));
+                &cos_status,
+                &mut cos_sojourn_peaks,
+            );
             last_cos_status_ns = loop_now_ns;
         }
         // #13075: delta-loss resync + delete-drop/install-table sweeps
@@ -1954,6 +1958,7 @@ pass). Logged once per worker.",
         &mut bindings,
         forwarding.as_ref(),
         &cos_status,
+        &mut cos_sojourn_peaks,
         &heartbeat,
     );
 }

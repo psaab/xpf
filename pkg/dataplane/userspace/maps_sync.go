@@ -811,10 +811,15 @@ func (m *Manager) helperStatusMapsLocked() (ctrlMapUpdater, ctrlMapUpdater) {
 // do. #6429 split the per-domain steps into helper_status_apply.go; the order
 // of the steps, and what each early return skips, is unchanged.
 func (m *Manager) applyHelperStatusLocked(status *ProcessStatus) error {
-	return m.applyHelperStatusAtLocked(status, time.Now())
+	return m.applyHelperStatusAtLocked(status, m.nowTime())
 }
 
 func (m *Manager) applyHelperStatusAtLocked(status *ProcessStatus, observedAt time.Time) error {
+	// #19470: record raw wire CoS sojourn window peaks without mutating status
+	// before fallible BPF or ctrl map updates can return early; status keeps
+	// its raw peaks into recordHelperStatusLocked where observe writes back
+	// the held rolling peak once (idempotent on the same observedAt/raw input).
+	m.cosSojournWindow.observeOnly(observedAt, status)
 	ctrlMap, bindingsMap := m.helperStatusMapsLocked()
 	if ctrlMap == nil {
 		return errors.New("userspace_ctrl map not loaded")

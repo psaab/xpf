@@ -81,8 +81,12 @@ pub(in crate::afxdp) use cos::COS_SHARED_EXACT_MIN_RATE_BYTES;
 pub(crate) use cos::merge_cos_queue_owner_profile_sum;
 use cos::{
     build_worker_cos_fast_interfaces, build_worker_cos_owner_live_by_tx_ifindex,
-    build_worker_cos_statuses, cos_runtime_config_changed,
-    reset_worker_cos_runtimes, vacate_all_shared_exact_slots_for_binding,
+    cos_runtime_config_changed, publish_worker_cos_statuses, reset_worker_cos_runtimes,
+    vacate_all_shared_exact_slots_for_binding,
+};
+#[cfg(test)]
+pub(in crate::afxdp) use cos::{
+    build_worker_cos_statuses_from_maps, publish_built_worker_cos_statuses,
 };
 
 // #1326 Phase 1: `worker_loop` body extracted into worker/loop_body/.

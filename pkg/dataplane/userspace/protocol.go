@@ -768,18 +768,23 @@ func (lease DisplayLeaseWire) MarshalJSON() ([]byte, error) {
 type ControlRequest struct {
 	Type string `json:"type"`
 	// Version identifies a scheduler publication in scheduler_heartbeat.
-	Version           uint64                    `json:"version,omitempty"`
-	SuppressStatus    bool                      `json:"suppress_status,omitempty"`
-	Snapshot          *ConfigSnapshot           `json:"snapshot,omitempty"`
-	Forwarding        *ForwardingControlRequest `json:"forwarding,omitempty"`
-	HAState           *HAStateUpdateRequest     `json:"ha_state,omitempty"`
-	Queue             *QueueControlRequest      `json:"queue,omitempty"`
-	Binding           *BindingControlRequest    `json:"binding,omitempty"`
-	Packet            *InjectPacketRequest      `json:"packet,omitempty"`
-	SessionSync       *SessionSyncRequest       `json:"session_sync,omitempty"`
-	SessionPolicyList *SessionPolicyListRequest `json:"session_policy_list,omitempty"`
-	SessionDeltas     *SessionDeltaDrainRequest `json:"session_deltas,omitempty"`
-	SessionExport     *SessionExportRequest     `json:"session_export,omitempty"`
+	Version        uint64 `json:"version,omitempty"`
+	SuppressStatus bool   `json:"suppress_status,omitempty"`
+	// ConsumeCoSSojournWindow (#19470) asks the helper's final response status
+	// projection to consume and acknowledge per-worker sojourn_window_peak_ns
+	// peaks. Omitted (false) on non-status RPCs, probes, and older callers so
+	// those remain pure peek-only.
+	ConsumeCoSSojournWindow bool                      `json:"consume_cos_sojourn_window,omitempty"`
+	Snapshot                *ConfigSnapshot           `json:"snapshot,omitempty"`
+	Forwarding              *ForwardingControlRequest `json:"forwarding,omitempty"`
+	HAState                 *HAStateUpdateRequest     `json:"ha_state,omitempty"`
+	Queue                   *QueueControlRequest      `json:"queue,omitempty"`
+	Binding                 *BindingControlRequest    `json:"binding,omitempty"`
+	Packet                  *InjectPacketRequest      `json:"packet,omitempty"`
+	SessionSync             *SessionSyncRequest       `json:"session_sync,omitempty"`
+	SessionPolicyList       *SessionPolicyListRequest `json:"session_policy_list,omitempty"`
+	SessionDeltas           *SessionDeltaDrainRequest `json:"session_deltas,omitempty"`
+	SessionExport           *SessionExportRequest     `json:"session_export,omitempty"`
 	// #7919: the 5-tuple for the read-only `session_counters` verb. An ADDED
 	// field, never a redefinition — an old helper ignores it, and this control
 	// plane never sends it to one twice (the first refusal is sticky per call).

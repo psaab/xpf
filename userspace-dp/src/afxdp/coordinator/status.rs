@@ -1266,6 +1266,10 @@ impl super::Coordinator {
             .or_else(|| self.last_s5_reinject_status.clone())
     }
 
+    /// Pure peek-only CoS status projection (#19470): reads each worker's
+    /// latest snapshot WITHOUT advancing `acked_publish_seq`, so internal
+    /// `project_status()`, `write_state()`, `SuppressStatus` probes, and
+    /// non-status RPCs never steal or zero unread `sojourn_window_peak_ns`.
     pub fn cos_statuses_and_active_flow_counts(
         &self,
     ) -> (
@@ -1273,15 +1277,52 @@ impl super::Coordinator {
         Vec<crate::protocol::CoSActiveFlowCountStatus>,
         bool,
     ) {
+        self.cos_statuses_and_active_flow_counts_inner(false)
+    }
+
+    /// Consuming CoS status projection (#19470): reads each worker's latest
+    /// snapshot and atomically advances `acked_publish_seq` via
+    /// `consume_snapshot()`. Called only at the final control-response status
+    /// attach when `ControlRequest.consume_cos_sojourn_window` is true.
+    pub fn cos_statuses_and_active_flow_counts_consuming(
+        &self,
+    ) -> (
+        Vec<crate::protocol::CoSInterfaceStatus>,
+        Vec<crate::protocol::CoSActiveFlowCountStatus>,
+        bool,
+    ) {
+        self.cos_statuses_and_active_flow_counts_inner(true)
+    }
+
+    fn cos_statuses_and_active_flow_counts_inner(
+        &self,
+        consume_window_peak: bool,
+    ) -> (
+        Vec<crate::protocol::CoSInterfaceStatus>,
+        Vec<crate::protocol::CoSActiveFlowCountStatus>,
+        bool,
+    ) {
         const COS_ACTIVE_FLOW_COUNT_MAX_ROWS: usize = 4096;
-        let snapshots: Vec<_> = self
+        let consumed: Vec<_> = self
             .workers
             .records()
             .values()
-            .map(|rec| rec.handle.cos_status.load_full())
+            .map(|rec| {
+                if consume_window_peak {
+                    rec.handle.cos_status.consume_snapshot()
+                } else {
+                    rec.handle.cos_status.peek_snapshot()
+                }
+            })
             .collect();
-        let mut statuses =
-            aggregate_cos_statuses_across_workers(&snapshots, &self.cos_owner_worker_by_queue);
+        let snapshot_slices: Vec<(&[crate::protocol::CoSInterfaceStatus], bool)> = consumed
+            .iter()
+            .map(|(snap, fresh)| (snap.statuses.as_slice(), *fresh))
+            .collect();
+        let mut statuses = aggregate_cos_statuses_across_workers_with_freshness(
+            &snapshot_slices,
+            &self.cos_owner_worker_by_queue,
+        );
         let queue_leases = self.cos.queue_leases.load();
         overlay_shared_cos_queue_lease_statuses(&mut statuses, queue_leases.as_ref());
 

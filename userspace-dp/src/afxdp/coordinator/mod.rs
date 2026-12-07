@@ -41,7 +41,7 @@ pub(crate) use reconcile::{MandatoryPin, ReconcileStage, WorkerBindShortfall};
 // `tests.rs` reach them through `use super::*`, and
 // `reconcile/bringup.rs` through `super::super::` paths.
 use cos_leases::{
-    aggregate_cos_statuses_across_workers,
+    aggregate_cos_statuses_across_workers_with_freshness,
     build_cos_active_shards_by_egress_ifindex_with_fallback_ifindexes,
     build_cos_owner_worker_by_queue,
 };
@@ -50,6 +50,7 @@ use cos_leases::{
 // unused-imports warning.
 #[cfg(test)]
 use cos_leases::{
+    aggregate_cos_statuses_across_workers,
     build_cos_owner_worker_by_queue_from_binding_ifindexes,
     build_cos_owner_worker_by_queue_with_fallback_ifindexes,
     build_shared_cos_queue_leases_reusing_existing,
@@ -2831,7 +2832,7 @@ impl Coordinator {
             heartbeat: Arc::new(AtomicU64::new(0)),
             commands: Arc::new(Mutex::new(VecDeque::new())),
             session_export_ack: ack.clone(),
-            cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(super::worker_runtime::WorkerRuntimeAtomics::new()),
             cold_path_atomics: Arc::new(super::cold_path_hist::WorkerColdPathAtomics::new()),
         };
@@ -2928,7 +2929,7 @@ pub(crate) fn register_list_test_worker(coordinator: &mut Coordinator, id: u32) 
         heartbeat: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         commands: queue.clone(),
         session_export_ack: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        cos_status: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: std::sync::Arc::new(super::worker_runtime::WorkerRuntimeAtomics::new()),
         cold_path_atomics: std::sync::Arc::new(super::cold_path_hist::WorkerColdPathAtomics::new()),
     };

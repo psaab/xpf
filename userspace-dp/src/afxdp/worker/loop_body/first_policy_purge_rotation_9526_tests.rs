@@ -381,7 +381,7 @@ impl RotationHarness {
             Arc::new(Mutex::new(ExceptionEventRing::new())),
             Arc::new(Mutex::new(VecDeque::new())),
             Arc::new(Mutex::new(None)),
-            Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics.clone(),
             Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
         );
@@ -2328,7 +2328,7 @@ fn worker_loop_wires_its_table_to_the_node_punt_seed_directory_18562() {
         Arc::new(Mutex::new(ExceptionEventRing::new())),
         Arc::new(Mutex::new(VecDeque::new())),
         Arc::new(Mutex::new(None)),
-        Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
         Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
     );

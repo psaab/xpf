@@ -491,10 +491,12 @@ pub(crate) struct CoSQueueStatus {
     // has not popped for >= 2 windows at snapshot time, so a stale
     // reading cannot outlive the backlog that produced it.
     // `sojourn_peak_ns` is the lifetime maximum (same contract as
-    // `active_flow_buckets_peak`); `sojourn_window_peak_ns` (#19024)
-    // is the maximum since the previous status publish, reset at
-    // publish so a historical high-water mark cannot mask later
-    // smaller spikes on a long-lived helper; `sojourn_ewma_ns` is a
+    // `active_flow_buckets_peak`); `sojourn_window_peak_ns` (#19024,
+    // #19470) is the maximum since the previous coordinator status read
+    // (retained across unread 100 ms worker publishes until acknowledged
+    // by a status read so transient spikes are not overwritten unread,
+    // and held in a 60 s rolling window by the Go manager for slower
+    // Prometheus scrapes and CLI reads); `sojourn_ewma_ns` is a
     // shift-add EWMA (alpha = 1/8) over pops.
     #[serde(rename = "sojourn_ewma_ns", default)]
     pub sojourn_ewma_ns: u64,

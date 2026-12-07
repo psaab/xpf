@@ -889,6 +889,7 @@
   "control_request_populated": {
     "binding": null,
     "clear_generation_validated": false,
+    "consume_cos_sojourn_window": true,
     "ctrl_stamp_deadline_mono_ns": 0,
     "fabrics": null,
     "forwarding": null,

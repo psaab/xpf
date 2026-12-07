@@ -278,7 +278,7 @@ impl Harness {
             Arc::new(Mutex::new(ExceptionEventRing::new())),
             Arc::new(Mutex::new(VecDeque::new())),
             Arc::new(Mutex::new(None)),
-            Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
             Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
         );

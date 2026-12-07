@@ -53,8 +53,8 @@ mod sync_session;
 
 use super::super::*;
 use super::helpers::{
-    lock_server_state_recover, project_status, supervise_tunnels, wait_for_binding_settle,
-    write_state,
+    lock_server_state_recover, project_status, project_status_consuming, supervise_tunnels,
+    wait_for_binding_settle, write_state,
 };
 use crate::afxdp::{HA_REFRESH_NEEDS_CONTROL_SOCKET, HaRefreshOutcome, SessionDomain};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -367,6 +367,7 @@ pub(crate) fn handle_stream(
     // insulates the dispatcher from future partial-move concerns on
     // `request`.
     let suppress_status = request.suppress_status;
+    let consume_cos_sojourn_window = request.consume_cos_sojourn_window;
     let is_fib_dump = request.request_type == "fib_dump";
     let neighbor_replace = request.neighbor_replace;
     // #17135: deferred off-lock work (#2962/#4054/#5862/#7919). Each locked
@@ -852,7 +853,11 @@ pub(crate) fn handle_stream(
         // counter query attaches in-lock (its only production sender sets
         // SuppressStatus, so the asymmetry is latent).
         if deferred.as_ref().is_none_or(|d| !d.status_after_wait()) && !suppress_status {
-            project_status(&mut guard);
+            if consume_cos_sojourn_window {
+                project_status_consuming(&mut guard);
+            } else {
+                project_status(&mut guard);
+            }
             response.status = Some(guard.status.clone());
         }
     }

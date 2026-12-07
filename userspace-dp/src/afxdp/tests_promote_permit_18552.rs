@@ -546,7 +546,7 @@ fn fixture_shell(
             heartbeat: Arc::new(AtomicU64::new(0)),
             commands: commands.clone(),
             session_export_ack: Arc::new(AtomicU64::new(0)),
-            cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(super::worker_runtime::WorkerRuntimeAtomics::new()),
             cold_path_atomics: Arc::new(super::cold_path_hist::WorkerColdPathAtomics::new()),
         }),

@@ -3416,6 +3416,7 @@ fn wire_invariant_default_specimens() {
     s.insert(
         "control_request_populated".into(),
         dump(&ControlRequest {
+            consume_cos_sojourn_window: true,
             idle_leases: vec![populated_idle_lease.clone()],
             lease_export: Some(LeaseExportRequest {
                 paged: true,

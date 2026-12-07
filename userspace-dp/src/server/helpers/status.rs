@@ -53,8 +53,23 @@ pub(crate) fn supervise_tunnels(state: &mut ServerState) {
 }
 
 /// Pure status projection: no `reconcile_*_liveness` call, no thread
-/// join/respawn, no delivery-map publish (#17141).
+/// join/respawn, no delivery-map publish (#17141), and peek-only CoS
+/// `sojourn_window_peak_ns` reads (#19470 — never advances worker
+/// `acked_publish_seq`).
 pub(crate) fn project_status(state: &mut ServerState) {
+    project_status_inner(state, false);
+}
+
+/// Consuming status projection (#19470): identical to [`project_status`]
+/// except it consumes and acknowledges each worker's published CoS
+/// `sojourn_window_peak_ns` sequence. Called ONLY at the final
+/// control-response status attach when `ControlRequest.consume_cos_sojourn_window`
+/// is true.
+pub(crate) fn project_status_consuming(state: &mut ServerState) {
+    project_status_inner(state, true);
+}
+
+fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: bool) {
     // #18635: stamp this helper-owned measurement before projecting fields.
     // The sequence advances only when this snapshot is actually derived;
     // later Go-side publication of an older response cannot make its stamp new.
@@ -699,7 +714,11 @@ pub(crate) fn project_status(state: &mut ServerState) {
     state.status.recent_session_deltas = state.afxdp.recent_session_deltas();
     state.status.recent_exceptions = state.afxdp.recent_exceptions();
     let (cos_interfaces, cos_active_flow_counts, cos_active_flow_counts_truncated) =
-        state.afxdp.cos_statuses_and_active_flow_counts();
+        if consume_cos_sojourn_window {
+            state.afxdp.cos_statuses_and_active_flow_counts_consuming()
+        } else {
+            state.afxdp.cos_statuses_and_active_flow_counts()
+        };
     state.status.cos_interfaces = cos_interfaces;
     state.status.cos_active_flow_counts = cos_active_flow_counts;
     state.status.cos_active_flow_counts_truncated = cos_active_flow_counts_truncated;

@@ -17,8 +17,10 @@ pub(in crate::afxdp::worker) fn build_worker_cos_statuses(
     // the per-queue telemetry fields (drain_latency_hist, owner_pps,
     // ...) can be populated from the binding that actually did the
     // work.
-    // #19024: `&mut` allows `accumulate_queue_row` to snapshot-and-reset
-    // `sojourn.window_peak_ns` at status publish without atomics.
+    // #19024/#19470: `&mut` allows `accumulate_queue_row` to snapshot-and-reset
+    // the worker-local `sojourn.window_peak_ns` delta without atomics;
+    // `publish_worker_cos_statuses` below retains unacknowledged peaks across
+    // unread 100 ms publishes until the coordinator advances `acked_publish_seq`.
     build_worker_cos_statuses_from_maps(
         bindings
             .iter_mut()
@@ -28,7 +30,39 @@ pub(in crate::afxdp::worker) fn build_worker_cos_statuses(
     )
 }
 
-pub(in crate::afxdp::worker) fn build_worker_cos_statuses_from_maps<'a, I>(
+/// #19470: build and atomically publish a worker's CoS status snapshot into
+/// `cos_status`, retaining any unacknowledged `sojourn_window_peak_ns` across
+/// unread 100 ms worker publishes until the coordinator consumes and
+/// acknowledges the snapshot's `publish_seq`.
+pub(in crate::afxdp::worker) fn publish_worker_cos_statuses(
+    bindings: &mut [BindingWorker],
+    forwarding: &ForwardingState,
+    now_ns: u64,
+    cos_status: &WorkerCoSStatusSlot,
+    sojourn_peaks: &mut WorkerCoSSojournPeakState,
+) {
+    let statuses = build_worker_cos_statuses(bindings, forwarding, now_ns);
+    publish_built_worker_cos_statuses(statuses, cos_status, sojourn_peaks);
+}
+
+/// #19470: fold an already-built worker CoS status vector with unacknowledged
+/// sojourn window peaks and store it into `cos_status` paired with its new
+/// monotonic `publish_seq`.
+pub(in crate::afxdp) fn publish_built_worker_cos_statuses(
+    mut statuses: Vec<crate::protocol::CoSInterfaceStatus>,
+    cos_status: &WorkerCoSStatusSlot,
+    sojourn_peaks: &mut WorkerCoSSojournPeakState,
+) {
+    let acked_seq = cos_status.acked_publish_seq();
+    let (publish_seq, peak_seq) = sojourn_peaks.apply_unacked_peaks(acked_seq, &mut statuses);
+    cos_status.store(Arc::new(WorkerCoSStatusSnapshot {
+        publish_seq,
+        peak_seq,
+        statuses,
+    }));
+}
+
+pub(in crate::afxdp) fn build_worker_cos_statuses_from_maps<'a, I>(
     cos_maps: I,
     forwarding: &ForwardingState,
     now_ns: u64,

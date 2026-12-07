@@ -19,6 +19,11 @@ pub(super) use shared_cos_lease::lease_cas_probe;
 mod cos;
 pub(in crate::afxdp) use cos::*;
 
+// #19470: consumer-acknowledged per-worker CoS status snapshot slot and
+// worker-local unacked sojourn window-peak tracker.
+mod cos_status_slot;
+pub(in crate::afxdp) use cos_status_slot::*;
+
 // Issue 68.2: routing/forwarding types extracted into types/forwarding.rs.
 // #17207: `pub(in crate::afxdp)` so afxdp/mod.rs can name
 // `types::forwarding::{...}` directly, breaking the glob cycle.

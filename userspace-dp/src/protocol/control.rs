@@ -488,6 +488,18 @@ pub(crate) struct ControlRequest {
     pub version: u64,
     #[serde(rename = "suppress_status", default)]
     pub suppress_status: bool,
+    /// #19470: when `true`, the final control-response status projection
+    /// consumes and acknowledges each worker's published
+    /// `sojourn_window_peak_ns` sequence. Defaults to `false` (and is omitted
+    /// on the wire when false) so internal `project_status()` calls,
+    /// `write_state()`, `SuppressStatus: true` probes, non-status RPCs, and
+    /// older control planes remain pure peek-only.
+    #[serde(
+        rename = "consume_cos_sojourn_window",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub consume_cos_sojourn_window: bool,
     /// #18560: absolute CLOCK_MONOTONIC deadline (ns) of Go's grant to let
     /// the helper advance the `userspace_ctrl` generation stamp itself while
     /// handling this `apply_snapshot` / `bump_fib_generation`. 0 (absent, an

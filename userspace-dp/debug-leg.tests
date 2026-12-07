@@ -123,6 +123,7 @@ xpf-userspace-dp	afxdp::coordinator::tests::both_paths_open_full_five_pin_bundle
 xpf-userspace-dp	afxdp::coordinator::tests::bringup_failure_preserves_forwarding_15950
 xpf-userspace-dp	afxdp::coordinator::tests::bringup_replay_over_cap_records_import_repair_debt_15105
 xpf-userspace-dp	afxdp::coordinator::tests::coordinator_recovery_publish_advances_pptp_epoch_15966r7
+xpf-userspace-dp	afxdp::coordinator::tests::cos_statuses_retains_sojourn_window_peak_across_worker_publishes_until_read_19470
 xpf-userspace-dp	afxdp::coordinator::tests::counter_query_concurrent_replies_keep_snapshots_separate_13711
 xpf-userspace-dp	afxdp::coordinator::tests::counter_query_queue_full_does_not_wait_13711
 xpf-userspace-dp	afxdp::coordinator::tests::delete_synced_tunnel_variants_removes_discriminator_siblings_only_10511

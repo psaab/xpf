@@ -3147,7 +3147,7 @@ mod rejected_mirror_reservation_10790_tests {
             heartbeat: Arc::new(AtomicU64::new(0)),
             commands,
             session_export_ack: Arc::new(AtomicU64::new(0)),
-            cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
             cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
         }

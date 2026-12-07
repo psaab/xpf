@@ -7,7 +7,22 @@ import (
 	"time"
 )
 
+func (m *Manager) nowTime() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
 func (m *Manager) recordHelperStatusLocked(status *ProcessStatus, observedAt ...time.Time) {
+	publishedAt := m.nowTime()
+	if len(observedAt) > 0 && !observedAt[0].IsZero() {
+		publishedAt = observedAt[0]
+	}
+	// #19470: fold per-queue SojournWindowPeakNS into the 60 s rolling window
+	// before caching so 1 Hz status polls never overwrite spikes unread before
+	// slower Prometheus scrapes or CLI reads.
+	m.cosSojournWindow.observe(publishedAt, status)
 	status.DataplaneMode = m.mode.String()
 	status.ConfiguredMode = m.configuredMode.String()
 	// #13294: the retained XDP shim counters live in a manager-owned pinned
@@ -54,10 +69,6 @@ func (m *Manager) recordHelperStatusLocked(status *ProcessStatus, observedAt ...
 	// status is actually published into m.lastStatus / m.helperStatusView,
 	// before stampHelperStatusLiveness so the returned copy and lock-free
 	// Status()/CachedStatus() readers agree on the new publication timestamp.
-	publishedAt := time.Now()
-	if len(observedAt) > 0 && !observedAt[0].IsZero() {
-		publishedAt = observedAt[0]
-	}
 	m.liveTrack.notePublishedStatus(m.procGen, publishedAt)
 	*status = m.stampHelperStatusLiveness(*status)
 	m.setLastStatusLocked(*status)
@@ -164,6 +175,7 @@ func (m *Manager) republishLastStatusLocked() {
 // replaces it.
 func (m *Manager) clearLastStatusLocked() {
 	m.lastStatus = ProcessStatus{}
+	m.cosSojournWindow.reset()
 	m.helperStatusView.Store(nil)
 	m.helperStatusObserved = false
 	m.ctrlFailedClosed = false

@@ -613,7 +613,8 @@ pub(in crate::afxdp) fn retry_deferred_conntrack_deletes(
 pub(super) fn finish_worker_loop(
     bindings: &mut [BindingWorker],
     forwarding: &ForwardingState,
-    cos_status: &ArcSwap<Vec<crate::protocol::CoSInterfaceStatus>>,
+    cos_status: &WorkerCoSStatusSlot,
+    cos_sojourn_peaks: &mut WorkerCoSSojournPeakState,
     heartbeat: &AtomicU64,
 ) {
     crate::filter::flush_recorded_filter_counters();
@@ -624,10 +625,12 @@ pub(super) fn finish_worker_loop(
         release_all_cos_root_leases(binding);
         release_all_cos_queue_leases(binding);
     }
-    cos_status.store(Arc::new(build_worker_cos_statuses(
+    publish_worker_cos_statuses(
         bindings,
         forwarding,
         monotonic_nanos(),
-    )));
+        cos_status,
+        cos_sojourn_peaks,
+    );
     heartbeat.store(monotonic_nanos(), Ordering::Relaxed);
 }

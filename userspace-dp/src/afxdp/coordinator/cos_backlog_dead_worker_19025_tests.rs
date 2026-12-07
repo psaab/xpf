@@ -17,7 +17,7 @@ fn handle_19025() -> WorkerHandle {
         heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         commands: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         session_export_ack: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        cos_status: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
         cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
     }

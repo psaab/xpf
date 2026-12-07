@@ -33,7 +33,7 @@ pub(in crate::afxdp) struct WorkerHandle {
     pub(in crate::afxdp) heartbeat: Arc<AtomicU64>,
     pub(in crate::afxdp) commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
     pub(in crate::afxdp) session_export_ack: Arc<AtomicU64>,
-    pub(in crate::afxdp) cos_status: Arc<ArcSwap<Vec<crate::protocol::CoSInterfaceStatus>>>,
+    pub(in crate::afxdp) cos_status: Arc<WorkerCoSStatusSlot>,
     // #869: per-worker busy/idle runtime telemetry publish slot.
     pub(in crate::afxdp) runtime_atomics: Arc<super::worker_runtime::WorkerRuntimeAtomics>,
     /// #1621: per-worker cold-path histogram publish slot. Separate

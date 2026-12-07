@@ -300,7 +300,7 @@ fn test_worker_handle(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerHa
         heartbeat: Arc::new(AtomicU64::new(0)),
         commands,
         session_export_ack: Arc::new(AtomicU64::new(0)),
-        cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+        cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
         runtime_atomics: Arc::new(super::worker_runtime::WorkerRuntimeAtomics::new()),
         cold_path_atomics: Arc::new(super::cold_path_hist::WorkerColdPathAtomics::new()),
     }
@@ -8474,7 +8474,7 @@ fn activation_fan_out_collects_live_queues_only_9900() {
             heartbeat: Arc::new(AtomicU64::new(0)),
             commands: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             session_export_ack: Arc::new(AtomicU64::new(0)),
-            cos_status: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+            cos_status: std::sync::Arc::new(crate::afxdp::WorkerCoSStatusSlot::new()),
             runtime_atomics: Arc::new(crate::afxdp::worker_runtime::WorkerRuntimeAtomics::new()),
             cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
         }

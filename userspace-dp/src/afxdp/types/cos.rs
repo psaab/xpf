@@ -1617,12 +1617,13 @@ impl CoSQueueSojourn {
         }
     }
 
-    /// Snapshot-and-reset the publish-window peak (#19024). Returns the
-    /// maximum sojourn recorded since the previous status publish and
-    /// zeroes `window_peak_ns` so the next publish window starts fresh
-    /// while lifetime `peak_ns` remains monotonic. Runs on the owner
-    /// worker thread inside `build_worker_cos_statuses` (single-writer,
-    /// zero atomics).
+    /// Snapshot-and-reset the worker-local publish-delta peak (#19024, #19470).
+    /// Returns the maximum sojourn recorded since the previous worker snapshot
+    /// build and zeroes `window_peak_ns` while lifetime `peak_ns` remains
+    /// monotonic. Runs on the owner worker thread inside
+    /// `build_worker_cos_statuses` (single-writer, zero atomics). Consumer-
+    /// acknowledged retention across unread 100 ms worker publishes is handled
+    /// by `WorkerCoSSojournPeakState` in `publish_worker_cos_statuses`.
     #[inline]
     pub(in crate::afxdp) fn take_window_peak(&mut self) -> u64 {
         std::mem::take(&mut self.window_peak_ns)
@@ -1632,8 +1633,8 @@ impl CoSQueueSojourn {
     /// sojourn observed over the last 1-2 windows (current running
     /// bucket + previous completed bucket), or 0 when there is no
     /// fresh data (never recorded, or last pop ≥ 2 windows before the
-    /// snapshot's `now_ns`). Runs on the worker thread at snapshot
-    /// cadence (~1/s), not on the per-pop hot path.
+    /// snapshot's `now_ns`). Runs on the worker thread at the CoS
+    /// status publish cadence (~100 ms), not on the per-pop hot path.
     #[inline]
     pub(in crate::afxdp) fn windowed_min_export(&self, now_ns: u64) -> u64 {
         if self.win_flip_ns == 0

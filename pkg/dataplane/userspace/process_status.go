@@ -517,15 +517,16 @@ func (m *Manager) prepareDeferredPolicySnapshotLocked() bool {
 // requestDetailedAtSocket.
 func (m *Manager) requestHelperStatusAtSocket(controlSocket string, requestHook func(ControlRequest, *ProcessStatus) error) (ProcessStatus, error) {
 	var status ProcessStatus
+	req := ControlRequest{Type: "status", ConsumeCoSSojournWindow: true}
 	if requestHook != nil {
 		m.controlReqMu.Lock()
 		hookStart, hookGen := time.Now(), m.liveTrack.generation()
-		err := requestHook(ControlRequest{Type: "status"}, &status)
+		err := requestHook(req, &status)
 		m.liveTrack.noteRoundTrip(hookGen, hookStart, time.Now(), err, errors.Is(err, errStatusDecode))
 		m.controlReqMu.Unlock()
 		return status, err
 	}
-	response, err := m.requestDetailedAtSocket(ControlRequest{Type: "status"}, controlSocket)
+	response, err := m.requestDetailedAtSocket(req, controlSocket)
 	if err != nil {
 		if isResponseCapError(err) {
 			return ProcessStatus{}, &statusDecodeError{cause: err}
@@ -579,6 +580,10 @@ func (m *Manager) refreshEventStreamSessionDeltaLossStatusAtSocket(status Proces
 		return ProcessStatus{}, &statusDecodeError{cause: fmt.Errorf(
 			"status refresh helper PID changed from %d to %d", status.PID, refreshed.PID)}
 	}
+	// #19470: RPC #1 already consumed and acknowledged worker sojourn window
+	// peaks; merge them into the confirmation snapshot so RPC #2 never wipes
+	// spikes from the preceding 1 s interval back to 0.
+	mergeCoSSojournWindowPeaks(&refreshed, &status)
 	return refreshed, nil
 }
 
@@ -680,6 +685,7 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 			m.mu.Unlock()
 			var pollErr error
 			status, pollErr = m.requestHelperStatusAtSocket(controlSocket, requestHook)
+			firstStatus, firstPollErr := status, pollErr
 			// The first helper response projects the event-stream counters
 			// before it is encoded. A worker may record loss while that
 			// response is in flight to this manager; do not attach a fresh
@@ -713,6 +719,14 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 			if m.proc != pollProc || m.procGen != pollProcGen {
 				m.mu.Unlock()
 				continue
+			}
+			// #19470: preserve any consumed CoS sojourn window peaks from this
+			// live helper generation before link-cycle, #16653 stale-poll, or
+			// RPC #2 error discards can drop them unread.
+			if pollErr == nil {
+				m.observeSameGenerationConsumedStatusLocked(pollProc, pollProcGen, pollReturnedAt, &status)
+			} else if firstPollErr == nil {
+				m.observeSameGenerationConsumedStatusLocked(pollProc, pollProcGen, pollReturnedAt, &firstStatus)
 			}
 			// PrepareLinkCycle can acquire the lease while this status RPC is
 			// off-lock. Do not apply its stale status or service any level-triggered
