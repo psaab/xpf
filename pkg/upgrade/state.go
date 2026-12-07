@@ -147,8 +147,9 @@ type Journal struct {
 	// no copy. When this bit is set a resume MUST skip the restore (the
 	// snapshot is already installed) and, on the fast path, skip the STOP
 	// entirely once the running daemon re-proves healthy. Legacy journals
-	// written before this bit existed leave it false; they are healed by
-	// the .old / byte-identity signals rollback() checks on resume.
+	// written before this bit existed leave it false; on a ROLLINGBACK
+	// resume they are healed by current==PreviousVersion or post-STOP
+	// live-vs-snapshot byte-identity (never bare .old, #19393).
 	AutoRollbackDBRestored bool `json:"auto_rollback_db_restored,omitempty"`
 	// OperatorRollback distinguishes the CLI rollback journal from the legacy
 	// automatic forward-cut failure journal. Runner.Run uses it to resume the

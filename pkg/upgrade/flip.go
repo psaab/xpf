@@ -420,39 +420,30 @@ func (r *Runner) rollback(j *Journal) error {
 	// the journal is CLEARED (the failed cut is abandoned — the operator
 	// re-stages to retry).
 	//
-	// #16529 resume healing. This entry may itself be a RESUME of a
-	// rollback whose DB restore already completed: the bit is persisted
+	// #16529 / #19393 resume healing. This entry may itself be a RESUME of
+	// a rollback whose DB restore already completed: the bit is persisted
 	// BEFORE the swap below and re-persisted after StartUnit (the
 	// preserved-journal arm), so both a crash mid-restore and the #14721
 	// health-gate preservation resume with the bit set. Legacy preserved
-	// journals predate the bit; they are recognised by the swap's own
-	// residue — a surviving <ConfigDBDir>.old, or a live DB byte-identical
-	// to the snapshot (the swap already installed it; any later commit
-	// would have diverged it, so identity proves no commit is at risk).
-	// A resume that proves either signal adopts the bit and skips the
-	// restore; a resume that proves neither re-restores exactly as before.
+	// journals predate the bit; healing is strictly RESUME-ONLY
+	// (resuming == (j.State == StateRollingBack)) — a first attempt enters
+	// at STOPPED/FLIPPED and must never inherit a stale <ConfigDBDir>.old
+	// left behind by an earlier operator rollback (#19393).
+	resuming := j.State == StateRollingBack
 	dbAlreadyRestored := j.AutoRollbackDBRestored
-	if !dbAlreadyRestored && j.AdvancedStateFloor && j.DBSnapshotPath != "" {
-		if restored, herr := r.autoRollbackDBAlreadyRestored(j); herr != nil {
-			r.logf("upgrade: rollback: cannot prove a prior DB restore (%v); proceeding with the restore", herr)
-		} else if restored {
-			dbAlreadyRestored = true
-			r.logf("upgrade: rollback: config DB already restored from %s by a prior attempt; adopting the restored bit and skipping the restore so commits made since survive", j.DBSnapshotPath)
-		}
-	}
 	// #16529 resume-current adoption: on a ROLLINGBACK resume (state
 	// already ROLLINGBACK at entry — a first attempt enters at FLIPPED/
-	// STARTED), current==PreviousVersion + AdvancedStateFloor proves the
+	// STOPPED), current==PreviousVersion + AdvancedStateFloor proves the
 	// flip and StartUnit already ran, which is AFTER the restore in this
-	// function's mandatory order. Adopt the bit so the restore is skipped
-	// even though neither residue signal survives: the completed swap
-	// deleted .old, and post-rollback commits diverged the live DB from
-	// the snapshot (so byte-identity correctly does not fire). Without
-	// this, exactly the reported cell — preserved journal + operator
-	// commit — would still re-restore. A first attempt never satisfies
-	// this (current is still the failed target), and a mid-restore crash
-	// has current==Target, so neither can skip a needed restore.
-	if !dbAlreadyRestored && j.State == StateRollingBack && j.AdvancedStateFloor && j.DBSnapshotPath != "" {
+	// function's mandatory order. Adopt the bit BEFORE the fast path so
+	// the restore is skipped even though post-rollback commits diverged
+	// the live DB from the snapshot (so byte-identity correctly does not
+	// fire). Without this, exactly the reported cell — preserved journal +
+	// operator commit — would still re-restore. A first attempt never
+	// satisfies this (current is still the failed target), and a
+	// pre-flip / mid-restore crash has current==Target, so neither can
+	// skip a needed restore.
+	if !dbAlreadyRestored && resuming && j.AdvancedStateFloor && j.DBSnapshotPath != "" {
 		if cur, cerr := r.readCurrentVersion(); cerr == nil && cur == j.PreviousVersion && cur != "" {
 			dbAlreadyRestored = true
 			r.logf("upgrade: rollback: resumed rollback already flipped to %s; adopting the restored bit and skipping the restore so commits made since survive", j.PreviousVersion)
@@ -494,6 +485,25 @@ func (r *Runner) rollback(j *Journal) error {
 	// prior attempt already installed the snapshot (bit / healed above):
 	// re-restoring would destroy commits made on the running rolled-back
 	// daemon and delete <ConfigDBDir>.old with no copy (#16529).
+	//
+	// #19393: for a legacy ROLLINGBACK resume that has not yet flipped to
+	// PreviousVersion, check byte-identity AFTER StopUnit (when no target
+	// daemon is running to flush a shutdown mutation into ConfigDBDir) and
+	// NEVER trust bare <ConfigDBDir>.old existence (every successful
+	// operator rollback retains .old permanently, and a mid-swap crash
+	// leaves .old present with ConfigDBDir absent).
+	if !dbAlreadyRestored && resuming && j.AdvancedStateFloor && j.DBSnapshotPath != "" {
+		if restored, herr := r.autoRollbackDBAlreadyRestored(j); herr != nil {
+			r.logf("upgrade: rollback: cannot prove a prior DB restore (%v); proceeding with the restore", herr)
+		} else if restored {
+			dbAlreadyRestored = true
+			j.AutoRollbackDBRestored = true
+			r.logf("upgrade: rollback: config DB already restored from %s by a prior attempt; adopting the restored bit and skipping the restore", j.DBSnapshotPath)
+			if err := r.saveJournal(j); err != nil {
+				return fmt.Errorf("rollback: journal healed DB-restored state: %w", err)
+			}
+		}
+	}
 	if j.AdvancedStateFloor && j.DBSnapshotPath != "" && !dbAlreadyRestored {
 		// Persist the restored bit and the rollback intent BEFORE the
 		// swap: a crash inside the swap, or the health-gate preservation
@@ -544,38 +554,35 @@ func (r *Runner) rollback(j *Journal) error {
 	return r.clearJournal()
 }
 
-// autoRollbackDBAlreadyRestored reports whether a prior auto-rollback
-// attempt already installed j's DB snapshot, for a journal that predates
-// the AutoRollbackDBRestored bit (#16529 legacy healing). Two signals,
-// either sufficient:
+// autoRollbackDBAlreadyRestored reports whether the quiescent live config DB
+// is already byte-identical to j's DB snapshot, for a resumed legacy
+// ROLLINGBACK journal that predates AutoRollbackDBRestored (#16529, #19393).
 //
-//   - <ConfigDBDir>.old exists: the crash-safe swap renames the live dir
-//     to .old BEFORE renaming the staged snapshot into place, and the
-//     non-retained cleanup removes .old only AFTER the swap completes.
-//     A surviving .old therefore proves the swap ran (completed, or
-//     crashed between the renames — in which case the live dir is the
-//     snapshot or absent-with-.restore.partial, never post-rollback
-//     commits, so skipping the re-restore loses nothing).
-//   - the live DB is byte-identical to the snapshot: the swap installed
-//     it and nothing has written since. Any commit made on the running
-//     rolled-back daemon would have diverged the tree, so identity
-//     proves skipping the restore destroys no commit.
+// Bare <ConfigDBDir>.old existence is deliberately NOT checked here (#19393):
+//   - every successful operator rollback (`xpfd upgrade --rollback`) retains
+//     <ConfigDBDir>.old permanently after clearing its journal, so a stale
+//     .old on disk does not prove this auto-rollback ran its DB swap;
+//   - a crash mid-swap between Rename(ConfigDBDir, .old) and
+//     Rename(.restore.partial, ConfigDBDir) leaves .old present while
+//     ConfigDBDir is absent — short-circuiting on .old would skip
+//     restoreDBSnapshot's .restore.partial completion branch and boot
+//     PreviousVersion with no config DB.
+//
+// Callers invoke this only on a ROLLINGBACK resume and only AFTER StopUnit
+// has stopped the failed target daemon. Post-rollback commits on a running
+// PreviousVersion are protected earlier by the current==PreviousVersion
+// adoption check before StopUnit.
 //
 // An error means "cannot prove" — the caller proceeds with the restore,
 // exactly the pre-#16529 behaviour.
 func (r *Runner) autoRollbackDBAlreadyRestored(j *Journal) (bool, error) {
-	if _, err := os.Stat(r.cfg.ConfigDBDir + ".old"); err == nil {
-		return true, nil
-	} else if err != nil && !os.IsNotExist(err) {
-		return false, err
-	}
 	if _, err := os.Stat(r.cfg.ConfigDBDir); err != nil {
 		if os.IsNotExist(err) {
 			// Live dir absent: either the swap crashed mid-rename (the
 			// restore's recovery branch completes it) or there is nothing
 			// to protect. Not proof of a completed restore by itself —
-			// but with no live DB there are no commits to destroy, and
-			// the restore below is still required to install the DB, so
+			// with no live DB there are no commits to destroy, and the
+			// restore below is still required to install the DB, so
 			// report not-restored and let it run.
 			return false, nil
 		}

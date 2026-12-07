@@ -372,11 +372,18 @@ the destination and the daemon re-proves healthy, the rollback
 completes **without stopping the daemon or touching its DB**; if it
 does not re-prove healthy, the full stop → flip → start sequence runs
 but the restore is still skipped. Journals written before the auto bit
-existed are healed on resume from the swap's own residue — a surviving
-`.old`, a live DB byte-identical to the snapshot, or (for a
-`ROLLINGBACK` journal with `AdvancedStateFloor`) `current` already
-naming the destination, which proves the mandatory
-restore-before-flip order already ran.
+existed are healed **only on a `ROLLINGBACK` resume** (#19393) from two
+signals: (1) `current` already naming the destination before `STOP` (for
+a `ROLLINGBACK` journal with `AdvancedStateFloor`, proving the mandatory
+restore-before-flip order already ran, enabling the no-stop fast path and
+protecting post-rollback commits), or (2) post-`STOP` byte-identity
+between the quiescent live config DB and `DBSnapshotPath`. First-attempt
+auto-rollback (`STOPPED`/`FLIPPED`) never runs legacy healing, and bare
+`<ConfigDBDir>.old` existence is never treated as proof of a completed
+auto-rollback restore — every successful operator rollback retains `.old`
+permanently, and a mid-swap crash leaves `.old` present while
+`<ConfigDBDir>` is absent and still requires `.restore.partial`
+completion.
 
 #### Operator rollback verb and envelope policy (#10024)
 

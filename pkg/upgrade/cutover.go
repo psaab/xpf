@@ -357,8 +357,8 @@ func (r *Runner) Run(opts Options) (err error) {
 	// the failed forward cut. Operator rollback journals use the retained-DB
 	// path so a retry cannot destroy ConfigDBDir+".old". Auto-rollback
 	// journals resume through rollback(), which now persists
-	// AutoRollbackDBRestored before its swap and heals legacy preserved
-	// journals from the swap's residue (.old / byte-identity), so a resume
+	// AutoRollbackDBRestored before its swap and heals legacy ROLLINGBACK
+	// journals from current==PreviousVersion or post-STOP byte-identity, so a resume
 	// never re-restores over commits made on a running rolled-back daemon
 	// and never stops a daemon that re-proves healthy (#16529).
 	if j.State == StateRollingBack {
