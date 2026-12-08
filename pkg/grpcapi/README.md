@@ -225,7 +225,7 @@ addition to the post-decode `#5278` interceptors:
   `MonitorPacketDrop`, `Ping`, `Traceroute`) are preserved; preface-only idle
   connections and post-`ExitConfigure` idle connections are reaped cleanly.
 
-**Fabric pre-auth connection bound (#16478).** Per-RPC auth cannot bound
+**Fabric pre-auth connection bound (#16478, #19347).** Per-RPC auth cannot bound
 connection admission: a host without the PSK that completes the HTTP/2
 handshake and sends no RPC held ~73 KiB heap, 3 goroutines and an FD per
 connection, unbounded (the gRPC sibling of the session-sync flood #5303).
@@ -237,8 +237,13 @@ Excess connections close immediately before grpc.Server spawns anything,
 are counted (`Server.FabricConnRefusals()`, exported as
 `xpf_fabric_conn_refusals_total` / `xpf_fabric_conn_active` via the
 daemon-wired `api.Config.FabricConnStatsFn` hook) and rate-logged ~1/sec;
-a refusal surfaces as a temporary Accept error so the serve loop retries
-instead of exiting. Slots release exactly once on first Close and are held
+refusals are absorbed inside `fabricBoundedListener.Accept` (closing and
+counting the excess connection and looping back to the underlying listener
+instead of returning a `Temporary()` error, so `grpc.Server.Serve` never
+enters its 5 ms–1 s exponential accept backoff and a continuous non-peer
+refusal flood cannot starve the peer's reserved slots, while real listener
+errors such as `net.ErrClosed` on shutdown still return immediately). Slots
+release exactly once on first Close and are held
 for the connection's whole life. `buildFabricServer` additionally sets
 `KeepaliveParams{MaxConnectionIdle: 5m, MaxConnectionAge: 1h (+30s grace)}`
 and `ConnectionTimeout(30s)`: idle preface-only connections are

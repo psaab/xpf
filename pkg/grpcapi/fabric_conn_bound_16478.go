@@ -50,7 +50,6 @@ package grpcapi
 // (TestFabricConnBoundDefaults16478 pins the shipped values).
 
 import (
-	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -125,18 +124,22 @@ func newFabricConnGate(limit, reserve int, isPeer func(net.Addr) bool) *fabricCo
 	return &fabricConnGate{limit: limit, reserve: reserve, isPeer: isPeer}
 }
 
-// tryAcquire claims one slot for a connection from remote. It never
-// blocks: a full applicable pool refuses. Non-peer sources are capped at
-// limit-reserve; peer sources may use the full limit. The peerHeld count
-// is advisory accounting for FabricConnActive's breakdown — the binding
-// check is the single active count against the source's limit.
-func (g *fabricConnGate) tryAcquire(remote net.Addr) bool {
+// tryAcquire claims one slot for a connection from remote and reports
+// whether the connection was admitted and whether it was classified as a
+// peer. It never blocks: a full applicable pool refuses. Non-peer sources
+// are capped at limit-reserve; peer sources may use the full limit. The
+// peerHeld count is advisory accounting for FabricConnActive's breakdown —
+// the binding check is the single active count against the source's limit.
+// Returning the peer classification lets Accept pass the exact same flag
+// into fabricGatedConn without re-evaluating isPeer (preventing peerHeld
+// drift if fabricPeerAddrFn changes mid-Accept).
+func (g *fabricConnGate) tryAcquire(remote net.Addr) (admitted, peer bool) {
 	// Keep invalid in-package struct literals fail-closed too; otherwise a
 	// zero/negative reserve can remove the partition or exceed the total.
 	if g.limit <= 0 || g.reserve <= 0 || g.reserve > g.limit {
-		return false
+		return false, false
 	}
-	peer := g.isPeer != nil && g.isPeer(remote)
+	peer = g.isPeer != nil && g.isPeer(remote)
 	limit := int64(g.limit)
 	if !peer {
 		limit -= int64(g.reserve)
@@ -144,13 +147,13 @@ func (g *fabricConnGate) tryAcquire(remote net.Addr) bool {
 	for {
 		cur := g.active.Load()
 		if cur >= limit {
-			return false
+			return false, peer
 		}
 		if g.active.CompareAndSwap(cur, cur+1) {
 			if peer {
 				g.peerHeld.Add(1)
 			}
-			return true
+			return true, peer
 		}
 	}
 }
@@ -309,44 +312,44 @@ func fabricPeerIP(s string) netip.Addr {
 }
 
 // A fabricBoundedListener refuses (closes + counts) accepted connections
-// past the gate limit. Accepted-but-refused connections never reach
-// grpc.Server, so they cost no goroutine and no HTTP/2 buffer — only the
-// accept itself.
+// past the gate limit inside Accept itself. Accepted-but-refused connections
+// never reach grpc.Server, so they cost no goroutine, no HTTP/2 buffer, and
+// no grpc.Server temporary-error accept-loop backoff (#19347).
 type fabricBoundedListener struct {
 	net.Listener
 	gate *fabricConnGate
 }
 
 func (l *fabricBoundedListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		// Listener errors (including close during shutdown) carry no
-		// connection and claim no slot.
-		return nil, err
-	}
-	if !l.gate.tryAcquire(c.RemoteAddr()) {
-		l.gate.noteRefusal(c.RemoteAddr())
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			// Listener errors (including close during shutdown) carry no
+			// connection and claim no slot; surface them immediately so
+			// grpc.Server.Serve exits cleanly on shutdown or applies its
+			// own handling to real OS accept errors.
+			return nil, err
+		}
+		if c == nil || l.gate == nil {
+			return c, nil
+		}
+		remote := c.RemoteAddr()
+		if admitted, peer := l.gate.tryAcquire(remote); admitted {
+			return &fabricGatedConn{Conn: c, gate: l.gate, peer: peer}, nil
+		}
+		// #19347: absorb gate refusals inside Accept rather than returning a
+		// Temporary() net.Error to grpc.Server.Serve. Returning a temporary
+		// error triggers grpc.Server's 5ms->1s exponential tempDelay sleep on
+		// the listener's single accept goroutine, allowing an unauthenticated
+		// on-segment host holding the non-peer pool and continuously dialing
+		// to throttle the listener to ~1 accept/s and starve the peer's
+		// #16478 reserved slots. Looping back to l.Listener.Accept blocks on
+		// the kernel accept queue until another connection arrives or the
+		// listener closes.
+		l.gate.noteRefusal(remote)
 		_ = c.Close()
-		// Refusal must not surface as an Accept error: grpc.Server treats
-		// a non-temporary Accept error as fatal and would exit the serve
-		// loop, turning the DoS bound into a self-DoS. A temporary error
-		// makes it back off and retry — the next Accept then blocks on
-		// the real listener until another connection arrives.
-		return nil, fabricTemporaryAcceptError{err: errors.New("grpcapi: fabric connection-count bound reached (#16478)")}
 	}
-	peer := l.gate.isPeer != nil && l.gate.isPeer(c.RemoteAddr())
-	return &fabricGatedConn{Conn: c, gate: l.gate, peer: peer}, nil
 }
-
-// fabricTemporaryAcceptError implements net.Error with Temporary() == true
-// so grpc.Server's accept loop backs off and retries instead of exiting
-// (grpc-go checks Temporary() via its internal isTemporary helper).
-type fabricTemporaryAcceptError struct{ err error }
-
-func (e fabricTemporaryAcceptError) Error() string   { return e.err.Error() }
-func (e fabricTemporaryAcceptError) Timeout() bool   { return false }
-func (e fabricTemporaryAcceptError) Temporary() bool { return true }
-func (e fabricTemporaryAcceptError) Unwrap() error   { return e.err }
 
 // fabricGatedConn releases its gate slot exactly once, on first Close.
 // The peer flag is the classification made at Accept time, so release
