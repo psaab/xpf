@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"log/slog"
 	"slices"
 	"sort"
@@ -295,13 +296,12 @@ func (m *Manager) PublishRouteOverlaySnapshotOutcome(cfg *config.Config, overlay
 	// so a refused publish also leaves the desired-overlay cache at its
 	// last-applied baseline (the #3760 mutate-after-success contract).
 	//
-	// In EVERY legitimate route-only publish cfg IS the applied config: the
-	// ip-monitoring actuator passes store.ActiveConfig() and the route-leak
-	// reconcile passes the just-applied cfg, both pointer-identical to
-	// m.lastSnapshot.Config (ApplyConfig stores the exact object ActiveConfig
-	// returns). The pointer check short-circuits that common fast path; the
-	// content fallback only rejects a genuinely divergent config, never a
-	// distinct-but-equal one.
+	// In a legitimate route-only publish, cfg is content-equal to the applied
+	// config: usually pointer-identical to m.lastSnapshot.Config, or a
+	// content-equal base pointer after an unchanged-DNS background apply leaves
+	// m.lastSnapshot.Config on its resolved clone (#17744, #19361). The pointer
+	// check short-circuits the common fast path; the content fallback only
+	// rejects a genuinely divergent config, never a distinct-but-equal one.
 	if routeOnlyPublishHybrid(cfg, m.lastSnapshot.Config) {
 		return RouteOverlayRetained, fmt.Errorf("refusing route-only publish: cfg content differs from the applied " +
 			"snapshot; publishing would ACK a config whose snapshot sections were not rebuilt (#5680)")
@@ -637,6 +637,12 @@ func configsContentEqual(a, b *config.Config) bool {
 	if !dnsAnswersContentEqual16606(a, b) {
 		return false
 	}
+	// #19361: other helper-visible json:"-" fields (including range/wildcard
+	// ExpandedPrefixes and ZoneConfig.Functional on strict commits, plus
+	// tolerant quarantine/unresolvable markers) are invisible to json.Marshal.
+	if helperVisibleNonJSONDigest19361(a) != helperVisibleNonJSONDigest19361(b) {
+		return false
+	}
 	// #9161: the redacted marshal cannot see a secret the helper CAN see.
 	return helperVisibleSecretDigest9161(a) == helperVisibleSecretDigest9161(b)
 }
@@ -712,6 +718,202 @@ func helperVisibleSecretDigest9161(cfg *config.Config) [sha256.Size]byte {
 		}
 	}
 	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func writeDigestStr19361(h hash.Hash, s string) {
+	fmt.Fprintf(h, "%d:%s\x00", len(s), s)
+}
+
+func writeDigestStrings19361(h hash.Hash, tag string, ss []string) {
+	fmt.Fprintf(h, "%s:%d:", tag, len(ss))
+	for _, s := range ss {
+		writeDigestStr19361(h, s)
+	}
+}
+
+func writeDigestSortedKeySet19361(h hash.Hash, tag string, m map[string]struct{}) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	writeDigestStrings19361(h, tag, keys)
+}
+
+func digestAddressBookNonJSON19361(h hash.Hash, scope string, b *config.AddressBook) {
+	if b == nil {
+		return
+	}
+	writeDigestStr19361(h, "ab:"+scope)
+	writeDigestStr19361(h, b.AttachedBookName)
+	fmt.Fprintf(h, "c:%t\x00", b.AttachedBookConflict)
+	writeDigestSortedKeySet19361(h, "col", b.CollidingNames)
+	fmt.Fprintf(h, "unk:%d:", len(b.UnknownBookEntries))
+	for _, u := range b.UnknownBookEntries {
+		writeDigestStr19361(h, u.Keyword)
+		writeDigestStrings19361(h, "n", u.Names)
+	}
+	names := make([]string, 0, len(b.Addresses))
+	for name := range b.Addresses {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		a := b.Addresses[name]
+		if a == nil {
+			continue
+		}
+		writeDigestStr19361(h, "addr:"+name)
+		writeDigestStrings19361(h, "exp", a.ExpandedPrefixes)
+		writeDigestStr19361(h, a.OversizedRange)
+		writeDigestStrings19361(h, "dup", a.DuplicatePrefixes)
+		writeDigestStr19361(h, a.RangeSpec)
+		writeDigestStr19361(h, a.WildcardSpec)
+	}
+}
+
+func digestZonesNonJSON19361(h hash.Hash, zones map[string]*config.ZoneConfig) {
+	names := make([]string, 0, len(zones))
+	for name := range zones {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		z := zones[name]
+		if z == nil {
+			continue
+		}
+		writeDigestStr19361(h, "zone:"+name)
+		fmt.Fprintf(h, "f:%t;d:%t;s:%t\x00", z.Functional, z.DroppedEnforcementChild, z.ScreenProfileConfigured)
+		writeDigestStrings19361(h, "uzc", z.UnknownZoneChildren)
+		writeDigestStrings19361(h, "dei", z.DroppedEnforcementInterfaces)
+		digestAddressBookNonJSON19361(h, "zone/"+name, z.AddressBook)
+	}
+}
+
+func digestFirewallPoolNonJSON19361(h hash.Hash, tag string, pool map[string]*config.FirewallFilter) {
+	names := make([]string, 0, len(pool))
+	for name := range pool {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		f := pool[name]
+		if f == nil {
+			continue
+		}
+		writeDigestStr19361(h, tag+":"+name)
+		fmt.Fprintf(h, "t:%d:", len(f.Terms))
+		for _, term := range f.Terms {
+			if term == nil {
+				h.Write([]byte("nil\x00"))
+				continue
+			}
+			writeDigestStr19361(h, term.Name)
+			fmt.Fprintf(h, "ue:%t\x00", term.UncoveredFamilyExcept16001)
+		}
+	}
+}
+
+// helperVisibleNonJSONDigest19361 digests helper-visible config fields tagged
+// `json:"-"` that json.Marshal omits (#19361). Strict-commit features such as
+// range-address/wildcard-address (Address.ExpandedPrefixes) and functional
+// zones (ZoneConfig.Functional), plus tolerant-load quarantine and
+// unresolvable markers, reach the userspace snapshot without appearing in
+// Config JSON; omitting them from configsContentEqual would allow a partial
+// publisher to accept a divergent config after a failed full apply.
+func helperVisibleNonJSONDigest19361(cfg *config.Config) [sha256.Size]byte {
+	var out [sha256.Size]byte
+	if cfg == nil {
+		return out
+	}
+	h := sha256.New()
+	digestAddressBookNonJSON19361(h, "global", cfg.Security.AddressBook)
+	namedBooks := make([]string, 0, len(cfg.Security.NamedAddressBooks))
+	for name := range cfg.Security.NamedAddressBooks {
+		namedBooks = append(namedBooks, name)
+	}
+	sort.Strings(namedBooks)
+	for _, name := range namedBooks {
+		if nb := cfg.Security.NamedAddressBooks[name]; nb != nil {
+			digestAddressBookNonJSON19361(h, "named/"+name, &nb.AddressBook)
+		}
+	}
+	digestZonesNonJSON19361(h, cfg.Security.Zones)
+
+	screenNames := make([]string, 0, len(cfg.Security.Screen))
+	for name := range cfg.Security.Screen {
+		screenNames = append(screenNames, name)
+	}
+	sort.Strings(screenNames)
+	for _, name := range screenNames {
+		if sp := cfg.Security.Screen[name]; sp != nil {
+			writeDigestStr19361(h, "scr:"+name)
+			fmt.Fprintf(h, "bn:%t\x00", sp.BadNumericUnresolved)
+		}
+	}
+
+	schedNames := make([]string, 0, len(cfg.Schedulers))
+	for name := range cfg.Schedulers {
+		schedNames = append(schedNames, name)
+	}
+	sort.Strings(schedNames)
+	for _, name := range schedNames {
+		if sc := cfg.Schedulers[name]; sc != nil {
+			writeDigestStr19361(h, "sch:"+name)
+			fmt.Fprintf(h, "u:%t\x00", sc.Unresolvable)
+		}
+	}
+
+	fmt.Fprintf(h, "qri:%d:", len(cfg.QuarantinedRoutingInstances))
+	for _, ri := range cfg.QuarantinedRoutingInstances {
+		if ri == nil {
+			h.Write([]byte("nil\x00"))
+			continue
+		}
+		writeDigestStr19361(h, ri.Name)
+		writeDigestStr19361(h, ri.InstanceType)
+		writeDigestStrings19361(h, "if", ri.Interfaces)
+	}
+	fmt.Fprintf(h, "qric:%d:", len(cfg.QuarantinedRIMemberDeviceConflicts))
+	for _, c := range cfg.QuarantinedRIMemberDeviceConflicts {
+		writeDigestStr19361(h, c.LinuxName)
+		fmt.Fprintf(h, "cl:%d:", len(c.Claims))
+		for _, cl := range c.Claims {
+			writeDigestStr19361(h, cl.Instance)
+			writeDigestStr19361(h, cl.Member)
+		}
+	}
+	fmt.Fprintf(h, "qrip:%d:", len(cfg.QuarantinedRIMemberPrimaryClaims))
+	for _, p := range cfg.QuarantinedRIMemberPrimaryClaims {
+		writeDigestStr19361(h, p.Instance)
+		writeDigestStr19361(h, p.InterfaceKey)
+		writeDigestStr19361(h, p.LinuxName)
+	}
+
+	natRefs := make([]config.NATRuleSetRef, 0, len(cfg.LenientNATUndefinedZoneRuleSets))
+	for ref := range cfg.LenientNATUndefinedZoneRuleSets {
+		natRefs = append(natRefs, ref)
+	}
+	sort.Slice(natRefs, func(i, j int) bool {
+		if natRefs[i].Kind != natRefs[j].Kind {
+			return natRefs[i].Kind < natRefs[j].Kind
+		}
+		return natRefs[i].Name < natRefs[j].Name
+	})
+	fmt.Fprintf(h, "lnat:%d:", len(natRefs))
+	for _, ref := range natRefs {
+		writeDigestStr19361(h, ref.Kind)
+		writeDigestStr19361(h, ref.Name)
+		fmt.Fprintf(h, "v:%t\x00", cfg.LenientNATUndefinedZoneRuleSets[ref])
+	}
+
+	writeDigestSortedKeySet19361(h, "fwcol", cfg.Firewall.CollidingNames)
+	digestFirewallPoolNonJSON19361(h, "fw4", cfg.Firewall.FiltersInet)
+	digestFirewallPoolNonJSON19361(h, "fw6", cfg.Firewall.FiltersInet6)
+
 	copy(out[:], h.Sum(nil))
 	return out
 }

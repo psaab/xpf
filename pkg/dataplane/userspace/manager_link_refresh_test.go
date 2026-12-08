@@ -233,7 +233,11 @@ func TestInterfaceLinkRefreshTracksBindOnlyTunnelNetdev11530(t *testing.T) {
 		t.Fatalf("apply_snapshot requests after tunnel delete/recreate = %d, want 2", requestCount())
 	}
 
+	// A genuinely content-divergent stale config must still be refused even
+	// when the live link MTU changes (#19361).
 	stale := *cfg
+	stale.System.HostName = "stale-tunnel-config-19361"
+	setLink(17, 1700)
 	before := append([]InterfaceSnapshot(nil), m.lastSnapshot.Interfaces...)
 	published, err = m.RefreshInterfaceRowsForLink(&stale, linuxName)
 	if err != nil || published || !reflect.DeepEqual(before, m.lastSnapshot.Interfaces) || requestCount() != 2 {

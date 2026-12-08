@@ -97,8 +97,11 @@ func (m *Manager) RefreshInterfaceRowsForLink(cfg *config.Config, linuxName stri
 	}
 	// The caller samples ActiveConfig only after acquiring applySem. Refuse a
 	// stale or failed config apply rather than making a hybrid snapshot from a
-	// config the helper has not accepted.
-	if cfg == nil || cfg != current.Config {
+	// config the helper has not accepted. Use the same content-equality fallback
+	// as the sibling partial publishers (#19361): a background apply of a
+	// dns-name config with unchanged answers leaves m.lastSnapshot.Config on the
+	// resolved clone while store.ActiveConfig stays on the base pointer.
+	if cfg == nil || routeOnlyPublishHybrid(cfg, current.Config) {
 		return false, nil
 	}
 	if m.proc == nil || m.proc.Process == nil {
@@ -109,6 +112,9 @@ func (m *Manager) RefreshInterfaceRowsForLink(cfg *config.Config, linuxName stri
 	// #16153 (P3): retained clone via the shared pipeline (the generation
 	// is this publisher's own max(generation, current.Generation)+1 below).
 	next, _ := m.cloneRetainedSnapshotLocked()
+	if next.pmechInventoryConfig == current.Config {
+		next.pmechInventoryConfig = cfg
+	}
 	next.Config = cfg
 
 	// Always rebuild from the desired config. Cloning current.Interfaces would
