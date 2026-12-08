@@ -582,6 +582,12 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 		state.restoreDataplaneArmed = d.dataplaneArmed.Load()
 	}
 
+	var ipv6Raised bool
+	defer func() {
+		if ipv6Raised {
+			d.resendRABurstAfterTransitReopen("rxvlan-audit")
+		}
+	}()
 	d.transitGateMu.Lock()
 	defer d.transitGateMu.Unlock()
 	var barrierErr error
@@ -648,7 +654,7 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 
 	kernelReady := d.dataplaneArmed.Load() && d.attachedXDPLinks() > 0
 	helperRunning, crashLooping := d.helperSupervisorState()
-	opened := d.writeTransitGateLocked("rxvlan-audit", kernelReady && helperRunning)
+	opened, ipv6Raised := d.writeTransitGateStatusLocked("rxvlan-audit", kernelReady && helperRunning)
 	// F2: same preserve-only rule as markDataplaneArmed above.
 	if !helperRunning && !crashLooping {
 		d.applyTransitElectionDebtKeepArm(false, false, true)

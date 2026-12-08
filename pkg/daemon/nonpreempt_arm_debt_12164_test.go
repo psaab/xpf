@@ -25,7 +25,9 @@ func TestUnattachedDataplaneClosesTransitAndKeepsStandalonePrimary12164(t *testi
 	// node's repair path and VIP ownership.
 	rt.setCount(0, false)
 	d.reassertTransitGate("test-detach")
-	waitTransitKnobs9725(t, v4, v6, "0")
+	// #19355: armed temporary closed window with verified inet+bridge DROP
+	// barrier closes IPv4 ip_forward while preserving IPv6 forwarding=1.
+	waitTransitKnobsPair9725(t, v4, v6, "0", "1")
 	if got := lastBarrierCall(fence); got != "install" {
 		t.Fatalf("closed transit gate barrier = %q, want install", got)
 	}

@@ -124,17 +124,24 @@ func TestFailedHelperBringUpRaisesElectionDebtAndDemotesPrimary19267(t *testing.
 	// Reassert transit gate against the real Manager/Adapter state.
 	d.reassertTransitGate("bringup-failed")
 
-	// Kernel transit must close (unconditional barrier + forwarding sysctls 0).
+	// Kernel transit must close (unconditional inet+bridge barrier + IPv4
+	// ip_forward=0; IPv6 forwarding=1 is preserved while the verified barrier
+	// blocks IPv6 transit so solicited NUD NAs keep Router=1, #19355).
 	if got := lastBarrierCall(barrier); got != "install" {
 		t.Fatalf("failed bring-up transit barrier = %q, want install (closed)", got)
 	}
-	for name, path := range map[string]string{"v4": v4, "v6": v6} {
-		raw, err := os.ReadFile(path)
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"v4", v4, "0"},
+		{"v6", v6, "1"},
+	} {
+		raw, err := os.ReadFile(tc.path)
 		if err != nil {
-			t.Fatalf("read %s sysctl: %v", name, err)
+			t.Fatalf("read %s sysctl: %v", tc.name, err)
 		}
-		if got := strings.TrimSpace(string(raw)); got != "0" {
-			t.Fatalf("%s forwarding sysctl = %q after failed bring-up, want \"0\"", name, got)
+		if got := strings.TrimSpace(string(raw)); got != tc.want {
+			t.Fatalf("%s forwarding sysctl = %q after failed bring-up, want %q", tc.name, got, tc.want)
 		}
 	}
 

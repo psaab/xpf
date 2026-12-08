@@ -66,8 +66,24 @@ import (
 //
 // The armed fence is installed before the transit sysctls are raised. If the
 // fence cannot be installed, the sysctls remain zero. A closed-gate transition
-// always restores the unconditional barrier before writing zero, so a stale
+// always restores the unconditional barrier before closing sysctls, so a stale
 // pinhole set cannot survive a detach race.
+//
+// #19355 IPv6 Router-flag preservation: writing 0 to
+// /proc/sys/net/ipv6/conf/all/forwarding clears idev->cnf.forwarding on every
+// interface, making the Linux kernel answer solicited NUD Neighbor
+// Solicitations with Router=0 so RFC 4861 §7.2.5 hosts delete the firewall
+// from their Default Router List until the next unsolicited RA (up to 600s).
+// During temporary runtime closed-gate windows while the dataplane is armed
+// (helper restart/respawn or transient zero attached XDP links), once the
+// unconditional inet+bridge nftables forward-DROP barrier is installed without
+// error, ip_forward is driven to 0 while ipv6.conf.all.forwarding is preserved
+// (never raised while closed) so Router=1 NAs continue while zero IPv6 transit
+// can forward. Disarmed/unarmed/boot/shutdown states and any barrier install
+// failure (including missing bridge family or nil installer) still fail closed
+// to ipv6.conf.all.forwarding=0. Whenever ipv6.conf.all.forwarding transitions
+// 0 -> 1 on reopen, d.ra.ResendBurst() runs outside transitGateMu so hosts
+// recover their default route immediately.
 //
 // #7191 added the post-attach arm-coverage proof. Coverage still gates the
 // arm bit, while #9725 additionally requires a fresh kernel XDP-link census
@@ -391,7 +407,12 @@ func (d *Daemon) removeUnownedBootInputBarrier16458Status() (bool, error) {
 	return true, nil
 }
 
-// writeTransitForwardSysctls drives both transit knobs to on/off.
+// writeTransitForwardSysctlsTracked drives the kernel transit-forwarding
+// sysctls and reports whether ipv6.conf.all.forwarding transitioned 0 -> 1.
+// When on is false and preserveIPv6 is true (permitted only while armed with
+// an active unconditional inet+bridge forward-DROP barrier, #19355),
+// ipv4 ip_forward is still driven to 0 while ipv6.conf.all.forwarding is left
+// untouched so solicited NUD NAs keep Router=1 without allowing IPv6 transit.
 //
 // BestEffortKernelKnob per docs/engineering-style.md "Persistence classes":
 // procfs has no rename, so the atomic writers are impossible by construction
@@ -406,18 +427,51 @@ func (d *Daemon) removeUnownedBootInputBarrier16458Status() (bool, error) {
 // has already made the arm decision. The failure direction that matters is
 // "could not close transit", which is why it is a Warn on a line that names
 // the value it failed to set.
-func writeTransitForwardSysctls(on bool) {
+func writeTransitForwardSysctlsTracked(on, preserveIPv6 bool) (ipv6Raised bool) {
 	want := "0"
 	if on {
 		want = "1"
 	}
 	for _, path := range transitForwardSysctlPaths() {
-		if _, err := fsatomic.WriteKernelKnob(path, want); err != nil {
+		if !on && preserveIPv6 && path == ipv6ForwardSysctlPath {
+			continue
+		}
+		changed, err := fsatomic.WriteKernelKnob(path, want)
+		if err != nil {
 			slog.Warn("failed to set kernel transit-forwarding sysctl",
 				"path", path, "value", want, "err", err)
+			continue
+		}
+		if on && path == ipv6ForwardSysctlPath && changed {
+			ipv6Raised = true
 		}
 	}
 	applyNoRedirectsPosture()
+	return ipv6Raised
+}
+
+// writeTransitForwardSysctls drives both transit knobs to on/off.
+func writeTransitForwardSysctls(on bool) {
+	writeTransitForwardSysctlsTracked(on, false)
+}
+
+// transitGateRABurstFn triggers an immediate unsolicited RA burst after
+// ipv6.conf.all.forwarding transitions 0 -> 1 so RFC 4861 hosts that saw a
+// Router=0 NA during a fail-closed window restore their default route without
+// waiting up to 600s (#19355). Package var so unit tests can observe reopen
+// bursts without opening real ICMPv6 sockets.
+var transitGateRABurstFn = func(d *Daemon) {
+	if d != nil && d.ra != nil {
+		d.ra.ResendBurst()
+	}
+}
+
+func (d *Daemon) resendRABurstAfterTransitReopen(stage string) {
+	if d == nil || !d.dataplaneArmed.Load() || d.directVIPShuttingDown.Load() {
+		return
+	}
+	slog.Info("transit gate reopened IPv6 forwarding; triggering RA burst", "stage", stage)
+	transitGateRABurstFn(d)
 }
 
 // dataplaneDisarmOrigin classifies why dataplaneArmed is false (#19118).
@@ -442,14 +496,16 @@ const (
 func (d *Daemon) DataplaneArmed() bool { return d.dataplaneArmed.Load() }
 
 // markDataplaneArmedLocked sets the armed state and re-evaluates the transit
-// gate and synthetic RG election debt. Caller holds d.transitGateMu.
-func (d *Daemon) markDataplaneArmedLocked(stage string) bool {
+// gate and synthetic RG election debt. Caller holds d.transitGateMu and must
+// invoke resendRABurstAfterTransitReopen outside the lock when ipv6Raised is
+// true (#19355).
+func (d *Daemon) markDataplaneArmedLocked(stage string) (opened, ipv6Raised bool) {
 	d.dataplaneArmed.Store(true)
 	d.dataplaneDisarmOrigin.Store(uint32(dataplaneDisarmNone))
 	kernelReady := d.attachedXDPLinks() > 0
 	helperRunning, crashLooping := d.helperSupervisorState()
 	notReady := d.helperElectionNotReady()
-	opened := d.writeTransitGateLocked(stage, kernelReady && helperRunning)
+	opened, ipv6Raised = d.writeTransitGateStatusLocked(stage, kernelReady && helperRunning)
 	// F2: a dead non-looping helper must not wipe a fenced arm debt (the
 	// old `!helperRunning || opened` disjunct reported dataplaneReady=true
 	// whenever the helper was down — fail-open). Preserve the arm bit, but
@@ -461,7 +517,7 @@ func (d *Daemon) markDataplaneArmedLocked(stage string) bool {
 	} else {
 		d.applyTransitElectionDebt(kernelReady && opened && !notReady, crashLooping)
 	}
-	return opened
+	return opened, ipv6Raised
 }
 
 // markDataplaneArmed records a successful Start (or owning-boundary recovery).
@@ -473,8 +529,11 @@ func (d *Daemon) markDataplaneArmed(stage string) {
 		return
 	}
 	d.transitGateMu.Lock()
-	opened := d.markDataplaneArmedLocked(stage)
+	opened, ipv6Raised := d.markDataplaneArmedLocked(stage)
 	d.transitGateMu.Unlock()
+	if ipv6Raised {
+		d.resendRABurstAfterTransitReopen(stage)
+	}
 	slog.Info("dataplane armed; transit gate re-evaluated", "stage", stage,
 		"kernel_transit_open", opened)
 }
@@ -501,8 +560,11 @@ func (d *Daemon) rearmDataplaneFromApply(stage string) bool {
 			"stage", stage, "reason", reason)
 		return false
 	}
-	opened := d.markDataplaneArmedLocked(stage)
+	opened, ipv6Raised := d.markDataplaneArmedLocked(stage)
 	d.transitGateMu.Unlock()
+	if ipv6Raised {
+		d.resendRABurstAfterTransitReopen(stage)
+	}
 	slog.Info("dataplane armed; transit gate re-evaluated", "stage", stage,
 		"kernel_transit_open", opened)
 	return true
@@ -631,12 +693,17 @@ func (d *Daemon) markDataplaneNotArmed(stage, reason string) {
 }
 
 func (d *Daemon) openTransitGateLocked() error {
+	_, err := d.openTransitGateStatusLocked()
+	return err
+}
+
+func (d *Daemon) openTransitGateStatusLocked() (bool, error) {
 	if nftInst() == nil {
-		writeTransitForwardSysctls(true)
-		return nil
+		return writeTransitForwardSysctlsTracked(true, false), nil
 	}
 	if lease, ok := d.dataplane().(attachedXDPFenceLease); ok && lease != nil {
-		return lease.WithAttachedXDPFence(func(ifindexes []int) error {
+		var ipv6Raised bool
+		err := lease.WithAttachedXDPFence(func(ifindexes []int) error {
 			if len(ifindexes) == 0 {
 				return fmt.Errorf("armed transit fence has no kernel-proven XDP links")
 			}
@@ -656,15 +723,15 @@ func (d *Daemon) openTransitGateLocked() error {
 				}
 				return err
 			}
-			writeTransitForwardSysctls(true)
+			ipv6Raised = writeTransitForwardSysctlsTracked(true, false)
 			return nil
 		})
+		return ipv6Raised, err
 	}
 	if err := d.applyTransitBarrier(true); err != nil {
-		return err
+		return false, err
 	}
-	writeTransitForwardSysctls(true)
-	return nil
+	return writeTransitForwardSysctlsTracked(true, false), nil
 }
 
 // applyTransitBarrier drives the nftables forward fence from the same arm

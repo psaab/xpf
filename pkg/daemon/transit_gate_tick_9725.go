@@ -105,31 +105,52 @@ func (d *Daemon) transitKernelReady() bool {
 // lock across both operations, so a detach cannot invalidate the allowlist
 // between them.
 func (d *Daemon) writeTransitGateLocked(stage string, open bool) bool {
+	opened, _ := d.writeTransitGateStatusLocked(stage, open)
+	return opened
+}
+
+func (d *Daemon) writeTransitGateStatusLocked(stage string, open bool) (opened, ipv6Raised bool) {
 	if open {
-		if err := d.openTransitGateLocked(); err != nil {
+		raised, err := d.openTransitGateStatusLocked()
+		if err != nil {
 			// An armed fence may already be live from a previous reassert.
 			// Restore the unconditional barrier before dropping the sysctls,
 			// otherwise bridge forwarding could continue through stale rules.
-			if barrierErr := d.applyTransitBarrier(false); barrierErr != nil {
+			barrierErr := d.applyTransitBarrier(false)
+			if barrierErr != nil {
 				slog.Error("armed transit fence failed and unconditional barrier "+
 					"restore also failed; keeping kernel transit forwarding disabled",
 					"stage", stage, "err", err, "barrier_err", barrierErr)
 			}
-			writeTransitForwardSysctls(false)
+			// #19355: preserve ipv6.conf.all.forwarding only when armed AND
+			// the unconditional inet+bridge forward-DROP barrier is active;
+			// any barrier failure (including missing bridge family or nil
+			// installer) fails closed to ipv6.conf.all.forwarding=0.
+			preserveIPv6 := d.dataplaneArmed.Load() && nftInst() != nil && barrierErr == nil
+			writeTransitForwardSysctlsTracked(false, preserveIPv6)
 			slog.Error("armed transit fence install failed; keeping kernel transit forwarding disabled",
-				"stage", stage, "err", err)
-			return false
+				"stage", stage, "err", err, "ipv6_router_flag_preserved", preserveIPv6)
+			return false, false
 		}
 		slog.Debug("transit gate re-evaluated open", "stage", stage)
-		return true
+		return true, raised
 	}
 	// Always install the unconditional barrier while the gate is closed.
 	// ip_forward=0 does not govern bridge forwarding, and an armed XDP-link
 	// count can change independently of the fence's name snapshot.
-	_ = d.applyTransitBarrier(false)
-	writeTransitForwardSysctls(false)
-	slog.Debug("transit gate re-evaluated closed", "stage", stage)
-	return false
+	barrierErr := d.applyTransitBarrier(false)
+	// #19355: during a temporary closed-gate window on an armed dataplane
+	// (helper restart/respawn or zero attached XDP links), keep
+	// ipv6.conf.all.forwarding untouched once the unconditional inet+bridge
+	// forward-DROP barrier is installed so solicited NUD NAs keep Router=1
+	// while zero IPv6 transit can forward. If the barrier fails to install
+	// (e.g. missing bridge nf_tables family or kernel error) or the
+	// dataplane is disarmed/unarmed, fail closed to forwarding=0.
+	preserveIPv6 := d.dataplaneArmed.Load() && nftInst() != nil && barrierErr == nil
+	writeTransitForwardSysctlsTracked(false, preserveIPv6)
+	slog.Debug("transit gate re-evaluated closed", "stage", stage,
+		"ipv6_router_flag_preserved", preserveIPv6)
+	return false, false
 }
 
 // reassertTransitGate is the one authoritative actuation path for both the
@@ -142,7 +163,6 @@ func (d *Daemon) reassertTransitGate(stage string) {
 		return
 	}
 	d.transitGateMu.Lock()
-	defer d.transitGateMu.Unlock()
 	kernelReady := d.transitKernelReady()
 	helperRunning, crashLooping := d.helperSupervisorState()
 	// #18697/#18685: a helper that died unexpectedly, is back but not yet
@@ -152,7 +172,7 @@ func (d *Daemon) reassertTransitGate(stage string) {
 	// stays). The kernel transit gate itself is unchanged. Read after the lock-
 	// free helperSupervisorState snapshot so the verdict is as fresh as possible.
 	notReady := d.helperElectionNotReady()
-	opened := d.writeTransitGateLocked(stage, kernelReady && helperRunning)
+	opened, ipv6Raised := d.writeTransitGateStatusLocked(stage, kernelReady && helperRunning)
 	// F2: a dead helper must not WIPE unrelated arm debt (a fence/kernel
 	// failure predating the death must survive it: the old
 	// `(!helperRunning || opened)` disjunct reported dataplaneReady=true
@@ -180,6 +200,10 @@ func (d *Daemon) reassertTransitGate(stage string) {
 	// #19140: mark any RG whose RETH data member positively lost its XDP shim
 	// so a healthy peer requests it through the transfer protocol (member_shim_debt_19140.go).
 	d.applyMemberShimDebt()
+	d.transitGateMu.Unlock()
+	if ipv6Raised {
+		d.resendRABurstAfterTransitReopen(stage)
+	}
 }
 
 // closeTransitUntilAttached establishes the boot fence without changing the

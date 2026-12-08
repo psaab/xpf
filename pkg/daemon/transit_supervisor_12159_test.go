@@ -105,7 +105,12 @@ func TestHelperCrashGateAndElectionDebt12159(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			v4, v6 := withTempTransitForwardSysctls(t, "1")
-			withBarrierRecorder(t)
+			f := withBarrierRecorder(t)
+			var barrierInstalls atomic.Int64
+			f.barrierInstall = func() error {
+				barrierInstalls.Add(1)
+				return nil
+			}
 			oldInterval := transitGateTickInterval
 			transitGateTickInterval = time.Hour
 			t.Cleanup(func() { transitGateTickInterval = oldInterval })
@@ -133,11 +138,16 @@ func TestHelperCrashGateAndElectionDebt12159(t *testing.T) {
 				t.Fatalf("healthy incumbent weight = %d, want 255", got)
 			}
 
-			// One fast restart: supervisor death closes transit and blocks
-			// new takeover readiness, but it does not flap RG ownership.
+			// One fast restart: supervisor death closes transit (unconditional
+			// inet+bridge DROP barrier + IPv4 ip_forward=0; IPv6 forwarding=1
+			// preserved for Router=1 NAs per #19355) and blocks new takeover
+			// readiness, without flapping RG ownership.
 			cm.SetRGReady(1, false, []string{"userspace helper not running"})
 			rt.setSupervisorState(false, false)
-			waitTransitKnobs9725(t, v4, v6, "0")
+			waitTransitKnobsPair9725(t, v4, v6, "0", "1")
+			if barrierInstalls.Load() == 0 {
+				t.Fatal("fast restart did not install unconditional transit barrier")
+			}
 			if ready, reasons := rt.TakeoverReady(); ready || len(reasons) == 0 {
 				t.Fatalf("dead-helper TakeoverReady=(%v,%v), want false with reason", ready, reasons)
 			}
@@ -162,9 +172,13 @@ func TestHelperCrashGateAndElectionDebt12159(t *testing.T) {
 			// F1: the sysctl knobs flip before the election debt applies
 			// (knob write and SetMonitorWeight are separate passes), so
 			// poll the WEIGHT with a deadline instead of asserting once.
+			beforeLoop := barrierInstalls.Load()
 			cm.SetRGReady(1, false, []string{"userspace helper crash loop"})
 			rt.setSupervisorState(false, true)
-			waitTransitKnobs9725(t, v4, v6, "0")
+			waitTransitKnobsPair9725(t, v4, v6, "0", "1")
+			if barrierInstalls.Load() <= beforeLoop {
+				t.Fatal("crash loop did not install unconditional transit barrier")
+			}
 			pollRGWeight12159(t, cm, 1, 0, "crash-loop RG weight")
 			if got := cm.GroupState(1).State; got != cluster.StateSecondary {
 				t.Fatalf("crash-loop incumbent state = %v, want secondary", got)

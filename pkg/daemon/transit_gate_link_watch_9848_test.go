@@ -43,21 +43,27 @@ func (r *gateLinkRuntime9848) AttachedXDPLinkCount() int {
 
 func (r *gateLinkRuntime9848) SetAttachedLinksObserver(func()) {}
 
-func newOpenGate9848(t *testing.T) (*Daemon, *gateLinkRuntime9848, string, string) {
+func newOpenGateWithBarrier9848(t *testing.T) (*Daemon, *gateLinkRuntime9848, *fakeNftInstaller, string, string) {
 	t.Helper()
 	v4, v6 := withTempTransitForwardSysctls(t, "0")
-	withBarrierRecorder(t)
+	f := withBarrierRecorder(t)
 	rt := &gateLinkRuntime9848{}
 	rt.count.Store(1)
 	d := &Daemon{}
 	d.setDataplane(rt)
 	d.markDataplaneArmed("test")
 	waitTransitKnobs9725(t, v4, v6, "1")
+	return d, rt, f, v4, v6
+}
+
+func newOpenGate9848(t *testing.T) (*Daemon, *gateLinkRuntime9848, string, string) {
+	t.Helper()
+	d, rt, _, v4, v6 := newOpenGateWithBarrier9848(t)
 	return d, rt, v4, v6
 }
 
 func TestTransitGateLinkWatchClosesOnDelete9848(t *testing.T) {
-	d, rt, v4, v6 := newOpenGate9848(t)
+	d, rt, f, v4, v6 := newOpenGateWithBarrier9848(t)
 	rt.readComplete = make(chan struct{})
 	rt.secondReadComplete = make(chan struct{})
 	rt.eventReadComplete = make(chan struct{})
@@ -112,11 +118,18 @@ func TestTransitGateLinkWatchClosesOnDelete9848(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("link watcher did not wake the gate after DELLINK")
 	}
-	waitTransitKnobs9725(t, v4, v6, "0")
+	// #19355: armed temporary closed window with verified inet+bridge DROP
+	// barrier closes IPv4 ip_forward while preserving IPv6 forwarding=1.
+	waitTransitKnobsPair9725(t, v4, v6, "0", "1")
+	cancel()
+	wg.Wait()
+	if got := lastBarrierCall(f); got != "install" {
+		t.Fatalf("unconditional barrier call after DELLINK = %q, want install", got)
+	}
 }
 
 func TestTransitGateLinkWatchResubscribeReasserts9848(t *testing.T) {
-	d, rt, v4, v6 := newOpenGate9848(t)
+	d, rt, f, v4, v6 := newOpenGateWithBarrier9848(t)
 	rt.readComplete = make(chan struct{})
 	rt.secondReadComplete = make(chan struct{})
 	firstClose := make(chan struct{})
@@ -163,7 +176,14 @@ func TestTransitGateLinkWatchResubscribeReasserts9848(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("link watcher did not re-sync after resubscribe")
 	}
-	waitTransitKnobs9725(t, v4, v6, "0")
+	// #19355: armed temporary closed window with verified inet+bridge DROP
+	// barrier closes IPv4 ip_forward while preserving IPv6 forwarding=1.
+	waitTransitKnobsPair9725(t, v4, v6, "0", "1")
+	cancel()
+	wg.Wait()
+	if got := lastBarrierCall(f); got != "install" {
+		t.Fatalf("unconditional barrier call after resubscribe = %q, want install", got)
+	}
 }
 
 func TestTransitGateLinkWatchUnrelatedDeleteKeepsOpen9848(t *testing.T) {

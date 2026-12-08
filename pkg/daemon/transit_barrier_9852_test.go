@@ -209,6 +209,8 @@ func runTransitBarrierNetlinkParityInner9852(t *testing.T) {
 			t.Errorf("family %d still has %s after RemoveTransitBarrier", family, xnft.TransitBarrierTableName)
 		}
 	}
+
+	t.Run("IPv6RouterFlagAndTransitDrop19355", runTransitGateIPv6RouterFlagKernelNetns19355)
 }
 
 func transitBarrierReadShape9852(t *testing.T, family gnft.TableFamily) transitBarrierShape9852 {
