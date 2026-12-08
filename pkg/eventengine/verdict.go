@@ -1,0 +1,157 @@
+package eventengine
+
+import "github.com/psaab/xpf/pkg/rpm"
+
+// verdict.go — PROBE VERDICT SUPERSESSION (#19381).
+//
+// Tracks the monotonic sequence of RPM test-level health verdicts
+// (ping_test_failed vs ping_test_completed) per probe identity
+// (TestOwner, TestName) under e.mu. Any held action — cooldown-parked,
+// budget-deferred, queued, lock-retrying, or HA standby-held — carries
+// the verdict sequence of its triggering event; if a newer opposing
+// verdict for the same probe has arrived before replay or commit, the
+// stale action is dropped with staleReasonSupersededVerdict instead of
+// reverting a live failover or applying a failover after recovery.
+
+// staleReasonSupersededVerdict is the stale-drop reason recorded when a
+// held or queued remediation's triggering probe verdict was superseded by a
+// newer opposing verdict for the same probe (#19381).
+const staleReasonSupersededVerdict = "superseded_verdict"
+
+// maxTrackedProbeVerdicts caps probeVerdictTracker.byProbe so long-lived
+// daemons with churned RPM probe names cannot grow verdict memory
+// unboundedly (#19381).
+const maxTrackedProbeVerdicts = 4096
+
+// probeVerdictKey scopes test-level health verdicts to a single RPM probe
+// test identity, matching pkg/rpm's (probeName, testName) key (#19381).
+type probeVerdictKey struct {
+	owner string
+	test  string
+}
+
+// probeVerdictState records the latest monotonic sequence numbers for
+// opposing test-level verdicts observed on one RPM probe (#19381).
+type probeVerdictState struct {
+	lastFailedSeq    uint64
+	lastCompletedSeq uint64
+}
+
+// maxSeq returns the most recent verdict sequence recorded for this probe.
+func (s probeVerdictState) maxSeq() uint64 {
+	if s.lastFailedSeq > s.lastCompletedSeq {
+		return s.lastFailedSeq
+	}
+	return s.lastCompletedSeq
+}
+
+// parkedDirection records the probe identity and verdict sequence of the
+// currently parked cooldown edge for one (policy, event) direction under
+// e.mu (#19381).
+type parkedDirection struct {
+	owner      string
+	test       string
+	verdictSeq uint64
+}
+
+// probeVerdictTracker holds the engine-wide monotonic verdict counter and
+// per-probe latest verdict sequences, all guarded by e.mu (#19381).
+// It survives Apply/ApplyWithConfig reloads so a failover policy's own
+// commit cannot erase the failure verdict that supersedes a restore policy's
+// parked ping_test_completed edge.
+type probeVerdictTracker struct {
+	seq     uint64
+	byProbe map[probeVerdictKey]probeVerdictState
+}
+
+// opposingVerdictEvent returns the opposing RPM test-level verdict event for
+// evName, or "" when evName does not participate in probe-verdict supersession
+// (#19381). Only test-level health verdicts (ping_test_failed vs
+// ping_test_completed) supersede each other; per-probe loss (ping_probe_failed)
+// is not a test-status verdict.
+func opposingVerdictEvent(evName string) string {
+	switch evName {
+	case "ping_test_completed":
+		return "ping_test_failed"
+	case "ping_test_failed":
+		return "ping_test_completed"
+	default:
+		return ""
+	}
+}
+
+// recordProbeVerdictLocked records a test-level probe verdict under e.mu and
+// returns its monotonic sequence number (0 for non-verdict events) (#19381).
+func (e *Engine) recordProbeVerdictLocked(ev rpm.Event) uint64 {
+	if opposingVerdictEvent(ev.Name) == "" {
+		return 0
+	}
+	if e.verdicts.byProbe == nil {
+		e.verdicts.byProbe = make(map[probeVerdictKey]probeVerdictState)
+	}
+	key := probeVerdictKey{owner: ev.TestOwner, test: ev.TestName}
+	if _, exists := e.verdicts.byProbe[key]; !exists && len(e.verdicts.byProbe) >= maxTrackedProbeVerdicts {
+		e.evictOldestProbeVerdictLocked()
+	}
+	e.verdicts.seq++
+	seq := e.verdicts.seq
+	st := e.verdicts.byProbe[key]
+	if ev.Name == "ping_test_failed" {
+		st.lastFailedSeq = seq
+	} else {
+		st.lastCompletedSeq = seq
+	}
+	e.verdicts.byProbe[key] = st
+	return seq
+}
+
+// evictOldestProbeVerdictLocked drops the least-recently-updated probe entry
+// under e.mu when probeVerdictTracker.byProbe reaches maxTrackedProbeVerdicts.
+func (e *Engine) evictOldestProbeVerdictLocked() {
+	var oldestKey probeVerdictKey
+	var oldestSeq uint64
+	first := true
+	for k, st := range e.verdicts.byProbe {
+		s := st.maxSeq()
+		if first || s < oldestSeq {
+			oldestKey = k
+			oldestSeq = s
+			first = false
+		}
+	}
+	if !first {
+		delete(e.verdicts.byProbe, oldestKey)
+	}
+}
+
+// isVerdictSupersededLocked reports whether an action triggered by evName on
+// (owner, test) at verdictSeq has been superseded by a newer opposing verdict
+// for the same probe (#19381). Caller must hold e.mu.
+func (e *Engine) isVerdictSupersededLocked(evName, owner, test string, verdictSeq uint64) bool {
+	if verdictSeq == 0 {
+		return false
+	}
+	opp := opposingVerdictEvent(evName)
+	if opp == "" {
+		return false
+	}
+	st, ok := e.verdicts.byProbe[probeVerdictKey{owner: owner, test: test}]
+	if !ok {
+		return false
+	}
+	if opp == "ping_test_failed" {
+		return st.lastFailedSeq > verdictSeq
+	}
+	return st.lastCompletedSeq > verdictSeq
+}
+
+// isActionVerdictSuperseded reports whether a's triggering verdict has been
+// superseded by a newer opposing probe verdict, acquiring e.mu (#19381).
+func (e *Engine) isActionVerdictSuperseded(a plannedAction) bool {
+	if a.verdictSeq == 0 || opposingVerdictEvent(a.event) == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq)
+}

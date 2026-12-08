@@ -126,12 +126,16 @@ type deferredCooldownPark struct {
 // Deferred actions check again at commit if the worker waits on the config
 // lock while more events arrive (#17696); neither check changes the recorded
 // trigger-on verdict, and revision and liveness are checked as well.
-func (e *Engine) captureDeferCooldownLocked(pol *config.EventPolicy, rt *policyRuntime, ev rpm.Event, now time.Time, matched bool) *deferredCooldownPark {
+func (e *Engine) captureDeferCooldownLocked(pol *config.EventPolicy, rt *policyRuntime, ev rpm.Event, now time.Time, matched bool, verdictSeq uint64) *deferredCooldownPark {
 	e.counters.cooldownSuppressed.Add(1)
 	if rt.suppressedDirection == nil {
-		rt.suppressedDirection = make(map[string]struct{})
+		rt.suppressedDirection = make(map[string]parkedDirection)
 	}
-	rt.suppressedDirection[ev.Name] = struct{}{}
+	rt.suppressedDirection[ev.Name] = parkedDirection{
+		owner:      ev.TestOwner,
+		test:       ev.TestName,
+		verdictSeq: verdictSeq,
+	}
 	if rt.pendingTrigger.IsZero() {
 		rt.pendingTrigger = now
 	}
@@ -148,6 +152,7 @@ func (e *Engine) captureDeferCooldownLocked(pol *config.EventPolicy, rt *policyR
 		event:                    ev.Name,
 		testOwner:                ev.TestOwner,
 		testName:                 ev.TestName,
+		verdictSeq:               verdictSeq,
 		ops:                      ops,
 		checkTriggerUntilCeiling: policyHasTriggerUntil(pol),
 	}
@@ -173,15 +178,25 @@ func (e *Engine) insertDeferredCooldownParks(parks []*deferredCooldownPark) {
 		if p == nil {
 			continue
 		}
+		old, exists := e.pending.cooldown[p.key]
 		e.mu.Lock()
 		liveRev, live := e.semRev[p.edge.action.policyName]
+		oldSuperseded := exists && old.action.semRev == p.edge.action.semRev &&
+			e.isVerdictSupersededLocked(old.action.event, old.action.testOwner, old.action.testName, old.action.verdictSeq)
 		e.mu.Unlock()
 		if !live || liveRev != p.edge.action.semRev {
 			continue
 		}
-		if old, exists := e.pending.cooldown[p.key]; exists {
-			if old.action.semRev == p.edge.action.semRev {
+		if exists {
+			if old.action.semRev == p.edge.action.semRev && !oldSuperseded {
 				continue
+			}
+			if oldSuperseded {
+				e.counters.droppedStale.Add(1)
+				slog.Info("event-options: deferred remediation dropped",
+					"policy", old.action.policyName, "event", old.action.event,
+					"test-owner", old.action.testOwner, "test-name", old.action.testName,
+					"reason", staleReasonSupersededVerdict)
 			}
 		} else {
 			e.counters.pendingDeferred.Add(1)
@@ -234,6 +249,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 	var triggered []triggeredPolicy
 	var parks []*deferredCooldownPark
 	now := e.now()
+	verdictSeq := e.recordProbeVerdictLocked(ev)
 	for _, pol := range e.eventIndex[ev.Name] {
 		if pol == nil {
 			continue
@@ -247,7 +263,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 			e.runtime[pol.Name] = rt
 		}
 		if rt.suppressedDirection == nil {
-			rt.suppressedDirection = make(map[string]struct{})
+			rt.suppressedDirection = make(map[string]parkedDirection)
 		}
 		// #16641: a parked direction must still be WINDOWED. The old
 		// early-continue here skipped the append/prune below, so the
@@ -257,10 +273,17 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 		// remediation replayed every cooldown. Append and prune
 		// every matching event, then skip only the park/fire
 		// decision for an already-parked direction.
+		// #19381: if the previously parked edge was superseded by a newer
+		// opposing probe verdict, treat it as dead so a fresh post-recovery
+		// (or post-re-failure) edge can evaluate and replace it.
 		parked := false
-		if _, isParked := rt.suppressedDirection[ev.Name]; isParked {
-			parked = true
-			e.counters.cooldownSuppressed.Add(1)
+		if pd, isParked := rt.suppressedDirection[ev.Name]; isParked {
+			if e.isVerdictSupersededLocked(ev.Name, pd.owner, pd.test, pd.verdictSeq) {
+				delete(rt.suppressedDirection, ev.Name)
+			} else {
+				parked = true
+				e.counters.cooldownSuppressed.Add(1)
+			}
 		}
 		rt.windows[ev.Name] = append(rt.windows[ev.Name], now)
 		e.pruneWindow(pol, ev.Name, now)
@@ -280,6 +303,16 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 				}
 			}
 		}
+		// #19381: if an uncommitted crossing armed onLatched and was later
+		// superseded by an opposing probe verdict while still held (in
+		// pending.budget, HA standby wait, or config-lock retry), clear the
+		// stale uncommitted latch before withinMatches so a fresh live edge
+		// (e.g. re-failure after recovery) is not silently suppressed.
+		if pl, hasPending := rt.pendingLatch[ev.Name]; hasPending &&
+			e.isVerdictSupersededLocked(ev.Name, pl.owner, pl.test, pl.verdictSeq) {
+			rt.onLatched[ev.Name] = false
+			delete(rt.pendingLatch, ev.Name)
+		}
 		matched := e.withinMatches(pol, rt, ev.Name, now)
 		if deferIt {
 			if len(pol.ThenCommands) == 0 {
@@ -297,7 +330,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 				// level). Only a genuine crossing is deferred.
 				continue
 			}
-			if park := e.captureDeferCooldownLocked(pol, rt, ev, now, matched); park != nil {
+			if park := e.captureDeferCooldownLocked(pol, rt, ev, now, matched, verdictSeq); park != nil {
 				parks = append(parks, park)
 			}
 			continue
@@ -314,6 +347,16 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 		// drops back below the trigger-on threshold (re-arm, #15020).
 		if policyHasTriggerOn(pol) {
 			rt.onLatched[ev.Name] = true
+			if verdictSeq > 0 {
+				if rt.pendingLatch == nil {
+					rt.pendingLatch = make(map[string]parkedDirection)
+				}
+				rt.pendingLatch[ev.Name] = parkedDirection{
+					owner:      ev.TestOwner,
+					test:       ev.TestName,
+					verdictSeq: verdictSeq,
+				}
+			}
 		}
 		slog.Info("event-options policy triggered",
 			"policy", pol.Name,
@@ -321,7 +364,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 			"test-owner", ev.TestOwner,
 			"test-name", ev.TestName)
 		triggered = append(triggered, triggeredPolicy{
-			pol: pol, semRev: e.semRev[pol.Name], order: e.policyOrder[pol.Name],
+			pol: pol, semRev: e.semRev[pol.Name], order: e.policyOrder[pol.Name], verdictSeq: verdictSeq,
 		})
 	}
 	return triggered, parks

@@ -220,8 +220,11 @@ func (e *Engine) drainDeferred() {
 				// recorded verdict (hasMatched=false, test-only) keep the
 				// full #15945 live-window re-check.
 				replay := false
+				superseded := false
 				if rt != nil && e.semRev[de.action.policyName] == de.action.semRev {
-					if pol := e.policyByNameLocked(de.action.policyName); pol != nil {
+					if e.isVerdictSupersededLocked(de.action.event, de.action.testOwner, de.action.testName, de.action.verdictSeq) {
+						superseded = true
+					} else if pol := e.policyByNameLocked(de.action.policyName); pol != nil {
 						if de.hasMatched {
 							replay = de.matched && e.withinUntilCeilingsMatch(pol, rt, de.evName, now)
 						} else {
@@ -229,24 +232,39 @@ func (e *Engine) drainDeferred() {
 						}
 					}
 				}
-				e.mu.Unlock()
-				drained = true
-				if replay {
-					if !e.enqueue(de.action) {
-						e.releaseEdgeLatch(de.action.policyName, de.action.event, de.action.semRev)
-					} else if de.triggers {
-						e.mu.Lock()
-						// Only latch the generation that authorized the
-						// action; a redefined successor owns its own latch.
-						if e.semRev[de.action.policyName] == de.action.semRev {
-							if rt2 := e.runtime[de.action.policyName]; rt2 != nil {
-								if rt2.onLatched == nil {
-									rt2.onLatched = make(map[string]bool)
-								}
-								rt2.onLatched[de.evName] = true
+				if replay && de.triggers && rt != nil {
+					// Arm the edge latch and its uncommitted provenance under
+					// e.mu BEFORE enqueueing (#19381): otherwise actionWorker
+					// can dequeue, reject/drop, and call releaseEdgeLatch before
+					// drainDeferred re-acquires e.mu, leaving onLatched wedged.
+					if rt.onLatched == nil {
+						rt.onLatched = make(map[string]bool)
+					}
+					rt.onLatched[de.evName] = true
+					if de.action.verdictSeq > 0 {
+						if rt.pendingLatch == nil {
+							rt.pendingLatch = make(map[string]parkedDirection)
+						}
+						if cur, ok := rt.pendingLatch[de.evName]; !ok || cur.verdictSeq <= de.action.verdictSeq {
+							rt.pendingLatch[de.evName] = parkedDirection{
+								owner:      de.action.testOwner,
+								test:       de.action.testName,
+								verdictSeq: de.action.verdictSeq,
 							}
 						}
-						e.mu.Unlock()
+					}
+				}
+				e.mu.Unlock()
+				drained = true
+				if superseded {
+					e.counters.droppedStale.Add(1)
+					slog.Info("event-options: deferred remediation dropped",
+						"policy", de.action.policyName, "event", de.action.event,
+						"test-owner", de.action.testOwner, "test-name", de.action.testName,
+						"reason", staleReasonSupersededVerdict)
+				} else if replay {
+					if !e.enqueue(de.action) {
+						e.releaseEdgeLatch(de.action.policyName, de.action.event, de.action.semRev, de.action.verdictSeq)
 					}
 				}
 				e.mu.Lock()
@@ -291,19 +309,35 @@ func (e *Engine) drainBudgetDeferred() bool {
 	default:
 	}
 	// Discard entries whose policy was removed or redefined (e.g. caught in
-	// Apply's unlock-before-purge window) before claiming any budget slot,
-	// matching cooldown drain's revision check (#19382).
+	// Apply's unlock-before-purge window) or whose triggering probe verdict
+	// was superseded by a newer opposing verdict (#19381) before claiming any
+	// budget slot, matching cooldown drain's checks (#19382).
 	e.mu.Lock()
 	var purged int64
+	var superseded []plannedAction
 	for key, a := range e.pending.budget {
 		if rev, ok := e.semRev[a.policyName]; !ok || rev != a.semRev {
 			delete(e.pending.budget, key)
 			purged++
+			continue
+		}
+		if e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq) {
+			delete(e.pending.budget, key)
+			e.releaseEdgeLatchLocked(a.policyName, a.event, a.semRev, a.verdictSeq)
+			purged++
+			superseded = append(superseded, a)
 		}
 	}
 	e.mu.Unlock()
 	if purged > 0 {
 		e.counters.pendingDeferred.Add(-purged)
+	}
+	for _, a := range superseded {
+		e.counters.droppedStale.Add(1)
+		slog.Info("event-options: deferred remediation dropped",
+			"policy", a.policyName, "event", a.event,
+			"test-owner", a.testOwner, "test-name", a.testName,
+			"reason", staleReasonSupersededVerdict)
 	}
 	if len(e.pending.budget) == 0 {
 		e.pendingMu.Unlock()
@@ -377,7 +411,7 @@ func (e *Engine) drainBudgetDeferred() bool {
 		case <-e.stopCh:
 			e.counters.droppedShutdown.Add(1)
 		default:
-			e.releaseEdgeLatch(cur.policyName, cur.event, cur.semRev)
+			e.releaseEdgeLatch(cur.policyName, cur.event, cur.semRev, cur.verdictSeq)
 		}
 	}
 	return enqueued > 0
@@ -385,7 +419,7 @@ func (e *Engine) drainBudgetDeferred() bool {
 
 func (e *Engine) dropGlobalBudget(a plannedAction) {
 	e.counters.droppedGlobalBudget.Add(1)
-	e.releaseEdgeLatch(a.policyName, a.event, a.semRev)
+	e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
 }
 
 // deferBudget parks a pre-commit budget-denied action until the oldest slot
@@ -398,20 +432,35 @@ func (e *Engine) deferBudget(a plannedAction) bool {
 	a.budgetReplay = false
 	e.pendingMu.Lock()
 	replacingStale := false
+	var supersededOld *plannedAction
 	if existing, ok := e.pending.budget[a.policyName]; ok {
-		// #17709 parity: during Apply's unlock-before-purge window, a
-		// successor generation's budget denial may arrive before Apply purges
-		// the predecessor's entry. Replace the stale predecessor cleanly
-		// without double-counting pendingDeferred; reject duplicates within
-		// the same live revision.
+		// #17709 parity / #19381 superseded verdict: during Apply's
+		// unlock-before-purge window, a successor generation's budget denial
+		// may arrive before Apply purges the predecessor's entry; likewise, a
+		// fresh action may arrive after a parked entry's probe verdict was
+		// superseded by an opposing verdict. Replace the stale/superseded
+		// predecessor cleanly without double-counting pendingDeferred; reject
+		// duplicates within the same live non-superseded revision.
 		e.mu.Lock()
 		liveRev, live := e.semRev[a.policyName]
-		e.mu.Unlock()
-		if !live || existing.semRev == liveRev || a.semRev != liveRev {
+		existingSuperseded := live && existing.semRev == liveRev &&
+			e.isVerdictSupersededLocked(existing.event, existing.testOwner, existing.testName, existing.verdictSeq)
+		if !live || a.semRev != liveRev || (existing.semRev == liveRev && !existingSuperseded) {
+			e.mu.Unlock()
 			e.pendingMu.Unlock()
 			return false
 		}
+		if existingSuperseded && existing.event != a.event {
+			// #19381: multi-event policy replacing a superseded budget entry
+			// for a different event must release the replaced event's latch.
+			e.releaseEdgeLatchLocked(existing.policyName, existing.event, existing.semRev, existing.verdictSeq)
+		}
+		e.mu.Unlock()
 		replacingStale = true
+		if existingSuperseded {
+			oldCopy := existing
+			supersededOld = &oldCopy
+		}
 	}
 	if e.budgetWakeAtFn != nil {
 		e.pending.wakeAt = e.budgetWakeAtFn(e.now())
@@ -424,6 +473,13 @@ func (e *Engine) deferBudget(a plannedAction) bool {
 	}
 	e.counters.deferredBudget.Add(1)
 	e.pendingMu.Unlock()
+	if supersededOld != nil {
+		e.counters.droppedStale.Add(1)
+		slog.Info("event-options: deferred remediation dropped",
+			"policy", supersededOld.policyName, "event", supersededOld.event,
+			"test-owner", supersededOld.testOwner, "test-name", supersededOld.testName,
+			"reason", staleReasonSupersededVerdict)
+	}
 	e.startDeferredWorker()
 	e.nudgePending()
 	slog.Info("event-options: remediation deferred (global budget)", "policy", a.policyName)

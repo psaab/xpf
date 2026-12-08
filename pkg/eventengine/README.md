@@ -75,6 +75,11 @@ reads as a move:
   (`pending.budgetInFlight`). Keeps `engine.go` below the 2000-LOC refactor
   floor while keeping the deferral wake and lock-order invariants on one
   screen.
+- **`verdict.go`** (#19381) — *probe verdict supersession*: per-probe
+  monotonic test-level verdict tracker (`probeVerdictTracker`, keyed by
+  `(TestOwner, TestName)` under `e.mu`, bounded to 4096 entries and
+  preserved across `Apply` reloads) and `opposingVerdictEvent`
+  (`ping_test_failed` ↔ `ping_test_completed`).
 
 **The lock-order invariant is the thing the split makes easier to break**, and
 it is therefore stated in all four files rather than once: `e.mu` (evaluation
@@ -361,7 +366,7 @@ commit (hence no `Apply` that could remove or redefine the policy) can
 interleave** until `ExitConfigure`. If the action is stale it is dropped (the
 candidate is never touched), `applyOnce` returns the `errStaleAction` sentinel,
 and `runAction` counts it on `xpf_event_actions_dropped_total{reason="stale"}`
-and does **not** retry (staleness is terminal). Three fail-opens fold into this
+and does **not** retry (staleness is terminal). Four fail-opens fold into this
 one gate:
 
 - **Policy removed (H1):** `e.semRev` has no entry for the policy. An operator
@@ -371,6 +376,32 @@ one gate:
 - **Policy redefined (H2):** the live semantic revision differs from the action's
   stamped `semRev`. A same-name redefinition changed the policy's meaning; the
   OLD command set must not commit under the new definition. Dropped.
+- **Superseded probe verdict (`superseded_verdict`, #19381):** RPM emits
+  `ping_test_failed` only on a pass-to-fail transition whereas
+  `ping_test_completed` fires on every clean cycle. Every ingested
+  `ping_test_failed` / `ping_test_completed` records a monotonic sequence per
+  probe identity `(TestOwner, TestName)` under `e.mu` (surviving `Apply` /
+  `ApplyWithConfig` reloads so a failover commit cannot erase the verdict).
+  Every triggered or parked `plannedAction` carries its evaluate-time
+  `verdictSeq`. Before replay or commit — across cooldown-parked edges
+  (`drainDeferred`), budget-deferred actions (`drainBudgetDeferred` and
+  `deferBudget` replacement), queued/lock-retrying actions (`staleReason`),
+  and HA standby-held actions (`runAction` after `waitForPublishEnabled` and
+  `staleReason`) — if a newer opposing verdict for the SAME probe arrived
+  after `verdictSeq`, the stale action is dropped (`DroppedStale`, logged with
+  `reason=superseded_verdict`, edge latch released). Per-probe loss
+  (`ping_probe_failed`) is not a test-level verdict and never supersedes
+  `ping_test_completed`; failures on probe B never suppress actions for probe
+  A (multi-probe setups should still scope per-probe policies with
+  `attributes-match` on `test-owner` / `test-name` so each policy's cooldown
+  and park slot stays dedicated to its own probe); and a post-failure recovery
+  arriving while a restore policy is still in cooldown replaces the superseded
+  parked edge so the fresh recovery replays at cooldown expiry. Uncommitted
+  `trigger on` edge latches record their triggering verdict provenance
+  (`policyRuntime.pendingLatch`) so a superseded held action never suppresses a
+  subsequent live edge and its delayed rollback cannot clear a newer crossing's
+  or promoted commit's latch. Regression-locked by
+  `engine_superseded_verdict_19381_test.go`.
 - **Cooldown active (H3):** a successful commit of the SAME policy is within the
   30 s cooldown window. The enqueue-time cooldown check in `evaluateEvent` races
   the arm-on-commit timing (the cooldown is armed only after a commit), so a
@@ -582,9 +613,10 @@ blocks a `commitFn` on `ctx.Done()` and asserts `Close()` aborts it with
 - `xpf_event_actions_rejected_total`
 - `xpf_event_actions_retried_total`
 - `xpf_event_actions_dropped_total{reason="lock_held"|"queue_full"|"stale"|"global_budget"}`
-  (`stale` = revalidate-before-commit dropped a removed/redefined-policy or
-  within-cooldown action, #3750; `global_budget` = residual commit-time
-  reservation denial after #15021 deferral)
+  (`stale` = revalidate-before-commit or deferred-drain dropped a
+  removed/redefined-policy, within-cooldown, trigger-until-ceiling, or
+  `superseded_verdict` action, #3750/#17696/#19381; `global_budget` = residual
+  commit-time reservation denial after #15021 deferral)
 - `xpf_event_actions_skipped_no_change_total` (#15022 — post-batch candidate
   identical to active; commit skipped, cooldown still armed)
 - `xpf_event_actions_deferred_total` (#15021 budget deferrals)

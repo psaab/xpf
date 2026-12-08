@@ -188,7 +188,7 @@ func TestLatchRollbackIsRevisionGuarded6810(t *testing.T) {
 	}
 
 	// A stale rollback arrives, quoting a revision that is no longer live.
-	e.releaseEdgeLatch("remediate", event, "stale-revision-that-never-existed")
+	e.releaseEdgeLatch("remediate", event, "stale-revision-that-never-existed", 0)
 
 	// The live latch is untouched: the sustained level is still suppressed.
 	at(2)

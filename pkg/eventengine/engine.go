@@ -229,7 +229,11 @@ type plannedAction struct {
 	event     string
 	testOwner string
 	testName  string
-	ops       []plannedOp
+	// verdictSeq is the monotonic probe-verdict sequence assigned to the
+	// triggering ping_test_failed or ping_test_completed event at evaluate time
+	// (#19381); 0 for non-verdict events or synthetic actions.
+	verdictSeq uint64
+	ops        []plannedOp
 	// checkTriggerUntilCeiling marks a cooldown replay that must recheck its
 	// trigger-until ceiling under staleReason immediately before commit (#17696).
 	checkTriggerUntilCeiling bool
@@ -251,9 +255,10 @@ type plannedAction struct {
 // HandleEvent can stamp each enqueued action with the revision the worker
 // revalidates against before committing.
 type triggeredPolicy struct {
-	pol    *config.EventPolicy
-	semRev string
-	order  int
+	pol        *config.EventPolicy
+	semRev     string
+	order      int
+	verdictSeq uint64
 }
 
 // policyRuntime is the per-policy temporal/cooldown state. It is split from the
@@ -316,8 +321,16 @@ type policyRuntime struct {
 	// remediation ONCE per crossing instead of re-firing every cooldown
 	// (Junos `trigger on` is edge-, not level-triggered).
 	onLatched map[string]bool
-	// suppressedDirection is the parked deferred-edge set under e.mu (#15021).
-	suppressedDirection map[string]struct{}
+	// pendingLatch records the uncommitted crossing provenance for each armed
+	// onLatched entry under e.mu (#19381). Cleared when a commit promotes
+	// (armCooldownForEvent) so a committed #3756 M1 latch stays intact, and
+	// consulted in evaluateEventLocked and releaseEdgeLatchLocked so a
+	// superseded uncommitted crossing never suppresses a newer live edge and a
+	// delayed stale rollback cannot clear a newer crossing's latch.
+	pendingLatch map[string]parkedDirection
+	// suppressedDirection maps each parked event direction to the probe
+	// identity and verdict sequence that parked it under e.mu (#15021, #19381).
+	suppressedDirection map[string]parkedDirection
 }
 
 // lastTrigger returns the effective throttle anchor: the latest of the
@@ -340,7 +353,8 @@ func newPolicyRuntime() *policyRuntime {
 	return &policyRuntime{
 		windows:             make(map[string][]time.Time),
 		onLatched:           make(map[string]bool),
-		suppressedDirection: make(map[string]struct{}),
+		pendingLatch:        make(map[string]parkedDirection),
+		suppressedDirection: make(map[string]parkedDirection),
 	}
 }
 
@@ -372,6 +386,10 @@ type Engine struct {
 	// eventIndex maps an event NAME to the policies that list it.
 	eventIndex  map[string][]*config.EventPolicy
 	policyOrder map[string]int
+
+	// verdicts tracks per-probe test-level health verdict sequences under e.mu
+	// and survives Apply reloads (#19381).
+	verdicts probeVerdictTracker
 
 	counters engineCounters
 
@@ -952,12 +970,12 @@ func (e *Engine) HandleEvent(ev rpm.Event) {
 			// take a queue slot or a lock (#2139 pre-classify). #14724: the
 			// crossing produced no remediation, so release its edge latch.
 			e.counters.rejected.Add(1)
-			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev)
+			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq)
 			continue
 		}
 		if len(ops) == 0 {
 			// Nothing to do, and nothing fired: release the latch (#14724).
-			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev)
+			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq)
 			continue
 		}
 		// Stamp the action with the policy's semantic revision as of this
@@ -972,6 +990,7 @@ func (e *Engine) HandleEvent(ev rpm.Event) {
 			event:       ev.Name,
 			testOwner:   ev.TestOwner,
 			testName:    ev.TestName,
+			verdictSeq:  tp.verdictSeq,
 			ops:         ops,
 		}) {
 			// fire. evaluateEvent already armed the edge latch for it; leaving
@@ -979,7 +998,7 @@ func (e *Engine) HandleEvent(ev rpm.Event) {
 			// threshold event until some clause drops below its threshold —
 			// which, for the sustained fault the remediation exists to fix,
 			// never happens. Roll it back so the next event retries.
-			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev)
+			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq)
 		}
 	}
 }
@@ -1140,6 +1159,18 @@ func (e *Engine) runAction(a plannedAction) {
 				"policy", a.policyName)
 			return
 		}
+		if e.isActionVerdictSuperseded(a) {
+			// #19381: drop a superseded probe verdict immediately on wake or
+			// before budget deferral so a stale action neither consumes a
+			// pending.budget slot nor enters configure mode.
+			e.counters.droppedStale.Add(1)
+			e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+			slog.Info("event-options: remediation dropped (stale queued action)",
+				"policy", a.policyName, "event", a.event,
+				"test-owner", a.testOwner, "test-name", a.testName,
+				"reason", staleReasonSupersededVerdict)
+			return
+		}
 		if !budgetChecked {
 			if !e.globalBudgetAvailable() {
 				if !e.deferBudget(a) {
@@ -1164,7 +1195,7 @@ func (e *Engine) runAction(a plannedAction) {
 			// it still matched live state at commit time. Passing it lets
 			// armCooldown skip the stamp if this action's OWN commit redefined
 			// the policy (R1 -> R2), which reconciled a fresh re-armed runtime.
-			e.armCooldown(a.policyName, a.semRev)
+			e.armCooldownForEvent(a.policyName, a.semRev, a.event, a.verdictSeq)
 			slog.Info("event-options: configuration committed",
 				"policy", a.policyName, "commands", len(a.ops))
 			return
@@ -1181,7 +1212,7 @@ func (e *Engine) runAction(a plannedAction) {
 		if errors.As(err, &debt) {
 			e.counters.committed.Add(1)
 			e.counters.committedWithDebt.Add(1)
-			e.armCooldown(a.policyName, a.semRev)
+			e.armCooldownForEvent(a.policyName, a.semRev, a.event, a.verdictSeq)
 			slog.Warn("event-options: configuration committed with apply debt",
 				"policy", a.policyName, "commands", len(a.ops), "err", debt.err)
 			return
@@ -1196,7 +1227,7 @@ func (e *Engine) runAction(a plannedAction) {
 			// (not this crossing) armed the cooldown, which still throttles
 			// re-fire until it expires.
 			e.counters.droppedStale.Add(1)
-			e.releaseEdgeLatch(a.policyName, a.event, a.semRev)
+			e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
 			slog.Info("event-options: remediation dropped (stale queued action)",
 				"policy", a.policyName, "err", err)
 			return
@@ -1237,7 +1268,7 @@ func (e *Engine) runAction(a plannedAction) {
 			// of discarding it as a permanent CommitCheck reject.
 			if e.now().After(deadline) {
 				e.counters.droppedLockHeld.Add(1)
-				e.releaseEdgeLatch(a.policyName, a.event, a.semRev)
+				e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
 				slog.Warn("event-options: remediation dropped (config lock held past deadline)",
 					"policy", a.policyName, "err", err)
 				return
@@ -1278,7 +1309,7 @@ func (e *Engine) runAction(a plannedAction) {
 		// re-attempting a full commit per edge; pre-reservation failures
 		// (bad apply / CommitCheck reject) keep the per-event re-count.
 		e.counters.rejected.Add(1)
-		e.releaseEdgeLatch(a.policyName, a.event, a.semRev)
+		e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
 		slog.Warn("event-options: remediation rejected",
 			"policy", a.policyName, "err", err)
 		return
@@ -1590,6 +1621,9 @@ func staleErr(reason string) error {
 //   - "policy redefined" : the live semantic revision differs from the one the
 //     action was stamped with at evaluate time (H2). A same-name redefinition
 //     changed the policy's meaning; the OLD command set must not commit.
+//   - "superseded_verdict": a newer opposing RPM test-level verdict
+//     (ping_test_failed vs ping_test_completed) arrived for the same probe
+//     before commit (#19381).
 //   - "cooldown active"  : a successful commit of the SAME policy is within the
 //     30s cooldown window (H3). The enqueue-time cooldown check in evaluateEvent
 //     races the arm-on-commit timing, so a duplicate can slip into the queue
@@ -1611,6 +1645,9 @@ func (e *Engine) staleReason(a plannedAction) string {
 	}
 	if rev != a.semRev {
 		return "policy redefined"
+	}
+	if e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq) {
+		return staleReasonSupersededVerdict
 	}
 	if rt := e.runtime[a.policyName]; rt != nil && !rt.lastTrigger().IsZero() &&
 		e.now().Sub(rt.lastTrigger()) < policyCooldown {
@@ -1644,6 +1681,14 @@ func (e *Engine) staleReason(a plannedAction) string {
 // The identity check and the stamp are performed under e.mu in one critical
 // section so a concurrent Apply cannot swap the runtime between them (no TOCTOU).
 func (e *Engine) armCooldown(name, authRev string) {
+	e.armCooldownForEvent(name, authRev, "", 0)
+}
+
+// armCooldownForEvent records a successful-commit timestamp under e.mu (#5311)
+// and clears the committed event's uncommitted pendingLatch provenance (#19381)
+// so a promoted #3756 M1 edge latch stays intact and cannot be cleared by a
+// superseded predecessor action's delayed releaseEdgeLatch call.
+func (e *Engine) armCooldownForEvent(name, authRev, eventName string, verdictSeq uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.semRev[name] != authRev {
@@ -1657,6 +1702,11 @@ func (e *Engine) armCooldown(name, authRev string) {
 		rt.failedTrigger = time.Time{}
 		if !rt.pendingTrigger.IsZero() && rt.pendingTrigger.Before(rt.committedTrigger) {
 			rt.pendingTrigger = time.Time{}
+		}
+		if eventName != "" {
+			if pl, ok := rt.pendingLatch[eventName]; ok && (verdictSeq == 0 || pl.verdictSeq <= verdictSeq) {
+				delete(rt.pendingLatch, eventName)
+			}
 		}
 	}
 }

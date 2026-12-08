@@ -71,7 +71,7 @@ func (e *Engine) enqueue(a plannedAction) bool {
 		e.finishBudgetReplays(droppedReplays)
 	}
 	if hasEvicted {
-		e.releaseEdgeLatch(evicted.policyName, evicted.event, evicted.semRev)
+		e.releaseEdgeLatch(evicted.policyName, evicted.event, evicted.semRev, evicted.verdictSeq)
 		slog.Warn("event-options: critical remediation displaced queued action",
 			"policy", evicted.policyName, "critical-policy", a.policyName)
 	}
@@ -115,17 +115,40 @@ func (e *Engine) enqueue(a plannedAction) bool {
 // suppressed by the armed latch — the window is one classify+enqueue — so the
 // crossing costs at most a delay to the next event rather than being consumed
 // outright, which is the whole of the defect.
-func (e *Engine) releaseEdgeLatch(name, eventName, authRev string) {
+func (e *Engine) releaseEdgeLatch(name, eventName, authRev string, verdictSeq uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.releaseEdgeLatchLocked(name, eventName, authRev, verdictSeq)
+}
+
+// releaseEdgeLatchLocked clears the edge latch under e.mu when authRev still
+// matches the live policy generation (#5311, #6810) and, for verdict-tracked
+// actions (verdictSeq > 0), the uncommitted pendingLatch provenance still
+// belongs to this action rather than a newer crossing or a promoted commit
+// (#19381). Caller must hold e.mu.
+func (e *Engine) releaseEdgeLatchLocked(name, eventName, authRev string, verdictSeq uint64) {
 	if e.semRev[name] != authRev {
 		// Successor generation installed, or the policy removed, while this
 		// action was rejected. Its latch is not ours to clear.
 		return
 	}
-	if rt := e.runtime[name]; rt != nil {
-		rt.onLatched[eventName] = false
+	rt := e.runtime[name]
+	if rt == nil {
+		return
 	}
+	if verdictSeq > 0 {
+		pl, hasPending := rt.pendingLatch[eventName]
+		if !hasPending || pl.verdictSeq > verdictSeq {
+			// Either a commit already promoted and claimed this latch
+			// (clearing pendingLatch in armCooldownForEvent), or a newer
+			// crossing replaced it after this verdict was superseded (#19381).
+			return
+		}
+		delete(rt.pendingLatch, eventName)
+	} else {
+		delete(rt.pendingLatch, eventName)
+	}
+	rt.onLatched[eventName] = false
 }
 
 // criticalAction reports whether any operation mutates security/firewall
@@ -170,13 +193,22 @@ func (e *Engine) supersede(a plannedAction) (bool, plannedAction, bool, int64) {
 			e.counters.queueDepth.Add(-1)
 			if old.policyName == a.policyName {
 				e.counters.superseded.Add(1)
-				if a.budgetReplay && !old.budgetReplay && !keepOld {
-					// A delayed budget replay must not overwrite a fresher
-					// same-policy action (e.g. a newer event or redefined
-					// generation) already queued in e.actions (#19382).
-					// Keep old in place and transfer a's in-flight slot claim
-					// onto old so budgetInFlight stays conserved.
-					old.budgetReplay = true
+				olderReplay := a.verdictSeq > 0 && old.verdictSeq > a.verdictSeq && old.semRev == a.semRev
+				newerVerdict := old.semRev == a.semRev && old.verdictSeq > 0 && a.verdictSeq > old.verdictSeq
+				if ((a.budgetReplay && !old.budgetReplay && !newerVerdict) || olderReplay) && !keepOld {
+					// A delayed budget replay or older verdict replay must not
+					// overwrite a fresher same-policy action (e.g. a newer
+					// event or redefined generation) already queued in
+					// e.actions (#19382, #19381). Conversely, a budgetReplay
+					// carrying a strictly newer verdictSeq replaces an older
+					// queued entry while keeping its in-flight slot claim.
+					if a.budgetReplay {
+						if !old.budgetReplay {
+							old.budgetReplay = true
+						} else {
+							droppedReplays++
+						}
+					}
 					keepOld = true
 					drained = append(drained, old)
 					continue
