@@ -155,6 +155,70 @@ never kills a healthy stream, while removing the PSK ends a stream within
 one tick and a rotation still accepting the old key (#6630) does not.
 Proxied streams die with the origin's primary re-auth, as before.
 
+**Primary loopback pre-body login-class gate, connection bounds, and config-lock-aware idle reaping (#19374).**
+Because the primary loopback listener (`127.0.0.1:50051`) is reachable by every
+local UID on the host — including unprivileged service accounts and shell
+accounts with no assigned login class — `Server.Run` and `buildPrimaryServer`
+enforce three complementary transport layers (`primary_limits_19374.go`) in
+addition to the post-decode `#5278` interceptors:
+
+- **Pre-body `grpc.InTapHandle` (`primaryInTapHandle`), header-list cap, and
+  unary body timeout:** `buildPrimaryServer` installs
+  `grpc.MaxHeaderListSize(primaryMaxHeaderListSize)` (`64 KiB`, down from
+  grpc-go's 16 MiB default) and `grpc.InTapHandle(s.primaryInTapHandle)`.
+  `primaryInTapHandle` runs at HTTP/2 `HEADERS` time (after `TagConn` has
+  attached the connection's resolved `PeerIdentity`) BEFORE stream registration,
+  `WINDOW_UPDATE` grants, or `recvAndDecompress` allocation. It immediately
+  rejects unattributed peers, class-less accounts, unknown/empty classes, and
+  coarse-method-ineligible classes (e.g. `read-only` calling `Load` or
+  `SystemAction`, while preserving custom single-permission classes for
+  request-priced `ShowText`, `SystemAction`, and `Complete`) with
+  `codes.PermissionDenied` routed through the rate-limited `denyRPC` /
+  `denyaudit` path. Admitted streams receive a disarmable
+  `primaryBodyReceiveTimeout` (`30s`) that is disarmed on entry to
+  `principalUnaryInterceptor` (after `recvAndDecompress`) and
+  `principalStreamInterceptor` (streams already enforce `#18768`'s 5s
+  `streamFirstMsgTimeout18768`), so legitimate unary handlers and long-lived
+  streams are unaffected while a stalled partial 16 MiB unary frame from an
+  authorized caller still aborts with `DeadlineExceeded`.
+- **Total + per-UID connection bound with root reserve and bounded handshake
+  timeout:** `Server.Run` wraps the loopback listener with
+  `primaryBoundListener` (absorbing raw-cap refusals inside `Accept` without
+  grpc-go's 5ms-to-1s temporary-error accept backoff, mirroring `#19277`), and
+  `buildPrimaryServer` installs `grpc.ConnectionTimeout(30s)` and
+  `grpc.Creds(&primaryPeerCreds{s: s})`. `primaryPeerCreds.ServerHandshake`
+  performs no wire I/O; on grpc-go's per-connection goroutine, before HTTP/2
+  framing or preface reads, it resolves the peer UID once (batching
+  `/proc/net/tcp{,6}` lookups via `pkg/authz` `socketscan` and forwarding the
+  resolved `PeerIdentity` to `peerAuthStatsHandler.TagConn` via `AuthInfo` so
+  `lookupPeer` still runs exactly once per connection) and enforces
+  `primaryConnGate`: `primaryMaxConnsTotal = 128`, `primaryRootReserve = 16`
+  (tail reserved exclusively for UID 0 so non-root UIDs combined cap at 112 and
+  can never starve root CLI/recovery), `primaryMaxConnsPerUID = 16` per
+  non-root UID, and `primaryMaxConnsUnattributed = 4`. Bare `&Server{}`
+  fixtures keep a nil gate and unwrapped listeners, mirroring `#16478`/`#16081`.
+  *Residual:* during a high-rate raw TCP connect storm from a single non-root
+  UID, incoming sockets transiently occupy up to `primaryHandshakeHeadroom`
+  (`128`) raw accept slots above `primaryMaxConnsTotal` for the duration of one
+  batched `/proc/net/tcp{,6}` lookup in `ServerHandshake` (~5–10 ms) before
+  over-quota UIDs are closed and freed; sustained bursts past `rawLimit = 256`
+  are dropped at `Accept` until the in-flight batch clears.
+- **Config-lock-aware idle reaping and keepalive liveness probes:**
+  `buildPrimaryServer` configures `KeepaliveParams{Time: 2m, Timeout: 20s}` for
+  dead-peer detection without setting grpc-go's blind `MaxConnectionIdle` or
+  `MaxConnectionAge` (which would close an idle operator `[edit]` connection
+  and trigger `configLockStatsHandler`'s `ConnEnd` release, wiping staged
+  candidate edits). Instead, `primaryIdleStatsHandler` reaps idle connections
+  with zero active RPCs/streams after `primaryMaxConnectionIdle` (`5m`) ONLY
+  when `s.store.ConfigHolder()` is not that connection's `connSessionID`, and
+  synchronizes stream admission in `primaryInTapHandle` (`onTapStream`) against
+  `onIdleTick` under `primaryIdleConn.mu` so an arriving `EnterConfigure` RPC
+  can never be admitted onto a connection whose idle close already committed
+  (returning `codes.Unavailable` instead). Active CLI `configure` sessions
+  (shared or exclusive) and active streaming RPCs (`MonitorInterface`,
+  `MonitorPacketDrop`, `Ping`, `Traceroute`) are preserved; preface-only idle
+  connections and post-`ExitConfigure` idle connections are reaped cleanly.
+
 **Fabric pre-auth connection bound (#16478).** Per-RPC auth cannot bound
 connection admission: a host without the PSK that completes the HTTP/2
 handshake and sends no RPC held ~73 KiB heap, 3 goroutines and an FD per
@@ -468,7 +532,7 @@ and resolution at accept — are argued with their mutation proofs in
 | Identities | peer UID **or** an `api-auth` credential | peer UID only |
 | Precedence rule | four rows, one of which admits on a negative | none — anything not an attributed UID is denied |
 | Gated surface | mutations only | every RPC, reads included |
-| Lookup timing | goroutine at `ConnContext`, bounded pool, request waits | inline in `TagConn` |
+| Lookup timing | goroutine at `ConnContext`, bounded pool, request waits | inline in `primaryPeerCreds.ServerHandshake` (forwarded via `AuthInfo` to `TagConn`; `TagConn` fallback when creds absent) |
 | `SystemAction` | one route, folded to `PermMaint` | priced per verb |
 
 - **No credential row** makes this leg strictly stricter. There is nothing
@@ -481,9 +545,13 @@ and resolution at accept — are argued with their mutation proofs in
   exactly the render `config-viewer` exists to scope. The REST leg left its
   read surface open for `/metrics` and health probes; that divergence is
   deliberate and is recorded on both sides.
-- **The lookup runs inline** because `grpc-go` calls `TagConn` on the
+- **The lookup runs inline** because `grpc-go` runs both
+  `primaryPeerCreds.ServerHandshake` (which resolves the peer UID once and
+  forwards `PeerIdentity` via `AuthInfo` on `buildPrimaryServer()`, #19374) and
+  `peerAuthStatsHandler.TagConn` (which reuses that `AuthInfo`, falling back to
+  inline lookup on custom servers without `primaryPeerCreds`) on the
   connection's OWN goroutine (`Server.Serve` → `go handleRawConn` →
-  `serveStreams` → `TagConn`), not in its accept loop. `http.Server` calls
+  `newHTTP2Transport` / `serveStreams`), not in its accept loop. `http.Server` calls
   `ConnContext` serially in the accept loop, which is why the REST leg has
   a goroutine, a bounded pool, a per-connection deadline and a request-side
   waiter. None of that machinery is needed here, and none of its failure
@@ -1307,7 +1375,9 @@ contract.
   to be true.
 
   `buildPrimaryServer` sets `grpc.MaxConcurrentStreams(maxConcurrentStreams)`
-  = 256 (#6552); `buildFabricServer` tightens the network-exposed fabric
+  = 256 (#6552), `grpc.MaxHeaderListSize(primaryMaxHeaderListSize)` = 64 KiB,
+  `primaryInTapHandle`, `primaryPeerCreds` / `primaryBoundListener`, and
+  `primaryIdleStatsHandler` (#19374); `buildFabricServer` tightens the network-exposed fabric
   listener to `fabricMaxConcurrentStreams` = 32 alongside
   `fabricMaxRecvMsgSize` = 64 KiB and `fabricMaxHeaderListSize` = 16 KiB
   (#19221). grpc-go's server default is UNLIMITED streams per connection, which

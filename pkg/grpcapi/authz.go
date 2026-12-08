@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
@@ -152,6 +153,17 @@ type peerAuthStatsHandler struct {
 func (h *peerAuthStatsHandler) TagConn(ctx context.Context, info *stats.ConnTagInfo) context.Context {
 	if info == nil {
 		return ctx
+	}
+	var id authz.PeerIdentity
+	if p, ok := peer.FromContext(ctx); ok && p != nil {
+		if ai, ok := p.AuthInfo.(primaryPeerAuthInfo); ok {
+			id = ai.id
+			return context.WithValue(ctx, connPeerKey{}, &connPeer{
+				id:     id,
+				client: info.RemoteAddr,
+				server: info.LocalAddr,
+			})
+		}
 	}
 	return context.WithValue(ctx, connPeerKey{}, &connPeer{
 		id:     h.s.lookupPeer(info.RemoteAddr, info.LocalAddr),
@@ -388,6 +400,9 @@ func denyRPC(fullMethod string, required config.LoginClassPermission, p authz.Pr
 // multiplexed method up to its destructive floor the way pkg/api's
 // body-agnostic middleware must.
 func (s *Server) principalUnaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if err := disarmPrimaryBodyTimeout(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	authorizedCtx, err := s.authorizeRPCContext(ctx, info.FullMethod, req)
 	if err != nil {
 		return nil, err
@@ -457,6 +472,9 @@ func emptyStreamRequest17175(fullMethod string) any {
 // RecvMsg exactly once (the generated wrapper) before the body, so
 // the full verdict lands before any handler logic runs.
 func (s *Server) principalStreamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	if err := disarmPrimaryBodyTimeout(ss.Context()); err != nil {
+		return status.FromContextError(err).Err()
+	}
 	authorizedCtx, err := s.authorizeStreamOpenContext(ss.Context(), info.FullMethod)
 	if err != nil {
 		return err

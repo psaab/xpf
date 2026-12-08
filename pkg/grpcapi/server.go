@@ -382,6 +382,9 @@ type Server struct {
 	// unwrapped) while NewServer always does; reads happen on the accept
 	// path, which must not take fabricListenerMu.
 	fabricConnGate atomic.Pointer[fabricConnGate]
+	// primaryGateStore holds *primaryConnGate (#19374), reusing Server's
+	// existing sync.Map field type so Server's distinct-type count stays flat.
+	primaryGateStore sync.Map
 	// monitorStatus coalesces the userspace-dataplane Status() control-socket
 	// query for the MonitorInterface streaming path (#5707). Every open stream
 	// polls once per second and summary mode reads every configured interface
@@ -490,6 +493,7 @@ func NewServer(addr string, cfg Config) *Server {
 	// The peer classifier reads fabricPeerAddrFn live per Accept, so a
 	// comms rebind is honoured without rebuilding the gate.
 	s.fabricConnGate.Store(newFabricConnGate(fabricMaxConnsTotal, fabricPeerReserve, s.isFabricPeerRemote))
+	s.setPrimaryConnGate(newPrimaryConnGate(primaryMaxConnsTotal, primaryRootReserve, primaryMaxConnsPerUID, primaryMaxConnsUnattributed, primaryHandshakeHeadroom))
 	return s
 }
 
@@ -659,7 +663,7 @@ func (s *Server) Run(ctx context.Context) error {
 			return net.Listen("tcp", s.addr)
 		},
 		serve: func(ctx context.Context, lis net.Listener) error {
-			return s.serveUntilDone(ctx, s.buildPrimaryServer(), lis)
+			return s.serveUntilDone(ctx, s.buildPrimaryServer(), s.primaryBoundListener(lis))
 		},
 	})
 }
@@ -974,9 +978,14 @@ func (s *Server) buildPrimaryServer() *grpc.Server {
 	unary := append([]grpc.UnaryServerInterceptor{s.principalUnaryInterceptor}, loopbackUnary...)
 	stream := append([]grpc.StreamServerInterceptor{s.principalStreamInterceptor}, loopbackStream...)
 	return grpc.NewServer(
+		grpc.MaxHeaderListSize(primaryMaxHeaderListSize),
 		grpc.MaxRecvMsgSize(maxRecvMsgSize),
 		grpc.MaxSendMsgSize(maxSendMsgSize),
 		grpc.MaxConcurrentStreams(maxConcurrentStreams), // #6552
+		grpc.Creds(&primaryPeerCreds{s: s}),             // #19374: per-UID conn bound + single peer lookup
+		grpc.InTapHandle(s.primaryInTapHandle),          // #19374: pre-body #5278 login-class gate
+		grpc.ConnectionTimeout(primaryConnectionTimeout),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: primaryKeepaliveTime, Timeout: primaryKeepaliveTimeout}),
 		// #5278: resolve the caller's identity ONCE per connection, at
 		// connection setup, and authorize every RPC against it. TagConn runs on
 		// grpc-go's per-connection goroutine, not its accept loop, so the
@@ -988,6 +997,7 @@ func (s *Server) buildPrimaryServer() *grpc.Server {
 		// stats.Handler (releases on ConnEnd), NOT a per-RPC interceptor that
 		// tore the session down on any per-RPC cancellation.
 		grpc.StatsHandler(&configLockStatsHandler{s: s}),
+		grpc.StatsHandler(&primaryIdleStatsHandler{s: s}), // #19374: config-lock-aware idle reaper
 	)
 }
 
