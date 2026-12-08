@@ -130,26 +130,27 @@ type Journal struct {
 	// after STOP, immediately before FLIP (for binary+DB-atomic rollback).
 	DBSnapshotPath string `json:"db_snapshot_path,omitempty"`
 	// RollbackDBRestored records the operator rollback's completed DB swap.
-	// It closes the crash window where the snapshot is installed and .old
-	// retained but the process dies before the binary flip: a retry must not
-	// rotate the already-restored live DB into .old and destroy the original
-	// failed-runtime copy. Forward-cut (auto) journals leave this false and
-	// use AutoRollbackDBRestored instead (#16529).
+	// Persisted ONLY AFTER restoreDBSnapshotRetainOld completes its atomic swap
+	// (and before flip/StartUnit, #19394). It closes the crash/health window
+	// where the snapshot is installed and .old retained (and post-restore
+	// commits may have landed on the target): a retry must not rotate the live
+	// DB over the original failed-runtime .old copy. Forward-cut (auto)
+	// journals leave this false and use AutoRollbackDBRestored instead (#16529).
 	RollbackDBRestored bool `json:"rollback_db_restored,omitempty"`
 	// AutoRollbackDBRestored records the auto-rollback's (rollback(), the
-	// forward-cut failure path) completed DB swap (#16529). It closes the
-	// same crash/health window as RollbackDBRestored but for the
-	// non-operator flavour: rollback() persisted at StateRollingBack after
-	// StartUnit only on a HelperHealthy failure, with the old daemon
-	// RUNNING against the restored DB. A resume that re-STOPped and
-	// re-restored the cut-boundary snapshot would destroy every config
-	// commit made on that running daemon and delete <ConfigDBDir>.old with
-	// no copy. When this bit is set a resume MUST skip the restore (the
-	// snapshot is already installed) and, on the fast path, skip the STOP
-	// entirely once the running daemon re-proves healthy. Legacy journals
-	// written before this bit existed leave it false; on a ROLLINGBACK
-	// resume they are healed by current==PreviousVersion or post-STOP
-	// live-vs-snapshot byte-identity (never bare .old, #19393).
+	// forward-cut failure path) completed DB swap (#16529, #19394). Persisted
+	// ONLY AFTER restoreDBSnapshot completes its atomic swap (and before
+	// flip/StartUnit), so a restore failure (e.g. ENOSPC) or a crash before or
+	// mid-swap resumes with the bit false and re-runs restoreDBSnapshot (or
+	// its .restore.partial completion branch). Once persisted, a resume after
+	// StartUnit / #14721 health-gate preservation skips the restore so post-
+	// rollback operator commits survive, and takes the no-stop fast path when
+	// the running daemon re-proves healthy. Incomplete on-disk swap residue
+	// (from pre-#19394 journals that persisted the bit early) clears the bit
+	// and completes the swap. Legacy journals written before this bit existed
+	// leave it false; on a ROLLINGBACK resume they are healed by
+	// current==PreviousVersion or post-STOP live-vs-snapshot byte-identity
+	// (never bare .old, #19393).
 	AutoRollbackDBRestored bool `json:"auto_rollback_db_restored,omitempty"`
 	// OperatorRollback distinguishes the CLI rollback journal from the legacy
 	// automatic forward-cut failure journal. Runner.Run uses it to resume the

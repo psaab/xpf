@@ -420,30 +420,46 @@ func (r *Runner) rollback(j *Journal) error {
 	// the journal is CLEARED (the failed cut is abandoned — the operator
 	// re-stages to retry).
 	//
-	// #16529 / #19393 resume healing. This entry may itself be a RESUME of
-	// a rollback whose DB restore already completed: the bit is persisted
-	// BEFORE the swap below and re-persisted after StartUnit (the
-	// preserved-journal arm), so both a crash mid-restore and the #14721
-	// health-gate preservation resume with the bit set. Legacy preserved
-	// journals predate the bit; healing is strictly RESUME-ONLY
-	// (resuming == (j.State == StateRollingBack)) — a first attempt enters
-	// at STOPPED/FLIPPED and must never inherit a stale <ConfigDBDir>.old
-	// left behind by an earlier operator rollback (#19393).
+	// #16529 / #19393 / #19394 resume healing. This entry may itself be a
+	// RESUME of a rollback whose DB restore already completed: the bit is
+	// persisted ONLY AFTER restoreDBSnapshot completes its atomic swap (and
+	// before flip/StartUnit), so a restore error (e.g. ENOSPC) or a crash
+	// before/mid-swap resumes with AutoRollbackDBRestored=false and re-runs
+	// restoreDBSnapshot (or its .restore.partial completion branch). For
+	// backward compatibility with pre-#19394 journals that persisted the bit
+	// before the swap, any incomplete on-disk swap state clears the bit here.
+	// Legacy preserved journals predate the bit; healing is strictly
+	// RESUME-ONLY (resuming == (j.State == StateRollingBack)) — a first
+	// attempt enters at STOPPED/FLIPPED and must never inherit a stale
+	// <ConfigDBDir>.old left behind by an earlier operator rollback (#19393).
 	resuming := j.State == StateRollingBack
 	dbAlreadyRestored := j.AutoRollbackDBRestored
+	swapState := dbSwapClean
+	if j.AdvancedStateFloor && j.DBSnapshotPath != "" {
+		var serr error
+		swapState, serr = r.inspectDBSwapDiskState()
+		if serr != nil {
+			return fmt.Errorf("rollback: inspect config DB restore state: %w", serr)
+		}
+		if dbAlreadyRestored && swapState != dbSwapClean {
+			r.logf("upgrade: rollback: clearing AutoRollbackDBRestored bit because on-disk DB swap state is incomplete (%s)", swapState)
+			dbAlreadyRestored = false
+			j.AutoRollbackDBRestored = false
+		}
+	}
 	// #16529 resume-current adoption: on a ROLLINGBACK resume (state
 	// already ROLLINGBACK at entry — a first attempt enters at FLIPPED/
-	// STOPPED), current==PreviousVersion + AdvancedStateFloor proves the
-	// flip and StartUnit already ran, which is AFTER the restore in this
-	// function's mandatory order. Adopt the bit BEFORE the fast path so
+	// STOPPED), current==PreviousVersion + AdvancedStateFloor + clean live DB
+	// proves the flip and StartUnit already ran, which is AFTER the restore in
+	// this function's mandatory order. Adopt the bit BEFORE the fast path so
 	// the restore is skipped even though post-rollback commits diverged
 	// the live DB from the snapshot (so byte-identity correctly does not
 	// fire). Without this, exactly the reported cell — preserved journal +
 	// operator commit — would still re-restore. A first attempt never
 	// satisfies this (current is still the failed target), and a
-	// pre-flip / mid-restore crash has current==Target, so neither can
-	// skip a needed restore.
-	if !dbAlreadyRestored && resuming && j.AdvancedStateFloor && j.DBSnapshotPath != "" {
+	// pre-flip / mid-restore crash has current==Target or swapState!=clean,
+	// so neither can skip a needed restore.
+	if !dbAlreadyRestored && resuming && j.AdvancedStateFloor && j.DBSnapshotPath != "" && swapState == dbSwapClean {
 		if cur, cerr := r.readCurrentVersion(); cerr == nil && cur == j.PreviousVersion && cur != "" {
 			dbAlreadyRestored = true
 			r.logf("upgrade: rollback: resumed rollback already flipped to %s; adopting the restored bit and skipping the restore so commits made since survive", j.PreviousVersion)
@@ -457,16 +473,15 @@ func (r *Runner) rollback(j *Journal) error {
 		return fmt.Errorf("rollback: journal rollback intent: %w", err)
 	}
 
-	// #16529 fast path: a resume whose restore already completed may find
-	// the rolled-back daemon STILL RUNNING (the #14721 arm starts it, then
-	// preserves the journal when health did not confirm in time). If it
+	// #16529 fast path: a resume whose restore already completed cleanly may
+	// find the rolled-back daemon STILL RUNNING (the #14721 arm starts it,
+	// then preserves the journal when health did not confirm in time). If it
 	// now proves healthy and current already names PreviousVersion, the
 	// rollback is complete: clear the journal WITHOUT stopping the daemon
 	// or touching its DB, so commits made since the rollback survive.
-	// This is resume-only by construction — a first attempt has the bit
-	// unset at entry, and a mid-restore crash leaves .restore.partial /
-	// an absent live dir, neither of which can pass the health probe.
-	if dbAlreadyRestored {
+	// Guarded on swapState == dbSwapClean so an incomplete swap can never
+	// take the fast path (#19394).
+	if dbAlreadyRestored && swapState == dbSwapClean {
 		if cur, cerr := r.readCurrentVersion(); cerr == nil && cur == j.PreviousVersion {
 			if herr := r.cfg.Sys.HelperHealthy(j.PreviousVersion, r.cfg.StartHealthDeadline); herr == nil {
 				r.logf("upgrade: rollback: rolled-back daemon %s is already running and healthy; completing the rollback without stopping it", j.PreviousVersion)
@@ -486,13 +501,33 @@ func (r *Runner) rollback(j *Journal) error {
 	// re-restoring would destroy commits made on the running rolled-back
 	// daemon and delete <ConfigDBDir>.old with no copy (#16529).
 	//
-	// #19393: for a legacy ROLLINGBACK resume that has not yet flipped to
-	// PreviousVersion, check byte-identity AFTER StopUnit (when no target
+	// #19394 pre-flip bit verification: if a pre-#19394 journal carried
+	// AutoRollbackDBRestored=true from before a failed/interrupted restore
+	// while current has NOT yet flipped to PreviousVersion (so PreviousVersion
+	// never started and no post-rollback commits can exist), check quiescent
+	// byte-identity after StopUnit. A definite mismatch proves the restore
+	// never ran: clear the stale bit and run restoreDBSnapshot.
+	if dbAlreadyRestored && j.AdvancedStateFloor && j.DBSnapshotPath != "" {
+		if cur, cerr := r.readCurrentVersion(); cerr == nil && cur != "" && cur != j.PreviousVersion {
+			if restored, herr := r.autoRollbackDBAlreadyRestored(j); herr == nil && !restored {
+				r.logf("upgrade: rollback: AutoRollbackDBRestored was set before flip to %s (current=%s) but quiescent live DB does not match snapshot %s; clearing stale bit and restoring snapshot", j.PreviousVersion, cur, j.DBSnapshotPath)
+				dbAlreadyRestored = false
+				j.AutoRollbackDBRestored = false
+				if err := r.saveJournal(j); err != nil {
+					return fmt.Errorf("rollback: clear stale DB-restored bit: %w", err)
+				}
+			}
+		}
+	}
+	// #19393 / #19394: for a ROLLINGBACK resume that has not yet flipped to
+	// PreviousVersion and does not have AutoRollbackDBRestored set (including
+	// a crash right after restoreDBSnapshot finished and before saveJournal
+	// persisted the bit), check byte-identity AFTER StopUnit (when no target
 	// daemon is running to flush a shutdown mutation into ConfigDBDir) and
-	// NEVER trust bare <ConfigDBDir>.old existence (every successful
-	// operator rollback retains .old permanently, and a mid-swap crash
-	// leaves .old present with ConfigDBDir absent).
-	if !dbAlreadyRestored && resuming && j.AdvancedStateFloor && j.DBSnapshotPath != "" {
+	// NEVER trust bare <ConfigDBDir>.old existence. Gated on swapState ==
+	// dbSwapClean so a stray .restore.partial is always resolved by
+	// restoreDBSnapshot below.
+	if !dbAlreadyRestored && resuming && j.AdvancedStateFloor && j.DBSnapshotPath != "" && swapState == dbSwapClean {
 		if restored, herr := r.autoRollbackDBAlreadyRestored(j); herr != nil {
 			r.logf("upgrade: rollback: cannot prove a prior DB restore (%v); proceeding with the restore", herr)
 		} else if restored {
@@ -505,19 +540,22 @@ func (r *Runner) rollback(j *Journal) error {
 		}
 	}
 	if j.AdvancedStateFloor && j.DBSnapshotPath != "" && !dbAlreadyRestored {
-		// Persist the restored bit and the rollback intent BEFORE the
-		// swap: a crash inside the swap, or the health-gate preservation
-		// below, must resume knowing the restore was already attempted
-		// (the swap is crash-safe; its residue heals a crash before this
-		// save lands).
-		j.AutoRollbackDBRestored = true
-		if err := r.saveJournal(j); err != nil {
-			return fmt.Errorf("rollback: journal DB-restored intent: %w", err)
-		}
+		// #19394: run the crash-safe DB swap FIRST and persist
+		// AutoRollbackDBRestored=true ONLY AFTER the swap completes (still
+		// before flip and StartUnit). A restore error (e.g. ENOSPC) or a crash
+		// before/mid-swap leaves the bit false so resume retries or completes
+		// .restore.partial; a crash between swap completion and saveJournal
+		// leaves quiescent live==snapshot (StartUnit has not run yet), which
+		// autoRollbackDBAlreadyRestored heals on resume; once saveJournal
+		// lands, post-start commits on PreviousVersion are protected (#16529).
 		if err := r.restoreDBSnapshot(j.DBSnapshotPath); err != nil {
 			return fmt.Errorf("rollback: restore config DB snapshot: %w", err)
 		}
 		r.logf("upgrade: rollback restored config DB from %s", j.DBSnapshotPath)
+		j.AutoRollbackDBRestored = true
+		if err := r.saveJournal(j); err != nil {
+			return fmt.Errorf("rollback: journal restored config DB: %w", err)
+		}
 	}
 	// 3. re-flip to the previous version.
 	if err := r.flipToleratingKernelArmRestamp(j.PreviousVersion); err != nil {
@@ -526,15 +564,6 @@ func (r *Runner) rollback(j *Journal) error {
 	// 4. start the old daemon.
 	if err := r.cfg.Sys.StartUnit(r.cfg.Unit); err != nil {
 		return fmt.Errorf("rollback: start previous daemon: %w", err)
-	}
-	// The daemon is now running against the restored DB. Persist that
-	// fact (when a restore happened on any attempt) BEFORE the health
-	// gate, so the journal the gate preserves on failure carries the bit
-	// and a resume takes the fast path / skips the restore (#16529).
-	if j.AutoRollbackDBRestored {
-		if err := r.saveJournal(j); err != nil {
-			return fmt.Errorf("rollback: journal DB-restored after start: %w", err)
-		}
 	}
 	// 5. Confirm the rolled-back daemon's helper is healthy (#14721).
 	//    StartUnit success says nothing about the dataplane helper for a
@@ -552,6 +581,83 @@ func (r *Runner) rollback(j *Journal) error {
 	//    `xpfd upgrade` starts fresh against whatever is now staged (it
 	//    will not resume the failed target).
 	return r.clearJournal()
+}
+
+// dbSwapDiskState classifies the on-disk state of ConfigDBDir and its sibling
+// .restore.partial staging directory for rollback crash recovery (#19394).
+type dbSwapDiskState int
+
+const (
+	// dbSwapClean: ConfigDBDir exists and .restore.partial is absent (either
+	// no restore has started yet, or a prior restore swap finished cleanly).
+	dbSwapClean dbSwapDiskState = iota
+	// dbSwapInterruptedMidSwap: ConfigDBDir is absent while .restore.partial
+	// exists (crash between os.Rename(ConfigDBDir, .old) and
+	// os.Rename(.restore.partial, ConfigDBDir)).
+	dbSwapInterruptedMidSwap
+	// dbSwapInterruptedPreSwap: ConfigDBDir exists while .restore.partial also
+	// exists (crash during staging copy/fsync before the first rename, or
+	// after a failed second rename rolled ConfigDBDir back).
+	dbSwapInterruptedPreSwap
+	// dbSwapLiveAbsentNoPartial: both ConfigDBDir and .restore.partial are
+	// absent on disk.
+	dbSwapLiveAbsentNoPartial
+)
+
+// String returns a human-readable description of the on-disk DB swap state.
+func (s dbSwapDiskState) String() string {
+	switch s {
+	case dbSwapClean:
+		return "clean"
+	case dbSwapInterruptedMidSwap:
+		return "mid-swap (ConfigDBDir absent, .restore.partial present)"
+	case dbSwapInterruptedPreSwap:
+		return "pre-swap (ConfigDBDir and .restore.partial both present)"
+	case dbSwapLiveAbsentNoPartial:
+		return "ConfigDBDir and .restore.partial both absent"
+	default:
+		return fmt.Sprintf("unknown(%d)", int(s))
+	}
+}
+
+// inspectDBSwapDiskState stats ConfigDBDir and ConfigDBDir+".restore.partial"
+// fail-closed to distinguish a clean live DB from a pre-swap or mid-swap
+// crash (#19394). Non-ENOENT stat errors, a non-directory ConfigDBDir, or a
+// non-directory .restore.partial when ConfigDBDir is absent fail closed.
+func (r *Runner) inspectDBSwapDiskState() (dbSwapDiskState, error) {
+	liveExists := false
+	if liveInfo, err := os.Stat(r.cfg.ConfigDBDir); err == nil {
+		if !liveInfo.IsDir() {
+			return 0, fmt.Errorf("live config DB %s is not a directory", r.cfg.ConfigDBDir)
+		}
+		liveExists = true
+	} else if !os.IsNotExist(err) {
+		return 0, fmt.Errorf("stat live config DB %s: %w", r.cfg.ConfigDBDir, err)
+	}
+
+	partialPath := r.cfg.ConfigDBDir + ".restore.partial"
+	partialExists := false
+	var partialInfo os.FileInfo
+	if info, err := os.Stat(partialPath); err == nil {
+		partialExists = true
+		partialInfo = info
+	} else if !os.IsNotExist(err) {
+		return 0, fmt.Errorf("stat staged DB restore %s: %w", partialPath, err)
+	}
+
+	switch {
+	case liveExists && !partialExists:
+		return dbSwapClean, nil
+	case !liveExists && partialExists:
+		if !partialInfo.IsDir() {
+			return 0, fmt.Errorf("staged DB restore %s is not a directory (cannot complete interrupted swap)", partialPath)
+		}
+		return dbSwapInterruptedMidSwap, nil
+	case liveExists && partialExists:
+		return dbSwapInterruptedPreSwap, nil
+	default:
+		return dbSwapLiveAbsentNoPartial, nil
+	}
 }
 
 // autoRollbackDBAlreadyRestored reports whether the quiescent live config DB
@@ -713,6 +819,7 @@ func (r *Runner) restoreDBSnapshotWithRetention(snapDir string, retainOld bool) 
 			liveSum, liveSumErr := copyTreeChecksum(r.cfg.ConfigDBDir)
 			snapSum, snapSumErr := copyTreeChecksum(snapDir)
 			if liveSumErr == nil && snapSumErr == nil && liveSum == snapSum {
+				_ = os.RemoveAll(restore)
 				return nil
 			}
 		}

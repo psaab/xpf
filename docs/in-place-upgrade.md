@@ -364,17 +364,47 @@ within `StartHealthDeadline`, the rollback journal is preserved at
 (#14721). The restore has already happened at that point, so a resume
 must never re-restore the cut-boundary snapshot: commits made on the
 running daemon would be destroyed and `<ConfigDBDir>.old` deleted with
-no copy. Both rollback flavours persist a restored bit **before** the
-swap (`AutoRollbackDBRestored` for the auto path, `RollbackDBRestored`
-for the operator path) and re-persist it after `StartUnit`, so the
-preserved journal carries it. On resume, if `current` already names
-the destination and the daemon re-proves healthy, the rollback
-completes **without stopping the daemon or touching its DB**; if it
-does not re-prove healthy, the full stop → flip → start sequence runs
-but the restore is still skipped. Journals written before the auto bit
-existed are healed **only on a `ROLLINGBACK` resume** (#19393) from two
-signals: (1) `current` already naming the destination before `STOP` (for
-a `ROLLINGBACK` journal with `AdvancedStateFloor`, proving the mandatory
+no copy. Both rollback flavours persist a restored bit **only after** the
+atomic DB swap completes — and **before** `flip` and `StartUnit`
+(`AutoRollbackDBRestored` for the auto path, `RollbackDBRestored` for
+the operator path, #19394). Consequently:
+
+- A restore failure (such as `ENOSPC` under `filepath.Dir(ConfigDBDir)`)
+  or a crash before `os.Rename(ConfigDBDir, .old)` leaves the bit `false`
+  so the next resume cleans any partial `.restore.partial` and runs the
+  full restore instead of skipping it or refusing on a missing `.old`.
+- A crash between `os.Rename(ConfigDBDir, .old)` and
+  `os.Rename(.restore.partial, ConfigDBDir)` leaves `ConfigDBDir` absent
+  while `.old` and `.restore.partial` exist; resume completes
+  `.restore.partial -> ConfigDBDir` before `flip` and `StartUnit` even
+  when resuming a pre-#19394 journal whose restored bit was persisted
+  before the swap (and never takes the no-stop fast path while swap
+  residue indicates an incomplete swap).
+- A crash between swap completion and persisting the restored bit leaves
+  the daemon stopped and the quiescent live DB byte-identical to
+  `DBSnapshotPath`, so resume heals the bit **after `STOP`** without
+  clobbering `.old` or re-restoring (never pre-`STOP`, so a still-running
+  target poised to flush on shutdown alongside a stale `.old` can never
+  skip the restore). If a pre-#19394 journal carries a premature restored
+  bit before the binary flip (`current != destination`) while quiescent
+  live DB contents differ from `DBSnapshotPath` (including alongside a
+  stale `.old`), both auto and operator rollback clear the stale bit
+  post-`STOP` and restore the snapshot; an operator rollback whose
+  `ConfigDBDir` and `.restore.partial` are both absent refuses pre-`STOP`
+  fail-closed regardless of the bit so `.old` is never destroyed.
+- Once the restored bit is persisted (before `flip` and `StartUnit`), the
+  preserved journal carries it across any post-start crash or `#14721`
+  health timeout. On resume, if `current` already names the destination,
+  the on-disk DB swap state is clean, and the daemon re-proves healthy,
+  the rollback completes **without stopping the daemon or touching its
+  DB**; if it does not re-prove healthy, the full stop → flip → start
+  sequence runs while still skipping the restore so post-rollback commits
+  survive.
+
+Journals written before the auto bit existed are healed **only on a
+`ROLLINGBACK` resume** (#19393) from two signals: (1) `current` already
+naming the destination before `STOP` (for a `ROLLINGBACK` journal with
+`AdvancedStateFloor` and clean on-disk swap state, proving the mandatory
 restore-before-flip order already ran, enabling the no-stop fast path and
 protecting post-rollback commits), or (2) post-`STOP` byte-identity
 between the quiescent live config DB and `DBSnapshotPath`. First-attempt
