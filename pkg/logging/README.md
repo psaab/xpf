@@ -704,12 +704,13 @@ and on a CONNECTED datagram socket (`dialUDP`) Linux reports that as
 ECONNREFUSED, not as a timeout. So on the DEFAULT transport,
 `droppedWrites` stayed 0, the rate-limited warning never fired, and a
 `show` still rendered the collector as configured — three instruments
-reading healthy while every message went nowhere. Every UDP write
-failure is now counted. There is still no reconnect arm on the datagram
-path: a datagram socket has no connection to re-establish, so the
-message is still dropped and the error still returned. Only the
-ACCOUNTING changed, which is why `DroppedDials`/`DroppedCooldown` must
-stay at zero for a UDP client — an assertion the acceptance table makes.
+reading healthy while every message went nowhere. Every UDP write failure is now counted. For an ordinary dead IP-literal
+collector (`ECONNREFUSED` while the local source IP is still assigned), there
+is still no re-dial — the message is dropped, the error is returned, and
+`DroppedDials`/`DroppedCooldown` stay at zero (pinned by
+`syslog_udp_drop_counted_9165_test.go`). Source/route failures, stale local
+sources, and hostname DNS moves now trigger bounded UDP re-dial recovery
+(#19375, below).
 
 The second half is that all three accessors had **zero production
 readers**. A counted drop reached an operator through exactly one
@@ -738,6 +739,63 @@ accumulator before the client is closed, and aggregate live clients
 sharing a destination with those retired totals into a single sorted row
 (`#19538`), so two streams targeting the same collector never emit
 duplicate Prometheus series or drop retired history across rebuilds.
+
+**#19375 — UDP re-dial recovery after source renumbering, route changes, or
+collector DNS moves.** Both `security log stream` (default transport) and
+`system syslog host` (UDP-only) open connected UDP sockets (`dialUDP`), which
+pin the kernel-chosen source IP and resolved collector IP for the socket's
+lifetime. Previously, once the egress interface was renumbered or a hostname
+collector moved IP, every subsequent `SendAt`/`SendBinary` failed or transmitted
+from a removed source for the life of the config.
+
+`syslog_udp_redial_19375.go` adds zero-churn UDP re-dial recovery for both
+`SendAt` and `SendBinary`:
+
+- **Healthy hot path:** zero socket churn and zero extra syscalls on healthy
+  writes within the 30 s stale-source check window (`defaultUDPSourceCheckInterval`).
+- **Immediate write-error recovery:** on non-timeout UDP write errors
+  (checked after the backoff gate so backed-off writes perform zero syscalls)
+  indicating a stale source or route/network transition (`EINVAL`,
+  `EADDRNOTAVAIL`, `ENETUNREACH`, `EHOSTUNREACH`, `ENETDOWN`, `EHOSTDOWN`,
+  `ENONET`, `EPERM`, `EACCES`), when the configured destination is a DNS
+  hostname, or when a throttled (at most once per 30 s) local-address check
+  finds the socket's pinned `LocalAddr` is no longer assigned on the host
+  (exact IP equality, ignoring prefix masks — sibling of flow-export
+  #15073/#16757), the client re-dials once through `dialConn()` (preserving
+  `sourceAddr` and the 5 s bounded resolver), atomically swaps the socket via
+  `swapConn`, closes the stale FD, and retries the datagram. If the pre-write
+  canary already re-dialed in the same `Send` call, a failed write arms backoff
+  without dialing a second time.
+- **Silent stale-source canary:** at most once every 30 s on active sends, the
+  client verifies that its pinned `LocalAddr` is still assigned via
+  `net.InterfaceAddrs` (catching Linux IPv6 connected-UDP renumbering where
+  `Write` continues returning `nil` from a removed address). If stale, it
+  re-dials before writing; if that re-dial fails, it latches `udpSourceStale`,
+  drops with `dropDial`, arms backoff, and fails fast with `errUDPSourceStale`
+  (`dropCooldown`) during backoff instead of transmitting from the removed IP.
+- **No churn on dead IP-literal collectors (#9165) or timeouts (#9025):**
+  `ECONNREFUSED` against an IP literal with a live local source (checked at
+  most once per 30 s) and write deadlines never re-dial; they count on
+  `DroppedWrites` alone.
+- **Capped exponential backoff & `Close()` safety:** failed UDP re-dials (and
+  failed post-redial retry writes) arm exponential backoff starting at
+  `reconnectCooldown` (1 s default) up to 30 s (`defaultUDPMaxRedialBackoff`),
+  preventing dial storms while the network is down. `swapConn` shares `connMu`
+  with `Close()` so a re-dial racing `Close()` closes the new socket and never
+  resurrects `s.conn` (#4806).
+- **Management-only DHCP/DHCPv6 `source-interface` refresh:** `pkg/config`'s
+  `ResolveSyslogSourceAddr` / `ResolveSyslogSourceAddrForCollector` resolve
+  Junos unit refs through `ResolveKernelIfName` (e.g. `fxp0.0` -> `fxp0`) and
+  prefer global unicast over link-local IPv6. In `pkg/daemon`,
+  `managementOnlyLeaseRefresh` invokes `rebindSyslogLocked` only when at least
+  one stream effectively uses a DHCP-managed `source-interface`, and
+  `syslogClientFingerprint` / `syslogStreamFingerprint15231` hash each stream's
+  effective family-matched source address so DHCPv6 global `source-interface`
+  changes rebind IPv6 collectors without churning static-override streams.
+
+Tests: `syslog_udp_redial_19375_test.go`, `syslog_udp_redial_netns_19375_test.go`,
+`pkg/config/syslog_source_kernel_19375_test.go`, and
+`pkg/daemon/syslog_mgmt_dhcp_rebind_19375_test.go`.
 
 **#19508 — the local event-mode and flow-trace sibling surfaces.**
 `LocalLogWriter` (`security log mode event`) and `TraceWriter` (`security
@@ -811,11 +869,10 @@ Three changes, and the asymmetry between them is the part to keep:
   conn → the stream branch performs one cooldown-gated reconnect and retries, so
   the connection is established on the first record.
 - **UDP keeps dialing at construction**, and `NewSyslogClientDeferred`
-  **refuses** `udp` so that cannot be lost by a later caller. UDP has no lazy
-  reconnect — `writeMsg` returns the error and the caller deliberately does not
-  reconnect — so a deferred UDP client would forward nothing, silently, for the
-  life of the config. A UDP dial is cheap anyway: it binds rather than
-  handshakes.
+  **refuses** `udp` so that cannot be lost by a later caller. UDP does not
+  lazy-connect from a nil socket (only an already-dialed socket re-dials on
+  source/route/DNS faults, #19375), so a deferred UDP client would still never
+  connect. A UDP dial is cheap anyway: it binds rather than handshakes.
 - **`dialUDP` gained the 5 s dialer its siblings already had.** Its only
   blocking term is the NAME LOOKUP, and `net.Dial` on a hostname resolves with
   no deadline and no context. The connectionless nature of UDP bounds the send,

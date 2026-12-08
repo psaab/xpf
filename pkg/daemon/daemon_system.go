@@ -49,13 +49,9 @@ func syslogClientFingerprint(cfg *config.Config) (string, bool) {
 	sort.Strings(names)
 
 	h := sha256.New()
-	// #15078: the global source-interface has no single collector, so its
-	// fingerprint term keeps the family-blind resolution; per-stream terms
-	// below resolve against each stream's own collector family.
-	fmt.Fprintf(h, "mode=%s\nformat=%s\nsrcif=%s\ngsrcaddr=%s\nsrcaddr=%s\nhostname=%s\n",
+	fmt.Fprintf(h, "mode=%s\nformat=%s\nsrcif=%s\ngsrcaddr=%s\nhostname=%s\n",
 		cfg.Security.Log.Mode, cfg.Security.Log.Format,
 		cfg.Security.Log.SourceInterface, cfg.Security.Log.SourceAddress,
-		config.ResolveSyslogSourceAddr(cfg, cfg.Security.Log.SourceInterface),
 		currentHostnameForFingerprint15231())
 	for _, name := range names {
 		st := cfg.Security.Log.Streams[name]
@@ -63,31 +59,53 @@ func syslogClientFingerprint(cfg *config.Config) (string, bool) {
 			fmt.Fprintf(h, "stream=%s\nNIL\n", name)
 			continue
 		}
-		fmt.Fprintf(h, "stream=%s\nhost=%s\nport=%d\nproto=%s\nsev=%s\nfac=%s\ncat=%s\nfmt=%s\nsa=%s\nsi=%s\nrsi=%s\n",
+		// #19375: hash each stream's effective resolved source address (respecting
+		// stream source-address > stream source-interface > global source-address
+		// > global source-interface, family-matched to st.Host) so DHCPv6 global
+		// source-interface changes invalidate the fingerprint for IPv6 collectors
+		// without churning static-override streams.
+		fmt.Fprintf(h, "stream=%s\nhost=%s\nport=%d\nproto=%s\nsev=%s\nfac=%s\ncat=%s\nfmt=%s\nsa=%s\nsi=%s\neffsrc=%s\n",
 			name, st.Host, st.Port, st.Transport.Protocol, st.Severity, st.Facility,
 			st.Category, st.Format, st.SourceAddress, st.SourceInterface,
-			config.ResolveSyslogSourceAddrForCollector(cfg, st.SourceInterface, st.Host))
+			resolveStreamEffectiveSourceAddr(cfg, st))
 	}
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 
+// resolveStreamEffectiveSourceAddr computes a stream's effective bind source
+// address using the #6875/#15078/#15270 precedence:
+// stream source-address > stream source-interface > global source-address >
+// global source-interface (family-matched to stream.Host).
+func resolveStreamEffectiveSourceAddr(cfg *config.Config, stream *config.SyslogStream) string {
+	if cfg == nil || stream == nil {
+		return ""
+	}
+	srcAddr := stream.SourceAddress
+	if srcAddr == "" && stream.SourceInterface != "" {
+		srcAddr = config.ResolveSyslogSourceAddrForCollector(cfg, stream.SourceInterface, stream.Host)
+	}
+	if srcAddr == "" && cfg.Security.Log.SourceAddress != "" {
+		srcAddr = cfg.Security.Log.SourceAddress
+	}
+	if srcAddr == "" && cfg.Security.Log.SourceInterface != "" {
+		srcAddr = config.ResolveSyslogSourceAddrForCollector(cfg, cfg.Security.Log.SourceInterface, stream.Host)
+	}
+	return srcAddr
+}
+
 // syslogStreamFingerprint15231 hashes one stream's resolved build inputs
-// (#15231 A47-06). It mirrors the per-stream term of syslogClientFingerprint
-// plus the effective source/format the builder derives, so a cached client
-// is reused only when everything that would change its construction is
-// unchanged.
+// (#15231 A47-06). It hashes only this stream's effective resolved srcAddr
+// and effective format (not unused global source-interface resolutions, #19375)
+// so a cached static-override stream is never torn down when an unrelated
+// global DHCP source-interface renews.
 func syslogStreamFingerprint15231(cfg *config.Config, name string, stream *config.SyslogStream, srcAddr, protocol, format string) string {
 	if stream == nil {
 		return name + "\x00NIL"
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "name=%s\nhost=%s\nport=%d\nproto=%s\nsev=%s\nfac=%s\ncat=%s\nfmt=%s\ngfmt=%s\nsa=%s\nsi=%s\nsrc=%s\nrsi=%s\ngsa=%s\ngsi=%s\ngsrc=%s\n",
+	fmt.Fprintf(h, "name=%s\nhost=%s\nport=%d\nproto=%s\nsev=%s\nfac=%s\ncat=%s\nfmt=%s\nsa=%s\nsi=%s\nsrc=%s\n",
 		name, stream.Host, stream.Port, protocol, stream.Severity, stream.Facility,
-		stream.Category, format, cfg.Security.Log.Format, stream.SourceAddress, stream.SourceInterface, srcAddr,
-		config.ResolveSyslogSourceAddrForCollector(cfg, stream.SourceInterface, stream.Host),
-		cfg.Security.Log.SourceAddress,
-		cfg.Security.Log.SourceInterface,
-		config.ResolveSyslogSourceAddrForCollector(cfg, cfg.Security.Log.SourceInterface, stream.Host))
+		stream.Category, format, stream.SourceAddress, stream.SourceInterface, srcAddr)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -783,16 +801,7 @@ func (d *Daemon) applySyslogConfig(er *logging.EventReader, cfg *config.Config) 
 		// global arm IS the legacy family-blind resolution.
 		// #15270 precedence: stream source-address > stream source-interface
 		// > global source-address > global source-interface.
-		srcAddr := stream.SourceAddress
-		if srcAddr == "" && stream.SourceInterface != "" {
-			srcAddr = config.ResolveSyslogSourceAddrForCollector(cfg, stream.SourceInterface, stream.Host)
-		}
-		if srcAddr == "" && cfg.Security.Log.SourceAddress != "" {
-			srcAddr = cfg.Security.Log.SourceAddress
-		}
-		if srcAddr == "" && cfg.Security.Log.SourceInterface != "" {
-			srcAddr = config.ResolveSyslogSourceAddrForCollector(cfg, cfg.Security.Log.SourceInterface, stream.Host)
-		}
+		srcAddr := resolveStreamEffectiveSourceAddr(cfg, stream)
 		protocol := stream.Transport.Protocol
 		if protocol == "" {
 			protocol = "udp"

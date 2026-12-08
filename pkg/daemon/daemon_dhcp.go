@@ -224,6 +224,11 @@ func (d *Daemon) managementOnlyLeaseRefresh() {
 		// would otherwise keep the stale lease address (or the
 		// loopback fallback) until a later commit.
 		d.rebindWebMgmtLocked(cfg)
+		// #19375: re-resolve security log streams pinned via
+		// `source-interface` to a management DHCP interface (e.g. fxp0)
+		// whose resolved IP changed on lease renewal. Unbound UDP
+		// streams and system syslog hosts self-heal in pkg/logging.
+		d.rebindSyslogLocked(cfg)
 	}()
 	// #1715 (fw0 class): a management-only interface (e.g. fxp0 DHCPv4)
 	// takes this branch and does NOT recompile, so DNS would never
@@ -361,6 +366,50 @@ func (d *Daemon) rebindWebMgmtLocked(cfg *config.Config) {
 	if err := webMgmtRebindApply(d, cfg); err != nil {
 		slog.Warn("failed to re-resolve web-management bind after DHCP address change; will retry via re-assert owner", "err", err)
 	}
+}
+
+// syslogUsesDHCPInterface reports whether any stream-mode security log stream
+// effectively derives its local bind address from a DHCP-managed
+// source-interface (#19375). Global source-interface counts only when global
+// source-address is unset and at least one stream inherits it (no per-stream
+// source-address or source-interface override).
+func syslogUsesDHCPInterface(cfg *config.Config) bool {
+	if cfg == nil || cfg.Security.Log.Mode == "event" || len(cfg.Security.Log.Streams) == 0 {
+		return false
+	}
+	globalDHCP := cfg.Security.Log.SourceAddress == "" &&
+		cfg.Security.Log.SourceInterface != "" &&
+		interfaceRefHasDHCPUnit(cfg, cfg.Security.Log.SourceInterface)
+	for _, st := range cfg.Security.Log.Streams {
+		if st == nil || st.SourceAddress != "" {
+			continue
+		}
+		if st.SourceInterface != "" {
+			if interfaceRefHasDHCPUnit(cfg, st.SourceInterface) {
+				return true
+			}
+			continue
+		}
+		if globalDHCP {
+			return true
+		}
+	}
+	return false
+}
+
+// rebindSyslogLocked re-applies security log streams when a management-only
+// DHCP lease changes on an interface referenced by `source-interface` (#19375).
+// applySyslogConfig's fingerprint gate makes this a no-op when the resolved
+// address is unchanged, and #15231 preserves unaffected sibling streams.
+// Callers MUST hold applySem.
+func (d *Daemon) rebindSyslogLocked(cfg *config.Config) {
+	if cfg == nil || d.eventReader == nil {
+		return
+	}
+	if !syslogUsesDHCPInterface(cfg) {
+		return
+	}
+	d.applySyslogConfig(d.eventReader, cfg)
 }
 
 // adoptPersistedDHCPLeases re-adopts unexpired persisted DHCP leases for

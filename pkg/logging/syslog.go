@@ -142,6 +142,11 @@ type SyslogClient struct {
 	// successful reconnect (dial + retry-write). mu-guarded.
 	lastReconnectFailure time.Time
 	lastDropLog          time.Time // rate-limit for the drop warning (mu-guarded)
+	// UDP stale-source/re-dial recovery state (#19375, mu-guarded).
+	udpLastSourceCheck time.Time
+	udpNextRedial      time.Time
+	udpRedialBackoff   time.Duration
+	udpSourceStale     bool
 
 	// droppedWrites counts transport write failures. EventReader queue overflow
 	// and retirement drops are included by DroppedWrites() from eventWriter.
@@ -751,6 +756,9 @@ func NewSyslogClientTransport(host string, port int, sourceAddr, protocol string
 		return c, err
 	}
 	c.conn = conn
+	if protocol == "udp" {
+		c.udpLastSourceCheck = c.now()
+	}
 	return c, nil
 }
 
@@ -760,12 +768,12 @@ func NewSyslogClientTransport(host string, port int, sourceAddr, protocol string
 // TCP/TLS ONLY, and the restriction is a correctness bound rather than caution.
 // A stream client reconnects lazily: Send -> writeMsg fails "syslog connection
 // closed" on a nil conn -> the stream branch performs one cooldown-gated
-// reconnect and retries. UDP has NO such branch — writeMsg returns the error
-// and the caller deliberately does not reconnect — so a deferred UDP client
-// would never connect at all, silently, for the life of the config. UDP
-// therefore keeps dialing at construction, which is cheap because a UDP "dial"
-// binds rather than handshakes; its only blocking term is the name lookup, now
-// bounded by dialUDP's own 5s dialer.
+// reconnect and retries. UDP does not lazy-connect from a nil conn (its #19375
+// re-dial path only replaces an already-dialed socket on source/route/DNS
+// faults), so a deferred UDP client would never connect at all, silently, for
+// the life of the config. UDP therefore keeps dialing at construction, which
+// is cheap because a UDP "dial" binds rather than handshakes; its only
+// blocking term is the name lookup, now bounded by dialUDP's own 5s dialer.
 //
 // Returns an error for a UDP or unsupported protocol so the restriction cannot
 // be violated silently by a future caller.
@@ -1426,6 +1434,17 @@ func (s *SyslogClient) SendAt(at time.Time, severity int, msg string) error {
 		return errReconnectCooldown
 	}
 
+	udpRedialed := false
+	if s.protocol == "udp" {
+		var rerr error
+		if udpRedialed, pendingDbg, pendingWarn, rerr = s.maybeRefreshStaleUDPSource(); rerr != nil {
+			return rerr
+		}
+		if s.closed.Load() {
+			return errSyslogClientClosed
+		}
+	}
+
 	if err := s.writeMsg(line); err != nil {
 		if s.closed.Load() {
 			// Close may have interrupted the write. Count the dropped record
@@ -1433,11 +1452,9 @@ func (s *SyslogClient) SendAt(at time.Time, severity int, msg string) error {
 			pendingWarn = s.noteDrop(dropWrite, err)
 			return errSyslogClientClosed
 		}
-		// For stream protocols, attempt one cooldown-gated reconnect. UDP has
-		// no connection to re-establish, so it returns the error — but it is
-		// now a BOUNDED error: #9025 armed the same write deadline on the
-		// datagram path, so "UDP never blocks" is not asserted here either.
-		// Nor is it a SILENT error: #9165 counts every UDP write failure below.
+		// For stream protocols, attempt one cooldown-gated reconnect. UDP
+		// delegates below to handleUDPWriteError (#19375), keeping #9025
+		// deadlines and #9165 IP-literal drop accounting intact.
 		if s.protocol != "udp" {
 			// A write-deadline TIMEOUT was already bounded by the deadline;
 			// do NOT reconnect+retry (that would re-arm another writeTimeout,
@@ -1485,25 +1502,17 @@ func (s *SyslogClient) SendAt(at time.Time, severity int, msg string) error {
 			s.clearReconnectCooldown()
 			return nil
 		}
-		// #9025 counted the UDP DEADLINE EXPIRY it had just introduced. #9165:
-		// count every UDP write failure, not only that one.
-		//
-		// UDP is the DEFAULT transport, and the socket is CONNECTED
-		// (dialUDP), so Linux delivers the ICMP port-unreachable from a dead
-		// collector back as ECONNREFUSED on the next write. That is a real,
-		// observable failure and it is exactly the incident an operator needs
-		// to see. Under the old gate it was neither counted nor warned: on the
-		// default transport `droppedWrites` stayed 0 while every message went
-		// nowhere, so all three instruments — the counter, the rate-limited
-		// warning, and a `show` rendering the collector as configured — read
-		// healthy at once.
-		//
-		// There is no reconnect arm to add here: a datagram socket has no
-		// connection to re-establish, so the message is still dropped and the
-		// error still returned. Only the ACCOUNTING changes.
-		pendingWarn = s.noteDrop(dropWrite, err)
-		return err
+		// #9165 + #19375: UDP write failure. Source/route errors, stale local
+		// source addresses, or hostname collectors trigger a backoff-gated
+		// re-dial and single retry; dead IP-literal collectors (ECONNREFUSED)
+		// and write timeouts (#9025) count as write drops without socket churn.
+		var retErr error
+		pendingDbg, pendingWarn, retErr = s.handleUDPWriteError(err, func() error {
+			return s.writeMsg(line)
+		}, udpRedialed)
+		return retErr
 	}
+	s.noteUDPWriteSuccess()
 	return nil
 }
 
@@ -1673,6 +1682,17 @@ func (s *SyslogClient) SendBinary(data []byte) error {
 		return errReconnectCooldown
 	}
 
+	udpRedialed := false
+	if s.protocol == "udp" {
+		var rerr error
+		if udpRedialed, pendingDbg, pendingWarn, rerr = s.maybeRefreshStaleUDPSource(); rerr != nil {
+			return rerr
+		}
+		if s.closed.Load() {
+			return errSyslogClientClosed
+		}
+	}
+
 	if err := s.writeBinaryMsg(data); err != nil {
 		if s.closed.Load() {
 			// Close may have interrupted the write. Count the dropped record
@@ -1720,15 +1740,15 @@ func (s *SyslogClient) SendBinary(data []byte) error {
 			s.clearReconnectCooldown()
 			return nil
 		}
-		// #9165: count every UDP write failure, not only the #9025 deadline
-		// expiry. See Send for the full reasoning — UDP is the default, the
-		// socket is connected so a dead collector surfaces ECONNREFUSED, and
-		// leaving it uncounted made the default transport silent on all three
-		// instruments at once. There is no reconnect arm on a datagram socket;
-		// only the accounting changes.
-		pendingWarn = s.noteDrop(dropWrite, err)
-		return err
+		// #9165 + #19375: UDP binary write failure — same re-dial recovery and
+		// drop accounting as SendAt.
+		var retErr error
+		pendingDbg, pendingWarn, retErr = s.handleUDPWriteError(err, func() error {
+			return s.writeBinaryMsg(data)
+		}, udpRedialed)
+		return retErr
 	}
+	s.noteUDPWriteSuccess()
 	return nil
 }
 

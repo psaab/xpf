@@ -109,15 +109,21 @@ func resolveSyslogSource(cfg *Config, srcIface, family string) string {
 			}
 		}
 	}
-	// Fallback: first address of the collector's family from kernel
-	// (first IPv4 when no family is known — the legacy behaviour).
-	if iface, err := net.InterfaceByName(srcIface); err == nil {
-		if addrs, err := iface.Addrs(); err == nil {
-			for _, a := range addrs {
-				if ipn, ok := a.(*net.IPNet); ok && syslogIPMatchesFamily(ipn.IP, family) {
-					return ipn.IP.String()
-				}
-			}
+	// Fallback: address of the collector's family from the live kernel device
+	// (first IPv4 when no family is known — the legacy behaviour). Resolve the
+	// authored Junos ref through ResolveKernelIfName first (#19375) so DHCP
+	// unit refs such as "fxp0.0" or "ge-0/0/0.0" look up the real Linux device
+	// ("fxp0", "ge-0-0-0") instead of ENOENTing on the dotted ref; malformed
+	// units (!unitOK) stay verbatim so #6942 never falls back to unit 0.
+	kernelIface := srcIface
+	if cfg != nil && unitOK {
+		if resolved := cfg.ResolveKernelIfName(srcIface); resolved != "" {
+			kernelIface = resolved
+		}
+	}
+	if addrs, err := lookupSyslogKernelIfaceAddrs(kernelIface); err == nil {
+		if addr := pickKernelSyslogSourceAddr(addrs, family); addr != "" {
+			return addr
 		}
 	}
 	if family != "" {
@@ -184,6 +190,41 @@ func syslogUnitSourceAddr(unit *InterfaceUnit, family string) string {
 		}
 	}
 	return ""
+}
+
+// syslogKernelIfaceAddrsFn resolves kernel addresses for a Linux interface
+// name. Nil in production queries net.InterfaceByName(name).Addrs().
+var syslogKernelIfaceAddrsFn func(name string) ([]net.Addr, error)
+
+func lookupSyslogKernelIfaceAddrs(name string) ([]net.Addr, error) {
+	if syslogKernelIfaceAddrsFn != nil {
+		return syslogKernelIfaceAddrsFn(name)
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, err
+	}
+	return iface.Addrs()
+}
+
+// pickKernelSyslogSourceAddr selects an address matching family from kernel
+// interface addresses, preferring global/non-link-local unicast over unzoned
+// link-local addresses (e.g. fe80:: on a DHCPv6 interface, #19375).
+func pickKernelSyslogSourceAddr(addrs []net.Addr, family string) string {
+	fallback := ""
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok || ipn.IP == nil || !syslogIPMatchesFamily(ipn.IP, family) {
+			continue
+		}
+		if !ipn.IP.IsLinkLocalUnicast() && !ipn.IP.IsLinkLocalMulticast() {
+			return ipn.IP.String()
+		}
+		if fallback == "" {
+			fallback = ipn.IP.String()
+		}
+	}
+	return fallback
 }
 
 // syslogIPMatchesFamily reports whether ip belongs to family
