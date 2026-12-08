@@ -420,6 +420,22 @@ func runUniformGatesRoutingRibRPM(tree *ConfigTree, cfg *Config, opts compileOpt
 		}
 	}
 
+	// #19339: RPM test destination-interface cross-reference gate. A test
+	// whose `destination-interface` names an undeclared interface or logical
+	// unit has no backing kernel netdev for cfg.ResolveKernelIfName, so probe
+	// pins fail LinkByName and SO_BINDTODEVICE fails ENODEV — holding the
+	// probe forever and silently disabling WAN failover. Strict on commit /
+	// commit-check (hard reject); lenient on load / peer-sync (warn — #1960;
+	// the runtime bind returns ENODEV and holds state).
+	if err := validateRPMDestinationInterfaceStrict(cfg); err != nil {
+		if opts.lenientRPMDestinationInterface {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("rpm destination-interface (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #5832: interface canonical-name collision / IFNAMSIZ gate. LinuxIfName
 	// only replaces '/' with '-', so two DISTINCT authored names (ge-0/0/0 and
 	// ge-0-0-0) canonicalize to the same Linux device / ifindex; each still

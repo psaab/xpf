@@ -9,7 +9,15 @@ import (
 // hierarchical AST shape: destination-interface, next-hop, and the
 // canonical `target address <ip>` form.
 func TestRPMPinLeavesHierarchical(t *testing.T) {
-	input := `services {
+	input := `interfaces {
+    reth0 {
+        vlan-tagging;
+        unit 50 {
+            vlan-id 50;
+        }
+    }
+}
+services {
     rpm {
         probe WAN {
             test wan-a {
@@ -50,6 +58,9 @@ func TestRPMPinLeavesHierarchical(t *testing.T) {
 // (ParseSetCommand + SetPath per the project testing rule).
 func TestRPMPinLeavesFlatSet(t *testing.T) {
 	lines := []string{
+		"set interfaces reth0 vlan-tagging",
+		"set interfaces reth0 unit 50 vlan-id 50",
+		"set interfaces reth0 unit 80 vlan-id 80",
 		"set services rpm probe WAN test wan-a probe-type icmp-ping",
 		"set services rpm probe WAN test wan-a target address 1.1.1.1",
 		"set services rpm probe WAN test wan-a destination-interface reth0.50",
@@ -131,7 +142,7 @@ func TestRPMPinValidation(t *testing.T) {
 }
 
 func TestRPMPinBandCapValidation(t *testing.T) {
-	var lines []string
+	lines := []string{"set interfaces ge-0/0/1 unit 0"}
 	for i := 0; i < ProbeTableCount+1; i++ {
 		name := string(rune('a'+i/26)) + string(rune('a'+i%26))
 		lines = append(lines,

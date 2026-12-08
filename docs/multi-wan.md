@@ -100,8 +100,15 @@ Deployment guidance:
   matching, 3 s timeout). Before #1827 it never sent a packet and always
   passed — upgrading makes dead-path probes start failing, which can trigger
   existing event-options policies. This is the intended fix.
-- `destination-interface` pins the probe socket to the unit's device
-  (`SO_BINDTODEVICE`; RETH names resolve to the local physical member).
+- `destination-interface` pins the probe socket to the unit's kernel
+  device (`SO_BINDTODEVICE`, resolved through `cfg.ResolveKernelIfName`:
+  RETH names resolve to the local physical member and tagged logical
+  units resolve by `unit.VlanID` rather than unit number, #19339). It is
+  validated at commit (`validateRPMDestinationInterfaceStrict`): an
+  undeclared interface or logical unit is **rejected** on the strict
+  commit / commit-check path and downgraded to a warning on the tolerant
+  load / peer-sync path (#1960 no-brick; runtime holds state on
+  `ENODEV`).
 - `next-hop` pins the probe's route with **zero transit impact**: the
   test gets a reserved per-test fwmark (0x1000+idx) + kernel table
   (7000-7049) + ip rule (priority band 50-99), and only the probe

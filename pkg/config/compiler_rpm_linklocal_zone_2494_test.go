@@ -33,6 +33,7 @@ func TestRPMLinkLocalNoScopeStrictRejects(t *testing.T) {
 // from the egress device, so the probe can pick the link.
 func TestRPMLinkLocalWithDestInterfaceAccepted(t *testing.T) {
 	lines := []string{
+		"set interfaces ge-0/0/3 unit 0",
 		"set services rpm probe P test t probe-type icmp-ping",
 		"set services rpm probe P test t target fe80::1",
 		"set services rpm probe P test t destination-interface ge-0/0/3",

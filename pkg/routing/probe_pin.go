@@ -51,10 +51,29 @@ type ProbePin struct {
 // probe-name then test-name order so both the rule programmer (this
 // package) and the SO_MARK socket option (pkg/rpm) derive identical
 // marks from the same config. rethMap translates Junos RETH interface
-// names to physical member names (e.g. "reth0.50" → "ge-0-0-2.50").
-func BuildProbePins(rpmCfg *config.RPMConfig, rethMap map[string]string) []ProbePin {
+// names to physical member names (e.g. "reth0.50" → "ge-0-0-2.50"), and
+// cfg supplies logical-unit VLAN / declared-dotted-name resolution via
+// cfg.ResolveKernelIfNameWith (#19339). cfg may be nil in legacy tests.
+func BuildProbePins(rpmCfg *config.RPMConfig, rethMap map[string]string, cfg *config.Config) []ProbePin {
 	if rpmCfg == nil || len(rpmCfg.Probes) == 0 {
 		return nil
+	}
+	var tunMap map[string]string
+	if cfg != nil {
+		tunMap = cfg.TunnelNameMap()
+	}
+	return BuildProbePinsWith(rpmCfg, rethMap, cfg, tunMap)
+}
+
+// BuildProbePinsWith is BuildProbePins with a caller-hoisted
+// cfg.TunnelNameMap() so multi-consumer paths (e.g. rpm.Manager.apply)
+// avoid rebuilding the tunnel map repeatedly (#19339).
+func BuildProbePinsWith(rpmCfg *config.RPMConfig, rethMap map[string]string, cfg *config.Config, tunMap map[string]string) []ProbePin {
+	if rpmCfg == nil || len(rpmCfg.Probes) == 0 {
+		return nil
+	}
+	if cfg != nil && tunMap == nil {
+		tunMap = cfg.TunnelNameMap()
 	}
 	probeNames := make([]string, 0, len(rpmCfg.Probes))
 	for name := range rpmCfg.Probes {
@@ -95,7 +114,7 @@ func BuildProbePins(rpmCfg *config.RPMConfig, rethMap map[string]string) []Probe
 				Priority:  config.ProbeRulePriorityBase + idx,
 				Target:    test.Target,
 				NextHop:   test.NextHop,
-				Interface: ResolveProbeInterface(test.DestinationInterface, rethMap),
+				Interface: ResolveProbeInterfaceWith(test.DestinationInterface, rethMap, cfg, tunMap),
 			})
 			idx++
 		}
@@ -104,11 +123,18 @@ func BuildProbePins(rpmCfg *config.RPMConfig, rethMap map[string]string) []Probe
 }
 
 // ResolveProbeInterface translates a Junos interface/unit name into the
-// Linux kernel interface name used for SO_BINDTODEVICE and the pinned
-// route's `dev`: RETH base names resolve through rethMap to the local
-// physical member, slashes become dashes, and the default ".0" unit
-// suffix is stripped (VLAN units like ".50" are real kernel names and
-// are preserved). Mirrors the FRR static-route name translation.
+// Linux kernel interface name used for SO_BINDTODEVICE, IPv6 link-local
+// zone scoping, measurement identity, and the pinned route's `dev`
+// (#19339). When cfg is non-nil it delegates to cfg.ResolveKernelIfName
+// so tagged logical units resolve by unit.VlanID rather than unit number
+// (including unit 0 with vlan-id > 0 and swapped unit/vlan pairs),
+// untagged unit 0 collapses to the parent device, RETH owners resolve to
+// their local physical member, and declared dotted interfaces keep
+// exact-declared-first precedence (#8994/#9821). An explicit rethMap
+// override is still honored when it maps the ref's base to a different
+// physical member. When cfg is nil (legacy cfg-free tests), it falls
+// back to rethMap translation, slash-to-dash normalization, and stripping
+// a trailing ".0".
 //
 // #7173: on a rethMap MISS the RETH base falls through to
 // config.LinuxIfName(base) — the raw translated Junos name — rather than
@@ -123,9 +149,28 @@ func BuildProbePins(rpmCfg *config.RPMConfig, rethMap map[string]string) []Probe
 //
 // So do not "fix" the miss by substituting a default interface or dropping
 // the pin — either turns a held probe into a false-passing one.
-func ResolveProbeInterface(name string, rethMap map[string]string) string {
+func ResolveProbeInterface(name string, rethMap map[string]string, cfg *config.Config) string {
+	return ResolveProbeInterfaceWith(name, rethMap, cfg, nil)
+}
+
+// ResolveProbeInterfaceWith implements ResolveProbeInterface with an
+// optional caller-hoisted cfg.TunnelNameMap() so loops (BuildProbePins,
+// rpmConfigHash, rpm.Manager.apply) stay O(interfaces + tests) (#19339).
+func ResolveProbeInterfaceWith(name string, rethMap map[string]string, cfg *config.Config, tunMap map[string]string) string {
 	if name == "" {
 		return ""
+	}
+	if cfg != nil {
+		var resolved string
+		if tunMap != nil {
+			resolved = cfg.ResolveKernelIfNameWith(name, tunMap)
+		} else {
+			resolved = cfg.ResolveKernelIfName(name)
+		}
+		if len(rethMap) > 0 {
+			resolved = applyProbeRethOverride(cfg, name, resolved, rethMap)
+		}
+		return resolved
 	}
 	parts := strings.SplitN(name, ".", 2)
 	base := parts[0]
@@ -137,6 +182,43 @@ func ResolveProbeInterface(name string, rethMap map[string]string) string {
 		return base + "." + parts[1]
 	}
 	return base
+}
+
+// applyProbeRethOverride reconciles an explicit rethMap override against
+// cfg.ResolveKernelIfName's output. When rethMap is cfg.RethToPhysical()
+// (the daemon path), cfg.ResolveRethBase already matches rethMap and this
+// returns resolved unchanged. When a caller supplies an explicit rethMap
+// (e.g. a unit test remapping reth0 without rebuilding member stanzas),
+// the leading physical-member prefix is rewritten while preserving the
+// unit.VlanID suffix resolved from cfg.
+func applyProbeRethOverride(cfg *config.Config, name, resolved string, rethMap map[string]string) string {
+	base := name
+	if ifc, ok := cfg.Interfaces.Interfaces[name]; !ok || ifc == nil {
+		s := cfg.SplitInterfaceUnitRef(name)
+		base = s.Base
+		if s.HasUnit {
+			if stanzaKey, _, ok := config.LookupInterfaceByLinuxName(cfg, s.Base); ok {
+				base = stanzaKey
+			}
+		}
+	}
+	phys, ok := rethMap[base]
+	if !ok || phys == "" {
+		return resolved
+	}
+	cfgBase, _ := cfg.ResolveRethBase(base)
+	if cfgBase == phys {
+		return resolved
+	}
+	fromPrefix := config.LinuxIfName(cfgBase)
+	toPrefix := config.LinuxIfName(phys)
+	if resolved == fromPrefix {
+		return toPrefix
+	}
+	if strings.HasPrefix(resolved, fromPrefix+".") {
+		return toPrefix + resolved[len(fromPrefix):]
+	}
+	return resolved
 }
 
 // probePinOps is the narrow netlink surface the probe-pin reconciler

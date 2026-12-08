@@ -67,7 +67,7 @@ func (o *probePinReadbackOps12088) RouteDel(route *netlink.Route) error {
 }
 
 func probePinReadbackFixture12088() ([]ProbePin, *probePinReadbackOps12088) {
-	all := BuildProbePins(rpmConfigWithPins(), map[string]string{"reth0": "ge-0/0/2"})
+	all := BuildProbePins(rpmConfigWithPins(), map[string]string{"reth0": "ge-0/0/2"}, nil)
 	pins := all[:3] // one IPv6 pin and two IPv4 pins
 	fake := &fakeProbePinOps{links: map[string]int{
 		"ge-0-0-3":    31,

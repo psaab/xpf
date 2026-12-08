@@ -104,7 +104,15 @@ func TestFBFCompositionFlatSet(t *testing.T) {
 // TestFBFCompositionHierarchical: the same composition in hierarchical
 // block syntax.
 func TestFBFCompositionHierarchical(t *testing.T) {
-	input := `services {
+	input := `interfaces {
+    reth0 {
+        vlan-tagging;
+        unit 50 {
+            vlan-id 50;
+        }
+    }
+}
+services {
     rpm {
         probe WAN {
             test wan-a {

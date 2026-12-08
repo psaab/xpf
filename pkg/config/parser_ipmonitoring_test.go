@@ -9,6 +9,8 @@ import (
 // policies under test can reference.
 func rpmProbeLines() []string {
 	return []string{
+		"set interfaces reth0 vlan-tagging",
+		"set interfaces reth0 unit 50 vlan-id 50",
 		"set services rpm probe WAN test wan-a probe-type icmp-ping",
 		"set services rpm probe WAN test wan-a target address 1.1.1.1",
 		"set services rpm probe WAN test wan-a destination-interface reth0.50",
@@ -60,7 +62,15 @@ func TestIPMonitoringFlatSet(t *testing.T) {
 // TestIPMonitoringHierarchical covers the same stanza in hierarchical
 // block syntax.
 func TestIPMonitoringHierarchical(t *testing.T) {
-	input := `services {
+	input := `interfaces {
+    reth0 {
+        vlan-tagging;
+        unit 50 {
+            vlan-id 50;
+        }
+    }
+}
+services {
     rpm {
         probe WAN {
             test wan-a {

@@ -34,18 +34,18 @@ func TestProbeMeasurementIdentityDestinationPort_15704(t *testing.T) {
 		DestPort:  80,
 		NextHop:   "10.0.0.1",
 	}
-	want := probeMeasurementIdentity(base, nil)
+	want := probeMeasurementIdentity(base, nil, nil)
 
 	changed := *base
 	changed.DestPort = 443
-	if got := probeMeasurementIdentity(&changed, nil); got == want {
+	if got := probeMeasurementIdentity(&changed, nil, nil); got == want {
 		t.Fatal("changing destination-port 80 -> 443 did not change the measurement identity — " +
 			"the old port's verdict would be carried onto the new port")
 	}
 
 	implicit := *base
 	implicit.DestPort = 0 // EffectiveDestinationPort() == 80
-	if got := probeMeasurementIdentity(&implicit, nil); got != want {
+	if got := probeMeasurementIdentity(&implicit, nil, nil); got != want {
 		t.Fatal("implicit default port and explicit port 80 produced different identities — " +
 			"identity must use EffectiveDestinationPort(), not the raw DestPort")
 	}

@@ -38,7 +38,13 @@ func TestFBFTwoUpstreamFixtureCompiles(t *testing.T) {
 		t.Fatal("fixture contains no set lines")
 	}
 
-	tree := buildTree(t, lines)
+	// The fixture layers onto the baseline cluster config which defines
+	// reth0.80 (#19339 strict destination-interface validation).
+	merged := append([]string{
+		"set interfaces reth0 vlan-tagging",
+		"set interfaces reth0 unit 80 vlan-id 80",
+	}, lines...)
+	tree := buildTree(t, merged)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)

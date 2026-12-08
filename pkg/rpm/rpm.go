@@ -203,6 +203,13 @@ type Manager struct {
 	// mode before Apply).
 	rethMap map[string]string
 
+	// cfg holds the active compiled configuration used to resolve
+	// destination-interface logical units (including unit.VlanID, RETH
+	// members, and declared dotted interfaces) via cfg.ResolveKernelIfName
+	// (#19339). Set by the daemon alongside SetRethMap before Apply; nil
+	// falls back to legacy rethMap-only resolution in unit tests.
+	cfg *config.Config
+
 	// marks maps "probe/test" to the probe fwmark for next-hop-pinned
 	// tests, derived in Apply from the same deterministic assignment
 	// pkg/routing programs (routing.BuildProbePins).
@@ -301,6 +308,35 @@ func (m *Manager) SetRethMap(rethMap map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rethMap = rethMap
+}
+
+// SetConfig supplies the compiled config used when resolving
+// destination-interface logical units to kernel device names (#19339).
+// Call before Apply.
+func (m *Manager) SetConfig(cfg *config.Config) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg = cfg
+}
+
+// SetConfigAndRethMap atomically updates both the compiled config and the
+// RETH → physical member translation under one lock so concurrent probes
+// never observe a mismatched (cfg, rethMap) pair (#19339).
+func (m *Manager) SetConfigAndRethMap(cfg *config.Config, rethMap map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg = cfg
+	m.rethMap = rethMap
+}
+
+// ResolveDestinationInterface resolves a Junos interface/unit reference using
+// the manager's currently installed (cfg, rethMap) snapshot (#19339).
+func (m *Manager) ResolveDestinationInterface(ref string) string {
+	m.mu.RLock()
+	rethMap := m.rethMap
+	fullCfg := m.cfg
+	m.mu.RUnlock()
+	return routing.ResolveProbeInterface(ref, rethMap, fullCfg)
 }
 
 func copyProbePinFailures(failed map[string]error) map[string]error {
@@ -496,11 +532,23 @@ func (m *Manager) apply(ctx context.Context, cfg *config.RPMConfig, burstProbeNa
 
 	// Derive the per-test fwmark assignment from the SAME deterministic
 	// function pkg/routing uses to program the pin rules, so socket
-	// SO_MARK and kernel fwmark rule can never disagree (#1827).
-	m.mu.Lock()
-	m.marks = make(map[string]uint32)
+	// SO_MARK and kernel fwmark rule can never disagree (#1827). Hoist
+	// TunnelNameMap once per apply so pin derivation and measurement
+	// identity stay O(interfaces + tests) (#19339).
+	m.mu.RLock()
 	rethMap := m.rethMap
-	for _, pin := range routing.BuildProbePins(cfg, rethMap) {
+	fullCfg := m.cfg
+	m.mu.RUnlock()
+
+	var tunMap map[string]string
+	if fullCfg != nil {
+		tunMap = fullCfg.TunnelNameMap()
+	}
+	pins := routing.BuildProbePinsWith(cfg, rethMap, fullCfg, tunMap)
+
+	m.mu.Lock()
+	m.marks = make(map[string]uint32, len(pins))
+	for _, pin := range pins {
 		m.marks[pin.TestKey] = pin.Mark
 	}
 	m.mu.Unlock()
@@ -520,7 +568,7 @@ func (m *Manager) apply(ctx context.Context, cfg *config.RPMConfig, burstProbeNa
 				Target:     test.Target,
 				LastStatus: "unknown",
 			}
-			res.identity = probeMeasurementIdentity(test, rethMap)
+			res.identity = probeMeasurementIdentityWith(test, rethMap, fullCfg, tunMap)
 			carryProbeVerdict(res, prevResults[key])
 			m.mu.Lock()
 			m.results[key] = res
@@ -864,13 +912,18 @@ func (m *Manager) probeOpts(test *config.RPMTest, key string) probeSockOpts {
 	m.mu.RLock()
 	mark := m.marks[key]
 	rethMap := m.rethMap
+	fullCfg := m.cfg
 	m.mu.RUnlock()
 
-	bindDev := routing.ResolveProbeInterface(test.DestinationInterface, rethMap)
+	bindDev := routing.ResolveProbeInterface(test.DestinationInterface, rethMap, fullCfg)
 	if bindDev == "" {
 		bindDev = vrfDeviceName(test.RoutingInstance)
 	}
-	return probeSockOpts{BindDevice: bindDev, Mark: mark}
+	return probeSockOpts{
+		BindDevice:  bindDev,
+		Mark:        mark,
+		resolveSnap: &probeResolveSnapshot{rethMap: rethMap, cfg: fullCfg},
+	}
 }
 
 // pinInstallError gates next-hop-pinned tests on their kernel pin
@@ -935,7 +988,7 @@ func (m *Manager) probeTCP(ctx context.Context, test *config.RPMTest, opts probe
 	// with no zone returns ErrProbeSetup and the test HOLDS.
 	target := test.Target
 	if ip, zone := splitTargetZone9026(target); ip != nil {
-		resolved, zerr := m.resolveLinkLocalZone9026("tcp", ip, zone, test.DestinationInterface)
+		resolved, zerr := m.resolveLinkLocalZoneWithSnapshot("tcp", ip, zone, test.DestinationInterface, opts.resolveSnap)
 		if zerr != nil {
 			return 0, zerr
 		}
@@ -1037,7 +1090,7 @@ func (m *Manager) probeHTTP(ctx context.Context, test *config.RPMTest, opts prob
 	// it an unscoped http://[fe80::1]/ reached http.Client, whose dial error
 	// this package counts as PATH LOSS (SuccFail++, state transition,
 	// ip-monitoring failover) — for a probe that never left the box.
-	target, err := m.scopeHTTPTargetZone12908(test.Target, test.DestinationInterface)
+	target, err := m.scopeHTTPTargetZoneWithSnapshot(test.Target, test.DestinationInterface, opts.resolveSnap)
 	if err != nil {
 		return 0, err
 	}
@@ -1343,9 +1396,17 @@ func drainProbeBody(body io.Reader) error {
 // POSITION in the pin band. It does not move when a RETH remap changes the
 // resolved interface, and it DOES move when an unrelated test is added earlier
 // in sort order. Both directions are wrong.
-func probeMeasurementIdentity(test *config.RPMTest, rethMap map[string]string) string {
+func probeMeasurementIdentity(test *config.RPMTest, rethMap map[string]string, cfg *config.Config) string {
+	return probeMeasurementIdentityWith(test, rethMap, cfg, nil)
+}
+
+func probeMeasurementIdentityWith(test *config.RPMTest, rethMap map[string]string, cfg *config.Config, tunMap map[string]string) string {
 	if test == nil {
 		return ""
+	}
+	var resolvedZone string
+	if ip, zone, _, _ := config.FindTargetIPLiteral(test.Target); ip != nil && ip.To4() == nil && ip.IsLinkLocalUnicast() && zone != "" {
+		resolvedZone = routing.ResolveProbeInterfaceWith(zone, rethMap, cfg, tunMap)
 	}
 	return strings.Join([]string{
 		test.EffectiveProbeType(),
@@ -1354,7 +1415,8 @@ func probeMeasurementIdentity(test *config.RPMTest, rethMap map[string]string) s
 		test.SourceAddress,
 		test.RoutingInstance,
 		test.NextHop,
-		routing.ResolveProbeInterface(test.DestinationInterface, rethMap),
+		routing.ResolveProbeInterfaceWith(test.DestinationInterface, rethMap, cfg, tunMap),
+		resolvedZone,
 	}, "\x00")
 }
 

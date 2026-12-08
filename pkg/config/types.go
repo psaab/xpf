@@ -540,6 +540,9 @@ func (c *Config) ResolveKernelIfNameWith(ref string, tunMap map[string]string) s
 			if bridge, ok := bridges[ref]; ok && bridge != "" {
 				return bridge
 			}
+			if bridge, ok := bridges[s.Literal]; ok && bridge != "" {
+				return bridge
+			}
 		}
 		// Fall through if no bridge mapping; fallback handles it.
 	}
@@ -585,6 +588,18 @@ func (c *Config) ResolveKernelIfNameWith(ref string, tunMap map[string]string) s
 				return kernelBase
 			}
 			return fmt.Sprintf("%s.%d", kernelBase, unit.Number)
+		}
+		// #19339: a unitless interface-level tunnel (e.g. `wg0` or `gr-0/0/0`
+		// with no authored `unit` stanza) has an empty Units map, so it is
+		// absent from TunnelNameMap and LookupUnit. Collapse implicit `.0`
+		// (including `.00`) onto the tunnel's kernel device rather than
+		// falling through to a nonexistent literal `"wg0.0"` / `"gr-0-0-0.0"`.
+		if unitNum == 0 && ifc.Tunnel != nil && !ifc.AuthoredUnits &&
+			(ifc.Tunnel.Source != "" || ifc.Tunnel.Mode == TunnelModeWireGuard) {
+			if ifc.Tunnel.Name != "" {
+				return ifc.Tunnel.Name
+			}
+			return c.resolveBareKernelIfName(stanzaKey)
 		}
 	}
 

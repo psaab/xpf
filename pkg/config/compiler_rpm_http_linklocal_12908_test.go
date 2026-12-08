@@ -56,7 +56,10 @@ func TestRPMLinkLocalURLFormScopedAccepted12908(t *testing.T) {
 		{"explicit %25 zone, schemeless bracketed", nil, "[fe80::1%25ge-0/0/3]:8443"},
 		{
 			"zone from destination-interface",
-			[]string{"set services rpm probe P test t destination-interface ge-0/0/3"},
+			[]string{
+				"set interfaces ge-0/0/3 unit 0",
+				"set services rpm probe P test t destination-interface ge-0/0/3",
+			},
 			"http://[fe80::1]/hb",
 		},
 	} {

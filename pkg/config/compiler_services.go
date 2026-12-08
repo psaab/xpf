@@ -2,9 +2,11 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -434,6 +436,102 @@ func validateRPMRoutingInstanceStrict(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// validateRPMDestinationInterfaceStrict rejects an RPM test whose
+// `destination-interface` does not reference a usable configured interface or
+// logical unit (or materialized loopback / bound IPsec secure-tunnel device)
+// (#19339). Strict on commit / commit-check; lenient on load / peer-sync
+// (warn — #1960 no-brick).
+func validateRPMDestinationInterfaceStrict(cfg *Config) error {
+	if cfg == nil || cfg.Services.RPM == nil {
+		return nil
+	}
+	for _, probeName := range slices.Sorted(maps.Keys(cfg.Services.RPM.Probes)) {
+		probe := cfg.Services.RPM.Probes[probeName]
+		if probe == nil {
+			continue
+		}
+		for _, testName := range slices.Sorted(maps.Keys(probe.Tests)) {
+			test := probe.Tests[testName]
+			if test == nil || test.DestinationInterface == "" {
+				continue
+			}
+			if err := validateRPMDestinationInterfaceRef(cfg, probeName, testName, test.DestinationInterface); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateRPMDestinationInterfaceRef(cfg *Config, probeName, testName, ref string) error {
+	fail := func(msg string, args ...any) error {
+		return fmt.Errorf("services rpm probe %q test %q: destination-interface %q "+msg,
+			append([]any{probeName, testName, ref}, args...)...)
+	}
+	s := cfg.SplitInterfaceUnitRef(ref)
+	if s.Base == "" {
+		return fail("has empty interface base")
+	}
+	if IsLoopbackIngress(s.Base) {
+		return fail("is a loopback interface and not a valid RPM egress interface")
+	}
+	if !s.HasUnit {
+		if IsSecureTunnelIfName(s.Base) {
+			if _, bound := cfg.SecureTunnelNetdevForRef(s.Base); bound {
+				return nil
+			}
+			return fail("has no bare secure-tunnel binding")
+		}
+		if strings.EqualFold(s.Base, "irb") {
+			return fail("must specify a configured IRB logical unit")
+		}
+		ifc, ok := LookupInterface(cfg, s.Base)
+		if !ok || ifc == nil {
+			return fail("does not exist under `interfaces`")
+		}
+		if ifc.RedundantParent != "" {
+			return fail("is a redundant-ethernet member of %q", ifc.RedundantParent)
+		}
+		if u, ok := LookupUnit(ifc, 0); ok && u.VlanID == 0 && (u.Tunnel == nil || u.Tunnel.Name == "" || u.Tunnel.Name == LinuxIfName(s.Base)) {
+			return nil
+		}
+		if ifc.Tunnel != nil && (ifc.Tunnel.Source != "" || ifc.Tunnel.Mode == TunnelModeWireGuard) {
+			return nil
+		}
+		return fail("has no untagged bare kernel device; specify a configured logical unit")
+	}
+	unitNum, _, err := CanonicalLogicalUnit(s.UnitTok)
+	if err != nil {
+		return fail("has invalid logical unit %q", s.UnitTok)
+	}
+	if IsSecureTunnelIfName(s.Base) {
+		if _, bound := cfg.SecureTunnelNetdevForRef(ref); bound {
+			return nil
+		}
+		return fail("references unbound secure-tunnel unit")
+	}
+	stanzaKey, ifc, ok := LookupInterfaceByLinuxName(cfg, s.Base)
+	if !ok || ifc == nil {
+		return fail("references undeclared interface %q", s.Base)
+	}
+	if ifc.RedundantParent != "" {
+		return fail("is a redundant-ethernet member of %q", ifc.RedundantParent)
+	}
+	if _, ok := LookupUnit(ifc, unitNum); ok {
+		if stanzaKey == "irb" {
+			bridges := IRBToBridge(cfg.BridgeDomains)
+			if bridges[ref] == "" && bridges[s.Literal] == "" {
+				return fail("is not bound to any bridge-domain routing-interface")
+			}
+		}
+		return nil
+	}
+	if unitNum == 0 && ifc.Tunnel != nil && !ifc.AuthoredUnits && (ifc.Tunnel.Source != "" || ifc.Tunnel.Mode == TunnelModeWireGuard) {
+		return nil
+	}
+	return fail("references undeclared logical unit %d on interface %q", unitNum, stanzaKey)
 }
 
 // validateRPMProbePinsStrict enforces the probe-pin band invariants

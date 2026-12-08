@@ -2603,6 +2603,14 @@ type compileOpts struct {
 	// loaded test HOLDS state rather than actuating off a dead measurement).
 	// Same doctrine as lenientRPMHTTPGetScheme.
 	lenientRPMRoutingInstance bool
+	// lenientRPMDestinationInterface (#19339) downgrades the RPM test
+	// destination-interface cross-reference gate
+	// (validateRPMDestinationInterfaceStrict) from a hard compile error to a
+	// cfg.Warnings entry so an already-persisted or peer-synced config
+	// referencing an undeclared interface or logical unit still BOOTS (#1960
+	// no-brick); the runtime bind returns ENODEV and holds state. Same
+	// doctrine as lenientRPMRoutingInstance.
+	lenientRPMDestinationInterface bool
 	// lenientBGPNeighborPeerAS (#2963) downgrades the BGP neighbor peer-as
 	// gate (validateBGPNeighborPeerASStrict) from a hard compile error to a
 	// cfg.Warnings entry. A BGP neighbor whose effective peer-as (remote-as)
@@ -4315,6 +4323,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientRPMLinkLocalZone = true
 	o.lenientRPMHTTPGetScheme = true
 	o.lenientRPMRoutingInstance = true
+	o.lenientRPMDestinationInterface = true
 	o.lenientBGPNeighborPeerAS = true
 	o.lenientBGPAllowASIn11795 = true
 	o.lenientBGPCrossField14585 = true

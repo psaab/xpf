@@ -29,11 +29,15 @@ import (
 // zone could never have dialed. Non-literal and non-link-local hosts pass
 // through untouched.
 func (m *Manager) scopeHTTPTargetZone12908(target, destinationInterface string) (string, error) {
+	return m.scopeHTTPTargetZoneWithSnapshot(target, destinationInterface, nil)
+}
+
+func (m *Manager) scopeHTTPTargetZoneWithSnapshot(target, destinationInterface string, snap *probeResolveSnapshot) (string, error) {
 	ip, zone, litStart, litEnd := config.FindTargetIPLiteral(target)
 	if ip == nil {
 		return target, nil
 	}
-	resolved, zerr := m.resolveLinkLocalZone9026("http-get", ip, zone, destinationInterface)
+	resolved, zerr := m.resolveLinkLocalZoneWithSnapshot("http-get", ip, zone, destinationInterface, snap)
 	if zerr != nil {
 		return "", zerr
 	}

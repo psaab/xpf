@@ -124,7 +124,7 @@ func rpmConfigWithPins() *config.RPMConfig {
 
 func TestBuildProbePinsDeterministicAssignment(t *testing.T) {
 	rethMap := map[string]string{"reth0": "ge-0/0/2"}
-	pins := BuildProbePins(rpmConfigWithPins(), rethMap)
+	pins := BuildProbePins(rpmConfigWithPins(), rethMap, nil)
 	if len(pins) != 3 {
 		t.Fatalf("len(pins) = %d, want 3 (only next-hop tests pinned)", len(pins))
 	}
@@ -165,7 +165,7 @@ func TestBuildProbePinsDeterministicAssignment(t *testing.T) {
 	}
 
 	// Determinism: a second build yields the same assignment.
-	again := BuildProbePins(rpmConfigWithPins(), rethMap)
+	again := BuildProbePins(rpmConfigWithPins(), rethMap, nil)
 	for i := range pins {
 		if pins[i] != again[i] {
 			t.Fatalf("assignment not deterministic at %d: %+v vs %+v", i, pins[i], again[i])
@@ -183,7 +183,7 @@ func TestBuildProbePinsCap(t *testing.T) {
 		}
 	}
 	cfg.Probes["big"] = probe
-	pins := BuildProbePins(cfg, nil)
+	pins := BuildProbePins(cfg, nil, nil)
 	if len(pins) != config.ProbeTableCount {
 		t.Fatalf("len(pins) = %d, want capped at %d", len(pins), config.ProbeTableCount)
 	}
@@ -195,7 +195,7 @@ func TestProbePinApplyProgramsRulesAndRoutes(t *testing.T) {
 	}}
 	p := &probePinManager{ops: ops}
 	rethMap := map[string]string{"reth0": "ge-0/0/2"}
-	pins := BuildProbePins(rpmConfigWithPins(), rethMap)
+	pins := BuildProbePins(rpmConfigWithPins(), rethMap, nil)
 
 	if failed := p.Apply(pins); len(failed) != 0 {
 		t.Fatalf("Apply reported failures: %v", failed)
@@ -337,9 +337,268 @@ func TestResolveProbeInterface(t *testing.T) {
 		{"fxp0", "fxp0"},
 	}
 	for _, c := range cases {
-		if got := ResolveProbeInterface(c.in, rethMap); got != c.want {
+		if got := ResolveProbeInterface(c.in, rethMap, nil); got != c.want {
 			t.Fatalf("ResolveProbeInterface(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+// TestResolveProbeInterfaceAndBuildPinsVlanID19339 pins #19339: when a
+// logical unit's vlan-id differs from its unit number (including unit 0
+// with vlan-id > 0 and swapped unit/vlan pairs), both ResolveProbeInterface
+// and BuildProbePins must resolve via cfg.ResolveKernelIfName rather than
+// appending the unit number or stripping ".0".
+func TestResolveProbeInterfaceAndBuildPinsVlanID19339(t *testing.T) {
+	cfg := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"ge-0/0/1": {
+					Name:        "ge-0/0/1",
+					VlanTagging: true,
+					Units: map[int]*config.InterfaceUnit{
+						0:  {Number: 0, VlanID: 100},
+						5:  {Number: 5, VlanID: 80},
+						80: {Number: 80, VlanID: 5},
+					},
+				},
+				"ge-0/0/2": {
+					Name:            "ge-0/0/2",
+					RedundantParent: "reth0",
+				},
+				"ge-0/0/3": {
+					Name: "ge-0/0/3",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0},
+					},
+				},
+				"reth0": {
+					Name:        "reth0",
+					VlanTagging: true,
+					Units: map[int]*config.InterfaceUnit{
+						0:  {Number: 0, VlanID: 100},
+						5:  {Number: 5, VlanID: 80},
+						80: {Number: 80, VlanID: 5},
+					},
+				},
+				"ge-0/0/5.0": {
+					Name:        "ge-0/0/5.0",
+					VlanTagging: true,
+					Units: map[int]*config.InterfaceUnit{
+						10: {Number: 10, VlanID: 200},
+					},
+				},
+			},
+		},
+	}
+	rethMap := cfg.RethToPhysical()
+
+	cases := []struct {
+		name string
+		ref  string
+		want string
+	}{
+		{"unit 5 vlan-id 80", "ge-0/0/1.5", "ge-0-0-1.80"},
+		{"swapped unit 80 vlan-id 5", "ge-0/0/1.80", "ge-0-0-1.5"},
+		{"unit 0 vlan-id 100 not stripped", "ge-0/0/1.0", "ge-0-0-1.100"},
+		{"untagged unit 0 collapses to parent", "ge-0/0/3.0", "ge-0-0-3"},
+		{"reth unit 5 vlan-id 80", "reth0.5", "ge-0-0-2.80"},
+		{"reth swapped unit 80 vlan-id 5", "reth0.80", "ge-0-0-2.5"},
+		{"reth unit 0 vlan-id 100", "reth0.0", "ge-0-0-2.100"},
+		{"declared dotted interface exact", "ge-0/0/5.0", "ge-0-0-5.0"},
+		{"declared dotted interface tagged unit", "ge-0/0/5.0.10", "ge-0-0-5.0.200"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			canonical := cfg.ResolveKernelIfName(tc.ref)
+			if canonical != tc.want {
+				t.Fatalf("fixture sanity: ResolveKernelIfName(%q) = %q, want %q", tc.ref, canonical, tc.want)
+			}
+			if got := ResolveProbeInterface(tc.ref, rethMap, cfg); got != canonical {
+				t.Fatalf("ResolveProbeInterface(%q) = %q, want %q (cfg.ResolveKernelIfName)", tc.ref, got, canonical)
+			}
+		})
+	}
+
+	// Explicit rethMap override preserves the unit.VlanID suffix resolved from cfg.
+	if got := ResolveProbeInterface("reth0.5", map[string]string{"reth0": "ge-0/0/7"}, cfg); got != "ge-0-0-7.80" {
+		t.Fatalf("ResolveProbeInterface with rethMap override = %q, want ge-0-0-7.80", got)
+	}
+
+	// BuildProbePins must emit cfg.ResolveKernelIfName devices for every pinned test.
+	rpmCfg := &config.RPMConfig{Probes: map[string]*config.RPMProbe{
+		"WAN": {Name: "WAN", Tests: map[string]*config.RPMTest{
+			"u0-v100": {Name: "u0-v100", Target: "1.1.1.1", NextHop: "192.0.2.1", DestinationInterface: "ge-0/0/1.0"},
+			"u5-v80":  {Name: "u5-v80", Target: "1.1.1.1", NextHop: "192.0.2.2", DestinationInterface: "ge-0/0/1.5"},
+			"u80-v5":  {Name: "u80-v5", Target: "1.1.1.1", NextHop: "192.0.2.3", DestinationInterface: "ge-0/0/1.80"},
+			"reth-u5": {Name: "reth-u5", Target: "1.1.1.1", NextHop: "192.0.2.4", DestinationInterface: "reth0.5"},
+			"reth-u0": {Name: "reth-u0", Target: "1.1.1.1", NextHop: "192.0.2.5", DestinationInterface: "reth0.0"},
+			"untag":   {Name: "untag", Target: "1.1.1.1", NextHop: "192.0.2.6", DestinationInterface: "ge-0/0/3.0"},
+		}},
+	}}
+	pins := BuildProbePins(rpmCfg, rethMap, cfg)
+	wantByKey := map[string]string{
+		"WAN/reth-u0": "ge-0-0-2.100",
+		"WAN/reth-u5": "ge-0-0-2.80",
+		"WAN/u0-v100": "ge-0-0-1.100",
+		"WAN/u5-v80":  "ge-0-0-1.80",
+		"WAN/u80-v5":  "ge-0-0-1.5",
+		"WAN/untag":   "ge-0-0-3",
+	}
+	if len(pins) != len(wantByKey) {
+		t.Fatalf("len(pins) = %d, want %d", len(pins), len(wantByKey))
+	}
+	for _, pin := range pins {
+		if want := wantByKey[pin.TestKey]; pin.Interface != want {
+			t.Errorf("pin %s Interface = %q, want %q (#19339)", pin.TestKey, pin.Interface, want)
+		}
+	}
+
+	// #7173 fail-closed: a remote-only RETH (no local physical member) keeps
+	// its unresolved RETH base with the resolved unit.VlanID suffix rather
+	// than stripping ".0" or returning "" (ENODEV holds the probe).
+	remoteCfg := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"reth1": {
+					Name:        "reth1",
+					VlanTagging: true,
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0, VlanID: 100},
+						5: {Number: 5, VlanID: 80},
+					},
+				},
+			},
+		},
+	}
+	if got := ResolveProbeInterface("reth1.5", remoteCfg.RethToPhysical(), remoteCfg); got != "reth1.80" {
+		t.Fatalf("remote-only RETH reth1.5 = %q, want reth1.80 (#7173 fail-closed)", got)
+	}
+	if got := ResolveProbeInterface("reth1.0", remoteCfg.RethToPhysical(), remoteCfg); got != "reth1.100" {
+		t.Fatalf("remote-only RETH reth1.0 = %q, want reth1.100 (#7173 fail-closed)", got)
+	}
+}
+
+// TestRPMDestinationInterfaceAcceptedParityWithResolveProbeInterface19339 pins
+// 100% parity between strict CompileConfig acceptance and runtime
+// routing.ResolveProbeInterface across every accepted interface class: tagged
+// units (unit != vlan-id, unit 0 vlan-id > 0, swapped pairs), untagged unit 0,
+// RETH & structural RETH, ae0, declared dotted interfaces, bridge-bound
+// irb.10 / irb.010 (-> br-bd10), per-unit tunnels, unitless interface-level
+// tunnels (wg0/wg0.0/wg0.00 -> wg0, gr-0/0/1/gr-0/0/1.0 -> gr-0-0-1), and
+// bound IPsec st* tunnels.
+func TestRPMDestinationInterfaceAcceptedParityWithResolveProbeInterface19339(t *testing.T) {
+	baseLines := []string{
+		"set interfaces ge-0/0/1 vlan-tagging",
+		"set interfaces ge-0/0/1 unit 0 vlan-id 100 family inet address 192.0.2.1/24",
+		"set interfaces ge-0/0/1 unit 5 vlan-id 80 family inet address 192.0.2.5/24",
+		"set interfaces ge-0/0/1 unit 80 vlan-id 5 family inet address 192.0.2.80/24",
+		"set interfaces ge-0/0/3 unit 0 family inet address 198.51.100.1/24",
+		"set interfaces ge-0/0/2 gigether-options redundant-parent reth0",
+		"set interfaces reth0 vlan-tagging",
+		"set interfaces reth0 unit 0 vlan-id 100 family inet address 203.0.113.1/24",
+		"set interfaces reth0 unit 5 vlan-id 80 family inet address 203.0.113.5/24",
+		"set interfaces ge-0/0/7 gigether-options redundant-parent bond0",
+		"set interfaces bond0 vlan-tagging",
+		"set interfaces bond0 unit 0 family inet address 198.18.1.1/24",
+		"set interfaces bond0 unit 5 vlan-id 55 family inet address 198.18.5.1/24",
+		"set interfaces ge-0/0/8 gigether-options redundant-parent lag/0",
+		"set interfaces lag/0 vlan-tagging",
+		"set interfaces lag/0 unit 0 family inet address 198.18.2.1/24",
+		"set interfaces lag/0 unit 5 vlan-id 65 family inet address 198.18.6.1/24",
+		"set interfaces ae0 vlan-tagging",
+		"set interfaces ae0 unit 5 vlan-id 75 family inet address 198.18.7.1/24",
+		"set interfaces ge-0/0/5.0 vlan-tagging",
+		"set interfaces ge-0/0/5.0 unit 10 vlan-id 200 family inet address 198.18.0.1/24",
+		"set interfaces ge-0/0/6.0 unit 0 family inet address 198.18.0.6/24",
+		"set interfaces irb unit 10 family inet address 10.10.10.1/24",
+		"set bridge-domains bd10 vlan-id 10",
+		"set bridge-domains bd10 routing-interface irb.10",
+		"set interfaces gr-0/0/0 unit 0 tunnel mode gre",
+		"set interfaces gr-0/0/0 unit 0 tunnel source 198.51.100.1",
+		"set interfaces gr-0/0/0 unit 0 tunnel destination 198.51.100.9",
+		"set interfaces gr-0/0/0 unit 1 tunnel mode gre",
+		"set interfaces gr-0/0/0 unit 1 tunnel source 198.51.100.1",
+		"set interfaces gr-0/0/0 unit 1 tunnel destination 198.51.100.10",
+		"set interfaces gr-0/0/1 tunnel mode gre",
+		"set interfaces gr-0/0/1 tunnel source 198.51.100.1",
+		"set interfaces gr-0/0/1 tunnel destination 198.51.100.11",
+		"set interfaces wg0 tunnel mode wireguard",
+		"set interfaces wg0 tunnel wireguard listen-port 51820",
+		"set interfaces wg0 tunnel wireguard private-key 21a8e89546569ec63441fbc82a72e6a59c0528cb39896d0adf84e77c4758e6b3",
+		"set interfaces wg0 tunnel wireguard peer 258ca6d9d6515c4e5b2166b183d9cd1efacfb2ee6d1337cf525843c940b022ff allowed-ips 10.100.0.0/24",
+		"set security ipsec vpn vpn0 bind-interface st0.0",
+		"set security ipsec vpn vpn0 gateway 198.51.100.9",
+		"set security ipsec vpn vpn0 pre-shared-key ascii-text test-secret-19339",
+		"set security ipsec vpn vpn1 bind-interface st1",
+		"set security ipsec vpn vpn1 gateway 198.51.100.10",
+		"set security ipsec vpn vpn1 pre-shared-key ascii-text test-secret-19339",
+	}
+
+	cases := []struct {
+		ref     string
+		wantDev string
+	}{
+		{"ge-0/0/1.0", "ge-0-0-1.100"},
+		{"ge-0/0/1.5", "ge-0-0-1.80"},
+		{"ge-0/0/1.80", "ge-0-0-1.5"},
+		{"ge-0/0/3.0", "ge-0-0-3"},
+		{"ge-0/0/3", "ge-0-0-3"},
+		{"ge-0-0-1.5", "ge-0-0-1.80"},
+		{"reth0.0", "ge-0-0-2.100"},
+		{"reth0.5", "ge-0-0-2.80"},
+		{"bond0", "ge-0-0-7"},
+		{"bond0.5", "ge-0-0-7.55"},
+		{"lag/0", "ge-0-0-8"},
+		{"lag/0.5", "ge-0-0-8.65"},
+		{"lag-0.5", "ge-0-0-8.65"},
+		{"ae0.5", "ae0.75"},
+		{"ge-0/0/6.0", "ge-0-0-6.0"},
+		{"ge-0/0/6.00", "ge-0-0-6.0"},
+		{"ge-0/0/5.0.10", "ge-0-0-5.0.200"},
+		{"irb.10", "br-bd10"},
+		{"irb.010", "br-bd10"},
+		{"gr-0/0/0", "gr-0-0-0"},
+		{"gr-0/0/0.0", "gr-0-0-0"},
+		{"gr-0/0/0.1", "gr-0-0-0u1"},
+		{"gr-0/0/1", "gr-0-0-1"},
+		{"gr-0/0/1.0", "gr-0-0-1"},
+		{"gr-0/0/1.00", "gr-0-0-1"},
+		{"gr-0-0-1.0", "gr-0-0-1"},
+		{"wg0", "wg0"},
+		{"wg0.0", "wg0"},
+		{"wg0.00", "wg0"},
+		{"st0.0", "st0.0"},
+		{"st1", "st1"},
+		{"st1.0", "st1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.ref, func(t *testing.T) {
+			tree := &config.ConfigTree{}
+			for _, l := range append(append([]string(nil), baseLines...),
+				"set services rpm probe WAN test t target 1.1.1.1",
+				"set services rpm probe WAN test t destination-interface "+tc.ref,
+			) {
+				path, err := config.ParseSetCommand(l)
+				if err != nil {
+					t.Fatalf("parse %q: %v", l, err)
+				}
+				tree.SetPath(path)
+			}
+			cfg, err := config.CompileConfig(tree)
+			if err != nil {
+				t.Fatalf("CompileConfig(%q) failed: %v", tc.ref, err)
+			}
+			rethMap := cfg.RethToPhysical()
+			tunMap := cfg.TunnelNameMap()
+			got := ResolveProbeInterface(tc.ref, rethMap, cfg)
+			gotWith := ResolveProbeInterfaceWith(tc.ref, rethMap, cfg, tunMap)
+			canonical := cfg.ResolveKernelIfName(tc.ref)
+			if got != tc.wantDev || gotWith != tc.wantDev || got != canonical {
+				t.Fatalf("parity mismatch for %q: ResolveProbeInterface=%q ResolveProbeInterfaceWith=%q ResolveKernelIfName=%q want=%q",
+					tc.ref, got, gotWith, canonical, tc.wantDev)
+			}
+		})
 	}
 }
 
@@ -363,7 +622,7 @@ func TestProbePinApplyRuleAddFailureReported(t *testing.T) {
 		failRuleAdd: map[int]error{config.ProbeRulePriorityBase: fmt.Errorf("EBUSY")},
 	}
 	p := &probePinManager{ops: ops}
-	pins := BuildProbePins(twoPinConfig(), nil)
+	pins := BuildProbePins(twoPinConfig(), nil, nil)
 
 	failed := p.Apply(pins)
 	if len(failed) != 1 {
@@ -388,7 +647,7 @@ func TestProbePinApplyRouteAddFailureRollsBackRule(t *testing.T) {
 		failRouteAdd: map[int]error{config.ProbeTableBase + 1: fmt.Errorf("ENETUNREACH")},
 	}
 	p := &probePinManager{ops: ops}
-	pins := BuildProbePins(twoPinConfig(), nil)
+	pins := BuildProbePins(twoPinConfig(), nil, nil)
 
 	failed := p.Apply(pins)
 	if len(failed) != 1 {
@@ -415,7 +674,7 @@ func TestProbePinApplyMissingLinkReported(t *testing.T) {
 	// Only WAN/a's egress link exists (boot ordering / RETH churn).
 	ops := &fakeProbePinOps{links: map[string]int{"ge-0-0-1": 11}}
 	p := &probePinManager{ops: ops}
-	pins := BuildProbePins(twoPinConfig(), nil)
+	pins := BuildProbePins(twoPinConfig(), nil, nil)
 
 	failed := p.Apply(pins)
 	if len(failed) != 1 {
@@ -438,7 +697,7 @@ func TestProbePinApplyInvalidAddressReported(t *testing.T) {
 	ops := &fakeProbePinOps{links: map[string]int{"ge-0-0-1": 11}}
 	p := &probePinManager{ops: ops}
 
-	failed := p.Apply(BuildProbePins(cfg, nil))
+	failed := p.Apply(BuildProbePins(cfg, nil, nil))
 	if len(failed) != 1 {
 		t.Fatalf("failed = %v, want exactly WAN/bad", failed)
 	}
@@ -455,7 +714,7 @@ func TestProbePinApplyRecoveryClearsFailure(t *testing.T) {
 	// re-apply returns no failures and fully installs the pin.
 	ops := &fakeProbePinOps{links: map[string]int{"ge-0-0-1": 11}}
 	p := &probePinManager{ops: ops}
-	pins := BuildProbePins(twoPinConfig(), nil)
+	pins := BuildProbePins(twoPinConfig(), nil, nil)
 
 	if failed := p.Apply(pins); len(failed) != 1 {
 		t.Fatalf("first apply: failed = %v, want 1", failed)
@@ -479,7 +738,7 @@ func TestProbePinApplyRollbackFailureStillReportsFailed(t *testing.T) {
 		failRuleDel:  map[int]error{config.ProbeRulePriorityBase + 1: fmt.Errorf("EBUSY")},
 	}
 	p := &probePinManager{ops: ops}
-	pins := BuildProbePins(twoPinConfig(), nil)
+	pins := BuildProbePins(twoPinConfig(), nil, nil)
 
 	failed := p.Apply(pins)
 	if _, ok := failed["WAN/b"]; !ok || len(failed) != 1 {

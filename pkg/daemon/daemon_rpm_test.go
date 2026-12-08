@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/routing"
@@ -69,21 +70,21 @@ func TestReconcileRPMConfigHashGating(t *testing.T) {
 
 func TestRPMConfigHashSensitivity(t *testing.T) {
 	base := rpmTestConfig("192.0.2.1").Services.RPM
-	h1 := rpmConfigHash(base, nil)
-	h2 := rpmConfigHash(base, nil)
+	h1 := rpmConfigHash(base, nil, nil)
+	h2 := rpmConfigHash(base, nil, nil)
 	if h1 != h2 {
 		t.Fatal("hash not deterministic")
 	}
-	if h1 == rpmConfigHash(nil, nil) {
+	if h1 == rpmConfigHash(nil, nil, nil) {
 		t.Fatal("nil config must hash differently from configured probes")
 	}
 	// RETH map participates (it changes destination-interface resolution).
-	if h1 == rpmConfigHash(base, map[string]string{"reth0": "ge-0/0/2"}) {
+	if h1 == rpmConfigHash(base, map[string]string{"reth0": "ge-0/0/2"}, nil) {
 		t.Fatal("reth map must participate in the hash")
 	}
 	withPin := rpmTestConfig("192.0.2.1").Services.RPM
 	withPin.Probes["WAN"].Tests["t"].NextHop = "10.0.0.1"
-	if h1 == rpmConfigHash(withPin, nil) {
+	if h1 == rpmConfigHash(withPin, nil, nil) {
 		t.Fatal("next-hop change must change the hash")
 	}
 }
@@ -104,8 +105,8 @@ func TestRPMConfigHashRedactedTargetFields15702(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ha := rpmConfigHash(rpmTestConfig(tc.a).Services.RPM, nil)
-			hb := rpmConfigHash(rpmTestConfig(tc.b).Services.RPM, nil)
+			ha := rpmConfigHash(rpmTestConfig(tc.a).Services.RPM, nil, nil)
+			hb := rpmConfigHash(rpmTestConfig(tc.b).Services.RPM, nil, nil)
 			if ha == hb {
 				t.Fatalf("targets differing only in %s must hash differently: %q vs %q", tc.name, tc.a, tc.b)
 			}
@@ -113,8 +114,369 @@ func TestRPMConfigHashRedactedTargetFields15702(t *testing.T) {
 	}
 	// Identical raw targets must still hash equal (gate stays a no-op).
 	a := "http://user:secret@probe.example/health?a=1#frag"
-	if rpmConfigHash(rpmTestConfig(a).Services.RPM, nil) != rpmConfigHash(rpmTestConfig(a).Services.RPM, nil) {
+	if rpmConfigHash(rpmTestConfig(a).Services.RPM, nil, nil) != rpmConfigHash(rpmTestConfig(a).Services.RPM, nil, nil) {
 		t.Fatal("identical http-get target must hash equal")
+	}
+}
+
+// TestReconcileRPMUsesUnitVlanIDAndReappliesOnVlanEdit19339 pins #19339 at
+// the daemon wiring boundary: reconcileRPM threads cfg into BuildProbePins,
+// rpm.Manager, and rpmConfigHash so tagged units with unit != vlan-id pin
+// their VLAN netdev and a unit vlan-id edit re-opens the hash gate without
+// touching services rpm (while an unrelated interface vlan-id edit stays
+// hash-gated).
+func TestReconcileRPMUsesUnitVlanIDAndReappliesOnVlanEdit19339(t *testing.T) {
+	makeCfg := func(unit5Vlan, unrelatedVlan int) *config.Config {
+		return &config.Config{
+			Interfaces: config.InterfacesConfig{
+				Interfaces: map[string]*config.InterfaceConfig{
+					"ge-0/0/1": {
+						Name:        "ge-0/0/1",
+						VlanTagging: true,
+						Units: map[int]*config.InterfaceUnit{
+							0:  {Number: 0, VlanID: 100},
+							5:  {Number: 5, VlanID: unit5Vlan},
+							80: {Number: 80, VlanID: 5},
+						},
+					},
+					"ge-0/0/9": {
+						Name:        "ge-0/0/9",
+						VlanTagging: true,
+						Units: map[int]*config.InterfaceUnit{
+							1: {Number: 1, VlanID: unrelatedVlan},
+						},
+					},
+				},
+			},
+			Services: config.ServicesConfig{
+				RPM: &config.RPMConfig{Probes: map[string]*config.RPMProbe{
+					"WAN": {Name: "WAN", Tests: map[string]*config.RPMTest{
+						"u0":  {Name: "u0", Target: "192.0.2.1", NextHop: "10.0.0.1", DestinationInterface: "ge-0/0/1.0", TestInterval: 3600},
+						"u5":  {Name: "u5", Target: "192.0.2.2", NextHop: "10.0.0.2", DestinationInterface: "ge-0/0/1.5", TestInterval: 3600},
+						"u80": {Name: "u80", Target: "192.0.2.3", NextHop: "10.0.0.3", DestinationInterface: "ge-0/0/1.80", TestInterval: 3600},
+					}},
+				}},
+			},
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var applied [][]routing.ProbePin
+	d := &Daemon{
+		rpm:                rpm.New(),
+		daemonCtx:          ctx,
+		probePinRetryEvery: time.Hour,
+		probePinApply: func(pins []routing.ProbePin) map[string]error {
+			cp := make([]routing.ProbePin, len(pins))
+			copy(cp, pins)
+			applied = append(applied, cp)
+			return nil
+		},
+	}
+	defer func() {
+		cancel()
+		d.stopPinRetryLoop()
+		d.rpm.StopAll()
+	}()
+
+	cfg1 := makeCfg(80, 11)
+	if !d.reconcileRPM(cfg1) {
+		t.Fatal("initial reconcile must apply")
+	}
+	if len(applied) != 1 {
+		t.Fatalf("apply calls = %d, want 1", len(applied))
+	}
+	wantDevs := map[string]string{
+		"WAN/u0":  "ge-0-0-1.100",
+		"WAN/u5":  "ge-0-0-1.80",
+		"WAN/u80": "ge-0-0-1.5",
+	}
+	if len(applied[0]) != len(wantDevs) {
+		t.Fatalf("initial pin count = %d, want %d (%+v)", len(applied[0]), len(wantDevs), applied[0])
+	}
+	seen := make(map[string]bool, len(wantDevs))
+	for _, pin := range applied[0] {
+		want, ok := wantDevs[pin.TestKey]
+		if !ok {
+			t.Errorf("unexpected pin %s", pin.TestKey)
+			continue
+		}
+		seen[pin.TestKey] = true
+		if pin.Interface != want {
+			t.Errorf("initial pin %s Interface = %q, want %q", pin.TestKey, pin.Interface, want)
+		}
+	}
+	for k := range wantDevs {
+		if !seen[k] {
+			t.Errorf("missing expected pin %s", k)
+		}
+	}
+	// Fail-on-revert: verify d.rpm itself received cfg via SetConfigAndRethMap
+	// (reverting to SetRethMap drops cfg and resolves ge-0/0/1.5 -> ge-0-0-1.5
+	// and ge-0/0/1.0 -> ge-0-0-1).
+	for ref, want := range map[string]string{
+		"ge-0/0/1.0":  "ge-0-0-1.100",
+		"ge-0/0/1.5":  "ge-0-0-1.80",
+		"ge-0/0/1.80": "ge-0-0-1.5",
+		"ge-0/0/9.1":  "ge-0-0-9.11",
+	} {
+		if got := d.rpm.ResolveDestinationInterface(ref); got != want {
+			t.Fatalf("initial d.rpm.ResolveDestinationInterface(%q) = %q, want %q (#19339)", ref, got, want)
+		}
+	}
+
+	// Unrelated unit vlan-id edit must stay hash-gated (no probe restart),
+	// while updating both d.rpmCfg and d.rpm's cfg snapshot.
+	cfgUnrelated := makeCfg(80, 22)
+	if d.reconcileRPM(cfgUnrelated) {
+		t.Fatal("unrelated interface vlan-id edit must not re-apply RPM")
+	}
+	if d.rpmCfg != cfgUnrelated {
+		t.Fatal("d.rpmCfg was not refreshed on unchanged-hash reconcile")
+	}
+	if got := d.rpm.ResolveDestinationInterface("ge-0/0/9.1"); got != "ge-0-0-9.22" {
+		t.Fatalf("unchanged-hash d.rpm.ResolveDestinationInterface(ge-0/0/9.1) = %q, want ge-0-0-9.22", got)
+	}
+
+	// Editing unit 5 vlan-id (80 -> 90) without changing services rpm MUST
+	// re-open the hash gate, reprogram the pin onto ge-0-0-1.90, and update
+	// d.rpm's cfg snapshot.
+	cfgUpdated := makeCfg(90, 22)
+	if !d.reconcileRPM(cfgUpdated) {
+		t.Fatal("editing probed unit's vlan-id must re-apply RPM (#19339)")
+	}
+	if d.rpmCfg != cfgUpdated {
+		t.Fatal("d.rpmCfg was not updated after vlan-id edit")
+	}
+	if got := d.rpm.ResolveDestinationInterface("ge-0/0/1.5"); got != "ge-0-0-1.90" {
+		t.Fatalf("updated d.rpm.ResolveDestinationInterface(ge-0/0/1.5) = %q, want ge-0-0-1.90", got)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("apply calls after vlan-id edit = %d, want 2", len(applied))
+	}
+	if len(applied[1]) != len(wantDevs) {
+		t.Fatalf("updated pin count = %d, want %d", len(applied[1]), len(wantDevs))
+	}
+	foundU5 := false
+	for _, pin := range applied[1] {
+		if pin.TestKey == "WAN/u5" {
+			foundU5 = true
+			if pin.Interface != "ge-0-0-1.90" {
+				t.Fatalf("updated pin WAN/u5 Interface = %q, want ge-0-0-1.90", pin.Interface)
+			}
+		}
+	}
+	if !foundU5 {
+		t.Fatal("updated pin set missing WAN/u5")
+	}
+
+	// Explicit IPv6 link-local %zone targets (both raw and %25-escaped HTTP URL,
+	// with empty DestinationInterface) must also change rpmConfigHash when their
+	// unit's vlan-id changes, and stay equal on unrelated vlan-id edits.
+	for _, tc := range []struct {
+		name      string
+		probeType string
+		target    string
+	}{
+		{"bare link-local %zone", "icmp-ping", "fe80::1%ge-0/0/1.5"},
+		{"http-get URL %25 zone", "http-get", "http://[fe80::1%25ge-0/0/1.5]/hb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpmCfg := &config.RPMConfig{Probes: map[string]*config.RPMProbe{
+				"WAN": {Name: "WAN", Tests: map[string]*config.RPMTest{
+					"ll": {Name: "ll", ProbeType: tc.probeType, Target: tc.target, TestInterval: 3600},
+				}},
+			}}
+			hBefore := rpmConfigHash(rpmCfg, cfg1.RethToPhysical(), cfg1)
+			hUnrelated := rpmConfigHash(rpmCfg, cfgUnrelated.RethToPhysical(), cfgUnrelated)
+			hUpdated := rpmConfigHash(rpmCfg, cfgUpdated.RethToPhysical(), cfgUpdated)
+			if hBefore != hUnrelated {
+				t.Fatalf("unrelated unit vlan-id changed rpmConfigHash for %s", tc.name)
+			}
+			if hBefore == hUpdated {
+				t.Fatalf("probed explicit %%zone unit vlan-id edit did not change rpmConfigHash for %s", tc.name)
+			}
+		})
+	}
+}
+
+// TestReconcileRPMRethTaggedUnitFailoverAndRemoteOnly7173_19339 pins #19339
+// across HA RETH tagged-unit lifecycle transitions:
+//  1. RG1 primary -> RETH tagged units (unit 0 vlan-id 100, unit 5 vlan-id 80)
+//     pin onto <member>.100 / <member>.80 and update d.rpm.
+//  2. RG1 demotion -> RETH-bound probes are gated off (0 pins, 0 results).
+//  3. RG1 re-promotion + member remap + vlan-id edit -> pins reprogram onto
+//     the new local member's VLAN netdevs (<newMember>.100 / <newMember>.90).
+//  4. Remote-only RETH (#7173 fail-closed) -> unresolved reth1.80 / reth1.100
+//     never collapse to empty/wrong device and hold via PinInstallFailureCount.
+func TestReconcileRPMRethTaggedUnitFailoverAndRemoteOnly7173_19339(t *testing.T) {
+	makeClusterCfg := func(localMember string, unit5Vlan int) *config.Config {
+		ifaces := map[string]*config.InterfaceConfig{
+			"reth0": {
+				Name:            "reth0",
+				RedundancyGroup: 1,
+				VlanTagging:     true,
+				Units: map[int]*config.InterfaceUnit{
+					0: {Number: 0, VlanID: 100},
+					5: {Number: 5, VlanID: unit5Vlan},
+				},
+			},
+			// Remote-only RETH: no local member stanza (rethMap miss, #7173).
+			"reth1": {
+				Name:        "reth1",
+				VlanTagging: true,
+				Units: map[int]*config.InterfaceUnit{
+					0: {Number: 0, VlanID: 100},
+					5: {Number: 5, VlanID: 80},
+				},
+			},
+		}
+		if localMember != "" {
+			ifaces[localMember] = &config.InterfaceConfig{
+				Name:            localMember,
+				RedundantParent: "reth0",
+			}
+		}
+		return &config.Config{
+			Chassis: config.ChassisConfig{
+				Cluster: &config.ClusterConfig{
+					ClusterID: 1,
+					RethCount: 2,
+					RedundancyGroups: []*config.RedundancyGroup{
+						{ID: 0, NodePriorities: map[int]int{0: 200, 1: 100}},
+						{ID: 1, NodePriorities: map[int]int{0: 200, 1: 100}},
+					},
+				},
+			},
+			Interfaces: config.InterfacesConfig{Interfaces: ifaces},
+			Services: config.ServicesConfig{
+				RPM: &config.RPMConfig{Probes: map[string]*config.RPMProbe{
+					"WAN": {Name: "WAN", Tests: map[string]*config.RPMTest{
+						"r0": {Name: "r0", Target: "192.0.2.1", NextHop: "10.0.0.1", DestinationInterface: "reth0.0", TestInterval: 3600},
+						"r5": {Name: "r5", Target: "192.0.2.2", NextHop: "10.0.0.2", DestinationInterface: "reth0.5", TestInterval: 3600},
+					}},
+				}},
+			},
+		}
+	}
+
+	cfg := makeClusterCfg("ge-0/0/2", 80)
+	cm := cluster.NewManager(0, 1)
+	cm.UpdateConfig(cfg.Chassis.Cluster)
+	cm.SetRGReady(0, true, nil)
+	cm.SetRGReady(1, true, nil)
+	cm.SetGroupStateForTesting(0, cluster.StatePrimary)
+	cm.SetGroupStateForTesting(1, cluster.StatePrimary)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var applied [][]routing.ProbePin
+	d := &Daemon{
+		cluster:            cm,
+		rpm:                rpm.New(),
+		daemonCtx:          ctx,
+		probePinRetryEvery: time.Hour,
+		probePinEgressStateFn: func(name string) probePinEgressState {
+			if strings.HasPrefix(name, "reth") {
+				return probePinEgressUnknown // #7173: missing link stays unknown/held
+			}
+			return probePinEgressUp
+		},
+		probePinApply: func(pins []routing.ProbePin) map[string]error {
+			cp := make([]routing.ProbePin, len(pins))
+			copy(cp, pins)
+			applied = append(applied, cp)
+			var failed map[string]error
+			for _, pin := range pins {
+				if strings.HasPrefix(pin.Interface, "reth") {
+					if failed == nil {
+						failed = make(map[string]error)
+					}
+					failed[pin.TestKey] = fmt.Errorf("link %q not found: %w", pin.Interface, unix.ENODEV)
+				}
+			}
+			return failed
+		},
+	}
+	defer func() {
+		cancel()
+		d.stopPinRetryLoop()
+		d.rpm.StopAll()
+	}()
+
+	// 1. RG1 primary: pins resolve through local member ge-0/0/2 with unit.VlanID.
+	if !d.reconcileRPM(cfg) {
+		t.Fatal("initial primary reconcile must apply")
+	}
+	if len(applied) != 1 || len(applied[0]) != 2 {
+		t.Fatalf("primary applied pins = %+v, want 1 apply with 2 pins", applied)
+	}
+	for _, pin := range applied[0] {
+		want := map[string]string{"WAN/r0": "ge-0-0-2.100", "WAN/r5": "ge-0-0-2.80"}[pin.TestKey]
+		if pin.Interface != want {
+			t.Fatalf("primary pin %s Interface = %q, want %q", pin.TestKey, pin.Interface, want)
+		}
+	}
+	if got := d.rpm.ResolveDestinationInterface("reth0.5"); got != "ge-0-0-2.80" {
+		t.Fatalf("d.rpm.ResolveDestinationInterface(reth0.5) = %q, want ge-0-0-2.80", got)
+	}
+
+	// 2. RG1 demotion: RETH-bound tagged probes are gated off.
+	cm.SetGroupStateForTesting(1, cluster.StateSecondary)
+	if !d.reconcileRPMForHATransition(cfg) {
+		t.Fatal("RG1 demotion must re-apply (gate off RETH probes)")
+	}
+	if len(applied[len(applied)-1]) != 0 {
+		t.Fatalf("demoted pins = %+v, want 0", applied[len(applied)-1])
+	}
+	if res := d.rpm.Results(); len(res) != 0 {
+		t.Fatalf("demoted RPM results = %+v, want 0", res)
+	}
+
+	// 3. RG1 re-promotion with remapped RETH member ge-0/0/6 and edited vlan-id 90.
+	cm.SetGroupStateForTesting(1, cluster.StatePrimary)
+	cfgRemapped := makeClusterCfg("ge-0/0/6", 90)
+	if !d.reconcileRPMForHATransition(cfgRemapped) {
+		t.Fatal("RG1 re-promotion must re-apply")
+	}
+	last := applied[len(applied)-1]
+	if len(last) != 2 {
+		t.Fatalf("re-promoted pin count = %d, want 2", len(last))
+	}
+	for _, pin := range last {
+		want := map[string]string{"WAN/r0": "ge-0-0-6.100", "WAN/r5": "ge-0-0-6.90"}[pin.TestKey]
+		if pin.Interface != want {
+			t.Fatalf("re-promoted pin %s Interface = %q, want %q", pin.TestKey, pin.Interface, want)
+		}
+	}
+	if got := d.rpm.ResolveDestinationInterface("reth0.5"); got != "ge-0-0-6.90" {
+		t.Fatalf("re-promoted d.rpm.ResolveDestinationInterface(reth0.5) = %q, want ge-0-0-6.90", got)
+	}
+
+	// 4. Remote-only RETH (#7173 fail-closed): reth1 has no local physical
+	// member, so pins stay on unresolved reth1.100 / reth1.80, fail with
+	// ENODEV, and hold via PinInstallFailureCount == 2.
+	cfgRemote := makeClusterCfg("ge-0/0/6", 90)
+	cfgRemote.Services.RPM = &config.RPMConfig{Probes: map[string]*config.RPMProbe{
+		"REMOTE": {Name: "REMOTE", Tests: map[string]*config.RPMTest{
+			"r0": {Name: "r0", Target: "198.51.100.1", NextHop: "10.0.1.1", DestinationInterface: "reth1.0", TestInterval: 3600},
+			"r5": {Name: "r5", Target: "198.51.100.2", NextHop: "10.0.1.2", DestinationInterface: "reth1.5", TestInterval: 3600},
+		}},
+	}}
+	if !d.reconcileRPM(cfgRemote) {
+		t.Fatal("remote-only RETH reconcile must apply")
+	}
+	remotePins := applied[len(applied)-1]
+	if len(remotePins) != 2 {
+		t.Fatalf("remote-only pin count = %d, want 2", len(remotePins))
+	}
+	for _, pin := range remotePins {
+		want := map[string]string{"REMOTE/r0": "reth1.100", "REMOTE/r5": "reth1.80"}[pin.TestKey]
+		if pin.Interface != want {
+			t.Fatalf("remote-only pin %s Interface = %q, want %q (#7173)", pin.TestKey, pin.Interface, want)
+		}
+	}
+	if got := d.rpm.PinInstallFailureCount(); got != 2 {
+		t.Fatalf("remote-only RETH PinInstallFailureCount = %d, want 2 (#7173 fail-closed)", got)
 	}
 }
 
@@ -458,7 +820,7 @@ func TestReadbackRecoveryRetiresInstallerFailureHistory12088(t *testing.T) {
 	installFails = false
 	routePresent = true
 	mu.Unlock()
-	d.verifyProbePinsLocked(routing.BuildProbePins(cfg.Services.RPM, nil))
+	d.verifyProbePinsLocked(routing.BuildProbePins(cfg.Services.RPM, nil, cfg))
 	if got := len(d.rpmPinInstallFailures); got != 0 {
 		t.Fatalf("healthy readback must retire installer history: got %d", got)
 	}
@@ -551,7 +913,7 @@ func TestProbePinFailuresHoldMissingEgress12088(t *testing.T) {
 	if state := d.probePinEgressStateForName(missingName); state != probePinEgressUnknown {
 		t.Fatalf("missing egress state = %v, want unknown", state)
 	}
-	pins := routing.BuildProbePins(rpmPinnedTestConfig().Services.RPM, nil)
+	pins := routing.BuildProbePins(rpmPinnedTestConfig().Services.RPM, nil, nil)
 	if len(pins) != 1 {
 		t.Fatalf("built pins = %d, want 1", len(pins))
 	}
@@ -987,7 +1349,7 @@ func runProbePinKernelDriftInPrivateNetns12088(t *testing.T) {
 	if !d.reconcileRPM(cfg) {
 		t.Fatal("initial pin reconcile did not apply")
 	}
-	pins := routing.BuildProbePins(cfg.Services.RPM, nil)
+	pins := routing.BuildProbePins(cfg.Services.RPM, nil, cfg)
 	if len(pins) != 1 {
 		t.Fatalf("configured pins = %d, want 1", len(pins))
 	}
@@ -1147,7 +1509,7 @@ func runProbePinKernelDriftInPrivateNetns12088(t *testing.T) {
 	v6Test.Target = "2001:db8:ffff::1"
 	v6Test.NextHop = "2001:db8:1::1"
 	v6Test.DestinationInterface = v6Iface
-	v6Pins := routing.BuildProbePins(v6Cfg.Services.RPM, nil)
+	v6Pins := routing.BuildProbePins(v6Cfg.Services.RPM, nil, v6Cfg)
 	if failed := rt.ApplyProbePins(v6Pins); len(failed) != 0 {
 		t.Fatalf("IPv6 kernel probe pin install failed: %v", failed)
 	}
@@ -1247,7 +1609,7 @@ func runProbePinCarrierLossInPrivateNetns12088(t *testing.T) {
 	test.ProbeInterval = 1
 	test.TestInterval = 1
 	test.ThresholdSuccessive = 2
-	pins := routing.BuildProbePins(cfg.Services.RPM, nil)
+	pins := routing.BuildProbePins(cfg.Services.RPM, nil, cfg)
 	if len(pins) != 1 {
 		t.Fatalf("configured pins = %d, want one", len(pins))
 	}

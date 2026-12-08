@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/routing"
 )
 
 // #8994: pkg/config/types.go asks, in a NOTE, that ResolveKernelIfName,
@@ -78,6 +79,13 @@ func TestResolverAgreement8994(t *testing.T) {
 		"set interfaces bond0 unit 0 family inet address 10.9.3.1/24",
 		"set interfaces bond0 unit 50 vlan-id 50 family inet address 10.9.50.1/24",
 		"set interfaces bond1 unit 0 family inet address 10.9.4.1/24",
+		// #19339: tagged units with unit != vlan-id, unit 0 with vlan-id > 0,
+		// and swapped unit/vlan pairs pinned across ResolveKernelIfName,
+		// snapshotLinuxName, and routing.ResolveProbeInterface.
+		"set interfaces ge-0/0/7 vlan-tagging",
+		"set interfaces ge-0/0/7 unit 0 vlan-id 100 family inet address 10.9.100.1/24",
+		"set interfaces ge-0/0/7 unit 5 vlan-id 80 family inet address 10.9.80.1/24",
+		"set interfaces ge-0/0/7 unit 80 vlan-id 5 family inet address 10.9.5.1/24",
 	} {
 		path, err := config.ParseSetCommand(l)
 		if err != nil {
@@ -95,6 +103,7 @@ func TestResolverAgreement8994(t *testing.T) {
 	// first line, which manufactures a "divergence" the dataplane can never
 	// produce -- it always iterates real (ifName, iface, unit) triples. An
 	// earlier draft of this cell reported two such rows as findings.
+	rethMap := cfg.RethToPhysical()
 	var diverged []string
 	var compared int
 	for ref, ifc := range cfg.Interfaces.Interfaces {
@@ -104,8 +113,9 @@ func TestResolverAgreement8994(t *testing.T) {
 		compared++
 		viaConfig := cfg.ResolveKernelIfName(ref)
 		viaDataplane := snapshotLinuxName(cfg, ref, ifc, nil)
-		if viaConfig != viaDataplane {
-			diverged = append(diverged, ref+": config="+viaConfig+" dataplane="+viaDataplane)
+		viaProbe := routing.ResolveProbeInterface(ref, rethMap, cfg)
+		if viaConfig != viaDataplane || viaConfig != viaProbe {
+			diverged = append(diverged, ref+": config="+viaConfig+" dataplane="+viaDataplane+" probe="+viaProbe)
 		}
 	}
 	sort.Strings(diverged)
@@ -126,23 +136,35 @@ func TestResolverAgreement8994(t *testing.T) {
 			len(diverged), strings.Join(diverged, "\n  "))
 	}
 
-	// #19437: verify the structural non-reth* owner resolves to its physical
-	// member on both bare and unit forms (and plain bond1 stays bond1).
+	// #19437/#19339: verify the structural non-reth* owner and tagged
+	// unit != vlan-id / unit 0 vlan-id > 0 / swapped unit-vlan pairs agree
+	// across ResolveKernelIfName, snapshotLinuxName, and ResolveProbeInterface.
 	bond0 := cfg.Interfaces.Interfaces["bond0"]
+	ge7 := cfg.Interfaces.Interfaces["ge-0/0/7"]
+	ge4 := cfg.Interfaces.Interfaces["ge-0/0/4"]
 	for _, tc := range []struct {
-		ref  string
-		unit *config.InterfaceUnit
-		want string
+		ref   string
+		base  string
+		iface *config.InterfaceConfig
+		unit  *config.InterfaceUnit
+		want  string
 	}{
-		{"bond0", nil, "ge-0-0-1"},
-		{"bond0.0", bond0.Units[0], "ge-0-0-1"},
-		{"bond0.50", bond0.Units[50], "ge-0-0-1.50"},
+		{"bond0", "bond0", bond0, nil, "ge-0-0-1"},
+		{"bond0.0", "bond0", bond0, bond0.Units[0], "ge-0-0-1"},
+		{"bond0.50", "bond0", bond0, bond0.Units[50], "ge-0-0-1.50"},
+		{"ge-0/0/4.0", "ge-0/0/4", ge4, ge4.Units[0], "ge-0-0-4"},
+		{"ge-0/0/7.0", "ge-0/0/7", ge7, ge7.Units[0], "ge-0-0-7.100"},
+		{"ge-0/0/7.5", "ge-0/0/7", ge7, ge7.Units[5], "ge-0-0-7.80"},
+		{"ge-0/0/7.80", "ge-0/0/7", ge7, ge7.Units[80], "ge-0-0-7.5"},
 	} {
 		if got := cfg.ResolveKernelIfName(tc.ref); got != tc.want {
-			t.Errorf("#19437: ResolveKernelIfName(%q) = %q, want %q", tc.ref, got, tc.want)
+			t.Errorf("#19437/#19339: ResolveKernelIfName(%q) = %q, want %q", tc.ref, got, tc.want)
 		}
-		if got := snapshotLinuxName(cfg, "bond0", bond0, tc.unit); got != tc.want {
-			t.Errorf("#19437: snapshotLinuxName(bond0, unit=%v) = %q, want %q", tc.unit, got, tc.want)
+		if got := snapshotLinuxName(cfg, tc.base, tc.iface, tc.unit); got != tc.want {
+			t.Errorf("#19437/#19339: snapshotLinuxName(%s, unit=%v) = %q, want %q", tc.base, tc.unit, got, tc.want)
+		}
+		if got := routing.ResolveProbeInterface(tc.ref, rethMap, cfg); got != tc.want {
+			t.Errorf("#19339: ResolveProbeInterface(%q) = %q, want %q", tc.ref, got, tc.want)
 		}
 	}
 	bond1 := cfg.Interfaces.Interfaces["bond1"]
@@ -151,6 +173,9 @@ func TestResolverAgreement8994(t *testing.T) {
 	}
 	if got := snapshotLinuxName(cfg, "bond1", bond1, nil); got != "bond1" {
 		t.Errorf("#19437: plain bond1 snapshotLinuxName = %q, want bond1", got)
+	}
+	if got := routing.ResolveProbeInterface("bond1", rethMap, cfg); got != "bond1" {
+		t.Errorf("#19339: plain bond1 ResolveProbeInterface = %q, want bond1", got)
 	}
 }
 
@@ -209,8 +234,9 @@ func TestResolverAgreementDeclaredUnit9821(t *testing.T) {
 		}
 		viaConfig := cfg.ResolveKernelIfName(tc.ref)
 		viaDataplane := snapshotLinuxName(cfg, tc.base, ifc, unit)
-		if viaConfig != viaDataplane {
-			diverged = append(diverged, tc.ref+": config="+viaConfig+" dataplane="+viaDataplane)
+		viaProbe := routing.ResolveProbeInterface(tc.ref, cfg.RethToPhysical(), cfg)
+		if viaConfig != viaDataplane || viaConfig != viaProbe {
+			diverged = append(diverged, tc.ref+": config="+viaConfig+" dataplane="+viaDataplane+" probe="+viaProbe)
 		}
 	}
 	sort.Strings(diverged)

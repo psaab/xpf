@@ -26,6 +26,7 @@ func TestRPMScopedHostnameAccepted(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := []string{
+				"set interfaces ge-0/0/1 unit 0",
 				"set routing-instances ISP-B instance-type virtual-router",
 				"set services rpm probe P test t probe-type icmp-ping",
 				"set services rpm probe P test t target example.com",
@@ -100,6 +101,7 @@ func TestRPMScopedIPLiteralAccepted(t *testing.T) {
 
 	t.Run("destination-interface + IPv6 literal accepted", func(t *testing.T) {
 		lines := []string{
+			"set interfaces ge-0/0/1 unit 0",
 			"set services rpm probe P test t probe-type icmp-ping",
 			"set services rpm probe P test t target 2001:db8::1",
 			"set services rpm probe P test t destination-interface ge-0/0/1",

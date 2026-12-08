@@ -28,19 +28,21 @@ import (
 )
 
 // rpmConfigHash computes a stable hash of the effective RPM stanza plus
-// the RETH→physical map (which affects destination-interface
-// resolution). Go's json.Marshal emits map keys in sorted order, so the
+// the RETH→physical map and each test's resolved egress device (which
+// depends on unit.VlanID and declared dotted interface names in cfg,
+// #19339). Go's json.Marshal emits map keys in sorted order, so the
 // encoding is deterministic.
 //
 // The JSON payload alone is NOT sufficient (#15702): RPMTest.MarshalJSON
 // redacts Target via config.RedactURL, stripping query, fragment, and
 // userinfo, so an http-get target edit touching only those parts would
 // hash-collide and reconcileRPMMode would skip rpm.Apply. The raw
-// (unredacted) Target strings are therefore mixed into the digest in
-// sorted probe/test order with length prefixes, matching the raw-field
-// rationale of snmpConfigHash. The hash is in-memory only and is never
-// logged or persisted, so hashing the unredacted target leaks nothing.
-func rpmConfigHash(rpmCfg *config.RPMConfig, rethMap map[string]string) [32]byte {
+// (unredacted) Target strings and resolved kernel egress/zone names are
+// therefore mixed into the digest in sorted probe/test order with length
+// prefixes, matching the raw-field rationale of snmpConfigHash. The hash
+// is in-memory only and is never logged or persisted, so hashing the
+// unredacted target leaks nothing.
+func rpmConfigHash(rpmCfg *config.RPMConfig, rethMap map[string]string, cfg *config.Config) [32]byte {
 	payload := struct {
 		RPM     *config.RPMConfig
 		RethMap map[string]string
@@ -55,6 +57,10 @@ func rpmConfigHash(rpmCfg *config.RPMConfig, rethMap map[string]string) [32]byte
 	h := sha256.New()
 	h.Write(data)
 	if rpmCfg != nil {
+		var tunMap map[string]string
+		if cfg != nil && len(rpmCfg.Probes) > 0 {
+			tunMap = cfg.TunnelNameMap()
+		}
 		probeNames := make([]string, 0, len(rpmCfg.Probes))
 		for name := range rpmCfg.Probes {
 			probeNames = append(probeNames, name)
@@ -84,6 +90,12 @@ func rpmConfigHash(rpmCfg *config.RPMConfig, rethMap map[string]string) [32]byte
 				writeRaw(probeName)
 				writeRaw(testName)
 				writeRaw(test.Target)
+				writeRaw(routing.ResolveProbeInterfaceWith(test.DestinationInterface, rethMap, cfg, tunMap))
+				if ip, zone, _, _ := config.FindTargetIPLiteral(test.Target); ip != nil && ip.To4() == nil && ip.IsLinkLocalUnicast() && zone != "" {
+					writeRaw(routing.ResolveProbeInterfaceWith(zone, rethMap, cfg, tunMap))
+				} else {
+					writeRaw("")
+				}
 			}
 		}
 	}
@@ -584,7 +596,7 @@ func (d *Daemon) verifyProbePinsLocked(pins []routing.ProbePin) {
 // is held by the caller and left for the next retry interval. Caller holds
 // rpmMu.
 func (d *Daemon) retryFailedProbePinsLocked() {
-	pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap)
+	pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap, d.rpmCfg)
 	if len(pins) == 0 {
 		d.rpmPinsFailed = false
 		d.rpmPinInstallFailures = nil
@@ -622,7 +634,7 @@ func (d *Daemon) maybeStartPinRetryLoopLocked() {
 	if d.pinRetryStopped || d.rpmPinRetryActive || d.daemonCtx == nil {
 		return
 	}
-	pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap)
+	pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap, d.rpmCfg)
 	if len(pins) == 0 || (!d.rpmPinsFailed && d.probePinVerifyFn() == nil) {
 		return
 	}
@@ -861,7 +873,7 @@ func (d *Daemon) probePinWatchPair(ctx context.Context) {
 			d.verifyProbePinsForAll()
 		case <-ticker.C:
 			d.rpmMu.Lock()
-			pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap)
+			pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap, d.rpmCfg)
 			if len(pins) == 0 {
 				d.rpmPinRetryActive = false
 				d.rpmMu.Unlock()
@@ -886,7 +898,7 @@ func (d *Daemon) probePinWatchPair(ctx context.Context) {
 func (d *Daemon) verifyProbePinsForLink(name string) {
 	d.rpmMu.Lock()
 	defer d.rpmMu.Unlock()
-	pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap)
+	pins := routing.BuildProbePins(d.rpmEffective, d.rpmRethMap, d.rpmCfg)
 	for _, pin := range pins {
 		if pin.Interface == name {
 			d.verifyProbePinsLocked(pins)
@@ -906,7 +918,7 @@ func (d *Daemon) verifyProbePinsForAddress(linkIndex int) {
 func (d *Daemon) verifyProbePinsForAll() {
 	d.rpmMu.Lock()
 	defer d.rpmMu.Unlock()
-	d.verifyProbePinsLocked(routing.BuildProbePins(d.rpmEffective, d.rpmRethMap))
+	d.verifyProbePinsLocked(routing.BuildProbePins(d.rpmEffective, d.rpmRethMap, d.rpmCfg))
 }
 
 // reconcileRPM applies the RPM probe set when (and only when) the rendered
@@ -984,12 +996,13 @@ func (d *Daemon) reconcileRPMMode(cfg *config.Config, haTransition bool) bool {
 		}
 	}
 	rethMap := cfg.RethToPhysical()
-	h := rpmConfigHash(effective, rethMap)
+	h := rpmConfigHash(effective, rethMap, cfg)
 	applyPins := d.probePinApplyFn()
-	pins := routing.BuildProbePins(effective, rethMap)
-	d.rpmEffective, d.rpmRethMap = effective, rethMap
+	pins := routing.BuildProbePins(effective, rethMap, cfg)
+	d.rpmEffective, d.rpmRethMap, d.rpmCfg = effective, rethMap, cfg
 	d.rpmObservedRGPrimary = rgPrimary
 	if h == d.activeRPMHash {
+		d.rpm.SetConfigAndRethMap(cfg, rethMap)
 		d.verifyProbePinsLocked(pins)
 		// Retain immediate hash-gated retries only for installer failures that
 		// readback still confirms. Readback-only drift is held until the monitor
@@ -1042,7 +1055,7 @@ func (d *Daemon) reconcileRPMMode(cfg *config.Config, haTransition bool) bool {
 	d.rpmPinsFailed = applyPins != nil && len(failed) > 0
 	d.maybeStartPinRetryLoopLocked()
 
-	d.rpm.SetRethMap(rethMap)
+	d.rpm.SetConfigAndRethMap(cfg, rethMap)
 	if len(burstProbeNames) > 0 {
 		d.rpm.ApplyWithProbeBurst(d.daemonCtx, effective, burstProbeNames, failed)
 	} else {

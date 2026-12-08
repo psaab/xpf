@@ -208,7 +208,7 @@ func TestProbeMeasurementIdentityVariesPerField_6561(t *testing.T) {
 		NextHop:              "10.0.0.1",
 	}
 	rethMap := map[string]string{"reth0": "ge-0/0/2"}
-	want := probeMeasurementIdentity(base, rethMap)
+	want := probeMeasurementIdentity(base, rethMap, nil)
 
 	for name, mutate := range map[string]func(*config.RPMTest){
 		"probe type":            func(t *config.RPMTest) { t.ProbeType = "tcp-ping" },
@@ -221,7 +221,7 @@ func TestProbeMeasurementIdentityVariesPerField_6561(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cp := *base
 			mutate(&cp)
-			if got := probeMeasurementIdentity(&cp, rethMap); got == want {
+			if got := probeMeasurementIdentity(&cp, rethMap, nil); got == want {
 				t.Fatalf("changing the %s did not change the measurement identity — "+
 					"a verdict would be carried across it", name)
 			}
@@ -231,7 +231,7 @@ func TestProbeMeasurementIdentityVariesPerField_6561(t *testing.T) {
 	t.Run("reth remap of this test's interface", func(t *testing.T) {
 		// The issue's own trigger: the RETH map moves, and because it moves
 		// THIS test's member the identity must move with it.
-		if got := probeMeasurementIdentity(base, map[string]string{"reth0": "ge-0/0/7"}); got == want {
+		if got := probeMeasurementIdentity(base, map[string]string{"reth0": "ge-0/0/7"}, nil); got == want {
 			t.Fatal("remapping this test's RETH member did not change the measurement identity")
 		}
 	})
@@ -239,7 +239,7 @@ func TestProbeMeasurementIdentityVariesPerField_6561(t *testing.T) {
 	t.Run("reth remap of an unrelated interface", func(t *testing.T) {
 		// And the converse, which is the case that must NOT reseed.
 		m := map[string]string{"reth0": "ge-0/0/2", "reth9": "ge-0/0/9"}
-		if got := probeMeasurementIdentity(base, m); got != want {
+		if got := probeMeasurementIdentity(base, m, nil); got != want {
 			t.Fatal("an unrelated RETH remap changed the measurement identity — the verdict would be wiped")
 		}
 	})

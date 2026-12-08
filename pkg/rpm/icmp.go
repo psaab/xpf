@@ -40,14 +40,23 @@ const (
 	icmpProbeTimeout = 3 * time.Second
 )
 
+// probeResolveSnapshot captures one atomic (rethMap, cfg) pair under m.mu.RLock
+// in probeOpts so SO_BINDTODEVICE and IPv6 link-local zone scoping always
+// observe the exact same config snapshot across a live reload (#19339).
+type probeResolveSnapshot struct {
+	rethMap map[string]string
+	cfg     *config.Config
+}
+
 // probeSockOpts carries the per-test socket options shared by all three
 // probe types: the egress device pin (SO_BINDTODEVICE — from
 // destination-interface, falling back to the routing-instance VRF
 // device) and the probe fwmark (SO_MARK — set for next-hop-pinned tests
 // so the probe follows its reserved per-test routing table).
 type probeSockOpts struct {
-	BindDevice string
-	Mark       uint32
+	BindDevice  string
+	Mark        uint32
+	resolveSnap *probeResolveSnapshot
 }
 
 // applyVRFBind applies the per-test VRF/path pin to a raw socket fd:
@@ -172,7 +181,7 @@ func (m *Manager) probeICMP(ctx context.Context, test *config.RPMTest, opts prob
 	// types disagreed about the same target — this one HELD, tcp-ping counted
 	// PATH LOSS — because the guard existed once and was never given to the
 	// other.
-	zone, err = m.resolveLinkLocalZone9026("icmp", dst, zone, test.DestinationInterface)
+	zone, err = m.resolveLinkLocalZoneWithSnapshot("icmp", dst, zone, test.DestinationInterface, opts.resolveSnap)
 	if err != nil {
 		return 0, err
 	}

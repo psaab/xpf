@@ -101,6 +101,7 @@ func TestRPMRoutingInstanceConfiguredAccepted(t *testing.T) {
 
 	t.Run("forwarding instance with destination-interface accepted", func(t *testing.T) {
 		lines := []string{
+			"set interfaces ge-0/0/1 unit 0",
 			"set routing-instances ISP-B instance-type forwarding",
 			"set services rpm probe P test t routing-instance ISP-B",
 			"set services rpm probe P test t destination-interface ge-0/0/1",

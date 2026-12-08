@@ -539,11 +539,12 @@ type Daemon struct {
 	// while pins are configured, watching kernel link/address events and
 	// periodically checking for silent kernel route deletion. Guarded by rpmMu.
 	rpmPinRetryActive bool
-	// rpmEffective/rpmRethMap are the last-applied effective RPM
-	// config + RETH map, kept for the periodic pin health check (which has no
-	// fresh cfg in hand). Guarded by rpmMu.
+	// rpmEffective/rpmRethMap/rpmCfg are the last-applied effective RPM
+	// config + RETH map + compiled config, kept for the periodic pin health
+	// check (which has no fresh cfg in hand, #19339). Guarded by rpmMu.
 	rpmEffective *config.RPMConfig
 	rpmRethMap   map[string]string
+	rpmCfg       *config.Config
 	// rpmFirstReconcileDone latches after the first hash-gated RPM
 	// apply in this process (#16636). Until it does, the first apply
 	// bursts every ip-monitoring-referenced probe, like an HA
