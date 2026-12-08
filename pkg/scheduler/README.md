@@ -68,8 +68,8 @@ grouped by the `schedulers` entry in `setSchema`
 validated at commit: times accept `HH:MM` or `HH:MM:SS`, and date bounds
 accept `YYYY-MM-DD` or `YYYY-MM-DD.HH:MM`.
 
-**Time zone — committed system local (#3988, #10949, #19483).** Scheduler dates
-and times are Junos local wall-clock. Strict commit validation
+**Time zone — committed system local (#3988, #10949, #19483, #19336).**
+Scheduler dates and times are Junos local wall-clock. Strict commit validation
 (`ValidateTimeZone` / `ValidateTimeZoneInRoot` and strict `CompileConfig`)
 verifies that a configured `system time-zone` resolves via in-root symlinks to
 a regular TZif file inside `/usr/share/zoneinfo` and loads via
@@ -81,12 +81,18 @@ warns instead of bricking, names the scheduler fail-closed impact when
 `schedulers` is non-empty, and deduplicates `show system alarms`. The daemon
 resolves a configured `system time-zone` with `config.ValidateTimeZone` plus
 `time.LoadLocation` and includes that value in the scheduler generation hash,
-so a committed zone change rebuilds and publishes the scheduler state in the
-new zone during apply. Each subsequent tick converts its instant into the
-generation's cached location before evaluating date and time windows; peers
-with the same committed zone therefore agree regardless of restart history. If
-no zone is configured, the caller's time location is retained. If a configured
-zone cannot be loaded, scheduled policies fail closed.
+so committing or deleting `system time-zone` rebuilds and publishes the
+scheduler state in the new zone during apply. When `system time-zone` is unset
+(including after `delete system time-zone`), `applyTimezone` atomically resets
+`/etc/localtime` to `/usr/share/zoneinfo/UTC` and `/etc/timezone` to `UTC\n`,
+and `policySchedulerLocation` deterministically resolves to `time.UTC` rather
+than Go's process-cached `time.Local` (`now.Location()`). Each subsequent tick
+converts its instant into the generation's cached location before evaluating
+date and time windows; peers with the same committed config (set or unset)
+therefore agree regardless of restart history. Direct package callers
+(`scheduler.NewPrimed`, `withinDateRange`) still retain the location carried by
+`now` unless they pass an explicit location via `NewPrimedInLocation`. If a
+configured zone cannot be loaded, scheduled policies fail closed.
 
 `withinDateRange` parses date-only bounds with
 `time.ParseInLocation("2006-01-02", …, now.Location())` and date-time bounds

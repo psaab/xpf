@@ -61,6 +61,8 @@ func currentRedirectedProductionPaths19084() map[string]string {
 		"chronySourcesPath":                      chronySourcesPath,
 		"chronyThresholdPath":                    chronyThresholdPath,
 		"chronyAcquisitionPath":                  chronyAcquisitionPath,
+		"localtimePath":                          localtimePath,
+		"timezoneFilePath":                       timezoneFilePath,
 		"sshKnownHostsPath":                      sshKnownHostsPath,
 		"sshdConfPath":                           sshdConfPath,
 		"rsyslogConfDir":                         rsyslogConfDir,

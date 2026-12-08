@@ -1833,9 +1833,21 @@ func reconcileICMPv6Ratelimit() {
 // this root (#5011, #19483).
 const zoneinfoRoot = "/usr/share/zoneinfo"
 
-// applyTimezone sets the system timezone from system { time-zone } config.
+// localtimePath and timezoneFilePath are the host-disk seams of
+// applyTimezone, redirected by TestMain into a disposable temp tree
+// (#19084, #19336).
+var (
+	localtimePath    = "/etc/localtime"
+	timezoneFilePath = "/etc/timezone"
+)
+
+// applyTimezone sets the system timezone from system { time-zone } config,
+// resetting to UTC when unset (#19336).
 func (d *Daemon) applyTimezone(cfg *config.Config) {
-	applyTimezonePaths(cfg.System.TimeZone, zoneinfoRoot, "/etc/localtime", "/etc/timezone")
+	if cfg == nil {
+		return
+	}
+	applyTimezonePaths(cfg.System.TimeZone, zoneinfoRoot, localtimePath, timezoneFilePath)
 }
 
 // syslogHostMinSeverity computes the SyslogClient.MinSeverity threshold for

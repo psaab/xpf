@@ -149,6 +149,126 @@ func TestCommittedTimeZoneReplacesSchedulerAndAgreesAcrossPeers10949(t *testing.
 	}
 }
 
+func TestUnsetTimeZoneEvaluatesInUTCAndAgreesAcrossPeers19336(t *testing.T) {
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/New_York): %v", err)
+	}
+	// Deterministic instants (no wall-clock dependency):
+	//   at0930UTC: 04:30 EST in America/New_York (ACTIVE), 09:30 in UTC (INACTIVE)
+	//   at0430UTC: 23:30 EST in America/New_York (INACTIVE), 04:30 in UTC (ACTIVE)
+	at0930UTC := time.Date(2026, 2, 12, 9, 30, 0, 0, time.UTC)
+	at0430UTC := time.Date(2026, 2, 12, 4, 30, 0, 0, time.UTC)
+	makeConfig := func(zone string) *config.Config {
+		return &config.Config{
+			System: config.SystemConfig{TimeZone: zone},
+			Schedulers: map[string]*config.SchedulerConfig{
+				"workhours": {Name: "workhours", StartTime: "04:00:00", StopTime: "05:00:00"},
+			},
+		}
+	}
+
+	nyCfg := makeConfig("America/New_York")
+	unsetCfg := makeConfig("")
+
+	// Unset config must resolve deterministically to time.UTC regardless of
+	// the caller's time.Location (simulating process-cached time.Local).
+	if loc := policySchedulerLocation(unsetCfg, at0930UTC.In(nyLoc)); loc != time.UTC {
+		t.Fatalf("policySchedulerLocation(unset, NY-local) = %v, want time.UTC", loc)
+	}
+	if loc := policySchedulerLocation(nil, at0930UTC.In(nyLoc)); loc != time.UTC {
+		t.Fatalf("policySchedulerLocation(nil, NY-local) = %v, want time.UTC", loc)
+	}
+	// Whitespace-only is NOT unset: it must still fail closed (#19483/#13919).
+	if loc := policySchedulerLocation(makeConfig("   "), at0930UTC.In(nyLoc)); loc != nil {
+		t.Fatalf("policySchedulerLocation(whitespace) = %v, want nil (fail closed)", loc)
+	}
+
+	// Node 1: started under UTC (time.Local == UTC), commits America/New_York,
+	// then deletes system time-zone.
+	nodeUTC := &Daemon{}
+	if state := nodeUTC.reconcilePolicySchedulerLockedAt(nyCfg, at0930UTC.In(time.UTC)); !state["workhours"] {
+		t.Fatal("precondition: workhours must be active at 09:30 UTC (04:30 EST) under America/New_York")
+	}
+	prevUTC := nodeUTC.scheduler.Load()
+	stagedUTC, fcUTC := nodeUTC.policySchedulerActiveStateAndFailClosedForApplyLocked(unsetCfg, at0930UTC.In(time.UTC))
+	if fcUTC || stagedUTC["workhours"] {
+		t.Fatalf("nodeUTC staged unset at 09:30 UTC = (%v, failClosed=%t), want (inactive, false)", stagedUTC, fcUTC)
+	}
+	stateUTC := nodeUTC.reconcilePolicySchedulerLockedAt(unsetCfg, at0930UTC.In(time.UTC))
+	if nodeUTC.scheduler.Load() == prevUTC {
+		t.Fatal("deleting system time-zone must replace the scheduler generation")
+	}
+	if stateUTC["workhours"] {
+		t.Fatal("nodeUTC unset scheduler must be inactive at 09:30 UTC")
+	}
+
+	// Node 2: restarted daemon or HA peer whose process-cached time.Local was
+	// initialized while /etc/localtime was America/New_York.
+	nodeNY := &Daemon{}
+	if state := nodeNY.reconcilePolicySchedulerLockedAt(nyCfg, at0930UTC.In(nyLoc)); !state["workhours"] {
+		t.Fatal("precondition: nodeNY workhours must be active at 04:30 EST under America/New_York")
+	}
+	stagedNY, fcNY := nodeNY.policySchedulerActiveStateAndFailClosedForApplyLocked(unsetCfg, at0930UTC.In(nyLoc))
+	if fcNY || stagedNY["workhours"] {
+		t.Fatalf("nodeNY staged unset at 09:30 UTC (NY-local now) = (%v, failClosed=%t), want (inactive, false)", stagedNY, fcNY)
+	}
+	stateNY := nodeNY.reconcilePolicySchedulerLockedAt(unsetCfg, at0930UTC.In(nyLoc))
+	if stateNY["workhours"] != stateUTC["workhours"] {
+		t.Fatalf("HA/restart divergence on unset timezone at 09:30 UTC: nodeNY=%v nodeUTC=%v", stateNY, stateUTC)
+	}
+
+	// Fresh peer starting directly on unsetCfg with NY-local time.Now().
+	freshNY := &Daemon{}
+	freshState := freshNY.reconcilePolicySchedulerLockedAt(unsetCfg, at0930UTC.In(nyLoc))
+	if freshState["workhours"] {
+		t.Fatalf("fresh peer with NY-local now evaluated unset timezone as active at 09:30 UTC: %v", freshState)
+	}
+
+	// Reverse-window positive control at 04:30 UTC (23:30 EST previous day):
+	// active in UTC, inactive in America/New_York. Proves both peers genuinely
+	// evaluate in UTC rather than failing closed.
+	peerUTCAt0430 := &Daemon{}
+	peerNYAt0430 := &Daemon{}
+	s1, fc1 := peerUTCAt0430.policySchedulerActiveStateAndFailClosedForApplyLocked(unsetCfg, at0430UTC.In(time.UTC))
+	s2, fc2 := peerNYAt0430.policySchedulerActiveStateAndFailClosedForApplyLocked(unsetCfg, at0430UTC.In(nyLoc))
+	if fc1 || fc2 || !s1["workhours"] || !s2["workhours"] {
+		t.Fatalf("positive control staging at 04:30 UTC: utc=(%v,%t) ny=(%v,%t), want both (active, false)", s1, fc1, s2, fc2)
+	}
+	r1 := peerUTCAt0430.reconcilePolicySchedulerLockedAt(unsetCfg, at0430UTC.In(time.UTC))
+	r2 := peerNYAt0430.reconcilePolicySchedulerLockedAt(unsetCfg, at0430UTC.In(nyLoc))
+	if !r1["workhours"] || !r2["workhours"] {
+		t.Fatalf("positive control reconcile at 04:30 UTC: utc=%v ny=%v, want both active in UTC", r1, r2)
+	}
+
+	// #13919 recovery control: deleting an invalid configured timezone recovers
+	// from fail-closed into UTC evaluation.
+	badCfg := makeConfig("America/Los_Angels")
+	rec := &Daemon{}
+	if state := rec.reconcilePolicySchedulerLockedAt(badCfg, at0430UTC.In(nyLoc)); state["workhours"] {
+		t.Fatal("precondition: invalid timezone must fail closed")
+	}
+	recStaged, recFC := rec.policySchedulerActiveStateAndFailClosedForApplyLocked(unsetCfg, at0430UTC.In(nyLoc))
+	if recFC || !recStaged["workhours"] {
+		t.Fatalf("recovery from invalid timezone to unset staged=(%v, failClosed=%t), want (active, false)", recStaged, recFC)
+	}
+	recState := rec.reconcilePolicySchedulerLockedAt(unsetCfg, at0430UTC.In(nyLoc))
+	if !recState["workhours"] {
+		t.Fatalf("recovery from invalid timezone to unset reconcile=%v, want active in UTC", recState)
+	}
+
+	// Unset ("") -> explicit "UTC" transition stays consistent in UTC.
+	utcCfg := makeConfig("UTC")
+	utcStaged, utcFC := rec.policySchedulerActiveStateAndFailClosedForApplyLocked(utcCfg, at0430UTC.In(nyLoc))
+	if utcFC || !utcStaged["workhours"] {
+		t.Fatalf("unset -> UTC staged at 04:30 UTC = (%v, failClosed=%t), want (active, false)", utcStaged, utcFC)
+	}
+	utcState := rec.reconcilePolicySchedulerLockedAt(utcCfg, at0430UTC.In(nyLoc))
+	if !utcState["workhours"] {
+		t.Fatalf("unset -> UTC reconcile at 04:30 UTC = %v, want active in UTC", utcState)
+	}
+}
+
 func TestReconcilePolicySchedulerCarriesFailedRecoveryState(t *testing.T) {
 	now := time.Date(2026, 2, 12, 12, 0, 0, 0, time.UTC)
 	oldCfg := &config.Config{

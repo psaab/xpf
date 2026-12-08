@@ -49,12 +49,20 @@ func replaceSymlinkAtomic(target, linkPath string) error {
 	return nil
 }
 
+// defaultSystemTimeZone is the deterministic fallback applied to both host
+// timezone files and the policy scheduler when `system time-zone` is unset
+// (#19336).
+const defaultSystemTimeZone = "UTC"
+
 // applyTimezonePaths applies tz against root, localtimePath, and
 // timezoneFilePath with the #1916 crash-safe split, #5011/#19483 canonical
-// zoneinfo gate, and atomic /etc/localtime symlink replacement.
+// zoneinfo gate, and atomic /etc/localtime symlink replacement. An empty tz
+// resets the host timezone to defaultSystemTimeZone ("UTC") so deleting
+// `system time-zone` does not leave /etc/localtime stuck on a prior zone
+// (#19336).
 func applyTimezonePaths(tz, root, localtimePath, timezoneFilePath string) {
 	if tz == "" {
-		return
+		tz = defaultSystemTimeZone
 	}
 
 	target, err := zoneinfoTargetUnder(root, tz)

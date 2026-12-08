@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -302,4 +303,190 @@ func TestPolicySchedulerLocationRejectsNonIANA_19483(t *testing.T) {
 			t.Errorf("apply seed for %q: staged=%v failClosed=%t, want active + !failClosed", valid, staged, failClosed)
 		}
 	}
+}
+
+func pathInode19336(t *testing.T, path string) uint64 {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat(%s): %v", path, err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("Lstat(%s): unexpected Sys type %T", path, info.Sys())
+	}
+	return st.Ino
+}
+
+func TestApplyTimezoneUnsetResetsToUTCIdempotently_19336(t *testing.T) {
+	tmp := t.TempDir()
+	ltPath := filepath.Join(tmp, "localtime")
+	tzPath := filepath.Join(tmp, "timezone")
+	wantNY := filepath.Join(zoneinfoRoot, "America/New_York")
+	wantUTC := filepath.Join(zoneinfoRoot, "UTC")
+
+	// 1. Set America/New_York first.
+	applyTimezonePaths("America/New_York", zoneinfoRoot, ltPath, tzPath)
+	if gotLink, err := os.Readlink(ltPath); err != nil || gotLink != wantNY {
+		t.Fatalf("after set NY: localtime = (%q, %v), want (%q, nil)", gotLink, err, wantNY)
+	}
+	if gotTZ, err := os.ReadFile(tzPath); err != nil || string(gotTZ) != "America/New_York\n" {
+		t.Fatalf("after set NY: timezone = (%q, %v), want \"America/New_York\\n\"", string(gotTZ), err)
+	}
+	assertNoLeakedTemps19483(t, tmp, "localtime", "timezone")
+
+	// 2. Whitespace-only is invalid (not unset) and must not mutate files.
+	applyTimezonePaths(" ", zoneinfoRoot, ltPath, tzPath)
+	if gotLink, err := os.Readlink(ltPath); err != nil || gotLink != wantNY {
+		t.Fatalf("after whitespace: localtime mutated to (%q, %v), want (%q, nil)", gotLink, err, wantNY)
+	}
+	if gotTZ, err := os.ReadFile(tzPath); err != nil || string(gotTZ) != "America/New_York\n" {
+		t.Fatalf("after whitespace: timezone mutated to (%q, %v), want \"America/New_York\\n\"", string(gotTZ), err)
+	}
+
+	// 3. Delete system time-zone ("") -> atomically resets to UTC.
+	applyTimezonePaths("", zoneinfoRoot, ltPath, tzPath)
+	if gotLink, err := os.Readlink(ltPath); err != nil || gotLink != wantUTC {
+		t.Fatalf("after unset: localtime = (%q, %v), want (%q, nil)", gotLink, err, wantUTC)
+	}
+	if gotTZ, err := os.ReadFile(tzPath); err != nil || string(gotTZ) != "UTC\n" {
+		t.Fatalf("after unset: timezone = (%q, %v), want \"UTC\\n\"", string(gotTZ), err)
+	}
+	assertNoLeakedTemps19483(t, tmp, "localtime", "timezone")
+
+	// 4. Idempotency: repeated unset apply must not rewrite either file.
+	linkInoBefore := pathInode19336(t, ltPath)
+	tzInoBefore := pathInode19336(t, tzPath)
+	applyTimezonePaths("", zoneinfoRoot, ltPath, tzPath)
+	if got := pathInode19336(t, ltPath); got != linkInoBefore {
+		t.Fatalf("idempotent unset rewrote localtime symlink (inode %d -> %d)", linkInoBefore, got)
+	}
+	if got := pathInode19336(t, tzPath); got != tzInoBefore {
+		t.Fatalf("idempotent unset rewrote timezone file (inode %d -> %d)", tzInoBefore, got)
+	}
+	assertNoLeakedTemps19483(t, tmp, "localtime", "timezone")
+
+	// 5. #1916 Case 3 repair on unset: stale /etc/timezone repaired without
+	// rewriting an already-UTC /etc/localtime symlink.
+	if err := os.WriteFile(tzPath, []byte("America/New_York\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkInoBefore = pathInode19336(t, ltPath)
+	applyTimezonePaths("", zoneinfoRoot, ltPath, tzPath)
+	if got := pathInode19336(t, ltPath); got != linkInoBefore {
+		t.Fatalf("Case 3 unset repair unnecessarily rewrote localtime (inode %d -> %d)", linkInoBefore, got)
+	}
+	if gotTZ, err := os.ReadFile(tzPath); err != nil || string(gotTZ) != "UTC\n" {
+		t.Fatalf("Case 3 unset repair timezone = (%q, %v), want \"UTC\\n\"", string(gotTZ), err)
+	}
+	assertNoLeakedTemps19483(t, tmp, "localtime", "timezone")
+
+	// 6. Unset atomically replaces a regular file at /etc/localtime.
+	if err := os.Remove(ltPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ltPath, mustReadHostUTCTZifDaemon19483(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tzPath, []byte("America/New_York\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	applyTimezonePaths("", zoneinfoRoot, ltPath, tzPath)
+	if gotLink, err := os.Readlink(ltPath); err != nil || gotLink != wantUTC {
+		t.Fatalf("unset over regular file localtime = (%q, %v), want (%q, nil)", gotLink, err, wantUTC)
+	}
+	if gotTZ, err := os.ReadFile(tzPath); err != nil || string(gotTZ) != "UTC\n" {
+		t.Fatalf("unset over regular file timezone = (%q, %v), want \"UTC\\n\"", string(gotTZ), err)
+	}
+	assertNoLeakedTemps19483(t, tmp, "localtime", "timezone")
+
+	// 7. #5011/#19483 symlink safety preserved on unset: if custom root's UTC
+	// symlink escapes root, unset must refuse to mutate localtime or timezone.
+	customTmp := t.TempDir()
+	customRoot := filepath.Join(customTmp, "zoneinfo")
+	outsideDir := filepath.Join(customTmp, "outside")
+	etcDir := filepath.Join(customTmp, "etc")
+	for _, d := range []string{customRoot, outsideDir, etcDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsideFile := filepath.Join(outsideDir, "escaped_utc")
+	if err := os.WriteFile(outsideFile, mustReadHostUTCTZifDaemon19483(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(customRoot, "UTC")); err != nil {
+		t.Fatal(err)
+	}
+	customLocaltime := filepath.Join(etcDir, "localtime")
+	customTimezone := filepath.Join(etcDir, "timezone")
+	if err := os.Symlink(wantNY, customLocaltime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customTimezone, []byte("America/New_York\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	applyTimezonePaths("", customRoot, customLocaltime, customTimezone)
+	if gotLink, err := os.Readlink(customLocaltime); err != nil || gotLink != wantNY {
+		t.Fatalf("escaping UTC fallback mutated localtime to (%q, %v), want (%q, nil)", gotLink, err, wantNY)
+	}
+	if gotTZ, err := os.ReadFile(customTimezone); err != nil || string(gotTZ) != "America/New_York\n" {
+		t.Fatalf("escaping UTC fallback mutated timezone to (%q, %v), want \"America/New_York\\n\"", string(gotTZ), err)
+	}
+	assertNoLeakedTemps19483(t, etcDir, "localtime", "timezone")
+
+	// 8. Debian/Ubuntu Etc/UTC -> unset ("") converges once to UTC and is then
+	// idempotent without rewriting either file.
+	etcUTCTarget := filepath.Join(zoneinfoRoot, "Etc", "UTC")
+	if err := os.Remove(ltPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(etcUTCTarget, ltPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tzPath, []byte("Etc/UTC\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	applyTimezonePaths("", zoneinfoRoot, ltPath, tzPath)
+	if gotLink, err := os.Readlink(ltPath); err != nil || gotLink != wantUTC {
+		t.Fatalf("Etc/UTC -> unset localtime = (%q, %v), want (%q, nil)", gotLink, err, wantUTC)
+	}
+	if gotTZ, err := os.ReadFile(tzPath); err != nil || string(gotTZ) != "UTC\n" {
+		t.Fatalf("Etc/UTC -> unset timezone = (%q, %v), want \"UTC\\n\"", string(gotTZ), err)
+	}
+	linkInoBefore = pathInode19336(t, ltPath)
+	tzInoBefore = pathInode19336(t, tzPath)
+	applyTimezonePaths("", zoneinfoRoot, ltPath, tzPath)
+	if got := pathInode19336(t, ltPath); got != linkInoBefore {
+		t.Fatalf("repeat unset after Etc/UTC rewrote localtime (inode %d -> %d)", linkInoBefore, got)
+	}
+	if got := pathInode19336(t, tzPath); got != tzInoBefore {
+		t.Fatalf("repeat unset after Etc/UTC rewrote timezone (inode %d -> %d)", tzInoBefore, got)
+	}
+	assertNoLeakedTemps19483(t, tmp, "localtime", "timezone")
+
+	// 9. Production defaults recorded before TestMain redirect (#19084/#19336),
+	// and Daemon.applyTimezone(nil) is a safe no-op that touches nothing.
+	if got := productionStateDefaults19084["localtimePath"]; got != "/etc/localtime" {
+		t.Fatalf("productionStateDefaults19084[localtimePath] = %q, want /etc/localtime", got)
+	}
+	if got := productionStateDefaults19084["timezoneFilePath"]; got != "/etc/timezone" {
+		t.Fatalf("productionStateDefaults19084[timezoneFilePath] = %q, want /etc/timezone", got)
+	}
+	origLT, origTZ := localtimePath, timezoneFilePath
+	t.Cleanup(func() { localtimePath, timezoneFilePath = origLT, origTZ })
+	nilDir := t.TempDir()
+	localtimePath = filepath.Join(nilDir, "localtime")
+	timezoneFilePath = filepath.Join(nilDir, "timezone")
+	(&Daemon{}).applyTimezone(nil)
+	assertNoLeakedTemps19483(t, nilDir)
+
+	(&Daemon{}).applyTimezone(&config.Config{})
+	if gotLink, err := os.Readlink(localtimePath); err != nil || gotLink != wantUTC {
+		t.Fatalf("applyTimezone(unset) redirected localtime = (%q, %v), want (%q, nil)", gotLink, err, wantUTC)
+	}
+	if gotTZ, err := os.ReadFile(timezoneFilePath); err != nil || string(gotTZ) != "UTC\n" {
+		t.Fatalf("applyTimezone(unset) redirected timezone = (%q, %v), want \"UTC\\n\"", string(gotTZ), err)
+	}
+	assertNoLeakedTemps19483(t, nilDir, "localtime", "timezone")
 }

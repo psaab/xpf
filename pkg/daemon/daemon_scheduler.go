@@ -115,12 +115,15 @@ func (d *Daemon) policySchedulerActiveStateAndFailClosedForApplyLocked(cfg *conf
 }
 
 // policySchedulerLocation returns the committed system zone for scheduler
-// evaluation. Empty configuration preserves the host-local behavior; an
-// unavailable configured zone returns nil so the scheduler fails closed rather
-// than inheriting a potentially stale process-local zone.
-func policySchedulerLocation(cfg *config.Config, now time.Time) *time.Location {
+// evaluation. Unset configuration deterministically evaluates in time.UTC
+// (matching applyTimezone's UTC reset so deleting `system time-zone` never
+// drops back to Go's process-cached time.Local and HA peers agree regardless
+// of restart history, #19336). An unavailable configured zone returns nil so
+// the scheduler fails closed rather than inheriting a potentially stale
+// process-local zone.
+func policySchedulerLocation(cfg *config.Config, _ time.Time) *time.Location {
 	if cfg == nil || cfg.System.TimeZone == "" {
-		return now.Location()
+		return time.UTC
 	}
 	// #19483: enforce the same IANA zoneinfo contract as commit validation so
 	// a tolerant-loaded sentinel ("Local") or host alias ("localtime") cannot
@@ -161,9 +164,10 @@ func policySchedulerConfigHash(cfg *config.Config) ([32]byte, bool) {
 		return [32]byte{}, false
 	}
 	h := sha256.New()
-	// #10949: a configured timezone is scheduler input even when scheduler
-	// windows themselves are unchanged. Hash it so a commit replaces the
-	// scheduler generation and publishes state in the new location.
+	// #10949/#19336: a configured timezone is scheduler input even when
+	// scheduler windows themselves are unchanged. Hash it so committing or
+	// deleting `system time-zone` replaces the scheduler generation and
+	// publishes state in the new location (including UTC when unset).
 	config.WriteSchedulerHashString(h, cfg.System.TimeZone)
 	names := make([]string, 0, len(cfg.Schedulers))
 	for name := range cfg.Schedulers {

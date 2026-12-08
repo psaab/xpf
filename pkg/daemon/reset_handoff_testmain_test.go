@@ -42,8 +42,12 @@ func redirectProductionStatePaths19084(dir string) {
 		"sshKnownHostsPath": sshKnownHostsPath,
 		"chronySourcesPath": chronySourcesPath,
 		"rsyslogConfDir":    rsyslogConfDir,
+		"localtimePath":     localtimePath,
+		"timezoneFilePath":  timezoneFilePath,
 	}
 	etc := filepath.Join(dir, "etc")
+	localtimePath = filepath.Join(etc, "localtime")
+	timezoneFilePath = filepath.Join(etc, "timezone")
 	chronySourcesPath = filepath.Join(etc, "chrony/sources.d/xpf.sources")
 	chronyThresholdPath = filepath.Join(etc, "chrony/conf.d/xpf-threshold.conf")
 	chronyAcquisitionPath = filepath.Join(etc, "chrony/conf.d/xpf-acquisition.conf")
