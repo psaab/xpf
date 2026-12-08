@@ -5,8 +5,9 @@
 // and predicates needed by that I/O boundary.
 
 use super::{
-    BpfSessionValueV4, BpfSessionValueV6, SESS_STATE_ESTABLISHED, SessionDecision, SessionKey,
-    SessionMetadata, bpf_session_key_v4, bpf_session_key_v6, reverse_session_key,
+    BpfSessionValueV4, BpfSessionValueV6, SESS_STATE_ESTABLISHED, SESS_STATE_NONE,
+    SessionDecision, SessionKey, SessionMetadata, bpf_session_key_v4, bpf_session_key_v6,
+    reverse_session_key,
 };
 use crate::session::SessionSyncAttribution;
 use crate::ip_proto::{PROTO_TCP, PROTO_UDP};
@@ -128,6 +129,9 @@ pub(super) fn build_conntrack_value_v4(
     // SessionTable::timeout_secs_for. 0 = no live entry, which keeps the
     // documented default below rather than stamping a zero window.
     timeout_secs: u32,
+    // #19372: true session lifecycle state (`SESS_STATE_*`). `SESS_STATE_NONE`
+    // (0) = no live entry, keeping the legacy `SESS_STATE_ESTABLISHED` fallback.
+    state: u8,
 ) -> Option<BpfSessionValueV4> {
     let alg_type = alg_type_for_session(
         key.protocol,
@@ -192,7 +196,11 @@ pub(super) fn build_conntrack_value_v4(
         | ((metadata.log_session_close as u8) << 1)
         | ((metadata.fabric_ingress as u8) << 7);
     Some(BpfSessionValueV4 {
-        state: SESS_STATE_ESTABLISHED,
+        state: if state == SESS_STATE_NONE {
+            SESS_STATE_ESTABLISHED
+        } else {
+            state
+        },
         flags,
         tcp_state: 0,
         is_reverse: if metadata.is_reverse { 1 } else { 0 },
@@ -293,6 +301,9 @@ pub(super) fn build_conntrack_value_v6(
     // SessionTable::timeout_secs_for. 0 = no live entry, which keeps the
     // documented default below rather than stamping a zero window.
     timeout_secs: u32,
+    // #19372: true session lifecycle state (`SESS_STATE_*`). `SESS_STATE_NONE`
+    // (0) = no live entry, keeping the legacy `SESS_STATE_ESTABLISHED` fallback.
+    state: u8,
 ) -> Option<BpfSessionValueV6> {
     let alg_type = alg_type_for_session(
         key.protocol,
@@ -346,7 +357,11 @@ pub(super) fn build_conntrack_value_v6(
         | ((metadata.log_session_close as u8) << 1)
         | ((metadata.fabric_ingress as u8) << 7);
     Some(BpfSessionValueV6 {
-        state: SESS_STATE_ESTABLISHED,
+        state: if state == SESS_STATE_NONE {
+            SESS_STATE_ESTABLISHED
+        } else {
+            state
+        },
         flags,
         tcp_state: 0,
         is_reverse: if metadata.is_reverse { 1 } else { 0 },
@@ -708,7 +723,10 @@ mod routing_domain_row_9546_tests {
     //! `conntrack_row_routing_domain` alone stays green if a builder stops calling
     //! it and writes `routing_domain: 0` in its literal — which would restore the
     //! exact inertness this issue removes.
-    use super::{build_conntrack_value_v4, build_conntrack_value_v6, conntrack_row_routing_domain};
+    use super::{
+        SESS_STATE_ESTABLISHED, build_conntrack_value_v4, build_conntrack_value_v6,
+        conntrack_row_routing_domain,
+    };
     use crate::afxdp::{ForwardingDisposition, ForwardingResolution};
     use crate::ip_proto::PROTO_TCP;
     use crate::nat::NatDecision;
@@ -851,6 +869,7 @@ mod routing_domain_row_9546_tests {
             0,
             0,
             0,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         )
         .expect("a same-family v4 key must build a row");
         assert_eq!(
@@ -875,6 +894,7 @@ mod routing_domain_row_9546_tests {
             0,
             0,
             0,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         )
         .expect("a same-family v6 key must build a row");
         assert_eq!(
@@ -899,6 +919,7 @@ mod routing_domain_row_9546_tests {
             0,
             0,
             0,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         )
         .expect("a same-family v4 key must build a row");
         assert_eq!(row.routing_domain, ROUTING_DOMAIN_WIRE_ABSENT);
@@ -910,21 +931,64 @@ mod routing_domain_row_9546_tests {
         meta.inactivity_timeout_ns = Some(30_000_000_000);
         meta.log_session_init = true;
         meta.log_session_close = true;
-        let v4 = build_conntrack_value_v4(&key_v4(0), decision(), &meta, 0, 1, 2, 0, 0, 0, 0, 0)
-            .expect("v4 row");
+        let v4 = build_conntrack_value_v4(
+            &key_v4(0),
+            decision(),
+            &meta,
+            0,
+            1,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SESS_STATE_ESTABLISHED,
+        )
+        .expect("v4 row");
         assert_eq!(v4.app_timeout, 30);
         assert_eq!(v4.log_flags, 0b11);
-        let v6 = build_conntrack_value_v6(&key_v6(0), decision(), &meta, 0, 1, 2, 0, 0, 0, 0, 0)
-            .expect("v6 row");
+        let v6 = build_conntrack_value_v6(
+            &key_v6(0),
+            decision(),
+            &meta,
+            0,
+            1,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SESS_STATE_ESTABLISHED,
+        )
+        .expect("v6 row");
         assert_eq!(v6.app_timeout, 30);
         assert_eq!(v6.log_flags, 0b11);
         // never sentinel round-trips as 86401, fabric bit preserved
         meta.inactivity_timeout_ns = Some(u64::MAX);
         meta.fabric_ingress = true;
         meta.log_session_init = false;
-        let never = build_conntrack_value_v4(&key_v4(0), decision(), &meta, 0, 1, 2, 0, 0, 0, 0, 0)
-            .expect("never row");
+        let never = build_conntrack_value_v4(
+            &key_v4(0),
+            decision(),
+            &meta,
+            0,
+            1,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SESS_STATE_ESTABLISHED,
+        )
+        .expect("never row");
         assert_eq!(never.app_timeout, 86401);
         assert_eq!(never.log_flags, 0b1000_0010);
     }
 }
+
+#[cfg(test)]
+#[path = "conntrack_state_19372_tests.rs"]
+mod conntrack_state_19372_tests;

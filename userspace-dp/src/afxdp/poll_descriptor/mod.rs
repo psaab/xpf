@@ -3515,6 +3515,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // window. A filter-dropped closing packet therefore
                             // leaves both the session and its conntrack row open.
                             let timeout_secs = resolved.timeout_secs;
+                            let state = sessions.conntrack_state_for(&flow.forward_key);
                             publish_bpf_conntrack_entry_with_source_nat(
                                 conntrack_v4_fd,
                                 conntrack_v6_fd,
@@ -3527,6 +3528,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 timeout_secs,
                                 resolved.origin,
                                 resolved.source_nat_static,
+                                state,
                             );
                         }
                         if let Some(debug) = debug.as_mut() {
@@ -7103,6 +7105,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     session_id,
                                     timeout_secs,
                                     SessionOrigin::LocalMiss,
+                                    install_info.conntrack_state,
                                 );
                             } else {
                                 sessions.note_admission_refused();
@@ -8316,6 +8319,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             ct_timeout_secs,
                                             SessionOrigin::ForwardFlow,
                                             forward_entry.source_nat_static,
+                                            install_info.conntrack_state,
                                         );
                                         publish_shared_session(
                                             worker_ctx.shared_sessions,
@@ -11399,13 +11403,22 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         if let Some(flow) = flow.as_ref() {
                             // #2749: observe TCP control bits + DSCP alongside
                             // the volume (see flow_cache_hit.rs).
-                            sessions.account_packet_at(
+                            // #19372: edge-trigger `NEW -> ESTABLISHED` once on
+                            // the first non-TCP reply (`rev_packets` 0 -> 1).
+                            if let Some(replied_fwd_key) = sessions.account_packet_at(
                                 &flow.forward_key,
                                 meta.pkt_len as u64,
                                 meta.tcp_flags,
                                 meta.dscp,
                                 now_ns,
-                            );
+                            ) {
+                                crate::afxdp::bpf_map::restamp_bpf_conntrack_state(
+                                    conntrack_v4_fd,
+                                    conntrack_v6_fd,
+                                    &replied_fwd_key,
+                                    crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
+                                );
+                            }
                         }
                         // #19476: gate transit rst-invalidate-session teardown on
                         // session-hit revocation authority (`session_hit_may_revoke`),
@@ -13794,6 +13807,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             timeout_secs,
                                             SessionOrigin::MissingNeighborSeed,
                                             entry.source_nat_static,
+                                            install_info.conntrack_state,
                                         );
                                         // #14661: replicate the committed seed
                                         // to peer workers (ForwardCandidate
@@ -14380,19 +14394,27 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     &mut flow_cache_owner_rg_id,
                                     &mut flow_cache_install_failed,
                                 );
-                                if lladdrless_session_hit_admitted {
-                                    record_lladdrless_admitted_accounting(
-                                        sessions,
-                                        flow.as_ref(),
-                                        decision,
-                                        meta,
-                                        ingress_zone_override,
-                                        ambiguous_zone,
-                                        admission_to_zone,
-                                        now_ns,
-                                        now_secs,
-                                        worker_ctx,
-                                        telemetry,
+                                if lladdrless_session_hit_admitted
+                                    && let Some(replied_fwd_key) =
+                                        record_lladdrless_admitted_accounting(
+                                            sessions,
+                                            flow.as_ref(),
+                                            decision,
+                                            meta,
+                                            ingress_zone_override,
+                                            ambiguous_zone,
+                                            admission_to_zone,
+                                            now_ns,
+                                            now_secs,
+                                            worker_ctx,
+                                            telemetry,
+                                        )
+                                {
+                                    crate::afxdp::bpf_map::restamp_bpf_conntrack_state(
+                                        conntrack_v4_fd,
+                                        conntrack_v6_fd,
+                                        &replied_fwd_key,
+                                        crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
                                     );
                                 }
                                 if (decision.resolution.disposition
@@ -14543,16 +14565,16 @@ fn record_lladdrless_admitted_accounting(
     now_secs: u64,
     worker_ctx: &WorkerContext,
     telemetry: &mut TelemetryContext,
-) {
-    if let Some(flow) = flow {
+) -> Option<SessionKey> {
+    let first_non_tcp_reply = flow.and_then(|flow| {
         sessions.account_packet_at(
             &flow.forward_key,
             meta.pkt_len as u64,
             meta.tcp_flags,
             meta.dscp,
             now_ns,
-        );
-    }
+        )
+    });
     let counter_ingress_logical = resolve_ingress_logical_ifindex(
         worker_ctx.forwarding,
         meta.ingress_ifindex as i32,
@@ -14595,6 +14617,7 @@ fn record_lladdrless_admitted_accounting(
     if decision.nat.nat64 {
         telemetry.counters.nat64_translations += 1;
     }
+    first_non_tcp_reply
 }
 
 fn check_and_record_lladdrless_overlap_9950(
@@ -14972,12 +14995,12 @@ fn commit_deferred_owner_hit(
                 ack,
             );
             if let Some(stage_forward_key) = replay.completed_forward_key {
-                // #18530: Packet 3 (the completing ACK of a fresh TCP 3-way
-                // handshake) takes this slow path because SYN and SYN-ACK are
-                // flow-cache-ineligible. Refresh only the forward conntrack row
-                // timeout at this one-shot Established transition so CLI conntrack
-                // reflects the established timeout immediately without waiting for
-                // ct-slice or taking shared-map locks.
+                // #18530 / #19372: Packet 3 (the completing ACK of a fresh TCP
+                // 3-way handshake) takes this slow path because SYN and SYN-ACK
+                // are flow-cache-ineligible. Refresh the forward conntrack row
+                // timeout and state (`ESTABLISHED`) in one RMW at this one-shot
+                // transition without waiting for ct-slice or taking shared-map
+                // locks.
                 let timeout_secs = match sessions.timeout_secs_for(&stage_forward_key) {
                     // #18530 (B2): only fall back to the hitting key's timeout when
                     // it actually transitioned to Established; a still-pending key
@@ -14989,25 +15012,95 @@ fn commit_deferred_owner_hit(
                     }
                     secs => secs,
                 };
-                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
+                let state = match sessions.conntrack_state_for(&stage_forward_key) {
+                    crate::afxdp::bpf_map::SESS_STATE_NONE
+                        if sessions.handshake_state_wire_for(&pending.key)
+                            == crate::session::TcpHandshakeState::Established.to_wire() =>
+                    {
+                        crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+                    }
+                    state => state,
+                };
+                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
                     conntrack_v4_fd,
                     conntrack_v6_fd,
                     &stage_forward_key,
                     timeout_secs,
+                    state,
                 );
             }
-            // #19175 fold 1 / #19226: a reverse-synthesized row was published to
-            // BPF conntrack with its pre-replay open timeout before the terminal
-            // drop gates. Now that the Owner replay applied its close, restamp
-            // that conntrack row's timeout to the active close window.
-            if pending.created && replay.closed_key.is_some() {
-                let timeout_secs = sessions.timeout_secs_for(&pending.key);
-                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
+            if let Some(promoted_forward_key) = replay.promoted_forward_key {
+                // #19372: edge-trigger TCP `SYN_SENT -> SYN_RECV` on reverse
+                // SYN-ACK without touching the opening timeout (20s), and
+                // edge-trigger non-TCP app-timeout reply promotion (`NEW ->
+                // ESTABLISHED` plus app timeout). Fall back to `&pending.key`
+                // under asymmetric RSS when only the reverse entry lives in
+                // this worker's local table.
+                let is_non_tcp = promoted_forward_key.protocol != PROTO_TCP;
+                let timeout_secs = if is_non_tcp {
+                    match sessions.timeout_secs_for(&promoted_forward_key) {
+                        0 => sessions.timeout_secs_for(&pending.key),
+                        secs => secs,
+                    }
+                } else {
+                    0
+                };
+                let state = if is_non_tcp {
+                    crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+                } else {
+                    match sessions.conntrack_state_for(&promoted_forward_key) {
+                        crate::afxdp::bpf_map::SESS_STATE_NONE => {
+                            sessions.conntrack_state_for(&pending.key)
+                        }
+                        state => state,
+                    }
+                };
+                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
                     conntrack_v4_fd,
                     conntrack_v6_fd,
-                    &pending.key,
+                    &promoted_forward_key,
                     timeout_secs,
+                    state,
                 );
+            }
+            // #19175 fold 1 / #19226 / #19372: when Owner replay makes TCP
+            // close progress (FIN / RST), restamp the forward conntrack row's
+            // close timeout and state (`FIN_WAIT`/`CLOSE_WAIT`/`TIME_WAIT`/
+            // `CLOSED`) immediately; fall back to `&pending.key` when only the
+            // reverse entry exists locally (`conntrack_state` direction-
+            // normalizes `is_reverse`). Also restamp a freshly synthesized
+            // reverse row when distinct from the forward key.
+            if replay.closed_key.is_some() {
+                if let Some(closed_forward_key) = replay.closed_forward_key.as_ref() {
+                    let timeout_secs = match sessions.timeout_secs_for(closed_forward_key) {
+                        0 => sessions.timeout_secs_for(&pending.key),
+                        secs => secs,
+                    };
+                    let state = match sessions.conntrack_state_for(closed_forward_key) {
+                        crate::afxdp::bpf_map::SESS_STATE_NONE => {
+                            sessions.conntrack_state_for(&pending.key)
+                        }
+                        state => state,
+                    };
+                    crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
+                        conntrack_v4_fd,
+                        conntrack_v6_fd,
+                        closed_forward_key,
+                        timeout_secs,
+                        state,
+                    );
+                }
+                if pending.created && replay.closed_forward_key.as_ref() != Some(&pending.key) {
+                    let timeout_secs = sessions.timeout_secs_for(&pending.key);
+                    let state = sessions.conntrack_state_for(&pending.key);
+                    crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
+                        conntrack_v4_fd,
+                        conntrack_v6_fd,
+                        &pending.key,
+                        timeout_secs,
+                        state,
+                    );
+                }
             }
         }
     }

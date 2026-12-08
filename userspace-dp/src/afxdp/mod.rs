@@ -85,7 +85,7 @@ mod binding_state;
 #[path = "bounded_inbox.rs"]
 mod bounded_inbox;
 #[path = "bpf_map/mod.rs"]
-mod bpf_map;
+pub(crate) mod bpf_map;
 // #4800: test-only exclusion between readers and movers of the process-global
 // new-flow contention counters. The mover side is taken inside the moving
 // functions, so the mover set is derived rather than inventoried.
@@ -2271,3 +2271,6 @@ mod tests_tcp_mss_slow_path_19467;
 #[cfg(test)]
 #[path = "tests_ipsec_inner_ttl_19440.rs"]
 mod tests_ipsec_inner_ttl_19440;
+#[cfg(test)]
+#[path = "tests_conntrack_state_19372.rs"]
+mod tests_conntrack_state_19372;

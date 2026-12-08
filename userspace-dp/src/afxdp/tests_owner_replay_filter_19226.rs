@@ -1116,6 +1116,7 @@ fn seed_sync_import_pair_19226(
         timeout_secs,
         SessionOrigin::SyncImport,
         fwd_probe.aux.source_nat_static,
+        fx.sessions.conntrack_state_for(&fx.forward_key),
     );
     let _ = fx.sessions.drain_deltas(64);
     fx.sessions.drain_handshake_relays_into(&mut Vec::new());

@@ -9279,6 +9279,7 @@ fn conntrack_mirror_timeout_tracks_handshake_completion_18530() {
             18656,
             opening_secs,
             crate::session::SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_SYN_RECV,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written,
         "premise: install publish writes the forward mirror row"
@@ -9310,6 +9311,7 @@ fn conntrack_mirror_timeout_tracks_handshake_completion_18530() {
         .expect("forward mirror row remains present");
     let mut expected_row = opening_row;
     expected_row.timeout_secs = established_secs;
+    expected_row.state = crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED;
     assert_eq!(
         refreshed_row, expected_row,
         "#18530: only the forward row's timeout changes to the established value"

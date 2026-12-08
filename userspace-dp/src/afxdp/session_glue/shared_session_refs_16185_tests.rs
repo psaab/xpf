@@ -117,6 +117,7 @@ fn shared_refs_maps_and_peer_queue_reach_promote_16185() {
             1,
             300,
             SessionOrigin::SyncImport,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written,
     );
@@ -245,6 +246,7 @@ fn shared_refs_conntrack_v4_reaches_purge_16185() {
             1,
             300,
             SessionOrigin::SyncImport,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written,
     );
@@ -506,6 +508,7 @@ fn shared_refs_conntrack_v4_reaches_deferred_promotion_16185() {
             1,
             300,
             SessionOrigin::SyncImport,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written,
     );

@@ -15,6 +15,8 @@ xpf-userspace-dp	afxdp::bpf_map::publish_conntrack::alg_type_tests::ftp_session_
 xpf-userspace-dp	afxdp::bpf_map::publish_conntrack::alg_type_tests::ftp_session_tagged_when_alg_enabled
 xpf-userspace-dp	afxdp::bpf_map::publish_conntrack::alg_type_tests::sip_session_not_tagged_when_alg_disabled
 xpf-userspace-dp	afxdp::bpf_map::publish_conntrack::alg_type_tests::sip_session_tagged_when_alg_enabled
+xpf-userspace-dp	afxdp::bpf_map::publish_conntrack::conntrack_state_19372_tests::build_conntrack_value_v4_and_v6_stamp_true_session_states_19372
+xpf-userspace-dp	afxdp::bpf_map::publish_conntrack::conntrack_state_19372_tests::session_table_derives_true_conntrack_state_across_tcp_and_nontcp_lifecycle_19372
 xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::a_coordinator_and_a_worker_both_hold_the_same_row_9560
 xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::a_coordinator_delete_skips_a_worker_held_row_and_deletes_an_unowned_one_9560
 xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::a_coordinator_write_claims_the_row_9560
@@ -1980,6 +1982,7 @@ xpf-userspace-dp	afxdp::tests_bind_forward::static_nat_takes_priority_over_inter
 xpf-userspace-dp	afxdp::tests_bind_forward::static_nat_v6_dnat_and_snat
 xpf-userspace-dp	afxdp::tests_bindless_fence_ordering_12904::fenced_miss_publishes_no_session_and_holds_no_pool_identity_12904
 xpf-userspace-dp	afxdp::tests_bindless_fence_ordering_12904::fenced_noroute_frame_is_never_delegated_to_kernel_slow_path_12904
+xpf-userspace-dp	afxdp::tests_conntrack_state_19372::ha_reimport_preserves_monotonic_state_and_resets_new_incarnation_19372
 xpf-userspace-dp	afxdp::tests_decap_dnat_table::replay_filter_drops_purged_forward_and_derived_reverse_companion
 xpf-userspace-dp	afxdp::tests_decap_dnat_table::replay_filter_drops_stale_zone_pair_and_keeps_tunnel_semantics_10612
 xpf-userspace-dp	afxdp::tests_decap_dnat_table::replay_filter_preserves_order_and_survivors_across_many_drops

@@ -530,6 +530,36 @@ func userspaceSessionOriginFlags(origin string) uint16 {
 	}
 }
 
+// userspaceSessionState derives the BPF conntrack SESS_STATE_* value from a
+// userspace session delta's protocol, TCP close/handshake metadata, and reply
+// counter. Legacy TCP deltas with absent close and handshake fields keep
+// SessStateEstablished so rolling upgrades preserve existing behavior.
+func userspaceSessionState(delta dpuserspace.SessionDeltaInfo) uint8 {
+	if delta.Protocol == 6 {
+		switch delta.TCPCloseClass {
+		case 3: // TcpCloseClass::Reset
+			return dataplane.SessStateClosed
+		case 2: // TcpCloseClass::TimeWait
+			return dataplane.SessStateTimeWait
+		case 1: // TcpCloseClass::Closing
+			return dataplane.SessStateFINWait
+		}
+		switch dataplane.NormalizeTCPHandshakeState(delta.TCPHandshakeState) {
+		case dataplane.TCPHandshakeStateOpening:
+			return dataplane.SessStateSynSent
+		case dataplane.TCPHandshakeStateHandshakePending,
+			dataplane.TCPHandshakeStateSynAckFirstPending:
+			return dataplane.SessStateSynRecv
+		default:
+			return dataplane.SessStateEstablished
+		}
+	}
+	if delta.RevPackets > 0 {
+		return dataplane.SessStateEstablished
+	}
+	return dataplane.SessStateNew
+}
+
 func userspaceSessionFromDeltaV4(delta dpuserspace.SessionDeltaInfo, zoneIDs map[string]uint32) (dataplane.SessionKey, dataplane.SessionValue, bool) {
 	r := userspaceResolveV4(delta)
 	if !r.ok {
@@ -584,7 +614,7 @@ func userspaceSessionFromDeltaV4(delta dpuserspace.SessionDeltaInfo, zoneIDs map
 
 	now := daemonMonotonicSeconds()
 	val := dataplane.SessionValue{
-		State: 4, // SESS_STATE_ESTABLISHED
+		State: userspaceSessionState(delta),
 		// SessionID is the BPF-ABI conntrack id the session VIEWS render --
 		// `show security flow session`, the REST session views, the gRPC session
 		// RPCs. #6666: when the peer sent its stable cross-node id, ADOPT it
@@ -787,7 +817,7 @@ func userspaceSessionFromDeltaV6(delta dpuserspace.SessionDeltaInfo, zoneIDs map
 
 	now := daemonMonotonicSeconds()
 	val := dataplane.SessionValueV6{
-		State: 4, // SESS_STATE_ESTABLISHED
+		State: userspaceSessionState(delta),
 		// SessionID: adopted from the peer when it sent one, else minted
 		// node-local (#6666 -- see the V4 converter for the full reasoning).
 		SessionID: adoptedOrLocalSyncedSessionID(delta.RTFlowSessionID),

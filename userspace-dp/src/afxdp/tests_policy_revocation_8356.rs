@@ -2669,6 +2669,7 @@ fn descriptor_path_stale_dnat_hit_restamps_conntrack_app_id_12191() {
             session_id,
             timeout_secs,
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );

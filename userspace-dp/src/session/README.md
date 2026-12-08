@@ -3887,7 +3887,21 @@ a node-discriminator bit is tracked as #6311). Pinned by
 live-session-create publish site, and `cli_show_flow.go` renders `val.SessionID`
 (via `flowSessionDisplayID`), keeping the `cli_show_flow.go` iteration-index
 fallback ONLY when `val.SessionID == 0` (an absent/legacy id). Additive and
-node-local-safe.
+node-local-safe. (3) RESOLVED in #19372: `publish_conntrack`
+(`build_conntrack_value_v4`/`_v6`) and the HA delta converter
+(`pkg/daemon/daemon_ha_userspace_convert.go` `userspaceSessionState`) now stamp
+each row's true `SESS_STATE_*` lifecycle state instead of hardcoding
+`SESS_STATE_ESTABLISHED` (`4`): TCP maps bare SYN to `SYN_SENT` (`2`),
+SYN-ACK / pending handshake to `SYN_RECV` (`3`), completed handshake to
+`ESTABLISHED` (`4`), client/wire single-FIN to `FIN_WAIT` (`5`), server-only
+FIN to `CLOSE_WAIT` (`6`), both FINs to `TIME_WAIT` (`7`), and RST to `CLOSED`
+(`8`); non-TCP (UDP/ICMP/other) maps unreplied flows (`rev_packets == 0`) to
+`NEW` (`1`) and replied flows (`rev_packets > 0`) to `ESTABLISHED` (`4`).
+Transitions update the conntrack mirror strictly on edge events via `BPF_EXIST`
+RMW (`restamp_bpf_conntrack_timeout_and_state` / `restamp_bpf_conntrack_state`)
+with zero steady-state fast-path writes, and the budgeted periodic refresh
+(`refresh_bpf_conntrack_last_seen`) advances `value.state` monotonically via
+`advance_conntrack_state` so stale sibling replicas never regress live state.
 
 ## Per-zone, per-IP session-limit lifecycle (#2134; #3122 peer-synced fix; #2128 leak-fix; #10985 zone isolation; #11057 default quota; #18640 one charge per node)
 

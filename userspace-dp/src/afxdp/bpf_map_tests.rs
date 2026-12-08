@@ -830,7 +830,7 @@ fn build_conntrack_value_stamps_stable_session_id_v4() {
     // #4915-namespaced id that is clearly not 0 or a small ordinal.
     const SID: u64 = (7u64 << 48) | 42;
     let value = publish_conntrack::build_conntrack_value_v4(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, SID, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, SID, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v4 session must map to a v4 conntrack value");
     assert_eq!(
@@ -857,7 +857,7 @@ fn build_conntrack_value_stamps_stable_session_id_v6() {
     let metadata = synced_forward_metadata();
     const SID: u64 = (3u64 << 48) | 7;
     let value = publish_conntrack::build_conntrack_value_v6(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, SID, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, SID, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v6 session must map to a v6 conntrack value");
     assert_eq!(
@@ -879,7 +879,9 @@ fn publish_conntrack_records_origin_bit_10227() {
         (SessionOrigin::SharedPromote, false),
     ] {
         let _guard = take_conntrack_publish_guard();
-        publish_bpf_conntrack_entry(-1, -1, &key, decision, &metadata, 0, 0, 0, 0, origin);
+        publish_bpf_conntrack_entry(
+            -1, -1, &key, decision, &metadata, 0, 0, 0, 0, origin, SESS_STATE_ESTABLISHED,
+        );
         let records = conntrack_publishes();
         assert_eq!(records.len(), 1, "origin={origin:?}");
         assert_eq!(
@@ -916,7 +918,7 @@ fn build_conntrack_value_preserves_source_port_on_address_only_snat_16110() {
     };
     let metadata = synced_forward_metadata();
     let value = publish_conntrack::build_conntrack_value_v4(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v4 session must map to a v4 conntrack value");
     assert_eq!(
@@ -927,14 +929,14 @@ fn build_conntrack_value_preserves_source_port_on_address_only_snat_16110() {
     // An explicit PAT port is stored as-is.
     decision.nat.rewrite_src_port = Some(40000);
     let value = publish_conntrack::build_conntrack_value_v4(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v4 session must map to a v4 conntrack value");
     assert_eq!(u16::from_be(value.nat_src_port), 40000);
     // No SNAT at all: no translated port is invented.
     decision.nat = NatDecision::default();
     let value = publish_conntrack::build_conntrack_value_v4(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v4 session must map to a v4 conntrack value");
     assert_eq!(value.nat_src_port, 0);
@@ -962,7 +964,7 @@ fn build_conntrack_value_preserves_source_port_on_address_only_snat_v6_16110() {
     };
     let metadata = synced_forward_metadata();
     let value = publish_conntrack::build_conntrack_value_v6(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v6 session must map to a v6 conntrack value");
     assert_eq!(
@@ -1204,7 +1206,7 @@ fn build_conntrack_value_stamps_ingress_identity_v4_4983() {
     metadata.ingress_vlan_id = 80;
 
     let value = publish_conntrack::build_conntrack_value_v4(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v4 session must map to a v4 conntrack value");
 
@@ -1240,7 +1242,7 @@ fn build_conntrack_value_stamps_ingress_identity_v6_4983() {
     metadata.ingress_vlan_id = 80;
 
     let value = publish_conntrack::build_conntrack_value_v6(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v6 session must map to a v6 conntrack value");
 
@@ -1280,7 +1282,7 @@ fn ingress_identity_does_not_occupy_the_fib_egress_slots_4983() {
     metadata.ingress_vlan_id = 80;
 
     let value = publish_conntrack::build_conntrack_value_v4(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_ESTABLISHED,
     )
     .expect("a v4 session must map to a v4 conntrack value");
 
@@ -1526,6 +1528,7 @@ fn conntrack_timeout_column_reports_the_session_window_8125() {
         0,
         0,
         ESTABLISHED_SECS,
+        SESS_STATE_ESTABLISHED,
     )
     .expect("a v4 session must map to a v4 conntrack value");
     let closing = publish_conntrack::build_conntrack_value_v4(
@@ -1540,6 +1543,7 @@ fn conntrack_timeout_column_reports_the_session_window_8125() {
         0,
         0,
         CLOSING_SECS,
+        SESS_STATE_FIN_WAIT,
     )
     .expect("a v4 session must map to a v4 conntrack value");
 
@@ -1564,7 +1568,7 @@ fn conntrack_timeout_column_reports_the_session_window_8125() {
     // NO live table entry has no window to report, which is the pre-#8125
     // behaviour for exactly that case.
     let no_entry = publish_conntrack::build_conntrack_value_v4(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_NONE,
     )
     .expect("a v4 session must map to a v4 conntrack value");
     assert_eq!(
@@ -1593,11 +1597,11 @@ fn conntrack_timeout_column_reports_the_session_window_v6_8125() {
     let metadata = synced_forward_metadata();
 
     let established = publish_conntrack::build_conntrack_value_v6(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 300,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 300, SESS_STATE_ESTABLISHED,
     )
     .expect("a v6 session must map to a v6 conntrack value");
     let closing = publish_conntrack::build_conntrack_value_v6(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 30,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 30, SESS_STATE_FIN_WAIT,
     )
     .expect("a v6 session must map to a v6 conntrack value");
 
@@ -1606,7 +1610,7 @@ fn conntrack_timeout_column_reports_the_session_window_v6_8125() {
     assert_ne!(established.timeout, closing.timeout);
 
     let no_entry = publish_conntrack::build_conntrack_value_v6(
-        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0,
+        &key, decision, &metadata, 0, 1, 2, 100, 0, 0, 0, 0, SESS_STATE_NONE,
     )
     .expect("a v6 session must map to a v6 conntrack value");
     assert_eq!(no_entry.timeout, 1800);
@@ -2067,6 +2071,7 @@ fn conntrack_rmw_app_id_declines_under_gate_lease_13668() {
             42,
             60,
             SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2104,6 +2109,7 @@ fn conntrack_rmw_app_id_declines_under_clear_fence_13668() {
             42,
             60,
             SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2134,7 +2140,8 @@ fn conntrack_rmw_policy_declines_under_gate_lease_13668() {
             11,
             42,
             60,
-            SessionOrigin::ForwardFlow
+            SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2169,7 +2176,8 @@ fn conntrack_rmw_origin_declines_under_gate_lease_13668() {
             11,
             42,
             60,
-            SessionOrigin::ForwardFlow
+            SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2211,7 +2219,8 @@ fn conntrack_rmw_refresh_declines_under_gate_lease_13668() {
             11,
             42,
             60,
-            SessionOrigin::ForwardFlow
+            SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2277,7 +2286,8 @@ fn conntrack_rmw_app_id_succeeds_without_lease_13668() {
             11,
             42,
             60,
-            SessionOrigin::ForwardFlow
+            SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2330,6 +2340,7 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
                 42,
                 60,
                 SessionOrigin::SyncImport,
+                SESS_STATE_ESTABLISHED,
             )
         };
 

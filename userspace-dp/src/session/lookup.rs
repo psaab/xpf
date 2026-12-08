@@ -1220,32 +1220,39 @@ impl SessionTable {
         let state_transition = !defer_all
             && (propagate.close || propagate.established || propagate.handshake_completed);
         if state_transition {
+            let is_reverse_matched = self
+                .entry_by_key(&actual_key)
+                .is_some_and(|e| e.metadata.is_reverse);
+            let transition_forward_key = if is_reverse_matched {
+                reverse_session_key(&actual_key, propagate.nat)
+            } else {
+                actual_key.clone()
+            };
             // Only a COMPLETED handshake stamps node proof; a mere
             // promotion (SYN-ACK seen, still pending) is the #6752
             // half-open shape and must stamp nothing.
             let stamp_proof = if propagate.handshake_completed {
-                let fwd_key = if self
-                    .entry_by_key(&actual_key)
-                    .is_some_and(|e| e.metadata.is_reverse)
-                {
-                    reverse_session_key(&actual_key, propagate.nat)
-                } else {
-                    actual_key.clone()
-                };
                 let rev = self
-                    .entry_by_key(&fwd_key)
+                    .entry_by_key(&transition_forward_key)
                     .map(|fwd| fwd.counters.rev_packets)
                     .unwrap_or(0);
-                Some((fwd_key, rev.max(1)))
+                Some((transition_forward_key.clone(), rev.max(1)))
             } else {
                 None
             };
             let close_progress = propagate.close;
+            let promoted_only = propagate.established && !propagate.handshake_completed;
             self.propagate_tcp_state_to_companion(&actual_key, now_ns, propagate);
             self.emit_session_state_update(&actual_key, close_class_before, handshake_state_before);
             if close_progress {
                 if let Some(out) = outcome.as_deref_mut() {
                     out.closed_key = Some(actual_key.clone());
+                    out.closed_forward_key = Some(transition_forward_key.clone());
+                }
+            }
+            if promoted_only {
+                if let Some(out) = outcome.as_deref_mut() {
+                    out.promoted_forward_key = Some(transition_forward_key);
                 }
             }
             // #16223: a serving completion/promotion here is the
@@ -2382,11 +2389,15 @@ impl SessionTable {
             .map(|entry| (entry.decision, entry.metadata.clone(), entry.origin))
     }
 
-    /// Zero-clone `(origin, closing)` query for conntrack refresh slices (#18530).
+    /// Zero-clone `(origin, closing, conntrack_state)` query for conntrack
+    /// refresh slices (#18530 / #19372).
     #[inline]
-    pub(crate) fn origin_and_closing_for(&self, key: &SessionKey) -> Option<(SessionOrigin, bool)> {
+    pub(crate) fn conntrack_refresh_info_for(
+        &self,
+        key: &SessionKey,
+    ) -> Option<(SessionOrigin, bool, u8)> {
         self.entry_by_key_quiet(key)
-            .map(|entry| (entry.origin, entry.closing))
+            .map(|entry| (entry.origin, entry.closing, entry.conntrack_state(key.protocol)))
     }
 
     /// The reverse policy path needs the forward companion's route provenance

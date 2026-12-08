@@ -520,6 +520,7 @@ fn seeded_fixture_with(
         session_id: SEED_SESSION_ID,
         cluster_synced: true,
         timeout_secs: 300,
+        state: crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         result: Some(ConntrackPublishResult::Written),
     });
     clear_session_map_writes();

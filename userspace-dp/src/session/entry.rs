@@ -507,6 +507,7 @@ pub(crate) struct SessionInstallInfo {
     pub(crate) source_nat_static: Option<bool>,
     pub(crate) timeout_secs: u32,
     pub(crate) handshake_state_wire: u8,
+    pub(crate) conntrack_state: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

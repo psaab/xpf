@@ -15971,6 +15971,7 @@ fn purge_translated_synced_hit_full_teardown_13674() {
             1,
             300,
             SessionOrigin::SyncImport,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written,
     );

@@ -1079,17 +1079,19 @@ pub(super) fn stage_flow_cache_hit(
                 worker_ctx.shared_forward_wire_sessions,
                 &[(stage_forward_key.clone(), stage_forward_nat)],
             );
-            // #18530: refresh the forward conntrack timeout only at this
-            // one-shot Established transition. The row RMW preserves live
-            // counters/NAT/timestamps. The periodic ct-slice can converge an
-            // existing row when it sees a missed transition, but cannot
-            // recreate a missing row or bypass the tuple gate.
+            // #18530 / #19372: refresh the forward conntrack timeout and state
+            // only at this one-shot Established transition. The row RMW
+            // preserves live counters/NAT/timestamps. The periodic ct-slice can
+            // converge an existing row when it sees a missed transition, but
+            // cannot recreate a missing row or bypass the tuple gate.
             let timeout_secs = sessions.timeout_secs_for(&stage_forward_key);
-            crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
+            let state = sessions.conntrack_state_for(&stage_forward_key);
+            crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state(
                 conntrack_v4_fd,
                 conntrack_v6_fd,
                 &stage_forward_key,
                 timeout_secs,
+                state,
             );
         }
         // #3778/#11430/#11679: BA queue and LP inputs are packet-dependent,

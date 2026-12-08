@@ -818,7 +818,9 @@ impl TcpCloseClass {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnerReplayOutcome {
     pub completed_forward_key: Option<SessionKey>,
+    pub promoted_forward_key: Option<SessionKey>,
     pub closed_key: Option<SessionKey>,
+    pub closed_forward_key: Option<SessionKey>,
 }
 
 /// #19175 fold 1: one row's close, as an Owner replay leaves it, for the
@@ -942,6 +944,84 @@ impl SessionEntry {
         } else {
             0
         }
+    }
+
+    /// #19372: derive the BPF conntrack mirror `SESS_STATE_*` byte from this
+    /// entry's authoritative lifecycle fields.
+    ///
+    /// TCP maps `reset -> CLOSED`, both-FINs `-> TIME_WAIT`, direction-aware
+    /// single-FIN `-> CLOSE_WAIT` (responder FIN only) / `FIN_WAIT` (initiator
+    /// FIN or directionless wire `Closing`), `handshake_pending -> SYN_RECV`,
+    /// `!established -> SYN_SENT`, and completed open `-> ESTABLISHED`.
+    /// Non-TCP maps `counters.replied()` (`rev_packets > 0`) `-> ESTABLISHED`
+    /// and unreplied `-> NEW`.
+    #[inline]
+    pub(crate) fn conntrack_state(&self, protocol: u8) -> u8 {
+        if protocol == PROTO_TCP {
+            if self.reset {
+                return crate::afxdp::bpf_map::SESS_STATE_CLOSED;
+            }
+            if self.closing {
+                if self.fin_own && self.fin_peer {
+                    return crate::afxdp::bpf_map::SESS_STATE_TIME_WAIT;
+                }
+                let (client_fin, server_fin) = if self.metadata.is_reverse {
+                    (self.fin_peer, self.fin_own)
+                } else {
+                    (self.fin_own, self.fin_peer)
+                };
+                if server_fin && !client_fin {
+                    return crate::afxdp::bpf_map::SESS_STATE_CLOSE_WAIT;
+                }
+                return crate::afxdp::bpf_map::SESS_STATE_FIN_WAIT;
+            }
+            if self.handshake_pending {
+                return crate::afxdp::bpf_map::SESS_STATE_SYN_RECV;
+            }
+            if !self.established {
+                return crate::afxdp::bpf_map::SESS_STATE_SYN_SENT;
+            }
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+        } else if self.counters.replied() {
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+        } else {
+            crate::afxdp::bpf_map::SESS_STATE_NEW
+        }
+    }
+}
+
+/// #19372: derive the BPF conntrack mirror `SESS_STATE_*` byte from HA wire
+/// lifecycle metadata (`protocol`, `tcp_close_class`, `tcp_handshake_state`,
+/// `rev_packets`). Mirrors Go `userspaceSessionState` in
+/// `pkg/daemon/daemon_ha_userspace_convert.go`; legacy TCP wire `0`
+/// (absent handshake/close) retains `SESS_STATE_ESTABLISHED`.
+#[inline]
+pub(crate) fn conntrack_state_from_wire(
+    protocol: u8,
+    tcp_close_class: u8,
+    tcp_handshake_state: u8,
+    rev_packets: u64,
+) -> u8 {
+    if protocol == PROTO_TCP {
+        match TcpCloseClass::from_wire(tcp_close_class) {
+            Some(TcpCloseClass::Reset) => return crate::afxdp::bpf_map::SESS_STATE_CLOSED,
+            Some(TcpCloseClass::TimeWait) => return crate::afxdp::bpf_map::SESS_STATE_TIME_WAIT,
+            Some(TcpCloseClass::Closing) => return crate::afxdp::bpf_map::SESS_STATE_FIN_WAIT,
+            None => {}
+        }
+        match TcpHandshakeState::from_wire(tcp_handshake_state) {
+            Some(TcpHandshakeState::Opening) => crate::afxdp::bpf_map::SESS_STATE_SYN_SENT,
+            Some(TcpHandshakeState::HandshakePending | TcpHandshakeState::SynAckFirstPending) => {
+                crate::afxdp::bpf_map::SESS_STATE_SYN_RECV
+            }
+            Some(TcpHandshakeState::Established) | None => {
+                crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+            }
+        }
+    } else if rev_packets > 0 {
+        crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED
+    } else {
+        crate::afxdp::bpf_map::SESS_STATE_NEW
     }
 }
 
@@ -5099,7 +5179,26 @@ impl SessionTable {
             source_nat_static: entry.source_nat_static,
             timeout_secs: (entry.expires_after_ns / 1_000_000_000) as u32,
             handshake_state_wire: entry.tcp_handshake_state_wire(key.protocol),
+            conntrack_state: entry.conntrack_state(key.protocol),
         })
+    }
+
+    /// #19372: derive the live BPF conntrack mirror `SESS_STATE_*` byte for
+    /// `key` (`SESS_STATE_NONE` when absent). For a non-TCP reverse row, check
+    /// its forward companion where reply packets are folded.
+    #[inline]
+    pub(crate) fn conntrack_state_for(&self, key: &SessionKey) -> u8 {
+        let Some(entry) = self.entry_by_key_quiet(key) else {
+            return crate::afxdp::bpf_map::SESS_STATE_NONE;
+        };
+        if key.protocol != PROTO_TCP && entry.metadata.is_reverse {
+            let fwd_key = reverse_session_key(key, entry.decision.nat);
+            if let Some(fwd) = self.entry_by_key_quiet(&fwd_key) {
+                return fwd.conntrack_state(fwd_key.protocol);
+            }
+            return crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED;
+        }
+        entry.conntrack_state(key.protocol)
     }
 
     /// Read local-hit attributes from one already-known canonical key.
@@ -6868,6 +6967,12 @@ impl SessionTable {
     /// #18742: record an admitted packet with its monotonic packet time. This
     /// field is the sibling recency evidence exported by ct-slice; unlike
     /// `last_seen_ns`, it is never advanced by GC or HA maintenance.
+    ///
+    /// #19372: returns `Some(forward_key)` only on the one-shot transition when
+    /// a non-TCP forward row receives its first reply packet (`rev_packets`
+    /// `0 -> 1`), so the caller can edge-trigger the BPF conntrack mirror state
+    /// from `SESS_STATE_NEW` to `SESS_STATE_ESTABLISHED` with zero steady-state
+    /// overhead.
     #[inline]
     pub fn account_packet_at(
         &mut self,
@@ -6876,7 +6981,7 @@ impl SessionTable {
         tcp_flags: u8,
         dscp: u8,
         packet_seen_ns: u64,
-    ) {
+    ) -> Option<SessionKey> {
         // Single resolve. For the dominant FORWARD case this is the only
         // session probe `account_packet` does — read the direction and mutate
         // the `fwd` counters under this one `&mut record` borrow. For the
@@ -6919,7 +7024,7 @@ impl SessionTable {
                     if rev > 0 {
                         self.note_node_served_handshake(&forward_key, wire, rev);
                     }
-                    return;
+                    return None;
                 }
                 (
                     record.key.clone(),
@@ -6927,7 +7032,7 @@ impl SessionTable {
                     non_terminal.then_some((probed_handle, record.entry.session_id)),
                 )
             }
-            None => return,
+            None => return None,
         };
         // Reverse packet → reverse entry. Fold onto the forward entry's `rev`.
         // The reverse direction does NOT overwrite the forward ToS (it carries
@@ -6936,9 +7041,14 @@ impl SessionTable {
         let fwd_key = reverse_session_key(&record_key, nat);
         let mut stamped: Option<(SessionKey, u8, u64)> = None;
         let mut live_served_target: Option<(usize, u64)> = None;
+        let mut first_non_tcp_reply_forward_key: Option<SessionKey> = None;
         if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle(&fwd_key) {
             let entry = &mut record.entry;
+            let was_unreplied = entry.counters.rev_packets == 0;
             entry.counters.account(true, len);
+            if was_unreplied && fwd_key.protocol != PROTO_TCP {
+                first_non_tcp_reply_forward_key = Some(fwd_key.clone());
+            }
             // #16489: closing packet accounted after its lookup — fold
             // into the baseline (see the forward arm).
             if entry.closing && is_closing(tcp_flags) {
@@ -6963,9 +7073,14 @@ impl SessionTable {
             let wire = entry.tcp_handshake_state_wire(fwd_key.protocol);
             stamped = Some((fwd_key.clone(), wire, entry.counters.rev_packets));
         } else if let Some(entry) = self.entry_by_key_mut(key) {
-            // Forward entry already gone (independent expiry) — fall back to
-            // the reverse entry so the count is not silently dropped.
+            // Forward entry already gone (independent expiry) or absent under
+            // asymmetric RSS — fall back to the reverse entry so the count and
+            // the one-shot non-TCP `NEW -> ESTABLISHED` edge are not dropped.
+            let was_unreplied = entry.counters.rev_packets == 0;
             entry.counters.account(true, len);
+            if was_unreplied && fwd_key.protocol != PROTO_TCP {
+                first_non_tcp_reply_forward_key = Some(fwd_key.clone());
+            }
             entry.observed_tcp_flags |= tcp_flags;
             live_served_target = rev_live;
         }
@@ -6975,6 +7090,7 @@ impl SessionTable {
         if let Some((forward_key, wire, rev)) = stamped {
             self.note_node_served_handshake(&forward_key, wire, rev);
         }
+        first_non_tcp_reply_forward_key
     }
 
     /// #4109: mirror a TCP close (F17) or handshake promotion (F16) onto the

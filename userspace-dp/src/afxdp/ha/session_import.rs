@@ -1084,6 +1084,7 @@ impl crate::afxdp::ha::SessionDomain {
             0,
             entry.origin,
             entry.source_nat_static,
+            entry.conntrack_state(),
         )
     }
 
@@ -1493,7 +1494,7 @@ impl crate::afxdp::ha::SessionDomain {
         // remains within the bound. A NAT-changing replacement can create a
         // new reverse key while retiring its old companion; account for that
         // retirement before refusing it.
-        let reverse_entry = if !entry.metadata.is_reverse {
+        let mut reverse_entry = if !entry.metadata.is_reverse {
             synthesized_synced_reverse_entry(
                 forwarding,
                 ha_state.as_ref(),
@@ -1748,6 +1749,48 @@ impl crate::afxdp::ha::SessionDomain {
         } else {
             (AllocatorHolderSnapshot::default(), None)
         };
+        // #19372: merge monotonic same-incarnation lifecycle fields BEFORE
+        // publishing the conntrack mirror (`BPF_ANY`) so HA sweeps, resends,
+        // or bulk resyncs cannot regress live standby mirror state (e.g.
+        // `CLOSED`/`FIN_WAIT -> ESTABLISHED`, UDP `ESTABLISHED -> NEW`, or
+        // `ESTABLISHED -> SYN_SENT`). Matches `publish_shared_session_inner`:
+        // handshake stage and `rev_packets` merge across same/unknown
+        // `session_id`, while `tcp_close_class` requires matching nonzero
+        // `session_id` + matching NAT so tuple reuse resets cleanly.
+        if let Some(previous) = previous_entry.as_ref() {
+            let same = entry.session_id == 0
+                || previous.session_id == 0
+                || entry.session_id == previous.session_id;
+            let stage_rank = crate::session::TcpHandshakeState::stage_rank;
+            if same
+                && stage_rank(entry.tcp_handshake_state) < stage_rank(previous.tcp_handshake_state)
+            {
+                entry.tcp_handshake_state = previous.tcp_handshake_state;
+            }
+            if same && entry.rev_packets < previous.rev_packets {
+                entry.rev_packets = previous.rev_packets;
+            }
+            let close_rank = crate::session::TcpCloseClass::wire_rank;
+            if previous.key == entry.key
+                && entry.session_id != 0
+                && entry.session_id == previous.session_id
+                && entry.decision.nat == previous.decision.nat
+                && close_rank(entry.tcp_close_class) < close_rank(previous.tcp_close_class)
+            {
+                entry.tcp_close_class = previous.tcp_close_class;
+            }
+            if let Some(reverse) = reverse_entry.as_mut() {
+                if stage_rank(reverse.tcp_handshake_state) < stage_rank(entry.tcp_handshake_state) {
+                    reverse.tcp_handshake_state = entry.tcp_handshake_state;
+                }
+                if reverse.rev_packets < entry.rev_packets {
+                    reverse.rev_packets = entry.rev_packets;
+                }
+                if close_rank(reverse.tcp_close_class) < close_rank(entry.tcp_close_class) {
+                    reverse.tcp_close_class = entry.tcp_close_class;
+                }
+            }
+        }
         // Strict mirror imports commit the conntrack mirror before publishing
         // shared authority or steering rows. A refusal can then roll back the
         // coordinator's untracked NAT reservation without leaving an import

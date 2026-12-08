@@ -785,8 +785,44 @@ fn source_nat_provenance_flags(flags: u16, source_nat_static: Option<bool>) -> u
         None => flags & !(SESS_FLAG_STATIC_NAT | SESS_FLAG_SNAT_PROVENANCE_KNOWN),
     }
 }
-/// Session state constants matching C SESS_STATE_* defines.
-const SESS_STATE_ESTABLISHED: u8 = 4;
+/// Session state constants matching C `SESS_STATE_*` / Go `dataplane.SessState*`.
+pub(crate) const SESS_STATE_NONE: u8 = 0;
+pub(crate) const SESS_STATE_NEW: u8 = 1;
+pub(crate) const SESS_STATE_SYN_SENT: u8 = 2;
+pub(crate) const SESS_STATE_SYN_RECV: u8 = 3;
+pub(crate) const SESS_STATE_ESTABLISHED: u8 = 4;
+pub(crate) const SESS_STATE_FIN_WAIT: u8 = 5;
+pub(crate) const SESS_STATE_CLOSE_WAIT: u8 = 6;
+pub(crate) const SESS_STATE_TIME_WAIT: u8 = 7;
+pub(crate) const SESS_STATE_CLOSED: u8 = 8;
+
+/// #19372: advance a live conntrack mirror row's `SESS_STATE_*` monotonically.
+///
+/// Session lifecycle stages are strictly ordered numerically (`NONE < NEW <
+/// SYN_SENT < SYN_RECV < ESTABLISHED < FIN_WAIT/CLOSE_WAIT < TIME_WAIT <
+/// CLOSED`). Advancing monotonically prevents a stale `WorkerLocalImport`
+/// replica or an asymmetric-RSS sibling from regressing `ESTABLISHED` back to
+/// `NEW` / `SYN_RECV` or regressing a closing row back to `ESTABLISHED`.
+/// Single-FIN half-close states (`FIN_WAIT` vs `CLOSE_WAIT`) sit at the same
+/// rank and stay sticky to avoid cross-worker oscillation until both FINs
+/// converge to `TIME_WAIT` or a RST moves to `CLOSED`.
+#[inline]
+pub(super) fn advance_conntrack_state(current: u8, candidate: u8) -> u8 {
+    if candidate == SESS_STATE_NONE {
+        return current;
+    }
+    if current == SESS_STATE_NONE {
+        return candidate;
+    }
+    if matches!(
+        (current, candidate),
+        (SESS_STATE_FIN_WAIT, SESS_STATE_CLOSE_WAIT)
+            | (SESS_STATE_CLOSE_WAIT, SESS_STATE_FIN_WAIT)
+    ) {
+        return current;
+    }
+    current.max(candidate)
+}
 
 #[inline]
 fn refresh_cluster_synced_flags(flags: u16, origin: Option<SessionOrigin>) -> u16 {
@@ -834,6 +870,8 @@ pub(crate) struct ConntrackPublishRecord {
     pub(super) cluster_synced: bool,
     /// #18530: timeout value visible in the conntrack row.
     pub(super) timeout_secs: u32,
+    /// #19372: `SESS_STATE_*` lifecycle state visible in the conntrack row.
+    pub(super) state: u8,
     pub(super) result: Option<ConntrackPublishResult>,
 }
 
@@ -957,6 +995,7 @@ pub(crate) fn publish_bpf_conntrack_entry(
     session_id: u64,
     timeout_secs: u32,
     origin: SessionOrigin,
+    state: u8,
 ) -> ConntrackPublishResult {
     publish_bpf_conntrack_entry_with_source_nat(
         conntrack_v4_fd,
@@ -970,6 +1009,7 @@ pub(crate) fn publish_bpf_conntrack_entry(
         timeout_secs,
         origin,
         None,
+        state,
     )
 }
 
@@ -986,6 +1026,7 @@ pub(crate) fn publish_bpf_conntrack_entry_with_source_nat(
     timeout_secs: u32,
     origin: SessionOrigin,
     source_nat_static: Option<bool>,
+    state: u8,
 ) -> ConntrackPublishResult {
     match crate::afxdp::bpf_map::global_tuple_gate().with_publish(key, || {
         publish_bpf_conntrack_entry_raw(
@@ -1000,6 +1041,7 @@ pub(crate) fn publish_bpf_conntrack_entry_with_source_nat(
             timeout_secs,
             origin,
             source_nat_static,
+            state,
         )
     }) {
         Ok(result) => result,
@@ -1033,7 +1075,15 @@ fn publish_bpf_conntrack_entry_raw(
     timeout_secs: u32,
     origin: SessionOrigin,
     source_nat_static: Option<bool>,
+    // #19372: true session lifecycle state (`SESS_STATE_*`); `SESS_STATE_NONE`
+    // (0) falls back to `SESS_STATE_ESTABLISHED` when no live entry exists.
+    state: u8,
 ) -> ConntrackPublishResult {
+    let effective_state = if state == SESS_STATE_NONE {
+        SESS_STATE_ESTABLISHED
+    } else {
+        state
+    };
     // #6965: record the call before entering the conntrack I/O boundary. A
     // no-map target keeps ordinary test fds (`-1`) from writing, and the
     // property the tests bind is that the call site exists on the transit
@@ -1053,6 +1103,7 @@ fn publish_bpf_conntrack_entry_raw(
                 session_id,
                 cluster_synced: origin.is_cluster_synced_origin(),
                 timeout_secs,
+                state: effective_state,
                 result: None,
             });
         });
@@ -1087,6 +1138,7 @@ fn publish_bpf_conntrack_entry_raw(
         app_id,
         session_id,
         timeout_secs,
+        effective_state,
     );
     #[cfg(test)]
     let result = CONNTRACK_PUBLISH_OVERRIDES
@@ -1124,6 +1176,7 @@ pub(crate) fn publish_bpf_conntrack_entry_under_gate_with_source_nat(
     timeout_secs: u32,
     origin: SessionOrigin,
     source_nat_static: Option<bool>,
+    state: u8,
 ) -> ConntrackPublishResult {
     publish_bpf_conntrack_entry_raw(
         conntrack_v4_fd,
@@ -1137,6 +1190,7 @@ pub(crate) fn publish_bpf_conntrack_entry_under_gate_with_source_nat(
         timeout_secs,
         origin,
         source_nat_static,
+        state,
     )
 }
 
@@ -1529,53 +1583,97 @@ fn restamp_bpf_conntrack_policy_raw(
 
 /// Restamp only the inactivity timeout on an existing conntrack row. The
 /// read/modify/write preserves counters, timestamps, NAT state, and session id.
+#[cfg(test)]
 pub(super) fn restamp_bpf_conntrack_timeout(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     key: &SessionKey,
     timeout_secs: u32,
 ) -> bool {
-    // Match publish semantics: 0 means the session has no live entry, so leave
-    // the existing mirror timeout untouched rather than making it expire now.
-    if timeout_secs == 0 {
+    restamp_bpf_conntrack_timeout_and_state(
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        key,
+        timeout_secs,
+        SESS_STATE_NONE,
+    )
+}
+
+/// #19372: restamp only the lifecycle `SESS_STATE_*` byte on an existing
+/// conntrack row without touching its inactivity timeout or bumping the
+/// timeout-restamp counter.
+pub(super) fn restamp_bpf_conntrack_state(
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    key: &SessionKey,
+    state: u8,
+) -> bool {
+    restamp_bpf_conntrack_timeout_and_state(conntrack_v4_fd, conntrack_v6_fd, key, 0, state)
+}
+
+/// #18530 / #19372: restamp the inactivity timeout (when `timeout_secs > 0`)
+/// and/or lifecycle `SESS_STATE_*` byte (when `state != SESS_STATE_NONE`) on an
+/// existing conntrack row in a single `BPF_EXIST` RMW, preserving counters,
+/// timestamps, NAT state, and session id. No-op when neither field changes.
+pub(super) fn restamp_bpf_conntrack_timeout_and_state(
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    key: &SessionKey,
+    timeout_secs: u32,
+    state: u8,
+) -> bool {
+    if timeout_secs == 0 && state == SESS_STATE_NONE {
         return true;
     }
     #[cfg(test)]
-    count_conntrack_timeout_restamp_call();
+    if timeout_secs != 0 {
+        count_conntrack_timeout_restamp_call();
+    }
     with_conntrack_rmw(key, false, || {
-        restamp_bpf_conntrack_timeout_raw(
+        restamp_bpf_conntrack_timeout_and_state_raw(
             conntrack_v4_fd,
             conntrack_v6_fd,
             key,
             timeout_secs,
+            state,
         )
     })
 }
 
-pub(super) fn restamp_bpf_conntrack_timeout_under_permit(
+pub(super) fn restamp_bpf_conntrack_timeout_and_state_under_permit(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     key: &SessionKey,
     timeout_secs: u32,
+    state: u8,
     permits: &[InstallPermit],
 ) -> bool {
-    if timeout_secs == 0 {
+    if timeout_secs == 0 && state == SESS_STATE_NONE {
         return true;
     }
     #[cfg(test)]
-    count_conntrack_timeout_restamp_call();
+    if timeout_secs != 0 {
+        count_conntrack_timeout_restamp_call();
+    }
     debug_assert!(
         permits.iter().any(|permit| permit.covers(key)),
-        "#18530/#18552: timeout restamp under a permit that does not fence {key:?}"
+        "#18530/#18552: timeout/state restamp under a permit that does not fence {key:?}"
     );
-    restamp_bpf_conntrack_timeout_raw(conntrack_v4_fd, conntrack_v6_fd, key, timeout_secs)
+    restamp_bpf_conntrack_timeout_and_state_raw(
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        key,
+        timeout_secs,
+        state,
+    )
 }
 
-fn restamp_bpf_conntrack_timeout_raw(
+fn restamp_bpf_conntrack_timeout_and_state_raw(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     key: &SessionKey,
     timeout_secs: u32,
+    state: u8,
 ) -> bool {
     let target = conntrack_target(conntrack_v4_fd, conntrack_v6_fd, key);
     if target.v4_fd().is_some() {
@@ -1589,10 +1687,22 @@ fn restamp_bpf_conntrack_timeout_raw(
         if conntrack_lookup(target, key, ConntrackValueMutRef::V4(&mut value)) != Some(0) {
             return false;
         }
-        if value.timeout == timeout_secs {
+        let next_state = advance_conntrack_state(value.state, state);
+        // #19372: if the live row already moved past `state` (e.g. a peer
+        // worker's RST set CLOSED/2s before a stale FIN/Completed relay
+        // arrived), never clobber the live timeout back to an earlier stage's
+        // window (30s / 1800s).
+        let state_superseded = state != SESS_STATE_NONE && next_state != state;
+        let next_timeout = if timeout_secs > 0 && !state_superseded {
+            timeout_secs
+        } else {
+            value.timeout
+        };
+        if value.timeout == next_timeout && value.state == next_state {
             return true;
         }
-        value.timeout = timeout_secs;
+        value.timeout = next_timeout;
+        value.state = next_state;
         return conntrack_update(
             target,
             key,
@@ -1611,10 +1721,22 @@ fn restamp_bpf_conntrack_timeout_raw(
         if conntrack_lookup(target, key, ConntrackValueMutRef::V6(&mut value)) != Some(0) {
             return false;
         }
-        if value.timeout == timeout_secs {
+        let next_state = advance_conntrack_state(value.state, state);
+        // #19372: if the live row already moved past `state` (e.g. a peer
+        // worker's RST set CLOSED/2s before a stale FIN/Completed relay
+        // arrived), never clobber the live timeout back to an earlier stage's
+        // window (30s / 1800s).
+        let state_superseded = state != SESS_STATE_NONE && next_state != state;
+        let next_timeout = if timeout_secs > 0 && !state_superseded {
+            timeout_secs
+        } else {
+            value.timeout
+        };
+        if value.timeout == next_timeout && value.state == next_state {
             return true;
         }
-        value.timeout = timeout_secs;
+        value.timeout = next_timeout;
+        value.state = next_state;
         return conntrack_update(
             target,
             key,
@@ -1826,14 +1948,16 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
             if metadata.is_reverse {
                 return;
             }
-            // Read origin + closing without cloning metadata/policy_counter.
-            // Refresh retains normal packet/counter behavior for served
-            // replicas; after lookup, it re-stamps bit 9 from authoritative
-            // provenance and keeps timeout non-regressing for non-closing
-            // `WorkerLocalImport` rows (#18530).
-            let (origin, closing) = match sessions.origin_and_closing_for(key) {
-                Some((origin, closing)) => (Some(origin), closing),
-                None => (None, false),
+            // Read origin + closing + conntrack state without cloning
+            // metadata/policy_counter. Refresh retains normal packet/counter
+            // behavior for served replicas; after lookup, it re-stamps bit 9
+            // from authoritative provenance, keeps timeout non-regressing for
+            // non-closing `WorkerLocalImport` rows (#18530), and advances
+            // `value.state` monotonically (#19372).
+            let (origin, closing, candidate_state) = match sessions.conntrack_refresh_info_for(key)
+            {
+                Some((origin, closing, state)) => (Some(origin), closing, state),
+                None => (None, false, SESS_STATE_NONE),
             };
             // #7919: sample BEFORE the map work and independently of whether the
             // BPF lookup below succeeds — this measures what the worker's TABLE
@@ -1876,7 +2000,34 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         }
                         value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
-                        if expires_after_ns > 0 {
+                        let (fp, fb, rp, rb) = mirrored_counters(
+                            (
+                                value.fwd_packets,
+                                value.fwd_bytes,
+                                value.rev_packets,
+                                value.rev_bytes,
+                            ),
+                            &counters,
+                        );
+                        value.fwd_packets = fp;
+                        value.fwd_bytes = fb;
+                        value.rev_packets = rp;
+                        value.rev_bytes = rb;
+                        let effective_state = if key.protocol != crate::ip_proto::PROTO_TCP
+                            && rp > 0
+                        {
+                            SESS_STATE_ESTABLISHED
+                        } else {
+                            candidate_state
+                        };
+                        let next_state = advance_conntrack_state(value.state, effective_state);
+                        // #19372: when the live BPF row has already advanced past
+                        // this worker's state (e.g. peer RST wrote CLOSED/2s while
+                        // this worker's replica still holds FIN_WAIT/30s or
+                        // ESTABLISHED/1800s), do not overwrite the live timeout.
+                        let state_superseded =
+                            effective_state != SESS_STATE_NONE && next_state != effective_state;
+                        if expires_after_ns > 0 && !state_superseded {
                             let candidate_timeout = (expires_after_ns / 1_000_000_000) as u32;
                             // #18530: defense-in-depth — a non-closing
                             // `WorkerLocalImport` replica must never regress a
@@ -1893,19 +2044,7 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                                 candidate_timeout
                             };
                         }
-                        let (fp, fb, rp, rb) = mirrored_counters(
-                            (
-                                value.fwd_packets,
-                                value.fwd_bytes,
-                                value.rev_packets,
-                                value.rev_bytes,
-                            ),
-                            &counters,
-                        );
-                        value.fwd_packets = fp;
-                        value.fwd_bytes = fb;
-                        value.rev_packets = rp;
-                        value.rev_bytes = rb;
+                        value.state = next_state;
                         value.flags = refresh_cluster_synced_flags(value.flags, origin);
                         let _ = conntrack_refresh_update(
                             target,
@@ -1925,7 +2064,34 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         }
                         value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
-                        if expires_after_ns > 0 {
+                        let (fp, fb, rp, rb) = mirrored_counters(
+                            (
+                                value.fwd_packets,
+                                value.fwd_bytes,
+                                value.rev_packets,
+                                value.rev_bytes,
+                            ),
+                            &counters,
+                        );
+                        value.fwd_packets = fp;
+                        value.fwd_bytes = fb;
+                        value.rev_packets = rp;
+                        value.rev_bytes = rb;
+                        let effective_state = if key.protocol != crate::ip_proto::PROTO_TCP
+                            && rp > 0
+                        {
+                            SESS_STATE_ESTABLISHED
+                        } else {
+                            candidate_state
+                        };
+                        let next_state = advance_conntrack_state(value.state, effective_state);
+                        // #19372: when the live BPF row has already advanced past
+                        // this worker's state (e.g. peer RST wrote CLOSED/2s while
+                        // this worker's replica still holds FIN_WAIT/30s or
+                        // ESTABLISHED/1800s), do not overwrite the live timeout.
+                        let state_superseded =
+                            effective_state != SESS_STATE_NONE && next_state != effective_state;
+                        if expires_after_ns > 0 && !state_superseded {
                             let candidate_timeout = (expires_after_ns / 1_000_000_000) as u32;
                             // #18530: defense-in-depth — a non-closing
                             // `WorkerLocalImport` replica must never regress a
@@ -1942,19 +2108,7 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                                 candidate_timeout
                             };
                         }
-                        let (fp, fb, rp, rb) = mirrored_counters(
-                            (
-                                value.fwd_packets,
-                                value.fwd_bytes,
-                                value.rev_packets,
-                                value.rev_bytes,
-                            ),
-                            &counters,
-                        );
-                        value.fwd_packets = fp;
-                        value.fwd_bytes = fb;
-                        value.rev_packets = rp;
-                        value.rev_bytes = rb;
+                        value.state = next_state;
                         value.flags = refresh_cluster_synced_flags(value.flags, origin);
                         let _ = conntrack_refresh_update(
                             target,

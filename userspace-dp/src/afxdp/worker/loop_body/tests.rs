@@ -307,6 +307,7 @@ mod flow_cache_invalidation_tests {
                 1_800,
                 SessionOrigin::SyncImport,
                 None,
+                crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
             ),
             crate::afxdp::bpf_map::ConntrackPublishResult::Written,
             "premise: the replica's mirror row is published"
@@ -624,6 +625,7 @@ mod flow_cache_invalidation_tests {
                 1_800,
                 SessionOrigin::ForwardFlow,
                 None,
+                crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
             ),
             crate::afxdp::bpf_map::ConntrackPublishResult::Written,
             "premise: the sibling's live mirror row is published"
@@ -1294,6 +1296,7 @@ mod flow_cache_invalidation_tests {
                     300,
                     SessionOrigin::ForwardFlow,
                     None,
+                    crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
                 ),
                 crate::afxdp::bpf_map::ConntrackPublishResult::Written
             );
@@ -1356,6 +1359,7 @@ mod flow_cache_invalidation_tests {
                         300,
                         SessionOrigin::ForwardFlow,
                         None,
+                        crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
                     ),
                     crate::afxdp::bpf_map::ConntrackPublishResult::Written
                 );
@@ -1408,6 +1412,7 @@ mod flow_cache_invalidation_tests {
                         300,
                         SessionOrigin::ForwardFlow,
                         None,
+                        crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
                     ),
                     crate::afxdp::bpf_map::ConntrackPublishResult::Written
                 );
@@ -1469,6 +1474,7 @@ mod flow_cache_invalidation_tests {
                 300,
                 SessionOrigin::ForwardFlow,
                 None,
+                crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
             ),
             crate::afxdp::bpf_map::ConntrackPublishResult::Written
         );
@@ -1568,6 +1574,7 @@ mod flow_cache_invalidation_tests {
                 300,
                 SessionOrigin::ForwardFlow,
                 None,
+                crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
             ),
             crate::afxdp::bpf_map::ConntrackPublishResult::Written
         );

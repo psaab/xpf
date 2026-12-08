@@ -172,6 +172,18 @@ impl crate::session::SessionDelta {
 }
 
 impl SyncedSessionEntry {
+    /// #19372: derive the BPF conntrack mirror `SESS_STATE_*` byte from this
+    /// synced entry's wire lifecycle fields.
+    #[inline]
+    pub(crate) fn conntrack_state(&self) -> u8 {
+        crate::session::conntrack_state_from_wire(
+            self.protocol,
+            self.tcp_close_class,
+            self.tcp_handshake_state,
+            self.rev_packets,
+        )
+    }
+
     /// #17058: the reverse construction — `SessionTable::synced_entry_for`
     /// builds one of these from a live table row in one lookup. Callers
     /// that hold a live row (policy-delete probe, shared promote) MUST

@@ -1831,7 +1831,9 @@ fn a_time_wait_forward_with_mixed_imported_reverse_closes_on_its_fixed_fuse_1908
             "FIXTURE: forward stayed TIME_WAIT"
         );
         assert_eq!(
-            table.origin_and_closing_for(&reverse),
+            table
+                .conntrack_refresh_info_for(&reverse)
+                .map(|(origin, closing, _)| (origin, closing)),
             Some((SessionOrigin::SyncImport, false)),
             "FIXTURE: absent reverse installed as non-closing SyncImport"
         );

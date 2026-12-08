@@ -1394,6 +1394,7 @@ fn permitted_stale_hit_restamps_conntrack_app_id_12191() {
             session_id,
             timeout_secs,
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -1626,6 +1627,7 @@ fn reverse_stale_hit_restamps_forward_ipv6_conntrack_row_12191() {
             session_id,
             timeout_secs,
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -1844,6 +1846,7 @@ fn new_pair_same_app_id_skips_restamp_write_and_later_restock_works_12191() {
             session_id,
             timeout_secs,
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -1925,6 +1928,7 @@ fn new_pair_same_app_id_skips_restamp_write_and_later_restock_works_12191() {
             sessions.session_id_for(&second_key),
             sessions.timeout_secs_for(&second_key),
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -1984,6 +1988,7 @@ fn new_pair_same_app_id_skips_restamp_write_and_later_restock_works_12191() {
             session_id,
             timeout_secs,
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2044,6 +2049,7 @@ fn new_pair_same_app_id_skips_restamp_write_and_later_restock_works_12191() {
             sessions.session_id_for(&second_key),
             sessions.timeout_secs_for(&second_key),
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );
@@ -2171,6 +2177,7 @@ fn reverse_stale_dnat_hit_restamps_post_nat_forward_row_12191() {
             session_id,
             timeout_secs,
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written
     );

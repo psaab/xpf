@@ -1193,28 +1193,36 @@ fn promote_synced_session_with_conntrack(
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    // #18530: if promotion itself completed a pending TCP handshake into
-    // Established (before the deferred Owner replay runs), refresh only
-    // the canonical forward conntrack row timeout on this one-shot edge,
-    // under the held #18552 install permits (covering both `key` and `companion_key`).
-    if handshake_before != 0
-        && handshake_before != established_wire
-        && sessions.handshake_state_wire_for(key) == established_wire
-    {
+    // #18530 / #19372: if promotion itself advanced a pending TCP handshake
+    // (`Opening -> HandshakePending` or `-> Established`, before the deferred
+    // Owner replay runs), refresh the canonical forward conntrack row state
+    // (and timeout on Established completion) on this one-shot edge, under the
+    // held #18552 install permits (covering both `key` and `companion_key`).
+    let handshake_after = sessions.handshake_state_wire_for(key);
+    if handshake_before != 0 && handshake_after != handshake_before {
         let forward_key = if promoted.is_reverse {
             companion_key.clone()
         } else {
             key.clone()
         };
-        let timeout_secs = match sessions.timeout_secs_for(&forward_key) {
-            0 => sessions.timeout_secs_for(key),
-            secs => secs,
+        let timeout_secs = if handshake_after == established_wire {
+            match sessions.timeout_secs_for(&forward_key) {
+                0 => sessions.timeout_secs_for(key),
+                secs => secs,
+            }
+        } else {
+            0
         };
-        crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_under_permit(
+        let state = match sessions.conntrack_state_for(&forward_key) {
+            crate::afxdp::bpf_map::SESS_STATE_NONE => sessions.conntrack_state_for(key),
+            state => state,
+        };
+        crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_and_state_under_permit(
             shared.conntrack.v4,
             shared.conntrack.v6,
             &forward_key,
             timeout_secs,
+            state,
             &install_permits,
         );
     }

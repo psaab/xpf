@@ -107,6 +107,7 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
             185301,
             opening_secs,
             SessionOrigin::SyncImport,
+            crate::afxdp::bpf_map::SESS_STATE_SYN_RECV,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written,
         "premise: seeded peer-synced conntrack row at opening timeout"
@@ -241,6 +242,7 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
     let mut expected_row = seeded_row;
     expected_row.cluster_synced = false;
     expected_row.timeout_secs = established_secs;
+    expected_row.state = crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED;
     assert_eq!(
         refreshed_row, expected_row,
         "#18530: synced promotion handshake completion must clear cluster_synced and refresh conntrack mirror timeout to 1800s"
@@ -327,6 +329,7 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
             session_id,
             opening_secs,
             SessionOrigin::ForwardFlow,
+            crate::afxdp::bpf_map::SESS_STATE_SYN_RECV,
         ),
         crate::afxdp::bpf_map::ConntrackPublishResult::Written,
         "premise: forward conntrack mirror row seeded at opening timeout"
@@ -462,6 +465,7 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
         .expect("conntrack mirror row remains present after Completed relay");
     let mut expected_row = opening_row;
     expected_row.timeout_secs = established_secs;
+    expected_row.state = crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED;
     assert_eq!(
         refreshed_row, expected_row,
         "#18530: Completed HandshakeRelay dispatch must refresh only the forward conntrack mirror timeout to 1800s"

@@ -480,6 +480,7 @@ fn slow_path_tcp_three_way_handshake_refreshes_conntrack_timeout_18530() {
         .expect("forward conntrack mirror row remains present after Packet 3 ACK");
     let mut expected_row = opening_row;
     expected_row.timeout_secs = established_secs;
+    expected_row.state = crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED;
     assert_eq!(
         refreshed_row, expected_row,
         "#18530: slow-path Packet 3 ACK must refresh only the forward conntrack mirror timeout to 1800s immediately (no ct_slice)"
@@ -696,6 +697,7 @@ fn ct_slice_idle_worker_replica_does_not_clobber_established_timeout_18530() {
                 owner.session_id_for(key),
                 opening_secs,
                 SessionOrigin::ForwardFlow,
+                crate::afxdp::bpf_map::SESS_STATE_SYN_SENT,
             ),
             crate::afxdp::bpf_map::ConntrackPublishResult::Written
         );
@@ -1837,6 +1839,7 @@ fn ct_slice_served_non_closing_worker_replica_never_regresses_conntrack_timeout_
                 185309,
                 established_secs,
                 SessionOrigin::ForwardFlow,
+                crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
             ),
             crate::afxdp::bpf_map::ConntrackPublishResult::Written
         );

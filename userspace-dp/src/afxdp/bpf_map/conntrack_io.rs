@@ -389,6 +389,7 @@ pub(crate) fn publish_conntrack_row(
     app_id: u16,
     session_id: u64,
     timeout_secs: u32,
+    state: u8,
 ) -> ConntrackPublishResult {
     #[cfg(test)]
     if target.is_test_map() {
@@ -411,6 +412,7 @@ pub(crate) fn publish_conntrack_row(
                 app_id,
                 session_id,
                 timeout_secs,
+                state,
             ) else {
                 return ConntrackPublishResult::IntentionallySkipped;
             };
@@ -443,6 +445,7 @@ pub(crate) fn publish_conntrack_row(
                 app_id,
                 session_id,
                 timeout_secs,
+                state,
             ) else {
                 return ConntrackPublishResult::IntentionallySkipped;
             };
@@ -737,6 +740,7 @@ fn delete_test_row(key: &SessionKey) -> bool {
 /// caller's zeroed value is untouched, exactly as the pre-boundary seams did.
 #[cfg(test)]
 fn project_test_row_v4(value: &mut BpfSessionValueV4, row: &ConntrackPublishRecord) {
+    value.state = row.state;
     value.timeout = row.timeout_secs;
     value.session_id = row.session_id;
     value.app_id = row.app_id;
@@ -751,6 +755,7 @@ fn project_test_row_v4(value: &mut BpfSessionValueV4, row: &ConntrackPublishReco
 /// V6 counterpart to [`project_test_row_v4`].
 #[cfg(test)]
 fn project_test_row_v6(value: &mut BpfSessionValueV6, row: &ConntrackPublishRecord) {
+    value.state = row.state;
     value.timeout = row.timeout_secs;
     value.session_id = row.session_id;
     value.app_id = row.app_id;
@@ -776,6 +781,7 @@ fn update_test_row(key: &SessionKey, value: ConntrackValueRef<'_>, flags: u64) -
         match value {
             ConntrackValueRef::V4(value) => {
                 let app_changed = row.app_id != value.app_id;
+                row.state = value.state;
                 row.app_id = value.app_id;
                 row.timeout_secs = value.timeout;
                 row.cluster_synced = value.flags & SESS_FLAG_CLUSTER_SYNCED != 0;
@@ -788,6 +794,7 @@ fn update_test_row(key: &SessionKey, value: ConntrackValueRef<'_>, flags: u64) -
             }
             ConntrackValueRef::V6(value) => {
                 let app_changed = row.app_id != value.app_id;
+                row.state = value.state;
                 row.app_id = value.app_id;
                 row.cluster_synced = value.flags & SESS_FLAG_CLUSTER_SYNCED != 0;
                 row.ingress_zone = u32::from(value.ingress_zone);
