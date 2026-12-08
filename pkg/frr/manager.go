@@ -583,18 +583,18 @@ type FullConfig struct {
 	// route (AD 5 or 200) always takes priority when present.
 	ClusterMode bool
 
-	// IfNameResolver resolves an AUTHORED protocol interface reference
-	// (`ge-0/0/1.0`, `reth0.50`) to the kernel netdev name the managed
-	// section must emit (#9405). The daemon wires it to
-	// Config.ResolveKernelIfName — the canonical resolver, which owns the
+	// IfNameResolver resolves an AUTHORED protocol or static-route interface
+	// reference (`ge-0/0/1.0`, `ge-0/0/1.100`, `reth0.50`) to the kernel netdev
+	// name the managed section must emit (#9405, #19366). The daemon wires it
+	// to Config.ResolveKernelIfName — the canonical resolver, which owns the
 	// slash->dash rewrite, the RETH->local-member map, the unit-0 collapse
 	// and the `.<vlan-id>` arm (#5107).
 	//
-	// nil means IDENTITY, which is the pre-#9405 rendering: it keeps every
-	// direct generateProtocols caller and any FullConfig built without a
-	// *config.Config in hand byte-identical. The token belt
-	// (validFRRInterfaceOperand) is applied either way — see
-	// protocol_ifname_9405.go.
+	// For protocols, nil means IDENTITY (keeping direct generateProtocols
+	// callers byte-identical); for static routes, nil falls back to
+	// DeclaredNetdevs, legacy `.0` collapse, RethMap, and LinuxIfName. The
+	// token belt (validFRRInterfaceOperand) is applied either way — see
+	// protocol_ifname_9405.go and config_render.go.
 	IfNameResolver func(string) string
 
 	// PreferredRoutes is the ip-monitoring effective-route overlay
@@ -928,7 +928,7 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 	// 1. Global static routes
 	if len(fc.StaticRoutes) > 0 {
 		for _, sr := range fc.StaticRoutes {
-			b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.ISIS))
+			b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, fc.ISIS))
 		}
 		b.WriteString("!\n")
 	}
@@ -939,7 +939,7 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 	// 3. IPv6 RIB static routes (rib inet6.0)
 	if len(fc.Inet6StaticRoutes) > 0 {
 		for _, sr := range fc.Inet6StaticRoutes {
-			b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.ISIS))
+			b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, fc.ISIS))
 		}
 		b.WriteString("!\n")
 	}
@@ -967,10 +967,10 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 		}
 		if len(inst.StaticRoutes) > 0 || len(inst.Inet6StaticRoutes) > 0 {
 			for _, sr := range inst.StaticRoutes {
-				b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, isis))
+				b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, isis))
 			}
 			for _, sr := range inst.Inet6StaticRoutes {
-				b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, isis))
+				b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, isis))
 			}
 			b.WriteString("!\n")
 		}

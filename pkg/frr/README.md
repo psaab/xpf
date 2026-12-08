@@ -242,11 +242,14 @@ config channels (`configstore.CheckText`, `CompileConfig`,
 green commit, a running FRR, and a dynamic-routing uplink that blackholes with
 no diagnostic anywhere.
 
-Static routes never had this problem — `generateStaticRoute` has carried its own
-RETH map and `.0` strip since #5557/#6795 — and the sibling leaf in the same
-`protocols` container (`router-advertisement`) already resolves through
-`Config.ResolveKernelIfName` in `pkg/daemon`. The protocol stanzas were the
-outlier.
+Static routes had a narrower version of the same defect: `generateStaticRoute`
+historically carried only a RETH map and literal `.0` strip (#5557/#6795),
+leaving Junos unit references such as `ge-0/0/1.0`, `ge-0/0/1.100` (with
+`unit != vlan-id`), and `reth0.100` (with `unit != vlan-id`) slash-broken or
+unmapped. Static-route rendering (`resolveStaticNextHopIfName` in
+`config_render.go`, #19366) now shares `FullConfig.IfNameResolver` alongside
+protocol stanzas (`protocol_ifname_9405.go`) and `router-advertisement`
+(`Config.ResolveKernelIfName` in `pkg/daemon`).
 
 `FullConfig.IfNameResolver` closes it. The daemon's `assembleFRRConfig` wires it
 to `Config.ResolveKernelIfName` — the canonical resolver, which owns the

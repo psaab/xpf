@@ -284,7 +284,7 @@ func clampFRRGenerateRouteDistance(preference int) int {
 	return config.EffectiveGenerateRoutePreference(preference)
 }
 
-func renderStaticRouteWithISISDistanceGuard17735(m *Manager, sr *config.StaticRoute, vrfName string, tableID int, rethMap map[string]string, ipv6NextHopInterfaces map[string]map[string]string, declaredNetdevs map[string]string, isis *config.ISISConfig) string {
+func renderStaticRouteWithISISDistanceGuard17735(m *Manager, sr *config.StaticRoute, vrfName string, tableID int, rethMap map[string]string, ipv6NextHopInterfaces map[string]map[string]string, declaredNetdevs map[string]string, ifNameResolver func(string) string, isis *config.ISISConfig) string {
 	if sr == nil {
 		return ""
 	}
@@ -312,7 +312,7 @@ func renderStaticRouteWithISISDistanceGuard17735(m *Manager, sr *config.StaticRo
 			}
 		}
 	}
-	return m.generateStaticRouteInTable(sr, vrfName, tableID, rethMap, ipv6NextHopInterfaces, declaredNetdevs)
+	return m.generateStaticRouteInTable(sr, vrfName, tableID, rethMap, ipv6NextHopInterfaces, declaredNetdevs, ifNameResolver)
 }
 
 // frrClasslessOperatorPrefixes extracts renderable configured static prefixes
@@ -410,13 +410,149 @@ func dhcpClasslessCoveredByStatic(fc *FullConfig, dr DHCPRoute) string {
 	return ""
 }
 
+// applyStaticRethMap translates a RETH prefix in a static-route interface
+// operand (e.g. "reth0" or "reth0.50") to its local physical member name
+// (e.g. "ge-0-0-2" or "ge-0-0-2.50") while honoring exact-declared dotted
+// interfaces (#8994/#19437).
+//
+// Precedence:
+//  1. Exact match in rethMap (covers bare RETHs like `reth0` / `bond0` and
+//     declared dotted structural RETH owners like `bond0.0`).
+//  2. If ifName is dotted and itself or any longer dotted prefix (e.g.
+//     `bond0.0` in `bond0.0.50`) is present in declaredNetdevs, do NOT split
+//     on the first dot to match a shorter RETH base (`bond0`): if that longest
+//     declared dotted prefix is itself in rethMap, translate that prefix;
+//     otherwise return ifName unchanged.
+//  3. Otherwise split at the first dot and translate rethMap[base] if present.
+func applyStaticRethMap(ifName string, rethMap, declaredNetdevs map[string]string) string {
+	if len(rethMap) == 0 || ifName == "" {
+		return ifName
+	}
+	if phys, ok := rethMap[ifName]; ok {
+		return config.LinuxIfName(phys)
+	}
+	if strings.Contains(ifName, ".") && len(declaredNetdevs) > 0 {
+		if _, ok := declaredNetdevs[ifName]; ok {
+			return ifName
+		}
+		for i := len(ifName) - 1; i > 0; i-- {
+			if ifName[i] != '.' {
+				continue
+			}
+			prefix := ifName[:i]
+			if !strings.Contains(prefix, ".") {
+				break
+			}
+			if _, ok := declaredNetdevs[prefix]; ok {
+				if phys, isReth := rethMap[prefix]; isReth {
+					return config.LinuxIfName(phys) + ifName[i:]
+				}
+				return ifName
+			}
+		}
+	}
+	parts := strings.SplitN(ifName, ".", 2)
+	if phys, ok := rethMap[parts[0]]; ok {
+		phys = config.LinuxIfName(phys)
+		if len(parts) == 2 {
+			return phys + "." + parts[1]
+		}
+		return phys
+	}
+	return ifName
+}
+
+// resolveStaticNextHopIfName resolves a static route's egress interface operand
+// to the Linux kernel device name FRR staticd expects (#19366).
+//
+// Explicit operands (inferred == false) are operator-authored Junos references
+// (for example `ge-0/0/1.0`, `ge-0/0/1.100`, `reth0.100`, declared dotted
+// `eth0.0`/`ge-0/0/5.0`, `st0.0`, `gr-0/0/0.0`, or an undeclared kernel name).
+// When ifNameResolver (Config.ResolveKernelIfName) is wired, it handles Junos
+// unit-to-VLAN translation, unit-0 collapse, RETH member mapping, tunnels, and
+// IRB bridges while preserving declared dotted interfaces and resolver-owned
+// secure tunnels (#9821, #9942).
+//
+// Inferred operands (inferred == true) come from IPv6NextHopInterfaces, which
+// already resolved unit numbers to VLAN IDs via LogicalUnitDeviceKey; they must
+// NOT be re-parsed as Junos unit refs through ifNameResolver (a unit numbered
+// 50 with a different vlan-id would collide with a VLAN-50 suffix), so they
+// take only declared-netdev, legacy `.0`, RETH-map, and slash-to-dash fallback.
+func resolveStaticNextHopIfName(
+	ifName string,
+	inferred bool,
+	ifNameResolver func(string) string,
+	declaredNetdevs map[string]string,
+	rethMap map[string]string,
+) string {
+	if ifName == "" {
+		return ""
+	}
+	if !inferred && ifNameResolver != nil {
+		// #9821/#9942: a dotted declared netdev or resolver-owned secure-tunnel
+		// entry in declaredNetdevs (including dash-spelled aliases such as
+		// `ge-0-0-5.0` alongside `ge-0/0/5`) takes precedence before unit
+		// parsing. Check exact rethMap keys (never splitting dev on ".") so a
+		// declared dotted interface (`bond0.0`) whose prefix matches a RETH
+		// base (`bond0`) is preserved, while a declared dotted structural RETH
+		// owner (`bond0.0 -> ge-0/0/2`, #19437) resolves to its physical member
+		// even when rethMap is nil (standalone CLI apply).
+		if dev, ok := declaredNetdevs[ifName]; ok && strings.Contains(dev, ".") {
+			if phys, isReth := rethMap[dev]; isReth {
+				return config.LinuxIfName(phys)
+			}
+			if phys, isReth := rethMap[ifName]; isReth {
+				return config.LinuxIfName(phys)
+			}
+			baseNoZero := strings.TrimSuffix(dev, ".0")
+			if resolved := ifNameResolver(ifName); resolved != "" &&
+				resolved != dev &&
+				resolved != baseNoZero &&
+				!strings.HasPrefix(resolved, baseNoZero+".") {
+				return config.LinuxIfName(resolved)
+			}
+			return config.LinuxIfName(dev)
+		}
+		if resolved := ifNameResolver(ifName); resolved != "" {
+			ifName = resolved
+		}
+		// When declaredNetdevs is populated, preserve legacy `.0` collapse for
+		// unit-less / unmodeled refs (e.g. `wan0.0` with no unit 0 stanza,
+		// #9942) while keeping declared dotted devices and bound secure tunnels
+		// (e.g. `ge-0-0-5.0`, `eth0.0`, `st0.0`) intact.
+		if declaredNetdevs != nil {
+			if _, isDeclared := declaredNetdevs[ifName]; !isDeclared && strings.HasSuffix(ifName, ".0") {
+				ifName = ifName[:len(ifName)-2]
+			}
+		}
+		// Do NOT re-run applyStaticRethMap here: ifNameResolver
+		// (Config.ResolveKernelIfName) already owns RETH resolution with
+		// #8994/#19437 exact-declared-first precedence, so re-splitting would
+		// corrupt a declared dotted interface (`bond0.0` / `bond0.0.50`) whose
+		// prefix matches a RETH base (`bond0`).
+		return config.LinuxIfName(ifName)
+	}
+
+	// Nil-resolver fallback (direct unit tests) or already VLAN-resolved
+	// inferred IPv6 next-hop interface.
+	if dev, ok := declaredNetdevs[ifName]; ok {
+		ifName = dev
+	} else if strings.HasSuffix(ifName, ".0") {
+		// Strip Junos default unit suffix ".0" (e.g. "wan0.0" -> "wan0")
+		// for FRR kernel names. VLAN suffixes like ".50" in "wan0.50"
+		// are real kernel interface names and must NOT be stripped.
+		ifName = ifName[:len(ifName)-2]
+	}
+	return config.LinuxIfName(applyStaticRethMap(ifName, rethMap, declaredNetdevs))
+}
+
 // generateStaticRoute produces FRR static route commands.
 // Multiple next-hops produce one line each (FRR creates ECMP).
 // Routes with NextTable are handled via ip rule (policy routing), not FRR.
 // declaredNetdevs maps declared interface names (both spellings) to kernel
-// devices (#9821); nil renders legacy behavior.
+// devices (#9821); nil renders fallback behavior without an IfNameResolver.
 func (m *Manager) generateStaticRoute(sr *config.StaticRoute, vrfName string, rethMap map[string]string, ipv6NextHopInterfaces map[string]map[string]string, declaredNetdevs map[string]string) string {
-	return m.generateStaticRouteInTable(sr, vrfName, 0, rethMap, ipv6NextHopInterfaces, declaredNetdevs)
+	return m.generateStaticRouteInTable(sr, vrfName, 0, rethMap, ipv6NextHopInterfaces, declaredNetdevs, nil)
 }
 
 // generateStaticRouteInTable is generateStaticRoute with an optional
@@ -429,9 +565,11 @@ func (m *Manager) generateStaticRoute(sr *config.StaticRoute, vrfName string, re
 // userspace dataplane files under `<ri>.inet.0`). vrfName and tableID
 // are mutually exclusive: FRR only accepts `table` on default-VRF
 // statics, and forwarding instances always render with vrfName == "".
-// declaredNetdevs (nil-safe, nil → legacy) is probed before the `.0`
-// strip: declared names render their kernel device (#9821 #15v3 + D7).
-func (m *Manager) generateStaticRouteInTable(sr *config.StaticRoute, vrfName string, tableID int, rethMap map[string]string, ipv6NextHopInterfaces map[string]map[string]string, declaredNetdevs map[string]string) string {
+// ifNameResolver (Config.ResolveKernelIfName, #19366) resolves explicit
+// Junos unit references (`ge-0/0/1.0`, `ge-0/0/1.100`, `reth0.100`) to
+// kernel device names while declaredNetdevs preserves declared dotted
+// interfaces and bound secure tunnels (#9821, #9942).
+func (m *Manager) generateStaticRouteInTable(sr *config.StaticRoute, vrfName string, tableID int, rethMap map[string]string, ipv6NextHopInterfaces map[string]map[string]string, declaredNetdevs map[string]string, ifNameResolver func(string) string) string {
 	if sr.NextTable != "" {
 		return "" // handled via ip rule in routing package
 	}
@@ -520,38 +658,18 @@ func (m *Manager) generateStaticRouteInTable(sr *config.StaticRoute, vrfName str
 	// One line per next-hop → FRR creates ECMP.
 	var b strings.Builder
 	for _, nh := range sr.NextHops {
-		// #9821/#9942: a declared interface or resolver-owned secure-tunnel
-		// reference renders its kernel device before the generic `.0` strip.
-		// The daemon's assembler feeds secure-tunnel route refs through
-		// Config.SecureTunnelUnitNetdev while the authored bind spelling is
-		// still available; this map probe is the render-side install guard.
-		// For ordinary undeclared interfaces, preserve the legacy unit-zero
-		// collapse below.
+		// #9821/#9942/#19366: resolve explicit next-hop interface references
+		// through IfNameResolver (Config.ResolveKernelIfName) while preserving
+		// declared dotted netdevs and bound secure tunnels; inferred IPv6
+		// logical interfaces bypass unit re-parsing and apply RETH + Linux
+		// naming.
 		ifName := nh.Interface
+		inferred := false
 		if isV6 && ifName == "" && nh.Address != "" {
 			ifName = ipv6NextHopInterfaces[vrfName][nh.Address]
+			inferred = ifName != ""
 		}
-		if dev, ok := declaredNetdevs[ifName]; ok {
-			ifName = dev
-		} else if strings.HasSuffix(ifName, ".0") {
-			// Strip Junos default unit suffix ".0" (e.g. "wan0.0" → "wan0")
-			// for FRR kernel names. VLAN suffixes like ".50" in "wan0.50"
-			// are real kernel interface names and must NOT be stripped.
-			ifName = ifName[:len(ifName)-2]
-		}
-		// Resolve RETH names to physical member names (e.g. "reth0.50" → "ge-0-0-1.50").
-		// FRR needs kernel interface names, not Junos RETH names.
-		if len(rethMap) > 0 && ifName != "" {
-			parts := strings.SplitN(ifName, ".", 2)
-			if phys, ok := rethMap[parts[0]]; ok {
-				phys = config.LinuxIfName(phys)
-				if len(parts) == 2 {
-					ifName = phys + "." + parts[1]
-				} else {
-					ifName = phys
-				}
-			}
-		}
+		ifName = resolveStaticNextHopIfName(ifName, inferred, ifNameResolver, declaredNetdevs, rethMap)
 
 		// #6795: the same belt on the next-hop operands. Address and ifName are
 		// raw strings assembled from config, RETH resolution and a `.vlan`
@@ -872,7 +990,7 @@ func (m *Manager) renderPreferredRoutes(b *strings.Builder, fc *FullConfig) {
 			Preference:  1,
 			NextHops:    []config.NextHopEntry{{Address: entry.NextHop}},
 		}
-		b.WriteString(m.generateStaticRouteInTable(sr, vrfName, tableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs))
+		b.WriteString(m.generateStaticRouteInTable(sr, vrfName, tableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver))
 	}
 	b.WriteString("!\n")
 }

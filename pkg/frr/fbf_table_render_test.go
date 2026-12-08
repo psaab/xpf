@@ -331,7 +331,7 @@ func TestGenerateInterfaceOnlyTunnelRouteInTable12036(t *testing.T) {
 		NextHops:    []config.NextHopEntry{{Interface: "st0.0"}},
 	}
 	got := New().generateStaticRouteInTable(
-		sr, "", 100, nil, nil, map[string]string{"st0.0": "st0.0"})
+		sr, "", 100, nil, nil, map[string]string{"st0.0": "st0.0"}, nil)
 	if want := "ip route 0.0.0.0/0 st0.0 5 table 100\n"; got != want {
 		t.Fatalf("interface-only forwarding-instance route = %q, want %q", got, want)
 	}
@@ -381,7 +381,7 @@ func TestGenerateInlineAndBracedInterfaceOnlyRouteInTable12036(t *testing.T) {
 			t.Fatalf("compiled route %s missing", destination)
 		}
 		got := New().generateStaticRouteInTable(
-			route, "", 100, nil, nil, map[string]string{"st0.0": "st0.0"})
+			route, "", 100, nil, nil, map[string]string{"st0.0": "st0.0"}, nil)
 		want := "ip route " + destination + " st0.0 5 table 100\n"
 		if got != want {
 			t.Errorf("route %s = %q, want %q", destination, got, want)

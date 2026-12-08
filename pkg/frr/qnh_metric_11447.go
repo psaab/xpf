@@ -179,25 +179,22 @@ func buildQNHMetricScope11447(key string, resolveIfName func(string) string, rou
 					continue
 				}
 				entry := qnhMetricRoute11447{destination: destination, metric: nh.Metric, ipv6: dst.Addr().Is6()}
+				if nh.Interface != "" {
+					entry.interfaceName = nh.Interface
+					if resolveIfName != nil {
+						entry.interfaceName = resolveIfName(entry.interfaceName)
+					}
+					if !validFRRInterfaceOperand(entry.interfaceName) {
+						continue
+					}
+				}
 				if nh.Address != "" {
 					gateway, err := netip.ParseAddr(nh.Address)
 					if err != nil || gateway.Is4In6() || gateway.Is6() != entry.ipv6 {
 						continue
 					}
 					entry.nextHop = gateway.String()
-					entry.nextHopList = qnhMetricPrefixListName11447("nh", key+"\x00"+destination+"\x00"+entry.nextHop+"\x00"+nh.Interface)
-				}
-				if nh.Interface != "" {
-					entry.interfaceName = nh.Interface
-					if resolveIfName != nil {
-						entry.interfaceName = resolveIfName(entry.interfaceName)
-					}
-					if strings.HasSuffix(entry.interfaceName, ".0") {
-						entry.interfaceName = strings.TrimSuffix(entry.interfaceName, ".0")
-					}
-					if !validFRRInterfaceOperand(entry.interfaceName) {
-						continue
-					}
+					entry.nextHopList = qnhMetricPrefixListName11447("nh", key+"\x00"+destination+"\x00"+entry.nextHop+"\x00"+entry.interfaceName)
 				}
 				if entry.nextHop == "" && entry.interfaceName == "" {
 					continue
@@ -248,7 +245,12 @@ func buildQNHMetricSet11447(fc *FullConfig, po *config.PolicyOptionsConfig) *qnh
 	if !hasCandidates {
 		return nil
 	}
-	resolveIfName := fc.ifNameResolver()
+	// #19366: reuse the static-route interface resolver so `match interface`
+	// clauses in QNH redistribution route-maps always name the exact same
+	// kernel device as the rendered static route.
+	resolveIfName := func(ref string) string {
+		return resolveStaticNextHopIfName(ref, false, fc.IfNameResolver, fc.DeclaredNetdevs, fc.RethMap)
+	}
 	set := &qnhMetricSet11447{
 		global:    buildQNHMetricScope11447("global", resolveIfName, fc.StaticRoutes, fc.Inet6StaticRoutes),
 		instances: make([]*qnhMetricScope11447, len(fc.Instances)),

@@ -255,7 +255,7 @@ func TestStaticNHTMapCoverageBoundary19083(t *testing.T) {
 	m := &Manager{}
 	var b strings.Builder
 	for _, sr := range append(append([]*config.StaticRoute(nil), fc.StaticRoutes...), fc.Inet6StaticRoutes...) {
-		b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, nil))
+		b.WriteString(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, nil))
 	}
 	lines := map[string]string{}
 	for _, l := range strings.Split(strings.TrimSpace(b.String()), "\n") {

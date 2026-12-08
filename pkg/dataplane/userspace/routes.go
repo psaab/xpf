@@ -397,6 +397,7 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 		addConnectedRoutes(v4Table, "inet", v4Prefixes)
 		addConnectedRoutes(v6Table, "inet6", v6Prefixes)
 	}
+	staticNHIfaces := newStaticNextHopInterfaceIndex19366(cfg, interfaces)
 	// helperRefused selects the partition this call publishes: false for the
 	// ordinary pass below, true for the #12507 pass after applyRouteOverlay.
 	addRoutes := func(table, family string, routes []*config.StaticRoute, instanceName, instanceType string, helperRefused bool) {
@@ -459,13 +460,14 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 			for _, tier := range config.StaticRouteNextHopTiers(route) {
 				nextHops := make([]string, 0, len(tier.NextHops))
 				for _, nh := range tier.NextHops {
+					nhIf := staticNHIfaces.resolve(nh.Interface)
 					switch {
-					case nh.Address != "" && nh.Interface != "":
-						nextHops = append(nextHops, nh.Address+"@"+nh.Interface)
+					case nh.Address != "" && nhIf != "":
+						nextHops = append(nextHops, nh.Address+"@"+nhIf)
 					case nh.Address != "":
 						nextHops = append(nextHops, nh.Address)
-					case nh.Interface != "":
-						nextHops = append(nextHops, "@"+nh.Interface)
+					case nhIf != "":
+						nextHops = append(nextHops, "@"+nhIf)
 					}
 				}
 				if len(nextHops) == 0 {

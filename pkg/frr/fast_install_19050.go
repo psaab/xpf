@@ -130,10 +130,10 @@ func (m *Manager) RenderStaticLines(fc *FullConfig) []string {
 		}
 	}
 	for _, sr := range fc.StaticRoutes {
-		add(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.ISIS))
+		add(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, fc.ISIS))
 	}
 	for _, sr := range fc.Inet6StaticRoutes {
-		add(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.ISIS))
+		add(renderStaticRouteWithISISDistanceGuard17735(m, sr, "", 0, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, fc.ISIS))
 	}
 	for _, inst := range fc.Instances {
 		isis := inst.ISIS
@@ -141,10 +141,10 @@ func (m *Manager) RenderStaticLines(fc *FullConfig) []string {
 			isis = nil
 		}
 		for _, sr := range inst.StaticRoutes {
-			add(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, isis))
+			add(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, isis))
 		}
 		for _, sr := range inst.Inet6StaticRoutes {
-			add(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, isis))
+			add(renderStaticRouteWithISISDistanceGuard17735(m, sr, inst.VRFName, inst.TableID, fc.RethMap, fc.IPv6NextHopInterfaces, fc.DeclaredNetdevs, fc.IfNameResolver, isis))
 		}
 	}
 	return out

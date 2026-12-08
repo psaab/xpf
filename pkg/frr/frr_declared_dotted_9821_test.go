@@ -57,9 +57,10 @@ func TestGenerateStaticRoute_DeclaredDotted_9821(t *testing.T) {
 		{"vlan suffix verbatim", "wan0.50", "ip route 10.99.0.0/16 10.0.0.1 wan0.50 5\n"},
 		// Inferred/undeclared operands miss the map: verbatim, unchanged.
 		{"inferred verbatim", "ge-0-0-9.50", "ip route 10.99.0.0/16 10.0.0.1 ge-0-0-9.50 5\n"},
-		// Junos UNIT refs keep the legacy strip (still slash-broken —
-		// pre-existing, follow-up, NOT fixed here). Characterization pin.
-		{"junos unit ref legacy strip", "ge-0/0/1.0", "ip route 10.99.0.0/16 10.0.0.1 ge-0/0/1 5\n"},
+		// #19366: Junos unit refs now translate `/` to `-` even without an
+		// IfNameResolver (unit-to-vlan mapping runs when IfNameResolver is
+		// wired; see static_nexthop_ifname_19366_test.go).
+		{"junos unit ref kernel name", "ge-0/0/1.0", "ip route 10.99.0.0/16 10.0.0.1 ge-0-0-1 5\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,14 +73,15 @@ func TestGenerateStaticRoute_DeclaredDotted_9821(t *testing.T) {
 
 func TestGenerateStaticRoute_DeclaredNilMapLegacy_9821(t *testing.T) {
 	m := New()
-	// nil map → legacy: the dotted declaration mis-strips (documents the
-	// pre-#9821 behavior the map exists to fix), everything else identical.
+	// nil map → legacy `.0` strip: the dotted declaration mis-strips (documents
+	// why DeclaredNetdevs is required to preserve `.0`), while #19366 still
+	// translates `/` to `-` so FRR never receives a slash-broken device name.
 	cases := []struct {
 		iface string
 		want  string
 	}{
-		{"ge-0/0/5.0", "ip route 10.99.0.0/16 10.0.0.1 ge-0/0/5 5\n"},
-		{"ge-0/0/1", "ip route 10.99.0.0/16 10.0.0.1 ge-0/0/1 5\n"},
+		{"ge-0/0/5.0", "ip route 10.99.0.0/16 10.0.0.1 ge-0-0-5 5\n"},
+		{"ge-0/0/1", "ip route 10.99.0.0/16 10.0.0.1 ge-0-0-1 5\n"},
 		{"wan0.0", "ip route 10.99.0.0/16 10.0.0.1 wan0 5\n"},
 		{"wan0.50", "ip route 10.99.0.0/16 10.0.0.1 wan0.50 5\n"},
 	}

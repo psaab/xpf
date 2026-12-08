@@ -11,11 +11,10 @@
 // then writes a stanza no IGP can ever attach to. A dynamic-routing uplink
 // blackholes on a green commit with no diagnostic anywhere.
 //
-// Static routes never had this problem because generateStaticRoute has carried
-// its own RETH map + `.0` strip since #5557/#6795. The protocol stanzas were
-// the outlier, and the sibling leaf in the same `protocols` container
-// (router-advertisement) already resolves via ResolveKernelIfName in
-// pkg/daemon.
+// Static routes also resolve explicit next-hop interfaces through
+// FullConfig.IfNameResolver (#19366) in config_render.go (with DeclaredNetdevs
+// and RETH fallback for nil-resolver unit tests), matching protocol stanzas
+// and router-advertisement (`ResolveKernelIfName` in pkg/daemon).
 //
 // TWO transforms are applied here, in this order:
 //

@@ -25,7 +25,7 @@ func TestStaticFamilyBeltDropsRouteWithCrossFamilyMember_9820(t *testing.T) {
 	out := m.generateStaticRouteInTable(staticRoute9820("2001:db8::/32",
 		config.NextHopEntry{Address: "192.0.2.1"},
 		config.NextHopEntry{Address: "2001:db8::1"},
-	), "", 0, nil, nil, nil)
+	), "", 0, nil, nil, nil, nil)
 	if strings.TrimSpace(out) != "" {
 		t.Fatalf("route with a cross-family member must be omitted entirely, got:\n%s", out)
 	}
@@ -35,7 +35,7 @@ func TestStaticFamilyBeltAllBadRendersNothing_9820(t *testing.T) {
 	m := &Manager{}
 	out := m.generateStaticRouteInTable(staticRoute9820("2001:db8::/32",
 		config.NextHopEntry{Address: "192.0.2.1", Interface: "ge-0/0/1.0"},
-	), "", 0, nil, nil, nil)
+	), "", 0, nil, nil, nil, nil)
 	if strings.TrimSpace(out) != "" {
 		t.Fatalf("all-omitted route must render nothing, got:\n%s", out)
 	}
@@ -58,7 +58,7 @@ func TestStaticFamilyBeltOmitsEitherCrossFamilyDirection11421(t *testing.T) {
 			config.NextHopEntry{Address: "192.0.2.1"})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := m.generateStaticRouteInTable(tc.sr, "", 0, nil, nil, nil); strings.TrimSpace(got) != "" {
+			if got := m.generateStaticRouteInTable(tc.sr, "", 0, nil, nil, nil, nil); strings.TrimSpace(got) != "" {
 				t.Fatalf("cross-family next-hop must render nothing, got:\n%s", got)
 			}
 		})
@@ -80,13 +80,13 @@ func TestStaticFamilyBeltKeptFormsByteIdentical_9820(t *testing.T) {
 			"ipv6 route 2001:db8::/32 ::ffff:192.0.2.1 5\n"},
 		{"v6-interface-only", staticRoute9820("2001:db8::/32",
 			config.NextHopEntry{Interface: "ge-0/0/1.0"}),
-			"ipv6 route 2001:db8::/32 ge-0/0/1 5\n"},
+			"ipv6 route 2001:db8::/32 ge-0-0-1 5\n"},
 		{"v6-via-v6-iface", staticRoute9820("2001:db8::/32",
 			config.NextHopEntry{Address: "2001:db8::1", Interface: "ge-0/0/1.0"}),
-			"ipv6 route 2001:db8::/32 2001:db8::1 ge-0/0/1 5\n"},
+			"ipv6 route 2001:db8::/32 2001:db8::1 ge-0-0-1 5\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := m.generateStaticRouteInTable(tc.sr, "", 0, nil, nil, nil); got != tc.want {
+			if got := m.generateStaticRouteInTable(tc.sr, "", 0, nil, nil, nil, nil); got != tc.want {
 				t.Fatalf("render = %q, want %q", got, tc.want)
 			}
 		})
@@ -120,7 +120,7 @@ func TestStaticFamilyBeltKeepsNegativeRouteWithUnusedCrossFamilyGateway11421(t *
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := m.generateStaticRouteInTable(tc.sr, "", 0, nil, nil, nil); got != tc.want {
+			if got := m.generateStaticRouteInTable(tc.sr, "", 0, nil, nil, nil, nil); got != tc.want {
 				t.Fatalf("negative route with an unused cross-family gateway = %q, want %q", got, tc.want)
 			}
 		})
@@ -134,7 +134,7 @@ func TestStaticFamilyBeltAtFormsShapeDropped_9820(t *testing.T) {
 	m := &Manager{}
 	out := m.generateStaticRouteInTable(staticRoute9820("2001:db8::/32",
 		config.NextHopEntry{Address: "2001:db8::1@eth0"},
-	), "", 0, nil, nil, nil)
+	), "", 0, nil, nil, nil, nil)
 	if strings.TrimSpace(out) != "" {
 		t.Fatalf("raw @-form must stay shape-dropped, got:\n%s", out)
 	}
