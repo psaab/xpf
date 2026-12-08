@@ -67,7 +67,7 @@ func TestProcessRawEventResolvesWideStableZoneIDs19248(t *testing.T) {
 	er.SetZoneNames(config.SyslogZoneNames(cfg))
 	er.SetPolicyNames(map[uint32]string{42: "allow-web"})
 
-	slogBuf := captureInfoLogs(t)
+	slogBuf := captureDebugLogs(t)
 	var cbRec EventRecord
 	er.AddCallback(func(rec EventRecord, _ []byte) {
 		cbRec = rec

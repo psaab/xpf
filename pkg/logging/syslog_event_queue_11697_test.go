@@ -88,7 +88,10 @@ func TestEventReaderSyslogQueueRetirementCountsPending11697(t *testing.T) {
 func TestEventReaderSlogSyslogDoesNotBlock11697(t *testing.T) {
 	conn := newStalledSyslogEventConn11697()
 	client := NewSyslogClientWithConn(conn, "tcp")
-	handler := NewSyslogSlogHandler(slog.NewTextHandler(io.Discard, nil))
+	// #19376: per-event "firewall event" slog lines emit at LevelDebug;
+	// enable Debug here to verify the async writer queue stays non-blocking
+	// when Debug logging is active.
+	handler := NewSyslogSlogHandler(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	handler.SetClients([]*SyslogClient{client})
 	withSlogDefault(t, handler)
 	t.Cleanup(handler.Close)

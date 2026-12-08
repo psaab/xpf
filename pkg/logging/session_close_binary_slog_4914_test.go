@@ -55,7 +55,7 @@ func TestSessionCloseParity_PolicyIDAndActionAcrossSinks(t *testing.T) {
 	data[rawEventLogSyslogOffset] = 1 // #2508 per-policy gate: DO log this close
 	binary.LittleEndian.PutUint32(data[rawEventPolicyCloseOffset:rawEventPolicyCloseOffset+4], admittingPolicy)
 
-	buf := captureInfoLogs(t)
+	buf := captureDebugLogs(t)
 
 	reader := NewEventReader(nil, NewEventBuffer(16))
 	reader.SetPolicyNames(map[uint32]string{admittingPolicy: policyName})

@@ -949,6 +949,10 @@ func mapRawEvent(evt *rawEvent, data []byte, policyDenyStamped bool) EventRecord
 	return rec
 }
 
+// logEvent decodes one validated RT_FLOW wire frame, enriches it with live
+// names and sequence numbers, and fans it out to EventBuffer, registered
+// callbacks, Debug-only diagnostic slog (#19376), security-log syslog
+// clients, and event-mode local writers.
 func (er *EventReader) logEvent(data []byte) {
 	var evt rawEvent
 	if !parseRawEvent(data, &evt) {
@@ -1069,76 +1073,24 @@ func (er *EventReader) logEvent(data []byte) {
 	}
 
 	// #14612: decide the #6859 filter-term gate BEFORE emitting the slog
-	// line. The gate originally sat only at the stream fan-out below, so
-	// the daemon "firewall event" line — forwarded by SyslogSlogHandler
-	// to the `system syslog host` clients — leaked a `then log`-only
-	// FILTER_LOG hit to that second sink. The decision is the same
-	// allows(RuleID, TermID) call; only its placement relative to the
-	// slog emission changes. The local (base-handler) copy is kept: the
-	// suppress marker withholds only the handler's remote forwarding.
+	// line so the suppress-system-syslog marker withholds remote forwarding
+	// to `system syslog host` clients for `then log`-only FILTER_LOG hits
+	// when Debug logging is enabled.
 	filterLogSyslogAllowed := evt.EventType != eventTypeFilterLog ||
 		er.filterSyslogRoute.allowsAtGeneration(rec.RuleID, rec.TermID, filterGeneration, filterGenerationStamped)
-	slogInfo := eventReaderSlogInfo
-	if !filterLogSyslogAllowed {
-		slogInfo = eventReaderSlogInfoSuppressSystemSyslog
-	}
 
-	// Log to slog (existing behavior) — use resolved zone names
-	inZone := rec.InZoneName
-	if inZone == "" {
-		inZone = fmt.Sprintf("%d", evt.IngressZone)
-	}
-	outZone := rec.OutZoneName
-	if outZone == "" {
-		outZone = fmt.Sprintf("%d", evt.EgressZone)
-	}
-	if evt.EventType == eventTypeSessionClose {
-		// #4796: on a SESSION_CLOSE, evt.PolicyID was zeroed above (#2853
-		// repurposes the [44:48] slot for the created-subsec-nanos) and only
-		// rec.PolicyID is repopulated from the trailing [136:140] admitting-
-		// policy slot (#3056). Logging evt.PolicyID here always emitted
-		// policy_id=0 for every session close. rec.PolicyID is the same field
-		// PolicyName resolution and the RT_FLOW_SESSION_CLOSE record already
-		// use, so this keeps the slog line consistent with them.
-		//
-		// #4914: OMIT action on a close. The wire action byte is intentionally
-		// 0 for a session close, so actionName(evt.Action) renders "deny" —
-		// logging it here classified every normal termination as a drop and
-		// drove false drop alerts / broken correlation. The standard and
-		// structured RT_FLOW_SESSION_CLOSE lines already omit action (#2513);
-		// this generic slog branch was the residual sink still emitting it.
-		// Carry the close reason instead, which is what the structured line
-		// surfaces.
-		slogInfo("firewall event",
-			"type", eventName,
-			"src", srcStr,
-			"dst", dstStr,
-			"proto", protoStr,
-			"policy_id", rec.PolicyID,
-			"reason", rec.CloseReason,
-			"ingress_zone", inZone,
-			"egress_zone", outZone,
-			"session_packets", rec.SessionPkts,
-			"session_bytes", rec.SessionBytes)
-	} else if evt.EventType == eventTypeScreenDrop {
-		slogInfo("firewall event",
-			"type", eventName,
-			"screen_check", rec.ScreenCheck,
-			"src", srcStr,
-			"dst", dstStr,
-			"proto", protoStr,
-			"action", actionStr,
-			"ingress_zone", inZone)
-	} else {
-		slogInfo("firewall event",
-			"type", eventName,
-			"src", srcStr,
-			"dst", dstStr,
-			"proto", protoStr,
-			"action", actionStr,
-			"policy_id", evt.PolicyID,
-			"ingress_zone", inZone,
-			"egress_zone", outZone)
+	// #19376: dataplane firewall events already fan out to EventBuffer,
+	// callbacks, security log stream clients, and local event-mode writers.
+	// Emitting one slog.Info line per event synchronously on the shared
+	// EventStream reader goroutine drove ~1000 lines/s to stderr/journald
+	// (risking journald rate-limit suppression of real daemon WARN/ERROR
+	// logs and blocking HA session deltas on base-handler I/O) and flooded
+	// `system syslog host` queues (plus per-event runtime.Stack via
+	// fromSyslogWriter). Emit only at slog.LevelDebug and skip all
+	// formatting and dispatch when Debug is not enabled.
+	logCtx := eventReaderSlogContextFor(!filterLogSyslogAllowed)
+	if logger := slog.Default(); logger.Enabled(logCtx, slog.LevelDebug) {
+		logFirewallEventDebug(logger, logCtx, &evt, &rec, eventName, srcStr, dstStr, protoStr, actionStr)
 	}
 
 	// Forward to syslog clients. #6859: a FILTER_LOG event reaches them only if
@@ -1253,6 +1205,64 @@ func (er *EventReader) logEvent(data []byte) {
 			}
 		}
 	}
+}
+
+// logFirewallEventDebug emits the per-event diagnostic "firewall event" slog
+// record at slog.LevelDebug (#19376). Callers must check logger.Enabled(ctx,
+// slog.LevelDebug) first so the EventStream reader avoids zone-fallback
+// formatting and attribute allocation at default LevelInfo.
+func logFirewallEventDebug(
+	logger *slog.Logger,
+	ctx context.Context,
+	evt *rawEvent,
+	rec *EventRecord,
+	eventName, srcStr, dstStr, protoStr, actionStr string,
+) {
+	inZone := rec.InZoneName
+	if inZone == "" {
+		inZone = fmt.Sprintf("%d", evt.IngressZone)
+	}
+	outZone := rec.OutZoneName
+	if outZone == "" {
+		outZone = fmt.Sprintf("%d", evt.EgressZone)
+	}
+	if evt.EventType == eventTypeSessionClose {
+		// #4796: rec.PolicyID carries the admitting policy from [136:140]
+		// (#3056); evt.PolicyID was zeroed (#2853). #4914: omit action on
+		// a close (wire byte 0 renders "deny") and carry CloseReason.
+		logger.LogAttrs(ctx, slog.LevelDebug, "firewall event",
+			slog.String("type", eventName),
+			slog.String("src", srcStr),
+			slog.String("dst", dstStr),
+			slog.String("proto", protoStr),
+			slog.Uint64("policy_id", uint64(rec.PolicyID)),
+			slog.String("reason", rec.CloseReason),
+			slog.String("ingress_zone", inZone),
+			slog.String("egress_zone", outZone),
+			slog.Uint64("session_packets", rec.SessionPkts),
+			slog.Uint64("session_bytes", rec.SessionBytes))
+		return
+	}
+	if evt.EventType == eventTypeScreenDrop {
+		logger.LogAttrs(ctx, slog.LevelDebug, "firewall event",
+			slog.String("type", eventName),
+			slog.String("screen_check", rec.ScreenCheck),
+			slog.String("src", srcStr),
+			slog.String("dst", dstStr),
+			slog.String("proto", protoStr),
+			slog.String("action", actionStr),
+			slog.String("ingress_zone", inZone))
+		return
+	}
+	logger.LogAttrs(ctx, slog.LevelDebug, "firewall event",
+		slog.String("type", eventName),
+		slog.String("src", srcStr),
+		slog.String("dst", dstStr),
+		slog.String("proto", protoStr),
+		slog.String("action", actionStr),
+		slog.Uint64("policy_id", uint64(evt.PolicyID)),
+		slog.String("ingress_zone", inZone),
+		slog.String("egress_zone", outZone))
 }
 
 // DecodeRawEventRecord decodes the fixed RT_FLOW event wire shape

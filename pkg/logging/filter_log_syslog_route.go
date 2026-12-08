@@ -28,13 +28,15 @@ import "sync"
 // writers. xpf has no `show firewall log`; `show security log` reads that buffer
 // and still shows a suppressed hit.
 //
-// #14612: there are TWO remote sinks, not one. The gate above covers the
-// EventReader's stream clients; the daemon "firewall event" slog line is a
-// second sink, forwarded by SyslogSlogHandler to the `system syslog host`
+// #14612 / #19376: there are TWO remote sinks when Debug logging is active,
+// not one. The gate above covers the EventReader's stream clients; the daemon
+// "firewall event" slog line (gated behind slog.LevelDebug since #19376) is a
+// second sink when forwarded by SyslogSlogHandler to `system syslog host`
 // clients. logEvent therefore computes the same allows() decision BEFORE
 // emitting that line and marks a gated FILTER_LOG record
 // suppress-system-syslog, so the handler withholds its remote copy while
-// the local (base-handler) copy and the buffer entry are unchanged.
+// the local (base-handler) copy (when Debug is enabled) and the buffer entry
+// are unchanged.
 //
 // #16775: the positional ids are generation-bound. The dataplane publish
 // (daemon_apply steps 1.9-2.7) precedes the apply-tail install (step

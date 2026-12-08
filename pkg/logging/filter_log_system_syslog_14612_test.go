@@ -63,7 +63,10 @@ func systemCollector14612(t *testing.T) (reader *EventReader, buffer *EventBuffe
 	systemClient.MinSeverity = 0
 	t.Cleanup(func() { systemClient.Close() })
 
-	handler = NewSyslogSlogHandler(slog.NewTextHandler(io.Discard, nil))
+	// #19376: per-event "firewall event" slog lines emit at LevelDebug so
+	// default production Info logging never emits them; enable Debug here to
+	// exercise the #14612 suppress-system-syslog gate when Debug is active.
+	handler = NewSyslogSlogHandler(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	handler.SetClients([]*SyslogClient{systemClient})
 	t.Cleanup(handler.Close)
 	withSlogDefault(t, handler)

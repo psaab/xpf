@@ -17,14 +17,15 @@ import (
 // recorded policy_id=0 -- even though the RT_FLOW_SESSION_CLOSE record and
 // the resolved policy name both correctly used rec.PolicyID.
 //
-// captureInfoLogs redirects slog to a buffer at Info level for the test's
-// lifetime and returns the buffer (mirrors captureWarnLogs in
-// pkg/configstore/plaintext_downgrade_warn_4579_test.go).
-func captureInfoLogs(t *testing.T) *bytes.Buffer {
+// captureDebugLogs redirects slog to a buffer at Debug level for the test's
+// lifetime and returns the buffer (#19376 moved per-event "firewall event"
+// slog records from LevelInfo to LevelDebug so default production Info
+// logging never emits them).
+func captureDebugLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(old) })
 	return &buf
 }
@@ -48,7 +49,7 @@ func rawSessionCloseFrame(admittingPolicyID uint32) []byte {
 }
 
 func TestSessionCloseSlogLine_CarriesAdmittingPolicyID(t *testing.T) {
-	buf := captureInfoLogs(t)
+	buf := captureDebugLogs(t)
 
 	reader := NewEventReader(nil, NewEventBuffer(16))
 	if ok := reader.ProcessRawEvent(rawSessionCloseFrame(42)); !ok {

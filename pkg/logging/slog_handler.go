@@ -13,26 +13,20 @@ type eventReaderSlogContextKey struct{}
 
 var eventReaderSlogContext = context.WithValue(context.Background(), eventReaderSlogContextKey{}, true)
 
-// eventReaderSlogInfo marks firewall event logs from the EventReader; their
-// remote syslog copies use the same bounded per-client writer as every other
-// slog record (#16083).
-func eventReaderSlogInfo(message string, args ...any) {
-	slog.Default().Log(eventReaderSlogContext, slog.LevelInfo, message, args...)
-}
-
 type suppressSystemSyslogContextKey struct{}
 
 var suppressSystemSyslogContext = context.WithValue(eventReaderSlogContext, suppressSystemSyslogContextKey{}, true)
 
-// eventReaderSlogInfoSuppressSystemSyslog is eventReaderSlogInfo for a
-// record whose copy must NOT be forwarded to the `system syslog host`
-// clients (#14612). The record still reaches the wrapped base handler
-// (stderr / local log) unconditionally; only SyslogSlogHandler's remote
-// forwarding is withheld. Used for a FILTER_LOG event whose term carried
-// `then log` without `then syslog` — the #6859 gate covered the
-// EventReader's stream clients but not this slog sink.
-func eventReaderSlogInfoSuppressSystemSyslog(message string, args ...any) {
-	slog.Default().Log(suppressSystemSyslogContext, slog.LevelInfo, message, args...)
+// eventReaderSlogContextFor returns the slog context for a per-event
+// EventReader diagnostic record (#14612, #19376). When suppressSystemSyslog
+// is true (a `then log`-only FILTER_LOG hit), SyslogSlogHandler still writes
+// the record to its wrapped base handler when Debug logging is enabled while
+// withholding remote forwarding to `system syslog host` clients.
+func eventReaderSlogContextFor(suppressSystemSyslog bool) context.Context {
+	if suppressSystemSyslog {
+		return suppressSystemSyslogContext
+	}
+	return eventReaderSlogContext
 }
 
 func isSuppressSystemSyslogContext(ctx context.Context) bool {

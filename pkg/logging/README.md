@@ -265,16 +265,17 @@ Only FILTER_LOG is gated. Session/policy/screen events have no per-term spelling
 to honour, and suppressing them would be a logging outage dressed as a parity
 fix.
 
-**The system-syslog sink is gated too (#14612).** #6859 covered only the
-EventReader's stream clients above. The daemon "firewall event" slog line is
-emitted before that fan-out and is forwarded by `SyslogSlogHandler` to the
-`system syslog host` clients, so a `then log`-only hit still left the box
-that way. `logEvent` now computes the same `allows(RuleID, TermID)` decision
-before the slog line and marks a gated FILTER_LOG record
-suppress-system-syslog: the handler still writes it to the local base
-handler but withholds the remote copy. `then syslog` hits, non-FILTER_LOG
-events, ordinary daemon records, and the unwired (nil-map) case are
-unchanged on both sinks. Coverage: `filter_log_system_syslog_14612_test.go`
+**The system-syslog sink is gated too (#14612, #19376).** #6859 covered only
+the EventReader's stream clients above. The daemon "firewall event" slog line
+(emitted only at `slog.LevelDebug` since #19376) is forwarded by
+`SyslogSlogHandler` to `system syslog host` clients whose severity threshold
+accepts `SyslogDebug` (e.g. `any any` / `any debug`) when Debug logging is
+enabled. `logEvent` computes the same `allows(RuleID, TermID)` decision before
+that debug emission and marks a gated FILTER_LOG record
+suppress-system-syslog: the handler still writes it to the local base handler
+under Debug while withholding the remote copy. `then syslog` hits,
+non-FILTER_LOG events, ordinary daemon records, and the unwired (nil-map) case
+are unchanged on both sinks. Coverage: `filter_log_system_syslog_14612_test.go`
 wires distinct stream and system collectors, mirroring the daemon.
 
 The behaviour change is announced at commit by a `pkg/config` advisory naming
@@ -1426,3 +1427,38 @@ Notes that are easy to get wrong:
   The trap worker is single and serial, so one backpressured target
   head-of-line-blocks traps to every healthy target, and `Stop()` waits
   on `trapWG`.
+
+## Per-event `"firewall event"` slog is Debug-only (#19376)
+
+`EventReader.logEvent` previously called `slog.LevelInfo` (`"firewall event"`)
+synchronously for every logged dataplane event (`POLICY_DENY`, `SCREEN_DROP`,
+`FILTER_LOG`, `SESSION_OPEN`, `SESSION_CLOSE`) on the shared userspace
+EventStream reader goroutine — the same goroutine that processes HA session
+deltas, ISSU drain, and full-resync. At default production `slog.LevelInfo`:
+
+- Every dataplane event wrote synchronously to `SyslogSlogHandler.base`
+  (`os.Stderr` → journald), where a remote sender hitting default-deny or
+  screens drove ~1000 lines/s — risking journald rate-limit suppression of
+  real daemon `WARN`/`ERROR` logs and blocking HA session deltas on base
+  handler I/O.
+- Whenever `system syslog host` clients were configured, each event also ran
+  `fromSyslogWriter()` (`runtime.Stack`) and pushed into each system client's
+  128-deep queue shared with real daemon `WARN`/`ERROR` records.
+
+Dataplane firewall events already have dedicated non-blocking sinks:
+`EventBuffer` (`show security log`, SSE, CLI `monitor`), registered callbacks
+(NetFlow/IPFIX, FlowTrace, `SessionAggregator`), `security log stream`
+clients (async bounded per-client queue), and event-mode `LocalLogWriter`
+(async bounded audit writer).
+
+`EventReader.logEvent` now guards `"firewall event"` behind
+`logger.Enabled(logCtx, slog.LevelDebug)` and emits via `logFirewallEventDebug`
+at `slog.LevelDebug` (matching the logging rules above). At default
+`slog.LevelInfo`, zero `"firewall event"` writes reach the base slog handler
+or `system syslog host`, zone-fallback formatting and attribute allocation are
+skipped, `fromSyslogWriter()` is never called on dataplane events, and a
+stalled base handler cannot block `ProcessRawEvent`. When `--debug` is
+explicitly enabled, `"firewall event"` records emit at `slog.LevelDebug`
+(`SyslogDebug`), preserving `#4796`/`#4914` close fields and `#14612`
+`then log` suppression for `system syslog host` collectors that accept debug.
+Coverage: `eventreader_nonblocking_19376_test.go`.
