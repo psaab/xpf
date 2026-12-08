@@ -405,6 +405,12 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 			if serr := clusterSyncEndpointCommitPreflight(d.activeTransport(), cand); serr != nil {
 				return serr
 			}
+			// #19348: refuse a commit whose accepted control-link key set drops
+			// the key the live peer is still signing with (premature finalize or
+			// step-3 without re-staging the old key).
+			if kerr := clusterControlKeyAcceptCommitPreflight(d.cluster, cand); kerr != nil {
+				return kerr
+			}
 			// #6650: refuse a config the cluster PEER cannot represent, before
 			// the store promotes anything. Ordered last among the cluster
 			// preflights: the topology/identity gates above decide whether this
@@ -1210,6 +1216,10 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 			if serr := clusterSyncEndpointCommitPreflight(d.activeTransport(), cand); serr != nil {
 				return serr
 			}
+			// #19348: same live-peer accepted-key interlock as commitAndApply.
+			if kerr := clusterControlKeyAcceptCommitPreflight(d.cluster, cand); kerr != nil {
+				return kerr
+			}
 			// #10782: commit-confirmed must enforce the same #6650 peer
 			// representability gate as a plain commit. Otherwise the candidate
 			// is promoted and pushed to a pre-v4 peer that lenient-compiles a
@@ -1275,6 +1285,13 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 			if !rollbackFirst && !failClosedBootstrapNilTarget && !(d.inBootstrap() && d.bootstrapFromRefusedRollback.Load()) {
 				if rerr := rollbackTargetAppliablePreflight(rollbackTarget, d.feedSnapshotsForConfig(rollbackTarget)); rerr != nil {
 					return rerr
+				}
+				// #19348: a confirmed-commit timeout restores rollbackTarget
+				// unconditionally; refuse arming (including nested arms whose
+				// retained rollbackTarget predates a peer key rotation) if
+				// rollbackTarget drops the live peer's current signing key.
+				if rkerr := clusterControlKeyAcceptCommitPreflight(d.cluster, rollbackTarget); rkerr != nil {
+					return fmt.Errorf("commit confirmed rollback target rejected: %w", rkerr)
 				}
 			}
 			return d.deviceMapCommitPreflight(cand, targetForPreflight)

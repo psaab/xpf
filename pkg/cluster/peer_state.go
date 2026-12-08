@@ -62,20 +62,53 @@ func (m *Manager) HeartbeatPeerAuthSeen() bool {
 // holds an accepted PSK from an authenticated session-sync handshake (#16859).
 // The same sticky signal is used by the fabric gRPC downgrade guard whether
 // it arrives on heartbeat or session sync. When supplied, matchedPSK also
-// feeds the #6630 rotation observation: session sync passes a matched key only
-// where the peer's signing choice is identified (the responder role); an
-// initiator-side proof that the peer accepts its PSK leaves that observation
-// unchanged (#17891). matchedPSK is the raw PSK (never logged); only the
-// derived controlLinkKeyID is stored, exactly as heartbeat admission stores
-// it. A nil/empty key keeps the peer-signing observation unknown.
+// feeds the #6630 rotation observation and #19348 live fabric-sync key ID:
+// session sync passes a matched key only where the peer's signing choice is
+// identified (the responder role); an initiator-side proof that the peer
+// accepts its PSK leaves peerControlKeyID unchanged (#17891) and clears
+// syncPeerControlKeyID so an older responder observation from a prior key
+// epoch (e.g. connect-responder under A followed by initiator-side in-place
+// rekey to B) never traps fabric-transport Step-5 finalization (#19348).
+// matchedPSK is the raw PSK (never logged); only the derived controlLinkKeyID
+// is stored, exactly as heartbeat admission stores it.
 func (m *Manager) noteSyncPeerAuthenticated(matchedPSK ...[]byte) {
 	m.heartbeatAuthState().notePeerAuthenticated()
+	var matched []byte
 	for _, k := range matchedPSK {
 		if len(k) > 0 {
-			m.notePeerControlKeyID(controlLinkKeyID(k))
+			matched = k
 			break
 		}
 	}
+	if len(matched) > 0 {
+		id := controlLinkKeyID(matched)
+		if id != "" {
+			m.mu.Lock()
+			if m.peerControlKeyID != id {
+				m.peerControlKeyID = id
+			}
+			m.syncPeerControlKeyID = id
+			m.mu.Unlock()
+		}
+		return
+	}
+	// Initiator-side handshake/upgrade proved the peer accepts our key on the
+	// new epoch, not which key the peer signs with (#17891). Clear any prior
+	// responder-learned syncPeerControlKeyID so fabric-mode commit preflight
+	// does not enforce a stale key from before this rekey or reconnect (#19348).
+	m.mu.Lock()
+	m.syncPeerControlKeyID = ""
+	m.mu.Unlock()
+}
+
+// noteSyncPeerDisconnected clears the connection-scoped fabric-sync peer
+// signing key observation when all session-sync fabrics disconnect (#19348),
+// so a subsequent reconnect (for example as connect-initiator under a new key)
+// never inherits a stale responder key ID from the prior connection.
+func (m *Manager) noteSyncPeerDisconnected() {
+	m.mu.Lock()
+	m.syncPeerControlKeyID = ""
+	m.mu.Unlock()
 }
 
 // PeerNodeID returns the peer's node ID (valid only when PeerAlive is true).

@@ -211,6 +211,14 @@ type syncPeerAuthRecorder interface {
 	noteSyncPeerAuthenticated(matchedPSK ...[]byte)
 }
 
+// syncPeerDisconnectRecorder is an optional capability for auth providers that
+// track connection-scoped peer signing key observations in fabric-transport
+// mode (#19348). Called when all session-sync fabrics disconnect so a prior
+// connection's responder-observed key ID cannot survive across reconnect.
+type syncPeerDisconnectRecorder interface {
+	noteSyncPeerDisconnected()
+}
+
 // recordAuthenticatedPeer records a completed authenticated handshake.
 // matchedPSK, when present, must be a key the peer proved it SIGNS with: on
 // the connect responder the ring key msg1 verified under, and on the #6628
@@ -222,6 +230,17 @@ func (s *SessionSync) recordAuthenticatedPeer(matchedPSK ...[]byte) {
 	if box := s.authProvider.Load(); box != nil && box.p != nil {
 		if recorder, ok := box.p.(syncPeerAuthRecorder); ok {
 			recorder.noteSyncPeerAuthenticated(matchedPSK...)
+		}
+	}
+}
+
+// recordDisconnectedPeer notifies the auth provider that all session-sync
+// connections are down so connection-scoped fabric key observations retire
+// with the disconnected peer incarnation (#19348).
+func (s *SessionSync) recordDisconnectedPeer() {
+	if box := s.authProvider.Load(); box != nil && box.p != nil {
+		if recorder, ok := box.p.(syncPeerDisconnectRecorder); ok {
+			recorder.noteSyncPeerDisconnected()
 		}
 	}
 }

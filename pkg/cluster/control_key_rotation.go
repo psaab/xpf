@@ -200,6 +200,13 @@ func (m *Manager) notePeerControlKeyID(id string) {
 	m.mu.Unlock()
 }
 
+// ControlLinkKeyID derives a short, stable, operator-facing identifier for a
+// control-link key (empty for an absent key). Safe to log and render; never
+// exposes key material (#19348).
+func ControlLinkKeyID(key []byte) string {
+	return controlLinkKeyID(key)
+}
+
 // PeerControlKeyID returns the id of the accepted key the peer's last verified
 // control frame was signed with, or "" if no authenticated frame has been
 // accepted. Safe to render.
@@ -207,6 +214,46 @@ func (m *Manager) PeerControlKeyID() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.peerControlKeyID
+}
+
+// LivePeerControlKeyID returns the derived id of the accepted control-link key
+// the peer was last verified signing with, together with whether the peer is
+// currently live (#19348). Reading both under m.mu avoids a TOCTOU between
+// liveness and the observed key id.
+//
+// In control-link mode, liveness requires both m.peerAlive and an active
+// heartbeat receiver (m.hbReceiver != nil): when a peer times out,
+// handlePeerTimeout clears m.peerAlive while leaving m.peerControlKeyID intact,
+// and when the heartbeat is stopped (StopHeartbeat, failed RestartHeartbeat, or
+// enterBootstrapMode), m.hbReceiver becomes nil with no timeoutLoop left to
+// clear m.peerAlive. Either way a dead or unmonitored peer reports ("", false)
+// and never traps an operator from rotating keys.
+//
+// In explicit fabric-transport mode (where no heartbeat runs and
+// SetSyncTransport("fabric") clears m.peerAlive), liveness requires an active
+// session-sync connection (m.syncStats.IsConnected()) AND a connection-scoped
+// responder-verified key ID (m.syncPeerControlKeyID), which is cleared on full
+// disconnect, SetSyncTransport("fabric"), SetSyncStats replacement, and
+// initiator-side handshakes/upgrades so an unrefreshable stale key from a
+// prior connection or key epoch never traps Step-5 finalization.
+func (m *Manager) LivePeerControlKeyID() (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	m.mu.RLock()
+	hbID := m.peerControlKeyID
+	alive := m.peerAlive && m.hbReceiver != nil
+	fabricMode := m.syncTransport == "fabric"
+	syncID := m.syncPeerControlKeyID
+	syncStats := m.syncStats
+	m.mu.RUnlock()
+	if alive && hbID != "" {
+		return hbID, true
+	}
+	if fabricMode && syncID != "" && syncStats != nil && syncStats.IsConnected() {
+		return syncID, true
+	}
+	return "", false
 }
 
 // ControlLinkKeyIDs returns the id of the key this node SIGNS with and the id

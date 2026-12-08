@@ -3336,6 +3336,28 @@ peer view checked by #9619); a fresh day-0 config has no predecessor to
 violate, and the tolerant load / config-sync ingress still boots a
 mismatched config rather than bricking a node (#1960).
 
+Since #19348 the daemon commit preflight also enforces the **accepted-set**
+direction against the live peer's MAC-verified signing key
+(`clusterControlKeyAcceptCommitPreflight` in
+`pkg/daemon/cluster_psk_rotation_preflight_19348.go`, consulting
+`Manager.LivePeerControlKeyID` on `commit`, `commit confirmed`, and any
+non-first `commit confirmed` rollback target). While the peer is live
+(heartbeat-alive with an active receiver in control-link mode, or
+session-sync connected with a current-epoch responder-verified key ID in
+explicit fabric-transport mode) and observed signing key ID `P`, any
+candidate whose accepted set {`authentication-key`,
+`additional-authentication-key`} omits `P` — including premature finalize
+(`{B,+A} -> {B}`), un-restaged step 3 (`{A,+B} -> {B}`), rollbacks that
+drop the peer's active signing key, and nested `commit confirmed` arms
+whose retained rollback target omits `P` — is refused before promotion
+with `P` named in the error. Once the peer moves to the new key, when
+the peer is unknown or dead (`!PeerAlive()` or stopped heartbeat), or in
+fabric-transport mode after full disconnect, transport switch, or an
+initiator-side handshake/in-place rekey (where Noise_NNpsk0 proves only
+peer acceptance), the preflight abstains so an offline peer or
+unrefreshable stale key never traps key rotation. Peer config-sync
+(`syncAndApply`) and lenient boot load are untouched (#1960).
+
 #### Knowing when it is safe to finalize
 
 ```

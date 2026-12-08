@@ -125,13 +125,16 @@ func (m *Manager) IsSyncBulkPrimed() bool {
 
 // SetSyncTransport records the active sync transport mode ("fabric" or "control-link").
 // A fabric transport has no heartbeat path, so a previous control-link heartbeat
-// cannot keep the peer marked alive after the transport switches to fabric.
+// cannot keep the peer marked alive after the transport switches to fabric, and
+// any prior syncPeerControlKeyID is cleared until the new fabric session-sync
+// connection completes a responder handshake (#19348).
 func (m *Manager) SetSyncTransport(transport string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.syncTransport = transport
 	if transport == "fabric" {
 		m.peerAlive = false
+		m.syncPeerControlKeyID = ""
 	}
 }
 
@@ -149,6 +152,9 @@ func (m *Manager) SyncTransport() string {
 func (m *Manager) SetSyncStats(p SyncStatsProvider) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.syncStats != p {
+		m.syncPeerControlKeyID = ""
+	}
 	m.syncStats = p
 }
 

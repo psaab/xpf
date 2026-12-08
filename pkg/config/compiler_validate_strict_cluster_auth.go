@@ -292,6 +292,11 @@ func validateClusterAuthKeyOverlapStrict(cfg *Config) error {
 // the active config exactly because steps 1/2 staged it. Conversely the
 // candidate's accepted set is irrelevant to the peer's ability to verify
 // THIS node: what the peer must accept is what this node will sign.
+// The reverse direction — refusing a candidate whose accepted set drops the
+// key the LIVE peer is still observed signing with (premature finalize
+// {B,+A} -> {B} or un-restaged step-3 {A,+B} -> {B}) — needs runtime peer
+// observation and is enforced in the daemon commit preflight
+// (clusterControlKeyAcceptCommitPreflight, #19348).
 //
 // Cases that pass, by construction:
 //   - No active cluster config (current == nil, or no cluster stanza, or

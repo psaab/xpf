@@ -1645,6 +1645,10 @@ func (s *SessionSync) handleDisconnect(conn net.Conn) {
 			close(waiter.ch)
 		}
 		s.clockSynced.Store(false)
+		// #19348: retire connection-scoped fabric peer signing key observation
+		// on full sync disconnect so a later reconnect (e.g. as initiator under
+		// a new key) never inherits a stale responder key ID.
+		s.recordDisconnectedPeer()
 		// #17097: the one retirement reset. A full disconnect ends the peer
 		// incarnation: the learned capability triple (#6650/#7147/#7990 —
 		// a retained fence-ack bit would make every confirmed-fence
