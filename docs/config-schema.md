@@ -1692,6 +1692,34 @@ hello window if `passive` is later removed). Per-interface
 that interface, while invalid or keyless per-interface auth continues to fail
 closed (#14399, #14977, #19296).
 
+### `protocols ospf3 ... interface-type` and `protocols isis interface <if> point-to-point` (#19365)
+
+Unit-level `interfaces <if> unit <n> point-to-point` previously rendered only
+OSPFv2 `ip ospf network point-to-point`, leaving OSPFv3 and IS-IS on broadcast
+with no protocol-level leaf. Both global `protocols` and `routing-instances
+<name> protocols` (shared by pointer via `schemaRoutingInstanceProtocols`) now
+declare:
+
+- **`protocols ospf3 area <id> interface <if> interface-type <type>`**: typed
+  via `ValidateOSPFv3InterfaceType` / `CanonicalOSPFv3NetworkType`
+  (`pkg/config/schema_ospf_interface_type_8481.go`), accepting FRR `ospf6d`'s
+  supported set (`broadcast`, `point-to-multipoint`, `point-to-point`) plus
+  Junos aliases (`p2p` -> `point-to-point`, `p2mp` -> `point-to-multipoint`).
+  Unlike OSPFv2, FRR `ospf6d` rejects `non-broadcast` / `nbma`, so strict
+  commit rejects them with a clear diagnostic and tolerant loads drop
+  unresolvable values. Same-area alias fragments participate in `#12186`
+  conflict checks via `OSPFv3InterfaceUnion12186.Merge`. At render time, an
+  explicit `interface-type` (e.g. `broadcast`) overrides unit-level
+  `point-to-point`; otherwise unit-level `point-to-point` emits
+  `ipv6 ospf6 network point-to-point` scoped strictly to enrolled OSPFv3
+  interfaces (#15203).
+- **`protocols isis interface <if> point-to-point`**: boolean flag compiled
+  into `ISISInterface.PointToPoint`. Emits `isis network point-to-point` scoped
+  strictly inside enrolled IS-IS interface blocks (after `ip/ipv6 router isis`)
+  when either `ISISInterface.PointToPoint` or unit-level `point-to-point` is
+  set, omitting loopback devices (`IsLoopbackIngress`) with a warning because
+  FRR `isisd` rejects network-type changes on loopback interfaces.
+
 ### `protocols isis interface <if> level` — the PER-INTERFACE circuit type (#8450)
 
 A different leaf and a different defect from the router-wide one below, in the

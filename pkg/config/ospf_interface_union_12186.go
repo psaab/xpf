@@ -184,6 +184,7 @@ func (u *OSPFv3InterfaceUnion12186) Merge(src *OSPFv3Interface) []string {
 			conflicts = appendOSPFConflict12186(conflicts, "priority")
 		}
 	}
+	conflicts = mergeOSPFString12186(&u.NetworkType, src.NetworkType, "interface-type", conflicts)
 	u.BFD = u.BFD || src.BFD
 	conflicts = mergeOSPFInt12186(&u.BFDInterval, src.BFDInterval, "bfd-liveness-detection minimum-interval", conflicts)
 	conflicts = mergeOSPFInt12186(&u.BFDMultiplier, src.BFDMultiplier, "bfd-liveness-detection multiplier", conflicts)

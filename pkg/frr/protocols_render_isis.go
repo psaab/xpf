@@ -19,9 +19,10 @@ import (
 
 // renderISIS16125 renders the `router isis xpf` stanza and its
 // per-interface blocks into b. Moved verbatim from
-// generateProtocolsCluster15158 (#16125); bfd is the shared BFD
-// accumulator owned by the caller.
-func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, vrfSuffix string, policyOptions *config.PolicyOptionsConfig, clusterMode bool, qnhMetrics *qnhMetricScope11447, bfd *bfdSection) {
+// generateProtocolsCluster15158 (#16125); interfaceP2P carries unit-level
+// point-to-point flags keyed by kernel netdev name (#19365), and bfd is the
+// shared BFD accumulator owned by the caller.
+func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, vrfSuffix string, policyOptions *config.PolicyOptionsConfig, interfaceP2P map[string]bool, clusterMode bool, qnhMetrics *qnhMetricScope11447, bfd *bfdSection) {
 	// #16572: `protocols isis disable` renders nothing at all.
 	if isis != nil && isis.Disable {
 		return
@@ -262,6 +263,20 @@ func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, v
 				// would fail the WHOLE frr-reload (#1880/#2223).
 				if ct, ok := config.CanonicalISISCircuitType(iface.Level); ok && ct != "" {
 					fmt.Fprintf(b, " isis circuit-type %s\n", ct)
+				}
+				// #19365: emit `isis network point-to-point` strictly inside
+				// enrolled IS-IS interface blocks (after `ip/ipv6 router isis`
+				// so the YANG area-tag container exists, #15203). Skip loopback
+				// devices because FRR isisd rejects `isis network point-to-point`
+				// on loopback interfaces ("Cannot change network type on loopback
+				// interface"), which would fail the entire frr-reload.
+				if iface.PointToPoint || interfaceP2P[iface.Name] {
+					if config.IsLoopbackIngress(iface.Name) {
+						slog.Warn("frr: omitting isis network point-to-point on loopback interface; isisd rejects network-type changes on loopback interfaces (#19365)",
+							"interface", sanitizeFRRValue(iface.Name))
+					} else {
+						b.WriteString(" isis network point-to-point\n")
+					}
 				}
 				if iface.Passive {
 					b.WriteString(" isis passive\n")

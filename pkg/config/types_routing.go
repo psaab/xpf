@@ -614,6 +614,7 @@ type OSPFv3Interface struct {
 	// Disable (#16572): `... interface <if> disable` excludes this
 	// interface from OSPFv3; it must never be activated.
 	Disable       bool
+	NetworkType   string // "point-to-point", "broadcast", "point-to-multipoint" (#19365)
 	Cost          int
 	HelloInterval int  // hello-interval in seconds, 0 = ospf6d default (10)
 	DeadInterval  int  // dead-interval in seconds, 0 = ospf6d default (40)
@@ -679,6 +680,7 @@ type ISISInterface struct {
 	// Disable (#16572): `... interface <if> disable` excludes this
 	// interface from IS-IS; it must never be activated.
 	Disable       bool
+	PointToPoint  bool   // point-to-point circuit (`isis network point-to-point`, #19365)
 	Metric        int    // 0 = default; negative marks a malformed parsed value
 	AuthKey       Secret // per-interface authentication key; redacted on marshal (#2053)
 	AuthType      string // "md5" or "simple"

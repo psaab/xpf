@@ -2668,6 +2668,29 @@ form from the same resolved sources (`redistributeEntries`) the other routers us
   removed via `frr-reload`). An explicit per-interface key overrides the
   protocol-level key on that circuit; a broken or keyless per-interface auth
   still fails closed by omitting only that circuit (#14399/#14977/#19296).
+- **Scoped OSPFv3 and IS-IS point-to-point rendering (#19365).** Unit-level
+  `interfaces <if> unit <n> point-to-point` (`FullConfig.InterfacePointToPoint`,
+  keyed by kernel netdev name) previously rendered `ip ospf network
+  point-to-point` for OSPFv2 only in `generateInterfaceSettings`. Emitting
+  `ipv6 ospf6 network` or `isis network` unconditionally there would violate
+  #15203 YANG safety (`isisd` rejects `isis ...` directives without
+  `ip/ipv6 router isis`, and inactive daemons must stay unconfigured). Instead,
+  `buildManagedSection` passes `fc.InterfacePointToPoint` into both global and
+  per-VRF `generateProtocolsSection19329` -> `renderOSPFv316125` and
+  `renderISIS16125`:
+  - **OSPFv3 (`renderOSPFv316125`):** honors explicit `protocols ospf3 area
+    <id> interface <if> interface-type` (`broadcast`, `point-to-multipoint` /
+    `p2mp`, `point-to-point` / `p2p`; FRR `ospf6d` rejects `non-broadcast` /
+    `nbma`), overriding unit-level `point-to-point` when an explicit type such
+    as `broadcast` is configured (matching OSPFv2 #14138). Otherwise emits
+    `ipv6 ospf6 network point-to-point` when `InterfacePointToPoint[ifName]` is
+    true. Tolerant-path invalid values warn and omit.
+  - **IS-IS (`renderISIS16125`):** emits `isis network point-to-point` inside
+    enrolled IS-IS interface blocks (after `ip/ipv6 router isis xpf`) when
+    either `protocols isis interface <if> point-to-point` (`iface.PointToPoint`)
+    or `InterfacePointToPoint[ifName]` is true, skipping loopback devices
+    (`config.IsLoopbackIngress(iface.Name)`) with a warning because FRR `isisd`
+    rejects network-type changes on loopback interfaces.
 - **Junos `loops N` renders as FRR `allowas-in N-1` (#15009).**
   Junos `loops` hides a route when the local AS is detected N or more
   times (allows N-1 occurrences; `loops 1` is the default 0-allowed

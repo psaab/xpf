@@ -106,3 +106,65 @@ func newOSPFInterfaceTypeError(raw string) error {
 			"OSPF (#8481)",
 		raw, strings.Join(OSPFNetworkTypes, ", "), raw)
 }
+
+// OSPFv3NetworkTypes is the set of network types FRR ospf6d accepts on
+// `ipv6 ospf6 network <type>` (#19365). Unlike OSPFv2 ospfd, FRR ospf6d does
+// not support `non-broadcast` (`nbma`); accepting it would render a line vtysh
+// rejects and fail the entire managed-section reload.
+var OSPFv3NetworkTypes = []string{
+	"broadcast",
+	"point-to-multipoint",
+	"point-to-point",
+}
+
+// junosOSPFv3InterfaceTypeAliases maps the Junos short spellings of OSPFv3
+// `interface-type` to the canonical FRR ospf6d tokens. `broadcast`,
+// `point-to-multipoint`, and `point-to-point` are already canonical.
+var junosOSPFv3InterfaceTypeAliases = map[string]string{
+	"p2p":  "point-to-point",
+	"p2mp": "point-to-multipoint",
+}
+
+// CanonicalOSPFv3NetworkType resolves an authored OSPFv3 `interface-type`
+// value to the canonical FRR `ipv6 ospf6 network` token, or reports that FRR
+// ospf6d does not accept it (#19365). Shared by the schema validator, compiler,
+// and FRR renderer so accepted and rendered sets cannot drift.
+func CanonicalOSPFv3NetworkType(raw string) (string, bool) {
+	if canon, ok := junosOSPFv3InterfaceTypeAliases[raw]; ok {
+		return canon, true
+	}
+	for _, t := range OSPFv3NetworkTypes {
+		if raw == t {
+			return raw, true
+		}
+	}
+	return "", false
+}
+
+// ValidateOSPFv3InterfaceType is the schema leaf validator for
+// `protocols ospf3 area <id> interface <if> interface-type` (#19365).
+func ValidateOSPFv3InterfaceType(raw string) error {
+	if _, ok := CanonicalOSPFv3NetworkType(raw); ok {
+		return nil
+	}
+	return newOSPFv3InterfaceTypeError(raw)
+}
+
+// newOSPFv3InterfaceTypeError builds the strict-commit rejection for an
+// unsupported OSPFv3 `interface-type` token, naming both FRR and Junos
+// spellings and explaining that ospf6d rejects `non-broadcast`/`nbma`.
+func newOSPFv3InterfaceTypeError(raw string) error {
+	if raw == "nbma" || raw == "non-broadcast" {
+		return fmt.Errorf(
+			"unsupported OSPFv3 interface-type %q: FRR ospf6d does not support "+
+				"NBMA/non-broadcast; expected one of %s (Junos spellings p2p and "+
+				"p2mp are accepted and translated) (#19365)",
+			raw, strings.Join(OSPFv3NetworkTypes, ", "))
+	}
+	return fmt.Errorf(
+		"invalid OSPFv3 interface-type %q: expected one of %s (the Junos "+
+			"spellings p2p and p2mp are accepted and translated). This value "+
+			"is rendered as `ipv6 ospf6 network %s`, and one line vtysh "+
+			"rejects fails the entire managed-section reload (#19365)",
+		raw, strings.Join(OSPFv3NetworkTypes, ", "), raw)
+}

@@ -481,7 +481,14 @@ var schemaProtocols = &schemaNode{desc: "Protocols configuration", children: map
 			"interface": {desc: "Interface", args: 1, valueHint: ValueHintInterfaceName, placeholder: "<interface-name>", children: map[string]*schemaNode{
 				"passive": {desc: "Passive interface", children: nil},
 				// #16572: interface-level shut (OSPFv3Interface.Disable).
-				"disable":             {desc: "Disable OSPFv3 on this interface", children: nil},
+				"disable": {desc: "Disable OSPFv3 on this interface", children: nil},
+				"interface-type": {desc: "Interface type", args: 1, placeholder: "<type>",
+					// #19365: typed against FRR ospf6d's accepted network types
+					// (`broadcast`, `point-to-multipoint`, `point-to-point`) plus
+					// Junos aliases (`p2p`, `p2mp`), mirroring OSPFv2 #8481.
+					valueType: ValueEnumOf, valueDesc: "OSPFv3 network type",
+					valueExamples: OSPFv3NetworkTypes,
+					validator:     ValidateOSPFv3InterfaceType, children: nil},
 				"cost":                {desc: "Interface cost", args: 1, valueType: ValueInteger, placeholder: "<cost>", validator: ValidateInteger(1, 65535), children: nil},
 				"hello-interval":      {desc: "Hello interval (seconds)", args: 1, valueType: ValueInteger, placeholder: "<seconds>", validator: ValidateInteger(1, 65535), children: nil},
 				"dead-interval":       {desc: "Dead interval (seconds)", args: 1, valueType: ValueInteger, placeholder: "<seconds>", validator: ValidateInteger(1, 65535), children: nil},
@@ -736,6 +743,8 @@ var schemaProtocols = &schemaNode{desc: "Protocols configuration", children: map
 				valueType: ValueEnumOf, valueDesc: "IS-IS interface level",
 				valueExamples: ISISCircuitTypeSpellings(), validator: ValidateISISCircuitType, children: nil},
 			"passive": {desc: "Passive interface", children: nil},
+			// #19365: per-interface point-to-point circuit type (`isis network point-to-point`).
+			"point-to-point": {desc: "Point-to-point interface", children: nil},
 			// #16572: interface-level shut (ISISInterface.Disable).
 			"disable": {desc: "Disable IS-IS on this interface", children: nil},
 			// #11823: FRR defaults to wide metrics; its `isis metric` command

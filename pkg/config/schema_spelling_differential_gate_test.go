@@ -647,12 +647,13 @@ var gateValuePairs = []gateValuePair{
 	{"proto", "bgp", "ospf"},
 	// #8481 typed `protocols ospf ... interface <*> interface-type` against the
 	// four network types vtysh accepts, and the compiler now DROPS a value it
-	// cannot resolve rather than passing it to FRR. Without a pair inside that
-	// domain both leaves go inert under every pair above and fall out of
-	// `compared` into `unreachable` — the same shape the `pcp` pair was added
-	// for, and the same remedy: give the gate a valid pair rather than raise a
-	// blind-spot ceiling over a leaf that is genuinely comparable.
-	{"ospfnet", "point-to-point", "broadcast"},
+	// cannot resolve rather than passing it to FRR. #19365 added the matching
+	// OSPFv3 leaf (broadcast, point-to-multipoint, point-to-point) AND added
+	// `point-to-point` as a sibling flag under `protocols isis interface <*>`.
+	// Using `point-to-multipoint` + `broadcast` spans both OSPFv2 and OSPFv3
+	// interface-type domains without colliding with IS-IS's `point-to-point`
+	// sibling keyword inside `expandFlatRun`.
+	{"ospfnet", "point-to-multipoint", "broadcast"},
 	// #9408 typed `protocols ospf reference-bandwidth` as a Junos bandwidth in
 	// BITS PER SECOND and range-gated it to the window FRR's Mbps
 	// `auto-cost reference-bandwidth (1-4294967)` can express. Every pair above

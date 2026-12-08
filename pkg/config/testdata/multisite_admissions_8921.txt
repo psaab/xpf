@@ -104,7 +104,7 @@ interface authentication-type	protocols/isis/interface,protocols/ospf/area/inter
 interface cost	protocols/ospf/area/interface,protocols/ospf3/area/interface,routing-instances/*/protocols/ospf/area/interface,routing-instances/*/protocols/ospf3/area/interface
 interface dead-interval	protocols/ospf/area/interface,protocols/ospf3/area/interface,routing-instances/*/protocols/ospf/area/interface,routing-instances/*/protocols/ospf3/area/interface
 interface hello-interval	protocols/ospf/area/interface,protocols/ospf3/area/interface,routing-instances/*/protocols/ospf/area/interface,routing-instances/*/protocols/ospf3/area/interface
-interface interface-type	protocols/ospf/area/interface,routing-instances/*/protocols/ospf/area/interface
+interface interface-type	protocols/ospf/area/interface,protocols/ospf3/area/interface,routing-instances/*/protocols/ospf/area/interface,routing-instances/*/protocols/ospf3/area/interface
 interface level	protocols/isis/interface,routing-instances/*/protocols/isis/interface
 interface metric	protocols/isis/interface,routing-instances/*/protocols/isis/interface
 interface priority	protocols/ospf/area/interface,protocols/ospf3/area/interface,routing-instances/*/protocols/ospf/area/interface,routing-instances/*/protocols/ospf3/area/interface

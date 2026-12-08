@@ -187,6 +187,59 @@ func TestRenderedRoutingConfigAcceptedByFRR11417(t *testing.T) {
 				" isis password clear vrf-clear\n",
 			},
 		},
+		{
+			name: "OSPFv3 and IS-IS point-to-point unit fallback explicit types and VRF (#19365)",
+			config: FullConfig{
+				InterfacePointToPoint: map[string]bool{
+					"ge-0-0-0":    true,
+					"ge-0-0-1":    true,
+					"ge-0-0-4.40": true,
+					"lo0":         true,
+				},
+				OSPFv3: &config.OSPFv3Config{
+					RouterID: "10.0.0.1",
+					Areas: []*config.OSPFv3Area{{
+						ID: "0.0.0.0",
+						Interfaces: []*config.OSPFv3Interface{
+							{Name: "ge-0-0-0"},
+							{Name: "ge-0-0-1", NetworkType: "broadcast"},
+							{Name: "ge-0-0-2", NetworkType: "point-to-multipoint"},
+						},
+					}},
+				},
+				ISIS: &config.ISISConfig{
+					NET:   "49.0001.0100.0000.0001.00",
+					Level: "level-2",
+					Interfaces: []*config.ISISInterface{
+						{Name: "ge-0-0-0"},
+						{Name: "ge-0-0-3", PointToPoint: true},
+						{Name: "lo0", PointToPoint: true, Passive: true},
+					},
+				},
+				Instances: []InstanceConfig{{
+					Name: "P2PVRF", VRFName: "vrf-P2PVRF", TableID: 104,
+					OSPFv3: &config.OSPFv3Config{
+						RouterID: "10.0.0.2",
+						Areas: []*config.OSPFv3Area{{
+							ID:         "0.0.0.0",
+							Interfaces: []*config.OSPFv3Interface{{Name: "ge-0-0-4.40"}},
+						}},
+					},
+					ISIS: &config.ISISConfig{
+						NET:        "49.0001.0100.0000.0002.00",
+						Level:      "level-1-2",
+						Interfaces: []*config.ISISInterface{{Name: "ge-0-0-4.40"}},
+					},
+				}},
+			},
+			keyword: "router ospf6",
+			mustContain: []string{
+				" ipv6 ospf6 network point-to-point\n",
+				" ipv6 ospf6 network broadcast\n",
+				" ipv6 ospf6 network point-to-multipoint\n",
+				" isis network point-to-point\n",
+			},
+		},
 	}
 	// #16125 / W1.12 (#16206): the per-protocol golden corpus is also
 	// the real-FRR oracle corpus. Each golden fixture that renders a

@@ -269,7 +269,7 @@ Last updated: 2026-02-13
 | **Storm Control** | Broadcast/multicast storm protection | Simple | No |
 | **MACsec** | Layer 2 encryption (802.1AE) | Complex | No |
 | **Primary/Preferred Address** | Interface address selection for sourcing traffic | Simple | Yes — `PrimaryAddress`/`PreferredAddress` parsed, not wired |
-| **Point-to-Point Interfaces** | Unnumbered/point-to-point link config | Simple | Yes — `PointToPoint` parsed, not wired |
+| **Point-to-Point Interfaces** | Unnumbered/point-to-point link config | Simple | No — wired for OSPFv2 (`ip ospf network point-to-point`, #14138), OSPFv3 (`ipv6 ospf6 network <type>`, #19365), and IS-IS (`isis network point-to-point` on non-loopback circuits, #19365), plus protocol-level `ospf3 ... interface-type` and `isis interface ... point-to-point` |
 | **Master Password** | Encrypted password storage with master key | Simple | Yes — `MasterPassword` parsed, not wired |
 | **License Auto-Update** | Automatic license renewal from Juniper | Simple | Yes — `LicenseAutoUpdate` parsed, not wired |
 | **NTP Threshold Action** | Action when NTP offset exceeds threshold | Simple | Yes — `NTPThresholdAction` parsed, not wired |
@@ -287,7 +287,7 @@ These features exist in the xpf parser/AST but have NO runtime effect:
 5. `system.ntp.threshold.action` — NTP action on threshold exceed
 6. `interfaces.*.unit.*.family.inet.address.*.primary` — primary address selection
 7. `interfaces.*.unit.*.family.inet.address.*.preferred` — preferred address selection
-8. `interfaces.*.unit.*.point-to-point` — p2p link type
+8. ~~`interfaces.*.unit.*.point-to-point` — p2p link type~~ (wired for OSPFv2 #14138, OSPFv3 and IS-IS #19365)
 9. `interfaces.*.gigether-options.redundant-parent` — chassis cluster reth
 10. `interfaces.*.fabric-options.member-interfaces` — chassis cluster fabric
 11. `interfaces.*.unit.*.family.inet6.dhcpv6-client.client-ia-type` — DHCPv6 IA types

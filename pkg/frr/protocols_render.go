@@ -175,16 +175,17 @@ func (m *Manager) generateProtocolsWithQNH11447(ospf *config.OSPFConfig, ospfv3 
 // to the deny-tag guard map. Only buildManagedSection passes clusterMode,
 // from fc.ClusterMode; every direct caller keeps the historical render.
 func (m *Manager) generateProtocolsCluster15158(ospf *config.OSPFConfig, ospfv3 *config.OSPFv3Config, bgp *config.BGPConfig, rip *config.RIPConfig, isis *config.ISISConfig, vrfName string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, shared ...*bfdSection) string {
-	return m.generateProtocolsSection19329(ospf, ospfv3, bgp, rip, isis, vrfName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, nil, nil, qnhMetrics, clusterMode, shared...)
+	return m.generateProtocolsSection19329(ospf, ospfv3, bgp, rip, isis, vrfName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, nil, nil, nil, qnhMetrics, clusterMode, shared...)
 }
 
 // generateProtocolsSection19329 is generateProtocolsCluster15158 with the
 // section-wide #15157 carved single/composed export sets threaded into BGP
-// inbound attachment resolution (#19329), so dual-use policies carved in any
-// instance (default or VRF) route inbound attachments to a non-carved BGP
-// import alias. Direct callers via generateProtocolsCluster15158 pass nil,nil
-// and fall back to instance-local carved sets inside renderBGP16125.
-func (m *Manager) generateProtocolsSection19329(ospf *config.OSPFConfig, ospfv3 *config.OSPFv3Config, bgp *config.BGPConfig, rip *config.RIPConfig, isis *config.ISISConfig, vrfName string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault, carvedSingles, carvedComposed map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, shared ...*bfdSection) string {
+// inbound attachment resolution (#19329), and unit-level point-to-point flags
+// (`interfaceP2P`, keyed by kernel netdev name, #19365) threaded into scoped
+// OSPFv3 and IS-IS interface rendering. Direct callers via
+// generateProtocolsCluster15158 pass nil and fall back to instance-local carved
+// sets inside renderBGP16125 and explicit protocol-only p2p settings.
+func (m *Manager) generateProtocolsSection19329(ospf *config.OSPFConfig, ospfv3 *config.OSPFv3Config, bgp *config.BGPConfig, rip *config.RIPConfig, isis *config.ISISConfig, vrfName string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault, carvedSingles, carvedComposed, interfaceP2P map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, shared ...*bfdSection) string {
 	var b strings.Builder
 	var bfd *bfdSection
 	emitLocal := false
@@ -209,7 +210,7 @@ func (m *Manager) generateProtocolsSection19329(ospf *config.OSPFConfig, ospfv3 
 
 	m.renderOSPF16125(&b, ospf, vrfSuffix, ecmpMaxPaths, policyOptions, bgpAcceptDefault, qnhMetrics, clusterMode, bfd)
 
-	m.renderOSPFv316125(&b, ospfv3, vrfSuffix, ecmpMaxPaths, policyOptions, clusterMode, qnhMetrics, bfd)
+	m.renderOSPFv316125(&b, ospfv3, vrfSuffix, ecmpMaxPaths, policyOptions, interfaceP2P, clusterMode, qnhMetrics, bfd)
 
 	// #5518: compute the renderable BGP neighbor set ONCE and drive every
 	// neighbor-referencing render loop from it. A neighbor authored/loaded
@@ -305,7 +306,7 @@ func (m *Manager) generateProtocolsSection19329(ospf *config.OSPFConfig, ospfv3 
 
 	m.renderRIP16125(&b, rip, vrfSuffix, policyOptions, clusterMode, qnhMetrics)
 
-	m.renderISIS16125(&b, isis, vrfSuffix, policyOptions, clusterMode, qnhMetrics, bfd)
+	m.renderISIS16125(&b, isis, vrfSuffix, policyOptions, interfaceP2P, clusterMode, qnhMetrics, bfd)
 
 	accumulateBGPBFDPeers16125(bgp, validNeighbors, vrfName, bfd)
 

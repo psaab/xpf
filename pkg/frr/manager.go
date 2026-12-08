@@ -1091,7 +1091,7 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 		globalMetrics = qnhMetrics.global
 	}
 	if fc.OSPF != nil || fc.OSPFv3 != nil || fc.BGP != nil || fc.RIP != nil || fc.ISIS != nil {
-		b.WriteString(m.generateProtocolsSection19329(rOSPF, rOSPFv3, fc.BGP, rRIP, rISIS, "", ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, globalMetrics, fc.ClusterMode, bfdSec))
+		b.WriteString(m.generateProtocolsSection19329(rOSPF, rOSPFv3, fc.BGP, rRIP, rISIS, "", ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, fc.InterfacePointToPoint, globalMetrics, fc.ClusterMode, bfdSec))
 	}
 
 	// 11. Per-VRF dynamic protocols
@@ -1113,7 +1113,7 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 				inst.BGP,
 				resolveRIPIfNames(resolveIfName, inst.RIP),
 				resolveISISIfNames(resolveIfName, inst.ISIS),
-				inst.VRFName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, instanceMetrics, fc.ClusterMode, bfdSec))
+				inst.VRFName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, fc.InterfacePointToPoint, instanceMetrics, fc.ClusterMode, bfdSec))
 		}
 	}
 

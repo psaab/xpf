@@ -520,6 +520,7 @@ flag (read, but value-less)	protocols isis interface <*> disable
 COMPARED	protocols isis interface <*> level
 COMPARED	protocols isis interface <*> metric
 flag (read, but value-less)	protocols isis interface <*> passive
+flag (read, but value-less)	protocols isis interface <*> point-to-point
 COMPARED	protocols isis is-type
 COMPARED	protocols isis level
 COMPARED	protocols isis net
@@ -572,6 +573,7 @@ COMPARED	protocols ospf3 area <*> interface <*> cost
 COMPARED	protocols ospf3 area <*> interface <*> dead-interval
 flag (read, but value-less)	protocols ospf3 area <*> interface <*> disable
 COMPARED	protocols ospf3 area <*> interface <*> hello-interval
+COMPARED	protocols ospf3 area <*> interface <*> interface-type
 unreachable (leaf changed nothing)	protocols ospf3 area <*> interface <*> ipsec-sa
 unreachable (leaf changed nothing)	protocols ospf3 area <*> interface <*> keychain
 flag (read, but value-less)	protocols ospf3 area <*> interface <*> passive
@@ -688,6 +690,7 @@ flag (read, but value-less)	routing-instances <*> protocols isis interface <*> d
 COMPARED	routing-instances <*> protocols isis interface <*> level
 COMPARED	routing-instances <*> protocols isis interface <*> metric
 flag (read, but value-less)	routing-instances <*> protocols isis interface <*> passive
+flag (read, but value-less)	routing-instances <*> protocols isis interface <*> point-to-point
 COMPARED	routing-instances <*> protocols isis is-type
 COMPARED	routing-instances <*> protocols isis level
 COMPARED	routing-instances <*> protocols isis net
@@ -736,6 +739,7 @@ COMPARED	routing-instances <*> protocols ospf3 area <*> interface <*> cost
 COMPARED	routing-instances <*> protocols ospf3 area <*> interface <*> dead-interval
 flag (read, but value-less)	routing-instances <*> protocols ospf3 area <*> interface <*> disable
 COMPARED	routing-instances <*> protocols ospf3 area <*> interface <*> hello-interval
+COMPARED	routing-instances <*> protocols ospf3 area <*> interface <*> interface-type
 unreachable (leaf changed nothing)	routing-instances <*> protocols ospf3 area <*> interface <*> ipsec-sa
 unreachable (leaf changed nothing)	routing-instances <*> protocols ospf3 area <*> interface <*> keychain
 flag (read, but value-less)	routing-instances <*> protocols ospf3 area <*> interface <*> passive

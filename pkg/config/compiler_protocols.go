@@ -1048,6 +1048,12 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 					case "disable":
 						// #16572: interface-level shut.
 						iface.Disable = true
+					case "interface-type":
+						if v := nodeVal(prop); v != "" {
+							if canon, ok := CanonicalOSPFv3NetworkType(v); ok {
+								iface.NetworkType = canon
+							}
+						}
 					case "cost":
 						if v := nodeVal(prop); v != "" {
 							if n, err := strconv.Atoi(v); err == nil {
@@ -1365,6 +1371,8 @@ func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warn
 							}
 						case "passive":
 							iface.Passive = true
+						case "point-to-point":
+							iface.PointToPoint = true
 						case "disable":
 							// #16572: interface-level shut.
 							iface.Disable = true

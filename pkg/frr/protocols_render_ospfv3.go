@@ -101,9 +101,10 @@ func collectOSPFv3Interfaces19255(ospfv3 *config.OSPFv3Config) (
 
 // renderOSPFv316125 renders the OSPFv3 stanza (router block plus
 // per-interface blocks) into b. Moved verbatim from
-// generateProtocolsCluster15158 (#16125); bfd is the shared BFD
-// accumulator owned by the caller.
-func (m *Manager) renderOSPFv316125(b *strings.Builder, ospfv3 *config.OSPFv3Config, vrfSuffix string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, clusterMode bool, qnhMetrics *qnhMetricScope11447, bfd *bfdSection) {
+// generateProtocolsCluster15158 (#16125); interfaceP2P carries unit-level
+// point-to-point flags keyed by kernel netdev name (#19365), and bfd is the
+// shared BFD accumulator owned by the caller.
+func (m *Manager) renderOSPFv316125(b *strings.Builder, ospfv3 *config.OSPFv3Config, vrfSuffix string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, interfaceP2P map[string]bool, clusterMode bool, qnhMetrics *qnhMetricScope11447, bfd *bfdSection) {
 	// #16572: `protocols ospf3 disable` renders nothing at all.
 	if ospfv3 != nil && ospfv3.Disable {
 		return
@@ -186,6 +187,21 @@ func (m *Manager) renderOSPFv316125(b *strings.Builder, ospfv3 *config.OSPFv3Con
 			}
 			if iface.HasPriority {
 				fmt.Fprintf(b, " ipv6 ospf6 priority %d\n", iface.Priority)
+			}
+			// #19365: explicit protocol-level interface-type takes precedence
+			// over unit-level point-to-point (e.g. explicit `broadcast`
+			// overrides unit `point-to-point`, matching OSPFv2 #14138). Emitted
+			// strictly inside enrolled OSPFv3 interface blocks so inactive
+			// daemons and non-OSPFv3 interfaces stay untouched (#15203).
+			if iface.NetworkType != "" {
+				if canon, ok := config.CanonicalOSPFv3NetworkType(iface.NetworkType); ok {
+					fmt.Fprintf(b, " ipv6 ospf6 network %s\n", canon)
+				} else {
+					slog.Warn("frr: omitting OSPFv3 interface network type with an invalid value (#19365)",
+						"interface", sanitizeFRRValue(iface.Name), "network_type", sanitizeFRRValue(iface.NetworkType))
+				}
+			} else if interfaceP2P[iface.Name] {
+				b.WriteString(" ipv6 ospf6 network point-to-point\n")
 			}
 			if iface.BFD {
 				if iface.BFDInterval > 0 || iface.BFDMultiplier > 0 {
