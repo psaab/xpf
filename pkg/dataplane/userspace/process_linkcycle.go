@@ -53,7 +53,11 @@ func (m *Manager) disableUserspaceCtrlLocked() error {
 	if ctrlMap == nil {
 		return fmt.Errorf("userspace: cannot disable ctrl: %s map not loaded", mapNameUserspaceCtrl)
 	}
-	return disableUserspaceCtrl(ctrlMap)
+	if err := disableUserspaceCtrl(ctrlMap); err != nil {
+		return err
+	}
+	m.markCtrlDisabledLocked()
+	return nil
 }
 
 // disableUserspaceCtrl writes ctrl.enabled=0 and verifies the gate took.
@@ -103,6 +107,7 @@ func (m *Manager) disableCtrlBeforeTeardownLocked() error {
 	if err := m.disableUserspaceCtrlLocked(); err != nil {
 		slog.Error("userspace: ctrl disable before teardown failed; clearing all bindings fail-closed", "err", err)
 		m.clearAllBindingRowsLocked()
+		m.markCtrlDisabledLocked()
 		return err
 	}
 	return nil

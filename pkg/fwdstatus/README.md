@@ -151,3 +151,24 @@ root `pkg/dataplane` package, `pkg/cli`, or `pkg/grpcapi`.
   empty slice and a future timestamp as "trivially fresh" and fell
   straight through to `Online`, giving operators and failover
   automation a false-green forwarding state.
+- **Online also requires Go's `userspace_ctrl` gate not to be held
+  closed (#19350).** Rust workers stamp heartbeats every loop tick
+  regardless of BPF `userspace_ctrl.Enabled`, so fresh heartbeats alone
+  cannot distinguish healthy forwarding from a fail-closed ctrl hold.
+  `userspace.Manager` stamps its authoritative ctrl-gate verdict
+  (`CtrlGateKnown`, `CtrlEnabled`, `CtrlHoldReasons`,
+  `XSKLivenessFailed`, `XSKLivenessProven`, `PendingHAStateReplay`,
+  `IntentionalStandby`) onto `ProcessStatus`. `Build` downgrades
+  `State` to `Degraded` with explicit `DegradedReasons` whenever Go
+  holds `userspace_ctrl.Enabled=0` (XSK liveness failure, snapshot
+  retry debt, pending HA state replay, RG transition, link cycle,
+  unmet readiness, status-sync fail-closed, or disarmed/unsupported
+  helper). An intentional healthy passive HA standby node (no
+  configured data RGs, no active RGs, capabilities intact, zero active
+  holds/failures) is stamped `IntentionalStandby=true`, stays `Online`
+  even with empty `WorkerHeartbeats` while its helper status is fresh
+  (degrading if `HelperStatusStale`), and renders `Userspace ctrl` as
+  `disabled (standby — no active redundancy groups)` so operators can
+  distinguish it from a degraded or disarmed box. Both `show chassis
+  forwarding` (CLI + gRPC via `Format`) and Prometheus
+  `xpf_forwarding_state` derive from this single `Build` verdict.

@@ -472,6 +472,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 		if err := m.requestLocked(ControlRequest{Type: "ping"}, &status); err == nil {
 			if status.PID != 0 || status.ConfigSnapshotProtocolVersion != 0 {
 				m.cosSojournWindow.observe(m.nowTime(), &status)
+				m.stampManagerStatusFieldsLocked(&status)
 				m.setLastStatusLocked(status)
 			}
 			return nil
@@ -596,6 +597,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 			if err := m.requestLocked(ControlRequest{Type: "ping"}, &status); err == nil {
 				if status.PID != 0 || status.ConfigSnapshotProtocolVersion != 0 {
 					m.cosSojournWindow.observe(m.nowTime(), &status)
+					m.stampManagerStatusFieldsLocked(&status)
 					m.setLastStatusLocked(status)
 				}
 				slog.Info("userspace dataplane helper started", "pid", cmd.Process.Pid, "socket", cfg.ControlSocket)
@@ -1273,6 +1275,7 @@ func (m *Manager) resetAfterHelperGoneLocked() {
 		m.syncCancel = nil
 	}
 	m.clearLastStatusLocked()
+	m.markCtrlDisabledLocked()
 	m.neighborsPrewarmed = false
 	m.ctrlEnableAt = time.Time{}
 	m.xskLivenessProven = false

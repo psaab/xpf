@@ -443,6 +443,7 @@ func (m *Manager) programBootstrapMapsLocked(snapshot *ConfigSnapshot, cfg confi
 	if err := ctrlMap.Update(zero, ctrl, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("update userspace_ctrl: %w", err)
 	}
+	m.markCtrlDisabledLocked()
 
 	// Bindings map is now an Array — zero previously-set indices.
 	m.clearAllBindingRowsLocked()
@@ -523,7 +524,7 @@ func (m *Manager) setupUserspaceCPUMapLocked() bool {
 }
 
 func (m *Manager) failClosedUserspaceCtrlLocked(ctrlMap ctrlMapUpdater, ctrl userspaceCtrlValue, cause error) error {
-	m.ctrlFailedClosed = true
+	m.setCtrlFailedClosedLocked(true)
 	if ctrl.Enabled != 1 {
 		return cause
 	}
@@ -662,7 +663,7 @@ func (m *Manager) blindFailClosedUserspaceCtrlLocked(
 	cause error,
 	lookupErr error,
 ) error {
-	m.ctrlFailedClosed = true
+	m.setCtrlFailedClosedLocked(true)
 	disabled := userspaceCtrlValue{
 		Enabled:            0,
 		MetadataVersion:    userspaceMetadataVersion,
@@ -859,7 +860,7 @@ func (m *Manager) applyHelperStatusAtLocked(status *ProcessStatus, observedAt ti
 
 	if ctrl.Enabled == 0 {
 		if err := ctrlMap.Update(zero, ctrl, ebpf.UpdateAny); err != nil {
-			m.ctrlFailedClosed = true
+			m.setCtrlFailedClosedLocked(true)
 			return fmt.Errorf("disable userspace_ctrl from helper status: %w", err)
 		}
 		if m.ctrlWasEnabled {
@@ -926,8 +927,14 @@ func (m *Manager) applyHelperStatusAtLocked(status *ProcessStatus, observedAt ti
 		}
 	}
 
+	// Clear the mutex-guarded flag before recording the clean replacement
+	// status, then release the lock-free atomic overlay only AFTER
+	// recordHelperStatusLocked publishes the new helperStatusView so concurrent
+	// Status()/CachedStatus() readers never observe a stale pre-failure view
+	// without the fail-closed overlay (#19350).
 	m.ctrlFailedClosed = false
 	m.recordHelperStatusLocked(status, observedAt)
+	m.ctrlFailedClosedAtomic.Store(false)
 	return nil
 }
 

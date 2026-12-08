@@ -433,6 +433,13 @@ func (m *Manager) applyRuntimeModeLocked(ctrl *userspaceCtrlValue) {
 	// SnapshotRetryDebt* stamped in recordHelperStatusLocked) plus the
 	// takeover-readiness reason — no kernel-routing side effects, no
 	// recovery reconciliation owed.
+	//
+	// #19350: m.mode therefore stays the backend pipeline classification
+	// (ebpf_only vs userspace_compat vs userspace_strict) so demotion and
+	// routing predicates remain intact, while Go's live ctrl-gate / liveness /
+	// hold-reason verdict is stamped separately onto ProcessStatus by
+	// stampCtrlGateStatusLocked so degraded ctrl=0 or xskLivenessFailed states
+	// are never collapsed onto healthy status on CLI, gRPC, or Prometheus.
 	switch {
 	case ctrl.Enabled == 0 || m.xskLivenessFailed:
 		// Degraded userspace mode keeps the shim attached. Compat still only

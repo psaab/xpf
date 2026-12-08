@@ -334,10 +334,25 @@ type ProcessStatus struct {
 	// (never instead of) the backend classification: true while an attempted
 	// snapshot is unpublished with ctrl held at 0. Skew-safe additive
 	// omitempty: old readers ignore it; the helper never sends it.
-	SnapshotRetryDebt           bool              `json:"snapshot_retry_debt,omitempty"`
-	SnapshotRetryDebtGeneration uint64            `json:"snapshot_retry_debt_generation,omitempty"`
-	EntryPrograms               map[int]string    `json:"entry_programs,omitempty"`         // ifindex -> attached XDP program name
-	DegradedPathCounters        map[string]uint64 `json:"degraded_path_counters,omitempty"` // reason_name -> count
+	SnapshotRetryDebt           bool   `json:"snapshot_retry_debt,omitempty"`
+	SnapshotRetryDebtGeneration uint64 `json:"snapshot_retry_debt_generation,omitempty"`
+	// CtrlGateKnown (#19350) reports whether the Go manager stamped its
+	// authoritative BPF userspace_ctrl gate verdict onto this status. When true,
+	// CtrlEnabled reflects Go's live ctrl.Enabled==1 decision rather than the
+	// helper's Enabled/ForwardingArmed flags alone, IntentionalStandby marks a
+	// healthy passive HA node deliberately held disarmed (no data RGs, no active
+	// RGs, capabilities intact, no active hold/failure), and CtrlHoldReasons
+	// carries the ordered reasons ctrl/forwarding is held closed. Skew-safe
+	// additive omitempty: old readers ignore them; the helper never sends them.
+	CtrlGateKnown        bool              `json:"ctrl_gate_known,omitempty"`
+	CtrlEnabled          bool              `json:"ctrl_enabled,omitempty"`
+	CtrlHoldReasons      []string          `json:"ctrl_hold_reasons,omitempty"`
+	XSKLivenessFailed    bool              `json:"xsk_liveness_failed,omitempty"`
+	XSKLivenessProven    bool              `json:"xsk_liveness_proven,omitempty"`
+	PendingHAStateReplay bool              `json:"pending_ha_state_replay,omitempty"`
+	IntentionalStandby   bool              `json:"intentional_standby,omitempty"`
+	EntryPrograms        map[int]string    `json:"entry_programs,omitempty"`         // ifindex -> attached XDP program name
+	DegradedPathCounters map[string]uint64 `json:"degraded_path_counters,omitempty"` // reason_name -> count
 	// #16241: per-arm XDP dispatch hit counters (arm_name -> count),
 	// stamped by the manager from the pinned userspace_branch_stats map
 	// like DegradedPathCounters above. Skew-safe additive omitempty:

@@ -722,6 +722,7 @@ type Manager struct {
 	// applyHelperStatusAtLocked completion (when an authoritative replacement
 	// status is published) or when clearLastStatusLocked drops cached status.
 	ctrlFailedClosed       bool
+	ctrlFailedClosedAtomic atomic.Bool
 	initialCtrlCleanupDone bool
 	ctrlDisabledAt         uint64    // monotonic ktime_ns when ctrl was last disabled
 	lastDemotionTime       time.Time // wall clock when last RG demotion occurred

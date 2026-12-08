@@ -23,24 +23,13 @@ func (m *Manager) recordHelperStatusLocked(status *ProcessStatus, observedAt ...
 	// before caching so 1 Hz status polls never overwrite spikes unread before
 	// slower Prometheus scrapes or CLI reads.
 	m.cosSojournWindow.observe(publishedAt, status)
-	status.DataplaneMode = m.mode.String()
-	status.ConfiguredMode = m.configuredMode.String()
 	// #13294: the retained XDP shim counters live in a manager-owned pinned
 	// map, not the helper status payload. Refresh them on every publication so
 	// status and the existing Prometheus collector see actual degraded drops.
 	status.DegradedPathCounters = m.readDegradedPathStatsLocked()
 	// #16241: per-arm dispatch hit counters, same pinned-map projection.
 	status.XDPBranchCounters = m.readXDPBranchStatsLocked()
-	// #9642: stamp retry-debt health beside the mode classification (never
-	// remapping it — parent review round 2: a mode flip would install kernel
-	// blackhole routes that survive recovery). Assigned unconditionally so a
-	// reused status struct cannot carry a stale true.
-	status.SnapshotRetryDebt = false
-	status.SnapshotRetryDebtGeneration = 0
-	if m.snapshotRetryDebtLocked() {
-		status.SnapshotRetryDebt = true
-		status.SnapshotRetryDebtGeneration = m.lastSnapshot.Generation
-	}
+	m.stampManagerStatusFieldsLocked(status)
 	status.RSTSuppressionDegraded = (len(m.lastRSTv4)+len(m.lastRSTv6) > 0) && !m.lastRSTInstallOK
 	status.RSTSuppressionFailures = m.mapsSyncTelemetry.rstSuppressionFailures.Load()
 	status.BindingsWatchdogRepairs = m.mapsSyncTelemetry.bindingsWatchdogRepairs.Load()
@@ -70,7 +59,7 @@ func (m *Manager) recordHelperStatusLocked(status *ProcessStatus, observedAt ...
 	// before stampHelperStatusLiveness so the returned copy and lock-free
 	// Status()/CachedStatus() readers agree on the new publication timestamp.
 	m.liveTrack.notePublishedStatus(m.procGen, publishedAt)
-	*status = m.stampHelperStatusLiveness(*status)
+	*status = m.stampHelperStatusAge(*status)
 	m.setLastStatusLocked(*status)
 	// #18775: feed per-link unstamped fabric-ingress drop counters from the
 	// helper status already received here (zero extra control-socket traffic).
@@ -178,7 +167,7 @@ func (m *Manager) clearLastStatusLocked() {
 	m.cosSojournWindow.reset()
 	m.helperStatusView.Store(nil)
 	m.helperStatusObserved = false
-	m.ctrlFailedClosed = false
+	m.setCtrlFailedClosedLocked(false)
 	m.liveTrack.clearPublishedStatus(m.procGen)
 	m.publishHAWatchdogSnapshotLocked()
 }
@@ -205,10 +194,200 @@ func (m *Manager) helperStatusAgeAndStale(hasCachedStatus bool) (time.Duration, 
 	return age, helperStatusStale(age)
 }
 
-func (m *Manager) stampHelperStatusLiveness(status ProcessStatus) ProcessStatus {
+func (m *Manager) stampHelperStatusAge(status ProcessStatus) ProcessStatus {
 	status.HelperStatusAge, status.HelperStatusStale = m.helperStatusAgeAndStale(true)
 	status.HelperStatusAgeKnown = status.HelperStatusAge >= 0
 	return status
+}
+
+func (m *Manager) stampHelperStatusLiveness(status ProcessStatus) ProcessStatus {
+	status = m.stampHelperStatusAge(status)
+	if m.ctrlFailedClosedAtomic.Load() {
+		status.CtrlGateKnown = true
+		status.CtrlEnabled = false
+		status.IntentionalStandby = false
+		status.CtrlHoldReasons = copyWithUniqueReason(status.CtrlHoldReasons, ctrlHoldReasonFailedClosed)
+	}
+	if until := m.linkCycleLeaseUntil.Load(); until != 0 && int64(linkCycleLeaseElapsed()) < until {
+		status.CtrlGateKnown = true
+		status.CtrlEnabled = false
+		status.IntentionalStandby = false
+		status.CtrlHoldReasons = copyWithUniqueReason(status.CtrlHoldReasons, ctrlHoldReasonLinkCycle)
+	}
+	return status
+}
+
+const (
+	ctrlHoldReasonFailedClosed      = "userspace ctrl failed closed after status sync error"
+	ctrlHoldReasonXSKLivenessFailed = "XSK receive liveness probe failed"
+	ctrlHoldReasonPendingHAReplay   = "HA state replay pending"
+	ctrlHoldReasonRGTransition      = "HA redundancy-group transition in flight"
+	ctrlHoldReasonLinkCycle         = "RETH MAC link cycle in flight"
+	ctrlHoldReasonHelperNotArmed    = "userspace helper forwarding not armed"
+	ctrlHoldReasonHelperNotEnabled  = "userspace helper forwarding not enabled"
+	ctrlHoldReasonBindingsNotReady  = "userspace bindings not registered and armed"
+	ctrlHoldReasonNeighborsNotReady = "neighbor synchronization not ready"
+	ctrlHoldReasonCtrlDisabled      = "userspace ctrl gate disabled"
+)
+
+func (m *Manager) setCtrlFailedClosedLocked(v bool) {
+	m.ctrlFailedClosed = v
+	m.ctrlFailedClosedAtomic.Store(v)
+}
+
+func (m *Manager) markCtrlDisabledLocked() {
+	if m.ctrlWasEnabled {
+		m.ctrlDisabledAt = m.bpfKtimeNs()
+	}
+	m.ctrlWasEnabled = false
+}
+
+// stampManagerStatusFieldsLocked stamps manager-owned mode, snapshot retry
+// debt, and ctrl-gate verdict onto status under m.mu without touching
+// publication freshness (#19350). Shared by recordHelperStatusLocked and
+// ensureProcessLocked's ping cache paths so a warm or startup ping never
+// overwrites manager-owned degraded state with zero-valued defaults.
+func (m *Manager) stampManagerStatusFieldsLocked(status *ProcessStatus) {
+	status.DataplaneMode = m.mode.String()
+	status.ConfiguredMode = m.configuredMode.String()
+	// #9642: stamp retry-debt health beside the mode classification (never
+	// remapping it — parent review round 2: a mode flip would install kernel
+	// blackhole routes that survive recovery). Assigned unconditionally so a
+	// reused status struct cannot carry a stale true.
+	status.SnapshotRetryDebt = false
+	status.SnapshotRetryDebtGeneration = 0
+	if m.snapshotRetryDebtLocked() {
+		status.SnapshotRetryDebt = true
+		status.SnapshotRetryDebtGeneration = m.lastSnapshot.Generation
+	}
+	m.stampCtrlGateStatusLocked(status)
+}
+
+func copyWithUniqueReason(reasons []string, reason string) []string {
+	for _, existing := range reasons {
+		if existing == reason {
+			return reasons
+		}
+	}
+	out := make([]string, len(reasons)+1)
+	copy(out, reasons)
+	out[len(reasons)] = reason
+	return out
+}
+
+// isIntentionalStandbyLocked reports whether the manager deliberately holds
+// forwarding disarmed on a healthy passive HA node with published snapshot and
+// HA inventory, no configured or observed data redundancy groups, and no active
+// redundancy groups, while capabilities are intact and no hold or failure
+// condition is active (#19350).
+func (m *Manager) isIntentionalStandbyLocked(status *ProcessStatus) bool {
+	if !m.clusterHA || status == nil || !status.Capabilities.ForwardingSupported {
+		return false
+	}
+	if !m.helperHAStatePublished || m.lastSnapshot == nil || m.publishedSnapshot == 0 || m.pendingWorkerArm {
+		return false
+	}
+	if status.ForwardingArmed || status.Enabled {
+		return false
+	}
+	if m.configHasDataRGLocked() {
+		return false
+	}
+	for _, group := range m.haGroups {
+		if group.Active || group.RGID > 0 {
+			return false
+		}
+	}
+	return !m.ctrlFailedClosed &&
+		!m.xskLivenessFailed &&
+		!m.rgTransitionInFlight.Load() &&
+		!m.linkCycleInFlight() &&
+		!m.snapshotRetryDebtLocked() &&
+		!m.pendingHAStateReplay
+}
+
+// stampCtrlGateStatusLocked stamps Go's authoritative BPF userspace_ctrl gate
+// verdict and hold reasons onto status unconditionally so reused structs never
+// carry stale ctrl health (#19350). Caller holds m.mu.
+func (m *Manager) stampCtrlGateStatusLocked(status *ProcessStatus) {
+	status.CtrlGateKnown = true
+	status.CtrlEnabled = m.ctrlWasEnabled && !m.ctrlFailedClosed
+	status.XSKLivenessFailed = m.xskLivenessFailed
+	status.XSKLivenessProven = m.xskLivenessProven
+	status.PendingHAStateReplay = m.pendingHAStateReplay
+	status.IntentionalStandby = false
+	status.CtrlHoldReasons = nil
+
+	var reasons []string
+	add := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			return
+		}
+		for _, existing := range reasons {
+			if existing == r {
+				return
+			}
+		}
+		reasons = append(reasons, r)
+	}
+
+	if m.ctrlFailedClosed {
+		add(ctrlHoldReasonFailedClosed)
+	}
+	if m.xskLivenessFailed {
+		add(ctrlHoldReasonXSKLivenessFailed)
+	}
+	if m.snapshotRetryDebtLocked() {
+		add(fmt.Sprintf("snapshot retry debt outstanding (generation %d unpublished)", m.lastSnapshot.Generation))
+	}
+	if m.pendingHAStateReplay {
+		add(ctrlHoldReasonPendingHAReplay)
+	}
+	if m.rgTransitionInFlight.Load() {
+		add(ctrlHoldReasonRGTransition)
+	}
+	if m.linkCycleInFlight() {
+		add(ctrlHoldReasonLinkCycle)
+	}
+
+	intentionalStandby := m.isIntentionalStandbyLocked(status)
+	if !status.CtrlEnabled && intentionalStandby {
+		status.IntentionalStandby = true
+		return
+	}
+
+	if !intentionalStandby {
+		if !status.Capabilities.ForwardingSupported && (!status.Enabled || len(status.Capabilities.UnsupportedReasons) > 0) {
+			if len(status.Capabilities.UnsupportedReasons) > 0 {
+				for _, r := range status.Capabilities.UnsupportedReasons {
+					add("forwarding unsupported: " + r)
+				}
+			} else {
+				add("forwarding unsupported by userspace helper")
+			}
+		}
+		if !status.ForwardingArmed {
+			add(ctrlHoldReasonHelperNotArmed)
+		} else if !status.Enabled {
+			add(ctrlHoldReasonHelperNotEnabled)
+		} else if !status.CtrlEnabled && len(reasons) == 0 {
+			probeBindingsReady, _ := m.bindingReadinessLocked(status)
+			if !probeBindingsReady {
+				add(ctrlHoldReasonBindingsNotReady)
+			}
+			if status.NeighborGeneration == 0 {
+				add(ctrlHoldReasonNeighborsNotReady)
+			}
+		}
+	}
+
+	if !status.CtrlEnabled && len(reasons) == 0 {
+		add(ctrlHoldReasonCtrlDisabled)
+	}
+	if len(reasons) > 0 {
+		status.CtrlHoldReasons = reasons
+	}
 }
 
 func (m *Manager) Status() (ProcessStatus, error) {

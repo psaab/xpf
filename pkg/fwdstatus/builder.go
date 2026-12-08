@@ -301,8 +301,10 @@ func Build(
 			usStatus, usErr = acc.Status()
 		}
 	}
+	var degradedReasons []string
 	if isUserspace && usErr == nil {
 		fs.LastSnapshotRejectReasons = append([]string(nil), usStatus.LastSnapshotRejectReasons...)
+		degradedReasons = userspaceDegradedReasons(usStatus, time.Now())
 	}
 	if isUserspace && usErr == nil {
 		fs.WorkerCPUMode = CPUModeWorkers
@@ -405,10 +407,19 @@ func Build(
 		fs.State = StateUnknown
 	case isUserspace && usErr != nil:
 		fs.State = StateUnknown
-	case isUserspace && !heartbeatsHealthy(usStatus.WorkerHeartbeats, time.Now(), 2*time.Second):
+	case isUserspace && len(degradedReasons) > 0:
 		fs.State = StateDegraded
+		fs.CtrlGateKnown = usStatus.CtrlGateKnown
+		fs.CtrlEnabled = usStatus.CtrlEnabled
+		fs.IntentionalStandby = usStatus.IntentionalStandby
+		fs.DegradedReasons = degradedReasons
 	default:
 		fs.State = StateOnline
+		if isUserspace {
+			fs.CtrlGateKnown = usStatus.CtrlGateKnown
+			fs.CtrlEnabled = usStatus.CtrlEnabled
+			fs.IntentionalStandby = usStatus.IntentionalStandby
+		}
 	}
 
 	return fs, nil
@@ -452,6 +463,109 @@ func heartbeatsHealthy(hbs []time.Time, now time.Time, maxAge time.Duration) boo
 		}
 	}
 	return true
+}
+
+// userspaceDegradedReasons returns every active reason the userspace forwarding
+// path must read as Degraded rather than Online (#4875, #19350).
+//
+// In addition to worker heartbeat freshness (#4875), it checks Go's
+// authoritative BPF userspace_ctrl gate verdict and hold flags
+// (XSKLivenessFailed, SnapshotRetryDebt, PendingHAStateReplay, CtrlHoldReasons,
+// CtrlGateKnown && !CtrlEnabled, helper arming/capabilities). A healthy passive
+// HA standby node explicitly stamped IntentionalStandby with no active hold or
+// failure flags returns no degraded reasons so it stays Online.
+func userspaceDegradedReasons(us userspace.ProcessStatus, now time.Time) []string {
+	var reasons []string
+	add := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			return
+		}
+		for _, existing := range reasons {
+			if existing == r {
+				return
+			}
+		}
+		reasons = append(reasons, r)
+	}
+
+	// A real disarmed passive HA standby stops AF_XDP workers, so
+	// WorkerHeartbeats is legitimately empty there. When the manager explicitly
+	// stamped IntentionalStandby with ctrl disabled and zero workers, verify
+	// helper status freshness instead of requiring worker heartbeats; any other
+	// state (or any non-empty heartbeat slice) requires full heartbeat health.
+	if us.CtrlGateKnown && us.IntentionalStandby && !us.CtrlEnabled && len(us.WorkerHeartbeats) == 0 {
+		if us.HelperStatusAgeKnown && us.HelperStatusStale {
+			add("userspace helper status stale")
+		}
+	} else if !heartbeatsHealthy(us.WorkerHeartbeats, now, 2*time.Second) {
+		if len(us.WorkerHeartbeats) == 0 {
+			add("no worker heartbeats reported")
+		} else {
+			add("worker heartbeat stale or out of window")
+		}
+	}
+
+	addedCtrlReason := false
+	addCtrl := func(r string) {
+		before := len(reasons)
+		add(r)
+		if len(reasons) > before {
+			addedCtrlReason = true
+		}
+	}
+
+	for _, r := range us.CtrlHoldReasons {
+		addCtrl(r)
+	}
+	if us.XSKLivenessFailed && !hasReasonFold(reasons, "xsk receive liveness") && !hasReasonFold(reasons, "xsk liveness") {
+		addCtrl("XSK receive liveness probe failed")
+	}
+	if us.SnapshotRetryDebt && !hasReasonFold(reasons, "snapshot retry debt") {
+		if us.SnapshotRetryDebtGeneration > 0 {
+			addCtrl("snapshot retry debt outstanding (generation " +
+				strconv.FormatUint(us.SnapshotRetryDebtGeneration, 10) + " unpublished)")
+		} else {
+			addCtrl("snapshot retry debt outstanding")
+		}
+	}
+	if us.PendingHAStateReplay && !hasReasonFold(reasons, "ha state replay") {
+		addCtrl("HA state replay pending")
+	}
+
+	if us.CtrlGateKnown && !us.IntentionalStandby {
+		if !us.Capabilities.ForwardingSupported &&
+			(!us.Enabled || len(us.Capabilities.UnsupportedReasons) > 0) &&
+			!hasReasonFold(reasons, "forwarding unsupported") {
+			if len(us.Capabilities.UnsupportedReasons) > 0 {
+				for _, r := range us.Capabilities.UnsupportedReasons {
+					addCtrl("forwarding unsupported: " + r)
+				}
+			} else {
+				addCtrl("forwarding unsupported by userspace helper")
+			}
+		}
+		if !us.ForwardingArmed && !hasReasonFold(reasons, "not armed") {
+			addCtrl("userspace helper forwarding not armed")
+		} else if !us.Enabled && !hasReasonFold(reasons, "not enabled") && !hasReasonFold(reasons, "not armed") {
+			addCtrl("userspace helper forwarding not enabled")
+		}
+		if !us.CtrlEnabled && !addedCtrlReason {
+			addCtrl("userspace ctrl gate disabled")
+		}
+	}
+
+	return reasons
+}
+
+func hasReasonFold(reasons []string, needle string) bool {
+	needle = strings.ToLower(needle)
+	for _, r := range reasons {
+		if strings.Contains(strings.ToLower(r), needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // pageSize returns the running kernel's page size, the unit used by

@@ -71,6 +71,23 @@ type ForwardingStatus struct {
 	// latest snapshot contains policy content the matcher cannot represent.
 	// The forwarding view receives it from the already-fetched ProcessStatus.
 	LastSnapshotRejectReasons []string
+
+	// --- Userspace ctrl gate & degraded reasons (#19350) ---------
+	//
+	// CtrlGateKnown reports whether the userspace manager stamped Go's
+	// authoritative BPF userspace_ctrl gate verdict onto ProcessStatus.
+	// CtrlEnabled is Go's live userspace_ctrl.Enabled == 1 state.
+	// IntentionalStandby marks a healthy passive HA node deliberately held
+	// disarmed (no data RGs, no active RGs, capabilities intact, no active
+	// hold/failure). DegradedReasons carries the ordered operator-facing
+	// reasons why State is Degraded (heartbeat loss, ctrl holds such as
+	// XSK liveness failure, snapshot retry debt, pending HA state replay,
+	// RG transition, link cycle, unmet readiness, or disarmed/unsupported
+	// helper).
+	CtrlGateKnown      bool
+	CtrlEnabled        bool
+	IntentionalStandby bool
+	DegradedReasons    []string
 	// --- Helper crash/restart state (#7250) ----------------------
 	//
 	// #5838's last acceptance bullet: "operational status exposes exit
@@ -219,6 +236,7 @@ func Format(fs *ForwardingStatus) string {
 		uptime += " (approx: assumes USER_HZ=100)"
 	}
 	writeRow(&b, "Uptime:", uptime)
+	writeCtrlGateAndDegraded(&b, fs)
 	if len(fs.LastSnapshotRejectReasons) > 0 {
 		writeRow(&b, "Last snapshot rejection", fs.LastSnapshotRejectReasons[0])
 		for _, reason := range fs.LastSnapshotRejectReasons[1:] {
@@ -232,6 +250,39 @@ func Format(fs *ForwardingStatus) string {
 	// is composed by the gRPC handler on top of this single-node
 	// output. fwdstatus stays a pure single-block formatter.)
 	return b.String()
+}
+
+// writeCtrlGateAndDegraded renders Go's authoritative userspace_ctrl gate
+// state and any degraded hold reasons (#19350). Gated on CtrlGateKnown for
+// the ctrl row (same discipline as HelperCrashKnown and BufferKnown) so eBPF
+// and unvouched structs never print a misleading ctrl state, while
+// DegradedReasons renders whenever non-empty.
+func writeCtrlGateAndDegraded(b *strings.Builder, fs *ForwardingStatus) {
+	if fs.CtrlGateKnown {
+		switch {
+		case fs.CtrlEnabled && len(fs.DegradedReasons) == 0:
+			writeRow(b, "Userspace ctrl", "enabled")
+		case fs.CtrlEnabled:
+			writeRow(b, "Userspace ctrl", "enabled (degraded)")
+		case fs.IntentionalStandby && len(fs.DegradedReasons) == 0:
+			writeRow(b, "Userspace ctrl", "disabled (standby — no active redundancy groups)")
+		default:
+			writeRow(b, "Userspace ctrl", "disabled (degraded)")
+		}
+	}
+	first := true
+	for _, reason := range fs.DegradedReasons {
+		reason = strings.TrimSpace(reason)
+		if reason == "" {
+			continue
+		}
+		if first {
+			writeRow(b, "Degraded reason", reason)
+			first = false
+		} else {
+			fmt.Fprintf(b, "%37s%s\n", "", reason)
+		}
+	}
 }
 
 // writeHelperCrash renders the helper crash/restart block (#7250).

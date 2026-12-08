@@ -394,6 +394,37 @@ func writeOverviewSection(b *strings.Builder, status userspace.ProcessStatus, ag
 	if len(status.Capabilities.UnsupportedReasons) > 0 {
 		fmt.Fprintf(b, "  Forwarding blocked by:     %s\n", strings.Join(status.Capabilities.UnsupportedReasons, "; "))
 	}
+	// #19350: render Go's authoritative userspace_ctrl gate verdict, liveness
+	// outcome, HA replay hold, and hold reasons beside helper-reported flags so
+	// degraded ctrl=0 states are never collapsed onto healthy DataplaneMode.
+	// Gated on manager-stamped presence / degraded flags so synthetic pre-#19350
+	// status fixtures keep their exact golden layout.
+	if status.CtrlGateKnown || status.XSKLivenessFailed || status.PendingHAStateReplay || len(status.CtrlHoldReasons) > 0 {
+		if status.DataplaneMode != "" {
+			fmt.Fprintf(b, "  Dataplane mode:            %s (%s)\n", status.DataplaneMode, formatCtrlModeHealth(status))
+		}
+		if status.CtrlGateKnown {
+			fmt.Fprintf(b, "  Userspace ctrl:            %s\n", formatCtrlGateState(status))
+		}
+		if status.XSKLivenessFailed {
+			fmt.Fprintf(b, "  XSK liveness:              failed (transit fail-closed)\n")
+		} else if status.CtrlGateKnown && status.CtrlEnabled {
+			if status.XSKLivenessProven {
+				fmt.Fprintf(b, "  XSK liveness:              proven\n")
+			} else {
+				fmt.Fprintf(b, "  XSK liveness:              probing\n")
+			}
+		}
+		if status.PendingHAStateReplay {
+			fmt.Fprintf(b, "  HA state replay:           pending (ctrl held fail-closed)\n")
+		}
+		if len(status.CtrlHoldReasons) > 0 {
+			fmt.Fprintf(b, "  Ctrl hold reasons:         %s\n", status.CtrlHoldReasons[0])
+			for _, reason := range status.CtrlHoldReasons[1:] {
+				fmt.Fprintf(b, "%29s%s\n", "", reason)
+			}
+		}
+	}
 	// #10500: show whole-snapshot refusal reasons and per-rule DNS quarantine
 	// diagnostics; the reason text identifies the affected fail-closed behavior.
 	if len(status.LastSnapshotRejectReasons) > 0 {
@@ -912,5 +943,46 @@ func writeWorkerSection(b *strings.Builder, status userspace.ProcessStatus, now 
 				w.WorkerID, w.TID, activePct, spinPct, blockPct, cpuPct, cpu60sStr,
 				w.WorkLoops, w.IdleLoops)
 		}
+	}
+}
+
+func statusCtrlDegraded(status userspace.ProcessStatus) bool {
+	if status.XSKLivenessFailed || status.SnapshotRetryDebt || status.PendingHAStateReplay || len(status.CtrlHoldReasons) > 0 {
+		return true
+	}
+	if status.CtrlGateKnown && !status.IntentionalStandby {
+		return !status.CtrlEnabled || !status.ForwardingArmed || !status.Enabled
+	}
+	return false
+}
+
+func formatCtrlModeHealth(status userspace.ProcessStatus) string {
+	switch {
+	case statusCtrlDegraded(status):
+		if status.CtrlGateKnown && !status.CtrlEnabled {
+			return "degraded, ctrl disabled"
+		}
+		return "degraded"
+	case status.CtrlGateKnown && !status.CtrlEnabled && status.IntentionalStandby:
+		return "standby"
+	case status.CtrlGateKnown && status.CtrlEnabled && status.XSKLivenessProven:
+		return "ctrl enabled, liveness proven"
+	case status.CtrlGateKnown && status.CtrlEnabled:
+		return "ctrl enabled, probing"
+	default:
+		return "unknown"
+	}
+}
+
+func formatCtrlGateState(status userspace.ProcessStatus) string {
+	switch {
+	case status.CtrlEnabled && statusCtrlDegraded(status):
+		return "enabled (degraded)"
+	case status.CtrlEnabled:
+		return "enabled"
+	case status.IntentionalStandby && !statusCtrlDegraded(status):
+		return "disabled (standby)"
+	default:
+		return "disabled (degraded)"
 	}
 }
