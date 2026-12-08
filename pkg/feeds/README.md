@@ -126,7 +126,20 @@ above is inert — e.g. a 10-entry deny feed losing 3 entries to origin
 corruption (retained 70%, drop 3) previously installed the 7-entry subset
 and silently stopped enforcing the corrupted prefixes. Malformed lines are
 not evidence of an intended withdrawal, so there is no minimum-old-count,
-minimum-drop, or retained-percent exemption for them. The refusal binds
+minimum-drop, or retained-percent exemption for them. To avoid permanently
+freezing a persistently-degraded feed that carries an unchanged constant
+stray line (such as a CSV header or banner, #19378), `parseFeed` computes a
+deterministic SHA-256 digest over the skipped invalid lines (order-independent
+multiset up to 4,096 lines; streaming SHA-256 fallback above that cap in
+O(1) memory) and `installSnapshot` exempts only a candidate whose
+`invalidLines` count AND invalid-line digest match the currently installed
+snapshot's non-zero baseline (carried across `Manager.Apply` and established
+when `AcknowledgeFeedShrink` installs a newly-degraded candidate). Under an
+unchanged constant stray line, normal prefix rotations and new deny entries
+install cleanly — still reported `DEGRADED` (`#2993`) and still subject to
+the `#11059`/`#14395` count-shrink and epoch-churn guards unconditionally —
+whereas any new malformed line (count change) or substituted malformed line
+(same count, different digest) refuses fail-closed. The refusal binds
 the installed set as its baseline (`guard_reason` "malformed lines dropped
 previously-enforced prefixes") and uses the same exact-candidate
 acknowledgement below; the `xpf_feed_shrink_refused` /
@@ -656,8 +669,9 @@ provider offers a query-string or userinfo form, prefer it — those are redacte
   retry with exponential backoff (`2s -> 4s -> 8s -> 16s -> 32s -> 60s`, capped
   at `min(60s, update-interval)`, #19281) and switch to `update-interval` once
   the first snapshot installs.
-- Feed bodies are parsed line-by-line, one CIDR per line. Comment lines
-  (`#`, `//`) and blanks are skipped silently. A malformed non-comment line
+- Feed bodies are parsed line-by-line, one CIDR per line. An optional leading
+  UTF-8 BOM on line 1 is stripped, and full-line comment lines (`#`, `//`, `;`)
+  and blanks are skipped silently (#19378). A malformed non-comment line
   is skipped but **counted** (`InvalidLines`/`InvalidSample`, marks the feed
   `Degraded`, #2993) — it is no longer a silent drop. Each `InvalidSample`
   entry is a byte-bounded, `strconv.Quote`-escaped prefix (≤

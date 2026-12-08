@@ -2,8 +2,11 @@ package feeds
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/netip"
@@ -63,17 +66,105 @@ const maxInvalidSampleTotalBytes = maxInvalidSample * maxInvalidSampleEntryBytes
 // a threshold the parser can never reach.
 const maxFeedPrefixes = config.MaxDynamicAddressFeedPrefixes
 
+const (
+	// invalidKindDefaultRoute and invalidKindMalformed domain-separate refused
+	// default routes (#9248) from generic malformed lines (#2993) inside the
+	// invalid-line digest (#19378).
+	invalidKindDefaultRoute byte = 1
+	invalidKindMalformed    byte = 2
+
+	// maxSortedInvalidHashes caps the transient per-line digest slice used to
+	// compute an order-independent multiset digest of skipped invalid lines
+	// (#19378). 4096 * 32 B = 128 KiB transient memory; bodies with more
+	// invalid lines release the slice and fall back to the O(1)-memory
+	// streaming SHA-256 so a hostile 32 MiB garbage body cannot multiply heap
+	// usage (#3934, #4922).
+	maxSortedInvalidHashes = 4096
+)
+
 // fetchResult is the parsed outcome of a single feed read, separated from the
 // snapshot-mutation step so the parse path is independently testable.
 type fetchResult struct {
 	prefixes []string // canonicalized, deduped, sorted
 	hash     [32]byte
 
-	// invalidLines counts malformed lines skipped during parse; invalidSample
-	// holds up to maxInvalidSample byte-bounded, escaped offenders (#2993,
-	// byte-bounded in #4922). A clean body leaves both zero/nil.
+	// invalidLines counts malformed lines skipped during parse; invalidDigest
+	// is the deterministic SHA-256 digest of those skipped lines (#19378, zero
+	// when invalidLines == 0); invalidSample holds up to maxInvalidSample
+	// byte-bounded, escaped offenders (#2993, byte-bounded in #4922). A clean
+	// body leaves all three zero/nil.
 	invalidLines  int
+	invalidDigest [32]byte
 	invalidSample []string
+}
+
+// invalidLineHasher computes a deterministic SHA-256 digest over all skipped
+// invalid lines in a feed body (#19378). Up to maxSortedInvalidHashes lines
+// are hashed as an order-independent multiset (sorted per-line SHA-256
+// digests); larger counts automatically drop the buffer and fall back to a
+// domain-separated, length-prefixed streaming SHA-256 in O(1) memory.
+type invalidLineHasher struct {
+	count    int
+	sorted   [][32]byte
+	stream   hash.Hash
+	lineHash hash.Hash
+}
+
+// add incorporates one skipped invalid line (domain-separated by kind) into
+// the running invalid-line digest.
+func (h *invalidLineHasher) add(kind byte, line string) {
+	h.count++
+	if h.stream == nil {
+		h.stream = sha256.New()
+		h.stream.Write([]byte("xpf-feed-invalid-stream-v1\x00"))
+	}
+	var hdr [9]byte
+	hdr[0] = kind
+	binary.BigEndian.PutUint64(hdr[1:], uint64(len(line)))
+	h.stream.Write(hdr[:])
+	_, _ = io.WriteString(h.stream, line)
+
+	if h.count <= maxSortedInvalidHashes {
+		if h.lineHash == nil {
+			h.lineHash = sha256.New()
+		} else {
+			h.lineHash.Reset()
+		}
+		h.lineHash.Write(hdr[:])
+		_, _ = io.WriteString(h.lineHash, line)
+		var sum [32]byte
+		h.lineHash.Sum(sum[:0])
+		h.sorted = append(h.sorted, sum)
+	} else if h.sorted != nil {
+		h.sorted = nil
+		h.lineHash = nil
+	}
+}
+
+// sum finalizes and returns the invalid-line digest, or the zero digest when
+// no invalid lines were recorded.
+func (h *invalidLineHasher) sum() [32]byte {
+	if h.count == 0 {
+		return [32]byte{}
+	}
+	var out [32]byte
+	if h.count <= maxSortedInvalidHashes && len(h.sorted) == h.count {
+		sort.Slice(h.sorted, func(i, j int) bool {
+			return bytes.Compare(h.sorted[i][:], h.sorted[j][:]) < 0
+		})
+		final := sha256.New()
+		final.Write([]byte("xpf-feed-invalid-sorted-v1\x00"))
+		var countBuf [8]byte
+		binary.BigEndian.PutUint64(countBuf[:], uint64(h.count))
+		final.Write(countBuf[:])
+		for i := range h.sorted {
+			final.Write(h.sorted[i][:])
+		}
+		final.Sum(out[:0])
+		return out
+	}
+	h.stream.Sum(out[:0])
+	return out
 }
 
 // countingReader wraps an io.Reader and tracks the total number of bytes read
@@ -92,8 +183,13 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 // parseFeed reads CIDR/IP lines from r and returns a canonicalized set.
-// It refuses both explicit default-route entries (#9248) and a canonical
-// prefix union that covers an entire address family (#10711).
+// It strips an optional leading UTF-8 BOM on line 1, ignores blank lines and
+// full-line `#`, `//`, and `;` comments (#19378), and refuses both explicit
+// default-route entries (#9248) and a canonical prefix union that covers an
+// entire address family (#10711). Any remaining unparseable line (or refused
+// default route) is counted, sampled, and folded into a deterministic
+// invalid-line digest so downstream guards can distinguish unchanged stray
+// headers/banners from new or substituted corruption (#2993, #19378).
 //
 // The body is bounded on TWO axes (#3934) so a huge/infinite body or a MITM on
 // a plaintext-http feed cannot OOM the daemon:
@@ -107,6 +203,7 @@ func (c *countingReader) Read(p []byte) (int, error) {
 func parseFeed(r io.Reader) (fetchResult, error) {
 	var prefixes []string
 	var invalidLines int
+	var invalidHasher invalidLineHasher
 	var invalidSample []string
 	var invalidSampleBytes int   // running total of retained sample-entry lengths (#4922)
 	var refusedDefaultRoutes int // #9248: whole-address-space lines refused
@@ -115,9 +212,17 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 	cr := &countingReader{r: io.LimitReader(r, maxFeedBodyBytes+1)}
 	scanner := bufio.NewScanner(cr)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	firstLine := true
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+		rawLine := scanner.Text()
+		if firstLine {
+			// Strip a leading UTF-8 BOM on line 1 (#19378) so BOM-prefixed
+			// feeds neither drop their first prefix nor falsely degrade.
+			rawLine = strings.TrimPrefix(rawLine, "\xef\xbb\xbf")
+			firstLine = false
+		}
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, ";") {
 			continue
 		}
 		// Validate + canonicalize as CIDR or plain IP.
@@ -142,6 +247,7 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 			// not evade this refusal by splitting the address space into ranges.
 			refusedDefaultRoutes++
 			invalidLines++
+			invalidHasher.add(invalidKindDefaultRoute, line)
 			if len(invalidSample) < maxInvalidSample && invalidSampleBytes < maxInvalidSampleTotalBytes {
 				entry := boundInvalidSample("default route refused: " + line)
 				invalidSample = append(invalidSample, entry)
@@ -174,6 +280,7 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 			// (maxInvalidSample) and an aggregate BYTE budget
 			// (maxInvalidSampleTotalBytes) gate the append.
 			invalidLines++
+			invalidHasher.add(invalidKindMalformed, line)
 			if len(invalidSample) < maxInvalidSample && invalidSampleBytes < maxInvalidSampleTotalBytes {
 				entry := boundInvalidSample(line)
 				invalidSample = append(invalidSample, entry)
@@ -219,6 +326,7 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 		prefixes:      canon,
 		hash:          hashPrefixes(canon),
 		invalidLines:  invalidLines,
+		invalidDigest: invalidHasher.sum(),
 		invalidSample: invalidSample,
 	}, nil
 }

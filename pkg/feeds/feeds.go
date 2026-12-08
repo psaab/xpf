@@ -282,12 +282,16 @@ type feedState struct {
 	// Parse-quality of the INSTALLED snapshot (#2993). A feed body may mix
 	// valid + invalid lines: the valid prefixes are installed but the skipped
 	// invalid lines are no longer silent. invalidLines counts every malformed
-	// line in the last successfully-installed body; invalidSample keeps up to
+	// line in the last successfully-installed body; invalidDigest records their
+	// deterministic SHA-256 digest (#19378, zero when invalidLines == 0) so
+	// #16085 can distinguish unchanged constant stray lines (e.g. a CSV header)
+	// from new or substituted corruption; invalidSample keeps up to
 	// maxInvalidSample offenders for display, each a byte-bounded, escaped
-	// prefix + length annotation (#4922), NOT the verbatim line. Both are
+	// prefix + length annotation (#4922), NOT the verbatim line. All three are
 	// zero/nil for a clean body (no behaviour change) and are cleared on a
 	// drop-to-empty.
 	invalidLines  int
+	invalidDigest [32]byte
 	invalidSample []string
 
 	// Fetch status (separate from the active snapshot).
@@ -773,6 +777,7 @@ func carryForwardSnapshot(dst, src *feedState) {
 	dst.lastFetch = src.lastFetch
 	dst.lastSuccess = src.lastSuccess
 	dst.invalidLines = src.invalidLines
+	dst.invalidDigest = src.invalidDigest
 	dst.invalidSample = append([]string(nil), src.invalidSample...)
 }
 
@@ -1432,6 +1437,7 @@ func cloneFetchResult(res fetchResult) fetchResult {
 		prefixes:      append([]string(nil), res.prefixes...),
 		hash:          res.hash,
 		invalidLines:  res.invalidLines,
+		invalidDigest: res.invalidDigest,
 		invalidSample: append([]string(nil), res.invalidSample...),
 	}
 }
@@ -1542,6 +1548,34 @@ func malformedShrinkTripped16085(invalidLines int, installed, candidate []string
 		return false
 	}
 	return retainedPrefixCount(installed, candidate) < len(installed)
+}
+
+// malformedShrinkTrippedWithBaseline reports whether a degraded candidate
+// drops any previously-enforced installed prefix due to NEW or CHANGED
+// malformed lines (#16085, #19378). A persistently-degraded feed carrying the
+// exact same constant stray line(s) (e.g. a CSV header or banner) already
+// present in the installed snapshot produces the identical invalid-line count
+// and deterministic invalid-line digest on every fetch; exempting that
+// byte-identical baseline lets normal prefix rotations and new deny entries
+// install (still subject to #11059/#14395 shrink/churn guards and still
+// reported Degraded per #2993), while any new malformed line (count change) or
+// substituted malformed line (digest change, or an unset baseline digest)
+// still refuses fail-closed via malformedShrinkTripped16085.
+func malformedShrinkTrippedWithBaseline(
+	installedInvalidLines int,
+	installedInvalidDigest [32]byte,
+	candidateInvalidLines int,
+	candidateInvalidDigest [32]byte,
+	installed, candidate []string,
+) bool {
+	if candidateInvalidLines > 0 &&
+		installedInvalidLines > 0 &&
+		candidateInvalidLines == installedInvalidLines &&
+		installedInvalidDigest != ([32]byte{}) &&
+		candidateInvalidDigest == installedInvalidDigest {
+		return false
+	}
+	return malformedShrinkTripped16085(candidateInvalidLines, installed, candidate)
 }
 
 func thresholdsForFeed(fs *feedState) shrinkGuardThresholds {
@@ -1683,7 +1717,11 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	// refusing it here on malformed lines alone could wedge a legitimate
 	// small feed whose first body is degraded.
 	malformedTripped := fs.hasSnapshot && baselineHash != res.hash &&
-		malformedShrinkTripped16085(res.invalidLines, fs.prefixes, res.prefixes)
+		malformedShrinkTrippedWithBaseline(
+			fs.invalidLines, fs.invalidDigest,
+			res.invalidLines, res.invalidDigest,
+			fs.prefixes, res.prefixes,
+		)
 	// #12882: an outstanding refusal SURVIVES a hold-interval drop, so the
 	// exact refused candidate cannot return as an unacknowledged bootstrap.
 	// The pin matches the fetch against the remembered candidate tuple and
@@ -1758,7 +1796,8 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 			fs.shrinkCandidateResult = cloneFetchResult(res)
 		} else if len(fs.shrinkCandidateResult.prefixes) != newCount ||
 			fs.shrinkCandidateResult.hash != res.hash ||
-			fs.shrinkCandidateResult.invalidLines != res.invalidLines {
+			fs.shrinkCandidateResult.invalidLines != res.invalidLines ||
+			fs.shrinkCandidateResult.invalidDigest != res.invalidDigest {
 			fs.shrinkCandidateResult = cloneFetchResult(res)
 		}
 		fs.shrinkRefusalCount++
@@ -1893,6 +1932,7 @@ func (m *Manager) commitSnapshotLocked(fs *feedState, res fetchResult, priorHigh
 	fs.lastError = ""
 	fs.staleSince = time.Time{}
 	fs.invalidLines = res.invalidLines
+	fs.invalidDigest = res.invalidDigest
 	fs.invalidSample = append([]string(nil), res.invalidSample...)
 	newCount := len(fs.prefixes)
 	if guardBypass || newCount >= fs.shrinkHighWaterCount {
@@ -2114,12 +2154,16 @@ func (m *Manager) recordFailureLocked(fs *feedState, ferr error) feedFailureTran
 	return transition
 }
 
+// dropSnapshotToEmptyLocked clears the active installed snapshot and its
+// parse-quality baseline when an explicit hold-interval expires, while
+// preserving any outstanding shrink refusal (#12882).
 func dropSnapshotToEmptyLocked(fs *feedState) {
 	fs.prefixes = nil
 	fs.hash = [32]byte{}
 	fs.hasSnapshot = false
 	fs.staleSince = time.Time{}
 	fs.invalidLines = 0
+	fs.invalidDigest = [32]byte{}
 	fs.invalidSample = nil
 	fs.holdDropped = true
 	fs.publishGen++
