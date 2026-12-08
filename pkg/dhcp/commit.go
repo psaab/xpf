@@ -367,24 +367,122 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 	}
 	m.mu.Unlock()
 
-	m.persistLease(key, lease)
+	if !m.persistLease(key, lease) {
+		m.mu.Lock()
+		if m.leases[key] == lease {
+			lease.raPersistDirty = true
+		}
+		m.mu.Unlock()
+	}
 	m.notifyLeaseStateChanged(prev, lease, applyPDs && (delegatedPrefixesChanged(prevPDs, prefixes) || depChanged), true)
 	return nil
 }
 
+// raExpiryPersistNeeded reports whether an RA expiry changed enough relative
+// to the last-persisted watermark to warrant rewriting the durable lease file
+// (#19360). Identical whole-second timestamps never rewrite; newly added,
+// cleared, or shortened expiries rewrite immediately; expiry extensions
+// coalesce until the on-disk remaining lifetime is at most half of the new
+// remaining lifetime.
+func raExpiryPersistNeeded(diskExp, curExp, now time.Time) bool {
+	if curExp.IsZero() != diskExp.IsZero() {
+		return true
+	}
+	if curExp.IsZero() {
+		return false
+	}
+	if curExp.Unix() == diskExp.Unix() {
+		return false
+	}
+	if curExp.Unix() < diskExp.Unix() {
+		return true
+	}
+	curRem := curExp.Sub(now)
+	if curRem <= 0 {
+		return false
+	}
+	return diskExp.Sub(now) <= curRem/2
+}
+
+// raPersistNeeded reports whether an RA-only state update must rewrite the
+// durable lease file (#19360). Pending dirty writes and content changes always
+// persist; unchanged periodic 30s refreshes skip disk writes unless an RA
+// expiry shortened or crossed its half-life watermark.
+func raPersistNeeded(prev, next *Lease, now time.Time) bool {
+	if prev == nil || prev.raPersistDirty || next.raPersistDirty || leaseContentChanged(prev, next) {
+		return true
+	}
+	if next.Family != AFInet6 {
+		return false
+	}
+	if prev.raGatewayPreference != next.raGatewayPreference {
+		return true
+	}
+	diskGWExp := prev.raGatewayExpiresAt
+	diskRouteExp := prev.raRouteExpires
+	if !prev.raPersistedGatewayExp.IsZero() || len(prev.raPersistedRouteExp) > 0 {
+		diskGWExp = prev.raPersistedGatewayExp
+		diskRouteExp = prev.raPersistedRouteExp
+	}
+	if raExpiryPersistNeeded(diskGWExp, next.raGatewayExpiresAt, now) {
+		return true
+	}
+	for _, route := range next.ClasslessRoutes {
+		key := leaseRouteKey(route)
+		if raExpiryPersistNeeded(diskRouteExp[key], next.raRouteExpires[key], now) {
+			return true
+		}
+	}
+	return false
+}
+
 // commitRouterAdvertisementState stores a lease update whose only source is
 // RA observation. Address application and PD reconciliation belong to DHCP
-// exchanges, not the independent Router-Solicitation timer.
-func (m *Manager) commitRouterAdvertisementState(key clientKey, lease, prev *Lease) {
+// exchanges, not the independent Router-Solicitation timer. Unchanged periodic
+// RA refreshes skip durable disk writes and recompile notifications, and
+// persisted-expiry watermarks advance only after persistLease confirms disk
+// durability so transient write failures retry on the next tick (#19360).
+func (m *Manager) commitRouterAdvertisementState(key clientKey, lease, prev *Lease) *Lease {
+	if lease == nil {
+		return nil
+	}
+	persist := raPersistNeeded(prev, lease, m.now())
+	stored := *lease
+	if prev != nil {
+		if !prev.raPersistedGatewayExp.IsZero() || len(prev.raPersistedRouteExp) > 0 {
+			stored.raPersistedGatewayExp = prev.raPersistedGatewayExp
+			stored.raPersistedRouteExp = cloneRARouteExpiries(prev.raPersistedRouteExp)
+		} else {
+			stored.raPersistedGatewayExp = prev.raGatewayExpiresAt
+			stored.raPersistedRouteExp = cloneRARouteExpiries(prev.raRouteExpires)
+		}
+		stored.raPersistDirty = persist || prev.raPersistDirty
+	} else {
+		stored.raPersistDirty = persist
+	}
 	m.mu.Lock()
 	if m.resetFenced {
 		m.mu.Unlock()
-		return
+		return lease
 	}
-	m.leases[key] = lease
+	m.leases[key] = &stored
 	m.mu.Unlock()
-	m.persistLease(key, lease)
-	m.notifyLeaseStateChanged(prev, lease, false, false)
+
+	result := &stored
+	if persist && m.persistLease(key, &stored) {
+		confirmed := stored
+		confirmed.raPersistedGatewayExp = confirmed.raGatewayExpiresAt
+		confirmed.raPersistedRouteExp = cloneRARouteExpiries(confirmed.raRouteExpires)
+		confirmed.raPersistDirty = false
+		m.mu.Lock()
+		if !m.resetFenced && m.leases[key] == &stored {
+			m.leases[key] = &confirmed
+			result = &confirmed
+		}
+		m.mu.Unlock()
+	}
+	m.notifyLeaseStateChanged(prev, result, false, false)
+	return result
 }
 
 func (m *Manager) notifyLeaseStateChanged(prev, lease *Lease, pdChanged, retryUnchangedLease bool) {

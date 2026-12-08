@@ -250,7 +250,19 @@ the debounced `onAddressChange` callback when content changed.
   Route Information options are retained as IPv6 `ClasslessRoutes`; their
   per-route lifetime zero withdraws only the matching destination/next-hop,
   silence retains an unexpired route, and the shared classless broad/martian
-  gates protect both FRR and management-VRF installation.
+  gates protect both FRR and management-VRF installation. Router discovery
+  and RA retention are bounded against on-link floods (#19360): collection
+  caps distinct link-local sources (`maxObservedRARouters = 16`, allowing
+  non-empty newcomers to displace empty `RouterLifetime == 0` / zero-RIO
+  slots) and enforces separate `maxRARoutesPerRA = 64` budgets for live and
+  withdrawal RIOs per RA/router; leases retain at most
+  `maxRARoutesPerLease = 64` admitted RIO routes (resolving final per-key
+  withdrawals before live upserts so freed slots are immediately reusable);
+  both RIO and RA gateway lifetimes clamp at `maxRARouteLifetime = 24h`;
+  per-route RA expiries and RA gateway expiry/preference persist across
+  restarts (with bounded `maxRARouteLifetime` fallback for legacy v1 files);
+  and unchanged periodic 30s RA refreshes skip durable disk rewrites and
+  recompiles (retaining a dirty flag to retry after transient write errors).
 
 - **Successful T1 renew / T2 rebind is committed**, and the run loop
   returns to the T1 wait with timers recomputed from the renewed

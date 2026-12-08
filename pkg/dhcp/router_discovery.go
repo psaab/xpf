@@ -18,6 +18,16 @@ const (
 	raPrefLow       = 0
 	raPrefMedium    = 1
 	raPrefHigh      = 2
+	// maxObservedRARouters bounds distinct link-local RA sources tracked in
+	// one router-discovery collection window (#19360). Updates and withdrawals
+	// for already-tracked sources still apply when at the cap.
+	maxObservedRARouters = 16
+	// maxRARoutesPerRA bounds distinct live (lifetime > 0) and distinct
+	// withdrawal (lifetime == 0) Route Information options retained per RA
+	// packet and per tracked router within a collection window (separate
+	// budgets so lifetime-0 floods cannot starve live RIOs and withdrawals
+	// still pass at the live cap, #19360).
+	maxRARoutesPerRA = maxRARoutesPerLease
 )
 
 type observedRouter struct {
@@ -46,7 +56,17 @@ func raPreferenceRank(pref ndp.Preference) int {
 }
 
 func routeInformationOptions(options []ndp.Option, observed time.Time) []observedRouteInformation {
-	var routes []observedRouteInformation
+	routes, _ := parseRouteInformationOptions(options, observed)
+	return routes
+}
+
+func parseRouteInformationOptions(options []ndp.Option, observed time.Time) ([]observedRouteInformation, int) {
+	var (
+		routes  []observedRouteInformation
+		idx     raObservedIndex
+		dropped int
+	)
+	trust := TrustClasslessOverride()
 	for _, option := range options {
 		ri, ok := option.(*ndp.RouteInformation)
 		if !ok || int(ri.PrefixLength) > 128 || !ri.Prefix.Is6() {
@@ -56,13 +76,21 @@ func routeInformationOptions(options []ndp.Option, observed time.Time) []observe
 		if !prefix.IsValid() {
 			continue
 		}
-		routes = append(routes, observedRouteInformation{
-			destination: prefix.Masked(),
-			lifetime:    ri.RouteLifetime,
+		dest := prefix.Masked()
+		lifetime := clampRARouteLifetime(ri.RouteLifetime)
+		if lifetime > 0 && !raRoutePrefixAdmitted(dest, trust) {
+			continue
+		}
+		entry := observedRouteInformation{
+			destination: dest,
+			lifetime:    lifetime,
 			observed:    observed,
-		})
+		}
+		if !idx.upsert(&routes, entry) {
+			dropped++
+		}
 	}
-	return routes
+	return routes, dropped
 }
 
 // routerDiscoveryConn is the subset of ndp.Conn needed to solicit and
@@ -138,20 +166,69 @@ func collectRouterAdvertisements(ctx context.Context, ifi *net.Interface, conn r
 
 	result := make([]observedRouter, 0, 2)
 	bySource := make(map[netip.Addr]int)
-	record := func(addr netip.Addr, lifetime time.Duration, pref int, options []ndp.Option) {
-		now := time.Now()
-		routes := routeInformationOptions(options, now)
-		if i, ok := bySource[addr]; ok {
-			routes = mergeObservedRouteInformation(result[i].routes, routes)
-			result[i] = observedRouter{
-				addr: addr, lifetime: lifetime, pref: pref, observed: now, routes: routes,
-			}
-		} else {
-			bySource[addr] = len(result)
-			result = append(result, observedRouter{
-				addr: addr, lifetime: lifetime, pref: pref, observed: now, routes: routes,
-			})
+	routeIndex := make([]*raObservedIndex, 0, 2)
+	droppedRouters := 0
+	droppedRoutes := 0
+	defer func() {
+		if droppedRouters > 0 || droppedRoutes > 0 {
+			slog.Warn("DHCPv6: RA discovery bounds reached; dropping excess router advertisements",
+				"interface", ifi.Name,
+				"router_limit", maxObservedRARouters,
+				"dropped_routers", droppedRouters,
+				"route_limit", maxRARoutesPerRA,
+				"dropped_routes", droppedRoutes)
 		}
+	}()
+	record := func(addr netip.Addr, lifetime time.Duration, pref int, options []ndp.Option) {
+		i, tracked := bySource[addr]
+		replaceIdx := -1
+		if !tracked && len(result) >= maxObservedRARouters {
+			// Allow a non-empty newcomer to displace a tracked empty slot
+			// (RouterLifetime == 0 and no RIOs) so empty spoofed RAs cannot
+			// lock out real routers, while dropping in O(1) once all slots
+			// hold live/RIO state (#19360).
+			for j := range result {
+				if result[j].lifetime <= 0 && len(result[j].routes) == 0 {
+					replaceIdx = j
+					break
+				}
+			}
+			if replaceIdx < 0 {
+				droppedRouters++
+				return
+			}
+		}
+		now := time.Now()
+		routes, dropped := parseRouteInformationOptions(options, now)
+		clampedLifetime := clampRARouteLifetime(lifetime)
+		if replaceIdx >= 0 && clampedLifetime <= 0 && len(routes) == 0 {
+			droppedRouters++
+			return
+		}
+		droppedRoutes += dropped
+		if tracked {
+			merged, mergeDropped := mergeObservedRouteInformation(result[i].routes, routeIndex[i], routes)
+			droppedRoutes += mergeDropped
+			result[i] = observedRouter{
+				addr: addr, lifetime: clampedLifetime, pref: pref, observed: now, routes: merged,
+			}
+			return
+		}
+		idx := newRAObservedIndex(routes)
+		if replaceIdx >= 0 {
+			delete(bySource, result[replaceIdx].addr)
+			bySource[addr] = replaceIdx
+			routeIndex[replaceIdx] = idx
+			result[replaceIdx] = observedRouter{
+				addr: addr, lifetime: clampedLifetime, pref: pref, observed: now, routes: routes,
+			}
+			return
+		}
+		bySource[addr] = len(result)
+		routeIndex = append(routeIndex, idx)
+		result = append(result, observedRouter{
+			addr: addr, lifetime: clampedLifetime, pref: pref, observed: now, routes: routes,
+		})
 	}
 
 	deadline := time.Now().Add(raCollectWindow)

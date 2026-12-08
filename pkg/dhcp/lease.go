@@ -43,10 +43,16 @@ type Lease struct {
 
 	// raGatewayExpiresAt is the absolute Router Advertisement expiry for
 	// Gateway. It is bounded by the current DHCP lease deadline when used.
-	raGatewayExpiresAt  time.Time
-	raGatewayPreference int
-	raRouteExpires      map[raRouteKey]time.Time
-	leaseExpiryApplies  bool
+	// raPersistedGatewayExp / raPersistedRouteExp track the RA expiry
+	// watermarks last written to disk so periodic 30s RA refreshes avoid
+	// rewriting the durable lease file when nothing meaningful changed (#19360).
+	raGatewayExpiresAt    time.Time
+	raGatewayPreference   int
+	raRouteExpires        map[raRouteKey]time.Time
+	raPersistedGatewayExp time.Time
+	raPersistedRouteExp   map[raRouteKey]time.Time
+	raPersistDirty        bool
+	leaseExpiryApplies    bool
 
 	// serverID is the DHCPv4 server-identifier (option 54) from the ACK
 	// that granted this lease. It is the unicast destination for the

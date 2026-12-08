@@ -2,36 +2,207 @@ package dhcp
 
 import (
 	"context"
+	"log/slog"
 	"net/netip"
 	"time"
 )
 
-const raRefreshInterval = 30 * time.Second
+const (
+	raRefreshInterval = 30 * time.Second
+	// maxRARoutesPerLease caps retained IPv6 RA Route Information routes
+	// per interface lease (#19360). Updates and lifetime-0 withdrawals for
+	// already-tracked routes still succeed when at the cap.
+	maxRARoutesPerLease = 64
+	// maxRARouteLifetime bounds RFC 4191 Route Information (and RA gateway)
+	// lifetimes so a single 0xFFFFFFFF-second (136-year) stateless RA cannot
+	// pin a route indefinitely (#19360).
+	maxRARouteLifetime = 24 * time.Hour
+)
 
 type raRouteKey struct {
 	destination netip.Prefix
 	gateway     netip.Addr
 }
 
-func mergeObservedRouteInformation(prior, next []observedRouteInformation) []observedRouteInformation {
-	if len(next) == 0 {
-		return prior
+func clampRARouteLifetime(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
 	}
-	merged := append([]observedRouteInformation(nil), prior...)
-	for _, route := range next {
-		found := false
-		for i := range merged {
-			if merged[i].destination == route.destination {
-				merged[i] = route
-				found = true
-				break
+	if d > maxRARouteLifetime {
+		return maxRARouteLifetime
+	}
+	return d
+}
+
+func boundedRAExpiry(observed, now time.Time, lifetime time.Duration) time.Time {
+	clamped := clampRARouteLifetime(lifetime)
+	exp := observedAt(observed, now).Add(clamped)
+	maxExp := now.Add(maxRARouteLifetime)
+	if exp.After(maxExp) {
+		return maxExp
+	}
+	return exp
+}
+
+func raRoutePrefixAdmitted(dest netip.Prefix, trust bool) bool {
+	if !dest.IsValid() || !dest.Addr().Is6() {
+		return false
+	}
+	return EvaluateClasslessAdmitGate(ClasslessGateUnsafe, ClasslessAdmitFacts{
+		Learned: dest,
+	}, trust).Admit
+}
+
+// raObservedIndex tracks destination positions and separate live vs withdrawal
+// budgets for observedRouteInformation slices (#19360).
+type raObservedIndex struct {
+	byDest   map[netip.Prefix]int
+	live     int
+	withdraw int
+}
+
+func newRAObservedIndex(routes []observedRouteInformation) *raObservedIndex {
+	idx := &raObservedIndex{
+		byDest: make(map[netip.Prefix]int, len(routes)),
+	}
+	for i, r := range routes {
+		idx.byDest[r.destination] = i
+		if r.lifetime > 0 {
+			idx.live++
+		} else {
+			idx.withdraw++
+		}
+	}
+	return idx
+}
+
+func (idx *raObservedIndex) upsert(dst *[]observedRouteInformation, route observedRouteInformation) bool {
+	if pos, exists := idx.byDest[route.destination]; exists {
+		wasLive := (*dst)[pos].lifetime > 0
+		nowLive := route.lifetime > 0
+		if wasLive != nowLive {
+			if nowLive {
+				if idx.live >= maxRARoutesPerRA {
+					return false
+				}
+				idx.withdraw--
+				idx.live++
+			} else {
+				if idx.withdraw >= maxRARoutesPerRA {
+					return false
+				}
+				idx.live--
+				idx.withdraw++
 			}
 		}
-		if !found {
-			merged = append(merged, route)
+		(*dst)[pos] = route
+		return true
+	}
+	if route.lifetime > 0 {
+		if idx.live >= maxRARoutesPerRA {
+			return false
+		}
+		idx.live++
+	} else {
+		if idx.withdraw >= maxRARoutesPerRA {
+			return false
+		}
+		idx.withdraw++
+	}
+	if idx.byDest == nil {
+		idx.byDest = make(map[netip.Prefix]int)
+	}
+	idx.byDest[route.destination] = len(*dst)
+	*dst = append(*dst, route)
+	return true
+}
+
+// mergeObservedRouteInformation merges next into dst in linear time while
+// preserving first-seen order and enforcing separate maxRARoutesPerRA budgets
+// for live (lifetime > 0) and withdrawal (lifetime == 0) RIOs (#19360).
+// When index is non-nil it is updated in place so repeated RAs from one source
+// avoid copying dst or rebuilding the index on every packet.
+func mergeObservedRouteInformation(
+	dst []observedRouteInformation,
+	index *raObservedIndex,
+	next []observedRouteInformation,
+) ([]observedRouteInformation, int) {
+	if len(next) == 0 {
+		return dst, 0
+	}
+	if index == nil {
+		capHint := min(len(dst)+len(next), 2*maxRARoutesPerRA)
+		index = &raObservedIndex{byDest: make(map[netip.Prefix]int, capHint)}
+		compacted := make([]observedRouteInformation, 0, capHint)
+		for _, route := range dst {
+			index.upsert(&compacted, route)
+		}
+		dst = compacted
+	}
+	dropped := 0
+	for _, route := range next {
+		if !index.upsert(&dst, route) {
+			dropped++
 		}
 	}
-	return merged
+	return dst, dropped
+}
+
+type raRouteTable struct {
+	routes []LeaseRoute
+	index  map[raRouteKey]int
+	live   int
+}
+
+func newRARouteTable(capacity int) *raRouteTable {
+	if capacity > maxRARoutesPerLease {
+		capacity = maxRARoutesPerLease
+	}
+	return &raRouteTable{
+		routes: make([]LeaseRoute, 0, capacity),
+		index:  make(map[raRouteKey]int, capacity),
+	}
+}
+
+func (t *raRouteTable) upsert(route LeaseRoute) bool {
+	key := leaseRouteKey(route)
+	if idx, ok := t.index[key]; ok {
+		t.routes[idx] = route
+		return true
+	}
+	if t.live >= maxRARoutesPerLease {
+		return false
+	}
+	t.index[key] = len(t.routes)
+	t.routes = append(t.routes, route)
+	t.live++
+	return true
+}
+
+func (t *raRouteTable) remove(key raRouteKey) {
+	idx, ok := t.index[key]
+	if !ok {
+		return
+	}
+	t.routes[idx] = LeaseRoute{}
+	delete(t.index, key)
+	t.live--
+}
+
+func (t *raRouteTable) compact() []LeaseRoute {
+	if t.live == 0 {
+		return nil
+	}
+	if t.live == len(t.routes) {
+		return t.routes
+	}
+	out := make([]LeaseRoute, 0, t.live)
+	for _, r := range t.routes {
+		if r.Destination.IsValid() {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func applyIPv6RouterAdvertisements(prior, next *Lease, routers []observedRouter, now time.Time) *Lease {
@@ -43,7 +214,13 @@ func applyIPv6RouterAdvertisements(prior, next *Lease, routers []observedRouter,
 	}
 	updated := *next
 	updated.ClasslessRoutes = nil
-	updated.raRouteExpires = cloneRARouteExpiries(next.raRouteExpires)
+	updated.raRouteExpires = nil
+
+	initCap := len(next.ClasslessRoutes)
+	if prior != nil && len(prior.ClasslessRoutes) > initCap {
+		initCap = len(prior.ClasslessRoutes)
+	}
+	table := newRARouteTable(initCap)
 
 	var held *Lease
 	if prior != nil && prior.Family == AFInet6 {
@@ -57,21 +234,51 @@ func applyIPv6RouterAdvertisements(prior, next *Lease, routers []observedRouter,
 		updated.Gateway = h.Gateway
 		updated.raGatewayExpiresAt = h.raGatewayExpiresAt
 		updated.raGatewayPreference = h.raGatewayPreference
-		updated.raRouteExpires = cloneRARouteExpiries(h.raRouteExpires)
+		if next == prior {
+			updated.raPersistedGatewayExp = prior.raPersistedGatewayExp
+			updated.raPersistedRouteExp = cloneRARouteExpiries(prior.raPersistedRouteExp)
+			updated.raPersistDirty = prior.raPersistDirty
+		} else {
+			updated.raPersistedGatewayExp = time.Time{}
+			updated.raPersistedRouteExp = nil
+			updated.raPersistDirty = false
+		}
 		for _, route := range h.ClasslessRoutes {
-			upsertLeaseRoute(&updated.ClasslessRoutes, route)
+			if !table.upsert(route) {
+				continue
+			}
+			key := leaseRouteKey(route)
+			if expiry, ok := h.raRouteExpires[key]; ok {
+				if updated.raRouteExpires == nil {
+					updated.raRouteExpires = make(map[raRouteKey]time.Time, len(h.ClasslessRoutes))
+				}
+				updated.raRouteExpires[key] = expiry
+			}
 		}
 	}
-	for _, route := range next.ClasslessRoutes {
-		upsertLeaseRoute(&updated.ClasslessRoutes, route)
-		key := leaseRouteKey(route)
-		if expiry, ok := next.raRouteExpires[key]; ok {
-			if updated.raRouteExpires == nil {
-				updated.raRouteExpires = make(map[raRouteKey]time.Time)
+
+	// Skip re-scanning next.ClasslessRoutes when prior == next and held was
+	// populated (the periodic 30s refresh path passes prior=lease, next=lease);
+	// h already holds the expired-and-filtered copy of lease's routes (#19360).
+	if next != prior || held == nil {
+		nextDHCPExpiry := leaseDeadline(next)
+		for _, route := range next.ClasslessRoutes {
+			key := leaseRouteKey(route)
+			expiry, hasExpiry := next.raRouteExpires[key]
+			if hasExpiry && !expiry.IsZero() && raStateExpired(expiry, nextDHCPExpiry, now) {
+				continue
 			}
-			updated.raRouteExpires[key] = expiry
-		} else {
-			delete(updated.raRouteExpires, key)
+			if !table.upsert(route) {
+				continue
+			}
+			if hasExpiry {
+				if updated.raRouteExpires == nil {
+					updated.raRouteExpires = make(map[raRouteKey]time.Time, len(next.ClasslessRoutes))
+				}
+				updated.raRouteExpires[key] = expiry
+			} else {
+				delete(updated.raRouteExpires, key)
+			}
 		}
 	}
 
@@ -82,7 +289,7 @@ func applyIPv6RouterAdvertisements(prior, next *Lease, routers []observedRouter,
 			!routerWithdrawn(routers, held.Gateway)
 		if !retainHeld {
 			updated.Gateway = router.addr
-			updated.raGatewayExpiresAt = observedAt(router.observed, now).Add(router.lifetime)
+			updated.raGatewayExpiresAt = boundedRAExpiry(router.observed, now, router.lifetime)
 			updated.raGatewayPreference = router.pref
 		}
 	} else if held != nil && routerWithdrawn(routers, held.Gateway) {
@@ -91,32 +298,71 @@ func applyIPv6RouterAdvertisements(prior, next *Lease, routers []observedRouter,
 		updated.raGatewayPreference = 0
 	}
 
+	// Resolve final last-wins RIO state per (destination, gateway), apply all
+	// final withdrawals before live upserts so cap slots freed by withdrawals
+	// anywhere in the window are immediately available to replacements (#19360).
+	type resolvedRARoute struct {
+		key   raRouteKey
+		route observedRouteInformation
+	}
+	var (
+		resolved    []resolvedRARoute
+		resolvedIdx map[raRouteKey]int
+	)
 	for _, router := range routers {
 		if !router.addr.Is6() || !router.addr.IsLinkLocalUnicast() {
 			continue
 		}
+		gateway := router.addr.WithZone("")
 		for _, route := range router.routes {
 			if !route.destination.IsValid() || !route.destination.Addr().Is6() {
 				continue
 			}
-			gateway := router.addr.WithZone("")
 			key := raRouteKey{destination: route.destination.Masked(), gateway: gateway}
-			if route.lifetime <= 0 {
-				removeLeaseRoute(&updated.ClasslessRoutes, key.destination, key.gateway)
-				delete(updated.raRouteExpires, key)
+			if pos, exists := resolvedIdx[key]; exists {
+				resolved[pos].route = route
 				continue
 			}
-			if updated.raRouteExpires == nil {
-				updated.raRouteExpires = make(map[raRouteKey]time.Time)
+			if resolvedIdx == nil {
+				resolvedIdx = make(map[raRouteKey]int)
 			}
-			updated.raRouteExpires[key] = observedAt(route.observed, now).Add(route.lifetime)
-			upsertLeaseRoute(&updated.ClasslessRoutes, LeaseRoute{
-				Destination: key.destination,
-				Gateway:     gateway,
-			})
+			resolvedIdx[key] = len(resolved)
+			resolved = append(resolved, resolvedRARoute{key: key, route: route})
 		}
 	}
+	for _, item := range resolved {
+		if item.route.lifetime <= 0 {
+			table.remove(item.key)
+			delete(updated.raRouteExpires, item.key)
+		}
+	}
+	trust := TrustClasslessOverride()
+	droppedCap := 0
+	for _, item := range resolved {
+		if item.route.lifetime <= 0 {
+			continue
+		}
+		if !raRoutePrefixAdmitted(item.key.destination, trust) {
+			continue
+		}
+		if !table.upsert(LeaseRoute{
+			Destination: item.key.destination,
+			Gateway:     item.key.gateway,
+		}) {
+			droppedCap++
+			continue
+		}
+		if updated.raRouteExpires == nil {
+			updated.raRouteExpires = make(map[raRouteKey]time.Time)
+		}
+		updated.raRouteExpires[item.key] = boundedRAExpiry(item.route.observed, now, item.route.lifetime)
+	}
+	if droppedCap > 0 {
+		slog.Warn("DHCPv6: RA route-information cap reached; dropping excess routes",
+			"interface", updated.Interface, "limit", maxRARoutesPerLease, "dropped", droppedCap)
+	}
 
+	updated.ClasslessRoutes = table.compact()
 	expireIPv6RouterState(&updated, now)
 	return &updated
 }
@@ -168,27 +414,6 @@ func observedAt(observed, fallback time.Time) time.Time {
 	return observed
 }
 
-func upsertLeaseRoute(routes *[]LeaseRoute, route LeaseRoute) {
-	for i := range *routes {
-		if (*routes)[i].Destination == route.Destination && (*routes)[i].Gateway == route.Gateway {
-			(*routes)[i] = route
-			return
-		}
-	}
-	*routes = append(*routes, route)
-}
-
-func removeLeaseRoute(routes *[]LeaseRoute, destination netip.Prefix, gateway netip.Addr) {
-	for i := 0; i < len(*routes); {
-		if (*routes)[i].Destination == destination && (*routes)[i].Gateway == gateway {
-			copy((*routes)[i:], (*routes)[i+1:])
-			*routes = (*routes)[:len(*routes)-1]
-			continue
-		}
-		i++
-	}
-}
-
 func leaseDeadline(lease *Lease) time.Time {
 	if lease == nil || !lease.leaseExpiryApplies || lease.LeaseTime <= 0 || lease.Obtained.IsZero() {
 		return time.Time{}
@@ -214,17 +439,21 @@ func expireIPv6RouterState(lease *Lease, now time.Time) {
 		lease.raGatewayExpiresAt = time.Time{}
 		lease.raGatewayPreference = 0
 	}
-	for i := 0; i < len(lease.ClasslessRoutes); {
-		route := lease.ClasslessRoutes[i]
+	kept := lease.ClasslessRoutes[:0]
+	for _, route := range lease.ClasslessRoutes {
 		key := leaseRouteKey(route)
 		expiry := lease.raRouteExpires[key]
 		if !expiry.IsZero() && raStateExpired(expiry, dhcpExpiry, now) {
-			copy(lease.ClasslessRoutes[i:], lease.ClasslessRoutes[i+1:])
-			lease.ClasslessRoutes = lease.ClasslessRoutes[:len(lease.ClasslessRoutes)-1]
 			delete(lease.raRouteExpires, key)
 			continue
 		}
-		i++
+		kept = append(kept, route)
+	}
+	clear(lease.ClasslessRoutes[len(kept):])
+	if len(kept) == 0 {
+		lease.ClasslessRoutes = nil
+	} else {
+		lease.ClasslessRoutes = kept
 	}
 }
 
@@ -342,17 +571,16 @@ func (m *Manager) refreshIPv6RouterState(ctx context.Context, key clientKey, ifa
 	expired := *lease
 	expired.ClasslessRoutes = append([]LeaseRoute(nil), lease.ClasslessRoutes...)
 	expired.raRouteExpires = cloneRARouteExpiries(lease.raRouteExpires)
-	expireIPv6RouterState(&expired, time.Now())
+	expireIPv6RouterState(&expired, m.now())
 	if leaseContentChanged(lease, &expired) {
-		m.commitRouterAdvertisementState(key, &expired, lease)
-		lease = &expired
+		lease = m.commitRouterAdvertisementState(key, &expired, lease)
 	}
 
 	routers := m.observedRouterAdvertisements(ctx, ifaceName)
 	if ctx.Err() != nil {
 		return lease, false
 	}
-	refreshed := applyIPv6RouterAdvertisements(lease, lease, routers, time.Now())
-	m.commitRouterAdvertisementState(key, refreshed, lease)
+	refreshed := applyIPv6RouterAdvertisements(lease, lease, routers, m.now())
+	refreshed = m.commitRouterAdvertisementState(key, refreshed, lease)
 	return refreshed, true
 }

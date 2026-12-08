@@ -39,24 +39,26 @@ import (
 const leaseStateVersion = 1
 
 type persistedLease struct {
-	Version      int              `json:"version"`
-	Interface    string           `json:"interface"`
-	Family       int              `json:"family"`
-	Address      string           `json:"address,omitempty"`
-	Gateway      string           `json:"gateway,omitempty"`
-	DNS          []string         `json:"dns,omitempty"`
-	DomainSearch []string         `json:"domain_search,omitempty"`
-	LeaseTimeNs  int64            `json:"lease_time_ns"`
-	ObtainedUnix int64            `json:"obtained_unix"`
-	RenewAtNs    int64            `json:"renew_at_ns,omitempty"`
-	RebindAtNs   int64            `json:"rebind_at_ns,omitempty"`
-	Routes       []persistedRoute `json:"routes,omitempty"`
-	ServerID     string           `json:"server_id,omitempty"`
-	ServerDUID   string           `json:"server_duid,omitempty"`
-	ClientDUID   string           `json:"client_duid,omitempty"`
-	BootID       string           `json:"boot_id,omitempty"`
-	MachineID    string           `json:"machine_id,omitempty"`
-	PDs          []persistedPD    `json:"pds,omitempty"`
+	Version              int              `json:"version"`
+	Interface            string           `json:"interface"`
+	Family               int              `json:"family"`
+	Address              string           `json:"address,omitempty"`
+	Gateway              string           `json:"gateway,omitempty"`
+	DNS                  []string         `json:"dns,omitempty"`
+	DomainSearch         []string         `json:"domain_search,omitempty"`
+	LeaseTimeNs          int64            `json:"lease_time_ns"`
+	ObtainedUnix         int64            `json:"obtained_unix"`
+	RenewAtNs            int64            `json:"renew_at_ns,omitempty"`
+	RebindAtNs           int64            `json:"rebind_at_ns,omitempty"`
+	RAGatewayExpiresUnix int64            `json:"ra_gateway_expires_unix,omitempty"`
+	RAGatewayPreference  int              `json:"ra_gateway_preference,omitempty"`
+	Routes               []persistedRoute `json:"routes,omitempty"`
+	ServerID             string           `json:"server_id,omitempty"`
+	ServerDUID           string           `json:"server_duid,omitempty"`
+	ClientDUID           string           `json:"client_duid,omitempty"`
+	BootID               string           `json:"boot_id,omitempty"`
+	MachineID            string           `json:"machine_id,omitempty"`
+	PDs                  []persistedPD    `json:"pds,omitempty"`
 }
 
 // Deployment-identity readers for persisted lease binding (#19263).
@@ -125,8 +127,9 @@ func (m *Manager) currentClientDUIDHex(ifaceName, wantDUIDType string) (string, 
 }
 
 type persistedRoute struct {
-	Destination string `json:"destination"`
-	Gateway     string `json:"gateway"`
+	Destination   string `json:"destination"`
+	Gateway       string `json:"gateway"`
+	RAExpiresUnix int64  `json:"ra_expires_unix,omitempty"`
 }
 
 type persistedPD struct {
@@ -188,8 +191,23 @@ func (l *Lease) toPersisted(pds []DelegatedPrefix) persistedLease {
 	for _, d := range l.DNS {
 		pl.DNS = append(pl.DNS, d.String())
 	}
+	if l.Family == AFInet6 {
+		if !l.raGatewayExpiresAt.IsZero() {
+			pl.RAGatewayExpiresUnix = l.raGatewayExpiresAt.Unix()
+		}
+		pl.RAGatewayPreference = l.raGatewayPreference
+	}
 	for _, r := range l.ClasslessRoutes {
-		pl.Routes = append(pl.Routes, persistedRoute{Destination: prefixString(r.Destination), Gateway: addrString(r.Gateway)})
+		pr := persistedRoute{
+			Destination: prefixString(r.Destination),
+			Gateway:     addrString(r.Gateway),
+		}
+		if l.Family == AFInet6 {
+			if exp, ok := l.raRouteExpires[leaseRouteKey(r)]; ok && !exp.IsZero() {
+				pr.RAExpiresUnix = exp.Unix()
+			}
+		}
+		pl.Routes = append(pl.Routes, pr)
 	}
 	if l.v6ServerDUID != nil {
 		pl.ServerDUID = hex.EncodeToString(l.v6ServerDUID.ToBytes())
@@ -242,6 +260,15 @@ func (pl persistedLease) toLease() (*Lease, []DelegatedPrefix, error) {
 		}
 		lease.DNS = append(lease.DNS, a)
 	}
+	if pl.RAGatewayExpiresUnix < 0 {
+		return nil, nil, fmt.Errorf("negative ra_gateway_expires_unix %d", pl.RAGatewayExpiresUnix)
+	}
+	if lease.Family == AFInet6 && lease.Gateway.IsValid() && pl.RAGatewayExpiresUnix > 0 {
+		lease.raGatewayExpiresAt = time.Unix(pl.RAGatewayExpiresUnix, 0)
+		lease.raGatewayPreference = pl.RAGatewayPreference
+	}
+	seenRoutes := make(map[raRouteKey]struct{}, len(pl.Routes))
+	droppedRoutes := 0
 	for _, r := range pl.Routes {
 		d, err := netip.ParsePrefix(r.Destination)
 		if err != nil {
@@ -251,7 +278,30 @@ func (pl persistedLease) toLease() (*Lease, []DelegatedPrefix, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		lease.ClasslessRoutes = append(lease.ClasslessRoutes, LeaseRoute{Destination: d, Gateway: g})
+		if r.RAExpiresUnix < 0 {
+			return nil, nil, fmt.Errorf("negative ra_expires_unix %d for %s", r.RAExpiresUnix, r.Destination)
+		}
+		route := LeaseRoute{Destination: d.Masked(), Gateway: g.WithZone("")}
+		key := leaseRouteKey(route)
+		if _, dup := seenRoutes[key]; dup {
+			continue
+		}
+		if lease.Family == AFInet6 && len(lease.ClasslessRoutes) >= maxRARoutesPerLease {
+			droppedRoutes++
+			continue
+		}
+		seenRoutes[key] = struct{}{}
+		lease.ClasslessRoutes = append(lease.ClasslessRoutes, route)
+		if lease.Family == AFInet6 && r.RAExpiresUnix > 0 {
+			if lease.raRouteExpires == nil {
+				lease.raRouteExpires = make(map[raRouteKey]time.Time)
+			}
+			lease.raRouteExpires[key] = time.Unix(r.RAExpiresUnix, 0)
+		}
+	}
+	if droppedRoutes > 0 {
+		slog.Warn("DHCPv6: capped persisted RA routes on load",
+			"interface", pl.Interface, "limit", maxRARoutesPerLease, "dropped", droppedRoutes)
 	}
 	if pl.ServerID != "" {
 		a, err := netip.ParseAddr(pl.ServerID)
@@ -293,19 +343,22 @@ func (pl persistedLease) toLease() (*Lease, []DelegatedPrefix, error) {
 }
 
 // persistLease durably stores the committed lease for key (DurableState,
-// #1894). Called from commitLease AFTER the in-memory store. Errors are
-// logged, never returned: a persist failure must not fail the commit or
-// drop a live lease — the worst case degrades to the pre-#16566 restart
-// behavior for that lease.
+// #1894). Called from commitLease / commitRouterAdvertisementState AFTER the
+// in-memory store. Errors are logged, never returned as an error: a persist
+// failure must not fail the commit or drop a live lease — the worst case
+// degrades to the pre-#16566 restart behavior for that lease. Returns true iff
+// no disk write was needed (m.stateDir == "") or the durable write succeeded,
+// so callers only advance RA persisted-expiry watermarks after confirmed disk
+// writes (#19360).
 // Every committed lease is persisted, including address-less v6 leases.
-func (m *Manager) persistLease(key clientKey, lease *Lease) {
+func (m *Manager) persistLease(key clientKey, lease *Lease) bool {
 	if lease == nil || m.stateDir == "" {
-		return
+		return true
 	}
 	m.mu.Lock()
 	if m.resetFenced {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	var pds []DelegatedPrefix
 	if key.family == AFInet6 {
@@ -316,7 +369,7 @@ func (m *Manager) persistLease(key clientKey, lease *Lease) {
 	path, err := m.leaseStatePath(key.iface, key.family)
 	if err != nil {
 		slog.Warn("DHCP: lease-state path", "interface", key.iface, "err", err)
-		return
+		return false
 	}
 	pl := lease.toPersisted(pds)
 	pl.BootID = currentLeaseBootID()
@@ -329,21 +382,23 @@ func (m *Manager) persistLease(key clientKey, lease *Lease) {
 	data, err := json.Marshal(pl)
 	if err != nil {
 		slog.Warn("DHCP: marshal lease state", "interface", key.iface, "err", err)
-		return
+		return false
 	}
 	m.persistMu.RLock()
 	defer m.persistMu.RUnlock()
 	if m.persistFenced {
-		return
+		return false
 	}
 	if err := fsatomic.MkdirAllDurable(m.stateDir, 0755); err != nil {
 		slog.Warn("DHCP: lease-state mkdir", "interface", key.iface, "err", err)
-		return
+		return false
 	}
 	if err := fsatomic.WriteFileDurable(path, data, 0644); err != nil {
 		slog.Warn("DHCP: persist lease state failed (restart will re-acquire)",
 			"interface", key.iface, "family", key.family, "err", err)
+		return false
 	}
+	return true
 }
 
 // deletePersistedLease removes the durable lease state for key. Used on
@@ -462,6 +517,42 @@ func (m *Manager) loadPersistedLease(key clientKey, wantDUIDType string, now tim
 		return nil, nil, false
 	}
 	lease.Obtained = anchorToMonotonic(lease.Obtained, now)
+	if lease.Family == AFInet6 {
+		hadGateway := lease.Gateway.IsValid()
+		routeCountBefore := len(lease.ClasslessRoutes)
+		synthesizedFallback := false
+		if !lease.raGatewayExpiresAt.IsZero() {
+			lease.raGatewayExpiresAt = anchorDeadlineToMonotonic(lease.raGatewayExpiresAt, now, maxRARouteLifetime)
+		} else if lease.Gateway.IsValid() {
+			// Legacy persisted IPv6 lease file without ra_gateway_expires_unix (#19360):
+			// bound re-adopted RA gateway to maxRARouteLifetime so it still expires
+			// cleanly after restart instead of surviving indefinitely.
+			lease.raGatewayExpiresAt = now.Add(maxRARouteLifetime)
+			synthesizedFallback = true
+		}
+		for _, route := range lease.ClasslessRoutes {
+			rkey := leaseRouteKey(route)
+			if exp, ok := lease.raRouteExpires[rkey]; ok && !exp.IsZero() {
+				lease.raRouteExpires[rkey] = anchorDeadlineToMonotonic(exp, now, maxRARouteLifetime)
+			} else {
+				// Legacy persisted IPv6 lease file without ra_expires_unix (#19360):
+				// bound re-adopted routes to maxRARouteLifetime so they still expire
+				// cleanly after restart instead of surviving indefinitely.
+				if lease.raRouteExpires == nil {
+					lease.raRouteExpires = make(map[raRouteKey]time.Time, len(lease.ClasslessRoutes))
+				}
+				lease.raRouteExpires[rkey] = now.Add(maxRARouteLifetime)
+				synthesizedFallback = true
+			}
+		}
+		expireIPv6RouterState(lease, now)
+		prunedOnLoad := (hadGateway && !lease.Gateway.IsValid()) || len(lease.ClasslessRoutes) != routeCountBefore
+		lease.raPersistedGatewayExp = lease.raGatewayExpiresAt
+		lease.raPersistedRouteExp = cloneRARouteExpiries(lease.raRouteExpires)
+		if synthesizedFallback || prunedOnLoad || len(pl.Routes) != len(lease.ClasslessRoutes) {
+			lease.raPersistDirty = true
+		}
+	}
 	// Drop already-expired PDs.
 	live := pds[:0]
 	for _, pd := range pds {
@@ -492,6 +583,24 @@ func anchorToMonotonic(ts, now time.Time) time.Time {
 		return now
 	}
 	return now.Add(-elapsed)
+}
+
+// anchorDeadlineToMonotonic attaches now's monotonic clock reading to a
+// wall-only persisted future deadline while clamping remaining lifetime to
+// [0, maxRemaining] (#19360, #19523). Already-elapsed deadlines return now
+// so expireIPv6RouterState prunes them immediately on load.
+func anchorDeadlineToMonotonic(deadline, now time.Time, maxRemaining time.Duration) time.Time {
+	if deadline.IsZero() {
+		return time.Time{}
+	}
+	remaining := deadline.Sub(now)
+	if remaining <= 0 {
+		return now
+	}
+	if maxRemaining > 0 && remaining > maxRemaining {
+		remaining = maxRemaining
+	}
+	return now.Add(remaining)
 }
 
 // kernelHasAddress reports whether the kernel still holds the lease
