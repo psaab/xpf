@@ -552,7 +552,7 @@ this module states the divergence, not only the compiler.
 | `engine-id` | ignores it; the engine ID is derived (see "Authoritative EngineID derivation") |
 | `name` | ignores it; sysName is `os.Hostname()` |
 | `arp`, `filter-duplicates`, `nonvolatile`, `proxy` | does not implement them |
-| `view`, community `view`, `interface` / `filter-interfaces`, `routing-instance-access`, `health-monitor`, `rmon`, `trap-options source-address` | does not enforce them (#4306, #9416) |
+| `view`, community `view`, `interface` / `filter-interfaces`, `routing-instance-access`, `health-monitor`, `rmon`, `trap-options` (`source-address`, `routing-instance`, `context-oid`, `agent-address`) | does not enforce them (#4306, #9416, #9562; traps select per target between the default routing instance and `vrf-mgmt` when management interfaces are configured, #19338) |
 
 ## Entry points
 
@@ -568,10 +568,16 @@ this module states the divergence, not only the compiler.
   device. The daemon sets it to `vrf-mgmt` when any management interface is
   configured. With a device set, `Bind` opens two UDP/161 listeners
   (#16781): one `SO_BINDTODEVICE`-pinned to the device so management polls
-  reply through the management VRF (#11427; link traps use the same routing
-  context) and one unbound main-table listener so in-band polls admitted by
+  reply through the management VRF (#11427) and one unbound main-table
+  listener so in-band polls admitted by
   `host-inbound-traffic system-services snmp` on data zones are answered
-  too — a VRF-only listener never receives those datagrams. Both sockets
+  too — a VRF-only listener never receives those datagrams. Link traps and
+  SNMPv1 `agent-addr` probes (`trap_route.go`, `trap_route_linux.go`,
+  #19338) select per target between the main routing context and `vrf-mgmt`
+  via `RTM_F_FIB_MATCH` longest-prefix match across both FIBs (a more-specific
+  in-band route in `main` beats a `vrf-mgmt` default route, a management
+  route in `vrf-mgmt` beats a `main` default route, and equal-prefix ties
+  prefer `vrf-mgmt` to preserve #11427 compatibility). Both sockets
   set `SO_REUSEPORT` (coexistence, not load-balancing: the kernel
   demultiplexes by L3 domain under `udp_l3mdev_accept=1`) and arm
   `IP_PKTINFO`/`IPV6_RECVPKTINFO`; each reply is written on the socket that

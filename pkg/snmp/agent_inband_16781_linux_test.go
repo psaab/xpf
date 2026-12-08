@@ -2,10 +2,12 @@ package snmp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,23 +15,28 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
 	"github.com/psaab/xpf/internal/testguard"
 )
 
-// TestSNMPInbandPollWithManagementVRF16781 is the #16781 defect cell: with
-// fxp0 configured (so the agent pins its listener to vrf-mgmt), an in-band
-// poll admitted on a data zone must still be answered from the polled
-// in-band address, and the #11427 management leg must keep working.
+// TestSNMPInbandPollWithManagementVRF16781 is the #16781/#19338 defect cell:
+// with fxp0 configured (so the agent sets vrf-mgmt), BOTH in-band polls AND
+// in-band link traps admitted/routed on a data zone (trust0) must work from
+// the in-band address while the #11427 management-VRF poll and trap leg on
+// fxp0 keeps working — including when vrf-mgmt carries a default route
+// (0.0.0.0/0 or ::/0) that must not silently hijack an in-band trap target.
 //
-// RED pre-fix: the only listener is SO_BINDTODEVICE-pinned to vrf-mgmt, so
-// the in-band manager's GET to the trust address is never received and the
-// read times out. The management subtest is the positive control — it
-// passes pre- and post-fix, proving the harness itself can drive the agent.
-// The IPv6 in-band subtest (#17800) exercises the dual-stack listener's
-// actual receive path and source-pinned reply, beyond the ancillary unit pin.
+// RED pre-#16781: the only listener was SO_BINDTODEVICE-pinned to vrf-mgmt, so
+// the in-band manager's GET to trust0 timed out.
+// RED pre-#19338: every trap (and v1 agent-addr lookup) was unconditionally
+// SO_BINDTODEVICE-pinned to vrf-mgmt, so an in-band trap receiver on trust0
+// never received traps (failing ENETUNREACH without a vrf-mgmt default route,
+// or silently misrouted out fxp0 with a vrf-mgmt default route).
+// The IPv6 in-band subtests (#17800, #19338) exercise dual-stack polling and
+// IPv6 trap delivery.
 func TestSNMPInbandPollWithManagementVRF16781(t *testing.T) {
 	if os.Getenv("XPF_SNMP_INBAND_CHILD_16781") != "1" {
 		mgmtNS, inbandNS, mgmtConn, inbandConn, inband6Conn := snmpInbandFixture16781(t)
@@ -157,6 +164,231 @@ func TestSNMPInbandPollWithManagementVRF16781(t *testing.T) {
 		}
 		poll(t, inband6Conn, "2001:db8:178::1")
 	})
+
+	// #19338: trap delivery (v1 + v2c, including SNMPv1 agent-addr) must reach
+	// BOTH the management-VRF receiver on fxp0 and the in-band receivers on
+	// trust0 via the real async trap worker, even when vrf-mgmt or main also
+	// carries a default route.
+	mgmtTarget := mgmtConn.LocalAddr().String()
+	inbandTarget := inbandConn.LocalAddr().String()
+	targets := []string{mgmtTarget, inbandTarget}
+	if inband6Conn != nil {
+		targets = append(targets, inband6Conn.LocalAddr().String())
+	}
+	agent.UpdateConfig(&config.SNMPConfig{
+		Communities: map[string]*config.SNMPCommunity{
+			"public": {Name: "public", Authorization: "read-only"},
+		},
+		TrapGroups: map[string]*config.SNMPTrapGroup{
+			"traps19338": {
+				Name:    "traps19338",
+				Targets: targets,
+				Version: "all",
+			},
+		},
+	})
+
+	readPair := func(t *testing.T, conn *net.UDPConn, wantSrc string, wantV1AgentAddr string) {
+		t.Helper()
+		wantIP := net.ParseIP(wantSrc)
+		var sawV1, sawV2 bool
+		for range 2 {
+			if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, maxPacketSize)
+			n, peer, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("expected trap from %s (sawV1=%v sawV2=%v): %v", wantSrc, sawV1, sawV2, err)
+			}
+			if !peer.IP.Equal(wantIP) {
+				t.Fatalf("trap UDP source = %v, want %s", peer, wantSrc)
+			}
+			msg, ok := berFind9123(t, buf[:n], tagSequence)
+			if !ok {
+				t.Fatalf("received non-SNMP packet (%d bytes) from %v", n, peer)
+			}
+			if _, ok := berFind9123(t, msg, pduSNMPv1Trap); ok {
+				sawV1 = true
+				if wantV1AgentAddr != "" {
+					if got := decodeAgentAddr9123(t, buf[:n]); !got.Equal(net.ParseIP(wantV1AgentAddr)) {
+						t.Fatalf("v1 agent-addr = %v, want %s", got, wantV1AgentAddr)
+					}
+				}
+			} else if _, ok := berFind9123(t, msg, pduSNMPv2Trap); ok {
+				sawV2 = true
+			} else {
+				t.Fatalf("unexpected SNMP PDU type from %v", peer)
+			}
+		}
+		if !sawV1 || !sawV2 {
+			t.Fatalf("expected both v1 and v2c traps from %s, got sawV1=%v sawV2=%v", wantSrc, sawV1, sawV2)
+		}
+	}
+
+	assertTrapsDelivered := func(t *testing.T, ifindex int, ifname string) {
+		t.Helper()
+		agent.NotifyLinkUp(ifindex, ifname, true)
+		readPair(t, mgmtConn, "192.0.2.1", "192.0.2.1")
+		readPair(t, inbandConn, "198.51.100.1", "198.51.100.1")
+		if inband6Conn != nil {
+			readPair(t, inband6Conn, "2001:db8:178::1", "0.0.0.0")
+		}
+	}
+
+	t.Run("traps reach both fxp0 management-VRF and trust0 in-band receivers #19338", func(t *testing.T) {
+		// With the #9819 l3mdev unreachable terminator active and no vrf-mgmt
+		// default route, forcing the in-band target through vrf-mgmt must fail
+		// ENETUNREACH — proving the fixture genuinely isolates vrf-mgmt.
+		if err := sendTrapOnVRF(inbandTarget, []byte{0x30, 0x00}, config.ManagementVRFDeviceName); err == nil {
+			t.Fatal("expected vrf-mgmt-pinned send to in-band target to fail without vrf-mgmt default (#9819 isolation)")
+		}
+
+		// Live-kernel RFC 4007 zone lookup (name + numeric ifindex) and
+		// non-bypass for global IPv6 with a bogus %zone suffix (#19338).
+		fxp0, err := netlink.LinkByName("fxp0")
+		if err != nil {
+			t.Fatalf("find fxp0: %v", err)
+		}
+		trust0, err := netlink.LinkByName("trust0")
+		if err != nil {
+			t.Fatalf("find trust0: %v", err)
+		}
+		vrfLink, err := netlink.LinkByName(config.ManagementVRFDeviceName)
+		if err != nil {
+			t.Fatalf("find %s: %v", config.ManagementVRFDeviceName, err)
+		}
+		fxp0Idx := strconv.Itoa(fxp0.Attrs().Index)
+		trust0Idx := strconv.Itoa(trust0.Attrs().Index)
+		vrfIdx := strconv.Itoa(vrfLink.Attrs().Index)
+		for _, z := range []string{"fxp0", fxp0Idx, config.ManagementVRFDeviceName, vrfIdx} {
+			if !lookupTrapZoneVRFMatchOS(z, config.ManagementVRFDeviceName) {
+				t.Fatalf("lookupTrapZoneVRFMatchOS(%q, %q) = false, want true", z, config.ManagementVRFDeviceName)
+			}
+		}
+		for _, z := range []string{"trust0", trust0Idx} {
+			if lookupTrapZoneVRFMatchOS(z, config.ManagementVRFDeviceName) {
+				t.Fatalf("lookupTrapZoneVRFMatchOS(%q, %q) = true, want false", z, config.ManagementVRFDeviceName)
+			}
+		}
+		for _, tc := range []struct {
+			target  string
+			wantDev string
+		}{
+			{"[fe80::2%fxp0]:162", config.ManagementVRFDeviceName},
+			{"[fe80::2%" + fxp0Idx + "]:162", config.ManagementVRFDeviceName},
+			{"[fe80::2%trust0]:162", ""},
+			{"[fe80::2%" + trust0Idx + "]:162", ""},
+		} {
+			if _, dev, err := resolveTrapTargetAndDevice(tc.target, config.ManagementVRFDeviceName); err != nil || dev != tc.wantDev {
+				t.Fatalf("resolveTrapTargetAndDevice(%q) = (%q, %v), want (%q, nil)", tc.target, dev, err, tc.wantDev)
+			}
+		}
+		if inband6Conn != nil {
+			for _, target := range []string{"[2001:db8:192::2]:162", "[2001:db8:192::2%trust0]:162"} {
+				if _, dev, err := resolveTrapTargetAndDevice(target, config.ManagementVRFDeviceName); err != nil || dev != config.ManagementVRFDeviceName {
+					t.Fatalf("vrf-mgmt IPv6 target %q = (%q, %v), want (%q, nil)", target, dev, err, config.ManagementVRFDeviceName)
+				}
+			}
+		}
+
+		assertTrapsDelivered(t, 11, "trust0")
+	})
+
+	t.Run("in-band trap beats vrf-mgmt default route without silent misroute #19338", func(t *testing.T) {
+		fxp0, err := netlink.LinkByName("fxp0")
+		if err != nil {
+			t.Fatalf("find fxp0: %v", err)
+		}
+		vrfDefault := &netlink.Route{
+			LinkIndex: fxp0.Attrs().Index,
+			Gw:        net.ParseIP("192.0.2.2"),
+			Table:     config.ManagementVRFTableID,
+		}
+		if err := netlink.RouteAdd(vrfDefault); err != nil {
+			t.Fatalf("add vrf-mgmt IPv4 default route: %v", err)
+		}
+		defer func() { _ = netlink.RouteDel(vrfDefault) }()
+
+		var vrfDefault6 *netlink.Route
+		if inband6Conn != nil {
+			_, dst6, _ := net.ParseCIDR("::/0")
+			vrfDefault6 = &netlink.Route{
+				LinkIndex: fxp0.Attrs().Index,
+				Dst:       dst6,
+				Gw:        net.ParseIP("2001:db8:192::2"),
+				Table:     config.ManagementVRFTableID,
+			}
+			if err := netlink.RouteAdd(vrfDefault6); err != nil {
+				t.Fatalf("add vrf-mgmt IPv6 default route: %v", err)
+			}
+			defer func() { _ = netlink.RouteDel(vrfDefault6) }()
+
+			// Live-kernel IPv6 vrf-mgmt selection: connected mgmt subnet and
+			// off-subnet destination use vrf-mgmt while in-band /64 uses main.
+			for _, target := range []string{"[2001:db8:192::2]:162", "[2001:db8:203::50]:162"} {
+				if _, dev, err := resolveTrapTargetAndDevice(target, config.ManagementVRFDeviceName); err != nil || dev != config.ManagementVRFDeviceName {
+					t.Fatalf("IPv6 target %q with vrf-mgmt default = (%q, %v), want (%q, nil)", target, dev, err, config.ManagementVRFDeviceName)
+				}
+			}
+			if _, dev, err := resolveTrapTargetAndDevice("[2001:db8:178::2]:162", config.ManagementVRFDeviceName); err != nil || dev != "" {
+				t.Fatalf("in-band IPv6 /64 vs vrf-mgmt default = (%q, %v), want (\"\", nil)", dev, err)
+			}
+		}
+
+		// Off-subnet target with only vrf-mgmt default selects vrf-mgmt.
+		if _, dev, err := resolveTrapTargetAndDevice("203.0.113.50:162", config.ManagementVRFDeviceName); err != nil || dev != config.ManagementVRFDeviceName {
+			t.Fatalf("off-subnet target with only vrf-mgmt default = (%q, %v), want (%q, nil)", dev, err, config.ManagementVRFDeviceName)
+		}
+
+		assertTrapsDelivered(t, 12, "trust0")
+	})
+
+	t.Run("management-VRF trap beats main default route #19338", func(t *testing.T) {
+		trust0, err := netlink.LinkByName("trust0")
+		if err != nil {
+			t.Fatalf("find trust0: %v", err)
+		}
+		mainDefault := &netlink.Route{
+			LinkIndex: trust0.Attrs().Index,
+			Gw:        net.ParseIP("198.51.100.2"),
+			Table:     unix.RT_TABLE_MAIN,
+		}
+		if err := netlink.RouteAdd(mainDefault); err != nil {
+			t.Fatalf("add main IPv4 default route: %v", err)
+		}
+		defer func() { _ = netlink.RouteDel(mainDefault) }()
+
+		// Remote in-band target with only main default selects main ("").
+		if _, dev, err := resolveTrapTargetAndDevice("203.0.113.50:162", config.ManagementVRFDeviceName); err != nil || dev != "" {
+			t.Fatalf("remote in-band target with only main default = (%q, %v), want (\"\", nil)", dev, err)
+		}
+
+		// Live-netns fail-closed check (#19338): when vrfDevice is missing or
+		// resolves to a non-VRF link while main has a default route, lookup
+		// must fail closed on vrfDevice rather than falling open to main ("").
+		for _, badVRF := range []string{"vrf-missing-19338", "trust0"} {
+			mainCand, vrfCand := lookupTrapRoutesOS(net.ParseIP("203.0.113.50"), badVRF)
+			if mainCand.reachable || vrfCand.reachable {
+				t.Fatalf("lookupTrapRoutesOS(badVRF=%q) = (%+v, %+v), want both unreachable", badVRF, mainCand, vrfCand)
+			}
+			if _, dev, err := resolveTrapTargetAndDevice("203.0.113.50:162", badVRF); err != nil || dev != badVRF {
+				t.Fatalf("resolveTrapTargetAndDevice(badVRF=%q) with main default = (%q, %v), want (%q, nil)", badVRF, dev, err, badVRF)
+			}
+		}
+
+		assertTrapsDelivered(t, 13, "fxp0")
+	})
+
+	// Stop joins the trap worker so TrapStats observes all completed sends
+	// with zero sleeps and verifies exact delivery accounting (0 dropped).
+	agent.Stop()
+	enq, sent, dropped := agent.TrapStats()
+	wantTraps := uint64(3 * len(targets) * 2) // 3 events x targets x (v1+v2c)
+	if enq != wantTraps || sent != wantTraps || dropped != 0 {
+		t.Fatalf("TrapStats() = (enqueued=%d, sent=%d, dropped=%d), want (%d, %d, 0)",
+			enq, sent, dropped, wantTraps, wantTraps)
+	}
 }
 
 // snmpInbandFixture16781 builds the appliance netns with fxp0 enslaved to
@@ -188,6 +420,12 @@ func snmpInbandFixture16781(t *testing.T) (netns.NsHandle, netns.NsHandle, *net.
 	}
 	if err := netlink.LinkSetUp(vrf); err != nil {
 		t.Fatalf("bring management VRF up: %v", err)
+	}
+	// Install the production #9819 pref-2000 `l3mdev unreachable` terminator so
+	// VRF lookups that miss table 999 fail ENETUNREACH instead of falling
+	// through to the main table.
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		installVRFMissTerminator19338(t, family)
 	}
 	mkVeth := func(name, peer string) {
 		attrs := netlink.NewLinkAttrs()
@@ -262,6 +500,16 @@ func snmpInbandFixture16781(t *testing.T) (netns.NsHandle, netns.NsHandle, *net.
 	if err := netlink.AddrAdd(trust0, trust6Addr); err != nil {
 		t.Logf("IPv6 in-band cell unavailable: assign trust address: %v", err)
 		trust6Available = false
+	}
+	if trust6Available {
+		fxp6Addr, err := netlink.ParseAddr("2001:db8:192::1/64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fxp6Addr.Flags = int(unix.IFA_F_NODAD)
+		if err := netlink.AddrAdd(fxp0, fxp6Addr); err != nil {
+			t.Fatalf("assign fxp0 IPv6 address: %v", err)
+		}
 	}
 
 	setupManager := func(ns netns.NsHandle, ifName, cidr, listenIP string) *net.UDPConn {
@@ -434,4 +682,29 @@ func pktinfoOOBForTest(t *testing.T, v4 bool) []byte {
 	info.Ifindex = 9
 	copy(info.Addr[:], net.ParseIP("2001:db8::1").To16())
 	return unix.PktInfo6(&info)
+}
+
+// installVRFMissTerminator19338 installs the production #9819 pref-2000
+// `l3mdev unreachable` rule in the current netns so VRF lookups that miss
+// table 999 fail ENETUNREACH instead of falling through to the main table.
+func installVRFMissTerminator19338(t *testing.T, family int) {
+	t.Helper()
+	req := nl.NewNetlinkRequest(unix.RTM_NEWRULE,
+		unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK)
+	msg := nl.NewRtMsg()
+	msg.Family = uint8(family)
+	msg.Protocol = unix.RTPROT_BOOT
+	msg.Scope = unix.RT_SCOPE_UNIVERSE
+	msg.Table = unix.RT_TABLE_UNSPEC
+	msg.Type = nl.FR_ACT_UNREACHABLE
+	req.AddData(msg)
+	req.AddData(nl.NewRtAttr(nl.FRA_PRIORITY, nl.Uint32Attr(2000)))
+	req.AddData(nl.NewRtAttr(nl.FRA_L3MDEV, nl.Uint8Attr(1)))
+	if _, err := req.Execute(unix.NETLINK_ROUTE, 0); err != nil && !errors.Is(err, unix.EEXIST) {
+		if family == unix.AF_INET6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
+			t.Logf("IPv6 l3mdev unreachable rule unavailable: %v", err)
+			return
+		}
+		t.Fatalf("install pref-2000 l3mdev unreachable (family %d): %v", family, err)
+	}
 }

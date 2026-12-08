@@ -25,9 +25,10 @@ func snmpTrapOptionsStatements9562(n *Node) []string {
 // because one blanket "not implemented" would be false for agent-address:
 //
 //   - source-address: unchanged #4306 text, pinned by three cells.
-//   - routing-instance: pkg/snmp opens each trap socket with a plain
-//     net.DialTimeout("udp"), so traps leave through the default routing
-//     instance.
+//   - routing-instance: pkg/snmp does not read trap-options routing-instance;
+//     instead each trap target automatically selects between the default (main)
+//     routing instance and vrf-mgmt (when management interfaces are configured)
+//     by longest-prefix match across both FIBs (#11427, #19338).
 //   - context-oid: the trap varbinds (sysUpTime, snmpTrapOID, the interface
 //     objects) carry no context OID.
 //   - agent-address: an SNMPv1 trap's agent-addr is already derived from the
@@ -38,7 +39,7 @@ func snmpTrapOptionsAdvisory9562(kw string) string {
 	case "source-address":
 		return "snmp trap-options source-address: accepted but NOT enforced (traps are sent from the default egress IP)"
 	case "routing-instance":
-		return "snmp trap-options routing-instance: accepted but NOT enforced (traps are sent through the default routing instance) (#9562)"
+		return "snmp trap-options routing-instance: accepted but NOT enforced (traps select per target between the default routing instance and vrf-mgmt when management interfaces are configured, ignoring any configured routing-instance) (#9562)"
 	case "context-oid":
 		return "snmp trap-options context-oid: accepted but NOT implemented (no context varbind is added to traps) (#9562)"
 	case "agent-address":

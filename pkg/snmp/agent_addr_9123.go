@@ -66,6 +66,21 @@ func agentAddrForTarget(target string) [4]byte {
 	return agentAddrForTargetOnVRF(target, "")
 }
 
+// agentAddrForTargetWithVRF resolves the target's routing context (main table
+// vs management VRF, #19338) using the same selection policy as sendTrapViaVRF
+// so the SNMPv1 agent-addr matches the trap's actual egress interface.
+func agentAddrForTargetWithVRF(target, vrfDevice string) [4]byte {
+	var zero [4]byte
+	if target == "" {
+		return zero
+	}
+	dialAddr, device, err := resolveTrapTargetAndDevice(target, vrfDevice)
+	if err != nil {
+		return zero
+	}
+	return agentAddrForTargetOnVRFFn(dialAddr, device)
+}
+
 func agentAddrForTargetOnVRF(target, device string) [4]byte {
 	var zero [4]byte
 	if target == "" {

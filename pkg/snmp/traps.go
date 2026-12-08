@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -195,9 +196,10 @@ func trapKindsForVersion(version string) (v1Deferred, v2c bool) {
 // varbinds), and the message version field is 0. The enterprise is the
 // snmpTraps node.
 //
-// #9123: agent-addr is derived from the source address this trap will actually
-// leave from (agentAddrForTargetOnVRF uses the same VRF pin as the sender),
-// NOT hardcoded to 0.0.0.0. The old justification cited "RFC 2576 §3.1", the
+// #9123/#19338: agent-addr is derived from the source address this trap will
+// actually leave from (agentAddrForTargetWithVRF selects the same per-target
+// routing context — main table vs management VRF — as the sender), NOT
+// hardcoded to 0.0.0.0. The old justification cited "RFC 2576 §3.1", the
 // wrong direction of the mapping; RFC 3584 §3.2 instead requires the
 // originator's IP address for IP notifications. 0.0.0.0 is the fallback for
 // non-IP transport. agent_addr_9123.go.
@@ -206,6 +208,11 @@ func trapKindsForVersion(version string) (v1Deferred, v2c bool) {
 // the uptime captured at event time, so a trap delivered after backlog
 // carries the event's time-stamp rather than the delivery time's.
 func (a *Agent) buildLinkTrapV1WithUptime(community, target string, linkUp bool, ifindex int, ifname string, uptime int, adminUp bool) []byte {
+	agentAddr := agentAddrForTargetWithVRF(target, a.getVRFDevice())
+	return a.buildLinkTrapV1WithAgentAddr(community, agentAddr, linkUp, ifindex, ifname, uptime, adminUp)
+}
+
+func (a *Agent) buildLinkTrapV1WithAgentAddr(community string, agentAddr [4]byte, linkUp bool, ifindex int, ifname string, uptime int, adminUp bool) []byte {
 	genericTrap := genericTrapLinkDown
 	operStatus := 2 // down
 	if linkUp {
@@ -238,7 +245,6 @@ func (a *Agent) buildLinkTrapV1WithUptime(community, target string, linkUp bool,
 	// time-stamp, variable-bindings.
 	var pduBody []byte
 	pduBody = append(pduBody, berEncodeTLV(tagObjectIdentifier, berEncodeOID(oidSnmpTraps))...)
-	agentAddr := agentAddrForTargetOnVRF(target, a.getVRFDevice())
 	pduBody = append(pduBody, berEncodeTLV(tagIPAddress, agentAddr[:])...)
 	pduBody = append(pduBody, berEncodeIntegerTLV(genericTrap)...)
 	pduBody = append(pduBody, berEncodeIntegerTLV(0)...) // specific-trap
@@ -257,13 +263,18 @@ func (a *Agent) buildLinkTrapV1WithUptime(community, target string, linkUp bool,
 
 // sendTrap sends a pre-built trap packet to a single target on port 162 without
 // a VRF pin. It remains the fallback for bare test Agents; constructed Agents
-// use sendTrapViaVRF so the socket shares the listener's routing context.
+// use sendTrapViaVRF so each target selects between the main routing context
+// and the configured management VRF (#11427, #19338).
 func sendTrap(target string, pkt []byte) error {
-	return sendTrapOnVRF(target, pkt, "")
+	return sendTrapOnVRFFn(target, pkt, "")
 }
 
 func (a *Agent) sendTrapViaVRF(target string, pkt []byte) error {
-	return sendTrapOnVRF(target, pkt, a.getVRFDevice())
+	dialAddr, device, err := resolveTrapTargetAndDevice(target, a.getVRFDevice())
+	if err != nil {
+		return fmt.Errorf("dial %s: %w", normalizeTrapDialAddr(target), err)
+	}
+	return sendTrapOnVRFFn(dialAddr, pkt, device)
 }
 
 // normalizeTrapDialAddr adds the default trap port and canonicalizes bracketed
@@ -287,7 +298,7 @@ func normalizeTrapDialAddr(target string) string {
 // sendTrapOnVRF sends one trap with an optional VRF device pin.
 func sendTrapOnVRF(target string, pkt []byte, device string) error {
 	addr := normalizeTrapDialAddr(target)
-	dialer := net.Dialer{Timeout: 2 * time.Second, Control: snmpVRFSocketControl(device)}
+	dialer := net.Dialer{Timeout: trapDialTimeout, Control: snmpVRFSocketControl(device)}
 	conn, err := dialer.Dial("udp", addr)
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", addr, err)
@@ -623,6 +634,7 @@ func (a *Agent) trapWorker(queue chan trapJob, stop chan struct{}) {
 	// started, so this read never races a concurrent write (#5023). A
 	// bare-struct Agent that never set the field falls back to sendTrap.
 	send := a.trapSender
+	useResolvedVRF := send != nil && reflect.ValueOf(send).Pointer() == reflect.ValueOf(a.sendTrapViaVRF).Pointer()
 	if send == nil {
 		send = sendTrap
 	}
@@ -656,30 +668,68 @@ func (a *Agent) trapWorker(queue chan trapJob, stop chan struct{}) {
 			default:
 			}
 			pkt := job.pkt
+			var sendErr error
 			if job.deferredV1 {
-				// #9917 F-134: build the v1 Trap-PDU here, on the worker. The
-				// agent-addr dial runs off the link monitor; the deferred build
-				// wins over any carried pkt by the trapJob contract.
-				pkt = a.buildLinkTrapV1WithUptime(job.community, job.target, job.linkUp, job.ifindex, job.iface, job.uptime, job.adminUp)
-				// #4916: the build above can block up to agentAddrDialTimeout,
-				// so re-check stop before delivering -- a Stop that landed
-				// mid-build must still abandon this trap rather than deliver
-				// it to a removed/rotated receiver. Worst-case Stop latency
-				// grows by one agent-addr dial for a deferred job in flight.
-				select {
-				case <-stop:
-					a.logTrapAbandonedOnStop(job)
-					a.countAbandonedTraps(queue)
-					return
-				default:
+				if useResolvedVRF {
+					// #9917 F-134 / #19338: resolve (dialAddr, device) ONCE per
+					// deferred v1 job and pass it to both agent-addr probing and
+					// sendTrapOnVRF so dual-stack/round-robin hostnames cannot
+					// disagree between v1 agent-addr and UDP egress (and DNS
+					// never runs twice).
+					dialAddr, device, resolveErr := resolveTrapTargetAndDevice(job.target, a.getVRFDevice())
+					if resolveErr != nil {
+						select {
+						case <-stop:
+							a.logTrapAbandonedOnStop(job)
+							a.countAbandonedTraps(queue)
+							return
+						default:
+						}
+						sendErr = fmt.Errorf("dial %s: %w", normalizeTrapDialAddr(job.target), resolveErr)
+					} else {
+						var agentAddr [4]byte
+						if job.target != "" {
+							agentAddr = agentAddrForTargetOnVRFFn(dialAddr, device)
+						}
+						pkt = a.buildLinkTrapV1WithAgentAddr(job.community, agentAddr, job.linkUp, job.ifindex, job.iface, job.uptime, job.adminUp)
+						// #4916: re-check stop before delivering.
+						select {
+						case <-stop:
+							a.logTrapAbandonedOnStop(job)
+							a.countAbandonedTraps(queue)
+							return
+						default:
+						}
+						sendErr = sendTrapOnVRFFn(dialAddr, pkt, device)
+					}
+				} else {
+					// #9917 F-134: build the v1 Trap-PDU here, on the worker. The
+					// agent-addr dial runs off the link monitor; the deferred build
+					// wins over any carried pkt by the trapJob contract.
+					pkt = a.buildLinkTrapV1WithUptime(job.community, job.target, job.linkUp, job.ifindex, job.iface, job.uptime, job.adminUp)
+					// #4916: the build above can block up to agentAddrDialTimeout,
+					// so re-check stop before delivering -- a Stop that landed
+					// mid-build must still abandon this trap rather than deliver
+					// it to a removed/rotated receiver. Worst-case Stop latency
+					// grows by one agent-addr dial for a deferred job in flight.
+					select {
+					case <-stop:
+						a.logTrapAbandonedOnStop(job)
+						a.countAbandonedTraps(queue)
+						return
+					default:
+					}
+					sendErr = send(job.target, pkt)
 				}
+			} else {
+				sendErr = send(job.target, pkt)
 			}
-			if err := send(job.target, pkt); err != nil {
+			if sendErr != nil {
 				dropped := a.trapsDropped.Add(1)
 				slog.Warn("SNMP trap send failed, counting as dropped",
 					"target", job.target, "group", config.SecretDataPlaceholder,
 					"event", job.event, "iface", job.iface,
-					"err", err, "dropped_total", dropped)
+					"err", sendErr, "dropped_total", dropped)
 			} else {
 				a.trapsSent.Add(1)
 				slog.Info("SNMP trap sent",

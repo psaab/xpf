@@ -258,7 +258,7 @@ type Agent struct {
 	engineID    []byte // SNMPv3 engine ID (immutable after initEngine)
 	engineBoots int    // SNMPv3 engine boots counter (immutable after initEngine)
 	lastPacket  []byte // raw packet for v3 auth verification
-	vrfDevice   string // SO_BINDTODEVICE scope for the management listener + traps, configured before Bind
+	vrfDevice   string // SO_BINDTODEVICE scope for the management listener + VRF trap candidate, configured before Bind
 
 	// engineBootsPath is the persistence seam for the engineBoots counter
 	// (RFC 3414 monotonicity across restarts). Empty means the default
@@ -805,11 +805,12 @@ func (a *Agent) SetIfDataFn(fn func() []IfData) {
 // before Bind; an empty device serves everything from the main routing
 // table. When set, Bind opens TWO listeners (#16781): one pinned to the
 // device with SO_BINDTODEVICE so management polls reply through the
-// management VRF (and traps share that routing context, #11427), plus one
-// unbound main-table listener so in-band polls admitted by host-inbound
-// `system-services snmp` on data zones are answered too. Replies are sent
-// on the socket that received the request, with IP_PKTINFO/IPV6_PKTINFO
-// pinning the egress interface and source to the request's ingress.
+// management VRF (#11427), plus one unbound main-table listener so in-band
+// polls admitted by host-inbound `system-services snmp` on data zones are
+// answered too. Replies are sent on the socket that received the request,
+// with IP_PKTINFO/IPV6_PKTINFO pinning the egress interface and source to
+// the request's ingress. Link traps and SNMPv1 agent-addr probes select per
+// target between the main routing context and this management VRF (#19338).
 func (a *Agent) SetVRFDevice(device string) {
 	a.mu.Lock()
 	a.vrfDevice = device

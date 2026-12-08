@@ -44,7 +44,7 @@ func TestSNMPTrapOptionsStatementsAreLoudInEverySpelling9562(t *testing.T) {
 		kw, stanza, flat, phrase, value string
 	}{
 		{"source-address", "source-address 10.0.0.1", "source-address 10.0.0.1", "default egress IP", "10.0.0.1"},
-		{"routing-instance", "routing-instance mgmt9562", "routing-instance mgmt9562", "default routing instance", "mgmt9562"},
+		{"routing-instance", "routing-instance mgmt9562", "routing-instance mgmt9562", "vrf-mgmt", "mgmt9562"},
 		{"context-oid", "context-oid", "context-oid", "no context varbind", ""},
 		{"agent-address", "agent-address outgoing-interface", "agent-address outgoing-interface", "per-target source address", ""},
 		{"logical-system", "logical-system ls9562", "logical-system ls9562", "no-op", "ls9562"},
@@ -103,6 +103,46 @@ func TestSNMPTrapOptionsAdvisoryIsPerStatement9562(t *testing.T) {
 		strict, lenient := trapOptionsWarnings9562(t, sp)
 		if len(strict)+len(lenient) != 0 {
 			t.Errorf("%s raised a trap-options advisory: %q %q", sp.label, strict, lenient)
+		}
+	}
+}
+
+// TestSNMPTrapOptionsRoutingInstanceAdvisoryTruthful19338 pins the #19338
+// contract for the #9562 routing-instance advisory: it must state both halves
+// of actual runtime routing behavior (per-target selection between the default
+// routing instance and vrf-mgmt when management interfaces are configured),
+// must NOT emit the stale false claim that traps unconditionally leave through
+// only the default routing instance, and must never echo the configured
+// routing-instance name.
+func TestSNMPTrapOptionsRoutingInstanceAdvisoryTruthful19338(t *testing.T) {
+	strict, lenient := trapOptionsWarnings9562(t, spelling9414{
+		label: "with-mgmt-iface",
+		braced: `interfaces { fxp0 { unit 0 { family inet { address 192.0.2.1/24; } } } }
+snmp { trap-options { routing-instance tenant19338; } trap-group tg1 { targets 198.51.100.2; } }`,
+	})
+	for _, ch := range []struct {
+		name string
+		ws   []string
+	}{{"strict", strict}, {"lenient", lenient}} {
+		if len(ch.ws) != 1 {
+			t.Fatalf("%s: want 1 trap-options advisory, got %q", ch.name, ch.ws)
+		}
+		got := ch.ws[0]
+		for _, want := range []string{
+			"snmp trap-options routing-instance:",
+			"NOT enforced",
+			"default routing instance",
+			"vrf-mgmt",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: advisory %q missing %q", ch.name, got, want)
+			}
+		}
+		if strings.Contains(got, "(traps are sent through the default routing instance)") {
+			t.Errorf("%s: advisory still emits stale false claim: %q", ch.name, got)
+		}
+		if strings.Contains(got, "tenant19338") {
+			t.Errorf("%s: advisory echoed configured routing-instance name: %q", ch.name, got)
 		}
 	}
 }

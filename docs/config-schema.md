@@ -18205,8 +18205,10 @@ is never echoed into a warning.
 - **SNMP** (`snmpInertKnobWarnings`, `compiler_system.go`) — `view` /
   community `view` (MIB view scoping is NOT enforced → full ifTable exposure),
   every `trap-options` statement (#9562): `source-address` (traps use the
-  default egress IP), `routing-instance` (traps leave through the default
-  routing instance), `context-oid` (no context varbind is added),
+  default egress IP), `routing-instance` (ignored; traps select per target
+  between the default routing instance and `vrf-mgmt` when management
+  interfaces are configured, #19338), `context-oid` (no context varbind is
+  added),
   `agent-address` (ignored; the SNMPv1 agent-addr is already the per-target
   source address) and any other statement (a no-op),
   `health-monitor`, `rmon` (no-ops).
