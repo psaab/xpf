@@ -290,8 +290,7 @@ func (s *Server) completeOperationalPairsAuth(words []string, partial string, au
 			}
 		}
 	}
-	cfg := auth.treeConfig(s, words)
-	candidates := cmdtree.CompleteFromTreeWithDesc(cmdtree.OperationalTree, words, partial, cfg)
+	candidates := auth.completeOperationalTree(s, words, partial)
 	pairs := make([]completionPair, len(candidates))
 	for i, c := range candidates {
 		pairs[i] = completionPair{name: c.Name, desc: c.Desc}
@@ -345,11 +344,10 @@ func (s *Server) completeConfigPairsAuth(words []string, partial string, auth *c
 		}
 		return pairs
 	case "run":
-		cfg := auth.treeConfig(s, words[1:])
-		names := cmdtree.CompleteFromTree(cmdtree.OperationalTree, words[1:], partial, cfg)
+		candidates := auth.completeOperationalTree(s, words[1:], partial)
 		var pairs []completionPair
-		for _, name := range names {
-			pairs = append(pairs, completionPair{name: name})
+		for _, c := range candidates {
+			pairs = append(pairs, completionPair{name: c.Name})
 		}
 		return pairs
 	case "commit", "load":

@@ -2154,11 +2154,21 @@ type ApplicationSet struct {
 	// as an application or application-set marks a lost member reference, which
 	// the userspace expansion refuses on the tolerant path.
 	UnknownMemberValues []string
+	// implicitTermApp marks an implicit ApplicationSet synthesized by
+	// compileApplications for a term-bearing `applications application <name>`
+	// stanza (#19371), so per-candidate completion authorization prices it
+	// under `applications application <name>` rather than `application-set`.
+	implicitTermApp bool
 }
 
 // Application defines a network application by protocol and port.
 type Application struct {
-	Name              string
+	Name string
+	// parentAppName records the parent `applications application <name>` stanza
+	// for a term-synthesized entry (`<parent>-<term>`) created by
+	// compileApplications (#19371), so per-candidate completion authorization
+	// prices the synthesized entry against both its parent and term paths.
+	parentAppName     string
 	Protocol          string // tcp, udp, icmp, or numeric ("47")
 	DestinationPort   string // "80", "8080-8090"
 	SourcePort        string // "1024-65535" (optional)

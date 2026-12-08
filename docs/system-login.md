@@ -101,6 +101,20 @@ read lock via `Store.CandidateConfigForCompletionAs`. A `PermView` caller or
 non-holding `PermConfig`/super-user session therefore never enumerates
 another session's uncommitted objects or triggers candidate compilation.
 
+**Completion live values are priced per candidate (#19371).** Both gRPC
+(`Complete`) and the on-box CLI (`completeForHelp` / TAB / `?`) route live
+`ValueHint` candidates through `config.ProvideValuesAuthorized` and operational
+`cmdtree` `DynamicFn` / `ContextDynamicFn` candidates through
+`cmdtree.CompleteFromTreeWithDescAuth`. Every configured candidate is
+adjudicated against its canonical owning configuration path(s) (with ancestor
+prefixes, `groups <g>` unwrapping, and Junos `allow-configuration` /
+`deny-configuration` precedence) as well as the cursor/command spelling, so an
+instance-level rule (such as `deny-configuration "^security zones security-zone
+mgmt"`, `"^interfaces fxp0"`, `"^security address-book global"`, or
+`"^security nat source pool cgn-"`) omits the denied object name, description,
+and CIDR at home cursors, cross-hierarchy cursors, and operational dynamic
+slots while continuing to offer allowed sibling objects.
+
 `super-user` is the only class that holds the destructive **maintenance**
 permission (`PermMaint`), which it reaches through `PermAll`. `operator` has
 `control` (so it can run benign `request`/`test` commands) but **not**

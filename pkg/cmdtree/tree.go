@@ -1607,7 +1607,7 @@ func CompleteFromTree(tree map[string]*Node, words []string, partial string, cfg
 // order); the pre-merge name-only walker appended examples before the
 // placeholder and dropped the description.
 func CompleteFromTreeWithDesc(tree map[string]*Node, words []string, partial string, cfg *config.Config) []Candidate {
-	cands, _ := completeFromTreeWithDesc(tree, words, partial, cfg, false, false, false)
+	cands, _ := completeFromTreeWithDesc(tree, words, partial, cfg, false, false, false, nil)
 	return cands
 }
 
@@ -1633,7 +1633,7 @@ func CanonicalizeCompletionWords(tree map[string]*Node, words []string) []string
 	if canon, res := Canonicalize(tree, words); res == CanonicalOK {
 		return canon
 	}
-	_, canonWords := completeFromTreeWithDesc(tree, words, "", nil, false, false, true)
+	_, canonWords := completeFromTreeWithDesc(tree, words, "", nil, false, false, true, nil)
 	return canonWords
 }
 
@@ -1650,8 +1650,11 @@ func CanonicalizeCompletionWords(tree map[string]*Node, words []string) []string
 // to enumerate with and historically answered "(configured)" for
 // any name there. When canonOnly is set, the walk resolves canonWords
 // identically and returns immediately without constructing candidates or
-// invoking any dynamic provider.
-func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial string, cfg *config.Config, rejectRepeatedOptions, describeDynamicSlot, canonOnly bool) ([]Candidate, []string) {
+// invoking any dynamic provider. When dynamicFilter is non-nil, each
+// dynamic value candidate emitted by a node's DynamicFn or ContextDynamicFn
+// is offered only when dynamicFilter(node, canonWords, candidate) returns
+// true (#19371).
+func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial string, cfg *config.Config, rejectRepeatedOptions, describeDynamicSlot, canonOnly bool, dynamicFilter func(node *Node, canonWords []string, candidate string) bool) ([]Candidate, []string) {
 	current := tree
 	var currentNode *Node
 	parentTyped := false
@@ -1804,6 +1807,9 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 						var candidates []Candidate
 						for _, name := range node.DynamicValues(cfg, canonWords) {
 							if strings.HasPrefix(name, partial) {
+								if dynamicFilter != nil && !dynamicFilter(node, canonWords, name) {
+									continue
+								}
 								candidates = append(candidates, Candidate{Name: name, Desc: "(configured)"})
 							}
 						}
@@ -1877,6 +1883,9 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 				var candidates []Candidate
 				for _, name := range node.DynamicValues(cfg, canonWords) {
 					if strings.HasPrefix(name, partial) {
+						if dynamicFilter != nil && !dynamicFilter(node, canonWords, name) {
+							continue
+						}
 						candidates = append(candidates, Candidate{Name: name, Desc: "(configured)"})
 					}
 				}
@@ -1936,6 +1945,9 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 			var candidates []Candidate
 			for _, name := range currentNode.DynamicValues(cfg, canonWords) {
 				if strings.HasPrefix(name, partial) {
+					if dynamicFilter != nil && !dynamicFilter(currentNode, canonWords, name) {
+						continue
+					}
 					candidates = append(candidates, Candidate{Name: name, Desc: "(configured)"})
 				}
 			}
@@ -1973,6 +1985,9 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 		// #5196 (A3-b1-F4): pass canonical keywords, not raw abbreviations.
 		for _, name := range currentNode.DynamicValues(cfg, canonWords) {
 			if strings.HasPrefix(name, partial) {
+				if dynamicFilter != nil && !dynamicFilter(currentNode, canonWords, name) {
+					continue
+				}
 				candidates = append(candidates, Candidate{Name: name, Desc: "(configured)"})
 			}
 		}
@@ -2067,7 +2082,7 @@ func LookupDesc(words []string, name string, configMode bool) string {
 	// when the walk offers it with that description. Dynamic value
 	// candidates carry "(configured)", which reproduces LookupDesc's
 	// historical answer for a consumed dynamic option.
-	cands, _ := completeFromTreeWithDesc(tree, words, name, nil, true, false, false)
+	cands, _ := completeFromTreeWithDesc(tree, words, name, nil, true, false, false, nil)
 	for _, c := range cands {
 		if c.Name == name {
 			return c.Desc
@@ -2078,7 +2093,7 @@ func LookupDesc(words []string, name string, configMode bool) string {
 	// "(configured)" for ANY name at a consumed dynamic slot.
 	// The describe-mode walk answers exactly that, without
 	// enumerating provider values.
-	descCands, _ := completeFromTreeWithDesc(tree, words, name, nil, true, true, false)
+	descCands, _ := completeFromTreeWithDesc(tree, words, name, nil, true, true, false, nil)
 	for _, c := range descCands {
 		if c.Name == name {
 			return c.Desc

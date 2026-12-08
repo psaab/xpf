@@ -697,8 +697,9 @@ func compileApplications(node *Node, apps *ApplicationsConfig) error {
 			if hasDirectBody {
 				apps.MixedDirectTermApps = append(apps.MixedDirectTermApps, appName)
 			}
-			implicitSet := &ApplicationSet{Name: appName}
+			implicitSet := &ApplicationSet{Name: appName, implicitTermApp: true}
 			for _, t := range terms {
+				t.parentAppName = appName
 				t.Description = app.Description
 				// #6524: the parent `app` struct is DISCARDED on this branch,
 				// so an unrecognized token sitting directly on a term-bearing

@@ -25,7 +25,13 @@ tab completion. The wire schema is `proto/xpf/v1`.
   and `run ...` inside config mode) draws live values strictly from `ActiveConfig`;
   config-mode completion (`ConfigMode=true`) reads the uncommitted candidate only
   when the caller holds `PermConfig` and `connSessionID(ctx)` owns the config lock
-  (`Store.CandidateConfigForCompletionAs`, #19500).
+  (`Store.CandidateConfigForCompletionAs`, #19500). Restricted login classes price
+  every live `ValueHint` candidate (`config.ProvideValuesAuthorized`) and every
+  operational `cmdtree` dynamic candidate (`cmdtree.CompleteFromTreeWithDescAuth`)
+  against the candidate's canonical owning config path(s) and cursor/command
+  spelling so deeper/instance-level `*-configuration` and `*-commands` regexes
+  omit denied objects, descriptions, and CIDRs at home and cross-hierarchy
+  cursors while keeping allowed siblings offered (#19371).
 
 ## Trust boundary (loopback-only, #5035 + per-principal, #5278)
 

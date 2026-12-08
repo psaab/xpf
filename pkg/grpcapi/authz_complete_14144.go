@@ -155,26 +155,14 @@ func (a completionAuth) providerPathAllowed(path []string) bool {
 	return a.configPathFormsAllowed(path)
 }
 
-// effectiveConfigPaths returns the config path spellings a
-// *-configuration rule must judge for a cursor typed under
-// `groups <name> …` (#15942 H1-02): the group's BODY is effective
-// configuration at the unwrapped path, so a class denied
-// `security policies` must not be offered policy names merely because
-// the literal cursor starts with the allowed word `groups`.
-func effectiveConfigPaths(path []string) [][]string {
-	if len(path) >= 2 && path[0] == "groups" {
-		return [][]string{path, path[2:]}
-	}
-	return [][]string{path}
-}
-
 // configPathFormsAllowed reports whether every effective spelling of
-// path is allowed by the *-configuration rules.
+// path (including `groups <name>` unwrapping, #15942) is allowed by the
+// *-configuration rules.
 func (a completionAuth) configPathFormsAllowed(path []string) bool {
 	if !a.confRestricted {
 		return true
 	}
-	for _, p := range effectiveConfigPaths(path) {
+	for _, p := range config.EffectiveConfigPaths(path) {
 		if len(p) == 0 {
 			continue
 		}
@@ -185,31 +173,33 @@ func (a completionAuth) configPathFormsAllowed(path []string) bool {
 	return true
 }
 
-// Hint roots are the shared config.HintRoots table (#16160, #14708).
+// showConfigCandidateAllowed reports whether completing candidate under
+// `show configuration <path>` is permitted by the class's operational
+// *-commands rules across every effective spelling and intermediate prefix
+// (#19371).
+func (a completionAuth) showConfigCandidateAllowed(path []string, candidate string) bool {
+	if !a.opRestricted {
+		return true
+	}
+	withCand := make([]string, len(path)+1)
+	copy(withCand, path)
+	withCand[len(path)] = candidate
+	return config.ShowConfigCommandAllowed(a.opRules, withCand)
+}
 
-// providerHintAllowed adjudicates one ValueProvider call by BOTH the cursor
-// path and the hint's owning subtree(s) (#14708). Either denial suppresses
-// the hint's live values.
-func (a completionAuth) providerHintAllowed(hint config.ValueHint, path []string) bool {
-	if !a.providerPathAllowed(path) {
-		return false
+// filterShowConfigCandidates drops live `show configuration <path>` candidates
+// denied by the class's operational *-commands rules (#19371).
+func (a completionAuth) filterShowConfigCandidates(path []string, cands []config.SchemaCompletion) []config.SchemaCompletion {
+	if !a.opRestricted || len(cands) == 0 {
+		return cands
 	}
-	if a.unrestricted || !a.confRestricted {
-		return true
-	}
-	if hint == config.ValueHintNone {
-		return true
-	}
-	roots, ok := config.HintRoots[hint]
-	if !ok {
-		return false
-	}
-	for _, root := range roots {
-		if !a.confRules.Evaluate(root).Allowed {
-			return false
+	out := make([]config.SchemaCompletion, 0, len(cands))
+	for _, sc := range cands {
+		if a.showConfigCandidateAllowed(path, sc.Name) {
+			out = append(out, sc)
 		}
 	}
-	return true
+	return out
 }
 
 func (a completionAuth) sessionID() string {
@@ -219,9 +209,10 @@ func (a completionAuth) sessionID() string {
 	return connSessionID(a.ctx)
 }
 
-// wrapProvider returns the value provider Complete may use: live values only
-// where providerHintAllowed permits, schema placeholders otherwise (the
-// provider returning nil leaves placeholders/keywords intact).
+// wrapProvider returns the value provider Complete may use: live values
+// filtered per-candidate by config.ProvideValuesAuthorized (#19371) and, for
+// `show configuration <path>`, by the class's operational *-commands rules;
+// schema placeholders remain intact otherwise.
 //
 // allowCandidate gates access to an uncommitted candidate (#19500):
 // operational completion (ConfigMode=false, e.g. `show configuration <path>`)
@@ -231,21 +222,33 @@ func (a completionAuth) sessionID() string {
 // PermConfig (`a.canConfigure`) and session-lock ownership via
 // CandidateConfigForCompletionAs.
 func (a completionAuth) wrapProvider(s *Server, allowCandidate bool) config.ValueProvider {
-	var base config.ValueProvider
-	if allowCandidate && a.canConfigure {
-		sid := a.sessionID()
-		base = s.sessionValueProvider(sid, sid == "")
-	} else {
-		base = s.activeValueProvider()
-	}
 	if a.unrestricted {
-		return base
+		if allowCandidate && a.canConfigure {
+			sid := a.sessionID()
+			return s.sessionValueProvider(sid, sid == "")
+		}
+		return s.activeValueProvider()
 	}
 	return func(hint config.ValueHint, path []string) []config.SchemaCompletion {
-		if base == nil || !a.providerHintAllowed(hint, path) {
+		if s == nil || s.store == nil || !a.providerPathAllowed(path) {
 			return nil
 		}
-		return base(hint, path)
+		var cfg *config.Config
+		var catalogueSuppressed bool
+		if allowCandidate && a.canConfigure {
+			sid := a.sessionID()
+			cfg, catalogueSuppressed = s.completionConfigForSession(sid, sid == "")
+		} else {
+			cfg = s.store.ActiveConfig()
+		}
+		if cfg == nil {
+			return nil
+		}
+		cands := config.ProvideValuesAuthorized(cfg, hint, path, catalogueSuppressed, a.confRules, a.confRestricted)
+		if !allowCandidate && a.opRestricted {
+			return a.filterShowConfigCandidates(path, cands)
+		}
+		return cands
 	}
 }
 
@@ -267,9 +270,10 @@ func (a completionAuth) configPathAllowed(path []string) bool {
 }
 
 // showConfigPathAllowed adjudicates `show configuration <path>` completion:
-// the configuration gate on the sub-path AND the operational gate on the
-// canonical `show configuration …` command (including `$`-anchored ancestor
-// denies on every intermediate canonical prefix, #19502).
+// the configuration gate on the sub-path AND the operational gate on every
+// effective canonical `show configuration …` command spelling (including
+// `groups <g>` unwrapping and `$`-anchored ancestor denies on every
+// intermediate canonical prefix, #19502, #19371).
 func (a completionAuth) showConfigPathAllowed(path []string) bool {
 	if a.unrestricted {
 		return true
@@ -281,46 +285,18 @@ func (a completionAuth) showConfigPathAllowed(path []string) bool {
 		return false
 	}
 	if a.opRestricted {
-		full := "show configuration"
-		if len(path) > 0 {
-			full += " " + strings.Join(path, " ")
-		}
-		if !a.opRules.EvaluateForms(full, "show configuration").Allowed {
+		if !config.ShowConfigCommandAllowed(a.opRules, path) {
 			return false
-		}
-		if d := a.opRules.Evaluate("show"); isTierDeny(d) {
-			return false
-		}
-		end := len("show configuration")
-		for i := 0; i < len(path)-1; i++ {
-			if a.ctx != nil && a.ctx.Err() != nil {
-				return false
-			}
-			end += 1 + len(path[i])
-			if d := a.opRules.Evaluate(full[:end]); isTierDeny(d) {
-				return false
-			}
 		}
 	}
 	return true
 }
 
-// operationalConfigPaths maps an operational command prefix to the config
-// subtree(s) its cmdtree DynamicFns enumerate, in *-configuration spelling.
-// Most operational completions outside `show` never touch configured data,
-// so the map is deliberately small: `test policy from-zone/to-zone`
-// enumerate security zones (and the lookup is a security policies query),
-// and `test security-zone interface` enumerates interfaces. Any other
-// prefix returns nil and is priced by the show arm in operationalAllowed
-// or by the operational regexes alone.
+// operationalConfigPaths delegates to the shared cmdtree.OperationalConfigPaths
+// table so gRPC and CLI agree on policy/interface operational subtrees
+// (#14708, #19371).
 func operationalConfigPaths(words []string) []string {
-	if len(words) >= 2 && words[0] == "test" && words[1] == "policy" {
-		return []string{"security zones", "security policies"}
-	}
-	if len(words) >= 2 && words[0] == "test" && words[1] == "security-zone" {
-		return []string{"interfaces"}
-	}
-	return nil
+	return cmdtree.OperationalConfigPaths(words)
 }
 
 // canonicalOperationalWords expands uniquely-abbreviated operational
@@ -420,4 +396,19 @@ func (a completionAuth) treeConfig(s *Server, words []string) *config.Config {
 		return nil
 	}
 	return s.store.ActiveConfig()
+}
+
+// completeOperationalTree completes words against cmdtree.OperationalTree with
+// per-candidate dynamic authorization via cmdtree.CompleteFromTreeWithDescAuth
+// (#19371).
+func (a completionAuth) completeOperationalTree(s *Server, words []string, partial string) []cmdtree.Candidate {
+	cfg := a.treeConfig(s, words)
+	if a.unrestricted {
+		return cmdtree.CompleteFromTreeWithDesc(cmdtree.OperationalTree, words, partial, cfg)
+	}
+	return cmdtree.CompleteFromTreeWithDescAuth(
+		cmdtree.OperationalTree, words, partial, cfg,
+		a.confRules, a.confRestricted,
+		a.opRules, a.opRestricted,
+	)
 }
