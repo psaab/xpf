@@ -633,7 +633,8 @@ func (mon *Monitor) pollCycleMode(ctx context.Context, includeIP bool) {
 			}
 		}
 
-		// Phase 2: parallel probe.
+		// Phase 2: parallel probe. Unmeasurable tasks (!canMeasure) are
+		// skipped without launching goroutines or sockets (#19342).
 		ipResults = mon.probeIPTargets(ctx, ipTasks)
 	}
 
@@ -662,20 +663,24 @@ func (mon *Monitor) pollCycleMode(ctx context.Context, includeIP bool) {
 				res := ipResults[ipIdx]
 				task := ipTasks[ipIdx]
 				ipIdx++
+				if !task.canMeasure {
+					// #16734 / #19341 / #19342: this node cannot measure this
+					// bound target at all (no installed matching-family
+					// secondary source) and probeIPTargets did not probe it.
+					// Always release any frozen DOWN state (gated on hold-down
+					// and peer posture) and never apply a probe result.
+					mon.releaseIPTargetState(rg, target, len(ipTasks), loadPeerView)
+					continue
+				}
 				if !res.completed {
-					if !task.canMeasure || (res.unmeasurable && (mon.mgr == nil || !mon.mgr.IsLocalPrimary(rg.ID))) {
-						// #16734 / #19218 / #19341: this node cannot measure the target
-						// at all (bound target without an installed
-						// matching-family secondary source, or unbound target
-						// whose non-primary WriteTo failed with an allowlisted
-						// routing/source-absence error). A DOWN state measured
-						// while primary must not stay frozen: release it (gated
-						// on hold-down and peer posture) so the RG debt
-						// reconciles away without ping-ponging ownership during
-						// a shared outage. Cycle-deadline / Stop aborts and
-						// non-allowlisted send errors on a measurable node
-						// arrive with canMeasure=true and unmeasurable=false
-						// and keep the #15038/#5301 neutral treatment.
+					if res.unmeasurable && (mon.mgr == nil || !mon.mgr.IsLocalPrimary(rg.ID)) {
+						// #19218 / #19341: unbound target whose non-primary
+						// WriteTo failed with an allowlisted routing/source-
+						// absence error. Release any frozen DOWN state (gated
+						// on hold-down and peer posture). Cycle-deadline /
+						// Stop aborts and non-allowlisted send errors arrive
+						// with unmeasurable=false and keep the #15038/#5301
+						// neutral treatment.
 						mon.releaseIPTargetState(rg, target, len(ipTasks), loadPeerView)
 					}
 					// Otherwise probe deferred or aborted this cycle
@@ -911,9 +916,9 @@ func (mon *Monitor) ipCycleTimeout(numTargets int) time.Duration {
 //     the neutral treatment instead of releasing state.
 //   - Otherwise (bound target, not primary, no installed secondary source):
 //     ("", device, false) — the node holds no source for this target
-//     and cannot measure it at all. A not-completed probe for such a
-//     target must release any dampened DOWN state (#16734) instead of
-//     leaving it frozen; see pollCycle.
+//     and cannot measure it at all. probeIPTargets skips probing it
+//     entirely and pollCycle releases any dampened DOWN state (#16734,
+//     #19342) instead of sending an unpinned probe or leaving it frozen.
 //
 // The device is the Linux name of the target interface with any RETH
 // resolved to its local physical member (VLAN sub-interface when the
@@ -1119,24 +1124,34 @@ func (mon *Monitor) probe(ctx context.Context, task ipProbeTask) ipProbeResult {
 	return mon.probeICMPResult(ctx, task)
 }
 
-// probeIPTargets bounds concurrent probes under one cycle deadline. Probes
-// incomplete at the deadline are deferred to the next cycle, keeping the sweep
-// failover-neutral.
+// probeIPTargets bounds concurrent probes under one cycle deadline. Tasks with
+// canMeasure=false are skipped without launching goroutines or sockets
+// (#19342) and retain a zero ipProbeResult; probes incomplete at the deadline
+// are deferred to the next cycle, keeping the sweep failover-neutral.
 func (mon *Monitor) probeIPTargets(ctx context.Context, tasks []ipProbeTask) []ipProbeResult {
 	results := make([]ipProbeResult, len(tasks))
-	if len(tasks) == 0 {
+	measurable := 0
+	for _, task := range tasks {
+		if task.canMeasure {
+			measurable++
+		}
+	}
+	if measurable == 0 {
 		return results
 	}
-	cycleCtx, cancel := context.WithTimeout(ctx, mon.ipCycleTimeout(len(tasks)))
+	cycleCtx, cancel := context.WithTimeout(ctx, mon.ipCycleTimeout(measurable))
 	defer cancel()
 	conc := ipProbeConcurrency
-	if len(tasks) < conc {
-		conc = len(tasks)
+	if measurable < conc {
+		conc = measurable
 	}
 	sem := make(chan struct{}, conc)
 	var wg sync.WaitGroup
 launch:
 	for i, task := range tasks {
+		if !task.canMeasure {
+			continue
+		}
 		select {
 		case <-cycleCtx.Done():
 			break launch
