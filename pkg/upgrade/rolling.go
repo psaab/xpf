@@ -612,10 +612,13 @@ func runRollingRollbackWith(r *Runner, cl RollingCluster, rc RollingConfig, targ
 	// RollbackTo re-runs the envelope gate AFTER the drain above (the target
 	// binary's --capability-check executes inside validateRollbackPlan), so
 	// a transient exec failure refuses here on a healthy drained daemon.
-	// Fail FRESH-PLAN refusals back (sentinel); genuine failures after STOP
-	// or during a ROLLINGBACK/parked-forward resume stay passive for inspection
-	// (MINOR-3). A committed-then-deferred signal is the exception: RollbackTo
-	// proved the target is running, so complete sync/rejoin before surfacing it.
+	// Fresh (StateInit) pre-STOP refusals, pre-STOP #16796 signal aborts,
+	// and pre-STOP uncommitted saveJournal failures all wrap
+	// errRollbackRefusedBeforeStop so the driver fails back (#12175, #19397);
+	// genuine failures at/after STOP or during a ROLLINGBACK/parked-forward
+	// resume stay passive for inspection (MINOR-3). A committed-then-deferred
+	// signal is the exception: RollbackTo proved the target is running, so
+	// complete sync/rejoin before surfacing it.
 	var committedDeferred *rollbackCommittedDeferredError
 	if err := r.RollbackTo(plan.toVersion, RollbackOptions{
 		ClusterCoordinated: true,

@@ -11,11 +11,14 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 )
 
-// errRollbackRefusedBeforeStop marks a RollbackTo FRESH-plan refusal raised
-// before the unit was stopped (StateInit-branch plan/envelope gates). The
-// rolling driver fails those back; ROLLINGBACK-journal refusals and
-// anything past this point stay passive for inspection. It must wrap
-// with %w (never %v) so errors.Is survives the "upgrade --rollback" prefix.
+// errRollbackRefusedBeforeStop marks a fresh (StateInit) RollbackTo abort or
+// refusal raised before the unit was stopped and before any ROLLINGBACK
+// journal was committed — covering StateInit plan/envelope refusals (#12175),
+// fresh pre-STOP #16796 signal aborts, and fresh pre-STOP saveJournal failures
+// when no journal landed on disk (#19397). The rolling driver fails those back;
+// ROLLINGBACK/parked-forward resume refusals, unreadable-journal errors, and
+// anything past this point stay passive for inspection. It must wrap with %w
+// (never %v) so errors.Is survives the "upgrade --rollback" prefix.
 var errRollbackRefusedBeforeStop = errors.New("refused before STOP")
 
 // rollbackCommittedDeferredError marks a RollbackTo failure that is not a
@@ -68,6 +71,17 @@ func rollbackJournalPastStop(s State, allowParkedForward bool) bool {
 	return s == StateRollingBack || (allowParkedForward && isParkedForwardRollbackState(s))
 }
 
+// rollbackSignalAbortBeforeStop formats a #16796 pre-STOP signal abort error.
+// Fresh (StateInit) rollbacks wrap errRollbackRefusedBeforeStop so the rolling
+// driver releases its ForceSecondary drain hold (#19397); non-StateInit
+// journals omit the sentinel so the driver fails closed.
+func rollbackSignalAbortBeforeStop(state State, sig os.Signal) error {
+	if state == StateInit {
+		return fmt.Errorf("upgrade --rollback: %w: aborted by %s before STOP; the daemon was not stopped (#16796)", errRollbackRefusedBeforeStop, sig)
+	}
+	return fmt.Errorf("upgrade --rollback: aborted by %s before STOP; the daemon was not stopped (#16796)", sig)
+}
+
 // RollbackTo performs the operator-facing binary+DB atomic rollback. It is
 // deliberately separate from rollback(), which is the forward-cut failure
 // recovery path and receives a journal describing the failed cut. This method
@@ -81,13 +95,16 @@ func rollbackJournalPastStop(s State, allowParkedForward bool) bool {
 // undoing the operator rollback.
 func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 	r.resetCommittedCut()
-	// #16796: abort only before STOP. A ROLLINGBACK journal — or a parked
-	// post-STOP HA forward journal being adopted under ClusterCoordinated
-	// (#19289) — means a prior attempt already stopped the unit, so the signal
-	// check that can abort runs only for a fresh, never-stopped invocation.
+	// #16796/#19397: abort only before STOP. A ROLLINGBACK journal — or a
+	// parked post-STOP HA forward journal being adopted under
+	// ClusterCoordinated (#19289) — means a prior attempt already stopped the
+	// unit, so the signal check that can abort runs only for a pre-STOP
+	// invocation. An unreadable/corrupt journal (lerr != nil) or a non-adopted
+	// post-STOP/unknown journal state falls through to rollbackInvocationPlan
+	// so the driver fails closed without claiming "the daemon was not stopped".
 	if sig, abort := opts.SignalGuard.MayAbort(true); abort {
-		if lj, lerr := r.loadJournal(); lerr != nil || !rollbackJournalPastStop(lj.State, opts.ClusterCoordinated) {
-			return fmt.Errorf("upgrade --rollback: aborted by %s before STOP; the daemon was not stopped (#16796)", sig)
+		if lj, lerr := r.loadJournal(); lerr == nil && !rollbackJournalPastStop(lj.State, opts.ClusterCoordinated) && lj.State.order() >= 0 && !lj.State.atLeast(StateStopped) {
+			return rollbackSignalAbortBeforeStop(lj.State, sig)
 		}
 	}
 	if !opts.ClusterCoordinated {
@@ -123,21 +140,24 @@ func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 		}
 		return fmt.Errorf("upgrade --rollback: %w", err)
 	}
-	// #16796 boundary (fresh rollback, immediately before the journal
-	// write that precedes STOP): a pending signal aborts here. Resuming
+	// #16796/#19397 boundary (fresh rollback, immediately before the journal
+	// write that precedes STOP): a pending signal aborts here and wraps
+	// errRollbackRefusedBeforeStop for StateInit so the rolling driver fails
+	// back instead of leaving the node ForceSecondary-pinned. Resuming
 	// ROLLINGBACK or adopting a parked post-STOP HA forward journal skips
 	// this — STOP already ran, so its signal defers inside executeRollback.
 	if !rollbackJournalPastStop(j.State, opts.ClusterCoordinated) {
 		if sig, abort := opts.SignalGuard.MayAbort(true); abort {
-			return fmt.Errorf("upgrade --rollback: aborted by %s before STOP; the daemon was not stopped (#16796)", sig)
+			return rollbackSignalAbortBeforeStop(j.State, sig)
 		}
 	}
 	if j.State == StateRollingBack {
 		return r.executeRollback(plan, j, opts)
 	}
-	if isParkedForwardRollbackState(j.State) {
+	priorState := j.State
+	if isParkedForwardRollbackState(priorState) {
 		r.logf("upgrade: adopting parked %s forward journal (%s -> %s) into %s for HA operator rollback",
-			j.State, plan.fromVersion, plan.toVersion, StateRollingBack)
+			priorState, plan.fromVersion, plan.toVersion, StateRollingBack)
 	}
 	j = &Journal{
 		// Preserve StateRollingBack's established source/destination meaning.
@@ -149,6 +169,18 @@ func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 		State:              StateRollingBack,
 	}
 	if err := r.saveJournal(j); err != nil {
+		// #19397: if this was a fresh StateInit rollback and no ROLLINGBACK
+		// journal landed on disk, StopUnit was never called and live state is
+		// untouched — wrap errRollbackRefusedBeforeStop so the rolling driver
+		// fails back instead of stranding the ForceSecondary drain. Parked
+		// post-STOP forward adoptions (priorState != StateInit) or a journal
+		// that did land on disk (e.g. post-rename SyncDir failure) keep the
+		// hold fail-closed.
+		if priorState == StateInit {
+			if lj, lerr := r.loadJournal(); lerr == nil && lj.State == StateInit {
+				return fmt.Errorf("upgrade --rollback: %w: journal rollback intent: %w", errRollbackRefusedBeforeStop, err)
+			}
+		}
 		return fmt.Errorf("upgrade --rollback: journal rollback intent: %w", err)
 	}
 	return r.executeRollback(plan, j, opts)

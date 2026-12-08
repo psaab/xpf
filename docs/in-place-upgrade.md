@@ -442,10 +442,15 @@ drains the node, performs the stop → snapshot restore → re-flip → start
 sequence, then waits for sync and confirms every redundancy group has
 rejoined before reporting `rolling rollback complete`. The envelope gate
 is re-evaluated after the drain (the target binary probe executes
-inside the rollback plan validation): a FRESH-plan refusal there fails
-back (`ResetFailover` + per-RG rejoin readback) like the forward
-driver; a failure after a STOP attempt, or a refusal while resuming a
-ROLLINGBACK journal, keeps the node passive for inspection (#12175). A
+inside the rollback plan validation): a fresh (`StateInit`) pre-STOP
+refusal, a fresh pre-STOP `#16796` signal abort (latched before or
+during the drain, or after plan validation before journal persistence),
+or a fresh pre-STOP rollback-intent journal write failure (when no
+`ROLLINGBACK` journal landed on disk) fails back (`ResetFailover` +
+per-RG rejoin readback) like the forward driver (`#12175`, `#19397`);
+a failure after a STOP attempt, an unreadable journal, or a refusal
+while resuming a `ROLLINGBACK` or parked post-STOP forward
+(`STOPPED`/`FLIPPED`) journal keeps the node passive for inspection. A
 standalone success prints `rollback complete`; failures are reported on
 stderr with the `upgrade --rollback...:` prefix.
 
