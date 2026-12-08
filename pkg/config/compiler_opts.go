@@ -3072,6 +3072,14 @@ type compileOpts struct {
 	// predates this gate still BOOTS (#1960 no-brick). Same doctrine
 	// as lenientRethMember.
 	lenientRethMultiChild bool
+	// lenientRethDHCPClient (#19358) downgrades the RETH DHCP/DHCPv6 client
+	// gate (validateRethDHCPClientStrict) from a hard compile error to a
+	// cfg.Warnings entry. Bondless RETHs have no kernel netdev and no HA
+	// RG-mastership-gated DHCP client identity; strict commit rejects
+	// dhcp/dhcpv6/dhcpv6-client on RETH units, while tolerant load / peer-sync
+	// warns so persisted configs still boot (#1960 no-brick) and
+	// buildDHCPClientSpecs skips RETH units defensively.
+	lenientRethDHCPClient bool
 	// lenientReservedZoneNames (#3055) downgrades the reserved zone-name
 	// definition gate (validateReservedZoneNamesStrict) from a hard compile
 	// error to a cfg.Warnings entry. The strict commit / commit-check path
@@ -4349,6 +4357,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientRethMember = true
 	o.lenientRethRGOwnership = true
 	o.lenientRethMultiChild = true
+	o.lenientRethDHCPClient = true
 	o.lenientReservedZoneNames = true
 	o.lenientBackupRouterDst = true
 	o.lenientDDNSRequireTSIG = true

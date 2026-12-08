@@ -916,7 +916,7 @@ func TestSNMPv3USMFlatSet(t *testing.T) {
 func TestDHCPInetOptions(t *testing.T) {
 	input := `
 interfaces {
-    reth2 {
+    ge-0/0/2 {
         unit 0 {
             family inet {
                 dhcp {
@@ -939,9 +939,9 @@ interfaces {
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}
-	ifc := cfg.Interfaces.Interfaces["reth2"]
+	ifc := cfg.Interfaces.Interfaces["ge-0/0/2"]
 	if ifc == nil {
-		t.Fatal("reth2 not found")
+		t.Fatal("ge-0/0/2 not found")
 	}
 	unit := ifc.Units[0]
 	if unit == nil {
@@ -971,7 +971,7 @@ interfaces {
 func TestDHCPv6ClientExpanded(t *testing.T) {
 	input := `
 interfaces {
-    reth2 {
+    ge-0/0/2 {
         unit 0 {
             family inet6 {
                 dhcpv6-client {
@@ -985,7 +985,7 @@ interfaces {
                     client-identifier duid-type duid-ll;
                     req-option dns-server;
                     update-router-advertisement {
-                        interface reth2.0;
+                        interface ge-0/0/2.0;
                     }
                 }
             }
@@ -1002,9 +1002,9 @@ interfaces {
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}
-	ifc := cfg.Interfaces.Interfaces["reth2"]
+	ifc := cfg.Interfaces.Interfaces["ge-0/0/2"]
 	if ifc == nil {
-		t.Fatal("reth2 not found")
+		t.Fatal("ge-0/0/2 not found")
 	}
 	unit := ifc.Units[0]
 	if unit == nil {
@@ -1038,8 +1038,8 @@ interfaces {
 	if len(dc.ReqOptions) != 1 || dc.ReqOptions[0] != "dns-server" {
 		t.Errorf("req-options = %v, want [dns-server]", dc.ReqOptions)
 	}
-	if dc.UpdateRAInterface != "reth2.0" {
-		t.Errorf("update-ra interface = %q, want reth2.0", dc.UpdateRAInterface)
+	if dc.UpdateRAInterface != "ge-0/0/2.0" {
+		t.Errorf("update-ra interface = %q, want ge-0/0/2.0", dc.UpdateRAInterface)
 	}
 }
 

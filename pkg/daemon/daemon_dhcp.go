@@ -11,61 +11,116 @@ import (
 	"github.com/psaab/xpf/pkg/ipsec"
 )
 
-// buildDHCPClientSpecs computes the desired DHCP client set from the
-// config: one spec per unit with family inet { dhcp; } or family inet6
-// { dhcpv6; }. Specs carry config identity only (interface, family,
-// client options) — never lease or address state — so the reconcile
-// diff is stable across lease changes (#1793, plan §5.4).
-func buildDHCPClientSpecs(cfg *config.Config) []dhcp.ClientSpec {
-	var specs []dhcp.ClientSpec
+// walkLocalDHCPClientUnits invokes fn for every local, non-RETH,
+// non-RETH-member interface unit configured with a DHCPv4 or DHCPv6 client
+// (#16685 / #19358). Sharing this walker between buildDHCPClientSpecs and
+// dhcpLeaseChangeRequiresRecompile guarantees both paths agree on peer-slot
+// filtering, RETH / RETH-member skipping, and DHCPOptions / DHCPv6Client
+// presence. If fn returns false, walking stops early.
+func walkLocalDHCPClientUnits(cfg *config.Config, warnSkipped bool, fn func(ifName string, unitNum int, unit *config.InterfaceUnit, hasV4, hasV6 bool) bool) {
+	if cfg == nil {
+		return
+	}
+	localNodeID := -1
+	if cfg.Chassis.Cluster != nil {
+		localNodeID = cfg.Chassis.Cluster.NodeID
+	}
 	for ifName, ifc := range cfg.Interfaces.Interfaces {
 		if ifc == nil {
 			continue
 		}
-		for _, unit := range ifc.Units {
-			if unit == nil || (!unit.DHCP && !unit.DHCPv6) {
+		if isPeerSlotInterface16685(ifName, localNodeID) {
+			continue
+		}
+		isReth := config.IsRethDHCPClientInterface(cfg, ifName, ifc)
+		isRethMember := ifc.RedundantParent != ""
+		for unitNum, unit := range ifc.Units {
+			if unit == nil {
 				continue
 			}
-			// Shared lease-key derivation (#1844): the same helper the
-			// ip-monitoring compiler uses for interface-typed next-hops,
-			// so the two derivations can never drift.
-			dhcpIface := config.DHCPLeaseIfName(ifName, unit)
-			if unit.DHCP {
-				spec := dhcp.ClientSpec{Iface: dhcpIface, Family: dhcp.AFInet}
-				if unit.DHCPOptions != nil {
-					spec.V4 = &dhcp.DHCPv4Options{
-						LeaseTime:              unit.DHCPOptions.LeaseTime,
-						RetransmissionAttempt:  unit.DHCPOptions.RetransmissionAttempt,
-						RetransmissionInterval: unit.DHCPOptions.RetransmissionInterval,
-						ForceDiscover:          unit.DHCPOptions.ForceDiscover,
-					}
-				}
-				specs = append(specs, spec)
+			hasV4 := unit.DHCP || unit.DHCPOptions != nil
+			hasV6 := unit.DHCPv6 || unit.DHCPv6Client != nil
+			if !hasV4 && !hasV6 {
+				continue
 			}
-			if unit.DHCPv6 {
-				spec := dhcp.ClientSpec{
-					Iface:    dhcpIface,
-					Family:   dhcp.AFInet6,
-					DUIDType: "duid-ll", // default
+			if isReth {
+				if warnSkipped {
+					slog.Warn("skipping DHCP client on RETH interface without kernel netdev",
+						"interface", ifName, "unit", unitNum)
 				}
-				if unit.DHCPv6Client != nil {
-					if unit.DHCPv6Client.DUIDType != "" {
-						spec.DUIDType = unit.DHCPv6Client.DUIDType
-					}
-					spec.V6 = &dhcp.DHCPv6Options{
-						Stateless:      unit.DHCPv6Client.ClientType == "stateless",
-						IATypes:        unit.DHCPv6Client.ClientIATypes,
-						PDPrefLen:      unit.DHCPv6Client.PrefixDelegatingPrefixLen,
-						PDSubLen:       unit.DHCPv6Client.PrefixDelegatingSubPrefLen,
-						ReqOptions:     unit.DHCPv6Client.ReqOptions,
-						RAIface:        unit.DHCPv6Client.UpdateRAInterface,
-						PinnedPrefixes: append([]string(nil), unit.DHCPv6Client.PinnedPrefixes...),
-					}
+				continue
+			}
+			if isRethMember {
+				if warnSkipped {
+					slog.Warn("skipping DHCP client on RETH member port",
+						"interface", ifName, "redundant_parent", ifc.RedundantParent, "unit", unitNum)
 				}
-				specs = append(specs, spec)
+				continue
+			}
+			if !fn(ifName, unitNum, unit, hasV4, hasV6) {
+				return
 			}
 		}
 	}
+}
+
+// buildDHCPClientSpecs computes the desired DHCP client set from the
+// config: one spec per local non-RETH unit with family inet { dhcp; } or
+// family inet6 { dhcpv6; | dhcpv6-client; }. Specs carry config identity only
+// (interface, family, client options) — never lease or address state — so the
+// reconcile diff is stable across lease changes (#1793, plan §5.4).
+//
+// #16685 / #19358: cluster peer-slot physical interfaces (which do not exist on
+// this node) and bondless RETH / RETH-member interfaces (which have no logical
+// `rethN` kernel netdev or independent member units) are skipped via
+// walkLocalDHCPClientUnits so the DHCP manager never spawns forever-retrying
+// ENODEV clients.
+func buildDHCPClientSpecs(cfg *config.Config) []dhcp.ClientSpec {
+	if cfg == nil {
+		return nil
+	}
+	var specs []dhcp.ClientSpec
+	walkLocalDHCPClientUnits(cfg, true, func(ifName string, _ int, unit *config.InterfaceUnit, hasV4, hasV6 bool) bool {
+		// Shared lease-key derivation (#1844): the same helper the
+		// ip-monitoring compiler uses for interface-typed next-hops,
+		// so the two derivations can never drift.
+		dhcpIface := config.DHCPLeaseIfName(ifName, unit)
+		if hasV4 {
+			spec := dhcp.ClientSpec{Iface: dhcpIface, Family: dhcp.AFInet}
+			if unit.DHCPOptions != nil {
+				spec.V4 = &dhcp.DHCPv4Options{
+					LeaseTime:              unit.DHCPOptions.LeaseTime,
+					RetransmissionAttempt:  unit.DHCPOptions.RetransmissionAttempt,
+					RetransmissionInterval: unit.DHCPOptions.RetransmissionInterval,
+					ForceDiscover:          unit.DHCPOptions.ForceDiscover,
+				}
+			}
+			specs = append(specs, spec)
+		}
+		if hasV6 {
+			spec := dhcp.ClientSpec{
+				Iface:    dhcpIface,
+				Family:   dhcp.AFInet6,
+				DUIDType: "duid-ll", // default
+			}
+			if unit.DHCPv6Client != nil {
+				if unit.DHCPv6Client.DUIDType != "" {
+					spec.DUIDType = unit.DHCPv6Client.DUIDType
+				}
+				spec.V6 = &dhcp.DHCPv6Options{
+					Stateless:      unit.DHCPv6Client.ClientType == "stateless",
+					IATypes:        unit.DHCPv6Client.ClientIATypes,
+					PDPrefLen:      unit.DHCPv6Client.PrefixDelegatingPrefixLen,
+					PDSubLen:       unit.DHCPv6Client.PrefixDelegatingSubPrefLen,
+					ReqOptions:     unit.DHCPv6Client.ReqOptions,
+					RAIface:        unit.DHCPv6Client.UpdateRAInterface,
+					PinnedPrefixes: append([]string(nil), unit.DHCPv6Client.PinnedPrefixes...),
+				}
+			}
+			specs = append(specs, spec)
+		}
+		return true
+	})
 	return specs
 }
 
@@ -570,20 +625,15 @@ func (d *Daemon) dhcpLeaseChangeRequiresRecompile(cfg *config.Config, hadPDForRA
 	// (fxp1.0 -> fxp1) is handled inside HostInboundLifelineInterface via
 	// LifelineBaseName, exactly as the fence does it.
 	lifelines := config.HostInboundLifelineSet(cfg)
-	for ifName, ifc := range cfg.Interfaces.Interfaces {
-		if ifc == nil {
-			continue
+	requiresRecompile := false
+	walkLocalDHCPClientUnits(cfg, false, func(ifName string, _ int, _ *config.InterfaceUnit, _, _ bool) bool {
+		if !config.HostInboundLifelineInterface(ifName, lifelines) {
+			requiresRecompile = true
+			return false
 		}
-		for _, unit := range ifc.Units {
-			if unit == nil || (!unit.DHCP && !unit.DHCPv6) {
-				continue
-			}
-			if !config.HostInboundLifelineInterface(ifName, lifelines) {
-				return true
-			}
-		}
-	}
-	return false
+		return true
+	})
+	return requiresRecompile
 }
 
 // resolveJunosIfName converts a Junos-style interface name to its Linux

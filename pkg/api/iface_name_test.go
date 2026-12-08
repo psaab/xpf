@@ -113,21 +113,20 @@ func TestInterfacesHandler_ResolvesRethToLoopback(t *testing.T) {
 // key shape), not call LeaseFor with the raw Junos config name.
 //
 // The unit-0 / no-VLAN config below produces a DHCP key equal to
-// "reth0" (LinuxIfName("reth0") + no .VlanID suffix). The unit
+// "lo" (LinuxIfName("lo") + no .VlanID suffix), while the zone
+// reference carries the unit-suffixed Junos name "lo.0". The unit
 // test TestDHCPLeaseKey_Mappings in pkg/config covers the
 // vlan-id != unit case ("reth0", 80, vlan-id 180) → "reth0.180" —
 // proving DHCPLeaseKey returns the daemon's actual key shape.
-// This handler test additionally proves the handler ROUTES THROUGH
-// DHCPLeaseKey at all (a regression to raw LeaseFor(ifName, ...)
-// would still fail this test for the unit-0 case where
-// ifName==key, since the handler then would not invoke
-// DHCPLeaseKey and the test would skip the lease print path if
-// the call wiring regressed — see the route trace in the
-// production code at pkg/api/interfaces.go:223).
+// This handler test proves the handler ROUTES THROUGH
+// DHCPLeaseKey instead of calling LeaseFor with the raw Junos ref
+// ("lo.0"), which is seeded as a decoy.
 //
-// We bind reth0 to lo (the only netdev guaranteed to exist) so the
-// kernel-link lookup succeeds and the detail handler reaches the
-// lease-print branch.
+// We configure lo directly (the only netdev guaranteed to exist on
+// every Linux test runner) rather than a RETH unit, because strict
+// commit refuses DHCP clients on bondless RETHs (#19358) and using
+// lo ensures the kernel-link lookup succeeds so the detail handler
+// reaches the lease-print branch.
 func TestWriteInterfacesDetail_DHCPLeasePath(t *testing.T) {
 	if _, err := net.InterfaceByName("lo"); err != nil {
 		t.Skipf("test runner has no lo netdev: %v", err)
@@ -137,22 +136,17 @@ func TestWriteInterfacesDetail_DHCPLeasePath(t *testing.T) {
 	if err := store.EnterConfigure(); err != nil {
 		t.Fatalf("EnterConfigure: %v", err)
 	}
-	// Zone references reth0.0 (unit-suffixed Junos ref) — this is the
-	// asymmetric case: handler-visible ifName is "reth0.0" but the
-	// daemon's DHCP key is "reth0" (no .VlanID since unit 0 vlan-id 0).
+	// Zone references lo.0 (unit-suffixed Junos ref) — this is the
+	// asymmetric case: handler-visible ifName is "lo.0" but the
+	// daemon's DHCP key is "lo" (no .VlanID since unit 0 vlan-id 0).
 	// A regression to raw LeaseFor(ifName, ...) would call
-	// LeaseFor("reth0.0", ...) which hits the decoy.
+	// LeaseFor("lo.0", ...) which hits the decoy. We use "lo" directly
+	// (guaranteed to exist on every Linux test runner) rather than a RETH
+	// unit because strict commit refuses DHCP clients on bondless RETHs
+	// (#19358).
 	sets := []string{
-		"set chassis cluster reth-count 1",
-		"set chassis cluster authentication-key test-cluster-psk-6611",
-		"set chassis cluster control-interface em0",
-		"set chassis cluster peer-address 10.99.0.2",
-		"set chassis cluster redundancy-group 1 node 0 priority 200",
-		"set chassis cluster redundancy-group 1 node 1 priority 100",
-		"set interfaces lo gigether-options redundant-parent reth0",
-		"set interfaces reth0 redundant-ether-options redundancy-group 1",
-		"set interfaces reth0 unit 0 family inet dhcp",
-		"set security zones security-zone trust interfaces reth0.0",
+		"set interfaces lo unit 0 family inet dhcp",
+		"set security zones security-zone trust interfaces lo.0",
 	}
 	for _, s := range sets {
 		if _, err := store.LoadSet(s); err != nil {
@@ -164,15 +158,15 @@ func TestWriteInterfacesDetail_DHCPLeasePath(t *testing.T) {
 		t.Fatalf("Commit: %v", err)
 	}
 
-	// Expected daemon DHCP key for unit 0 with no vlan-id: "reth0".
-	wantKey, ok := cfg.DHCPLeaseKey("reth0", 0)
-	if !ok || wantKey != "reth0" {
-		t.Fatalf("DHCPLeaseKey(reth0, 0) = (%q, %v), want (reth0, true)", wantKey, ok)
+	// Expected daemon DHCP key for unit 0 with no vlan-id: "lo".
+	wantKey, ok := cfg.DHCPLeaseKey("lo", 0)
+	if !ok || wantKey != "lo" {
+		t.Fatalf("DHCPLeaseKey(lo, 0) = (%q, %v), want (lo, true)", wantKey, ok)
 	}
 
 	// Seed a lease at the correct DHCPLeaseKey shape. Also seed a
 	// DECOY lease under a wrong-but-plausible regression key shape
-	// — the raw Junos ref with a unit suffix ("reth0.0"). A
+	// — the raw Junos ref with a unit suffix ("lo.0"). A
 	// regression that keys LeaseFor by the raw ifName would print
 	// the decoy address; the correct DHCPLeaseKey-routed handler
 	// prints the correct one.
@@ -189,7 +183,7 @@ func TestWriteInterfacesDetail_DHCPLeasePath(t *testing.T) {
 		Gateway: netip.MustParseAddr("203.0.113.1"),
 	}
 	dm.SeedLeaseForTesting(wantKey, dhcp.AFInet, correctLease)
-	dm.SeedLeaseForTesting("reth0.0", dhcp.AFInet, decoyLease)
+	dm.SeedLeaseForTesting("lo.0", dhcp.AFInet, decoyLease)
 
 	s := &Server{store: store, dhcp: dm}
 

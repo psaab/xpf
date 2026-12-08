@@ -485,5 +485,21 @@ func runUniformGatesRoutingRibRPM(tree *ConfigTree, cfg *Config, opts compileOpt
 			return err
 		}
 	}
+
+	// #19358 RETH DHCP/DHCPv6 client gate. Strict on commit / commit-check:
+	// xpf uses bondless RETHs (no `rethN` kernel netdev exists) and has no HA
+	// RG-mastership-gated DHCP client identity, so `family inet dhcp`, `family
+	// inet6 dhcpv6`, and `family inet6 dhcpv6-client` on a RETH unit committed
+	// clean and spun forever on ENODEV against the nonexistent logical name.
+	// Lenient on load / peer-sync (warn so persisted configs still boot —
+	// #1960 no-brick; buildDHCPClientSpecs skips RETH units defensively).
+	if err := validateRethDHCPClientStrict(cfg); err != nil {
+		if opts.lenientRethDHCPClient {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("reth DHCP client (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
 	return nil
 }

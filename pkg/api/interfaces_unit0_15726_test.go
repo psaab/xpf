@@ -57,7 +57,7 @@ func newTestAPIServerWithConfig15726(t *testing.T) (*Server, interface{}) {
 		"set chassis cluster redundancy-group 1 node 1 priority 100",
 		"set interfaces lo gigether-options redundant-parent reth0",
 		"set interfaces reth0 redundant-ether-options redundancy-group 1",
-		"set interfaces reth0 unit 0 family inet dhcp",
+		"set interfaces reth0 unit 0 family inet address 192.0.2.1/24",
 		"set security zones security-zone trust interfaces reth0.0",
 	}
 	for _, line := range sets {
