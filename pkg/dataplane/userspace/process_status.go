@@ -58,6 +58,9 @@ func invalidatePolicySnapshotIdentity(snap *ConfigSnapshot) {
 	}
 }
 
+// syncSnapshotLocked converges m.lastSnapshot onto the running helper when
+// m.publishedSnapshot lags behind (deferred XSK-startup publishes, retry debt,
+// binding-plan restarts, or helper crash restarts). Caller holds m.mu.
 func (m *Manager) syncSnapshotLocked() error {
 	if m.proc == nil || m.proc.Process == nil || m.lastSnapshot == nil {
 		return nil
@@ -337,6 +340,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	m.rebuildNeighborIndex()
 	m.pendingFullSnapshotMetadata = false
 	m.rebuildMonitoredIfindexes()
+	freshHelperPublish := m.publishedSnapshot == 0
 	m.publishedSnapshot = m.lastSnapshot.Generation
 	m.publishXSKLivenessProvenLocked()
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
@@ -355,7 +359,14 @@ func (m *Manager) syncSnapshotLocked() error {
 	// subsequent helper-status reconcile can fail too, and the snapshot gate
 	// is already settled by then; setting it earlier keeps the inventory retry
 	// reachable on the next status tick.
-	m.armPendingHAStateReplayLocked(retryDebtConvergence)
+	// #19354: a freshly started or restarted clustered helper (publishedSnapshot
+	// was 0 before this publish) starts with an empty HA inventory even when
+	// retryDebtConvergence is false and this node owns zero active RGs. Arm the
+	// replay obligation whenever the helper has not yet acknowledged an HA
+	// inventory so statusLoop replays update_ha_state on the same tick and
+	// unblocks the #7465 arm gate, #18791 readiness clearing, and #12160
+	// peer session-inventory bulk sync.
+	m.armPendingHAStateReplayLocked(retryDebtConvergence || (freshHelperPublish && !m.helperHAStatePublished && len(m.haGroups) > 0))
 
 	if err := m.applyHelperStatusLocked(&status); err != nil {
 		return fmt.Errorf("sync helper status: %w", err)
@@ -914,7 +925,14 @@ func (m *Manager) shouldStandbyNeighborPrewarmLocked(now time.Time) bool {
 func (m *Manager) pollHABackstopLocked(helperGroups []HAGroupStatus, prevActiveSig string, haReplayAttemptedThisTick bool) {
 	helperActiveSig := activeHAGroupSignatureSlice(helperGroups)
 	newActiveSig := activeHAGroupSignature(m.effectiveHAGroupMapLocked())
-	if m.clusterHA && !haReplayAttemptedThisTick && time.Since(m.lastRGActivateTime) >= 2*time.Second {
+	// #19354: a clustered helper holding a published snapshot that has never
+	// acknowledged an HA inventory still needs update_ha_state even when this
+	// node owns zero active RGs (all three active signatures are ""). Exempt it
+	// from the post-activate and 5s steady-state throttles so a passive standby
+	// after helper restart or a failed Compile HA tail converges on the next
+	// status tick instead of staying blocked at the #7465 arm gate.
+	initialInventoryOwed := !m.helperHAStatePublished && m.publishedSnapshot > 0 && len(m.haGroups) > 0
+	if m.clusterHA && !haReplayAttemptedThisTick && (initialInventoryOwed || time.Since(m.lastRGActivateTime) >= 2*time.Second) {
 		// Only sync watchdog updates to the helper from the poll.
 		// Do NOT sync active/inactive transitions here — that's
 		// handled by UpdateRGActive which must be the sole source
@@ -922,12 +940,12 @@ func (m *Manager) pollHABackstopLocked(helperGroups []HAGroupStatus, prevActiveS
 		// the helper sees no delta and skips FlushFlowCaches.
 		// Skip entirely for 2s after UpdateRGActive to avoid
 		// control socket contention during post-transition work.
-		if helperActiveSig != newActiveSig || newActiveSig != prevActiveSig {
+		if initialInventoryOwed || helperActiveSig != newActiveSig || newActiveSig != prevActiveSig {
 			// Sync watchdog timestamps only (HA state update
 			// without active/inactive change detection).
 			// Throttle to every 5s to avoid control socket
 			// contention with session installs during bulk sync.
-			if time.Since(m.lastHASyncTime) >= 5*time.Second || m.preActivationExpiryOwedLocked(helperGroups, time.Now()) {
+			if initialInventoryOwed || time.Since(m.lastHASyncTime) >= 5*time.Second || m.preActivationExpiryOwedLocked(helperGroups, time.Now()) {
 				if err := m.syncHAWatchdogOnlyLocked(); err != nil {
 					slog.Warn("userspace dataplane HA watchdog sync failed", "err", err)
 				}

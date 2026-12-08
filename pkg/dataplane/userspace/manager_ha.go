@@ -197,13 +197,14 @@ func (m *Manager) retryPendingHAStateReplayLocked() error {
 	return nil
 }
 
-// armPendingHAStateReplayLocked carries retry-debt convergence across a
-// successful full snapshot publish. Direct republish callers (scheduler,
-// overlay, and deferred-worker recovery) must use the same arm point as
-// syncSnapshotLocked: apply_snapshot success settles the generation debt, but
-// update_ha_state may still be outstanding.
-func (m *Manager) armPendingHAStateReplayLocked(wasDebt bool) {
-	if !wasDebt || !m.clusterHA {
+// armPendingHAStateReplayLocked carries retry-debt convergence or a fresh
+// clustered helper's first snapshot publish (#19354) across a successful full
+// snapshot publish. Direct republish callers (scheduler, overlay, and
+// deferred-worker recovery) must use the same arm point as syncSnapshotLocked:
+// apply_snapshot success settles the generation debt, but update_ha_state may
+// still be outstanding.
+func (m *Manager) armPendingHAStateReplayLocked(arm bool) {
+	if !arm || !m.clusterHA {
 		return
 	}
 	m.pendingHAStateReplay = true
@@ -2014,6 +2015,13 @@ func (m *Manager) markHAWatchdogIPCSyncedLocked() {
 	m.haDegradedMu.Unlock()
 }
 
+// UpdateHAWatchdog records rgID's monotonic watchdog timestamp in the Go-owned
+// ha_watchdog map on every tick and publishes a throttled update_ha_state IPC
+// to refresh the helper's per-RG forwarding leases. Once the current helper has
+// acknowledged an HA inventory and advertises session refresh support, steady-
+// state lease refreshes run off m.mu over the session socket; an unpublished
+// helper routes through the locked control path so first-inventory publication
+// lands even on a passive standby owning zero active RGs (#19354).
 func (m *Manager) UpdateHAWatchdog(rgID int, timestamp uint64) error {
 	// Fast path: write the watchdog timestamp to the Go-owned ha_watchdog map on
 	// EVERY tick, never throttled, so Go's own refresh paths always read it
@@ -2045,6 +2053,15 @@ func (m *Manager) UpdateHAWatchdog(rgID int, timestamp uint64) error {
 		m.mu.Unlock()
 		return nil
 	}
+	// #1928/#19354: a standalone manager with an applied snapshot or pending
+	// HA-state clear must not let a late HA watchdog heartbeat synthesize
+	// phantom m.haGroups entries and undo the empty-ha_state CLEAR on the
+	// control socket. Bare pre-compile unit fixtures (lastSnapshot == nil &&
+	// !pendingHAStateClear) remain unaffected.
+	if !m.clusterHA && (m.lastSnapshot != nil || m.pendingHAStateClear) {
+		m.mu.Unlock()
+		return nil
+	}
 
 	group := m.haGroups[rgID]
 	group.RGID = rgID
@@ -2062,13 +2079,17 @@ func (m *Manager) UpdateHAWatchdog(rgID int, timestamp uint64) error {
 		m.mu.Unlock()
 		return nil
 	}
-	// Capability gate (#9629): explicit helper-status bit, NOT the snapshot
-	// protocol version (this behavior adds no snapshot-wire bump, so old and
-	// new helpers report the same version and version inference would be
-	// unsound). False when never observed → legacy main path. Branched BEFORE
-	// any refresh so the legacy arm below stays byte-for-byte (single inner
-	// BPF refresh, unchanged failure timing) instead of paying two reads.
-	sessionFastPath := m.helperStatusObserved && m.lastStatus.HaSessionRefreshSupported
+	// Capability gate (#9629/#19354): explicit helper-status bit, NOT the
+	// snapshot protocol version, AND require helperHAStatePublished (matching
+	// publishHAWatchdogSnapshotLocked). A freshly started or restarted helper
+	// has an empty HA map, so Rust's session fast path always rejects it with
+	// NeedsLock; routing an unpublished helper through the locked control path
+	// guarantees first-inventory publication even on a passive standby owning
+	// zero active RGs. Branched BEFORE any refresh so the legacy/initial arm
+	// below stays single-refresh.
+	sessionFastPath := m.helperHAStatePublished &&
+		m.helperStatusObserved &&
+		m.lastStatus.HaSessionRefreshSupported
 	if !sessionFastPath {
 		// Record the baseline BEFORE the send so a post-send applyHelperStatusLocked
 		// or transient socket error cannot trigger a per-tick resync storm: the next
@@ -2117,12 +2138,45 @@ func (m *Manager) UpdateHAWatchdog(rgID int, timestamp uint64) error {
 	// sender cannot reach a replacement helper or resurrect a demoted owner.
 	err := m.requestHAWatchdogSessionAtPathForGeneration(
 		groups, activeUntil, sessionSocketPath, processGen, intentGen)
-	if errors.Is(err, errHARefreshNeedsControlSocket) ||
-		errors.Is(err, errHARefreshStaleProcess) ||
+	if errors.Is(err, errHARefreshNeedsControlSocket) {
+		// #19354: if the helper's HA inventory became unpublished for this same
+		// live generation while the session send was in flight, fall back to
+		// the control socket without blocking any concurrent m.mu holder.
+		// Never jump ahead of a queued demotion, and honor pendingHAStateReplay
+		// via retryPendingHAStateReplayLocked so #10034's map refresh runs.
+		// Otherwise this is a healthy transition/CLEAR owned by the main path.
+		if m.mu.TryLock() {
+			hasPendingDemotion := m.haWatchdogPendingDemotions.has(rgID)
+			if !hasPendingDemotion {
+				for id, g := range m.haGroups {
+					if g.Active && m.haWatchdogPendingDemotions.has(id) {
+						hasPendingDemotion = true
+						break
+					}
+				}
+			}
+			fallback := !m.helperHAStatePublished &&
+				m.clusterHA &&
+				!hasPendingDemotion &&
+				m.proc != nil && m.proc.Process != nil &&
+				m.haWatchdogProcessGen.Load() == processGen &&
+				m.haWatchdogIntentGen.Load() == intentGen
+			if fallback {
+				defer m.mu.Unlock()
+				if m.pendingHAStateReplay {
+					return m.retryPendingHAStateReplayLocked()
+				}
+				return m.syncHAStateLocked()
+			}
+			m.mu.Unlock()
+		}
+		return nil
+	}
+	if errors.Is(err, errHARefreshStaleProcess) ||
 		errors.Is(err, errHARefreshStaleIntent) {
-		// Healthy helper, transition/CLEAR owned by the main path, or a
-		// retired helper generation. Treat both as throttle-success; neither
-		// should be reported as a watchdog transport failure.
+		// Retired helper generation or superseded ownership intent. Treat as
+		// throttle-success; neither should be reported as a watchdog transport
+		// failure.
 		return nil
 	}
 	return err

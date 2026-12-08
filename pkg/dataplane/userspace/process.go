@@ -1053,6 +1053,8 @@ func (m *Manager) stopForRestartLocked() {
 	m.stopInternalLocked(true)
 }
 
+// stopInternalLocked tears down the running helper and retires its process
+// generation. Caller holds m.mu.
 func (m *Manager) stopInternalLocked(forRestart bool) {
 	// #5838 follow-up: retire this process generation FIRST — before the
 	// `m.proc == nil` early return below, which is exactly the branch an
@@ -1176,6 +1178,7 @@ func (m *Manager) stopInternalLocked(forRestart bool) {
 		m.sessionMirrorErr = ""
 		m.helperHAStatePublished = false
 		m.haWatchdogHelperInventory = nil
+		clear(m.haWatchdogIPCSynced)
 		m.haDegradedMu.Lock()
 		clear(m.haDegradedCurrent)
 		clear(m.haDegradedLastSent)
@@ -1308,6 +1311,10 @@ func (m *Manager) resetAfterHelperGoneLocked() {
 	// sent an inventory — the exact state it exists to refuse.
 	m.helperHAStatePublished = false
 	m.haWatchdogHelperInventory = nil
+	// #19354: discard the departed helper's watchdog IPC throttle baseline so
+	// the first heartbeat to the replacement helper is not suppressed for up to
+	// haWatchdogIPCBackstopSecs while the replacement still has an empty HA map.
+	clear(m.haWatchdogIPCSynced)
 	// A restarted helper has a new empty inventory; discard the degraded
 	// watchdog throttle baseline so the next published capability cannot inherit
 	// the old process's receipt.

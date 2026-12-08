@@ -1387,6 +1387,7 @@ func TestRetryDebtHAPublishesDuringDebt9642(t *testing.T) {
 	h.stopLoop(t)
 	h.m.haWatchdogMapWrite = func(int, uint64) error { return nil }
 	h.m.mu.Lock()
+	h.m.clusterHA = true
 	h.m.haGroups = map[int]HAGroupStatus{0: {RGID: 0, Active: false}}
 	h.m.lastHASyncTime = time.Time{}
 	h.m.mu.Unlock()

@@ -745,13 +745,14 @@ func TestHARefreshNeedsLockClassifier9629(t *testing.T) {
 	})
 }
 
-// A hook-returned NeedsLock is throttle-success: UpdateHAWatchdog returns nil
-// (no daemon Warn storm) and never sets helperHAStatePublished (first-inventory
-// stays main-only).
+// A hook-returned NeedsLock on a published helper is throttle-success:
+// UpdateHAWatchdog returns nil (no daemon Warn storm) and does not touch the
+// control socket while the transition/CLEAR owner runs there (#9629/#19354).
 func TestHARefreshNeedsLockIsThrottleSuccess9629(t *testing.T) {
 	m := sessionTestManager9629(t, map[int]HAGroupStatus{1: {Active: true}})
 	m.helperStatusObserved = true
 	m.lastStatus.HaSessionRefreshSupported = true
+	m.helperHAStatePublished = true
 	sessionCalls := 0
 	m.sessionRequestHook = func(ControlRequest, *ProcessStatus) error {
 		sessionCalls++
@@ -770,9 +771,6 @@ func TestHARefreshNeedsLockIsThrottleSuccess9629(t *testing.T) {
 	}
 	if controlCalls != 0 {
 		t.Fatalf("main IPCs = %d, want 0 (session path must not touch the main socket)", controlCalls)
-	}
-	if m.helperHAStatePublished {
-		t.Error("session NeedsLock set helperHAStatePublished — first-inventory authority must stay main-only")
 	}
 }
 
@@ -827,8 +825,9 @@ func TestSessionHAFallsBackToMainOnOldHelper9629(t *testing.T) {
 	})
 }
 
-// Session success never sets helperHAStatePublished and carries the full
-// group set (single-RG shape here; 3-RG full-set pinned by the one-IPC cell).
+// Session success never sets helperHAStatePublished (#7465) and carries the
+// full group set once first-inventory has been published via the control
+// socket (#19354; 3-RG full-set pinned by the one-IPC cell).
 func TestSessionHASuccessSetsNoPublishedFlag9629(t *testing.T) {
 	m := sessionTestManager9629(t, map[int]HAGroupStatus{1: {Active: true}})
 	m.helperStatusObserved = true
@@ -847,6 +846,18 @@ func TestSessionHASuccessSetsNoPublishedFlag9629(t *testing.T) {
 		controlCalls++
 		return nil
 	}
+	// Direct session sender never sets helperHAStatePublished (#7465).
+	if err := m.requestHAWatchdogSessionAtPath([]HAGroupStatus{{RGID: 1, Active: true}}, m.sessionSocketPath()); err != nil {
+		t.Fatalf("direct session send returned %v, want nil", err)
+	}
+	if m.helperHAStatePublished {
+		t.Error("session success set helperHAStatePublished — first-inventory must stay main-only (#7465)")
+	}
+	// Once first-inventory is acknowledged, UpdateHAWatchdog routes to the
+	// session fast path carrying the full group set.
+	sessionCalls = 0
+	sent = nil
+	m.helperHAStatePublished = true
 	if err := m.UpdateHAWatchdog(1, 100); err != nil {
 		t.Fatalf("session success returned %v, want nil", err)
 	}
@@ -855,9 +866,6 @@ func TestSessionHASuccessSetsNoPublishedFlag9629(t *testing.T) {
 	}
 	if controlCalls != 0 {
 		t.Fatalf("main IPCs = %d, want 0", controlCalls)
-	}
-	if m.helperHAStatePublished {
-		t.Error("session success set helperHAStatePublished — first-inventory must stay main-only (#7465)")
 	}
 	if len(sent) != 1 || sent[0].RGID != 1 {
 		t.Fatalf("published groups = %+v, want full set [{RGID:1}]", sent)
@@ -872,6 +880,7 @@ func TestSessionHASendsOutsideMuAndMarksOnce9629(t *testing.T) {
 	m := sessionTestManager9629(t, map[int]HAGroupStatus{1: {Active: true, WatchdogTimestamp: 100}})
 	m.helperStatusObserved = true
 	m.lastStatus.HaSessionRefreshSupported = true
+	m.helperHAStatePublished = true
 	m.sessionRequestHook = func(ControlRequest, *ProcessStatus) error {
 		m.mu.Lock()
 		g := m.haGroups[1]
@@ -896,9 +905,6 @@ func TestSessionHASendsOutsideMuAndMarksOnce9629(t *testing.T) {
 	if base.active != true || base.timestamp != 100 {
 		t.Fatalf("baseline = %+v, want pre-send {active:true timestamp:100} (mark-once, never re-marked)", base)
 	}
-	if m.helperHAStatePublished {
-		t.Error("session send set helperHAStatePublished")
-	}
 }
 
 // One full-set publish per tick across RGs: the first heartbeat marks a fresh
@@ -914,6 +920,7 @@ func TestSessionHAPublishesOneIPCPerTickAcrossRGs9629(t *testing.T) {
 	})
 	m.helperStatusObserved = true
 	m.lastStatus.HaSessionRefreshSupported = true
+	m.helperHAStatePublished = true
 	sessionCalls := 0
 	var sent []HAGroupStatus
 	m.sessionRequestHook = func(req ControlRequest, _ *ProcessStatus) error {

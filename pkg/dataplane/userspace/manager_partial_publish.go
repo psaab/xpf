@@ -112,6 +112,7 @@ func (m *Manager) adoptPublishedSnapshotLocked(next *ConfigSnapshot, pub prehash
 	m.publishBindingIfindexViewLocked()
 	m.rebuildNeighborIndex()
 	m.rebuildMonitoredIfindexes()
+	freshHelperPublish := m.publishedSnapshot == 0
 	m.publishedSnapshot = next.Generation
 	m.publishXSKLivenessProvenLocked()
 	m.pendingFullSnapshotMetadata = false
@@ -121,7 +122,7 @@ func (m *Manager) adoptPublishedSnapshotLocked(next *ConfigSnapshot, pub prehash
 		m.lastSnapshotHash = h
 	}
 	m.resolvePartialOutcomesLocked(resampled)
-	m.armPendingHAStateReplayLocked(wasDebt)
+	m.armPendingHAStateReplayLocked(wasDebt || (freshHelperPublish && !m.helperHAStatePublished && len(m.haGroups) > 0))
 }
 
 // copyPreparedSectionsBack copies the apply-time prepared sections from
