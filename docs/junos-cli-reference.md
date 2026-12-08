@@ -2829,6 +2829,18 @@ Interface Monitoring:
   monitor is healthy on missing data — the same honest default the peer-owned
   (config-only) monitors already use. This is a display convention only; the
   failover decision reads the live link-state, not this fallback.
+- Fabric link and `Fabric interfaces:` child rows reflect real per-fabric
+  physical kernel carrier (`linkstate.Up`) and monitored/forwarding health
+  (userspace dataplane `FabricSnapshot` installability when available)
+  independently for `fab0` and `fab1` (#19343). In `control-link` session-sync
+  clusters, `Sync link status (control-link):` reports session-sync TCP state
+  while `Fabric link status:` aggregates real fabric health (`Up` if at least
+  one configured fabric link is operationally up, `Down` only when all
+  configured fabrics are down) — never mirroring control-link session-sync TCP
+  state. When an active userspace backend reports a helper error, stale status
+  (`HelperStatusStale`), an empty/missing fabric row, or an unresolvable/invalid
+  peer or parent binding while carrier is up, the row fails honest as
+  `Up / Down`. Unprobed legacy fabric entries fail honest as `Down / Down`.
 
 ---
 

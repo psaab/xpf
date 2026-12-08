@@ -1344,9 +1344,14 @@ type InterfacesInput struct {
 	FabricMembers    []string // bond member interfaces (e.g. fab0-m0, fab0-m1)
 	Fabric1Interface string   // secondary fabric interface (e.g. "fab1")
 	Fabric1Members   []string // secondary fabric bond members (if any)
-	Reths            []RethInfo
-	Monitors         []InterfaceMonitorInfo
-	PeerMonitors     []InterfaceMonitorInfo
+	// Fabrics carries probed per-fabric and per-member live physical and
+	// monitored status (#19343). When populated, FormatInterfaces renders
+	// Fabric link status and the Fabric interfaces table from these live
+	// states instead of session-sync TCP connectedness.
+	Fabrics      []FabricInterfaceInfo
+	Reths        []RethInfo
+	Monitors     []InterfaceMonitorInfo
+	PeerMonitors []InterfaceMonitorInfo
 }
 
 // FormatInterfaces returns cluster interface information matching vSRX output.
@@ -1377,57 +1382,8 @@ func (m *Manager) FormatInterfaces(input InterfacesInput) string {
 		fmt.Fprintln(&b)
 	}
 
-	// Sync link status.
-	fabricUp := m.IsSyncConnected()
-	fabricStatus := "Up"
-	if !fabricUp {
-		fabricStatus = "Down"
-	}
-	if m.SyncTransport() == "control-link" {
-		fmt.Fprintf(&b, "Sync link status (control-link): %s\n", fabricStatus)
-	} else {
-		fmt.Fprintf(&b, "Fabric link status: %s\n", fabricStatus)
-	}
-	fmt.Fprintln(&b)
-
-	// Fabric interfaces table.
-	if input.FabricInterface != "" || input.Fabric1Interface != "" {
-		fmt.Fprintln(&b, "Fabric interfaces:")
-		fmt.Fprintf(&b, "    %-8s%-19s%-26s%s\n", "Name", "Child-interface", "Status", "Security")
-		fmt.Fprintf(&b, "    %-8s%-19s%s\n", "", "", "(Physical/Monitored)")
-		physStatus := "Up"
-		if !fabricUp {
-			physStatus = "Down"
-		}
-		statusStr := fmt.Sprintf("%s  /  %s", physStatus, physStatus)
-		if input.FabricInterface != "" {
-			if len(input.FabricMembers) > 0 {
-				for i, member := range input.FabricMembers {
-					name := ""
-					if i == 0 {
-						name = input.FabricInterface
-					}
-					fmt.Fprintf(&b, "    %-8s%-19s%-26s%s\n", name, member, statusStr, "Disabled")
-				}
-			} else {
-				fmt.Fprintf(&b, "    %-8s%-19s%-26s%s\n", input.FabricInterface, input.FabricInterface, statusStr, "Disabled")
-			}
-		}
-		if input.Fabric1Interface != "" {
-			if len(input.Fabric1Members) > 0 {
-				for i, member := range input.Fabric1Members {
-					name := ""
-					if i == 0 {
-						name = input.Fabric1Interface
-					}
-					fmt.Fprintf(&b, "    %-8s%-19s%-26s%s\n", name, member, statusStr, "Disabled")
-				}
-			} else {
-				fmt.Fprintf(&b, "    %-8s%-19s%-26s%s\n", input.Fabric1Interface, input.Fabric1Interface, statusStr, "Disabled")
-			}
-		}
-		fmt.Fprintln(&b)
-	}
+	// Sync link status, fabric link status, and per-fabric interfaces (#19343).
+	m.formatFabricSection(&b, input)
 
 	// Redundant-ethernet Information.
 	if len(input.Reths) > 0 {

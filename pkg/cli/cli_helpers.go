@@ -98,6 +98,11 @@ func neighborLinkNames(neighbors []netlink.Neigh, linkByIndex func(int) (netlink
 	return names
 }
 
+// clusterInterfacesLinkByName probes kernel link carrier/operstate for
+// buildInterfacesInput; unit tests may swap it via t.Cleanup to exercise
+// fabric link probing without real netlink devices.
+var clusterInterfacesLinkByName = netlink.LinkByName
+
 func (c *CLI) buildInterfacesInput() cluster.InterfacesInput {
 	var input cluster.InterfacesInput
 	cfg := c.store.ActiveConfig()
@@ -114,6 +119,15 @@ func (c *CLI) buildInterfacesInput() cluster.InterfacesInput {
 	if fab1Ifc, ok := config.LookupInterface(cfg, cc.Fabric1Interface); ok {
 		input.Fabric1Members = fab1Ifc.FabricMembers
 	}
+	var fabricMonitored map[string]bool
+	if provider, ok := c.dpProbe().(cliUserspaceStatusProvider); ok {
+		if st, err := provider.Status(); err == nil {
+			fabricMonitored = dpuserspace.FabricMonitoredFromStatus(st)
+		} else {
+			fabricMonitored = map[string]bool{}
+		}
+	}
+	input.Fabrics = cluster.BuildFabricInterfaces(cfg, c.cluster, clusterInterfacesLinkByName, fabricMonitored)
 
 	rethMap := cfg.RethToPhysical()
 	for name, ifc := range cfg.Interfaces.Interfaces {

@@ -686,3 +686,53 @@ func ResolveFabricPeer(overlayIfindex, parentIfindex int, peer string, localMAC 
 func (m *Manager) ResolveFabricPeer(_ int, overlayIfindex, parentIfindex int, peer string, localMAC net.HardwareAddr) FabricPeerResolution {
 	return ResolveFabricPeer(overlayIfindex, parentIfindex, peer, localMAC)
 }
+
+func validUnicastFabricMAC(s string) bool {
+	mac := parseMACOrNil(s)
+	if len(mac) != 6 {
+		return false
+	}
+	if mac[0]&0x01 != 0 {
+		return false
+	}
+	for _, b := range mac {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// FabricMonitoredFromStatus derives per-fabric monitored/forwarding readiness
+// from a live userspace dataplane ProcessStatus snapshot (#19343).
+//
+// Always returns a non-nil map so callers can distinguish an active userspace
+// backend (authoritative map: an absent fabric key means not monitored-ready)
+// from a non-userspace backend (nil map). When HelperStatusStale is true or
+// st.Fabrics is empty, the returned map is empty so every configured fabric
+// fails honest as Monitored=Down.
+//
+// Readiness mirrors the dataplane's fabric installability contract
+// (takeoverReadyLocked / build_fabric_link_or_skip): !HelperStatusStale,
+// fab.Up, !fab.ParentUnbindable, fab.ParentIfindex > 0, parseable non-empty
+// PeerAddress, and valid 6-byte unicast non-zero LocalMAC and PeerMAC.
+func FabricMonitoredFromStatus(st ProcessStatus) map[string]bool {
+	monitored := make(map[string]bool, len(st.Fabrics))
+	if st.HelperStatusStale || len(st.Fabrics) == 0 {
+		return monitored
+	}
+	for _, fab := range st.Fabrics {
+		if fab.Name == "" {
+			continue
+		}
+		ready := fab.Up &&
+			!fab.ParentUnbindable &&
+			fab.ParentIfindex > 0 &&
+			fab.PeerAddress != "" &&
+			fabricPeerKeyValid(fab.PeerAddress) &&
+			validUnicastFabricMAC(fab.LocalMAC) &&
+			validUnicastFabricMAC(fab.PeerMAC)
+		monitored[fab.Name] = ready
+	}
+	return monitored
+}

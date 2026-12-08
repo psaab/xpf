@@ -19,7 +19,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// buildInterfacesInput gathers cluster interface data for FormatInterfaces.
+// clusterInterfacesLinkByName probes kernel link carrier/operstate for
+// buildInterfacesInput; unit tests may swap it via t.Cleanup to exercise
+// fabric link probing without real netlink devices.
+var clusterInterfacesLinkByName = netlink.LinkByName
 
 // buildInterfacesInput gathers cluster interface data for FormatInterfaces.
 func (s *Server) buildInterfacesInput() cluster.InterfacesInput {
@@ -38,6 +41,15 @@ func (s *Server) buildInterfacesInput() cluster.InterfacesInput {
 	if fab1Ifc, ok := config.LookupInterface(cfg, cc.Fabric1Interface); ok {
 		input.Fabric1Members = fab1Ifc.FabricMembers
 	}
+	var fabricMonitored map[string]bool
+	if provider, ok := s.dpProbe().(userspaceStatusProvider); ok {
+		if st, err := provider.Status(); err == nil {
+			fabricMonitored = dpuserspace.FabricMonitoredFromStatus(st)
+		} else {
+			fabricMonitored = map[string]bool{}
+		}
+	}
+	input.Fabrics = cluster.BuildFabricInterfaces(cfg, s.cluster, clusterInterfacesLinkByName, fabricMonitored)
 
 	// Build RETH info from config.
 	rethMap := cfg.RethToPhysical() // reth-name -> physical-member
