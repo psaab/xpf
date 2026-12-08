@@ -125,25 +125,35 @@ func TestShrinkRefusalWarnCadenceAndCounter11059(t *testing.T) {
 	}
 }
 
+// TestShrinkAckIsBoundToCurrentCandidate11059 verifies that an acknowledgement
+// is bound to the exact reviewed candidate: acknowledging candidate A installs
+// only A immediately (#19379) and never authorizes a later unreviewed drastic
+// shrink B, and a stale tuple for A is rejected after B becomes the active
+// refusal.
 func TestShrinkAckIsBoundToCurrentCandidate11059(t *testing.T) {
 	logs := captureShrinkLogs11059(t)
 	m, server, fs := newShrinkFeed11059(t, "candidate-feed", retainForever, nil)
 	server.set(shrinkBody11059(100), http.StatusOK)
 	m.fetchFeed(context.Background(), fs)
 
-	server.set(shrinkBody11059(5), http.StatusOK)
+	// Candidate A (40 prefixes) trips the 50% floor against 100.
+	server.set(shrinkBody11059(40), http.StatusOK)
 	m.fetchFeed(context.Background(), fs)
 	first := m.AllFeeds()[fs.name]
 	if err := m.AcknowledgeFeedShrink(fs.name, first.ShrinkRefusalID, first.ShrinkCandidateHash, first.ShrinkBaselineHash, first.ShrinkCandidateOldCount, first.ShrinkCandidateNewCount, "operator=alice", "provider confirmed the intended scope"); err != nil {
 		t.Fatalf("acknowledging candidate A: %v", err)
 	}
+	if got := len(m.GetPrefixes(fs.name)); got != 40 {
+		t.Fatalf("acknowledging candidate A did not install exact candidate immediately: got %d prefixes, want 40", got)
+	}
 
-	// Candidate B differs in both content and count. The old acknowledgement
-	// must not authorize it; a new refusal sequence is exposed for review.
+	// Candidate B (4 prefixes) trips the shrink guard against the rebased 40-prefix
+	// epoch. Candidate A's acknowledgement must not authorize B; a new refusal
+	// sequence is exposed for review while candidate A remains enforced.
 	server.set(shrinkBody11059(4), http.StatusOK)
 	m.fetchFeed(context.Background(), fs)
-	if got := len(m.GetPrefixes(fs.name)); got != 100 {
-		t.Fatalf("candidate B used candidate A's acknowledgement: installed %d prefixes", got)
+	if got := len(m.GetPrefixes(fs.name)); got != 40 {
+		t.Fatalf("candidate B used candidate A's acknowledgement: installed %d prefixes, want 40", got)
 	}
 	info := m.AllFeeds()[fs.name]
 	if !info.ShrinkRefused || info.ShrinkAckPending ||
@@ -223,19 +233,24 @@ func TestNormalInstallClearsPendingShrinkAck11059(t *testing.T) {
 	m.fetchFeed(context.Background(), fs)
 	server.set(shrinkBody11059(5), http.StatusOK)
 	m.fetchFeed(context.Background(), fs)
-	info := m.AllFeeds()[fs.name]
-	if err := m.AcknowledgeFeedShrink(fs.name, info.ShrinkRefusalID, info.ShrinkCandidateHash, info.ShrinkBaselineHash, info.ShrinkCandidateOldCount, info.ShrinkCandidateNewCount, "operator=alice", "verified feed update"); err != nil {
-		t.Fatalf("arm candidate acknowledgement: %v", err)
+	refused := m.AllFeeds()[fs.name]
+	if !refused.ShrinkRefused || len(m.GetPrefixes(fs.name)) != 100 {
+		t.Fatalf("fixture: 100→5 was not refused: %+v", refused)
 	}
 
+	// Normal 100→80 install clears the active refusal and its retained candidate
+	// so the earlier refusal tuple can no longer be acknowledged (#19379).
 	server.set(shrinkBody11059(80), http.StatusOK)
 	m.fetchFeed(context.Background(), fs)
 	if got := len(m.GetPrefixes(fs.name)); got != 80 {
 		t.Fatalf("normal 100→80 candidate did not install: got %d prefixes", got)
 	}
-	info = m.AllFeeds()[fs.name]
+	info := m.AllFeeds()[fs.name]
 	if info.ShrinkRefused || info.ShrinkAckPending || info.ShrinkCandidateHash != "" {
-		t.Fatalf("normal install did not clear refusal and pending acknowledgement: %+v", info)
+		t.Fatalf("normal install did not clear active refusal: %+v", info)
+	}
+	if err := m.AcknowledgeFeedShrink(fs.name, refused.ShrinkRefusalID, refused.ShrinkCandidateHash, refused.ShrinkBaselineHash, refused.ShrinkCandidateOldCount, refused.ShrinkCandidateNewCount, "operator=alice", "stale post-recovery ack"); err == nil {
+		t.Fatal("stale refusal tuple was accepted after normal 100→80 install cleared refusal")
 	}
 }
 
@@ -260,20 +275,25 @@ func TestShrinkAckRequiresReasonAndInstallsExactCandidate11059(t *testing.T) {
 	if err := m.AcknowledgeFeedShrink(fs.name, info.ShrinkRefusalID, info.ShrinkCandidateHash, info.ShrinkBaselineHash, info.ShrinkCandidateOldCount, info.ShrinkCandidateNewCount, actor, reason); err != nil {
 		t.Fatalf("acknowledging current candidate: %v", err)
 	}
-	armed := m.AllFeeds()[fs.name]
-	if !armed.ShrinkAckPending || armed.ShrinkAckHash != info.ShrinkCandidateHash ||
-		armed.ShrinkAckActor != actor || armed.ShrinkAckReason != reason {
-		t.Fatalf("AllFeeds omitted exact acknowledgement details: %+v", armed)
-	}
-	m.fetchFeed(context.Background(), fs)
+	// #19379: acknowledging a retained refused candidate installs it immediately
+	// with full audit logging instead of waiting for the next fetch.
 	if got := len(m.GetPrefixes(fs.name)); got != 5 {
-		t.Fatalf("acknowledged exact candidate did not install: got %d prefixes", got)
+		t.Fatalf("acknowledged exact candidate did not install immediately: got %d prefixes", got)
 	}
-	if info = m.AllFeeds()[fs.name]; info.ShrinkRefused || info.ShrinkAckPending {
-		t.Fatalf("successful acknowledged install retained refusal state: %+v", info)
+	if installed := m.AllFeeds()[fs.name]; installed.ShrinkRefused || installed.ShrinkAckPending ||
+		installed.Hash != info.ShrinkCandidateHash {
+		t.Fatalf("successful acknowledged install retained refusal state or wrong hash: %+v", installed)
 	}
 	if !strings.Contains(logs.String(), "actor=\""+actor+"\"") || !strings.Contains(logs.String(), "reason=\""+reason+"\"") {
 		t.Fatalf("override log omitted authenticated actor or reason:\n%s", logs.String())
+	}
+	// Subsequent refetch of the same candidate stays clean and idempotent.
+	m.fetchFeed(context.Background(), fs)
+	if got := len(m.GetPrefixes(fs.name)); got != 5 {
+		t.Fatalf("post-ack refetch altered installed prefixes: got %d", got)
+	}
+	if after := m.AllFeeds()[fs.name]; after.ShrinkRefused || after.ShrinkAckPending {
+		t.Fatalf("post-ack refetch re-refused installed candidate: %+v", after)
 	}
 }
 
@@ -402,11 +422,8 @@ func TestApplyDropsPendingShrinkAcknowledgement11059(t *testing.T) {
 	server.set(shrinkBody11059(5), http.StatusOK)
 	m.fetchFeed(context.Background(), fs)
 	before := m.AllFeeds()[fs.name]
-	if err := m.AcknowledgeFeedShrink(fs.name, before.ShrinkRefusalID, before.ShrinkCandidateHash, before.ShrinkBaselineHash, before.ShrinkCandidateOldCount, before.ShrinkCandidateNewCount, "operator=alice", "reviewed exact candidate"); err != nil {
-		t.Fatalf("arm acknowledgement: %v", err)
-	}
-	if !m.AllFeeds()[fs.name].ShrinkAckPending {
-		t.Fatal("acknowledgement was not armed before reconfigure")
+	if !before.ShrinkRefused {
+		t.Fatalf("refusal was not recorded before reconfigure: %+v", before)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -434,7 +451,7 @@ func TestApplyDropsPendingShrinkAcknowledgement11059(t *testing.T) {
 	after := m.AllFeeds()[fs.name]
 	if after.Prefixes != 100 || after.ShrinkAckPending || after.ShrinkRefused ||
 		after.ShrinkRefusalCount != before.ShrinkRefusalCount {
-		t.Fatalf("Apply did not preserve last-good/counter while dropping candidate ack: before=%+v after=%+v", before, after)
+		t.Fatalf("Apply did not preserve last-good/counter while dropping refused candidate: before=%+v after=%+v", before, after)
 	}
 	if err := m.AcknowledgeFeedShrink(fs.name, before.ShrinkRefusalID, before.ShrinkCandidateHash, before.ShrinkBaselineHash, before.ShrinkCandidateOldCount, before.ShrinkCandidateNewCount, "operator=alice", "stale ack"); err == nil {
 		t.Fatal("pre-Apply refusal ID remained acknowledgeable after candidate reset")

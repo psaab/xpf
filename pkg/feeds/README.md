@@ -140,9 +140,8 @@ marked degraded).
 
 An operator can review the refused candidate ID, candidate SHA-256, and
 last-good baseline SHA-256 in `show security dynamic-address`, alongside the
-installed snapshot hash. A pending acknowledgement also displays its bound
-candidate and baseline hashes, authenticated actor, and reason. Then run from
-the authenticated local console or remote CLI:
+installed snapshot hash, then run from the authenticated local console or
+remote CLI:
 
 ```
 request security dynamic-address acknowledge-shrink <feed> candidate-id <id> candidate-hash <sha256> baseline-hash <sha256> old-count <count> new-count <count> reason "<why this exact candidate is legitimate>"
@@ -154,9 +153,19 @@ console records its kernel-resolved UID/account and RBAC login class. Both
 require a non-empty bounded reason and record the full candidate and baseline
 tuple, actor, and reason in the audit journal. The acknowledgement is bound to
 the currently refused candidate's ID, content hash, last-good baseline hash,
-and old/new counts; another candidate or baseline requires a new review. A
-normal successful install clears a pending acknowledgement; `Manager.Apply`
-drops it when producer config is replaced. An explicit positive
+and old/new counts; another candidate or baseline requires a new review.
+Because `installSnapshot` retains the validated refused candidate body in
+memory (bounded by `parseFeed`'s caps), `AcknowledgeFeedShrink` installs,
+rebases, persists, and publishes that exact reviewed candidate immediately
+instead of waiting for the provider to re-serve a byte-identical set at the
+next scheduled fetch (#19379). A feed that rotates on every `update-interval`
+therefore converges at the next tick against the newly rebased epoch rather
+than discarding a pending acknowledgement and staying frozen, while any
+subsequent unreviewed candidate that violates the new epoch is still refused.
+If `onUpdate` rejects the immediate publish, publication debt (#5646) is
+recorded and retried on the next refresh. A normal successful install clears
+any active refusal and releases its retained candidate; `Manager.Apply` drops
+it when producer config is replaced. An explicit positive
 `hold-interval` also applies to a refusal: once it expires, the shared hold
 policy drops the last-good set and publishes the configured hold-expiry
 result — but the drop does NOT release the refusal (#12882). Clearing it

@@ -222,11 +222,11 @@ type feedState struct {
 	// install (#17690: an ordinary install never rebases — #14395).
 	epochRebootstrapPending bool
 
-	// The active refused candidate and one-shot acknowledgement are runtime
-	// status, not persisted across a producer replacement. The refusal counter,
-	// candidate sequence, and warning cadence survive same-name Apply swaps.
-	// The baseline hash pins the installed snapshot reviewed against the delta;
-	// the candidate old count may be the epoch high-water count instead.
+	// The active refused candidate is runtime status, not persisted across a
+	// producer replacement. The refusal counter, candidate sequence, and
+	// warning cadence survive same-name Apply swaps. The baseline hash pins
+	// the installed snapshot reviewed against the delta; the candidate old
+	// count may be the epoch high-water count instead.
 	shrinkRefused           bool
 	shrinkRefusalCount      uint64
 	shrinkRefusalID         uint64
@@ -235,15 +235,13 @@ type feedState struct {
 	shrinkCandidateOldCount int
 	shrinkCandidateNewCount int
 	shrinkCandidateReason   string
-	shrinkLastWarn          time.Time
-	shrinkAckPending        bool
-	shrinkAckRefusalID      uint64
-	shrinkAckCandidateHash  [32]byte
-	shrinkAckBaselineHash   [32]byte
-	shrinkAckOldCount       int
-	shrinkAckNewCount       int
-	shrinkAckActor          string
-	shrinkAckReason         string
+	// shrinkCandidateResult retains the exact parsed, validated refused
+	// candidate so AcknowledgeFeedShrink can install and rebase it immediately
+	// without waiting for the provider to re-serve a byte-identical body at
+	// the next scheduled fetch (#19379). Bounded by parseFeed's caps and
+	// cleared on install, normal replacement, or Apply swap.
+	shrinkCandidateResult fetchResult
+	shrinkLastWarn        time.Time
 
 	// Active enforced snapshot (canonicalized, deduped, sorted).
 	prefixes    []string
@@ -271,6 +269,11 @@ type feedState struct {
 	// A rejected apply leaves the published hash unconfirmed: publication
 	// debt survives identical refetches until an apply is accepted.
 	publishUnconfirmed bool
+	// publishGen is incremented on every snapshot commit, hold-drop, and
+	// hold-drop retry so concurrent onUpdate completions (refreshLoop vs
+	// AcknowledgeFeedShrink, #19379) cannot clobber a newer generation's
+	// publish or publication-debt state, even across same-hash or ABA writes.
+	publishGen uint64
 	// A rejected hold-drop keeps publication debt but backs off retries of the
 	// unchanged empty target. A successful apply/fetch clears this state.
 	dropRetryDelay time.Duration
@@ -302,12 +305,15 @@ type feedState struct {
 }
 
 // New creates a new feed manager.
-// onUpdate is called whenever a feed refresh produces content that differs from
-// what was last SUCCESSFULLY applied (not merely a count change, and not merely
-// a difference from the last FETCH). It RETURNS the apply result: a nil return
-// records the content as published (a later identical refetch is suppressed —
-// no thrash), a non-nil return leaves the content unpublished so the next
-// identical refetch retries the apply on the normal refresh cadence (#5646).
+// onUpdate is called whenever a feed refresh or AcknowledgeFeedShrink produces
+// content that differs from what was last SUCCESSFULLY applied (not merely a
+// count change, and not merely a difference from the last FETCH). It RETURNS
+// the apply result: a nil return records the content as published (a later
+// identical refetch is suppressed — no thrash), a non-nil return leaves the
+// content unpublished so the next identical refetch retries the apply on the
+// normal refresh cadence (#5646). onUpdate runs outside m.mu and may be invoked
+// concurrently by refreshLoop and AcknowledgeFeedShrink; consumers must pull
+// live state under their own serialization (as pkg/daemon does via applySem).
 func New(onUpdate func() error) *Manager {
 	return &Manager{
 		feeds:         make(map[string]*feedState),
@@ -1023,12 +1029,6 @@ func (m *Manager) AllFeeds() map[string]FeedInfo {
 			candidateHash = fmt.Sprintf("%x", fs.shrinkCandidateHash)
 			candidateBaselineHash = fmt.Sprintf("%x", fs.shrinkBaselineHash)
 		}
-		ackHash := ""
-		ackBaselineHash := ""
-		if fs.shrinkAckPending {
-			ackHash = fmt.Sprintf("%x", fs.shrinkAckCandidateHash)
-			ackBaselineHash = fmt.Sprintf("%x", fs.shrinkAckBaselineHash)
-		}
 		highWaterHash := ""
 		if fs.shrinkHighWaterCount > 0 {
 			highWaterHash = fmt.Sprintf("%x", fs.shrinkHighWaterHash)
@@ -1056,14 +1056,9 @@ func (m *Manager) AllFeeds() map[string]FeedInfo {
 			ShrinkBaselineHash:          candidateBaselineHash,
 			ShrinkCandidateOldCount:     fs.shrinkCandidateOldCount,
 			ShrinkCandidateNewCount:     fs.shrinkCandidateNewCount,
-			ShrinkAckPending:            fs.shrinkAckPending,
-			ShrinkAckActor:              fs.shrinkAckActor,
-			ShrinkAckHash:               ackHash,
-			ShrinkAckBaselineHash:       ackBaselineHash,
 			ShrinkCandidateReason:       fs.shrinkCandidateReason,
 			ShrinkGuardHighWaterCount:   fs.shrinkHighWaterCount,
 			ShrinkGuardHighWaterHash:    highWaterHash,
-			ShrinkAckReason:             fs.shrinkAckReason,
 			ShrinkGuardMinOldCount:      shrinkPolicy.minOldCount,
 			ShrinkGuardMinRetainPercent: shrinkPolicy.minRetainPercent,
 			ShrinkGuardMinDrop:          shrinkPolicy.minDrop,
@@ -1126,11 +1121,14 @@ type FeedInfo struct {
 	ShrinkBaselineHash  string
 	// Candidate old count is the high-water count for cumulative shrink, or
 	// current count for content-overlap refusals.
-	ShrinkCandidateOldCount     int
-	ShrinkCandidateNewCount     int
-	ShrinkCandidateReason       string
-	ShrinkGuardHighWaterCount   int
-	ShrinkGuardHighWaterHash    string
+	ShrinkCandidateOldCount   int
+	ShrinkCandidateNewCount   int
+	ShrinkCandidateReason     string
+	ShrinkGuardHighWaterCount int
+	ShrinkGuardHighWaterHash  string
+	// Historical pending-ack display fields retained zero-valued for API and
+	// renderer compatibility now that AcknowledgeFeedShrink installs the
+	// retained refused candidate immediately (#19379).
 	ShrinkAckPending            bool
 	ShrinkAckActor              string
 	ShrinkAckHash               string
@@ -1346,9 +1344,14 @@ func (m *Manager) refreshLoop(ctx context.Context, fs *feedState, interval time.
 	}
 }
 
-// AcknowledgeFeedShrink arms a one-shot bypass for the exact refusal shown by
-// AllFeeds. Every tuple field is matched because refusal IDs can be reused
-// after a feed is removed, recreated, or the manager restarts.
+// AcknowledgeFeedShrink validates and applies an operator acknowledgement for
+// the exact refusal shown by AllFeeds. Every tuple field is matched because
+// refusal IDs can be reused after a feed is removed, recreated, or the manager
+// restarts. When the refused candidate's validated prefix set was retained at
+// refusal time (all installSnapshot refusals, #19379), the exact reviewed
+// candidate is installed, rebased, persisted, and published immediately rather
+// than waiting for the provider to re-serve a byte-identical set at the next
+// scheduled fetch.
 func (m *Manager) AcknowledgeFeedShrink(name string, refusalID uint64, candidateHash, baselineHash string, oldCount, newCount int, actor, reason string) error {
 	actor = strings.TrimSpace(actor)
 	reason = strings.TrimSpace(reason)
@@ -1373,12 +1376,13 @@ func (m *Manager) AcknowledgeFeedShrink(name string, refusalID uint64, candidate
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	fs, ok := m.feeds[name]
 	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("dynamic-address feed %q does not exist", name)
 	}
 	if !fs.shrinkRefused {
+		m.mu.Unlock()
 		return fmt.Errorf("dynamic-address feed %q has no current refused shrink", name)
 	}
 	// The installed-baseline currency check applies only while a snapshot is
@@ -1398,28 +1402,38 @@ func (m *Manager) AcknowledgeFeedShrink(name string, refusalID uint64, candidate
 		!baselineCurrent ||
 		oldCount != fs.shrinkCandidateOldCount ||
 		newCount != fs.shrinkCandidateNewCount {
+		m.mu.Unlock()
 		return fmt.Errorf("dynamic-address feed %q refusal candidate tuple is stale", name)
 	}
-	fs.shrinkAckPending = true
-	fs.shrinkAckRefusalID = refusalID
-	fs.shrinkAckCandidateHash = fs.shrinkCandidateHash
-	fs.shrinkAckBaselineHash = fs.shrinkBaselineHash
-	fs.shrinkAckOldCount = fs.shrinkCandidateOldCount
-	fs.shrinkAckNewCount = fs.shrinkCandidateNewCount
-	fs.shrinkAckActor = actor
-	fs.shrinkAckReason = reason
+	// #19379: install the exact retained refused candidate immediately after
+	// verifying its retained body matches the reviewed count and hash. Fail
+	// closed if the retained body is ever absent or mismatched rather than
+	// falling back to a deferred pending ack.
+	if len(fs.shrinkCandidateResult.prefixes) == 0 ||
+		len(fs.shrinkCandidateResult.prefixes) != fs.shrinkCandidateNewCount ||
+		fs.shrinkCandidateResult.hash != fs.shrinkCandidateHash {
+		m.mu.Unlock()
+		return fmt.Errorf("dynamic-address feed %q refused candidate body is unavailable; wait for the next fetch before acknowledging", name)
+	}
+	res := cloneFetchResult(fs.shrinkCandidateResult)
+	guardBaselineHash := fs.shrinkBaselineHash
+	priorHighWaterCount := fs.shrinkHighWaterCount
+	priorHighWaterHash := fs.shrinkHighWaterHash
+	plan := m.commitSnapshotLocked(fs, res, priorHighWaterCount, priorHighWaterHash, true, actor, reason, guardBaselineHash)
+	m.mu.Unlock()
+	m.finishCommitSnapshot(fs, plan)
 	return nil
 }
 
-func clearShrinkAck(fs *feedState) {
-	fs.shrinkAckPending = false
-	fs.shrinkAckRefusalID = 0
-	fs.shrinkAckCandidateHash = [32]byte{}
-	fs.shrinkAckBaselineHash = [32]byte{}
-	fs.shrinkAckOldCount = 0
-	fs.shrinkAckNewCount = 0
-	fs.shrinkAckActor = ""
-	fs.shrinkAckReason = ""
+// cloneFetchResult returns a deep copy of res so retained and installed
+// snapshots never alias caller-owned slices.
+func cloneFetchResult(res fetchResult) fetchResult {
+	return fetchResult{
+		prefixes:      append([]string(nil), res.prefixes...),
+		hash:          res.hash,
+		invalidLines:  res.invalidLines,
+		invalidSample: append([]string(nil), res.invalidSample...),
+	}
 }
 
 func clearShrinkCandidate(fs *feedState) {
@@ -1429,7 +1443,7 @@ func clearShrinkCandidate(fs *feedState) {
 	fs.shrinkCandidateOldCount = 0
 	fs.shrinkCandidateReason = ""
 	fs.shrinkCandidateNewCount = 0
-	clearShrinkAck(fs)
+	fs.shrinkCandidateResult = fetchResult{}
 }
 
 func retainedPrefixCount(oldPrefixes, candidate []string) int {
@@ -1486,16 +1500,6 @@ func (fs *feedState) shrinkCandidateMatches(hash, baselineHash [32]byte, oldCoun
 		fs.shrinkBaselineHash == baselineHash &&
 		fs.shrinkCandidateOldCount == oldCount &&
 		fs.shrinkCandidateNewCount == newCount
-}
-
-func (fs *feedState) shrinkAckMatches(hash, baselineHash [32]byte, oldCount, newCount int) bool {
-	return fs.shrinkAckPending &&
-		fs.shrinkAckRefusalID == fs.shrinkRefusalID &&
-		fs.shrinkAckCandidateHash == hash &&
-		fs.shrinkAckBaselineHash == baselineHash &&
-		fs.shrinkAckOldCount == oldCount &&
-		fs.shrinkAckNewCount == newCount &&
-		fs.shrinkCandidateMatches(hash, baselineHash, oldCount, newCount)
 }
 
 // shrinkGuardTripped reports whether installing newCount prefixes over a
@@ -1611,19 +1615,7 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	}
 	priorHighWaterCount := fs.shrinkHighWaterCount
 	priorHighWaterHash := fs.shrinkHighWaterHash
-	wasBootstrap := !fs.hasSnapshot
-	// changed = the installed enforced content differs from the prior install.
-	// Drives the display/degraded logging (a content change), independent of
-	// whether that content has been PUBLISHED.
 	changed := !fs.hasSnapshot || fs.hash != res.hash
-	// needsPublish = the fetched content differs from what was last CONFIRMED
-	// applied. Drives the onUpdate publish/retry. A rejected apply leaves
-	// publishedHash stale, so this stays true on an identical refetch → retry.
-	// An unconfirmed hold-drop is the same hazard in the other direction: the
-	// rejected empty apply staged (and possibly landed) the dropped overlay,
-	// so recovery must republish even content identical to publishedHash.
-	needsPublish := !fs.hasPublished || fs.publishedHash != res.hash ||
-		(fs.holdDropped && feedPublicationDebt(fs)) || fs.publishUnconfirmed
 	oldCount := len(fs.prefixes)
 	baselineHash := fs.hash
 	// #14994 (D39-01): a feed with no live snapshot but a remembered
@@ -1692,9 +1684,6 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	// small feed whose first body is degraded.
 	malformedTripped := fs.hasSnapshot && baselineHash != res.hash &&
 		malformedShrinkTripped16085(res.invalidLines, fs.prefixes, res.prefixes)
-	bootstrapDiffersFromHighWater := !fs.hasSnapshot && fs.shrinkHighWaterCount > 0 &&
-		len(res.prefixes) <= fs.shrinkHighWaterCount &&
-		(len(res.prefixes) < fs.shrinkHighWaterCount || res.hash != fs.shrinkHighWaterHash)
 	// #12882: an outstanding refusal SURVIVES a hold-interval drop, so the
 	// exact refused candidate cannot return as an unacknowledged bootstrap.
 	// The pin matches the fetch against the remembered candidate tuple and
@@ -1707,17 +1696,11 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	refusedAfterDrop := !fs.hasSnapshot && fs.shrinkRefused &&
 		res.hash == fs.shrinkCandidateHash &&
 		len(res.prefixes) == fs.shrinkCandidateNewCount
-	rememberedHighWaterCount := fs.shrinkHighWaterCount
-	rememberedHighWaterHash := fs.shrinkHighWaterHash
 
 	// Refusals and their acknowledgements bind to the exact content/baseline
 	// tuple. For a cumulative shrink, old_count is the epoch high-water count;
 	// for content churn, it is the epoch baseline count/hash (#14395), so an
 	// acknowledgement reviews the epoch the candidate was refused against.
-	guardBypass := false
-	guardActor := ""
-	guardReason := ""
-	var guardBaselineHash [32]byte
 	candidateOldCount := oldCount
 	var candidateReason string
 	if shrinkTripped {
@@ -1763,89 +1746,143 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	}
 	if shrinkTripped || churnTripped || malformedTripped || refusedAfterDrop {
 		newCount := len(res.prefixes)
-		if fs.shrinkAckMatches(res.hash, baselineHash, candidateOldCount, newCount) {
-			guardBypass = true
-			guardActor = fs.shrinkAckActor
-			guardReason = fs.shrinkAckReason
-			guardBaselineHash = fs.shrinkAckBaselineHash
-			clearShrinkAck(fs)
-		} else {
-			sameCandidate := fs.shrinkCandidateMatches(res.hash, baselineHash, candidateOldCount, newCount)
-			if !sameCandidate {
-				fs.shrinkRefusalID++
-				fs.shrinkRefused = true
-				fs.shrinkCandidateHash = res.hash
-				fs.shrinkBaselineHash = baselineHash
-				fs.shrinkCandidateOldCount = candidateOldCount
-				fs.shrinkCandidateNewCount = newCount
-				fs.shrinkCandidateReason = candidateReason
-				clearShrinkAck(fs)
-			}
-			fs.shrinkRefusalCount++
-			now := m.now()
-			warn := !sameCandidate ||
-				fs.shrinkLastWarn.IsZero() ||
-				now.Sub(fs.shrinkLastWarn) >= feedShrinkWarnInterval
-			if warn {
-				fs.shrinkLastWarn = now
-			}
-			var ferr error
-			switch {
-			case refusedAfterDrop:
-				ferr = fmt.Errorf(
-					"refused shrink re-served after hold-interval drop: candidate %d prefixes vs %d remembered high-water; the exact acknowledgement is required to install this candidate (previous-good enforcement retained)",
-					newCount, highWaterCount)
-			case shrinkTripped:
-				ferr = fmt.Errorf(
-					"drastic shrink refused against epoch high-water baseline: candidate %d prefixes vs %d high-water (%d currently installed); retain-percent floor %d%% and minimum drop %d; retaining last-good snapshot",
-					newCount, highWaterCount, oldCount, thresholds.minRetainPercent, thresholds.minDrop)
-			case epochChurnTripped:
-				ferr = fmt.Errorf(
-					"epoch content overlap below floor: candidate %d prefixes retain less than %d%% of the %d epoch-baseline prefixes (%d currently installed); retaining last-good snapshot",
-					newCount, thresholds.minRetainPercent, len(churnBaseline), oldCount)
-			case malformedTripped:
-				ferr = fmt.Errorf(
-					"malformed lines dropped previously-enforced prefixes: candidate %d prefixes with %d invalid line(s) dropped %d of %d installed prefixes; retaining last-good snapshot",
-					newCount, res.invalidLines, len(fs.prefixes)-retainedPrefixCount(fs.prefixes, res.prefixes), len(fs.prefixes))
-			default:
-				ferr = fmt.Errorf(
-					"content overlap below floor: candidate %d prefixes retain less than %d%% of the %d currently installed prefixes; retaining last-good snapshot",
-					newCount, thresholds.minRetainPercent, oldCount)
-			}
-			failure := m.recordFailureLocked(fs, ferr)
-			refusalID := fs.shrinkRefusalID
-			refusalCount := fs.shrinkRefusalCount
-			refusalReason := fs.shrinkCandidateReason
-			candidateHash := fmt.Sprintf("%x", res.hash)
-			refusalBaselineHash := fmt.Sprintf("%x", baselineHash)
-			m.mu.Unlock()
-			logMessage := "dynamic-address: feed drastic shrink REFUSED — retaining last-good snapshot"
-			if refusedAfterDrop {
-				logMessage = "dynamic-address: feed drastic shrink REFUSED after hold-interval drop — awaiting exact acknowledgement"
-			} else if malformedTripped && !shrinkTripped && !churnTripped {
-				logMessage = "dynamic-address: feed malformed-shrink REFUSED — retaining last-good snapshot"
-			} else if churnTripped && !shrinkTripped {
-				logMessage = "dynamic-address: feed content-churn REFUSED — retaining last-good snapshot"
-			}
-			if warn {
-				slog.Warn(logMessage,
-					"name", fs.name, "refusal_id", refusalID, "candidate_hash", candidateHash,
-					"baseline_hash", refusalBaselineHash, "candidate_prefixes", newCount,
-					"previous_prefixes", oldCount, "guard_baseline_prefixes", candidateOldCount,
-					"guard_reason", refusalReason, "refusal_count", refusalCount)
-			} else {
-				slog.Debug(strings.Replace(logMessage, " REFUSED", " still REFUSED", 1),
-					"name", fs.name, "refusal_id", refusalID, "candidate_hash", candidateHash,
-					"baseline_hash", refusalBaselineHash, "candidate_prefixes", newCount,
-					"previous_prefixes", oldCount, "guard_baseline_prefixes", candidateOldCount,
-					"guard_reason", refusalReason, "refusal_count", refusalCount)
-			}
-			m.finishFailure(fs, failure, false)
-			return
+		sameCandidate := fs.shrinkCandidateMatches(res.hash, baselineHash, candidateOldCount, newCount)
+		if !sameCandidate {
+			fs.shrinkRefusalID++
+			fs.shrinkRefused = true
+			fs.shrinkCandidateHash = res.hash
+			fs.shrinkBaselineHash = baselineHash
+			fs.shrinkCandidateOldCount = candidateOldCount
+			fs.shrinkCandidateNewCount = newCount
+			fs.shrinkCandidateReason = candidateReason
+			fs.shrinkCandidateResult = cloneFetchResult(res)
+		} else if len(fs.shrinkCandidateResult.prefixes) != newCount ||
+			fs.shrinkCandidateResult.hash != res.hash ||
+			fs.shrinkCandidateResult.invalidLines != res.invalidLines {
+			fs.shrinkCandidateResult = cloneFetchResult(res)
 		}
+		fs.shrinkRefusalCount++
+		now := m.now()
+		warn := !sameCandidate ||
+			fs.shrinkLastWarn.IsZero() ||
+			now.Sub(fs.shrinkLastWarn) >= feedShrinkWarnInterval
+		if warn {
+			fs.shrinkLastWarn = now
+		}
+		var ferr error
+		switch {
+		case refusedAfterDrop:
+			ferr = fmt.Errorf(
+				"refused shrink re-served after hold-interval drop: candidate %d prefixes vs %d remembered high-water; the exact acknowledgement is required to install this candidate (previous-good enforcement retained)",
+				newCount, highWaterCount)
+		case shrinkTripped:
+			ferr = fmt.Errorf(
+				"drastic shrink refused against epoch high-water baseline: candidate %d prefixes vs %d high-water (%d currently installed); retain-percent floor %d%% and minimum drop %d; retaining last-good snapshot",
+				newCount, highWaterCount, oldCount, thresholds.minRetainPercent, thresholds.minDrop)
+		case epochChurnTripped:
+			ferr = fmt.Errorf(
+				"epoch content overlap below floor: candidate %d prefixes retain less than %d%% of the %d epoch-baseline prefixes (%d currently installed); retaining last-good snapshot",
+				newCount, thresholds.minRetainPercent, len(churnBaseline), oldCount)
+		case malformedTripped:
+			ferr = fmt.Errorf(
+				"malformed lines dropped previously-enforced prefixes: candidate %d prefixes with %d invalid line(s) dropped %d of %d installed prefixes; retaining last-good snapshot",
+				newCount, res.invalidLines, len(fs.prefixes)-retainedPrefixCount(fs.prefixes, res.prefixes), len(fs.prefixes))
+		default:
+			ferr = fmt.Errorf(
+				"content overlap below floor: candidate %d prefixes retain less than %d%% of the %d currently installed prefixes; retaining last-good snapshot",
+				newCount, thresholds.minRetainPercent, oldCount)
+		}
+		failure := m.recordFailureLocked(fs, ferr)
+		refusalID := fs.shrinkRefusalID
+		refusalCount := fs.shrinkRefusalCount
+		refusalReason := fs.shrinkCandidateReason
+		candidateHash := fmt.Sprintf("%x", res.hash)
+		refusalBaselineHash := fmt.Sprintf("%x", baselineHash)
+		m.mu.Unlock()
+		logMessage := "dynamic-address: feed drastic shrink REFUSED — retaining last-good snapshot"
+		if refusedAfterDrop {
+			logMessage = "dynamic-address: feed drastic shrink REFUSED after hold-interval drop — awaiting exact acknowledgement"
+		} else if malformedTripped && !shrinkTripped && !churnTripped {
+			logMessage = "dynamic-address: feed malformed-shrink REFUSED — retaining last-good snapshot"
+		} else if churnTripped && !shrinkTripped {
+			logMessage = "dynamic-address: feed content-churn REFUSED — retaining last-good snapshot"
+		}
+		if warn {
+			slog.Warn(logMessage,
+				"name", fs.name, "refusal_id", refusalID, "candidate_hash", candidateHash,
+				"baseline_hash", refusalBaselineHash, "candidate_prefixes", newCount,
+				"previous_prefixes", oldCount, "guard_baseline_prefixes", candidateOldCount,
+				"guard_reason", refusalReason, "refusal_count", refusalCount)
+		} else {
+			slog.Debug(strings.Replace(logMessage, " REFUSED", " still REFUSED", 1),
+				"name", fs.name, "refusal_id", refusalID, "candidate_hash", candidateHash,
+				"baseline_hash", refusalBaselineHash, "candidate_prefixes", newCount,
+				"previous_prefixes", oldCount, "guard_baseline_prefixes", candidateOldCount,
+				"guard_reason", refusalReason, "refusal_count", refusalCount)
+		}
+		m.finishFailure(fs, failure, false)
+		return
 	}
+	plan := m.commitSnapshotLocked(fs, res, priorHighWaterCount, priorHighWaterHash, false, "", "", [32]byte{})
+	m.mu.Unlock()
+	m.finishCommitSnapshot(fs, plan)
+}
+
+// snapshotCommitPlan carries post-lock persistence, logging, and publish state
+// from commitSnapshotLocked to finishCommitSnapshot.
+type snapshotCommitPlan struct {
+	res                           fetchResult
+	oldCount                      int
+	changed                       bool
+	needsPublish                  bool
+	publishGen                    uint64
+	historyChanged                bool
+	historyChangedCallback        func()
+	bootstrapDiffersFromHighWater bool
+	rememberedHighWaterCount      int
+	rememberedHighWaterHash       [32]byte
+	guardBypass                   bool
+	guardRefusalID                uint64
+	guardActor                    string
+	guardReason                   string
+	guardBaselineHash             [32]byte
+}
+
+// commitSnapshotLocked installs res onto fs, updates high-water/epoch baselines
+// and shrink history, and clears any outstanding refusal state. Caller holds
+// m.mu and has verified fs is the live map entry for fs.name.
+func (m *Manager) commitSnapshotLocked(fs *feedState, res fetchResult, priorHighWaterCount int, priorHighWaterHash [32]byte, guardBypass bool, guardActor, guardReason string, guardBaselineHash [32]byte) snapshotCommitPlan {
+	wasBootstrap := !fs.hasSnapshot
+	hasRememberedBaseline := !fs.hasSnapshot && fs.shrinkHighWaterCount > 0
+	oldCount := len(fs.prefixes)
+	// changed = the installed enforced content differs from the prior install.
+	// Drives the display/degraded logging (a content change), independent of
+	// whether that content has been PUBLISHED.
+	changed := !fs.hasSnapshot || fs.hash != res.hash
+	// needsPublish = the fetched content differs from what was last CONFIRMED
+	// applied, or an earlier installed snapshot / hold-drop left publication
+	// debt (an in-flight or rejected apply may have staged/landed the prior
+	// content, so switching back to publishedHash still republishes).
+	prevUnpublished := fs.hasSnapshot && (!fs.hasPublished || fs.publishedHash != fs.hash)
+	needsPublish := !fs.hasPublished || fs.publishedHash != res.hash ||
+		prevUnpublished || (fs.holdDropped && feedPublicationDebt(fs)) || fs.publishUnconfirmed
+	var publishGen uint64
+	if needsPublish {
+		if fs.hasPublished && fs.publishedHash == res.hash {
+			fs.publishUnconfirmed = true
+		}
+		fs.publishGen++
+		publishGen = fs.publishGen
+	}
+	bootstrapDiffersFromHighWater := !fs.hasSnapshot && fs.shrinkHighWaterCount > 0 &&
+		len(res.prefixes) <= fs.shrinkHighWaterCount &&
+		(len(res.prefixes) < fs.shrinkHighWaterCount || res.hash != fs.shrinkHighWaterHash)
+	rememberedHighWaterCount := fs.shrinkHighWaterCount
+	rememberedHighWaterHash := fs.shrinkHighWaterHash
+	refusalID := fs.shrinkRefusalID
+
 	now := m.now()
-	fs.prefixes = res.prefixes
+	fs.prefixes = append([]string(nil), res.prefixes...)
 	fs.hash = res.hash
 	fs.hasSnapshot = true
 	fs.holdDropped = false
@@ -1856,8 +1893,8 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	fs.lastError = ""
 	fs.staleSince = time.Time{}
 	fs.invalidLines = res.invalidLines
-	fs.invalidSample = res.invalidSample
-	newCount := len(res.prefixes)
+	fs.invalidSample = append([]string(nil), res.invalidSample...)
+	newCount := len(fs.prefixes)
 	if guardBypass || newCount >= fs.shrinkHighWaterCount {
 		fs.shrinkHighWaterCount = newCount
 		fs.shrinkHighWaterHash = res.hash
@@ -1891,7 +1928,7 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	epochRebased := false
 	restoredEpochlessRebootstrap := fs.epochRebootstrapPending && len(fs.epochContentPrefixes) == 0
 	if (wasBootstrap && !hasRememberedBaseline) || guardBypass || restoredEpochlessRebootstrap {
-		fs.epochContentPrefixes = append([]string(nil), res.prefixes...)
+		fs.epochContentPrefixes = append([]string(nil), fs.prefixes...)
 		fs.epochContentHash = res.hash
 		epochRebased = true
 		if guardBypass {
@@ -1913,39 +1950,65 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	// Any successful install re-baselines last-good and clears an outstanding
 	// refusal/acknowledgement. An ack can never apply to a later candidate.
 	clearShrinkCandidate(fs)
-	m.mu.Unlock()
-	if historyChanged && historyChangedCallback != nil {
-		historyChangedCallback()
+
+	return snapshotCommitPlan{
+		res:                           res,
+		oldCount:                      oldCount,
+		changed:                       changed,
+		needsPublish:                  needsPublish,
+		publishGen:                    publishGen,
+		historyChanged:                historyChanged,
+		historyChangedCallback:        historyChangedCallback,
+		bootstrapDiffersFromHighWater: bootstrapDiffersFromHighWater,
+		rememberedHighWaterCount:      rememberedHighWaterCount,
+		rememberedHighWaterHash:       rememberedHighWaterHash,
+		guardBypass:                   guardBypass,
+		guardRefusalID:                refusalID,
+		guardActor:                    guardActor,
+		guardReason:                   guardReason,
+		guardBaselineHash:             guardBaselineHash,
 	}
-	if bootstrapDiffersFromHighWater {
+}
+
+// finishCommitSnapshot runs post-commit persistence, logging, and dataplane
+// publication outside m.mu. Because refreshLoop and AcknowledgeFeedShrink can
+// invoke onUpdate concurrently, consumers must pull live state under their own
+// serialization (as pkg/daemon does via applySem), and post-onUpdate writes
+// gate on fs.publishGen == plan.publishGen to prevent same-hash or ABA
+// completions from clobbering newer state (#19379).
+func (m *Manager) finishCommitSnapshot(fs *feedState, plan snapshotCommitPlan) {
+	if plan.historyChanged && plan.historyChangedCallback != nil {
+		plan.historyChangedCallback()
+	}
+	if plan.bootstrapDiffersFromHighWater {
 		slog.Warn("dynamic-address: bootstrap below or changed from remembered high-water — installing with audit warning",
-			"name", fs.name, "remembered_prefixes", rememberedHighWaterCount,
-			"remembered_hash", fmt.Sprintf("%x", rememberedHighWaterHash),
-			"candidate_prefixes", newCount, "candidate_hash", fmt.Sprintf("%x", res.hash))
+			"name", fs.name, "remembered_prefixes", plan.rememberedHighWaterCount,
+			"remembered_hash", fmt.Sprintf("%x", plan.rememberedHighWaterHash),
+			"candidate_prefixes", len(plan.res.prefixes), "candidate_hash", fmt.Sprintf("%x", plan.res.hash))
 	}
 
 	slog.Info("dynamic-address: feed updated",
-		"name", fs.name, "prefixes", len(res.prefixes), "previous", oldCount,
-		"changed", changed, "needs_publish", needsPublish, "invalid_lines", res.invalidLines)
+		"name", fs.name, "prefixes", len(plan.res.prefixes), "previous", plan.oldCount,
+		"changed", plan.changed, "needs_publish", plan.needsPublish, "invalid_lines", plan.res.invalidLines)
 
 	// A degraded install (some published lines skipped) is loud, but only on a
 	// content change so a persistently-malformed-but-stable feed does not flood
 	// the journal on every refresh tick (#2993). The per-fetch invalid count is
 	// always carried in the Info line above and surfaced via FeedInfo.
-	if changed && res.invalidLines > 0 {
+	if plan.changed && plan.res.invalidLines > 0 {
 		slog.Warn("dynamic-address: feed installed a PARTIAL set — skipped invalid lines (degraded)",
-			"name", fs.name, "prefixes", len(res.prefixes),
-			"invalid_lines", res.invalidLines, "invalid_sample", res.invalidSample)
+			"name", fs.name, "prefixes", len(plan.res.prefixes),
+			"invalid_lines", plan.res.invalidLines, "invalid_sample", plan.res.invalidSample)
 	}
 
-	if guardBypass {
+	if plan.guardBypass {
 		slog.Warn("dynamic-address: feed installed the exact acknowledged drastic-shrink candidate",
-			"name", fs.name, "refusal_id", fs.shrinkRefusalID, "candidate_hash", fmt.Sprintf("%x", res.hash),
-			"baseline_hash", fmt.Sprintf("%x", guardBaselineHash), "prefixes", len(res.prefixes),
-			"previous", oldCount, "actor", guardActor, "reason", guardReason)
+			"name", fs.name, "refusal_id", plan.guardRefusalID, "candidate_hash", fmt.Sprintf("%x", plan.res.hash),
+			"baseline_hash", fmt.Sprintf("%x", plan.guardBaselineHash), "prefixes", len(plan.res.prefixes),
+			"previous", plan.oldCount, "actor", plan.guardActor, "reason", plan.guardReason)
 	}
 
-	if !needsPublish {
+	if !plan.needsPublish {
 		// Already applied this exact content — no republish, no thrash.
 		return
 	}
@@ -1960,22 +2023,24 @@ func (m *Manager) installSnapshot(fs *feedState, res fetchResult) {
 	if applyErr != nil {
 		// Apply rejection can be followed by a refetch whose content hash
 		// equals the last confirmed hash (for example, recovery after a
-		// rejected hold-drop). Preserve explicit debt in that case.
+		// rejected hold-drop). Preserve explicit debt in that case, but do not
+		// clobber a newer concurrent publish generation (#19379).
 		m.mu.Lock()
-		if cur, ok := m.feeds[fs.name]; ok && cur == fs {
+		if cur, ok := m.feeds[fs.name]; ok && cur == fs && fs.publishGen == plan.publishGen {
 			fs.publishUnconfirmed = true
 		}
 		m.mu.Unlock()
 		slog.Warn("dynamic-address: feed apply REJECTED — good content not yet enforced (publication debt), will retry on next refresh",
-			"name", fs.name, "prefixes", len(res.prefixes), "err", applyErr)
+			"name", fs.name, "prefixes", len(plan.res.prefixes), "err", applyErr)
 		return
 	}
 	m.mu.Lock()
-	// Recheck currency before advancing: fs may have gone stale during the long
-	// onUpdate apply above. Advancing an orphan's publishedHash is harmless (the
-	// orphan is discarded) but pointless; the live entry tracks its own state.
-	if cur, ok := m.feeds[fs.name]; ok && cur == fs {
-		fs.publishedHash = res.hash
+	// Recheck currency and publish generation before advancing: fs may have
+	// gone stale during Apply, or a concurrent installSnapshot / hold-drop /
+	// AcknowledgeFeedShrink may have advanced publishGen while onUpdate ran
+	// (guarding against same-hash and ABA completions, #19379).
+	if cur, ok := m.feeds[fs.name]; ok && cur == fs && fs.publishGen == plan.publishGen {
+		fs.publishedHash = plan.res.hash
 		fs.hasPublished = true
 		fs.publishUnconfirmed = false
 	}
@@ -2006,6 +2071,7 @@ type feedFailureTransition struct {
 	enteredStale bool
 	dropped      bool
 	retryDropped bool
+	publishGen   uint64
 	lastError    string
 	holdInterval time.Duration
 }
@@ -2032,6 +2098,7 @@ func (m *Manager) recordFailureLocked(fs *feedState, ferr error) feedFailureTran
 		if fs.holdInterval > 0 && now.Sub(fs.staleSince) >= fs.holdInterval {
 			dropSnapshotToEmptyLocked(fs)
 			transition.dropped = true
+			transition.publishGen = fs.publishGen
 		}
 	}
 	// A rejected hold-drop remains publication debt, but frequent fetches must
@@ -2040,7 +2107,9 @@ func (m *Manager) recordFailureLocked(fs *feedState, ferr error) feedFailureTran
 	// still publishes through installSnapshot immediately.
 	if !transition.dropped && fs.holdDropped && feedPublicationDebt(fs) &&
 		(fs.dropRetryAt.IsZero() || !now.Before(fs.dropRetryAt)) {
+		fs.publishGen++
 		transition.retryDropped = true
+		transition.publishGen = fs.publishGen
 	}
 	return transition
 }
@@ -2053,6 +2122,7 @@ func dropSnapshotToEmptyLocked(fs *feedState) {
 	fs.invalidLines = 0
 	fs.invalidSample = nil
 	fs.holdDropped = true
+	fs.publishGen++
 	// #12882: an outstanding refused shrink SURVIVES the drop. Clearing it
 	// here made the hold expiry a laundering step — the next fetch of the
 	// exact refused candidate arrived with no live snapshot, skipped the
@@ -2121,13 +2191,14 @@ func (m *Manager) expireStaleHold(fs *feedState) {
 		m.mu.Unlock()
 		return
 	}
+	dropSnapshotToEmptyLocked(fs)
 	transition := feedFailureTransition{
 		current:      true,
 		dropped:      true,
+		publishGen:   fs.publishGen,
 		lastError:    fs.lastError,
 		holdInterval: fs.holdInterval,
 	}
-	dropSnapshotToEmptyLocked(fs)
 	m.mu.Unlock()
 	m.finishFailure(fs, transition, false)
 }
@@ -2147,7 +2218,7 @@ func (m *Manager) finishFailure(fs *feedState, transition feedFailureTransition,
 			applyErr = m.onUpdate()
 		}
 		m.mu.Lock()
-		if cur, ok := m.feeds[fs.name]; ok && cur == fs && fs.holdDropped {
+		if cur, ok := m.feeds[fs.name]; ok && cur == fs && fs.holdDropped && fs.publishGen == transition.publishGen {
 			if applyErr != nil {
 				fs.publishUnconfirmed = true
 				if fs.dropRetryDelay == 0 {

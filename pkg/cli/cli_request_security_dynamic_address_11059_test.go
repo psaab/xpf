@@ -106,26 +106,28 @@ func TestLocalDynamicAddressShrinkAckRequiresConfigPermissionAndInstallsCurrentC
 			t.Fatalf("authorized local acknowledgement: %v", err)
 		}
 	})
-	armed := manager.AllFeeds()["ack-feed"]
-	wantActor := "source=local-shell;uid=4242;user=operator;class=super-user;session=none"
-	if !armed.ShrinkAckPending || armed.ShrinkAckActor != wantActor || armed.ShrinkAckReason != "provider confirmed intended scope" ||
-		armed.ShrinkAckBaselineHash != refused.ShrinkBaselineHash {
-		t.Fatalf("local command did not arm the current candidate and baseline with its authenticated actor: %+v", armed)
+	// #19379: acknowledging a retained refused candidate installs it immediately
+	// rather than leaving it pending until the next scheduled fetch.
+	installed := manager.AllFeeds()["ack-feed"]
+	if installed.Prefixes != 5 || installed.Hash != refused.ShrinkCandidateHash ||
+		installed.ShrinkRefused || installed.ShrinkAckPending {
+		t.Fatalf("local command did not install the acknowledged candidate immediately: %+v", installed)
+	}
+	if installed.ShrinkRefusalID != refused.ShrinkRefusalID {
+		t.Fatalf("acknowledgement installed an unrelated candidate: refusal ID changed %d -> %d", refused.ShrinkRefusalID, installed.ShrinkRefusalID)
 	}
 
 	rawJournal, err := os.ReadFile(filepath.Join(filepath.Dir(configPath), ".config.journal"))
 	if err != nil {
 		t.Fatalf("read local acknowledgement journal: %v", err)
 	}
+	wantActor := "source=local-shell;uid=4242;user=operator;class=super-user;session=none"
+	if !strings.Contains(string(rawJournal), wantActor) {
+		t.Fatalf("local acknowledgement journal omitted authenticated actor %q: %s", wantActor, rawJournal)
+	}
 	wantDetail := fmt.Sprintf(`dynamic-address-shrink-ack feed=\"ack-feed\" candidate_id=%d candidate_sha256=\"%s\" baseline_sha256=\"%s\" old_count=%d new_count=%d reason=\"provider confirmed intended scope\"`,
 		refused.ShrinkRefusalID, refused.ShrinkCandidateHash, refused.ShrinkBaselineHash, refused.ShrinkCandidateOldCount, refused.ShrinkCandidateNewCount)
 	if !strings.Contains(string(rawJournal), wantDetail) {
 		t.Fatalf("local acknowledgement journal omitted candidate tuple %q: %s", wantDetail, rawJournal)
-	}
-	installed := waitForFeed(t, func(info feeds.FeedInfo) bool {
-		return info.Prefixes == 5 && !info.ShrinkRefused && !info.ShrinkAckPending
-	})
-	if installed.ShrinkRefusalID != refused.ShrinkRefusalID {
-		t.Fatalf("acknowledgement installed an unrelated candidate: refusal ID changed %d -> %d", refused.ShrinkRefusalID, installed.ShrinkRefusalID)
 	}
 }
