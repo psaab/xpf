@@ -36,6 +36,7 @@ type connState struct {
 	PendingChanged    []string          `json:"pending_changed,omitempty"`
 	PendingReinitiate []string          `json:"pending_reinitiate,omitempty"`
 	PendingCandidate  map[string]string `json:"pending_candidate,omitempty"`
+	ActiveRemotePeers map[string]string `json:"active_remote_peers,omitempty"`
 }
 
 // seedFromStateLocked folds the persisted state into this Manager, once, at
@@ -95,6 +96,14 @@ func (m *Manager) seedFromStateLocked() {
 			m.pendingCandidateHashes[name] = fingerprint
 		}
 	}
+	if len(st.ActiveRemotePeers) > 0 && len(m.activeRemotePeers) == 0 {
+		m.activeRemotePeers = make(map[string]string, len(st.ActiveRemotePeers))
+		for name, peer := range st.ActiveRemotePeers {
+			if name != "" && peer != "" {
+				m.activeRemotePeers[name] = peer
+			}
+		}
+	}
 }
 
 // persistStateLocked writes loaded names/fingerprints and the debt, including
@@ -138,6 +147,7 @@ func (m *Manager) persistStateLocked() {
 		PendingChanged:    sortedConnNames(pendingChanged),
 		PendingReinitiate: sortedConnNames(pendingReinitiate),
 		PendingCandidate:  pendingCandidate,
+		ActiveRemotePeers: m.cloneActiveRemotePeersLocked(),
 	})
 	if err == nil {
 		if err = os.MkdirAll(filepath.Dir(m.statePath), 0o755); err == nil {

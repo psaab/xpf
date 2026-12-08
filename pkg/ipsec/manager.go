@@ -187,6 +187,13 @@ type Manager struct {
 	// inflight counts affected connections a promotion handed to
 	// terminateRemovedConns that have not settled. They are persisted as debt.
 	inflight map[string]int
+
+	// activeRemotePeers maps multi-address connection names to their currently
+	// preferred initiator remote address (#19368), guarded by mu and persisted
+	// across xpfd restarts so a healthy failed-over backup SA does not flap.
+	activeRemotePeers map[string]string
+	// failover holds per-connection multi-address health/backoff state (#19368).
+	failover *peerFailoverTracker
 }
 
 // scSplit is the STDOUT-ONLY exec used by the parsed call (#9068).
@@ -398,15 +405,24 @@ func (m *Manager) ApplyWithHooks(ipsecCfg *config.IPsecConfig, hooks ApplyHooks)
 // on committed-candidate outcomes: an unreachable charon has not
 // proven a config under which deferred starts are safe.
 type reloadOutcome struct {
-	names           map[string]bool
-	hashes          map[string]string
-	passiveConns    map[string]bool
-	generation      string
-	clear           bool
-	partial         bool
-	indeterminate   bool
+	names               map[string]bool
+	hashes              map[string]string
+	passiveConns        map[string]bool
+	generation          string
+	appliedPeers        map[string]string
+	validMultiAddrPeers map[string][]string
+	clear               bool
+	partial             bool
+	indeterminate       bool
+	candidateProven     bool
+	err                 error
+}
+
+type applySettleResult struct {
+	promoted        bool
 	candidateProven bool
-	err             error
+	promotedPeers   map[string]string
+	failedTeardown  map[string]bool
 }
 
 // settleAfterReload is the single post-reload settlement shared by
@@ -421,6 +437,11 @@ type reloadOutcome struct {
 // honoured only when out.err == nil, so Clear (no hooks) and every
 // failure settlement leave it unfired.
 func (m *Manager) settleAfterReload(out reloadOutcome, cfg *config.IPsecConfig, hooks ApplyHooks) error {
+	_, err := m.settleAfterReloadWithResult(out, cfg, hooks)
+	return err
+}
+
+func (m *Manager) settleAfterReloadWithResult(out reloadOutcome, cfg *config.IPsecConfig, hooks ApplyHooks) (applySettleResult, error) {
 	if out.indeterminate {
 		// Charon answered, but neither complete render is proven. Tear
 		// down SAs changed by the candidate while keeping the old
@@ -455,20 +476,21 @@ func (m *Manager) settleAfterReload(out reloadOutcome, cfg *config.IPsecConfig, 
 		// Do not re-initiate from a config that this live probe failed
 		// to prove; the durable deferred debt is discharged only after
 		// a later candidate load is proven.
-		return errors.Join(out.err, termErr)
+		return applySettleResult{}, errors.Join(out.err, termErr)
 	}
 
 	// #14589 partial loads promote only the recovered set charon
 	// demonstrably runs; committed candidates and full successes
 	// promote the candidate/clear set.
 	var removed, changed []string
+	var promotedPeers map[string]string
 	if out.clear && out.partial {
 		// #15128: a clear partial promotes the recovered set pae.names
 		// carries (the set charon still runs), exactly as Clear does;
 		// promoting {} here forgot VPNs charon still runs.
-		removed, _ = m.promoteConnNames(out.names, out.hashes, nil, "")
+		removed, _, promotedPeers = m.promoteConnNames(out.names, out.hashes, nil, "", nil, out.validMultiAddrPeers)
 	} else {
-		removed, changed = m.promoteConnNames(out.names, out.hashes, out.passiveConns, out.generation)
+		removed, changed, promotedPeers = m.promoteConnNames(out.names, out.hashes, out.passiveConns, out.generation, out.appliedPeers, out.validMultiAddrPeers)
 	}
 	isCommitted := out.err != nil && !out.partial
 	// Persist deferred-start debt BEFORE termination on committed
@@ -483,6 +505,10 @@ func (m *Manager) settleAfterReload(out reloadOutcome, cfg *config.IPsecConfig, 
 		hooks.Loaded()
 	}
 	terminated, failed := m.terminateRemovedConns(removed)
+	failedSet := make(map[string]bool, len(failed))
+	for _, name := range failed {
+		failedSet[name] = true
+	}
 	// The indeterminate arm returned above; every settlement reaching
 	// here has promoted, so debt classifies against the promoted set.
 	termErr := m.recordTerminateDebt(removed, failed)
@@ -521,25 +547,37 @@ func (m *Manager) settleAfterReload(out reloadOutcome, cfg *config.IPsecConfig, 
 		// left it to the next proven load (resolvePendingReinitiation).
 		m.clearDeferredReinitiation(failed)
 	}
-	if out.err != nil {
-		return errors.Join(out.err, termErr, initiateErr)
+	res := applySettleResult{
+		promoted:        true,
+		candidateProven: out.err == nil || out.candidateProven,
+		promotedPeers:   promotedPeers,
+		failedTeardown:  failedSet,
 	}
-	return errors.Join(termErr, initiateErr)
+	if out.err != nil {
+		return res, errors.Join(out.err, termErr, initiateErr)
+	}
+	return res, errors.Join(termErr, initiateErr)
 }
 
 func (m *Manager) ApplyGeneration(ipsecCfg *config.IPsecConfig, generation string, hooks ApplyHooks) error {
+	_, err := m.applyGenerationWithPeerOverrides(ipsecCfg, generation, hooks, nil)
+	return err
+}
+
+func (m *Manager) applyGenerationWithPeerOverrides(ipsecCfg *config.IPsecConfig, generation string, hooks ApplyHooks, peerOverrides map[string]string) (applySettleResult, error) {
 	// loadedNames and loadedHashes describe the connections swanctl actually
 	// loaded on this apply. For the render path they come from renderConfig;
 	// for the empty-config clear path nothing is loaded, so both stay nil.
 	var loadedNames map[string]bool
 	var loadedHashes map[string]string
 	var loadedPassive map[string]bool
+	var validMultiAddr map[string][]string
 	var applyErr error
 	isClear := ipsecCfg == nil || len(ipsecCfg.VPNs) == 0
 	if isClear {
 		applyErr = m.clearConfig(hooks.Written)
 	} else {
-		loadedNames, loadedHashes, loadedPassive, applyErr = m.applyConfig(ipsecCfg, generation, hooks.Written, hooks.PassiveVPNs)
+		loadedNames, loadedHashes, loadedPassive, validMultiAddr, applyErr = m.applyConfig(ipsecCfg, generation, hooks.Written, hooks.PassiveVPNs, peerOverrides)
 	}
 
 	// #4898: a proven prior generation keeps its fingerprints and skips
@@ -556,7 +594,7 @@ func (m *Manager) ApplyGeneration(ipsecCfg *config.IPsecConfig, generation strin
 			if ire.clear || names == nil {
 				names, hs = map[string]bool{}, map[string]string{}
 			}
-			return m.settleAfterReload(reloadOutcome{names: names, hashes: hs, clear: ire.clear, indeterminate: true, err: applyErr}, ipsecCfg, hooks)
+			return m.settleAfterReloadWithResult(reloadOutcome{names: names, hashes: hs, clear: ire.clear, indeterminate: true, err: applyErr}, ipsecCfg, hooks)
 		}
 		var cce *committedCandidateError
 		if errors.As(applyErr, &cce) {
@@ -564,10 +602,20 @@ func (m *Manager) ApplyGeneration(ipsecCfg *config.IPsecConfig, generation strin
 			// unreachable charon keeps it for the next start but does not
 			// prove a config under which deferred starts are safe.
 			names, hs := cce.names, cce.hashes
+			valid := cce.validMultiAddrPeers
 			if cce.clear || names == nil {
 				names, hs = map[string]bool{}, map[string]string{}
+				valid = map[string][]string{}
 			}
-			return m.settleAfterReload(reloadOutcome{names: names, hashes: hs, clear: cce.clear, candidateProven: cce.candidateProven, err: applyErr}, ipsecCfg, hooks)
+			return m.settleAfterReloadWithResult(reloadOutcome{
+				names:               names,
+				hashes:              hs,
+				appliedPeers:        cce.appliedPeers,
+				validMultiAddrPeers: valid,
+				clear:               cce.clear,
+				candidateProven:     cce.candidateProven,
+				err:                 applyErr,
+			}, ipsecCfg, hooks)
 		}
 		var pae *partialApplyError
 		if errors.As(applyErr, &pae) {
@@ -578,17 +626,33 @@ func (m *Manager) ApplyGeneration(ipsecCfg *config.IPsecConfig, generation strin
 			// load), and still return the partial error. pae.names is
 			// never nil: every constructor supplies {} or the recovered
 			// prior set (see partialApplyError).
-			return m.settleAfterReload(reloadOutcome{names: pae.names, hashes: pae.hashes, clear: pae.clear, partial: true, err: applyErr}, ipsecCfg, hooks)
+			return m.settleAfterReloadWithResult(reloadOutcome{
+				names:               pae.names,
+				hashes:              pae.hashes,
+				appliedPeers:        pae.appliedPeers,
+				validMultiAddrPeers: pae.validMultiAddrPeers,
+				clear:               pae.clear,
+				partial:             true,
+				candidateProven:     pae.candidateSubset,
+				err:                 applyErr,
+			}, ipsecCfg, hooks)
 		}
-		return applyErr
+		return applySettleResult{}, applyErr
 	}
 
 	// Reload succeeded: promote the loaded set and tear down departed
 	// or changed SAs (settleAfterReload fires Loaded, then re-initiates).
 	if isClear {
-		return m.settleAfterReload(reloadOutcome{names: map[string]bool{}, hashes: map[string]string{}, clear: true}, nil, hooks)
+		return m.settleAfterReloadWithResult(reloadOutcome{names: map[string]bool{}, hashes: map[string]string{}, validMultiAddrPeers: map[string][]string{}, clear: true}, nil, hooks)
 	}
-	return m.settleAfterReload(reloadOutcome{names: loadedNames, hashes: loadedHashes, passiveConns: loadedPassive, generation: generation}, ipsecCfg, hooks)
+	return m.settleAfterReloadWithResult(reloadOutcome{
+		names:               loadedNames,
+		hashes:              loadedHashes,
+		passiveConns:        loadedPassive,
+		generation:          generation,
+		appliedPeers:        peerOverrides,
+		validMultiAddrPeers: validMultiAddr,
+	}, ipsecCfg, hooks)
 }
 
 // Clear removes the xpf config and reloads strongSwan, terminating the live
@@ -601,16 +665,16 @@ func (m *Manager) Clear() error {
 		}
 		var cce *committedCandidateError
 		if errors.As(err, &cce) && cce.clear {
-			return m.settleAfterReload(reloadOutcome{names: map[string]bool{}, hashes: map[string]string{}, clear: true, candidateProven: cce.candidateProven, err: err}, nil, ApplyHooks{})
+			return m.settleAfterReload(reloadOutcome{names: map[string]bool{}, hashes: map[string]string{}, validMultiAddrPeers: map[string][]string{}, clear: true, candidateProven: cce.candidateProven, err: err}, nil, ApplyHooks{})
 		}
 		var pae *partialApplyError
 		if errors.As(err, &pae) && pae.clear {
-			return m.settleAfterReload(reloadOutcome{names: pae.names, hashes: pae.hashes, clear: true, partial: true, err: err}, nil, ApplyHooks{})
+			return m.settleAfterReload(reloadOutcome{names: pae.names, hashes: pae.hashes, validMultiAddrPeers: pae.validMultiAddrPeers, clear: true, partial: true, err: err}, nil, ApplyHooks{})
 		}
 		// A proven prior generation remains authoritative after this failure.
 		return err
 	}
-	return m.settleAfterReload(reloadOutcome{names: map[string]bool{}, hashes: map[string]string{}, clear: true}, nil, ApplyHooks{})
+	return m.settleAfterReload(reloadOutcome{names: map[string]bool{}, hashes: map[string]string{}, validMultiAddrPeers: map[string][]string{}, clear: true}, nil, ApplyHooks{})
 }
 
 // applyConfig renders + atomically writes the swanctl snippet and reloads.
@@ -623,20 +687,20 @@ func (m *Manager) Clear() error {
 // is appended to the render rather than rendered inside it, so every other consumer of
 // renderConfig (the SA name index, ExpectedLoadedConns) sees exactly
 // the connections and secrets it always did.
-func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, written func(), passiveVPNs map[string]bool) (map[string]bool, map[string]string, map[string]bool, error) {
-	cfg, rendered, passiveConns, err := m.renderConfigWithPassive(ipsecCfg, passiveVPNs)
+func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, written func(), passiveVPNs map[string]bool, peerOverrides map[string]string) (map[string]bool, map[string]string, map[string]bool, map[string][]string, error) {
+	cfg, rendered, _, passiveConns, _, validMultiAddr, err := m.renderConfigDetailed(ipsecCfg, true, nil, passiveVPNs, peerOverrides)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	hashes, err := renderedConnectionHashes(cfg, rendered)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	markerGeneration := generationMarkerToken(generation, cfg)
 	cfg += "\n" + renderGenerationMarker(markerGeneration)
 
 	if err := os.MkdirAll(m.configDir, 0755); err != nil {
-		return nil, nil, nil, fmt.Errorf("create config dir: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("create config dir: %w", err)
 	}
 
 	// #16852: the legacy snippet must be gone BEFORE the reload below,
@@ -646,7 +710,7 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 	// xpf.conf still holds the prior generation on disk, matching what
 	// charon still runs.
 	if err := m.removeLegacySwanctlSnippet(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	// #10712: snapshot the prior file BEFORE replacing it. reload() runs
@@ -665,7 +729,7 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 	havePrior := true
 	if priorErr != nil {
 		if !os.IsNotExist(priorErr) {
-			return nil, nil, nil, fmt.Errorf("read prior config: %w", priorErr)
+			return nil, nil, nil, nil, fmt.Errorf("read prior config: %w", priorErr)
 		}
 		havePrior = false
 	}
@@ -674,7 +738,7 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 	// torn file must never reach the strongSwan parser, but fsync is
 	// deliberately skipped on this hot apply path.
 	if err := fsatomic.WriteFileAtomic(m.configPath, []byte(cfg), 0600); err != nil {
-		return nil, nil, nil, fmt.Errorf("write config: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("write config: %w", err)
 	}
 
 	slog.Info("swanctl config written", "path", m.configPath)
@@ -691,23 +755,36 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 	if _, err := m.reloadResultWithExpectation19436(len(rendered) > 0, true); err != nil {
 		var perr *partialReloadError
 		if errors.As(err, &perr) {
-			loadedNames, loadedHashes, rerr := m.recoverPartialLoad14589(ipsecCfg, generation, rendered, hashes, prior, havePrior, perr, passiveVPNs)
+			loadedNames, loadedHashes, candidateSubset, rerr := m.recoverPartialLoad14589(ipsecCfg, generation, rendered, hashes, prior, havePrior, perr, passiveVPNs, peerOverrides)
 			if rerr != nil {
-				return nil, nil, nil, rerr
+				return nil, nil, nil, nil, rerr
+			}
+			var appliedPeers map[string]string
+			var subsetValid map[string][]string
+			if candidateSubset {
+				appliedPeers = filterPeerOverridesSubset(peerOverrides, loadedNames)
+				subsetValid = filterValidMultiAddrSubset(validMultiAddr, loadedNames)
 			}
 			// Recovered: charon, disk and the returned set agree. Still
 			// report the partial so the commit fails and the operator
 			// fixes the refused VPN; the recovered set travels on the
 			// partialApplyError for ApplyGeneration to promote.
-			return loadedNames, loadedHashes, nil, &partialApplyError{err: err, names: loadedNames, hashes: loadedHashes}
+			return loadedNames, loadedHashes, nil, subsetValid, &partialApplyError{
+				err:                 err,
+				names:               loadedNames,
+				hashes:              loadedHashes,
+				appliedPeers:        appliedPeers,
+				validMultiAddrPeers: subsetValid,
+				candidateSubset:     candidateSubset,
+			}
 		}
 		var parseErr *parseFailureReloadError
 		if errors.As(err, &parseErr) {
 			slog.Warn("swanctl reload hit config parse failure; restoring and reloading prior config (#19436)", "err", err)
 			if rbErr := m.rollbackReloadAfterParseFailure19436(prior, havePrior); rbErr != nil {
-				return nil, nil, nil, errors.Join(err, rbErr)
+				return nil, nil, nil, nil, errors.Join(err, rbErr)
 			}
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		// A complete prior-set match is the only failure outcome that restores
 		// the prior bytes. An exact candidate match proves charon loaded this
@@ -717,21 +794,25 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 		if outcome == probePriorProven17882 || outcome == probeNoPriorLoaded17882 {
 			slog.Warn("swanctl reload failed; restoring the prior config after loaded-state proof", "err", err)
 			if restoreErr := m.restoreConfigAfterFailedReload(prior, havePrior); restoreErr != nil {
-				return nil, nil, nil, errors.Join(err, restoreErr)
+				return nil, nil, nil, nil, errors.Join(err, restoreErr)
 			}
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		slog.Warn("swanctl reload failed; prior generation not proven loaded, keeping candidate config", "err", err)
 		if outcome == probeLiveIndeterminate17882 {
-			return rendered, hashes, nil, &indeterminateReloadError{err: err, names: rendered, hashes: hashes}
+			return rendered, hashes, nil, nil, &indeterminateReloadError{err: err, names: rendered, hashes: hashes}
 		}
-		return rendered, hashes, nil, &committedCandidateError{
-			err: err, names: rendered, hashes: hashes,
-			candidateProven: outcome == probeCandidateProven17882,
+		return rendered, hashes, nil, validMultiAddr, &committedCandidateError{
+			err:                 err,
+			names:               rendered,
+			hashes:              hashes,
+			appliedPeers:        peerOverrides,
+			validMultiAddrPeers: validMultiAddr,
+			candidateProven:     outcome == probeCandidateProven17882,
 		}
 	}
 
-	return rendered, hashes, passiveConns, nil
+	return rendered, hashes, passiveConns, validMultiAddr, nil
 }
 
 // committedCandidateError is returned by applyConfig (and clearConfig) after a
@@ -743,11 +824,13 @@ func (m *Manager) applyConfig(ipsecCfg *config.IPsecConfig, generation string, w
 // still propagates.
 // names/hashes describe an apply render and are nil for clear.
 type committedCandidateError struct {
-	err             error
-	names           map[string]bool
-	hashes          map[string]string
-	clear           bool
-	candidateProven bool
+	err                 error
+	names               map[string]bool
+	hashes              map[string]string
+	appliedPeers        map[string]string
+	validMultiAddrPeers map[string][]string
+	clear               bool
+	candidateProven     bool
 }
 
 func (e *committedCandidateError) Error() string { return e.err.Error() }
@@ -819,6 +902,26 @@ func (m *Manager) probeReload17882(prior []byte, havePrior bool, candidate []byt
 
 		// When both renders have the same config-store digest, loaded endpoint
 		// equality disambiguates a DHCP rebind's prior and candidate local_addrs.
+		// For a same-digest multi-address remote_addrs rotation (#19368),
+		// multiset LoadedConns.Equal matches both prior and candidate, so
+		// ordered RemoteAddrs equality disambiguates them instead of falsely
+		// classifying a loaded rotation as prior-proven.
+		rotationDiffers := priorMatches && candidateMatches && !remoteAddrsOrderEqual(priorExpected, candidateExpected)
+		if rotationDiffers {
+			orderedPrior := remoteAddrsOrderEqual(loaded, priorExpected)
+			orderedCandidate := remoteAddrsOrderEqual(loaded, candidateExpected)
+			if markerIsPrior && orderedPrior && !orderedCandidate {
+				return probePriorProven17882
+			}
+			if markerIsCandidate && orderedCandidate && !orderedPrior {
+				return probeCandidateProven17882
+			}
+			if havePrior && !hasPriorMarker && orderedPrior && !orderedCandidate {
+				return probePriorProven17882
+			}
+			// Ambiguous ordered state: retry and fall through to indeterminate.
+			continue
+		}
 		if markerIsPrior && priorMatches {
 			return probePriorProven17882
 		}
@@ -944,10 +1047,13 @@ func generationFromConfigText17882(prior []byte, havePrior bool) (string, bool) 
 // settleAfterReload promotes pae.names directly with no nil arm
 // (#17048).
 type partialApplyError struct {
-	err    error
-	names  map[string]bool
-	hashes map[string]string
-	clear  bool
+	err                 error
+	names               map[string]bool
+	hashes              map[string]string
+	appliedPeers        map[string]string
+	validMultiAddrPeers map[string][]string
+	candidateSubset     bool
+	clear               bool
 }
 
 func (e *partialApplyError) Error() string { return e.err.Error() }
@@ -961,16 +1067,16 @@ func (e *partialApplyError) Unwrap() error { return e.err }
 // verification reload does not converge, it falls back to a true
 // rollback: restore the prior file and re-load it. The returned set
 // always describes what charon runs and what is on disk on success.
-func (m *Manager) recoverPartialLoad14589(ipsecCfg *config.IPsecConfig, generation string, rendered map[string]bool, hashes map[string]string, prior []byte, havePrior bool, perr *partialReloadError, passiveVPNs map[string]bool) (map[string]bool, map[string]string, error) {
+func (m *Manager) recoverPartialLoad14589(ipsecCfg *config.IPsecConfig, generation string, rendered map[string]bool, hashes map[string]string, prior []byte, havePrior bool, perr *partialReloadError, passiveVPNs map[string]bool, peerOverrides map[string]string) (map[string]bool, map[string]string, bool, error) {
 	slog.Warn("swanctl partial load; reconciling disk with charon", "err", perr)
 	loaded, lerr := m.ListLoadedConns()
 	if lerr != nil {
 		// Cannot discover the subset: true rollback.
 		if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
-			return nil, nil, errors.Join(perr, rbErr)
+			return nil, nil, false, errors.Join(perr, rbErr)
 		}
 		names, hs := m.priorSet14589(prior, havePrior)
-		return names, hs, nil
+		return names, hs, false, nil
 	}
 	loadedSet := make(map[string]bool, len(loaded))
 	for n := range loaded {
@@ -996,26 +1102,26 @@ func (m *Manager) recoverPartialLoad14589(ipsecCfg *config.IPsecConfig, generati
 	// charon had been running prior content for a same-name
 	// connection — diverts to the true rollback.
 	if isSubset14589(loadedSet, rendered) {
-		text, _, ferr := m.renderSubsetFile14589(ipsecCfg, generation, loadedSet, passiveVPNs)
+		text, _, ferr := m.renderSubsetFileWithPeers(ipsecCfg, generation, loadedSet, passiveVPNs, peerOverrides)
 		if ferr != nil {
 			if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
-				return nil, nil, errors.Join(perr, rbErr)
+				return nil, nil, false, errors.Join(perr, rbErr)
 			}
 			names, phs := m.priorSet14589(prior, havePrior)
-			return names, phs, nil
+			return names, phs, false, nil
 		}
 		if werr := fsatomic.WriteFileAtomic(m.configPath, []byte(text), 0600); werr != nil {
-			return nil, nil, errors.Join(perr, fmt.Errorf("write reconciled config after partial load: %w", werr))
+			return nil, nil, false, errors.Join(perr, fmt.Errorf("write reconciled config after partial load: %w", werr))
 		}
 		if _, rerr := m.reloadResultWithExpectation19436(len(loadedSet) > 0, true); rerr != nil {
 			// Verification reload failed (possibly another partial):
 			// fall back to a true rollback rather than leaving the
 			// subset file unverified.
 			if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
-				return nil, nil, errors.Join(perr, rerr, rbErr)
+				return nil, nil, false, errors.Join(perr, rerr, rbErr)
 			}
 			names, phs := m.priorSet14589(prior, havePrior)
-			return names, phs, nil
+			return names, phs, false, nil
 		}
 		// Confirm charon still reports the same set.
 		if confirm, cerr := m.ListLoadedConns(); cerr == nil {
@@ -1025,10 +1131,10 @@ func (m *Manager) recoverPartialLoad14589(ipsecCfg *config.IPsecConfig, generati
 			}
 			if !sameBoolSet14589(cs, loadedSet) {
 				if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
-					return nil, nil, errors.Join(perr, rbErr)
+					return nil, nil, false, errors.Join(perr, rbErr)
 				}
 				names, phs := m.priorSet14589(prior, havePrior)
-				return names, phs, nil
+				return names, phs, false, nil
 			}
 			// #15141: the NAME set agrees, but on a full-set
 			// match name agreement is not content agreement.
@@ -1041,33 +1147,33 @@ func (m *Manager) recoverPartialLoad14589(ipsecCfg *config.IPsecConfig, generati
 			// the diff for a later loadable generation.
 			if len(loadedSet) == len(rendered) && loadedContentStale15141(loaded, confirm) {
 				if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
-					return nil, nil, errors.Join(perr, rbErr)
+					return nil, nil, false, errors.Join(perr, rbErr)
 				}
 				names, phs := m.priorSet14589(prior, havePrior)
-				return names, phs, nil
+				return names, phs, false, nil
 			}
 		}
 		subHashes := make(map[string]string, len(loadedSet))
 		for n := range loadedSet {
 			subHashes[n] = hashes[n]
 		}
-		return loadedSet, subHashes, nil
+		return loadedSet, subHashes, true, nil
 	}
 	// Loaded set is not a candidate subset: it may be exactly the prior
 	// set (secret/pool-only partial, connections untouched).
 	priorNames, priorHashes := m.priorSet14589(prior, havePrior)
 	if sameBoolSet14589(loadedSet, priorNames) {
 		if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
-			return nil, nil, errors.Join(perr, rbErr)
+			return nil, nil, false, errors.Join(perr, rbErr)
 		}
-		return priorNames, priorHashes, nil
+		return priorNames, priorHashes, false, nil
 	}
 	// Hybrid/unknown set charon runs that neither file describes.
 	// Safest consistent state reachable is a true rollback.
 	if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
-		return nil, nil, errors.Join(perr, rbErr)
+		return nil, nil, false, errors.Join(perr, rbErr)
 	}
-	return priorNames, priorHashes, nil
+	return priorNames, priorHashes, false, nil
 }
 
 // loadedContentStale15141 reports whether the connection content
@@ -1160,9 +1266,13 @@ func (m *Manager) prevHashFor14589(name string) (string, bool) {
 // refused connections are dropped with their VPN entry, so a restart
 // cannot resurrect their secret.
 func (m *Manager) renderSubsetFile14589(ipsecCfg *config.IPsecConfig, generation string, keep map[string]bool, passiveVPNs map[string]bool) (string, map[string]string, error) {
+	return m.renderSubsetFileWithPeers(ipsecCfg, generation, keep, passiveVPNs, nil)
+}
+
+func (m *Manager) renderSubsetFileWithPeers(ipsecCfg *config.IPsecConfig, generation string, keep map[string]bool, passiveVPNs map[string]bool, peerOverrides map[string]string) (string, map[string]string, error) {
 	connectionKeys := gatewayKeysFor(ipsecCfg)
 	sub := filterIPsecCfg14589(ipsecCfg, keep, connectionKeys)
-	text, rendered, _, _, err := m.renderConfigMembersWithConnectionKeys(sub, true, connectionKeys, passiveVPNs)
+	text, rendered, _, _, _, _, err := m.renderConfigDetailed(sub, true, connectionKeys, passiveVPNs, peerOverrides)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1300,7 +1410,7 @@ func (m *Manager) clearConfig(written func()) error {
 					loadedSet[n] = true
 				}
 				if len(loadedSet) == 0 {
-					return &partialApplyError{err: err, names: map[string]bool{}, hashes: map[string]string{}, clear: true}
+					return &partialApplyError{err: err, names: map[string]bool{}, hashes: map[string]string{}, validMultiAddrPeers: map[string][]string{}, clear: true}
 				}
 				if rbErr := m.rollbackReload14589(prior, havePrior); rbErr != nil {
 					return errors.Join(err, rbErr)
@@ -1666,7 +1776,7 @@ func (m *Manager) connDiffLocked(newNames map[string]bool, newHashes map[string]
 // At promotion the staged candidate fingerprints are REFRESHED to the
 // proven render (and dropped for names no longer present): after this the
 // proven set is the baseline, so an identical later apply diffs clean.
-func (m *Manager) promoteConnNames(newNames map[string]bool, newHashes map[string]string, newPassive map[string]bool, newGen string) (removed, changed []string) {
+func (m *Manager) promoteConnNames(newNames map[string]bool, newHashes map[string]string, newPassive map[string]bool, newGen string, appliedPeers map[string]string, validMultiAddrPeers map[string][]string) (removed, changed []string, promotedPeers map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.seedFromStateLocked() // #9687
@@ -1693,6 +1803,7 @@ func (m *Manager) promoteConnNames(newNames map[string]bool, newHashes map[strin
 	}
 	m.prevConnNames = newNames
 	m.prevConnHashes = newHashes
+	promotedPeers = m.applyPromotedRemotePeersLocked(newNames, appliedPeers, validMultiAddrPeers)
 	if len(newPassive) > 0 {
 		m.prevConnPassive = make(map[string]bool, len(newPassive))
 		for k, v := range newPassive {
@@ -1728,7 +1839,7 @@ func (m *Manager) promoteConnNames(newNames map[string]bool, newHashes map[strin
 		m.inflight[name]++
 	}
 	m.persistStateLocked()
-	return removed, changed
+	return removed, changed, promotedPeers
 }
 
 func filterOutConnNames(names []string, skip map[string]bool) []string {

@@ -391,6 +391,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		d.eventEngine.BeginShutdown()
 	}
 	d.cancelIPsecRebindLoop()
+	d.cancelIPsecPeerFailoverLoop()
 	d.cancelNATPoolAlarm()
 	d.cancelInFlightArchives()
 
@@ -682,6 +683,8 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	budget.observe("aggregator-stop", aggOK)
 	rebindOK := d.stopIPsecRebindLoopWithBudget(budget.stepBudget(shutdownIPsecRebindStopCap, 0))
 	budget.observe("ipsec-rebind-stop", rebindOK)
+	failoverOK := d.stopIPsecPeerFailoverLoopWithBudget(budget.stepBudget(shutdownIPsecRebindStopCap, 0))
+	budget.observe("ipsec-peer-failover-stop", failoverOK)
 
 	// Stop the SNMP agent + link-state trap monitor (#3967).
 	budget.runStep("snmp-teardown", shutdownSNMPStopCap, 0, func() {

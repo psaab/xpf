@@ -382,6 +382,7 @@ type Daemon struct {
 	ipsecLastAppliedCfg     *config.Config
 	ipsecLastAppliedPassive map[string]bool
 	ipsecLastAppliedValid   bool
+	ipsecPeerFailover       ipsecPeerFailoverState
 	// ipsecActiveNamesFn overrides the swanctl active-SA read. Test seam only
 	// (#9139); nil in production. See Daemon.ipsecActiveNames — it exists so
 	// the ADVERTISE GATE'S CALL SITE is observable, not just the gate function.

@@ -166,7 +166,7 @@ func (m *Manager) renderConfigMembersForConfigOnly(ipsecCfg *config.IPsecConfig)
 }
 
 func (m *Manager) renderConfigWithPassive(ipsecCfg *config.IPsecConfig, passiveVPNs map[string]bool) (string, map[string]bool, map[string]bool, error) {
-	text, rendered, _, passiveConns, err := m.renderConfigMembersWithConnectionKeys(ipsecCfg, true, nil, passiveVPNs)
+	text, rendered, _, passiveConns, _, _, err := m.renderConfigDetailed(ipsecCfg, true, nil, passiveVPNs, nil)
 	return text, rendered, passiveConns, err
 }
 
@@ -180,6 +180,19 @@ func (m *Manager) renderConfigMembersWithExternalInterfaceFailClosed(
 func (m *Manager) renderConfigMembersWithConnectionKeys(
 	ipsecCfg *config.IPsecConfig, failClosedExternalInterface bool, connectionKeys map[string]string, passiveVPNs map[string]bool,
 ) (string, map[string]bool, map[string]bool, map[string]bool, error) {
+	text, rendered, members, passiveConns, _, _, err := m.renderConfigDetailed(ipsecCfg, failClosedExternalInterface, connectionKeys, passiveVPNs, nil)
+	return text, rendered, members, passiveConns, err
+}
+
+// renderConfigDetailed renders swanctl.conf and returns the loaded connection
+// set, per-VPN membership, passive connections, active multi-address failover
+// targets, and valid multi-address peer lists (#19368) from the single
+// authoritative skip/grouping pass. peerOverrides, when non-nil, stages
+// candidate active-peer rotations without mutating Manager state prior to
+// promotion.
+func (m *Manager) renderConfigDetailed(
+	ipsecCfg *config.IPsecConfig, failClosedExternalInterface bool, connectionKeys map[string]string, passiveVPNs map[string]bool, peerOverrides map[string]string,
+) (string, map[string]bool, map[string]bool, map[string]bool, []MultiAddrTarget, map[string][]string, error) {
 	if connectionKeys == nil {
 		connectionKeys = gatewayKeysFor(ipsecCfg)
 	}
@@ -324,7 +337,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 					"vpn", name, "detail", err.Error())
 				continue
 			}
-			return "", nil, nil, nil, fmt.Errorf("vpn %s: %w", name, err)
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("vpn %s: %w", name, err)
 		}
 
 		// #4298 (V-2): a proposal with `protocol ah` (Authentication Header)
@@ -474,7 +487,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 					"vpn", name, "detail", err.Error())
 				continue
 			}
-			return "", nil, nil, nil, fmt.Errorf("vpn %s: %w", name, err)
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("vpn %s: %w", name, err)
 		}
 		// Normalize the effective PSK before emitting the connection. A bad
 		// Junos $9$ value must leave this VPN out of the rendered set, so Apply
@@ -781,7 +794,8 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		if gc.localAddr != "" {
 			fmt.Fprintf(&b, "    local_addrs = %s\n", sanitizeSwanctlValue(gc.localAddr))
 		}
-		if joined := joinNonEmptyRemoteAddrs(gc.remoteAddrs); joined != "" {
+		orderedRemoteAddrs := orderRemoteAddrs(gc.remoteAddrs, m.effectiveRemotePeer(gc.name, peerOverrides))
+		if joined := joinNonEmptyRemoteAddrs(orderedRemoteAddrs); joined != "" {
 			fmt.Fprintf(&b, "    remote_addrs = %s\n", sanitizeSwanctlValue(joined))
 		}
 		if gw != nil {
@@ -965,7 +979,8 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		}
 	}
 
-	return b.String(), rendered, renderedMembers, passiveConns, nil
+	targets, validPeers := extractMultiAddrTargets(groups, groupOrder)
+	return b.String(), rendered, renderedMembers, passiveConns, targets, validPeers, nil
 }
 
 // pskValueBytes returns the raw key bytes strongSwan loads for pv (#19271):
@@ -1565,18 +1580,24 @@ func escapeSwanctlQuoted(s string) string {
 // lookup carries the peer identity as other_id:
 //
 //   - IKEv2 build: get_shared(my_id, other_id) enumerates the secret via
-//     its peer owner (other_id = the pinned remote.id, or the peer's
-//     negotiated address identity when no id is pinned — multi-address
-//     and responder shapes);
+//     its peer owner (other_id = the pinned remote.id on single-address
+//     and explicit-remote-identity initiators, or the peer's presented IDi
+//     on the responder side). On a multi-address IKEv2 PSK gateway with no
+//     explicit remote-identity, #15766 omits the single-valued remote.id so
+//     charon's IKEv2 initiator passes other_id = %any and fails PSK lookup
+//     ("no shared key found for '<local>' - '%any'", live-measured on
+//     strongSwan 6.0.4, docs/log/19368.md); multi-address IKEv2 PSK
+//     initiators therefore require an explicit remote-identity (or
+//     certificate auth), advised at strict commit (#19368).
 //   - IKEv1 phase1: the configured-identity lookup uses other_id = the
 //     pinned remote.id, and the address fallback lookup is keyed by the
 //     peer's socket address — both hit the peer owner.
 //
-// Re-measured in the netns charon lab (docs/log/16708.md): peer-only
-// secrets establish xpf-initiated and peer-initiated IKEv2 in the
-// default, pinned-local-address, configured-local-id, multi-address and
-// hostname-endpoint shapes, and the wrong-key attempts in both #16708
-// cases now get AUTH_FAILED from the xpf side.
+// Re-measured in the netns charon lab (docs/log/16708.md, docs/log/19368.md):
+// peer-only secrets establish xpf-initiated and peer-initiated IKEv2 in the
+// default single-address, pinned-local-address, configured-local-id,
+// explicit-remote-identity multi-address, and hostname-endpoint shapes, and
+// the wrong-key attempts in both #16708 cases get AUTH_FAILED from xpf.
 //
 // A dynamic responder-only peer (remote_addrs = %any) with no configured
 // remote-id and no dynamic hostname yields no selector — %any is not a

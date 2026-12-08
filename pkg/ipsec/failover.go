@@ -1,0 +1,693 @@
+package ipsec
+
+import (
+	"errors"
+	"log/slog"
+	"maps"
+	"net/netip"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/psaab/xpf/pkg/config"
+)
+
+const (
+	// DefaultPeerFailoverInterval is the default poll cadence for monitoring
+	// multi-address IKE gateway initiator health (#19368).
+	DefaultPeerFailoverInterval = 5 * time.Second
+	// DefaultPeerFailoverTimeout is the default dwell time an active
+	// multi-address gateway may remain unestablished while dialing (or absent
+	// for establish-tunnels immediately) before rotating to its next backup
+	// peer (#19368). At strongSwan's default IKE_SA_INIT retransmission
+	// schedule (0s, +4s, +11.2s), 15s covers three unanswered exchanges.
+	DefaultPeerFailoverTimeout = 15 * time.Second
+	// DefaultPeerFailoverMaxBackoff caps exponential rotation backoff when
+	// every configured peer on a multi-address gateway is unreachable (#19368).
+	DefaultPeerFailoverMaxBackoff = 120 * time.Second
+)
+
+// PeerFailoverConfig tunes multi-address IKE gateway initiator failover
+// timing (#19368). Zero fields use the package defaults.
+type PeerFailoverConfig struct {
+	Timeout    time.Duration
+	MaxBackoff time.Duration
+	Now        func() time.Time
+}
+
+// MultiAddrTarget describes one active, initiator-capable multi-address
+// swanctl connection eligible for backup-peer failover (#19368).
+type MultiAddrTarget struct {
+	ConnName          string
+	Addrs             []string
+	HasImmediate      bool
+	ChildNames        []string
+	ImmediateChildren []string
+}
+
+// PeerFailoverDecision records one multi-address connection whose initiator
+// dial target should rotate from FromPeer to ToPeer (#19368).
+type PeerFailoverDecision struct {
+	ConnName         string
+	FromPeer         string
+	ToPeer           string
+	HasImmediate     bool
+	InitiateChildren []string
+}
+
+type peerFailoverEntry struct {
+	unhealthySince   time.Time
+	sawConnecting    bool
+	lastFailoverAt   time.Time
+	consecutiveFails int
+}
+
+type peerFailoverTracker struct {
+	mu         sync.Mutex
+	timeout    time.Duration
+	maxBackoff time.Duration
+	now        func() time.Time
+	entries    map[string]*peerFailoverEntry
+}
+
+// ConfigurePeerFailover sets timing and clock overrides for multi-address
+// gateway initiator failover on m (#19368). Zero fields keep package defaults.
+func (m *Manager) ConfigurePeerFailover(cfg PeerFailoverConfig) {
+	t := m.failoverTracker()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if cfg.Timeout > 0 {
+		t.timeout = cfg.Timeout
+	} else {
+		t.timeout = DefaultPeerFailoverTimeout
+	}
+	if cfg.MaxBackoff > 0 {
+		t.maxBackoff = cfg.MaxBackoff
+	} else {
+		t.maxBackoff = DefaultPeerFailoverMaxBackoff
+	}
+	if cfg.Now != nil {
+		t.now = cfg.Now
+	} else {
+		t.now = time.Now
+	}
+}
+
+// ActiveRemotePeer returns the currently preferred initiator remote address
+// for connName, or "" when the authored primary address is active (#19368).
+func (m *Manager) ActiveRemotePeer(connName string) string {
+	return m.activeRemotePeer(connName)
+}
+
+// MultiAddrTargets returns the sorted active, initiator-capable multi-address
+// connections rendered by ipsecCfg under passiveVPNs (#19368). Single-address,
+// responder-only, HA-standby passive, establish-tunnels responder-only, and
+// render-skipped connections are excluded so failover monitoring never touches
+// them.
+func (m *Manager) MultiAddrTargets(ipsecCfg *config.IPsecConfig, passiveVPNs map[string]bool) []MultiAddrTarget {
+	if ipsecCfg == nil || len(ipsecCfg.VPNs) == 0 {
+		return nil
+	}
+	_, _, _, _, targets, _, err := m.renderConfigDetailed(ipsecCfg, true, nil, passiveVPNs, nil)
+	if err != nil {
+		return nil
+	}
+	return targets
+}
+
+// EvaluatePeerFailover inspects live SAs via swanctl --list-sas and returns
+// every active multi-address connection that should rotate to its next backup
+// peer (#19368). Connections with an established/installed SA never rotate,
+// and idle on-traffic connections with no active dial attempt never rotate.
+func (m *Manager) EvaluatePeerFailover(ipsecCfg *config.IPsecConfig, passiveVPNs map[string]bool) ([]PeerFailoverDecision, error) {
+	targets := m.MultiAddrTargets(ipsecCfg, passiveVPNs)
+	t := m.failoverTracker()
+	if len(targets) == 0 {
+		t.prune(nil)
+		return nil, nil
+	}
+	sas, err := m.listSAsForTerminate()
+	if err != nil {
+		return nil, err
+	}
+	return m.evaluatePeerFailoverWithSAs(t.nowTime(), targets, sas), nil
+}
+
+// ReconcilePeerFailover runs one multi-address gateway failover pass (#19368):
+// it evaluates live SA health, stages rotated remote_addrs peer overrides so
+// the next backup peer is first (keeping every configured address in
+// remote_addrs for responder matching), and applies them through
+// ApplyGeneration. Active peer state is committed and persisted ONLY for
+// connections whose candidate rotation actually promoted (never on rollback or
+// indeterminate reload), and post-apply initiation runs only when the
+// candidate is proven loaded and the connection has no failed teardown debt.
+func (m *Manager) ReconcilePeerFailover(ipsecCfg *config.IPsecConfig, generation string, hooks ApplyHooks) ([]PeerFailoverDecision, error) {
+	decisions, err := m.EvaluatePeerFailover(ipsecCfg, hooks.PassiveVPNs)
+	if err != nil || len(decisions) == 0 {
+		return decisions, err
+	}
+
+	overrides := make(map[string]string, len(decisions))
+	for _, d := range decisions {
+		overrides[d.ConnName] = d.ToPeer
+	}
+
+	res, applyErr := m.applyGenerationWithPeerOverrides(ipsecCfg, generation, hooks, overrides)
+	if !res.promoted {
+		return nil, applyErr
+	}
+
+	var applied []PeerFailoverDecision
+	for _, d := range decisions {
+		if res.promotedPeers[d.ConnName] == d.ToPeer {
+			applied = append(applied, d)
+		}
+	}
+	if len(applied) == 0 {
+		return nil, applyErr
+	}
+
+	t := m.failoverTracker()
+	now := t.nowTime()
+	t.recordRotations(now, applied)
+	for _, d := range applied {
+		slog.Warn("IPsec multi-address gateway failed over to backup peer",
+			"connection", d.ConnName, "from_peer", d.FromPeer, "to_peer", d.ToPeer)
+	}
+
+	// Gate post-apply initiation on a proven loaded candidate (applyErr == nil
+	// or candidateProven) and skip any connection with failed teardown debt
+	// (#6542/#17882).
+	if applyErr != nil && !res.candidateProven {
+		return applied, applyErr
+	}
+
+	var initErrs []error
+	var missingImmediate []PeerFailoverDecision
+	for _, d := range applied {
+		if res.failedTeardown[d.ConnName] {
+			continue
+		}
+		if !d.HasImmediate {
+			for _, child := range d.InitiateChildren {
+				if err := m.InitiateConnection(child); err != nil {
+					initErrs = append(initErrs, err)
+				}
+			}
+		} else if len(d.InitiateChildren) > 0 {
+			missingImmediate = append(missingImmediate, d)
+		}
+	}
+	if len(missingImmediate) > 0 {
+		if postSAs, lerr := m.listSAsForTerminate(); lerr == nil {
+			for _, d := range missingImmediate {
+				est, conn := classifyConnSAStates(d.ConnName, postSAs)
+				if est || conn {
+					continue
+				}
+				for _, child := range d.InitiateChildren {
+					if err := m.InitiateConnection(child); err != nil {
+						initErrs = append(initErrs, err)
+					}
+				}
+			}
+		}
+	}
+	return applied, errors.Join(applyErr, errors.Join(initErrs...))
+}
+
+func (m *Manager) failoverTracker() *peerFailoverTracker {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failover == nil {
+		m.failover = &peerFailoverTracker{
+			timeout:    DefaultPeerFailoverTimeout,
+			maxBackoff: DefaultPeerFailoverMaxBackoff,
+			now:        time.Now,
+		}
+	}
+	return m.failover
+}
+
+func (t *peerFailoverTracker) nowTime() time.Time {
+	t.mu.Lock()
+	fn := t.now
+	t.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (t *peerFailoverTracker) prune(keep map[string]bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.entries) == 0 {
+		return
+	}
+	for name := range t.entries {
+		if !keep[name] {
+			delete(t.entries, name)
+		}
+	}
+}
+
+func (t *peerFailoverTracker) recordRotations(now time.Time, decisions []PeerFailoverDecision) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[string]*peerFailoverEntry, len(decisions))
+	}
+	for _, d := range decisions {
+		e := t.entries[d.ConnName]
+		if e == nil {
+			e = &peerFailoverEntry{}
+			t.entries[d.ConnName] = e
+		}
+		e.lastFailoverAt = now
+		e.unhealthySince = now
+		e.sawConnecting = false
+		e.consecutiveFails++
+	}
+}
+
+// evaluatePeerFailoverWithSAs advances failover health tracking for targets
+// using the supplied SA snapshot and monotonic clock reading.
+func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddrTarget, sas []SAStatus) []PeerFailoverDecision {
+	t := m.failoverTracker()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	keep := make(map[string]bool, len(targets))
+	for _, target := range targets {
+		keep[target.ConnName] = true
+	}
+	for name := range t.entries {
+		if !keep[name] {
+			delete(t.entries, name)
+		}
+	}
+	if t.entries == nil && len(targets) > 0 {
+		t.entries = make(map[string]*peerFailoverEntry, len(targets))
+	}
+
+	timeout := t.timeout
+	if timeout <= 0 {
+		timeout = DefaultPeerFailoverTimeout
+	}
+	maxBackoff := t.maxBackoff
+	if maxBackoff < timeout {
+		maxBackoff = timeout
+	}
+
+	var decisions []PeerFailoverDecision
+	for _, target := range targets {
+		if len(target.Addrs) < 2 {
+			continue
+		}
+		entry := t.entries[target.ConnName]
+		if entry == nil {
+			entry = &peerFailoverEntry{}
+			t.entries[target.ConnName] = entry
+		}
+
+		// #19401: guard against backward wall-clock jumps in non-monotonic
+		// test or stepped clocks by re-anchoring timestamps cleanly.
+		if !entry.unhealthySince.IsZero() && now.Before(entry.unhealthySince) {
+			entry.unhealthySince = now
+		}
+		if !entry.lastFailoverAt.IsZero() && now.Before(entry.lastFailoverAt) {
+			entry.lastFailoverAt = now
+		}
+
+		hasEstablished, hasConnecting := classifyConnSAStates(target.ConnName, sas)
+		if hasEstablished {
+			entry.unhealthySince = time.Time{}
+			entry.sawConnecting = false
+			entry.consecutiveFails = 0
+			continue
+		}
+
+		curIdx := activePeerIndex(target.Addrs, m.activeRemotePeer(target.ConnName))
+		currentPeer := target.Addrs[curIdx]
+		nextPeer := target.Addrs[(curIdx+1)%len(target.Addrs)]
+		dwell := peerFailoverDwell(timeout, maxBackoff, len(target.Addrs), entry.consecutiveFails)
+
+		shouldRotate := false
+		switch {
+		case hasConnecting:
+			entry.sawConnecting = true
+			if entry.unhealthySince.IsZero() {
+				entry.unhealthySince = now
+			}
+			if now.Sub(entry.unhealthySince) >= dwell && failoverCooldownElapsed(now, entry.lastFailoverAt, dwell) {
+				shouldRotate = true
+			}
+		case entry.sawConnecting:
+			// A dial attempt disappeared without establishing (e.g.
+			// keyingtries exhausted or peer rejected the exchange).
+			if entry.unhealthySince.IsZero() {
+				entry.unhealthySince = now
+			}
+			if failoverCooldownElapsed(now, entry.lastFailoverAt, dwell) {
+				shouldRotate = true
+			}
+		case target.HasImmediate:
+			// Active establish-tunnels immediately connection has no SA at all.
+			if entry.unhealthySince.IsZero() {
+				entry.unhealthySince = now
+			}
+			if now.Sub(entry.unhealthySince) >= dwell && failoverCooldownElapsed(now, entry.lastFailoverAt, dwell) {
+				shouldRotate = true
+			}
+		default:
+			// Idle on-traffic tunnel with no dial attempt in progress.
+			entry.unhealthySince = time.Time{}
+		}
+
+		if shouldRotate {
+			initChildren := target.ChildNames
+			if target.HasImmediate {
+				initChildren = target.ImmediateChildren
+			}
+			decisions = append(decisions, PeerFailoverDecision{
+				ConnName:         target.ConnName,
+				FromPeer:         currentPeer,
+				ToPeer:           nextPeer,
+				HasImmediate:     target.HasImmediate,
+				InitiateChildren: slices.Clone(initChildren),
+			})
+		}
+	}
+	return decisions
+}
+
+// extractMultiAddrTargets projects surviving gatewayConn groups into sorted
+// MultiAddrTarget entries for active, initiator-capable multi-address
+// connections, and returns the map of valid multi-address peer lists for
+// stale active_remote_peers pruning (#19368).
+func extractMultiAddrTargets(groups map[string]*gatewayConn, groupOrder []string) ([]MultiAddrTarget, map[string][]string) {
+	var targets []MultiAddrTarget
+	validPeers := make(map[string][]string)
+	for _, key := range groupOrder {
+		gc := groups[key]
+		if gc == nil || responderOnlyGateway(gc.gw) {
+			continue
+		}
+		addrs := dialableRemoteAddrsForLocal(gc.remoteAddrs, gc.localAddr)
+		if len(addrs) < 2 {
+			continue
+		}
+		validPeers[gc.name] = addrs
+		if !gc.hasActive {
+			continue
+		}
+		var childNames []string
+		var immChildren []string
+		seenChild := make(map[string]bool, len(gc.children))
+		seenImm := make(map[string]bool, len(gc.children))
+		for _, child := range gc.children {
+			if child.StartAction == "" {
+				continue
+			}
+			name := sanitizeSwanctlValue(child.Name)
+			if name == "" {
+				continue
+			}
+			if !seenChild[name] {
+				seenChild[name] = true
+				childNames = append(childNames, name)
+			}
+			if strings.Contains(child.StartAction, "start") && !seenImm[name] {
+				seenImm[name] = true
+				immChildren = append(immChildren, name)
+			}
+		}
+		if len(childNames) == 0 {
+			continue
+		}
+		sort.Strings(childNames)
+		sort.Strings(immChildren)
+		targets = append(targets, MultiAddrTarget{
+			ConnName:          gc.name,
+			Addrs:             addrs,
+			HasImmediate:      gc.hasImmediate,
+			ChildNames:        childNames,
+			ImmediateChildren: immChildren,
+		})
+	}
+	return targets, validPeers
+}
+
+// orderRemoteAddrs rotates preferred to index 0 of addrs while preserving all
+// configured addresses in cyclic order (#19368). Because charon dials only
+// remote_addrs[0] as initiator while matching any entry as responder, moving
+// the active peer first enables initiator failover without breaking responder
+// matching or ExpectedLoadedConns multiset equality.
+func orderRemoteAddrs(addrs []string, preferred string) []string {
+	preferred = strings.TrimSpace(preferred)
+	if len(addrs) <= 1 || preferred == "" {
+		return addrs
+	}
+	idx := -1
+	for i, a := range addrs {
+		if strings.TrimSpace(a) == preferred {
+			idx = i
+			break
+		}
+	}
+	if idx <= 0 {
+		return addrs
+	}
+	out := make([]string, 0, len(addrs))
+	out = append(out, addrs[idx:]...)
+	out = append(out, addrs[:idx]...)
+	return out
+}
+
+// dialableRemoteAddrsForLocal returns distinct, non-empty, non-wildcard
+// endpoints from addrs in authored order, excluding literal peer IPs whose
+// address family conflicts with a concrete localAddr IP (#19368). Hostname
+// peers stay eligible because DNS resolution determines their address family.
+func dialableRemoteAddrsForLocal(addrs []string, localAddr string) []string {
+	localIP, hasLocalIP := parseConcreteLocalIP(localAddr)
+	var out []string
+	seen := make(map[string]bool, len(addrs))
+	for _, raw := range addrs {
+		a := strings.TrimSpace(raw)
+		if a == "" || config.IsAnyIPsecSelector(a) || seen[a] {
+			continue
+		}
+		if hasLocalIP {
+			if peerIP, err := netip.ParseAddr(a); err == nil {
+				if peerIP.Unmap().Is4() != localIP.Unmap().Is4() {
+					continue
+				}
+			}
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	return out
+}
+
+// parseConcreteLocalIP parses a concrete non-unspecified IP literal from
+// localAddr, stripping any trailing %zone suffix.
+func parseConcreteLocalIP(localAddr string) (netip.Addr, bool) {
+	s := strings.TrimSpace(localAddr)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if idx := strings.IndexByte(s, '%'); idx >= 0 {
+		s = s[:idx]
+	}
+	ip, err := netip.ParseAddr(s)
+	if err != nil || !ip.IsValid() || ip.IsUnspecified() {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
+// remoteAddrsOrderEqual reports whether a and b contain the same connection
+// names with identical ordered RemoteAddrs lists (#19368). Used by
+// probeReload17882 to disambiguate same-digest remote_addrs rotations where
+// LoadedConns.Equal (multiset) matches both prior and candidate.
+func remoteAddrsOrderEqual(a, b LoadedConns) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, ac := range a {
+		bc, ok := b[name]
+		if !ok {
+			return false
+		}
+		if ac == nil {
+			ac = &LoadedConn{}
+		}
+		if bc == nil {
+			bc = &LoadedConn{}
+		}
+		if !slices.Equal(ac.RemoteAddrs, bc.RemoteAddrs) {
+			return false
+		}
+	}
+	return true
+}
+
+func activePeerIndex(addrs []string, preferred string) int {
+	preferred = strings.TrimSpace(preferred)
+	if preferred == "" {
+		return 0
+	}
+	for i, a := range addrs {
+		if strings.TrimSpace(a) == preferred {
+			return i
+		}
+	}
+	return 0
+}
+
+func peerFailoverDwell(timeout, maxBackoff time.Duration, peerCount, consecutiveFails int) time.Duration {
+	if peerCount <= 0 || consecutiveFails < peerCount {
+		return timeout
+	}
+	rounds := consecutiveFails / peerCount
+	if rounds > 6 {
+		rounds = 6
+	}
+	dwell := timeout << rounds
+	if dwell <= 0 || dwell > maxBackoff {
+		return maxBackoff
+	}
+	return dwell
+}
+
+func failoverCooldownElapsed(now, lastFailoverAt time.Time, dwell time.Duration) bool {
+	return lastFailoverAt.IsZero() || now.Sub(lastFailoverAt) >= dwell
+}
+
+func isConnectingSAState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "CONNECTING", "CREATED", "INSTALLING":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyConnSAStates(connName string, sas []SAStatus) (hasEstablished, hasConnecting bool) {
+	for _, sa := range sas {
+		saConn := sa.ConnectionName
+		if saConn == "" {
+			saConn = sa.Name
+		}
+		if saConn != connName {
+			continue
+		}
+		if isActiveSAState(sa.State) {
+			hasEstablished = true
+		} else if isConnectingSAState(sa.State) {
+			hasConnecting = true
+		}
+	}
+	return hasEstablished, hasConnecting
+}
+
+func (m *Manager) effectiveRemotePeer(connName string, overrides map[string]string) string {
+	if overrides != nil {
+		if peer, ok := overrides[connName]; ok {
+			return peer
+		}
+	}
+	return m.activeRemotePeer(connName)
+}
+
+func (m *Manager) activeRemotePeer(connName string) string {
+	if m == nil || connName == "" {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seedFromStateLocked()
+	if m.activeRemotePeers == nil {
+		return ""
+	}
+	return m.activeRemotePeers[connName]
+}
+
+// applyPromotedRemotePeersLocked commits staged candidate peer overrides for
+// connections present in newNames and prunes stale entries (#19368). When
+// validMultiAddrPeers is non-nil (normal apply or clear), any connection that
+// is no longer multi-address or whose preferred peer is no longer in its
+// dialable peer list is pruned; when nil (prior-file partial rollback), only
+// connections absent from newNames are pruned. mu must be held.
+func (m *Manager) applyPromotedRemotePeersLocked(newNames map[string]bool, appliedPeers map[string]string, validMultiAddrPeers map[string][]string) map[string]string {
+	for name, peer := range appliedPeers {
+		if !newNames[name] {
+			continue
+		}
+		peer = strings.TrimSpace(peer)
+		if peer == "" {
+			delete(m.activeRemotePeers, name)
+			continue
+		}
+		if m.activeRemotePeers == nil {
+			m.activeRemotePeers = make(map[string]string)
+		}
+		m.activeRemotePeers[name] = peer
+	}
+	for name, peer := range m.activeRemotePeers {
+		if !newNames[name] {
+			delete(m.activeRemotePeers, name)
+			continue
+		}
+		if validMultiAddrPeers != nil {
+			valid, ok := validMultiAddrPeers[name]
+			if !ok || !slices.Contains(valid, strings.TrimSpace(peer)) {
+				delete(m.activeRemotePeers, name)
+			}
+		}
+	}
+	if len(m.activeRemotePeers) == 0 {
+		m.activeRemotePeers = nil
+	}
+	return m.cloneActiveRemotePeersLocked()
+}
+
+func (m *Manager) cloneActiveRemotePeersLocked() map[string]string {
+	if len(m.activeRemotePeers) == 0 {
+		return nil
+	}
+	return maps.Clone(m.activeRemotePeers)
+}
+
+func filterPeerOverridesSubset(overrides map[string]string, keep map[string]bool) map[string]string {
+	if len(overrides) == 0 || len(keep) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for name, peer := range overrides {
+		if keep[name] {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[name] = peer
+		}
+	}
+	return out
+}
+
+func filterValidMultiAddrSubset(valid map[string][]string, keep map[string]bool) map[string][]string {
+	if valid == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(keep))
+	for name, peers := range valid {
+		if keep[name] {
+			out[name] = peers
+		}
+	}
+	return out
+}

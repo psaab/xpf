@@ -975,6 +975,7 @@ func compileTreeWithDerivedObserver18771(tree *ConfigTree, opts compileOpts, nod
 	appendNTPRoutingInstanceAdvisoryLocked(cfg)
 	appendContestedTrunkZoneAdvisoryLocked(cfg, opts)
 	appendDPDThresholdIKEv2AdvisoryLocked(cfg, opts)
+	appendIPsecMultiAddrPSKAdvisoryLocked(cfg, opts)
 	appendGreUnitFilterShadowAdvisoryLocked(cfg, opts)
 	appendWgUnitFilterShadowAdvisory16059Locked(cfg, opts)
 	appendSSHUnmanagedAdvisory16737Locked(cfg, opts)

@@ -202,7 +202,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// and latches all of them first (#19108), so these defers fast-path return
 	// immediately even if a wedged loop timed out during the bounded sequence.
 	defer d.stopIPsecRebindLoop()
-	defer d.stopFlowExportRetryLoop() // #9166
+	defer d.stopIPsecPeerFailoverLoop() // #19368
+	defer d.stopFlowExportRetryLoop()   // #9166
 	defer d.stopAggregator()
 	d.startPolicySchedulerLoopLocked()
 

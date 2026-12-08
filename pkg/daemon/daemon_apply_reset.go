@@ -166,9 +166,11 @@ func (d *Daemon) clearIPsecForReset() error {
 	// latched isResetting(), so acquiring ipsecApplyMu drains any in-flight
 	// HA reconcile before Clear() and ensures all subsequent reconciles
 	// observe isResetting()==true under the lock and exit immediately.
+	d.disarmIPsecPeerFailoverLoop()
 	d.ipsecApplyMu.Lock()
 	defer d.ipsecApplyMu.Unlock()
 	d.ipsecLastAppliedCfg = nil
+	d.ipsecPeerFailover.lastAppliedPrepared = nil
 	d.ipsecLastAppliedPassive = nil
 	d.ipsecLastAppliedValid = false
 	if d.ipsec != nil {
@@ -552,6 +554,9 @@ func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
 				d.store.ResumeJournal()
 			}
 			d.exitResetGeneration()
+			if ipsecMayNeedRestore {
+				d.resyncIPsecPeerFailoverAfterFailedReset()
+			}
 		}
 		return errors.Join(errs...)
 	}

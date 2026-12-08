@@ -65,34 +65,6 @@ func ipsecSANameIndex(cfg *config.Config) ipsec.SANameIndex {
 	return ipsec.BuildSANameIndex(&cfg.Security.IPsec)
 }
 
-// applyIPsecTracked applies cfg's IPsec section and records cfg as the generation HA
-// IPsec attribution reads, at the moment strongSwan LOADED it (#9511).
-//
-// The record is made from inside the apply, through ipsec.Manager.ApplyGeneration.
-// Loaded stores cfg right after the loaded connection set is promoted and BEFORE
-// departed connections are torn down. That is the only correct point: Apply's error
-// cannot say whether the reload succeeded (teardown debt, #6542, is returned after
-// one), and a record made after the teardown would leave re-initiation, which does not
-// hold applySem, attributing against the PREVIOUS generation for the whole teardown.
-//
-// FAILED-RELOAD WINDOW (#9511, disk rollback #10712). Written clears the record the
-// moment the on-disk swanctl config changes, before the reload. If the reload then fails,
-// charon keeps the previous generation and the manager restores the previous file before
-// returning; a later service start/reload cannot load the rejected candidate. The record
-// stays cleared conservatively through that transition, so attribution asks charon rather
-// than trusting a record that might describe a partial load. A render or write failure
-// changes nothing on disk, so Written does not run and the previous record stays, still
-// matching both the file and charon.
-//
-// GENERATION MARKER (#9641). The written file also names cfg's generation inside
-// charon (ipsecApplyGeneration: the store's digest when cfg is its active config).
-// While the record is empty, in this window or after an xpfd restart, attribution asks
-// charon which generation it loaded and validates the answer against charon's loaded
-// connections. When charon cannot tell, it falls back to the promoted config, the
-// generation used by attribution before #9641. The apply is bracketed
-// (ipsecApplyActive, ipsecApplySeq) so a pass can tell that an apply overlapped it, and
-// Written remembers the generation it put on disk (rememberWrittenIPsecGeneration) for
-// a charon still running a tree the store has since dropped.
 // passiveIPsecVPNs returns the configured VPNs whose HA redundancy group is
 // currently NOT owned by this cluster node (#19272). Standalone nodes (and
 // tests with no cluster manager) return nil so every VPN renders active.
@@ -121,6 +93,34 @@ func (d *Daemon) passiveIPsecVPNs(cfg *config.Config) map[string]bool {
 	return passive
 }
 
+// applyIPsecTracked applies cfg's IPsec section and records cfg as the generation HA
+// IPsec attribution reads, at the moment strongSwan LOADED it (#9511).
+//
+// The record is made from inside the apply, through ipsec.Manager.ApplyGeneration.
+// Loaded stores cfg right after the loaded connection set is promoted and BEFORE
+// departed connections are torn down. That is the only correct point: Apply's error
+// cannot say whether the reload succeeded (teardown debt, #6542, is returned after
+// one), and a record made after the teardown would leave re-initiation, which does not
+// hold applySem, attributing against the PREVIOUS generation for the whole teardown.
+//
+// FAILED-RELOAD WINDOW (#9511, disk rollback #10712). Written clears the record the
+// moment the on-disk swanctl config changes, before the reload. If the reload then fails,
+// charon keeps the previous generation and the manager restores the previous file before
+// returning; a later service start/reload cannot load the rejected candidate. The record
+// stays cleared conservatively through that transition, so attribution asks charon rather
+// than trusting a record that might describe a partial load. A render or write failure
+// changes nothing on disk, so Written does not run and the previous record stays, still
+// matching both the file and charon.
+//
+// GENERATION MARKER (#9641). The written file also names cfg's generation inside
+// charon (ipsecApplyGeneration: the store's digest when cfg is its active config).
+// While the record is empty, in this window or after an xpfd restart, attribution asks
+// charon which generation it loaded and validates the answer against charon's loaded
+// connections. When charon cannot tell, it falls back to the promoted config, the
+// generation used by attribution before #9641. The apply is bracketed
+// (ipsecApplyActive, ipsecApplySeq) so a pass can tell that an apply overlapped it, and
+// Written remembers the generation it put on disk (rememberWrittenIPsecGeneration) for
+// a charon still running a tree the store has since dropped.
 func (d *Daemon) applyIPsecTracked(cfg *config.Config) error {
 	d.ipsecApplyMu.Lock()
 	defer d.ipsecApplyMu.Unlock()
@@ -136,12 +136,15 @@ func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
 	}()
 	gen := d.ipsecApplyGeneration(cfg)
 	passive := d.passiveIPsecVPNs(cfg)
-	err := d.ipsec.ApplyGeneration(ipsec.PrepareConfig(cfg), gen, ipsec.ApplyHooks{
+	prepared := ipsec.PrepareConfig(cfg)
+	loaded := false
+	err := d.ipsec.ApplyGeneration(prepared, gen, ipsec.ApplyHooks{
 		Written: func() {
 			d.ipsecLoadedCfg.Store(nil)
 			d.rememberWrittenIPsecGeneration(gen, cfg)
 		},
 		Loaded: func() {
+			loaded = true
 			d.ipsecLoadedCfg.Store(cfg)
 			d.rememberLoadedIPsecGeneration(gen, cfg)
 		},
@@ -149,12 +152,19 @@ func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
 	})
 	if err == nil {
 		d.ipsecLastAppliedCfg = cfg
+		d.ipsecPeerFailover.lastAppliedPrepared = prepared
 		d.ipsecLastAppliedPassive = maps.Clone(passive)
 		d.ipsecLastAppliedValid = true
+		d.syncIPsecPeerFailoverLoop(prepared, passive)
 	} else {
 		// #19272: preserve d.ipsecLastAppliedCfg so a failed RG reconcile stays
 		// retryable without losing the already-applied config pointer; clear
 		// only the passive-state cache so the next reconcile retries.
+		if loaded {
+			d.ipsecLastAppliedCfg = cfg
+			d.ipsecPeerFailover.lastAppliedPrepared = prepared
+			d.syncIPsecPeerFailoverLoop(prepared, passive)
+		}
 		d.ipsecLastAppliedPassive = nil
 		d.ipsecLastAppliedValid = false
 	}

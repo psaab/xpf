@@ -11817,7 +11817,13 @@ reserved for whole-dataplane selection where a rewrite shim
     default remote identity `remote { id = "<sole gateway address>" }`
     in swanctl and scopes the PSK by that address (peer selector only).
     An ID_ANY identity does not override the real-address default;
-    multi-address gateways still omit the single-valued `remote.id`.
+    multi-address gateways still omit the single-valued `remote.id`, and
+    fail over active initiator connections across configured peer addresses
+    by cyclically rotating `remote_addrs` on dial/DPD failure (#19368) while
+    retaining all configured addresses in `remote_addrs` for responder
+    matching (configure an explicit `remote-identity` or certificate auth
+    on multi-address IKEv2 PSK initiators so strongSwan selects the
+    peer-scoped `#16708` PSK during `IKE_AUTH`).
     #15193 originally also added a box-shared local owner (`local-id`,
     else the pinned local address, else `%any`) so charon-as-initiator
     found the secret; #16708 measured that owner matching the responder

@@ -152,6 +152,11 @@ the apply path pays no fsync (the file is regenerated on every apply).
   request is handed to charon instead of waiting out the negotiation
   (and, on a dead peer, the 15 s kill) on the commit/HA paths (#16851).
 - `PrepareConfig(cfg *config.Config) *config.IPsecConfig` — `policy_addr.go`.
+- `MultiAddrTargets`, `EvaluatePeerFailover`, `ReconcilePeerFailover`,
+  `ConfigurePeerFailover`, `ActiveRemotePeer` (`PeerFailoverConfig`,
+  `MultiAddrTarget`, `PeerFailoverDecision`) — `failover.go` (#19368).
+  Multi-address IKE gateway initiator backup-peer failover via cyclic
+  `remote_addrs` rotation.
 - `ApplyWithHooks(ipsecCfg, hooks ApplyHooks) error`, `ApplyHooks{Written, Loaded}` and
   `ApplyNotifyLoaded(ipsecCfg, loaded func()) error` — `manager.go`. `Apply` with callbacks
   at the two points where the on-disk swanctl config and what charon runs can diverge.
@@ -262,6 +267,14 @@ all files stay in `package ipsec`, so the public API is unchanged.
   applies at compile to routing authentication keys. A `$9$` value
   that decodes to zero bytes (#15990) is malformed there, so the
   render belt skips the VPN instead of emitting `secret = ""`.
+- `failover.go` — multi-address IKE gateway initiator backup-peer
+  failover (`MultiAddrTargets`, `EvaluatePeerFailover`,
+  `ReconcilePeerFailover`, `ConfigurePeerFailover`, `orderRemoteAddrs`,
+  #19368). Rotates `remote_addrs` so the active backup peer is first
+  (keeping all peers in `remote_addrs` for responder matching and
+  `ExpectedLoadedConns` multiset equality) when the current primary
+  fails to establish or loses its SA, with bounded backoff and durable
+  active-peer persistence in `conn_state_9687.go`.
 - `generation.go` — HA generation marker (#9641): the inert
   `xpf-gen-<generation>` pool appended to the render, `LoadedGeneration`,
   `ExpectedLoadedConns` and `LoadedConns.Equal`.
@@ -957,6 +970,40 @@ all files stay in `package ipsec`, so the public API is unchanged.
   Upgrade note: `renderedConnectionHashes` changes once on
   upgrade for `immediately` connections so `Apply` re-establishes them
   under the new recovery policy.
+- **Multi-address IKE gateway initiator backup-peer failover (#19368).**
+  strongSwan's `connections.<conn>.remote_addrs = A,B` matches all listed
+  peers as responder, but as initiator charon dials ONLY the first
+  address (`A`) and never falls back to `B`. For active, initiator-capable
+  multi-address connections (`len(dialableRemoteAddrs) >= 2`, excluding
+  single-address, responder-only, `establish-tunnels responder-only`, and
+  HA-standby `PassiveVPNs`), `pkg/ipsec/failover.go` and the daemon's
+  single-flight `ipsecPeerFailoverLoop` (`pkg/daemon/ipsec_peer_failover.go`,
+  serialized on `ipsecApplyMu`) monitor live SA state via `swanctl
+  --list-sas`:
+  - Healthy `ESTABLISHED`/`INSTALLED`/`REKEYING` SAs never rotate (no
+    premature preemption of an active backup tunnel) and idle
+    `on-traffic` connections with no dial attempt never rotate.
+  - When a `CONNECTING` dial attempt stalls past `DefaultPeerFailoverTimeout`
+    (15 s, or disappears without establishing, or an active
+    `establish-tunnels immediately` gateway has no SA past the dwell
+    window), `ReconcilePeerFailover` rotates `remote_addrs` cyclically so
+    the next backup peer is first (`B,A`), keeps every peer in
+    `remote_addrs` for responder matching and `ExpectedLoadedConns`
+    multiset equality, applies through `ApplyGeneration` (terminating any
+    stuck `CONNECTING` SA and re-initiating the backup peer), and backs
+    off exponentially up to 120 s once all peers fail.
+  - The active peer preference is persisted in `conn_state_9687.go`
+    (`active_remote_peers`, pruned on removal/`Clear` and verified empty
+    by `CheckConnStateEmpty`) so unrelated commits and `xpfd` restarts
+    preserve the failed-over order without flapping a healthy backup SA.
+    A rolled-back reload restores the prior active peer mapping.
+  - Note on IKEv2 PSK initiator identity: because `#15766` omits the
+    single-valued `remote.id` on multi-address gateways with no explicit
+    `remote-identity` and `#16708` scopes PSKs by peer selectors only,
+    strongSwan's IKEv2 `psk_authenticator` requires a configured
+    `remote-identity` (or `pubkey` certificate auth) for multi-address
+    IKEv2 initiator `IKE_AUTH` to select the PSK (live-measured on
+    strongSwan 6.0.4, `docs/log/19368.md`).
 - **Post-change reinitiation honours initiation intent and re-initiates all
   eager gateway siblings (#14140, #19273).**
   `reinitiateChangedConnections` reinitiates a changed+terminated
