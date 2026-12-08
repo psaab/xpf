@@ -49,6 +49,10 @@ func discardCtl16702(t *testing.T, fake pb.BpfrxServiceClient) *ctl {
 	if err != nil {
 		t.Fatalf("readline.NewEx: %v", err)
 	}
+	// Drain EOF synchronously so chzyer/readline's Terminal.ioloop goroutine
+	// finishes before rl.Close() runs in cleanup (avoids upstream v1.5.1
+	// Terminal.ioloop vs Terminal.Close data race under -race).
+	_, _ = rl.Readline()
 	t.Cleanup(func() { rl.Close() })
 	c := &ctl{client: fake, rl: rl, username: "u", hostname: "h"}
 	c.configMode.Store(true)

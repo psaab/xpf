@@ -430,7 +430,7 @@ func (c *ctl) handleConfigShow(args []string, quoted []bool) error {
 		}
 		resp, err := c.client.ShowCompare(c.ctx(), &pb.ShowCompareRequest{RollbackN: n, Path: comparePath})
 		if err != nil {
-			return fmt.Errorf("%v", err)
+			return fmt.Errorf("%w", err)
 		}
 		fmt.Print(resp.Output)
 		return nil
@@ -448,7 +448,7 @@ func (c *ctl) handleConfigShow(args []string, quoted []bool) error {
 		Path:   path,
 	})
 	if err != nil {
-		return fmt.Errorf("%v", err)
+		return fmt.Errorf("%w", err)
 	}
 	if len(path) > 0 && resp.Output == "" {
 		return fmt.Errorf("configuration path not found: %s", strings.Join(path, " "))

@@ -21,6 +21,12 @@ The dial raises the client `MaxCallRecvMsgSize` to
 store's 16 MiB ceiling can be displayed. grpc-Go's 4 MiB default receive
 cap would otherwise truncate a large config with `ResourceExhausted`
 (#5321). Tracking the store const keeps the two bounds from drifting.
+`dialOpts` also passes `grpc.WithIdleTimeout(0)` (#19340) to disable
+grpc-Go's default 30-minute client idle teardown, which would otherwise
+hard-close the transport while an operator sits idle at a `#` prompt and
+trigger server-side `ConnEnd` candidate/lock teardown (#5849). Server-side
+config-lock-aware idle reaping (#19374) still reaps idle non-config
+connections while preserving active config-lock sessions.
 
 ## Flags
 
@@ -213,6 +219,15 @@ There are two DISTINCT `ExitConfigure` release contracts:
   cannot hang Ctrl-C cleanup or block process exit. The client is exiting
   anyway and has no interactive recovery, so a lost release is left to
   the daemon's disconnect cleanup / lease reclamation.
+- **Session-loss prompt resync** (#19340): if the daemon positively
+  confirms this CLI no longer owns a configuration session (via
+  `GetConfigModeStatus` returning `InConfigMode=false` before the prompt,
+  or a config-mode RPC returning `"not in configuration mode"`,
+  `ErrConfigLockedByOther`, or `ErrConfigHolderTurnover`), `ctl` clears
+  `configMode` / `editPath`, resets the prompt back to operational `>`,
+  and notifies the operator. Ordinary syntax, validation, permission,
+  tail-apply (`Unavailable`), and transient transport errors leave
+  `configMode` intact (preserving `#5812`'s retry contract).
 
 ## Operational notes
 

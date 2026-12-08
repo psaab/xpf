@@ -45,14 +45,27 @@ const maxConfigRecvBytes = configstore.MaxConfigSize + (1 << 20)
 
 // dialOpts returns the gRPC dial options the CLI client uses to reach xpfd.
 // Kept as a helper (rather than inline) so tests exercise the exact production
-// construction: insecure loopback transport plus the raised receive cap that
-// lets a large `show configuration` (up to configstore.MaxConfigSize) round
-// trip past grpc-Go's 4 MiB default (#5321). extra options (e.g. a bufconn
-// dialer) are appended for tests.
+// construction: insecure loopback transport, the raised receive cap that lets
+// a large `show configuration` (up to configstore.MaxConfigSize) round trip
+// past grpc-Go's 4 MiB default (#5321), privileged-server verification
+// (#14581), and disabled client-side channel idle teardown (#19340). extra
+// options (e.g. a bufconn or counting dialer) are appended for tests.
 func dialOpts(extra ...grpc.DialOption) []grpc.DialOption {
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxConfigRecvBytes)),
+		// #19340: disable grpc-Go's default 30-minute client idle timeout.
+		// The daemon binds the configuration lock and uncommitted candidate
+		// to the gRPC transport connection (#5849, configLockStatsHandler
+		// ConnEnd). An operator sitting at an idle `[edit]` prompt sends no
+		// RPCs while blocked in readline; without WithIdleTimeout(0),
+		// grpc-Go hard-closes the subchannel after 30 minutes, triggering
+		// ConnEnd and silently discarding the staged candidate and lock.
+		// Server-side idle reaping (#19374, primaryIdleStatsHandler) still
+		// reaps idle non-config connections after primaryMaxConnectionIdle
+		// while preserving active config-lock sessions and probing liveness
+		// with server-initiated HTTP/2 PINGs.
+		grpc.WithIdleTimeout(0),
 		// #14581: verify at dial time that a loopback server is owned by
 		// a privileged uid before any RPC is written. A non-root
 		// squatter on 127.0.0.1:50051 would otherwise be handed `set` /
@@ -287,7 +300,7 @@ func main() {
 	defer signal.Stop(sigCh)
 
 	for {
-		if c.configMode.Load() && confirmPending(client) {
+		if c.configMode.Load() && c.checkConfigModePrompt() {
 			fmt.Println("[commit confirmed pending - issue 'commit' to confirm]")
 		}
 
@@ -436,17 +449,50 @@ func exitConfigureBounded(client pb.BpfrxServiceClient) {
 // command context, so a Ctrl-C cannot cancel it.
 const confirmPendingTimeout = 2 * time.Second
 
-// confirmPending reports whether a commit-confirmed rollback is armed, using a
-// BOUNDED context (#5649, C181-C13). The poll fires before every config-mode
-// prompt with no command context to cancel it, so a daemon that accepts the
-// connection but never completes GetConfigModeStatus would otherwise wedge the
-// interactive client indefinitely before Readline. On timeout/error the prompt
-// simply proceeds without the advisory line.
-func confirmPending(client pb.BpfrxServiceClient) bool {
+// queryConfigModeStatus polls GetConfigModeStatus using a BOUNDED context
+// (#5649, C181-C13). The poll fires before every config-mode prompt with no
+// command context to cancel it, so a daemon that accepts the connection but
+// never completes GetConfigModeStatus would otherwise wedge the interactive
+// client indefinitely before Readline. Returns (resp, true) only when the
+// daemon positively answered; timeouts and transport errors return (nil, false)
+// so callers never mistake a transient RPC failure for session loss (#5812).
+func queryConfigModeStatus(client pb.BpfrxServiceClient) (*pb.GetConfigModeStatusResponse, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), confirmPendingTimeout)
 	defer cancel()
 	st, err := client.GetConfigModeStatus(ctx, &pb.GetConfigModeStatusRequest{})
-	return err == nil && st != nil && st.ConfirmPending
+	if err != nil || st == nil {
+		return nil, false
+	}
+	return st, true
+}
+
+// confirmPending reports whether a commit-confirmed rollback is armed, using a
+// BOUNDED context (#5649, C181-C13). On timeout/error it returns false so the
+// prompt proceeds without the advisory line.
+func confirmPending(client pb.BpfrxServiceClient) bool {
+	st, ok := queryConfigModeStatus(client)
+	return ok && st.GetConfirmPending()
+}
+
+// checkConfigModePrompt runs the bounded pre-prompt GetConfigModeStatus poll
+// (#5649, #19340). When the daemon positively reports InConfigMode == false
+// (for example after a daemon restart or `clear system config-lock`), it clears
+// local configuration mode, resets editPath and the readline prompt back to
+// operational mode, notifies the operator, and returns false. On RPC error or
+// timeout it leaves local state untouched (#5812) and returns false. Otherwise
+// it reports whether a commit-confirmed rollback is pending.
+func (c *ctl) checkConfigModePrompt() bool {
+	st, ok := queryConfigModeStatus(c.client)
+	if !ok {
+		return false
+	}
+	if !st.GetInConfigMode() {
+		if c.exitLostConfigMode() {
+			fmt.Fprintln(os.Stderr, "warning: configuration session lost; returning to operational mode")
+		}
+		return false
+	}
+	return st.GetConfirmPending()
 }
 
 // interruptWindow is the double-Ctrl-C window: a second interrupt within this
@@ -502,7 +548,7 @@ func (c *ctl) handleCommit(args []string) error {
 	if len(args) > 0 && args[0] == "check" {
 		resp, err := c.client.CommitCheck(c.ctx(), &pb.CommitCheckRequest{})
 		if err != nil {
-			return fmt.Errorf("commit check failed: %v", err)
+			return fmt.Errorf("commit check failed: %w", err)
 		}
 		printRemoteConfigWarnings(resp.Warnings)
 		fmt.Println("configuration check succeeds")
@@ -517,7 +563,7 @@ func (c *ctl) handleCommit(args []string) error {
 		desc = strings.Trim(desc, "\"'")
 		resp, err := c.client.Commit(c.ctx(), &pb.CommitRequest{Comment: desc})
 		if err != nil {
-			return fmt.Errorf("commit failed: %v", err)
+			return fmt.Errorf("commit failed: %w", err)
 		}
 		c.refreshPrompt()
 		printRemoteConfigWarnings(resp.Warnings)
@@ -553,7 +599,7 @@ func (c *ctl) handleCommit(args []string) error {
 		}
 		resp, err := c.client.CommitConfirmed(c.ctx(), &pb.CommitConfirmedRequest{Minutes: minutes})
 		if err != nil {
-			return fmt.Errorf("commit confirmed failed: %v", err)
+			return fmt.Errorf("commit confirmed failed: %w", err)
 		}
 		c.refreshPrompt()
 		printRemoteConfigWarnings(resp.Warnings)
@@ -572,7 +618,7 @@ func (c *ctl) handleCommit(args []string) error {
 
 	resp, err := c.client.Commit(c.ctx(), &pb.CommitRequest{})
 	if err != nil {
-		return fmt.Errorf("commit failed: %v", err)
+		return fmt.Errorf("commit failed: %w", err)
 	}
 	c.refreshPrompt()
 	printRemoteConfigWarnings(resp.Warnings)
@@ -676,7 +722,7 @@ func (c *ctl) handleLoad(args []string) error {
 	if len(args) == 1 && args[0] == "rescue" {
 		_, err := c.client.Load(c.ctx(), &pb.LoadRequest{Mode: "rescue"})
 		if err != nil {
-			return fmt.Errorf("load rescue: %v", err)
+			return fmt.Errorf("load rescue: %w", err)
 		}
 		fmt.Println("load rescue complete")
 		return nil
@@ -733,7 +779,7 @@ func (c *ctl) handleLoad(args []string) error {
 		Content: content,
 	})
 	if err != nil {
-		return fmt.Errorf("load %s: %v", mode, err)
+		return fmt.Errorf("load %s: %w", mode, err)
 	}
 	fmt.Printf("load %s complete\n", mode)
 	return nil

@@ -20,7 +20,10 @@ import (
 	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var errExit = fmt.Errorf("exit")
@@ -303,7 +306,77 @@ func parseRollbackSelector(token, usage string, min int32) (int32, error) {
 	return int32(v), nil
 }
 
+// isConfigSessionLostError reports whether err carries a daemon gRPC status
+// proving this CLI no longer owns an active configuration session (for example
+// after daemon restart, `clear system config-lock`, idle-lease reclamation, or
+// transport disconnect/reconnect) (#19340).
+//
+// Matching is deliberately narrow so ordinary syntax, validation, commit-check,
+// permission, rescue-not-found, tail-apply (codes.Unavailable), and transient
+// transport errors return false and keep the operator in configuration mode
+// (preserving the #5812 exit retry contract):
+//   - codes.InvalidArgument with exact message "not in configuration mode"
+//     (exact equality avoids false positives if a validation error echoes user
+//     input containing that phrase);
+//   - codes.FailedPrecondition whose message starts with
+//     configstore.ErrConfigLockedByOther (including the #9632 reclaimed-lease
+//     suffix);
+//   - codes.InvalidArgument or codes.FailedPrecondition carrying
+//     configstore.ErrConfigHolderTurnover.
+func isConfigSessionLostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Extract the underlying gRPC status directly via errors.As rather than
+	// status.FromError: for wrapped errors (%w), status.FromError replaces
+	// Message() with the outer formatted err.Error() string ("rpc error: ..."),
+	// obscuring the exact server message.
+	var gs interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &gs) {
+		return false
+	}
+	st := gs.GRPCStatus()
+	if st == nil {
+		return false
+	}
+	msg := strings.TrimSpace(st.Message())
+	switch st.Code() {
+	case codes.InvalidArgument:
+		return msg == "not in configuration mode" ||
+			strings.Contains(msg, configstore.ErrConfigHolderTurnover.Error())
+	case codes.FailedPrecondition:
+		return strings.HasPrefix(msg, configstore.ErrConfigLockedByOther.Error()) ||
+			strings.Contains(msg, configstore.ErrConfigHolderTurnover.Error())
+	default:
+		return false
+	}
+}
+
+// exitLostConfigMode transitions local CLI state out of configuration mode
+// after the daemon confirms this session no longer owns the config lock
+// (#19340). Uses an atomic Swap so nested calls (e.g. `top set ...` re-entering
+// dispatchConfig via dispatchTopUp15082) transition once, prevent stale cursor
+// restoration (#16702), and avoid duplicate operator notices.
+func (c *ctl) exitLostConfigMode() bool {
+	if !c.configMode.Swap(false) {
+		return false
+	}
+	c.editPath = nil
+	if c.rl != nil {
+		c.rl.SetPrompt(c.operationalPrompt())
+	}
+	return true
+}
+
 func (c *ctl) dispatchConfig(line string) error {
+	err := c.dispatchConfigCommand(line)
+	if err != nil && isConfigSessionLostError(err) && c.exitLostConfigMode() {
+		return fmt.Errorf("%w (configuration session lost; returned to operational mode)", err)
+	}
+	return err
+}
+
+func (c *ctl) dispatchConfigCommand(line string) error {
 	parts := strings.Fields(line)
 	if len(parts) == 0 {
 		return nil
@@ -365,7 +438,7 @@ func (c *ctl) dispatchConfig(line string) error {
 			_, err = c.client.Delete(c.ctx(), &pb.DeleteRequest{Input: input})
 		}
 		if err != nil {
-			return fmt.Errorf("%v", err)
+			return fmt.Errorf("%w", err)
 		}
 		return nil
 
@@ -394,7 +467,7 @@ func (c *ctl) dispatchConfig(line string) error {
 			Input: verb + " " + config.JoinConfigPathTokens(fullPath),
 		})
 		if err != nil {
-			return fmt.Errorf("%v", err)
+			return fmt.Errorf("%w", err)
 		}
 		return nil
 
@@ -419,7 +492,7 @@ func (c *ctl) dispatchConfig(line string) error {
 		input := "annotate " + config.JoinConfigPathTokens(fullPath) + " \"" + cliterm.EscapeAnnotateComment(comment) + "\""
 		_, err := c.client.Set(c.ctx(), &pb.SetRequest{Input: input})
 		if err != nil {
-			return fmt.Errorf("%v", err)
+			return fmt.Errorf("%w", err)
 		}
 		fmt.Println("annotation set")
 		return nil
@@ -444,10 +517,9 @@ func (c *ctl) dispatchConfig(line string) error {
 		fullInput := parts[0] + " " + config.JoinConfigPathTokens(srcParts) + " to " + config.JoinConfigPathTokens(dstParts)
 		_, err := c.client.Set(c.ctx(), &pb.SetRequest{Input: fullInput})
 		if err != nil {
-			return fmt.Errorf("%v", err)
+			return fmt.Errorf("%w", err)
 		}
 		return nil
-
 	case "insert":
 		// #14147: canonical split, as in copy/rename above.
 		elemParts, refTokens, isBefore, ok := config.ParseInsertCommandTokens(line)
@@ -465,7 +537,7 @@ func (c *ctl) dispatchConfig(line string) error {
 		fullInput := "insert " + config.JoinConfigPathTokens(elemParts) + " " + kw + " " + config.JoinConfigPathTokens(refTokens)
 		_, err := c.client.Set(c.ctx(), &pb.SetRequest{Input: fullInput})
 		if err != nil {
-			return fmt.Errorf("%v", err)
+			return fmt.Errorf("%w", err)
 		}
 		return nil
 
@@ -504,7 +576,7 @@ func (c *ctl) dispatchConfig(line string) error {
 		}
 		_, err := c.client.Rollback(c.ctx(), &pb.RollbackRequest{N: n})
 		if err != nil {
-			return fmt.Errorf("%v", err)
+			return fmt.Errorf("%w", err)
 		}
 		fmt.Println("configuration rolled back")
 		return nil
