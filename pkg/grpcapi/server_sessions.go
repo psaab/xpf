@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -24,6 +25,7 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/diagcmd"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/termsafe"
 )
 
 // sessionEgressKey is config.SessionIfaceKey (#16065): the derivation
@@ -1953,11 +1955,12 @@ func (s *Server) clearFilteredSessionsV6Rescan(ctx context.Context, filter *sess
 
 // clearPeerSessions forwards a ClearSessions request to the cluster peer.
 // Uses x-peer-forwarded metadata to prevent infinite recursion. Returns
-// a non-nil error if the peer is unreachable or its clear failed so the
-// caller can report the partial success (#2468) rather than silently
-// leaving the peer holding the sessions. The error names the PEER NODE so
-// the failure_summary is operator-actionable (#3423) — a bare "dial peer"
-// did not say which node still holds uncleared sessions.
+// a non-nil error if the peer is unreachable or its clear failed (either
+// via RPC error or in-band response Failures > 0) so the caller can
+// report the partial success (#2468, #19353) rather than silently
+// leaving the peer holding the sessions. The error names the PEER NODE
+// so the failure_summary is operator-actionable (#3423) — a bare "dial
+// peer" did not say which node still holds uncleared sessions.
 //
 // A standalone node (no cluster manager) has no peer to clear and
 // returns nil — not a failure.
@@ -1996,10 +1999,60 @@ func (s *Server) clearPeerSessions(ctx context.Context, req *pb.ClearSessionsReq
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	ctx = metadata.AppendToOutgoingContext(ctx, "x-peer-forwarded", "1")
-	if _, err := pb.NewBpfrxServiceClient(conn).ClearSessions(ctx, req); err != nil {
+	resp, err := pb.NewBpfrxServiceClient(conn).ClearSessions(ctx, req)
+	if err != nil {
 		return fmt.Errorf("peer node %d ClearSessions: %w", peerID, err)
 	}
+	// #19353: Server.ClearSessions reports partial/dataplane clear failures
+	// in-band via resp.Failures / resp.FailureSummary with err == nil (even
+	// on peer-forwarded calls). Propagate them instead of discarding resp so
+	// remote CLI and REST callers do not mistake a failed peer clear for
+	// cluster-wide success (mirrors pkg/cli/cli_clear.go clearPeerSessions).
+	if resp == nil {
+		return fmt.Errorf("peer node %d ClearSessions: empty response", peerID)
+	}
+	if resp.Failures < 0 {
+		return fmt.Errorf("peer node %d ClearSessions reported invalid failure count %d", peerID, resp.Failures)
+	}
+	if resp.Failures > 0 {
+		if summary := sanitizePeerClearSummary(resp.FailureSummary); summary != "" {
+			return fmt.Errorf("peer node %d ClearSessions reported %d failure(s): %s", peerID, resp.Failures, summary)
+		}
+		return fmt.Errorf("peer node %d ClearSessions reported %d failure(s) (no summary provided)", peerID, resp.Failures)
+	}
 	return nil
+}
+
+// maxPeerClearSummaryBytes bounds a peer's FailureSummary before display
+// sanitization and error formatting (#19353). dialPeer permits up to
+// FabricPeerMaxRecvMsgSize (17 MiB) on the cleartext fabric link; capping
+// before SanitizeForDisplay keeps sanitization strictly O(cap) and prevents
+// an oversized peer summary from bloating or failing the local loopback/REST
+// response (which would drop local Ipv4Cleared/Ipv6Cleared counts).
+const maxPeerClearSummaryBytes = 2048
+
+// sanitizePeerClearSummary trims, bounds on a UTF-8 rune boundary, and
+// terminal-sanitizes a peer ClearSessions FailureSummary before embedding it
+// in the local response (#19353). Returns "" when the trimmed summary is empty.
+func sanitizePeerClearSummary(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	truncated := false
+	if len(s) > maxPeerClearSummaryBytes {
+		truncated = true
+		n := maxPeerClearSummaryBytes
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+	}
+	s = termsafe.SanitizeForDisplay(s)
+	if truncated {
+		return s + "... (truncated)"
+	}
+	return s
 }
 
 // peerNodeIDForMsg returns the cluster peer's node id for operator-facing
