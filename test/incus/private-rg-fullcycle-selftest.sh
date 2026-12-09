@@ -49,19 +49,106 @@ journalctl)
 cli)
 	case " $* " in
 	*"request chassis cluster failover reset redundancy-group"*)
+		# Real Preempt=no behavior: reset clears ONLY local Manual=yes and
+		# never moves rg1_owner back to node0.
+		if [[ "$node" == *fw0 ]]; then
+			echo no >"$S/rg1_manual_n0"
+		elif [[ "$node" == *fw1 ]]; then
+			echo no >"$S/rg1_manual_n1"
+		fi
+		exit 0
+		;;
+	*"request chassis cluster failover redundancy-group 1 node 1"*)
+		echo node1 >"$S/rg1_owner"
+		echo yes >"$S/rg1_manual_n0"
+		echo no >"$S/rg1_manual_n1"
+		echo fw1 >"$S/rg1_grace_on"
+		echo "Manual failover completed for redundancy group 1 (transfer committed)"
+		exit 0
+		;;
+	*"request chassis cluster failover redundancy-group 1 node 0"*)
+		if [[ "$(cat "$S/rg1_owner" 2>/dev/null || echo node0)" == node0 ]]; then
+			echo "Redundancy group 1 is already primary on node 0"
+			exit 0
+		fi
+		echo node0 >"$S/rg1_owner"
+		echo no >"$S/rg1_manual_n0"
+		echo yes >"$S/rg1_manual_n1"
+		echo fw0 >"$S/rg1_grace_on"
+		echo "Manual failover completed for redundancy group 1 (transfer committed)"
 		exit 0
 		;;
 	*"show chassis cluster status"*)
-		cat <<'STATUS'
+		rg1_owner=$(cat "$S/rg1_owner" 2>/dev/null || echo node0)
+		m0=$(cat "$S/rg1_manual_n0" 2>/dev/null || echo no)
+		m1=$(cat "$S/rg1_manual_n1" 2>/dev/null || echo no)
+		grace=$(cat "$S/rg1_grace_on" 2>/dev/null || echo none)
+		if [[ "$rg1_owner" == node1 ]]; then
+			r1_n0=$([[ "$m0" == yes ]] && echo secondary-hold || echo secondary)
+			r1_n1=primary
+		else
+			r1_n0=primary
+			r1_n1=$([[ "$m1" == yes ]] && echo secondary-hold || echo secondary)
+		fi
+		if [[ "$node" == *fw1 ]]; then
+			peer_r1="$r1_n0"
+			if [[ "$rg1_owner" == node1 && "$grace" == fw1 ]]; then
+				peer_r1="secondary-hold (local: transfer-commit grace)"
+			fi
+			cat <<STATUS1
+Cluster ID: 22
+Node name: node1
+
+Node   Priority Status         Preempt  Manual   Monitor-failures
+
+Redundancy group: 0 , Failover count: 0
+node1  100      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+node0  200      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 1
+node1  100      ${r1_n1}       no       ${m1}       None
+  Takeover ready: yes
+  Transfer ready: yes
+node0  200      ${peer_r1}       no       no       None
+
+Redundancy group: 2 , Failover count: 0
+node1  100      secondary      no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+node0  200      primary        no       no       None
+STATUS1
+		else
+			peer_r1="$r1_n1"
+			if [[ "$rg1_owner" == node0 && "$grace" == fw0 ]]; then
+				peer_r1="secondary-hold (local: transfer-commit grace)"
+			fi
+			cat <<STATUS0
 Cluster ID: 22
 Node name: node0
 
 Node   Priority Status         Preempt  Manual   Monitor-failures
 
-Redundancy group: 1 , Failover count: 1
+Redundancy group: 0 , Failover count: 0
 node0  200      primary        no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
 node1  100      secondary      no       no       None
-STATUS
+
+Redundancy group: 1 , Failover count: 1
+node0  200      ${r1_n0}       no       ${m0}       None
+  Takeover ready: yes
+  Transfer ready: yes
+node1  100      ${peer_r1}       no       no       None
+
+Redundancy group: 2 , Failover count: 0
+node0  200      primary        no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+node1  100      secondary      no       no       None
+STATUS0
+		fi
 		exit 0
 		;;
 	esac
@@ -88,7 +175,13 @@ timeout)
 	exit 1
 	;;
 ip)
-	printf 'inet %s/24\ninet %s/24\ninet6 %s/64\n' "$WAN_VIP4" "$LAN_VIP4" "$LAN_VIP6"
+	rg1_owner=$(cat "$S/rg1_owner" 2>/dev/null || echo node0)
+	if [[ "$node" == *fw0 ]]; then
+		[[ "$rg1_owner" == node0 ]] && printf 'inet %s/24\n' "$WAN_VIP4"
+		printf 'inet %s/24\ninet6 %s/64\n' "$LAN_VIP4" "$LAN_VIP6"
+	elif [[ "$node" == *fw1 ]]; then
+		[[ "$rg1_owner" == node1 ]] && printf 'inet %s/24\n' "$WAN_VIP4"
+	fi
 	;;
 esac
 exit 0
@@ -135,6 +228,10 @@ run_case() { # run_case <label> <wanted-rc> [VAR=val...]
 		printf '\n# pre-existing mode-neutral user edit\n' >>"$T/docs/ha-cluster-userspace.conf"
 	fi
 	cp "$T/docs/ha-cluster-userspace.conf" "$S/orig"
+	echo node0 >"$S/rg1_owner"
+	echo no >"$S/rg1_manual_n0"
+	echo no >"$S/rg1_manual_n1"
+	echo none >"$S/rg1_grace_on"
 	if [[ "$label" == sigpipe-* ]]; then
 		(
 			cd "$T" || exit 99
@@ -218,6 +315,13 @@ run_case() { # run_case <label> <wanted-rc> [VAR=val...]
 	if [[ "$label" == success ]]; then
 		[[ "$(sort -u "$S/capture.log" 2>/dev/null | tr '\n' ' ')" == "-i ge-0-0-1 -i ge-0-0-2 " ]] &&
 			ok "$label: captured exactly the LAN+WAN RETH members" || bad "$label: capture targets $(sort -u "$S/capture.log" 2>/dev/null | tr '\n' ' ')"
+	fi
+	if [[ "$(cat "$S/rg1_owner" 2>/dev/null)" == node0 &&
+	      "$(cat "$S/rg1_manual_n0" 2>/dev/null)" == no &&
+	      "$(cat "$S/rg1_manual_n1" 2>/dev/null)" == no ]]; then
+		ok "$label: RG1 restored to node0 with zero Manual=yes holds"
+	else
+		bad "$label: RG1 left dirty (owner=$(cat "$S/rg1_owner" 2>/dev/null) m0=$(cat "$S/rg1_manual_n0" 2>/dev/null) m1=$(cat "$S/rg1_manual_n1" 2>/dev/null))"
 	fi
 }
 

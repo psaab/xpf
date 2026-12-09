@@ -64,9 +64,42 @@ PRIVRG_BASE_MODE=""
 PRIVRG_CONF_TRACKED_CLEAN=0
 PRIVRG_FAILOVER_MOVED=0
 
+# Restore RG1 to node0 (Preempt=no clusters do not auto-preempt back after
+# reset) and verify zero Manual=yes holds remain on both nodes (#18757, #19291).
+privrg_restore_rg1_to_node0() {
+	local failback_out="" failback_rc=0 restore_reason=""
+	# Clear any Manual=yes holds that would block moving RG1 back to node0.
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 1 || true
+	if failback_out=$(timeout -k 3 15 incus exec "$FW0" -- cli -c \
+		'request chassis cluster failover redundancy-group 1 node 0' </dev/null 2>&1); then
+		failback_rc=0
+	else
+		failback_rc=$?
+	fi
+	if [[ $failback_rc -ne 0 ]]; then
+		echo "WARN: manual failover restore: failback to node0 exited ${failback_rc}${failback_out:+: ${failback_out}}" >&2
+	fi
+	local settled=0
+	if restore_reason=$(privrg_wait_all_node0 "$FW0" "$FW1"); then
+		settled=1
+	else
+		echo "WARN: manual failover restore: RG0/1/2 did not return to node0: ${restore_reason}" >&2
+	fi
+	# Clear any Manual=yes hold left by the node0 failback and verify clean.
+	local holds_clean=0
+	if ha_teardown_reset_manual_holds "$FW0" "$FW1" 1; then
+		holds_clean=1
+	fi
+	if [[ $failback_rc -eq 0 && $settled -eq 1 && $holds_clean -eq 1 ]]; then
+		PRIVRG_FAILOVER_MOVED=0
+		return 0
+	fi
+	return 1
+}
+
 privrg_teardown_manual_holds() {
 	[[ "${PRIVRG_FAILOVER_MOVED:-0}" == "1" ]] || return 0
-	ha_teardown_reset_manual_holds "$FW0" "$FW1" 1 || true
+	privrg_restore_rg1_to_node0 || true
 }
 
 privrg_deploy_config() {
@@ -174,8 +207,8 @@ wait_cluster_ready() {
 	local max_wait=30
 	local i=0
 	while [[ $i -lt $max_wait ]]; do
-		if incus exec "$FW0" -- systemctl is-active --quiet xpfd 2>/dev/null &&
-		   incus exec "$FW1" -- systemctl is-active --quiet xpfd 2>/dev/null; then
+		if timeout -k 3 15 incus exec "$FW0" -- systemctl is-active --quiet xpfd </dev/null 2>/dev/null &&
+		   timeout -k 3 15 incus exec "$FW1" -- systemctl is-active --quiet xpfd </dev/null 2>/dev/null; then
 			sleep 5  # Allow election to settle
 			return 0
 		fi
@@ -192,14 +225,14 @@ check_no_vrrp_multicast() {
 	local capture
 	# A no-packet timeout has a tcpdump summary but a non-zero timeout status.
 	# Preserve the summary so a timeout is not mistaken for a capture error.
-	capture=$(incus exec "$FW0" -- timeout 3 tcpdump -c 1 -i "$WAN_CAPTURE_IFACE" vrrp 2>&1 || true)
+	capture=$(timeout -k 3 15 incus exec "$FW0" -- timeout 3 tcpdump -c 1 -i "$WAN_CAPTURE_IFACE" vrrp </dev/null 2>&1 || true)
 	if [[ "$capture" == *"0 packets captured"* ]]; then
 		pass "No VRRP multicast on $WAN_CAPTURE_IFACE (WAN RETH member)"
 	else
 		fail "VRRP multicast detected or capture failed on $WAN_CAPTURE_IFACE (WAN RETH member)"
 	fi
 
-	capture=$(incus exec "$FW0" -- timeout 3 tcpdump -c 1 -i "$LAN_CAPTURE_IFACE" vrrp 2>&1 || true)
+	capture=$(timeout -k 3 15 incus exec "$FW0" -- timeout 3 tcpdump -c 1 -i "$LAN_CAPTURE_IFACE" vrrp </dev/null 2>&1 || true)
 	if [[ "$capture" == *"0 packets captured"* ]]; then
 		pass "No VRRP multicast on $LAN_CAPTURE_IFACE (LAN RETH member)"
 	else
@@ -246,7 +279,7 @@ check_no_vrrp_instances() {
 check_vips_present() {
 	info "Checking VIPs are present..."
 	local addrs
-	addrs=$(incus exec "$FW0" -- ip addr show 2>/dev/null)
+	addrs=$(timeout -k 3 15 incus exec "$FW0" -- ip addr show </dev/null 2>/dev/null)
 
 	if echo "$addrs" | grep -q "$WAN_VIP4"; then
 		pass "WAN VIP ${WAN_VIP4} present"
@@ -269,34 +302,34 @@ check_vips_present() {
 
 check_connectivity() {
 	info "Checking connectivity from LAN host..."
-	if ! incus info "$CLUSTER_LAN_HOST" &>/dev/null 2>&1; then
+	if ! timeout -k 3 15 incus info "$CLUSTER_LAN_HOST" </dev/null &>/dev/null 2>&1; then
 		warn "${CLUSTER_LAN_HOST} not running, skipping connectivity"
 		return
 	fi
 
 	# IPv4 ping to VIP
-	if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$LAN_VIP4" &>/dev/null; then
+	if timeout -k 3 15 incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$LAN_VIP4" </dev/null &>/dev/null; then
 		pass "LAN host → RETH VIP ${LAN_VIP4} ping"
 	else
 		fail "LAN host → RETH VIP ${LAN_VIP4} ping"
 	fi
 
 	# IPv6 ping to VIP
-	if incus exec "$CLUSTER_LAN_HOST" -- ping6 -c 3 -W 2 "$LAN_VIP6" &>/dev/null; then
+	if timeout -k 3 15 incus exec "$CLUSTER_LAN_HOST" -- ping6 -c 3 -W 2 "$LAN_VIP6" </dev/null &>/dev/null; then
 		pass "LAN host → RETH VIP IPv6 ping"
 	else
 		fail "LAN host → RETH VIP IPv6 ping"
 	fi
 
 	# IPv4 cross-zone
-	if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$WAN_GW4" &>/dev/null; then
+	if timeout -k 3 15 incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$WAN_GW4" </dev/null &>/dev/null; then
 		pass "LAN host → WAN gateway cross-zone"
 	else
 		fail "LAN host → WAN gateway cross-zone"
 	fi
 
 	# Internet
-	if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 3 1.1.1.1 &>/dev/null; then
+	if timeout -k 3 15 incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 3 1.1.1.1 </dev/null &>/dev/null; then
 		pass "LAN host → internet (1.1.1.1)"
 	else
 		fail "LAN host → internet (1.1.1.1)"
@@ -305,22 +338,65 @@ check_connectivity() {
 
 check_manual_failover() {
 	info "Testing manual failover..."
-	# Failover RG1 to node1
-	PRIVRG_FAILOVER_MOVED=1
-	incus exec "$FW0" -- bash -c "echo 'request chassis cluster failover redundancy-group 1 node 1' | xpfd cli" &>/dev/null 2>&1 || true
-	sleep 3
 
-	# Check VIPs moved to fw1
-	local fw1_addrs
-	fw1_addrs=$(incus exec "$FW1" -- ip addr show 2>/dev/null)
-	if echo "$fw1_addrs" | grep -q "$WAN_VIP4"; then
+	# Clear any pre-existing RG1 manual holds on both nodes before requesting
+	# failover; a stale per-node Manual=yes pin on fw1 causes failover refusal
+	# (#7770, #19291).
+	if ! ha_teardown_reset_manual_holds "$FW0" "$FW1" 1; then
+		fail "Manual failover: could not clear pre-existing RG1 manual holds on both nodes"
+		return
+	fi
+
+	# Verify clean all-node0 baseline ownership on BOTH nodes before moving RG1
+	# so we never silently run a split test starting from an already-split state.
+	local baseline_reason=""
+	if ! baseline_reason=$(privrg_wait_all_node0 "$FW0" "$FW1"); then
+		fail "Manual failover: baseline ownership is not all-node0 before failover (expected RG0=node0, RG1=node0, RG2=node0): ${baseline_reason}"
+		return
+	fi
+
+	# Failover RG1 to node1 via the standalone `cli` binary (never `xpfd cli`).
+	PRIVRG_FAILOVER_MOVED=1
+	local failover_out="" failover_rc=0
+	if failover_out=$(timeout -k 3 15 incus exec "$FW0" -- cli -c \
+		'request chassis cluster failover redundancy-group 1 node 1' </dev/null 2>&1); then
+		failover_rc=0
+	else
+		failover_rc=$?
+	fi
+	if [[ $failover_rc -ne 0 ]]; then
+		fail "Manual failover: failover command exited ${failover_rc}${failover_out:+: ${failover_out}}"
+		privrg_restore_rg1_to_node0 || true
+		return
+	fi
+	if [[ -n "${failover_out//[[:space:]]/}" ]]; then
+		info "Manual failover request output: ${failover_out}"
+	fi
+
+	# Verify actual split-RG ownership on BOTH nodes (RG0=node0, RG1=node1,
+	# RG2=node0) BEFORE running VIP, connectivity, or #7770 split-RG probes.
+	# Never run split probes against an unsplit cluster (#19291).
+	local split_reason=""
+	if split_reason=$(privrg_wait_split_rg "$FW0" "$FW1"); then
+		pass "Manual failover: split RG ownership verified on both nodes (RG0=node0, RG1=node1, RG2=node0)"
+	else
+		fail "Manual failover: split RG state did not form (expected RG0=node0, RG1=node1, RG2=node0): ${split_reason}"
+		privrg_restore_rg1_to_node0 || true
+		return
+	fi
+
+	# Check WAN VIP moved to fw1 and is no longer present on fw0.
+	local vip_reason=""
+	if vip_reason=$(privrg_wait_vip_moved "$FW0" "$FW1" "$WAN_VIP4"); then
 		pass "Manual failover: VIP moved to fw1"
 	else
-		fail "Manual failover: VIP not on fw1"
+		fail "Manual failover: VIP not on fw1 (${vip_reason})"
+		privrg_restore_rg1_to_node0 || true
+		return
 	fi
 
 	# Check connectivity still works
-	if incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$WAN_GW4" &>/dev/null 2>&1; then
+	if timeout -k 3 15 incus exec "$CLUSTER_LAN_HOST" -- ping -c 3 -W 2 "$WAN_GW4" </dev/null &>/dev/null 2>&1; then
 		pass "Manual failover: connectivity preserved"
 	else
 		fail "Manual failover: connectivity lost"
@@ -349,7 +425,7 @@ check_manual_failover() {
 	# every other placement in this script is lossless.
 	local newflow_lost=0 i
 	for i in 1 2 3; do
-		if ! incus exec "$CLUSTER_LAN_HOST" -- ping -c 1 -W 2 "$WAN_GW4" &>/dev/null 2>&1; then
+		if ! timeout -k 3 15 incus exec "$CLUSTER_LAN_HOST" -- ping -c 1 -W 2 "$WAN_GW4" </dev/null &>/dev/null 2>&1; then
 			newflow_lost=$((newflow_lost + 1))
 		fi
 	done
@@ -359,8 +435,13 @@ check_manual_failover() {
 		fail "Manual failover: $newflow_lost of 3 new flows lost their FIRST packet across the held RG split (#7770 — the LAN-owning node has no session for a flow the peer adjudicated, so the peer's return hits the wan->lan default deny)"
 	fi
 
-	# Reset failover on both nodes and verify no Manual=yes remains (#18757).
-	ha_teardown_reset_manual_holds "$FW0" "$FW1" 1 || true
+	# Restore RG1 to node0 (Preempt=no means reset alone leaves RG1 on node1)
+	# and verify zero Manual=yes holds remain on both nodes (#18757, #19291).
+	if privrg_restore_rg1_to_node0; then
+		pass "Manual failover: RG1 restored to node0 and manual holds cleared"
+	else
+		fail "Manual failover: failed to restore RG1 to node0 or clear manual holds"
+	fi
 	sleep 5
 }
 
