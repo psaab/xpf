@@ -966,6 +966,25 @@ fn flush_session_deltas_inner(
             event_stream_out_of_sync = true;
             continue;
         }
+        // #19318: harvest any residual sibling-worker counters / TCP flags
+        // BEFORE local close retirement or sibling delete fan-out (e.g., a
+        // stray reply accounted between Close enqueue and flush, or a Close
+        // flushed directly against shared indexes). The owning SessionTable's
+        // Close harvest already removed the incarnation in the common case, so
+        // this is an O(1) empty no-op with zero double-counting.
+        let residual_sibling_counters = if delta.kind == SessionDeltaKind::Close
+            && scoped_id != 0
+            && shared_owner_rg_indexes.session_counters.has_any()
+        {
+            shared_owner_rg_indexes.session_counters.harvest_and_remove(
+                &delta.key,
+                scoped_id,
+                0,
+                None,
+            )
+        } else {
+            crate::session::SiblingCounterSnapshot::default()
+        };
         // A MissingNeighborSeed's local Close is telemetry-only. Its expiry
         // path already reaps local BPF/conntrack state and retires its local
         // shared publication; running ordinary teardown here would derive a
@@ -1238,11 +1257,16 @@ fn flush_session_deltas_inner(
         // closes to conditional deletes; emitting bare would kill the
         // survivor's peer row.
         let emit_owned: SessionDelta;
-        let delta: &SessionDelta = if stale && scoped_id != delta.session_id {
-            emit_owned = SessionDelta {
-                session_id: scoped_id,
-                ..delta.clone()
-            };
+        let delta: &SessionDelta = if (stale && scoped_id != delta.session_id)
+            || !residual_sibling_counters.is_empty()
+        {
+            let mut owned = delta.clone();
+            if stale && scoped_id != owned.session_id {
+                owned.session_id = scoped_id;
+            }
+            residual_sibling_counters.merge_into_counters(&mut owned.counters);
+            owned.observed_tcp_flags |= residual_sibling_counters.observed_tcp_flags;
+            emit_owned = owned;
             &emit_owned
         } else {
             delta
@@ -1810,3 +1834,7 @@ fn session_delta_event(kind: SessionDeltaKind) -> &'static str {
 #[cfg(test)]
 #[path = "session_delta_rt_flow_ingress_19319_tests.rs"]
 mod rt_flow_ingress_19319_tests;
+
+#[cfg(test)]
+#[path = "session_delta_rt_flow_counters_19318_tests.rs"]
+mod rt_flow_counters_19318_tests;

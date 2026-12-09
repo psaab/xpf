@@ -433,6 +433,12 @@ pub(crate) fn worker_loop(
     sessions.set_live_served_registry(std::sync::Arc::clone(
         &shared_owner_rg_indexes.live_served_clocks,
     ));
+    // #19318: share the node's sharded sibling counter registry so reply-side
+    // packet/byte volume and responder TCP flags accounted on sibling replicas
+    // are harvested onto the authoring worker's Close delta / RT_FLOW record.
+    sessions.set_shared_counter_registry(std::sync::Arc::clone(
+        &shared_owner_rg_indexes.session_counters,
+    ));
     // #5143: STARTUP READINESS report. The in-thread XSK/UMEM binds are now
     // done — `bindings` holds ONLY the planned bindings that actually bound
     // (setup's Err arm records a bind failure by leaving the failed binding

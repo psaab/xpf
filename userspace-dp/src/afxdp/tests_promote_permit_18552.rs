@@ -521,6 +521,10 @@ fn seeded_fixture_with(
         cluster_synced: true,
         timeout_secs: 300,
         state: crate::afxdp::bpf_map::SESS_STATE_ESTABLISHED,
+        fwd_packets: 0,
+        fwd_bytes: 0,
+        rev_packets: 0,
+        rev_bytes: 0,
         result: Some(ConntrackPublishResult::Written),
     });
     clear_session_map_writes();

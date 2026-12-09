@@ -256,6 +256,12 @@ mod live_served;
 pub(crate) use live_served::{LiveServedRegistry, LiveServedSlot};
 #[cfg(test)]
 pub(crate) use live_served::LIVE_SERVED_THROTTLE_NS;
+// #19318: single-writer per-worker atomic sibling counter registry for exact
+// cross-worker RT_FLOW SESSION_CLOSE volume and TCP-flag harvest.
+mod sibling_counters;
+pub(crate) use sibling_counters::{SessionCounterRegistry, SiblingCounterSnapshot};
+#[cfg(test)]
+pub(crate) use sibling_counters::worker_counter_slot_layout_for_test;
 pub(crate) mod pptp;
 pub(crate) mod pptp_control;
 // #7188: `WireDiscriminator` is exported alongside the class enum because the
@@ -2657,6 +2663,10 @@ struct ProbeUndo {
     /// applied on admission in `emit_probe_hit_state_update` and discarded on
     /// `rollback_dropped_probe_hit`.
     deferred_live_served: Option<(usize, u64, u64)>,
+    /// #19318: deferred sibling-counter sync `(handle, is_reverse, len, tcp_flags)`
+    /// withheld until TX admission succeeds in `emit_probe_hit_state_update`,
+    /// so a rolled-back drop never pollutes shared close counters.
+    deferred_counter_sync: Option<(usize, bool, u64, u8)>,
 }
 
 impl ProbeUndo {
@@ -2701,6 +2711,7 @@ struct ProbeCostProbes {
 impl Drop for SessionTable {
     fn drop(&mut self) {
         self.punt_seeds.retire_table(self.punt_seed_table_token);
+        self.detach_all_sibling_counter_slots();
     }
 }
 
@@ -3258,6 +3269,18 @@ pub(crate) struct SessionTable {
     /// admission indexes directly by handle with zero `SessionKey` hashes and
     /// zero locks.
     live_served_slots: Vec<Option<LiveServedSlot>>,
+    /// #19318: process-unique identifier for this table in `shared_counters`.
+    counter_table_id: u64,
+    /// #19318: node-wide sharded sibling-counter registry attached at worker
+    /// startup (`set_shared_counter_registry`) so cross-worker reply volume and
+    /// responder TCP flags survive onto the authoring worker's Close delta.
+    shared_counters: Option<std::sync::Arc<SessionCounterRegistry>>,
+    /// #19318: worker-private paged allocator of single-writer atomic counter
+    /// slots (zero cross-core false sharing, zero per-packet heap allocations).
+    worker_counter_pages: sibling_counters::WorkerCounterPages,
+    /// #19318: slab-handle-indexed sidecar tracking attached sibling counter
+    /// slots without growing `SessionEntry` (pinned at 648 B by `#18722`).
+    sibling_counter_slots: Vec<Option<sibling_counters::LocalCounterSlot>>,
     /// #19063 cell seam: shared-row reads made by the restore fence.
     #[cfg(test)]
     promote_fence_shared_reads: u64,
@@ -3495,6 +3518,10 @@ impl SessionTable {
             promote_fence_holds: HashMap::with_hasher(state),
             live_served_registry: None,
             live_served_slots: Vec::new(),
+            counter_table_id: sibling_counters::next_counter_table_id(),
+            shared_counters: None,
+            worker_counter_pages: sibling_counters::WorkerCounterPages::default(),
+            sibling_counter_slots: Vec::new(),
             #[cfg(test)]
             promote_fence_shared_reads: 0,
             // #4915: monotonic session-id counter starts at 1 (0 = "unknown"
@@ -3710,6 +3737,260 @@ impl SessionTable {
         {
             slot.note_packet(now_ns);
         }
+    }
+
+    /// #19318: share the node's cross-worker sibling counter registry with this
+    /// table. Called once at worker startup (`worker_loop`).
+    pub(crate) fn set_shared_counter_registry(
+        &mut self,
+        registry: std::sync::Arc<SessionCounterRegistry>,
+    ) {
+        self.detach_all_sibling_counter_slots();
+        self.shared_counters = Some(registry);
+    }
+
+    /// #19318: attach the node's sibling counter registry if not yet connected
+    /// (mirrors `ensure_live_served_registry` for promote/prewarm fixtures).
+    pub(crate) fn ensure_shared_counter_registry(
+        &mut self,
+        registry: std::sync::Arc<SessionCounterRegistry>,
+    ) {
+        if self.shared_counters.is_none() {
+            self.shared_counters = Some(registry);
+        }
+    }
+
+    fn detach_all_sibling_counter_slots(&mut self) {
+        let Some(registry) = self.shared_counters.as_ref() else {
+            return;
+        };
+        for (handle, slot_opt) in self.sibling_counter_slots.iter_mut().enumerate() {
+            if let Some(slot) = slot_opt.take() {
+                registry.detach_slot(
+                    &slot.forward_key,
+                    slot.session_id,
+                    self.counter_table_id,
+                    handle,
+                );
+                self.worker_counter_pages
+                    .free_slot(slot.page_idx, slot.slot_offset);
+            }
+        }
+    }
+
+    fn clear_sibling_counter_slot_for_handle(&mut self, handle: usize, retire: bool) {
+        let Some(slot) = self
+            .sibling_counter_slots
+            .get_mut(handle)
+            .and_then(Option::take)
+        else {
+            return;
+        };
+        if let Some(registry) = self.shared_counters.as_ref() {
+            if retire {
+                registry.retire_slot(
+                    &slot.forward_key,
+                    slot.session_id,
+                    self.counter_table_id,
+                    handle,
+                    SiblingCounterSnapshot {
+                        counters: slot.local_counters,
+                        observed_tcp_flags: slot.local_tcp_flags,
+                    },
+                );
+            } else {
+                registry.detach_slot(
+                    &slot.forward_key,
+                    slot.session_id,
+                    self.counter_table_id,
+                    handle,
+                );
+            }
+        }
+        self.worker_counter_pages
+            .free_slot(slot.page_idx, slot.slot_offset);
+    }
+
+    /// #19318: detach a demoted entry's live sibling counter slot and discard
+    /// any pre-demotion incarnation record on forward keys so standby tables
+    /// never leak retired entries and failback never double-counts against
+    /// peer-synced baselines.
+    pub(super) fn discard_sibling_counters_for_demoted_key(
+        &mut self,
+        key: &SessionKey,
+        is_reverse: bool,
+        session_id: u64,
+    ) {
+        if let Some(handle) = self.handle_for_key(key) {
+            self.clear_sibling_counter_slot_for_handle(handle as usize, false);
+        }
+        if !is_reverse
+            && session_id != 0
+            && let Some(registry) = self.shared_counters.as_ref()
+        {
+            registry.remove_incarnation(key, session_id);
+        }
+    }
+
+    #[inline]
+    fn note_sibling_packet_for_handle(
+        &mut self,
+        handle: usize,
+        is_reverse: bool,
+        len: u64,
+        tcp_flags: u8,
+    ) {
+        if self.shared_counters.is_none() {
+            return;
+        }
+        if let Some(Some(slot)) = self.sibling_counter_slots.get_mut(handle) {
+            slot.local_counters.account(is_reverse, len);
+            slot.local_tcp_flags |= tcp_flags;
+            self.worker_counter_pages.store_slot(
+                slot.page_idx,
+                slot.slot_offset,
+                is_reverse,
+                &slot.local_counters,
+                slot.local_tcp_flags,
+            );
+            return;
+        }
+        self.attach_and_note_sibling_packet_cold(handle, is_reverse, len, tcp_flags);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_and_note_sibling_packet_cold(
+        &mut self,
+        handle: usize,
+        is_reverse: bool,
+        len: u64,
+        tcp_flags: u8,
+    ) {
+        let Some(registry) = self.shared_counters.as_ref() else {
+            return;
+        };
+        let Some(record) = self.entries.get(handle) else {
+            return;
+        };
+        if record.entry.session_id == 0
+            || record.entry.origin.is_local_tun_origin()
+            || record.entry.origin == SessionOrigin::FabricPuntSeed
+            || !(record.entry.origin.is_peer_synced()
+                || record.entry.origin == SessionOrigin::SharedPromote)
+        {
+            return;
+        }
+        let session_id = record.entry.session_id;
+        let forward_key = if record.entry.metadata.is_reverse {
+            reverse_session_key(&record.key, record.entry.decision.nat)
+        } else {
+            record.key.clone()
+        };
+        let (page_idx, slot_offset, page) = self.worker_counter_pages.alloc_slot();
+        let mut local_counters = SessionCounters::default();
+        local_counters.account(is_reverse, len);
+        // Write Packet #1 BEFORE publishing `page` into the shard map so a
+        // concurrent closer under the shard lock always sees Packet #1.
+        self.worker_counter_pages.store_slot(
+            page_idx,
+            slot_offset,
+            is_reverse,
+            &local_counters,
+            tcp_flags,
+        );
+        registry.register_slot(
+            forward_key.clone(),
+            session_id,
+            self.counter_table_id,
+            handle,
+            page,
+            slot_offset,
+        );
+        if handle >= self.sibling_counter_slots.len() {
+            self.sibling_counter_slots.resize_with(handle + 1, || None);
+        }
+        self.sibling_counter_slots[handle] = Some(sibling_counters::LocalCounterSlot {
+            forward_key,
+            session_id,
+            page_idx,
+            slot_offset,
+            local_counters,
+            local_tcp_flags: tcp_flags,
+        });
+    }
+
+    /// #19318: harvest and remove all sibling-worker counters and responder
+    /// TCP flags for `(forward_key, session_id)` at close time, excluding only
+    /// `exclude_handle` on this table (so a separate reverse-only fallback
+    /// handle on the same table is never order-dependently skipped).
+    pub(crate) fn harvest_sibling_counters_excluding_handle(
+        &self,
+        forward_key: &SessionKey,
+        session_id: u64,
+        exclude_handle: Option<usize>,
+    ) -> SiblingCounterSnapshot {
+        let Some(registry) = self.shared_counters.as_ref() else {
+            return SiblingCounterSnapshot::default();
+        };
+        registry.harvest_and_remove(
+            forward_key,
+            session_id,
+            self.counter_table_id,
+            exclude_handle,
+        )
+    }
+
+    /// #19318: direct handle/id non-destructive merge of local + sibling
+    /// counters for periodic BPF conntrack refresh (zero extra `key_to_handle`
+    /// hash lookup; called only after verifying `value.session_id` matches).
+    pub(crate) fn merged_counters_for_handle_and_id(
+        &self,
+        forward_key: &SessionKey,
+        handle: usize,
+        session_id: u64,
+        local: SessionCounters,
+    ) -> SessionCounters {
+        let Some(registry) = self.shared_counters.as_ref() else {
+            return local;
+        };
+        if session_id == 0 || !registry.has_any() {
+            return local;
+        }
+        let sibling = registry.snapshot_siblings(
+            forward_key,
+            session_id,
+            self.counter_table_id,
+            Some(handle),
+        );
+        let mut merged = local;
+        sibling.merge_into_counters(&mut merged);
+        merged
+    }
+
+    /// #19318: non-destructive read of local + sibling counters for a live
+    /// forward key.
+    #[cfg(test)]
+    pub(crate) fn merged_counters_for_live_key(
+        &self,
+        forward_key: &SessionKey,
+        local: SessionCounters,
+    ) -> SessionCounters {
+        let Some(&handle) = self.key_to_handle.get(forward_key) else {
+            return local;
+        };
+        let Some(record) = self.entries.get(handle as usize) else {
+            return local;
+        };
+        if record.entry.metadata.is_reverse || record.entry.session_id == 0 {
+            return local;
+        }
+        self.merged_counters_for_handle_and_id(
+            forward_key,
+            handle as usize,
+            record.entry.session_id,
+            local,
+        )
     }
 
     /// #18562: a directory row is a snapshot taken at insert. Every in-place
@@ -5111,6 +5392,13 @@ impl SessionTable {
         } else {
             self.clear_live_served_slot(raw);
         }
+        if let Some(slot) = self.sibling_counter_slots.get_mut(raw) {
+            debug_assert!(
+                slot.is_none(),
+                "insert_record observed uncleaned sibling counter slot at handle {raw}"
+            );
+            *slot = None;
+        }
         raw
     }
 
@@ -6070,9 +6358,13 @@ impl SessionTable {
                 [] => return,
                 [only] if only.canonical_key == *key => {
                     let deferred_live = only.deferred_live_served;
+                    let deferred_counter = only.deferred_counter_sync;
                     self.pending_probe_undo.clear();
                     if let Some((handle, session_id, now_ns)) = deferred_live {
                         self.note_live_served_handle(handle, session_id, now_ns);
+                    }
+                    if let Some((handle, is_reverse, len, tcp_flags)) = deferred_counter {
+                        self.note_sibling_packet_for_handle(handle, is_reverse, len, tcp_flags);
                     }
                     return;
                 }
@@ -6091,10 +6383,14 @@ impl SessionTable {
             .map(|record| record.key.clone())
             .unwrap_or_else(|| key.clone());
         let mut admitted_live: Option<(usize, u64, u64)> = None;
+        let mut admitted_counter: Option<(usize, bool, u64, u8)> = None;
         self.pending_probe_undo.retain(|u| {
             if u.canonical_key == canonical {
                 if u.deferred_live_served.is_some() {
                     admitted_live = u.deferred_live_served;
+                }
+                if u.deferred_counter_sync.is_some() {
+                    admitted_counter = u.deferred_counter_sync;
                 }
                 false
             } else {
@@ -6103,6 +6399,9 @@ impl SessionTable {
         });
         if let Some((handle, session_id, now_ns)) = admitted_live {
             self.note_live_served_handle(handle, session_id, now_ns);
+        }
+        if let Some((handle, is_reverse, len, tcp_flags)) = admitted_counter {
+            self.note_sibling_packet_for_handle(handle, is_reverse, len, tcp_flags);
         }
         // Round-3: an intervening admitted flow must not discard another
         // flow's deferred transition. Only consume the pending record when
@@ -6361,6 +6660,7 @@ impl SessionTable {
         let mut probe_undo: Option<ProbeUndo> = None;
         let mut live_served_target: Option<(usize, u64)> = None;
         let mut probed_reverse_live: Option<(usize, u64)> = None;
+        let mut sibling_counter_target: Option<(usize, bool)> = None;
         let packet_is_rst = matches!(key.protocol, PROTO_TCP) && has_rst(tcp_flags);
         let ((probed_is_reverse, probed_nat), ack_validation_candidate) =
             match self.record_by_key_mut_with_handle(key) {
@@ -6392,6 +6692,7 @@ impl SessionTable {
                         shed: None,
                         stamp_snapshots: [None, None],
                         deferred_live_served: None,
+                        deferred_counter_sync: None,
                     });
                 }
                 let entry_non_terminal =
@@ -6494,6 +6795,9 @@ impl SessionTable {
                     entry.counters.account(false, len);
                     entry.observed_tos = dscp << 2;
                     entry.observed_tcp_flags |= tcp_flags;
+                    if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+                        sibling_counter_target = Some((probed_handle, false));
+                    }
                 } else {
                     reverse_fold = Some((record.key.clone(), entry.decision.nat));
                 }
@@ -6819,6 +7123,9 @@ impl SessionTable {
                 let entry = &mut record.entry;
                 entry.counters.account(true, len);
                 entry.observed_tcp_flags |= tcp_flags;
+                if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+                    sibling_counter_target = Some((fwd_handle, true));
+                }
                 // #19211: this reverse cache hit already holds `&mut forward`
                 // for counter folding (zero extra lookup). Mirror its ACK into
                 // `forward.tcp_peer_rcv_nxt` high-water (captured in
@@ -6848,9 +7155,13 @@ impl SessionTable {
                 }
                 let wire = entry.tcp_handshake_state_wire(fwd_key.protocol);
                 stamped = Some((fwd_key.clone(), wire, entry.counters.rev_packets));
-            } else if let Some(entry) = self.entry_by_key_mut(key) {
+            } else if let Some((rev_handle, record)) = self.record_by_key_mut_with_handle(key) {
+                let entry = &mut record.entry;
                 entry.counters.account(true, len);
                 entry.observed_tcp_flags |= tcp_flags;
+                if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+                    sibling_counter_target = Some((rev_handle, true));
+                }
                 live_served_target = probed_reverse_live;
             }
             if let Some((forward_key, wire, rev)) = stamped {
@@ -6865,14 +7176,21 @@ impl SessionTable {
         if let Some(mut undo) = probe_undo {
             undo.deferred_live_served =
                 live_served_target.map(|(handle, session_id)| (handle, session_id, now_ns));
+            undo.deferred_counter_sync =
+                sibling_counter_target.map(|(handle, is_reverse)| (handle, is_reverse, len, tcp_flags));
             self.pending_probe_undo
                 .retain(|u| u.canonical_key != undo.canonical_key);
             if self.pending_probe_undo.len() >= 64 {
                 self.pending_probe_undo.remove(0);
             }
             self.pending_probe_undo.push(undo);
-        } else if let Some((handle, session_id)) = live_served_target {
-            self.note_live_served_handle(handle, session_id, now_ns);
+        } else {
+            if let Some((handle, session_id)) = live_served_target {
+                self.note_live_served_handle(handle, session_id, now_ns);
+            }
+            if let Some((handle, is_reverse)) = sibling_counter_target {
+                self.note_sibling_packet_for_handle(handle, is_reverse, len, tcp_flags);
+            }
         }
         ProbeHitVerdict::Live
     }
@@ -7219,6 +7537,8 @@ impl SessionTable {
                     record.entry.observed_tos = dscp << 2;
                     record.entry.observed_tcp_flags |= tcp_flags;
                     let live_session_id = non_terminal.then_some(record.entry.session_id);
+                    let sibling_counter_eligible = record.entry.origin.is_peer_synced()
+                        || record.entry.origin == SessionOrigin::SharedPromote;
                     // #16223: an admitted forward hit on a promoted pair
                     // restamps the node-level served evidence so sibling
                     // replica tables / GC consult live serving counters.
@@ -7227,6 +7547,9 @@ impl SessionTable {
                     let forward_key = record.key.clone();
                     if let Some(session_id) = live_session_id {
                         self.note_live_served_handle(probed_handle, session_id, packet_seen_ns);
+                    }
+                    if sibling_counter_eligible {
+                        self.note_sibling_packet_for_handle(probed_handle, false, len, tcp_flags);
                     }
                     if rev > 0 {
                         self.note_node_served_handshake(&forward_key, wire, rev);
@@ -7248,11 +7571,15 @@ impl SessionTable {
         let fwd_key = reverse_session_key(&record_key, nat);
         let mut stamped: Option<(SessionKey, u8, u64)> = None;
         let mut live_served_target: Option<(usize, u64)> = None;
+        let mut sibling_counter_target: Option<usize> = None;
         let mut first_non_tcp_reply_forward_key: Option<SessionKey> = None;
         if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle(&fwd_key) {
             let entry = &mut record.entry;
             let was_unreplied = entry.counters.rev_packets == 0;
             entry.counters.account(true, len);
+            if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+                sibling_counter_target = Some(fwd_handle);
+            }
             if was_unreplied && fwd_key.protocol != PROTO_TCP {
                 first_non_tcp_reply_forward_key = Some(fwd_key.clone());
             }
@@ -7279,12 +7606,16 @@ impl SessionTable {
             }
             let wire = entry.tcp_handshake_state_wire(fwd_key.protocol);
             stamped = Some((fwd_key.clone(), wire, entry.counters.rev_packets));
-        } else if let Some(entry) = self.entry_by_key_mut(key) {
+        } else if let Some((rev_handle, record)) = self.record_by_key_mut_with_handle(key) {
             // Forward entry already gone (independent expiry) or absent under
             // asymmetric RSS — fall back to the reverse entry so the count and
             // the one-shot non-TCP `NEW -> ESTABLISHED` edge are not dropped.
+            let entry = &mut record.entry;
             let was_unreplied = entry.counters.rev_packets == 0;
             entry.counters.account(true, len);
+            if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+                sibling_counter_target = Some(rev_handle);
+            }
             if was_unreplied && fwd_key.protocol != PROTO_TCP {
                 first_non_tcp_reply_forward_key = Some(fwd_key.clone());
             }
@@ -7293,6 +7624,9 @@ impl SessionTable {
         }
         if let Some((handle, session_id)) = live_served_target {
             self.note_live_served_handle(handle, session_id, packet_seen_ns);
+        }
+        if let Some(handle) = sibling_counter_target {
+            self.note_sibling_packet_for_handle(handle, true, len, tcp_flags);
         }
         if let Some((forward_key, wire, rev)) = stamped {
             self.note_node_served_handshake(&forward_key, wire, rev);
@@ -8300,6 +8634,28 @@ impl SessionTable {
         if reindex {
             self.remove_forward_nat_index_parts(key, handle, old_nat, old_is_reverse);
             remove_owner_rg_index_entry(&mut self.owner_rg_sessions, old_owner_rg, handle);
+        }
+        // #19318: if an in-place refresh reindexes NAT/direction (which can
+        // change a reverse entry's derived `forward_key`) or transitions
+        // `origin` out of the sibling-counter-eligible set
+        // (`is_peer_synced() || SharedPromote`), clear any attached slot on
+        // this handle so stale metadata never lingers and future eligible hits
+        // re-attach under the updated identity. Leaving the eligible set
+        // detaches (never retires, since this handle now owns its counters);
+        // an eligible NAT/direction reindex retires only replica/reverse slots
+        // (never `SharedPromote` forward) so pre-reindex counts are preserved.
+        let new_origin = match &policy {
+            RefreshPolicy::Update { origin, .. } => *origin,
+            RefreshPolicy::HaTransition => old_origin,
+        };
+        let new_counter_eligible = !new_origin.is_local_tun_origin()
+            && new_origin != SessionOrigin::FabricPuntSeed
+            && (new_origin.is_peer_synced() || new_origin == SessionOrigin::SharedPromote);
+        if reply_alias_reindex || !new_counter_eligible {
+            let retire_old = reply_alias_reindex
+                && new_counter_eligible
+                && (old_is_reverse || old_origin.is_peer_synced());
+            self.clear_sibling_counter_slot_for_handle(handle as usize, retire_old);
         }
 
         // Common identity rewrite (#17083): both callers replace the
@@ -9735,6 +10091,26 @@ impl SessionTable {
     /// push time by the worker loop via
     /// `ExpiredSession::in_export_window`.
     fn remove_entry(&mut self, key: &SessionKey, kind: RemovalKind) -> Option<SessionEntry> {
+        let retire_sibling_counters = matches!(kind, RemovalKind::Replace | RemovalKind::Transfer);
+        self.remove_entry_with_counter_disposition(key, kind, retire_sibling_counters)
+    }
+
+    fn remove_entry_with_counter_disposition(
+        &mut self,
+        key: &SessionKey,
+        kind: RemovalKind,
+        retire_sibling_counters: bool,
+    ) -> Option<SessionEntry> {
+        self.remove_entry_with_handle_and_counter_disposition(key, kind, retire_sibling_counters)
+            .map(|(_, entry)| entry)
+    }
+
+    fn remove_entry_with_handle_and_counter_disposition(
+        &mut self,
+        key: &SessionKey,
+        kind: RemovalKind,
+        retire_sibling_counters: bool,
+    ) -> Option<(usize, SessionEntry)> {
         self.leak_incarnations.remove(key);
         // #16223: node-served evidence dies with its forward session so
         // a reincarnated tuple cannot inherit a promoted stamp. Quiet
@@ -9817,6 +10193,15 @@ impl SessionTable {
         }
         // Only AFTER all indices are clean, return slot to slab.
         self.clear_live_served_slot(handle as usize);
+        // #19318: retire or detach any attached sibling counter slot BEFORE
+        // returning its backing page slot to this worker's free-list. Only
+        // reverse or peer-synced rows ever fold into `retired` — a forward
+        // `SharedPromote` row always detaches (never folds into `retired` on
+        // `Replace`/`Transfer` or `Terminal`, preventing failback double-count
+        // and standby retired-slot leaks).
+        let fold_into_retired =
+            retire_sibling_counters && (removed_is_reverse || removed_origin.is_peer_synced());
+        self.clear_sibling_counter_slot_for_handle(handle as usize, fold_into_retired);
         let record = self.entries.remove(handle as usize);
         // #2134/#3122/#10310/#10985: decrement the matching zone/IP count
         // for a removed counted session (success path ONLY — the two early
@@ -9869,7 +10254,7 @@ impl SessionTable {
                 }
             }
         }
-        Some(record.entry)
+        Some((handle as usize, record.entry))
     }
 
     /// #964 Step 1: re-insert an entry that was just `remove_entry`'d.

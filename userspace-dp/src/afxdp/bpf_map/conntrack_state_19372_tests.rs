@@ -673,22 +673,6 @@ fn conntrack_state_restamp_and_refresh_advance_monotonically_19372() {
         ),
     ] {
         clear_conntrack_rows_for_test();
-        assert_eq!(
-            publish_bpf_conntrack_entry(
-                v4_fd,
-                v6_fd,
-                &key,
-                decision,
-                &meta,
-                0,
-                0,
-                193721,
-                60,
-                SessionOrigin::ForwardFlow,
-                SESS_STATE_NEW,
-            ),
-            ConntrackPublishResult::Written
-        );
         let mut table = SessionTable::new();
         let rev = reverse_session_key(&key, decision.nat);
         assert!(table.install_with_protocol_with_origin(
@@ -709,6 +693,22 @@ fn conntrack_state_restamp_and_refresh_advance_monotonically_19372() {
             PROTO_UDP,
             0,
         ));
+        assert_eq!(
+            publish_bpf_conntrack_entry(
+                v4_fd,
+                v6_fd,
+                &key,
+                decision,
+                &meta,
+                0,
+                0,
+                table.session_id_for(&key),
+                60,
+                SessionOrigin::ForwardFlow,
+                SESS_STATE_NEW,
+            ),
+            ConntrackPublishResult::Written
+        );
         let _ = table.account_packet_at(&rev, 64, 0, 0, 1_500_000_000);
         let _ =
             refresh_bpf_conntrack_last_seen(v4_fd, v6_fd, &table, &policy, 2_000_000_000, 0, 4096);
@@ -819,16 +819,28 @@ fn superseded_state_restamp_and_refresh_preserve_live_close_timeout_19372() {
             "superseded ESTABLISHED restamp must not clobber CLOSED 2s timeout to 1800s"
         );
 
-        // Sibling worker ct-slice refresh holding stale FIN_WAIT (30s) must keep CLOSED / 2s.
+        // Sibling worker ct-slice refresh holding stale FIN_WAIT (30s) on the
+        // same incarnation (`session_id == 193722`) must keep CLOSED / 2s.
         let mut stale_fin_table = SessionTable::new();
-        assert!(stale_fin_table.install_with_protocol_with_origin(
-            key.clone(),
-            decision,
-            meta.clone(),
-            SessionOrigin::ForwardFlow,
-            1_000_000_000,
-            PROTO_TCP,
-            TCP_ACK,
+        assert!(stale_fin_table.upsert_synced_with_origin(
+            SessionInstall {
+                key: key.clone(),
+                decision,
+                metadata: meta.clone(),
+                origin: SessionOrigin::WorkerLocalImport,
+                now_ns: 1_000_000_000,
+                protocol: PROTO_TCP,
+                tcp_flags: TCP_ACK,
+                generation: 0,
+                session_id: 193722,
+                tcp_close_class: 0,
+                tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: 1,
+                rev_packets: 1,
+                source_nat_static: None,
+            },
+            true,
         ));
         let _ = stale_fin_table.apply_deferred_owner_hit_with_ack(
             &key,
@@ -857,16 +869,28 @@ fn superseded_state_restamp_and_refresh_preserve_live_close_timeout_19372() {
             "ct-slice with superseded FIN_WAIT must not overwrite CLOSED 2s timeout"
         );
 
-        // Sibling worker ct-slice refresh holding stale ESTABLISHED (1800s) must keep CLOSED / 2s.
+        // Sibling worker ct-slice refresh holding stale ESTABLISHED (1800s) on
+        // the same incarnation (`session_id == 193722`) must keep CLOSED / 2s.
         let mut stale_est_table = SessionTable::new();
-        assert!(stale_est_table.install_with_protocol_with_origin(
-            key.clone(),
-            decision,
-            meta.clone(),
-            SessionOrigin::ForwardFlow,
-            1_000_000_000,
-            PROTO_TCP,
-            TCP_ACK,
+        assert!(stale_est_table.upsert_synced_with_origin(
+            SessionInstall {
+                key: key.clone(),
+                decision,
+                metadata: meta.clone(),
+                origin: SessionOrigin::WorkerLocalImport,
+                now_ns: 1_000_000_000,
+                protocol: PROTO_TCP,
+                tcp_flags: TCP_ACK,
+                generation: 0,
+                session_id: 193722,
+                tcp_close_class: 0,
+                tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: 1,
+                rev_packets: 1,
+                source_nat_static: None,
+            },
+            true,
         ));
         let _ = refresh_bpf_conntrack_last_seen(
             v4_fd,

@@ -2144,6 +2144,25 @@ impl SessionTable {
         if metadata.is_reverse {
             return;
         }
+        let effective_session_id = if snapshot.session_id == 0 {
+            session_id
+        } else {
+            snapshot.session_id
+        };
+        let mut merged_counters = snapshot.counters;
+        let mut merged_tcp_flags = snapshot.observed_tcp_flags;
+        // #19318: merge sibling-worker counters and responder TCP flags on
+        // explicit/purge close emission. Exclude only `key`'s live handle if
+        // still present (if already removed, its own slot was already detached,
+        // so `Some(usize::MAX)` preserves any surviving reverse-fallback handle).
+        let exclude_handle = Some(self.handle_for_key(&key).map_or(usize::MAX, |h| h as usize));
+        let sibling = self.harvest_sibling_counters_excluding_handle(
+            &key,
+            effective_session_id,
+            exclude_handle,
+        );
+        sibling.merge_into_counters(&mut merged_counters);
+        merged_tcp_flags |= sibling.observed_tcp_flags;
         let pptp_call_ids = self.pptp_call_ids_wire_for(&key);
         self.push_delta(SessionDelta {
             provenance: crate::session::ExportProvenance::Incremental,
@@ -2156,14 +2175,10 @@ impl SessionTable {
             fabric_redirect_sync: false,
             created_ns: snapshot.created_ns,
             last_seen_ns: snapshot.last_seen_ns,
-            counters: snapshot.counters,
+            counters: merged_counters,
             observed_tos: snapshot.observed_tos,
-            observed_tcp_flags: snapshot.observed_tcp_flags,
-            session_id: if snapshot.session_id == 0 {
-                session_id
-            } else {
-                snapshot.session_id
-            },
+            observed_tcp_flags: merged_tcp_flags,
+            session_id: effective_session_id,
             bulk_resync: false,
             is_admission: false,
             tcp_close_class: snapshot.tcp_close_class,
@@ -2178,10 +2193,21 @@ impl SessionTable {
         self.remove_entry(key, RemovalKind::Terminal);
     }
 
+    /// #19318: delete a local entry while retiring any sibling-replica or
+    /// reverse-fallback counters into the registry's `retired` accumulator if
+    /// the incarnation has not yet been harvested by the authoring worker.
+    /// Used by `LocalSiblingFanout`, `LocalCloseRetirement`, revalidation, and
+    /// purge teardowns (`PeerSync` stays on `delete`, which detaches cleanly).
+    pub(crate) fn delete_retiring_sibling_counters(&mut self, key: &SessionKey) {
+        self.remove_entry_with_counter_disposition(key, RemovalKind::Terminal, true);
+    }
+
     /// Emit a close harvested from an entry removed by a local control-plane
     /// action. Peer replicas remain silent so one logical flow has one close.
     pub(crate) fn delete_with_control_close(&mut self, key: &SessionKey, reason: u8) {
-        let Some(removed) = self.remove_entry(key, RemovalKind::Terminal) else {
+        let Some((removed_handle, removed)) =
+            self.remove_entry_with_handle_and_counter_disposition(key, RemovalKind::Terminal, true)
+        else {
             return;
         };
         let metadata = removed.metadata.clone();
@@ -2192,6 +2218,17 @@ impl SessionTable {
         {
             return;
         }
+        let mut merged_counters = removed.counters;
+        let mut merged_tcp_flags = removed.observed_tcp_flags;
+        // #19318: merge sibling-worker counters and responder TCP flags on
+        // control-plane clear / policy-delete close.
+        let sibling = self.harvest_sibling_counters_excluding_handle(
+            key,
+            removed.session_id,
+            Some(removed_handle),
+        );
+        sibling.merge_into_counters(&mut merged_counters);
+        merged_tcp_flags |= sibling.observed_tcp_flags;
         self.push_delta(SessionDelta {
             provenance: ExportProvenance::Incremental,
             kind: SessionDeltaKind::Close,
@@ -2204,9 +2241,9 @@ impl SessionTable {
             fabric_redirect_sync: false,
             created_ns: removed.created_ns,
             last_seen_ns: removed.effective_last_seen_ns(),
-            counters: removed.counters,
+            counters: merged_counters,
             observed_tos: removed.observed_tos,
-            observed_tcp_flags: removed.observed_tcp_flags,
+            observed_tcp_flags: merged_tcp_flags,
             session_id: removed.session_id,
             bulk_resync: false,
             is_admission: false,
@@ -2245,6 +2282,7 @@ impl SessionTable {
             let old_origin = entry.origin;
             let is_reverse = entry.metadata.is_reverse;
             let ingress_zone = entry.metadata.ingress_zone;
+            let session_id = entry.session_id;
             // #10366: WorkerLocalImport is a local replica, but demotion must
             // make every ordinary live row agree on one peer-origin stamp.
             // Leaving this origin unchanged made the demote RMW and the
@@ -2265,6 +2303,13 @@ impl SessionTable {
             // counted local row stops counting unless this worker is the
             // designated one, and a sibling replica starts counting only if it
             // is.
+            if will_flip {
+                // #19318: detach demoted sibling counter slots and discard any
+                // pre-demotion incarnation record so standby does not leak
+                // retired slots and failback does not double-count against
+                // peer-synced wire baselines.
+                self.discard_sibling_counters_for_demoted_key(&key, is_reverse, session_id);
+            }
             let new_origin = if will_flip { SessionOrigin::SyncImport } else { old_origin };
             let old_counted = self.session_limit_counted(&key, old_origin, is_reverse);
             let new_counted = self.session_limit_counted(&key, new_origin, is_reverse);

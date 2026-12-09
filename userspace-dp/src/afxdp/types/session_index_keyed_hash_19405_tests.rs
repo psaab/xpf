@@ -183,6 +183,7 @@ fn shared_session_maps_pin_hot_path_seeded_hasher_19405() {
     assert_seeded_map(&*idx.stage_counts_forward_wire_sessions.lock().unwrap());
     assert_seeded_set(&*idx.unowned_local_authority.keys.lock().unwrap());
     idx.live_served_clocks.assert_uses_hot_path_seeded_hasher();
+    idx.session_counters.assert_uses_hot_path_seeded_hasher();
 }
 
 /// Deterministic bucket-dispersion + O(1) probe-work proof (#19405):

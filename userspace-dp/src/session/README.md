@@ -60,6 +60,15 @@ are covered by the last bullet):
   restore close fence: lock-free, handle-indexed, 250 ms throttled admission
   timestamps closing the ct-slice publication-lag window with zero
   `SessionEntry` growth and zero extra hot-path `SessionKey` hashes.
+- `sibling_counters.rs` — #19318 cross-worker session counter & TCP-flag
+  harvest (`SessionCounterRegistry`, `WorkerCounterPages`, `WorkerCounterSlot`,
+  `SiblingCounterSnapshot`): single-writer per-worker 64 B cache-line-aligned
+  seqlock counter pages with lazy first-packet registration on serving sibling
+  replicas and `SharedPromote` rows, zero `SessionEntry` growth (648 B
+  preserved), zero hot-path locks/`LOCK XADD`/false-sharing, HA demotion &
+  `refresh_in_place` slot cleanup, `LocalSiblingFanout` retirement preservation,
+  stale-`session_id` BPF conntrack fencing, and exact close-time merge across
+  expiry, control-close, revalidation, and explicit-close orderings.
 - `lookup.rs` — forward/reverse tuple match read path: the `lookup`
   family (primary + NAT-translated-reverse alias), the NAT/wire reverse
   finders (`find_forward_nat_match` / `find_forward_wire_match`), the
@@ -2238,14 +2247,22 @@ Surfacing (no new wire field):
 
 - `refresh_bpf_conntrack_last_seen` (afxdp/bpf_map, budgeted slice — see
   "Budgeted last_seen refresh" below) writes the counters into the BPF
-  conntrack map value, so `show security flow session` reports live volume
-  (Go reads `FwdBytes`/`FwdPackets`/… from that map today);
-- the close `SessionDelta` snapshots the entry's counters at expiry, and
-  `emit_session_close_rt_flow` writes them into the SESSION_CLOSE RT_FLOW
-  frame's already-reserved `[56:64]`/`[64:72]` (forward) and
-  `[112:120]`/`[120:128]` (reverse) wire slots — the slots the Go
-  `logging.DecodeRawEventRecord` already parses (previously hard-zeroed),
-  so NetFlow/IPFIX close records carry real volume.
+  conntrack map value using per-direction monotonic `max` (`mirrored_counters`,
+  #7919/#19318) plus a non-destructive read of sibling counters for locally
+  authored forward rows, so `show security flow session` reports combined
+  multi-worker biflow volume without alternating between `(fwd=N, rev=0)` and
+  `(fwd=0, rev=M)` across split-RSS worker slices;
+- the close `SessionDelta` snapshots the closing entry's counters AND harvests
+  all sibling-worker counters and responder `observed_tcp_flags` from
+  `SessionCounterRegistry` (`sibling_counters.rs`, #19318 — both retired
+  replicas that expired earlier and still-live sibling slots when the authoring
+  worker closes first, plus a residual harvest in `flush_session_deltas`), and
+  `emit_session_close_rt_flow` writes the combined totals into the
+  SESSION_CLOSE RT_FLOW frame's `[56:64]`/`[64:72]` (forward),
+  `[112:120]`/`[120:128]` (reverse), and `[145]` (`tcpControlBits`) wire slots,
+  so `RT_FLOW_SESSION_CLOSE` syslog, IPFIX RFC 5103 biflow reverse IEs, and
+  top-talker aggregation carry full multi-worker volume without double-counting
+  wire-seeded HA baselines or single-worker flows.
 
 ## Budgeted last_seen refresh (#5287)
 

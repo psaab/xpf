@@ -320,7 +320,7 @@ fn purge_one_install_table_key(
 /// destroying exactly the shared state the fence preserved and telling every
 /// sibling to do the same.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn teardown_purge_forward(
+pub(in crate::afxdp) fn teardown_purge_forward(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
     conntrack_v4_fd: c_int,
@@ -357,12 +357,18 @@ fn teardown_purge_forward(
     let close_snapshot = sessions.close_snapshot_for(key).unwrap_or_default();
     let closed_id = sessions.session_id_for(key);
     let persistent_hold_16615 = sessions.take_persistent_lease_hold(key);
-    sessions.delete(key);
     // A declined fence preserves shared authority; do not release NAT or
     // delete BPF state that may still serve the replacement incarnation.
+    // No Close delta is emitted here, so retire any local sibling counters.
     if matches!(removed, SharedRemoval::Declined) {
+        sessions.delete_retiring_sibling_counters(key);
         return false;
     }
+    // #19318: this path emits `emit_close_delta_with_snapshot` below using
+    // `close_snapshot`, so detach its own slot rather than folding it into
+    // `retired` (preventing 2x self-double-counting on serving peer-synced
+    // forward rows while still harvesting sibling workers).
+    sessions.delete(key);
     crate::nat::release_source_nat_allocation_for_worker_with_hold(
         &forwarding.iface_nat_allocators,
         &forwarding.source_nat_rules,
@@ -458,7 +464,7 @@ fn teardown_purge_companion(
     let close_snapshot = sessions.close_snapshot_for(companion_key).unwrap_or_default();
     let closed_companion_id = sessions.session_id_for(companion_key);
     let companion_persistent_hold_16615 = sessions.take_persistent_lease_hold(companion_key);
-    sessions.delete(companion_key);
+    sessions.delete_retiring_sibling_counters(companion_key);
     // A declined linkage fence preserves a newer companion incarnation.
     if matches!(removed, SharedRemoval::Declined) {
         return;

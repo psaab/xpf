@@ -872,6 +872,11 @@ pub(crate) struct ConntrackPublishRecord {
     pub(super) timeout_secs: u32,
     /// #19372: `SESS_STATE_*` lifecycle state visible in the conntrack row.
     pub(super) state: u8,
+    /// #19318: mirrored per-direction packet/byte counters on the test row.
+    pub(super) fwd_packets: u64,
+    pub(super) fwd_bytes: u64,
+    pub(super) rev_packets: u64,
+    pub(super) rev_bytes: u64,
     pub(super) result: Option<ConntrackPublishResult>,
 }
 
@@ -1104,6 +1109,10 @@ fn publish_bpf_conntrack_entry_raw(
                 cluster_synced: origin.is_cluster_synced_origin(),
                 timeout_secs,
                 state: effective_state,
+                fwd_packets: 0,
+                fwd_bytes: 0,
+                rev_packets: 0,
+                rev_bytes: 0,
                 result: None,
             });
         });
@@ -1893,11 +1902,14 @@ pub(super) fn mirrored_counters(
     if live.fwd_packets == 0 && live.rev_packets == 0 {
         return existing;
     }
+    // #7919/#19318: merge per direction monotonically so under split-RSS /
+    // SNAT worker A `(fwd=N, rev=0)` and sibling worker B `(fwd=0, rev=M)`
+    // preserve each other's direction instead of overwriting it with zeros.
     (
-        live.fwd_packets,
-        live.fwd_bytes,
-        live.rev_packets,
-        live.rev_bytes,
+        existing.0.max(live.fwd_packets),
+        existing.1.max(live.fwd_bytes),
+        existing.2.max(live.rev_packets),
+        existing.3.max(live.rev_bytes),
     )
 }
 
@@ -1948,17 +1960,20 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
             if metadata.is_reverse {
                 return;
             }
-            // Read origin + closing + conntrack state without cloning
-            // metadata/policy_counter. Refresh retains normal packet/counter
-            // behavior for served replicas; after lookup, it re-stamps bit 9
-            // from authoritative provenance, keeps timeout non-regressing for
-            // non-closing `WorkerLocalImport` rows (#18530), and advances
-            // `value.state` monotonically (#19372).
-            let (origin, closing, candidate_state) = match sessions.conntrack_refresh_info_for(key)
-            {
-                Some((origin, closing, state)) => (Some(origin), closing, state),
-                None => (None, false, SESS_STATE_NONE),
-            };
+            // Read origin + closing + conntrack state + session_id + handle
+            // without cloning metadata/policy_counter. Refresh retains normal
+            // packet/counter behavior for served replicas; after lookup, it
+            // fences stale 5-tuple incarnations by `session_id` (#19318),
+            // re-stamps bit 9 from authoritative provenance, keeps timeout
+            // non-regressing for non-closing `WorkerLocalImport` rows (#18530),
+            // and advances `value.state` monotonically (#19372).
+            let (origin, closing, candidate_state, local_session_id, local_handle) =
+                match sessions.conntrack_refresh_info_for(key) {
+                    Some((origin, closing, state, session_id, handle)) => {
+                        (Some(origin), closing, state, session_id, handle)
+                    }
+                    None => (None, false, SESS_STATE_NONE, 0, 0),
+                };
             // #7919: sample BEFORE the map work and independently of whether the
             // BPF lookup below succeeds — this measures what the worker's TABLE
             // holds, which is the question. Folding it in after a successful update
@@ -1998,6 +2013,30 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         {
                             return;
                         }
+                        // #19318: never mutate a newer incarnation's BPF row on
+                        // 5-tuple reuse — otherwise monotonic `max()` in
+                        // `mirrored_counters` would permanently poison the new
+                        // flow with the stale incarnation's higher volume.
+                        if value.session_id != 0
+                            && local_session_id != 0
+                            && value.session_id != local_session_id
+                        {
+                            return;
+                        }
+                        // #19318: merge sibling counters only after confirming
+                        // the live BPF row belongs to this incarnation (avoids
+                        // pre-gate shard locks and redundant key hashes).
+                        let effective_counters =
+                            if origin.is_some_and(|o| !o.is_peer_synced()) && local_session_id != 0 {
+                                sessions.merged_counters_for_handle_and_id(
+                                    key,
+                                    local_handle,
+                                    local_session_id,
+                                    counters,
+                                )
+                            } else {
+                                counters
+                            };
                         value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
                         let (fp, fb, rp, rb) = mirrored_counters(
@@ -2007,7 +2046,7 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                                 value.rev_packets,
                                 value.rev_bytes,
                             ),
-                            &counters,
+                            &effective_counters,
                         );
                         value.fwd_packets = fp;
                         value.fwd_bytes = fb;
@@ -2062,6 +2101,25 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         {
                             return;
                         }
+                        // #19318: never mutate a newer incarnation's BPF row on
+                        // 5-tuple reuse (mirrors V4 guard above).
+                        if value.session_id != 0
+                            && local_session_id != 0
+                            && value.session_id != local_session_id
+                        {
+                            return;
+                        }
+                        let effective_counters =
+                            if origin.is_some_and(|o| !o.is_peer_synced()) && local_session_id != 0 {
+                                sessions.merged_counters_for_handle_and_id(
+                                    key,
+                                    local_handle,
+                                    local_session_id,
+                                    counters,
+                                )
+                            } else {
+                                counters
+                            };
                         value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
                         let (fp, fb, rp, rb) = mirrored_counters(
@@ -2071,7 +2129,7 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                                 value.rev_packets,
                                 value.rev_bytes,
                             ),
-                            &counters,
+                            &effective_counters,
                         );
                         value.fwd_packets = fp;
                         value.fwd_bytes = fb;

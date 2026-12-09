@@ -614,7 +614,7 @@ worker_id: u32,) {
 /// so a translated LocalDelivery terminal hit performs the SAME full-pair
 /// teardown the idle reap and input-filter rotation purge do.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn delete_terminal_half(
+pub(in crate::afxdp) fn delete_terminal_half(
     worker_id: u32,
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
@@ -663,7 +663,16 @@ fn delete_terminal_half(
             session_id: closed_id,
         });
     }
-    sessions.delete(key);
+    // #19318: forward halves emit `emit_close_delta_with_snapshot` below using
+    // `close_snapshot`, so detach their own slot rather than retiring it into
+    // `retired` (which would self-double-count a serving peer-synced forward row).
+    // Reverse halves do not emit a close delta and must retire their volume for
+    // the forward owner's close harvest.
+    if metadata.is_reverse {
+        sessions.delete_retiring_sibling_counters(key);
+    } else {
+        sessions.delete(key);
+    }
     remove_shared_session(
         shared.sessions,
         shared.nat_sessions,
@@ -677,15 +686,8 @@ fn delete_terminal_half(
     // that lock dropped and with no tuple permit, could drop a concurrent HA
     // import's claim on a new incarnation of the key (and BPF-delete its row
     // before any worker installs it).
-    replicate_session_delete_repairing(
-        shared.peer_worker_commands,
-        shared.worker_commands_by_id,
-        forwarding,
-        key,
-        decision.nat,
-        metadata.is_reverse,
-        shared.tick.ns,
-    );
+    // #19318: emit (and harvest sibling counters) BEFORE fanning out sibling
+    // deletes so a sibling processing its delete cannot race ahead of harvest.
     sessions.emit_close_delta_with_snapshot(
         key.clone(),
         decision,
@@ -694,6 +696,15 @@ fn delete_terminal_half(
         false,
         closed_id,
         close_snapshot,
+    );
+    replicate_session_delete_repairing(
+        shared.peer_worker_commands,
+        shared.worker_commands_by_id,
+        forwarding,
+        key,
+        decision.nat,
+        metadata.is_reverse,
+        shared.tick.ns,
     );
 }
 

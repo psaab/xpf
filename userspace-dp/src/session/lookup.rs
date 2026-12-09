@@ -2550,15 +2550,26 @@ impl SessionTable {
             .map(|entry| (entry.decision, entry.metadata.clone(), entry.origin))
     }
 
-    /// Zero-clone `(origin, closing, conntrack_state)` query for conntrack
-    /// refresh slices (#18530 / #19372).
+    /// Zero-clone `(origin, closing, conntrack_state, session_id, handle)` query
+    /// for conntrack refresh slices (#18530 / #19372 / #19318).
     #[inline]
     pub(crate) fn conntrack_refresh_info_for(
         &self,
         key: &SessionKey,
-    ) -> Option<(SessionOrigin, bool, u8)> {
-        self.entry_by_key_quiet(key)
-            .map(|entry| (entry.origin, entry.closing, entry.conntrack_state(key.protocol)))
+    ) -> Option<(SessionOrigin, bool, u8, u64, usize)> {
+        let handle = *self.key_to_handle.get(key)? as usize;
+        let record = self.entries.get(handle)?;
+        if record.key != *key {
+            return None;
+        }
+        let entry = &record.entry;
+        Some((
+            entry.origin,
+            entry.closing,
+            entry.conntrack_state(key.protocol),
+            entry.session_id,
+            handle,
+        ))
     }
 
     /// The reverse policy path needs the forward companion's route provenance

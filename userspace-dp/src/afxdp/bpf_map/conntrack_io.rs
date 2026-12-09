@@ -750,6 +750,10 @@ fn project_test_row_v4(value: &mut BpfSessionValueV4, row: &ConntrackPublishReco
     value.ingress_ifindex = row.ingress_ifindex;
     value.ingress_vlan_id = row.ingress_vlan_id;
     value.is_reverse = if row.is_reverse { 1 } else { 0 };
+    value.fwd_packets = row.fwd_packets;
+    value.fwd_bytes = row.fwd_bytes;
+    value.rev_packets = row.rev_packets;
+    value.rev_bytes = row.rev_bytes;
 }
 
 /// V6 counterpart to [`project_test_row_v4`].
@@ -765,6 +769,10 @@ fn project_test_row_v6(value: &mut BpfSessionValueV6, row: &ConntrackPublishReco
     value.ingress_ifindex = row.ingress_ifindex;
     value.ingress_vlan_id = row.ingress_vlan_id;
     value.is_reverse = if row.is_reverse { 1 } else { 0 };
+    value.fwd_packets = row.fwd_packets;
+    value.fwd_bytes = row.fwd_bytes;
+    value.rev_packets = row.rev_packets;
+    value.rev_bytes = row.rev_bytes;
 }
 
 /// Test-backend half of `conntrack_update`: sync the fake row's mirrored
@@ -787,6 +795,10 @@ fn update_test_row(key: &SessionKey, value: ConntrackValueRef<'_>, flags: u64) -
                 row.cluster_synced = value.flags & SESS_FLAG_CLUSTER_SYNCED != 0;
                 row.ingress_zone = u32::from(value.ingress_zone);
                 row.egress_zone = u32::from(value.egress_zone);
+                row.fwd_packets = value.fwd_packets;
+                row.fwd_bytes = value.fwd_bytes;
+                row.rev_packets = value.rev_packets;
+                row.rev_bytes = value.rev_bytes;
                 if app_changed {
                     CONNTRACK_TEST_APP_ID_RESTAMP_WRITES
                         .with(|writes| writes.set(writes.get() + 1));
@@ -800,6 +812,10 @@ fn update_test_row(key: &SessionKey, value: ConntrackValueRef<'_>, flags: u64) -
                 row.ingress_zone = u32::from(value.ingress_zone);
                 row.timeout_secs = value.timeout;
                 row.egress_zone = u32::from(value.egress_zone);
+                row.fwd_packets = value.fwd_packets;
+                row.fwd_bytes = value.fwd_bytes;
+                row.rev_packets = value.rev_packets;
+                row.rev_bytes = value.rev_bytes;
                 if app_changed {
                     CONNTRACK_TEST_APP_ID_RESTAMP_WRITES
                         .with(|writes| writes.set(writes.get() + 1));

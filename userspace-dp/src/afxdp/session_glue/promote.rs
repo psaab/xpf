@@ -1039,6 +1039,9 @@ fn promote_synced_session_with_conntrack(
             sessions.ensure_live_served_registry(Arc::clone(
                 &shared.owner_rg_indexes.live_served_clocks,
             ));
+            sessions.ensure_shared_counter_registry(Arc::clone(
+                &shared.owner_rg_indexes.session_counters,
+            ));
             sessions.attach_live_served_from_registry(key);
             sessions.attach_live_served_from_registry(&companion_key);
         }
@@ -1273,6 +1276,7 @@ fn promote_synced_session_with_conntrack(
     // #19046: `publish_shared_session` just registered the `SharedPromote`
     // incarnation's live-served clock; bind this worker's promoted row(s) to it.
     sessions.ensure_live_served_registry(Arc::clone(&shared.owner_rg_indexes.live_served_clocks));
+    sessions.ensure_shared_counter_registry(Arc::clone(&shared.owner_rg_indexes.session_counters));
     sessions.attach_live_served_from_registry(key);
     sessions.attach_live_served_from_registry(&companion_key);
     #[cfg(test)]

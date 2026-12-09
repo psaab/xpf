@@ -13,6 +13,8 @@ pub(in crate::afxdp) use delete_drop_sweep::DELETE_DROP_SWEEP_BUDGET;
 pub(in crate::afxdp) use install_table_purge::{
     InstallTablePurge, install_table_purge_predicate,
 };
+#[cfg(test)]
+pub(in crate::afxdp) use install_table_purge::teardown_purge_forward;
 pub(in crate::afxdp) use commands::RefreshOwnerRgsSweep;
 #[cfg(test)]
 pub(in crate::afxdp) use commands::{

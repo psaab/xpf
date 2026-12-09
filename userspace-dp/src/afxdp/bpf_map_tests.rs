@@ -2208,22 +2208,6 @@ fn conntrack_rmw_refresh_declines_under_gate_lease_13668() {
     let _g = crate::afxdp::bpf_map::take_conntrack_publish_guard();
     crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
     let key = plain_key();
-    assert_eq!(
-        crate::afxdp::bpf_map::publish_bpf_conntrack_entry(
-            crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
-            -1,
-            &key,
-            local_delivery_decision(0),
-            &synced_forward_metadata(),
-            0,
-            11,
-            42,
-            60,
-            SessionOrigin::ForwardFlow,
-            SESS_STATE_ESTABLISHED,
-        ),
-        crate::afxdp::bpf_map::ConntrackPublishResult::Written
-    );
     let mut table = SessionTable::new();
     assert!(table.install_with_protocol(
         key.clone(),
@@ -2233,6 +2217,22 @@ fn conntrack_rmw_refresh_declines_under_gate_lease_13668() {
         6,
         0x10
     ));
+    assert_eq!(
+        crate::afxdp::bpf_map::publish_bpf_conntrack_entry(
+            crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
+            -1,
+            &key,
+            local_delivery_decision(0),
+            &synced_forward_metadata(),
+            0,
+            11,
+            table.session_id_for(&key),
+            60,
+            SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
+        ),
+        crate::afxdp::bpf_map::ConntrackPublishResult::Written
+    );
     let policy = crate::policy::PolicyState::default();
     let _lease = crate::afxdp::bpf_map::global_tuple_gate()
         .acquire_lease([key.clone()])
@@ -2328,6 +2328,16 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
         crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
         let decision = local_delivery_decision(0);
         let metadata = synced_forward_metadata();
+        let mut table = crate::session::SessionTable::new();
+        assert!(table.install_with_protocol(
+            key.clone(),
+            decision,
+            metadata.clone(),
+            1_000_000,
+            key.protocol,
+            0x10,
+        ));
+        let sid = table.session_id_for(key);
         let publish = |v4_fd, v6_fd| {
             crate::afxdp::bpf_map::publish_bpf_conntrack_entry(
                 v4_fd,
@@ -2337,7 +2347,7 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
                 &metadata,
                 0,
                 11,
-                42,
+                sid,
                 60,
                 SessionOrigin::SyncImport,
                 SESS_STATE_ESTABLISHED,
@@ -2423,15 +2433,6 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
         crate::afxdp::bpf_map::update_session_cluster_synced_origin(
             wrong_v4, wrong_v6, key, false,
         );
-        let mut table = crate::session::SessionTable::new();
-        assert!(table.install_with_protocol(
-            key.clone(),
-            decision,
-            metadata.clone(),
-            1_000_000,
-            key.protocol,
-            0x10,
-        ));
         let policy = crate::policy::PolicyState::default();
         let _ = crate::afxdp::bpf_map::refresh_bpf_conntrack_last_seen(
             wrong_v4, wrong_v6, &table, &policy, 2_000_000_000, 0, 4096,
@@ -2485,7 +2486,7 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
 
         assert_eq!(
             crate::afxdp::bpf_map::delete_bpf_conntrack_entry_for_session_result(
-                good_v4, good_v6, key, 42,
+                good_v4, good_v6, key, sid,
             ),
             crate::afxdp::bpf_map::ConntrackDeleteResult::Deleted,
         );

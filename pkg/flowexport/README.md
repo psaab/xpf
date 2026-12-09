@@ -395,16 +395,22 @@ the encoded record carries the resolved prefix length, not zero — a
 deterministic injected resolver keeps the test free of a kernel-FIB
 dependency).
 
-**#3746 — biflow reverse volume (IPFIX).** Since #2501 the SESSION_CLOSE
+**#3746 / #19318 — biflow reverse volume (IPFIX).** Since #2501 the SESSION_CLOSE
 frame carries the reverse (server→client) byte/packet counters — decoded to
 `logging.EventRecord.RevSessionPkts` / `.RevSessionBytes`
-(`pkg/logging/ringbuf.go`) — but the exporters wired only the forward counts
-into the standard `octetDeltaCount` (IE 1) / `packetDeltaCount` (IE 2), so a
-collector systematically under-reported the larger half of an asymmetric flow
-(small request / large download). The IPFIX exporter now also emits the
-reverse direction as the **RFC 5103 biflow reverse Information Elements**:
-`reverseOctetDeltaCount` (IE 1) and `reversePacketDeltaCount` (IE 2), both
-under the reverse **Private Enterprise Number 29305**.
+(`pkg/logging/ringbuf.go`) — and since #19318 the userspace dataplane's
+`SessionCounterRegistry` (`userspace-dp/src/session/sibling_counters.rs`)
+merges reply-direction packet/byte volume and responder `tcpControlBits`
+accounted on sibling workers' `WorkerLocalImport`/`SyncImport`/`SharedPromote`
+replicas onto the authoring worker's `SessionDeltaKind::Close` across all
+expiry and explicit/control close orderings (so multi-queue RSS / SNAT biflows
+never report zero/partial reverse IEs). Previously the exporters wired only the
+forward counts into the standard `octetDeltaCount` (IE 1) / `packetDeltaCount`
+(IE 2), so a collector systematically under-reported the larger half of an
+asymmetric flow (small request / large download). The IPFIX exporter now also
+emits the reverse direction as the **RFC 5103 biflow reverse Information
+Elements**: `reverseOctetDeltaCount` (IE 1) and `reversePacketDeltaCount`
+(IE 2), both under the reverse **Private Enterprise Number 29305**.
 
 These are the codebase's first **enterprise** IEs. `ipfixField` gained an
 `enterprise uint32` column (0 = IANA, unchanged). In the **Template Set** an

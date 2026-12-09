@@ -848,7 +848,13 @@ impl SessionTable {
                     PromoteFence::Close => {}
                 }
             }
-            if let Some(removed) = self.remove_entry(&key, RemovalKind::Terminal) {
+            if let Some((removed_handle, removed)) = self
+                .remove_entry_with_handle_and_counter_disposition(
+                    &key,
+                    RemovalKind::Terminal,
+                    emit_expiry_close,
+                )
+            {
                 self.last_pop_stats.expired += 1;
                 let decision = removed.decision;
                 let close_class = removed.tcp_close_class_wire();
@@ -882,6 +888,18 @@ impl SessionTable {
                     && !removed.origin.is_local_tun_origin()
                     && removed.origin != crate::session::SessionOrigin::FabricPuntSeed
                 {
+                    let mut merged_counters = removed.counters;
+                    let mut merged_tcp_flags = removed.observed_tcp_flags;
+                    // #19318: merge sibling-worker volume and responder TCP
+                    // flags (both already-retired replicas and still-live
+                    // sibling slots) before emitting the sole Close delta.
+                    let sibling = self.harvest_sibling_counters_excluding_handle(
+                        &key,
+                        removed.session_id,
+                        Some(removed_handle),
+                    );
+                    sibling.merge_into_counters(&mut merged_counters);
+                    merged_tcp_flags |= sibling.observed_tcp_flags;
                     let close = SessionDelta {
                         provenance: crate::session::ExportProvenance::Incremental,
                         kind: SessionDeltaKind::Close,
@@ -896,20 +914,18 @@ impl SessionTable {
                         // RT_FLOW close frame reports a true StartTime.
                         created_ns: removed.created_ns,
                         last_seen_ns: removed_last_seen_ns,
-                        // #2501: harvest the per-direction byte/packet
-                        // counters off the entry BEFORE it is dropped
-                        // (remove_entry has already returned it). These
-                        // populate the reserved volume slots on the
-                        // SESSION_CLOSE RT_FLOW frame so NetFlow/IPFIX
-                        // reports real volume instead of 0.
-                        counters: removed.counters,
-                        // #2749: harvest the observed forward ToS +
-                        // cumulative TCP control bits off the expiring
-                        // entry so the SESSION_CLOSE RT_FLOW frame
-                        // carries real NetFlow/IPFIX class-of-service
-                        // and TCP-flags values.
+                        // #2501/#19318: harvest the per-direction byte/packet
+                        // counters off the entry plus sibling workers BEFORE
+                        // it is dropped. These populate the reserved volume
+                        // slots on the SESSION_CLOSE RT_FLOW frame so
+                        // NetFlow/IPFIX reports real biflow volume.
+                        counters: merged_counters,
+                        // #2749/#19318: harvest the observed forward ToS +
+                        // cumulative TCP control bits (merged with sibling
+                        // responder flags) so SESSION_CLOSE carries real
+                        // NetFlow/IPFIX class-of-service and TCP-flags values.
                         observed_tos: removed.observed_tos,
-                        observed_tcp_flags: removed.observed_tcp_flags,
+                        observed_tcp_flags: merged_tcp_flags,
                         // #4915: harvest the stable session id off the
                         // expiring entry so the SESSION_CLOSE RT_FLOW
                         // frame carries the SAME id this session's

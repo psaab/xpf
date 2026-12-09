@@ -617,12 +617,20 @@ pub(in crate::afxdp::session_glue) fn handle_delete_synced_with_guard(
     let pptp_control_channel =
         crate::session::SessionTable::pptp_control_channel_for_key(&key);
     let persistent_hold_16615 = sessions.take_persistent_lease_hold(&key);
-    // #17073: locally initiated clears/policy removals emit one harvested
-    // close with the origin's own reason; peer-driven deletes remain
-    // silent to avoid duplicate records. The reason comes from
-    // `DeleteOrigin::close_reason`, never from mirror timing.
+    // #17073 / #19318: locally initiated clears/policy removals emit one
+    // harvested close with the origin's own reason; same-node sibling/close
+    // retirements fold any replica counters into the registry's `retired`
+    // accumulator (a no-op if the closer already harvested); peer-driven
+    // deletes stay silent and detach cleanly so standby never leaks.
     match origin.close_reason() {
         Some(reason) => sessions.delete_with_control_close(&key, reason),
+        None if matches!(
+            origin,
+            DeleteOrigin::LocalSiblingFanout | DeleteOrigin::LocalCloseRetirement { .. }
+        ) =>
+        {
+            sessions.delete_retiring_sibling_counters(&key);
+        }
         None => sessions.delete(&key),
     }
     if let Some(control) = pptp_control_channel {
