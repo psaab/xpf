@@ -159,10 +159,23 @@ fn shared_session_maps_pin_hot_path_seeded_hasher_19405() {
         assert_seeded_map(&amb.aliases);
         assert_seeded_map(&amb.wire_owners);
         assert_seeded_map(&amb.owners);
-        assert_seeded_set(&amb.unrecorded_set);
-        let sample = fx_colliding_session_keys_19405(1).pop().unwrap();
-        let inner_owners = amb.owners.entry(sample).or_default();
+        assert_seeded_map(&amb.unrecorded_by_key);
+        let mut samples = fx_colliding_session_keys_19405(2);
+        let sample2 = samples.pop().unwrap();
+        let sample1 = samples.pop().unwrap();
+        let inner_owners = amb.owners.entry(sample1.clone()).or_default();
         assert_seeded_map(inner_owners);
+        let unrec_entry = amb
+            .unrecorded_by_key
+            .entry(sample1.clone())
+            .or_insert_with(|| UnrecordedOwners::One(sample1, 0));
+        assert!(unrec_entry.insert(sample2, 1));
+        match unrec_entry {
+            UnrecordedOwners::Many(inner) => assert_seeded_map(inner),
+            UnrecordedOwners::One(_, _) => {
+                panic!("inserting second owner must promote UnrecordedOwners to Many")
+            }
+        }
     }
 
     assert_seeded_map(&idx.served_aliases.lock().unwrap().owners);

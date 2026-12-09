@@ -18,6 +18,97 @@ pub(in crate::afxdp) type OwnerRgSessionIndex = FastMap<i32, FastSet<SessionKey>
 pub(in crate::afxdp) type WireOwnerRoster = smallvec::SmallVec<[SessionKey; 2]>;
 /// Wire/catalogue-side key -> live owner roster (#15106).
 pub(in crate::afxdp) type WireOwnerMultiset = FastMap<SessionKey, WireOwnerRoster>;
+/// #19305: arena node in the intrusive doubly-linked FIFO of unrecorded
+/// `(alias, owner)` claims. Every live queued claim owns one arena slot;
+/// removals unlink directly by index in O(1) worst-case with zero tombstones
+/// and zero compaction spikes.
+struct UnrecordedNode {
+    key: SessionKey,
+    owner: SessionKey,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// #19305: per-alias index of live queued owners -> intrusive arena node index.
+/// Inline `One` avoids heap allocation for the common single-owner alias;
+/// `Many` uses `FastMap` (`HotPathSeededState`) so multi-owner collisions on
+/// one alias stay O(1) and keyed-hash protected (#19405).
+enum UnrecordedOwners {
+    One(SessionKey, usize),
+    Many(FastMap<SessionKey, usize>),
+}
+
+impl UnrecordedOwners {
+    fn contains(&self, owner: &SessionKey) -> bool {
+        match self {
+            Self::One(existing, _) => existing == owner,
+            Self::Many(owners) => owners.contains_key(owner),
+        }
+    }
+
+    fn insert(&mut self, owner: SessionKey, idx: usize) -> bool {
+        let replacement = match self {
+            Self::One(existing, _) if *existing == owner => return false,
+            Self::One(existing, existing_idx) => {
+                let mut owners = FastMap::default();
+                owners.insert(existing.clone(), *existing_idx);
+                owners.insert(owner, idx);
+                Some(Self::Many(owners))
+            }
+            Self::Many(owners) => {
+                if owners.contains_key(&owner) {
+                    return false;
+                }
+                owners.insert(owner, idx);
+                None
+            }
+        };
+        if let Some(replacement) = replacement {
+            *self = replacement;
+        }
+        true
+    }
+
+    /// Remove `owner` and return `(removed_node_idx, now_empty)`.
+    fn remove(&mut self, owner: &SessionKey) -> (Option<usize>, bool) {
+        let (removed_idx, empty, collapse_to) = match self {
+            Self::One(existing, idx) => {
+                return if existing == owner {
+                    (Some(*idx), true)
+                } else {
+                    (None, false)
+                };
+            }
+            Self::Many(owners) => {
+                let Some(idx) = owners.remove(owner) else {
+                    return (None, false);
+                };
+                let empty = owners.is_empty();
+                let collapse = (owners.len() == 1).then(|| {
+                    let (k, &i) = owners.iter().next().expect("one owner remains");
+                    (k.clone(), i)
+                });
+                (Some(idx), empty, collapse)
+            }
+        };
+        if let Some((only_owner, only_idx)) = collapse_to {
+            *self = Self::One(only_owner, only_idx);
+        }
+        (removed_idx, empty)
+    }
+
+    fn for_each_idx(&self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::One(_, idx) => f(*idx),
+            Self::Many(owners) => {
+                for &idx in owners.values() {
+                    f(idx);
+                }
+            }
+        }
+    }
+}
+
 /// Bounded live history of reverse aliases. Domain-neutral owners let an
 /// unstamped fabric reply reject a tuple that exists in multiple routing
 /// instances. Once the live bound is reached, every such exception fails
@@ -43,19 +134,23 @@ pub(in crate::afxdp) struct SharedNatAmbiguityIndex {
     // counted per (alias, owner) pair: re-publishing the same owner for
     // the same alias does not inflate the count.
     owners: FastMap<SessionKey, FastMap<SessionKey, u32>>,
-    /// #16564: bounded FIFO of `(alias, owner)` claims whose `remember`
-    /// was refused while saturated. `owners` records every claim even
-    /// then, but the alias record itself is dropped, so without this list
-    /// a session published inside a saturation excursion would stay
-    /// unresolvable for its whole lifetime. The list is drained, in
-    /// arrival order, only into free alias capacity (see
-    /// `backfill_unrecorded`); it is not a second alias map and never
-    /// grows the live population past `MAX_KEYS`.
-    unrecorded: std::collections::VecDeque<(SessionKey, SessionKey)>,
-    /// #16564: membership mirror of `unrecorded`, so re-observing the
-    /// same claim (re-publish of a saturated-era owner, repeated
-    /// removals) never duplicates a queued entry.
-    unrecorded_set: FastSet<(SessionKey, SessionKey)>,
+    /// #16564/#19305: bounded intrusive arena doubly-linked FIFO of live
+    /// `(alias, owner)` claims refused while saturated. Arena capacity is
+    /// strictly capped at `MAX_UNRECORDED` (16,384): `unrecorded_live +
+    /// unrecorded_free.len() == unrecorded_nodes.len() <= MAX_UNRECORDED`.
+    /// Deletions unlink by index in O(1) worst-case, so every head pop hits a
+    /// live entry on step 1 with zero tombstones and zero compaction pauses.
+    unrecorded_nodes: Vec<Option<UnrecordedNode>>,
+    unrecorded_free: Vec<usize>,
+    unrecorded_head: Option<usize>,
+    unrecorded_tail: Option<usize>,
+    /// #19305: per-alias index of live queued owners -> arena node index.
+    /// Replaces `unrecorded_set` and linear scans in `dequeue_unrecorded`,
+    /// `remember`, and `forget`.
+    unrecorded_by_key: FastMap<SessionKey, UnrecordedOwners>,
+    /// #19305: exact count of live queued `(alias, owner)` claims in
+    /// `unrecorded_nodes` / `unrecorded_by_key` (always `<= MAX_UNRECORDED`).
+    unrecorded_live: usize,
 }
 
 impl Default for SharedNatAmbiguityIndex {
@@ -64,8 +159,12 @@ impl Default for SharedNatAmbiguityIndex {
             aliases: FastMap::default(),
             wire_owners: WireOwnerMultiset::default(),
             owners: FastMap::default(),
-            unrecorded: std::collections::VecDeque::default(),
-            unrecorded_set: FastSet::default(),
+            unrecorded_nodes: Vec::new(),
+            unrecorded_free: Vec::new(),
+            unrecorded_head: None,
+            unrecorded_tail: None,
+            unrecorded_by_key: FastMap::default(),
+            unrecorded_live: 0,
         }
     }
 }
@@ -135,69 +234,179 @@ impl SharedNatAmbiguityIndex {
         self.aliases.len()
     }
 
-    /// #16564: count of claims still waiting for alias capacity
+    /// #16564: count of live claims still waiting for alias capacity
     /// (test/diagnostic gauge).
     #[cfg(test)]
     pub(in crate::afxdp) fn unrecorded_len(&self) -> usize {
-        self.unrecorded.len()
+        self.unrecorded_live
+    }
+
+    fn push_unrecorded_node(&mut self, key: SessionKey, owner: SessionKey) -> usize {
+        let prev = self.unrecorded_tail;
+        let node = UnrecordedNode {
+            key,
+            owner,
+            prev,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.unrecorded_free.pop() {
+            debug_assert!(self.unrecorded_nodes[slot].is_none());
+            self.unrecorded_nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.unrecorded_nodes.len();
+            self.unrecorded_nodes.push(Some(node));
+            slot
+        };
+        if let Some(prev_idx) = prev {
+            self.unrecorded_nodes[prev_idx]
+                .as_mut()
+                .expect("tail node must exist")
+                .next = Some(idx);
+        } else {
+            debug_assert!(self.unrecorded_head.is_none());
+            self.unrecorded_head = Some(idx);
+        }
+        self.unrecorded_tail = Some(idx);
+        self.unrecorded_live += 1;
+        idx
+    }
+
+    fn unlink_unrecorded_node(&mut self, idx: usize) -> UnrecordedNode {
+        let node = self.unrecorded_nodes[idx]
+            .take()
+            .expect("unrecorded node must exist");
+        match node.prev {
+            Some(prev_idx) => {
+                self.unrecorded_nodes[prev_idx]
+                    .as_mut()
+                    .expect("prev node must exist")
+                    .next = node.next;
+            }
+            None => {
+                debug_assert_eq!(self.unrecorded_head, Some(idx));
+                self.unrecorded_head = node.next;
+            }
+        }
+        match node.next {
+            Some(next_idx) => {
+                self.unrecorded_nodes[next_idx]
+                    .as_mut()
+                    .expect("next node must exist")
+                    .prev = node.prev;
+            }
+            None => {
+                debug_assert_eq!(self.unrecorded_tail, Some(idx));
+                self.unrecorded_tail = node.prev;
+            }
+        }
+        self.unrecorded_free.push(idx);
+        self.unrecorded_live -= 1;
+        node
+    }
+
+    fn pop_unrecorded_front(&mut self) -> Option<UnrecordedNode> {
+        let head = self.unrecorded_head?;
+        Some(self.unlink_unrecorded_node(head))
     }
 
     fn enqueue_unrecorded(&mut self, key: &SessionKey, owner: &SessionKey) {
-        let claim = (key.clone(), owner.clone());
-        if self.unrecorded_set.contains(&claim) {
+        if self.unrecorded_live >= Self::MAX_UNRECORDED {
             return;
         }
-        if self.unrecorded.len() >= Self::MAX_UNRECORDED {
+        if self
+            .unrecorded_by_key
+            .get(key)
+            .is_some_and(|owners| owners.contains(owner))
+        {
             return;
         }
-        self.unrecorded_set.insert(claim.clone());
-        self.unrecorded.push_back(claim);
+        let idx = self.push_unrecorded_node(key.clone(), owner.clone());
+        match self.unrecorded_by_key.get_mut(key) {
+            Some(owners) => {
+                let inserted = owners.insert(owner.clone(), idx);
+                debug_assert!(inserted);
+            }
+            None => {
+                self.unrecorded_by_key
+                    .insert(key.clone(), UnrecordedOwners::One(owner.clone(), idx));
+            }
+        }
     }
 
     fn dequeue_unrecorded(&mut self, key: &SessionKey, owner: &SessionKey) {
-        let claim = (key.clone(), owner.clone());
-        if self.unrecorded_set.remove(&claim) {
-            self.unrecorded.retain(|queued| queued != &claim);
+        if self.unrecorded_live == 0 {
+            return;
+        }
+        let Some(owners) = self.unrecorded_by_key.get_mut(key) else {
+            return;
+        };
+        let (removed_idx, empty) = owners.remove(owner);
+        if empty {
+            self.unrecorded_by_key.remove(key);
+        }
+        if let Some(idx) = removed_idx {
+            let _ = self.unlink_unrecorded_node(idx);
         }
     }
 
-    /// #16564: insert alias records for claims that were refused while
-    /// saturated, using only the alias capacity that is currently free.
-    /// Drained from `forget_owner` (the one place capacity is freed) and
-    /// from `observe` itself when it finds room, so no helper restart or
-    /// background pass is needed. Each candidate is revalidated against
-    /// the live `owners` multiset: a claim whose owner left, or whose
-    /// alias now names a different live owner, is stale and discarded.
-    /// When several live owners queue for one alias, the alias is
-    /// inserted ambiguous (`None`) — resolution keeps failing closed
-    /// for all of them, exactly as a never-saturated collision would.
-    /// Queue entries whose alias has no free slot yet stay queued.
-    fn backfill_unrecorded(&mut self) {
-        if self.unrecorded.is_empty() || self.saturated() {
+    fn remove_all_unrecorded_for_key(&mut self, key: &SessionKey) {
+        if self.unrecorded_live == 0 {
             return;
         }
-        // Detach the queue so `remember` can run without borrow fights;
-        // entries that still cannot be placed are re-queued in order.
-        let pending = std::mem::take(&mut self.unrecorded);
-        self.unrecorded_set.clear();
-        for (key, owner) in pending {
-            let live = matches!(
-                self.owners.get(&key),
-                Some(bucket) if bucket.contains_key(&owner)
-            );
-            if !live {
+        let Some(removed) = self.unrecorded_by_key.remove(key) else {
+            return;
+        };
+        removed.for_each_idx(|idx| {
+            let _ = self.unlink_unrecorded_node(idx);
+        });
+    }
+
+    /// #16564/#19305: insert alias records for claims that were refused while
+    /// saturated, using only the alias capacity that is currently free.
+    /// Pops live nodes directly from the intrusive FIFO head while
+    /// `!self.saturated()` in strictly O(1) worst-case per freed slot (zero
+    /// tombstones, zero compaction passes). Each candidate is revalidated
+    /// against the live `owners` multiset: multi-owner aliases are inserted
+    /// ambiguous (`None`), and any remaining twin queued claims for that alias
+    /// are unlinked immediately.
+    fn backfill_unrecorded(&mut self) {
+        if self.unrecorded_live == 0 || self.saturated() {
+            return;
+        }
+        while !self.saturated() {
+            let Some(UnrecordedNode { key, owner, .. }) = self.pop_unrecorded_front() else {
+                debug_assert_eq!(self.unrecorded_live, 0);
+                break;
+            };
+            let mut more_for_key = false;
+            if let Some(owners) = self.unrecorded_by_key.get_mut(&key) {
+                let (removed_idx, empty) = owners.remove(&owner);
+                debug_assert!(removed_idx.is_some());
+                if empty {
+                    self.unrecorded_by_key.remove(&key);
+                } else {
+                    more_for_key = true;
+                }
+            }
+            let Some(bucket) = self.owners.get(&key) else {
+                continue;
+            };
+            if !bucket.contains_key(&owner) {
                 continue;
             }
             if self.aliases.contains_key(&key) {
                 // Already recorded (ambiguously or by a twin claim):
                 // the queued claim adds no information.
+                if more_for_key {
+                    self.remove_all_unrecorded_for_key(&key);
+                }
                 continue;
             }
-            if self.saturated() {
-                self.enqueue_unrecorded(&key, &owner);
-                continue;
+            let contested = bucket.len() > 1;
+            if more_for_key {
+                self.remove_all_unrecorded_for_key(&key);
             }
-            let contested = self.owners.get(&key).is_some_and(|bucket| bucket.len() > 1);
             if contested {
                 self.aliases.insert(key, None);
             } else {
@@ -221,14 +430,12 @@ impl SharedNatAmbiguityIndex {
             }
             return;
         }
-        // #16564: while queued claims still wait for capacity, a NEW
-        // alias must not steal their slot — queue this claim behind
-        // them instead. The one exception is a queued claim for this
-        // very alias (a `track_owner`-only claim): recording it now is
-        // exactly the backfill those claims wait for. Updates to an
-        // already-recorded alias above are unaffected.
-        if !self.unrecorded.is_empty() && !self.unrecorded.iter().any(|(queued, _)| queued == &key)
-        {
+        // #16564/#19305: while queued claims still wait for capacity, a NEW
+        // alias must not steal their slot — queue this claim behind them
+        // instead. The one exception is a queued claim for this very alias (a
+        // `track_owner`-only claim), checked in O(1) via `unrecorded_by_key`.
+        // Updates to an already-recorded alias above are unaffected.
+        if self.unrecorded_live > 0 && !self.unrecorded_by_key.contains_key(&key) {
             if let Some(owner) = owner {
                 self.enqueue_unrecorded(&key, &owner);
             }
@@ -326,9 +533,9 @@ impl SharedNatAmbiguityIndex {
     /// map. `observe`/`mark` cannot do this: `remember` keeps a `None`
     /// (ambiguous) record sticky forever.
     pub(in crate::afxdp) fn reset_to_owner(&mut self, key: SessionKey, owner: SessionKey) {
-        // #16564: the record is (re)installed by this call, so any queued
-        // claim for the same pair is satisfied.
-        self.dequeue_unrecorded(&key, &owner);
+        // #16564/#19305: `reset_to_owner` replaces `owners[key]` with the sole
+        // surviving `owner`, so any prior queued claims for `key` are obsolete.
+        self.remove_all_unrecorded_for_key(&key);
         if self.saturated() && !self.aliases.contains_key(&key) {
             // #16564: do not drop survivor ownership on the floor (the
             // #14383 scan would have discarded it the same way): queue it
@@ -362,9 +569,9 @@ impl SharedNatAmbiguityIndex {
     pub(in crate::afxdp) fn forget(&mut self, key: &SessionKey) {
         self.aliases.remove(key);
         self.owners.remove(key);
-        // #16564: queued claims for a forgotten alias are dead.
-        self.unrecorded_set.retain(|(queued, _)| queued != key);
-        self.unrecorded.retain(|(queued, _)| queued != key);
+        // #16564/#19305: queued claims for a forgotten alias are dead;
+        // unlink directly via `unrecorded_by_key` without scanning the FIFO.
+        self.remove_all_unrecorded_for_key(key);
     }
 
     pub(in crate::afxdp) fn unique_owner(&self, key: &SessionKey) -> Option<&SessionKey> {
@@ -378,8 +585,12 @@ impl SharedNatAmbiguityIndex {
         self.aliases.clear();
         self.wire_owners.clear();
         self.owners.clear();
-        self.unrecorded.clear();
-        self.unrecorded_set.clear();
+        self.unrecorded_nodes.clear();
+        self.unrecorded_free.clear();
+        self.unrecorded_head = None;
+        self.unrecorded_tail = None;
+        self.unrecorded_by_key.clear();
+        self.unrecorded_live = 0;
     }
 
     // ---- #15106: per-wire-key live-owner multiset -------------------------
@@ -1229,3 +1440,7 @@ mod bare_tuple_keyed_hash_tests_12778 {
 #[cfg(test)]
 #[path = "session_index_keyed_hash_19405_tests.rs"]
 mod keyed_hash_19405_tests;
+
+#[cfg(test)]
+#[path = "session_index_o1_backfill_19305_tests.rs"]
+mod o1_backfill_19305_tests;
