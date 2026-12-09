@@ -556,7 +556,7 @@ func (s *Store) ShowRollbackSetPath(n int, path []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return tree.FormatPathSet(path), nil
+	return tree.FormatPathSetBounded(path, config.MaxFormatSetBytes, config.MaxFormatSetLines)
 }
 
 // ShowRollbackJSON returns rollback slot n (0 = active) as JSON.
@@ -837,7 +837,7 @@ func (s *Store) ShowRollbackSetRedactedPath(n int, path []string) (string, error
 	if err != nil {
 		return "", err
 	}
-	return tree.FormatPathSetRedacted(path), nil
+	return tree.FormatPathSetRedactedBounded(path, config.MaxFormatSetBytes, config.MaxFormatSetLines)
 }
 
 // ShowRollbackJSONRedacted renders rollback slot n (0 = active) as JSON

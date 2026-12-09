@@ -229,25 +229,25 @@ func pruneEmptyUnannotatedInterfaces19259(t *ConfigTree) {
 
 // formatActiveEffectiveSetLines19259 renders the effective (inactive-pruned)
 // set lines of t without mutating t, symmetrically skipping unannotated empty
-// `interfaces {}` containers whose children were all inactive (#19259).
-func formatActiveEffectiveSetLines19259(t *ConfigTree) []string {
+// `interfaces {}` containers whose children were all inactive (#19259), while
+// enforcing the flat-set lowering budget (#19328).
+func formatActiveEffectiveSetLines19259(t *ConfigTree) ([]string, error) {
 	if t == nil {
-		return nil
+		return nil, nil
 	}
 	activeTree := t.WithoutInactive()
-	var out []string
+	kept := make([]*Node, 0, len(activeTree.Children))
 	for _, n := range activeTree.Children {
 		if isEmptyUnannotatedInterfacesNode19259(n) {
 			continue
 		}
-		tmp := ConfigTree{Children: []*Node{n}}
-		for _, l := range strings.Split(tmp.FormatSet(), "\n") {
-			if l = strings.TrimSpace(l); l != "" {
-				out = append(out, l)
-			}
-		}
+		kept = append(kept, n)
 	}
-	return out
+	if len(kept) == 0 {
+		return nil, nil
+	}
+	filtered := ConfigTree{Children: kept}
+	return filtered.FormatSetLinesBounded(nil, MaxFormatSetBytes, MaxFormatSetLines)
 }
 
 func expandInterfaceRangesForAuthz19259(t *ConfigTree) error {
@@ -318,8 +318,11 @@ func ExpandedMutationLines(t *ConfigTree) ([]string, error) {
 	if err := expandInterfaceRangesForAuthz19259(plainClone); err != nil {
 		return nil, err
 	}
-	for _, line := range strings.Split(plainClone.FormatSet(), "\n") {
-		line = strings.TrimSpace(line)
+	plainLines, err := plainClone.FormatSetLinesBounded(nil, MaxFormatSetBytes, MaxFormatSetLines)
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range plainLines {
 		if line == "" || seen[line] {
 			continue
 		}
@@ -371,8 +374,11 @@ func expandedNodeViewLines16428(t *ConfigTree) (lines []string, anyOK bool, rang
 			return nil, false, err
 		}
 		anyOK = true
-		for _, line := range strings.Split(clone.FormatSet(), "\n") {
-			line = strings.TrimSpace(line)
+		viewLines, err := clone.FormatSetLinesBounded(nil, MaxFormatSetBytes, MaxFormatSetLines)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, line := range viewLines {
 			if line == "" || seen[line] {
 				continue
 			}
@@ -469,8 +475,14 @@ func authorizeConfigLoadExpansion14981(cfg *Config, class string, candidate *Con
 		replayFlat(after, strings.Split(uncommented, "\n"))
 	} else if hierParsed != nil {
 		// Mirror Store.LoadMergeAsPlantClass: lower hierarchical body via
-		// FormatSetForLoadMerge and replay onto the cloned candidate.
-		replayFlat(after, strings.Split(hierParsed.FormatSetForLoadMerge(), "\n"))
+		// bounded FormatSetLinesForLoadMergeBounded and replay onto the cloned
+		// candidate (#19328).
+		mergeLines, merr := hierParsed.FormatSetLinesForLoadMergeBounded(MaxFormatSetBytes, MaxFormatSetLines)
+		if merr != nil {
+			return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+				"the load content cannot be lowered for group adjudication: %w", class, merr)
+		}
+		replayFlat(after, mergeLines)
 	}
 	return AuthorizeExpandedCandidate(cfg, class, after, candidate)
 }
@@ -596,9 +608,18 @@ func authorizeRemovedLinesWithExpanded19259(
 	activeExpanded []string,
 ) error {
 	// Leg 1: literal authored line removals.
-	candLiteral := literalSetLines19259(candidate)
+	candLiteral, err := literalSetLines19259(candidate)
+	if err != nil {
+		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+			"the candidate tree cannot be rendered for removal adjudication: %w", class, err)
+	}
+	activeLiteral, err := literalSetLines19259(active)
+	if err != nil {
+		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+			"the active tree cannot be rendered for removal adjudication: %w", class, err)
+	}
 	candLiteralSet := canonicalCommitSet17830(candLiteral)
-	for line := range literalSetLines19259(active) {
+	for line := range activeLiteral {
 		if canonicalCommitSetsContain17830(candLiteralSet, line) {
 			continue
 		}
@@ -608,9 +629,18 @@ func authorizeRemovedLinesWithExpanded19259(
 	}
 
 	// Leg 2: effective-active (inactive-pruned + expanded) line removals.
-	candEff := effectiveActiveSetLines19259(candidate, candExpanded)
+	candEff, err := effectiveActiveSetLines19259(candidate, candExpanded)
+	if err != nil {
+		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+			"the candidate tree cannot be rendered for removal adjudication: %w", class, err)
+	}
+	activeEff, err := effectiveActiveSetLines19259(active, activeExpanded)
+	if err != nil {
+		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+			"the active tree cannot be rendered for removal adjudication: %w", class, err)
+	}
 	candEffSet := canonicalCommitSet17830(candEff)
-	for line := range effectiveActiveSetLines19259(active, activeExpanded) {
+	for line := range activeEff {
 		if canonicalCommitSetsContain17830(candEffSet, line) {
 			continue
 		}
@@ -621,31 +651,39 @@ func authorizeRemovedLinesWithExpanded19259(
 	return nil
 }
 
-func literalSetLines19259(t *ConfigTree) map[string]bool {
+func literalSetLines19259(t *ConfigTree) (map[string]bool, error) {
 	set := make(map[string]bool)
 	if t == nil {
-		return set
+		return set, nil
 	}
-	for _, l := range strings.Split(t.FormatSet(), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
+	lines, err := t.FormatSetLinesBounded(nil, MaxFormatSetBytes, MaxFormatSetLines)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range lines {
+		if l != "" {
 			set[l] = true
 		}
 	}
-	return set
+	return set, nil
 }
 
-func effectiveActiveSetLines19259(t *ConfigTree, expanded []string) map[string]bool {
+func effectiveActiveSetLines19259(t *ConfigTree, expanded []string) (map[string]bool, error) {
 	set := make(map[string]bool)
 	if t == nil {
-		return set
+		return set, nil
 	}
-	for _, l := range formatActiveEffectiveSetLines19259(t) {
+	lines, err := formatActiveEffectiveSetLines19259(t)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range lines {
 		set[l] = true
 	}
 	for _, l := range expanded {
 		set[l] = true
 	}
-	return set
+	return set, nil
 }
 
 // authorizeExpandedTree14981 runs the addition leg alone (preserved for direct
@@ -700,7 +738,12 @@ func authorizeExpandedLines19259(
 				activeSet[canonicalCommitLineIdentity17830(l)] = true
 			}
 		}
-		for _, l := range formatActiveEffectiveSetLines19259(active) {
+		activeEffLines, err := formatActiveEffectiveSetLines19259(active)
+		if err != nil {
+			return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+				"the active tree cannot be rendered for adjudication: %w", class, err)
+		}
+		for _, l := range activeEffLines {
 			activeSet[canonicalCommitLineIdentity17830(l)] = true
 		}
 	}

@@ -379,7 +379,12 @@ func authorizeSubtreeMutation16784(cfg *Config, class string, tree *ConfigTree, 
 		if len(path) == 0 {
 			continue
 		}
-		for _, line := range subtreeSetLines16784(tree, path) {
+		subLines, err := subtreeSetLines16784(tree, path)
+		if err != nil {
+			return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+				"the subtree cannot be rendered for adjudication: %w", class, err)
+		}
+		for _, line := range subLines {
 			if err := authorizeSetLineDescendant16784(cfg, class, rules, line); err != nil {
 				return err
 			}
@@ -485,17 +490,16 @@ func subtreeMutationPathTokens17830(editPath, parts []string, quoted []bool) [][
 // formatted exactly as FormatPathSet renders them (inactive nodes
 // also emit their set lines, so a denied leaf inside a deactivated
 // subtree is still priced — delete destroys it either way).
-func subtreeSetLines16784(tree *ConfigTree, path []string) []string {
+func subtreeSetLines16784(tree *ConfigTree, path []string) ([]string, error) {
 	if tree == nil || len(path) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := tree.FormatPathSet(path)
-	if strings.TrimSpace(out) == "" {
-		return nil
+	rawLines, err := tree.FormatPathSetLinesBounded(path, MaxFormatSetBytes, MaxFormatSetLines)
+	if err != nil {
+		return nil, err
 	}
 	var lines []string
-	for _, l := range strings.Split(out, "\n") {
-		l = strings.TrimSpace(l)
+	for _, l := range rawLines {
 		if l == "" || strings.HasPrefix(l, "deactivate ") || strings.HasPrefix(l, "annotate ") {
 			// The set lines already carry every node's path; the
 			// deactivate/annotate renderings repeat a priced path.
@@ -503,7 +507,7 @@ func subtreeSetLines16784(tree *ConfigTree, path []string) []string {
 		}
 		lines = append(lines, l)
 	}
-	return lines
+	return lines, nil
 }
 
 // AuthorizeConfigMutationOnCandidate is AuthorizeConfigMutation plus
@@ -555,9 +559,13 @@ func AuthorizeConfigMutationOnCandidate(cfg *Config, class string, editPath []st
 // FormatSet quoting/escaping (#17689) so callers that re-lex the lines
 // (LoadMutationLines -> AuthorizeConfigMutation) keep exact token boundaries.
 // Returns nil when the line does not split into more than one statement.
-func executedMutationSetLines(editPath, parts []string, quoted []bool) []string {
+func executedMutationSetLines(editPath, parts []string, quoted []bool) ([]string, error) {
+	return executedMutationSetLinesBounded(editPath, parts, quoted, MaxFormatSetBytes, MaxFormatSetLines)
+}
+
+func executedMutationSetLinesBounded(editPath, parts []string, quoted []bool, maxBytes, maxLines int) ([]string, error) {
 	if len(parts) == 0 || parts[0] != "set" {
-		return nil
+		return nil, nil
 	}
 	full := make([]string, 0, len(editPath)+len(parts)-1)
 	full = append(full, editPath...)
@@ -574,7 +582,7 @@ func executedMutationSetLines(editPath, parts []string, quoted []bool) []string 
 			}
 		}
 		if !q && strings.Contains(tok, `"`) {
-			return nil
+			return nil, nil
 		}
 		// #17689: escaped double quotes are legal string data. Preserve
 		// the quoted token by escaping it symmetrically with readString
@@ -593,19 +601,27 @@ func executedMutationSetLines(editPath, parts []string, quoted []bool) []string 
 	}
 	_, path, pq, grouped, closed, err := ParseSetVerbGroupedClosed(b.String())
 	if err != nil || len(path) == 0 {
-		return nil
+		return nil, nil
 	}
 	tree := &ConfigTree{}
 	if err := tree.SetPathQuotedGrouped(path, pq, grouped, closed); err != nil {
-		return nil
+		return nil, nil
 	}
-	rendered := strings.TrimSpace(tree.FormatSet())
-	if rendered == "" {
-		return nil
+	if !treeHasMultipleSetLines(tree.Children) {
+		return nil, nil
+	}
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("%w: output exceeds budget (#19328)", ErrFormatSetBudgetExceeded)
+	}
+	if maxLines <= 0 {
+		return nil, fmt.Errorf("%w: line count exceeds budget (#19328)", ErrFormatSetBudgetExceeded)
+	}
+	renderedLines, err := tree.FormatSetLinesBounded(nil, maxBytes, maxLines)
+	if err != nil {
+		return nil, err
 	}
 	var out []string
-	for _, line := range strings.Split(rendered, "\n") {
-		line = strings.TrimSpace(line)
+	for _, line := range renderedLines {
 		if line == "" {
 			continue
 		}
@@ -616,9 +632,9 @@ func executedMutationSetLines(editPath, parts []string, quoted []bool) []string 
 		out = append(out, line)
 	}
 	if len(out) <= 1 {
-		return nil
+		return nil, nil
 	}
-	return out
+	return out, nil
 }
 
 // executedMutationPaths16598 returns the canonical, unquoted paths the store
@@ -630,10 +646,10 @@ func executedMutationSetLines(editPath, parts []string, quoted []bool) []string 
 // `set apply-groups g "security" "ssh-known-hosts" ...`) cannot hide a fenced
 // or denied path from token-boundary matching. nil means the decomposition did
 // not apply and the caller keeps the joined path as its floor.
-func executedMutationPaths16598(editPath, parts []string, quoted []bool) []string {
-	lines := executedMutationSetLines(editPath, parts, quoted)
-	if len(lines) == 0 {
-		return nil
+func executedMutationPaths16598(editPath, parts []string, quoted []bool) ([]string, error) {
+	lines, err := executedMutationSetLines(editPath, parts, quoted)
+	if err != nil || len(lines) == 0 {
+		return nil, err
 	}
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
@@ -643,7 +659,7 @@ func executedMutationPaths16598(editPath, parts []string, quoted []bool) []strin
 		}
 		out = append(out, strings.TrimSpace(strings.TrimPrefix(line, "set ")))
 	}
-	return out
+	return out, nil
 }
 
 // lexConfigMutationLine9938 tokenizes a config-mode line THE WAY THE STORE DOES,
@@ -969,7 +985,11 @@ func authorizeConfigMutationDepth9939(cfg *Config, class string, editPath []stri
 	// joined path, which stays as a floor so a deny matching only the
 	// joined spelling keeps its verdict. The credential surcharge below
 	// likewise sees every executed statement.
-	splitPaths16598 := executedMutationPaths16598(editPath, parts, quoted)
+	splitPaths16598, splitErr := executedMutationPaths16598(editPath, parts, quoted)
+	if splitErr != nil {
+		return fmt.Errorf("permission denied: login class %q restricts configuration paths, and "+
+			"the mutation cannot be lowered for adjudication: %w", class, splitErr)
+	}
 	if len(splitPaths16598) > 0 {
 		gated = true
 	}

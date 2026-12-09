@@ -613,6 +613,9 @@ func parseOverrideContent(content string) (*config.ConfigTree, error) {
 		if len(errs) > 0 {
 			return nil, fmt.Errorf("parse error: %v", errs[0])
 		}
+		if err := tree.CheckFormatSetBudget(config.MaxFormatSetBytes, config.MaxFormatSetLines); err != nil {
+			return nil, fmt.Errorf("config too large: %w", err)
+		}
 		return tree, nil
 	}
 	lines := strings.Split(flatContent, "\n")
@@ -623,7 +626,31 @@ func parseOverrideContent(content string) (*config.ConfigTree, error) {
 	if _, err := replayFlatLines15999(tree, lines); err != nil {
 		return nil, err
 	}
+	// #19328: also check flat-branch output budget so a #16598 schema-splitting
+	// flat `set` line cannot bypass the hierarchical lowering ceiling.
+	if err := tree.CheckFormatSetBudget(config.MaxFormatSetBytes, config.MaxFormatSetLines); err != nil {
+		return nil, fmt.Errorf("config too large: %w", err)
+	}
 	return tree, nil
+}
+
+// checkCandidateFormatSetBudgetProgress enforces the flat-set lowering budget
+// on a candidate mutation result (#19328). Mirroring #15999's result-based
+// shrink rule, an already-over-budget candidate stays repairable: a mutation
+// that strictly shrinks the tree is admitted, while any mutation that pushes a
+// within-budget candidate over budget or fails to shrink an over-budget
+// candidate is refused with s.candidate left untouched.
+func checkCandidateFormatSetBudgetProgress(base, working *config.ConfigTree) error {
+	err := working.CheckFormatSetBudget(config.MaxFormatSetBytes, config.MaxFormatSetLines)
+	if err == nil {
+		return nil
+	}
+	if base != nil && base.CheckFormatSetBudget(config.MaxFormatSetBytes, config.MaxFormatSetLines) != nil {
+		if working.NodeCount() < base.NodeCount() {
+			return nil
+		}
+	}
+	return fmt.Errorf("config too large: %w", err)
 }
 
 // LoadMerge merges the parsed input into the existing candidate config.
@@ -661,7 +688,6 @@ func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) err
 	if err != nil {
 		return fmt.Errorf("parse error: %w", err)
 	}
-	lines := strings.Split(flatContent, "\n")
 
 	// #5187: merge into a deep clone of the candidate and swap it in only on
 	// complete success. Both branches below previously applied each line
@@ -675,6 +701,7 @@ func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) err
 	working := s.candidate.Clone()
 
 	if isSetFormat {
+		lines := strings.Split(flatContent, "\n")
 		// #3442 M3: once flat set-format is selected, every non-comment line
 		// MUST start with a recognized verb. Otherwise ParseSetVerb treats a
 		// typo/free-text line (e.g. "not-a-set-line") as a bare `set` path and
@@ -709,8 +736,14 @@ func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) err
 		// emits a `deactivate <path>` line after every inactive node's `set`
 		// line(s), so the hierarchical -> flat -> tree round trip must honor
 		// the deactivate verb (#2008 H1) to preserve Inactive — applying it as
-		// a plain set would silently re-activate the node.
-		setLines := strings.Split(tree.FormatSetForLoadMerge(), "\n")
+		// a plain set would silently re-activate the node. Lower with an
+		// explicit cumulative byte/line bound before allocating so a long
+		// ancestor x many leaves cannot amplify into multi-GiB RAM under
+		// Store.mu (#19328).
+		setLines, err := tree.FormatSetLinesForLoadMergeBounded(config.MaxFormatSetBytes, config.MaxFormatSetLines)
+		if err != nil {
+			return fmt.Errorf("merge: config too large: %w", err)
+		}
 		if _, err := replayFlatLinesMode15999(working, setLines, false); err != nil {
 			// Hierarchical branch: parent behavior wrapped the RAW
 			// applyEditLine error with "merge:" (no scrub) — restoring
@@ -721,6 +754,9 @@ func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) err
 		}
 	}
 
+	if err := checkCandidateFormatSetBudgetProgress(s.candidate, working); err != nil {
+		return fmt.Errorf("merge: %w", err)
+	}
 	config.StampChangedEventPlantClasses(s.candidate, working, plantClass)
 	s.candidate = working
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
@@ -963,6 +999,9 @@ func (s *Store) LoadSetAsPlantClass(sessionID, plantClass, content string) (int,
 	count, err := replayFlatLines15999(working, lines)
 	if err != nil {
 		return count, err
+	}
+	if err := checkCandidateFormatSetBudgetProgress(s.candidate, working); err != nil {
+		return 0, err
 	}
 	config.StampChangedEventPlantClasses(s.candidate, working, plantClass)
 	s.candidate = working

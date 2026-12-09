@@ -2163,8 +2163,16 @@ func (s *Store) CommitDiffSummary() string {
 	// Render while the store read lock protects tree traversal. Returned line
 	// strings remain valid after unlock, so diffing can run without cloning
 	// either tree or building the full formatted strings.
-	activeLines := s.active.FormatSetLines(nil)
-	candidateLines := s.candidate.FormatSetLines(activeLines)
+	activeLines, err := s.active.FormatSetLinesBounded(nil, config.MaxFormatSetBytes, config.MaxFormatSetLines)
+	if err != nil {
+		s.mu.RUnlock()
+		return fmt.Sprintf("diff summary unavailable: %v", err)
+	}
+	candidateLines, err := s.candidate.FormatSetLinesBounded(activeLines, config.MaxFormatSetBytes, config.MaxFormatSetLines)
+	if err != nil {
+		s.mu.RUnlock()
+		return fmt.Sprintf("diff summary unavailable: %v", err)
+	}
 	s.mu.RUnlock()
 
 	// Order-aware sequence diff (#15168, B24-01): the previous code sorted

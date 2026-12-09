@@ -1441,6 +1441,15 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("sync config parse error: %v", errs[0])
 	}
+	// Tolerant HA peer-sync ingress (#1960/#1476/#1798/#19328): never reject a
+	// peer-synced tree solely on flat-set lowering budget (which SyncApplyGated
+	// does not invoke), or a standby could enter a permanent HA config-sync
+	// divergence loop during rolling upgrades. Downstream show/diff/authz paths
+	// on the standby enforce MaxFormatSetBytes/MaxFormatSetLines independently.
+	if err := tree.CheckFormatSetBudget(config.MaxFormatSetBytes, config.MaxFormatSetLines); err != nil {
+		slog.Warn("peer-synced config exceeds flat set lowering budget; proceeding under tolerant HA sync ingress",
+			"err", err, "issue", "#19328")
+	}
 
 	// Let caller patch the tree (e.g. preserve local chassis cluster settings).
 	if chassisPreserve != nil {

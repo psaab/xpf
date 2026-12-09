@@ -398,38 +398,14 @@ func (t *ConfigTree) FormatSet() string {
 // non-empty, trimmed line, matching splitLines(FormatSet()). If reuse contains
 // an equal line at the same position, that existing string is reused.
 //
-// CommitDiffSummary uses this to avoid allocating both whole-tree clones,
-// full formatted strings, and split-line copies just to compare statements.
+// Returns nil if lowering exceeds MaxFormatSetBytes or MaxFormatSetLines
+// (#19328). Error-sensitive callers (authorization, load, diff summary) MUST
+// use FormatSetLinesBounded so budget overflow is handled explicitly rather
+// than mistaken for an empty configuration.
 func (t *ConfigTree) FormatSetLines(reuse []string) []string {
-	lines := make([]string, 0, countFormatSetLines(t.Children))
-	lineBuffer := make([]byte, 0, 128)
-	walker := newFormatSetLineWalker(nil, nil, nil, false,
-		func(verb string, path []string, forceQuote, group []bool, annotation string, _ int) {
-			lineBuffer = appendFormatSetLine(lineBuffer[:0], verb, path, forceQuote, group, annotation)
-			if index := len(lines); index < len(reuse) && equalFormatSetLine(lineBuffer, reuse[index]) {
-				lines = append(lines, reuse[index])
-				return
-			}
-			lines = append(lines, string(lineBuffer))
-		})
-	walker.walk(t.Children)
-	return lines
-}
-
-func countFormatSetLines(nodes []*Node) int {
-	lines := 0
-	for _, n := range nodes {
-		if n.IsLeaf || len(n.Children) == 0 {
-			lines++
-		} else {
-			lines += countFormatSetLines(n.Children)
-		}
-		if n.Annotation != "" {
-			lines++
-		}
-		if n.Inactive {
-			lines++
-		}
+	lines, err := t.FormatSetLinesBounded(reuse, MaxFormatSetBytes, MaxFormatSetLines)
+	if err != nil {
+		return nil
 	}
 	return lines
 }
@@ -440,9 +416,11 @@ func countFormatSetLines(nodes []*Node) int {
 // that leaves never acquire bracket delimiters, while a merge replay must
 // preserve leaf bracket provenance for provenance-based validation (#10084).
 func (t *ConfigTree) FormatSetForLoadMerge() string {
-	var b strings.Builder
-	formatSetNodesMode(&b, t.Children, nil, nil, nil, true)
-	return b.String()
+	out, err := t.FormatSetForLoadMergeBounded(MaxFormatSetBytes, MaxFormatSetLines)
+	if err != nil {
+		return fmt.Sprintf("%% display set failed: %v\n", err)
+	}
+	return out
 }
 
 // nodeKeyBracketMask returns the per-key BRACKET mask for one node's
@@ -478,48 +456,11 @@ func (t *ConfigTree) FormatPathSet(path []string) string {
 }
 
 func renderScopedSet(sel scopedSelection) string {
-	if sel.wholeTree {
-		var b strings.Builder
-		formatSetNodes(&b, sel.matches, nil, nil, nil)
-		return b.String()
+	out, err := renderScopedSetBounded(sel, MaxFormatSetBytes, MaxFormatSetLines)
+	if err != nil {
+		return fmt.Sprintf("%% display set failed: %v\n", err)
 	}
-	if len(sel.matches) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for _, n := range sel.matches {
-		// The ancestor prefix is reconstructed from the REQUESTED path, not
-		// walked, so no node is available to source its quote provenance from;
-		// only the matched node's own keys carry a mask (#6673). In redacted
-		// mode, displayPrefix already masks any secret ancestor component
-		// (#15942 / #15973).
-		prefix, prefixQuote, prefixGroup := appendNodeKeysGrouped(sel.displayPrefix, nil, nil, n)
-		if n.IsLeaf {
-			fmt.Fprintf(&b, "set %s\n", joinKeysProvGrouped(prefix, prefixQuote, prefixGroup))
-		} else {
-			if len(n.Children) == 0 {
-				fmt.Fprintf(&b, "set %s\n", joinKeysProvGrouped(prefix, prefixQuote, prefixGroup))
-			}
-			formatSetNodes(&b, n.Children, prefix, prefixQuote, prefixGroup)
-		}
-		if n.Annotation != "" {
-			fmt.Fprintf(&b, "annotate %s %s\n", joinKeysProvGrouped(prefix, prefixQuote, prefixGroup), EscapedAnnotation(n.Annotation))
-		}
-		if n.Inactive {
-			fmt.Fprintf(&b, "deactivate %s\n", joinKeysProvGrouped(prefix, prefixQuote, prefixGroup))
-		}
-	}
-	return b.String()
-}
-
-// formatSetNodes renders nodes as flat `set` commands. A deactivated node
-// (#2008 H1) is emitted as its normal `set` line(s) followed by a
-// `deactivate <path>` line — matching Junos `show | display set`, which
-// models deactivation as the separate `deactivate` verb rather than an
-// inline token. Loading such output replays the `set` then the
-// `deactivate`, restoring the Inactive flag.
-func formatSetNodes(b *strings.Builder, nodes []*Node, prefix []string, prefixQuote, prefixGroup []bool) {
-	formatSetNodesMode(b, nodes, prefix, prefixQuote, prefixGroup, false)
+	return out
 }
 
 func policyStatementTermPath12598(path []string) bool {
@@ -534,29 +475,15 @@ func policyStatementTermPath12598(path []string) bool {
 	return false
 }
 
-func formatSetNodesMode(b *strings.Builder, nodes []*Node, prefix []string, prefixQuote, prefixGroup []bool, preserveLeafBrackets bool) {
-	walker := newFormatSetLineWalker(prefix, prefixQuote, prefixGroup, preserveLeafBrackets,
-		func(verb string, path []string, forceQuote, group []bool, annotation string, singleBracketFrom int) {
-			pathText := joinKeysProvGroupedFrom(path, forceQuote, group, singleBracketFrom)
-			switch verb {
-			case "annotate":
-				fmt.Fprintf(b, "annotate %s %s\n", pathText, EscapedAnnotation(annotation))
-			default:
-				fmt.Fprintf(b, "%s %s\n", verb, pathText)
-			}
-		})
-	walker.walk(nodes)
-}
-
 type formatSetLineWalker struct {
 	path                 []string
 	pathQuote            []bool
 	pathGroup            []bool
 	preserveLeafBrackets bool
-	emit                 func(verb string, path []string, forceQuote, group []bool, annotation string, singleBracketFrom int)
+	emit                 func(verb string, path []string, forceQuote, group []bool, annotation string, singleBracketFrom int) error
 }
 
-func newFormatSetLineWalker(prefix []string, prefixQuote, prefixGroup []bool, preserveLeafBrackets bool, emit func(verb string, path []string, forceQuote, group []bool, annotation string, singleBracketFrom int)) formatSetLineWalker {
+func newFormatSetLineWalker(prefix []string, prefixQuote, prefixGroup []bool, preserveLeafBrackets bool, emit func(verb string, path []string, forceQuote, group []bool, annotation string, singleBracketFrom int) error) formatSetLineWalker {
 	walker := formatSetLineWalker{
 		path:                 append([]string(nil), prefix...),
 		pathQuote:            make([]bool, len(prefix)),
@@ -584,9 +511,17 @@ func (w *formatSetLineWalker) appendNodeKeys(n *Node) {
 	}
 }
 
-func (w *formatSetLineWalker) walk(nodes []*Node) {
+func (w *formatSetLineWalker) walk(nodes []*Node) error {
 	baseLen := len(w.path)
+	defer func() {
+		w.path = w.path[:baseLen]
+		w.pathQuote = w.pathQuote[:baseLen]
+		w.pathGroup = w.pathGroup[:baseLen]
+	}()
 	for _, n := range canonicalOrder(nodes) {
+		if n == nil {
+			continue
+		}
 		w.path = w.path[:baseLen]
 		w.pathQuote = w.pathQuote[:baseLen]
 		w.pathGroup = w.pathGroup[:baseLen]
@@ -597,12 +532,18 @@ func (w *formatSetLineWalker) walk(nodes []*Node) {
 			singleBracketFrom = len(w.path) - len(n.Keys)
 		}
 		if n.IsLeaf || len(n.Children) == 0 {
-			w.emit("set", w.path, w.pathQuote, w.pathGroup, "", singleBracketFrom)
+			if err := w.emit("set", w.path, w.pathQuote, w.pathGroup, "", singleBracketFrom); err != nil {
+				return err
+			}
 		} else {
-			w.walk(n.Children)
+			if err := w.walk(n.Children); err != nil {
+				return err
+			}
 		}
 		if n.Annotation != "" {
-			w.emit("annotate", w.path, w.pathQuote, w.pathGroup, n.Annotation, singleBracketFrom)
+			if err := w.emit("annotate", w.path, w.pathQuote, w.pathGroup, n.Annotation, singleBracketFrom); err != nil {
+				return err
+			}
 		}
 		if !n.Inactive {
 			continue
@@ -610,67 +551,29 @@ func (w *formatSetLineWalker) walk(nodes []*Node) {
 		if w.preserveLeafBrackets && policyStatementTermPath12598(w.path) &&
 			len(n.Keys) == 1 && n.Keys[0] == "term" && len(n.Children) > 0 {
 			for _, child := range n.Children {
-				if len(child.Keys) == 0 {
+				if child == nil || len(child.Keys) == 0 {
 					continue
 				}
 				firstChildKey := child.keySpan(0, 1)
 				w.appendNodeKeys(firstChildKey)
-				w.emit("deactivate", w.path, w.pathQuote, w.pathGroup, "", -1)
+				if err := w.emit("deactivate", w.path, w.pathQuote, w.pathGroup, "", -1); err != nil {
+					return err
+				}
 				w.path = w.path[:baseLen+len(n.Keys)]
 				w.pathQuote = w.pathQuote[:baseLen+len(n.Keys)]
 				w.pathGroup = w.pathGroup[:baseLen+len(n.Keys)]
 			}
 		} else {
-			w.emit("deactivate", w.path, w.pathQuote, w.pathGroup, "", singleBracketFrom)
+			if err := w.emit("deactivate", w.path, w.pathQuote, w.pathGroup, "", singleBracketFrom); err != nil {
+				return err
+			}
 		}
 	}
-	w.path = w.path[:baseLen]
-	w.pathQuote = w.pathQuote[:baseLen]
-	w.pathGroup = w.pathGroup[:baseLen]
-}
-
-func appendFormatSetLine(line []byte, verb string, path []string, forceQuote, group []bool, annotation string) []byte {
-	line = append(line, verb...)
-	line = append(line, ' ')
-	line = appendFormatSetKeys(line, path, forceQuote, group)
-	if annotation != "" {
-		line = append(line, ' ')
-		line = appendFormatSetAnnotation(line, annotation)
-	}
-	return trimFormatSetLine(line)
+	return nil
 }
 
 func appendFormatSetKeys(line []byte, keys []string, forceQuote, group []bool) []byte {
-	first := true
-	if len(group) != len(keys) {
-		for i := range keys {
-			line = appendFormatSetKeyToken(line, &first, keys, forceQuote, i)
-		}
-		return line
-	}
-	for i := 0; i < len(keys); {
-		if !group[i] {
-			line = appendFormatSetKeyToken(line, &first, keys, forceQuote, i)
-			i++
-			continue
-		}
-		run := 0
-		for i+run < len(keys) && group[i+run] {
-			run++
-		}
-		if run < 2 {
-			line = appendFormatSetKeyToken(line, &first, keys, forceQuote, i)
-			i++
-			continue
-		}
-		line = appendFormatSetToken(line, &first, "[")
-		for j := i; j < i+run; j++ {
-			line = appendFormatSetGroupedKeyToken(line, &first, keys, forceQuote, j)
-		}
-		line = appendFormatSetToken(line, &first, "]")
-		i += run
-	}
-	return line
+	return appendFormatSetKeysFrom(line, keys, forceQuote, group, -1)
 }
 
 func appendFormatSetKeyToken(line []byte, first *bool, keys []string, forceQuote []bool, i int) []byte {

@@ -307,12 +307,16 @@ func LoadMutationLines(content string) ([]string, error) {
 		return nil, err
 	}
 	if flat {
+		budget := newFormatSetBudget(MaxFormatSetBytes, MaxFormatSetLines)
 		var lines []string
 		for _, raw := range strings.Split(uncommented, "\n") {
 			line := strings.TrimSpace(raw)
 			fields := strings.Fields(line)
 			if len(fields) == 0 || !loadMutationVerbs[fields[0]] {
 				continue
+			}
+			if err := budget.chargeLine(len(line) + 1); err != nil {
+				return nil, err
 			}
 			lines = append(lines, line)
 			// #16598: a flat `set` line the store splits at schema
@@ -329,7 +333,16 @@ func LoadMutationLines(content string) ([]string, error) {
 			// keep their verbatim adjudication.
 			if fields[0] == "set" {
 				parts, quoted := lexConfigMutationLine9938(line)
-				lines = append(lines, executedMutationSetLines(nil, parts, quoted)...)
+				splitLines, serr := executedMutationSetLinesBounded(nil, parts, quoted, budget.remainingBytes(), budget.remainingLines())
+				if serr != nil {
+					return nil, serr
+				}
+				for _, sl := range splitLines {
+					if err := budget.chargeLine(len(sl) + 1); err != nil {
+						return nil, err
+					}
+					lines = append(lines, sl)
+				}
 			}
 		}
 		return lines, nil
@@ -338,13 +351,7 @@ func LoadMutationLines(content string) ([]string, error) {
 	if tree == nil {
 		return nil, nil
 	}
-	var lines []string
-	for _, line := range strings.Split(tree.FormatSet(), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			lines = append(lines, line)
-		}
-	}
-	return lines, nil
+	return tree.FormatSetLinesBounded(nil, MaxFormatSetBytes, MaxFormatSetLines)
 }
 
 // AuthorizeConfigLoad adjudicates a `load` against the caller's configuration
