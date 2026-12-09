@@ -391,12 +391,13 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v6(
 /// error is addressed to the remote server, which is exactly who must
 /// associate it.
 ///
-/// #14665: on a COMPOSED SNAT+DNAT session the quote additionally
-/// carries the DNAT translation, restored here from the match's
-/// `original_dst` / `original_dst_port` (the pre-DNAT wire destination
-/// the remote sent from): outer destination and embedded source →
-/// that address, embedded source port → that port. Without this the
-/// private backend/client leaked.
+/// #14665 / #19316: on a COMPOSED SNAT+DNAT session the packet is being
+/// delivered to the real DNAT server (`nat.rewrite_dst` / `nat.rewrite_dst_port`),
+/// whose wire reply was `server:sp -> pool:pp` (while the client saw
+/// `VIP:vp -> client:cp`). Rewrite outer destination and embedded source to
+/// `nat.rewrite_dst`, and embedded source port to `nat.rewrite_dst_port` (when
+/// port-translated) so the server accepts the error and associates it with its
+/// socket while the private client remains translated to `nat.rewrite_src`.
 pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -450,15 +451,15 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
         pkt[8] = ttl - 1;
     }
 
-    // #14665: composed SNAT+DNAT — outer destination → the wire
-    // destination (`original_dst`), not the private backend. No-op
-    // when the quoted source already is that address (pure SNAT).
-    let wire_dst = match icmp_match.original_dst {
-        IpAddr::V4(v4) => v4,
-        _ => return None,
+    // #19316: composed SNAT+DNAT — outer destination → the real DNAT server
+    // (`nat.rewrite_dst`). Pure SNAT leaves outer destination untouched.
+    let dnat_dst = match icmp_match.nat.rewrite_dst {
+        Some(IpAddr::V4(v4)) => Some(v4),
+        Some(_) => return None,
+        None => None,
     };
-    if icmp_match.nat.rewrite_dst.is_some() {
-        pkt.get_mut(16..20)?.copy_from_slice(&wire_dst.octets());
+    if let Some(server_ip) = dnat_dst {
+        pkt.get_mut(16..20)?.copy_from_slice(&server_ip.octets());
     }
 
     // Outer source → the SNAT (external) address.
@@ -474,10 +475,10 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
         return None;
     }
 
-    // #14665: composed SNAT+DNAT — quoted source → the wire destination.
-    if icmp_match.nat.rewrite_dst.is_some() {
+    // #19316: composed SNAT+DNAT — quoted source → the real DNAT server.
+    if let Some(server_ip) = dnat_dst {
         pkt.get_mut(emb_ip_offset + 12..emb_ip_offset + 16)?
-            .copy_from_slice(&wire_dst.octets());
+            .copy_from_slice(&server_ip.octets());
     }
 
     // Embedded destination → the SNAT address (the quote's destination is
@@ -514,14 +515,15 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
         }
     }
 
-    // #14665: composed SNAT+DNAT — quoted source port → the wire
-    // destination port (`original_dst_port`).
-    if !emb_non_first_fragment && icmp_match.nat.rewrite_dst.is_some() {
-        let wire_dst_port = icmp_match.original_dst_port;
+    // #19316: composed SNAT+DNAT — quoted source port → the real DNAT server
+    // port (`nat.rewrite_dst_port`, when port-translated; preserved otherwise).
+    if !emb_non_first_fragment
+        && let Some(server_port) = icmp_match.nat.rewrite_dst_port
+    {
         let emb_proto = icmp_match.embedded_proto;
         if matches!(emb_proto, PROTO_TCP | PROTO_UDP) && pkt.len() >= emb_l4_offset + 4 {
             pkt.get_mut(emb_l4_offset..emb_l4_offset + 2)?
-                .copy_from_slice(&wire_dst_port.to_be_bytes());
+                .copy_from_slice(&server_port.to_be_bytes());
         }
     }
 
@@ -548,9 +550,9 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
 /// pseudo-header (canonicalizing a computed 0x0000 to 0xFFFF, same as the
 /// #5690 v6 builder).
 ///
-/// #14665: composed SNAT+DNAT additionally restores the outer
-/// destination, the quoted source, and the quoted source port from
-/// `original_dst` / `original_dst_port` — see the v4 twin.
+/// #14665 / #19316: composed SNAT66+DNAT66 additionally rewrites outer
+/// destination, quoted source, and quoted source port to the real DNAT server
+/// (`nat.rewrite_dst` / `nat.rewrite_dst_port`) — see the v4 twin.
 pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -601,15 +603,15 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
         pkt[7] = hop_limit - 1;
     }
 
-    // #14665: composed SNAT+DNAT — outer destination → the wire
-    // destination (`original_dst`). No-op without a destination rewrite.
-    let wire_dst_bytes = match icmp_match.original_dst {
-        IpAddr::V6(v6) => v6.octets(),
-        _ => return None,
+    // #19316: composed SNAT66+DNAT66 — outer destination → the real DNAT server
+    // (`nat.rewrite_dst`). Pure SNAT66/NPTv6 leaves outer destination untouched.
+    let dnat_dst_bytes = match icmp_match.nat.rewrite_dst {
+        Some(IpAddr::V6(v6)) => Some(v6.octets()),
+        Some(_) => return None,
+        None => None,
     };
-    let has_dst_nat = icmp_match.nat.rewrite_dst.is_some();
-    if has_dst_nat {
-        pkt.get_mut(24..40)?.copy_from_slice(&wire_dst_bytes);
+    if let Some(server_bytes) = dnat_dst_bytes {
+        pkt.get_mut(24..40)?.copy_from_slice(&server_bytes);
     }
 
     // Outer source → the translated (external) source.
@@ -623,14 +625,14 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
         return None;
     }
 
-    // #14665: quoted source → the wire destination (captured first for
-    // the checksum repair below).
+    // #19316: composed SNAT66+DNAT66 — quoted source → the real DNAT server
+    // (captured first for the quoted ICMPv6 checksum repair below).
     let old_emb_src_out: [u8; 16] = pkt[emb_ip_offset + 8..emb_ip_offset + 24]
         .try_into()
         .unwrap_or([0; 16]);
-    if has_dst_nat {
+    if let Some(server_bytes) = dnat_dst_bytes {
         pkt.get_mut(emb_ip_offset + 8..emb_ip_offset + 24)?
-            .copy_from_slice(&wire_dst_bytes);
+            .copy_from_slice(&server_bytes);
     }
 
     // #13650: capture pre-rewrite quoted dst for checksum repair.
@@ -655,16 +657,16 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
         }
     }
 
-    // #14665: composed SNAT+DNAT — quoted source port → the wire
-    // destination port (`original_dst_port`).
-    if has_dst_nat
+    // #19316: composed SNAT66+DNAT66 — quoted source port → the real DNAT
+    // server port (`nat.rewrite_dst_port`, when port-translated).
+    if let Some(server_port) = icmp_match.nat.rewrite_dst_port
         && let Some((emb_rel_l4, _)) = emb_l4
     {
         let emb_l4_offset = emb_ip_offset.checked_add(emb_rel_l4)?;
         let emb_proto = icmp_match.embedded_proto;
         if matches!(emb_proto, PROTO_TCP | PROTO_UDP) && pkt.len() >= emb_l4_offset + 4 {
             pkt.get_mut(emb_l4_offset..emb_l4_offset + 2)?
-                .copy_from_slice(&icmp_match.original_dst_port.to_be_bytes());
+                .copy_from_slice(&server_port.to_be_bytes());
         }
     }
 
@@ -687,11 +689,13 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
                 wo.extend(crate::afxdp::frame::ipv6_words_from_octets(old_emb_dst_out));
                 wn.extend(crate::afxdp::frame::ipv6_words_from_octets(snat_bytes));
             }
-            // #14665: quoted source rewrite (composed DNAT) also moves
-            // the quoted pseudo-header.
-            if has_dst_nat && old_emb_src_out != wire_dst_bytes {
+            // #14665 / #19316: quoted source rewrite (composed DNAT66) also
+            // moves the quoted pseudo-header.
+            if let Some(server_bytes) = dnat_dst_bytes
+                && old_emb_src_out != server_bytes
+            {
                 wo.extend(crate::afxdp::frame::ipv6_words_from_octets(old_emb_src_out));
-                wn.extend(crate::afxdp::frame::ipv6_words_from_octets(wire_dst_bytes));
+                wn.extend(crate::afxdp::frame::ipv6_words_from_octets(server_bytes));
             }
             if bearing {
                 if let Some(xlated) = icmp_match.nat.rewrite_src_port {

@@ -954,10 +954,19 @@ sync.
     forward-NAT arm, the quoted source itself on the fallback arm —
     porting the NAT64 RFC 792/4443 gate; a mismatch declines to
     ordinary flowless enforcement instead of authorizing delivery to
-    an arbitrary outer destination. Composed SNAT+DNAT outbound
-    errors now carry the outbound mark too, and the SNAT-outbound
-    builders restore the wire destination into the outer destination,
-    the quoted source, and the quoted source port.
+    an arbitrary outer destination. Composed SNAT+DNAT outbound errors
+    now carry the outbound mark too (including portless SNAT+DNAT), and
+    (**#19316**) the SNAT-outbound builders rewrite outer destination
+    and quoted source/source-port to the real DNAT server
+    (`rewrite_dst` / `rewrite_dst_port`) so the server accepts and
+    associates the error with its socket while the private client stays
+    translated to `rewrite_src`. Pure DNAT and inbound static-NAT
+    reply-quote errors (`R -> VIP` quoting `VIP:vp -> C:cp`, no source
+    rewrite) are likewise un-DNAT'd toward the real server (`R -> S`
+    quoting `S:sp -> C:cp`, preserving outer source `R` and routing to
+    `S`) on both owner workers (as-is reverse alias hit) and non-owner
+    workers (reply-key shared forward hit), keeping `outbound_snat ==
+    false` and PMTUD-only zone-validated RELATED admission.
     The untranslated RELATED shortcut is zone-scoped (#10671) and type-scoped
     (#10684). Only a resolved, nonzero quoted-session arrival zone that matches
     the packet's actual zone can bypass the reverse flowless policy pair, and

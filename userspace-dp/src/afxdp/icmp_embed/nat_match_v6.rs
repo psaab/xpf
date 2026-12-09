@@ -2,7 +2,8 @@ use super::*;
 use super::parse::{embedded_reply_key, parse_embedded_v6};
 use super::outer_error_atomic;
 use super::return_resolution::{
-    ReplyReverse, embedded_icmp_quoted_reply_resolution, embedded_icmp_return_resolution,
+    ReplyReverse, domain_scoped_fallback_resolution, embedded_icmp_quoted_reply_resolution,
+    embedded_icmp_return_resolution,
 };
 
 /// IPv6-outer branch of `try_embedded_icmp_nat_match_from_frame`.
@@ -359,56 +360,112 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v6(
     // outbound branch can reuse the forward companion's cached resolution
     // (egress toward the server) instead of the quoted-reply resolution.
     let quoted_is_reply = via_reply_key != sl_is_reverse;
-    // #14628: an outbound error matched via the reverse half carries the
-    // REVERSED decision; the outbound builders need the FORWARD decision
-    // (external source + translated port). Recover it from the locally
-    // installed forward companion when present. The canonical reverse key
-    // comes from the session table (`resolved` carries only the query key
-    // for a local hit); `reverse_session_key` on it yields the forward
-    // key. A shared-only reverse hit has no local companion to recover
-    // from and keeps the historical reversed-builder path (the HA-peer
-    // shared-map residual).
-    let forward_companion = if quoted_is_reply && sl_is_reverse {
-        let canonical_reverse = match ctx
-            .sessions
-            .probe_canonical_with_origin_at(query_key, now_ns)
-        {
-            crate::session::SessionExpiryProbe::Live((key, lookup, _origin))
-                if lookup.metadata.is_reverse =>
-            {
-                Some(key)
+    // #14628 / #19316: a reply-quote error matched via the reverse half carries
+    // the REVERSED decision; only reverse-half NAT shapes that actually consume
+    // the forward companion (non-fabric SNAT66/outbound-NPTv6/composed or pure
+    // DNAT66/inbound-static/inbound-NPTv6) recover `canonical_reverse` and
+    // `forward_companion`. Untranslated and #13772 fabric-ingress SNAT reverse
+    // hits skip these probes entirely.
+    let fabric_ingress = (meta.meta_flags & FABRIC_INGRESS_FLAG) != 0;
+    let reverse_is_snat = !fabric_ingress && sl_decision.nat.rewrite_dst.is_some();
+    let reverse_is_dnat_only = (sl_decision.nat.rewrite_src.is_some()
+        || sl_decision.nat.rewrite_src_port.is_some())
+        && sl_decision.nat.rewrite_dst.is_none();
+    let needs_reverse_forward_companion =
+        quoted_is_reply && sl_is_reverse && (reverse_is_snat || reverse_is_dnat_only);
+    let canonical_reverse = if needs_reverse_forward_companion {
+        match &resolved.key {
+            crate::afxdp::shared_ops::ResolvedSessionKey::Canonical(key) => Some(key.clone()),
+            crate::afxdp::shared_ops::ResolvedSessionKey::QueryKey => {
+                match ctx
+                    .sessions
+                    .probe_canonical_with_origin_at(query_key, now_ns)
+                {
+                    crate::session::SessionExpiryProbe::Live((key, lookup, _origin))
+                        if lookup.metadata.is_reverse =>
+                    {
+                        Some(key)
+                    }
+                    _ => None,
+                }
             }
-            _ => None,
-        };
-        canonical_reverse.and_then(|reverse_key| {
-            let forward_key =
-                crate::session::reverse_session_key(&reverse_key, sl_decision.nat);
-            ctx.sessions
-                .probe_with_origin_at(&forward_key, now_ns)
-                .map(|(lookup, _origin)| (forward_key, lookup))
-                .filter(|(_, lookup)| !lookup.metadata.is_reverse)
-        })
+        }
     } else {
         None
     };
+    let derived_forward_key = canonical_reverse
+        .as_ref()
+        .map(|rev_key| crate::session::reverse_session_key(rev_key, sl_decision.nat));
+    let forward_companion = derived_forward_key.as_ref().and_then(|forward_key| {
+        ctx.sessions
+            .probe_with_origin_at(forward_key, now_ns)
+            .map(|(lookup, _origin)| (forward_key.clone(), lookup))
+            .filter(|(_, lookup)| !lookup.metadata.is_reverse)
+            .or_else(|| {
+                lookup_shared_session(ctx.shared_sessions, forward_key)
+                    .or_else(|| {
+                        ctx.shared_owner_rg_indexes.and_then(|indexes| {
+                            lookup_shared_forward_wire_match(
+                                ctx.shared_forward_wire_sessions,
+                                indexes,
+                                forward_key,
+                            )
+                        })
+                    })
+                    .filter(|entry| !entry.metadata.is_reverse)
+                    .map(|entry| {
+                        let resolved_fwd = ResolvedSessionLookup::shared(entry);
+                        (forward_key.clone(), resolved_fwd.lookup)
+                    })
+            })
+    });
     let outbound_snat = if via_reply_key {
-        // #14665: composed SNAT+DNAT included — see the v4 twin.
+        // #14665 / #19316: composed SNAT66+DNAT66 included — see the v4 twin.
         !sl_is_reverse && sl_decision.nat.rewrite_src.is_some()
     } else if sl_is_reverse {
-        // Reverse-half shape of a source translation (incl. NPTv6 and, per
-        // #14665, composed SNAT+DNAT: `rewrite_dst` + `rewrite_dst_port`
-        // set with a source rewrite on the reverse half).
-        // Fabric-ingress frames are excluded: the redirecting node already
-        // re-NAT'd them (#13772), so at the peer the quote is the post-NAT
-        // wire form and the historical fabric policy-source path applies.
-        (meta.meta_flags & FABRIC_INGRESS_FLAG) == 0
-            && forward_companion.is_some()
-            && (sl_decision.nat.nptv6
-                || (sl_decision.nat.rewrite_dst.is_some()
-                    && (sl_decision.nat.rewrite_src.is_none()
-                        || sl_decision.nat.rewrite_dst_port.is_some())))
+        // Reverse-half shape of a source translation (pure SNAT66, outbound
+        // NPTv6, and port-translated or portless composed SNAT66+DNAT66).
+        // Gated on reverse `rewrite_dst` + forward `rewrite_src` (never bare
+        // `nptv6`, which would misclassify inbound NPTv6 whose forward half
+        // has `rewrite_src: None, rewrite_dst: Some(internal)`), with
+        // fabric-ingress excluded (#13772).
+        reverse_is_snat
+            && forward_companion
+                .as_ref()
+                .is_some_and(|(_, companion)| companion.decision.nat.rewrite_src.is_some())
     } else {
         false
+    };
+    // #19316: pure DNAT66 / inbound static-NAT / inbound NPTv6 reply-quote
+    // error (no source translation) — v6 twin of `nat_match_v4`.
+    let reply_dnat_only = quoted_is_reply
+        && !outbound_snat
+        && if via_reply_key {
+            !sl_is_reverse
+                && (sl_decision.nat.rewrite_dst.is_some()
+                    || sl_decision.nat.rewrite_dst_port.is_some())
+        } else {
+            sl_is_reverse && reverse_is_dnat_only
+        };
+    let (original_src, original_src_port) = if reply_dnat_only {
+        if via_reply_key {
+            (
+                sl_decision.nat.rewrite_dst.unwrap_or(emb_src_lookup),
+                sl_decision.nat.rewrite_dst_port.unwrap_or(hdr.src_port),
+            )
+        } else if let Some((_, companion)) = &forward_companion {
+            (
+                companion.decision.nat.rewrite_dst.unwrap_or(emb_src_lookup),
+                companion.decision.nat.rewrite_dst_port.unwrap_or(hdr.src_port),
+            )
+        } else if let Some(rev_key) = &canonical_reverse {
+            (rev_key.src_ip, rev_key.src_port)
+        } else {
+            let rev_key = resolved.key.as_ref(query_key);
+            (rev_key.src_ip, rev_key.src_port)
+        }
+    } else {
+        (emb_src_lookup, hdr.src_port)
     };
     // #19164 v3 + review (P2, P3-2): only a FORWARD quote (`!quoted_is_reply`)
     // carries the matched reverse, and `resolved` is moved only in the single
@@ -416,12 +473,33 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v6(
     let (resolution, reply_reverse, metadata) = if outbound_snat {
         let resolution = match &forward_companion {
             Some((_, companion)) => companion.decision.resolution,
-            None => embedded_icmp_quoted_reply_resolution(
-                ctx,
-                &shared_reverse_key,
-                emb_src_lookup,
-                now_ns,
-            ),
+            None if !sl_is_reverse => sl_decision.resolution,
+            None => {
+                let target = canonical_reverse
+                    .as_ref()
+                    .map(|rev_key| rev_key.src_ip)
+                    .unwrap_or(emb_src_lookup);
+                match &derived_forward_key {
+                    Some(fwd_key) => domain_scoped_fallback_resolution(ctx, fwd_key, None, target),
+                    None => embedded_icmp_quoted_reply_resolution(
+                        ctx,
+                        &shared_reverse_key,
+                        target,
+                        now_ns,
+                    ),
+                }
+            }
+        };
+        (resolution, None, resolved.lookup.metadata)
+    } else if reply_dnat_only {
+        let resolution = if !sl_is_reverse {
+            sl_decision.resolution
+        } else if let Some((_, companion)) = &forward_companion {
+            companion.decision.resolution
+        } else if let Some(fwd_key) = &derived_forward_key {
+            domain_scoped_fallback_resolution(ctx, fwd_key, None, original_src)
+        } else {
+            embedded_icmp_quoted_reply_resolution(ctx, &shared_reverse_key, original_src, now_ns)
         };
         (resolution, None, resolved.lookup.metadata)
     } else if sl_is_reverse && !via_reply_key {
@@ -434,6 +512,8 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v6(
         let metadata = resolved.lookup.metadata.clone();
         let reply_reverse = (!quoted_is_reply).then(|| ReplyReverse::new(resolved, query_key));
         (sl_decision.resolution, reply_reverse, metadata)
+    } else if quoted_is_reply {
+        (sl_decision.resolution, None, resolved.lookup.metadata)
     } else {
         let (resolution, reply_reverse) = embedded_icmp_return_resolution(
             ctx,
@@ -448,21 +528,36 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v6(
             resolved.lookup.metadata,
         )
     };
-    // #14628: hand the FORWARD decision to the outbound builders; every
-    // other arm keeps the matched entry's own decision bit-for-bit.
-    let match_nat = match &forward_companion {
-        Some((_, companion)) if outbound_snat => companion.decision.nat,
-        _ => sl_decision.nat,
-    };
-    // #14665: outbound (reply-quote) matches restore the wire destination
-    // from `original_dst`/`original_dst_port` — see the v4 twin. The
-    // forward companion's key carries the pre-DNAT VIP; a forward-half
-    // hit's quote already names it (`hdr.src_wire`).
-    let (original_dst, original_dst_port) = if outbound_snat {
+    // #14628 / #19316: hand the FORWARD decision to the outbound-SNAT builders.
+    // For a non-owner pure-DNAT66 reply hit (`reply_dnat_only && !sl_is_reverse`),
+    // flip the forward DNAT decision into the reverse-half shape so
+    // `build_nat_reversed_icmp_error_v6` rewrites outer dst + embedded
+    // src:port to `(S, sp)` while keeping outer src untouched (`had_dst_nat=false`),
+    // identical to the owner worker.
+    let match_nat = if outbound_snat {
         match &forward_companion {
+            Some((_, companion)) => companion.decision.nat,
+            None => sl_decision.nat,
+        }
+    } else if reply_dnat_only && !sl_is_reverse {
+        sl_decision
+            .nat
+            .reverse(hdr.dst, emb_src_lookup, hdr.dst_port, hdr.src_port)
+    } else {
+        sl_decision.nat
+    };
+    // #14665 / #19316: on an outbound-SNAT (reply-quote) match, carry the
+    // server-side destination tuple (`rewrite_dst`/`rewrite_dst_port` when
+    // composed with DNAT66, else the forward destination).
+    let (original_dst, original_dst_port) = if outbound_snat {
+        let fallback_dst = match &forward_companion {
             Some((forward_key, _)) => (forward_key.dst_ip, forward_key.dst_port),
             None => (IpAddr::V6(hdr.src_wire), hdr.src_port),
-        }
+        };
+        (
+            match_nat.rewrite_dst.unwrap_or(fallback_dst.0),
+            match_nat.rewrite_dst_port.unwrap_or(fallback_dst.1),
+        )
     } else {
         // Plain (non-forward-NAT) match: nothing to un-DNAT, so the
         // embedded dst is preserved unchanged (#3112 no-op).
@@ -483,8 +578,8 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v6(
     EmbeddedMatchOutcome::Match(EmbeddedIcmpMatch {
         reply_reverse,
         nat: match_nat,
-        original_src: emb_src_lookup,
-        original_src_port: hdr.src_port,
+        original_src,
+        original_src_port,
         original_dst,
         original_dst_port,
         embedded_proto: hdr.proto,

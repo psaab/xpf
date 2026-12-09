@@ -7979,11 +7979,13 @@ fn embedded_icmp_outer_dst_mismatch_no_match_v6_14665() {
     );
 }
 
-/// #14665 RED/GREEN (composed SNAT+DNAT, v4): the outbound error must
-/// carry the outbound mark and the SNAT-outbound builder must emit
-/// only wire identities — outer src = pool, outer dst = VIP, quote
-/// src = VIP:443, quote dst = pool:40000. Pre-fix the mark was off,
-/// the reversed builder ran, and the private client/backend leaked.
+/// #14665 / #19316 RED/GREEN (composed SNAT+DNAT, v4): the outbound error must
+/// carry the outbound mark and the SNAT-outbound builder must emit the
+/// backend-side wire identities — outer src = pool, outer dst = backend, quote
+/// src = backend:8443, quote dst = pool:40000 — so the real server accepts and
+/// associates the error with its socket (`backend:8443 -> pool:40000`) while
+/// the private client never leaks. (#19316 corrected #14665's VIP-to-VIP no-op
+/// on outer dst / quoted src.)
 #[test]
 fn embedded_icmp_composed_snat_dnat_outbound_renat_v4_14665() {
     let client_ip = Ipv4Addr::new(10, 1, 1, 5);
@@ -8033,12 +8035,12 @@ fn embedded_icmp_composed_snat_dnat_outbound_renat_v4_14665() {
     .expect("composed outbound error must match");
     assert_eq!(
         m.original_dst,
-        IpAddr::V4(vip_ip),
-        "#14665: match carries the pre-DNAT wire destination"
+        IpAddr::V4(backend_ip),
+        "#19316: match carries the real DNAT server destination"
     );
     assert_eq!(
-        m.original_dst_port, 443,
-        "#14665: match carries the pre-DNAT wire destination port"
+        m.original_dst_port, 8443,
+        "#19316: match carries the real DNAT server port"
     );
     assert!(
         m.outbound_snat,
@@ -8053,20 +8055,20 @@ fn embedded_icmp_composed_snat_dnat_outbound_renat_v4_14665() {
     assert_eq!(&ip[12..16], &pool_ip.octets(), "outer src = SNAT pool");
     assert_eq!(
         &ip[16..20],
-        &vip_ip.octets(),
-        "#14665: outer dst = wire destination (VIP), not the private backend"
+        &backend_ip.octets(),
+        "#19316: outer dst = real DNAT backend, not VIP"
     );
     let emb = &ip[28..];
     assert_eq!(
         &emb[12..16],
-        &vip_ip.octets(),
-        "#14665: quoted src = wire destination (VIP), not the private backend"
+        &backend_ip.octets(),
+        "#19316: quoted src = real DNAT backend, not VIP"
     );
     assert_eq!(&emb[16..20], &pool_ip.octets(), "quoted dst = SNAT pool");
     assert_eq!(
         &emb[20..22],
-        &443u16.to_be_bytes(),
-        "#14665: quoted src port = wire destination port"
+        &8443u16.to_be_bytes(),
+        "#19316: quoted src port = real DNAT backend port"
     );
     assert_eq!(
         &emb[22..24],
@@ -8077,12 +8079,12 @@ fn embedded_icmp_composed_snat_dnat_outbound_renat_v4_14665() {
     assert_eq!(checksum16(&ip[20..]), 0, "outer ICMP checksum verifies");
     assert_eq!(checksum16(&emb[..20]), 0, "embedded IPv4 checksum verifies");
     assert_ne!(&ip[12..16], &client_ip.octets());
-    assert_ne!(&ip[16..20], &backend_ip.octets());
-    assert_ne!(&emb[12..16], &backend_ip.octets());
+    assert_ne!(&ip[16..20], &vip_ip.octets());
+    assert_ne!(&emb[12..16], &vip_ip.octets());
     assert_ne!(&emb[16..20], &client_ip.octets());
 }
 
-/// #14665 RED/GREEN (composed SNAT+DNAT, v6): twin of the v4 cell.
+/// #14665 / #19316 RED/GREEN (composed SNAT+DNAT, v6): twin of the v4 cell.
 #[test]
 fn embedded_icmp_composed_snat_dnat_outbound_renat_v6_14665() {
     let client_v6: Ipv6Addr = "2001:db8:1::5".parse().expect("client");
@@ -8130,12 +8132,12 @@ fn embedded_icmp_composed_snat_dnat_outbound_renat_v6_14665() {
     .expect("composed v6 outbound error must match");
     assert_eq!(
         m.original_dst,
-        IpAddr::V6(vip_v6),
-        "#14665: v6 match carries the pre-DNAT wire destination"
+        IpAddr::V6(backend_v6),
+        "#19316: v6 match carries the real DNAT backend destination"
     );
     assert_eq!(
-        m.original_dst_port, 443,
-        "#14665: v6 match carries the pre-DNAT wire destination port"
+        m.original_dst_port, 8443,
+        "#19316: v6 match carries the real DNAT backend port"
     );
     assert!(
         m.outbound_snat,
@@ -8149,20 +8151,20 @@ fn embedded_icmp_composed_snat_dnat_outbound_renat_v6_14665() {
     assert_eq!(&ip[8..24], &pool_v6.octets(), "outer src = SNAT pool");
     assert_eq!(
         &ip[24..40],
-        &vip_v6.octets(),
-        "#14665: outer dst = wire destination (VIP)"
+        &backend_v6.octets(),
+        "#19316: outer dst = real DNAT backend, not VIP"
     );
     let emb = &ip[48..];
     assert_eq!(
         &emb[8..24],
-        &vip_v6.octets(),
-        "#14665: quoted src = wire destination (VIP)"
+        &backend_v6.octets(),
+        "#19316: quoted src = real DNAT backend, not VIP"
     );
     assert_eq!(&emb[24..40], &pool_v6.octets(), "quoted dst = SNAT pool");
     assert_eq!(
         &emb[40..42],
-        &443u16.to_be_bytes(),
-        "#14665: quoted src port = wire destination port"
+        &8443u16.to_be_bytes(),
+        "#19316: quoted src port = real DNAT backend port"
     );
     assert_eq!(
         &emb[42..44],

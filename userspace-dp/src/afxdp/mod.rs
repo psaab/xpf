@@ -2278,3 +2278,6 @@ mod tests_ipsec_inner_ttl_19440;
 #[cfg(test)]
 #[path = "tests_conntrack_state_19372.rs"]
 mod tests_conntrack_state_19372;
+#[cfg(test)]
+#[path = "tests_dnat_embedded_icmp_19316.rs"]
+mod tests_dnat_embedded_icmp_19316;

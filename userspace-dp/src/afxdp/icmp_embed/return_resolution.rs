@@ -18,7 +18,7 @@ use super::*;
 ///   than leaking into the default table.
 /// * Domain 0 + unstamped keeps the historical default-table behaviour
 ///   bit-for-bit: single-instance deployments are unaffected.
-fn domain_scoped_fallback_resolution(
+pub(in crate::afxdp::icmp_embed) fn domain_scoped_fallback_resolution(
     ctx: &NatMatchCtx<'_>,
     forward_key: &SessionKey,
     forward_decision: Option<SessionDecision>,
