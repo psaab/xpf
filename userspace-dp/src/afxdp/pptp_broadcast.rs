@@ -36,7 +36,7 @@ pub(in crate::afxdp) fn broadcast_pptp_install(
     control: crate::session::pptp::ControlChannelId,
     learned_ns: u64,
 ) -> (usize, Vec<usize>) {
-    broadcast_pptp_install_with_liveness(queues, None, call, control, learned_ns)
+    broadcast_pptp_install_with_liveness(queues, None, call, control, learned_ns, None)
 }
 
 pub(in crate::afxdp) fn broadcast_pptp_install_with_liveness(
@@ -45,6 +45,7 @@ pub(in crate::afxdp) fn broadcast_pptp_install_with_liveness(
     call: crate::session::pptp::PptpCall,
     control: crate::session::pptp::ControlChannelId,
     learned_ns: u64,
+    reply_sender: Option<std::net::IpAddr>,
 ) -> (usize, Vec<usize>) {
     let mut accepted = 0;
     let mut unsent_queue_ids = Vec::new();
@@ -59,6 +60,7 @@ pub(in crate::afxdp) fn broadcast_pptp_install_with_liveness(
                 call,
                 control,
                 learned_ns,
+                reply_sender,
             },
         ) {
             accepted += 1;
@@ -89,10 +91,35 @@ fn install_collision_is_transient(
     peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
 ) -> bool {
     use crate::session::pptp::PptpInstallError;
-    let err = match sessions.pptp().install_error_for(retry.call) {
+    let err = match sessions
+        .pptp()
+        .install_error_for_control(retry.call, retry.control)
+    {
         Some(e) => e,
         None => return true,
     };
+    if matches!(err, PptpInstallError::ChannelCallLimitReached { .. }) {
+        // #19304: a per-channel cap refusal on THIS worker is transient ONLY
+        // if a channel close or ANY per-call CDN for `retry.control` is still
+        // awaiting delivery/application to THIS worker (`self_worker_commands`,
+        // never `peer_worker_commands`).
+        let self_qid = self_worker_commands.map(|q| Arc::as_ptr(q) as usize);
+        if inbox.has_pending_forget_on_control_for_queue(retry.control, self_qid) {
+            return true;
+        }
+        return self_worker_commands.is_some_and(|q| {
+            let Some(guard) = try_lock_recover(q) else {
+                return false;
+            };
+            guard.iter().any(|cmd| match cmd {
+                WorkerCommand::ForgetPptpCallByControl(d) => d.control == retry.control,
+                WorkerCommand::ForgetPptpControlChannel { control, .. } => {
+                    *control == retry.control
+                }
+                _ => false,
+            })
+        });
+    }
     let owner_still_present = match err {
         PptpInstallError::AllocatorCollision { owner, .. } => {
             sessions.pptp().has_handle(owner)
@@ -100,6 +127,7 @@ fn install_collision_is_transient(
         PptpInstallError::HandleCollision { handle, .. } => {
             sessions.pptp().has_handle(handle)
         }
+        PptpInstallError::ChannelCallLimitReached { .. } => unreachable!(),
     };
     if !owner_still_present {
         return inbox.has_pending_forget_touching(retry);
@@ -111,7 +139,8 @@ fn install_collision_is_transient(
         PptpInstallError::AllocatorCollision { allocator, call_id, .. } => {
             inbox.has_pending_forget_for_alias(retry.control, allocator, call_id)
         }
-        PptpInstallError::HandleCollision { .. } => false,
+        PptpInstallError::HandleCollision { .. }
+        | PptpInstallError::ChannelCallLimitReached { .. } => false,
     };
     if owner_alias_pending {
         return true;
@@ -125,6 +154,7 @@ fn install_collision_is_transient(
             .pptp()
             .learned_ns_for_handle(handle)
             .is_some_and(|ns| ns < retry.learned_ns),
+        PptpInstallError::ChannelCallLimitReached { .. } => false,
     };
     if owner_learned_before_retry {
         return true;
@@ -151,6 +181,7 @@ fn install_collision_is_transient(
                 match err {
                     PptpInstallError::AllocatorCollision { owner, .. } => *handle == owner,
                     PptpInstallError::HandleCollision { handle: h, .. } => *handle == h,
+                    PptpInstallError::ChannelCallLimitReached { .. } => false,
                 }
             }
             _ => false,
@@ -178,9 +209,13 @@ fn retry_pending_pptp_call_installs(
             } else {
                 let mut pending = lock_recover(queue);
                 if pending.is_empty() {
-                    // #16609: probe WITHOUT counting; only call the
-                    // counting install when the alias has actually freed.
-                    if sessions.pptp().install_error_for(retry.call).is_some() {
+                    // #16609 / #19304: probe WITHOUT counting; only call the
+                    // counting install when the alias/slot has actually freed.
+                    if sessions
+                        .pptp()
+                        .install_error_for_control(retry.call, retry.control)
+                        .is_some()
+                    {
                         if install_collision_is_transient(
                             sessions,
                             inbox,
@@ -194,10 +229,20 @@ fn retry_pending_pptp_call_installs(
                             inbox.drop_call_install(retry.call, retry.control, retry.learned_ns);
                         }
                     } else {
-                        match sessions
-                            .pptp_mut()
-                            .install(retry.call, retry.control, retry.learned_ns)
-                        {
+                        let res = match retry.reply_sender {
+                            Some(sender) => sessions.pptp_mut().install_from_sender(
+                                retry.call,
+                                retry.control,
+                                sender,
+                                retry.learned_ns,
+                            ),
+                            None => sessions.pptp_mut().install(
+                                retry.call,
+                                retry.control,
+                                retry.learned_ns,
+                            ),
+                        };
+                        match res {
                             Ok(_) => inbox.mark_call_install_sent(
                                 retry.call,
                                 retry.control,
@@ -233,6 +278,7 @@ fn retry_pending_pptp_call_installs(
                         call: retry.call,
                         control: retry.control,
                         learned_ns: retry.learned_ns,
+                        reply_sender: retry.reply_sender,
                     },
                 ) {
                     inbox.mark_call_install_sent(
@@ -261,6 +307,7 @@ fn retry_pending_pptp_call_installs(
                     call: retry.call,
                     control: retry.control,
                     learned_ns: retry.learned_ns,
+                    reply_sender: retry.reply_sender,
                 },
             ) {
                 inbox.mark_call_install_sent(retry.call, retry.control, retry.learned_ns, queue_id);
@@ -636,30 +683,65 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
         now_ns,
         current_epoch,
     );
+    use crate::session::pptp_control::DrainedPptpControlAction;
+
     let mut learned = 0;
-    for (routing_domain, seg) in inbox.take_pending_in_domain(now_ns, current_epoch) {
-        let parsed = crate::session::pptp_control::parse_control_segment(&seg.payload);
-        let control = crate::session::pptp::ControlChannelId::new_in_domain(
-            routing_domain,
-            seg.src,
-            seg.src_port,
-            seg.dst,
-            seg.dst_port,
-        );
-        match parsed {
-            crate::session::pptp_control::ControlParse::CallReply {
-                call_id,
-                peer_call_id,
+    let mut recorded_install_in_batch = false;
+    for action in inbox.take_drained_control_actions_in_domain(now_ns, current_epoch) {
+        match action {
+            DrainedPptpControlAction::PairedCallReply {
+                call,
+                control,
+                reply_sender,
+                captured_ns,
+                epoch,
+            }
+            | DrainedPptpControlAction::RetransmitCandidateCallReply {
+                call,
+                control,
+                reply_sender,
+                captured_ns,
+                epoch,
+                matches_pending_install: true,
             } => {
-                let call = crate::session::pptp::PptpCall::new_in_domain(
-                    routing_domain,
-                    seg.src,
-                    call_id,
-                    seg.dst,
-                    peer_call_id,
+                // Paired (or matching an already-paired in-flight install retry
+                // from the exact same original reply sender).
+                let local_install = sessions.pptp_mut().install_from_sender(
+                    call,
+                    control,
+                    reply_sender,
+                    captured_ns,
                 );
-                let local_install = sessions.pptp_mut().install(call, control, seg.captured_ns);
                 let local_install_failed = local_install.is_err();
+                let channel_limit_reached = matches!(
+                    local_install,
+                    Err(crate::session::pptp::PptpInstallError::ChannelCallLimitReached { .. })
+                );
+                let probe = crate::session::pptp_control::PendingCallInstall {
+                    call,
+                    control,
+                    learned_ns: captured_ns,
+                    epoch,
+                    reply_sender: Some(reply_sender),
+                    unsent_queue_ids: Vec::new(),
+                };
+                if channel_limit_reached
+                    && !install_collision_is_transient(
+                        sessions,
+                        inbox,
+                        &probe,
+                        self_worker_commands,
+                        peer_worker_commands,
+                    )
+                {
+                    // #19304: over per-channel cap with no freeing teardown in
+                    // flight for this worker — fail closed without broadcasting
+                    // or retaining a retry.
+                    debug_log!(
+                        "PPTP association refused by per-channel call cap; dropping without broadcast"
+                    );
+                    continue;
+                }
                 if let Err(e) = &local_install {
                     debug_log!(
                         "PPTP association refused on the local worker; \
@@ -673,19 +755,13 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                     worker_command_queues,
                     call,
                     control,
-                    seg.captured_ns,
+                    captured_ns,
+                    Some(reply_sender),
                 );
                 if local_install_failed {
                     // #16609: permanent first-learn refusals are
                     // broadcast to peers but do NOT retain a
                     // self-retry; transient ones keep it below.
-                    let probe = crate::session::pptp_control::PendingCallInstall {
-                        call,
-                        control,
-                        learned_ns: seg.captured_ns,
-                        epoch: seg.epoch,
-                        unsent_queue_ids: Vec::new(),
-                    };
                     let permanent = !install_collision_is_transient(
                         sessions,
                         inbox,
@@ -709,29 +785,90 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                     }
                 }
                 if !local_install_failed && accepted == peer_worker_commands.len() {
-                    inbox.complete_call_install_broadcast(call, control, seg.captured_ns);
+                    inbox.complete_call_install_broadcast(call, control, captured_ns);
                 } else if !unsent.is_empty() {
-                    inbox.record_call_install_at(call, control, seg.captured_ns, seg.epoch, unsent);
+                    inbox.record_call_install_at(
+                        call,
+                        control,
+                        captured_ns,
+                        epoch,
+                        Some(reply_sender),
+                        unsent,
+                    );
+                    recorded_install_in_batch = true;
                 } else {
-                    inbox.complete_call_install_broadcast(call, control, seg.captured_ns);
+                    inbox.complete_call_install_broadcast(call, control, captured_ns);
                 }
                 if !local_install_failed {
                     learned += 1;
                 }
             }
-            crate::session::pptp_control::ControlParse::CallDisconnect { call_id }
-            | crate::session::pptp_control::ControlParse::CallClear { call_id } => {
-                let disconnect = crate::session::pptp::PptpCallDisconnect {
-                    allocator: seg.src,
-                    call_id,
+            DrainedPptpControlAction::RetransmitCandidateCallReply {
+                call,
+                control,
+                reply_sender,
+                captured_ns,
+                epoch,
+                matches_pending_install: false,
+            } => {
+                // #19304: accept ONLY if this worker already holds the exact
+                // `(call, control)` learned from the exact same `reply_sender`
+                // (legitimate same-sender TCP retransmission).
+                if !sessions
+                    .pptp()
+                    .has_call_on_control_from(call, control, reply_sender)
+                {
+                    debug_log!(
+                        "PPTP CallReply rejected: no matching opposite-direction CallRequest"
+                    );
+                    continue;
+                }
+                let local_install = sessions.pptp_mut().install_from_sender(
+                    call,
                     control,
-                    disconnected_ns: seg.captured_ns,
-                };
-                let local_has = sessions.pptp().has_control_channel(control);
-                let cancelled_installs = inbox.forget_call_installs_for_disconnect(disconnect);
+                    reply_sender,
+                    captured_ns,
+                );
+                if local_install.is_ok() {
+                    let (accepted, unsent) = broadcast_pptp_install_with_liveness(
+                        peer_worker_commands,
+                        worker_command_queues,
+                        call,
+                        control,
+                        captured_ns,
+                        Some(reply_sender),
+                    );
+                    if accepted == peer_worker_commands.len() || unsent.is_empty() {
+                        inbox.complete_call_install_broadcast(call, control, captured_ns);
+                    } else {
+                        inbox.record_call_install_at(
+                            call,
+                            control,
+                            captured_ns,
+                            epoch,
+                            Some(reply_sender),
+                            unsent,
+                        );
+                        recorded_install_in_batch = true;
+                    }
+                    learned += 1;
+                }
+            }
+            DrainedPptpControlAction::CallDisconnect {
+                disconnect,
+                mut cancelled_installs,
+                was_taught,
+            } => {
+                // #19304: cancel any same-batch install retry recorded earlier
+                // in this drain pass (e.g. [Request, Reply, CDN] under peer
+                // queue backlog) so a later retry tick cannot resurrect the call.
+                if recorded_install_in_batch {
+                    cancelled_installs += inbox.forget_call_installs_for_disconnect(disconnect);
+                }
+                let local_has = sessions.pptp().has_control_channel(disconnect.control);
                 // #19303: do not fan out or record CDN retries for a channel
                 // that never taught any association on any worker.
-                if !local_has && cancelled_installs == 0 && !inbox.is_channel_taught(control) {
+                if !local_has && cancelled_installs == 0 && !was_taught {
                     continue;
                 }
                 let self_worker_queue_id =
@@ -761,18 +898,28 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                 unsent.extend(unsent_self);
                 inbox.record_call_forget(disconnect, unsent);
             }
-            crate::session::pptp_control::ControlParse::StopControl => {
-                // #15950 / #19303: Stop-Control tears down every call on this
-                // channel, using a single-lock inbox close and skipping peer
+            DrainedPptpControlAction::StopControl {
+                control,
+                closed_ns,
+                was_taught,
+                mut cancelled_installs,
+            } => {
+                // #19304: cancel any same-batch install retry recorded earlier
+                // in this drain pass (e.g. [Request, Reply, StopControl] under
+                // peer queue backlog) so a later retry tick cannot resurrect it.
+                if recorded_install_in_batch {
+                    cancelled_installs += inbox.forget_call_installs_for_channel(control, closed_ns);
+                }
+                // #15950 / #19303 / #19304: inbox close already ran atomically
+                // inside `take_drained_control_actions_in_domain`; skip peer
                 // fan-out if this channel never taught any association.
                 let local_has = sessions.pptp().has_control_channel(control);
-                let close_res = inbox.close_control_channel(control, seg.captured_ns);
-                if !local_has && !close_res.was_taught && close_res.cancelled_installs == 0 {
+                if !local_has && !was_taught && cancelled_installs == 0 {
                     continue;
                 }
                 let _ = sessions
                     .pptp_mut()
-                    .forget_control_channel_learned_by(control, seg.captured_ns);
+                    .forget_control_channel_learned_by(control, closed_ns);
                 let mut unsent: Vec<usize> = Vec::new();
                 for queue in peer_worker_commands {
                     if worker_command_queues.is_some_and(|wq| wq.shed_if_dead(queue)) {
@@ -783,7 +930,7 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                         &mut pending,
                         WorkerCommand::ForgetPptpControlChannel {
                             control,
-                            closed_ns: seg.captured_ns,
+                            closed_ns,
                         },
                     ) {
                         unsent.push(Arc::as_ptr(queue) as usize);
@@ -798,7 +945,7 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                             &mut pending,
                             WorkerCommand::ForgetPptpControlChannel {
                                 control,
-                                closed_ns: seg.captured_ns,
+                                closed_ns,
                             },
                         )
                     {
@@ -806,12 +953,9 @@ pub(in crate::afxdp) fn drain_pptp_control_inbox_at_epoch(
                     }
                 }
                 if !unsent.is_empty() {
-                    inbox.record_channel_forget(control, seg.captured_ns, unsent);
+                    inbox.record_channel_forget(control, closed_ns, unsent);
                 }
             }
-            crate::session::pptp_control::ControlParse::Ignored
-            | crate::session::pptp_control::ControlParse::Truncated
-            | crate::session::pptp_control::ControlParse::NotControl => {}
         }
     }
     learned

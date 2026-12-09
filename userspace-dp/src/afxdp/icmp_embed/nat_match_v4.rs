@@ -50,13 +50,14 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v4(
         meta.ingress_vlan_id,
         ctx.ingress_zone_override,
     );
-    // #9298: upgrade an `Unparseable` PPTP quote to the live call's handle.
-    // No-op for every other quote; a miss stays `Unparseable`.
+    // #9298 / #19304: upgrade an `Unparseable` PPTP quote to the live call's
+    // peer-scoped handle. No-op for every other quote; a miss stays `Unparseable`.
     let quoted_discriminator = super::resolve_quoted_pptp_discriminator_gated(
         ctx.sessions,
         embedded_routing_domain,
         hdr.discriminator,
         hdr.pptp_call_id,
+        emb_src,
         emb_dst,
         ctx.forwarding.pptp_enabled(),
     );

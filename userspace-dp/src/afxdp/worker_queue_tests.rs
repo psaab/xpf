@@ -982,6 +982,15 @@ fn a_refused_worker_applies_its_install_retry_to_its_own_table_12133() {
     let inbox = PptpControlInbox::default();
     let mut x_sessions = crate::session::SessionTable::new();
     let mut q_sessions = crate::session::SessionTable::new();
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 9,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x2222),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -1064,6 +1073,15 @@ fn own_retry_retains_allocator_collision_until_cdn_frees_alias_12133() {
         }
     }
     let inbox = PptpControlInbox::default();
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 29,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x3333),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -1196,6 +1214,15 @@ fn a_cdn_cancels_a_pending_pptp_install_retry_12133() {
     }
     let inbox = PptpControlInbox::default();
     let mut local = crate::session::SessionTable::new();
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 9,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x2222),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -1268,6 +1295,15 @@ fn a_cdn_cancels_only_its_call_and_the_next_call_still_retries_12133() {
     let mut x_sessions = crate::session::SessionTable::new();
     let mut q_sessions = crate::session::SessionTable::new();
     for (captured_ns, call_id, peer_call_id) in [(10, 0x1111, 0x2222), (11, 0x3333, 0x4444)] {
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49152,
+            dst_port: 1723,
+            captured_ns: captured_ns - 1,
+            payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(peer_call_id),
+        }));
         assert!(inbox.push(PendingControlSegment { epoch: 0,            src: pac,
             dst: pns,
             src_port: 1723,
@@ -1354,6 +1390,15 @@ fn closing_a_control_channel_cancels_a_pending_pptp_install_retry_12133() {
     }
     let inbox = PptpControlInbox::default();
     let mut local = crate::session::SessionTable::new();
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 9,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x2222),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -1427,6 +1472,15 @@ fn a_complete_rebroadcast_clears_the_older_install_retry_12133() {
     }
     let inbox = PptpControlInbox::default();
     let mut local = crate::session::SessionTable::new();
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 9,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x2222),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -1577,16 +1631,34 @@ fn permanent_collision_self_retry_is_bounded_and_counted_once_16609() {
     for i in 0..64u16 {
         assert!(inbox.push(PendingControlSegment {
             epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49152,
+            dst_port: 1723,
+            captured_ns: 10 + u64::from(i),
+            payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x2000 + i),
+        }));
+    }
+    assert_eq!(
+        drain_pptp_control_inbox_for_worker(
+            &inbox, &mut sessions, Some(&queues[0]), &[], 1_000_000_000,
+        ),
+        0,
+        "call requests only record pending pairing state"
+    );
+    for i in 0..64u16 {
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
             src: pac,
             dst: pns,
             src_port: 1723,
             dst_port: 49152,
-            captured_ns: 10 + u64::from(i),
+            captured_ns: 100 + u64::from(i),
             payload: outgoing_call_reply(0x1111, 0x2000 + i, 1),
         }));
     }
     let learned = drain_pptp_control_inbox_for_worker(
-        &inbox, &mut sessions, Some(&queues[0]), &[], 1_000_000_000,
+        &inbox, &mut sessions, Some(&queues[0]), &[], 2_000_000_000,
     );
     assert_eq!(learned, 1, "only the first same-alias reply learns");
     assert_eq!(sessions.pptp().counters().allocator_collisions, 63);
@@ -1596,7 +1668,7 @@ fn permanent_collision_self_retry_is_bounded_and_counted_once_16609() {
         "retention exceeds the hard cap: {}",
         inbox.pending_call_installs_len()
     );
-    for tick in 2..=7u64 {
+    for tick in 3..=8u64 {
         drain_pptp_control_inbox_for_worker(
             &inbox, &mut sessions, Some(&queues[0]), &[], tick * 1_000_000_000,
         );
@@ -2124,7 +2196,16 @@ fn legitimate_cross_worker_pptp_teach_and_forget_still_works_19303() {
     let mut worker_a = crate::session::SessionTable::new();
     let mut worker_b = crate::session::SessionTable::new();
 
-    // Worker A drains CallReply: installs locally and broadcasts to Worker B.
+    // Worker A drains CallRequest + CallReply: installs locally and broadcasts to Worker B.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49_152,
+        dst_port: 1723,
+        captured_ns: 9,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x2222),
+    }));
     assert!(inbox.push(PendingControlSegment {
         epoch: 0,
         src: pac,
@@ -2155,11 +2236,19 @@ fn legitimate_cross_worker_pptp_teach_and_forget_still_works_19303() {
             call,
             control,
             learned_ns,
+            reply_sender,
         } => {
-            worker_b
-                .pptp_mut()
-                .install(call, control, learned_ns)
-                .expect("worker B install");
+            if let Some(sender) = reply_sender {
+                worker_b
+                    .pptp_mut()
+                    .install_from_sender(call, control, sender, learned_ns)
+                    .expect("worker B install");
+            } else {
+                worker_b
+                    .pptp_mut()
+                    .install(call, control, learned_ns)
+                    .expect("worker B install");
+            }
         }
         other => panic!("unexpected command for worker B: {other:?}"),
     }
@@ -2284,4 +2373,1087 @@ fn untaught_stop_control_and_cdn_do_not_fan_out_19303() {
         0,
         "untaught CDN must not leak call forget retries (#19303)"
     );
+}
+
+/// #19304: an admitted host A sending an unpaired forged Outgoing-Call-Reply
+/// on A->S claiming PAC S's call-id Y must NOT pre-claim (domain, S, Y) or
+/// deny PPTP to victim V's genuine paired call S<->V.
+#[test]
+fn unpaired_forged_call_reply_cannot_preclaim_pac_alias_for_victim_19304() {
+    use crate::session::pptp::PptpCall;
+    use crate::session::pptp_control::{
+        PendingControlSegment, PptpControlInbox,
+        fixtures_7699::{outgoing_call_reply, outgoing_call_request},
+    };
+
+    let attacker: IpAddr = "198.51.100.10".parse().unwrap();
+    let victim: IpAddr = "198.51.100.20".parse().unwrap();
+    let pac: IpAddr = "203.0.113.9".parse().unwrap();
+    const ATTACKER_CALL_ID: u16 = 0x1111;
+    const PAC_CALL_ID: u16 = 0x2222;
+    const VICTIM_CALL_ID: u16 = 0x3333;
+
+    let qs = queues(1);
+    let inbox = PptpControlInbox::default();
+    let mut sessions = crate::session::SessionTable::new();
+
+    // Attacker A sends an unpaired forged Outgoing-Call-Reply on A -> S
+    // claiming call_id = ATTACKER_CALL_ID and peer_call_id = PAC_CALL_ID.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: attacker,
+        dst: pac,
+        src_port: 49_001,
+        dst_port: 1723,
+        captured_ns: 10,
+        payload: outgoing_call_reply(ATTACKER_CALL_ID, PAC_CALL_ID, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 1_000_000_000),
+        0,
+        "unpaired forged Call-Reply from attacker A->S must not learn (#19304)"
+    );
+    assert_eq!(
+        sessions.pptp_mut().resolve_and_touch(
+            attacker,
+            pac,
+            PAC_CALL_ID,
+            2_000_000_000,
+        ),
+        None,
+        "attacker GRE A->S must not resolve or refresh an unpaired forged call (#19304)"
+    );
+    assert!(
+        qs[0].lock().expect("peer queue").is_empty(),
+        "unpaired forged Call-Reply must not broadcast to peer workers (#19304)"
+    );
+
+    // Victim V sends a genuine Outgoing-Call-Request on V -> S followed by
+    // PAC S's genuine Outgoing-Call-Reply on S -> V reusing PAC_CALL_ID.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: victim,
+        dst: pac,
+        src_port: 49_002,
+        dst_port: 1723,
+        captured_ns: 20,
+        payload: outgoing_call_request(VICTIM_CALL_ID),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: victim,
+        src_port: 1723,
+        dst_port: 49_002,
+        captured_ns: 25,
+        payload: outgoing_call_reply(PAC_CALL_ID, VICTIM_CALL_ID, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 2_000_000_000),
+        1,
+        "victim's genuine paired call must install cleanly (#19304)"
+    );
+    assert_eq!(
+        sessions.pptp().counters().allocator_collisions,
+        0,
+        "victim's genuine call must hit zero allocator collisions (#19304)"
+    );
+    let victim_handle = PptpCall::new(pac, PAC_CALL_ID, victim, VICTIM_CALL_ID).handle();
+    assert_eq!(
+        sessions
+            .pptp_mut()
+            .resolve_and_touch(victim, pac, PAC_CALL_ID, 3_000_000_000),
+        Some(victim_handle),
+        "victim V->S GRE must resolve to victim's call handle (#19304)"
+    );
+    assert_eq!(
+        sessions
+            .pptp_mut()
+            .resolve_and_touch(pac, victim, VICTIM_CALL_ID, 3_000_000_001),
+        Some(victim_handle),
+        "return S->V GRE must resolve to victim's call handle (#19304)"
+    );
+}
+
+/// #19304: same-direction self-pairing, cross-kind request/reply mismatches,
+/// reverse-direction spoofed retransmissions, and Stop-Control-interrupted
+/// requests are all rejected, while legitimate Incoming-Call pairing succeeds.
+#[test]
+fn same_direction_self_pairing_and_kind_mismatch_are_rejected_19304() {
+    use crate::session::pptp::{ControlChannelId, PptpCall};
+    use crate::session::pptp_control::{
+        PendingControlSegment, PptpControlInbox,
+        fixtures_7699::{
+            incoming_call_reply, incoming_call_request, outgoing_call_reply, outgoing_call_request,
+        },
+    };
+
+    let attacker: IpAddr = "198.51.100.10".parse().unwrap();
+    let victim: IpAddr = "198.51.100.20".parse().unwrap();
+    let pac: IpAddr = "203.0.113.9".parse().unwrap();
+    let qs = queues(1);
+    let inbox = PptpControlInbox::default();
+    let mut sessions = crate::session::SessionTable::new();
+
+    // 1. Self-pairing: attacker sends BOTH Outgoing-Call-Request and
+    // Outgoing-Call-Reply in the SAME direction A -> S.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: attacker,
+        dst: pac,
+        src_port: 49_010,
+        dst_port: 1723,
+        captured_ns: 10,
+        payload: outgoing_call_request(0x2222),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: attacker,
+        dst: pac,
+        src_port: 49_010,
+        dst_port: 1723,
+        captured_ns: 11,
+        payload: outgoing_call_reply(0x1111, 0x2222, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 1_000_000_000),
+        0,
+        "same-direction Request + Reply must never self-pair (#19304)"
+    );
+    let attacker_ctl = ControlChannelId::new(attacker, 49_010, pac, 1723);
+    assert!(
+        !inbox.is_channel_taught(attacker_ctl),
+        "rejected self-pair must not promote channel to taught_channels (#19303/#19304)"
+    );
+
+    // 2. Cross-kind mismatch: Outgoing-Call-Request cannot pair Incoming-Call-Reply.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: attacker,
+        src_port: 1723,
+        dst_port: 49_010,
+        captured_ns: 15,
+        payload: incoming_call_reply(0x1111, 0x2222, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 2_000_000_000),
+        0,
+        "Outgoing-Call-Request must not pair Incoming-Call-Reply (#19304)"
+    );
+
+    // 3. Genuine Incoming-Call-Request (PAC -> V) + Incoming-Call-Reply (V -> PAC)
+    // pairs cleanly and installs.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: victim,
+        src_port: 1723,
+        dst_port: 49_020,
+        captured_ns: 20,
+        payload: incoming_call_request(0x4444),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: victim,
+        dst: pac,
+        src_port: 49_020,
+        dst_port: 1723,
+        captured_ns: 21,
+        payload: incoming_call_reply(0x5555, 0x4444, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 3_000_000_000),
+        1,
+        "genuine opposite-direction Incoming-Call-Request + Reply must pair (#19304)"
+    );
+    let in_handle = PptpCall::new(pac, 0x4444, victim, 0x5555).handle();
+    assert_eq!(
+        sessions
+            .pptp()
+            .resolve_peers_in_domain(0, victim, pac, 0x4444),
+        Some(in_handle)
+    );
+
+    // 4. Reverse-direction spoofed retransmit: PAC sending Incoming-Call-Reply
+    // with swapped IDs for an already-installed V->PAC call must NOT refresh learned_ns.
+    let learned_before = sessions.pptp().learned_ns_for_handle(in_handle);
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: victim,
+        src_port: 1723,
+        dst_port: 49_020,
+        captured_ns: 500,
+        payload: incoming_call_reply(0x4444, 0x5555, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 4_000_000_000),
+        0,
+        "reverse-direction spoofed retransmit must be rejected (#19304)"
+    );
+    assert_eq!(sessions.pptp().learned_ns_for_handle(in_handle), learned_before);
+
+    // 5. Same-batch [Outgoing-Call-Request, Stop-Control, Outgoing-Call-Reply]:
+    // Stop-Control purges the pending request so the trailing Reply cannot pair.
+    let mut stop_req = vec![0u8; 16];
+    stop_req[0..2].copy_from_slice(&16u16.to_be_bytes());
+    stop_req[2..4].copy_from_slice(&1u16.to_be_bytes());
+    stop_req[4..8].copy_from_slice(&0x1A2B_3C4Du32.to_be_bytes());
+    stop_req[8..10].copy_from_slice(&3u16.to_be_bytes());
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: victim,
+        dst: pac,
+        src_port: 49_030,
+        dst_port: 1723,
+        captured_ns: 600,
+        payload: outgoing_call_request(0x7777),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: victim,
+        dst: pac,
+        src_port: 49_030,
+        dst_port: 1723,
+        captured_ns: 601,
+        payload: stop_req,
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: victim,
+        src_port: 1723,
+        dst_port: 49_030,
+        captured_ns: 602,
+        payload: outgoing_call_reply(0x8888, 0x7777, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 5_000_000_000),
+        0,
+        "Stop-Control must purge same-batch pending request before trailing Reply (#19304)"
+    );
+}
+
+/// #19304: two legitimate clients sharing the same PAC call-id coexist with
+/// zero collisions, and a single channel exceeding MAX_CALLS_PER_CONTROL_CHANNEL
+/// fails closed without broadcasting to peers or leaking install retries.
+#[test]
+fn two_clients_sharing_pac_call_id_coexist_and_per_channel_cap_stops_broadcast_19304() {
+    use crate::session::pptp::{MAX_CALLS_PER_CONTROL_CHANNEL, PptpCall};
+    use crate::session::pptp_control::{
+        PendingControlSegment, PptpControlInbox,
+        fixtures_7699::{outgoing_call_reply, outgoing_call_request},
+    };
+
+    let client_a: IpAddr = "198.51.100.10".parse().unwrap();
+    let client_v: IpAddr = "198.51.100.20".parse().unwrap();
+    let pac: IpAddr = "203.0.113.9".parse().unwrap();
+    const SHARED_PAC_ID: u16 = 0x2222;
+
+    let qs = queues(1);
+    let inbox = PptpControlInbox::default();
+    let mut sessions = crate::session::SessionTable::new();
+
+    // Legitimate paired call for client A and client V both using SHARED_PAC_ID.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: client_a,
+        dst: pac,
+        src_port: 49_100,
+        dst_port: 1723,
+        captured_ns: 10,
+        payload: outgoing_call_request(0x1111),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: client_a,
+        src_port: 1723,
+        dst_port: 49_100,
+        captured_ns: 11,
+        payload: outgoing_call_reply(SHARED_PAC_ID, 0x1111, 1),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: client_v,
+        dst: pac,
+        src_port: 49_200,
+        dst_port: 1723,
+        captured_ns: 12,
+        payload: outgoing_call_request(0x3333),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: client_v,
+        src_port: 1723,
+        dst_port: 49_200,
+        captured_ns: 13,
+        payload: outgoing_call_reply(SHARED_PAC_ID, 0x3333, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 1_000_000_000),
+        2
+    );
+    let h_a = PptpCall::new(pac, SHARED_PAC_ID, client_a, 0x1111).handle();
+    let h_v = PptpCall::new(pac, SHARED_PAC_ID, client_v, 0x3333).handle();
+    assert_eq!(
+        sessions
+            .pptp_mut()
+            .resolve_and_touch(client_a, pac, SHARED_PAC_ID, 2_000_000_000),
+        Some(h_a)
+    );
+    assert_eq!(
+        sessions
+            .pptp_mut()
+            .resolve_and_touch(client_v, pac, SHARED_PAC_ID, 2_000_000_001),
+        Some(h_v)
+    );
+
+    // Fill client_a's control channel to MAX_CALLS_PER_CONTROL_CHANNEL (1 already installed).
+    let mut tick = 2u64;
+    let remaining = MAX_CALLS_PER_CONTROL_CHANNEL - 1;
+    let mut idx = 0usize;
+    while idx < remaining {
+        let batch = (remaining - idx).min(30);
+        for j in 0..batch {
+            let n = (idx + j + 1) as u16;
+            assert!(inbox.push(PendingControlSegment {
+                epoch: 0,
+                src: client_a,
+                dst: pac,
+                src_port: 49_100,
+                dst_port: 1723,
+                captured_ns: tick * 100 + u64::from(n),
+                payload: outgoing_call_request(0x5000 + n),
+            }));
+            assert!(inbox.push(PendingControlSegment {
+                epoch: 0,
+                src: pac,
+                dst: client_a,
+                src_port: 1723,
+                dst_port: 49_100,
+                captured_ns: tick * 100 + u64::from(n) + 1,
+                payload: outgoing_call_reply(0x6000 + n, 0x5000 + n, 1),
+            }));
+        }
+        assert_eq!(
+            drain_pptp_control_inbox(&inbox, &mut sessions, &qs, tick * 1_000_000_000),
+            batch
+        );
+        tick += 1;
+        idx += batch;
+    }
+    qs[0].lock().expect("peer queue").clear();
+
+    // One more paired call on client_a's channel hits MAX_CALLS_PER_CONTROL_CHANNEL:
+    // must NOT learn locally, must NOT broadcast to peers, must NOT retain a retry.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: client_a,
+        dst: pac,
+        src_port: 49_100,
+        dst_port: 1723,
+        captured_ns: tick * 100,
+        payload: outgoing_call_request(0x9999),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: client_a,
+        src_port: 1723,
+        dst_port: 49_100,
+        captured_ns: tick * 100 + 1,
+        payload: outgoing_call_reply(0x9998, 0x9999, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox(&inbox, &mut sessions, &qs, tick * 1_000_000_000),
+        0,
+        "over-cap paired call must be refused (#19304)"
+    );
+    assert!(
+        qs[0].lock().expect("peer queue").is_empty(),
+        "over-cap call must not broadcast InstallPptpCall to peer workers (#19304)"
+    );
+    assert_eq!(
+        inbox.pending_call_installs_len(),
+        0,
+        "permanent per-channel cap refusal must not leak install retries (#19304)"
+    );
+}
+
+/// #19304: legitimate same-sender `Call-Reply` TCP retransmissions succeed both
+/// locally on the original drainer AND cross-worker after `InstallPptpCall`
+/// propagates `reply_sender` via `handle_install_pptp_call`, while
+/// reverse-direction spoofed retransmissions are rejected on BOTH workers.
+#[test]
+fn same_sender_call_reply_retransmit_works_locally_and_cross_worker_19304() {
+    use crate::session::pptp::PptpCall;
+    use crate::session::pptp_control::{
+        PendingControlSegment, PptpControlInbox,
+        fixtures_7699::{outgoing_call_reply, outgoing_call_request},
+    };
+
+    let pac: IpAddr = "203.0.113.9".parse().unwrap();
+    let pns: IpAddr = "198.51.100.10".parse().unwrap();
+    let qs = queues(2);
+    let inbox = PptpControlInbox::default();
+    let mut worker_a = crate::session::SessionTable::new();
+    let mut worker_b = crate::session::SessionTable::new();
+    let call = PptpCall::new(pac, 0x2222, pns, 0x1111);
+    let handle = call.handle();
+
+    // Initial paired handshake drained by Worker A.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49_300,
+        dst_port: 1723,
+        captured_ns: 100,
+        payload: outgoing_call_request(0x1111),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: pns,
+        src_port: 1723,
+        dst_port: 49_300,
+        captured_ns: 110,
+        payload: outgoing_call_reply(0x2222, 0x1111, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut worker_a,
+            Some(&qs[0]),
+            std::slice::from_ref(&qs[1]),
+            1_000_000_000,
+        ),
+        1
+    );
+    assert_eq!(worker_a.pptp().learned_ns_for_handle(handle), Some(110));
+
+    // Apply broadcast InstallPptpCall on Worker B via real apply_worker_commands.
+    let forwarding = crate::afxdp::ForwardingState::default();
+    let dynamic_neighbors = Arc::new(crate::afxdp::ShardedNeighborMap::new());
+    let mut scratch = VecDeque::new();
+    let _ = crate::afxdp::session_glue::apply_worker_commands(
+        &qs[1],
+        &mut worker_b,
+        crate::afxdp::SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &forwarding,
+        &std::collections::BTreeMap::new(),
+        &dynamic_neighbors,
+        0,
+        &mut scratch,
+    );
+    assert_eq!(worker_b.pptp().learned_ns_for_handle(handle), Some(110));
+
+    // 1. Local same-sender TCP retransmission on Worker A succeeds and updates learned_ns.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: pns,
+        src_port: 1723,
+        dst_port: 49_300,
+        captured_ns: 200,
+        payload: outgoing_call_reply(0x2222, 0x1111, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut worker_a,
+            Some(&qs[0]),
+            std::slice::from_ref(&qs[1]),
+            2_000_000_000,
+        ),
+        1,
+        "local same-sender Call-Reply TCP retransmission must be accepted (#19304)"
+    );
+    assert_eq!(worker_a.pptp().learned_ns_for_handle(handle), Some(200));
+
+    // 2. Cross-worker same-sender TCP retransmission drained by Worker B also succeeds
+    // because InstallPptpCall carried `reply_sender: Some(pac)` into Worker B!
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pac,
+        dst: pns,
+        src_port: 1723,
+        dst_port: 49_300,
+        captured_ns: 300,
+        payload: outgoing_call_reply(0x2222, 0x1111, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut worker_b,
+            Some(&qs[1]),
+            std::slice::from_ref(&qs[0]),
+            3_000_000_000,
+        ),
+        1,
+        "cross-worker same-sender Call-Reply TCP retransmission must be accepted (#19304)"
+    );
+    assert_eq!(worker_b.pptp().learned_ns_for_handle(handle), Some(300));
+
+    // 3. Reverse-direction spoofed retransmission (pns -> pac) is rejected on Worker B.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49_300,
+        dst_port: 1723,
+        captured_ns: 400,
+        payload: outgoing_call_reply(0x1111, 0x2222, 1),
+    }));
+    assert_eq!(
+        drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut worker_b,
+            Some(&qs[1]),
+            std::slice::from_ref(&qs[0]),
+            4_000_000_000,
+        ),
+        0,
+        "reverse-direction spoofed retransmission must be rejected on peer worker (#19304)"
+    );
+    assert_eq!(worker_b.pptp().learned_ns_for_handle(handle), Some(300));
+}
+
+/// #19304: fail-on-revert tests for:
+/// (a) atomic single-lock drain (duplicate Call-Reply in same batch cannot bump
+///     `taught_channels.last_taught_ns` past an ensuing Stop-Control),
+/// (b) `Call-Request` retransmission preserving `first_captured_ns` for both
+///     earlier-timestamp reply ordering and bounded 60s TTL, plus non-destructive
+///     rejection of earlier-timestamp bogus replies, and
+/// (c) `ChannelCallLimitReached` checking ONLY `self_worker_commands` (never
+///     `peer_worker_commands`) and matching ANY pending CDN on the control channel.
+#[test]
+fn atomic_drain_request_retransmit_timestamp_and_channel_cap_self_vs_peer_19304() {
+    use crate::session::pptp::{
+        ControlChannelId, MAX_CALLS_PER_CONTROL_CHANNEL, PptpCall, PptpCallDisconnect,
+    };
+    use crate::session::pptp_control::{
+        PENDING_CALL_REQUEST_TTL_NS, PendingControlSegment, PptpControlInbox,
+        fixtures_7699::{outgoing_call_reply, outgoing_call_request},
+    };
+
+    let pac: IpAddr = "203.0.113.9".parse().unwrap();
+    let pns: IpAddr = "198.51.100.10".parse().unwrap();
+
+    // --- (a) Atomic drain: duplicate Call-Reply in same batch does NOT bump
+    // `taught_channels.last_taught_ns` past Stop-Control ---
+    {
+        let qs = queues(1);
+        let inbox = PptpControlInbox::default();
+        let mut sessions = crate::session::SessionTable::new();
+        let ctl = ControlChannelId::new(pns, 49_400, pac, 1723);
+
+        let mut stop_req = vec![0u8; 16];
+        stop_req[0..2].copy_from_slice(&16u16.to_be_bytes());
+        stop_req[2..4].copy_from_slice(&1u16.to_be_bytes());
+        stop_req[4..8].copy_from_slice(&0x1A2B_3C4Du32.to_be_bytes());
+        stop_req[8..10].copy_from_slice(&3u16.to_be_bytes());
+
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_400,
+            dst_port: 1723,
+            captured_ns: 100,
+            payload: outgoing_call_request(0x1111),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_400,
+            captured_ns: 110,
+            payload: outgoing_call_reply(0x2222, 0x1111, 1),
+        }));
+        // Trailing duplicate reply with timestamp 500 > Stop-Control's 200:
+        // request was already consumed by the first reply, so this duplicate
+        // MUST NOT bump taught_channels.last_taught_ns past 200!
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_400,
+            captured_ns: 500,
+            payload: outgoing_call_reply(0x2222, 0x1111, 1),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_400,
+            dst_port: 1723,
+            captured_ns: 200,
+            payload: stop_req,
+        }));
+        let _ = drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 1_000_000_000);
+        assert!(
+            !inbox.is_channel_taught(ctl),
+            "trailing duplicate Call-Reply must not bump taught_channels past Stop-Control (#19304)"
+        );
+    }
+
+    // --- (b) Call-Request retransmit preserves `first_captured_ns` AND
+    // earlier-timestamp reply does not delete the pending request ---
+    {
+        let qs = queues(1);
+        let inbox = PptpControlInbox::default();
+        let mut sessions = crate::session::SessionTable::new();
+
+        // Request at t=100, retransmitted at t=200.
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_401,
+            dst_port: 1723,
+            captured_ns: 100,
+            payload: outgoing_call_request(0x3333),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_401,
+            dst_port: 1723,
+            captured_ns: 200,
+            payload: outgoing_call_request(0x3333),
+        }));
+        // Earlier-timestamp bogus reply at t=50 must fail WITHOUT deleting the
+        // pending request!
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_401,
+            captured_ns: 50,
+            payload: outgoing_call_reply(0x4444, 0x3333, 1),
+        }));
+        assert_eq!(
+            drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 1_000_000_000),
+            0,
+            "reply predating first_captured_ns must be rejected (#19304)"
+        );
+        assert_eq!(
+            inbox.pending_call_requests_len(),
+            1,
+            "earlier-timestamp reply must NOT delete the pending Call-Request (#19304)"
+        );
+        // Genuine reply at t=150 (between original 100 and retransmit 200) must
+        // still pair because first_captured_ns was preserved at 100!
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_401,
+            captured_ns: 150,
+            payload: outgoing_call_reply(0x4444, 0x3333, 1),
+        }));
+        assert_eq!(
+            drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 2_000_000_000),
+            1,
+            "reply between first request (100) and retransmit (200) must pair (#19304)"
+        );
+
+        // TTL bound: request at t=10_000, retransmitted at t=50s; reply past
+        // 10_000 + 60s MUST fail (retransmit cannot extend TTL).
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_402,
+            dst_port: 1723,
+            captured_ns: 10_000,
+            payload: outgoing_call_request(0x5555),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_402,
+            dst_port: 1723,
+            captured_ns: 50_000_000_000,
+            payload: outgoing_call_request(0x5555),
+        }));
+        assert_eq!(
+            drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 3_000_000_000),
+            0
+        );
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_402,
+            captured_ns: 10_000 + PENDING_CALL_REQUEST_TTL_NS + 1,
+            payload: outgoing_call_reply(0x6666, 0x5555, 1),
+        }));
+        assert_eq!(
+            drain_pptp_control_inbox(&inbox, &mut sessions, &qs, 4_000_000_000),
+            0,
+            "Call-Request retransmit must not extend 60s TTL past first_captured_ns (#19304)"
+        );
+    }
+
+    // --- (c) ChannelCallLimitReached: peer-queued CDN must NOT trigger
+    // broadcast of over-cap 65th call, whereas self-queued CDN DOES classify
+    // transient and allows the 65th call to install once self drains ---
+    {
+        let qs = queues(2);
+        let self_q = &qs[0];
+        let peer_q = &qs[1];
+        let inbox = PptpControlInbox::default();
+        let mut sessions = crate::session::SessionTable::new();
+        let ctl = ControlChannelId::new(pns, 49_403, pac, 1723);
+
+        for i in 0..MAX_CALLS_PER_CONTROL_CHANNEL {
+            let call = PptpCall::new(pac, 1000 + i as u16, pns, 2000 + i as u16);
+            sessions
+                .pptp_mut()
+                .install_from_sender(call, ctl, pac, 10 + i as u64)
+                .expect("fill channel to cap");
+        }
+        let freeing_cdn = PptpCallDisconnect {
+            allocator: pac,
+            call_id: 1000,
+            control: ctl,
+            disconnected_ns: 500,
+        };
+
+        // Put CDN ONLY on peer_q (NOT self_q): must NOT make local cap transient!
+        peer_q
+            .lock()
+            .expect("peer queue")
+            .push_back(WorkerCommand::ForgetPptpCallByControl(freeing_cdn));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_403,
+            dst_port: 1723,
+            captured_ns: 600,
+            payload: outgoing_call_request(0x9001),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_403,
+            captured_ns: 601,
+            payload: outgoing_call_reply(0x9002, 0x9001, 1),
+        }));
+        assert_eq!(
+            drain_pptp_control_inbox_for_worker(
+                &inbox,
+                &mut sessions,
+                Some(self_q),
+                std::slice::from_ref(peer_q),
+                1_000_000_000,
+            ),
+            0
+        );
+        assert!(
+            !peer_q
+                .lock()
+                .expect("peer queue")
+                .iter()
+                .any(|c| matches!(c, WorkerCommand::InstallPptpCall { .. })),
+            "peer-queued CDN must NOT cause over-cap 65th call to broadcast to peers (#19304)"
+        );
+        assert_eq!(
+            inbox.pending_call_installs_len(),
+            0,
+            "peer-queued CDN must NOT retain self-retry for over-cap 65th call (#19304)"
+        );
+
+        // Now put the freeing CDN in self_q (not yet applied on self): 65th call
+        // IS transient, broadcasts to peer_q, and installs on self once self_q drains!
+        peer_q.lock().expect("peer queue").clear();
+        self_q
+            .lock()
+            .expect("self queue")
+            .push_back(WorkerCommand::ForgetPptpCallByControl(freeing_cdn));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_403,
+            dst_port: 1723,
+            captured_ns: 700,
+            payload: outgoing_call_request(0x9003),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_403,
+            captured_ns: 701,
+            payload: outgoing_call_reply(0x9004, 0x9003, 1),
+        }));
+        assert_eq!(
+            drain_pptp_control_inbox_for_worker(
+                &inbox,
+                &mut sessions,
+                Some(self_q),
+                std::slice::from_ref(peer_q),
+                2_000_000_000,
+            ),
+            0
+        );
+        assert!(
+            peer_q
+                .lock()
+                .expect("peer queue")
+                .iter()
+                .any(|c| matches!(c, WorkerCommand::InstallPptpCall { .. })),
+            "self-queued freeing CDN makes ChannelCallLimitReached transient (#19304)"
+        );
+        assert_eq!(inbox.pending_call_installs_len(), 1);
+
+        // Drain self_q (applying the CDN and freeing a slot), then run retry tick.
+        let forwarding = crate::afxdp::ForwardingState::default();
+        let dynamic_neighbors = Arc::new(crate::afxdp::ShardedNeighborMap::new());
+        let mut scratch = VecDeque::new();
+        let _ = crate::afxdp::session_glue::apply_worker_commands(
+            self_q,
+            &mut sessions,
+            crate::afxdp::SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            &forwarding,
+            &std::collections::BTreeMap::new(),
+            &dynamic_neighbors,
+            0,
+            &mut scratch,
+        );
+        assert_eq!(
+            drain_pptp_control_inbox_for_worker(
+                &inbox,
+                &mut sessions,
+                Some(self_q),
+                std::slice::from_ref(peer_q),
+                3_000_000_000,
+            ),
+            0
+        );
+        let expected_65th = PptpCall::new(pac, 0x9004, pns, 0x9003).handle();
+        assert_eq!(
+            sessions
+                .pptp()
+                .resolve_peers_in_domain(0, pns, pac, 0x9004),
+            Some(expected_65th),
+            "65th call retry must install once self-queued CDN frees a channel slot (#19304)"
+        );
+        assert_eq!(inbox.pending_call_installs_len(), 0);
+    }
+}
+
+/// #19304: same-batch `[CallRequest, CallReply, CallDisconnect]` and
+/// `[CallRequest, CallReply, StopControl]` while peer queue Q is full must
+/// cancel the same-batch `pending_call_installs` retry so Q never resurrects
+/// the torn-down call after clearing backlog and retrying.
+#[test]
+fn same_batch_cdn_and_stop_control_cancel_peer_refused_install_retry_19304() {
+    use crate::session::pptp_control::{
+        PendingControlSegment, PptpControlInbox,
+        fixtures_7699::{call_disconnect_notify, outgoing_call_reply, outgoing_call_request},
+    };
+
+    let pac: IpAddr = "203.0.113.9".parse().unwrap();
+    let pns: IpAddr = "198.51.100.10".parse().unwrap();
+
+    // Case 1: same-batch [CallRequest, CallReply, CallDisconnect] under full peer Q.
+    {
+        let qs = queues(2);
+        let self_q = &qs[0];
+        let peer_q = &qs[1];
+        {
+            let mut full = peer_q.lock().expect("full peer Q");
+            for _ in 0..MAX_PENDING_WORKER_COMMANDS {
+                full.push_back(WorkerCommand::VacateAllSharedExactSlots);
+            }
+        }
+        let inbox = PptpControlInbox::default();
+        let mut local = crate::session::SessionTable::new();
+        let mut peer = crate::session::SessionTable::new();
+
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_500,
+            dst_port: 1723,
+            captured_ns: 10,
+            payload: outgoing_call_request(0x1111),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_500,
+            captured_ns: 20,
+            payload: outgoing_call_reply(0x2222, 0x1111, 1),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_500,
+            captured_ns: 30,
+            payload: call_disconnect_notify(0x2222),
+        }));
+        let _ = drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut local,
+            Some(self_q),
+            std::slice::from_ref(peer_q),
+            1_000_000_000,
+        );
+        assert_eq!(
+            inbox.pending_call_installs_len(),
+            0,
+            "same-batch CDN must cancel peer-refused install retry (#19304)"
+        );
+        assert_eq!(local.pptp().resolve_peers_in_domain(0, pns, pac, 0x2222), None);
+
+        // Clear peer Q backlog, run retry tick, and apply commands to peer.
+        peer_q.lock().expect("peer Q").clear();
+        let _ = drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut local,
+            Some(self_q),
+            std::slice::from_ref(peer_q),
+            2_000_000_000,
+        );
+        let forwarding = crate::afxdp::ForwardingState::default();
+        let dynamic_neighbors = Arc::new(crate::afxdp::ShardedNeighborMap::new());
+        let mut scratch = VecDeque::new();
+        let _ = crate::afxdp::session_glue::apply_worker_commands(
+            peer_q,
+            &mut peer,
+            crate::afxdp::SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            &forwarding,
+            &std::collections::BTreeMap::new(),
+            &dynamic_neighbors,
+            0,
+            &mut scratch,
+        );
+        assert_eq!(
+            peer.pptp().resolve_peers_in_domain(0, pns, pac, 0x2222),
+            None,
+            "peer Q must not resurrect call torn down by same-batch CDN (#19304)"
+        );
+    }
+
+    // Case 2: same-batch [CallRequest, CallReply, StopControl] under full peer Q.
+    {
+        let qs = queues(2);
+        let self_q = &qs[0];
+        let peer_q = &qs[1];
+        {
+            let mut full = peer_q.lock().expect("full peer Q");
+            for _ in 0..MAX_PENDING_WORKER_COMMANDS {
+                full.push_back(WorkerCommand::VacateAllSharedExactSlots);
+            }
+        }
+        let inbox = PptpControlInbox::default();
+        let mut local = crate::session::SessionTable::new();
+        let mut peer = crate::session::SessionTable::new();
+
+        let mut stop_req = vec![0u8; 16];
+        stop_req[0..2].copy_from_slice(&16u16.to_be_bytes());
+        stop_req[2..4].copy_from_slice(&1u16.to_be_bytes());
+        stop_req[4..8].copy_from_slice(&0x1A2B_3C4Du32.to_be_bytes());
+        stop_req[8..10].copy_from_slice(&3u16.to_be_bytes());
+
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_501,
+            dst_port: 1723,
+            captured_ns: 10,
+            payload: outgoing_call_request(0x3333),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pac,
+            dst: pns,
+            src_port: 1723,
+            dst_port: 49_501,
+            captured_ns: 20,
+            payload: outgoing_call_reply(0x4444, 0x3333, 1),
+        }));
+        assert!(inbox.push(PendingControlSegment {
+            epoch: 0,
+            src: pns,
+            dst: pac,
+            src_port: 49_501,
+            dst_port: 1723,
+            captured_ns: 30,
+            payload: stop_req,
+        }));
+        let _ = drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut local,
+            Some(self_q),
+            std::slice::from_ref(peer_q),
+            1_000_000_000,
+        );
+        assert_eq!(
+            inbox.pending_call_installs_len(),
+            0,
+            "same-batch StopControl must cancel peer-refused install retry (#19304)"
+        );
+        assert_eq!(local.pptp().resolve_peers_in_domain(0, pns, pac, 0x4444), None);
+
+        peer_q.lock().expect("peer Q").clear();
+        let _ = drain_pptp_control_inbox_for_worker(
+            &inbox,
+            &mut local,
+            Some(self_q),
+            std::slice::from_ref(peer_q),
+            2_000_000_000,
+        );
+        let forwarding = crate::afxdp::ForwardingState::default();
+        let dynamic_neighbors = Arc::new(crate::afxdp::ShardedNeighborMap::new());
+        let mut scratch = VecDeque::new();
+        let _ = crate::afxdp::session_glue::apply_worker_commands(
+            peer_q,
+            &mut peer,
+            crate::afxdp::SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            &forwarding,
+            &std::collections::BTreeMap::new(),
+            &dynamic_neighbors,
+            0,
+            &mut scratch,
+        );
+        assert_eq!(
+            peer.pptp().resolve_peers_in_domain(0, pns, pac, 0x4444),
+            None,
+            "peer Q must not resurrect call torn down by same-batch StopControl (#19304)"
+        );
+    }
 }

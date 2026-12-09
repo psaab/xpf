@@ -15417,6 +15417,7 @@ mod pptp_control_teardown_tests_11053 {
                 call,
                 control,
                 learned_ns: 1,
+                reply_sender: None,
             },
         ])));
         let peer_queue = Arc::new(Mutex::new(VecDeque::new()));

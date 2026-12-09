@@ -1470,6 +1470,10 @@ pub(in crate::afxdp) enum WorkerCommand {
         /// drain so the idle bound is deterministic in tests and identical on
         /// every worker receiving this broadcast.
         learned_ns: u64,
+        /// #19304: original paired Call-Reply sender IP so peer workers accept
+        /// legitimate cross-worker same-sender TCP retransmissions while still
+        /// rejecting reverse-direction spoofing.
+        reply_sender: Option<std::net::IpAddr>,
     },
     /// #7699: forget a PPTP call association, by handle. Also broadcast.
     ///

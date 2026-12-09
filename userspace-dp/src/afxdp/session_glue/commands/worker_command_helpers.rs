@@ -156,18 +156,24 @@ pub(in crate::afxdp::session_glue) fn handle_install_pptp_call(
     call: crate::session::pptp::PptpCall,
     control: crate::session::pptp::ControlChannelId,
     learned_ns: u64,
+    reply_sender: Option<std::net::IpAddr>,
 ) {
     // #7699: learn the association on THIS worker. A collision is
     // refused rather than merged (two calls sharing one handle
     // share one session), and counted so a refusal is not silent.
     // #15950: a command queued while enabled must not install
     // after the ALG is disabled.
+    // #19304: preserve original paired Call-Reply sender so cross-worker
+    // same-sender TCP retransmissions work while reverse-direction spoofs fail.
     if ctx.forwarding.pptp_enabled() {
-        if let Err(_e) = ctx
-            .sessions
-            .pptp_mut()
-            .install(call, control, learned_ns)
-        {
+        let res = match reply_sender {
+            Some(sender) => ctx
+                .sessions
+                .pptp_mut()
+                .install_from_sender(call, control, sender, learned_ns),
+            None => ctx.sessions.pptp_mut().install(call, control, learned_ns),
+        };
+        if let Err(_e) = res {
             debug_log!("PPTP association refused: {:?}", _e);
         }
     }

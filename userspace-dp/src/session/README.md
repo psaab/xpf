@@ -92,16 +92,22 @@ are covered by the last bullet):
   embedded-ICMP matcher's last-resort fallback for a FABRIC-ingress
   forward quote. Written only by `SessionTable` itself; see "Punt-seed
   directory (#18562)" below.
-- `pptp.rs` — RFC 2637 PPTP call associations (#7699 stage 1):
+- `pptp.rs` — RFC 2637 PPTP call associations (#7699 stage 1, #19304):
   `PptpCall`, the canonically-ordered learned `(call-id A, call-id B)`
   pair from which both directions derive the same
-  `TunnelDiscriminator::Pptp` handle, scoped by routing domain and
-  bound to its `ControlChannelId`.
+  `TunnelDiscriminator::Pptp` handle, scoped by routing domain,
+  peer-scoped `(domain, allocator, peer, call_id)` alias index (so two
+  clients sharing a PAC Call ID never collide), bound to its
+  `ControlChannelId` with `MAX_CALLS_PER_CONTROL_CHANNEL` (64) cap.
 - `pptp_control.rs` — RFC 2637 PPTP control-channel parsing (#7699
-  stage 2, #11601 per-call teardown): the off-hot-path
-  `PptpControlInbox` of copied TCP/1723 segments; parses a whole
-  Outgoing-Call-Reply / Call-Disconnect-Notify contained in one segment
-  (no TCP reassembly — a truncated message learns no association).
+  stage 2, #11601 per-call teardown, #19303, #19304): the off-hot-path
+  `PptpControlInbox` of header-prefiltered TCP/1723 segments
+  (`is_relevant_control_header` rejects non-PPTP/keepalive traffic before
+  allocation or mutex lock); parses Outgoing/Incoming Call-Request &
+  Call-Reply, Call-Clear, Stop-Control, and Call-Disconnect-Notify
+  contained in one segment and enforces opposite-direction
+  Call-Request <-> Call-Reply pairing with bounded per-channel/global
+  pending-request tables and `PENDING_CALL_REQUEST_TTL_NS` (60 s) expiry.
 - `routing_domain_wire.rs` — the HA-wire encoding of a session's
   routing domain (#7239): `WIRE_ABSENT` (peer stated nothing) vs
   `WIRE_DEFAULT_INSTANCE` vs the named-instance band vs the quarantine

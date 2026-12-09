@@ -915,14 +915,16 @@ pub(in crate::afxdp) fn pptp_call_id(
 /// `poll_descriptor` is the one point in the loop where the frame and
 /// `&mut SessionTable` are both in scope.
 ///
-/// UNASSOCIATED IS FORWARDED, NOT DROPPED. A call whose Outgoing-Call-Reply this
-/// node has not seen — a call already up when the daemon started, or one whose
-/// control segment was not parseable — resolves to `None`, is counted, and gets
-/// no session. That is the same flowless treatment a version-1 packet gets
-/// today, so this change can only ADD identity, never remove forwarding. The
-/// counter is what makes the condition visible instead of silent; it is
-/// documented as expected non-zero during startup and after restart, and until
-/// this function existed it read zero forever because nothing called it.
+/// UNASSOCIATED FALLS THROUGH TO FLOWLESS TRANSIT (#19304). A call whose paired
+/// Call-Request/Call-Reply exchange this node has not seen — e.g. a call already
+/// up before daemon start, or a truncated control segment — resolves to `None`,
+/// increments `unassociated`, and creates no stateful session. This function
+/// does not itself drop the packet; instead the caller falls through to the
+/// flowless transit path, where stateless zone policy (`l4_present = false`,
+/// typically default-deny for reverse return traffic) and flowless SNAT guards
+/// (`record_nat_flowless_untranslated_dropped`) still govern whether the packet
+/// forwards or drops. The counter makes the unassociated state visible rather
+/// than silent and is expected non-zero during startup/restart.
 #[cfg(test)]
 pub(in crate::afxdp) fn pptp_data_session_flow(
     frame: &[u8],

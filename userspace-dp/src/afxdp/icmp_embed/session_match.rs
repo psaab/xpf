@@ -77,6 +77,7 @@ pub(in crate::afxdp::icmp_embed) fn try_embedded_icmp_session_match_from_frame(
                 routing_domain,
                 hdr.discriminator,
                 hdr.pptp_call_id,
+                emb_src,
                 emb_dst,
             );
             let embedded_key = SessionKey {
@@ -131,6 +132,7 @@ pub(in crate::afxdp::icmp_embed) fn try_embedded_icmp_session_match_from_frame(
                 routing_domain,
                 hdr.discriminator,
                 hdr.pptp_call_id,
+                emb_src,
                 hdr.dst,
             );
             let embedded_key = SessionKey {

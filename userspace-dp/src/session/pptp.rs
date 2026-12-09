@@ -240,6 +240,19 @@ impl ControlChannelId {
             }
         }
     }
+
+    /// #19304: return the other endpoint's IP on this control channel when `ip`
+    /// matches one of the channel's endpoints.
+    #[inline]
+    pub(crate) fn peer_of(&self, ip: IpAddr) -> Option<IpAddr> {
+        if self.lo.0 == ip {
+            Some(self.hi.0)
+        } else if self.hi.0 == ip {
+            Some(self.lo.0)
+        } else {
+            None
+        }
+    }
 }
 
 /// A per-call disconnect observed on its PPTP control channel.
@@ -255,12 +268,45 @@ pub(crate) struct PptpCallDisconnect {
     pub(crate) disconnected_ns: u64,
 }
 
+/// #19304: which peer originally sent the paired `CallReply` that installed
+/// this local association. Used so only the original reply sender (never the
+/// opposite peer spoofing a reverse-direction reply) can perform an idempotent
+/// retransmission refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LearnedFrom {
+    Unknown,
+    Lo,
+    Hi,
+}
+
+impl LearnedFrom {
+    fn from_sender(call: &PptpCall, sender: IpAddr) -> Self {
+        if sender == call.lo && call.lo != call.hi {
+            Self::Lo
+        } else if sender == call.hi && call.lo != call.hi {
+            Self::Hi
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn matches_sender(self, call: &PptpCall, sender: IpAddr) -> bool {
+        match self {
+            Self::Lo => sender == call.lo,
+            Self::Hi => sender == call.hi,
+            Self::Unknown => false,
+        }
+    }
+}
+
 /// A learned association plus the state that bounds its life.
 #[derive(Clone, Copy, Debug)]
 struct AssociationRecord {
     call: PptpCall,
     /// The channel that taught it. Removing the channel removes the call.
     control: Option<ControlChannelId>,
+    /// #19304: original paired reply sender on `control` (for retransmit validation).
+    learned_from: LearnedFrom,
     /// Stable install time, used to keep a delayed close from deleting a call
     /// learned on a reused TCP tuple.
     learned_ns: u64,
@@ -270,6 +316,10 @@ struct AssociationRecord {
     /// a call whose peer vanished stops refreshing and expires on its own.
     last_seen_ns: u64,
 }
+
+/// #19304: hard cap on active PPTP call associations per TCP/1723 control
+/// channel so a single policy-admitted host cannot exhaust table capacity.
+pub(crate) const MAX_CALLS_PER_CONTROL_CHANNEL: usize = 64;
 
 /// How long an association survives with no data traffic resolving through it.
 ///
@@ -298,18 +348,25 @@ pub(crate) enum PptpInstallError {
     /// #7625 the reserved deny name): refuse rather than let two calls share an
     /// identity, which is the exact collapse this class exists to prevent.
     HandleCollision { existing: PptpCall, handle: u32 },
-    /// A DIFFERENT call already owns one of this call's `(allocator, call-id)`
-    /// aliases (#11053).
+    /// A DIFFERENT call between the same peer pair already owns one of this
+    /// call's `(allocator, peer, call-id)` aliases (#11053, peer-scoped #19304).
     ///
-    /// Data resolution is BY ALIAS ([`PptpAssociations::resolve`]), so silently
-    /// overwriting the entry would re-point the earlier call's data at the new
-    /// handle — the same identity collapse as a handle collision, through the
-    /// other index. Refused, with no mutation, for the same reason.
+    /// Data resolution is BY ALIAS ([`PptpAssociations::resolve_and_touch_in_domain`]),
+    /// so silently overwriting the entry would re-point the earlier call's data
+    /// at the new handle — the same identity collapse as a handle collision,
+    /// through the other index. Refused, with no mutation, for the same reason.
     /// `owner` is the handle that already owns the alias.
     AllocatorCollision {
         allocator: IpAddr,
         call_id: u16,
         owner: u32,
+    },
+    /// #19304: this control channel already holds
+    /// [`MAX_CALLS_PER_CONTROL_CHANNEL`] active calls. Refused with no
+    /// mutation so a single host cannot exhaust the PPTP association table.
+    ChannelCallLimitReached {
+        control: ControlChannelId,
+        limit: usize,
     },
 }
 
@@ -322,15 +379,32 @@ pub(crate) struct PptpCounters {
     pub(crate) allocator_collisions: u64,
 }
 
+/// #19304: secondary per-`(routing_domain, allocator, call_id)` handle slot
+/// used ONLY for the SNAT-aware embedded-ICMP fallback when the quoted source
+/// IP is post-SNAT (not the pre-NAT peer IP stored in `PptpCall`). Zero heap
+/// allocation in the common single-owner case; transitions cleanly back to
+/// `One` when a sharing call is removed, and fails closed (`None`) whenever
+/// multiple clients share the same `(domain, allocator, call_id)`.
+enum DstCallHandles {
+    One(u32),
+    Many(Vec<u32>),
+}
+
 /// The learned associations, indexed for packet resolution.
 #[derive(Default)]
 pub(crate) struct PptpAssociations {
-    /// `(routing-domain, allocator, call-id it allocated) -> handle`.
+    /// `(routing-domain, allocator, peer, call-id it allocated) -> handle`.
     ///
-    /// A packet is keyed on its DESTINATION, because the Call ID it carries
-    /// belongs to the peer it is being sent to. Two entries per call — one per
-    /// peer — which is what makes both directions resolve to one handle.
-    by_allocator: FxHashMap<(u32, IpAddr, u16), u32>,
+    /// A packet is keyed on `(dst, src, call_id)` because the Call ID it
+    /// carries belongs to the destination peer and is only disambiguated for
+    /// tunnels between `(src, dst)` (#19304). Scoping by `peer` prevents one
+    /// client's call to a PAC from colliding with another client's call on the
+    /// same PAC Call ID. Two entries per call — one per peer direction — make
+    /// both directions resolve to one handle.
+    by_allocator: FxHashMap<(u32, IpAddr, IpAddr, u16), u32>,
+    /// #19304: O(1) secondary index `(routing-domain, allocator, call-id) ->
+    /// owning handle(s)` for unique-owner SNAT embedded-ICMP fallback.
+    by_dst_call: FxHashMap<(u32, IpAddr, u16), DstCallHandles>,
     /// `handle -> record`, for teardown, expiry and collision detection.
     by_handle: FxHashMap<u32, AssociationRecord>,
     /// #19303: secondary index `control_channel -> handles` so channel presence
@@ -361,13 +435,28 @@ impl PptpAssociations {
         control: ControlChannelId,
         now_ns: u64,
     ) -> Result<u32, PptpInstallError> {
-        self.install_with_control(call, Some(control), now_ns)
+        self.install_with_control(call, Some(control), LearnedFrom::Unknown, now_ns)
+    }
+
+    /// #19304: learn a call from a paired `CallReply` sent by `reply_sender`,
+    /// recording which peer sent the reply so only that same sender may later
+    /// perform an idempotent retransmission refresh.
+    pub(crate) fn install_from_sender(
+        &mut self,
+        call: PptpCall,
+        control: ControlChannelId,
+        reply_sender: IpAddr,
+        now_ns: u64,
+    ) -> Result<u32, PptpInstallError> {
+        let learned_from = LearnedFrom::from_sender(&call, reply_sender);
+        self.install_with_control(call, Some(control), learned_from, now_ns)
     }
 
     fn install_with_control(
         &mut self,
         call: PptpCall,
         control: Option<ControlChannelId>,
+        learned_from: LearnedFrom,
         now_ns: u64,
     ) -> Result<u32, PptpInstallError> {
         let handle = call.handle();
@@ -384,8 +473,23 @@ impl PptpAssociations {
                 let is_local_learn = control.is_some();
                 let old_control = existing.control;
                 let new_control = control.or(old_control);
+                if old_control != new_control
+                    && let Some(next) = new_control
+                    && self
+                        .by_control
+                        .get(&next)
+                        .is_some_and(|handles| handles.len() >= MAX_CALLS_PER_CONTROL_CHANNEL)
+                {
+                    return Err(PptpInstallError::ChannelCallLimitReached {
+                        control: next,
+                        limit: MAX_CALLS_PER_CONTROL_CHANNEL,
+                    });
+                }
                 self.by_handle.entry(handle).and_modify(|r| {
                     r.control = new_control;
+                    if learned_from != LearnedFrom::Unknown {
+                        r.learned_from = learned_from;
+                    }
                     if is_local_learn {
                         r.learned_ns = now_ns;
                     }
@@ -410,15 +514,17 @@ impl PptpAssociations {
             }
             None => {}
         }
-        // A new handle, but the aliases it needs may belong to other calls.
-        // Each side's `(allocator, call-id it allocated)` must be unowned or
-        // owned by THIS handle (the latter is unreachable past the idempotent
-        // arm above, but comparing rather than merely probing keeps the refusal
-        // exact if this ever runs without it).
-        for (allocator, call_id) in [(call.lo, call.lo_call_id), (call.hi, call.hi_call_id)] {
+        // A new handle, but the peer-scoped aliases it needs may belong to
+        // another call between the same two peers. Each side's
+        // `(allocator, peer, call-id it allocated)` must be unowned or owned
+        // by THIS handle.
+        for (allocator, peer, call_id) in [
+            (call.lo, call.hi, call.lo_call_id),
+            (call.hi, call.lo, call.hi_call_id),
+        ] {
             if let Some(owner) = self
                 .by_allocator
-                .get(&(call.routing_domain, allocator, call_id))
+                .get(&(call.routing_domain, allocator, peer, call_id))
                 && *owner != handle
             {
                 self.allocator_collisions = self.allocator_collisions.saturating_add(1);
@@ -429,23 +535,116 @@ impl PptpAssociations {
                 });
             }
         }
+        // #19304: enforce per-channel active call cap before mutating either map.
+        if let Some(c) = control
+            && self
+                .by_control
+                .get(&c)
+                .is_some_and(|handles| handles.len() >= MAX_CALLS_PER_CONTROL_CHANNEL)
+        {
+            return Err(PptpInstallError::ChannelCallLimitReached {
+                control: c,
+                limit: MAX_CALLS_PER_CONTROL_CHANNEL,
+            });
+        }
         self.by_handle.insert(
             handle,
             AssociationRecord {
                 call,
                 control,
+                learned_from,
                 learned_ns: now_ns,
                 last_seen_ns: now_ns,
             },
         );
-        self.by_allocator
-            .insert((call.routing_domain, call.lo, call.lo_call_id), handle);
-        self.by_allocator
-            .insert((call.routing_domain, call.hi, call.hi_call_id), handle);
+        self.by_allocator.insert(
+            (call.routing_domain, call.lo, call.hi, call.lo_call_id),
+            handle,
+        );
+        self.by_allocator.insert(
+            (call.routing_domain, call.hi, call.lo, call.hi_call_id),
+            handle,
+        );
+        self.link_dst_call((call.routing_domain, call.lo, call.lo_call_id), handle);
+        self.link_dst_call((call.routing_domain, call.hi, call.hi_call_id), handle);
         if let Some(c) = control {
             self.link_control_handle(c, handle);
         }
         Ok(handle)
+    }
+
+    fn link_dst_call(&mut self, key: (u32, IpAddr, u16), handle: u32) {
+        match self.by_dst_call.get_mut(&key) {
+            None => {
+                self.by_dst_call.insert(key, DstCallHandles::One(handle));
+            }
+            Some(DstCallHandles::One(existing)) if *existing == handle => {}
+            Some(slot @ DstCallHandles::One(_)) => {
+                let prev = match *slot {
+                    DstCallHandles::One(h) => h,
+                    DstCallHandles::Many(_) => unreachable!(),
+                };
+                *slot = DstCallHandles::Many(vec![prev, handle]);
+            }
+            Some(DstCallHandles::Many(handles)) => {
+                if !handles.contains(&handle) {
+                    handles.push(handle);
+                }
+            }
+        }
+    }
+
+    fn unlink_dst_call(&mut self, key: (u32, IpAddr, u16), handle: u32) {
+        let remove_key = match self.by_dst_call.get_mut(&key) {
+            None => false,
+            Some(DstCallHandles::One(existing)) => *existing == handle,
+            Some(slot @ DstCallHandles::Many(_)) => {
+                let mut promote_single = None;
+                let mut empty = false;
+                if let DstCallHandles::Many(handles) = slot {
+                    if let Some(pos) = handles.iter().position(|&h| h == handle) {
+                        handles.swap_remove(pos);
+                    }
+                    if handles.is_empty() {
+                        empty = true;
+                    } else if handles.len() == 1 {
+                        promote_single = Some(handles[0]);
+                    }
+                }
+                if let Some(single) = promote_single {
+                    *slot = DstCallHandles::One(single);
+                }
+                empty
+            }
+        };
+        if remove_key {
+            self.by_dst_call.remove(&key);
+        }
+    }
+
+    /// #19304: number of active local calls currently bound to `control`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn active_calls_on_control(&self, control: ControlChannelId) -> usize {
+        self.by_control.get(&control).map_or(0, Vec::len)
+    }
+
+    /// #19304: whether `call` is already installed on `control` and was
+    /// originally learned from `reply_sender` (allowing idempotent TCP
+    /// retransmission of an already-paired `CallReply` from the same sender
+    /// while rejecting reverse-direction spoofing).
+    #[inline]
+    pub(crate) fn has_call_on_control_from(
+        &self,
+        call: PptpCall,
+        control: ControlChannelId,
+        reply_sender: IpAddr,
+    ) -> bool {
+        self.by_handle.get(&call.handle()).is_some_and(|rec| {
+            rec.call == call
+                && rec.control == Some(control)
+                && rec.learned_from.matches_sender(&call, reply_sender)
+        })
     }
 
     fn link_control_handle(&mut self, control: ControlChannelId, handle: u32) {
@@ -473,25 +672,62 @@ impl PptpAssociations {
         !self.by_control.is_empty() && self.by_control.contains_key(&control)
     }
 
-    /// Resolve a data packet to its call handle.
+    /// #19304: O(1) non-touching peer-scoped lookup used by embedded-ICMP
+    /// error resolution (`icmp_embed::resolve_quoted_pptp_discriminator_gated`).
+    /// Requires both peers (`src`, `dst`) and `call_id` in `routing_domain`.
+    pub(crate) fn resolve_peers_in_domain(
+        &self,
+        routing_domain: u32,
+        src: IpAddr,
+        dst: IpAddr,
+        call_id: u16,
+    ) -> Option<u32> {
+        let handle = *self
+            .by_allocator
+            .get(&(routing_domain, dst, src, call_id))?;
+        let rec = self.by_handle.get(&handle)?;
+        if !rec.call.permits_data_peers(src, dst) {
+            return None;
+        }
+        Some(handle)
+    }
+
+    /// #19304: O(1) non-touching unique-owner lookup by
+    /// `(routing_domain, dst, call_id)`, used ONLY as the SNAT fallback in
+    /// `icmp_embed::resolve_quoted_pptp_discriminator_gated` when a quoted
+    /// post-SNAT source IP does not equal the pre-NAT peer IP in `PptpCall`.
+    /// Fails closed (`None`) whenever multiple peers share `(domain, dst, call_id)`.
+    pub(crate) fn resolve_unique_allocator_in_domain(
+        &self,
+        routing_domain: u32,
+        dst: IpAddr,
+        call_id: u16,
+    ) -> Option<u32> {
+        match self.by_dst_call.get(&(routing_domain, dst, call_id)) {
+            Some(DstCallHandles::One(handle)) => Some(*handle),
+            Some(DstCallHandles::Many(_)) | None => None,
+        }
+    }
+
+    /// Test-only single-peer convenience lookup by `(dst, call_id)`.
     ///
-    /// `dst` is the packet's destination and `call_id` the value in its GRE
-    /// header — which the sender set to the value the DESTINATION allocated.
-    /// `None` means unassociated; the caller forwards and counts rather than
-    /// dropping (see [`Self::note_unassociated`]).
+    /// Production callers MUST use [`Self::resolve_and_touch_in_domain`] (data
+    /// path) or [`Self::resolve_peers_in_domain`] (embedded ICMP) so lookups
+    /// are O(1) and peer-scoped (#19304). Returns `Some(handle)` iff exactly
+    /// one peer entry matches `(routing_domain, dst, _, call_id)`.
+    #[cfg(test)]
     pub(crate) fn resolve(&self, dst: IpAddr, call_id: u16) -> Option<u32> {
         self.resolve_in_domain(0, dst, call_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_in_domain(
         &self,
         routing_domain: u32,
         dst: IpAddr,
         call_id: u16,
     ) -> Option<u32> {
-        self.by_allocator
-            .get(&(routing_domain, dst, call_id))
-            .copied()
+        self.resolve_unique_allocator_in_domain(routing_domain, dst, call_id)
     }
 
     /// The data-path form: resolve AND refresh the association's idle clock.
@@ -533,7 +769,9 @@ impl PptpAssociations {
         call_id: u16,
         now_ns: u64,
     ) -> Option<u32> {
-        let handle = *self.by_allocator.get(&(routing_domain, dst, call_id))?;
+        let handle = *self
+            .by_allocator
+            .get(&(routing_domain, dst, src, call_id))?;
         let rec = self.by_handle.get_mut(&handle)?;
         if !rec.call.permits_data_peers(src, dst) {
             return None;
@@ -560,7 +798,7 @@ impl PptpAssociations {
         call: PptpCall,
         now_ns: u64,
     ) -> Result<u32, PptpInstallError> {
-        self.install_with_control(call, None, now_ns)
+        self.install_with_control(call, None, LearnedFrom::Unknown, now_ns)
     }
 
 
@@ -640,9 +878,11 @@ impl PptpAssociations {
         };
         let call = rec.call;
         self.by_allocator
-            .remove(&(call.routing_domain, call.lo, call.lo_call_id));
+            .remove(&(call.routing_domain, call.lo, call.hi, call.lo_call_id));
         self.by_allocator
-            .remove(&(call.routing_domain, call.hi, call.hi_call_id));
+            .remove(&(call.routing_domain, call.hi, call.lo, call.hi_call_id));
+        self.unlink_dst_call((call.routing_domain, call.lo, call.lo_call_id), handle);
+        self.unlink_dst_call((call.routing_domain, call.hi, call.hi_call_id), handle);
         if let Some(c) = rec.control {
             self.unlink_control_handle(c, handle);
         }
@@ -654,9 +894,13 @@ impl PptpAssociations {
     /// The notice timestamp fences delayed worker commands after a call id is
     /// reused. A stale notice, or one from another control channel, is inert.
     pub(crate) fn forget_call_disconnected_by(&mut self, disconnect: PptpCallDisconnect) -> bool {
+        let Some(peer) = disconnect.control.peer_of(disconnect.allocator) else {
+            return false;
+        };
         let Some(&handle) = self.by_allocator.get(&(
             disconnect.control.routing_domain,
             disconnect.allocator,
+            peer,
             disconnect.call_id,
         )) else {
             return false;
@@ -690,15 +934,31 @@ impl PptpAssociations {
         self.by_handle.contains_key(&handle)
     }
 
-    /// #16609: the error `install` WOULD return for `call`, without
-    /// counting it. `install`'s refusal is counted exactly once, at
-    /// the attempt; the retry classifier uses this to tell transient
-    /// from permanent without inflating the collision counters on
-    /// every retry tick.
-    pub(crate) fn install_error_for(&self, call: PptpCall) -> Option<PptpInstallError> {
+    /// #16609 / #19304: the error `install` WOULD return for `(call, control)`,
+    /// without counting it. `install`'s refusal is counted exactly once, at the
+    /// attempt; the retry classifier uses this to tell transient from permanent
+    /// without inflating the collision counters on every retry tick.
+    pub(crate) fn install_error_for_control(
+        &self,
+        call: PptpCall,
+        control: ControlChannelId,
+    ) -> Option<PptpInstallError> {
         let handle = call.handle();
         match self.by_handle.get(&handle) {
-            Some(existing) if existing.call == call => return None,
+            Some(existing) if existing.call == call => {
+                if existing.control != Some(control)
+                    && self
+                        .by_control
+                        .get(&control)
+                        .is_some_and(|handles| handles.len() >= MAX_CALLS_PER_CONTROL_CHANNEL)
+                {
+                    return Some(PptpInstallError::ChannelCallLimitReached {
+                        control,
+                        limit: MAX_CALLS_PER_CONTROL_CHANNEL,
+                    });
+                }
+                return None;
+            }
             Some(existing) => {
                 return Some(PptpInstallError::HandleCollision {
                     existing: existing.call,
@@ -707,10 +967,13 @@ impl PptpAssociations {
             }
             None => {}
         }
-        for (allocator, call_id) in [(call.lo, call.lo_call_id), (call.hi, call.hi_call_id)] {
+        for (allocator, peer, call_id) in [
+            (call.lo, call.hi, call.lo_call_id),
+            (call.hi, call.lo, call.hi_call_id),
+        ] {
             if let Some(owner) = self
                 .by_allocator
-                .get(&(call.routing_domain, allocator, call_id))
+                .get(&(call.routing_domain, allocator, peer, call_id))
                 && *owner != handle
             {
                 return Some(PptpInstallError::AllocatorCollision {
@@ -719,6 +982,16 @@ impl PptpAssociations {
                     owner: *owner,
                 });
             }
+        }
+        if self
+            .by_control
+            .get(&control)
+            .is_some_and(|handles| handles.len() >= MAX_CALLS_PER_CONTROL_CHANNEL)
+        {
+            return Some(PptpInstallError::ChannelCallLimitReached {
+                control,
+                limit: MAX_CALLS_PER_CONTROL_CHANNEL,
+            });
         }
         None
     }
@@ -751,14 +1024,21 @@ impl PptpAssociations {
                     call.hi,
                     1723,
                 )),
+                learned_from: LearnedFrom::Unknown,
                 learned_ns: 0,
                 last_seen_ns: 0,
             },
         );
-        self.by_allocator
-            .insert((call.routing_domain, call.lo, call.lo_call_id), handle);
-        self.by_allocator
-            .insert((call.routing_domain, call.hi, call.hi_call_id), handle);
+        self.by_allocator.insert(
+            (call.routing_domain, call.lo, call.hi, call.lo_call_id),
+            handle,
+        );
+        self.by_allocator.insert(
+            (call.routing_domain, call.hi, call.lo, call.hi_call_id),
+            handle,
+        );
+        self.link_dst_call((call.routing_domain, call.lo, call.lo_call_id), handle);
+        self.link_dst_call((call.routing_domain, call.hi, call.hi_call_id), handle);
     }
 }
 
@@ -948,28 +1228,29 @@ fn a_handle_collision_is_refused_not_merged_7699() {
     assert_eq!(clean.len(), 1, "idempotent re-install must not add a row");
 }
 
-/// A call cannot take over an `(allocator, call-id)` alias from another
-/// handle: data lookup is indexed by this alias, not by the call record.
+/// A call cannot take over a peer-scoped `(allocator, peer, call-id)` alias
+/// from another handle: data lookup is indexed by this alias, not by the call
+/// record (#11053, peer-scoped #19304).
 #[test]
 fn an_allocator_alias_collision_is_refused_without_repointing_11053() {
-    let (a, b, c) = (ip("198.51.100.7"), ip("203.0.113.9"), ip("203.0.113.10"));
+    let (a, b) = (ip("198.51.100.7"), ip("203.0.113.9"));
     let original = PptpCall::new(a, 0x1111, b, 0x2222);
-    let colliding = PptpCall::new(a, 0x1111, c, 0x3333);
+    let colliding = PptpCall::new(a, 0x1111, b, 0x3333);
     let mut table = PptpAssociations::default();
     let original_handle = table.install(original, ctl(a, b), 10).expect("original");
 
     assert_eq!(
-        table.install(colliding, ctl(a, c), 20),
+        table.install(colliding, ctl(a, b), 20),
         Err(PptpInstallError::AllocatorCollision {
             allocator: a,
             call_id: 0x1111,
             owner: original_handle,
         }),
-        "a reused allocator alias must refuse the second association"
+        "a reused same-peer allocator alias must refuse the second association"
     );
-    assert_eq!(table.resolve(a, 0x1111), Some(original_handle));
-    assert_eq!(table.resolve(b, 0x2222), Some(original_handle));
-    assert_eq!(table.resolve(c, 0x3333), None);
+    assert_eq!(table.resolve_peers_in_domain(0, b, a, 0x1111), Some(original_handle));
+    assert_eq!(table.resolve_peers_in_domain(0, a, b, 0x2222), Some(original_handle));
+    assert_eq!(table.resolve_peers_in_domain(0, a, b, 0x3333), None);
     assert_eq!(table.len(), 1, "refusal must not leave a second handle");
 }
 
@@ -1005,9 +1286,9 @@ fn pptp_counters_report_unassociated_expiry_and_collisions_13282() {
         handle_collision.install(same_handle_different_call, ctl(a, b), 1),
         Err(PptpInstallError::HandleCollision { .. })
     ));
-    let alias_collision = PptpCall::new(a, 0x1111, c, 0x7777);
+    let alias_collision = PptpCall::new(a, 0x1111, b, 0x7777);
     assert!(matches!(
-        table.install(alias_collision, ctl(a, c), 1),
+        table.install(alias_collision, ctl(a, b), 1),
         Err(PptpInstallError::AllocatorCollision { .. })
     ));
     assert_eq!(
@@ -1570,5 +1851,135 @@ mod tests_15950 {
         // control: local relearn DOES advance
         let mut t2=PptpAssociations::default(); t2.install(call,ctl,100).unwrap(); t2.install(call,ctl,300).unwrap();
         assert_eq!(t2.forget_control_channel_learned_by(ctl,200),0);
+    }
+}
+
+#[cfg(test)]
+mod tests_19304 {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// #19304: peer-scoped `by_allocator` keys `(domain, allocator, peer, call_id)`
+    /// allow distinct clients A and V talking to the same PAC S to coexist even
+    /// when both calls carry the same PAC-allocated call ID, while keeping
+    /// third-party resolution fail-closed and per-channel CDN teardown isolated.
+    #[test]
+    fn peer_scoped_aliases_allow_distinct_clients_on_same_pac_call_id_19304() {
+        let pac = ip("203.0.113.9");
+        let client_a = ip("198.51.100.10");
+        let client_v = ip("198.51.100.20");
+        let third_party = ip("198.51.100.30");
+        let ctl_a = ControlChannelId::new(client_a, 49_001, pac, 1723);
+        let ctl_v = ControlChannelId::new(client_v, 49_002, pac, 1723);
+
+        let mut table = PptpAssociations::default();
+        let h_a = table
+            .install(PptpCall::new(pac, 0x2222, client_a, 0x1111), ctl_a, 10)
+            .expect("client A install");
+        // #19304: unique-owner secondary index transitions None -> One(h_a).
+        assert_eq!(
+            table.resolve_unique_allocator_in_domain(0, pac, 0x2222),
+            Some(h_a),
+            "single owner must resolve uniquely via by_dst_call (One)"
+        );
+        let h_v = table
+            .install(PptpCall::new(pac, 0x2222, client_v, 0x3333), ctl_v, 20)
+            .expect("client V must not collide with client A on PAC call id 0x2222 (#19304)");
+        assert_ne!(h_a, h_v);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.counters().allocator_collisions, 0);
+        // #19304: sharing (0, pac, 0x2222) transitions One -> Many (fails closed).
+        assert_eq!(
+            table.resolve_unique_allocator_in_domain(0, pac, 0x2222),
+            None,
+            "shared PAC call id across two clients must fail closed in unique fallback (Many)"
+        );
+
+        assert_eq!(table.resolve_peers_in_domain(0, client_a, pac, 0x2222), Some(h_a));
+        assert_eq!(table.resolve_peers_in_domain(0, pac, client_a, 0x1111), Some(h_a));
+        assert_eq!(table.resolve_peers_in_domain(0, client_v, pac, 0x2222), Some(h_v));
+        assert_eq!(table.resolve_peers_in_domain(0, pac, client_v, 0x3333), Some(h_v));
+        assert_eq!(
+            table.resolve_and_touch(third_party, pac, 0x2222, 30),
+            None,
+            "third-party client must never resolve another peer's PAC call id"
+        );
+
+        // CDN for client A tears down ONLY client A, leaving client V intact
+        // and demoting by_dst_call Many -> One(h_v).
+        assert!(table.forget_call_disconnected_by(PptpCallDisconnect {
+            allocator: pac,
+            call_id: 0x2222,
+            control: ctl_a,
+            disconnected_ns: 30,
+        }));
+        assert_eq!(table.resolve_peers_in_domain(0, client_a, pac, 0x2222), None);
+        assert_eq!(table.resolve_peers_in_domain(0, pac, client_a, 0x1111), None);
+        assert_eq!(table.resolve_peers_in_domain(0, client_v, pac, 0x2222), Some(h_v));
+        assert_eq!(table.resolve_peers_in_domain(0, pac, client_v, 0x3333), Some(h_v));
+        assert_eq!(
+            table.resolve_unique_allocator_in_domain(0, pac, 0x2222),
+            Some(h_v),
+            "removing client A must demote by_dst_call Many -> One(h_v) (#19304)"
+        );
+
+        assert!(table.remove(h_v));
+        assert_eq!(
+            table.resolve_unique_allocator_in_domain(0, pac, 0x2222),
+            None,
+            "removing final owner must clear by_dst_call back to None"
+        );
+    }
+
+    /// #19304: per-channel active call cap refuses installs past
+    /// `MAX_CALLS_PER_CONTROL_CHANNEL` without mutating state, without
+    /// blocking other control channels, and frees slots on teardown.
+    #[test]
+    fn per_channel_active_call_cap_refuses_overflow_without_mutating_19304() {
+        let pac = ip("203.0.113.9");
+        let client_a = ip("198.51.100.10");
+        let client_b = ip("198.51.100.20");
+        let ctl_a = ControlChannelId::new(client_a, 49_001, pac, 1723);
+        let ctl_b = ControlChannelId::new(client_b, 49_002, pac, 1723);
+
+        let mut table = PptpAssociations::default();
+        let mut first_handle = 0u32;
+        for i in 0..MAX_CALLS_PER_CONTROL_CHANNEL {
+            let call = PptpCall::new(pac, 1000 + i as u16, client_a, 2000 + i as u16);
+            let h = table
+                .install(call, ctl_a, 10 + i as u64)
+                .expect("call within per-channel cap must install");
+            if i == 0 {
+                first_handle = h;
+            }
+        }
+        assert_eq!(table.active_calls_on_control(ctl_a), MAX_CALLS_PER_CONTROL_CHANNEL);
+
+        let overflow = PptpCall::new(pac, 9000, client_a, 9001);
+        assert_eq!(
+            table.install(overflow, ctl_a, 500),
+            Err(PptpInstallError::ChannelCallLimitReached {
+                control: ctl_a,
+                limit: MAX_CALLS_PER_CONTROL_CHANNEL,
+            }),
+            "call past per-channel cap must be refused (#19304)"
+        );
+        assert_eq!(table.len(), MAX_CALLS_PER_CONTROL_CHANNEL);
+        assert_eq!(table.resolve_peers_in_domain(0, client_a, pac, 9000), None);
+
+        // Another control channel is unaffected.
+        let other = PptpCall::new(pac, 9000, client_b, 9001);
+        assert!(
+            table.install(other, ctl_b, 501).is_ok(),
+            "per-channel cap on ctl_a must not block ctl_b (#19304)"
+        );
+
+        // Removing one call on ctl_a frees a slot so overflow can now install.
+        assert!(table.remove(first_handle));
+        assert!(table.install(overflow, ctl_a, 502).is_ok());
+        assert_eq!(table.active_calls_on_control(ctl_a), MAX_CALLS_PER_CONTROL_CHANNEL);
     }
 }

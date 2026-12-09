@@ -863,19 +863,26 @@ pub(in crate::afxdp) fn capture_pptp_control_segment_at_epoch(
         return false;
     };
     // A pure ACK / handshake segment has no payload and cannot be a control
-    // message. Buffering it would spend a capacity slot that a real message
-    // then loses.
-    if payload.is_empty() {
+    // message. #19304: also verify the 12-byte RFC 2637 magic cookie, message
+    // type, control-message type, and declared length BEFORE heap allocation
+    // or locking the shared 64-slot inbox so non-PPTP bulk TCP/1723 traffic
+    // and PPTP Echo keepalives cannot starve control learning/teardown.
+    if !crate::session::pptp_control::is_relevant_control_header(payload) {
         return false;
     }
+    let capture_len = payload
+        .len()
+        .min(crate::session::pptp_control::MAX_CONTROL_CAPTURE_LEN);
     inbox.push_in_domain(
         flow.forward_key.routing_domain,
-        crate::session::pptp_control::PendingControlSegment { epoch,            src: flow.src_ip,
+        crate::session::pptp_control::PendingControlSegment {
+            epoch,
+            src: flow.src_ip,
             dst: flow.dst_ip,
             src_port: flow.forward_key.src_port,
             dst_port: flow.forward_key.dst_port,
             captured_ns,
-            payload: payload.to_vec(),
+            payload: payload[..capture_len].to_vec(),
         },
     )
 }

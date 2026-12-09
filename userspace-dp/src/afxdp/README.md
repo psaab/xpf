@@ -556,20 +556,29 @@ sync.
       only, never installs) so disabled-ALG closes cannot leak retry rows.
 
     The control-port test is two comparisons on an already-parsed tuple;
-    copying additionally needs the TCP data-offset read
-    (`frame::tcp_payload_offset`) and remains cold/off the usual forwarding
-    path.
+    `capture_pptp_control_segment_at_epoch` then runs an O(1), zero-alloc,
+    lock-free 12-byte RFC 2637 header pre-filter
+    (`pptp_control::is_relevant_control_header`, #19304) before copying up to
+    `MAX_CONTROL_CAPTURE_LEN` (256) bytes or locking `PptpControlInbox`, so
+    bulk non-PPTP port-1723 traffic and PPTP Echo keepalives cannot starve the
+    64-slot inbox. `drain_pptp_control_inbox_at_epoch` requires every
+    `Outgoing-Call-Reply` / `Incoming-Call-Reply` to pair with a prior
+    opposite-direction `Outgoing-Call-Request` / `Incoming-Call-Request` on
+    the same `ControlChannelId` (bounded per-channel and globally with 60 s
+    TTL, or same-sender TCP retransmission of an already-paired call), and
+    enforces `MAX_CALLS_PER_CONTROL_CHANNEL` (64) without broadcasting
+    permanent over-cap refusals.
 
     **The DATA-channel resolve is wired** (`gre_discriminator::
-    pptp_data_session_flow`, called from `poll_descriptor/mod.rs`). A version-1
-    GRE packet resolves `(dst, call_id)` against the association table via
-    `PptpAssociations::resolve_and_touch` and gets
-    `TunnelDiscriminator::Pptp(handle)`; an unresolved one is counted
-    (`unassociated`) and forwarded flowless, never dropped. This paragraph
-    previously said the opposite — that the resolve had no production caller —
-    which was true when #7699's control-segment dispatch landed and was
-    hollowed by #7699's own later data-channel work (#9298 corrected it). The
-    `pptp` `alg_type` still does not exist.
+    pptp_data_session_flow_in_domain`, called from `poll_descriptor/mod.rs`,
+    default-on unless `security alg pptp disable` sets `ALG_DISABLE_PPTP` per
+    #15655). A version-1 GRE packet resolves `(routing_domain, dst, src,
+    call_id)` against the peer-scoped association table (#19304) via
+    `PptpAssociations::resolve_and_touch_in_domain` and gets
+    `TunnelDiscriminator::Pptp(handle)`. An unresolved packet increments
+    `unassociated` and falls through to flowless transit, where stateless zone
+    policy (`l4_present = false`) and flowless SNAT guards still govern whether
+    it forwards or drops.
 
   - **#9298 — the QUOTED Call ID, for ICMP errors about a PPTP tunnel.**
     Because the data path above gives a live PPTP call

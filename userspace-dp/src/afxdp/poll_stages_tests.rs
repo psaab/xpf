@@ -6119,19 +6119,31 @@ mod pptp_dispatch_join_tests_7699 {
             .collect()
     }
 
+    fn call_request_frame(call_id: u16) -> Vec<u8> {
+        tcp_v4_frame_with_payload(
+            PNS,
+            PAC,
+            EPHEMERAL,
+            PPTP_CONTROL_PORT,
+            &crate::session::pptp_control::fixtures_7699::outgoing_call_request(call_id),
+        )
+    }
+
     /// An admitted control segment is captured, drained and replicated, so
     /// either GRE direction resolves through the resulting call association.
     #[test]
     fn admitted_control_segment_is_captured_and_drain_learns_it_7699() {
         let ctx = stage_ctx();
         let inbox: &PptpControlInbox = ctx.pptp_control;
+        let req_frame = call_request_frame(PNS_CALL_ID);
         let frame = call_reply_frame();
 
+        run_stage(ctx, &req_frame);
         run_stage(ctx, &frame);
         assert_eq!(
             inbox.pending_len(),
-            1,
-            "the admitted TCP/1723 segment was not copied into the control inbox"
+            2,
+            "the admitted TCP/1723 segments were not copied into the control inbox"
         );
 
         let mut sessions = crate::session::SessionTable::new();
@@ -6241,6 +6253,7 @@ mod pptp_dispatch_join_tests_7699 {
         let mut sessions = crate::session::SessionTable::new();
         let queues = peer_queues(1);
 
+        run_stage(ctx, &call_request_frame(PNS_CALL_ID));
         run_stage(ctx, &call_reply_frame());
         assert_eq!(
             crate::afxdp::worker_queue::drain_pptp_control_inbox(inbox, &mut sessions, &queues, T0),
@@ -6249,6 +6262,7 @@ mod pptp_dispatch_join_tests_7699 {
         );
 
         // A second call comes up while we are inside the interval.
+        run_stage(ctx, &call_request_frame(0xDDDD));
         let second = tcp_v4_frame_with_payload(
             PAC,
             PNS,
@@ -6268,7 +6282,7 @@ mod pptp_dispatch_join_tests_7699 {
             "the drain ran INSIDE its interval; it is called from the poll \
              loop, which runs at packet rate, so this is per-packet work"
         );
-        assert_eq!(inbox.pending_len(), 1, "the segment must still be buffered");
+        assert_eq!(inbox.pending_len(), 2, "the segments must still be buffered");
         assert_eq!(
             sessions.pptp().resolve(IpAddr::V4(PAC), 0xCCCC),
             None,
@@ -6486,6 +6500,85 @@ mod pptp_dispatch_join_tests_7699 {
             None,
             "the IPv6 association must not be learned from capture slack"
         );
+    }
+
+    /// #19304: bulk non-PPTP TCP/1723 payloads (and non-handled PPTP message
+    /// types such as Echo-Request) must be rejected BEFORE allocation or inbox
+    /// mutex acquisition so they cannot starve the 64-slot control inbox.
+    #[test]
+    fn non_pptp_port_1723_flood_does_not_starve_pptp_control_inbox_19304() {
+        let ctx = stage_ctx();
+        let inbox: &PptpControlInbox = ctx.pptp_control;
+        let locks_before = inbox.lock_acquisition_count();
+
+        // Bulk HTTP / random / zero payloads on port 1723.
+        let bulk_payload = b"GET /bulk-stream HTTP/1.1\r\nHost: 198.51.100.7\r\n\r\n";
+        let bulk_frame = tcp_v4_frame_with_payload(
+            PNS,
+            PAC,
+            EPHEMERAL,
+            PPTP_CONTROL_PORT,
+            bulk_payload,
+        );
+        for _ in 0..(PENDING_CONTROL_CAPACITY * 2) {
+            run_stage(ctx, &bulk_frame);
+        }
+
+        // PPTP Echo-Request (type 5, len 16) carries the magic cookie but is
+        // not a call-setup or teardown message; it must not starve the inbox.
+        let mut echo_req = vec![0u8; 16];
+        echo_req[0..2].copy_from_slice(&16u16.to_be_bytes());
+        echo_req[2..4].copy_from_slice(&1u16.to_be_bytes());
+        echo_req[4..8].copy_from_slice(&0x1A2B_3C4Du32.to_be_bytes());
+        echo_req[8..10].copy_from_slice(&5u16.to_be_bytes());
+        let echo_frame = tcp_v4_frame_with_payload(
+            PNS,
+            PAC,
+            EPHEMERAL,
+            PPTP_CONTROL_PORT,
+            &echo_req,
+        );
+        for _ in 0..PENDING_CONTROL_CAPACITY {
+            run_stage(ctx, &echo_frame);
+        }
+
+        assert_eq!(
+            inbox.lock_acquisition_count(),
+            locks_before,
+            "non-PPTP and keepalive port-1723 payloads must never lock the control inbox (#19304)"
+        );
+        assert_eq!(
+            inbox.pending_len(),
+            0,
+            "non-PPTP port-1723 flood must consume zero inbox slots (#19304)"
+        );
+        assert_eq!(
+            inbox.dropped_count(),
+            0,
+            "pre-filtered non-PPTP flood must not trigger inbox overflow drops (#19304)"
+        );
+
+        // A genuine Outgoing-Call-Request + Outgoing-Call-Reply immediately
+        // after the flood must enter cleanly and learn the call.
+        let req_frame = tcp_v4_frame_with_payload(
+            PNS,
+            PAC,
+            EPHEMERAL,
+            PPTP_CONTROL_PORT,
+            &crate::session::pptp_control::fixtures_7699::outgoing_call_request(PNS_CALL_ID),
+        );
+        run_stage(ctx, &req_frame);
+        run_stage(ctx, &call_reply_frame());
+        assert_eq!(inbox.pending_len(), 2);
+
+        let mut sessions = crate::session::SessionTable::new();
+        let queues = peer_queues(1);
+        assert_eq!(
+            crate::afxdp::worker_queue::drain_pptp_control_inbox(inbox, &mut sessions, &queues, T0),
+            1,
+            "genuine PPTP call after non-PPTP port-1723 flood must learn cleanly (#19304)"
+        );
+        assert!(sessions.pptp().resolve(IpAddr::V4(PAC), PAC_CALL_ID).is_some());
     }
 }
 

@@ -110,6 +110,95 @@ pub(crate) const FORGET_RETRY_TTL_NS: u64 =
 /// PPTP call association on this node (bounded O(1) FIFO eviction).
 pub(crate) const MAX_TAUGHT_CONTROL_CHANNELS: usize = 4096;
 
+/// #19304: maximum bytes copied per admitted PPTP control segment (all handled
+/// RFC 2637 control messages are <= 220 bytes; capping avoids copying bulk tail
+/// bytes past the control header).
+pub(crate) const MAX_CONTROL_CAPTURE_LEN: usize = 256;
+
+/// #19304: maximum age of an unpaired `Outgoing-Call-Request` /
+/// `Incoming-Call-Request` awaiting its opposite-direction `Call-Reply`.
+pub(crate) const PENDING_CALL_REQUEST_TTL_NS: u64 = 60 * 1_000_000_000;
+
+/// #19304: hard cap on pending unpaired call requests per TCP/1723 control
+/// channel so one policy-admitted host cannot flood the global pairing table.
+pub(crate) const MAX_PENDING_CALL_REQUESTS_PER_CHANNEL: usize = 64;
+
+/// #19304: hard global cap on pending unpaired call requests across all
+/// control channels on this node (drop-newest after TTL prune).
+pub(crate) const MAX_PENDING_CALL_REQUESTS_GLOBAL: usize = 4096;
+
+/// #19304: distinguishes RFC 2637 Outgoing (§2.7/§2.8) from Incoming
+/// (§2.9/§2.10) call handshakes so an Outgoing request can never pair an
+/// Incoming reply or vice versa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CallKind {
+    Outgoing,
+    Incoming,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PendingCallRequestKey {
+    control: crate::session::pptp::ControlChannelId,
+    kind: CallKind,
+    requester_ip: IpAddr,
+    requester_port: u16,
+    call_id: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingCallRequestEntry {
+    /// #19304: earliest observed capture timestamp for this pending request
+    /// (preserved across retransmissions so TTL is strictly bounded and an
+    /// in-flight Call-Reply stamped between original and retransmitted
+    /// requests still pairs).
+    first_captured_ns: u64,
+    epoch: u64,
+}
+
+/// #19304: pre-classified control-channel action produced atomically under one
+/// `PptpControlInbox` lock hold by
+/// [`PptpControlInbox::take_drained_control_actions_in_domain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainedPptpControlAction {
+    /// A `CallReply` that already paired and consumed its matching
+    /// opposite-direction `CallRequest` (and promoted `taught_channels`)
+    /// atomically under the inbox lock.
+    PairedCallReply {
+        call: crate::session::pptp::PptpCall,
+        control: crate::session::pptp::ControlChannelId,
+        reply_sender: IpAddr,
+        captured_ns: u64,
+        epoch: u64,
+    },
+    /// A `CallReply` with no matching pending `CallRequest`. Only accepted as
+    /// an idempotent TCP retransmission if `(call, control)` is already
+    /// installed locally from the exact same `reply_sender` or already matched
+    /// an in-flight `pending_call_installs` entry from `reply_sender`.
+    RetransmitCandidateCallReply {
+        call: crate::session::pptp::PptpCall,
+        control: crate::session::pptp::ControlChannelId,
+        reply_sender: IpAddr,
+        captured_ns: u64,
+        epoch: u64,
+        matches_pending_install: bool,
+    },
+    /// A `CallDisconnect` or `CallClear` whose inbox install-retry
+    /// cancellation and `taught_channels` check already ran under the lock.
+    CallDisconnect {
+        disconnect: crate::session::pptp::PptpCallDisconnect,
+        cancelled_installs: usize,
+        was_taught: bool,
+    },
+    /// A `StopControl` whose inbox close (segment/request/install purge and
+    /// `taught_channels` fence) already ran atomically under the lock.
+    StopControl {
+        control: crate::session::pptp::ControlChannelId,
+        closed_ns: u64,
+        was_taught: bool,
+        cancelled_installs: usize,
+    },
+}
+
 /// How often the inbox is drained.
 ///
 /// Matches `SESSION_GC_INTERVAL_NS`. The drain rides the periodic work the
@@ -202,7 +291,8 @@ impl PptpControlInbox {
                 .pending
                 .len()
                 .saturating_add(inner.pending_call_installs.len())
-                .saturating_add(inner.taught_channels.len()),
+                .saturating_add(inner.taught_channels.len())
+                .saturating_add(inner.pending_call_requests.len()),
             Ordering::Release,
         );
         self.pending_forgets_count
@@ -274,9 +364,218 @@ struct InboxInner {
     /// local collision (#16609: capped at MAX_PENDING_CALL_INSTALLS).
     pending_call_installs: Vec<PendingCallInstall>,
     last_call_install_retry_ns: u64,
+    /// #19304: pending `Outgoing-Call-Request` / `Incoming-Call-Request`
+    /// handshakes awaiting their opposite-direction `Call-Reply`, bounded both
+    /// per-channel (`MAX_PENDING_CALL_REQUESTS_PER_CHANNEL`) and globally
+    /// (`MAX_PENDING_CALL_REQUESTS_GLOBAL`) with `PENDING_CALL_REQUEST_TTL_NS`
+    /// expiry.
+    pending_call_requests: FxHashMap<PendingCallRequestKey, PendingCallRequestEntry>,
+    pending_request_counts_by_channel: FxHashMap<crate::session::pptp::ControlChannelId, usize>,
+    pending_call_requests_dropped: u64,
 }
 
 impl InboxInner {
+    fn decrement_pending_request_count(&mut self, control: crate::session::pptp::ControlChannelId) {
+        if let Some(count) = self.pending_request_counts_by_channel.get_mut(&control) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending_request_counts_by_channel.remove(&control);
+            }
+        }
+    }
+
+    fn prune_expired_call_requests_locked(&mut self, now_ns: u64, current_epoch: u64) {
+        if self.pending_call_requests.is_empty() {
+            return;
+        }
+        let counts = &mut self.pending_request_counts_by_channel;
+        self.pending_call_requests.retain(|key, entry| {
+            let keep = entry.epoch == current_epoch
+                && now_ns.saturating_sub(entry.first_captured_ns) <= PENDING_CALL_REQUEST_TTL_NS;
+            if !keep
+                && let Some(count) = counts.get_mut(&key.control)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&key.control);
+                }
+            }
+            keep
+        });
+    }
+
+    fn purge_call_requests_for_channel_locked(
+        &mut self,
+        control: crate::session::pptp::ControlChannelId,
+        closed_ns: u64,
+    ) {
+        if !self.pending_request_counts_by_channel.contains_key(&control) {
+            return;
+        }
+        let counts = &mut self.pending_request_counts_by_channel;
+        self.pending_call_requests.retain(|key, entry| {
+            let remove = key.control == control && entry.first_captured_ns <= closed_ns;
+            if remove
+                && let Some(count) = counts.get_mut(&control)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&control);
+                }
+            }
+            !remove
+        });
+    }
+
+    fn record_call_request_locked(
+        &mut self,
+        key: PendingCallRequestKey,
+        captured_ns: u64,
+        epoch: u64,
+    ) -> bool {
+        if let Some(existing) = self.pending_call_requests.get_mut(&key) {
+            if existing.epoch == epoch {
+                // #19304: preserve `first_captured_ns` across retransmissions
+                // so a retransmit can neither extend the 60s TTL nor push the
+                // timestamp past an in-flight Call-Reply.
+                existing.first_captured_ns = existing.first_captured_ns.min(captured_ns);
+            } else {
+                existing.first_captured_ns = captured_ns;
+                existing.epoch = epoch;
+            }
+            return true;
+        }
+        let channel_count = self
+            .pending_request_counts_by_channel
+            .get(&key.control)
+            .copied()
+            .unwrap_or(0);
+        if channel_count >= MAX_PENDING_CALL_REQUESTS_PER_CHANNEL {
+            self.prune_expired_call_requests_locked(captured_ns, epoch);
+            let after_count = self
+                .pending_request_counts_by_channel
+                .get(&key.control)
+                .copied()
+                .unwrap_or(0);
+            if after_count >= MAX_PENDING_CALL_REQUESTS_PER_CHANNEL {
+                self.pending_call_requests_dropped =
+                    self.pending_call_requests_dropped.saturating_add(1);
+                return false;
+            }
+        }
+        if self.pending_call_requests.len() >= MAX_PENDING_CALL_REQUESTS_GLOBAL {
+            self.prune_expired_call_requests_locked(captured_ns, epoch);
+            if self.pending_call_requests.len() >= MAX_PENDING_CALL_REQUESTS_GLOBAL {
+                self.pending_call_requests_dropped =
+                    self.pending_call_requests_dropped.saturating_add(1);
+                return false;
+            }
+        }
+        self.pending_call_requests.insert(
+            key,
+            PendingCallRequestEntry {
+                first_captured_ns: captured_ns,
+                epoch,
+            },
+        );
+        *self
+            .pending_request_counts_by_channel
+            .entry(key.control)
+            .or_insert(0) += 1;
+        true
+    }
+
+    fn consume_matching_call_request_locked(
+        &mut self,
+        key: PendingCallRequestKey,
+        reply_captured_ns: u64,
+        current_epoch: u64,
+    ) -> bool {
+        let Some(&entry) = self.pending_call_requests.get(&key) else {
+            return false;
+        };
+        if entry.epoch != current_epoch {
+            self.pending_call_requests.remove(&key);
+            self.decrement_pending_request_count(key.control);
+            return false;
+        }
+        // #19304: do NOT delete a pending request if an earlier-timestamp
+        // segment arrives before `first_captured_ns`.
+        if reply_captured_ns < entry.first_captured_ns {
+            return false;
+        }
+        self.pending_call_requests.remove(&key);
+        self.decrement_pending_request_count(key.control);
+        if reply_captured_ns.saturating_sub(entry.first_captured_ns) > PENDING_CALL_REQUEST_TTL_NS {
+            return false;
+        }
+        self.note_channel_taught_locked(key.control, reply_captured_ns);
+        true
+    }
+
+    fn forget_call_installs_for_disconnect_locked(
+        &mut self,
+        disconnect: crate::session::pptp::PptpCallDisconnect,
+    ) -> usize {
+        if self.pending_call_installs.is_empty() {
+            return 0;
+        }
+        let before = self.pending_call_installs.len();
+        self.pending_call_installs.retain(|pending| {
+            pending.control != disconnect.control
+                || pending.learned_ns > disconnect.disconnected_ns
+                || !pending
+                    .call
+                    .has_alias(disconnect.allocator, disconnect.call_id)
+        });
+        before - self.pending_call_installs.len()
+    }
+
+    fn close_control_channel_locked(
+        &mut self,
+        control: crate::session::pptp::ControlChannelId,
+        closed_ns: u64,
+    ) -> ControlChannelCloseResult {
+        let was_taught = match self.taught_channels.get(&control).copied() {
+            Some((_, last_taught_ns)) => {
+                if last_taught_ns <= closed_ns {
+                    self.taught_channels.remove(&control);
+                }
+                true
+            }
+            None => false,
+        };
+        let purged_segments = if self.pending_segment_channels.remove(&control).is_some() {
+            let before = self.pending.len();
+            self.pending.retain(|(routing_domain, segment)| {
+                crate::session::pptp::ControlChannelId::new_in_domain(
+                    *routing_domain,
+                    segment.src,
+                    segment.src_port,
+                    segment.dst,
+                    segment.dst_port,
+                ) != control
+            });
+            before - self.pending.len()
+        } else {
+            0
+        };
+        let cancelled_installs = if !self.pending_call_installs.is_empty() {
+            let before = self.pending_call_installs.len();
+            self.pending_call_installs
+                .retain(|pending| pending.control != control || pending.learned_ns > closed_ns);
+            before - self.pending_call_installs.len()
+        } else {
+            0
+        };
+        self.purge_call_requests_for_channel_locked(control, closed_ns);
+        ControlChannelCloseResult {
+            purged_segments,
+            cancelled_installs,
+            was_taught,
+        }
+    }
+
     fn compact_taught_order(&mut self) {
         let map = &self.taught_channels;
         self.taught_order
@@ -341,6 +640,10 @@ pub(crate) struct PendingCallInstall {
     pub(crate) control: crate::session::pptp::ControlChannelId,
     pub(crate) learned_ns: u64,
     pub(crate) epoch: u64,
+    /// #19304: original paired `CallReply` sender IP, used so a retransmitted
+    /// reply from the same sender (even if drained by another worker) can
+    /// supersede a pending retry without allowing reverse-direction spoofing.
+    pub(crate) reply_sender: Option<IpAddr>,
     pub(crate) unsent_queue_ids: Vec<usize>,
 }
 
@@ -395,6 +698,7 @@ impl PptpControlInbox {
     ///
     /// Returns an empty vec when gated, so a caller cannot distinguish "nothing
     /// to do" from "not yet" — which is correct: both mean do nothing.
+    #[cfg(test)]
     pub(crate) fn take_pending(&self, now_ns: u64) -> Vec<PendingControlSegment> {
         self.take_pending_in_domain(now_ns, 0)
             .into_iter()
@@ -402,7 +706,12 @@ impl PptpControlInbox {
             .collect()
     }
 
-    pub(crate) fn take_pending_in_domain(&self, now_ns: u64, current_epoch: u64) -> Vec<(u32, PendingControlSegment)> {
+    #[cfg(test)]
+    pub(crate) fn take_pending_in_domain(
+        &self,
+        now_ns: u64,
+        current_epoch: u64,
+    ) -> Vec<(u32, PendingControlSegment)> {
         if gate_closed(&self.last_drain_atomic, now_ns) {
             return Vec::new();
         }
@@ -414,38 +723,223 @@ impl PptpControlInbox {
         }
         inner.last_drain_ns = now_ns;
         self.last_drain_atomic.store(now_ns, Ordering::Relaxed);
-        // When the draining view is enabled, only entries stamped with
-        // that view's exact epoch are eligible: strictly older entries
-        // predate a disable/re-enable, and newer entries were captured
-        // under a view this worker has not adopted yet (a stale enabled
-        // view must not install them after a later publish).
         let all = std::mem::take(&mut inner.pending);
         inner.pending_segment_channels.clear();
         let eligible: Vec<(u32, PendingControlSegment)> = all
             .into_iter()
             .filter(|(_, seg)| seg.epoch == current_epoch)
             .collect();
-        // #19303: atomically promote any eligible CallReply's channel into
-        // `taught_channels` BEFORE releasing the inbox lock, eliminating any
-        // TOCTOU window where a concurrent FIN/RST could observe neither a
-        // buffered segment nor a taught channel while the drainer installs it.
-        for (routing_domain, seg) in &eligible {
-            if matches!(
-                parse_control_segment(&seg.payload),
-                ControlParse::CallReply { .. }
-            ) {
-                let control = crate::session::pptp::ControlChannelId::new_in_domain(
-                    *routing_domain,
-                    seg.src,
-                    seg.src_port,
-                    seg.dst,
-                    seg.dst_port,
-                );
-                inner.note_channel_taught_locked(control, seg.captured_ns);
+        self.sync_hints(&inner);
+        eligible
+    }
+
+    /// #19304: atomic single-lock drain of buffered TCP/1723 control segments.
+    ///
+    /// Executes TTL pruning, `CallRequest` recording (bounded per-channel and
+    /// globally), `CallReply` pairing/consumption + `taught_channels` promotion,
+    /// `CallDisconnect`/`CallClear` retry cancellation, and `StopControl`
+    /// channel close all under ONE `PptpControlInbox` lock hold and ONE parse
+    /// pass — eliminating any split-lock TOCTOU window between drain and
+    /// concurrent TCP FIN/RST close.
+    pub(crate) fn take_drained_control_actions_in_domain(
+        &self,
+        now_ns: u64,
+        current_epoch: u64,
+    ) -> Vec<DrainedPptpControlAction> {
+        if gate_closed(&self.last_drain_atomic, now_ns) {
+            return Vec::new();
+        }
+        let mut inner = self.lock_inner();
+        if inner.last_drain_ns != 0
+            && now_ns.saturating_sub(inner.last_drain_ns) < CONTROL_DRAIN_INTERVAL_NS
+        {
+            return Vec::new();
+        }
+        inner.last_drain_ns = now_ns;
+        self.last_drain_atomic.store(now_ns, Ordering::Relaxed);
+        let all = std::mem::take(&mut inner.pending);
+        inner.pending_segment_channels.clear();
+        inner.prune_expired_call_requests_locked(now_ns, current_epoch);
+
+        let mut actions = Vec::new();
+        for (routing_domain, seg) in all {
+            if seg.epoch != current_epoch {
+                continue;
+            }
+            let control = crate::session::pptp::ControlChannelId::new_in_domain(
+                routing_domain,
+                seg.src,
+                seg.src_port,
+                seg.dst,
+                seg.dst_port,
+            );
+            match parse_control_segment(&seg.payload) {
+                ControlParse::CallRequest { kind, call_id } => {
+                    if (seg.src, seg.src_port) != (seg.dst, seg.dst_port) {
+                        let _ = inner.record_call_request_locked(
+                            PendingCallRequestKey {
+                                control,
+                                kind,
+                                requester_ip: seg.src,
+                                requester_port: seg.src_port,
+                                call_id,
+                            },
+                            seg.captured_ns,
+                            seg.epoch,
+                        );
+                    }
+                }
+                ControlParse::CallReply {
+                    kind,
+                    call_id,
+                    peer_call_id,
+                } => {
+                    if (seg.src, seg.src_port) == (seg.dst, seg.dst_port) {
+                        continue;
+                    }
+                    let call = crate::session::pptp::PptpCall::new_in_domain(
+                        routing_domain,
+                        seg.src,
+                        call_id,
+                        seg.dst,
+                        peer_call_id,
+                    );
+                    let paired = inner.consume_matching_call_request_locked(
+                        PendingCallRequestKey {
+                            control,
+                            kind,
+                            requester_ip: seg.dst,
+                            requester_port: seg.dst_port,
+                            call_id: peer_call_id,
+                        },
+                        seg.captured_ns,
+                        seg.epoch,
+                    );
+                    if paired {
+                        actions.push(DrainedPptpControlAction::PairedCallReply {
+                            call,
+                            control,
+                            reply_sender: seg.src,
+                            captured_ns: seg.captured_ns,
+                            epoch: seg.epoch,
+                        });
+                    } else {
+                        let matches_pending_install = inner.pending_call_installs.iter().any(|p| {
+                            p.call == call
+                                && p.control == control
+                                && p.reply_sender == Some(seg.src)
+                        });
+                        actions.push(DrainedPptpControlAction::RetransmitCandidateCallReply {
+                            call,
+                            control,
+                            reply_sender: seg.src,
+                            captured_ns: seg.captured_ns,
+                            epoch: seg.epoch,
+                            matches_pending_install,
+                        });
+                    }
+                }
+                ControlParse::CallDisconnect { call_id }
+                | ControlParse::CallClear { call_id } => {
+                    let disconnect = crate::session::pptp::PptpCallDisconnect {
+                        allocator: seg.src,
+                        call_id,
+                        control,
+                        disconnected_ns: seg.captured_ns,
+                    };
+                    let cancelled_installs =
+                        inner.forget_call_installs_for_disconnect_locked(disconnect);
+                    let was_taught = inner.taught_channels.contains_key(&control);
+                    actions.push(DrainedPptpControlAction::CallDisconnect {
+                        disconnect,
+                        cancelled_installs,
+                        was_taught,
+                    });
+                }
+                ControlParse::StopControl => {
+                    let close_res = inner.close_control_channel_locked(control, seg.captured_ns);
+                    actions.push(DrainedPptpControlAction::StopControl {
+                        control,
+                        closed_ns: seg.captured_ns,
+                        was_taught: close_res.was_taught,
+                        cancelled_installs: close_res.cancelled_installs,
+                    });
+                }
+                ControlParse::Ignored | ControlParse::Truncated | ControlParse::NotControl => {}
             }
         }
         self.sync_hints(&inner);
-        eligible
+        actions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_call_request(
+        &self,
+        control: crate::session::pptp::ControlChannelId,
+        kind: CallKind,
+        requester_ip: IpAddr,
+        requester_port: u16,
+        call_id: u16,
+        captured_ns: u64,
+        epoch: u64,
+    ) -> bool {
+        let mut inner = self.lock_inner();
+        let accepted = inner.record_call_request_locked(
+            PendingCallRequestKey {
+                control,
+                kind,
+                requester_ip,
+                requester_port,
+                call_id,
+            },
+            captured_ns,
+            epoch,
+        );
+        self.sync_hints(&inner);
+        accepted
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn consume_matching_call_request(
+        &self,
+        control: crate::session::pptp::ControlChannelId,
+        kind: CallKind,
+        reply_src: IpAddr,
+        reply_src_port: u16,
+        reply_dst: IpAddr,
+        reply_dst_port: u16,
+        peer_call_id: u16,
+        reply_captured_ns: u64,
+        current_epoch: u64,
+    ) -> bool {
+        if (reply_src, reply_src_port) == (reply_dst, reply_dst_port) {
+            return false;
+        }
+        let mut inner = self.lock_inner();
+        let matched = inner.consume_matching_call_request_locked(
+            PendingCallRequestKey {
+                control,
+                kind,
+                requester_ip: reply_dst,
+                requester_port: reply_dst_port,
+                call_id: peer_call_id,
+            },
+            reply_captured_ns,
+            current_epoch,
+        );
+        self.sync_hints(&inner);
+        matched
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_call_requests_len(&self) -> usize {
+        self.lock_inner().pending_call_requests.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_call_requests_dropped(&self) -> u64 {
+        self.lock_inner().pending_call_requests_dropped
     }
 
     pub(crate) fn dropped_count(&self) -> u64 {
@@ -469,6 +963,7 @@ impl PptpControlInbox {
     }
 
     /// #19303: O(1) check whether `control` is tracked as having taught a call.
+    #[cfg(test)]
     pub(crate) fn is_channel_taught(
         &self,
         control: crate::session::pptp::ControlChannelId,
@@ -491,45 +986,9 @@ impl PptpControlInbox {
             return ControlChannelCloseResult::default();
         }
         let mut inner = self.lock_inner();
-        let was_taught = match inner.taught_channels.get(&control).copied() {
-            Some((_, last_taught_ns)) => {
-                if last_taught_ns <= closed_ns {
-                    inner.taught_channels.remove(&control);
-                }
-                true
-            }
-            None => false,
-        };
-        let purged_segments = if inner.pending_segment_channels.remove(&control).is_some() {
-            let before = inner.pending.len();
-            inner.pending.retain(|(routing_domain, segment)| {
-                crate::session::pptp::ControlChannelId::new_in_domain(
-                    *routing_domain,
-                    segment.src,
-                    segment.src_port,
-                    segment.dst,
-                    segment.dst_port,
-                ) != control
-            });
-            before - inner.pending.len()
-        } else {
-            0
-        };
-        let cancelled_installs = if !inner.pending_call_installs.is_empty() {
-            let before = inner.pending_call_installs.len();
-            inner
-                .pending_call_installs
-                .retain(|pending| pending.control != control || pending.learned_ns > closed_ns);
-            before - inner.pending_call_installs.len()
-        } else {
-            0
-        };
+        let res = inner.close_control_channel_locked(control, closed_ns);
         self.sync_hints(&inner);
-        ControlChannelCloseResult {
-            purged_segments,
-            cancelled_installs,
-            was_taught,
-        }
+        res
     }
 
     /// Observe the enabled bit at drain/poll time. On a
@@ -549,6 +1008,8 @@ impl PptpControlInbox {
         inner.pending.clear();
         inner.pending_segment_channels.clear();
         inner.pending_call_installs.clear();
+        inner.pending_call_requests.clear();
+        inner.pending_request_counts_by_channel.clear();
         self.sync_hints(&inner);
         n
     }
@@ -560,7 +1021,9 @@ impl PptpControlInbox {
     #[cfg(test)]
     pub(crate) fn forget_channel(&self, control: crate::session::pptp::ControlChannelId) -> usize {
         let mut inner = self.lock_inner();
+        inner.purge_call_requests_for_channel_locked(control, u64::MAX);
         if inner.pending_segment_channels.remove(&control).is_none() {
+            self.sync_hints(&inner);
             return 0;
         }
         let before = inner.pending.len();
@@ -696,14 +1159,16 @@ impl PptpControlInbox {
         learned_ns: u64,
         unsent_queue_ids: Vec<usize>,
     ) {
-        self.record_call_install_at(call, control, learned_ns, 0, unsent_queue_ids);
+        self.record_call_install_at(call, control, learned_ns, 0, None, unsent_queue_ids);
     }
+
     pub(crate) fn record_call_install_at(
         &self,
         call: crate::session::pptp::PptpCall,
         control: crate::session::pptp::ControlChannelId,
         learned_ns: u64,
         epoch: u64,
+        reply_sender: Option<IpAddr>,
         unsent_queue_ids: Vec<usize>,
     ) {
         let mut inner = self.lock_inner();
@@ -721,6 +1186,9 @@ impl PptpControlInbox {
                 let pending = &mut inner.pending_call_installs[index];
                 pending.learned_ns = learned_ns;
                 pending.epoch = epoch;
+                if reply_sender.is_some() {
+                    pending.reply_sender = reply_sender;
+                }
                 pending.unsent_queue_ids = unsent_queue_ids;
             }
         } else if !unsent_queue_ids.is_empty() {
@@ -735,6 +1203,7 @@ impl PptpControlInbox {
                 control,
                 learned_ns,
                 epoch,
+                reply_sender,
                 unsent_queue_ids,
             });
         }
@@ -822,6 +1291,37 @@ impl PptpControlInbox {
                 .contains_key(&(control, allocator, call_id))
     }
 
+    /// #19304: check whether ANY pending channel-close or per-call CDN forget
+    /// on `control` is still awaiting delivery to `queue_id` (or to any worker
+    /// when `queue_id` is `None`). Used to classify `ChannelCallLimitReached`
+    /// transience without checking peer workers or limiting to the new call's
+    /// own aliases.
+    pub(crate) fn has_pending_forget_on_control_for_queue(
+        &self,
+        control: crate::session::pptp::ControlChannelId,
+        queue_id: Option<usize>,
+    ) -> bool {
+        if !self.has_pending_forgets() {
+            return false;
+        }
+        let inner = self.lock_inner();
+        let targets_queue = |unsent: &[usize]| match queue_id {
+            Some(qid) => unsent.contains(&qid),
+            None => !unsent.is_empty(),
+        };
+        if inner
+            .pending_forgets
+            .get(&control)
+            .is_some_and(|p| targets_queue(&p.unsent_queue_ids))
+        {
+            return true;
+        }
+        inner
+            .pending_call_forgets
+            .iter()
+            .any(|((c, _, _), p)| *c == control && targets_queue(&p.unsent_queue_ids))
+    }
+
     /// Forget install retries superseded by a complete broadcast.
     pub(crate) fn complete_call_install_broadcast(
         &self,
@@ -843,30 +1343,24 @@ impl PptpControlInbox {
         disconnect: crate::session::pptp::PptpCallDisconnect,
     ) -> usize {
         let mut inner = self.lock_inner();
-        let before = inner.pending_call_installs.len();
-        inner.pending_call_installs.retain(|pending| {
-            pending.control != disconnect.control
-                || pending.learned_ns > disconnect.disconnected_ns
-                || !pending
-                    .call
-                    .has_alias(disconnect.allocator, disconnect.call_id)
-        });
+        let cancelled = inner.forget_call_installs_for_disconnect_locked(disconnect);
         self.sync_hints(&inner);
-        before - inner.pending_call_installs.len()
+        cancelled
     }
 
     /// A control-channel close cancels retries learned no later than the close.
-    #[cfg(test)]
     pub(crate) fn forget_call_installs_for_channel(
         &self,
         control: crate::session::pptp::ControlChannelId,
         closed_ns: u64,
-    ) {
+    ) -> usize {
         let mut inner = self.lock_inner();
+        let before = inner.pending_call_installs.len();
         inner
             .pending_call_installs
             .retain(|pending| pending.control != control || pending.learned_ns > closed_ns);
         self.sync_hints(&inner);
+        before - inner.pending_call_installs.len()
     }
 
     /// Take a snapshot of due close retries (pruning TTL-expired rows under
@@ -1046,12 +1540,16 @@ const CONTROL_HEADER_LEN: usize = 12;
 const MAGIC_COOKIE: u32 = 0x1A2B_3C4D;
 /// RFC 2637 §2.1 PPTP Message Type 1 — Control Message.
 const MSG_TYPE_CONTROL: u16 = 1;
+/// RFC 2637 §2.7 Control Message Type 7 — Outgoing-Call-Request (168 bytes).
+const CTRL_OUTGOING_CALL_REQUEST: u16 = 7;
 /// RFC 2637 §2.8 Control Message Type 8 — Outgoing-Call-Reply.
 ///
-/// The reply is the ONLY message carrying both halves of the pair: its `Call
-/// ID` is the sender's own, and `Peer's Call ID` echoes the requester's. An
-/// Outgoing-Call-Request alone names one side and cannot pair a call.
+/// The reply carries both halves of the pair: its `Call ID` is the sender's
+/// own, and `Peer's Call ID` echoes the requester's `Call ID` from the
+/// matching opposite-direction `Outgoing-Call-Request` (#19304).
 const CTRL_OUTGOING_CALL_REPLY: u16 = 8;
+/// RFC 2637 §2.9 Control Message Type 9 — Incoming-Call-Request (220 bytes).
+const CTRL_INCOMING_CALL_REQUEST: u16 = 9;
 /// RFC 2637 §2.10 Control Message Type 10 — Incoming-Call-Reply (PAC-initiated
 /// calls; mirror of §2.8 with the same Call ID / Peer's Call ID / Result
 /// offsets, total length 24).
@@ -1066,8 +1564,12 @@ const CTRL_CALL_DISCONNECT_NOTIFY: u16 = 13;
 /// Total length of a Call-Disconnect-Notify, including its 12-byte header and
 /// 128-byte Call Statistics field (RFC 2637 §2.13).
 const CALL_DISCONNECT_NOTIFY_LEN: usize = 148;
+/// Total length of an Outgoing-Call-Request, header included (RFC 2637 §2.7).
+const OUTGOING_CALL_REQUEST_LEN: usize = 168;
 /// Total length of an Outgoing-Call-Reply, header included (RFC 2637 §2.8).
 const OUTGOING_CALL_REPLY_LEN: usize = 32;
+/// Total length of an Incoming-Call-Request, header included (RFC 2637 §2.9).
+const INCOMING_CALL_REQUEST_LEN: usize = 220;
 /// Total length of an Incoming-Call-Reply, header included (RFC 2637 §2.10).
 const INCOMING_CALL_REPLY_LEN: usize = 24;
 /// Total length of a Call-Clear-Request, header included (RFC 2637 §2.12).
@@ -1080,18 +1582,55 @@ const STOP_CONTROL_REPLY_LEN: usize = 16;
 /// call that does not exist.
 const RESULT_CONNECTED: u8 = 1;
 
-/// What a control-channel segment yielded.
+/// #19304: O(1), zero-allocation, lock-free PPTP control header pre-filter run
+/// BEFORE copying payload bytes or locking [`PptpControlInbox`].
 ///
-/// Five outcomes rather than `Option`, because the reasons are operationally
-/// different and two of them are not errors.
+/// Rejects bulk non-PPTP TCP/1723 payloads, non-call-lifecycle PPTP messages
+/// (e.g. Echo-Request/Echo-Reply keepalives), and malformed declared lengths so
+/// arbitrary TCP/1723 streams cannot starve the 64-slot control inbox. Inspects
+/// only the 12-byte RFC 2637 §2.1 header so truncated control prefixes still
+/// pass to `parse_control_segment` -> [`ControlParse::Truncated`].
+#[inline]
+pub(crate) fn is_relevant_control_header(payload: &[u8]) -> bool {
+    if payload.len() < CONTROL_HEADER_LEN {
+        return false;
+    }
+    let msg_type = u16::from_be_bytes([payload[2], payload[3]]);
+    let cookie = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    if msg_type != MSG_TYPE_CONTROL || cookie != MAGIC_COOKIE {
+        return false;
+    }
+    let declared_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    let ctrl_type = u16::from_be_bytes([payload[8], payload[9]]);
+    match ctrl_type {
+        CTRL_STOP_CONTROL_REQUEST => declared_len >= STOP_CONTROL_REQUEST_LEN,
+        CTRL_STOP_CONTROL_REPLY => declared_len >= STOP_CONTROL_REPLY_LEN,
+        CTRL_OUTGOING_CALL_REQUEST => declared_len == OUTGOING_CALL_REQUEST_LEN,
+        CTRL_OUTGOING_CALL_REPLY => declared_len == OUTGOING_CALL_REPLY_LEN,
+        CTRL_INCOMING_CALL_REQUEST => declared_len == INCOMING_CALL_REQUEST_LEN,
+        CTRL_INCOMING_CALL_REPLY => declared_len == INCOMING_CALL_REPLY_LEN,
+        CTRL_CALL_CLEAR_REQUEST => declared_len == CALL_CLEAR_REQUEST_LEN,
+        CTRL_CALL_DISCONNECT_NOTIFY => declared_len == CALL_DISCONNECT_NOTIFY_LEN,
+        _ => false,
+    }
+}
+
+/// What a control-channel segment yielded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlParse {
+    /// A complete Outgoing-Call-Request (§2.7) or Incoming-Call-Request (§2.9)
+    /// naming the requester's allocated Call ID (#19304).
+    CallRequest { kind: CallKind, call_id: u16 },
     /// A complete, successful Outgoing/Incoming-Call-Reply naming both ids.
     ///
     /// `call_id` belongs to the SENDER of this segment; `peer_call_id` to its
     /// destination. That asymmetry is the whole reason the pair must be learned
     /// here rather than derived from a data packet.
-    CallReply { call_id: u16, peer_call_id: u16 },
+    CallReply {
+        kind: CallKind,
+        call_id: u16,
+        peer_call_id: u16,
+    },
     /// A complete Call-Disconnect-Notify naming the PAC-allocated call id.
     CallDisconnect { call_id: u16 },
     /// A complete Call-Clear-Request naming the call id to forget (§2.12).
@@ -1133,6 +1672,21 @@ pub(crate) fn parse_control_segment(payload: &[u8]) -> ControlParse {
         return ControlParse::NotControl;
     }
     let ctrl_type = u16::from_be_bytes([payload[8], payload[9]]);
+    if ctrl_type == CTRL_OUTGOING_CALL_REQUEST || ctrl_type == CTRL_INCOMING_CALL_REQUEST {
+        let (kind, want_len) = if ctrl_type == CTRL_OUTGOING_CALL_REQUEST {
+            (CallKind::Outgoing, OUTGOING_CALL_REQUEST_LEN)
+        } else {
+            (CallKind::Incoming, INCOMING_CALL_REQUEST_LEN)
+        };
+        if declared_len != want_len {
+            return ControlParse::Ignored;
+        }
+        if payload.len() < want_len {
+            return ControlParse::Truncated;
+        }
+        let call_id = u16::from_be_bytes([payload[12], payload[13]]);
+        return ControlParse::CallRequest { kind, call_id };
+    }
     if ctrl_type == CTRL_CALL_DISCONNECT_NOTIFY {
         if declared_len != CALL_DISCONNECT_NOTIFY_LEN {
             return ControlParse::Ignored;
@@ -1171,9 +1725,9 @@ pub(crate) fn parse_control_segment(payload: &[u8]) -> ControlParse {
         }
         return ControlParse::StopControl;
     }
-    let want_len = match ctrl_type {
-        CTRL_OUTGOING_CALL_REPLY => OUTGOING_CALL_REPLY_LEN,
-        CTRL_INCOMING_CALL_REPLY => INCOMING_CALL_REPLY_LEN,
+    let (kind, want_len) = match ctrl_type {
+        CTRL_OUTGOING_CALL_REPLY => (CallKind::Outgoing, OUTGOING_CALL_REPLY_LEN),
+        CTRL_INCOMING_CALL_REPLY => (CallKind::Incoming, INCOMING_CALL_REPLY_LEN),
         _ => return ControlParse::Ignored,
     };
     if declared_len != want_len {
@@ -1188,6 +1742,7 @@ pub(crate) fn parse_control_segment(payload: &[u8]) -> ControlParse {
         return ControlParse::Ignored;
     }
     ControlParse::CallReply {
+        kind,
         call_id,
         peer_call_id,
     }
@@ -1218,6 +1773,7 @@ pub(crate) fn learn_from_control_segment_in_domain(
         ControlParse::CallReply {
             call_id,
             peer_call_id,
+            ..
         } => Some(crate::session::pptp::PptpCall::new_in_domain(
             routing_domain,
             src,
@@ -1225,7 +1781,8 @@ pub(crate) fn learn_from_control_segment_in_domain(
             dst,
             peer_call_id,
         )),
-        ControlParse::CallDisconnect { .. }
+        ControlParse::CallRequest { .. }
+        | ControlParse::CallDisconnect { .. }
         | ControlParse::CallClear { .. }
         | ControlParse::StopControl
         | ControlParse::Ignored
@@ -1284,6 +1841,54 @@ pub(crate) mod fixtures_7699 {
             m.len(),
             CALL_DISCONNECT_NOTIFY_LEN,
             "fixture must match the RFC length"
+        );
+        m
+    }
+
+    /// Build an Outgoing-Call-Request exactly as RFC 2637 §2.7 lays it out (168 bytes).
+    pub(crate) fn outgoing_call_request(call_id: u16) -> Vec<u8> {
+        let mut m = Vec::with_capacity(168);
+        m.extend_from_slice(&168u16.to_be_bytes()); // Length
+        m.extend_from_slice(&MSG_TYPE_CONTROL.to_be_bytes()); // PPTP Message Type
+        m.extend_from_slice(&MAGIC_COOKIE.to_be_bytes()); // Magic Cookie
+        m.extend_from_slice(&7u16.to_be_bytes()); // Control Message Type (Outgoing-Call-Request)
+        m.extend_from_slice(&0u16.to_be_bytes()); // Reserved0
+        m.extend_from_slice(&call_id.to_be_bytes()); // Call ID (requester's)
+        m.extend_from_slice(&[0u8; 168 - 14]);
+        assert_eq!(m.len(), 168, "fixture must match the RFC 2637 §2.7 length");
+        m
+    }
+
+    /// Build an Incoming-Call-Request exactly as RFC 2637 §2.9 lays it out (220 bytes).
+    pub(crate) fn incoming_call_request(call_id: u16) -> Vec<u8> {
+        let mut m = Vec::with_capacity(220);
+        m.extend_from_slice(&220u16.to_be_bytes()); // Length
+        m.extend_from_slice(&MSG_TYPE_CONTROL.to_be_bytes()); // PPTP Message Type
+        m.extend_from_slice(&MAGIC_COOKIE.to_be_bytes()); // Magic Cookie
+        m.extend_from_slice(&9u16.to_be_bytes()); // Control Message Type (Incoming-Call-Request)
+        m.extend_from_slice(&0u16.to_be_bytes()); // Reserved0
+        m.extend_from_slice(&call_id.to_be_bytes()); // Call ID (requester's)
+        m.extend_from_slice(&[0u8; 220 - 14]);
+        assert_eq!(m.len(), 220, "fixture must match the RFC 2637 §2.9 length");
+        m
+    }
+
+    /// Build an Incoming-Call-Reply exactly as RFC 2637 §2.10 lays it out (24 bytes).
+    pub(crate) fn incoming_call_reply(call_id: u16, peer_call_id: u16, result: u8) -> Vec<u8> {
+        let mut m = Vec::with_capacity(INCOMING_CALL_REPLY_LEN);
+        m.extend_from_slice(&(INCOMING_CALL_REPLY_LEN as u16).to_be_bytes()); // Length
+        m.extend_from_slice(&MSG_TYPE_CONTROL.to_be_bytes()); // PPTP Message Type
+        m.extend_from_slice(&MAGIC_COOKIE.to_be_bytes()); // Magic Cookie
+        m.extend_from_slice(&CTRL_INCOMING_CALL_REPLY.to_be_bytes()); // Control Message Type
+        m.extend_from_slice(&0u16.to_be_bytes()); // Reserved0
+        m.extend_from_slice(&call_id.to_be_bytes()); // Call ID (sender's)
+        m.extend_from_slice(&peer_call_id.to_be_bytes()); // Peer's Call ID
+        m.push(result); // Result Code
+        m.extend_from_slice(&[0u8; INCOMING_CALL_REPLY_LEN - 17]);
+        assert_eq!(
+            m.len(),
+            INCOMING_CALL_REPLY_LEN,
+            "fixture must match the RFC 2637 §2.10 length"
         );
         m
     }
@@ -1667,7 +2272,7 @@ mod tests_15950_parse {
     fn incoming_reply_and_teardowns_parse_15950(){
         // Incoming-Call-Reply len24: CallID, PeerCallID, Result=1, rest
         let mut body=Vec::new(); body.extend_from_slice(&0xAAAAu16.to_be_bytes()); body.extend_from_slice(&0xBBBBu16.to_be_bytes()); body.push(1); body.extend_from_slice(&[0;7]);
-        assert_eq!(parse_control_segment(&msg(24,10,&body)), ControlParse::CallReply{call_id:0xAAAA, peer_call_id:0xBBBB});
+        assert_eq!(parse_control_segment(&msg(24,10,&body)), ControlParse::CallReply{kind: CallKind::Incoming, call_id:0xAAAA, peer_call_id:0xBBBB});
         let mut bad=body.clone(); bad[4]=2; assert_eq!(parse_control_segment(&msg(24,10,&bad)), ControlParse::Ignored);
         let mut body=Vec::new(); body.extend_from_slice(&0x1234u16.to_be_bytes()); body.extend_from_slice(&[0;2]);
         assert_eq!(parse_control_segment(&msg(16,12,&body)), ControlParse::CallClear{call_id:0x1234});
@@ -1804,5 +2409,124 @@ mod lockfree_gate_tests_16240 {
         assert!(inbox.take_call_install_retries_at(T0 + 1, 0).is_empty());
         assert_eq!(inbox.lock_acquisition_count(), locks, "gated install retry after mark_*_sent acquired the mutex");
         assert!(inbox.take_call_install_retries_at(T0 + CONTROL_DRAIN_INTERVAL_NS, 0).is_empty(), "acked install retry must not be redelivered at the next due drain");
+    }
+}
+
+#[cfg(test)]
+mod tests_19304 {
+    use super::fixtures_7699::{
+        call_disconnect_notify, incoming_call_reply, incoming_call_request, outgoing_call_reply,
+        outgoing_call_request,
+    };
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn call_request_parsing_and_header_prefilter_reject_non_pptp_19304() {
+        let out_req = outgoing_call_request(0x1234);
+        assert!(is_relevant_control_header(&out_req));
+        assert_eq!(
+            parse_control_segment(&out_req),
+            ControlParse::CallRequest {
+                kind: CallKind::Outgoing,
+                call_id: 0x1234,
+            }
+        );
+        assert_eq!(
+            parse_control_segment(&out_req[..OUTGOING_CALL_REQUEST_LEN - 1]),
+            ControlParse::Truncated
+        );
+
+        let in_req = incoming_call_request(0x5678);
+        assert!(is_relevant_control_header(&in_req));
+        assert_eq!(
+            parse_control_segment(&in_req),
+            ControlParse::CallRequest {
+                kind: CallKind::Incoming,
+                call_id: 0x5678,
+            }
+        );
+        assert_eq!(
+            parse_control_segment(&in_req[..INCOMING_CALL_REQUEST_LEN - 1]),
+            ControlParse::Truncated
+        );
+
+        assert!(is_relevant_control_header(&outgoing_call_reply(1, 2, 1)));
+        assert!(is_relevant_control_header(&incoming_call_reply(1, 2, 1)));
+        assert!(is_relevant_control_header(&call_disconnect_notify(1)));
+        // Truncated 16-byte Outgoing-Call-Reply prefix still passes header check (#10663).
+        assert!(is_relevant_control_header(&outgoing_call_reply(1, 2, 1)[..16]));
+
+        // Non-PPTP, short, bad cookie, wrong msg_type, wrong declared len, and
+        // Echo-Request (type 5) are rejected before allocation/lock.
+        assert!(!is_relevant_control_header(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!is_relevant_control_header(&[0u8; 11]));
+        let mut bad_cookie = outgoing_call_reply(1, 2, 1);
+        bad_cookie[4] ^= 0xFF;
+        assert!(!is_relevant_control_header(&bad_cookie));
+        let mut bad_len = outgoing_call_request(1);
+        bad_len[0..2].copy_from_slice(&32u16.to_be_bytes());
+        assert!(!is_relevant_control_header(&bad_len));
+        let mut echo_req = vec![0u8; 16];
+        echo_req[0..2].copy_from_slice(&16u16.to_be_bytes());
+        echo_req[2..4].copy_from_slice(&1u16.to_be_bytes());
+        echo_req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        echo_req[8..10].copy_from_slice(&5u16.to_be_bytes());
+        assert!(!is_relevant_control_header(&echo_req));
+    }
+
+    #[test]
+    fn pending_call_requests_are_capped_per_channel_ttl_pruned_and_purged_on_close_19304() {
+        let pns = ip("198.51.100.10");
+        let pac = ip("203.0.113.9");
+        let ctl = crate::session::pptp::ControlChannelId::new(pns, 49_001, pac, 1723);
+        let ctl2 = crate::session::pptp::ControlChannelId::new(pns, 49_002, pac, 1723);
+        let inbox = PptpControlInbox::default();
+
+        for i in 0..MAX_PENDING_CALL_REQUESTS_PER_CHANNEL {
+            assert!(inbox.record_call_request(
+                ctl,
+                CallKind::Outgoing,
+                pns,
+                49_001,
+                100 + i as u16,
+                10,
+                0,
+            ));
+        }
+        assert_eq!(inbox.pending_call_requests_len(), MAX_PENDING_CALL_REQUESTS_PER_CHANNEL);
+        assert!(
+            !inbox.record_call_request(ctl, CallKind::Outgoing, pns, 49_001, 9999, 10, 0),
+            "per-channel pending request cap must drop-newest (#19304)"
+        );
+        assert_eq!(inbox.pending_call_requests_dropped(), 1);
+        // Second channel is unaffected by ctl's cap.
+        assert!(inbox.record_call_request(ctl2, CallKind::Outgoing, pns, 49_002, 777, 10, 0));
+
+        // Closing untaught ctl purges its pending requests WITHOUT marking was_taught.
+        let close_res = inbox.close_control_channel(ctl, 20);
+        assert!(!close_res.was_taught);
+        assert_eq!(inbox.pending_call_requests_len(), 1);
+
+        // Past TTL, ctl2's request cannot pair a late reply.
+        assert!(
+            !inbox.consume_matching_call_request(
+                ctl2,
+                CallKind::Outgoing,
+                pac,
+                1723,
+                pns,
+                49_002,
+                777,
+                10 + PENDING_CALL_REQUEST_TTL_NS + 1,
+                0,
+            ),
+            "expired pending Call-Request must not pair a late Call-Reply (#19304)"
+        );
+        assert_eq!(inbox.pending_call_requests_len(), 0);
+        assert!(!inbox.has_any_channel_state());
     }
 }

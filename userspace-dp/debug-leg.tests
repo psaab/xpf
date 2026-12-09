@@ -1157,6 +1157,7 @@ xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::the_ipv6_quote_parser_reads_the_discriminator_too_9031
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::the_reply_key_carries_the_callers_routing_domain_9162
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::the_reply_key_carries_the_same_discriminator_9031
+xpf-userspace-dp	afxdp::icmp_embed::pptp_embedded_9298::quoted_pptp_gated_snat_fallback_transitions_one_many_one_19304
 xpf-userspace-dp	afxdp::icmp_embed::reply_reverse_guards_19164::nat64_reverse_half_rejected_by_same_family_icmp_matcher_19164
 xpf-userspace-dp	afxdp::icmp_ptb::tests::post_transform_inner_destination_skips_parse_when_not_needed_14300
 xpf-userspace-dp	afxdp::icmp_ptb::tests::post_transform_inner_mtu_8896_nat64_through_gre_applies_both_budgets
@@ -4291,6 +4292,8 @@ xpf-userspace-dp	session::pptp::sweep_wiring_tests_7699::the_association_expiry_
 xpf-userspace-dp	session::pptp::sweep_wiring_tests_7699::the_periodic_sweep_expires_stale_associations_7699
 xpf-userspace-dp	session::pptp::sweep_wiring_tests_7699::the_periodic_sweep_leaves_fresh_associations_alone_7699
 xpf-userspace-dp	session::pptp::tests_15950::synced_reinstall_does_not_advance_learned_ns_15950
+xpf-userspace-dp	session::pptp::tests_19304::peer_scoped_aliases_allow_distinct_clients_on_same_pac_call_id_19304
+xpf-userspace-dp	session::pptp::tests_19304::per_channel_active_call_cap_refuses_overflow_without_mutating_19304
 xpf-userspace-dp	session::pptp::tests_7699::a_handle_collision_is_refused_not_merged_7699
 xpf-userspace-dp	session::pptp::tests_7699::a_pptp_session_reverse_companion_keeps_the_handle_7699
 xpf-userspace-dp	session::pptp::tests_7699::an_allocator_alias_collision_is_refused_without_repointing_11053
@@ -4310,6 +4313,8 @@ xpf-userspace-dp	session::pptp_control::lockfree_gate_tests_16240::mark_sent_kee
 xpf-userspace-dp	session::pptp_control::routing_domain_inbox_13681_tests::closing_one_routing_domain_does_not_purge_another_domains_reply_13681
 xpf-userspace-dp	session::pptp_control::tests_15950_parse::incoming_reply_and_teardowns_parse_15950
 xpf-userspace-dp	session::pptp_control::tests_15966r_toggle::publisher_epoch_drain_filtering_15966r5
+xpf-userspace-dp	session::pptp_control::tests_19304::call_request_parsing_and_header_prefilter_reject_non_pptp_19304
+xpf-userspace-dp	session::pptp_control::tests_19304::pending_call_requests_are_capped_per_channel_ttl_pruned_and_purged_on_close_19304
 xpf-userspace-dp	session::pptp_control::tests_7699::a_call_reply_yields_the_pair_attributed_to_the_right_peers_7699
 xpf-userspace-dp	session::pptp_control::tests_7699::a_failed_call_reply_is_not_learned_7699
 xpf-userspace-dp	session::pptp_control::tests_7699::a_lying_declared_length_does_not_read_past_the_segment_7699

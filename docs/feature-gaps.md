@@ -526,28 +526,26 @@ so the three cannot drift into describing the same ALG differently.
 **PPTP (#7699), stated precisely because "Missing" is no longer accurate and
 "Done" would be a claim the box cannot honour.**
 
-What EXISTS: the TCP/1723 control-channel parser (Outgoing/Incoming-Call-Reply, Call-Clear, Stop-Control and
-Call-Disconnect-Notify), the per-call association table with a locally derived
-direction-symmetric handle, cross-worker publication of learned calls and
-per-call CDN teardown of both call-id aliases, control-channel FIN/RST cleanup,
-an idle expiry that refreshes on data traffic and remains a fallback if teardown
-is missed, and — as of the data-channel resolve — a GRE version-1 data packet
-resolving its call id to that handle. Two simultaneous calls between one
-endpoint pair no longer alias into one session.
+What EXISTS: default-on PPTP ALG with `security alg pptp disable` (#15655,
+independent of `gre-performance-acceleration`), header-prefiltered TCP/1723
+control-channel capture and opposite-direction Call-Request <-> Call-Reply
+pairing (#19304: Outgoing/Incoming-Call-Request/Reply, Call-Clear, Stop-Control,
+and Call-Disconnect-Notify), the peer-scoped per-call association table with a
+locally derived direction-symmetric handle and per-channel active call cap,
+cross-worker publication and bounded teardown retries (#19303), control-channel
+FIN/RST cleanup, HA sync of `pptp_call_ids` (#13965), an idle expiry that
+refreshes on data traffic, and GRE version-1 data-channel & embedded-ICMP
+resolution. Two simultaneous calls between one endpoint pair (or two clients
+sharing a PAC Call ID) no longer alias or collide.
 
 What does NOT exist, and why each is listed rather than fixed:
 
-* **The `security alg pptp` knob itself.** There is no `pptp` `alg_type`
-  alongside none/FTP/SIP/DNS. The config leaf in the first column is still
-  unimplemented, which is why this row is not "Done": an operator can configure
-  nothing here, and the separation above happens on its own under
-  `gre-performance-acceleration`.
-* **Association survival across a failover.** HA session sync carries no tunnel
-  discriminator at all (the #7188 limitation the commit advisory names), so a
-  synced PPTP session arrives at the peer with a zero discriminator and its
-  calls alias on the standby exactly as they did before this work.
 * **NAT traversal.** Call-id rewriting for PPTP through NAT is out of scope and
   was never in it.
+* **TCP control-stream reassembly.** Control messages split across multiple TCP
+  segments are reported `Truncated` and learn no association; unassociated GRE
+  v1 packets fall through to flowless transit where stateless zone policy and
+  flowless SNAT guards apply.
 | **RTSP ALG** | `security alg rtsp ...` | Real-Time Streaming Protocol media pinhole management | Low | Missing |
 | **RSH ALG** | `security alg rsh ...` | Remote Shell protocol dynamic port tracking | Low | Missing |
 | **IKE-ESP NAT** | `security alg ike-esp-nat enable` | IKE/ESP NAT traversal assistance (non-standard NAT-T) | Low | Missing |

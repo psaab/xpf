@@ -17992,6 +17992,7 @@ fn worker_commands_install_and_forget_pptp_associations_7699() {
             call,
             control: crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723),
             learned_ns: 0,
+            reply_sender: None,
         });
     apply_worker_commands(
         &commands,
@@ -18135,12 +18136,30 @@ fn a_cdn_forgets_both_aliases_everywhere_and_allows_reuse_11601() {
         );
     };
 
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 9,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0xBBBB),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
         dst_port: 49152,
         captured_ns: 10,
         payload: outgoing_call_reply(0xAAAA, 0xBBBB, 1),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 10,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0xFFFF),
     }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
@@ -18225,6 +18244,15 @@ fn a_cdn_forgets_both_aliases_everywhere_and_allows_reuse_11601() {
         assert_eq!(sessions.pptp().resolve(pns, 0xFFFF), Some(unrelated_handle));
     }
 
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 29,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0xCCCC),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -18306,6 +18334,15 @@ fn a_refused_pptp_install_reaches_the_worker_on_retry_12133() {
             pending.push_back(WorkerCommand::ForgetPptpCall(0xDEAD_BEEF));
         }
     }
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 9,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0xBBBB),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -18414,6 +18451,15 @@ fn run_own_pptp_retry_behind_queued_cdn_12133(own_retry: bool) -> (Option<u32>, 
         dst_port: 49152,
         captured_ns: 20,
         payload: call_disconnect_notify(0x1111),
+    }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 29,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x3333),
     }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
@@ -23997,6 +24043,15 @@ fn run_both_refused_pptp_retry_resolves_replacement_12133(
         captured_ns: 20,
         payload: call_disconnect_notify(0x1111),
     }));
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 29,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x3333),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -24209,6 +24264,15 @@ fn run_same_pass_cdn_does_not_resurrect_queued_install_12133(
         }
     }
     let inbox = PptpControlInbox::default();
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 29,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x3333),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -25838,6 +25902,15 @@ fn run_first_learn_collision_backlog_15251() -> (Option<u32>, Option<u32>, usize
     // Phase 2: the replacement reply alone. X's local install collides
     // with the old call. Pre-fix: learned=0, nothing broadcast, nothing
     // recorded. Post-fix: broadcast to Q + retry recorded with X unsent.
+    assert!(inbox.push(PendingControlSegment {
+        epoch: 0,
+        src: pns,
+        dst: pac,
+        src_port: 49152,
+        dst_port: 1723,
+        captured_ns: 29,
+        payload: crate::session::pptp_control::fixtures_7699::outgoing_call_request(0x3333),
+    }));
     assert!(inbox.push(PendingControlSegment { epoch: 0,        src: pac,
         dst: pns,
         src_port: 1723,
@@ -26057,13 +26130,13 @@ fn install_pptp_call_blocked_when_disabled_15966r() {
     assert!(!forwarding.pptp_enabled());
     let mut sessions = SessionTable::new();
     let commands = Arc::new(Mutex::new(VecDeque::new()));
-    commands.lock().unwrap().push_back(WorkerCommand::InstallPptpCall { call, control: crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723), learned_ns: 0 });
+    commands.lock().unwrap().push_back(WorkerCommand::InstallPptpCall { call, control: crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723), learned_ns: 0, reply_sender: None });
     apply_worker_commands(&commands, &mut sessions, SteeringMap::unshared_for_test(-1), -1, -1, &forwarding, &BTreeMap::new(), &Arc::new(ShardedNeighborMap::new()), 0, &mut VecDeque::new());
     assert_eq!(sessions.pptp().resolve(b, 0x2222), None, "queued InstallPptpCall must not install while disabled");
     // control: enabled installs
     forwarding.alg_disable_flags = 0;
     let commands2 = Arc::new(Mutex::new(VecDeque::new()));
-    commands2.lock().unwrap().push_back(WorkerCommand::InstallPptpCall { call, control: crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723), learned_ns: 0 });
+    commands2.lock().unwrap().push_back(WorkerCommand::InstallPptpCall { call, control: crate::session::pptp::ControlChannelId::new(a, 49152, b, 1723), learned_ns: 0, reply_sender: None });
     apply_worker_commands(&commands2, &mut sessions, SteeringMap::unshared_for_test(-1), -1, -1, &forwarding, &BTreeMap::new(), &Arc::new(ShardedNeighborMap::new()), 0, &mut VecDeque::new());
     assert!(sessions.pptp().resolve(b, 0x2222).is_some());
 }

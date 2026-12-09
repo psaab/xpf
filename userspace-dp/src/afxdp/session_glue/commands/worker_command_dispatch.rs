@@ -145,8 +145,9 @@ pub(in crate::afxdp::session_glue) fn dispatch_worker_commands(
                 call,
                 control,
                 learned_ns,
+                reply_sender,
             } => {
-                super::handle_install_pptp_call(ctx, call, control, learned_ns);
+                super::handle_install_pptp_call(ctx, call, control, learned_ns, reply_sender);
             }
             // #7699: a stale association re-pairs a REUSED 16-bit call id
             // onto a dead handle, so teardown must land on every worker.

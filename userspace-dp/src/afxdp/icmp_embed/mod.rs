@@ -704,9 +704,17 @@ pub(in crate::afxdp::icmp_embed) fn resolve_quoted_pptp_discriminator(
     sessions: &SessionTable,
     quoted: TunnelDiscriminator,
     quoted_call_id: Option<u16>,
+    quoted_src: IpAddr,
     quoted_dst: IpAddr,
 ) -> TunnelDiscriminator {
-    resolve_quoted_pptp_discriminator_in_domain(sessions, 0, quoted, quoted_call_id, quoted_dst)
+    resolve_quoted_pptp_discriminator_in_domain(
+        sessions,
+        0,
+        quoted,
+        quoted_call_id,
+        quoted_src,
+        quoted_dst,
+    )
 }
 
 pub(in crate::afxdp::icmp_embed) fn resolve_quoted_pptp_discriminator_in_domain(
@@ -714,9 +722,22 @@ pub(in crate::afxdp::icmp_embed) fn resolve_quoted_pptp_discriminator_in_domain(
     routing_domain: u32,
     quoted: TunnelDiscriminator,
     quoted_call_id: Option<u16>,
+    quoted_src: IpAddr,
     quoted_dst: IpAddr,
 ) -> TunnelDiscriminator {
-    resolve_quoted_pptp_discriminator_gated(sessions, routing_domain, quoted, quoted_call_id, quoted_dst, true)
+    if !matches!(quoted, TunnelDiscriminator::Unparseable) {
+        return quoted;
+    }
+    let Some(call_id) = quoted_call_id else {
+        return quoted;
+    };
+    match sessions
+        .pptp()
+        .resolve_peers_in_domain(routing_domain, quoted_src, quoted_dst, call_id)
+    {
+        Some(handle) => TunnelDiscriminator::Pptp(handle),
+        None => quoted,
+    }
 }
 
 pub(in crate::afxdp::icmp_embed) fn resolve_quoted_pptp_discriminator_gated(
@@ -724,6 +745,7 @@ pub(in crate::afxdp::icmp_embed) fn resolve_quoted_pptp_discriminator_gated(
     routing_domain: u32,
     quoted: TunnelDiscriminator,
     quoted_call_id: Option<u16>,
+    quoted_src: IpAddr,
     quoted_dst: IpAddr,
     pptp_enabled: bool,
 ) -> TunnelDiscriminator {
@@ -737,10 +759,18 @@ pub(in crate::afxdp::icmp_embed) fn resolve_quoted_pptp_discriminator_gated(
     let Some(call_id) = quoted_call_id else {
         return quoted;
     };
+    // #19304: prefer exact O(1) peer-scoped match; fall back to unique-owner
+    // `(domain, dst, call_id)` ONLY on the SNAT-aware path where the quoted
+    // source IP is post-SNAT (and the caller immediately authenticates the
+    // resulting discriminator against the SNAT session table).
     match sessions
         .pptp()
-        .resolve_in_domain(routing_domain, quoted_dst, call_id)
-    {
+        .resolve_peers_in_domain(routing_domain, quoted_src, quoted_dst, call_id)
+        .or_else(|| {
+            sessions
+                .pptp()
+                .resolve_unique_allocator_in_domain(routing_domain, quoted_dst, call_id)
+        }) {
         Some(handle) => TunnelDiscriminator::Pptp(handle),
         None => quoted,
     }
@@ -809,6 +839,7 @@ mod pptp_embedded_9298 {
             &sessions,
             TunnelDiscriminator::Unparseable,
             Some(200),
+            IpAddr::from(PEER_A),
             IpAddr::from(PEER_B),
         );
         assert_eq!(
@@ -868,6 +899,7 @@ mod pptp_embedded_9298 {
                     domain,
                     TunnelDiscriminator::Unparseable,
                     Some(200),
+                    IpAddr::from(PEER_A),
                     IpAddr::from(PEER_B),
                 ),
                 TunnelDiscriminator::Pptp(expected)
@@ -879,6 +911,7 @@ mod pptp_embedded_9298 {
                 30,
                 TunnelDiscriminator::Unparseable,
                 Some(200),
+                IpAddr::from(PEER_A),
                 IpAddr::from(PEER_B),
             ),
             TunnelDiscriminator::Unparseable
@@ -901,12 +934,14 @@ mod pptp_embedded_9298 {
             &sessions,
             TunnelDiscriminator::Unparseable,
             Some(200),
+            IpAddr::from(PEER_A),
             IpAddr::from(PEER_B),
         );
         let b_to_a = resolve_quoted_pptp_discriminator(
             &sessions,
             TunnelDiscriminator::Unparseable,
             Some(100),
+            IpAddr::from(PEER_B),
             IpAddr::from(PEER_A),
         );
         assert_eq!(a_to_b, TunnelDiscriminator::Pptp(handle));
@@ -936,23 +971,37 @@ mod pptp_embedded_9298 {
                 &sessions,
                 TunnelDiscriminator::Unparseable,
                 Some(999),
+                IpAddr::from(PEER_A),
                 IpAddr::from(PEER_B),
             ),
             TunnelDiscriminator::Unparseable,
             "an unknown Call ID must MISS. Resolving it to any live handle \
              would attribute an ICMP error to a call it is not about (#9298)"
         );
-        // Right call id, WRONG peer -- the association is keyed on the PAIR.
+        // Right call id, WRONG peer -- the association is keyed on the peer pair.
+        assert_eq!(
+            resolve_quoted_pptp_discriminator(
+                &sessions,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                IpAddr::from(PEER_A),
+                IpAddr::from([10, 0, 0, 3]),
+            ),
+            TunnelDiscriminator::Unparseable,
+            "a known Call ID against the WRONG destination must MISS: the table \
+             is keyed on (dst, src, call_id) and a 16-bit id is scoped per peer pair"
+        );
+        // Right call id, right destination, WRONG source peer (#19304).
         assert_eq!(
             resolve_quoted_pptp_discriminator(
                 &sessions,
                 TunnelDiscriminator::Unparseable,
                 Some(200),
                 IpAddr::from([10, 0, 0, 3]),
+                IpAddr::from(PEER_B),
             ),
             TunnelDiscriminator::Unparseable,
-            "a known Call ID against the WRONG destination must MISS: the table \
-             is keyed on (dst, call_id) and a 16-bit id is only unique per peer"
+            "a known Call ID from a WRONG source peer must MISS (#19304)"
         );
         // No call id at all (a non-PPTP or version-0 quote).
         assert_eq!(
@@ -960,6 +1009,7 @@ mod pptp_embedded_9298 {
                 &sessions,
                 TunnelDiscriminator::Unparseable,
                 None,
+                IpAddr::from(PEER_A),
                 IpAddr::from(PEER_B),
             ),
             TunnelDiscriminator::Unparseable,
@@ -990,6 +1040,7 @@ mod pptp_embedded_9298 {
                     // A resolvable id, deliberately: the guard must be the
                     // QUOTE'S CLASS, not the absence of a call id.
                     Some(200),
+                    IpAddr::from(PEER_A),
                     IpAddr::from(PEER_B),
                 ),
                 quoted,
@@ -1024,6 +1075,7 @@ mod pptp_embedded_9298 {
                 &sessions,
                 TunnelDiscriminator::Unparseable,
                 Some(200),
+                IpAddr::from(PEER_A),
                 IpAddr::from(PEER_B),
             ),
             TunnelDiscriminator::Pptp(handle),
@@ -1038,6 +1090,164 @@ mod pptp_embedded_9298 {
              error is traffic ABOUT the call, not ON it. If the resolve touched \
              the idle clock, errors would keep a dead call alive and hold a \
              16-bit id against reuse (#9298)"
+        );
+    }
+
+    /// #19304: two clients A and C sharing the same PAC call_id 200 on PEER_B
+    /// must each resolve their own quoted ICMP error to their own handle, while
+    /// an unrelated third party stays `Unparseable`.
+    #[test]
+    fn quoted_pptp_resolution_is_peer_scoped_across_clients_sharing_pac_call_id_19304() {
+        let mut sessions = SessionTable::new();
+        let client_a = IpAddr::from(PEER_A);
+        let pac = IpAddr::from(PEER_B);
+        let client_v = IpAddr::from([10, 0, 0, 3]);
+        let intruder = IpAddr::from([10, 0, 0, 4]);
+
+        let h_a = install_call(&mut sessions, 100, 200);
+        let h_v = sessions
+            .pptp_mut()
+            .install(
+                crate::session::pptp::PptpCall::new(client_v, 300, pac, 200),
+                crate::session::pptp::ControlChannelId::new(client_v, 49_153, pac, 1723),
+                1_000,
+            )
+            .expect("victim call with shared PAC call_id must install");
+        assert_ne!(h_a, h_v);
+
+        assert_eq!(
+            resolve_quoted_pptp_discriminator(
+                &sessions,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                client_a,
+                pac,
+            ),
+            TunnelDiscriminator::Pptp(h_a)
+        );
+        assert_eq!(
+            resolve_quoted_pptp_discriminator(
+                &sessions,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                client_v,
+                pac,
+            ),
+            TunnelDiscriminator::Pptp(h_v)
+        );
+        assert_eq!(
+            resolve_quoted_pptp_discriminator(
+                &sessions,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                intruder,
+                pac,
+            ),
+            TunnelDiscriminator::Unparseable
+        );
+    }
+
+    /// #19304: `resolve_quoted_pptp_discriminator_gated` (the SNAT-aware path)
+    /// must resolve a post-SNAT `quoted_src != client_a` via the unique-owner
+    /// fallback while a single client owns `(0, pac, 200)` (gated by
+    /// `pptp_enabled`), fail closed (`Unparseable`) once a second client shares
+    /// `(0, pac, 200)` while exact peer lookups still resolve, and resume
+    /// resolving to the remaining owner after the first client tears down.
+    #[test]
+    fn quoted_pptp_gated_snat_fallback_transitions_one_many_one_19304() {
+        let mut sessions = SessionTable::new();
+        let client_a = IpAddr::from(PEER_A);
+        let pac = IpAddr::from(PEER_B);
+        let client_v = IpAddr::from([10, 0, 0, 3]);
+        let snat_ip = IpAddr::from([198, 51, 100, 1]);
+
+        let h_a = install_call(&mut sessions, 100, 200);
+        assert_eq!(
+            resolve_quoted_pptp_discriminator_gated(
+                &sessions,
+                0,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                snat_ip,
+                pac,
+                true,
+            ),
+            TunnelDiscriminator::Pptp(h_a),
+            "single-owner post-SNAT quote must resolve via unique fallback (#9298/#19304)"
+        );
+        assert_eq!(
+            resolve_quoted_pptp_discriminator_gated(
+                &sessions,
+                0,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                snat_ip,
+                pac,
+                false,
+            ),
+            TunnelDiscriminator::Unparseable,
+            "disabled PPTP ALG must refuse gated resolution (#15950)"
+        );
+
+        let h_v = sessions
+            .pptp_mut()
+            .install(
+                crate::session::pptp::PptpCall::new(client_v, 300, pac, 200),
+                crate::session::pptp::ControlChannelId::new(client_v, 49_153, pac, 1723),
+                1_000,
+            )
+            .expect("second client call sharing PAC call_id");
+        assert_eq!(
+            resolve_quoted_pptp_discriminator_gated(
+                &sessions,
+                0,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                snat_ip,
+                pac,
+                true,
+            ),
+            TunnelDiscriminator::Unparseable,
+            "post-SNAT fallback must fail closed when two clients share (0, pac, 200) (#19304)"
+        );
+        assert_eq!(
+            resolve_quoted_pptp_discriminator_gated(
+                &sessions,
+                0,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                client_a,
+                pac,
+                true,
+            ),
+            TunnelDiscriminator::Pptp(h_a)
+        );
+        assert_eq!(
+            resolve_quoted_pptp_discriminator_gated(
+                &sessions,
+                0,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                client_v,
+                pac,
+                true,
+            ),
+            TunnelDiscriminator::Pptp(h_v)
+        );
+
+        assert!(sessions.pptp_mut().remove(h_a));
+        assert_eq!(
+            resolve_quoted_pptp_discriminator_gated(
+                &sessions,
+                0,
+                TunnelDiscriminator::Unparseable,
+                Some(200),
+                snat_ip,
+                pac,
+                true,
+            ),
+            TunnelDiscriminator::Pptp(h_v),
+            "after client A teardown, unique fallback must resolve to remaining owner h_v (#19304)"
         );
     }
 }
