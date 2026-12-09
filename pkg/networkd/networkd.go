@@ -178,19 +178,27 @@ type InterfaceConfig struct {
 	// means the daemon default (IA_NA requested, mirroring pkg/dhcp).
 	DHCPv6Stateless bool
 	DHCPv6IATypes   []string
-	Unmanaged       bool   // true = not in config; keep down with no addresses
-	Disable         bool   // true = administratively disabled (keep down)
-	DADDisable      bool   // true = disable IPv6 Duplicate Address Detection
-	Speed           string // Junos link speed, converted to numeric networkd BitsPerSecond
-	Duplex          string // "full", "half", or "auto"
-	MTU             int    // interface MTU (0 = default)
-	Description     string // interface description (maps to .network [Network] Description)
-	BondMaster      string // LAG parent: bind this interface to a bond master (ae0, etc.)
-	IsBond          bool   // true = this is a bond/LAG device (needs .netdev file)
-	BondMode        string // bond mode: "802.3ad" (default for ae interfaces)
-	LACPRate        string // LACP transmit rate: "fast" or "slow" (default)
-	MinLinks        int    // minimum active member links (0 = no minimum)
-	KeepAddresses   bool   // true = KeepConfiguration=static (preserve external addresses across reload)
+	// DHCPv6PDTarget is true when this interface is an enabled
+	// update-router-advertisement target of a configured DHCPv6-PD client
+	// (#19359). The daemon installs a PD-derived IPv6 router address (with
+	// kernel lifetimes and IFA_PROTO=ProtoDHCPv6PD) via netlink; like a
+	// daemon DHCP lease (#14594), it requires KeepConfiguration=yes so
+	// networkctl reconfigure preserves both finite- and forever-lifetime
+	// PD addresses across unrelated commits.
+	DHCPv6PDTarget bool
+	Unmanaged      bool   // true = not in config; keep down with no addresses
+	Disable        bool   // true = administratively disabled (keep down)
+	DADDisable     bool   // true = disable IPv6 Duplicate Address Detection
+	Speed          string // Junos link speed, converted to numeric networkd BitsPerSecond
+	Duplex         string // "full", "half", or "auto"
+	MTU            int    // interface MTU (0 = default)
+	Description    string // interface description (maps to .network [Network] Description)
+	BondMaster     string // LAG parent: bind this interface to a bond master (ae0, etc.)
+	IsBond         bool   // true = this is a bond/LAG device (needs .netdev file)
+	BondMode       string // bond mode: "802.3ad" (default for ae interfaces)
+	LACPRate       string // LACP transmit rate: "fast" or "slow" (default)
+	MinLinks       int    // minimum active member links (0 = no minimum)
+	KeepAddresses  bool   // true = KeepConfiguration=static (preserve external addresses across reload)
 	// VRFName names the daemon-owned VRF master of this link (e.g.
 	// "vrf-mgmt"). pkg/routing creates that VRF over netlink, not as a
 	// networkd NetDev, so a `VRF=` line can never resolve: networkd logs
@@ -2234,7 +2242,7 @@ func isManagementOnlineInterface(ifc InterfaceConfig) bool {
 // it also covers any static class present, so the classes compose to
 // the same value.
 func keepConfigurationValue(ifc InterfaceConfig) string {
-	dynamic := ifc.DHCPv4 || dhcpv6OwnsAddress(ifc)
+	dynamic := ifc.DHCPv4 || dhcpv6OwnsAddress(ifc) || ifc.DHCPv6PDTarget
 	if dynamic {
 		return "yes"
 	}

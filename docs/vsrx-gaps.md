@@ -37,8 +37,10 @@ Last updated: 2026-02-13
 > - **§9 Logging:** structured RT_FLOW syslog, binary streaming, top-K
 >   aggregation (#3099), event-mode, `monitor security flow` / packet
 >   capture — all Done (rows say "No").
-> - **§8 IPv6:** DHCPv6 Prefix Delegation (IA_PD) is wired
->   (`pkg/dhcp/commit.go` / `renew.go`).
+> - **§8 IPv6:** DHCPv6 Prefix Delegation (IA_PD) is wired for client acquisition,
+>   RA advertisement, LAN sub-prefix addressing + connected routes, and RFC 7084
+>   WPD-5 discard routes (`pkg/dhcp/commit.go`, `pkg/dhcp/renew.go`,
+>   `pkg/daemon/daemon_dhcpv6_pd_addr.go`, `pkg/daemon/daemon_flow.go`, #19359).
 > - **§11 + the 16-item "Parse-Only" summary:** primary/preferred address,
 >   point-to-point, master-password, NTP threshold action, LAG/ae,
 >   `log.mode`, reth/fabric — all now Done. The **only survivor** of that
@@ -219,7 +221,7 @@ Last updated: 2026-02-13
 | **6rd** | IPv6 Rapid Deployment via IPv4 tunneling | Complex | No |
 | **MAP-E/MAP-T** | Mapping of Address and Port (IPv4/IPv6 translation) | Complex | No |
 | **IPv6 Firewall Authentication** | User-based auth for IPv6 traffic | Complex | No |
-| **DHCPv6 Prefix Delegation** | Full PD support with sub-prefix assignment to downstream routers | Medium | Parsed (`PrefixDelegatingPrefixLen`, `PrefixDelegatingSubPrefLen`, `ClientIATypes`) but not wired |
+| **DHCPv6 Prefix Delegation** | Full PD support with sub-prefix assignment to downstream routers | Medium | Partial — IA_PD client, `update-router-advertisement` LAN sub-prefix addressing + connected route + RA, and RFC 7084 WPD-5 discard routes wired (#19359); downstream DHCPv6-PD server delegation not implemented |
 | **DHCPv6 Relay** | RFC 8415 Relay-Forw / Relay-Reply agent under `forwarding-options dhcp-relay dhcpv6` | Medium | Partial — #9553 implements the supported server-group/group/interface and Interface-ID subset with HA, rate, and lifecycle safeguards; unsupported or incomplete remainder remains a scoped strict refusal/tolerant warning |
 | **IPv6 Multicast (MLD)** | Multicast Listener Discovery for IPv6 | Medium | No |
 | **IPv6 Neighbor Discovery Inspection** | ND security features (RA guard, etc.) | Medium | No |

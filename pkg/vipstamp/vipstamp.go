@@ -55,6 +55,15 @@ import (
 // carries no stamp).
 const Proto uint8 = 0xbf
 
+// ProtoDHCPv6PD is the distinct IFA_PROTO carried by IPv6 router addresses
+// xpf installs on downstream update-router-advertisement interfaces from a
+// DHCPv6-PD delegation (#19359). Distinct from Proto (0xbf) so direct-VIP
+// reconciliation and directVIPLeftovers never mistake a PD LAN address for a
+// RETH VIP, while the PD reconciler and dataplane interface address reconcile
+// can unambiguously identify and clean up xpf-owned PD LAN addresses across
+// lease expiry, withdrawal, config removal, HA demotion, and daemon restarts.
+const ProtoDHCPv6PD uint8 = 0xbe
+
 // IFAProto is IFA_PROTO (include/uapi/linux/if_addr.h). golang.org/x/sys
 // v0.40 stops at IFA_TARGET_NETNSID (0xa), and vishvananda/netlink v1.3.1
 // neither encodes nor decodes it, so both the stamped add and the
@@ -72,6 +81,10 @@ type Row struct {
 
 // Stamped reports whether xpf's direct-VIP path installed this address.
 func (r Row) Stamped() bool { return r.Proto == Proto }
+
+// DHCPv6PDStamped reports whether xpf's DHCPv6-PD LAN addressing path installed
+// this address (#19359).
+func (r Row) DHCPv6PDStamped() bool { return r.Proto == ProtoDHCPv6PD }
 
 // Identity is the row's (address, prefix length) identity in the space
 // config.AddressIdentitiesByNetdev and config.VRRPVIPIdentity use.
@@ -188,6 +201,33 @@ func ParseRow(raw []byte) (Row, bool, error) {
 // stamped VIP is bit-identical to the one the library used to install
 // apart from IFA_PROTO. IPv6 VIPs carry IFA_F_NODAD as before.
 func Add(ifindex int, p netip.Prefix, replace bool) error {
+	return AddWithProtoAndLifetimes(ifindex, p, Proto, 0, 0, replace)
+}
+
+// AddDHCPv6PD installs (replace=false: NLM_F_CREATE|NLM_F_EXCL) or refreshes
+// (replace=true: NLM_F_CREATE|NLM_F_REPLACE) a DHCPv6-PD derived LAN IPv6
+// address stamped with ProtoDHCPv6PD and optional kernel lifetimes (#19359).
+// Initial installs use replace=false so a racing foreign/VRRP/direct-VIP
+// address fails with EEXIST instead of having its IFA_PROTO overwritten;
+// replace=true is reserved for in-place IFA_CACHEINFO refresh on rows already
+// proved ProtoDHCPv6PD-stamped in the dump.
+func AddDHCPv6PD(ifindex int, p netip.Prefix, validLft, prefLft uint32, replace bool) error {
+	return AddWithProtoAndLifetimes(ifindex, p, ProtoDHCPv6PD, validLft, prefLft, replace)
+}
+
+// AdoptAsStatic replaces an existing kernel address in place
+// (NLM_F_CREATE|NLM_F_REPLACE) with IFA_PROTO = 0 and permanent lifetimes
+// (0xffffffff / 0xffffffff) so a dynamically stamped ProtoDHCPv6PD address
+// that the operator subsequently configured as a static IPv6 address
+// transitions cleanly to static ownership without deletion or expiry (#19359).
+func AdoptAsStatic(ifindex int, p netip.Prefix) error {
+	return AddWithProtoAndLifetimes(ifindex, p, 0, ^uint32(0), ^uint32(0), true)
+}
+
+// AddWithProtoAndLifetimes installs p on ifindex carrying proto and, when
+// validLft > 0 || prefLft > 0, an IFA_CACHEINFO attribute with the given
+// valid/preferred lifetimes in seconds.
+func AddWithProtoAndLifetimes(ifindex int, p netip.Prefix, proto uint8, validLft, prefLft uint32, replace bool) error {
 	flags := unix.NLM_F_CREATE | unix.NLM_F_ACK
 	if replace {
 		flags |= unix.NLM_F_REPLACE
@@ -195,7 +235,7 @@ func Add(ifindex int, p netip.Prefix, replace bool) error {
 		flags |= unix.NLM_F_EXCL
 	}
 	req := nl.NewNetlinkRequest(unix.RTM_NEWADDR, flags)
-	for _, d := range RequestData(ifindex, p) {
+	for _, d := range RequestDataWithProtoAndLifetimes(ifindex, p, proto, validLft, prefLft) {
 		req.AddData(d)
 	}
 	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
@@ -205,6 +245,12 @@ func Add(ifindex int, p netip.Prefix, replace bool) error {
 // RequestData is the pure encoding half of Add, so
 // the attribute set is checkable without a kernel.
 func RequestData(ifindex int, p netip.Prefix) []nl.NetlinkRequestData {
+	return RequestDataWithProtoAndLifetimes(ifindex, p, Proto, 0, 0)
+}
+
+// RequestDataWithProtoAndLifetimes is the pure encoding half of
+// AddWithProtoAndLifetimes.
+func RequestDataWithProtoAndLifetimes(ifindex int, p netip.Prefix, proto uint8, validLft, prefLft uint32) []nl.NetlinkRequestData {
 	addr := p.Addr().Unmap()
 	family := unix.AF_INET6
 	ipBytes := addr.AsSlice()
@@ -230,7 +276,14 @@ func RequestData(ifindex int, p netip.Prefix) []nl.NetlinkRequestData {
 		}
 		data = append(data, nl.NewRtAttr(unix.IFA_BROADCAST, brd))
 	}
-	data = append(data, nl.NewRtAttr(IFAProto, []byte{Proto}))
+	if validLft > 0 || prefLft > 0 {
+		var ci [16]byte
+		native := nl.NativeEndian()
+		native.PutUint32(ci[0:4], prefLft)
+		native.PutUint32(ci[4:8], validLft)
+		data = append(data, nl.NewRtAttr(unix.IFA_CACHEINFO, ci[:]))
+	}
+	data = append(data, nl.NewRtAttr(IFAProto, []byte{proto}))
 	return data
 }
 

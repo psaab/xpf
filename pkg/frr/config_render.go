@@ -965,6 +965,33 @@ func renderDHCPDefaults(b *strings.Builder, fc *FullConfig) {
 	}
 	wrote := false
 	for _, dr := range fc.DHCPRoutes {
+		// #19359: RFC 7084 WPD-5 discard/blackhole route for a DHCPv6-PD
+		// delegated block. Rendered at DHCP admin distance 200 so any connected
+		// sub-prefix (distance 0 / longer prefix) or operator static (distance 5)
+		// wins while unassigned sub-prefixes drop instead of looping out ::/0.
+		if dr.Discard {
+			p, err := netip.ParsePrefix(dr.Destination)
+			if err != nil || !p.IsValid() || !validFRRRoutePrefix(dr.Destination) || p.Bits() <= 0 ||
+				(dr.IsIPv6 && (!p.Addr().Is6() || p.Addr().Is4In6())) ||
+				(!dr.IsIPv6 && !p.Addr().Is4()) {
+				slog.Warn("frr: omitting a DHCP discard route with an unrenderable or default destination (#19359)",
+					"destination", sanitizeFRRValue(dr.Destination), "ipv6", dr.IsIPv6, "vrf", dr.VRF)
+				continue
+			}
+			vrfPart := ""
+			if vrfName, tableID := instanceRouteTarget(fc.Instances, dr.VRF); vrfName != "" {
+				vrfPart = " vrf " + sanitizeFRRValue(vrfName)
+			} else if tableID > 0 {
+				vrfPart = fmt.Sprintf(" table %d", tableID)
+			}
+			if dr.IsIPv6 {
+				fmt.Fprintf(b, "ipv6 route %s Null0 %d%s\n", p.Masked().String(), dhcpRoutePreference, vrfPart)
+			} else {
+				fmt.Fprintf(b, "ip route %s Null0 %d%s\n", p.Masked().String(), dhcpRoutePreference, vrfPart)
+			}
+			wrote = true
+			continue
+		}
 		// Empty Destination means the ordinary default-router gateway. A
 		// non-empty value is a classless route from DHCPv4 or IPv6 RIO;
 		// explicit IPv6 ::/0 must follow the same classless safety gates.

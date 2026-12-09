@@ -479,10 +479,15 @@ type InstanceConfig struct {
 // route (option 121 / legacy option 249) or an IPv6 Router Advertisement Route
 // Information Option (RIO).
 type DHCPRoute struct {
-	Destination string // "" = default route; else a classless-route prefix
-	Gateway     string // "10.0.2.1" or "fe80::1"
+	Destination string // "" = default route; else a classless-route or DHCPv6-PD prefix
+	Gateway     string // "10.0.2.1" or "fe80::1" (empty when Discard is true)
 	Interface   string // needed for IPv6 link-local gateways
 	IsIPv6      bool
+	// Discard marks an RFC 7084 WPD-5 blackhole/Null0 route for a DHCPv6-PD
+	// delegated prefix (#19359). Rendered as `ipv6 route <dest> Null0 200`
+	// (with VRF/table clause when applicable), preventing unassigned sub-prefixes
+	// from looping back out `::/0` to the WAN.
+	Discard bool
 	// VRF is the routing instance the LEARNING interface belongs to, or "" for
 	// the default context (#8963).
 	//

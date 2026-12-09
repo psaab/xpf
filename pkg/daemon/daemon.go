@@ -1939,7 +1939,14 @@ type Daemon struct {
 	// standalone apply (applyServicesReconcile / the renew reconcile) never
 	// poisons the cluster digest across a mode transition.
 	lastStandaloneRAHash string
-	raApplyFn            func([]*config.RAInterfaceConfig) error
+	// #19359: leaf lock and activity flags for DHCPv6-PD LAN address
+	// reconciliation (ProtoDHCPv6PD-stamped IPv6 router addresses on
+	// update-router-advertisement netdevs). Lock order: applySem ->
+	// raReconcileMu -> pdAddrReconcileMu -> {dhcp.mu, rgStatesMu}.
+	pdAddrReconcileMu sync.Mutex
+	pdAddrActive      atomic.Bool
+	pdAddrBootCleaned atomic.Bool
+	raApplyFn         func([]*config.RAInterfaceConfig) error
 	// raStatusFn supplies live sender source addresses so ownership changes can
 	// silently stop a sender even after its RA config was removed. Nil means
 	// use d.ra.Status.

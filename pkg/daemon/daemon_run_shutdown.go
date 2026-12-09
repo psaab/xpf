@@ -582,6 +582,19 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
+	// #19359: remove any RG-owned ProtoDHCPv6PD-stamped LAN addresses in BOTH
+	// direct-VIP and VRRP cluster modes (vrrpMgr.Stop only removes VRRP VIPs).
+	if haMode && cfg != nil && cfg.Chassis.Cluster != nil {
+		budget.runStep("dhcpv6-pd-rg-remove", shutdownDirectVIPCap, 0, func() {
+			for _, rg := range cfg.Chassis.Cluster.RedundancyGroups {
+				if rg == nil {
+					continue
+				}
+				d.removeDHCPv6PDAddressesForRG(rg.ID)
+			}
+		})
+	}
+
 	// Stop VRRP manager (removes VIPs, sends priority-0 burst).
 	if d.vrrpMgr != nil {
 		budget.runStep("vrrp-stop", shutdownVRRPStopCap, 0, func() {

@@ -183,18 +183,22 @@ func (d *Daemon) collectDHCPRoutes() []frr.DHCPRoute {
 	if d.dhcp == nil {
 		return nil
 	}
+	var cfg *config.Config
+	if d.store != nil {
+		cfg = d.store.ActiveConfig()
+	}
 	mgmtSet := d.mgmtVRFIfaceSet()
 	// #8963: the routing instance the LEARNING interface belongs to. Without
 	// it every DHCP-learned route was emitted in the default FRR context, even
 	// when its interface sat in a routing instance -- so the instance did not
 	// get the route it learned and the default context got one it should not
 	// have. Static routes have carried a `vrf <name>` clause since #5557.
-	ifaceVRF := d.dhcpRouteVRFMap()
+	ifaceVRF := dhcpLeaseRoutingInstances(cfg)
 	// #10762: collect connected prefixes before filtering so the outcome does
 	// not depend on lease iteration order. Interface addresses are sourced
 	// from the active config, and dynamic interface addresses from the in-scope
-	// leases themselves.
-	connected := dhcpConnectedPrefixesByVRF(d.store.ActiveConfig(), mgmtSet)
+	// leases themselves (plus live PD-derived LAN sub-prefixes, #19359).
+	connected := dhcpConnectedPrefixesByVRF(cfg, mgmtSet)
 	leases := d.dhcp.Leases()
 	for _, lease := range leases {
 		if mgmtSet[lease.Interface] || !lease.Address.IsValid() {
@@ -202,6 +206,33 @@ func (d *Daemon) collectDHCPRoutes() []frr.DHCPRoute {
 		}
 		vrf := ifaceVRF[lease.Interface]
 		connected[vrf] = append(connected[vrf], lease.Address.Masked())
+	}
+	protectedPD := config.ConfiguredIPv6Prefixes(cfg)
+	for _, mapping := range d.dhcp.DelegatedPrefixesForRA() {
+		subPrefix := dhcp.DeriveSubPrefix(mapping.Prefix, mapping.SubPrefLen)
+		if !subPrefix.IsValid() {
+			continue
+		}
+		if !dhcpv6PDAllowedBySafety(mapping.Prefix, subPrefix, mapping.Pinned, d.dhcp.PinnedPrefixesForRA(mapping.Interface), protectedPD) {
+			continue
+		}
+		if cfg == nil {
+			continue
+		}
+		raKey := cfg.ResolveKernelIfName(mapping.RAIface)
+		if mgmtSet[raKey] {
+			continue
+		}
+		raVRF := ifaceVRF[raKey]
+		if raVRF == "" {
+			for _, k := range dhcpLeaseKeysForMember(cfg, mapping.RAIface) {
+				if v := ifaceVRF[k]; v != "" {
+					raVRF = v
+					break
+				}
+			}
+		}
+		connected[raVRF] = append(connected[raVRF], subPrefix.Masked())
 	}
 
 	trust := dhcp.TrustClasslessOverride()
@@ -249,6 +280,51 @@ func (d *Daemon) collectDHCPRoutes() []frr.DHCPRoute {
 			})
 		}
 	}
+
+	// #19359: RFC 7084 WPD-5 discard/blackhole route for every live delegated
+	// prefix so traffic to unassigned sub-prefixes drops instead of looping
+	// back out ::/0 toward the upstream ISP router. Scoped to the delegating
+	// WAN interface's routing instance (and excluded for management-VRF links),
+	// gated by the same #10856/#12533 safety rules, and sorted/deduplicated so
+	// FRR config rendering is deterministic across map iterations.
+	type pdDiscardKey struct {
+		vrf    string
+		prefix netip.Prefix
+	}
+	seenDiscard := make(map[pdDiscardKey]bool)
+	var pdDiscards []frr.DHCPRoute
+	for _, dp := range d.dhcp.DelegatedPrefixes() {
+		if mgmtSet[dp.Interface] {
+			continue
+		}
+		if !dp.Prefix.IsValid() || !dp.Prefix.Addr().Is6() || dp.Prefix.Addr().Is4In6() || dp.Prefix.Bits() <= 0 {
+			continue
+		}
+		masked := dp.Prefix.Masked()
+		if !dhcpv6PDAllowedBySafety(masked, netip.Prefix{}, dp.Pinned, d.dhcp.PinnedPrefixesForRA(dp.Interface), protectedPD) {
+			continue
+		}
+		vrf := ifaceVRF[dp.Interface]
+		k := pdDiscardKey{vrf: vrf, prefix: masked}
+		if seenDiscard[k] {
+			continue
+		}
+		seenDiscard[k] = true
+		pdDiscards = append(pdDiscards, frr.DHCPRoute{
+			Destination: masked.String(),
+			IsIPv6:      true,
+			Discard:     true,
+			VRF:         vrf,
+		})
+	}
+	sort.Slice(pdDiscards, func(i, j int) bool {
+		if pdDiscards[i].VRF != pdDiscards[j].VRF {
+			return pdDiscards[i].VRF < pdDiscards[j].VRF
+		}
+		return pdDiscards[i].Destination < pdDiscards[j].Destination
+	})
+	routes = append(routes, pdDiscards...)
+
 	return routes
 }
 

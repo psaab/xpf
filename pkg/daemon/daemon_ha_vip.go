@@ -270,6 +270,9 @@ func (d *Daemon) directShutdownRemoveVIPs(rgID int) {
 	}
 	d.directVIPOwned[rgID] = false
 	d.directVIPMu.Unlock()
+	// #19359: tear down any RG-owned ProtoDHCPv6PD-stamped LAN addresses on
+	// shutdown (outside directVIPMu; takes only leaf pdAddrReconcileMu).
+	d.removeDHCPv6PDAddressesForRG(rgID)
 }
 
 // triggerStaticNHTReeval19083 forces zebra to re-evaluate static next hops

@@ -98,6 +98,14 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	if d.directVIPShuttingDown.Load() {
 		return
 	}
+	// #19359: converge RG-owned PD LAN IPv6 addresses on promotion/demotion
+	// and refresh kernel lifetimes on PD renewal before applying RA. Keep
+	// lastRAReconcileHash unlatched on transient netlink errors so the 2s
+	// cluster reconcile retries automatically.
+	pdConverged := true
+	if newHash != d.lastRAReconcileHash {
+		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
+	}
 	if err := apply(desired); err != nil {
 		slog.Warn("ra: cluster RA reconcile failed; will retry",
 			"reason", reason, "err", err)
@@ -109,7 +117,9 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	} else if d.lastRAReconcileHash != "" {
 		slog.Info("ra: cluster RA withdrawn (no active owner)", "reason", reason)
 	}
-	d.lastRAReconcileHash = newHash
+	if pdConverged {
+		d.lastRAReconcileHash = newHash
+	}
 }
 
 // syncStandaloneRAHash records the digest of a standalone desired set that
@@ -188,6 +198,14 @@ func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
 	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() {
 		return true
 	}
+	// #19359: refresh kernel ValidLft/PreferedLft on PD-derived LAN addresses
+	// when a content-identical standalone PD renewal moves the absolute expiry.
+	// If PD address reconciliation fails transiently, leave lastStandaloneRAHash
+	// unlatched and return false so standaloneRARenewLoop retries on its timer.
+	pdConverged := true
+	if newHash != d.lastStandaloneRAHash {
+		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
+	}
 	if len(desired) == 0 {
 		// No RA desired: withdraw through the applier seam so a test spy
 		// sees the same shape as the cluster empty case. ra.Apply(nil)
@@ -195,6 +213,9 @@ func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
 		if err := apply(nil); err != nil {
 			slog.Warn("ra: standalone RA renew reconcile failed; retrying periodically",
 				"reason", reason, "err", err)
+			return false
+		}
+		if !pdConverged {
 			return false
 		}
 		d.lastStandaloneRAHash = newHash
@@ -207,6 +228,9 @@ func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
 	}
 	slog.Info("ra: standalone RA reconciled after PD renewal",
 		"reason", reason, "interfaces", len(desired))
+	if !pdConverged {
+		return false
+	}
 	d.lastStandaloneRAHash = newHash
 	return true
 }

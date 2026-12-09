@@ -842,6 +842,13 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 		}
 	}
 
+	// #19359: reconcile DHCPv6-PD derived IPv6 router addresses on downstream
+	// update-router-advertisement netdevs AFTER applyDataplaneAndHACore (so
+	// VLAN/bond/bridge links exist and networkd has converged) and BEFORE
+	// applyFRRFull / reconcileRouteLeakSnapshot (so the connected sub-prefix
+	// route exists in the kernel alongside the WPD-5 discard route).
+	d.reconcileDHCPv6PDAddresses(cfg)
+
 	// #9947 F-007: apply the FRR managed section (step 3) on the full path
 	// and capture a NON-CONVERGED reload as its own deferred error. A hard
 	// failure (nothing applied) or a transient degraded reload (new lines
@@ -907,6 +914,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 	vrfErr = errors.Join(vrfErr, vrfTermErr)
 
 	mgmtLeasesBefore := d.mgmtDHCPLeaseCount()
+	pdCountBefore := d.dhcpPDCount()
 	ipsecErr, dhcpServerErr := d.applyServicesReconcile(cfg)
 	ipsecErr = errors.Join(ipsecErr, captureStageErr, captureCommitErr)
 	// #18989: if reconcileDHCPClients (inside applyServicesReconcile) stopped
@@ -920,6 +928,19 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 			mgmtRouteErr = errors.Join(mgmtRouteErr, postDHCPErr)
 		} else {
 			d.noteMgmtRouteReconcileResult(nil)
+		}
+	}
+	// #19359: if reconcileDHCPClients stopped or restarted a DHCPv6-PD client
+	// (e.g. operator removed dhcpv6-client or changed update-router-advertisement),
+	// converge PD LAN addresses and FRR WPD-5 discard routes synchronously
+	// within this commit instead of waiting for the 2 s debounced callback.
+	pdCountAfter := d.dhcpPDCount()
+	if pdCountAfter != pdCountBefore || d.pdAddrActive.Load() {
+		d.reconcileDHCPv6PDAddresses(cfg)
+	}
+	if pdCountAfter < pdCountBefore {
+		if postFRRErr := d.applyFRRFull(cfg, commitOverlay); postFRRErr != nil {
+			frrErr = errors.Join(frrErr, postFRRErr)
 		}
 	}
 

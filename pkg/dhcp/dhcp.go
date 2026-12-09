@@ -231,6 +231,39 @@ func (dp DelegatedPrefix) RemainingLifetimes(now time.Time) (pref, valid time.Du
 	return pref, valid
 }
 
+// KernelAddrLifetimes returns the remaining kernel valid/preferred lifetimes
+// in seconds for a PD-derived LAN interface address at now (#19359, mirroring
+// kernelAddrLifetimes for IA_NA in #15071). Returns (0, 0) when ValidLifetime
+// is 0 (unknown/test-seeded -> omit IFA_CACHEINFO) or already expired, and
+// 0xffffffff for RFC 8415 infinite lifetimes.
+func (dp DelegatedPrefix) KernelAddrLifetimes(now time.Time) (valid, pref uint32) {
+	if dp.ValidLifetime <= 0 {
+		return 0, 0
+	}
+	p, v := dp.RemainingLifetimes(now)
+	if v <= 0 {
+		return 0, 0
+	}
+	if v >= infiniteLifetime {
+		valid = math.MaxUint32
+	} else {
+		secs := v / time.Second
+		if secs <= 0 {
+			secs = 1
+		}
+		valid = uint32(secs)
+	}
+	if p >= infiniteLifetime {
+		pref = math.MaxUint32
+	} else if p > 0 {
+		pref = uint32(p / time.Second)
+	}
+	if pref > valid {
+		pref = valid
+	}
+	return valid, pref
+}
+
 // pruneExpiredDelegatedLocked drops expired PDs from m.delegatedPDs.
 // Caller holds m.mu. Returns true if any entry was removed.
 func (m *Manager) pruneExpiredDelegatedLocked(now time.Time) bool {

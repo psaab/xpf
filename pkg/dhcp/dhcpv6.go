@@ -1901,3 +1901,19 @@ func DeriveSubPrefix(delegated netip.Prefix, subPrefLen int) netip.Prefix {
 	masked := delegated.Masked()
 	return netip.PrefixFrom(masked.Addr(), subPrefLen)
 }
+
+// DeriveSubPrefixAddress derives the router interface IPv6 address for a
+// DHCPv6-PD LAN sub-prefix (#19359). For prefix lengths < 128 it chooses the
+// first unicast host address (`::1/<bits>`, avoiding the RFC 4291 §2.6.1
+// Subnet-Router anycast `::0`); for a /128 it returns the /128 itself.
+// Returns an invalid prefix for non-IPv6 or invalid inputs.
+func DeriveSubPrefixAddress(subPrefix netip.Prefix) netip.Prefix {
+	if !subPrefix.IsValid() || !subPrefix.Addr().Is6() || subPrefix.Addr().Is4In6() || subPrefix.Bits() <= 0 {
+		return netip.Prefix{}
+	}
+	masked := subPrefix.Masked()
+	if masked.Bits() == 128 {
+		return masked
+	}
+	return netip.PrefixFrom(masked.Addr().Next(), masked.Bits())
+}

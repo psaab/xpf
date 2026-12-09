@@ -766,6 +766,7 @@ func compileZones(dp DataPlane, cfg *config.Config, result *CompileResult) error
 	buildFabricBondModels(cfg, result, seen)
 	buildBridgeDomainModels(cfg, result, seen)
 	fillRoutingInstanceVRFNames(cfg, result)
+	fillDHCPv6PDTargetKeep19359(cfg, result)
 	externalNetwork := networkd.FindExternallyManaged(networkd.DefaultNetworkDir)
 	stripUnmanagedInterfaces(cfg, result, seen, externalNetwork)
 
@@ -827,6 +828,10 @@ type zoneMapState struct {
 	// writer with a different opinion.
 	physDesired    map[string]*physDesired
 	physReconciled map[string]bool
+	// #19359: currently-installed ProtoDHCPv6PD-stamped LAN IPv6 addresses on
+	// configured update-router-advertisement targets so reconcileInterfaceAddresses
+	// does not strip and flap them on unrelated commits.
+	pdKeepAddrs map[string][]string
 }
 
 func newZoneMapState() *zoneMapState {
@@ -912,6 +917,7 @@ func programZoneMaps(dp DataPlane, cfg *config.Config, result *CompileResult) (*
 	// Decide once, before the zone loop, so no ordering of that loop can change
 	// what the host ends up looking like.
 	st.physDesired = planPhysDesired(cfg)
+	st.pdKeepAddrs = dhcpv6PDKeepAddrsByNetdev(configuredDHCPv6PDTargetNetdevs(cfg))
 
 	// Interface -> routing table ID map from the routing instances.
 	ifaceTableID := buildIfaceTableIDMap(cfg)
@@ -1313,6 +1319,9 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 					subPrimaryV4 = unit.PrimaryAddressForFamily(false)
 					subPrimaryV6 = unit.PrimaryAddressForFamily(true)
 					keepAddrs = interfaceUnitStandaloneVRRPVIPs(effectiveCfg, unit)
+					if pdKeep := st.pdKeepAddrs[subName]; len(pdKeep) > 0 {
+						keepAddrs = append(append([]string(nil), keepAddrs...), pdKeep...)
+					}
 				}
 				isDHCPSub = unit.DHCP || unitHasDHCPv6(unit)
 			}
@@ -1637,7 +1646,11 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 	if vlanID == 0 && !st.physReconciled[physName] {
 		st.physReconciled[physName] = true
 		if pd := st.physDesired[physName]; pd != nil && !pd.skipAddrs {
-			if reconcileInterfaceAddresses(physName, pd.addrs, pd.keepAddrs, pd.primaryV4, pd.primaryV6) {
+			keepAddrs := pd.keepAddrs
+			if pdKeep := st.pdKeepAddrs[physName]; len(pdKeep) > 0 {
+				keepAddrs = append(append([]string(nil), keepAddrs...), pdKeep...)
+			}
+			if reconcileInterfaceAddresses(physName, pd.addrs, keepAddrs, pd.primaryV4, pd.primaryV6) {
 				result.markHostMutated("reconciled interface addresses")
 			}
 		}
@@ -2178,6 +2191,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 			}
 		}
 	}
+	fillDHCPv6PDTargetKeep19359(cfg, result)
 }
 
 // isExplicitMgmtOnline reports whether linuxName matches an explicitly
