@@ -1568,6 +1568,10 @@ func wipeRenderedNetworkd() error {
 }
 
 var performWipe = func(configDir, configBase, archiveDir string) error {
+	return performWipeWithOptions(configDir, configBase, archiveDir, false)
+}
+
+func performWipeWithOptions(configDir, configBase, archiveDir string, abandonDDNS bool) error {
 	// #16443: refuse before ANY destructive leg when an xpf-provisioned
 	// account that userdel must delete still has live processes (the
 	// operator's own SSH/CLI session is the deterministic case). Without
@@ -1577,10 +1581,21 @@ var performWipe = func(configDir, configBase, archiveDir string) error {
 		return err
 	}
 	// DDNS ownership and IPsec teardown debt are durable external-delete
-	// authorities. Refuse the on-disk wipe unless manager withdrawal has emptied
-	// both stores; otherwise the credentials needed for cleanup would be erased.
-	if err := wipeEraseDDNSState(); err != nil {
-		return err
+	// authorities. By default refuse the on-disk wipe unless manager withdrawal
+	// has emptied both stores; otherwise the credentials needed for cleanup
+	// would be erased. Under the explicit abandon-published-records override
+	// (#19369), run only the non-destructive symlink/hardlink preflight here
+	// and defer destructive DDNS erasure past IPsec teardown and Kea stop so
+	// an early abort leaves local DDNS ownership and .degraded/.corrupt-*
+	// state intact for retry.
+	if abandonDDNS {
+		if err := wipeCheckDDNSStateErasableForAbandon(); err != nil {
+			return fmt.Errorf("%w: %w", errWipeDDNSOwnership, err)
+		}
+	} else {
+		if err := wipeEraseDDNSState(); err != nil {
+			return err
+		}
 	}
 	if err := wipeEraseIPsecState(); err != nil {
 		return err
@@ -1593,6 +1608,12 @@ var performWipe = func(configDir, configBase, archiveDir string) error {
 	keaErr := wipeStopKeaAndEraseLeases()
 	if errors.Is(keaErr, errWipeKeaStop) {
 		return keaErr
+	}
+
+	if abandonDDNS {
+		if err := wipeAbandonAndEraseDDNSState(); err != nil {
+			return errors.Join(keaErr, err)
+		}
 	}
 
 	// Factory-seal state that is safe to regenerate is removed before the other

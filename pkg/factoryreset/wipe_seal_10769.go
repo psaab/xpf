@@ -664,6 +664,11 @@ func wipeFinalEraseVerification(completion Completion) error {
 	}
 	ddnsPaths := []string{wipeDDNSLeaseStatePath, wipeDDNSSurfaceAPath}
 	for _, path := range ddnsPaths {
+		if residue, err := ddns.ListStateResidue(path); err != nil {
+			errs = append(errs, err)
+		} else if len(residue) != 0 {
+			errs = append(errs, fmt.Errorf("zeroize: DDNS ownership residue present at final verification: %v", residue))
+		}
 		temps, err := ddns.ListCrashTemps(path)
 		if err != nil {
 			errs = append(errs, err)
@@ -1073,17 +1078,61 @@ func wipeCheckDDNSStateEmpty() error {
 	return nil
 }
 
+// wipeCheckDDNSStateErasableForAbandon is the preflight for local-only
+// factory reset (#19369). It admits non-empty, corrupt, or degraded stores
+// while still failing closed on symlinks, non-regular files, or hardlinks
+// before beginZeroize writes any marker.
+func wipeCheckDDNSStateErasableForAbandon() error {
+	var errs []error
+	for _, path := range []string{wipeDDNSLeaseStatePath, wipeDDNSSurfaceAPath} {
+		if err := ddns.CheckStateErasableForAbandon(path); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // wipeEraseDDNSState removes only stores the managers have emptied after
 // successful backend-fingerprint-checked withdrawal. It runs before any other
 // destructive wipe leg so an orphaned RR leaves the config and credentials
 // available for an operator retry.
 func wipeEraseDDNSState() error {
 	if err := wipeCheckDDNSStateEmpty(); err != nil {
-		return fmt.Errorf("%w: %w", errWipeDDNSOwnership, err)
+		return fmt.Errorf("%w: %w (to proceed locally without withdrawing published DNS records, run %q)", errWipeDDNSOwnership, err, ddns.ZeroizeAbandonCommand)
 	}
 	var errs []error
 	for _, path := range []string{wipeDDNSLeaseStatePath, wipeDDNSSurfaceAPath} {
 		if err := ddns.EraseStateIfEmpty(path); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) != 0 {
+		return fmt.Errorf("%w: %w", errWipeDDNSOwnership, errors.Join(errs...))
+	}
+	return nil
+}
+
+// wipeAbandonAndEraseDDNSState logs and erases both DDNS ownership stores plus
+// any degraded marker, quarantined corrupt copies, and crash temps for the
+// explicit abandon-published-records override (#19369). Symlinks, non-regular
+// files, and hardlinks still fail closed before any later wipe leg runs.
+func wipeAbandonAndEraseDDNSState() error {
+	// Re-check BOTH stores non-destructively before unlinking either one
+	// (#19369) so a TOCTOU symlink/hardlink on wipeDDNSSurfaceAPath fails
+	// closed before wipeDDNSLeaseStatePath is touched.
+	if err := wipeCheckDDNSStateErasableForAbandon(); err != nil {
+		return fmt.Errorf("%w: %w", errWipeDDNSOwnership, err)
+	}
+	targets := []struct {
+		path    string
+		surface string
+	}{
+		{path: wipeDDNSLeaseStatePath, surface: "dhcp"},
+		{path: wipeDDNSSurfaceAPath, surface: "interface"},
+	}
+	var errs []error
+	for _, t := range targets {
+		if _, err := ddns.EraseStateAbandon(t.path, t.surface); err != nil {
 			errs = append(errs, err)
 		}
 	}

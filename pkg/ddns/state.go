@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/psaab/xpf/pkg/fsatomic"
@@ -815,12 +816,22 @@ const maxDDNSStateBytes = maxDDNSStateRecords*maxDDNSStateRecordBytes + 4<<10 //
 // not-exist error is returned verbatim (wrapping os.ErrNotExist) so the caller
 // treats a missing file as a clean first-run empty store.
 func readBoundedStateFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	f, fi, err := fsatomic.OpenRegularNoFollow(path)
 	if err != nil {
-		return nil, err // includes os.ErrNotExist, classified by the caller
+		var notReg *fsatomic.NotRegularFileError
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil, err // classified by the caller as clean first-run empty store
+		case errors.Is(err, syscall.ELOOP):
+			return nil, fmt.Errorf("ddns state %s is a symlink; refusing to open: %w", path, err)
+		case errors.As(err, &notReg):
+			return nil, fmt.Errorf("ddns state %s is not a regular file: %w", path, err)
+		default:
+			return nil, err
+		}
 	}
 	defer f.Close()
-	if fi, serr := f.Stat(); serr == nil && fi.Size() > maxDDNSStateBytes {
+	if fi != nil && fi.Size() > maxDDNSStateBytes {
 		return nil, fmt.Errorf("ddns state %s size %d exceeds max %d bytes: %w",
 			path, fi.Size(), maxDDNSStateBytes, errDDNSStateTooLarge)
 	}

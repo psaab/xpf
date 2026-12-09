@@ -3,13 +3,78 @@ package ddns
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/fsatomic"
 )
+
+// ZeroizeAbandonCommand is the canonical operator command for local-only
+// factory reset that abandons locally tracked DDNS ownership without wire
+// withdrawal (#19369). Shared by refusal errors so every surface names the
+// exact in-band remedy.
+const ZeroizeAbandonCommand = "request system zeroize abandon-published-records"
+
+// AbandonedRecord is the credential-free audit summary of one locally tracked
+// DDNS ownership entry abandoned during a local-only factory reset (#19369).
+// Provider credentials, URLs, ClientIDs, and BackendFingerprints are omitted
+// by construction so abandoning records cannot leak secrets into logs.
+type AbandonedRecord struct {
+	Surface     string
+	FQDN        string
+	ForwardType string
+	Address     string
+	Provider    string
+	Interface   string
+	Unit        int
+}
+
+// AbandonedStateReport summarizes what EraseStateAbandon found and discarded
+// for one durable DDNS ownership store (#19369).
+type AbandonedStateReport struct {
+	Path              string
+	Records           []AbandonedRecord
+	Corrupt           bool
+	HadDegradedMarker bool
+	QuarantinedFiles  []string
+}
+
+func abandonedRecordFromOwned(surface string, owned ownedRecord) AbandonedRecord {
+	sc := owned.scopeOf()
+	addr := owned.Address
+	if addr == "" {
+		addr = owned.AddrText
+	}
+	if addr == "" {
+		addr = owned.PriorAddrText
+	}
+	return AbandonedRecord{
+		Surface:     surface,
+		FQDN:        owned.FQDN,
+		ForwardType: owned.ForwardType,
+		Address:     addr,
+		Provider:    sc.PolicyID,
+		Interface:   sc.Interface,
+		Unit:        sc.Unit,
+	}
+}
+
+func logAbandonedRecord(rec AbandonedRecord) {
+	slog.Warn("ddns: abandoning locally tracked published record for factory reset without remote withdrawal",
+		"surface", rec.Surface,
+		"fqdn", rec.FQDN,
+		"type", rec.ForwardType,
+		"address", rec.Address,
+		"provider", rec.Provider,
+		"interface", rec.Interface,
+		"unit", rec.Unit,
+	)
+}
 
 // DefaultSurfaceAStatePath returns the production interface-address (Surface
 // A) DDNS ownership-store path. Exported so factory reset can erase the same
@@ -190,4 +255,214 @@ func checkNoStateResidue(path string) error {
 		}
 	}
 	return nil
+}
+
+// ListQuarantinedStates returns the full paths of quarantined corrupt state
+// files (<path>.corrupt-*) beside path, sorted deterministically.
+func ListQuarantinedStates(path string) ([]string, error) {
+	dir := filepath.Dir(path)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ddns: inspect ownership-state directory for %s: %w", path, err)
+	}
+	prefix := filepath.Base(path) + ".corrupt-"
+	var out []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) {
+			out = append(out, filepath.Join(dir, entry.Name()))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// ListStateResidue returns any durable degraded marker (<path>.degraded) and
+// quarantined corrupt state files (<path>.corrupt-*) beside path (#19369).
+func ListStateResidue(path string) ([]string, error) {
+	var out []string
+	marker := degradedMarkerPath(path)
+	if _, err := os.Lstat(marker); err == nil {
+		out = append(out, marker)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("ddns: inspect degraded marker for %s: %w", path, err)
+	}
+	quarantined, err := ListQuarantinedStates(path)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, quarantined...)
+	return out, nil
+}
+
+// checkFileErasableForReset validates without unlinking that full, if present,
+// is an ordinary unshared regular file safe for factory-reset erasure.
+func checkFileErasableForReset(label, full string) error {
+	info, err := os.Lstat(full)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("ddns: inspect %s %s: %w", label, full, err)
+	}
+	if sk, isLink := configstore.SymlinkTarget(full); isLink {
+		symErr := &configstore.FactoryResetSymlinkError{Skipped: []configstore.SymlinkedTarget{sk}}
+		return fmt.Errorf("ddns: %s %s is a symlink; NOT erasing it: %w", label, full, symErr)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("ddns: refusing to erase non-regular %s %s", label, full)
+	}
+	hardlinks, herr := configstore.CollectHardlinkedFiles(full, "")
+	if herr != nil {
+		return fmt.Errorf("ddns: inspect hard links for %s %s: %w", label, full, herr)
+	}
+	if len(hardlinks) != 0 {
+		return fmt.Errorf("ddns: refusing to erase hard-linked %s %s: %w", label, full, &configstore.FactoryResetHardlinkError{Paths: hardlinks})
+	}
+	return nil
+}
+
+// CheckStateErasableForAbandon is the non-destructive preflight for local-only
+// factory reset (#19369). Unlike CheckStateEmpty, it admits non-empty, corrupt,
+// or degraded DDNS ownership stores, while still failing closed before any
+// wipe leg if the canonical file, degraded marker, quarantined copy, or crash
+// temp is a symlink, non-regular file, or hard-linked file.
+func CheckStateErasableForAbandon(path string) error {
+	var errs []error
+	if err := checkFileErasableForReset("ownership state", path); err != nil {
+		errs = append(errs, err)
+	}
+	if err := checkFileErasableForReset("degraded marker", degradedMarkerPath(path)); err != nil {
+		errs = append(errs, err)
+	}
+	quarantined, err := ListQuarantinedStates(path)
+	if err != nil {
+		errs = append(errs, err)
+	} else {
+		for _, q := range quarantined {
+			if err := checkFileErasableForReset("quarantined ownership state", q); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	temps, err := ListCrashTemps(path)
+	if err != nil {
+		errs = append(errs, err)
+	} else {
+		for _, tmp := range temps {
+			if err := checkFileErasableForReset("crash temp", tmp); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func eraseDDNSOwnedFile(label, full string) error {
+	err := configstore.EraseFileForReset(full)
+	if err == nil {
+		return nil
+	}
+	var symErr *configstore.FactoryResetSymlinkError
+	var linkErr *configstore.FactoryResetHardlinkError
+	switch {
+	case errors.As(err, &symErr):
+		return fmt.Errorf("ddns: %s %s is a symlink; NOT erasing it: %w", label, full, symErr)
+	case errors.As(err, &linkErr):
+		return fmt.Errorf("ddns: refusing to erase hard-linked %s %s: %w", label, full, linkErr)
+	case errors.Is(err, configstore.ErrEraseInspectLinks):
+		return fmt.Errorf("ddns: inspect hard links for %s %s: %w", label, full, err)
+	case errors.Is(err, configstore.ErrEraseInspect):
+		return fmt.Errorf("ddns: inspect %s %s: %w", label, full, err)
+	case errors.Is(err, configstore.ErrEraseRemove):
+		return fmt.Errorf("ddns: remove %s %s: %w", label, full, err)
+	default:
+		return fmt.Errorf("ddns: %s %s: %w", label, full, err)
+	}
+}
+
+// EraseStateAbandon discards a DDNS ownership store and all of its local
+// degraded/quarantined/crash-temp residue for an explicit local-only factory
+// reset (#19369) without issuing remote DNS withdrawals. Before unlinking, it
+// inspects any readable regular state file and logs every abandoned record
+// (credential-free) at Warn. Symlinks, non-regular files, and hard-linked
+// siblings still fail closed.
+func EraseStateAbandon(path, surface string) (AbandonedStateReport, error) {
+	report := AbandonedStateReport{Path: path}
+	if err := CheckStateErasableForAbandon(path); err != nil {
+		return report, err
+	}
+
+	if _, err := os.Lstat(degradedMarkerPath(path)); err == nil {
+		report.HadDegradedMarker = true
+	}
+	if qfiles, err := ListQuarantinedStates(path); err == nil {
+		report.QuarantinedFiles = qfiles
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		state, lerr := loadDDNSState(path)
+		if lerr != nil {
+			var notReg *fsatomic.NotRegularFileError
+			if !errors.Is(lerr, os.ErrNotExist) && !errors.Is(lerr, syscall.ELOOP) && !errors.As(lerr, &notReg) {
+				report.Corrupt = true
+			}
+		} else {
+			for _, owned := range state.all() {
+				rec := abandonedRecordFromOwned(surface, owned)
+				report.Records = append(report.Records, rec)
+				logAbandonedRecord(rec)
+			}
+		}
+	}
+	if report.Corrupt || report.HadDegradedMarker || len(report.QuarantinedFiles) > 0 {
+		slog.Warn("ddns: abandoning degraded or corrupt ownership state locally for factory reset",
+			"surface", surface,
+			"path", path,
+			"corrupt", report.Corrupt,
+			"degraded_marker", report.HadDegradedMarker,
+			"quarantined_count", len(report.QuarantinedFiles),
+		)
+	}
+
+	var errs []error
+	if err := eraseDDNSOwnedFile("ownership state", path); err != nil {
+		errs = append(errs, err)
+	}
+	if err := eraseDDNSOwnedFile("degraded marker", degradedMarkerPath(path)); err != nil {
+		errs = append(errs, err)
+	}
+	if qfiles, err := ListQuarantinedStates(path); err != nil {
+		errs = append(errs, err)
+	} else {
+		for _, q := range qfiles {
+			if err := eraseDDNSOwnedFile("quarantined ownership state", q); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if err := sweepCrashTemps(path); err != nil {
+		errs = append(errs, err)
+	}
+
+	if _, err := os.Lstat(path); err == nil {
+		errs = append(errs, fmt.Errorf("ddns: ownership state %s reappeared after abandon erase", path))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("ddns: inspect ownership state %s after abandon erase: %w", path, err))
+	}
+	if residue, err := ListStateResidue(path); err != nil {
+		errs = append(errs, err)
+	} else if len(residue) != 0 {
+		errs = append(errs, fmt.Errorf("ddns: ownership state residue reappeared for %s after abandon erase: %v", path, residue))
+	}
+	if temps, err := ListCrashTemps(path); err != nil {
+		errs = append(errs, err)
+	} else if len(temps) != 0 {
+		errs = append(errs, fmt.Errorf("ddns: crash temps reappeared for %s after sweep: %v", path, temps))
+	}
+	if err := fsatomic.SyncDir(filepath.Dir(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("ddns: sync ownership-state directory for %s: %w", path, err))
+	}
+	return report, errors.Join(errs...)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -146,4 +147,74 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 		errs = append(errs, fmt.Errorf("ddns surface-a: %d published record(s) remain after factory-reset withdrawal", len(remaining)))
 	}
 	return errors.Join(errs...)
+}
+
+// AbandonForReset clears in-memory DHCP-lease DDNS ownership state for an
+// explicit local-only factory reset without issuing any wire deletes (#19369).
+// Every abandoned record is logged (credential-free) at Warn before clearing.
+// The caller must separately erase the durable state file and residue via
+// EraseStateAbandon.
+func (m *Manager) AbandonForReset() []AbandonedRecord {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	defer m.rebuildWireRRClaimsLocked()
+
+	var abandoned []AbandonedRecord
+	if m.state != nil {
+		for _, owned := range m.state.all() {
+			rec := abandonedRecordFromOwned("dhcp", owned)
+			abandoned = append(abandoned, rec)
+			logAbandonedRecord(rec)
+		}
+		m.state.records = map[string]ownedRecord{}
+		m.state.installIDs = map[string]string{}
+	}
+	if m.degraded {
+		slog.Warn("ddns: abandoning degraded DHCP dynamic-DNS manager state for factory reset",
+			"surface", "dhcp",
+			"degraded", true,
+		)
+		m.degraded = false
+		m.degradedReason = ""
+	}
+	return abandoned
+}
+
+// AbandonForReset clears in-memory Surface A DDNS ownership state for an
+// explicit local-only factory reset without issuing any wire deletes (#19369).
+// Every abandoned record is logged (credential-free) at Warn before clearing.
+// The caller must separately erase the durable state file and residue via
+// EraseStateAbandon.
+func (m *SurfaceAManager) AbandonForReset() []AbandonedRecord {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	defer m.rebuildWireRRClaimsLocked()
+
+	var abandoned []AbandonedRecord
+	if m.state != nil {
+		for _, owned := range m.state.all() {
+			rec := abandonedRecordFromOwned("interface", owned)
+			abandoned = append(abandoned, rec)
+			logAbandonedRecord(rec)
+		}
+		m.state.records = map[string]ownedRecord{}
+		m.state.installIDs = map[string]string{}
+	}
+	m.runtime = map[string]*surfaceAState{}
+	m.orphans = map[string]surfaceAOrphan{}
+	if m.degraded {
+		slog.Warn("ddns surface-a: abandoning degraded interface dynamic-DNS manager state for factory reset",
+			"surface", "interface",
+			"degraded", true,
+		)
+		m.degraded = false
+		m.degradedReason = ""
+	}
+	return abandoned
 }

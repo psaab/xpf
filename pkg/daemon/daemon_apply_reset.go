@@ -14,6 +14,7 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/ddns"
 	"github.com/psaab/xpf/pkg/dhcpserver"
+	"github.com/psaab/xpf/pkg/factoryreset"
 	"github.com/psaab/xpf/pkg/feeds"
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/ipsec"
@@ -122,6 +123,44 @@ func (d *Daemon) withdrawDDNSForReset() error {
 		errs = append(errs, err)
 	}
 	if err := ddns.CheckStateEmpty(resetDDNSSurfaceAPath); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// checkDDNSStateErasableForAbandon is the non-destructive preflight for the
+// explicit abandon-published-records override (#19369): it admits non-empty,
+// corrupt, or degraded DDNS stores while still refusing symlinks, non-regular
+// files, or hardlinks before wipeStarted flips true.
+func (d *Daemon) checkDDNSStateErasableForAbandon() error {
+	var errs []error
+	if err := ddns.CheckStateErasableForAbandon(resetDDNSLeaseStatePath); err != nil {
+		errs = append(errs, err)
+	}
+	if err := ddns.CheckStateErasableForAbandon(resetDDNSSurfaceAPath); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// abandonDDNSForReset clears in-memory DDNS manager ownership/degraded state
+// and idempotently erases both durable ownership stores plus degraded/corrupt
+// residue without issuing remote DNS withdrawals (#19369). Runs only after
+// wipe() has succeeded under ddnsResetMu so an earlier preflight failure
+// (e.g. busy provisioned login account or IPsec teardown failure) never
+// destroys local DDNS ownership state on an aborted reset.
+func (d *Daemon) abandonDDNSForReset() error {
+	if d.ddns != nil {
+		d.ddns.AbandonForReset()
+	}
+	if d.surfaceA.mgr != nil {
+		d.surfaceA.mgr.AbandonForReset()
+	}
+	var errs []error
+	if _, err := ddns.EraseStateAbandon(resetDDNSLeaseStatePath, "dhcp"); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := ddns.EraseStateAbandon(resetDDNSSurfaceAPath, "interface"); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
@@ -305,6 +344,16 @@ func verifyStateTempsErasedForReset() error {
 			errs = append(errs, fmt.Errorf("factory reset: inspect state file %s: %w", path, err))
 		}
 	}
+	if residue, err := ddns.ListStateResidue(resetDDNSLeaseStatePath); err != nil {
+		errs = append(errs, err)
+	} else if len(residue) != 0 {
+		errs = append(errs, fmt.Errorf("factory reset: DDNS ownership residue reappeared after the wipe: %v", residue))
+	}
+	if residue, err := ddns.ListStateResidue(resetDDNSSurfaceAPath); err != nil {
+		errs = append(errs, err)
+	} else if len(residue) != 0 {
+		errs = append(errs, fmt.Errorf("factory reset: DDNS ownership residue reappeared after the wipe: %v", residue))
+	}
 	if temps, err := ddns.ListCrashTemps(resetDDNSLeaseStatePath); err != nil {
 		errs = append(errs, err)
 	} else if len(temps) != 0 {
@@ -332,12 +381,25 @@ func verifyStateTempsErasedForReset() error {
 // temp reappearance. A reappeared RECORD (not just a temp) fails the erase
 // check loudly — that is a fence breach, not a repairable race.
 func eraseStateTempsForReset() error {
+	return eraseStateTempsForResetWithAbandon(false)
+}
+
+func eraseStateTempsForResetWithAbandon(abandonDDNS bool) error {
 	var errs []error
-	if err := ddns.EraseStateIfEmpty(resetDDNSLeaseStatePath); err != nil {
-		errs = append(errs, err)
-	}
-	if err := ddns.EraseStateIfEmpty(resetDDNSSurfaceAPath); err != nil {
-		errs = append(errs, err)
+	if abandonDDNS {
+		if _, err := ddns.EraseStateAbandon(resetDDNSLeaseStatePath, "dhcp"); err != nil {
+			errs = append(errs, err)
+		}
+		if _, err := ddns.EraseStateAbandon(resetDDNSSurfaceAPath, "interface"); err != nil {
+			errs = append(errs, err)
+		}
+	} else {
+		if err := ddns.EraseStateIfEmpty(resetDDNSLeaseStatePath); err != nil {
+			errs = append(errs, err)
+		}
+		if err := ddns.EraseStateIfEmpty(resetDDNSSurfaceAPath); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if err := ipsec.EraseConnStateIfEmpty(resetIPsecStatePath); err != nil {
 		errs = append(errs, err)
@@ -578,11 +640,23 @@ func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
 	if err := d.quiesceDDNSForReset(); err != nil {
 		return resetFailed(err)
 	}
-	// DNS RRs are external state. Withdraw them through the managers before
-	// their durable ownership records or the config containing backend
-	// credentials can be erased.
-	if err := d.withdrawDDNSForReset(); err != nil {
-		return resetFailed(err)
+	abandonDDNS := factoryreset.AbandonPublishedRecordsFromContext(ctx)
+	if abandonDDNS {
+		// Explicit local-only exit (#19369): skip remote DDNS wire withdrawal
+		// (avoiding unreachable/revoked/orphaned/generic-backend wedges and
+		// applySem stalls), but preflight symlink/hardlink guards before
+		// wipeStarted so nothing is erased if the store files are untrusted.
+		if err := d.checkDDNSStateErasableForAbandon(); err != nil {
+			return resetFailed(err)
+		}
+		slog.Warn("factory reset: abandon-published-records enabled; skipping remote DDNS withdrawal and abandoning locally tracked ownership state")
+	} else {
+		// DNS RRs are external state. Withdraw them through the managers before
+		// their durable ownership records or the config containing backend
+		// credentials can be erased.
+		if err := d.withdrawDDNSForReset(); err != nil {
+			return resetFailed(fmt.Errorf("%w (to proceed locally without withdrawing published DNS records, run %q)", err, ddns.ZeroizeAbandonCommand))
+		}
 	}
 	dhcpMayNeedRestore = d.dhcpServer != nil
 	if err := d.quiesceDHCPForReset(); err != nil {
@@ -661,12 +735,18 @@ func (d *Daemon) factoryReset(ctx context.Context, wipe func() error) error {
 				verifyErr = errors.Join(verifyErr, kerr)
 			}
 		}
+		if abandonDDNS {
+			if aerr := d.abandonDDNSForReset(); aerr != nil {
+				verifyErr = errors.Join(verifyErr, aerr)
+				markResetHandoffDirtyQuiet(configstore.ResetHandoffReasonTemps + ": DDNS abandon erase failed: " + aerr.Error())
+			}
+		}
 		if terr := verifyStateTempsErasedForReset(); terr != nil {
 			// Same marker-gone reasoning as Kea: re-run the idempotent
 			// state erasures (which re-sweep temps) and re-verify. The
 			// reset still reports failure; unrepaired residue marks the
 			// handoff dirty.
-			if rerr := eraseStateTempsForReset(); rerr != nil {
+			if rerr := eraseStateTempsForResetWithAbandon(abandonDDNS); rerr != nil {
 				verifyErr = errors.Join(verifyErr, terr, rerr)
 				markResetHandoffDirtyQuiet(configstore.ResetHandoffReasonTemps + ": state temp re-erase failed: " + rerr.Error())
 			} else if rerr := verifyStateTempsErasedForReset(); rerr != nil {

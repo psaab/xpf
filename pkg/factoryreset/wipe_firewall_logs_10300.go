@@ -1,6 +1,7 @@
 package factoryreset
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,8 +11,32 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/ddns"
 	"github.com/psaab/xpf/pkg/ipsec"
 )
+
+type abandonPublishedRecordsKey struct{}
+
+// WithAbandonPublishedRecords returns a derived context instructing the
+// coordinated factory-reset transaction (daemon.factoryReset) to skip remote
+// DDNS wire withdrawal and abandon locally tracked DDNS ownership state
+// (#19369). Default zeroize omits this marker and fails closed.
+func WithAbandonPublishedRecords(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, abandonPublishedRecordsKey{}, true)
+}
+
+// AbandonPublishedRecordsFromContext reports whether ctx carries the explicit
+// local-only DDNS abandon override (#19369).
+func AbandonPublishedRecordsFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(abandonPublishedRecordsKey{}).(bool)
+	return v
+}
 
 // ZeroizeLogInventory is the firewall-log wipe scope for a factory reset
 // (#10300): the operator-configured log basenames the static legs cannot know.
@@ -395,6 +420,10 @@ type Completion struct {
 	// artifacts (dhcp-lease-* and crash temps) are re-verified at final
 	// verification (#19263). Populated by performWipeWithLogInventory.
 	configDir string
+	// abandonDDNS enables the explicit local-only exit (#19369): skips the
+	// empty-DDNS-store preflight and erases DDNS ownership stores plus
+	// degraded/corrupt residue locally after logging abandoned records.
+	abandonDDNS bool
 }
 
 // wipeComplete is the completion for legacy/test direct wipes with no
@@ -410,6 +439,12 @@ func PerformZeroizeWipePending(configDir, configBase, archiveDir string, inv Zer
 	return performWipeWithLogInventory(configDir, configBase, archiveDir, inv, Completion{pending: true, helperPath: helperPath})
 }
 
+// PerformZeroizeWipePendingAbandonDDNS is the local-only DDNS-abandon variant
+// of PerformZeroizeWipePending (#19369).
+func PerformZeroizeWipePendingAbandonDDNS(configDir, configBase, archiveDir string, inv ZeroizeLogInventory, helperPath string) error {
+	return performWipeWithLogInventory(configDir, configBase, archiveDir, inv, Completion{pending: true, helperPath: helperPath, abandonDDNS: true})
+}
+
 // PerformZeroizeWipeUngated runs the shared wipe to completion for callers
 // with no daemon post-verification (offline console recovery, NoDataplane
 // gRPC fallback). Unlike the gated pending variant it must erase and verify
@@ -418,6 +453,12 @@ func PerformZeroizeWipePending(configDir, configBase, archiveDir string, inv Zer
 // receipt. helperPath is the pre-wipe effective path (never "").
 func PerformZeroizeWipeUngated(configDir, configBase, archiveDir string, inv ZeroizeLogInventory, helperPath string) error {
 	return performWipeWithLogInventory(configDir, configBase, archiveDir, inv, Completion{pending: false, helperPath: helperPath})
+}
+
+// PerformZeroizeWipeUngatedAbandonDDNS is the local-only DDNS-abandon variant
+// of PerformZeroizeWipeUngated for offline/no-daemon recovery (#19369).
+func PerformZeroizeWipeUngatedAbandonDDNS(configDir, configBase, archiveDir string, inv ZeroizeLogInventory, helperPath string) error {
+	return performWipeWithLogInventory(configDir, configBase, archiveDir, inv, Completion{pending: false, helperPath: helperPath, abandonDDNS: true})
 }
 
 // Pending reports whether this completion records a PENDING handoff
@@ -452,8 +493,12 @@ func performWipeWithLogInventory(configDir, configBase, archiveDir string, inv Z
 	// writes a marker or any destructive leg can remove provider credentials.
 	// Wrapped in the same sentinels as the inner erase legs so callers
 	// classifying aborts with errors.Is see one shape from either layer.
-	if err := wipeCheckDDNSStateEmpty(); err != nil {
-		return fmt.Errorf("%w: %w", errWipeDDNSOwnership, err)
+	if completion.abandonDDNS {
+		if err := wipeCheckDDNSStateErasableForAbandon(); err != nil {
+			return fmt.Errorf("%w: %w", errWipeDDNSOwnership, err)
+		}
+	} else if err := wipeCheckDDNSStateEmpty(); err != nil {
+		return fmt.Errorf("%w: %w (to proceed locally without withdrawing published DNS records, run %q)", errWipeDDNSOwnership, err, ddns.ZeroizeAbandonCommand)
 	}
 	if err := ipsec.CheckConnStateEmpty(wipeIPsecStatePath); err != nil {
 		return fmt.Errorf("%w: %w", errWipeIPsecOwnership, err)
@@ -473,7 +518,7 @@ func performWipeWithLogInventory(configDir, configBase, archiveDir string, inv Z
 		record.ConfigDir, record.ConfigBase, record.ArchiveDir, record.LogInventory
 
 	var errs []error
-	if err := performWipe(configDir, configBase, archiveDir); err != nil {
+	if err := performWipeWithOptions(configDir, configBase, archiveDir, completion.abandonDDNS); err != nil {
 		if errors.Is(err, errWipeDDNSOwnership) ||
 			errors.Is(err, errWipeIPsecOwnership) ||
 			errors.Is(err, errWipeKeaStop) {

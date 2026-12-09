@@ -96,11 +96,22 @@ func (c *ctl) handleRequest(args []string) error {
 		fmt.Println(resp.Message)
 		return nil
 	case "zeroize":
-		if len(args) > 2 {
-			return fmt.Errorf("request system zeroize does not accept arguments (%q)", strings.Join(args[2:], " "))
+		abandonDDNS := false
+		if len(args) == 3 && args[2] == "abandon-published-records" {
+			abandonDDNS = true
+		} else if len(args) > 2 {
+			return fmt.Errorf("request system zeroize accepts only optional 'abandon-published-records' (%q)", strings.Join(args[2:], " "))
 		}
-		fmt.Println("WARNING: This will erase all configuration and return to factory defaults.")
-		ok, err := c.confirmYes("Zeroize the system? [yes,no] (no) ")
+		prompt := "Zeroize the system? [yes,no] (no) "
+		action := "zeroize"
+		if abandonDDNS {
+			fmt.Println("WARNING: This will erase all configuration, return to factory defaults, and abandon any locally tracked dynamic-DNS records without withdrawing them from remote providers.")
+			prompt = "Zeroize the system and abandon published DNS records? [yes,no] (no) "
+			action = "zeroize-abandon-published-records"
+		} else {
+			fmt.Println("WARNING: This will erase all configuration and return to factory defaults.")
+		}
+		ok, err := c.confirmYes(prompt)
 		if err != nil {
 			return err
 		}
@@ -109,7 +120,7 @@ func (c *ctl) handleRequest(args []string) error {
 			return nil
 		}
 		resp, err := c.client.SystemAction(c.ctx(), &pb.SystemActionRequest{
-			Action: "zeroize",
+			Action: action,
 		})
 		if err != nil {
 			return fmt.Errorf("%v", err)

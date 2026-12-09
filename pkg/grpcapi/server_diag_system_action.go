@@ -635,8 +635,10 @@ func (s *Server) zeroizeConfigRoot() (configDir, configBase string, err error) {
 // touching factoryreset internals — factoryreset itself has no
 // dispatch variable at all.
 var (
-	zeroizePendingWipe = factoryreset.PerformZeroizeWipePendingWithInventory
-	zeroizeUngatedWipe = factoryreset.PerformZeroizeWipeUngated
+	zeroizePendingWipe        = factoryreset.PerformZeroizeWipePendingWithInventory
+	zeroizeUngatedWipe        = factoryreset.PerformZeroizeWipeUngated
+	zeroizePendingWipeAbandon = factoryreset.PerformZeroizeWipePendingAbandonDDNS
+	zeroizeUngatedWipeAbandon = factoryreset.PerformZeroizeWipeUngatedAbandonDDNS
 )
 
 // runZeroize erases on-disk state for a factory reset. It routes through the
@@ -651,7 +653,11 @@ var (
 // The wipe target is the CONFIGURED config root (zeroizeConfigRoot), not a
 // hardcoded /etc/xpf (#5280). Resolution happens BEFORE the gate so a root we
 // cannot determine fails closed without entering the terminal reset generation.
-func (s *Server) runZeroize(ctx context.Context) error {
+// When abandonDDNS is true (#19369), the local-only override is threaded to
+// both the daemon transaction (via factoryreset.WithAbandonPublishedRecords)
+// and the wipe primitive so unwithdrawable DDNS ownership is logged and
+// discarded locally rather than wedging factory reset.
+func (s *Server) runZeroize(ctx context.Context, abandonDDNS bool) error {
 	configDir, configBase, err := s.zeroizeConfigRoot()
 	if err != nil {
 		return err
@@ -680,16 +686,26 @@ func (s *Server) runZeroize(ctx context.Context) error {
 	wipe := func() error {
 		logInventory := factoryreset.ZeroizeLogInventoryFromConfig(s.store.ActiveConfig())
 		helperPath := dpuserspace.StateFilePathForConfig(s.store.ActiveConfig())
+		if abandonDDNS {
+			return zeroizePendingWipeAbandon(configDir, configBase, archiveDir, logInventory, helperPath)
+		}
 		return zeroizePendingWipe(configDir, configBase, archiveDir, logInventory, helperPath)
 	}
 	if s.zeroizeFn != nil {
-		return s.zeroizeFn(ctx, wipe)
+		callCtx := ctx
+		if abandonDDNS {
+			callCtx = factoryreset.WithAbandonPublishedRecords(ctx)
+		}
+		return s.zeroizeFn(callCtx, wipe)
 	}
 	// Ungated fallback (no daemon): snapshot the helper path for the
 	// wipe's own helper sweep + verification, since no post-verify
 	// follows. A custom path outside the wiped dirs would otherwise
 	// survive under a clean receipt.
 	helperPath := dpuserspace.StateFilePathForConfig(s.store.ActiveConfig())
+	if abandonDDNS {
+		return zeroizeUngatedWipeAbandon(configDir, configBase, archiveDir, factoryreset.ZeroizeLogInventoryFromConfig(s.store.ActiveConfig()), helperPath)
+	}
 	return zeroizeUngatedWipe(configDir, configBase, archiveDir, factoryreset.ZeroizeLogInventoryFromConfig(s.store.ActiveConfig()), helperPath)
 }
 
@@ -822,23 +838,31 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		schedulePowerAction("poweroff")
 		return &pb.SystemActionResponse{Message: "System powering off NOW!"}, nil
 
-	case "zeroize":
-		slog.Warn("system zeroize requested via gRPC")
-		// Journal BEFORE the wipe: the fsynced record is durable on disk
-		// before any config file is removed, so an interrupted wipe still
-		// leaves an attributable trail and a remote syslog collector keeps the
-		// cross-wipe record (#4108 F8). The wipe itself now removes
-		// .config.journal (a completed factory reset must not hand its audit
-		// log to the next tenant — #4576), superseding the earlier
-		// journal-survives-zeroize belt-and-braces.
-		s.logSystemAction("zeroize", ctx)
+	case "zeroize", "zeroize-abandon-published-records":
+		abandonDDNS := req.Action == "zeroize-abandon-published-records"
+		if abandonDDNS {
+			slog.Warn("system zeroize (abandon-published-records) requested via gRPC")
+			// Journal BEFORE the wipe (#4108 F8, #19369): record the explicit
+			// local-only override distinctly from default zeroize.
+			s.logSystemAction("zeroize abandon-published-records", ctx)
+		} else {
+			slog.Warn("system zeroize requested via gRPC")
+			// Journal BEFORE the wipe: the fsynced record is durable on disk
+			// before any config file is removed, so an interrupted wipe still
+			// leaves an attributable trail and a remote syslog collector keeps the
+			// cross-wipe record (#4108 F8). The wipe itself now removes
+			// .config.journal (a completed factory reset must not hand its audit
+			// log to the next tenant — #4576), superseding the earlier
+			// journal-survives-zeroize belt-and-braces.
+			s.logSystemAction("zeroize", ctx)
+		}
 		// Run the wipe through the daemon apply gate (#5281): ZeroizeFn takes the
 		// same apply semaphore commit/sync serialize on and enters a terminal
 		// reset generation BEFORE erasing, so a concurrent in-flight apply is
 		// drained and no later commit / HA-sync / reconcile re-creates the erased
 		// .configdb SSOT or re-renders the wiped secrets. The pre-#5281 handler
 		// called performZeroizeWipe directly with no lifecycle coordination.
-		if err := s.runZeroize(ctx); err != nil {
+		if err := s.runZeroize(ctx, abandonDDNS); err != nil {
 			// FAIL-CLOSED: a partial wipe may leave prior-tenant config/secrets
 			// on disk (#4576). Surface it instead of reporting a clean factory
 			// reset — the operator must know the erasure did not fully complete
@@ -861,6 +885,9 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		// reset generation, so nothing re-renders in the interim. The reboot
 		// completes the factory reset.
 		scheduleStopDaemon()
+		if abandonDDNS {
+			return &pb.SystemActionResponse{Message: "System zeroized (published dynamic-DNS records were abandoned locally without remote withdrawal). Configuration and firewall logs covered by the active configuration were erased; remote collectors and journald are outside this wipe. Reboot to complete factory reset."}, nil
+		}
 		return &pb.SystemActionResponse{Message: "System zeroized. Configuration and firewall logs covered by the active configuration were erased; remote collectors and journald are outside this wipe. Reboot to complete factory reset."}, nil
 
 	case "rescue-save", "rescue-delete":

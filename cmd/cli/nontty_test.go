@@ -44,6 +44,7 @@ type fakeBpfrxClient struct {
 
 	enterConfigureCalls int
 	systemActionCalls   int
+	lastSystemAction    string
 
 	// ShowText recorder (#1434 Increment 1 topic-mapping coverage;
 	// #3547 adds the filter to cover the security-log selector wiring).
@@ -143,9 +144,12 @@ func (f *fakeBpfrxClient) EnterConfigure(
 }
 
 func (f *fakeBpfrxClient) SystemAction(
-	_ context.Context, _ *pb.SystemActionRequest, _ ...grpc.CallOption,
+	_ context.Context, in *pb.SystemActionRequest, _ ...grpc.CallOption,
 ) (*pb.SystemActionResponse, error) {
 	f.systemActionCalls++
+	if in != nil {
+		f.lastSystemAction = in.Action
+	}
 	return &pb.SystemActionResponse{Message: "ok"}, nil
 }
 

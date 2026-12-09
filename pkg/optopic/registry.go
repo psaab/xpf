@@ -199,6 +199,7 @@ var systemActionEntries = []Entry{
 	{Key: "rescue-delete", Permission: config.PermControl, Command: "request system configuration rescue delete", FabricAllowed: false},
 	{Key: "rescue-save", Permission: config.PermControl, Command: "request system configuration rescue save", FabricAllowed: false},
 	{Key: "zeroize", Permission: config.PermMaint, Command: "request system zeroize", FabricAllowed: false},
+	{Key: "zeroize-abandon-published-records", Permission: config.PermMaint, Command: "request system zeroize abandon-published-records", FabricAllowed: false},
 }
 
 // Prefix-priced SystemAction families: verbs the handler resolves in its

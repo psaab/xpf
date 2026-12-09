@@ -90,16 +90,28 @@ func (c *CLI) handleRequestSystem(args []string) error {
 		return consolePowerAction("poweroff")
 
 	case "zeroize":
-		if len(args) > 1 {
-			return fmt.Errorf("request system zeroize does not accept arguments (%q)", strings.Join(args[1:], " "))
+		abandonDDNS := false
+		if len(args) == 2 && args[1] == "abandon-published-records" {
+			abandonDDNS = true
+		} else if len(args) > 1 {
+			return fmt.Errorf("request system zeroize accepts only optional 'abandon-published-records' (%q)", strings.Join(args[1:], " "))
 		}
-		fmt.Println("WARNING: This will erase all configuration and return to factory defaults.")
-		fmt.Print("Zeroize the system? [yes,no] (no) ")
+		if abandonDDNS {
+			fmt.Println("WARNING: This will erase all configuration, return to factory defaults, and abandon any locally tracked dynamic-DNS records without withdrawing them from remote providers.")
+			fmt.Print("Zeroize the system and abandon published DNS records? [yes,no] (no) ")
+		} else {
+			fmt.Println("WARNING: This will erase all configuration and return to factory defaults.")
+			fmt.Print("Zeroize the system? [yes,no] (no) ")
+		}
 		if !c.confirmSystemAction() {
 			fmt.Println("Zeroize cancelled")
 			return nil
 		}
-		c.logSystemAction("zeroize")
+		if abandonDDNS {
+			c.logSystemAction("zeroize abandon-published-records")
+		} else {
+			c.logSystemAction("zeroize")
+		}
 
 		// #5890: run the FULL factory-reset wipe by delegating to the shared
 		// factoryreset.PerformZeroizeWipe primitive (see performConsoleZeroize). The
@@ -108,11 +120,15 @@ func (c *CLI) handleRequestSystem(args []string) error {
 		// and provisioned login accounts (shadow/authorized_keys/sudoers.d/xpf-*)
 		// on disk — secret residue that let a re-tenanted device recover the prior
 		// tenant's HTTPS key, routing-auth/IKE PSKs, and interactive login.
-		if err := c.performConsoleZeroize(); err != nil {
+		if err := c.performConsoleZeroizeWithOptions(abandonDDNS); err != nil {
 			return err
 		}
 
-		fmt.Println("System zeroized. Configuration and firewall logs covered by the active configuration were erased; remote collectors and journald are outside this wipe.")
+		if abandonDDNS {
+			fmt.Println("System zeroized (published dynamic-DNS records were abandoned locally without remote withdrawal). Configuration and firewall logs covered by the active configuration were erased; remote collectors and journald are outside this wipe.")
+		} else {
+			fmt.Println("System zeroized. Configuration and firewall logs covered by the active configuration were erased; remote collectors and journald are outside this wipe.")
+		}
 		fmt.Println("Reboot to complete factory reset.")
 		return nil
 
@@ -181,11 +197,19 @@ type zeroizeLogInventory = factoryreset.LogInventory
 
 var zeroizeFullWipe = factoryreset.PerformZeroizeWipeUngated
 
+// zeroizeFullWipeAbandon is the local-only DDNS-abandon ungated wipe seam
+// (#19369).
+var zeroizeFullWipeAbandon = factoryreset.PerformZeroizeWipeUngatedAbandonDDNS
+
 // zeroizeFullWipePending is the gated-path wipe seam: records a PENDING
 // handoff (with the pre-wipe helper path) instead of completing, so the
 // daemon's post-verification flips the flag clean only after it passes
 // (#10769 d05-F6). Defaults to the pending gRPC primitive.
 var zeroizeFullWipePending = factoryreset.PerformZeroizeWipePending
+
+// zeroizeFullWipePendingAbandon is the local-only DDNS-abandon gated wipe seam
+// (#19369).
+var zeroizeFullWipePendingAbandon = factoryreset.PerformZeroizeWipePendingAbandonDDNS
 
 // cliZeroizeArchiveDir returns the archive directory the CONSOLE zeroize path
 // erases (#15729). Like the gRPC path (#7173), it hands the wipe the store's
@@ -238,6 +262,10 @@ var zeroizeStopDaemon = func() error {
 // DIRECTLY (ungated), so a concurrent writer could re-create just-erased state
 // while the console reported a clean reset — the security bug this closes.
 func (c *CLI) performConsoleZeroize() error {
+	return c.performConsoleZeroizeWithOptions(false)
+}
+
+func (c *CLI) performConsoleZeroizeWithOptions(abandonDDNS bool) error {
 	configDir, configBase, err := c.zeroizeConfigRoot()
 	if err != nil {
 		return err
@@ -258,7 +286,13 @@ func (c *CLI) performConsoleZeroize() error {
 		logInventory := factoryreset.ZeroizeLogInventoryFromConfig(c.store.ActiveConfig())
 		helperPath := dpuserspace.StateFilePathForConfig(c.store.ActiveConfig())
 		if c.factoryResetFn != nil {
+			if abandonDDNS {
+				return zeroizeFullWipePendingAbandon(configDir, configBase, c.cliZeroizeArchiveDir(), logInventory, helperPath)
+			}
 			return zeroizeFullWipePending(configDir, configBase, c.cliZeroizeArchiveDir(), logInventory, helperPath)
+		}
+		if abandonDDNS {
+			return zeroizeFullWipeAbandon(configDir, configBase, c.cliZeroizeArchiveDir(), logInventory, helperPath)
 		}
 		return zeroizeFullWipe(configDir, configBase, c.cliZeroizeArchiveDir(), logInventory, helperPath)
 	}
@@ -271,7 +305,11 @@ func (c *CLI) performConsoleZeroize() error {
 	// the daemon is stopped ONLY on a fully-successful reset.
 	run := wipe
 	if c.factoryResetFn != nil {
-		run = func() error { return c.factoryResetFn(context.Background(), wipe) }
+		ctx := context.Background()
+		if abandonDDNS {
+			ctx = factoryreset.WithAbandonPublishedRecords(ctx)
+		}
+		run = func() error { return c.factoryResetFn(ctx, wipe) }
 	}
 	if err := run(); err != nil {
 		return fmt.Errorf("zeroize: factory reset did not fully complete: %w", err)

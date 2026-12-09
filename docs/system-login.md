@@ -1503,7 +1503,7 @@ pre-execution fsync (an *interrupted* wipe still leaves the record on disk) plus
 any remote syslog collector. See the configstore README "Audit journal" section
 for the record format.
 
-**Factory-reset erasure (#4576).** `zeroize` erases the xpf configuration
+**Factory-reset erasure (#4576) and DDNS local-only exit (#19369).** `zeroize` erases the xpf configuration
 **state** so the prior tenant's committed config + secrets are not reloaded on
 the next boot (RMA / resale / re-tenant). The wipe removes the `.configdb` SSOT
 (`active.json`, `candidate.json`, `rollback.N.json`) and **`master.key` first**
@@ -1517,6 +1517,25 @@ the top-level `.conf` files (live config + `rescue.conf`), `.config.journal`
 absence by `generateSelfSignedCertAt` on the next boot). A wipe that cannot
 fully erase this state returns an error rather than reporting a clean factory
 reset.
+
+By default, `request system zeroize` still **fails closed** if any locally
+tracked dynamic-DNS ownership record cannot be wire-withdrawn (unreachable or
+revoked provider, removed or re-pointed provider orphan, `generic` backend
+without a delete verb, or a degraded/corrupt ownership store), leaving config
+and provider credentials intact for retry and naming the in-band local-only
+override in the refusal error. When remote withdrawal is impossible (for
+example an off-network/RMA appliance, revoked credentials, migrated/removed
+provider, `generic` backend, or degraded store), a `super-user` (`PermMaint`)
+operator can explicitly run **`request system zeroize
+abandon-published-records`** (on console, remote CLI, or gRPC `SystemAction`
+`"zeroize-abandon-published-records"` — denied to `operator`, denied on the
+fabric listener, and governed by `deny-commands "request system zeroize"`).
+The override prompts with an explicit abandonment warning, journals
+`"zeroize abandon-published-records"` before erasing, logs each abandoned
+record's FQDN/type/address/provider without credentials, skips remote wire
+withdrawal under the daemon's reset fence, erases both DDNS ownership stores
+plus `.degraded` / `.corrupt-*` / crash-temp residue (still failing closed on
+symlinks or hardlinks), and completes the full factory reset.
 
 **Config-root scope guard (#5684).** The wipe target is the daemon's configured
 config root — `filepath.Dir(store.ConfigPath())`, the directory of the `-config`

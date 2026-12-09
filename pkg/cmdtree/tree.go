@@ -1372,7 +1372,9 @@ var OperationalTree = map[string]*Node{
 			"reboot":    {Desc: "Reboot the system"},
 			"halt":      {Desc: "Halt the system"},
 			"power-off": {Desc: "Power off the system"},
-			"zeroize":   {Desc: "Factory reset (erase all config)"},
+			"zeroize": {Desc: "Factory reset (erase all config)", Options: true, Children: map[string]*Node{
+				"abandon-published-records": {Desc: "Factory reset locally without withdrawing published dynamic-DNS records"},
+			}},
 			"configuration": {Desc: "Manage configuration", Children: map[string]*Node{
 				"rescue": {Desc: "Rescue configuration", Children: map[string]*Node{
 					"save":   {Desc: "Save rescue configuration"},
