@@ -667,7 +667,24 @@ func (s *Server) eventsHandler(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid zone filter: "+zoneStr)
 			return
 		}
-		filter.Zone = z
+		if z != 0 {
+			var cfg *config.Config
+			if s.store != nil {
+				cfg = s.store.ActiveConfig()
+			}
+			var zoneIDs map[string]uint32
+			if cr := s.applyResult(); cr != nil {
+				zoneIDs = cr.ZoneIDs
+			}
+			zr := config.ResolveSessionZoneFilter(z, zoneIDs, cfg)
+			if !zr.Valid {
+				writeError(w, http.StatusBadRequest, "invalid zone filter: "+zoneStr)
+				return
+			}
+			filter.Zone = zr.WireID
+			filter.ZoneName = zr.ZoneName
+			filter.ZoneAmbiguous16 = zr.Ambiguous16
+		}
 		filter.HasZone = true
 	}
 
@@ -685,22 +702,22 @@ func (s *Server) eventsHandler(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, result)
 }
 
-// parseEventZoneFilter parses a security-event zone filter value. It accepts a
-// 1-based numeric zone ID (0..65535) and the case-insensitive word sentinels
-// "unknown"/"none" as aliases for zone 0, the unassigned/pre-classification
-// zone (#3338). It returns (0,false) for a malformed or out-of-range value so
-// the caller fails closed with HTTP 400 rather than silently widening the query
-// (mirrors queryUint16Strict's fail-closed contract).
-func parseEventZoneFilter(s string) (uint16, bool) {
+// parseEventZoneFilter parses a security-event zone filter token. It accepts
+// "0" and the case-insensitive word sentinels "unknown"/"none" as aliases for
+// zone 0 (the unassigned/pre-classification zone, #3338), and any uint32
+// numeric zone ID (#16557, #19351). Callers validate non-zero IDs against
+// surviving zones via config.ResolveSessionZoneFilter (or argforms.EventsForms
+// on the authz gate) and fail closed on unknown >65535 values.
+func parseEventZoneFilter(s string) (uint32, bool) {
 	switch strings.ToLower(s) {
 	case "unknown", "none":
 		return 0, true
 	}
-	n, err := strconv.ParseUint(s, 10, 16)
+	n, err := strconv.ParseUint(s, 10, 32)
 	if err != nil {
 		return 0, false
 	}
-	return uint16(n), true
+	return uint32(n), true
 }
 
 // hostInboundToREST projects the shared host-inbound-traffic classifier verdict

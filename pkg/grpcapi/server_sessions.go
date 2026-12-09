@@ -474,23 +474,25 @@ func (s *Server) setSessionsNodeID(resp *pb.GetSessionsResponse) {
 
 // sessionFilter holds pre-computed filter state for session iteration.
 type sessionFilter struct {
-	zoneFilter   uint16
-	proto        uint8
-	hasProto     bool
-	srcNet       *net.IPNet
-	dstNet       *net.IPNet
-	srcPort      uint16
-	dstPort      uint16
-	natOnly      bool
-	appFilter    string
-	ifaceFilter  string
-	snatPool     string       // source-nat-pool filter: pool name ("" = off)
-	snatPoolNets []*net.IPNet // resolved pool address set
-	snatPoolOK   bool         // pool name resolved to a configured source pool
-	inputErr     error        // invalid filter input (bad prefix/port) — must fail the RPC
-	cfg          *config.Config
-	appFallback  *appid.FallbackIndex
-	zoneNames    map[uint16]string
+	zoneFilter       uint32   // full u32 StableZoneID (0 = wildcard; #19351)
+	zoneAmbiguous16  bool     // low-16 collision with another surviving zone or wireID == 0
+	zoneTargetIfaces []string // bound interfaces of exact target zone for low-16 disambiguation
+	proto            uint8
+	hasProto         bool
+	srcNet           *net.IPNet
+	dstNet           *net.IPNet
+	srcPort          uint16
+	dstPort          uint16
+	natOnly          bool
+	appFilter        string
+	ifaceFilter      string
+	snatPool         string       // source-nat-pool filter: pool name ("" = off)
+	snatPoolNets     []*net.IPNet // resolved pool address set
+	snatPoolOK       bool         // pool name resolved to a configured source pool
+	inputErr         error        // invalid filter input (bad prefix/port) — must fail the RPC
+	cfg              *config.Config
+	appFallback      *appid.FallbackIndex
+	zoneNames        map[uint16]string
 	// zoneIfaces holds EVERY interface bound to a zone, not just the first
 	// (#6960). The single-value form was the pre-#4792 approximation: a
 	// session ingressing (or, via the egress zone fallback, egressing) on
@@ -549,9 +551,8 @@ func (f *sessionFilter) validate() error {
 // (#3393 closed the last gap, ipv6=41) and remains the stable filter seam.
 func (s *Server) buildSessionFilter(req *pb.GetSessionsRequest) *sessionFilter {
 	f := &sessionFilter{
-		zoneFilter: uint16(req.Zone),
-		srcPort:    uint16(req.SourcePort),
-		dstPort:    uint16(req.DestinationPort),
+		srcPort: uint16(req.SourcePort),
+		dstPort: uint16(req.DestinationPort),
 		// NOTE: every invalid-input branch below must set f.inputErr
 		// instead of silently zeroing the predicate. The clear path
 		// shares this matcher: a request like source_port=65536 or
@@ -577,14 +578,30 @@ func (s *Server) buildSessionFilter(req *pb.GetSessionsRequest) *sessionFilter {
 		f.proto, protoOK = appid.ParseProtocolFilterToken(req.Protocol)
 		f.hasProto = protoOK
 	}
-	f.hasFilters = f.zoneFilter != 0 || f.hasProto || req.SourcePrefix != "" ||
+	cr := s.applyResult()
+	var zoneIDs map[string]uint32
+	if cr != nil {
+		zoneIDs = cr.ZoneIDs
+	}
+	if req.Zone != 0 {
+		// #19351: StableZoneID was widened to u32 in #16557, so real zones
+		// exceed 65535. Validate full u32 IDs against surviving zones while
+		// still rejecting unknown >65535 values and guarding low-16 collisions
+		// and low-16==0 against wildcard/cross-zone matching.
+		zr := config.ResolveSessionZoneFilter(req.Zone, zoneIDs, f.cfg)
+		if !zr.Valid {
+			f.setInputErr(status.Errorf(codes.InvalidArgument, "invalid zone id %d", req.Zone))
+		} else {
+			f.zoneFilter = zr.FullID
+			f.zoneAmbiguous16 = zr.Ambiguous16
+			f.zoneTargetIfaces = zr.TargetIfaces
+		}
+	}
+	f.hasFilters = req.Zone != 0 || f.hasProto || req.SourcePrefix != "" ||
 		req.DestinationPrefix != "" || f.srcPort != 0 || f.dstPort != 0 ||
 		f.natOnly || f.appFilter != "" || f.ifaceFilter != "" || f.snatPool != ""
 	if f.snatPool != "" && f.cfg != nil {
 		f.snatPoolNets, f.snatPoolOK = config.SourceNATPoolNets(&f.cfg.Security.NAT, f.snatPool)
-	}
-	if req.Zone > 65535 {
-		f.setInputErr(status.Errorf(codes.InvalidArgument, "invalid zone id %d", req.Zone))
 	}
 	if req.SourcePort > 65535 {
 		f.setInputErr(status.Errorf(codes.InvalidArgument, "invalid source port %d", req.SourcePort))
@@ -613,7 +630,6 @@ func (s *Server) buildSessionFilter(req *pb.GetSessionsRequest) *sessionFilter {
 	}
 
 	// Build zone/policy/app name maps.
-	cr := s.applyResult()
 	if cr != nil {
 		f.zoneNames = survivorZoneNames16(cr.ZoneIDs, f.cfg)
 		f.policyNames = cr.PolicyNames
@@ -676,11 +692,40 @@ func buildSessionIfaceNames(cfg *config.Config, lookupIfindex func(string) (int,
 	return buildSessionTable(cfg, lookupIfindex).Names
 }
 
+func (f *sessionFilter) matchZone(inZone, outZone uint16, inIfindex uint32, inVlan uint16, fibIfindex uint32, fibVlan uint16) bool {
+	if f.zoneFilter == 0 {
+		return true
+	}
+	wireID := uint16(f.zoneFilter)
+	if !f.zoneAmbiguous16 && wireID != 0 {
+		return inZone == wireID || outZone == wireID
+	}
+	// #19351: low-16 collision between two surviving zones or wireID == 0.
+	// Require corroborated interface ownership in the target zone; fail closed
+	// otherwise so colliding zones never cross-match or cross-clear.
+	if len(f.zoneTargetIfaces) == 0 {
+		return false
+	}
+	if inZone == wireID && inIfindex != 0 {
+		if ifName := f.egressIfaces[sessionEgressKey{Ifindex: inIfindex, VlanID: inVlan}]; ifName != "" &&
+			config.ZoneMemberMatchesSessionIface(f.zoneTargetIfaces, ifName) {
+			return true
+		}
+	}
+	if outZone == wireID && fibIfindex != 0 {
+		if ifName := f.egressIfaces[sessionEgressKey{Ifindex: fibIfindex, VlanID: fibVlan}]; ifName != "" &&
+			config.ZoneMemberMatchesSessionIface(f.zoneTargetIfaces, ifName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *sessionFilter) matchV4(key dataplane.SessionKey, val dataplane.SessionValue) bool {
 	if val.IsReverse != 0 {
 		return false
 	}
-	if f.zoneFilter != 0 && val.IngressZone != f.zoneFilter && val.EgressZone != f.zoneFilter {
+	if !f.matchZone(val.IngressZone, val.EgressZone, val.IngressIfindex, val.IngressVlanID, val.FibIfindex, val.FibVlanID) {
 		return false
 	}
 	if !appid.ProtoFilterMatches(key.Protocol, f.proto, f.hasProto) {
@@ -725,7 +770,7 @@ func (f *sessionFilter) matchV6(key dataplane.SessionKeyV6, val dataplane.Sessio
 	if val.IsReverse != 0 {
 		return false
 	}
-	if f.zoneFilter != 0 && val.IngressZone != f.zoneFilter && val.EgressZone != f.zoneFilter {
+	if !f.matchZone(val.IngressZone, val.EgressZone, val.IngressIfindex, val.IngressVlanID, val.FibIfindex, val.FibVlanID) {
 		return false
 	}
 	if !appid.ProtoFilterMatches(key.Protocol, f.proto, f.hasProto) {

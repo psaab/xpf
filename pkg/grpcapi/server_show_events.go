@@ -18,14 +18,32 @@ func (s *Server) GetEvents(_ context.Context, req *pb.GetEventsRequest) (*pb.Get
 		return &pb.GetEventsResponse{}, nil
 	}
 
-	// Zone IDs are uint16 internally; the request value is uint32. A value
-	// above 65535 used to be narrowed by an unchecked uint16() cast, which
-	// silently WRAPS (65536 -> 0 = no filter, 65537 -> zone 1) and returns
-	// the wrong events or hides the intended ones. Reject out-of-range input
-	// up front, matching the sessions path (buildSessionFilter) and the REST
-	// events guard (queryUint16Strict) which both fail-closed (#3334).
-	if req.Zone > 65535 {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid zone id %d", req.Zone)
+	var cfg *config.Config
+	if s.store != nil {
+		cfg = s.store.ActiveConfig()
+	}
+	cr := s.applyResult()
+	var zoneIDs map[string]uint32
+	if cr != nil {
+		zoneIDs = cr.ZoneIDs
+	}
+
+	// #19351: StableZoneID was widened to u32 in #16557, while event records
+	// still carry low-16 wire IDs alongside resolved zone names. Validate full
+	// u32 IDs against surviving zones via ResolveSessionZoneFilter while still
+	// rejecting unknown >65535 IDs (65536/65537/reserved) fail-closed (#3334).
+	filter := logging.EventFilter{
+		HasZone: req.GetHasZone() || req.Zone != 0,
+		Action:  req.Action,
+	}
+	if req.Zone != 0 {
+		zr := config.ResolveSessionZoneFilter(req.Zone, zoneIDs, cfg)
+		if !zr.Valid {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid zone id %d", req.Zone)
+		}
+		filter.Zone = zr.WireID
+		filter.ZoneName = zr.ZoneName
+		filter.ZoneAmbiguous16 = zr.Ambiguous16
 	}
 
 	limit := int(req.Limit)
@@ -50,11 +68,6 @@ func (s *Server) GetEvents(_ context.Context, req *pb.GetEventsRequest) (*pb.Get
 	// name — "6"/"58"/"50"/"icmp6" and typos all silently matched
 	// nothing. An absent protocol stays "no filter"; the deliberate "0"
 	// (HOPOPT) resolves and stays selectable via HasProtocol.
-	filter := logging.EventFilter{
-		Zone:    uint16(req.Zone),
-		HasZone: req.GetHasZone() || req.Zone != 0,
-		Action:  req.Action,
-	}
 	if req.Protocol != "" {
 		num, ok := logging.ResolveEventProtocol(req.Protocol)
 		if !ok {
@@ -79,12 +92,8 @@ func (s *Server) GetEvents(_ context.Context, req *pb.GetEventsRequest) (*pb.Get
 	// (#3075) must NOT retroactively rewrite an old event's zone name from the
 	// live config. Prefer the stored name; only consult this map when the
 	// record carries no resolved name.
-	var cfg *config.Config
-	if s.store != nil {
-		cfg = s.store.ActiveConfig()
-	}
 	evZoneNames := make(map[uint16]string)
-	if cr := s.applyResult(); cr != nil {
+	if cr != nil {
 		evZoneNames = survivorZoneNames16(cr.ZoneIDs, cfg)
 	}
 	zoneName := func(stored string, id uint16) string {

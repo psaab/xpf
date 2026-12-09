@@ -481,11 +481,10 @@ func printSessionSummaryBlock(resp *pb.GetSessionSummaryResponse) {
 // it replaces. An unresolvable name is therefore an ERROR, mirroring the
 // server's own `zone %q not found` (server_sessions.go).
 //
-// ZoneInfo.Id is populated from the same cr.ZoneIDs space GetSessions filters
-// on, and config.StableZoneID is uint16-bounded to [1, 65533], so the
-// server's `req.Zone > 65535` reject can never trip on a real zone id. An id of
-// 0 in the response means the daemon has no apply result yet — indistinguishable
-// on the wire from the wildcard, so it is refused rather than sent.
+// ZoneInfo.Id is populated from the same u32 cr.ZoneIDs space GetSessions
+// filters on (#16557, #19351). An id of 0 in the response means the daemon has
+// no apply result yet — indistinguishable on the wire from the wildcard, so it
+// is refused rather than sent.
 //
 // A NUMERIC token is accepted only when no zone bears that NAME, so a zone
 // literally named "5" keeps precedence over id 5 and existing numeric scripts

@@ -773,15 +773,16 @@ func (c *CLI) showFlowSession(args []string) error {
 				displayPair := zp
 				if f.zoneName != "" && f.cfg != nil &&
 					config.ZoneQuarantineExcludedReason(f.zoneName, f.cfg) != "" {
-					survivor := zoneNames[f.zoneID]
-					if survivor != "" {
+					wireZoneID := uint16(f.zoneID)
+					expectedSurvivor := config.CollisionSurvivorForConfig(f.cfg, f.zoneName)
+					if expectedSurvivor != "" {
 						parts := strings.SplitN(zp, "->", 2)
 						if len(parts) == 2 {
-							if parts[0] == survivor {
-								parts[0] = f.zoneDisplay(f.zoneID, parts[0])
+							if parts[0] == expectedSurvivor || (wireZoneID == 0 && parts[0] == "zone-0") {
+								parts[0] = f.zoneDisplay(wireZoneID, parts[0])
 							}
-							if parts[1] == survivor {
-								parts[1] = f.zoneDisplay(f.zoneID, parts[1])
+							if parts[1] == expectedSurvivor || (wireZoneID == 0 && parts[1] == "zone-0") {
+								parts[1] = f.zoneDisplay(wireZoneID, parts[1])
 							}
 							displayPair = parts[0] + "->" + parts[1]
 						}
@@ -961,6 +962,12 @@ func (c *CLI) showTopTalkers(f sessionFilter) error {
 	zoneNames := make(map[uint16]string)
 	if cr := c.applyResult(); cr != nil {
 		zoneNames = survivorZoneNames16(cr.ZoneIDs, f.cfg)
+	}
+	// #19351: populate interface maps once before iteration when the filter
+	// needs interface corroboration (colliding low-16 / low-16==0 zone or
+	// explicit interface filter), preserving zero per-session allocations (#8597).
+	if f.zoneAmbiguous16 || f.iface != "" {
+		f.populateIfaceMaps(c)
 	}
 	now := monotonicSeconds()
 	collector := newTopTalkerCollector(topTalkerLimit)

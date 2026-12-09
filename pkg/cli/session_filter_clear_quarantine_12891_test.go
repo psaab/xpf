@@ -33,7 +33,7 @@ func TestClearByQuarantinedZoneNameRejected12891(t *testing.T) {
 	if err := survivor.validate(); err != nil {
 		t.Fatalf("clear by survivor zone zzq17760 must pass, got %v", err)
 	}
-	if survivor.zoneID != uint16(result.ZoneIDs["zzq17760"]) {
-		t.Fatalf("survivor zoneID = %d, want %d (low 16 bits of the u32 id, #16557)", survivor.zoneID, uint16(result.ZoneIDs["zzq17760"]))
+	if survivor.zoneID != result.ZoneIDs["zzq17760"] {
+		t.Fatalf("survivor zoneID = %d, want %d (full u32 id, #19351)", survivor.zoneID, result.ZoneIDs["zzq17760"])
 	}
 }

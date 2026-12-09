@@ -411,9 +411,11 @@ func (eb *EventBuffer) unsubscribe(sub *Subscription) {
 // selectable filter value. With the old `Zone==0 means no filter` sentinel
 // they were silently invisible to any zone-filtered query.
 type EventFilter struct {
-	Zone     uint16 // zone ID to match against InZone/OutZone; gated by HasZone
-	HasZone  bool   // true if Zone is an active filter (0 = the unknown zone)
-	Protocol string // raw operator token, retained for diagnostics; the
+	Zone            uint16 // zone ID to match against InZone/OutZone; gated by HasZone
+	ZoneName        string // surviving zone name for low-16 collision / low-16==0 disambiguation (#19351)
+	ZoneAmbiguous16 bool   // true when Zone shares low 16 bits with another surviving zone or wireID == 0
+	HasZone         bool   // true if Zone is an active filter (0 = the unknown zone)
+	Protocol        string // raw operator token, retained for diagnostics; the
 	// matcher keys on ProtocolNum/HasProtocol when the token resolved
 	// (#16688). Direct construction with only this field still resolves
 	// through the same table in matches (see below).
@@ -428,8 +430,22 @@ func (f EventFilter) IsEmpty() bool {
 }
 
 func (f EventFilter) matches(rec *EventRecord) bool {
-	if f.HasZone && rec.InZone != f.Zone && rec.OutZone != f.Zone {
-		return false
+	if f.HasZone {
+		if f.ZoneAmbiguous16 {
+			// #19351: low-16 collision between two surviving zones or wireID == 0.
+			// Require the record's resolved zone name to match ZoneName; fail
+			// closed on unlabelled records so colliding zones never cross-match.
+			if f.ZoneName == "" {
+				return false
+			}
+			inMatch := rec.InZone == f.Zone && rec.InZoneName == f.ZoneName
+			outMatch := rec.OutZone == f.Zone && rec.OutZoneName == f.ZoneName
+			if !inMatch && !outMatch {
+				return false
+			}
+		} else if rec.InZone != f.Zone && rec.OutZone != f.Zone {
+			return false
+		}
 	}
 	// Protocol: compare resolved NUMBERS, not the rendered name (#16688).
 	// The rendered name (TCP/ICMPv6/ESP) never equals a numeric token

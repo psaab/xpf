@@ -41,7 +41,7 @@ func TestSessionFilterQuarantineSurvivor10530(t *testing.T) {
 			t.Fatalf("iteration %d survivor interfaces = %v, want only if-survivor", i, filter.zoneIfaces[uint16(id)])
 		}
 		filter.zoneName = "zzq8100"
-		filter.zoneID = uint16(id)
+		filter.zoneID = id
 		if got := filter.zoneDisplay(uint16(id), "zzq17760"); got != "zzq17760 "+config.ZoneQuarantineReferenceQualifier {
 			t.Fatalf("iteration %d quarantined display = %q, want reference-qualified name", i, got)
 		}
@@ -49,7 +49,7 @@ func TestSessionFilterQuarantineSurvivor10530(t *testing.T) {
 	ordinary := &sessionFilter{
 		cfg:      cfg,
 		zoneName: "trust",
-		zoneID:   uint16(result.ZoneIDs["trust"]),
+		zoneID:   result.ZoneIDs["trust"],
 	}
 	ordinary.populateIfaceMaps(c)
 	if got := ordinary.zoneIfaces[uint16(result.ZoneIDs["trust"])]; len(got) != 1 || got[0] != "if-trust" {

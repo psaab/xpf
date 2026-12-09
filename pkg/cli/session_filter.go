@@ -21,23 +21,25 @@ import (
 
 // sessionFilter holds parsed filter criteria for session display.
 type sessionFilter struct {
-	zoneID      uint16 // 0 = any
-	zoneName    string // zone filter as typed (for peer forwarding)
-	proto       uint8  // parsed protocol value
-	hasProto    bool   // protocol filter is present, including protocol 0
-	srcNet      *net.IPNet
-	dstNet      *net.IPNet
-	srcPort     uint16         // 0 = any (host byte order; keys are network order)
-	dstPort     uint16         // 0 = any (host byte order; keys are network order)
-	natOnly     bool           // show only NAT sessions
-	iface       string         // ingress/egress interface name filter
-	summary     bool           // only show count
-	brief       bool           // compact tabular view
-	appName     string         // application name filter
-	sortBy      string         // "bytes" or "packets" for top-talkers
-	cfg         *config.Config // for application resolution
-	appNames    map[config.AssignedAppID]string
-	appFallback *appid.FallbackIndex
+	zoneID           uint32   // 0 = any; full u32 StableZoneID (#19351)
+	zoneAmbiguous16  bool     // low-16 collision with another surviving zone or wireID == 0
+	zoneTargetIfaces []string // bound interfaces of exact target zone for low-16 disambiguation
+	zoneName         string   // zone filter as typed (for peer forwarding)
+	proto            uint8    // parsed protocol value
+	hasProto         bool     // protocol filter is present, including protocol 0
+	srcNet           *net.IPNet
+	dstNet           *net.IPNet
+	srcPort          uint16         // 0 = any (host byte order; keys are network order)
+	dstPort          uint16         // 0 = any (host byte order; keys are network order)
+	natOnly          bool           // show only NAT sessions
+	iface            string         // ingress/egress interface name filter
+	summary          bool           // only show count
+	brief            bool           // compact tabular view
+	appName          string         // application name filter
+	sortBy           string         // "bytes" or "packets" for top-talkers
+	cfg              *config.Config // for application resolution
+	appNames         map[config.AssignedAppID]string
+	appFallback      *appid.FallbackIndex
 
 	// parseErr records an operator-input error detected while
 	// parsing filter tokens (unknown protocol, missing value,
@@ -170,15 +172,27 @@ func (c *CLI) parseSessionFilterMode(args []string, clearMode bool) sessionFilte
 				// #12891: on the CLEAR path, a quarantined (ID-collision
 				// loser) name would resolve to the survivor's ID and
 				// clear its sessions; leave zoneID 0 so validate()
-				// rejects it as not found. Show paths keep resolving
-				// (display qualifies the name, #10530).
-				if !clearMode || f.cfg == nil || config.ZoneQuarantineExcludedReason(v, f.cfg) == "" {
+				// rejects it as not found. On the SHOW path, keep
+				// resolving collision losers (display qualifies the
+				// survivor, #10530), but reject poisoned/reserved zones
+				// that have NO colliding survivor uniformly whether
+				// their ID is <= 65535 or > 65535 (#19351).
+				excluded := f.cfg != nil && config.ZoneQuarantineExcludedReason(v, f.cfg) != ""
+				allowResolve := !excluded || (!clearMode && config.CollisionSurvivorForConfig(f.cfg, v) != "")
+				if allowResolve {
 					if cr != nil {
-						// #16557: session records carry the low 16
-						// bits of the u32 zone id; filter by that
-						// truncation (same key records carry).
+						// #19351: preserve the full u32 StableZoneID rather
+						// than truncating to uint16, so peer show/summary
+						// RPCs carry the exact zone ID, low-16==0 IDs do not
+						// collapse to 0, and colliding low-16 zones fail
+						// closed or disambiguate by interface identity.
 						if zid32, ok := cr.ZoneIDs[v]; ok && zid32 != 0 {
-							f.zoneID = uint16(zid32)
+							zr := config.ResolveSessionZoneFilter(zid32, cr.ZoneIDs, f.cfg)
+							if zr.Valid && (!excluded || zr.ZoneName != "") {
+								f.zoneID = zr.FullID
+								f.zoneAmbiguous16 = zr.Ambiguous16
+								f.zoneTargetIfaces = zr.TargetIfaces
+							}
 						}
 					}
 				}
@@ -307,8 +321,37 @@ func (f *sessionFilter) setParseErr(err error) {
 	}
 }
 
+func (f *sessionFilter) matchesZone(inZone, outZone uint16, inIfindex uint32, inVlan uint16, fibIfindex uint32, fibVlan uint16) bool {
+	if f.zoneID == 0 {
+		return true
+	}
+	wireID := uint16(f.zoneID)
+	if !f.zoneAmbiguous16 && wireID != 0 {
+		return inZone == wireID || outZone == wireID
+	}
+	// #19351: low-16 collision between two surviving zones or wireID == 0.
+	// Require corroborated interface ownership in the target zone; fail closed
+	// otherwise so colliding zones never cross-match or cross-clear.
+	if len(f.zoneTargetIfaces) == 0 {
+		return false
+	}
+	if inZone == wireID && inIfindex != 0 {
+		if ifName := f.ifaceNamesByKey[sessionIfaceKey{Ifindex: inIfindex, VlanID: inVlan}]; ifName != "" &&
+			config.ZoneMemberMatchesSessionIface(f.zoneTargetIfaces, ifName) {
+			return true
+		}
+	}
+	if outZone == wireID && fibIfindex != 0 {
+		if ifName := f.ifaceNamesByKey[sessionIfaceKey{Ifindex: fibIfindex, VlanID: fibVlan}]; ifName != "" &&
+			config.ZoneMemberMatchesSessionIface(f.zoneTargetIfaces, ifName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *sessionFilter) matchesV4(key dataplane.SessionKey, val dataplane.SessionValue) bool {
-	if f.zoneID != 0 && val.IngressZone != f.zoneID && val.EgressZone != f.zoneID {
+	if !f.matchesZone(val.IngressZone, val.EgressZone, val.IngressIfindex, val.IngressVlanID, val.FibIfindex, val.FibVlanID) {
 		return false
 	}
 	if f.iface != "" {
@@ -353,7 +396,7 @@ func (f *sessionFilter) matchesV4(key dataplane.SessionKey, val dataplane.Sessio
 }
 
 func (f *sessionFilter) matchesV6(key dataplane.SessionKeyV6, val dataplane.SessionValueV6) bool {
-	if f.zoneID != 0 && val.IngressZone != f.zoneID && val.EgressZone != f.zoneID {
+	if !f.matchesZone(val.IngressZone, val.EgressZone, val.IngressIfindex, val.IngressVlanID, val.FibIfindex, val.FibVlanID) {
 		return false
 	}
 	if f.iface != "" {
@@ -419,6 +462,10 @@ func (f *sessionFilter) validate() error {
 	return nil
 }
 
+// cliIfindexByName overrides net.InterfaceByName in populateIfaceMaps for unit
+// tests; nil in production.
+var cliIfindexByName func(string) (int, error)
+
 // populateIfaceMaps fills the zone→interface and {ifindex,vlan}→name
 // maps that interface matching in matchesV4/V6 depends on. The show
 // path builds these inline (it also needs zone/policy display maps);
@@ -443,13 +490,17 @@ func (f *sessionFilter) populateIfaceMaps(c *CLI) {
 		}
 	}
 	f.zoneIfaces = zoneIfaces
-	table := buildSessionTableWithLookup(f.cfg, func(name string) (int, error) {
-		iface, err := net.InterfaceByName(name)
-		if err != nil {
-			return 0, err
+	lookup := cliIfindexByName
+	if lookup == nil {
+		lookup = func(name string) (int, error) {
+			iface, err := net.InterfaceByName(name)
+			if err != nil {
+				return 0, err
+			}
+			return iface.Index, nil
 		}
-		return iface.Index, nil
-	})
+	}
+	table := buildSessionTableWithLookup(f.cfg, lookup)
 	f.ifaceNamesByKey = table.Names
 	f.ambiguousKeys = table.Ambiguous
 }
@@ -497,9 +548,29 @@ func (f *sessionFilter) narrowedAmbiguousCandidates(zoneID uint16) []string {
 // must not mistake the survivor's name for the requested quarantined config
 // member; annotate that zone column while keeping survivor-wins reverse maps
 // deterministic everywhere else.
+//
+// #19351: verify resolved against CollisionSurvivorForConfig rather than
+// qualifying any name sharing the low-16 wire ID — an unrelated low-16
+// colliding zone or raw numeric fallback ("4660") must never be misqualified,
+// while a survivor whose low 16 bits are 0 still renders its qualified name.
 func (f *sessionFilter) zoneDisplay(id uint16, resolved string) string {
-	if f != nil && f.zoneName != "" && f.zoneID == id && f.cfg != nil &&
-		config.ZoneQuarantineExcludedReason(f.zoneName, f.cfg) != "" {
+	if f == nil || f.zoneName == "" || f.zoneID == 0 || f.cfg == nil {
+		return resolved
+	}
+	if uint16(f.zoneID) != id {
+		return resolved
+	}
+	if config.ZoneQuarantineExcludedReason(f.zoneName, f.cfg) == "" {
+		return resolved
+	}
+	expectedSurvivor := config.CollisionSurvivorForConfig(f.cfg, f.zoneName)
+	if expectedSurvivor == "" {
+		return resolved
+	}
+	if uint16(f.zoneID) == 0 && id == 0 && (resolved == "" || resolved == "0" || resolved == "zone-0") {
+		return expectedSurvivor + " " + config.ZoneQuarantineReferenceQualifier
+	}
+	if resolved == expectedSurvivor {
 		return resolved + " " + config.ZoneQuarantineReferenceQualifier
 	}
 	return resolved
@@ -804,9 +875,9 @@ type sessionSelector struct {
 func (f sessionFilter) toSelector() sessionSelector {
 	var sel sessionSelector
 	if f.zoneID != 0 {
-		// Zone IDs are config-compile-derived and config is synced
-		// across the cluster, so the peer resolves the same ID.
-		sel.zone = uint32(f.zoneID)
+		// Zone IDs are config-compile-derived (u32 StableZoneID) and config is
+		// synced across the cluster, so the peer resolves the exact same ID.
+		sel.zone = f.zoneID
 	}
 	if f.hasProto {
 		sel.protocol = strings.ToUpper(protoNameFromNum(f.proto))

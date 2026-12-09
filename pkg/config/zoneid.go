@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sort"
+	"strings"
 )
 
 // ZoneIDReservedMin is the first reserved id at the top of the u32 zone
@@ -690,4 +691,203 @@ func SurvivorZoneNames16(zoneIDs map[string]uint32, cfg *Config) map[uint16]stri
 		}
 	}
 	return out
+}
+
+// SessionZoneFilterResolution describes how a 32-bit zone filter ID maps onto
+// the frozen u16 session-row zone fields (SessionValue.IngressZone/EgressZone)
+// (#19351).
+type SessionZoneFilterResolution struct {
+	// Active is true when a non-zero zone filter was requested.
+	Active bool
+	// Valid is false when a >65535 zone ID does not match any surviving zone
+	// in zoneIDs or sits in the reserved sentinel band (>= ZoneIDReservedMin).
+	Valid bool
+	// FullID is the full u32 zone ID requested.
+	FullID uint32
+	// WireID is the low 16 bits carried on session rows (uint16(FullID)).
+	WireID uint16
+	// ZoneName is the surviving zone name owning FullID when resolved by full
+	// u32 ID (empty for legacy 16-bit numeric IDs not matching a full u32 key).
+	ZoneName string
+	// Ambiguous16 is true when two or more distinct surviving zones share
+	// WireID (low 16 bits) OR when WireID == 0 (low 16 bits collide with wire
+	// "unassigned / no zone"). Callers MUST NOT match on WireID alone when
+	// Ambiguous16 is true — they must corroborate the session's recorded
+	// interface identity against TargetIfaces and fail closed otherwise.
+	Ambiguous16 bool
+	// TargetIfaces holds the interfaces exclusively bound to ZoneName (among
+	// surviving zones sharing WireID), used to disambiguate rows when
+	// Ambiguous16 is true without merging colliding zones' interface lists.
+	TargetIfaces []string
+}
+
+// ResolveSessionZoneFilter validates and resolves a u32 session zone filter ID
+// against the active surviving zone set (#19351).
+//
+//   - zoneID == 0: wildcard (no zone filter).
+//   - zoneID >= ZoneIDReservedMin: invalid (reserved sentinel band).
+//   - Exact match in SurvivorZoneNames(zoneIDs, cfg): valid for any u32 ID
+//     (including > 65535 and low-16 == 0). Ambiguous16 is set when low-16 == 0
+//     or when another surviving zone shares the same low 16 bits.
+//   - Unknown ID > 65535: invalid (fail closed — never truncate to uint16,
+//     which would silently wrap 65536 to wildcard 0 or alias another zone).
+//   - Legacy 16-bit ID in [1, 65535] not matching an exact key: valid for
+//     backward compatibility with legacy 16-bit callers/tests and pre-#19351
+//     ISSU peers; if two or more surviving zones share those low 16 bits,
+//     Ambiguous16 is set with empty TargetIfaces so matching fails closed.
+func ResolveSessionZoneFilter(zoneID uint32, zoneIDs map[string]uint32, cfg *Config) SessionZoneFilterResolution {
+	if zoneID == 0 {
+		return SessionZoneFilterResolution{Active: false, Valid: true}
+	}
+	if zoneID >= ZoneIDReservedMin {
+		return SessionZoneFilterResolution{Active: true, Valid: false, FullID: zoneID}
+	}
+
+	wireID := uint16(zoneID)
+	var survivors map[uint32]string
+	if len(zoneIDs) > 0 {
+		survivors = SurvivorZoneNames(zoneIDs, cfg)
+	}
+	low16Matches := 0
+	for id := range survivors {
+		if uint16(id) == wireID {
+			low16Matches++
+		}
+	}
+
+	if zoneName, exact := survivors[zoneID]; exact {
+		res := SessionZoneFilterResolution{
+			Active:      true,
+			Valid:       true,
+			FullID:      zoneID,
+			WireID:      wireID,
+			ZoneName:    zoneName,
+			Ambiguous16: wireID == 0 || low16Matches > 1,
+		}
+		if res.Ambiguous16 && cfg != nil && zoneName != "" {
+			if z := cfg.Security.Zones[zoneName]; z != nil && len(z.Interfaces) > 0 {
+				res.TargetIfaces = exclusiveTargetZoneIfaces(zoneName, wireID, z.Interfaces, survivors, cfg)
+			}
+		}
+		return res
+	}
+
+	if zoneID > 65535 {
+		return SessionZoneFilterResolution{Active: true, Valid: false, FullID: zoneID}
+	}
+
+	return SessionZoneFilterResolution{
+		Active:      true,
+		Valid:       true,
+		FullID:      zoneID,
+		WireID:      wireID,
+		Ambiguous16: low16Matches > 1,
+	}
+}
+
+// canonicalZoneMemberForOverlap normalizes a zone interface member ref for
+// colliding-zone overlap checks (#19351). Explicit logical units canonicalize
+// their numeric suffix while preserving unit-0 explicitly ("ge-0/0/0.010" ->
+// "ge-0/0/0.10", "ge-0/0/0.00" -> "ge-0/0/0.0") so explicit unit 0 is not
+// confused with a bare parent covering every unit. Bare parent refs (including
+// declared dotted interface names without a unit suffix) set bareParent=true.
+func canonicalZoneMemberForOverlap(cfg *Config, ref string) (canon string, bareParent bool) {
+	if cfg == nil {
+		return ref, false
+	}
+	s := cfg.SplitInterfaceUnitRef(ref)
+	if s.HasUnit {
+		if n, _, err := CanonicalLogicalUnit(s.UnitTok); err == nil {
+			return fmt.Sprintf("%s.%d", s.Base, n), false
+		}
+		return ref, false
+	}
+	return CanonicalInterfaceRowName(cfg, ref), true
+}
+
+// zoneMembersOverlap reports whether two canonicalized zone interface members
+// can match the same logical unit (exact match, or a bare parent overlapping a
+// unit of that parent).
+func zoneMembersOverlap(a string, bareA bool, b string, bareB bool) bool {
+	if a == b {
+		return true
+	}
+	if bareA && strings.HasPrefix(b, a+".") {
+		return true
+	}
+	if bareB && strings.HasPrefix(a, b+".") {
+		return true
+	}
+	return false
+}
+
+// exclusiveTargetZoneIfaces filters members down to interfaces that do not
+// overlap (under canonicalized parent/unit equivalence) any member claimed by
+// another surviving zone sharing wireID, so duplicate-authored or parent-vs-unit
+// overlapping interface refs cannot cross-match colliding zones (#19351).
+func exclusiveTargetZoneIfaces(targetName string, wireID uint16, members []string, survivors map[uint32]string, cfg *Config) []string {
+	type canonMember struct {
+		name       string
+		bareParent bool
+	}
+	var otherClaimed []canonMember
+	for id, name := range survivors {
+		if name == targetName || uint16(id) != wireID {
+			continue
+		}
+		z := cfg.Security.Zones[name]
+		if z == nil {
+			continue
+		}
+		for _, m := range z.Interfaces {
+			if m == "" {
+				continue
+			}
+			c, bare := canonicalZoneMemberForOverlap(cfg, m)
+			otherClaimed = append(otherClaimed, canonMember{name: c, bareParent: bare})
+		}
+	}
+	out := make([]string, 0, len(members))
+	for _, m := range members {
+		if m == "" {
+			continue
+		}
+		cm, bareM := canonicalZoneMemberForOverlap(cfg, m)
+		overlaps := false
+		for _, o := range otherClaimed {
+			if zoneMembersOverlap(cm, bareM, o.name, o.bareParent) {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			out = append(out, cm)
+		}
+	}
+	return out
+}
+
+// ZoneMemberMatchesSessionIface reports whether any entry in zoneMembers owns
+// the session interface display name ifName produced by SessionIfaceTableFor
+// (#19351). Unlike a bidirectional prefix check, an untagged unit-0 display
+// name ("ge-0/0/0" or declared dotted "eth0.10") matches only exact equality
+// or explicit unit-0 (ifName+".0") — never a sibling tagged VLAN unit
+// ("ge-0/0/0.20" / "eth0.10.20") on the same trunk parent.
+func ZoneMemberMatchesSessionIface(zoneMembers []string, ifName string) bool {
+	if ifName == "" {
+		return false
+	}
+	hasDot := strings.IndexByte(ifName, '.') >= 0
+	for _, member := range zoneMembers {
+		if member == "" {
+			continue
+		}
+		if member == ifName || member == ifName+".0" {
+			return true
+		}
+		if hasDot && strings.HasPrefix(ifName, member+".") {
+			return true
+		}
+	}
+	return false
 }

@@ -176,6 +176,21 @@ func queryUint16Strict(r *http.Request, key string, def uint16) (uint16, bool) {
 	return uint16(n), true
 }
 
+// queryUint32Strict parses a uint32 query parameter and FAILS CLOSED on a
+// malformed/out-of-range non-empty value (#19351). Mirrors queryUint16Strict
+// for 32-bit identifiers such as StableZoneID (#16557).
+func queryUint32Strict(r *http.Request, key string, def uint32) (uint32, bool) {
+	v := r.URL.Query().Get(key)
+	if v == "" {
+		return def, true
+	}
+	n, err := strconv.ParseUint(v, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(n), true
+}
+
 // queryIntStrict parses a non-negative int query parameter and FAILS
 // CLOSED on a malformed/negative/non-canonical non-empty value (#2934,
 // #3679). An empty value returns (def, true); a bad value returns

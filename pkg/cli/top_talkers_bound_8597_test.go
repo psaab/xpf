@@ -324,13 +324,13 @@ func TestTopTalkerZoneLabelQuarantine10530(t *testing.T) {
 		"zzq17760": {Name: "zzq17760"},
 		"zzq8100":  {Name: "zzq8100"},
 	}}}
-	filter := sessionFilter{cfg: cfg, zoneName: "zzq8100", zoneID: uint16(id)}
+	filter := sessionFilter{cfg: cfg, zoneName: "zzq8100", zoneID: id}
 	zoneNames := map[uint16]string{uint16(id): "zzq17760"}
 	if got := zoneLabel(filter, zoneNames, uint16(id), uint16(id)); got !=
 		"zzq17760 "+config.ZoneQuarantineReferenceQualifier+"->zzq17760 "+config.ZoneQuarantineReferenceQualifier {
 		t.Fatalf("quarantined top-talker zone label = %q, want qualified survivor pair", got)
 	}
-	ordinary := sessionFilter{cfg: cfg, zoneName: "zzq17760", zoneID: uint16(id)}
+	ordinary := sessionFilter{cfg: cfg, zoneName: "zzq17760", zoneID: id}
 	if got := zoneLabel(ordinary, zoneNames, uint16(id), uint16(id)); got != "zzq17760->zzq17760" {
 		t.Fatalf("ordinary top-talker zone label = %q, want unqualified pair", got)
 	}
