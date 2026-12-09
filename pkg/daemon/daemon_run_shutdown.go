@@ -41,14 +41,15 @@ const applyCloseoutDrainTimeout = 2500 * time.Millisecond
 //     hung pre-fence waits can never starve Tier 2.
 //   - Tier 2 (max 13.0s == 13.0s reserve): HA-critical fail-closed & ownership
 //     release core — transit close (0.25s), rg_active clear (0.75s, #19093),
-//     Kea stop (2.5s, #6787), planned-shutdown resign (0.15s, #18540), RA
-//     clear/withdraw (0.25s), direct VIP removal (0.25s), VRRP stop (0.35s),
-//     cluster stop (0.35s), session-sync flush (0.45s), FRR writer stops
-//     (pin-retry 0.1s + ipmon 0.15s) + FRR stop (2.5s, #19083), policy
-//     scheduler latch/cancel + bounded join (0.15s, #5308/#8526), final stats
-//     (0.1s) + dataplane Close/Teardown (4.5s — covers full 2s+2s+Kill userspace
-//     helper stop), and reset helper state sweep (0.2s, fail-closed dirty mark
-//     if dataplane-stop timed out, #10769).
+//     Kea stop (2.5s, #6787), kernel proxy-ARP/NDP withdraw (0.25s, #19324),
+//     planned-shutdown resign (0.15s, #18540), RA clear/withdraw (0.25s),
+//     direct VIP removal (0.25s), VRRP stop (0.35s), cluster stop (0.35s),
+//     session-sync flush (0.45s), FRR writer stops (pin-retry 0.1s + ipmon
+//     0.15s) + FRR stop (2.5s, #19083), policy scheduler latch/cancel +
+//     bounded join (0.15s, #5308/#8526), final stats (0.1s) + dataplane
+//     Close/Teardown (4.25s — covers full 2s+2s+Kill userspace helper stop),
+//     and reset helper state sweep (0.2s, fail-closed dirty mark if
+//     dataplane-stop timed out, #10769).
 //   - Tier 3 (remainder of 17.0s): best-effort background worker joins, SNMP,
 //     NetFlow v9 / IPFIX exporters (bounded O(1), never 3*N s), feeds, RPM,
 //     archive timer, event engine, alarms, LLDP, host-tunable / RSS restore,
@@ -70,25 +71,27 @@ const (
 	// Tier 2: HA-critical fail-closed, failover resign, ownership release,
 	// session sync flush, FRR cleanup (#19083), and dataplane/helper stop
 	// (sum = 13.0s == shutdownHACriticalReserve).
-	shutdownTransitCloseCap  = 250 * time.Millisecond
-	shutdownRGClearCap       = 750 * time.Millisecond
-	shutdownKeaStopCap       = 2500 * time.Millisecond
-	shutdownResignCap        = 150 * time.Millisecond
-	shutdownRAStopCap        = 250 * time.Millisecond
-	shutdownDirectVIPCap     = 250 * time.Millisecond
-	shutdownVRRPStopCap      = 350 * time.Millisecond
-	shutdownClusterStopCap   = 350 * time.Millisecond
-	shutdownSessionSyncCap   = 450 * time.Millisecond
-	shutdownPinRetryStopCap  = 100 * time.Millisecond
-	shutdownIPMonStopCap     = 150 * time.Millisecond
-	shutdownFRRStopCap       = 2500 * time.Millisecond
-	shutdownSchedulerStopCap = 150 * time.Millisecond
-	shutdownFinalStatsCap    = 100 * time.Millisecond
-	shutdownDataplaneStopCap = 4500 * time.Millisecond
-	shutdownResetSweepCap    = 200 * time.Millisecond
-	shutdownTier2Max         = shutdownTransitCloseCap +
+	shutdownTransitCloseCap     = 250 * time.Millisecond
+	shutdownRGClearCap          = 750 * time.Millisecond
+	shutdownKeaStopCap          = 2500 * time.Millisecond
+	shutdownProxyARPWithdrawCap = 250 * time.Millisecond
+	shutdownResignCap           = 150 * time.Millisecond
+	shutdownRAStopCap           = 250 * time.Millisecond
+	shutdownDirectVIPCap        = 250 * time.Millisecond
+	shutdownVRRPStopCap         = 350 * time.Millisecond
+	shutdownClusterStopCap      = 350 * time.Millisecond
+	shutdownSessionSyncCap      = 450 * time.Millisecond
+	shutdownPinRetryStopCap     = 100 * time.Millisecond
+	shutdownIPMonStopCap        = 150 * time.Millisecond
+	shutdownFRRStopCap          = 2500 * time.Millisecond
+	shutdownSchedulerStopCap    = 150 * time.Millisecond
+	shutdownFinalStatsCap       = 100 * time.Millisecond
+	shutdownDataplaneStopCap    = 4250 * time.Millisecond
+	shutdownResetSweepCap       = 200 * time.Millisecond
+	shutdownTier2Max            = shutdownTransitCloseCap +
 		shutdownRGClearCap +
 		shutdownKeaStopCap +
+		shutdownProxyARPWithdrawCap +
 		shutdownResignCap +
 		shutdownRAStopCap +
 		shutdownDirectVIPCap +
@@ -323,9 +326,11 @@ type controlShutdownBounder interface{ BeginControlShutdown() }
 //     run wg.Wait, IPsec capture divert removal), strictly reserving
 //     shutdownHACriticalReserve (13.0s);
 //   - Tier 2: HA-critical fail-closed actions (transit close, rg_active clear,
-//     Kea stop), planned-shutdown resign, RA/VIP/VRRP/cluster/session-sync
-//     teardown, FRR cleanup (#19083), policy scheduler latch/cancel + bounded
-//     join, and dataplane Close/Teardown (4.5s) + fail-closed reset helper sweep;
+//     Kea stop, kernel proxy-ARP/NDP withdraw), planned-shutdown resign,
+//     RA/VIP/VRRP/cluster/session-sync teardown, FRR cleanup (#19083), policy
+//     scheduler latch/cancel + bounded join, and dataplane Close/Teardown
+//     (4.25s) + fail-closed reset helper sweep (13.0s worst-case sum ==
+//     shutdownHACriticalReserve);
 //   - Tier 3: best-effort background worker joins, SNMP, flow/IPFIX exporters,
 //     feeds, RPM, archive timer, event engine, alarms, LLDP, host-tunable / RSS
 //     restore, and final syslog drain.
@@ -356,7 +361,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// released on return. SIGKILL (TimeoutStopSec) remains the only hard stop.
 	stopGuard := guardShutdownSignals()
 	defer stopGuard()
-	// #8621: stop answering ARP for source-NAT pool addresses FIRST.
+	// #8621 / #19324: latch proxy-ARP shutdown and stop answering ARP for
+	// source-NAT pool addresses FIRST so no unjoined apply or re-assert tick
+	// can restart responders or re-install kernel NTF_PROXY entries during
+	// teardown.
+	d.proxyARPShuttingDown.Store(true)
 	d.stopProxyARPResponders()
 
 	// #2926 / #6788: fence background applies FIRST, then bound control I/O,
@@ -519,6 +528,21 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// re-evals during Tier-2 teardown (even if RedundancyGroups is empty,
 	// directVIPMu is contended, or later step budgets are tight).
 	d.beginDirectVIPShutdown()
+
+	// #19324: withdraw kernel NTF_PROXY (proxy-ARP/proxy-NDP) entries and
+	// drive per-interface proxy_arp / proxy_ndp sysctls back to 0 BEFORE
+	// relinquishing ownership (cluster-resign / VRRP stop) so this node stops
+	// answering NS/ARP for NAT addresses before the peer takes over. Runs
+	// after Tier 1 drained applySem and joined run-wg (and with
+	// proxyARPShuttingDown latched in Tier 0), covering HA fail-closed, HA
+	// hitless-restart (which still resigns RGs and removes VIPs), and
+	// standalone stops (consistent with stopProxyARPResponders and transit
+	// close).
+	if d.hasKernelProxyARPToWithdraw(cfg) {
+		budget.runStep("proxy-arp-withdraw", shutdownProxyARPWithdrawCap, 0, func() {
+			d.withdrawKernelProxyARPOnShutdown(cfg)
+		})
+	}
 
 	// #18540: HAND EVERY REDUNDANCY GROUP TO THE PEER NOW (after Kea stop and
 	// before VIP removal, VRRP stop, and d.cluster.Stop which closes the

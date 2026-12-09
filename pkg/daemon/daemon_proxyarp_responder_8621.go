@@ -353,6 +353,13 @@ func (d *Daemon) syncProxyARPResponders(cfg *config.Config, want map[string][]st
 	d.arpResponders.mu.Lock()
 	defer d.arpResponders.mu.Unlock()
 
+	// #19324: re-check the shutdown latch under arpResponders.mu so an
+	// already-in-flight syncProxyARPResponders cannot respawn a responder
+	// after stopProxyARPResponders tears everything down.
+	if d.proxyARPShuttingDown.Load() {
+		return
+	}
+
 	// #9237: EVICT RESPONDERS THAT ARE NO LONGER RUNNING, before anything below
 	// consults the map.
 	//
@@ -482,6 +489,11 @@ func (d *Daemon) syncProxyARPResponders(cfg *config.Config, want map[string][]st
 
 // stopProxyARPResponders tears every responder down on shutdown.
 func (d *Daemon) stopProxyARPResponders() {
+	// #19324: latch proxyARPShuttingDown before acquiring arpResponders.mu so
+	// any concurrent syncProxyARPResponders either finished before us (and we
+	// stop its responders below) or acquires arpResponders.mu after us and
+	// observes proxyARPShuttingDown == true.
+	d.proxyARPShuttingDown.Store(true)
 	if d.arpResponders == nil {
 		return
 	}

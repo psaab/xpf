@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sort"
 	"time"
 
@@ -117,6 +118,9 @@ func proxyARPIfaceMapFiltered(
 	names = make(map[int]string)
 	seenUnresolved := make(map[string]bool)
 	for _, entry := range cfg.Security.NAT.ProxyARP {
+		if entry == nil {
+			continue
+		}
 		if _, ok := byJunos[entry.Interface]; ok {
 			continue
 		}
@@ -197,6 +201,13 @@ func (d *Daemon) reconcileProxyARP(cfg *config.Config) {
 // (periodic / takeover-nudge passes, allowRGCommitGARP=false) and live config
 // commits (applyConfigLocked, allowRGCommitGARP=true) (#19475).
 func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGCommitGARP bool) {
+	// #19324: once shutdown has latched, never restart userspace ARP
+	// responders or re-install kernel NTF_PROXY entries / proxy_ndp=1 from an
+	// unjoined apply or re-assert tick.
+	if d.proxyARPShuttingDown.Load() {
+		return
+	}
+
 	// #2475/#4955: a commit that REMOVES proxy-arp (cfg now has zero entries)
 	// must still run so the reconcile can (a) drive the leaked proxy_arp /
 	// proxy_ndp sysctl back to 0 and (b) NeighDel the orphaned NTF_PROXY
@@ -228,6 +239,18 @@ func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGComm
 	// failover takes effect on the next frame.
 	d.syncProxyARPResponders(cfg, proxyARPResponderTargets(cfg))
 
+	// #19324: serialize the kernel netlink/sysctl/state-update phase with
+	// withdrawKernelProxyARPOnShutdown under proxyARPOpMu (strict lock order:
+	// applySem -> proxyARPOpMu -> proxyARPEnabledMu). Re-checking
+	// proxyARPShuttingDown under proxyARPOpMu closes the TOCTOU window where
+	// an in-flight reconcile passed the entry check before Tier-0 latched and
+	// would otherwise re-install NTF_PROXY entries after Tier-2 withdrawal.
+	d.proxyARPOpMu.Lock()
+	if d.proxyARPShuttingDown.Load() {
+		d.proxyARPOpMu.Unlock()
+		return
+	}
+
 	// Snapshot the interfaces a prior commit installed proxy-arp on so the
 	// stateless dataplane reconcile can sweep entries that dropped out of the
 	// config (#4955). Keys are Linux netdev names (ReconcileProxyARP keys its
@@ -246,6 +269,7 @@ func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGComm
 		// REMOVES proxy-arp leaves the gauge latched on an interface nobody is
 		// asking for any more.
 		d.setProxyARPUnresolved(nil)
+		d.proxyARPOpMu.Unlock()
 		return
 	}
 
@@ -272,22 +296,77 @@ func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGComm
 	// fw0 holding it too — the #8297 two-MAC state, indefinitely, not for a
 	// 30-second window.
 	var suppressed []string
+	var suppressedFams map[string]map[int]struct{}
 	if hasEntries {
+		suppressedRefs := make(map[string]bool)
+		seenSuppressedLinux := make(map[string]bool)
 		ifaceMap, ifaceNames, unresolved = proxyARPIfaceMapFiltered(cfg, func(ref string) bool {
+			if suppressedRefs[ref] {
+				return true
+			}
 			if !d.proxyARPEntrySuppressed(cfg, ref) {
 				return false
 			}
-			if linux := cfg.ResolveKernelIfName(ref); linux != "" {
+			suppressedRefs[ref] = true
+			if linux := cfg.ResolveKernelIfName(ref); linux != "" && !seenSuppressedLinux[linux] {
+				seenSuppressedLinux[linux] = true
 				suppressed = append(suppressed, linux)
 			}
 			return true
 		})
+		// #19324: a node that restarts into a secondary role has an EMPTY
+		// in-process d.proxyARPEnabled, so priorIfaceMap built only from
+		// priorNames would be empty and ReconcileProxyARP would never list or
+		// NeighDel surviving kernel NTF_PROXY entries on suppressed interfaces.
+		// Fold every resolvable suppressed interface into priorIfaceMap and
+		// record its configured families so stale per-interface proxy_arp /
+		// proxy_ndp sysctls are also driven back to 0 on the very first pass.
+		if len(suppressedRefs) > 0 {
+			resolvedSuppressed := make(map[string]bool, len(suppressed))
+			for _, name := range suppressed {
+				if _, ok := priorIfaceMap[name]; ok {
+					resolvedSuppressed[name] = true
+					continue
+				}
+				idx, err := ifaceIndexByName(name)
+				if err != nil {
+					continue
+				}
+				priorIfaceMap[name] = idx
+				resolvedSuppressed[name] = true
+			}
+			for _, entry := range cfg.Security.NAT.ProxyARP {
+				if entry == nil || !suppressedRefs[entry.Interface] {
+					continue
+				}
+				linux := cfg.ResolveKernelIfName(entry.Interface)
+				if linux == "" || !resolvedSuppressed[linux] {
+					continue
+				}
+				for family := range proxyARPEntryFamilies(entry) {
+					if suppressedFams == nil {
+						suppressedFams = make(map[string]map[int]struct{})
+					}
+					if suppressedFams[linux] == nil {
+						suppressedFams[linux] = make(map[int]struct{})
+					}
+					suppressedFams[linux][family] = struct{}{}
+				}
+			}
+		}
 	}
 	// #7685: retain the debt this pass observed. Set on EVERY completing pass,
 	// including the teardown pass where hasEntries is false and unresolved is
 	// therefore empty, so the value always describes the latest reconcile rather
 	// than the last one that happened to find something.
 	d.setProxyARPUnresolved(unresolved)
+
+	// Re-check shutdown right before mutating kernel NTF_PROXY / sysctl state
+	// under proxyARPOpMu (#19324).
+	if d.proxyARPShuttingDown.Load() {
+		d.proxyARPOpMu.Unlock()
+		return
+	}
 
 	// Always run the reconcile: even with zero configured entries it sweeps the
 	// orphaned NTF_PROXY entries on the prior interfaces (desired is empty
@@ -312,6 +391,17 @@ func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGComm
 	// and the interface is forgotten, so the #4955 orphan sweep loses it too.
 	d.proxyARPEnabledMu.Lock()
 	enabled = retainUnresolvedProxyResponders(enabled, d.proxyARPEnabled, unresolved)
+	// #19324: compute the teardown diff BEFORE retaining suppressed sweep
+	// targets (#9087), and merge suppressedFams (excluding any family actively
+	// enabled on the same netdev by another alias). Otherwise:
+	//   - live demotion retains the suppressed interface in `enabled` before
+	//     diffing, so diffProxyResponders sees no drop and never writes
+	//     proxy_ndp=0; and
+	//   - restart into secondary has an empty d.proxyARPEnabled, so
+	//     diffProxyResponders sees empty->empty and leaves surviving kernel
+	//     proxy_ndp=1 intact.
+	stale := diffProxyResponders(d.proxyARPEnabled, enabled)
+	stale = mergeSuppressedProxyDisables(stale, suppressedFams, enabled)
 	// #9087: a SUPPRESSED interface stays in the remembered set for as long as
 	// the config names it, so every later pass still carries it in
 	// priorIfaceMap and the sweep keeps deleting any NTF_PROXY entry that
@@ -323,11 +413,15 @@ func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGComm
 	// SUPPRESSED interface so its entry keeps being SWEPT — the opposite
 	// intent, on interfaces whose responder must stay off.
 	enabled = retainSuppressedProxySweepTargets(enabled, d.proxyARPEnabled, suppressed)
-	stale := diffProxyResponders(d.proxyARPEnabled, enabled)
 	d.proxyARPEnabled = enabled
 	d.proxyARPEnabledMu.Unlock()
 	if len(stale) > 0 {
 		proxyARPDisableFn(stale)
+	}
+	d.proxyARPOpMu.Unlock()
+
+	if d.proxyARPShuttingDown.Load() {
+		return
 	}
 
 	rgOwnedByName, rgOwnedByIdx := rgOwnedProxyARPIfaces(cfg, ifaceMap, ifaceNames)
@@ -381,13 +475,15 @@ func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGComm
 		if item.rgID > 0 {
 			rgID := item.rgID
 			stillValid = func() bool {
-				return !d.directVIPShuttingDown.Load() && d.proxyARPAffirmativelyOwnedForRG(rgID)
-			}
-			if !stillValid() {
-				continue
+				return !d.proxyARPShuttingDown.Load() &&
+					!d.directVIPShuttingDown.Load() &&
+					d.proxyARPAffirmativelyOwnedForRG(rgID)
 			}
 		} else {
-			stillValid = func() bool { return true }
+			stillValid = func() bool { return !d.proxyARPShuttingDown.Load() }
+		}
+		if !stillValid() {
+			continue
 		}
 		if garpAttempted >= l2announce.PoolAnnounceMaxAddresses {
 			slog.Warn("proxy-arp: reconcile GARP truncated at per-pass limit",
@@ -415,6 +511,9 @@ func rgOwnedProxyARPIfaces(cfg *config.Config, ifaceMap map[string]int, ifaceNam
 	}
 	rgIdx := cfg.RefRGIndexFor()
 	for _, entry := range cfg.Security.NAT.ProxyARP {
+		if entry == nil {
+			continue
+		}
 		rg, owned := rgIdx.Lookup(entry.Interface)
 		if !owned || rg <= 0 {
 			continue
@@ -539,6 +638,157 @@ func retainUnresolvedProxyResponders(enabled, prior map[string]map[int]struct{},
 			"iface", iface, "issue", "#6536")
 	}
 	return enabled
+}
+
+// proxyARPEntryFamilies returns the address families (unix.AF_INET /
+// unix.AF_INET6) represented by entry.Addresses, matching
+// dataplane.ReconcileProxyARP's netip.ParsePrefix + Unmap classification so
+// ::ffff:a.b.c.d classifies as AF_INET (#8597, #19324).
+func proxyARPEntryFamilies(entry *config.ProxyARPEntry) map[int]struct{} {
+	if entry == nil || len(entry.Addresses) == 0 {
+		return nil
+	}
+	var fams map[int]struct{}
+	for _, cidr := range entry.Addresses {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			continue
+		}
+		addr := prefix.Addr().Unmap()
+		family := unix.AF_INET
+		if addr.Is6() && !addr.Is4In6() {
+			family = unix.AF_INET6
+		}
+		if fams == nil {
+			fams = make(map[int]struct{}, 2)
+		}
+		fams[family] = struct{}{}
+	}
+	return fams
+}
+
+// mergeSuppressedProxyDisables folds configured families of suppressed
+// interfaces into stale so proxyARPDisableFn drives their per-interface
+// proxy_arp / proxy_ndp sysctls to 0 even when in-process d.proxyARPEnabled is
+// empty (e.g. after xpfd restarts into a secondary role, #19324). Any
+// (iface, family) actively enabled on this pass (for instance via a
+// non-suppressed alias resolving to the same Linux netdev) is skipped so
+// active responders are never disabled.
+func mergeSuppressedProxyDisables(
+	stale, suppressedFams, enabled map[string]map[int]struct{},
+) map[string]map[int]struct{} {
+	for iface, fams := range suppressedFams {
+		activeFams := enabled[iface]
+		for family := range fams {
+			if _, active := activeFams[family]; active {
+				continue
+			}
+			if stale == nil {
+				stale = make(map[string]map[int]struct{})
+			}
+			if stale[iface] == nil {
+				stale[iface] = make(map[int]struct{})
+			}
+			stale[iface][family] = struct{}{}
+		}
+	}
+	return stale
+}
+
+// hasKernelProxyARPToWithdraw reports whether this daemon has any remembered
+// or configured proxy-ARP/NDP kernel state to withdraw during shutdown
+// (#19324). Keeping the check cheap lets configs without proxy-arp skip the
+// shutdown step without touching netlink or procfs.
+func (d *Daemon) hasKernelProxyARPToWithdraw(cfg *config.Config) bool {
+	if cfg != nil && len(cfg.Security.NAT.ProxyARP) > 0 {
+		return true
+	}
+	d.proxyARPEnabledMu.Lock()
+	hasRemembered := len(d.proxyARPEnabled) > 0
+	d.proxyARPEnabledMu.Unlock()
+	return hasRemembered
+}
+
+// withdrawKernelProxyARPOnShutdown removes kernel NTF_PROXY neighbor entries
+// and drives per-interface proxy_arp / proxy_ndp sysctls back to 0 for every
+// xpf-managed proxy-ARP/NDP interface on daemon stop (#19324).
+//
+// This is the kernel-plane twin of d.stopProxyARPResponders() (which stops
+// only the IPv4 userspace AF_PACKET responder, #8621). Scope is strictly
+// limited to interfaces remembered in d.proxyARPEnabled and interfaces
+// configured under cfg.Security.NAT.ProxyARP (never a global LinkIndex=0
+// flush), so unrelated/non-xpf NTF_PROXY entries on other interfaces are never
+// touched.
+func (d *Daemon) withdrawKernelProxyARPOnShutdown(cfg *config.Config) {
+	// #19324: serialize with reconcileProxyARPWithCommitGARP so an in-flight
+	// reconcile cannot interleave and re-add NTF_PROXY entries or re-enable
+	// proxy_ndp=1 after withdrawal. Lock order: proxyARPOpMu -> proxyARPEnabledMu.
+	d.proxyARPOpMu.Lock()
+	defer d.proxyARPOpMu.Unlock()
+
+	d.proxyARPEnabledMu.Lock()
+	prior := d.proxyARPEnabled
+	d.proxyARPEnabled = nil
+	d.proxyARPUnresolved = nil
+	d.proxyARPEnabledMu.Unlock()
+
+	sweepIfaceMap := make(map[string]int, len(prior))
+	disableSet := make(map[string]map[int]struct{}, len(prior))
+
+	addDisableFams := func(iface string, fams map[int]struct{}) {
+		if iface == "" || len(fams) == 0 {
+			return
+		}
+		if disableSet[iface] == nil {
+			disableSet[iface] = make(map[int]struct{}, len(fams))
+		}
+		for family := range fams {
+			disableSet[iface][family] = struct{}{}
+		}
+	}
+
+	for iface, fams := range prior {
+		addDisableFams(iface, fams)
+		if idx, err := ifaceIndexByName(iface); err == nil {
+			sweepIfaceMap[iface] = idx
+		}
+	}
+
+	if cfg != nil {
+		for _, entry := range cfg.Security.NAT.ProxyARP {
+			if entry == nil {
+				continue
+			}
+			linux := cfg.ResolveKernelIfName(entry.Interface)
+			if linux == "" {
+				continue
+			}
+			if _, ok := sweepIfaceMap[linux]; !ok {
+				idx, err := ifaceIndexByName(linux)
+				if err != nil {
+					continue
+				}
+				sweepIfaceMap[linux] = idx
+			}
+			addDisableFams(linux, proxyARPEntryFamilies(entry))
+		}
+	}
+
+	// Disable per-interface proxy_ndp / proxy_arp sysctls BEFORE the NeighDel
+	// loop (#19324): net.ipv6.conf.<if>.proxy_ndp=0 silences kernel IPv6
+	// proxy-NDP immediately in one procfs write even if the 250ms Tier-2
+	// shutdown budget expires mid-NeighDel.
+	if len(disableSet) > 0 {
+		proxyARPDisableFn(disableSet)
+	}
+	if len(sweepIfaceMap) > 0 {
+		// Empty config and empty desired ifaceMap: ReconcileProxyARP lists
+		// both AF_INET and AF_INET6 on every ifindex in sweepIfaceMap and
+		// NeighDels every NTF_PROXY entry found there without installing any.
+		if _, _, err := proxyARPApplyFn(&config.Config{}, map[string]int{}, sweepIfaceMap, nil); err != nil {
+			slog.Warn("shutdown: failed to withdraw kernel proxy-ARP/NDP entries", "err", err)
+		}
+	}
 }
 
 // diffProxyResponders returns the (interface name → families) entries that

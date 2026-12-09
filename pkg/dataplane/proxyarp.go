@@ -371,6 +371,9 @@ func ReconcileProxyARP(cfg *config.Config, ifaceMap, priorIfaceMap map[string]in
 		cfgEntries = cfg.Security.NAT.ProxyARP
 	}
 	for _, entry := range cfgEntries {
+		if entry == nil {
+			continue
+		}
 		ifindex, ok := ifaceMap[entry.Interface]
 		if !ok {
 			// #9087: this fires for TWO different reasons and used to name only

@@ -2351,8 +2351,20 @@ type Daemon struct {
 	// always-on re-assert loop via reassertProxyARPOnce (#4001) — so a re-assert
 	// can never interleave with a commit reconcile and re-add a removed
 	// responder from a stale config snapshot.
+	// proxyARPOpMu serializes the kernel netlink/sysctl/state-update phase of
+	// reconcileProxyARPWithCommitGARP against withdrawKernelProxyARPOnShutdown
+	// (#19324). Strict lock ordering: applySem -> proxyARPOpMu ->
+	// proxyARPEnabledMu. Neither syncProxyARPResponders (arpResponders.mu) nor
+	// applySem is ever acquired while holding proxyARPOpMu.
+	proxyARPOpMu      sync.Mutex
 	proxyARPEnabledMu sync.Mutex
 	proxyARPEnabled   map[string]map[int]struct{}
+
+	// proxyARPShuttingDown is latched true in Tier 0 of runShutdownSequence so
+	// no unjoined apply or re-assert tick can restart userspace ARP responders
+	// or re-install kernel NTF_PROXY entries / proxy_ndp=1 during teardown
+	// (#19324).
+	proxyARPShuttingDown atomic.Bool
 
 	// #8621: per-interface ARP responders for source-NAT pool addresses. The
 	// kernel's NTF_PROXY entries and `proxy_arp` sysctl above cannot answer for
