@@ -2313,14 +2313,14 @@ R22 #5).
   `bgp community-list standard <name> …`. FRR forbids the same list NAME
   from being declared both standard and expanded, so a MIXED
   literal+regex definition CANNOT be split across the two kinds — it is
-  rendered entirely as `expanded`. Members are written as-is (the
-  wildcard `65000:*` becomes the FRR regex verbatim, matching Junos
-  intent). NUANCE: FRR matches expanded community-list members
-  UNANCHORED, so a literal value folded into an expanded list (the MIXED
-  case) matches as a substring — `65000:100` would also match
-  `65000:1000` / `165000:100`. This only affects MIXED definitions
-  (uncommon); a literal-only definition stays `standard` (anchored exact
-  match) and is unaffected. This is the same fail-closed-the-whole-reload
+  rendered entirely as `expanded`. Regex and Junos wildcard members are
+  translated via `config.TranslateCommunityMemberRegex` (#16788, #19332)
+  before emission rather than written verbatim (see the two bullets
+  below). Match conjunction and #16835 chain paths anchor both wildcards
+  and literals to whole tokens, whereas pre-existing mixed expanded
+  delete backings (`policy_render.go`) emit plain literal members
+  unanchored; literal-only definitions stay `standard` (anchored exact
+  match) and are unaffected. This is the same fail-closed-the-whole-reload
   class as the route-filter `ge`/`le` bounds above (#1880).
 - **Multi-member communities match ALL members (#15008, A11-02).**
   Junos requires every member of a named community to match a route
@@ -2391,13 +2391,26 @@ R22 #5).
   splicing (`relocateContinuation16868`) shifts these gotos by `chainBase`.
   Sequence accounting counts a chain-lowered
   community dimension once, even when the same community name is repeated.
-- **Community member regexes match per community (#16788, R3-A11-05).**
+- **Community member regexes and Junos wildcards match per community
+  (#16788, R3-A11-05; #19332).**
   Junos evaluates each member against each community on the route,
   but FRR matches an expanded list against the whole space-joined
   sorted community string, so a verbatim `^666:.*$` matched only
   when the 666 community sorted first — a peer could bypass a
   community reject by adding any lower-sorting community.
-  `config.TranslateCommunityMemberRegex` strips one leading `^` /
+  `config.TranslateCommunityMemberRegex` first recognizes Junos
+  standard BGP community wildcards (`<asn>:*`, `*:<val>`, `*:*` with
+  numeric halves in `0..65535`, #19332) and translates them to
+  pipe-free whole-token POSIX EREs — `(^|[ ])65000:[0-9]+([ ]|$)`,
+  `(^|[ ])[0-9]+:100([ ]|$)`, `(^|[ ])[0-9]+:[0-9]+([ ]|$)` — so
+  `65000:*` does not compile as POSIX `:*` repetition over-matching
+  `174:65000`/`165000:100`, `*:100` and `*:*` commit cleanly instead
+  of failing `regcomp` on leading `*`, and out-of-range numeric
+  wildcards (`65536:*`, `*:65536`) are rejected instead of falling
+  through to POSIX repetition (note: FRR formats well-known
+  communities such as `no-export` by name in `community_str()`, so
+  numeric wildcards match `ASN:VALUE` tokens). For ordinary regex
+  members, `TranslateCommunityMemberRegex` strips one leading `^` /
   trailing `$`, wraps as `(^|[ ])(…)([ ]|$)` (pipe-free; `| ` is
   refused by FRR's vty pipe hook, R3-A11-04), and confines `.` to
   `[^ ]` so a match cannot span communities. Members that cannot be
@@ -2405,8 +2418,8 @@ R22 #5).
   bracket, `\s`/`\d`/`\w` escapes, `(?...)`, an alternation spelled
   `| `) are strict-rejected by `ValidCommunityMember` and omitted
   whole-definition at render, so referencing terms fail closed
-  (#10822). Unanchored edges keep Junos substring meaning inside
-  one token.
+  (#10822). Unanchored edges on ordinary regexes keep Junos substring
+  meaning inside one token.
 - **FRR vty pipe safety (#16776, #16788, #17977).** Community regexes are
   translated pipe-free or omitted as a whole definition for the
   forms the translator validates — including, since #17977, bracket

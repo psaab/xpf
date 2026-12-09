@@ -3751,9 +3751,9 @@ func TestGeneratePolicyOptionsCommunityExpandedVsStandard(t *testing.T) {
 		// entry under its name (#15008), with per-member lines only on
 		// the generated delete backing.
 		"bgp community-list standard LIT-ONLY permit 65000:100 no-export",
-		// Wildcard member renders its #16788 per-community translation
-		// into an expanded list ("." confined to [^ ]).
-		"bgp community-list expanded WILD permit 65000:*",
+		// Wildcard member renders its #19332 whole-token Junos wildcard
+		// translation into an expanded list (never verbatim POSIX `65000:*`).
+		"bgp community-list expanded WILD permit (^|[ ])65000:[0-9]+([ ]|$)",
 		// Mixed definition: the conjunction goes into the expanded list
 		// under the name — the literal member must NOT regress to a
 		// standard line, since the same list name cannot be both kinds

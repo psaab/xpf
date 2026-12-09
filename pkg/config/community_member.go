@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 )
 
@@ -118,21 +117,15 @@ func ValidCommunityMember(member string) error {
 		}
 		return nil
 	}
-	if _, err := regexp.CompilePOSIX(member); err != nil {
-		return fmt.Errorf("contains a regex metacharacter (%s) so it renders into an "+
-			"FRR `expanded` community-list, but it is not a valid POSIX extended "+
-			"regular expression: %w", CommunityRegexChars, err)
-	}
-	// #16788: a compilable member can still be untranslatable to FRR's
-	// whole-joined-string match (interior anchors, a space-matching
-	// construct, a non-POSIX escape). Junos evaluates the member
-	// against each community individually; a member that cannot be
-	// confined to one community token must not commit, and the render
-	// belt omits its whole definition so referencing terms fail closed.
-	if err := ValidCommunityMemberRegex(member); err != nil {
-		return err
-	}
-	return nil
+	// #16788 / #19332: Junos standard community wildcards (`65000:*`,
+	// `*:100`, `*:*`) are translated to whole-token POSIX EREs before
+	// raw POSIX compilation so leading `*` wildcards commit cleanly and
+	// `65000:*` cannot over-match `N:65000` as POSIX `:*` repetition.
+	// Ordinary regex members are checked with regexp.CompilePOSIX and
+	// confined per-community; untranslatable or out-of-range members
+	// must not commit, and the render belt omits the whole definition
+	// so referencing terms fail closed.
+	return ValidCommunityMemberRegex(member)
 }
 
 // ValidCommunityMemberPipe16776 is the #16776 pipe axis retained for
@@ -350,19 +343,27 @@ func frrCommunityWord(w string) bool {
 
 // communityPart16 reports whether p is a non-empty decimal 0..65535.
 func communityPart16(p string) bool {
+	_, ok := parseCommunityPart16(p)
+	return ok
+}
+
+// parseCommunityPart16 parses a non-empty ASCII decimal 0..65535 without
+// integer overflow. Shared by standard-literal validation (#9490) and
+// Junos wildcard translation (#19332).
+func parseCommunityPart16(p string) (int, bool) {
 	if p == "" {
-		return false
+		return 0, false
 	}
 	n := 0
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		if c < '0' || c > '9' {
-			return false
+			return 0, false
 		}
 		n = n*10 + int(c-'0')
 		if n > 65535 {
-			return false
+			return 0, false
 		}
 	}
-	return true
+	return n, true
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -19,7 +20,18 @@ import (
 // only matched when the 666 community sorted first, and a peer could
 // bypass a reject by adding any lower-sorting community.
 //
-// Translation, per regex member:
+// Translation, per regex/wildcard member:
+//   - #19332: Recognize Junos standard community wildcards BEFORE POSIX
+//     ERE translation: `<asn>:*`, `*:<val>`, and `*:*` (where each
+//     non-wildcard half is an ASCII decimal in 0..65535). Passing these
+//     through POSIX ERE compiles `65000:*` as "65000 followed by zero or
+//     more colons" (matching `174:65000` / `165000:100`) and rejects
+//     `*:100` / `*:*` on the leading `*`. Each `*` half translates to
+//     `[0-9]+`, canonicalizing valid numeric halves to decimal without
+//     leading zeros to match FRR's `community_str()` (`%u:%u`), and the
+//     whole wildcard is token-anchored: `(^|[ ])<lhs>:<rhs>([ ]|$)`.
+//     Out-of-range numeric halves (`65536:*`, `*:65536`) are rejected
+//     rather than falling through to POSIX repetition.
 //   - Strip one leading ^ and one trailing $ (the author's per-community
 //     anchors); the wrapping below re-expresses them as token
 //     boundaries. A ^ or $ anywhere else cannot be confined to one
@@ -58,19 +70,11 @@ import (
 // #15007 as-path translator.
 
 // TranslateCommunityMemberRegex converts one Junos community member
-// regex to the per-community FRR expanded-list pattern, or returns an
-// error explaining why it cannot be confined to a single community.
+// wildcard or regex to the per-community FRR expanded-list pattern, or
+// returns an error explaining why it cannot be confined to a single
+// community.
 func TranslateCommunityMemberRegex(member string) (string, error) {
-	body := member
-	anchoredStart := strings.HasPrefix(body, "^")
-	if anchoredStart {
-		body = body[1:]
-	}
-	anchoredEnd := strings.HasSuffix(body, "$")
-	if anchoredEnd {
-		body = body[:len(body)-1]
-	}
-	core, err := translateCommunityCore(body)
+	core, anchoredStart, anchoredEnd, err := TranslateCommunityMemberCore(member)
 	if err != nil {
 		return "", err
 	}
@@ -84,14 +88,107 @@ func TranslateCommunityMemberRegex(member string) (string, error) {
 	return pattern, nil
 }
 
+// isASCIIDigits reports whether s is non-empty and consists solely of
+// ASCII decimal digits '0'..'9'.
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isAllStars reports whether s is non-empty and consists solely of '*'.
+func isAllStars(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '*' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseJunosCommunityWildcard recognizes Junos standard BGP community
+// wildcard members of the form `<asn>:*`, `*:<value>`, or `*:*` where
+// each non-wildcard half is an ASCII decimal integer (#19332).
+//
+// Returns:
+//   - isWildcard == false: member is not a Junos standard wildcard;
+//     caller proceeds with ordinary POSIX ERE validation/translation.
+//   - isWildcard == true, err != nil: member has the wildcard shape
+//     (`<digits>:*`, `*:<digits>`, empty-half `*:` / `:*`, or
+//     repeated-`*` like `65000:**`) but is malformed (missing half,
+//     repeated `*`, or numeric half outside 0..65535).
+//   - isWildcard == true, err == nil: core is the confined whole-token
+//     POSIX ERE body (e.g. `65000:[0-9]+`, `[0-9]+:100`, `[0-9]+:[0-9]+`),
+//     always anchored at both token boundaries.
+func parseJunosCommunityWildcard(member string) (core string, isWildcard bool, err error) {
+	lhs, rhs, ok := strings.Cut(member, ":")
+	if !ok || strings.Contains(rhs, ":") {
+		return "", false, nil
+	}
+	lhsStar := isAllStars(lhs)
+	rhsStar := isAllStars(rhs)
+	if !lhsStar && !rhsStar {
+		return "", false, nil
+	}
+	if lhs == "" || rhs == "" {
+		return "", true, fmt.Errorf("%q is not a valid Junos standard community wildcard: "+
+			"both AS number and community value are required (0..65535 or `*`) (#19332)", member)
+	}
+	lhsDigits := isASCIIDigits(lhs)
+	rhsDigits := isASCIIDigits(rhs)
+	if (!lhsStar && !lhsDigits) || (!rhsStar && !rhsDigits) {
+		return "", false, nil
+	}
+	if (lhsStar && len(lhs) > 1) || (rhsStar && len(rhs) > 1) {
+		return "", true, fmt.Errorf("%q is not a valid Junos standard community wildcard: "+
+			"use a single `*` per field (#19332)", member)
+	}
+	var lhsOut, rhsOut string
+	if lhsStar {
+		lhsOut = "[0-9]+"
+	} else {
+		n, ok := parseCommunityPart16(lhs)
+		if !ok {
+			return "", true, fmt.Errorf("%q is not a valid Junos standard community wildcard: "+
+				"AS number %q must be 0..65535 (or `*`) (#19332)", member, lhs)
+		}
+		lhsOut = strconv.Itoa(n)
+	}
+	if rhsStar {
+		rhsOut = "[0-9]+"
+	} else {
+		n, ok := parseCommunityPart16(rhs)
+		if !ok {
+			return "", true, fmt.Errorf("%q is not a valid Junos standard community wildcard: "+
+				"community value %q must be 0..65535 (or `*`) (#19332)", member, rhs)
+		}
+		rhsOut = strconv.Itoa(n)
+	}
+	return lhsOut + ":" + rhsOut, true, nil
+}
+
 // translateCommunityCore confines one anchor-stripped member body to
 // a single community token: "." outside brackets becomes [^ ], and
 // anything that can match the separator space, an interior anchor, a
-// non-POSIX escape, a "(?..." construct, or a bracket class spelling
-// "| " (the pipe-hook literal rendered verbatim, #17977) is rejected.
+// non-POSIX escape, a "(?..." construct, a leading "*", a non-wildcard
+// ":*" outside brackets (#19332), or a bracket class spelling "| "
+// (the pipe-hook literal rendered verbatim, #17977) is rejected.
 func translateCommunityCore(body string) (string, error) {
 	if body == "" {
 		return "", fmt.Errorf("member matches only the empty community, which no route carries (#16788)")
+	}
+	if body[0] == '*' {
+		return "", fmt.Errorf("leading '*' has no preceding POSIX ERE atom; " +
+			"use *:<0..65535> or *:* for a standard community wildcard, or .* for a regex (#19332)")
 	}
 	var out strings.Builder
 	out.Grow(len(body) + 8)
@@ -101,6 +198,14 @@ func translateCommunityCore(body string) (string, error) {
 			return "", fmt.Errorf("contains a literal space, which matches the separator " +
 				"between communities in FRR's joined community string rather than a " +
 				"single community (#16788)")
+		case ':':
+			if i+1 < len(body) && body[i+1] == '*' {
+				return "", fmt.Errorf("contains \":*\", which POSIX ERE compiles as zero or more " +
+					"colons rather than a Junos wildcard; use <0..65535>:* for a standard " +
+					"community wildcard or :.* / :[0-9]+ for a regex (#19332)")
+			}
+			out.WriteByte(c)
+			i++
 		case '^', '$':
 			return "", fmt.Errorf("anchor %c appears away from the edge of the member; "+
 				"it cannot be confined to a single community (#16788)", c)
@@ -146,11 +251,19 @@ func translateCommunityCore(body string) (string, error) {
 
 // TranslateCommunityMemberCore is TranslateCommunityMemberRegex for
 // conjunction sequencing: it returns the confined core (no edge
-// wrapping) plus which edges the author anchored. The sequence
-// builder in pkg/frr re-expresses anchored edges as its own token
-// boundaries, so factors can share the single separator between
+// wrapping) plus which edges the author anchored. Junos standard
+// wildcards (`65000:*`, `*:100`, `*:*`, #19332) always anchor both
+// token edges so a wildcard matches whole `ASN:VALUE` community tokens.
+// The sequence builder in pkg/frr re-expresses anchored edges as its own
+// token boundaries, so factors can share the single separator between
 // adjacent communities instead of each consuming one.
 func TranslateCommunityMemberCore(member string) (core string, anchoredStart, anchoredEnd bool, err error) {
+	if wildCore, isWildcard, wildErr := parseJunosCommunityWildcard(member); isWildcard {
+		if wildErr != nil {
+			return "", false, false, wildErr
+		}
+		return wildCore, true, true, nil
+	}
 	body := member
 	anchoredStart = strings.HasPrefix(body, "^")
 	if anchoredStart {
@@ -164,18 +277,37 @@ func TranslateCommunityMemberCore(member string) (core string, anchoredStart, an
 	return core, anchoredStart, anchoredEnd, err
 }
 
-// ValidCommunityMemberRegex reports why a regex community member cannot
-// be translated to a per-community FRR pattern, or nil when it can. It
-// is the translation axis of ValidCommunityMember, shared by the strict
+// ValidCommunityMemberRegex reports why a regex/wildcard community member
+// cannot be translated to a per-community FRR pattern, or nil when it can.
+// It is the translation axis of ValidCommunityMember, shared by the strict
 // commit gate and the FRR render belt so the two cannot drift.
 func ValidCommunityMemberRegex(member string) error {
+	if _, isWildcard, err := parseJunosCommunityWildcard(member); isWildcard {
+		if err != nil {
+			return err
+		}
+		translated, err := TranslateCommunityMemberRegex(member)
+		if err != nil {
+			return err
+		}
+		if _, err := regexp.CompilePOSIX(translated); err != nil {
+			return fmt.Errorf("translated wildcard %q is not a valid POSIX extended "+
+				"regular expression: %w", translated, err)
+		}
+		return nil
+	}
 	if _, err := regexp.CompilePOSIX(member); err != nil {
 		return fmt.Errorf("contains a regex metacharacter (%s) so it renders into an "+
 			"FRR `expanded` community-list, but it is not a valid POSIX extended "+
 			"regular expression: %w", CommunityRegexChars, err)
 	}
-	if _, err := TranslateCommunityMemberRegex(member); err != nil {
+	translated, err := TranslateCommunityMemberRegex(member)
+	if err != nil {
 		return err
+	}
+	if _, err := regexp.CompilePOSIX(translated); err != nil {
+		return fmt.Errorf("translated pattern %q is not a valid POSIX extended "+
+			"regular expression: %w", translated, err)
 	}
 	return nil
 }
