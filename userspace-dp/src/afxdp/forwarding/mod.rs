@@ -420,6 +420,12 @@ pub(in crate::afxdp) fn unknown_ingress_vlan(
     {
         return false;
     }
+    if forwarding
+        .tagged_only_ingress_ifindexes
+        .contains(&ingress_ifindex)
+    {
+        return true;
+    }
     !forwarding.egress.get(&ingress_ifindex).is_some_and(|iface| {
         iface.bind_ifindex != ingress_ifindex && iface.vlan_id == ingress_vlan_id
     })

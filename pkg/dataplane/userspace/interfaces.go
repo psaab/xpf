@@ -559,7 +559,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 			// #9821 #22: structural row identity, stated explicitly — a
 			// dotted base name (`ge-0/0/5.0`) must not parse as a unit.
 			IsUnit:          false,
-			Zone:            zoneByInterface[name],
+			Zone:            baseRowSnapshotZone(cfg, name, iface, zoneByInterface, authored),
 			RoutingInstance: baseRoutingInstance,
 			RoutingDomain:   baseRoutingDomain,
 			LinuxName:       linuxName,
@@ -1324,7 +1324,7 @@ func stampEgressZones(cfg *config.Config, out []InterfaceSnapshot, idents []egre
 	order := make([]int, 0, len(out))
 	for i := range out {
 		ifx := out[i].Ifindex
-		if ifx <= 0 {
+		if ifx <= 0 || interfaceRowClusterDisabled(cfg, out[i]) {
 			continue
 		}
 		st := states[ifx]
@@ -1599,9 +1599,16 @@ func unanimousUnitZone(cfg *config.Config, identities map[string]string, authore
 		if ifc == nil {
 			continue
 		}
+		if ifc.RedundantParent != "" {
+			if reth := cfg.Interfaces.Interfaces[ifc.RedundantParent]; reth != nil && reth.Disable {
+				continue
+			}
+		} else if ifc.Disable {
+			continue
+		}
 		baseLinux := snapshotLinuxName(cfg, owner, ifc, nil)
 		for num, unit := range ifc.Units {
-			if unit == nil {
+			if unit == nil || unit.Disable {
 				continue
 			}
 			// #19424: an independent L3 tunnel unit on its own dedicated

@@ -1265,4 +1265,157 @@ fn ambiguous_nptv6_scoped_match_fails_closed_16045() {
     assert_eq!(sessions.len(), 0, "#16045: NPTv6 scoped to the fabric fallback zone must not translate the ambiguous arrival");
     assert!(binding.scratch.scratch_forwards.is_empty());
 }
+
+/// #19306 end-to-end poll path: a TCP SYN arriving on a disabled tagged unit
+/// (`reth0.50`, VID 50) must be dropped at the poll head (`unknown_vlan_dropped == 1`,
+/// zero sessions, zero forwards) even though `lan -> wan` is permitted, while an
+/// enabled sibling tagged unit (`reth0.60`, VID 60) on the same trunk forwards.
+#[test]
+fn disabled_tagged_unit_drops_poll_transit_while_sibling_forwards_19306() {
+    let mut snap = crate::afxdp::test_fixtures::agreed_zone_trunk_snapshot_10313();
+    // Clear routing_instance/routing_domain so default inet.0 routes serve both units.
+    snap.interfaces[0].routing_instance.clear();
+    snap.interfaces[0].routing_domain = 0;
+    snap.interfaces[0].redundancy_group = 1;
+    snap.interfaces[0].admin_disabled = true;
+    snap.interfaces[0].is_unit = Some(true);
+    snap.interfaces.push(crate::InterfaceSnapshot {
+        name: "reth0.60".to_string(),
+        zone: "lan".to_string(),
+        egress_zone: "lan".to_string(),
+        linux_name: "ge-0-0-0.60".to_string(),
+        parent_linux_name: "ge-0-0-0".to_string(),
+        ifindex: 14,
+        parent_ifindex: 11,
+        redundancy_group: 1,
+        vlan_id: 60,
+        hardware_addr: "02:bf:72:00:50:08".to_string(),
+        is_unit: Some(true),
+        addresses: vec![crate::InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "10.0.60.1/24".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    // Egress WAN unit on the same bound parent ifindex 11 and active RG 1
+    // (mirroring `nat_snapshot`'s `reth0.80` + `txn_ha_state()`), so
+    // `txn_run_descriptor` resolves the active RG + egress TX binding and
+    // forwards the permitted sibling flow.
+    snap.interfaces[1] = crate::InterfaceSnapshot {
+        name: "reth0.80".to_string(),
+        zone: "wan".to_string(),
+        egress_zone: "wan".to_string(),
+        linux_name: "ge-0-0-0.80".to_string(),
+        parent_linux_name: "ge-0-0-0".to_string(),
+        ifindex: 24,
+        parent_ifindex: 11,
+        redundancy_group: 1,
+        vlan_id: 80,
+        hardware_addr: "02:bf:72:01:00:01".to_string(),
+        is_unit: Some(true),
+        addresses: vec![crate::InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "172.16.80.8/24".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    snap.routes.push(crate::RouteSnapshot {
+        table: "inet.0".to_string(),
+        family: "inet".to_string(),
+        destination: "0.0.0.0/0".to_string(),
+        next_hops: vec!["172.16.80.1@reth0.80".to_string()],
+        ..Default::default()
+    });
+    snap.neighbors.push(crate::NeighborSnapshot {
+        interface: "ge-0-0-0.80".to_string(),
+        ifindex: 24,
+        family: "inet".to_string(),
+        ip: "172.16.80.1".to_string(),
+        mac: "02:aa:bb:cc:dd:ee".to_string(),
+        state: "reachable".to_string(),
+        ..Default::default()
+    });
+
+    let forwarding = build_forwarding_state(&snap);
+    let ha_state = txn_ha_state();
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+    binding.interface = std::sync::Arc::<str>::from("ge-0-0-0");
+    let mut sessions = SessionTable::new();
+
+    // Disabled VLAN 50: dropped at poll head, no session, no TX forward.
+    // Shim strips the 802.1Q tag and passes the VID out of band in
+    // `meta.ingress_vlan_id` (same shape as `tests_session_ingress_identity.rs`).
+    let disabled_pkt = build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 50, 10),
+        Ipv4Addr::new(203, 0, 113, 20),
+        40_000,
+        443,
+        TCP_FLAG_SYN,
+        TEST_VLAN50_MAC,
+    );
+    let mut disabled_meta = txn_meta_v4(11, TCP_FLAG_SYN, disabled_pkt.len() as u16);
+    disabled_meta.ingress_vlan_id = 50;
+
+    let (disabled_batch, _) = txn_run_descriptor(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &disabled_pkt,
+        disabled_meta,
+    );
+    assert_eq!(
+        disabled_batch.unknown_vlan_dropped, 1,
+        "#19306: traffic on disabled tagged unit VID 50 must drop as unknown VLAN"
+    );
+    assert_eq!(
+        sessions.len(),
+        0,
+        "#19306: disabled tagged unit must not install a transit session"
+    );
+    assert!(
+        binding.scratch.scratch_forwards.is_empty(),
+        "#19306: disabled tagged unit must not forward transit packets"
+    );
+
+    // Enabled sibling VLAN 60 on the same trunk parent: forwards and installs
+    // both forward + reverse session entries.
+    let enabled_pkt = build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 60, 10),
+        Ipv4Addr::new(203, 0, 113, 20),
+        40_001,
+        443,
+        TCP_FLAG_SYN,
+        TEST_VLAN50_MAC,
+    );
+    let mut enabled_meta = txn_meta_v4(11, TCP_FLAG_SYN, enabled_pkt.len() as u16);
+    enabled_meta.ingress_vlan_id = 60;
+
+    let (enabled_batch, _) = txn_run_descriptor(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &enabled_pkt,
+        enabled_meta,
+    );
+    assert_eq!(
+        enabled_batch.unknown_vlan_dropped, 0,
+        "enabled sibling VID 60 must not be dropped"
+    );
+    assert_eq!(
+        sessions.len(),
+        2,
+        "enabled sibling VID 60 must admit and create forward+reverse session entries normally"
+    );
+    assert_eq!(
+        binding.scratch.scratch_forwards.len(),
+        1,
+        "enabled sibling VID 60 must forward normally"
+    );
+}
 }

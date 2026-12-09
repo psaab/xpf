@@ -201,7 +201,7 @@ func buildRouteSnapshots(cfg *config.Config, interfaces []InterfaceSnapshot, ove
 // WIRED provider returning unknown still fails closed below, because
 // there the absence of a verdict is a real ownership gap.
 func connectedRowPeerOwned(cfg *config.Config, iface InterfaceSnapshot, provider RGPrimaryProvider) bool {
-	if cfg == nil || cfg.Chassis.Cluster == nil || iface.RedundancyGroup <= 0 {
+	if cfg == nil || cfg.Chassis.Cluster == nil || iface.RedundancyGroup <= 0 || interfaceRowClusterDisabled(cfg, iface) {
 		return false
 	}
 	if provider == nil {

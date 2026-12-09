@@ -16665,3 +16665,926 @@ fn recursive_static_reject_terminal_15948() {
         r6.next_hops
     );
 }
+
+/// #19306: a disabled tagged logical unit (`unit N vlan-id V disable`) must not
+/// retain its `(parent, VID)` ingress identity, its security zone (direct or
+/// fanned up to the trunk parent), its egress entry, or live FIB usability,
+/// while an enabled sibling VLAN on the same trunk continues forwarding and
+/// re-enabling restores full identity.
+#[test]
+fn disabled_tagged_unit_fenced_at_ingress_and_zone_19306() {
+    use crate::afxdp::forwarding::{
+        resolve_ingress_logical_ifindex, unknown_ingress_vlan, zone_pair_ids_for_flow,
+    };
+    use crate::afxdp::poll_descriptor::prerouting_ingress_scope_for_poll_stages as prerouting_ingress_scope;
+    use crate::afxdp::test_fixtures::v5;
+
+    const TRUST_ID: u32 = 11;
+    const DMZ_ID: u32 = 12;
+    const UNTRUST_ID: u32 = 13;
+
+    let build = |unit100_disabled: bool| {
+        build_forwarding_state(&v5(ConfigSnapshot {
+            zones: vec![
+                ZoneSnapshot {
+                    name: "trust".into(),
+                    id: TRUST_ID,
+                    ..Default::default()
+                },
+                ZoneSnapshot {
+                    name: "dmz".into(),
+                    id: DMZ_ID,
+                    ..Default::default()
+                },
+                ZoneSnapshot {
+                    name: "untrust".into(),
+                    id: UNTRUST_ID,
+                    ..Default::default()
+                },
+            ],
+            interfaces: vec![
+                InterfaceSnapshot {
+                    name: "ge-0/0/1".into(),
+                    linux_name: "ge-0-0-1".into(),
+                    ifindex: 10,
+                    hardware_addr: "02:00:00:00:00:10".into(),
+                    is_unit: Some(false),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.100".into(),
+                    linux_name: "ge-0-0-1.100".into(),
+                    parent_linux_name: "ge-0-0-1".into(),
+                    zone: "trust".into(),
+                    egress_zone: "trust".into(),
+                    ifindex: 11,
+                    parent_ifindex: 10,
+                    vlan_id: 100,
+                    hardware_addr: "02:00:00:00:00:11".into(),
+                    admin_disabled: unit100_disabled,
+                    is_unit: Some(true),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.200".into(),
+                    linux_name: "ge-0-0-1.200".into(),
+                    parent_linux_name: "ge-0-0-1".into(),
+                    zone: "dmz".into(),
+                    egress_zone: "dmz".into(),
+                    ifindex: 12,
+                    parent_ifindex: 10,
+                    vlan_id: 200,
+                    hardware_addr: "02:00:00:00:00:12".into(),
+                    is_unit: Some(true),
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/2.0".into(),
+                    linux_name: "ge-0-0-2".into(),
+                    zone: "untrust".into(),
+                    egress_zone: "untrust".into(),
+                    ifindex: 20,
+                    hardware_addr: "02:00:00:00:00:20".into(),
+                    is_unit: Some(true),
+                    ..Default::default()
+                },
+            ],
+            default_policy: "deny".into(),
+            policies: vec![
+                crate::PolicyRuleSnapshot {
+                    name: "allow-trust-untrust".into(),
+                    from_zone: "trust".into(),
+                    to_zone: "untrust".into(),
+                    source_addresses: vec!["any".into()],
+                    destination_addresses: vec!["any".into()],
+                    applications: vec!["any".into()],
+                    action: "permit".into(),
+                    ..Default::default()
+                },
+                crate::PolicyRuleSnapshot {
+                    name: "allow-dmz-untrust".into(),
+                    from_zone: "dmz".into(),
+                    to_zone: "untrust".into(),
+                    source_addresses: vec!["any".into()],
+                    destination_addresses: vec!["any".into()],
+                    applications: vec!["any".into()],
+                    action: "permit".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }))
+    };
+
+    let s = build(true);
+    assert!(
+        unknown_ingress_vlan(&s, 10, 100),
+        "disabled tagged unit (parent=10, vid=100) must be unknown at ingress"
+    );
+    assert!(
+        unknown_ingress_vlan(&s, 11, 100),
+        "disabled tagged child ifindex (11, vid=100) must be unknown at ingress"
+    );
+    assert!(
+        unknown_ingress_vlan(&s, 11, 0),
+        "disabled tagged child ifindex (11, vid=0) must be rejected at ingress"
+    );
+    assert!(
+        unknown_ingress_vlan(&s, 10, 0),
+        "VID 0 on tagged-only trunk parent 10 must remain unknown"
+    );
+    assert_eq!(
+        resolve_ingress_logical_ifindex(&s, 10, 100),
+        None,
+        "disabled tagged unit must not resolve in ingress_logical_ifindex"
+    );
+    assert_eq!(
+        s.ifindex_to_zone_id.get(&11),
+        None,
+        "disabled tagged unit must not retain an ingress security zone"
+    );
+    assert_eq!(
+        s.egress_zone_id(11),
+        0,
+        "disabled tagged unit must not retain an egress security zone"
+    );
+    assert!(
+        !s.egress.contains_key(&11),
+        "disabled tagged unit must not enter state.egress"
+    );
+    assert!(
+        s.egress_link_down.contains(&11),
+        "disabled tagged unit must be marked link-down for FIB failover"
+    );
+    assert_eq!(
+        s.ifindex_to_zone_id.get(&10),
+        Some(&DMZ_ID),
+        "disabled unit .100 must not fan up trust or contest enabled sibling .200 on parent 10"
+    );
+    assert_eq!(
+        prerouting_ingress_scope(&s, 10, 100, None, None).zone_name,
+        "",
+        "prerouting scope for disabled VLAN 100 must carry empty zone"
+    );
+    assert_eq!(
+        zone_pair_ids_for_flow(&s, 11, 20),
+        (0, UNTRUST_ID),
+        "disabled unit must resolve from_zone=0 so policy denies"
+    );
+
+    // Enabled sibling .200 on the same trunk continues working normally.
+    assert!(
+        !unknown_ingress_vlan(&s, 10, 200),
+        "enabled sibling (parent=10, vid=200) must remain admitted"
+    );
+    assert_eq!(
+        resolve_ingress_logical_ifindex(&s, 10, 200),
+        Some(12),
+        "enabled sibling must resolve to logical ifindex 12"
+    );
+    assert_eq!(s.ifindex_to_zone_id.get(&12), Some(&DMZ_ID));
+    assert_eq!(s.egress_zone_id(12), DMZ_ID);
+    assert!(s.egress.contains_key(&12));
+    assert!(!s.egress_link_down.contains(&12));
+    assert_eq!(zone_pair_ids_for_flow(&s, 12, 20), (DMZ_ID, UNTRUST_ID));
+
+    // Re-enabling unit 100 restores normal ingress, zone, and egress identity.
+    let reenabled = build(false);
+    assert!(!unknown_ingress_vlan(&reenabled, 10, 100));
+    assert_eq!(resolve_ingress_logical_ifindex(&reenabled, 10, 100), Some(11));
+    assert_eq!(reenabled.ifindex_to_zone_id.get(&11), Some(&TRUST_ID));
+    assert_eq!(reenabled.egress_zone_id(11), TRUST_ID);
+    assert!(reenabled.egress.contains_key(&11));
+    assert!(!reenabled.egress_link_down.contains(&11));
+    assert_eq!(zone_pair_ids_for_flow(&reenabled, 11, 20), (TRUST_ID, UNTRUST_ID));
+}
+
+/// #19306: bondless RETH synthetic tagged logical unit (`reth0.100 disable`)
+/// must be fenced out of ingress, zone, egress, and zone_to_rgs while enabled
+/// sibling `reth0.200` on the same RETH parent forwards normally.
+#[test]
+fn disabled_tagged_reth_unit_fenced_19306() {
+    use crate::afxdp::forwarding::{resolve_ingress_logical_ifindex, unknown_ingress_vlan};
+    use crate::afxdp::test_fixtures::v5;
+
+    const TRUST_ID: u32 = 21;
+    const DMZ_ID: u32 = 22;
+    const SYNTH_100: i32 = 200_100;
+    const SYNTH_200: i32 = 200_200;
+
+    let s = build_forwarding_state(&v5(ConfigSnapshot {
+        zones: vec![
+            ZoneSnapshot {
+                name: "trust".into(),
+                id: TRUST_ID,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "dmz".into(),
+                id: DMZ_ID,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "reth0".into(),
+                linux_name: "ge-0-0-1".into(),
+                ifindex: 10,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.100".into(),
+                linux_name: "ge-0-0-1.100".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: SYNTH_100,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                admin_disabled: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.200".into(),
+                linux_name: "ge-0-0-1.200".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "dmz".into(),
+                egress_zone: "dmz".into(),
+                ifindex: SYNTH_200,
+                parent_ifindex: 10,
+                vlan_id: 200,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }));
+
+    assert!(unknown_ingress_vlan(&s, 10, 100));
+    assert!(unknown_ingress_vlan(&s, SYNTH_100, 100));
+    assert!(unknown_ingress_vlan(&s, SYNTH_100, 0));
+    assert_eq!(resolve_ingress_logical_ifindex(&s, 10, 100), None);
+    assert_eq!(s.ifindex_to_zone_id.get(&SYNTH_100), None);
+    assert_eq!(s.egress_zone_id(SYNTH_100), 0);
+    assert!(!s.egress.contains_key(&SYNTH_100));
+    assert!(s.egress_link_down.contains(&SYNTH_100));
+    assert_eq!(
+        s.zone_to_rgs.get(&TRUST_ID),
+        None,
+        "disabled RETH unit must not register its RG in zone_to_rgs"
+    );
+
+    assert!(!unknown_ingress_vlan(&s, 10, 200));
+    assert_eq!(resolve_ingress_logical_ifindex(&s, 10, 200), Some(SYNTH_200));
+    assert_eq!(s.ifindex_to_zone_id.get(&SYNTH_200), Some(&DMZ_ID));
+    assert_eq!(s.egress_zone_id(SYNTH_200), DMZ_ID);
+    assert!(s.egress.contains_key(&SYNTH_200));
+    assert!(!s.egress_link_down.contains(&SYNTH_200));
+    assert_eq!(s.zone_to_rgs.get(&DMZ_ID), Some(&vec![1]));
+}
+
+/// #19306: disabling a whole physical/RETH trunk (`iface.disable`) fences the
+/// parent and every tagged unit out of ingress, zone, and egress state.
+#[test]
+fn disabled_whole_iface_tagged_units_fenced_19306() {
+    use crate::afxdp::forwarding::{resolve_ingress_logical_ifindex, unknown_ingress_vlan};
+    use crate::afxdp::test_fixtures::v5;
+
+    const TRUST_ID: u32 = 31;
+    const DMZ_ID: u32 = 32;
+
+    let s = build_forwarding_state(&v5(ConfigSnapshot {
+        zones: vec![
+            ZoneSnapshot {
+                name: "trust".into(),
+                id: TRUST_ID,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "dmz".into(),
+                id: DMZ_ID,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/1".into(),
+                linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: 10,
+                hardware_addr: "02:00:00:00:00:10".into(),
+                admin_disabled: true,
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1.100".into(),
+                linux_name: "ge-0-0-1.100".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: 11,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                hardware_addr: "02:00:00:00:00:11".into(),
+                admin_disabled: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1.200".into(),
+                linux_name: "ge-0-0-1.200".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "dmz".into(),
+                egress_zone: "dmz".into(),
+                ifindex: 12,
+                parent_ifindex: 10,
+                vlan_id: 200,
+                hardware_addr: "02:00:00:00:00:12".into(),
+                admin_disabled: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }));
+
+    for (ifx, vid) in [(10, 0), (10, 100), (10, 200), (11, 100), (11, 0), (12, 200), (12, 0)] {
+        assert!(
+            unknown_ingress_vlan(&s, ifx, vid),
+            "whole-IFD disable must reject ({ifx}, vid={vid})"
+        );
+    }
+    assert_eq!(resolve_ingress_logical_ifindex(&s, 10, 100), None);
+    assert_eq!(resolve_ingress_logical_ifindex(&s, 10, 200), None);
+    for ifx in [10, 11, 12] {
+        assert_eq!(s.ifindex_to_zone_id.get(&ifx), None);
+        assert_eq!(s.egress_zone_id(ifx), 0);
+        assert!(!s.egress.contains_key(&ifx));
+        assert!(s.egress_link_down.contains(&ifx));
+    }
+}
+
+/// #19306/#19478: when only this node's local physical RETH member is disabled
+/// (`admin_disabled=true, connected_rg_peer_owned=true, redundancy_group=1`),
+/// local RX must stay fenced while peer-owned HA forwarding metadata
+/// (`egress`, `egress_zone`, `zone_to_rgs`, `peer_owned_rgs`, non-link-down FIB
+/// routes for `HAInactive -> FabricRedirect`) remains intact; conversely, a
+/// cluster-wide disabled RETH unit (`connected_rg_peer_owned=false`) is fully
+/// fenced.
+#[test]
+fn peer_owned_local_member_disabled_reth_preserves_ha_fences_rx_19306() {
+    use crate::afxdp::forwarding::{
+        fabric_nat_scope_stamp_id, resolve_ingress_logical_ifindex, unknown_ingress_vlan,
+    };
+    use crate::afxdp::test_fixtures::v5;
+
+    const WAN_ID: u32 = 41;
+    const DMZ_ID: u32 = 42;
+    const OTHER_VRF_ZONE_ID: u32 = 43;
+    const VRF_DOMAIN: u32 = 100_001;
+
+    // Arm (a): node0 local physical member disabled while reth0.100 is enabled
+    // cluster-wide and owned by healthy peer node1, with another VRF active on
+    // the firewall (`has_routing_domains == true`).
+    let local_member_disabled = build_forwarding_state(&v5(ConfigSnapshot {
+        zones: vec![
+            ZoneSnapshot {
+                name: "wan".into(),
+                id: WAN_ID,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "other".into(),
+                id: OTHER_VRF_ZONE_ID,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/1".into(),
+                linux_name: "ge-0-0-1".into(),
+                ifindex: 10,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                egress_zone: "wan".into(),
+                admin_disabled: true,
+                connected_rg_peer_owned: true,
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0".into(),
+                linux_name: "ge-0-0-1".into(),
+                zone: "wan".into(),
+                egress_zone: "wan".into(),
+                ifindex: 10,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                admin_disabled: true,
+                connected_rg_peer_owned: true,
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.100".into(),
+                linux_name: "ge-0-0-1.100".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "wan".into(),
+                egress_zone: "wan".into(),
+                ifindex: 11,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                admin_disabled: true,
+                connected_rg_peer_owned: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+            // Unrelated active VRF interface so `state.has_routing_domains` is true
+            // and `zone_routing_domain` for peer-owned `WAN_ID` is exercised.
+            InterfaceSnapshot {
+                name: "ge-0/0/3.0".into(),
+                linux_name: "ge-0-0-3".into(),
+                zone: "other".into(),
+                egress_zone: "other".into(),
+                ifindex: 30,
+                routing_instance: "vrf-other".into(),
+                routing_domain: 100_009,
+                hardware_addr: "02:bf:72:00:00:30".into(),
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        routes: vec![crate::RouteSnapshot {
+            table: "inet.0".into(),
+            family: "inet".into(),
+            destination: "0.0.0.0/0".into(),
+            next_hops: vec!["172.16.80.1@reth0.100".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+
+    // Local RX fenced on parent and child (all VIDs).
+    for (ifx, vid) in [(10, 100), (11, 100), (11, 0), (10, 0)] {
+        assert!(
+            unknown_ingress_vlan(&local_member_disabled, ifx, vid),
+            "peer-owned locally-disabled RETH must fence local RX ({ifx}, vid={vid})"
+        );
+    }
+    assert_eq!(
+        resolve_ingress_logical_ifindex(&local_member_disabled, 10, 100),
+        None
+    );
+    assert_eq!(local_member_disabled.ifindex_to_zone_id.get(&11), None);
+    assert_eq!(local_member_disabled.ifindex_to_zone_id.get(&10), None);
+
+    // Peer-owned HA forwarding metadata preserved for split-RG cross-chassis transit.
+    assert!(local_member_disabled.peer_owned_rgs.contains(&1));
+    assert!(!local_member_disabled.egress_link_down.contains(&11));
+    assert_eq!(local_member_disabled.egress_zone_id(11), WAN_ID);
+    assert_eq!(
+        local_member_disabled
+            .ifindex_to_config_name
+            .get(&11)
+            .map(String::as_str),
+        Some("reth0.100"),
+        "peer-owned locally-disabled RETH unit must retain config name for NAT scope"
+    );
+    let stamp_id = fabric_nat_scope_stamp_id(WAN_ID, "reth0.100", "");
+    assert_eq!(
+        local_member_disabled
+            .fabric_nat_scope_id_to_identity
+            .get(&stamp_id),
+        Some(&FabricNatScopeIdentity {
+            zone_id: WAN_ID,
+            ifindex: 11,
+            redundancy_group: 1,
+        }),
+        "V2 fabric NAT scope identity must be populated for peer-owned reth0.100"
+    );
+    assert!(local_member_disabled.has_routing_domains);
+    assert_eq!(
+        local_member_disabled.zone_routing_domain.get(&WAN_ID),
+        Some(&0),
+        "zone_routing_domain for peer-owned default-VRF WAN must resolve to 0 when another VRF is active"
+    );
+    assert!(!local_member_disabled.ambiguous_fabric_zone_ids.contains(&WAN_ID));
+    let eg = local_member_disabled
+        .egress
+        .get(&11)
+        .expect("peer-owned locally-disabled RETH must keep state.egress for HAInactive -> FabricRedirect");
+    assert_eq!(eg.redundancy_group, 1);
+    assert_eq!(eg.primary_v4, None);
+    assert_eq!(
+        local_member_disabled.zone_to_rgs.get(&WAN_ID),
+        Some(&vec![1]),
+        "zone_to_rgs must retain RG 1 so inbound fabric punts from active peer are accepted"
+    );
+    let default_route = local_member_disabled
+        .routes_v4
+        .get("inet.0")
+        .and_then(|routes| routes.first())
+        .expect("default route via @reth0.100");
+    assert_eq!(default_route.next_hops.len(), 1);
+    assert_eq!(default_route.next_hops[0].ifindex, 11);
+    assert!(
+        !default_route.next_hops[0].link_down,
+        "peer-owned @reth0.100 route must stay non-link-down so HA enforcement redirects to peer"
+    );
+
+    // Arm (a2): untagged VRF peer-owned RETH `reth0.0` where Go emits
+    // `"ge-0/0/1"` (domain=0, ri="") alphabetically BEFORE `"reth0"` and
+    // `"reth0.0"` (domain=100_001, ri="vrf-a") on shared ifindex 10.
+    // Must keep atomic `(ri, domain)` and unit-over-base config name so
+    // `@reth0.0` routes in `vrf-a.inet.0`, `zone_routing_domain`, and V2
+    // fabric NAT scope all resolve while local RX `(10, 0)` stays fenced.
+    let untagged_vrf_peer = build_forwarding_state(&v5(ConfigSnapshot {
+        zones: vec![ZoneSnapshot {
+            name: "wan".into(),
+            id: WAN_ID,
+            ..Default::default()
+        }],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/1".into(),
+                linux_name: "ge-0-0-1".into(),
+                egress_zone: "wan".into(),
+                ifindex: 10,
+                redundancy_group: 1,
+                routing_instance: "".into(),
+                routing_domain: 0,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                admin_disabled: true,
+                connected_rg_peer_owned: true,
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0".into(),
+                linux_name: "ge-0-0-1".into(),
+                zone: "wan".into(),
+                egress_zone: "wan".into(),
+                ifindex: 10,
+                redundancy_group: 1,
+                routing_instance: "".into(),
+                routing_domain: 0,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                admin_disabled: true,
+                connected_rg_peer_owned: true,
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.0".into(),
+                linux_name: "ge-0-0-1".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "wan".into(),
+                egress_zone: "wan".into(),
+                ifindex: 10,
+                parent_ifindex: 10,
+                redundancy_group: 1,
+                routing_instance: "vrf-a".into(),
+                routing_domain: VRF_DOMAIN,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                admin_disabled: true,
+                connected_rg_peer_owned: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        routes: vec![crate::RouteSnapshot {
+            table: "vrf-a.inet.0".into(),
+            family: "inet".into(),
+            destination: "0.0.0.0/0".into(),
+            next_hops: vec!["172.16.80.1@reth0.0".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    assert!(unknown_ingress_vlan(&untagged_vrf_peer, 10, 0));
+    assert_eq!(untagged_vrf_peer.ifindex_to_zone_id.get(&10), None);
+    assert_eq!(
+        untagged_vrf_peer
+            .ifindex_to_routing_instance
+            .get(&10)
+            .map(String::as_str),
+        Some("vrf-a"),
+        "member row reth0.0 must atomically overwrite ge-0/0/1's empty routing_instance"
+    );
+    assert_eq!(
+        untagged_vrf_peer.ifindex_to_routing_domain.get(&10),
+        Some(&VRF_DOMAIN)
+    );
+    assert_eq!(
+        untagged_vrf_peer
+            .ifindex_to_config_name
+            .get(&10)
+            .map(String::as_str),
+        Some("reth0.0"),
+        "unit row reth0.0 must beat base rows ge-0/0/1 and reth0 on shared ifindex 10"
+    );
+    assert_eq!(
+        untagged_vrf_peer.zone_routing_domain.get(&WAN_ID),
+        Some(&VRF_DOMAIN)
+    );
+    assert!(!untagged_vrf_peer.ambiguous_fabric_zone_ids.contains(&WAN_ID));
+    let vrf_stamp_id = fabric_nat_scope_stamp_id(WAN_ID, "reth0.0", "vrf-a");
+    assert_eq!(
+        untagged_vrf_peer
+            .fabric_nat_scope_id_to_identity
+            .get(&vrf_stamp_id),
+        Some(&FabricNatScopeIdentity {
+            zone_id: WAN_ID,
+            ifindex: 10,
+            redundancy_group: 1,
+        })
+    );
+    let vrf_route = untagged_vrf_peer
+        .routes_v4
+        .get("vrf-a.inet.0")
+        .and_then(|routes| routes.first())
+        .expect("vrf-a default route via @reth0.0");
+    assert_eq!(vrf_route.next_hops.len(), 1);
+    assert_eq!(vrf_route.next_hops[0].ifindex, 10);
+    assert!(!vrf_route.next_hops[0].link_down);
+
+    // Arm (b): cluster-wide reth0.100 disable (connected_rg_peer_owned=false)
+    // alongside enabled peer-owned sibling reth0.200.
+    let cluster_unit_disabled = build_forwarding_state(&v5(ConfigSnapshot {
+        zones: vec![
+            ZoneSnapshot {
+                name: "wan".into(),
+                id: WAN_ID,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "dmz".into(),
+                id: DMZ_ID,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "reth0".into(),
+                linux_name: "ge-0-0-1".into(),
+                zone: "dmz".into(),
+                egress_zone: "dmz".into(),
+                ifindex: 10,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                connected_rg_peer_owned: true,
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.100".into(),
+                linux_name: "ge-0-0-1.100".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "wan".into(),
+                egress_zone: "".into(),
+                ifindex: 11,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                admin_disabled: true,
+                connected_rg_peer_owned: false,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "reth0.200".into(),
+                linux_name: "ge-0-0-1.200".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "dmz".into(),
+                egress_zone: "dmz".into(),
+                ifindex: 12,
+                parent_ifindex: 10,
+                vlan_id: 200,
+                redundancy_group: 1,
+                hardware_addr: "02:bf:72:00:00:10".into(),
+                connected_rg_peer_owned: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }));
+
+    assert!(unknown_ingress_vlan(&cluster_unit_disabled, 10, 100));
+    assert!(unknown_ingress_vlan(&cluster_unit_disabled, 11, 100));
+    assert!(unknown_ingress_vlan(&cluster_unit_disabled, 11, 0));
+    assert_eq!(cluster_unit_disabled.ifindex_to_zone_id.get(&11), None);
+    assert_eq!(cluster_unit_disabled.egress_zone_id(11), 0);
+    assert!(!cluster_unit_disabled.egress.contains_key(&11));
+    assert!(cluster_unit_disabled.egress_link_down.contains(&11));
+    assert_eq!(cluster_unit_disabled.zone_to_rgs.get(&WAN_ID), None);
+
+    assert!(!unknown_ingress_vlan(&cluster_unit_disabled, 10, 200));
+    assert_eq!(cluster_unit_disabled.egress_zone_id(12), DMZ_ID);
+    assert!(cluster_unit_disabled.egress.contains_key(&12));
+    assert!(!cluster_unit_disabled.egress_link_down.contains(&12));
+    assert_eq!(cluster_unit_disabled.zone_to_rgs.get(&DMZ_ID), Some(&vec![1]));
+}
+
+/// #19306: verify (a) real Go-shaped base row (`zone` matching enabled sibling)
+/// triggers zero false zone contest and keeps corroborated `egress_zone_id`,
+/// and (b) a disabled-only tagged trunk carrying non-empty `base.zone` (kept to
+/// avoid binding-plan churn) does not enter `ifindex_to_zone_id` or poison a
+/// VRF-backed zone's `zone_routing_domain` / `ambiguous_fabric_zone_ids`.
+#[test]
+fn disabled_unit_base_zone_no_false_contest_and_vrf_domain_intact_19306() {
+    use crate::afxdp::forwarding::unknown_ingress_vlan;
+
+    const ALPHA_ID: u32 = 51;
+    const TRUST_ID: u32 = 52;
+    const VRF_DOMAIN: u32 = 100_001;
+
+    // Arm (a): Go-shaped base row (`zone="trust", egress_zone="trust"`) with
+    // disabled .100 ("alpha") and enabled .200 ("trust").
+    let mixed = build_forwarding_state(&ConfigSnapshot {
+        zones: vec![
+            ZoneSnapshot {
+                name: "alpha".into(),
+                id: ALPHA_ID,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "trust".into(),
+                id: TRUST_ID,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/1".into(),
+                linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: 10,
+                hardware_addr: "02:00:00:00:00:10".into(),
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1.100".into(),
+                linux_name: "ge-0-0-1.100".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "alpha".into(),
+                egress_zone: "".into(),
+                ifindex: 11,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                hardware_addr: "02:00:00:00:00:11".into(),
+                admin_disabled: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1.200".into(),
+                linux_name: "ge-0-0-1.200".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: 12,
+                parent_ifindex: 10,
+                vlan_id: 200,
+                hardware_addr: "02:00:00:00:00:12".into(),
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(mixed.ifindex_to_zone_id.get(&10), Some(&TRUST_ID));
+    assert_eq!(mixed.egress_zone_id(10), TRUST_ID);
+    assert_eq!(mixed.ifindex_to_zone_id.get(&11), None);
+    assert!(unknown_ingress_vlan(&mixed, 10, 100));
+    assert!(!unknown_ingress_vlan(&mixed, 10, 200));
+
+    // Arm (b): disabled-only tagged trunk in VRF-backed zone "trust" beside an
+    // active VRF interface in "trust".
+    let disabled_only_vrf = build_forwarding_state(&ConfigSnapshot {
+        zones: vec![ZoneSnapshot {
+            name: "trust".into(),
+            id: TRUST_ID,
+            ..Default::default()
+        }],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/1".into(),
+                linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "".into(),
+                ifindex: 10,
+                routing_domain: 0,
+                hardware_addr: "02:00:00:00:00:10".into(),
+                is_unit: Some(false),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/1.100".into(),
+                linux_name: "ge-0-0-1.100".into(),
+                parent_linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "".into(),
+                ifindex: 11,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                routing_instance: "vrf-a".into(),
+                routing_domain: VRF_DOMAIN,
+                hardware_addr: "02:00:00:00:00:11".into(),
+                admin_disabled: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/2.0".into(),
+                linux_name: "ge-0-0-2".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: 20,
+                routing_instance: "vrf-a".into(),
+                routing_domain: VRF_DOMAIN,
+                hardware_addr: "02:00:00:00:00:20".into(),
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        disabled_only_vrf.ifindex_to_zone_id.get(&10),
+        None,
+        "disabled-only trunk base must not enter ifindex_to_zone_id"
+    );
+    assert_eq!(disabled_only_vrf.ifindex_to_zone_id.get(&11), None);
+    assert_eq!(disabled_only_vrf.ifindex_to_zone_id.get(&20), Some(&TRUST_ID));
+    assert!(
+        !disabled_only_vrf.ambiguous_fabric_zone_ids.contains(&TRUST_ID),
+        "disabled-only trunk base must not poison VRF zone into ambiguous_fabric_zone_ids"
+    );
+    assert_eq!(
+        disabled_only_vrf.zone_routing_domain.get(&TRUST_ID),
+        Some(&VRF_DOMAIN),
+        "VRF zone_routing_domain must stay intact"
+    );
+    assert!(unknown_ingress_vlan(&disabled_only_vrf, 10, 0));
+    assert!(unknown_ingress_vlan(&disabled_only_vrf, 10, 100));
+}
+
+/// #19306: a disabled sibling row appearing AFTER an enabled row on a shared
+/// ifindex must not clobber the enabled row's `ifindex_to_name` or MAC.
+#[test]
+fn disabled_sibling_on_shared_ifindex_does_not_clobber_enabled_metadata_19306() {
+    const TRUST_ID: u32 = 61;
+
+    let s = build_forwarding_state(&ConfigSnapshot {
+        zones: vec![ZoneSnapshot {
+            name: "trust".into(),
+            id: TRUST_ID,
+            ..Default::default()
+        }],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "wg0.1".into(),
+                linux_name: "wg0".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: 20,
+                hardware_addr: "02:00:00:00:00:21".into(),
+                is_unit: Some(true),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "wg0.0".into(),
+                linux_name: "wg0-disabled".into(),
+                zone: "trust".into(),
+                egress_zone: "".into(),
+                ifindex: 20,
+                hardware_addr: "02:00:00:00:00:99".into(),
+                admin_disabled: true,
+                is_unit: Some(true),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(s.ifindex_to_name.get(&20).map(String::as_str), Some("wg0"));
+    assert_eq!(
+        s.egress.get(&20).map(|e| e.src_mac),
+        Some([0x02, 0x00, 0x00, 0x00, 0x00, 0x21])
+    );
+}

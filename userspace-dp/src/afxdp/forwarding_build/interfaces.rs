@@ -356,6 +356,52 @@ mod warning_text_tests_10520 {
 /// numeric-suffix test read a dotted base row as a unit row. `None` (old
 /// Go, tests, fixtures) falls back to that same suffix test, which is
 /// old-Go behavior exactly.
+/// #19306/#19478: true when a row is administratively disabled ONLY because
+/// this node's local physical RETH member is disabled while the RETH/unit is
+/// enabled cluster-wide and currently owned by the healthy HA peer
+/// (`connected_rg_peer_owned && redundancy_group > 0`). Local RX/ingress stays
+/// fenced (the local member is down), while peer-owned HA forwarding metadata
+/// (`egress`, `egress_zone`, `zone_to_rgs`, `peer_owned_rgs`, and non-link-down
+/// FIB usability for `HAInactive -> FabricRedirect`) remains intact so split-RG
+/// cross-chassis fabric forwarding continues working.
+#[inline]
+fn is_peer_owned_local_member_disabled(iface: &InterfaceSnapshot) -> bool {
+    iface.admin_disabled && iface.connected_rg_peer_owned && iface.redundancy_group > 0
+}
+
+/// #19306: trunk parent ifindexes whose child logical units are ALL
+/// cluster-disabled (`admin_disabled` and not peer-owned local-member-only
+/// disabled), with at least one tagged child unit and no enabled logical unit
+/// on the parent itself. Go keeps `base.zone` non-empty on such rows to avoid
+/// AF_XDP binding-plan churn, so Rust must not admit that derived zone into
+/// `ifindex_to_zone_id`, `egress_zone_claim`, `zone_routing_domain`, or
+/// `fabric_nat_scope_ids`.
+fn disabled_only_trunk_parents(snapshot: &ConfigSnapshot) -> BTreeSet<i32> {
+    let mut has_tagged_child: BTreeSet<i32> = BTreeSet::new();
+    let mut has_active_child_or_self_unit: BTreeSet<i32> = BTreeSet::new();
+    for iface in &snapshot.interfaces {
+        if iface.ifindex <= 0 || !is_logical_unit_row(&iface.name, iface.is_unit) {
+            continue;
+        }
+        let cluster_disabled =
+            iface.admin_disabled && !is_peer_owned_local_member_disabled(iface);
+        if iface.parent_ifindex > 0 && iface.parent_ifindex != iface.ifindex {
+            if iface.vlan_id > 0 {
+                has_tagged_child.insert(iface.parent_ifindex);
+            }
+            if !cluster_disabled {
+                has_active_child_or_self_unit.insert(iface.parent_ifindex);
+            }
+        } else if !cluster_disabled {
+            has_active_child_or_self_unit.insert(iface.ifindex);
+        }
+    }
+    has_tagged_child
+        .into_iter()
+        .filter(|parent| !has_active_child_or_self_unit.contains(parent))
+        .collect()
+}
+
 fn is_logical_unit_row(name: &str, is_unit: Option<bool>) -> bool {
     if let Some(structural) = is_unit {
         return structural;
@@ -395,6 +441,9 @@ pub(super) fn ingress_unit_by_logical(
             iface.ifindex
         };
         let row = super::validated::RowIds::try_from_row(iface)?;
+        if iface.admin_disabled {
+            continue;
+        }
         *rows_by_key.entry((bind_ifindex, row.vlan)).or_default() += 1;
     }
     let mut out = FastMap::default();
@@ -408,6 +457,9 @@ pub(super) fn ingress_unit_by_logical(
             iface.ifindex
         };
         let row = super::validated::RowIds::try_from_row(iface)?;
+        if iface.admin_disabled {
+            continue;
+        }
         if rows_by_key.get(&(bind_ifindex, row.vlan)).copied() != Some(1) {
             continue;
         }
@@ -431,7 +483,10 @@ pub(super) fn ingress_unit_by_logical(
 fn unit_zone_claims(snapshot: &ConfigSnapshot) -> BTreeMap<i32, UnitZoneClaim> {
     let mut out: BTreeMap<i32, UnitZoneClaim> = BTreeMap::new();
     for iface in &snapshot.interfaces {
-        if iface.ifindex <= 0 || !is_logical_unit_row(&iface.name, iface.is_unit) {
+        if iface.ifindex <= 0
+            || iface.admin_disabled
+            || !is_logical_unit_row(&iface.name, iface.is_unit)
+        {
             continue;
         }
         match out.entry(iface.ifindex) {
@@ -455,6 +510,7 @@ fn unit_rows_with_empty_zone_10520(snapshot: &ConfigSnapshot) -> std::collection
     let mut out = std::collections::BTreeSet::new();
     for iface in &snapshot.interfaces {
         if iface.ifindex > 0
+            && !iface.admin_disabled
             && is_logical_unit_row(&iface.name, iface.is_unit)
             && iface.zone.is_empty()
         {
@@ -518,6 +574,7 @@ fn unit_host_inbound_claims(snapshot: &ConfigSnapshot) -> BTreeMap<i32, UnitHost
     let mut out: BTreeMap<i32, UnitHostInboundClaim> = BTreeMap::new();
     for iface in &snapshot.interfaces {
         if iface.ifindex <= 0
+            || iface.admin_disabled
             || !iface.host_inbound_configured
             || !is_logical_unit_row(&iface.name, iface.is_unit)
         {
@@ -545,6 +602,7 @@ fn unit_host_inbound_claims(snapshot: &ConfigSnapshot) -> BTreeMap<i32, UnitHost
     // no vote, preserving every pre-#16501 unconfigured-only verdict.
     for iface in &snapshot.interfaces {
         if iface.ifindex <= 0
+            || iface.admin_disabled
             || iface.host_inbound_configured
             || !is_logical_unit_row(&iface.name, iface.is_unit)
         {
@@ -626,7 +684,7 @@ fn unit_host_inbound_ifindexes_precompute(snapshot: &ConfigSnapshot) -> BTreeSet
     snapshot
         .interfaces
         .iter()
-        .filter(|iface| iface.ifindex > 0 && iface.host_inbound_configured)
+        .filter(|iface| iface.ifindex > 0 && !iface.admin_disabled && iface.host_inbound_configured)
         .filter(|iface| is_logical_unit_row(&iface.name, iface.is_unit))
         .map(|iface| iface.ifindex)
         .collect()
@@ -810,10 +868,165 @@ pub(super) fn populate_interfaces(
     let unit_host_inbound_claim_map = unit_host_inbound_claims(snapshot);
     let disputed_host_inbound_ifindexes =
         disputed_host_inbound_ifindexes_precompute(&unit_host_inbound_claim_map);
+    // #19306: track enabled vs admin-disabled ifindexes so purely-disabled
+    // ifindexes (including disabled tagged units and disabled whole IFDs)
+    // are fenced out of zone/egress/FIB identity without disturbing enabled
+    // siblings that share a base netdev (e.g. unit 0 disabled beside an
+    // enabled VLAN child) or peer-owned locally-disabled RETH members (#19478).
+    let disabled_only_trunks = disabled_only_trunk_parents(snapshot);
+    let mut enabled_ifindexes: std::collections::BTreeSet<i32> =
+        std::collections::BTreeSet::new();
+    let mut admin_disabled_ifindexes: std::collections::BTreeSet<i32> =
+        std::collections::BTreeSet::new();
+    let mut admin_disabled_link_down_ifindexes: std::collections::BTreeSet<i32> =
+        std::collections::BTreeSet::new();
+    let mut admin_disabled_lifeline_ifindexes: std::collections::BTreeSet<i32> =
+        std::collections::BTreeSet::new();
+    // #19306/#19478: row-order-independent accumulators for peer-owned
+    // locally-disabled RETH rows (`is_peer_owned_local_member_disabled`),
+    // flushed after the walk only for ifindexes with no enabled row so they
+    // never clobber an enabled sibling and keep routing-instance/domain atomic
+    // (#9821/#9956) and unit-over-base config-name precedence (#16061).
+    let mut peer_disabled_unit_config_names: BTreeMap<i32, String> = BTreeMap::new();
+    let mut peer_disabled_base_config_names: BTreeMap<i32, String> = BTreeMap::new();
+    let mut peer_disabled_contested_config_names: std::collections::BTreeSet<i32> =
+        std::collections::BTreeSet::new();
+    let mut peer_disabled_routing: BTreeMap<i32, (String, u32)> = BTreeMap::new();
     for iface in &snapshot.interfaces {
         if iface.ifindex <= 0 {
             continue;
         }
+        if iface.admin_disabled {
+            // #2391 integrity backstop stays fail-closed on unknown zones even
+            // when a row is administratively disabled.
+            if !iface.zone.is_empty() && !state.zone_name_to_id.contains_key(&iface.zone) {
+                return Err(
+                    crate::policy::SnapshotIntegrityError::InterfaceUnknownZone {
+                        interface: iface.name.clone(),
+                        zone: iface.zone.clone(),
+                    },
+                );
+            }
+            let label = if iface.linux_name.is_empty() {
+                iface.name.clone()
+            } else {
+                iface.linux_name.clone()
+            };
+            state.ifindex_to_name.entry(iface.ifindex).or_insert(label);
+            // Retain IfaceIndex resolution so enabled sibling VLAN units can
+            // still inherit their parent NIC MAC when unit 0 collapses and is
+            // disabled (#14575), static routes naming a disabled interface
+            // resolve to a link-down next-hop rather than an unresolved route,
+            // and peer-owned locally-disabled RETH routes resolve to the peer.
+            name_to_ifindex
+                .entry(iface.name.clone())
+                .or_insert(iface.ifindex);
+            if !iface.linux_name.is_empty() {
+                linux_to_ifindex
+                    .entry(iface.linux_name.clone())
+                    .or_insert(iface.ifindex);
+            }
+            if let Some(mac) = parse_mac(&iface.hardware_addr) {
+                mac_by_ifindex.entry(iface.ifindex).or_insert(mac);
+            }
+            admin_disabled_ifindexes.insert(iface.ifindex);
+            if is_host_inbound_lifeline(&iface.name) {
+                admin_disabled_lifeline_ifindexes.insert(iface.ifindex);
+            }
+            if is_peer_owned_local_member_disabled(iface) {
+                // #19306/#19478: local member disabled while RETH/unit is
+                // enabled cluster-wide and owned by the peer — fence local RX
+                // (`ifindex_to_zone_id`, parent fan-up, local/connected
+                // addresses), while preserving peer-owned HA forwarding
+                // metadata (`peer_owned_ifindexes`, `peer_owned_rgs`,
+                // `egress_zone_claim`/`zones_carried`, atomic routing-instance/
+                // domain, and config name for V2 fabric NAT scope + `@rethX.Y`
+                // routes + `zone_to_rgs`).
+                peer_owned_ifindexes.insert(iface.ifindex);
+                state.peer_owned_rgs.insert(iface.redundancy_group);
+                if is_logical_unit_row(&iface.name, iface.is_unit) {
+                    match peer_disabled_unit_config_names.entry(iface.ifindex) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(iface.name.clone());
+                        }
+                        std::collections::btree_map::Entry::Occupied(slot) => {
+                            if slot.get() != &iface.name {
+                                peer_disabled_contested_config_names.insert(iface.ifindex);
+                            }
+                        }
+                    }
+                } else {
+                    peer_disabled_base_config_names.insert(iface.ifindex, iface.name.clone());
+                }
+                if iface.routing_domain != 0
+                    && iface.routing_domain != crate::session::QUARANTINED_ROUTING_DOMAIN
+                {
+                    peer_disabled_routing.insert(
+                        iface.ifindex,
+                        (iface.routing_instance.clone(), iface.routing_domain),
+                    );
+                } else if !peer_disabled_routing
+                    .get(&iface.ifindex)
+                    .is_some_and(|(_, domain)| *domain != 0)
+                {
+                    peer_disabled_routing.insert(
+                        iface.ifindex,
+                        (iface.routing_instance.clone(), iface.routing_domain),
+                    );
+                }
+                match egress_zone_claim.entry(iface.ifindex) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(EgressZoneClaim::Decided(iface.egress_zone.clone()));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        let merged = slot.get().merge(&iface.egress_zone);
+                        slot.insert(merged);
+                    }
+                }
+                zones_carried
+                    .entry(iface.ifindex)
+                    .or_default()
+                    .insert(iface.zone.clone());
+            } else {
+                admin_disabled_link_down_ifindexes.insert(iface.ifindex);
+            }
+            continue;
+        }
+        // #19306: a trunk base row whose child logical units are ALL
+        // cluster-disabled retains a non-empty `zone` on the wire so AF_XDP
+        // binding-plan keys do not churn, but must not enter active zone,
+        // egress-zone, VRF domain, or fabric NAT scope maps.
+        if !is_logical_unit_row(&iface.name, iface.is_unit)
+            && disabled_only_trunks.contains(&iface.ifindex)
+        {
+            if !iface.zone.is_empty() && !state.zone_name_to_id.contains_key(&iface.zone) {
+                return Err(
+                    crate::policy::SnapshotIntegrityError::InterfaceUnknownZone {
+                        interface: iface.name.clone(),
+                        zone: iface.zone.clone(),
+                    },
+                );
+            }
+            let label = if iface.linux_name.is_empty() {
+                iface.name.clone()
+            } else {
+                iface.linux_name.clone()
+            };
+            state.ifindex_to_name.entry(iface.ifindex).or_insert(label);
+            name_to_ifindex
+                .entry(iface.name.clone())
+                .or_insert(iface.ifindex);
+            if !iface.linux_name.is_empty() {
+                linux_to_ifindex
+                    .entry(iface.linux_name.clone())
+                    .or_insert(iface.ifindex);
+            }
+            if let Some(mac) = parse_mac(&iface.hardware_addr) {
+                mac_by_ifindex.entry(iface.ifindex).or_insert(mac);
+            }
+            continue;
+        }
+        enabled_ifindexes.insert(iface.ifindex);
         if iface.link_up == Some(false) {
             state.egress_link_down.insert(iface.ifindex);
         }
@@ -1254,9 +1467,6 @@ pub(super) fn populate_interfaces(
         // interface with no sentinel while packets still reached it.
         let mut registered_local = false;
         for addr in &iface.addresses {
-            if iface.admin_disabled {
-                continue;
-            }
             // #2409: fail CLOSED on an unparseable interface address rather
             // than silently `continue`-ing past it. The pre-fix skip lost the
             // connected route / local-address / interface-NAT material for
@@ -1715,6 +1925,58 @@ pub(super) fn populate_interfaces(
 
     for ifindex in &peer_owned_ifindexes {
         state.egress_link_down.remove(ifindex);
+        if !enabled_ifindexes.contains(ifindex)
+            && !peer_disabled_contested_config_names.contains(ifindex)
+            && !state.ifindex_to_config_name.contains_key(ifindex)
+        {
+            if let Some(unit_name) = peer_disabled_unit_config_names.get(ifindex) {
+                state
+                    .ifindex_to_config_name
+                    .insert(*ifindex, unit_name.clone());
+            } else if let Some(base_name) = peer_disabled_base_config_names.get(ifindex) {
+                state
+                    .ifindex_to_config_name
+                    .insert(*ifindex, base_name.clone());
+            }
+        }
+    }
+    for (ifindex, (ri, domain)) in peer_disabled_routing {
+        if enabled_ifindexes.contains(&ifindex) {
+            continue;
+        }
+        state.ifindex_to_routing_instance.insert(ifindex, ri);
+        if domain != 0 {
+            state.ifindex_to_routing_domain.insert(ifindex, domain);
+            state.has_routing_domains = true;
+        }
+    }
+    // #19306: purely admin-disabled ifindexes (no enabled row shares the
+    // ifindex) are armed with an empty fail-closed host-inbound sentinel
+    // (mirroring #10644), and non-peer-owned disabled ifindexes are marked
+    // link-down for FIB route usability/failover. Peer-owned locally-disabled
+    // RETH ifindexes stay out of `egress_link_down` so outbound routes reach
+    // `HAInactive -> FabricRedirect` to the healthy peer (#19478).
+    for ifindex in &admin_disabled_ifindexes {
+        if enabled_ifindexes.contains(ifindex) {
+            continue;
+        }
+        if admin_disabled_link_down_ifindexes.contains(ifindex)
+            && !peer_owned_ifindexes.contains(ifindex)
+        {
+            state.egress_link_down.insert(*ifindex);
+        }
+        if !state.ifindex_to_zone_id.contains_key(ifindex)
+            && !state.ifindex_host_inbound.contains_key(ifindex)
+            && !admin_disabled_lifeline_ifindexes.contains(ifindex)
+        {
+            state.ifindex_host_inbound.insert(
+                *ifindex,
+                crate::afxdp::types::ZoneHostInbound {
+                    ndp_excluded: true,
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     // #16061: the config-name refusal must be OBSERVABLE for the same reason
@@ -1727,7 +1989,9 @@ pub(super) fn populate_interfaces(
             .interfaces
             .iter()
             .filter(|row| {
-                row.ifindex == *ifindex && is_logical_unit_row(&row.name, row.is_unit)
+                !row.admin_disabled
+                    && row.ifindex == *ifindex
+                    && is_logical_unit_row(&row.name, row.is_unit)
             })
             .map(|row| row.name.as_str())
             .collect();
@@ -1880,7 +2144,10 @@ pub(super) fn populate_interfaces(
     if state.has_routing_domains {
         let mut parent_zone_domains: FastMap<(i32, u32), FastSet<u32>> = FastMap::default();
         for iface in &snapshot.interfaces {
-            if iface.parent_ifindex <= 0 || iface.zone.is_empty() {
+            if iface.parent_ifindex <= 0
+                || (iface.admin_disabled && !is_peer_owned_local_member_disabled(iface))
+                || iface.zone.is_empty()
+            {
                 continue;
             }
             let Some(zone_id) = state.zone_name_to_id.get(&iface.zone).copied() else {
@@ -1895,7 +2162,16 @@ pub(super) fn populate_interfaces(
         }
 
         let mut ambiguous: FastSet<u32> = FastSet::default();
-        for (ifindex, zone_id) in state.ifindex_to_zone_id.iter() {
+        let zone_members = state.ifindex_to_zone_id.iter().chain(
+            state
+                .ifindex_unambiguous_zone_id
+                .iter()
+                .filter(|(ifindex, _)| {
+                    peer_owned_ifindexes.contains(ifindex)
+                        && !state.ifindex_to_zone_id.contains_key(ifindex)
+                }),
+        );
+        for (ifindex, zone_id) in zone_members {
             if *zone_id == 0 {
                 continue;
             }
@@ -1961,9 +2237,13 @@ pub(super) fn populate_egress(
 ) -> Result<(), crate::policy::SnapshotIntegrityError> {
     let mut tagged_only_ingress_ifindexes = FastSet::default();
     let mut untagged_unit_ifindexes = FastSet::default();
+    let mut enabled_egress_ifindexes = FastSet::default();
+    let mut disabled_ingress_ifindexes = FastSet::default();
     let mut row_zone_by_ifindex = BTreeMap::<i32, Option<u32>>::new();
     for iface in &snapshot.interfaces {
-        if iface.ifindex <= 0 {
+        if iface.ifindex <= 0
+            || (iface.admin_disabled && !is_peer_owned_local_member_disabled(iface))
+        {
             continue;
         }
         let zone_id = state
@@ -2031,36 +2311,6 @@ pub(super) fn populate_egress(
         // fails the snapshot closed rather than wrapping to a
         // different VLAN (a different L2 domain).
         let vlan_id = super::validated::RowIds::try_from_row(iface)?.vlan.get();
-        if iface.parent_ifindex > 0 && vlan_id > 0 {
-            // Generic XDP on a VLAN child runs after Linux strips the wire
-            // tag. VID 0 there is the child's configured VLAN, not untagged
-            // parent ingress, so only the bind parent is tagged-only.
-            tagged_only_ingress_ifindexes.insert(bind_ifindex);
-        }
-        // The base interface row is not a logical untagged identity. Unit 0
-        // without a VLAN id is explicit and keeps its existing VID-0 fallback.
-        // Old Go and fixture snapshots may omit `is_unit`; use the shared
-        // structural/fallback detector, then parse the terminal unit number
-        // once for both the unit-0 fallback and the nonzero-unit skip below.
-        let logical_unit_number = if is_logical_unit_row(&iface.name, iface.is_unit) {
-            iface
-                .name
-                .rsplit_once('.')
-                .and_then(|(_, unit)| unit.parse::<u32>().ok())
-        } else {
-            None
-        };
-        // #14334: a disabled or unzoned unit 0 owns no VID-0 identity and
-        // must not clear tagged-only. Legacy rows (`is_unit: None`) carry
-        // no zone/admin metadata to judge, so preserve #11297 ownership.
-        let legacy_row = iface.is_unit.is_none();
-        if logical_unit_number == Some(0)
-            && vlan_id == 0
-            && (legacy_row || (!iface.admin_disabled && !iface.zone.is_empty()))
-        {
-            untagged_unit_ifindexes.insert(bind_ifindex);
-        }
-
         // #2706: validate the MTU ONCE here instead of narrowing it with an
         // unchecked `iface.mtu.max(0) as usize`. A NEGATIVE value fails the
         // snapshot closed rather than collapsing to 0 — which the egress MTU
@@ -2068,65 +2318,9 @@ pub(super) fn populate_egress(
         // enforcement. 0 (the legitimate "unknown MTU" sentinel) stays
         // permissive.
         let mtu = super::validated::InterfaceMtu::try_from_snapshot(iface.mtu, &iface.name)?.get();
-        let ingress_key = (bind_ifindex, vlan_id);
-        // An untagged nonzero logical unit does not own the parent's VID-0
-        // ingress key. A MAC-less tunnel unit can carry `parent_ifindex`
-        // for its base while receiving traffic on a distinct ifindex;
-        // mapping the parent key to that sibling would reject a valid
-        // snapshot and misidentify untagged traffic on the base.
-        let untagged_nonzero_unit =
-            vlan_id == 0 && logical_unit_number.is_some_and(|unit| unit != 0);
-        if iface.parent_ifindex > 0 {
-            if !untagged_nonzero_unit {
-                if let Some((first_ifindex, first_interface)) =
-                    parent_bound_ingress_owners.get(&ingress_key)
-                {
-                    if *first_ifindex != iface.ifindex {
-                        return Err(
-                            crate::policy::SnapshotIntegrityError::InterfaceDuplicateIngressKey {
-                                bind_ifindex,
-                                vlan_id,
-                                first_ifindex: *first_ifindex,
-                                second_ifindex: iface.ifindex,
-                                first_interface: (*first_interface).to_string(),
-                                second_interface: iface.name.clone(),
-                            },
-                        );
-                    }
-                } else {
-                    parent_bound_ingress_owners
-                        .insert(ingress_key, (iface.ifindex, iface.name.as_str()));
-                }
-                // Parent-bound units with a real VID own the parent/VLAN key;
-                // unit 0 owns the untagged key. Keep rejecting distinct
-                // logical ifindexes that collide on either identity.
-                // Parent-bound rows use `insert` so they take precedence
-                // over a base-interface row, while the base row below uses
-                // `or_insert` so the intentional base-row fallback remains
-                // intact when no parent-bound unit claims the key.
-                state
-                    .ingress_logical_ifindex
-                    .insert(ingress_key, iface.ifindex);
-            }
-        } else {
-            state
-                .ingress_logical_ifindex
-                .entry(ingress_key)
-                .or_insert(iface.ifindex);
-        }
-        let src_mac = match parse_mac(&iface.hardware_addr)
-            .or_else(|| iface_ctx.mac_by_ifindex.get(&bind_ifindex).copied())
-            .or_else(|| iface.tunnel.then_some([0; 6]))
-        {
-            Some(mac) => mac,
-            None => continue,
-        };
-        // #921: resolve zone name → u32 at build time.
-        // #2391: a non-empty zone name absent from the zone table fails CLOSED
-        // (consistent with populate_interfaces); an empty zone (unzoned
-        // interface) maps to 0, the legitimate "no zone" case. Kept as the
-        // integrity check even though the value below comes from the ledger:
-        // an unresolvable zone NAME must still reject the snapshot here.
+        // #921/#2391: a non-empty zone name absent from the zone table fails
+        // CLOSED (consistent with populate_interfaces) even for admin-disabled
+        // rows; an empty zone (unzoned interface) maps to 0.
         if !iface.zone.is_empty() && !state.zone_name_to_id.contains_key(&iface.zone) {
             return Err(
                 crate::policy::SnapshotIntegrityError::InterfaceUnknownZone {
@@ -2135,6 +2329,112 @@ pub(super) fn populate_egress(
                 },
             );
         }
+        if iface.parent_ifindex > 0 && vlan_id > 0 {
+            // Generic XDP on a VLAN child runs after Linux strips the wire
+            // tag. VID 0 there is the child's configured VLAN, not untagged
+            // parent ingress, so only the bind parent is tagged-only.
+            tagged_only_ingress_ifindexes.insert(bind_ifindex);
+            if iface.admin_disabled {
+                // #19306: also record purely-disabled VLAN children so both
+                // `(child, vid)` and generic-XDP stripped-tag `(child, 0)` drop
+                // at the poll head.
+                disabled_ingress_ifindexes.insert(iface.ifindex);
+            }
+        }
+        // #19306: an admin-disabled row owns no `(bind_ifindex, vlan_id)`
+        // ingress identity and no VID-0 unit-0 identity, so local RX on a
+        // disabled VLAN drops fail-closed in `unknown_ingress_vlan` before
+        // MAC/ARP/session/policy adjudication. A cluster-wide disabled row also
+        // gets no `state.egress` entry; a peer-owned locally-disabled RETH
+        // member (#19478) keeps its `state.egress` entry (with local RX fenced
+        // via `disabled_ingress_ifindexes`) so outbound split-RG routes hit
+        // `HAInactive -> FabricRedirect` to the healthy peer.
+        let peer_owned_local_disabled = is_peer_owned_local_member_disabled(iface);
+        if iface.admin_disabled && !peer_owned_local_disabled {
+            continue;
+        }
+        if peer_owned_local_disabled {
+            disabled_ingress_ifindexes.insert(iface.ifindex);
+        } else {
+            enabled_egress_ifindexes.insert(iface.ifindex);
+            // The base interface row is not a logical untagged identity. Unit 0
+            // without a VLAN id is explicit and keeps its existing VID-0 fallback.
+            // Old Go and fixture snapshots may omit `is_unit`; use the shared
+            // structural/fallback detector, then parse the terminal unit number
+            // once for both the unit-0 fallback and the nonzero-unit skip below.
+            let logical_unit_number = if is_logical_unit_row(&iface.name, iface.is_unit) {
+                iface
+                    .name
+                    .rsplit_once('.')
+                    .and_then(|(_, unit)| unit.parse::<u32>().ok())
+            } else {
+                None
+            };
+            // #14334: a disabled or unzoned unit 0 owns no VID-0 identity and
+            // must not clear tagged-only. Legacy rows (`is_unit: None`) carry
+            // no zone metadata to judge, so preserve #11297 ownership.
+            let legacy_row = iface.is_unit.is_none();
+            if logical_unit_number == Some(0)
+                && vlan_id == 0
+                && (legacy_row || !iface.zone.is_empty())
+            {
+                untagged_unit_ifindexes.insert(bind_ifindex);
+            }
+
+            let ingress_key = (bind_ifindex, vlan_id);
+            // An untagged nonzero logical unit does not own the parent's VID-0
+            // ingress key. A MAC-less tunnel unit can carry `parent_ifindex`
+            // for its base while receiving traffic on a distinct ifindex;
+            // mapping the parent key to that sibling would reject a valid
+            // snapshot and misidentify untagged traffic on the base.
+            let untagged_nonzero_unit =
+                vlan_id == 0 && logical_unit_number.is_some_and(|unit| unit != 0);
+            if iface.parent_ifindex > 0 {
+                if !untagged_nonzero_unit {
+                    if let Some((first_ifindex, first_interface)) =
+                        parent_bound_ingress_owners.get(&ingress_key)
+                    {
+                        if *first_ifindex != iface.ifindex {
+                            return Err(
+                                crate::policy::SnapshotIntegrityError::InterfaceDuplicateIngressKey {
+                                    bind_ifindex,
+                                    vlan_id,
+                                    first_ifindex: *first_ifindex,
+                                    second_ifindex: iface.ifindex,
+                                    first_interface: (*first_interface).to_string(),
+                                    second_interface: iface.name.clone(),
+                                },
+                            );
+                        }
+                    } else {
+                        parent_bound_ingress_owners
+                            .insert(ingress_key, (iface.ifindex, iface.name.as_str()));
+                    }
+                    // Parent-bound units with a real VID own the parent/VLAN key;
+                    // unit 0 owns the untagged key. Keep rejecting distinct
+                    // logical ifindexes that collide on either identity.
+                    // Parent-bound rows use `insert` so they take precedence
+                    // over a base-interface row, while the base row below uses
+                    // `or_insert` so the intentional base-row fallback remains
+                    // intact when no parent-bound unit claims the key.
+                    state
+                        .ingress_logical_ifindex
+                        .insert(ingress_key, iface.ifindex);
+                }
+            } else {
+                state
+                    .ingress_logical_ifindex
+                    .entry(ingress_key)
+                    .or_insert(iface.ifindex);
+            }
+        }
+        let src_mac = match parse_mac(&iface.hardware_addr)
+            .or_else(|| iface_ctx.mac_by_ifindex.get(&bind_ifindex).copied())
+            .or_else(|| iface.tunnel.then_some([0; 6]))
+        {
+            Some(mac) => mac,
+            None => continue,
+        };
         // #6722: take the row's zone from the LEDGER, not from the row itself.
         // `state.egress` is keyed by ifindex and written last-write-wins, so
         // several identities sharing one ifindex each overwrite the previous
@@ -2330,12 +2630,14 @@ pub(super) fn populate_egress(
     // not fall back to the parent's / unit-0 identity: leave VID 0 rejected.
     let mut native_unit_by_parent = BTreeMap::<i32, i32>::new();
     for iface in &snapshot.interfaces {
-        // #14334: only a zoned, enabled native unit owns VID 0; legacy
-        // rows (`is_unit: None`) have no metadata to judge (#11297).
+        // #14334/#19306: only a zoned, enabled native unit owns VID 0;
+        // `admin_disabled` is honored unconditionally even on legacy rows
+        // (`is_unit: None`), while empty zone preserves #11297 legacy rows.
         if iface.ifindex <= 0
             || iface.parent_ifindex <= 0
+            || iface.admin_disabled
             || !is_logical_unit_row(&iface.name, iface.is_unit)
-            || (iface.is_unit.is_some() && (iface.admin_disabled || iface.zone.is_empty()))
+            || (iface.is_unit.is_some() && iface.zone.is_empty())
         {
             continue;
         }
@@ -2383,7 +2685,7 @@ pub(super) fn populate_egress(
     // (native) or via the main loop (unit 0); native-without-unit already
     // removed its key in the loop above.
     for iface in &snapshot.interfaces {
-        if iface.is_unit.is_some() && (iface.admin_disabled || iface.zone.is_empty()) {
+        if iface.admin_disabled || (iface.is_unit.is_some() && iface.zone.is_empty()) {
             // #17206: prune comparisons use the decoded VlanId, not raw.
             let row_vlan = super::validated::RowIds::try_from_row(iface)?.vlan.get();
             let is_unit0 = is_logical_unit_row(&iface.name, iface.is_unit)
@@ -2442,6 +2744,13 @@ pub(super) fn populate_egress(
     }
     tagged_only_ingress_ifindexes.retain(|ifindex| !untagged_unit_ifindexes.contains(ifindex));
     tagged_only_ingress_ifindexes.extend(native_vlan_without_unit);
+    for disabled_ifindex in disabled_ingress_ifindexes {
+        if !enabled_egress_ifindexes.contains(&disabled_ifindex)
+            && !untagged_unit_ifindexes.contains(&disabled_ifindex)
+        {
+            tagged_only_ingress_ifindexes.insert(disabled_ifindex);
+        }
+    }
     state.tagged_only_ingress_ifindexes = tagged_only_ingress_ifindexes;
     Ok(())
 }
@@ -2468,7 +2777,9 @@ pub(super) fn populate_egress(
 pub(super) fn populate_zone_to_rgs(snapshot: &ConfigSnapshot, state: &mut ForwardingState) {
     let mut row_zone_by_ifindex = BTreeMap::<i32, Option<u32>>::new();
     for iface in &snapshot.interfaces {
-        if iface.ifindex <= 0 {
+        if iface.ifindex <= 0
+            || (iface.admin_disabled && !is_peer_owned_local_member_disabled(iface))
+        {
             continue;
         }
         // #15742f: blank rows veto only when they alias a zoned unit on
@@ -2477,7 +2788,8 @@ pub(super) fn populate_zone_to_rgs(snapshot: &ConfigSnapshot, state: &mut Forwar
         // `reth1.0`) does not vote. A resolved zone claims directly.
         let zone_id = if iface.zone.is_empty() {
             let aliases_unit = snapshot.interfaces.iter().any(|unit| {
-                unit.ifindex == iface.ifindex
+                (!unit.admin_disabled || is_peer_owned_local_member_disabled(unit))
+                    && unit.ifindex == iface.ifindex
                     && is_logical_unit_row(&unit.name, unit.is_unit)
                     && unit
                         .name
@@ -2508,7 +2820,9 @@ pub(super) fn populate_zone_to_rgs(snapshot: &ConfigSnapshot, state: &mut Forwar
     }
 
     for iface in &snapshot.interfaces {
-        if iface.ifindex <= 0 {
+        if iface.ifindex <= 0
+            || (iface.admin_disabled && !is_peer_owned_local_member_disabled(iface))
+        {
             continue;
         }
         let Some(zone_id) = state.zone_name_to_id.get(&iface.zone).copied() else {
@@ -2538,47 +2852,69 @@ pub(super) fn populate_fabric_nat_scope_ids(state: &mut ForwardingState) {
     let mut scope_by_id: BTreeMap<u32, (u32, String, String, i32, i32)> = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();
 
-    for (ifindex, zone_id) in &state.ifindex_to_zone_id {
-        if *zone_id == 0 {
+    // #19306/#19478: include peer-owned locally-disabled RETH ifindexes
+    // (present in `ifindex_unambiguous_zone_id` + `egress` with `rg > 0`,
+    // intentionally absent from `ifindex_to_zone_id` to fence local RX) so V2
+    // fabric-stamped punts from the active peer resolve their NAT scope.
+    let scope_entries: Vec<(i32, u32)> = state
+        .ifindex_to_zone_id
+        .iter()
+        .chain(
+            state
+                .ifindex_unambiguous_zone_id
+                .iter()
+                .filter(|(ifindex, _)| {
+                    !state.ifindex_to_zone_id.contains_key(ifindex)
+                        && state
+                            .egress
+                            .get(ifindex)
+                            .is_some_and(|egress| egress.redundancy_group > 0)
+                }),
+        )
+        .map(|(&ifindex, &zone_id)| (ifindex, zone_id))
+        .collect();
+
+    for &(ifindex, zone_id) in &scope_entries {
+        if zone_id == 0 {
             continue;
         }
         let ifname = state
             .ifindex_to_config_name
-            .get(ifindex)
+            .get(&ifindex)
             .map(String::as_str)
             .unwrap_or("");
         let routing_instance = state
             .ifindex_to_routing_instance
-            .get(ifindex)
+            .get(&ifindex)
             .map(String::as_str)
             .unwrap_or("");
         let redundancy_group = state
             .egress
-            .get(ifindex)
+            .get(&ifindex)
             .map_or(0, |egress| egress.redundancy_group);
         let id =
-            super::super::forwarding::fabric_nat_scope_stamp_id(*zone_id, ifname, routing_instance);
+            super::super::forwarding::fabric_nat_scope_stamp_id(zone_id, ifname, routing_instance);
 
         match scope_by_id.get_mut(&id) {
             Some((old_zone, old_ifname, old_ri, old_ifindex, old_rg)) => {
-                if *old_zone != *zone_id
+                if *old_zone != zone_id
                     || old_ifname != ifname
                     || old_ri != routing_instance
                     || *old_rg != redundancy_group
                 {
                     ambiguous.insert(id);
                 } else {
-                    *old_ifindex = (*old_ifindex).min(*ifindex);
+                    *old_ifindex = (*old_ifindex).min(ifindex);
                 }
             }
             None => {
                 scope_by_id.insert(
                     id,
                     (
-                        *zone_id,
+                        zone_id,
                         ifname.to_string(),
                         routing_instance.to_string(),
-                        *ifindex,
+                        ifindex,
                         redundancy_group,
                     ),
                 );
@@ -2588,24 +2924,24 @@ pub(super) fn populate_fabric_nat_scope_ids(state: &mut ForwardingState) {
 
     state.ifindex_to_fabric_nat_scope_id.clear();
     state.fabric_nat_scope_id_to_identity.clear();
-    for (ifindex, zone_id) in &state.ifindex_to_zone_id {
-        if *zone_id == 0 {
+    for &(ifindex, zone_id) in &scope_entries {
+        if zone_id == 0 {
             continue;
         }
         let ifname = state
             .ifindex_to_config_name
-            .get(ifindex)
+            .get(&ifindex)
             .map(String::as_str)
             .unwrap_or("");
         let routing_instance = state
             .ifindex_to_routing_instance
-            .get(ifindex)
+            .get(&ifindex)
             .map(String::as_str)
             .unwrap_or("");
         let id =
-            super::super::forwarding::fabric_nat_scope_stamp_id(*zone_id, ifname, routing_instance);
+            super::super::forwarding::fabric_nat_scope_stamp_id(zone_id, ifname, routing_instance);
         if !ambiguous.contains(&id) {
-            state.ifindex_to_fabric_nat_scope_id.insert(*ifindex, id);
+            state.ifindex_to_fabric_nat_scope_id.insert(ifindex, id);
         }
     }
     for (id, (zone_id, _, _, ifindex, redundancy_group)) in scope_by_id {
