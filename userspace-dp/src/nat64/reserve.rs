@@ -506,6 +506,139 @@ fn reserve_synced_nat64_port_unless_peer_owns(
     .is_ok()
 }
 
+/// #19313: read-only cross-domain + allocator conflict check for non-owning
+/// (`canonical_key.is_none()`) lazy NAT64 revalidation paths. Never mutates
+/// allocator state or mints `holders == 0` records.
+pub(super) fn check_nat64_revalidation_port_unless_peer_owns(
+    prefix: &Nat64Prefix,
+    flow: crate::nat::SourceNatFlowKey,
+    snat_v4: std::net::Ipv4Addr,
+    port: u16,
+    addr_index: usize,
+    now_ns: u64,
+) -> bool {
+    let tuple = TranslatedTuple {
+        ip: IpAddr::V4(snat_v4),
+        port,
+    };
+    let iface_owned = prefix.iface_allocs.as_deref().is_some_and(|ia| {
+        let eff_owners = prefix
+            .iface_overlap_owners
+            .as_deref()
+            .or(prefix.overlap_owners.as_deref());
+        crate::nat::nat64_interface_owns(
+            &prefix.port_allocator,
+            eff_owners,
+            ia,
+            flow,
+            (snat_v4, port),
+        )
+    });
+    if iface_owned
+        || peer_owns_identity_in(
+            prefix.overlap_owners.as_deref(),
+            &prefix.port_allocator,
+            flow,
+            tuple,
+        )
+        || static_owns_wire_identity(
+            prefix.static_externals.as_deref(),
+            IpAddr::V4(snat_v4),
+            port,
+        )
+    {
+        return false;
+    }
+    crate::nat::check_nat64_pool_port_for_revalidation(
+        &prefix.port_allocator,
+        flow,
+        snat_v4,
+        port,
+        addr_index,
+        now_ns,
+    )
+}
+
+/// #19313: non-displacing revalidation twin of
+/// [`reserve_synced_nat64_port_unless_peer_owns`]. Confirms or re-reserves
+/// `(snat_v4, port)` for `flow` on `prefix.port_allocator` while enforcing the
+/// same peer/static/interface ownership boundaries (pre- and post-reserve),
+/// never displacing a newer different-tuple incumbent, and only rolling back
+/// state newly added by THIS call on a post-reserve race.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn reserve_nat64_revalidation_port_unless_peer_owns(
+    prefix: &Nat64Prefix,
+    flow: crate::nat::SourceNatFlowKey,
+    snat_v4: std::net::Ipv4Addr,
+    port: u16,
+    addr_index: usize,
+    now_ns: u64,
+    holder: crate::nat::NatHolder,
+) -> bool {
+    let tuple = TranslatedTuple {
+        ip: IpAddr::V4(snat_v4),
+        port,
+    };
+    let cross_domain_conflict = || {
+        let iface_owned = prefix.iface_allocs.as_deref().is_some_and(|ia| {
+            let eff_owners = prefix
+                .iface_overlap_owners
+                .as_deref()
+                .or(prefix.overlap_owners.as_deref());
+            crate::nat::nat64_interface_owns(
+                &prefix.port_allocator,
+                eff_owners,
+                ia,
+                flow,
+                (snat_v4, port),
+            )
+        });
+        iface_owned
+            || peer_owns_identity_in(
+                prefix.overlap_owners.as_deref(),
+                &prefix.port_allocator,
+                flow,
+                tuple,
+            )
+            || static_owns_wire_identity(
+                prefix.static_externals.as_deref(),
+                IpAddr::V4(snat_v4),
+                port,
+            )
+    };
+    if cross_domain_conflict() {
+        return false;
+    }
+    let res = crate::nat::reserve_nat64_pool_port_for_revalidation(
+        &prefix.port_allocator,
+        flow,
+        snat_v4,
+        port,
+        addr_index,
+        prefix.deterministic_v6,
+        now_ns,
+        holder,
+    );
+    if !res.is_ok() {
+        return false;
+    }
+    if cross_domain_conflict() {
+        if res.needs_rollback() {
+            release_nat64_pool_port(
+                &prefix.port_allocator,
+                flow,
+                snat_v4,
+                port,
+                now_ns,
+                true,
+                holder,
+            );
+        }
+        return false;
+    }
+    true
+}
+
 fn reserve_synced_nat64_allocation_with_holder(
     nat64: &Nat64State,
     key: &crate::session::SessionKey,

@@ -407,6 +407,7 @@ pub(crate) use source::{
     flowless_source_nat_rule_possible,
     match_source_nat_result_for_tuple_with_icmp,
     iface_peer_idle_any_contended,
+    nat64_interface_owns,
     nat64_peer_or_interface_owns_idle_import,
     nat64_refuse_if_interface_owns,
     nat64_rollback_idle_import,
@@ -421,8 +422,10 @@ pub(crate) use source::{
     release_synced_source_nat_allocation_untracked_preserving_persistent_hold,
     rollback_recorded_persistent_inbound,
     release_synced_source_nat_allocation_untracked,
+    check_nat64_pool_port_for_revalidation,
     reserve_nat64_pool_port,
     reserve_nat64_pool_port_capture_and_replace,
+    reserve_nat64_pool_port_for_revalidation,
     reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold,
     reserve_synced_source_nat_allocation_untracked_preserving_persistent_hold,
     reserve_synced_source_nat_allocation_untracked_with_hold,
@@ -446,9 +449,12 @@ pub(crate) use source::parse_source_nat_rules;
 // mint single-holder allocations.
 pub(crate) use source::retire_worker_from_pool_rules;
 pub(crate) use source::{
-    ChallengeSourceNat, challenge_source_nat_shape, pool_address_ranges_v4, source_nat_translation_matches,
-    source_nat_tuple_translation_possible,
+    ChallengeSourceNat, RevalidationReserveMode, SourceNatRevalidationOutcome,
+    challenge_source_nat_shape, pool_address_ranges_v4,
+    revalidate_and_reserve_source_nat_translation, source_nat_tuple_translation_possible,
 };
+#[cfg(test)]
+pub(crate) use source::source_nat_translation_matches;
 #[cfg(test)]
 pub(crate) use source::{
     match_source_nat, match_source_nat_result, match_source_nat_result_for_tuple,

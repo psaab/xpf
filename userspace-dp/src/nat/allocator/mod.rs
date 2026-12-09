@@ -841,6 +841,28 @@ impl ReseedOutcome {
 /// `(flow, translated)` is reserved once per worker: `handle_upsert_synced` runs
 /// on every worker (`afxdp/ha/session_import.rs` fans the entry out to each
 /// worker's command queue) against ONE shared allocator.
+/// #19313: outcome of a non-displacing revalidation reservation attempt,
+/// distinguishing whether this call mutated allocator state so a post-reserve
+/// cross-domain conflict race only rolls back state newly added by THIS call
+/// and never destroys a pre-existing carried-over reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RevalidationReserveResult {
+    Conflict,
+    AlreadyHeld,
+    AddedHolder,
+    InsertedNew,
+}
+
+impl RevalidationReserveResult {
+    pub(crate) fn is_ok(self) -> bool {
+        !matches!(self, Self::Conflict)
+    }
+
+    pub(crate) fn needs_rollback(self) -> bool {
+        matches!(self, Self::AddedHolder | Self::InsertedNew)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NatHolder {
     Untracked,
@@ -5255,6 +5277,21 @@ impl PortAllocator {
         now_ns: u64,
         holder: NatHolder,
     ) -> bool {
+        self.release_flow_matching_mode(flow, translated, None, now_ns, holder)
+    }
+
+    /// #19313: mode-checked twin of [`release_flow`]. When
+    /// `expected_address_only` is `Some(expected)`, refuses to unlink a
+    /// same-5-tuple, same-`(ip, port)` incumbent whose `address_only` mode
+    /// differs (e.g. stale PAT vs live `port no-translation` or vice versa).
+    pub(super) fn release_flow_matching_mode(
+        &self,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        expected_address_only: Option<bool>,
+        now_ns: u64,
+        holder: NatHolder,
+    ) -> bool {
         // #15956: `live` THEN the flow's shard; both are held for
         // the whole release so the record, its holder mask and the
         // lease/index side effects move as one critical section.
@@ -5263,7 +5300,9 @@ impl PortAllocator {
         let Some(existing) = self.shared.flows.get_in_shard(&__shard, &flow) else {
             return false;
         };
-        if existing.translated != translated {
+        if existing.translated != translated
+            || expected_address_only.is_some_and(|expected| existing.address_only != expected)
+        {
             return false;
         }
         if existing.persistent_key.is_none() {
@@ -5449,12 +5488,27 @@ impl PortAllocator {
         now_ns: u64,
         holder: NatHolder,
     ) -> bool {
+        self.rollback_flow_matching_mode(flow, translated, None, now_ns, holder)
+    }
+
+    /// #19313: mode-checked twin of [`rollback_flow`]; see
+    /// [`release_flow_matching_mode`].
+    pub(super) fn rollback_flow_matching_mode(
+        &self,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        expected_address_only: Option<bool>,
+        now_ns: u64,
+        holder: NatHolder,
+    ) -> bool {
         let mut live = self.lock_live();
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         let Some(existing) = self.shared.flows.get_in_shard(&__shard, &flow) else {
             return false;
         };
-        if existing.translated != translated {
+        if existing.translated != translated
+            || expected_address_only.is_some_and(|expected| existing.address_only != expected)
+        {
             return false;
         }
         if Self::drop_holder_locked(&self.shared.flows, &mut __shard, &flow, existing, holder) {
@@ -6705,7 +6759,122 @@ impl PortAllocator {
             holder,
             persistent,
             capture_previous_holders,
+            true,
             previous_snapshot,
+        )
+        .is_ok()
+    }
+
+    /// #19313: read-only ownership/conflict check for non-owning
+    /// (`canonical_key.is_none()`) lazy revalidation paths. Never mutates
+    /// allocator state or mints `holders == 0` reservations.
+    pub(super) fn check_flow_for_revalidation(
+        &self,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        addr_index: usize,
+        now_ns: u64,
+        persistent: Option<(PersistentSourceKey, u64)>,
+    ) -> bool {
+        if addr_index >= self.shared.occupancy.len() {
+            return false;
+        }
+        let live = self.lock_live();
+        let shard = self.shared.flows.shard_guard(&flow);
+        if let Some(existing) = self.shared.flows.get_in_shard(&shard, &flow) {
+            return existing.translated == translated && !existing.address_only;
+        }
+        if live.address_only_owns_wire_identity(&flow, translated) {
+            return false;
+        }
+        let mut own_lease_owns = false;
+        if let Some((key, _)) = persistent
+            && let Some(lease) = live.persistent_by_source.get(&key)
+        {
+            let lease_live = (!lease.revoked || lease.active_flows > 0 || lease.inbound_flows > 0)
+                && (lease.active_flows > 0
+                    || lease.inbound_flows > 0
+                    || lease.expires_at_ns > now_ns);
+            if lease_live {
+                if lease.translated != translated || lease.addr_index != addr_index {
+                    return false;
+                }
+                if !live.revoked_persistent.contains_key(&key) {
+                    own_lease_owns = true;
+                }
+            }
+        }
+        if own_lease_owns {
+            return true;
+        }
+        if self.shared.occupancy[addr_index].port_quarantined(translated.port, now_ns) {
+            return false;
+        }
+        self.shared.occupancy[addr_index]
+            .offset_of(translated.port)
+            .is_some_and(|offset| !self.shared.occupancy[addr_index].is_occupied(offset))
+    }
+
+    /// #19313: non-displacing twin of [`Self::reserve_flow_maybe_persistent`]
+    /// for lazy SNAT revalidation. Idempotently confirms/records `holder` when
+    /// `flow` already holds this exact PAT tuple, atomically claims it when
+    /// absent (e.g., fresh allocator after remove-then-restore or
+    /// narrow-then-widen), and fails closed if another flow or a newer
+    /// different-tuple incarnation already owns it.
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub(super) fn reserve_flow_for_revalidation(
+        &self,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        addr_index: usize,
+        deterministic: bool,
+        now_ns: u64,
+        holder: NatHolder,
+        persistent: Option<(PersistentSourceKey, u64)>,
+    ) -> RevalidationReserveResult {
+        let mut previous_snapshot = None;
+        self.reserve_flow_maybe_persistent_inner(
+            flow,
+            translated,
+            addr_index,
+            deterministic,
+            None,
+            now_ns,
+            holder,
+            persistent,
+            false,
+            false,
+            &mut previous_snapshot,
+        )
+    }
+
+    /// #19313: deterministic-identity twin of
+    /// [`Self::reserve_flow_for_revalidation`] for NAT64 revalidation.
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub(super) fn reserve_flow_for_revalidation_with_identity(
+        &self,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        addr_index: usize,
+        deterministic: bool,
+        deterministic_identity: Option<super::idle_lease_sync_8121::DeterministicPortedIdentity>,
+        now_ns: u64,
+        holder: NatHolder,
+        persistent: Option<(PersistentSourceKey, u64)>,
+    ) -> RevalidationReserveResult {
+        let mut previous_snapshot = None;
+        self.reserve_flow_maybe_persistent_inner(
+            flow,
+            translated,
+            addr_index,
+            deterministic,
+            deterministic_identity,
+            now_ns,
+            holder,
+            persistent,
+            false,
+            false,
+            &mut previous_snapshot,
         )
     }
 
@@ -6731,8 +6900,10 @@ impl PortAllocator {
             holder,
             persistent,
             capture_previous_holders,
+            true,
             previous_snapshot,
         )
+        .is_ok()
     }
 
     #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
@@ -6747,19 +6918,24 @@ impl PortAllocator {
         holder: NatHolder,
         persistent: Option<(PersistentSourceKey, u64)>,
         capture_previous_holders: bool,
+        replace_incumbent: bool,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
-    ) -> bool {
+    ) -> RevalidationReserveResult {
         if addr_index >= self.shared.occupancy.len() {
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         let mut live = self.capture_and_replace(&flow, capture_previous_holders);
         // A refresh of the same synced flow: if it already holds this exact
         // translated tuple, it is reserved — nothing to do. A changed tuple is
         // fully admitted below before the stale reservation is retired, so a
-        // refused re-decision preserves the incumbent.
+        // refused re-decision preserves the incumbent. When `replace_incumbent`
+        // is false (#19313 lazy revalidation), a different-tuple or mismatched-
+        // mode incumbent is newer and must never be displaced.
         let existing = self.shared.flows.get_in_shard(&live.shard, &flow);
         if let Some(existing) = existing {
-            if existing.translated == translated {
+            if existing.translated == translated && (replace_incumbent || !existing.address_only) {
+                let holder_bit = holder.bit();
+                let already_held = holder_bit == 0 || (existing.holders & holder_bit) != 0;
                 // #17033: count a synced PAT refresh as a reuse, like the
                 // synced address-only twin below; the pre-fix copy here was
                 // the only one of the 13 that skipped `reuses_total`.
@@ -6767,14 +6943,21 @@ impl PortAllocator {
                     self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 }
                 *previous_snapshot = live.previous_snapshot();
-                return true;
+                return if already_held {
+                    RevalidationReserveResult::AlreadyHeld
+                } else {
+                    RevalidationReserveResult::AddedHolder
+                };
+            }
+            if !replace_incumbent {
+                return RevalidationReserveResult::Conflict;
             }
         }
         // #13691: all refusals must happen before stale-incumbent teardown.
         // #10190: synced PAT reservations share the allocator with
         // address-only mints, which have no bitmap bit.
         if live.address_only_owns_wire_identity(&flow, translated) {
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         // The incumbent already consumes one tracked-flow slot; replacing it
         // does not add another.
@@ -6786,7 +6969,7 @@ impl PortAllocator {
             >= self.shared.max_tracked_flows
         {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         // #7360: a PERSISTENT synced flow joins its source's lease instead of
         // reserving the port again.
@@ -6852,7 +7035,7 @@ impl PortAllocator {
             if live.persistent_by_source.get(&key).is_some_and(|lease| {
                 lease.translated != translated || lease.addr_index != addr_index
             }) {
-                return false;
+                return RevalidationReserveResult::Conflict;
             }
         }
         // A mint's persistent-table capacity check may run pressure GC; do it
@@ -6864,14 +7047,14 @@ impl PortAllocator {
             persistent.is_some_and(|(key, _)| !live.persistent_by_source.contains_key(&key));
         if mints_persistent_lease && self.persistent_lease_capacity_reached(&mut live, now_ns) {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         if let Some((key, _)) = persistent {
             if mints_persistent_lease
                 && self.persistent_source_lease_capacity_reached(&mut live, &key, now_ns)
             {
                 self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-                return false;
+                return RevalidationReserveResult::Conflict;
             }
         }
         // Check bitmap ownership before teardown. The one allowed occupied
@@ -6896,7 +7079,7 @@ impl PortAllocator {
         if !own_lease_owns
             && self.shared.occupancy[addr_index].port_quarantined(translated.port, now_ns)
         {
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         if !incumbent_owns_candidate_bit
             && self.shared.occupancy[addr_index]
@@ -6908,7 +7091,7 @@ impl PortAllocator {
                 })
             })
         {
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         if let Some(existing) = existing {
             // #6528: mode-correct release only after the new tuple has passed
@@ -6916,28 +7099,32 @@ impl PortAllocator {
             self.unlink_live_allocation_captured(&mut live, &flow, existing, now_ns);
             Self::complete_persistent_lease_locked(&mut live, existing, now_ns);
         }
-        // A synced persistent flow joins its existing source lease when present.
+        // A synced/revalidated persistent flow joins its existing source lease when present.
         if let Some((persistent_key, timeout_ns)) = persistent {
             if let Some(lease) = live.persistent_by_source.get(&persistent_key).copied() {
                 // #8132/#17028: the shared 0->1 join re-arms the
                 // activation-rollback snapshot exactly as the local
                 // reuse path does (an idle #8121 import carries no
                 // previous state, so without it rollback deletes the
-                // lease and frees its port). Synced joins preserve
-                // peer origin: no promotion marker, no expiry refresh.
-                let lease_table::JoinOutcome::Joined { was_idle, .. } =
-                    lease_table::join_persistent_lease_locked(
-                        &mut live,
-                        persistent_key,
-                        lease_table::JoinPolicy {
-                            timeout_ns: bounded_persistent_nat_timeout_ns(timeout_ns),
-                            promote_imported: false,
-                            refresh_expiry: false,
-                        },
-                        now_ns,
-                    )
+                // lease and frees its port). Synced joins (`replace_incumbent == true`)
+                // preserve peer origin; active #19313 revalidation joins promote
+                // an imported lease and refresh its idle expiry.
+                let lease_table::JoinOutcome::Joined {
+                    was_idle,
+                    promotion_timeout_ns,
+                    ..
+                } = lease_table::join_persistent_lease_locked(
+                    &mut live,
+                    persistent_key,
+                    lease_table::JoinPolicy {
+                        timeout_ns: bounded_persistent_nat_timeout_ns(timeout_ns),
+                        promote_imported: !replace_incumbent,
+                        refresh_expiry: !replace_incumbent,
+                    },
+                    now_ns,
+                )
                 else {
-                    return false;
+                    return RevalidationReserveResult::Conflict;
                 };
                 if !self.shared.flows.try_insert_in_shard(
                     &mut live.shard,
@@ -6948,7 +7135,7 @@ impl PortAllocator {
                         addr_index,
                         deterministic,
                         address_only: false,
-                        promotion_timeout_ns: None,
+                        promotion_timeout_ns,
                         holders: holder.bit(),
                     },
                     self.shared.max_tracked_flows,
@@ -6967,11 +7154,11 @@ impl PortAllocator {
                         );
                     }
                     self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-                    return false;
+                    return RevalidationReserveResult::Conflict;
                 }
                 live.record_pat_owner(&flow, translated);
                 *previous_snapshot = live.previous_snapshot();
-                return true;
+                return RevalidationReserveResult::InsertedNew;
             }
         }
         // Never steal a port owned by a DIFFERENT live allocation: the bit CAS
@@ -6993,11 +7180,11 @@ impl PortAllocator {
         // still refuse — that path un-admits.)
         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         if !self.shared.occupancy[addr_index].reserve(translated.port) {
             self.shared.flows.unadmit_one();
-            return false;
+            return RevalidationReserveResult::Conflict;
         }
         // #7360: the FIRST session for this source mints the lease the rest will
         // join. `active_flows` starts at 1 and is DERIVED from imports that
@@ -7020,15 +7207,13 @@ impl PortAllocator {
         //
         // An IDLE lease (`active_flows == 0`, still inside its timeout) has no
         // session to be rebuilt from and is out of scope here — see #8121.
-        // #10789-F4 (Q1, verified by call graph): the lease-touching branches
-        // of this function run only when `persistent` is `Some`. Production
-        // constructs it in `reserve_synced_on_first_pool_owner` (synced.rs)
-        // and in the NAT64 synced reserve (`nat64_ports.rs`) — the `None`
-        // wrapper (`reserve_flow`) never touches `persistent_by_source`. So
-        // every lease minted here is peer-derived and needs no origin
-        // parameter: `imported: true`. #15179: the NAT64 deterministic arm
-        // threads its prefix identity so the minted BIB is joinable by the
-        // local deterministic allocator after failover.
+        // #10789-F4 / #19313: `persistent` is `Some` on both the HA standby
+        // sync paths (`replace_incumbent == true`, peer-derived `imported: true`,
+        // never re-exported) and the active lazy-revalidation rebuild path
+        // (`replace_incumbent == false`, locally active `imported: false`, so
+        // `#8121` still exports it if it becomes idle). #15179: the NAT64
+        // deterministic arm threads its prefix identity so the minted BIB is
+        // joinable by the local deterministic allocator after failover.
         let persistent_key = persistent.map(|(persistent_key, timeout_ns)| {
             let timeout_ns = bounded_persistent_nat_timeout_ns(timeout_ns);
             live.insert_persistent_lease(
@@ -7053,8 +7238,10 @@ impl PortAllocator {
                     } else {
                         None
                     },
-                    // #10789-F4: rebuilt from a synced session — never re-exported.
-                    imported: true,
+                    // #10789-F4: peer-synced imports (`replace_incumbent == true`)
+                    // are never re-exported; #19313 active revalidation rebuilds
+                    // a live local lease (`imported: false`) so #8121 still exports it.
+                    imported: replace_incumbent,
                     revoked: false,
                 },
             );
@@ -7078,7 +7265,7 @@ impl PortAllocator {
         );
         live.record_pat_owner(&flow, translated);
         *previous_snapshot = live.previous_snapshot();
-        true
+        RevalidationReserveResult::InsertedNew
     }
 
     /// #5269: mint an ADDRESS-ONLY occupancy token for a `port no-translation`
@@ -7161,6 +7348,106 @@ impl PortAllocator {
         capture_previous_holders: bool,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
     ) -> Result<TranslatedTuple, super::source::SourceNatFailureReason> {
+        self.reserve_address_only_maybe_persistent_inner(
+            flow,
+            translated_ip,
+            addr_index,
+            now_ns,
+            holder,
+            persistent,
+            capture_previous_holders,
+            true,
+            previous_snapshot,
+        )
+        .map(|(translated, _)| translated)
+    }
+
+    /// #19313: read-only ownership/conflict check for non-owning
+    /// (`canonical_key.is_none()`) address-only lazy revalidation paths.
+    pub(super) fn check_address_only_for_revalidation(
+        &self,
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        addr_index: usize,
+        now_ns: u64,
+        persistent: Option<(PersistentSourceKey, u64)>,
+    ) -> bool {
+        let translated = TranslatedTuple {
+            ip: translated_ip,
+            port: flow.src_port,
+        };
+        let rkey = AddressOnlyReverseKey {
+            protocol: flow.protocol,
+            translated_ip,
+            translated_port: flow.src_port,
+            dst_ip: flow.dst_ip,
+            dst_port: flow.dst_port,
+        };
+        let live = self.lock_live();
+        let shard = self.shared.flows.shard_guard(&flow);
+        if let Some(existing) = self.shared.flows.get_in_shard(&shard, &flow) {
+            return existing.translated == translated && existing.address_only;
+        }
+        let candidate_key = persistent.map(|(key, _)| key);
+        if live.address_only_owners.contains_key(&rkey)
+            || live.pat_owns_wire_identity(&flow, translated)
+            || live.persistent_address_only_contended_except(&flow, translated, candidate_key)
+        {
+            return false;
+        }
+        if let Some((key, _)) = persistent
+            && let Some(lease) = live.persistent_by_source.get(&key)
+        {
+            let lease_live = (!lease.revoked || lease.active_flows > 0 || lease.inbound_flows > 0)
+                && (lease.active_flows > 0
+                    || lease.inbound_flows > 0
+                    || lease.expires_at_ns > now_ns);
+            if lease_live && (lease.translated != translated || lease.addr_index != addr_index) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// #19313: non-displacing twin of
+    /// [`Self::reserve_address_only_maybe_persistent`] for lazy SNAT
+    /// revalidation.
+    pub(super) fn reserve_address_only_for_revalidation(
+        &self,
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        addr_index: usize,
+        now_ns: u64,
+        holder: NatHolder,
+        persistent: Option<(PersistentSourceKey, u64)>,
+    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason> {
+        let mut previous_snapshot = None;
+        self.reserve_address_only_maybe_persistent_inner(
+            flow,
+            translated_ip,
+            addr_index,
+            now_ns,
+            holder,
+            persistent,
+            false,
+            false,
+            &mut previous_snapshot,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    fn reserve_address_only_maybe_persistent_inner(
+        &self,
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        addr_index: usize,
+        now_ns: u64,
+        holder: NatHolder,
+        persistent: Option<(PersistentSourceKey, u64)>,
+        capture_previous_holders: bool,
+        replace_incumbent: bool,
+        previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
+    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason> {
         let translated = TranslatedTuple {
             ip: translated_ip,
             // Port-bearing protocols preserve their source port; a port-less
@@ -7186,12 +7473,24 @@ impl PortAllocator {
         // `reserve_flow` does on its own early return.
         let existing = self.shared.flows.get_in_shard(&live.shard, &flow);
         if let Some(existing) = existing {
-            if existing.translated == translated {
+            if existing.translated == translated && (replace_incumbent || existing.address_only) {
+                let holder_bit = holder.bit();
+                let already_held = holder_bit == 0 || (existing.holders & holder_bit) != 0;
                 if let Some(slot) = live.shard.map.get_mut(&flow) {
                     self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 }
                 *previous_snapshot = live.previous_snapshot();
-                return Ok(existing.translated);
+                return Ok((
+                    existing.translated,
+                    if already_held {
+                        RevalidationReserveResult::AlreadyHeld
+                    } else {
+                        RevalidationReserveResult::AddedHolder
+                    },
+                ));
+            }
+            if !replace_incumbent {
+                return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
             }
         }
         // Collision: the reverse identity is already owned by a DIFFERENT flow.
@@ -7320,10 +7619,12 @@ impl PortAllocator {
         // active the expiry is never consulted, and
         // `complete_persistent_lease_locked` re-arms it from the local clock
         // the moment the last flow releases.
-        // #10789-F4 (Q1): as on the port-bearing arm — `persistent` is `Some`
-        // only from `reserve_synced_on_first_pool_owner` (the `None` wrapper
-        // `reserve_address_only` never touches `persistent_by_source`), so a
-        // lease minted here is peer-derived: `imported: true`.
+        // #10789-F4 / #19313: `persistent` is `Some` on both the HA standby
+        // sync path (`replace_incumbent == true`, peer-derived `imported: true`)
+        // and the active lazy-revalidation rebuild path (`replace_incumbent == false`,
+        // locally active `imported: false`, promoting any joined imported lease
+        // so `#8121` still exports it if it becomes idle).
+        let mut promotion_timeout_ns = None;
         let persistent_key = persistent.map(|(persistent_key, timeout_ns)| {
             let timeout_ns = bounded_persistent_nat_timeout_ns(timeout_ns);
             if live.persistent_by_source.contains_key(&persistent_key) {
@@ -7332,17 +7633,23 @@ impl PortAllocator {
                 // carries no previous state, so rollback would delete
                 // it) and de-indexes the idle expiry — replacing the
                 // open-coded `idle_lease_to_deindex` tail below.
-                // Synced joins preserve peer origin.
-                let _ = lease_table::join_persistent_lease_locked(
+                // Synced joins (`replace_incumbent == true`) preserve peer
+                // origin; active #19313 revalidation promotes imported leases.
+                if let lease_table::JoinOutcome::Joined {
+                    promotion_timeout_ns: marker,
+                    ..
+                } = lease_table::join_persistent_lease_locked(
                     &mut live,
                     persistent_key,
                     lease_table::JoinPolicy {
                         timeout_ns,
-                        promote_imported: false,
-                        refresh_expiry: false,
+                        promote_imported: !replace_incumbent,
+                        refresh_expiry: !replace_incumbent,
                     },
                     now_ns,
-                );
+                ) {
+                    promotion_timeout_ns = marker;
+                }
             } else {
                 live.insert_persistent_lease(
                     persistent_key,
@@ -7362,7 +7669,9 @@ impl PortAllocator {
                         deterministic: false,
                         deterministic_identity: None,
                         address_only: true,
-                        imported: true,
+                        // #10789-F4 / #19313: peer-synced imports keep `imported: true`;
+                        // active revalidation rebuilds a local lease (`imported: false`).
+                        imported: replace_incumbent,
                         revoked: false,
                     },
                 );
@@ -7382,8 +7691,8 @@ impl PortAllocator {
                 addr_index,
                 deterministic: false,
                 address_only: true,
-                // #6211 F2: the first holder of this synced address-only token.
-                promotion_timeout_ns: None,
+                // #6211 F2: the first holder of this synced/revalidated address-only token.
+                promotion_timeout_ns,
                 holders: holder.bit(),
             },
         );
@@ -7391,7 +7700,7 @@ impl PortAllocator {
             .allocations_total
             .fetch_add(1, Ordering::Relaxed);
         *previous_snapshot = live.previous_snapshot();
-        Ok(translated)
+        Ok((translated, RevalidationReserveResult::InsertedNew))
     }
 
     /// #6751: mint the translated identity for an INTERFACE-mode source-NAT
@@ -7702,6 +8011,83 @@ impl PortAllocator {
         capture_previous_holders: bool,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
     ) -> InterfaceDomainReserve {
+        self.reserve_interface_identity_inner(
+            flow,
+            translated_ip,
+            translated_port,
+            now_ns,
+            holder,
+            capture_previous_holders,
+            true,
+            previous_snapshot,
+        )
+        .0
+    }
+
+    /// #19313: read-only ownership/conflict check for non-owning
+    /// (`canonical_key.is_none()`) interface-SNAT lazy revalidation paths.
+    pub(super) fn check_interface_identity_for_revalidation(
+        &self,
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        translated_port: u16,
+    ) -> bool {
+        if crate::nat::iface_registry::conflicts_with_local_control_tuple(
+            flow.protocol,
+            translated_port,
+            flow.dst_port,
+        ) {
+            return false;
+        }
+        let rkey = AddressOnlyReverseKey::for_flow(&flow, translated_ip, translated_port);
+        let live = self.lock_live();
+        let shard = self.shared.flows.shard_guard(&flow);
+        if let Some(existing) = self.shared.flows.get_in_shard(&shard, &flow) {
+            return existing.translated.ip == translated_ip
+                && existing.translated.port == translated_port;
+        }
+        !live
+            .address_only_owners
+            .get(&rkey)
+            .is_some_and(|o| *o != flow)
+    }
+
+    /// #19313: non-displacing twin of [`Self::reserve_interface_identity`] for
+    /// lazy SNAT revalidation.
+    pub(super) fn reserve_interface_identity_for_revalidation(
+        &self,
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        translated_port: u16,
+        now_ns: u64,
+        holder: NatHolder,
+    ) -> RevalidationReserveResult {
+        let mut previous_snapshot = None;
+        self.reserve_interface_identity_inner(
+            flow,
+            translated_ip,
+            translated_port,
+            now_ns,
+            holder,
+            false,
+            false,
+            &mut previous_snapshot,
+        )
+        .1
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    fn reserve_interface_identity_inner(
+        &self,
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        translated_port: u16,
+        now_ns: u64,
+        holder: NatHolder,
+        capture_previous_holders: bool,
+        replace_incumbent: bool,
+        previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
+    ) -> (InterfaceDomainReserve, RevalidationReserveResult) {
         if crate::nat::iface_registry::conflicts_with_local_control_tuple(
             flow.protocol,
             translated_port,
@@ -7710,7 +8096,10 @@ impl PortAllocator {
             // #13944: HA imports must obey the active node's local-service
             // exclusion too; never publish an interface-SNAT identity that
             // aliases the local IKE/NAT-T session.
-            return InterfaceDomainReserve::IdentityConflict;
+            return (
+                InterfaceDomainReserve::IdentityConflict,
+                RevalidationReserveResult::Conflict,
+            );
         }
         let rkey = AddressOnlyReverseKey::for_flow(&flow, translated_ip, translated_port);
         let mut live = self.capture_and_replace(&flow, capture_previous_holders);
@@ -7718,11 +8107,26 @@ impl PortAllocator {
             if existing.translated.ip == translated_ip
                 && existing.translated.port == translated_port
             {
+                let holder_bit = holder.bit();
+                let already_held = holder_bit == 0 || (existing.holders & holder_bit) != 0;
                 if let Some(slot) = live.shard.map.get_mut(&flow) {
                     self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
                 }
                 *previous_snapshot = live.previous_snapshot();
-                return InterfaceDomainReserve::Owned;
+                return (
+                    InterfaceDomainReserve::Owned,
+                    if already_held {
+                        RevalidationReserveResult::AlreadyHeld
+                    } else {
+                        RevalidationReserveResult::AddedHolder
+                    },
+                );
+            }
+            if !replace_incumbent {
+                return (
+                    InterfaceDomainReserve::IdentityConflict,
+                    RevalidationReserveResult::Conflict,
+                );
             }
             // A different flow may already own the NEW identity; refuse before
             // tearing down the old record so a refused reserve is a no-op.
@@ -7731,7 +8135,10 @@ impl PortAllocator {
                 .get(&rkey)
                 .is_some_and(|o| *o != flow)
             {
-                return InterfaceDomainReserve::IdentityConflict;
+                return (
+                    InterfaceDomainReserve::IdentityConflict,
+                    RevalidationReserveResult::Conflict,
+                );
             }
             self.unlink_live_allocation_captured(&mut live, &flow, existing, now_ns);
             Self::complete_persistent_lease_locked(&mut live, existing, now_ns);
@@ -7740,10 +8147,16 @@ impl PortAllocator {
             .get(&rkey)
             .is_some_and(|o| *o != flow)
         {
-            return InterfaceDomainReserve::IdentityConflict;
+            return (
+                InterfaceDomainReserve::IdentityConflict,
+                RevalidationReserveResult::Conflict,
+            );
         } else if self.shared.flows.len() >= self.shared.max_tracked_flows {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-            return InterfaceDomainReserve::RegistryCap;
+            return (
+                InterfaceDomainReserve::RegistryCap,
+                RevalidationReserveResult::Conflict,
+            );
         }
         if !self.insert_interface_record_captured(
             &mut live,
@@ -7753,10 +8166,16 @@ impl PortAllocator {
             holder,
         ) {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-            return InterfaceDomainReserve::RegistryCap;
+            return (
+                InterfaceDomainReserve::RegistryCap,
+                RevalidationReserveResult::Conflict,
+            );
         }
         *previous_snapshot = live.previous_snapshot();
-        InterfaceDomainReserve::Owned
+        (
+            InterfaceDomainReserve::Owned,
+            RevalidationReserveResult::InsertedNew,
+        )
     }
 
     /// #6751: the idempotent-re-entry answer, shared by the first critical

@@ -208,13 +208,24 @@ impl PoolAddressOwners {
     }
     // #14367: interface-domain members (no bitmap index; index stored as 0).
     pub(crate) fn holds_for_interface(&self, flow: SourceNatFlowKey, translated: TranslatedTuple, own_iface: &PortAllocator) -> bool {
+        self.holds_for_interface_opt(flow, translated, Some(own_iface))
+    }
+
+    pub(crate) fn holds_for_interface_opt(
+        &self,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        own_iface: Option<&PortAllocator>,
+    ) -> bool {
         let owners = match translated.ip {
             IpAddr::V4(v4) => self.v4.get(&v4),
             IpAddr::V6(v6) => self.v6.get(&v6),
         };
         let rkey = AddressOnlyReverseKey::for_flow(&flow, translated.ip, translated.port);
         owners.into_iter().flatten().any(|owner| {
-            if owner.allocator.same_allocator(own_iface) { return false; }
+            if own_iface.is_some_and(|iface| owner.allocator.same_allocator(iface)) {
+                return false;
+            }
             owner.allocator.holds_port(owner.index, translated.port)
                 || owner.allocator.holds_address_only_identity(&rkey)
         })

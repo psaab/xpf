@@ -544,19 +544,28 @@ fn release_source_nat_allocation_with_mode(
     // claimed. The correctness argument above is what justifies it — a leaked
     // `(pool_addr, port)` is permanent and counts against `max_tracked_flows`
     // until exhaustion, while the extra locks are bounded and per-teardown.
+    let pool_expected_address_only = nat.rewrite_src_port.is_none();
     let mut freed = false;
     for rule in rules {
         if !rule.pool_mode {
             continue;
         }
         if rollback {
-            freed |= rule
-                .pool_allocator
-                .rollback_flow(flow, translated, now_ns, holder);
+            freed |= rule.pool_allocator.rollback_flow_matching_mode(
+                flow,
+                translated,
+                Some(pool_expected_address_only),
+                now_ns,
+                holder,
+            );
         } else {
-            freed |= rule
-                .pool_allocator
-                .release_flow(flow, translated, now_ns, holder);
+            freed |= rule.pool_allocator.release_flow_matching_mode(
+                flow,
+                translated,
+                Some(pool_expected_address_only),
+                now_ns,
+                holder,
+            );
         }
     }
     // #6751: free the INTERFACE-mode translated identity. LOOKUP-ONLY — a
@@ -565,19 +574,20 @@ fn release_source_nat_allocation_with_mode(
     // empty allocators.
     //
     // Safe to run unconditionally alongside the pool sweep for the same reason
-    // the pool sweep cannot over-free: `release_flow`/`rollback_flow` return
-    // without mutating unless `live_by_flow[flow].translated` equals THIS
-    // `translated` tuple, and a pool address is never an interface egress
-    // address's allocator key (the registry is keyed by the egress address the
-    // interface decision actually wrote). `translated.port` above is
+    // the pool sweep cannot over-free: `release_flow_matching_mode` /
+    // `rollback_flow_matching_mode` return without mutating unless
+    // `live_by_flow[flow]` matches `(translated, address_only = true)`, and a
+    // pool address is never an interface egress address's allocator key (the
+    // registry is keyed by the egress address the interface decision actually
+    // wrote). `translated.port` above is
     // `rewrite_src_port.unwrap_or(key.src_port)`, which is the PRESERVED port
     // for a preserved mint and the PAT'd port for a PAT'd one — matching what
     // `allocate_interface_identity` stored in both cases.
     if let Some(alloc) = iface_allocs.allocator_if_present(rewrite_src) {
         if rollback {
-            freed |= alloc.rollback_flow(flow, translated, now_ns, holder);
+            freed |= alloc.rollback_flow_matching_mode(flow, translated, Some(true), now_ns, holder);
         } else {
-            freed |= alloc.release_flow(flow, translated, now_ns, holder);
+            freed |= alloc.release_flow_matching_mode(flow, translated, Some(true), now_ns, holder);
         }
     }
     freed

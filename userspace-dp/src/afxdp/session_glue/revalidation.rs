@@ -531,18 +531,55 @@ pub(crate) fn publish_worker_session_map_entry(
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(in crate::afxdp) fn delete_terminal_filtered_session(sessions: &mut SessionTable,
-session_map: SteeringMap<'_>,
-shared: SharedSessionRefs<'_>,
-forwarding: &ForwardingState,
-key: &SessionKey,
-decision: SessionDecision,
-metadata: &SessionMetadata,
-origin: SessionOrigin,
-// #6211 F2: THIS worker's id, threaded from `WorkerLaunchPlan::worker_id`
-// in the worker loop. A peer-synced reservation is held by every worker, so
-// a release must drop THIS worker's bit rather than free the port outright.
-worker_id: u32,) {
+pub(in crate::afxdp) fn delete_terminal_filtered_session(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    shared: SharedSessionRefs<'_>,
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    origin: SessionOrigin,
+    // #6211 F2: THIS worker's id, threaded from `WorkerLaunchPlan::worker_id`
+    // in the worker loop. A peer-synced reservation is held by every worker, so
+    // a release must drop THIS worker's bit rather than free the port outright.
+    worker_id: u32,
+) {
+    delete_terminal_filtered_session_with_options(
+        sessions,
+        session_map,
+        shared,
+        forwarding,
+        key,
+        decision,
+        metadata,
+        origin,
+        worker_id,
+        false,
+    );
+}
+
+/// #19313: allocation-conflict-aware twin of [`delete_terminal_filtered_session`].
+/// When `allocation_conflict` is true (`InvalidAllocationConflict`), allocator
+/// release still runs using `(flow, translated, address_only)` exact mode
+/// matching (so carried-over allocations revoked by a generation-N cross-domain
+/// conflict are freed without leaking, while foreign-flow, newer-incumbent, and
+/// mismatched-mode allocations are untouched), BPF redirect deletion avoids
+/// blindly dropping colliding derived keys, and sibling deletion uses
+/// identity-conditional fanout.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn delete_terminal_filtered_session_with_options(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    shared: SharedSessionRefs<'_>,
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    origin: SessionOrigin,
+    worker_id: u32,
+    allocation_conflict: bool,
+) {
     // Session-hit resolution may identify a reverse-translated wire alias,
     // while removal and companion derivation require the table's canonical
     // primary key. The lookup is read-only and returns None for shared-only
@@ -571,14 +608,24 @@ worker_id: u32,) {
     // — no double free. `release_flow` is idempotent (returns false when the
     // flow was already freed), so a caller that hands both halves in turn (the
     // input-filter rotation purge) stays correct too.
+    //
+    // #19313: verify the stored companion's inverse points back to `*key`
+    // before touching it. On a remove-then-restore SNAT port collision against
+    // the same remote destination, a live Flow B can own the identical reverse
+    // `SessionKey`; blindly deleting `companion_key` would blackhole Flow B's
+    // return path.
     let companion_key = reverse_session_key(key, decision.nat);
     let companion = if companion_key != *key {
-        sessions.entry_with_origin(&companion_key)
+        sessions
+            .entry_with_origin(&companion_key)
+            .filter(|(companion_decision, _, _)| {
+                reverse_session_key(&companion_key, companion_decision.nat) == *key
+            })
     } else {
         None
     };
 
-    delete_terminal_half(
+    delete_terminal_half_with_options(
         worker_id,
         sessions,
         session_map,
@@ -588,10 +635,11 @@ worker_id: u32,) {
         decision,
         metadata,
         origin,
+        allocation_conflict,
     );
 
     if let Some((companion_decision, companion_metadata, companion_origin)) = companion {
-        delete_terminal_half(
+        delete_terminal_half_with_options(
             worker_id,
             sessions,
             session_map,
@@ -601,6 +649,7 @@ worker_id: u32,) {
             companion_decision,
             &companion_metadata,
             companion_origin,
+            allocation_conflict,
         );
     }
 }
@@ -625,7 +674,40 @@ pub(in crate::afxdp) fn delete_terminal_half(
     metadata: &SessionMetadata,
     origin: SessionOrigin,
 ) {
+    delete_terminal_half_with_options(
+        worker_id,
+        sessions,
+        session_map,
+        shared,
+        forwarding,
+        key,
+        decision,
+        metadata,
+        origin,
+        false,
+    );
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn delete_terminal_half_with_options(
+    worker_id: u32,
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    shared: SharedSessionRefs<'_>,
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    origin: SessionOrigin,
+    allocation_conflict: bool,
+) {
     let persistent_hold = sessions.take_persistent_lease_hold(key);
+    // #19313: always release with exact `(flow, translated, address_only)`
+    // matching even on `allocation_conflict`: carried-over allocations revoked
+    // by a generation-N cross-domain conflict (static-NAT, NPTv6, peer pool,
+    // interface SNAT) are cleanly freed with zero leak, while foreign-flow
+    // collisions, newer same-flow incumbents, and same-5-tuple mismatched-mode
+    // (`address_only`) incumbents are left completely untouched.
     crate::nat::release_source_nat_allocation_for_worker_with_hold(
         &forwarding.iface_nat_allocators,
         &forwarding.source_nat_rules,
@@ -646,7 +728,45 @@ pub(in crate::afxdp) fn delete_terminal_half(
     );
     let close_snapshot = sessions.close_snapshot_for(key).unwrap_or_default();
     let closed_id = sessions.session_id_for(key);
-    let delete_result =
+    // #19313: gate shared removal on the revoked row's identity (`is_reverse`,
+    // `decision.nat`, and `session_id` when known) so revoking a stale session
+    // never drops a colliding live Flow B reverse entry or a newer incarnation
+    // of the same 5-tuple in `shared_sessions`.
+    let shared_removal = remove_shared_session_if(
+        shared.sessions,
+        shared.nat_sessions,
+        shared.forward_wire_sessions,
+        shared.owner_rg_indexes,
+        key,
+        |entry| {
+            entry.metadata.is_reverse == metadata.is_reverse
+                && entry.decision.nat == decision.nat
+                && (closed_id == 0 || entry.session_id == 0 || entry.session_id == closed_id)
+        },
+    );
+    let delete_result = if matches!(shared_removal, SharedRemoval::Declined) {
+        // A newer/colliding live incarnation owns `key` in `shared_sessions`;
+        // never drop its BPF steering row. Only run incarnation-gated conntrack
+        // cleanup for `closed_id` when non-zero.
+        if closed_id != 0 {
+            crate::afxdp::bpf_map::delete_bpf_conntrack_entry_for_session_result(
+                shared.conntrack.v4,
+                shared.conntrack.v6,
+                key,
+                closed_id,
+            )
+        } else {
+            crate::afxdp::bpf_map::ConntrackDeleteResult::Superseded
+        }
+    } else if allocation_conflict {
+        delete_session_map_entry_for_conflicting_session_with_id(
+            session_map,
+            key,
+            shared.conntrack.v4,
+            shared.conntrack.v6,
+            closed_id,
+        )
+    } else {
         delete_session_map_entry_for_removed_session_with_origin_and_id(
             session_map,
             key,
@@ -656,7 +776,8 @@ pub(in crate::afxdp) fn delete_terminal_half(
             shared.conntrack.v4,
             shared.conntrack.v6,
             closed_id,
-        );
+        )
+    };
     if delete_result == crate::afxdp::bpf_map::ConntrackDeleteResult::GateBusy {
         sessions.defer_conntrack_delete(crate::session::DeferredConntrackDelete {
             key: key.clone(),
@@ -673,13 +794,6 @@ pub(in crate::afxdp) fn delete_terminal_half(
     } else {
         sessions.delete(key);
     }
-    remove_shared_session(
-        shared.sessions,
-        shared.nat_sessions,
-        shared.forward_wire_sessions,
-        shared.owner_rg_indexes,
-        key,
-    );
     // #19147 (review, seat r23 P3-1): no explicit coordinator release here.
     // The removal primitive released the coordinator's held rows for this
     // key under the shared lock. A second, identity-blind release here, after
@@ -697,15 +811,35 @@ pub(in crate::afxdp) fn delete_terminal_half(
         closed_id,
         close_snapshot,
     );
-    replicate_session_delete_repairing(
-        shared.peer_worker_commands,
-        shared.worker_commands_by_id,
-        forwarding,
-        key,
-        decision.nat,
-        metadata.is_reverse,
-        shared.tick.ns,
-    );
+    if allocation_conflict || matches!(shared_removal, SharedRemoval::Declined) {
+        // #19313: never fan out an unconditional `DeleteLocalSibling(key)` on
+        // a conflict or declined shared removal, which would erase a colliding
+        // live Flow B reverse entry or newer incarnation on peer workers.
+        if closed_id != 0 {
+            let _ = replicate_session_delete_conditional(
+                shared.peer_worker_commands,
+                shared.worker_commands_by_id,
+                forwarding,
+                key,
+                decision.nat,
+                metadata.is_reverse,
+                shared.tick.ns,
+                closed_id,
+                None,
+                0,
+            );
+        }
+    } else {
+        replicate_session_delete_repairing(
+            shared.peer_worker_commands,
+            shared.worker_commands_by_id,
+            forwarding,
+            key,
+            decision.nat,
+            metadata.is_reverse,
+            shared.tick.ns,
+        );
+    }
 }
 
 /// #9856: slice size for the collecting export-candidate walk below. The

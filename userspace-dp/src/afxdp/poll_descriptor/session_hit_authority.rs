@@ -480,6 +480,7 @@ pub(super) fn foreign_hit_verdict(
             metadata,
             origin,
             reason: PolicyRevocationReason::ZonePolicy,
+            allocation_conflict: false,
         }),
         None => ForeignHitVerdict::Drop(deny),
     }

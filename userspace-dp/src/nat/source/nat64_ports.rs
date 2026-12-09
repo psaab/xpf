@@ -131,9 +131,9 @@ pub(crate) fn release_nat64_pool_port(
         port,
     };
     if rollback {
-        allocator.rollback_flow(flow, translated, now_ns, holder)
+        allocator.rollback_flow_matching_mode(flow, translated, Some(false), now_ns, holder)
     } else {
-        allocator.release_flow(flow, translated, now_ns, holder)
+        allocator.release_flow_matching_mode(flow, translated, Some(false), now_ns, holder)
     }
 }
 
@@ -197,6 +197,62 @@ pub(crate) fn reserve_nat64_pool_port(
         persistent,
         false,
         &mut previous_snapshot,
+    )
+}
+
+/// #19313: read-only conflict/ownership check twin of
+/// [`reserve_nat64_pool_port_for_revalidation`] for non-owning
+/// (`canonical_key.is_none()`) lazy NAT64 revalidation paths.
+pub(crate) fn check_nat64_pool_port_for_revalidation(
+    allocator: &PortAllocator,
+    flow: SourceNatFlowKey,
+    snat_v4: Ipv4Addr,
+    port: u16,
+    addr_index: usize,
+    now_ns: u64,
+) -> bool {
+    let translated = TranslatedTuple {
+        ip: IpAddr::V4(snat_v4),
+        port,
+    };
+    let persistent = Some((
+        flow.persistent_source_key(PersistentNatPermit::AnyRemoteHost),
+        DETERMINISTIC_NAT64_BIB_TIMEOUT_NS,
+    ));
+    allocator.check_flow_for_revalidation(flow, translated, addr_index, now_ns, persistent)
+}
+
+/// #19313: non-displacing twin of [`reserve_nat64_pool_port`] for lazy NAT64
+/// revalidation. Confirms or re-claims `(snat_v4, port)` on the live prefix
+/// allocator without ever displacing a newer different-tuple incarnation.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(crate) fn reserve_nat64_pool_port_for_revalidation(
+    allocator: &PortAllocator,
+    flow: SourceNatFlowKey,
+    snat_v4: Ipv4Addr,
+    port: u16,
+    addr_index: usize,
+    deterministic: Option<DeterministicV6>,
+    now_ns: u64,
+    holder: NatHolder,
+) -> super::super::allocator::RevalidationReserveResult {
+    let translated = TranslatedTuple {
+        ip: IpAddr::V4(snat_v4),
+        port,
+    };
+    let persistent = Some((
+        flow.persistent_source_key(PersistentNatPermit::AnyRemoteHost),
+        DETERMINISTIC_NAT64_BIB_TIMEOUT_NS,
+    ));
+    allocator.reserve_flow_for_revalidation_with_identity(
+        flow,
+        translated,
+        addr_index,
+        deterministic.is_some(),
+        deterministic.map(crate::nat::DeterministicPortedIdentity::V6),
+        now_ns,
+        holder,
+        persistent,
     )
 }
 
@@ -275,6 +331,29 @@ pub(crate) fn nat64_refuse_if_peer_owns(
     Err(SourceNatFailureReason::PoolPeerAddressOverlap)
 }
 
+/// #14367/#19313: read-only check whether the interface registry owns a NAT64
+/// candidate identity. `owners` when `Some` checks shared-address overlap peers
+/// as well as direct lookup.
+pub(crate) fn nat64_interface_owns(
+    allocator: &PortAllocator,
+    owners: Option<&PoolAddressOwners>,
+    iface_allocs: &InterfaceNatAllocators,
+    flow: SourceNatFlowKey,
+    translated: (Ipv4Addr, u16),
+) -> bool {
+    let tuple = TranslatedTuple {
+        ip: IpAddr::V4(translated.0),
+        port: translated.1,
+    };
+    if let Some(o) = owners {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        o.interface_holds(flow, tuple, allocator)
+            || direct_iface_owns_unfenced(iface_allocs, flow, tuple)
+    } else {
+        direct_iface_owns(iface_allocs, flow, tuple)
+    }
+}
+
 /// #14367: refuse a NAT64 mint whose identity the interface registry owns.
 /// `owners` when Some restricts to shared addresses; otherwise direct query.
 pub(crate) fn nat64_refuse_if_interface_owns(
@@ -286,20 +365,13 @@ pub(crate) fn nat64_refuse_if_interface_owns(
     now_ns: u64,
     holder: NatHolder,
 ) -> Result<(), SourceNatFailureReason> {
+    if !nat64_interface_owns(allocator, owners, iface_allocs, flow, translated) {
+        return Ok(());
+    }
     let tuple = TranslatedTuple {
         ip: IpAddr::V4(translated.0),
         port: translated.1,
     };
-    let owned = if let Some(o) = owners {
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        o.interface_holds(flow, tuple, allocator)
-            || direct_iface_owns_unfenced(iface_allocs, flow, tuple)
-    } else {
-        direct_iface_owns(iface_allocs, flow, tuple)
-    };
-    if !owned {
-        return Ok(());
-    }
     allocator.rollback_flow(flow, tuple, now_ns, holder);
     Err(SourceNatFailureReason::PoolPeerAddressOverlap)
 }
@@ -368,11 +440,20 @@ pub(crate) fn peer_owns_for_interface(
     flow: SourceNatFlowKey,
     translated: TranslatedTuple,
 ) -> bool {
+    peer_owns_for_interface_opt(owners, Some(own_iface), flow, translated)
+}
+
+pub(crate) fn peer_owns_for_interface_opt(
+    owners: Option<&PoolAddressOwners>,
+    own_iface: Option<&PortAllocator>,
+    flow: SourceNatFlowKey,
+    translated: TranslatedTuple,
+) -> bool {
     let Some(o) = owners else {
         return false;
     };
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    o.holds_for_interface(flow, translated, own_iface)
+    o.holds_for_interface_opt(flow, translated, own_iface)
 }
 
 pub(crate) fn iface_owns_for_pool(

@@ -1708,15 +1708,55 @@ pub(crate) fn challenge_source_nat_shape<'a>(
     Ok(ChallengeSourceNat::NoTranslation)
 }
 
-/// Whether the translation already carried by an established flow remains
-/// expressible by the first live source-NAT rule for its original tuple.
-///
-/// This is a read-only revalidation probe: it does not allocate a new pool
-/// address/port or mutate interface-NAT state. Keeping a stale translation is
-/// valid only when the live rule still permits that exact address/port.
+/// #19313: how lazy SNAT / NAT64 revalidation interacts with the live
+/// generation's allocator. By construction, non-owning paths cannot express
+/// `NatHolder::Untracked` mutations (eliminating `holders == 0` leaks).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RevalidationReserveMode {
+    /// Skip allocator check/reservation (e.g. `!destination_valid` or
+    /// translated forward-wire alias).
+    Skip,
+    /// Read-only conflict check for non-owning (`canonical_key.is_none()`)
+    /// paths: refuses on any live conflict, never mutates or mints `holders == 0`.
+    CheckOnly,
+    /// Owning worker (`canonical_key.is_some()`): confirms or atomically
+    /// re-reserves under `NatHolder::Worker(worker_id)`.
+    ReserveForWorker(u32),
+}
+
+/// Outcome of lazy SNAT / NAT64 revalidation with live allocator ownership
+/// verification and re-reservation (#19313).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceNatRevalidationOutcome {
+    /// Live rule geometry permits this translation and live allocator ownership
+    /// is confirmed/reserved for this flow (or no booking applies, e.g. a
+    /// forward-wire alias).
+    Valid,
+    /// No live rule/geometry permits this translation.
+    GeometryMismatch,
+    /// Geometry matched, but the live allocator or an overlapping domain
+    /// refused ownership (another live flow owns the tuple, a newer incumbent
+    /// exists for this flow, the port is quarantined, or capacity/lease rules
+    /// rejected it). Must fail closed and never be declined.
+    AllocationConflict,
+}
+
+enum MatchedSourceNatTranslation<'a> {
+    Interface,
+    PoolPort {
+        rule: &'a SourceNatRule,
+        addr_index: usize,
+        port: u16,
+    },
+    PoolAddressOnly {
+        rule: &'a SourceNatRule,
+        addr_index: usize,
+    },
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(crate) fn source_nat_translation_matches(
-    rules: &[SourceNatRule],
+fn match_source_nat_translation_rule<'a>(
+    rules: &'a [SourceNatRule],
     scope: &NatScopeCtx<'_>,
     from_zone: &str,
     to_zone: &str,
@@ -1730,7 +1770,7 @@ pub(crate) fn source_nat_translation_matches(
     translated_src_port: Option<u16>,
     egress_v4: Option<Ipv4Addr>,
     egress_v6: Option<Ipv6Addr>,
-) -> bool {
+) -> Option<MatchedSourceNatTranslation<'a>> {
     for rule in rules {
         let rule_match = rule.matches(
             scope,
@@ -1749,28 +1789,26 @@ pub(crate) fn source_nat_translation_matches(
             continue;
         }
         if rule.lenient_match_dropped {
-            return false;
+            return None;
         }
         if rule.off {
             if rule_match == L4Match::Possible {
                 continue;
             }
-            return false;
+            return None;
         }
         if rule.interface_mode {
             let expected = match src_ip {
                 IpAddr::V4(_) => egress_v4.map(IpAddr::V4),
                 IpAddr::V6(_) => egress_v6.map(IpAddr::V6),
             };
-            return expected == Some(translated_src);
+            return (expected == Some(translated_src)).then_some(MatchedSourceNatTranslation::Interface);
         }
         if rule.pool_mode {
             if rule.pool_failure.is_some() {
-                return false;
+                return None;
             }
-            if !rule.pool_contains_address(translated_src) {
-                return false;
-            }
+            let addr_index = rule.pool_index_of(translated_src)?;
             // #14128: `packet_icmp` is the ORIGINAL forward packet's ICMP
             // type/code (e.g. echo-request (8,0)), carried on the forward
             // decision as `source_nat_icmp`. It is NOT the ICMP echo
@@ -1790,38 +1828,39 @@ pub(crate) fn source_nat_translation_matches(
             {
                 if let Some(det) = rule.deterministic_v4 {
                     let IpAddr::V4(src_v4) = src_ip else {
-                        return false;
+                        return None;
                     };
-                    let Some((ip_idx, _)) = deterministic_indices_v4(&det, src_v4) else {
-                        return false;
-                    };
+                    let (ip_idx, _) = deterministic_indices_v4(&det, src_v4)?;
                     if rule.pool_addresses_v4.get(ip_idx).copied().map(IpAddr::V4)
                         != Some(translated_src)
                     {
-                        return false;
+                        return None;
                     }
                 }
-                return translated_src_port.is_none();
+                return translated_src_port
+                    .is_none()
+                    .then_some(MatchedSourceNatTranslation::PoolAddressOnly { rule, addr_index });
             }
             if let Some(det) = rule.deterministic_v4 {
                 let IpAddr::V4(src_v4) = src_ip else {
-                    return false;
+                    return None;
                 };
                 let (IpAddr::V4(translated_v4), Some(port)) = (translated_src, translated_src_port)
                 else {
-                    return false;
+                    return None;
                 };
-                let Some((ip_idx, block_idx)) = deterministic_indices_v4(&det, src_v4) else {
-                    return false;
-                };
-                let Some(&expected_addr) = rule.pool_addresses_v4.get(ip_idx) else {
-                    return false;
-                };
+                let (ip_idx, block_idx) = deterministic_indices_v4(&det, src_v4)?;
+                let &expected_addr = rule.pool_addresses_v4.get(ip_idx)?;
                 let port_start = rule.pool_port_low as u32 + block_idx * det.block_size as u32;
                 let port_end =
                     (port_start + det.block_size as u32 - 1).min(rule.pool_port_high as u32);
-                return translated_v4 == expected_addr
-                    && (port_start..=port_end).contains(&(port as u32));
+                return (translated_v4 == expected_addr
+                    && (port_start..=port_end).contains(&(port as u32)))
+                .then_some(MatchedSourceNatTranslation::PoolPort {
+                    rule,
+                    addr_index,
+                    port,
+                });
             }
             // PAT (TCP/UDP port or ICMP identifier): the stored translation
             // must carry a translated port/identifier inside the live pool
@@ -1830,12 +1869,386 @@ pub(crate) fn source_nat_translation_matches(
             // port-less protocol); accepting it because the ORIGINAL
             // `src_port` happens to fall in the new PAT range would keep a
             // translation the current PAT rule never allocated (#14128).
-            return translated_src_port
-                .is_some_and(|port| (rule.pool_port_low..=rule.pool_port_high).contains(&port));
+            let port = translated_src_port?;
+            return (rule.pool_port_low..=rule.pool_port_high)
+                .contains(&port)
+                .then_some(MatchedSourceNatTranslation::PoolPort {
+                    rule,
+                    addr_index,
+                    port,
+                });
         }
-        return false;
+        return None;
     }
-    false
+    None
+}
+
+/// Whether the translation already carried by an established flow remains
+/// expressible by the first live source-NAT rule for its original tuple.
+///
+/// This is a read-only geometry probe: it does not allocate a new pool
+/// address/port or mutate interface-NAT state. Production lazy revalidation
+/// uses [`revalidate_and_reserve_source_nat_translation`] to also verify/claim
+/// ownership in the live generation's allocator (#19313).
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(crate) fn source_nat_translation_matches(
+    rules: &[SourceNatRule],
+    scope: &NatScopeCtx<'_>,
+    from_zone: &str,
+    to_zone: &str,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    packet_icmp: Option<(u8, u8)>,
+    translated_src: IpAddr,
+    translated_src_port: Option<u16>,
+    egress_v4: Option<Ipv4Addr>,
+    egress_v6: Option<Ipv6Addr>,
+) -> bool {
+    match_source_nat_translation_rule(
+        rules,
+        scope,
+        from_zone,
+        to_zone,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        packet_icmp,
+        translated_src,
+        translated_src_port,
+        egress_v4,
+        egress_v6,
+    )
+    .is_some()
+}
+
+/// #19313: verify that an established flow's source-NAT translation matches
+/// the live generation's rule geometry AND that the live generation's allocator
+/// holds (or can atomically re-reserve) `(translated_src, translated_src_port)`
+/// for this exact flow.
+///
+/// Closes the remove-then-restore (`rollback 1`, `commit confirmed` rollback,
+/// `deactivate`/`activate`, failed-then-healed pool) and narrow-then-widen
+/// generation-gap defect where generation `N` constructs a fresh allocator
+/// lacking idle sessions' translations:
+/// - If generation `N` already tracks `(flow, translated)`, idempotently
+///   confirms ownership and records `holder` with zero bitmap/lease churn.
+/// - If generation `N` does not yet track it and the identity is free across
+///   the allocator and overlapping domains, atomically reserves it so new
+///   flows cannot re-issue the live translated tuple.
+/// - If another flow (or a newer different-tuple incarnation of the same flow,
+///   or an overlapping domain / quarantine) owns the identity, fails closed
+///   with [`SourceNatRevalidationOutcome::AllocationConflict`] without
+///   modifying the incumbent.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(crate) fn revalidate_and_reserve_source_nat_translation(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    scope: &NatScopeCtx<'_>,
+    from_zone: &str,
+    to_zone: &str,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    routing_scope: u32,
+    packet_icmp: Option<(u8, u8)>,
+    translated_src: IpAddr,
+    translated_src_port: Option<u16>,
+    egress_v4: Option<Ipv4Addr>,
+    egress_v6: Option<Ipv6Addr>,
+    mode: RevalidationReserveMode,
+    now_ns: u64,
+) -> SourceNatRevalidationOutcome {
+    let Some(matched) = match_source_nat_translation_rule(
+        rules,
+        scope,
+        from_zone,
+        to_zone,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        packet_icmp,
+        translated_src,
+        translated_src_port,
+        egress_v4,
+        egress_v6,
+    ) else {
+        return SourceNatRevalidationOutcome::GeometryMismatch;
+    };
+    if mode == RevalidationReserveMode::Skip {
+        return SourceNatRevalidationOutcome::Valid;
+    }
+    let flow = SourceNatFlowKey {
+        protocol,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        routing_scope,
+    };
+    match matched {
+        MatchedSourceNatTranslation::PoolPort {
+            rule,
+            addr_index,
+            port,
+        } => {
+            let translated = TranslatedTuple {
+                ip: translated_src,
+                port,
+            };
+            let cross_domain_conflict = || {
+                peer_owns_wire_identity(rule, flow, translated)
+                    || nat64_ports::iface_owns_for_pool(iface_allocs, flow, translated)
+                    || static_owns_wire_identity(
+                        rule.static_externals.as_deref(),
+                        translated.ip,
+                        translated.port,
+                    )
+                    || nptv6_owns_wire_identity(
+                        rule.nptv6_externals.as_deref().map(|v| &v[..]),
+                        translated.ip,
+                        None,
+                    )
+            };
+            if cross_domain_conflict() {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            let persistent = rule.persistent_nat.then(|| {
+                (
+                    flow.persistent_source_key(rule.persistent_nat_permit),
+                    rule.persistent_nat_timeout_ns,
+                )
+            });
+            let worker_id = match mode {
+                RevalidationReserveMode::Skip => unreachable!(),
+                RevalidationReserveMode::CheckOnly => {
+                    return if rule.pool_allocator.check_flow_for_revalidation(
+                        flow,
+                        translated,
+                        addr_index,
+                        now_ns,
+                        persistent,
+                    ) {
+                        SourceNatRevalidationOutcome::Valid
+                    } else {
+                        SourceNatRevalidationOutcome::AllocationConflict
+                    };
+                }
+                RevalidationReserveMode::ReserveForWorker(wid) => wid,
+            };
+            let holder = NatHolder::Worker(worker_id);
+            let res = rule.pool_allocator.reserve_flow_for_revalidation(
+                flow,
+                translated,
+                addr_index,
+                rule.deterministic_v4.is_some(),
+                now_ns,
+                holder,
+                persistent,
+            );
+            if !res.is_ok() {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            if cross_domain_conflict() {
+                if res.needs_rollback() {
+                    rule.pool_allocator
+                        .rollback_flow(flow, translated, now_ns, holder);
+                }
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            if rule.persistent_nat {
+                let flow_egress_scope = rule.persistent_rule_scope(from_zone, to_zone, to_zone, scope);
+                rule.pool_allocator
+                    .record_synced_persistent_permission_with_zones(
+                        flow,
+                        rule.persistent_nat_permit,
+                        flow_egress_scope,
+                        Some(from_zone),
+                        rule.persistent_permit_epoch,
+                    );
+            }
+            SourceNatRevalidationOutcome::Valid
+        }
+        MatchedSourceNatTranslation::PoolAddressOnly { rule, addr_index } => {
+            let translated = TranslatedTuple {
+                ip: translated_src,
+                port: src_port,
+            };
+            let cross_domain_conflict = |tuple: TranslatedTuple| {
+                peer_owns_wire_identity(rule, flow, tuple)
+                    || nat64_ports::iface_owns_for_pool(iface_allocs, flow, tuple)
+                    || static_owns_wire_identity(
+                        rule.static_externals.as_deref(),
+                        tuple.ip,
+                        tuple.port,
+                    )
+                    || nptv6_owns_wire_identity(
+                        rule.nptv6_externals.as_deref().map(|v| &v[..]),
+                        tuple.ip,
+                        None,
+                    )
+            };
+            if cross_domain_conflict(translated) {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            let persistent = rule.persistent_nat.then(|| {
+                (
+                    flow.persistent_source_key(rule.persistent_nat_permit),
+                    rule.persistent_nat_timeout_ns,
+                )
+            });
+            let worker_id = match mode {
+                RevalidationReserveMode::Skip => unreachable!(),
+                RevalidationReserveMode::CheckOnly => {
+                    return if rule.pool_allocator.check_address_only_for_revalidation(
+                        flow,
+                        translated_src,
+                        addr_index,
+                        now_ns,
+                        persistent,
+                    ) {
+                        SourceNatRevalidationOutcome::Valid
+                    } else {
+                        SourceNatRevalidationOutcome::AllocationConflict
+                    };
+                }
+                RevalidationReserveMode::ReserveForWorker(wid) => wid,
+            };
+            let holder = NatHolder::Worker(worker_id);
+            let Ok((reserved, res)) = rule.pool_allocator.reserve_address_only_for_revalidation(
+                flow,
+                translated_src,
+                addr_index,
+                now_ns,
+                holder,
+                persistent,
+            ) else {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            };
+            if cross_domain_conflict(reserved) {
+                if res.needs_rollback() {
+                    rule.pool_allocator
+                        .rollback_flow(flow, reserved, now_ns, holder);
+                }
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            if rule.persistent_nat {
+                let flow_egress_scope = rule.persistent_rule_scope(from_zone, to_zone, to_zone, scope);
+                rule.pool_allocator
+                    .record_synced_persistent_permission_with_zones(
+                        flow,
+                        rule.persistent_nat_permit,
+                        flow_egress_scope,
+                        Some(from_zone),
+                        rule.persistent_permit_epoch,
+                    );
+            }
+            SourceNatRevalidationOutcome::Valid
+        }
+        MatchedSourceNatTranslation::Interface => {
+            let translated_port = translated_src_port.unwrap_or(src_port);
+            let cand = TranslatedTuple {
+                ip: translated_src,
+                port: translated_port,
+            };
+            let static_or_nptv6_conflict = || {
+                rules.iter().any(|r| {
+                    nptv6_owns_wire_identity(
+                        r.nptv6_externals.as_deref().map(|v| &v[..]),
+                        translated_src,
+                        None,
+                    )
+                }) || rules.iter().any(|r| {
+                    r.iface_static_externals
+                        .as_deref()
+                        .is_some_and(|v| v.owns(translated_src, translated_port))
+                })
+            };
+            if static_or_nptv6_conflict() {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            let iface_peer_owned = |alloc: Option<&PortAllocator>| {
+                let iface_rule = rules.iter().find(|r| r.interface_mode);
+                let owners_combined = iface_rule
+                    .and_then(|r| r.iface_overlap_owners.clone())
+                    .or_else(|| rules.iter().find_map(|r| r.overlap_owners.clone()));
+                nat64_ports::peer_owns_for_interface_opt(
+                    owners_combined.as_deref(),
+                    alloc,
+                    flow,
+                    cand,
+                ) || rules.iter().any(|r| {
+                    r.overlap_owners.is_some()
+                        && nat64_ports::peer_owns_for_interface_opt(
+                            r.overlap_owners.as_deref(),
+                            alloc,
+                            flow,
+                            cand,
+                        )
+                })
+            };
+            let worker_id = match mode {
+                RevalidationReserveMode::Skip => unreachable!(),
+                RevalidationReserveMode::CheckOnly => {
+                    if crate::nat::iface_registry::conflicts_with_local_control_tuple(
+                        flow.protocol,
+                        translated_port,
+                        flow.dst_port,
+                    ) {
+                        return SourceNatRevalidationOutcome::AllocationConflict;
+                    }
+                    let existing = iface_allocs.allocator_if_present(translated_src);
+                    if iface_peer_owned(existing.as_deref()) {
+                        return SourceNatRevalidationOutcome::AllocationConflict;
+                    }
+                    if let Some(alloc) = existing
+                        && !alloc.check_interface_identity_for_revalidation(
+                            flow,
+                            translated_src,
+                            translated_port,
+                        )
+                    {
+                        return SourceNatRevalidationOutcome::AllocationConflict;
+                    }
+                    return SourceNatRevalidationOutcome::Valid;
+                }
+                RevalidationReserveMode::ReserveForWorker(wid) => wid,
+            };
+            let Some(alloc) = iface_allocs.allocator_for(translated_src) else {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            };
+            if iface_peer_owned(Some(&alloc)) {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            let holder = NatHolder::Worker(worker_id);
+            let res = alloc.reserve_interface_identity_for_revalidation(
+                flow,
+                translated_src,
+                translated_port,
+                now_ns,
+                holder,
+            );
+            if !res.is_ok() {
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            if iface_peer_owned(Some(&alloc)) || static_or_nptv6_conflict() {
+                if res.needs_rollback() {
+                    alloc.rollback_flow(flow, cand, now_ns, holder);
+                }
+                return SourceNatRevalidationOutcome::AllocationConflict;
+            }
+            SourceNatRevalidationOutcome::Valid
+        }
+    }
 }
 
 /// Does a flowless packet possibly match a translating source-NAT rule using

@@ -1499,6 +1499,7 @@ impl Nat64State {
     /// use: the translated address must be the subscriber's deterministic
     /// pool address (at its pool index) and the port must lie in the
     /// subscriber's CURRENT block. A missing translated port fails closed.
+    #[cfg(test)]
     pub(crate) fn nat64_source_translation_still_valid_scoped(
         &self,
         src_v6: Ipv6Addr,
@@ -1542,6 +1543,141 @@ impl Nat64State {
         }
     }
 
+    /// #19313: validate a stored NAT64 translation against the live generation
+    /// AND verify/re-reserve `(translated_src, translated_port)` on the matched
+    /// prefix's live `PortAllocator` (including peer/static/interface overlap
+    /// checks). Closes the remove-then-restore and narrow-then-widen gap where
+    /// generation `N` constructs a fresh NAT64 allocator lacking idle sessions'
+    /// translations.
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub(crate) fn nat64_revalidate_and_reserve(
+        &self,
+        forward_key: &crate::session::SessionKey,
+        nat: NatDecision,
+        src_v6: Ipv6Addr,
+        dst_v6: Ipv6Addr,
+        translated_src: Ipv4Addr,
+        translated_port: Option<u16>,
+        from_zone: &str,
+        routing_instance: &str,
+        scope_known: bool,
+        mode: crate::nat::RevalidationReserveMode,
+        now_ns: u64,
+    ) -> crate::nat::SourceNatRevalidationOutcome {
+        let check_or_reserve = |prefix: &Nat64Prefix, addr_index: usize, port: u16| -> bool {
+            let flow =
+                nat64_bib_flow_key(forward_key, nat.rewrite_dst.unwrap_or(forward_key.dst_ip));
+            match mode {
+                crate::nat::RevalidationReserveMode::Skip => true,
+                crate::nat::RevalidationReserveMode::CheckOnly => {
+                    super::reserve::check_nat64_revalidation_port_unless_peer_owns(
+                        prefix,
+                        flow,
+                        translated_src,
+                        port,
+                        addr_index,
+                        now_ns,
+                    )
+                }
+                crate::nat::RevalidationReserveMode::ReserveForWorker(worker_id) => {
+                    super::reserve::reserve_nat64_revalidation_port_unless_peer_owns(
+                        prefix,
+                        flow,
+                        translated_src,
+                        port,
+                        addr_index,
+                        now_ns,
+                        crate::nat::NatHolder::Worker(worker_id),
+                    )
+                }
+            }
+        };
+        if scope_known {
+            let Some(port) = translated_port else {
+                return crate::nat::SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let Some((prefix_idx, _)) =
+                self.match_ipv6_dest_scoped(src_v6, dst_v6, from_zone, routing_instance)
+            else {
+                return crate::nat::SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let Some(prefix) = self.prefixes.get(prefix_idx) else {
+                return crate::nat::SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let Some(&addr_index) = prefix.pool_index_v4.get(&translated_src) else {
+                return crate::nat::SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let geometry_ok = match prefix.deterministic_v6 {
+                Some(params) => prefix.port_allocator.deterministic_v6_tuple_matches(
+                    params,
+                    src_v6,
+                    &prefix.pool_v4,
+                    addr_index,
+                    translated_src,
+                    port,
+                ),
+                None => (prefix.port_allocator.port_low..=prefix.port_allocator.port_high)
+                    .contains(&port),
+            };
+            if !geometry_ok {
+                return crate::nat::SourceNatRevalidationOutcome::GeometryMismatch;
+            }
+            if mode == crate::nat::RevalidationReserveMode::Skip {
+                return crate::nat::SourceNatRevalidationOutcome::Valid;
+            }
+            if check_or_reserve(prefix, addr_index, port) {
+                crate::nat::SourceNatRevalidationOutcome::Valid
+            } else {
+                crate::nat::SourceNatRevalidationOutcome::AllocationConflict
+            }
+        } else {
+            // Legacy row: preserve the #15178 positive-mismatch contract while
+            // still verifying/re-reserving against whichever matching `/96`
+            // prefix owns `(translated_src, port)` in range (#19313).
+            if self.nat64_deterministic_translation_mismatch(
+                src_v6,
+                dst_v6,
+                translated_src,
+                translated_port,
+            ) {
+                return crate::nat::SourceNatRevalidationOutcome::GeometryMismatch;
+            }
+            if mode != crate::nat::RevalidationReserveMode::Skip
+                && let Some(port) = translated_port
+            {
+                let dst_prefix = &dst_v6.octets()[..12];
+                for prefix in &self.prefixes {
+                    if prefix.prefix_bytes.as_slice() != dst_prefix {
+                        continue;
+                    }
+                    let Some(&addr_index) = prefix.pool_index_v4.get(&translated_src) else {
+                        continue;
+                    };
+                    let in_range = match prefix.deterministic_v6 {
+                        Some(params) => prefix.port_allocator.deterministic_v6_tuple_matches(
+                            params,
+                            src_v6,
+                            &prefix.pool_v4,
+                            addr_index,
+                            translated_src,
+                            port,
+                        ),
+                        None => (prefix.port_allocator.port_low..=prefix.port_allocator.port_high)
+                            .contains(&port),
+                    };
+                    if !in_range {
+                        continue;
+                    }
+                    if !check_or_reserve(prefix, addr_index, port) {
+                        return crate::nat::SourceNatRevalidationOutcome::AllocationConflict;
+                    }
+                    break;
+                }
+            }
+            crate::nat::SourceNatRevalidationOutcome::Valid
+        }
+    }
+
     /// #15178/#15932: provenance-aware form of
     /// [`Self::nat64_source_translation_still_valid`]. The admitting
     /// prefix is re-selected with the session's recorded ingress scope
@@ -1552,6 +1688,7 @@ impl Nat64State {
     /// own owner. `scope_known == false` (legacy/imported row with no
     /// recorded NAT scope) keeps the destination-only behaviour so such
     /// rows are never revoked against an invented empty scope.
+    #[cfg(test)]
     pub(crate) fn nat64_revalidation_still_valid(
         &self,
         src_v6: Ipv6Addr,
@@ -1613,6 +1750,7 @@ impl Nat64State {
     /// use: the translated address must be the subscriber's deterministic
     /// pool address (at its pool index) and the port must lie in the
     /// subscriber's CURRENT block. A missing translated port fails closed.
+    #[cfg(test)]
     pub(crate) fn nat64_source_translation_still_valid(
         &self,
         src_v6: Ipv6Addr,

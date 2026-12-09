@@ -4035,6 +4035,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // #18637: keep stored-pair SNAT judgment
                                 // unstamped during a demotion-window FIB skew.
                                 resolved.demotion_window_stored_pair_only,
+                                // #19313: record this worker's holder bit when
+                                // revalidation re-reserves a local forward row.
+                                worker_id,
                             );
                         // #18637: when `demotion_window_stored_pair_only` is
                         // active, `resolved.decision.resolution` is the fresh
@@ -4197,7 +4200,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // (a degenerate third key under pure SNAT/DNAT, a
                             // self-identical elision under combined SNAT+DNAT).
                             if let Some(canonical_key) = revocation.canonical_key.as_ref() {
-                                delete_terminal_filtered_session(
+                                delete_terminal_filtered_session_with_options(
                                     sessions,
                                     binding.bpf_maps.session_map.handle(),
                                     crate::afxdp::session_glue::SharedSessionRefs {
@@ -4220,6 +4223,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     &revocation.metadata,
                                     revocation.origin,
                                     worker_id,
+                                    revocation.allocation_conflict,
                                 );
                                 collect_revoked_flow_cache_keys(
                                     &resolved.key,

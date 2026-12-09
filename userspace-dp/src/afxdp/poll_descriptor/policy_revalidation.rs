@@ -305,6 +305,12 @@ pub(super) struct PolicyRevocation {
     pub(super) metadata: SessionMetadata,
     pub(super) origin: SessionOrigin,
     pub(super) reason: PolicyRevocationReason,
+    /// #19313: true when `InvalidAllocationConflict` triggered this revocation,
+    /// so teardown uses conflict-safe shared/BPF/sibling cleanup to protect a
+    /// live colliding flow sharing the reverse tuple or a newer incarnation,
+    /// while still running mode-checked allocator release so carried-over
+    /// cross-domain-conflicting allocations never leak.
+    pub(super) allocation_conflict: bool,
 }
 
 /// #9604: where the cold judgment reads the FROM-zone from. A
@@ -717,14 +723,20 @@ fn nptv6_source_still_valid(
 enum SourceNatInvalidReason {
     InvalidNoLiveDynamicRules,
     InvalidDynamicTranslationRebound,
+    /// #19313: geometry matched a live rule/prefix, but its live allocator or
+    /// an overlapping domain refused ownership (another live flow owns the
+    /// translated tuple, a newer incumbent exists for this flow, or the port
+    /// is quarantined). Must always revoke; never declined.
+    InvalidAllocationConflict,
 }
 
 /// Check whether a stored forward source translation remains expressible by
-/// the same live NAT branch for its original tuple. This is read-only: it
-/// never allocates a replacement address, port, or interface-NAT identity.
+/// the same live NAT branch for its original tuple AND verify/re-reserve its
+/// ownership in the live generation's allocator (#19313).
 /// Static and dynamic SNAT can produce identical tuples, so equality of the
 /// translated address alone is not enough to carry authorization across a
 /// config generation.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn source_nat_translation_still_valid(
     forwarding: &ForwardingState,
@@ -735,6 +747,31 @@ fn source_nat_translation_still_valid(
     now_ns: u64,
     packet_icmp: Option<(u8, u8)>,
     ignore_icmp_selector: bool,
+) -> (bool, Option<bool>, Option<SourceNatInvalidReason>) {
+    source_nat_translation_still_valid_with_mode(
+        forwarding,
+        decision,
+        metadata,
+        forward_key,
+        stored_static,
+        now_ns,
+        packet_icmp,
+        ignore_icmp_selector,
+        crate::nat::RevalidationReserveMode::CheckOnly,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+fn source_nat_translation_still_valid_with_mode(
+    forwarding: &ForwardingState,
+    decision: &SessionDecision,
+    metadata: &SessionMetadata,
+    forward_key: &SessionKey,
+    stored_static: Option<bool>,
+    now_ns: u64,
+    packet_icmp: Option<(u8, u8)>,
+    ignore_icmp_selector: bool,
+    mode: crate::nat::RevalidationReserveMode,
 ) -> (bool, Option<bool>, Option<SourceNatInvalidReason>) {
     let nat = decision.nat;
     let destination_valid = destination_nat_translation_still_valid(
@@ -748,6 +785,13 @@ fn source_nat_translation_still_valid(
     );
     let Some(translated_src) = nat.rewrite_src else {
         return (destination_valid, None, None);
+    };
+    let effective_mode = if !destination_valid
+        || crate::session::is_forward_wire_alias(forward_key, nat)
+    {
+        crate::nat::RevalidationReserveMode::Skip
+    } else {
+        mode
     };
     if nat.nat64 {
         // #15178/#15932: NAT64 source translations are judged against
@@ -795,32 +839,36 @@ fn source_nat_translation_still_valid(
                 || (zone_override.is_some() && metadata.ingress_zone != 0);
             (scope.zone_name, scope.routing_instance, known)
         };
-        let valid = match (forward_key.src_ip, forward_key.dst_ip, translated_src) {
+        return match (forward_key.src_ip, forward_key.dst_ip, translated_src) {
             (IpAddr::V6(src_v6), IpAddr::V6(dst_v6), IpAddr::V4(translated_v4)) => {
-                if scope_known {
-                    forwarding.nat64.nat64_revalidation_still_valid(
-                        src_v6,
-                        dst_v6,
-                        translated_v4,
-                        nat.rewrite_src_port,
-                        from_zone,
-                        routing_instance,
-                        true,
-                    )
-                } else {
-                    // Legacy row: preserve the #15178 positive-mismatch
-                    // contract byte-for-byte.
-                    !forwarding.nat64.nat64_deterministic_translation_mismatch(
-                        src_v6,
-                        dst_v6,
-                        translated_v4,
-                        nat.rewrite_src_port,
-                    )
+                match forwarding.nat64.nat64_revalidate_and_reserve(
+                    forward_key,
+                    nat,
+                    src_v6,
+                    dst_v6,
+                    translated_v4,
+                    nat.rewrite_src_port,
+                    from_zone,
+                    routing_instance,
+                    scope_known,
+                    effective_mode,
+                    now_ns,
+                ) {
+                    crate::nat::SourceNatRevalidationOutcome::Valid => {
+                        (destination_valid, None, None)
+                    }
+                    crate::nat::SourceNatRevalidationOutcome::GeometryMismatch => {
+                        (false, None, None)
+                    }
+                    crate::nat::SourceNatRevalidationOutcome::AllocationConflict => (
+                        false,
+                        None,
+                        Some(SourceNatInvalidReason::InvalidAllocationConflict),
+                    ),
                 }
             }
-            _ => true,
+            _ => (destination_valid, None, None),
         };
-        return (valid && destination_valid, None, None);
     }
     if nat.nptv6 {
         // #14315: an NPTv6 source rewrite is re-derived from live state.
@@ -909,7 +957,8 @@ fn source_nat_translation_still_valid(
         );
     }
 
-    let valid = crate::nat::source_nat_translation_matches(
+    match crate::nat::revalidate_and_reserve_source_nat_translation(
+        &forwarding.iface_nat_allocators,
         &forwarding.source_nat_rules,
         &scope,
         from_zone,
@@ -919,31 +968,40 @@ fn source_nat_translation_still_valid(
         forward_key.protocol,
         forward_key.src_port,
         source_nat_dport,
+        forward_key.routing_domain,
         nat.source_nat_icmp,
         translated_src,
         nat.rewrite_src_port,
         egress.primary_v4,
         egress.primary_v6,
-    );
-    let invalid_reason = (!valid
-        && destination_valid
-        && stored_static == Some(false)
-        && metadata.nat_scope_ifindex.is_some()
-        // A forward-wire alias carries the translated tuple, so the matcher
-        // cannot use its source as proof that the original SNAT pool rebound.
-        && !crate::session::is_forward_wire_alias(forward_key, nat)
-        && matches!(
-            forward_key.protocol,
-            protocol if protocol == libc::IPPROTO_TCP as u8
-                || protocol == libc::IPPROTO_UDP as u8
-        )
-        && !forwarding.source_nat_rules.is_empty())
-        .then_some(SourceNatInvalidReason::InvalidDynamicTranslationRebound);
-    (
-        valid && destination_valid,
-        valid.then_some(false),
-        invalid_reason,
-    )
+        effective_mode,
+        now_ns,
+    ) {
+        crate::nat::SourceNatRevalidationOutcome::Valid => {
+            (destination_valid, destination_valid.then_some(false), None)
+        }
+        crate::nat::SourceNatRevalidationOutcome::AllocationConflict => (
+            false,
+            None,
+            Some(SourceNatInvalidReason::InvalidAllocationConflict),
+        ),
+        crate::nat::SourceNatRevalidationOutcome::GeometryMismatch => {
+            let invalid_reason = (destination_valid
+                && stored_static == Some(false)
+                && metadata.nat_scope_ifindex.is_some()
+                // A forward-wire alias carries the translated tuple, so the matcher
+                // cannot use its source as proof that the original SNAT pool rebound.
+                && !crate::session::is_forward_wire_alias(forward_key, nat)
+                && matches!(
+                    forward_key.protocol,
+                    protocol if protocol == libc::IPPROTO_TCP as u8
+                        || protocol == libc::IPPROTO_UDP as u8
+                )
+                && !forwarding.source_nat_rules.is_empty())
+            .then_some(SourceNatInvalidReason::InvalidDynamicTranslationRebound);
+            (false, None, invalid_reason)
+        }
+    }
 }
 
 /// #18691: does the JUDGED forward line name an egress that only this node's
@@ -1280,6 +1338,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_ingress(
         ha,
         shared_sessions,
         false,
+        0,
     )
 }
 
@@ -1317,6 +1376,13 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     // valid-case generation stamp is withheld so the row stays stale until
     // FIB and HA converge.
     demotion_window_stored_pair_only: bool,
+    // #19313: THIS worker's id, recorded as the holder when lazy revalidation
+    // confirms or re-reserves a locally-owned forward session in the live
+    // generation's allocator (`ReserveForWorker(worker_id)`). Sessionless /
+    // shared-companion judgments without a local forward row (`canonical_key`
+    // is `None`) run in strictly non-mutating `CheckOnly` mode so they never
+    // mint unowned `holders == 0` reservations that could leak across expiry.
+    worker_id: u32,
 ) -> Option<PolicyRevocation> {
     // Derive the reverse key, forward query, and local target once. Common
     // reverse hits are Fresh/Stale and never consult the shared map; only the
@@ -1514,6 +1580,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                             metadata: metadata.clone(),
                             origin,
                             reason: PolicyRevocationReason::StaleSourceNat,
+                            allocation_conflict: false,
                         });
                     };
                     forward_metadata.ingress_vlan_id = forward_ingress_vlan_id;
@@ -1556,7 +1623,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                         &mut forward_metadata.ingress_zone,
                         &mut forward_metadata.egress_zone,
                     );
-                    let (valid, _, _) = source_nat_translation_still_valid(
+                    let (valid, _, invalid_reason) = source_nat_translation_still_valid_with_mode(
                         forwarding,
                         &forward_decision,
                         &forward_metadata,
@@ -1568,6 +1635,10 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                         // type/code (see forward_selector_for_hit).
                         forward_selector_for_hit(true, packet_icmp, stored_forward_icmp),
                         ignore_selector,
+                        // #19313: NoLocalEntry has no local forward row on this
+                        // worker; run a read-only conflict check and never mint
+                        // an unowned `holders == 0` reservation.
+                        crate::nat::RevalidationReserveMode::CheckOnly,
                     );
                     // FZDiag37/#16217 (GLM F2): no established-guard
                     // in this arm either — NoLocalEntry means there
@@ -1585,6 +1656,10 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                         metadata: forward_metadata,
                         origin,
                         reason: PolicyRevocationReason::StaleSourceNat,
+                        allocation_conflict: matches!(
+                            invalid_reason,
+                            Some(SourceNatInvalidReason::InvalidAllocationConflict)
+                        ),
                     });
                 }
             }
@@ -1859,7 +1934,12 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
         forward_decision.nat.source_nat_icmp,
         forward_decision.nat.rewrite_dst.is_some() || forward_decision.nat.rewrite_src.is_some(),
     );
-    let (valid, static_nat, invalid_reason) = source_nat_translation_still_valid(
+    let revalidation_mode = if canonical_key.is_some() {
+        crate::nat::RevalidationReserveMode::ReserveForWorker(worker_id)
+    } else {
+        crate::nat::RevalidationReserveMode::CheckOnly
+    };
+    let (valid, static_nat, invalid_reason) = source_nat_translation_still_valid_with_mode(
         forwarding,
         &forward_decision,
         &forward_metadata,
@@ -1872,6 +1952,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             forward_decision.nat.source_nat_icmp,
         ),
         ignore_selector,
+        revalidation_mode,
     );
     if valid {
         let skip_stamp = demotion_window_stored_pair_only
@@ -1898,7 +1979,8 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     // keep session and serve this packet by the session (the caller
     // proceeds past revalidation; only a PolicyRevocation drops).
     // The decline's escape requires either a validator reason
-    // (`InvalidNoLiveDynamicRules` or `InvalidDynamicTranslationRebound`), or
+    // (`InvalidNoLiveDynamicRules`, `InvalidDynamicTranslationRebound`, or
+    // `InvalidAllocationConflict`), or
     // an actual NAT-binding change: the judged row was revalidated under an
     // OLDER config generation and the live config epoch has advanced past it
     // (`source_nat_revalidated.config_generation` lags the live
@@ -1914,6 +1996,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
         Some(
             SourceNatInvalidReason::InvalidNoLiveDynamicRules
                 | SourceNatInvalidReason::InvalidDynamicTranslationRebound
+                | SourceNatInvalidReason::InvalidAllocationConflict
         )
     )
         && metadata.is_reverse
@@ -1943,6 +2026,10 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
         metadata: forward_metadata,
         origin: forward_origin,
         reason: PolicyRevocationReason::StaleSourceNat,
+        allocation_conflict: matches!(
+            invalid_reason,
+            Some(SourceNatInvalidReason::InvalidAllocationConflict)
+        ),
     })
 }
 
@@ -1999,6 +2086,7 @@ fn revocation_for_hit(
         metadata,
         origin,
         reason: PolicyRevocationReason::ZonePolicy,
+        allocation_conflict: false,
     })
 }
 
@@ -2393,6 +2481,7 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
                 metadata: input.metadata,
                 origin,
                 reason: PolicyRevocationReason::ZonePolicy,
+                allocation_conflict: false,
             })
         }
     }
@@ -2737,6 +2826,7 @@ fn sessionless_zone_policy_verdict(
             metadata: metadata.clone(),
             origin,
             reason: PolicyRevocationReason::ZonePolicy,
+            allocation_conflict: false,
         });
     };
     let input = PolicyJudgmentInput {
@@ -2758,6 +2848,7 @@ fn sessionless_zone_policy_verdict(
             metadata: input.metadata,
             origin,
             reason: PolicyRevocationReason::ZonePolicy,
+            allocation_conflict: false,
         }),
     }
 }
@@ -3077,6 +3168,7 @@ fn reverse_hit_zone_policy(
                     metadata: input.metadata,
                     origin: fwd_origin,
                     reason: PolicyRevocationReason::ZonePolicy,
+                    allocation_conflict: false,
                 }),
             };
         }
@@ -3341,6 +3433,7 @@ fn reverse_hit_zone_policy(
             metadata: fwd_metadata,
             origin: fwd_origin,
             reason: PolicyRevocationReason::ZonePolicy,
+            allocation_conflict: false,
         }),
     }
 }
@@ -3588,3 +3681,7 @@ pub(super) fn zone_policy_verdict_for_test(
 #[cfg(test)]
 #[path = "policy_revalidation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "snat_restore_rereserve_19313_tests.rs"]
+mod snat_restore_rereserve_19313_tests;

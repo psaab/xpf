@@ -1554,11 +1554,15 @@ const LEASE_CREATION_SITES_8121: &[(&str, &str)] = &[
     // the enclosing-function name changed.
     (
         "reserve_flow_maybe_persistent_inner",
-        "#7360, from synced sessions",
+        "#7360, from synced sessions / #19313 revalidation rebuild",
     ),
+    // #19313: the lease insert now sits in
+    // `reserve_address_only_maybe_persistent_inner` (the shared body behind
+    // `reserve_address_only_maybe_persistent` and
+    // `reserve_address_only_for_revalidation`), mirroring #15267 above.
     (
-        "reserve_address_only_maybe_persistent",
-        "#8132, from synced sessions",
+        "reserve_address_only_maybe_persistent_inner",
+        "#8132, from synced sessions / #19313 revalidation rebuild",
     ),
     // INSTALLED ON THE STANDBY from an exported lease — the IDLE population.
     // Both the generation-less direct helper and the durably validated cluster

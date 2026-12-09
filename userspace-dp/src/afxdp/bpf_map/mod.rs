@@ -2717,6 +2717,31 @@ pub(super) fn delete_session_map_entry_for_removed_session_with_origin_and_id(
     )
 }
 
+/// #19313: conflict-safe twin of
+/// [`delete_session_map_entry_for_removed_session_with_origin_and_id`] used
+/// when a stale session is revoked due to `InvalidAllocationConflict`. Releases
+/// only `key` itself (plus rows `key` explicitly owns in `map.owners`), never
+/// blindly deleting a colliding derived `reverse_wire` / `wire_key` belonging
+/// to a live Flow B, and performs incarnation-gated conntrack deletion.
+pub(super) fn delete_session_map_entry_for_conflicting_session_with_id(
+    map: SteeringMap<'_>,
+    key: &SessionKey,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    session_id: u64,
+) -> ConntrackDeleteResult {
+    release_session_rows(map, key, std::slice::from_ref(key));
+    if conntrack_maps_unavailable(conntrack_v4_fd, conntrack_v6_fd) {
+        return ConntrackDeleteResult::Deleted;
+    }
+    delete_bpf_conntrack_entry_for_session_result(
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        key,
+        session_id,
+    )
+}
+
 #[cfg(test)]
 #[path = "../bpf_map_tests.rs"]
 mod tests;
