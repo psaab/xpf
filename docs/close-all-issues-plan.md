@@ -515,8 +515,9 @@ skill. Work lands on `master` as ordinary commits:
   SHA everywhere this plan says "PR head".
 - **Parent lands.** After the checklist (three named seats clear,
   gates at the gated SHA, parent firsthand verification, per-change
-  log, instruction census, `make close-keyword-lint` — canonical
-  checklist in `.claude/skills/campaign/SKILL.md` Step 4): `git fetch
+  log, instruction census, `make close-keyword-lint`, touched-file
+  modularity / `make test-git-leg` — canonical checklist in
+  `.claude/skills/campaign/SKILL.md` Step 4): `git fetch
   origin master`; rebase the branch in its own worktree if behind
   (re-review the moved head); from the clean control checkout
   `git cherry-pick <first>..<last>` in branch order; `git push origin
@@ -551,6 +552,12 @@ skill. Work lands on `master` as ordinary commits:
   (`make install-git-hooks`), since `git cherry-pick` skips
   `commit-msg` and the push-triggered `close-keyword-lint` CI workflow
   runs post-push as an advisory check (#19290).
+- Touched-file modularity and git-checkout repo-integrity checks are
+  required before landing via `XPF_AUDIT_BASE_REF=origin/master bash
+  scripts/refactoring-audit-touched.sh` and `make test-git-leg`
+  (`.claude/skills/campaign/SKILL.md` Step 4), and run post-push on
+  `master` with `XPF_AUDIT_BASE_REF` + `XPF_REQUIRE_GIT=1` in
+  `.github/workflows/test.yml` (#19290, #19567).
 
 ## 8. Host isolation and test execution
 

@@ -85,17 +85,38 @@ cd "$ROOT"
 . "$ROOT/scripts/refactoring-audit-lib.sh"
 
 # Base ref precedence: argv[1], then $XPF_AUDIT_BASE_REF, then
-# origin/master. The override exists for stacked branches and for a
-# checkout whose remote is not named origin.
-base_ref="${1:-${XPF_AUDIT_BASE_REF:-origin/master}}"
+# origin/master. The override exists for push-to-master CI (#19290),
+# stacked branches, and checkouts whose remote is not named origin.
+# An explicitly empty argv[1] or XPF_AUDIT_BASE_REF fails closed rather
+# than falling back to origin/master (which would be vacuous on master).
+if [ "$#" -gt 0 ]; then
+    base_ref="$1"
+elif [ "${XPF_AUDIT_BASE_REF+set}" = "set" ]; then
+    base_ref="$XPF_AUDIT_BASE_REF"
+else
+    base_ref="origin/master"
+fi
 
-git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null ||
+if [ -z "$base_ref" ]; then
+    die "base ref is empty; pass a valid commit ref or unset XPF_AUDIT_BASE_REF
+  to default to origin/master. Refusing to fall back to origin/master or
+  print an empty changed set."
+fi
+
+case "$base_ref" in
+-* | ^*)
+    die "base ref '${base_ref}' is invalid (starts with '-' or '^'); pass a
+  valid commit ref or SHA in XPF_AUDIT_BASE_REF."
+    ;;
+esac
+
+base_commit="$(git rev-parse --verify --quiet "${base_ref}^{commit}" 2>/dev/null)" ||
     die "base ref '${base_ref}' does not resolve to a commit; fetch it
   (git fetch origin master) or name another with XPF_AUDIT_BASE_REF=<ref>.
   Refusing to print an empty changed set, which would read as 'nothing
   crossed a modularity threshold'."
 
-merge_base="$(git merge-base "$base_ref" HEAD 2>/dev/null)" ||
+merge_base="$(git merge-base "$base_commit" HEAD 2>/dev/null)" ||
     die "no common ancestor between '${base_ref}' and HEAD; a shallow or
   grafted clone cannot produce a changed set. Deepen it
   (git fetch --unshallow) or name a reachable base with

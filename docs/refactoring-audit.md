@@ -123,8 +123,11 @@ function of the branch's own diff, so:
 - an unrelated file growing elsewhere in the tree cannot flip it;
 - regenerating the heatmap cannot silence it;
 - it stays true from authoring to merge, however many siblings land;
-- on `master` the changed set is empty, so it is structurally silent —
-  nobody merging is interrupted by it.
+- on `master` with no `XPF_AUDIT_BASE_REF` override, the changed set is
+  empty (`merge-base(origin/master, HEAD) == HEAD`), so it is structurally
+  silent — nobody merging is interrupted by it. On `push` to `master` in CI
+  (`.github/workflows/test.yml`, #19290), `XPF_AUDIT_BASE_REF` is set to
+  the push's resolved base SHA so pushed commits are audited non-vacuously.
 
 **Changed set.** `git diff --name-only <merge-base> --` (working tree
 included, so uncommitted growth counts) plus untracked files, where
@@ -148,11 +151,20 @@ What that choice gets wrong, stated plainly:
   the set. Deliberate — the rejected alternative, `HEAD~..HEAD`, misses
   every crossing introduced before the last commit.
 
-**When the changed set cannot be determined** — no git, no such base ref,
-no common ancestor (shallow or grafted clone) — the probe exits non-zero
-and the test fails loudly. It never prints an empty set, because empty
-reads as "nothing crossed", which is the one wrong answer a broken probe
-must not give.
+**When the git checkout or changed set cannot be determined:**
+`TestTouchedFileCrossedModularityThreshold` first calls
+`testguard.RequireGitCheckout(t, root)` (`internal/testguard/gitcheckout.go`).
+In plain runner lanes synced without `.git` (`scripts/vm-test-run.sh` without
+`--with-git`), `RequireGitCheckout` skips via `t.Skipf` naming
+`make test-git-leg`. Under `XPF_REQUIRE_GIT=1` (enforced by
+`make test-git-leg` and `.github/workflows/test.yml`), a missing git checkout
+fails loudly via `t.Fatal`. Once inside a git work tree with a commit at
+`HEAD`, if `scripts/refactoring-audit-touched.sh` cannot determine the changed
+set — empty or invalid `XPF_AUDIT_BASE_REF`, no such base ref, or no common
+ancestor (shallow or grafted clone) — the probe exits non-zero and the test
+fails loudly via `t.Fatal`. It never prints an empty set, because empty reads
+as "nothing crossed", which is the one wrong answer a broken probe must not
+give.
 
 **The escape hatch.** If the file is one of the documented
 [When NOT to refactor](#when-not-to-refactor) cases, record the decision

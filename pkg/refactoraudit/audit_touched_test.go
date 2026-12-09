@@ -216,9 +216,13 @@ func readAccepted(t *testing.T, root string) []acceptedCrossing {
 // base and in the working tree, and fails naming any file the branch
 // itself grew past 1500 or 2000 LOC.
 //
-// On master the changed set is empty (merge-base(origin/master, HEAD) ==
-// HEAD), so this is structurally silent there. That is the point: nobody
-// merging is interrupted by it. The author who caused the growth is.
+// On master with no XPF_AUDIT_BASE_REF override, the changed set is empty
+// (merge-base(origin/master, HEAD) == HEAD), so this is structurally silent
+// there. On push to master in CI (.github/workflows/test.yml, #19290),
+// XPF_AUDIT_BASE_REF is set to the push's resolved base SHA so pushed commits
+// are audited non-vacuously; before landing a branch onto master, run
+// `scripts/vm-test-run.sh --with-git -- make test-git-leg`
+// (.claude/skills/campaign/SKILL.md Step 4).
 //
 // FAIL-ON-REVERT: TestThresholdCrossingCases pins the decision, and
 // TestTouchedSetIsLocalToTheBranch pins the changed set the decision runs
@@ -226,10 +230,14 @@ func readAccepted(t *testing.T, root string) []acceptedCrossing {
 // on a file the branch never touched, which is the exact situation that
 // used to red an innocent author.
 //
-// If the script cannot determine the changed set (no origin/master, a
-// shallow clone, no git at all) it exits non-zero and runScript t.Fatals.
-// It must never pass by printing an empty set — see
-// TestUndeterminableBaseFailsLoudly.
+// Git-checkout & base-ref contract: testguard.RequireGitCheckout(t, root)
+// skips in plain runner lanes synced without .git unless XPF_REQUIRE_GIT=1,
+// under which a missing git checkout fails loudly via t.Fatal (enforced in
+// `make test-git-leg` and `.github/workflows/test.yml`). Once a git work tree
+// with a commit at HEAD is present, if the script cannot determine the changed
+// set (no origin/master, empty/invalid XPF_AUDIT_BASE_REF, or a shallow clone
+// with no common ancestor) it exits non-zero and runScript t.Fatals. It must
+// never pass by printing an empty set — see TestUndeterminableBaseFailsLoudly.
 func TestTouchedFileCrossedModularityThreshold(t *testing.T) {
 	root := repoRoot(t)
 	testguard.RequireGitCheckout(t, root)

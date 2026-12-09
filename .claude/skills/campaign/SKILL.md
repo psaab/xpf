@@ -1211,7 +1211,13 @@ Per branch head `<branch>@<SHA>` for issue `#<n>`, in order:
      so no negated, scope-disclaimed, or hyphen-compound close keyword
      reaches `master` via `git cherry-pick` + `git push origin master`
      (install the opt-in `commit-msg` and `pre-push` hooks with
-     `make install-git-hooks` as a local backstop).
+     `make install-git-hooks` as a local backstop);
+   - the touched-file modularity & git-leg gate from the branch worktree:
+     `XPF_AUDIT_BASE_REF=origin/master bash scripts/refactoring-audit-touched.sh`
+     and `scripts/vm-test-run.sh --with-git -- make test-git-leg` (runs
+     `TestTouchedFileCrossedModularityThreshold` and the rest of the
+     `XPF_REQUIRE_GIT=1` repo-integrity suite non-vacuously against
+     `origin/master`; never land onto `master` without this leg passing).
    Missing or uncovered item → do NOT land; return to Step 3.
    Delta classes (unchanged): `ledger-only` (nothing more),
    `docs/comments-only` (one seat confirms), `code` non-behavioural
