@@ -415,12 +415,13 @@ capture reads them:
   lost after the true floor was seen;
 - the drain-plus-loss case is pinned as a PASS (the known limit above).
 
-### `make test-failover` RG1 Group 1: session-miss drops and a raw floor (#18670)
+### `make test-failover` RG1 Group 1: session-miss drops, raw floor, UDP continuity, and host-inbound denies (#18670, #18679, #18681)
 
 RG1 Group 1 exists for one HA failure: an established flow whose session is
-missing after the RG1 failback. It is two judged checks over the failback
-window, both nodes summed. Each check is VOID on its own failure modes, and
-the group fails if either check fails.
+missing after the RG1 failback. It has four judged checks over the failback
+window (1a, 1b, and 1d summed across both nodes; 1c on the continuous UDP
+probe). Each check is VOID on its own failure modes, and the group fails if
+any check fails.
 
 - **1a, session-miss drops.**
   - The lab configs carry no `no-syn-check`. Under the SYN-first default,
@@ -478,25 +479,42 @@ the group fails if either check fails.
   no miss. Misses minus creates is therefore only a lower bound on real
   misses.
   - Raw misses and creates per node are printed on a report-only line.
-- **Host-inbound denies, report-only.** test-failover also captures `show
-  security flow statistics` per node and phase, and prints the `Host-inbound
-  denies` delta as a report-only line (`ha_host_inbound_denies_report`).
-  - That value is xpfd's `GlobalCtrHostInboundDeny` mirror. It is
-    refreshed at xpfd's 1 s status poll, and `safeDelta` absorbs helper
-    resets (`pkg/dataplane/userspace/manager_counters.go`), so it trails
-    the helper by up to a second and does not rewind on a helper restart.
-  - The helper `PID:` line appended to the capture comes from the
-    data-plane capture taken just before it. The helper-PID guard it
-    feeds is therefore stricter than this counter needs, and it is not a
-    guard on xpfd.
-  - That is the direct counter for the LocalDelivery reply half. The WAN
-    segment carries foreign lab devices (the #18558 ARP conflicts), so
-    its noise needs a master population before it is judged (#18681).
-  - The judged check also needs an xpfd-side identity guard and must
-    allow for the poll lag.
-  - Until then the LocalDelivery reply half is covered only by the 1b
-    floor.
-- **Helper identity.** Every Group 1–4 delta (`ha_snapshot_counter_delta`)
+- **1d, host-inbound denies (#18681).** `test-failover.sh` captures `show
+  security flow statistics` at `phase-pre` and `phase-post` on both nodes and
+  judges the paired `Host-inbound denies` delta against
+  `MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA` (default `16`,
+  `ha_pair_xpfd_counter_budget_verdict`).
+  - That value is `xpfd`'s `GlobalCtrHostInboundDeny` mirror — the direct
+    counter for `#18531`'s third mechanism (LocalDelivery misses denied at the
+    host-inbound gate). It is refreshed at `xpfd`'s 1 s status poll
+    (`syncBPFCountersLocked`, `pkg/dataplane/userspace/manager_counters.go`),
+    and `safeDelta` absorbs helper resets.
+  - **Poll lag:** `ha_capture_rg1_pair` sleeps
+    `RG1_FLOWSTATS_POLL_SETTLE_SEC` (default `2` s, accounted in
+    `IPERF_DURATION_MIN`) at `phase-post` after the data-plane statistics
+    capture and before capturing flow statistics so end-of-window helper denies
+    are flushed into `GlobalCtrHostInboundDeny`.
+  - **`xpfd` identity guard:** because a helper restart does not rewind
+    `GlobalCtrHostInboundDeny` while an `xpfd` restart reinitialises the
+    BPF-side counter, `ha_capture_rg1_flowstats_node` brackets `show security
+    flow statistics` with `systemctl show -p MainPID -p ExecMainStartTimestamp
+    -p InvocationID xpfd` before and after in one VM exec, rejecting any
+    mid-read change (`ha_write_flowstats_snapshot`).
+    `ha_snapshot_same_xpfd_verdict` ignores helper `PID:` and fail-closes VOID
+    if `xpfd`'s `MainPID`, `ExecMainStartTimestamp`, or `InvocationID` is
+    missing, malformed, duplicated, `MainPID=0`, or changed across the window,
+    or if the capture carries `warning: global counter read failed`. A failed
+    flow-statistics capture removes its file and VOIDs Group 1d alone without
+    blinding Groups 1a–8.
+  - **Measured population & bound:** across 37/37 consecutive master
+    `test-failover.sh` windows across `loss`, `tcp`, and `udp` (Waves
+    3BH–3BU, post-`#19214`), every window read `node0=0 node1=0` (before
+    `#19214` delegated self-origin interface-SNAT host replies via `xpf-usp2`,
+    node0 recorded 25–38 host-inbound denies per window). Default limit `16`
+    leaves headroom for occasional stray foreign WAN probes (`#18558`) while
+    failing loudly on lost-SNAT LocalDelivery bursts and `#19214`-scale
+    host-inbound regressions.
+- **Helper identity.** Every Group 1a/1b/2–4 helper counter delta (`ha_snapshot_counter_delta`)
   is VOID when the two captures' `PID:` lines differ, or when only one has
   one. A helper restart inside the window zeroes the counters, which then
   regrow past the baseline as an ordinary-looking delta.
@@ -504,7 +522,7 @@ the group fails if either check fails.
   of 64) is refused at start.
 - **What it cannot see.** A lost UDP or ICMP session is recreated by its
   next packet (one miss, one or two creates, no drop).
-  - Neither check reports it unless the misses reach the 1b floor.
+  - Neither 1a nor 1b reports it unless the misses reach the 1b floor.
   - The stream cells (iperf3 per-stream continuity and zero intervals)
     cover TCP only. Group 1c (#18679) is the UDP observable: a one-socket
     sequence probe whose firewall Session ID is read on fw0 before the
@@ -533,11 +551,20 @@ the group fails if either check fails.
   - the 1a boundary (3 and 4 PASS, 5 FAIL);
   - a lost reply half (1a PASS, 1b FAIL at 2000);
   - missing, malformed and rewound counters (VOID);
-  - a helper restart and a one-sided `PID:` line (VOID).
+  - a helper restart and a one-sided `PID:` line (VOID for 1a/1b; PASS for 1d
+    when `xpfd` identity is unchanged);
+  - Group 1d (`#18681`): 0/0 master-like PASS, exact boundary 16 PASS / 17 FAIL,
+    node0-only and node1-only FAIL, base-10 leading-zero limit `016` and
+    malformed limit VOID, `xpfd` `MainPID` / `ExecMainStartTimestamp` /
+    `InvocationID` change VOID, one-sided and both-sided missing `xpfd`
+    identity fail-closed VOID, `MainPID=0` / duplicate / `warning: global
+    counter read failed` VOID, and a behavioral test of
+    `ha_capture_rg1_pair`/`ha_capture_rg1_flowstats_node` covering the 2 s
+    `phase-post` poll settle and mid-capture `xpfd` restart isolation.
 
-  A mutant of the lib's own function text must flip each defence, and a
-  pin keeps `test-failover.sh` emitting both judged checks with their own
-  budgets.
+  A mutant of the lib's own function text must flip each defence (Groups 1a/1b
+  and 1d), and a pin keeps `test-failover.sh` emitting all four judged checks
+  (1a/1b/1c/1d) with their own budgets and guards.
 - **Manual validator (#18680).** `scripts/userspace-ha-failover-validation.sh`
   (manual-only, `test/incus/HARNESSES.unreached`) now uses the same Group 1a
   property: per-cycle validation judges paired `Screen drops` (`phase-pre ->

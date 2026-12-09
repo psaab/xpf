@@ -91,8 +91,8 @@ MAX_STANDBY_WAN_TX_DELTA="${MAX_STANDBY_WAN_TX_DELTA:-0}"
 REQUIRE_FABRIC_ACTIVITY="${REQUIRE_FABRIC_ACTIVITY:-1}"
 MIN_FABRIC_TX_DELTA="${MIN_FABRIC_TX_DELTA:-1}"
 FABRIC_ACTIVITY_TRIGGER_DELTA="${FABRIC_ACTIVITY_TRIGGER_DELTA:-8}"
-# #18670/#18679: RG1 Group 1 has three judged checks over the RG1 failback
-# window, summed across both nodes.
+# #18670/#18679/#18681: RG1 Group 1 has four judged checks over the RG1
+# failback window, summed across both nodes (for counter cells).
 #
 # 1a, session-miss drops. An ESTABLISHED TCP flow whose session is missing
 # after the move is, under the lab's SYN-first default (no `no-syn-check`), a
@@ -131,8 +131,26 @@ FABRIC_ACTIVITY_TRIGGER_DELTA="${FABRIC_ACTIVITY_TRIGGER_DELTA:-8}"
 # prelanding cannot prove survival. A changed firewall Session ID or translated
 # identity is RECREATED, confirmed sends with no postlanding replies are LOST,
 # and missing sync/restarted-sender evidence is VOID.
+#
+# 1d, host-inbound denies (`Host-inbound denies` from `show security flow
+# statistics`, #18681). Direct counter for #18531's third mechanism (LocalDelivery
+# misses denied at the host-inbound gate). The counter is xpfd's
+# `GlobalCtrHostInboundDeny` mirror, refreshed at xpfd's 1 s status poll
+# (`syncBPFCountersLocked`, with `safeDelta` absorbing helper restarts). Group
+# 1d therefore guards xpfd's own systemd identity (`MainPID`,
+# `ExecMainStartTimestamp`, `InvocationID`) bracketed around each capture
+# rather than helper PID, and waits `RG1_FLOWSTATS_POLL_SETTLE_SEC` (default 2)
+# at `phase-post` after the data-plane statistics capture so any end-of-window
+# helper denies are flushed into the mirror. Measured master population across
+# 37/37 consecutive windows on loss, tcp, and udp (Waves 3BH-3BU, post-#19214):
+# `node0=0 node1=0` in every window (pre-#19214 self-origin interface-SNAT host
+# replies accounted for 25-38 on node0). Budget 16 gives headroom for stray
+# foreign WAN probes (#18558) while catching lost-SNAT LocalDelivery bursts and
+# #19214-scale host-inbound regressions.
 MAX_FAILOVER_SESSION_MISS_DROP_DELTA="${MAX_FAILOVER_SESSION_MISS_DROP_DELTA:-4}"
 MAX_FAILOVER_RAW_SESSION_MISS_FLOOR="${MAX_FAILOVER_RAW_SESSION_MISS_FLOOR:-256}"
+MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA="${MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA:-16}"
+RG1_FLOWSTATS_POLL_SETTLE_SEC="${RG1_FLOWSTATS_POLL_SETTLE_SEC:-2}"
 MAX_FAILOVER_NEIGHBOR_MISS_DELTA="${MAX_FAILOVER_NEIGHBOR_MISS_DELTA:-60}"
 MAX_FAILOVER_ROUTE_MISS_DELTA="${MAX_FAILOVER_ROUTE_MISS_DELTA:-32}"
 MAX_FAILOVER_POLICY_DENIED_DELTA="${MAX_FAILOVER_POLICY_DENIED_DELTA:-0}"
@@ -170,7 +188,11 @@ MIN_THROUGHPUT=1.0      # Gbps — iperf3 must report at least this
 # a comeback slower than 40 s; measured 19-22 s), so the stream still outlives
 # every bounded window.
 CLOCK_FLOOR_OVERSHOOT=20
-IPERF_DURATION_MIN=$(( 8 + SYNC_WAIT + SESSION_SYNC_IDLE_TIMEOUT + PRE_FAILOVER_OBSERVE + 3 + REBOOT_WAIT + 20 + CLOCK_FLOOR_OVERSHOOT + SESSION_SYNC_IDLE_TIMEOUT + 3 * MANUAL_FAILOVER_DEADLINE + 10 + V6_RECHECK_DELAY + 2 * V6_PROBE_COUNT + 5 * 2 * EXTERNAL_PING_COUNT + 4 * (3 * 1 + 3) + 15 ))
+if [[ ! "$RG1_FLOWSTATS_POLL_SETTLE_SEC" =~ ^[0-9]+$ ]]; then
+	echo "FATAL: RG1_FLOWSTATS_POLL_SETTLE_SEC must be a non-negative integer (got '${RG1_FLOWSTATS_POLL_SETTLE_SEC}')" >&2
+	exit 2
+fi
+IPERF_DURATION_MIN=$(( 8 + SYNC_WAIT + SESSION_SYNC_IDLE_TIMEOUT + PRE_FAILOVER_OBSERVE + 3 + REBOOT_WAIT + 20 + CLOCK_FLOOR_OVERSHOOT + SESSION_SYNC_IDLE_TIMEOUT + 3 * MANUAL_FAILOVER_DEADLINE + 10 + 10#$RG1_FLOWSTATS_POLL_SETTLE_SEC + V6_RECHECK_DELAY + 2 * V6_PROBE_COUNT + 5 * 2 * EXTERNAL_PING_COUNT + 4 * (3 * 1 + 3) + 15 ))
 # #7673: the CoS output filter classifies by DESTINATION PORT, and iperf3
 # defaults to 5201 -- which cos-iperf-config.set maps to `iperf-100m`, a
 # `transmit-rate 100m exact` class. Measuring a deliberately-100Mbit-shaped
@@ -202,10 +224,10 @@ cost()  { echo "  COST  $*"; PASS=$((PASS + 1)); COST=$((COST + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 
 die() { echo "FATAL: $*" >&2; exit 2; }
-# #18670/#18679: the old raw session-miss budget (64) is gone; an override of
-# it would be silently ignored, so refuse it.
+# #18670/#18679/#18681: the old raw session-miss budget (64) is gone; an
+# override of it would be silently ignored, so refuse it.
 if [[ -n "${MAX_FAILOVER_SESSION_MISS_DELTA+x}" ]]; then
-	die "MAX_FAILOVER_SESSION_MISS_DELTA no longer applies (#18670): RG1 Group 1a judges Screen drops, 1b the coarse raw Session misses floor, and 1c UDP sequence plus firewall Session ID continuity"
+	die "MAX_FAILOVER_SESSION_MISS_DELTA no longer applies (#18670): RG1 Group 1a judges Screen drops, 1b the coarse raw Session misses floor, 1c UDP sequence plus firewall Session ID continuity, and 1d Host-inbound denies"
 fi
 failover_duration_value() {
 	local requested="$1" minimum="$2"
@@ -244,8 +266,8 @@ HA_CAPTURE_DIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}/test-failover-ha-$$"
 declare -A RG1_STATS=()
 declare -A RG1_INTERFACES=()
 declare -A RG1_STATUS=()
-# #18670 (report-only, #18681): `show security flow statistics` per node and
-# phase, for the host-inbound-denied delta.
+# #18681: `show security flow statistics` + bracketed xpfd systemd identity
+# per node and phase, for RG1 Group 1d (`Host-inbound denies`).
 declare -A RG1_FLOWSTATS=()
 declare -A RG1_SAMPLE_STATS=()
 declare -A RG1_SAMPLE_INTERFACES=()
@@ -409,22 +431,60 @@ ha_capture_rg1_node() {
 		manual-rg1-failback "$phase" "$node_id" 1 "${RG1_STATUS["${phase}:${node_id}"]}"; then
 		result=2
 	fi
-	# #18670 report-only (#18681): a failed capture here never VOIDs the
-	# slice. The helper PID from the stats capture just above rides along so
-	# the delta gets the same helper-identity guard.
-	RG1_FLOWSTATS["${phase}:${node_id}"]="${base}.flowstats"
-	if ha_capture_cli "$node" 'show security flow statistics' \
-		manual-rg1-failback "$phase" "$node_id" 1 "${RG1_FLOWSTATS["${phase}:${node_id}"]}" 2>/dev/null; then
-		ha_flowstats_append_helper_pid "${RG1_STATS["${phase}:${node_id}"]}" \
-			"${RG1_FLOWSTATS["${phase}:${node_id}"]}"
-	fi
 	return "$result"
+}
+
+# #18681: capture `show security flow statistics` bracketed by xpfd's own
+# systemd identity (`MainPID`, `ExecMainStartTimestamp`, `InvocationID`) in a
+# single VM exec. If xpfd restarts during the read or either query fails,
+# remove the capture so Group 1d scores VOID without blinding Groups 1a-8.
+ha_capture_rg1_flowstats_node() {
+	local phase="$1" node_id="$2" node="$3" base path raw rc=0
+	base="${HA_CAPTURE_DIR}/manual-rg1-failback-${phase}-${node_id}-rg1"
+	path="${base}.flowstats"
+	RG1_FLOWSTATS["${phase}:${node_id}"]="$path"
+	rm -f "$path"
+	ha_ensure_capture_dir || return 2
+	if raw=$(incus exec "$node" -- sh -c '
+		pre=$(systemctl show -p MainPID -p ExecMainStartTimestamp -p InvocationID xpfd 2>/dev/null) || exit 11
+		flow=$(cli -c "show security flow statistics" 2>&1) || exit 12
+		post=$(systemctl show -p MainPID -p ExecMainStartTimestamp -p InvocationID xpfd 2>/dev/null) || exit 13
+		[ "$pre" = "$post" ] || exit 14
+		printf "%s\n---XPFD-IDENTITY---\n%s\n" "$flow" "$post"
+	' </dev/null 2>&1); then
+		:
+	else
+		rc=$?
+		printf 'flowstats/xpfd capture failed (rc=%s): phase=%s node=%s rg=1\n' "$rc" "$phase" "$node_id" >&2
+		return 2
+	fi
+	if ! ha_write_flowstats_snapshot "$path" manual-rg1-failback "$phase" "$node_id" 1 "$raw"; then
+		rm -f "$path"
+		return 2
+	fi
+	if ! ha_snapshot_identity_verdict "$path" manual-rg1-failback "$phase" "$node_id" 1; then
+		rm -f "$path"
+		return 2
+	fi
+	return 0
 }
 
 ha_capture_rg1_pair() {
 	local phase="$1" result=0
 	if ! ha_capture_rg1_node "$phase" node0 "$FW0"; then result=2; fi
 	if ! ha_capture_rg1_node "$phase" node1 "$FW1"; then result=2; fi
+	case "$phase" in
+	phase-pre|phase-post)
+		# #18681: GlobalCtrHostInboundDeny is refreshed at xpfd's 1 s status
+		# poll (`syncBPFCountersLocked`), so wait >1 poll at phase-post after
+		# the data-plane statistics capture before reading flow statistics.
+		if [[ "$phase" == phase-post ]] && (( 10#$RG1_FLOWSTATS_POLL_SETTLE_SEC > 0 )); then
+			sleep "$RG1_FLOWSTATS_POLL_SETTLE_SEC"
+		fi
+		ha_capture_rg1_flowstats_node "$phase" node0 "$FW0" || true
+		ha_capture_rg1_flowstats_node "$phase" node1 "$FW1" || true
+		;;
+	esac
 	return "$result"
 }
 
@@ -1003,6 +1063,7 @@ ha_rg1_mark_groups_void() {
 	void "RG1 Group 1a session-miss drops: ${reason}"
 	void "RG1 Group 1b raw session-miss floor: ${reason}"
 	void "RG1 Group 1c UDP session continuity: ${reason}"
+	void "RG1 Group 1d host-inbound denies: ${reason}"
 	void "RG1 Group 2 neighbor-miss budget: ${reason}"
 	void "RG1 Group 3 route-miss budget: ${reason}"
 	void "RG1 Group 4 policy-denied budget: ${reason}"
@@ -1113,13 +1174,6 @@ ha_rg1_evaluate() {
 		fi
 	done
 	info "RG1 Group 1 report-only session counters (phase-pre→phase-post): ${group1_line}"
-	local group1_inbound
-	group1_inbound=$(ha_host_inbound_denies_report \
-		"${RG1_FLOWSTATS[phase-pre:node0]:-}" "${RG1_FLOWSTATS[phase-pre:node1]:-}" \
-		"${RG1_FLOWSTATS[phase-post:node0]:-}" "${RG1_FLOWSTATS[phase-post:node1]:-}" 2>/dev/null) \
-		|| group1_inbound="node0=unavailable node1=unavailable"
-	# Expires-when: #18681 closed
-	info "RG1 Group 1 report-only host-inbound denies (phase-pre→phase-post, not judged until #18681): ${group1_inbound}"
 	ha_emit_verdict "RG1 Group 1a session-miss drops (Screen drops: SYN-first drops of non-SYN TCP session misses, phase-pre→phase-post, both nodes, limit ${MAX_FAILOVER_SESSION_MISS_DROP_DELTA})" \
 		ha_pair_counter_budget_verdict "$MAX_FAILOVER_SESSION_MISS_DROP_DELTA" "Screen drops" \
 		manual-rg1-failback 1 phase-pre phase-post \
@@ -1137,6 +1191,11 @@ ha_rg1_evaluate() {
 	else
 		void "RG1 Group 1c UDP session continuity: ${RG1_UDP_REASON}"
 	fi
+	ha_emit_diagnostic_verdict "RG1 Group 1d host-inbound denies (Host-inbound denies: LocalDelivery host-inbound gate, phase-pre→phase-post, both nodes, limit ${MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA})" \
+		ha_pair_xpfd_counter_budget_verdict "$MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA" "Host-inbound denies" \
+		manual-rg1-failback 1 phase-pre phase-post \
+		"${RG1_FLOWSTATS[phase-pre:node0]:-}" "${RG1_FLOWSTATS[phase-pre:node1]:-}" \
+		"${RG1_FLOWSTATS[phase-post:node0]:-}" "${RG1_FLOWSTATS[phase-post:node1]:-}"
 	ha_emit_verdict "RG1 Group 2 neighbor misses (phase-pre→phase-post, both nodes, limit ${MAX_FAILOVER_NEIGHBOR_MISS_DELTA})" \
 		ha_pair_counter_budget_verdict "$MAX_FAILOVER_NEIGHBOR_MISS_DELTA" "Neighbor misses" \
 		manual-rg1-failback 1 phase-pre phase-post \

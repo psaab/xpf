@@ -801,44 +801,232 @@ ha_counter_at_most_verdict() {
 	return 1
 }
 
-# #18670 report-only (#18681): append the helper `PID:` line from a
-# data-plane statistics capture to a `show security flow statistics` capture,
-# so the flow-statistics delta can be read with ha_snapshot_counter_delta.
-# Prints nothing; never fails the caller (a missing PID line just leaves the
-# flow capture without one).
-ha_flowstats_append_helper_pid() {
-	if [[ $# -ne 2 ]]; then
-		printf 'flowstats pid append: expected <dp-stats-file> <flowstats-file>\n' >&2
+# #18681: write a `show security flow statistics` snapshot bound to xpfd's own
+# systemd identity (`MainPID`, `ExecMainStartTimestamp`, `InvocationID`).
+# The raw capture is produced by a single bracketed VM exec that reads
+# `systemctl show` before and after `show security flow statistics`, aborts if
+# xpfd changed mid-read, and separates the flow body from the identity lines
+# with `---XPFD-IDENTITY---`.
+ha_write_flowstats_snapshot() {
+	if [[ $# -ne 6 ]]; then
+		printf 'flowstats snapshot: expected <path> <slice> <phase> <node> <rg> <raw-capture>\n' >&2
 		return 2
 	fi
-	grep -E -m1 '^[[:space:]]*PID:' "$1" >>"$2" 2>/dev/null || true
-	return 0
+	if python3 - "$1" "$2" "$3" "$4" "$5" "$6" <<'PY'
+import pathlib
+import re
+import sys
+
+path, slice_name, phase, node, rg, raw = sys.argv[1:]
+lines = raw.splitlines()
+sep = "---XPFD-IDENTITY---"
+sep_indexes = [idx for idx, line in enumerate(lines) if line == sep]
+if len(sep_indexes) != 1:
+    reason = "missing" if not sep_indexes else "ambiguous"
+    print(f"flowstats snapshot {path}: xpfd identity separator {reason}", file=sys.stderr)
+    raise SystemExit(2)
+
+sep_idx = sep_indexes[0]
+body_lines = lines[:sep_idx]
+id_lines = [line for line in lines[sep_idx + 1:] if line.strip()]
+
+if not any(line.strip() for line in body_lines):
+    print(f"flowstats snapshot {path}: capture body is empty", file=sys.stderr)
+    raise SystemExit(2)
+
+forbidden_prefixes = (
+    "HA capture identity:",
+    "XPFD MainPID:",
+    "XPFD ExecMainStartTimestamp:",
+    "XPFD InvocationID:",
+)
+for line in body_lines:
+    stripped = line.strip()
+    if any(stripped.startswith(prefix) for prefix in forbidden_prefixes):
+        print(f"flowstats snapshot {path}: unexpected identity line in flow body", file=sys.stderr)
+        raise SystemExit(2)
+    if "warning: global counter read failed" in stripped:
+        print(f"flowstats snapshot {path}: incomplete global counter read warning in flow body", file=sys.stderr)
+        raise SystemExit(2)
+
+allowed_keys = ("MainPID", "ExecMainStartTimestamp", "InvocationID")
+seen = dict()
+for line in id_lines:
+    if "=" not in line:
+        print(f"flowstats snapshot {path}: malformed xpfd identity line {line!r}", file=sys.stderr)
+        raise SystemExit(2)
+    key, value = line.split("=", 1)
+    if key not in allowed_keys:
+        print(f"flowstats snapshot {path}: unexpected xpfd identity field {key!r}", file=sys.stderr)
+        raise SystemExit(2)
+    if key in seen:
+        print(f"flowstats snapshot {path}: duplicate xpfd identity field {key!r}", file=sys.stderr)
+        raise SystemExit(2)
+    seen[key] = value.strip()
+
+for key in allowed_keys:
+    if key not in seen:
+        print(f"flowstats snapshot {path}: missing xpfd identity field {key!r}", file=sys.stderr)
+        raise SystemExit(2)
+
+main_pid = seen["MainPID"]
+start_ts = seen["ExecMainStartTimestamp"]
+inv_id = seen["InvocationID"]
+if not re.fullmatch(r"[1-9][0-9]*", main_pid):
+    print(f"flowstats snapshot {path}: invalid xpfd MainPID {main_pid!r}", file=sys.stderr)
+    raise SystemExit(2)
+if not start_ts or start_ts.lower() == "n/a":
+    print(f"flowstats snapshot {path}: invalid xpfd ExecMainStartTimestamp {start_ts!r}", file=sys.stderr)
+    raise SystemExit(2)
+if not inv_id or inv_id == "-" or not re.fullmatch(r"[0-9A-Za-z_-]+", inv_id):
+    print(f"flowstats snapshot {path}: invalid xpfd InvocationID {inv_id!r}", file=sys.stderr)
+    raise SystemExit(2)
+
+out_lines = [
+    f"HA capture identity: slice={slice_name} phase={phase} node={node} rg={rg}",
+    *body_lines,
+    f"XPFD MainPID: {main_pid}",
+    f"XPFD ExecMainStartTimestamp: {start_ts}",
+    f"XPFD InvocationID: {inv_id}",
+]
+try:
+    pathlib.Path(path).write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+except OSError as exc:
+    print(f"flowstats snapshot {path}: write failed ({exc})", file=sys.stderr)
+    raise SystemExit(2)
+PY
+	then
+		return 0
+	fi
+	return 2
 }
 
-# #18670 report-only (#18681): the `Host-inbound denies` delta per node across
-# the RG1 failback window, as "node0=<n|unavailable> node1=<n|unavailable>".
-# This value is xpfd's GlobalCtrHostInboundDeny mirror, refreshed at its 1 s
-# status poll with safeDelta absorbing helper resets, so it trails the helper by
-# up to a second and a helper restart does not rewind it; the helper-PID guard
-# that ha_snapshot_counter_delta applies is therefore stricter than this
-# counter needs and is not a guard on xpfd. Report-only until #18681 adds an
-# xpfd-side guard and allows for the poll lag.
-ha_host_inbound_denies_report() {
-	if [[ $# -ne 4 ]]; then
-		printf 'host-inbound report: expected <node0-pre> <node1-pre> <node0-post> <node1-post>\n' >&2
+# #18681: `Host-inbound denies` in `show security flow statistics` is xpfd's
+# `GlobalCtrHostInboundDeny` mirror, refreshed at xpfd's 1 s status poll with
+# `safeDelta` absorbing helper resets. A helper restart does NOT rewind it, so
+# the helper `PID:` line is deliberately ignored here; an xpfd restart DOES
+# reinitialise the BPF-side counter, so both snapshots MUST carry matching,
+# valid xpfd identity (`MainPID`, `ExecMainStartTimestamp`, `InvocationID`).
+# Missing, malformed, duplicated, or mismatched xpfd identity on either side is
+# fail-closed VOID.
+ha_snapshot_same_xpfd_verdict() {
+	if [[ $# -ne 3 ]]; then
+		printf 'snapshot xpfd identity: expected <before-file> <after-file> <node>\n' >&2
 		return 2
 	fi
-	local -a pre=("$1" "$2") post=("$3" "$4")
-	local i delta line=""
-	for i in 0 1; do
-		if delta=$(ha_snapshot_counter_delta manual-rg1-failback 1 "node${i}" "Host-inbound denies" \
-			phase-pre "${pre[$i]}" phase-post "${post[$i]}" 2>/dev/null); then
-			line+="${line:+ }node${i}=${delta}"
-		else
-			line+="${line:+ }node${i}=unavailable"
-		fi
-	done
-	printf '%s\n' "$line"
+	if python3 - "$1" "$2" "$3" <<'PY'
+import pathlib
+import re
+import sys
+
+before_path, after_path, node = sys.argv[1:]
+fields = (
+    ("MainPID", "XPFD MainPID"),
+    ("ExecMainStartTimestamp", "XPFD ExecMainStartTimestamp"),
+    ("InvocationID", "XPFD InvocationID"),
+)
+
+def read_xpfd_identity(raw_path):
+    path = pathlib.Path(raw_path)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        print(f"snapshot xpfd identity {path}: unreadable ({exc})", file=sys.stderr)
+        raise SystemExit(2)
+    for line in lines:
+        if "warning: global counter read failed" in line:
+            print(f"snapshot xpfd identity {path}: incomplete global counter read warning", file=sys.stderr)
+            raise SystemExit(2)
+    values = dict()
+    for key, label in fields:
+        pattern = re.compile(r"^\s*" + re.escape(label) + r":\s*(.*)$")
+        matches = [m.group(1).strip() for line in lines if (m := pattern.match(line))]
+        if len(matches) != 1:
+            reason = "missing" if not matches else "ambiguous"
+            print(f"snapshot xpfd identity {path}: {label!r} {reason}", file=sys.stderr)
+            raise SystemExit(2)
+        values[key] = matches[0]
+    if not re.fullmatch(r"[1-9][0-9]*", values["MainPID"]):
+        print(f"snapshot xpfd identity {path}: invalid XPFD MainPID {values['MainPID']!r}", file=sys.stderr)
+        raise SystemExit(2)
+    if not values["ExecMainStartTimestamp"] or values["ExecMainStartTimestamp"].lower() == "n/a":
+        print(
+            f"snapshot xpfd identity {path}: invalid XPFD ExecMainStartTimestamp {values['ExecMainStartTimestamp']!r}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    inv = values["InvocationID"]
+    if not inv or inv == "-" or not re.fullmatch(r"[0-9A-Za-z_-]+", inv):
+        print(f"snapshot xpfd identity {path}: invalid XPFD InvocationID {inv!r}", file=sys.stderr)
+        raise SystemExit(2)
+    return values
+
+before = read_xpfd_identity(before_path)
+after = read_xpfd_identity(after_path)
+if before["MainPID"] != after["MainPID"]:
+    print(
+        f"{node}: xpfd restarted inside the window (MainPID {before['MainPID']} -> {after['MainPID']}); its counters do not span it",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+if before["ExecMainStartTimestamp"] != after["ExecMainStartTimestamp"]:
+    print(
+        f"{node}: xpfd restarted inside the window (ExecMainStartTimestamp {before['ExecMainStartTimestamp']} -> {after['ExecMainStartTimestamp']}); its counters do not span it",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+if before["InvocationID"] != after["InvocationID"]:
+    print(
+        f"{node}: xpfd restarted inside the window (InvocationID {before['InvocationID']} -> {after['InvocationID']}); its counters do not span it",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+PY
+	then
+		return 0
+	fi
+	return 2
+}
+
+ha_snapshot_xpfd_counter_delta() {
+	if [[ $# -ne 8 ]]; then
+		printf 'snapshot xpfd counter delta: expected <slice> <rg> <node> <label> <before-phase> <before-file> <after-phase> <after-file>\n' >&2
+		return 2
+	fi
+	local slice="$1" rg="$2" node="$3" label="$4"
+	local before_phase="$5" before_file="$6" after_phase="$7" after_file="$8"
+	local before_value after_value
+	if ! ha_snapshot_identity_verdict "$before_file" "$slice" "$before_phase" "$node" "$rg"; then return 2; fi
+	if ! ha_snapshot_identity_verdict "$after_file" "$slice" "$after_phase" "$node" "$rg"; then return 2; fi
+	if ! ha_snapshot_same_xpfd_verdict "$before_file" "$after_file" "$node"; then return 2; fi
+	if ! before_value="$(ha_status_summary_value "$before_file" "$label")"; then return 2; fi
+	if ! after_value="$(ha_status_summary_value "$after_file" "$label")"; then return 2; fi
+	ha_nondecreasing_delta "$before_value" "$after_value"
+}
+
+ha_pair_xpfd_counter_budget_verdict() {
+	if [[ $# -ne 10 ]]; then
+		printf 'paired xpfd counter budget: expected <limit> <label> <slice> <rg> <before-phase> <after-phase> <node0-before> <node1-before> <node0-after> <node1-after>\n' >&2
+		return 2
+	fi
+	local limit="$1" label="$2" slice="$3" rg="$4" before_phase="$5" after_phase="$6"
+	local node0_delta node1_delta total
+	if ! node0_delta="$(ha_snapshot_xpfd_counter_delta "$slice" "$rg" node0 "$label" \
+		"$before_phase" "$7" "$after_phase" "$9")"; then return 2; fi
+	if ! node1_delta="$(ha_snapshot_xpfd_counter_delta "$slice" "$rg" node1 "$label" \
+		"$before_phase" "$8" "$after_phase" "${10}")"; then return 2; fi
+	if [[ ! "$limit" =~ ^[0-9]+$ ]]; then
+		printf '%s counter limit is malformed: %s\n' "$label" "$limit" >&2
+		return 2
+	fi
+	total=$((10#$node0_delta + 10#$node1_delta))
+	if (( total <= 10#$limit )); then
+		printf 'node0=%s node1=%s (total %s)\n' "$node0_delta" "$node1_delta" "$total"
+		return 0
+	fi
+	printf '%s paired delta %s (node0=%s node1=%s) exceeds limit %s\n' \
+		"$label" "$total" "$node0_delta" "$node1_delta" "$limit" >&2
+	return 1
 }
 
 # #18670: a counter delta between two helper-status captures is only a

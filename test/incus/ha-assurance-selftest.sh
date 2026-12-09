@@ -2461,47 +2461,235 @@ if ( assert_helper_status 1 python3 "$UDP_PROBE_SESSION_MUTANT" classify \
 fi
 assert_contains "$(<"${ERR}")" 'expected 1, got 0' 'recreated fixture kills the Session ID comparison revert'
 
-# The report-only host-inbound path (#18681): the helper PID from the
-# data-plane capture is appended to the flow-statistics capture, then the
-# `Host-inbound denies` delta per node is printed, `unavailable` when it cannot
-# be read.
-write_ha_flowstats() { # <path> <phase> <node> <denies|'-'>
+printf 'Group 1d host-inbound denies and xpfd identity guard (#18681)\n'
+# #18681: Group 1d judges paired `Host-inbound denies` (phase-pre -> phase-post)
+# against MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA (default 16), guarded by xpfd's
+# own systemd identity (`MainPID`, `ExecMainStartTimestamp`, `InvocationID`).
+write_ha_flowstats() {
+	# <path> <phase> <node> <denies|'-'> [xpfd_pid] [xpfd_start] [xpfd_inv] [helper_pid] [extra_line]
+	local path="$1" phase="$2" node="$3" denies="$4"
+	local xpid="${5:-1001}" xstart="${6:-Wed 2026-12-09 07:00:00 UTC}" xinv="${7:-inv000000000000000000000000000001}"
+	local hpid="${8:--}" extra="${9:-}"
 	{
-		printf 'HA capture identity: slice=manual-rg1-failback phase=%s node=%s rg=1\n' "$2" "$3"
+		printf 'HA capture identity: slice=manual-rg1-failback phase=%s node=%s rg=1\n' "$phase" "$node"
 		printf 'Flow statistics:\n  Screen drops:                  7\n'
-		[[ "$4" == '-' ]] || printf '  Host-inbound denies:           %s\n' "$4"
-	} >"$1"
+		[[ "$denies" == '-' ]] || printf '  Host-inbound denies:           %s\n' "$denies"
+		[[ -z "$extra" ]] || printf '%s\n' "$extra"
+		[[ "$hpid" == '-' ]] || printf '  PID:                       %s\n' "$hpid"
+		[[ "$xpid" == '-' ]] || printf 'XPFD MainPID: %s\n' "$xpid"
+		[[ "$xstart" == '-' ]] || printf 'XPFD ExecMainStartTimestamp: %s\n' "$xstart"
+		[[ "$xinv" == '-' ]] || printf 'XPFD InvocationID: %s\n' "$xinv"
+	} >"$path"
 }
 FS_PRE0="${RG1_DIR}/fs-pre-node0.flowstats"; FS_PRE1="${RG1_DIR}/fs-pre-node1.flowstats"
 FS_POST0="${RG1_DIR}/fs-post-node0.flowstats"; FS_POST1="${RG1_DIR}/fs-post-node1.flowstats"
-fs_row() { # <n0-pre> <n0-post> <n1-pre> <n1-post> [n0-post-pid]
-	g1_row 20 15 0 41 39 0 "${5:-111}"
-	write_ha_flowstats "$FS_PRE0" phase-pre node0 "$1"; write_ha_flowstats "$FS_POST0" phase-post node0 "$2"
-	write_ha_flowstats "$FS_PRE1" phase-pre node1 "$3"; write_ha_flowstats "$FS_POST1" phase-post node1 "$4"
-	ha_flowstats_append_helper_pid "$G1_PRE0" "$FS_PRE0"; ha_flowstats_append_helper_pid "$G1_POST0" "$FS_POST0"
-	ha_flowstats_append_helper_pid "$G1_PRE1" "$FS_PRE1"; ha_flowstats_append_helper_pid "$G1_POST1" "$FS_POST1"
+fs_row() {
+	# <n0-delta|'-'|'x'|'u'> <n1-delta|'-'|'x'|'u'> [n0-post-xpid] [n0-post-xstart] [n0-post-xinv] [n0-post-hpid] [n0-post-extra]
+	local b0="${FS_B0_BASE:-10}" b1="${FS_B1_BASE:-4}" v0 v1
+	case "$1" in -) v0='-' ;; x) v0='n/a' ;; u) v0='unavailable' ;; *) v0="$((b0 + $1))" ;; esac
+	case "$2" in -) v1='-' ;; x) v1='n/a' ;; u) v1='unavailable' ;; *) v1="$((b1 + $2))" ;; esac
+	write_ha_flowstats "$FS_PRE0" phase-pre node0 "$b0" \
+		1001 'Wed 2026-12-09 07:00:00 UTC' 'inv000000000000000000000000000001' 111
+	write_ha_flowstats "$FS_PRE1" phase-pre node1 "$b1" \
+		2001 'Wed 2026-12-09 07:00:00 UTC' 'inv000000000000000000000000000002' 222
+	write_ha_flowstats "$FS_POST0" phase-post node0 "$v0" \
+		"${3:-1001}" "${4:-Wed 2026-12-09 07:00:00 UTC}" "${5:-inv000000000000000000000000000001}" "${6:-111}" "${7:-}"
+	write_ha_flowstats "$FS_POST1" phase-post node1 "$v1" \
+		2001 'Wed 2026-12-09 07:00:00 UTC' 'inv000000000000000000000000000002' 222
 }
-fs_report() { ha_host_inbound_denies_report "$FS_PRE0" "$FS_PRE1" "$FS_POST0" "$FS_POST1"; }
-fs_row 10 25 4 4
-assert_contains "$(<"$FS_POST0")" 'PID:                       111' 'flowstats capture carries the helper PID line'
-assert_helper_value 'node0=15 node1=0' fs_report
-# node1's post capture lost its counter line: that node reads unavailable.
-fs_row 10 25 4 -
-assert_helper_value 'node0=15 node1=unavailable' fs_report
-# A helper restart on node0 (PID 111 -> 999): the guard is stricter than this
-# xpfd mirror needs, so node0 reads unavailable rather than a value.
-fs_row 10 25 4 9 999
-assert_helper_value 'node0=unavailable node1=5' fs_report
-# A data-plane capture with no PID line appends nothing; with no PID on either
-# side the delta is still read.
-g1_row 20 15 0 41 39 0
-write_ha_g1_snapshot "$G1_PRE0" phase-pre node0 100 50 3 -
-write_ha_g1_snapshot "$G1_POST0" phase-post node0 120 65 3 -
-write_ha_flowstats "$FS_PRE0" phase-pre node0 10; write_ha_flowstats "$FS_POST0" phase-post node0 12
-ha_flowstats_append_helper_pid "$G1_PRE0" "$FS_PRE0"; ha_flowstats_append_helper_pid "$G1_POST0" "$FS_POST0"
-write_ha_flowstats "$FS_PRE1" phase-pre node1 4; write_ha_flowstats "$FS_POST1" phase-post node1 4
-assert_helper_value 'node0=2 node1=0' fs_report
-assert_helper_status 2 ha_host_inbound_denies_report "$FS_PRE0"
+g1d_verdict() {
+	ha_pair_xpfd_counter_budget_verdict "${G1D_LIMIT:-16}" 'Host-inbound denies' \
+		manual-rg1-failback 1 phase-pre phase-post \
+		"$FS_PRE0" "$FS_PRE1" "$FS_POST0" "$FS_POST1"
+}
+
+# ha_write_flowstats_snapshot: valid bracketed capture and fail-closed rejections.
+FS_WRITTEN="${RG1_DIR}/fs-written.flowstats"
+RAW_VALID="$(printf 'Flow statistics:\n  Host-inbound denies:           0\n---XPFD-IDENTITY---\nMainPID=1423\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=0123456789abcdef0123456789abcdef\n')"
+assert_helper_status 0 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 "$RAW_VALID"
+assert_contains "$(<"$FS_WRITTEN")" 'HA capture identity: slice=manual-rg1-failback phase=phase-pre node=node0 rg=1' 'flowstats writer emits provenance header'
+assert_contains "$(<"$FS_WRITTEN")" 'XPFD MainPID: 1423' 'flowstats writer emits XPFD MainPID'
+assert_contains "$(<"$FS_WRITTEN")" 'XPFD ExecMainStartTimestamp: Wed 2026-12-09 07:00:00 UTC' 'flowstats writer emits XPFD start timestamp'
+assert_contains "$(<"$FS_WRITTEN")" 'XPFD InvocationID: 0123456789abcdef0123456789abcdef' 'flowstats writer emits XPFD InvocationID'
+# Missing separator, duplicate separator, empty body, spoofed XPFD line, incomplete warning, MainPID=0, empty start/inv, extra key -> VOID.
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\n  Host-inbound denies: 0\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\n---XPFD-IDENTITY---\n---XPFD-IDENTITY---\nMainPID=1\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=abc\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf '\n---XPFD-IDENTITY---\nMainPID=1\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=abc\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\nXPFD MainPID: 1\n---XPFD-IDENTITY---\nMainPID=1\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=abc\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\n  Host-inbound denies: 0\nwarning: global counter read failed (statistics may be incomplete): boom\n---XPFD-IDENTITY---\nMainPID=1\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=abc\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\n  Host-inbound denies: 0\n---XPFD-IDENTITY---\nMainPID=0\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=abc\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\n  Host-inbound denies: 0\n---XPFD-IDENTITY---\nMainPID=1423\nExecMainStartTimestamp=\nInvocationID=abc\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\n  Host-inbound denies: 0\n---XPFD-IDENTITY---\nMainPID=1423\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN" manual-rg1-failback phase-pre node0 1 \
+	"$(printf 'Flow statistics:\n  Host-inbound denies: 0\n---XPFD-IDENTITY---\nMainPID=1423\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=abc\nExtra=1\n')"
+assert_helper_status 2 ha_write_flowstats_snapshot "$FS_WRITTEN"
+
+# Row D-A: master-like 0/0 (37/37 post-#19214 master population). PASS with per-node diagnostic.
+fs_row 0 0
+assert_helper_status 0 g1d_verdict
+assert_contains "$(<"${OUT}")" 'node0=0 node1=0 (total 0)' 'group 1d row D-A diagnostic stdout'
+# Row D-B: exact boundary at 16 (10+6=16 PASS, 10+7=17 FAIL).
+fs_row 10 6
+assert_helper_status 0 g1d_verdict
+assert_contains "$(<"${OUT}")" 'node0=10 node1=6 (total 16)' 'group 1d row D-B boundary PASS detail'
+fs_row 10 7
+assert_helper_status 1 g1d_verdict
+assert_contains "$(<"${ERR}")" 'Host-inbound denies paired delta 17 (node0=10 node1=7) exceeds limit 16' 'group 1d row D-B boundary FAIL detail'
+# Row D-C: single-node bursts count on both node0 and node1 (e.g. #19214-scale 26/0 or SNAT-loss LocalDelivery burst).
+fs_row 26 0
+assert_helper_status 1 g1d_verdict
+assert_contains "$(<"${ERR}")" 'Host-inbound denies paired delta 26 (node0=26 node1=0) exceeds limit 16' 'group 1d row D-C node0 FAIL detail'
+fs_row 0 17
+assert_helper_status 1 g1d_verdict
+assert_contains "$(<"${ERR}")" 'Host-inbound denies paired delta 17 (node0=0 node1=17) exceeds limit 16' 'group 1d row D-C node1 FAIL detail'
+# Row D-D: leading-zero base-10 limit (016) and malformed limit (bogus).
+fs_row 10 6
+G1D_LIMIT=016 assert_helper_status 0 g1d_verdict
+fs_row 10 7
+G1D_LIMIT=016 assert_helper_status 1 g1d_verdict
+G1D_LIMIT=bogus assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" 'Host-inbound denies counter limit is malformed: bogus' 'group 1d row D-D malformed limit detail'
+# Row D-E: helper restart (PID 111 -> 999) with UNCHANGED xpfd identity PASSes
+# because GlobalCtrHostInboundDeny is xpfd's mirror and safeDelta absorbs helper resets.
+fs_row 2 1 1001 'Wed 2026-12-09 07:00:00 UTC' 'inv000000000000000000000000000001' 999
+assert_helper_status 0 g1d_verdict
+assert_contains "$(<"${OUT}")" 'node0=2 node1=1 (total 3)' 'group 1d row D-E helper restart does not VOID xpfd mirror'
+# Row D-F: xpfd MainPID changed (1001 -> 9001). VOID.
+fs_row 0 0 9001
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" 'node0: xpfd restarted inside the window (MainPID 1001 -> 9001)' 'group 1d row D-F xpfd MainPID mismatch'
+# Row D-G: xpfd ExecMainStartTimestamp changed (recycled MainPID 1001). VOID.
+fs_row 0 0 1001 'Wed 2026-12-09 07:00:05 UTC'
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" 'node0: xpfd restarted inside the window (ExecMainStartTimestamp' 'group 1d row D-G xpfd start timestamp mismatch'
+# Row D-H: xpfd InvocationID changed (same PID, same second timestamp). VOID.
+fs_row 0 0 1001 'Wed 2026-12-09 07:00:00 UTC' 'inv999999999999999999999999999999'
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" 'node0: xpfd restarted inside the window (InvocationID' 'group 1d row D-H xpfd InvocationID mismatch'
+# Row D-I: missing xpfd identity on post only -> VOID; missing on BOTH pre and post -> VOID (fail-closed!).
+fs_row 0 0 - - -
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" "'XPFD MainPID' missing" 'group 1d row D-I one-sided missing xpfd identity'
+write_ha_flowstats "$FS_PRE0" phase-pre node0 10 - - -
+write_ha_flowstats "$FS_POST0" phase-post node0 10 - - -
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" "'XPFD MainPID' missing" 'group 1d row D-I both-sided missing xpfd identity is fail-closed VOID'
+# Row D-J: XPFD MainPID=0 or duplicated XPFD MainPID -> VOID.
+fs_row 0 0 0
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" "invalid XPFD MainPID '0'" 'group 1d row D-J MainPID=0 VOID'
+fs_row 0 0 1001 'Wed 2026-12-09 07:00:00 UTC' 'inv000000000000000000000000000001' 111 'XPFD MainPID: 1001'
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" "'XPFD MainPID' ambiguous" 'group 1d row D-J duplicate MainPID VOID'
+# Row D-K: missing / malformed / unavailable / rewound counter and incomplete warning -> VOID.
+FS_B0_BASE=0 fs_row - 0
+assert_helper_status 2 g1d_verdict
+FS_B0_BASE=0 fs_row x 0
+assert_helper_status 2 g1d_verdict
+FS_B0_BASE=0 fs_row u 0
+assert_helper_status 2 g1d_verdict
+fs_row -2 0
+assert_helper_status 2 g1d_verdict
+fs_row 0 0 1001 'Wed 2026-12-09 07:00:00 UTC' 'inv000000000000000000000000000001' 111 \
+	'warning: global counter read failed (statistics may be incomplete): map read failed'
+assert_helper_status 2 g1d_verdict
+assert_contains "$(<"${ERR}")" 'incomplete global counter read warning' 'group 1d row D-K warning VOID'
+assert_helper_status 2 ha_pair_xpfd_counter_budget_verdict 16 'Host-inbound denies' \
+	manual-rg1-failback 1 phase-pre phase-post "${RG1_DIR}/absent.flowstats" "$FS_PRE1" "$FS_POST0" "$FS_POST1"
+assert_helper_status 2 ha_pair_xpfd_counter_budget_verdict 16
+
+# Behavioral check of ha_capture_rg1_flowstats_node and ha_capture_rg1_pair from
+# test-failover.sh: phase-post sleeps RG1_FLOWSTATS_POLL_SETTLE_SEC before
+# capturing flowstats; phase-pre/mid do not sleep; mid does not capture
+# flowstats; an xpfd mid-capture restart (rc=14) removes the file and VOIDs
+# Group 1d without making ha_capture_rg1_pair fail (so Groups 1a-8 stay judged).
+G1D_CAP_FNS="${RG1_DIR}/g1d-capture-fns.sh"
+python3 - "${ROOT}/test/incus/test-failover.sh" "$G1D_CAP_FNS" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+blocks = []
+for name in ("ha_ensure_capture_dir", "ha_capture_rg1_flowstats_node", "ha_capture_rg1_pair"):
+    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S)
+    if not match:
+        raise SystemExit(f"cannot extract {name} for #18681 behavioral test")
+    blocks.append(match.group(0))
+pathlib.Path(sys.argv[2]).write_text("".join(blocks), encoding="utf-8")
+PY
+G1D_CAP_EVENTS="${RG1_DIR}/g1d-capture-events.log"
+: >"$G1D_CAP_EVENTS"
+(
+	HA_CAPTURE_DIR="${RG1_DIR}/g1d-cap-clean"
+	# shellcheck disable=SC2034
+	FW0=fw0 FW1=fw1 RG1_FLOWSTATS_POLL_SETTLE_SEC=2
+	declare -A RG1_FLOWSTATS=()
+	ha_capture_rg1_node() { printf 'node:%s:%s\n' "$1" "$2" >>"$G1D_CAP_EVENTS"; return 0; }
+	sleep() { printf 'sleep:%s\n' "$1" >>"$G1D_CAP_EVENTS"; }
+	incus() {
+		printf 'flowstats:%s\n' "$2" >>"$G1D_CAP_EVENTS"
+		printf 'Flow statistics:\n  Host-inbound denies:           0\n---XPFD-IDENTITY---\nMainPID=4100\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=deadbeef000000000000000000000001\n'
+	}
+	# shellcheck source=/dev/null
+	source "$G1D_CAP_FNS"
+	ha_capture_rg1_pair phase-pre
+	ha_capture_rg1_pair mid
+	ha_capture_rg1_pair phase-post
+	ha_pair_xpfd_counter_budget_verdict 16 'Host-inbound denies' \
+		manual-rg1-failback 1 phase-pre phase-post \
+		"${RG1_FLOWSTATS[phase-pre:node0]}" "${RG1_FLOWSTATS[phase-pre:node1]}" \
+		"${RG1_FLOWSTATS[phase-post:node0]}" "${RG1_FLOWSTATS[phase-post:node1]}"
+) >"${OUT}" 2>"${ERR}" || fail_test "#18681 behavioral clean capture failed: $(<"${ERR}")"
+assert_contains "$(<"${OUT}")" 'node0=0 node1=0 (total 0)' '#18681 behavioral clean capture PASSes Group 1d'
+assert_eq "$(tr '\n' ',' <"$G1D_CAP_EVENTS")" \
+	'node:phase-pre:node0,node:phase-pre:node1,flowstats:fw0,flowstats:fw1,node:mid:node0,node:mid:node1,node:phase-post:node0,node:phase-post:node1,sleep:2,flowstats:fw0,flowstats:fw1,' \
+	'#18681 capture order: phase-post sleeps 2s after dp stats and before flowstats; mid skips flowstats'
+# Simulated mid-capture xpfd restart (exit 14) on fw0 at phase-post:
+# ha_capture_rg1_pair still returns 0 (Groups 1a-8 unaffected), while Group 1d VOIDs.
+(
+	HA_CAPTURE_DIR="${RG1_DIR}/g1d-cap-restart"
+	# shellcheck disable=SC2034
+	FW0=fw0 FW1=fw1 RG1_FLOWSTATS_POLL_SETTLE_SEC=2
+	declare -A RG1_FLOWSTATS=()
+	ha_capture_rg1_node() { return 0; }
+	sleep() { :; }
+	CAP_CALL_FILE="${HA_CAPTURE_DIR}/calls"
+	mkdir -p "$HA_CAPTURE_DIR"
+	: >"$CAP_CALL_FILE"
+	incus() {
+		printf 'x\n' >>"$CAP_CALL_FILE"
+		local call_count
+		call_count=$(wc -l <"$CAP_CALL_FILE")
+		if (( call_count == 3 )); then
+			return 14
+		fi
+		printf 'Flow statistics:\n  Host-inbound denies:           0\n---XPFD-IDENTITY---\nMainPID=4100\nExecMainStartTimestamp=Wed 2026-12-09 07:00:00 UTC\nInvocationID=deadbeef000000000000000000000001\n'
+	}
+	# shellcheck source=/dev/null
+	source "$G1D_CAP_FNS"
+	ha_capture_rg1_pair phase-pre || exit 91
+	# Pre-seed a stale phase-post artifact to prove rm -f clears it on capture failure.
+	printf 'stale\n' >"${HA_CAPTURE_DIR}/manual-rg1-failback-phase-post-node0-rg1.flowstats"
+	ha_capture_rg1_pair phase-post || exit 92
+	[[ ! -e "${RG1_FLOWSTATS[phase-post:node0]}" ]] || exit 93
+	if ha_pair_xpfd_counter_budget_verdict 16 'Host-inbound denies' \
+		manual-rg1-failback 1 phase-pre phase-post \
+		"${RG1_FLOWSTATS[phase-pre:node0]}" "${RG1_FLOWSTATS[phase-pre:node1]}" \
+		"${RG1_FLOWSTATS[phase-post:node0]}" "${RG1_FLOWSTATS[phase-post:node1]}" >/dev/null 2>&1; then
+		exit 94
+	else
+		rc=$?
+		[[ "$rc" -eq 2 ]] || exit "$rc"
+	fi
+) >"${OUT}" 2>"${ERR}" || fail_test "#18681 mid-capture xpfd restart test failed (rc=$?): $(<"${ERR}")"
+assert_contains "$(<"${ERR}")" 'flowstats/xpfd capture failed (rc=14): phase=phase-post node=node0 rg=1' \
+	'#18681 mid-capture xpfd restart preserves exact rc=14 diagnostic'
 
 # Mutation cells: each defence above must be load-bearing. A mutant is one lib
 # function's own text with one edit, sourced in a subshell over the real lib;
@@ -2765,10 +2953,64 @@ assert_g1_mutant_flips pidonesided 0 g1a_verdict ha_snapshot_same_helper_verdict
 # Guard unwired from the shared delta: row H flips VOID -> PASS.
 assert_g1_mutant_flips pidunwired 0 g1a_verdict ha_snapshot_counter_delta \
 	'if ! ha_snapshot_same_helper_verdict "$before_file" "$after_file" "$node"; then return 2; fi' ':' 20 15 0 41 39 0 999
-# The consumer emits all three judged checks with their own evidence and
-# budgets, keeps the UDP probe fail-closed on unusable evidence, and refuses
-# the retired knob (a call-site revert must fail this source-level pin).
-python3 - "${ROOT}/test/incus/test-failover.sh" <<'PY' || fail_test 'test-failover.sh Group 1a/1b/1c are not wired as judged checks'
+# Group 1d mutation cells (#18681): each defence in the xpfd-guarded counter
+# budget and xpfd identity guard must flip its row when mutated.
+assert_g1d_mutant_flips() {
+	local name="$1" want="$2" fn="$3" old="$4" new="$5" mutant got
+	shift 5
+	mutant="$(lib_fn_mutant "$fn" "g1d-$name" "$old" "$new")" ||
+		fail_test "group 1d mutant ${name}: lib_fn_mutant refused ${fn} (see stderr)"
+	[[ -s "$mutant" ]] || fail_test "group 1d mutant ${name}: no mutant text"
+	fs_row "$@"
+	# shellcheck source=/dev/null
+	if ( source "$mutant"; g1d_verdict ) >/dev/null 2>&1; then got=0; else got=$?; fi
+	[[ "$got" == "$want" ]] || fail_test "group 1d mutant ${name} ESCAPED: row $* scored ${got}, want ${want}"
+}
+# No-op controls for Group 1d.
+fs_row 0 0
+assert_lib_fn_control_holds g1d-pass ha_pair_xpfd_counter_budget_verdict '(( total <= 10#$limit ))' 0 '' g1d_verdict
+fs_row 26 0
+assert_lib_fn_control_holds g1d-fail ha_pair_xpfd_counter_budget_verdict '(( total <= 10#$limit ))' 1 '' g1d_verdict
+# Strict bound: boundary 10+6=16 flips PASS -> FAIL.
+assert_g1d_mutant_flips strict 1 ha_pair_xpfd_counter_budget_verdict '(( total <= 10#$limit ))' '(( total < 10#$limit ))' 10 6
+# node1 ignored: 0+17 flips FAIL -> PASS.
+assert_g1d_mutant_flips node0only 0 ha_pair_xpfd_counter_budget_verdict 'total=$((10#$node0_delta + 10#$node1_delta))' 'total=$((10#$node0_delta))' 0 17
+# node0 ignored: 26+0 flips FAIL -> PASS.
+assert_g1d_mutant_flips node1only 0 ha_pair_xpfd_counter_budget_verdict 'total=$((10#$node0_delta + 10#$node1_delta))' 'total=$((10#$node1_delta))' 26 0
+# xpfd MainPID mismatch ignored: row D-F flips VOID -> PASS.
+assert_g1d_mutant_flips xpfdpid 0 ha_snapshot_same_xpfd_verdict 'if before["MainPID"] != after["MainPID"]:' 'if False:' 0 0 9001
+# xpfd ExecMainStartTimestamp mismatch ignored: row D-G flips VOID -> PASS.
+assert_g1d_mutant_flips xpfdstart 0 ha_snapshot_same_xpfd_verdict 'if before["ExecMainStartTimestamp"] != after["ExecMainStartTimestamp"]:' 'if False:' 0 0 1001 'Wed 2026-12-09 07:00:05 UTC'
+# xpfd InvocationID mismatch ignored: row D-H flips VOID -> PASS.
+assert_g1d_mutant_flips xpfdinv 0 ha_snapshot_same_xpfd_verdict 'if before["InvocationID"] != after["InvocationID"]:' 'if False:' 0 0 1001 'Wed 2026-12-09 07:00:00 UTC' 'inv999999999999999999999999999999'
+# xpfd guard unwired from ha_snapshot_xpfd_counter_delta: row D-F flips VOID -> PASS.
+assert_g1d_mutant_flips xpfdunwired 0 ha_snapshot_xpfd_counter_delta \
+	'if ! ha_snapshot_same_xpfd_verdict "$before_file" "$after_file" "$node"; then return 2; fi' ':' 0 0 9001
+# incomplete global counter read warning ignored: row D-K warning flips VOID -> PASS.
+assert_g1d_mutant_flips warning 0 ha_snapshot_same_xpfd_verdict \
+	'if "warning: global counter read failed" in line:' 'if False:' \
+	0 0 1001 'Wed 2026-12-09 07:00:00 UTC' 'inv000000000000000000000000000001' 111 \
+	'warning: global counter read failed (statistics may be incomplete): map read failed'
+# Fail-closed absence guard mutated to allow missing xpfd identity on both sides:
+# both-missing row flips VOID -> PASS.
+G1D_ABSENT_MUTANT="$(lib_fn_mutant ha_snapshot_same_xpfd_verdict g1d-xpfdabsent \
+	'before = read_xpfd_identity(before_path)
+after = read_xpfd_identity(after_path)' \
+	'if not any("XPFD MainPID:" in pathlib.Path(p).read_text(encoding="utf-8") for p in (before_path, after_path)):
+    raise SystemExit(0)
+before = read_xpfd_identity(before_path)
+after = read_xpfd_identity(after_path)')" || fail_test 'group 1d mutant xpfdabsent: lib_fn_mutant refused ha_snapshot_same_xpfd_verdict'
+fs_row 0 0
+write_ha_flowstats "$FS_PRE0" phase-pre node0 10 - - -
+write_ha_flowstats "$FS_POST0" phase-post node0 10 - - -
+# shellcheck source=/dev/null
+if ( source "$G1D_ABSENT_MUTANT"; g1d_verdict ) >/dev/null 2>&1; then g1d_absent_rc=0; else g1d_absent_rc=$?; fi
+[[ "$g1d_absent_rc" == 0 ]] || fail_test "group 1d mutant xpfdabsent ESCAPED: both-missing row scored ${g1d_absent_rc}, want 0"
+# The consumer emits all four judged checks (1a/1b/1c/1d) with their own
+# evidence and budgets, keeps the UDP probe fail-closed on unusable evidence,
+# removes the retired #18681 report-only marker, and refuses the retired knob
+# (a call-site revert must fail this source-level pin).
+python3 - "${ROOT}/test/incus/test-failover.sh" <<'PY' || fail_test 'test-failover.sh Group 1a/1b/1c/1d are not wired as judged checks'
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 body = re.search(r"^ha_rg1_evaluate\(\) \{\n.*?^\}\n", text, re.M | re.S)
@@ -2778,13 +3020,27 @@ b = body.group(0)
 a = re.findall(r'ha_emit_verdict "RG1 Group 1a [^"]*"\s*\\\n\s*ha_pair_counter_budget_verdict "\$MAX_FAILOVER_SESSION_MISS_DROP_DELTA" "Screen drops"', b)
 f = re.findall(r'ha_emit_verdict "RG1 Group 1b [^"]*"\s*\\\n\s*ha_pair_counter_budget_verdict "\$MAX_FAILOVER_RAW_SESSION_MISS_FLOOR" "Session misses"', b)
 udp = re.findall(r'ha_emit_diagnostic_verdict "RG1 Group 1c [^"]*"\s*\\\n\s*ha_udp_probe_survival_verdict "\$RG1_UDP_BEFORE" "\$RG1_UDP_AFTER_LANDING" "\$RG1_UDP_AFTER" \\\n\s*"\$RG1_UDP_SESSION_BEFORE" "\$RG1_UDP_SESSION_AFTER"', b)
-if len(a) != 1 or len(f) != 1 or len(udp) != 1:
+hid = re.findall(r'ha_emit_diagnostic_verdict "RG1 Group 1d [^"]*"\s*\\\n\s*ha_pair_xpfd_counter_budget_verdict "\$MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA" "Host-inbound denies"', b)
+if len(a) != 1 or len(f) != 1 or len(udp) != 1 or len(hid) != 1:
     raise SystemExit(1)
 if 'MAX_FAILOVER_SESSION_MISS_DELTA+x' not in text:
     raise SystemExit(1)
 if not re.search(r'^MAX_FAILOVER_SESSION_MISS_DROP_DELTA="\$\{MAX_FAILOVER_SESSION_MISS_DROP_DELTA:-4\}"$', text, re.M):
     raise SystemExit(1)
 if not re.search(r'^MAX_FAILOVER_RAW_SESSION_MISS_FLOOR="\$\{MAX_FAILOVER_RAW_SESSION_MISS_FLOOR:-256\}"$', text, re.M):
+    raise SystemExit(1)
+if not re.search(r'^MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA="\$\{MAX_FAILOVER_HOST_INBOUND_DENIED_DELTA:-16\}"$', text, re.M):
+    raise SystemExit(1)
+if not re.search(r'^RG1_FLOWSTATS_POLL_SETTLE_SEC="\$\{RG1_FLOWSTATS_POLL_SETTLE_SEC:-2\}"$', text, re.M):
+    raise SystemExit(1)
+if not re.search(r'^IPERF_DURATION_MIN=\$\(\(.*RG1_FLOWSTATS_POLL_SETTLE_SEC', text, re.M):
+    raise SystemExit(1)
+if ('Expires' + '-when: #18681') in text or 'report-only host-inbound denies' in text:
+    raise SystemExit(1)
+if 'ha_flowstats_append_helper_pid' in text or 'ha_host_inbound_denies_report' in text:
+    raise SystemExit(1)
+voids = re.search(r"^ha_rg1_mark_groups_void\(\) \{\n.*?^\}\n", text, re.M | re.S)
+if not voids or 'void "RG1 Group 1d host-inbound denies: ${reason}"' not in voids.group(0):
     raise SystemExit(1)
 run = re.search(r"^ha_run_rg1_failback_slice\(\) \{\n.*?^\}\n", text, re.M | re.S)
 if not run or "ha_rg1_udp_begin" not in run.group(0) or "ha_rg1_udp_finish" not in run.group(0):
@@ -3716,9 +3972,11 @@ done
 LIB_FN_EXPECTED='plain control-fixture-plain
 control-g1-pass control-g1-fail g1-strict g1-node0only g1-node1only
 g1-missing g1-malformed g1-rewound g1-pidmismatch g1-pidonesided
-g1-pidunwired control-sync-event-stream-loss sync-event-stream-loss
-control-sync-helper-measurement-epoch sync-helper-measurement-epoch
-control-g7-pass control-g7-identity g7-ownline
+g1-pidunwired control-g1d-pass control-g1d-fail g1d-strict g1d-node0only
+g1d-node1only g1d-xpfdpid g1d-xpfdstart g1d-xpfdinv g1d-xpfdunwired
+g1d-warning g1d-xpfdabsent control-sync-event-stream-loss
+sync-event-stream-loss control-sync-helper-measurement-epoch
+sync-helper-measurement-epoch control-g7-pass control-g7-identity g7-ownline
 g7-linefirstwins g7-entryfirstwins g7-prefix g7-nohint g7-noidentity'
 LIB_FN_BUILT="${TMP_DIR}/lib-fn-mutants.built"
 [[ -s "$LIB_FN_BUILT" ]] || fail_test 'lib_fn_mutant census: no mutant was built'
