@@ -518,6 +518,15 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				baseRoutingDomain = claim.domain
 			}
 		}
+		// #19308: management-class interfaces (fxp*/em*/fab*) not claimed by
+		// any routing-instance are enslaved to vrf-mgmt (table 999) by the
+		// daemon and never belong to default inet.0/inet6.0 or Domain 0.
+		if baseRoutingInstance == "" && baseRoutingDomain == 0 {
+			if mgmtRI, mgmtDomain, isMgmt := managementVRFRoutingForName(name, linuxName); isMgmt {
+				baseRoutingInstance = mgmtRI
+				baseRoutingDomain = mgmtDomain
+			}
+		}
 		// #16513: a collapsing unit 0 IS this base row for primary
 		// purposes too. The unit row below merges the configured
 		// `primary` marker over the kernel listing, but the base row
@@ -659,12 +668,20 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				rowParentLinux = ""
 				rowParentIfindex = 0
 			}
+			unitRoutingInstance := ifaceRoutingInstance[unitName]
+			unitRoutingDomain := routingDomainForInterfaceKey(unitName, ifaceRoutingInstance, quarantinedKeys)
+			if unitRoutingInstance == "" && unitRoutingDomain == 0 {
+				if mgmtRI, mgmtDomain, isMgmt := managementVRFRoutingForName(unitName, linuxUnit); isMgmt {
+					unitRoutingInstance = mgmtRI
+					unitRoutingDomain = mgmtDomain
+				}
+			}
 			out = append(out, InterfaceSnapshot{
 				Name:                      unitName,
 				IsUnit:                    true,
 				Zone:                      zoneByInterface[unitName],
-				RoutingInstance:           ifaceRoutingInstance[unitName],
-				RoutingDomain:             routingDomainForInterfaceKey(unitName, ifaceRoutingInstance, quarantinedKeys),
+				RoutingInstance:           unitRoutingInstance,
+				RoutingDomain:             unitRoutingDomain,
 				LinuxName:                 linuxUnit,
 				ParentLinuxName:           rowParentLinux,
 				Ifindex:                   ifindex,

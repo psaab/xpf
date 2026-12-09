@@ -173,7 +173,7 @@ func buildUserspaceWGZoneMaps(snapshot *ConfigSnapshot) (userspaceWGZoneMaps, er
 	// listener's owner when interface SNAT routes it out of local_v*.
 	for _, iface := range snapshot.Interfaces {
 		if iface.AdminDisabled || unresolvedLo0LocalAddressOwner(iface) ||
-			snapshot.wgFanUpBaseRows[iface.Name] {
+			isManagementVRFInterface(iface) || snapshot.wgFanUpBaseRows[iface.Name] {
 			continue
 		}
 		ownerZone := zoneID(iface.Zone)

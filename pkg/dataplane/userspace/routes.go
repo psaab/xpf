@@ -1024,7 +1024,7 @@ func forwardingGatewayInterface(riName, family string, gateway net.IP, interface
 		}
 		bestRank, bestName, candidates := 3, "", 0
 		for _, iface := range interfaces {
-			if iface.AdminDisabled || iface.Ifindex <= 0 || hasUnitZeroAlias(iface) {
+			if iface.AdminDisabled || iface.Ifindex <= 0 || isManagementVRFInterface(iface) || hasUnitZeroAlias(iface) {
 				continue
 			}
 			rank := 2
@@ -1074,7 +1074,7 @@ func forwardingGatewayInterface(riName, family string, gateway net.IP, interface
 	bestRank := 3
 	bestName := ""
 	for _, iface := range interfaces {
-		if iface.AdminDisabled || iface.Ifindex <= 0 {
+		if iface.AdminDisabled || iface.Ifindex <= 0 || isManagementVRFInterface(iface) {
 			continue
 		}
 		rank := 2

@@ -27,7 +27,10 @@ func markConnectedRGPeerOwned(cfg *config.Config, interfaces []InterfaceSnapshot
 }
 
 func connectedPrefixesForInterface(iface InterfaceSnapshot) ([]string, []string) {
-	if iface.AdminDisabled {
+	// #19308: management-VRF interfaces (fxp*/em*/fab*) live exclusively in
+	// kernel table 999 (vrf-mgmt) and must never emit connected routes or
+	// gatewayNetworks into default inet.0/inet6.0.
+	if iface.AdminDisabled || isManagementVRFInterface(iface) {
 		return nil, nil
 	}
 	var v4 []string

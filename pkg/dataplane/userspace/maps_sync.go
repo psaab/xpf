@@ -219,6 +219,7 @@ func buildUserspaceIngressDomainEntries(snapshot *ConfigSnapshot) map[userspaceI
 	nativeVLANByParent := nativeVLANSelection.vlanByParent
 	ambiguousNativeParents := nativeVLANSelection.ambiguousParents
 	nativeVLANWithoutUnit := nativeVLANSelection.unownedParents
+	fabParents := fabricParentIfindexes(snapshot)
 	for _, iface := range snapshot.Interfaces {
 		if iface.Ifindex <= 0 || iface.AdminDisabled {
 			continue
@@ -227,6 +228,9 @@ func buildUserspaceIngressDomainEntries(snapshot *ConfigSnapshot) map[userspaceI
 			continue
 		}
 		if iface.ParentIfindex == 0 && iface.NativeVLANID > 0 {
+			continue
+		}
+		if isUnclaimedFabricParentRow(iface, fabParents) {
 			continue
 		}
 		put(userspaceIngressDomainKey{Ifindex: uint32(iface.Ifindex), VLANID: userspaceIngressDomainUntaggedVLANID}, iface.RoutingDomain)
@@ -351,16 +355,21 @@ func localAddressRoutingDomain(snapshot *ConfigSnapshot, ifindex int) (uint32, b
 	if snapshot == nil || ifindex <= 0 {
 		return 0, false
 	}
+	fabParents := fabricParentIfindexes(snapshot)
 	found := false
 	var domain uint32
 	for _, iface := range snapshot.Interfaces {
-		if iface.Ifindex != ifindex || iface.AdminDisabled {
+		if iface.Ifindex != ifindex || isUnclaimedFabricParentRow(iface, fabParents) {
 			continue
 		}
-		if found && domain != iface.RoutingDomain {
+		rowDomain, ok := localAddressShimDomain(iface)
+		if !ok {
+			continue
+		}
+		if found && domain != rowDomain {
 			return 0, false
 		}
-		domain = iface.RoutingDomain
+		domain = rowDomain
 		found = true
 	}
 	return domain, found
@@ -1766,7 +1775,7 @@ func buildDesiredProxyNDPAddressSets(snapshot *ConfigSnapshot, primary RGPrimary
 			continue
 		}
 		for i, iface := range snapshot.Interfaces {
-			if iface.AdminDisabled || interfaceKernelNames[i] != entryKernel {
+			if iface.AdminDisabled || isManagementVRFInterface(iface) || interfaceKernelNames[i] != entryKernel {
 				continue
 			}
 			for _, cidr := range entry.Addresses {
@@ -2001,8 +2010,13 @@ func buildLocalAddressEntriesWithExclusions(snapshot *ConfigSnapshot, excludedV4
 	seenV4 := make(map[userspaceLocalV4Key]bool)
 	seenV6 := make(map[userspaceShimLocalV6Key]bool)
 	out := make([]userspaceLocalAddressEntry, 0)
+	fabParents := fabricParentIfindexes(snapshot)
 	for _, iface := range snapshot.Interfaces {
-		if iface.AdminDisabled || unresolvedLo0LocalAddressOwner(iface) {
+		if isUnclaimedFabricParentRow(iface, fabParents) {
+			continue
+		}
+		domain, ok := localAddressShimDomain(iface)
+		if !ok {
 			continue
 		}
 		for _, addr := range iface.Addresses {
@@ -2012,12 +2026,12 @@ func buildLocalAddressEntriesWithExclusions(snapshot *ConfigSnapshot, excludedV4
 			}
 			if v4 := ip.To4(); v4 != nil {
 				key := binary.BigEndian.Uint32(v4)
-				entryKey := userspaceLocalV4Key{Domain: iface.RoutingDomain, Addr: key}
+				entryKey := userspaceLocalV4Key{Domain: domain, Addr: key}
 				if excludedV4[entryKey] || seenV4[entryKey] {
 					continue
 				}
 				seenV4[entryKey] = true
-				out = append(out, userspaceLocalAddressEntry{v4: true, domain: iface.RoutingDomain, v4Key: key})
+				out = append(out, userspaceLocalAddressEntry{v4: true, domain: domain, v4Key: key})
 				continue
 			}
 			v6 := ip.To16()
@@ -2026,12 +2040,12 @@ func buildLocalAddressEntriesWithExclusions(snapshot *ConfigSnapshot, excludedV4
 			}
 			var key [16]byte
 			copy(key[:], v6)
-			entryKey := userspaceShimLocalV6Key{Domain: iface.RoutingDomain, Addr: key}
+			entryKey := userspaceShimLocalV6Key{Domain: domain, Addr: key}
 			if excludedV6[entryKey] || seenV6[entryKey] {
 				continue
 			}
 			seenV6[entryKey] = true
-			out = append(out, userspaceLocalAddressEntry{domain: iface.RoutingDomain, v6Key: userspaceLocalV6Key{Addr: key}})
+			out = append(out, userspaceLocalAddressEntry{domain: domain, v6Key: userspaceLocalV6Key{Addr: key}})
 		}
 	}
 	return out

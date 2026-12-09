@@ -45,6 +45,8 @@ mod link_local_scope_11650;
 mod connected_ifindex_12063;
 #[cfg(test)]
 mod primary_address_15155;
+#[cfg(test)]
+mod tests_mgmt_vrf_19308;
 
 pub(crate) use fib::neighbor_family_mismatch;
 // #16555: the single #13951 neighbor-MAC accept rule, shared with the

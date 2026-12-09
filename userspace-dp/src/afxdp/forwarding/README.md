@@ -69,6 +69,26 @@ Route metadata crosses the Go→Rust snapshot boundary as `RouteSnapshot`
 (`protocol/snapshot.rs`) and is built into per-table FIBs by
 `forwarding_build/fib.rs`. Three correctness rules govern selection:
 
+- **Management-VRF interfaces (`fxp*`, `em*`, `fab*`) are excluded from
+  default `inet.0`/`inet6.0` (#19308).** The daemon enslaves
+  `IsManagementIfName` interfaces to kernel `vrf-mgmt` (table 999); their
+  connected prefixes and host addresses never belong in default transit
+  `inet.0`/`inet6.0`. Go stamps `RoutingInstance="mgmt"` /
+  `RoutingDomain=999` on unclaimed management rows, omits their connected
+  prefixes from `buildRouteSnapshotsWithRGPrimary` (so overlapping
+  main-table learned routes are never suppressed), omits `fxp*`/`em*`
+  from `USERSPACE_LOCAL_V4/V6`, and maps `fab*` overlay locals +
+  `fab.ParentIfindex` ingress to domain `999` (preserving `#18212`
+  fabric-parent local traffic without polluting Domain 0). Rust
+  `forwarding_build/interfaces.rs` enforces the same exclusion at build
+  time (`is_management_vrf_interface`), records `"mgmt"` in
+  `ifindex_to_routing_instance` without setting `has_routing_domains`,
+  withholds management addresses from `local_v*`/`connected_v*`/
+  `configured_iface_v*`/`connected_v4_directed_broadcasts`, and drops
+  legacy empty-next-hop management connected markers in `populate_routes`
+  for rolling-upgrade compatibility while leaving `state.fabrics` and
+  `lo0` untouched.
+
 - **Connected routes are table-scoped (#2388).** Connected prefixes are
   rebuilt from interface addresses into the global `connected_v[46]`
   vectors, but each entry carries its routing-table name

@@ -30,6 +30,13 @@ pub(super) struct IfaceIndex {
     pub name_to_ifindex: BTreeMap<String, i32>,
     pub linux_to_ifindex: BTreeMap<String, i32>,
     pub mac_by_ifindex: BTreeMap<i32, [u8; 6]>,
+    /// #19308: prefixes withheld from default `inet.0`/`inet6.0` because they
+    /// belong to management-VRF interfaces (`fxp*`/`em*`/`fab*`). Carried into
+    /// `populate_routes` so legacy/rolling-upgrade snapshots that still emit
+    /// empty-next-hop connected markers for those prefixes drop the marker
+    /// cleanly instead of tripping `RouteEmptyNextHops`.
+    pub mgmt_vrf_connected_v4: Vec<PrefixV4>,
+    pub mgmt_vrf_connected_v6: Vec<PrefixV6>,
 }
 
 /// What the snapshot rows on ONE ifindex say about that ifindex's EGRESS zone
@@ -785,6 +792,8 @@ pub(super) fn populate_interfaces(
     let mut name_to_ifindex = BTreeMap::new();
     let mut linux_to_ifindex = BTreeMap::new();
     let mut mac_by_ifindex = BTreeMap::new();
+    let mut mgmt_vrf_connected_v4 = Vec::new();
+    let mut mgmt_vrf_connected_v6 = Vec::new();
     // #6722: ifindex → the EGRESS zone name the Go builder stamped on its rows,
     // or `None` once two rows on one ifindex claimed different ones (drift; Go
     // stamps them identically). Flushed into
@@ -1134,7 +1143,21 @@ pub(super) fn populate_interfaces(
         // and `has_routing_domains` must be set for it, or the ingress
         // resolver short-circuits quarantined traffic back to domain 0).
         // Either row order leaves the survivor owning the ifindex.
-        if iface.routing_domain != 0
+        let is_mgmt_vrf = is_management_vrf_interface(iface);
+        if is_mgmt_vrf {
+            // #19308: management-VRF interfaces (fxp*/em*/fab*) live
+            // exclusively in kernel vrf-mgmt (table 999), never in default
+            // inet.0/inet6.0. Record the reserved "mgmt" instance so explicit
+            // `@fxp0`/`@em0`/`@fab0` next-hops in inet.0/inet6.0 (or forwarding
+            // instances) cannot resolve onto a management device, while
+            // leaving `ifindex_to_routing_domain` and `has_routing_domains`
+            // untouched so single-table deployments do not flip into multi-VRF
+            // routing-domain mode.
+            state
+                .ifindex_to_routing_instance
+                .entry(iface.ifindex)
+                .or_insert_with(|| MANAGEMENT_VRF_INSTANCE_NAME.to_string());
+        } else if iface.routing_domain != 0
             && iface.routing_domain != crate::session::QUARANTINED_ROUTING_DOMAIN
         {
             state
@@ -1480,6 +1503,30 @@ pub(super) fn populate_interfaces(
                     address: addr.address.clone(),
                 }
             })?;
+            // #19308: management-VRF interfaces (fxp*/em*/fab*) belong
+            // exclusively to kernel vrf-mgmt (table 999), never default
+            // inet.0/inet6.0. Address syntax validation above still runs so
+            // #2409 fail-closed integrity stays intact, while host IPs,
+            // connected subnets, configured_iface_v*, WG ownership, and
+            // directed broadcasts are kept out of transit tables.
+            if is_mgmt_vrf {
+                if addr.scope == 0 {
+                    match net {
+                        IpNet::V4(v4) if v4.prefix_len() > 0 && v4.prefix_len() < 32 => {
+                            mgmt_vrf_connected_v4.push(PrefixV4::from_net(v4));
+                        }
+                        IpNet::V6(v6)
+                            if v6.prefix_len() > 0
+                                && v6.prefix_len() < 128
+                                && !v6.addr().is_unicast_link_local() =>
+                        {
+                            mgmt_vrf_connected_v6.push(PrefixV6::from_net(v6));
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             match net {
                 IpNet::V4(v4) => {
                     // #3182: record EVERY configured interface IP in the
@@ -2147,6 +2194,7 @@ pub(super) fn populate_interfaces(
             if iface.parent_ifindex <= 0
                 || (iface.admin_disabled && !is_peer_owned_local_member_disabled(iface))
                 || iface.zone.is_empty()
+                || is_management_vrf_interface(iface)
             {
                 continue;
             }
@@ -2173,6 +2221,18 @@ pub(super) fn populate_interfaces(
         );
         for (ifindex, zone_id) in zone_members {
             if *zone_id == 0 {
+                continue;
+            }
+            // #19308: management-VRF interfaces (fxp*/em*/fab*) live in
+            // kernel vrf-mgmt and never carry transit routing domains; skip
+            // them here so they neither populate zone_routing_domain with 0
+            // nor poison a shared zone into ambiguous_fabric_zone_ids.
+            if state
+                .ifindex_to_routing_instance
+                .get(ifindex)
+                .map(String::as_str)
+                == Some(MANAGEMENT_VRF_INSTANCE_NAME)
+            {
                 continue;
             }
             let parent_domain = parent_zone_domains
@@ -2206,6 +2266,8 @@ pub(super) fn populate_interfaces(
         name_to_ifindex,
         linux_to_ifindex,
         mac_by_ifindex,
+        mgmt_vrf_connected_v4,
+        mgmt_vrf_connected_v6,
     })
 }
 
@@ -3002,6 +3064,27 @@ fn host_inbound_base_name(name: &str) -> &str {
         Some((base, _)) => base.trim(),
         None => name.trim(),
     }
+}
+
+pub(in crate::afxdp) const MANAGEMENT_VRF_INSTANCE_NAME: &str = "mgmt";
+#[cfg(test)]
+pub(in crate::afxdp) const MANAGEMENT_VRF_ROUTING_DOMAIN: u32 = 999;
+
+/// #19308: management-VRF interface name class matching Go's
+/// `config.IsManagementIfName` (`fxp*`, `fab*`, `em*`) with any `.unit` suffix
+/// stripped. `lo0` is deliberately excluded — loopback stays in default
+/// `inet.0`/`inet6.0`.
+pub(in crate::afxdp) fn is_management_vrf_interface_name(name: &str) -> bool {
+    let base = host_inbound_base_name(name);
+    base.starts_with("fxp") || base.starts_with("fab") || base.starts_with("em")
+}
+
+/// #19308: true when `iface` belongs to the implicit kernel management VRF
+/// (`vrf-mgmt`, table 999) rather than the default transit routing tables.
+pub(in crate::afxdp) fn is_management_vrf_interface(iface: &InterfaceSnapshot) -> bool {
+    is_management_vrf_interface_name(&iface.name)
+        || (!iface.linux_name.is_empty() && is_management_vrf_interface_name(&iface.linux_name))
+        || iface.routing_instance == MANAGEMENT_VRF_INSTANCE_NAME
 }
 
 pub(in crate::afxdp) fn is_host_inbound_lifeline(name: &str) -> bool {

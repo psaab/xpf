@@ -903,6 +903,19 @@ fn recursive_gateway_target_v6<'a>(
     })
 }
 
+/// #19308: true only for a bare Go-emitted connected-route marker (no
+/// next-hops, preference 0, mtu 0, rule_priority 0, non-terminal,
+/// non-next-table). Corrupt non-connected empty-next-hop routes still fail
+/// closed with `RouteEmptyNextHops`.
+fn is_legacy_connected_route_marker(route: &RouteSnapshot) -> bool {
+    route.next_hops.is_empty()
+        && route.preference == 0
+        && route.mtu == 0
+        && route.rule_priority == 0
+        && !route.cluster_terminal
+        && !route.next_table_route
+}
+
 pub(super) fn populate_routes(
     snapshot: &ConfigSnapshot,
     state: &mut ForwardingState,
@@ -972,6 +985,19 @@ pub(super) fn populate_routes(
                     .iter()
                     .any(|connected| connected.table == table && connected.prefix == prefix)
             {
+                // #19308: legacy/rolling-upgrade snapshots from pre-fix Go
+                // daemons still emit empty-next-hop connected markers in inet.0
+                // for management-VRF interfaces (fxp*/em*/fab*). Drop only
+                // genuine connected-route markers (no next-hops, preference 0,
+                // mtu 0, rule_priority 0, non-terminal/non-next-table) so
+                // corrupt non-connected empty-next-hop routes still fail closed
+                // with RouteEmptyNextHops.
+                if table == "inet.0"
+                    && is_legacy_connected_route_marker(route)
+                    && iface_ctx.mgmt_vrf_connected_v4.contains(&prefix)
+                {
+                    continue;
+                }
                 return Err(SnapshotIntegrityError::RouteEmptyNextHops {
                     table: route.table.clone(),
                     destination: route.destination.clone(),
@@ -1061,6 +1087,14 @@ pub(super) fn populate_routes(
                     .iter()
                     .any(|connected| connected.table == table && connected.prefix == prefix)
             {
+                // #19308: drop legacy inet6.0 management-VRF connected markers
+                // from pre-fix snapshots (v4 twin above).
+                if table == "inet6.0"
+                    && is_legacy_connected_route_marker(route)
+                    && iface_ctx.mgmt_vrf_connected_v6.contains(&prefix)
+                {
+                    continue;
+                }
                 return Err(SnapshotIntegrityError::RouteEmptyNextHops {
                     table: route.table.clone(),
                     destination: route.destination.clone(),
