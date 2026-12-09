@@ -26,7 +26,7 @@ use super::source::{
     PersistentNatPermit, SourceNatFailureReason, SourceNatFlowKey, SourceNatLookup,
 };
 use super::*;
-use crate::ip_proto::{PROTO_GRE, PROTO_TCP};
+use crate::ip_proto::{PROTO_GRE, PROTO_TCP, PROTO_UDP};
 use crate::nat64::{
     release_nat64_allocation_for_worker, reserve_synced_nat64_allocation_for_worker, Nat64State,
 };
@@ -2081,8 +2081,12 @@ fn caller_rollback_small_pool_leaves_zero_quarantine_on_next_19314() {
     let gen2 = PortAllocator::new(1, 23000, 23001);
     let _ = gen2.reseed_retained_from(&gen1, &idx_map(&[(0, 0)]), 1_000);
 
-    // Mint F1 on gen1 -> carried to gen2.
-    let f1 = tcp_flow("10.80.0.1", 44001, "1.1.1.1", 443);
+    // Mint F1 (UDP, which DOES carry the 60s small-pool release quarantine on
+    // #18713) on gen1 -> carried to gen2.
+    let f1 = SourceNatFlowKey {
+        protocol: PROTO_UDP,
+        ..tcp_flow("10.80.0.1", 44001, "1.1.1.1", 53)
+    };
     let t1 = gen1
         .allocate_translation(
             f1,
@@ -2101,7 +2105,10 @@ fn caller_rollback_small_pool_leaves_zero_quarantine_on_next_19314() {
     assert_eq!(gen2.debug_live_flow_translated(&f1), Some(t1));
 
     // Occupy the only other port on gen2 so t1.port is the sole remaining port.
-    let f_fill = tcp_flow("10.80.0.2", 44002, "1.1.1.1", 443);
+    let f_fill = SourceNatFlowKey {
+        protocol: PROTO_UDP,
+        ..tcp_flow("10.80.0.2", 44002, "1.1.1.1", 53)
+    };
     let t_fill = gen2
         .allocate_translation(
             f_fill,
@@ -2124,8 +2131,11 @@ fn caller_rollback_small_pool_leaves_zero_quarantine_on_next_19314() {
     assert!(!gen2.debug_is_port_occupied(0, t1.port));
 
     // Immediately at now_ns + 1 (well inside the 60s release quarantine window),
-    // gen2 MUST be able to allocate t1.port!
-    let f_reuse = tcp_flow("10.80.0.3", 44003, "1.1.1.1", 443);
+    // gen2 MUST be able to allocate t1.port for the SAME UDP remote!
+    let f_reuse = SourceNatFlowKey {
+        protocol: PROTO_UDP,
+        ..tcp_flow("10.80.0.3", 44003, "1.1.1.1", 53)
+    };
     let t_reuse = gen2
         .allocate_translation(
             f_reuse,

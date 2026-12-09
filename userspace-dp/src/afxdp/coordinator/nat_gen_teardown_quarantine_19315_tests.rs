@@ -980,19 +980,23 @@ fn stop_inner_true_still_quarantines_small_pat_port_19315() {
     assert_eq!(nat_b.rewrite_src_port, Some(port_a));
 }
 
-/// #19315 positive-refusal + observability pin: when an `UpsertSynced` arrives
-/// for a DIFFERENT flow naming a small-pool port that is genuinely inside its
-/// `#16035` / `#18698` 60 s quarantine, `handle_upsert_synced` must refuse the
-/// allocator reservation AND increment `WORKER_SYNCED_NAT_RESERVE_REFUSED`
-/// (observable via both the thread-local mirror and
-/// `Coordinator::worker_synced_nat_reserve_refused_total`).
+/// #19315 + #18713 positive-refusal + observability + standby-exemption pin:
+/// 1. When an `UpsertSynced` arrives for a DIFFERENT flow naming a small-pool
+///    port currently LIVE-OCCUPIED by Flow A, `handle_upsert_synced` must
+///    refuse the allocator reservation AND increment
+///    `WORKER_SYNCED_NAT_RESERVE_REFUSED` (observable via both thread-local and
+///    `Coordinator::worker_synced_nat_reserve_refused_total`).
+/// 2. Once Flow A releases into local 60 s `#16035` quarantine, a subsequent
+///    `UpsertSynced` for Flow B inside the local 60 s window MUST SUCCEED
+///    (`#18713`: standby synced import is exempt from local quarantine) with
+///    zero additional refusals.
 #[test]
 fn quarantined_small_pool_upsert_refuses_and_counts_19315() {
     let forwarding = forwarding_with_small_snat_pool(41050, 41050, false, 0);
     let pool_alloc = forwarding.source_nat_rules[0].pool_allocator.clone();
     let t0 = crate::afxdp::neighbor::monotonic_nanos();
 
-    // Flow A mints and genuinely closes -> port 41050 enters 60 s quarantine.
+    // Flow A mints port 41050 and stays LIVE.
     let key_a = SessionKey {
         protocol: PROTO_UDP,
         src_port: 46_100,
@@ -1002,32 +1006,23 @@ fn quarantined_small_pool_upsert_refuses_and_counts_19315() {
     let nat_a = mint_snat_flow(&forwarding, &key_a, t0, 0).expect("flow A mint");
     let port_a = nat_a.rewrite_src_port.expect("port");
     assert_eq!(port_a, 41050);
-    release_source_nat_allocation_for_worker(
-        &forwarding.iface_nat_allocators,
-        &forwarding.source_nat_rules,
-        &key_a,
-        nat_a,
-        false,
-        t0,
-        0,
-    );
-    assert!(!pool_alloc.debug_is_port_occupied(0, port_a));
+    assert!(pool_alloc.debug_is_port_occupied(0, port_a));
 
-    // A DIFFERENT flow B arrives via `UpsertSynced` naming the quarantined port
-    // inside the 60 s window -> allocator refuses and counter increments by 1.
+    // Part 1 (#19315): while Flow A is LIVE, a DIFFERENT flow B arriving via
+    // `UpsertSynced` naming port 41050 MUST be refused and increment the counter.
     let key_b = SessionKey {
         src_port: 46_101,
         ..key_a
     };
     let entry_b = make_forward_entry_19315(
-        key_b,
+        key_b.clone(),
         nat_a,
         SessionOrigin::SyncImport,
         (1u64 << 48) | 500,
     );
     let coord = Coordinator::new();
     let worker_queue = Arc::new(Mutex::new(VecDeque::from([
-        crate::afxdp::WorkerCommand::UpsertSynced(entry_b),
+        crate::afxdp::WorkerCommand::UpsertSynced(entry_b.clone()),
     ])));
     let mut table = SessionTable::new();
     let neighbors = Arc::new(ShardedNeighborMap::new());
@@ -1051,8 +1046,8 @@ fn quarantined_small_pool_upsert_refuses_and_counts_19315() {
     );
 
     assert!(
-        !pool_alloc.debug_is_port_occupied(0, port_a),
-        "#16035/#18698: quarantined small-pool port must remain unoccupied when a different flow's UpsertSynced is refused"
+        pool_alloc.debug_is_port_occupied(0, port_a) && pool_alloc.live_flow_count() == 1,
+        "#19315: live Flow A must remain the sole owner when conflicting UpsertSynced is refused"
     );
     assert_eq!(
         crate::afxdp::session_glue::worker_commands::current_thread_worker_synced_nat_reserve_refused_for_test()
@@ -1063,5 +1058,46 @@ fn quarantined_small_pool_upsert_refuses_and_counts_19315() {
     assert!(
         coord.worker_synced_nat_reserve_refused_total() >= global_before + 1,
         "#19315: Coordinator::worker_synced_nat_reserve_refused_total must observe the refusal"
+    );
+
+    // Part 2 (#18713): once Flow A genuinely closes (entering local 60 s
+    // quarantine), `UpsertSynced` for Flow B inside the local 60 s window MUST
+    // succeed with zero additional refusals.
+    release_source_nat_allocation_for_worker(
+        &forwarding.iface_nat_allocators,
+        &forwarding.source_nat_rules,
+        &key_a,
+        nat_a,
+        false,
+        t0,
+        0,
+    );
+    assert!(!pool_alloc.debug_is_port_occupied(0, port_a));
+    let thread_before_q =
+        crate::afxdp::session_glue::worker_commands::current_thread_worker_synced_nat_reserve_refused_for_test();
+    let worker_queue_q = Arc::new(Mutex::new(VecDeque::from([
+        crate::afxdp::WorkerCommand::UpsertSynced(entry_b),
+    ])));
+    crate::afxdp::session_glue::apply_worker_commands(
+        &worker_queue_q,
+        &mut table,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &forwarding,
+        &ha,
+        &neighbors,
+        0,
+        &mut VecDeque::new(),
+    );
+    assert!(
+        pool_alloc.debug_is_port_occupied(0, port_a) && pool_alloc.live_flow_count() == 1,
+        "#18713: UpsertSynced inside local quarantine must accept and claim port {port_a}"
+    );
+    assert_eq!(
+        crate::afxdp::session_glue::worker_commands::current_thread_worker_synced_nat_reserve_refused_for_test()
+            - thread_before_q,
+        0,
+        "#18713: quarantined-port UpsertSynced must record zero worker synced NAT refusals"
     );
 }

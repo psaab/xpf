@@ -316,8 +316,10 @@ impl SourceNatRule {
     pub(crate) fn rollback_idle_lease_import(
         &self,
         rec: &crate::nat::idle_lease_sync_8121::IdleLeaseRecord,
+        now_ns: u64,
     ) -> bool {
-        self.pool_allocator.rollback_idle_lease_import(rec)
+        self.pool_allocator
+            .rollback_idle_lease_import_at(rec, now_ns)
     }
 }
 
@@ -890,8 +892,11 @@ pub(crate) fn nat64_peer_or_interface_owns_idle_import(
 pub(crate) fn nat64_rollback_idle_import(
     prefix: &crate::nat64::Nat64Prefix,
     rec: &crate::nat::idle_lease_sync_8121::IdleLeaseRecord,
+    now_ns: u64,
 ) -> bool {
-    prefix.port_allocator.rollback_idle_lease_import(rec)
+    prefix
+        .port_allocator
+        .rollback_idle_lease_import_at(rec, now_ns)
 }
 
 pub(crate) fn static_owns_wire_identity(

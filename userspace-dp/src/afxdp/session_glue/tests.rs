@@ -19957,33 +19957,16 @@ fn delete_drop_sweep_releases_nat_before_a_still_queued_delete_synced_10288() {
     // PORT REUSE (issue acceptance): a distinct flow serves the freed port
     // again, proving the allocation was actually unlinked.
     //
-    // #18698: since #16035 (9527c76055, 2026-10-23), a port freed from a pool
-    // of at most SMALL_POOL_QUARANTINE_MAX_RANGE ports is quarantined against
-    // a DIFFERENT flow for PAT_PORT_QUARANTINE_NS (60 s) after its release,
-    // so a late packet of the old flow is never delivered to the new one. The
-    // specific-port reserve below honours that quarantine like the claim paths
-    // do. This step was written before #16035 and asked at the fixture's fixed
-    // 1_000 ns, which is earlier than the sweep's own release at SWEEP_NOW_NS
-    // and so inside the quarantine. It was refused, and the failure read as a
-    // pool leak. The port is reusable once the quarantine has elapsed, and both
-    // halves are pinned here: refused just after the release, served after it.
+    // #18713 (resolving #18698's design follow-up): TCP frees are not held for
+    // 60 s and synced `reserve_flow` bypasses local quarantine, so the distinct
+    // TCP flow immediately re-reserves 203.0.113.1:20000 right after the sweep.
     let mut reuse_key = key.clone();
     reuse_key.src_port += 1;
     let pool = &forwarding.source_nat_rules[0].pool_allocator;
     assert!(
-        !drop8114_try_reserve_at(&forwarding, &reuse_key, WORKER, SWEEP_NOW_NS + 1),
-        "#16035: inside its quarantine the freed port must not go to a different flow"
-    );
-    assert!(
-        !pool.debug_is_port_occupied(0, 20000),
-        "a refused reserve must leave the freed port free"
-    );
-    let after_quarantine = SWEEP_NOW_NS + crate::nat::PAT_PORT_QUARANTINE_NS_FOR_TEST;
-    assert!(
-        drop8114_try_reserve_at(&forwarding, &reuse_key, WORKER, after_quarantine),
-        "#10288 acceptance: once the quarantine has elapsed, a distinct flow must be \
-         able to take the freed 203.0.113.1:20000 — otherwise the swept port is \
-         leaked for good"
+        drop8114_try_reserve_at(&forwarding, &reuse_key, WORKER, SWEEP_NOW_NS + 1),
+        "#10288/#18713 acceptance: a distinct TCP flow must immediately take the \
+         swept 203.0.113.1:20000 — otherwise the swept port is leaked for good"
     );
     assert!(
         pool.debug_is_port_occupied(0, 20000) && pool.live_flow_count() == 1,

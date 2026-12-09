@@ -39,6 +39,10 @@
 //! since been edited (#16011, #16035), so the verbatim claim now
 //! covers only the split commit.
 
+pub(in crate::nat::allocator) use super::quarantine_tag::{
+    PAT_PORT_QUARANTINE_NS, SMALL_POOL_QUARANTINE_MAX_RANGE,
+};
+use super::quarantine_tag::{QUARANTINE_TAG_ANY, quarantine_tag_matches, widen_quarantine_tag};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -87,29 +91,6 @@ pub(in crate::nat) fn pat_keyed_offset(secret: u64, key: u64, range: u32) -> u32
     (pat_mix(secret ^ pat_mix(key ^ 0x1601_1601_1601_1601)) % u64::from(range)) as u32
 }
 
-/// #16035: minimum reuse delay for freed PAT ports on SMALL ranges.
-///
-/// A freed port's bit clears immediately, but on a small range its
-/// recycle token is not claimable until this long after the free. A
-/// delayed UDP reply for the old flow reusing (translated_ip, port,
-/// remote) during the window therefore cannot land on a new owner of
-/// the same port, because no new owner exists yet. TCP needs no such
-/// delay (the endpoint validates ISN/seq), and neither do large pools:
-/// their FIFO is drained only after the whole fresh range is spent, so
-/// oldest-first reuse already exceeds any plausible segment lifetime.
-/// The delay applies ONLY below [`SMALL_POOL_QUARANTINE_MAX_RANGE`],
-/// formalizing for tiny / high-churn pools the de-facto quarantine
-/// large pools already have — not a blanket 2MSL tax on every pool.
-///
-/// 60 s matches the default UDP session timeout: a reply delayed
-/// longer than the session that produced it would be dropped as
-/// sessionless anyway, so quarantining beyond it buys nothing.
-pub(in crate::nat::allocator) const PAT_PORT_QUARANTINE_NS: u64 = 60_000_000_000;
-/// #16035: ranges at or below this size get the quarantine. Above it,
-/// FIFO-after-fresh-range reuse is already slower than the quarantine
-/// at any churn rate the pool can sustain without exhausting.
-pub(in crate::nat::allocator) const SMALL_POOL_QUARANTINE_MAX_RANGE: u32 = 256;
-
 const SMALL_POOL_QUARANTINE_WORDS: usize = (SMALL_POOL_QUARANTINE_MAX_RANGE as usize).div_ceil(64);
 
 /// Heap-allocated small-pool recycle + quarantine state, allocated lazily
@@ -126,9 +107,13 @@ struct SmallRecycleState {
     /// Direct-indexed per-offset monotonic free timestamp (`freed_at_ns`) for
     /// `#16035` small-pool quarantine. Lazily allocated on the first
     /// timestamped free (at most 256 * 8 B = 2 KiB); O(1) stamp updates in
-    /// `push_at`, O(1) quarantine checks in `claim_seeded_filtered_at` and
-    /// `port_quarantined` (eliminating all linear queue scans).
+    /// `push_with_tag_at`, O(1) quarantine checks in `claim_seeded_filtered_for_at`
+    /// and `port_quarantined_for`.
     freed_at: Vec<u64>,
+    /// #18713: direct-indexed per-offset quarantine scope tag (`(proto << 24) |
+    /// hash24`; `0` = `QUARANTINE_TAG_ANY`). Lazily allocated alongside
+    /// `freed_at` (at most 256 * 4 B = 1 KiB; total small-pool state <= 3.7 KiB).
+    remote_tag: Vec<u32>,
 }
 
 impl SmallRecycleState {
@@ -137,6 +122,7 @@ impl SmallRecycleState {
             queue: VecDeque::new(),
             queued: [0u64; SMALL_POOL_QUARANTINE_WORDS],
             freed_at: Vec::new(),
+            remote_tag: Vec::new(),
         }
     }
 
@@ -170,30 +156,78 @@ impl SmallRecycleState {
     }
 
     #[inline]
-    fn stamp(&mut self, offset: u32, range: u32, freed_at_ns: u64) {
+    fn stamp_with_tag(&mut self, offset: u32, range: u32, freed_at_ns: u64, tag: u32) {
         if self.freed_at.is_empty() {
             self.freed_at = vec![0u64; range as usize];
+            self.remote_tag = vec![QUARANTINE_TAG_ANY; range as usize];
         }
         let idx = offset as usize;
         debug_assert!(
             idx < self.freed_at.len(),
             "recycle offset {offset} outside the ring's range"
         );
-        if let Some(slot) = self.freed_at.get_mut(idx) {
-            *slot = (*slot).max(freed_at_ns);
+        if let Some(ts_slot) = self.freed_at.get_mut(idx) {
+            let old_ts = *ts_slot;
+            let tag_slot = &mut self.remote_tag[idx];
+            if old_ts != 0 && RecycleRing::quarantined(range, old_ts, freed_at_ns) {
+                *ts_slot = old_ts.max(freed_at_ns);
+                *tag_slot = widen_quarantine_tag(*tag_slot, tag);
+            } else {
+                *ts_slot = freed_at_ns;
+                *tag_slot = tag;
+            }
         }
     }
 
     #[inline]
     fn clear_stamp(&mut self, offset: u32) {
-        if let Some(slot) = self.freed_at.get_mut(offset as usize) {
+        let idx = offset as usize;
+        if let Some(slot) = self.freed_at.get_mut(idx) {
             *slot = 0;
+        }
+        if let Some(slot) = self.remote_tag.get_mut(idx) {
+            *slot = QUARANTINE_TAG_ANY;
+        }
+    }
+
+    #[inline]
+    fn clear_stamp_if_expired(&mut self, offset: u32, range: u32, now_ns: u64) {
+        if now_ns == 0 || !RecycleRing::quarantined(range, self.freed_at_of(offset), now_ns) {
+            self.clear_stamp(offset);
+        }
+    }
+
+    #[inline]
+    fn clear_stamp_if_expired_or_matching(
+        &mut self,
+        offset: u32,
+        range: u32,
+        query_tag: Option<u32>,
+        now_ns: u64,
+    ) {
+        let freed_at = self.freed_at_of(offset);
+        if freed_at == 0 {
+            return;
+        }
+        if now_ns == 0
+            || !RecycleRing::quarantined(range, freed_at, now_ns)
+            || query_tag.is_some_and(|qt| quarantine_tag_matches(self.remote_tag_of(offset), qt))
+        {
+            self.clear_stamp(offset);
         }
     }
 
     #[inline]
     fn freed_at_of(&self, offset: u32) -> u64 {
         self.freed_at.get(offset as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn remote_tag_of(&self, offset: u32) -> u32 {
+        self.remote_tag
+            .get(offset as usize)
+            .copied()
+            .unwrap_or(QUARANTINE_TAG_ANY)
     }
 
     /// Re-queue a token popped by the claim walk (collision retain, exclusion,
@@ -216,6 +250,7 @@ impl SmallRecycleState {
         std::mem::size_of::<Self>()
             + self.queue.capacity() * std::mem::size_of::<u16>()
             + self.freed_at.capacity() * std::mem::size_of::<u64>()
+            + self.remote_tag.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -259,16 +294,26 @@ impl RecycleRing {
         self.push_at(port, offset, 0)
     }
 
-    /// Queue a token for `port` freed at monotonic `freed_at_ns` (#16035).
-    /// No-op returning `false` on large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`,
-    /// #19245): large ranges claim directly from the atomic bitmap and retain
-    /// zero ring tokens. On small ranges, stamp refresh and dedup are strictly
-    /// O(1) via direct offset indexing (zero linear queue scan).
+    /// Queue a token for `port` freed at monotonic `freed_at_ns` (#16035, test seam).
+    #[cfg(test)]
     pub(in crate::nat::allocator) fn push_at(
         &mut self,
         port: u16,
         offset: Option<u32>,
         freed_at_ns: u64,
+    ) -> bool {
+        self.push_with_tag_at(port, offset, freed_at_ns, QUARANTINE_TAG_ANY)
+    }
+
+    /// #18713: queue a small-pool token with a scoped quarantine `tag`
+    /// (per-remote for non-persistent non-TCP, protocol-wide for persistent
+    /// non-TCP, or `QUARANTINE_TAG_ANY` for clock-only seams).
+    pub(in crate::nat::allocator) fn push_with_tag_at(
+        &mut self,
+        port: u16,
+        offset: Option<u32>,
+        freed_at_ns: u64,
+        tag: u32,
     ) -> bool {
         if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
             return false;
@@ -278,21 +323,43 @@ impl RecycleRing {
             .get_or_insert_with(|| Box::new(SmallRecycleState::new()));
         if let Some(offset) = offset {
             if freed_at_ns != 0 {
-                // #16035 fold + #19245: a repeat free of an already-queued port
-                // (re-claimed out-of-band via `claim_in_block`/`reserve` while
-                // the old token sat queued, then freed again) advances the
-                // port's quarantine stamp to the LATEST free in O(1) without
-                // scanning `queue` or pushing a duplicate token.
-                state.stamp(offset, self.range, freed_at_ns);
+                // #16035 fold + #19245 + #18713: advance the port's quarantine
+                // stamp in O(1), widening the remote tag safely if a distinct
+                // unexpired hold already sits on this port.
+                state.stamp_with_tag(offset, self.range, freed_at_ns, tag);
             } else {
                 // #19315 + #19166: an explicitly unstamped free (`freed_at_ns == 0`,
                 // e.g. unpublished rollback or generation-teardown retirement after
-                // `free_offset` proved 1 -> 0 ownership) must clear any stale stamp
-                // left behind when the port was claimed via lock-free `reserve` or
-                // `claim_in_block`. Keeps `reserve` and `claim_in_block` 100%
-                // lock-free on all pool sizes.
+                // `free_offset` proved 1 -> 0 ownership) clears any stale stamp.
                 state.clear_stamp(offset);
             }
+            if state.is_queued(offset) {
+                return false;
+            }
+            state.mark(offset);
+        }
+        state.queue.push_back(port);
+        true
+    }
+
+    /// #18713: queue a small-pool token WITHOUT stamping a new quarantine
+    /// (TCP release, unpublished rollback, generation teardown). Clears any
+    /// expired stamp at `now_ns` while preserving an unexpired hold from an
+    /// earlier distinct remote/protocol on the same port.
+    pub(in crate::nat::allocator) fn push_unstamped_at(
+        &mut self,
+        port: u16,
+        offset: Option<u32>,
+        now_ns: u64,
+    ) -> bool {
+        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+            return false;
+        }
+        let state = self
+            .state
+            .get_or_insert_with(|| Box::new(SmallRecycleState::new()));
+        if let Some(offset) = offset {
+            state.clear_stamp_if_expired(offset, self.range, now_ns);
             if state.is_queued(offset) {
                 return false;
             }
@@ -316,54 +383,96 @@ impl RecycleRing {
         // freed_at_ns == 0 is the "no clock" stamp (test seams and
         // clock-less internal frees via `push`/`free_recycle`): those
         // tokens carry no quarantine. Production small-pool frees go
-        // through `free_recycle_at` with a real monotonic time (> 0),
+        // through `free_recycle_with_tag_at` with a real monotonic time (> 0),
         // so the delay binds exactly where a clock exists.
         freed_at_ns != 0
             && range <= SMALL_POOL_QUARANTINE_MAX_RANGE
             && now_ns.saturating_sub(freed_at_ns) < PAT_PORT_QUARANTINE_NS
     }
 
-    /// O(1) small-pool quarantine check for `offset` at monotonic `now_ns`.
+    /// #18713: scope-aware quarantine check for `(stored_tag, query_tag)`.
     #[inline]
-    pub(in crate::nat::allocator) fn is_offset_quarantined(
+    pub(in crate::nat::allocator) fn quarantined_for(
+        range: u32,
+        freed_at_ns: u64,
+        stored_tag: u32,
+        query_tag: u32,
+        now_ns: u64,
+    ) -> bool {
+        Self::quarantined(range, freed_at_ns, now_ns)
+            && quarantine_tag_matches(stored_tag, query_tag)
+    }
+
+    /// O(1) small-pool quarantine check for `(offset, query_tag)` at `now_ns`.
+    #[inline]
+    pub(in crate::nat::allocator) fn is_offset_quarantined_for(
         &self,
         offset: u32,
+        query_tag: u32,
         now_ns: u64,
     ) -> bool {
         let Some(state) = self.state.as_deref() else {
             return false;
         };
-        Self::quarantined(self.range, state.freed_at_of(offset), now_ns)
+        Self::quarantined_for(
+            self.range,
+            state.freed_at_of(offset),
+            state.remote_tag_of(offset),
+            query_tag,
+            now_ns,
+        )
     }
 
-    /// #19244 + #19406: populate `out` with all offsets currently quarantined at
-    /// `now_ns` (`range <= SMALL_POOL_QUARANTINE_MAX_RANGE`, <= 256 bits) in a
-    /// single O(range) pass over the direct-indexed timestamp table, returning
-    /// the number of slots inspected so tests can pin the O(range) bound.
+    /// #19244 + #19406 + #18713: populate `out` with all offsets currently
+    /// quarantined for `query_tag` at `now_ns` (`range <= 256`, <= 256 bits)
+    /// in a single O(range) pass over the direct-indexed timestamp table.
     #[inline]
     pub(in crate::nat::allocator) fn fill_quarantined_mask(
         &self,
         now_ns: u64,
+        query_tag: u32,
         out: &mut [u64; SMALL_POOL_QUARANTINE_WORDS],
     ) -> usize {
         let Some(state) = self.state.as_deref() else {
             return 0;
         };
         for (offset, &freed_at_ns) in state.freed_at.iter().enumerate() {
-            if Self::quarantined(self.range, freed_at_ns, now_ns) {
+            if Self::quarantined_for(
+                self.range,
+                freed_at_ns,
+                state.remote_tag_of(offset as u32),
+                query_tag,
+                now_ns,
+            ) {
                 out[offset / 64] |= 1u64 << (offset % 64);
             }
         }
         state.freed_at.len()
     }
 
-    /// Clear a claimed offset's quarantine timestamp in O(1) without touching
-    /// `queue` or `queued` (preserves `#7174`/`#16011` probe-claim invariants
-    /// while ensuring a later `#19166` unpublished rollback sees no stale stamp).
+    /// Clear `offset`'s quarantine stamp ONLY when it is already expired at
+    /// `now_ns` OR matches `query_tag` (HA synced / `#8121` idle-lease import
+    /// superseding a matching local hold while preserving unexpired non-matching
+    /// holds, #18713).
     #[inline]
-    pub(in crate::nat::allocator) fn clear_stamp(&mut self, offset: u32) {
+    pub(in crate::nat::allocator) fn clear_stamp_if_expired_or_matching(
+        &mut self,
+        offset: u32,
+        query_tag: Option<u32>,
+        now_ns: u64,
+    ) {
         if let Some(state) = self.state.as_deref_mut() {
-            state.clear_stamp(offset);
+            state.clear_stamp_if_expired_or_matching(offset, self.range, query_tag, now_ns);
+        }
+    }
+
+    /// Clear `offset`'s quarantine stamp ONLY when it is already expired at
+    /// `now_ns`, preserving an unexpired foreign-remote hold across cross-remote
+    /// reuse (#18713).
+    #[inline]
+    pub(in crate::nat::allocator) fn clear_stamp_if_expired(&mut self, offset: u32, now_ns: u64) {
+        if let Some(state) = self.state.as_deref_mut() {
+            state.clear_stamp_if_expired(offset, self.range, now_ns);
         }
     }
 
@@ -585,33 +694,44 @@ impl AddressOccupancy {
 
     /// [`Self::claim`] at monotonic `now_ns` (#16035 quarantine clock).
     pub(in crate::nat::allocator) fn claim_at(&self, key: u64, now_ns: u64) -> Option<u16> {
-        self.claim_filtered_at(key, &|_| false, now_ns)
+        self.claim_filtered_for_at(key, &|_| false, now_ns, Some(QUARANTINE_TAG_ANY))
     }
     /// Claim with caller exclusions applied DURING the probe.
-    ///
-    /// FOLD (#16350 fold-3): `excluded` is consulted for every probed
-    /// candidate *in probe order* before its bitmap CAS, so rejected
-    /// offsets are never claimed at all. Total work is bounded by
-    /// `range` probes plus at most `range` exclusion calls in order —
-    /// independent of how many exclusions exist (no repeated scan per
-    /// exclusion, so exclusion-heavy pools cannot go quadratic).
-    /// Occupied and excluded offsets consume probe budget alike.
     pub(in crate::nat::allocator) fn claim_filtered(
         &self,
         key: u64,
         excluded: &dyn Fn(u32) -> bool,
     ) -> Option<u16> {
-        self.claim_filtered_at(key, excluded, 0)
+        self.claim_filtered_for_at(key, excluded, 0, Some(QUARANTINE_TAG_ANY))
     }
 
-    /// [`Self::claim_filtered`] at monotonic `now_ns` (#16035).
+    /// [`Self::claim_filtered`] at monotonic `now_ns` (#16035, test seam).
+    #[cfg(test)]
     pub(in crate::nat::allocator) fn claim_filtered_at(
         &self,
         key: u64,
         excluded: &dyn Fn(u32) -> bool,
         now_ns: u64,
     ) -> Option<u16> {
-        self.claim_seeded_filtered_at(key, pat_secret(), excluded, now_ns)
+        self.claim_seeded_filtered_for_at(
+            key,
+            pat_secret(),
+            excluded,
+            now_ns,
+            Some(QUARANTINE_TAG_ANY),
+        )
+    }
+
+    /// [`Self::claim_filtered_at`] scoped to `query_tag` (`None` = exempt, e.g.
+    /// TCP or large pool; lock-free bitmap probe, #18713).
+    pub(in crate::nat::allocator) fn claim_filtered_for_at(
+        &self,
+        key: u64,
+        excluded: &dyn Fn(u32) -> bool,
+        now_ns: u64,
+        query_tag: Option<u32>,
+    ) -> Option<u16> {
+        self.claim_seeded_filtered_for_at(key, pat_secret(), excluded, now_ns, query_tag)
     }
 
     /// Seed-pinned core of [`Self::claim`] for deterministic tests.
@@ -626,7 +746,7 @@ impl AddressOccupancy {
         secret: u64,
         excluded: &dyn Fn(u32) -> bool,
     ) -> Option<u16> {
-        self.claim_seeded_filtered_at(key, secret, excluded, 0)
+        self.claim_seeded_filtered_for_at(key, secret, excluded, 0, Some(QUARANTINE_TAG_ANY))
     }
 
     /// Mask out-of-segment bits in bitmap word `w` for closed offset interval
@@ -668,12 +788,25 @@ impl AddressOccupancy {
     /// already-occupied bits), and `claim_offset(offset)` (`fetch_or` RMW) is
     /// issued ONLY after bitmap-free, `!excluded`, and small-range quarantine
     /// checks pass.
+    #[cfg(test)]
     pub(in crate::nat::allocator) fn claim_seeded_filtered_at(
         &self,
         key: u64,
         secret: u64,
         excluded: &dyn Fn(u32) -> bool,
         now_ns: u64,
+    ) -> Option<u16> {
+        self.claim_seeded_filtered_for_at(key, secret, excluded, now_ns, Some(QUARANTINE_TAG_ANY))
+    }
+
+    /// Scope-aware core of [`Self::claim_filtered_for_at`] (#18713).
+    pub(in crate::nat::allocator) fn claim_seeded_filtered_for_at(
+        &self,
+        key: u64,
+        secret: u64,
+        excluded: &dyn Fn(u32) -> bool,
+        now_ns: u64,
+        query_tag: Option<u32>,
     ) -> Option<u16> {
         if self.range == 0 {
             return None;
@@ -687,11 +820,11 @@ impl AddressOccupancy {
         } else {
             ([(start, self.range - 1), (0, start - 1)], 2usize)
         };
-        // #19245 + #19406: large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`)
-        // never quarantine and never push tokens onto `recycle` — word-skip the
-        // atomic bitmap completely lock-free, invoking `excluded(offset)` and
-        // `claim_offset(offset)` only on candidate zero bits.
-        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+        // #19245 + #19406 + #18713: large ranges (`range > SMALL_POOL_QUARANTINE_MAX_RANGE`)
+        // and exempt callers (`query_tag == None`, e.g. TCP) never quarantine
+        // and word-skip the atomic bitmap completely lock-free.
+        let Some(query_tag) = query_tag.filter(|_| self.range <= SMALL_POOL_QUARANTINE_MAX_RANGE)
+        else {
             for &(seg_start, seg_end) in &segments[..seg_count] {
                 let first_word = (seg_start / 64) as usize;
                 let last_word = (seg_end / 64) as usize;
@@ -721,7 +854,7 @@ impl AddressOccupancy {
                 }
             }
             return None;
-        }
+        };
 
         // #16035 + #19244 + #19406: small ranges (`<= 256` ports) word-skip
         // occupied and quarantined bits using 32-byte inline `[u64; 4]`
@@ -781,11 +914,14 @@ impl AddressOccupancy {
                     let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
                     #[cfg(test)]
                     self.probe_quarantine_checks.fetch_add(1, Ordering::Relaxed);
-                    if recycle.is_offset_quarantined(offset, now_ns) {
+                    if recycle.is_offset_quarantined_for(offset, query_tag, now_ns) {
                         if !quarantine_loaded {
                             quarantine_loaded = true;
-                            let checked =
-                                recycle.fill_quarantined_mask(now_ns, &mut skip_quarantined);
+                            let checked = recycle.fill_quarantined_mask(
+                                now_ns,
+                                query_tag,
+                                &mut skip_quarantined,
+                            );
                             #[cfg(test)]
                             self.probe_quarantine_checks
                                 .fetch_add(checked as u64, Ordering::Relaxed);
@@ -800,7 +936,7 @@ impl AddressOccupancy {
                     #[cfg(test)]
                     self.probe_claim_rmws.fetch_add(1, Ordering::Relaxed);
                     if self.claim_offset(offset) {
-                        recycle.clear_stamp(offset);
+                        recycle.clear_stamp_if_expired(offset, now_ns);
                         return self.port_of(offset);
                     }
                     drop(recycle);
@@ -920,7 +1056,13 @@ impl AddressOccupancy {
                     {
                         qchecks += 1;
                     }
-                    if RecycleRing::quarantined(self.range, state.freed_at_of(offset), now_ns) {
+                    if RecycleRing::quarantined_for(
+                        self.range,
+                        state.freed_at_of(offset),
+                        state.remote_tag_of(offset),
+                        query_tag,
+                        now_ns,
+                    ) {
                         retained.push((port, offset));
                         continue;
                     }
@@ -941,7 +1083,7 @@ impl AddressOccupancy {
                     #[cfg(test)]
                     self.probe_claim_rmws.fetch_add(1, Ordering::Relaxed);
                     if self.claim_offset(offset) {
-                        state.clear_stamp(offset);
+                        state.clear_stamp_if_expired(offset, self.range, now_ns);
                         claimed = Some(port);
                         break;
                     }
@@ -990,13 +1132,13 @@ impl AddressOccupancy {
                 let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
                 #[cfg(test)]
                 self.probe_quarantine_checks.fetch_add(1, Ordering::Relaxed);
-                if recycle.is_offset_quarantined(offset, now_ns) {
+                if recycle.is_offset_quarantined_for(offset, query_tag, now_ns) {
                     continue;
                 }
                 #[cfg(test)]
                 self.probe_claim_rmws.fetch_add(1, Ordering::Relaxed);
                 if self.claim_offset(offset) {
-                    recycle.clear_stamp(offset);
+                    recycle.clear_stamp_if_expired(offset, now_ns);
                     return self.port_of(offset);
                 }
             }
@@ -1056,6 +1198,7 @@ impl AddressOccupancy {
     /// Returns true iff the bit was set.
     /// Stamps the token at time 0; production frees use
     /// [`Self::free_recycle_at`] so #16035 can age small-pool tokens.
+    #[cfg(test)]
     pub(in crate::nat::allocator) fn free_recycle(&self, port: u16) -> bool {
         self.free_recycle_at(port, 0)
     }
@@ -1067,7 +1210,19 @@ impl AddressOccupancy {
     /// directly from the atomic bitmap and `#16035` does not quarantine large
     /// ranges, keeping free O(1) and per-slot memory strictly at `#6812`'s
     /// 1 bit/slot occupancy bitmap. Returns true iff the bit was set.
+    #[cfg(test)]
     pub(in crate::nat::allocator) fn free_recycle_at(&self, port: u16, now_ns: u64) -> bool {
+        self.free_recycle_with_tag_at(port, now_ns, QUARANTINE_TAG_ANY)
+    }
+
+    /// #18713: free `port` at monotonic `now_ns` with scoped quarantine `tag`
+    /// on small ranges (`<= 256`). Lock-free on large ranges (`> 256`).
+    pub(in crate::nat::allocator) fn free_recycle_with_tag_at(
+        &self,
+        port: u16,
+        now_ns: u64,
+        tag: u32,
+    ) -> bool {
         let Some(offset) = self.offset_of(port) else {
             return false;
         };
@@ -1075,12 +1230,7 @@ impl AddressOccupancy {
             return self.free_offset(offset);
         }
         // #7174 (M13) + #16035: on small ranges the bit clear and token/stamp
-        // update happen under ONE acquisition of the recycle mutex. That is
-        // what lets `claim`'s small-range quarantine check and exhausted-
-        // address test be exact rather than a hint: a claimer holding this
-        // mutex cannot observe a decremented `occupied` whose token/stamp has
-        // not been recorded yet, nor a recorded token whose decrement it has
-        // not seen.
+        // update happen under ONE acquisition of the recycle mutex.
         #[cfg(test)]
         self.recycle_lock_acquisitions
             .fetch_add(1, Ordering::Relaxed);
@@ -1088,7 +1238,29 @@ impl AddressOccupancy {
         if !self.free_offset(offset) {
             return false;
         }
-        recycle.push_at(port, Some(offset), now_ns);
+        recycle.push_with_tag_at(port, Some(offset), now_ns, tag);
+        true
+    }
+
+    /// #18713: free `port` without stamping a new quarantine (TCP release,
+    /// unpublished rollback, generation teardown). Clears expired stamps at
+    /// `now_ns` while preserving unexpired holds from other remotes/protocols.
+    /// Lock-free on large ranges (`> 256`).
+    pub(in crate::nat::allocator) fn free_unstamped_at(&self, port: u16, now_ns: u64) -> bool {
+        let Some(offset) = self.offset_of(port) else {
+            return false;
+        };
+        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+            return self.free_offset(offset);
+        }
+        #[cfg(test)]
+        self.recycle_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
+        let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.free_offset(offset) {
+            return false;
+        }
+        recycle.push_unstamped_at(port, Some(offset), now_ns);
         true
     }
 
@@ -1112,6 +1284,64 @@ impl AddressOccupancy {
             Some(offset) => self.claim_offset(offset),
             None => false,
         }
+    }
+
+    /// #18713: atomically reserve `port` for an HA synced (or `#8121`
+    /// idle-lease) import and, on small ranges (`<= 256`), clear any stale
+    /// local quarantine stamp that is expired at `now_ns` OR matches
+    /// `query_tag` (`Some(qt)` where `quarantine_tag_matches(stored, qt)`).
+    /// Unexpired non-matching holds (e.g. UDP-R1 across a synced TCP or UDP-R2
+    /// import) are preserved. Large ranges (`> 256`) stay 100% lock-free.
+    pub(in crate::nat::allocator) fn reserve_clearing_matching_quarantine(
+        &self,
+        port: u16,
+        query_tag: Option<u32>,
+        now_ns: u64,
+    ) -> bool {
+        let Some(offset) = self.offset_of(port) else {
+            return false;
+        };
+        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+            return self.claim_offset(offset);
+        }
+        #[cfg(test)]
+        self.recycle_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
+        let mut recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.claim_offset(offset) {
+            return false;
+        }
+        recycle.clear_stamp_if_expired_or_matching(offset, query_tag, now_ns);
+        true
+    }
+
+    /// #18713: atomically check local small-pool quarantine and reserve `port`
+    /// under ONE `self.recycle` acquisition (closing check-then-reserve TOCTOU
+    /// with concurrent `free_persistent_lease_port_at`). Large ranges (`> 256`)
+    /// and exempt callers (`query_tag == None`, e.g. TCP) stay 100% lock-free.
+    pub(in crate::nat::allocator) fn reserve_enforcing_quarantine(
+        &self,
+        port: u16,
+        query_tag: Option<u32>,
+        now_ns: u64,
+    ) -> bool {
+        let Some(offset) = self.offset_of(port) else {
+            return false;
+        };
+        let Some(qt) = query_tag else {
+            return self.claim_offset(offset);
+        };
+        if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
+            return self.claim_offset(offset);
+        }
+        #[cfg(test)]
+        self.recycle_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
+        let recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
+        if recycle.is_offset_quarantined_for(offset, qt, now_ns) {
+            return false;
+        }
+        self.claim_offset(offset)
     }
 
     /// Claim a free port in the CLOSED interval `[start_port, end_port]`
@@ -1200,12 +1430,20 @@ impl AddressOccupancy {
     }
 
     /// #16035 fold + #19245: is `port`'s queued token still quarantined at
-    /// `now_ns`? Used by the specific-port reserve path, which CASes a
-    /// named port directly and would otherwise bypass the delay the
-    /// claim paths enforce. No token (never freed / already claimed)
-    /// is not quarantined. O(1) direct-indexed lookup on small ranges;
-    /// lock-free immediate `false` on large ranges.
+    /// `now_ns`? Used by tests and clock-only checks (wildcard `QUARANTINE_TAG_ANY`).
+    #[cfg(test)]
     pub(in crate::nat::allocator) fn port_quarantined(&self, port: u16, now_ns: u64) -> bool {
+        self.port_quarantined_for(port, QUARANTINE_TAG_ANY, now_ns)
+    }
+
+    /// #18713: scope-aware O(1) small-pool quarantine check for `(port, query_tag)`
+    /// at `now_ns`. Lock-free immediate `false` on large ranges (`> 256`).
+    pub(in crate::nat::allocator) fn port_quarantined_for(
+        &self,
+        port: u16,
+        query_tag: u32,
+        now_ns: u64,
+    ) -> bool {
         if self.range > SMALL_POOL_QUARANTINE_MAX_RANGE {
             return false;
         }
@@ -1216,6 +1454,6 @@ impl AddressOccupancy {
         self.recycle_lock_acquisitions
             .fetch_add(1, Ordering::Relaxed);
         let recycle = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
-        recycle.is_offset_quarantined(offset, now_ns)
+        recycle.is_offset_quarantined_for(offset, query_tag, now_ns)
     }
 }

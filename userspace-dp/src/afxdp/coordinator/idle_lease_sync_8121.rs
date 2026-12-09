@@ -871,7 +871,7 @@ impl Coordinator {
                             )
                         });
                         if (peer_now || static_now || iface_now)
-                            && crate::nat::nat64_rollback_idle_import(prefix, &rec.lease)
+                            && crate::nat::nat64_rollback_idle_import(prefix, &rec.lease, now_ns)
                         {
                             counts.skipped_identity_busy += 1;
                             continue;
@@ -968,7 +968,7 @@ impl Coordinator {
                             lease.remote,
                             lease.address_only,
                         )
-                        && rule.rollback_idle_lease_import(lease)
+                        && rule.rollback_idle_lease_import(lease, now_ns)
                     {
                         counts.skipped_identity_busy += 1;
                         continue;

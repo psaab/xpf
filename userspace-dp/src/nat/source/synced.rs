@@ -1499,6 +1499,11 @@ fn reserve_synced_on_first_pool_owner<'a>(
         {
             return SyncedReserveOutcome::Refused;
         }
+        // #18713: `reserve_flow_maybe_persistent` uses `ExemptSynced`, so
+        // standby synced imports bypass local small-pool quarantine (the
+        // primary already enforced the 60 s hold before minting, while standby
+        // delete-sync arrives later by lag) and clear any stale local stamp.
+        // Live-owner conflicts remain strictly refused.
         if rule.pool_allocator.reserve_flow_maybe_persistent(
             flow,
             translated,

@@ -139,6 +139,7 @@ mod deterministic;
 mod flows;
 mod lease_table;
 mod occupancy;
+mod quarantine_tag;
 
 #[cfg(test)]
 mod tests_deterministic_vectors_17124;
@@ -168,10 +169,11 @@ impl PortAllocator {
     }
 }
 use occupancy::{
-    AddressOccupancy, occupancy_next_probe, pat_keyed_offset, pat_mix, pat_secret,
+    AddressOccupancy, SMALL_POOL_QUARANTINE_MAX_RANGE, occupancy_next_probe, pat_keyed_offset,
+    pat_mix, pat_secret,
 };
 #[cfg(test)]
-use occupancy::{PAT_PORT_QUARANTINE_NS, RecycleRing, SMALL_POOL_QUARANTINE_MAX_RANGE};
+use occupancy::{PAT_PORT_QUARANTINE_NS, RecycleRing};
 #[cfg(test)]
 pub(crate) const PAT_PORT_QUARANTINE_NS_FOR_TEST: u64 = PAT_PORT_QUARANTINE_NS;
 #[cfg(test)]
@@ -605,6 +607,28 @@ impl PersistentPermissions {
 pub(crate) enum RetirePortQuarantine {
     Quarantine,
     SkipForGenerationTeardown,
+}
+
+/// #18713: whether a specific-port reservation enforces the local `#16035`
+/// small-pool quarantine or bypasses/supersedes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReserveQuarantinePolicy {
+    /// Enforce local small-pool quarantine (`#19313` lazy revalidation, strict
+    /// `#19314` carry window mints).
+    Enforce,
+    /// Exempt from local small-pool quarantine and clear any stale local stamp
+    /// on claim (HA synced imports, where the primary already enforced
+    /// quarantine before minting, and best-effort carry of already-live flows).
+    ExemptSynced,
+}
+
+/// #18713: whether `unlink_live_allocation_locked` stamps a new small-pool
+/// quarantine hold or performs an unstamped free (preserving any unexpired
+/// foreign-remote hold at `now_ns` while clearing expired stamps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnlinkPortQuarantine {
+    StampAt(u64),
+    UnstampedAt(u64),
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -3241,8 +3265,8 @@ impl PortAllocator {
                 // #17028: shared retire (Deferred: ports freed after
                 // the guard drops, stamped at clear time below).
                 if let Some(retired) = lease_table::retire_idle_lease_locked(&mut live, &key) {
-                    if let Some(port) = retired.freed_port {
-                        freed.push(port);
+                    if let Some((addr_index, port)) = retired.freed_port {
+                        freed.push((addr_index, port, key.protocol));
                     }
                 }
             }
@@ -3253,14 +3277,10 @@ impl PortAllocator {
             }
             (count, freed)
         };
-        for (addr_index, port) in freed {
-            // #16035 fold: stamped at the clear time. The previous
-            // unstamped shape bypassed the delay entirely for leases
-            // cleared while still young (a clear 1s after mint would
-            // free the port for instant reuse); the lease's idle
-            // retention is operator/config dependent, not a guaranteed
-            // quarantine, so the stamped delay is the only bound.
-            self.free_translated_port_at(addr_index, port, now_ns);
+        for (addr_index, port, protocol) in freed {
+            // #16035 fold + #18713: stamp non-TCP cleared leases at clear time
+            // (protocol-wide AnyRemote); TCP leases skip the 60 s hold.
+            self.free_persistent_lease_port_at(addr_index, port, protocol, now_ns);
         }
         count
     }
@@ -3306,8 +3326,8 @@ impl PortAllocator {
                     continue;
                 }
                 if let Some(retired) = lease_table::retire_idle_lease_locked(&mut live, &key) {
-                    if let Some(port) = retired.freed_port {
-                        freed.push(port);
+                    if let Some((addr_index, port)) = retired.freed_port {
+                        freed.push((addr_index, port, key.protocol));
                     }
                 }
             }
@@ -3316,8 +3336,8 @@ impl PortAllocator {
             }
             freed
         };
-        for (addr_index, port) in freed {
-            self.free_translated_port_at(addr_index, port, now_ns);
+        for (addr_index, port, protocol) in freed {
+            self.free_persistent_lease_port_at(addr_index, port, protocol, now_ns);
         }
     }
 
@@ -3859,23 +3879,46 @@ impl PortAllocator {
         Ok(self.port_low + offset as u16)
     }
 
-    /// #8121: CLAIM one specific `(addr_index, port)` for the idle-lease
-    /// import — the mirror of `free_translated_port`. `None` when the index is
-    /// out of range; `Some(false)` when the bit is already held. An idle lease still holds its
-    /// bit on the active node (it is freed on the expiry path, not when the
-    /// last flow closes), so importing without the bit would let a local flow
-    /// mint the same translated identity.
-    // #8121 part 1: reached only from `idle_lease_sync_8121` and its tests
-    // until the transport lands (see that module's header).
+    /// #8121 / #18713: CLAIM one specific `(addr_index, port)` for an HA
+    /// idle-lease import. Clears any expired or matching-protocol local
+    /// quarantine stamp (the primary already enforced quarantine before
+    /// minting the lease), while preserving unexpired non-matching holds
+    /// (e.g. an imported TCP idle lease never wipes an unexpired UDP hold).
+    /// Returns `None` when `addr_index` is out of range; `Some(false)` when
+    /// the bit is already held by a live owner.
+    pub(super) fn try_claim_translated_port_for_idle_import(
+        &self,
+        addr_index: usize,
+        port: u16,
+        protocol: u8,
+        now_ns: u64,
+    ) -> Option<bool> {
+        let occ = self.shared.occupancy.get(addr_index)?;
+        let query_tag = if occ.range > SMALL_POOL_QUARANTINE_MAX_RANGE
+            || protocol == crate::ip_proto::PROTO_TCP
+        {
+            None
+        } else {
+            Some(quarantine_tag::quarantine_tag_for_protocol(protocol))
+        };
+        Some(occ.reserve_clearing_matching_quarantine(port, query_tag, now_ns))
+    }
+
+    #[cfg(test)]
     pub(super) fn try_claim_translated_port(&self, addr_index: usize, port: u16) -> Option<bool> {
         Some(self.shared.occupancy.get(addr_index)?.reserve(port))
     }
+
     /// Undo an idle import whose post-claim peer-overlap check found a racing
     /// owner. Keep the table and occupancy-token rollback under `live` so no
     /// same-allocator operation can reuse the lease between those mutations.
-    pub(super) fn rollback_idle_lease_import(
+    /// #18713: uses an unstamped free at `now_ns` so rolling back an unpublished
+    /// idle import never stamps a new quarantine or wipes an unrelated
+    /// unexpired hold on the port.
+    pub(super) fn rollback_idle_lease_import_at(
         &self,
         rec: &super::idle_lease_sync_8121::IdleLeaseRecord,
+        now_ns: u64,
     ) -> bool {
         let key = PersistentSourceKey {
             protocol: rec.protocol,
@@ -3897,13 +3940,22 @@ impl PortAllocator {
         {
             return false;
         }
-        // #17028: shared retire; unstamped free preserved.
+        // #17028 / #18713: shared retire; unstamped free preserves any
+        // unrelated unexpired hold while clearing expired stamps at `now_ns`.
         if let Some(retired) = lease_table::retire_idle_lease_locked(&mut live, &key) {
             if let Some((addr_index, port)) = retired.freed_port {
-                self.free_translated_port(addr_index, port);
+                self.free_unstamped_translated_port_at(addr_index, port, now_ns);
             }
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(super) fn rollback_idle_lease_import(
+        &self,
+        rec: &super::idle_lease_sync_8121::IdleLeaseRecord,
+    ) -> bool {
+        self.rollback_idle_lease_import_at(rec, 0)
     }
     /// #11475/#11495: make room for an imported lease or a synced-session
     /// persistent mint using one bounded persistent-table pressure sweep.
@@ -3956,29 +4008,90 @@ impl PortAllocator {
     /// token per offset (#7174), and a PAT claim that later pops the
     /// token finds the bit via the normal claim path.
     fn free_translated_port(&self, addr_index: usize, port: u16) -> bool {
-        self.free_translated_port_at(addr_index, port, 0)
+        self.free_unstamped_translated_port_at(addr_index, port, 0)
     }
 
-    /// [`Self::free_translated_port`] stamping the recycle token at
-    /// monotonic `now_ns` (#16035). Paths that carry a real clock for a
-    /// port that was exposed as a live translation (flow release,
-    /// expiry GC, operator clear) pass it so a small pool's minimum
-    /// reuse delay is measured from the actual free. Clock-less
-    /// internal frees and unpublished rollbacks (#17024, #19166) stamp
-    /// 0, which the quarantine treats as unstamped (no delay) because
-    /// the port was never published to a session or exposed on the
-    /// wire.
-    fn free_translated_port_at(&self, addr_index: usize, port: u16, now_ns: u64) -> bool {
+    /// #18713: small-pool quarantine query tag for an allocating or revalidating
+    /// flow on `occ`. Returns `None` on large pools (`range > 256`) and for
+    /// `PROTO_TCP` so neither pays any hash/lock cost and TCP is never blocked
+    /// by any small-pool hold (including widened `QUARANTINE_TAG_ANY`).
+    /// Non-persistent non-TCP flows query per `(protocol, dst_ip, dst_port)`;
+    /// persistent non-TCP leases query protocol-wide `AnyRemote` because they
+    /// may serve arbitrary remotes.
+    #[inline]
+    fn quarantine_query_tag_for_occ(
+        occ: &AddressOccupancy,
+        flow: &SourceNatFlowKey,
+        persistent: bool,
+    ) -> Option<u32> {
+        if occ.range > SMALL_POOL_QUARANTINE_MAX_RANGE
+            || flow.protocol == crate::ip_proto::PROTO_TCP
+        {
+            return None;
+        }
+        Some(if persistent {
+            quarantine_tag::quarantine_tag_for_protocol(flow.protocol)
+        } else {
+            quarantine_tag::quarantine_tag_for_remote(flow.protocol, flow.dst_ip, flow.dst_port)
+        })
+    }
+
+    /// #18713: small-pool quarantine stamp tag for a freed non-persistent PAT
+    /// flow. Returns `None` for TCP (`PROTO_TCP` uses ISN/seq + TIME_WAIT and
+    /// needs no 60 s hold); returns per-remote tag for UDP/ICMP/other non-TCP.
+    #[inline]
+    fn quarantine_stamp_tag_for_flow(flow: &SourceNatFlowKey) -> Option<u32> {
+        if flow.protocol == crate::ip_proto::PROTO_TCP {
+            None
+        } else {
+            Some(quarantine_tag::quarantine_tag_for_remote(
+                flow.protocol,
+                flow.dst_ip,
+                flow.dst_port,
+            ))
+        }
+    }
+
+    fn free_translated_port_with_tag_at(
+        &self,
+        addr_index: usize,
+        port: u16,
+        now_ns: u64,
+        tag: u32,
+    ) -> bool {
         let Some(occ) = self.shared.occupancy.get(addr_index) else {
             return false;
         };
-        occ.free_recycle_at(port, now_ns)
+        occ.free_recycle_with_tag_at(port, now_ns, tag)
     }
-    /// Release a newly claimed candidate that never became a live PAT mapping.
-    /// Use an unstamped recycle token: it bypasses the small-pool quarantine
-    /// while keeping concurrent bitmap/recycle claims exact.
-    fn free_unpublished_translated_port(&self, addr_index: usize, port: u16) -> bool {
-        self.free_translated_port_at(addr_index, port, 0)
+
+    fn free_unstamped_translated_port_at(&self, addr_index: usize, port: u16, now_ns: u64) -> bool {
+        let Some(occ) = self.shared.occupancy.get(addr_index) else {
+            return false;
+        };
+        occ.free_unstamped_at(port, now_ns)
+    }
+
+    /// #18713: free a port released by a retired/cleared persistent lease.
+    /// TCP leases skip the 60 s small-pool hold; non-TCP leases stamp a
+    /// protocol-wide `AnyRemote` hold.
+    fn free_persistent_lease_port_at(
+        &self,
+        addr_index: usize,
+        port: u16,
+        protocol: u8,
+        now_ns: u64,
+    ) -> bool {
+        if now_ns != 0 && protocol != crate::ip_proto::PROTO_TCP {
+            self.free_translated_port_with_tag_at(
+                addr_index,
+                port,
+                now_ns,
+                quarantine_tag::quarantine_tag_for_protocol(protocol),
+            )
+        } else {
+            self.free_unstamped_translated_port_at(addr_index, port, now_ns)
+        }
     }
 
     /// #17033 (#9145/#6211 F2): the single-sourced idempotent-reuse return.
@@ -4195,6 +4308,7 @@ impl PortAllocator {
                     continue;
                 };
                 let mut rejected_ports: FxHashSet<u16> = FxHashSet::default();
+                let query_tag = Self::quarantine_query_tag_for_occ(occ, &flow, false);
                 // FOLD (#16350 fold-2/3): excluded + rejected candidates
                 // advance the probe key (pat_key ^ attempt), never retry
                 // the same keyed port, and never enter the bitmap claim.
@@ -4212,13 +4326,14 @@ impl PortAllocator {
                         }
                         is_excluded || rejected_ports.contains(&port)
                     };
-                    let claim = occ.claim_filtered_at(
+                    let claim = occ.claim_filtered_for_at(
                         Self::pat_key(&flow) ^ occupancy_next_probe(attempt),
                         &ex,
                         now_ns,
+                        query_tag,
                     );
                     let Some(port) = claim else {
-                        self.free_unpublished_ports(abs, None, &mut rejected_ports);
+                        self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                         break;
                     };
                     let translated = TranslatedTuple {
@@ -4236,7 +4351,7 @@ impl PortAllocator {
                             self.shared
                                 .live_write_lock_contended
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             break 'addresses;
                         }
                     };
@@ -4256,10 +4371,11 @@ impl PortAllocator {
                                 alloc_copy,
                                 holder,
                                 now_ns,
+                                ReserveQuarantinePolicy::ExemptSynced,
                             );
                         }
                         drop(live);
-                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                         return Ok(existing);
                     }
                     // Exact remote endpoint remains part of the reverse identity.
@@ -4288,7 +4404,7 @@ impl PortAllocator {
                             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                             drop(__shard);
                             drop(live);
-                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                         }
                         drop(__shard);
@@ -4312,6 +4428,7 @@ impl PortAllocator {
                                         abs,
                                         Some(port),
                                         &mut rejected_ports,
+                                        now_ns,
                                     );
                                     break 'ports;
                                 }
@@ -4337,7 +4454,7 @@ impl PortAllocator {
                             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                             drop(__shard);
                             drop(live);
-                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                         }
                         live.record_pat_owner(&flow, translated);
@@ -4347,7 +4464,7 @@ impl PortAllocator {
                     self.shared
                         .allocations_total
                         .fetch_add(1, Ordering::Relaxed);
-                    self.free_unpublished_ports(abs, None, &mut rejected_ports);
+                    self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                     return Ok(translated);
                 }
             }
@@ -4432,18 +4549,20 @@ impl PortAllocator {
     }
 
     /// Release an optional unpublished candidate port and any address-only-colliding
-    /// `rejected_ports` back to the occupancy bitmap without quarantine.
+    /// `rejected_ports` back to the occupancy bitmap without stamping a new
+    /// quarantine (preserving any unexpired foreign-remote hold at `now_ns`).
     fn free_unpublished_ports(
         &self,
         abs: usize,
         candidate: Option<u16>,
         rejected_ports: &mut FxHashSet<u16>,
+        now_ns: u64,
     ) {
         if let Some(port) = candidate {
-            self.free_unpublished_translated_port(abs, port);
+            self.free_unstamped_translated_port_at(abs, port, now_ns);
         }
         for rejected_port in rejected_ports.drain() {
-            self.free_unpublished_translated_port(abs, rejected_port);
+            self.free_unstamped_translated_port_at(abs, rejected_port, now_ns);
         }
     }
 
@@ -4605,6 +4724,7 @@ impl PortAllocator {
                         alloc_copy,
                         holder,
                         now_ns,
+                        ReserveQuarantinePolicy::ExemptSynced,
                     );
                 }
                 return Ok(existing);
@@ -4743,6 +4863,11 @@ impl PortAllocator {
                 }
                 let translated_ip = family_addresses.ip_at(rel);
                 let mut rejected_ports: FxHashSet<u16> = FxHashSet::default();
+                let query_tag = Self::quarantine_query_tag_for_occ(
+                    &self.shared.occupancy[abs],
+                    &flow,
+                    persistent_key.is_some(),
+                );
                 let mut claim_attempt: u64 = 0;
                 'ports: loop {
                     let attempt = claim_attempt;
@@ -4751,22 +4876,24 @@ impl PortAllocator {
                         let port = self.shared.occupancy[abs].port_of(off).unwrap_or(0);
                         rejected_ports.contains(&port)
                     };
-                    let mut port = self.shared.occupancy[abs].claim_filtered_at(
+                    let mut port = self.shared.occupancy[abs].claim_filtered_for_at(
                         Self::pat_key(&flow) ^ occupancy_next_probe(attempt),
                         &ex,
                         now_ns,
+                        query_tag,
                     );
                     if port.is_none() {
                         self.gc_expired_for_addr_locked(&mut live, abs, now_ns, PRESSURE_GC_BUDGET);
-                        port = self.shared.occupancy[abs].claim_filtered_at(
+                        port = self.shared.occupancy[abs].claim_filtered_for_at(
                             Self::pat_key(&flow) ^ occupancy_next_probe(claim_attempt),
                             &ex,
                             now_ns,
+                            query_tag,
                         );
                         claim_attempt += 1;
                     }
                     let Some(port) = port else {
-                        self.free_unpublished_ports(abs, None, &mut rejected_ports);
+                        self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                         break;
                     };
                     let translated = TranslatedTuple {
@@ -4780,7 +4907,7 @@ impl PortAllocator {
                     if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
                         drop(__shard);
                         drop(live);
-                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                         self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                         return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                     }
@@ -4823,6 +4950,7 @@ impl PortAllocator {
                                         abs,
                                         Some(port),
                                         &mut rejected_ports,
+                                        now_ns,
                                     );
                                     break 'ports;
                                 }
@@ -4833,7 +4961,7 @@ impl PortAllocator {
                     commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                     drop(__shard);
                     drop(live);
-                    self.free_unpublished_ports(abs, None, &mut rejected_ports);
+                    self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                     return Ok(translated);
                 }
             }
@@ -4860,6 +4988,7 @@ impl PortAllocator {
                         alloc_copy,
                         holder,
                         now_ns,
+                        ReserveQuarantinePolicy::ExemptSynced,
                     );
                 }
                 return Ok(existing);
@@ -5006,6 +5135,11 @@ impl PortAllocator {
             }
             let translated_ip = family_addresses.ip_at(rel);
             let mut rejected_ports: FxHashSet<u16> = FxHashSet::default();
+            let query_tag = Self::quarantine_query_tag_for_occ(
+                &self.shared.occupancy[abs],
+                &flow,
+                persistent_key.is_some(),
+            );
             let mut claim_attempt: u64 = 0;
             'ports: loop {
                 let attempt = claim_attempt;
@@ -5020,27 +5154,29 @@ impl PortAllocator {
                     }
                     is_excluded || rejected_ports.contains(&port)
                 };
-                let mut port = self.shared.occupancy[abs].claim_filtered_at(
+                let mut port = self.shared.occupancy[abs].claim_filtered_for_at(
                     Self::pat_key(&flow) ^ occupancy_next_probe(attempt),
                     &ex,
                     now_ns,
+                    query_tag,
                 );
                 if port.is_none() {
                     // Pressure expiry GC under `live`, then drop `live` BEFORE
-                    // retrying `claim_filtered_at` so `excluded` never runs locked.
+                    // retrying `claim_filtered_for_at` so `excluded` never runs locked.
                     {
                         let mut live = self.lock_live();
                         self.gc_expired_for_addr_locked(&mut live, abs, now_ns, PRESSURE_GC_BUDGET);
                     }
-                    port = self.shared.occupancy[abs].claim_filtered_at(
+                    port = self.shared.occupancy[abs].claim_filtered_for_at(
                         Self::pat_key(&flow) ^ occupancy_next_probe(claim_attempt),
                         &ex,
                         now_ns,
+                        query_tag,
                     );
                     claim_attempt += 1;
                 }
                 let Some(port) = port else {
-                    self.free_unpublished_ports(abs, None, &mut rejected_ports);
+                    self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                     break;
                 };
                 let translated = TranslatedTuple {
@@ -5065,10 +5201,11 @@ impl PortAllocator {
                             alloc_copy,
                             holder,
                             now_ns,
+                            ReserveQuarantinePolicy::ExemptSynced,
                         );
                     }
                     drop(live);
-                    self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                    self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                     return Ok(existing);
                 }
                 // Re-check persistent permission grant & racing lease creation.
@@ -5083,7 +5220,7 @@ impl PortAllocator {
                     ) {
                         drop(__shard);
                         drop(live);
-                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                         self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                         return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                     }
@@ -5091,7 +5228,7 @@ impl PortAllocator {
                         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
                             drop(__shard);
                             drop(live);
-                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                         }
@@ -5131,6 +5268,7 @@ impl PortAllocator {
                                                         abs,
                                                         Some(port),
                                                         &mut rejected_ports,
+                                                        now_ns,
                                                     );
                                                     self.shared
                                                         .exhaustion_total
@@ -5157,6 +5295,7 @@ impl PortAllocator {
                                                 abs,
                                                 Some(port),
                                                 &mut rejected_ports,
+                                                now_ns,
                                             );
                                             return Ok(existing);
                                         }
@@ -5174,6 +5313,7 @@ impl PortAllocator {
                                             abs,
                                             Some(port),
                                             &mut rejected_ports,
+                                            now_ns,
                                         );
                                         return Ok(existing);
                                     }
@@ -5192,6 +5332,7 @@ impl PortAllocator {
                                         abs,
                                         Some(port),
                                         &mut rejected_ports,
+                                        now_ns,
                                     );
                                     return Ok(existing);
                                 }
@@ -5214,7 +5355,7 @@ impl PortAllocator {
                     if !self.has_fresh_persistent_lease_room_locked(&mut live, &key, now_ns, 1) {
                         drop(__shard);
                         drop(live);
-                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                         self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                         return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                     }
@@ -5234,7 +5375,7 @@ impl PortAllocator {
                 if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
                     drop(__shard);
                     drop(live);
-                    self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                    self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                     self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                     return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                 }
@@ -5271,7 +5412,7 @@ impl PortAllocator {
                                 continue 'ports;
                             }
                             carry_link::CarryContention::Terminal => {
-                                self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                                self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                                 break 'ports;
                             }
                         }
@@ -5281,7 +5422,7 @@ impl PortAllocator {
                 commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                 drop(__shard);
                 drop(live);
-                self.free_unpublished_ports(abs, None, &mut rejected_ports);
+                self.free_unpublished_ports(abs, None, &mut rejected_ports, now_ns);
                 return Ok(translated);
             }
         }
@@ -5334,7 +5475,7 @@ impl PortAllocator {
                     lease_table::retire_idle_lease_locked(live, &key)
                 {
                     if let Some((addr_index, port)) = retired.freed_port {
-                        self.free_translated_port_at(addr_index, port, now_ns);
+                        self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
                     }
                 }
                 return LeaseReuse::NoLease;
@@ -5424,7 +5565,7 @@ impl PortAllocator {
                 // correctly (#17028 shared retire) and mint fresh.
                 if let Some(retired) = lease_table::retire_idle_lease_locked(live, &key) {
                     if let Some((addr_index, port)) = retired.freed_port {
-                        self.free_translated_port_at(addr_index, port, now_ns);
+                        self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
                     }
                 }
                 LeaseReuse::NoLease
@@ -5461,7 +5602,7 @@ impl PortAllocator {
             return false;
         };
         if let Some((addr_index, port)) = retired.freed_port {
-            self.free_translated_port_at(addr_index, port, now_ns);
+            self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
         }
         true
     }
@@ -5557,7 +5698,13 @@ impl PortAllocator {
         existing: LiveAllocation,
         now_ns: u64,
     ) {
-        self.unlink_live_allocation_locked(&mut live.live, &mut live.shard, flow, existing, now_ns);
+        self.unlink_live_allocation_locked(
+            &mut live.live,
+            &mut live.shard,
+            flow,
+            existing,
+            UnlinkPortQuarantine::StampAt(now_ns),
+        );
     }
 
     fn unlink_live_allocation_locked(
@@ -5566,7 +5713,7 @@ impl PortAllocator {
         shard: &mut flows::LiveFlowShard,
         flow: &SourceNatFlowKey,
         existing: LiveAllocation,
-        now_ns: u64,
+        port_quarantine: UnlinkPortQuarantine,
     ) {
         self.shared.flows.remove_in_shard(shard, flow);
         // #6041: the address-only reverse-identity token (#5269) is orthogonal
@@ -5591,7 +5738,44 @@ impl PortAllocator {
             live.remove_pat_owner(flow, existing.translated);
         }
         if existing.persistent_key.is_none() && !existing.address_only {
-            self.free_translated_port_at(existing.addr_index, existing.translated.port, now_ns);
+            match port_quarantine {
+                UnlinkPortQuarantine::StampAt(now_ns) if now_ns != 0 => {
+                    if let Some(tag) = Self::quarantine_stamp_tag_for_flow(flow) {
+                        self.free_translated_port_with_tag_at(
+                            existing.addr_index,
+                            existing.translated.port,
+                            now_ns,
+                            tag,
+                        );
+                    } else {
+                        // #18713: TCP needs no 60 s port hold; free unstamped
+                        // while preserving any unexpired non-TCP hold on this port.
+                        self.free_unstamped_translated_port_at(
+                            existing.addr_index,
+                            existing.translated.port,
+                            now_ns,
+                        );
+                    }
+                }
+                UnlinkPortQuarantine::StampAt(_) => {
+                    self.free_unstamped_translated_port_at(
+                        existing.addr_index,
+                        existing.translated.port,
+                        0,
+                    );
+                }
+                UnlinkPortQuarantine::UnstampedAt(now_ns) => {
+                    // #19166 / #19315 / #18713: unpublished rollback or
+                    // generation teardown never stamps a new quarantine;
+                    // clears expired stamps at `now_ns` while preserving an
+                    // unexpired foreign-remote hold.
+                    self.free_unstamped_translated_port_at(
+                        existing.addr_index,
+                        existing.translated.port,
+                        now_ns,
+                    );
+                }
+            }
         }
     }
 
@@ -5738,7 +5922,7 @@ impl PortAllocator {
                 }
                 return false;
             }
-            self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, now_ns);
+            self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, UnlinkPortQuarantine::StampAt(now_ns));
             live.gc_counter = live.gc_counter.wrapping_add(1);
             let run_gc = live.gc_counter % GC_PERIOD == 0;
             drop(__shard);
@@ -5775,7 +5959,7 @@ impl PortAllocator {
             }
             return false;
         }
-        self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, now_ns);
+        self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, UnlinkPortQuarantine::StampAt(now_ns));
         // Q2 ownership transfers only on the ordinary final-holder release.
         // Keep this out of the shared completion helper: stale-tuple eviction
         // and worker retirement also use that helper but are not local proof.
@@ -5905,9 +6089,11 @@ impl PortAllocator {
         if worker_id >= MAX_NAT_HOLDER_WORKERS {
             return 0;
         }
-        let unlink_now_ns = match port_quarantine {
-            RetirePortQuarantine::Quarantine => now_ns,
-            RetirePortQuarantine::SkipForGenerationTeardown => 0,
+        let unlink_quarantine = match port_quarantine {
+            RetirePortQuarantine::Quarantine => UnlinkPortQuarantine::StampAt(now_ns),
+            RetirePortQuarantine::SkipForGenerationTeardown => {
+                UnlinkPortQuarantine::UnstampedAt(now_ns)
+            }
         };
         let bit = NatHolder::Worker(worker_id).bit();
         let mut live = self.lock_live();
@@ -5936,7 +6122,7 @@ impl PortAllocator {
                 &mut __shard,
                 &flow,
                 existing,
-                unlink_now_ns,
+                unlink_quarantine,
             );
             drop(__shard);
             Self::complete_persistent_lease_locked(&mut live, existing, now_ns);
@@ -6024,7 +6210,13 @@ impl PortAllocator {
         // `now_ns` would put the unused port into the 60s #16035 small-pool
         // quarantine and let fenced/TTL-expired/refused packets exhaust small
         // pools with zero live sessions.
-        self.unlink_live_allocation_locked(live, &mut __shard, &flow, existing, 0);
+        self.unlink_live_allocation_locked(
+            live,
+            &mut __shard,
+            &flow,
+            existing,
+            UnlinkPortQuarantine::UnstampedAt(now_ns),
+        );
         drop(__shard);
         if let Some(key) = existing.persistent_key {
             let mut remove_lease = false;
@@ -6070,7 +6262,11 @@ impl PortAllocator {
                 // removes it. #19166: unpublished fresh-lease rollback skips
                 // the #16035 small-pool quarantine (never exposed on the wire).
                 if !existing.address_only {
-                    self.free_unpublished_translated_port(existing.addr_index, translated.port);
+                    self.free_unstamped_translated_port_at(
+                        existing.addr_index,
+                        translated.port,
+                        now_ns,
+                    );
                 }
             }
             if let Some((addr_index, expires_at_ns)) = insert_expiry {
@@ -6182,6 +6378,7 @@ impl PortAllocator {
                             alloc_copy,
                             holder,
                             0,
+                            ReserveQuarantinePolicy::ExemptSynced,
                         );
                     }
                     return Ok(existing);
@@ -6214,6 +6411,7 @@ impl PortAllocator {
                         alloc_copy,
                         holder,
                         0,
+                        ReserveQuarantinePolicy::ExemptSynced,
                     );
                 }
                 drop(live);
@@ -6484,6 +6682,7 @@ impl PortAllocator {
                             alloc_copy,
                             holder,
                             now_ns,
+                            ReserveQuarantinePolicy::ExemptSynced,
                         );
                     }
                     return Ok(existing);
@@ -6506,7 +6705,12 @@ impl PortAllocator {
                     lease_table::reclaim_expired_idle_lease_locked(&mut live, bib_key, now_ns)
                 {
                     if let Some((addr_index, port)) = retired.freed_port {
-                        self.free_translated_port_at(addr_index, port, now_ns);
+                        self.free_persistent_lease_port_at(
+                            addr_index,
+                            port,
+                            bib_key.protocol,
+                            now_ns,
+                        );
                     }
                     drop(live);
                     probe_start = Some(port_start as u16);
@@ -6604,17 +6808,23 @@ impl PortAllocator {
                         alloc_copy,
                         holder,
                         now_ns,
+                        ReserveQuarantinePolicy::ExemptSynced,
                     );
                 }
                 drop(live);
-                self.free_translated_port(ip_idx, port);
+                self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                 return Ok(existing);
             }
             if let Some(retired) =
                 lease_table::reclaim_expired_idle_lease_locked(&mut live, bib_key, now_ns)
             {
                 if let Some((addr_index, port)) = retired.freed_port {
-                    self.free_translated_port_at(addr_index, port, now_ns);
+                    self.free_persistent_lease_port_at(
+                        addr_index,
+                        port,
+                        bib_key.protocol,
+                        now_ns,
+                    );
                 }
             }
             if let Some(lease) = live.persistent_by_source.get(&bib_key).copied() {
@@ -6638,7 +6848,7 @@ impl PortAllocator {
                         // bumps it now (see join_bib_locked docs).
                         self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                         drop(live);
-                        self.free_translated_port_at(ip_idx, port, now_ns);
+                        self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                         return Err(SourceNatFailureReason::AllocatorExhausted);
                     }
                     // Claimed-port: keep expires_at unchanged (#15948);
@@ -6675,18 +6885,18 @@ impl PortAllocator {
                                     false,
                                 );
                                 drop(live);
-                                self.free_unpublished_translated_port(ip_idx, port);
+                                self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                                 self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                                 return Err(SourceNatFailureReason::AllocatorExhausted);
                             }
                         }
                     }
                     drop(live);
-                    self.free_translated_port_at(ip_idx, port, now_ns);
+                    self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                     return Ok(joined);
                 }
                 drop(live);
-                self.free_translated_port(ip_idx, port);
+                self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                 return Err(SourceNatFailureReason::AllocatorExhausted);
             }
             // #10190: deterministic NAT64 PAT claims only the bitmap. Reject a
@@ -6694,7 +6904,7 @@ impl PortAllocator {
             // then probe the next candidate in this subscriber's block (#10721).
             if live.address_only_owns_wire_identity(&flow, translated) {
                 drop(live);
-                self.free_translated_port(ip_idx, port);
+                self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                 probe_start = port.checked_add(1);
                 continue;
             }
@@ -6707,7 +6917,7 @@ impl PortAllocator {
             {
                 self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                 drop(live);
-                self.free_translated_port(ip_idx, port);
+                self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                 return Err(SourceNatFailureReason::AllocatorExhausted);
             }
             let new_alloc = LiveAllocation {
@@ -6736,7 +6946,7 @@ impl PortAllocator {
                 ) {
                     self.shared.flows.unadmit_one();
                     drop(live);
-                    self.free_translated_port(ip_idx, port);
+                    self.free_unstamped_translated_port_at(ip_idx, port, now_ns);
                     match kind {
                         carry_link::CarryContention::Retryable => {
                             probe_start = port.checked_add(1);
@@ -7098,6 +7308,7 @@ impl PortAllocator {
                         false,
                         false,
                         lease_imported,
+                        ReserveQuarantinePolicy::ExemptSynced,
                         &mut previous_snapshot,
                         carry_link::CarryPropagation::BestEffort,
                         None,
@@ -7125,6 +7336,7 @@ impl PortAllocator {
                             false,
                             false,
                             lease_imported,
+                            ReserveQuarantinePolicy::ExemptSynced,
                             &mut previous_snapshot,
                             carry_link::CarryPropagation::BestEffort,
                             None,
@@ -7315,6 +7527,7 @@ impl PortAllocator {
                         false,
                         false,
                         lease_imported,
+                        ReserveQuarantinePolicy::ExemptSynced,
                         &mut previous_snapshot,
                         carry_link::CarryPropagation::BestEffort,
                         None,
@@ -7338,6 +7551,7 @@ impl PortAllocator {
                             false,
                             false,
                             lease_imported,
+                            ReserveQuarantinePolicy::ExemptSynced,
                             &mut previous_snapshot,
                             carry_link::CarryPropagation::BestEffort,
                             None,
@@ -7437,6 +7651,7 @@ impl PortAllocator {
             capture_previous_holders,
             true,
             true,
+            ReserveQuarantinePolicy::ExemptSynced,
             previous_snapshot,
             carry_link::CarryPropagation::BestEffort,
             None,
@@ -7458,6 +7673,7 @@ impl PortAllocator {
         capture_previous_holders: bool,
         replace_incumbent: bool,
         imported_lease: bool,
+        quarantine_policy: ReserveQuarantinePolicy,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
         carry_propagation: carry_link::CarryPropagation,
         out_terminal: Option<&mut bool>,
@@ -7474,6 +7690,7 @@ impl PortAllocator {
             capture_previous_holders,
             replace_incumbent,
             imported_lease,
+            quarantine_policy,
             previous_snapshot,
             carry_propagation,
             out_terminal,
@@ -7522,12 +7739,14 @@ impl PortAllocator {
         if own_lease_owns {
             return true;
         }
-        if self.shared.occupancy[addr_index].port_quarantined(translated.port, now_ns) {
+        let occ = &self.shared.occupancy[addr_index];
+        if Self::quarantine_query_tag_for_occ(occ, &flow, persistent.is_some())
+            .is_some_and(|qt| occ.port_quarantined_for(translated.port, qt, now_ns))
+        {
             return false;
         }
-        self.shared.occupancy[addr_index]
-            .offset_of(translated.port)
-            .is_some_and(|offset| !self.shared.occupancy[addr_index].is_occupied(offset))
+        occ.offset_of(translated.port)
+            .is_some_and(|offset| !occ.is_occupied(offset))
     }
 
     /// #19313: non-displacing twin of [`Self::reserve_flow_maybe_persistent`]
@@ -7560,6 +7779,7 @@ impl PortAllocator {
             false,
             false,
             false,
+            ReserveQuarantinePolicy::Enforce,
             &mut previous_snapshot,
             carry_link::CarryPropagation::BestEffort,
             None,
@@ -7593,6 +7813,7 @@ impl PortAllocator {
             false,
             false,
             false,
+            ReserveQuarantinePolicy::Enforce,
             &mut previous_snapshot,
             carry_link::CarryPropagation::BestEffort,
             None,
@@ -7623,6 +7844,7 @@ impl PortAllocator {
             capture_previous_holders,
             true,
             true,
+            ReserveQuarantinePolicy::ExemptSynced,
             previous_snapshot,
             carry_link::CarryPropagation::BestEffort,
             None,
@@ -7644,6 +7866,7 @@ impl PortAllocator {
         capture_previous_holders: bool,
         replace_incumbent: bool,
         imported_lease: bool,
+        quarantine_policy: ReserveQuarantinePolicy,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
         carry_propagation: carry_link::CarryPropagation,
         mut out_terminal: Option<&mut bool>,
@@ -7684,6 +7907,7 @@ impl PortAllocator {
                                     alloc,
                                     holder,
                                     now_ns,
+                                    quarantine_policy,
                                 );
                             }
                             carry_link::CarryPropagation::Strict => {
@@ -7843,18 +8067,24 @@ impl PortAllocator {
                 && incumbent.persistent_key.is_none()
                 && !incumbent.address_only
         });
-        // #16035 fold: a specific-port reserve CASes the named port
-        // directly, bypassing both claim paths' quarantine. Refuse
-        // while that port's recycle token is still inside its reuse
-        // delay (small ranges only; `port_quarantined` is false on
-        // large ranges and for unqueued ports) — UNLESS the caller's
-        // own persistent lease already owns that exact tuple: a synced
-        // flow re-joining its source's lease on the same port is not a
-        // new owner, so the misdelivery the delay guards against
-        // cannot occur.
+        // #16035 fold + #18713: local specific-port reserves (`Enforce`, e.g.
+        // `#19313` lazy revalidation and strict `#19314` carry window mints)
+        // honor the small-pool quarantine unless the caller's own persistent
+        // lease already holds the tuple. HA synced imports (`ExemptSynced`)
+        // bypass the local hold because the primary already enforced quarantine
+        // before minting, and standby delete-sync lag must never cause standby
+        // refusals; live-owner conflicts remain enforced below.
         let own_lease_owns = caller_lease_owns_tuple;
-        if !own_lease_owns
-            && self.shared.occupancy[addr_index].port_quarantined(translated.port, now_ns)
+        let query_tag = Self::quarantine_query_tag_for_occ(
+            &self.shared.occupancy[addr_index],
+            &flow,
+            persistent.is_some(),
+        );
+        if quarantine_policy == ReserveQuarantinePolicy::Enforce
+            && !own_lease_owns
+            && query_tag.is_some_and(|qt| {
+                self.shared.occupancy[addr_index].port_quarantined_for(translated.port, qt, now_ns)
+            })
         {
             return RevalidationReserveResult::Conflict;
         }
@@ -7979,6 +8209,7 @@ impl PortAllocator {
                                 new_alloc,
                                 holder,
                                 now_ns,
+                                quarantine_policy,
                             );
                         }
                         carry_link::CarryPropagation::Strict => {
@@ -8033,7 +8264,16 @@ impl PortAllocator {
             }
             return RevalidationReserveResult::Conflict;
         }
-        if !self.shared.occupancy[addr_index].reserve(translated.port) {
+        let reserved_bit = match quarantine_policy {
+            ReserveQuarantinePolicy::Enforce if own_lease_owns => {
+                self.shared.occupancy[addr_index].reserve(translated.port)
+            }
+            ReserveQuarantinePolicy::Enforce => self.shared.occupancy[addr_index]
+                .reserve_enforcing_quarantine(translated.port, query_tag, now_ns),
+            ReserveQuarantinePolicy::ExemptSynced => self.shared.occupancy[addr_index]
+                .reserve_clearing_matching_quarantine(translated.port, query_tag, now_ns),
+        };
+        if !reserved_bit {
             self.shared.flows.unadmit_one();
             if let Some(displaced) = existing {
                 let mut live_guard = live.into_live();
@@ -8145,6 +8385,7 @@ impl PortAllocator {
                         new_alloc,
                         holder,
                         now_ns,
+                        quarantine_policy,
                     );
                 }
                 carry_link::CarryPropagation::Strict => {
@@ -8448,6 +8689,7 @@ impl PortAllocator {
                                     alloc,
                                     holder,
                                     now_ns,
+                                    ReserveQuarantinePolicy::ExemptSynced,
                                 );
                             }
                             carry_link::CarryPropagation::Strict => {
@@ -8730,6 +8972,7 @@ impl PortAllocator {
                         new_alloc,
                         holder,
                         now_ns,
+                        ReserveQuarantinePolicy::ExemptSynced,
                     );
                 }
                 carry_link::CarryPropagation::Strict => {
@@ -9399,6 +9642,7 @@ impl PortAllocator {
                     alloc_copy,
                     holder,
                     0,
+                    ReserveQuarantinePolicy::ExemptSynced,
                 );
             }
             return Ok(existing);
@@ -9615,6 +9859,7 @@ impl PortAllocator {
                     alloc_copy,
                     holder,
                     now_ns,
+                    ReserveQuarantinePolicy::ExemptSynced,
                 );
             }
             return Ok(existing);
@@ -9719,9 +9964,8 @@ impl PortAllocator {
             // address-only lease holds none, #6041).
             if let Some(retired) = lease_table::retire_idle_lease_locked(&mut live, &key) {
                 if let Some((addr_index, port)) = retired.freed_port {
-                    self.free_translated_port_at(addr_index, port, now_ns);
+                    self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
                 }
-
             }
         }
 
@@ -10224,7 +10468,7 @@ impl PortAllocator {
             Err(_) => return 0,
         }
         let mut reclaimed = 0;
-        let mut freed: Vec<(usize, u16)> = Vec::new();
+        let mut freed: Vec<(usize, u16, u8)> = Vec::new();
         while reclaimed < budget {
             let chunk = (budget - reclaimed).min(GC_CHUNK);
             freed.clear();
@@ -10252,10 +10496,10 @@ impl PortAllocator {
                 // `live` guard dropped here, BEFORE the lock-free port frees
                 // below and BEFORE the loop re-acquires it for the next chunk.
             };
-            for &(addr_index, port) in &freed {
-                // #16035 fold: stamped, same short-timeout argument as
-                // `gc_expired_locked`.
-                self.free_translated_port_at(addr_index, port, now_ns);
+            for &(addr_index, port, protocol) in &freed {
+                // #16035 fold + #18713: stamp non-TCP expired leases at GC time
+                // (protocol-wide AnyRemote); TCP leases skip the 60 s hold.
+                self.free_persistent_lease_port_at(addr_index, port, protocol, now_ns);
             }
             reclaimed += collected;
             if collected < chunk {
@@ -10283,18 +10527,10 @@ impl PortAllocator {
         now_ns: u64,
         budget: usize,
     ) -> usize {
-        let mut freed: Vec<(usize, u16)> = Vec::new();
+        let mut freed: Vec<(usize, u16, u8)> = Vec::new();
         let reclaimed = self.collect_expired_global_locked(live, now_ns, budget, &mut freed);
-        for (addr_index, port) in freed {
-            // #16035 fold: stamped at GC time (see
-            // `clear_persistent_leases`): a short-timeout lease (the
-            // 1s schema floor) has not held its port anywhere near the
-            // reuse delay when GC reclaims it, so the unstamped shape
-            // bypassed the quarantine. The pressure claim that
-            // triggered this GC may therefore have to wait out the
-            // delay on this port; other ports/addresses still serve
-            // it, and on large pools nothing changes.
-            self.free_translated_port_at(addr_index, port, now_ns);
+        for (addr_index, port, protocol) in freed {
+            self.free_persistent_lease_port_at(addr_index, port, protocol, now_ns);
         }
         reclaimed
     }
@@ -10308,13 +10544,11 @@ impl PortAllocator {
         now_ns: u64,
         budget: usize,
     ) -> usize {
-        let mut freed: Vec<(usize, u16)> = Vec::new();
+        let mut freed: Vec<(usize, u16, u8)> = Vec::new();
         let reclaimed =
             self.collect_expired_for_addr_locked(live, addr_index, now_ns, budget, &mut freed);
-        for (addr_index, port) in freed {
-            // #16035 fold: stamped, same short-timeout argument as
-            // `gc_expired_locked`.
-            self.free_translated_port_at(addr_index, port, now_ns);
+        for (addr_index, port, protocol) in freed {
+            self.free_persistent_lease_port_at(addr_index, port, protocol, now_ns);
         }
         reclaimed
     }
@@ -10322,16 +10556,14 @@ impl PortAllocator {
     /// Collect up to `budget` expired idle leases from the GLOBAL expiration
     /// index under a HELD `live` guard: pop the earliest-expiring entries,
     /// remove them from `persistent_by_source` and both expiration indexes, and
-    /// record each reclaimed lease's `(addr_index, port)` in `freed` for the
-    /// caller to release on the lock-free occupancy bitmap. Returns the count
-    /// collected. Does NOT touch the occupancy bitmap — port release is
-    /// deferred so it need not be serialized behind the alloc mutex (#4676).
+    /// record each reclaimed lease's `(addr_index, port, protocol)` in `freed`
+    /// for the caller to release on the lock-free occupancy bitmap.
     fn collect_expired_global_locked(
         &self,
         live: &mut PortAllocatorLiveState,
         now_ns: u64,
         budget: usize,
-        freed: &mut Vec<(usize, u16)>,
+        freed: &mut Vec<(usize, u16, u8)>,
     ) -> usize {
         if now_ns == 0 || budget == 0 {
             return 0;
@@ -10366,7 +10598,7 @@ impl PortAllocator {
         addr_index: usize,
         now_ns: u64,
         budget: usize,
-        freed: &mut Vec<(usize, u16)>,
+        freed: &mut Vec<(usize, u16, u8)>,
     ) -> usize {
         if now_ns == 0 || budget == 0 || addr_index >= live.lease_expirations_by_addr.len() {
             return 0;
@@ -10393,18 +10625,13 @@ impl PortAllocator {
     }
 
     /// Remove one expired idle lease from `persistent_by_source` under a HELD
-    /// `live` guard and RECORD its `(addr_index, port)` in `freed` — it does NOT
-    /// clear the occupancy bit (the caller frees the collected ports, possibly
-    /// after dropping `live`, keeping the lock-free bitmap op off the alloc
-    /// mutex, #4676). Re-checks the lease is still idle and its expiry still
-    /// matches so a concurrent refresh/rollback is not clobbered. Returns true
-    /// iff a lease was reclaimed.
+    /// `live` guard and RECORD its `(addr_index, port, protocol)` in `freed`.
     fn reclaim_expired_lease_locked(
         &self,
         live: &mut PortAllocatorLiveState,
         key: PersistentSourceKey,
         expires_at_ns: u64,
-        freed: &mut Vec<(usize, u16)>,
+        freed: &mut Vec<(usize, u16, u8)>,
     ) -> bool {
         let Some(lease) = live.persistent_by_source.get(&key).copied() else {
             return false;
@@ -10415,16 +10642,11 @@ impl PortAllocator {
         {
             return false;
         }
-        // The lease is idle and its bit is still set (the ownership
-        // token), so no claim can re-hand-out the port in the gap
-        // before the caller frees it. #17028: shared retire, port
-        // Deferred into `freed` (address-only holds none, #6041).
-        // The collect_* callers already popped both expiry indexes.
         let Some(retired) = lease_table::retire_idle_lease_locked(live, &key) else {
             return false;
         };
-        if let Some(port) = retired.freed_port {
-            freed.push(port);
+        if let Some((addr_index, port)) = retired.freed_port {
+            freed.push((addr_index, port, key.protocol));
         }
         true
     }
@@ -10686,8 +10908,11 @@ impl SourceNatReservationSnapshot {
                 .admit_one(self.allocator.shared.max_tracked_flows)
         {
             if owns_old_bit {
-                self.allocator
-                    .free_translated_port(previous.addr_index, previous.translated.port);
+                self.allocator.free_unstamped_translated_port_at(
+                    previous.addr_index,
+                    previous.translated.port,
+                    now_ns,
+                );
             }
             return false;
         }

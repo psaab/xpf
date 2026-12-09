@@ -108,12 +108,9 @@ fn tiny_pool_udp_freed_port_quarantined_16035() {
     );
 }
 
-/// Control: TCP on the same tiny pool also sits out the delay at the
-/// allocator layer (the allocator is protocol-blind; TCP's safety
-/// argument is that it would not NEED the delay, not that it is
-/// exempted). This pins that the fix did not special-case UDP in a
-/// way that lets TCP — or any other protocol — bypass the gate, and
-/// that TCP reuse works normally after the delay.
+/// Control (#18713): TCP on the same tiny pool is NOT quarantined — TCP
+/// endpoints validate ISN/seq + TIME_WAIT/RST so a freed TCP PAT port is
+/// immediately reusable without sitting out the 60 s UDP/ICMP delay.
 #[test]
 fn tiny_pool_tcp_control_reuses_after_delay_16035() {
     let alloc = PortAllocator::new(1, 1024, 1025);
@@ -123,12 +120,11 @@ fn tiny_pool_tcp_control_reuses_after_delay_16035() {
     let _tb = alloc_at(&alloc, b, T0);
     assert!(alloc.release_flow(a, ta, T0, NatHolder::Untracked));
     let c = flow(6, 40_003, 443);
-    assert!(
-        alloc_err_at(&alloc, c, T0),
-        "allocator-level quarantine is protocol-uniform on small pools"
+    let tc = alloc_at(&alloc, c, T0);
+    assert_eq!(
+        tc.port, ta.port,
+        "#18713: TCP port on small pool must be immediately reusable without 60 s hold"
     );
-    let tc = alloc_at(&alloc, c, T0 + QUARANTINE_NS);
-    assert_eq!(tc.port, ta.port, "TCP port reusable after the delay");
 }
 
 /// Control: a LARGE pool must not pay the delay — a freed port there
@@ -186,23 +182,23 @@ fn recycled_phase_retains_quarantined_token_16035() {
 /// flow still quarantines as before.
 #[test]
 fn tiny_pool_rollback_unpublished_skips_quarantine_19166() {
-    // Plain PAT on a 1-port pool.
+    // Plain PAT on a 1-port pool (UDP, which enters #16035/#18713 quarantine on release).
     let alloc = PortAllocator::new(1, 5000, 5000);
-    let fenced = flow(6, 40_001, 443);
+    let fenced = flow(17, 40_001, 53);
     let tf = alloc_at(&alloc, fenced, T0);
     assert_eq!(tf.port, 5000);
     assert!(alloc.rollback_flow(fenced, tf, T0, NatHolder::Untracked));
-    let next = flow(6, 40_002, 443);
+    let next = flow(17, 40_002, 53);
     let tn = alloc_at(&alloc, next, T0);
     assert_eq!(
         tn.port, 5000,
         "#19166: rolled-back unpublished port must be immediately reusable"
     );
-    // Contrast: releasing the published flow DOES quarantine the port.
+    // Contrast: releasing the published UDP flow DOES quarantine the port.
     assert!(alloc.release_flow(next, tn, T0, NatHolder::Untracked));
     assert!(
-        alloc_err_at(&alloc, flow(6, 40_003, 443), T0),
-        "#16035: published flow release must still quarantine the small-pool port"
+        alloc_err_at(&alloc, flow(17, 40_003, 53), T0),
+        "#16035: published UDP flow release must still quarantine the small-pool port"
     );
 
     // Fresh persistent-lease rollback on a 1-port pool.
@@ -312,16 +308,21 @@ fn small_pool_retire_worker_policy_and_reserve_stamp_clear_19315() {
     );
     assert!(!alloc.debug_is_port_occupied(0, ta.port));
 
-    // Bring-up replay re-reserves A at T0 + 2 s -> must succeed!
+    // Bring-up replay re-reserves A at T0 + 2 s under quarantine-enforcing
+    // local revalidation -> must succeed because `SkipForGenerationTeardown`
+    // stamped no quarantine (fail-on-revert).
     assert!(
-        alloc.reserve_flow(
-            fa,
-            ta,
-            0,
-            false,
-            T0 + 2_000_000_000,
-            NatHolder::Worker(0),
-        ),
+        alloc
+            .reserve_flow_for_revalidation(
+                fa,
+                ta,
+                0,
+                false,
+                T0 + 2_000_000_000,
+                NatHolder::Worker(0),
+                None,
+            )
+            .is_ok(),
         "#19315: SkipForGenerationTeardown must allow bring-up replay to re-reserve within < 60 s"
     );
     assert!(alloc.debug_is_port_occupied(0, ta.port));
@@ -332,7 +333,8 @@ fn small_pool_retire_worker_policy_and_reserve_stamp_clear_19315() {
         "#16035: genuinely closed port B must keep its 60 s quarantine across generation teardown"
     );
 
-    // Contrast: Quarantine policy (panic / shutdown) DOES stamp 60 s quarantine.
+    // Contrast: Quarantine policy (panic / shutdown) DOES stamp 60 s quarantine
+    // against local allocations and local revalidation reserves (`Enforce`).
     assert_eq!(
         alloc.retire_worker_with_policy(
             0,
@@ -342,27 +344,32 @@ fn small_pool_retire_worker_policy_and_reserve_stamp_clear_19315() {
         1
     );
     assert!(
-        !alloc.reserve_flow(
-            flow(17, 42_004, 53),
-            ta,
-            0,
-            false,
-            T0 + 4_000_000_000,
-            NatHolder::Worker(0),
-        ),
-        "#16035: Quarantine retirement must hold freed small-pool port against different flows for 60 s"
+        !alloc
+            .reserve_flow_for_revalidation(
+                flow(17, 42_004, 53),
+                ta,
+                0,
+                false,
+                T0 + 4_000_000_000,
+                NatHolder::Worker(0),
+                None,
+            )
+            .is_ok(),
+        "#16035: Quarantine retirement must hold freed small-pool port against different local flows for 60 s"
     );
-    // After 60 s elapses, `reserve_flow` succeeds via lock-free
+    // After 60 s elapses, `reserve_flow_for_revalidation` succeeds via lock-free
     // `AddressOccupancy::reserve` (leaving the old `T0 + 3 s` stamp in
     // `RecycleRing::freed_at`). Retiring unstamped (`SkipForGenerationTeardown`
-    // -> `RecycleRing::push_at(..., 0)`) MUST clear that stale stamp so a check
-    // at `T0 + 4 s` (strictly `< QUARANTINE_NS` past `T0 + 3 s`) sees no
-    // lingering quarantine. FAIL-ON-REVERT: deleting `state.clear_stamp(offset)`
-    // in `RecycleRing::push_at`'s `freed_at_ns == 0` branch leaves `T0 + 3 s`
-    // stamped and fails the `T0 + 4 s` reserve below deterministically.
+    // -> `RecycleRing::push_unstamped_at(..., t_after + 1 s)`) MUST clear that
+    // expired stale stamp so a check at `T0 + 4 s` (strictly `< QUARANTINE_NS`
+    // past `T0 + 3 s`) sees no lingering quarantine.
     let t_after = T0 + 3_000_000_000 + QUARANTINE_NS;
     let fc = flow(17, 42_005, 53);
-    assert!(alloc.reserve_flow(fc, ta, 0, false, t_after, NatHolder::Worker(1)));
+    assert!(
+        alloc
+            .reserve_flow_for_revalidation(fc, ta, 0, false, t_after, NatHolder::Worker(1), None)
+            .is_ok()
+    );
     assert_eq!(
         alloc.retire_worker_with_policy(
             1,
@@ -372,15 +379,18 @@ fn small_pool_retire_worker_policy_and_reserve_stamp_clear_19315() {
         1
     );
     assert!(
-        alloc.reserve_flow(
-            fc,
-            ta,
-            0,
-            false,
-            T0 + 4_000_000_000,
-            NatHolder::Worker(1),
-        ),
-        "#19315: RecycleRing::push_at(..., 0) must clear stale quarantine stamp on unstamped free \
+        alloc
+            .reserve_flow_for_revalidation(
+                fc,
+                ta,
+                0,
+                false,
+                T0 + 4_000_000_000,
+                NatHolder::Worker(1),
+                None,
+            )
+            .is_ok(),
+        "#19315: SkipForGenerationTeardown must clear expired stale quarantine stamp on unstamped free \
          while keeping AddressOccupancy::reserve lock-free"
     );
 

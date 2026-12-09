@@ -38,8 +38,9 @@
 
 use super::{
     DeterministicV6, LiveAllocation, NatHolder, PersistentSourceKey, PortAllocator,
-    PortAllocatorLiveState, PortAllocatorShared, RetirePortQuarantine, RevalidationReserveResult,
-    TranslatedTuple, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, MAX_NAT_HOLDER_WORKERS,
+    PortAllocatorLiveState, PortAllocatorShared, ReserveQuarantinePolicy, RetirePortQuarantine,
+    RevalidationReserveResult, TranslatedTuple, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS,
+    MAX_NAT_HOLDER_WORKERS,
 };
 use crate::nat::idle_lease_sync_8121::DeterministicPortedIdentity;
 use crate::nat::source::SourceNatFlowKey;
@@ -253,13 +254,17 @@ fn apply_single_target_reserve(
     persistent_info: Option<CarryPersistentInfo>,
     now_ns: u64,
     propagation: CarryPropagation,
+    quarantine_policy: ReserveQuarantinePolicy,
 ) -> SingleTargetApply {
     let Some(&new_index) = index_map.get(&alloc.addr_index) else {
         return SingleTargetApply::NotApplicable;
     };
-    // #19314: carry propagation NEVER displaces a newer incumbent on `next`
-    // (`replace_incumbent = false`) and preserves the source lease's exact
-    // `imported` origin flag instead of tying it to `replace_incumbent`.
+    // #19314 / #18713: carry propagation NEVER displaces a newer incumbent on
+    // `next` (`replace_incumbent = false`), preserves the source lease's exact
+    // `imported` origin flag instead of tying it to `replace_incumbent`, and
+    // threads `quarantine_policy` explicitly so `#19313` revalidation keeps
+    // `Enforce` on carry targets while synced/live-re-entry paths pass
+    // `ExemptSynced`.
     let imported_lease = persistent_info.is_some_and(|p| p.imported);
     let mut is_terminal = false;
     match mode {
@@ -312,6 +317,7 @@ fn apply_single_target_reserve(
                 false,
                 false,
                 imported_lease,
+                quarantine_policy,
                 &mut previous_snapshot,
                 propagation,
                 Some(&mut is_terminal),
@@ -371,6 +377,7 @@ fn apply_single_target_reserve(
                 false,
                 false,
                 imported_lease,
+                quarantine_policy,
                 &mut previous_snapshot,
                 propagation,
                 Some(&mut is_terminal),
@@ -425,6 +432,7 @@ impl PortAllocator {
                 persistent_info,
                 now_ns,
                 CarryPropagation::Strict,
+                ReserveQuarantinePolicy::Enforce,
             ) {
                 SingleTargetApply::NotApplicable => {}
                 SingleTargetApply::Applied { needs_rollback } => {
@@ -459,6 +467,7 @@ impl PortAllocator {
         alloc: LiveAllocation,
         holder: NatHolder,
         now_ns: u64,
+        quarantine_policy: ReserveQuarantinePolicy,
     ) {
         let persistent_info = resolve_carry_persistent_info(live, alloc);
         let targets = live_carry_targets(self, live);
@@ -473,6 +482,7 @@ impl PortAllocator {
                 persistent_info,
                 now_ns,
                 CarryPropagation::BestEffort,
+                quarantine_policy,
             );
         }
     }
@@ -505,6 +515,7 @@ impl PortAllocator {
                     persistent_info,
                     now_ns,
                     CarryPropagation::BestEffort,
+                    ReserveQuarantinePolicy::ExemptSynced,
                 );
             } else {
                 for worker in 0..MAX_NAT_HOLDER_WORKERS {
@@ -521,6 +532,7 @@ impl PortAllocator {
                         persistent_info,
                         now_ns,
                         CarryPropagation::BestEffort,
+                        ReserveQuarantinePolicy::ExemptSynced,
                     );
                 }
             }

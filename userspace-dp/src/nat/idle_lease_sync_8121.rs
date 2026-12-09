@@ -721,10 +721,17 @@ impl PortAllocator {
             return IdleLeaseImport::SkippedIdentityBusy;
         }
         if !rec.address_only {
-            // Module note 4: take the occupancy bit BEFORE installing, and
-            // refuse rather than install a lease over an identity someone else
-            // holds.
-            match self.try_claim_translated_port(addr_index, rec.translated_port) {
+            // Module note 4 / #18713: take the occupancy bit BEFORE installing,
+            // clearing any expired or matching-protocol local quarantine stamp
+            // (primary already enforced quarantine before minting) while
+            // preserving unrelated unexpired holds, and refuse if a live owner
+            // already holds the bit.
+            match self.try_claim_translated_port_for_idle_import(
+                addr_index,
+                rec.translated_port,
+                rec.protocol,
+                now_ns,
+            ) {
                 None => return IdleLeaseImport::SkippedUnknownAddress,
                 Some(false) => return IdleLeaseImport::SkippedPortBusy,
                 Some(true) => {}

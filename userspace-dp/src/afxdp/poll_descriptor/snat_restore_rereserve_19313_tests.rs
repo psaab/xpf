@@ -1352,12 +1352,14 @@ fn snat_remove_then_restore_multi_worker_holders_and_ha_release_parity_19313() {
     let gen1_rules =
         parse_source_nat_rules_with_previous(&[snap.clone()], None, &counters, NOW_GEN1);
     let gen1 = snat_forwarding_with_rules(gen1_rules);
-    let key_a = tcp_v4_key(
+    let mut key_a = tcp_v4_key(
         Ipv4Addr::new(10, 0, 1, 51),
         45000,
         Ipv4Addr::new(198, 51, 100, 9),
         80,
     );
+    // #18713: UDP exercises post-release small-pool quarantine on CheckOnly below.
+    key_a.protocol = libc::IPPROTO_UDP as u8;
     let SourceNatLookup::Matched(nat_a) = allocate_pool_flow(&gen1, &key_a, NOW_GEN1, 0) else {
         panic!("expected gen1 allocation");
     };
@@ -1549,12 +1551,13 @@ fn snat_remove_then_restore_multi_worker_holders_and_ha_release_parity_19313() {
         1,
         "worker 1 expiry must keep port {port_a} reserved while worker 0 still holds it"
     );
-    let key_b = tcp_v4_key(
+    let mut key_b = tcp_v4_key(
         Ipv4Addr::new(10, 0, 1, 52),
         45001,
         Ipv4Addr::new(198, 51, 100, 9),
         80,
     );
+    key_b.protocol = libc::IPPROTO_UDP as u8;
     let SourceNatLookup::Matched(nat_b) = allocate_pool_flow(&gen3, &key_b, NOW_GEN3, 0) else {
         panic!("expected gen3 allocation for flow B");
     };
@@ -1637,12 +1640,13 @@ fn snat_remove_then_restore_multi_worker_holders_and_ha_release_parity_19313() {
         "racing shared_companion hit after quarantine must remain read-only (zero leaked holders==0 record)"
     );
     // And once Flow C claims `port_a` (past quarantine), Worker 2's CheckOnly hit MUST fail closed!
-    let key_c = tcp_v4_key(
+    let mut key_c = tcp_v4_key(
         Ipv4Addr::new(10, 0, 1, 53),
         45002,
         Ipv4Addr::new(198, 51, 100, 9),
         80,
     );
+    key_c.protocol = libc::IPPROTO_UDP as u8;
     let SourceNatLookup::Matched(nat_c) =
         allocate_pool_flow(&gen3, &key_c, now_post_quarantine, 0)
     else {

@@ -242,6 +242,11 @@ mod tests_16011;
 #[cfg(test)]
 #[path = "tests_16035.rs"]
 mod tests_16035;
+// #18713: small-pool hold HA standby exemption, TCP exemption, per-remote
+// keying, and 256 per-address threshold boundaries.
+#[cfg(test)]
+#[path = "tests_small_pool_hold_18713.rs"]
+mod tests_small_pool_hold_18713;
 // #19245: large pools retain zero recycle-ring tokens and free in O(1).
 #[cfg(test)]
 #[path = "tests_19245.rs"]
