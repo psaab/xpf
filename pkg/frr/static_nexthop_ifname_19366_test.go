@@ -1,6 +1,7 @@
 package frr
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -664,5 +665,345 @@ func TestQNHMetricNextHopPrefixListSpellingInvariant19366(t *testing.T) {
 	}
 	if sr.nextHopList != dr.nextHopList {
 		t.Fatalf("nextHopList differs across slash/dash spellings: %q vs %q", sr.nextHopList, dr.nextHopList)
+	}
+}
+
+// TestDashSpelledDeclaredDottedPrecedence19366 pins exact authored-key
+// resolution without the legacy baseNoZero heuristic (#19366 review fold):
+//   - ge-0-0-5.100 alongside ge-0/0/5 (unit 100 vlan-id 50) -> ge-0-0-5.100
+//   - ge-0-0-5.0 alongside structural RETH ge-0/0/5 -> ge-0/0/2 -> ge-0-0-5.0
+//   - gr-0-0-0.1 alongside gr-0/0/0 unit 1 GRE (gr-0-0-0u1) -> gr-0-0-0.1
+//   - ge-0-0-9.0 referencing declared dotted structural RETH ge-0/0/9.0 -> ge-0/0/2
+//     resolves to ge-0-0-2 across wired-rethMap, nil-rethMap, nil-resolver, and
+//     inferred IPv6 paths (including VLAN suffix ge-0-0-9.0.50 -> ge-0-0-2.50).
+//   - unknown unit fallback ge-0/0/1.999 -> ge-0-0-1.999.
+func TestDashSpelledDeclaredDottedPrecedence19366(t *testing.T) {
+	cfg := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"ge-0/0/1": {
+					Name: "ge-0/0/1",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0},
+					},
+				},
+				"ge-0/0/2": {
+					Name:            "ge-0/0/2",
+					RedundantParent: "ge-0/0/5",
+				},
+				"ge-0/0/3": {
+					Name:            "ge-0/0/3",
+					RedundantParent: "ge-0/0/9.0",
+				},
+				"ge-0/0/5": {
+					Name: "ge-0/0/5",
+					Units: map[int]*config.InterfaceUnit{
+						0:   {Number: 0},
+						100: {Number: 100, VlanID: 50},
+					},
+				},
+				"ge-0/0/5.0": {
+					Name: "ge-0/0/5.0",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0},
+					},
+				},
+				"ge-0/0/5.100": {
+					Name: "ge-0/0/5.100",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0},
+					},
+				},
+				"gr-0/0/0": {
+					Name: "gr-0/0/0",
+					Units: map[int]*config.InterfaceUnit{
+						1: {Number: 1, Tunnel: &config.TunnelConfig{Name: "gr-0-0-0u1", Mode: "gre"}},
+					},
+				},
+				"gr-0/0/0.1": {
+					Name: "gr-0/0/0.1",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0},
+					},
+				},
+				"ge-0/0/9.0": {
+					Name: "ge-0/0/9.0",
+					Units: map[int]*config.InterfaceUnit{
+						0:  {Number: 0},
+						50: {Number: 50, VlanID: 50},
+					},
+				},
+			},
+		},
+	}
+	declared := DeclaredNetdevsForConfig(cfg, nil)
+	rethMap := cfg.RethToPhysical()
+	m := New()
+
+	cases := []struct {
+		name     string
+		iface    string
+		rethMap  map[string]string
+		resolver func(string) string
+		inferred bool
+		want     string
+	}{
+		{
+			name:     "dash-spelled ge-0-0-5.100 alongside unit 100 vlan-id 50 stays ge-0-0-5.100",
+			iface:    "ge-0-0-5.100",
+			rethMap:  rethMap,
+			resolver: cfg.ResolveKernelIfName,
+			want:     "ge-0-0-5.100",
+		},
+		{
+			name:     "dash-spelled ge-0-0-5.0 alongside structural RETH ge-0/0/5 stays ge-0-0-5.0",
+			iface:    "ge-0-0-5.0",
+			rethMap:  rethMap,
+			resolver: cfg.ResolveKernelIfName,
+			want:     "ge-0-0-5.0",
+		},
+		{
+			name:     "dash-spelled gr-0-0-0.1 alongside GRE unit 1 stays gr-0-0-0.1",
+			iface:    "gr-0-0-0.1",
+			rethMap:  rethMap,
+			resolver: cfg.ResolveKernelIfName,
+			want:     "gr-0-0-0.1",
+		},
+		{
+			name:     "dash-spelled declared dotted structural RETH ge-0-0-9.0 with rethMap",
+			iface:    "ge-0-0-9.0",
+			rethMap:  rethMap,
+			resolver: cfg.ResolveKernelIfName,
+			want:     "ge-0-0-3",
+		},
+		{
+			name:     "dash-spelled declared dotted structural RETH ge-0-0-9.0 with nil rethMap",
+			iface:    "ge-0-0-9.0",
+			rethMap:  nil,
+			resolver: cfg.ResolveKernelIfName,
+			want:     "ge-0-0-3",
+		},
+		{
+			name:     "dash-spelled declared dotted structural RETH ge-0-0-9.0 with nil resolver",
+			iface:    "ge-0-0-9.0",
+			rethMap:  rethMap,
+			resolver: nil,
+			want:     "ge-0-0-3",
+		},
+		{
+			name:     "slash-spelled declared dotted structural RETH ge-0/0/9.0 with nil resolver",
+			iface:    "ge-0/0/9.0",
+			rethMap:  rethMap,
+			resolver: nil,
+			want:     "ge-0-0-3",
+		},
+		{
+			name:     "inferred VLAN on dash-spelled declared dotted structural RETH ge-0-0-9.0.50",
+			iface:    "ge-0-0-9.0.50",
+			rethMap:  rethMap,
+			resolver: cfg.ResolveKernelIfName,
+			inferred: true,
+			want:     "ge-0-0-3.50",
+		},
+		{
+			name:     "unknown unit fallback ge-0/0/1.999 -> ge-0-0-1.999",
+			iface:    "ge-0/0/1.999",
+			rethMap:  rethMap,
+			resolver: cfg.ResolveKernelIfName,
+			want:     "ge-0-0-1.999",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.inferred {
+				sr := &config.StaticRoute{
+					Destination: "2001:db8:99::/48",
+					NextHops:    []config.NextHopEntry{{Address: "fe80::1"}},
+				}
+				nhIfaces := map[string]map[string]string{"": {"fe80::1": tc.iface}}
+				got := m.generateStaticRouteInTable(sr, "", 0, tc.rethMap, nhIfaces, declared, tc.resolver)
+				want := "ipv6 route 2001:db8:99::/48 fe80::1 " + tc.want + " 5\n"
+				if got != want {
+					t.Fatalf("inferred render(%q) = %q, want %q", tc.iface, got, want)
+				}
+				return
+			}
+			sr := &config.StaticRoute{
+				Destination: "10.99.0.0/16",
+				NextHops:    []config.NextHopEntry{{Address: "10.0.0.1", Interface: tc.iface}},
+			}
+			got := m.generateStaticRouteInTable(sr, "", 0, tc.rethMap, nil, declared, tc.resolver)
+			want := "ip route 10.99.0.0/16 10.0.0.1 " + tc.want + " 5\n"
+			if got != want {
+				t.Fatalf("render(%q) = %q, want %q", tc.iface, got, want)
+			}
+		})
+	}
+}
+
+// TestDualMemberClusterRethNode0AndNode1StaticNextHop19366 verifies that a
+// dual-member cluster RETH (ge-0/0/2 on node 0, ge-7/0/2 on node 1) resolves
+// static next-hops consistently across buildManagedSection, RenderStaticLines
+// (#19050), and buildQNHMetricSet11447 on BOTH NodeID=0 and NodeID=1, while
+// keeping #19083 cluster static NHT coverage intact with wired IfNameResolver.
+func TestDualMemberClusterRethNode0AndNode1StaticNextHop19366(t *testing.T) {
+	compileForNode := func(nodeID int) *config.Config {
+		tree := &config.ConfigTree{}
+		for _, l := range []string{
+			"set chassis cluster cluster-id 1",
+			"set chassis cluster authentication-key test-cluster-psk-19366-ha",
+			"set chassis cluster reth-count 2",
+			"set chassis cluster no-private-rg-election",
+			"set chassis cluster redundancy-group 1 node 0 priority 200",
+			"set chassis cluster redundancy-group 1 node 1 priority 100",
+			"set interfaces ge-0/0/2 gigether-options redundant-parent reth0",
+			"set interfaces ge-7/0/2 gigether-options redundant-parent reth0",
+			"set interfaces reth0 redundant-ether-options redundancy-group 1",
+			"set interfaces reth0 vlan-tagging",
+			"set interfaces reth0 unit 0 family inet address 10.2.0.1/24",
+			"set interfaces reth0 unit 100 vlan-id 50 family inet address 10.52.0.1/24",
+		} {
+			path, err := config.ParseSetCommand(l)
+			if err != nil {
+				t.Fatalf("parse %q: %v", l, err)
+			}
+			tree.SetPath(path)
+		}
+		cfg, err := config.CompileConfig(tree)
+		if err != nil {
+			t.Fatalf("CompileConfig: %v", err)
+		}
+		cfg.Chassis.Cluster.NodeID = nodeID
+		return cfg
+	}
+
+	m := New()
+	for _, tc := range []struct {
+		nodeID   int
+		wantBase string
+		wantVLAN string
+	}{
+		{nodeID: 0, wantBase: "ge-0-0-2", wantVLAN: "ge-0-0-2.50"},
+		{nodeID: 1, wantBase: "ge-7-0-2", wantVLAN: "ge-7-0-2.50"},
+	} {
+		t.Run(fmt.Sprintf("node%d", tc.nodeID), func(t *testing.T) {
+			cfg := compileForNode(tc.nodeID)
+			fc := &FullConfig{
+				ClusterMode:     true,
+				RethMap:         cfg.RethToPhysical(),
+				DeclaredNetdevs: DeclaredNetdevsForConfig(cfg, nil),
+				IfNameResolver:  cfg.ResolveKernelIfName,
+				StaticRoutes: []*config.StaticRoute{
+					// Unqualified gateway-only route stays covered by #19083 NHT map.
+					{
+						Destination: "198.51.100.0/24",
+						NextHops:    []config.NextHopEntry{{Address: "10.2.0.254"}},
+					},
+					{
+						Destination: "10.80.0.0/16",
+						NextHops:    []config.NextHopEntry{{Address: "10.2.0.254", Interface: "reth0.0"}},
+					},
+					{
+						Destination: "10.81.0.0/16",
+						NextHops: []config.NextHopEntry{{
+							Address: "10.52.0.254", Interface: "reth0.100",
+							Preference: 20, HasPreference: true, Metric: 35, HasMetric: true,
+						}},
+					},
+				},
+			}
+
+			section := m.buildManagedSection(fc)
+			wantNHT := "ip route 198.51.100.0/24 10.2.0.254 5"
+			wantBaseLine := fmt.Sprintf("ip route 10.80.0.0/16 10.2.0.254 %s 5", tc.wantBase)
+			wantVLANLine := fmt.Sprintf("ip route 10.81.0.0/16 10.52.0.254 %s 20", tc.wantVLAN)
+			for _, want := range []string{
+				wantNHT + "\n",
+				wantBaseLine + "\n",
+				wantVLANLine + "\n",
+				" match interface " + tc.wantVLAN + "\n",
+				"ip nht static route-map xpf-static-nht-xpf-redist\n",
+				"ipv6 nht static route-map xpf-static-nht-xpf-redist\n",
+			} {
+				if !strings.Contains(section, want) {
+					t.Errorf("node %d buildManagedSection missing %q:\n%s", tc.nodeID, want, section)
+				}
+			}
+
+			fastLines := m.RenderStaticLines(fc)
+			wantFast := []string{wantNHT, wantBaseLine, wantVLANLine}
+			if len(fastLines) != len(wantFast) {
+				t.Fatalf("node %d RenderStaticLines = %v, want %v", tc.nodeID, fastLines, wantFast)
+			}
+			for i := range wantFast {
+				if fastLines[i] != wantFast[i] {
+					t.Errorf("node %d RenderStaticLines[%d] = %q, want %q", tc.nodeID, i, fastLines[i], wantFast[i])
+				}
+			}
+
+			qnh := buildQNHMetricSet11447(fc, nil)
+			if qnh == nil || qnh.global == nil || len(qnh.global.routes) != 1 {
+				t.Fatalf("node %d unexpected QNH metric set: %+v", tc.nodeID, qnh)
+			}
+			if qnh.global.routes[0].interfaceName != tc.wantVLAN {
+				t.Errorf("node %d QNH interfaceName = %q, want %q", tc.nodeID, qnh.global.routes[0].interfaceName, tc.wantVLAN)
+			}
+		})
+	}
+}
+
+// TestIfNameResolverMemoizedPerRender19366 pins that buildManagedSection,
+// RenderStaticLines (#19050 HA fast-install), and buildQNHMetricSet11447 each
+// memoize fc.IfNameResolver per render so repeated next-hop interfaces invoke
+// the underlying resolver only once per unique ref instead of O(routes).
+func TestIfNameResolverMemoizedPerRender19366(t *testing.T) {
+	cfg := compileStaticNextHopIfNameConfig19366(t)
+	routes := make([]*config.StaticRoute, 0, 50)
+	for i := 0; i < 50; i++ {
+		routes = append(routes, &config.StaticRoute{
+			Destination: fmt.Sprintf("10.200.%d.0/24", i),
+			NextHops: []config.NextHopEntry{{
+				Address: "10.50.0.254", Interface: "ge-0/0/1.100",
+				Preference: 20, HasPreference: true, Metric: 10, HasMetric: true,
+			}},
+		})
+	}
+	makeFC := func(calls *int) *FullConfig {
+		return &FullConfig{
+			RethMap:         cfg.RethToPhysical(),
+			DeclaredNetdevs: DeclaredNetdevsForConfig(cfg, nil),
+			IfNameResolver: func(ref string) string {
+				*calls++
+				return cfg.ResolveKernelIfName(ref)
+			},
+			StaticRoutes: routes,
+		}
+	}
+
+	m := New()
+
+	var fastCalls int
+	if got := m.RenderStaticLines(makeFC(&fastCalls)); len(got) != 50 {
+		t.Fatalf("RenderStaticLines returned %d lines, want 50", len(got))
+	}
+	if fastCalls != 1 {
+		t.Errorf("RenderStaticLines invoked IfNameResolver %d times for 50 identical refs, want 1", fastCalls)
+	}
+
+	var qnhCalls int
+	if got := buildQNHMetricSet11447(makeFC(&qnhCalls), nil); got == nil || got.global == nil || len(got.global.routes) != 50 {
+		t.Fatalf("buildQNHMetricSet11447 returned unexpected set: %+v", got)
+	}
+	if qnhCalls != 1 {
+		t.Errorf("buildQNHMetricSet11447 invoked IfNameResolver %d times for 50 identical refs, want 1", qnhCalls)
+	}
+
+	// buildManagedSection invokes both the static-route pass and QNH pass;
+	// each pass memoizes independently, so at most 2 calls (not 100).
+	var sectionCalls int
+	_ = m.buildManagedSection(makeFC(&sectionCalls))
+	if sectionCalls > 2 {
+		t.Errorf("buildManagedSection invoked IfNameResolver %d times for 50 identical refs, want <= 2", sectionCalls)
 	}
 }

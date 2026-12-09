@@ -126,12 +126,16 @@ func (idx *staticNextHopInterfaceIndex19366) resolve(ref string) string {
 		if idx.names[declaredKey] {
 			return declaredKey
 		}
-		if _, isReth := idx.cfg.ResolveRethBase(declaredKey); !isReth {
-			if target, live := idx.liveTarget(ref); live {
+		if phys, isReth := idx.cfg.ResolveRethBase(declaredKey); isReth {
+			if target, live := idx.liveTarget(config.LinuxIfName(phys)); live {
 				return target
 			}
 			return ref
 		}
+		if target, live := idx.liveTarget(ref); live {
+			return target
+		}
+		return ref
 	}
 	if !idx.tunnelNamesReady {
 		idx.tunnelNames = idx.cfg.TunnelNameMap()

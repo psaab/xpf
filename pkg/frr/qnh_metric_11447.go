@@ -245,11 +245,12 @@ func buildQNHMetricSet11447(fc *FullConfig, po *config.PolicyOptionsConfig) *qnh
 	if !hasCandidates {
 		return nil
 	}
-	// #19366: reuse the static-route interface resolver so `match interface`
-	// clauses in QNH redistribution route-maps always name the exact same
-	// kernel device as the rendered static route.
+	// #19366: reuse the static-route interface resolver (memoized per render)
+	// so `match interface` clauses in QNH redistribution route-maps always name
+	// the exact same kernel device as the rendered static route.
+	ifNameResolver := memoizeIfNameResolver19366(fc.IfNameResolver)
 	resolveIfName := func(ref string) string {
-		return resolveStaticNextHopIfName(ref, false, fc.IfNameResolver, fc.DeclaredNetdevs, fc.RethMap)
+		return resolveStaticNextHopIfName(ref, false, ifNameResolver, fc.DeclaredNetdevs, fc.RethMap)
 	}
 	set := &qnhMetricSet11447{
 		global:    buildQNHMetricScope11447("global", resolveIfName, fc.StaticRoutes, fc.Inet6StaticRoutes),

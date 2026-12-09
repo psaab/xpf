@@ -410,14 +410,98 @@ func dhcpClasslessCoveredByStatic(fc *FullConfig, dr DHCPRoute) string {
 	return ""
 }
 
+// memoizeIfNameResolver19366 caches per-render results of fc.IfNameResolver
+// (Config.ResolveKernelIfName) so static-route rendering and #19050 HA fast
+// install do not rebuild Config.TunnelNameMap() once per route next-hop.
+// Nil input returns nil to preserve nil-resolver fallback semantics.
+func memoizeIfNameResolver19366(resolver func(string) string) func(string) string {
+	if resolver == nil {
+		return nil
+	}
+	cache := make(map[string]string)
+	return func(ref string) string {
+		if resolved, ok := cache[ref]; ok {
+			return resolved
+		}
+		resolved := resolver(ref)
+		cache[ref] = resolved
+		return resolved
+	}
+}
+
+// declaredAuthoredKey returns the authored config key in declaredNetdevs that
+// corresponds to (ifName, dev). When ifName != dev, ifName itself is already
+// the authored key (e.g. "ge-0/0/5.0" -> "ge-0-0-5.0"). When ifName == dev
+// (dash-spelled ref such as "ge-0-0-5.0"), it looks for a non-identical
+// authored key in declaredNetdevs mapping to dev (e.g. "ge-0/0/5.0") so
+// Config.ResolveKernelIfName hits the exact c.Interfaces.Interfaces[k] arm
+// instead of falling through to unit parsing on the undotted base.
+func declaredAuthoredKey(ifName, dev string, declaredNetdevs map[string]string) string {
+	if ifName != dev {
+		return ifName
+	}
+	best := ""
+	for k, v := range declaredNetdevs {
+		if v == dev && k != dev {
+			if best == "" || k < best {
+				best = k
+			}
+		}
+	}
+	if best != "" {
+		return best
+	}
+	return ifName
+}
+
+// lookupRethMapEntry looks up an exact RETH mapping for key in rethMap without
+// splitting on ".". It checks rethMap[key], any authored/Linux spelling
+// paired in declaredNetdevs, and finally any rethMap key whose LinuxIfName
+// equals key (deterministic lexicographical tie-break) so slash-keyed RETH
+// entries like "ge-0/0/9.0" match dash-spelled references like "ge-0-0-9.0".
+func lookupRethMapEntry(key string, rethMap, declaredNetdevs map[string]string) (string, bool) {
+	if len(rethMap) == 0 || key == "" {
+		return "", false
+	}
+	if phys, ok := rethMap[key]; ok {
+		return phys, true
+	}
+	if dev, ok := declaredNetdevs[key]; ok && dev != "" {
+		if dev != key {
+			if phys, ok := rethMap[dev]; ok {
+				return phys, true
+			}
+		}
+		if authored := declaredAuthoredKey(key, dev, declaredNetdevs); authored != "" && authored != key {
+			if phys, ok := rethMap[authored]; ok {
+				return phys, true
+			}
+		}
+	}
+	var bestKey, bestPhys string
+	for k, phys := range rethMap {
+		if config.LinuxIfName(k) == key {
+			if bestKey == "" || k < bestKey {
+				bestKey = k
+				bestPhys = phys
+			}
+		}
+	}
+	if bestKey != "" {
+		return bestPhys, true
+	}
+	return "", false
+}
+
 // applyStaticRethMap translates a RETH prefix in a static-route interface
 // operand (e.g. "reth0" or "reth0.50") to its local physical member name
 // (e.g. "ge-0-0-2" or "ge-0-0-2.50") while honoring exact-declared dotted
 // interfaces (#8994/#19437).
 //
 // Precedence:
-//  1. Exact match in rethMap (covers bare RETHs like `reth0` / `bond0` and
-//     declared dotted structural RETH owners like `bond0.0`).
+//  1. Exact match in rethMap (raw or Linux-spelled; covers bare RETHs like
+//     `reth0` / `bond0` and declared dotted structural RETH owners like
+//     `bond0.0` or `ge-0/0/9.0`).
 //  2. If ifName is dotted and itself or any longer dotted prefix (e.g.
 //     `bond0.0` in `bond0.0.50`) is present in declaredNetdevs, do NOT split
 //     on the first dot to match a shorter RETH base (`bond0`): if that longest
@@ -428,7 +512,7 @@ func applyStaticRethMap(ifName string, rethMap, declaredNetdevs map[string]strin
 	if len(rethMap) == 0 || ifName == "" {
 		return ifName
 	}
-	if phys, ok := rethMap[ifName]; ok {
+	if phys, ok := lookupRethMapEntry(ifName, rethMap, declaredNetdevs); ok {
 		return config.LinuxIfName(phys)
 	}
 	if strings.Contains(ifName, ".") && len(declaredNetdevs) > 0 {
@@ -444,7 +528,7 @@ func applyStaticRethMap(ifName string, rethMap, declaredNetdevs map[string]strin
 				break
 			}
 			if _, ok := declaredNetdevs[prefix]; ok {
-				if phys, isReth := rethMap[prefix]; isReth {
+				if phys, isReth := lookupRethMapEntry(prefix, rethMap, declaredNetdevs); isReth {
 					return config.LinuxIfName(phys) + ifName[i:]
 				}
 				return ifName
@@ -452,7 +536,7 @@ func applyStaticRethMap(ifName string, rethMap, declaredNetdevs map[string]strin
 		}
 	}
 	parts := strings.SplitN(ifName, ".", 2)
-	if phys, ok := rethMap[parts[0]]; ok {
+	if phys, ok := lookupRethMapEntry(parts[0], rethMap, declaredNetdevs); ok {
 		phys = config.LinuxIfName(phys)
 		if len(parts) == 2 {
 			return phys + "." + parts[1]
@@ -492,23 +576,18 @@ func resolveStaticNextHopIfName(
 		// #9821/#9942: a dotted declared netdev or resolver-owned secure-tunnel
 		// entry in declaredNetdevs (including dash-spelled aliases such as
 		// `ge-0-0-5.0` alongside `ge-0/0/5`) takes precedence before unit
-		// parsing. Check exact rethMap keys (never splitting dev on ".") so a
-		// declared dotted interface (`bond0.0`) whose prefix matches a RETH
-		// base (`bond0`) is preserved, while a declared dotted structural RETH
-		// owner (`bond0.0 -> ge-0/0/2`, #19437) resolves to its physical member
-		// even when rethMap is nil (standalone CLI apply).
+		// parsing. Resolve via the authored key in declaredNetdevs so both
+		// exact rethMap probes and Config.ResolveKernelIfName hit the exact
+		// declared stanza (`c.Interfaces.Interfaces[authoredKey]`) first,
+		// preserving declared dotted non-RETH interfaces while resolving
+		// declared dotted structural RETH owners (`bond1.0`, `ge-0/0/9.0`,
+		// #19437) even when rethMap is nil (standalone CLI apply).
 		if dev, ok := declaredNetdevs[ifName]; ok && strings.Contains(dev, ".") {
-			if phys, isReth := rethMap[dev]; isReth {
+			authoredKey := declaredAuthoredKey(ifName, dev, declaredNetdevs)
+			if phys, isReth := lookupRethMapEntry(authoredKey, rethMap, declaredNetdevs); isReth {
 				return config.LinuxIfName(phys)
 			}
-			if phys, isReth := rethMap[ifName]; isReth {
-				return config.LinuxIfName(phys)
-			}
-			baseNoZero := strings.TrimSuffix(dev, ".0")
-			if resolved := ifNameResolver(ifName); resolved != "" &&
-				resolved != dev &&
-				resolved != baseNoZero &&
-				!strings.HasPrefix(resolved, baseNoZero+".") {
+			if resolved := ifNameResolver(authoredKey); resolved != "" {
 				return config.LinuxIfName(resolved)
 			}
 			return config.LinuxIfName(dev)
@@ -534,7 +613,12 @@ func resolveStaticNextHopIfName(
 	}
 
 	// Nil-resolver fallback (direct unit tests) or already VLAN-resolved
-	// inferred IPv6 next-hop interface.
+	// inferred IPv6 next-hop interface. Check exact RETH ownership first so
+	// slash-keyed declared dotted structural RETHs (`ge-0/0/9.0`) resolve
+	// before dev normalization or `.0` stripping.
+	if phys, isReth := lookupRethMapEntry(ifName, rethMap, declaredNetdevs); isReth {
+		return config.LinuxIfName(phys)
+	}
 	if dev, ok := declaredNetdevs[ifName]; ok {
 		ifName = dev
 	} else if strings.HasSuffix(ifName, ".0") {

@@ -285,3 +285,103 @@ func TestStaticNextHopIfNameOverlapAndMeaningParity19366(t *testing.T) {
 		t.Errorf("10.150.0.0/16 MTU = %d, want 1400 (propagated from suppressed ge-0-0-1.50 learned route)", mtuByDest["10.150.0.0/16"])
 	}
 }
+
+// TestStaticNextHopIfNameVRFAndDashDottedReth19366 pins two edge cases from
+// #19366 hostile review:
+//  1. VRF routing-instance static routes resolve cross-spelled Junos unit
+//     next-hop interfaces (`ge-0-0-1.100` -> `ge-0/0/1.100` / `ge-0-0-1.50`)
+//     into the VRF's table snapshot identically to the default table.
+//  2. Dash-spelled reference to a slash-named declared dotted structural RETH
+//     (`ge-0-0-9.0` -> declared `ge-0/0/9.0` with member `ge-0/0/3`) resolves
+//     directly to the live physical member snapshot row (`ge-0/0/3`) without
+//     falling through to unit-parsing `ge-0-0-9`, while declared dotted
+//     non-RETH `ge-0-0-5.100` alongside `ge-0/0/5 unit 100 vlan-id 50` stays
+//     on `ge-0/0/5.100` matching FRR.
+func TestStaticNextHopIfNameVRFAndDashDottedReth19366(t *testing.T) {
+	tree := &config.ConfigTree{}
+	for _, l := range []string{
+		"set interfaces ge-0/0/1 vlan-tagging",
+		"set interfaces ge-0/0/1 unit 100 vlan-id 50 family inet address 10.50.0.1/24",
+		"set routing-instances tenant-vrf instance-type virtual-router",
+		"set routing-instances tenant-vrf interface ge-0/0/1.100",
+		"set routing-instances tenant-vrf routing-options static route 10.220.0.0/16 next-hop 10.50.0.254 interface ge-0-0-1.100",
+	} {
+		path, err := config.ParseSetCommand(l)
+		if err != nil {
+			t.Fatalf("parse %q: %v", l, err)
+		}
+		tree.SetPath(path)
+	}
+	cfg, err := config.CompileConfig(tree)
+	if err != nil {
+		t.Fatalf("CompileConfig: %v", err)
+	}
+	// Add declared dotted structural RETH ge-0/0/9.0 -> ge-0/0/3 and declared
+	// dotted non-RETH ge-0/0/5.100 alongside ge-0/0/5 unit 100 vlan-id 50.
+	cfg.Interfaces.Interfaces["ge-0/0/3"] = &config.InterfaceConfig{
+		Name:            "ge-0/0/3",
+		RedundantParent: "ge-0/0/9.0",
+	}
+	cfg.Interfaces.Interfaces["ge-0/0/9.0"] = &config.InterfaceConfig{
+		Name:  "ge-0/0/9.0",
+		Units: map[int]*config.InterfaceUnit{0: {Number: 0}},
+	}
+	cfg.Interfaces.Interfaces["ge-0/0/5"] = &config.InterfaceConfig{
+		Name:  "ge-0/0/5",
+		Units: map[int]*config.InterfaceUnit{100: {Number: 100, VlanID: 50}},
+	}
+	cfg.Interfaces.Interfaces["ge-0/0/5.100"] = &config.InterfaceConfig{
+		Name:  "ge-0/0/5.100",
+		Units: map[int]*config.InterfaceUnit{0: {Number: 0}},
+	}
+	cfg.RoutingOptions.StaticRoutes = append(cfg.RoutingOptions.StaticRoutes,
+		&config.StaticRoute{
+			Destination: "10.221.0.0/16",
+			NextHops:    []config.NextHopEntry{{Address: "10.9.0.254", Interface: "ge-0-0-9.0"}},
+		},
+		&config.StaticRoute{
+			Destination: "10.222.0.0/16",
+			NextHops:    []config.NextHopEntry{{Address: "10.5.0.254", Interface: "ge-0-0-5.100"}},
+		},
+	)
+
+	interfaces := []InterfaceSnapshot{
+		{Name: "ge-0/0/1", LinuxName: "ge-0-0-1", Ifindex: 10},
+		{Name: "ge-0/0/1.100", IsUnit: true, LinuxName: "ge-0-0-1.50", Ifindex: 11},
+		// Only physical member ge-0/0/3 is live (ge-0/0/9.0 is not a snapshot Name).
+		{Name: "ge-0/0/3", LinuxName: "ge-0-0-3", Ifindex: 13},
+		{Name: "ge-0/0/5.100", LinuxName: "ge-0-0-5.100", Ifindex: 15},
+	}
+
+	routes, _, err := buildRouteSnapshots(cfg, interfaces, nil)
+	if err != nil {
+		t.Fatalf("buildRouteSnapshots: %v", err)
+	}
+
+	type routeKey struct {
+		table string
+		dest  string
+	}
+	byKey := make(map[routeKey]RouteSnapshot, len(routes))
+	for _, r := range routes {
+		byKey[routeKey{r.Table, r.Destination}] = r
+	}
+
+	for _, tc := range []struct {
+		table  string
+		dest   string
+		wantNH string
+	}{
+		{"tenant-vrf.inet.0", "10.220.0.0/16", "10.50.0.254@ge-0/0/1.100"},
+		{"inet.0", "10.221.0.0/16", "10.9.0.254@ge-0/0/3"},
+		{"inet.0", "10.222.0.0/16", "10.5.0.254@ge-0/0/5.100"},
+	} {
+		got, ok := byKey[routeKey{tc.table, tc.dest}]
+		if !ok {
+			t.Fatalf("missing route snapshot for (%s, %s); have %v", tc.table, tc.dest, byKey)
+		}
+		if len(got.NextHops) != 1 || got.NextHops[0] != tc.wantNH {
+			t.Errorf("route (%s, %s) NextHops = %v, want [%s]", tc.table, tc.dest, got.NextHops, tc.wantNH)
+		}
+	}
+}
