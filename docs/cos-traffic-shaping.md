@@ -1236,9 +1236,12 @@ Important current behavior:
   Junos applies an interface `filter output` AFTER NAT, so a filter term
   matching source/destination address or port sees the TRANSLATED
   (SNAT/DNAT) values, and a NAT64 flow is matched by the EGRESS-family
-  output filter. Forwarding-class selection, DSCP rewrite, counters,
-  `then log`, and terminal accept/discard on the output filter are all
-  driven by the on-wire tuple, not the pre-NAT ingress tuple
+  output filter. Forwarding-class selection, DSCP rewrite (including
+  three-color-policer DSCP remarks), counters, `then log`, and terminal
+  accept/discard on the output filter are all driven by the on-wire tuple, not
+  the pre-NAT ingress tuple — including for flowless transit packets (non-first
+  IPv4/IPv6 fragments, non-query ICMP/ICMPv6 errors, short-declared TCP/UDP)
+  via L3-only terms while port-bearing terms fail closed (#19309)
 - when the output filter sets no forwarding-class, queue selection falls back to
   the forwarding-class the current **ingress interface input filter** assigned
   (whether or not a counter/log-only output filter is also attached)

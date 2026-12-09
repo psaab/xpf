@@ -817,13 +817,18 @@ sync.
     ports forced to 0) and evaluates the output filter through the SAME entry
     point the flow-keyed path uses (`interface_output_filter_needs_tx_eval` +
     `evaluate_filter_ref_tx_selection_{,runtime_}counted`), collapsing
-    `drop`/`reject`/`filter_log` identically. Ports are 0, so a port-BEARING
-    output term never matches a fragment (no spurious drop — the #2357/#3290
-    guarantee is preserved); only an L3-only term
-    (`source-address`/`destination-address`/`protocol`/bare `then`) takes
-    effect, and with no matching term the packet still egresses (pass-through
-    unchanged). Queue / DSCP-rewrite selection is untouched — this gate ADDS
-    enforcement only. A flowless `then reject` is a SILENT drop (the fragment
+    `drop`/`reject`/`filter_log` identically. Ports are marked unknown
+    (`ports_unknown = true`, #7992/#9894/#19309), so a port-BEARING output
+    term (positive or `-except`) never matches a flowless packet (no spurious
+    drop or misclassification — the #2357/#3290 guarantee is preserved); only
+    an L3-only term (`source-address`/`destination-address`/`protocol`/`dscp`/
+    bare `then`) takes effect, and with no matching term the packet still
+    egresses (pass-through unchanged). Since #19309, both the live and cached
+    flowless arms also consume `output_result.forwarding_class` and
+    `output_result.dscp_rewrite` (including metered three-color-policer DSCP
+    remarks) with output-overriding-input precedence, bringing flowless CoS
+    queue and DSCP-rewrite selection to full parity with the flow-keyed path.
+    A flowless `then reject` is a SILENT drop (the fragment
     has no L4 header to synthesize a reply from, #3615) — `forward_request`
     keeps the reject reply gated on a real L4 flow — but the packet is still
     dropped, and when a `then log` term matched, the filter-log event is

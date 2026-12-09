@@ -479,8 +479,9 @@ fn cached_cos_tx_selection_flowless(
     // still carry a DSCP (and 802.1p PCP). Behavior-aggregate
     // classification is 5-tuple-independent — resolve it from `meta` so
     // an EF fragment lands in its trusted BA queue instead of the default.
-    // The input-filter forwarding-class / rewrite are separately re-walked
-    // against the pre-NAT L3 metadata below (#13966).
+    // The output-filter forwarding-class / rewrite (on post-NAT `wire_l3`,
+    // #19309) and input-filter forwarding-class / rewrite (on pre-NAT L3,
+    // #13966) are resolved below with output-overriding-input precedence.
     let mut queue_id =
         iface.map(|iface| flowless_cos_ba_queue_id(forwarding, iface, meta, ba_trust));
     // #6055: bring this cached flowless arm to PARITY with the #5467 fix on
@@ -524,6 +525,8 @@ fn cached_cos_tx_selection_flowless(
     let mut filter_log = None;
     let mut filter_counters = crate::filter::CachedFilterCounters::default();
     let mut three_color_policers = crate::filter::CachedThreeColorPolicers::default();
+    let mut filter_dscp_rewrite = None;
+    let mut filter_forwarding_class = None;
     // #6236 PR-2C: fold the `needs_tx_eval` precheck and the output-filter
     // fetch into ONE lookup — `interface_output_filter_needing_tx_eval`
     // borrows the filter gated on `Filter::needs_tx_eval()`, replacing the
@@ -558,6 +561,11 @@ fn cached_cos_tx_selection_flowless(
         filter_log = output_result.log_match;
         filter_counters = output_result.counters;
         three_color_policers = output_result.three_color_policers;
+        // #19309: honor L3-only output-filter `then forwarding-class` and
+        // `then dscp` on flowless packets, matching the flow-keyed arm
+        // (output-overrides-when-set).
+        filter_dscp_rewrite = output_result.dscp_rewrite;
+        filter_forwarding_class = output_result.forwarding_class;
     }
     let ingress_is_v6 = ingress_l3
         .map(|key| key.addr_family as i32 == libc::AF_INET6)
@@ -568,8 +576,6 @@ fn cached_cos_tx_selection_flowless(
         &forwarding.filter_state,
         ingress_is_v6,
     );
-    let mut filter_dscp_rewrite = None;
-    let mut filter_forwarding_class = None;
     if has_input_tx_selection || has_input_three_color_policer {
         let raw_ingress = effective_ingress_ifindex(meta);
         let ingress_ifindex = resolve_ingress_logical_ifindex(
@@ -608,21 +614,29 @@ fn cached_cos_tx_selection_flowless(
                 ingress_protocol,
                 meta.dscp,
             );
-            filter_dscp_rewrite = input_result.dscp_rewrite;
-            filter_forwarding_class = input_result.forwarding_class;
+            // #19309: output-overrides-when-set, ingress fills the gap.
+            filter_dscp_rewrite = filter_dscp_rewrite.or(input_result.dscp_rewrite);
+            filter_forwarding_class = filter_forwarding_class.or(input_result.forwarding_class);
             // #19472: dedups shared runtime IDs across output + ingress,
             // matching `MeteredThreeColorPolicers` on the live flowless path.
             three_color_policers.extend(input_result.three_color_policers);
         }
     }
+    let mut filter_forwarding_class_fallback_pinned = false;
     if let (Some(iface), Some(forwarding_class)) = (iface, filter_forwarding_class.as_deref()) {
-        let (filter_queue, _) = map_filter_forwarding_class_queue(iface, Some(forwarding_class));
+        let (filter_queue, fallback_pinned) =
+            map_filter_forwarding_class_queue(iface, Some(forwarding_class));
+        if fallback_pinned {
+            FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
+        filter_forwarding_class_fallback_pinned = fallback_pinned;
         if filter_queue.is_some() {
             queue_id = filter_queue;
         }
     }
-    // #13968/#14636/#16506: keyed ONLY by the packet's final class. A
-    // filter-selected class is final; otherwise the BA class is.
+    // #13968/#14636/#16506/#19309: keyed ONLY by the packet's final class. A
+    // filter-selected class (output overriding input) is final; otherwise the
+    // BA class is.
     let cos_rewrite = match (iface, queue_id) {
         (Some(iface), Some(queue_id)) => resolve_cos_ba_class_rewrite(
             forwarding,
@@ -654,7 +668,7 @@ fn cached_cos_tx_selection_flowless(
             forwarding,
             filter_forwarding_class.as_deref(),
         ),
-        filter_forwarding_class_fallback_pinned: false,
+        filter_forwarding_class_fallback_pinned,
     }
 }
 
@@ -1240,14 +1254,15 @@ fn resolve_cos_tx_selection_internal(
         // header is absent) and honor the verdict exactly as the flow-keyed
         // path below does, so an L3-matching deny FAILS CLOSED.
         //
-        // Ports are 0, so a port-BEARING output term never matches a fragment
-        // (preserving the #2357/#3290 guarantee that a port-matching terminal
-        // term does not spuriously drop / misclassify a flowless packet); only
-        // an L3-only (`from source-address`/`destination-address`/`protocol`/
-        // bare `then`) term takes effect. With no matching output term the
-        // result is `drop:false` — the pass-through case is unchanged. Queue
-        // and DSCP-rewrite selection stay exactly as computed above; this gate
-        // ADDS enforcement only, it does not re-classify the fragment's queue.
+        // Ports are unknown (`ports_unknown = true`, #7992/#9894), so any
+        // port-BEARING output or input term (positive OR `-except`) fails
+        // closed on every flowless shape — non-first fragments, non-query
+        // ICMP/ICMPv6 errors, and short-declared TCP/UDP (#2357/#3290/#9894).
+        // Only L3-only terms (`source-address`/`destination-address`/`protocol`/
+        // `dscp`/bare `then`) take effect, driving drop/reject/log AND
+        // `then forwarding-class` / `then dscp` / three-color-policer DSCP
+        // remarking with output-overriding-input precedence (#19309, parity
+        // with the flow-keyed arm and `docs/cos-traffic-shaping.md`).
         //
         // #7656: family, addresses and protocol all come from the POST-NAT wire
         // key when the caller resolved one, and all from `meta` when it did not.
@@ -1267,6 +1282,8 @@ fn resolve_cos_tx_selection_internal(
                 meta.protocol,
             ),
         };
+        let mut flowless_extra = extra;
+        flowless_extra.ports_unknown = true;
         let mut drop = false;
         let mut filter_dscp_rewrite = None;
         // #6854: meaningless unless `reject`; see CoSTxSelection.reject_message.
@@ -1284,18 +1301,18 @@ fn resolve_cos_tx_selection_internal(
         // #6236 PR-2C: fold the `needs_tx_eval` precheck and the output-filter
         // fetch into ONE lookup (see the cached flowless arm above).
         let mut reject = false;
-        let _ingress_is_v6 = meta.addr_family as i32 == libc::AF_INET6;
         if let Some(output_filter) = crate::filter::interface_output_filter_needing_tx_eval(
             &forwarding.filter_state,
             egress_ifindex,
             is_v6,
         ) && let Some((src_ip, dst_ip)) = wire_l3_addrs
         {
-            // Mirror the flow-keyed eval entry points below: ports are 0
-            // (L4 absent), `extra` carries the frame-derived is-fragment /
-            // l4-present=false predicates so port/flag/icmp-type terms fail
-            // closed. The counted variants record `then count` exactly once
-            // (this is the only output-filter walk on the flowless path).
+            // Mirror the flow-keyed eval entry points below: ports are 0 with
+            // `flowless_extra.ports_unknown = true` so port terms (positive and
+            // `-except`) fail closed even when `is_fragment == false` (e.g.
+            // short-declared TCP/UDP). The counted variants record `then count`
+            // exactly once (this is the only output-filter walk on the flowless
+            // path).
             let output_result = if defer_side_effects {
                 crate::filter::evaluate_filter_ref_tx_selection_deferred(
                     output_filter,
@@ -1305,7 +1322,7 @@ fn resolve_cos_tx_selection_internal(
                     0,
                     0,
                     meta.dscp,
-                    extra,
+                    flowless_extra,
                     meta.pkt_len as u64,
                 )
             } else if let Some(now_ns) = now_ns {
@@ -1317,7 +1334,7 @@ fn resolve_cos_tx_selection_internal(
                     0,
                     0,
                     meta.dscp,
-                    extra,
+                    flowless_extra,
                     meta.pkt_len as u64,
                     now_ns,
                     &mut metered_policers,
@@ -1331,7 +1348,7 @@ fn resolve_cos_tx_selection_internal(
                     0,
                     0,
                     meta.dscp,
-                    extra,
+                    flowless_extra,
                     meta.pkt_len as u64,
                 )
             };
@@ -1350,6 +1367,12 @@ fn resolve_cos_tx_selection_internal(
                 crate::filter::RejectMessage::ADMIN_PROHIBITED
             };
             filter_log = output_result.log_match;
+            // #19309: consume the egress output filter's `then forwarding-class`
+            // and `then dscp` / metered three-color-policer DSCP remark on the
+            // flowless path, matching the flow-keyed arm (output wins over
+            // ingress when set).
+            filter_forwarding_class = output_result.forwarding_class;
+            filter_dscp_rewrite = output_result.dscp_rewrite;
             if defer_side_effects {
                 filter_counters = output_result.counters;
                 // #19472: dedups shared runtime IDs with the ingress arm below.
@@ -1401,8 +1424,6 @@ fn resolve_cos_tx_selection_internal(
             if let (Some(ingress_filter), Some((src_ip, dst_ip, ingress_protocol))) =
                 (ingress_filter, ingress_input_l3)
             {
-                let mut input_extra = extra;
-                input_extra.ports_unknown = true;
                 let ingress_result = if defer_side_effects {
                     crate::filter::evaluate_filter_ref_tx_selection_deferred(
                         ingress_filter,
@@ -1412,7 +1433,7 @@ fn resolve_cos_tx_selection_internal(
                         0,
                         0,
                         meta.dscp,
-                        input_extra,
+                        flowless_extra,
                         meta.pkt_len as u64,
                     )
                 } else if let Some(now_ns) = now_ns {
@@ -1424,7 +1445,7 @@ fn resolve_cos_tx_selection_internal(
                         0,
                         0,
                         meta.dscp,
-                        input_extra,
+                        flowless_extra,
                         meta.pkt_len as u64,
                         now_ns,
                         &mut metered_policers,
@@ -1438,7 +1459,7 @@ fn resolve_cos_tx_selection_internal(
                         0,
                         0,
                         meta.dscp,
-                        input_extra,
+                        flowless_extra,
                         meta.pkt_len as u64,
                     )
                 };
@@ -1448,20 +1469,25 @@ fn resolve_cos_tx_selection_internal(
                     // matching `MeteredThreeColorPolicers` on the live flowless path.
                     three_color_policers.extend(ingress_result.three_color_policers);
                 }
-                filter_forwarding_class = ingress_result.forwarding_class;
+                // #19309: output-overrides-when-set, ingress fills the gap.
+                filter_forwarding_class =
+                    filter_forwarding_class.or(ingress_result.forwarding_class);
                 filter_dscp_rewrite = filter_dscp_rewrite.or(ingress_result.dscp_rewrite);
             }
         }
-        let filter_class_name = filter_forwarding_class.clone();
         if let (Some(iface), Some(forwarding_class)) = (iface, filter_forwarding_class) {
-            let (filter_queue, _) =
+            let (filter_queue, filter_fc_fallback_pinned) =
                 map_filter_forwarding_class_queue(iface, Some(forwarding_class));
+            if filter_fc_fallback_pinned {
+                FILTER_FORWARDING_CLASS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            }
             if filter_queue.is_some() {
                 queue_id = filter_queue;
             }
         }
-        // #13968/#14636/#16506: keyed ONLY by the final forwarding-class;
-        // a filter-selected class is final, otherwise the BA class is.
+        // #13968/#14636/#16506/#19309: keyed ONLY by the final forwarding-class;
+        // a filter-selected class (output overriding input) is final, otherwise
+        // the BA class is.
         let cos_rewrite = match (iface, queue_id) {
             (Some(iface), Some(queue_id)) => resolve_cos_ba_class_rewrite(
                 forwarding,
@@ -1470,7 +1496,7 @@ fn resolve_cos_tx_selection_internal(
                 meta,
                 queue_id,
                 ba_trust,
-                filter_class_name.as_deref(),
+                filter_forwarding_class,
             ),
             _ => None,
         };
@@ -2587,3 +2613,6 @@ mod tests;
 #[cfg(test)]
 #[path = "cos_filter_fc_14663_tests.rs"]
 mod cos_filter_fc_14663_tests;
+#[cfg(test)]
+#[path = "cos_flowless_output_filter_19309_tests.rs"]
+mod cos_flowless_output_filter_19309_tests;
