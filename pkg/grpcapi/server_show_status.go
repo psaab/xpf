@@ -62,7 +62,24 @@ func (s *Server) GetStatus(ctx context.Context, _ *pb.GetStatusRequest) (*pb.Get
 	// CLI's startup liveness/cluster probe and the fabric peer probe —
 	// saturating the 4-slot scan budget with view-class scans must not refuse
 	// new CLI/SSH logins or withhold liveness/cluster facts.
-	if resp.DataplaneLoaded {
+	//
+	// #19370: fabric-listener GetStatus is exclusively Server.dialPeer's
+	// liveness/auth probe (no fabric caller reads SessionCount). Never acquire
+	// a sessionWalkLimiter slot or walk the v4+v6 BPF session tables on a
+	// fabric probe — an O(N) walk under dialPeer's 2s probe deadline stalls
+	// failover (#18559/#19029), cluster-wide clear, and every other
+	// peer-proxied RPC on busy or large-table peers (and burns shared scan
+	// slots or fails on concurrent-delete ErrIterationAborted). Keying on the
+	// listener-trusted fabric context (fabricAuthUnaryContext, #19491) or the
+	// fabric-promoted xpf-no-peer marker (#5883) keeps GetStatusRequest empty
+	// on the wire so #19221 pre-body HMAC verification
+	// (fabricAuthEmptyRequestDigest), #10698 unkeyed GetStatus-only admission,
+	// and #4122 fabricAllowedUnaryMethods stay 100% wire-compatible in both
+	// rolling-upgrade directions, while loopback GetStatus (where
+	// peerMarkerUnaryInterceptor(false) strips xpf-no-peer without promoting
+	// it) continues to report live SessionCount.
+	isFabricProbe := fabricAuthUnaryContext(ctx) || peerMarkersFromContext(ctx).noPeer
+	if resp.DataplaneLoaded && !isFabricProbe {
 		if release, err := sessionWalkLimiter.Acquire(); err == nil {
 			defer release()
 			v4, v6, err := backendSessionCountContext(ctx, s.dp)

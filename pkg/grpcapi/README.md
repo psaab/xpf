@@ -350,6 +350,24 @@ failure cannot replace the peer's diagnosis with a generic `Unavailable`.
 `TestUntargetedFailover*18559` in `untargeted_failover_18559_test.go`; the
 `RealPath*` ones serve a real peer on loopback.
 
+**Lightweight O(1) fabric liveness probe (#19370).** On the fabric listener,
+`GetStatus` is exclusively `Server.dialPeerReached`'s liveness/auth probe and
+never needs a live `SessionCount`. Before `#19370`, `GetStatus` unconditionally
+acquired a `sessionWalkLimiter` slot and ran an uncached v4+v6 BPF session-table
+walk (`SessionCountContext`) under `dialPeerReached`'s hardcoded 2 s probe
+deadline, stalling failover (`#18559`/`#19029`), cluster-wide clear, and every
+other peer-proxied RPC on large or churning tables (or failing with
+`ErrIterationAborted`). `GetStatus` now skips `sessionWalkLimiter` and
+`backendSessionCountContext` whenever `fabricAuthUnaryContext(ctx)` (`#19491`)
+or the fabric-promoted `xpf-no-peer` marker (`#5883`, attached by
+`dialPeerReached`) is set, keeping `GetStatusRequest` empty on the wire so
+`#19221` pre-body HMAC verification (`fabricAuthEmptyRequestDigest`), `#10698`
+unkeyed `GetStatus`-only admission, and `#4122` `fabricAllowedUnaryMethods`
+remain 100% compatible across mixed-version rolling upgrades (while loopback
+`GetStatus` still counts sessions because `peerMarkerUnaryInterceptor(false)`
+strips `xpf-no-peer` without promoting it). Cells: `Test*19370` in
+`dialpeer_lightweight_probe_19370_test.go`.
+
 **Fabric peer dialer receive cap and message-size error classification (#19501, #5321 residual).**
 Both fabric peer dialers (`Server.dialPeerReached` in `server_diag.go` and
 `CLI.dialPeerReachedContext` in `pkg/cli/peer.go`) set

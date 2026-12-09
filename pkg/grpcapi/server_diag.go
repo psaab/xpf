@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -135,7 +136,16 @@ func (s *Server) dialPeerReached(ctx context.Context) (*grpc.ClientConn, bool, e
 		// Verify the connection is usable with a short deadline derived from
 		// the caller. The caller's earlier deadline wins, so cancellation
 		// aborts the probe immediately rather than waiting for 2 seconds.
+		//
+		// #19370: attach the reserved xpf-no-peer marker while keeping
+		// GetStatusRequest empty on the wire (preserving #19221 pre-body HMAC
+		// verification against fabricAuthEmptyRequestDigest, #10698 unkeyed
+		// GetStatus-only admission, and #4122 fabricAllowedUnaryMethods across
+		// mixed-version rolling upgrades). Upgraded peers skip the v4+v6 BPF
+		// session-table walk and sessionWalkLimiter in O(1) on fabric GetStatus
+		// (both via fabricAuthUnaryContext and the promoted no-peer marker).
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		probeCtx = metadata.AppendToOutgoingContext(probeCtx, peerNoPeerMetadataKey, "1")
 		client := pb.NewBpfrxServiceClient(conn)
 		_, err = client.GetStatus(probeCtx, &pb.GetStatusRequest{})
 		cancel()
@@ -143,30 +153,14 @@ func (s *Server) dialPeerReached(ctx context.Context) (*grpc.ClientConn, bool, e
 			conn.Close()
 			return nil, reached, status.FromContextError(ctxErr).Err()
 		}
-		// #8597 (muse-004 K28): a ResourceExhausted answer PROVES the peer is
-		// alive and must not be read as a dead connection.
+		// #8597 (muse-004 K28): a peer admission ResourceExhausted answer
+		// PROVES the peer is alive and must not be read as a dead connection.
+		// Upgraded peers skip the session walk on fabric GetStatus (#19370)
+		// and degrade SessionCount on limiter saturation (#19456), but we
+		// retain this classification for mixed-version rolling upgrades against
+		// older peers that still acquire sessionWalkLimiter on GetStatus and
+		// return ResourceExhausted when at scan capacity.
 		//
-		// `GetStatus` is used here purely as a liveness probe, but on the peer
-		// it takes a `sessionWalkLimiter` slot and drives a full v4+v6
-		// `SessionCount()` (#5782). A peer already at scan capacity therefore
-		// answers ResourceExhausted, and treating that as a failed dial
-		// reported a BUSY peer as an UNREACHABLE one — the diagnosis an
-		// operator acts on is then "the fabric is down" when the fabric is
-		// fine and the peer is loaded.
-		//
-		// A ResourceExhausted reply is strictly STRONGER evidence of liveness
-		// than a success: the connection was accepted, the fabric PSK
-		// authenticated, the #4122 allowlist admitted the method, and the
-		// handler ran far enough to reach its own limiter. Nothing that far
-		// down the path happens on a dead peer.
-		//
-		// NOT addressed here, deliberately: the probe still COSTS the peer a
-		// scan slot when it is not saturated. Removing that means probing with
-		// a cheaper RPC, and every cheaper candidate — GetConfigModeStatus
-		// included — is absent from `fabricAllowedUnaryMethods`, so it would
-		// mean widening a fail-closed security allowlist (#4122) to buy a
-		// performance improvement. That trade wants its own decision, not a
-		// side effect of this one.
 		// #19501: only admission ResourceExhausted proves scan-capacity liveness;
 		// a client/transport message-size ResourceExhausted (e.g., an oversized
 		// probe reply) must fail the probe and surface the peer's diagnosis while
