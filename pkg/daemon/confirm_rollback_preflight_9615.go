@@ -38,7 +38,7 @@ const confirmRollbackFeedRetryMax = 24
 // refusal goes away once every dynamic-address binding resolves, i.e. the only
 // reason is a feed with no installed snapshot (#5645 fails that closed).
 func rollbackTargetRefusedOnlyForFeeds(target *config.Config) bool {
-	if target == nil || config.Lo0IPv4FragmentRefusal(target) != nil {
+	if target == nil || config.Lo0IPv4FragmentRefusal(target) != nil || config.Lo0IPv6FragmentRefusal(target) != nil {
 		return false
 	}
 	bindings := target.Security.DynamicAddress.AddressBindings
@@ -102,7 +102,8 @@ func rollbackTargetRefusedOnlyForDNS(target *config.Config) bool {
 // before taking applySem so DNS cannot block another transaction's apply.
 func rollbackTargetRefusedOnlyForDNSRefreshed(target, refreshed *config.Config) bool {
 	if target == nil || !targetHasUnavailableDNSResolution(target) || refreshed == nil ||
-		config.Lo0IPv4FragmentRefusal(target) != nil || config.Lo0IPv4FragmentRefusal(refreshed) != nil {
+		config.Lo0IPv4FragmentRefusal(target) != nil || config.Lo0IPv4FragmentRefusal(refreshed) != nil ||
+		config.Lo0IPv6FragmentRefusal(target) != nil || config.Lo0IPv6FragmentRefusal(refreshed) != nil {
 		return false
 	}
 	if len(dpuserspace.PolicyContentRejectionReasons(refreshed, nil)) == 0 {

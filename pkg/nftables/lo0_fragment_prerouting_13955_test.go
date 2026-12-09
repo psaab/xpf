@@ -5,12 +5,13 @@ import (
 	"testing"
 )
 
-// #13955: IPv4 lo0 `is-fragment` cannot be enforced at input: kernel
-// IPv4 defragmentation runs at NF_INET_PRE_ROUTING priority -400, before
-// any input-hook chain. A fragment match at input therefore never sees
-// the original fragment header. Until a semantics-preserving pre-defrag
-// renderer exists, the kernel mirror must refuse this candidate rather
-// than install a silently ineffective filter. IPv6 remains representable.
+// #13955 / #19334: neither IPv4 nor IPv6 lo0 `is-fragment` can be enforced at
+// input: kernel IPv4 defragmentation and nf_defrag_ipv6 (enabled by xpf's
+// inet-table `ct state` rules) both run at NF_INET_PRE_ROUTING priority -400,
+// before any input-hook chain, and IPv6 presence-only `exthdr frag exists`
+// would also violate #14631 trailing-only semantics on atomic/first fragments.
+// Until a semantics-preserving pre-defrag renderer exists, the kernel mirror
+// must refuse both families rather than install an ineffective or broken rule.
 func TestLo0V4FragmentFailsClosedBeforeDefrag13955(t *testing.T) {
 	p := newBuildPlan(t, "xpf_lo0", lo0FilterPriority)
 	buildLo0FilterNetlink(p, Lo0FilterSpec{NoIPv6RejectZeroHopLimit: true, V4Terms: []Lo0FilterTerm{
@@ -24,27 +25,20 @@ func TestLo0V4FragmentFailsClosedBeforeDefrag13955(t *testing.T) {
 	}
 }
 
-// Sibling parity: IPv6 is-fragment is not affected by IPv4 defrag and
-// continues to be evaluated at the established lo0 input hook.
+// #19334 (IPv6 twin of #13955): xpf's inet-table conntrack rules enable
+// nf_defrag_ipv6 at PREROUTING -400 before xpf_lo0 input priority 0, and
+// presence-only `exthdr frag exists` violates #14631 trailing-only semantics,
+// so IPv6 lo0 `is-fragment` must also fail closed before installation.
 func TestLo0V6FragmentStaysOnInput13955(t *testing.T) {
 	p := newBuildPlan(t, "xpf_lo0", lo0FilterPriority)
 	buildLo0FilterNetlink(p, Lo0FilterSpec{NoIPv6RejectZeroHopLimit: true, V6Terms: []Lo0FilterTerm{
 		{Name: "drop-frags6", IsFragment: true, Action: "discard"},
 	}})
-	if p.err != nil {
-		t.Fatalf("IPv6 fragment filter should remain representable: %v", p.err)
+	if p.err == nil || !strings.Contains(p.err.Error(), "IPv6 is-fragment") || !strings.Contains(p.err.Error(), "#19334") {
+		t.Fatalf("IPv6 lo0 fragment filter must fail closed before installation (#19334), got err=%v rules:\n%s", p.err, canonRules(p))
 	}
-	found := false
-	for i, exprs := range p.rules {
-		if strings.Contains(canonRule(p, exprs), "exthdr(type=44") {
-			found = true
-			if p.ruleChains[i] != "input" {
-				t.Errorf("v6 fragment rule on %q, want input", p.ruleChains[i])
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("no v6 fragment rule; rules:\n%s", canonRules(p))
+	if len(p.rules) != 0 {
+		t.Fatalf("refused IPv6 fragment filter emitted partial rules:\n%s", canonRules(p))
 	}
 }
 

@@ -255,6 +255,16 @@ const nftRefuseUnrepresentableFrom = `comment "unrepresentable from" __xpf_refus
 // than silently widening the rule (#13955).
 const nftRefuseIPv4Lo0Fragment = `comment "IPv4 lo0 fragment match unavailable after defragmentation" __xpf_refuse_ipv4_lo0_fragment__`
 
+// nftRefuseIPv6Lo0Fragment is emitted when an IPv6 lo0 filter requests
+// `is-fragment`. xpf's inet-table conntrack rules enable nf_defrag_ipv6 at
+// PREROUTING priority -400, stripping extension header 44 from reassembled
+// multi-fragment datagrams before the lo0 input hook (priority 0), and
+// presence-only `exthdr frag exists` would spuriously match offset-0
+// first/atomic fragments in violation of #14631. Reject the atomic table
+// update rather than installing an ineffective or contract-violating rule
+// (#19334).
+const nftRefuseIPv6Lo0Fragment = `comment "IPv6 lo0 fragment match unavailable after nf_defrag_ipv6" __xpf_refuse_ipv6_lo0_fragment__`
+
 // lo0LogLimitExpr is the per-term nft rate limit guarding lo0 `then log` /
 // `then syslog` statements on the kernel-primary host path (#19482),
 // independent of pkg/nftables so T1 parity verifies both sides.
@@ -293,6 +303,17 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 		slog.Warn("lo0 kernel nftables mirror: refusing IPv4 is-fragment term because input follows defragmentation",
 			"term", term.Name)
 		return []string{nftRefuseIPv4Lo0Fragment}
+	}
+	// IPv6 packets are likewise reassembled before the kernel input hook:
+	// xpf's inet-table conntrack rules enable nf_defrag_ipv6 at PREROUTING
+	// priority -400, stripping extension header 44 from reassembled
+	// multi-fragment datagrams before xpf_lo0 input priority 0, and
+	// presence-only `exthdr frag exists` would spuriously match offset-0
+	// first/atomic fragments (#14631). Refuse atomically (#19334).
+	if family == "ip6" && term != nil && term.IsFragment {
+		slog.Warn("lo0 kernel nftables mirror: refusing IPv6 is-fragment term because input follows nf_defrag_ipv6 reassembly",
+			"term", term.Name)
+		return []string{nftRefuseIPv6Lo0Fragment}
 	}
 
 	if lo0HasUnresolvedPrefixListRef(term, prefixLists) {
@@ -508,18 +529,11 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 		}
 	}
 
-	// IP fragment matching (#3231). `ip frag-off` is an IPv4-only header field;
-	// emitting it in the inet6 chain is an nft syntax error that (atomic load)
-	// rejected the whole ruleset and failed the lo0 filter open. Family-condition
-	// the match: the IPv4 fragment-offset test for ip, and the IPv6 fragment
-	// extension-header existence test for ip6.
-	if term.IsFragment {
-		if family == "ip6" {
-			parts = append(parts, "exthdr frag exists")
-		} else {
-			parts = append(parts, "ip frag-off & 0x1fff != 0")
-		}
-	}
+	// IP fragment matching: both IPv4 (#13955) and IPv6 (#19334) lo0
+	// `is-fragment` terms are refused atomically above because kernel
+	// defragmentation (ip_defrag / nf_defrag_ipv6) runs at PREROUTING before
+	// xpf_lo0's input hook (and IPv6 `exthdr frag exists` also violates
+	// #14631 trailing-only semantics on atomic/first fragments).
 
 	// #6804: flexible-match-range. Before this the oracle had no case for it at
 	// all, so the predicate was silently DROPPED and the term rendered WIDER

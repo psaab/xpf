@@ -157,8 +157,7 @@ func lo0Scenario() Lo0FilterSpec {
 				// dport-except + icmp type+code, reject (pair). No IPv4
 				// is-fragment: 4def87efbe (#13955) refuses it on lo0 because
 				// the input hook runs after defragmentation, so this fixture
-				// made every lo0 install fail (#18745). IPv6 fragment
-				// coverage is the v6-frag term below.
+				// made every lo0 install fail (#18745).
 				Name:            "reject-term",
 				DestPortsExcept: []string{"80", "443"},
 				ICMPTypes:       []int{3},
@@ -199,11 +198,13 @@ func lo0Scenario() Lo0FilterSpec {
 				Action:         "accept",
 			},
 			{
-				// v6 exthdr frag + icmpv6 type set, discard.
-				Name:       "v6-frag",
-				ICMPTypes:  []int{1, 2},
-				IsFragment: true,
-				Action:     "discard",
+				// icmpv6 type set, discard. No IPv6 is-fragment: #19334
+				// refuses IPv6 lo0 is-fragment symmetrically with #13955
+				// because nf_defrag_ipv6 runs before input and presence-only
+				// `exthdr frag exists` violates #14631.
+				Name:      "v6-frag",
+				ICMPTypes: []int{1, 2},
+				Action:    "discard",
 			},
 			{
 				// saddr except set, th dport != set, accept.

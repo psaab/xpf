@@ -223,8 +223,9 @@ firewall {
 //     filter, term, and #13955 (preventing a rollback timeout from reverting
 //     the store to an uninstallable filter while leaving kernel xpf_lo0 stuck
 //     on the unconfirmed candidate);
-//   - rollbackTargetAppliablePreflight permits both a repaired IPv4 lo0 target
-//     and an IPv6 lo0 `from is-fragment` control target;
+//   - rollbackTargetAppliablePreflight permits a repaired IPv4 lo0 target and
+//     a non-fragment IPv6 lo0 control target (IPv6 lo0 `from is-fragment` is
+//     refused by #19334);
 //   - rollbackTargetRefusedOnlyForFeeds and rollbackTargetRefusedOnlyForDNSRefreshed
 //     return false when an IPv4 lo0 `from is-fragment` filter is also present,
 //     while returning true for the same feed/DNS-only targets once `is-fragment`
@@ -297,7 +298,7 @@ firewall {
     }
 }
 `
-	lo0V6FragStanza := `
+	lo0V6GoodStanza := `
 interfaces {
     lo0 {
         unit 0 {
@@ -312,12 +313,6 @@ interfaces {
 firewall {
     family inet6 {
         filter protect-re6 {
-            term drop-frags6 {
-                from {
-                    is-fragment;
-                }
-                then discard;
-            }
             term allow-rest {
                 then accept;
             }
@@ -344,8 +339,8 @@ firewall {
 		if err := rollbackTargetAppliablePreflight(compileLenient(lo0GoodStanza), nil); err != nil {
 			t.Fatalf("repaired IPv4 lo0 target unexpectedly refused: %v", err)
 		}
-		if err := rollbackTargetAppliablePreflight(compileLenient(lo0V6FragStanza), nil); err != nil {
-			t.Fatalf("IPv6 lo0 `from is-fragment` control unexpectedly refused: %v", err)
+		if err := rollbackTargetAppliablePreflight(compileLenient(lo0V6GoodStanza), nil); err != nil {
+			t.Fatalf("ordinary IPv6 lo0 control unexpectedly refused: %v", err)
 		}
 	})
 

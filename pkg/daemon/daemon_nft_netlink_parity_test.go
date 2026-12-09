@@ -968,6 +968,40 @@ func runNftNetlinkParityInner(t *testing.T) {
 		}
 	})
 
+	// #19334 (IPv6 twin of #13955): xpf's inet-table conntrack rules enable
+	// nf_defrag_ipv6 at PREROUTING -400 before xpf_lo0 input priority 0, and
+	// presence-only `exthdr frag exists` violates #14631 trailing-only
+	// semantics. Both the text oracle (`nft -f -`) and netlink `InstallLo0`
+	// must refuse IPv6 lo0 `is-fragment` atomically against the live kernel.
+	t.Run("lo0_v6_fragment_refusal_19334", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+			"lo0f6": {Terms: []*config.FirewallFilterTerm{{
+				Name: "drop-frags6", IsFragment: true, Action: config.FilterActionDiscard,
+			}}},
+		}
+		cfg.PolicyOptions.PrefixLists = map[string]*config.PrefixList{}
+		oracle := buildLo0FilterPayload(cfg, "", "lo0f6")
+		if !strings.Contains(oracle, nftRefuseIPv6Lo0Fragment) {
+			t.Fatalf("IPv6 fragment oracle did not refuse candidate table:\n%s", oracle)
+		}
+		if strings.Contains(oracle, "exthdr frag exists") {
+			t.Fatalf("IPv6 fragment oracle must not emit `exthdr frag exists`:\n%s", oracle)
+		}
+		cmd := exec.Command(findNft(), "-f", "-")
+		cmd.Stdin = strings.NewReader(oracle)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("live nft accepted refused IPv6 lo0 fragment oracle payload:\n%s\noutput: %s", oracle, out)
+		}
+		spec := toNftLo0Spec(cfg, "", "lo0f6")
+		if len(spec.V6Terms) != 1 || !spec.V6Terms[0].IsFragment {
+			t.Fatalf("netlink spec lost IPv6 fragment marker: %+v", spec.V6Terms)
+		}
+		if _, err := inst.InstallLo0(spec); err == nil || !strings.Contains(err.Error(), "IPv6 is-fragment") || !strings.Contains(err.Error(), "#19334") {
+			t.Fatalf("live netlink InstallLo0(v6 is-fragment) = %v, want #19334 refusal", err)
+		}
+	})
+
 	// #6804: the flexible-match-range predicate. Before the fix NEITHER renderer
 	// carried it — the lo0 netlink spec had no field for it at all — so the term
 	// rendered WITHOUT its narrowing on the chain that is the PRIMARY
@@ -1983,7 +2017,7 @@ func parityLo0Config() *config.Config {
 	cfg.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
 		"lo0f6": {Terms: []*config.FirewallFilterTerm{
 			{Name: "v6-dscp", DestAddresses: []string{"2001:db8::/32"}, DSCPs: []string{"cs1"}, Action: config.FilterActionAccept},
-			{Name: "v6-frag", ICMPTypes: []int{1, 2}, IsFragment: true, Action: config.FilterActionDiscard},
+			{Name: "v6-frag", ICMPTypes: []int{1, 2}, Action: config.FilterActionDiscard},
 			{Name: "v6-except", SourceAddresses: []string{"2001:db8:bad::/48"}, DestPortsExcept: []string{"22"}, Action: config.FilterActionAccept},
 		}},
 	}

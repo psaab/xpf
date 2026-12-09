@@ -1100,10 +1100,13 @@ func TestNftRuleFromTermPortExcept(t *testing.T) {
 	}
 }
 
-// TestNftRuleFromTermFragment pins #3231 IPv6 parity and #13955's fail-closed
-// IPv4 input-hook handling. IPv4 fragments are already reassembled before the
-// lo0 input hook; the nft text mirror therefore refuses the atomic update
-// rather than rendering a predicate that can never match.
+// TestNftRuleFromTermFragment pins #13955 (IPv4) and #19334 (IPv6) fail-closed
+// input-hook handling. Both IPv4 defragmentation and nf_defrag_ipv6 (enabled by
+// xpf's inet-table conntrack rules) run at PREROUTING before the lo0 input
+// hook, and IPv6 presence-only `exthdr frag exists` also violates #14631
+// trailing-only semantics; the nft text mirror therefore refuses the atomic
+// update for both families rather than rendering a dead or contract-violating
+// predicate.
 func TestNftRuleFromTermFragment(t *testing.T) {
 	prefixLists := map[string]*config.PrefixList{}
 	term := &config.FirewallFilterTerm{
@@ -1116,12 +1119,11 @@ func TestNftRuleFromTermFragment(t *testing.T) {
 		t.Fatalf("IPv4 fragment rule = %q, want fail-closed refusal %q", rule, nftRefuseIPv4Lo0Fragment)
 	}
 	rule6 := nftRule(t, term, "ip6", prefixLists)
-	want6 := "meta nfproto ipv6 exthdr frag exists drop"
-	if rule6 != want6 {
-		t.Errorf("ip6 fragment:\n got:  %s\n want: %s", rule6, want6)
+	if rule6 != nftRefuseIPv6Lo0Fragment {
+		t.Fatalf("IPv6 fragment rule = %q, want fail-closed refusal %q (#19334)", rule6, nftRefuseIPv6Lo0Fragment)
 	}
-	if strings.Contains(rule6, "ip frag-off") {
-		t.Errorf("ip6 chain emitted IPv4-only `ip frag-off` (#3231 regression): %s", rule6)
+	if strings.Contains(rule6, "ip frag-off") || strings.Contains(rule6, "exthdr frag exists") {
+		t.Errorf("ip6 chain emitted forbidden fragment match: %s", rule6)
 	}
 }
 

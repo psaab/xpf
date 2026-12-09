@@ -1626,6 +1626,19 @@ type compileOpts struct {
 	// while `applyLo0Filter` keeps its fail-closed refusal, cold-boot fence,
 	// and early input barrier until repaired.
 	lenientLo0IPv4Fragment19333 bool
+	// lenientLo0IPv6Fragment19334 (#19334) downgrades the IPv6 lo0 input filter
+	// `from is-fragment` gate (validateLo0IPv6FragmentStrict) from a hard
+	// compile error to a cfg.Warnings entry. xpf's inet-table conntrack rules
+	// enable nf_defrag_ipv6 at PREROUTING priority -400 before NF_INET_LOCAL_IN
+	// (stripping extension header 44 from multi-fragment datagrams), and
+	// presence-only `exthdr frag exists` would also violate #14631 trailing-only
+	// semantics on offset-0 first/atomic fragments, so `inet xpf_lo0` refuses
+	// any IPv6 `is-fragment` term atomically (#19334). Strict commit /
+	// commit-check hard-rejects before promotion and peer-sync; tolerant load /
+	// peer-sync warns (#1960 no-brick) while `applyLo0Filter` keeps its
+	// fail-closed refusal, cold-boot fence, and early input barrier until
+	// repaired.
+	lenientLo0IPv6Fragment19334 bool
 	// lenientFlowServerTemplateRef (#2461) downgrades the per-flow-server
 	// NetFlow v9 / IPFIX template cross-reference gate
 	// (validateFlowServerTemplateReferencesStrict) from a hard compile
@@ -4237,6 +4250,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientNATPoolOverlap = true
 	o.lenientFirewallRefs = true
 	o.lenientLo0IPv4Fragment19333 = true
+	o.lenientLo0IPv6Fragment19334 = true
 	o.lenientFlowServerTemplateRef = true
 	o.lenientSamplingInstanceConflicts = true
 	o.lenientSamplingInputRate = true

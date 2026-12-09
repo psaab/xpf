@@ -123,8 +123,7 @@ func TestLo0IPv4FragmentStrictReject19333(t *testing.T) {
 // over-reject valid `from is-fragment` usages:
 //   - non-lo0 IPv4 transit filters (input and output),
 //   - unattached IPv4 filters,
-//   - IPv6 lo0 input filters (`exthdr frag exists` is enforced at input, #13955),
-//   - `family any` filters attached ONLY to lo0 `inet6`,
+//   - non-lo0 IPv6 transit filters (IPv6 lo0 `is-fragment` is refused by #19334),
 //   - ordinary IPv4 lo0 input filters without `is-fragment`,
 //   - non-enforced lo0 output filter bindings (already governed by #12091).
 func TestLo0IPv4FragmentPermittedControls19333(t *testing.T) {
@@ -159,21 +158,12 @@ func TestLo0IPv4FragmentPermittedControls19333(t *testing.T) {
 			},
 		},
 		{
-			name: "lo0-inet6-input-is-fragment-supported",
+			name: "transit-interface-inet6-input-is-fragment-supported",
 			cmds: []string{
-				"set firewall family inet6 filter protect-re6 term drop-frags6 from is-fragment",
-				"set firewall family inet6 filter protect-re6 term drop-frags6 then discard",
-				"set firewall family inet6 filter protect-re6 term allow-all then accept",
-				"set interfaces lo0 unit 0 family inet6 filter input protect-re6",
-			},
-		},
-		{
-			name: "family-any-attached-only-to-lo0-inet6",
-			cmds: []string{
-				"set firewall family any filter v6-only-re term drop-frags from is-fragment",
-				"set firewall family any filter v6-only-re term drop-frags then discard",
-				"set firewall family any filter v6-only-re term allow-all then accept",
-				"set interfaces lo0 unit 0 family inet6 filter input v6-only-re",
+				"set firewall family inet6 filter wan-in6 term drop-frags6 from is-fragment",
+				"set firewall family inet6 filter wan-in6 term drop-frags6 then discard",
+				"set firewall family inet6 filter wan-in6 term allow-all then accept",
+				"set interfaces ge-0/0/0 unit 0 family inet6 filter input wan-in6",
 			},
 		},
 		{

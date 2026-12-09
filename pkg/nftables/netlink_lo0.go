@@ -86,11 +86,26 @@ func buildLo0FilterNetlink(p *nlPlan, spec Lo0FilterSpec) {
 	// the input hook. Therefore the fragment offset/MF field that the lo0
 	// input filter would inspect has already been cleared. Refuse the whole
 	// candidate atomically rather than installing a filter whose authored
-	// is-fragment term can never match (#13955). IPv6 fragment-header matching
-	// remains available on input and is intentionally unaffected.
+	// is-fragment term can never match (#13955).
 	for _, term := range spec.V4Terms {
 		if term.IsFragment {
 			p.fail(fmt.Errorf("lo0 filter term %q: IPv4 is-fragment cannot be enforced after kernel defragmentation at the input hook (#13955)",
+				term.Name))
+			return
+		}
+	}
+	// IPv6 is likewise defragmented before NF_INET_LOCAL_IN: xpf
+	// unconditionally installs inet-table `ct state` expressions
+	// (xpf_hostinbound, fences, xpf_input_barrier), which register
+	// nf_defrag_ipv6 at NF_INET_PRE_ROUTING priority -400 and strip extension
+	// header 44 from reassembled multi-fragment datagrams before xpf_lo0 input
+	// priority 0. Presence-only `exthdr frag exists` would also spuriously
+	// match offset-0 first/atomic fragments in violation of the #14631
+	// trailing-only contract. Refuse the whole candidate atomically rather
+	// than installing an ineffective or contract-violating rule (#19334).
+	for _, term := range spec.V6Terms {
+		if term.IsFragment {
+			p.fail(fmt.Errorf("lo0 filter term %q: IPv6 is-fragment cannot be enforced after kernel nf_defrag_ipv6 reassembly at the input hook (#19334)",
 				term.Name))
 			return
 		}

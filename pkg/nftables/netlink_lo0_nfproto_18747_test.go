@@ -47,7 +47,7 @@ func TestLo0NetlinkAuthoredRulesCarryExactFamilyNfproto18747(t *testing.T) {
 		{Name: "saddr-daddr6", SrcAddrs: []string{"2001:db8::/32"}, SrcConstrained: true, DstAddrs: []string{"2001:db8::1/128"}, DstConstrained: true, Action: "accept"},
 		{Name: "dscp6", Protocols: []string{"tcp"}, DSCPs: []string{"ef"}, Action: "accept"},
 		{Name: "icmp6", ICMPTypes: []int{135}, ICMPCodes: []int{0}, Action: "accept"},
-		{Name: "frag6", IsFragment: true, Action: "discard"},
+		// IPv6 lo0 is-fragment is refused atomically like IPv4 (#13955/#19334).
 		{Name: "reject-all6", Action: "reject"},
 		{Name: "next-term-count6", Protocols: []string{"tcp"}, Count: "c6", NextTerm: true},
 		{Name: "flex6", Protocols: []string{"tcp"}, FlexMatch: &Lo0FlexMatch{MatchStart: "layer-3", ByteOffset: 6, BitLength: 8, Value: 6, Mask: 0xff}, Action: "accept"},

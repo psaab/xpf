@@ -402,5 +402,24 @@ func runUniformGatesFirewallNAT2(tree *ConfigTree, cfg *Config, opts compileOpts
 		}
 	}
 
+	// #19334: an IPv6 lo0 input filter carrying `from is-fragment` cannot be
+	// installed by the kernel lo0 nftables mirror (`netlink_lo0.go` refuses the
+	// whole candidate atomically because xpf's inet-table conntrack rules
+	// enable nf_defrag_ipv6 at PREROUTING priority -400 before
+	// NF_INET_LOCAL_IN, stripping extension header 44 from multi-fragment
+	// datagrams, and presence-only `exthdr frag exists` would also match
+	// offset-0 first/atomic fragments in violation of #14631). Strict on commit
+	// / commit-check (hard reject pre-promotion); lenient on load / peer-sync
+	// (warn — #1960 no-brick; `applyLo0Filter` keeps its fail-closed refusal,
+	// cold-boot fence, and early input barrier until repaired).
+	if err := validateLo0IPv6FragmentStrict(cfg); err != nil {
+		if opts.lenientLo0IPv6Fragment19334 {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("lo0 IPv6 is-fragment filter (downgraded to warning on tolerant path; kernel xpf_lo0 will refuse install until repaired): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	return nil
 }

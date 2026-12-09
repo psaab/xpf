@@ -572,9 +572,9 @@ func validateFilterRoutingInstanceDirectionStrict(cfg *Config) error {
 //   - Only `lo0 unit 0 family inet filter input <name>` (including a `family
 //     any` filter dual-compiled into `cfg.Firewall.FiltersInet`) reaches
 //     `V4Terms` and is rejected here.
-//   - IPv6 lo0 input filters (`lo0 unit 0 family inet6 filter input`) remain
-//     permitted: IPv6 `exthdr frag exists` is supported at the input hook
-//     (#13955).
+//   - IPv6 lo0 input filters (`lo0 unit 0 family inet6 filter input`) carrying
+//     `from is-fragment` are refused by the sibling gate
+//     `validateLo0IPv6FragmentStrict` (#19334).
 //   - Non-lo0 IPv4 filters (transit interface filters and unattached filters)
 //     remain permitted: transit filters run in userspace-dp before kernel
 //     defragmentation.
@@ -610,7 +610,7 @@ func validateLo0IPv4FragmentStrict(cfg *Config) error {
 					"IPv4 defragmentation and refuses to install any IPv4 `is-fragment` "+
 					"term (#13955); remove `from is-fragment` from this lo0 family inet "+
 					"filter (IPv4 `is-fragment` remains supported on transit interface "+
-					"filters, and IPv6 `is-fragment` remains supported on lo0)",
+					"filters)",
 				filterName, term.Name)
 		}
 	}
@@ -623,6 +623,81 @@ func validateLo0IPv4FragmentStrict(cfg *Config) error {
 // target preflights (#6707/#9615) so they share the strict-gate SSOT.
 func Lo0IPv4FragmentRefusal(cfg *Config) error {
 	return validateLo0IPv4FragmentStrict(cfg)
+}
+
+// validateLo0IPv6FragmentStrict hard-rejects an IPv6 lo0 input filter
+// (`interfaces lo0 unit 0 family inet6 filter input <name>`) whose referenced
+// filter carries any `from is-fragment` term (#19334).
+//
+// xpf unconditionally installs inet-table `ct state` expressions
+// (`xpf_hostinbound`, fences, `xpf_input_barrier`), which register Linux
+// `nf_defrag_ipv6` at NF_INET_PRE_ROUTING priority -400 and strip extension
+// header 44 from reassembled multi-fragment datagrams before `inet xpf_lo0`
+// (`hook input priority 0`). Presence-only `exthdr frag exists` would also
+// spuriously match offset-0 first/atomic fragments in violation of the #14631
+// trailing-only contract. Both the netlink builder
+// (`pkg/nftables/netlink_lo0.go`) and the text oracle
+// (`pkg/daemon/daemon_nft_term_lower.go`) refuse any IPv6 lo0 `is-fragment`
+// term atomically (#19334). Without this strict commit gate, `commit check`
+// would succeed with zero diagnostic, `commit` would promote, persist, and
+// peer-sync the uninstallable config, day-2 would retain a stale kernel
+// `xpf_lo0` table while userspace received the new filter, and any later
+// `xpfd` restart would trap the node on the cold-boot fence with the #10751
+// policy-DROP early host-input barrier retained unbounded.
+//
+// Scope matches `applyLo0Filter` / `buildLo0FilterNetlink` exactly:
+//   - Only `lo0 unit 0 family inet6 filter input <name>` (including a `family
+//     any` filter dual-compiled into `cfg.Firewall.FiltersInet6`) reaches
+//     `V6Terms` and is rejected here.
+//   - Non-lo0 IPv6 filters (transit interface filters and unattached filters)
+//     remain permitted: transit filters run in userspace-dp on wire packets
+//     with trailing-only #14631 semantics.
+//   - On the tolerant load / HA peer-sync path (`opts.lenientLo0IPv6Fragment19334`),
+//     the caller downgrades the error to a warning (#1960 no-brick), and
+//     `applyLo0Filter` keeps its fail-closed refusal / cold-boot fence / early
+//     input barrier until the operator repairs the filter.
+func validateLo0IPv6FragmentStrict(cfg *Config) error {
+	if cfg == nil {
+		return nil
+	}
+	filterName := cfg.System.Lo0FilterInputV6
+	if filterName == "" {
+		if lo0 := cfg.Interfaces.Interfaces["lo0"]; lo0 != nil {
+			if u0 := lo0.Units[0]; u0 != nil {
+				filterName = u0.FilterInputV6
+			}
+		}
+	}
+	if filterName == "" {
+		return nil
+	}
+	filter := cfg.Firewall.FiltersInet6[filterName]
+	if filter == nil {
+		return nil
+	}
+	for _, term := range filter.Terms {
+		if term != nil && term.IsFragment {
+			return fmt.Errorf(
+				"interfaces lo0 unit 0 family inet6 filter input %q term %q: "+
+					"`from is-fragment` is not supported on an IPv6 lo0 input filter — "+
+					"xpf's inet-table conntrack rules enable nf_defrag_ipv6 at PREROUTING "+
+					"before the kernel lo0 input mirror (nftables xpf_lo0) runs, and "+
+					"presence-only `exthdr frag exists` would violate trailing-only #14631 "+
+					"semantics, so xpf_lo0 refuses to install any IPv6 `is-fragment` term "+
+					"(#19334); remove `from is-fragment` from this lo0 family inet6 filter "+
+					"(IPv6 `is-fragment` remains supported on transit interface filters)",
+				filterName, term.Name)
+		}
+	}
+	return nil
+}
+
+// Lo0IPv6FragmentRefusal reports whether cfg binds an IPv6 lo0 input filter
+// carrying any `from is-fragment` term, which the kernel lo0 mirror refuses to
+// install (#19334). Exported for daemon commit-confirmed rollback-target
+// preflights (#6707/#9615) so they share the strict-gate SSOT.
+func Lo0IPv6FragmentRefusal(cfg *Config) error {
+	return validateLo0IPv6FragmentStrict(cfg)
 }
 
 // validateFilterProtocolsStrict hard-rejects any firewall-filter term whose
