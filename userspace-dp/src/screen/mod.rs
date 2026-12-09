@@ -262,15 +262,27 @@ pub(crate) fn screen_reason_drop_index(reason: &str) -> Option<usize> {
     })
 }
 
+/// #19243: Junos `icmp ip-sweep` (and legacy `ip ip-sweep` alias) counts only
+/// family-matched ICMPv4 (IPv4 + proto 1) and ICMPv6 (IPv6 + proto 58) new
+/// flows; TCP/UDP/other protocols and family-mismatched protocol numbers do
+/// not count.
+#[inline]
+fn is_icmp_sweep_packet(pkt: &ScreenPacketInfo) -> bool {
+    matches!(
+        (pkt.src_ip, pkt.protocol),
+        (std::net::IpAddr::V4(_), PROTO_ICMP) | (std::net::IpAddr::V6(_), PROTO_ICMPV6)
+    )
+}
+
 use crate::tcp_flags::{is_closing, is_initial_syn, is_syn_ack};
-use packet::{PROTO_TCP, TCP_ACK, TCP_SYN};
+use packet::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, TCP_ACK, TCP_SYN};
 // #2151: production screen no longer references these directly (the
 // FIN/closing checks moved to is_closing); the screen test module still
 // builds flag bytes with the named bits, so keep them test-visible.
-// #6437: the ICMP/UDP protocol constants moved to `zone.rs` with the flood
-// helpers; they stay test-visible here for the relocated test module.
+// #6437: the UDP protocol constant moved to `zone.rs` with the flood
+// helpers; it stays test-visible here for the relocated test module.
 #[cfg(test)]
-use packet::{PROTO_ICMP, PROTO_ICMPV6, PROTO_UDP, TCP_FIN, TCP_URG};
+use packet::{PROTO_UDP, TCP_FIN, TCP_URG};
 use rate::RateCounter;
 #[cfg(test)]
 use rate::TokenBucket;
@@ -1430,22 +1442,29 @@ impl ScreenState {
         }
     }
 
-    /// #2210 + #2209: port-scan / IP-sweep evaluation at the NEW-FLOW
+    /// #2210 + #2209 + #19243: port-scan / IP-sweep evaluation at the NEW-FLOW
     /// decision, mirroring the #2134 session-limit-on-miss hook.
     ///
     /// This MUST be called only after the caller has determined the packet
     /// is a session MISS (no established session matched). That is what
-    /// preserves the ACK-evasion contract: an established flow's mid-stream
-    /// packets are session HITS and never reach this hook, so they never
-    /// inflate the sweep counter (the #2210 false-positive root cause).
-    /// port-scan additionally keeps its TCP-initial-SYN gate; IP-sweep
-    /// counts the new flow on any protocol.
+    /// preserves the established-flow contract: an established flow's
+    /// mid-stream packets and ICMP replies are session HITS and never reach
+    /// this hook, so they never inflate the scan/sweep counters (the #2210
+    /// false-positive root cause).
     ///
-    /// State is keyed by `(zone_id, src_ip)` (per-zone, #2209) and bounded
-    /// (per-zone source cap + per-source unique-entry cap, fail-safe on
-    /// overflow — see `scan.rs`). Returns the screen-drop reason if the new
-    /// flow crosses a threshold, or `None` to proceed. Cold path
-    /// (session-miss only).
+    /// Junos semantics (#19243):
+    /// - `tcp port-scan`: TCP initial SYN only, keyed by
+    ///   `(zone_id, src_ip, dst_ip)` counting distinct destination ports.
+    /// - `icmp ip-sweep` (and legacy `ip ip-sweep` alias): family-matched
+    ///   ICMPv4 (IPv4 + proto 1) / ICMPv6 (IPv6 + proto 58) new flows only,
+    ///   keyed by `(zone_id, src_ip)` counting distinct destination IPs.
+    ///   TCP/UDP/other protocols do NOT count toward `ip-sweep` (`udp
+    ///   udp-sweep` and `tcp tcp-sweep` are separate screens).
+    ///
+    /// State is per-zone (#2209) and bounded (per-zone key cap + inline
+    /// `SCAN_DETECT_COUNT` entries, fail-safe on overflow — see `scan.rs`).
+    /// Returns the screen-drop reason if the new flow crosses a threshold, or
+    /// `None` to proceed. Cold path (session-miss only).
     pub fn scan_sweep_drop_on_new_flow(
         &mut self,
         zone: &str,
@@ -1471,14 +1490,15 @@ impl ScreenState {
             return None;
         }
 
-        // Port scan: count unique dst ports per (zone, src) on initial SYN
-        // within the configured microsecond window.
+        // Port scan (#19243): count unique dst ports per (zone, src_ip, dst_ip)
+        // on initial TCP SYN within the configured microsecond window.
         if port_scan_window > 0
             && pkt.protocol == PROTO_TCP
             && is_initial_syn(pkt.tcp_flags)
             && self.port_scan.check(
                 zone_id,
                 pkt.src_ip,
+                pkt.dst_ip,
                 pkt.dst_port,
                 now_micros,
                 port_scan_window,
@@ -1488,11 +1508,13 @@ impl ScreenState {
             return Some("port-scan");
         }
 
-        // IP sweep: count unique dst IPs per (zone, src) for the new flow
-        // (any protocol) within the configured microsecond window. Because
-        // this only runs on a session MISS, an established flow's packets
-        // never count.
+        // IP sweep (#19243): count unique dst IPs per (zone, src_ip) for
+        // family-matched ICMPv4/ICMPv6 new flows within the configured
+        // microsecond window. TCP/UDP/other protocols do not count; because
+        // this only runs on a session MISS, established ICMP replies never
+        // count and non-query ICMP errors stay flowless in `poll_descriptor`.
         if ip_sweep_window > 0
+            && is_icmp_sweep_packet(pkt)
             && self
                 .ip_sweep
                 .check(zone_id, pkt.src_ip, pkt.dst_ip, now_micros, ip_sweep_window)

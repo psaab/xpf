@@ -1,21 +1,32 @@
 //! Port-scan + IP-sweep windowed trackers used by the advanced screen
-//! checks. Each tracks a per-`(zone_id, source-IP)` unique-set over a
-//! configurable per-zone MICROSECOND detection window (the Junos
-//! `threshold` value); detection fires when the distinct-destination count
-//! reaches the FIXED Junos `SCAN_DETECT_COUNT` (10) within that window
-//! (#4114). Before #4114 xpf had these swapped — a configurable COUNT over a
-//! hard-coded 10-second window — so a copied Junos `threshold 5000` (meant as
-//! 5000 microseconds) was misread as a count and clamped to never-fire, while
-//! the default-armed sweep false-dropped normal browsing.
+//! checks. Each tracks a per-key unique-set over a configurable per-zone
+//! MICROSECOND detection window (the Junos `threshold` value); detection
+//! fires when the distinct-destination count reaches the FIXED Junos
+//! `SCAN_DETECT_COUNT` (10) within that window (#4114). Before #4114 xpf
+//! had these swapped — a configurable COUNT over a hard-coded 10-second
+//! window — so a copied Junos `threshold 5000` (meant as 5000 microseconds)
+//! was misread as a count and clamped to never-fire, while the
+//! default-armed sweep false-dropped normal browsing.
+//!
+//! #19243 — Junos key-scope semantics:
+//!
+//! - **Port-scan (`PortScanTracker`)**: keyed by `(zone_id, (src_ip, dst_ip))`
+//!   with distinct `dst_port: u16` entries. Junos `tcp port-scan` detects
+//!   probing multiple TCP ports on a SINGLE destination host; TCP SYNs to
+//!   different destination IPs do not sum into one port-scan bucket.
+//! - **IP-sweep (`IpSweepTracker`)**: keyed by `(zone_id, src_ip)` with
+//!   distinct `dst_ip: IpAddr` entries, gated to ICMPv4/ICMPv6 new flows at
+//!   the caller (`ScreenState::scan_sweep_drop_on_new_flow`).
 //!
 //! #2209 — per-zone + bounded:
 //!
 //! - **Per-zone keying.** Junos screen thresholds are read from the
-//!   per-zone screen profile, so the scan/sweep history MUST be keyed by
-//!   `(zone_id, src_ip)`. A single global per-src tracker (the pre-#2209
-//!   shape) bled one zone's scan activity into another zone's threshold
-//!   evaluation — a `wan`-side scan could trip (or mask) the `dmz`
-//!   threshold for one `dmz` packet from the same source.
+//!   per-zone screen profile, so the scan/sweep history MUST include
+//!   `zone_id` in its key (`(zone_id, (src_ip, dst_ip))` for port-scan;
+//!   `(zone_id, src_ip)` for IP-sweep). A single global tracker (the
+//!   pre-#2209 shape) bled one zone's scan activity into another zone's
+//!   threshold evaluation — a `wan`-side scan could trip (or mask) the
+//!   `dmz` threshold for one `dmz` packet from the same source.
 //!
 //! - **Bounded, fail-safe state.** The backing maps are attacker-driven
 //!   (a spoofed-source flood multiplies the source keys; a fan-out flood
@@ -155,16 +166,20 @@
 //!   for zero verdict gain.
 //!
 //!   The published per-worker, per-zone bound (both screens armed) is
-//!   therefore FIXED-SIZE per source: at `MAX_SOURCES_PER_ZONE` (4096)
-//!   sources, `SrcEntry<IpAddr>` is 200 B and `SrcEntry<u16>` is 64 B
-//!   per source (inline buffer included), i.e. at most
-//!   `4096 x (200 + 64)` B = 1,081,344 B ~= 1.03 MiB per worker per zone
-//!   for the per-source records, plus the `per_src` / `per_zone_srcs` /
-//!   `key_ring` index overhead shared by the source AXIS (its layout did
-//!   not change). The old per-source sets ALONE added up to ~168 MiB on
-//!   top of that. The `per_source_state_capped_at_detect_count_16498`
-//!   cell in `scan_tests` measures the record sizes and the saturated
-//!   inner-byte total so this bound is a tested fact, not a comment.
+//!   therefore FIXED-SIZE per tracked key: at `MAX_SOURCES_PER_ZONE` (4096)
+//!   entries per zone, `SrcEntry<IpAddr>` is 200 B (key `(u32, IpAddr)` is
+//!   24 B) and `SrcEntry<u16>` is 64 B (key `(u32, (IpAddr, IpAddr))` is
+//!   40 B after #19243), i.e. at most `4096 x (200 + 64)` B = 1,081,344 B
+//!   ~= 1.03 MiB per worker per zone for the per-entry records, plus bounded
+//!   `per_src` / `per_zone_srcs` / `key_ring` index overhead (widening the
+//!   port-scan key from `(u32, IpAddr)` to `(u32, (IpAddr, IpAddr))` adds
+//!   16 B/entry in `per_src` and `key_ring` and 17 B/entry in
+//!   `per_zone_srcs`, keeping combined saturated port-scan + ip-sweep state
+//!   under ~2.7 MiB per worker per zone vs ~168 MiB pre-#16498). The
+//!   `per_source_state_capped_at_detect_count_16498` and
+//!   `port_scan_memory_cap_with_dst_ip_key_19243` cells in `scan_tests`
+//!   measure the key/record sizes and the saturated totals so this bound is
+//!   a tested fact, not a comment.
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::net::IpAddr;
 
@@ -289,8 +304,15 @@ pub(super) fn evict_scan_limit_for_test() -> usize {
     EVICT_SCAN_LIMIT
 }
 
-/// Per-zone scan/sweep tracker key: `(zone_id, src_ip)`.
-type ScanKey = (u32, IpAddr);
+/// Per-zone scan/sweep tracker key: `(zone_id, K)`.
+/// - `IpSweepTracker`: `K = IpAddr` (`src_ip`).
+/// - `PortScanTracker`: `K = PortScanKey` (`(src_ip, dst_ip)`, #19243).
+type ScanKey<K> = (u32, K);
+
+/// #19243: Junos `tcp port-scan` key within a zone — `(src_ip, dst_ip)`.
+/// Distinct destination ports from one source to different destination IPs do
+/// not accumulate into a single port-scan bucket.
+type PortScanKey = (IpAddr, IpAddr);
 
 /// Per-source tracker record held in `per_src`. Carries the window state plus
 /// the source key's dense position in `key_ring` (`slot`) so the #6239 cursor
@@ -381,17 +403,17 @@ impl<T: Copy> SrcEntry<T> {
     }
 }
 
-/// Shared bounded windowed-unique tracker core (#2209/#2227/#2234). Both
-/// the port-scan (`T = u16`) and IP-sweep (`T = IpAddr`) trackers are thin
-/// `T`-specialised wrappers over this single implementation so the bound /
-/// eviction / pressure logic exists in exactly ONE place (engineering-style
-/// "one source of truth" — the pre-#2234 free functions duplicated the
-/// formula across the two trackers).
+/// Shared bounded windowed-unique tracker core (#2209/#2227/#2234/#19243).
+/// Both the port-scan (`K = (IpAddr, IpAddr), T = u16`) and IP-sweep
+/// (`K = IpAddr, T = IpAddr`) trackers are thin wrappers over this single
+/// implementation so the bound / eviction / pressure logic exists in exactly
+/// ONE place (engineering-style "one source of truth" — the pre-#2234 free
+/// functions duplicated the formula across the two trackers).
 #[derive(Debug, Clone)]
-struct ScanCore<T: Copy + Eq + std::hash::Hash> {
-    per_src: FxHashMap<ScanKey, SrcEntry<T>>,
-    /// Per-zone index of the distinct source IPs tracked in `per_src`
-    /// (`zone_id -> {src_ip}`). The per-zone source count is
+struct ScanCore<K: Copy + Eq + std::hash::Hash, T: Copy + Eq> {
+    per_src: FxHashMap<ScanKey<K>, SrcEntry<T>>,
+    /// Per-zone index of the distinct tracked keys in `per_src`
+    /// (`zone_id -> {K}`). The per-zone entry count is
     /// `per_zone_srcs[zone].len()`, so the cap test is O(1) (#2234) — the
     /// pre-#2234 code walked every key to count one zone
     /// (`sources_in_zone`, O(sources)), which on the new-source-at-cap path
@@ -401,10 +423,10 @@ struct ScanCore<T: Copy + Eq + std::hash::Hash> {
     ///
     /// Kept in lock-step with `per_src`: a key is added on insert and removed
     /// on eviction / cleanup. It is bounded by the same per-zone/source caps as
-    /// `per_src` (at most `MAX_SOURCES_PER_ZONE` IPs per zone), so it adds no
+    /// `per_src` (at most `MAX_SOURCES_PER_ZONE` keys per zone), so it adds no
     /// unbounded growth.
-    per_zone_srcs: FxHashMap<u32, FxHashSet<IpAddr>>,
-    /// Dense list of every live source key — the DOMAIN of the bounded #6239
+    per_zone_srcs: FxHashMap<u32, FxHashSet<K>>,
+    /// Dense list of every live tracked key — the DOMAIN of the bounded #6239
     /// cleanup cursor and the #14673 eviction cursor. Each key's index is
     /// mirrored in `SrcEntry.slot`, so a removal is an O(1) swap-remove
     /// instead of an O(sources) search, and `key_ring.len() == per_src.len()`
@@ -412,7 +434,7 @@ struct ScanCore<T: Copy + Eq + std::hash::Hash> {
     /// `MAX_SOURCES_PER_ZONE` keys per zone); after warmup it stops growing
     /// (worker-local, no steady-state alloc). Maintained ONLY by
     /// `insert_src` / `remove_src`.
-    key_ring: Vec<ScanKey>,
+    key_ring: Vec<ScanKey<K>>,
     /// Persistent round-robin cursor into `key_ring` (#6239). Each `cleanup`
     /// call examines at most `CLEANUP_BUDGET` keys starting here and advances,
     /// so the whole table is eventually visited across calls WITHOUT any single
@@ -443,12 +465,12 @@ struct ScanCore<T: Copy + Eq + std::hash::Hash> {
     /// observe exactly which ring slots the cursor visited. Not compiled into
     /// release builds — zero production cost.
     #[cfg(test)]
-    examined_log: Vec<ScanKey>,
+    examined_log: Vec<ScanKey<K>>,
     /// Test-only log of the source keys examined by the most recent eviction
     /// sample (#14673), used to prove the sample rotates. Not compiled into
     /// release builds.
     #[cfg(test)]
-    evict_examined_log: Vec<ScanKey>,
+    evict_examined_log: Vec<ScanKey<K>>,
     /// Count of records skipped because a per-source unique-entry cap was
     /// hit (#16498: a distinct destination arriving after the detection
     /// count was already recorded), or because eviction could not free a
@@ -467,13 +489,13 @@ struct ScanCore<T: Copy + Eq + std::hash::Hash> {
     pressure_event_at: u64,
 }
 
-impl<T: Copy + Eq + std::hash::Hash> Default for ScanCore<T> {
+impl<K: Copy + Eq + std::hash::Hash, T: Copy + Eq> Default for ScanCore<K, T> {
     fn default() -> Self {
         Self::with_seed(crate::hot_hash_seed::hot_path_hash_seed())
     }
 }
 
-impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
+impl<K: Copy + Eq + std::hash::Hash, T: Copy + Eq> ScanCore<K, T> {
     /// Seed-pinned constructor (#14673). Production goes through `Default`,
     /// which draws the per-boot secret; tests pin the seed to assert
     /// seed-dependent start offsets and cross-seed reshuffling.
@@ -497,9 +519,10 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     }
 }
 
-impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
-    /// Bounded windowed-unique check (#4114 Junos semantics). `entry_val` is
-    /// the per-(zone_id, src_ip) unique entry (dst port or dst IP). Detection
+impl<K: Copy + Eq + std::hash::Hash, T: Copy + Eq> ScanCore<K, T> {
+    /// Bounded windowed-unique check (#4114/#19243 Junos semantics). `entry_val`
+    /// is the per-`(zone_id, K)` unique entry (dst port for port-scan keyed on
+    /// `(src_ip, dst_ip)`, or dst IP for IP-sweep keyed on `src_ip`). Detection
     /// fires when the distinct-entry count reaches the FIXED
     /// [`SCAN_DETECT_COUNT`] (10) within `window_micros` — the per-zone
     /// configurable Junos `threshold` expressed as a MICROSECOND TIME WINDOW.
@@ -508,17 +531,16 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     /// this guards defensively too).
     ///
     /// Bounds (fail-safe, never fail-OPEN):
-    /// - a brand-new source key for a zone already holding
-    ///   `MAX_SOURCES_PER_ZONE` keys triggers a BOUNDED eviction
-    ///   (#2234/#4418/#4890/#14673): the LEAST-suspicious (fewest distinct
-    ///   destinations, or any expired) entry within a rotating seeded
-    ///   `EVICT_SCAN_LIMIT`-sized same-zone sample of `key_ring` is removed
-    ///   to admit the fresh source, so a real scanner is always
-    ///   trackable AND a near-threshold slow scanner is not displaced by a
-    ///   decoy flood within one sample; the skip-on-full fallback (bumps
+    /// - a brand-new key for a zone already holding `MAX_SOURCES_PER_ZONE`
+    ///   keys triggers a BOUNDED eviction (#2234/#4418/#4890/#14673): the
+    ///   LEAST-suspicious (fewest distinct destinations, or any expired) entry
+    ///   within a rotating seeded `EVICT_SCAN_LIMIT`-sized same-zone sample of
+    ///   `key_ring` is removed to admit the fresh key, so a real scanner is
+    ///   always trackable AND a near-threshold slow scanner is not displaced
+    ///   by a decoy flood within one sample; the skip-on-full fallback (bumps
     ///   `skipped_pressure`, returns `false`) remains only as a defensive
     ///   guard for a zone below the cap with no evictable entry (bounded).
-    /// - a new distinct entry for a source that already holds
+    /// - a new distinct entry for a key that already holds
     ///   `SCAN_DETECT_COUNT` recorded destinations is NOT stored (#16498:
     ///   the verdict is already decided; storing it would only grow
     ///   attacker-driven heap). It counts as `skipped_pressure` — as the
@@ -529,7 +551,7 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     fn check(
         &mut self,
         zone_id: u32,
-        src_ip: IpAddr,
+        key_id: K,
         entry_val: T,
         now_micros: u64,
         window_micros: u64,
@@ -537,7 +559,7 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
         if window_micros == 0 {
             return false;
         }
-        let key: ScanKey = (zone_id, src_ip);
+        let key: ScanKey<K> = (zone_id, key_id);
         let exists = self.per_src.contains_key(&key);
         // Per-zone source-count bound. A brand-new source for a zone at the
         // cap makes BOUNDED room by eviction (#2234) instead of the old
@@ -590,7 +612,7 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     /// swap-remove it in O(1). This is the SOLE insertion path; callers MUST
     /// have confirmed the key is not already present.
     #[inline]
-    fn insert_src(&mut self, key: ScanKey, now_micros: u64) {
+    fn insert_src(&mut self, key: ScanKey<K>, now_micros: u64) {
         let slot = self.key_ring.len();
         self.key_ring.push(key);
         self.per_src.insert(
@@ -614,7 +636,7 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     /// entry's slot stays exact. Both eviction and cleanup route their removals
     /// through here. Returns `true` if the key was present and removed.
     #[inline]
-    fn remove_src(&mut self, key: &ScanKey) -> bool {
+    fn remove_src(&mut self, key: &ScanKey<K>) -> bool {
         let Some(entry) = self.per_src.remove(key) else {
             return false;
         };
@@ -730,10 +752,10 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
         let seed_offset = seed_mix % ring_len;
         let start = (self.evict_cursor + seed_offset) % ring_len;
         let walk_cap = WALK_CAP.min(ring_len);
-        let mut victim_src: Option<IpAddr> = None;
+        let mut victim_src: Option<K> = None;
         let mut victim_count = usize::MAX;
         let mut victim_start = u64::MAX;
-        let mut expired_victim: Option<IpAddr> = None;
+        let mut expired_victim: Option<K> = None;
         let mut examined_same_zone = 0usize;
         let mut last_examined_idx: Option<usize> = None;
         for step in 0..walk_cap {
@@ -973,7 +995,7 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
         self.key_ring.clear();
         self.cleanup_cursor = 0;
         self.evict_cursor = 0;
-        let keys: Vec<ScanKey> = self.per_src.keys().copied().collect();
+        let keys: Vec<ScanKey<K>> = self.per_src.keys().copied().collect();
         for (idx, key) in keys.into_iter().enumerate() {
             self.per_zone_srcs.entry(key.0).or_default().insert(key.1);
             self.key_ring.push(key);
@@ -987,7 +1009,10 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     /// cleanup `key_ring` must stay in perfect lock-step after any sequence of
     /// inserts / evictions / bounded cleanups.
     #[cfg(test)]
-    fn assert_consistent(&self) {
+    fn assert_consistent(&self)
+    where
+        K: std::fmt::Debug,
+    {
         // Ring length mirrors the table size, and every slot back-pointer is
         // exact (`key_ring[e.slot] == key`).
         assert_eq!(
@@ -1010,7 +1035,7 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
             for src in srcs {
                 assert!(
                     self.per_src.contains_key(&(*zone, *src)),
-                    "per_zone_srcs entry ({zone}, {src}) missing from per_src"
+                    "per_zone_srcs entry ({zone}, {src:?}) missing from per_src"
                 );
             }
         }
@@ -1024,7 +1049,7 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
                 self.per_zone_srcs
                     .get(&key.0)
                     .is_some_and(|s| s.contains(&key.1)),
-                "per_src key ({}, {}) missing from per_zone_srcs",
+                "per_src key ({}, {:?}) missing from per_zone_srcs",
                 key.0,
                 key.1
             );
@@ -1032,28 +1057,35 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     }
 }
 
-/// Tracks unique destination ports per `(zone_id, source IP)` within a
-/// time window (port-scan detection). Thin wrapper over [`ScanCore`].
+/// Tracks unique destination ports per `(zone_id, source IP, destination IP)`
+/// within a time window (port-scan detection, #19243 Junos semantics). Thin
+/// wrapper over [`ScanCore`].
 #[derive(Debug, Clone, Default)]
 pub(super) struct PortScanTracker {
-    core: ScanCore<u16>,
+    core: ScanCore<PortScanKey, u16>,
 }
 
 impl PortScanTracker {
-    /// Check if `(zone_id, src_ip)` reached the fixed port-scan detection
-    /// count within `window_micros`. Returns true if flagged. Bounded +
-    /// fail-safe (see [`ScanCore::check`]). `window_micros` is the per-zone
-    /// Junos `threshold` (a microsecond time window, #4114).
+    /// Check if `(zone_id, src_ip, dst_ip)` reached the fixed port-scan
+    /// detection count within `window_micros`. Returns true if flagged.
+    /// Bounded + fail-safe (see [`ScanCore::check`]). `window_micros` is the
+    /// per-zone Junos `threshold` (a microsecond time window, #4114).
     pub(super) fn check(
         &mut self,
         zone_id: u32,
         src_ip: IpAddr,
+        dst_ip: IpAddr,
         dst_port: u16,
         now_micros: u64,
         window_micros: u64,
     ) -> bool {
-        self.core
-            .check(zone_id, src_ip, dst_port, now_micros, window_micros)
+        self.core.check(
+            zone_id,
+            (src_ip, dst_ip),
+            dst_port,
+            now_micros,
+            window_micros,
+        )
     }
 
     /// Remove expired entries (budgeted periodic cleanup). `now_micros` is a
@@ -1091,7 +1123,7 @@ impl PortScanTracker {
 /// window (IP-sweep detection). Thin wrapper over [`ScanCore`].
 #[derive(Debug, Clone, Default)]
 pub(super) struct IpSweepTracker {
-    core: ScanCore<IpAddr>,
+    core: ScanCore<IpAddr, IpAddr>,
 }
 
 impl IpSweepTracker {
@@ -1191,21 +1223,51 @@ mod scan_tests {
     fn port_scan_keyed_per_zone_no_cross_count() {
         let mut t = PortScanTracker::default();
         let src = v4(1);
+        let dst = v4(2);
         // Zone 1: the first SCAN_DETECT_COUNT-1 distinct ports do not fire.
         // A GLOBAL tracker would carry this count into zone 2 below.
         for p in 0..(SCAN_DETECT_COUNT as u16 - 1) {
-            assert!(!t.check(1, src, 8000 + p, 100, W));
+            assert!(!t.check(1, src, dst, 8000 + p, 100, W));
         }
-        // Zone 2 from the SAME src starts fresh — the same distinct-port count
-        // does NOT trip (per-zone keying, #2209).
+        // Zone 2 from the SAME src+dst starts fresh — the same distinct-port
+        // count does NOT trip (per-zone keying, #2209).
         for p in 0..(SCAN_DETECT_COUNT as u16 - 1) {
-            assert!(!t.check(2, src, 9000 + p, 100, W));
+            assert!(!t.check(2, src, dst, 9000 + p, 100, W));
         }
         // Zone 2's SCAN_DETECT_COUNT-th distinct port crosses ITS own count.
-        assert!(t.check(2, src, 9999, 100, W));
+        assert!(t.check(2, src, dst, 9999, 100, W));
         // Zone 1's SCAN_DETECT_COUNT-th distinct port crosses zone 1's count,
         // independent of zone 2.
-        assert!(t.check(1, src, 8999, 100, W));
+        assert!(t.check(1, src, dst, 8999, 100, W));
+    }
+
+    /// #19243 fail-on-revert: `PortScanTracker` keys on `(zone_id, src_ip,
+    /// dst_ip)`. Distinct ports probed across different destination IPs from
+    /// the same source do NOT accumulate into one port-scan bucket, while
+    /// `SCAN_DETECT_COUNT` distinct ports to a single destination IP DO fire.
+    #[test]
+    fn port_scan_keyed_per_dst_ip_no_cross_count_19243() {
+        let mut t = PortScanTracker::default();
+        let src = v4(1);
+        // 20 distinct ports across 20 distinct destination IPs never fire.
+        for i in 0..20u16 {
+            let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0200u32 + u32::from(i)));
+            assert!(
+                !t.check(1, src, dst, 8000 + i, 100, W),
+                "port probe to distinct dst_ip #{i} must not sum across destinations"
+            );
+        }
+        // Two destinations each receiving SCAN_DETECT_COUNT-1 distinct ports
+        // do not cross-count; each fires independently on its own 10th port.
+        let dst_a = v4(20);
+        let dst_b = v4(21);
+        for p in 0..(SCAN_DETECT_COUNT as u16 - 1) {
+            assert!(!t.check(1, src, dst_a, 4000 + p, 100, W));
+            assert!(!t.check(1, src, dst_b, 5000 + p, 100, W));
+        }
+        assert!(t.check(1, src, dst_b, 5999, 100, W));
+        assert!(t.check(1, src, dst_a, 4999, 100, W));
+        t.core.assert_consistent();
     }
 
     #[test]
@@ -1333,15 +1395,16 @@ mod scan_tests {
     fn window_expiry_resets_per_key() {
         let mut t = PortScanTracker::default();
         let src = v4(1);
+        let dst = v4(2);
         let now = 1_000u64;
         // SCAN_DETECT_COUNT distinct ports within the window fire on the last.
         for p in 0..(SCAN_DETECT_COUNT as u16 - 1) {
-            assert!(!t.check(3, src, 8000 + p, now, W));
+            assert!(!t.check(3, src, dst, 8000 + p, now, W));
         }
-        assert!(t.check(3, src, 8999, now, W));
+        assert!(t.check(3, src, dst, 8999, now, W));
         // After the window elapses the set resets and the count restarts, so a
         // single new port does not fire.
-        assert!(!t.check(3, src, 7000, now + W, W));
+        assert!(!t.check(3, src, dst, 7000, now + W, W));
     }
 
     #[test]
@@ -1417,7 +1480,7 @@ mod scan_tests {
     /// 4096-entry cap.)
     #[test]
     fn eviction_prefers_stalest_window() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         // Seed a handful of zone-9 entries with DISTINCT, increasing window
         // starts so exactly one is the stalest. (Direct ScanCore access keeps
         // this O(few) instead of filling 4096 cap entries.) Each set is
@@ -1458,7 +1521,7 @@ mod scan_tests {
     /// numerically-oldest in iteration order — dead weight is reclaimed first.
     #[test]
     fn eviction_prefers_expired_window() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let expired_src = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 50));
         // One expired entry plus several fresh ones.
         core.per_src
@@ -1492,7 +1555,7 @@ mod scan_tests {
     /// evicts the slow scanner and the trip assertion fails.
     #[test]
     fn slow_scanner_survives_decoy_flood_eviction() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let zone = 9u32;
         let window = 1_000_000u64; // 1s — every seeded entry is LIVE below
                                    // The slow scanner opened its window FIRST (oldest start=100) and has
@@ -1559,7 +1622,7 @@ mod scan_tests {
     /// fails and the admitted-scanner detection below is never reached.
     #[test]
     fn fresh_scanner_admitted_when_zone_entries_outside_global_prefix_4890() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let other_zone = 1u32;
         let target_zone = 9u32;
         let window = 1_000_000u64;
@@ -1671,7 +1734,7 @@ mod scan_tests {
         // ring walk catches a non-empty partial subset of the 3 target entries
         // (including seeds that catch only count-5 or count-8, which failed
         // pre-#19057).
-        let mut base: ScanCore<u16> = ScanCore::with_seed(0);
+        let mut base: ScanCore<IpAddr, u16> = ScanCore::with_seed(0);
         let pad = 100_000u32;
         for i in 0..pad {
             let s = IpAddr::V4(Ipv4Addr::from(0x0b00_0000u32 + i));
@@ -1754,7 +1817,7 @@ mod scan_tests {
         // `MAX_SOURCES_PER_ZONE - (walk_cap - 1)` with `seed = 0` so the ring
         // walk skips `walk_cap - 1` other-zone entries and hits ONLY
         // `key_ring[MAX_SOURCES_PER_ZONE]` — a count-9 slow scanner.
-        let mut sat: ScanCore<u16> = ScanCore::with_seed(0);
+        let mut sat: ScanCore<IpAddr, u16> = ScanCore::with_seed(0);
         for i in 0..MAX_SOURCES_PER_ZONE {
             let s = IpAddr::V4(Ipv4Addr::from(0x0a01_0000u32 + i as u32));
             assert!(!sat.check(other_zone, s, 80, start, window));
@@ -1799,17 +1862,18 @@ mod scan_tests {
             "the sample must be a fixed PREFIX, not the whole table"
         );
         let mut t = PortScanTracker::default();
+        let dst = v4(2);
         // Saturate zone 4.
         for i in 0..MAX_SOURCES_PER_ZONE {
             let src = IpAddr::V4(Ipv4Addr::from(0x0a04_0000u32 + i as u32));
-            assert!(!t.check(4, src, 80, 0, 1_000_000));
+            assert!(!t.check(4, src, dst, 80, 0, 1_000_000));
         }
         assert_eq!(t.tracked_sources(), MAX_SOURCES_PER_ZONE);
         // Admit many fresh sources; each must evict one (bounded) and the
         // table size must never exceed the cap.
         for i in 0..1024u32 {
             let fresh = IpAddr::V4(Ipv4Addr::from(0x0b04_0000u32 + i));
-            t.check(4, fresh, 80, 1, 1_000_000);
+            t.check(4, fresh, dst, 80, 1, 1_000_000);
             assert!(
                 t.tracked_sources() <= MAX_SOURCES_PER_ZONE,
                 "the table must never exceed the cap under sustained churn"
@@ -1828,7 +1892,7 @@ mod scan_tests {
     /// O(1) cap test stays exact after entries age out.
     #[test]
     fn per_zone_count_tracks_cleanup() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         for i in 0..10u32 {
             let s = IpAddr::V4(Ipv4Addr::from(0x0a05_0000u32 + i));
             core.check(5, s, 80, 0, 1_000_000);
@@ -1845,7 +1909,7 @@ mod scan_tests {
     /// handful of operator alarms, not a per-flow log storm.
     #[test]
     fn pressure_event_is_logarithmic() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let mut events = 0u32;
         // Simulate 1000 evictions, asking for a pressure event after each.
         for _ in 0..1000u64 {
@@ -2070,7 +2134,7 @@ mod scan_tests {
     /// makes `examined == per_src.len()` (> the budget) and this goes RED.
     #[test]
     fn cleanup_examines_at_most_budget_per_call() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let total = CLEANUP_BUDGET + 100;
         // Spread the sources across several zones (the "attacker populates
         // sources across many zones" shape from the issue) — all LIVE.
@@ -2108,9 +2172,9 @@ mod scan_tests {
     /// visit only the first `CLEANUP_BUDGET` slots forever and this fails.
     #[test]
     fn cleanup_cursor_eventually_covers_all_live_sources() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let total = CLEANUP_BUDGET * 2 + 5;
-        let mut expected: FxHashSet<ScanKey> = FxHashSet::default();
+        let mut expected: FxHashSet<ScanKey<IpAddr>> = FxHashSet::default();
         for i in 0..total {
             let zone = (i % 4) as u32;
             let src = IpAddr::V4(Ipv4Addr::from(0x0a10_0000u32 + i as u32));
@@ -2121,7 +2185,7 @@ mod scan_tests {
         // A wide floor keeps every entry LIVE, so cleanup removes nothing and
         // the cursor must sweep the whole ring to cover it. Run enough calls to
         // wrap the ring at least once.
-        let mut seen: FxHashSet<ScanKey> = FxHashSet::default();
+        let mut seen: FxHashSet<ScanKey<IpAddr>> = FxHashSet::default();
         let calls = total.div_ceil(CLEANUP_BUDGET) + 1;
         for _ in 0..calls {
             core.examined_log.clear();
@@ -2150,9 +2214,9 @@ mod scan_tests {
     /// zone counts + slot back-pointers remain exact.
     #[test]
     fn indexes_stay_consistent_after_bounded_cleanup() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let total = CLEANUP_BUDGET + 128;
-        let mut live_keys: FxHashSet<ScanKey> = FxHashSet::default();
+        let mut live_keys: FxHashSet<ScanKey<IpAddr>> = FxHashSet::default();
         for i in 0..total {
             let zone = (i % 3) as u32;
             let src = IpAddr::V4(Ipv4Addr::from(0x0a20_0000u32 + i as u32));
@@ -2196,7 +2260,7 @@ mod scan_tests {
     /// eventually visited, and the per-zone index drains in lock-step.
     #[test]
     fn cleanup_drains_all_expired_within_ceil_calls() {
-        let mut core: ScanCore<u16> = ScanCore::default();
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::default();
         let total = CLEANUP_BUDGET * 3 + 7;
         for i in 0..total {
             let zone = (i % 8) as u32;
@@ -2224,8 +2288,8 @@ mod scan_tests {
     }
     /// #14673 helpers: seed a core with `n` zone-`zone` entries of given
     /// `(src, count, window_start)` directly (O(few), bypasses the cap).
-    fn seed_core(seed: u64, zone: u32, specs: &[(IpAddr, u16, u64)]) -> ScanCore<u16> {
-        let mut core: ScanCore<u16> = ScanCore::with_seed(seed);
+    fn seed_core(seed: u64, zone: u32, specs: &[(IpAddr, u16, u64)]) -> ScanCore<IpAddr, u16> {
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::with_seed(seed);
         for (src, count, start) in specs {
             let mut set = FxHashSet::default();
             for p in 0..*count {
@@ -2301,16 +2365,17 @@ mod scan_tests {
             Some(SCAN_DETECT_COUNT)
         );
 
-        // Port-scan instantiation (`u16` destinations).
+        // Port-scan instantiation (`PortScanKey = (src_ip, dst_ip)`, `u16` ports).
         let mut scan = PortScanTracker::default();
+        let dst = v4(2);
         let mut fired_at = None;
         for port in 0..2000u16 {
-            if scan.check(0, src, port, 1_000, 1_000_000) && fired_at.is_none() {
+            if scan.check(0, src, dst, port, 1_000, 1_000_000) && fired_at.is_none() {
                 fired_at = Some(port + 1);
             }
         }
         assert_eq!(fired_at, Some(SCAN_DETECT_COUNT as u16));
-        let entry = scan.core.per_src.get(&(0, src)).unwrap();
+        let entry = scan.core.per_src.get(&(0, (src, dst))).unwrap();
         assert_eq!(entry.distinct_count(), SCAN_DETECT_COUNT);
         assert!(
             entry.recorded_entry_bytes() <= SCAN_DETECT_COUNT * size_of::<Option<u16>>() + 64,
@@ -2318,6 +2383,55 @@ mod scan_tests {
             entry.recorded_entry_bytes()
         );
         assert_eq!(scan.skipped_pressure(), (2000 - SCAN_DETECT_COUNT) as u64);
+    }
+
+    /// #19243 memory-cap sizing guard: widening `PortScanTracker`'s key from
+    /// `(zone_id, src_ip)` to `(zone_id, (src_ip, dst_ip))` preserves the exact
+    /// per-zone cap (`MAX_SOURCES_PER_ZONE`), inline `SrcEntry<u16>` (64 B),
+    /// and bounded eviction under fan-out across distinct destination IPs.
+    #[test]
+    fn port_scan_memory_cap_with_dst_ip_key_19243() {
+        assert_eq!(size_of::<ScanKey<IpAddr>>(), 24);
+        assert_eq!(size_of::<ScanKey<PortScanKey>>(), 40);
+        assert_eq!(size_of::<SrcEntry<u16>>(), 64);
+
+        let mut scan = PortScanTracker::default();
+        let src = v4(1);
+        // One source fanning out to MAX_SOURCES_PER_ZONE distinct destination
+        // IPs saturates the per-zone key cap cleanly, with inline records only.
+        for i in 0..MAX_SOURCES_PER_ZONE {
+            let dst = IpAddr::V4(Ipv4Addr::from(0x0a10_0000u32 + i as u32));
+            assert!(!scan.check(0, src, dst, 80, 100, 1_000_000));
+        }
+        assert_eq!(scan.tracked_sources(), MAX_SOURCES_PER_ZONE);
+        let record_bytes: usize = scan
+            .core
+            .per_src
+            .values()
+            .map(SrcEntry::recorded_entry_bytes)
+            .sum();
+        assert_eq!(
+            record_bytes,
+            MAX_SOURCES_PER_ZONE * size_of::<SrcEntry<u16>>(),
+            "saturated port-scan zone holds MAX_SOURCES_PER_ZONE fixed 64 B records"
+        );
+        // A real port-scanner targeting a new dst_ip after saturation is
+        // admitted via bounded eviction (table stays at MAX_SOURCES_PER_ZONE)
+        // and fires on its SCAN_DETECT_COUNT-th distinct port.
+        let victim_dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50));
+        let mut fired = false;
+        for p in 0..(SCAN_DETECT_COUNT as u16) {
+            if scan.check(0, src, victim_dst, 2000 + p, 101, 1_000_000) {
+                fired = true;
+            }
+        }
+        assert!(
+            fired,
+            "a fresh (src, dst) port-scanner must be admitted via eviction and trip"
+        );
+        assert_eq!(scan.tracked_sources(), MAX_SOURCES_PER_ZONE);
+        assert!(scan.evicted_pressure() >= 1);
+        scan.core.assert_consistent();
     }
 
     /// #16498 zone-fill bound: a full zone (every source saturated at the
@@ -2339,7 +2453,7 @@ mod scan_tests {
         assert_eq!(size_of::<SrcEntry<u16>>(), 64);
 
         // Zone fill: every source at the detection count.
-        let mut sweep: ScanCore<IpAddr> = ScanCore::default();
+        let mut sweep: ScanCore<IpAddr, IpAddr> = ScanCore::default();
         for i in 0..MAX_SOURCES_PER_ZONE {
             let s = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i as u32));
             for d in 0..SCAN_DETECT_COUNT as u32 {
@@ -2396,8 +2510,8 @@ mod scan_tests {
         // static `take(64)` sampler would evict the scanner (8 < 9);
         // post-fix the rotating ring sample must find a count-1 victim.
         let total = 200usize;
-        let probe: ScanCore<u16> = {
-            let mut c: ScanCore<u16> = ScanCore::with_seed(0x14673);
+        let probe: ScanCore<IpAddr, u16> = {
+            let mut c: ScanCore<IpAddr, u16> = ScanCore::with_seed(0x14673);
             for i in 0..total {
                 let s = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i as u32));
                 let mut set = FxHashSet::default();
@@ -2465,7 +2579,7 @@ mod scan_tests {
             .collect();
         let mut core = seed_core(42, zone, &specs);
         assert_eq!(core.per_src.len(), total);
-        let mut sets: Vec<FxHashSet<ScanKey>> = Vec::new();
+        let mut sets: Vec<FxHashSet<ScanKey<IpAddr>>> = Vec::new();
         for _ in 0..3 {
             core.evict_examined_log.clear();
             assert!(core.evict_stalest_in_zone(zone, 1_000, window));
@@ -2474,7 +2588,7 @@ mod scan_tests {
                 "eviction examined {}, must be <= EVICT_SCAN_LIMIT",
                 core.evict_examined_log.len()
             );
-            let s: FxHashSet<ScanKey> = core.evict_examined_log.iter().copied().collect();
+            let s: FxHashSet<ScanKey<IpAddr>> = core.evict_examined_log.iter().copied().collect();
             sets.push(s);
         }
         assert!(
@@ -2503,8 +2617,8 @@ mod scan_tests {
             })
             .collect();
         let mut core = seed_core(7, zone, &specs);
-        let expected: FxHashSet<ScanKey> = core.key_ring.iter().copied().collect();
-        let mut seen: FxHashSet<ScanKey> = FxHashSet::default();
+        let expected: FxHashSet<ScanKey<IpAddr>> = core.key_ring.iter().copied().collect();
+        let mut seen: FxHashSet<ScanKey<IpAddr>> = FxHashSet::default();
         let mut fresh_counter: u32 = 0;
         for _ in 0..(total * 3) {
             core.evict_examined_log.clear();
@@ -2536,7 +2650,7 @@ mod scan_tests {
         let target = 9u32;
         let other = 1u32;
         let window = 1_000_000u64;
-        let mut core: ScanCore<u16> = ScanCore::with_seed(99);
+        let mut core: ScanCore<IpAddr, u16> = ScanCore::with_seed(99);
         // Many other-zone entries then a few target entries at the tail.
         for i in 0..2_000u32 {
             let s = IpAddr::V4(Ipv4Addr::from(0x0b00_0000u32 + i));
@@ -2582,7 +2696,7 @@ mod scan_tests {
         let specs: Vec<(IpAddr, u16, u64)> = (0..128u32)
             .map(|i| (IpAddr::V4(Ipv4Addr::from(0x0a03_0000u32 + i)), 3u16, 100))
             .collect();
-        let first_of = |seed: u64| -> ScanKey {
+        let first_of = |seed: u64| -> ScanKey<IpAddr> {
             let mut core = seed_core(seed, zone, &specs);
             core.evict_examined_log.clear();
             assert!(core.evict_stalest_in_zone(zone, 1_000, window));
@@ -2636,10 +2750,11 @@ mod scan_tests {
         let mut t = PortScanTracker::default();
         let zone = 1u32;
         let window = 10_000_000u64;
+        let dst = v4(2);
         // Fill the zone exactly to the cap with count-1 background sources.
         for i in 0..MAX_SOURCES_PER_ZONE {
             let src = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i as u32));
-            assert!(!t.check(zone, src, 80, 1_000, window));
+            assert!(!t.check(zone, src, dst, 80, 1_000, window));
         }
         assert_eq!(t.tracked_sources(), MAX_SOURCES_PER_ZONE);
         let scanner = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 200));
@@ -2651,7 +2766,7 @@ mod scan_tests {
         // the scanner once admitted. The scanner must reach 10.
         for round in 0..20u32 {
             for _ in 0..8 {
-                if t.check(zone, scanner, next_port, 2_000, window) {
+                if t.check(zone, scanner, dst, next_port, 2_000, window) {
                     detected = true;
                 }
                 next_port += 1;
@@ -2663,9 +2778,9 @@ mod scan_tests {
                 break;
             }
             let decoy = IpAddr::V4(Ipv4Addr::from(0x0c00_0000u32 + round));
-            assert!(!t.check(zone, decoy, 9999, 2_001, window));
+            assert!(!t.check(zone, decoy, dst, 9999, 2_001, window));
             assert!(
-                t.core.per_src.contains_key(&(zone, scanner)),
+                t.core.per_src.contains_key(&(zone, (scanner, dst))),
                 "scanner must survive decoy-triggered eviction round {round} (#14673)"
             );
         }

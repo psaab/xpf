@@ -6255,9 +6255,8 @@ fn port_scan_only_on_syn() {
     let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
 
     // ACK packets (a session-miss ACK still reaches the hook, but port-scan is
-    // SYN-only) never trigger port scan, no matter how many distinct ports.
-    // (IP-sweep on a miss ACK is a separate, intended count — its window is 0
-    // here so it never fires.)
+    // TCP initial-SYN only) never trigger port scan, no matter how many
+    // distinct ports.
     for port in 1000..1000 + super::scan::SCAN_DETECT_COUNT as u16 + 2 {
         let pkt = tcp_pkt(src, dst, 1234, port, TCP_ACK);
         assert_eq!(
@@ -6281,19 +6280,19 @@ fn ip_sweep_detected() {
     let detect = super::scan::SCAN_DETECT_COUNT as u32;
     let now = 1_000_000u64;
 
-    // The first SCAN_DETECT_COUNT-1 unique destinations within the window pass.
+    // The first SCAN_DETECT_COUNT-1 unique ICMP destinations within the window pass.
     for i in 0..(detect - 1) {
         let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0200u32 + i)); // 10.0.2.x
-        let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+        let pkt = icmp_pkt(src, dst, 64);
         assert_eq!(
             state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
             None
         );
     }
 
-    // The SCAN_DETECT_COUNT-th unique destination triggers IP sweep.
+    // The SCAN_DETECT_COUNT-th unique ICMP destination triggers IP sweep.
     let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_02ffu32));
-    let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+    let pkt = icmp_pkt(src, dst, 64);
     assert_eq!(
         state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
         Some("ip-sweep")
@@ -6310,10 +6309,10 @@ fn ip_sweep_resets_on_window_expiry() {
     let detect = super::scan::SCAN_DETECT_COUNT as u32;
     let now = 1_000_000u64;
 
-    // Fill the window: the first SCAN_DETECT_COUNT-1 destinations pass.
+    // Fill the window: the first SCAN_DETECT_COUNT-1 ICMP destinations pass.
     for i in 0..(detect - 1) {
         let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0200u32 + i));
-        let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+        let pkt = icmp_pkt(src, dst, 64);
         assert_eq!(
             state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
             None
@@ -6322,7 +6321,7 @@ fn ip_sweep_resets_on_window_expiry() {
 
     // The SCAN_DETECT_COUNT-th triggers.
     let dst_fire = IpAddr::V4(Ipv4Addr::from(0x0a00_02ffu32));
-    let pkt_fire = tcp_pkt(src, dst_fire, 1234, 80, TCP_SYN);
+    let pkt_fire = icmp_pkt(src, dst_fire, 64);
     assert_eq!(
         state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt_fire, now),
         Some("ip-sweep")
@@ -6331,40 +6330,192 @@ fn ip_sweep_resets_on_window_expiry() {
     // After the microsecond window expires the count resets and a single new
     // destination passes again.
     let dst_after = IpAddr::V4(Ipv4Addr::from(0x0a00_0300u32));
-    let pkt_after = tcp_pkt(src, dst_after, 1234, 80, TCP_SYN);
+    let pkt_after = icmp_pkt(src, dst_after, 64);
     assert_eq!(
         state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt_after, now + u64::from(SWEEP_W) + 1),
         None
     );
 }
 
+/// #19243 fail-on-revert: Junos `icmp ip-sweep` (and legacy `ip ip-sweep`)
+/// counts ONLY family-matched ICMPv4 / ICMPv6 new flows. Ordinary UDP, TCP SYN,
+/// and session-miss TCP ACK flows across many destination IPs must NOT drop as
+/// `ip-sweep` (`udp udp-sweep` and `tcp tcp-sweep` are separate screens).
 #[test]
-fn ip_sweep_works_with_udp() {
+fn ip_sweep_ignores_udp_and_tcp_new_flows_19243() {
     let mut profile = ScreenProfile::default();
     profile.ip_sweep_threshold = SWEEP_W;
     let mut state = make_state("trust", profile);
 
-    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
     let detect = super::scan::SCAN_DETECT_COUNT as u32;
     let now = 1_000_000u64;
 
-    for i in 0..(detect - 1) {
+    // 10+ UDP new flows from one source to distinct dst IPs within 5 ms pass.
+    let udp_src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
+    for i in 0..(detect + 2) {
         let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0200u32 + i));
-        let mut pkt = udp_pkt(src, dst);
-        pkt.dst_ip = dst;
+        let pkt = udp_pkt(udp_src, dst);
         assert_eq!(
             state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
-            None
+            None,
+            "UDP new flow #{i} must not count toward ICMP ip-sweep"
         );
     }
 
-    // The SCAN_DETECT_COUNT-th triggers.
-    let dst_fire = IpAddr::V4(Ipv4Addr::from(0x0a00_02ffu32));
-    let mut pkt_fire = udp_pkt(src, dst_fire);
-    pkt_fire.dst_ip = dst_fire;
+    // 10+ TCP initial SYNs from one source to distinct dst IPs within 5 ms pass.
+    let tcp_syn_src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2));
+    for i in 0..(detect + 2) {
+        let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0300u32 + i));
+        let pkt = tcp_pkt(tcp_syn_src, dst, 1234, 443, TCP_SYN);
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "TCP SYN new flow #{i} must not count toward ICMP ip-sweep"
+        );
+    }
+
+    // 10+ session-miss TCP ACKs from one source to distinct dst IPs pass.
+    let tcp_ack_src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3));
+    for i in 0..(detect + 2) {
+        let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0400u32 + i));
+        let pkt = tcp_pkt(tcp_ack_src, dst, 1234, 443, TCP_ACK);
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "TCP ACK miss #{i} must not count toward ICMP ip-sweep"
+        );
+    }
+
+    // Mismatched IPv4 + ICMPv6 (proto 58) and IPv6 + ICMPv4 (proto 1) do not count.
+    let mismatch_v4_src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 4));
+    for i in 0..(detect + 2) {
+        let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0500u32 + i));
+        let mut pkt = icmp_pkt(mismatch_v4_src, dst, 64);
+        pkt.protocol = PROTO_ICMPV6;
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "IPv4 packet carrying PROTO_ICMPV6 must not count toward ip-sweep"
+        );
+    }
+    let mismatch_v6_src = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 4));
+    for i in 0..(detect + 2) {
+        let dst = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, (i + 1) as u16));
+        let mut pkt = icmp_pkt(mismatch_v6_src, dst, 64);
+        pkt.protocol = PROTO_ICMP;
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "IPv6 packet carrying PROTO_ICMP must not count toward ip-sweep"
+        );
+    }
+
+    // Genuine IPv4 ICMP sweep from `udp_src` still starts at 0 (prior UDP flows
+    // did not pollute it) and trips on the SCAN_DETECT_COUNT-th destination.
+    for i in 0..(detect - 1) {
+        let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0600u32 + i));
+        let pkt = icmp_pkt(udp_src, dst, 64);
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "ICMPv4 probe #{i} before threshold should pass"
+        );
+    }
+    let icmp_v4_fire = icmp_pkt(udp_src, IpAddr::V4(Ipv4Addr::from(0x0a00_06ffu32)), 64);
     assert_eq!(
-        state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt_fire, now),
+        state.scan_sweep_drop_on_new_flow("trust", ZID, &icmp_v4_fire, now),
         Some("ip-sweep")
+    );
+
+    // Genuine IPv6 ICMPv6 sweep trips on the SCAN_DETECT_COUNT-th destination.
+    let v6_src = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1));
+    for i in 0..(detect - 1) {
+        let dst = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, (i + 1) as u16));
+        let pkt = icmp_pkt(v6_src, dst, 64);
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "ICMPv6 probe #{i} before threshold should pass"
+        );
+    }
+    let icmp_v6_fire = icmp_pkt(
+        v6_src,
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0xff)),
+        64,
+    );
+    assert_eq!(
+        state.scan_sweep_drop_on_new_flow("trust", ZID, &icmp_v6_fire, now),
+        Some("ip-sweep")
+    );
+}
+
+/// #19243 fail-on-revert: Junos `tcp port-scan` counts distinct destination
+/// TCP ports per `(zone_id, src_ip, dst_ip)` — initial SYNs to distinct ports
+/// across distinct destination IPs must NOT sum into a single port-scan drop,
+/// while `SCAN_DETECT_COUNT` distinct ports to ONE destination IP DO drop.
+#[test]
+fn port_scan_scoped_per_dst_ip_19243() {
+    let mut profile = ScreenProfile::default();
+    profile.port_scan_threshold = SWEEP_W;
+    let mut state = make_state("trust", profile);
+
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
+    let detect = super::scan::SCAN_DETECT_COUNT as u16;
+    let now = 1_000_000u64;
+
+    // 10+ TCP initial SYNs to distinct ports across distinct dst IPs must pass.
+    for i in 0..(detect + 5) {
+        let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0200u32 + u32::from(i)));
+        let pkt = tcp_pkt(src, dst, 1234, 8000 + i, TCP_SYN);
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "TCP SYN to distinct dst_ip #{i} must not sum across destination IPs"
+        );
+    }
+
+    // Two targets each receiving (detect - 1) distinct ports from the same src
+    // do not cross-count; each trips independently on its own detect-th port.
+    let dst_a = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 1));
+    let dst_b = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 2));
+    for p in 0..(detect - 1) {
+        let pkt_a = tcp_pkt(src, dst_a, 1234, 4000 + p, TCP_SYN);
+        assert_eq!(state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt_a, now), None);
+        let pkt_b = tcp_pkt(src, dst_b, 1234, 5000 + p, TCP_SYN);
+        assert_eq!(state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt_b, now), None);
+    }
+    let pkt_b_fire = tcp_pkt(src, dst_b, 1234, 5999, TCP_SYN);
+    assert_eq!(
+        state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt_b_fire, now),
+        Some("port-scan")
+    );
+    let pkt_a_fire = tcp_pkt(src, dst_a, 1234, 4999, TCP_SYN);
+    assert_eq!(
+        state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt_a_fire, now),
+        Some("port-scan")
+    );
+
+    // IPv6 parity: distinct ports across distinct IPv6 dst IPs pass, while
+    // `detect` distinct ports to one IPv6 dst IP drop.
+    let v6_src = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1));
+    for i in 0..(detect + 2) {
+        let dst = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 4, 0, 0, 0, 0, i + 1));
+        let pkt = tcp_pkt(v6_src, dst, 1234, 6000 + i, TCP_SYN);
+        assert_eq!(
+            state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
+            None,
+            "IPv6 TCP SYN to distinct dst_ip #{i} must not sum across destination IPs"
+        );
+    }
+    let v6_dst = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 5, 0, 0, 0, 0, 1));
+    for p in 0..(detect - 1) {
+        let pkt = tcp_pkt(v6_src, v6_dst, 1234, 7000 + p, TCP_SYN);
+        assert_eq!(state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now), None);
+    }
+    let v6_fire = tcp_pkt(v6_src, v6_dst, 1234, 7999, TCP_SYN);
+    assert_eq!(
+        state.scan_sweep_drop_on_new_flow("trust", ZID, &v6_fire, now),
+        Some("port-scan")
     );
 }
 
@@ -6389,10 +6540,9 @@ fn established_traffic_does_not_count_toward_sweep_via_check_packet() {
     let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
     let detect = super::scan::SCAN_DETECT_COUNT as u32;
     let now = 1_000_000u64;
-    // A high-fan-out established client: ACKs to many destinations on many
-    // ports. None of these are SYNs; in production they would be session
-    // hits. `check_packet` must pass every one — sweep is NOT evaluated
-    // here anymore.
+    // A high-fan-out established client: ACKs and ICMP replies to many
+    // destinations. In production they would be session hits. `check_packet`
+    // must pass every one — sweep is NOT evaluated here anymore.
     for i in 1..=10u8 {
         let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 2, i));
         let pkt = tcp_pkt(src, dst, 1234, 1000 + i as u16, TCP_ACK);
@@ -6402,19 +6552,26 @@ fn established_traffic_does_not_count_toward_sweep_via_check_packet() {
             "established ACK to dst .{} must not count toward sweep on the pre-session stage",
             i
         );
+        let icmp = icmp_pkt(src, dst, 64);
+        assert_eq!(
+            state.check_packet("trust", &icmp, 100),
+            ScreenVerdict::Pass,
+            "pre-session check_packet must not count ICMP to dst .{} toward sweep",
+            i
+        );
     }
-    // And a genuine new-flow sweep still fires on the miss hook: the first
-    // SCAN_DETECT_COUNT-1 distinct destinations pass, the next fires.
+    // And a genuine new-flow ICMP sweep still fires on the miss hook: the
+    // first SCAN_DETECT_COUNT-1 distinct destinations pass, the next fires.
     for i in 0..(detect - 1) {
         let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0300u32 + i)); // 10.0.3.x
-        let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+        let pkt = icmp_pkt(src, dst, 64);
         assert_eq!(
             state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
             None
         );
     }
     let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_03ffu32));
-    let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+    let pkt = icmp_pkt(src, dst, 64);
     assert_eq!(
         state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, now),
         Some("ip-sweep")
@@ -6439,10 +6596,10 @@ fn scan_sweep_per_zone_no_cross_count() {
     let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
     let detect = super::scan::SCAN_DETECT_COUNT as u32;
     let now = 1_000_000u64;
-    // Source sweeps zoneA: SCAN_DETECT_COUNT-1 unique dsts (no drop yet).
+    // Source sweeps zoneA: SCAN_DETECT_COUNT-1 unique ICMP dsts (no drop yet).
     for i in 0..(detect - 1) {
         let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0200u32 + i));
-        let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+        let pkt = icmp_pkt(src, dst, 64);
         assert_eq!(
             state.scan_sweep_drop_on_new_flow("zoneA", 1, &pkt, now),
             None
@@ -6451,16 +6608,16 @@ fn scan_sweep_per_zone_no_cross_count() {
     // Same source in zoneB starts fresh — the same count still passes.
     for i in 0..(detect - 1) {
         let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_0900u32 + i));
-        let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+        let pkt = icmp_pkt(src, dst, 64);
         assert_eq!(
             state.scan_sweep_drop_on_new_flow("zoneB", 2, &pkt, now),
             None,
             "zoneB must not inherit zoneA's sweep history for the same source",
         );
     }
-    // zoneB's SCAN_DETECT_COUNT-th unique dst crosses zoneB's own count.
+    // zoneB's SCAN_DETECT_COUNT-th unique ICMP dst crosses zoneB's own count.
     let dst = IpAddr::V4(Ipv4Addr::from(0x0a00_09ffu32));
-    let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+    let pkt = icmp_pkt(src, dst, 64);
     assert_eq!(
         state.scan_sweep_drop_on_new_flow("zoneB", 2, &pkt, now),
         Some("ip-sweep")
@@ -6537,11 +6694,11 @@ fn scan_sweep_state_bounded_and_records_pressure() {
     assert_eq!(state.scan_sweep_skipped_pressure(), 0);
     assert_eq!(state.scan_sweep_evicted_pressure(), 0);
     let cap = super::scan::max_sources_per_zone_for_test();
-    // Far more distinct sources than the per-zone cap.
+    // Far more distinct ICMP sources than the per-zone cap.
     for i in 0..(cap + 200) {
         let src = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i as u32));
         let dst = IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1));
-        let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+        let pkt = icmp_pkt(src, dst, 64);
         // Must never return a drop reason from overflow (no fail-open).
         assert_eq!(
             state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, 100),
@@ -6633,12 +6790,12 @@ fn scan_table_pressure_event_fires_rarely_under_flood() {
     // No evictions yet → no pressure-event transition.
     assert!(!state.take_scan_table_pressure_event());
 
-    // Saturate, then churn many fresh sources to force sustained eviction.
+    // Saturate, then churn many fresh ICMP sources to force sustained eviction.
     let dst = IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1));
     let mut events = 0u32;
     for i in 0..(cap + 2_000) {
         let src = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i as u32));
-        let pkt = tcp_pkt(src, dst, 1234, 80, TCP_SYN);
+        let pkt = icmp_pkt(src, dst, 64);
         let _ = state.scan_sweep_drop_on_new_flow("trust", ZID, &pkt, 100);
         if state.take_scan_table_pressure_event() {
             events += 1;

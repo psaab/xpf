@@ -60,16 +60,22 @@ off (threshold 0).
 |---------------------|---------|-------------|
 | `icmp flood`        | 1000    | Junos `icmp flood threshold` default of 1000 pps |
 | `udp flood`         | 1000    | Junos `udp flood threshold` default of 1000 pps |
-| `tcp port-scan`     | 10      | Junos flags a port scan at 10 distinct destination ports |
-| `ip ip-sweep`       | 10      | Junos flags an address sweep at 10 distinct destination addresses |
+| `tcp port-scan`     | 5000    | Junos flags a TCP port scan at 10 distinct destination ports to a single destination IP within the window (default 5000 us) |
+| `icmp ip-sweep` (`ip ip-sweep`) | 5000 | Junos flags an ICMP address sweep at 10 distinct destination addresses from one source within the window (default 5000 us) |
 
-Note on the scan/sweep defaults (#4114): Junos expresses the port-scan /
-ip-sweep `threshold` as a MICROSECOND time WINDOW (default 5000) within which
-10 distinct ports / addresses trigger detection. xpf now matches this: the
-`threshold` is the detection window in microseconds and the detection COUNT is
-the fixed `SCAN_DETECT_COUNT` (10) in `scan.rs`. The default is 5000 (the Junos
-default window). Before #4114 xpf had these swapped — a configurable COUNT over
-a hard-coded 10-second window — so a copied Junos `threshold 5000` was misread
+Note on the scan/sweep defaults and scoping (#4114, #19243): Junos expresses
+the port-scan / ip-sweep `threshold` as a MICROSECOND time WINDOW (default
+5000) within which 10 distinct ports / addresses trigger detection. xpf now
+matches this: the `threshold` is the detection window in microseconds and the
+detection COUNT is the fixed `SCAN_DETECT_COUNT` (10) in `scan.rs`. The default
+is 5000 (the Junos default window). #19243 aligns protocol and key scoping with
+Junos SRX: `tcp port-scan` tracks distinct destination TCP ports per
+`(zone_id, src_ip, dst_ip)` on TCP initial SYNs (ports to distinct destination
+IPs do not sum), and `icmp ip-sweep` (and its legacy `ip ip-sweep` alias)
+tracks distinct destination IPs per `(zone_id, src_ip)` on family-matched
+ICMPv4/ICMPv6 new flows only (TCP, UDP, and other protocols do not count).
+Before #4114 xpf had the window/count swapped — a configurable COUNT over a
+hard-coded 10-second window — so a copied Junos `threshold 5000` was misread
 as a count and clamped to never-fire, while the default-armed sweep false-
 dropped normal browsing. The compiler emits a commit-time advisory
 (`validateScreenScanSweepWindows`) when a value falls outside the Junos

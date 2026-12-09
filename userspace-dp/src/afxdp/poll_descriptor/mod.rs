@@ -5892,17 +5892,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             .map(|s| s.as_str())
                             .unwrap_or("");
                         let to_zone: &str;
-                        // #2210 + #2209: port-scan / IP-sweep screen
+                        // #2210 + #2209 + #19243: port-scan / IP-sweep screen
                         // detection at the new-flow / session-MISS
                         // decision. Running it HERE (not on the per-packet
                         // pre-session stage) is what fixes the #2210
                         // false positives: an established flow's packets
                         // are session HITS and never reach this point, so
-                        // mid-stream ACKs/data no longer inflate the sweep
-                        // counter. port-scan keeps its TCP-initial-SYN
-                        // gate; IP-sweep counts the new flow on any
-                        // protocol. State is per-`(from_zone_id, src_ip)`
-                        // and bounded (see `screen/scan.rs`). The reason
+                        // mid-stream packets/replies never inflate the
+                        // counters. port-scan keeps its TCP-initial-SYN
+                        // gate keyed per `(from_zone_id, src_ip, dst_ip)`;
+                        // ip-sweep counts family-matched ICMP/ICMPv6 new
+                        // flows keyed per `(from_zone_id, src_ip)`. State
+                        // is bounded (see `screen/scan.rs`). The reason
                         // is `port-scan` / `ip-sweep`; emit + recycle in
                         // the shared block below.
                         // #2227 MINOR-5: parse the screen 5-tuple ONCE on
