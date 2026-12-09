@@ -371,6 +371,22 @@ ExecStart=%s
 	return r.cfg.Sys.WriteUnitDropin(r.cfg.Unit, unitDropinName, content)
 }
 
+// releaseUnsupportedBootBarriersForRollback (#19403) removes any standing
+// boot-barrier nftables table (`xpf_input_barrier`, `xpf_transit_barrier`)
+// that the rolled-back daemon binary predates and therefore cannot release on
+// startup. For example, if a forward cut from a pre-#10751 daemon failed
+// HelperHealthy before first apply after systemd started
+// xpf-input-closed.service, auto-rollback back to the pre-#10751 daemon would
+// otherwise boot into an unremovable global INPUT DROP table. Best-effort:
+// never blocks StartUnit, and a no-op whenever the rollback target implements
+// the barrier verbs (or cannot be proven pre-barrier).
+func (r *Runner) releaseUnsupportedBootBarriersForRollback(ver string) {
+	xpfd := filepath.Join(r.versionDir(ver), "xpfd")
+	if err := r.cfg.Sys.ReleaseUnsupportedBootBarriers(xpfd); err != nil {
+		r.logf("upgrade: rollback to %s: WARN release unsupported boot barriers: %v", ver, err)
+	}
+}
+
 // rollback performs binary+DB-atomic rollback to the previous version
 // (standalone auto-rollback, plan §6.4). Order is mandatory:
 //
@@ -484,6 +500,7 @@ func (r *Runner) rollback(j *Journal) error {
 	if dbAlreadyRestored && swapState == dbSwapClean {
 		if cur, cerr := r.readCurrentVersion(); cerr == nil && cur == j.PreviousVersion {
 			if herr := r.cfg.Sys.HelperHealthy(j.PreviousVersion, r.cfg.StartHealthDeadline); herr == nil {
+				r.releaseUnsupportedBootBarriersForRollback(j.PreviousVersion)
 				r.logf("upgrade: rollback: rolled-back daemon %s is already running and healthy; completing the rollback without stopping it", j.PreviousVersion)
 				return r.clearJournal()
 			} else {
@@ -561,6 +578,9 @@ func (r *Runner) rollback(j *Journal) error {
 	if err := r.flipToleratingKernelArmRestamp(j.PreviousVersion); err != nil {
 		return fmt.Errorf("rollback: re-flip to previous version %s: %w", j.PreviousVersion, err)
 	}
+	// 3b. (#19403) Clear any standing boot-barrier table that PreviousVersion
+	// predates and therefore cannot release on startup (best-effort).
+	r.releaseUnsupportedBootBarriersForRollback(j.PreviousVersion)
 	// 4. start the old daemon.
 	if err := r.cfg.Sys.StartUnit(r.cfg.Unit); err != nil {
 		return fmt.Errorf("rollback: start previous daemon: %w", err)

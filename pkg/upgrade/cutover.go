@@ -616,6 +616,9 @@ func (r *Runner) Run(opts Options) (err error) {
 			r.logf("upgrade: staged version %s differs from journaled target %s; "+
 				"recovering and starting fresh", stagedVer, j.TargetVersion)
 			if j.State == StateStopped {
+				if j.PreviousVersion != "" {
+					r.releaseUnsupportedBootBarriersForRollback(j.PreviousVersion)
+				}
 				if startErr := r.cfg.Sys.StartUnit(r.cfg.Unit); startErr != nil {
 					// #5846: the KNOWN-GOOD daemon (current names PreviousVersion:
 					// the stopped cut never flipped it, or the recovery above

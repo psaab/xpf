@@ -124,6 +124,12 @@ type System interface {
 	// (pre-#19418 binaries) returns (false, nil); an exec error or malformed
 	// probe output returns a non-nil error.
 	SupportsVerifyDataplaneBoot(bin string) (bool, error)
+	// ReleaseUnsupportedBootBarriers removes any standing boot-barrier nftables
+	// table (`xpf_input_barrier`, `xpf_transit_barrier`) that targetBin
+	// positively reports as `xpfd: unknown command "<verb>"` (#19403), so a
+	// rollback to a pre-barrier daemon never leaves an unremovable DROP table
+	// standing in the kernel.
+	ReleaseUnsupportedBootBarriers(targetBin string) error
 	// ProtocolVersions runs the target binary's pure `protocol-versions`
 	// probe (#14991) and parses its HA / session-sync protocol constants.
 	// It MUST NOT start a daemon or mutate runtime state. A malformed or

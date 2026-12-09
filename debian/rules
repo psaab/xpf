@@ -238,6 +238,8 @@ override_dh_auto_install:
 	@# foreign-host install gets the full A4 substrate (the bake also stages the
 	@# A/B ESP slot dirs, which are image-specific).
 	install -d debian/xpf/usr/local/sbin
+	install -m 0755 scripts/image/xpf-boot-fence \
+	                debian/xpf/usr/local/sbin/xpf-boot-fence
 	install -m 0755 scripts/image/xpf-uefi-slots \
 	                debian/xpf/usr/local/sbin/xpf-uefi-slots
 	install -m 0755 scripts/image/xpf-kernel-promote \

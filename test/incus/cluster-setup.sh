@@ -1382,8 +1382,10 @@ deploy_vm() {
 	# Install systemd units
 	info "Installing systemd services on $vm..."
 	incus file push "${SCRIPT_DIR}/xpfd.service" "${rinst}/etc/systemd/system/xpfd.service"
-	# #9852 / #10751: stage and start both barriers before raw xpfd; their
-	# RequiredBy= systemd-networkd.service dependencies protect every reboot.
+	# #9852 / #10751 / #19403: stage the boot-fence launcher and both barriers
+	# before raw xpfd; their RequiredBy= systemd-networkd.service dependencies
+	# protect every reboot.
+	incus file push "${PROJECT_ROOT}/scripts/image/xpf-boot-fence" "${rinst}/usr/local/sbin/xpf-boot-fence" --uid 0 --gid 0 --mode 0755
 	incus file push "${PROJECT_ROOT}/scripts/image/xpf-transit-closed.service" "${rinst}/etc/systemd/system/xpf-transit-closed.service"
 	incus file push "${PROJECT_ROOT}/scripts/image/xpf-input-closed.service" "${rinst}/etc/systemd/system/xpf-input-closed.service"
 	incus exec "$rinst" -- systemctl daemon-reload

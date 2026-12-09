@@ -40,9 +40,15 @@ Before=shutdown.target
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=30
+# Pin $PATH to distribution directories (#6601/#19403).
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Do not prefix this command with `-`: failure MUST fail this required unit,
 # and therefore prevent systemd-networkd from creating bridge forwarding.
-ExecStart=/usr/local/sbin/xpfd transit-barrier close
+# #19403: xpf-boot-fence executes /usr/local/sbin/xpfd fail-closed, skipping
+# with a WARNING only when the live daemon binary explicitly reports
+# `xpfd: unknown command "transit-barrier"` (pre-#9852 staged-only/rollback
+# window where the live daemon cannot release xpf_transit_barrier).
+ExecStart=/usr/local/sbin/xpf-boot-fence transit-barrier close
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=xpf-transit-closed

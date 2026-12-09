@@ -231,6 +231,7 @@ run_incus_py() {
 # would false-fail on array syntax.
 hdr "shell syntax (parse check)"
 SH_SCRIPTS="
+scripts/image/xpf-boot-fence
 scripts/image/xpf-day0-config
 scripts/image/xpf-grow-root
 scripts/image/xpf-uefi-slots
@@ -313,6 +314,7 @@ test/xsk-repro/selftest-probe-filter_6898.sh
 test/xsk-repro/selftest-veth-netns_19574.sh
 debian/xpf.apt-binary-floor-check
 test/debian/binary-floor-downgrade-test.sh
+test/debian/boot-fence-staged-upgrade-test.sh
 "
 shn_err="${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-selftest-shn.$$"
 for s in $SH_SCRIPTS; do
@@ -423,6 +425,7 @@ run_shell test/debian/preinst-migrate-test.sh
 run_shell test/debian/preinst-safe-segment-test.sh
 run_shell test/debian/preinst-implicit-discard-test.sh
 run_shell test/debian/binary-floor-downgrade-test.sh
+run_shell test/debian/boot-fence-staged-upgrade-test.sh
 # #7423: the mutation harness's scoring library. Hermetic (fixture logs). The
 # refusal cell is the one that matters -- a runner that gates in one language
 # scores every cross-language mutation as an ESCAPE, which is a claim that the

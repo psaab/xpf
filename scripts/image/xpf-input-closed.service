@@ -94,8 +94,15 @@ Before=shutdown.target
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=30
-ExecStart=/usr/local/sbin/xpfd input-barrier ensure
-ExecReload=/usr/local/sbin/xpfd input-barrier ensure
+# Pin $PATH to distribution directories (#6601/#19403).
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Do not prefix these commands with `-`: real failures MUST fail this required
+# unit. #19403: xpf-boot-fence executes /usr/local/sbin/xpfd fail-closed,
+# skipping with a WARNING only when the live daemon binary explicitly reports
+# `xpfd: unknown command "input-barrier"` (pre-#10751 staged-only/rollback
+# window where the live daemon cannot release xpf_input_barrier).
+ExecStart=/usr/local/sbin/xpf-boot-fence input-barrier ensure
+ExecReload=/usr/local/sbin/xpf-boot-fence input-barrier ensure
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=xpf-input-closed

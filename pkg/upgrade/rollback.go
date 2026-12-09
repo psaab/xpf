@@ -424,6 +424,7 @@ func (r *Runner) executeRollback(plan rollbackPlan, j *Journal, opts RollbackOpt
 				// still running plan.fromVersion must proceed through stop/start.
 				if exe, rerr := r.cfg.Sys.RunningUnitExe(r.cfg.Unit); rerr == nil && r.exeMatchesVersion(exe, plan.toVersion) {
 					if opts.SkipHealthCheck {
+						r.releaseUnsupportedBootBarriersForRollback(plan.toVersion)
 						r.logf("upgrade: rollback: destination daemon %s is already running; completing the resumed rollback without stopping it", plan.toVersion)
 						if err := r.clearJournal(); err != nil {
 							return fmt.Errorf("upgrade --rollback: clear rollback journal: %w", err)
@@ -431,6 +432,7 @@ func (r *Runner) executeRollback(plan rollbackPlan, j *Journal, opts RollbackOpt
 						return r.finishCommittedRollback(plan.toVersion, opts.SignalGuard)
 					}
 					if herr := r.cfg.Sys.HelperHealthy(plan.toVersion, r.cfg.StartHealthDeadline); herr == nil {
+						r.releaseUnsupportedBootBarriersForRollback(plan.toVersion)
 						r.logf("upgrade: rollback: destination daemon %s is already running and healthy; completing the resumed rollback without stopping it", plan.toVersion)
 						if err := r.clearJournal(); err != nil {
 							return fmt.Errorf("upgrade --rollback: clear rollback journal: %w", err)
@@ -514,6 +516,7 @@ func (r *Runner) executeRollback(plan rollbackPlan, j *Journal, opts RollbackOpt
 	if err := r.flipToleratingKernelArmRestamp(plan.toVersion); err != nil {
 		return fmt.Errorf("upgrade --rollback: re-flip to target %s: %w", plan.toVersion, err)
 	}
+	r.releaseUnsupportedBootBarriersForRollback(plan.toVersion)
 	if err := r.cfg.Sys.StartUnit(r.cfg.Unit); err != nil {
 		return fmt.Errorf("upgrade --rollback: start target daemon %s: %w", plan.toVersion, err)
 	}

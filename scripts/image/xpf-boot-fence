@@ -1,0 +1,103 @@
+#!/bin/sh
+# xpf-boot-fence (#19403) — live-daemon-matched launcher for dpkg-live
+# pre-networkd boot-fence units (xpf-transit-closed.service,
+# xpf-input-closed.service, and any future verb-dependent boot-fence unit).
+#
+# Why this launcher exists:
+#   dpkg unpacks and enables the boot-fence units under /lib/systemd/system/
+#   at upgrade time (with RequiredBy=systemd-networkd.service and
+#   RequiredBy=xpfd.service), while on clustered nodes (stage-only), deferred
+#   cuts, or after `xpfd upgrade --rollback`, /usr/local/sbin/xpfd still
+#   resolves through /var/lib/xpf/versions/current/xpfd to the OLD live
+#   binary. Invoking a newly-introduced barrier verb on a pre-barrier live
+#   binary hits `cmdUnknown` (`xpfd: unknown command "<verb>"`, exit 1) and
+#   fails both RequiredBy= dependents (`systemd-networkd` and `xpfd`) with
+#   result=dependency.
+#
+# Why we MUST NOT execute /usr/local/share/xpf/staged/xpfd to arm a barrier
+# that the live daemon predates:
+#   The boot barriers and their daemon-side teardown/handoff landed together
+#   (`xpf_input_barrier` + RemoveEarlyInputBarrier in #10751 / 0ab1c7d877;
+#   `xpf_transit_barrier` in #7191 / ae598d6a59 and `transit-barrier` in
+#   #9852 / 4616fbd05e). Arming `table inet xpf_input_barrier` (hook input
+#   priority 12, policy DROP) via the newer staged binary while
+#   versions/current/xpfd is a pre-#10751 daemon permanently drops SSH, VRRP,
+#   HA heartbeat, session sync, BGP, OSPF, and gRPC even after xpfd starts,
+#   because the pre-#10751 daemon has no code to remove xpf_input_barrier.
+#   Similarly, arming `xpf_transit_barrier` while versions/current/xpfd
+#   predates #7191 permanently drops kernel/bridge forward traffic.
+#
+# Fail-closed contract:
+#   - Always invokes the live /usr/local/sbin/xpfd directly (same binary that
+#     xpfd.service runs; works identically on .deb, baked-image, Incus raw,
+#     and `make install` layouts).
+#   - Uses zero temp files (safe on early-boot / read-only rootfs before
+#     /tmp or /var/tmp is mounted).
+#   - Missing, non-executable, directory, dangling-symlink, corrupt, crashing,
+#     or failing /usr/local/sbin/xpfd ALWAYS exits non-zero (fail-closed ->
+#     blocks systemd-networkd / xpfd).
+#   - Real barrier errors (netlink, nftables, EPERM, usage errors, non-1 exit)
+#     ALWAYS exit with xpfd's exact non-zero exit code (fail-closed).
+#   - Skips with an explicit journal WARNING (exit 0) ONLY when ALL hold:
+#       1. xpfd exited with status 1, AND
+#       2. the first line of xpfd's stderr is literally:
+#            xpfd: unknown command "<verb>"
+#     proving the live daemon binary predates <verb> (and therefore cannot
+#     release that barrier table). As soon as `xpfd upgrade` / `--rolling`
+#     flips versions/current to a barrier-capable binary (even if driven by
+#     an older xpfd), the next invocation arms the barrier fail-closed with
+#     no stale drop-ins to clean up.
+
+set -u
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+XPFD_BIN=/usr/local/sbin/xpfd
+
+if [ "$#" -lt 2 ]; then
+    printf 'xpf-boot-fence: usage: xpf-boot-fence <verb> <arg>...\n' >&2
+    exit 1
+fi
+
+verb="$1"
+case "$verb" in
+    ''|-*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*)
+        printf 'xpf-boot-fence: invalid barrier verb %s\n' "$verb" >&2
+        exit 1
+        ;;
+esac
+
+if [ ! -f "$XPFD_BIN" ] || [ ! -x "$XPFD_BIN" ]; then
+    printf 'xpf-boot-fence: %s is missing or not executable\n' "$XPFD_BIN" >&2
+    exit 1
+fi
+
+rc=0
+exec 3>&1
+err_out=$("$XPFD_BIN" "$@" 2>&1 1>&3 3>&-) || rc=$?
+exec 3>&-
+
+if [ "$rc" -eq 0 ]; then
+    if [ -n "$err_out" ]; then
+        printf '%s\n' "$err_out" >&2
+    fi
+    exit 0
+fi
+
+nl='
+'
+first_line="${err_out%%"$nl"*}"
+expected_unknown="xpfd: unknown command \"$verb\""
+
+if [ "$rc" -eq 1 ] && [ "$first_line" = "$expected_unknown" ]; then
+    resolved=$(readlink -f "$XPFD_BIN" 2>/dev/null || printf '%s' "$XPFD_BIN")
+    printf 'xpf-boot-fence: WARNING live %s (%s) does not support %s (predates boot fence and cannot release it); skipping until cut-over to a barrier-capable version (#19403)\n' \
+        "$XPFD_BIN" "$resolved" "$verb" >&2
+    exit 0
+fi
+
+if [ -n "$err_out" ]; then
+    printf '%s\n' "$err_out" >&2
+fi
+exit "$rc"

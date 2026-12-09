@@ -38,7 +38,7 @@ func TestTransitBarrierBootUnitFailsClosed9852(t *testing.T) {
 	}{
 		{section: unitSection, want: "After=nftables.service"},
 		{section: unitSection, want: "Before=network-pre.target systemd-networkd.service frr.service xpfd.service"},
-		{section: serviceSection, want: "ExecStart=/usr/local/sbin/xpfd transit-barrier close"},
+		{section: serviceSection, want: "ExecStart=/usr/local/sbin/xpf-boot-fence transit-barrier close"},
 		{section: installSection, want: "RequiredBy=systemd-networkd.service"},
 		{section: serviceSection, want: "Type=oneshot"},
 		{section: serviceSection, want: "RemainAfterExit=yes"},
@@ -92,12 +92,15 @@ func TestTransitBarrierBootStaging9852(t *testing.T) {
 			want: []string{
 				"cp scripts/image/xpf-transit-closed.service debian/xpf.xpf-transit-closed.service",
 				"dh_installsystemd --no-start --no-stop-on-upgrade --name=xpf-transit-closed",
+				"scripts/image/xpf-boot-fence",
+				"debian/xpf/usr/local/sbin/xpf-boot-fence",
 			},
 		},
 		{
 			name: "baked image",
 			path: filepath.Join(root, "scripts", "image", "bake.py"),
 			want: []string{
+				"--copy-in\", f\"{HERE}/xpf-boot-fence:/usr/local/sbin",
 				"--copy-in\", f\"{HERE}/xpf-transit-closed.service:/usr/lib/systemd/system",
 				"systemctl enable xpf-transit-closed.service",
 			},
@@ -106,6 +109,7 @@ func TestTransitBarrierBootStaging9852(t *testing.T) {
 			name: "standalone Incus",
 			path: filepath.Join(root, "test", "incus", "setup.sh"),
 			want: []string{
+				"${PROJECT_ROOT}/scripts/image/xpf-boot-fence",
 				"${PROJECT_ROOT}/scripts/image/xpf-transit-closed.service",
 				"systemctl enable --now xpf-transit-closed.service",
 			},
@@ -114,6 +118,7 @@ func TestTransitBarrierBootStaging9852(t *testing.T) {
 			name: "cluster Incus",
 			path: filepath.Join(root, "test", "incus", "cluster-setup.sh"),
 			want: []string{
+				"${PROJECT_ROOT}/scripts/image/xpf-boot-fence",
 				"${PROJECT_ROOT}/scripts/image/xpf-transit-closed.service",
 				"systemctl enable --now xpf-transit-closed.service",
 			},

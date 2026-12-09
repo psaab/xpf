@@ -1185,6 +1185,30 @@ case (NOT implemented here — see #1922).
   preserving intentional `systemctl disable`, admin `/dev/null` masks, and
   `apt purge` cleanup (including sweeping any orphan `.dsh-also.xpf-tmp.*`
   temp files).
+- BOOT-FENCE STAGED-UPGRADE / ROLLBACK SAFETY (`#19403`): `xpf-transit-closed.service`
+  and `xpf-input-closed.service` (and any future verb-dependent boot-fence
+  unit) go live in `/lib/systemd/system` at dpkg unpack while
+  `/usr/local/sbin/xpfd` -> `versions/current/xpfd` remains on the OLD binary
+  during clustered stage-only windows, deferred cuts, and rollbacks. Both units
+  invoke `/usr/local/sbin/xpf-boot-fence <verb> <arg>...` (staged in lockstep
+  by `debian/rules`, `scripts/image/bake.py`, `test/incus/{setup,cluster-setup}.sh`,
+  and `Makefile install`), which executes the live `/usr/local/sbin/xpfd`
+  directly (zero temp files, fail-closed on missing/corrupt/crashing binary or
+  any real barrier error) and skips with an explicit journal WARNING (exit 0)
+  ONLY when the live binary exits 1 with line 1 literally
+  `xpfd: unknown command "<verb>"`. We deliberately do NOT execute
+  `/usr/local/share/xpf/staged/xpfd` to arm a barrier the live daemon predates:
+  pre-`#10751` daemons lack `RemoveEarlyInputBarrier` and pre-`#7191` daemons
+  lack `RemoveTransitBarrier`, so arming those nftables DROP tables while an
+  older live daemon runs would permanently lock out SSH/HA/BGP or forward
+  transit. As soon as `xpfd upgrade` / `--rolling` flips `versions/current` to
+  a barrier-capable binary (even when driven by an older `xpfd`), the next
+  boot-fence execution immediately arms the barrier fail-closed with no stale
+  drop-ins. On auto-rollback or `xpfd upgrade --rollback` back to a target
+  binary that positively reports `xpfd: unknown command "<verb>"`, the rolling-
+  back `xpfd` also runs `<verb> remove` (best-effort) before `StartUnit` so an
+  orphan barrier left by a failed post-barrier start cannot strand the
+  rolled-back pre-barrier daemon.
 
 ## Dogfood deploy
 

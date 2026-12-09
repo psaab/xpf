@@ -29,8 +29,8 @@ func TestBarrierMountOrdering15090(t *testing.T) {
 			name: "input-closed",
 			file: "xpf-input-closed.service",
 			execWants: []string{
-				"ExecStart=/usr/local/sbin/xpfd input-barrier ensure",
-				"ExecReload=/usr/local/sbin/xpfd input-barrier ensure",
+				"ExecStart=/usr/local/sbin/xpf-boot-fence input-barrier ensure",
+				"ExecReload=/usr/local/sbin/xpf-boot-fence input-barrier ensure",
 			},
 			installReq: []string{
 				"RequiredBy=systemd-networkd.service",
@@ -41,7 +41,7 @@ func TestBarrierMountOrdering15090(t *testing.T) {
 			name: "transit-closed",
 			file: "xpf-transit-closed.service",
 			execWants: []string{
-				"ExecStart=/usr/local/sbin/xpfd transit-barrier close",
+				"ExecStart=/usr/local/sbin/xpf-boot-fence transit-barrier close",
 			},
 			installReq: []string{
 				"RequiredBy=systemd-networkd.service",

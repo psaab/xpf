@@ -217,6 +217,7 @@ tooling-check:
 
 install: build build-ctl
 	install -m 0755 $(BINARY) $(PREFIX)/sbin/$(BINARY)
+	install -m 0755 scripts/image/xpf-boot-fence $(PREFIX)/sbin/xpf-boot-fence
 	install -m 0755 cli $(PREFIX)/bin/cli
 
 # The single pre-commit gate. `test` runs BOTH the Go suite AND the Rust

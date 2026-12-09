@@ -840,8 +840,8 @@ func TestEarlyInputBarrierBootUnitAndStaging10751(t *testing.T) {
 		{section: unitSection, want: "Before=network-pre.target systemd-networkd.service frr.service xpfd.service"},
 		{section: installSection, want: "RequiredBy=systemd-networkd.service"},
 		{section: installSection, want: "RequiredBy=xpfd.service"},
-		{section: serviceSection, want: "ExecStart=/usr/local/sbin/xpfd input-barrier ensure"},
-		{section: serviceSection, want: "ExecReload=/usr/local/sbin/xpfd input-barrier ensure"},
+		{section: serviceSection, want: "ExecStart=/usr/local/sbin/xpf-boot-fence input-barrier ensure"},
+		{section: serviceSection, want: "ExecReload=/usr/local/sbin/xpf-boot-fence input-barrier ensure"},
 		{section: serviceSection, want: "Type=oneshot"},
 		{section: serviceSection, want: "RemainAfterExit=yes"},
 	} {
@@ -864,12 +864,15 @@ func TestEarlyInputBarrierBootUnitAndStaging10751(t *testing.T) {
 			want: []string{
 				"cp scripts/image/xpf-input-closed.service debian/xpf.xpf-input-closed.service",
 				"dh_installsystemd --no-start --no-stop-on-upgrade --name=xpf-input-closed",
+				"scripts/image/xpf-boot-fence",
+				"debian/xpf/usr/local/sbin/xpf-boot-fence",
 			},
 		},
 		{
 			name: "baked image",
 			path: root + "/scripts/image/bake.py",
 			want: []string{
+				"--copy-in\", f\"{HERE}/xpf-boot-fence:/usr/local/sbin",
 				"--copy-in\", f\"{HERE}/xpf-input-closed.service:/usr/lib/systemd/system",
 				"systemctl enable xpf-input-closed.service",
 			},
@@ -878,6 +881,7 @@ func TestEarlyInputBarrierBootUnitAndStaging10751(t *testing.T) {
 			name: "standalone Incus",
 			path: root + "/test/incus/setup.sh",
 			want: []string{
+				"${PROJECT_ROOT}/scripts/image/xpf-boot-fence",
 				"${PROJECT_ROOT}/scripts/image/xpf-input-closed.service",
 				"systemctl enable --now xpf-input-closed.service",
 			},
@@ -886,6 +890,7 @@ func TestEarlyInputBarrierBootUnitAndStaging10751(t *testing.T) {
 			name: "cluster Incus",
 			path: root + "/test/incus/cluster-setup.sh",
 			want: []string{
+				"${PROJECT_ROOT}/scripts/image/xpf-boot-fence",
 				"${PROJECT_ROOT}/scripts/image/xpf-input-closed.service",
 				"systemctl enable --now xpf-input-closed.service",
 			},

@@ -56,6 +56,10 @@ type fakeSystem struct {
 	// true (current post-#19418 binary behavior).
 	verifyBootByDir map[string]bool
 	verifyBootErr   error
+	// releaseBarriersCalls records targetBin arguments passed to
+	// ReleaseUnsupportedBootBarriers (#19403).
+	releaseBarriersCalls []string
+	releaseBarriersErr   error
 	// protocolVersionsByDir optionally overrides the #14991 target probe by
 	// the binary's parent-directory kind: "staged" for a staged-gen xpfd,
 	// otherwise the version-dir basename (rollback target). Nil entries
@@ -228,6 +232,11 @@ func (f *fakeSystem) SupportsVerifyDataplaneBoot(bin string) (bool, error) {
 		}
 	}
 	return true, nil
+}
+func (f *fakeSystem) ReleaseUnsupportedBootBarriers(targetBin string) error {
+	f.calls = append(f.calls, "release-barriers:"+filepath.Base(filepath.Dir(targetBin)))
+	f.releaseBarriersCalls = append(f.releaseBarriersCalls, targetBin)
+	return f.releaseBarriersErr
 }
 func (f *fakeSystem) ProtocolVersions(bin string) (*ImageVersions, error) {
 	if f.protocolVersionsErr != nil {

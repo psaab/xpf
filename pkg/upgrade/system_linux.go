@@ -254,6 +254,73 @@ func (s *realSystem) SupportsVerifyDataplaneBoot(bin string) (bool, error) {
 	return verifyBoot, err
 }
 
+// binaryReportsUnknownCommand runs `<bin> <verb>` with no operand (pure usage
+// or cmdUnknown exit, zero side effects) and reports whether <bin> exited 1
+// with line 1 of stderr literally `xpfd: unknown command "<verb>"` (#19403).
+func binaryReportsUnknownCommand(bin, verb string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, verb)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return false, fmt.Errorf("probe %s %s: %w", bin, verb, ctx.Err())
+	}
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return false, fmt.Errorf("probe %s %s: %w", bin, verb, err)
+	}
+	if ee.ExitCode() != 1 {
+		return false, nil
+	}
+	firstLine, _, _ := strings.Cut(stderr.String(), "\n")
+	want := fmt.Sprintf("xpfd: unknown command %q", verb)
+	return firstLine == want, nil
+}
+
+// releaseUnsupportedBootBarriers probes targetBin for each boot-fence verb and
+// invokes selfBin `<verb> remove` ONLY when targetBin positively reports
+// `xpfd: unknown command "<verb>"` (#19403).
+func releaseUnsupportedBootBarriers(selfBin, targetBin string) error {
+	var errs []string
+	for _, verb := range []string{"input-barrier", "transit-barrier"} {
+		unknown, err := binaryReportsUnknownCommand(targetBin, verb)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		if !unknown {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cmd := exec.CommandContext(ctx, selfBin, verb, "remove")
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		runErr := cmd.Run()
+		cancel()
+		if runErr != nil {
+			errs = append(errs, fmt.Sprintf("%s %s remove: %v (%s)", selfBin, verb, runErr, strings.TrimSpace(out.String())))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ReleaseUnsupportedBootBarriers clears any standing boot-barrier table that
+// targetBin predates and therefore cannot release on startup (#19403).
+// Invokes "/proc/self/exe" directly (not os.Executable(), which strips
+// " (deleted)" on Linux and could resolve to the just-flipped old path).
+func (s *realSystem) ReleaseUnsupportedBootBarriers(targetBin string) error {
+	return releaseUnsupportedBootBarriers("/proc/self/exe", targetBin)
+}
+
 // ProtocolVersions invokes the target binary's side-effect-free
 // `protocol-versions` probe (#14991) and parses the result with the same
 // fail-closed parser the image gate uses. A non-zero exit, unparseable

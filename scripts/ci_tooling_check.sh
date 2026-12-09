@@ -116,6 +116,7 @@ resolve_shellcheck() {
 SHELLCHECK_FILES="
 scripts/ci_tooling_check.sh
 scripts/ci-tooling-check-selftest.sh
+scripts/image/xpf-boot-fence
 scripts/image/xpf-day0-config
 scripts/image/xpf-grow-root
 scripts/image/xpf-uefi-slots
@@ -194,6 +195,7 @@ test/xsk-repro/selftest-probe-filter_6898.sh
 test/xsk-repro/selftest-veth-netns_19574.sh
 debian/xpf.apt-binary-floor-check
 test/debian/binary-floor-downgrade-test.sh
+test/debian/boot-fence-staged-upgrade-test.sh
 "
 
 sh_ran=0

@@ -681,9 +681,11 @@ cmd_deploy() {
 	# Install systemd units
 	info "Installing systemd services..."
 	incus file push "${SCRIPT_DIR}/xpfd.service" "$INSTANCE_NAME/etc/systemd/system/xpfd.service"
-	# #9852 / #10751: the raw-binary test VM must carry both early barriers.
-	# They close bridge transit and host input before xpfd starts; RequiredBy=
-	# protects all subsequent boots if either nft install fails.
+	# #9852 / #10751 / #19403: the raw-binary test VM must carry the boot-fence
+	# launcher and both early barriers. They close bridge transit and host input
+	# before xpfd starts; RequiredBy= protects all subsequent boots if either
+	# nft install fails.
+	incus file push "${PROJECT_ROOT}/scripts/image/xpf-boot-fence" "$INSTANCE_NAME/usr/local/sbin/xpf-boot-fence" --uid 0 --gid 0 --mode 0755
 	incus file push "${PROJECT_ROOT}/scripts/image/xpf-transit-closed.service" "$INSTANCE_NAME/etc/systemd/system/xpf-transit-closed.service"
 	incus file push "${PROJECT_ROOT}/scripts/image/xpf-input-closed.service" "$INSTANCE_NAME/etc/systemd/system/xpf-input-closed.service"
 	incus exec "$INSTANCE_NAME" -- systemctl daemon-reload

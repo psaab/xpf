@@ -1387,12 +1387,15 @@ def virt_customize(work_qcow, xpf_deb, hugepages=None):
         #     Kernels stay in /boot, NEVER on the ESP (r4 AGY F3).
         "--copy-in", f"{HERE}/grub.d/09_xpf:/etc/grub.d",
         "--run-command", "chmod 0755 /etc/grub.d/09_xpf",
-        # #9852: re-stage the boot transit fence after apt installs the .deb.
-        # The package already carries/enables this unit; copying the canonical
-        # source here keeps the baked image explicit and makes the dependency
-        # available even when the package was built for a foreign host.
+        # #9852/#19403: stage the boot-fence launcher and re-stage both early
+        # boot fences after apt installs the .deb. The package already
+        # carries/enables them; copying the canonical sources here keeps the
+        # baked image explicit and makes the dependency available even when the
+        # package was built for a foreign host.
         # `RequiredBy=systemd-networkd.service` makes a failed barrier close
         # prevent networkd from creating bridge forwarding.
+        "--copy-in", f"{HERE}/xpf-boot-fence:/usr/local/sbin",
+        "--run-command", "chmod 0755 /usr/local/sbin/xpf-boot-fence",
         "--copy-in", f"{HERE}/xpf-transit-closed.service:/usr/lib/systemd/system",
         "--run-command", "systemctl enable xpf-transit-closed.service",
         # #10751: stage and enable the separate host-input barrier. It runs
