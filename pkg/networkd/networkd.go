@@ -221,6 +221,13 @@ type InterfaceConfig struct {
 	// which a foreign VIP never has. keepConfigurationValue treats this
 	// as the static class so the VIP survives networkctl reconfigure.
 	KeepForeignStatic bool
+
+	// RequiredForOnline opts an active non-fxp0 management interface
+	// (such as an explicit `system management-interface`) into keeping
+	// systemd's default RequiredForOnline=yes instead of emitting
+	// RequiredForOnline=no (#19356). Canonical fxp0 / fxp0.* rows already
+	// stay eligible when active, enabled, non-VLAN-parent, and unenslaved.
+	RequiredForOnline bool
 }
 
 // Manager handles systemd-networkd .link and .network file generation.
@@ -2060,17 +2067,28 @@ func (m *Manager) generateNetwork(ifc InterfaceConfig) string {
 		b.WriteString("LinkLocalAddressing=no\n")
 		return b.String()
 	}
+	// #19356: all non-management xpf-managed .network files opt out of
+	// wait-online. Active out-of-band management interfaces (fxp0 / fxp0.*
+	// or explicit RequiredForOnline) stay at systemd's default
+	// RequiredForOnline=yes so dedicated non-baked .deb (xpf-appliance)
+	// hosts where xpf manages every NIC still have an eligible link for
+	// systemd-networkd-wait-online.service (avoiding the 120s zero-link
+	// timeout in systemd#31186), matching bootstrap 10-xpf-fxp0.network.
+	// Data/transit links, VLAN parents, bond/bridge members, and HA
+	// control/fabric links (em*, fab*) all emit RequiredForOnline=no.
+	needLinkRequiredNo := !isManagementOnlineInterface(ifc)
 	// VLAN/logical interfaces without a MAC-backed .link or .netdev file
 	// carry their configured MTU in the .network unit. Physical interfaces
 	// and generated bond/bridge devices keep their existing MTU writers.
-	if ifc.MTU > 0 && ifc.MACAddress == "" && !ifc.IsVLANParent && !ifc.IsBond && !ifc.IsBridge {
+	needLinkMTU := ifc.MTU > 0 && ifc.MACAddress == "" && !ifc.IsVLANParent && !ifc.IsBond && !ifc.IsBridge
+	if needLinkRequiredNo || needLinkMTU {
 		b.WriteString("\n[Link]\n")
-		fmt.Fprintf(&b, "MTUBytes=%d\n", ifc.MTU)
-	}
-
-	if ifc.IsVLANParent {
-		b.WriteString("\n[Link]\n")
-		b.WriteString("RequiredForOnline=no\n")
+		if needLinkRequiredNo {
+			b.WriteString("RequiredForOnline=no\n")
+		}
+		if needLinkMTU {
+			fmt.Fprintf(&b, "MTUBytes=%d\n", ifc.MTU)
+		}
 	}
 
 	b.WriteString("\n[Network]\n")
@@ -2176,6 +2194,21 @@ func (m *Manager) generateNetwork(ifc InterfaceConfig) string {
 	}
 
 	return b.String()
+}
+
+// isManagementOnlineInterface reports whether ifc is an active out-of-band
+// management interface that should stay at systemd's default
+// RequiredForOnline=yes (#19356). Unmanaged/disabled links, VLAN parents,
+// bond/bridge members, data/transit links, and HA control/fabric links
+// (em*, fab*) all return false and emit RequiredForOnline=no.
+func isManagementOnlineInterface(ifc InterfaceConfig) bool {
+	if ifc.Unmanaged || ifc.Disable || ifc.IsVLANParent || ifc.BondMaster != "" || ifc.BridgeMaster != "" {
+		return false
+	}
+	if ifc.RequiredForOnline {
+		return true
+	}
+	return ifc.Name == "fxp0" || strings.HasPrefix(ifc.Name, "fxp0.")
 }
 
 // keepConfigurationValue returns the single KeepConfiguration value for

@@ -1,7 +1,7 @@
 # xpf #10751 boot host-input fence.
 #
 # Persisted systemd-networkd .network files install addresses and IPv6 link-local
-# addresses before xpfd starts. xpfd starts after network-online + FRR, and its
+# addresses before xpfd starts. xpfd starts after systemd-networkd + FRR, and its
 # first host-inbound table is installed in the first apply tail. This separate
 # input-only unit installs a config-free inet input DROP chain before networkd
 # can bring addresses up, closing the host-listener window at cold boot.

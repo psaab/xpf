@@ -1,7 +1,13 @@
 [Unit]
 Description=xpf Stateful Firewall Daemon
-After=network-online.target frr.service
-Wants=network-online.target
+# #19356: order after network.target + systemd-networkd.service + frr.service,
+# NOT network-online.target. On non-baked .deb installs systemd-networkd-wait-online
+# is not disabled, so Wants=/After=network-online.target stalls xpfd for up to
+# 120s on any carrier-less link while xpf-transit-closed and xpf-input-closed
+# hold transit and host-inbound DROP-closed. Ordering After=systemd-networkd.service
+# preserves the #9852/#10751 networkd-to-xpfd boot-barrier window without pulling
+# wait-online into the boot transaction.
+After=network.target systemd-networkd.service frr.service
 
 [Service]
 Type=simple

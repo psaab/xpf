@@ -2,8 +2,8 @@
 //
 // On every normal post-first-commit cold boot, systemd-networkd applies the
 // persisted 10-xpf-*.network files (static addresses + IPv6 link-locals) BEFORE
-// xpfd starts (xpfd orders After=network-online.target frr.service, and
-// wait-online is disabled), while the host-inbound table is installed only in
+// xpfd starts (xpfd orders After=network.target systemd-networkd.service
+// frr.service; #19356), while the host-inbound table is installed only in
 // the first apply tail. Without this pre-networkd guard, every host-bound
 // listener that starts from persisted config (sshd with no ListenAddress,
 // charon, bgpd, kea/chrony where enabled) would be reachable without

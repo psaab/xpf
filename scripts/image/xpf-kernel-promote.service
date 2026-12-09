@@ -4,9 +4,9 @@ Documentation=https://github.com/psaab/xpf/issues/1930
 # Run after the dataplane/network is up enough for verify-dataplane + the
 # forward beacon, but this is NOT a hard Before=xpfd dependency: a stuck gate
 # must never wedge the box (the SAFE-BOOTSTRAP lifeline must still come up).
-# Ordering Wants/After local-fs + network so the beacon can probe.
-After=local-fs.target network-online.target xpfd.service
-Wants=network-online.target
+# Ordering After local-fs + network + xpfd so the beacon can probe without
+# pulling in network-online.target / systemd-networkd-wait-online (#19356).
+After=local-fs.target network.target xpfd.service
 # On a HANG/timeout (or a SIGTERM kill of the gate) the script's exit-3 reboot
 # path never runs, so without this the candidate would sit booted-but-held
 # SECONDARY indefinitely (r2 AGY Finding 3). OnFailure reboots once to the

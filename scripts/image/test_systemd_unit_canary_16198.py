@@ -213,8 +213,27 @@ def parse_bake(text: str) -> dict:
 # Instrument 3: unit sources as systemd directives.
 # ---------------------------------------------------------------------------
 
+# Wait-online targets that NO shipped xpf unit may depend on or order after
+# (#19356): on non-baked .deb installs systemd-networkd-wait-online.service is
+# not disabled, so referencing either target stalls boot for up to 120s while
+# both early boot barriers keep traffic DROP-closed.
+FORBIDDEN_WAIT_ONLINE_TARGETS = (
+    "network-online.target",
+    "systemd-networkd-wait-online.service",
+)
+WAIT_ONLINE_DIRECTIVES = ("After", "Wants", "Requires", "BindsTo", "Requisite")
+
+
 def parse_refs(text: str) -> dict[str, set[str]]:
-    refs: dict[str, set[str]] = {"OnFailure": set(), "RequiredBy": set()}
+    refs: dict[str, set[str]] = {
+        "OnFailure": set(),
+        "RequiredBy": set(),
+        "After": set(),
+        "Wants": set(),
+        "Requires": set(),
+        "BindsTo": set(),
+        "Requisite": set(),
+    }
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line[0] in "#;[":
@@ -309,12 +328,18 @@ def canary_problems(rules: dict, bake: dict, unit_texts: dict[str, str],
         if text is None:
             p.append(f"{name}: no unit text supplied")
             continue
-        for directive, targets in parse_refs(text).items():
-            for target in sorted(targets):
+        refs = parse_refs(text)
+        for directive in ("OnFailure", "RequiredBy"):
+            for target in sorted(refs[directive]):
                 if target not in shipped and target not in EXTERNAL_REF_TARGETS:
                     p.append(f"{name}: {directive}={target} is dangling -- "
                              f"not staged in the .deb or the image and not "
                              f"an allowlisted external unit")
+        for directive in WAIT_ONLINE_DIRECTIVES:
+            for forbidden in FORBIDDEN_WAIT_ONLINE_TARGETS:
+                if forbidden in refs[directive]:
+                    p.append(f"{name}: {directive}={forbidden} "
+                             f"stalls non-baked .deb boots behind wait-online (#19356)")
     return p
 
 
@@ -411,6 +436,57 @@ class SystemdUnitCanaryTests(unittest.TestCase):
         self.assertNotEqual(reverted, text)
         problems = canary_problems(parse_rules(reverted), bake, unit_texts, source_units)
         self.assertTrue(any("gate line" in s for s in problems), problems)
+
+    def test_seeded_xpfd_network_online_reds(self):
+        """#19356: re-introducing network-online.target on xpfd.service MUST red."""
+        rules, bake, unit_texts, source_units = _load()
+        unit_texts = dict(unit_texts)
+        orig = unit_texts["xpfd.service"]
+        mutated = orig.replace(
+            "After=network.target systemd-networkd.service frr.service",
+            "After=network-online.target frr.service\nWants=network-online.target",
+        )
+        self.assertNotEqual(mutated, orig)
+        unit_texts["xpfd.service"] = mutated
+        problems = canary_problems(rules, bake, unit_texts, source_units)
+        self.assertTrue(
+            any("xpfd.service" in s and "network-online.target" in s for s in problems),
+            problems,
+        )
+
+    def test_seeded_promote_network_online_reds(self):
+        """#19356: re-introducing network-online.target on xpf-kernel-promote.service MUST red."""
+        rules, bake, unit_texts, source_units = _load()
+        unit_texts = dict(unit_texts)
+        orig = unit_texts["xpf-kernel-promote.service"]
+        mutated = orig.replace(
+            "After=local-fs.target network.target xpfd.service",
+            "After=local-fs.target network-online.target xpfd.service\nWants=network-online.target",
+        )
+        self.assertNotEqual(mutated, orig)
+        unit_texts["xpf-kernel-promote.service"] = mutated
+        problems = canary_problems(rules, bake, unit_texts, source_units)
+        self.assertTrue(
+            any("xpf-kernel-promote.service" in s and "network-online.target" in s for s in problems),
+            problems,
+        )
+
+    def test_seeded_direct_wait_online_service_reds(self):
+        """#19356: referencing systemd-networkd-wait-online.service on any shipped unit MUST red."""
+        rules, bake, unit_texts, source_units = _load()
+        unit_texts = dict(unit_texts)
+        orig = unit_texts["xpf-day0-config.service"]
+        mutated = orig.replace(
+            "After=local-fs.target",
+            "After=local-fs.target\nBindsTo=systemd-networkd-wait-online.service",
+        )
+        self.assertNotEqual(mutated, orig)
+        unit_texts["xpf-day0-config.service"] = mutated
+        problems = canary_problems(rules, bake, unit_texts, source_units)
+        self.assertTrue(
+            any("xpf-day0-config.service" in s and "systemd-networkd-wait-online.service" in s for s in problems),
+            problems,
+        )
 
 
 if __name__ == "__main__":

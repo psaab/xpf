@@ -89,6 +89,26 @@ Triggers `networkctl reload` only when files actually changed.
   a reload bounces interfaces, and an idempotent reapply must be cheap.
 - Interfaces not in the typed config get `ActivationPolicy=always-down`
   in their `.network` file, so they stay down across reboots.
+- **Non-management xpf `.network` files emit `RequiredForOnline=no`; active management (`fxp0`/`fxp0.*` or explicit `RequiredForOnline`) stays eligible (#19356).**
+  `xpfd` owns DHCP (`pkg/dhcp`), routing (`pkg/routing`/FRR), and VRF binding
+  (`KeepMaster=yes`), and a firewall routinely carries carrier-less data ports
+  or powered-off HA peer links (`em*`/`fab*`). Leaving non-management
+  `10-xpf-*.network` files at systemd's default `RequiredForOnline=yes` stalls
+  `systemd-networkd-wait-online.service` for 120s on non-baked `.deb` installs.
+  Conversely, blanketing `fxp0` with `RequiredForOnline=no` leaves zero
+  eligible links on dedicated `xpf-appliance` hosts where xpf manages every NIC,
+  causing `systemd-networkd-wait-online.service` (pulled in by services such as
+  `strongswan-starter` or `chrony`) to time out at 120s (`systemd#31186`).
+  `generateNetwork` therefore emits a single `[Link]` section with
+  `RequiredForOnline=no` for every non-management, disabled, unmanaged,
+  VLAN-parent, or bond/bridge-member interface (alongside `MTUBytes=` for
+  MAC-less logical/VLAN links), while keeping active out-of-band management
+  (`fxp0`/`fxp0.*` or `InterfaceConfig.RequiredForOnline=true`) at systemd's
+  default `RequiredForOnline=yes` (aligned with bootstrap `10-xpf-fxp0.network`).
+  Shipped systemd units (`xpfd.service`, `xpf-kernel-promote.service`, boot
+  barriers, and day-0/slot units) never depend on `network-online.target` or
+  `systemd-networkd-wait-online.service` (`xpfd.service` orders
+  `After=network.target systemd-networkd.service frr.service`).
 - **DHCP is gated per-family (#2986).** A static address is suppressed
   ONLY for the family whose DHCP client owns it: `DHCPv4` suppresses the
   static IPv4 address(es), `DHCPv6` suppresses the static IPv6

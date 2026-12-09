@@ -2044,6 +2044,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 							KeepAddresses:      (isVRRPReth || unitCarriesStandaloneVRRP(unit)) && !unitDisabled,
 							KeepForeignStatic:  unitCarriesStandaloneVRRP(unit) && !unitDisabled,
 							VRFName:            mgmtVRFName,
+							RequiredForOnline:  isExplicitMgmtOnline(cfg.System.ManagementInterface, subName),
 						})
 					}
 				}
@@ -2172,10 +2173,23 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					KeepAddresses: (isVRRPReth || interfaceCarriesStandaloneVRRP(effectiveCfg)) && !rowDisabled,
 					// #15061: standalone VIPs are foreign to networkd.
 					KeepForeignStatic: interfaceCarriesStandaloneVRRP(effectiveCfg) && !rowDisabled,
+					RequiredForOnline: isExplicitMgmtOnline(cfg.System.ManagementInterface, linuxName),
 				})
 			}
 		}
 	}
+}
+
+// isExplicitMgmtOnline reports whether linuxName matches an explicitly
+// configured system.management-interface (or a VLAN child of it) so
+// pkg/networkd preserves systemd's default RequiredForOnline=yes (#19356).
+func isExplicitMgmtOnline(mgmtIf, linuxName string) bool {
+	mgmt := strings.TrimSpace(mgmtIf)
+	if mgmt == "" {
+		return false
+	}
+	mgmtLinux := config.LinuxIfName(mgmt)
+	return linuxName == mgmtLinux || strings.HasPrefix(linuxName, mgmtLinux+".")
 }
 
 // buildFabricBondModels emits networkd bond + member entries for multi-member

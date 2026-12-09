@@ -57,8 +57,12 @@ func TestTransitBarrierBootUnitFailsClosed9852(t *testing.T) {
 	}
 
 	xpfdUnit := transitBarrierReadFile9852(t, filepath.Join(root, "test", "incus", "xpfd.service"))
-	if !strings.Contains(xpfdUnit, "After=network-online.target frr.service") {
+	xpfdUnitSection := transitBarrierSection9852(transitBarrierUnitCodeOnly9852(xpfdUnit), "Unit")
+	if !strings.Contains(xpfdUnitSection, "After=network.target systemd-networkd.service frr.service") {
 		t.Fatalf("xpfd service ordering changed unexpectedly; cannot prove networkd-to-xpfd boot window: %q", xpfdUnit)
+	}
+	if strings.Contains(xpfdUnitSection, "network-online.target") {
+		t.Fatalf("xpfd service must not pull in network-online.target (#19356): %q", xpfdUnit)
 	}
 
 	barrierSource := transitBarrierReadFile9852(t, filepath.Join(root, "pkg", "nftables", "transit_barrier.go"))

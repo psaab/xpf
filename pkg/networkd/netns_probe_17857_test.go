@@ -147,6 +147,107 @@ check dum0 3; check dum1 2; check dum2 2; check dum3 0
 `)
 }
 
+// waitOnlineProbeScript19356 returns the exact script the #19356
+// systemd-networkd-wait-online netns probe executes.
+//
+// Phase 1 models a dedicated all-xpf-managed host (NO external non-xpf
+// .network files): active static fxp0 (up/routable, RequiredForOnline=yes)
+// alongside carrier-less ge-0-0-0, daemon-DHCP ge-0-0-1, and carrier-less HA
+// control em0 (all RequiredForOnline=no). Phase 1b swaps fxp0 to production
+// daemon-DHCP 10-xpf-fxp0.network (degraded/configured, RequiredForOnline=yes)
+// and proves wait-online still succeeds. Phase 2 installs a carrier-less
+// control link with default RequiredForOnline=yes and asserts wait-online
+// times out.
+func waitOnlineProbeScript19356() string {
+	return netnsProbeScript17857(`
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /etc/systemd/network
+mkdir -p /run/systemd/network
+cp /probe-nets/10-xpf-*.network /etc/systemd/network/
+`+netnsProbeDaemons17857+`
+udevadm trigger --subsystem-match=net --action=add || true
+udevadm settle --timeout=5 || true
+sleep 1
+`, `
+ip link set lo up
+ip link add fxp0 type veth peer name fxp0-p
+ip link set fxp0 up
+ip link set fxp0-p up
+ip link add ge-0-0-0 type veth peer name ge-0-0-0-p
+ip link set ge-0-0-0 up
+ip link add ge-0-0-1 type veth peer name ge-0-0-1-p
+ip link set ge-0-0-1 up
+ip link set ge-0-0-1-p up
+ip link add em0 type veth peer name em0-p
+ip link set em0 up
+sleep 3
+fail=0
+networkctl --no-pager list || true
+req_fxp0=$(networkctl --no-pager status fxp0 2>/dev/null | grep -m1 "Required For Online:" || true)
+echo "STATUS fxp0: $req_fxp0"
+case "$req_fxp0" in
+  *"Required For Online: yes"*) ;;
+  *) echo "FAIL fxp0: expected Required For Online: yes, got: $req_fxp0"; fail=1 ;;
+esac
+for d in ge-0-0-0 ge-0-0-1 em0; do
+  req=$(networkctl --no-pager status "$d" 2>/dev/null | grep -m1 "Required For Online:" || true)
+  echo "STATUS $d: $req"
+  case "$req" in
+    *"Required For Online: no"*) ;;
+    *) echo "FAIL $d: expected Required For Online: no, got: $req"; fail=1 ;;
+  esac
+done
+if ! /lib/systemd/systemd-networkd-wait-online --timeout=5; then
+  echo "FAIL phase1: systemd-networkd-wait-online stalled/failed on all-xpf-managed host with static fxp0"
+  networkctl --no-pager list || true
+  fail=1
+else
+  echo "PASS phase1: systemd-networkd-wait-online succeeded on all-xpf-managed host (static fxp0 + carrier-less data/HA + DHCP data)"
+fi
+# Phase 1b: daemon-DHCP fxp0 on the same all-xpf-managed host must also remain
+# RequiredForOnline=yes and satisfy systemd-networkd-wait-online (degraded/configured).
+cp /probe-nets/fxp0-dhcp.network /etc/systemd/network/10-xpf-fxp0.network
+ip addr flush dev fxp0 scope global || true
+networkctl --no-pager reload || true
+networkctl --no-pager reconfigure fxp0 || true
+sleep 2
+req_fxp0_dhcp=$(networkctl --no-pager status fxp0 2>/dev/null | grep -m1 "Required For Online:" || true)
+echo "STATUS fxp0-dhcp: $req_fxp0_dhcp"
+case "$req_fxp0_dhcp" in
+  *"Required For Online: yes"*) ;;
+  *) echo "FAIL fxp0-dhcp: expected Required For Online: yes, got: $req_fxp0_dhcp"; fail=1 ;;
+esac
+if ! /lib/systemd/systemd-networkd-wait-online --timeout=5; then
+  echo "FAIL phase1b: systemd-networkd-wait-online stalled/failed on all-xpf-managed host with DHCP fxp0"
+  networkctl --no-pager list || true
+  fail=1
+else
+  echo "PASS phase1b: systemd-networkd-wait-online succeeded on all-xpf-managed host with DHCP fxp0"
+fi
+# Phase 2: non-vacuous positive control — a carrier-less link with default
+# RequiredForOnline=yes MUST stall/fail systemd-networkd-wait-online.
+cp /probe-nets/50-ctl-nocarrier.network /etc/systemd/network/
+ip link add veth-ctl type veth peer name veth-ctl-p
+ip link set veth-ctl up
+networkctl --no-pager reload || true
+sleep 2
+req_ctl=$(networkctl --no-pager status veth-ctl 2>/dev/null | grep -m1 "Required For Online:" || true)
+echo "STATUS veth-ctl: $req_ctl"
+case "$req_ctl" in
+  *"Required For Online: yes"*) ;;
+  *) echo "FAIL phase2 control: expected veth-ctl Required For Online: yes, got: $req_ctl"; fail=1 ;;
+esac
+if /lib/systemd/systemd-networkd-wait-online --timeout=2; then
+  echo "FAIL phase2 control: systemd-networkd-wait-online unexpectedly succeeded with carrier-less RequiredForOnline=yes link"
+  networkctl --no-pager list || true
+  fail=1
+else
+  echo "PASS phase2 control: systemd-networkd-wait-online timed out on carrier-less RequiredForOnline=yes link"
+fi
+`)
+}
+
 // TestNetnsProbeCleanupIsScoped17857 is the fail-on-revert guard for
 // the host safety of the real-systemd netns probes (#17857): it reds
 // if any probe regresses to host-wide process termination — a
@@ -184,8 +285,9 @@ func TestNetnsProbeCleanupIsScoped17857(t *testing.T) {
 	}
 
 	for name, script := range map[string]string{
-		"parity16797":   parityProbeScript16797(),
-		"survival14594": dhcpSurvivalProbeScript14594(),
+		"parity16797":     parityProbeScript16797(),
+		"survival14594":   dhcpSurvivalProbeScript14594(),
+		"waitOnline19356": waitOnlineProbeScript19356(),
 	} {
 		for _, forbidden := range []string{"pkill", "killall"} {
 			if strings.Contains(script, forbidden) {

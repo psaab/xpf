@@ -31,8 +31,8 @@ func TestGenerateNetwork_VLANChildMTU_10435(t *testing.T) {
 	}
 }
 
-// Unset-MTU control: a VLAN child with MTU 0 renders exactly as before — no
-// MTUBytes line and no [Link] section at all.
+// Unset-MTU control: a VLAN child with MTU 0 emits no MTUBytes line; its [Link]
+// section carries only the #19356 RequiredForOnline=no directive.
 func TestGenerateNetwork_VLANChildNoMTU_10435(t *testing.T) {
 	m := New()
 	got := m.generateNetwork(InterfaceConfig{
@@ -42,8 +42,8 @@ func TestGenerateNetwork_VLANChildNoMTU_10435(t *testing.T) {
 	if strings.Contains(got, "MTUBytes") {
 		t.Errorf("MTU=0 VLAN child must not emit MTUBytes:\n%s", got)
 	}
-	if strings.Contains(got, "[Link]") {
-		t.Errorf("MTU=0 VLAN child must not gain a [Link] section:\n%s", got)
+	if !strings.Contains(got, "[Link]\nRequiredForOnline=no\n\n[Network]\n") {
+		t.Errorf("MTU=0 VLAN child [Link] section should carry only RequiredForOnline=no:\n%s", got)
 	}
 }
 
