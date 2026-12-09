@@ -13187,15 +13187,50 @@ fn tcp_syn_check_selectors_reach_forwarding_state_10703() {
 #[test]
 fn tcp_fidelity_knobs_reach_forwarding_state_15753() {
     let def = build_forwarding_state(&ConfigSnapshot::default());
-    assert!(!def.tcp_no_syn_check_in_tunnel && !def.tcp_rst_invalidate_session && !def.tcp_no_sequence_check);
+    assert!(
+        !def.tcp_no_syn_check_in_tunnel
+            && !def.tcp_rst_invalidate_session
+            && !def.tcp_no_sequence_check
+            && !def.tcp_rst_sequence_check
+    );
     let mut s = ConfigSnapshot::default();
     s.flow.tcp_no_syn_check_in_tunnel = true;
     s.flow.tcp_rst_invalidate_session = true;
     s.flow.tcp_no_sequence_check = true;
+    s.flow.tcp_rst_sequence_check = true;
     s.flow.tcp_maximum_window = 32768;
     let st = build_forwarding_state(&s);
-    assert!(st.tcp_no_syn_check_in_tunnel && st.tcp_rst_invalidate_session && st.tcp_no_sequence_check);
+    assert!(
+        st.tcp_no_syn_check_in_tunnel
+            && st.tcp_rst_invalidate_session
+            && st.tcp_no_sequence_check
+            && st.tcp_rst_sequence_check
+    );
     assert_eq!(st.tcp_maximum_window, 32768);
+}
+
+#[test]
+fn tcp_rst_sequence_check_serde_default_and_forwarding_build_19298() {
+    // Rolling HA upgrade backward compatibility: an older JSON FlowSnapshot
+    // omitting tcp_no_sequence_check and tcp_rst_sequence_check must decode
+    // both to false.
+    let legacy: crate::protocol::FlowSnapshot =
+        serde_json::from_str("{}").expect("empty FlowSnapshot must decode via serde(default)");
+    assert!(!legacy.tcp_no_sequence_check);
+    assert!(!legacy.tcp_rst_sequence_check);
+
+    let combined: crate::protocol::FlowSnapshot = serde_json::from_str(
+        r#"{"tcp_no_sequence_check":true,"tcp_rst_sequence_check":true}"#,
+    )
+    .expect("combined sequence-check FlowSnapshot must decode");
+    assert!(combined.tcp_no_sequence_check);
+    assert!(combined.tcp_rst_sequence_check);
+
+    let mut snap = ConfigSnapshot::default();
+    snap.flow = combined;
+    let state = build_forwarding_state(&snap);
+    assert!(state.tcp_no_sequence_check);
+    assert!(state.tcp_rst_sequence_check);
 }
 
 // ---------------------------------------------------------------------------

@@ -671,6 +671,69 @@ mod tcp_syn_check_tests {
     }
 
     #[test]
+    fn closing_seq_gate_truth_table_19298() {
+        // Non-closing segments never enter the closing-seq gate regardless of knobs.
+        for (no_seq, rst_seq) in [(false, false), (false, true), (true, false), (true, true)] {
+            for flags in [0, TCP_ACK, TCP_SYN, TCP_SYN | TCP_ACK] {
+                assert!(
+                    !should_validate_tcp_closing_seq(flags, no_seq, rst_seq),
+                    "non-closing flags=0x{flags:02x} no_seq={no_seq} rst_seq={rst_seq}"
+                );
+            }
+        }
+        // Default (!no_seq): both FIN and RST variants are validated.
+        for rst_seq in [false, true] {
+            for flags in [
+                TCP_FIN,
+                TCP_FIN | TCP_ACK,
+                TCP_RST,
+                TCP_RST | TCP_ACK,
+                TCP_FIN | TCP_RST,
+                TCP_SYN | TCP_RST,
+            ] {
+                assert!(
+                    should_validate_tcp_closing_seq(flags, false, rst_seq),
+                    "default/rst_seq={rst_seq}: closing flags=0x{flags:02x} must validate"
+                );
+            }
+        }
+        // no-sequence-check alone: neither FIN nor RST is sequence-gated.
+        for flags in [
+            TCP_FIN,
+            TCP_FIN | TCP_ACK,
+            TCP_RST,
+            TCP_RST | TCP_ACK,
+            TCP_FIN | TCP_RST,
+            TCP_SYN | TCP_RST,
+        ] {
+            assert!(
+                !should_validate_tcp_closing_seq(flags, true, false),
+                "no-sequence-check alone: flags=0x{flags:02x} must skip"
+            );
+        }
+        // no-sequence-check + rst-sequence-check: FIN-only skips, every RST-bearing
+        // combination (including FIN|RST and SYN|RST) MUST validate.
+        for flags in [TCP_FIN, TCP_FIN | TCP_ACK] {
+            assert!(
+                !should_validate_tcp_closing_seq(flags, true, true),
+                "combined: FIN-only flags=0x{flags:02x} skips under no-sequence-check"
+            );
+        }
+        for flags in [
+            TCP_RST,
+            TCP_RST | TCP_ACK,
+            TCP_FIN | TCP_RST,
+            TCP_FIN | TCP_RST | TCP_ACK,
+            TCP_SYN | TCP_RST,
+        ] {
+            assert!(
+                should_validate_tcp_closing_seq(flags, true, true),
+                "combined: RST-bearing flags=0x{flags:02x} must enforce rst-sequence-check"
+            );
+        }
+    }
+
+    #[test]
     fn bare_rst_fin_on_miss_installs_no_session() {
         let mut table = SessionTable::new();
         // RED on revert: without the guard each of these seeds an immediately-

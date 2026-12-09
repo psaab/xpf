@@ -124,8 +124,8 @@ use transit_policy::{
 use rx_telemetry::record_rx_descriptor_telemetry;
 use session_admission::{
     AdmissionInput, TransitClassDrop, new_flow_session_limit_drop, session_miss_is_tunnel,
-    strict_syn_check_drops_new_flow_tunnel_with_payload, strict_syn_check_drops_pre_handshake_data,
-    transit_admission_verdict, transit_class_verdict,
+    should_validate_tcp_closing_seq, strict_syn_check_drops_new_flow_tunnel_with_payload,
+    strict_syn_check_drops_pre_handshake_data, transit_admission_verdict, transit_class_verdict,
 };
 use session_hit_authority::{
     ForeignHitVerdict, HitAuthority, HitPolicyDeny, OwnerHitIcmpVerdict, foreign_hit_verdict,
@@ -2733,10 +2733,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // (original L477 binding's NLL lifetime ended before
                 // the helper call above).
                 let packet_frame = owned_packet_frame.as_deref().unwrap_or(raw_frame);
-                // #15753: TCP sequence tracking / blind RST/FIN rejection.
+                // #15753/#19298: TCP sequence tracking / blind RST/FIN rejection.
                 // On session hit (flow present), validate closing seq and
                 // note seq for non-closing. Invalid blind RST/FIN is dropped
-                // before resolve mutates close state.
+                // before resolve mutates close state. When `no-sequence-check`
+                // and `rst-sequence-check` are both configured, RST-bearing
+                // segments still enforce exact RST sequence validation.
                 // #15947 (H29-02 arm 3): sequence state is noted ONLY for
                 // Owner packets. The pre-fix site ran before the flag-
                 // anomaly gate, foreign-zone authority and the input
@@ -2760,9 +2762,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         flow.as_ref(),
                         crate::afxdp::frame::extract_tcp_seq_ack_window_scale(packet_frame),
                     ) {
-                        if crate::tcp_flags::is_closing(meta.tcp_flags)
-                            && !worker_ctx.forwarding.tcp_no_sequence_check
-                        {
+                        if should_validate_tcp_closing_seq(
+                            meta.tcp_flags,
+                            worker_ctx.forwarding.tcp_no_sequence_check,
+                            worker_ctx.forwarding.tcp_rst_sequence_check,
+                        ) {
                             if sessions.tcp_closing_seq_verdict(
                                 &fl.forward_key,
                                 seq,

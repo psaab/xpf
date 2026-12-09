@@ -15907,8 +15907,11 @@ the value sits in a single typed slot:
     sequence tracking validates closing seq by default — RST requires
     an exact match against the endpoint's tracked receive-next
     (ACK-derived, #16040), FIN validates against the receive
-    window (`rst-sequence-check`/`maximum-window` configure it,
-    `no-sequence-check` disables validation). New leaves
+    window (`rst-sequence-check`/`maximum-window` configure it;
+    `no-sequence-check` disables FIN/data validation and, unless
+    `rst-sequence-check` is also configured, RST validation — with both
+    `no-sequence-check` and `rst-sequence-check` set, exact RST sequence
+    validation stays enforced per #19298). New leaves
     `rst-sequence-check`, `maximum-window <bytes>`, and
     `time-wait-state { session-timeout; session-ageout;
     apply-to-half-close-state; }` are schema-accepted (#15753; Junos

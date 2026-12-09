@@ -410,8 +410,9 @@ type TCPSessionConfig struct {
 	FinInvalidateSession bool
 	RstInvalidateSession bool // immediately expire session on RST (#15753)
 	// RstSequenceCheck (`security flow tcp-session rst-sequence-check`,
-	// #15753): validate RST sequence against tracked receive window.
-	// Junos default-on; presence records explicit enable.
+	// #15753/#19298): validate RST sequence against tracked endpoint receive-next.
+	// Junos default-on; when configured beside NoSequenceCheck, keeps exact RST
+	// sequence validation enforced while non-RST sequence checks stay disabled.
 	RstSequenceCheck bool
 	// MaximumWindow (`maximum-window <bytes>`, #15753): cap on tracked
 	// TCP receive window used for sequence validation. 0 = default.
@@ -431,7 +432,8 @@ type TCPSessionConfig struct {
 	// NoSequenceCheck disables TCP sequence-number validation for flow
 	// sessions (`set security flow tcp-session no-sequence-check`, #2008 M9).
 	// When set, sequence tracking still records bounds but the poll path
-	// does not reject out-of-window RST/FIN (#15753).
+	// does not reject out-of-window FIN (or RST, unless RstSequenceCheck is
+	// also configured, #15753/#19298).
 	NoSequenceCheck bool
 	// StrictSynCheck records `set security flow tcp-session strict-syn-check`
 	// (#8296). It is carried to the transit session-MISS gate, where it requires

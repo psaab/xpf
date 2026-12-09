@@ -523,8 +523,10 @@ sync.
       `Unknown` (HA-synced or otherwise untracked sessions) learn
       nothing while the packet itself still forwards; once a real
       handshake segment has been noted, later control segments are
-      fully window-checked. `tcp_no_sequence_check` opts out,
-      mirroring the closing-segment gate. A close still tears down
+      fully window-checked. `tcp_no_sequence_check` opts out of
+      non-closing data-segment validation and FIN closing validation
+      (when `tcp_rst_sequence_check` is also set, RST closing validation
+      remains enforced per #19298). A close still tears down
       learned calls regardless of the verdict.
     - **Why capture is post-admission.** A pre-policy segment, including a
       spoofed Outgoing-Call-Reply, must not teach call IDs when its packet will

@@ -357,6 +357,31 @@ pub(super) fn strict_syn_check_drops_pre_handshake_data(
     !established || handshake_pending || syn_ack_first
 }
 
+/// #15753/#19298: whether a closing TCP segment (`FIN` or `RST`) must pass
+/// `SessionTable::tcp_closing_seq_verdict` before session resolution can
+/// stamp close/reset state.
+///
+/// Semantics of `security flow tcp-session { no-sequence-check; rst-sequence-check; }`:
+/// - Default (`!tcp_no_sequence_check`): both `FIN` and `RST` are validated
+///   (`RST` exact against tracked endpoint `rcv_nxt`, `FIN` against receiver window).
+/// - `no-sequence-check` alone: neither `FIN` nor `RST` is sequence-gated.
+/// - `no-sequence-check` + `rst-sequence-check`: `FIN`-only segments skip
+///   sequence validation, while any `RST`-bearing segment (`RST`, `RST|ACK`,
+///   `RST|FIN`, `SYN|RST`) still enforces exact RST sequence validation so a
+///   blind off-path RST cannot reap a live session.
+#[inline]
+pub(super) fn should_validate_tcp_closing_seq(
+    tcp_flags: u8,
+    tcp_no_sequence_check: bool,
+    tcp_rst_sequence_check: bool,
+) -> bool {
+    if !crate::tcp_flags::is_closing(tcp_flags) {
+        return false;
+    }
+    !tcp_no_sequence_check
+        || (tcp_rst_sequence_check && crate::tcp_flags::has_rst(tcp_flags))
+}
+
 /// Shared inputs for the pure transit-admission verdict. Callers supply
 /// the finalized resolution/zone pair and keep destination classification
 /// separate from the effective post-translation policy tuple.

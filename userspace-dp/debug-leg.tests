@@ -1389,6 +1389,7 @@ xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::strict_syn_16
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::strict_syn_16479_tests::syn_with_payload_drops_only_under_strict_16479
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::ah_protocol_never_drops_at_syn_gate_10729
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::bare_rst_fin_on_miss_installs_no_session
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::closing_seq_gate_truth_table_19298
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::closing_syn_misses_are_dropped_13941
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::established_and_ha_synced_non_syn_hits_are_unaffected_10270
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::tcp_syn_check_tests::expired_and_fresh_non_syn_bursts_drop_10270

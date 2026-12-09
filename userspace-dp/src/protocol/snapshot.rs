@@ -446,10 +446,12 @@ pub(crate) struct FlowSnapshot {
     /// #15753: `rst-invalidate-session` — immediate teardown on RST.
     #[serde(rename = "tcp_rst_invalidate_session", default)]
     pub tcp_rst_invalidate_session: bool,
-    /// #15753: `no-sequence-check` disables RST/FIN sequence validation.
+    /// #15753/#19298: `no-sequence-check` disables FIN/data sequence validation
+    /// (and RST sequence validation unless `tcp_rst_sequence_check` is set).
     #[serde(rename = "tcp_no_sequence_check", default)]
     pub tcp_no_sequence_check: bool,
-    /// #15753: `rst-sequence-check` explicit enable (validation is default-on).
+    /// #15753/#19298: `rst-sequence-check` keeps exact RST sequence validation
+    /// enforced even when `tcp_no_sequence_check` is also configured.
     #[serde(rename = "tcp_rst_sequence_check", default)]
     pub tcp_rst_sequence_check: bool,
     /// #15753: `maximum-window` cap in bytes; 0 = 65535 default.
