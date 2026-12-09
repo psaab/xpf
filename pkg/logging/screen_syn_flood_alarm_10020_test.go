@@ -57,10 +57,10 @@ func TestScreenSynFloodAlarmLockstepWithRust_10020(t *testing.T) {
 	if got := screenFlagName(rustBit); got != wantName {
 		t.Errorf("screenFlagName(1<<20) = %q, want %q", got, wantName)
 	}
-	if len(screenFlagNames) != 21 {
-		t.Errorf("len(screenFlagNames) = %d, want 21 (must cover alarm bit)", len(screenFlagNames))
+	if len(screenFlagNames) != 22 {
+		t.Errorf("len(screenFlagNames) = %d, want 22 (must cover alarm and default-quota bits)", len(screenFlagNames))
 	}
-	if len(dataplane.ScreenFlagNames) != 21 {
-		t.Errorf("len(dataplane.ScreenFlagNames) = %d, want 21 (must cover alarm bit)", len(dataplane.ScreenFlagNames))
+	if len(dataplane.ScreenFlagNames) != 22 {
+		t.Errorf("len(dataplane.ScreenFlagNames) = %d, want 22 (must cover alarm and default-quota bits)", len(dataplane.ScreenFlagNames))
 	}
 }

@@ -9087,12 +9087,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // Separately, #12179 charges permitted seeds against
                             // session quotas. The earlier new-flow check can drop
                             // a punted flow before this arm when its source quota
-                            // is full (`session-limit-src`; 4096 default per
-                            // source IP, ingress zone, and worker unless
-                            // positively overridden), or an enabled destination
-                            // quota is full (`session-limit-dst`). Those quota
-                            // drops are separate from this helper's disposition
-                            // handling.
+                            // is full (`default-session-limit-src` for the 4096/
+                            // worker default or global override, or
+                            // `session-limit-src` for a configured screen limit,
+                            // unless opted out via `unlimited`), or an enabled
+                            // destination quota is full (`session-limit-dst`).
+                            // Those quota drops are separate from this helper's
+                            // disposition handling.
                             //
                             // The three conditions of `should_seed_fabric_punt`
                             // — and in particular why the non-fabric-ingress one

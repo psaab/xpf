@@ -117,6 +117,7 @@ pub(super) fn build_screen_profiles(snapshot: &ConfigSnapshot) -> FxHashMap<Stri
                 syn_flood_dst_threshold: sp.syn_flood_dst_threshold,
                 syn_flood_src_threshold: sp.syn_flood_src_threshold,
                 session_limit_src: sp.session_limit_src,
+                session_limit_src_unlimited: sp.session_limit_src_unlimited,
                 session_limit_dst: sp.session_limit_dst,
                 port_scan_threshold: sp.port_scan_threshold,
                 ip_sweep_threshold: sp.ip_sweep_threshold,
@@ -774,6 +775,8 @@ fn build_fallible_forwarding_state(
     state.allow_unstamped_fabric_ingress = snapshot.flow.allow_unstamped_fabric_ingress;
     state.require_authenticated_fabric_stamps = snapshot.flow.require_authenticated_fabric_stamps;
     state.drop_foreign_session_hits = snapshot.flow.drop_foreign_session_hits;
+    state.default_source_session_limit = snapshot.flow.default_source_session_limit;
+    state.default_source_session_limit_disable = snapshot.flow.default_source_session_limit_disable;
     state.alg_disable_flags = snapshot.flow.alg_disable_flags;
     // #2008 M5: compile the application-identification catalog so session
     // create can stamp app_id from the 5-tuple.

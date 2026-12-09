@@ -55,6 +55,10 @@ const SCREEN_SCAN_TABLE_PRESSURE: u32 = 1 << 19;
 /// scan-table-pressure it rides the screen event frame with action=PERMIT, so
 /// the packet still forwards. Rate-limited to ≤1/sec/zone in the screen runtime.
 const SCREEN_SYN_FLOOD_ALARM: u32 = 1 << 20;
+/// #19317: built-in/global default per-source session quota drop (4096/worker
+/// or `security flow default-source-session-limit`), distinct from explicitly
+/// configured screen `limit-session source-ip-based` (`SCREEN_SESSION_LIMIT_SRC`).
+const SCREEN_DEFAULT_SESSION_LIMIT_SRC: u32 = 1 << 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FilterLogSource {
@@ -641,6 +645,7 @@ fn screen_reason_id(reason: &'static str) -> u32 {
         "ip-malformed" => SCREEN_IP_MALFORMED,
         "scan-table-pressure" => SCREEN_SCAN_TABLE_PRESSURE,
         "syn-flood-alarm" => SCREEN_SYN_FLOOD_ALARM,
+        "default-session-limit-src" => SCREEN_DEFAULT_SESSION_LIMIT_SRC,
         _ => 0,
     }
 }

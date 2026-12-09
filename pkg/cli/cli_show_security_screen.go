@@ -40,55 +40,51 @@ func (c *CLI) showScreen() error {
 
 	if len(cfg.Security.Screen) == 0 {
 		fmt.Println("No screen profiles configured")
-		return nil
-	}
-
-	// Build reverse map: profile name -> zones using it
-	zonesByProfile := make(map[string][]string)
-	for name, zone := range cfg.Security.Zones {
-		if zone == nil { // #3493: tolerant/HA-sync path may carry a nil zone value
-			continue
-		}
-		if zone.ScreenProfile != "" {
-			label := name
-			if config.ZoneQuarantineExcludedReason(name, cfg) != "" {
-				label += " " + config.ZoneQuarantineReferenceQualifier
+		fmt.Println(config.DefaultSourceSessionLimitLine(cfg))
+	} else {
+		// Build reverse map: profile name -> zones using it
+		zonesByProfile := make(map[string][]string)
+		for name, zone := range cfg.Security.Zones {
+			if zone == nil { // #3493: tolerant/HA-sync path may carry a nil zone value
+				continue
 			}
-			zonesByProfile[zone.ScreenProfile] = append(zonesByProfile[zone.ScreenProfile], label)
+			if zone.ScreenProfile != "" {
+				label := name
+				if config.ZoneQuarantineExcludedReason(name, cfg) != "" {
+					label += " " + config.ZoneQuarantineReferenceQualifier
+				}
+				zonesByProfile[zone.ScreenProfile] = append(zonesByProfile[zone.ScreenProfile], label)
+			}
 		}
-	}
-	for name, profile := range cfg.Security.Screen {
-		// #3476: skip a nil profile map value (reachable on the tolerant /
-		// HA-sync config path the runtime walker skips) rather than
-		// dereferencing profile.TCP.Land.
-		if profile == nil {
-			continue
-		}
-		fmt.Printf("Screen profile: %s\n", name)
-		if line := dpuserspace.ScreenAlarmModeLine(profile); line != "" {
-			fmt.Printf("  %s\n", line)
-		}
+		for name, profile := range cfg.Security.Screen {
+			// #3476: skip a nil profile map value (reachable on the tolerant /
+			// HA-sync config path the runtime walker skips) rather than
+			// dereferencing profile.TCP.Land.
+			if profile == nil {
+				continue
+			}
+			fmt.Printf("Screen profile: %s\n", name)
+			if line := dpuserspace.ScreenAlarmModeLine(profile); line != "" {
+				fmt.Printf("  %s\n", line)
+			}
 
-		// #3327: drive the enabled-check inventory from the cross-package SSOT
-		// (config.ScreenEnabledCheckList -> config.ScreenChecks /
-		// config.ScreenThresholds) instead of a hand-built presence list that
-		// omitted port-scan, ip-sweep, the source/destination session limits,
-		// and icmp-fragment even though the compiler and userspace dataplane
-		// fully enforce them. One line per enabled check, threshold-bearing
-		// checks annotated with the configured value — the local-CLI peer of
-		// the gRPC showScreen renderer, sharing the same SSOT so neither drifts.
-		for _, c := range config.ScreenEnabledCheckList(profile) {
-			fmt.Printf("  %s\n", c)
-		}
+			// #3327/#19317: drive the enabled-check inventory from the
+			// cross-package SSOT including the effective default per-source
+			// session quota when not overridden or disabled.
+			for _, c := range config.ScreenEnabledCheckListForConfig(profile, cfg) {
+				fmt.Printf("  %s\n", c)
+			}
 
-		// Zones using this profile
-		if zones, ok := zonesByProfile[name]; ok {
-			fmt.Printf("  Applied to zones: %s\n", strings.Join(zones, ", "))
-		} else {
-			fmt.Println("  Applied to zones: (none)")
-		}
+			// Zones using this profile
+			if zones, ok := zonesByProfile[name]; ok {
+				fmt.Printf("  Applied to zones: %s\n", strings.Join(zones, ", "))
+			} else {
+				fmt.Println("  Applied to zones: (none)")
+			}
 
-		fmt.Println()
+			fmt.Println()
+		}
+		fmt.Println(config.DefaultSourceSessionLimitLine(cfg))
 	}
 
 	// Show screen drop counters (total + per-type)
@@ -208,8 +204,12 @@ func (c *CLI) showScreenIdsOption(name string) error {
 	if profile.IP.IPSweepThreshold > 0 {
 		fmt.Printf("  %-45s %d us\n", "IP sweep window (ip-sweep)", profile.IP.IPSweepThreshold)
 	}
-	if profile.LimitSession.SourceIPBased > 0 {
-		fmt.Printf("  %-45s %d\n", "Session limit source (limit-session-source)", profile.LimitSession.SourceIPBased)
+	if srcLim, srcKind := config.EffectiveProfileSourceSessionLimit(profile, cfg); srcKind == config.SourceSessionLimitConfigured {
+		fmt.Printf("  %-45s %d\n", "Session limit source (limit-session-source)", srcLim)
+	} else if srcKind == config.SourceSessionLimitDefault {
+		fmt.Printf("  %-45s %d (default/worker)\n", "Session limit source (limit-session-source)", srcLim)
+	} else if !profile.BadNumericUnresolved && profile.LimitSession.SourceIPBasedUnlimited {
+		fmt.Printf("  %-45s %s\n", "Session limit source (limit-session-source)", "unlimited")
 	}
 	if profile.LimitSession.DestinationIPBased > 0 {
 		fmt.Printf("  %-45s %d\n", "Session limit destination (limit-session-destination)", profile.LimitSession.DestinationIPBased)
@@ -339,11 +339,8 @@ func (c *CLI) showScreenIdsOptionDetail(name string) error {
 	} else {
 		fmt.Printf("  %-45s %-12s %s\n", "IP sweep window (ip-sweep)", "disabled", "disabled")
 	}
-	if profile.LimitSession.SourceIPBased > 0 {
-		fmt.Printf("  %-45s %-12d %s\n", "Session limit source (limit-session-source)", profile.LimitSession.SourceIPBased, "disabled")
-	} else {
-		fmt.Printf("  %-45s %-12s %s\n", "Session limit source (limit-session-source)", "disabled", "disabled")
-	}
+	srcVal, srcDef := config.FormatSourceSessionLimitDetailColumns(profile, cfg)
+	fmt.Printf("  %-45s %-12s %s\n", "Session limit source (limit-session-source)", srcVal, srcDef)
 	if profile.LimitSession.DestinationIPBased > 0 {
 		fmt.Printf("  %-45s %-12d %s\n", "Session limit destination (limit-session-destination)", profile.LimitSession.DestinationIPBased, "disabled")
 	} else {

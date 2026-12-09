@@ -391,7 +391,14 @@ func TestUnsplittablePairRatchet8880(t *testing.T) {
 		// `ipsec/gateway/dead-peer-detection` into packedStatements, and
 		// #18762/#18787/#19199/#18771 landed scope admissions): tightens
 		// args>=1 453 -> 450.
-		wantArgs1 = 450
+		// #19317 adds `flow default-source-session-limit` (args:1) to the
+		// brace-elision scope alongside `flow multicast-session-lifetime`
+		// so compact `security flow default-source-session-limit <N|unlimited>;`
+		// matches braced and flat-set spellings (`#7484`). This adds one
+		// structural args>=1 pair (450 -> 451, args>=2 unchanged at 102);
+		// duplicate siblings are rejected by strict validation and last-wins
+		// on tolerant compile.
+		wantArgs1 = 451
 	)
 	pairs2, _ := unsplittablePairs8880(2)
 	pairs1, conflict1 := unsplittablePairs8880(1)

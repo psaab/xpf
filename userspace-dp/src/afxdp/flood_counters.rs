@@ -439,6 +439,7 @@ mod tests {
             "syn-frag",
             "session-limit-src",
             "session-limit-dst",
+            "default-session-limit-src",
             "syn-cookie",
             "strict-syn-check",
             "icmp-fragment",

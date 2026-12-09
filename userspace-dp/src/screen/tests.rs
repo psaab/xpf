@@ -38,6 +38,7 @@ fn default_profile() -> ScreenProfile {
         syn_flood_dst_threshold: 0,
         syn_flood_src_threshold: 0,
         session_limit_src: 0,
+        session_limit_src_unlimited: false,
         session_limit_dst: 0,
         port_scan_threshold: 0,
         ip_sweep_threshold: 0,
@@ -10612,12 +10613,13 @@ fn syn_cookie_validated_still_skips_per_source_9945() {
 // exhaustion must not be conflated with an invalid cookie.
 #[test]
 fn screen_reason_drop_index_covers_all_active_reasons_13286() {
-    assert_eq!(SCREEN_REASON_DROP_COUNT, 19);
+    assert_eq!(SCREEN_REASON_DROP_COUNT, 20);
     for reason in [
         "icmp-fragment",
         "ip-malformed",
         "syn-cookie-unavailable",
         "syn-cookie-invalid",
+        "default-session-limit-src",
     ] {
         assert!(
             screen_reason_drop_index(reason).is_some(),
@@ -10628,6 +10630,10 @@ fn screen_reason_drop_index_covers_all_active_reasons_13286() {
     assert_eq!(screen_reason_drop_index("syn-flood"), Some(0));
     assert_eq!(screen_reason_drop_index("session-limit-src"), Some(14));
     assert_eq!(screen_reason_drop_index("session-limit-dst"), Some(14));
+    assert_eq!(
+        screen_reason_drop_index("default-session-limit-src"),
+        Some(19)
+    );
 }
 
 #[test]

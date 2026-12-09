@@ -564,6 +564,12 @@ pub(in crate::afxdp) struct ForwardingState {
     /// so legitimately multi-homed / asymmetric arrivals keep forwarding.
     /// Only the packet is dropped; the session is never revoked by it.
     pub(in crate::afxdp) drop_foreign_session_hits: bool,
+    /// #19317: global default per-(zone, source IP, worker) session quota
+    /// override (`> 0`) and explicit unlimited disable (`true`) configured via
+    /// `security flow default-source-session-limit <N|unlimited>`. When
+    /// `disable` is false and `limit == 0`, the built-in 4096 default applies.
+    pub(in crate::afxdp) default_source_session_limit: u32,
+    pub(in crate::afxdp) default_source_session_limit_disable: bool,
     /// `security alg <proto> disable` bitfield (#2008 H3/H4): bit 0 DNS,
     /// bit 1 FTP, bit 2 SIP, bit 3 TFTP, bit 4 PPTP (#15655). Read at
     /// session-create time to suppress ALG-type tagging for a disabled ALG

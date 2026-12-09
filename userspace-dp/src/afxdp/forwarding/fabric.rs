@@ -1347,10 +1347,11 @@ pub(in crate::afxdp) fn should_seed_fabric_punt(
 /// requester did not already hold.
 ///
 /// Separately, a permitted seed is a counted session. The earlier #12179
-/// new-flow quota check can reject a later punted flow at the always-on source
-/// quota (`session-limit-src`; default 4096 per source IP, ingress zone, and
-/// worker unless positively overridden) or an enabled destination quota
-/// (`session-limit-dst`), before this helper is reached.
+/// new-flow quota check can reject a later punted flow at the source quota
+/// (`default-session-limit-src` for the 4096/worker default or global override,
+/// or `session-limit-src` for a configured screen limit, unless opted out via
+/// `unlimited`) or an enabled destination quota (`session-limit-dst`), before
+/// this helper is reached.
 ///
 /// ## What it deliberately does not carry
 ///

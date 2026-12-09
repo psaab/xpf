@@ -179,8 +179,8 @@ mod new_flow_session_limit_tests {
                 attacker,
                 dst
             ),
-            Some("session-limit-src"),
-            "default source quota applies without a screen profile"
+            Some("default-session-limit-src"),
+            "default source quota applies without a screen profile with distinct default reason"
         );
         let zero_limit_fw = forwarding_with_limit("unconfigured", 0, 0);
         assert_eq!(
@@ -192,8 +192,8 @@ mod new_flow_session_limit_tests {
                 attacker,
                 dst
             ),
-            Some("session-limit-src"),
-            "zero source limit selects the default rather than disabling protection"
+            Some("default-session-limit-src"),
+            "zero source limit selects the default quota with distinct default reason"
         );
 
         install_n(&mut table, TEST_DMZ_ZONE_ID, attacker, dst, 50000, 1);
@@ -325,6 +325,281 @@ mod new_flow_session_limit_tests {
             }
             assert_eq!(table.len(), 10);
         }
+    }
+
+    /// #19317: default-quota drops must be distinguishable from configured
+    /// screen `limit-session source-ip-based` drops in both the returned
+    /// reason string and the per-reason drop telemetry ordinal.
+    #[test]
+    fn default_quota_drop_is_distinguishable_from_configured_screen_drop_19317() {
+        let mut table = SessionTable::new();
+        let src_default = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 193));
+        let src_configured = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 194));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 193));
+
+        // Unconfigured zone hitting the built-in 4096 default quota.
+        let unscreened_fw = ForwardingState::default();
+        install_n(
+            &mut table,
+            TEST_LAN_ZONE_ID,
+            src_default,
+            dst,
+            40000,
+            DEFAULT_MAX_SESSIONS_PER_SOURCE,
+        );
+        let default_reason = new_flow_session_limit_drop(
+            &unscreened_fw,
+            &table,
+            "unscreened",
+            TEST_LAN_ZONE_ID,
+            src_default,
+            dst,
+        );
+        assert_eq!(
+            default_reason,
+            Some("default-session-limit-src"),
+            "default source quota drop must carry distinct reason 'default-session-limit-src'"
+        );
+
+        // Explicitly configured screen profile hitting limit-session source-ip-based 3.
+        let configured_fw = forwarding_with_limit("untrust", 3, 0);
+        install_n(&mut table, TEST_DMZ_ZONE_ID, src_configured, dst, 40000, 3);
+        let configured_reason = new_flow_session_limit_drop(
+            &configured_fw,
+            &table,
+            "untrust",
+            TEST_DMZ_ZONE_ID,
+            src_configured,
+            dst,
+        );
+        assert_eq!(
+            configured_reason,
+            Some("session-limit-src"),
+            "configured screen source limit must retain 'session-limit-src'"
+        );
+        assert_ne!(default_reason, configured_reason);
+
+        let default_idx = crate::screen::screen_reason_drop_index("default-session-limit-src");
+        let configured_idx = crate::screen::screen_reason_drop_index("session-limit-src");
+        assert!(
+            default_idx.is_some(),
+            "default-session-limit-src must have a dedicated per-reason drop counter ordinal"
+        );
+        assert_ne!(
+            default_idx, configured_idx,
+            "default quota telemetry ordinal must be distinct from configured screen session-limit"
+        );
+    }
+
+    /// #19317: setting `security flow default-source-session-limit unlimited`
+    /// (`default_source_session_limit_disable = true`) must admit the 4097th
+    /// flow from one source on one worker on both unscreened zones and
+    /// 0-threshold screen profiles, while explicit configured screen limits
+    /// still enforce.
+    #[test]
+    fn global_default_source_session_limit_unlimited_admits_4097th_flow_19317() {
+        let mut fw = ForwardingState::default();
+        fw.default_source_session_limit_disable = true;
+        let mut zero_profile = ScreenProfile::default();
+        zero_profile.land = true;
+        fw.screen_profiles
+            .insert("screened-no-limit".to_string(), zero_profile);
+        let mut explicit_profile = ScreenProfile::default();
+        explicit_profile.session_limit_src = 3;
+        fw.screen_profiles
+            .insert("explicit".to_string(), explicit_profile);
+
+        let mut table = SessionTable::new();
+        let src = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+
+        install_n(
+            &mut table,
+            TEST_LAN_ZONE_ID,
+            src,
+            dst,
+            10000,
+            DEFAULT_MAX_SESSIONS_PER_SOURCE,
+        );
+        assert_eq!(
+            table.session_limit_src_count(TEST_LAN_ZONE_ID, src),
+            DEFAULT_MAX_SESSIONS_PER_SOURCE
+        );
+        // 4097th flow admitted on unscreened zone when globally unlimited.
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "unscreened", TEST_LAN_ZONE_ID, src, dst),
+            None,
+            "global unlimited must admit the 4097th flow on an unscreened zone"
+        );
+        // 4097th flow also admitted on a screened zone with no explicit limit-session.
+        assert_eq!(
+            new_flow_session_limit_drop(
+                &fw,
+                &table,
+                "screened-no-limit",
+                TEST_LAN_ZONE_ID,
+                src,
+                dst
+            ),
+            None,
+            "global unlimited must admit the 4097th flow on a 0-threshold screen profile"
+        );
+        // Install the 4097th flow and confirm it lands cleanly in the table.
+        install_n(&mut table, TEST_LAN_ZONE_ID, src, dst, 20000, 1);
+        assert_eq!(
+            table.session_limit_src_count(TEST_LAN_ZONE_ID, src),
+            DEFAULT_MAX_SESSIONS_PER_SOURCE + 1
+        );
+
+        // Explicit configured screen limit still enforces on its zone.
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "explicit", TEST_LAN_ZONE_ID, src, dst),
+            Some("session-limit-src"),
+            "global unlimited must not disable an explicit screen limit-session source-ip-based"
+        );
+    }
+
+    /// #19317: a positive global `security flow default-source-session-limit <N>`
+    /// overrides the built-in 4096 ceiling with distinct default-quota attribution,
+    /// while a positive screen profile `limit-session source-ip-based` overrides
+    /// the global default with configured screen attribution.
+    #[test]
+    fn global_default_source_session_limit_override_enforces_custom_cap_19317() {
+        let mut fw = forwarding_with_limit("untrust", 2, 0);
+        fw.default_source_session_limit = 5;
+
+        let mut table = SessionTable::new();
+        let src = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 20));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+
+        install_n(&mut table, TEST_LAN_ZONE_ID, src, dst, 30000, 4);
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "unscreened", TEST_LAN_ZONE_ID, src, dst),
+            None,
+            "4 sessions is below custom global default 5"
+        );
+        install_n(&mut table, TEST_LAN_ZONE_ID, src, dst, 30004, 1);
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "unscreened", TEST_LAN_ZONE_ID, src, dst),
+            Some("default-session-limit-src"),
+            "5th session reaches custom global default and drops as default-session-limit-src"
+        );
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "untrust", TEST_LAN_ZONE_ID, src, dst),
+            Some("session-limit-src"),
+            "explicit screen profile limit overrides global default with configured reason"
+        );
+    }
+
+    /// #19317: per-profile `limit-session source-ip-based unlimited`
+    /// (`session_limit_src_unlimited = true`) admits the 4097th flow on that
+    /// zone while unscreened zones keep enforcing the built-in 4096 default.
+    #[test]
+    fn per_profile_unlimited_admits_4097th_flow_while_other_zones_keep_default_19317() {
+        let mut fw = ForwardingState::default();
+        let mut cgnat = ScreenProfile::default();
+        cgnat.session_limit_src_unlimited = true;
+        fw.screen_profiles.insert("cgnat".to_string(), cgnat);
+
+        let mut table = SessionTable::new();
+        let src = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 30));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 30));
+
+        install_n(
+            &mut table,
+            TEST_LAN_ZONE_ID,
+            src,
+            dst,
+            10000,
+            DEFAULT_MAX_SESSIONS_PER_SOURCE,
+        );
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "cgnat", TEST_LAN_ZONE_ID, src, dst),
+            None,
+            "per-profile unlimited must admit the 4097th flow on cgnat"
+        );
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "unscreened", TEST_LAN_ZONE_ID, src, dst),
+            Some("default-session-limit-src"),
+            "other unscreened zones keep the 4096 default quota"
+        );
+    }
+
+    /// #19317: tier-1 per-profile `limit-session source-ip-based unlimited`
+    /// must beat a positive tier-3 global `default-source-session-limit`.
+    #[test]
+    fn per_profile_unlimited_beats_positive_global_default_override_19317() {
+        let mut fw = ForwardingState::default();
+        fw.default_source_session_limit = 5;
+        let mut cgnat = ScreenProfile::default();
+        cgnat.session_limit_src_unlimited = true;
+        fw.screen_profiles.insert("cgnat".to_string(), cgnat);
+
+        let mut table = SessionTable::new();
+        let src = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 40));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 40));
+
+        install_n(&mut table, TEST_LAN_ZONE_ID, src, dst, 31000, 5);
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "cgnat", TEST_LAN_ZONE_ID, src, dst),
+            None,
+            "per-profile unlimited must override positive global default_source_session_limit=5"
+        );
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "unscreened", TEST_LAN_ZONE_ID, src, dst),
+            Some("default-session-limit-src"),
+            "unscreened zone still enforces the positive global override=5"
+        );
+    }
+
+    /// #19317: IPv6 sources are governed identically by the default quota
+    /// (`default-session-limit-src`) and admitted past 4096 when disabled.
+    #[test]
+    fn ipv6_default_source_session_limit_drops_with_default_reason_and_unlimited_admits_19317() {
+        use std::net::Ipv6Addr;
+
+        let mut fw = ForwardingState::default();
+        let mut table = SessionTable::new();
+        let src = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0x10));
+        let dst = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 0x20));
+
+        for i in 0..DEFAULT_MAX_SESSIONS_PER_SOURCE {
+            let key = crate::session::SessionKey {
+                addr_family: 10,
+                protocol: crate::ip_proto::PROTO_TCP,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 10000 + i as u16,
+                dst_port: 443,
+                discriminator: Default::default(),
+                routing_domain: 0,
+            };
+            assert!(table.install_with_protocol_with_origin(
+                key,
+                decision(),
+                meta(TEST_LAN_ZONE_ID),
+                SessionOrigin::ForwardFlow,
+                1_000_000_000,
+                crate::ip_proto::PROTO_TCP,
+                0x10,
+            ));
+        }
+        assert_eq!(
+            table.session_limit_src_count(TEST_LAN_ZONE_ID, src),
+            DEFAULT_MAX_SESSIONS_PER_SOURCE
+        );
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "unscreened", TEST_LAN_ZONE_ID, src, dst),
+            Some("default-session-limit-src"),
+            "IPv6 source at 4096 must drop with distinct default-session-limit-src reason"
+        );
+
+        fw.default_source_session_limit_disable = true;
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "unscreened", TEST_LAN_ZONE_ID, src, dst),
+            None,
+            "global unlimited must admit the 4097th IPv6 flow"
+        );
     }
 }
 

@@ -149,16 +149,25 @@ pub(in crate::afxdp) fn teardown_pressure_shed_victims(
 
 use super::*;
 
-/// #2134/#10985/#11057: per-zone session-limit enforcement at the NEW-FLOW decision.
+/// #2134/#10985/#11057/#19317: per-zone session-limit enforcement at the NEW-FLOW decision.
 ///
 /// Junos `limit-session source-ip-based <n>` / `destination-ip-based <n>`
-/// caps concurrent sessions from one source / to one destination IP. When
-/// `source-ip-based` is unset or zero, a default per-source quota applies;
-/// a positive configured value overrides it. Destination limits remain
-/// opt-in. The decision MUST fire exactly once per new flow, before that
-/// flow's own session exists — NOT in the per-packet screen stage, which runs
-/// on every data packet and would re-check an established flow's own counted
-/// session and self-drop it at the limit boundary (#2134 r2 BLOCKER).
+/// caps concurrent sessions from one source / to one destination IP.
+/// Precedence for source limits (#19317):
+/// 1. Screen profile sets `limit-session source-ip-based unlimited` -> no source cap.
+/// 2. Screen profile sets positive `limit-session source-ip-based <n>` -> configured
+///    screen drop (`"session-limit-src"`).
+/// 3. Otherwise (no screen profile or `session_limit_src == 0`):
+///    - `security flow default-source-session-limit unlimited` -> no source cap.
+///    - `security flow default-source-session-limit <m>` or built-in default (4096)
+///      -> default-quota drop (`"default-session-limit-src"`), distinct in both
+///      events and per-reason drop counters from configured screen drops.
+/// Destination limits remain opt-in (`"session-limit-dst"`).
+///
+/// The decision MUST fire exactly once per new flow, before that flow's own
+/// session exists — NOT in the per-packet screen stage, which runs on every
+/// data packet and would re-check an established flow's own counted session
+/// and self-drop it at the limit boundary (#2134 r2 BLOCKER).
 ///
 /// This is a read-only query on the per-worker `SessionTable` count keyed by
 /// `(ingress_zone_id, IP)` (maintained at the install/remove sinks + HA
@@ -166,7 +175,7 @@ use super::*;
 /// zone's allowance. The source default is independently enforced in each
 /// ingress zone and worker. It preserves the #2128 leak-fix by construction:
 /// an IP that never installs a session never gets a map entry. Returns the
-/// screen-drop reason if the new flow must be rejected, or `None` to proceed.
+/// drop reason if the new flow must be rejected, or `None` to proceed.
 #[inline]
 pub(super) fn new_flow_session_limit_drop(
     forwarding: &ForwardingState,
@@ -176,15 +185,24 @@ pub(super) fn new_flow_session_limit_drop(
     src_ip: IpAddr,
     dst_ip: IpAddr,
 ) -> Option<&'static str> {
-    // Profiles carry explicit overrides; absent profiles and zero source
-    // thresholds use the safe default.
     let profile = forwarding.screen_profiles.get(from_zone);
-    let src_limit = profile
-        .map(|p| p.session_limit_src)
-        .filter(|limit| *limit > 0)
-        .unwrap_or(crate::session::DEFAULT_MAX_SESSIONS_PER_SOURCE);
-    if sessions.session_limit_src_count(from_zone_id, src_ip) >= src_limit {
-        return Some("session-limit-src");
+    let effective_src: Option<(u32, &'static str)> = match profile {
+        Some(p) if p.session_limit_src_unlimited => None,
+        Some(p) if p.session_limit_src > 0 => Some((p.session_limit_src, "session-limit-src")),
+        _ if forwarding.default_source_session_limit_disable => None,
+        _ => {
+            let default_limit = if forwarding.default_source_session_limit > 0 {
+                forwarding.default_source_session_limit
+            } else {
+                crate::session::DEFAULT_MAX_SESSIONS_PER_SOURCE
+            };
+            Some((default_limit, "default-session-limit-src"))
+        }
+    };
+    if let Some((src_limit, reason)) = effective_src
+        && sessions.session_limit_src_count(from_zone_id, src_ip) >= src_limit
+    {
+        return Some(reason);
     }
     if profile.is_some_and(|p| {
         p.session_limit_dst > 0

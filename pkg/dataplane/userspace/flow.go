@@ -166,6 +166,15 @@ func buildFlowSnapshot(cfg *config.Config) FlowSnapshot {
 		Lo0FilterInputV4:   cfg.System.Lo0FilterInputV4,
 		Lo0FilterInputV6:   cfg.System.Lo0FilterInputV6,
 	}
+	if cfg.Security.Flow.DefaultSourceSessionLimitSet {
+		if cfg.Security.Flow.DefaultSourceSessionLimit <= 0 {
+			snap.DefaultSourceSessionLimitDisable = true
+		} else if int64(cfg.Security.Flow.DefaultSourceSessionLimit) > math.MaxUint32 {
+			snap.DefaultSourceSessionLimit = math.MaxUint32
+		} else {
+			snap.DefaultSourceSessionLimit = uint32(cfg.Security.Flow.DefaultSourceSessionLimit)
+		}
+	}
 	if ts := cfg.Security.Flow.TCPSession; ts != nil {
 		snap.TCPSessionTimeout = coerceWireSessionTimeout(
 			"tcp_session_timeout", ts.EstablishedTimeout)

@@ -544,7 +544,13 @@ const (
 	// since v68). A v79 helper ignores clear_zones/clear_interfaces and
 	// refuses zone-less commits and commit-confirmed rollbacks forever —
 	// the defect this field closes — so exact equality must fence v79.
-	ProtocolVersion = 80
+	// v80 -> v81 (#19317): FlowSnapshot carries default_source_session_limit
+	// and default_source_session_limit_disable, and ScreenProfileSnapshot
+	// carries session_limit_src_unlimited. A v80 helper ignores these fields
+	// and keeps enforcing the un-disableable 4096 default source quota and
+	// attributing drops to configured session-limit-src, so exact equality
+	// must fence v80.
+	ProtocolVersion = 81
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -1402,11 +1408,18 @@ type FlowSnapshot struct {
 	AllowUnstampedFabricIngress      bool `json:"allow_unstamped_fabric_ingress,omitempty"`
 	RequireAuthenticatedFabricStamps bool `json:"require_authenticated_fabric_stamps,omitempty"`
 	DropForeignSessionHits           bool `json:"drop_foreign_session_hits,omitempty"`
-	TCPMSSAllTCP                     int  `json:"tcp_mss_all_tcp,omitempty"`
-	TCPMSSIPsecVPN                   int  `json:"tcp_mss_ipsec_vpn,omitempty"`
-	TCPMSSGreIn                      int  `json:"tcp_mss_gre_in,omitempty"`
-	TCPMSSGreOut                     int  `json:"tcp_mss_gre_out,omitempty"`
-	TCPSessionTimeout                int  `json:"tcp_session_timeout,omitempty"` // seconds, 0=default
+	// #19317: global default per-(zone, source IP, worker) session quota
+	// override and explicit unlimited opt-out. When Disable is true, zones
+	// without an explicit screen `limit-session source-ip-based <N>` enforce
+	// no default per-source cap. When Disable is false and Limit > 0, Limit
+	// overrides the built-in 4096 default.
+	DefaultSourceSessionLimit        uint32 `json:"default_source_session_limit,omitempty"`
+	DefaultSourceSessionLimitDisable bool   `json:"default_source_session_limit_disable,omitempty"`
+	TCPMSSAllTCP                     int    `json:"tcp_mss_all_tcp,omitempty"`
+	TCPMSSIPsecVPN                   int    `json:"tcp_mss_ipsec_vpn,omitempty"`
+	TCPMSSGreIn                      int    `json:"tcp_mss_gre_in,omitempty"`
+	TCPMSSGreOut                     int    `json:"tcp_mss_gre_out,omitempty"`
+	TCPSessionTimeout                int    `json:"tcp_session_timeout,omitempty"` // seconds, 0=default
 	// #7342: the three `security flow tcp-session` windows #6539 recorded as
 	// having no wire carrier. Seconds, 0=unset (the helper keeps its default).
 	// `omitempty` + Rust `serde(default)` is the repo's skew-tolerant additive

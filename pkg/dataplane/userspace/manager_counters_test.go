@@ -160,7 +160,7 @@ func TestSumBindingCounters(t *testing.T) {
 				ScreenDrops:              2,
 				// #3343: per-reason screen drops, one element per
 				// dataplane.ScreenReasonCounters ordinal.
-				ScreenReasonDrops:          []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+				ScreenReasonDrops:          []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20},
 				SYNCookieSynAckSent:        7,
 				SYNCookieAckValid:          11,
 				SYNCookieAckInvalid:        13,
@@ -183,7 +183,7 @@ func TestSumBindingCounters(t *testing.T) {
 				UnknownVLANDropped:         7,
 				DstMACDropped:              11,
 				ScreenDrops:                4,
-				ScreenReasonDrops:          []uint64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190},
+				ScreenReasonDrops:          []uint64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200},
 				SYNCookieSynAckSent:        17,
 				SYNCookieAckValid:          19,
 				SYNCookieAckInvalid:        23,

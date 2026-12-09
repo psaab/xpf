@@ -679,9 +679,12 @@ func (s *Server) showScreenIDSOption(req *pb.ShowTextRequest, cfg *config.Config
 				fmt.Fprintf(buf, "  IP sweep window (ip-sweep)                  %d us\n",
 					profile.IP.IPSweepThreshold)
 			}
-			if profile.LimitSession.SourceIPBased > 0 {
-				fmt.Fprintf(buf, "  Session limit source (limit-session-source) %d\n",
-					profile.LimitSession.SourceIPBased)
+			if srcLim, srcKind := config.EffectiveProfileSourceSessionLimit(profile, cfg); srcKind == config.SourceSessionLimitConfigured {
+				fmt.Fprintf(buf, "  Session limit source (limit-session-source) %d\n", srcLim)
+			} else if srcKind == config.SourceSessionLimitDefault {
+				fmt.Fprintf(buf, "  Session limit source (limit-session-source) %d (default/worker)\n", srcLim)
+			} else if !profile.BadNumericUnresolved && profile.LimitSession.SourceIPBasedUnlimited {
+				fmt.Fprintf(buf, "  Session limit source (limit-session-source) unlimited\n")
 			}
 			if profile.LimitSession.DestinationIPBased > 0 {
 				fmt.Fprintf(buf, "  Session limit destination (limit-session-destination) %d\n",
@@ -930,11 +933,8 @@ func (s *Server) showScreenIDSOptionDetail(req *pb.ShowTextRequest, cfg *config.
 			} else {
 				fmt.Fprintf(buf, "  %-45s %-12s %s\n", "IP sweep window (ip-sweep)", "disabled", "disabled")
 			}
-			if profile.LimitSession.SourceIPBased > 0 {
-				fmt.Fprintf(buf, "  %-45s %-12d %s\n", "Session limit source (limit-session-source)", profile.LimitSession.SourceIPBased, "disabled")
-			} else {
-				fmt.Fprintf(buf, "  %-45s %-12s %s\n", "Session limit source (limit-session-source)", "disabled", "disabled")
-			}
+			srcVal, srcDef := config.FormatSourceSessionLimitDetailColumns(profile, cfg)
+			fmt.Fprintf(buf, "  %-45s %-12s %s\n", "Session limit source (limit-session-source)", srcVal, srcDef)
 			if profile.LimitSession.DestinationIPBased > 0 {
 				fmt.Fprintf(buf, "  %-45s %-12d %s\n", "Session limit destination (limit-session-destination)", profile.LimitSession.DestinationIPBased, "disabled")
 			} else {
@@ -969,10 +969,10 @@ func (s *Server) showScreenIDSOptionDetail(req *pb.ShowTextRequest, cfg *config.
 // renderer hand-built its own presence list and silently omitted port-scan,
 // ip-sweep, the source/destination session limits, and icmp-fragment even
 // though the compiler and userspace dataplane fully enforce them.
-func screenEnabledCheckList(profile *config.ScreenProfile) []string {
+func screenEnabledCheckList(profile *config.ScreenProfile, cfg *config.Config) []string {
 	// Delegate to the cross-package SSOT so the gRPC, REST, and local-CLI
-	// enabled-check renderers share one rendering and cannot drift (#3327).
-	return config.ScreenEnabledCheckList(profile)
+	// enabled-check renderers share one rendering and cannot drift (#3327, #19317).
+	return config.ScreenEnabledCheckListForConfig(profile, cfg)
 }
 
 func (s *Server) showScreen(cfg *config.Config, buf *strings.Builder) {
@@ -1002,6 +1002,10 @@ func (s *Server) showScreen(cfg *config.Config, buf *strings.Builder) {
 	}
 	if cfg == nil || len(cfg.Security.Screen) == 0 {
 		buf.WriteString("No screen profiles configured\n")
+		if cfg != nil {
+			buf.WriteString(config.DefaultSourceSessionLimitLine(cfg))
+			buf.WriteString("\n")
+		}
 	} else {
 		// Build reverse map: profile name -> zones
 		zonesByProfile := make(map[string][]string)
@@ -1029,14 +1033,9 @@ func (s *Server) showScreen(cfg *config.Config, buf *strings.Builder) {
 			if line := dpuserspace.ScreenAlarmModeLine(profile); line != "" {
 				fmt.Fprintf(buf, "  %s\n", line)
 			}
-			// #3327: drive the enabled-check inventory from the shared SSOT
-			// (config.ScreenChecks / config.ScreenThresholds via
-			// screenEnabledCheckList) instead of a hand-built presence list
-			// that omitted port-scan, ip-sweep, the source/destination session
-			// limits, and icmp-fragment — the same drift the structured
-			// REST/gRPC inventory was fixed for. One line per enabled check,
-			// threshold-bearing checks annotated with the configured value.
-			for _, c := range screenEnabledCheckList(profile) {
+			// #3327/#19317: drive the enabled-check inventory from the shared
+			// SSOT including the effective default per-source session quota.
+			for _, c := range screenEnabledCheckList(profile, cfg) {
 				fmt.Fprintf(buf, "  %s\n", c)
 			}
 			if zones, ok := zonesByProfile[name]; ok {
@@ -1045,37 +1044,40 @@ func (s *Server) showScreen(cfg *config.Config, buf *strings.Builder) {
 			}
 			buf.WriteString("\n")
 		}
-		// Per-type drop counters
-		if s.dp != nil && s.dp.IsLoaded() {
-			// #17193: shared snapshot classification. #3345: a genuine
-			// failure still warns; an unavailable total renders
-			// "unavailable", never a fabricated 0.
-			indexes := []uint32{dataplane.GlobalCtrScreenDrops}
-			for i := range dataplane.ScreenReasonCounters {
-				indexes = append(indexes, dataplane.ScreenReasonCounters[i].Index)
-			}
-			snap := dataplane.ReadGlobalCounters(s.dp, indexes...)
-			if snap.IsUnavailable(dataplane.GlobalCtrScreenDrops) {
-				fmt.Fprintf(buf, "Total screen drops: %s\n", "unavailable")
-			} else {
-				totalDrops, _ := snap.Value(dataplane.GlobalCtrScreenDrops)
-				fmt.Fprintf(buf, "Total screen drops: %d\n", totalDrops)
-				if totalDrops > 0 {
-					// #3343: shared screen-reason table — port-scan / ip-sweep /
-					// session-limit now appear in the per-reason breakdown.
-					for i := range dataplane.ScreenReasonCounters {
-						rc := &dataplane.ScreenReasonCounters[i]
-						if v, ok := snap.Value(rc.Index); ok && v > 0 {
-							fmt.Fprintf(buf, "  %-25s %d\n", rc.Label+":", v)
-						}
+		buf.WriteString(config.DefaultSourceSessionLimitLine(cfg))
+		buf.WriteString("\n")
+	}
+	// Per-type drop counters (also shown when no screen profiles are configured
+	// so default source session quota drops are visible on unscreened boxes).
+	if cfg != nil && s.dp != nil && s.dp.IsLoaded() {
+		// #17193: shared snapshot classification. #3345: a genuine
+		// failure still warns; an unavailable total renders
+		// "unavailable", never a fabricated 0.
+		indexes := []uint32{dataplane.GlobalCtrScreenDrops}
+		for i := range dataplane.ScreenReasonCounters {
+			indexes = append(indexes, dataplane.ScreenReasonCounters[i].Index)
+		}
+		snap := dataplane.ReadGlobalCounters(s.dp, indexes...)
+		if snap.IsUnavailable(dataplane.GlobalCtrScreenDrops) {
+			fmt.Fprintf(buf, "Total screen drops: %s\n", "unavailable")
+		} else {
+			totalDrops, _ := snap.Value(dataplane.GlobalCtrScreenDrops)
+			fmt.Fprintf(buf, "Total screen drops: %d\n", totalDrops)
+			if totalDrops > 0 {
+				// #3343: shared screen-reason table — port-scan / ip-sweep /
+				// session-limit / default-session-limit-src appear here.
+				for i := range dataplane.ScreenReasonCounters {
+					rc := &dataplane.ScreenReasonCounters[i]
+					if v, ok := snap.Value(rc.Index); ok && v > 0 {
+						fmt.Fprintf(buf, "  %-25s %d\n", rc.Label+":", v)
 					}
 				}
 			}
-			// #3345: check AFTER all reads (incl. the per-type loop) so a
-			// failure on a late read is surfaced, not just the first.
-			if snap.Err != nil {
-				fmt.Fprintf(buf, "warning: screen counter read failed (counters may be incomplete): %v\n", snap.Err)
-			}
+		}
+		// #3345: check AFTER all reads (incl. the per-type loop) so a
+		// failure on a late read is surfaced, not just the first.
+		if snap.Err != nil {
+			fmt.Fprintf(buf, "warning: screen counter read failed (counters may be incomplete): %v\n", snap.Err)
 		}
 	}
 }

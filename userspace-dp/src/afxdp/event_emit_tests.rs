@@ -424,6 +424,65 @@ fn screen_alarm_event_is_permit_not_deny() {
 }
 
 #[test]
+fn default_source_session_limit_drop_emits_distinct_screen_id_19317() {
+    let (default_handle, default_rx) = unlimited_handle();
+    let (configured_handle, configured_rx) = unlimited_handle();
+    let pkt = ScreenPacketInfo {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        tcp_flags: TCP_FLAG_SYN,
+        tcp_flags_unknown: false,
+        src_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 99)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+        src_port: 50000,
+        dst_port: 443,
+        tcp_seq: 1,
+        tcp_ack: 0,
+        tcp_mss: 1460,
+        pkt_len: 60,
+        is_fragment: false,
+        is_first_fragment: false,
+        ip_ihl: 5,
+        frag: None,
+        ip_total_len: 60,
+        ip_payload_len: 0,
+        saw_ipv4_source_route: false,
+        saw_ipv6_routing_header: false,
+    };
+    emit_screen_drop_event(
+        Some(&default_handle),
+        &pkt,
+        test_meta(),
+        3,
+        "default-session-limit-src",
+        mono_now_ns(),
+    );
+    emit_screen_drop_event(
+        Some(&configured_handle),
+        &pkt,
+        test_meta(),
+        3,
+        "session-limit-src",
+        mono_now_ns(),
+    );
+    let default_ev = default_rx
+        .try_recv()
+        .expect("default quota drop event")
+        .decode_dataplane_event()
+        .expect("decode default quota event");
+    let configured_ev = configured_rx
+        .try_recv()
+        .expect("configured screen drop event")
+        .decode_dataplane_event()
+        .expect("decode configured screen event");
+    assert_eq!(default_ev.action, RT_FLOW_ACTION_DENY);
+    assert_eq!(default_ev.screen_id, SCREEN_DEFAULT_SESSION_LIMIT_SRC);
+    assert_eq!(configured_ev.action, RT_FLOW_ACTION_DENY);
+    assert_eq!(configured_ev.screen_id, SCREEN_SESSION_LIMIT_SRC);
+    assert_ne!(default_ev.screen_id, configured_ev.screen_id);
+}
+
+#[test]
 fn screen_reason_id_maps_icmp_fragment() {
     let (handle, rx) = unlimited_handle();
     let pkt = ScreenPacketInfo {

@@ -595,12 +595,19 @@ func (s *Server) screenHandler(w http.ResponseWriter, _ *http.Request) {
 		if profile != nil {
 			si.AlarmWithoutDrop = profile.AlarmWithoutDrop
 		}
-		si.Checks = screenChecks(profile)
+		si.Checks = config.ScreenChecksForConfig(profile, cfg)
 		if si.Checks == nil {
 			si.Checks = []string{}
 		}
-		si.Thresholds = config.ScreenThresholds(profile)
+		si.Thresholds = config.ScreenThresholdsForConfig(profile, cfg)
 		result = append(result, si)
+	}
+	if limit, enabled := config.EffectiveDefaultSourceSessionLimit(cfg); enabled {
+		result = append(result, ScreenInfo{
+			Name:       config.ScreenDefaultSourceQuotaName,
+			Checks:     []string{config.ScreenCheckLimitSessionSource},
+			Thresholds: map[string]int{config.ScreenCheckLimitSessionSource: limit},
+		})
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	writeOK(w, result)

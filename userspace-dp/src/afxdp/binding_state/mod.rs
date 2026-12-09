@@ -1110,9 +1110,13 @@ const _: [(); 64] = [(); std::mem::align_of::<BindingLiveState>()];
 // ahead of both sentinels; offsets advance by 8 bytes (2944 -> 2952 and
 // 3073 -> 3081) while size stays 3136 (verified in both production and test
 // builds).
+// #19317 adds one per-screen-reason drop slot (`default-session-limit-src`,
+// ordinal 19, `SCREEN_REASON_DROP_COUNT` 19 -> 20) ahead of both sentinels;
+// offsets advance by 8 bytes (2952 -> 2960 and 3081 -> 3089) while size stays
+// 3136 (verified in both production and test builds).
 const _: [(); 3136] = [(); std::mem::size_of::<BindingLiveState>()];
-const _: [(); 2952] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
-const _: [(); 3081] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
+const _: [(); 2960] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
+const _: [(); 3089] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
 
 impl BindingLiveState {
     pub(super) fn new() -> Self {

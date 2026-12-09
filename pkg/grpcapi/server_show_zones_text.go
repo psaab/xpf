@@ -290,12 +290,23 @@ func (s *Server) showZonesDetail(cfg *config.Config, filter string, buf *strings
 				// #16568: never present an inert profile's modifier-only
 				// list as enabled checks.
 				disp := dpuserspace.ScreenZoneDispositionFor(cfg, name)
-				if checks := screenEnabledCheckList(profile); len(checks) > 0 && disp != dpuserspace.ScreenZoneDispositionInert {
+				if checks := screenEnabledCheckList(profile, cfg); len(checks) > 0 && disp != dpuserspace.ScreenZoneDispositionInert {
 					fmt.Fprintf(buf, "    Enabled checks: %s\n", strings.Join(checks, ", "))
+					if _, src := config.EffectiveProfileSourceSessionLimit(profile, cfg); src == config.SourceSessionLimitUnlimited {
+						fmt.Fprintf(buf, "    %s\n", config.ZoneSourceSessionLimitLine(profile, cfg))
+					}
 				} else if disp == dpuserspace.ScreenZoneDispositionInert {
 					fmt.Fprintf(buf, "    Enabled checks: (none) — %s\n", dpuserspace.ScreenInertDisposition)
+					fmt.Fprintf(buf, "    %s\n", config.ZoneSourceSessionLimitLine(profile, cfg))
+				} else {
+					fmt.Fprintf(buf, "    Enabled checks: (none)\n")
+					fmt.Fprintf(buf, "    %s\n", config.ZoneSourceSessionLimitLine(profile, cfg))
 				}
+			} else {
+				fmt.Fprintf(buf, "  %s\n", config.ZoneSourceSessionLimitLine(nil, cfg))
 			}
+		} else {
+			fmt.Fprintf(buf, "  %s\n", config.ZoneSourceSessionLimitLine(nil, cfg))
 		}
 		// Policy detail breakdown. #3658 (M04/M05): span all THREE tiers the
 		// runtime evaluates in order — zone-pair, applicable GLOBAL policies,

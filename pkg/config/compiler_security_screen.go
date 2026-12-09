@@ -707,9 +707,14 @@ func compileScreen(node *Node, sec *SecurityConfig) error {
 					recordChildExtras("limit-session source-ip-based", opt)
 					if val == "" {
 						profile.MissingValue = append(profile.MissingValue, "limit-session source-ip-based")
-					}
-					if n, ok := parseThresh("limit-session source-ip-based", val); ok {
+					} else if val == "unlimited" {
+						// #19317: explicit per-profile opt-out from the built-in
+						// default per-source session quota.
+						profile.LimitSession.SourceIPBased = 0
+						profile.LimitSession.SourceIPBasedUnlimited = true
+					} else if n, ok := parseThresh("limit-session source-ip-based", val); ok {
 						profile.LimitSession.SourceIPBased = n
+						profile.LimitSession.SourceIPBasedUnlimited = false
 					}
 				case "destination-ip-based":
 					recordKeyExtras("limit-session destination-ip-based", opt, 2)

@@ -90,10 +90,11 @@ type ScreenProfileSnapshot struct {
 	// Additive + omitempty: an old helper missing it decodes 0 (global default).
 	SYNFloodTimeout uint32 `json:"syn_flood_timeout,omitempty"`
 	// Advanced screen features for userspace dataplane
-	SessionLimitSrc   uint32 `json:"session_limit_src,omitempty"`
-	SessionLimitDst   uint32 `json:"session_limit_dst,omitempty"`
-	PortScanThreshold uint32 `json:"port_scan_threshold,omitempty"`
-	IPSweepThreshold  uint32 `json:"ip_sweep_threshold,omitempty"`
+	SessionLimitSrc          uint32 `json:"session_limit_src,omitempty"`
+	SessionLimitSrcUnlimited bool   `json:"session_limit_src_unlimited,omitempty"`
+	SessionLimitDst          uint32 `json:"session_limit_dst,omitempty"`
+	PortScanThreshold        uint32 `json:"port_scan_threshold,omitempty"`
+	IPSweepThreshold         uint32 `json:"ip_sweep_threshold,omitempty"`
 	// AlarmWithoutDrop is the Junos profile-wide `alarm-without-drop`
 	// audit/log-only mode. When true, the dataplane converts every screen
 	// DROP verdict for this zone into a log-only PERMIT alarm (carrying the

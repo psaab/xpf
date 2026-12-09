@@ -918,6 +918,7 @@ COMPARED	security dynamic-address feed-server <*> url
 flag (read, but value-less)	security flow allow-dns-reply
 flag (read, but value-less)	security flow allow-embedded-icmp
 flag (read, but value-less)	security flow allow-unstamped-fabric-ingress
+COMPARED	security flow default-source-session-limit
 flag (read, but value-less)	security flow drop-foreign-session-hits
 flag (read, but value-less)	security flow force-ip-reassembly
 flag (read, but value-less)	security flow gre-performance-acceleration

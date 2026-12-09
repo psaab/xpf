@@ -115,7 +115,9 @@ func buildScreenSnapshots(cfg *config.Config) []ScreenProfileSnapshot {
 				snap.SYNFloodTimeout = uint32(sp.TCP.SynFlood.Timeout)
 			}
 		}
-		if sp.LimitSession.SourceIPBased > 0 {
+		if sp.LimitSession.SourceIPBasedUnlimited {
+			snap.SessionLimitSrcUnlimited = true
+		} else if sp.LimitSession.SourceIPBased > 0 {
 			snap.SessionLimitSrc = uint32(sp.LimitSession.SourceIPBased)
 		}
 		if sp.LimitSession.DestinationIPBased > 0 {
@@ -174,7 +176,7 @@ func (s ScreenProfileSnapshot) enforcesAnyCheck() bool {
 		s.SynFrag || s.SourceRoute ||
 		s.ICMPFloodThreshold > 0 || s.UDPFloodThreshold > 0 ||
 		s.SYNFloodThreshold > 0 ||
-		s.SessionLimitSrc > 0 || s.SessionLimitDst > 0 ||
+		s.SessionLimitSrc > 0 || s.SessionLimitSrcUnlimited || s.SessionLimitDst > 0 ||
 		s.PortScanThreshold > 0 || s.IPSweepThreshold > 0
 }
 

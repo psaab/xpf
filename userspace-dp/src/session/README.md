@@ -3972,13 +3972,21 @@ with zero steady-state fast-path writes, and the budgeted periodic refresh
 (`refresh_bpf_conntrack_last_seen`) advances `value.state` monotonically via
 `advance_conntrack_state` so stale sibling replicas never regress live state.
 
-## Per-zone, per-IP session-limit lifecycle (#2134; #3122 peer-synced fix; #2128 leak-fix; #10985 zone isolation; #11057 default quota; #18640 one charge per node)
+## Per-zone, per-IP session-limit lifecycle (#2134; #3122 peer-synced fix; #2128 leak-fix; #10985 zone isolation; #11057 default quota; #18640 one charge per node; #19317 visibility/attribution/opt-out)
 
 Junos `set security screen ids-option <name> limit-session
 source-ip-based <n>` overrides the default per-source quota when `<n>` is
-positive. An unset or zero source limit uses the default of 4096 concurrent
-sessions per source IP, ingress zone, and worker. Destination limits remain
-opt-in through `destination-ip-based <n>`. The `SessionTable` owns per-zone,
+positive, and `source-ip-based unlimited` opts that screen profile out of
+the default source quota (#19317). Globally, `set security flow
+default-source-session-limit <n|unlimited>` overrides or disables the
+built-in default of 4096 concurrent sessions per source IP, ingress zone,
+and worker (`DEFAULT_MAX_SESSIONS_PER_SOURCE`) for all zones without an
+explicit per-profile source limit. Configured screen source/destination
+drops emit `"session-limit-src"` / `"session-limit-dst"` (ordinal 14,
+event bit `1<<15` / `1<<16`), while default-quota drops emit the distinct
+reason `"default-session-limit-src"` (ordinal 19, event bit `1<<21`,
+`"default source session quota"`). Destination limits remain opt-in through
+`destination-ip-based <n>`. The `SessionTable` owns per-zone,
 per-IP counts (`session_limit_src_counts` / `session_limit_dst_counts`),
 keyed by `(ingress_zone_id, IP)`, NOT by IP alone or by `ScreenState`. This
 prevents sessions from other zones from consuming this zone's allowance.

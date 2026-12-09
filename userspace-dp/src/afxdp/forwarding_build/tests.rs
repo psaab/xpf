@@ -95,6 +95,42 @@ fn syn_cookie_master_key_from_snapshot_reaches_forwarding_state() {
     );
 }
 
+// #19317: snapshot default-source-session-limit controls (global override,
+// global unlimited disable, and per-profile unlimited opt-out) must propagate
+// through `build_forwarding_state` into `ForwardingState` and `ScreenProfile`.
+#[test]
+fn snapshot_default_source_session_limit_controls_reach_forwarding_state_19317() {
+    let mut snap = ConfigSnapshot::default();
+    snap.flow.default_source_session_limit = 16384;
+    snap.flow.default_source_session_limit_disable = true;
+    snap.screens.push(crate::ScreenProfileSnapshot {
+        zone: "cgnat".into(),
+        session_limit_src_unlimited: true,
+        ..Default::default()
+    });
+    snap.screens.push(crate::ScreenProfileSnapshot {
+        zone: "untrust".into(),
+        session_limit_src: 250,
+        ..Default::default()
+    });
+
+    let state = build_forwarding_state(&snap);
+    assert_eq!(state.default_source_session_limit, 16384);
+    assert!(state.default_source_session_limit_disable);
+    let cgnat = state
+        .screen_profiles
+        .get("cgnat")
+        .expect("cgnat screen profile propagated");
+    assert!(cgnat.session_limit_src_unlimited);
+    assert_eq!(cgnat.session_limit_src, 0);
+    let untrust = state
+        .screen_profiles
+        .get("untrust")
+        .expect("untrust screen profile propagated");
+    assert!(!untrust.session_limit_src_unlimited);
+    assert_eq!(untrust.session_limit_src, 250);
+}
+
 // #4484 L-7: `ForwardingState` derives `Debug`; the SYN-cookie master key
 // must never render in cleartext through it. The `SynCookieMasterKey`
 // wrapper redacts in `Debug` (`Some(<redacted>)` / `None`). Fail-on-revert:

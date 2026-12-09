@@ -167,6 +167,7 @@ func TestClosedWorldSecurity14577_CompilerReadCensus(t *testing.T) {
 	flowCompilerRead := []string{
 		"aging", "tcp-session", "udp-session", "icmp-session", "tcp-mss",
 		"allow-dns-reply", "allow-embedded-icmp", "allow-unstamped-fabric-ingress",
+		"default-source-session-limit",
 		"gre-performance-acceleration", "power-mode-disable",
 		"route-change-timeout", "sync-icmp-session", "force-ip-reassembly",
 		"multicast-session-lifetime", "preserve-incoming-fragment-size",

@@ -145,11 +145,11 @@ func ReadGlobalCounters(r GlobalCounterReader, indexes ...uint32) GlobalCounterS
 }
 
 // AllGlobalCounterIndexes returns every global counter index in ascending
-// order: the dense 0..GlobalCtrMax-1 range every surface that renders the
-// full counter set iterates.
+// order: the BPF-backed 0..GlobalCtrMax-1 range plus userspace-only counters
+// in GlobalCtrMax..GlobalCtrUserspaceMax-1 (#19317).
 func AllGlobalCounterIndexes() []uint32 {
-	indexes := make([]uint32, 0, GlobalCtrMax)
-	for idx := uint32(0); idx < GlobalCtrMax; idx++ {
+	indexes := make([]uint32, 0, GlobalCtrUserspaceMax)
+	for idx := uint32(0); idx < GlobalCtrUserspaceMax; idx++ {
 		indexes = append(indexes, idx)
 	}
 	return indexes

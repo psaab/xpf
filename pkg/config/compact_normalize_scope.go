@@ -1514,6 +1514,7 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"feed-server hold-interval",
 		"feed-server update-interval",
 		"flood threshold",
+		"flow default-source-session-limit",
 		"flow multicast-session-lifetime",
 		"flow tcp-mss",
 		"routing-options static",

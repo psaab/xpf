@@ -67,6 +67,15 @@ func (m *Manager) ReadGlobalCounter(index uint32) (uint64, error) {
 	if !present {
 		return 0, fmt.Errorf("global_counters map not found")
 	}
+	// #19317: userspace-only global counters (>= GlobalCtrMax) are never
+	// backed by the 48-entry pinned BPF `global_counters` map so live BPF
+	// pin ABI (`GLOBAL_CTR_MAX == 48`) remains hitless across upgrades.
+	if index >= GlobalCtrMax && index < GlobalCtrUserspaceMax {
+		m.mu.Lock()
+		total := m.userspaceCounterOffsets[index]
+		m.mu.Unlock()
+		return total, nil
+	}
 	var perCPU []uint64
 	if err := zm.Lookup(index, &perCPU); err != nil {
 		return 0, err
@@ -269,8 +278,9 @@ func (m *Manager) ClearZoneCounterOffsets() {
 // the array zeroing after it is released. That is safe here ONLY because the
 // array stays 0 in this runtime; were the array ever non-zero, a read racing
 // between the two steps could briefly merge a zeroed offset with a stale array.
-// This method clears every index [0,GlobalCtrMax) — exactly the set the offset
-// map can hold — so the whole map is reset.
+// This method clears every BPF index [0,GlobalCtrMax) plus the entire
+// userspaceCounterOffsets map (including userspace-only indices in
+// [GlobalCtrMax,GlobalCtrUserspaceMax)).
 func (m *Manager) ClearGlobalCounters() error {
 	m.mu.Lock()
 	m.userspaceCounterOffsets = nil

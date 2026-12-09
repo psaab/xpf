@@ -1094,6 +1094,14 @@ const (
 	GlobalCtrScreenSynCookieInvalid = 46
 	GlobalCtrSyncookieActiveBudget  = 47
 	GlobalCtrMax                    = 48
+	// #19317: userspace-only global counter indices (>= GlobalCtrMax). Never
+	// stored in the 48-entry pinned BPF `global_counters` map so
+	// `GLOBAL_CTR_MAX` stays 48 and `xpfd upgrade --rolling` stays 100%
+	// hitless against live BPF pins. Populated solely through
+	// `IncrementGlobalCounter` (`userspaceCounterOffsets`), cleared by
+	// `ClearGlobalCounters`, and returned directly by `ReadGlobalCounter`.
+	GlobalCtrScreenDefaultSessionLimit = 48
+	GlobalCtrUserspaceMax              = 49
 )
 
 // CurrentSessions returns the live local-forwarding session count derived
@@ -1563,31 +1571,36 @@ const (
 	ScreenIPMalformed       = 1 << 18
 	ScreenScanTablePressure = 1 << 19
 	ScreenSynFloodAlarm     = 1 << 20
+	// Bit 21 (#19317): default per-source session quota drop (4096/worker or
+	// global `security flow default-source-session-limit`), distinct from
+	// explicitly configured screen `limit-session source-ip-based` (bit 15).
+	ScreenDefaultSessionLimitSrc = 1 << 21
 )
 
 // ScreenFlagNames maps screen flag values to human-readable names.
 var ScreenFlagNames = map[uint32]string{
-	ScreenSynFlood:          "SYN flood",
-	ScreenICMPFlood:         "ICMP flood",
-	ScreenUDPFlood:          "UDP flood",
-	ScreenPortScan:          "port scan",
-	ScreenIPSweep:           "IP sweep",
-	ScreenLandAttack:        "LAND attack",
-	ScreenPingOfDeath:       "ping of death",
-	ScreenTearDrop:          "tear drop",
-	ScreenTCPSynFin:         "TCP SYN+FIN",
-	ScreenTCPNoFlag:         "TCP no-flag",
-	ScreenTCPFinNoAck:       "TCP FIN-no-ACK",
-	ScreenWinNuke:           "WinNuke",
-	ScreenIPSourceRoute:     "IP source-route",
-	ScreenSynFrag:           "SYN fragment",
-	ScreenSynCookie:         "SYN cookie",
-	ScreenSessionLimitSrc:   "session limit (source)",
-	ScreenSessionLimitDst:   "session limit (destination)",
-	ScreenICMPFragment:      "ICMP fragment",
-	ScreenIPMalformed:       "IP malformed",
-	ScreenScanTablePressure: "scan-table pressure",
-	ScreenSynFloodAlarm:     "SYN flood alarm",
+	ScreenSynFlood:               "SYN flood",
+	ScreenICMPFlood:              "ICMP flood",
+	ScreenUDPFlood:               "UDP flood",
+	ScreenPortScan:               "port scan",
+	ScreenIPSweep:                "IP sweep",
+	ScreenLandAttack:             "LAND attack",
+	ScreenPingOfDeath:            "ping of death",
+	ScreenTearDrop:               "tear drop",
+	ScreenTCPSynFin:              "TCP SYN+FIN",
+	ScreenTCPNoFlag:              "TCP no-flag",
+	ScreenTCPFinNoAck:            "TCP FIN-no-ACK",
+	ScreenWinNuke:                "WinNuke",
+	ScreenIPSourceRoute:          "IP source-route",
+	ScreenSynFrag:                "SYN fragment",
+	ScreenSynCookie:              "SYN cookie",
+	ScreenSessionLimitSrc:        "session limit (source)",
+	ScreenSessionLimitDst:        "session limit (destination)",
+	ScreenICMPFragment:           "ICMP fragment",
+	ScreenIPMalformed:            "IP malformed",
+	ScreenScanTablePressure:      "scan-table pressure",
+	ScreenSynFloodAlarm:          "SYN flood alarm",
+	ScreenDefaultSessionLimitSrc: "default source session quota",
 }
 
 // ScreenReasonDropCount is the number of published per-screen-reason DROP
@@ -1596,7 +1609,7 @@ var ScreenFlagNames = map[uint32]string{
 // `BindingStatus.screen_reason_drops` wire array; the committed wire fixture
 // (`userspace-dp/tests/fixtures/protocol_wire_v1.json`) pins that array length,
 // so a drift between the two sides fails the Rust wire-invariant test.
-const ScreenReasonDropCount = 19
+const ScreenReasonDropCount = 20
 
 // ScreenReasonCounter describes one published per-screen-reason DROP counter
 // (#3343). Before #3343 the userspace counter bridge surfaced only the
@@ -1637,6 +1650,7 @@ var ScreenReasonCounters = [ScreenReasonDropCount]ScreenReasonCounter{
 	{GlobalCtrScreenIPMalformed, "ip-malformed", "IP malformed"},
 	{GlobalCtrScreenSynCookieUnavail, "syn-cookie-unavailable", "SYN-cookie unavailable"},
 	{GlobalCtrScreenSynCookieInvalid, "syn-cookie-invalid", "SYN-cookie invalid"},
+	{GlobalCtrScreenDefaultSessionLimit, "default-session-limit-src", "default source session quota"},
 }
 
 // SessionCountKey mirrors the C struct session_count_key.

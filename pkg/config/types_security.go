@@ -294,14 +294,23 @@ type FlowConfig struct {
 	// adjudicate-in-place default (judge by the arrival zone, forward
 	// on the owner's entry/NAT/egress on permit). Off by default
 	// preserves asymmetric / multi-homed arrival forwarding.
-	DropForeignSessionHits     bool
-	GREPerformanceAcceleration bool
-	PowerModeDisable           bool
-	SynFloodProtectionMode     string // "syn-cookie" or "" (default = drop)
-	Traceoptions               *FlowTraceoptions
-	AgingEarlyAgeout           int // seconds (0 = disabled)
-	AgingHighWatermark         int // percent of max sessions (0 = disabled)
-	AgingLowWatermark          int // percent of max sessions (0 = disabled)
+	DropForeignSessionHits bool
+	// DefaultSourceSessionLimit overrides the userspace dataplane's built-in
+	// per-(ingress zone, source IP, worker) session quota (default 4096,
+	// #11057, #19317). When DefaultSourceSessionLimitSet is false, the built-in
+	// default (4096/worker) applies. When DefaultSourceSessionLimitSet is true:
+	//   - DefaultSourceSessionLimit == 0 ("unlimited"): disables the default
+	//     per-source quota on zones without an explicit screen limit-session.
+	//   - DefaultSourceSessionLimit > 0: enforces that per-worker ceiling.
+	DefaultSourceSessionLimit    int  `json:",omitempty"`
+	DefaultSourceSessionLimitSet bool `json:",omitempty"`
+	GREPerformanceAcceleration   bool
+	PowerModeDisable             bool
+	SynFloodProtectionMode       string // "syn-cookie" or "" (default = drop)
+	Traceoptions                 *FlowTraceoptions
+	AgingEarlyAgeout             int // seconds (0 = disabled)
+	AgingHighWatermark           int // percent of max sessions (0 = disabled)
+	AgingLowWatermark            int // percent of max sessions (0 = disabled)
 	// AgingUnknownLeaves records `security flow aging` child keywords the
 	// compiler does not recognize (#3440 H2). The aging subtree previously
 	// silently dropped any unknown leaf; compileFlow now records them so
@@ -1808,8 +1817,9 @@ type StaticNATRule struct {
 
 // LimitSessionScreen configures per-IP session limiting.
 type LimitSessionScreen struct {
-	SourceIPBased      int // max sessions per source IP, 0 = disabled
-	DestinationIPBased int // max sessions per destination IP, 0 = disabled
+	SourceIPBased          int  // max sessions per source IP, 0 = inherit global default (4096 unless overridden)
+	SourceIPBasedUnlimited bool `json:",omitempty"` // explicit per-profile opt-out from the default source quota (#19317)
+	DestinationIPBased     int  // max sessions per destination IP, 0 = disabled
 }
 
 // ScreenProfile defines IDS screening options.

@@ -252,14 +252,23 @@ func (c *CLI) showZonesDisplay(cfg *config.Config, detail bool, filterZone strin
 					// alarm-without-drop modifier — never present it as
 					// enabled checks; say what is actually enforced.
 					disp := dpuserspace.ScreenZoneDispositionFor(cfg, name)
-					if checks := config.ScreenEnabledCheckList(profile); len(checks) > 0 && disp != dpuserspace.ScreenZoneDispositionInert {
+					if checks := config.ScreenEnabledCheckListForConfig(profile, cfg); len(checks) > 0 && disp != dpuserspace.ScreenZoneDispositionInert {
 						fmt.Printf("    Enabled checks: %s\n", strings.Join(checks, ", "))
+						if _, src := config.EffectiveProfileSourceSessionLimit(profile, cfg); src == config.SourceSessionLimitUnlimited {
+							fmt.Printf("    %s\n", config.ZoneSourceSessionLimitLine(profile, cfg))
+						}
 					} else if disp == dpuserspace.ScreenZoneDispositionInert {
 						fmt.Printf("    Enabled checks: (none) — %s\n", dpuserspace.ScreenInertDisposition)
+						fmt.Printf("    %s\n", config.ZoneSourceSessionLimitLine(profile, cfg))
 					} else {
 						fmt.Printf("    Enabled checks: (none)\n")
+						fmt.Printf("    %s\n", config.ZoneSourceSessionLimitLine(profile, cfg))
 					}
+				} else {
+					fmt.Printf("  %s\n", config.ZoneSourceSessionLimitLine(nil, cfg))
 				}
+			} else {
+				fmt.Printf("  %s\n", config.ZoneSourceSessionLimitLine(nil, cfg))
 			}
 
 			// Policy detail breakdown. #3658 (M04/M05): the summary spans all

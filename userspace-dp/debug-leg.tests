@@ -235,6 +235,7 @@ xpf-userspace-dp	afxdp::cos::queue_service::tests::small_root_burst_19051::a_roo
 xpf-userspace-dp	afxdp::cos::queue_service::tests::submit::submit_local_no_free_frame_retry_does_not_count_stall
 xpf-userspace-dp	afxdp::cos::token_bucket::tests::maybe_top_up_cos_root_lease_unblocks_large_frame_exceeding_lease_bytes
 xpf-userspace-dp	afxdp::disposition::tests_5289_exception_ring::source_nat_exception_round_trips_rule_and_pool
+xpf-userspace-dp	afxdp::event_emit::tests::default_source_session_limit_drop_emits_distinct_screen_id_19317
 xpf-userspace-dp	afxdp::event_emit::tests::policy_deny_event_dnat_logs_post_translation_dst_and_app
 xpf-userspace-dp	afxdp::event_emit::tests::policy_deny_event_non_nat_has_empty_nat_fields
 xpf-userspace-dp	afxdp::event_emit::tests::policy_deny_event_source_translation_logs_nat_src
@@ -349,6 +350,7 @@ xpf-userspace-dp	afxdp::forwarding_build::tests::rejected_build_leaves_no_phanto
 xpf-userspace-dp	afxdp::forwarding_build::tests::route_destination_unparseable_fails_closed
 xpf-userspace-dp	afxdp::forwarding_build::tests::route_destination_valid_prefixes_still_build
 xpf-userspace-dp	afxdp::forwarding_build::tests::route_family_contradicts_destination_fails_closed
+xpf-userspace-dp	afxdp::forwarding_build::tests::snapshot_default_source_session_limit_controls_reach_forwarding_state_19317
 xpf-userspace-dp	afxdp::forwarding_build::tests::stale_session_never_adopts_reowned_tunnel_id
 xpf-userspace-dp	afxdp::forwarding_build::tests::tagged_only_ignores_unzoned_disabled_unit0_and_native_14334
 xpf-userspace-dp	afxdp::frame::byte_writes::tests::write_ipv4_dst_writes_at_ip_plus_16
@@ -1378,8 +1380,14 @@ xpf-userspace-dp	afxdp::poll_descriptor::reject_reply::tests::deny_reply_and_emi
 xpf-userspace-dp	afxdp::poll_descriptor::reject_reply::tests::session_miss_rst_unknown_flags_is_silent_16007
 xpf-userspace-dp	afxdp::poll_descriptor::reject_reply::tests::stamp_shaped_native_policy_reject_still_enqueues_tcp_rst_12051
 xpf-userspace-dp	afxdp::poll_descriptor::resolver_enqueue::tests::try_enqueue_resolver_tests::nat64_missing_neighbor_poll_path_consumes_one_throttle_window
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::default_quota_drop_is_distinguishable_from_configured_screen_drop_19317
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::default_session_limit_source_quota_caps_one_source_without_blocking_others
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::global_default_source_session_limit_override_enforces_custom_cap_19317
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::global_default_source_session_limit_unlimited_admits_4097th_flow_19317
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::ipv6_default_source_session_limit_drops_with_default_reason_and_unlimited_admits_19317
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::over_limit_drops_dst
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::per_profile_unlimited_admits_4097th_flow_while_other_zones_keep_default_19317
+xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::per_profile_unlimited_beats_positive_global_default_override_19317
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::read_only_check_never_creates_phantom_entry
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::session_limit_counts_and_thresholds_are_isolated_per_zone_10985
 xpf-userspace-dp	afxdp::poll_descriptor::session_admission::tests::new_flow_session_limit_tests::transient_seeds_consume_per_source_session_quota_12179

@@ -207,6 +207,10 @@ fn enqueue_tx_owned_below_cap_does_not_touch_overflow_counter() {
 // #19537 adds unconditional `neighbor_retry_cross_umem_copies` ahead of both
 // sentinels: offsets advance by 8 bytes (2944 -> 2952, 3073 -> 3081), size
 // remains 3136 in both production and test builds.
+// #19317 adds one per-screen-reason drop slot (`default-session-limit-src`,
+// ordinal 19, `SCREEN_REASON_DROP_COUNT` 19 -> 20) ahead of both sentinels:
+// offsets advance by 8 bytes (2952 -> 2960, 3081 -> 3089), size remains 3136
+// in both production and test builds.
 fn admission_attempt_instrument_leaves_four_pinned_layout_values_unchanged_6304() {
     assert_eq!(std::mem::size_of::<BindingLiveState>(), 3136,);
     assert_eq!(
@@ -216,12 +220,12 @@ fn admission_attempt_instrument_leaves_four_pinned_layout_values_unchanged_6304(
     );
     assert_eq!(
         std::mem::offset_of!(BindingLiveState, pending_tx_admitted),
-        2952,
-        "#19537: compiler-measured admission-counter offset"
+        2960,
+        "#19317: compiler-measured admission-counter offset"
     );
     assert_eq!(
         std::mem::offset_of!(BindingLiveState, delta_loss_pending),
-        3081,
-        "#19537: compiler-measured final-field offset"
+        3089,
+        "#19317: compiler-measured final-field offset"
     );
 }

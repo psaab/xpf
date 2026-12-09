@@ -45,7 +45,8 @@ const preSecureTunnelProtocolVersion = 4
 // 78 includes #19465's NAT64RuleSnapshot.PoolName and #19489's FabricSnapshot.PeerMACPinned.
 // 79 includes #19447's FirewallFilterSnapshot.OriginFamily for shared family-any policers.
 // 80 includes #19349's ConfigSnapshot.ClearZones and ClearInterfaces authorized-clear markers.
-const secureTunnelSnapshotProtocolVersion = 80
+// 81 includes #19317's default_source_session_limit{,_disable} and session_limit_src_unlimited.
+const secureTunnelSnapshotProtocolVersion = 81
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state

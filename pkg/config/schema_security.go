@@ -686,7 +686,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 				}},
 			}},
 			"limit-session": {desc: "Session limits", children: map[string]*schemaNode{
-				"source-ip-based":      {desc: "Source IP based limit", args: 1, placeholder: "<number>", children: nil},
+				"source-ip-based":      {desc: "Source IP based limit (positive integer or 'unlimited' to opt out of default quota)", args: 1, placeholder: "<number|unlimited>", children: nil},
 				"destination-ip-based": {desc: "Destination IP based limit", args: 1, placeholder: "<number>", children: nil},
 			}},
 			// Profile-wide audit/log-only mode: a tripped check raises a
@@ -1403,8 +1403,18 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 		"allow-unstamped-fabric-ingress":      {desc: "ROLLING-UPGRADE WINDOW ONLY: allow absent fabric stamps to use legacy MAIN routing on routing-instance nodes (invalid stamps still drop). Remove once all peers emit zone-encoded stamps (#11061)", children: nil},
 		"require-authenticated-fabric-stamps": {desc: "Honour V1/V2 fabric stamps only on link-authenticated fabric links (operator MACsec/802.1X marked authenticated at compile); unauthenticated stamps drop as invalid. Pair with chassis cluster fabric-interface-authenticated (#16023)", children: nil},
 		"drop-foreign-session-hits":           {desc: "Drop a session hit whose arrival zone is not the zone that admitted the session, instead of adjudicating it in place under the arrival zone's policy and forwarding it on the owner's NAT/egress. For deployments that do not need asymmetric/multi-homed arrival (#16044)", children: nil},
-		"gre-performance-acceleration":        {desc: "Enable GRE performance acceleration", children: nil},
-		"power-mode-disable":                  {desc: "Disable power mode", children: nil},
+		"default-source-session-limit": {
+			desc:          "Default per-(zone, source IP, worker) concurrent session quota for zones without an explicit screen limit-session source-ip-based (default 4096; 'unlimited' disables, #19317)",
+			args:          1,
+			placeholder:   "<number|unlimited>",
+			valueType:     ValueIdentifier,
+			valueDesc:     "Sessions per source per worker (1..4294967295) or 'unlimited'",
+			valueExamples: []string{"4096", "16384", "unlimited"},
+			validator:     validateDefaultSourceSessionLimit19317,
+			children:      nil,
+		},
+		"gre-performance-acceleration": {desc: "Enable GRE performance acceleration", children: nil},
+		"power-mode-disable":           {desc: "Disable power mode", children: nil},
 		// #4231 (fable-167 P-3): five `security flow` knobs previously had no
 		// schema leaf and no compiler case, so they committed clean and did
 		// nothing with zero operator signal. Typing them here makes them

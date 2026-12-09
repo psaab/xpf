@@ -65,6 +65,10 @@ pub(crate) struct ScreenProfileSnapshot {
     pub syn_flood_timeout: u32,
     #[serde(rename = "session_limit_src", default)]
     pub session_limit_src: u32,
+    /// #19317: explicit per-profile opt-out (`limit-session source-ip-based
+    /// unlimited`) from the built-in/global default per-source session quota.
+    #[serde(rename = "session_limit_src_unlimited", default)]
+    pub session_limit_src_unlimited: bool,
     #[serde(rename = "session_limit_dst", default)]
     pub session_limit_dst: u32,
     /// #4114 Junos: the port-scan/ip-sweep `threshold` is a MICROSECOND

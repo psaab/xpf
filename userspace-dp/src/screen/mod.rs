@@ -227,7 +227,7 @@ pub(crate) use syncookie::{
 /// carries one u64 per ordinal; the committed `tests/fixtures/protocol_wire_v1.json`
 /// fixture pins the length so a divergence between the two sides fails the
 /// `wire_invariant_default_specimens` test.
-pub(crate) const SCREEN_REASON_DROP_COUNT: usize = 19;
+pub(crate) const SCREEN_REASON_DROP_COUNT: usize = 20;
 
 /// Map a screen DROP reason string to its published per-reason counter ordinal
 /// (#3343), or `None` for reasons that are surfaced only through the aggregate
@@ -258,6 +258,9 @@ pub(crate) fn screen_reason_drop_index(reason: &str) -> Option<usize> {
         "ip-malformed" => 16,
         "syn-cookie-unavailable" => 17,
         "syn-cookie-invalid" => 18,
+        // #19317: built-in/global default per-source session quota (distinct from
+        // configured screen `limit-session source-ip-based` at ordinal 14).
+        "default-session-limit-src" => 19,
         _ => return None,
     })
 }

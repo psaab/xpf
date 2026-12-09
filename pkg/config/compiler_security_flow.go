@@ -2,11 +2,28 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+// validateDefaultSourceSessionLimit19317 validates `security flow
+// default-source-session-limit <number|unlimited>` (#19317). Rejects 0 and
+// negative/non-numeric/over-u32 values fail-closed so an accidental 0 never
+// silently disables DoS protection; operators explicitly write "unlimited" to
+// disable the default per-source quota.
+func validateDefaultSourceSessionLimit19317(raw string) error {
+	if raw == "unlimited" {
+		return nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 1 || v > math.MaxUint32 {
+		return fmt.Errorf("invalid default-source-session-limit %q (expected 'unlimited' or an integer between 1 and %d)", raw, uint32(math.MaxUint32))
+	}
+	return nil
+}
 
 // validateFlowTraceProtocol15679 is the SchemaValidate leaf validator for
 // `packet-filter ... protocol <proto>` (#15679). It uses
@@ -906,6 +923,21 @@ func compileFlow(node *Node, sec *SecurityConfig) error {
 	}
 	if node.FindChild("drop-foreign-session-hits") != nil {
 		sec.Flow.DropForeignSessionHits = true
+	}
+	// #19317: default per-(zone, source IP, worker) session quota override or
+	// explicit unlimited opt-out (#13009: every sibling, last wins).
+	for _, limNode := range node.FindChildren("default-source-session-limit") {
+		if len(limNode.Keys) < 2 {
+			continue
+		}
+		raw := limNode.Keys[1]
+		if raw == "unlimited" {
+			sec.Flow.DefaultSourceSessionLimit = 0
+			sec.Flow.DefaultSourceSessionLimitSet = true
+		} else if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 1 && v <= math.MaxUint32 {
+			sec.Flow.DefaultSourceSessionLimit = int(v)
+			sec.Flow.DefaultSourceSessionLimitSet = true
+		}
 	}
 
 	// gre-performance-acceleration

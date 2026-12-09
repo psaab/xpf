@@ -116,12 +116,16 @@ func validateScreenNumericStrict(cfg *Config) error {
 			continue
 		}
 		bad := profile.BadNumeric[0]
+		expected := "a positive integer"
+		if bad.Path == "limit-session source-ip-based" {
+			expected = "a positive integer or 'unlimited'"
+		}
 		return fmt.Errorf(
-			"security screen ids-option %q: `%s` value %q is not a positive "+
-				"integer (an unparseable value is silently dropped and the leaf "+
+			"security screen ids-option %q: `%s` value %q is not %s "+
+				"(an unparseable value is silently dropped and the leaf "+
 				"falls back to a default or to zero/disabled, so the protection "+
 				"is weaker than — or fully different from — what was configured)",
-			name, bad.Path, bad.Value)
+			name, bad.Path, bad.Value, expected)
 	}
 	return nil
 }

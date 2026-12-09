@@ -260,7 +260,7 @@ func shapeDigest8892(t *testing.T) (string, int) {
 // refuse every snapshot in exchange for nothing. The golden below moved to the
 // #9984-merge digest; ProtocolVersion was 24 until #10018's lease-wire bump.
 const (
-	snapshotShapeGolden8892 = "7c4d3998c1bd61a472b91b6fb9543630b270ccb5025d629d49cfca80dd6275c5"
+	snapshotShapeGolden8892 = "069d2ee9f418b271fb803448da9def27b21c6ef83f1e689418d79adf4b9dd038"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -725,7 +725,15 @@ const (
 	// commits and commit-confirmed rollbacks forever — the exact defect #19349
 	// fixes — so ProtocolVersion and golden move together (79 -> 80).
 	// Digest: 7c4d3998c1bd61a472b91b6fb9543630b270ccb5025d629d49cfca80dd6275c5.
-	snapshotShapeVersion8892 = 80
+	// v80 -> v81 (#19317): FlowSnapshot adds `default_source_session_limit`
+	// (`DefaultSourceSessionLimit`) and `default_source_session_limit_disable`
+	// (`DefaultSourceSessionLimitDisable`), and ScreenProfileSnapshot adds
+	// `session_limit_src_unlimited` (`SessionLimitSrcUnlimited`). A v80 helper
+	// ignores these fields and keeps enforcing the un-disableable 4096 default
+	// quota under configured session-limit, so ProtocolVersion and golden move
+	// together (80 -> 81).
+	// Digest: 069d2ee9f418b271fb803448da9def27b21c6ef83f1e689418d79adf4b9dd038.
+	snapshotShapeVersion8892 = 81
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

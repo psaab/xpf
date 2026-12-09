@@ -350,7 +350,12 @@ use super::snapshot::{ConfigSnapshot, FabricSnapshot, NeighborSnapshot};
 // interfaces authorize the #16056 empty-over-nonempty gate. A v79 helper
 // ignores them and refuses zone-less applies forever, so exact equality
 // fences v79.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 80;
+// v80 -> v81 (#19317): FlowSnapshot carries default_source_session_limit and
+// default_source_session_limit_disable, and ScreenProfileSnapshot carries
+// session_limit_src_unlimited. A v80 helper ignores them and keeps enforcing
+// the un-disableable 4096 default source quota under configured session-limit,
+// so exact equality fences v80.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 81;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

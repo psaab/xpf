@@ -574,7 +574,7 @@ func (s *Server) GetScreen(_ context.Context, _ *pb.GetScreenRequest) (*pb.GetSc
 	for name, profile := range cfg.Security.Screen {
 		si := &pb.ScreenInfo{
 			Name:   name,
-			Checks: screenChecks(profile),
+			Checks: config.ScreenChecksForConfig(profile, cfg),
 		}
 		if profile != nil {
 			si.AlarmWithoutDrop = profile.AlarmWithoutDrop
@@ -582,13 +582,20 @@ func (s *Server) GetScreen(_ context.Context, _ *pb.GetScreenRequest) (*pb.GetSc
 		if si.Checks == nil {
 			si.Checks = []string{}
 		}
-		if th := config.ScreenThresholds(profile); len(th) > 0 {
+		if th := config.ScreenThresholdsForConfig(profile, cfg); len(th) > 0 {
 			si.Thresholds = make(map[string]int64, len(th))
 			for k, v := range th {
 				si.Thresholds[k] = int64(v)
 			}
 		}
 		resp.Screens = append(resp.Screens, si)
+	}
+	if limit, enabled := config.EffectiveDefaultSourceSessionLimit(cfg); enabled {
+		resp.Screens = append(resp.Screens, &pb.ScreenInfo{
+			Name:       config.ScreenDefaultSourceQuotaName,
+			Checks:     []string{config.ScreenCheckLimitSessionSource},
+			Thresholds: map[string]int64{config.ScreenCheckLimitSessionSource: int64(limit)},
+		})
 	}
 	sort.Slice(resp.Screens, func(i, j int) bool { return resp.Screens[i].Name < resp.Screens[j].Name })
 	return resp, nil

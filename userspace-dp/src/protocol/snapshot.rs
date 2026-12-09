@@ -403,6 +403,14 @@ pub(crate) struct FlowSnapshot {
     /// enabled drop requirement (it would forward on the owner's NAT).
     #[serde(rename = "drop_foreign_session_hits", default)]
     pub drop_foreign_session_hits: bool,
+    /// #19317: global override (>0) and explicit unlimited opt-out (`disable`)
+    /// for the default per-(zone, source IP, worker) session quota (built-in
+    /// default 4096). Missing/default keeps 4096; the v81 fence prevents a v80
+    /// helper from ignoring an explicit override or unlimited opt-out.
+    #[serde(rename = "default_source_session_limit", default)]
+    pub default_source_session_limit: u32,
+    #[serde(rename = "default_source_session_limit_disable", default)]
+    pub default_source_session_limit_disable: bool,
     #[serde(rename = "tcp_mss_all_tcp", default)]
     pub tcp_mss_all_tcp: u16,
     #[serde(rename = "tcp_mss_ipsec_vpn", default)]
