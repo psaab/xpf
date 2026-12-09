@@ -170,6 +170,12 @@ pub(crate) struct WgSpawnInputs {
     /// #7158: `(pubkey, authored host:port)` for DNS-hostname peers;
     /// the resolver's targets, captured once at spawn.
     pub(in crate::afxdp) endpoint_hosts: Vec<([u8; 32], String)>,
+    /// #19237: configured WireGuard `tunnel source` address (canonicalized:
+    /// `Some(ip)` for a non-unspecified native IPv4/IPv6 source, `None` when
+    /// unspecified). Pinned via `IP_PKTINFO`/`IPV6_PKTINFO` on control-socket
+    /// sends and checked against inbound `local_dst` for same-family packets so
+    /// changing `tunnel source` restarts the control thread cleanly.
+    pub(in crate::afxdp) outer_source: Option<std::net::IpAddr>,
     /// #15101: address family of the interface's literal endpoints
     /// (`Some(true)` = IPv6, `None` = hostname-only); the resolver's
     /// A/AAAA tie-break, captured once at spawn.
@@ -188,6 +194,7 @@ impl PartialEq for WgSpawnInputs {
             && self.kernel_transport == other.kernel_transport
             && self.peer_config == other.peer_config
             && self.endpoint_hosts == other.endpoint_hosts
+            && self.outer_source == other.outer_source
             && self.preferred_v6 == other.preferred_v6
     }
 }
@@ -222,6 +229,8 @@ impl WgSpawnInputs {
             "listen_port_changed"
         } else if self.endpoint_hosts != spawned.endpoint_hosts {
             "endpoint_hosts_changed"
+        } else if self.outer_source != spawned.outer_source {
+            "outer_source_changed"
         } else {
             "preferred_v6_changed"
         }

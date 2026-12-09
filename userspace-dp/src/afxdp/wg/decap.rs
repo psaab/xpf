@@ -147,8 +147,15 @@ fn wg_outer_zone_matches(
     // candidate is only ever reached from the fallback pass of
     // wg_endpoint_for_listen_port, when no exact same-family owner
     // exists on that port/instance.
-    let same_family = endpoint.source.is_ipv4() == dst_ip.is_ipv4();
-    if same_family && !endpoint.source.is_unspecified() && endpoint.source != dst_ip {
+    // #19237: canonicalize `endpoint.source` via the single SSOT shared with
+    // encap, control-socket emit, and snapshot build (unspecified and
+    // IPv4-mapped/compatible IPv6 forms normalize to `None` / wildcard).
+    let source = super::canonical_wg_outer_source(endpoint.source);
+    let same_family = source.is_some_and(|src| src.is_ipv4() == dst_ip.is_ipv4());
+    if let Some(src) = source
+        && same_family
+        && src != dst_ip
+    {
         return false;
     }
     let local_zone = match dst_ip {
@@ -166,7 +173,7 @@ fn wg_outer_zone_matches(
     if local_zone == 0 || local_zone != ingress_zone_id {
         return false;
     }
-    if endpoint.source.is_unspecified() {
+    let Some(src) = source else {
         // Dual-stack wildcard listener ([::]:port serves both families,
         // bind_wg_socket): no family-specific local address exists to
         // bind to, so the destination's owner zone equalling the
@@ -174,10 +181,10 @@ fn wg_outer_zone_matches(
         // destination was already rejected, so this cannot exempt the
         // #10686 mapped-v6 drop.
         return true;
-    }
+    };
 
     let source_zone = if same_family {
-        match endpoint.source {
+        match src {
             std::net::IpAddr::V4(ip) => forwarding
                 .wg_local_address_zone_v4
                 .get(&ip)
@@ -236,11 +243,13 @@ pub(in crate::afxdp) fn is_configured_wg_listener_destination(
     }
     forwarding.wg_engines.keys().any(|id| {
         forwarding.tunnel_endpoints.get(id).is_some_and(|endpoint| {
+            let source = super::canonical_wg_outer_source(endpoint.source);
             endpoint.kind == TunnelKind::WireGuard
                 && endpoint.wg_listen_port == dst_port
-                && (endpoint.source == dst_ip
-                    || endpoint.source.is_unspecified()
-                    || endpoint.source.is_ipv4() != dst_ip.is_ipv4())
+                && match source {
+                    None => true,
+                    Some(src) => src == dst_ip || src.is_ipv4() != dst_ip.is_ipv4(),
+                }
         })
     })
 }
@@ -305,11 +314,12 @@ fn wg_endpoint_for_listen_port(
             let Some(endpoint) = forwarding.tunnel_endpoints.get(id) else {
                 continue;
             };
-            let exact = endpoint.source == dst_ip;
+            let source = super::canonical_wg_outer_source(endpoint.source);
+            let exact = source == Some(dst_ip);
             let cross_family_specific =
-                !endpoint.source.is_unspecified() && endpoint.source.is_ipv4() != dst_ip.is_ipv4();
+                source.is_some_and(|src| src.is_ipv4() != dst_ip.is_ipv4());
             let source_matches = if pass == 0 {
-                exact || endpoint.source.is_unspecified()
+                exact || source.is_none()
             } else {
                 cross_family_specific
             };

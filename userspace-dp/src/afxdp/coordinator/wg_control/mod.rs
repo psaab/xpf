@@ -80,7 +80,7 @@
 use super::*;
 use crate::afxdp::wg::counters::WgCounters;
 use std::io::Read;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 
 mod attempt;
@@ -112,12 +112,14 @@ pub(super) use mtu::WG_DEFAULT_OUTER_MTU;
 // Test-only seams named only by wg_control_tests.rs — cfg-gated so
 // non-test builds carry no unused imports (the #6436 gating precedent).
 #[cfg(test)]
+use dispatch::wg_inbound_local_dst_matches;
+#[cfg(test)]
 use mtu::wg_inner_fits_outer_mtu;
 #[cfg(test)]
 use sock::bind_wg_socket;
 #[cfg(test)]
 use sock::{
-    CmsgBuf, V6BindStage, WG_POLL_CAP_MS, parse_outer_ecn_from_cmsg,
+    CmsgBuf, V6BindStage, WG_POLL_CAP_MS, parse_outer_ecn_from_cmsg, populate_send_cmsg,
     sockaddr_storage_to_socketaddr, v6_bind_can_fallback, wg_send_to,
 };
 
@@ -144,6 +146,10 @@ pub(super) fn wg_control_loop(
     tunnel_endpoint_id: u16,
     engine: Arc<crate::afxdp::wg::WgEngine>,
     listen_port: u16,
+    // #19237: configured tunnel source IP (`None` when unspecified). Pinned on
+    // control-socket sends via `IP_PKTINFO`/`IPV6_PKTINFO` and enforced against
+    // same-family inbound `local_dst` in `dispatch_inbound`.
+    outer_source: Option<IpAddr>,
     outer_bind_device: Option<String>,
     // #9521: may a transport record's plaintext received on this socket be
     // written to the TUN? Decided by the coordinator at spawn.
@@ -298,6 +304,7 @@ pub(super) fn wg_control_loop(
         &engine,
         &socket,
         socket_is_v6,
+        outer_source,
         tun,
         outer_mtu,
         &per_peer_outer_mtu,
@@ -333,6 +340,7 @@ fn run_wg_control_loop(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     tun: std::fs::File,
     outer_mtu: usize,
     per_peer_outer_mtu: &std::collections::HashMap<[u8; 32], usize>,
@@ -356,6 +364,7 @@ fn run_wg_control_loop(
         engine,
         socket,
         socket_is_v6,
+        outer_source,
         tun,
         outer_mtu,
         per_peer_outer_mtu,
@@ -524,6 +533,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     mut tun: std::fs::File,
     outer_mtu: usize,
     per_peer_outer_mtu: &std::collections::HashMap<[u8; 32], usize>,
@@ -617,6 +627,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                 engine,
                 socket,
                 socket_is_v6,
+                outer_source,
                 pk,
                 ep,
                 AttemptTrigger::BringUp,
@@ -721,6 +732,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                     from,
                     outer_ecn,
                     ingress_ifindex,
+                    local_dst,
                 }) if len > 0 => {
                     did_work = true;
                     // Learn / refresh the peer endpoint from `from` ONLY
@@ -731,10 +743,12 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                         engine,
                         socket,
                         socket_is_v6,
+                        outer_source,
                         &mut tun,
                         &sock_buf[..len],
                         from,
                         outer_ecn,
+                        local_dst,
                         &mut decap_buf,
                         &mut encap_buf,
                         tunnel_name,
@@ -790,6 +804,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                                 engine,
                                 socket,
                                 socket_is_v6,
+                                outer_source,
                                 &peer,
                                 canonicalize_endpoint(from),
                                 crate::afxdp::wg::timers::KeepaliveKind::Passive,
@@ -892,6 +907,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                         engine,
                         socket,
                         socket_is_v6,
+                        outer_source,
                         &pk,
                         ep,
                         inner,
@@ -1019,6 +1035,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                             engine,
                             socket,
                             socket_is_v6,
+                            outer_source,
                             pk,
                             ep,
                             kind,
@@ -1036,6 +1053,7 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                     engine,
                     socket,
                     socket_is_v6,
+                    outer_source,
                     pk,
                     effective_endpoint,
                     &actions,
@@ -1092,6 +1110,7 @@ fn run_wg_control_loop_with_kernel_path(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     tun: std::fs::File,
     outer_mtu: usize,
     per_peer_outer_mtu: &std::collections::HashMap<[u8; 32], usize>,
@@ -1125,6 +1144,7 @@ fn run_wg_control_loop_with_kernel_path(
         engine,
         socket,
         socket_is_v6,
+        outer_source,
         tun,
         outer_mtu,
         per_peer_outer_mtu,

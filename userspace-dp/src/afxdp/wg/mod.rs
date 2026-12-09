@@ -263,6 +263,26 @@ pub(crate) fn canonicalize_endpoint(addr: std::net::SocketAddr) -> std::net::Soc
     addr
 }
 
+/// #19237: canonicalize a configured WireGuard `tunnel source` address for emit
+/// and listener-match paths. Returns `Some(ip)` when the configured source is a
+/// usable non-unspecified address (native IPv4 or native IPv6, excluding
+/// IPv4-mapped/IPv4-compatible IPv6 forms, matching `wg/decap.rs`), and `None`
+/// when unspecified/unusable so callers fall back cleanly to egress primary
+/// (emit) or wildcard admission (control receive).
+#[inline]
+pub(crate) fn canonical_wg_outer_source(source: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    match source {
+        std::net::IpAddr::V4(v4) if !v4.is_unspecified() => Some(std::net::IpAddr::V4(v4)),
+        std::net::IpAddr::V6(v6)
+            if !v6.is_unspecified()
+                && !crate::afxdp::frame::ipv6_addr_is_v4_mapped_or_compat(v6) =>
+        {
+            Some(std::net::IpAddr::V6(v6))
+        }
+        _ => None,
+    }
+}
+
 /// X25519 public/private key length (bytes).
 pub(crate) const WG_KEY_LEN: usize = 32;
 

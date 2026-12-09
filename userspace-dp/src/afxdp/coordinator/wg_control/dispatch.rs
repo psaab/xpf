@@ -7,7 +7,7 @@ use super::super::*;
 use super::mtu::{wg_inner_budget, wg_inner_fits_outer_mtu};
 use super::sock::wg_send_to;
 use crate::afxdp::wg::counters::WgCounters;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 /// One inbound datagram's disposition. Handshake completions must be
 /// handled INLINE at this site — before the same iteration's TUN
@@ -48,6 +48,32 @@ impl InboundOutcome {
     }
 }
 
+/// #19237: verify that an inbound datagram's local destination IP (from
+/// `IP_PKTINFO` / `IPV6_PKTINFO`) matches the tunnel's configured `outer_source`
+/// when both are present and share the same address family. Cross-family
+/// packets remain admitted (matching `wg/decap.rs` pass-1 fallback #10686 /
+/// #15123), and unspecified sources (`None`) stay wildcard.
+#[inline]
+pub(super) fn wg_inbound_local_dst_matches(
+    outer_source: Option<IpAddr>,
+    local_dst: Option<IpAddr>,
+) -> bool {
+    let canonical_dst = local_dst.map(|dst| match dst {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    });
+    let (Some(src), Some(dst)) = (
+        outer_source.and_then(crate::afxdp::wg::canonical_wg_outer_source),
+        canonical_dst,
+    ) else {
+        return true;
+    };
+    if src.is_ipv4() != dst.is_ipv4() {
+        return true;
+    }
+    src == dst
+}
+
 /// Dispatch one inbound WG datagram on its type byte. The returned
 /// `InboundOutcome` tells the caller (a) whether the datagram
 /// cryptographically AUTHENTICATED — gating endpoint-learning so a
@@ -61,10 +87,12 @@ pub(super) fn dispatch_inbound(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     _tun: &mut std::fs::File,
     datagram: &[u8],
     from: SocketAddr,
     outer_ecn: Option<u8>,
+    local_dst: Option<IpAddr>,
     decap_buf: &mut [u8],
     response_buf: &mut [u8],
     tunnel_name: &str,
@@ -91,6 +119,15 @@ pub(super) fn dispatch_inbound(
     advisory_config_generation: u64,
     advisory_fib_generation: u32,
 ) -> InboundOutcome {
+    if !wg_inbound_local_dst_matches(outer_source, local_dst) {
+        debug_log!(
+            "WG[{}]: drop inbound local_dst={:?} != configured outer_source={:?}",
+            tunnel_name,
+            local_dst,
+            outer_source
+        );
+        return InboundOutcome::Unauthenticated;
+    }
     let Some(&wg_type) = datagram.first() else {
         return InboundOutcome::Unauthenticated;
     };
@@ -109,9 +146,14 @@ pub(super) fn dispatch_inbound(
                     // Challenge the real source; DROP the initiation. Not
                     // authenticated for endpoint-learning (a cookie reply is
                     // not proof the source holds the keys).
-                    if let Err(e) =
-                        wg_send_to(socket, socket_is_v6, &response_buf[..len], from, None)
-                    {
+                    if let Err(e) = wg_send_to(
+                        socket,
+                        socket_is_v6,
+                        &response_buf[..len],
+                        from,
+                        outer_source,
+                        None,
+                    ) {
                         WgCounters::bump(&engine.counters().hs_send_errors);
                         record_local_tunnel_exception(
                             recent_exceptions,
@@ -135,7 +177,14 @@ pub(super) fn dispatch_inbound(
                     // #1865: the response send error was silently
                     // discarded (`let _ =`) — the responder mirror of
                     // the #1736 initiator-EINVAL class. Count + record.
-                    match wg_send_to(socket, socket_is_v6, &response_buf[..len], from, None) {
+                    match wg_send_to(
+                        socket,
+                        socket_is_v6,
+                        &response_buf[..len],
+                        from,
+                        outer_source,
+                        None,
+                    ) {
                         Ok(_) => {
                             // #1888 S5: msg2 on the wire is an
                             // authenticated SEND.
@@ -384,6 +433,7 @@ pub(super) fn encap_and_send(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     peer_pubkey: &[u8; 32],
     endpoint: SocketAddr,
     inner_ip: &[u8],
@@ -457,6 +507,7 @@ pub(super) fn encap_and_send(
                 socket_is_v6,
                 &out[..outcome.len],
                 endpoint,
+                outer_source,
                 outer_tos,
             ) {
                 WgCounters::bump(&engine.counters().transport_send_errors);

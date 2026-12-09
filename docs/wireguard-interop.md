@@ -414,19 +414,42 @@ resistance). The pre-#2910 `if pkt[claimed..].any(|b| b != 0) { drop }`
 check surfaced such records as `MalformedInner` and was removed. Fail-on-
 revert: `decap_accepts_nonzero_trailing_padding_and_bounds_to_inner_len`.
 
-**#2701 (transit-egress OUTER SOURCE).** The #2680 MTU fix resolved the
+**#2701 / #19237 (transit-egress & control-socket OUTER SOURCE).** The #2680 MTU fix resolved the
 physical underlay egress for the MTU guard but left the OUTER IP SOURCE
 still read from `decision.resolution.egress_ifindex` (the LOGICAL tunnel
 ifindex). When the logical WG interface carries no WAN primary the
 `primary_v4?`/`primary_v6?` lookup returned `None` → dropped transit; when
 it carried a tunnel address the outer UDP was sourced from that tunnel
 address (breaking source-dependent policy/NAT/upstream anti-spoofing). The
-MTU helper is now factored into `outer_physical_egress_ifindex` (returns the
+MTU helper is factored into `outer_physical_egress_ifindex` (returns the
 physical underlay ifindex via the same route-to-selected-peer lookup), used
-for BOTH the MTU guard (`outer_physical_egress_mtu` wraps it) AND the outer
-source primary. So the outer UDP is always sourced from the physical WAN
-primary, not the tunnel-logical address. Same conservative fallback: an
-unresolvable outer falls back to `egress_ifindex` (no worse than pre-#2701).
+for BOTH the MTU guard (`outer_physical_egress_mtu` wraps it) AND the fallback
+outer source primary.
+
+#19237 closes the emit-vs-decap asymmetry when `tunnel source` is a non-primary
+zone-owned address (secondary WAN IP or loopback): worker decap (`wg/decap.rs`)
+requires same-family outer `dst_ip == endpoint.source`, so BOTH emit paths now
+source from `endpoint.source` whenever it is configured (non-unspecified) and
+matches the selected peer's outer address family:
+- Worker transit encap (`frame/wg.rs::wg_encap_frame`) uses `endpoint.source`
+  (falling back to the physical underlay `egress.primary_v4`/`primary_v6` only
+  when `endpoint.source` is unspecified or cross-family, preserving #2701 and
+  dual-stack #10686/#15123).
+- The control socket (`coordinator/wg_control/sock.rs::wg_send_to`) stays
+  wildcard-bound for dual-stack/HA agility and pins every same-family send
+  (handshakes, cookie replies, keepalives, and TUN-origin data — combined with
+  `IP_TOS`/`IPV6_TCLASS`) via per-datagram `IP_PKTINFO` (`ipi_ifindex = 0`,
+  `ipi_spec_dst = src`) or `IPV6_PKTINFO` (`ipi6_ifindex = 0`, `ipi6_addr = src`),
+  preserving `SO_BINDTODEVICE` VRF routing. `dispatch_inbound` checks the
+  received `IP_PKTINFO`/`IPV6_PKTINFO` `local_dst` against `outer_source` for
+  same-family packets so handshakes addressed to a non-source same-zone IP are
+  rejected before endpoint roaming, and `WgSpawnInputs.outer_source` restarts
+  the control thread cleanly when `tunnel source` changes.
+- XDP zone admission (`pkg/dataplane/userspace/wg_zone_admission.go`) admits
+  the exact configured `endpoint.Source` in its own family plus uniquely
+  zone-owned addresses of the opposite family (cross-family fallback), matching
+  worker decap so type-4 records targeting a non-source primary IP are never
+  mis-claimed.
 
 **#3992 (single outer-route resolution per packet).** Before #3992, the
 outer-MTU guard resolved the route via `outer_physical_egress_mtu`, then the
@@ -1167,6 +1190,10 @@ malformed, unowned, or cross-zone-ambiguous source fails closed and emits a
 compile warning. A source-less tunnel remains accepted by configuration for
 compatibility, but #12119 emits a warning and generates no zone admission for
 it. Configure a unique source before expecting inbound handshakes to succeed.
+Non-primary zone-owned sources (secondary WAN IPs or loopback addresses in the
+listener zone) are supported symmetrically across control-socket
+`IP_PKTINFO`/`IPV6_PKTINFO` sends, worker transit encap, XDP zone admission,
+and worker decap (#19237).
 
 ### Control packets, worker traffic, and reinjection
 

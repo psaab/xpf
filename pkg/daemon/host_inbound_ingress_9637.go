@@ -45,16 +45,30 @@ func hostInboundWireGuardZonePorts(cfg *config.Config, views []dpuserspace.ZoneH
 		}
 		byZone[zone][port] = true
 	}
+	isMappedOrCompatV6 := func(addr netip.Addr) bool {
+		if !addr.Is6() || addr.IsUnspecified() || addr.IsLoopback() {
+			return false
+		}
+		if addr.Is4In6() {
+			return true
+		}
+		b := addr.As16()
+		for i := 0; i < 12; i++ {
+			if b[i] != 0 {
+				return false
+			}
+		}
+		return true
+	}
 	addTunnel := func(tc *config.TunnelConfig) {
 		if tc == nil || tc.Mode != config.TunnelModeWireGuard || tc.WgListenPort == 0 {
 			return
 		}
 		source, err := netip.ParseAddr(tc.Source)
-		if err != nil {
+		if err != nil || source.Zone() != "" || source.IsUnspecified() || isMappedOrCompatV6(source) {
 			addPort("", tc.WgListenPort)
 			return
 		}
-		source = source.Unmap()
 		zone, ok := owners[source]
 		if !ok || ambiguous[source] || zone == "" {
 			// Preserve the selected port in the global deny set without granting

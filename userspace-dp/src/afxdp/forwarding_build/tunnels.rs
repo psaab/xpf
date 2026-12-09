@@ -77,7 +77,17 @@ pub(super) fn populate_tunnel_endpoints(
             // local source is parsed; the destination stays unspecified
             // (#1432 S2a) exactly as before.
             let source = match endpoint.source.parse::<IpAddr>() {
-                Ok(source) => source,
+                Ok(parsed) => match crate::afxdp::wg::canonical_wg_outer_source(parsed) {
+                    Some(canonical) => canonical,
+                    None if parsed.is_unspecified() => parsed,
+                    None => {
+                        eprintln!(
+                            "xpf-userspace-dp: wireguard endpoint {} has an IPv4-mapped/compatible outer source {:?}; normalizing to unspecified source (#19237)",
+                            endpoint.id, endpoint.source
+                        );
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                    }
+                },
                 Err(_) => {
                     if !endpoint.source.is_empty() {
                         eprintln!(

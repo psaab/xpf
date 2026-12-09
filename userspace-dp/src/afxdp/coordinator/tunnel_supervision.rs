@@ -899,6 +899,7 @@ impl super::Coordinator {
             kernel_transport: self.wg_kernel_transport_for_endpoint(id),
             peer_config: self.wg_peer_spawn_config(id),
             endpoint_hosts,
+            outer_source: crate::afxdp::wg::canonical_wg_outer_source(endpoint.source),
             preferred_v6,
         })
     }
@@ -924,6 +925,7 @@ impl super::Coordinator {
             kernel_transport,
             peer_config: _peer_config,
             endpoint_hosts,
+            outer_source,
             preferred_v6,
         } = inputs;
         // #9594: the same worker-visible runtime handle the GRE local-tunnel
@@ -983,7 +985,7 @@ impl super::Coordinator {
         let thread_delivery_wake = delivery_wake.clone();
         let thread_wg_uncovered_queues = self.wg_uncovered_queues.clone();
         eprintln!(
-            "xpf-userspace-dp: spawning WG control thread endpoint={id} tun={tunnel_name} port={listen_port} device={thread_outer_bind_device:?} kernel_transport={kernel_transport:?}"
+            "xpf-userspace-dp: spawning WG control thread endpoint={id} tun={tunnel_name} port={listen_port} source={outer_source:?} device={thread_outer_bind_device:?} kernel_transport={kernel_transport:?}"
         );
         let join = spawn_supervised_aux(format!("xpf-wg-control-{tunnel_name}"), move || {
             wg_control::wg_control_loop(
@@ -991,6 +993,7 @@ impl super::Coordinator {
                 id,
                 engine,
                 listen_port,
+                outer_source,
                 thread_outer_bind_device,
                 kernel_transport,
                 shared_runtime,

@@ -6,7 +6,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
 
 /// poll(2) timeout cap when both directions are idle (#1889). Bounds
@@ -363,11 +363,20 @@ pub(super) fn canonicalize_endpoint(addr: SocketAddr) -> SocketAddr {
 /// (`canonicalize_endpoint` above is the mirror direction). The
 /// fallback v4-bound socket sends to V4 targets natively (mapping only
 /// applies when `socket_is_v6`).
+///
+/// #19237: when `outer_source` is configured (`Some(ip)`) and matches the wire
+/// family of `target`, pin the outgoing source IP via per-datagram
+/// `IP_PKTINFO` / `IPV6_PKTINFO` ancillary data (leaving `ipi_ifindex = 0` /
+/// `ipi6_ifindex = 0` so routing and `SO_BINDTODEVICE` VRF scoping stay intact).
+/// Unspecified or cross-family sources omit `PKTINFO` so the kernel selects the
+/// egress primary for that family, matching worker encap and worker decap's
+/// pass-1 cross-family fallback.
 pub(super) fn wg_send_to(
     socket: &UdpSocket,
     socket_is_v6: bool,
     buf: &[u8],
     target: SocketAddr,
+    outer_source: Option<IpAddr>,
     outer_tos: Option<u8>,
 ) -> io::Result<usize> {
     let wire_target = match target {
@@ -377,68 +386,163 @@ pub(super) fn wg_send_to(
         ),
         other => other,
     };
-    // #7758: `None` is the pre-existing path, byte-for-byte. Every send that
-    // carries no inner IP packet -- handshake initiation, handshake response,
-    // cookie reply, keepalive -- passes it, because there is no inner DS byte
-    // to propagate and RFC 6040 §4.1 has nothing to say about them. The
-    // parameter is explicit rather than defaulted so a NEW send site has to
-    // decide which it is instead of silently inheriting either answer.
-    let Some(tos) = outer_tos else {
+    let mut cbuf = CmsgBuf([0u8; 256]);
+    let controllen = populate_send_cmsg(&mut cbuf, wire_target, outer_source, outer_tos)?;
+    // #7758/#19237: when neither a family-matching source pin nor an outer DS
+    // byte applies, keep the plain `send_to` path byte-for-byte.
+    if controllen == 0 {
         return socket.send_to(buf, wire_target);
-    };
-    send_to_with_tos(socket, buf, wire_target, tos)
+    }
+    send_to_with_cmsg(socket, buf, wire_target, &mut cbuf, controllen)
 }
 
-/// #7758: `sendmsg` one datagram with the outer DS byte set per-datagram via
-/// `IP_TOS` / `IPV6_TCLASS` ancillary data.
-///
-/// Per-datagram ancillary data rather than `setsockopt`: the value is the
-/// INNER packet's DS byte and therefore varies packet to packet, so a socket
-/// option would both be wrong and race between the control thread's sends.
+/// #7758/#19237: populate `cbuf` with per-datagram ancillary control messages
+/// (`IP_PKTINFO` / `IPV6_PKTINFO` for a same-family configured tunnel source,
+/// plus `IP_TOS` / `IPV6_TCLASS` when `outer_tos` is `Some`). Returns the exact
+/// `msg_controllen` (0 when no cmsg applies).
 ///
 /// The cmsg level follows the WIRE family of the destination, not the socket
-/// family. A v4-mapped destination on the dual-stack AF_INET6 socket emits an
-/// IPv4 datagram and takes `IPPROTO_IP` / `IP_TOS` -- the same split the
-/// RECEIVE side already documents, where `IP_RECVTOS` "governs both native v4
-/// and the v4-mapped datagrams the dual-stack v6 socket delivers". The
-/// loopback round-trip tests assert this rather than trusting it.
+/// family: a v4-mapped destination on the dual-stack AF_INET6 socket emits an
+/// IPv4 datagram and takes `IPPROTO_IP` / `IP_PKTINFO` + `IP_TOS`.
+pub(super) fn populate_send_cmsg(
+    cbuf: &mut CmsgBuf,
+    wire_target: SocketAddr,
+    outer_source: Option<IpAddr>,
+    outer_tos: Option<u8>,
+) -> io::Result<usize> {
+    let target_is_v4 = match wire_target {
+        SocketAddr::V4(_) => true,
+        SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().is_some(),
+    };
+    let canonical_source = outer_source.and_then(crate::afxdp::wg::canonical_wg_outer_source);
+    let pinned_v4 = match (target_is_v4, canonical_source) {
+        (true, Some(IpAddr::V4(v4))) => Some(v4),
+        _ => None,
+    };
+    let pinned_v6 = match (target_is_v4, canonical_source) {
+        (false, Some(IpAddr::V6(v6))) => Some(v6),
+        _ => None,
+    };
+    let pktinfo_space = if pinned_v4.is_some() {
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize }
+    } else if pinned_v6.is_some() {
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32) as usize }
+    } else {
+        0
+    };
+    let tos_space = if outer_tos.is_some() {
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize }
+    } else {
+        0
+    };
+    let total_len = pktinfo_space + tos_space;
+    if total_len == 0 {
+        return Ok(0);
+    }
+    if total_len > cbuf.0.len() {
+        return Err(io::Error::other("wg send: cmsg buffer too small"));
+    }
+    cbuf.0[..total_len].fill(0);
+    // SAFETY: `cbuf` is `cmsghdr`-aligned (#2334) and `total_len <= cbuf.0.len()`
+    // equals the exact sum of `CMSG_SPACE` for the 1 or 2 cmsgs written below.
+    // Setting `msg_controllen = total_len` upfront allows `CMSG_FIRSTHDR` and
+    // `CMSG_NXTHDR` to step within bounds; every payload copy uses
+    // `copy_nonoverlapping` so unaligned `CMSG_DATA` cannot trigger UB.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_control = cbuf.0.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = total_len as _;
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if let Some(src_v4) = pinned_v4 {
+            if cmsg.is_null() {
+                return Err(io::Error::other("wg send: no room for IP_PKTINFO cmsg"));
+            }
+            let info = libc::in_pktinfo {
+                ipi_ifindex: 0,
+                ipi_spec_dst: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(src_v4.octets()),
+                },
+                ipi_addr: libc::in_addr { s_addr: 0 },
+            };
+            (*cmsg).cmsg_level = libc::IPPROTO_IP;
+            (*cmsg).cmsg_type = libc::IP_PKTINFO;
+            (*cmsg).cmsg_len =
+                libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                &info as *const libc::in_pktinfo as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<libc::in_pktinfo>(),
+            );
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        } else if let Some(src_v6) = pinned_v6 {
+            if cmsg.is_null() {
+                return Err(io::Error::other("wg send: no room for IPV6_PKTINFO cmsg"));
+            }
+            let info = libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: src_v6.octets(),
+                },
+                ipi6_ifindex: 0,
+            };
+            (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
+            (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
+            (*cmsg).cmsg_len =
+                libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                &info as *const libc::in6_pktinfo as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<libc::in6_pktinfo>(),
+            );
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+        if let Some(tos) = outer_tos {
+            if cmsg.is_null() {
+                return Err(io::Error::other("wg send: no room for TOS cmsg"));
+            }
+            let (level, ctype) = if target_is_v4 {
+                (libc::IPPROTO_IP, libc::IP_TOS)
+            } else {
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+            };
+            // Linux's `ip_cmsg_send` / `ip6_datagram_send_ctl` both read this
+            // payload as a C `int`; the DS byte is the low-order octet.
+            let tos_val = tos as libc::c_int;
+            (*cmsg).cmsg_level = level;
+            (*cmsg).cmsg_type = ctype;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                &tos_val as *const libc::c_int as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<libc::c_int>(),
+            );
+        }
+    }
+    Ok(total_len)
+}
+
+/// #7758/#19237: `sendmsg` one datagram with pre-populated ancillary control
+/// messages (`IP_PKTINFO` / `IPV6_PKTINFO` and/or `IP_TOS` / `IPV6_TCLASS`).
 ///
-/// An error is returned rather than retried without the cmsg. The caller
-/// already counts `transport_send_errors` and records a tunnel exception
-/// carrying the errno, so a rejecting kernel is diagnosable as
-/// `wg_socket_send:EINVAL`; a silent fall back to an unmarked send would be a
-/// safety net that no test can reach, which is worse than a loud failure on a
-/// path whose sockopts have been stable for two decades and whose kernel floor
-/// is 6.18.
-fn send_to_with_tos(
+/// An error is returned rather than retried without the cmsg: a silent fallback
+/// would emit from the wrong source IP (reintroducing the #19237 blackhole) or
+/// drop DSCP marking. Callers already count `hs_send_errors` /
+/// `transport_send_errors` and record a tunnel exception carrying the errno.
+fn send_to_with_cmsg(
     socket: &UdpSocket,
     buf: &[u8],
     wire_target: SocketAddr,
-    tos: u8,
+    cbuf: &mut CmsgBuf,
+    controllen: usize,
 ) -> io::Result<usize> {
     let (storage, addr_len) = socketaddr_to_storage(wire_target);
-    // Choose the option family from the datagram that will actually go out.
-    let (level, ctype) = match wire_target {
-        SocketAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_TOS),
-        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
-            (libc::IPPROTO_IP, libc::IP_TOS)
-        }
-        SocketAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
-    };
-    // Linux's `ip_cmsg_send` / `ip6_datagram_send_ctl` both read this payload
-    // as a C `int`; the DS byte is the low-order octet.
-    let tos_val = tos as libc::c_int;
-    let mut cbuf = CmsgBuf([0u8; 256]);
     let mut iov = libc::iovec {
         iov_base: buf.as_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
     };
     // SAFETY: `msg` is zeroed then fully populated below. `msg_name` points at
     // `storage`, which outlives the call and is described by `addr_len`.
-    // `msg_control` points at `cbuf`, which is `cmsghdr`-aligned (#2334) and
-    // large enough for one `int` cmsg -- CMSG_SPACE(4) is 24 bytes against a
-    // 256-byte buffer. The single CMSG_DATA write below is bounded by that
-    // space, and `msg_controllen` is then trimmed to exactly what was written.
+    // `msg_control` points at `cbuf` with `controllen <= cbuf.0.len()`,
+    // populated by `populate_send_cmsg`.
     let n = unsafe {
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_name = &storage as *const _ as *mut libc::c_void;
@@ -446,19 +550,7 @@ fn send_to_with_tos(
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf.0.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as _;
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("wg send: no room for TOS cmsg"));
-        }
-        (*cmsg).cmsg_level = level;
-        (*cmsg).cmsg_type = ctype;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
-        std::ptr::copy_nonoverlapping(
-            &tos_val as *const libc::c_int as *const u8,
-            libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<libc::c_int>(),
-        );
+        msg.msg_controllen = controllen as _;
         libc::sendmsg(socket.as_raw_fd(), &msg, 0)
     };
     if n < 0 {
@@ -618,11 +710,11 @@ pub(super) fn set_recv_pktinfo_options(fd: i32, socket_is_v6: bool) {
     }
 }
 
-/// #9594: the receiving interface from an `IP_PKTINFO` / `IPV6_PKTINFO` cmsg,
-/// or `None` when none is present (or its payload is short). The payload is read
-/// with `read_unaligned`: `CMSG_DATA` is aligned for the header, not for
-/// `in6_pktinfo`'s `u32` field.
-pub(super) fn parse_ingress_ifindex_from_cmsg(msg: &libc::msghdr) -> Option<u32> {
+/// #9594/#19237: the receiving interface and local destination IP from an
+/// `IP_PKTINFO` / `IPV6_PKTINFO` cmsg, or `(None, None)` when none is present
+/// (or its payload is short). The payload is read with `read_unaligned`:
+/// `CMSG_DATA` is aligned for the header, not for `in6_pktinfo`'s `u32` field.
+pub(super) fn parse_pktinfo_from_cmsg(msg: &libc::msghdr) -> (Option<u32>, Option<IpAddr>) {
     // SAFETY: as `parse_outer_ecn_from_cmsg` — a recvmsg-populated msghdr over the
     // 8-byte-aligned `CmsgBuf` (#2334); every payload read is guarded by
     // `cmsg_len` covering the whole struct.
@@ -637,22 +729,28 @@ pub(super) fn parse_ingress_ifindex_from_cmsg(msg: &libc::msghdr) -> Option<u32>
             if level == libc::IPPROTO_IP && ctype == libc::IP_PKTINFO {
                 if cmsg_len >= data_off + std::mem::size_of::<libc::in_pktinfo>() {
                     let info = std::ptr::read_unaligned(data as *const libc::in_pktinfo);
-                    if info.ipi_ifindex > 0 {
-                        return Some(info.ipi_ifindex as u32);
-                    }
+                    let ifindex = (info.ipi_ifindex > 0).then_some(info.ipi_ifindex as u32);
+                    let dst = Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes());
+                    let local_dst = (!dst.is_unspecified()).then_some(IpAddr::V4(dst));
+                    return (ifindex, local_dst);
                 }
             } else if level == libc::IPPROTO_IPV6 && ctype == libc::IPV6_PKTINFO {
                 if cmsg_len >= data_off + std::mem::size_of::<libc::in6_pktinfo>() {
                     let info = std::ptr::read_unaligned(data as *const libc::in6_pktinfo);
-                    if info.ipi6_ifindex > 0 {
-                        return Some(info.ipi6_ifindex);
-                    }
+                    let ifindex = (info.ipi6_ifindex > 0).then_some(info.ipi6_ifindex);
+                    let v6 = Ipv6Addr::from(info.ipi6_addr.s6_addr);
+                    let ip = match v6.to_ipv4_mapped() {
+                        Some(v4) => IpAddr::V4(v4),
+                        None => IpAddr::V6(v6),
+                    };
+                    let local_dst = (!ip.is_unspecified()).then_some(ip);
+                    return (ifindex, local_dst);
                 }
             }
             cmsg = libc::CMSG_NXTHDR(msg, cmsg);
         }
     }
-    None
+    (None, None)
 }
 
 /// #2317: outcome of a single `recvmsg` on the WG socket — the datagram
@@ -669,6 +767,11 @@ pub(super) struct WgRecv {
     /// kernel-path record entered on an ingress the shim adjudicates
     /// (`kernel_path.rs`).
     pub(super) ingress_ifindex: Option<u32>,
+    /// #19237: the outer destination IP the datagram arrived on (`IP_PKTINFO` /
+    /// `IPV6_PKTINFO`), canonicalized from v4-mapped IPv6 to IPv4. Used by
+    /// `dispatch_inbound` to reject same-family packets targeting a different
+    /// local IP than the tunnel's configured `outer_source`.
+    pub(super) local_dst: Option<IpAddr>,
 }
 
 /// #2334: 256-byte recvmsg control buffer, over-aligned to 8 bytes so the
@@ -740,16 +843,18 @@ pub(super) fn wg_recvmsg(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<WgRec
     // #9594: the same truncation rule covers the ingress interface. A partial
     // chain yields `None`, which the kernel-path posture treats as an ingress it
     // cannot place (fail closed for transit) — never as an uncovered one.
-    let (outer_ecn, ingress_ifindex) = if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        (None, None)
+    let (outer_ecn, ingress_ifindex, local_dst) = if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        (None, None, None)
     } else {
-        (parse_outer_ecn_from_cmsg(&msg), parse_ingress_ifindex_from_cmsg(&msg))
+        let (ifindex, dst) = parse_pktinfo_from_cmsg(&msg);
+        (parse_outer_ecn_from_cmsg(&msg), ifindex, dst)
     };
     Ok(WgRecv {
         len,
         from,
         outer_ecn,
         ingress_ifindex,
+        local_dst,
     })
 }
 

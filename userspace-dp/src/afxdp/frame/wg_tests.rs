@@ -3315,3 +3315,674 @@ fn wg_ptb_poll_gate_blocks_decap_and_host_inbound_denied_19234() {
         "control: admitted unfragmented ICMPv6 PTB must learn 1400 on ssh-only wan zone"
     );
 }
+
+fn verify_ipv4_hdr_checksum_19237(hdr: &[u8]) -> u16 {
+    assert_eq!(hdr.len(), 20);
+    let mut sum: u32 = 0;
+    for chunk in hdr.chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// #19237 fail-on-revert (worker transit encap IPv4): when a WireGuard tunnel
+/// configures a non-primary same-family `tunnel source` (secondary WAN IP or
+/// loopback IP in the WAN zone), `wg_encap_frame` MUST source the outer IPv4
+/// header from `endpoint.source` (with a valid IPv4 header checksum and a
+/// single outer-route FIB LPM), never from `egress.primary_v4` — even when the
+/// physical egress is unnumbered (`primary_v4 = None`).
+#[test]
+fn wg_encap_frame_uses_configured_non_primary_source_v4_19237() {
+    let mut snap = wg_outer_mtu_snapshot();
+    // Primary WAN IP is 172.16.80.8; add secondary WAN IP 172.16.80.99 and
+    // configure wg0's tunnel source to that secondary IP.
+    snap.interfaces[0]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "172.16.80.99/24".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.tunnel_endpoints[0].source = "172.16.80.99".to_string();
+
+    let mut state = build_forwarding_state(&snap);
+    install_v4_peer_next_hop_neighbor(&mut state);
+    let peer_ep: std::net::SocketAddr = "203.0.113.7:51820".parse().unwrap();
+    state
+        .wg_engines
+        .insert(1, Arc::new(established_initiator_engine(peer_ep, "10.123.0.0/24")));
+
+    outer_route_resolve_count_reset();
+    let out = wg_encap_frame(
+        &inner_v4_frame(),
+        inner_v4_meta(),
+        &wg_encap_decision(),
+        &state,
+        None,
+    )
+    .map(|(f, _)| f)
+    .expect("wg_encap_frame must succeed with non-primary configured v4 source");
+    assert_eq!(
+        outer_route_resolve_count(),
+        1,
+        "#3992 invariant: outer route must still be resolved exactly once"
+    );
+    // eth(18, VLAN 80) + IPv4(20): src IP is at out[30..34].
+    assert_eq!(&out[12..14], &[0x81, 0x00]);
+    assert_eq!(
+        &out[30..34],
+        &[172, 16, 80, 99],
+        "#19237: outer IPv4 src must be configured secondary tunnel source 172.16.80.99, not egress primary 172.16.80.8"
+    );
+    assert_eq!(
+        verify_ipv4_hdr_checksum_19237(&out[18..38]),
+        0,
+        "outer IPv4 header checksum must verify over configured source IP"
+    );
+
+    // Loopback source on an unnumbered physical egress (`primary_v4 = None`):
+    // must still emit using the configured loopback source.
+    let lo_src = std::net::Ipv4Addr::new(198, 51, 100, 99);
+    state.tunnel_endpoints.get_mut(&1).unwrap().source = IpAddr::V4(lo_src);
+    state.egress.get_mut(&12).unwrap().primary_v4 = None;
+    let out_lo = wg_encap_frame(
+        &inner_v4_frame(),
+        inner_v4_meta(),
+        &wg_encap_decision(),
+        &state,
+        None,
+    )
+    .map(|(f, _)| f)
+    .expect("wg_encap_frame must succeed with loopback source even when physical egress has no primary_v4");
+    assert_eq!(&out_lo[30..34], &lo_src.octets());
+    assert_eq!(verify_ipv4_hdr_checksum_19237(&out_lo[18..38]), 0);
+}
+
+/// #19237 fail-on-revert (worker transit encap IPv6): when a WireGuard tunnel
+/// configures a non-primary IPv6 `tunnel source`, `wg_encap_frame` MUST stamp
+/// that source into the IPv6 outer header AND compute the mandatory non-zero
+/// IPv6 UDP checksum over the configured source pseudo-header.
+#[test]
+fn wg_encap_frame_uses_configured_non_primary_source_v6_19237() {
+    let mut snap = wg_outer_mtu_snapshot();
+    snap.interfaces[0]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:559:8585:80::8/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.interfaces[0]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:559:8585:80::99/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.interfaces[1]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "fd00:dead::1/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "inet6.0".to_string(),
+        family: "inet6".to_string(),
+        destination: "2001:db8:113::/48".to_string(),
+        next_hop_weights: vec![],
+        next_hops: vec!["2001:559:8585:80::1@reth0.80".to_string()],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    snap.tunnel_endpoints[0].outer_family = "inet6".to_string();
+    snap.tunnel_endpoints[0].transport_table = "inet6.0".to_string();
+    snap.tunnel_endpoints[0].source = "2001:559:8585:80::99".to_string();
+    snap.tunnel_endpoints[0].destination = "2001:db8:113::7".to_string();
+    snap.tunnel_endpoints[0].wg_peers[0].wg_allowed_ips = vec!["fd00:123::/64".to_string()];
+    snap.tunnel_endpoints[0].wg_peers[0].wg_endpoint = "[2001:db8:113::7]:51820".to_string();
+
+    let mut state = build_forwarding_state(&snap);
+    install_v6_peer_next_hop_neighbor(&mut state);
+    let peer_ep: std::net::SocketAddr = "[2001:db8:113::7]:51820".parse().unwrap();
+    state
+        .wg_engines
+        .insert(1, Arc::new(established_initiator_engine(peer_ep, "fd00:123::/64")));
+
+    let out = wg_encap_frame(
+        &inner_v6_frame(),
+        inner_v6_meta(),
+        &wg_encap_decision(),
+        &state,
+        None,
+    )
+    .map(|(f, _)| f)
+    .expect("wg_encap_frame must succeed with non-primary configured v6 source");
+
+    let expected_src: std::net::Ipv6Addr = "2001:559:8585:80::99".parse().unwrap();
+    let expected_dst: std::net::Ipv6Addr = "2001:db8:113::7".parse().unwrap();
+    // eth(18, VLAN 80) + IPv6(40) + UDP(...): src is out[26..42], dst is out[42..58], UDP starts at 58.
+    assert_eq!(
+        &out[26..42],
+        &expected_src.octets(),
+        "#19237: outer IPv6 src must be configured secondary source ::99, not egress primary ::8"
+    );
+    assert_eq!(&out[42..58], &expected_dst.octets());
+    let wire_csum = u16::from_be_bytes([out[58 + 6], out[58 + 7]]);
+    assert_ne!(wire_csum, 0, "IPv6 UDP checksum must be non-zero");
+    let mut udp_zero_csum = out[58..].to_vec();
+    udp_zero_csum[6] = 0;
+    udp_zero_csum[7] = 0;
+    let ref_csum = udp6_checksum_scalar_reference(expected_src, expected_dst, &udp_zero_csum);
+    assert_eq!(
+        wire_csum, ref_csum,
+        "IPv6 UDP checksum must cover the configured non-primary outer source pseudo-header"
+    );
+}
+
+/// #19237 fallback contract: when `endpoint.source` is unspecified (`0.0.0.0` /
+/// `::`) OR configured in the OPPOSITE address family relative to the selected
+/// peer endpoint (dual-stack cross-family), `wg_encap_frame` falls back cleanly
+/// to the physical underlay egress primary (#2701).
+#[test]
+fn wg_encap_frame_falls_back_to_egress_primary_when_source_unspecified_or_cross_family_19237() {
+    let mut snap = wg_outer_mtu_snapshot();
+    snap.interfaces[0]
+        .addresses
+        .push(crate::InterfaceAddressSnapshot {
+            family: "inet6".to_string(),
+            address: "2001:559:8585:80::8/64".to_string(),
+            scope: 0,
+            ..Default::default()
+        });
+    snap.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "inet6.0".to_string(),
+        family: "inet6".to_string(),
+        destination: "2001:db8:113::/48".to_string(),
+        next_hop_weights: vec![],
+        next_hops: vec!["2001:559:8585:80::1@reth0.80".to_string()],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    let mut state = build_forwarding_state(&snap);
+    install_v4_peer_next_hop_neighbor(&mut state);
+    install_v6_peer_next_hop_neighbor(&mut state);
+
+    // 1. Unspecified source + v4 peer -> egress.primary_v4 (172.16.80.8).
+    let v4_peer: std::net::SocketAddr = "203.0.113.7:51820".parse().unwrap();
+    state
+        .wg_engines
+        .insert(1, Arc::new(established_initiator_engine(v4_peer, "10.123.0.0/24")));
+    state.tunnel_endpoints.get_mut(&1).unwrap().source = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    let out = wg_encap_frame(&inner_v4_frame(), inner_v4_meta(), &wg_encap_decision(), &state, None)
+        .map(|(f, _)| f)
+        .expect("unspecified source v4 encap");
+    assert_eq!(&out[30..34], &[172, 16, 80, 8]);
+
+    // 2. Cross-family v6 source + v4 peer -> egress.primary_v4 (172.16.80.8).
+    state.tunnel_endpoints.get_mut(&1).unwrap().source =
+        IpAddr::V6("2001:559:8585:80::99".parse().unwrap());
+    let out = wg_encap_frame(&inner_v4_frame(), inner_v4_meta(), &wg_encap_decision(), &state, None)
+        .map(|(f, _)| f)
+        .expect("cross-family v6 source with v4 peer must fall back to egress primary_v4");
+    assert_eq!(&out[30..34], &[172, 16, 80, 8]);
+
+    // 3. Unspecified v6 source + v6 peer -> egress.primary_v6 (2001:559:8585:80::8).
+    let v6_peer: std::net::SocketAddr = "[2001:db8:113::7]:51820".parse().unwrap();
+    state
+        .wg_engines
+        .insert(1, Arc::new(established_initiator_engine(v6_peer, "fd00:123::/64")));
+    state.tunnel_endpoints.get_mut(&1).unwrap().transport_table = "inet6.0".to_string();
+    state.tunnel_endpoints.get_mut(&1).unwrap().source = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+    let out = wg_encap_frame(&inner_v6_frame(), inner_v6_meta(), &wg_encap_decision(), &state, None)
+        .map(|(f, _)| f)
+        .expect("unspecified source v6 encap");
+    let primary_v6: std::net::Ipv6Addr = "2001:559:8585:80::8".parse().unwrap();
+    assert_eq!(&out[26..42], &primary_v6.octets());
+
+    // 4. Cross-family v4 source + v6 peer -> egress.primary_v6 (2001:559:8585:80::8).
+    state.tunnel_endpoints.get_mut(&1).unwrap().source =
+        IpAddr::V4(std::net::Ipv4Addr::new(172, 16, 80, 99));
+    let out = wg_encap_frame(&inner_v6_frame(), inner_v6_meta(), &wg_encap_decision(), &state, None)
+        .map(|(f, _)| f)
+        .expect("cross-family v4 source with v6 peer must fall back to egress primary_v6");
+    assert_eq!(&out[26..42], &primary_v6.octets());
+}
+
+/// #19237 end-to-end encap -> peer reply -> worker decap symmetry proof (IPv4
+/// and IPv6): with a non-primary secondary WAN `tunnel source` X (distinct from
+/// egress primary Y), the peer observes the wire outer source emitted by
+/// `wg_encap_frame` and addresses its encrypted transport-data reply back to
+/// that exact observed address. `try_wg_decap_from_frame` MUST accept and
+/// decapsulate the reply.
+///
+/// FAIL-ON-REVERT: reverting `wg_encap_frame` to `egress.primary_v4/v6` emits
+/// outer source Y, so the peer replies to Y, and `try_wg_decap_from_frame`
+/// rejects it (`None`) because worker decap requires `dst_ip == endpoint.source`
+/// (X) — reproducing the exact #19237 silent blackhole.
+#[test]
+fn wg_encap_to_decap_symmetry_with_non_primary_source_v4_and_v6_19237() {
+    let scratch = crate::afxdp::wg::WgWorkerScratch::new(2048);
+
+    // --- IPv4 symmetry ---
+    {
+        let mut snap = wg_outer_mtu_snapshot();
+        snap.interfaces[0]
+            .addresses
+            .push(crate::InterfaceAddressSnapshot {
+                family: "inet".to_string(),
+                address: "172.16.80.99/24".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        snap.tunnel_endpoints[0].source = "172.16.80.99".to_string();
+        let mut state = build_forwarding_state(&snap);
+        install_v4_peer_next_hop_neighbor(&mut state);
+        let peer_ep: std::net::SocketAddr = "203.0.113.7:51820".parse().unwrap();
+        let (init_engine, resp_engine) = established_pair(peer_ep, "10.123.0.0/24");
+        let init_pub = resp_engine.peer_pubkeys()[0];
+        state.wg_engines.insert(1, Arc::new(init_engine));
+
+        let inner_v4 = inner_v4_frame();
+        let (encapped, _) = wg_encap_frame(
+            &inner_v4,
+            inner_v4_meta(),
+            &wg_encap_decision(),
+            &state,
+            None,
+        )
+        .expect("v4 wg_encap_frame must build");
+        // Peer reads the outer source IP & port from the wire (eth 18B + IPv4 20B + UDP 8B).
+        let observed_src = std::net::Ipv4Addr::new(
+            encapped[30],
+            encapped[31],
+            encapped[32],
+            encapped[33],
+        );
+        let observed_port = u16::from_be_bytes([encapped[38], encapped[39]]);
+        let mut plain = vec![0u8; 2048];
+        let dec = resp_engine
+            .try_decap(&encapped[46..], &mut plain)
+            .expect("peer must authenticate encapped v4 record");
+        assert_eq!(&plain[..dec.len], &inner_v4[14..]);
+
+        // Peer encrypts an inner reply (10.123.0.9 -> 10.123.0.1) and sends it
+        // back to `(observed_src, observed_port)` — the address it saw on the wire.
+        let mut reply_inner = vec![0u8; 28];
+        reply_inner[0] = 0x45;
+        reply_inner[2..4].copy_from_slice(&28u16.to_be_bytes());
+        reply_inner[8] = 64;
+        reply_inner[9] = PROTO_UDP;
+        reply_inner[12..16].copy_from_slice(&[10, 123, 0, 9]);
+        reply_inner[16..20].copy_from_slice(&[10, 123, 0, 1]);
+        reply_inner[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let mut reply_wg = vec![0u8; 256];
+        let reply_enc = resp_engine
+            .try_encap(&init_pub, &reply_inner, &mut reply_wg)
+            .expect("peer encap v4 reply");
+
+        let udp_len = (8 + reply_enc.len) as u16;
+        let ip_len = 20 + udp_len;
+        let mut reply_frame = vec![0u8; 14 + ip_len as usize];
+        reply_frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        write_ipv4_tunnel_header(
+            &mut reply_frame[14..34],
+            std::net::Ipv4Addr::new(203, 0, 113, 7),
+            observed_src,
+            PROTO_UDP,
+            0,
+            64,
+            ip_len,
+            false,
+        )
+        .unwrap();
+        write_udp_header(&mut reply_frame[34..42], 51820, observed_port, udp_len, 0).unwrap();
+        reply_frame[42..].copy_from_slice(&reply_wg[..reply_enc.len]);
+
+        let rx_meta = UserspaceDpMeta {
+            ingress_ifindex: 12,
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            l3_offset: 14,
+            l4_offset: 34,
+            payload_offset: 42,
+            pkt_len: reply_frame.len() as u16,
+            ..Default::default()
+        };
+        let decapped = crate::afxdp::wg::decap::try_wg_decap_from_frame(
+            &reply_frame,
+            rx_meta,
+            &state,
+            &scratch,
+        )
+        .expect(
+            "#19237: worker decap MUST accept peer reply addressed to observed outer src (secondary WAN IP)",
+        );
+        assert_eq!(&decapped.frame[14..14 + reply_inner.len()], &reply_inner[..]);
+    }
+
+    // --- IPv6 symmetry ---
+    {
+        let mut snap = wg_outer_mtu_snapshot();
+        snap.interfaces[0]
+            .addresses
+            .push(crate::InterfaceAddressSnapshot {
+                family: "inet6".to_string(),
+                address: "2001:559:8585:80::8/64".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        snap.interfaces[0]
+            .addresses
+            .push(crate::InterfaceAddressSnapshot {
+                family: "inet6".to_string(),
+                address: "2001:559:8585:80::99/64".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        snap.interfaces[1]
+            .addresses
+            .push(crate::InterfaceAddressSnapshot {
+                family: "inet6".to_string(),
+                address: "fd00:dead::1/64".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        snap.routes.push(crate::RouteSnapshot {
+            reject: false,
+            cluster_terminal: false,
+            table: "inet6.0".to_string(),
+            family: "inet6".to_string(),
+            destination: "2001:db8:113::/48".to_string(),
+            next_hop_weights: vec![],
+            next_hops: vec!["2001:559:8585:80::1@reth0.80".to_string()],
+            discard: false,
+            next_table: String::new(),
+            preference: 0,
+            rule_priority: 0,
+            mtu: 0,
+            next_table_route: false,
+        });
+        snap.tunnel_endpoints[0].outer_family = "inet6".to_string();
+        snap.tunnel_endpoints[0].transport_table = "inet6.0".to_string();
+        snap.tunnel_endpoints[0].source = "2001:559:8585:80::99".to_string();
+        snap.tunnel_endpoints[0].destination = "2001:db8:113::7".to_string();
+        snap.tunnel_endpoints[0].wg_peers[0].wg_allowed_ips = vec!["fd00:123::/64".to_string()];
+        snap.tunnel_endpoints[0].wg_peers[0].wg_endpoint = "[2001:db8:113::7]:51820".to_string();
+
+        let mut state = build_forwarding_state(&snap);
+        install_v6_peer_next_hop_neighbor(&mut state);
+        let peer_ep: std::net::SocketAddr = "[2001:db8:113::7]:51820".parse().unwrap();
+        let (init_engine, resp_engine, init_pub, resp_pub) =
+            crate::afxdp::wg::tests::established_pair(
+                vec!["fd00:123::/64".parse().unwrap()],
+                vec!["::/0".parse().unwrap()],
+            );
+        init_engine.adopt_live_endpoint(&resp_pub, peer_ep);
+        state.wg_engines.insert(1, Arc::new(init_engine));
+
+        let inner_v6 = inner_v6_frame();
+        let (encapped, _) = wg_encap_frame(
+            &inner_v6,
+            inner_v6_meta(),
+            &wg_encap_decision(),
+            &state,
+            None,
+        )
+        .expect("v6 wg_encap_frame must build");
+        // eth(18) + IPv6(40) + UDP(8)
+        let observed_src = std::net::Ipv6Addr::from(
+            <[u8; 16]>::try_from(&encapped[26..42]).unwrap(),
+        );
+        let observed_port = u16::from_be_bytes([encapped[58], encapped[59]]);
+        let mut plain = vec![0u8; 2048];
+        let dec = resp_engine
+            .try_decap(&encapped[66..], &mut plain)
+            .expect("peer must authenticate encapped v6 record");
+        assert_eq!(&plain[..dec.len], &inner_v6[14..]);
+
+        let mut reply_inner = vec![0u8; 48];
+        reply_inner[0] = 0x60;
+        reply_inner[4..6].copy_from_slice(&8u16.to_be_bytes());
+        reply_inner[6] = PROTO_UDP;
+        reply_inner[7] = 64;
+        let peer_in: std::net::Ipv6Addr = "fd00:123::9".parse().unwrap();
+        let fw_in: std::net::Ipv6Addr = "fd00:dead::1".parse().unwrap();
+        reply_inner[8..24].copy_from_slice(&peer_in.octets());
+        reply_inner[24..40].copy_from_slice(&fw_in.octets());
+        reply_inner[44..46].copy_from_slice(&8u16.to_be_bytes());
+        let mut reply_wg = vec![0u8; 256];
+        let reply_enc = resp_engine
+            .try_encap(&init_pub, &reply_inner, &mut reply_wg)
+            .expect("peer encap v6 reply");
+
+        let udp_len = (8 + reply_enc.len) as u16;
+        let mut reply_frame = vec![0u8; 14 + 40 + udp_len as usize];
+        reply_frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let peer_v6: std::net::Ipv6Addr = "2001:db8:113::7".parse().unwrap();
+        write_ipv6_header(
+            &mut reply_frame[14..54],
+            peer_v6,
+            observed_src,
+            PROTO_UDP,
+            0,
+            0,
+            64,
+            udp_len,
+        )
+        .unwrap();
+        write_udp_header(&mut reply_frame[54..62], 51820, observed_port, udp_len, 0).unwrap();
+        reply_frame[62..].copy_from_slice(&reply_wg[..reply_enc.len]);
+        let csum = udp6_checksum_optimized(peer_v6, observed_src, &reply_frame[54..]);
+        reply_frame[54 + 6..54 + 8].copy_from_slice(&csum.to_be_bytes());
+
+        let rx_meta = UserspaceDpMeta {
+            ingress_ifindex: 12,
+            addr_family: libc::AF_INET6 as u8,
+            protocol: PROTO_UDP,
+            l3_offset: 14,
+            l4_offset: 54,
+            payload_offset: 62,
+            pkt_len: reply_frame.len() as u16,
+            ..Default::default()
+        };
+        let decapped = crate::afxdp::wg::decap::try_wg_decap_from_frame(
+            &reply_frame,
+            rx_meta,
+            &state,
+            &scratch,
+        )
+        .expect(
+            "#19237: worker decap MUST accept peer v6 reply addressed to observed outer src (secondary WAN IPv6)",
+        );
+        assert_eq!(&decapped.frame[14..14 + reply_inner.len()], &reply_inner[..]);
+    }
+}
+
+/// #19237 Fold 1 fail-on-revert: IPv4-mapped (`::ffff:172.16.80.99`) and
+/// IPv4-compatible (`::172.16.80.99`) IPv6 `endpoint.source` values MUST be
+/// treated identically as unspecified/wildcard across `forwarding_build`,
+/// `wg_encap_frame`, and `wg/decap.rs` (`try_wg_decap_from_frame` +
+/// `is_configured_wg_listener_destination`).
+///
+/// FAIL-ON-REVERT: if `wg/decap.rs` reads raw `endpoint.source` instead of
+/// `canonical_wg_outer_source(endpoint.source)`, a direct `TunnelEndpoint`
+/// carrying `::ffff:172.16.80.99` or `::172.16.80.99` causes `wg_encap_frame`
+/// to fall back to `egress.primary_v6` (`2001:559:8585:80::8`) while
+/// `try_wg_decap_from_frame` treats `endpoint.source` as a specific IPv6
+/// address (`!= 2001:559:8585:80::8`) and silently drops the IPv6 reply.
+#[test]
+fn wg_mapped_and_compat_v6_source_matches_encap_and_decap_19237() {
+    let scratch = crate::afxdp::wg::WgWorkerScratch::new(2048);
+    let primary_v6: std::net::Ipv6Addr = "2001:559:8585:80::8".parse().unwrap();
+    let peer_v6: std::net::Ipv6Addr = "2001:db8:113::7".parse().unwrap();
+    let peer_ep_v6: std::net::SocketAddr = "[2001:db8:113::7]:51820".parse().unwrap();
+
+    for raw_source in ["::ffff:172.16.80.99", "::172.16.80.99"] {
+        let mut snap = wg_outer_mtu_snapshot();
+        snap.interfaces[0]
+            .addresses
+            .push(crate::InterfaceAddressSnapshot {
+                family: "inet".to_string(),
+                address: "172.16.80.99/24".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        snap.interfaces[0]
+            .addresses
+            .push(crate::InterfaceAddressSnapshot {
+                family: "inet6".to_string(),
+                address: "2001:559:8585:80::8/64".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        snap.interfaces[1]
+            .addresses
+            .push(crate::InterfaceAddressSnapshot {
+                family: "inet6".to_string(),
+                address: "fd00:dead::1/64".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        snap.routes.push(crate::RouteSnapshot {
+            reject: false,
+            cluster_terminal: false,
+            table: "inet6.0".to_string(),
+            family: "inet6".to_string(),
+            destination: "2001:db8:113::/48".to_string(),
+            next_hop_weights: vec![],
+            next_hops: vec!["2001:559:8585:80::1@reth0.80".to_string()],
+            discard: false,
+            next_table: String::new(),
+            preference: 0,
+            rule_priority: 0,
+            mtu: 0,
+            next_table_route: false,
+        });
+        snap.tunnel_endpoints[0].outer_family = "inet6".to_string();
+        snap.tunnel_endpoints[0].transport_table = "inet6.0".to_string();
+        snap.tunnel_endpoints[0].source = raw_source.to_string();
+        snap.tunnel_endpoints[0].destination = "2001:db8:113::7".to_string();
+        snap.tunnel_endpoints[0].wg_peers[0].wg_allowed_ips = vec!["fd00:123::/64".to_string()];
+        snap.tunnel_endpoints[0].wg_peers[0].wg_endpoint = "[2001:db8:113::7]:51820".to_string();
+
+        let mut state = build_forwarding_state(&snap);
+        assert!(
+            state.tunnel_endpoints.get(&1).unwrap().source.is_unspecified(),
+            "forwarding_build must normalize {raw_source} to unspecified"
+        );
+        install_v6_peer_next_hop_neighbor(&mut state);
+        let (init_engine, resp_engine, init_pub, resp_pub) =
+            crate::afxdp::wg::tests::established_pair(
+                vec!["fd00:123::/64".parse().unwrap()],
+                vec!["::/0".parse().unwrap()],
+            );
+        init_engine.adopt_live_endpoint(&resp_pub, peer_ep_v6);
+        state.wg_engines.insert(1, Arc::new(init_engine));
+
+        // Also test direct raw `TunnelEndpoint.source` (bypassing forwarding_build)
+        // to prove encap and decap BOTH go through `canonical_wg_outer_source`.
+        let raw_ip: IpAddr = raw_source.parse().unwrap();
+        state.tunnel_endpoints.get_mut(&1).unwrap().source = raw_ip;
+
+        assert!(
+            crate::afxdp::wg::decap::is_configured_wg_listener_destination(
+                51820,
+                IpAddr::V6(primary_v6),
+                &state,
+            ),
+            "{raw_source}: decap listener check must treat mapped/compat source as wildcard"
+        );
+
+        let inner_v6 = inner_v6_frame();
+        let (encapped, _) = wg_encap_frame(
+            &inner_v6,
+            inner_v6_meta(),
+            &wg_encap_decision(),
+            &state,
+            None,
+        )
+        .expect("v6 wg_encap_frame must fall back to egress.primary_v6 for mapped/compat source");
+        let observed_src =
+            std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&encapped[26..42]).unwrap());
+        assert_eq!(
+            observed_src, primary_v6,
+            "{raw_source}: encap must fall back to egress.primary_v6"
+        );
+        let observed_port = u16::from_be_bytes([encapped[58], encapped[59]]);
+
+        let mut reply_inner = vec![0u8; 48];
+        reply_inner[0] = 0x60;
+        reply_inner[4..6].copy_from_slice(&8u16.to_be_bytes());
+        reply_inner[6] = PROTO_UDP;
+        reply_inner[7] = 64;
+        let peer_in: std::net::Ipv6Addr = "fd00:123::9".parse().unwrap();
+        let fw_in: std::net::Ipv6Addr = "fd00:dead::1".parse().unwrap();
+        reply_inner[8..24].copy_from_slice(&peer_in.octets());
+        reply_inner[24..40].copy_from_slice(&fw_in.octets());
+        reply_inner[44..46].copy_from_slice(&8u16.to_be_bytes());
+        let mut reply_wg = vec![0u8; 256];
+        let reply_enc = resp_engine
+            .try_encap(&init_pub, &reply_inner, &mut reply_wg)
+            .expect("peer encap v6 reply");
+
+        let udp_len = (8 + reply_enc.len) as u16;
+        let mut reply_frame = vec![0u8; 14 + 40 + udp_len as usize];
+        reply_frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        write_ipv6_header(
+            &mut reply_frame[14..54],
+            peer_v6,
+            observed_src,
+            PROTO_UDP,
+            0,
+            0,
+            64,
+            udp_len,
+        )
+        .unwrap();
+        write_udp_header(&mut reply_frame[54..62], 51820, observed_port, udp_len, 0).unwrap();
+        reply_frame[62..].copy_from_slice(&reply_wg[..reply_enc.len]);
+        let csum = udp6_checksum_optimized(peer_v6, observed_src, &reply_frame[54..]);
+        reply_frame[54 + 6..54 + 8].copy_from_slice(&csum.to_be_bytes());
+
+        let rx_meta = UserspaceDpMeta {
+            ingress_ifindex: 12,
+            addr_family: libc::AF_INET6 as u8,
+            protocol: PROTO_UDP,
+            l3_offset: 14,
+            l4_offset: 54,
+            payload_offset: 62,
+            pkt_len: reply_frame.len() as u16,
+            ..Default::default()
+        };
+        let decapped = crate::afxdp::wg::decap::try_wg_decap_from_frame(
+            &reply_frame,
+            rx_meta,
+            &state,
+            &scratch,
+        )
+        .unwrap_or_else(|| {
+            panic!("{raw_source}: worker decap MUST agree with encap and accept v6 reply to primary_v6")
+        });
+        assert_eq!(&decapped.frame[14..14 + reply_inner.len()], &reply_inner[..]);
+    }
+}

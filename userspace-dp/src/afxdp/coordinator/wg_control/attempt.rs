@@ -6,7 +6,7 @@
 use super::super::*;
 use super::sock::wg_send_to;
 use crate::afxdp::wg::counters::WgCounters;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 /// #1888 S5 handshake attempt window (thread-local state machine).
 /// While active, initiations retry every REKEY_TIMEOUT (5s) BYPASSING
@@ -49,6 +49,7 @@ pub(super) fn start_attempt(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     peer_pubkey: &[u8; 32],
     endpoint: SocketAddr,
     trigger: AttemptTrigger,
@@ -73,6 +74,7 @@ pub(super) fn start_attempt(
         engine,
         socket,
         socket_is_v6,
+        outer_source,
         peer_pubkey,
         endpoint,
         encap_buf,
@@ -94,6 +96,7 @@ pub(super) fn drive_attempt_machine(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     peer_pubkey: &[u8; 32],
     effective_endpoint: Option<SocketAddr>,
     actions: &crate::afxdp::wg::timers::TimerActions,
@@ -167,6 +170,7 @@ pub(super) fn drive_attempt_machine(
                     engine,
                     socket,
                     socket_is_v6,
+                    outer_source,
                     peer_pubkey,
                     ep,
                     encap_buf,
@@ -207,6 +211,7 @@ pub(super) fn drive_attempt_machine(
             engine,
             socket,
             socket_is_v6,
+            outer_source,
             peer_pubkey,
             ep,
             trigger,
@@ -229,6 +234,7 @@ pub(super) fn send_keepalive(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     peer_pubkey: &[u8; 32],
     endpoint: SocketAddr,
     kind: crate::afxdp::wg::timers::KeepaliveKind,
@@ -245,6 +251,7 @@ pub(super) fn send_keepalive(
                 socket_is_v6,
                 &encap_buf[..outcome.len],
                 endpoint,
+                outer_source,
                 None,
             ) {
                 Ok(_) => {
@@ -301,6 +308,7 @@ pub(super) fn drive_initiation(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
     peer_pubkey: &[u8; 32],
     endpoint: SocketAddr,
     out: &mut [u8],
@@ -313,7 +321,7 @@ pub(super) fn drive_initiation(
     // completions flat is the #1736 EINVAL fingerprint.
     if let Ok(_local_index) = engine.create_initiation(peer_pubkey, out) {
         let len = crate::afxdp::wg::WG_MSG_INIT_LEN;
-        match wg_send_to(socket, socket_is_v6, &out[..len], endpoint, None) {
+        match wg_send_to(socket, socket_is_v6, &out[..len], endpoint, outer_source, None) {
             Ok(_) => {
                 // #1888 S5: a handshake initiation on the wire is an
                 // authenticated SEND — clears the T6 arm, paces T8.

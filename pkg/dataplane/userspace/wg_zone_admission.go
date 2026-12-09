@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 
 	"github.com/cilium/ebpf"
 	"github.com/psaab/xpf/pkg/config"
@@ -70,6 +71,26 @@ func addUserspaceWGIngressZone(dst map[userspaceWGIngressZoneKey]uint32, key use
 	} else if prior != zoneID {
 		dst[key] = 0
 	}
+}
+
+// ipv6AddrIsV4MappedOrCompat mirrors Rust's
+// `afxdp::frame::ipv6_addr_is_v4_mapped_or_compat` (#10686/#19237): returns true
+// for IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`) IPv6
+// addresses while excluding `::` (unspecified) and `::1` (loopback).
+func ipv6AddrIsV4MappedOrCompat(addr netip.Addr) bool {
+	if !addr.Is6() || addr.IsUnspecified() || addr.IsLoopback() {
+		return false
+	}
+	if addr.Is4In6() {
+		return true
+	}
+	b := addr.As16()
+	for i := 0; i < 12; i++ {
+		if b[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func buildUserspaceWGZoneMaps(snapshot *ConfigSnapshot) (userspaceWGZoneMaps, error) {
@@ -189,9 +210,20 @@ func buildUserspaceWGZoneMaps(snapshot *ConfigSnapshot) (userspaceWGZoneMaps, er
 	}
 	// TunnelEndpoint.Zone is the logical tunnel's inner-policy zone, not the
 	// underlay zone receiving its UDP listener. Attribute the listener through
-	// its local Source address, then admit that port only for destinations
-	// uniquely owned by the same underlay zone.
-	portsByZone := make(map[uint32]map[uint16]struct{})
+	// its local Source address, then admit that port for:
+	//   - the exact configured Source address in its own address family (#19237:
+	//     matching worker decap's `endpoint.source == dst_ip` contract so a
+	//     secondary/loopback source never falsely claims type-4 traffic on the
+	//     egress primary), and
+	//   - uniquely zone-owned addresses of the opposite family (preserving
+	//     dual-stack cross-family fallback, #10686/#15123).
+	type zonePortScope struct {
+		exactV4 map[userspaceWGAddressKey]struct{}
+		exactV6 map[userspaceWGAddressKey]struct{}
+		anyV4   bool
+		anyV6   bool
+	}
+	scopesByZone := make(map[uint32]map[uint16]*zonePortScope)
 	for _, endpoint := range snapshot.TunnelEndpoints {
 		if endpoint.Mode != "wireguard" || endpoint.WgListenPort == 0 || zoneID(endpoint.Zone) == 0 {
 			continue
@@ -199,17 +231,20 @@ func buildUserspaceWGZoneMaps(snapshot *ConfigSnapshot) (userspaceWGZoneMaps, er
 		if _, selected := selectedPorts[endpoint.WgListenPort]; !selected {
 			continue
 		}
-		sourceIP := net.ParseIP(endpoint.Source)
-		if sourceIP == nil {
+		sourceAddr, parseErr := netip.ParseAddr(endpoint.Source)
+		if parseErr != nil || !sourceAddr.IsValid() || sourceAddr.Zone() != "" ||
+			sourceAddr.IsUnspecified() || ipv6AddrIsV4MappedOrCompat(sourceAddr) {
 			continue
 		}
 		source := userspaceWGAddressKey{}
-		if v4 := sourceIP.To4(); v4 != nil {
+		if sourceAddr.Is4() {
 			source.AddrFamily = 2
-			copy(source.Addr[:4], v4)
-		} else if v6 := sourceIP.To16(); v6 != nil {
+			v4 := sourceAddr.As4()
+			copy(source.Addr[:4], v4[:])
+		} else if sourceAddr.Is6() {
 			source.AddrFamily = 10
-			copy(source.Addr[:], v6)
+			v6 := sourceAddr.As16()
+			copy(source.Addr[:], v6[:])
 		} else {
 			continue
 		}
@@ -217,16 +252,44 @@ func buildUserspaceWGZoneMaps(snapshot *ConfigSnapshot) (userspaceWGZoneMaps, er
 		if !exists || !sourceOwner.seen || sourceOwner.ambiguous || sourceOwner.zoneID == 0 {
 			continue
 		}
-		if portsByZone[sourceOwner.zoneID] == nil {
-			portsByZone[sourceOwner.zoneID] = make(map[uint16]struct{})
+		if scopesByZone[sourceOwner.zoneID] == nil {
+			scopesByZone[sourceOwner.zoneID] = make(map[uint16]*zonePortScope)
 		}
-		portsByZone[sourceOwner.zoneID][endpoint.WgListenPort] = struct{}{}
+		scope := scopesByZone[sourceOwner.zoneID][endpoint.WgListenPort]
+		if scope == nil {
+			scope = &zonePortScope{}
+			scopesByZone[sourceOwner.zoneID][endpoint.WgListenPort] = scope
+		}
+		if source.AddrFamily == 2 {
+			if scope.exactV4 == nil {
+				scope.exactV4 = make(map[userspaceWGAddressKey]struct{})
+			}
+			scope.exactV4[source] = struct{}{}
+			scope.anyV6 = true
+		} else {
+			if scope.exactV6 == nil {
+				scope.exactV6 = make(map[userspaceWGAddressKey]struct{})
+			}
+			scope.exactV6[source] = struct{}{}
+			scope.anyV4 = true
+		}
 	}
 	for address, owner := range owners {
 		if !owner.seen || owner.ambiguous || owner.zoneID == 0 {
 			continue
 		}
-		for port := range portsByZone[owner.zoneID] {
+		for port, scope := range scopesByZone[owner.zoneID] {
+			admitted := false
+			if address.AddrFamily == 2 {
+				_, exact := scope.exactV4[address]
+				admitted = exact || scope.anyV4
+			} else if address.AddrFamily == 10 {
+				_, exact := scope.exactV6[address]
+				admitted = exact || scope.anyV6
+			}
+			if !admitted {
+				continue
+			}
 			key := userspaceWGAdmissionKey{
 				ZoneID: owner.zoneID, Port: port, AddrFamily: address.AddrFamily,
 				Pad: address.Pad, Addr: address.Addr, Reserved: [2]byte{},

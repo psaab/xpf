@@ -46,7 +46,7 @@ fn wg_send_to_delivers_resolved_v4_on_dual_stack_socket_15101() {
     }
     let target: SocketAddr = format!("127.0.0.1:{rx_port}").parse().unwrap();
     assert!(!target.is_ipv6(), "the resolver stores the canonical V4 form");
-    wg_send_to(&tx, tx_is_v6, b"wg-15101", target, None)
+    wg_send_to(&tx, tx_is_v6, b"wg-15101", target, None, None)
         .expect("dual-stack send to the resolved A record must succeed");
     rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut buf = [0u8; 16];
@@ -73,7 +73,7 @@ fn wg_send_to_maps_v4_target_on_v6_socket() {
     let (tx, tx_is_v6) = bind_wg_socket(0).expect("bind tx");
     // The plain V4 loopback target — the failing live shape.
     let target: SocketAddr = format!("127.0.0.1:{rx_port}").parse().unwrap();
-    wg_send_to(&tx, tx_is_v6, b"wg-test", target, None).expect("mapped v4 send must succeed");
+    wg_send_to(&tx, tx_is_v6, b"wg-test", target, None, None).expect("mapped v4 send must succeed");
     rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut buf = [0u8; 16];
     let (n, _) = rx.recv_from(&mut buf).expect("datagram must arrive");
@@ -92,7 +92,7 @@ fn wg_send_to_native_v4_socket_roundtrip() {
     let rx_port = rx.local_addr().unwrap().port();
     let tx = UdpSocket::bind("127.0.0.1:0").expect("bind v4 tx");
     let target: SocketAddr = format!("127.0.0.1:{rx_port}").parse().unwrap();
-    wg_send_to(&tx, false, b"wg-v4", target, None).expect("native v4 send");
+    wg_send_to(&tx, false, b"wg-v4", target, None, None).expect("native v4 send");
     rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut buf = [0u8; 16];
     let (n, _) = rx.recv_from(&mut buf).expect("datagram must arrive");
@@ -264,6 +264,7 @@ fn spawn_poll_loop(
             &engine,
             &socket,
             false,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             // #5291: no per-peer overrides in the idle poll-loop tests —
@@ -387,6 +388,7 @@ fn worker_local_delivery_reaches_wg_tun_10409() {
             &engine,
             &socket,
             false,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -468,6 +470,7 @@ fn wg_local_delivery_publication_tracks_live_entry_10409() {
                 kernel_transport: crate::afxdp::types::WgKernelTransport::Deliver,
                 peer_config: Vec::new(),
                 endpoint_hosts: Vec::new(),
+                outer_source: None,
                 preferred_v6: None,
             }),
             last_spawn_attempt_ns: 0,
@@ -601,6 +604,7 @@ fn wg_tun_origin_egress_uses_per_peer_outer_mtu_5291() {
             &engine,
             &socket,
             false,
+            None,
             tun,
             outer_mtu,
             &per_peer,
@@ -682,6 +686,7 @@ fn attempt_give_up_ignores_same_pass_stale_actions() {
         &engine,
         &socket,
         false,
+        None,
         &pk,
         Some(ep),
         &stale_actions,
@@ -772,6 +777,7 @@ fn giveup_paces_keepalive_no_session_by_one_interval() {
         &engine,
         &socket,
         false,
+        None,
         &pk,
         Some(ep),
         &idle_actions,
@@ -939,7 +945,7 @@ fn encap_and_send_full_mtu_v6_inner_sends_capped_16499() {
     let exceptions = std::sync::Arc::new(Mutex::new(ExceptionEventRing::new()));
     let mut out = vec![0u8; 4096];
     let outcome = encap_and_send(
-        &init_engine, &tx, tx_is_v6, &resp_pub, target, &inner, &mut out, 1500, "wg0", &exceptions,
+        &init_engine, &tx, tx_is_v6, None, &resp_pub, target, &inner, &mut out, 1500, "wg0", &exceptions,
     );
     assert!(matches!(outcome, EncapOutcome::Sent), "full-budget v6 inner must Sent (#16499)");
     let mut buf = [0u8; 4096];
@@ -1236,6 +1242,7 @@ fn host_encap_copies_inner_ds_onto_the_outer_7758() {
         &init_engine,
         &tx,
         tx_is_v6,
+        None,
         &resp_pub,
         target,
         &inner,
@@ -1290,6 +1297,7 @@ fn keepalives_are_not_marked_7758() {
         &init_engine,
         &tx,
         tx_is_v6,
+        None,
         &resp_pub,
         target,
         crate::afxdp::wg::timers::KeepaliveKind::Passive,
@@ -1348,6 +1356,7 @@ fn observe_one_record_9521(
             &engine_t,
             &socket,
             outer_v6,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -1555,6 +1564,7 @@ fn observe_one_record_9594(
             &engine_t,
             &socket,
             outer_v6,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -1721,6 +1731,7 @@ fn observe_one_record_forwarded_10597(
             &engine_t,
             &socket,
             outer_v6,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -2203,6 +2214,7 @@ fn wg_tun_burst_publishes_pair_on_sent_10038() {
             &engine,
             &socket,
             false,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -2384,6 +2396,7 @@ fn wg_tun_burst_skips_publish_without_session_10038() {
             &engine_t,
             &socket,
             false,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -2515,6 +2528,7 @@ fn wg_tun_burst_nonlocal_src_encaps_without_publish_10038() {
             &engine,
             &socket,
             false,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -2635,6 +2649,7 @@ fn wg_tun_burst_response_shaped_skips_create_10038() {
             &engine,
             &socket,
             false,
+            None,
             tun,
             WG_DEFAULT_OUTER_MTU,
             &std::collections::HashMap::new(),
@@ -2895,9 +2910,11 @@ fn failed_response_send_is_not_a_responder_completion_13665() {
         &resp,
         &dead,
         false,
+        None,
         &mut tun,
         &msg1,
         v6_from,
+        None,
         None,
         &mut decap_buf,
         &mut response_buf,
@@ -2948,7 +2965,7 @@ fn failed_initiation_send_retains_pending_13665() {
     let mut out = vec![0u8; 2048];
     let v6_ep: SocketAddr = "[::1]:51820".parse().unwrap();
     let hs_err_before = init.counters().hs_send_errors.load(Ordering::Relaxed);
-    super::attempt::drive_initiation(&init, &socket, false, &resp_pub, v6_ep, &mut out, "wg-test-13665", &exceptions);
+    super::attempt::drive_initiation(&init, &socket, false, None, &resp_pub, v6_ep, &mut out, "wg-test-13665", &exceptions);
     assert!(
         init.counters().hs_send_errors.load(Ordering::Relaxed) > hs_err_before,
         "failed send must be counted"
@@ -2961,7 +2978,7 @@ fn failed_initiation_send_retains_pending_13665() {
     // Success parity: a deliverable initiation keeps its reservation.
     let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
     let ep = rx.local_addr().unwrap();
-    super::attempt::drive_initiation(&init, &socket, false, &resp_pub, ep, &mut out, "wg-test-13665", &exceptions);
+    super::attempt::drive_initiation(&init, &socket, false, None, &resp_pub, ep, &mut out, "wg-test-13665", &exceptions);
     assert_eq!(init.pending_count(), 1, "sent msg1 must keep its pending reservation");
 }
 
@@ -3020,9 +3037,11 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
         &resp,
         &socket,
         false,
+        None,
         &mut tun,
         &wire[..enc1.len],
         from,
+        None,
         None,
         &mut decap_buf,
         &mut response_buf,
@@ -3073,9 +3092,11 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
         &resp,
         &socket,
         false,
+        None,
         &mut tun,
         &wire[..enc2.len],
         from,
+        None,
         None,
         &mut decap_buf,
         &mut response_buf,
@@ -3112,9 +3133,11 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
         &resp,
         &socket,
         false,
+        None,
         &mut tun,
         &wire[..enc3.len],
         from,
+        None,
         None,
         &mut decap_buf,
         &mut response_buf,
@@ -3140,6 +3163,611 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
         WG_UNCOVERED_QUEUE_FULL_TOTAL.load(Ordering::Relaxed) - full_before,
         0,
         "Refused::Closed must NOT count WG_UNCOVERED_QUEUE_FULL_TOTAL"
+    );
+}
+
+/// #19237: helper to walk a `populate_send_cmsg`-built control buffer and
+/// return `(level, type, payload_bytes)` tuples so tests assert exact cmsg
+/// encoding for every `(target_family, outer_source, outer_tos)` combination.
+fn decode_send_cmsgs_19237(cbuf: &mut CmsgBuf, controllen: usize) -> Vec<(i32, i32, Vec<u8>)> {
+    let mut out = Vec::new();
+    if controllen == 0 {
+        return out;
+    }
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_control = cbuf.0.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = controllen as _;
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let level = (*cmsg).cmsg_level;
+            let ctype = (*cmsg).cmsg_type;
+            let data = libc::CMSG_DATA(cmsg);
+            let data_off = data as usize - cmsg as usize;
+            let payload_len = ((*cmsg).cmsg_len as usize).saturating_sub(data_off);
+            let slice = std::slice::from_raw_parts(data, payload_len);
+            out.push((level, ctype, slice.to_vec()));
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    out
+}
+
+/// #19237 fail-on-revert (cmsg codec): verify `populate_send_cmsg` encodes
+/// `IP_PKTINFO` / `IPV6_PKTINFO` (with `ifindex == 0`) alone and combined with
+/// `IP_TOS` / `IPV6_TCLASS`, respects v4-mapped IPv6 targets on dual-stack
+/// sockets, and omits `PKTINFO` for unspecified or cross-family sources.
+#[test]
+fn populate_send_cmsg_encodes_pktinfo_and_tos_variants_19237() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let v4_target: SocketAddr = "203.0.113.7:51820".parse().unwrap();
+    let v4_mapped_target: SocketAddr = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped()),
+        51820,
+    );
+    let v6_target: SocketAddr = "[2001:db8:113::7]:51820".parse().unwrap();
+    let src_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+    let src_v6 = IpAddr::V6("2001:db8:80::99".parse::<Ipv6Addr>().unwrap());
+
+    // 1. Neither source nor TOS -> 0 bytes (keeps plain send_to path).
+    let mut cbuf = CmsgBuf([0u8; 256]);
+    assert_eq!(populate_send_cmsg(&mut cbuf, v4_target, None, None).unwrap(), 0);
+    assert_eq!(
+        populate_send_cmsg(&mut cbuf, v4_target, Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), None)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        populate_send_cmsg(&mut cbuf, v6_target, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), None)
+            .unwrap(),
+        0
+    );
+
+    // 2. Native v4 target + v4 source (no TOS) -> single IP_PKTINFO cmsg.
+    let len = populate_send_cmsg(&mut cbuf, v4_target, Some(src_v4), None).unwrap();
+    let cmsgs = decode_send_cmsgs_19237(&mut cbuf, len);
+    assert_eq!(cmsgs.len(), 1);
+    assert_eq!((cmsgs[0].0, cmsgs[0].1), (libc::IPPROTO_IP, libc::IP_PKTINFO));
+    let info: libc::in_pktinfo =
+        unsafe { std::ptr::read_unaligned(cmsgs[0].2.as_ptr() as *const libc::in_pktinfo) };
+    assert_eq!(info.ipi_ifindex, 0, "ipi_ifindex must be 0 to preserve route/VRF scoping");
+    assert_eq!(
+        Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()),
+        Ipv4Addr::new(198, 51, 100, 99)
+    );
+    assert_eq!(info.ipi_addr.s_addr, 0);
+
+    // 3. v4-mapped dual-stack target + v4 source + TOS -> IP_PKTINFO + IP_TOS.
+    let len = populate_send_cmsg(&mut cbuf, v4_mapped_target, Some(src_v4), Some(0x2e)).unwrap();
+    let cmsgs = decode_send_cmsgs_19237(&mut cbuf, len);
+    assert_eq!(cmsgs.len(), 2);
+    assert_eq!((cmsgs[0].0, cmsgs[0].1), (libc::IPPROTO_IP, libc::IP_PKTINFO));
+    assert_eq!((cmsgs[1].0, cmsgs[1].1), (libc::IPPROTO_IP, libc::IP_TOS));
+    let tos_val =
+        unsafe { std::ptr::read_unaligned(cmsgs[1].2.as_ptr() as *const libc::c_int) };
+    assert_eq!(tos_val, 0x2e);
+
+    // 4. Native v6 target + v6 source + TCLASS -> IPV6_PKTINFO + IPV6_TCLASS.
+    let len = populate_send_cmsg(&mut cbuf, v6_target, Some(src_v6), Some(0xb8)).unwrap();
+    let cmsgs = decode_send_cmsgs_19237(&mut cbuf, len);
+    assert_eq!(cmsgs.len(), 2);
+    assert_eq!((cmsgs[0].0, cmsgs[0].1), (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO));
+    let info6: libc::in6_pktinfo =
+        unsafe { std::ptr::read_unaligned(cmsgs[0].2.as_ptr() as *const libc::in6_pktinfo) };
+    assert_eq!(info6.ipi6_ifindex, 0, "ipi6_ifindex must be 0 to preserve route/VRF scoping");
+    assert_eq!(
+        Ipv6Addr::from(info6.ipi6_addr.s6_addr),
+        "2001:db8:80::99".parse::<Ipv6Addr>().unwrap()
+    );
+    assert_eq!((cmsgs[1].0, cmsgs[1].1), (libc::IPPROTO_IPV6, libc::IPV6_TCLASS));
+    let tclass_val =
+        unsafe { std::ptr::read_unaligned(cmsgs[1].2.as_ptr() as *const libc::c_int) };
+    assert_eq!(tclass_val, 0xb8);
+
+    // 5. Cross-family: v4 source with v6 target -> NO PKTINFO (and TCLASS only if requested).
+    assert_eq!(populate_send_cmsg(&mut cbuf, v6_target, Some(src_v4), None).unwrap(), 0);
+    let len = populate_send_cmsg(&mut cbuf, v6_target, Some(src_v4), Some(0x2e)).unwrap();
+    let cmsgs = decode_send_cmsgs_19237(&mut cbuf, len);
+    assert_eq!(cmsgs.len(), 1);
+    assert_eq!((cmsgs[0].0, cmsgs[0].1), (libc::IPPROTO_IPV6, libc::IPV6_TCLASS));
+
+    // 6. Cross-family: v6 source with v4-mapped target -> NO PKTINFO (IP_TOS only if requested).
+    assert_eq!(populate_send_cmsg(&mut cbuf, v4_mapped_target, Some(src_v6), None).unwrap(), 0);
+    let len = populate_send_cmsg(&mut cbuf, v4_mapped_target, Some(src_v6), Some(0x2e)).unwrap();
+    let cmsgs = decode_send_cmsgs_19237(&mut cbuf, len);
+    assert_eq!(cmsgs.len(), 1);
+    assert_eq!((cmsgs[0].0, cmsgs[0].1), (libc::IPPROTO_IP, libc::IP_TOS));
+}
+
+/// #19237 fail-on-revert (live kernel socket proof): sending via `wg_send_to`
+/// on a wildcard dual-stack `[::]` socket AND a wildcard `0.0.0.0` socket with
+/// `outer_source = Some(127.0.0.2)` (non-primary loopback IP; kernel default
+/// toward `127.0.0.1` is `127.0.0.1`) MUST emit packets observed by the peer
+/// with source IP `127.0.0.2`, both without TOS (handshake/keepalive) and with
+/// `IP_TOS` (TUN-origin data), AND `wg_recvmsg` must report exact `local_dst`.
+#[test]
+fn wg_send_to_pins_non_primary_v4_source_on_dual_stack_and_v4_sockets_19237() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let (rx, rx_is_v6) = bind_wg_socket(0).expect("bind wildcard rx");
+    set_recv_tos_options(rx.as_raw_fd(), rx_is_v6);
+    sock::set_recv_pktinfo_options(rx.as_raw_fd(), rx_is_v6);
+    rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let rx_port = rx.local_addr().unwrap().port();
+
+    let non_primary = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let target_primary: SocketAddr = format!("127.0.0.1:{rx_port}").parse().unwrap();
+    let target_secondary: SocketAddr = format!("127.0.0.2:{rx_port}").parse().unwrap();
+
+    // Test both dual-stack AF_INET6 socket and native AF_INET wildcard socket.
+    let (tx_dual, dual_is_v6) = bind_wg_socket(0).expect("bind dual-stack tx");
+    let tx_v4 = UdpSocket::bind("0.0.0.0:0").expect("bind native v4 wildcard tx");
+    let senders: Vec<(&str, &UdpSocket, bool)> = vec![
+        ("dual_stack", &tx_dual, dual_is_v6),
+        ("native_v4", &tx_v4, false),
+    ];
+
+    let mut buf = [0u8; 64];
+    for (label, tx, is_v6) in senders {
+        // (a) Without TOS (handshake / keepalive path): src must be 127.0.0.2.
+        wg_send_to(tx, is_v6, b"wg-19237-hs", target_primary, Some(non_primary), None)
+            .unwrap_or_else(|e| panic!("{label}: send with IP_PKTINFO failed: {e}"));
+        let rec = wg_recvmsg(&rx, &mut buf).expect("recv pktinfo-only datagram");
+        assert_eq!(&buf[..rec.len], b"wg-19237-hs");
+        assert_eq!(
+            canonicalize_endpoint(rec.from).ip(),
+            non_primary,
+            "{label}: #19237 peer must observe configured non-primary source 127.0.0.2, not 127.0.0.1"
+        );
+        assert_eq!(
+            rec.local_dst,
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            "{label}: wg_recvmsg must capture local_dst = 127.0.0.1"
+        );
+
+        // (b) Combined IP_PKTINFO + IP_TOS (TUN-origin data path): BOTH source
+        // pin and ECN marking must arrive together on the wire.
+        let ds = (46u8 << 2) | 0x02; // EF + ECT(0)
+        wg_send_to(tx, is_v6, b"wg-19237-data", target_secondary, Some(non_primary), Some(ds))
+            .unwrap_or_else(|e| panic!("{label}: send with IP_PKTINFO+IP_TOS failed: {e}"));
+        let rec = wg_recvmsg(&rx, &mut buf).expect("recv pktinfo+tos datagram");
+        assert_eq!(&buf[..rec.len], b"wg-19237-data");
+        assert_eq!(
+            canonicalize_endpoint(rec.from).ip(),
+            non_primary,
+            "{label}: #19237 combined IP_PKTINFO+IP_TOS must preserve source pin 127.0.0.2"
+        );
+        assert_eq!(
+            rec.local_dst,
+            Some(non_primary),
+            "{label}: wg_recvmsg must capture local_dst = 127.0.0.2 when addressed to secondary IP"
+        );
+        assert_eq!(
+            rec.outer_ecn,
+            Some(0x02),
+            "{label}: combined IP_PKTINFO+IP_TOS must preserve outer ECN bits"
+        );
+    }
+}
+
+/// #19237 live kernel IPv6 proof: `wg_send_to` with `IPV6_PKTINFO` + `IPV6_TCLASS`
+/// round-trips cleanly on a dual-stack socket over `[::1]` and delivers both
+/// `local_dst == Some(::1)` and the outer ECN bits via `wg_recvmsg`.
+#[test]
+fn wg_send_to_pins_v6_source_with_tclass_roundtrip_19237() {
+    use std::net::{IpAddr, Ipv6Addr};
+
+    let (rx, rx_is_v6) = bind_wg_socket(0).expect("bind rx");
+    if !rx_is_v6 {
+        return;
+    }
+    let (tx, tx_is_v6) = bind_wg_socket(0).expect("bind tx");
+    if !tx_is_v6 {
+        return;
+    }
+    set_recv_tos_options(rx.as_raw_fd(), true);
+    sock::set_recv_pktinfo_options(rx.as_raw_fd(), true);
+    rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let rx_port = rx.local_addr().unwrap().port();
+    let target: SocketAddr = format!("[::1]:{rx_port}").parse().unwrap();
+    let src_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+    let ds = (46u8 << 2) | 0x01; // EF + ECT(1)
+    wg_send_to(&tx, true, b"wg-19237-v6", target, Some(src_v6), Some(ds))
+        .expect("v6 send with IPV6_PKTINFO+IPV6_TCLASS must succeed");
+    let mut buf = [0u8; 64];
+    let rec = wg_recvmsg(&rx, &mut buf).expect("recv v6 datagram");
+    assert_eq!(&buf[..rec.len], b"wg-19237-v6");
+    assert_eq!(rec.from.ip(), src_v6);
+    assert_eq!(rec.local_dst, Some(src_v6));
+    assert_eq!(rec.outer_ecn, Some(0x01));
+}
+
+/// #19237 fail-on-revert (control-socket inbound filter + all control emit
+/// sites):
+///   1. `wg_inbound_local_dst_matches` accepts exact same-family, cross-family,
+///      and unspecified sources, and rejects same-family mismatch (`Y != X`).
+///   2. `dispatch_inbound` refuses a valid msg1 arriving on a mismatched
+///      same-family `local_dst` (`127.0.0.1 != 127.0.0.2`), and when msg1
+///      arrives on `127.0.0.2`, emits msg2 pinned to `127.0.0.2`.
+///   3. `drive_initiation`, `send_keepalive`, and `encap_and_send` all emit
+///      from `127.0.0.2` on a wildcard dual-stack socket.
+#[test]
+fn wg_control_inbound_local_dst_filter_and_pinned_emit_19237() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let src_x = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let primary_y = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let cross_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+    assert!(wg_inbound_local_dst_matches(Some(src_x), Some(src_x)));
+    assert!(
+        !wg_inbound_local_dst_matches(Some(src_x), Some(primary_y)),
+        "same-family local_dst != configured outer_source must be rejected"
+    );
+    // #19237 Fold 1: defensive unmapping of IPv4-mapped IPv6 `local_dst`
+    // prevents a direct caller from misclassifying a same-family mismatch as
+    // cross-family.
+    let mapped_y = IpAddr::V6(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped());
+    let mapped_x = IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped());
+    assert!(
+        !wg_inbound_local_dst_matches(Some(src_x), Some(mapped_y)),
+        "v4-mapped local_dst != configured v4 outer_source must be rejected"
+    );
+    assert!(
+        wg_inbound_local_dst_matches(Some(src_x), Some(mapped_x)),
+        "v4-mapped local_dst == configured v4 outer_source must match"
+    );
+    assert!(
+        wg_inbound_local_dst_matches(Some(src_x), Some(cross_v6)),
+        "cross-family local_dst must stay admitted (dual-stack fallback)"
+    );
+    assert!(wg_inbound_local_dst_matches(None, Some(primary_y)));
+    assert!(wg_inbound_local_dst_matches(Some(src_x), None));
+
+    let allowed: Vec<ipnet::IpNet> = vec!["10.192.37.0/24".parse().unwrap()];
+    let (init_hs, resp_hs, init_pub_hs, resp_pub_hs) =
+        crate::afxdp::wg::tests::established_pair(allowed.clone(), allowed.clone());
+    let (fw_sock, fw_is_v6) = bind_wg_socket(0).expect("bind fw wildcard");
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+    peer_sock
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+    let (mut tun, _tun_peer) = tun_standin_pair_9521();
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let view = super::kernel_path::UncoveredKernelPathView;
+    let mut decap_buf = vec![0u8; 4096];
+    let mut response_buf = vec![0u8; 4096];
+
+    // Build a valid msg1 from init_hs -> resp_hs.
+    let mut msg1 = vec![0u8; crate::afxdp::wg::WG_MSG_INIT_LEN];
+    init_hs
+        .create_initiation(&resp_pub_hs, &mut msg1)
+        .expect("create msg1");
+
+    // (a) Arriving on wrong same-family IP (127.0.0.1 != 127.0.0.2): MUST be
+    // rejected as Unauthenticated with no msg2 emitted.
+    let rejected = dispatch_inbound(
+        &resp_hs,
+        &fw_sock,
+        fw_is_v6,
+        Some(src_x),
+        &mut tun,
+        &msg1,
+        peer_addr,
+        None,
+        Some(primary_y),
+        &mut decap_buf,
+        &mut response_buf,
+        "wg-19237",
+        &exceptions,
+        crate::afxdp::types::WgKernelTransport::Deliver,
+        None,
+        &view,
+        None,
+        1,
+        400,
+        false,
+        0,
+        0,
+    );
+    assert!(
+        !rejected.authenticated(),
+        "#19237: msg1 addressed to non-source primary Y must not authenticate or roam peer"
+    );
+    let mut rx_buf = [0u8; 256];
+    assert!(
+        peer_sock.recv_from(&mut rx_buf).is_err(),
+        "rejected msg1 must not emit a msg2 response"
+    );
+
+    // (b) Same valid msg1 arriving on configured source (127.0.0.2): MUST
+    // complete responder and send msg2 pinned to 127.0.0.2.
+    let accepted = dispatch_inbound(
+        &resp_hs,
+        &fw_sock,
+        fw_is_v6,
+        Some(src_x),
+        &mut tun,
+        &msg1,
+        peer_addr,
+        None,
+        Some(src_x),
+        &mut decap_buf,
+        &mut response_buf,
+        "wg-19237",
+        &exceptions,
+        crate::afxdp::types::WgKernelTransport::Deliver,
+        None,
+        &view,
+        None,
+        1,
+        400,
+        false,
+        0,
+        0,
+    );
+    assert_eq!(accepted.peer(), Some(init_pub_hs));
+    let (n, from) = peer_sock.recv_from(&mut rx_buf).expect("msg2 must arrive");
+    assert_eq!(n, crate::afxdp::wg::WG_MSG_RESPONSE_LEN);
+    assert_eq!(
+        from.ip(),
+        src_x,
+        "#19237: msg2 response must be sourced from configured tunnel source 127.0.0.2"
+    );
+
+    // (c) drive_initiation, send_keepalive, and encap_and_send all pin 127.0.0.2.
+    let (init_eng, _resp_eng, _ipk, rpk) =
+        crate::afxdp::wg::tests::established_pair(allowed.clone(), allowed);
+    let mut out = vec![0u8; 2048];
+    super::attempt::drive_initiation(
+        &init_eng,
+        &fw_sock,
+        fw_is_v6,
+        Some(src_x),
+        &rpk,
+        peer_addr,
+        &mut out,
+        "wg-19237",
+        &exceptions,
+    );
+    let (n, from) = peer_sock.recv_from(&mut rx_buf).expect("msg1 must arrive");
+    assert_eq!(n, crate::afxdp::wg::WG_MSG_INIT_LEN);
+    assert_eq!(from.ip(), src_x, "#19237: msg1 must be sourced from 127.0.0.2");
+
+    send_keepalive(
+        &init_eng,
+        &fw_sock,
+        fw_is_v6,
+        Some(src_x),
+        &rpk,
+        peer_addr,
+        crate::afxdp::wg::timers::KeepaliveKind::Passive,
+        1,
+        &mut out,
+        "wg-19237",
+        &exceptions,
+    );
+    let (_n, from) = peer_sock.recv_from(&mut rx_buf).expect("keepalive must arrive");
+    assert_eq!(from.ip(), src_x, "#19237: keepalive must be sourced from 127.0.0.2");
+
+    let mut inner = vec![0u8; 28];
+    inner[0] = 0x45;
+    inner[1] = (46u8 << 2) | 0x02;
+    inner[2..4].copy_from_slice(&28u16.to_be_bytes());
+    inner[8] = 64;
+    inner[9] = 17;
+    inner[12..16].copy_from_slice(&[10, 192, 37, 1]);
+    inner[16..20].copy_from_slice(&[10, 192, 37, 9]);
+    inner[24..26].copy_from_slice(&8u16.to_be_bytes());
+    let outcome = encap_and_send(
+        &init_eng,
+        &fw_sock,
+        fw_is_v6,
+        Some(src_x),
+        &rpk,
+        peer_addr,
+        &inner,
+        &mut out,
+        1500,
+        "wg-19237",
+        &exceptions,
+    );
+    assert!(matches!(outcome, EncapOutcome::Sent));
+    let (_n, from) = peer_sock.recv_from(&mut rx_buf).expect("tun-origin data must arrive");
+    assert_eq!(
+        from.ip(),
+        src_x,
+        "#19237: TUN-origin data must be sourced from configured tunnel source 127.0.0.2"
+    );
+}
+
+/// #19237 end-to-end control-loop proof: a real `run_wg_control_loop` bound on
+/// a wildcard dual-stack socket with `outer_source = Some(127.0.0.2)` drives
+/// BringUp msg1 -> peer msg2 to `127.0.0.2:port` -> post-msg2 keepalive ->
+/// TUN-origin data, and EVERY datagram the peer receives is sourced from
+/// `127.0.0.2` (never default `127.0.0.1`).
+#[test]
+fn wg_control_loop_end_to_end_pins_configured_source_19237() {
+    use std::io::Write;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let src_x = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let (fw_sock, fw_is_v6) = bind_wg_socket(0).expect("bind fw wildcard");
+    fw_sock.set_nonblocking(true).unwrap();
+    let fw_port = fw_sock.local_addr().unwrap().port();
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+    peer_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+
+    let (init_priv, init_pub) = crate::afxdp::wg::tests::keypair();
+    let (resp_priv, resp_pub) = crate::afxdp::wg::tests::keypair();
+    let init_engine = Arc::new(crate::afxdp::wg::WgEngine::new(
+        crate::afxdp::wg::WgEngineConfig {
+            local_private_key: init_priv.into(),
+            listen_port: fw_port,
+            peers: vec![crate::afxdp::wg::WgPeerConfig {
+                pubkey: resp_pub,
+                endpoint: Some(peer_addr),
+                endpoint_host: None,
+                persistent_keepalive: 0,
+                allowed_ips: vec!["10.192.37.0/24".parse().unwrap()],
+                preshared_key: [0u8; 32].into(),
+            }],
+        },
+    ));
+    let resp_engine = crate::afxdp::wg::WgEngine::new(crate::afxdp::wg::WgEngineConfig {
+        local_private_key: resp_priv.into(),
+        listen_port: peer_addr.port(),
+        peers: vec![crate::afxdp::wg::WgPeerConfig {
+            pubkey: init_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.192.37.0/24".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    });
+
+    let (tun, mut tun_test_end) = tun_standin_pair_9521();
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (engine_t, stop_t, exc_t) = (init_engine.clone(), stop.clone(), exceptions.clone());
+    let tun_origin = TunOriginLoopTestHandles::detached();
+    let handle = std::thread::spawn(move || {
+        run_wg_control_loop(
+            "wg-19237-e2e",
+            &engine_t,
+            &fw_sock,
+            fw_is_v6,
+            Some(src_x),
+            tun,
+            WG_DEFAULT_OUTER_MTU,
+            &std::collections::HashMap::new(),
+            None,
+            &exc_t,
+            &stop_t,
+            crate::afxdp::types::WgKernelTransport::Deliver,
+            1,
+            400,
+            &tun_origin.reader,
+            &tun_origin.ha,
+            &tun_origin.neighbors,
+            &tun_origin.shared,
+            &tun_origin.nat,
+            &tun_origin.forward_wire,
+            &tun_origin.indexes,
+        );
+    });
+
+    // 1. BringUp initiation arrives from 127.0.0.2:fw_port.
+    let mut buf = [0u8; 2048];
+    let (n, from_msg1) = peer_sock
+        .recv_from(&mut buf)
+        .expect("BringUp msg1 must arrive");
+    assert_eq!(buf[0], crate::afxdp::wg::WG_TYPE_INITIATION);
+    assert_eq!(
+        from_msg1.ip(),
+        src_x,
+        "#19237: BringUp msg1 must arrive from configured tunnel source 127.0.0.2"
+    );
+
+    // 2. Peer replies with msg2 to the observed `from_msg1` (127.0.0.2:fw_port).
+    let mut msg2 = vec![0u8; crate::afxdp::wg::WG_MSG_RESPONSE_LEN];
+    resp_engine
+        .consume_initiation_create_response(&buf[..n], &mut msg2)
+        .expect("peer consumes msg1");
+    peer_sock
+        .send_to(&msg2, from_msg1)
+        .expect("peer sends msg2 to 127.0.0.2");
+
+    // 3. Post-msg2 confirmation keepalive arrives from 127.0.0.2:fw_port.
+    let (n_ka, from_ka) = peer_sock
+        .recv_from(&mut buf)
+        .expect("post-msg2 keepalive must arrive");
+    assert_eq!(buf[0], crate::afxdp::wg::WG_TYPE_DATA);
+    assert_eq!(
+        from_ka.ip(),
+        src_x,
+        "#19237: post-msg2 keepalive must arrive from configured tunnel source 127.0.0.2"
+    );
+    let mut plain = [0u8; 2048];
+    assert!(matches!(
+        resp_engine.try_decap(&buf[..n_ka], &mut plain),
+        Err(crate::afxdp::wg::DecapError::Keepalive(pk)) if pk == init_pub
+    ));
+
+    // 4. Write inner packet to TUN stand-in -> encapped transport data arrives
+    // from 127.0.0.2 and decrypts cleanly.
+    let mut inner = vec![0u8; 28];
+    inner[0] = 0x45;
+    inner[2..4].copy_from_slice(&28u16.to_be_bytes());
+    inner[8] = 64;
+    inner[9] = 17;
+    inner[12..16].copy_from_slice(&[10, 192, 37, 1]);
+    inner[16..20].copy_from_slice(&[10, 192, 37, 9]);
+    inner[24..26].copy_from_slice(&8u16.to_be_bytes());
+    tun_test_end.write_all(&inner).expect("write inner to tun");
+
+    let (n_data, from_data) = peer_sock
+        .recv_from(&mut buf)
+        .expect("TUN-origin WG data must arrive");
+    assert_eq!(
+        from_data.ip(),
+        src_x,
+        "#19237: TUN-origin data must arrive from configured tunnel source 127.0.0.2"
+    );
+    let dec = resp_engine
+        .try_decap(&buf[..n_data], &mut plain)
+        .expect("peer decrypts TUN-origin WG data");
+    assert_eq!(&plain[..dec.len], &inner[..]);
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("join wg control loop");
+}
+
+/// #19237 Fold 1 (HA-standby fail-closed proof): when `outer_source` is a
+/// configured IP not locally assigned on this host (e.g. a passive HA node
+/// before VIP failover), `wg_send_to` MUST fail closed (`EINVAL` /
+/// `EADDRNOTAVAIL` / `ENETUNREACH`) and emit zero datagrams rather than
+/// silently falling back to an unintended local IP.
+#[test]
+fn wg_send_to_fails_closed_for_unassigned_source_19237() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let rx = UdpSocket::bind("127.0.0.1:0").expect("bind v4 rx");
+    rx.set_nonblocking(true).unwrap();
+    let target = rx.local_addr().unwrap();
+    let unassigned = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
+
+    let (tx_dual, dual_is_v6) = bind_wg_socket(0).expect("bind dual-stack tx");
+    let tx_v4 = UdpSocket::bind("0.0.0.0:0").expect("bind native v4 tx");
+
+    for (label, tx, is_v6) in [
+        ("dual_stack", &tx_dual, dual_is_v6),
+        ("native_v4", &tx_v4, false),
+    ] {
+        for tos in [None, Some(0x2e)] {
+            let err = wg_send_to(tx, is_v6, b"wg-ha-standby", target, Some(unassigned), tos)
+                .expect_err("unassigned local source must fail closed");
+            assert!(
+                matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL | libc::EADDRNOTAVAIL | libc::ENETUNREACH)
+                ),
+                "{label} (tos={tos:?}): expected EINVAL/EADDRNOTAVAIL/ENETUNREACH for unassigned source, got {err} (errno={:?})",
+                err.raw_os_error()
+            );
+        }
+    }
+    let mut buf = [0u8; 64];
+    assert!(
+        matches!(rx.recv_from(&mut buf), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "failed unassigned-source sends must emit zero datagrams"
     );
 }
 

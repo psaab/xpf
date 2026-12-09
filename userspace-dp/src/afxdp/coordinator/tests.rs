@@ -6213,6 +6213,7 @@ fn wg17089_inputs() -> crate::afxdp::types::WgSpawnInputs {
         kernel_transport: crate::afxdp::types::WgKernelTransport::Deliver,
         peer_config: Vec::new(),
         endpoint_hosts: Vec::new(),
+        outer_source: None,
         preferred_v6: None,
     }
 }
@@ -6273,6 +6274,9 @@ fn wg_spawn_inputs_diff_reason_names_each_field_17089() {
     c.endpoint_hosts
         .push(([9u8; 32], "peer.example.com:51820".into()));
     cases.push(("endpoint_hosts_changed", c));
+    let mut c = base.clone();
+    c.outer_source = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9)));
+    cases.push(("outer_source_changed", c));
     let mut c = base.clone();
     c.preferred_v6 = Some(true);
     cases.push(("preferred_v6_changed", c));
@@ -6705,6 +6709,63 @@ fn wg1866_stop_all_unpublishes_wg_delivery_and_preserves_gre() {
         deliveries.contains_key(&36291),
         "live GRE delivery must survive the WG stop-all publish"
     );
+}
+
+/// #19237 fail-on-revert: changing a WireGuard tunnel's configured `source`
+/// while keeping its crypto identity/peers/port unchanged MUST prune and
+/// respawn its control thread with the updated `outer_source`, so the control
+/// socket immediately switches its `IP_PKTINFO`/`IPV6_PKTINFO` source pin.
+#[test]
+fn wg_outer_source_change_restarts_control_thread_19237() {
+    let _tun1 = super::wg_control::register_tun_standin_9521("wg19237src");
+    let _tun2 = super::wg_control::register_tun_standin_9521("wg19237src");
+    let mut coordinator = gre1881_coordinator_with_worker();
+    let port = crate::test_ports::reserve_ephemeral_udp_port();
+    let mut snap = wg1866_snapshot(2, 4245, "wg19237src", port, WG1866_PRIVKEY_A);
+    snap.tunnel_endpoints[0].source = "127.0.0.1".to_string();
+
+    coordinator
+        .refresh_runtime_snapshot(&snap)
+        .expect("initial refresh with source 127.0.0.1");
+    let first_entry = coordinator
+        .wg_control_threads
+        .get(&2)
+        .expect("WG control thread spawned");
+    let first_engine = first_entry
+        .spawned
+        .as_ref()
+        .expect("spawned inputs recorded")
+        .engine
+        .clone();
+    assert_eq!(
+        first_entry.spawned.as_ref().unwrap().outer_source,
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)))
+    );
+
+    // Change ONLY `tunnel source` -> engine is reused, but control thread must
+    // respawn with the new `outer_source = 127.0.0.2`.
+    snap.tunnel_endpoints[0].source = "127.0.0.2".to_string();
+    coordinator
+        .refresh_runtime_snapshot(&snap)
+        .expect("refresh with updated source 127.0.0.2");
+    let second_entry = coordinator
+        .wg_control_threads
+        .get(&2)
+        .expect("WG control thread respawned");
+    let second_spawned = second_entry
+        .spawned
+        .as_ref()
+        .expect("respawned inputs recorded");
+    assert!(
+        std::sync::Arc::ptr_eq(&first_engine, &second_spawned.engine),
+        "changing only tunnel source reuses the live WgEngine"
+    );
+    assert_eq!(
+        second_spawned.outer_source,
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))),
+        "#19237: stale prune must restart WG control thread with new outer_source"
+    );
+    coordinator.stop_all_wg_control_threads("test cleanup");
 }
 
 fn gre1881_coordinator_with_worker() -> Coordinator {

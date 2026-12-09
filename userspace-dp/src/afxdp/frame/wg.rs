@@ -718,6 +718,38 @@ pub(in crate::afxdp) fn wg_transit_selected_peer_inactive_rg(
     )
 }
 
+/// #19237: resolve the outer IPv4 source for a WireGuard transit encap frame.
+/// Uses the configured `endpoint.source` when it is a non-unspecified IPv4
+/// address (so worker encap matches worker decap's `endpoint.source == dst_ip`
+/// contract and the control socket's `IP_PKTINFO` pin even for secondary WAN or
+/// loopback sources), falling back to the physical underlay egress primary
+/// (#2701) when `endpoint.source` is unspecified or cross-family (IPv6).
+#[inline]
+fn wg_outer_source_v4(
+    endpoint: &TunnelEndpoint,
+    egress: Option<&EgressInterface>,
+) -> Option<std::net::Ipv4Addr> {
+    if let Some(IpAddr::V4(src)) = crate::afxdp::wg::canonical_wg_outer_source(endpoint.source) {
+        return Some(src);
+    }
+    egress.and_then(|e| e.primary_v4)
+}
+
+/// #19237: resolve the outer IPv6 source for a WireGuard transit encap frame.
+/// Uses the configured `endpoint.source` when it is a non-unspecified native
+/// IPv6 address (excluding v4-mapped/compat), falling back to the physical
+/// underlay egress primary (#2701) when unspecified or cross-family (IPv4).
+#[inline]
+fn wg_outer_source_v6(
+    endpoint: &TunnelEndpoint,
+    egress: Option<&EgressInterface>,
+) -> Option<std::net::Ipv6Addr> {
+    if let Some(IpAddr::V6(src)) = crate::afxdp::wg::canonical_wg_outer_source(endpoint.source) {
+        return Some(src);
+    }
+    egress.and_then(|e| e.primary_v6)
+}
+
 pub(in crate::afxdp) struct WgEncapCommit {
     pub(in crate::afxdp) peer_pubkey: [u8; 32],
     pub(in crate::afxdp) outcome: crate::afxdp::wg::EncapOutcome,
@@ -935,23 +967,22 @@ pub(super) fn wg_encap_frame(
         if outer_v6 { 0x86dd } else { 0x0800 },
     )?;
 
-    // Source IP/port: the firewall egress primary address + WG listen
-    // port; destination: the peer endpoint.
+    // Source IP/port: the configured tunnel source when same-family and
+    // non-unspecified (#19237), otherwise the physical underlay egress primary
+    // (#2701), plus the WG listen port; destination: the peer endpoint.
     //
-    // #2701: the outer IP SOURCE must be the PHYSICAL underlay egress
-    // primary, resolved via the route to the SELECTED peer endpoint — the
-    // SAME egress the #2680 MTU guard uses — NOT
-    // `decision.resolution.egress_ifindex` (the tunnel LOGICAL ifindex,
-    // whose primary is a tunnel address or absent → wrong source / None
-    // drop). #3992: reuse the `physical_egress_ifindex` / `egress` row
-    // resolved ONCE above (both the guard and this source share the single
-    // `outer_physical_egress_resolution` FIB LPM) rather than re-resolving.
+    // #19237: worker decap (`wg/decap.rs`) requires same-family outer dst ==
+    // `endpoint.source`, and the control socket pins `IP_PKTINFO`/`IPV6_PKTINFO`
+    // to `endpoint.source`. Sourcing transit encap from `endpoint.source` keeps
+    // secondary WAN / loopback sources symmetric across handshakes, encap, and
+    // decap; unspecified or cross-family sources fall back cleanly to the
+    // physical underlay egress primary resolved ONCE above (#3992).
     let src_port = endpoint.wg_listen_port;
     let dst_port = peer_endpoint.port();
 
     match (outer_v6, peer_endpoint.ip()) {
         (false, IpAddr::V4(dst)) => {
-            let src = egress.and_then(|e| e.primary_v4)?;
+            let src = wg_outer_source_v4(endpoint, egress)?;
             let total_len = u16::try_from(outer_ip_len + udp_len).ok()?;
             write_ipv4_tunnel_header(
                 out.get_mut(outer_ip_start..outer_ip_start + 20)?,
@@ -973,7 +1004,7 @@ pub(super) fn wg_encap_frame(
             )?;
         }
         (true, IpAddr::V6(dst)) => {
-            let src = egress.and_then(|e| e.primary_v6)?;
+            let src = wg_outer_source_v6(endpoint, egress)?;
             let payload_len = u16::try_from(udp_len).ok()?;
             write_ipv6_header(
                 out.get_mut(outer_ip_start..outer_ip_start + 40)?,
@@ -1215,9 +1246,7 @@ fn wg_underlay_v6_source_matches(
     quoted_dst: std::net::Ipv6Addr,
     outer_dst_local: std::net::Ipv6Addr,
 ) -> bool {
-    if let IpAddr::V6(src_v6) = endpoint.source
-        && !src_v6.is_unspecified()
-    {
+    if let Some(IpAddr::V6(src_v6)) = crate::afxdp::wg::canonical_wg_outer_source(endpoint.source) {
         return src_v6 == outer_dst_local;
     }
     if outer.resolution.disposition == ForwardingDisposition::NoRoute {

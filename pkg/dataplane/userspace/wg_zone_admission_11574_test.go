@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -525,5 +526,66 @@ func TestUserspaceXDPWireGuardSNATSessionRedirectsLANHandshakeReply12119(t *test
 			assertUserspaceXDPDegradedPathStat(t, coll, "redirect_err")
 			assertUserspaceXDPDegradedPathStatAbsent(t, coll, "pass_to_kernel")
 		})
+	}
+}
+
+func wgAdmissionTestKeyV6(zoneID uint32, ipStr string) userspaceWGAdmissionKey {
+	ip := net.ParseIP(ipStr).To16()
+	key := userspaceWGAdmissionKey{ZoneID: zoneID, Port: 51820, AddrFamily: 10}
+	copy(key.Addr[:], ip)
+	return key
+}
+
+// TestBuildUserspaceWGZoneAdmissionPinsSameFamilySourceAndKeepsCrossFamily19237
+// verifies that buildUserspaceWGZoneMaps aligns with worker decap's exact
+// same-family source contract (#14326/#15123/#19237): when a WireGuard tunnel
+// configures a non-primary source IP X in a zone that also owns primary IP Y
+// (same family) and cross-family IP Z, XDP admission includes X and Z, and
+// excludes Y so type-4 packets to Y are not falsely claimed for worker decap.
+func TestBuildUserspaceWGZoneAdmissionPinsSameFamilySourceAndKeepsCrossFamily19237(t *testing.T) {
+	// IPv4 configured secondary source (198.51.100.2) in wan alongside primary
+	// IPv4 (198.51.100.1) and cross-family IPv6 (2001:db8:100::1).
+	snapV4 := wgAdmissionTestSnapshot("wan", "lan")
+	snapV4.Interfaces[1].Addresses = append(snapV4.Interfaces[1].Addresses,
+		InterfaceAddressSnapshot{Family: "inet", Address: "198.51.100.2/24"},
+		InterfaceAddressSnapshot{Family: "inet6", Address: "2001:db8:100::1/64"},
+	)
+	snapV4.TunnelEndpoints[0].Source = "198.51.100.2"
+
+	planV4, err := buildUserspaceWGZoneMaps(snapV4)
+	if err != nil {
+		t.Fatalf("buildUserspaceWGZoneMaps(v4): %v", err)
+	}
+	if got := planV4.admission[wgAdmissionTestKey(2, [4]byte{198, 51, 100, 2})]; got != 1 {
+		t.Fatalf("configured secondary v4 source admission = %d, want 1", got)
+	}
+	if _, ok := planV4.admission[wgAdmissionTestKey(2, [4]byte{198, 51, 100, 1})]; ok {
+		t.Fatal("#19237: non-source same-family primary IPv4 (198.51.100.1) must NOT be admitted for WG")
+	}
+	if got := planV4.admission[wgAdmissionTestKeyV6(2, "2001:db8:100::1")]; got != 1 {
+		t.Fatalf("cross-family v6 fallback admission = %d, want 1", got)
+	}
+
+	// Symmetric IPv6 configured secondary source (2001:db8:100::2) alongside
+	// primary IPv6 (2001:db8:100::1) and cross-family IPv4 (198.51.100.1).
+	snapV6 := wgAdmissionTestSnapshot("wan", "lan")
+	snapV6.Interfaces[1].Addresses = append(snapV6.Interfaces[1].Addresses,
+		InterfaceAddressSnapshot{Family: "inet6", Address: "2001:db8:100::1/64"},
+		InterfaceAddressSnapshot{Family: "inet6", Address: "2001:db8:100::2/64"},
+	)
+	snapV6.TunnelEndpoints[0].Source = "2001:db8:100::2"
+
+	planV6, err := buildUserspaceWGZoneMaps(snapV6)
+	if err != nil {
+		t.Fatalf("buildUserspaceWGZoneMaps(v6): %v", err)
+	}
+	if got := planV6.admission[wgAdmissionTestKeyV6(2, "2001:db8:100::2")]; got != 1 {
+		t.Fatalf("configured secondary v6 source admission = %d, want 1", got)
+	}
+	if _, ok := planV6.admission[wgAdmissionTestKeyV6(2, "2001:db8:100::1")]; ok {
+		t.Fatal("#19237: non-source same-family primary IPv6 (2001:db8:100::1) must NOT be admitted for WG")
+	}
+	if got := planV6.admission[wgAdmissionTestKey(2, [4]byte{198, 51, 100, 1})]; got != 1 {
+		t.Fatalf("cross-family v4 fallback admission = %d, want 1", got)
 	}
 }

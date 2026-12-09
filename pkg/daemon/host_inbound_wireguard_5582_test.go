@@ -290,3 +290,24 @@ func TestHostInboundSourceLessWireGuardFailsClosed12119(t *testing.T) {
 		t.Fatalf("source-less listener must be unconditionally dropped on the reinject path:\n%s", payload)
 	}
 }
+
+// TestHostInboundMappedOrCompatV6WireGuardSourceFailsClosed19237 verifies that
+// IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`) IPv6 tunnel
+// sources are never unmapped into an IPv4 owner zone in host-inbound rules,
+// staying in lockstep with XDP zone admission and Rust `canonical_wg_outer_source`.
+func TestHostInboundMappedOrCompatV6WireGuardSourceFailsClosed19237(t *testing.T) {
+	for _, raw := range []string{"::ffff:172.16.50.8", "::172.16.50.8", "0.0.0.0", "::"} {
+		t.Run(raw, func(t *testing.T) {
+			cfg := hostInboundWireGuardTestConfig()
+			cfg.Interfaces.Interfaces["wg0"].Tunnel.Source = raw
+			views := buildAndCheckViews(t, cfg)
+			ports := hostInboundWireGuardZonePorts(cfg, views)
+			if len(ports["wan"]) != 0 {
+				t.Fatalf("mapped/compat/unspecified source %q must not be attributed to wan: %v", raw, ports)
+			}
+			if len(ports[""]) != 1 || ports[""][0] != 51820 {
+				t.Fatalf("mapped/compat/unspecified source %q sentinel ports = %v, want empty-zone [51820]", raw, ports)
+			}
+		})
+	}
+}
