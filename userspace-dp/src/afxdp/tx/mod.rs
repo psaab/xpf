@@ -52,8 +52,9 @@ pub(in crate::afxdp) mod test_support;
 #[cfg(test)]
 use super::cos::COS_MIN_BURST_BYTES;
 use super::cos::{
-    LocalRoutingDecision, Step1Action, apply_cos_admission_ecn_policy, cos_flow_aware_buffer_limit,
-    cos_flow_bucket_index, cos_item_flow_key, cos_queue_drain_all,
+    LocalRoutingDecision, Step1Action, apply_cos_admission_ecn_policy_with_fill_pressure,
+    cos_fill_frame_admission_exceeded, cos_fill_frame_ecn_pressure, cos_flow_aware_buffer_limit,
+    cos_flow_bucket_index, cos_item_fill_slot, cos_item_flow_key, cos_queue_drain_all,
     cos_queue_flow_share_limit_with_active_shards, cos_queue_is_empty, cos_queue_push_back,
     cos_queue_restore_front, cos_shared_exact_buffer_limit,
     drain_shaped_tx, ensure_cos_interface_runtime, mark_cos_queue_runnable,

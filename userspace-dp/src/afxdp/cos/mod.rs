@@ -4,6 +4,7 @@ pub(super) mod cross_binding;
 pub(super) mod ecn;
 pub(super) mod exact_demand;
 pub(super) mod fairness;
+pub(super) mod fill_budget;
 pub(super) mod flow_hash;
 pub(super) mod queue_ops;
 pub(super) mod queue_service;
@@ -12,7 +13,7 @@ pub(super) mod token_bucket;
 pub(super) mod tx_completion;
 
 pub(super) use admission::{
-    apply_cos_admission_ecn_policy, cos_flow_aware_buffer_limit,
+    apply_cos_admission_ecn_policy_with_fill_pressure, cos_flow_aware_buffer_limit,
     cos_queue_flow_share_limit_with_active_shards, cos_shared_exact_buffer_limit,
 };
 pub(super) use builders::{ensure_cos_interface_runtime, refresh_cos_runtime_shared_root_leases};
@@ -20,9 +21,19 @@ pub(super) use cross_binding::{
     LocalRoutingDecision, Step1Action, redirect_prepared_cos_request_to_owner,
     redirect_prepared_cos_request_to_owner_binding, resolve_local_routing_decision,
 };
+pub(super) use fill_budget::{
+    cos_fill_frame_admission_exceeded, cos_fill_frame_ecn_pressure,
+};
+#[cfg(test)]
+pub(super) use fill_budget::{
+    cos_fill_frame_non_strict_high_ceiling, cos_fill_frame_queue_cap,
+    cos_fill_frame_queue_headroom_min, cos_fill_frame_slot_budget,
+    cos_fill_frame_slot_shared_limit, cos_fill_frame_strict_high_reserve,
+};
 pub(super) use flow_hash::{cos_flow_bucket_index, cos_item_flow_key};
 pub(super) use queue_ops::{
-    compute_drain_target_bps, cos_item_len, cos_queue_clear_orphan_snapshot_after_drop,
+    account_cos_queue_fill_frame_remove, compute_drain_target_bps, cos_item_fill_slot,
+    cos_item_len, cos_queue_clear_orphan_snapshot_after_drop,
     cos_queue_drain_all, cos_queue_front_with_cap, cos_queue_is_empty, cos_queue_len,
     cos_queue_peek_min_bucket, cos_queue_pop_front_no_snapshot, cos_queue_pop_known_bucket,
     cos_queue_push_back, cos_queue_push_front, cos_queue_remove_orphan_snapshot_at,

@@ -91,6 +91,11 @@ fn promote_to_flow_fair(queue: &mut CoSQueueRuntime) {
         if matches!(item, CoSPendingTxItem::Local(_)) {
             queue.hot.local_item_count = queue.hot.local_item_count.saturating_sub(1);
         }
+        // #19311: net-zero handoff mirroring `local_item_count` — moving an
+        // already-resident item into `flow_bucket_items` via
+        // `cos_queue_push_back` must not double-count `pinned_fill_frames` or
+        // the `CosFillFrameLedger`.
+        account_cos_queue_fill_frame_remove(queue, cos_item_fill_slot(&item));
         cos_queue_push_back(queue, item);
     }
 }
@@ -114,6 +119,7 @@ pub(in crate::afxdp) fn cos_queue_push_back(queue: &mut CoSQueueRuntime, item: C
     if matches!(item, CoSPendingTxItem::Local(_)) {
         queue.hot.local_item_count = queue.hot.local_item_count.saturating_add(1);
     }
+    account_cos_queue_fill_frame_insert(queue, cos_item_fill_slot(&item));
     // #785 Phase 3 — Codex round-3 HIGH + NEW-1: any push_back
     // invalidates every outstanding pop snapshot. A subsequent
     // push_front must re-anchor fresh rather than restoring
@@ -163,6 +169,7 @@ pub(in crate::afxdp) fn cos_queue_push_front(queue: &mut CoSQueueRuntime, item: 
     if matches!(item, CoSPendingTxItem::Local(_)) {
         queue.hot.local_item_count = queue.hot.local_item_count.saturating_add(1);
     }
+    account_cos_queue_fill_frame_insert(queue, cos_item_fill_slot(&item));
     if !queue.flow_fair() {
         account_cos_queue_flow_enqueue(queue, flow_key, item_len);
         queue.hot.items.push_front(item);

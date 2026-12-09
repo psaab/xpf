@@ -2431,7 +2431,9 @@ fn enqueue_cos_item(
         // frame is enqueued, so nothing else in the system observes
         // the bytes concurrently. Both fields are borrowed explicitly
         // here so the borrow checker keeps us honest.
-        let umem = binding.umem.area();
+        let umem_ref = &binding.umem;
+        let umem = umem_ref.area();
+        let fallback_rx_fill_frames = binding.rx_fill_frames;
         let Some(root) = binding.cos.cos_interfaces.get_mut(&egress_ifindex) else {
             return Err(item);
         };
@@ -2447,6 +2449,13 @@ fn enqueue_cos_item(
         };
         let root_was_empty = root.nonempty_queues == 0;
         let queue = &mut root.queues[queue_idx];
+        // #19311: ensure the queue carries this binding's UMEM fill-frame
+        // ledger (already attached at runtime materialization in production;
+        // lazy fallback covers synthetic test runtimes inserted directly into
+        // `cos_interfaces`).
+        if queue.fill_ledger.is_none() {
+            queue.fill_ledger = Some(umem_ref.fill_ledger());
+        }
         // Compute `flow_bucket` once so both the per-flow gate and the
         // queue's buffer gate key off the same state snapshot.
         let flow_bucket = if queue.flow_fair() {
@@ -2507,23 +2516,44 @@ fn enqueue_cos_item(
         } else {
             false
         };
-        let buffer_exceeded = queue.hot.queued_bytes.saturating_add(item_len) > buffer_limit;
-        // #718 + #722: ECN CE-mark above threshold so ECN-negotiated
-        // TCP flows back off smoothly rather than tail-dropping into
-        // RTO. Non-ECT packets are untouched — they fall back to the
-        // existing admission drop path below. Mark only when the
-        // packet will actually be admitted: a marked-and-then-dropped
-        // packet wastes both the mark and the bandwidth the mark was
-        // trying to steer. `flow_bucket` is the same index the
-        // per-flow admission gate keyed off, so both gates see the
-        // same queue snapshot.
-        let _ = apply_cos_admission_ecn_policy(
+        // #19311: two-dimensional (byte + UMEM fill-frame) admission check
+        // with priority-aware headroom and fill-frame ECN pressure.
+        let (fill_frame_exceeded, fill_frame_ecn_pressure) =
+            if let Some(fill_slot) = cos_item_fill_slot(&item) {
+                let (slot_rx_fill_frames, slot_pinned) = umem_ref
+                    .fill_ledger_ref()
+                    .ensure_slot_state(fill_slot, fallback_rx_fill_frames);
+                let exceeded = cos_fill_frame_admission_exceeded(
+                    slot_rx_fill_frames,
+                    queue.config.priority,
+                    queue.hot.pinned_fill_frames,
+                    slot_pinned,
+                );
+                let ecn_pressure = !exceeded
+                    && cos_fill_frame_ecn_pressure(
+                        slot_rx_fill_frames,
+                        queue.config.priority,
+                        queue.hot.pinned_fill_frames,
+                        slot_pinned,
+                    );
+                (exceeded, ecn_pressure)
+            } else {
+                (false, false)
+            };
+        let buffer_exceeded =
+            queue.hot.queued_bytes.saturating_add(item_len) > buffer_limit || fill_frame_exceeded;
+        // #718 + #722 + #19311: ECN CE-mark above threshold so ECN-negotiated
+        // TCP flows back off smoothly rather than tail-dropping into RTO.
+        // Mark only when the packet will actually be admitted (drop flags gate
+        // first inside `apply_cos_admission_ecn_policy_with_fill_pressure`).
+        let _ = apply_cos_admission_ecn_policy_with_fill_pressure(
             queue,
             buffer_limit,
             flow_bucket,
             flow_share_limit,
             flow_share_exceeded,
             buffer_exceeded,
+            fill_frame_ecn_pressure,
             &mut item,
             umem,
         );
@@ -2620,3 +2650,6 @@ mod cos_flowless_output_filter_19309_tests;
 #[cfg(test)]
 #[path = "cos_synthetic_qid_19310_tests.rs"]
 mod cos_synthetic_qid_19310_tests;
+#[cfg(test)]
+#[path = "cos_umem_frame_admission_19311_tests.rs"]
+mod cos_umem_frame_admission_19311_tests;

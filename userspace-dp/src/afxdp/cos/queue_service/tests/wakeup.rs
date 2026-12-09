@@ -73,6 +73,7 @@ fn restore_cos_local_items_marks_queue_runnable_after_retry() {
             items: VecDeque::new(),
             local_item_count: 0,
             cos_demote_empty_settles: 0,
+            pinned_fill_frames: 0,
         },
         flow_fair_state: None,
         v_min: crate::afxdp::types::VMinQueueState {
@@ -93,6 +94,7 @@ fn restore_cos_local_items_marks_queue_runnable_after_retry() {
             sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
         },
         queue_lease_v8: None,
+        fill_ledger: None,
     };
     let mut retry = VecDeque::from([TxRequest {
         bytes: vec![0; 1500].into(),
@@ -146,6 +148,7 @@ fn restore_cos_prepared_items_marks_queue_runnable_after_retry() {
             items: VecDeque::new(),
             local_item_count: 0,
             cos_demote_empty_settles: 0,
+            pinned_fill_frames: 0,
         },
         flow_fair_state: None,
         v_min: crate::afxdp::types::VMinQueueState {
@@ -166,6 +169,7 @@ fn restore_cos_prepared_items_marks_queue_runnable_after_retry() {
             sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
         },
         queue_lease_v8: None,
+        fill_ledger: None,
     };
     let mut retry = VecDeque::from([PreparedTxRequest {
         offset: 64,

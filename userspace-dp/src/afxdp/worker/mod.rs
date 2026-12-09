@@ -17,7 +17,7 @@ pub(in crate::afxdp) use lifecycle::invalidate_flow_cache_slots_for_keys;
 use lifecycle::poll_binding;
 #[cfg(test)]
 pub(in crate::afxdp) use lifecycle::{
-    flush_current_view_counters_before_held_pass, held_pass_view,
+    flush_current_view_counters_before_held_pass, held_pass_view, rx_backpressure_backlog,
 };
 
 // #959 Phase 1: per-worker debug counters live in worker/telemetry.rs.
@@ -87,6 +87,7 @@ use cos::{
 #[cfg(test)]
 pub(in crate::afxdp) use cos::{
     build_worker_cos_statuses_from_maps, publish_built_worker_cos_statuses,
+    reset_binding_cos_runtime,
 };
 
 // #1326 Phase 1: `worker_loop` body extracted into worker/loop_body/.
@@ -220,6 +221,11 @@ pub(crate) struct BindingWorker {
     /// synthetic pools. The global `MAX_PENDING_NEIGH` remains the
     /// ceiling for large rings.
     pub(crate) pending_neigh_cap: usize,
+    /// #19311: RX fill frames owned by this binding (`rx_fill_frames_for_driver`
+    /// in production, `total_frames` in synthetic tests). Registered on
+    /// `self.umem`'s `CosFillFrameLedger` at bind time and also retained here as
+    /// the fallback pool size for unseen synthetic `FillOnSlot` entries.
+    pub(crate) rx_fill_frames: u32,
     /// #7156: deadline-ordered arming for `pending_neigh`. The map above stays
     /// authoritative for packet state; this only decides WHEN each key is next
     /// looked at, so a sweep with nothing due costs one heap peek instead of a
@@ -487,6 +493,8 @@ impl BindingWorker {
         let driver_name = interface_driver_name(&binding.interface);
         let total_frames =
             binding_frame_count_for_driver(driver_name.as_deref(), ring_entries).max(1);
+        let rx_fill_frames =
+            super::rx_fill_frames_for_driver(driver_name.as_deref(), ring_entries);
         let reserved_tx =
             reserved_tx_frames_for_driver(driver_name.as_deref(), ring_entries).min(total_frames);
         let mut reserved_tx_frames = VecDeque::with_capacity(reserved_tx as usize);
@@ -547,6 +555,9 @@ impl BindingWorker {
         // those UMEM frames are accounted, never leaked.
         let pending_fill_frames: VecDeque<u64> = uninserted_fill_frames.into_iter().collect();
 
+        // #19311: register this binding's RX fill pool capacity on the shared
+        // (or private) WorkerUmem CoS fill-frame ledger once at bind time.
+        worker_umem.register_fill_slot(binding.slot, rx_fill_frames);
         let user_fd = user.as_raw_fd();
         live.set_bound(user_fd);
         live.set_bind_mode(bind_mode);
@@ -656,9 +667,8 @@ impl BindingWorker {
             // fill pool (total frames minus the reserved-TX carve-out,
             // via the same helper the bind arithmetic uses), so a
             // distinct-hop sweep cannot drain the fill ring.
-            pending_neigh_cap: super::pending_neigh_cap_for_rx_fill(
-                super::rx_fill_frames_for_driver(driver_name.as_deref(), ring_entries),
-            ),
+            pending_neigh_cap: super::pending_neigh_cap_for_rx_fill(rx_fill_frames),
+            rx_fill_frames,
             pending_neigh_schedule: Default::default(),
             last_neigh_generation: (0, 0),
             pending_neigh_scan: Vec::new(),
@@ -753,6 +763,13 @@ impl BindingWorker {
         live.tx_ring_capacity
             .store(ring_entries, std::sync::atomic::Ordering::Relaxed);
 
+        let umem = WorkerUmem::new_for_test(total_frames).expect("test worker umem");
+        umem.register_fill_slot(slot, total_frames);
+        let fill_ledger = umem.fill_ledger();
+        for queue in &mut root.queues {
+            queue.fill_ledger = Some(std::rc::Rc::clone(&fill_ledger));
+        }
+
         let mut cos_interfaces = FastMap::default();
         let cos_nonempty_interfaces = usize::from(root.nonempty_queues > 0);
         // #13073: mirror production materialization — the runtime snapshots
@@ -775,7 +792,7 @@ impl BindingWorker {
                 rx: crate::xsk_ffi::RingRx::new_for_test(-1, ring_entries),
                 tx: crate::xsk_ffi::RingTx::new_for_test(-1, ring_entries),
             },
-            umem: WorkerUmem::new_for_test(total_frames).expect("test worker umem"),
+            umem,
             tx_pipeline: WorkerTxPipeline {
                 free_tx_frames: (0..total_frames)
                     .map(|idx| (idx as u64) << UMEM_FRAME_SHIFT)
@@ -816,6 +833,7 @@ impl BindingWorker {
             // #15096: test pools model all frames as fill (no reserved
             // TX carve-out), so the cap derives from the whole pool.
             pending_neigh_cap: super::pending_neigh_cap_for_rx_fill(total_frames),
+            rx_fill_frames: total_frames,
             pending_neigh_schedule: Default::default(),
             last_neigh_generation: (0, 0),
             pending_neigh_scan: Vec::new(),
@@ -873,6 +891,37 @@ impl BindingWorker {
         }
     }
 
+    /// #19311 test helper: configure a binding's `rx_fill_frames` (and derived
+    /// `pending_neigh_cap` + `WorkerUmem` fill-ledger registration + `max_pending_tx`
+    /// for a given `ring_entries`) without allocating a multi-megabyte mmap when
+    /// testing admission budgets at production `ring_entries = 1024`.
+    #[cfg(test)]
+    pub(in crate::afxdp) fn set_rx_fill_frames_for_test(
+        &mut self,
+        ring_entries: u32,
+        rx_fill_frames: u32,
+    ) {
+        self.rx_fill_frames = rx_fill_frames;
+        self.pending_neigh_cap = super::pending_neigh_cap_for_rx_fill(rx_fill_frames);
+        self.tx_pipeline.max_pending_tx = pending_tx_capacity(ring_entries);
+        self.umem.register_fill_slot(self.slot, rx_fill_frames);
+    }
+
+    /// #19311 test helper: make this binding share `shared_umem` (and its
+    /// `CosFillFrameLedger`) with another binding on the same worker, mirroring
+    /// `SharedUmemMode::CrossNic` setup.
+    #[cfg(test)]
+    pub(in crate::afxdp) fn attach_shared_umem_for_test(&mut self, shared_umem: WorkerUmem) {
+        self.umem = shared_umem;
+        self.umem.register_fill_slot(self.slot, self.rx_fill_frames);
+        let fill_ledger = self.umem.fill_ledger();
+        for root in self.cos.cos_interfaces.values_mut() {
+            for queue in &mut root.queues {
+                queue.fill_ledger = Some(std::rc::Rc::clone(&fill_ledger));
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::afxdp) fn new_for_mirror_test(
         slot: u32,
@@ -891,6 +940,8 @@ impl BindingWorker {
             .store(total_frames, std::sync::atomic::Ordering::Relaxed);
         live.tx_ring_capacity
             .store(ring_entries, std::sync::atomic::Ordering::Relaxed);
+        let umem = WorkerUmem::new_for_test(total_frames).expect("test worker umem");
+        umem.register_fill_slot(slot, total_frames);
         let init_now = monotonic_nanos();
         Self {
             slot,
@@ -905,7 +956,7 @@ impl BindingWorker {
                 rx: crate::xsk_ffi::RingRx::new_for_test(-1, ring_entries),
                 tx: crate::xsk_ffi::RingTx::new_for_test(-1, ring_entries),
             },
-            umem: WorkerUmem::new_for_test(total_frames).expect("test worker umem"),
+            umem,
             tx_pipeline: WorkerTxPipeline {
                 free_tx_frames: (0..total_frames)
                     .map(|idx| (idx as u64) << UMEM_FRAME_SHIFT)
@@ -944,6 +995,7 @@ impl BindingWorker {
             gre_reassembler: crate::afxdp::gre_reassembly::GreReassembler::new(),
             pending_neigh: super::types::FastMap::default(),
             pending_neigh_cap: super::pending_neigh_cap_for_rx_fill(total_frames),
+            rx_fill_frames: total_frames,
             pending_neigh_schedule: Default::default(),
             last_neigh_generation: (0, 0),
             pending_neigh_scan: Vec::new(),

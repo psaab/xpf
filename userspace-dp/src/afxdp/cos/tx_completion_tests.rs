@@ -849,6 +849,7 @@ fn normalize_cos_queue_state_repairs_nonempty_unparked_queue_to_runnable() {
             items: VecDeque::from([test_cos_item(1500)]),
             local_item_count: 0,
             cos_demote_empty_settles: 0,
+            pinned_fill_frames: 0,
         },
         flow_fair_state: None,
         v_min: crate::afxdp::types::VMinQueueState {
@@ -869,6 +870,7 @@ fn normalize_cos_queue_state_repairs_nonempty_unparked_queue_to_runnable() {
             sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
         },
         queue_lease_v8: None,
+        fill_ledger: None,
     };
 
     normalize_cos_queue_state(&mut queue);

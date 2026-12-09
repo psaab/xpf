@@ -16,6 +16,7 @@ drop-in for xdpilone), and tracks frame budgets per binding.
 | File | Purpose |
 |------|---------|
 | `mod.rs` | `WorkerUmem` / `WorkerUmemInner` / `WorkerUmemPool` — Rc-shared UMEM handle held by the owner worker, plus the free-frame pool. |
+| `fill_ledger.rs` | #19311 worker-local, lock-free, atomic-free `CosFillFrameLedger` tracking per-ingress-slot CoS-pinned `FillOnSlot*` frames across all bindings sharing a `WorkerUmem` (inline 16-slot fast table + cold overflow `Vec`). |
 | `mmap.rs` | `MmapArea` — the raw `mmap` region. |
 | `mmap_tests.rs` | Co-located mmap unit tests. |
 | `tests/` | Co-located UMEM unit tests: `mod.rs` + `drop_order.rs` + `mmap_area.rs`. The binding-state concern tests moved to `../binding_state/tests/` in #6436 (the #4667 per-concern split maps 1:1 onto the new location). |
@@ -52,6 +53,10 @@ drop-in for xdpilone), and tracks frame budgets per binding.
   doesn't cross thread boundaries within the worker. The cross-binding
   redirect path in `cos/cross_binding.rs` *copies* frames into the
   destination binding's UMEM rather than sharing.
+- `CosFillFrameLedger` lives in a SEPARATE `Rc` inside `WorkerUmemInner`
+  (#19311) so `CoSQueueRuntime` can track per-ingress-slot pinned fill frames
+  across shared-UMEM bindings without extending the lifetime of `Umem` or
+  `MmapArea` (#5192 drop-order contract preserved).
 - `WorkerUmem::new_for_test` is hermetic test scaffolding paired with
   the in-memory ring fixtures in `xsk_ffi.rs`. It exists so CoS and TX
   unit tests can exercise worker-owned drain paths without creating

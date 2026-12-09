@@ -283,6 +283,7 @@ fn cos_queue_pop_known_bucket_inner(
     if matches!(item, CoSPendingTxItem::Local(_)) {
         queue.hot.local_item_count = queue.hot.local_item_count.saturating_sub(1);
     }
+    account_cos_queue_fill_frame_remove(queue, cos_item_fill_slot(&item));
     let item_len = cos_item_len(&item);
     let flow_key = cos_item_flow_key(&item);
     account_cos_queue_flow_dequeue(queue, flow_key, item_len);

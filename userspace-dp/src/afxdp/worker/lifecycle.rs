@@ -71,6 +71,23 @@ pub(in crate::afxdp) fn flush_current_view_counters_before_held_pass(
     }
 }
 
+/// #19311: total TX-side frame backlog holding frames from `binding`:
+/// pre-CoS local/prepared staging lists plus RX fill frames of `binding.slot`
+/// currently pinned inside CoS queues across all bindings sharing `binding.umem`.
+///
+/// Because CoS admission caps `cos_pinned_fill_frames(binding.slot)` at
+/// `rx_fill_frames / 2` (`== ring_entries`), while `max_pending_tx` is
+/// `2 * ring_entries`, CoS backlog alone never pauses RX polling (preventing
+/// cross-class head-of-line blocking of strict-high / control traffic), while
+/// combined pre-CoS + CoS pressure still triggers backpressure before the RX
+/// fill ring empties.
+#[inline]
+pub(in crate::afxdp) fn rx_backpressure_backlog(binding: &BindingWorker) -> usize {
+    binding.tx_pipeline.pending_tx_local.len()
+        + binding.tx_pipeline.pending_tx_prepared.len()
+        + binding.umem.cos_pinned_fill_frames(binding.slot) as usize
+}
+
 pub(super) fn poll_binding(
     binding_index: usize,
     bindings: &mut [BindingWorker],
@@ -160,10 +177,10 @@ pub(super) fn poll_binding(
     let mut injected_packet = injected_packet;
     let mut ident: Option<BindingIdentity> = None;
     for _ in 0..MAX_RX_BATCHES_PER_POLL {
-        // Backpressure: skip RX when TX queues are heavily loaded to prevent
+        // Backpressure: skip RX when TX queues (including CoS-pinned fill
+        // frames for this ingress slot, #19311) are heavily loaded to prevent
         // fill ring exhaustion. The NIC holds packets until we refill (#201).
-        let tx_backlog = binding.tx_pipeline.pending_tx_local.len()
-            + binding.tx_pipeline.pending_tx_prepared.len();
+        let tx_backlog = rx_backpressure_backlog(binding);
         if tx_backlog >= binding.tx_pipeline.max_pending_tx && injected_packet.is_none() {
             binding.telemetry.dbg_backpressure += 1;
             // Try to drain TX first — completions free frames for both TX and fill.

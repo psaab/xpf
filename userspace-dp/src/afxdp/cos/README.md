@@ -19,6 +19,7 @@ where every recent fairness mechanism kill happened (#1236, #1237,
 | `cross_binding.rs` | Cross-binding redirect: routes a TX request to the owner binding of the egress, for both `Local` and `Prepared` variants. Prepared redirects release source UMEM frames through the TX shared-recycle accumulator so foreign-slot frames return to their owning fill rings. |
 | `ecn.rs` | ECN CE-marking + Ethernet L3 parser. Threshold constants and the `apply_cos_admission_ecn_policy` gate live in `admission.rs` (a byte-mutation module shouldn't own admission tuning). |
 | `fairness.rs` | #1229 v7 per-bucket TX rate accounting + threshold-gated EWMA. Tracks observed bits/sec per FlowFair bucket so the cap-aware MQFQ selector can compare against `Queue_BW_bps / max(1, active_flow_buckets)`. Single-writer per `FlowFairState`. |
+| `fill_budget.rs` | #19311 pure `const` priority-aware UMEM fill-frame admission budget & fill-frame ECN pressure formulas (per-queue cap `rx_fill_frames / 4`, per-ingress-slot cap `rx_fill_frames / 2`, priority-exclusive `strict-high` top 1/16 reserve, quiet-queue 1/16 headroom, and 2/3 ECN pressure threshold). |
 | `flow_hash.rs` | Per-queue flow-hash machinery for SFQ admission + promotion. The bucket key is the flow's 5-tuple plus its routing domain and tunnel discriminator, each mixed only when non-default, so identical 5-tuples in two routing instances or two GRE tunnels share a bucket only by chance, never by construction (#9645). A splitmix64 avalanche finalizer runs before the bucket truncation so every bit of every field can move the bucket (#15099). |
 | `queue_ops/` | CoS queue primitives: accessors, enqueue/dequeue, MQFQ ordering bookkeeping, V-min slot lifecycle. Per-byte hot-path fns carry `#[inline]` to preserve cross-module inlining. |
 | `queue_service/` | CoS dispatch / drain / submit subsystem. Hot-path call chain: `drain_shaped_tx → select_cos_*_batch → service_exact_*_queue_direct → drain_exact_*_to_scratch → submit_cos_batch → settle_exact_*`. |
@@ -37,6 +38,21 @@ mod.rs for further file-level breakdown.
   legitimate path that crosses worker boundaries.
 
 ## Notable invariants
+
+- **Two-dimensional (byte + UMEM fill-frame) admission on `FillOnSlot*` (#19311).**
+  `enqueue_cos_item` enforces both payload-byte limits and priority-aware UMEM
+  RX fill-frame limits (`fill_budget.rs`) for `CoSPendingTxItem::Prepared`
+  items carrying `PreparedTxRecycle::FillOnSlot*` (both FIFO and flow-fair
+  queues), including a priority-exclusive `strict-high` (`priority == 0`) top
+  1/16 reserve so any number of saturated low-priority queues cannot starve
+  control traffic, plus fill-frame ECN CE-marking at 2/3 occupancy for admitted
+  ECT frames before the drop cliff. Every push, pop, rollback, flow-fair
+  promotion handoff, direct exact FIFO settle/drop, demote, reset, and
+  `CoSQueueRuntime::drop` maintains `CoSQueueHotState::pinned_fill_frames`
+  and the worker-local `CosFillFrameLedger` on `WorkerUmem` in lockstep with
+  zero locks, zero atomics, and zero hot-path allocations. Refused frames are
+  tail-dropped as `admission_buffer_drops` (never ECN-marked) and immediately
+  recycled to their owning ingress binding's fill ring.
 
 - **Every selector and runnable demand check budgets the cap-aware head its
   drain takes (#19098, #19227).** Both `build_cos_batch_from_queue` and the

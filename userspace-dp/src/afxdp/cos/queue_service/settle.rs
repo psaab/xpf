@@ -173,6 +173,9 @@ pub(in crate::afxdp) fn settle_exact_prepared_fifo_submission(
     for _ in 0..sent {
         match queue.hot.items.pop_front() {
             Some(CoSPendingTxItem::Prepared(mut req)) => {
+                // #19311: direct FIFO pop bypasses `cos_queue_pop_known_bucket`;
+                // release the pinned ingress fill-frame count here.
+                account_cos_queue_fill_frame_remove(queue, req.recycle.fill_slot());
                 // #10285: exact prepared TX acceptance commits overlap
                 // admissions; otherwise successful exact traffic remains
                 // pinned until TTL.

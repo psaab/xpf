@@ -347,7 +347,7 @@ pub(super) fn vacate_all_shared_exact_slots_for_binding(binding: &BindingWorker)
     }
 }
 
-pub(super) fn reset_binding_cos_runtime(
+pub(in crate::afxdp) fn reset_binding_cos_runtime(
     binding: &mut BindingWorker,
     mut shared_recycles: Option<&mut Vec<(u32, u64)>>,
 ) {

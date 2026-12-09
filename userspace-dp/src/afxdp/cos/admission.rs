@@ -443,6 +443,7 @@ pub(in crate::afxdp) fn cos_shared_exact_buffer_limit(
 /// (`flow_share_exceeded`, `buffer_exceeded`) are checked BEFORE any
 /// threshold arithmetic — a packet the caller has already doomed is
 /// returned unmarked without computing either arm.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn apply_cos_admission_ecn_policy(
     queue: &mut CoSQueueRuntime,
@@ -451,6 +452,32 @@ pub(in crate::afxdp) fn apply_cos_admission_ecn_policy(
     flow_share_limit: u64,
     flow_share_exceeded: bool,
     buffer_exceeded: bool,
+    item: &mut CoSPendingTxItem,
+    umem: &MmapArea,
+) -> bool {
+    apply_cos_admission_ecn_policy_with_fill_pressure(
+        queue,
+        buffer_limit,
+        flow_bucket,
+        flow_share_limit,
+        flow_share_exceeded,
+        buffer_exceeded,
+        false,
+        item,
+        umem,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::afxdp) fn apply_cos_admission_ecn_policy_with_fill_pressure(
+    queue: &mut CoSQueueRuntime,
+    buffer_limit: u64,
+    flow_bucket: usize,
+    flow_share_limit: u64,
+    flow_share_exceeded: bool,
+    buffer_exceeded: bool,
+    fill_frame_ecn_pressure: bool,
     item: &mut CoSPendingTxItem,
     umem: &MmapArea,
 ) -> bool {
@@ -516,7 +543,8 @@ pub(in crate::afxdp) fn apply_cos_admission_ecn_policy(
     //   * !flow_fair — legacy best-effort / rate-limited queues.
     //     Aggregate arm; there is no per-flow accounting on that
     //     path.
-    let should_mark = if queue.flow_fair() && !queue.shared_exact() {
+    let should_mark = fill_frame_ecn_pressure
+        || if queue.flow_fair() && !queue.shared_exact() {
         let flow_ecn_threshold = flow_share_limit
             .saturating_mul(COS_ECN_MARK_THRESHOLD_NUM)
             / COS_ECN_MARK_THRESHOLD_DEN.max(1);

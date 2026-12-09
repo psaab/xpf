@@ -1,5 +1,7 @@
 use super::*;
 
+mod fill_ledger;
+pub(in crate::afxdp) use fill_ledger::CosFillFrameLedger;
 mod mmap;
 pub(in crate::afxdp) use mmap::MmapArea;
 pub(in crate::afxdp) use mmap::umem_fallback_bytes_total;
@@ -46,6 +48,10 @@ pub(super) struct WorkerUmemInner {
     umem: std::cell::RefCell<Umem>,
     area: MmapArea,
     total_frames: u32,
+    /// #19311: separate `Rc` for CoS UMEM fill-frame accounting so
+    /// `CoSQueueRuntime` can track pinned `FillOnSlot*` frames across shared
+    /// bindings without extending the lifetime of `umem`/`area` (#5192).
+    fill_ledger: Rc<CosFillFrameLedger>,
 }
 
 #[derive(Clone)]
@@ -71,6 +77,7 @@ impl WorkerUmem {
                 umem: std::cell::RefCell::new(umem),
                 area,
                 total_frames,
+                fill_ledger: Rc::new(CosFillFrameLedger::new()),
             }),
         })
     }
@@ -94,6 +101,7 @@ impl WorkerUmem {
                 umem: std::cell::RefCell::new(umem),
                 area,
                 total_frames,
+                fill_ledger: Rc::new(CosFillFrameLedger::new()),
             }),
         })
     }
@@ -136,6 +144,33 @@ impl WorkerUmem {
 
     pub(super) fn allocation_ptr(&self) -> *const WorkerUmemInner {
         Rc::as_ptr(&self.inner)
+    }
+
+    /// #19311: register (or update) a binding's ingress RX fill pool size on
+    /// this UMEM's CoS fill-frame ledger.
+    pub(in crate::afxdp) fn register_fill_slot(&self, slot: u32, rx_fill_frames: u32) {
+        self.inner.fill_ledger.register_slot(slot, rx_fill_frames);
+    }
+
+    /// #19311: clone the lightweight `Rc<CosFillFrameLedger>` handle for a
+    /// `CoSQueueRuntime` (cold-path materialization only; never extends UMEM
+    /// lifetime).
+    pub(in crate::afxdp) fn fill_ledger(&self) -> Rc<CosFillFrameLedger> {
+        Rc::clone(&self.inner.fill_ledger)
+    }
+
+    /// #19311: borrow the CoS fill-frame ledger directly on the admission hot
+    /// path (zero refcount traffic).
+    #[inline]
+    pub(in crate::afxdp) fn fill_ledger_ref(&self) -> &CosFillFrameLedger {
+        &self.inner.fill_ledger
+    }
+
+    /// #19311: total RX fill frames belonging to ingress `slot` currently
+    /// pinned inside CoS queues across all bindings sharing this UMEM.
+    #[inline]
+    pub(in crate::afxdp) fn cos_pinned_fill_frames(&self, slot: u32) -> u32 {
+        self.inner.fill_ledger.pinned_frames(slot)
     }
 }
 
@@ -193,6 +228,7 @@ impl UmemAreaHandle {
                     )),
                     area,
                     total_frames: 1,
+                    fill_ledger: Rc::new(CosFillFrameLedger::new()),
                 }),
             },
         }

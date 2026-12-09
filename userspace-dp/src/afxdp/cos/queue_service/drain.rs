@@ -395,6 +395,9 @@ pub(in crate::afxdp) fn drain_exact_prepared_fifo_items_to_scratch(
         if let Some((error, fallback_dropped_bytes)) = drop_error {
             let dropped_bytes = match queue.hot.items.remove(index) {
                 Some(CoSPendingTxItem::Prepared(req)) => {
+                    // #19311: direct FIFO drop bypasses `cos_queue_pop_known_bucket`;
+                    // release the pinned ingress fill-frame count before recycling.
+                    account_cos_queue_fill_frame_remove(queue, req.recycle.fill_slot());
                     recycle_cancelled_prepared_offset_with_shared(
                         free_tx_frames,
                         pending_fill_frames,

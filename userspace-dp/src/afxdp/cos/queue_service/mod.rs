@@ -31,7 +31,8 @@ use crate::afxdp::{tx_frame_capacity, FastMap, FastSet, TX_BATCH_SIZE};
 use crate::xsk_ffi::xdp::XdpDesc;
 
 use super::{
-    compute_drain_target_bps, cos_effective_burst_bytes, cos_item_len,
+    account_cos_queue_fill_frame_remove, compute_drain_target_bps, cos_effective_burst_bytes,
+    cos_item_len,
     cos_queue_clear_orphan_snapshot_after_drop, cos_queue_front_with_cap, cos_queue_is_empty,
     cos_queue_peek_min_bucket, cos_queue_pop_known_bucket, cos_queue_push_front,
     cos_queue_remove_orphan_snapshot_at, cos_queue_v_min_consume_suspension,

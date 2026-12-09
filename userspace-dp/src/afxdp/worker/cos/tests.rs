@@ -253,6 +253,7 @@ fn build_worker_cos_statuses_aggregates_runtime_by_interface_and_queue() {
                     items: VecDeque::from([CoSPendingTxItem::Local(test_tx_request(80))]),
                     local_item_count: 1,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -274,6 +275,7 @@ fn build_worker_cos_statuses_aggregates_runtime_by_interface_and_queue() {
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             }],
             queue_indices_by_priority: std::array::from_fn(|_| Vec::new()),
             rr_index_by_priority: [0; COS_PRIORITY_LEVELS],
@@ -462,6 +464,7 @@ fn build_worker_cos_statuses_sums_owner_profile_without_breaking_hist_invariant(
                 items: VecDeque::new(),
                 local_item_count: 0,
                 cos_demote_empty_settles: 0,
+                pinned_fill_frames: 0,
             },
             flow_fair_state: None,
             v_min: crate::afxdp::types::VMinQueueState {
@@ -482,6 +485,7 @@ fn build_worker_cos_statuses_sums_owner_profile_without_breaking_hist_invariant(
                 sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
             },
             queue_lease_v8: None,
+            fill_ledger: None,
         }],
         queue_indices_by_priority: std::array::from_fn(|_| Vec::new()),
         rr_index_by_priority: [0; COS_PRIORITY_LEVELS],
@@ -729,6 +733,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -749,6 +754,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             },
             CoSQueueRuntime {
                 config: crate::afxdp::types::CoSQueueConfigState {
@@ -778,6 +784,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -798,6 +805,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             },
             CoSQueueRuntime {
                 config: crate::afxdp::types::CoSQueueConfigState {
@@ -827,6 +835,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -847,6 +856,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             },
         ],
         queue_indices_by_priority: std::array::from_fn(|_| Vec::new()),
@@ -1053,6 +1063,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -1073,6 +1084,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             },
             CoSQueueRuntime {
                 config: crate::afxdp::types::CoSQueueConfigState {
@@ -1102,6 +1114,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -1122,6 +1135,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             },
         ],
         queue_indices_by_priority: std::array::from_fn(|_| Vec::new()),
@@ -1288,6 +1302,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_interf
                 items: VecDeque::new(),
                 local_item_count: 0,
                 cos_demote_empty_settles: 0,
+                pinned_fill_frames: 0,
             },
             flow_fair_state: None,
             v_min: crate::afxdp::types::VMinQueueState {
@@ -1308,6 +1323,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_interf
                 sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
             },
             queue_lease_v8: None,
+            fill_ledger: None,
         }],
         queue_indices_by_priority: std::array::from_fn(|_| Vec::new()),
         rr_index_by_priority: [0; COS_PRIORITY_LEVELS],
@@ -1523,6 +1539,7 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -1543,6 +1560,7 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             },
             CoSQueueRuntime {
                 config: crate::afxdp::types::CoSQueueConfigState {
@@ -1572,6 +1590,7 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -1592,6 +1611,7 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             },
         ],
         queue_indices_by_priority: std::array::from_fn(|_| Vec::new()),
@@ -2655,6 +2675,7 @@ fn active_flow_buckets_peak_is_max_not_sum_across_workers() {
                     items: VecDeque::new(),
                     local_item_count: 0,
                     cos_demote_empty_settles: 0,
+                    pinned_fill_frames: 0,
                 },
                 flow_fair_state: Some(Box::new(ff)),
                 v_min: crate::afxdp::types::VMinQueueState {
@@ -2675,6 +2696,7 @@ fn active_flow_buckets_peak_is_max_not_sum_across_workers() {
                     sojourn: crate::afxdp::types::CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             }],
             queue_indices_by_priority: std::array::from_fn(|_| Vec::new()),
             rr_index_by_priority: [0; COS_PRIORITY_LEVELS],

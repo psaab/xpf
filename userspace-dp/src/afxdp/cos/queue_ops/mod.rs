@@ -430,6 +430,84 @@ pub(in crate::afxdp) fn cos_item_len(item: &CoSPendingTxItem) -> u64 {
     }
 }
 
+/// #19311: ingress binding slot whose RX fill frame is pinned by `item`, if
+/// any. `Local` items and `PreparedTxRecycle::FreeTxFrame` items return `None`
+/// because they do not pin an ingress RX fill frame.
+#[inline]
+pub(in crate::afxdp) fn cos_item_fill_slot(item: &CoSPendingTxItem) -> Option<u32> {
+    match item {
+        CoSPendingTxItem::Local(_) => None,
+        CoSPendingTxItem::Prepared(req) => req.recycle.fill_slot(),
+    }
+}
+
+/// #19311: increment both the per-queue cached `pinned_fill_frames` count and
+/// the worker-local `CosFillFrameLedger` for `fill_slot` when an item pinning
+/// an RX fill frame enters `queue`.
+#[inline]
+pub(in crate::afxdp) fn account_cos_queue_fill_frame_insert(
+    queue: &mut CoSQueueRuntime,
+    fill_slot: Option<u32>,
+) {
+    if let Some(slot) = fill_slot {
+        queue.hot.pinned_fill_frames = queue.hot.pinned_fill_frames.saturating_add(1);
+        if let Some(ledger) = queue.fill_ledger.as_ref() {
+            ledger.inc_pinned(slot);
+        }
+    }
+}
+
+/// #19311: decrement both the per-queue cached `pinned_fill_frames` count and
+/// the worker-local `CosFillFrameLedger` for `fill_slot` when an item pinning
+/// an RX fill frame leaves `queue`.
+#[inline]
+pub(in crate::afxdp) fn account_cos_queue_fill_frame_remove(
+    queue: &mut CoSQueueRuntime,
+    fill_slot: Option<u32>,
+) {
+    if let Some(slot) = fill_slot {
+        if let Some(ledger) = queue.fill_ledger.as_ref() {
+            debug_assert!(
+                queue.hot.pinned_fill_frames > 0,
+                "pinned_fill_frames remove past 0 (queue_id={}, slot={slot})",
+                queue.queue_id(),
+            );
+            ledger.dec_pinned(slot);
+        }
+        queue.hot.pinned_fill_frames = queue.hot.pinned_fill_frames.saturating_sub(1);
+    }
+}
+
+/// #19311: release any remaining `FillOnSlot*` counts from `fill_ledger` if a
+/// `CoSQueueRuntime` is dropped without draining (e.g. abrupt interface removal
+/// or test teardown). Lives alongside the push/pop fill-frame accounting
+/// helpers rather than in `types/cos.rs`.
+impl Drop for CoSQueueRuntime {
+    fn drop(&mut self) {
+        if self.hot.pinned_fill_frames == 0 {
+            return;
+        }
+        let Some(ledger) = self.fill_ledger.as_ref() else {
+            return;
+        };
+        for item in &self.hot.items {
+            if let Some(slot) = cos_item_fill_slot(item) {
+                ledger.dec_pinned(slot);
+            }
+        }
+        if let Some(ff) = self.flow_fair_state.as_ref() {
+            for bucket in &ff.flow_bucket_items {
+                for item in bucket {
+                    if let Some(slot) = cos_item_fill_slot(item) {
+                        ledger.dec_pinned(slot);
+                    }
+                }
+            }
+        }
+        self.hot.pinned_fill_frames = 0;
+    }
+}
+
 /// Whether a guaranteed exact queue DEMANDS its reserved rate: it is
 /// backlogged and its OWN token bucket covers the head packet, so the only
 /// thing that can hold it back is the shared root. Callers still apply the

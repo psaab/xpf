@@ -68,6 +68,13 @@ fn ensure_cos_interface_runtime_cold(
         return false;
     }
     let mut runtime = build_cos_interface_runtime(config, now_ns);
+    // #19311: attach the worker-local UMEM CoS fill-frame ledger to every
+    // materialized queue so all push/pop/settle/demote/reset/drop transitions
+    // maintain exact per-ingress-slot pinned fill-frame counts.
+    let fill_ledger = binding.umem.fill_ledger();
+    for queue in &mut runtime.queues {
+        queue.fill_ledger = Some(std::rc::Rc::clone(&fill_ledger));
+    }
     if let Some(iface_fast) = binding.cos.cos_fast_interfaces.get(&egress_ifindex) {
         // #13073: snapshot the root lease onto the runtime so shared_exact
         // admission never needs the fast map again (refreshed on swap by
@@ -255,6 +262,7 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
                     wheel_slot: 0,
                     items: VecDeque::new(),
                     local_item_count: 0,
+                    pinned_fill_frames: 0,
                     cos_demote_empty_settles: 0,
                 },
                 flow_fair_state: None,
@@ -276,6 +284,7 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
                     sojourn: CoSQueueSojourn::default(),
                 },
                 queue_lease_v8: None,
+                fill_ledger: None,
             })
             .collect(),
         queue_indices_by_priority,

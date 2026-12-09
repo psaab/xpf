@@ -780,6 +780,54 @@ Track queue occupancy in two dimensions:
 
 Both must be enforced even in FIFO-only mode.
 
+#### Shipped In-Place UMEM Fill-Frame Budget (#19311)
+
+On the zero-copy / in-place forwarding path (`PreparedTxRecycle::FillOnSlot*`),
+each queued `CoSPendingTxItem::Prepared` pins one RX fill frame owned by its
+ingress binding (`rx_fill_frames = rx_fill_frames_for_driver(driver,
+ring_entries) = 2 * ring_entries`, default 2,048 at `ring_entries = 1024`).
+`enqueue_cos_item` enforces two coupled UMEM fill-frame caps alongside the byte
+limits (`cos/fill_budget.rs`, tracked per queue in
+`CoSQueueHotState::pinned_fill_frames` and per ingress slot across shared-UMEM
+bindings in `WorkerUmem`'s worker-local `CosFillFrameLedger`):
+
+- **Per-queue fill-frame cap**: `(rx_fill_frames / 4).max(1)` (512 frames at
+  `ring_entries = 1024`), preventing any single backlogged queue from consuming
+  an ingress binding's shared CoS budget.
+- **Per-ingress-slot CoS budget with priority-exclusive strict-high reserve**:
+  `(rx_fill_frames / 2).max(1)` hard ceiling (1,024 frames at `ring_entries =
+  1024`), leaving at least half the RX fill pool (`1 * ring_entries`) outside
+  CoS for active RX fill-ring circulation, TX completions, and `pending_neigh`
+  (#15096). Inside that budget:
+  - The top 1/16 (`strict_high_reserve`, 64 frames at `ring_entries = 1024`;
+    min 1 whenever `slot_budget >= 2`) is reserved **exclusively** for
+    `strict-high` (`priority == 0`) queues. No number of saturated
+    non-`strict-high` queues (2, 6, 8, or more) can push `slot_pinned` past
+    `non_strict_high_ceiling` (960 frames at `ring_entries = 1024`), so
+    `strict-high` / control admission can never be starved.
+  - The next 1/16 (`quiet_headroom`, 64 frames at `ring_entries = 1024`,
+    between `slot_shared_limit = 896` and `non_strict_high_ceiling = 960`) is
+    reserved for low-occupancy non-`strict-high` queues (`pinned_fill_frames <
+    queue_headroom_min`, 16 frames at `ring_entries = 1024`).
+- **Fill-frame ECN marking & overflow policy**: admitted `FillOnSlot*` ECT
+  packets are CE-marked once `pinned_fill_frames >= queue_cap * 2 / 3` (341
+  frames at `ring_entries = 1024`) or, for non-`strict-high` queues, once
+  `slot_pinned >= slot_shared_limit * 2 / 3` (597 frames), giving large-buffer
+  `shared_exact` TCP flows smooth ECN backoff before hitting the fill-frame
+  drop cliff while never letting low-priority shared-pool saturation mark quiet
+  `strict-high` control traffic. Packets exceeding the fill-frame limits are
+  tail-dropped at CoS admission (`admission_buffer_drops` +
+  `dbg_cos_queue_overflow`, never inflating `tx_errors` and never ECN-marking a
+  doomed drop) with immediate recycling of the `FillOnSlot*` frame (honoring
+  custom `FillOnSlotWithOffset` recycle offsets) back to its owning ingress
+  binding's fill ring (`pending_fill_frames` or `shared_recycles`).
+- **RX backpressure accounting**: `worker/lifecycle.rs::rx_backpressure_backlog`
+  includes `binding.umem.cos_pinned_fill_frames(binding.slot)`; because the CoS
+  slot budget (`rx_fill_frames / 2 == ring_entries`) is strictly below
+  `max_pending_tx` (`2 * ring_entries`), CoS saturation alone never pauses RX
+  polling (no cross-class head-of-line blocking), while combined pre-CoS + CoS
+  pressure still triggers backpressure before fill exhaustion.
+
 ## Many-Core Scaling
 
 The previous draft used the word "sharding" too abstractly. The concrete model

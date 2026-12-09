@@ -931,6 +931,8 @@ pub(in crate::afxdp) struct CoSQueueRuntime {
     /// participate in v8 fair scheduling and incur zero overhead from
     /// the helpers' optional path.
     pub(in crate::afxdp) queue_lease_v8: Option<Arc<SharedCoSQueueLease>>,
+    /// #19311: worker-local `CosFillFrameLedger` handle (`Drop` lives in `cos/queue_ops/mod.rs`).
+    pub(in crate::afxdp) fill_ledger: Option<std::rc::Rc<crate::afxdp::umem::CosFillFrameLedger>>,
 }
 
 impl CoSQueueRuntime {
@@ -1057,6 +1059,8 @@ pub(in crate::afxdp) struct CoSQueueHotState {
     /// the hot path at line rate. Owner-only writes; no atomic
     /// needed (same discipline as `queued_bytes`).
     pub(in crate::afxdp) local_item_count: u32,
+    /// #19311: cached count of resident `FillOnSlot*` items (owner-only, O(1)).
+    pub(in crate::afxdp) pinned_fill_frames: u32,
     /// #1735: consecutive quiescent batch-settle observations on a
     /// lazily-promoted NON-exact flow-fair queue. Incremented by
     /// `maybe_demote_drained_best_effort` when the queue settles fully
