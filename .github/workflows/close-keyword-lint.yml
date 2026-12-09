@@ -1,6 +1,7 @@
-# close-keyword-lint.yml (#9551, #15241 A58-02, #19534): advisory check
+# close-keyword-lint.yml (#9551, #15241 A58-02, #19534, #19290): advisory check
 # refusing negated, scope-disclaimed, or hyphen-compound GitHub close
-# keywords on pull_request events.
+# keywords on `push` to `master`, manual `workflow_dispatch`, and
+# `pull_request` events.
 #
 # GitHub's close-keyword parser does not read negation and treats `-` as a
 # word boundary: a PR title, PR body, or commit message saying an issue stays
@@ -10,29 +11,40 @@
 # `half-fixed: #6728`). The title matters because a squash-landed commit's
 # subject IS the title.
 #
-# All PR legs live in scripts/close_keyword_lint_ci.sh -- the PR title, the
-# PR body, and every commit message in the PR's base..head range -- called
-# with the title and body passed through `env`, never interpolated into a
-# command line, so neither can inject shell.
+# All legs live in scripts/close_keyword_lint_ci.sh -- on `push` and
+# `workflow_dispatch`, every commit message in the resolved base..head range;
+# on `pull_request`, also the PR title and PR body (passed through `env`,
+# never interpolated into a command line, so neither can inject shell).
 #
-# Scope limit (#19534): this workflow runs on `pull_request` events only and
-# is advisory (master has no required status contexts). Direct-commit
-# landings (`git cherry-pick` + `git push origin master`, no PRs) do NOT
-# trigger it; they are checked by `make close-keyword-lint` in the Step 4
+# Advisory posture (#19534, #19290): this workflow runs on `push` to `master`,
+# `workflow_dispatch`, and `pull_request`, and is advisory (master has no
+# required status contexts; push-triggered CI runs after commits land).
+# Pre-push enforcement on direct-commit landings (`git cherry-pick` +
+# `git push origin master`) stays in `make close-keyword-lint` in the Step 4
 # landing checklist (.claude/skills/campaign/SKILL.md) and the opt-in local
 # `commit-msg` / `pre-push` hooks (`make install-git-hooks`). All paths call
 # `scripts/close_keyword_lint.py`, so there is exactly one grammar.
 #
-# `edited` is load-bearing in the trigger list: without it a PR title or
-# body edited after opening -- the #9016 shape -- would never re-run this
-# check.
-# `fetch-depth: 0` is load-bearing too: the commit-message leg needs the
-# full base..head range.
+# `edited` is load-bearing in the pull_request trigger list: without it a PR
+# title or body edited after opening -- the #9016 shape -- would never re-run
+# this check.
+# `fetch-depth: 0` is load-bearing too: range resolution and the commit-message
+# leg need full git history for the base..head range.
 name: close-keyword-lint
 
 on:
+  push:
+    branches:
+      - master
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Diff base git ref (default: HEAD~1)"
+        required: false
+        default: "HEAD~1"
+        type: string
 
 jobs:
   lint:
@@ -43,11 +55,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Resolve diff range
+        id: range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          DISPATCH_BASE_REF: ${{ inputs.base_ref }}
+        run: bash scripts/ci_resolve_range.sh --github-output
       - name: Refuse a negated close keyword
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
         run: bash scripts/close_keyword_lint_ci.sh

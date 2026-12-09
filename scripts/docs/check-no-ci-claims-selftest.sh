@@ -13,7 +13,7 @@ mkroot() {
 	local root="$tmp/$1"
 	mkdir -p "$root/docs/log" "$root/scripts"
 	printf '# Contract\nCI is advisory; see docs/ci-gate-contract.md.\n' >"$root/docs/ci-gate-contract.md"
-	printf '# Live docs\nThe CI tests workflow runs on every PR.\n' >"$root/docs/engineering-style.md"
+	printf '# Live docs\nThe CI tests workflow runs on every push to master, workflow_dispatch, and PR.\n' >"$root/docs/engineering-style.md"
 	printf '# Makefile\n' >"$root/Makefile"
 	printf '# Runner\n' >"$root/scripts/run-selftests.sh"
 	printf '# Archived claim\nThere is no CI in this repository.\n' >"$root/docs/log/claim.md"

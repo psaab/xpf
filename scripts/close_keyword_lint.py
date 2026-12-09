@@ -81,8 +81,9 @@ the lint's cells through `scripts/run-selftests.sh`, and
 `make test-close-keyword-lint-lib` runs them directly. `make close-keyword-lint`
 checks this branch's commit messages (`origin/master..HEAD`) and is part of the
 Step 4 direct-landing checklist, while `scripts/close_keyword_lint_ci.sh` is
-the three-leg PR wrapper called by `.github/workflows/close-keyword-lint.yml`
-(PR title, PR body, and commit range; advisory on `pull_request` events only).
+the CI wrapper called by `.github/workflows/close-keyword-lint.yml`
+(commit range on `push` to `master` and `workflow_dispatch`; PR title, PR body,
+and commit range on `pull_request`; advisory).
 The opt-in `commit-msg` and `pre-push` hooks are installed by
 `make install-git-hooks` (`pre-push` covers `git cherry-pick` + `git push`,
 since `cherry-pick` does not invoke `commit-msg`).

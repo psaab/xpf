@@ -6,22 +6,25 @@
 > Rust-test-only regression in policy/NAT/HA packet behavior could pass
 > the ordinary green gate unobserved, with no contract saying so.
 
-`.github/workflows/test.yml` (`CI tests`) runs on every PR. Its status
-contexts—`CI tests / Harness census and self-test`, `CI tests / Go
-build and affected tests`, `CI tests / Rust workspace compile
+`.github/workflows/test.yml` (`CI tests`) runs on every `push` to `master`
+(the direct-commit landing workflow since 2026-11-05; see
+`docs/close-all-issues-plan.md` Section 7), manual `workflow_dispatch`
+(with optional `base_ref` input defaulting to `HEAD~1`), and `pull_request`
+(#19290). Its status contexts—`CI tests / Harness census and self-test`,
+`CI tests / Go build and affected tests`, `CI tests / Rust workspace compile
 check`, `CI tests / Proto header and regen check`, and the advisory
-`CI tests / Advisory tooling (shellcheck + Python subset)`—do not block
-merges until required in master branch rulesets. This contract lists
-every job command in that workflow and the issue-relevant manual
-policy/NAT/HA dataplane gates it does not run, plus where results
+`CI tests / Advisory tooling (shellcheck + Python subset)`—are advisory and
+do not block pushes/merges until required in master branch rulesets. This
+contract lists every job command in that workflow and the issue-relevant
+manual policy/NAT/HA dataplane gates it does not run, plus where results
 are recorded.
 
 ## What ordinary green CI runs
 
 | Job | Command | Source of truth |
 |---|---|---|
-| Harness census and self-test | `sh scripts/harness-census.sh`, then `bash ./test/incus/harness-census-selftest.sh` (runnable-harness reachability census and mutation self-test; examines no packets), then the rust-source census (`python3 scripts/rust-source-census-13961.py --self-test` and `... userspace-dp/src`, #16465), then the remaining hermetic censuses (#16474): `bash scripts/go-skip-census.sh`, `sh scripts/ignored-cell-census.sh`, and their self-tests `bash ./test/incus/go-skip-census-selftest.sh` / `bash ./test/incus/ignored-cell-census-selftest.sh` — a new undeclared `t.Skip` or `#[ignore]` reds this job; then (#18645, each step `if: ${{ !cancelled() }}` so it runs after an earlier red, #18611) the instruction census in PR mode, `python3 scripts/instructions-census.py --base "$BASE_SHA"` (the job checks out with `fetch-depth: 0`; it fails marker syntax anywhere and an expired Review-by only in files the PR touches), the mirror census `python3 scripts/mirror-census.py`, and the self-tests `bash ./test/incus/instructions-census-selftest.sh`, `bash ./test/incus/mirror-census-selftest.sh` and `bash ./scripts/next-deb-version-selftest.sh` | `test.yml` job `census` |
-| Go build and affected tests | `go build ./...`, then `make check-nft-deadcode`, then `bash scripts/ci_affected_go_tests.sh "$BASE_SHA" "$HEAD_SHA"` (changed packages + reverse importers; unresolved non-Go changes seed all, never-read allowlist paths do not; tree-census packages always run; test source-read edges cover relative and repo-root paths; renames select both sides); any HEAD-red package fails the build — the strict pre-#16723 gate, no base comparison. `--packages-file scripts/go-16723-packages.txt` runs the #16723 cohort through the same selection plus a base differential: `PASS → FAIL` blocks, `FAIL → FAIL` is reported as baseline-red, and build/timeout/no-verdict states are VOID and fail closed. `scripts/ci_affected_go_tests_selftest.sh` commits fixture-only changes in each cohort package, pins green→red/red→red behavior, and asserts the default two-SHA mode stays strict on a base-red/head-red package. | `test.yml` job `go` (`Go build and affected tests`) |
+| Harness census and self-test | `bash scripts/ci_resolve_range.sh --github-output` (resolves `BASE_SHA`/`HEAD_SHA` from `github.event.before` with `HEAD~1` fallback on `push`, `inputs.base_ref` defaulting to `HEAD~1` on `workflow_dispatch`, or PR base/head on `pull_request`, #19290), `sh scripts/harness-census.sh`, then `bash ./test/incus/harness-census-selftest.sh` (runnable-harness reachability census and mutation self-test; examines no packets), then the rust-source census (`python3 scripts/rust-source-census-13961.py --self-test` and `... userspace-dp/src`, #16465), then the remaining hermetic censuses (#16474): `bash scripts/go-skip-census.sh`, `sh scripts/ignored-cell-census.sh`, and their self-tests `bash ./test/incus/go-skip-census-selftest.sh` / `bash ./test/incus/ignored-cell-census-selftest.sh` — a new undeclared `t.Skip` or `#[ignore]` reds this job; then (#18645, each step `if: ${{ !cancelled() }}` so it runs after an earlier red, #18611) the instruction census in diff-base mode, `python3 scripts/instructions-census.py --base "$BASE_SHA"` (the job checks out with `fetch-depth: 0`; it fails marker syntax anywhere and an expired date only in files the push/PR touches), the mirror census `python3 scripts/mirror-census.py`, the self-tests `bash ./test/incus/instructions-census-selftest.sh`, `bash ./test/incus/mirror-census-selftest.sh` and `bash ./scripts/next-deb-version-selftest.sh`, and the tracked-artefact census (`XPF_REQUIRE_GIT=1 sh scripts/tracked-artefact-census.sh` plus `sh scripts/tracked-artefact-census-selftest.sh`, #17317) | `test.yml` job `census` |
+| Go build and affected tests | `bash scripts/ci_resolve_range.sh --github-output` (with `if: ${{ !cancelled() }}`), `go build ./...`, `bash scripts/ci_affected_go_tests_selftest.sh`, `make check-nft-deadcode`, then `XPF_AUDIT_BASE_REF="$BASE_SHA" XPF_REQUIRE_GIT=1 bash scripts/ci_affected_go_tests.sh "$BASE_SHA" "$HEAD_SHA"` (changed packages + reverse importers; unresolved non-Go changes seed all, never-read allowlist paths do not; tree-census packages always run, with `XPF_AUDIT_BASE_REF` keeping `pkg/refactoraudit` non-vacuous on `push` to `master` and `workflow_dispatch`, #19290; test source-read edges cover relative and repo-root paths; renames select both sides); any HEAD-red package fails the build — the strict pre-#16723 gate, no base comparison. `--packages-file scripts/go-16723-packages.txt` runs the #16723 cohort (gated on `steps.range.outcome == 'success'` and PR body or `has_16723`) through the same selection plus a base differential: `PASS → FAIL` blocks, `FAIL → FAIL` is reported as baseline-red, and build/timeout/no-verdict states are VOID and fail closed. `scripts/ci_affected_go_tests_selftest.sh` commits fixture-only changes in each cohort package, pins green→red/red→red behavior, and asserts the default two-SHA mode stays strict on a base-red/head-red package. | `test.yml` job `go` (`Go build and affected tests`) |
 | Rust workspace compile check | `cargo check --manifest-path userspace-dp/Cargo.toml --workspace --all-targets`, then `make clippy-rust` (#17200: leg 1 is the full `--all-targets` clippy with `-D unfulfilled_lint_expectations`, so a stale `#[expect(clippy::…)]` reds it — that lint is warn-level, so the targeted deny, not `-D warnings`, makes it gating — plus leg 2 denying `clippy::correctness`/`clippy::suspicious` with `clippy::duplicate_mod` allowed for the intentional shim-parity multi-load) | `test.yml` job `rust`, steps `Check Rust workspace and all targets` and `Clippy Rust workspace and all targets (#17200)` |
 | Proto header and regen check | `make proto-check`, then `make proto-regen-check` (pinned protoc regen-diff; #16195) | `test.yml` job `proto` |
 Scoped deadcode is the exception to the Go job's main toolchain: that
@@ -41,9 +44,10 @@ exit 1.
 
 `test.yml` job `tooling` (`Advisory tooling (shellcheck + Python
 subset)`, `make tooling-check` → `sh scripts/ci_tooling_check.sh`) is
-**advisory**: it reports on PRs but MUST NOT be required in master
-branch rulesets until a baseline-green period on master is recorded
-here. It is decoupled from the proto leg and from
+**advisory**: it reports on pushes to `master`, `workflow_dispatch`, and
+PRs, and MUST NOT be required in master branch rulesets until a
+baseline-green period on master is recorded here. It is decoupled from
+the proto leg and from
 `scripts/run-selftests.sh` whole (that runner is non-hermetic); it
 runs only the bounded subset below, directly:
 
@@ -170,7 +174,9 @@ packet-level run with no ledger row was not measured.
 
 If it is not in the "What ordinary green CI runs" table, a green `CI tests`
 run did not examine it; `.github/workflows/close-keyword-lint.yml` also runs
-on every PR, but checks only PR text and commit messages. In particular: **a
+on every `push` to `master`, `workflow_dispatch`, and `pull_request`,
+checking commit messages across the resolved diff range (plus PR title and
+body on `pull_request`). In particular: **a
 Rust-test-only policy/NAT/HA regression is explicitly out of scope of the
 ordinary green gate** until the workflow header's promotion note ("Keep the
 all-targets compile check until `cargo test --workspace` is green") is

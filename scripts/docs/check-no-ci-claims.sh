@@ -2,12 +2,15 @@
 # Stale no-CI claim guard (#12632).
 #
 # CI exists and is advisory: `.github/workflows/close-keyword-lint.yml`
-# (#9551, 2026-09-23) runs the close-keyword lint on every PR, and
-# `.github/workflows/test.yml` ("CI tests", 2026-10-01) runs the harness
-# census, affected Go tests, and the Rust workspace compile check on
-# every PR. None of those checks blocks merges until required in master
-# branch rulesets, and the packet-level gates stay manual — that whole
-# contract lives in docs/ci-gate-contract.md, the single source of truth.
+# (#9551, 2026-09-23; push/dispatch #19290) runs the close-keyword lint on
+# every push to `master`, `workflow_dispatch`, and PR, and
+# `.github/workflows/test.yml` ("CI tests", 2026-10-01; push/dispatch #19290)
+# runs the harness census, proto check, advisory tooling, affected Go tests,
+# and Rust workspace compile/clippy/lint checks on every push to `master`,
+# `workflow_dispatch`, and PR. None of those checks blocks pushes/merges until
+# required in master branch rulesets, and the packet-level gates stay manual —
+# that whole contract lives in docs/ci-gate-contract.md, the single source of
+# truth.
 #
 # Live prose that still asserts there is NO CI at all sends maintainers
 # to the wrong enforcement surface (#12444 fixed the first set; master
@@ -107,9 +110,9 @@ for phrase in "${phrases[@]}"; do
 	elif [ "$rc" -eq 0 ]; then
 		echo "ERROR: stale no-CI claim \"$phrase\" found:" >&2
 		printf '%s\n' "$out" >&2
-		echo "       CI is advisory but real (close-keyword-lint on every" >&2
-		echo "       PR since 2026-09-23; CI tests since 2026-10-01). Reword" >&2
-		echo "       to that reality and point at docs/ci-gate-contract.md." >&2
+		echo "       CI is advisory but real (close-keyword-lint and CI tests" >&2
+		echo "       run on pushes to master, workflow_dispatch, and PRs)." >&2
+		echo "       Reword to that reality and point at docs/ci-gate-contract.md." >&2
 		status=1
 	fi
 done

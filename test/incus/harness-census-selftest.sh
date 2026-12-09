@@ -548,13 +548,24 @@ EXPECTED_CENSUS_JOB="$(cat <<'EXPECTED_CENSUS_JOB_EOF'
     env:
       TMPDIR: /tmp
     steps:
-      # #18645: full history, so the instruction census can diff against
-      # the PR's base (its PR mode fails closed without a merge-base).
+      # #18645, #19290: full history, so the instruction census can diff against
+      # the resolved base (push before / PR base / dispatch base_ref).
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Prepare temporary directory
         run: mkdir -p "$TMPDIR"
+      - name: Resolve diff range
+        id: range
+        if: ${{ !cancelled() }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          DISPATCH_BASE_REF: ${{ inputs.base_ref }}
+        run: bash scripts/ci_resolve_range.sh --github-output
       - name: Census runnable-harness reachability
         if: ${{ !cancelled() }}
         run: sh scripts/harness-census.sh
@@ -585,17 +596,17 @@ EXPECTED_CENSUS_JOB="$(cat <<'EXPECTED_CENSUS_JOB_EOF'
       - name: Self-test the ignored-cell census
         if: ${{ !cancelled() }}
         run: bash ./test/incus/ignored-cell-census-selftest.sh
-      # #18645: expiry markers and mirrored doc blocks. Hermetic file scans.
-      # The instruction census runs in PR mode: marker syntax everywhere, an
-      # expired Review-by only in files this PR touches (so a calendar day
-      # cannot red every open PR). Its --online --all sweep (closed issues,
-      # every date) is the campaign keeper's, not CI's. `!cancelled()` runs each step even when an earlier
-      # census step already failed, so one red cannot hide the next (#18611);
-      # the job still fails.
+      # #18645, #19290: expiry markers and mirrored doc blocks. Hermetic file scans.
+      # The instruction census runs in diff-base mode: marker syntax everywhere,
+      # an expired date only in files this push/PR touches (so a calendar day
+      # cannot red every unrelated push or PR). Its --online --all sweep (closed
+      # issues, every date) is the campaign keeper's, not CI's. `!cancelled()`
+      # runs each step even when an earlier census step already failed, so one
+      # red cannot hide the next (#18611); the job still fails.
       - name: Instruction census (expiry markers)
         if: ${{ !cancelled() }}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
         run: python3 scripts/instructions-census.py --base "$BASE_SHA"
       - name: Self-test the instruction census
         if: ${{ !cancelled() }}
@@ -626,8 +637,9 @@ EXPECTED_CENSUS_JOB_EOF
 # checks must pass. The ordered column-0 lines must equal the expected
 # four: an explicit `? defaults` key or any extra top-level key changes
 # them while a key-name grep misses colon-less explicit keys. The `on:`
-# block must be exactly `pull_request:`: retargeting the trigger would
-# silently stop the check from running on PRs. There must be exactly one
+# block must match the pinned push-to-master, pull_request, and
+# workflow_dispatch triggers (#19290): retargeting the trigger would
+# silently stop the check from running on direct pushes to master or PRs. There must be exactly one
 # `  census:` line, and every jobs-level line must be a plain two-space
 # job key: a copy of the literal inside a block or quoted scalar would
 # otherwise satisfy the slice while the real job fails open. Lines must
@@ -646,7 +658,17 @@ EXPECTED_TOP_LEVEL_LINES_EOF
 ON_BLOCK="$(awk '/^on:/{p=1; print; next} /^[^[:space:]#]/{p=0} p' "$CI_WORKFLOW" 2>/dev/null)"
 EXPECTED_ON_BLOCK="$(cat <<'EXPECTED_ON_BLOCK_EOF'
 on:
+  push:
+    branches:
+      - master
   pull_request:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Diff base git ref (default: HEAD~1)"
+        required: false
+        default: "HEAD~1"
+        type: string
 EXPECTED_ON_BLOCK_EOF
 )"
 CENSUS_JOB_COUNT="$(grep -c '^  census:' "$CI_WORKFLOW" 2>/dev/null || true)"

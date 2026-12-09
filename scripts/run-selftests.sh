@@ -288,6 +288,7 @@ scripts/miri-census.sh
 scripts/miri-leg.sh
 scripts/debug-leg-census-selftest.sh
 test/incus/miri-census-selftest.sh
+scripts/ci_resolve_range.sh
 scripts/close_keyword_lint_ci.sh
 scripts/proto_regen_check.sh
 scripts/proto-regen-check-selftest.sh

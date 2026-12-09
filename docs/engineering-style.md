@@ -288,15 +288,21 @@ it (deleting it broke in-flight concurrent builds, #18839):
    a tracking issue and cross-reference it. Don't silently expand
    scope.
 
-6. **All code changes go through a PR.** No direct pushes to `master`
-   for code — not for one-line fixes, not for hotfixes, not for revert
-   commits. The PR flow is where reviewers catch what tests miss,
-   where live data gets contrasted against the hypothesis, and where
-   the commit message and PR body become the permanent record of why
-   the change was made. Skipping it to "save time" is how regressions
-   land. Docs-only maintenance skills that explicitly direct-push
-   (e.g. `/sync-history`) are the only exception and must be declared
-   in their `SKILL.md`.
+6. **Every code change is reviewed on a topic branch before landing on
+   `master`.** Under the direct-commit landing discipline (user directive
+   2026-11-05; canonical rules in [`close-all-issues-plan.md`](close-all-issues-plan.md)
+   Section 7 and `.claude/skills/campaign/SKILL.md` Step 4), work does not
+   open PRs or create merge commits: lanes develop on `fix/<issue>-<slug>`,
+   clear three hostile review seats plus cluster gates (or recorded
+   docs/test-only classification), and the parent lands commits onto `master`
+   by `git cherry-pick` + `git push origin master`. Skipping review/gating
+   to "save time" is how regressions land. Advisory CI workflows
+   (`.github/workflows/test.yml` and `.github/workflows/close-keyword-lint.yml`)
+   run on every push to `master` as well as `workflow_dispatch` and
+   `pull_request`; see [`ci-gate-contract.md`](ci-gate-contract.md). Docs-only
+   maintenance skills that explicitly direct-push without a review branch
+   (e.g. `/sync-history`) are the only exception and must be declared in
+   their `SKILL.md`.
 
 ## Workflow for every change
 
@@ -490,12 +496,16 @@ the mechanics, so this section is sequencing only.
    A counter that stays flat is not a failure of the technique; it is the
    answer, and it belongs in the PR body next to the ones that moved.
 
-9. **PR open + declared-pool triple review + merge** — see
-   "PR discipline" and "Merging" below for the body template and
-   mechanics. Reviews use only the declared model pool (Muse
-   Wonder, Opus 5.5, Codex-6 Astra, GLM-5.3, Kimi K3.1 Pro);
-   Copilot is not part of any review gate (user directive
-   2026-10-26) — never request, wait for, or evaluate it.
+9. **Declared-pool triple review + direct-commit landing** — under the
+   2026-11-05 direct-commit landing directive (canonical rules in
+   [`close-all-issues-plan.md`](close-all-issues-plan.md) Section 7 and
+   `.claude/skills/campaign/SKILL.md` Step 4), lanes develop on
+   `fix/<issue>-<slug>` without opening PRs or creating merge commits; the
+   parent lands cleared commits onto `master` via `git cherry-pick` +
+   `git push origin master`. Reviews use only the declared model pool (Muse
+   Wonder, Opus 5.5, Codex-6 Astra, GLM-5.3, Kimi K3.1 Pro); Copilot is not
+   part of any review gate (user directive 2026-10-26) — never request, wait
+   for, or evaluate it.
 
    Three independent hostile reviewers from the pool review the
    final head (see `.claude/skills/campaign/SKILL.md` Step 3 and
@@ -504,14 +514,15 @@ the mechanics, so this section is sequencing only.
    same branch, non-issues get a short written disposition.
 
    Iterate until all three reviewers are clean (or have explicit-
-   with-reason dispositions), then merge once the findings are
+   with-reason dispositions), then land once the findings are
    resolved AND the gates below are green. If the diff grows in
-   response to review, push and re-dispatch — reviewers re-review
-   the new HEAD.
+   response to review, push the branch and re-dispatch — reviewers
+   re-review the new HEAD.
 
-   **CI exists but is advisory and does not run the Rust test suite** (see
-   [`ci-gate-contract.md`](ci-gate-contract.md); the table below remains the
-   merge criterion. Run the gates that apply to your diff.
+   **CI runs on every `push` to `master`, `workflow_dispatch`, and
+   `pull_request`, but is advisory and does not run the Rust test suite**
+   (see [`ci-gate-contract.md`](ci-gate-contract.md)); the table below
+   remains the landing criterion. Run the gates that apply to your diff.
 
    Run what your diff touches, not all of them every time:
 
@@ -707,8 +718,9 @@ inlining. Treat the trend as a defect, not a style preference.
   be demoted to [WATCH] or pruned. `TestAcceptedEntriesAreLive` fails closed
   on the next `make test-go` run, even when the touched-file set is empty.
   GitHub Actions CI runs the harness self-test and changed-package Go tests
-  on every PR, but does not run repo-wide `make test-go`; run that target
-  before merge when the change affects the tree-global accepted-entry gate.
+  on every `push` to `master`, `workflow_dispatch`, and `pull_request`, but
+  does not run repo-wide `make test-go`; run that target before landing when
+  the change affects the tree-global accepted-entry gate.
 - Keeping the global heatmap current is `make audit-refresh`'s job; its lag
   fails nothing. See `docs/refactoring-audit.md` "The three gates".
 
@@ -1468,17 +1480,22 @@ Enforcement scope (each surface calls `scripts/close_keyword_lint.py`):
   `docs/close-all-issues-plan.md` Section 7 and `.claude/skills/campaign/SKILL.md`
   Step 4):** run `make close-keyword-lint` (`origin/master..HEAD`) in the Step 4
   landing checklist before `git cherry-pick` + `git push origin master`.
-  Because `git cherry-pick` does not invoke `commit-msg` and direct pushes do
-  not trigger `pull_request` workflows, install the opt-in local hooks with
-  `make install-git-hooks` (which installs both `commit-msg` and `pre-push`).
-- **Pull requests (advisory):** the `close-keyword-lint` GitHub Actions workflow
-  (`.github/workflows/close-keyword-lint.yml`) calls
-  `scripts/close_keyword_lint_ci.sh` on `opened`, `edited`, `synchronize`, and
-  `reopened` events to check the PR title, PR body, and commit range (passing
-  title and body through `env`, never interpolated into a command line). It is
-  advisory because master has no required status contexts, and it does not run
-  on direct pushes to `master`. The separate `CI tests` workflow also runs on
-  every PR; the current workflow contract and its manual-gate limits are in
+  Because `git cherry-pick` does not invoke `commit-msg` and push-triggered CI
+  runs after commits reach `master` (advisory), install the opt-in local hooks
+  with `make install-git-hooks` (which installs both `commit-msg` and
+  `pre-push`) as a pre-push backstop.
+- **GitHub Actions CI (advisory):** the `close-keyword-lint` workflow
+  (`.github/workflows/close-keyword-lint.yml`) resolves its diff range via
+  `scripts/ci_resolve_range.sh` and calls `scripts/close_keyword_lint_ci.sh`
+  on every `push` to `master`, manual `workflow_dispatch`, and `pull_request`
+  (`opened`, `edited`, `synchronize`, `reopened`). On `push` and
+  `workflow_dispatch` it checks every commit message in `$BASE_SHA..$HEAD_SHA`;
+  on `pull_request` it also checks the PR title and PR body (passing title and
+  body through `env`, never interpolated into a command line). It is advisory
+  because master has no required status contexts. The separate `CI tests`
+  workflow (`.github/workflows/test.yml`) likewise runs on every `push` to
+  `master`, `workflow_dispatch`, and `pull_request`; the current workflow
+  contract and its manual-gate limits are in
   [`ci-gate-contract.md`](ci-gate-contract.md).
 - **`make selftest`:** depends on `close-keyword-lint` (`Makefile`
   `selftest: close-keyword-lint`) before running `scripts/run-selftests.sh`.

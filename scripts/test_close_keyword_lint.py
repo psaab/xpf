@@ -470,8 +470,13 @@ def new_repo(d):
     return git_in(d, "rev-parse", "HEAD").stdout.strip()
 
 
-def run_ci(repo, body, base, head, title=""):
-    env = clean_env(PR_TITLE=title, PR_BODY=body, PR_NUMBER="7", BASE_SHA=base, HEAD_SHA=head)
+def run_ci(repo, body, base, head, title="", event_name=None):
+    extra = dict(PR_TITLE=title, PR_BODY=body, PR_NUMBER="7", BASE_SHA=base, HEAD_SHA=head)
+    env = clean_env(**extra)
+    if event_name is None:
+        env.pop("EVENT_NAME", None)
+    else:
+        env["EVENT_NAME"] = event_name
     return subprocess.run(["bash", str(CI)], cwd=repo, env=env, capture_output=True, text=True)
 
 
@@ -546,6 +551,40 @@ class CiLegsTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertFalse(Path(d, "pwned-a").exists())
             self.assertFalse(Path(d, "pwned-b").exists())
+
+    def test_push_and_workflow_dispatch_check_commits_only(self):
+        # (#19290) push and workflow_dispatch have no PR title/body; they must
+        # still refuse a bad commit message and ignore PR-only inputs.
+        for ev in ("push", "workflow_dispatch"):
+            with self.subTest(event_name=ev), tempfile.TemporaryDirectory() as d:
+                base, head = self._repo(d, "subject\n\nIt does not fix #33.")
+                res = run_ci(d, "", base, head, title="", event_name=ev)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("REFUSED commit ", res.stdout)
+                self.assertIn("CLOSES #33", res.stdout)
+
+            with self.subTest(event_name=ev, clean=True), tempfile.TemporaryDirectory() as d:
+                base, head = self._repo(d, "subject\n\nRefs #33")
+                # Even if stray PR_TITLE/PR_BODY env vars held negated text,
+                # push/workflow_dispatch must skip the PR-only legs.
+                res = run_ci(
+                    d,
+                    "This does not close #99",
+                    base,
+                    head,
+                    title="does not fix #98",
+                    event_name=ev,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_unknown_and_empty_event_name_fail_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            base, head = self._repo(d, "subject")
+            for bad in ("schedule", ""):
+                with self.subTest(event_name=bad):
+                    res = run_ci(d, "", base, head, event_name=bad)
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    self.assertIn("unsupported EVENT_NAME", res.stderr)
 
 
 class CommitHookTest(unittest.TestCase):

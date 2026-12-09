@@ -1,6 +1,8 @@
-# These checks report on every PR but do not block merges until status contexts
-# are required in master branch rulesets. Do not require the Go job while
-# ordinary affected-package selections are red on master.
+# These checks run on every push to `master` (direct-commit landing workflow
+# since 2026-11-05), manual `workflow_dispatch`, and `pull_request` (#19290).
+# They are advisory until status contexts are required in master branch
+# rulesets. Do not require the Go job while ordinary affected-package
+# selections are red on master.
 # Owner action, once those baselines are green: require `CI tests / Go build
 # and affected tests`, `CI tests / Rust workspace compile check`, and
 # `CI tests / Harness census and self-test`.
@@ -15,7 +17,17 @@
 name: CI tests
 
 on:
+  push:
+    branches:
+      - master
   pull_request:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Diff base git ref (default: HEAD~1)"
+        required: false
+        default: "HEAD~1"
+        type: string
 
 permissions:
   contents: read
@@ -32,13 +44,24 @@ jobs:
     env:
       TMPDIR: /tmp
     steps:
-      # #18645: full history, so the instruction census can diff against
-      # the PR's base (its PR mode fails closed without a merge-base).
+      # #18645, #19290: full history, so the instruction census can diff against
+      # the resolved base (push before / PR base / dispatch base_ref).
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Prepare temporary directory
         run: mkdir -p "$TMPDIR"
+      - name: Resolve diff range
+        id: range
+        if: ${{ !cancelled() }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          DISPATCH_BASE_REF: ${{ inputs.base_ref }}
+        run: bash scripts/ci_resolve_range.sh --github-output
       - name: Census runnable-harness reachability
         if: ${{ !cancelled() }}
         run: sh scripts/harness-census.sh
@@ -69,17 +92,17 @@ jobs:
       - name: Self-test the ignored-cell census
         if: ${{ !cancelled() }}
         run: bash ./test/incus/ignored-cell-census-selftest.sh
-      # #18645: expiry markers and mirrored doc blocks. Hermetic file scans.
-      # The instruction census runs in PR mode: marker syntax everywhere, an
-      # expired Review-by only in files this PR touches (so a calendar day
-      # cannot red every open PR). Its --online --all sweep (closed issues,
-      # every date) is the campaign keeper's, not CI's. `!cancelled()` runs each step even when an earlier
-      # census step already failed, so one red cannot hide the next (#18611);
-      # the job still fails.
+      # #18645, #19290: expiry markers and mirrored doc blocks. Hermetic file scans.
+      # The instruction census runs in diff-base mode: marker syntax everywhere,
+      # an expired date only in files this push/PR touches (so a calendar day
+      # cannot red every unrelated push or PR). Its --online --all sweep (closed
+      # issues, every date) is the campaign keeper's, not CI's. `!cancelled()`
+      # runs each step even when an earlier census step already failed, so one
+      # red cannot hide the next (#18611); the job still fails.
       - name: Instruction census (expiry markers)
         if: ${{ !cancelled() }}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
         run: python3 scripts/instructions-census.py --base "$BASE_SHA"
       - name: Self-test the instruction census
         if: ${{ !cancelled() }}
@@ -179,6 +202,17 @@ jobs:
           fetch-depth: 0
       - name: Prepare Go temporary directories
         run: mkdir -p "$TMPDIR" "$GOTMPDIR" "$GOCACHE"
+      - name: Resolve diff range
+        id: range
+        if: ${{ !cancelled() }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          DISPATCH_BASE_REF: ${{ inputs.base_ref }}
+        run: bash scripts/ci_resolve_range.sh --github-output
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -214,16 +248,23 @@ jobs:
           XPF_DEADCODE_REQUIRE: "1"
       - name: Test affected Go packages
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          XPF_AUDIT_BASE_REF: ${{ steps.range.outputs.base_sha }}
+          XPF_REQUIRE_GIT: "1"
         run: bash scripts/ci_affected_go_tests.sh "$BASE_SHA" "$HEAD_SHA"
-      # #16723: compare its full package cohort with the PR base. Existing
-      # baseline reds are reported; only a base-green package regression blocks.
+      # #16723, #19290: compare its full package cohort with the resolved base.
+      # Existing baseline reds are reported; only a base-green package regression
+      # blocks. `steps.range.outcome == 'success'` prevents empty BASE_SHA/HEAD_SHA
+      # if range resolution failed, and `has_16723` covers the full git range
+      # across pushes (>20 commits included), workflow_dispatch, and PR commits.
       - name: "Check #16723 cohort base-green rule"
-        if: ${{ !cancelled() && contains(github.event.pull_request.body, '#16723') }}
+        if: ${{ !cancelled() && steps.range.outcome == 'success' && ((github.event_name == 'pull_request' && contains(github.event.pull_request.body, '#16723')) || steps.range.outputs.has_16723 == 'true') }}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          XPF_AUDIT_BASE_REF: ${{ steps.range.outputs.base_sha }}
+          XPF_REQUIRE_GIT: "1"
         run: bash scripts/ci_affected_go_tests.sh --packages-file scripts/go-16723-packages.txt "$BASE_SHA" "$HEAD_SHA"
 
   rust:

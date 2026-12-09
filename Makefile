@@ -1379,10 +1379,11 @@ test-target-services-lib:
 # close keyword. GitHub's parser does not read negation and treats `-` as a
 # word boundary, so a sentence saying an issue stays open or a hyphen compound
 # (`fail-closed #N`, `half-fixed: #N`) closes that issue when it reaches the
-# default branch. scripts/close_keyword_lint_ci.sh holds all three pull-request
-# legs (title, body, and commit range) for the advisory PR workflow. Direct-
-# commit landings check commits via `make close-keyword-lint` (Step 4 checklist)
-# and the opt-in `commit-msg` / `pre-push` hooks. `make selftest` reaches the
+# default branch. scripts/close_keyword_lint_ci.sh holds the CI legs (commit
+# range on push to master and workflow_dispatch; PR title, body, and commit
+# range on pull_request) for the advisory CI workflow. Pre-push enforcement on
+# direct-commit landings checks commits via `make close-keyword-lint` (Step 4
+# checklist) and the opt-in `commit-msg` / `pre-push` hooks. `make selftest` reaches the
 # lint's cells through scripts/run-selftests.sh's `scripts/test_*.py` glob.
 #   close-keyword-lint           lint this branch's commit messages
 #                                (origin/master..HEAD); PR=<n> lints that PR's

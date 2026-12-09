@@ -549,7 +549,8 @@ skill. Work lands on `master` as ordinary commits:
   landing by `make close-keyword-lint` (`.claude/skills/campaign/SKILL.md`
   Step 4) and locally by the opt-in `commit-msg` and `pre-push` hooks
   (`make install-git-hooks`), since `git cherry-pick` skips
-  `commit-msg` and direct pushes bypass the `pull_request` workflow.
+  `commit-msg` and the push-triggered `close-keyword-lint` CI workflow
+  runs post-push as an advisory check (#19290).
 
 ## 8. Host isolation and test execution
 

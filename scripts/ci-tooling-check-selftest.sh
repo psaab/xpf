@@ -54,7 +54,9 @@ mkdir -p "$SCRATCH/fixture"
 		userspace-dp/build_support/dp-source-stamp.sh \
 		userspace-dp/build_support/build-helper.sh \
 		"$SCRATCH/fixture/userspace-dp/build_support/"
-	cp docs/install-images.md "$SCRATCH/fixture/docs/"
+	cp docs/install-images.md docs/ci-gate-contract.md docs/engineering-style.md "$SCRATCH/fixture/docs/"
+	mkdir -p "$SCRATCH/fixture/.github/workflows"
+	cp .github/workflows/test.yml .github/workflows/close-keyword-lint.yml "$SCRATCH/fixture/.github/workflows/"
 	cp Makefile "$SCRATCH/fixture/"
 	# test_skill_file_push_lint.py checks both shipped skill trees (.claude and .codex).
 	mkdir -p "$SCRATCH/fixture/.claude" "$SCRATCH/fixture/.codex"
