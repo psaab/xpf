@@ -128,7 +128,9 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame(
     apply_nat_on_fabric: bool,
     expected_ports: Option<(u16, u16)>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
-) -> Option<Vec<(Vec<u8>, Option<super::wg::WgEncapCommit>)>> {
+) -> Option<
+    SmallVec<[(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<super::wg::WgEncapCommit>); 4]>,
+> {
     segment_forwarded_tcp_frames_from_frame_with_dscp(
         frame,
         meta,
@@ -151,7 +153,9 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame_with_dscp(
     expected_ports: Option<(u16, u16)>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
     dscp_rewrite: Option<u8>,
-) -> Option<Vec<(Vec<u8>, Option<super::wg::WgEncapCommit>)>> {
+) -> Option<
+    SmallVec<[(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<super::wg::WgEncapCommit>); 4]>,
+> {
     let meta = meta.into();
     if meta.protocol != PROTO_TCP {
         return None;
@@ -421,80 +425,108 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame_with_dscp(
     let Some(ip_header) = payload.get(..ip_header_len) else {
         return None;
     };
-    let mut out = Vec::with_capacity((data.len() / segment_payload_max) + 1);
+    let mut out: SmallVec<
+        [(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<super::wg::WgEncapCommit>); 4],
+    > = SmallVec::new();
+    let recycle_all = |built: SmallVec<
+        [(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<super::wg::WgEncapCommit>); 4],
+    >| {
+        for (seg, _) in built {
+            crate::afxdp::cos::redirect_pool::recycle(seg);
+        }
+    };
     let mut data_offset = 0usize;
     let mut segment_index = 0u16;
     while data_offset < data.len() {
         let chunk_len = (data.len() - data_offset).min(segment_payload_max);
         let is_last = data_offset + chunk_len == data.len();
         let total_ip_len = ip_header_len + tcp_header_len + chunk_len;
-        let mut frame_out = vec![0u8; eth_len + total_ip_len];
-        write_eth_header_slice(
-            frame_out.get_mut(..eth_len)?,
-            dst_mac,
-            src_mac,
-            vlan_id,
-            ether_type,
-        )?;
-        {
-            let packet = frame_out.get_mut(eth_len..)?;
-            packet.get_mut(..ip_header_len)?.copy_from_slice(ip_header);
-            packet
-                .get_mut(ip_header_len..ip_header_len + tcp_header_len)?
-                .copy_from_slice(tcp_header);
-            packet
-                .get_mut(ip_header_len + tcp_header_len..total_ip_len)?
-                .copy_from_slice(data.get(data_offset..data_offset + chunk_len)?);
-
-            // #5191: seq / PSH / CWR / URG+urgent-pointer / IPv4 ID, shared
-            // with the prepared-TX twin.
-            finalize_tcp_segment_headers(
-                packet,
-                meta.addr_family,
-                tcp_offset,
-                original_seq,
-                data_offset,
-                segment_index,
-                is_last,
+        let frame_len = eth_len + total_ip_len;
+        let populate_segment = |frame_out: &mut [u8]| -> Option<()> {
+            write_eth_header_slice(
+                frame_out.get_mut(..eth_len)?,
+                dst_mac,
+                src_mac,
+                vlan_id,
+                ether_type,
             )?;
-        }
+            {
+                let packet = frame_out.get_mut(eth_len..)?;
+                packet.get_mut(..ip_header_len)?.copy_from_slice(ip_header);
+                packet
+                    .get_mut(ip_header_len..ip_header_len + tcp_header_len)?
+                    .copy_from_slice(tcp_header);
+                packet
+                    .get_mut(ip_header_len + tcp_header_len..total_ip_len)?
+                    .copy_from_slice(data.get(data_offset..data_offset + chunk_len)?);
 
-        match meta.addr_family as i32 {
-            libc::AF_INET => emit_ipv4_segment(
-                &mut frame_out,
-                eth_len,
-                ip_header_len,
-                total_ip_len,
-                meta,
-                decision,
-                apply_nat,
-                enforced_ports,
-            )?,
-            libc::AF_INET6 => emit_ipv6_segment(
-                &mut frame_out,
-                eth_len,
-                ip_header_len,
-                tcp_header_len,
-                chunk_len,
-                meta,
-                decision,
-                apply_nat,
-                enforced_ports,
-            )?,
-            _ => return None,
-        }
-        if decision.resolution.tunnel_endpoint_id != 0 {
-            if let Some(dscp) = dscp_rewrite {
-                let _ = super::apply_dscp_rewrite_to_frame(&mut frame_out, dscp);
+                // #5191: seq / PSH / CWR / URG+urgent-pointer / IPv4 ID, shared
+                // with the prepared-TX twin.
+                finalize_tcp_segment_headers(
+                    packet,
+                    meta.addr_family,
+                    tcp_offset,
+                    original_seq,
+                    data_offset,
+                    segment_index,
+                    is_last,
+                )?;
             }
-            out.push(encap_tunnel_segment(
-                &frame_out,
-                meta,
-                decision,
-                forwarding,
-                dynamic_neighbors,
-            )?);
+
+            match meta.addr_family as i32 {
+                libc::AF_INET => emit_ipv4_segment(
+                    frame_out,
+                    eth_len,
+                    ip_header_len,
+                    total_ip_len,
+                    meta,
+                    decision,
+                    apply_nat,
+                    enforced_ports,
+                )?,
+                libc::AF_INET6 => emit_ipv6_segment(
+                    frame_out,
+                    eth_len,
+                    ip_header_len,
+                    tcp_header_len,
+                    chunk_len,
+                    meta,
+                    decision,
+                    apply_nat,
+                    enforced_ports,
+                )?,
+                _ => return None,
+            }
+            Some(())
+        };
+
+        if decision.resolution.tunnel_endpoint_id != 0 {
+            // #19008: build each ephemeral inner segment in per-worker scratch
+            // and encapsulate directly into a pool-backed `PooledBuffer`.
+            let encapped = crate::afxdp::cos::redirect_pool::with_ephemeral_build_buf(
+                frame_len,
+                |frame_out| {
+                    populate_segment(frame_out)?;
+                    if let Some(dscp) = dscp_rewrite {
+                        let _ = super::apply_dscp_rewrite_to_frame(frame_out, dscp);
+                    }
+                    encap_tunnel_segment(frame_out, meta, decision, forwarding, dynamic_neighbors)
+                },
+            );
+            let Some(seg) = encapped else {
+                recycle_all(out);
+                return None;
+            };
+            out.push(seg);
         } else {
+            let mut frame_out =
+                crate::afxdp::cos::redirect_pool::checkout_with_capacity(frame_len);
+            crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut frame_out, frame_len);
+            if populate_segment(&mut frame_out).is_none() {
+                crate::afxdp::cos::redirect_pool::recycle(frame_out);
+                recycle_all(out);
+                return None;
+            }
             out.push((frame_out, None));
         }
         data_offset += chunk_len;
@@ -519,7 +551,10 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames(
         decision,
         forwarding,
         false,
-        expected_ports, None).map(|frames| frames.into_iter().map(|(frame, _)| frame).collect::<Vec<_>>())
+        expected_ports,
+        None,
+    )
+    .map(|frames| frames.into_iter().map(|(frame, _)| frame.buf).collect::<Vec<_>>())
 }
 
 /// Emit the AF_INET per-segment L3/L4 finalization for one segmented TCP
@@ -531,7 +566,7 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames(
 /// (#4652); byte-identical body, no added allocation.
 #[inline]
 fn emit_ipv4_segment(
-    frame_out: &mut Vec<u8>,
+    frame_out: &mut [u8],
     eth_len: usize,
     ip_header_len: usize,
     total_ip_len: usize,
@@ -636,7 +671,7 @@ fn emit_ipv4_segment(
 /// body, no added allocation.
 #[inline]
 fn emit_ipv6_segment(
-    frame_out: &mut Vec<u8>,
+    frame_out: &mut [u8],
     eth_len: usize,
     ip_header_len: usize,
     tcp_header_len: usize,
@@ -710,7 +745,7 @@ fn encap_tunnel_segment(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
-) -> Option<(Vec<u8>, Option<super::wg::WgEncapCommit>)> {
+) -> Option<(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<super::wg::WgEncapCommit>)> {
     let kind = forwarding
         .tunnel_endpoints
         .get(&decision.resolution.tunnel_endpoint_id)

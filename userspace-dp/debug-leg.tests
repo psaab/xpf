@@ -805,6 +805,7 @@ xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::native_gre_decap_drops_ille
 xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::native_gre_decap_leaves_inner_unchanged_when_outer_not_congested
 xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::native_gre_decap_maps_inner_packet_to_logical_tunnel_ingress
 xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::native_gre_ipv4_outer_copies_or_clears_inner_df
+xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::native_gre_live_forwarded_builder_has_no_allocations_17272
 xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::native_gre_logical_egress_retains_zone_without_mac
 xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::owner_rg_for_resolution_uses_native_gre_endpoint_group
 xpf-userspace-dp	afxdp::frame::tests_parse_forward_pbr::flowless_effective_protocol_recovers_ipv6_fragment_header_11338
@@ -933,6 +934,14 @@ xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::rewrite_forwarded_fram
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::segment_forwarded_tcp_frames_decrements_non_fabric_healthy_ttl_both_families
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::segment_forwarded_tcp_frames_drops_non_fabric_low_ttl_both_families
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::segment_forwarded_tcp_frames_keeps_fabric_ingress_low_ttl_both_families
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::ephemeral_build_buf_reentrancy_panic_recovery_and_cap_19008
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::gre_and_wg_warm_pool_zero_allocations_19008
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::gre_pool_backed_encap_wire_parity_across_v4_v6_vlan_and_key_19008
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::segmented_tcp_over_gre_and_wg_warm_pool_zero_allocations_and_parity_19008
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::tunnel_encap_cross_worker_recycle_and_drop_safety_19008
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::tunnel_encap_failure_paths_recycle_pooled_buffers_19008
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::tunnel_encap_pool_exhaustion_and_concurrent_batch_ownership_19008
+xpf-userspace-dp	afxdp::frame::tests_tunnel_encap_pool_19008::wireguard_pool_backed_encap_wire_parity_v4_and_v6_19008
 xpf-userspace-dp	afxdp::frame::wg::tests::build_forwarded_frame_from_frame_encapsulates_wireguard_7167
 xpf-userspace-dp	afxdp::frame::wg::tests::fits_physical_but_exceeds_logical_inner_is_not_dropped
 xpf-userspace-dp	afxdp::frame::wg::tests::genuinely_oversized_outer_still_drops_against_physical
@@ -986,6 +995,7 @@ xpf-userspace-dp	afxdp::frame::wg::tests::wg_resolver_stores_zero_tx_ifindex_so_
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_transit_egress_dispatch_follows_peer_route_over_tx_ifindex_6345
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_transit_egress_dispatch_follows_post_nat_peer_6308
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_transit_egress_dispatch_specific_peer_no_default_6308
+xpf-userspace-dp	afxdp::frame::wg::tests::wireguard_live_forwarded_builder_has_no_allocations_17272
 xpf-userspace-dp	afxdp::gre_discriminator::tests::a_resolved_data_packet_refreshes_the_idle_clock_7699
 xpf-userspace-dp	afxdp::gre_discriminator::tests::a_spoofed_sender_cannot_refresh_or_claim_a_call_13942
 xpf-userspace-dp	afxdp::gre_discriminator::tests::acceleration_off_leaves_transit_gre_flowless_7188

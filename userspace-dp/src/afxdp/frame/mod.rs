@@ -481,7 +481,8 @@ pub(super) fn build_nat64_forwarded_frames_with_dscp(
     let kind = forwarding.tunnel_endpoints.get(&decision.resolution.tunnel_endpoint_id)
         .map(|e| e.kind);
     let mut frames: SmallVec<[(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<wg::WgEncapCommit>); 1]> = SmallVec::new();
-    for inner in inner_frames {
+    let mut inner_iter = inner_frames.into_iter();
+    while let Some(inner) = inner_iter.next() {
         let encapsulated = match kind {
             Some(TunnelKind::WireGuard) => wg::wg_encap_frame(
                 &inner,
@@ -490,14 +491,24 @@ pub(super) fn build_nat64_forwarded_frames_with_dscp(
                 forwarding,
                 dynamic_neighbors,
             )
-            .map(|(frame, commit)| (frame.into(), Some(commit))),
-            Some(TunnelKind::Gre) =>
+            .map(|(frame, commit)| (frame, Some(commit))),
+            Some(TunnelKind::Gre) => {
                 encapsulate_native_gre_frame(&inner, inner_meta, decision, forwarding)
-                    .map(|frame| (frame.into(), None)),
+                    .map(|frame| (frame, None))
+            }
             Some(TunnelKind::Unknown) | None => None,
         };
         crate::afxdp::cos::redirect_pool::recycle(inner);
-        frames.push(encapsulated?);
+        let Some(encapped) = encapsulated else {
+            for (frame, _) in frames {
+                crate::afxdp::cos::redirect_pool::recycle(frame);
+            }
+            for remaining in inner_iter {
+                crate::afxdp::cos::redirect_pool::recycle(remaining);
+            }
+            return None;
+        };
+        frames.push(encapped);
     }
     Some(frames)
 }
@@ -1076,8 +1087,72 @@ fn build_forwarded_frame_from_frame_inner(
     crate::afxdp::cos::redirect_pool::PooledBuffer,
     Option<wg::WgEncapCommit>,
 )> {
-    let mut out = vec![0u8; frame.len().saturating_add(4)];
-    let written = build_forwarded_frame_into_from_frame(
+    let capacity = frame.len().saturating_add(4);
+    if decision.resolution.tunnel_endpoint_id != 0 {
+        // #2327: dispatch on the TYPED kind and FAIL CLOSED on an
+        // unknown/missing mode before touching any buffer.
+        let kind = forwarding
+            .tunnel_endpoints
+            .get(&decision.resolution.tunnel_endpoint_id)
+            .map(|e| e.kind);
+        if !matches!(kind, Some(TunnelKind::WireGuard | TunnelKind::Gre)) {
+            return None;
+        }
+        // #19008: build the ephemeral inner frame in per-worker thread-local
+        // scratch (`with_ephemeral_build_buf`) and encapsulate directly into a
+        // pool-backed outer `PooledBuffer`, eliminating both per-frame heap
+        // `Vec` allocations on steady-state GRE and WireGuard egress.
+        return crate::afxdp::cos::redirect_pool::with_ephemeral_build_buf(capacity, |out| {
+            let written = build_forwarded_frame_into_from_frame(
+                out,
+                frame,
+                meta,
+                decision,
+                forwarding,
+                options.apply_nat_on_fabric,
+                options.expected_ports,
+            )?;
+            let inner = &mut out[..written];
+            // #19326: apply filter/policer/CoS DSCP rewrite to the INNER IP header
+            // BEFORE GRE/WireGuard encap so the remark or bleach survives remote
+            // decap (#11809), WG AEAD authenticates the remarked inner bytes, and
+            // both uniform-model encapsulators (#2303) copy the remarked inner
+            // DSCP+ECN onto the outer header.
+            if let Some(dscp) = options.dscp_rewrite {
+                let _ = apply_dscp_rewrite_to_frame(inner, dscp);
+            }
+            match kind {
+                Some(TunnelKind::WireGuard) => wg::wg_encap_frame(
+                    inner,
+                    meta,
+                    decision,
+                    forwarding,
+                    dynamic_neighbors,
+                )
+                .map(|(frame, commit)| (frame, Some(commit))),
+                Some(TunnelKind::Gre) => {
+                    if options.allow_sub1280_outer_frag {
+                        crate::afxdp::gre::encapsulate_native_gre_frame_for_sub1280_outer_frag(
+                            inner,
+                            meta,
+                            decision,
+                            forwarding,
+                        )
+                    } else {
+                        encapsulate_native_gre_frame(inner, meta, decision, forwarding)
+                    }
+                    .map(|frame| (frame, None))
+                }
+                Some(TunnelKind::Unknown) | None => None,
+            }
+        });
+    }
+    // #19008: plain (non-tunnel) copy-fallback frames also build directly into
+    // a pool-backed `PooledBuffer` so TX drain recycles them with zero steady-
+    // state heap allocations.
+    let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
+    crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, capacity);
+    let Some(written) = build_forwarded_frame_into_from_frame(
         &mut out,
         frame,
         meta,
@@ -1085,59 +1160,12 @@ fn build_forwarded_frame_from_frame_inner(
         forwarding,
         options.apply_nat_on_fabric,
         options.expected_ports,
-    )?;
+    ) else {
+        crate::afxdp::cos::redirect_pool::recycle(out);
+        return None;
+    };
     out.truncate(written);
-    if decision.resolution.tunnel_endpoint_id != 0 {
-        // #19326: apply filter/policer/CoS DSCP rewrite to the INNER IP header
-        // BEFORE GRE/WireGuard encap so the remark or bleach survives remote
-        // decap (#11809), WG AEAD authenticates the remarked inner bytes, and
-        // both uniform-model encapsulators (#2303) copy the remarked inner
-        // DSCP+ECN onto the outer header.
-        if let Some(dscp) = options.dscp_rewrite {
-            let _ = apply_dscp_rewrite_to_frame(&mut out, dscp);
-        }
-        // The endpoint is already fetched for the GRE builder; the
-        // `mode` match reads a &str already in hand — no new branch on
-        // the plain-forward fast path (#1432 §4.4).
-        //
-        // #2327: dispatch on the TYPED kind and FAIL CLOSED on an
-        // unknown/missing mode. The pre-#2327 `_ => GRE` arm silently
-        // GRE-encapsulated any unrecognized or future tunnel mode (a
-        // fail-OPEN default in a security appliance). An endpoint id
-        // that resolves to no row, or to a row whose mode is neither
-        // GRE nor WireGuard, is now DROPPED (`None`) rather than emitted
-        // as GRE.
-        let kind = forwarding
-            .tunnel_endpoints
-            .get(&decision.resolution.tunnel_endpoint_id)
-            .map(|e| e.kind);
-        return match kind {
-            Some(TunnelKind::WireGuard) => wg::wg_encap_frame(
-                &out,
-                meta,
-                decision,
-                forwarding,
-                dynamic_neighbors,
-            )
-            .map(|(frame, commit)| (frame.into(), Some(commit))),
-            Some(TunnelKind::Gre) => {
-                if options.allow_sub1280_outer_frag {
-                    crate::afxdp::gre::encapsulate_native_gre_frame_for_sub1280_outer_frag(
-                        &out,
-                        meta,
-                        decision,
-                        forwarding,
-                    )
-                } else {
-                    encapsulate_native_gre_frame(&out, meta, decision, forwarding)
-                }
-                .map(|frame| (frame.into(), None))
-            }
-            // Unknown mode or missing endpoint row: fail closed.
-            Some(TunnelKind::Unknown) | None => None,
-        };
-    }
-    Some((out.into(), None))
+    Some((out, None))
 }
 
 #[cfg(test)]
@@ -2829,6 +2857,9 @@ mod tests_support;
 #[cfg(test)]
 #[path = "tests_ttl_descriptor_dscp.rs"]
 mod tests_ttl_descriptor_dscp;
+#[cfg(test)]
+#[path = "tests_tunnel_encap_pool_19008.rs"]
+mod tests_tunnel_encap_pool_19008;
 // #4555: parity guard between the AF_XDP shim's parse_ipv6 extension-header
 // walk (userspace-xdp/src/lib.rs) and walk_ipv6_ext_chain above.
 #[cfg(test)]

@@ -1997,12 +1997,10 @@ fn wireguard_builder_fixture() -> (ForwardingState, SessionDecision, Vec<u8>) {
     (state, wg_encap_decision(), inner_v4_frame())
 }
 
-// Today the live path has a source-backed lower bound of at least two
-// allocations: the forwarded-frame builder's inner Vec and the WireGuard
-// output Vec. The zero assertion is intentionally ignored until #19008; this
-// does not claim either allocation is unavoidable.
+// #19008: ephemeral inner-frame scratch + pool-backed WireGuard output +
+// inline SmallVec WG commit staging eliminate all per-frame heap allocations
+// on the warmed live path.
 #[test]
-#[ignore = "#19008: pool-backed tunnel output design tracked"]
 fn wireguard_live_forwarded_builder_has_no_allocations_17272() {
     let mut forwarding = build_forwarding_state(&wg_outer_mtu_snapshot());
     install_v4_peer_next_hop_neighbor(&mut forwarding);

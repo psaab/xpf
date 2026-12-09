@@ -255,12 +255,9 @@ fn native_gre_builder_fixture() -> (ForwardingState, Vec<u8>, UserspaceDpMeta, S
     (state, inner, inner_meta, decision)
 }
 
-// Today the live path has a source-backed lower bound of at least two
-// allocations: the forwarded-frame builder's inner Vec and the GRE output
-// Vec. The zero assertion is intentionally ignored until #19008; this does
-// not claim either allocation is unavoidable.
+// #19008: ephemeral inner-frame scratch + pool-backed GRE output eliminate
+// both per-frame heap Vec allocations on the warmed live path.
 #[test]
-#[ignore = "#19008: pool-backed tunnel output design tracked"]
 fn native_gre_live_forwarded_builder_has_no_allocations_17272() {
     let mut snapshot = native_gre_pbr_snapshot(true);
     snapshot.default_policy = "deny".to_string();

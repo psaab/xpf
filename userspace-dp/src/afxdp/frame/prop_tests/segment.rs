@@ -88,7 +88,7 @@ fn expected_tuple(pkt: &ValidPacket, nat: NatDecision) -> ExpectedTuple {
 /// P-T2 + P-T3 (+ tuple checks for P-T4): every wellformedness
 /// invariant over a segment list.
 fn check_segments(
-    segs: &[Vec<u8>],
+    segs: &[crate::afxdp::cos::redirect_pool::PooledBuffer],
     pkt: &ValidPacket,
     mtu: usize,
     tx_vlan: u16,

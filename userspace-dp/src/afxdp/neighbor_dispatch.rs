@@ -1026,7 +1026,7 @@ pub(super) fn retry_pending_neigh(
                         None
                     };
                     target.tx_pipeline.pending_tx_local.push_back(TxRequest {
-                        bytes: bytes.into(),
+                        bytes,
                         expected_ports: None,
                         expected_addr_family: pkt.meta.addr_family,
                         expected_protocol: pkt.meta.protocol,

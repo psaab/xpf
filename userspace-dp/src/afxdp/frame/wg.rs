@@ -764,7 +764,7 @@ pub(super) fn wg_encap_frame(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
-) -> Option<(Vec<u8>, WgEncapCommit)> {
+) -> Option<(crate::afxdp::cos::redirect_pool::PooledBuffer, WgEncapCommit)> {
     let inner_meta = inner_meta.into();
     let id = decision.resolution.tunnel_endpoint_id;
     let endpoint = forwarding.tunnel_endpoints.get(&id)?;
@@ -934,121 +934,127 @@ pub(super) fn wg_encap_frame(
     let outer_ip_start = outer_eth_len;
     let udp_start = outer_ip_start + outer_ip_len;
     let payload_start = udp_start + 8;
-    // Size to the pad-aware maximum WG record; truncate to the real
-    // length once `try_encap` reports `outcome.len`.
+    // #19008: check out a reusable thread-local `PooledBuffer` sized to the
+    // pad-aware maximum WG record; truncate to `frame_len` once `try_encap`
+    // reports `outcome.len`, and recycle `out` on any failure arm. Every byte
+    // in `0..frame_len` is overwritten (eth + outer IP + UDP + WG record).
     let max_frame_len = payload_start + wg_record_len;
-    let mut out = vec![0u8; max_frame_len];
+    let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(max_frame_len);
+    crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, max_frame_len);
 
-    let outcome = match engine.try_encap_capped(
-        &peer_pubkey,
-        inner_packet,
-        out.get_mut(payload_start..payload_start + wg_record_len)?,
-        inner_budget,
-    ) {
-        Ok(o) => o,
-        Err(EncapError::NoSession) => {
-            // Request a handshake for THIS peer (rate-limited relaxed atomic,
-            // #5164) and drop.
-            engine.request_handshake(&peer_pubkey, monotonic_nanos());
-            return None;
+    let Some(commit) = (|| -> Option<WgEncapCommit> {
+        let outcome = match engine.try_encap_capped(
+            &peer_pubkey,
+            inner_packet,
+            out.get_mut(payload_start..payload_start + wg_record_len)?,
+            inner_budget,
+        ) {
+            Ok(o) => o,
+            Err(EncapError::NoSession) => {
+                // Request a handshake for THIS peer (rate-limited relaxed atomic,
+                // #5164) and drop.
+                engine.request_handshake(&peer_pubkey, monotonic_nanos());
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let wg_record_actual = outcome.len;
+        let udp_len = 8 + wg_record_actual;
+        let frame_len = outer_eth_len + outer_ip_len + udp_len;
+        out.truncate(frame_len);
+
+        write_eth_header_slice(
+            out.get_mut(..outer_eth_len)?,
+            dst_mac,
+            src_mac,
+            vlan_id,
+            if outer_v6 { 0x86dd } else { 0x0800 },
+        )?;
+
+        // Source IP/port: the configured tunnel source when same-family and
+        // non-unspecified (#19237), otherwise the physical underlay egress primary
+        // (#2701), plus the WG listen port; destination: the peer endpoint.
+        //
+        // #19237: worker decap (`wg/decap.rs`) requires same-family outer dst ==
+        // `endpoint.source`, and the control socket pins `IP_PKTINFO`/`IPV6_PKTINFO`
+        // to `endpoint.source`. Sourcing transit encap from `endpoint.source` keeps
+        // secondary WAN / loopback sources symmetric across handshakes, encap, and
+        // decap; unspecified or cross-family sources fall back cleanly to the
+        // physical underlay egress primary resolved ONCE above (#3992).
+        let src_port = endpoint.wg_listen_port;
+        let dst_port = peer_endpoint.port();
+
+        match (outer_v6, peer_endpoint.ip()) {
+            (false, IpAddr::V4(dst)) => {
+                let src = wg_outer_source_v4(endpoint, egress)?;
+                let total_len = u16::try_from(outer_ip_len + udp_len).ok()?;
+                write_ipv4_tunnel_header(
+                    out.get_mut(outer_ip_start..outer_ip_start + 20)?,
+                    src,
+                    dst,
+                    PROTO_UDP,
+                    outer_tos,
+                    endpoint.ttl,
+                    total_len,
+                    false,
+                )?;
+                // UDP checksum is optional over IPv4; leave 0 (disabled).
+                write_udp_header(
+                    out.get_mut(udp_start..udp_start + 8)?,
+                    src_port,
+                    dst_port,
+                    u16::try_from(udp_len).ok()?,
+                    0,
+                )?;
+            }
+            (true, IpAddr::V6(dst)) => {
+                let src = wg_outer_source_v6(endpoint, egress)?;
+                let payload_len = u16::try_from(udp_len).ok()?;
+                write_ipv6_header(
+                    out.get_mut(outer_ip_start..outer_ip_start + 40)?,
+                    src,
+                    dst,
+                    PROTO_UDP,
+                    outer_tos,
+                    /* flow_label */ 0,
+                    endpoint.ttl,
+                    payload_len,
+                )?;
+                // IPv6 mandates a non-zero UDP checksum. Compute over the
+                // pseudo-header + UDP header + payload.
+                write_udp_header(
+                    out.get_mut(udp_start..udp_start + 8)?,
+                    src_port,
+                    dst_port,
+                    payload_len,
+                    0,
+                )?;
+                // #2651: use the AVX2-backed `checksum16_ipv6` helper (the same
+                // routine the inner TCP/UDP/ICMPv6 paths use) instead of the
+                // scalar word-at-a-time loop that used to live in
+                // `udp6_checksum`. The pseudo-header layout is identical (src,
+                // dst, payload-len-as-u32-BE, [0,0,0,next-header], payload) so the
+                // one's-complement sum is byte-for-byte the same; we re-apply the
+                // IPv6 mandatory 0x0000 -> 0xFFFF canonicalization at the call
+                // site (RFC 768 / RFC 8200 — the UDPv6 checksum MUST be non-zero
+                // on the wire, unlike v4 where 0 means "disabled"). Proven
+                // byte-identical to the prior scalar reference across sizes
+                // (odd/even, all-zero-sum -> 0xFFFF, max) by
+                // `udp6_checksum_matches_scalar_reference`.
+                let csum = udp6_checksum_optimized(src, dst, &out[udp_start..udp_start + udp_len]);
+                out[udp_start + 6..udp_start + 8].copy_from_slice(&csum.to_be_bytes());
+            }
+            _ => return None,
         }
-        Err(_) => return None,
-    };
-    let wg_record_actual = outcome.len;
-    let udp_len = 8 + wg_record_actual;
-    let frame_len = outer_eth_len + outer_ip_len + udp_len;
-    out.truncate(frame_len);
-
-    write_eth_header_slice(
-        out.get_mut(..outer_eth_len)?,
-        dst_mac,
-        src_mac,
-        vlan_id,
-        if outer_v6 { 0x86dd } else { 0x0800 },
-    )?;
-
-    // Source IP/port: the configured tunnel source when same-family and
-    // non-unspecified (#19237), otherwise the physical underlay egress primary
-    // (#2701), plus the WG listen port; destination: the peer endpoint.
-    //
-    // #19237: worker decap (`wg/decap.rs`) requires same-family outer dst ==
-    // `endpoint.source`, and the control socket pins `IP_PKTINFO`/`IPV6_PKTINFO`
-    // to `endpoint.source`. Sourcing transit encap from `endpoint.source` keeps
-    // secondary WAN / loopback sources symmetric across handshakes, encap, and
-    // decap; unspecified or cross-family sources fall back cleanly to the
-    // physical underlay egress primary resolved ONCE above (#3992).
-    let src_port = endpoint.wg_listen_port;
-    let dst_port = peer_endpoint.port();
-
-    match (outer_v6, peer_endpoint.ip()) {
-        (false, IpAddr::V4(dst)) => {
-            let src = wg_outer_source_v4(endpoint, egress)?;
-            let total_len = u16::try_from(outer_ip_len + udp_len).ok()?;
-            write_ipv4_tunnel_header(
-                out.get_mut(outer_ip_start..outer_ip_start + 20)?,
-                src,
-                dst,
-                PROTO_UDP,
-                outer_tos,
-                endpoint.ttl,
-                total_len,
-                false,
-            )?;
-            // UDP checksum is optional over IPv4; leave 0 (disabled).
-            write_udp_header(
-                out.get_mut(udp_start..udp_start + 8)?,
-                src_port,
-                dst_port,
-                u16::try_from(udp_len).ok()?,
-                0,
-            )?;
-        }
-        (true, IpAddr::V6(dst)) => {
-            let src = wg_outer_source_v6(endpoint, egress)?;
-            let payload_len = u16::try_from(udp_len).ok()?;
-            write_ipv6_header(
-                out.get_mut(outer_ip_start..outer_ip_start + 40)?,
-                src,
-                dst,
-                PROTO_UDP,
-                outer_tos,
-                /* flow_label */ 0,
-                endpoint.ttl,
-                payload_len,
-            )?;
-            // IPv6 mandates a non-zero UDP checksum. Compute over the
-            // pseudo-header + UDP header + payload.
-            write_udp_header(
-                out.get_mut(udp_start..udp_start + 8)?,
-                src_port,
-                dst_port,
-                payload_len,
-                0,
-            )?;
-            // #2651: use the AVX2-backed `checksum16_ipv6` helper (the same
-            // routine the inner TCP/UDP/ICMPv6 paths use) instead of the
-            // scalar word-at-a-time loop that used to live in
-            // `udp6_checksum`. The pseudo-header layout is identical (src,
-            // dst, payload-len-as-u32-BE, [0,0,0,next-header], payload) so the
-            // one's-complement sum is byte-for-byte the same; we re-apply the
-            // IPv6 mandatory 0x0000 -> 0xFFFF canonicalization at the call
-            // site (RFC 768 / RFC 8200 — the UDPv6 checksum MUST be non-zero
-            // on the wire, unlike v4 where 0 means "disabled"). Proven
-            // byte-identical to the prior scalar reference across sizes
-            // (odd/even, all-zero-sum -> 0xFFFF, max) by
-            // `udp6_checksum_matches_scalar_reference`.
-            let csum = udp6_checksum_optimized(src, dst, &out[udp_start..udp_start + udp_len]);
-            out[udp_start + 6..udp_start + 8].copy_from_slice(&csum.to_be_bytes());
-        }
-        _ => return None,
-    }
-    Some((
-        out,
-        WgEncapCommit {
+        Some(WgEncapCommit {
             peer_pubkey,
             outcome,
-        },
-    ))
+        })
+    })() else {
+        crate::afxdp::cos::redirect_pool::recycle(out);
+        return None;
+    };
+    Some((out, commit))
 }
 
 /// #16711: outcome of consuming one underlay PTB candidate.

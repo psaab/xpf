@@ -717,16 +717,25 @@ fn build_sub1280_tunnel_outer_fragments_with_dscp(
         },
         dynamic_neighbors,
     )?;
-    let outer_l3 = frame_l3_offset(&built)?;
-    let outer_ip = built.get(outer_l3..)?;
+    let Some(outer_l3) = frame_l3_offset(&built) else {
+        crate::afxdp::cos::redirect_pool::recycle(built);
+        return None;
+    };
+    let Some(outer_ip) = built.get(outer_l3..) else {
+        crate::afxdp::cos::redirect_pool::recycle(built);
+        return None;
+    };
     if outer_ip.len() < 20 || outer_ip[0] >> 4 != 4 {
+        crate::afxdp::cos::redirect_pool::recycle(built);
         return None;
     }
     let outer_total = u16::from_be_bytes([outer_ip[2], outer_ip[3]]) as usize;
     let fragments = if outer_total <= outer_mtu {
         vec![built.buf]
     } else {
-        crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&built, outer_l3, outer_mtu)?
+        let frags = crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&built, outer_l3, outer_mtu);
+        crate::afxdp::cos::redirect_pool::recycle(built);
+        frags?
     };
     Some((fragments, wg_commit))
 }
@@ -1042,8 +1051,9 @@ fn enqueue_copy_fallback_frame(
             // a documented queue-eviction contract, not an admission
             // refusal this fast loop can observe synchronously. Do not
             // claim hardware delivery—only queue admission.
-            let mut pending_wg_commits: Vec<_> = Vec::new();
-            for (frame, wg_commit) in frames {
+            let mut pending_wg_commits: SmallVec<[_; 2]> = SmallVec::new();
+            let mut frames_iter = frames.into_iter();
+            while let Some((frame, wg_commit)) = frames_iter.next() {
                 if cfg!(feature = "debug-log") && enqueued == 0 {
                     let source_ports = live_frame_ports_from_meta_bytes(source_frame, request.meta);
                     // #9782: compare against the POST-NAT tuple — built output
@@ -1085,6 +1095,9 @@ fn enqueue_copy_fallback_frame(
                     build_failed = true;
                     fallback_to_slow_path = enqueued == 0;
                     crate::afxdp::cos::redirect_pool::recycle(frame);
+                    for (rem, _) in frames_iter {
+                        crate::afxdp::cos::redirect_pool::recycle(rem);
+                    }
                     break;
                 }
                 let req = TxRequest {
@@ -1118,6 +1131,9 @@ fn enqueue_copy_fallback_frame(
                 if let Err(rejected) = enqueue_local_request_to_target_or_owner(target_binding, req)
                 {
                     crate::afxdp::cos::redirect_pool::recycle(rejected.bytes);
+                    for (rem, _) in frames_iter {
+                        crate::afxdp::cos::redirect_pool::recycle(rem);
+                    }
                     // #2208: cross-binding CoS-owner queue full (TX
                     // congestion). Set the build-failure flags and FALL
                     // THROUGH to the finalizer instead of the old bare
@@ -1831,7 +1847,8 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     if let Some(mut admissions) = overlap_admissions.take() {
                         admissions.commit();
                     }
-                    for (frame, wg_commit) in segmented {
+                    let mut seg_iter = segmented.into_iter();
+                    while let Some((frame, wg_commit)) = seg_iter.next() {
                         if cfg!(feature = "debug-log") {
                             let source_ports =
                                 live_frame_ports_from_meta_bytes(source_frame, request.meta);
@@ -1862,6 +1879,10 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     Some(request.meta.into()),
                                     None,
                                 );
+                                crate::afxdp::cos::redirect_pool::recycle(frame);
+                                for (rem, _) in seg_iter {
+                                    crate::afxdp::cos::redirect_pool::recycle(rem);
+                                }
                                 build_failed = true;
                                 break;
                             }
@@ -1872,7 +1893,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             .tx_pipeline
                             .pending_tx_local
                             .push_back(TxRequest {
-                                bytes: frame.into(),
+                                bytes: frame,
                                 expected_ports,
                                 expected_addr_family: request.meta.addr_family,
                                 expected_protocol: request.meta.protocol,

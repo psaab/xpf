@@ -1,7 +1,5 @@
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_15956_build_bench	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	afxdp::frame::tests_nat_rewrite::nat64_15956_resize_ab_bench	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
-xpf-userspace-dp	afxdp::frame::tests_native_gre_ecn::native_gre_live_forwarded_builder_has_no_allocations_17272	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
-xpf-userspace-dp	afxdp::frame::wg::tests::wireguard_live_forwarded_builder_has_no_allocations_17272	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	afxdp::ha::tests::coordinator_claim_release_19147::coordinator_release_lock_hold_bench_19147	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	afxdp::session_glue::demote_connected_owner_19171_bench_tests::connected_owner_cost_bench_19171	MEASUREMENT: #19171 cost bench; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	afxdp::session_glue::demote_connected_owner_19171_tests::reresolve_uncontradicted_cost_bench_19171	MEASUREMENT: #19171 cost bench; preserve default non-ignored debug-leg semantics

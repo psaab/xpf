@@ -50,6 +50,15 @@ use std::ops::{Deref, DerefMut};
 /// dropped (freed) rather than retained.
 const MAX_POOLED_BUFFERS: usize = 1024;
 
+/// #19008: initial capacity reserved for the per-worker ephemeral inner-frame
+/// scratch buffer (matches `UMEM_FRAME_SIZE` = 4096 B so a cold 64 B SYN
+/// followed by a 1500 B data frame does not reallocate on size growth).
+const DEFAULT_EPHEMERAL_SCRATCH_CAP: usize = 4096;
+
+/// #19008: upper retention cap for the per-worker ephemeral inner-frame
+/// scratch buffer so an outlier oversized frame is not pinned permanently.
+const MAX_EPHEMERAL_SCRATCH_CAP: usize = 16 * 1024;
+
 /// #15956: a pooled byte buffer carrying its initialized extent IN
 /// the wrapper, so the extent migrates with ownership by construction
 /// — including the cross-worker hand-off where a buffer is checked
@@ -161,6 +170,8 @@ impl From<PooledBuffer> for Vec<u8> {
 thread_local! {
     static POOL: RefCell<Vec<PooledBuffer>> = const { RefCell::new(Vec::new()) };
     static POOL_GROWTH_ZEROFILLS: Cell<u64> = const { Cell::new(0) };
+    static EPHEMERAL_SCRATCH: RefCell<PooledBuffer> =
+        const { RefCell::new(PooledBuffer { buf: Vec::new(), initialized: 0 }) };
 }
 
 /// Check out a buffer holding a fresh copy of `src`. Reuses a pooled
@@ -299,10 +310,111 @@ pub(in crate::afxdp) fn recycle_vec(buf: Vec<u8>) {
     recycle(PooledBuffer::from(buf));
 }
 
+/// #19008: execute `f` with a reusable per-worker scratch slice of exact
+/// length `len` whose bytes are guaranteed initialized (zeroed once on
+/// cold/growth, never per-packet at steady size).
+///
+/// Intended for ephemeral inner-frame construction immediately consumed by
+/// GRE/WireGuard encapsulation on the same call stack. Keeping ephemeral
+/// inner scratch separate from `POOL` (which stores owned outer frames handed
+/// to `TxRequest`) prevents LIFO capacity pollution where a smaller inner
+/// buffer returned to `POOL` causes the next outer checkout to reallocate,
+/// and keeps the inner scratch hot in L1d.
+///
+/// Panic- and re-entrancy-safe: takes ownership out of the thread-local cell
+/// via a drop guard, falling back to an owned local buffer (dropped on exit
+/// without touching TLS) if TLS is unavailable or already borrowed.
+#[inline]
+pub(in crate::afxdp) fn with_ephemeral_build_buf<R>(
+    len: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    struct EphemeralGuard {
+        buf: Option<PooledBuffer>,
+        from_scratch: bool,
+    }
+    impl Drop for EphemeralGuard {
+        fn drop(&mut self) {
+            if let Some(mut w) = self.buf.take() {
+                w.initialized = w.initialized.max(w.buf.len()).min(w.buf.capacity());
+                w.buf.clear();
+                if self.from_scratch {
+                    if w.buf.capacity() > MAX_EPHEMERAL_SCRATCH_CAP {
+                        return;
+                    }
+                    let _ = EPHEMERAL_SCRATCH.try_with(|cell| {
+                        if let Ok(mut slot) = cell.try_borrow_mut() {
+                            if slot.buf.capacity() < w.buf.capacity() {
+                                *slot = w;
+                            }
+                        }
+                    });
+                }
+                // When `!self.from_scratch` (TLS teardown or concurrent borrow),
+                // drop `w` directly without touching any TLS cell.
+            }
+        }
+    }
+
+    let (mut w, from_scratch) = EPHEMERAL_SCRATCH
+        .try_with(|cell| {
+            cell.try_borrow_mut().ok().map(|mut slot| {
+                let taken = core::mem::take(&mut *slot);
+                (taken, true)
+            })
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (PooledBuffer::new(Vec::new(), 0), false));
+
+    w.buf.clear();
+    if w.buf.capacity() < len {
+        let target_cap = if from_scratch {
+            len.max(DEFAULT_EPHEMERAL_SCRATCH_CAP)
+        } else {
+            len
+        };
+        w.buf.reserve_exact(target_cap);
+        // `w.buf.len() == 0` here, so stdlib does not guarantee that spare bytes
+        // survive reallocation; reset `initialized` so `0..len` is explicitly
+        // initialized before `set_len(len)`.
+        w.initialized = 0;
+    }
+    let init_len = w.initialized;
+    if len > init_len {
+        let spare = w.buf.spare_capacity_mut();
+        for slot in &mut spare[init_len..len] {
+            slot.write(0);
+        }
+        w.initialized = len;
+    }
+    // SAFETY: `w.buf.capacity() >= len` and every byte in `0..len` is
+    // initialized (either preserved without reallocation in `w.initialized` or
+    // explicitly zero-filled above). `EphemeralGuard` clears and restores or
+    // drops the buffer on exit/panic.
+    unsafe {
+        w.buf.set_len(len);
+    }
+
+    let mut guard = EphemeralGuard {
+        buf: Some(w),
+        from_scratch,
+    };
+    f(guard
+        .buf
+        .as_mut()
+        .expect("guard holds checked-out scratch")
+        .buf
+        .as_mut_slice())
+}
+
 #[cfg(test)]
 pub(in crate::afxdp) fn clear_for_test() {
     POOL.with(|pool| pool.borrow_mut().clear());
     POOL_GROWTH_ZEROFILLS.with(|c| c.set(0));
+    EPHEMERAL_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = PooledBuffer::new(Vec::new(), 0);
+    });
 }
 
 /// #15956 test seam: number of grow/cold delta zero-fills performed.
@@ -314,4 +426,14 @@ pub(in crate::afxdp) fn growth_zerofills_for_test() -> u64 {
 #[cfg(test)]
 pub(in crate::afxdp) fn len_for_test() -> usize {
     POOL.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
+pub(in crate::afxdp) fn max_pooled_buffers_for_test() -> usize {
+    MAX_POOLED_BUFFERS
+}
+
+#[cfg(test)]
+pub(in crate::afxdp) fn ephemeral_scratch_cap_for_test() -> usize {
+    EPHEMERAL_SCRATCH.with(|cell| cell.borrow().buf.capacity())
 }

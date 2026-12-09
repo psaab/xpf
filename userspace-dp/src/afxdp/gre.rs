@@ -1622,7 +1622,7 @@ pub(super) fn encapsulate_native_gre_frame(
     inner_meta: impl Into<ForwardPacketMeta>,
     decision: &SessionDecision,
     forwarding: &ForwardingState,
-) -> Option<Vec<u8>> {
+) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
     encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, false)
 }
 
@@ -1637,7 +1637,7 @@ pub(super) fn encapsulate_native_gre_frame_for_sub1280_outer_frag(
     inner_meta: impl Into<ForwardPacketMeta>,
     decision: &SessionDecision,
     forwarding: &ForwardingState,
-) -> Option<Vec<u8>> {
+) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
     encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, true)
 }
 
@@ -1647,7 +1647,7 @@ fn encapsulate_native_gre_frame_inner(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
     allow_sub1280_outer_frag: bool,
-) -> Option<Vec<u8>> {
+) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
     let endpoint = forwarding
         .tunnel_endpoints
         .get(&decision.resolution.tunnel_endpoint_id)?;
@@ -1725,92 +1725,104 @@ fn encapsulate_native_gre_frame_inner(
     }
 
     let frame_len = outer_eth_len + outer_ip_len + gre_len + inner_packet.len();
-    let mut out = vec![0u8; frame_len];
-    write_eth_header_slice(
-        out.get_mut(..outer_eth_len)?,
-        dst_mac,
-        src_mac,
-        vlan_id,
-        if endpoint.outer_family == libc::AF_INET {
-            0x0800
-        } else {
-            0x86dd
-        },
-    )?;
+    // #19008: check out a reusable thread-local `PooledBuffer` instead of
+    // allocating a fresh heap `Vec` per frame. Every byte in `0..frame_len`
+    // is written below (eth + outer IP + GRE[+key] + inner payload copy),
+    // and any failure recycles `out` back into the pool.
+    let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(frame_len);
+    crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, frame_len);
+    let built = (|| -> Option<()> {
+        write_eth_header_slice(
+            out.get_mut(..outer_eth_len)?,
+            dst_mac,
+            src_mac,
+            vlan_id,
+            if endpoint.outer_family == libc::AF_INET {
+                0x0800
+            } else {
+                0x86dd
+            },
+        )?;
 
-    let outer_ip_start = outer_eth_len;
-    let gre_start = outer_ip_start + outer_ip_len;
-    let inner_start = gre_start + gre_len;
-    out.get_mut(inner_start..)?
-        .get_mut(..inner_packet.len())?
-        .copy_from_slice(inner_packet);
+        let outer_ip_start = outer_eth_len;
+        let gre_start = outer_ip_start + outer_ip_len;
+        let inner_start = gre_start + gre_len;
+        out.get_mut(inner_start..)?
+            .get_mut(..inner_packet.len())?
+            .copy_from_slice(inner_packet);
 
-    let gre_flags = if endpoint.key != 0 { GRE_FLAG_KEY } else { 0 };
-    out[gre_start..gre_start + 2].copy_from_slice(&gre_flags.to_be_bytes());
-    out[gre_start + 2..gre_start + 4].copy_from_slice(
-        &(if inner_meta.addr_family as i32 == libc::AF_INET {
-            GRE_PROTO_IPV4
-        } else {
-            GRE_PROTO_IPV6
-        })
-        .to_be_bytes(),
-    );
-    if endpoint.key != 0 {
-        out[gre_start + 4..gre_start + 8].copy_from_slice(&endpoint.key.to_be_bytes());
-    }
-
-    match endpoint.outer_family {
-        libc::AF_INET => {
-            let src = match endpoint.source {
-                IpAddr::V4(ip) => ip,
-                _ => return None,
-            };
-            let dst = match endpoint.destination {
-                IpAddr::V4(ip) => ip,
-                _ => return None,
-            };
-            let total_len = u16::try_from(outer_ip_len + gre_len + inner_packet.len()).ok()?;
-            // Copy inner IPv4 DF by default; IPv6 inners force DF except
-            // on the #16512 sub-1280 delivery path, where the outer must
-            // be fragmentable below IPv6 (RFC 8200 §5).
-            let outer_df = !sub1280_v6
-                && !endpoint.clear_dont_fragment_bit
-                && (inner_meta.addr_family as i32 != libc::AF_INET
-                    || inner_packet.get(6).is_some_and(|flags| flags & 0x40 != 0));
-            write_ipv4_tunnel_header(
-                out.get_mut(outer_ip_start..outer_ip_start + 20)?,
-                src,
-                dst,
-                PROTO_GRE,
-                outer_tos,
-                endpoint.ttl,
-                total_len,
-                outer_df,
-            )?;
+        let gre_flags = if endpoint.key != 0 { GRE_FLAG_KEY } else { 0 };
+        out[gre_start..gre_start + 2].copy_from_slice(&gre_flags.to_be_bytes());
+        out[gre_start + 2..gre_start + 4].copy_from_slice(
+            &(if inner_meta.addr_family as i32 == libc::AF_INET {
+                GRE_PROTO_IPV4
+            } else {
+                GRE_PROTO_IPV6
+            })
+            .to_be_bytes(),
+        );
+        if endpoint.key != 0 {
+            out[gre_start + 4..gre_start + 8].copy_from_slice(&endpoint.key.to_be_bytes());
         }
-        libc::AF_INET6 => {
-            let src = match endpoint.source {
-                IpAddr::V6(ip) => ip,
-                _ => return None,
-            };
-            let dst = match endpoint.destination {
-                IpAddr::V6(ip) => ip,
-                _ => return None,
-            };
-            let payload_len = u16::try_from(gre_len + inner_packet.len()).ok()?;
-            // #1440: consolidated IPv6 outer builder.
-            write_ipv6_header(
-                out.get_mut(outer_ip_start..outer_ip_start + 40)?,
-                src,
-                dst,
-                PROTO_GRE,
-                outer_tos,
-                /* flow_label */ 0,
-                endpoint.ttl,
-                payload_len,
-            )?;
+
+        match endpoint.outer_family {
+            libc::AF_INET => {
+                let src = match endpoint.source {
+                    IpAddr::V4(ip) => ip,
+                    _ => return None,
+                };
+                let dst = match endpoint.destination {
+                    IpAddr::V4(ip) => ip,
+                    _ => return None,
+                };
+                let total_len = u16::try_from(outer_ip_len + gre_len + inner_packet.len()).ok()?;
+                // Copy inner IPv4 DF by default; IPv6 inners force DF except
+                // on the #16512 sub-1280 delivery path, where the outer must
+                // be fragmentable below IPv6 (RFC 8200 §5).
+                let outer_df = !sub1280_v6
+                    && !endpoint.clear_dont_fragment_bit
+                    && (inner_meta.addr_family as i32 != libc::AF_INET
+                        || inner_packet.get(6).is_some_and(|flags| flags & 0x40 != 0));
+                write_ipv4_tunnel_header(
+                    out.get_mut(outer_ip_start..outer_ip_start + 20)?,
+                    src,
+                    dst,
+                    PROTO_GRE,
+                    outer_tos,
+                    endpoint.ttl,
+                    total_len,
+                    outer_df,
+                )?;
+            }
+            libc::AF_INET6 => {
+                let src = match endpoint.source {
+                    IpAddr::V6(ip) => ip,
+                    _ => return None,
+                };
+                let dst = match endpoint.destination {
+                    IpAddr::V6(ip) => ip,
+                    _ => return None,
+                };
+                let payload_len = u16::try_from(gre_len + inner_packet.len()).ok()?;
+                // #1440: consolidated IPv6 outer builder.
+                write_ipv6_header(
+                    out.get_mut(outer_ip_start..outer_ip_start + 40)?,
+                    src,
+                    dst,
+                    PROTO_GRE,
+                    outer_tos,
+                    /* flow_label */ 0,
+                    endpoint.ttl,
+                    payload_len,
+                )?;
+            }
+            _ => return None,
         }
-        _ => return None,
+        Some(())
+    })();
+    if built.is_none() {
+        crate::afxdp::cos::redirect_pool::recycle(out);
+        return None;
     }
 
     Some(out)
