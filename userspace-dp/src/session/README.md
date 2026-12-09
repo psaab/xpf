@@ -356,13 +356,26 @@ SYN-ACK acknowledging the original SYN data still validates. Each direction's
 interval (`tcp_peer_ack_start` + `tcp_peer_ack_span`) is seeded at install
 (`seed_tcp_isn`, both halves, companion resolved through `reverse_session_key`
 so NAT alias pairs validate the same way) and updated by `note_tcp_seq_scaled`
-for Owner-admitted segments surviving the input filter. Note that the poll path
-calls `note_tcp_seq_scaled` for Owner segments regardless of promotion; on a
-pure Opening pair before promotion, a gate-rejected (bad-ack) SYN-ACK still
-cannot launder completion because the lookup gate refuses to set
-`handshake_pending` (and `queue_synack_promotion_relay` refuses unpromoted
-rows), and the legitimate SYN-ACK overwrites the reverse range when it promotes
-the pair. Companion
+for Owner-admitted segments surviving every terminal drop gate (#19226).
+Under #19325, `note_tcp_seq_scaled` itself enforces sequence and handshake
+boundaries before mutating any state: once `established && !handshake_pending`,
+SYN-bearing segments (`SYN`, `SYN|ACK`) are refused so an off-path sender
+cannot re-anchor `tcp_rcv_nxt`, window/WSOPT, or `companion.tcp_peer_rcv_nxt`
+to defeat `tcp_closing_seq_verdict` and trigger `#10886` closing-tuple
+eviction; during pure `Opening` (`!established && !handshake_pending`), non-SYN
+segments on either half and bare `SYN` (zero ACK entropy) on `reverse` are
+refused so off-path traffic cannot anchor `tcp_rcv_nxt` or wedge the real
+server's `SYN|ACK` (mid-stream pickups install as `established = true`); during
+incomplete handshakes (`!established || handshake_pending`), bad-ack `SYN|ACK`,
+forward `SYN|ACK` prior to a reverse SYN, any `SYN`/`SYN|ACK` on
+`syn_ack_first && is_reverse`, different-ISN duplicate SYNs, and bad-ack
+completing ACKs are refused before mutating entry or companion state; and once
+`tcp_seq_seen` is initialized, `seq`/`end` jumps are validated against
+`seq_max_jump` (2x the plausible receive window, with a 4 MiB floor for
+unknown-WSOPT HA `SyncImport`/`SharedPromote` rows, clamped to `<= 64 MiB`)
+while `ack` updates are evaluated independently (allowing companion-corroborated
+ACK catch-up up to `64 MiB` and never freezing `tcp_rcv_nxt` on `!tcp_ws_negotiated`
+`#18520` split-RSS or HA-failover flows, matching `note_tcp_seq_cache_hit` #19211). Companion
 resolution runs only for handshake-incomplete pairs
 (`!established || handshake_pending`) — established hot-path hits skip it.
 #18533 the cached-hit probe skips the record lookup for established packets.

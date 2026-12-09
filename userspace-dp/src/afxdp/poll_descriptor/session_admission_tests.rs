@@ -638,11 +638,9 @@ mod tcp_syn_check_tests {
             SessionOrigin::ForwardFlow,
             1_000_000_000,
             PROTO_TCP,
-            TCP_SYN
+            TCP_ACK
         ));
-        // SYN seq=1000, window 4096 -> rcv_nxt=1001
-        table.note_tcp_seq(&key, 1000, 0, 4096, 0, TCP_SYN, 0);
-        // data seq 1001 len 100 -> nxt 1101
+        // Mid-stream established single-entry table: data seq 1001 len 100 -> nxt 1101
         table.note_tcp_seq(&key, 1001, 0, 4096, 100, TCP_ACK, 0);
         // #16040 fold: no companion ACK observed yet, so the RST
         // verdict is Unknown (admitted), not exact-vs-send-end.

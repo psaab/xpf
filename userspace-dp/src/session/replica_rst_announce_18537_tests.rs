@@ -21,7 +21,7 @@
 use super::tests::{decision, key_v4, metadata};
 use super::*;
 use crate::server::helpers::build_synced_session_entry;
-use crate::tcp_flags::{TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN};
+use crate::tcp_flags::{TCP_ACK, TCP_FIN, TCP_RST};
 use crate::test_zone_ids::*;
 use crate::SessionSyncRequest;
 
@@ -249,8 +249,10 @@ fn valid_rst_on_an_authoritative_pair_still_announces_reset_18537() {
         SessionOrigin::ReverseFlow,
         SEC,
     );
-    table.note_tcp_seq(&forward, 1000, 0, 4096, 0, TCP_SYN, 0);
-    table.note_tcp_seq(&reverse, 5000, 1001, 4096, 0, TCP_SYN | TCP_ACK, 0);
+    // `install_worker_pair` imports an already-Established pair
+    // (`tcp_handshake_state: 0`); seed established sequence/ACK state via ACK
+    // traffic (#19325 rejects SYN/SYN-ACK re-anchoring on Established rows).
+    table.note_tcp_seq(&reverse, 5001, 1001, 4096, 0, TCP_ACK, 0);
     table.note_tcp_seq(&forward, 1001, 5001, 4096, 0, TCP_ACK, 0);
     assert_eq!(
         table.tcp_closing_seq_verdict(&reverse, 5001, TCP_RST | TCP_ACK),

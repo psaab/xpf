@@ -162,8 +162,174 @@ impl SessionTable {
     pub fn note_tcp_seq(&mut self, key: &SessionKey, seq: u32, ack: u32, window: u16, payload_len: u32, tcp_flags: u8, max_window: u32) {
         self.note_tcp_seq_scaled(key, seq, ack, window, None, payload_len, tcp_flags, max_window);
     }
-    /// #15947 (H29-02): note with the WSOPT scale parsed from a SYN.
+    /// #15947 (H29-02) / #19325: note with the WSOPT scale parsed from a SYN.
+    ///
+    /// Security invariants (#19325):
+    /// 1. On an already-Established session (`established && !handshake_pending`),
+    ///    a SYN-bearing segment NEVER re-anchors `tcp_rcv_nxt`, `tcp_rcv_wnd`,
+    ///    `tcp_window_scale`, `tcp_ws_negotiated`, `tcp_ack_high`,
+    ///    `tcp_peer_ack_*`, or `companion.tcp_peer_rcv_nxt`.
+    /// 2. During pure `Opening` (`!established && !handshake_pending`), non-SYN
+    ///    segments on either half and bare `SYN` (zero ACK entropy) on `reverse`
+    ///    are refused so an off-path sender cannot anchor `tcp_rcv_nxt` or wedge
+    ///    the real server's `SYN|ACK`; mid-stream pickups install as
+    ///    `established = true` and are unaffected.
+    /// 3. During any incomplete handshake (`!established || handshake_pending`),
+    ///    bad-ack `SYN|ACK`, forward `SYN|ACK` on SYN-first pairs, any `SYN` on
+    ///    `syn_ack_first && is_reverse`, different-ISN duplicate `SYN`/`SYN|ACK`,
+    ///    and bad-ack completing-direction `ACK` are refused before mutating
+    ///    entry or companion state.
+    /// 4. Once `tcp_seq_seen` is initialized, out-of-window `seq`/`end` segments
+    ///    exceeding `seq_max_jump` (clamped to <= 64 MiB) are refused atomically;
+    ///    `ack` validation is decoupled from `tcp_rcv_nxt` so `!tcp_ws_negotiated`
+    ///    `#18520` split-RSS / HA-failover flows never freeze `tcp_rcv_nxt` across
+    ///    >128 KiB uploads or reordered old ACKs, while `seed_tcp_window_scale`,
+    ///    companion `tcp_peer_rcv_nxt`, and `queue_synack_promotion_relay` run
+    ///    only for accepted updates.
     pub fn note_tcp_seq_scaled(&mut self, key: &SessionKey, seq: u32, ack: u32, window: u16, window_scale: Option<u8>, payload_len: u32, tcp_flags: u8, max_window: u32) {
+        let is_syn = crate::tcp_flags::has_syn(tcp_flags);
+        let has_ack_flag = crate::tcp_flags::has_ack(tcp_flags);
+        let Some((
+            canonical_key,
+            nat,
+            is_reverse,
+            established,
+            handshake_pending,
+            syn_ack_first,
+            entry_syn_seen,
+            entry_ack_range,
+        )) = self.record_by_key_quiet(key).map(|r| {
+            (
+                r.key.clone(),
+                r.entry.decision.nat,
+                r.entry.metadata.is_reverse,
+                r.entry.established,
+                r.entry.handshake_pending,
+                r.entry.syn_ack_first,
+                r.entry.tcp_syn_seen(),
+                r.entry.tcp_peer_ack_range(),
+            )
+        }) else {
+            return;
+        };
+
+        // #19325: an already-Established TCP session must never let a forged
+        // (or late retransmitted) SYN / SYN|ACK re-anchor sequence or window
+        // state. Legitimate closing-session bare-SYN reuse (#10886) takes the
+        // new-flow miss path, never this session-hit note.
+        if is_syn && established && !handshake_pending {
+            return;
+        }
+
+        // #19325 fold (Seats 1/2/3): during pure `Opening` (`!established &&
+        // !handshake_pending`), refuse non-SYN segments on both halves (no
+        // server SYN|ACK has been validated yet; mid-stream pickups install as
+        // `established = true`) and refuse bare `SYN` (`!has_ack_flag`, zero
+        // ACK entropy) on `reverse` so an off-path sender cannot anchor
+        // `reverse` or lock out the real server's ACK-validated `SYN|ACK`.
+        if !established && !handshake_pending {
+            if !is_syn || (is_reverse && !has_ack_flag) {
+                return;
+            }
+        }
+
+        let companion_key = reverse_session_key(&canonical_key, nat);
+        let companion_info = if companion_key != canonical_key {
+            self.entry_by_key_quiet(&companion_key).map(|c| {
+                (
+                    c.tcp_seq_seen,
+                    c.tcp_rcv_nxt,
+                    c.tcp_rcv_wnd,
+                    c.tcp_ws_max(),
+                    c.tcp_syn_seen(),
+                    c.tcp_peer_ack_range(),
+                )
+            })
+        } else {
+            None
+        };
+
+        // #19325: during an incomplete handshake (`!established || handshake_pending`),
+        // validate handshake ACK/ISN evidence BEFORE mutating any sequence,
+        // window, WSOPT, or companion state.
+        if !established || handshake_pending {
+            if is_syn {
+                if syn_ack_first {
+                    // #19325 fold (Seats 1/2/3): on a `syn_ack_first` pickup,
+                    // `reverse` is the client completing side (expects non-SYN
+                    // ACK, never SYN or SYN|ACK) and `forward` is the server
+                    // SYN|ACK side (retransmits carry ACK and the same ISN).
+                    if is_reverse || !has_ack_flag {
+                        return;
+                    }
+                } else if is_reverse {
+                    // On a SYN-first pair, `reverse` accepts only an
+                    // ACK-validated `SYN|ACK` (never a bare `SYN` with zero
+                    // ACK entropy).
+                    if !has_ack_flag {
+                        return;
+                    }
+                    let expected_ack = companion_info.and_then(|(_, _, _, _, _, r)| r);
+                    if !Self::handshake_ack_valid(expected_ack, Some(ack)) {
+                        return;
+                    }
+                } else if has_ack_flag {
+                    // On a SYN-first pair, `forward` sends a bare `SYN` (or
+                    // retransmit); a forward `SYN|ACK` is only valid in
+                    // simultaneous open once `reverse` has recorded an
+                    // ACK-validated SYN range.
+                    let Some((_, _, _, _, c_syn_seen, c_range)) = companion_info else {
+                        return;
+                    };
+                    if !c_syn_seen || !Self::handshake_ack_valid(c_range, Some(ack)) {
+                        return;
+                    }
+                }
+                // Refuse a different-ISN SYN on a direction that already
+                // recorded its own SYN (or forward's install-time seed). A
+                // reverse entry's first real SYN-ACK (`!entry_syn_seen &&
+                // is_reverse`) legitimately replaces the client's install-time
+                // seed (#19228).
+                if let Some(existing_range) = entry_ack_range
+                    && (entry_syn_seen || !is_reverse)
+                    && seq.wrapping_add(1) != existing_range.start
+                {
+                    return;
+                }
+            } else if handshake_pending && !crate::tcp_flags::is_closing(tcp_flags) {
+                let is_completing_dir = if syn_ack_first { is_reverse } else { !is_reverse };
+                if is_completing_dir {
+                    if !has_ack_flag {
+                        return;
+                    }
+                    if let Some((c_seq_seen, c_rcv_nxt, _, _, _, Some(range))) = companion_info {
+                        let upper_dist = if c_seq_seen {
+                            let send_dist = c_rcv_nxt.wrapping_sub(range.start);
+                            if send_dist < 0x8000_0000 {
+                                send_dist.max(u32::from(range.span))
+                            } else {
+                                u32::from(range.span)
+                            }
+                        } else {
+                            u32::from(range.span)
+                        };
+                        if ack.wrapping_sub(range.start) > upper_dist {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let peer_bounds = match companion_info {
+            Some((c_seq_seen, c_rcv_nxt, c_rcv_wnd, c_ws_max, _, _)) => TcpSeqPeerBounds {
+                peer_wnd: if c_seq_seen { c_rcv_wnd } else { 0 },
+                peer_ws_max: c_ws_max,
+                companion_sent: c_seq_seen.then_some(c_rcv_nxt),
+            },
+            None => TcpSeqPeerBounds::default(),
+        };
+
         // #19228: note the entry BEFORE `seed_tcp_window_scale` so the entry's
         // pre-note `tcp_syn_seen()` distinguishes a reverse entry's first real
         // SYN-ACK from a retransmit (avoiding inheriting the client's
@@ -171,58 +337,50 @@ impl SessionTable {
         // SYN-ACK). RFC 7323 §2.3 forces `shift = 0` on SYN segments, so
         // establishing bilateral `tcp_ws_negotiated` immediately after does
         // not affect SYN window accounting.
-        if let Some(entry) = self.entry_by_key_mut(key) {
-            entry.note_tcp_seq_scaled(seq, ack, window, window_scale, payload_len, tcp_flags, max_window);
+        let (seq_applied, ack_mirror) = if let Some(entry) = self.entry_by_key_mut(&canonical_key)
+        {
+            entry.note_tcp_seq_scaled(
+                seq,
+                ack,
+                window,
+                window_scale,
+                payload_len,
+                tcp_flags,
+                max_window,
+                peer_bounds,
+            )
+        } else {
+            return;
+        };
+        if !seq_applied {
+            return;
         }
         // Bilateral negotiation: when a SYN carrying WSOPT is noted and
         // the companion entry already offered WSOPT on its SYN, both
         // directions become negotiated before either later window scales.
-        let is_syn = crate::tcp_flags::has_syn(tcp_flags);
         if is_syn && window_scale.is_some() {
-            self.seed_tcp_window_scale(key, window_scale);
+            self.seed_tcp_window_scale(&canonical_key, window_scale);
         }
-        // #16040 fold: this packet's ACK field acknowledges bytes the
-        // COMPANION direction sent and the endpoint behind `key`
-        // delivered — i.e. the endpoint's receive-next for the companion
-        // direction. Record it (high-water, serial arithmetic) on the
-        // companion entry so the RST verdict for companion-direction
-        // segments compares against delivered state, not the
-        // firewall-observed send-end (which also counts bytes lost
-        // downstream of the firewall). SYN-ACK gives ISN+1 here; a bare
-        // SYN carries no meaningful ACK and is excluded.
-        if crate::tcp_flags::has_ack(tcp_flags) {
-            let resolved = self.record_by_key(key).map(|r| {
-                (
-                    r.key.clone(),
-                    r.entry.decision.nat,
-                    r.entry.tcp_ack_high_seen,
-                    r.entry.tcp_ack_high,
-                )
-            });
-            if let Some((canonical_key, nat, ack_high_seen, ack_high)) = resolved {
-                let target_ack = if ack_high_seen { ack_high } else { ack };
-                let companion_key = reverse_session_key(&canonical_key, nat);
-                if companion_key != canonical_key
-                    && let Some(companion) = self.entry_by_key_mut(&companion_key)
+        // #16040 fold + #19211 fold + #19325 fold: mirror this packet's
+        // accepted ACK directly onto `companion.tcp_peer_rcv_nxt` using the
+        // `(tcp_ack_high_seen, tcp_ack_high)` returned by `entry` (no extra
+        // canonical-key re-lookup), never advancing past what `companion` sent.
+        if let Some((ack_high_seen, ack_high)) = ack_mirror
+            && companion_info.is_some()
+            && let Some(companion) = self.entry_by_key_mut(&companion_key)
+        {
+            let target_ack = if ack_high_seen { ack_high } else { ack };
+            let within_sent =
+                !companion.tcp_seq_seen || !tcp_seq_after(target_ack, companion.tcp_rcv_nxt);
+            if within_sent {
+                if ack_high_seen {
+                    companion.tcp_peer_rcv_nxt = target_ack;
+                    companion.set_tcp_peer_rcv_nxt_seen(true);
+                } else if !companion.tcp_peer_rcv_nxt_seen()
+                    || tcp_seq_after(target_ack, companion.tcp_peer_rcv_nxt)
                 {
-                    // #19211 fold (Seat 1 MAJOR #1 + #2): sync companion's
-                    // `tcp_peer_rcv_nxt` directly from `entry`'s post-update
-                    // `tcp_ack_high` so >2 GiB cached progress cannot invert
-                    // against a stale `companion.tcp_peer_rcv_nxt`, and refuse
-                    // to advance past what `companion` actually sent.
-                    let within_sent = !companion.tcp_seq_seen
-                        || !tcp_seq_after(target_ack, companion.tcp_rcv_nxt);
-                    if within_sent {
-                        if ack_high_seen {
-                            companion.tcp_peer_rcv_nxt = target_ack;
-                            companion.set_tcp_peer_rcv_nxt_seen(true);
-                        } else if !companion.tcp_peer_rcv_nxt_seen()
-                            || tcp_seq_after(target_ack, companion.tcp_peer_rcv_nxt)
-                        {
-                            companion.tcp_peer_rcv_nxt = target_ack;
-                            companion.set_tcp_peer_rcv_nxt_seen(true);
-                        }
-                    }
+                    companion.tcp_peer_rcv_nxt = target_ack;
+                    companion.set_tcp_peer_rcv_nxt_seen(true);
                 }
             }
         }
@@ -232,7 +390,7 @@ impl SessionTable {
         // promote too. This note runs only for Owner-admitted segments that
         // passed the input filter, after the Owner replay promoted the pair.
         // Non-SYN-ACK segments return on the first flag test.
-        self.queue_synack_promotion_relay(key, seq, ack, payload_len, tcp_flags);
+        self.queue_synack_promotion_relay(&canonical_key, seq, ack, payload_len, tcp_flags);
     }
     /// Seed only the RFC 7323 scale from an admitted initial SYN.
     ///
@@ -245,15 +403,17 @@ impl SessionTable {
     /// offered WSOPT, so the shift is never applied unilaterally.
     pub fn seed_tcp_window_scale(&mut self, key: &SessionKey, window_scale: Option<u8>) {
         let Some(scale) = window_scale else { return };
-        let nat = self.entry_by_key(key).map(|entry| entry.decision.nat);
+        let nat = self.entry_by_key_quiet(key).map(|entry| entry.decision.nat);
         if let Some(entry) = self.entry_by_key_mut(key) {
-            entry.tcp_window_scale = Some(scale.min(14));
+            if entry.tcp_window_scale.is_none() {
+                entry.tcp_window_scale = Some(scale.min(14));
+            }
             entry.set_tcp_syn_seen(true);
         }
         if let Some(nat) = nat {
             let companion_key = reverse_session_key(key, nat);
             let companion_offered = self
-                .entry_by_key(&companion_key)
+                .entry_by_key_quiet(&companion_key)
                 .is_some_and(|entry| entry.tcp_syn_seen() && entry.tcp_window_scale.is_some());
             if companion_offered {
                 if let Some(entry) = self.entry_by_key_mut(key) {

@@ -1106,26 +1106,165 @@ impl HandshakeAckRange {
     }
 }
 
-impl SessionEntry {
-    /// Record this direction's seq/window from an observed segment.
-    #[inline]
-    pub(crate) fn note_tcp_seq(&mut self, seq: u32, ack: u32, window: u16, payload_len: u32, tcp_flags: u8, max_window: u32) {
-        self.note_tcp_seq_scaled(seq, ack, window, None, payload_len, tcp_flags, max_window);
+/// #19325: peer-direction sequence/window bounds supplied by
+/// `SessionTable::note_tcp_seq_scaled` when a companion entry exists.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TcpSeqPeerBounds {
+    pub(crate) peer_wnd: u32,
+    pub(crate) peer_ws_max: u32,
+    pub(crate) companion_sent: Option<u32>,
+}
+
+/// #19211 / #19325: hard ceiling (64 MiB) on single-segment sequence or
+/// corroborated ACK jumps once tracking is initialized.
+const TCP_SEQ_MAX_JUMP_CEILING: u32 = 64 * 1024 * 1024;
+/// #19325 fold (Seat 2): window ceiling floor (4 MiB -> 8 MiB `max_jump`)
+/// for established HA `SyncImport` / `SharedPromote` / mid-stream entries
+/// whose handshake SYNs were never observed locally, so bilateral RFC 7323
+/// WSOPT may be active even though `tcp_ws_negotiated == false`.
+const TCP_UNKNOWN_WS_FLOOR: u32 = 4 * 1024 * 1024;
+
+/// #19325 fold: single modular range check for `[seq, end)` against `rcv_nxt`
+/// and `max_jump`. Returns `None` if `seq` is more than `max_jump` behind
+/// `rcv_nxt` or `end` is more than `max_jump` ahead (including the
+/// `0x8000_0000` antipode); otherwise `Some(end_is_after)` so the caller does
+/// not re-evaluate `tcp_seq_after(end, rcv_nxt)`.
+#[inline]
+fn tcp_seq_range_check(seq: u32, end: u32, rcv_nxt: u32, max_jump: u32) -> Option<bool> {
+    let end_ahead = end.wrapping_sub(rcv_nxt);
+    let seq_behind = rcv_nxt.wrapping_sub(seq);
+    let end_is_after = (end_ahead as i32) > 0;
+    let out_of_range = if end_is_after {
+        end_ahead > max_jump || ((seq_behind as i32) > 0 && seq_behind > max_jump)
+    } else {
+        seq_behind > max_jump
+    };
+    if out_of_range {
+        None
+    } else {
+        Some(end_is_after)
     }
-    /// #15947 (H29-02): note with the RFC 7323 window scale parsed from
-    /// this segment's SYN options (`window_scale` is Some only on a SYN
-    /// carrying WSOPT). The scale is learned once from the SYN and then
-    /// applied to every window this direction advertises; the SYN's own
-    /// window field is never scaled (RFC 7323 §2.3). The result is
-    /// bounded by `maximum-window` (0 = the 64K default cap).
+}
+
+impl SessionEntry {
+    /// #19211 / #19325: maximum representable receive window for this
+    /// direction given bilateral RFC 7323 window-scale negotiation.
     #[inline]
-    pub(crate) fn note_tcp_seq_scaled(&mut self, seq: u32, ack: u32, window: u16, window_scale: Option<u8>, payload_len: u32, tcp_flags: u8, max_window: u32) {
-        let cap = if max_window == 0 { 65535 } else { max_window };
-        if has_syn(tcp_flags) {
+    pub(crate) fn tcp_ws_max(&self) -> u32 {
+        if self.tcp_ws_negotiated {
+            let shift = self.tcp_window_scale.unwrap_or(0);
+            65_535u32.saturating_mul(1u32 << shift)
+        } else if self.established
+            && !self.handshake_pending
+            && !self.tcp_syn_seen()
+            && self.tcp_peer_ack_span == TCP_PEER_ACK_SPAN_NONE
+        {
+            TCP_UNKNOWN_WS_FLOOR
+        } else {
+            65_535u32
+        }
+    }
+
+    /// #19211 / #19325: single-segment TCP sequence/ACK jump ceiling once
+    /// tracking is initialized. Uses 2x the largest plausible window
+    /// (`cap`, tracked window, negotiated scale ceiling), clamped to 64 MiB
+    /// so legitimate burst reordering passes while blind half-space probes
+    /// (`+0x1000_0000`, `^ 0x8000_0000`) are rejected.
+    #[inline]
+    pub(crate) fn tcp_seq_max_jump(cap: u32, wnd: u32, ws_max: u32) -> u32 {
+        cap.max(wnd)
+            .max(ws_max)
+            .saturating_mul(2)
+            .min(TCP_SEQ_MAX_JUMP_CEILING)
+    }
+
+    /// #15947 (H29-02) / #19325: note TCP seq/ack/window (and optional SYN
+    /// WSOPT) for an Owner-admitted slow-path segment.
+    ///
+    /// Returns `(seq_applied, ack_mirror)`:
+    /// - `seq_applied == false`: rejected (SYN on an already-established
+    ///   session, or `seq`/`end` outside `seq_max_jump` once tracking is
+    ///   initialized). Leaves every field on `self` unchanged.
+    /// - `ack_mirror == Some((tcp_ack_high_seen, tcp_ack_high))`: returned
+    ///   when `has_ack(tcp_flags)` and `ack` was accepted (either corroborated
+    ///   by `peer.companion_sent` up to 64 MiB, or within `ack_max_jump` and
+    ///   not ahead of `peer.companion_sent`), so `SessionTable` can mirror
+    ///   directly onto `companion.tcp_peer_rcv_nxt` without re-hashing
+    ///   `canonical_key`.
+    /// - Decouples `tcp_rcv_nxt` from `ack`-jump/reorder rejection so
+    ///   `!tcp_ws_negotiated` `#18520` split-RSS and HA-failover flows never
+    ///   freeze `tcp_rcv_nxt` across >128 KiB uploads or reordered old ACKs.
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature")]
+    #[inline]
+    pub(crate) fn note_tcp_seq_scaled(
+        &mut self,
+        seq: u32,
+        ack: u32,
+        window: u16,
+        window_scale: Option<u8>,
+        payload_len: u32,
+        tcp_flags: u8,
+        max_window: u32,
+        peer: TcpSeqPeerBounds,
+    ) -> (bool, Option<(bool, u32)>) {
+        let is_syn = has_syn(tcp_flags);
+        let has_ack_flag = has_ack(tcp_flags);
+        // #19325: defense-in-depth — once the 3-way handshake has completed
+        // (`established && !handshake_pending`), a SYN-bearing segment (forged
+        // SYN|ACK or bare SYN) MUST NEVER re-anchor sequence, window, WSOPT,
+        // or handshake ISN state.
+        if is_syn && self.established && !self.handshake_pending {
+            return (false, None);
+        }
+
+        let cap = if max_window == 0 { 65_535 } else { max_window };
+        // RFC 7323: scaling applies only after WSOPT is seen on SYNs in BOTH
+        // directions, and a SYN segment's own window field is never scaled
+        // (RFC 7323 §2.3).
+        let shift = if is_syn || !self.tcp_ws_negotiated {
+            0
+        } else {
+            self.tcp_window_scale.unwrap_or(0)
+        };
+        let scaled = (window as u32).saturating_mul(1u32 << shift);
+        let wnd = scaled.min(cap);
+
+        let own_ws_max = self.tcp_ws_max();
+        let seq_max_jump = Self::tcp_seq_max_jump(
+            cap,
+            peer.peer_wnd.max(self.tcp_rcv_wnd),
+            peer.peer_ws_max.max(own_ws_max),
+        );
+        let ack_max_jump = Self::tcp_seq_max_jump(cap, self.tcp_rcv_wnd, own_ws_max);
+
+        // This direction's send stream: peer expects seq + payload (+SYN/+FIN).
+        let mut end = seq.wrapping_add(payload_len);
+        if is_syn {
+            end = end.wrapping_add(1);
+        }
+        if has_fin(tcp_flags) {
+            end = end.wrapping_add(1);
+        }
+
+        // #19325: validate `seq`/`end` against `seq_max_jump` BEFORE mutating
+        // any field on `self` (mirroring `note_tcp_seq_cache_hit` #19211).
+        let seq_advance = if self.tcp_seq_seen {
+            let Some(end_is_after) = tcp_seq_range_check(seq, end, self.tcp_rcv_nxt, seq_max_jump)
+            else {
+                return (false, None);
+            };
+            end_is_after
+        } else {
+            true
+        };
+
+        // Sequence check passed — apply SYN/seq mutations.
+        if is_syn {
             if let Some(scale) = window_scale {
-                // RFC 7323 caps the shift at 14; clamp defensively so a
-                // malformed option cannot overflow the scaled window.
-                self.tcp_window_scale = Some(scale.min(14));
+                // RFC 7323 caps the shift at 14; learn once per direction's SYN.
+                if !self.tcp_syn_seen() || self.tcp_window_scale.is_none() {
+                    self.tcp_window_scale = Some(scale.min(14));
+                }
             }
             let incoming = HandshakeAckRange::from_syn(seq, payload_len);
             // #16042 / #19228: remember this direction's SYN ACK interval
@@ -1138,15 +1277,6 @@ impl SessionEntry {
             // `seed_tcp_isn` seeds the client's SYN range onto both halves at
             // install (`!tcp_syn_seen`), so the server's first SYN-ACK must
             // replace that seed cleanly even if `SERVER_ISN == CLIENT_ISN`.
-            //
-            // Note: the poll path calls `note_tcp_seq_scaled` for any
-            // Owner-admitted segment surviving the input filter (including a
-            // bad-ack SYN-ACK that the lookup gate refused to promote). On a
-            // pure Opening pair before promotion, that rejected SYN-ACK cannot
-            // launder completion because it never sets `handshake_pending`
-            // (and `queue_synack_promotion_relay` refuses unpromoted rows);
-            // the real SYN-ACK overwrites this range when it promotes the
-            // pair.
             let preserve_same_syn = (self.tcp_syn_seen() || !self.metadata.is_reverse)
                 && self.tcp_peer_ack_span != TCP_PEER_ACK_SPAN_NONE
                 && self.tcp_peer_ack_start == incoming.start;
@@ -1161,32 +1291,53 @@ impl SessionEntry {
             self.set_tcp_syn_seen(true);
             self.set_tcp_peer_ack_range(Some(merged));
         }
-        // RFC 7323: scaling applies only after WSOPT is seen on SYNs in
-        // BOTH directions. tcp_ws_negotiated is set by the table when it
-        // notes/seeds a SYN whose companion has already offered WSOPT;
-        // until then the offered shift is retained but not applied.
-        let shift = if has_syn(tcp_flags) || !self.tcp_ws_negotiated {
-            0
-        } else {
-            self.tcp_window_scale.unwrap_or(0)
-        };
-        let scaled = (window as u32).saturating_mul(1u32 << shift);
-        let wnd = scaled.min(cap);
-        // This direction's send stream: peer expects seq+payload (+SYN/FIN).
-        let mut end = seq.wrapping_add(payload_len);
-        if has_syn(tcp_flags) { end = end.wrapping_add(1); }
-        if has_fin(tcp_flags) { end = end.wrapping_add(1); }
-        if !self.tcp_seq_seen || tcp_seq_after(end, self.tcp_rcv_nxt) {
+
+        if seq_advance {
             self.tcp_rcv_nxt = end;
         }
-        if has_ack(tcp_flags)
-            && (!self.tcp_ack_high_seen || tcp_seq_after(ack, self.tcp_ack_high))
-        {
-            self.tcp_ack_high = ack;
-            self.tcp_ack_high_seen = true;
-        }
-        self.tcp_rcv_wnd = wnd;
         self.tcp_seq_seen = true;
+
+        // #19325 fold (Seat 2): evaluate `ack` independently of `tcp_rcv_nxt`.
+        // When `peer.companion_sent` proves the companion actually transmitted
+        // through `ack` (within 64 MiB), let `tcp_ack_high` catch up even when
+        // `!tcp_ws_negotiated` (HA failover / split-RSS). Otherwise bound
+        // `tcp_ack_high` and `tcp_rcv_wnd` updates by `ack_max_jump` so a
+        // spoofed out-of-window ACK cannot poison `tcp_ack_high`, shrink
+        // `tcp_rcv_wnd`, or advance `companion.tcp_peer_rcv_nxt`.
+        let mut ack_accepted = true;
+        if has_ack_flag {
+            let within_sent = peer
+                .companion_sent
+                .is_none_or(|sent| !tcp_seq_after(ack, sent));
+            if !self.tcp_ack_high_seen {
+                if within_sent {
+                    self.tcp_ack_high = ack;
+                    self.tcp_ack_high_seen = true;
+                } else {
+                    ack_accepted = false;
+                }
+            } else {
+                let ack_ahead = ack.wrapping_sub(self.tcp_ack_high);
+                if (ack_ahead as i32) > 0 {
+                    let corroborated = peer.companion_sent.is_some()
+                        && within_sent
+                        && ack_ahead <= TCP_SEQ_MAX_JUMP_CEILING;
+                    if corroborated || (within_sent && ack_ahead <= ack_max_jump) {
+                        self.tcp_ack_high = ack;
+                    } else {
+                        ack_accepted = false;
+                    }
+                } else if self.tcp_ack_high.wrapping_sub(ack) > ack_max_jump {
+                    ack_accepted = false;
+                }
+            }
+        }
+        if ack_accepted {
+            self.tcp_rcv_wnd = wnd;
+        }
+        let ack_mirror =
+            (has_ack_flag && ack_accepted).then_some((self.tcp_ack_high_seen, self.tcp_ack_high));
+        (true, ack_mirror)
     }
     /// #19211: fast-path TCP sequence/ack/window update for an admitted
     /// non-SYN/non-FIN flow-cache hit. Mirrors `note_tcp_seq_scaled` for
@@ -1196,11 +1347,13 @@ impl SessionEntry {
     /// the reverse companion (#18533). `tcp_closing_seq_verdict` treats
     /// `companion.tcp_ack_high` as authoritative on RST teardown.
     ///
-    /// #19211 fold (Seat 1 MAJOR #2): forward `seq_end` and `ack` jumps are
-    /// bounded to a plausible active window (`max_jump`, clamped to <= 64 MiB)
-    /// once sequence/ack state has been observed so off-path spoofed `ACK`
-    /// segments cannot jump `tcp_rcv_nxt`/`tcp_ack_high` to an attacker-chosen
-    /// value and defeat `#16040`/`#15753`.
+    /// #19211 fold (Seat 1 MAJOR #2) / #19325 fold: `seq`/`end` is validated
+    /// with a single modular check against `max_jump` before mutating any
+    /// field. `ack` is evaluated independently so `!tcp_ws_negotiated`
+    /// split-RSS / HA-failover flows never freeze `tcp_rcv_nxt` on >128 KiB
+    /// uploads or ECMP-reordered old ACKs; out-of-window ACKs return `false`
+    /// without advancing `tcp_ack_high`, overwriting `tcp_rcv_wnd`, or
+    /// mirroring into `forward.tcp_peer_rcv_nxt`.
     #[inline]
     pub(crate) fn note_tcp_seq_cache_hit(
         &mut self,
@@ -1218,44 +1371,42 @@ impl SessionEntry {
             self.tcp_window_scale.unwrap_or(0)
         };
         let wnd = (window as u32).saturating_mul(1u32 << shift).min(cap);
-        let ws_max = if self.tcp_ws_negotiated {
-            65_535u32.saturating_mul(1u32 << shift)
-        } else {
-            65_535u32
-        };
-        let max_jump = cap
-            .max(self.tcp_rcv_wnd)
-            .max(ws_max)
-            .saturating_mul(2)
-            .min(64 * 1024 * 1024);
+        let max_jump = Self::tcp_seq_max_jump(cap, self.tcp_rcv_wnd, self.tcp_ws_max());
         let end = seq.wrapping_add(payload_len);
-        if self.tcp_seq_seen {
-            if tcp_seq_after(end, self.tcp_rcv_nxt) {
-                if end.wrapping_sub(self.tcp_rcv_nxt) > max_jump {
-                    return false;
-                }
-                self.tcp_rcv_nxt = end;
-            } else if self.tcp_rcv_nxt.wrapping_sub(seq) > max_jump {
+        let seq_advance = if self.tcp_seq_seen {
+            let Some(end_is_after) = tcp_seq_range_check(seq, end, self.tcp_rcv_nxt, max_jump)
+            else {
                 return false;
-            }
+            };
+            end_is_after
         } else {
+            true
+        };
+        if seq_advance {
             self.tcp_rcv_nxt = end;
-            self.tcp_seq_seen = true;
         }
+        self.tcp_seq_seen = true;
         let mut ack_accepted = true;
         if has_ack(tcp_flags) {
             if !self.tcp_ack_high_seen {
                 self.tcp_ack_high = ack;
                 self.tcp_ack_high_seen = true;
-            } else if tcp_seq_after(ack, self.tcp_ack_high) {
-                if ack.wrapping_sub(self.tcp_ack_high) <= max_jump {
-                    self.tcp_ack_high = ack;
-                } else {
+            } else {
+                let ack_ahead = ack.wrapping_sub(self.tcp_ack_high);
+                if (ack_ahead as i32) > 0 {
+                    if ack_ahead <= max_jump {
+                        self.tcp_ack_high = ack;
+                    } else {
+                        ack_accepted = false;
+                    }
+                } else if self.tcp_ack_high.wrapping_sub(ack) > max_jump {
                     ack_accepted = false;
                 }
             }
         }
-        self.tcp_rcv_wnd = wnd;
+        if ack_accepted {
+            self.tcp_rcv_wnd = wnd;
+        }
         ack_accepted
     }
     /// Validate an incoming RST/FIN seq against the peer direction's window.

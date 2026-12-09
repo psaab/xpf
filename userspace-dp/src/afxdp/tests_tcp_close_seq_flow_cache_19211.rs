@@ -1418,3 +1418,356 @@ fn extract_tcp_seq_ack_window_from_meta_v4_v6_and_fail_closed_19211() {
         None
     );
 }
+
+#[test]
+fn txn_blind_offpath_syn_ack_fin_syn_cannot_evict_established_session_19325() {
+    // #19325 end-to-end descriptor-level regression:
+    // 1. Establish a live SNAT TCP session pair through the real poll path.
+    // 2. Inject Owner-zone blind off-path forged SYN|ACK probes at
+    //    `client_isn + 0x1000_0000` (and its `^ 0x8000_0000` half-space twin)
+    //    with `window = 0` and `wsopt = Some(14)`. Because `SYN|ACK` is not
+    //    `is_ack_only`, it always hits the slow path.
+    // 3. Follow with forged `FIN|ACK` at `seq + 1` and a bare `SYN` (the
+    //    `#10886` closing-session eviction trigger).
+    // 4. Assert: `tcp_rcv_nxt` does NOT advance, the forged `FIN|ACK` is
+    //    dropped (`SeqVerdict::Invalid`), `closing` stays false, and the
+    //    original session ID survives the bare `SYN`.
+    // 5. Assert: a genuine `FIN|ACK` at the real stream position stays Valid,
+    //    stamps `CLOSING`, and only THEN does a bare `SYN` reuse the tuple
+    //    (`#10886` preserved).
+    let forwarding = forwarding_with_lan_neighbor(0);
+    let ha_state = txn_ha_state();
+    let mut lan = lan_binding();
+    let mut wan = wan_binding();
+    let mut sessions = SessionTable::new();
+
+    let src_port = 41_325u16;
+    let dst_port = 443u16;
+    let client_isn = 10_000u32;
+    let server_isn = 50_000u32;
+    let (fwd_key, _rev_key, _nat_ip, _nat_port) = establish_tcp_flow(
+        &mut lan,
+        &mut wan,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        src_port,
+        dst_port,
+        client_isn,
+        server_isn,
+        4096,
+        None,
+    );
+    let orig_sid = sessions
+        .synced_entry_for(&fwd_key)
+        .expect("established session")
+        .session_id;
+    assert_ne!(orig_sid, 0);
+
+    // Send 4 cached PSH|ACK segments (5600 bytes) so the live stream is active.
+    let mut live_seq = client_isn.wrapping_add(1);
+    for _ in 0..4 {
+        let (frame, meta) = build_tcp_v4_frame(
+            CLIENT_IP,
+            SERVER_IP,
+            src_port,
+            dst_port,
+            live_seq,
+            server_isn.wrapping_add(1),
+            4096,
+            TCP_PSH | TCP_ACK,
+            None,
+            1400,
+            TEST_LAN_MAC,
+            CLIENT_SRC_MAC,
+            0,
+        );
+        let (_, dbg) = txn_run_descriptor(&mut lan, &mut sessions, &forwarding, &ha_state, &frame, meta);
+        assert_eq!(dbg.tx, 1);
+        live_seq = live_seq.wrapping_add(1400);
+    }
+
+    // Blind off-path attack chain from the Owner (LAN) ingress zone:
+    // two half-space SYN|ACK + FIN|ACK pairs spanning the 32-bit ring.
+    let forged_base = client_isn.wrapping_add(0x1000_0000);
+    for forged_syn_seq in [forged_base, forged_base ^ 0x8000_0000] {
+        let (synack_frame, synack_meta) = build_tcp_v4_frame(
+            CLIENT_IP,
+            SERVER_IP,
+            src_port,
+            dst_port,
+            forged_syn_seq,
+            server_isn.wrapping_add(0x1000_0000),
+            0,
+            TCP_SYN | TCP_ACK,
+            Some(14),
+            0,
+            TEST_LAN_MAC,
+            CLIENT_SRC_MAC,
+            0,
+        );
+        let cache_hits_before = lan.flow.flow_cache.hits;
+        let (_, synack_dbg) = txn_run_descriptor(
+            &mut lan,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &synack_frame,
+            synack_meta,
+        );
+        assert_eq!(synack_dbg.session_hit, 1, "#19325: forged SYN|ACK must reach slow-path session hit");
+        assert_eq!(
+            lan.flow.flow_cache.hits, cache_hits_before,
+            "#19325: forged SYN|ACK must bypass flow cache onto slow path"
+        );
+
+        let forged_fin_seq = forged_syn_seq.wrapping_add(1);
+        assert_eq!(
+            sessions.tcp_closing_seq_verdict(&fwd_key, forged_fin_seq, TCP_FIN | TCP_ACK),
+            crate::session::SeqVerdict::Invalid,
+            "#19325: forged SYN|ACK must not re-anchor tcp_rcv_nxt to authorize forged FIN"
+        );
+        let (fin_frame, fin_meta) = build_tcp_v4_frame(
+            CLIENT_IP,
+            SERVER_IP,
+            src_port,
+            dst_port,
+            forged_fin_seq,
+            server_isn.wrapping_add(0x1000_0000),
+            4096,
+            TCP_FIN | TCP_ACK,
+            None,
+            0,
+            TEST_LAN_MAC,
+            CLIENT_SRC_MAC,
+            0,
+        );
+        let (_, fin_dbg) = txn_run_descriptor(
+            &mut lan,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &fin_frame,
+            fin_meta,
+        );
+        assert_eq!(fin_dbg.tx, 0, "#19325: forged FIN|ACK must be dropped");
+        assert_eq!(
+            sessions.close_snapshot_for(&fwd_key).unwrap().tcp_close_class,
+            0,
+            "#19325: forged FIN|ACK must not stamp CLOSING on live session"
+        );
+    }
+
+    // Follow with a bare SYN from the Owner zone (the #10886 eviction step).
+    let (syn_frame, syn_meta) = build_tcp_v4_frame(
+        CLIENT_IP,
+        SERVER_IP,
+        src_port,
+        dst_port,
+        0x7777_0000,
+        0,
+        4096,
+        TCP_SYN,
+        None,
+        0,
+        TEST_LAN_MAC,
+        CLIENT_SRC_MAC,
+        0,
+    );
+    let syn_cache_hits_before = lan.flow.flow_cache.hits;
+    let (_, syn_dbg) =
+        txn_run_descriptor(&mut lan, &mut sessions, &forwarding, &ha_state, &syn_frame, syn_meta);
+    assert_eq!(syn_dbg.session_hit, 1, "#19325: forged bare SYN on live non-closing session must take session hit");
+    assert_eq!(
+        lan.flow.flow_cache.hits, syn_cache_hits_before,
+        "#19325: forged bare SYN must bypass flow cache onto slow path"
+    );
+    assert_eq!(
+        sessions
+            .synced_entry_for(&fwd_key)
+            .expect("live session must survive")
+            .session_id,
+        orig_sid,
+        "#19325: bare SYN must not evict live non-closing session"
+    );
+    assert_eq!(
+        sessions.close_snapshot_for(&fwd_key).unwrap().tcp_close_class,
+        0
+    );
+
+    // Genuine FIN|ACK at the real stream position stays Valid and stamps CLOSING.
+    assert_eq!(
+        sessions.tcp_closing_seq_verdict(&fwd_key, live_seq, TCP_FIN | TCP_ACK),
+        crate::session::SeqVerdict::Valid,
+        "#19325: genuine FIN|ACK must remain Valid after rejected forged probes"
+    );
+    let (real_fin_frame, real_fin_meta) = build_tcp_v4_frame(
+        CLIENT_IP,
+        SERVER_IP,
+        src_port,
+        dst_port,
+        live_seq,
+        server_isn.wrapping_add(1),
+        4096,
+        TCP_FIN | TCP_ACK,
+        None,
+        0,
+        TEST_LAN_MAC,
+        CLIENT_SRC_MAC,
+        0,
+    );
+    let (_, real_fin_dbg) = txn_run_descriptor(
+        &mut lan,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &real_fin_frame,
+        real_fin_meta,
+    );
+    assert_eq!(real_fin_dbg.tx, 1, "genuine FIN|ACK must be forwarded");
+    assert_ne!(
+        sessions.close_snapshot_for(&fwd_key).unwrap().tcp_close_class,
+        0,
+        "genuine FIN|ACK must stamp CLOSING"
+    );
+
+    // #10886 preservation: once genuinely CLOSING, a bare SYN legitimately
+    // evicts the closing pair and installs a fresh session ID.
+    let (reuse_syn_frame, reuse_syn_meta) = build_tcp_v4_frame(
+        CLIENT_IP,
+        SERVER_IP,
+        src_port,
+        dst_port,
+        0x8888_0000,
+        0,
+        4096,
+        TCP_SYN,
+        None,
+        0,
+        TEST_LAN_MAC,
+        CLIENT_SRC_MAC,
+        0,
+    );
+    let (_, reuse_dbg) = txn_run_descriptor(
+        &mut lan,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &reuse_syn_frame,
+        reuse_syn_meta,
+    );
+    assert_eq!(reuse_dbg.tx, 1, "#10886: bare SYN on genuinely closing tuple must forward");
+    let new_sid = sessions
+        .synced_entry_for(&fwd_key)
+        .expect("reused session must be installed")
+        .session_id;
+    assert_ne!(new_sid, orig_sid, "#10886: bare SYN on genuinely closing tuple must replace session ID");
+}
+
+#[test]
+fn txn_blind_offpath_slow_path_psh_ack_after_cache_flush_cannot_reanchor_session_19325() {
+    // #19325: even when the flow cache is cold (flushed / evicted / NAT64 /
+    // non-cacheable), an out-of-window Owner-zone slow-path PSH|ACK, URG|ACK,
+    // or ECE|ACK MUST NOT re-anchor `tcp_rcv_nxt` or defeat the FIN gate.
+    use crate::tcp_flags::{TCP_ECE, TCP_URG};
+
+    let forwarding = forwarding_with_lan_neighbor(0);
+    let ha_state = txn_ha_state();
+    let mut lan = lan_binding();
+    let mut wan = wan_binding();
+    let mut sessions = SessionTable::new();
+
+    let src_port = 41_326u16;
+    let dst_port = 443u16;
+    let client_isn = 20_000u32;
+    let server_isn = 60_000u32;
+    let (fwd_key, _rev_key, _nat_ip, _nat_port) = establish_tcp_flow(
+        &mut lan,
+        &mut wan,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        src_port,
+        dst_port,
+        client_isn,
+        server_isn,
+        4096,
+        None,
+    );
+    let orig_sid = sessions.synced_entry_for(&fwd_key).unwrap().session_id;
+    let forged_seq = client_isn.wrapping_add(0x1000_0000);
+
+    for (flags, bad_seq) in [
+        (TCP_PSH | TCP_ACK, forged_seq),
+        (TCP_URG | TCP_ACK, forged_seq ^ 0x8000_0000),
+        (TCP_ECE | TCP_ACK, forged_seq),
+    ] {
+        // Force slow-path resolution by flushing the flow cache before each probe.
+        lan.flow.flow_cache = FlowCache::new();
+        let (probe_frame, probe_meta) = build_tcp_v4_frame(
+            CLIENT_IP,
+            SERVER_IP,
+            src_port,
+            dst_port,
+            bad_seq,
+            server_isn.wrapping_add(1),
+            0,
+            flags,
+            None,
+            100,
+            TEST_LAN_MAC,
+            CLIENT_SRC_MAC,
+            0,
+        );
+        let probe_cache_hits_before = lan.flow.flow_cache.hits;
+        let (_, probe_dbg) = txn_run_descriptor(
+            &mut lan,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &probe_frame,
+            probe_meta,
+        );
+        assert_eq!(
+            probe_dbg.session_hit, 1,
+            "#19325: slow-path probe (flags=0x{flags:02x}) must reach session hit"
+        );
+        assert_eq!(
+            lan.flow.flow_cache.hits, probe_cache_hits_before,
+            "#19325: flushed flow cache must send probe (flags=0x{flags:02x}) to slow path"
+        );
+
+        let forged_fin_seq = bad_seq.wrapping_add(100);
+        let (fin_frame, fin_meta) = build_tcp_v4_frame(
+            CLIENT_IP,
+            SERVER_IP,
+            src_port,
+            dst_port,
+            forged_fin_seq,
+            server_isn.wrapping_add(1),
+            4096,
+            TCP_FIN | TCP_ACK,
+            None,
+            0,
+            TEST_LAN_MAC,
+            CLIENT_SRC_MAC,
+            0,
+        );
+        let (_, fin_dbg) = txn_run_descriptor(
+            &mut lan,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &fin_frame,
+            fin_meta,
+        );
+        assert_eq!(fin_dbg.tx, 0, "#19325: forged FIN after slow-path probe (flags=0x{flags:02x}) must be dropped");
+        assert_eq!(sessions.close_snapshot_for(&fwd_key).unwrap().tcp_close_class, 0);
+    }
+
+    assert_eq!(sessions.synced_entry_for(&fwd_key).unwrap().session_id, orig_sid);
+    assert_eq!(
+        sessions.tcp_closing_seq_verdict(&fwd_key, client_isn.wrapping_add(1), TCP_FIN | TCP_ACK),
+        crate::session::SeqVerdict::Valid
+    );
+}
