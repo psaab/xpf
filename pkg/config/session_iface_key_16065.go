@@ -100,6 +100,13 @@ type SessionIfaceKey struct {
 type SessionIfaceTable struct {
 	Names     map[SessionIfaceKey]string
 	Ambiguous map[SessionIfaceKey]struct{}
+	// UntaggedUnitZero records every agreed key in Names whose display name
+	// was rendered bare for untagged unit 0 (num == 0 && unit.VlanID == 0),
+	// including declared dotted IFDs (e.g. "eth0.10" unit 0). Interface filter
+	// matching uses this so explicit "<ifd>.0" matches untagged unit 0 without
+	// matching sibling tagged units or letting a refused/ambiguous shared
+	// device parent ("wg0") match "wg0.0" (#19352, #16065).
+	UntaggedUnitZero map[SessionIfaceKey]struct{}
 }
 
 // IsAmbiguous reports whether key was refused for shared-device
@@ -111,12 +118,11 @@ func (t SessionIfaceTable) IsAmbiguous(key SessionIfaceKey) bool {
 
 // sessionUnitDisplay is the Junos name stored for a unit: "<iface>.<n>",
 // except an UNTAGGED unit 0, which renders as the bare interface name
-// (the pre-#16065 surfaces' rule the zone corroboration's parent/unit
-// equivalence relies on). A TAGGED unit 0 (VlanID > 0) owns a distinct
-// VLAN child and keeps its ".0" identity: rendering it bare would make
-// an explicit `interface ge-0/0/0.0` filter miss the unit it names,
-// since matching accepts exact equality or a candidate starting with
-// filter+"." — candidate "ge-0/0/0" never matches filter "ge-0/0/0.0".
+// (preserving display / RT_FLOW naming). A TAGGED unit 0 (VlanID > 0) owns a
+// distinct VLAN child and keeps its ".0" display identity. Session interface
+// filter matching uses SessionIfaceNameMatches + SessionIfaceTable.UntaggedUnitZero
+// so explicit "<ifd>.0" matches untagged unit 0 as well as tagged unit 0
+// without breaking #16065 refused-key parent narrowing (#19352).
 func sessionUnitDisplay(ifName string, num int, unit *InterfaceUnit) string {
 	if num == 0 && unit != nil && unit.VlanID == 0 {
 		return ifName
@@ -145,25 +151,34 @@ func (c *Config) sessionParentDevice(ifName string, tunMap map[string]string) st
 // form (the row degrades to the zone approximation, as before).
 func SessionIfaceTableFor(cfg *Config, lookupIfindex func(string) (int, error)) SessionIfaceTable {
 	table := SessionIfaceTable{
-		Names:     make(map[SessionIfaceKey]string),
-		Ambiguous: make(map[SessionIfaceKey]struct{}),
+		Names:            make(map[SessionIfaceKey]string),
+		Ambiguous:        make(map[SessionIfaceKey]struct{}),
+		UntaggedUnitZero: make(map[SessionIfaceKey]struct{}),
 	}
 	if cfg == nil || lookupIfindex == nil {
 		return table
 	}
 	tunMap := tunnelNameMapFn(cfg)
-	claim := func(key SessionIfaceKey, display string) {
+	claim := func(key SessionIfaceKey, display string, untaggedUnitZero bool) {
 		if _, bad := table.Ambiguous[key]; bad {
 			return
 		}
 		if held, exists := table.Names[key]; exists {
 			if held != display {
 				delete(table.Names, key)
+				delete(table.UntaggedUnitZero, key)
 				table.Ambiguous[key] = struct{}{}
+				return
+			}
+			if !untaggedUnitZero {
+				delete(table.UntaggedUnitZero, key)
 			}
 			return
 		}
 		table.Names[key] = display
+		if untaggedUnitZero {
+			table.UntaggedUnitZero[key] = struct{}{}
+		}
 	}
 	// Deterministic visit order: RETH interfaces first (their spelling
 	// is what operators write for the shared member device), then the
@@ -201,11 +216,12 @@ func SessionIfaceTableFor(cfg *Config, lookupIfindex func(string) (int, error)) 
 				if !ok {
 					continue
 				}
+				untaggedUnitZero := num == 0 && unit != nil && unit.VlanID == 0
 				display := sessionUnitDisplay(ifName, num, unit)
 				vid := uint16(unit.VlanID)
 				// Ingress form: {parent/bind ifindex, wire VID}.
 				if parentIdx > 0 {
-					claim(SessionIfaceKey{Ifindex: uint32(parentIdx), VlanID: vid}, display)
+					claim(SessionIfaceKey{Ifindex: uint32(parentIdx), VlanID: vid}, display, untaggedUnitZero)
 				}
 				// Own-device form: {child/tunnel ifindex, wire VID}.
 				ref := fmt.Sprintf("%s.%d", ifName, num)
@@ -217,7 +233,7 @@ func SessionIfaceTableFor(cfg *Config, lookupIfindex func(string) (int, error)) 
 				if err != nil || idx <= 0 {
 					continue
 				}
-				claim(SessionIfaceKey{Ifindex: uint32(idx), VlanID: vid}, display)
+				claim(SessionIfaceKey{Ifindex: uint32(idx), VlanID: vid}, display, untaggedUnitZero)
 			}
 		}
 	}
@@ -275,4 +291,146 @@ func SessionIfNamesByIfindex(cfg *Config, lookupIfindex func(string) (int, error
 		delete(out, idx)
 	}
 	return out
+}
+
+// SessionIfaceNameMatches reports whether a non-ambiguous session interface
+// candidate ifName matches an operator interface filter (#19352).
+//
+// Matching accepts:
+//   - exact equality ("reth1" == "reth1", "reth1.50" == "reth1.50");
+//   - bare parent-IFD filter matching a unit candidate ("reth1" matches
+//     "reth1.0" or "reth1.50", without matching sibling IFD "reth10");
+//   - explicit "<ifd>.0" filter matching an untagged unit-0 candidate rendered
+//     as its bare IFD name (untaggedUnitZero == true, or a bare name without a
+//     dot such as a bare zone member or unit-test map entry), without matching
+//     sibling tagged units ("reth1.50", "reth1.100") or allowing a unit-
+//     qualified candidate ("reth1.50", tagged "ge-0/0/0.0") to match "<cand>.0".
+//
+// Refused/ambiguous shared-device candidates narrowed to their common parent
+// ("wg0" for wg0.0/wg0.1) MUST use SessionAmbiguousParentMatches instead so
+// `clear interface wg0.0` never deletes wg0.1 sessions (#16065).
+func SessionIfaceNameMatches(filter, ifName string, untaggedUnitZero bool) bool {
+	if filter == "" || ifName == "" {
+		return false
+	}
+	if ifName == filter {
+		return true
+	}
+	if len(ifName) > len(filter) && strings.HasPrefix(ifName, filter) && ifName[len(filter)] == '.' {
+		return true
+	}
+	if untaggedUnitZero || strings.IndexByte(ifName, '.') < 0 {
+		if len(filter) == len(ifName)+2 &&
+			strings.HasPrefix(filter, ifName) &&
+			filter[len(ifName)] == '.' &&
+			filter[len(ifName)+1] == '0' {
+			return true
+		}
+	}
+	return false
+}
+
+// SessionAmbiguousParentMatches reports whether filter matches a refused
+// (ambiguous) shared-device candidate narrowed to its common parent (#16065,
+// #19352). Only an exact parent match is allowed — never "<parent>.0" or any
+// sibling unit — because the shared key cannot attribute the row to one unit.
+func SessionAmbiguousParentMatches(filter, parent string) bool {
+	return filter != "" && parent != "" && filter == parent
+}
+
+// NarrowedSessionAmbiguousParent returns the single common parent name shared
+// by members (e.g. "wg0" for ["wg0.0", "wg0.1"]), or "" when members is empty
+// or spans multiple parents (#16065).
+func NarrowedSessionAmbiguousParent(members []string) string {
+	parent := ""
+	for _, m := range members {
+		p := m
+		if i := strings.IndexByte(m, '.'); i >= 0 {
+			p = m[:i]
+		}
+		if parent == "" {
+			parent = p
+			continue
+		}
+		if p != parent {
+			return ""
+		}
+	}
+	return parent
+}
+
+// SessionIfaceMatchesIngress evaluates the ingress arm of a session interface
+// filter across CLI, gRPC, and REST (#19352, #16065, #6987, #4983):
+//   - corroborated recorded identity in names -> SessionIfaceNameMatches with
+//     its UntaggedUnitZero flag (matches both "<ifd>" and "<ifd>.0" for
+//     untagged unit 0 without broadening to siblings);
+//   - refused/ambiguous recorded identity -> SessionAmbiguousParentMatches on
+//     the zone's single common parent (exact parent only, never ".0" or ".1");
+//   - absent / unnameable / disputed identity -> zoneIfaces[ingressZone]
+//     fallback via SessionIfaceNameMatches.
+func SessionIfaceMatchesIngress(
+	filter string,
+	ingressIfindex uint32,
+	ingressVlanID uint16,
+	ingressZone uint16,
+	zoneIfaces map[uint16][]string,
+	names map[SessionIfaceKey]string,
+	ambiguous map[SessionIfaceKey]struct{},
+	untaggedUnitZero map[SessionIfaceKey]struct{},
+) bool {
+	if filter == "" {
+		return false
+	}
+	if ingressIfindex != 0 {
+		key := SessionIfaceKey{Ifindex: ingressIfindex, VlanID: ingressVlanID}
+		if ifName := names[key]; ifName != "" {
+			if ZoneMemberMatchesSessionIface(zoneIfaces[ingressZone], ifName) {
+				_, isUntagged0 := untaggedUnitZero[key]
+				return SessionIfaceNameMatches(filter, ifName, isUntagged0)
+			}
+		} else if _, refused := ambiguous[key]; refused {
+			return SessionAmbiguousParentMatches(filter, NarrowedSessionAmbiguousParent(zoneIfaces[ingressZone]))
+		}
+	}
+	for _, member := range zoneIfaces[ingressZone] {
+		if SessionIfaceNameMatches(filter, member, false) {
+			return true
+		}
+	}
+	return false
+}
+
+// SessionIfaceMatchesEgress is the egress twin of SessionIfaceMatchesIngress
+// (#19352, #16065): resolves FIB {ifindex, VID} through names (with its
+// UntaggedUnitZero flag), narrows refused/ambiguous keys to the single common
+// parent of egressZone, and falls back to zoneIfaces[egressZone] otherwise.
+func SessionIfaceMatchesEgress(
+	filter string,
+	fibIfindex uint32,
+	fibVlanID uint16,
+	egressZone uint16,
+	zoneIfaces map[uint16][]string,
+	names map[SessionIfaceKey]string,
+	ambiguous map[SessionIfaceKey]struct{},
+	untaggedUnitZero map[SessionIfaceKey]struct{},
+) bool {
+	if filter == "" {
+		return false
+	}
+	if fibIfindex != 0 {
+		key := SessionIfaceKey{Ifindex: fibIfindex, VlanID: fibVlanID}
+		if ifName := names[key]; ifName != "" {
+			_, isUntagged0 := untaggedUnitZero[key]
+			return SessionIfaceNameMatches(filter, ifName, isUntagged0)
+		}
+		if _, refused := ambiguous[key]; refused {
+			return SessionAmbiguousParentMatches(filter, NarrowedSessionAmbiguousParent(zoneIfaces[egressZone]))
+		}
+	}
+	for _, member := range zoneIfaces[egressZone] {
+		if SessionIfaceNameMatches(filter, member, false) {
+			return true
+		}
+	}
+	return false
 }

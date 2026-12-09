@@ -86,6 +86,10 @@ type sessionFilter struct {
 	// broadened to every zone member, or `clear interface wg0.1`
 	// deletes wg0.0's sessions through the fallback.
 	ambiguousKeys map[sessionIfaceKey]struct{}
+	// untaggedUnitZeroKeys holds agreed keys in ifaceNamesByKey whose display
+	// name was rendered bare for untagged unit 0 (#19352), including declared
+	// dotted IFDs (e.g. "eth0.10" unit 0).
+	untaggedUnitZeroKeys map[sessionIfaceKey]struct{}
 }
 
 // parseSessionFilter parses session-selector and presentation tokens for
@@ -355,9 +359,8 @@ func (f *sessionFilter) matchesV4(key dataplane.SessionKey, val dataplane.Sessio
 		return false
 	}
 	if f.iface != "" {
-		inIfs := f.resolveIngressIfaces(val.IngressIfindex, val.IngressVlanID, val.IngressZone)
-		outIfs := f.resolveEgressIfaces(val.FibIfindex, val.FibVlanID, val.EgressZone)
-		if !f.ifaceMatchesAny(inIfs) && !f.ifaceMatchesAny(outIfs) {
+		if !config.SessionIfaceMatchesIngress(f.iface, val.IngressIfindex, val.IngressVlanID, val.IngressZone, f.zoneIfaces, f.ifaceNamesByKey, f.ambiguousKeys, f.untaggedUnitZeroKeys) &&
+			!config.SessionIfaceMatchesEgress(f.iface, val.FibIfindex, val.FibVlanID, val.EgressZone, f.zoneIfaces, f.ifaceNamesByKey, f.ambiguousKeys, f.untaggedUnitZeroKeys) {
 			return false
 		}
 	}
@@ -400,9 +403,8 @@ func (f *sessionFilter) matchesV6(key dataplane.SessionKeyV6, val dataplane.Sess
 		return false
 	}
 	if f.iface != "" {
-		inIfs := f.resolveIngressIfaces(val.IngressIfindex, val.IngressVlanID, val.IngressZone)
-		outIfs := f.resolveEgressIfaces(val.FibIfindex, val.FibVlanID, val.EgressZone)
-		if !f.ifaceMatchesAny(inIfs) && !f.ifaceMatchesAny(outIfs) {
+		if !config.SessionIfaceMatchesIngress(f.iface, val.IngressIfindex, val.IngressVlanID, val.IngressZone, f.zoneIfaces, f.ifaceNamesByKey, f.ambiguousKeys, f.untaggedUnitZeroKeys) &&
+			!config.SessionIfaceMatchesEgress(f.iface, val.FibIfindex, val.FibVlanID, val.EgressZone, f.zoneIfaces, f.ifaceNamesByKey, f.ambiguousKeys, f.untaggedUnitZeroKeys) {
 			return false
 		}
 	}
@@ -503,44 +505,20 @@ func (f *sessionFilter) populateIfaceMaps(c *CLI) {
 	table := buildSessionTableWithLookup(f.cfg, lookup)
 	f.ifaceNamesByKey = table.Names
 	f.ambiguousKeys = table.Ambiguous
+	f.untaggedUnitZeroKeys = table.UntaggedUnitZero
 }
 
 // narrowedAmbiguousCandidates returns the candidate names for a row
-// whose recorded identity key is REFUSED (ambiguous): the zone
-// members that are units of the SAME parent interface as the filter
-// names, expressed as the parent name itself — i.e. only a filter
-// naming the shared device exactly as its parent ("wg0", or "wg0.0"
-// via the parent/unit equivalence in ifaceMatches against the parent
-// candidate) can reach the row. A filter naming a SIBLING unit
-// ("wg0.1" when the row is wg0.0's, indistinguishably) must not.
-// Concretely: the candidate set is the single parent name shared by
-// the ambiguous units, derived from the zone members — if the filter
-// is "wg0.1", ifaceMatches("wg0") is false (exact parent match only
-// for filter "wg0", and prefix "wg0."+... requires candidate to start
-// with "wg0.1."); if the filter is "wg0", it matches. Parent name is
-// the zone members' common parent among members that are units of
-// one interface; when members span several parents, the row cannot
-// be narrowed and matches nothing.
+// whose recorded identity key is REFUSED (ambiguous): the single common
+// parent name shared by the zone's members (e.g. ["wg0"] for [wg0.0 wg0.1]),
+// or nil when members span several parents. Only a filter naming that parent
+// device exactly ("wg0") can match a refused key — never a sibling unit such
+// as "wg0.0" or "wg0.1" (#16065, #19352).
 func (f *sessionFilter) narrowedAmbiguousCandidates(zoneID uint16) []string {
-	members := f.zoneIfaces[zoneID]
-	parent := ""
-	for _, m := range members {
-		p := m
-		if i := strings.Index(m, "."); i >= 0 {
-			p = m[:i]
-		}
-		if parent == "" {
-			parent = p
-			continue
-		}
-		if p != parent {
-			return nil
-		}
+	if parent := config.NarrowedSessionAmbiguousParent(f.zoneIfaces[zoneID]); parent != "" {
+		return []string{parent}
 	}
-	if parent == "" {
-		return nil
-	}
-	return []string{parent}
+	return nil
 }
 
 // zoneDisplay applies the only display-time exception for a named quarantined
@@ -576,26 +554,11 @@ func (f *sessionFilter) zoneDisplay(id uint16, resolved string) string {
 	return resolved
 }
 
-// ifaceMatches checks whether ifName matches the filter's interface name.
-// It matches the exact name or the parent interface (e.g. filter "ge-0/0/0"
-// matches session interface "ge-0/0/0.50").
+// ifaceMatches checks whether a non-ambiguous interface name matches the
+// filter's interface name (exact, parent-to-unit, or explicit "<ifd>.0"
+// against bare untagged unit 0; #19352).
 func (f *sessionFilter) ifaceMatches(ifName string) bool {
-	if ifName == "" {
-		return false
-	}
-	return ifName == f.iface || strings.HasPrefix(ifName, f.iface+".")
-}
-
-// ifaceMatchesAny reports whether ANY of ifNames matches the filter's
-// interface name (see ifaceMatches). Used against a zone's full interface
-// list (#4792) instead of assuming a zone binds exactly one interface.
-func (f *sessionFilter) ifaceMatchesAny(ifNames []string) bool {
-	for _, ifName := range ifNames {
-		if f.ifaceMatches(ifName) {
-			return true
-		}
-	}
-	return false
+	return config.SessionIfaceNameMatches(f.iface, ifName, false)
 }
 
 // resolveIngressIfaces resolves a session's candidate INGRESS interface
@@ -617,12 +580,12 @@ func (f *sessionFilter) ifaceMatchesAny(ifNames []string) bool {
 // ingress identity and MUST stay reachable by an interface-filtered show
 // and clear — as far as the zone approximation can carry them, which is
 // nowhere if the ingress zone binds NO interface: the fallback is then an
-// empty slice and ifaceMatchesAny is false on THIS arm.
+// empty slice and the ingress arm does not match.
 //
 // That is not the same as the row being unreachable, and an earlier
 // revision of this comment said it was (#6928). matchesV4/matchesV6
-// reject only when BOTH arms miss — `!f.ifaceMatchesAny(inIfs) &&
-// !f.ifaceMatchesAny(outIfs)` — so an empty ingress slice removes one of
+// reject only when BOTH arms miss — `!SessionIfaceMatchesIngress(...) &&
+// !SessionIfaceMatchesEgress(...)` — so an empty ingress slice removes one of
 // two routes in, and the row is still selected by the name of the
 // interface it EGRESSES on (resolveEgressIfaces below, precise from the
 // FIB identity or falling back to the egress zone). Only when both arms
@@ -793,26 +756,11 @@ func (f *sessionFilter) egressIfaceDisplay(fibIfindex uint32, fibVlanID uint16, 
 }
 
 // zoneBindsIface reports whether zoneMembers contains an entry naming the same
-// logical interface as ifName. The two come from different tables and spell a
-// unit differently — a zone binds "ge-0/0/0.0" while the {ifindex, VLAN} name
-// map renders unit 0 as the bare "ge-0/0/0" — and a zone may bind a PARENT to
-// cover all of its units. So the comparison is the same parent/unit
-// equivalence ifaceMatches uses, applied in both directions.
+// logical interface as ifName via config.ZoneMemberMatchesSessionIface (#19351,
+// #19352): untagged unit-0 bare names match exact or "<ifd>.0", never a sibling
+// tagged unit on the same trunk parent.
 func zoneBindsIface(zoneMembers []string, ifName string) bool {
-	if ifName == "" {
-		return false
-	}
-	for _, member := range zoneMembers {
-		if member == "" {
-			continue
-		}
-		if member == ifName ||
-			strings.HasPrefix(member, ifName+".") ||
-			strings.HasPrefix(ifName, member+".") {
-			return true
-		}
-	}
-	return false
+	return config.ZoneMemberMatchesSessionIface(zoneMembers, ifName)
 }
 
 // soleZoneIface returns the zone's interface when it binds exactly one, else

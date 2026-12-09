@@ -504,12 +504,15 @@ type sessionFilter struct {
 	egressIfaces map[sessionEgressKey]string
 	// ambiguousKeys: keys config.SessionIfaceTableFor REFUSED (shared
 	// device, e.g. wg0.0/wg0.1). A filter-matching row whose identity
-	// is refused narrows to parent-named candidates instead of
-	// broadening to the zone (#16065, see resolveSessionIngressIfaces).
+	// is refused narrows to exact parent-only matching instead of
+	// broadening to the zone (#16065, #19352).
 	ambiguousKeys map[sessionEgressKey]struct{}
-	policyNames   map[uint32]string
-	appNames      map[config.AssignedAppID]string
-	hasFilters    bool // true if any filter narrows results
+	// untaggedUnitZeroKeys: agreed keys in egressIfaces whose display name
+	// was rendered bare for untagged unit 0 (#19352).
+	untaggedUnitZeroKeys map[sessionEgressKey]struct{}
+	policyNames          map[uint32]string
+	appNames             map[config.AssignedAppID]string
+	hasFilters           bool // true if any filter narrows results
 }
 
 // parseSessionPrefix parses an operator prefix filter — a CIDR or a
@@ -560,15 +563,16 @@ func (s *Server) buildSessionFilter(req *pb.GetSessionsRequest) *sessionFilter {
 		// clear-all guard is bypassed) but a zeroed predicate would
 		// match EVERY session — a filtered clear degrading to
 		// clear-all (Codex r2 Critical).
-		natOnly:       req.NatOnly,
-		appFilter:     req.Application,
-		ifaceFilter:   req.InterfaceFilter,
-		snatPool:      req.SourceNatPool,
-		cfg:           s.store.ActiveConfig(),
-		zoneNames:     make(map[uint16]string),
-		zoneIfaces:    make(map[uint16][]string),
-		egressIfaces:  make(map[sessionEgressKey]string),
-		ambiguousKeys: make(map[sessionEgressKey]struct{}),
+		natOnly:              req.NatOnly,
+		appFilter:            req.Application,
+		ifaceFilter:          req.InterfaceFilter,
+		snatPool:             req.SourceNatPool,
+		cfg:                  s.store.ActiveConfig(),
+		zoneNames:            make(map[uint16]string),
+		zoneIfaces:           make(map[uint16][]string),
+		egressIfaces:         make(map[sessionEgressKey]string),
+		ambiguousKeys:        make(map[sessionEgressKey]struct{}),
+		untaggedUnitZeroKeys: make(map[sessionEgressKey]struct{}),
 	}
 	if f.cfg != nil {
 		f.appFallback = appid.NewFallbackIndex(f.cfg)
@@ -654,6 +658,7 @@ func (s *Server) buildSessionFilter(req *pb.GetSessionsRequest) *sessionFilter {
 		table := buildSessionTable(f.cfg, s.ifindexLookup())
 		f.egressIfaces = table.Names
 		f.ambiguousKeys = table.Ambiguous
+		f.untaggedUnitZeroKeys = table.UntaggedUnitZero
 	}
 	return f
 }
@@ -751,9 +756,8 @@ func (f *sessionFilter) matchV4(key dataplane.SessionKey, val dataplane.SessionV
 		return false
 	}
 	if f.ifaceFilter != "" {
-		inIfs := resolveSessionIngressIfacesAmb(val.IngressIfindex, val.IngressVlanID, val.IngressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys)
-		outIfs := resolveSessionEgressIfacesAmb(val.FibIfindex, val.FibVlanID, val.EgressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys)
-		if !sessionIfaceMatchesAny(f.ifaceFilter, inIfs) && !sessionIfaceMatchesAny(f.ifaceFilter, outIfs) {
+		if !config.SessionIfaceMatchesIngress(f.ifaceFilter, val.IngressIfindex, val.IngressVlanID, val.IngressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys, f.untaggedUnitZeroKeys) &&
+			!config.SessionIfaceMatchesEgress(f.ifaceFilter, val.FibIfindex, val.FibVlanID, val.EgressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys, f.untaggedUnitZeroKeys) {
 			return false
 		}
 	}
@@ -796,9 +800,8 @@ func (f *sessionFilter) matchV6(key dataplane.SessionKeyV6, val dataplane.Sessio
 		return false
 	}
 	if f.ifaceFilter != "" {
-		inIfs := resolveSessionIngressIfacesAmb(val.IngressIfindex, val.IngressVlanID, val.IngressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys)
-		outIfs := resolveSessionEgressIfacesAmb(val.FibIfindex, val.FibVlanID, val.EgressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys)
-		if !sessionIfaceMatchesAny(f.ifaceFilter, inIfs) && !sessionIfaceMatchesAny(f.ifaceFilter, outIfs) {
+		if !config.SessionIfaceMatchesIngress(f.ifaceFilter, val.IngressIfindex, val.IngressVlanID, val.IngressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys, f.untaggedUnitZeroKeys) &&
+			!config.SessionIfaceMatchesEgress(f.ifaceFilter, val.FibIfindex, val.FibVlanID, val.EgressZone, f.zoneIfaces, f.egressIfaces, f.ambiguousKeys, f.untaggedUnitZeroKeys) {
 			return false
 		}
 	}
@@ -2328,53 +2331,11 @@ func sessionEntryV6(key dataplane.SessionKeyV6, val dataplane.SessionValueV6, no
 	return se
 }
 
-// sessionIfaceMatches checks whether ifName matches a filter interface name,
-// including parent-to-subinterface matching (e.g. "ge-0/0/0" matches "ge-0/0/0.50").
-func sessionIfaceMatches(filter, ifName string) bool {
-	if ifName == "" {
-		return false
-	}
-	return ifName == filter || strings.HasPrefix(ifName, filter+".")
-}
-
-// sessionIfaceMatchesAny reports whether ANY candidate interface name
-// matches the operator's filter (see sessionIfaceMatches). The candidate
-// lists come from resolveSessionIngressIfaces / resolveSessionEgressIfaces,
-// which return one exact name when the session carries a corroborated
-// identity and the zone approximation otherwise. A zone binds more than one
-// interface, so a single-name comparison could only ever answer for the
-// first (#6960).
-func sessionIfaceMatchesAny(filter string, ifNames []string) bool {
-	for _, ifName := range ifNames {
-		if sessionIfaceMatches(filter, ifName) {
-			return true
-		}
-	}
-	return false
-}
-
 // zoneBindsIface reports whether zoneMembers contains an entry naming the
-// same logical interface as ifName. The two come from different tables and
-// spell a unit differently — a zone binds "ge-0/0/0.0" while the
-// {ifindex, VLAN} name map renders unit 0 as the bare "ge-0/0/0" — and a
-// zone may bind a PARENT to cover all of its units. So the comparison is
-// the same parent/unit equivalence sessionIfaceMatches uses, in both
-// directions, not string equality.
+// same logical interface as ifName via config.ZoneMemberMatchesSessionIface
+// (#19351, #19352).
 func zoneBindsIface(zoneMembers []string, ifName string) bool {
-	if ifName == "" {
-		return false
-	}
-	for _, member := range zoneMembers {
-		if member == "" {
-			continue
-		}
-		if member == ifName ||
-			strings.HasPrefix(member, ifName+".") ||
-			strings.HasPrefix(ifName, member+".") {
-			return true
-		}
-	}
-	return false
+	return config.ZoneMemberMatchesSessionIface(zoneMembers, ifName)
 }
 
 // sessionIngressIfaceIdentity resolves the interface name a session's
@@ -2436,53 +2397,10 @@ func sessionIngressIfaceIdentity(ingressIfindex uint32, ingressVlanID uint16, in
 // sync it), the host-outbound GRE encapsulation path — a non-zero ifindex the
 // config cannot name, and an uncorroborated hit all take that fallback.
 func resolveSessionIngressIfaces(ingressIfindex uint32, ingressVlanID uint16, ingressZone uint16, zoneIfaces map[uint16][]string, egressIfaces map[sessionEgressKey]string) []string {
-	return resolveSessionIngressIfacesAmb(ingressIfindex, ingressVlanID, ingressZone, zoneIfaces, egressIfaces, nil)
-}
-
-// resolveSessionIngressIfacesAmb is resolveSessionIngressIfaces with
-// the table's ambiguity set: a REFUSED recorded identity (shared
-// device, wg0.0/wg0.1 on one TUN) narrows to parent-named candidates
-// instead of broadening to every zone member, so `clear interface
-// wg0.1` cannot delete wg0.0's sessions through the fallback (#16065).
-// A genuinely absent identity (0 / unnameable / peer-synced) keeps
-// the zone fallback above.
-func resolveSessionIngressIfacesAmb(ingressIfindex uint32, ingressVlanID uint16, ingressZone uint16, zoneIfaces map[uint16][]string, egressIfaces map[sessionEgressKey]string, ambiguous map[sessionEgressKey]struct{}) []string {
 	if ifName, corroborated := sessionIngressIfaceIdentity(ingressIfindex, ingressVlanID, ingressZone, zoneIfaces, egressIfaces); corroborated {
 		return []string{ifName}
 	}
-	if ingressIfindex != 0 {
-		if _, refused := ambiguous[sessionEgressKey{Ifindex: ingressIfindex, VlanID: ingressVlanID}]; refused {
-			return narrowedAmbiguousCandidates(zoneIfaces[ingressZone])
-		}
-	}
 	return zoneIfaces[ingressZone]
-}
-
-// narrowedAmbiguousCandidates returns the single common parent name
-// of a zone's members (e.g. "wg0" for [wg0.0 wg0.1]), or nil when the
-// members span several parents. Only a filter naming that parent
-// exactly matches it (sessionIfaceMatches: exact, or candidate
-// starting with filter+"." — "wg0" matches filter "wg0", never
-// filter "wg0.1"), so a sibling-unit filter cannot reach the row.
-func narrowedAmbiguousCandidates(members []string) []string {
-	parent := ""
-	for _, m := range members {
-		p := m
-		if i := strings.Index(m, "."); i >= 0 {
-			p = m[:i]
-		}
-		if parent == "" {
-			parent = p
-			continue
-		}
-		if p != parent {
-			return nil
-		}
-	}
-	if parent == "" {
-		return nil
-	}
-	return []string{parent}
 }
 
 // resolveSessionEgressIfaces resolves a session's candidate EGRESS interface
@@ -2493,15 +2411,18 @@ func resolveSessionEgressIfaces(fibIfindex uint32, fibVlanID uint16, egressZone 
 	return resolveSessionEgressIfacesAmb(fibIfindex, fibVlanID, egressZone, zoneIfaces, egressIfaces, nil)
 }
 
-// resolveSessionEgressIfacesAmb is the egress twin of
-// resolveSessionIngressIfacesAmb (#16065 refused-key narrowing).
+// resolveSessionEgressIfacesAmb resolves a session's candidate EGRESS
+// interface names with #16065 refused-key narrowing.
 func resolveSessionEgressIfacesAmb(fibIfindex uint32, fibVlanID uint16, egressZone uint16, zoneIfaces map[uint16][]string, egressIfaces map[sessionEgressKey]string, ambiguous map[sessionEgressKey]struct{}) []string {
 	if fibIfindex != 0 {
 		if ifName, ok := egressIfaces[sessionEgressKey{Ifindex: fibIfindex, VlanID: fibVlanID}]; ok && ifName != "" {
 			return []string{ifName}
 		}
 		if _, refused := ambiguous[sessionEgressKey{Ifindex: fibIfindex, VlanID: fibVlanID}]; refused {
-			return narrowedAmbiguousCandidates(zoneIfaces[egressZone])
+			if parent := config.NarrowedSessionAmbiguousParent(zoneIfaces[egressZone]); parent != "" {
+				return []string{parent}
+			}
+			return nil
 		}
 	}
 	return zoneIfaces[egressZone]

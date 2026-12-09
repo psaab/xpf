@@ -1229,12 +1229,13 @@ type sessionView struct {
 	// the ingress arm of the interface filter independent of the session, so
 	// an interface-scoped REST query reported — and the same reduction on the
 	// gRPC surface DELETED — sessions on every sibling interface of the zone.
-	zoneIfaces    map[uint16][]string
-	egressIfaces  map[sessionEgressKey]string
-	ambiguousKeys map[sessionEgressKey]struct{}
-	cfg           *config.Config
-	haActive      bool
-	haActiveRGFn  func(rg int) (bool, bool)
+	zoneIfaces           map[uint16][]string
+	egressIfaces         map[sessionEgressKey]string
+	ambiguousKeys        map[sessionEgressKey]struct{}
+	untaggedUnitZeroKeys map[sessionEgressKey]struct{}
+	cfg                  *config.Config
+	haActive             bool
+	haActiveRGFn         func(rg int) (bool, bool)
 }
 
 // buildSessionView precomputes the enrichment maps from the last apply
@@ -1243,11 +1244,12 @@ type sessionView struct {
 // maps stay empty and the view degrades to numeric ids).
 func (s *Server) buildSessionView() sessionView {
 	v := sessionView{
-		zoneNames:     make(map[uint16]string),
-		zoneIfaces:    make(map[uint16][]string),
-		egressIfaces:  make(map[sessionEgressKey]string),
-		ambiguousKeys: make(map[sessionEgressKey]struct{}),
-		haActive:      true, // standalone default
+		zoneNames:            make(map[uint16]string),
+		zoneIfaces:           make(map[uint16][]string),
+		egressIfaces:         make(map[sessionEgressKey]string),
+		ambiguousKeys:        make(map[sessionEgressKey]struct{}),
+		untaggedUnitZeroKeys: make(map[sessionEgressKey]struct{}),
+		haActive:             true, // standalone default
 	}
 	if s.store != nil {
 		v.cfg = s.store.ActiveConfig()
@@ -1282,6 +1284,7 @@ func (s *Server) buildSessionView() sessionView {
 		table := buildSessionTable(v.cfg, s.ifindexLookup())
 		v.egressIfaces = table.Names
 		v.ambiguousKeys = table.Ambiguous
+		v.untaggedUnitZeroKeys = table.UntaggedUnitZero
 	}
 	return v
 }
@@ -1499,9 +1502,8 @@ func (q *sessionQuery) matchV4(key dataplane.SessionKey, val dataplane.SessionVa
 		return false
 	}
 	if q.iface != "" {
-		inIfs := resolveSessionIngressIfacesAmb(val.IngressIfindex, val.IngressVlanID, val.IngressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys)
-		outIfs := resolveSessionEgressIfacesAmb(val.FibIfindex, val.FibVlanID, val.EgressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys)
-		if !sessionIfaceMatchesAny(q.iface, inIfs) && !sessionIfaceMatchesAny(q.iface, outIfs) {
+		if !config.SessionIfaceMatchesIngress(q.iface, val.IngressIfindex, val.IngressVlanID, val.IngressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys, q.view.untaggedUnitZeroKeys) &&
+			!config.SessionIfaceMatchesEgress(q.iface, val.FibIfindex, val.FibVlanID, val.EgressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys, q.view.untaggedUnitZeroKeys) {
 			return false
 		}
 	}
@@ -1543,9 +1545,8 @@ func (q *sessionQuery) matchV6(key dataplane.SessionKeyV6, val dataplane.Session
 		return false
 	}
 	if q.iface != "" {
-		inIfs := resolveSessionIngressIfacesAmb(val.IngressIfindex, val.IngressVlanID, val.IngressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys)
-		outIfs := resolveSessionEgressIfacesAmb(val.FibIfindex, val.FibVlanID, val.EgressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys)
-		if !sessionIfaceMatchesAny(q.iface, inIfs) && !sessionIfaceMatchesAny(q.iface, outIfs) {
+		if !config.SessionIfaceMatchesIngress(q.iface, val.IngressIfindex, val.IngressVlanID, val.IngressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys, q.view.untaggedUnitZeroKeys) &&
+			!config.SessionIfaceMatchesEgress(q.iface, val.FibIfindex, val.FibVlanID, val.EgressZone, q.view.zoneIfaces, q.view.egressIfaces, q.view.ambiguousKeys, q.view.untaggedUnitZeroKeys) {
 			return false
 		}
 	}
@@ -1557,48 +1558,10 @@ func (q *sessionQuery) matchV6(key dataplane.SessionKeyV6, val dataplane.Session
 	return true
 }
 
-// sessionIfaceMatches matches a session interface against an operator
-// filter, accepting either the exact unit name or a base-interface prefix
-// (mirrors grpcapi).
-func sessionIfaceMatches(filter, ifName string) bool {
-	if ifName == "" {
-		return false
-	}
-	return ifName == filter || strings.HasPrefix(ifName, filter+".")
-}
-
-// sessionIfaceMatchesAny reports whether ANY candidate interface name matches
-// the operator's filter. A zone binds more than one interface, so a single
-// name could only ever answer for the first (#6960). Mirrors grpcapi.
-func sessionIfaceMatchesAny(filter string, ifNames []string) bool {
-	for _, ifName := range ifNames {
-		if sessionIfaceMatches(filter, ifName) {
-			return true
-		}
-	}
-	return false
-}
-
 // zoneBindsIface reports whether zoneMembers names the same logical interface
-// as ifName. A zone binds "ge-0/0/0.0" where the {ifindex, VLAN} name map
-// renders unit 0 as the bare "ge-0/0/0", and a zone may bind a PARENT to
-// cover all of its units, so the comparison is the parent/unit equivalence
-// sessionIfaceMatches uses, in both directions. Mirrors grpcapi.
+// as ifName via config.ZoneMemberMatchesSessionIface (#19351, #19352).
 func zoneBindsIface(zoneMembers []string, ifName string) bool {
-	if ifName == "" {
-		return false
-	}
-	for _, member := range zoneMembers {
-		if member == "" {
-			continue
-		}
-		if member == ifName ||
-			strings.HasPrefix(member, ifName+".") ||
-			strings.HasPrefix(ifName, member+".") {
-			return true
-		}
-	}
-	return false
+	return config.ZoneMemberMatchesSessionIface(zoneMembers, ifName)
 }
 
 // sessionIngressIfaceIdentity resolves the interface name a session's RECORDED
@@ -1635,68 +1598,19 @@ func sessionIngressIfaceIdentity(ingressIfindex uint32, ingressVlanID uint16, in
 // an ifindex the config cannot name, and an uncorroborated hit all take that
 // fallback. Mirrors grpcapi.
 func resolveSessionIngressIfaces(ingressIfindex uint32, ingressVlanID uint16, ingressZone uint16, zoneIfaces map[uint16][]string, egressIfaces map[sessionEgressKey]string) []string {
-	return resolveSessionIngressIfacesAmb(ingressIfindex, ingressVlanID, ingressZone, zoneIfaces, egressIfaces, nil)
-}
-
-// resolveSessionIngressIfacesAmb is resolveSessionIngressIfaces with
-// the table's ambiguity set: a REFUSED recorded identity (shared
-// device, wg0.0/wg0.1 on one TUN) narrows to parent-named candidates
-// instead of broadening to every zone member (#16065). Absent
-// identities keep the zone fallback. Mirrors grpcapi.
-func resolveSessionIngressIfacesAmb(ingressIfindex uint32, ingressVlanID uint16, ingressZone uint16, zoneIfaces map[uint16][]string, egressIfaces map[sessionEgressKey]string, ambiguous map[sessionEgressKey]struct{}) []string {
 	if ifName, corroborated := sessionIngressIfaceIdentity(ingressIfindex, ingressVlanID, ingressZone, zoneIfaces, egressIfaces); corroborated {
 		return []string{ifName}
 	}
-	if ingressIfindex != 0 {
-		if _, refused := ambiguous[sessionEgressKey{Ifindex: ingressIfindex, VlanID: ingressVlanID}]; refused {
-			return narrowedAmbiguousCandidates(zoneIfaces[ingressZone])
-		}
-	}
 	return zoneIfaces[ingressZone]
-}
-
-// narrowedAmbiguousCandidates returns the single common parent name
-// of a zone's members (e.g. "wg0" for [wg0.0 wg0.1]), or nil when the
-// members span several parents. Only a filter naming that parent
-// exactly matches it, so a sibling-unit filter cannot reach the row.
-// Mirrors grpcapi.
-func narrowedAmbiguousCandidates(members []string) []string {
-	parent := ""
-	for _, m := range members {
-		p := m
-		if i := strings.Index(m, "."); i >= 0 {
-			p = m[:i]
-		}
-		if parent == "" {
-			parent = p
-			continue
-		}
-		if p != parent {
-			return nil
-		}
-	}
-	if parent == "" {
-		return nil
-	}
-	return []string{parent}
 }
 
 // resolveSessionEgressIfaces resolves a session's candidate EGRESS interface
 // names from its FIB result, falling back to EVERY interface bound to the
 // egress zone (#6960). Mirrors grpcapi.
 func resolveSessionEgressIfaces(fibIfindex uint32, fibVlanID uint16, egressZone uint16, zoneIfaces map[uint16][]string, egressIfaces map[sessionEgressKey]string) []string {
-	return resolveSessionEgressIfacesAmb(fibIfindex, fibVlanID, egressZone, zoneIfaces, egressIfaces, nil)
-}
-
-// resolveSessionEgressIfacesAmb is the egress twin of
-// resolveSessionIngressIfacesAmb (#16065). Mirrors grpcapi.
-func resolveSessionEgressIfacesAmb(fibIfindex uint32, fibVlanID uint16, egressZone uint16, zoneIfaces map[uint16][]string, egressIfaces map[sessionEgressKey]string, ambiguous map[sessionEgressKey]struct{}) []string {
 	if fibIfindex != 0 {
 		if ifName, ok := egressIfaces[sessionEgressKey{Ifindex: fibIfindex, VlanID: fibVlanID}]; ok && ifName != "" {
 			return []string{ifName}
-		}
-		if _, refused := ambiguous[sessionEgressKey{Ifindex: fibIfindex, VlanID: fibVlanID}]; refused {
-			return narrowedAmbiguousCandidates(zoneIfaces[egressZone])
 		}
 	}
 	return zoneIfaces[egressZone]

@@ -882,10 +882,14 @@ func ZoneMemberMatchesSessionIface(zoneMembers []string, ifName string) bool {
 		if member == "" {
 			continue
 		}
-		if member == ifName || member == ifName+".0" {
+		if member == ifName ||
+			(len(member) == len(ifName)+2 &&
+				strings.HasPrefix(member, ifName) &&
+				member[len(ifName)] == '.' &&
+				member[len(ifName)+1] == '0') {
 			return true
 		}
-		if hasDot && strings.HasPrefix(ifName, member+".") {
+		if hasDot && len(ifName) > len(member) && strings.HasPrefix(ifName, member) && ifName[len(member)] == '.' {
 			return true
 		}
 	}
