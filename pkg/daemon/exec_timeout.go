@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"reflect"
 	"time"
 )
 
@@ -29,8 +30,14 @@ const externalCommandTimeout = 15 * time.Second
 // the seam the #5005 applySystemLogin option-injection test uses to assert
 // the `--` end-of-options separator reaches id/useradd/chown. Production
 // code never reassigns it.
-var runCommandTimeout = func(name string, args ...string) ([]byte, error) {
+var runCommandTimeout = defaultRunCommandTimeout
+
+func defaultRunCommandTimeout(name string, args ...string) ([]byte, error) {
 	return runCommandStdinTimeout(nil, name, args...)
+}
+
+func isDefaultRunCommandTimeout() bool {
+	return reflect.ValueOf(runCommandTimeout).Pointer() == reflect.ValueOf(defaultRunCommandTimeout).Pointer()
 }
 
 // errHostAuthExecCompletedSuperseded16830 marks a child that RAN TO
@@ -130,6 +137,13 @@ func runWithHostAuthExec15539(body func(context.Context) ([]byte, error)) ([]byt
 // The package var lets focused tests simulate completed-but-superseded
 // commands without a timing-sensitive subprocess interleaving.
 var runCommandStdinTimeout = func(stdin io.Reader, name string, args ...string) ([]byte, error) {
+	return runCommandStdinWithBudget(stdin, externalCommandTimeout, name, args...)
+}
+
+func runCommandStdinWithBudget(stdin io.Reader, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
 	// #14969/#15539: a superseded closeout owner must not spawn — or
 	// leave in flight — a credential mutation (chpasswd/useradd/
 	// usermod/id/chown/visudo/systemctl) after a newer host-auth
@@ -138,7 +152,7 @@ var runCommandStdinTimeout = func(stdin io.Reader, name string, args ...string) 
 	// lands mid-exec, and re-validates after it returns. Callers on
 	// goroutines with no captured generation are never refused.
 	return runWithHostAuthExec15539(func(execCtx context.Context) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(execCtx, externalCommandTimeout)
+		ctx, cancel := context.WithTimeout(execCtx, timeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, name, args...)
 		if stdin != nil {
@@ -150,7 +164,11 @@ var runCommandStdinTimeout = func(stdin io.Reader, name string, args ...string) 
 		// pipe — which may be long after the main process is killed. 5s
 		// is generous for simple admin commands; the hard ceiling
 		// becomes 15s+5s=20s per site.
-		cmd.WaitDelay = 5 * time.Second
+		waitDelay := 5 * time.Second
+		if timeout < waitDelay {
+			waitDelay = timeout
+		}
+		cmd.WaitDelay = waitDelay
 		return cmd.CombinedOutput()
 	})
 }

@@ -977,9 +977,7 @@ var (
 	sshdWriteFile  = guardedWriteFileAtomic14969
 	sshdRemoveFile = guardedRemove14969
 	sshdMkdirAll   = os.MkdirAll
-	sshdReloadCmd  = func() ([]byte, error) {
-		return runCommandTimeout("systemctl", "reload", "sshd")
-	}
+	sshdReloadCmd  = reloadSSHDService
 	// sshdValidateCmd runs `sshd -t`, which parses the full merged sshd
 	// configuration (/etc/ssh/sshd_config plus the sshd_config.d drop-ins,
 	// including the xpf drop-in) and fails on a bad Ciphers/MACs/
