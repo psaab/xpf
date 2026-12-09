@@ -33,7 +33,9 @@ use super::*;
 use smallvec::SmallVec;
 
 use super::tcp_segmentation::segment_forwarded_tcp_frames_into_prepared;
-use crate::afxdp::frame::segment_forwarded_tcp_frames_from_frame;
+use crate::afxdp::frame::{
+    ForwardFrameBuildOptions, segment_forwarded_tcp_frames_from_frame_with_dscp,
+};
 
 mod cos;
 mod shared_recycle;
@@ -183,6 +185,7 @@ pub(in crate::afxdp) struct EgressPtbOutcome {
     pub(in crate::afxdp) outer_wg_commit: Option<crate::afxdp::frame::WgEncapCommit>,
 }
 
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn compute_forwarded_egress_ptb(
     source_frame: &[u8],
@@ -207,6 +210,7 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb(
     )
 }
 
+#[cfg(test)]
 pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
     source_frame: &[u8],
     meta: ForwardPacketMeta,
@@ -217,6 +221,33 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
     ingress_ident: &BindingIdentity,
     recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> EgressPtbOutcome {
+    compute_forwarded_egress_ptb_with_dynamic_and_dscp(
+        source_frame,
+        meta,
+        decision,
+        forwarding,
+        is_nat64,
+        uses_native_tunnel,
+        ingress_ident,
+        recent_exceptions,
+        dynamic_neighbors,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#19326: mirrors compute_forwarded_egress_ptb_with_dynamic with pre-encap DSCP rewrite")]
+pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
+    source_frame: &[u8],
+    meta: ForwardPacketMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    is_nat64: bool,
+    uses_native_tunnel: bool,
+    ingress_ident: &BindingIdentity,
+    recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    dscp_rewrite: Option<u8>,
 ) -> EgressPtbOutcome {
     let mut ptb_reply: Option<Vec<u8>> = None;
     let mut mtu_signalled = false;
@@ -455,14 +486,17 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
             && sub1280_tunnel
             && matches!(egress_decision, EgressMtuDecision::EmitPacketTooBig { .. })
         {
-            if let Some((fragments, outer_wg_commit)) = build_sub1280_tunnel_outer_fragments(
-                source_frame,
-                meta,
-                decision,
-                forwarding,
-                inner_dst,
-                dynamic_neighbors,
-            ) {
+            if let Some((fragments, outer_wg_commit)) =
+                build_sub1280_tunnel_outer_fragments_with_dscp(
+                    source_frame,
+                    meta,
+                    decision,
+                    forwarding,
+                    inner_dst,
+                    dynamic_neighbors,
+                    dscp_rewrite,
+                )
+            {
                 return EgressPtbOutcome {
                     ptb_reply: None,
                     mtu_signalled: false,
@@ -621,6 +655,7 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic(
 /// outer fragments and deferred WG encap commit, or `None` when delivery is
 /// impossible here (NAT64, inner > 1280, IPv6 outer, DF outer, encap failure)
 /// — the caller then keeps PTB+drop.
+#[cfg(test)]
 fn build_sub1280_tunnel_outer_fragments(
     source_frame: &[u8],
     meta: ForwardPacketMeta,
@@ -628,6 +663,26 @@ fn build_sub1280_tunnel_outer_fragments(
     forwarding: &ForwardingState,
     inner_dst: Option<std::net::IpAddr>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<(Vec<Vec<u8>>, Option<crate::afxdp::frame::WgEncapCommit>)> {
+    build_sub1280_tunnel_outer_fragments_with_dscp(
+        source_frame,
+        meta,
+        decision,
+        forwarding,
+        inner_dst,
+        dynamic_neighbors,
+        None,
+    )
+}
+
+fn build_sub1280_tunnel_outer_fragments_with_dscp(
+    source_frame: &[u8],
+    meta: ForwardPacketMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    inner_dst: Option<std::net::IpAddr>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    dscp_rewrite: Option<u8>,
 ) -> Option<(Vec<Vec<u8>>, Option<crate::afxdp::frame::WgEncapCommit>)> {
     if decision.nat.nat64 {
         return None;
@@ -649,13 +704,17 @@ fn build_sub1280_tunnel_outer_fragments(
     if outer_family != libc::AF_INET {
         return None;
     }
-    let (built, wg_commit) = crate::afxdp::frame::build_forwarded_frame_for_sub1280_outer_frag(
+    let (built, wg_commit) = crate::afxdp::frame::build_forwarded_frame_from_frame_with_options(
         source_frame,
         meta,
         decision,
         forwarding,
-        false,
-        None,
+        ForwardFrameBuildOptions {
+            apply_nat_on_fabric: false,
+            expected_ports: None,
+            dscp_rewrite,
+            allow_sub1280_outer_frag: true,
+        },
         dynamic_neighbors,
     )?;
     let outer_l3 = frame_l3_offset(&built)?;
@@ -909,7 +968,7 @@ fn enqueue_copy_fallback_frame(
                 },
             )
         };
-        crate::afxdp::frame::build_nat64_forwarded_frames(
+        crate::afxdp::frame::build_nat64_forwarded_frames_with_dscp(
             source_frame,
             request.meta,
             &request.decision,
@@ -919,15 +978,20 @@ fn enqueue_copy_fallback_frame(
             v4_egress_mtu,
             v6_egress_mtu,
             inputs.dynamic_neighbors,
+            request.dscp_rewrite,
         )
     } else {
-        crate::afxdp::frame::build_forwarded_frame_from_frame(
+        crate::afxdp::frame::build_forwarded_frame_from_frame_with_options(
             source_frame,
             request.meta,
             &request.decision,
             forwarding,
-            request.apply_nat_on_fabric,
-            expected_ports,
+            ForwardFrameBuildOptions {
+                apply_nat_on_fabric: request.apply_nat_on_fabric,
+                expected_ports,
+                dscp_rewrite: request.dscp_rewrite,
+                allow_sub1280_outer_frag: false,
+            },
             inputs.dynamic_neighbors,
         )
         .map(|built| {
@@ -1036,7 +1100,13 @@ fn enqueue_copy_fallback_frame(
                     flow_key: flow_key.clone(),
                     egress_ifindex: request.decision.resolution.egress_ifindex,
                     cos_queue_id: request.cos_queue_id,
-                    dscp_rewrite: request.dscp_rewrite,
+                    // #19326: native tunnel encap already rewrote both inner
+                    // and outer DSCP before enqueue.
+                    dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id != 0 {
+                        None
+                    } else {
+                        request.dscp_rewrite
+                    },
                     mirror_clone: false,
                     overlap_admissions: if enqueued == 0 {
                         overlap_admissions.take()
@@ -1742,7 +1812,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         );
                     }
                 } else if let Some(segmented) =
-                    segment_forwarded_tcp_frames_from_frame(
+                    segment_forwarded_tcp_frames_from_frame_with_dscp(
                         source_frame,
                         request.meta,
                         &request.decision,
@@ -1750,6 +1820,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         request.apply_nat_on_fabric,
                         expected_ports,
                         dynamic_neighbors,
+                        request.dscp_rewrite,
                     )
                 {
                     // #14661: segmented copies ride TxRequest with
@@ -1808,7 +1879,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 flow_key: flow_key.clone(),
                                 egress_ifindex: request.decision.resolution.egress_ifindex,
                                 cos_queue_id: request.cos_queue_id,
-                                dscp_rewrite: request.dscp_rewrite,
+                                dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id != 0
+                                {
+                                    None
+                                } else {
+                                    request.dscp_rewrite
+                                },
                                 mirror_clone: false,
                                 overlap_admissions: None,
                                 enqueue_ns: 0,
@@ -1878,7 +1954,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 // doc comment for the full rationale. Pure code-motion: same
                 // inner-MTU derivation, `forwarded_egress_mtu_decision`, PTB
                 // build, and `egress_mtu_exceeded` exception recording.
-                let ptb_outcome = compute_forwarded_egress_ptb_with_dynamic(
+                let ptb_outcome = compute_forwarded_egress_ptb_with_dynamic_and_dscp(
                     source_frame,
                     request.meta,
                     &request.decision,
@@ -1888,6 +1964,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     ingress_ident,
                     recent_exceptions,
                     dynamic_neighbors,
+                    request.dscp_rewrite,
                 );
                 ptb_reply = ptb_outcome.ptb_reply;
                 mtu_signalled = ptb_outcome.mtu_signalled;
@@ -2314,7 +2391,9 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         flow_key: flow_key.clone(),
                         egress_ifindex: request.decision.resolution.egress_ifindex,
                         cos_queue_id: request.cos_queue_id,
-                        dscp_rewrite: request.dscp_rewrite,
+                        // #19326: sub-1280 outer fragments already carry the
+                        // pre-encap remarked inner + outer DSCP.
+                        dscp_rewrite: None,
                         mirror_clone: false,
                         overlap_admissions: overlap_admissions.take(),
                         enqueue_ns: 0,

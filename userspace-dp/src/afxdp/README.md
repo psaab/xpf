@@ -1666,6 +1666,15 @@ sync.
   only genuine-error subset (an IP frame too short for its own header) is
   unreachable on this path because TX frames are already-parsed forwarded IP
   packets. The frame egresses either way; nothing is dropped.
+  **Native GRE/WireGuard tunnel egress DSCP rewrite (#19326):** for traffic
+  egressing native GRE or WireGuard (`tunnel_endpoint_id != 0`), `dscp_rewrite`
+  is applied to the inner IP header BEFORE encapsulation (across regular
+  transit, NAT64, TCP segmentation, sub-1280 outer-IPv4 fragmentation, and
+  local-origin GRE) so the remark/bleach survives remote decapsulation (#11809),
+  WireGuard AEAD authenticates the remarked inner bytes, and both uniform-model
+  encapsulators (#2303) copy the remarked inner DSCP+ECN onto the outer header.
+  The post-encap `TxRequest.dscp_rewrite` is cleared to `None` on those native-
+  tunnel paths to avoid redundant outer re-writes at TX/drain time.
   Producers must use the event-stream worker handle so rate limiting,
   queue-budget accounting, replay, and daemon callback ACK behavior stay
   centralized in `event_stream/`.

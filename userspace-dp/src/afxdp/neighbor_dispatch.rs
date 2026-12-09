@@ -989,7 +989,7 @@ pub(super) fn retry_pending_neigh(
         // when the ordinary dispatcher can split it to the egress MTU.
         if pkt.meta.protocol == PROTO_TCP && !decision.nat.nat64 {
             if let Some(segments) =
-                crate::afxdp::frame::segment_forwarded_tcp_frames_from_frame(
+                crate::afxdp::frame::segment_forwarded_tcp_frames_from_frame_with_dscp(
                     source_frame,
                     pkt.meta,
                     &decision,
@@ -997,6 +997,7 @@ pub(super) fn retry_pending_neigh(
                     false,
                     None,
                     Some(dynamic_neighbors),
+                    cos.dscp_rewrite,
                 )
             {
                 let target = binding_by_index_mut(left, binding_index, binding, right, target_idx)
@@ -1025,7 +1026,11 @@ pub(super) fn retry_pending_neigh(
                         flow_key: pkt.flow_key.clone(),
                         egress_ifindex: decision.resolution.egress_ifindex,
                         cos_queue_id: cos.queue_id,
-                        dscp_rewrite: cos.dscp_rewrite,
+                        dscp_rewrite: if decision.resolution.tunnel_endpoint_id != 0 {
+                            None
+                        } else {
+                            cos.dscp_rewrite
+                        },
                         mirror_clone: false,
                         overlap_admissions: segment_overlap,
                         enqueue_ns: 0,
@@ -1073,7 +1078,7 @@ pub(super) fn retry_pending_neigh(
         // Only permitted, deliverable candidates reach this PMTU decision.
         let ingress_ident = binding.identity();
         let ptb_outcome =
-            super::tx::dispatch::compute_forwarded_egress_ptb_with_dynamic(
+            super::tx::dispatch::compute_forwarded_egress_ptb_with_dynamic_and_dscp(
                 source_frame,
                 pkt.meta.into(),
                 &decision,
@@ -1083,6 +1088,7 @@ pub(super) fn retry_pending_neigh(
                 &ingress_ident,
                 recent_exceptions,
                 Some(dynamic_neighbors),
+                cos.dscp_rewrite,
             );
         let ptb_reply = ptb_outcome.ptb_reply;
         let mtu_signalled = ptb_outcome.mtu_signalled;
@@ -1110,7 +1116,7 @@ pub(super) fn retry_pending_neigh(
                 meta: pkt.meta,
                 flow_key: pkt.flow_key.as_ref(),
                 cos_queue_id: cos.queue_id,
-                dscp_rewrite: cos.dscp_rewrite,
+                dscp_rewrite: None,
             };
             let delivered = if target_idx == binding_index {
                 enqueue_replayed_outer_fragments(

@@ -1453,7 +1453,13 @@ Notes for this specific test:
   shaped userspace egress interfaces; they apply after queue selection and act
   as a fallback behind any explicit firewall-filter DSCP rewrite action. The
   rewrite is keyed on `(forwarding-class, loss-priority)` (#3995) — see the
-  loss-priority note below
+  loss-priority note below. For traffic egressing native GRE or WireGuard
+  tunnels (`tunnel_endpoint_id != 0`), filter/policer `then dscp` and logical
+  tunnel-unit CoS DSCP rewrites are applied to the **inner** IP header before
+  encapsulation (and before WireGuard AEAD encryption) so remarks and trust-
+  boundary bleaches survive remote decapsulation (#11809) and the uniform-model
+  encapsulators (#2303) copy the remarked DSCP (with preserved ECN) onto the
+  outer IP header (#19326)
 - `classifiers inet-precedence <name>` (#6847) is a fallback queue selector on
   the same footing as the DSCP classifier, reading the top 3 bits of the DS
   field (`(dscp >> 3) & 0x7` — IPv4 TOS and IPv6 traffic-class alike, matching

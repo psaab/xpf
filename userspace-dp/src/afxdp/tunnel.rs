@@ -643,7 +643,7 @@ pub(super) fn build_local_origin_tunnel_tx_request(
 ) -> Result<LocalTunnelTxPlan, String> {
     let mut meta = local_origin_packet_meta(packet)
         .ok_or_else(|| "unsupported_local_origin_packet".to_string())?;
-    let inner_frame = wrap_raw_ip_packet_for_tunnel(packet, meta.addr_family);
+    let mut inner_frame = wrap_raw_ip_packet_for_tunnel(packet, meta.addr_family);
     meta.l3_offset = 14;
     meta.l4_offset = meta.l4_offset.saturating_add(14);
     meta.payload_offset = meta.payload_offset.saturating_add(14);
@@ -780,6 +780,27 @@ pub(super) fn build_local_origin_tunnel_tx_request(
     if !firewall_self_originated {
         return Err("local_tunnel_source_not_owned_in_routing_instance".to_string());
     }
+    let now_ns = monotonic_nanos();
+    // #2362 fold B / #19326: evaluate CoS / output-filter selection BEFORE
+    // GRE encapsulation so a drop avoids seeding/encap and `cos.dscp_rewrite`
+    // rewrites the INNER IP header before `encapsulate_native_gre_frame` copies
+    // inner DSCP+ECN onto the outer header (#2303 uniform model).
+    let cos_extra =
+        crate::afxdp::frame::term_match_extra_from_meta_and_frame(&inner_frame, meta.into());
+    let cos = resolve_cos_tx_selection_at(
+        forwarding,
+        decision.resolution.egress_ifindex,
+        meta,
+        flow.as_ref().map(|f| &f.forward_key),
+        cos_extra,
+        now_ns,
+    );
+    if cos.drop {
+        return Err("local_tunnel_packet_dropped_by_three_color_policer".to_string());
+    }
+    if let Some(dscp) = cos.dscp_rewrite {
+        let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(&mut inner_frame, dscp);
+    }
     // #6471/#14124: seed only after the zone and source-ownership gates
     // above, so an unzoned or cross-VRF packet cannot create the
     // host-inbound IKE exemption. Scoped to the tunnel egress zone and
@@ -795,7 +816,7 @@ pub(super) fn build_local_origin_tunnel_tx_request(
             flow,
             zone_id,
             flow.forward_key.routing_domain,
-            monotonic_nanos(),
+            now_ns,
         );
     }
     let bytes = encapsulate_native_gre_frame(&inner_frame, meta, &decision, forwarding)
@@ -852,24 +873,6 @@ pub(super) fn build_local_origin_tunnel_tx_request(
         }
         reverse
     });
-    let now_ns = monotonic_nanos();
-    // #2362 fold B: local tunnel-origin path — the inner-frame L3/L4 offsets in
-    // `meta` describe the pre-encap packet, so use the meta-only extra
-    // (tcp_flags authoritative; is-fragment / icmp-type under-match on this rare
-    // local path rather than risk mis-parsing inner offsets).
-    let cos_extra =
-        crate::afxdp::frame::term_match_extra_from_meta_and_frame(&inner_frame, meta.into());
-    let cos = resolve_cos_tx_selection_at(
-        forwarding,
-        decision.resolution.egress_ifindex,
-        meta,
-        flow.as_ref().map(|f| &f.forward_key),
-        cos_extra,
-        now_ns,
-    );
-    if cos.drop {
-        return Err("local_tunnel_packet_dropped_by_three_color_policer".to_string());
-    }
     Ok(LocalTunnelTxPlan {
         tx_ifindex: decision.resolution.tx_ifindex,
         tx_request: TxRequest {
@@ -880,7 +883,7 @@ pub(super) fn build_local_origin_tunnel_tx_request(
             flow_key: flow.as_ref().map(|f| f.forward_key.clone()),
             egress_ifindex: decision.resolution.egress_ifindex,
             cos_queue_id: cos.queue_id,
-            dscp_rewrite: cos.dscp_rewrite,
+            dscp_rewrite: None,
             mirror_clone: false,
             overlap_admissions: None,
             enqueue_ns: 0,
@@ -917,6 +920,7 @@ pub(super) fn local_origin_packet_meta(packet: &[u8]) -> Option<UserspaceDpMeta>
         pkt_len: packet.len().min(u16::MAX as usize) as u16,
         addr_family,
         protocol,
+        dscp: crate::afxdp::gre::inner_tos_byte(packet, addr_family) >> 2,
         ..UserspaceDpMeta::default()
     })
 }

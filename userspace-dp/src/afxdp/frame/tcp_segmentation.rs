@@ -119,6 +119,7 @@ pub(in crate::afxdp) fn finalize_tcp_segment_headers(
 
 
 
+#[cfg(test)]
 pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame(
     frame: &[u8],
     meta: impl Into<ForwardPacketMeta>,
@@ -127,6 +128,29 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame(
     apply_nat_on_fabric: bool,
     expected_ports: Option<(u16, u16)>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<Vec<(Vec<u8>, Option<super::wg::WgEncapCommit>)>> {
+    segment_forwarded_tcp_frames_from_frame_with_dscp(
+        frame,
+        meta,
+        decision,
+        forwarding,
+        apply_nat_on_fabric,
+        expected_ports,
+        dynamic_neighbors,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#19326: mirrors segment_forwarded_tcp_frames_from_frame with pre-encap DSCP rewrite")]
+pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame_with_dscp(
+    frame: &[u8],
+    meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    apply_nat_on_fabric: bool,
+    expected_ports: Option<(u16, u16)>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    dscp_rewrite: Option<u8>,
 ) -> Option<Vec<(Vec<u8>, Option<super::wg::WgEncapCommit>)>> {
     let meta = meta.into();
     if meta.protocol != PROTO_TCP {
@@ -460,6 +484,9 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame(
             _ => return None,
         }
         if decision.resolution.tunnel_endpoint_id != 0 {
+            if let Some(dscp) = dscp_rewrite {
+                let _ = super::apply_dscp_rewrite_to_frame(&mut frame_out, dscp);
+            }
             out.push(encap_tunnel_segment(
                 &frame_out,
                 meta,

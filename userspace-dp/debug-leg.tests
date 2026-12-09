@@ -2624,6 +2624,7 @@ xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::prepared_tx_segments_
 xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::segment_forwarded_tcp_frames_into_prepared_honors_sub_1280_ipv4_egress_mtu_5159
 xpf-userspace-dp	afxdp::tx::dispatch::tests::segmentation::segmentation_miss_counter_skips_mtu_sized_vlan_frame_with_stale_meta
 xpf-userspace-dp	afxdp::tx::dispatch::tests::shared_recycle::shared_recycle_unknown_slot_preserves_frame_in_single_region_9904
+xpf-userspace-dp	afxdp::tx::dispatch::tests::tunnel_dscp_rewrite_19326::nat64_over_gre_and_wg_rewrites_translated_inner_and_outer_dscp_19326
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_no_table_is_fail_closed
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_scoped_records_table_and_to_self
 xpf-userspace-dp	afxdp::types::forwarding::state::paired_insert_16208_tests::insert_nat_external_to_self_is_conjunction

@@ -119,3 +119,5 @@ mod nat64_fragment_11353;
 mod prebuilt_mirror_15251;
 #[path = "sub1280_ipv6_frag_19530.rs"]
 mod sub1280_ipv6_frag_19530;
+#[path = "tunnel_dscp_rewrite_19326.rs"]
+mod tunnel_dscp_rewrite_19326;

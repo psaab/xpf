@@ -184,10 +184,12 @@ pub(in crate::afxdp) use tcp::clamp_tcp_mss;
 // continues to surface them at the same call sites in tx/dispatch.rs.
 mod tcp_segmentation;
 pub(in crate::afxdp) use tcp_segmentation::{
-    finalize_tcp_segment_headers, segment_forwarded_tcp_frames_from_frame,
+    finalize_tcp_segment_headers, segment_forwarded_tcp_frames_from_frame_with_dscp,
 };
 #[cfg(test)]
-pub(in crate::afxdp) use tcp_segmentation::segment_forwarded_tcp_frames;
+pub(in crate::afxdp) use tcp_segmentation::{
+    segment_forwarded_tcp_frames, segment_forwarded_tcp_frames_from_frame,
+};
 
 // #1352 — extracted build orchestrator + per-address-family helpers.
 // See docs/pr/1352-frame-build-rewrite-split/plan.md.
@@ -394,6 +396,7 @@ pub(super) fn build_nat64_forwarded_frame(
 /// Build one or more frames for a NAT64 forward. MTUs are for the translated
 /// family; zero means unknown and preserves the historical whole-frame path.
 
+#[cfg(test)]
 pub(super) fn build_nat64_forwarded_frames(
     frame: &[u8],
     meta: impl Into<ForwardPacketMeta>,
@@ -404,6 +407,33 @@ pub(super) fn build_nat64_forwarded_frames(
     v4_egress_mtu: usize,
     v6_egress_mtu: usize,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<SmallVec<[(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<wg::WgEncapCommit>); 1]>> {
+    build_nat64_forwarded_frames_with_dscp(
+        frame,
+        meta,
+        decision,
+        nat64_reverse,
+        no_v6_frag_header,
+        forwarding,
+        v4_egress_mtu,
+        v6_egress_mtu,
+        dynamic_neighbors,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#19326: mirrors build_nat64_forwarded_frames with pre-encap DSCP rewrite")]
+pub(super) fn build_nat64_forwarded_frames_with_dscp(
+    frame: &[u8],
+    meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    nat64_reverse: Option<&Nat64ReverseInfo>,
+    no_v6_frag_header: bool,
+    forwarding: &ForwardingState,
+    v4_egress_mtu: usize,
+    v6_egress_mtu: usize,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    dscp_rewrite: Option<u8>,
 ) -> Option<SmallVec<[(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<wg::WgEncapCommit>); 1]>> {
     let meta = meta.into();
     // #15948 (H33-03): NAT64 never reached the same-family MSS clamp
@@ -426,6 +456,15 @@ pub(super) fn build_nat64_forwarded_frames(
     if selected_tcp_mss > 0 {
         if let Some(l3) = frame_l3_offset(&inner) {
             let _ = tcp::clamp_tcp_mss_frame(&mut inner, l3, selected_tcp_mss);
+        }
+    }
+    // #19326: rewrite the translated inner IP DSCP BEFORE fragmentation and
+    // GRE/WireGuard encap so every fragment inherits the remarked DSCP, WG
+    // AEAD authenticates the remarked inner header, and the #2303 uniform-model
+    // encapsulator copies the remarked inner DSCP+ECN onto the outer header.
+    if decision.resolution.tunnel_endpoint_id != 0 {
+        if let Some(dscp) = dscp_rewrite {
+            let _ = apply_dscp_rewrite_to_frame(&mut inner, dscp);
         }
     }
     let inner_frames = if meta.addr_family as i32 == libc::AF_INET6 {
@@ -970,6 +1009,36 @@ fn apply_nat64_port_translation_at(
 
 
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::afxdp) struct ForwardFrameBuildOptions {
+    pub(in crate::afxdp) apply_nat_on_fabric: bool,
+    pub(in crate::afxdp) expected_ports: Option<(u16, u16)>,
+    pub(in crate::afxdp) dscp_rewrite: Option<u8>,
+    pub(in crate::afxdp) allow_sub1280_outer_frag: bool,
+}
+
+pub(in crate::afxdp) fn build_forwarded_frame_from_frame_with_options(
+    frame: &[u8],
+    meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    options: ForwardFrameBuildOptions,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<(
+    crate::afxdp::cos::redirect_pool::PooledBuffer,
+    Option<wg::WgEncapCommit>,
+)> {
+    build_forwarded_frame_from_frame_inner(
+        frame,
+        meta.into(),
+        decision,
+        forwarding,
+        options,
+        dynamic_neighbors,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn build_forwarded_frame_from_frame(
     frame: &[u8],
     meta: impl Into<ForwardPacketMeta>,
@@ -984,39 +1053,13 @@ pub(super) fn build_forwarded_frame_from_frame(
         meta.into(),
         decision,
         forwarding,
-        apply_nat_on_fabric,
-        expected_ports,
+        ForwardFrameBuildOptions {
+            apply_nat_on_fabric,
+            expected_ports,
+            dscp_rewrite: None,
+            allow_sub1280_outer_frag: false,
+        },
         dynamic_neighbors,
-        false,
-    )
-}
-
-/// #16512 / #19530: tunnel outer builder for the sub-1280 IPv6 outer
-/// fragmentation dispatcher. Same inner build + encap as
-/// `build_forwarded_frame_from_frame`, but allows IPv4-outer GRE to emit the
-/// DF-clear `(inner_budget, 1280]` outer frame that the caller immediately
-/// fragments via `outer_frag::fragment_outer_ipv4_frame`.
-pub(in crate::afxdp) fn build_forwarded_frame_for_sub1280_outer_frag(
-    frame: &[u8],
-    meta: impl Into<ForwardPacketMeta>,
-    decision: &SessionDecision,
-    forwarding: &ForwardingState,
-    apply_nat_on_fabric: bool,
-    expected_ports: Option<(u16, u16)>,
-    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
-) -> Option<(
-    crate::afxdp::cos::redirect_pool::PooledBuffer,
-    Option<wg::WgEncapCommit>,
-)> {
-    build_forwarded_frame_from_frame_inner(
-        frame,
-        meta.into(),
-        decision,
-        forwarding,
-        apply_nat_on_fabric,
-        expected_ports,
-        dynamic_neighbors,
-        true,
     )
 }
 
@@ -1025,10 +1068,8 @@ fn build_forwarded_frame_from_frame_inner(
     meta: ForwardPacketMeta,
     decision: &SessionDecision,
     forwarding: &ForwardingState,
-    apply_nat_on_fabric: bool,
-    expected_ports: Option<(u16, u16)>,
+    options: ForwardFrameBuildOptions,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
-    allow_sub1280_outer_frag: bool,
 ) -> Option<(
     crate::afxdp::cos::redirect_pool::PooledBuffer,
     Option<wg::WgEncapCommit>,
@@ -1040,11 +1081,19 @@ fn build_forwarded_frame_from_frame_inner(
         meta,
         decision,
         forwarding,
-        apply_nat_on_fabric,
-        expected_ports,
+        options.apply_nat_on_fabric,
+        options.expected_ports,
     )?;
     out.truncate(written);
     if decision.resolution.tunnel_endpoint_id != 0 {
+        // #19326: apply filter/policer/CoS DSCP rewrite to the INNER IP header
+        // BEFORE GRE/WireGuard encap so the remark or bleach survives remote
+        // decap (#11809), WG AEAD authenticates the remarked inner bytes, and
+        // both uniform-model encapsulators (#2303) copy the remarked inner
+        // DSCP+ECN onto the outer header.
+        if let Some(dscp) = options.dscp_rewrite {
+            let _ = apply_dscp_rewrite_to_frame(&mut out, dscp);
+        }
         // The endpoint is already fetched for the GRE builder; the
         // `mode` match reads a &str already in hand — no new branch on
         // the plain-forward fast path (#1432 §4.4).
@@ -1070,7 +1119,7 @@ fn build_forwarded_frame_from_frame_inner(
             )
             .map(|(frame, commit)| (frame.into(), Some(commit))),
             Some(TunnelKind::Gre) => {
-                if allow_sub1280_outer_frag {
+                if options.allow_sub1280_outer_frag {
                     crate::afxdp::gre::encapsulate_native_gre_frame_for_sub1280_outer_frag(
                         &out,
                         meta,
