@@ -682,6 +682,31 @@ pub(crate) fn current_thread_peer_delete_refused_local_owned_for_test() -> u64 {
     CURRENT_THREAD_PEER_DELETE_REFUSED_LOCAL_OWNED.with(std::cell::Cell::get)
 }
 
+/// #19315: worker-side synced/re-earned NAT port reservation refusals
+/// (`handle_upsert_synced` and `reserve_reearned_forward_nat_for_worker`).
+///
+/// Counted (never logged per packet) so an unexpected allocator refusal during
+/// replay or re-earn is observable rather than silently discarded.
+pub(crate) static WORKER_SYNCED_NAT_RESERVE_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static CURRENT_THREAD_WORKER_SYNCED_NAT_RESERVE_REFUSED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(in crate::afxdp) fn note_worker_synced_nat_reserve_refused() {
+    WORKER_SYNCED_NAT_RESERVE_REFUSED.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    CURRENT_THREAD_WORKER_SYNCED_NAT_RESERVE_REFUSED.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+pub(crate) fn current_thread_worker_synced_nat_reserve_refused_for_test() -> u64 {
+    CURRENT_THREAD_WORKER_SYNCED_NAT_RESERVE_REFUSED.with(std::cell::Cell::get)
+}
+
 /// #8114 item 4: refused deletes whose owning worker was IDENTIFIED and whose
 /// NAT teardown was therefore run on its behalf.
 ///

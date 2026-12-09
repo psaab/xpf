@@ -1613,7 +1613,19 @@ impl Coordinator {
         }
         // Retire holders only after all worker threads are joined. Their final
         // in-flight reservations and steering claims are now visible to sweep.
-        self.retire_worker_holders(&holder_snapshots);
+        // #19315: when `clear_synced_state == false` (generation teardown for
+        // reconcile/rebind/bring-up rollback), `sessions.synced` is preserved
+        // for replay onto the reused `Arc<PortAllocator>` instances — skip the
+        // `#16035` small-pool quarantine stamp on retired ports so replay
+        // (`UpsertSynced`) and pre-drain `promote.rs` re-earn can re-reserve
+        // surviving sessions cleanly. Full shutdown (`clear_synced_state ==
+        // true`) retains normal quarantine stamping.
+        let retire_port_quarantine = if clear_synced_state {
+            crate::nat::RetirePortQuarantine::Quarantine
+        } else {
+            crate::nat::RetirePortQuarantine::SkipForGenerationTeardown
+        };
+        self.retire_worker_holders(&holder_snapshots, retire_port_quarantine);
         // #9560: every worker is now joined, so none can claim a steering row. Retire their
         // claims WITHOUT BPF deletes: those sessions died with their workers and their rows
         // linger unowned, as before #9560. The registry itself is kept, so an HA delete
@@ -2917,6 +2929,10 @@ mod forwarding_publish_epoch_18534_tests;
 #[cfg(test)]
 #[path = "cos_backlog_dead_worker_19025_tests.rs"]
 mod cos_backlog_dead_worker_19025_tests;
+
+#[cfg(test)]
+#[path = "nat_gen_teardown_quarantine_19315_tests.rs"]
+mod nat_gen_teardown_quarantine_19315_tests;
 
 #[cfg(test)]
 #[allow(unused_must_use)] // #17144: fixture setup discards; dedicated cells assert outcomes.

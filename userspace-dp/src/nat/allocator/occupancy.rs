@@ -284,6 +284,14 @@ impl RecycleRing {
                 // port's quarantine stamp to the LATEST free in O(1) without
                 // scanning `queue` or pushing a duplicate token.
                 state.stamp(offset, self.range, freed_at_ns);
+            } else {
+                // #19315 + #19166: an explicitly unstamped free (`freed_at_ns == 0`,
+                // e.g. unpublished rollback or generation-teardown retirement after
+                // `free_offset` proved 1 -> 0 ownership) must clear any stale stamp
+                // left behind when the port was claimed via lock-free `reserve` or
+                // `claim_in_block`. Keeps `reserve` and `claim_in_block` 100%
+                // lock-free on all pool sizes.
+                state.clear_stamp(offset);
             }
             if state.is_queued(offset) {
                 return false;

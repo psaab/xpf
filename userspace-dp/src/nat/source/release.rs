@@ -132,6 +132,7 @@ pub(crate) fn retire_worker_from_pool_rules(
     rules: &[SourceNatRule],
     worker_id: u32,
     now_ns: u64,
+    port_quarantine: super::super::allocator::RetirePortQuarantine,
 ) -> usize {
     // Every rule is swept, not just pool-mode ones: a non-pool rule's allocator
     // holds no bits, so its retire is a no-op returning 0. Filtering on
@@ -140,7 +141,10 @@ pub(crate) fn retire_worker_from_pool_rules(
     // held live allocations.
     rules
         .iter()
-        .map(|rule| rule.pool_allocator.retire_worker(worker_id, now_ns))
+        .map(|rule| {
+            rule.pool_allocator
+                .retire_worker_with_policy(worker_id, now_ns, port_quarantine)
+        })
         .sum()
 }
 

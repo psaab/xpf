@@ -582,6 +582,30 @@ impl PersistentPermissions {
     }
 }
 
+/// #19315: whether [`PortAllocator::retire_worker_with_policy`] stamps the
+/// `#16035` 60 s small-pool quarantine on plain-PAT ports it unlinks when the
+/// last worker holder clears.
+///
+/// - [`Quarantine`]: the worker died (`retire_dead_worker_holders`) or the
+///   dataplane is performing a full shutdown (`stop_inner(true)`). Any
+///   last-holder flow genuinely terminated with that worker, so its freed port
+///   enters the `#16035` 60 s small-pool quarantine to prevent surviving
+///   workers from immediately handing it to a different new flow.
+/// - [`SkipForGenerationTeardown`]: a worker-generation teardown
+///   (`stop_inner(false)` / `retire_all_worker_holders`) where
+///   `sessions.synced` is preserved for bring-up replay onto reused
+///   `Arc<PortAllocator>` instances. Surviving live sessions did NOT close;
+///   unlinking unstamped (`0`) lets bring-up replay (`UpsertSynced`) and
+///   pre-drain re-earn (`promote.rs`) re-reserve their ports cleanly while
+///   leaving existing quarantine stamps on already-closed ports intact.
+///   Persistent lease completion ALWAYS receives real `now_ns` so idle expiry
+///   stays anchored to `now_ns + lease.timeout_ns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetirePortQuarantine {
+    Quarantine,
+    SkipForGenerationTeardown,
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct TranslatedTuple {
     pub(crate) ip: IpAddr,
@@ -5334,7 +5358,25 @@ impl PortAllocator {
     /// signal for this sweep to react to, and the plan-application path that
     /// knows the retired ids does not hold the allocator. Closing it needs a
     /// signal that does not exist yet, which is why it is not in #6979.
+    #[cfg(test)]
     pub(crate) fn retire_worker(&self, worker_id: u32, now_ns: u64) -> usize {
+        self.retire_worker_with_policy(worker_id, now_ns, RetirePortQuarantine::Quarantine)
+    }
+
+    /// #19315: policy-aware worker retirement.
+    ///
+    /// Identical to [`Self::retire_worker`], except `port_quarantine` selects
+    /// whether unlinked plain-PAT ports are stamped with `now_ns`
+    /// (`Quarantine`) or `0` (`SkipForGenerationTeardown`, mirroring `#19166`
+    /// `rollback_flow` for surviving sessions about to be replayed onto the
+    /// reused allocator). Persistent lease completion ALWAYS uses real
+    /// `now_ns` so idle expiry remains anchored to `now_ns + lease.timeout_ns`.
+    pub(crate) fn retire_worker_with_policy(
+        &self,
+        worker_id: u32,
+        now_ns: u64,
+        port_quarantine: RetirePortQuarantine,
+    ) -> usize {
         // An id too wide for the mask never SET a bit, so it holds nothing to
         // clear. Checked HERE rather than through `NatHolder::bit()`, whose
         // `debug_assert!` would fire on the very id this arm exists to tolerate.
@@ -5355,6 +5397,10 @@ impl PortAllocator {
         if worker_id >= MAX_NAT_HOLDER_WORKERS {
             return 0;
         }
+        let unlink_now_ns = match port_quarantine {
+            RetirePortQuarantine::Quarantine => now_ns,
+            RetirePortQuarantine::SkipForGenerationTeardown => 0,
+        };
         let bit = NatHolder::Worker(worker_id).bit();
         let mut live = self.lock_live();
         let held: Vec<(SourceNatFlowKey, LiveAllocation)> = self
@@ -5377,7 +5423,13 @@ impl PortAllocator {
             // Last holder retired: the same unlink + lease completion
             // `release_flow` performs, so the two cannot drift.
             let mut __shard = self.shared.flows.get_mut_shard(&flow);
-            self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, now_ns);
+            self.unlink_live_allocation_locked(
+                &mut live,
+                &mut __shard,
+                &flow,
+                existing,
+                unlink_now_ns,
+            );
             drop(__shard);
             Self::complete_persistent_lease_locked(&mut live, existing, now_ns);
             freed += 1;

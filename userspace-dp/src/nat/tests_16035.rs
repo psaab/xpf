@@ -243,3 +243,183 @@ fn tiny_pool_rollback_unpublished_skips_quarantine_19166() {
         .expect("#19166: rolled-back fresh persistent lease must not quarantine port");
     assert_eq!(pt2.port, 5000);
 }
+
+/// #19315: worker-generation teardown (`RetirePortQuarantine::SkipForGenerationTeardown`)
+/// must unlink plain-PAT ports unstamped (so bring-up replay can re-reserve them
+/// within < 60 s) while:
+/// - `RetirePortQuarantine::Quarantine` (dead-worker panic / full shutdown) still
+///   quarantines freed small-pool ports for 60 s;
+/// - already-closed ports' existing quarantine stamps survive a generation teardown;
+/// - persistent leases completed during generation teardown still anchor
+///   `expires_at_ns` to real `now_ns + timeout_ns` (never `0 + timeout_ns`);
+/// - `RecycleRing::push_at(..., 0)` clears any prior stale quarantine stamp on
+///   an explicitly unstamped free (`SkipForGenerationTeardown` / `rollback_flow`)
+///   while `AddressOccupancy::reserve` stays 100% lock-free, so a subsequent
+///   reservation inside `< 60 s` of the earlier stamp is never falsely refused.
+#[test]
+fn small_pool_retire_worker_policy_and_reserve_stamp_clear_19315() {
+    use super::allocator::RetirePortQuarantine;
+
+    // 1. Plain PAT on a 2-port small pool: flow A survives generation teardown,
+    //    flow B genuinely closes beforehand.
+    let alloc = PortAllocator::new(1, 5100, 5101);
+    let addrs = [POOL];
+    let fa = flow(17, 42_001, 53);
+    let fb = flow(17, 42_002, 53);
+    let ta = alloc
+        .allocate_translation(
+            fa,
+            PoolAddressFamily::V4(&addrs),
+            0,
+            false,
+            false,
+            PersistentNatPermit::TargetHostPort,
+            0,
+            0,
+            T0,
+            NatHolder::Worker(0),
+            0,
+        )
+        .expect("flow A");
+    let tb = alloc
+        .allocate_translation(
+            fb,
+            PoolAddressFamily::V4(&addrs),
+            0,
+            false,
+            false,
+            PersistentNatPermit::TargetHostPort,
+            0,
+            0,
+            T0,
+            NatHolder::Worker(0),
+            0,
+        )
+        .expect("flow B");
+    assert_ne!(ta.port, tb.port);
+
+    // Genuinely close B at T0 -> B's port enters 60 s quarantine.
+    assert!(alloc.release_flow(fb, tb, T0, NatHolder::Worker(0)));
+
+    // Generation teardown retires Worker(0) without quarantining A's port.
+    assert_eq!(
+        alloc.retire_worker_with_policy(
+            0,
+            T0 + 1_000_000_000,
+            RetirePortQuarantine::SkipForGenerationTeardown,
+        ),
+        1
+    );
+    assert!(!alloc.debug_is_port_occupied(0, ta.port));
+
+    // Bring-up replay re-reserves A at T0 + 2 s -> must succeed!
+    assert!(
+        alloc.reserve_flow(
+            fa,
+            ta,
+            0,
+            false,
+            T0 + 2_000_000_000,
+            NatHolder::Worker(0),
+        ),
+        "#19315: SkipForGenerationTeardown must allow bring-up replay to re-reserve within < 60 s"
+    );
+    assert!(alloc.debug_is_port_occupied(0, ta.port));
+
+    // Flow B's genuinely closed port MUST STILL be quarantined at T0 + 2 s.
+    assert!(
+        alloc_err_at(&alloc, flow(17, 42_003, 53), T0 + 2_000_000_000),
+        "#16035: genuinely closed port B must keep its 60 s quarantine across generation teardown"
+    );
+
+    // Contrast: Quarantine policy (panic / shutdown) DOES stamp 60 s quarantine.
+    assert_eq!(
+        alloc.retire_worker_with_policy(
+            0,
+            T0 + 3_000_000_000,
+            RetirePortQuarantine::Quarantine,
+        ),
+        1
+    );
+    assert!(
+        !alloc.reserve_flow(
+            flow(17, 42_004, 53),
+            ta,
+            0,
+            false,
+            T0 + 4_000_000_000,
+            NatHolder::Worker(0),
+        ),
+        "#16035: Quarantine retirement must hold freed small-pool port against different flows for 60 s"
+    );
+    // After 60 s elapses, `reserve_flow` succeeds via lock-free
+    // `AddressOccupancy::reserve` (leaving the old `T0 + 3 s` stamp in
+    // `RecycleRing::freed_at`). Retiring unstamped (`SkipForGenerationTeardown`
+    // -> `RecycleRing::push_at(..., 0)`) MUST clear that stale stamp so a check
+    // at `T0 + 4 s` (strictly `< QUARANTINE_NS` past `T0 + 3 s`) sees no
+    // lingering quarantine. FAIL-ON-REVERT: deleting `state.clear_stamp(offset)`
+    // in `RecycleRing::push_at`'s `freed_at_ns == 0` branch leaves `T0 + 3 s`
+    // stamped and fails the `T0 + 4 s` reserve below deterministically.
+    let t_after = T0 + 3_000_000_000 + QUARANTINE_NS;
+    let fc = flow(17, 42_005, 53);
+    assert!(alloc.reserve_flow(fc, ta, 0, false, t_after, NatHolder::Worker(1)));
+    assert_eq!(
+        alloc.retire_worker_with_policy(
+            1,
+            t_after + 1_000_000_000,
+            RetirePortQuarantine::SkipForGenerationTeardown,
+        ),
+        1
+    );
+    assert!(
+        alloc.reserve_flow(
+            fc,
+            ta,
+            0,
+            false,
+            T0 + 4_000_000_000,
+            NatHolder::Worker(1),
+        ),
+        "#19315: RecycleRing::push_at(..., 0) must clear stale quarantine stamp on unstamped free \
+         while keeping AddressOccupancy::reserve lock-free"
+    );
+
+    // 2. Persistent lease completed by SkipForGenerationTeardown keeps real
+    //    `expires_at_ns = retire_now_ns + timeout_ns` (not `0 + timeout_ns`).
+    let palloc = PortAllocator::new(1, 5200, 5200);
+    let pf = flow(17, 43_001, 53);
+    let pt = palloc
+        .allocate_translation(
+            pf,
+            PoolAddressFamily::V4(&addrs),
+            0,
+            false,
+            true,
+            PersistentNatPermit::AnyRemoteHost,
+            0,
+            60_000_000_000,
+            T0,
+            NatHolder::Worker(0),
+            0,
+        )
+        .expect("persistent alloc");
+    let retire_ns = T0 + 5_000_000_000;
+    assert_eq!(
+        palloc.retire_worker_with_policy(
+            0,
+            retire_ns,
+            RetirePortQuarantine::SkipForGenerationTeardown,
+        ),
+        1
+    );
+    let lease = palloc
+        .debug_persistent_lease_for_flow(&pf, PersistentNatPermit::AnyRemoteHost)
+        .expect("persistent lease survives retirement");
+    assert_eq!(lease.active_flows, 0);
+    assert_eq!(
+        lease.expires_at_ns,
+        retire_ns + 60_000_000_000,
+        "#19315: persistent lease completion must anchor expires_at_ns to real now_ns"
+    );
+    assert!(palloc.debug_is_port_occupied(0, pt.port));
+}

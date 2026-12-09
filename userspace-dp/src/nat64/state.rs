@@ -1710,10 +1710,19 @@ impl Nat64State {
     /// `port_allocator`, so a stopped worker's bits are stranded per prefix and
     /// every prefix has to be swept -- the same reason the standby reserve had
     /// to stop guessing which prefix a synced flow belonged to (#6892).
-    pub(crate) fn retire_worker(&self, worker_id: u32, now_ns: u64) -> usize {
+    pub(crate) fn retire_worker(
+        &self,
+        worker_id: u32,
+        now_ns: u64,
+        port_quarantine: crate::nat::RetirePortQuarantine,
+    ) -> usize {
         self.prefixes
             .iter()
-            .map(|prefix| prefix.port_allocator.retire_worker(worker_id, now_ns))
+            .map(|prefix| {
+                prefix
+                    .port_allocator
+                    .retire_worker_with_policy(worker_id, now_ns, port_quarantine)
+            })
             .sum()
     }
 

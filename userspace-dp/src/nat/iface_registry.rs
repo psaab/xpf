@@ -160,10 +160,15 @@ impl InterfaceNatAllocators {
     /// through its interior mutex and never touches this map's shape, so it
     /// must not serialise against the new-flow admission path that
     /// `allocator_for`'s read fast path exists to keep clear.
-    pub(crate) fn retire_worker(&self, worker_id: u32, now_ns: u64) -> usize {
+    pub(crate) fn retire_worker(
+        &self,
+        worker_id: u32,
+        now_ns: u64,
+        port_quarantine: super::allocator::RetirePortQuarantine,
+    ) -> usize {
         let map = self.map.read().unwrap_or_else(|e| e.into_inner());
         map.values()
-            .map(|alloc| alloc.retire_worker(worker_id, now_ns))
+            .map(|alloc| alloc.retire_worker_with_policy(worker_id, now_ns, port_quarantine))
             .sum()
     }
 

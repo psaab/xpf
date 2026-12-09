@@ -426,7 +426,7 @@ fn reserve_reearned_forward_nat_for_worker(
             static_externals: forwarding.static_nat.external_identities(),
             nptv6_externals: Some(forwarding.nptv6.externals_slice()),
         };
-        crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+        if !crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
             &forwarding.iface_nat_allocators,
             &forwarding.source_nat_rules,
             key,
@@ -436,17 +436,21 @@ fn reserve_reearned_forward_nat_for_worker(
             now_ns,
             worker_id,
             synced_domains,
-        );
+        ) {
+            super::worker_commands::note_worker_synced_nat_reserve_refused();
+        }
     }
-    if decision.nat.nat64 {
-        crate::nat64::reserve_synced_nat64_allocation_for_worker(
+    if decision.nat.nat64
+        && !crate::nat64::reserve_synced_nat64_allocation_for_worker(
             &forwarding.nat64,
             key,
             decision.nat,
             metadata.is_reverse,
             now_ns,
             worker_id,
-        );
+        )
+    {
+        super::worker_commands::note_worker_synced_nat_reserve_refused();
     }
 }
 

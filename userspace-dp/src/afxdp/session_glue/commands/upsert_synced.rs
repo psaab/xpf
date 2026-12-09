@@ -479,7 +479,7 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
                     static_externals: forwarding.static_nat.external_identities(),
                     nptv6_externals: Some(forwarding.nptv6.externals_slice()),
                 };
-                crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+                if !crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
                     &forwarding.iface_nat_allocators,
                     &forwarding.source_nat_rules,
                     &key,
@@ -489,7 +489,9 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
                     now_ns,
                     worker_id,
                     synced_domains,
-                );
+                ) {
+                    super::super::worker_commands::note_worker_synced_nat_reserve_refused();
+                }
             }
             sessions.set_persistent_lease_hold(&key, persistent_hold_for_install);
             // #4512: same treatment for NAT64. The translated `(pool v4, port)`
@@ -500,8 +502,8 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
             // translated source (RFC 6146 BIB violation across a cross-node
             // failover). No-op for a non-NAT64 decision. Freed by the same
             // `release_nat64_allocation` on reap / delete-sync.
-            if entry_decision.nat.nat64 {
-                crate::nat64::reserve_synced_nat64_allocation_for_worker(
+            if entry_decision.nat.nat64
+                && !crate::nat64::reserve_synced_nat64_allocation_for_worker(
                     &forwarding.nat64,
                     &key,
                     entry_decision.nat,
@@ -509,7 +511,9 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
                     // #6528: same clock, same reason as the source-NAT reserve.
                     now_ns,
                     worker_id,
-                );
+                )
+            {
+                super::super::worker_commands::note_worker_synced_nat_reserve_refused();
             }
         }
         // #15153 (B11-01): re-derive the PPTP association from the pair the

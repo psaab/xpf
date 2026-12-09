@@ -892,6 +892,22 @@ impl super::Coordinator {
         crate::afxdp::PEER_DELETE_REFUSED_LOCAL_OWNED.load(Ordering::Relaxed)
     }
 
+    /// #19315: worker-side synced/re-earned NAT port reservation refusals
+    /// (`handle_upsert_synced` and `reserve_reearned_forward_nat_for_worker`).
+    ///
+    /// Non-zero means a worker installed or re-earned a forward NAT session
+    /// whose translated port could not be reserved in the local allocator.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "#19315: coordinator status accessor ready for ProcessStatus/metrics wiring; read by nat_gen_teardown_quarantine_19315_tests"
+        )
+    )]
+    pub fn worker_synced_nat_reserve_refused_total(&self) -> u64 {
+        crate::afxdp::WORKER_SYNCED_NAT_RESERVE_REFUSED.load(Ordering::Relaxed)
+    }
+
     /// #9900 F-092: TX completions reaped beyond `outstanding_tx` (including
     /// completions drained at gauge 0, which are definitionally stale). The
     /// old `saturating_sub` hid this skew; nonzero means the kernel
@@ -1807,11 +1823,17 @@ impl super::Coordinator {
     }
 
     pub(crate) fn retire_all_worker_holders(&self) -> usize {
-        self.retire_worker_holders_where(|_| true)
+        self.retire_worker_holders_where(
+            |_| true,
+            crate::nat::RetirePortQuarantine::SkipForGenerationTeardown,
+        )
     }
 
     pub(crate) fn retire_dead_worker_holders(&self) -> usize {
-        self.retire_worker_holders_where(|atomics| atomics.dead.load(Ordering::Relaxed))
+        self.retire_worker_holders_where(
+            |atomics| atomics.dead.load(Ordering::Relaxed),
+            crate::nat::RetirePortQuarantine::Quarantine,
+        )
     }
 
     /// Shared body: retire every registered worker whose `select` says so,
@@ -1819,6 +1841,7 @@ impl super::Coordinator {
     fn retire_worker_holders_where(
         &self,
         select: impl Fn(&crate::afxdp::worker_runtime::WorkerRuntimeAtomics) -> bool,
+        port_quarantine: crate::nat::RetirePortQuarantine,
     ) -> usize {
         let snapshots: Vec<_> = self
             .workers
@@ -1826,23 +1849,32 @@ impl super::Coordinator {
             .iter()
             .map(|(worker_id, rec)| (*worker_id, Arc::clone(&rec.handle.runtime_atomics)))
             .collect();
-        self.retire_selected_worker_holders(&snapshots, select)
+        self.retire_selected_worker_holders(&snapshots, select, port_quarantine)
     }
 
     /// Retire a stable identity/atomics snapshot after the worker records have
     /// been cleared. The atomics are shared with their workers and stay alive
     /// until this sweep completes.
+    ///
+    /// #19315: `port_quarantine` selects whether plain-PAT ports unlinked by
+    /// this sweep enter the `#16035` 60 s small-pool quarantine (`Quarantine`
+    /// for full shutdown `stop_inner(true)`) or are freed unstamped
+    /// (`SkipForGenerationTeardown` for `stop_inner(false)`, where
+    /// `sessions.synced` is preserved for bring-up replay onto reused
+    /// `Arc<PortAllocator>` instances).
     pub(super) fn retire_worker_holders(
         &self,
         snapshots: &[(u32, Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>)],
+        port_quarantine: crate::nat::RetirePortQuarantine,
     ) -> usize {
-        self.retire_selected_worker_holders(snapshots, |_| true)
+        self.retire_selected_worker_holders(snapshots, |_| true, port_quarantine)
     }
 
     fn retire_selected_worker_holders(
         &self,
         snapshots: &[(u32, Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>)],
         select: impl Fn(&crate::afxdp::worker_runtime::WorkerRuntimeAtomics) -> bool,
+        port_quarantine: crate::nat::RetirePortQuarantine,
     ) -> usize {
         use std::sync::atomic::Ordering;
         let now_ns = crate::afxdp::wg::counters::monotonic_now_ns();
@@ -1864,13 +1896,14 @@ impl super::Coordinator {
             let worker_freed = self
                 .forwarding
                 .iface_nat_allocators
-                .retire_worker(id, now_ns)
+                .retire_worker(id, now_ns, port_quarantine)
                 + crate::nat::retire_worker_from_pool_rules(
                     &self.forwarding.source_nat_rules,
                     id,
                     now_ns,
+                    port_quarantine,
                 )
-                + self.forwarding.nat64.retire_worker(id, now_ns);
+                + self.forwarding.nat64.retire_worker(id, now_ns, port_quarantine);
             total_freed += worker_freed;
             // A normally stopped worker's claims are cleared later by
             // `steering_owners.retire_workers()` without deleting rows: live
