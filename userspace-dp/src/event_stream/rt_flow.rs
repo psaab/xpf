@@ -28,9 +28,11 @@ impl EventStreamWorkerHandle {
     /// by the caller (`flush_session_deltas`) via the same `app_catalog.lookup`
     /// the forwarding hot path runs — #2520. 0 means UNKNOWN (no catalog
     /// match), the unchanged behavior.
-    /// `ingress_ifindex` is the closing binding's interface index (#2615); the
-    /// Go side resolves it to the RT_FLOW `packet-incoming-interface`. 0 keeps
-    /// the prior "N/A" rendering.
+    /// `ingress_ifindex` is the session's resolved ingress interface index
+    /// (#2615/#19319: logical VLAN/RETH/tunnel unit from `delta.metadata`, or 0
+    /// for fabric-ingress/unknown); the Go side resolves it to the RT_FLOW
+    /// `packet-incoming-interface`, NetFlow/IPFIX `InIf`, and per-interface
+    /// sampling. 0 keeps the prior "N/A" / zone-fallback rendering.
     ///
     /// #3395: `policy_id` is the RE-RESOLVED admitting policy id, computed by the
     /// caller (`flush_session_deltas`) from the session's bound rule handle
@@ -120,9 +122,9 @@ impl EventStreamWorkerHandle {
                     // slot so SESSION_CLOSE RT_FLOW records (and the
                     // NetFlow/IPFIX exporters) show the application.
                     app_id,
-                    // #2615: carry the closing binding's ingress ifindex in
-                    // the [128:132] wire slot so the record shows the
-                    // admitting interface instead of "N/A".
+                    // #2615/#19319: carry the session's resolved ingress ifindex
+                    // in the [128:132] wire slot so the record shows the
+                    // session's admitting interface instead of "N/A".
                     ingress_ifindex,
                     // #2501: real per-session volume harvested off the
                     // expiring entry's counters, into the reserved
@@ -173,10 +175,11 @@ impl EventStreamWorkerHandle {
     /// and is enforced on the Go side, as for closes. The frame rides the
     /// same raw dataplane-event channel and is formatted as
     /// RT_FLOW_SESSION_CREATE by the Go logEvent path when the gate is set.
-    /// #2615: `app_id` is the application resolved for the new session's
+    /// #2615/#19319: `app_id` is the application resolved for the new session's
     /// 5-tuple (caller runs the same `app_catalog.lookup` the close path uses,
-    /// mirroring #2520) and `ingress_ifindex` is the admitting binding's
-    /// interface index. 0 in either keeps the prior UNKNOWN / N/A rendering.
+    /// mirroring #2520) and `ingress_ifindex` is the session's resolved ingress
+    /// interface index (from `delta.metadata`, or 0 for fabric-ingress/unknown).
+    /// 0 in either keeps the prior UNKNOWN / N/A rendering.
     /// #12889: the frame's `timestamp_ns` carries the session's ADMISSION
     /// instant (wall-clock conversion of the Open delta's monotonic
     /// `created_ns`), so the Go record reflects admission time — not the

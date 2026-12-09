@@ -1579,16 +1579,18 @@ fn flush_session_deltas_inner(
                     } else {
                         delta.policy_generation
                     };
-                    // #2615: thread the closing binding's ingress ifindex so the
-                    // SESSION_CLOSE RT_FLOW record shows the admitting interface
-                    // (`packet-incoming-interface`) instead of "N/A". `ident` is
-                    // the binding draining this delta; its ifindex is the ingress
-                    // interface. A kernel ifindex is always positive, so the
-                    // i32 -> u32 cast is loss-free.
+                    // #19319: thread the session's true resolved ingress ifindex
+                    // (logical VLAN/RETH/tunnel unit, or 0 for fabric-ingress /
+                    // unknown) so SESSION_CLOSE RT_FLOW `packet-incoming-interface`,
+                    // NetFlow/IPFIX `InIf`, and per-interface sampling reflect the
+                    // session's admitting interface rather than `bindings.first()`
+                    // (or `-1 as u32` when the worker holds no bindings).
+                    let rt_flow_ingress_ifindex =
+                        resolve_rt_flow_ingress_ifindex(forwarding, &delta.metadata);
                     es.emit_session_close_rt_flow(
                         delta,
                         app_id,
-                        ident.ifindex as u32,
+                        rt_flow_ingress_ifindex,
                         reresolved_policy_id,
                         policy_generation,
                     );
@@ -1612,13 +1614,11 @@ fn flush_session_deltas_inner(
                 // Emit for every fresh admission; the Go log path gates
                 // rendering on its gate byte as for closes.
                 if delta.kind == SessionDeltaKind::Open && delta.is_admission {
-                    // #2615: resolve the AppID for the new 5-tuple with the SAME
-                    // app_catalog the forwarding hot path runs (mirroring the #2520
-                    // close-side fix), so the SESSION_CREATE RT_FLOW record carries
-                    // the application instead of UNKNOWN. 0 (no match) keeps the
-                    // prior UNKNOWN rendering. The ingress ifindex comes from the
-                    // admitting binding (`ident`); a kernel ifindex is always
-                    // positive so the i32 -> u32 cast is loss-free.
+                    // #2615/#19319: resolve the AppID for the new 5-tuple with the
+                    // SAME app_catalog the forwarding hot path runs (mirroring the
+                    // #2520 close-side fix), and resolve the session's true ingress
+                    // ifindex from `delta.metadata` (never `ident.ifindex`, which is
+                    // only `bindings.first()` or `-1` when bindings is empty).
                     // #3321: directional resolution off the delta's direction flag
                     // (service = dst forward / src reverse).
                     // #3416: forward service port from the post-translation
@@ -1632,7 +1632,9 @@ fn flush_session_deltas_inner(
                         delta.metadata.is_reverse,
                         delta.decision.nat.rewrite_dst_port,
                     );
-                    es.emit_session_create_rt_flow(delta, app_id, ident.ifindex as u32);
+                    let rt_flow_ingress_ifindex =
+                        resolve_rt_flow_ingress_ifindex(forwarding, &delta.metadata);
+                    es.emit_session_create_rt_flow(delta, app_id, rt_flow_ingress_ifindex);
                 }
             }
         }
@@ -1743,6 +1745,59 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// #19319: resolve a session's true ingress interface index for RT_FLOW
+/// `SESSION_CREATE` / `SESSION_CLOSE` wire frames (`[128:132]`).
+///
+/// `flush_session_deltas_loop` passes `bindings.first().identity()` (or a
+/// synthetic `ifindex = -1` when `bindings` is empty) across the worker's
+/// entire delta batch, even though a worker owns AF_XDP bindings across
+/// multiple physical interfaces (`worker_id = queue_id % workers`). Using
+/// `ident.ifindex` misattributed non-first-binding sessions'
+/// `packet-incoming-interface`, NetFlow/IPFIX `InIf`, and per-interface
+/// sampling decisions — and cast `-1` to `0xFFFF_FFFF` when bindings were empty.
+///
+/// Resolution rules:
+/// - `metadata.fabric_ingress || metadata.ingress_ifindex == 0` -> `0` (unknown /
+///   #7096 fabric-ingress sentinel; never leak binding 0 or a local fabric NIC).
+/// - `metadata.ingress_ifindex > i32::MAX as u32` -> `0` (Linux ifindexes are
+///   strictly `1..=i32::MAX`; fail closed rather than emit a wrapped sentinel).
+/// - Otherwise resolve `(metadata.ingress_ifindex, metadata.ingress_vlan_id)`
+///   through `forwarding.ingress_logical_ifindex` so tagged VLAN / native-VLAN
+///   units emit their logical child ifindex (matching Go `EventReader::InterfaceName`
+///   / `SessionIfNamesByIfindex`, #16065, which refuses multi-unit trunk parents).
+/// - On a miss, consult `crate::afxdp::forwarding::unknown_ingress_vlan`:
+///   return `0` for any unconfigured/deleted VLAN identity (on tagged-only,
+///   native-VLAN, or hybrid unit-0 trunks) so the trunk parent ifindex is never
+///   leaked (which Go could alias to a sole surviving sibling unit), while still
+///   admitting a generic-XDP VLAN child netdev (`egress[raw].bind_ifindex != raw
+///   && egress[raw].vlan_id == ingress_vlan_id`).
+/// - Otherwise fall back to `metadata.ingress_ifindex` (untagged physical port,
+///   tunnel logical ifindex, or minimal forwarding state).
+pub(in crate::afxdp) fn resolve_rt_flow_ingress_ifindex(
+    forwarding: &ForwardingState,
+    metadata: &SessionMetadata,
+) -> u32 {
+    if metadata.fabric_ingress || metadata.ingress_ifindex == 0 {
+        return 0;
+    }
+    let Ok(raw_ifindex) = i32::try_from(metadata.ingress_ifindex) else {
+        return 0;
+    };
+    if let Some(logical) =
+        resolve_ingress_logical_ifindex(forwarding, raw_ifindex, metadata.ingress_vlan_id)
+    {
+        return u32::try_from(logical).unwrap_or(0);
+    }
+    if crate::afxdp::forwarding::unknown_ingress_vlan(
+        forwarding,
+        raw_ifindex,
+        metadata.ingress_vlan_id,
+    ) {
+        return 0;
+    }
+    metadata.ingress_ifindex
+}
+
 fn session_delta_event(kind: SessionDeltaKind) -> &'static str {
     match kind {
         SessionDeltaKind::Open => "open",
@@ -1751,3 +1806,7 @@ fn session_delta_event(kind: SessionDeltaKind) -> &'static str {
         SessionDeltaKind::Update => "update",
     }
 }
+
+#[cfg(test)]
+#[path = "session_delta_rt_flow_ingress_19319_tests.rs"]
+mod rt_flow_ingress_19319_tests;

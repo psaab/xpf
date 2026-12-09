@@ -143,13 +143,22 @@ periodic ACK from the daemon.
   deny with NO translation passes a default `NatDecision` (all-None) and a
   `policy_dst_port` equal to the original dst port, so its record stays
   byte-identical to the pre-#3058 wire — only NAT'd denies change.
-  (#2615) the SESSION_CREATE and SESSION_CLOSE frames ALSO populate the
-  ingress ifindex slot (offset 128, little-endian u32) from the admitting
-  binding's `ident.ifindex`, so the Go decoder resolves
-  `packet-incoming-interface=<name>` instead of `"N/A"`. A kernel ifindex
-  is always positive, so the i32 -> u32 cast is loss-free, and this is a
-  full-width u32 slot distinct from the i16 egress/TX ifindex width bug
-  (#2467). 0 stays the UNKNOWN sentinel when the
+  (#2615/#19319) the SESSION_CREATE and SESSION_CLOSE frames ALSO populate the
+  ingress ifindex slot (offset 128, little-endian u32) from the session's OWN
+  resolved ingress identity (`resolve_rt_flow_ingress_ifindex` over
+  `delta.metadata.{ingress_ifindex, ingress_vlan_id, fabric_ingress}` and
+  `forwarding.ingress_logical_ifindex`), NOT `ident.ifindex` (which in
+  `flush_session_deltas_loop` is only the worker's `bindings.first()` or `-1`
+  when the worker holds no bindings). Tagged/native VLAN units resolve to their
+  logical child ifindex so Go's `EventReader::InterfaceName` resolves the exact
+  unit name for `packet-incoming-interface=<name>`, NetFlow/IPFIX `InIf`, and
+  per-interface sampling (#16065 refuses multi-unit trunk parents); missing or
+  deleted VLAN identities (`unknown_ingress_vlan` on tagged-only, native-VLAN,
+  or hybrid unit-0 trunks), out-of-range `> i32::MAX` ifindexes, and
+  fabric-ingress / unstamped sessions (#7096) emit `0` (never binding 0, never
+  `0xFFFF_FFFF`), while generic-XDP VLAN child netdevs remain admitted.
+  This is a full-width u32 slot distinct from the i16 egress/TX ifindex width
+  bug (#2467). 0 stays the UNKNOWN sentinel when the
   catalog has no match. The screen emitters (`emit_screen_drop_event` /
   `emit_screen_alarm_event`) deliberately keep 0: the screen parse-error
   fail-closed path (#2146) and the L4-less screen drops legitimately lack a
@@ -263,9 +272,10 @@ periodic ACK from the daemon.
   misorder — the create record at socket-drain time after its SESSION_CLOSE
   sibling. A 0 `created_ns` (bulk owner-RG export Open delta with no entry
   in hand) stays 0 and keeps the Go-side `time.Now()` fallback.
-  (#2615) the create frame now also threads the resolved
-  application id (offset 132) and the admitting binding's ingress ifindex
-  (offset 128), mirroring the close-side #2520/#2615 fix — so a logged
+  (#2615/#19319) the create frame now also threads the resolved
+  application id (offset 132) and the session's resolved ingress ifindex
+  (offset 128, via `resolve_rt_flow_ingress_ifindex`), mirroring the close-side
+  #2520/#2615/#19319 fix — so a logged
   session-create no longer logs `application="UNKNOWN"` /
   `packet-incoming-interface="N/A"` for a resolvable session. The volume
   counters stay 0 (a create has no volume yet). (#2512) like the close

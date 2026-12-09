@@ -302,8 +302,8 @@ impl EventFrame {
         // reads (data[112:120]/data[120:128]).
         buf[base + 112..base + 120].copy_from_slice(&rev_packets.to_le_bytes());
         buf[base + 120..base + 128].copy_from_slice(&rev_bytes.to_le_bytes());
-        // [128:132] ingress ifindex — #2615: the closing binding's interface
-        // (LITTLE-endian u32, decoded by the Go side as
+        // [128:132] ingress ifindex — #2615/#19319: the session's resolved
+        // ingress interface (LITTLE-endian u32, decoded by the Go side as
         // `binary.LittleEndian.Uint32` -> resolved to the RT_FLOW
         // `packet-incoming-interface`). 0 keeps the prior "N/A" rendering for
         // a session whose ingress interface could not be resolved.
@@ -382,8 +382,8 @@ impl EventFrame {
     /// callbacks still run). The Go logEvent path renders it as the
     /// RT_FLOW_SESSION_CREATE syslog record when the gate is set.
     ///
-    /// #2615: the create frame now also threads the ingress ifindex (the
-    /// admitting binding's interface, written to [128:132]) and the resolved
+    /// #2615/#19319: the create frame now also threads the ingress ifindex (the
+    /// session's resolved ingress interface, written to [128:132]) and the resolved
     /// application id ([132:134]). The Go decoder already reads BOTH slots for
     /// every RT_FLOW frame (`pkg/logging/ringbuf.go`), so this is a
     /// render-only fix — no wire-format change. A 0 in either slot keeps the
@@ -502,8 +502,8 @@ impl EventFrame {
         // create: the Go side consumes `Created` only for SESSION_CLOSE flow
         // accounting, and the create's admission instant already rides [0:8]
         // (#12889). [112:128] rev counters — 0 (a create has no volume yet).
-        // [128:132] ingress ifindex — #2615: the admitting binding's
-        // interface (LITTLE-endian u32, decoded by the Go side as
+        // [128:132] ingress ifindex — #2615/#19319: the session's resolved
+        // ingress interface (LITTLE-endian u32, decoded by the Go side as
         // `binary.LittleEndian.Uint32` -> resolved to the RT_FLOW
         // `packet-incoming-interface`). 0 keeps the prior "N/A" rendering.
         buf[base + 128..base + 132].copy_from_slice(&ingress_ifindex.to_le_bytes());
