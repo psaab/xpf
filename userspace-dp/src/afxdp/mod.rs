@@ -980,6 +980,10 @@ mod tests_materialize_close_19175;
 #[cfg(test)]
 #[path = "tests_idle_served_keepalive_18722.rs"]
 mod tests_idle_served_keepalive_18722;
+// #19300: two-worker production evidence chain for non-TCP sibling keepalive.
+#[cfg(test)]
+#[path = "tests_non_tcp_sibling_keepalive_19300.rs"]
+mod tests_non_tcp_sibling_keepalive_19300;
 // #7541: the same bound with an IPv6 OUTER. Separate module rather than added to
 // the file above so the v4 cells' file-level docstring stays true about itself.
 #[cfg(test)]

@@ -192,8 +192,10 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
     let mut found = false;
     if let Some(entry) = sessions.get(key) {
         // A direct primary hit is authoritative for the probed key and
-        // deliberately does not consult alias ambiguity.
-        found = record(&sessions, entry);
+        // deliberately does not consult alias ambiguity. For non-TCP (#19300),
+        // there is no Opening-wire-alias vouching; an unestablished primary
+        // hit is final and skips nested `served_aliases` mutex acquisitions.
+        found = record(&sessions, entry) || key.protocol != crate::ip_proto::PROTO_TCP;
     }
     if !found {
         let reverse =

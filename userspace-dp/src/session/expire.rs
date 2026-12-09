@@ -266,6 +266,10 @@ impl SessionTable {
         // twice. Zero-alloc when empty.
         let mut deferred_to_now_tick: std::collections::HashSet<SessionKey, HotPathSeededState> =
             std::collections::HashSet::default();
+        // #19300: canonical forward keys of locally-owned non-TCP pairs that
+        // already probed dead in this sweep (avoids double-probing A_r + A_f).
+        let mut non_tcp_dead_probed: std::collections::HashSet<SessionKey, HotPathSeededState> =
+            std::collections::HashSet::default();
         let mut pops_left = EXPIRY_PASS_MAX_POPS;
         'ticks: while self.wheel.cursor_tick < now_tick {
             let bucket_idx = bucket_for_tick(self.wheel.cursor_tick);
@@ -324,6 +328,7 @@ impl SessionTable {
                     &mut expired_entries,
                     false,
                     Some(&mut deferred_to_now_tick),
+                    &mut non_tcp_dead_probed,
                 );
             }
             self.wheel.cursor_tick = self.wheel.cursor_tick.saturating_add(1);
@@ -356,6 +361,7 @@ impl SessionTable {
                     &mut expired_entries,
                     true,
                     None,
+                    &mut non_tcp_dead_probed,
                 );
             }
         }
@@ -385,6 +391,7 @@ impl SessionTable {
         mut deferred_to_now_tick: Option<
             &mut std::collections::HashSet<SessionKey, HotPathSeededState>,
         >,
+        non_tcp_dead_probed: &mut std::collections::HashSet<SessionKey, HotPathSeededState>,
     ) {
         // Case 1: entry already removed elsewhere — drop hint.
         let Some(entry) = self.entry_by_key(&key) else {
@@ -418,6 +425,7 @@ impl SessionTable {
             // just below. Snapshot it (Copy) before the immutable
             // `entry` borrow is dropped.
             let e_nat = entry.decision.nat;
+            let e_own_session_id = entry.session_id;
             let e_session_id = if e_is_reverse {
                 let forward = reverse_session_key(&key, e_nat);
                 self.entry_by_key(&forward)
@@ -672,15 +680,12 @@ impl SessionTable {
             // served reverse traffic is retained even when its
             // local flags are Opening / syn_ack_first.
             //
-            // #18780: computed only where that arm can keep the
-            // row — companion-eligible, TCP, not closing — which is
-            // exactly the precondition `opening_companion_keeps_alive`
-            // checks first (it returns false for non-TCP or closing,
-            // and is not called when !companion_eligible). The
-            // production `node_served` closure locks the node-global
-            // shared-session map, so before this every crossed UDP
-            // row (and every deliberate reap) took that lock for
-            // evidence nothing read.
+            // #18780 / #19300: the TCP node-level arm below runs only for
+            // companion-eligible, non-closing TCP rows. Peer-synced non-TCP
+            // cohorts (`SyncImport` / `WorkerLocalImport`) and deliberate
+            // reaps never probe `node_served`; locally-owned non-TCP rows
+            // probe their canonical forward key directly (at most once per
+            // pair per sweep) in the `#19300` arm below.
             if companion_eligible && key.protocol == PROTO_TCP && !e_closing {
                 let node_evidence = {
                     let mut ev = self.node_served_evidence(&key);
@@ -709,6 +714,81 @@ impl SessionTable {
                 ) {
                     self.last_pop_stats.kept_alive_by_companion += 1;
                     return;
+                }
+            } else if companion_eligible
+                && key.protocol != PROTO_TCP
+                && !e_closing
+                && !e_origin.is_peer_synced()
+                && !e_origin.is_local_tun_origin()
+                && e_origin != SessionOrigin::FabricPuntSeed
+                && e_origin != SessionOrigin::SharedPromote
+                && e_session_id != 0
+                && e_own_session_id == e_session_id
+                && let Some(ha) = ha
+                && (ha.forwards_rg)(e_owner_rg)
+            {
+                // #19300: locally-owned non-TCP rows probe their canonical
+                // forward key directly (O(1) primary hit, zero `served_aliases`
+                // locks) and skip a repeat probe in the same sweep once a pair
+                // already probed dead. `SharedPromote` (both directions) stays
+                // on the `#19063`/`#19046` restore fence; peer-synced replicas
+                // stay excluded (`#18722`/`#18780`).
+                let rev_probe_key;
+                let probe_key: &SessionKey = if e_is_reverse {
+                    rev_probe_key = reverse_session_key(&key, e_nat);
+                    &rev_probe_key
+                } else {
+                    &key
+                };
+                if non_tcp_dead_probed.is_empty() || !non_tcp_dead_probed.contains(probe_key) {
+                    let shared = (ha.node_served)(probe_key);
+                    match self.non_tcp_sibling_keeps_alive(
+                        &key,
+                        e_nat,
+                        e_is_reverse,
+                        e_session_id,
+                        now_ns,
+                        shared,
+                        hint_still_queued,
+                    ) {
+                        NonTcpSiblingAction::KeepAlive => {
+                            self.last_pop_stats.kept_alive_by_companion += 1;
+                            return;
+                        }
+                        NonTcpSiblingAction::Defer {
+                            until_ns,
+                            companion,
+                        } => {
+                            let deferred_tick = self.defer_expiry_until(
+                                &key,
+                                now_ns,
+                                until_ns,
+                                hint_still_queued,
+                            );
+                            if deferred_tick <= now_tick
+                                && let Some(deferred) = deferred_to_now_tick.as_deref_mut()
+                            {
+                                deferred.insert(key);
+                            }
+                            if let Some(companion_key) = companion {
+                                let comp_tick = self.defer_expiry_until(
+                                    &companion_key,
+                                    now_ns,
+                                    until_ns,
+                                    true,
+                                );
+                                if comp_tick <= now_tick
+                                    && let Some(deferred) = deferred_to_now_tick.as_deref_mut()
+                                {
+                                    deferred.insert(companion_key);
+                                }
+                            }
+                            return;
+                        }
+                        NonTcpSiblingAction::Reap => {
+                            non_tcp_dead_probed.insert(probe_key.clone());
+                        }
+                    }
                 }
             }
             // #19063: the restore fence, after every keep-alive arm
@@ -1031,7 +1111,7 @@ impl SessionTable {
     /// activity, a companion keepalive, or SELF-HEAL. Leaving the held world
     /// clears its horizon marker; ordinary AGE/Close deadlines use the main
     /// timer-wheel target.
-    fn rebucket_alive_entry(&mut self, key: &SessionKey, now_ns: u64, hint_still_queued: bool) {
+    pub(super) fn rebucket_alive_entry(&mut self, key: &SessionKey, now_ns: u64, hint_still_queued: bool) {
         let Some(entry) = self.entry_by_key(key) else {
             return;
         };

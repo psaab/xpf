@@ -1486,6 +1486,8 @@ macro_rules! debug_log {
 // crate::session)`) because callers in mod.rs / install / lookup cross
 // the module boundary into `expire`.
 mod expire;
+mod non_tcp_sibling;
+use non_tcp_sibling::NonTcpSiblingAction;
 #[cfg(test)]
 pub(crate) use expire::PromoteFence;
 mod install;
@@ -10451,3 +10453,8 @@ mod expiry_budget_18780_tests;
 #[cfg(test)]
 #[path = "pair_gc_straddle_19037_tests.rs"]
 mod pair_gc_straddle_19037_tests;
+
+// #19300: non-TCP owner sibling keepalive via shared_sibling_last_seen_ns.
+#[cfg(test)]
+#[path = "non_tcp_sibling_keepalive_19300_tests.rs"]
+mod non_tcp_sibling_keepalive_19300_tests;

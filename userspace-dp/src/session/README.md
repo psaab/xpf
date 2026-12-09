@@ -819,8 +819,15 @@ false activity, so a tuple-level KEEP aligns both halves.
   `session/idle_served_keepalive_18722_tests.rs`):
   - a CLOSING companion is never aligned: it keeps its own close fuse
     (#10885/#14630) and reaps on it while the other half may be kept;
-  - NON-TCP pairs never take the arm: they age on the classic rules
-    (`companion_keeps_alive`) regardless of node evidence;
+  - peer-synced NON-TCP replicas (`SyncImport` / `WorkerLocalImport`) never
+    take the node-level arm (#18722/#18780) and never probe `node_served`.
+    Locally-owned non-TCP rows (`ForwardFlow`, `ReverseFlow`, `LocalMiss`,
+    `MissingNeighborSeed`) on a forwarding node respect sibling worker
+    `shared_sibling_last_seen_ns` for their exact canonical incarnation
+    `(session_id, 0)` (#19300), promoting app-timeout rows when sibling
+    replies confirm establishment and re-stamping from the real sibling
+    packet timestamp; `SharedPromote` (both halves) remains on the `#19063`
+    restore fence;
   - a COMPLETED row this node serves (`!origin.is_peer_synced()`) normally ages
     on its own packet timestamp. If RSS moves service to another worker, it
     may take the node-level arm only with an exact shared incarnation and a
