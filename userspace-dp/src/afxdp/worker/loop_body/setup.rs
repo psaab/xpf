@@ -91,6 +91,8 @@ pub(super) fn worker_loop_setup(
     // abort promptly when `WorkerManager::stop_and_clear` tears down a
     // bring-up instead of stalling `join.join()` behind multi-second sleeps.
     stop: &AtomicBool,
+    // #19241: node-shared lock-free SYN-cookie validated-client whitelist.
+    shared_syn_cookie_validated: &Arc<crate::screen::SynCookieValidatedCache>,
 ) -> WorkerLoopSetup {
     pin_current_thread(worker_id);
     // #1620: per-worker cold-path TSC calibration. Runs ONCE at
@@ -160,8 +162,13 @@ pub(super) fn worker_loop_setup(
             rg_epochs[crate::afxdp::flow_cache::rg_epoch_index(rg)].load(Ordering::Relaxed)
         }));
     }
-    let mut screen_state = ScreenState::new();
-    screen_state.update_profiles(forwarding.screen_profiles.clone());
+    let mut screen_state =
+        ScreenState::with_shared_syn_cookie_validated(Arc::clone(shared_syn_cookie_validated));
+    screen_state.set_syn_cookie_cache_publish_epoch(forwarding.publish_epoch);
+    screen_state.update_profiles_with_gens(
+        forwarding.screen_profiles.clone(),
+        forwarding.syn_cookie_profile_gens.as_ref(),
+    );
     // #3082: thread the references-missing-profile set so the screen None
     // branch can WARN (still Pass) for the lenient/HA-sync fail-open.
     screen_state.update_missing_profiles(forwarding.screen_missing_profiles.clone());
@@ -373,6 +380,13 @@ mod worker_setup_harness {
         /// #18640: the session table's per-source quota shard, read back from
         /// the REAL setup.
         pub(super) session_limit_shard: (u32, u32),
+        /// #19241: true iff the worker's `ScreenState` shares the exact
+        /// coordinator `Arc<SynCookieValidatedCache>` passed into setup.
+        pub(super) syn_cookie_validated_shared: bool,
+        /// #19241: the zone profile generation and forwarding publish epoch
+        /// applied by `worker_loop_setup` to `ScreenState`.
+        pub(super) untrust_syn_cookie_profile_gen: u64,
+        pub(super) syn_cookie_cache_publish_epoch: u64,
     }
 
     /// Drive the REAL `worker_loop_setup`.
@@ -407,6 +421,51 @@ mod worker_setup_harness {
         session_limit_shard: (u32, u32),
         stop_signalled: bool,
     ) -> SetupObservation {
+        let shared_syn_cookie_validated = Arc::new(crate::screen::SynCookieValidatedCache::default());
+        drive_worker_setup_with_forwarding_and_stop(
+            binding_plans,
+            session_limit_shard,
+            shared_syn_cookie_validated,
+            Arc::new(ForwardingState::default()),
+            stop_signalled,
+        )
+    }
+
+    pub(super) fn drive_worker_setup_with_shared_cache(
+        binding_plans: Vec<BindingPlan>,
+        session_limit_shard: (u32, u32),
+        shared_syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
+    ) -> SetupObservation {
+        drive_worker_setup_with_forwarding(
+            binding_plans,
+            session_limit_shard,
+            shared_syn_cookie_validated,
+            Arc::new(ForwardingState::default()),
+        )
+    }
+
+    pub(super) fn drive_worker_setup_with_forwarding(
+        binding_plans: Vec<BindingPlan>,
+        session_limit_shard: (u32, u32),
+        shared_syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
+        forwarding: Arc<ForwardingState>,
+    ) -> SetupObservation {
+        drive_worker_setup_with_forwarding_and_stop(
+            binding_plans,
+            session_limit_shard,
+            shared_syn_cookie_validated,
+            forwarding,
+            false,
+        )
+    }
+
+    fn drive_worker_setup_with_forwarding_and_stop(
+        binding_plans: Vec<BindingPlan>,
+        session_limit_shard: (u32, u32),
+        shared_syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
+        forwarding: Arc<ForwardingState>,
+        stop_signalled: bool,
+    ) -> SetupObservation {
         // DO NOT "simplify" this to an inline call. `worker_loop_setup` opens
         // with `pin_current_thread(worker_id)`, so calling it on the cargo test
         // thread PINS that thread — and the pin outlives this cell and follows
@@ -417,6 +476,7 @@ mod worker_setup_harness {
         std::thread::spawn(move || {
             let t0 = crate::afxdp::monotonic_nanos();
             let runtime = RuntimeViewChannel::default();
+            runtime.publish_for_test(ValidationState::default(), forwarding);
             let shared_runtime = runtime.reader();
             let owner_worker_by_queue = ArcSwap::from_pointee(BTreeMap::new());
             let owner_live_by_queue = ArcSwap::from_pointee(BTreeMap::new());
@@ -452,6 +512,7 @@ mod worker_setup_harness {
                 &rg_epochs,
                 session_limit_shard,
                 &stop,
+                &shared_syn_cookie_validated,
             );
             let returned_at_ns = crate::afxdp::monotonic_nanos();
             SetupObservation {
@@ -462,6 +523,16 @@ mod worker_setup_harness {
                 rg_epoch_rg1: setup.sessions.current_rg_epoch(1),
                 rg_epoch_rg0: setup.sessions.current_rg_epoch(0),
                 session_limit_shard: setup.sessions.session_limit_shard(),
+                syn_cookie_validated_shared: Arc::ptr_eq(
+                    setup.screen_state.syn_cookie_validated_cache(),
+                    &shared_syn_cookie_validated,
+                ),
+                untrust_syn_cookie_profile_gen: setup
+                    .screen_state
+                    .syn_cookie_profile_gen_for_test("untrust"),
+                syn_cookie_cache_publish_epoch: setup
+                    .screen_state
+                    .syn_cookie_cache_publish_epoch_for_test(),
             }
         })
         .join()
@@ -509,6 +580,48 @@ mod worker_setup_harness {
     fn worker_setup_applies_the_session_limit_shard_18640() {
         let setup = drive_worker_setup_with_shard(vec![unbindable_plan()], (2, 6));
         assert_eq!(setup.session_limit_shard, (2, 6));
+    }
+
+    /// #19241: the real worker setup wires `ScreenState` to the coordinator's
+    /// shared `Arc<SynCookieValidatedCache>` and applies the published
+    /// `ForwardingState`'s `publish_epoch` and authoritative per-zone
+    /// `syn_cookie_profile_gens`.
+    #[test]
+    fn worker_setup_wires_shared_syn_cookie_validated_cache_19241() {
+        let shared = Arc::new(crate::screen::SynCookieValidatedCache::default());
+        let mut fw = ForwardingState::default();
+        fw.publish_epoch = 7;
+        let mut profile = crate::screen::ScreenProfile::default();
+        profile.syn_cookie = true;
+        profile.syn_flood_threshold = 10;
+        fw.screen_profiles.insert("untrust".to_string(), profile);
+        let mut gens = rustc_hash::FxHashMap::default();
+        gens.insert("untrust".to_string(), 42u64);
+        fw.syn_cookie_profile_gens = Arc::new(gens);
+        fw.syn_cookie_master_key =
+            crate::afxdp::types::forwarding::SynCookieMasterKey(Some([0x55u8; 16]));
+        let fw = Arc::new(fw);
+
+        let w0 = drive_worker_setup_with_forwarding(
+            Vec::new(),
+            (0, 2),
+            Arc::clone(&shared),
+            Arc::clone(&fw),
+        );
+        let w1 = drive_worker_setup_with_forwarding(
+            Vec::new(),
+            (1, 2),
+            Arc::clone(&shared),
+            fw,
+        );
+        assert!(
+            w0.syn_cookie_validated_shared && w1.syn_cookie_validated_shared,
+            "both workers must share the coordinator's SynCookieValidatedCache"
+        );
+        assert_eq!(w0.untrust_syn_cookie_profile_gen, 42);
+        assert_eq!(w1.untrust_syn_cookie_profile_gen, 42);
+        assert_eq!(w0.syn_cookie_cache_publish_epoch, 7);
+        assert_eq!(w1.syn_cookie_cache_publish_epoch, 7);
     }
 
     #[test]

@@ -710,10 +710,13 @@ xpf_screen_syncookie_total{type="bypass"}    # Validated sources bypassing chall
   fix, not a behaviour change — nothing about the enforcement moved.
 - **syn-proxy mode** (stateful proxying with full TCP handshake completion) is not
   implemented. Only syn-cookie mode is supported.
-- The `validated_clients` LRU map has a fixed size of 65536 entries. Under
-  extremely high cardinality attacks, legitimate entries may be evicted.
+- The userspace `SynCookieValidatedCache` (`userspace-dp/src/screen/syncookie_cache.rs`)
+  is a lock-free, cache-line-aligned, **node-shared** 4-way set-associative cache
+  with a fixed capacity of 4096 entries (1024 sets x 4 ways), shared across all
+  worker threads via `Arc<SynCookieValidatedCache>` (#19241). Under extremely high
+  cardinality attacks, older legitimate entries in a colliding set may be evicted.
 
-### Whitelist scope and lifetime (#9419)
+### Whitelist scope, cross-worker sharing, and lifetime (#9419, #19241)
 
 Step 6 above says "client reconnects", not "client retransmits the SYN", and
 the distinction is load-bearing. Step 5 sends a RST, which aborts the
@@ -722,7 +725,14 @@ that state — the application calls `connect()` again, which allocates a **new
 ephemeral source port**. So the only shape in which the recovery step can
 occur is a NEW connection from the same client.
 
-The whitelist is therefore keyed on `(zone_tag, profile_gen, src_ip, dst_ip,
+Under 4-tuple TCP RSS hashing, that reconnect SYN with a new source port lands
+on a different RX queue / worker thread with probability `(N-1)/N`. Sharing
+`SynCookieValidatedCache` across all workers of the node (#19241) with
+coordinator-stamped per-zone `profile_gen` ensures the receiving peer worker
+sees the validated-client entry immediately and admits the reconnect via
+`SynCookieBypass` instead of challenging and resetting the client again.
+
+The whitelist is keyed on `(zone_tag, profile_gen, src_ip, dst_ip,
 dst_port)` — deliberately **no source port** — and a hit does **not** consume
 the entry. It is bounded instead by:
 

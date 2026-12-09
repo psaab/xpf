@@ -5471,7 +5471,7 @@ fn syn_cookie_ack_fin_is_invalid_while_cookie_mode_is_active() {
 
 #[test]
 fn syn_cookie_validated_cache_is_bounded() {
-    let mut cache = SynCookieValidatedCache::new(4, 64);
+    let cache = SynCookieValidatedCache::new(4, 64);
     assert_eq!(cache.capacity(), 4);
 
     // #9419: distinctness now comes from the DESTINATION port — the key
@@ -5499,9 +5499,9 @@ fn syn_cookie_validated_cache_is_bounded() {
 
 #[test]
 fn syn_cookie_validated_cache_index_is_keyed() {
-    let mut left = SynCookieValidatedCache::new(64, 64);
+    let left = SynCookieValidatedCache::new(64, 64);
     left.set_hash_keys([0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
-    let mut right = SynCookieValidatedCache::new(64, 64);
+    let right = SynCookieValidatedCache::new(64, 64);
     right.set_hash_keys([0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0000]);
 
     let mut client = syn_cookie_client();
@@ -5940,7 +5940,7 @@ fn syn_cookie_validated_cache_hit_within_same_generation() {
 // and a hit when consumed under gen N.
 #[test]
 fn syn_cookie_validated_cache_generation_is_keyed() {
-    let mut cache = SynCookieValidatedCache::new(64, 64);
+    let cache = SynCookieValidatedCache::new(64, 64);
     let client = syn_cookie_client();
 
     cache.insert(Z7, 1, client, 100);
@@ -5975,7 +5975,7 @@ fn update_profiles_prepopulates_syn_cookie_active_state() {
 
 #[test]
 fn syn_cookie_validated_cache_refresh_extends_ttl() {
-    let mut cache = SynCookieValidatedCache::new(4, 10);
+    let cache = SynCookieValidatedCache::new(4, 10);
     let client_refreshed = syn_cookie_client();
     let mut client_old = syn_cookie_client();
     client_old.dst_port += 1;
@@ -5988,7 +5988,7 @@ fn syn_cookie_validated_cache_refresh_extends_ttl() {
 
 #[test]
 fn syn_cookie_validated_cache_expires_on_ttl_boundary() {
-    let mut cache = SynCookieValidatedCache::new(4, SynCookieCodec::EPOCH_SECS);
+    let cache = SynCookieValidatedCache::new(4, SynCookieCodec::EPOCH_SECS);
     let client = syn_cookie_client();
 
     cache.insert(Z7, 0, client, 128);

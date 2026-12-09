@@ -2681,6 +2681,7 @@ xpf-userspace-dp	afxdp::wg::tests::wg_first_peer_pubkey_and_confirmed_session_he
 xpf-userspace-dp	afxdp::wg::tests::wg_no_session_encap_triggers_single_init_per_interval
 xpf-userspace-dp	afxdp::wg_uncovered_forward::tests::injected_entry_builds_post_decap_frame_and_meta_10597
 xpf-userspace-dp	afxdp::wg_uncovered_forward::tests::injected_frame_recycles_tx_pool_exactly_once_10597
+xpf-userspace-dp	afxdp::worker::launch::tests::coordinator_publish_runtime_view_syncs_syn_cookie_gens_and_cache_19241
 xpf-userspace-dp	afxdp::worker::lifecycle::lifecycle_revoked_flow_cache_7212_tests::revoked_session_flow_cache_slots_are_evicted_on_every_binding_7212
 xpf-userspace-dp	afxdp::worker::loop_body::expiry_shared_retire_10419_tests::seed_retirement_releases_the_coordinator_steering_claim_19147
 xpf-userspace-dp	afxdp::worker::loop_body::export_slice_cancel_19224_tests::coordinator_failure_paths_cancel_worker_export_19224

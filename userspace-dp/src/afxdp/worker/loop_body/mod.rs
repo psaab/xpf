@@ -346,6 +346,7 @@ pub(crate) fn worker_loop(
             },
         ike_exchanges,
         pptp_control,
+        syn_cookie_validated,
     } = shared;
     let WorkerControlChannels {
         commands,
@@ -420,6 +421,7 @@ pub(crate) fn worker_loop(
         &rg_epochs,
         session_limit_shard,
         &stop,
+        &syn_cookie_validated,
     );
     // #18562: every worker of this node publishes its #7770 punt seeds to the
     // node's ONE directory, which the embedded-ICMP matcher reads when an

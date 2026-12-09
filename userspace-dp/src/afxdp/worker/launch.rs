@@ -135,6 +135,8 @@ pub(crate) struct WorkerSharedDataplane {
     /// [`WorkerSharedSessions`] — it is not a session map, and the swap-hazard
     /// trio that bundle exists to pin must stay the only same-typed set there.
     pub(in crate::afxdp) pptp_control: Arc<crate::session::pptp_control::PptpControlInbox>,
+    /// #19241: node-shared lock-free SYN-cookie validated-client whitelist.
+    pub(in crate::afxdp) syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
 }
 
 impl WorkerSharedDataplane {
@@ -169,6 +171,7 @@ impl WorkerSharedDataplane {
             },
             ike_exchanges: coord.ike_exchanges.clone(),
             pptp_control: coord.pptp_control.clone(),
+            syn_cookie_validated: coord.syn_cookie_validated.clone(),
         }
     }
 }
@@ -380,6 +383,123 @@ mod tests {
         // each worker filling a buffer nobody drains, with every other #7699
         // cell still green.
         assert!(Arc::ptr_eq(&bundle.pptp_control, &coord.pptp_control));
+        // #19241: node-shared lock-free SYN-cookie validated-client whitelist.
+        assert!(Arc::ptr_eq(
+            &bundle.syn_cookie_validated,
+            &coord.syn_cookie_validated
+        ));
+    }
+
+    /// #19241: `Coordinator::publish_runtime_view()` stamps authoritative
+    /// per-zone `syn_cookie_profile_gens` (stable on unrelated edits, bumped on
+    /// SYN-cookie edits) and clears `coord.syn_cookie_validated` fail-closed
+    /// when the master key is rotated or removed.
+    #[test]
+    fn coordinator_publish_runtime_view_syncs_syn_cookie_gens_and_cache_19241() {
+        let mut coord = Coordinator::new();
+        let mut trust = crate::screen::ScreenProfile::default();
+        trust.syn_cookie = true;
+        trust.syn_flood_threshold = 10;
+        let mut dmz = crate::screen::ScreenProfile::default();
+        dmz.syn_cookie = true;
+        dmz.syn_flood_threshold = 20;
+
+        coord
+            .forwarding
+            .screen_profiles
+            .insert("trust".to_string(), trust.clone());
+        coord
+            .forwarding
+            .screen_profiles
+            .insert("dmz".to_string(), dmz.clone());
+        coord.forwarding.syn_cookie_master_key =
+            crate::afxdp::types::forwarding::SynCookieMasterKey(Some([0x11u8; 16]));
+        coord.publish_runtime_view();
+
+        let fw1 = coord.ha.runtime_reader().load().forwarding().clone();
+        let trust_gen1 = *fw1
+            .syn_cookie_profile_gens
+            .get("trust")
+            .expect("trust gen stamped");
+        let dmz_gen1 = *fw1
+            .syn_cookie_profile_gens
+            .get("dmz")
+            .expect("dmz gen stamped");
+        assert_ne!(trust_gen1, 0);
+        assert_ne!(dmz_gen1, 0);
+        assert_ne!(trust_gen1, dmz_gen1);
+
+        // Insert a validated client directly into the coordinator's shared cache.
+        let ztag = [0xaaaa_u64, 0xbbbb_u64];
+        let client = crate::screen::SynCookieClientKey {
+            src_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10)),
+            dst_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 10)),
+            dst_port: 443,
+        };
+        coord
+            .syn_cookie_validated
+            .insert(ztag, dmz_gen1, client, 100);
+        assert!(coord
+            .syn_cookie_validated
+            .contains_valid(ztag, dmz_gen1, client, 100));
+
+        // Edit trust's syn_flood_threshold; dmz is untouched and master key unchanged.
+        trust.syn_flood_threshold = 50;
+        coord
+            .forwarding
+            .screen_profiles
+            .insert("trust".to_string(), trust);
+        coord.publish_runtime_view();
+
+        let fw2 = coord.ha.runtime_reader().load().forwarding().clone();
+        let trust_gen2 = *fw2.syn_cookie_profile_gens.get("trust").unwrap();
+        let dmz_gen2 = *fw2.syn_cookie_profile_gens.get("dmz").unwrap();
+        assert_ne!(
+            trust_gen2, trust_gen1,
+            "SYN-cookie edit on trust must bump trust gen"
+        );
+        assert_eq!(
+            dmz_gen2, dmz_gen1,
+            "unrelated zone dmz must keep its gen across trust edit"
+        );
+        assert!(
+            coord
+                .syn_cookie_validated
+                .contains_valid(ztag, dmz_gen2, client, 100),
+            "unchanged master key must preserve dmz whitelist entry across publish"
+        );
+
+        // Rotating the master key (0x11 -> 0x22) clears the old generation
+        // fail-closed and allows fresh entries under the new key.
+        coord.forwarding.syn_cookie_master_key =
+            crate::afxdp::types::forwarding::SynCookieMasterKey(Some([0x22u8; 16]));
+        coord.publish_runtime_view();
+        assert!(
+            !coord
+                .syn_cookie_validated
+                .contains_valid(ztag, dmz_gen2, client, 100),
+            "rotating master key on publish must clear old shared cache entries fail-closed"
+        );
+        coord
+            .syn_cookie_validated
+            .insert(ztag, dmz_gen2, client, 101);
+        assert!(
+            coord
+                .syn_cookie_validated
+                .contains_valid(ztag, dmz_gen2, client, 101),
+            "fresh entries under rotated master key must remain valid"
+        );
+
+        // Removing the master key clears the shared cache fail-closed.
+        coord.forwarding.syn_cookie_master_key =
+            crate::afxdp::types::forwarding::SynCookieMasterKey(None);
+        coord.publish_runtime_view();
+        assert!(
+            !coord
+                .syn_cookie_validated
+                .contains_valid(ztag, dmz_gen2, client, 101),
+            "removing master key on publish must clear shared validated cache fail-closed"
+        );
     }
 
     #[test]

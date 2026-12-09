@@ -718,6 +718,10 @@ pub struct Coordinator {
     /// #18641 (B1): single FIFO background executor for deferred RG-activation
     /// `WorkerCommand::PrewarmKeys` fan-out. Joined on `stop_inner` and `Drop`.
     pub(in crate::afxdp) deferred_prewarm: crate::afxdp::ha::DeferredPrewarmExecutor,
+    /// #19241: node-shared lock-free SYN-cookie validated-client whitelist.
+    pub(crate) syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
+    /// #19241: authoritative per-zone SYN-cookie profile generation tracker.
+    pub(in crate::afxdp) syn_cookie_profile_gens: crate::screen::SynCookieProfileGenTracker,
     // #6242: the former horizontal per-worker owners `worker_panics` (#925),
     // `worker_exception_rings` and `worker_last_resolution` (#5289) — three
     // `BTreeMap<u32, Arc<...>>` keyed by `worker_id` in parallel with
@@ -847,6 +851,8 @@ impl Coordinator {
             last_cache_flush_at: Arc::new(AtomicU64::new(0)),
             rg_epochs: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
             deferred_prewarm: crate::afxdp::ha::DeferredPrewarmExecutor::new(),
+            syn_cookie_validated: Arc::new(crate::screen::SynCookieValidatedCache::default()),
+            syn_cookie_profile_gens: crate::screen::SynCookieProfileGenTracker::default(),
             // #6242: per-worker panic / exception-ring / last-resolution slots
             // now live on `WorkerManager.records` (initialised by
             // `WorkerManager::new`), not on three sibling Coordinator maps.
@@ -2707,6 +2713,19 @@ impl Coordinator {
         self.forwarding_publish_epoch_counter =
             self.forwarding_publish_epoch_counter.saturating_add(1);
         self.forwarding.publish_epoch = self.forwarding_publish_epoch_counter;
+        // #19241: stamp authoritative per-zone SYN-cookie profile generations
+        // and synchronize the shared validated-client cache hash keys at this
+        // publish epoch so all workers share one consistent whitelist view.
+        self.forwarding.syn_cookie_profile_gens = self
+            .syn_cookie_profile_gens
+            .reconcile(&self.forwarding.screen_profiles);
+        let cache_hash_keys = self
+            .forwarding
+            .syn_cookie_master_key
+            .0
+            .map(|k| crate::screen::SynCookieCodec::new(k).cache_hash_keys());
+        self.syn_cookie_validated
+            .sync_hash_keys_for_epoch(self.forwarding.publish_epoch, cache_hash_keys);
         let forwarding = Arc::new(self.forwarding.clone());
         self.store_runtime_view(forwarding);
     }

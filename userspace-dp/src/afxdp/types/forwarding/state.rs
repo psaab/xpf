@@ -665,6 +665,11 @@ pub(in crate::afxdp) struct ForwardingState {
         crate::afxdp::ipsec_selector_fence::BindlessIpsecSelectorFence,
     pub(in crate::afxdp) nptv6: Nptv6State,
     pub(in crate::afxdp) screen_profiles: FxHashMap<String, ScreenProfile>,
+    /// #19241: coordinator-stamped per-zone SYN-cookie profile generations
+    /// shared across all workers so every worker keys the shared validated
+    /// cache with the exact same `profile_gen` even if a worker skips an
+    /// intermediate `ArcSwap` forwarding rotation.
+    pub(in crate::afxdp) syn_cookie_profile_gens: Arc<FxHashMap<String, u64>>,
     /// #3082: zone → name of a screen profile the zone REFERENCES but that was
     /// undefined when the snapshot was built. Distinct from `screen_profiles`
     /// (which only holds resolved profiles): a zone present here but absent

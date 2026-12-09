@@ -9,16 +9,9 @@
 //! - `SipHash24` (private MAC primitive)
 //! - `SynCookieClientKey` (validated-client whitelist key: source-scoped,
 //!   NO ephemeral source port — #9419)
-//! - `SynCookieValidatedCache` (4-way set-associative recent-validated
-//!   cookie cache so the ACK+SYN bypass path doesn't re-validate per
-//!   packet). Keyed by `(zone_tag, profile_gen, src_ip, dst_ip, dst_port)`
-//!   (#2446, #9419, #9740) and consulted non-destructively: the
-//!   per-zone SYN-cookie profile generation is stamped on insert and
-//!   compared on lookup, so a client validated under an old profile is a
-//!   miss after the zone's SYN-cookie profile changes (the new profile's
-//!   SYN-flood counter then re-sees the connection). Entries live for one
-//!   cookie epoch and survive being read, so the client's post-RST
-//!   `connect()` — on a NEW ephemeral port — is admitted (#9419).
+//!
+//! The node-shared lock-free validated-client cache (`SynCookieValidatedCache`)
+//! lives in the sibling `syncookie_cache.rs` (#19241).
 
 use std::net::IpAddr;
 
@@ -45,9 +38,6 @@ const SYN_COOKIE_SECRET_RIGHT_DOMAIN: u64 = u64::from_be_bytes(*b"xpf-sck1");
 const SYN_COOKIE_CACHE_LEFT_DOMAIN: u64 = u64::from_be_bytes(*b"xpf-scv0");
 const SYN_COOKIE_CACHE_RIGHT_DOMAIN: u64 = u64::from_be_bytes(*b"xpf-scv1");
 const SYN_COOKIE_ZONE_TAG_LABEL: &[u8] = b"xpf-syncookie\x00zone-tag\x00v1\x00";
-const SYN_COOKIE_VALIDATED_CACHE_CAPACITY: usize = 4096;
-const SYN_COOKIE_VALIDATED_CACHE_WAYS: usize = 4;
-const SYN_COOKIE_VALIDATED_CACHE_TTL_SECS: u64 = SynCookieCodec::EPOCH_SECS;
 #[cfg(not(test))]
 pub(super) const SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC: u32 = 4096;
 #[cfg(test)]
@@ -359,7 +349,7 @@ impl SynCookieCodec {
         [left.finish(), right.finish()]
     }
 
-    pub(super) fn cache_hash_keys(&self) -> [u64; 2] {
+    pub(crate) fn cache_hash_keys(&self) -> [u64; 2] {
         let k0 = u64::from_le_bytes(self.master_key[0..8].try_into().expect("fixed slice"));
         let k1 = u64::from_le_bytes(self.master_key[8..16].try_into().expect("fixed slice"));
 
@@ -735,249 +725,5 @@ impl SipHash24 {
         self.v1 ^= self.v2;
         self.v3 ^= self.v0;
         self.v2 = self.v2.rotate_left(32);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct SynCookieValidatedKey {
-    /// #9740: the zone NAME's tag (`syn_cookie_zone_tag`), not the folded
-    /// StableZoneID, so zones whose IDs collide never share an entry. Profile
-    /// generations are also unique across zones within one `ScreenState`
-    /// (`next_syn_cookie_profile_gen`), so today `profile_gen` alone keeps zones
-    /// apart and no test can observe this field on its own. It stays as defense
-    /// in depth against a per-zone generation scheme.
-    zone_tag: SynCookieZoneTag,
-    /// Per-zone SYN-cookie profile generation captured at validation time
-    /// (#2446). A cached entry is only consumable while the zone's current
-    /// generation still matches: a SYN-cookie-relevant profile change
-    /// (disable/re-enable, syn-flood-threshold change, zone→profile
-    /// rebinding) bumps the generation, so a tuple validated under the old
-    /// profile is treated as a miss and re-validated under the new profile —
-    /// the new profile's SYN-flood counter then sees the connection. The
-    /// master-key-change `set_hash_keys` clear remains as defense in depth.
-    profile_gen: u64,
-    /// #9419: source-scoped, NOT the 4-tuple. See `SynCookieClientKey`.
-    client: SynCookieClientKey,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SynCookieValidatedEntry {
-    key: SynCookieValidatedKey,
-    expires_secs: u64,
-    age: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SynCookieValidatedSet {
-    entries: [Option<SynCookieValidatedEntry>; SYN_COOKIE_VALIDATED_CACHE_WAYS],
-}
-
-impl Default for SynCookieValidatedSet {
-    fn default() -> Self {
-        Self {
-            entries: [None; SYN_COOKIE_VALIDATED_CACHE_WAYS],
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct SynCookieValidatedCache {
-    sets: Box<[SynCookieValidatedSet]>,
-    ttl_secs: u64,
-    hash_keys: [u64; 2],
-    len: usize,
-    clock: u64,
-}
-
-impl Default for SynCookieValidatedCache {
-    fn default() -> Self {
-        Self::new(
-            SYN_COOKIE_VALIDATED_CACHE_CAPACITY,
-            SYN_COOKIE_VALIDATED_CACHE_TTL_SECS,
-        )
-    }
-}
-
-impl SynCookieValidatedCache {
-    pub(super) fn new(capacity: usize, ttl_secs: u64) -> Self {
-        let set_count = capacity.div_ceil(SYN_COOKIE_VALIDATED_CACHE_WAYS);
-        Self {
-            sets: vec![SynCookieValidatedSet::default(); set_count].into_boxed_slice(),
-            ttl_secs,
-            hash_keys: [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908],
-            len: 0,
-            clock: 0,
-        }
-    }
-
-    pub(super) fn insert(
-        &mut self,
-        zone_tag: SynCookieZoneTag,
-        profile_gen: u64,
-        client: SynCookieClientKey,
-        now_secs: u64,
-    ) {
-        if self.sets.is_empty() {
-            return;
-        }
-        let key = SynCookieValidatedKey {
-            zone_tag,
-            profile_gen,
-            client,
-        };
-        let set_index = self.set_index(&key);
-        self.clock = self.clock.wrapping_add(1);
-        let set = &mut self.sets[set_index];
-        let new_entry = SynCookieValidatedEntry {
-            key,
-            expires_secs: now_secs.saturating_add(self.ttl_secs),
-            age: self.clock,
-        };
-
-        let mut empty_or_expired = None;
-        let mut oldest_index = 0;
-        let mut oldest_age = u64::MAX;
-
-        for index in 0..SYN_COOKIE_VALIDATED_CACHE_WAYS {
-            match set.entries[index] {
-                Some(entry) if entry.key == key => {
-                    set.entries[index] = Some(new_entry);
-                    return;
-                }
-                Some(entry) if entry.expires_secs <= now_secs => {
-                    empty_or_expired.get_or_insert(index);
-                }
-                Some(entry) => {
-                    if entry.age < oldest_age {
-                        oldest_age = entry.age;
-                        oldest_index = index;
-                    }
-                }
-                None => {
-                    empty_or_expired.get_or_insert(index);
-                }
-            }
-        }
-
-        let replace_index = empty_or_expired.unwrap_or(oldest_index);
-        if set.entries[replace_index].is_none() {
-            self.len += 1;
-        }
-        set.entries[replace_index] = Some(new_entry);
-    }
-
-    /// Is this client currently whitelisted? #9419: this is a PEEK, not a
-    /// take. It was `take_valid` — a hit removed the entry, so a client was
-    /// admitted exactly once per cookie solved. Combined with the
-    /// challenge-and-reset design (the valid ACK is answered with a RST, so
-    /// the client must `connect()` again) that made a second connection
-    /// impossible even from the same 4-tuple, and every subsequent one was
-    /// re-challenged and re-reset. The whitelist is now bounded by its TTL
-    /// (`SYN_COOKIE_VALIDATED_CACHE_TTL_SECS`, one cookie epoch) and by the
-    /// #2446 profile generation, exactly like the eBPF `LRU_HASH` ancestor.
-    /// Renamed rather than edited in place so any caller still assuming
-    /// consume-on-hit fails to compile.
-    ///
-    /// Still `&mut self`: an entry that has aged out is reclaimed on the way
-    /// past, and a matched-but-expired entry is evicted rather than left to
-    /// occupy a way.
-    pub(super) fn contains_valid(
-        &mut self,
-        zone_tag: SynCookieZoneTag,
-        profile_gen: u64,
-        client: SynCookieClientKey,
-        now_secs: u64,
-    ) -> bool {
-        if self.sets.is_empty() {
-            return false;
-        }
-        let key = SynCookieValidatedKey {
-            zone_tag,
-            profile_gen,
-            client,
-        };
-        let set_index = self.set_index(&key);
-        let set = &mut self.sets[set_index];
-        let mut valid = false;
-
-        for index in 0..SYN_COOKIE_VALIDATED_CACHE_WAYS {
-            let Some(entry) = set.entries[index] else {
-                continue;
-            };
-            if entry.key == key {
-                valid = entry.expires_secs > now_secs;
-                if !valid {
-                    // Expired: reclaim the way instead of retaining a dead
-                    // entry that would keep answering "miss".
-                    set.entries[index] = None;
-                    self.len = self.len.saturating_sub(1);
-                }
-                break;
-            }
-            if entry.expires_secs <= now_secs {
-                set.entries[index] = None;
-                self.len = self.len.saturating_sub(1);
-            }
-        }
-
-        valid
-    }
-
-    pub(super) fn set_hash_keys(&mut self, hash_keys: [u64; 2]) {
-        if self.hash_keys != hash_keys {
-            self.hash_keys = hash_keys;
-            self.clear();
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        for set in self.sets.iter_mut() {
-            *set = SynCookieValidatedSet::default();
-        }
-        self.len = 0;
-        self.clock = 0;
-    }
-
-    fn set_index(&self, key: &SynCookieValidatedKey) -> usize {
-        debug_assert!(!self.sets.is_empty());
-        (self.key_hash(key) as usize) % self.sets.len()
-    }
-
-    fn key_hash(&self, key: &SynCookieValidatedKey) -> u64 {
-        let mut sip = SipHash24::new(self.hash_keys[0], self.hash_keys[1]);
-        sip.write_u64(key.zone_tag[0]);
-        sip.write_u64(key.zone_tag[1]);
-        sip.write_u64(key.profile_gen);
-        sip.write_ip(key.client.src_ip);
-        sip.write_ip(key.client.dst_ip);
-        sip.write_u16(key.client.dst_port);
-        sip.finish()
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-
-    #[cfg(test)]
-    pub(super) fn capacity(&self) -> usize {
-        self.sets.len() * SYN_COOKIE_VALIDATED_CACHE_WAYS
-    }
-
-    #[cfg(test)]
-    pub(super) fn debug_set_index(
-        &self,
-        zone_tag: SynCookieZoneTag,
-        profile_gen: u64,
-        client: SynCookieClientKey,
-    ) -> Option<usize> {
-        if self.sets.is_empty() {
-            return None;
-        }
-        Some(self.set_index(&SynCookieValidatedKey {
-            zone_tag,
-            profile_gen,
-            client,
-        }))
     }
 }

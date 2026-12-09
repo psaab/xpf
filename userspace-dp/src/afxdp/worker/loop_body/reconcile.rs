@@ -898,7 +898,11 @@ pub(super) fn adopt_rotated_forwarding(
 
     // Use NEW values for dependent state updates (forwarding-site
     // ordering — old `forwarding` is stale once rotated).
-    screen_state.update_profiles(new_forwarding.screen_profiles.clone());
+    screen_state.set_syn_cookie_cache_publish_epoch(new_forwarding.publish_epoch);
+    screen_state.update_profiles_with_gens(
+        new_forwarding.screen_profiles.clone(),
+        new_forwarding.syn_cookie_profile_gens.as_ref(),
+    );
     // #3082: re-thread the references-missing-profile set on every
     // runtime forwarding-snapshot rotation so a newly-introduced
     // dangling screen reference starts WARNing (and a fixed one stops).

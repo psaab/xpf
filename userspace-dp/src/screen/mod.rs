@@ -178,6 +178,7 @@
 
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod dst_ttl_map;
@@ -188,6 +189,7 @@ mod scan;
 mod stateless;
 mod syn_rate;
 mod syncookie;
+mod syncookie_cache;
 mod unresolved;
 mod zone;
 
@@ -206,19 +208,16 @@ pub(crate) use syncookie::{
     SynCookieAckVerdict, SynCookieChallenge, SynCookieCodec,
     SynCookieClientKey, SynCookieKeyRing, SynCookieTuple,
 };
+pub(crate) use syncookie_cache::{SynCookieProfileGenTracker, SynCookieValidatedCache};
 
-// Test-only re-exports — screen/tests.rs constructs SipHash24 and
-// SynCookieValidatedCache directly in vector / eviction tests and
-// inspects bit-layout constants when validating the cookie codec
-// output. Production builds never see these symbols outside the
-// crypto submodule (they are imported via `use syncookie::...`
-// below for `ScreenState` to use, but not re-exported except under
-// `cfg(test)`).
+// Test-only re-exports — screen/tests.rs constructs SipHash24 directly in
+// vector tests and inspects bit-layout constants when validating the cookie
+// codec output. Production builds never see these symbols outside the
+// crypto submodule.
 #[cfg(test)]
 pub(crate) use syncookie::{
     SYN_COOKIE_EPOCH_MASK, SYN_COOKIE_EPOCH_SHIFT, SYN_COOKIE_ISN_BITS, SYN_COOKIE_LAYOUT_BITS,
     SYN_COOKIE_MSS_MASK, SYN_COOKIE_MSS_SHIFT, SYN_COOKIE_MSS_VALUES, SipHash24,
-    SynCookieValidatedCache,
 };
 
 /// #3343: number of per-screen-reason DROP counters published to the Go
@@ -282,8 +281,6 @@ use syncookie::SYN_COOKIE_ACTIVE_ACK_VALIDATION_RATE_LIMIT_PER_SEC;
 use syncookie::SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC;
 #[cfg(test)]
 use syncookie::SYN_COOKIE_FAILED_ATTEMPT_RATE_LIMIT_PER_SEC;
-#[cfg(not(test))]
-use syncookie::SynCookieValidatedCache;
 use zone::{SynFloodGate, ZoneScreenState};
 
 /// Global screen state: one consolidated per-zone map plus the cross-zone
@@ -297,11 +294,24 @@ pub(crate) struct ScreenState {
     zones: FxHashMap<String, ZoneScreenState>,
     // --- Global SYN-cookie machinery (NOT per-zone) ---
     syn_cookie_codec: Option<SynCookieCodec>,
+    /// #19241: precomputed `cache_hash_keys()` for `syn_cookie_codec` (`Some`
+    /// iff `syn_cookie_codec` is `Some`). Passed to `contains_valid_for_keys` /
+    /// `insert_for_keys` so a lagging worker holding a revoked/rotated key can
+    /// neither poison the new key generation nor bypass `DropCookieUnavailable`,
+    /// without recomputing SipHash on every packet.
+    syn_cookie_cache_hash_keys: Option<[u64; 2]>,
     /// #9173: key bases that derive each rotation period's key; consulted only
     /// while `syn_cookie_codec` (the legacy key) is present, so a cleared key
     /// still fails closed.
     syn_cookie_key_ring: SynCookieKeyRing,
-    syn_cookie_validated: SynCookieValidatedCache,
+    /// #19241: node-shared lock-free validated-client whitelist (shared across
+    /// all workers via `Coordinator`; standalone `ScreenState::new()` allocates
+    /// its own `Arc` instance).
+    syn_cookie_validated: Arc<SynCookieValidatedCache>,
+    /// #19241: coordinator `ForwardingState::publish_epoch` last applied to
+    /// this worker (`0` for standalone `ScreenState::new()`), guarding shared
+    /// cache hash-key updates against lagging workers.
+    syn_cookie_cache_publish_epoch: u64,
     /// #9740: the last profile generation issued (`next_syn_cookie_profile_gen`).
     syn_cookie_profile_gen_clock: u64,
     syn_cookie_last_full_epoch: u64,
@@ -412,12 +422,24 @@ const MISSING_PROFILE_WARN_RATE_LIMIT_PER_SEC: u32 = 1;
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 impl ScreenState {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_shared_syn_cookie_validated(Arc::new(SynCookieValidatedCache::default()))
+    }
+
+    /// #19241: construct a worker's `ScreenState` sharing the coordinator's
+    /// lock-free `SynCookieValidatedCache` so post-RST reconnects RSS-steered
+    /// to another worker hit the whitelist.
+    pub(crate) fn with_shared_syn_cookie_validated(
+        syn_cookie_validated: Arc<SynCookieValidatedCache>,
+    ) -> Self {
         Self {
             zones: FxHashMap::default(),
             syn_cookie_codec: None,
+            syn_cookie_cache_hash_keys: None,
             syn_cookie_key_ring: SynCookieKeyRing::default(),
-            syn_cookie_validated: SynCookieValidatedCache::default(),
+            syn_cookie_validated,
+            syn_cookie_cache_publish_epoch: 0,
             syn_cookie_profile_gen_clock: 0,
             syn_cookie_last_full_epoch: 0,
             syn_cookie_epoch_wall_secs: 0,
@@ -468,7 +490,20 @@ impl ScreenState {
     /// `or_insert` passes — as a single per-zone rebuild, and makes the
     /// "configured limiter always has its sub-state" property hold by
     /// construction rather than by prepopulation discipline.
+    #[cfg(test)]
     pub fn update_profiles(&mut self, profiles: FxHashMap<String, ScreenProfile>) {
+        self.update_profiles_with_gens(profiles, &FxHashMap::default());
+    }
+
+    /// #19241: replace screen profiles using coordinator-stamped per-zone
+    /// SYN-cookie profile generations when provided, so every worker shares
+    /// the exact same `profile_gen` in the shared validated cache even if a
+    /// worker skips intermediate `ArcSwap` forwarding publishes.
+    pub(crate) fn update_profiles_with_gens(
+        &mut self,
+        profiles: FxHashMap<String, ScreenProfile>,
+        authoritative_gens: &FxHashMap<String, u64>,
+    ) {
         let mut old_zones = std::mem::take(&mut self.zones);
         let mut new_zones = FxHashMap::default();
         new_zones.reserve(profiles.len());
@@ -484,21 +519,25 @@ impl ScreenState {
                     // the validated cache, so unrelated edits (teardrop,
                     // port-scan, …) do NOT churn it.
                     let old_sig = Self::syn_cookie_profile_signature(&old.profile);
-                    if old_sig != new_sig {
+                    let prev_gen = old.syn_cookie_profile_gen;
+                    if let Some(&auth_gen) = authoritative_gens.get(&zone).filter(|&&g| g != 0) {
+                        old.syn_cookie_profile_gen = auth_gen;
+                        self.syn_cookie_profile_gen_clock =
+                            self.syn_cookie_profile_gen_clock.max(auth_gen);
+                    } else if old_sig != new_sig {
                         old.syn_cookie_profile_gen = self.next_syn_cookie_profile_gen();
                     }
                     // #12876: the cookie-ACTIVE latch is derived state — a
                     // measurement ("aggregate over attack threshold") made
                     // under the OLD profile's activation slice (`syn_cookie`,
-                    // `syn_flood_threshold`). When that slice changes, the
-                    // latch is stale by construction and must not survive the
-                    // commit: `reconcile_substate` clears it. A still-real
-                    // flood re-latches on the next over-attack SYN (the
-                    // count-all aggregate counter is carried over untouched).
+                    // `syn_flood_threshold`). When that slice changes (or when
+                    // an authoritative gen bump shows an intermediate toggle
+                    // was skipped on ArcSwap), the latch is stale and cleared.
                     let activation_slice_changed = (
                         old.profile.syn_cookie,
                         old.profile.syn_flood_threshold,
-                    ) != (profile.syn_cookie, profile.syn_flood_threshold);
+                    ) != (profile.syn_cookie, profile.syn_flood_threshold)
+                        || (old_sig == new_sig && old.syn_cookie_profile_gen != prev_gen);
                     old.profile = profile;
                     old.reconcile_substate(activation_slice_changed);
                     old
@@ -508,7 +547,13 @@ impl ScreenState {
                     // had, so a client validated before a remove and re-create is
                     // a miss. A per-zone bump from 0 gave each one 1 (#9740).
                     let mut z = ZoneScreenState::from_profile(&zone, profile);
-                    z.syn_cookie_profile_gen = self.next_syn_cookie_profile_gen();
+                    if let Some(&auth_gen) = authoritative_gens.get(&zone).filter(|&&g| g != 0) {
+                        z.syn_cookie_profile_gen = auth_gen;
+                        self.syn_cookie_profile_gen_clock =
+                            self.syn_cookie_profile_gen_clock.max(auth_gen);
+                    } else {
+                        z.syn_cookie_profile_gen = self.next_syn_cookie_profile_gen();
+                    }
                     z
                 }
             };
@@ -627,7 +672,7 @@ impl ScreenState {
     /// (generation bump, a re-challenge on the next over-attack SYN) is the
     /// fail-closed direction; the symmetric churn on a LOOSENING edit is
     /// accepted because the signature is not directional.
-    fn syn_cookie_profile_signature(profile: &ScreenProfile) -> (bool, u32, u32) {
+    pub(crate) fn syn_cookie_profile_signature(profile: &ScreenProfile) -> (bool, u32, u32) {
         (
             profile.syn_cookie,
             profile.syn_flood_threshold,
@@ -649,6 +694,28 @@ impl ScreenState {
         self.zones.get(zone).map_or(0, |z| z.syn_cookie_profile_gen)
     }
 
+    /// #19241: stamp the forwarding publish epoch before calling
+    /// `update_syn_cookie_keys` so lagging workers cannot regress shared cache
+    /// hash keys or clear entries validated under a newer coordinator publish.
+    pub(crate) fn set_syn_cookie_cache_publish_epoch(&mut self, publish_epoch: u64) {
+        self.syn_cookie_cache_publish_epoch = publish_epoch;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn syn_cookie_validated_cache(&self) -> &Arc<SynCookieValidatedCache> {
+        &self.syn_cookie_validated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn syn_cookie_profile_gen_for_test(&self, zone: &str) -> u64 {
+        self.syn_cookie_profile_gen(zone)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn syn_cookie_cache_publish_epoch_for_test(&self) -> u64 {
+        self.syn_cookie_cache_publish_epoch
+    }
+
     /// Publish the cluster-wide SYN-cookie master key into this worker's screen
     /// state. Production snapshots derive this key from committed config and
     /// the cookie epoch is based on Unix wall-clock seconds, so HA peers use
@@ -657,18 +724,23 @@ impl ScreenState {
     pub fn update_syn_cookie_master_key(&mut self, master_key: Option<[u8; 16]>) {
         if let Some(master_key) = master_key {
             let codec = SynCookieCodec::new(master_key);
+            let hash_keys = codec.cache_hash_keys();
             self.syn_cookie_validated
-                .set_hash_keys(codec.cache_hash_keys());
+                .sync_hash_keys_for_epoch(self.syn_cookie_cache_publish_epoch, Some(hash_keys));
             self.syn_cookie_codec = Some(codec);
+            self.syn_cookie_cache_hash_keys = Some(hash_keys);
         } else {
             self.syn_cookie_codec = None;
-            self.syn_cookie_validated.clear();
+            self.syn_cookie_cache_hash_keys = None;
+            self.syn_cookie_validated
+                .sync_hash_keys_for_epoch(self.syn_cookie_cache_publish_epoch, None);
         }
     }
 
     /// #9173: install the legacy key and the key ring (its bases) together, as
     /// every snapshot delivery does. Only the legacy key sets the validated-client
-    /// cache hash keys, and `set_hash_keys` clears the cache only when they change.
+    /// cache hash keys, and `sync_hash_keys_for_epoch` clears the cache only when
+    /// they change.
     /// A snapshot newly built in a later period carries that period's key and so
     /// clears it; a republish of the last snapshot keeps its key, and rotation
     /// between snapshots (`SynCookieKeyRing::refresh`) is local, so neither does.
@@ -1056,13 +1128,20 @@ impl ScreenState {
                 // could never match it.
                 let profile_gen = zstate.syn_cookie_profile_gen;
                 let zone_tag = zstate.syn_cookie_zone_tag;
+                let codec_available = self.syn_cookie_codec.is_some();
                 let syn_cookie_validated = syn_cookie
-                    && self.syn_cookie_validated.contains_valid(
-                        zone_tag,
-                        profile_gen,
-                        SynCookieClientKey::from_packet(pkt),
-                        now_secs,
-                    );
+                    && codec_available
+                    && self
+                        .syn_cookie_cache_hash_keys
+                        .is_some_and(|expected_keys| {
+                            self.syn_cookie_validated.contains_valid_for_keys(
+                                expected_keys,
+                                zone_tag,
+                                profile_gen,
+                                SynCookieClientKey::from_packet(pkt),
+                                now_secs,
+                            )
+                        });
                 // PHASE 1: every initial SYN charges the aggregate and
                 // per-destination gate. `validated_client` tells the gate to
                 // skip only the source-scoped limiter and to preserve the
@@ -1074,7 +1153,6 @@ impl ScreenState {
                 // whole-`self` applications (diagnostic counters,
                 // `syn_alarm_pending`, the `current_syn_cookie_full_epoch`
                 // mint path) are then borrow-trivial.
-                let codec_available = self.syn_cookie_codec.is_some();
                 match zstate.syn_flood_gate(
                     pkt,
                     now_ns,
@@ -1597,12 +1675,15 @@ impl ScreenState {
             // defeating #13700. SipHash validation runs first; only
             // failures below consume any budget.
             let profile_gen = self.syn_cookie_profile_gen(zone);
-            self.syn_cookie_validated.insert(
-                zone_tag,
-                profile_gen,
-                SynCookieClientKey::from_packet(pkt),
-                now_secs,
-            );
+            if let Some(expected_keys) = self.syn_cookie_cache_hash_keys {
+                self.syn_cookie_validated.insert_for_keys(
+                    expected_keys,
+                    zone_tag,
+                    profile_gen,
+                    SynCookieClientKey::from_packet(pkt),
+                    now_secs,
+                );
+            }
             SynCookieAckVerdict::Validated
         } else if locally_active {
             // #13952/#14324: failed MACs charge the per-(src,dst,dport)
@@ -1778,3 +1859,6 @@ mod tests_16007_tiny_frag;
 #[cfg(test)]
 #[path = "tests_19242_syn_flood_gate.rs"]
 mod tests_19242_syn_flood_gate;
+#[cfg(test)]
+#[path = "tests_19241_syncookie_shared_whitelist.rs"]
+mod tests_19241_syncookie_shared_whitelist;
