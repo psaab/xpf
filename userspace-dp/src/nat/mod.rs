@@ -290,6 +290,10 @@ mod tests_reenter_17033;
 #[cfg(test)]
 #[path = "tests_cross_alloc_deadlock_19244.rs"]
 mod tests_cross_alloc_deadlock_19244;
+// #19314: live carry-successor propagation across pool-edit generations.
+#[cfg(test)]
+#[path = "tests_pool_edit_carry_race_19314.rs"]
+mod tests_pool_edit_carry_race_19314;
 
 const NAT_SCOPE_TIER_INTERFACE: u8 = 0;
 const NAT_SCOPE_TIER_ZONE: u8 = 1;

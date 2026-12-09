@@ -839,29 +839,27 @@ fn carry_renamed_pool_reservations(
         if live_pool_names.contains(&prev_key.pool_name) {
             continue;
         }
-        if prev.live_flow_count() == 0 {
-            // Clear fences protect delayed HA records independently of live
-            // tuple reservations. A clear can leave no live flows at all, so
-            // retain its batch/per-key fence even though there is no tuple to
-            // re-seed.
-            allocator.carry_persistent_nat_clear_fences_from(prev, now_ns);
-            continue;
-        }
+        // #19314: always run `reseed_retained_from` even when `prev` has 0
+        // live flows at snapshot time so clear fences AND the live carry link
+        // are installed atomically under `prev.live` (catching window mints on
+        // `prev` before workers adopt the renamed pool).
         let map: FxHashMap<usize, usize> = (0..total).map(|i| (i, i)).collect();
         let outcome = allocator.reseed_retained_from(prev, &map, now_ns);
         // #7560 residual: see lease_note_7560.rs "THE RENAME SITE".
         report_dropped_leases(&key.pool_name, &outcome);
-        eprintln!(
-            "xpf-dp: source-nat pool {:?} appears to be pool {:?} renamed (same addresses and \
-             port range): carried {} live translation(s) across the rename; {} refused \
-             (another pool already owns the identity), {} out of range, {} address-only (#7560)",
-            key.pool_name,
-            prev_key.pool_name,
-            outcome.reseeded,
-            outcome.refused,
-            outcome.skipped_out_of_range,
-            outcome.skipped_address_only,
-        );
+        if outcome.reseeded > 0 || outcome.needs_report() {
+            eprintln!(
+                "xpf-dp: source-nat pool {:?} appears to be pool {:?} renamed (same addresses and \
+                 port range): carried {} live translation(s) across the rename; {} refused \
+                 (another pool already owns the identity), {} out of range, {} address-only (#7560)",
+                key.pool_name,
+                prev_key.pool_name,
+                outcome.reseeded,
+                outcome.refused,
+                outcome.skipped_out_of_range,
+                outcome.skipped_address_only,
+            );
+        }
     }
 }
 

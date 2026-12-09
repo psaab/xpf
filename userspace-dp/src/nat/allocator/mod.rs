@@ -134,6 +134,7 @@
 // occupancy.rs (plus 0 in deterministic.rs), enumerated there and
 // verified at the split commit by the verifier above.
 
+mod carry_link;
 mod deterministic;
 mod flows;
 mod lease_table;
@@ -1347,6 +1348,10 @@ pub(super) struct PortAllocatorLiveState {
     /// #11496: idle address-only leases remain reverse-identity owners between
     /// flow releases and expiry, so peer import checks need their own index.
     persistent_address_only_owner_counts: FxHashMap<PersistentAddressOnlyOwnerKey, u32>,
+    /// #19314: live carry successors seeded from this allocator via
+    /// `reseed_retained_from` / `reseed_retained_deterministic_v6_from`.
+    /// Stored as `Weak` targets so old/new allocators never form `Arc` cycles.
+    carry_targets: Vec<carry_link::CarryTarget>,
     gc_counter: u32,
 }
 
@@ -2114,6 +2119,9 @@ struct PortAllocatorShared {
     /// probe advanced past a peer-owned port into exhaustion. Reset at
     /// the start of every allocate_translation*_inner call.
     probe_excluded_hit: std::sync::atomic::AtomicBool,
+    /// #19314: fast-path hint set (`Release`) when `live.carry_targets` is
+    /// non-empty, cleared when all carry targets are pruned dead.
+    has_carry_targets: std::sync::atomic::AtomicBool,
     allocations_total: AtomicU64,
     reuses_total: AtomicU64,
     exhaustion_total: AtomicU64,
@@ -2195,9 +2203,17 @@ pub(super) struct CapturedLiveGuard<'a> {
     previous_snapshot: Option<SourceNatReservationSnapshot>,
 }
 
-impl CapturedLiveGuard<'_> {
+impl<'a> CapturedLiveGuard<'a> {
     fn previous_snapshot(&self) -> Option<SourceNatReservationSnapshot> {
         self.previous_snapshot.clone()
+    }
+
+    /// #19314: drop the flow shard guard while keeping `live` write-locked so
+    /// carry-target propagation strictly obeys `prev.live -> next.live -> shard`.
+    fn into_live(self) -> RwLockWriteGuard<'a, PortAllocatorLiveState> {
+        let Self { live, shard, .. } = self;
+        drop(shard);
+        live
     }
 }
 
@@ -2227,6 +2243,7 @@ impl Default for PortAllocator {
                 flows: flows::LiveFlowMap::new(),
                 live: RwLock::new(PortAllocatorLiveState::default()),
                 probe_excluded_hit: std::sync::atomic::AtomicBool::new(false),
+                has_carry_targets: std::sync::atomic::AtomicBool::new(false),
                 allocations_total: AtomicU64::new(0),
                 reuses_total: AtomicU64::new(0),
                 exhaustion_total: AtomicU64::new(0),
@@ -2370,6 +2387,7 @@ impl PortAllocator {
                 flows: flows::LiveFlowMap::new(),
                 live: RwLock::new(PortAllocatorLiveState::new(num_addresses)),
                 probe_excluded_hit: std::sync::atomic::AtomicBool::new(false),
+                has_carry_targets: std::sync::atomic::AtomicBool::new(false),
                 allocations_total: AtomicU64::new(0),
                 reuses_total: AtomicU64::new(0),
                 exhaustion_total: AtomicU64::new(0),
@@ -3200,7 +3218,7 @@ impl PortAllocator {
                 .collect();
             let mut count = 0;
             let mut freed = Vec::new();
-            for (key, lease) in leases {
+            for &(key, lease) in &leases {
                 let newly_revoked = !lease.revoked;
                 if newly_revoked {
                     count += 1;
@@ -3228,6 +3246,11 @@ impl PortAllocator {
                     }
                 }
             }
+            if !live.carry_targets.is_empty() {
+                let cleared_keys: Vec<PersistentSourceKey> =
+                    leases.iter().map(|(key, _)| *key).collect();
+                self.propagate_carry_clear_persistent_leases_locked(&mut live, &cleared_keys, now_ns);
+            }
             (count, freed)
         };
         for (addr_index, port) in freed {
@@ -3240,6 +3263,62 @@ impl PortAllocator {
             self.free_translated_port_at(addr_index, port, now_ns);
         }
         count
+    }
+
+    /// #19314: apply a carry-propagated persistent-NAT clear from `prev_live`:
+    /// carry replay fences AND revoke/retire matching `cleared_keys` leases in
+    /// `self` (without touching unrelated leases from another merged pool),
+    /// then recurse into `self`'s own carry targets.
+    pub(super) fn apply_carry_clear_persistent_leases(
+        &self,
+        prev_live: &PortAllocatorLiveState,
+        cleared_keys: &[PersistentSourceKey],
+        now_ns: u64,
+    ) {
+        self.carry_persistent_nat_clear_fences_locked(prev_live, now_ns);
+        if cleared_keys.is_empty() {
+            return;
+        }
+        let replay_until_ns = now_ns.saturating_add(PERSISTENT_NAT_CLEAR_REPLAY_HORIZON_NS);
+        let freed = {
+            let mut live = self.lock_live();
+            let mut freed = Vec::new();
+            for &key in cleared_keys {
+                let Some(lease) = live.persistent_by_source.get(&key).copied() else {
+                    continue;
+                };
+                let revoked_until_ns = if lease.active_flows == 0 && lease.inbound_flows == 0 {
+                    replay_until_ns
+                } else {
+                    ACTIVE_PERSISTENT_NAT_CLEAR_TOMBSTONE_NS
+                };
+                live.revoked_persistent
+                    .entry(key)
+                    .and_modify(|old| *old = (*old).max(revoked_until_ns))
+                    .or_insert(revoked_until_ns);
+                if lease.active_flows != 0 || lease.inbound_flows != 0 {
+                    if !lease.revoked {
+                        live.remove_persistent_address_only_owner(key, lease);
+                        if let Some(stored_lease) = live.persistent_by_source.get_mut(&key) {
+                            stored_lease.revoked = true;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(retired) = lease_table::retire_idle_lease_locked(&mut live, &key) {
+                    if let Some(port) = retired.freed_port {
+                        freed.push(port);
+                    }
+                }
+            }
+            if !live.carry_targets.is_empty() {
+                self.propagate_carry_clear_persistent_leases_locked(&mut live, cleared_keys, now_ns);
+            }
+            freed
+        };
+        for (addr_index, port) in freed {
+            self.free_translated_port_at(addr_index, port, now_ns);
+        }
     }
 
     /// #6751: live ownership records held by this allocator.
@@ -4115,7 +4194,7 @@ impl PortAllocator {
                 let Some(occ) = self.shared.occupancy.get(abs) else {
                     continue;
                 };
-                let mut rejected_ports = Vec::new();
+                let mut rejected_ports: FxHashSet<u16> = FxHashSet::default();
                 // FOLD (#16350 fold-2/3): excluded + rejected candidates
                 // advance the probe key (pat_key ^ attempt), never retry
                 // the same keyed port, and never enter the bitmap claim.
@@ -4139,30 +4218,14 @@ impl PortAllocator {
                         now_ns,
                     );
                     let Some(port) = claim else {
-                        for rejected_port in rejected_ports.drain(..) {
-                            self.free_unpublished_translated_port(abs, rejected_port);
-                        }
+                        self.free_unpublished_ports(abs, None, &mut rejected_ports);
                         break;
                     };
                     let translated = TranslatedTuple {
                         ip: family_addresses.ip_at(rel),
                         port,
                     };
-                    // #4676: run the amortized expiry GC OFF the insert critical
-                    // section — chunked, the alloc mutex released between batches,
-                    // reclaimed ports freed lock-free. GC touches only the
-                    // persistent-lease maps + occupancy while the insert CS below
-                    // touches only `live_by_flow`, so the two are disjoint and the
-                    // insert CS stays genuinely tiny (the port is already claimed on
-                    // the lock-free bitmap, so GC here is opportunistic cleanup, not
-                    // load-bearing for this allocation).
                     self.gc_expired_chunked(now_ns, ALLOCATION_GC_BUDGET);
-                    // #15956 fold: try the `live` write guard before its flow
-                    // shard, then hold both in live->shard order across the
-                    // ownership check, exact cap, insert, and PAT-owner update.
-                    // A contended try-write releases this claim and falls back
-                    // to the serialized path; the try itself is nonblocking,
-                    // but the shard mutex and serialized fallback may wait.
                     self.shared
                         .live_write_lock_acquisitions
                         .fetch_add(1, Ordering::Relaxed);
@@ -4173,10 +4236,7 @@ impl PortAllocator {
                             self.shared
                                 .live_write_lock_contended
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.free_unpublished_translated_port(abs, port);
-                            for rejected_port in rejected_ports.drain(..) {
-                                self.free_unpublished_translated_port(abs, rejected_port);
-                            }
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
                             break 'addresses;
                         }
                     };
@@ -4184,70 +4244,110 @@ impl PortAllocator {
                     if let Some(slot) = __shard.map.get_mut(&flow) {
                         // Record this worker as a holder before giving back
                         // the candidate it claimed (#17033 helper).
+                        let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                         let existing =
                             self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                        let alloc_copy = *slot;
                         drop(__shard);
-                        drop(live);
-                        self.free_unpublished_translated_port(abs, port);
-                        for rejected_port in rejected_ports.drain(..) {
-                            self.free_unpublished_translated_port(abs, rejected_port);
+                        if was_absent && !live.carry_targets.is_empty() {
+                            self.propagate_carry_reserve_best_effort_locked(
+                                &mut live,
+                                flow,
+                                alloc_copy,
+                                holder,
+                                now_ns,
+                            );
                         }
+                        drop(live);
+                        self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
                         return Ok(existing);
                     }
                     // Exact remote endpoint remains part of the reverse identity.
                     if live.address_only_owns_wire_identity(&flow, translated) {
                         drop(__shard);
                         drop(live);
-                        // The colliding port is unavailable to this reverse
-                        // identity, but another PAT port on the same address may
-                        // still be free. Keep it claimed while probing so the
-                        // reuse ring cannot return it to this loop.
-                        rejected_ports.push(port);
+                        rejected_ports.insert(port);
                         continue 'ports;
                     }
-                    // Exact cap (F4) + insert, atomically under the held
-                    // shard: count is bumped only on actual insert under
-                    // a shard write lock, so this can never overshoot.
-                    if !self.shared.flows.try_insert_in_shard(
-                        &mut __shard,
-                        flow,
-                        LiveAllocation {
-                            translated,
-                            persistent_key: None,
-                            addr_index: abs,
-                            deterministic: false,
-                            address_only: false,
-                            // #6522: the ALLOCATING worker's holder bit. A locally-born session is
-                            // replicated to every SIBLING worker (`replicate_session_upsert` fans a
-                            // `WorkerLocalImport` entry to `peer_worker_commands`, which EXCLUDES
-                            // this worker) and each sibling reserves against this same record, so
-                            // without this bit the mask holds every worker EXCEPT the one actually
-                            // forwarding — and the last sibling replica to age-reap frees a
-                            // `(pool_addr, port)` still in use. Recording the owner here makes the
-                            // mask complete, so the port survives until the owner itself releases.
-                            promotion_timeout_ns: None,
-                            holders: holder.bit(),
-                        },
-                        self.shared.max_tracked_flows,
-                    ) {
-                        self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                    let new_alloc = LiveAllocation {
+                        translated,
+                        persistent_key: None,
+                        addr_index: abs,
+                        deterministic: false,
+                        address_only: false,
+                        promotion_timeout_ns: None,
+                        holders: holder.bit(),
+                    };
+                    if !live.carry_targets.is_empty() {
+                        // #19314: during a live pool-edit carry window, reserve
+                        // strictly in carry successors (dropping our shard
+                        // first to preserve `prev.live -> next.live -> shard`)
+                        // so mixed-generation workers cannot double-allocate
+                        // the same port.
+                        if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
+                            self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                            drop(__shard);
+                            drop(live);
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                            return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                        }
+                        drop(__shard);
+                        if let Err(kind) = self.try_propagate_carry_mint_locked(
+                            &mut live,
+                            flow,
+                            new_alloc,
+                            holder,
+                            None,
+                            now_ns,
+                        ) {
+                            self.shared.flows.unadmit_one();
+                            drop(live);
+                            match kind {
+                                carry_link::CarryContention::Retryable => {
+                                    rejected_ports.insert(port);
+                                    continue 'ports;
+                                }
+                                carry_link::CarryContention::Terminal => {
+                                    self.free_unpublished_ports(
+                                        abs,
+                                        Some(port),
+                                        &mut rejected_ports,
+                                    );
+                                    break 'ports;
+                                }
+                            }
+                        }
+                        let mut __shard = self.shared.flows.get_mut_shard(&flow);
+                        self.shared
+                            .flows
+                            .insert_admitted_in_shard(&mut __shard, flow, new_alloc);
+                        live.record_pat_owner(&flow, translated);
                         drop(__shard);
                         drop(live);
-                        self.free_unpublished_translated_port(abs, port);
-                        for rejected_port in rejected_ports.drain(..) {
-                            self.free_unpublished_translated_port(abs, rejected_port);
+                    } else {
+                        // Exact cap (F4) + insert, atomically under the held
+                        // shard: count is bumped only on actual insert under
+                        // a shard write lock, so this can never overshoot.
+                        if !self.shared.flows.try_insert_in_shard(
+                            &mut __shard,
+                            flow,
+                            new_alloc,
+                            self.shared.max_tracked_flows,
+                        ) {
+                            self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                            drop(__shard);
+                            drop(live);
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                            return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                         }
-                        return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                        live.record_pat_owner(&flow, translated);
+                        drop(__shard);
+                        drop(live);
                     }
-                    live.record_pat_owner(&flow, translated);
-                    drop(__shard);
-                    drop(live);
                     self.shared
                         .allocations_total
                         .fetch_add(1, Ordering::Relaxed);
-                    for rejected_port in rejected_ports.drain(..) {
-                        self.free_unpublished_translated_port(abs, rejected_port);
-                    }
+                    self.free_unpublished_ports(abs, None, &mut rejected_ports);
                     return Ok(translated);
                 }
             }
@@ -4337,12 +4437,12 @@ impl PortAllocator {
         &self,
         abs: usize,
         candidate: Option<u16>,
-        rejected_ports: &mut Vec<u16>,
+        rejected_ports: &mut FxHashSet<u16>,
     ) {
         if let Some(port) = candidate {
             self.free_unpublished_translated_port(abs, port);
         }
-        for rejected_port in rejected_ports.drain(..) {
+        for rejected_port in rejected_ports.drain() {
             self.free_unpublished_translated_port(abs, rejected_port);
         }
     }
@@ -4392,15 +4492,22 @@ impl PortAllocator {
         // its way here (bitmap full / persistent) must be answered
         // without the `live` write lock at all; only a genuine
         // miss proceeds to the lease-coupled section below.
-        {
+        // #19314: double-check `has_carry_targets` after acquiring `__shard`.
+        // `reseed_retained_*` stores `has_carry_targets = true` (`Release`)
+        // BEFORE `prev.shared.flows.entries()` locks/unlocks every shard, so
+        // any shard lock taken after `entries()` read that shard is guaranteed
+        // to observe `true`, drop `__shard`, and serialize through `self.live`.
+        if !self.shared.has_carry_targets.load(Ordering::Acquire) {
             let mut __shard = self.shared.flows.get_mut_shard(&flow);
-            if let Some(slot) = __shard.map.get_mut(&flow) {
-                let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
-                return Ok(existing);
-            }
-            if !persistent_nat && self.shared.flows.len() >= self.shared.max_tracked_flows {
-                self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-                return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+            if !self.shared.has_carry_targets.load(Ordering::Acquire) {
+                if let Some(slot) = __shard.map.get_mut(&flow) {
+                    let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                    return Ok(existing);
+                }
+                if !persistent_nat && self.shared.flows.len() >= self.shared.max_tracked_flows {
+                    self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                }
             }
         }
         let address_attempts = if address_persistent { 1 } else { family_len };
@@ -4487,7 +4594,19 @@ impl PortAllocator {
 
             let mut __shard = self.shared.flows.get_mut_shard(&flow);
             if let Some(slot) = __shard.map.get_mut(&flow) {
+                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                let alloc_copy = *slot;
+                drop(__shard);
+                if was_absent && !live.carry_targets.is_empty() {
+                    self.propagate_carry_reserve_best_effort_locked(
+                        &mut live,
+                        flow,
+                        alloc_copy,
+                        holder,
+                        now_ns,
+                    );
+                }
                 return Ok(existing);
             }
             if let Some(key) = persistent_key {
@@ -4517,15 +4636,70 @@ impl PortAllocator {
                         holder,
                     ) {
                         LeaseReuse::Reused(translated) => {
-                            live.record_persistent_permission_with_zones(
-                                key,
-                                persistent_nat_permit,
-                                flow,
-                                egress_scope,
-                                mint_from_zone,
-                                persistent_permit_epoch,
-                            );
-                            return Ok(translated);
+                            let alloc_copy = __shard.map.get(&flow).copied();
+                            if !live.carry_targets.is_empty() {
+                                drop(__shard);
+                                if let Some(alloc_copy) = alloc_copy {
+                                    let pinfo = carry_link::resolve_carry_persistent_info(
+                                        &live, alloc_copy,
+                                    );
+                                    if let Err(kind) = self.try_propagate_carry_mint_locked(
+                                        &mut live, flow, alloc_copy, holder, pinfo, now_ns,
+                                    ) {
+                                        self.rollback_flow_matching_mode_locked(
+                                            &mut live,
+                                            flow,
+                                            translated,
+                                            Some(false),
+                                            now_ns,
+                                            holder,
+                                            false,
+                                        );
+                                        match kind {
+                                            carry_link::CarryContention::Terminal => {
+                                                self.shared
+                                                    .exhaustion_total
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                                            }
+                                            carry_link::CarryContention::Retryable => {
+                                                __shard = self.shared.flows.get_mut_shard(&flow);
+                                                persistent_key = None;
+                                            }
+                                        }
+                                    } else {
+                                        live.record_persistent_permission_with_zones(
+                                            key,
+                                            persistent_nat_permit,
+                                            flow,
+                                            egress_scope,
+                                            mint_from_zone,
+                                            persistent_permit_epoch,
+                                        );
+                                        return Ok(translated);
+                                    }
+                                } else {
+                                    live.record_persistent_permission_with_zones(
+                                        key,
+                                        persistent_nat_permit,
+                                        flow,
+                                        egress_scope,
+                                        mint_from_zone,
+                                        persistent_permit_epoch,
+                                    );
+                                    return Ok(translated);
+                                }
+                            } else {
+                                live.record_persistent_permission_with_zones(
+                                    key,
+                                    persistent_nat_permit,
+                                    flow,
+                                    egress_scope,
+                                    mint_from_zone,
+                                    persistent_permit_epoch,
+                                );
+                                return Ok(translated);
+                            }
                         }
                         LeaseReuse::NoLease => {
                             self.shared.flows.unadmit_one();
@@ -4568,7 +4742,7 @@ impl PortAllocator {
                     continue;
                 }
                 let translated_ip = family_addresses.ip_at(rel);
-                let mut rejected_ports = Vec::new();
+                let mut rejected_ports: FxHashSet<u16> = FxHashSet::default();
                 let mut claim_attempt: u64 = 0;
                 'ports: loop {
                     let attempt = claim_attempt;
@@ -4600,7 +4774,7 @@ impl PortAllocator {
                         port,
                     };
                     if live.address_only_owns_wire_identity(&flow, translated) {
-                        rejected_ports.push(port);
+                        rejected_ports.insert(port);
                         continue 'ports;
                     }
                     if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
@@ -4609,6 +4783,52 @@ impl PortAllocator {
                         self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
                         self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                         return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                    }
+                    if !live.carry_targets.is_empty() {
+                        drop(__shard);
+                        let pinfo = persistent_key.map(|key| carry_link::CarryPersistentInfo {
+                            key,
+                            timeout_ns: bounded_persistent_nat_timeout_ns(
+                                persistent_nat_timeout_ns,
+                            ),
+                            deterministic: false,
+                            imported: false,
+                        });
+                        let candidate_alloc = LiveAllocation {
+                            translated,
+                            persistent_key,
+                            addr_index: abs,
+                            deterministic: false,
+                            address_only: false,
+                            promotion_timeout_ns: None,
+                            holders: holder.bit(),
+                        };
+                        if let Err(kind) = self.try_propagate_carry_mint_locked(
+                            &mut live,
+                            flow,
+                            candidate_alloc,
+                            holder,
+                            pinfo,
+                            now_ns,
+                        ) {
+                            self.shared.flows.unadmit_one();
+                            __shard = self.shared.flows.get_mut_shard(&flow);
+                            match kind {
+                                carry_link::CarryContention::Retryable => {
+                                    rejected_ports.insert(port);
+                                    continue 'ports;
+                                }
+                                carry_link::CarryContention::Terminal => {
+                                    self.free_unpublished_ports(
+                                        abs,
+                                        Some(port),
+                                        &mut rejected_ports,
+                                    );
+                                    break 'ports;
+                                }
+                            }
+                        }
+                        __shard = self.shared.flows.get_mut_shard(&flow);
                     }
                     commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                     drop(__shard);
@@ -4629,7 +4849,19 @@ impl PortAllocator {
 
             let mut __shard = self.shared.flows.get_mut_shard(&flow);
             if let Some(slot) = __shard.map.get_mut(&flow) {
+                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                let alloc_copy = *slot;
+                drop(__shard);
+                if was_absent && !live.carry_targets.is_empty() {
+                    self.propagate_carry_reserve_best_effort_locked(
+                        &mut live,
+                        flow,
+                        alloc_copy,
+                        holder,
+                        now_ns,
+                    );
+                }
                 return Ok(existing);
             }
             if let Some(key) = persistent_key {
@@ -4662,15 +4894,69 @@ impl PortAllocator {
                         holder,
                     ) {
                         LeaseReuse::Reused(translated) => {
-                            live.record_persistent_permission_with_zones(
-                                key,
-                                persistent_nat_permit,
-                                flow,
-                                egress_scope,
-                                mint_from_zone,
-                                persistent_permit_epoch,
-                            );
-                            return Ok(translated);
+                            let alloc_copy = __shard.map.get(&flow).copied();
+                            if !live.carry_targets.is_empty() {
+                                drop(__shard);
+                                if let Some(alloc_copy) = alloc_copy {
+                                    let pinfo = carry_link::resolve_carry_persistent_info(
+                                        &live, alloc_copy,
+                                    );
+                                    if let Err(kind) = self.try_propagate_carry_mint_locked(
+                                        &mut live, flow, alloc_copy, holder, pinfo, now_ns,
+                                    ) {
+                                        self.rollback_flow_matching_mode_locked(
+                                            &mut live,
+                                            flow,
+                                            translated,
+                                            Some(false),
+                                            now_ns,
+                                            holder,
+                                            false,
+                                        );
+                                        match kind {
+                                            carry_link::CarryContention::Terminal => {
+                                                self.shared
+                                                    .exhaustion_total
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                                            }
+                                            carry_link::CarryContention::Retryable => {
+                                                persistent_key = None;
+                                            }
+                                        }
+                                    } else {
+                                        live.record_persistent_permission_with_zones(
+                                            key,
+                                            persistent_nat_permit,
+                                            flow,
+                                            egress_scope,
+                                            mint_from_zone,
+                                            persistent_permit_epoch,
+                                        );
+                                        return Ok(translated);
+                                    }
+                                } else {
+                                    live.record_persistent_permission_with_zones(
+                                        key,
+                                        persistent_nat_permit,
+                                        flow,
+                                        egress_scope,
+                                        mint_from_zone,
+                                        persistent_permit_epoch,
+                                    );
+                                    return Ok(translated);
+                                }
+                            } else {
+                                live.record_persistent_permission_with_zones(
+                                    key,
+                                    persistent_nat_permit,
+                                    flow,
+                                    egress_scope,
+                                    mint_from_zone,
+                                    persistent_permit_epoch,
+                                );
+                                return Ok(translated);
+                            }
                         }
                         LeaseReuse::NoLease => {
                             self.shared.flows.unadmit_one();
@@ -4719,7 +5005,7 @@ impl PortAllocator {
                 continue;
             }
             let translated_ip = family_addresses.ip_at(rel);
-            let mut rejected_ports = Vec::new();
+            let mut rejected_ports: FxHashSet<u16> = FxHashSet::default();
             let mut claim_attempt: u64 = 0;
             'ports: loop {
                 let attempt = claim_attempt;
@@ -4768,8 +5054,19 @@ impl PortAllocator {
                 // Re-check idempotent re-entry if another worker installed `flow`
                 // while we probed unlocked.
                 if let Some(slot) = __shard.map.get_mut(&flow) {
+                    let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                     let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                    let alloc_copy = *slot;
                     drop(__shard);
+                    if was_absent && !live.carry_targets.is_empty() {
+                        self.propagate_carry_reserve_best_effort_locked(
+                            &mut live,
+                            flow,
+                            alloc_copy,
+                            holder,
+                            now_ns,
+                        );
+                    }
                     drop(live);
                     self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
                     return Ok(existing);
@@ -4808,18 +5105,96 @@ impl PortAllocator {
                             holder,
                         ) {
                             LeaseReuse::Reused(existing) => {
-                                live.record_persistent_permission_with_zones(
-                                    key,
-                                    persistent_nat_permit,
-                                    flow,
-                                    egress_scope,
-                                    mint_from_zone,
-                                    persistent_permit_epoch,
-                                );
-                                drop(__shard);
-                                drop(live);
-                                self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
-                                return Ok(existing);
+                                let alloc_copy = __shard.map.get(&flow).copied();
+                                if !live.carry_targets.is_empty() {
+                                    drop(__shard);
+                                    if let Some(alloc_copy) = alloc_copy {
+                                        let pinfo = carry_link::resolve_carry_persistent_info(
+                                            &live, alloc_copy,
+                                        );
+                                        if let Err(kind) = self.try_propagate_carry_mint_locked(
+                                            &mut live, flow, alloc_copy, holder, pinfo, now_ns,
+                                        ) {
+                                            self.rollback_flow_matching_mode_locked(
+                                                &mut live,
+                                                flow,
+                                                existing,
+                                                Some(false),
+                                                now_ns,
+                                                holder,
+                                                false,
+                                            );
+                                            match kind {
+                                                carry_link::CarryContention::Terminal => {
+                                                    drop(live);
+                                                    self.free_unpublished_ports(
+                                                        abs,
+                                                        Some(port),
+                                                        &mut rejected_ports,
+                                                    );
+                                                    self.shared
+                                                        .exhaustion_total
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                                                }
+                                                carry_link::CarryContention::Retryable => {
+                                                    __shard =
+                                                        self.shared.flows.get_mut_shard(&flow);
+                                                    persistent_key = None;
+                                                }
+                                            }
+                                        } else {
+                                            live.record_persistent_permission_with_zones(
+                                                key,
+                                                persistent_nat_permit,
+                                                flow,
+                                                egress_scope,
+                                                mint_from_zone,
+                                                persistent_permit_epoch,
+                                            );
+                                            drop(live);
+                                            self.free_unpublished_ports(
+                                                abs,
+                                                Some(port),
+                                                &mut rejected_ports,
+                                            );
+                                            return Ok(existing);
+                                        }
+                                    } else {
+                                        live.record_persistent_permission_with_zones(
+                                            key,
+                                            persistent_nat_permit,
+                                            flow,
+                                            egress_scope,
+                                            mint_from_zone,
+                                            persistent_permit_epoch,
+                                        );
+                                        drop(live);
+                                        self.free_unpublished_ports(
+                                            abs,
+                                            Some(port),
+                                            &mut rejected_ports,
+                                        );
+                                        return Ok(existing);
+                                    }
+                                } else {
+                                    live.record_persistent_permission_with_zones(
+                                        key,
+                                        persistent_nat_permit,
+                                        flow,
+                                        egress_scope,
+                                        mint_from_zone,
+                                        persistent_permit_epoch,
+                                    );
+                                    drop(__shard);
+                                    drop(live);
+                                    self.free_unpublished_ports(
+                                        abs,
+                                        Some(port),
+                                        &mut rejected_ports,
+                                    );
+                                    return Ok(existing);
+                                }
                             }
                             LeaseReuse::NoLease => {
                                 self.shared.flows.unadmit_one();
@@ -4852,7 +5227,7 @@ impl PortAllocator {
                     drop(live);
                     // Keep colliding claims held while probing so the reuse ring
                     // cannot return the same rejected port indefinitely.
-                    rejected_ports.push(port);
+                    rejected_ports.insert(port);
                     continue 'ports;
                 }
                 // Fold 2: claim tracked-flow slot atomically right before commit.
@@ -4862,6 +5237,46 @@ impl PortAllocator {
                     self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
                     self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                     return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                }
+                if !live.carry_targets.is_empty() {
+                    drop(__shard);
+                    let pinfo = persistent_key.map(|key| carry_link::CarryPersistentInfo {
+                        key,
+                        timeout_ns: bounded_persistent_nat_timeout_ns(persistent_nat_timeout_ns),
+                        deterministic: false,
+                        imported: false,
+                    });
+                    let candidate_alloc = LiveAllocation {
+                        translated,
+                        persistent_key,
+                        addr_index: abs,
+                        deterministic: false,
+                        address_only: false,
+                        promotion_timeout_ns: None,
+                        holders: holder.bit(),
+                    };
+                    if let Err(kind) = self.try_propagate_carry_mint_locked(
+                        &mut live,
+                        flow,
+                        candidate_alloc,
+                        holder,
+                        pinfo,
+                        now_ns,
+                    ) {
+                        self.shared.flows.unadmit_one();
+                        drop(live);
+                        match kind {
+                            carry_link::CarryContention::Retryable => {
+                                rejected_ports.insert(port);
+                                continue 'ports;
+                            }
+                            carry_link::CarryContention::Terminal => {
+                                self.free_unpublished_ports(abs, Some(port), &mut rejected_ports);
+                                break 'ports;
+                            }
+                        }
+                    }
+                    __shard = self.shared.flows.get_mut_shard(&flow);
                 }
                 commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                 drop(__shard);
@@ -5305,14 +5720,39 @@ impl PortAllocator {
         {
             return false;
         }
+        let holder_bit = holder.bit();
         if existing.persistent_key.is_none() {
             if Self::drop_holder_locked(&self.shared.flows, &mut __shard, &flow, existing, holder) {
+                let holder_was_present = holder_bit != 0 && (existing.holders & holder_bit) != 0;
+                drop(__shard);
+                if holder_was_present && !live.carry_targets.is_empty() {
+                    self.propagate_carry_release_locked(
+                        &mut live,
+                        flow,
+                        translated,
+                        expected_address_only,
+                        now_ns,
+                        holder,
+                        false,
+                    );
+                }
                 return false;
             }
             self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, now_ns);
             live.gc_counter = live.gc_counter.wrapping_add(1);
             let run_gc = live.gc_counter % GC_PERIOD == 0;
             drop(__shard);
+            if !live.carry_targets.is_empty() {
+                self.propagate_carry_release_locked(
+                    &mut live,
+                    flow,
+                    translated,
+                    expected_address_only,
+                    now_ns,
+                    holder,
+                    false,
+                );
+            }
             drop(live);
             if run_gc {
                 self.gc_expired_chunked(now_ns, RELEASE_GC_BUDGET);
@@ -5320,6 +5760,19 @@ impl PortAllocator {
             return true;
         }
         if Self::drop_holder_locked(&self.shared.flows, &mut __shard, &flow, existing, holder) {
+            let holder_was_present = holder_bit != 0 && (existing.holders & holder_bit) != 0;
+            drop(__shard);
+            if holder_was_present && !live.carry_targets.is_empty() {
+                self.propagate_carry_release_locked(
+                    &mut live,
+                    flow,
+                    translated,
+                    expected_address_only,
+                    now_ns,
+                    holder,
+                    false,
+                );
+            }
             return false;
         }
         self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, now_ns);
@@ -5343,6 +5796,17 @@ impl PortAllocator {
         // for the whole sweep. The release mutations above are already committed
         // under this guard, so the GC re-locking a fresh guard observes them.
         drop(__shard);
+        if !live.carry_targets.is_empty() {
+            self.propagate_carry_release_locked(
+                &mut live,
+                flow,
+                translated,
+                expected_address_only,
+                now_ns,
+                holder,
+                false,
+            );
+        }
         drop(live);
         if run_gc {
             self.gc_expired_chunked(now_ns, RELEASE_GC_BUDGET);
@@ -5478,6 +5942,9 @@ impl PortAllocator {
             Self::complete_persistent_lease_locked(&mut live, existing, now_ns);
             freed += 1;
         }
+        if !live.carry_targets.is_empty() {
+            self.propagate_carry_retire_worker_locked(&mut live, worker_id, now_ns, port_quarantine);
+        }
         freed
     }
 
@@ -5502,6 +5969,28 @@ impl PortAllocator {
         holder: NatHolder,
     ) -> bool {
         let mut live = self.lock_live();
+        self.rollback_flow_matching_mode_locked(
+            &mut live,
+            flow,
+            translated,
+            expected_address_only,
+            now_ns,
+            holder,
+            true,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#19314: internal locked rollback seam shared with strict carry rollback")]
+    fn rollback_flow_matching_mode_locked(
+        &self,
+        live: &mut PortAllocatorLiveState,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        expected_address_only: Option<bool>,
+        now_ns: u64,
+        holder: NatHolder,
+        propagate_carry: bool,
+    ) -> bool {
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         let Some(existing) = self.shared.flows.get_in_shard(&__shard, &flow) else {
             return false;
@@ -5511,7 +6000,21 @@ impl PortAllocator {
         {
             return false;
         }
+        let holder_bit = holder.bit();
         if Self::drop_holder_locked(&self.shared.flows, &mut __shard, &flow, existing, holder) {
+            let holder_was_present = holder_bit != 0 && (existing.holders & holder_bit) != 0;
+            drop(__shard);
+            if propagate_carry && holder_was_present && !live.carry_targets.is_empty() {
+                self.propagate_carry_release_locked(
+                    live,
+                    flow,
+                    translated,
+                    expected_address_only,
+                    now_ns,
+                    holder,
+                    true,
+                );
+            }
             return false;
         }
         // #6528: the shared mode-correct unlink. Rollback keeps its OWN lease
@@ -5521,7 +6024,7 @@ impl PortAllocator {
         // `now_ns` would put the unused port into the 60s #16035 small-pool
         // quarantine and let fenced/TTL-expired/refused packets exhaust small
         // pools with zero live sessions.
-        self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, 0);
+        self.unlink_live_allocation_locked(live, &mut __shard, &flow, existing, 0);
         drop(__shard);
         if let Some(key) = existing.persistent_key {
             let mut remove_lease = false;
@@ -5571,8 +6074,19 @@ impl PortAllocator {
                 }
             }
             if let Some((addr_index, expires_at_ns)) = insert_expiry {
-                Self::insert_lease_expiration_locked(&mut live, addr_index, expires_at_ns, key);
+                Self::insert_lease_expiration_locked(live, addr_index, expires_at_ns, key);
             }
+        }
+        if propagate_carry && !live.carry_targets.is_empty() {
+            self.propagate_carry_release_locked(
+                live,
+                flow,
+                translated,
+                expected_address_only,
+                now_ns,
+                holder,
+                true,
+            );
         }
         true
     }
@@ -5654,10 +6168,22 @@ impl PortAllocator {
                 // No usable free port remains in the subscriber's block. A live
                 // flow may own its only occupied port, so check idempotent reuse
                 // before reporting exhaustion.
-                let _live = self.lock_live();
+                let mut live = self.lock_live();
                 let mut __shard = self.shared.flows.get_mut_shard(&flow);
                 if let Some(slot) = __shard.map.get_mut(&flow) {
+                    let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                     let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                    let alloc_copy = *slot;
+                    drop(__shard);
+                    if was_absent && !live.carry_targets.is_empty() {
+                        self.propagate_carry_reserve_best_effort_locked(
+                            &mut live,
+                            flow,
+                            alloc_copy,
+                            holder,
+                            0,
+                        );
+                    }
                     return Ok(existing);
                 }
                 self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
@@ -5677,7 +6203,19 @@ impl PortAllocator {
                 // recycling free (#14625, as on the v6 twin: the ring is
                 // bounded and `claim_in_block` ignores it; a later PAT
                 // phase on this allocator needs it).
+                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                let alloc_copy = *slot;
+                drop(__shard);
+                if was_absent && !live.carry_targets.is_empty() {
+                    self.propagate_carry_reserve_best_effort_locked(
+                        &mut live,
+                        flow,
+                        alloc_copy,
+                        holder,
+                        0,
+                    );
+                }
                 drop(live);
                 self.free_translated_port(ip_idx, port);
                 return Ok(existing);
@@ -5686,6 +6224,7 @@ impl PortAllocator {
             // same-allocator address-only token for this exact reverse identity,
             // then probe the next candidate in this subscriber's block (#10721).
             if live.address_only_owns_wire_identity(&flow, translated) {
+                drop(__shard);
                 drop(live);
                 self.free_translated_port(ip_idx, port);
                 probe_start = port.checked_add(1);
@@ -5693,31 +6232,42 @@ impl PortAllocator {
             }
             if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
                 self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                drop(__shard);
                 drop(live);
                 self.free_translated_port(ip_idx, port);
                 return Err(SourceNatFailureReason::AllocatorExhausted);
             }
-            self.shared.flows.insert_in_shard(
-                &mut __shard,
-                flow,
-                LiveAllocation {
-                    translated,
-                    persistent_key: None,
-                    addr_index: ip_idx,
-                    deterministic: true,
-                    address_only: false,
-                    // #6522: the ALLOCATING worker's holder bit. A locally-born session is
-                    // replicated to every SIBLING worker (`replicate_session_upsert` fans a
-                    // `WorkerLocalImport` entry to `peer_worker_commands`, which EXCLUDES
-                    // this worker) and each sibling reserves against this same record, so
-                    // without this bit the mask holds every worker EXCEPT the one actually
-                    // forwarding — and the last sibling replica to age-reap frees a
-                    // `(pool_addr, port)` still in use. Recording the owner here makes the
-                    // mask complete, so the port survives until the owner itself releases.
-                    promotion_timeout_ns: None,
-                    holders: holder.bit(),
-                },
-            );
+            let new_alloc = LiveAllocation {
+                translated,
+                persistent_key: None,
+                addr_index: ip_idx,
+                deterministic: true,
+                address_only: false,
+                promotion_timeout_ns: None,
+                holders: holder.bit(),
+            };
+            if !live.carry_targets.is_empty() {
+                drop(__shard);
+                if let Err(kind) =
+                    self.try_propagate_carry_mint_locked(&mut live, flow, new_alloc, holder, None, 0)
+                {
+                    self.shared.flows.unadmit_one();
+                    drop(live);
+                    self.free_translated_port(ip_idx, port);
+                    match kind {
+                        carry_link::CarryContention::Retryable => {
+                            probe_start = port.checked_add(1);
+                            continue;
+                        }
+                        carry_link::CarryContention::Terminal => {
+                            self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                            return Err(SourceNatFailureReason::AllocatorExhausted);
+                        }
+                    }
+                }
+                __shard = self.shared.flows.get_mut_shard(&flow);
+            }
+            self.shared.flows.insert_in_shard(&mut __shard, flow, new_alloc);
             drop(__shard);
             live.record_pat_owner(&flow, translated);
             self.shared
@@ -5923,7 +6473,19 @@ impl PortAllocator {
                 let mut live = self.lock_live();
                 let mut __shard = self.shared.flows.get_mut_shard(&flow);
                 if let Some(slot) = __shard.map.get_mut(&flow) {
+                    let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                     let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                    let alloc_copy = *slot;
+                    drop(__shard);
+                    if was_absent && !live.carry_targets.is_empty() {
+                        self.propagate_carry_reserve_best_effort_locked(
+                            &mut live,
+                            flow,
+                            alloc_copy,
+                            holder,
+                            now_ns,
+                        );
+                    }
                     return Ok(existing);
                 }
                 // #14670: a block full of expired idle BIBs under OTHER
@@ -5973,7 +6535,7 @@ impl PortAllocator {
                             return Err(SourceNatFailureReason::AllocatorExhausted);
                         }
                         // #15948: full-block refreshes idle expiry.
-                        return Ok(self.join_bib_locked(
+                        let joined = self.join_bib_locked(
                             &mut live,
                             &mut __shard,
                             bib_key,
@@ -5982,7 +6544,34 @@ impl PortAllocator {
                             true,
                             now_ns,
                             holder,
-                        ));
+                        );
+                        let alloc_copy = __shard.map.get(&flow).copied();
+                        drop(__shard);
+                        if !live.carry_targets.is_empty() {
+                            if let Some(alloc_copy) = alloc_copy {
+                                let pinfo =
+                                    carry_link::resolve_carry_persistent_info(&live, alloc_copy);
+                                if self
+                                    .try_propagate_carry_mint_locked(
+                                        &mut live, flow, alloc_copy, holder, pinfo, now_ns,
+                                    )
+                                    .is_err()
+                                {
+                                    self.rollback_flow_matching_mode_locked(
+                                        &mut live,
+                                        flow,
+                                        joined,
+                                        Some(false),
+                                        now_ns,
+                                        holder,
+                                        false,
+                                    );
+                                    self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                                    return Err(SourceNatFailureReason::AllocatorExhausted);
+                                }
+                            }
+                        }
+                        return Ok(joined);
                     }
                     return Err(SourceNatFailureReason::AllocatorExhausted);
                 }
@@ -6004,7 +6593,19 @@ impl PortAllocator {
                 // probe ran. Give the port back through the normal recycling
                 // free (#14625: the ring is bounded and `claim_in_block`
                 // ignores it; a later PAT phase on this allocator needs it).
+                let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
                 let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                let alloc_copy = *slot;
+                drop(__shard);
+                if was_absent && !live.carry_targets.is_empty() {
+                    self.propagate_carry_reserve_best_effort_locked(
+                        &mut live,
+                        flow,
+                        alloc_copy,
+                        holder,
+                        now_ns,
+                    );
+                }
                 drop(live);
                 self.free_translated_port(ip_idx, port);
                 return Ok(existing);
@@ -6052,6 +6653,34 @@ impl PortAllocator {
                         now_ns,
                         holder,
                     );
+                    let alloc_copy = __shard.map.get(&flow).copied();
+                    drop(__shard);
+                    if !live.carry_targets.is_empty() {
+                        if let Some(alloc_copy) = alloc_copy {
+                            let pinfo =
+                                carry_link::resolve_carry_persistent_info(&live, alloc_copy);
+                            if self
+                                .try_propagate_carry_mint_locked(
+                                    &mut live, flow, alloc_copy, holder, pinfo, now_ns,
+                                )
+                                .is_err()
+                            {
+                                self.rollback_flow_matching_mode_locked(
+                                    &mut live,
+                                    flow,
+                                    joined,
+                                    Some(false),
+                                    now_ns,
+                                    holder,
+                                    false,
+                                );
+                                drop(live);
+                                self.free_unpublished_translated_port(ip_idx, port);
+                                self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                                return Err(SourceNatFailureReason::AllocatorExhausted);
+                            }
+                        }
+                    }
                     drop(live);
                     self.free_translated_port_at(ip_idx, port, now_ns);
                     return Ok(joined);
@@ -6081,6 +6710,46 @@ impl PortAllocator {
                 self.free_translated_port(ip_idx, port);
                 return Err(SourceNatFailureReason::AllocatorExhausted);
             }
+            let new_alloc = LiveAllocation {
+                translated,
+                persistent_key: Some(bib_key),
+                addr_index: ip_idx,
+                deterministic: true,
+                address_only: false,
+                promotion_timeout_ns: None,
+                holders: holder.bit(),
+            };
+            if !live.carry_targets.is_empty() {
+                drop(__shard);
+                if let Err(kind) = self.try_propagate_carry_mint_locked(
+                    &mut live,
+                    flow,
+                    new_alloc,
+                    holder,
+                    Some(carry_link::CarryPersistentInfo {
+                        key: bib_key,
+                        timeout_ns: DETERMINISTIC_NAT64_BIB_TIMEOUT_NS,
+                        deterministic: true,
+                        imported: false,
+                    }),
+                    now_ns,
+                ) {
+                    self.shared.flows.unadmit_one();
+                    drop(live);
+                    self.free_translated_port(ip_idx, port);
+                    match kind {
+                        carry_link::CarryContention::Retryable => {
+                            probe_start = port.checked_add(1);
+                            continue;
+                        }
+                        carry_link::CarryContention::Terminal => {
+                            self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                            return Err(SourceNatFailureReason::AllocatorExhausted);
+                        }
+                    }
+                }
+                __shard = self.shared.flows.get_mut_shard(&flow);
+            }
             let expires_at_ns = now_ns.saturating_add(DETERMINISTIC_NAT64_BIB_TIMEOUT_NS);
             live.insert_persistent_lease(
                 bib_key,
@@ -6106,19 +6775,7 @@ impl PortAllocator {
                     revoked: false,
                 },
             );
-            self.shared.flows.insert_in_shard(
-                &mut __shard,
-                flow,
-                LiveAllocation {
-                    translated,
-                    persistent_key: Some(bib_key),
-                    addr_index: ip_idx,
-                    deterministic: true,
-                    address_only: false,
-                    promotion_timeout_ns: None,
-                    holders: holder.bit(),
-                },
-            );
+            self.shared.flows.insert_in_shard(&mut __shard, flow, new_alloc);
             // #15948 (H31-03): a freshly minted BIB is ACTIVE
             // (active_flows=1); it must not enter the idle-expiry index.
             // release/rollback re-arms the index when the last flow
@@ -6131,13 +6788,15 @@ impl PortAllocator {
         }
     }
 
-    /// Carry only clear-replay fences into a replacement allocator. A renamed
-    /// pool can have no live-flow reservations after clear removes idle leases,
-    /// while stale HA records still need to be rejected.
-    pub(crate) fn carry_persistent_nat_clear_fences_from(&self, prev: &PortAllocator, now_ns: u64) {
+    /// Carry clear-replay fences from a locked `prev_live` state into `self`
+    /// (called strictly along the carry DAG order `prev.live -> self.live`).
+    fn carry_persistent_nat_clear_fences_locked(
+        &self,
+        prev_live: &PortAllocatorLiveState,
+        now_ns: u64,
+    ) {
         let fence_capacity = self.shared.max_tracked_flows;
         let (clear_fences, previous_clear_ns, overflow_fence_until_ns) = {
-            let prev_live = prev.lock_live();
             let mut fences =
                 Vec::with_capacity(prev_live.revoked_persistent.len().min(fence_capacity));
             let mut overflow_until_ns = None;
@@ -6212,6 +6871,9 @@ impl PortAllocator {
                 );
             }
             live.last_persistent_nat_clear_ns = carried_clear_ns;
+            if !live.carry_targets.is_empty() {
+                self.propagate_carry_clear_fences_locked(&mut live, now_ns);
+            }
         }
     }
 
@@ -6330,18 +6992,27 @@ impl PortAllocator {
         now_ns: u64,
     ) -> ReseedOutcome {
         let mut out = ReseedOutcome::default();
-        if index_map.is_empty() {
+        if index_map.is_empty() || self.same_allocator(prev) {
             return out;
         }
-        self.carry_persistent_nat_clear_fences_from(prev, now_ns);
-        // Snapshot prev live flows + leases, then release prev's lock
-        // before touching this allocator's (never hold both).
-        let (carried, prev_leases) = {
-            let prev_live = prev.lock_live();
-            let carried: Vec<_> = prev.shared.flows.entries();
-            let prev_leases = prev_live.persistent_by_source.clone();
-            (carried, prev_leases)
-        };
+        // #19314: serialize carry-graph edge registration and enforce strict
+        // acyclicity (`prev -> self`) before taking `prev.lock_live()`, then
+        // hold `prev_live` across snapshot, replay, and carry-target
+        // registration so no post-snapshot mutation on `prev` can either miss
+        // the carry link or overtake the initial replay.
+        let _reg_guard = carry_link::lock_carry_graph_registration();
+        if carry_link::is_reachable(self, prev.shared.allocator_id) {
+            return out;
+        }
+        let mut prev_live = prev.lock_live();
+        // #19314: publish `has_carry_targets = true` (`Release`) BEFORE
+        // `prev.shared.flows.entries()` locks/unlocks every flow shard so any
+        // concurrent `allocate_translation_locked` shard-first re-entry taken
+        // after `entries()` read that shard is guaranteed to observe `true` and
+        // serialize behind `prev_live`.
+        prev.shared.has_carry_targets.store(true, Ordering::Release);
+        self.carry_persistent_nat_clear_fences_locked(&prev_live, now_ns);
+        let carried: Vec<_> = prev.shared.flows.entries();
         let mut lease_counted: std::collections::HashSet<PersistentSourceKey> =
             std::collections::HashSet::new();
         for (flow, alloc) in carried {
@@ -6397,49 +7068,68 @@ impl PortAllocator {
                 }
                 continue;
             }
-            // Preserve the lease timeout when the old lease is visible;
-            // fall back to the deterministic BIB timeout (mirrors the
-            // local mint in allocate_deterministic_v6_at).
-            let timeout_ns = prev_leases
+            // Preserve the lease timeout and `imported` origin when visible;
+            // fall back to local deterministic BIB defaults.
+            let (timeout_ns, lease_imported) = prev_live
+                .persistent_by_source
                 .get(&bib_key)
-                .map(|lease| lease.timeout_ns)
-                .unwrap_or(DETERMINISTIC_NAT64_BIB_TIMEOUT_NS);
+                .map(|lease| {
+                    (
+                        alloc.promotion_timeout_ns.unwrap_or(lease.timeout_ns),
+                        lease.imported && alloc.promotion_timeout_ns.is_none(),
+                    )
+                })
+                .unwrap_or((DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, false));
             let mut previous_snapshot = None;
             let mut reserved = false;
             if alloc.holders == 0 {
-                reserved = self.reserve_flow_maybe_persistent_with_identity(
-                    flow,
-                    alloc.translated,
-                    new_index,
-                    true,
-                    Some(super::idle_lease_sync_8121::DeterministicPortedIdentity::V6(new_params)),
-                    now_ns,
-                    NatHolder::Untracked,
-                    Some((bib_key, timeout_ns)),
-                    false,
-                    &mut previous_snapshot,
-                );
+                reserved = self
+                    .reserve_flow_maybe_persistent_with_carry(
+                        flow,
+                        alloc.translated,
+                        new_index,
+                        true,
+                        Some(super::idle_lease_sync_8121::DeterministicPortedIdentity::V6(
+                            new_params,
+                        )),
+                        now_ns,
+                        NatHolder::Untracked,
+                        Some((bib_key, timeout_ns)),
+                        false,
+                        false,
+                        lease_imported,
+                        &mut previous_snapshot,
+                        carry_link::CarryPropagation::BestEffort,
+                        None,
+                    )
+                    .is_ok();
             } else {
                 for worker in 0..MAX_NAT_HOLDER_WORKERS {
                     if alloc.holders & (1u128 << worker) == 0 {
                         continue;
                     }
-                    reserved |= self.reserve_flow_maybe_persistent_with_identity(
-                        flow,
-                        alloc.translated,
-                        new_index,
-                        true,
-                        Some(
-                            super::idle_lease_sync_8121::DeterministicPortedIdentity::V6(
-                                new_params,
+                    reserved |= self
+                        .reserve_flow_maybe_persistent_with_carry(
+                            flow,
+                            alloc.translated,
+                            new_index,
+                            true,
+                            Some(
+                                super::idle_lease_sync_8121::DeterministicPortedIdentity::V6(
+                                    new_params,
+                                ),
                             ),
-                        ),
-                        now_ns,
-                        NatHolder::Worker(worker),
-                        Some((bib_key, timeout_ns)),
-                        false,
-                        &mut previous_snapshot,
-                    );
+                            now_ns,
+                            NatHolder::Worker(worker),
+                            Some((bib_key, timeout_ns)),
+                            false,
+                            false,
+                            lease_imported,
+                            &mut previous_snapshot,
+                            carry_link::CarryPropagation::BestEffort,
+                            None,
+                        )
+                        .is_ok();
                 }
             }
             if reserved {
@@ -6451,6 +7141,16 @@ impl PortAllocator {
                 out.refused += 1;
             }
         }
+        carry_link::register_carry_target_locked(
+            prev,
+            &mut prev_live,
+            self,
+            index_map,
+            carry_link::CarryMode::DeterministicV6 {
+                new_pool_v4: Arc::from(new_pool_v4),
+                new_params,
+            },
+        );
         out
     }
 
@@ -6461,108 +7161,108 @@ impl PortAllocator {
         now_ns: u64,
     ) -> ReseedOutcome {
         let mut out = ReseedOutcome::default();
-        if index_map.is_empty() {
+        if index_map.is_empty() || self.same_allocator(prev) {
             return out;
         }
-        self.carry_persistent_nat_clear_fences_from(prev, now_ns);
-        // Snapshot the previous live set and RELEASE its lock before touching
-        // this allocator's, so the two mutexes are never held at once.
-        let (carried, carried_leases) = {
-            let prev_live = prev.lock_live();
-            let carried: Vec<_> = prev
-                .shared
-                .flows
-                .entries()
-                .into_iter()
-                .filter(|(_, a)| index_map.contains_key(&a.addr_index))
-                .collect();
-            // #15110: a persistent lease is CARRIED (not dropped) only when
-            // at least one of its live flows is itself carried in range.
-            // Deterministic leases stay on the old counted-drop path: their
-            // BIB identity (`deterministic_identity`) is not reconstructible
-            // from a flow record, and minting a plain lease under the key
-            // would corrupt that linkage.
-            let carried_lease_keys: std::collections::HashSet<PersistentSourceKey> = carried
+        // #19314: hold `prev_live` across snapshot, replay into `self`, and
+        // live carry-target registration (strict DAG lock order `prev -> self`)
+        // so window releases and window mints on `prev` linearize cleanly
+        // after the initial carry.
+        let _reg_guard = carry_link::lock_carry_graph_registration();
+        if carry_link::is_reachable(self, prev.shared.allocator_id) {
+            return out;
+        }
+        let mut prev_live = prev.lock_live();
+        // #19314: publish `has_carry_targets = true` (`Release`) BEFORE
+        // `prev.shared.flows.entries()` locks/unlocks every flow shard so any
+        // concurrent `allocate_translation_locked` shard-first re-entry taken
+        // after `entries()` read that shard is guaranteed to observe `true` and
+        // serialize behind `prev_live`.
+        prev.shared.has_carry_targets.store(true, Ordering::Release);
+        self.carry_persistent_nat_clear_fences_locked(&prev_live, now_ns);
+        let carried: Vec<_> = prev
+            .shared
+            .flows
+            .entries()
+            .into_iter()
+            .filter(|(_, a)| index_map.contains_key(&a.addr_index))
+            .collect();
+        // #15110: a persistent lease is CARRIED (not dropped) only when
+        // at least one of its live flows is itself carried in range.
+        // Deterministic leases stay on the old counted-drop path: their
+        // BIB identity (`deterministic_identity`) is not reconstructible
+        // from a flow record, and minting a plain lease under the key
+        // would corrupt that linkage.
+        let carried_lease_keys: std::collections::HashSet<PersistentSourceKey> = carried
+            .iter()
+            .filter_map(|(_, a)| {
+                let key = a.persistent_key?;
+                let lease = prev_live.persistent_by_source.get(&key)?;
+                if lease.deterministic {
+                    return None;
+                }
+                let &new_index = index_map.get(&a.addr_index)?;
+                if a.address_only || self.port_in_range(new_index, a.translated.port) {
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let carried_leases: rustc_hash::FxHashMap<PersistentSourceKey, PersistentLease> =
+            carried_lease_keys
                 .iter()
-                .filter_map(|(_, a)| {
-                    let key = a.persistent_key?;
-                    let lease = prev_live.persistent_by_source.get(&key)?;
-                    if lease.deterministic {
-                        return None;
-                    }
-                    let &new_index = index_map.get(&a.addr_index)?;
-                    if a.address_only || self.port_in_range(new_index, a.translated.port) {
-                        Some(key)
-                    } else {
-                        None
-                    }
+                .filter_map(|key| {
+                    prev_live
+                        .persistent_by_source
+                        .get(key)
+                        .map(|lease| (*key, *lease))
                 })
                 .collect();
-            let carried_leases: rustc_hash::FxHashMap<PersistentSourceKey, PersistentLease> =
-                carried_lease_keys
-                    .iter()
-                    .filter_map(|key| {
-                        prev_live
-                            .persistent_by_source
-                            .get(key)
-                            .map(|lease| (*key, *lease))
-                    })
-                    .collect();
-            // #7560: count the persistent leases this pass is about to drop,
-            // split by whether their address survived the pool change. Done
-            // under the SAME lock acquisition as the live-set snapshot so the
-            // two counts describe one consistent instant, and so no second
-            // lock/release is added to a config-apply path. #15110: a lease
-            // in `carried_leases` is rejoined by its live flows below, so it
-            // is not dropped and must not be counted (or reported) as such.
-            for (key, lease) in &prev_live.persistent_by_source {
-                if carried_leases.contains_key(key) {
-                    continue;
-                }
-                if index_map.contains_key(&lease.addr_index) {
-                    out.dropped_persistent_on_retained += 1;
-                } else {
-                    out.dropped_persistent_on_removed += 1;
-                }
+        // #7560: count the persistent leases this pass is about to drop,
+        // split by whether their address survived the pool change.
+        for (key, lease) in &prev_live.persistent_by_source {
+            if carried_leases.contains_key(key) {
+                continue;
             }
-            (carried, carried_leases)
-        };
+            if index_map.contains_key(&lease.addr_index) {
+                out.dropped_persistent_on_retained += 1;
+            } else {
+                out.dropped_persistent_on_removed += 1;
+            }
+        }
         for (flow, alloc) in carried {
             let Some(&new_index) = index_map.get(&alloc.addr_index) else {
                 continue;
             };
+            let persistent = alloc.persistent_key.and_then(|key| {
+                carried_leases.get(&key).map(|lease| {
+                    (
+                        (key, alloc.promotion_timeout_ns.unwrap_or(lease.timeout_ns)),
+                        lease.imported && alloc.promotion_timeout_ns.is_none(),
+                    )
+                })
+            });
+            let lease_imported = persistent.is_some_and(|(_, imp)| imp);
+            let persistent = persistent.map(|(p, _)| p);
             if alloc.address_only {
-                // #8597 K11: CARRY the reverse-identity token instead of
-                // dropping it.
-                //
-                // The record holds no port bit, which is why the port-reissue
-                // work skipped it — that reasoning is sound and is about PORTS.
-                // What it does not cover is what an address-only record DOES
-                // hold: an `address_only_owners` entry, the #5269 guard that
-                // denies a second flow the same public reverse identity.
-                // Dropping it left the carried session forwarding with that
-                // guard silently gone, so a colliding arrival was ADMITTED
-                // instead of refused as exhaustion — a fail-closed protection
-                // downgraded by an ordinary pool edit.
-                //
-                // Holders are preserved the same way the port-bearing carry
-                // below preserves them: an HA-synced flow is reserved once per
-                // WORKER (#6211 F2), and re-seeding with a single untracked
-                // holder would let the first release drop a token the other
-                // N-1 still forward through.
+                let mut previous_snapshot = None;
                 let mut carried_ok = false;
                 if alloc.holders == 0 {
-                    // #14622: thread `new_index` — the remapped position of
-                    // the address this record holds — instead of letting
-                    // `reserve_address_only` stamp 0. Without it a second
-                    // pool edit filters the record out by its lying stamp
-                    // and drops the #5269 guard it was carried to keep.
                     carried_ok = self
-                        .reserve_address_only(
+                        .reserve_address_only_maybe_persistent_with_carry(
                             flow,
                             alloc.translated.ip,
                             new_index,
+                            now_ns,
                             NatHolder::Untracked,
+                            persistent,
+                            false,
+                            false,
+                            lease_imported,
+                            &mut previous_snapshot,
+                            carry_link::CarryPropagation::BestEffort,
+                            None,
                         )
                         .is_ok();
                 } else {
@@ -6571,11 +7271,19 @@ impl PortAllocator {
                             continue;
                         }
                         carried_ok |= self
-                            .reserve_address_only(
+                            .reserve_address_only_maybe_persistent_with_carry(
                                 flow,
                                 alloc.translated.ip,
                                 new_index,
+                                now_ns,
                                 NatHolder::Worker(worker),
+                                persistent,
+                                false,
+                                false,
+                                lease_imported,
+                                &mut previous_snapshot,
+                                carry_link::CarryPropagation::BestEffort,
+                                None,
                             )
                             .is_ok();
                     }
@@ -6583,10 +7291,6 @@ impl PortAllocator {
                 if carried_ok {
                     out.reseeded += 1;
                 } else {
-                    // Still counted, and the field keeps its place in the
-                    // report — its MEANING narrows from "deliberately skipped"
-                    // to "could not be carried", which is the honest reading
-                    // once carrying is attempted.
                     out.skipped_address_only += 1;
                 }
                 continue;
@@ -6595,85 +7299,50 @@ impl PortAllocator {
                 out.skipped_out_of_range += 1;
                 continue;
             }
-            // #15110: a record naming a persistent lease must be carried as
-            // a LEASE JOIN, not through the non-persistent `reserve_flow`.
-            // Two flows from one source share one lease and one tuple, so
-            // the snapshot holds one entry per sibling: the first claimed
-            // the bit as a plain PAT record and every later sibling was
-            // REFUSED by the occupied-bit check, and the survivor's release
-            // then freed a tuple the refused siblings still forwarded on —
-            // the #6765 reissue hazard through an ordinary pool edit.
-            // Joining via `reserve_flow_maybe_persistent` mints the lease
-            // on the first sibling and joins it on the rest, so the bit
-            // frees only when the lease's last flow releases. This also
-            // exactly covers single-flow persistent records, which the old
-            // path carried lease-less (their release freed the bit with no
-            // lease behind it). NOT carried this way: deterministic
-            // leases (`carried_leases` excludes them above — their BIB
-            // identity cannot be rebuilt from a flow record), which keep
-            // the plain path and the #7560 counted drop.
-            //
-            // Preserve the holder set: an HA-synced flow is reserved once per
-            // WORKER (#6211 F2) and the port must not be freed until the LAST
-            // one lets go. Re-seeding with a single untracked holder would let
-            // the first release free a port the other N-1 still forward
-            // through. Untracked (holders == 0) is a LOCAL allocation and
-            // re-seeds once.
-            let persistent = alloc.persistent_key.and_then(|key| {
-                carried_leases
-                    .get(&key)
-                    .map(|lease| (key, lease.timeout_ns))
-            });
             let mut previous_snapshot = None;
             let mut reserved = false;
             if alloc.holders == 0 {
-                reserved = match persistent {
-                    Some(persistent) => self.reserve_flow_maybe_persistent(
+                reserved = self
+                    .reserve_flow_maybe_persistent_with_carry(
                         flow,
                         alloc.translated,
                         new_index,
                         alloc.deterministic,
+                        None,
                         now_ns,
                         NatHolder::Untracked,
-                        Some(persistent),
+                        persistent,
                         false,
+                        false,
+                        lease_imported,
                         &mut previous_snapshot,
-                    ),
-                    None => self.reserve_flow(
-                        flow,
-                        alloc.translated,
-                        new_index,
-                        alloc.deterministic,
-                        now_ns,
-                        NatHolder::Untracked,
-                    ),
-                };
+                        carry_link::CarryPropagation::BestEffort,
+                        None,
+                    )
+                    .is_ok();
             } else {
                 for worker in 0..MAX_NAT_HOLDER_WORKERS {
                     if alloc.holders & (1u128 << worker) == 0 {
                         continue;
                     }
-                    reserved |= match persistent {
-                        Some(persistent) => self.reserve_flow_maybe_persistent(
+                    reserved |= self
+                        .reserve_flow_maybe_persistent_with_carry(
                             flow,
                             alloc.translated,
                             new_index,
                             alloc.deterministic,
+                            None,
                             now_ns,
                             NatHolder::Worker(worker),
-                            Some(persistent),
+                            persistent,
                             false,
+                            false,
+                            lease_imported,
                             &mut previous_snapshot,
-                        ),
-                        None => self.reserve_flow(
-                            flow,
-                            alloc.translated,
-                            new_index,
-                            alloc.deterministic,
-                            now_ns,
-                            NatHolder::Worker(worker),
-                        ),
-                    };
+                            carry_link::CarryPropagation::BestEffort,
+                            None,
+                        )
+                        .is_ok();
                 }
             }
             if reserved {
@@ -6682,6 +7351,13 @@ impl PortAllocator {
                 out.refused += 1;
             }
         }
+        carry_link::register_carry_target_locked(
+            prev,
+            &mut prev_live,
+            self,
+            index_map,
+            carry_link::CarryMode::Generic,
+        );
         out
     }
 
@@ -6760,9 +7436,48 @@ impl PortAllocator {
             persistent,
             capture_previous_holders,
             true,
+            true,
             previous_snapshot,
+            carry_link::CarryPropagation::BestEffort,
+            None,
         )
         .is_ok()
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#19314: internal carry-target reserve seam")]
+    fn reserve_flow_maybe_persistent_with_carry(
+        &self,
+        flow: SourceNatFlowKey,
+        translated: TranslatedTuple,
+        addr_index: usize,
+        deterministic: bool,
+        deterministic_identity: Option<super::idle_lease_sync_8121::DeterministicPortedIdentity>,
+        now_ns: u64,
+        holder: NatHolder,
+        persistent: Option<(PersistentSourceKey, u64)>,
+        capture_previous_holders: bool,
+        replace_incumbent: bool,
+        imported_lease: bool,
+        previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
+        carry_propagation: carry_link::CarryPropagation,
+        out_terminal: Option<&mut bool>,
+    ) -> RevalidationReserveResult {
+        self.reserve_flow_maybe_persistent_inner(
+            flow,
+            translated,
+            addr_index,
+            deterministic,
+            deterministic_identity,
+            now_ns,
+            holder,
+            persistent,
+            capture_previous_holders,
+            replace_incumbent,
+            imported_lease,
+            previous_snapshot,
+            carry_propagation,
+            out_terminal,
+        )
     }
 
     /// #19313: read-only ownership/conflict check for non-owning
@@ -6844,7 +7559,10 @@ impl PortAllocator {
             persistent,
             false,
             false,
+            false,
             &mut previous_snapshot,
+            carry_link::CarryPropagation::BestEffort,
+            None,
         )
     }
 
@@ -6874,7 +7592,10 @@ impl PortAllocator {
             persistent,
             false,
             false,
+            false,
             &mut previous_snapshot,
+            carry_link::CarryPropagation::BestEffort,
+            None,
         )
     }
 
@@ -6901,7 +7622,10 @@ impl PortAllocator {
             persistent,
             capture_previous_holders,
             true,
+            true,
             previous_snapshot,
+            carry_link::CarryPropagation::BestEffort,
+            None,
         )
         .is_ok()
     }
@@ -6919,7 +7643,10 @@ impl PortAllocator {
         persistent: Option<(PersistentSourceKey, u64)>,
         capture_previous_holders: bool,
         replace_incumbent: bool,
+        imported_lease: bool,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
+        carry_propagation: carry_link::CarryPropagation,
+        mut out_terminal: Option<&mut bool>,
     ) -> RevalidationReserveResult {
         if addr_index >= self.shared.occupancy.len() {
             return RevalidationReserveResult::Conflict;
@@ -6939,10 +7666,53 @@ impl PortAllocator {
                 // #17033: count a synced PAT refresh as a reuse, like the
                 // synced address-only twin below; the pre-fix copy here was
                 // the only one of the 13 that skipped `reuses_total`.
-                if let Some(slot) = live.shard.map.get_mut(&flow) {
+                let updated_alloc = if let Some(slot) = live.shard.map.get_mut(&flow) {
                     self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                    Some(*slot)
+                } else {
+                    None
+                };
+                let prev_snap = live.previous_snapshot();
+                let mut live_guard = live.into_live();
+                if !already_held && !live_guard.carry_targets.is_empty() {
+                    if let Some(alloc) = updated_alloc {
+                        match carry_propagation {
+                            carry_link::CarryPropagation::BestEffort => {
+                                self.propagate_carry_reserve_best_effort_locked(
+                                    &mut live_guard,
+                                    flow,
+                                    alloc,
+                                    holder,
+                                    now_ns,
+                                );
+                            }
+                            carry_link::CarryPropagation::Strict => {
+                                let pinfo =
+                                    carry_link::resolve_carry_persistent_info(&live_guard, alloc);
+                                if let Err(kind) = self.try_propagate_carry_mint_locked(
+                                    &mut live_guard,
+                                    flow,
+                                    alloc,
+                                    holder,
+                                    pinfo,
+                                    now_ns,
+                                ) {
+                                    let mut shard = self.shared.flows.get_mut_shard(&flow);
+                                    if let Some(slot) = shard.map.get_mut(&flow) {
+                                        slot.holders &= !holder_bit;
+                                    }
+                                    if kind == carry_link::CarryContention::Terminal {
+                                        if let Some(t) = out_terminal.as_deref_mut() {
+                                            *t = true;
+                                        }
+                                    }
+                                    return RevalidationReserveResult::Conflict;
+                                }
+                            }
+                        }
+                    }
                 }
-                *previous_snapshot = live.previous_snapshot();
+                *previous_snapshot = prev_snap;
                 return if already_held {
                     RevalidationReserveResult::AlreadyHeld
                 } else {
@@ -6969,6 +7739,9 @@ impl PortAllocator {
             >= self.shared.max_tracked_flows
         {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = out_terminal.as_deref_mut() {
+                *t = true;
+            }
             return RevalidationReserveResult::Conflict;
         }
         // #7360: a PERSISTENT synced flow joins its source's lease instead of
@@ -7035,18 +7808,19 @@ impl PortAllocator {
             if live.persistent_by_source.get(&key).is_some_and(|lease| {
                 lease.translated != translated || lease.addr_index != addr_index
             }) {
+                if let Some(t) = out_terminal.as_deref_mut() {
+                    *t = true;
+                }
                 return RevalidationReserveResult::Conflict;
             }
         }
-        // A mint's persistent-table capacity check may run pressure GC; do it
-        // before any incumbent mutation, so a refusal preserves its state.
-        // #16013: the per-source gate sits beside the pool-global one for the
-        // same reason — a synced mint for an at-cap source is refused before
-        // it can displace the incumbent.
         let mints_persistent_lease =
             persistent.is_some_and(|(key, _)| !live.persistent_by_source.contains_key(&key));
         if mints_persistent_lease && self.persistent_lease_capacity_reached(&mut live, now_ns) {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = out_terminal.as_deref_mut() {
+                *t = true;
+            }
             return RevalidationReserveResult::Conflict;
         }
         if let Some((key, _)) = persistent {
@@ -7054,6 +7828,9 @@ impl PortAllocator {
                 && self.persistent_source_lease_capacity_reached(&mut live, &key, now_ns)
             {
                 self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                if let Some(t) = out_terminal.as_deref_mut() {
+                    *t = true;
+                }
                 return RevalidationReserveResult::Conflict;
             }
         }
@@ -7118,26 +7895,38 @@ impl PortAllocator {
                     persistent_key,
                     lease_table::JoinPolicy {
                         timeout_ns: bounded_persistent_nat_timeout_ns(timeout_ns),
-                        promote_imported: !replace_incumbent,
-                        refresh_expiry: !replace_incumbent,
+                        promote_imported: !imported_lease,
+                        refresh_expiry: !imported_lease,
                     },
                     now_ns,
                 )
                 else {
+                    if let Some(displaced) = existing {
+                        let mut live_guard = live.into_live();
+                        if !live_guard.carry_targets.is_empty() {
+                            self.propagate_carry_release_mask_locked(
+                                &mut live_guard,
+                                flow,
+                                displaced,
+                                now_ns,
+                            );
+                        }
+                    }
                     return RevalidationReserveResult::Conflict;
+                };
+                let new_alloc = LiveAllocation {
+                    translated,
+                    persistent_key: Some(persistent_key),
+                    addr_index,
+                    deterministic,
+                    address_only: false,
+                    promotion_timeout_ns,
+                    holders: holder.bit(),
                 };
                 if !self.shared.flows.try_insert_in_shard(
                     &mut live.shard,
                     flow,
-                    LiveAllocation {
-                        translated,
-                        persistent_key: Some(persistent_key),
-                        addr_index,
-                        deterministic,
-                        address_only: false,
-                        promotion_timeout_ns,
-                        holders: holder.bit(),
-                    },
+                    new_alloc,
                     self.shared.max_tracked_flows,
                 ) {
                     // Fold 2: admission lost — undo the join (refcount;
@@ -7154,36 +7943,109 @@ impl PortAllocator {
                         );
                     }
                     self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                    if let Some(t) = out_terminal.as_deref_mut() {
+                        *t = true;
+                    }
+                    if let Some(displaced) = existing {
+                        let mut live_guard = live.into_live();
+                        if !live_guard.carry_targets.is_empty() {
+                            self.propagate_carry_release_mask_locked(
+                                &mut live_guard,
+                                flow,
+                                displaced,
+                                now_ns,
+                            );
+                        }
+                    }
                     return RevalidationReserveResult::Conflict;
                 }
                 live.record_pat_owner(&flow, translated);
-                *previous_snapshot = live.previous_snapshot();
+                let prev_snap = live.previous_snapshot();
+                let mut live_guard = live.into_live();
+                if !live_guard.carry_targets.is_empty() {
+                    if let Some(displaced) = existing {
+                        self.propagate_carry_release_mask_locked(
+                            &mut live_guard,
+                            flow,
+                            displaced,
+                            now_ns,
+                        );
+                    }
+                    match carry_propagation {
+                        carry_link::CarryPropagation::BestEffort => {
+                            self.propagate_carry_reserve_best_effort_locked(
+                                &mut live_guard,
+                                flow,
+                                new_alloc,
+                                holder,
+                                now_ns,
+                            );
+                        }
+                        carry_link::CarryPropagation::Strict => {
+                            let pinfo =
+                                carry_link::resolve_carry_persistent_info(&live_guard, new_alloc);
+                            if let Err(kind) = self.try_propagate_carry_mint_locked(
+                                &mut live_guard,
+                                flow,
+                                new_alloc,
+                                holder,
+                                pinfo,
+                                now_ns,
+                            ) {
+                                self.rollback_flow_matching_mode_locked(
+                                    &mut live_guard,
+                                    flow,
+                                    translated,
+                                    Some(false),
+                                    now_ns,
+                                    holder,
+                                    false,
+                                );
+                                if kind == carry_link::CarryContention::Terminal {
+                                    if let Some(t) = out_terminal.as_deref_mut() {
+                                        *t = true;
+                                    }
+                                }
+                                return RevalidationReserveResult::Conflict;
+                            }
+                        }
+                    }
+                }
+                *previous_snapshot = prev_snap;
                 return RevalidationReserveResult::InsertedNew;
             }
         }
-        // Never steal a port owned by a DIFFERENT live allocation: the bit CAS
-        // fails when the port is already occupied, so `reserve` returns false
-        // and we leave the incumbent (and the caller falls through to the next
-        // rule). The synced decision is authoritative on the wire, but on a
-        // healthy standby the owning RG is passive so no local flow should hold
-        // the port; if one does, not stealing is the safe choice.
-        // A synced session may mint a fresh persistent lease only while the
-        // persistent table has room. Existing leases returned through the
-        // join path above and do not consume another entry.
-        // Fold 3: claim the tracked-flow slot BEFORE the bitmap
-        // reserve and BEFORE the lease mint below. The mint
-        // creates a lease with `active_flows = 1` that is in no
-        // expiry index; if admission were only discovered lost
-        // at the insert (fold 2), that lease could never drain
-        // or be reclaimed. Admitting here means a loser never
-        // mints at all. (The bitmap reserve right after can
-        // still refuse — that path un-admits.)
         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = out_terminal.as_deref_mut() {
+                *t = true;
+            }
+            if let Some(displaced) = existing {
+                let mut live_guard = live.into_live();
+                if !live_guard.carry_targets.is_empty() {
+                    self.propagate_carry_release_mask_locked(
+                        &mut live_guard,
+                        flow,
+                        displaced,
+                        now_ns,
+                    );
+                }
+            }
             return RevalidationReserveResult::Conflict;
         }
         if !self.shared.occupancy[addr_index].reserve(translated.port) {
             self.shared.flows.unadmit_one();
+            if let Some(displaced) = existing {
+                let mut live_guard = live.into_live();
+                if !live_guard.carry_targets.is_empty() {
+                    self.propagate_carry_release_mask_locked(
+                        &mut live_guard,
+                        flow,
+                        displaced,
+                        now_ns,
+                    );
+                }
+            }
             return RevalidationReserveResult::Conflict;
         }
         // #7360: the FIRST session for this source mints the lease the rest will
@@ -7238,33 +8100,84 @@ impl PortAllocator {
                     } else {
                         None
                     },
-                    // #10789-F4: peer-synced imports (`replace_incumbent == true`)
-                    // are never re-exported; #19313 active revalidation rebuilds
-                    // a live local lease (`imported: false`) so #8121 still exports it.
-                    imported: replace_incumbent,
+                    // #10789-F4 / #19313 / #19314: explicit lease origin
+                    // preserved across sync (`imported: true`), revalidation
+                    // (`imported: false`), and pool-edit carry (preserves
+                    // source lease's `imported` flag).
+                    imported: imported_lease,
                     revoked: false,
                 },
             );
             persistent_key
         });
-        self.shared.flows.insert_admitted_in_shard(
-            &mut live.shard,
-            flow,
-            LiveAllocation {
-                translated,
-                persistent_key,
-                addr_index,
-                deterministic,
-                address_only: false,
-                // #6211 F2: the first holder. A stale-tuple replace lands here
-                // too, and correctly starts a FRESH mask — the previous tuple's
-                // holders were holding that tuple, not this one.
-                promotion_timeout_ns: None,
-                holders: holder.bit(),
-            },
-        );
+        let new_alloc = LiveAllocation {
+            translated,
+            persistent_key,
+            addr_index,
+            deterministic,
+            address_only: false,
+            // #6211 F2: the first holder. A stale-tuple replace lands here
+            // too, and correctly starts a FRESH mask — the previous tuple's
+            // holders were holding that tuple, not this one.
+            promotion_timeout_ns: None,
+            holders: holder.bit(),
+        };
+        self.shared
+            .flows
+            .insert_admitted_in_shard(&mut live.shard, flow, new_alloc);
         live.record_pat_owner(&flow, translated);
-        *previous_snapshot = live.previous_snapshot();
+        let prev_snap = live.previous_snapshot();
+        let mut live_guard = live.into_live();
+        if !live_guard.carry_targets.is_empty() {
+            if let Some(displaced) = existing {
+                self.propagate_carry_release_mask_locked(
+                    &mut live_guard,
+                    flow,
+                    displaced,
+                    now_ns,
+                );
+            }
+            match carry_propagation {
+                carry_link::CarryPropagation::BestEffort => {
+                    self.propagate_carry_reserve_best_effort_locked(
+                        &mut live_guard,
+                        flow,
+                        new_alloc,
+                        holder,
+                        now_ns,
+                    );
+                }
+                carry_link::CarryPropagation::Strict => {
+                    let pinfo =
+                        carry_link::resolve_carry_persistent_info(&live_guard, new_alloc);
+                    if let Err(kind) = self.try_propagate_carry_mint_locked(
+                        &mut live_guard,
+                        flow,
+                        new_alloc,
+                        holder,
+                        pinfo,
+                        now_ns,
+                    ) {
+                        self.rollback_flow_matching_mode_locked(
+                            &mut live_guard,
+                            flow,
+                            translated,
+                            Some(false),
+                            now_ns,
+                            holder,
+                            false,
+                        );
+                        if kind == carry_link::CarryContention::Terminal {
+                            if let Some(t) = out_terminal.as_deref_mut() {
+                                *t = true;
+                            }
+                        }
+                        return RevalidationReserveResult::Conflict;
+                    }
+                }
+            }
+        }
+        *previous_snapshot = prev_snap;
         RevalidationReserveResult::InsertedNew
     }
 
@@ -7357,9 +8270,44 @@ impl PortAllocator {
             persistent,
             capture_previous_holders,
             true,
+            true,
             previous_snapshot,
+            carry_link::CarryPropagation::BestEffort,
+            None,
         )
         .map(|(translated, _)| translated)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#19314: internal carry-target address-only reserve seam")]
+    fn reserve_address_only_maybe_persistent_with_carry(
+        &self,
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        addr_index: usize,
+        now_ns: u64,
+        holder: NatHolder,
+        persistent: Option<(PersistentSourceKey, u64)>,
+        capture_previous_holders: bool,
+        replace_incumbent: bool,
+        imported_lease: bool,
+        previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
+        carry_propagation: carry_link::CarryPropagation,
+        out_terminal: Option<&mut bool>,
+    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason> {
+        self.reserve_address_only_maybe_persistent_inner(
+            flow,
+            translated_ip,
+            addr_index,
+            now_ns,
+            holder,
+            persistent,
+            capture_previous_holders,
+            replace_incumbent,
+            imported_lease,
+            previous_snapshot,
+            carry_propagation,
+            out_terminal,
+        )
     }
 
     /// #19313: read-only ownership/conflict check for non-owning
@@ -7431,7 +8379,10 @@ impl PortAllocator {
             persistent,
             false,
             false,
+            false,
             &mut previous_snapshot,
+            carry_link::CarryPropagation::BestEffort,
+            None,
         )
     }
 
@@ -7446,7 +8397,10 @@ impl PortAllocator {
         persistent: Option<(PersistentSourceKey, u64)>,
         capture_previous_holders: bool,
         replace_incumbent: bool,
+        imported_lease: bool,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
+        carry_propagation: carry_link::CarryPropagation,
+        mut out_terminal: Option<&mut bool>,
     ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason> {
         let translated = TranslatedTuple {
             ip: translated_ip,
@@ -7476,10 +8430,55 @@ impl PortAllocator {
             if existing.translated == translated && (replace_incumbent || existing.address_only) {
                 let holder_bit = holder.bit();
                 let already_held = holder_bit == 0 || (existing.holders & holder_bit) != 0;
-                if let Some(slot) = live.shard.map.get_mut(&flow) {
+                let updated_alloc = if let Some(slot) = live.shard.map.get_mut(&flow) {
                     self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+                    Some(*slot)
+                } else {
+                    None
+                };
+                let prev_snap = live.previous_snapshot();
+                let mut live_guard = live.into_live();
+                if !already_held && !live_guard.carry_targets.is_empty() {
+                    if let Some(alloc) = updated_alloc {
+                        match carry_propagation {
+                            carry_link::CarryPropagation::BestEffort => {
+                                self.propagate_carry_reserve_best_effort_locked(
+                                    &mut live_guard,
+                                    flow,
+                                    alloc,
+                                    holder,
+                                    now_ns,
+                                );
+                            }
+                            carry_link::CarryPropagation::Strict => {
+                                let pinfo =
+                                    carry_link::resolve_carry_persistent_info(&live_guard, alloc);
+                                if let Err(kind) = self.try_propagate_carry_mint_locked(
+                                    &mut live_guard,
+                                    flow,
+                                    alloc,
+                                    holder,
+                                    pinfo,
+                                    now_ns,
+                                ) {
+                                    let mut shard = self.shared.flows.get_mut_shard(&flow);
+                                    if let Some(slot) = shard.map.get_mut(&flow) {
+                                        slot.holders &= !holder_bit;
+                                    }
+                                    if kind == carry_link::CarryContention::Terminal {
+                                        if let Some(t) = out_terminal.as_deref_mut() {
+                                            *t = true;
+                                        }
+                                    }
+                                    return Err(
+                                        super::source::SourceNatFailureReason::AllocatorExhausted,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-                *previous_snapshot = live.previous_snapshot();
+                *previous_snapshot = prev_snap;
                 return Ok((
                     existing.translated,
                     if already_held {
@@ -7520,6 +8519,9 @@ impl PortAllocator {
             >= self.shared.max_tracked_flows
         {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = out_terminal.as_deref_mut() {
+                *t = true;
+            }
             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
         }
         // #8132: resolve the lease BEFORE inserting the token, so a refused
@@ -7564,6 +8566,9 @@ impl PortAllocator {
             && self.persistent_lease_capacity_reached(&mut live, now_ns)
         {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = out_terminal.as_deref_mut() {
+                *t = true;
+            }
             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
         }
         if let Some((key, _)) = persistent {
@@ -7571,6 +8576,9 @@ impl PortAllocator {
                 && self.persistent_source_lease_capacity_reached(&mut live, &key, now_ns)
             {
                 self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                if let Some(t) = out_terminal.as_deref_mut() {
+                    *t = true;
+                }
                 return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
             }
         }
@@ -7579,13 +8587,10 @@ impl PortAllocator {
                 return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
             }
             if let Some(lease) = live.persistent_by_source.get(&persistent_key).copied() {
-                // A lease naming a DIFFERENT address than the wire does is
-                // config drift or a stale import. Refuse rather than retarget —
-                // the same posture #7360 takes on the port-bearing arm, and the
-                // caller falls through to the next rule. Deliberately NOT
-                // counted as exhaustion: nothing is full. (The caller discards
-                // the reason; the `Err` itself is the signal.)
                 if lease.translated != translated || lease.addr_index != addr_index {
+                    if let Some(t) = out_terminal.as_deref_mut() {
+                        *t = true;
+                    }
                     return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                 }
             }
@@ -7602,6 +8607,20 @@ impl PortAllocator {
         // committed except an incumbent unlink (snapshot-held).
         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = out_terminal.as_deref_mut() {
+                *t = true;
+            }
+            if let Some(displaced) = existing {
+                let mut live_guard = live.into_live();
+                if !live_guard.carry_targets.is_empty() {
+                    self.propagate_carry_release_mask_locked(
+                        &mut live_guard,
+                        flow,
+                        displaced,
+                        now_ns,
+                    );
+                }
+            }
             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
         }
         live.insert_address_only_owner(rkey, flow);
@@ -7643,8 +8662,8 @@ impl PortAllocator {
                     persistent_key,
                     lease_table::JoinPolicy {
                         timeout_ns,
-                        promote_imported: !replace_incumbent,
-                        refresh_expiry: !replace_incumbent,
+                        promote_imported: !imported_lease,
+                        refresh_expiry: !imported_lease,
                     },
                     now_ns,
                 ) {
@@ -7669,37 +8688,81 @@ impl PortAllocator {
                         deterministic: false,
                         deterministic_identity: None,
                         address_only: true,
-                        // #10789-F4 / #19313: peer-synced imports keep `imported: true`;
-                        // active revalidation rebuilds a local lease (`imported: false`).
-                        imported: replace_incumbent,
+                        // #10789-F4 / #19313 / #19314: explicit lease origin.
+                        imported: imported_lease,
                         revoked: false,
                     },
                 );
             }
             persistent_key
         });
-        self.shared.flows.insert_in_shard(
-            &mut live.shard,
-            flow,
-            LiveAllocation {
-                translated,
-                persistent_key,
-                // Inert for the release of an address-only record, which frees
-                // no port bit — but it is what the LOCAL
-                // `reserve_address_only_persistent` stores, and the standby's
-                // allocator state has to be readable as the same thing.
-                addr_index,
-                deterministic: false,
-                address_only: true,
-                // #6211 F2: the first holder of this synced/revalidated address-only token.
-                promotion_timeout_ns,
-                holders: holder.bit(),
-            },
-        );
+        let new_alloc = LiveAllocation {
+            translated,
+            persistent_key,
+            // Inert for the release of an address-only record, which frees
+            // no port bit — but it is what the LOCAL
+            // `reserve_address_only_persistent` stores, and the standby's
+            // allocator state has to be readable as the same thing.
+            addr_index,
+            deterministic: false,
+            address_only: true,
+            // #6211 F2: the first holder of this synced/revalidated address-only token.
+            promotion_timeout_ns,
+            holders: holder.bit(),
+        };
+        self.shared
+            .flows
+            .insert_in_shard(&mut live.shard, flow, new_alloc);
         self.shared
             .allocations_total
             .fetch_add(1, Ordering::Relaxed);
-        *previous_snapshot = live.previous_snapshot();
+        let prev_snap = live.previous_snapshot();
+        let mut live_guard = live.into_live();
+        if !live_guard.carry_targets.is_empty() {
+            if let Some(displaced) = existing {
+                self.propagate_carry_release_mask_locked(&mut live_guard, flow, displaced, now_ns);
+            }
+            match carry_propagation {
+                carry_link::CarryPropagation::BestEffort => {
+                    self.propagate_carry_reserve_best_effort_locked(
+                        &mut live_guard,
+                        flow,
+                        new_alloc,
+                        holder,
+                        now_ns,
+                    );
+                }
+                carry_link::CarryPropagation::Strict => {
+                    let pinfo =
+                        carry_link::resolve_carry_persistent_info(&live_guard, new_alloc);
+                    if let Err(kind) = self.try_propagate_carry_mint_locked(
+                        &mut live_guard,
+                        flow,
+                        new_alloc,
+                        holder,
+                        pinfo,
+                        now_ns,
+                    ) {
+                        self.rollback_flow_matching_mode_locked(
+                            &mut live_guard,
+                            flow,
+                            translated,
+                            Some(true),
+                            now_ns,
+                            holder,
+                            false,
+                        );
+                        if kind == carry_link::CarryContention::Terminal {
+                            if let Some(t) = out_terminal.as_deref_mut() {
+                                *t = true;
+                            }
+                        }
+                        return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                    }
+                }
+            }
+        }
+        *previous_snapshot = prev_snap;
         Ok((translated, RevalidationReserveResult::InsertedNew))
     }
 
@@ -8325,7 +9388,19 @@ impl PortAllocator {
         // install) reuses its first decision rather than re-keying.
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         if let Some(slot) = __shard.map.get_mut(&flow) {
+            let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
             let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+            let alloc_copy = *slot;
+            drop(__shard);
+            if was_absent && !live.carry_targets.is_empty() {
+                self.propagate_carry_reserve_best_effort_locked(
+                    &mut live,
+                    flow,
+                    alloc_copy,
+                    holder,
+                    0,
+                );
+            }
             return Ok(existing);
         }
         // Global flow-table cap (the address-only token lives in `live_by_flow`);
@@ -8363,38 +9438,60 @@ impl PortAllocator {
             {
                 continue;
             }
-            live.insert_address_only_owner(rkey, flow);
-            if !self.shared.flows.try_insert_in_shard(
-                &mut __shard,
-                flow,
-                LiveAllocation {
-                    translated,
-                    persistent_key: None,
-                    // No pool-port bit is claimed for an address-only token.
-                    // Address-only allocations still retain the selected pool
-                    // index for pool-reseed remapping; this is an absolute index
-                    // across the combined v4/v6 address family.
-                    addr_index: family_offset + rel,
-                    deterministic: false,
-                    address_only: true,
-                    // #6522: the ALLOCATING worker's holder bit. A locally-born session is
-                    // replicated to every SIBLING worker (`replicate_session_upsert` fans a
-                    // `WorkerLocalImport` entry to `peer_worker_commands`, which EXCLUDES
-                    // this worker) and each sibling reserves against this same record, so
-                    // without this bit the mask holds every worker EXCEPT the one actually
-                    // forwarding — and the last sibling replica to age-reap frees a
-                    // `(pool_addr, port)` still in use. Recording the owner here makes the
-                    // mask complete, so the port survives until the owner itself releases.
-                    promotion_timeout_ns: None,
-                    holders: holder.bit(),
-                },
-                self.shared.max_tracked_flows,
-            ) {
-                // Fold 2: admission lost — retract the owner
-                // token just published and report exhaustion.
-                live.remove_address_only_owner(&rkey);
-                self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-                return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+            let new_alloc = LiveAllocation {
+                translated,
+                persistent_key: None,
+                // No pool-port bit is claimed for an address-only token.
+                // Address-only allocations still retain the selected pool
+                // index for pool-reseed remapping; this is an absolute index
+                // across the combined v4/v6 address family.
+                addr_index: family_offset + rel,
+                deterministic: false,
+                address_only: true,
+                // #6522: the ALLOCATING worker's holder bit.
+                promotion_timeout_ns: None,
+                holders: holder.bit(),
+            };
+            if !live.carry_targets.is_empty() {
+                if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
+                    self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                }
+                drop(__shard);
+                if let Err(kind) =
+                    self.try_propagate_carry_mint_locked(&mut live, flow, new_alloc, holder, None, 0)
+                {
+                    self.shared.flows.unadmit_one();
+                    match kind {
+                        carry_link::CarryContention::Retryable => {
+                            __shard = self.shared.flows.get_mut_shard(&flow);
+                            continue;
+                        }
+                        carry_link::CarryContention::Terminal => {
+                            self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                            return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                        }
+                    }
+                }
+                __shard = self.shared.flows.get_mut_shard(&flow);
+                live.insert_address_only_owner(rkey, flow);
+                self.shared
+                    .flows
+                    .insert_admitted_in_shard(&mut __shard, flow, new_alloc);
+            } else {
+                live.insert_address_only_owner(rkey, flow);
+                if !self.shared.flows.try_insert_in_shard(
+                    &mut __shard,
+                    flow,
+                    new_alloc,
+                    self.shared.max_tracked_flows,
+                ) {
+                    // Fold 2: admission lost — retract the owner
+                    // token just published and report exhaustion.
+                    live.remove_address_only_owner(&rkey);
+                    self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+                }
             }
             self.shared
                 .allocations_total
@@ -8507,7 +9604,19 @@ impl PortAllocator {
         // decision rather than re-keying / double-counting the lease refcount.
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         if let Some(slot) = __shard.map.get_mut(&flow) {
+            let was_absent = holder.bit() != 0 && (slot.holders & holder.bit()) == 0;
             let existing = self.reenter_existing_locked(slot, holder, ReuseCount::Counted);
+            let alloc_copy = *slot;
+            drop(__shard);
+            if was_absent && !live.carry_targets.is_empty() {
+                self.propagate_carry_reserve_best_effort_locked(
+                    &mut live,
+                    flow,
+                    alloc_copy,
+                    holder,
+                    now_ns,
+                );
+            }
             return Ok(existing);
         }
         drop(__shard);
@@ -8662,57 +9771,8 @@ impl PortAllocator {
             dst_ip: flow.dst_ip,
             dst_port: flow.dst_port,
         };
-        let chosen = match reuse_addr {
-            // Pinned by an existing lease: single probe, no rotation.
-            Some((ip, idx)) => {
-                let rkey = rkey_for(ip);
-                let translated = TranslatedTuple {
-                    ip,
-                    port: flow.src_port,
-                };
-                (!live.address_only_owners.contains_key(&rkey)
-                    && !live.pat_owns_wire_identity(&flow, translated)
-                    && !live.persistent_address_only_contended_except(&flow, translated, Some(key)))
-                .then_some((ip, idx, rkey))
-            }
-            None => {
-                let abs =
-                    self.address_index(flow.src_ip, family_offset, family_len, address_persistent);
-                let start_rel = abs.saturating_sub(family_offset) % family_len;
-                // Sticky-by-source pools single-probe their chosen address;
-                // round-robin pools rotate through the whole pool.
-                let attempts = if address_persistent { 1 } else { family_len };
-                (0..attempts)
-                    .map(|offset| (start_rel + offset) % family_len)
-                    .find_map(|rel| {
-                        let ip = family_addresses.ip_at(rel);
-                        let rkey = rkey_for(ip);
-                        let translated = TranslatedTuple {
-                            ip,
-                            port: flow.src_port,
-                        };
-                        (!live.address_only_owners.contains_key(&rkey)
-                            && !live.pat_owns_wire_identity(&flow, translated)
-                            && !live
-                                .persistent_address_only_contended_except(&flow, translated, None))
-                        .then_some((ip, family_offset + rel, rkey))
-                    })
-            }
-        };
-        let Some((translated_ip, addr_index, rkey)) = chosen else {
-            self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
-            return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
-        };
-
-        // Lease-table pressure cap for a FRESH lease, mirroring
-        // `allocate_translation_locked`: one bounded GC pass, then treat a still-
-        // full table as exhaustion.
-        // #9158: `live_mode_mismatch` inserts NO lease (see the arm above), so the
-        // LEASE-table pressure cap does not apply to it -- gating it here would
-        // refuse a flow on behalf of a table it is not about to grow.
-        // #16013: per-source fairness for the same fresh lease, checked after
-        // the pool-global pass so both get their pressure-GC chance; like that
-        // pass it does not apply to a mode-mismatch flow (no lease is minted).
+        // #19314: check lease-table capacity BEFORE probing carry targets so a
+        // refused local mint never reserves and rolls back a successor target.
         if !reusing
             && !live_mode_mismatch
             && live.persistent_by_source.len() >= self.shared.max_tracked_flows
@@ -8731,6 +9791,124 @@ impl PortAllocator {
             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
         }
 
+        let has_carry = !live.carry_targets.is_empty();
+        let chosen = match reuse_addr {
+            // Pinned by an existing lease: single probe, no rotation.
+            Some((ip, idx)) => {
+                let rkey = rkey_for(ip);
+                let translated = TranslatedTuple {
+                    ip,
+                    port: flow.src_port,
+                };
+                let local_ok = !live.address_only_owners.contains_key(&rkey)
+                    && !live.pat_owns_wire_identity(&flow, translated)
+                    && !live.persistent_address_only_contended_except(&flow, translated, Some(key));
+                if !local_ok {
+                    None
+                } else if has_carry {
+                    // #19314: atomic `Strict` propagation into carry targets
+                    // BEFORE committing locally (no check-unlock-mutate TOCTOU).
+                    let candidate_alloc = LiveAllocation {
+                        translated,
+                        persistent_key: Some(key),
+                        addr_index: idx,
+                        deterministic: false,
+                        address_only: true,
+                        promotion_timeout_ns: None,
+                        holders: holder.bit(),
+                    };
+                    let pinfo = Some(carry_link::CarryPersistentInfo {
+                        key,
+                        timeout_ns,
+                        deterministic: false,
+                        imported: false,
+                    });
+                    if self
+                        .try_propagate_carry_mint_locked(
+                            &mut live,
+                            flow,
+                            candidate_alloc,
+                            holder,
+                            pinfo,
+                            now_ns,
+                        )
+                        .is_ok()
+                    {
+                        Some((ip, idx, rkey, true))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some((ip, idx, rkey, false))
+                }
+            }
+            None => {
+                let abs =
+                    self.address_index(flow.src_ip, family_offset, family_len, address_persistent);
+                let start_rel = abs.saturating_sub(family_offset) % family_len;
+                // Sticky-by-source pools single-probe their chosen address;
+                // round-robin pools rotate through the whole pool.
+                let attempts = if address_persistent { 1 } else { family_len };
+                let pinfo = (!live_mode_mismatch).then_some(carry_link::CarryPersistentInfo {
+                    key,
+                    timeout_ns,
+                    deterministic: false,
+                    imported: false,
+                });
+                let mut found = None;
+                for offset in 0..attempts {
+                    let rel = (start_rel + offset) % family_len;
+                    let ip = family_addresses.ip_at(rel);
+                    let rkey = rkey_for(ip);
+                    let translated = TranslatedTuple {
+                        ip,
+                        port: flow.src_port,
+                    };
+                    let local_ok = !live.address_only_owners.contains_key(&rkey)
+                        && !live.pat_owns_wire_identity(&flow, translated)
+                        && !live.persistent_address_only_contended_except(&flow, translated, None);
+                    if !local_ok {
+                        continue;
+                    }
+                    let idx = family_offset + rel;
+                    if has_carry {
+                        let candidate_alloc = LiveAllocation {
+                            translated,
+                            persistent_key: if live_mode_mismatch { None } else { Some(key) },
+                            addr_index: idx,
+                            deterministic: false,
+                            address_only: true,
+                            promotion_timeout_ns: None,
+                            holders: holder.bit(),
+                        };
+                        match self.try_propagate_carry_mint_locked(
+                            &mut live,
+                            flow,
+                            candidate_alloc,
+                            holder,
+                            pinfo,
+                            now_ns,
+                        ) {
+                            Ok(()) => {
+                                found = Some((ip, idx, rkey, true));
+                                break;
+                            }
+                            Err(carry_link::CarryContention::Retryable) => continue,
+                            Err(carry_link::CarryContention::Terminal) => break,
+                        }
+                    } else {
+                        found = Some((ip, idx, rkey, false));
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        let Some((translated_ip, addr_index, rkey, carry_applied)) = chosen else {
+            self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
+            return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
+        };
+
         let translated = TranslatedTuple {
             ip: translated_ip,
             port: flow.src_port,
@@ -8740,6 +9918,17 @@ impl PortAllocator {
         // Fold 2: claim the tracked slot atomically BEFORE the
         // owner/lease commit below.
         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
+            if carry_applied {
+                self.propagate_carry_release_locked(
+                    &mut live,
+                    flow,
+                    translated,
+                    Some(true),
+                    now_ns,
+                    holder,
+                    true,
+                );
+            }
             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
         }
@@ -8769,15 +9958,7 @@ impl PortAllocator {
             }
             self.shared.reuses_total.fetch_add(1, Ordering::Relaxed);
         } else if live_mode_mismatch {
-            // #9158: the stale PAT lease is STILL IN THE MAP and still owns its
-            // occupancy bit. Inserting here would overwrite that record under the
-            // same `PersistentSourceKey` -- the same orphan this fix removes,
-            // reached by a different route. This flow is served unpinned instead;
-            // `persistent_key: None` below keeps its teardown from touching a
-            // lease it does not own.
-            //
-            // `allocations_total` is deliberately NOT bumped: it counts LEASES
-            // minted, and this path mints none.
+            // #9158: leave the stale PAT lease standing; serve unpinned.
         } else {
             // The batch/per-key clear fence survives this fresh local lease.
             live.insert_persistent_lease(
@@ -8817,35 +9998,22 @@ impl PortAllocator {
                 persistent_permit_epoch,
             );
         }
+        let new_alloc = LiveAllocation {
+            translated,
+            // #9158: a flow served AROUND a live mode-mismatched lease owns no
+            // lease, so it must not name one.
+            persistent_key: if live_mode_mismatch { None } else { Some(key) },
+            addr_index,
+            deterministic: false,
+            address_only: true,
+            promotion_timeout_ns,
+            holders: holder.bit(),
+        };
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
-        self.shared.flows.insert_in_shard(
-            &mut __shard,
-            flow,
-            LiveAllocation {
-                translated,
-                // #9158: a flow served AROUND a live mode-mismatched lease owns no
-                // lease, so it must not name one. With `Some(key)` its release
-                // would run `complete_persistent_lease_locked` against the
-                // SURVIVING PAT lease and decrement a refcount this flow never
-                // incremented -- driving `active_flows` to 0 while that lease's
-                // own PAT flows are still forwarding, which hands the lease to GC
-                // and frees a port still in use.
-                persistent_key: if live_mode_mismatch { None } else { Some(key) },
-                addr_index,
-                deterministic: false,
-                address_only: true,
-                // #6522: the ALLOCATING worker's holder bit. A locally-born session is
-                // replicated to every SIBLING worker (`replicate_session_upsert` fans a
-                // `WorkerLocalImport` entry to `peer_worker_commands`, which EXCLUDES
-                // this worker) and each sibling reserves against this same record, so
-                // without this bit the mask holds every worker EXCEPT the one actually
-                // forwarding — and the last sibling replica to age-reap frees a
-                // `(pool_addr, port)` still in use. Recording the owner here makes the
-                // mask complete, so the port survives until the owner itself releases.
-                promotion_timeout_ns,
-                holders: holder.bit(),
-            },
-        );
+        self.shared
+            .flows
+            .insert_in_shard(&mut __shard, flow, new_alloc);
+        drop(__shard);
         Ok(translated)
     }
 
@@ -9475,10 +10643,24 @@ impl SourceNatReservationSnapshot {
                 );
                 live.insert_persistent_lease(key, previous_lease_rec);
             }
-            if let Some(slot) = __shard.map.get_mut(&self.flow) {
+            let restored_alloc = if let Some(slot) = __shard.map.get_mut(&self.flow) {
                 slot.holders |= previous.holders;
+                Some(*slot)
+            } else {
+                None
+            };
+            drop(__shard);
+            if !live.carry_targets.is_empty() {
+                if let Some(alloc) = restored_alloc {
+                    self.allocator.propagate_carry_reserve_mask_locked(
+                        &mut live,
+                        self.flow,
+                        alloc,
+                        previous.holders,
+                        now_ns,
+                    );
+                }
             }
-            let _ = now_ns;
             return true;
         }
         // #15956 fold: displaced-restore cap. Restoring an ABSENT
@@ -9527,6 +10709,16 @@ impl SourceNatReservationSnapshot {
             .shared
             .flows
             .insert_in_shard(&mut __shard, self.flow, previous);
+        drop(__shard);
+        if !live.carry_targets.is_empty() {
+            self.allocator.propagate_carry_reserve_mask_locked(
+                &mut live,
+                self.flow,
+                previous,
+                previous.holders,
+                now_ns,
+            );
+        }
         true
     }
 }
