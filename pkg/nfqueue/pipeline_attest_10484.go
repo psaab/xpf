@@ -799,11 +799,34 @@ func d11GoFrameDigest(payload []byte, lease ReinjectLease, origin CaptureOrigin,
 }
 
 func (p *CapturePipeline) dispatchAttestEligible(frames []CaptureFrame) {
+	state := D11Inactive
+	if p != nil && p.attestation != nil && p.attestation.Armer != nil {
+		state = p.attestation.Armer.State()
+	}
+	p.dispatchAttestEligibleWithState(frames, state, 1)
+}
+
+func (p *CapturePipeline) dispatchAttestEligibleWithState(frames []CaptureFrame, state D11ArmState, window int) {
 	if p == nil || p.attestation == nil || p.attestation.Armer == nil {
 		p.submitEligible(frames)
 		return
 	}
-	state := p.attestation.Armer.State()
+	// #19392: if eligibleLockedWithWindow claimed >1 frame per flow while D11
+	// was inactive/disarmed, never split a multi-frame same-flow slice into
+	// attestSubmit (which assumes 1-in-flight per flow); keep the already-
+	// claimed ordinary batch together so the next dispatchEligible iteration
+	// observes the armed state at window=1.
+	if window > 1 {
+		p.submitEligible(frames)
+		return
+	}
+	if state == D11Armed {
+		// Re-check for a concurrent Armed -> Draining transition; window is
+		// already 1 so attestSubmit safely handles 1 frame per flow.
+		if cur := p.attestation.Armer.State(); cur == D11Draining {
+			state = cur
+		}
+	}
 	if state == D11Draining {
 		// Draining is fail-closed for the attestation selector: a
 		// marker-carrying frame must go through the deny-only
@@ -964,6 +987,11 @@ func (p *CapturePipeline) attestSubmit(frames []CaptureFrame) {
 				p.finishFrame(frame, VerdictDrop)
 			}
 		}
+		if p != nil {
+			p.mu.Lock()
+			p.releaseClaimedFlowsLocked(frames)
+			p.mu.Unlock()
+		}
 		return
 	}
 	p.submitGate.RLock()
@@ -978,6 +1006,9 @@ func (p *CapturePipeline) attestSubmit(frames []CaptureFrame) {
 			p.emitD11Deny(frame, ReasonStaleGeneration)
 			p.finishFrame(frame, VerdictDrop)
 		}
+		p.mu.Lock()
+		p.releaseClaimedFlowsLocked(frames)
+		p.mu.Unlock()
 		p.submitGate.RUnlock()
 		p.drainDeadlineCancelQueue()
 		return
@@ -1021,14 +1052,16 @@ func (p *CapturePipeline) attestSubmit(frames []CaptureFrame) {
 			continue
 		}
 		item := &pendingReinject{frame: frame, lease: lease, admissionPending: true, ledger: p.attestation.Ledger, ledgerKey: key}
-		flow.pending = item
-		flow.dispatching = false
+		flow.addInFlight(item)
 		p.pending[lease.RequestID] = item
 		p.stats.Adjudicated++
 		p.mu.Unlock()
 		admitted = append(admitted, AdjudicatedFrame{Frame: frame, Origin: frame.origin, Lease: lease, ZoneID: evaluation.ZoneID, IfID: evaluation.IfID})
 		pending = append(pending, item)
 	}
+	p.mu.Lock()
+	p.releaseClaimedFlowsLocked(frames)
+	p.mu.Unlock()
 	if len(admitted) == 0 {
 		p.submitGate.RUnlock()
 		p.drainDeadlineCancelQueue()
@@ -1048,11 +1081,13 @@ func (p *CapturePipeline) deadlineFailedState(item *pendingReinject) bool {
 	}
 	delete(p.pending, item.lease.RequestID)
 	early := item.earlyCompletion
+	var removePending *pendingReinject
 	if early == nil {
-		if flow := p.flows[item.frame.FlowKey]; flow != nil && flow.pending == item {
-			flow.pending = nil
-		}
+		removePending = item
+	} else {
+		p.markFlowRetiringLocked(item)
 	}
+	flowKey, flowInstance := p.reserveFinishFrameLocked(item.frame, removePending)
 	item.earlyCompletion = nil
 	item.admissionPending = false
 	p.stats.Refused++
@@ -1072,7 +1107,7 @@ func (p *CapturePipeline) deadlineFailedState(item *pendingReinject) bool {
 			}, "Uncertain")
 		}
 	}
-	p.finishFrame(item.frame, VerdictDrop)
+	p.finishReservedFrame(item.frame, VerdictDrop, flowKey, flowInstance)
 	if early != nil {
 		p.retirePendingFlow(item)
 		return true
@@ -1091,6 +1126,8 @@ func (p *CapturePipeline) admissionFailedState(item *pendingReinject, code strin
 	}
 	delete(p.pending, item.lease.RequestID)
 	early := item.earlyCompletion
+	p.markFlowRetiringLocked(item)
+	flowKey, flowInstance := p.reserveFinishFrameLocked(item.frame, nil)
 	item.earlyCompletion = nil
 	item.admissionPending = false
 	p.stats.Uncertain++
@@ -1107,7 +1144,7 @@ func (p *CapturePipeline) admissionFailedState(item *pendingReinject, code strin
 			}, "Uncertain")
 		}
 	}
-	p.finishFrame(item.frame, VerdictDrop)
+	p.finishReservedFrame(item.frame, VerdictDrop, flowKey, flowInstance)
 	p.retirePendingFlow(item)
 	return true
 }
@@ -1137,11 +1174,13 @@ func (p *CapturePipeline) applyAdmission(item *pendingReinject, admission Reinje
 		}
 		delete(p.pending, item.lease.RequestID)
 		early := item.earlyCompletion
+		var removePending *pendingReinject
 		if early == nil {
-			if flow := p.flows[item.frame.FlowKey]; flow != nil && flow.pending == item {
-				flow.pending = nil
-			}
+			removePending = item
+		} else {
+			p.markFlowRetiringLocked(item)
 		}
+		flowKey, flowInstance := p.reserveFinishFrameLocked(item.frame, removePending)
 		item.earlyCompletion = nil
 		item.admissionPending = false
 		p.stats.Refused++
@@ -1161,7 +1200,7 @@ func (p *CapturePipeline) applyAdmission(item *pendingReinject, admission Reinje
 				}, "Uncertain")
 			}
 		}
-		p.finishFrame(item.frame, VerdictDrop)
+		p.finishReservedFrame(item.frame, VerdictDrop, flowKey, flowInstance)
 		if early != nil {
 			p.retirePendingFlow(item)
 		}

@@ -12,8 +12,8 @@ use crate::io_uring_write::WriteResult;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Aggregate live descriptor budget: queued + write-started + terminal but
 /// not yet drained. A descriptor releases this slot only at completion drain.
@@ -739,6 +739,7 @@ struct CoreInner {
 /// bookkeeping; the q0 writer performs its TUN syscall outside it.
 pub(crate) struct ReinjectCore {
     inner: Mutex<CoreInner>,
+    ready_cv: Condvar,
 }
 
 impl ReinjectCore {
@@ -756,6 +757,7 @@ impl ReinjectCore {
                 terminal_tombstone_overflow: false,
                 shutdown: false,
             }),
+            ready_cv: Condvar::new(),
         })
     }
 
@@ -783,6 +785,7 @@ impl ReinjectCore {
             permit_open,
             queue_epochs,
         );
+        let mut notify = false;
         if accepted {
             if !prev_run.is_empty() && prev_run.as_str() != run_id {
                 // A daemon restart starts a fresh run timeline; old-run
@@ -793,12 +796,19 @@ impl ReinjectCore {
                 // terminal ID tombstones, so clear them only after the purge
                 // because the daemon restarts its request-ID sequence.
                 let ids: Vec<u64> = inner.entries.keys().copied().collect();
-                Self::purge_ids(&mut inner, &ids);
+                if !ids.is_empty() {
+                    Self::purge_ids(&mut inner, &ids);
+                    notify = true;
+                }
                 inner.terminal_tombstones.clear();
                 inner.terminal_tombstone_overflow = false;
             }
         } else {
             inner.stats.epoch_rejects += 1;
+        }
+        drop(inner);
+        if notify {
+            self.ready_cv.notify_all();
         }
         accepted
     }
@@ -1186,7 +1196,11 @@ impl ReinjectCore {
                 PreWrite::Proceed
             }
             PreWrite::Fenced => {
-                Self::terminalize(&mut inner, lease.request_id, ReinjectOutcome::Fenced, 0);
+                let notify = Self::terminalize(&mut inner, lease.request_id, ReinjectOutcome::Fenced, 0);
+                drop(inner);
+                if notify {
+                    self.ready_cv.notify_all();
+                }
                 PreWrite::Fenced
             }
             other => other,
@@ -1219,7 +1233,12 @@ impl ReinjectCore {
         {
             return false;
         }
-        Self::terminalize(&mut inner, lease.request_id, outcome, bytes)
+        let terminalized = Self::terminalize(&mut inner, lease.request_id, outcome, bytes);
+        drop(inner);
+        if terminalized {
+            self.ready_cv.notify_all();
+        }
+        terminalized
     }
 
     /// Join a Rust D11 worker verdict to the Go-facing completion table.
@@ -1260,7 +1279,12 @@ impl ReinjectCore {
         if is_would_permit && entry.write_armed {
             return true;
         }
-        Self::terminalize_with_reason(&mut inner, request_id, outcome, 0, reason)
+        let terminalized = Self::terminalize_with_reason(&mut inner, request_id, outcome, 0, reason);
+        drop(inner);
+        if terminalized {
+            self.ready_cv.notify_all();
+        }
+        terminalized
     }
 
     /// Arm the leased adjudicated-TUN write for one worker-adjudicated
@@ -1308,7 +1332,12 @@ impl ReinjectCore {
         {
             return false;
         }
-        Self::terminalize(&mut inner, lease.request_id, ReinjectOutcome::Refused, 0)
+        let terminalized = Self::terminalize(&mut inner, lease.request_id, ReinjectOutcome::Refused, 0);
+        drop(inner);
+        if terminalized {
+            self.ready_cv.notify_all();
+        }
+        terminalized
     }
 
     pub(crate) fn cancel(&self, scope: &CancelScope) -> Vec<u64> {
@@ -1353,7 +1382,36 @@ impl ReinjectCore {
                 _ => {}
             }
         }
+        drop(inner);
+        if !cancelled.is_empty() {
+            self.ready_cv.notify_all();
+        }
         cancelled
+    }
+
+    fn peek_ready_locked(inner: &mut CoreInner, max: usize) -> Vec<ReinjectCompletion> {
+        if max == 0 || inner.ready_count == 0 {
+            return Vec::new();
+        }
+        let mut output = Vec::new();
+        for queue in inner.flow_order.values() {
+            for &id in queue {
+                if output.len() >= max {
+                    return output;
+                }
+                if inner.reserved.contains(&id) {
+                    break;
+                }
+                match inner.entries.get(&id).map(|entry| &entry.state) {
+                    Some(EntryState::Terminal(completion)) => {
+                        inner.reserved.insert(id);
+                        output.push(completion.clone());
+                    }
+                    _ => break,
+                }
+            }
+        }
+        output
     }
 
     /// Reserve terminal heads for a socket write without removing them.
@@ -1362,32 +1420,30 @@ impl ReinjectCore {
             return Vec::new();
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut output = Vec::new();
-        let mut offsets: BTreeMap<u64, usize> = BTreeMap::new();
-        let mut batch_ids = BTreeSet::new();
-        while output.len() < max {
-            let id = inner.flow_order.iter().find_map(|(flow, queue)| {
-                let offset = *offsets.get(flow).unwrap_or(&0);
-                let id = *queue.get(offset)?;
-                if inner.reserved.contains(&id) && !batch_ids.contains(&id) {
-                    return None;
-                }
-                match inner.entries.get(&id).map(|e| &e.state) {
-                    Some(EntryState::Terminal(_)) => Some((*flow, id, offset)),
-                    _ => None,
-                }
-            });
-            let Some((flow, id, offset)) = id else { break };
-            offsets.insert(flow, offset + 1);
-            inner.reserved.insert(id);
-            batch_ids.insert(id);
-            if let Some(EntryState::Terminal(completion)) =
-                inner.entries.get(&id).map(|entry| &entry.state)
-            {
-                output.push(completion.clone());
-            }
+        Self::peek_ready_locked(&mut inner, max)
+    }
+
+    /// Reserve ready terminal heads immediately if available; otherwise block
+    /// on `ready_cv` until completions arrive, `shutdown()` runs, or `timeout`
+    /// elapses, then reserve any newly ready heads (#19392).
+    pub(crate) fn peek_ready_or_wait(
+        &self,
+        max: usize,
+        timeout: Duration,
+    ) -> Vec<ReinjectCompletion> {
+        if max == 0 {
+            return Vec::new();
         }
-        output
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = Self::peek_ready_locked(&mut inner, max);
+        if !batch.is_empty() || timeout.is_zero() {
+            return batch;
+        }
+        let (mut inner, _) = self
+            .ready_cv
+            .wait_timeout(inner, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        Self::peek_ready_locked(&mut inner, max)
     }
 
     /// Commit a previously reserved batch after a complete framed write.
@@ -1434,8 +1490,13 @@ impl ReinjectCore {
     /// Return a failed socket-write batch to the ready table verbatim.
     pub(crate) fn release_ready(&self, ids: &[u64]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released = false;
         for id in ids {
-            inner.reserved.remove(id);
+            released |= inner.reserved.remove(id);
+        }
+        drop(inner);
+        if released {
+            self.ready_cv.notify_all();
         }
     }
 
@@ -1461,7 +1522,13 @@ impl ReinjectCore {
             .iter()
             .filter_map(|(id, entry)| (entry.connection_id == connection_id).then_some(*id))
             .collect();
-        Self::purge_ids(&mut inner, &ids)
+        let purged = Self::purge_ids(&mut inner, &ids);
+        let notify = !ids.is_empty();
+        drop(inner);
+        if notify {
+            self.ready_cv.notify_all();
+        }
+        purged
     }
 
 
@@ -1523,6 +1590,8 @@ impl ReinjectCore {
         for id in ids {
             Self::terminalize(&mut inner, id, ReinjectOutcome::Cancelled, 0);
         }
+        drop(inner);
+        self.ready_cv.notify_all();
     }
 
 

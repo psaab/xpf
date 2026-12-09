@@ -274,19 +274,72 @@ func (a *IpsecCapturePipeline) Start() error {
 	// re-baselining would turn a partial run into a false delivery claim.
 	a.establishDeliveredBaseline()
 
+	const (
+		actorDrainBatch          = 256
+		actorBurstRounds         = 16
+		actorActiveSweepInterval = time.Millisecond
+		actorIdleSweepInterval   = 50 * time.Millisecond
+	)
+
 	var workers sync.WaitGroup
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
+		completionCh := a.pipeline.StartCompletionReader()
+		defer a.pipeline.StopCompletionReader()
+		handoffCh := a.pipeline.Wakeup()
+		sweep := time.NewTimer(actorIdleSweepInterval)
+		defer sweep.Stop()
+		armedActive := false
+		sweepFired := false
+
+		resetSweep := func(active bool) {
+			if !sweepFired && !sweep.Stop() {
+				select {
+				case <-sweep.C:
+				default:
+				}
+			}
+			if active {
+				sweep.Reset(actorActiveSweepInterval)
+			} else {
+				sweep.Reset(actorIdleSweepInterval)
+			}
+			armedActive = active
+			sweepFired = false
+		}
+
 		for {
+			for burst := 0; burst < actorBurstRounds; burst++ {
+				if ctx.Err() != nil {
+					return
+				}
+				drained := a.pipeline.Drain(actorDrainBatch)
+				resolved := a.pipeline.Poll(time.Now())
+				if drained == 0 && resolved == 0 && !a.pipeline.HasHandoff() {
+					break
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			// If more handoff frames or buffered completions remain after the
+			// bounded burst yield, continue immediately rather than parking on
+			// select/sweep (#19392).
+			if a.pipeline.HasReadyWork() {
+				continue
+			}
+			active := a.pipeline.HasPendingWork()
+			if sweepFired || active != armedActive {
+				resetSweep(active)
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
-				a.pipeline.Drain(64)
-				a.pipeline.Poll(now)
+			case <-handoffCh:
+			case <-completionCh:
+			case <-sweep.C:
+				sweepFired = true
 			}
 		}
 	}()

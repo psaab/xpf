@@ -47,7 +47,12 @@ func TestCapturePipelineEnqueueStampsAcceptedPacketAuthority9506(t *testing.T) {
 	if err := p.Enqueue(lagging(1)); err != nil {
 		t.Fatal(err)
 	}
-	frame := <-p.handoff
+	p.mu.Lock()
+	frame, ok := p.handoff.popOne()
+	p.mu.Unlock()
+	if !ok {
+		t.Fatal("expected enqueued frame in handoff")
+	}
 	if frame.ConfigGeneration != authority.ConfigGeneration ||
 		frame.FIBGeneration != authority.FIBGeneration ||
 		frame.PMechInventoryGeneration != authority.PMechInventoryGeneration ||

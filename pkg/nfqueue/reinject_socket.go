@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +41,8 @@ const (
 	reinjectDeadlineClockMonotonic = 1
 	reinjectMaxAckDeadline         = time.Second
 	reinjectSubmitPMechTailLen     = 81
+	reinjectDefaultTimeout         = 5 * time.Millisecond
+	reinjectMaxPendingCompletions  = 4096
 
 	// ReinjectSubmitFlagForward mirrors the Rust SUBMIT_FLAG_FORWARD bit:
 	// the submitting plane asks the worker to convert a successful D13/D14
@@ -128,10 +131,146 @@ type SocketReinjectSubmitter struct {
 	announceSet     bool
 	announcePayload []byte
 
-	completeMu         sync.Mutex
-	complete           net.Conn
-	completeBuf        []byte
-	pendingCompletions []ReinjectCompletion
+	completeMu          sync.Mutex
+	complete            net.Conn
+	completeBuf         []byte
+	readScratch         []byte
+	readDeadlineArmed   bool
+	pendingCompletions  []ReinjectCompletion
+	completeErr         error
+	asyncMode           bool
+	asyncModeAtomic     atomic.Bool
+	readerRunning       bool
+	readerRunningAtomic atomic.Bool
+	readerStopCh        chan struct{}
+	readerDoneCh        chan struct{}
+	completeNotify      chan struct{}
+	drainSignal         chan struct{}
+	closed              bool
+}
+
+func (s *SocketReinjectSubmitter) readTimeout() time.Duration {
+	if s.timeout > 0 {
+		return s.timeout
+	}
+	return reinjectDefaultTimeout
+}
+
+func isClosedChan(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *SocketReinjectSubmitter) signalCompleteNotifyLocked() {
+	if s.completeNotify == nil {
+		return
+	}
+	select {
+	case s.completeNotify <- struct{}{}:
+	default:
+	}
+}
+
+// StartCompletionReader enables event-driven completion delivery and returns a
+// 1-buffered notification channel signaled whenever completions or stream
+// errors arrive (#19392). Dialing stays lazy until SubmitAdjudicated connects
+// or pending work requires it.
+func (s *SocketReinjectSubmitter) StartCompletionReader() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.completeMu.Lock()
+	defer s.completeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	if s.completeNotify == nil {
+		s.completeNotify = make(chan struct{}, 1)
+	}
+	if s.drainSignal == nil {
+		s.drainSignal = make(chan struct{}, 1)
+	}
+	s.asyncMode = true
+	s.asyncModeAtomic.Store(true)
+	if s.complete != nil && !s.readerRunning {
+		s.spawnCompletionReaderLocked()
+	}
+	return s.completeNotify
+}
+
+// HasBufferedCompletions reports whether decoded completions or a latched
+// completion stream error are already queued for immediate Poll consumption.
+func (s *SocketReinjectSubmitter) HasBufferedCompletions() bool {
+	if s == nil {
+		return false
+	}
+	s.completeMu.Lock()
+	has := len(s.pendingCompletions) > 0 || s.completeErr != nil
+	s.completeMu.Unlock()
+	return has
+}
+
+// StopCompletionReader halts and joins the background completion reader without
+// closing the submit stream or marking the submitter permanently closed.
+func (s *SocketReinjectSubmitter) StopCompletionReader() {
+	if s == nil {
+		return
+	}
+	s.completeMu.Lock()
+	done := s.stopCompletionReaderLocked()
+	s.completeMu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func (s *SocketReinjectSubmitter) stopCompletionReaderLocked() chan struct{} {
+	s.asyncMode = false
+	s.asyncModeAtomic.Store(false)
+	if s.readerStopCh != nil && !isClosedChan(s.readerStopCh) {
+		close(s.readerStopCh)
+	}
+	if s.complete != nil {
+		_ = s.complete.Close()
+		s.complete = nil
+		s.readDeadlineArmed = false
+	}
+	if !s.readerRunning {
+		return nil
+	}
+	return s.readerDoneCh
+}
+
+func (s *SocketReinjectSubmitter) ensureCompletionReader() {
+	if !s.asyncModeAtomic.Load() || s.readerRunningAtomic.Load() {
+		return
+	}
+	s.completeMu.Lock()
+	if s.asyncMode && !s.readerRunning && !s.closed {
+		s.spawnCompletionReaderLocked()
+	}
+	s.completeMu.Unlock()
+}
+
+func (s *SocketReinjectSubmitter) spawnCompletionReaderLocked() {
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	s.readerStopCh = stopCh
+	s.readerDoneCh = doneCh
+	s.readerRunning = true
+	s.readerRunningAtomic.Store(true)
+	adoptedConn := s.complete
+	adoptedBuf := s.completeBuf
+	s.completeBuf = nil
+	s.readDeadlineArmed = false
+	go s.completeReaderLoop(stopCh, doneCh, adoptedConn, adoptedBuf)
 }
 
 // NewSocketReinjectSubmitter constructs a lazy two-socket client. Dialing is
@@ -273,27 +412,113 @@ func (s *SocketReinjectSubmitter) SubmitAdjudicated(frames []AdjudicatedFrame) (
 		return nil, fmt.Errorf("nfqueue: reinject batch %d exceeds cap %d", len(frames), reinjectMaxFrames)
 	}
 	s.submitMu.Lock()
-	defer s.submitMu.Unlock()
 	if err := s.ensureSubmitLocked(); err != nil {
+		s.submitMu.Unlock()
 		return nil, fmt.Errorf("nfqueue: connect reinject submit: %w", err)
 	}
 	payload, err := encodeSubmitBatch(frames)
 	if err != nil {
+		s.submitMu.Unlock()
 		return nil, err
 	}
 	admitPayload, err := s.roundTripLocked(s.submit, reinjectMsgSubmitBatch, payload)
 	if err != nil {
 		_ = s.submit.Close()
 		s.submit = nil
+		s.submitMu.Unlock()
 		return nil, err
 	}
 	admissions, err := decodeAdmissions(admitPayload)
 	if err != nil {
 		_ = s.submit.Close()
 		s.submit = nil
+		s.submitMu.Unlock()
 		return nil, err
 	}
+	s.submitMu.Unlock()
+	// Start the completion reader strictly outside submitMu so submit and
+	// completion streams never nest locks (#19392).
+	s.ensureCompletionReader()
 	return admissions, nil
+}
+
+func (s *SocketReinjectSubmitter) popPendingCompletionsLocked(max uint32) []ReinjectCompletion {
+	if len(s.pendingCompletions) == 0 || max == 0 {
+		return nil
+	}
+	n := min(int(max), len(s.pendingCompletions))
+	var out []ReinjectCompletion
+	if n == len(s.pendingCompletions) {
+		out = s.pendingCompletions
+		s.pendingCompletions = nil
+	} else {
+		out = s.pendingCompletions[:n:n]
+		s.pendingCompletions = s.pendingCompletions[n:]
+	}
+	if s.drainSignal != nil && len(s.pendingCompletions) < reinjectMaxPendingCompletions {
+		select {
+		case s.drainSignal <- struct{}{}:
+		default:
+		}
+	}
+	return out
+}
+
+func (s *SocketReinjectSubmitter) ensureReadScratchLocked() []byte {
+	if len(s.readScratch) == 0 {
+		s.readScratch = make([]byte, 8192)
+	}
+	return s.readScratch
+}
+
+func (s *SocketReinjectSubmitter) resetCompleteLocked() {
+	if s.complete != nil {
+		_ = s.complete.Close()
+		s.complete = nil
+	}
+	s.completeBuf = nil
+	s.readDeadlineArmed = false
+}
+
+// TryDrainReinjectCompletions drains all immediately available completions up
+// to max without blocking on an idle completion socket (#19392). When
+// hasPending is false and no completion stream is connected yet, it returns
+// immediately without dialing.
+func (s *SocketReinjectSubmitter) TryDrainReinjectCompletions(max uint32, hasPending bool) ([]ReinjectCompletion, error) {
+	if s == nil {
+		return nil, errors.New("nfqueue: nil reinject socket client")
+	}
+	if max == 0 {
+		return nil, nil
+	}
+	s.completeMu.Lock()
+	defer s.completeMu.Unlock()
+	if out := s.popPendingCompletionsLocked(max); len(out) > 0 {
+		return out, nil
+	}
+	if s.completeErr != nil {
+		err := s.completeErr
+		s.completeErr = nil
+		return nil, err
+	}
+	if s.asyncMode {
+		if hasPending && !s.readerRunning && !s.closed {
+			s.spawnCompletionReaderLocked()
+		}
+		return nil, nil
+	}
+	if s.complete == nil {
+		if !hasPending {
+			return nil, nil
+		}
+		conn, err := s.dial(s.completePath)
+		if err != nil {
+			return nil, fmt.Errorf("nfqueue: connect reinject complete: %w", err)
+		}
+		s.complete = conn
+		s.readDeadlineArmed = false
+	}
+	return s.drainCompletionsNonBlockingLocked(max)
 }
 
 func (s *SocketReinjectSubmitter) DrainReinjectCompletions(max uint32) ([]ReinjectCompletion, error) {
@@ -303,16 +528,21 @@ func (s *SocketReinjectSubmitter) DrainReinjectCompletions(max uint32) ([]Reinje
 	if max == 0 {
 		return nil, nil
 	}
-	if max > reinjectMaxFrames {
-		max = reinjectMaxFrames
-	}
 	s.completeMu.Lock()
 	defer s.completeMu.Unlock()
-	if len(s.pendingCompletions) > 0 {
-		n := min(int(max), len(s.pendingCompletions))
-		completions := s.pendingCompletions[:n]
-		s.pendingCompletions = s.pendingCompletions[n:]
-		return completions, nil
+	if out := s.popPendingCompletionsLocked(max); len(out) > 0 {
+		return out, nil
+	}
+	if s.completeErr != nil {
+		err := s.completeErr
+		s.completeErr = nil
+		return nil, err
+	}
+	if s.asyncMode {
+		if !s.readerRunning && !s.closed {
+			s.spawnCompletionReaderLocked()
+		}
+		return nil, nil
 	}
 	if s.complete == nil {
 		conn, err := s.dial(s.completePath)
@@ -320,6 +550,7 @@ func (s *SocketReinjectSubmitter) DrainReinjectCompletions(max uint32) ([]Reinje
 			return nil, fmt.Errorf("nfqueue: connect reinject complete: %w", err)
 		}
 		s.complete = conn
+		s.readDeadlineArmed = false
 	}
 	// #14678: a zero-byte idle timeout must not destroy the connection.
 	// Rust ack_ready commits on socket-buffer write, so closing here
@@ -327,21 +558,44 @@ func (s *SocketReinjectSubmitter) DrainReinjectCompletions(max uint32) ([]Reinje
 	// unread, and Go then expires the pending entry as uncertain. The
 	// buffered reader below retains the stream across idle timeouts;
 	// only a partially consumed frame is treated as an error.
-	if msg, ok, err := s.tryBufferedCompletionLocked(); err != nil {
+	out, err := s.extractBufferedCompletionsLocked(nil, max)
+	if err != nil {
 		return nil, err
-	} else if ok {
-		return s.emitCompletionsLocked(msg, max)
 	}
+	if len(out) > 0 {
+		if len(out) < int(max) && len(s.pendingCompletions) == 0 {
+			return s.drainMoreNonBlockingLocked(out, max)
+		}
+		return out, nil
+	}
+	scratch := s.ensureReadScratchLocked()
+	timeout := s.readTimeout()
+	var partialDeadline time.Time
 	for {
-		_ = s.complete.SetReadDeadline(time.Now().Add(s.timeout))
-		chunk := make([]byte, 8192)
-		n, readErr := s.complete.Read(chunk)
+		var deadline time.Time
+		if len(s.completeBuf) > 0 {
+			if partialDeadline.IsZero() {
+				partialDeadline = time.Now().Add(timeout)
+			}
+			deadline = partialDeadline
+		} else {
+			partialDeadline = time.Time{}
+			deadline = time.Now().Add(timeout)
+		}
+		_ = s.complete.SetReadDeadline(deadline)
+		s.readDeadlineArmed = true
+		n, readErr := s.complete.Read(scratch)
 		if n > 0 {
-			s.completeBuf = append(s.completeBuf, chunk[:n]...)
-			if msg, ok, err := s.tryBufferedCompletionLocked(); err != nil {
+			s.completeBuf = append(s.completeBuf, scratch[:n]...)
+			out, err = s.extractBufferedCompletionsLocked(out, max)
+			if err != nil {
 				return nil, err
-			} else if ok {
-				return s.emitCompletionsLocked(msg, max)
+			}
+			if len(out) > 0 {
+				if len(out) < int(max) && len(s.pendingCompletions) == 0 {
+					return s.drainMoreNonBlockingLocked(out, max)
+				}
+				return out, nil
 			}
 			continue
 		}
@@ -360,78 +614,399 @@ func (s *SocketReinjectSubmitter) DrainReinjectCompletions(max uint32) ([]Reinje
 				// pending work closed instead of expiring it as
 				// an ack timeout; Rust releases the batch for
 				// redelivery on the next connection.
-				_ = s.complete.Close()
-				s.complete = nil
-				s.completeBuf = nil
+				s.resetCompleteLocked()
 				return nil, fmt.Errorf("nfqueue: read reinject completion: %w", readErr)
 			}
-			_ = s.complete.Close()
-			s.complete = nil
-			s.completeBuf = nil
+			s.resetCompleteLocked()
 			return nil, fmt.Errorf("nfqueue: read reinject completion: %w", readErr)
 		}
 	}
 }
 
-// tryBufferedCompletionLocked reports whether completeBuf holds one
-// full framed message. On a protocol error it closes the stream and
-// returns the error; on an incomplete frame it returns ok=false.
-func (s *SocketReinjectSubmitter) tryBufferedCompletionLocked() (msg []byte, ok bool, err error) {
-	if len(s.completeBuf) < 4 {
-		return nil, false, nil
+func (s *SocketReinjectSubmitter) drainCompletionsNonBlockingLocked(max uint32) ([]ReinjectCompletion, error) {
+	out, err := s.extractBufferedCompletionsLocked(nil, max)
+	if err != nil {
+		return nil, err
 	}
-	length := binary.BigEndian.Uint32(s.completeBuf[:4])
-	if length == 0 || length > reinjectMaxMessage {
-		_ = s.complete.Close()
-		s.complete = nil
-		s.completeBuf = nil
-		return nil, false, errors.New("nfqueue: invalid reinject message length")
-	}
-	total := 4 + int(length)
-	if len(s.completeBuf) < total {
-		return nil, false, nil
-	}
-	msg = append([]byte(nil), s.completeBuf[4:total]...)
-	rest := append([]byte(nil), s.completeBuf[total:]...)
-	s.completeBuf = rest
-	// #14678: acknowledge only now that the full frame is buffered
-	// locally; Rust ack_ready waits for this byte before purging.
-	// A failed ack write is not fatal: the frame is already safe
-	// locally, and Rust will release/redeliver its copy, whose
-	// duplicate Go resolves as a late completion.
-	_ = s.complete.SetWriteDeadline(time.Now().Add(s.timeout))
-	_, _ = s.complete.Write([]byte{reinjectCompleteAck})
-	return msg, true, nil
+	return s.drainMoreNonBlockingLocked(out, max)
 }
 
-// emitCompletionsLocked decodes one framed complete message whose
-// first byte is the message type. Caller holds completeMu.
-func (s *SocketReinjectSubmitter) emitCompletionsLocked(msg []byte, max uint32) ([]ReinjectCompletion, error) {
+func (s *SocketReinjectSubmitter) drainMoreNonBlockingLocked(out []ReinjectCompletion, max uint32) ([]ReinjectCompletion, error) {
+	for len(out) < int(max) && len(s.pendingCompletions) == 0 && s.complete != nil {
+		n, wouldBlock, readErr := s.tryReadNonBlockingLocked()
+		if n > 0 {
+			s.completeBuf = append(s.completeBuf, s.readScratch[:n]...)
+			var err error
+			out, err = s.extractBufferedCompletionsLocked(out, max)
+			if err != nil {
+				if len(out) > 0 {
+					s.completeErr = err
+					return out, nil
+				}
+				return nil, err
+			}
+			continue
+		}
+		if wouldBlock {
+			if len(s.completeBuf) == 0 {
+				return out, nil
+			}
+			// Partial frame started arriving: wait boundedly for the remainder
+			// so a stalled mid-frame still fails closed (#14678).
+			return s.finishPartialFrameLocked(out, max)
+		}
+		if readErr != nil {
+			s.resetCompleteLocked()
+			wrapped := fmt.Errorf("nfqueue: read reinject completion: %w", readErr)
+			if len(out) > 0 {
+				s.completeErr = wrapped
+				return out, nil
+			}
+			return nil, wrapped
+		}
+	}
+	return out, nil
+}
+
+func (s *SocketReinjectSubmitter) finishPartialFrameLocked(out []ReinjectCompletion, max uint32) ([]ReinjectCompletion, error) {
+	scratch := s.ensureReadScratchLocked()
+	timeout := s.readTimeout()
+	deadline := time.Now().Add(timeout)
+	for len(s.completeBuf) > 0 && len(out) < int(max) && len(s.pendingCompletions) == 0 && s.complete != nil {
+		_ = s.complete.SetReadDeadline(deadline)
+		s.readDeadlineArmed = true
+		n, readErr := s.complete.Read(scratch)
+		if n > 0 {
+			prevOut := len(out)
+			s.completeBuf = append(s.completeBuf, scratch[:n]...)
+			var err error
+			out, err = s.extractBufferedCompletionsLocked(out, max)
+			if err != nil {
+				if len(out) > 0 {
+					s.completeErr = err
+					return out, nil
+				}
+				return nil, err
+			}
+			if len(s.completeBuf) == 0 || len(out) >= int(max) || len(s.pendingCompletions) > 0 {
+				return out, nil
+			}
+			if len(out) > prevOut {
+				// Previous partial frame completed; anchor a fresh per-frame
+				// deadline for any trailing partial bytes of the next frame.
+				deadline = time.Now().Add(timeout)
+			}
+			continue
+		}
+		if readErr != nil {
+			s.resetCompleteLocked()
+			wrapped := fmt.Errorf("nfqueue: read reinject completion: %w", readErr)
+			if len(out) > 0 {
+				s.completeErr = wrapped
+				return out, nil
+			}
+			return nil, wrapped
+		}
+	}
+	return out, nil
+}
+
+func (s *SocketReinjectSubmitter) tryReadNonBlockingLocked() (int, bool, error) {
+	if s.complete == nil {
+		return 0, false, io.EOF
+	}
+	scratch := s.ensureReadScratchLocked()
+	if s.readDeadlineArmed {
+		_ = s.complete.SetReadDeadline(time.Time{})
+		s.readDeadlineArmed = false
+	}
+	if uc, ok := s.complete.(*net.UnixConn); ok {
+		raw, err := uc.SyscallConn()
+		if err != nil {
+			return 0, false, err
+		}
+		var (
+			readN      int
+			wouldBlock bool
+			readErr    error
+		)
+		rawErr := raw.Read(func(fd uintptr) bool {
+			for {
+				n, err := unix.Read(int(fd), scratch)
+				if err == unix.EINTR {
+					continue
+				}
+				if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+					wouldBlock = true
+					return true
+				}
+				if err != nil {
+					readErr = err
+					return true
+				}
+				if n == 0 {
+					readErr = io.EOF
+					return true
+				}
+				readN = n
+				return true
+			}
+		})
+		if rawErr != nil {
+			return 0, false, rawErr
+		}
+		return readN, wouldBlock, readErr
+	}
+	// Fallback for non-UnixConn test transports (e.g. net.Pipe).
+	_ = s.complete.SetReadDeadline(time.Now().Add(time.Microsecond))
+	s.readDeadlineArmed = true
+	n, err := s.complete.Read(scratch)
+	if n > 0 {
+		return n, false, nil
+	}
+	if err != nil && isTimeout(err) {
+		return 0, true, nil
+	}
+	return 0, false, err
+}
+
+func nextFramedReinjectMessage(buf []byte) (msg []byte, consumed int, ok bool, err error) {
+	if len(buf) < 4 {
+		return nil, 0, false, nil
+	}
+	length := binary.BigEndian.Uint32(buf[:4])
+	if length == 0 || length > reinjectMaxMessage {
+		return nil, 0, false, errors.New("nfqueue: invalid reinject message length")
+	}
+	total := 4 + int(length)
+	if len(buf) < total {
+		return nil, 0, false, nil
+	}
+	return buf[4:total], total, true, nil
+}
+
+func decodeCompleteFrame(msg []byte) ([]ReinjectCompletion, error) {
 	if len(msg) == 0 {
-		_ = s.complete.Close()
-		s.complete = nil
-		s.completeBuf = nil
 		return nil, errors.New("nfqueue: empty reinject completion message")
 	}
 	typ, payload := msg[0], msg[1:]
 	if typ != reinjectMsgComplete {
-		_ = s.complete.Close()
-		s.complete = nil
-		s.completeBuf = nil
 		return nil, fmt.Errorf("nfqueue: unexpected reinject completion type %d", typ)
 	}
-	completions, err := decodeCompletions(payload)
-	if err != nil {
-		_ = s.complete.Close()
-		s.complete = nil
-		s.completeBuf = nil
-		return nil, err
+	return decodeCompletions(payload)
+}
+
+func compactCompleteBuf(buf []byte, consumed int) []byte {
+	rem := len(buf) - consumed
+	if rem == 0 {
+		if cap(buf) > 65536 {
+			return nil
+		}
+		return buf[:0]
 	}
-	if len(completions) > int(max) {
-		s.pendingCompletions = append([]ReinjectCompletion(nil), completions[max:]...)
-		completions = completions[:max:max]
+	copy(buf, buf[consumed:])
+	return buf[:rem]
+}
+
+// extractBufferedCompletionsLocked decodes all complete framed messages
+// currently in completeBuf up to max, acknowledging each complete frame with
+// 0xAC and retaining any surplus in pendingCompletions (#13234, #14678, #19392).
+func (s *SocketReinjectSubmitter) extractBufferedCompletionsLocked(out []ReinjectCompletion, max uint32) ([]ReinjectCompletion, error) {
+	timeout := s.readTimeout()
+	for len(out) < int(max) && len(s.pendingCompletions) == 0 {
+		msg, consumed, ok, err := nextFramedReinjectMessage(s.completeBuf)
+		if err != nil {
+			s.resetCompleteLocked()
+			return out, err
+		}
+		if !ok {
+			break
+		}
+		decoded, decErr := decodeCompleteFrame(msg)
+		s.completeBuf = compactCompleteBuf(s.completeBuf, consumed)
+		if decErr != nil {
+			s.resetCompleteLocked()
+			return out, decErr
+		}
+		// #14678: acknowledge only now that the full frame is buffered
+		// locally; Rust ack_ready waits for this byte before purging.
+		// A failed ack write is not fatal: the frame is already safe
+		// locally, and Rust will release/redeliver its copy, whose
+		// duplicate Go resolves as a late completion.
+		if s.complete != nil {
+			_ = s.complete.SetWriteDeadline(time.Now().Add(timeout))
+			_, _ = s.complete.Write([]byte{reinjectCompleteAck})
+		}
+		need := int(max) - len(out)
+		if len(decoded) > need {
+			out = append(out, decoded[:need]...)
+			s.pendingCompletions = append(s.pendingCompletions, decoded[need:]...)
+			break
+		}
+		out = append(out, decoded...)
 	}
-	return completions, nil
+	return out, nil
+}
+
+func (s *SocketReinjectSubmitter) completeReaderLoop(
+	stopCh <-chan struct{},
+	doneCh chan struct{},
+	adoptedConn net.Conn,
+	adoptedBuf []byte,
+) {
+	defer close(doneCh)
+	conn := adoptedConn
+	if conn == nil {
+		var err error
+		conn, err = s.dial(s.completePath)
+		if err != nil {
+			s.completeMu.Lock()
+			s.readerRunning = false
+			s.readerRunningAtomic.Store(false)
+			if !s.closed && !isClosedChan(stopCh) {
+				s.completeErr = fmt.Errorf("nfqueue: connect reinject complete: %w", err)
+				s.signalCompleteNotifyLocked()
+			}
+			s.completeMu.Unlock()
+			return
+		}
+		s.completeMu.Lock()
+		if s.closed || isClosedChan(stopCh) {
+			s.readerRunning = false
+			s.readerRunningAtomic.Store(false)
+			s.completeMu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.complete = conn
+		s.completeMu.Unlock()
+	}
+
+	var scratch [8192]byte
+	buf := adoptedBuf
+	timeout := s.readTimeout()
+	var partialDeadline time.Time
+	defer func() {
+		_ = conn.Close()
+		s.completeMu.Lock()
+		if s.complete == conn {
+			s.complete = nil
+		}
+		s.readerRunning = false
+		s.readerRunningAtomic.Store(false)
+		s.completeMu.Unlock()
+	}()
+
+	flushBatch := func(batch []ReinjectCompletion) {
+		if len(batch) == 0 {
+			return
+		}
+		s.completeMu.Lock()
+		if !s.closed && !isClosedChan(stopCh) {
+			s.pendingCompletions = append(s.pendingCompletions, batch...)
+			s.signalCompleteNotifyLocked()
+		}
+		s.completeMu.Unlock()
+	}
+
+	processBuf := func() (int, error) {
+		var batch []ReinjectCompletion
+		framesDecoded := 0
+		for {
+			msg, consumed, ok, err := nextFramedReinjectMessage(buf)
+			if err != nil {
+				flushBatch(batch)
+				return framesDecoded, err
+			}
+			if !ok {
+				break
+			}
+			decoded, decErr := decodeCompleteFrame(msg)
+			buf = compactCompleteBuf(buf, consumed)
+			if decErr != nil {
+				flushBatch(batch)
+				return framesDecoded, decErr
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+			_, _ = conn.Write([]byte{reinjectCompleteAck})
+			batch = append(batch, decoded...)
+			framesDecoded++
+		}
+		flushBatch(batch)
+		return framesDecoded, nil
+	}
+
+	if len(buf) > 0 {
+		if _, err := processBuf(); err != nil {
+			s.completeMu.Lock()
+			if !s.closed && !isClosedChan(stopCh) {
+				s.completeErr = err
+				s.signalCompleteNotifyLocked()
+			}
+			s.completeMu.Unlock()
+			return
+		}
+	}
+
+	for {
+		for {
+			s.completeMu.Lock()
+			if s.closed || isClosedChan(stopCh) {
+				s.completeMu.Unlock()
+				return
+			}
+			full := len(s.pendingCompletions) >= reinjectMaxPendingCompletions
+			drainCh := s.drainSignal
+			s.completeMu.Unlock()
+			if !full {
+				break
+			}
+			select {
+			case <-stopCh:
+				return
+			case <-drainCh:
+			}
+		}
+
+		if len(buf) > 0 {
+			if partialDeadline.IsZero() {
+				partialDeadline = time.Now().Add(timeout)
+			}
+			_ = conn.SetReadDeadline(partialDeadline)
+		} else {
+			partialDeadline = time.Time{}
+			_ = conn.SetReadDeadline(time.Time{})
+		}
+		n, readErr := conn.Read(scratch[:])
+		if n > 0 {
+			buf = append(buf, scratch[:n]...)
+			framesDecoded, err := processBuf()
+			if framesDecoded > 0 {
+				// Any completed frame clears the prior partial-frame anchor;
+				// trailing bytes of a new frame get a fresh anchored deadline.
+				partialDeadline = time.Time{}
+			}
+			if err != nil {
+				s.completeMu.Lock()
+				if !s.closed && !isClosedChan(stopCh) {
+					s.completeErr = err
+					s.signalCompleteNotifyLocked()
+				}
+				s.completeMu.Unlock()
+				return
+			}
+			continue
+		}
+		if readErr != nil {
+			s.completeMu.Lock()
+			if !s.closed && !isClosedChan(stopCh) {
+				s.completeErr = fmt.Errorf("nfqueue: read reinject completion: %w", readErr)
+				s.signalCompleteNotifyLocked()
+			}
+			s.completeMu.Unlock()
+			return
+		}
+	}
 }
 
 func (s *SocketReinjectSubmitter) CancelReinject(requestIDs []uint64, permitEpoch uint64, scopes []ReinjectQueueScope) ([]uint64, error) {
@@ -521,15 +1096,25 @@ func (s *SocketReinjectSubmitter) Close() error {
 	}
 	s.submitMu.Unlock()
 	s.completeMu.Lock()
-	if s.complete != nil {
-		if err := s.complete.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	s.closed = true
+	var completeCloseErr error
+	if s.complete != nil && !s.readerRunning {
+		completeCloseErr = s.complete.Close()
 		s.complete = nil
 	}
+	done := s.stopCompletionReaderLocked()
+	s.completeMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	s.completeMu.Lock()
 	s.pendingCompletions = nil
 	s.completeBuf = nil
+	s.completeErr = nil
 	s.completeMu.Unlock()
+	if completeCloseErr != nil && firstErr == nil {
+		firstErr = completeCloseErr
+	}
 	return firstErr
 }
 

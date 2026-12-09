@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // CaptureFamily is the normalized netfilter family recorded for a queue.
@@ -64,6 +65,7 @@ func (o CaptureOrigin) IsVRFEnslaved() bool {
 type OriginRegistry struct {
 	mu      sync.RWMutex
 	origins map[uint16]CaptureOrigin
+	count   atomic.Int32
 }
 
 var (
@@ -89,6 +91,7 @@ func (r *OriginRegistry) Register(queue uint16, origin CaptureOrigin) error {
 		return fmt.Errorf("%w: queue=%d", errOriginQueue, queue)
 	}
 	r.origins[queue] = origin
+	r.count.Store(int32(len(r.origins)))
 	return nil
 }
 
@@ -101,6 +104,14 @@ func (r *OriginRegistry) Lookup(queue uint16) (CaptureOrigin, bool) {
 	origin, ok := r.origins[queue]
 	r.mu.RUnlock()
 	return origin, ok
+}
+
+// Count returns the number of registered queues.
+func (r *OriginRegistry) Count() int {
+	if r == nil {
+		return 0
+	}
+	return int(r.count.Load())
 }
 
 func validCaptureOrigin(origin CaptureOrigin) bool {

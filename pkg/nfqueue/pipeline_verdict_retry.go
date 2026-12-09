@@ -55,6 +55,7 @@ func (p *CapturePipeline) enqueueVerdictRetry(frame CaptureFrame, verdict Verdic
 		flowKey:      flowKey,
 		flowInstance: flowInstance,
 	})
+	p.signalWakeup()
 	return true
 }
 
@@ -89,8 +90,10 @@ func (p *CapturePipeline) releaseFlowDispatchLocked(flowKey string, expected *fl
 	if p.flows[flowKey] != expected {
 		return
 	}
-	expected.dispatching = false
-	if len(expected.frames) == 0 && expected.pending == nil {
+	if expected.finishing > 0 {
+		expected.finishing--
+	}
+	if expected.isIdle() {
 		delete(p.flows, flowKey)
 	}
 }
@@ -101,6 +104,9 @@ func (p *CapturePipeline) completeFinishFrame(frame CaptureFrame, verdict Verdic
 			return
 		}
 		p.mu.Lock()
+		if flowInstance != nil && p.flows[flowKey] == flowInstance && flowInstance.finishing > 0 {
+			flowInstance.finishing--
+		}
 		p.stats.Uncertain++
 		p.mu.Unlock()
 		p.uncertain("terminal sink error")
@@ -249,6 +255,11 @@ func (p *CapturePipeline) flushVerdictRetries(final bool) bool {
 			}
 		} else if len(p.verdictRetries[qid]) == 0 {
 			delete(p.verdictRetries, qid)
+		}
+		for _, item := range failed {
+			if item.flowInstance != nil && p.flows[item.flowKey] == item.flowInstance && item.flowInstance.finishing > 0 {
+				item.flowInstance.finishing--
+			}
 		}
 		p.stats.Uncertain += uint64(len(failed))
 		p.mu.Unlock()

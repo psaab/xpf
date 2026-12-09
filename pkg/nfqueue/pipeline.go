@@ -201,7 +201,13 @@ type CapturePipelineConfig struct {
 	// the in-flight head. Zero selects defaultMaxFlowFrames; a
 	// negative value is rejected. Frames past the cap are
 	// terminal-DROPed by consumeFrames (fail-closed).
-	MaxFlowFrames        int
+	MaxFlowFrames int
+	// MaxFlowInFlight bounds concurrent in-flight reinject requests per
+	// 5-tuple flow (#19392). Zero defaults to 1 (strict head-of-line
+	// serialization); production enforcing capture configures >1 (e.g.
+	// DefaultProductionMaxFlowInFlight) so single flows pipeline without
+	// waiting one RTT per packet while Rust preserves per-flow FIFO order.
+	MaxFlowInFlight      int
 	FragmentTombstoneCap int
 	OnUncertain          func(reason string)
 	ZoneEvaluator        ZoneEvaluator
@@ -279,6 +285,7 @@ type pendingReinject struct {
 	deadlineMonoNS   uint64
 	deadlineArmed    bool
 	admissionPending bool
+	retiringArmed    bool
 	earlyCompletion  *ReinjectCompletion
 	duplicateEarly   bool
 	ledger           *D11AttestationLedger
@@ -288,7 +295,10 @@ type pendingReinject struct {
 type flowState struct {
 	frames      []CaptureFrame
 	pending     *pendingReinject
+	inFlight    []*pendingReinject
 	dispatching bool
+	finishing   int
+	retiring    int
 }
 
 // fragmentDenyKey is deliberately narrower than the
@@ -323,9 +333,11 @@ type CapturePipeline struct {
 	zoneEvaluator        ZoneEvaluator
 	zoneSnapshot         ZoneSnapshotRef
 	denyEvents           DenyEventSink
-	handoff              chan CaptureFrame
+	handoff              captureHandoff
+	handoffNotify        chan struct{}
 	batchCap             int
 	maxFlowFrames        int
+	maxFlowInFlight      int
 	ackDeadline          time.Duration
 	fragmentTombstones   map[fragmentDenyKey]struct{}
 	fragmentTombstoneCap int
@@ -372,6 +384,15 @@ func NewCapturePipeline(cfg CapturePipelineConfig) (*CapturePipeline, error) {
 	if cfg.MaxFlowFrames == 0 {
 		cfg.MaxFlowFrames = defaultMaxFlowFrames
 	}
+	if cfg.MaxFlowInFlight < 0 {
+		return nil, errors.New("nfqueue: max flow in-flight must not be negative")
+	}
+	if cfg.MaxFlowInFlight == 0 {
+		cfg.MaxFlowInFlight = 1
+	}
+	if cfg.MaxFlowInFlight > cfg.MaxFlowFrames {
+		cfg.MaxFlowInFlight = cfg.MaxFlowFrames
+	}
 	if cfg.FragmentTombstoneCap <= 0 {
 		cfg.FragmentTombstoneCap = 4096
 	}
@@ -388,9 +409,12 @@ func NewCapturePipeline(cfg CapturePipelineConfig) (*CapturePipeline, error) {
 		submitter: cfg.Submitter, sink: cfg.Sink, onUncertain: cfg.OnUncertain,
 		attestation:   cfg.Attestation,
 		zoneEvaluator: cfg.ZoneEvaluator, zoneSnapshot: cfg.ZoneSnapshot,
-		denyEvents: cfg.DenyEvents,
-		handoff:    make(chan CaptureFrame, cfg.HandoffCap), batchCap: cfg.BatchCap,
+		denyEvents:           cfg.DenyEvents,
+		handoff:              newCaptureHandoff(cfg.HandoffCap, cfg.Registry.Count()),
+		handoffNotify:        make(chan struct{}, 1),
+		batchCap:             cfg.BatchCap,
 		maxFlowFrames:        cfg.MaxFlowFrames,
+		maxFlowInFlight:      cfg.MaxFlowInFlight,
 		ackDeadline:          cfg.AckDeadline,
 		fragmentTombstones:   make(map[fragmentDenyKey]struct{}),
 		fragmentTombstoneCap: cfg.FragmentTombstoneCap,
@@ -467,16 +491,15 @@ func (p *CapturePipeline) Enqueue(frame CaptureFrame) error {
 		p.dropRejectedFrame(frame)
 		return ErrPipelineClosed
 	}
-	select {
-	case p.handoff <- frame:
+	if p.handoff.push(frame.Packet.QueueID(), frame, p.registry.Count()) {
 		p.mu.Unlock()
+		p.signalWakeup()
 		return nil
-	default:
-		p.stats.HandoffRefusals++
-		p.mu.Unlock()
-		p.dropRejectedFrame(frame)
-		return ErrHandoffFull
 	}
+	p.stats.HandoffRefusals++
+	p.mu.Unlock()
+	p.dropRejectedFrame(frame)
+	return ErrHandoffFull
 }
 
 type CapturePreFrameError uint8
@@ -539,21 +562,14 @@ func (p *CapturePipeline) Drain(max int) int {
 		p.mu.Unlock()
 		return 0
 	}
-	frames := make([]CaptureFrame, 0, max)
-	for len(frames) < max {
-		select {
-		case frame := <-p.handoff:
-			frames = append(frames, frame)
-		default:
-			p.mu.Unlock()
-			n := p.consumeFrames(frames)
-			if n == 0 && released {
-				p.dispatchEligible()
-			}
-			return n
-		}
-	}
+	frames := p.handoff.popBatch(make([]CaptureFrame, 0, min(max, p.handoff.total)), max)
 	p.mu.Unlock()
+	if len(frames) == 0 {
+		if released {
+			p.dispatchEligible()
+		}
+		return 0
+	}
 	return p.consumeFrames(frames)
 }
 func (p *CapturePipeline) consumeFrames(frames []CaptureFrame) int {
@@ -647,12 +663,23 @@ func (p *CapturePipeline) consumeFrames(frames []CaptureFrame) int {
 // without adding anything to handoff, so Poll must also re-run this loop.
 func (p *CapturePipeline) dispatchEligible() {
 	for {
+		d11State := D11Inactive
+		if p.attestation != nil && p.attestation.Armer != nil {
+			d11State = p.attestation.Armer.State()
+		}
+		window := p.maxFlowInFlight
+		if window < 1 {
+			window = 1
+		}
+		if d11State != D11Inactive && d11State != D11Disarmed {
+			window = 1
+		}
 		p.mu.Lock()
 		if p.closed || p.revoked {
 			p.mu.Unlock()
 			return
 		}
-		eligible := p.eligibleLocked()
+		eligible := p.eligibleLockedWithWindow(window)
 		p.mu.Unlock()
 		if len(eligible) == 0 {
 			return
@@ -670,8 +697,13 @@ func (p *CapturePipeline) dispatchEligible() {
 			p.evaluateShadowFrame(frame)
 			p.finishFrame(frame, VerdictAccept)
 		}
+		if len(shadow) != 0 {
+			p.mu.Lock()
+			p.releaseClaimedFlowsLocked(shadow)
+			p.mu.Unlock()
+		}
 		if len(enforcing) != 0 {
-			p.dispatchAttestEligible(enforcing)
+			p.dispatchAttestEligibleWithState(enforcing, d11State, window)
 		}
 	}
 }
@@ -707,25 +739,7 @@ func (p *CapturePipeline) enqueueFlowLocked(frame CaptureFrame) []CaptureFrame {
 }
 
 func (p *CapturePipeline) eligibleLocked() []CaptureFrame {
-	owners := make(map[string][]CaptureFrame)
-	for _, flow := range p.flows {
-		if flow.pending != nil || flow.dispatching || len(flow.frames) == 0 {
-			continue
-		}
-		frame := flow.frames[0]
-		owners[frame.origin.Owner] = append(owners[frame.origin.Owner], frame)
-	}
-	var frames []CaptureFrame
-	for _, batch := range owners {
-		if len(batch) > p.batchCap {
-			batch = batch[:p.batchCap]
-		}
-		for _, frame := range batch {
-			p.flows[frame.FlowKey].dispatching = true
-			frames = append(frames, frame)
-		}
-	}
-	return frames
+	return p.eligibleLockedWithWindow(p.maxFlowInFlight)
 }
 
 // PartitionOwnerBatches partitions a drained batch by physical dispatch owner.
@@ -835,12 +849,31 @@ func (p *CapturePipeline) submitEligible(frames []CaptureFrame) {
 	owners := DispatchWorkers(parts)
 	var admitted []AdjudicatedFrame
 	var pending []*pendingReinject
+	seenFlow := make(map[string]struct{}, len(frames))
 	for _, owner := range owners {
 		batch := parts[owner]
 		if len(batch) > p.batchCap {
 			batch = batch[:p.batchCap]
 		}
 		for _, frame := range batch {
+			if _, seen := seenFlow[frame.FlowKey]; seen {
+				// Subsequent frame of a pipelined flow in the same batch:
+				// stop if an earlier frame retired this flow or deferred into
+				// a verdict retry so followers never overtake or double-DROP.
+				p.mu.Lock()
+				flow := p.flows[frame.FlowKey]
+				stillOwned := flow != nil && flow.finishing == 0 && flow.retiring == 0
+				if stillOwned {
+					inFlight := flow.inFlightCount()
+					stillOwned = len(flow.frames) > inFlight && flow.frames[inFlight].Packet == frame.Packet
+				}
+				p.mu.Unlock()
+				if !stillOwned {
+					continue
+				}
+			} else {
+				seenFlow[frame.FlowKey] = struct{}{}
+			}
 			if frame.origin.Family != CaptureFamilyInet ||
 				(frame.origin.Hook != CaptureHookForward && frame.origin.Hook != CaptureHookInput) {
 				p.mu.Lock()
@@ -932,15 +965,18 @@ func (p *CapturePipeline) submitEligible(frames []CaptureFrame) {
 			}
 			p.mu.Lock()
 			flow := p.flows[frame.FlowKey]
-			if flow == nil || flow.pending != nil || len(flow.frames) == 0 || flow.frames[0].Packet != frame.Packet {
+			inFlight := 0
+			if flow != nil {
+				inFlight = flow.inFlightCount()
+			}
+			if flow == nil || flow.finishing > 0 || flow.retiring > 0 || len(flow.frames) <= inFlight || flow.frames[inFlight].Packet != frame.Packet {
 				p.mu.Unlock()
 				p.emitDeny(frame, ReasonProvenance)
 				p.finishFrame(frame, VerdictDrop)
 				continue
 			}
 			item := &pendingReinject{frame: frame, lease: lease, admissionPending: true}
-			flow.pending = item
-			flow.dispatching = false
+			flow.addInFlight(item)
 			p.pending[lease.RequestID] = item
 			p.stats.Adjudicated++
 			p.mu.Unlock()
@@ -952,6 +988,9 @@ func (p *CapturePipeline) submitEligible(frames []CaptureFrame) {
 			pending = append(pending, item)
 		}
 	}
+	p.mu.Lock()
+	p.releaseClaimedFlowsLocked(frames)
+	p.mu.Unlock()
 	if len(admitted) == 0 {
 		return
 	}
@@ -1092,23 +1131,16 @@ func (p *CapturePipeline) drainDeadlineCancelQueue() {
 }
 
 // finishFrame reserves terminality in the pipeline state before invoking the
-// sink. The flow head stays fenced (dispatching=true) until the terminal
-// verdict commits or fails so followers cannot overtake a deferred retry.
+// sink. The flow stays fenced (finishing > 0) until the terminal verdict
+// commits or fails so followers cannot overtake a deferred retry.
 func (p *CapturePipeline) finishFrame(frame CaptureFrame, verdict Verdict) {
 	if frame.Packet == nil {
 		return
 	}
 	p.mu.Lock()
-	flowKey := frame.FlowKey
-	var flowInstance *flowState
-	if flow := p.flows[flowKey]; flow != nil && len(flow.frames) > 0 && flow.frames[0].Packet == frame.Packet {
-		flowInstance = flow
-		flow.dispatching = true
-		flow.frames = flow.frames[1:]
-	}
+	flowKey, flowInstance := p.reserveFinishFrameLocked(frame, nil)
 	p.mu.Unlock()
-	err := p.terminalFrame(frame, verdict)
-	p.completeFinishFrame(frame, verdict, flowKey, flowInstance, err)
+	p.finishReservedFrame(frame, verdict, flowKey, flowInstance)
 }
 
 func (p *CapturePipeline) terminalFrame(frame CaptureFrame, verdict Verdict) error {
@@ -1132,9 +1164,20 @@ func (p *CapturePipeline) Poll(now time.Time) int {
 		now = time.Now()
 	}
 	p.flushVerdictRetries(false)
+	p.mu.Lock()
+	hasPending := len(p.pending) > 0
+	p.mu.Unlock()
 	resolved := 0
 	if p.submitter != nil {
-		completions, err := p.submitter.DrainReinjectCompletions(64)
+		var (
+			completions []ReinjectCompletion
+			err         error
+		)
+		if nb, ok := p.submitter.(nonBlockingReinjectDrainer); ok {
+			completions, err = nb.TryDrainReinjectCompletions(256, hasPending)
+		} else {
+			completions, err = p.submitter.DrainReinjectCompletions(64)
+		}
 		if err != nil {
 			resolved += p.failPending("completion drain error")
 		} else {
@@ -1145,19 +1188,20 @@ func (p *CapturePipeline) Poll(now time.Time) int {
 			}
 		}
 	}
-	var nowMonoNS uint64
-	var clockErr error
 	var expired []*pendingReinject
 	p.mu.Lock()
-	nowMonoNS, clockErr = reinjectMonotonicNanos()
-	for id, pending := range p.pending {
-		if pending.admissionPending && !pending.deadlineArmed {
-			continue
-		}
-		if clockErr != nil || pending.deadlineMonoNS == 0 || nowMonoNS >= pending.deadlineMonoNS {
-			expired = append(expired, pending)
-			delete(p.pending, id)
-			p.deadlineCancelQueue = append(p.deadlineCancelQueue, pending.lease.RequestID)
+	if len(p.pending) > 0 {
+		nowMonoNS, clockErr := reinjectMonotonicNanos()
+		for id, pending := range p.pending {
+			if pending.admissionPending && !pending.deadlineArmed {
+				continue
+			}
+			if clockErr != nil || pending.deadlineMonoNS == 0 || nowMonoNS >= pending.deadlineMonoNS {
+				expired = append(expired, pending)
+				delete(p.pending, id)
+				p.markFlowRetiringLocked(pending)
+				p.deadlineCancelQueue = append(p.deadlineCancelQueue, pending.lease.RequestID)
+			}
 		}
 	}
 	p.mu.Unlock()
@@ -1192,6 +1236,7 @@ func (p *CapturePipeline) failPending(reason string) int {
 	for id, item := range p.pending {
 		pending = append(pending, item)
 		delete(p.pending, id)
+		p.markFlowRetiringLocked(item)
 		p.stats.Uncertain++
 	}
 	p.mu.Unlock()
@@ -1277,11 +1322,13 @@ func (p *CapturePipeline) resolveCompletion(completion ReinjectCompletion) bool 
 	// such ambiguous evidence; force the uncertain/drop terminal path
 	// (same fail-closed direction as identity/bytes mismatch).
 	ambiguous := pending.duplicateEarly || identityMismatch || bytesMismatch || outcomeUncertain
+	var removePending *pendingReinject
 	if !ambiguous {
-		if flow := p.flows[pending.frame.FlowKey]; flow != nil && flow.pending == pending {
-			flow.pending = nil
-		}
+		removePending = pending
+	} else {
+		p.markFlowRetiringLocked(pending)
 	}
+	flowKey, flowInstance := p.reserveFinishFrameLocked(pending.frame, removePending)
 	if ambiguous {
 		// Accepted/WouldReinject are advisory outcomes, not terminal q0
 		// commits. Treat them exactly like an uncertain completion so the
@@ -1334,7 +1381,7 @@ func (p *CapturePipeline) resolveCompletion(completion ReinjectCompletion) bool 
 			reason = "completion byte-count mismatch"
 		}
 		p.uncertain(reason)
-		p.finishFrame(pending.frame, VerdictDrop)
+		p.finishReservedFrame(pending.frame, VerdictDrop, flowKey, flowInstance)
 		p.retirePendingFlow(pending)
 		return true
 	}
@@ -1342,64 +1389,11 @@ func (p *CapturePipeline) resolveCompletion(completion ReinjectCompletion) bool 
 		if pending.ledger != nil {
 			p.emitD11Deny(pending.frame, ReasonEvaluatorUnavailable)
 		}
-		p.finishFrame(pending.frame, VerdictDrop)
+		p.finishReservedFrame(pending.frame, VerdictDrop, flowKey, flowInstance)
 		return true
 	}
-	p.finishFrame(pending.frame, VerdictDrop)
+	p.finishReservedFrame(pending.frame, VerdictDrop, flowKey, flowInstance)
 	return true
-}
-func (p *CapturePipeline) retireFlow(key string) {
-	p.mu.Lock()
-	flow := p.flows[key]
-	if flow == nil {
-		p.mu.Unlock()
-		return
-	}
-	remaining := append([]CaptureFrame(nil), flow.frames...)
-	delete(p.flows, key)
-	p.mu.Unlock()
-	for _, frame := range remaining {
-		p.finishFrame(frame, VerdictDrop)
-	}
-}
-
-func (p *CapturePipeline) retireFlowIfSame(key string, expected *flowState) {
-	if p == nil || expected == nil {
-		return
-	}
-	p.mu.Lock()
-	if p.flows[key] != expected {
-		p.mu.Unlock()
-		return
-	}
-	remaining := append([]CaptureFrame(nil), expected.frames...)
-	delete(p.flows, key)
-	p.mu.Unlock()
-	for _, frame := range remaining {
-		p.finishFrame(frame, VerdictDrop)
-	}
-}
-
-// retirePendingFlow binds deferred retirement to the exact admitted head.
-// Keeping that head in flow.pending until this transition prevents dispatch
-// of its followers between finishFrame and retirement; the pointer check also
-// prevents a stale callback from deleting a fresh flow with the same key.
-func (p *CapturePipeline) retirePendingFlow(pending *pendingReinject) {
-	if p == nil || pending == nil {
-		return
-	}
-	p.mu.Lock()
-	flow := p.flows[pending.frame.FlowKey]
-	if flow == nil || flow.pending != pending {
-		p.mu.Unlock()
-		return
-	}
-	remaining := append([]CaptureFrame(nil), flow.frames...)
-	delete(p.flows, pending.frame.FlowKey)
-	p.mu.Unlock()
-	for _, frame := range remaining {
-		p.finishFrame(frame, VerdictDrop)
-	}
 }
 
 // CancelForD11Drain fences D11 submissions and asks the reinjection owner to
@@ -1533,18 +1527,9 @@ func (p *CapturePipeline) Cancel(permitEpoch uint64, queueNumber uint16, queueEp
 			if flow == nil {
 				continue
 			}
-			if flow.pending != nil && flow.pending.frame.Packet == dropped.Packet {
-				flow.pending = nil
-			}
-			for i, frame := range flow.frames {
-				if frame.Packet == dropped.Packet {
-					copy(flow.frames[i:], flow.frames[i+1:])
-					flow.frames[len(flow.frames)-1] = CaptureFrame{}
-					flow.frames = flow.frames[:len(flow.frames)-1]
-					break
-				}
-			}
-			if len(flow.frames) == 0 && flow.pending == nil {
+			flow.removeInFlightByPacket(dropped.Packet)
+			flow.removeFrameByPacket(dropped.Packet)
+			if flow.isIdle() {
 				delete(p.flows, dropped.FlowKey)
 			}
 		}
@@ -1554,19 +1539,12 @@ func (p *CapturePipeline) Cancel(permitEpoch uint64, queueNumber uint16, queueEp
 				continue
 			}
 			flow.pending = nil
+			flow.inFlight = nil
 			drops = append(drops, flow.frames...)
 			flow.frames = nil
 			delete(p.flows, flowKey)
 		}
-		for {
-			select {
-			case frame := <-p.handoff:
-				drops = append(drops, frame)
-			default:
-				goto drained
-			}
-		}
-	drained:
+		drops = append(drops, p.handoff.drainAll()...)
 	}
 	p.mu.Unlock()
 	p.retryFlushMu.Unlock()
@@ -1602,6 +1580,7 @@ func (p *CapturePipeline) Cancel(permitEpoch uint64, queueNumber uint16, queueEp
 		current := p.pending[item.lease.RequestID] == item
 		if current {
 			delete(p.pending, item.lease.RequestID)
+			p.markFlowRetiringLocked(item)
 		}
 		p.mu.Unlock()
 		if !current {

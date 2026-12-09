@@ -1094,3 +1094,73 @@ fn reinject_accept_loops_are_wired_through_accept_step_15112() {
         "both reinject loops must retry unclassified errors (retry_unclassified=true)"
     );
 }
+
+#[test]
+fn complete_conn_wakes_immediately_on_condvar_without_1ms_sleep_19392() {
+    // #19392: lockstep single-flow completion delivery must wake immediately
+    // on a Condvar when ReinjectCore terminalizes an entry, never paying the
+    // old 1ms thread::sleep quantum on every empty peek between ack and next
+    // completion.
+    let core = open_core();
+    let running = Arc::new(AtomicBool::new(true));
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let worker_core = core.clone();
+    let worker_running = running.clone();
+    let handle = std::thread::spawn(move || {
+        serve_complete_conn(server, &worker_core, &worker_running);
+    });
+
+    // Let serve_complete_conn observe empty and enter its idle wait.
+    std::thread::sleep(Duration::from_millis(5));
+
+    const ROUNDS: u64 = 40;
+    let mut wake_latencies = Vec::with_capacity(ROUNDS as usize);
+    for id in 1..=ROUNDS {
+        // Give serve_complete_conn time after the prior ack to loop back to
+        // peek_ready -> empty and park, reproducing the Go/Rust lockstep race.
+        std::thread::sleep(Duration::from_micros(150));
+        let t0 = Instant::now();
+        make_completion_ready_13715(&core, id);
+        let (ty, payload) = read_message(&mut client).unwrap();
+        let dt = t0.elapsed();
+        wake_latencies.push(dt);
+        assert_eq!(ty, MSG_COMPLETE);
+        let completions = crate::slowpath_reinject_9506::decode_complete(&payload).unwrap();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].request_id, id);
+        client.write_all(&[REINJECT_COMPLETE_ACK]).unwrap();
+    }
+    let wake_sum: Duration = wake_latencies.iter().copied().sum();
+    wake_latencies.sort();
+    let median = wake_latencies[wake_latencies.len() / 2];
+
+    // On the old 1ms sleep loop, 40 lockstep rounds accumulate >=30ms of pure
+    // wakeup latency with median >=700us. Condvar wakeup delivers in tens of
+    // microseconds (assertions measure wake_latencies directly, excluding the
+    // 40 intentional 150us inter-round sleeps).
+    assert!(
+        median < Duration::from_micros(500),
+        "median completion wakeup latency {median:?} >= 500us (wake_sum={wake_sum:?}); completion writer still polling with 1ms sleep?"
+    );
+    assert!(
+        wake_sum < Duration::from_millis(15),
+        "sum of 40 lockstep completion wakeups {wake_sum:?} >= 15ms (median={median:?}); completion writer still sleeping 1ms?"
+    );
+
+    // Let serve_complete_conn process the final ack and park idle on ready_cv
+    // before triggering shutdown; stop_dt < 5ms proves shutdown woke ready_cv
+    // directly instead of waiting for COMPLETE_IDLE_PROBE_WAIT (20ms).
+    std::thread::sleep(Duration::from_millis(5));
+    let stop_t0 = Instant::now();
+    running.store(false, Ordering::SeqCst);
+    core.shutdown();
+    handle.join().unwrap();
+    let stop_dt = stop_t0.elapsed();
+    assert!(
+        stop_dt < Duration::from_millis(5),
+        "shutdown join took {stop_dt:?} >= 5ms (< 20ms idle probe wait); shutdown did not notify completion condvar"
+    );
+}

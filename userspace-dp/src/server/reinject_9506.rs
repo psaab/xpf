@@ -333,7 +333,7 @@ pub(crate) fn serve_complete_conn_with_target(
             .and_then(|slot| slot.load_full())
             .map(|reinjector| reinjector.reinject_core())
             .unwrap_or_else(|| fallback_core.clone());
-        let completions = core.peek_ready(crate::slowpath_reinject_9506::SUBMIT_MAX_FRAMES);
+        let mut completions = core.peek_ready(crate::slowpath_reinject_9506::SUBMIT_MAX_FRAMES);
         if completions.is_empty() {
             if probe_rc > 0 {
                 // Stale ack with nothing reserved: consume and
@@ -341,13 +341,30 @@ pub(crate) fn serve_complete_conn_with_target(
                 let mut discard = [0u8; 1];
                 let _ = stream.read_exact(&mut discard);
             }
-            if let Some(deadline) = shutdown_deadline {
-                if core.live_count() == 0 || Instant::now() >= deadline {
+            const COMPLETE_IDLE_PROBE_WAIT: Duration = Duration::from_millis(20);
+            let wait_timeout = if let Some(deadline) = shutdown_deadline {
+                let now = Instant::now();
+                if core.live_count() == 0 || now >= deadline {
                     break;
                 }
+                deadline
+                    .saturating_duration_since(now)
+                    .min(COMPLETE_IDLE_PROBE_WAIT)
+            } else {
+                COMPLETE_IDLE_PROBE_WAIT
+            };
+            // #19392: park on ReinjectCore's Condvar so newly terminalized
+            // completions wake the writer immediately (tens of microseconds)
+            // instead of paying a 1ms thread::sleep quantum on every empty
+            // peek, while bounding idle wait so peer EOF and shutdown are
+            // still observed promptly.
+            completions = core.peek_ready_or_wait(
+                crate::slowpath_reinject_9506::SUBMIT_MAX_FRAMES,
+                wait_timeout,
+            );
+            if completions.is_empty() {
+                continue;
             }
-            thread::sleep(Duration::from_millis(1));
-            continue;
         }
         let response = encode_message(MSG_COMPLETE, &encode_complete(&completions));
         let ids: Vec<u64> = completions

@@ -1573,14 +1573,15 @@ func (d *Daemon) stageIpsecCapture(cfg *config.Config) (old, staged *ipsecCaptur
 		Queues:      queues,
 		RunID:       runID,
 		Pipeline: nfqueue.CapturePipelineConfig{
-			Phase:         nfqueue.PipelineEnforcing,
-			HandoffCap:    16384,
-			BatchCap:      64,
-			Submitter:     submitter,
-			Attestation:   attestation,
-			DenyEvents:    denyEvents,
-			ZoneEvaluator: nfqueue.DefaultZoneEvaluator{},
-			ZoneSnapshot:  zoneSnapshot,
+			Phase:           nfqueue.PipelineEnforcing,
+			HandoffCap:      16384,
+			BatchCap:        64,
+			MaxFlowInFlight: nfqueue.DefaultProductionMaxFlowInFlight,
+			Submitter:       submitter,
+			Attestation:     attestation,
+			DenyEvents:      denyEvents,
+			ZoneEvaluator:   nfqueue.DefaultZoneEvaluator{},
+			ZoneSnapshot:    zoneSnapshot,
 		},
 	})
 	if actorErr != nil {

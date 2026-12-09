@@ -520,6 +520,22 @@ func (p *Packet) PacketID() uint32 {
 	return p.id
 }
 
+// NewTestPacket constructs an inert, queue-less Packet for cross-package
+// hermetic tests. Its queue pointer is nil so calling Packet.Verdict directly
+// always fails closed with ErrClosed.
+func NewTestPacket(queueID uint16, packetID uint32, family, hook uint8, indevIfindex uint32, payload []byte) *Packet {
+	cp := append([]byte(nil), payload...)
+	return &Packet{
+		id:           packetID,
+		queueID:      queueID,
+		payload:      cp,
+		nfgenFamily:  family,
+		hook:         hook,
+		indevIfindex: indevIfindex,
+		recvTime:     time.Now(),
+	}
+}
+
 // Verdict disposes the held packet. After Close it returns ErrClosed (never
 // panics, never silently accepts). A packet has one terminal verdict attempt:
 // an ambiguous send error is terminal and MUST NOT be retried, because the
