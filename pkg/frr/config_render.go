@@ -1162,8 +1162,8 @@ func renderClusterModeDefaults(b *strings.Builder, fc *FullConfig) {
 	if !fc.ClusterMode {
 		return
 	}
-	fmt.Fprintf(b, "ip route 0.0.0.0/0 Null0 tag %d 250\n", clusterNull0Tag15158)
-	fmt.Fprintf(b, "ipv6 route ::/0 Null0 tag %d 250\n", clusterNull0Tag15158)
+	fmt.Fprintf(b, "ip route 0.0.0.0/0 Null0 tag %d %d\n", clusterNull0Tag15158, ClusterNull0AdminDistance)
+	fmt.Fprintf(b, "ipv6 route ::/0 Null0 tag %d %d\n", clusterNull0Tag15158, ClusterNull0AdminDistance)
 	b.WriteString("!\n")
 }
 

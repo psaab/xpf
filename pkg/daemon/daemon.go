@@ -271,6 +271,9 @@ type Daemon struct {
 	// non-overlapping events still refresh the helper FIB without triggering a
 	// main-table carve-out dump/reconcile.
 	routeListenerCarveoutDirty atomic.Bool
+	// clusterNull0Retry tracks bounded retry state and registration ownership
+	// for #19081 cluster-Null0 RIB provenance verification.
+	clusterNull0Retry clusterNull0RetryState19081
 	// routingApplyEpoch is bumped on every applyPolicyRoutingRules pass under
 	// applySem (#19426) so an out-of-lock PrepareNextTableCarveouts cannot
 	// reconcile a stale plan across a same-pointer routing re-apply.

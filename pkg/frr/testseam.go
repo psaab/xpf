@@ -57,6 +57,13 @@ type RecordingExecutor struct {
 	// FastInstallErr fails them.
 	FastInstalls   [][]string
 	FastInstallErr error
+	// VtyshResp overrides Vtysh output by exact command string for cross-package
+	// tests (#19081). VtyshErrByCmd overrides Vtysh errors by exact command
+	// string. VtyshCalls records every Vtysh command executed (read via
+	// VtyshCallsSnapshot for race safety).
+	VtyshResp     map[string]string
+	VtyshErrByCmd map[string]error
+	VtyshCalls    []string
 }
 
 // applyNHTBindingLocked models one `ip|ipv6 nht static route-map NAME` line.
@@ -110,13 +117,53 @@ func (r *RecordingExecutor) ConfigBatchesSnapshot() [][]string {
 	return append([][]string(nil), r.ConfigBatches...)
 }
 
+// VtyshCallsSnapshot returns a race-safe copy of recorded Vtysh commands.
+func (r *RecordingExecutor) VtyshCallsSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.VtyshCalls...)
+}
+
+// SetVtyshResult atomically sets the mocked output and error for cmd (#19081).
+func (r *RecordingExecutor) SetVtyshResult(cmd, resp string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.VtyshResp == nil {
+		r.VtyshResp = map[string]string{}
+	}
+	r.VtyshResp[cmd] = resp
+	if r.VtyshErrByCmd == nil {
+		r.VtyshErrByCmd = map[string]error{}
+	}
+	if err == nil {
+		delete(r.VtyshErrByCmd, cmd)
+	} else {
+		r.VtyshErrByCmd[cmd] = err
+	}
+}
+
 // Vtysh answers `show ip|ipv6 nht route-map` from the modelled binding (the
-// FRR 10.6.0 row layout) and every other command with "".
+// FRR 10.6.0 row layout), consults VtyshErrByCmd / VtyshResp by exact command
+// string when set, and otherwise returns "".
 func (r *RecordingExecutor) Vtysh(_ context.Context, cmd string) (string, error) {
+	r.mu.Lock()
+	r.VtyshCalls = append(r.VtyshCalls, cmd)
+	if r.VtyshErrByCmd != nil {
+		if err, ok := r.VtyshErrByCmd[cmd]; ok && err != nil {
+			r.mu.Unlock()
+			return "", err
+		}
+	}
+	if r.VtyshResp != nil {
+		if resp, ok := r.VtyshResp[cmd]; ok {
+			r.mu.Unlock()
+			return resp, nil
+		}
+	}
 	if cmd != "show ip nht route-map" && cmd != "show ipv6 nht route-map" {
+		r.mu.Unlock()
 		return "", nil
 	}
-	r.mu.Lock()
 	v := r.nhtV4
 	if strings.HasPrefix(cmd, "show ipv6") {
 		v = r.nhtV6

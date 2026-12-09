@@ -133,6 +133,7 @@ func TestLearnedClusterDiscardCoexistsWithConfigDefault15742(t *testing.T) {
 		},
 	))
 	cfg := &config.Config{}
+	cfg.Chassis.Cluster = &config.ClusterConfig{ClusterID: 1}
 	cfg.RoutingOptions.StaticRoutes = []*config.StaticRoute{{
 		Destination: "0.0.0.0/0", Preference: 5,
 		NextHops: []config.NextHopEntry{{Address: "198.51.100.1"}},

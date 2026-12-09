@@ -1949,7 +1949,7 @@ func addLearnedRouteSnapshots(cfg *config.Config, existing []RouteSnapshot, addS
 			Destination:     dest,
 			Discard:         lr.Discard,
 			Reject:          lr.Reject,
-			ClusterTerminal: lr.ClusterTerminal,
+			ClusterTerminal: allowClusterTerminalSnapshot19081(cfg, lr, family),
 			NextHops:        lr.NextHops,
 			NextHopWeights:  nonDefaultRouteWeights(lr.NextHopWeights),
 			Preference:      learnedPreference,

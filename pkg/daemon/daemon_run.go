@@ -205,6 +205,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.stopIPsecPeerFailoverLoop() // #19368
 	defer d.stopFlowExportRetryLoop()   // #9166
 	defer d.stopAggregator()
+	defer d.clearClusterNull0Verifier19081() // #19081
 	d.startPolicySchedulerLoopLocked()
 
 	// WaitGroup for coordinated shutdown of background goroutines. Declared here

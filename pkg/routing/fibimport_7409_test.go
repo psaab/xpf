@@ -248,6 +248,7 @@ func TestImportRejectsUnsupportedNegativeRoutesEvenWhenOtherwiseImportable11398(
 // reject. The unreachable must be adopted as Reject with no next-hops,
 // for both families, and must NOT be confused with Discard.
 func TestImportAdoptsClusterUnreachableAsReject15742(t *testing.T) {
+	t.Cleanup(SetClusterNull0VerifierForTest(func(int) (bool, error) { return true, nil }))
 	withRouteLister(t, staticLister(map[[2]int][]netlink.Route{
 		{netlink.FAMILY_V4, mainTableID}: {{
 			Dst: nil, Type: unix.RTN_UNREACHABLE, Priority: 20,
@@ -298,6 +299,7 @@ func TestImportAdoptsClusterUnreachableAsReject15742(t *testing.T) {
 // wrong metric) stays unmarked and therefore remains an ordinary
 // terminal drop in the helper.
 func TestImportMarksOnlyClusterNull0Shape15742(t *testing.T) {
+	t.Cleanup(SetClusterNull0VerifierForTest(func(int) (bool, error) { return true, nil }))
 	mk := func(dst string, typ int, proto int, prio int) netlink.Route {
 		r := netlink.Route{Type: typ, Priority: prio, Protocol: netlink.RouteProtocol(proto)}
 		if dst != "" {

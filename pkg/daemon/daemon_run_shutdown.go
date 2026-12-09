@@ -632,6 +632,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 	if d.frr != nil {
+		d.clearClusterNull0Verifier19081()
 		budget.runStep("frr-stop", shutdownFRRStopCap, 0, func() {
 			d.frr.Stop()
 		})

@@ -90,6 +90,7 @@ func (d *Daemon) initManagers(failClosed bool) error {
 			}
 		}
 		d.frr = frr.New()
+		d.installClusterNull0Verifier19081()
 		// #1993: on a compile-failure boot with NO preserved XDP attachments,
 		// the last-good frr.conf managed section is still on disk and FRR (an
 		// independent service) will form peerings + re-advertise prefixes for

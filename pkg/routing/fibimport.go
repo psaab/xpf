@@ -98,16 +98,147 @@ const haInactiveBlackholePriority = 4242
 // clusterNull0KernelPriority is the kernel RTA_PRIORITY of the
 // cluster-mode Null0 defaults (#15742). renderClusterModeDefaults
 // renders them at FRR admin distance 250 with tag 2500; FRR installs
-// them at kernel metric 20. The tag does not survive into the kernel
-// route, so (default prefix, static protocol, this priority) is the
-// import-time provenance discriminator for the designed split-node
-// terminal. The protocol half MUST accept both static spellings:
-// a manual `ip route` blackhole is RTPROT_STATIC (4), but every
-// FRR/staticd route — including this Null0 — is stamped
-// RTPROT_ZSTATIC (196) by zebra2proto (see rtprotZStatic). Round-5
-// live netlink on the split node proves proto=196 metric=20; the
-// v57 check for RTPROT_STATIC only never fired live.
+// them at kernel metric 20. Because FRR installs EVERY staticd route
+// (including operator `0.0.0.0/0 discard|reject`, `generate route`, and
+// covering-discard-resolved default statics) with RTPROT_ZSTATIC (196)
+// and metric 20 while keeping tag 2500 only in zebra's RIB, this kernel
+// shape is a necessary CANDIDATE filter only — #19081 confirms provenance
+// through ClusterNull0Verifier (wired to cluster mode + zebra RIB tag
+// 2500) before stamping ClusterTerminal. The protocol half accepts both
+// static spellings: RTPROT_STATIC (4) and FRR's RTPROT_ZSTATIC (196).
 const clusterNull0KernelPriority = 20
+
+// ClusterNull0Verifier reports whether the main-table (table 254) kernel
+// default negative route for family (netlink.FAMILY_V4 or netlink.FAMILY_V6)
+// is backed by FRR's internal tag-2500 cluster Null0 default rather than an
+// operator static discard/reject or covering-discard-resolved default (#19081).
+//
+// Returning false or a non-nil error fails CLOSED to ClusterTerminal=false so
+// an operator discard/reject is never mis-tagged as a fabric-redirect terminal.
+type ClusterNull0Verifier func(family int) (bool, error)
+
+var (
+	clusterNull0VerifierMu sync.RWMutex
+	clusterNull0Verifier   ClusterNull0Verifier
+	clusterNull0VerifierID uint64
+)
+
+// RegisterClusterNull0Verifier installs fn as the active provenance verifier
+// used by ImportLearnedRoutes and returns an idempotent unregister closure
+// that clears the verifier only if this registration is still active, so
+// overlapping Daemon lifetimes cannot clobber each other (#19081).
+func RegisterClusterNull0Verifier(fn ClusterNull0Verifier) func() {
+	clusterNull0VerifierMu.Lock()
+	clusterNull0VerifierID++
+	id := clusterNull0VerifierID
+	clusterNull0Verifier = fn
+	clusterNull0VerifierMu.Unlock()
+	return func() {
+		clusterNull0VerifierMu.Lock()
+		if clusterNull0VerifierID == id {
+			clusterNull0Verifier = nil
+		}
+		clusterNull0VerifierMu.Unlock()
+	}
+}
+
+// SetClusterNull0Verifier installs the production provenance verifier used by
+// ImportLearnedRoutes to confirm whether a main-table default static negative
+// route at kernel priority 20 is the internal tag-2500 cluster Null0 (#19081).
+// Passing nil restores the fail-closed default (never stamp ClusterTerminal).
+func SetClusterNull0Verifier(fn ClusterNull0Verifier) {
+	clusterNull0VerifierMu.Lock()
+	clusterNull0VerifierID++
+	clusterNull0Verifier = fn
+	clusterNull0VerifierMu.Unlock()
+}
+
+// SetClusterNull0VerifierForTest installs a test provenance verifier and
+// returns a restore closure for t.Cleanup (#19081).
+func SetClusterNull0VerifierForTest(fn ClusterNull0Verifier) func() {
+	clusterNull0VerifierMu.Lock()
+	prev := clusterNull0Verifier
+	clusterNull0VerifierID++
+	clusterNull0Verifier = fn
+	clusterNull0VerifierMu.Unlock()
+	return func() {
+		clusterNull0VerifierMu.Lock()
+		clusterNull0VerifierID++
+		clusterNull0Verifier = prev
+		clusterNull0VerifierMu.Unlock()
+	}
+}
+
+func currentClusterNull0Verifier() ClusterNull0Verifier {
+	clusterNull0VerifierMu.RLock()
+	fn := clusterNull0Verifier
+	clusterNull0VerifierMu.RUnlock()
+	return fn
+}
+
+var (
+	clusterNull0VerifyErrMu   sync.Mutex
+	clusterNull0VerifyErrLast = map[int]string{}
+)
+
+func logClusterNull0VerifyResult(family int, err error) {
+	clusterNull0VerifyErrMu.Lock()
+	defer clusterNull0VerifyErrMu.Unlock()
+	if err == nil {
+		if prev, had := clusterNull0VerifyErrLast[family]; had && prev != "" {
+			delete(clusterNull0VerifyErrLast, family)
+			slog.Info("learned-route import: cluster Null0 RIB provenance verification recovered (#19081)",
+				"family", familyName(family))
+		}
+		return
+	}
+	msg := err.Error()
+	if clusterNull0VerifyErrLast[family] == msg {
+		return
+	}
+	clusterNull0VerifyErrLast[family] = msg
+	slog.Warn("learned-route import: cluster Null0 RIB provenance verification failed; failing closed to ClusterTerminal=false (#19081)",
+		"family", familyName(family), "err", err)
+}
+
+type clusterNull0Cache struct {
+	verifier ClusterNull0Verifier
+	memo     map[int]bool
+}
+
+func newClusterNull0Cache() *clusterNull0Cache {
+	return &clusterNull0Cache{
+		verifier: currentClusterNull0Verifier(),
+		memo:     make(map[int]bool, 2),
+	}
+}
+
+func (c *clusterNull0Cache) verify(family int) bool {
+	if c == nil || c.verifier == nil {
+		return false
+	}
+	if ok, seen := c.memo[family]; seen {
+		return ok
+	}
+	ok, err := c.verifier(family)
+	logClusterNull0VerifyResult(family, err)
+	if err != nil {
+		ok = false
+	}
+	c.memo[family] = ok
+	return ok
+}
+
+func isClusterNull0Candidate(r netlink.Route, family, tableID int, dst string) bool {
+	if tableID != mainTableID {
+		return false
+	}
+	isDefault := (family == netlink.FAMILY_V4 && dst == "0.0.0.0/0") ||
+		(family == netlink.FAMILY_V6 && dst == "::/0")
+	return isDefault &&
+		clusterStaticProtocol(r.Protocol) &&
+		r.Priority == clusterNull0KernelPriority
+}
 
 // clusterStaticProtocol reports whether a kernel route protocol is a
 // static spelling: RTPROT_STATIC for manual routes, RTPROT_ZSTATIC
@@ -186,16 +317,13 @@ type LearnedRoute struct {
 	// NoRoute instead of the intended terminal route.
 	Reject bool
 	// ClusterTerminal is true only for the cluster-mode Null0 defaults
-	// (#15742 round-4): a negative learned row whose (destination,
-	// protocol, kernel metric) exactly matches the shape
-	// renderClusterModeDefaults installs -- a default prefix, static
-	// protocol (RTPROT_STATIC or FRR's RTPROT_ZSTATIC), kernel
-	// priority 20 (FRR AD 250). The kernel route no longer carries
-	// the FRR tag 2500, so this triple is the only provenance
-	// discriminator available at import. It marks the row as the
-	// designed split-node terminal (fabric-redirect when the
-	// would-be egress RG is peer-owned) rather than an operator
-	// discard/reject, whose semantics must stay a local drop.
+	// (#15742 round-4, #19081): a main-table (254) negative learned row
+	// whose (destination, protocol, kernel metric) matches the cluster
+	// Null0 shape AND whose provenance is positively confirmed against
+	// FRR's RIB tag 2500 (ClusterNull0Verifier). Operator static
+	// discard/reject defaults, covering-discard-resolved default statics,
+	// non-main-table defaults, and standalone blackhole defaults stay
+	// ClusterTerminal=false so they remain local drops.
 	ClusterTerminal bool
 	// NextHops holds every gateway leg of a unicast route, in kernel order.
 	// A discard route has no next-hops.
@@ -263,6 +391,7 @@ var learnedRouteProtocols = map[int]bool{
 func ImportLearnedRoutes(tableIDs []int) ([]LearnedRoute, error) {
 	var out []LearnedRoute
 	names := newLinkNameCache()
+	clusterNull0 := newClusterNull0Cache()
 	for _, tableID := range tableIDs {
 		if tableID <= 0 || tableID == mgmtVRFTableID {
 			continue
@@ -276,7 +405,7 @@ func ImportLearnedRoutes(tableIDs []int) ([]LearnedRoute, error) {
 					familyName(family), tableID, err)
 			}
 			for _, r := range routes {
-				lr, ok := importableRouteScoped(r, family, tableID, names.lookup)
+				lr, ok := importableRouteScoped(r, family, tableID, names.lookup, clusterNull0)
 				if !ok {
 					continue
 				}
@@ -325,13 +454,15 @@ func ImportLearnedRoutes(tableIDs []int) ([]LearnedRoute, error) {
 //     surviving gateway leg keeps its explicit LinkIndex binding as
 //     `gateway@<netdev>` — see learnedRouteNextHops.
 func importableRoute(r netlink.Route, family, tableID int) (LearnedRoute, bool) {
-	return importableRouteScoped(r, family, tableID, newLinkNameCache().lookup)
+	return importableRouteScoped(r, family, tableID, newLinkNameCache().lookup, newClusterNull0Cache())
 }
 
 // importableRouteScoped is importableRoute with the link-name resolver the
-// #9512 scoping uses. ImportLearnedRoutes passes one cache for the whole dump,
-// so a table of routes sharing a handful of links costs a handful of lookups.
-func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(int) (string, bool)) (LearnedRoute, bool) {
+// #9512 scoping uses and the #19081 cluster-Null0 provenance cache.
+// ImportLearnedRoutes passes one cache of each for the whole dump, so a table
+// of routes sharing a handful of links costs a handful of lookups and zebra
+// RIB provenance is checked at most once per family when a candidate exists.
+func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(int) (string, bool), clusterNull0 *clusterNull0Cache) (LearnedRoute, bool) {
 	blackhole := r.Type == unix.RTN_BLACKHOLE
 	reject := r.Type == unix.RTN_UNREACHABLE
 	if r.Type != unix.RTN_UNICAST && !blackhole && !reject {
@@ -354,20 +485,18 @@ func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(i
 		mtu = 0
 	}
 	if blackhole || reject {
-		isDefault := (family == netlink.FAMILY_V4 && dst == "0.0.0.0/0") ||
-			(family == netlink.FAMILY_V6 && dst == "::/0")
+		clusterTerminal := isClusterNull0Candidate(r, family, tableID, dst) &&
+			clusterNull0.verify(family)
 		return LearnedRoute{
-			TableID:     tableID,
-			Family:      family,
-			Metric:      r.Priority,
-			Destination: dst,
-			Discard:     blackhole,
-			Reject:      reject,
-			ClusterTerminal: isDefault &&
-				clusterStaticProtocol(r.Protocol) &&
-				r.Priority == clusterNull0KernelPriority,
-			Protocol: rtProtoName(r.Protocol),
-			MTU:      mtu,
+			TableID:         tableID,
+			Family:          family,
+			Metric:          r.Priority,
+			Destination:     dst,
+			Discard:         blackhole,
+			Reject:          reject,
+			ClusterTerminal: clusterTerminal,
+			Protocol:        rtProtoName(r.Protocol),
+			MTU:             mtu,
 		}, true
 	}
 	nextHops, nextHopWeights, ok, unscoped := learnedRouteNextHops(r, linkName)

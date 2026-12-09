@@ -30,6 +30,7 @@ func mappedV6Dst(t *testing.T, cidr string) *net.IPNet {
 }
 
 func TestImportLearnedRoutesPreservesIPv4MappedIPv619219(t *testing.T) {
+	t.Cleanup(SetClusterNull0VerifierForTest(func(int) (bool, error) { return true, nil }))
 	restore := SetLearnedRouteListFnForTest(staticLister(map[[2]int][]netlink.Route{
 		{netlink.FAMILY_V6, mainTableID}: {
 			{
