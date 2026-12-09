@@ -73,6 +73,7 @@ func (c userspaceLinkController) AbandonLinkCycle() bool {
 
 type userspaceHAOps interface {
 	UpdateRGActive(int, bool) error
+	UpdateRGsActive([]dataplane.RGActiveUpdate) error
 	UpdateHAWatchdog(int, uint64) error
 	SyncFabricState()
 }
@@ -86,6 +87,13 @@ func (o managerHAOps) UpdateRGActive(rgID int, active bool) error {
 		return errors.New("nil userspace dataplane")
 	}
 	return o.manager.UpdateRGActive(rgID, active)
+}
+
+func (o managerHAOps) UpdateRGsActive(updates []dataplane.RGActiveUpdate) error {
+	if o.manager == nil {
+		return errors.New("nil userspace dataplane")
+	}
+	return o.manager.UpdateRGsActive(updates)
 }
 
 func (o managerHAOps) UpdateHAWatchdog(rgID int, timestamp uint64) error {
@@ -112,6 +120,16 @@ func (c userspaceHAController) SetRGActive(ctx context.Context, rgID int, active
 		return errors.New("nil userspace dataplane")
 	}
 	return c.manager.UpdateRGActive(rgID, active)
+}
+
+func (c userspaceHAController) SetRGsActive(ctx context.Context, updates []dataplane.RGActiveUpdate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.manager == nil {
+		return errors.New("nil userspace dataplane")
+	}
+	return c.manager.UpdateRGsActive(updates)
 }
 
 func (c userspaceHAController) SetHAWatchdog(ctx context.Context, rgID int, timestamp uint64) error {

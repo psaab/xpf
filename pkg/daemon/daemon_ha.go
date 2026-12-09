@@ -645,7 +645,8 @@ func (d *Daemon) watchClusterEvents(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case ev := <-d.cluster.Events():
-			vrrpTimer = d.dispatchClusterEvent(ctx, ev, vrrpTimer)
+			batch := d.cluster.DrainReadyEvents(ev)
+			vrrpTimer = d.dispatchClusterEvents(ctx, batch, vrrpTimer)
 		}
 	}
 }
@@ -1143,45 +1144,7 @@ func (d *Daemon) handleClusterEventMerged(ctx context.Context, ev cluster.Cluste
 	// Debounced VRRP priority update — 500ms coalesce window.
 	// Skipped in no-reth-vrrp mode (no RETH VRRP instances to update).
 	if !noRethVRRP {
-		if vrrpTimer != nil {
-			vrrpTimer.Stop()
-		}
-		// #5250 (A7-b1 F4): the debounce closure CAPTURES the managers it uses
-		// and checks the stop signal before touching them. It used to read
-		// d.store / d.cluster / d.vrrpMgr through the receiver at FIRE time,
-		// 500ms after arming, and the only thing stopping it is
-		// watchClusterEvents' deferred vrrpTimer.Stop() — which for an AfterFunc
-		// timer does not wait for a body that has already begun. So the
-		// last-armed update could run during or after the shutdown that stopped
-		// it, re-reading fields the teardown was tearing down.
-		//
-		// The stop signal is d.applyCancelCtx(), NOT this function's ctx: the
-		// watcher runs as watchClusterEvents(d.daemonCtx) and daemonCtx is
-		// context.Background() in production (see its field comment), so gating
-		// on ctx would be a branch that can never be taken. The channel is read
-		// on the watcher goroutine at ARM time so the field read cannot race
-		// the timer.
-		stopCh := d.applyCancelCtx().Done()
-		clusterRef, storeRef, vrrpRef := d.cluster, d.store, d.vrrpMgr
-		vrrpTimer = time.AfterFunc(500*time.Millisecond, func() {
-			select {
-			case <-stopCh:
-				return
-			default:
-			}
-			if clusterRef == nil || storeRef == nil || vrrpRef == nil {
-				return
-			}
-			if cfg := storeRef.ActiveConfig(); cfg != nil {
-				localPri := clusterRef.LocalPriorities()
-				var all []*vrrp.Instance
-				all = append(all, vrrp.CollectInstances(cfg)...)
-				all = append(all, vrrp.CollectRethInstances(cfg, localPri)...)
-				if err := vrrpRef.UpdateInstances(all); err != nil {
-					slog.Warn("cluster: failed to update VRRP instances", "err", err)
-				}
-			}
-		})
+		vrrpTimer = d.rearmClusterVRRPTimer(vrrpTimer)
 	}
 
 	// RG0-specific: config ownership, plus the RG0 half of IPsec SA
@@ -1201,6 +1164,42 @@ func (d *Daemon) handleClusterEventMerged(ctx context.Context, ev cluster.Cluste
 		d.scheduleIPMonGating("cluster-state")
 	}
 	return vrrpTimer
+}
+
+// setRGsActiveBatch writes rg_active for one or more RGs through the optional
+// dataplane.BatchHAController interface when len(rgIDs) > 1 (#18641), falling
+// back to per-RG SetRGActive for single-RG transitions or backends without
+// batch support. Returns per-RG errors aligned with rgIDs and whether a
+// dataplane was present.
+func (d *Daemon) setRGsActiveBatch(ctx context.Context, rgIDs []int, active bool) ([]error, bool) {
+	rt := d.dataplane()
+	if rt == nil {
+		return nil, false
+	}
+	errs := make([]error, len(rgIDs))
+	if len(rgIDs) == 0 {
+		return errs, true
+	}
+	if len(rgIDs) == 1 {
+		errs[0] = rt.HA().SetRGActive(ctx, rgIDs[0], active)
+		return errs, true
+	}
+	if batchHA, ok := rt.HA().(dataplane.BatchHAController); ok {
+		updates := make([]dataplane.RGActiveUpdate, len(rgIDs))
+		for i, rgID := range rgIDs {
+			updates[i] = dataplane.RGActiveUpdate{RGID: rgID, Active: active}
+		}
+		if err := batchHA.SetRGsActive(ctx, updates); err != nil {
+			for i := range errs {
+				errs[i] = err
+			}
+		}
+		return errs, true
+	}
+	for i, rgID := range rgIDs {
+		errs[i] = rt.HA().SetRGActive(ctx, rgID, active)
+	}
+	return errs, true
 }
 
 // reconcileRG0ConfigOwnership re-derives the config-store read-only gate from

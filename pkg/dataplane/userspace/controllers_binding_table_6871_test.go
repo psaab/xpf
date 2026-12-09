@@ -2,6 +2,7 @@ package userspace
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
 	dpruntime "github.com/psaab/xpf/pkg/dataplane/runtime"
 )
 
@@ -336,6 +338,21 @@ func adapterBindingTable() map[string]adapterBinding {
 						"would keep forwarding as if it still owned the group")
 			},
 		},
+		"managerHAOps.UpdateRGsActive": {
+			drive: func(t *testing.T, m *Manager, _ *leaseControlServer) {
+				batch, ok := m.HA().(dataplane.BatchHAController)
+				if !ok {
+					t.Fatalf("Manager.HA() (%T) does not implement dataplane.BatchHAController", m.HA())
+				}
+				err := batch.SetRGsActive(context.Background(), []dataplane.RGActiveUpdate{
+					{RGID: 1, Active: true},
+					{RGID: 2, Active: true},
+				})
+				assertReachedManagerMap6871(t, err, "rg_active", "SetRGsActive",
+					"the batched RG ownership write was severed before reaching the manager's "+
+						"BPF rg_active map")
+			},
+		},
 		"managerHAOps.UpdateHAWatchdog": {
 			drive: func(t *testing.T, m *Manager, srv *leaseControlServer) {
 				if err := m.HA().SetHAWatchdog(context.Background(), 1, 4242); err != nil {
@@ -385,6 +402,20 @@ func adapterBindingTable() map[string]adapterBinding {
 						"check is behaviour that lives ONLY in the outer adapter, so without " +
 						"it a fix that deleted this hop and wired managerHAOps straight into " +
 						"the interface would look identical")
+				}
+			},
+		},
+		"userspaceHAController.SetRGsActive": {
+			drive: func(t *testing.T, m *Manager, _ *leaseControlServer) {
+				batch, ok := m.HA().(dataplane.BatchHAController)
+				if !ok {
+					t.Fatalf("Manager.HA() (%T) does not implement dataplane.BatchHAController", m.HA())
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				if err := batch.SetRGsActive(ctx, []dataplane.RGActiveUpdate{{RGID: 1, Active: true}}); !errors.Is(err, context.Canceled) {
+					t.Errorf("SetRGsActive on a cancelled context returned %v, want context.Canceled; "+
+						"the ctx.Err() check must run in the outer adapter before reaching the manager", err)
 				}
 			},
 		},

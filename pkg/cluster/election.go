@@ -932,6 +932,7 @@ func (m *Manager) runElection() {
 	if m.electionHoldActiveLocked() {
 		return
 	}
+	var pendingEvents []pendingClusterEvent
 	for _, rg := range m.groups {
 		var peerGroup *PeerGroupState
 		if pg, ok := m.peerGroups[rg.GroupID]; ok {
@@ -1051,43 +1052,17 @@ func (m *Manager) runElection() {
 			// reaffirm event so daemon can send GARPs to refresh
 			// upstream ARP/NDP caches.
 			if reason == "Dual-active: winner stays" {
-				select {
-				case m.eventCh <- ClusterEvent{
-					GroupID:       rg.GroupID,
-					OldState:      StatePrimary,
-					NewState:      StatePrimary,
-					DualActiveWin: true,
-				}:
-				default:
-					// Full channel. The dual-active reaffirm is the ONLY
-					// signal that drives the daemon's post-split-brain
-					// GARP/NA refresh (daemon_ha.go: DualActiveWin ->
-					// scheduleDirectAnnounce). A silent drop here blackholes
-					// that refresh — peers keep the losing node's MAC in their
-					// ARP/NDP caches after the winner is elected (#4867).
-					//
-					// Match sendEvent's reliable drop handling: log and fire
-					// the generic reconcile fallback (onEventDrop ->
-					// triggerReconcile). But the reconcile alone does NOT
-					// cover this event — the direct-VIP ownership reconcile
-					// only re-announces on an ownership CHANGE
-					// (announce = !prev || added>0), and a dual-active winner
-					// is already the steady owner, so triggerReconcile would
-					// not re-drive the announce. Also invoke the dedicated
-					// reaffirm-drop callback (onDualActiveWinDrop ->
-					// scheduleDirectAnnounce) so the GARP/NA refresh genuinely
-					// survives the drop. Both callbacks run with m.mu held and
-					// must not re-enter the manager lock or block inline.
-					slog.Warn("cluster: event channel full, dropping dual-active reaffirm event; invoking reconcile + re-announce fallback",
-						"rg", rg.GroupID)
-					if m.onEventDrop != nil {
-						m.onEventDrop()
-					}
-					if m.onDualActiveWinDrop != nil {
-						m.onDualActiveWinDrop(rg.GroupID)
-					}
-				}
-				m.history.Record(EventRG, rg.GroupID, "dual-active resolved: winner reaffirm")
+				// #4867 + #18641: emitEventBatchLocked preserves the
+				// non-blocking drop handling (onEventDrop + onDualActiveWinDrop)
+				// and history recording outside eventEmitMu.
+				pendingEvents = append(pendingEvents, pendingClusterEvent{
+					ev: ClusterEvent{
+						GroupID:       rg.GroupID,
+						OldState:      StatePrimary,
+						NewState:      StatePrimary,
+						DualActiveWin: true,
+					},
+				})
 			}
 			continue
 		}
@@ -1115,9 +1090,13 @@ func (m *Manager) runElection() {
 				slog.Warn("cluster: promoting NOT-READY RG",
 					"rg", rg.GroupID, "reason", degradedReason)
 			}
-			m.sendEvent(rg.GroupID, oldState, rg.State, reason)
+			pendingEvents = append(pendingEvents, pendingClusterEvent{
+				ev:     ClusterEvent{GroupID: rg.GroupID, OldState: oldState, NewState: rg.State},
+				reason: reason,
+			})
 		}
 	}
+	m.emitEventBatchLocked(pendingEvents)
 }
 
 // electSingleNode performs election when no heartbeat peer is present.
@@ -1141,6 +1120,7 @@ func (m *Manager) electSingleNode() {
 		return
 	}
 	changed := false
+	var pendingEvents []pendingClusterEvent
 	for _, rg := range m.groups {
 		if rg.State == StateDisabled || rg.ManualFailover {
 			continue
@@ -1225,9 +1205,13 @@ func (m *Manager) electSingleNode() {
 				slog.Warn("cluster: promoting NOT-READY RG after degraded timeout",
 					"rg", rg.GroupID, "reason", degradedReason)
 			}
-			m.sendEvent(rg.GroupID, oldState, rg.State, reason)
+			pendingEvents = append(pendingEvents, pendingClusterEvent{
+				ev:     ClusterEvent{GroupID: rg.GroupID, OldState: oldState, NewState: rg.State},
+				reason: reason,
+			})
 		}
 	}
+	m.emitEventBatchLocked(pendingEvents)
 	if changed {
 		// #19116: immediately persist/refresh on lone-owner promotion, or
 		// immediately unlink on demotion leaving zero local primary RGs.

@@ -231,6 +231,20 @@ type HAController interface {
 	SyncFabricState(context.Context) error
 }
 
+// RGActiveUpdate describes one redundancy-group forwarding-active transition
+// for BatchHAController.SetRGsActive (#18641).
+type RGActiveUpdate struct {
+	RGID   int
+	Active bool
+}
+
+// BatchHAController is an optional extension of HAController for backends
+// that can apply multiple RG active-state transitions in one atomic helper
+// and map round-trip (e.g. multi-RG peer-loss crash takeover, #18641).
+type BatchHAController interface {
+	SetRGsActive(ctx context.Context, updates []RGActiveUpdate) error
+}
+
 type Telemetry interface {
 	NewEventSource() (EventSource, error)
 	GlobalCounter(uint32) (uint64, error)

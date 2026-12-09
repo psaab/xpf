@@ -160,11 +160,41 @@ func (d *Daemon) reconcileDirectVIPOwnership(rgID int, reason string) {
 	d.applyDirectVIPOwnershipWith(rgID, d.shouldOwnDirectVIPs, reason)
 }
 
+// reconcileDirectVIPOwnershipFast runs the VIP install, stable link-local,
+// FRR fast-install, and GARP/NA announce half of direct VIP reconciliation,
+// returning whether applyRethServicesForRGWithEpoch still needs to run (with
+// its #19268 promotion epoch) and the active config when neighbor probes
+// should be spawned. Used by multi-RG promotion batches (#18641) so all
+// promoted RGs install VIPs and emit GARP/NA before any RG runs synchronous
+// Kea/RA/IPsec service reconciliation.
+func (d *Daemon) reconcileDirectVIPOwnershipFast(rgID int, reason string) (pendingServices bool, fastEpoch uint64, probeCfg *config.Config) {
+	return d.applyDirectVIPOwnershipFast(rgID, d.shouldOwnDirectVIPs, reason)
+}
+
 func (d *Daemon) applyDirectVIPOwnership(rgID int, want bool, reason string) {
 	d.applyDirectVIPOwnershipWith(rgID, func(int) bool { return want }, reason)
 }
 
 func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, reason string) {
+	pendingServices, fastEpoch, probeCfg := d.applyDirectVIPOwnershipFast(rgID, wantFn, reason)
+	if probeCfg != nil {
+		// #1197: takeover must re-validate STALE entries too; resolveNeighbors
+		// skips REACHABLE/STALE/PERMANENT, so a stale snapshot would persist.
+		// Use forceProbeNeighbors instead (no skip-stale).
+		go d.forceProbeNeighbors(probeCfg)
+		go d.resolveNeighbors(probeCfg) // covers cold/missing
+	}
+	// #19268: drive per-RG RETH services AFTER releasing directVIPMu,
+	// triggering FRR fast-install, and emitting the first takeover GARP/NA
+	// (matching the demotion arm's unlock-before-clearRethServicesForRG).
+	// Gate on the promotion epoch so a racing demotion or shutdown cannot
+	// start a stale service apply after ownership moved.
+	if pendingServices && !d.directVIPShuttingDown.Load() && d.directVIPEpoch19050(rgID) == fastEpoch {
+		d.applyRethServicesForRGWithEpoch(rgID, fastEpoch)
+	}
+}
+
+func (d *Daemon) applyDirectVIPOwnershipFast(rgID int, wantFn func(int) bool, reason string) (pendingServices bool, fastEpoch uint64, probeCfg *config.Config) {
 	d.directVIPMu.Lock()
 	want := wantFn(rgID)
 	shuttingDown := d.directVIPShuttingDown.Load()
@@ -179,7 +209,6 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 		added := d.addDirectVIPs(rgID)
 		d.addDirectStableLinkLocal(rgID)
 		d.directVIPOwned[rgID] = true
-		var fastEpoch uint64
 		if !prev {
 			// #19050 B: a real promotion edge; the safety-net re-add of an
 			// owned RG (prev == want) must not move the epoch.
@@ -196,24 +225,9 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 		}
 		if announce {
 			d.scheduleDirectAnnounce(rgID, reason)
-			if cfg != nil {
-				// #1197: takeover must re-validate STALE entries
-				// too; resolveNeighbors skips REACHABLE/STALE/
-				// PERMANENT, so a stale snapshot would persist.
-				// Use forceProbeNeighbors instead (no skip-stale).
-				go d.forceProbeNeighbors(cfg)
-				go d.resolveNeighbors(cfg) // covers cold/missing
-			}
+			probeCfg = cfg
 		}
-		// #19268: drive per-RG RETH services AFTER releasing directVIPMu,
-		// triggering FRR fast-install, and emitting the first takeover GARP/NA
-		// (matching the demotion arm's unlock-before-clearRethServicesForRG).
-		// Gate on the promotion epoch so a racing demotion or shutdown cannot
-		// start a stale service apply after ownership moved.
-		if !prev && !d.directVIPShuttingDown.Load() && d.directVIPEpoch19050(rgID) == fastEpoch {
-			d.applyRethServicesForRGWithEpoch(rgID, fastEpoch)
-		}
-		return
+		return !prev, fastEpoch, probeCfg
 	}
 
 	d.cancelDirectAnnounce(rgID)
@@ -233,6 +247,7 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 		// force one. Async: never blocks the VIP path.
 		d.triggerStaticNHTReeval19083(rgID)
 	}
+	return false, 0, nil
 }
 
 // beginDirectVIPShutdown latches directVIPShuttingDown before cluster-resign

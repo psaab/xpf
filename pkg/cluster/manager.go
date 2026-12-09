@@ -292,7 +292,12 @@ type Manager struct {
 	mastershipGen uint64
 	mu            sync.RWMutex
 	eventCh       chan ClusterEvent
-	monitor       *Monitor
+	// eventEmitMu is a leaf mutex held ONLY around non-blocking sends into
+	// eventCh so multi-RG election bursts land atomically before
+	// DrainReadyEvents drains them (#18641). Never acquire any other lock
+	// inside eventEmitMu.
+	eventEmitMu sync.Mutex
+	monitor     *Monitor
 	// monStartMu serializes Start's stop-previous + swap + start-new monitor
 	// sequence. It is a SEPARATE lock from m.mu because Start must NOT hold
 	// m.mu across the old monitor's Stop(): Stop() joins the poll goroutine
@@ -1423,22 +1428,10 @@ func (m *Manager) SetOnDualActiveWinDrop(fn func(groupID int)) {
 }
 
 func (m *Manager) sendEvent(groupID int, oldState, newState NodeState, reason string) {
-	select {
-	case m.eventCh <- ClusterEvent{GroupID: groupID, OldState: oldState, NewState: newState}:
-	default:
-		slog.Warn("cluster: event channel full, dropping event",
-			"rg", groupID, "old", oldState, "new", newState)
-		if m.onEventDrop != nil {
-			m.onEventDrop()
-		}
-	}
-
-	m.history.Record(EventRG, groupID, fmt.Sprintf("%s->%s, reason: %s", oldState, newState, reason))
-
-	// Trigger GARP on transition to primary.
-	if newState == StatePrimary && oldState != StatePrimary {
-		m.triggerGARP(groupID)
-	}
+	m.emitEventBatchLocked([]pendingClusterEvent{{
+		ev:     ClusterEvent{GroupID: groupID, OldState: oldState, NewState: newState},
+		reason: reason,
+	}})
 }
 
 // Start begins periodic interface/IP monitoring.

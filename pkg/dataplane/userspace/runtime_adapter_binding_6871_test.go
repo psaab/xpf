@@ -388,9 +388,10 @@ func TestLegacyAdapterPrepareLinkCycleSurfacesResolutionFailure_6871(t *testing.
 }
 
 // Compile-time restatement of what this file is for: the daemon consumes these
-// two interfaces and nothing narrower, so the adapters above are the entire
+// three interfaces and nothing narrower, so the adapters above are the entire
 // production surface and every method on them needs an answer in this file.
 var (
-	_ dataplane.LinkController = userspaceLinkController{}
-	_ dataplane.HAController   = userspaceHAController{}
+	_ dataplane.LinkController    = userspaceLinkController{}
+	_ dataplane.HAController      = userspaceHAController{}
+	_ dataplane.BatchHAController = userspaceHAController{}
 )
